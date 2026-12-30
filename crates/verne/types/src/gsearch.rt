@@ -2,8 +2,9 @@
 //! (subtype.c's `pick_union_element` S:347, `next_union_state` S:322) and the loop over them
 //! (`exists_subtype` S:3578), with a budget of tries. Layer 1 (#1383): the right side's choices. Each try
 //! chooses one member of each union in a covariant position of `b`'s body, guesses the binders' values
-//! on that body as `sub_env` does, and checks the guess against the whole `b` (`gsets::try_env`), so a
-//! `Yes` keeps its promise (`lgse.search-ok`). Past the choices or the budget it gives up. Layer 2
+//! on that body as `sub_env` does, and checks that choice before the whole `b` (#1485): only
+//! a known miss can precede a readable answer. A `Yes` passes `gsets::try_env`
+//! (`lgse.search-certified`). Past the choices or the budget it gives up. Layer 2
 //! (#1384): the left side's choices, as Julia's `forall_exists_subtype` (S:3602) carries the environment
 //! across them. Within a try, each choice of the closed `a`'s unions is interned and matched on the
 //! constraints so far (`left_at`); then one guess, checked against the whole `a`. Layer 3 (#1385): an
@@ -17,8 +18,10 @@
 //! `search_open` tries layer 3, then the arm split, then 4a.
 
 use crate::instances::copy_syms;
-use crate::gmatch::{copy_param, fresh, match_at, peel, values};
-use crate::gsets::{close_at, diag_ok, diagonal, instance_at, leaf_lb, occurs, param_at, put_a, tcov, tfree, try_env, Put, Verdict};
+use crate::gmatch::{ancestor_of, copy_param, fresh, match_at, ordinary, peel, values};
+use crate::gsets::{check_find, close_at, diag_ok, diagonal, instance_at, intern_pass, is_leaf, leaf_lb, occurs, param_at, put_a, reads_ok, tcov, tfree, try_env, Put, Verdict};
+use crate::gshow::closed_bottom;
+use crate::nodes::is_bottom;
 use crate::gstore::GArg;
 use crate::subtype::is_subtype;
 use crate::gstore::{copy_store, put_g, GNode};
@@ -26,10 +29,11 @@ use crate::gnodes::{closed_id, is_all};
 use crate::meet::copy_node;
 use crate::flags::{decl_abstract, is_concrete, is_kind};
 use crate::premises::sup_abstract;
-use crate::builtins::TYPEOFBOTTOM;
+use crate::builtins::{ANYTYPE, TYPEOFBOTTOM};
 use crate::{Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GSearch as sse };
+ghost { use Rattle.types.specs.GMatch as sm };
 ghost { from Rattle.types.types use BVar };
 ghost { from Prim.Native.Nat use suc };
 ghost { use Rattle.types.specs.GStore as sgst };
@@ -75,14 +79,29 @@ fn pick_member(cs: &[usize], xs: &[u32], ar: &mut Vec<usize>, g: &mut Vec<GNode>
     }
 }
 
+/// The width of the actual tuple, within the expansion limit.
+fn width(store: &[Node], a: u32) -> Option<usize>
+    ensures { result ≡ sse.width store.now a }
+{
+    let i = a as usize;
+    if i < store.len() {
+        if let Node::Tuple(xs) = &store[i] {
+            if xs.len() <= SEARCH_BUDGET {
+                return Some(xs.len());
+            }
+        }
+    }
+    None
+}
+
 /// Handles, each with its unions chosen (`each` of `sse.choose`).
 fn choose_list(f: usize, cs: &[usize], xs: &[u32], ar: &mut Vec<usize>, g: &mut Vec<GNode>) -> Option<Vec<u32>>
-    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ each (λ k. sse.choose f cs.now k) xs.now (ar.old, g.old) }
+    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ each (λ k. sse.choose f cs.now None k) xs.now (ar.old, g.old) }
 {
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = 0;
     while i < xs.len() {
-        match choose_at(f, cs, xs[i], ar, g) {
+        match choose_at(f, cs, None, xs[i], ar, g) {
             Some(k) => out.push(k),
             None => return None,
         }
@@ -91,10 +110,11 @@ fn choose_list(f: usize, cs: &[usize], xs: &[u32], ar: &mut Vec<usize>, g: &mut 
     Some(out)
 }
 
-/// Handle `h` with its unions chosen by `cs`, with fuel `f` (`sse.choose`): a tuple's and a `Vararg`'s
-/// parts, a union's chosen member; the rebuilt nodes go into the scratch store `g`.
-fn choose_at(f: usize, cs: &[usize], h: u32, ar: &mut Vec<usize>, g: &mut Vec<GNode>) -> Option<u32>
-    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ sse.choose f cs.now h (ar.old, g.old) }
+/// Handle `h` with its unions chosen by `cs`, with fuel `f` (`sse.choose`): through the binders, a
+/// tuple's and a `Vararg`'s parts, a union's chosen member; the rebuilt nodes go into the scratch store
+/// `g`. A known width expands the tail before choosing its arms.
+fn choose_at(f: usize, cs: &[usize], w: Option<usize>, h: u32, ar: &mut Vec<usize>, g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sgst.as_step result, (ar.new, g.new)) ≡ sse.choose f cs.now w h (ar.old, g.old) }
 {
     if f == 0 {
         return None;
@@ -106,19 +126,29 @@ fn choose_at(f: usize, cs: &[usize], h: u32, ar: &mut Vec<usize>, g: &mut Vec<GN
     let k = f - 1;
     let n = crate::gstore::copy_node(&g[i]);
     match n {
+        GNode::All(x, l, u, b) => match choose_at(k, cs, w, b, ar, g) {
+            Some(b2) => put_c(ar, g, GNode::All(x, l, u, b2)),
+            None => None,
+        },
         GNode::GTuple(xs) => match choose_list(k, cs, &xs, ar, g) {
             Some(ys) => put_c(ar, g, GNode::GTuple(ys)),
             None => None,
         },
-        GNode::GVararg(xs, t) => match choose_list(k, cs, &xs, ar, g) {
-            Some(ys) => match choose_at(k, cs, t, ar, g) {
-                Some(t2) => put_c(ar, g, GNode::GVararg(ys, t2)),
+        GNode::GVararg(xs, t) => if let Some(n) = w {
+            match choose_list(k, cs, &crate::meet::pad(&xs, t, n), ar, g) {
+                Some(ys) => put_c(ar, g, GNode::GTuple(ys)),
+                None => None,
+            }
+        } else { match choose_list(k, cs, &xs, ar, g) {
+            Some(ys) => match choose_at(k, cs, None, t, ar, g) {
+                // Julia can take a different arm for each occurrence of the tail.
+                Some(t2) => if t == t2 { put_c(ar, g, GNode::GVararg(ys, t2)) } else { None },
                 None => None,
             },
             None => None,
-        },
+        } },
         GNode::GUnion(xs) => match pick_member(cs, &xs, ar, g) {
-            Some(m) => choose_at(k, cs, m, ar, g),
+            Some(m) => choose_at(k, cs, w, m, ar, g),
             None => None,
         },
         _ => Some(h),
@@ -264,16 +294,17 @@ fn copy_covs(covs: &[Vec<u32>]) -> Vec<Vec<u32>>
 
 /// The left side's choices from `lcs`, at most `k` of them (`sse.left_at`): each chosen left side,
 /// interned, matched against `body` on copies of the constraints, which are kept when the match is
-/// done, so the constraints of every match that is done accumulate.
+/// done. Reports a split, a failed match or an exhausted budget.
 fn left_at(k: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], body: u32, a: u32, lcs: &[usize],
-    pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>)
-    ensures { ((pins.new, covs.new), store.new) ≡ sse.left_at k store.old ds.now g.now body a lcs.now (pins.old, covs.old) }
+    pins: &mut Vec<Option<Param>>, covs: &mut Vec<Vec<u32>>) -> bool
+    ensures { (((pins.new, covs.new), store.new), result) ≡ sse.left_at k store.old ds.now g.now body a lcs.now (pins.old, covs.old) }
 {
     if k == 0 {
-        return;
+        return true;
     }
     let mut ar: Vec<usize> = Vec::new();
     let f = store.len();
+    let mut failed = true;
     match lchoose_at(f, lcs, a, &mut ar, store) {
         Some(a2) => {
             let mut p2 = copy_pins(pins);
@@ -281,77 +312,648 @@ fn left_at(k: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], body: u32,
             if match_at(g.len(), store, ds, g, false, &Param::Ty(a2), body, &mut p2, &mut c2) {
                 *pins = p2;
                 *covs = c2;
+                failed = false;
             }
         }
         None => {}
     }
     match next_at(lcs, &ar) {
-        Some(l2) => left_at(k - 1, store, ds, g, body, a, &l2, pins, covs),
-        None => {}
+        Some(l2) => {
+            left_at(k - 1, store, ds, g, body, a, &l2, pins, covs);
+            true
+        }
+        None => failed,
     }
 }
 
 /// The guess for closed `a` against `body`, under a run with lower bounds `ls`, in open store `g`
 /// (`sse.guess_in`): the left side's choices matched (`left_at`), then the values.
-fn guess_in(lb: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ls: &[u32], body: u32, a: u32) -> Option<Vec<u32>>
-    ensures { (sgst.as_step result, store.new) ≡ sse.guess_in lb store.old ds.now g.now ls.now body a }
+fn guess_in(lb: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ls: &[u32], body: u32, a: u32) -> (Option<Vec<u32>>, bool, Vec<Option<Param>>, Vec<Vec<u32>>)
+    ensures { ((sgst.as_step result.0, store.new), result.1, (result.2, result.3)) ≡ sse.guess_in lb store.old ds.now g.now ls.now body a }
 {
     let mut pins: Vec<Option<Param>> = Vec::new();
     let mut covs: Vec<Vec<u32>> = Vec::new();
     fresh(ls.len(), &mut pins, &mut covs);
     let none: Vec<usize> = Vec::new();
-    left_at(lb, store, ds, g, body, a, &none, &mut pins, &mut covs);
+    let split = left_at(lb, store, ds, g, body, a, &none, &mut pins, &mut covs);
     let sigma: Vec<u32> = Vec::new();
-    values(g.len(), store, ds, g, &pins, &covs, ls, &sigma, Vec::new())
+    (values(g.len(), store, ds, g, &pins, &covs, ls, &sigma, Vec::new()), split, pins, covs)
 }
 
-/// One try with the choices `cs` (`sse.try_choice`): `b`'s body with its unions chosen, in a scratch
-/// copy of `g`, guessed, and the guess checked against `b` in `g`. `ar` gets the arities met.
-fn try_choice(lb: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, cs: &[usize], ar: &mut Vec<usize>) -> Verdict
+/// A candidate still needs the original check. A miss lets the search
+/// continue. An inconclusive miss allows only a membership witness.
+#[derive(Drop)]
+enum Trial {
+    Candidate(Vec<u32>, Vec<Option<Param>>, Vec<Vec<u32>>),
+    Miss(bool),
+    Blocked,
+}
+
+/// The body of the binder at `h`, or `h` (`sse.under`).
+fn under(g: &[GNode], h: u32) -> u32
+    ensures { result ≡ sse.under g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return h;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => *b,
+        _ => h,
+    }
+}
+
+/// The index of a bare variable used as a bound.
+fn bound_index(g: &[GNode], h: u32) -> Option<usize>
+    ensures { result ≡ sse.bound_index g.now h }
+{
+    let i = h as usize;
+    if i < g.len() {
+        if let GNode::BVar(k) = &g[i] {
+            return Some(*k as usize);
+        }
+    }
+    None
+}
+
+/// Contributions to T from later binders S<:T.
+fn below(store: &[Node], g: &[GNode], b: u32, k: usize, env: &[u32]) -> Vec<u32>
+    requires { k + length env.now ≤ 18446744073709551615 }
+    ensures { result ≡ sse.below store.now g.now b k env.now }
+{
+    if let Some((v, vs)) = env.split_first() {
+        let i = b as usize;
+        if i < g.len() {
+            if let GNode::All(_, _, u, h) = &g[i] {
+                let rest = below(store, g, *h, k + 1, vs);
+                if let Some(j) = bound_index(g, *u) {
+                    if (j == k) & !is_bottom(store, *v) {
+                        let mut out = Vec::new();
+                        out.push(*v);
+                        out.extend_from_slice(&rest);
+                        return out;
+                    }
+                }
+                return rest;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The lower bound names an earlier binder in the enclosing scope.
+fn outer_pin(pins: &[Option<Param>], i: usize, j: usize) -> bool
+    ensures { result ≡ sse.outer_pin pins.now i j }
+{
+    if i >= pins.len() {
+        return false;
+    }
+    let start = i + 1;
+    if j >= pins.len() - start {
+        return false;
+    }
+    pins[start + j].is_some()
+}
+
+/// Both directions of a bare bound. An unresolved lower bound gives
+/// no evidence, even if the body also mentions this parameter.
+fn contributions(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, pins: &[Option<Param>], index: usize, sigma: &[u32], vs: &[u32], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ sse.contributions store.now ds.now g.now b pins.now index sigma.now vs.now xs.now }
+{
+    let i = b as usize;
+    let mut out: Vec<u32> = Vec::new();
+    if i < g.len() {
+        if let GNode::All(_, l, _, h) = &g[i] {
+            if let Some(k) = bound_index(g, *l) {
+                if k >= sigma.len() {
+                    return out;
+                }
+                let v = sigma[k];
+                if is_bottom(store, v) {
+                    if !outer_pin(pins, index, k) {
+                        return out;
+                    }
+                } else {
+                    out.push(v);
+                }
+            } else if let Some(t) = closed_id(g, *l) {
+                out.extend_from_slice(xs);
+                out.extend_from_slice(&below(store, g, *h, 0, vs));
+                if is_bottom(store, t) | (is_leaf(store, ds, t) & crate::normal::all_eq(&out, t)) {
+                    return out;
+                }
+                return Vec::new();
+            } else {
+                return out;
+            }
+            out.extend_from_slice(xs);
+            out.extend_from_slice(&below(store, g, *h, 0, vs));
+        }
+    }
+    out
+}
+
+fn lookup_kind(store: &[Node], x: u32) -> Option<u32>
+    ensures { result ≡ sse.lookup_kind store.now x }
+{
+    let i = x as usize;
+    if i < store.len() {
+        if let Node::TypeEgal(k, _) = &store[i] {
+            return Some(*k);
+        }
+    }
+    None
+}
+
+fn same_kind(store: &[Node], d: u32, xs: &[u32]) -> bool
+    ensures { result ≡ sse.same_kind store.now d xs.now }
+{
+    match xs.split_first() {
+        None => true,
+        Some((x, rest)) => match lookup_kind(store, *x) {
+            Some(k) => (k == d) & same_kind(store, d, rest),
+            None => false,
+        },
+    }
+}
+
+/// A single lookup tag or several of the same kind on a diagonal.
+fn common_kind(store: &[Node], g: &[GNode], b: u32, xs: &[u32]) -> Option<u32>
+    ensures { result ≡ sse.common_kind store.now g.now b xs.now }
+{
+    if let Some((x, rest)) = xs.split_first() {
+        if let Some(d) = lookup_kind(store, *x) {
+            if (rest.is_empty() | diagonal(g, under(g, b))) & same_kind(store, d, rest) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+/// Keep pins and membership placeholders separate from covariant joins.
+fn resolve_one(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, v: u32, pin: &Option<Param>, xs: &[u32]) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sse.resolve_one ds.now g.now b v pin.now xs.now store.old }
+{
+    if pin.is_some() {
+        return Some(v);
+    }
+    match xs.split_first() {
+        None => Some(v),
+        Some(_) => match common_kind(store, g, b, xs) {
+            Some(d) => put_a(&Put::Intern, store, Node::Nominal(d)),
+            None => match crate::normal::union_of(store, ds, xs) {
+                Some(t) => if t < 4294967296 { Some(t as u32) } else { None },
+                None => None,
+            },
+        },
+    }
+}
+
+/// Constraints are indexed from the innermost binder. Missing entries
+/// contribute no evidence, just as in slots.
+fn parts_at(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, pins: &[Option<Param>], sigma: &[u32], rest: &[u32], covs: &[Vec<u32>], k: usize) -> Vec<u32>
+    ensures { result ≡ sse.contributions store.now ds.now g.now b pins.now k sigma.now rest.now (sm.covs_of covs.now k) }
+{
+    let empty: Vec<u32> = Vec::new();
+    let direct: &[u32] = if k < covs.len() { &covs[k] } else { &empty };
+    contributions(store, ds, g, b, pins, k, sigma, rest, direct)
+}
+
+fn resolve_at(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, v: u32, pins: &[Option<Param>], k: usize, xs: &[u32]) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sse.resolve_one ds.now g.now b v (sm.pin_of pins.now k) xs.now store.old }
+{
+    let none: Option<Param> = None;
+    let pin = if k < pins.len() { &pins[k] } else { &none };
+    resolve_one(store, ds, g, b, v, pin, xs)
+}
+
+/// Collect upper-bound contributions from inside out. The initial guess
+/// already closed lower bounds from outside in.
+fn resolve(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, pins: &[Option<Param>], covs: &[Vec<u32>], sigma: &[u32], env: &[u32]) -> Option<(Vec<u32>, Vec<Vec<u32>>)>
+    ensures { (sgst.as_step result, store.new) ≡ sse.resolve ds.now g.now b (pins.now, covs.now) sigma.now env.now store.old }
+{
+    let Some((v, vs)) = env.split_first() else {
+        return Some((Vec::new(), Vec::new()));
+    };
+    let mut inner = Vec::new();
+    inner.push(*v);
+    inner.extend_from_slice(sigma);
+    let Some((rest, parts)) = resolve(store, ds, g, under(g, b), pins, covs, &inner, vs) else {
+        return None;
+    };
+    resolve_more(store, ds, g, b, pins, covs, sigma, *v, vs.len(), rest, parts)
+}
+
+/// Add the next outer binder, preserving the order of both lists.
+fn resolve_more(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, pins: &[Option<Param>], covs: &[Vec<u32>], sigma: &[u32], v: u32, k: usize, rest: Vec<u32>, mut parts: Vec<Vec<u32>>) -> Option<(Vec<u32>, Vec<Vec<u32>>)>
+    ensures { (sgst.as_step result, store.new) ≡ sse.resolve_more ds.now g.now b (pins.now, covs.now) sigma.now v k rest parts store.old }
+{
+    let xs = parts_at(store, ds, g, b, pins, sigma, &rest, covs, k);
+    let Some(value) = resolve_at(store, ds, g, b, v, pins, k, &xs) else {
+        return None;
+    };
+    let mut out = Vec::new();
+    out.push(value);
+    out.extend_from_slice(&rest);
+    parts.push(xs);
+    Some((out, parts))
+}
+
+fn settled(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, env: &[u32], ok: bool) -> bool
+    ensures { result ≡ sse.settled store.now ds.now g.now b env.now ok }
+{
+    match env.split_first() {
+        None => true,
+        Some((v, rest)) => {
+            let i = b as usize;
+            if i >= g.len() {
+                return false;
+            }
+            match &g[i] {
+                GNode::All(_, l, u, h) => {
+                    // A bound between binders might have changed a guess that failed.
+                    let bound = ok | closed_id(g, *u).is_some();
+                    let leaf = is_leaf(store, ds, *v) | !ok;
+                    closed_bottom(store, g, *l) & leaf & bound & settled(store, ds, g, *h, rest, ok)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// The chosen body has the original signature's invariant occurrences
+/// for purposes of the diagonal test, even in arms we did not take.
+fn fits_choice(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], env: &[u32], a: u32, orig: u32, b: u32) -> bool
+    ensures { result ≡ sse.fits_choice store.old ds.now g.now sigma.now env.now a orig b }
+    ensures { store.new ≡ store.old }
+{
+    match env.split_first() {
+        None => check_find(g.len(), store, ds, g, sigma, env, a, b),
+        Some((v, rest)) => {
+            let i = b as usize;
+            if i >= g.len() {
+                return false;
+            }
+            match &g[i] {
+                GNode::All(_, l, u, h) => {
+                    let o = under(g, orig);
+                    let mut inner = Vec::new();
+                    inner.push(*v);
+                    inner.extend_from_slice(sigma);
+                    crate::gsets::lb_ok(g.len(), store, ds, g, sigma, *l, *v)
+                        & crate::gsets::ub_ok(g.len(), store, ds, g, sigma, *u, *v)
+                        & diag_ok(store, ds, g, o, *l, *v)
+                        & fits_choice(store, ds, g, &inner, rest, a, o, *h)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// The chosen signature `b` of `orig` checked under the guess (`sse.test_choice`). A short tail can
+/// still pass `check_find` when the full body didn't close.
+fn test_choice(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, orig: u32, b: u32, env: Vec<u32>, pins: Vec<Option<Param>>, covs: Vec<Vec<u32>>) -> Trial
+    ensures { (result, store.new) ≡ sse.test_choice store.old ds.now g.now a orig b env (pins, covs) }
+{
+    let f = g.len();
+    let none: Vec<u32> = Vec::new();
+    let closed = intern_pass(f, store, ds, g, &none, &env, b);
+    let ok = fits_choice(store, ds, g, &none, &env, a, orig, b);
+    if !(reads_ok(f, g, &env, b) & (ok | settled(store, ds, g, b, &env, ok))) {
+        return Trial::Blocked;
+    }
+    if ok {
+        Trial::Candidate(env, pins, covs)
+    } else if closed {
+        Trial::Miss(true)
+    } else {
+        Trial::Blocked
+    }
+}
+
+/// Whether a single binder has just one covariant use in the original body (`sse.single_use`).
+fn single_use(g: &[GNode], b: u32) -> bool
+    ensures { result ≡ sse.single_use g.now b }
+{
+    let i = b as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, h) => {
+            let o = occurs(g.len(), g, *h, 0, false);
+            (o.0 == 1) & (o.1 == 0)
+        }
+        _ => true,
+    }
+}
+
+/// A later bound mentioning T can mask the diagonal in (S,T,T) where
+/// S<:T. Count uses in the body alone as well (subtype.c:2009).
+fn body_ok(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, body: u32, env: &[u32]) -> bool
+    ensures { result ≡ sse.body_ok store.now ds.now g.now b body env.now }
+{
+    match env.split_first() {
+        None => true,
+        Some((v, vs)) => {
+            let h = under(g, b);
+            // The peeled body is below the remaining binders.
+            let o = occurs(g.len().saturating_sub(vs.len()), g, body, vs.len(), false);
+            let ok = is_leaf(store, ds, *v) | diagonal(g, h) | !((1 < o.0) & (o.1 == 0));
+            ok & body_ok(store, ds, g, h, body, vs)
+        }
+    }
+}
+
+// ---- A choice that no values can save (#1485)
+
+/// Whether some element pair of `xs` and `ys`, in step, clashes in `f` steps (`sse.some_clash`).
+fn clash_list(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], ys: &[u32]) -> bool
+    requires { length xs.now ≤ length ys.now }
+    ensures { result ≡ sse.some_clash (λ y x. sse.clash f store.now ds.now g.now y x) xs.now ys.now }
+{
+    let mut acc = false;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = clash(f, store, ds, g, ys[i], xs[i]) | acc;
+    }
+    acc
+}
+
+/// Whether a closed type's node has no tuple among its values (`sse.no_tuple`).
+fn no_tuple(n: &Node) -> bool
+    ensures { result ≡ sse.no_tuple n.now }
+{
+    match n {
+        Node::Nominal(d) => *d != ANYTYPE,
+        Node::TypeOf(_) => true,
+        Node::TypeEgal(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether no supertype of a closed type's node is an instance of type name `w` (`sse.clash_app`).
+fn clash_app(ds: &[Decl], w: u32, n: &Node) -> bool
+    ensures { result ≡ sse.clash_app ds.now w n.now }
+{
+    match n {
+        Node::Nominal(d) => {
+            if *d == ANYTYPE {
+                return false;
+            }
+            match ancestor_of(ds.len(), ds, w, *d) {
+                Some(_) => false,
+                None => true,
+            }
+        }
+        Node::Tuple(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether the closed `c` misses the chosen body at `h` by its shape alone, in `f` steps down
+/// (`sse.clash`): no values of the binders make that choice hold.
+fn clash(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], c: u32, h: u32) -> bool
+    ensures { result ≡ sse.clash f store.now ds.now g.now c h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let j = c as usize;
+    if j >= store.len() {
+        return false;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::Closed(d) => !is_subtype(store, ds, c, *d),
+        GNode::GTuple(xs) => match &store[j] {
+            Node::Tuple(ys) => {
+                if ys.len() != xs.len() {
+                    return true;
+                }
+                clash_list(k, store, ds, g, xs, ys)
+            }
+            n => no_tuple(n),
+        },
+        GNode::GVararg(xs, _) => match &store[j] {
+            Node::Tuple(ys) => {
+                if ys.len() < xs.len() {
+                    return true;
+                }
+                clash_list(k, store, ds, g, xs, ys)
+            }
+            n => no_tuple(n),
+        },
+        GNode::App(w, _) => clash_app(ds, *w, &store[j]),
+        GNode::GTypeOf(_) => ordinary(&store[j]),
+        _ => false,
+    }
+}
+
+/// One try in a scratch copy of `g` (`sse.try_choice`). The binders stay around the chosen
+/// body so that its bounds and diagonal rule are checked too. `ar` gets the arities met.
+fn try_choice(lb: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, cs: &[usize], ar: &mut Vec<usize>) -> Trial
     requires { ar.old ≡ [] }
     ensures { (result, store.new, ar.new) ≡ sse.try_choice lb store.old ds.now g.now a b cs.now }
 {
     let f = g.len();
-    let mut ls: Vec<u32> = Vec::new();
-    let body = peel(f, g, b, &mut ls);
     let mut g2 = copy_store(g);
-    match choose_at(f, cs, body, ar, &mut g2) {
-        Some(c) => match guess_in(lb, store, ds, &g2, &ls, c, a) {
-            Some(env) => try_env(store, ds, g, &env, a, b),
-            None => Verdict::GaveUp,
-        },
-        None => Verdict::GaveUp,
+    match choose_at(f, cs, width(store, a), b, ar, &mut g2) {
+        Some(c) => {
+            let mut ls: Vec<u32> = Vec::new();
+            let body = peel(g2.len(), &g2, c, &mut ls);
+            if !ar.is_empty() {
+                if clash(g2.len(), store, ds, &g2, a, body) {
+                    return Trial::Miss(true);
+                }
+            }
+            let (guess, split, pins, covs) = guess_in(lb, store, ds, &g2, &ls, body, a);
+            let (guess, covs) = match guess {
+                Some(env) => if split {
+                    (Some(env), covs)
+                } else {
+                    let empty: Vec<u32> = Vec::new();
+                    match resolve(store, ds, &g2, b, &pins, &covs, &empty, &env) {
+                        Some((vs, parts)) => (Some(vs), parts),
+                        None => (None, covs),
+                    }
+                },
+                None => (None, covs),
+            };
+            match guess {
+                Some(env) => {
+                    if !body_ok(store, ds, &g2, c, body, &env) {
+                        return Trial::Blocked;
+                    }
+                    // No union to choose: the only guess, as `sub_env` makes it.
+                    if ar.is_empty() {
+                        return if split { Trial::Candidate(env, Vec::new(), Vec::new()) } else { Trial::Candidate(env, pins, covs) };
+                    }
+                    if split {
+                        // Each left choice may need its own right one. A single binder that occurs
+                        // once has one value for them all; between two binders there is no telling.
+                        return if (env.len() < 2) & single_use(&g2, b) & settled(store, ds, &g2, c, &env, true) {
+                            Trial::Candidate(env, Vec::new(), Vec::new())
+                        } else {
+                            Trial::Miss(false)
+                        };
+                    }
+                    test_choice(store, ds, &g2, a, b, c, env, pins, covs)
+                }
+                None => Trial::Blocked,
+            }
+        }
+        None => Trial::Blocked,
     }
 }
 
-/// Tries from the choices `cs`, at most `k` of them (`sse.search_at`): the first verdict that isn't
-/// `GaveUp`, or `GaveUp` when the choices or the tries are spent.
-fn search_at(lb: usize, k: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, cs: &[usize]) -> Verdict
-    ensures { (result, store.new) ≡ sse.search_at lb k store.old ds.now g.now a b cs.now }
+/// Tries from the choices `cs`, at most `k` of them (`sse.search_at`). The first candidate is checked
+/// against the original `b`; if that fails, a later choice can't stand in for it.
+fn search_at(lb: usize, k: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, cs: &[usize]) -> (Verdict, Vec<Option<Param>>, Vec<Vec<u32>>)
+    ensures { ((result.0, store.new), (result.1, result.2)) ≡ sse.search_at lb k store.old ds.now g.now a b cs.now }
 {
     if k == 0 {
-        return Verdict::GaveUp;
+        return (Verdict::GaveUp, Vec::new(), Vec::new());
     }
     let mut ar: Vec<usize> = Vec::new();
     let v = try_choice(lb, store, ds, g, a, b, cs, &mut ar);
     match v {
-        Verdict::GaveUp => match next_at(cs, &ar) {
-            Some(cs2) => search_at(lb, k - 1, store, ds, g, a, b, &cs2),
-            None => Verdict::GaveUp,
+        Trial::Miss(certain) => match next_at(cs, &ar) {
+            Some(cs2) => {
+                let r = search_at(lb, k - 1, store, ds, g, a, b, &cs2);
+                if certain { r } else { (r.0, Vec::new(), Vec::new()) }
+            }
+            None => (Verdict::GaveUp, Vec::new(), Vec::new()),
         },
-        other => other,
+        Trial::Candidate(env, pins, covs) => (try_env(store, ds, g, &env, a, b), pins, covs),
+        Trial::Blocked => (Verdict::GaveUp, Vec::new(), Vec::new()),
     }
 }
 
 /// Whether closed `a` is below `b`, by `sub_env`'s guess on each choice of the unions in `b`'s body, at
 /// most `SEARCH_BUDGET` (256) tries, each matching at most as many choices of the unions in `a`
-/// (`sse.search`). A `Yes` keeps its promise (`lgse.search-ok`); it gives
-/// up where every try does, and never says `No` yet.
+/// (`sse.search`). A `Yes` has the very values that passed `check` on `b`. It gives up on a choice it
+/// can't judge, or when the choices or the budget run out, and never says `No`, which is `grefute`'s.
 pub fn search(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sse.search 256 store.old ds.now g.now a b }
+    ensures checked { sse.Certified ds.now g.now a b (result, store.new) }
 {
     let none: Vec<usize> = Vec::new();
-    search_at(SEARCH_BUDGET, SEARCH_BUDGET, store, ds, g, a, b, &none)
+    search_at(SEARCH_BUDGET, SEARCH_BUDGET, store, ds, g, a, b, &none).0
+}
+
+/// Do not choose between distinct representations of equal types.
+fn identity_ok(store: &[Node], g: &[GNode], b: u32, v: u32) -> bool
+    ensures { result ≡ sse.identity_ok store.now g.now b v }
+{
+    let o = occurs(g.len(), g, under(g, b), 0, false);
+    let i = v as usize;
+    let simple = if i < store.len() {
+        match &store[i] {
+            Node::Nominal(d) => *d != TYPEOFBOTTOM,
+            Node::Any => true,
+            Node::Tuple(_) => true,
+            Node::Union(_) => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
+    ((o.0 == 0) & (o.1 == 1)) | is_bottom(store, v) | simple
+}
+
+/// Each type on the left fits a type on the right.
+fn covered(store: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ sse.covered store.now ds.now xs.now ys.now }
+{
+    match xs.split_first() {
+        None => true,
+        Some((x, rest)) => crate::normal::any_sub(store, ds, *x, ys) & covered(store, ds, rest, ys),
+    }
+}
+
+/// Both directions of the finite join check, or the common widened kind.
+fn joined(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, v: u32, xs: &[u32]) -> bool
+    ensures { result ≡ sse.joined store.now ds.now g.now b v xs.now }
+{
+    let i = v as usize;
+    if i >= store.len() {
+        return false;
+    }
+    if let Some(d) = common_kind(store, g, b, xs) {
+        return match &store[i] {
+            Node::Nominal(k) => *k == d,
+            _ => false,
+        };
+    }
+    let single = [v];
+    let ys: &[u32] = match &store[i] {
+        Node::Union(zs) => zs,
+        _ => &single,
+    };
+    covered(store, ds, xs, &single) & covered(store, ds, ys, xs)
+}
+
+fn supplied(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, v: u32, pin: &Option<Param>, xs: &[u32]) -> bool
+    ensures { result ≡ sse.supplied store.now ds.now g.now b v pin.now xs.now }
+{
+    let i = v as usize;
+    match pin {
+        Some(Param::Ty(t)) => (*t == v) & identity_ok(store, g, b, v),
+        Some(Param::Declared(d)) => {
+            if i < store.len() {
+                match &store[i] {
+                    Node::Nominal(e) => (*d == *e) & identity_ok(store, g, b, v),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        Some(_) => false,
+        None => match xs.split_first() {
+            None => false,
+            Some(_) => !is_bottom(store, v) & joined(store, ds, g, b, v, xs),
+        },
+    }
+}
+
+/// Slots stay in binder order. A missing slot does not shift a later one.
+fn slots(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, pins: &[Option<Param>], covs: &[Vec<u32>], env: &[u32], out: &mut Vec<Option<u32>>)
+    ensures { out.new ≡ out.old ++ sse.slots store.now ds.now g.now b (pins.now, covs.now) env.now }
+{
+    if let Some((v, rest)) = env.split_first() {
+        let k = rest.len();
+        let none: Option<Param> = None;
+        let empty: Vec<u32> = Vec::new();
+        let pin = if k < pins.len() { &pins[k] } else { &none };
+        let xs: &[u32] = if k < covs.len() { &covs[k] } else { &empty };
+        let ok = supplied(store, ds, g, b, *v, pin, xs);
+        out.push(if ok { Some(*v) } else { None });
+        slots(store, ds, g, under(g, b), pins, covs, rest, out);
+    }
+}
+
+/// The readable part of the first checked environment. A missing value is a
+/// refusal at use. It says nothing about whether the method applies.
+pub fn static_slots(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Vec<Option<u32>>
+    ensures { (store.new, result) ≡ sse.static_slots 256 store.old ds.now g.now a b }
+{
+    let none: Vec<usize> = Vec::new();
+    let (v, pins, covs) = search_at(SEARCH_BUDGET, SEARCH_BUDGET, store, ds, g, a, b, &none);
+    let mut out: Vec<Option<u32>> = Vec::new();
+    if let Verdict::Yes(env) = v {
+        slots(store, ds, g, b, &pins, &covs, &env, &mut out);
+    }
+    out
 }
 
 // ---- Inner ∀s whose bounds close to one type (layer 4b, #1518)
@@ -388,6 +990,8 @@ fn eclose_args(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode
             GArg::GBool(b) => out.push(Param::BoolValue(*b)),
             GArg::GSym(x) => out.push(Param::SymValue(x.to_vec())),
             GArg::GSyms(x) => out.push(Param::Syms(copy_syms(x))),
+            GArg::GBits(d, x) => out.push(Param::Bits(*d, x.to_vec())),
+            GArg::GModule(d, x) => out.push(Param::ModuleValue(*d, x.to_vec())),
         }
         i += 1;
     }
@@ -593,7 +1197,7 @@ fn linfo(store: &[Node], ds: &[Decl], g: &[GNode], l: u32, u: u32, b: u32) -> Op
 
 /// The left run from `h`, at fuel `f`, its binders' facts pushed onto `inf` (`sse.lrun`): the facts, the
 /// body and its fuel. None where a bound isn't closed.
-fn lrun(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: Vec<(u32, u32, bool)>, h: u32) -> Option<(Vec<(u32, u32, bool)>, u32, usize)>
+pub fn lrun(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], inf: Vec<(u32, u32, bool)>, h: u32) -> Option<(Vec<(u32, u32, bool)>, u32, usize)>
     ensures { result ≡ sse.lrun f store.now ds.now g.now inf h }
 {
     if f == 0 {
@@ -691,7 +1295,7 @@ fn rclosed_var(cm: &[Option<u32>], k: u32) -> Option<u32>
 }
 
 /// Whether closed `d` is `Any` (`sse.is_top`).
-fn is_top(store: &[Node], d: u32) -> bool
+pub fn is_top(store: &[Node], d: u32) -> bool
     ensures { result ≡ sse.is_top store.now d }
 {
     let i = d as usize;
@@ -1303,7 +1907,7 @@ fn shift_map(tot: usize, c: usize, mg: &[usize], mp: &[usize]) -> Vec<usize>
 }
 
 /// The elements of the tuple at `h` (`sse.tuple_at`).
-fn tuple_at(g: &[GNode], h: u32) -> Option<Vec<u32>>
+pub fn tuple_at(g: &[GNode], h: u32) -> Option<Vec<u32>>
     ensures { result ≡ sse.tuple_at g.now h }
 {
     let i = h as usize;

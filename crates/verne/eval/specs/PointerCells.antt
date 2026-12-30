@@ -1,0 +1,203 @@
+-- A pointer into a heap cell (#3380, layer 3; ADR 0010 case 0007): `jl_value_ptr`, which
+-- `pointer_from_objref` calls and eval answers itself (`own_entry`), for a cell the codec reads and writes
+-- (the maintainer's answer to #3380's first question); and `pointerref` and `pointerset` through it, at the
+-- element's own width (`load`, `store`). The value kind and a pointer's integer are `Pointers.antt`'s.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌%◌
+from native.Bool use eqb, ltb, leb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Outcome, ok, thrown, refused, int, ptr, typ, ty_a, ref, identical, fixed, u64k
+from Rattle.types.types use builtins-TYPENAME_PTR, builtins-INT64, builtins-UINT64, Node, Decl, Param, Declared
+from Rattle.ir.specs use Foreign
+from Rattle.eval.specs.Process use Cell, Defs
+use Rattle.eval.specs.Foreign as fx
+use Rattle.base.specs.Hashing as hsh
+use Rattle.types.specs.Layout as sl
+use Rattle.types.specs.ValueHash as vh
+
+-- Whether declaration `d` is a `Ptr{T}`'s.
+abbrev pub ptr_decl : Defs → ℕ → Bool
+ptr_decl ds d = elim (get_elem? (Defs.decls ds) d) [
+  | some x ↦ eqb (Decl.wrapper x) builtins-TYPENAME_PTR
+  | none ↦ false
+]
+
+-- The declaration of a `Ptr{T}` declaration `d`'s element `T`, when `T` is declared.
+abbrev pub declared_of : Param → Option ℕ
+declared_of (Declared t) = some t
+declared_of p = none
+
+abbrev pub elem_decl : Defs → ℕ → Option ℕ
+elem_decl ds d = elim (get_elem? (Defs.decls ds) d) [
+  | some x ↦ cond (eqb (Decl.wrapper x) builtins-TYPENAME_PTR) (elim (get_elem? (Decl.params x) 0) [
+      | some p ↦ declared_of p
+      | none ↦ none
+    ]) none
+  | none ↦ none
+]
+
+-- A ccall's return type, when it is a `Ptr`'s: its declaration and name.
+abbrev pub ptr_type : Defs → Value → Option (ℕ × List ℕ)
+ptr_type ds (typ (ty_a k) n) = elim (get_elem? (Defs.store ds) k) [
+  | some x ↦ elim (fx.nominal_decl x) [
+      | some d ↦ cond (ptr_decl ds d) (some (d, n)) none
+      | none ↦ none
+    ]
+  | none ↦ none
+]
+ptr_type ds v = none
+
+-- What a pointer cast gives every evaluator (#3380 K2; ADR 0010 case 0007 as amended by Q2): a value of its
+-- own, or a question for the binding, the place a nonzero integer names, with the declaration and name of the
+-- `Ptr{T}` it is cast to (`cast_resolve`), or a cell's digits, with whether the integer is signed and the
+-- pointer's offset (`cast_address`).
+pub data Cast : Type 0 where
+  cast_value : Value → Cast
+  cast_resolve : ℕ → ℕ × List ℕ → Cast
+  cast_address : Bool → ℕ → ℕ → Cast
+
+-- `bitcast(Ptr{T}, k)` of an integer `k`, the `Ptr{T}` named by the type `t` in the definitions `ds`: 0 is
+-- `C_NULL`, a pointer into no cell, pure (case 0007: "the null pointer is a value of its own"); any other
+-- integer the binding's to resolve. None for a `t` that is no `Ptr`'s.
+abbrev pub int_cast : Defs → Value → ℕ → Option Cast
+int_cast ds t k = elim (ptr_type ds t) [
+  | some dn ↦ cond (eqb k 0) (some (cast_value (ptr dn.0 none 0 dn.1))) (some (cast_resolve k dn))
+  | none ↦ none
+]
+
+-- `bitcast(T, x)` as a pointer cast: `bitcast(Int, p)` or `bitcast(UInt, p)` of a pointer into cell `c` at
+-- offset `o` asks for `c`'s digits; an `Int` or a `UInt` cast to a `Ptr{T}` is `int_cast`'s. None for any
+-- other cast, which the builtin answers.
+abbrev pub cast_of : Defs → Value → Value → Option Cast
+cast_of ds (typ (ty_a h) tn) (ptr d (some c) o pn) = cond (eqb h builtins-INT64) (some (cast_address true c o))
+  (cond (eqb h builtins-UINT64) (some (cast_address false c o)) none)
+cast_of ds t (int k) = int_cast ds t k
+cast_of ds t (fixed u64k k) = int_cast ds t k
+cast_of ds t x = none
+
+-- `pointer_from_objref`'s object as a pointer of declaration `d`, named `n` (the maintainer's answer to
+-- #3380's first question): a mutable instance's cell at offset 0, when the codec reads and writes it; any
+-- other object refused, code 4825.
+abbrev pub objref : Defs → List Cell → ℕ → List ℕ → Value → Outcome
+objref ds h d n (ref e c m) = elim (get_elem? h c) [
+  | some x ↦ cond (fx.codec_cell ds x) (ok (ptr d (some c) 0 n)) (thrown (refused 4825))
+  | none ↦ thrown (refused 4825)
+]
+objref ds h d n v = thrown (refused 4825)
+
+-- `jl_value_ptr` of `k` arguments and the operands (the library's, the return type's, the argument type's,
+-- the argument's, and the roots'): `objref` of the argument as a pointer of the return type. A return type
+-- that isn't a `Ptr`'s, or another count, is refused, code 4826.
+abbrev pub value_ptr : Defs → List Cell → ℕ → List Value → Outcome
+value_ptr ds h k (l ∷ rt ∷ at ∷ x ∷ vs) = cond (eqb k 1) (elim (ptr_type ds rt) [
+  | some dn ↦ objref ds h dn.0 dn.1 x
+  | none ↦ thrown (refused 4826)
+]) (thrown (refused 4826))
+value_ptr ds h k vs = thrown (refused 4826)
+
+-- The foreign entries eval answers itself, as Julia's codegen does (ADR 0010's README): `jl_value_ptr`,
+-- which `pointer_from_objref` calls. None for any other, which goes to the binding.
+abbrev pub own_entry : Defs → List Cell → Foreign → List Value → Option Outcome
+own_entry ds h f vs = elim (Foreign.entry f) [
+  | some e ↦ cond (same e (bytes "jl_value_ptr")) (some (value_ptr ds h (Foreign.nargs f) vs)) none
+  | none ↦ none
+]
+
+-- Where the `i`th element of `k` bytes from offset `o` begins: `o + (i - 1) * k` mod 2^64, `i` an `Int`'s
+-- word, as `pointerref` and `pointerset` compute it.
+abbrev pub elem_offset : ℕ → ℕ → ℕ → ℕ
+elem_offset o i k = (o + ((i + 18446744073709551615) % 18446744073709551616) * k) % 18446744073709551616
+
+-- Whether one of the fields of types `ts`, at the offsets `os`, is `k` bytes at byte `x`.
+abbrev pub field_at : List Node → List ℕ → List ℕ → ℕ → ℕ → Bool
+field_at st [] os x k = false
+field_at st (t ∷ ts) [] x k = false
+field_at st (t ∷ ts) (o ∷ os) x k = elim (fx.field_decl st t) [
+  | some d ↦ (eqb o x && eqb (fx.bits_size d) k) || field_at st ts os x k
+  | none ↦ false
+]
+
+-- Whether cell `c`'s fields have one of `k` bytes at byte `x`, in the layout the codec reads it at.
+abbrev pub cell_field_at : Defs → Cell → ℕ → ℕ → Bool
+cell_field_at ds c x k = elim (get_elem? (Defs.decls ds) (Cell.decl c)) [
+  | some y ↦ elim (sl.fields_layout (Defs.store ds) (Defs.decls ds) (Decl.ftypes y)) [
+      | some l ↦ field_at (Defs.store ds) (Decl.ftypes y) (sl.Lay.offs l) x k
+      | none ↦ false
+    ]
+  | none ↦ false
+]
+
+-- A load of element type `t`, `k` bytes, at byte `x` of cell `c`: refused outside its bytes (4828), or where
+-- no field of that width begins (4829).
+abbrev pub load_at : Defs → Cell → ℕ → ℕ → ℕ → Outcome
+load_at ds c t x k = elim (fx.cell_bytes ds c) [
+  | some ys ↦ cond (leb (x + k) (length ys))
+      (cond (cell_field_at ds c x k) (elim (fx.bits_value t (hsh.le ys x k)) [
+        | some v ↦ ok v
+        | none ↦ thrown (refused 4829)
+      ]) (thrown (refused 4829)))
+      (thrown (refused 4828))
+  | none ↦ thrown (refused 4829)
+]
+
+-- The width of a `Ptr`'s element type `t` the codec reads: from 1 to 16 bytes.
+abbrev pub read_width : ℕ → Bool
+read_width t = ltb 0 (fx.bits_size t) && leb (fx.bits_size t) 16
+
+-- `pointerref(p, i, align)` (ADR 0010 case 0007): the `i`th element of `p`'s type, read at its own width
+-- from the cell `p` points into. A pointer into no cell is refused (4827), as is an element type the codec
+-- doesn't read (4829), and any other arguments (4830).
+abbrev pub load : Defs → List Cell → List Value → Outcome
+load ds h (ptr d (some c) o n ∷ int i ∷ a ∷ []) = elim (elem_decl ds d) [
+  | some t ↦ cond (read_width t) (elim (get_elem? h c) [
+      | some x ↦ load_at ds x t (elem_offset o i (fx.bits_size t)) (fx.bits_size t)
+      | none ↦ thrown (refused 4827)
+    ]) (thrown (refused 4829))
+  | none ↦ thrown (refused 4829)
+]
+load ds h (ptr d none o n ∷ int i ∷ a ∷ []) = thrown (refused 4827)
+load ds h vs = thrown (refused 4830)
+
+-- Whether a value read back is the value `v` written: `v` is of the element type.
+abbrev pub reads_as : Option Value → Value → Bool
+reads_as (some w) v = identical w v
+reads_as none v = false
+
+-- Cell `c` with the value `v`, of element type `t` and `k` bytes, written at byte `x` of its bytes `ys`: none
+-- for a value that isn't of type `t` (its bytes don't read back as itself), or a cell that can't take them.
+abbrev pub written : Defs → Cell → ℕ → List ℕ → ℕ → ℕ → Value → Option Cell
+written ds c t ys x k v = elim (vh.img 65 (Defs.store ds) (Defs.decls ds) v) [
+  | some w ↦ cond (eqb (length w.0) k && reads_as (fx.bits_value t (hsh.le w.0 0 k)) v) (fx.decode ds c (fx.patch ys x w.0)) none
+  | none ↦ none
+]
+
+-- A store of `v` through the pointer `p`, of element type `t` and `k` bytes, at byte `x` of cell `c` in the
+-- heap `h`: `p`, and the cell read back with `v`'s bytes there. Refused as `load_at` refuses, for a cell past
+-- the heap (4827), and for a value that isn't of type `t` (4829).
+abbrev pub store_at : Defs → List Cell → ℕ → ℕ → ℕ → ℕ → Value → Value → Outcome × List Cell
+store_at ds h c t x k p v = elim (get_elem? h c) [
+  | some y ↦ elim (fx.cell_bytes ds y) [
+      | some ys ↦ cond (leb (x + k) (length ys))
+          (cond (cell_field_at ds y x k) (elim (written ds y t ys x k v) [
+            | some y2 ↦ (ok p, set h c y2)
+            | none ↦ (thrown (refused 4829), h)
+          ]) (thrown (refused 4829), h))
+          (thrown (refused 4828), h)
+      | none ↦ (thrown (refused 4829), h)
+    ]
+  | none ↦ (thrown (refused 4827), h)
+]
+
+-- `pointerset(p, v, i, align)` (ADR 0010 case 0007): `v` written as the `i`th element of `p`'s type, at its
+-- own width, into the cell `p` points into, and `p` returned. Refused as `load` refuses.
+abbrev pub store : Defs → List Cell → List Value → Outcome × List Cell
+store ds h (ptr d (some c) o n ∷ v ∷ int i ∷ a ∷ []) = elim (elem_decl ds d) [
+  | some t ↦ cond (read_width t) (store_at ds h c t (elem_offset o i (fx.bits_size t)) (fx.bits_size t) (ptr d (some c) o n) v) (thrown (refused 4829), h)
+  | none ↦ (thrown (refused 4829), h)
+]
+store ds h (ptr d none o n ∷ v ∷ int i ∷ a ∷ []) = (thrown (refused 4827), h)
+store ds h vs = (thrown (refused 4830), h)

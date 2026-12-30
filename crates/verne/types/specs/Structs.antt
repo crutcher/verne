@@ -23,11 +23,14 @@ from Rattle.types.specs.Instances use instance_of, first_misfit
 from Rattle.types.specs.Show use braced
 from Rattle.types.specs.Premises use params_all
 from Rattle.types.specs.GStore use put_g, abstract_body, union_all, no_free
-from Rattle.types.specs.GSettle use TSt, subst_g
+from Rattle.types.specs.GSettle use TSt, subst_g, with_ds
+use Rattle.types.specs.GSettle as sgs
+from Rattle.types.types use gsettle-Settle, Declined
 from Rattle.types.specs.Templates use canon_node, canonical, sup_ok, is_none
 from Rattle.types.types use Ty
 from Rattle.types.specs.Nodes use is_tuple_node
-from Rattle.facts.specs.Lemmas.State use Step, done, stop, step_value
+from Rattle.types.specs.Order use struct_flags
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, step_value, St, bind
 
 -- Declared type name `k`'s wrapper: `TYPENAME_COUNT + k`, after the builtin type names; none from
 -- `NO_WRAPPER` on.
@@ -102,13 +105,14 @@ sup_node n = none
 abbrev pub sup_decl : List Node → ℕ → Option ℕ
 sup_decl st a = elim (get_elem? st a) [ | some n ↦ sup_node n | none ↦ none ]
 
--- The instance's declaration: named as Julia prints it (`P{Int64}`), mutable (flag 4) as its type name is.
+-- The instance's declaration: named as Julia prints it (`P{Int64}`), its flags and size from its field
+-- types (`struct_flags`, #3260): mutable (flag 4) as its type name is, or isbits.
 abbrev pub struct_decl : List Node → List Decl → structs-TypeName → ℕ → List Param → ℕ → List ℕ → Decl
 struct_decl st ds tn w cs sup fts = record {
   name = structs-TypeName.name tn ++ braced st ds cs (length cs);
   sup = sup;
-  flags = cond (structs-TypeName.mutable tn) 4 0;
-  size = 0;
+  flags = (struct_flags st ds (structs-TypeName.mutable tn) fts).0;
+  size = (struct_flags st ds (structs-TypeName.mutable tn) fts).1;
   fields = structs-TypeName.fields tn;
   ftypes = fts;
   wrapper = w;
@@ -171,6 +175,31 @@ instantiate_struct fi supers names k ps s = elim (get_elem? names k) [
             | none ↦ (Unmade, s) ])
       | none ↦ (Unmade, s) ]
   | none ↦ (Unmade, s) ]
+
+-- ---- A declared type name over open parameters (#1236)
+
+-- The normalized arguments `ys`: all at Stage A, the instance at a `Closed` node; else each checked
+-- against the type name's bounds and an `App` node; declined for a full open store.
+abbrev pub struct_app : ℕ → List (Option ℕ) → List structs-TypeName → ℕ → structs-TypeName → ℕ → List gstore-GArg → St TSt gsettle-Settle ℕ
+struct_app fi supers names k tn w ys s = cond (ltb (length s.2) (2 ^ 32))
+  (elim (sgs.params_from s.2 [] ys) [
+    | some ps ↦ with_ds (instantiate_struct fi supers names k ps s).1.1
+        (sgs.found_closed (instantiate_struct fi supers names k ps s).0
+          ((instantiate_struct fi supers names k ps s).1.0, (instantiate_struct fi supers names k ps s).1.2))
+    | none ↦ with_ds s.1 (sgs.app_bounded s.1 (structs-TypeName.bounds tn) w ys (s.0, s.2)) ])
+  (stop Declined, s)
+
+-- Declared type name `k` applied to `xs`, as Julia's `jl_apply_type` does it: each type argument
+-- normalized, then `struct_app`; declined for a type name not declared or another count of parameters.
+abbrev pub apply_struct_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → List structs-TypeName → ℕ → List gstore-GArg
+    → St TSt gsettle-Settle ℕ
+apply_struct_g fi supers tv names k xs s = elim (get_elem? names k) [
+  | some tn ↦ elim (wrapper_of k) [
+      | some w ↦ cond (eqb (length xs) (length (structs-TypeName.vars tn)) && eqb (length xs) (length (structs-TypeName.bounds tn)))
+          (bind (sgs.norm_params fi supers tv xs) (struct_app fi supers names k tn w) s)
+          (stop Declined, s)
+      | none ↦ (stop Declined, s) ]
+  | none ↦ (stop Declined, s) ]
 
 -- ---- Declaring a type name (#1236, layer 2)
 
@@ -261,24 +290,31 @@ abbrev pub named : List ℕ → Bool → List (List ℕ) → List structs-Var �
 named name mutable fields vs st fts = record {
   name = name; vars = var_names vs; bounds = var_bounds vs; sup = st; mutable = mutable; fields = fields; ftypes = fts }
 
+-- The supertype's template (#1236): its handle in the open store, each parameter abstracted, as a field
+-- type's is (`Ref{T}`, `AbstractArray{T, 1}`; a closed one as it is).
+abbrev pub sup_template : List structs-Var → Value → List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
+sup_template vs sup g = elim (step_value (g_handle sup g).0) [
+  | some h ↦ template vs h (g_handle sup g).1
+  | none ↦ (stop tt, (g_handle sup g).1) ]
+
 -- `struct name{ps…} <: sup` with fields `fields` of types `ts`: the wrapper's handle, the open store and the
 -- type names after.
-abbrev pub declare_name : List (List ℕ × ℕ × ℕ) → List ℕ → Bool → ℕ → List (List ℕ) → List Value → List Value
+abbrev pub declare_name : List (List ℕ × ℕ × ℕ) → List ℕ → Bool → Value → List (List ℕ) → List Value → List Value
     → List gstore-GNode × List structs-TypeName → Step ⊤ ℕ × (List gstore-GNode × List structs-TypeName)
 declare_name tv name mutable sup fields ts ps (g, names) = elim (wrapper_of (length names)) [
   | some w ↦ elim (vars_from g tv [] ps) [
-      | some vs ↦ elim (step_value (put_g (Closed sup) g).0) [
-          | some st ↦ elim (step_value (templates_from vs [] ts (put_g (Closed sup) g).1).0) [
+      | some vs ↦ elim (step_value (sup_template vs sup g).0) [
+          | some st ↦ elim (step_value (templates_from vs [] ts (sup_template vs sup g).1).0) [
               | some fts ↦
-                  let g3 = (templates_from vs [] ts (put_g (Closed sup) g).1).1 in
+                  let g3 = (templates_from vs [] ts (sup_template vs sup g).1).1 in
                   elim (step_value (put_g (App w (var_args vs)) g3).0) [
                     | some body ↦ elim (step_value (bind_all vs body (put_g (App w (var_args vs)) g3).1).0) [
                         | some wh ↦ (done wh, ((bind_all vs body (put_g (App w (var_args vs)) g3).1).1,
                             names ++ (named name mutable fields vs st fts ∷ [])))
                         | none ↦ (stop tt, ((bind_all vs body (put_g (App w (var_args vs)) g3).1).1, names)) ]
                     | none ↦ (stop tt, ((put_g (App w (var_args vs)) g3).1, names)) ]
-              | none ↦ (stop tt, ((templates_from vs [] ts (put_g (Closed sup) g).1).1, names)) ]
-          | none ↦ (stop tt, ((put_g (Closed sup) g).1, names)) ]
+              | none ↦ (stop tt, ((templates_from vs [] ts (sup_template vs sup g).1).1, names)) ]
+          | none ↦ (stop tt, ((sup_template vs sup g).1, names)) ]
       | none ↦ (stop tt, (g, names)) ]
   | none ↦ (stop tt, (g, names)) ]
 

@@ -9,7 +9,7 @@ use base::print;
 use bigfloat::{BigFloat, Mode};
 use bigint::{BigInt, Division};
 use nat::Nat;
-use base::values::{self, same as identical, string, Exception, Outcome, TyRef, Value};
+use base::values::{self, same as identical, string, Exception, OpenKind, Outcome, TyRef, Value};
 use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
 use lexer::widths::{char_count, text_width};
@@ -19,7 +19,7 @@ use crate::chars;
 use crate::classes;
 use crate::parse;
 use crate::candidates;
-use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32, INTEGER, STRING, BIGINT, BIGFLOAT};
+use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, EXPR, QUOTENODE, LINENUMBERNODE, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32, INTEGER, STRING, BIGINT, BIGFLOAT};
 use types::type_of::declare_function;
 use types::build_ids::{MODULE_BASE, MODULE_CORE};
 use types::{Decl, NO_WRAPPER};
@@ -46,13 +46,22 @@ pub fn fn_module(k: u64) -> u32
 
 
 /// The name operation `k`'s function's type is declared with (`b.decl_name`, #2065): its name, but
-/// `Base.indexed_iterate` for the table's one function that Base doesn't export, as rc1 shows it
-/// (`typeof(Base.indexed_iterate)`).
+/// `Base.indexed_iterate`, `Base.diff_names` and `Core.get_binding_type` (#2975) for the table's functions that
+/// Base and Core don't export, as rc1 shows them (`typeof(Base.indexed_iterate)`).
 fn decl_name(k: u64) -> &'static [u8]
     ensures { result.now ≡ b.decl_name k }
 {
     if ops::is_indexed_iterate(k) {
         return b"Base.indexed_iterate";
+    }
+    if ops::is_get_binding_type(k) {
+        return b"Core.get_binding_type";
+    }
+    if ops::is_diff_names(k) {
+        return b"Base.diff_names";
+    }
+    if ops::is_sizeof(k) {
+        return b"Core.sizeof";
     }
     canon(k)
 }
@@ -106,7 +115,7 @@ pub const INTRINSIC_DECL: u64 = COUNT as u64 + OPS;
 
 /// Whether declaration `d` is `Core.IntrinsicFunction`'s (`b.is_intrinsic_decl`): a test by name, so that a
 /// proof's goal is `if-is_intrinsic_decl`, never a number that moves with `OPS` (#1766).
-fn is_intrinsic_decl(d: u32) -> bool
+pub fn is_intrinsic_decl(d: u32) -> bool
     ensures { result ≡ b.is_intrinsic_decl d }
 {
     d as u64 == INTRINSIC_DECL
@@ -216,6 +225,20 @@ fn where_type_op(h: u32) -> u64
         ops::OP_BIGINT
     } else if h == BIGFLOAT {
         ops::OP_BIGFLOAT
+    } else {
+        quoted_type_op(h)
+    }
+}
+
+/// The constructor that `QuoteNode`'s and `LineNumberNode`'s values run (`b.quoted_type_op`, #1446); else
+/// `kind_op`'s.
+fn quoted_type_op(h: u32) -> u64
+    ensures { result ≡ b.quoted_type_op h }
+{
+    if h == QUOTENODE {
+        ops::OP_QUOTENODE
+    } else if h == LINENUMBERNODE {
+        ops::OP_LINENUMBERNODE
     } else {
         kind_op(h)
     }
@@ -351,9 +374,6 @@ fn reported(o: u64, vs: Vec<Value>) -> (Vec<u8>, Vec<Value>)
     if n == 2 {
         if ops::is_lt(o) | ops::is_le(o) {
             return (lit(b"isless"), vs);
-        }
-        if ops::is_gt(o) | ops::is_ge(o) {
-            return (lit(b"isless"), pair_of(&vs[1], &vs[0]));
         }
         if ops::is_indexed_iterate(o) {
             return (lit(b"iterate"), one_of(&vs[0]));
@@ -503,11 +523,10 @@ fn plus_bool(a: &Value, c: &Value) -> Option<f64>
 fn floats(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
     ensures { result ≡ b.floats o name.now a.now c.now }
 {
-    if (ops::OP_LT <= o) & (o <= ops::OP_GE) {
-        let cmp = if ops::OP_GT <= o { float_cmp(c, a) } else { float_cmp(a, c) };
-        return match cmp {
+    if ops::is_lt(o) | ops::is_le(o) {
+        return match float_cmp(a, c) {
             Some((below, same_value)) => {
-                Outcome::Ok(Value::Bool(if ops::is_lt(o) | ops::is_gt(o) { below } else { below | same_value }))
+                Outcome::Ok(Value::Bool(if ops::is_lt(o) { below } else { below | same_value }))
             }
             None => method_error(name),
         };
@@ -816,12 +835,11 @@ fn exact_mp(v: &Value) -> Option<BigFloat>
     }
 }
 
-/// Whether an operation takes a `BigFloat` (`b.bigf_arith_op`): `+ - * /` and `< <= > >=`.
+/// Whether an operation takes a `BigFloat` (`b.bigf_arith_op`): `+ - * /`, `<` and `<=` (`>` and `>=` are Base's).
 fn bigf_arith_op(o: u64) -> bool
     ensures { result ≡ b.bigf_arith_op o }
 {
     ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o) | ops::is_divide(o) | ops::is_lt(o) | ops::is_le(o)
-        | ops::is_gt(o) | ops::is_ge(o)
 }
 
 /// An operation on two `BigFloat`s (`b.bigf_arith`): arithmetic at 256 bits, comparisons exactly.
@@ -840,10 +858,6 @@ fn bigf_arith(o: u64, x: &BigFloat, y: &BigFloat) -> Outcome
         Outcome::Ok(Value::Bool(x.lt(y)))
     } else if ops::is_le(o) {
         Outcome::Ok(Value::Bool(x.le(y)))
-    } else if ops::is_gt(o) {
-        Outcome::Ok(Value::Bool(y.lt(x)))
-    } else if ops::is_ge(o) {
-        Outcome::Ok(Value::Bool(y.le(x)))
     } else {
         Outcome::Thrown(Exception::Refused(1456))
     }
@@ -919,35 +933,69 @@ fn big_divs(o: u64, x: &BigInt, y: &BigInt) -> Outcome
     }
 }
 
-/// A shift of a `BigInt` by a count of any integer type, `<<` if `left` (`b.big_shift`): a negative count
-/// shifts the other way; a left shift by 2^24 bits or more is refused.
-fn big_shift(left: bool, x: &BigInt, c: &BigInt) -> Outcome
-    ensures { result ≡ b.big_shift left x.now c.now }
+/// Whether a shift's count is an `Unsigned` integer's value (`b.unsigned_count`).
+fn unsigned_count(v: &Value) -> bool
+    ensures { result ≡ b.unsigned_count v.now }
 {
-    let up = if left { !c.is_negative() } else { c.is_negative() };
+    match values::typed(v) {
+        Some((_, s, _)) => !s,
+        None => false,
+    }
+}
+
+/// Whether a shift count is outside the range rc1 converts it to before shifting (`b.count_out`): above
+/// `typemax(UInt)` for an `Unsigned` count, outside `Int`'s range for any other.
+fn count_out(unsigned: bool, c: &BigInt) -> bool
+    ensures { result ≡ b.count_out unsigned c.now }
+{
+    match c.magnitude().to_u64() {
+        Some(k) => {
+            if unsigned {
+                false
+            } else if c.is_negative() {
+                9223372036854775808 < k
+            } else {
+                9223372036854775808 <= k
+            }
+        }
+        None => true,
+    }
+}
+
+/// A shift `o` of a `BigInt` by a count of any integer type, `unsigned` if the count's type is
+/// (`b.big_shift`): a count out of range gives 0, or -1 for `<<` and `>>` as operators.jl says; otherwise a
+/// negative count shifts the other way, and a left shift by 2^24 bits or more is refused.
+fn big_shift(o: u64, unsigned: bool, x: &BigInt, c: &BigInt) -> Outcome
+    ensures { result ≡ b.big_shift o unsigned x.now c.now }
+{
+    if count_out(unsigned, c) {
+        let minus = x.is_negative() & (if ops::is_shl(o) { c.is_negative() } else { !c.is_negative() });
+        if !ops::is_ushr(o) & minus {
+            return big_value(BigInt::from_i64(-1));
+        }
+        return big_value(BigInt::zero());
+    }
+    let up = if ops::is_shl(o) { !c.is_negative() } else { c.is_negative() };
     let m = c.magnitude();
-    if up {
-        match m.to_u64() {
-            Some(k) => {
+    match m.to_u64() {
+        Some(k) => {
+            if up {
                 if k < 16777216 {
                     big_value(x.shl(k))
                 } else {
                     Outcome::Thrown(Exception::Refused(1453))
                 }
+            } else {
+                big_value(x.shr(k))
             }
-            None => Outcome::Thrown(Exception::Refused(1453)),
         }
-    } else {
-        match m.to_u64() {
-            Some(k) => big_value(x.shr(k)),
-            None => big_value(x.shr(18446744073709551615)),
-        }
+        None => Outcome::Thrown(Exception::Refused(1453)),
     }
 }
 
 /// Two integers, one a `BigInt`, promoted to `BigInt` (`b.big_ints`).
-fn big_ints(o: u64, name: &[u8], x: &BigInt, y: &BigInt) -> Outcome
-    ensures { result ≡ b.big_ints o name.now x.now y.now }
+fn big_ints(o: u64, name: &[u8], unsigned: bool, x: &BigInt, y: &BigInt) -> Outcome
+    ensures { result ≡ b.big_ints o name.now unsigned x.now y.now }
 {
     if ops::is_plus(o) {
         big_value(x.add(y))
@@ -964,15 +1012,11 @@ fn big_ints(o: u64, name: &[u8], x: &BigInt, y: &BigInt) -> Outcome
     } else if (ops::OP_DIV <= o) & (o <= ops::OP_CLD) {
         big_divs(o, x, y)
     } else if (ops::OP_SHL <= o) & (o <= ops::OP_USHR) {
-        big_shift(ops::is_shl(o), x, y)
+        big_shift(o, unsigned, x, y)
     } else if ops::is_lt(o) {
         Outcome::Ok(Value::Bool(x.less(y)))
     } else if ops::is_le(o) {
         Outcome::Ok(Value::Bool(!y.less(x)))
-    } else if ops::is_gt(o) {
-        Outcome::Ok(Value::Bool(y.less(x)))
-    } else if ops::is_ge(o) {
-        Outcome::Ok(Value::Bool(!x.less(y)))
     } else if ops::is_divide(o) {
         bigf_arith(o, &int_mp(x), &int_mp(y))
     } else {
@@ -980,31 +1024,15 @@ fn big_ints(o: u64, name: &[u8], x: &BigInt, y: &BigInt) -> Outcome
     }
 }
 
-/// Comparison `e` of an integer and a float, from the sign `s` of their difference (`b.big_float_cmp`).
-fn big_float_cmp(e: u64, s: i8) -> bool
-    ensures { result ≡ b.big_float_cmp e s }
+/// `<` (`strict`) or `<=` of an integer and a float, the float on the left when `swapped`, from the sign `s`
+/// of their difference (`b.big_float_cmp`).
+fn big_float_cmp(strict: bool, swapped: bool, s: i8) -> bool
+    ensures { result ≡ b.big_float_cmp strict swapped s }
 {
-    if e == 17 {
-        s < 0
-    } else if e == 18 {
-        !(0 < s)
-    } else if e == 19 {
-        0 < s
+    if swapped {
+        if strict { 0 < s } else { !(s < 0) }
     } else {
-        !(s < 0)
-    }
-}
-
-/// The comparison seen from the other side (`b.flip_cmp`).
-fn flip_cmp(o: u64) -> u64
-    requires { 17 ≤ o }
-    requires { o ≤ 20 }
-    ensures { result ≡ b.flip_cmp o }
-{
-    if o <= ops::OP_LE {
-        o + 2
-    } else {
-        o - 2
+        if strict { s < 0 } else { !(0 < s) }
     }
 }
 
@@ -1013,10 +1041,9 @@ fn flip_cmp(o: u64) -> u64
 fn big_float_op(o: u64, x: &BigInt, y: f64, swapped: bool) -> Outcome
     ensures { result ≡ b.big_float_op o x.now y swapped }
 {
-    if (ops::OP_LT <= o) & (o <= ops::OP_GE) {
-        let e = if swapped { flip_cmp(o) } else { o };
+    if ops::is_lt(o) | ops::is_le(o) {
         let s = x.cmp_f64(y);
-        Outcome::Ok(Value::Bool(float64::feq(y, y) & big_float_cmp(e, s)))
+        Outcome::Ok(Value::Bool(float64::feq(y, y) & big_float_cmp(ops::is_lt(o), swapped, s)))
     } else if ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o) | ops::is_divide(o) {
         if swapped {
             bigf_arith(o, &float_mp(y), &int_mp(x))
@@ -1038,7 +1065,7 @@ fn bigs(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
                 if (ops::OP_SHL <= o) & (o <= ops::OP_USHR) & !is_big(a) {
                     Outcome::Thrown(Exception::Refused(1450))
                 } else {
-                    big_ints(o, name, &x, &y)
+                    big_ints(o, name, unsigned_count(c), &x, &y)
                 }
             }
             None => match c {
@@ -1066,7 +1093,7 @@ fn big_unary(o: u64, name: &[u8], x: &BigInt) -> Outcome
         big_value(x.negate())
     } else if ops::is_bnot(o) {
         big_value(x.not())
-    } else if (ops::OP_EQ <= o) & (o <= ops::OP_GE) {
+    } else if (ops::OP_EQ <= o) & (o <= ops::OP_LE) {
         Outcome::Thrown(Exception::Refused(1450))
     } else {
         method_error(name)
@@ -1190,10 +1217,6 @@ fn ints(o: u64, name: &[u8], x: u64, y: u64) -> Outcome
         Outcome::Ok(Value::Bool(int64::less(x, y)))
     } else if ops::is_le(o) {
         Outcome::Ok(Value::Bool(!int64::less(y, x)))
-    } else if ops::is_gt(o) {
-        Outcome::Ok(Value::Bool(int64::less(y, x)))
-    } else if ops::is_ge(o) {
-        Outcome::Ok(Value::Bool(!int64::less(x, y)))
     } else if ops::is_divide(o) {
         Outcome::Ok(Value::Float(float64::fdiv(float64::to_float(x), float64::to_float(y))))
     } else {
@@ -1318,12 +1341,6 @@ fn typed_op(o: u64, name: &[u8], wa: u32, sa: bool, x: u128, wc: u32, sc: bool, 
     if ops::is_le(o) {
         return Outcome::Ok(Value::Bool(!ints::lt(wc, sc, y, wa, sa, x)));
     }
-    if ops::is_gt(o) {
-        return Outcome::Ok(Value::Bool(ints::lt(wc, sc, y, wa, sa, x)));
-    }
-    if ops::is_ge(o) {
-        return Outcome::Ok(Value::Bool(!ints::lt(wa, sa, x, wc, sc, y)));
-    }
     if ops::is_divide(o) {
         return quotient(wa, sa, x, wc, sc, y);
     }
@@ -1446,13 +1463,13 @@ fn concat_call(o: u64, vs: &[Value]) -> bool
 fn listed_rest(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.listed_rest o vs.now }
 {
-    if (ops::OP_LT <= o) & (o <= ops::OP_GE) {
+    if ops::is_lt(o) | ops::is_le(o) {
         if vs.len() != 2 {
             return false;
         }
         let k0 = candidates::kind_at(vs, 0);
         let k1 = candidates::kind_at(vs, 1);
-        return if o <= ops::OP_LE { candidates::listed_kinds(56, 2, k0, k1) } else { candidates::listed_kinds(56, 2, k1, k0) };
+        return candidates::listed_kinds(ops::OP_ISLESS, 2, k0, k1);
     }
     candidates::listed(o, vs)
 }
@@ -1463,7 +1480,7 @@ fn listed_rest(o: u64, vs: &[Value]) -> bool
 fn text_no_method(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.text_no_method o vs.now }
 {
-    candidates::in_mask(72620544152731646, o) & (texts_in(vs) & listed_rest(o, vs))
+    candidates::in_mask(4538784019611646, o) & (texts_in(vs) & listed_rest(o, vs))
 }
 
 /// A call of an operation that would answer a string or a character wrongly (`b.text_refusing`, #744):
@@ -1474,9 +1491,9 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
     ensures { result ≡ b.text_refusing name.now vs.now }
 {
     let o = op_of(name);
-    let reads = ops::is_eq(o) | ops::is_ne(o) | ops::is_egal(o) | ops::is_not_egal(o) | ops::is_println(o) | ops::is_print(o) | ops::is_tuple(o) | ops::is_string(o) | ops::is_repr(o) | ops::is_char(o)
+    let reads = ops::is_eq(o) | ops::is_egal(o) | ops::is_not_egal(o) | ops::is_println(o) | ops::is_print(o) | ops::is_tuple(o) | ops::is_string(o) | ops::is_repr(o) | ops::is_char(o)
         | ((ops::OP_FLOAT64 <= o) & (o <= ops::OP_BOOL)) | ((ops::OP_CODEUNIT <= o) & (o <= ops::OP_UINT128)) | ops::is_substring(o) | ops::is_string_ctor(o) | ((ops::OP_STRIP <= o) & (o <= ops::OP_CHOMP)) | class_op(o) | ops::is_textwidth(o) | ops::is_setindex(o)
-        | ops::is_parse(o) | ops::is_tryparse(o) | ops::is_throw(o)
+        | ops::is_parse(o) | ops::is_tryparse(o) | ops::is_throw(o) | quoted_op(o)
         | bound_op(o) | round_op(o);
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
@@ -1485,7 +1502,7 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
 fn ordering(o: u64) -> bool
     ensures { result ≡ b.ordering o }
 {
-    ((ops::OP_LT <= o) & (o <= ops::OP_GE)) | ops::is_isless(o)
+    ops::is_lt(o) | ops::is_le(o) | ops::is_isless(o)
 }
 
 /// A call of two arguments that reads strings or characters (`b.text_pair`).
@@ -1569,16 +1586,10 @@ fn bytes_less(a: &[u8], c: &[u8]) -> bool
 fn ordered_by(o: u64, l: bool, g: bool) -> bool
     ensures { result ≡ b.ordered_by o l g }
 {
-    if ops::is_lt(o) | ops::is_isless(o) {
-        return l;
-    }
     if ops::is_le(o) {
         return !g;
     }
-    if ops::is_gt(o) {
-        return g;
-    }
-    !l
+    l
 }
 
 /// A call of two arguments that reads strings or characters (`b.text_call2`): `isequal` of one is `===`.
@@ -1946,8 +1957,20 @@ fn widths_call(o: u64, vs: &[Value]) -> Outcome
     }
 }
 
+/// `Char(u::UInt32)` of `UInt32(x)`'s outcome (`b.char_of_u32`): the character, or `CodePointError`; an
+/// exception as it is.
+fn char_of_u32(r: Outcome) -> Outcome
+    ensures { result ≡ b.char_of_u32 r }
+{
+    match r {
+        Outcome::Ok(Value::UInt32(u)) => char_out(chars::char_of_point(u as u64)),
+        other => other,
+    }
+}
+
 /// `Char(x)` (`b.char_call`, #1582): of an `Int64` or a `Float64`, `Char(UInt32(x))`, with Julia's
-/// exceptions (#1643); of a `Bool`, its 0 or 1; of a character, itself; refused for anything else.
+/// exceptions (#1643); of a `Bool`, its 0 or 1; of a character, itself; of another integer type,
+/// `Char(UInt32(x))` (`to_kind`'s `InexactError`); refused for anything else.
 fn char_call(vs: &[Value]) -> Outcome
     ensures { result ≡ b.char_call vs.now }
 {
@@ -1959,7 +1982,10 @@ fn char_call(vs: &[Value]) -> Outcome
         Value::Float(x) => char_of_float(x),
         Value::Bool(k) => Outcome::Ok(Value::Char(if k { 16777216 } else { 0 })),
         Value::Char(c) => Outcome::Ok(Value::Char(c)),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => match values::typed(&vs[0]) {
+            Some((w, s, x)) => char_of_u32(to_kind(ops::OP_UINT32, w, s, x, &vs[0])),
+            None => Outcome::Thrown(Exception::Unsupported),
+        },
     }
 }
 
@@ -2659,12 +2685,8 @@ fn ordered(o: u64, a: &Value, c: &Value) -> Outcome
 {
     if ops::is_lt(o) {
         less(a, c)
-    } else if ops::is_gt(o) {
-        less(c, a)
-    } else if ops::is_le(o) {
-        or_equal(a, c, less(a, c))
     } else {
-        or_equal(c, a, less(c, a))
+        or_equal(a, c, less(a, c))
     }
 }
 
@@ -2698,17 +2720,29 @@ fn power(name: &[u8], a: &Value, c: &Value) -> Outcome
     }
 }
 
+/// An open type that isn't a variable (`b.open_type`, #3301): rc2's `==` on it is `jl_types_equal`, mutual
+/// subtyping, which egal decides only where it holds.
+pub(crate) fn open_type(v: &Value) -> bool
+    ensures { result ≡ b.open_type v.now }
+{
+    match v {
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => false,
+        Value::Type(TyRef::TyG(_, _, _), _) => true,
+        _ => false,
+    }
+}
+
 pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
     ensures { result ≡ b.binary o name.now a.now c.now }
 {
     if ops::is_pow(o) {
         power(name, a, c)
-    } else if (ops::is_eq(o) | ops::is_ne(o)) & wide_float(a, c) {
+    } else if ops::is_eq(o) & wide_float(a, c) {
         Outcome::Thrown(Exception::Unsupported)
+    } else if ops::is_eq(o) & (open_type(a) | open_type(c)) & !identical(a, c) {
+        Outcome::Thrown(Exception::Refused(1471))
     } else if ops::is_eq(o) {
         Outcome::Ok(Value::Bool(equal(a, c)))
-    } else if ops::is_ne(o) {
-        Outcome::Ok(Value::Bool(!equal(a, c)))
     } else if ops::is_egal(o) {
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if ops::is_not_egal(o) {
@@ -2719,7 +2753,7 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         bigs(o, name, a, c)
     } else if (ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o)) & (is_range(a) | is_range(c)) {
         Outcome::Thrown(Exception::Unsupported)
-    } else if ((ops::OP_LT <= o) & (o <= ops::OP_GE)) & (is_seq(a) | is_seq(c)) {
+    } else if (ops::is_lt(o) | ops::is_le(o)) & (is_seq(a) | is_seq(c)) {
         ordered(o, a, c)
     } else if is_fixed(a) | is_fixed(c) {
         fixeds(o, name, a, c)
@@ -2909,7 +2943,7 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
         }
     } else if (ops::OP_FLOAT64 <= o) & (o <= ops::OP_BOOL) {
         convert(o, name, a)
-    } else if (ops::OP_EQ <= o) & (o <= ops::OP_GE) {
+    } else if (ops::OP_EQ <= o) & (o <= ops::OP_LE) {
         Outcome::Thrown(Exception::Unsupported)
     } else {
         method_error(name)
@@ -2991,13 +3025,13 @@ fn print_all(out: &mut Vec<u8>, vs: &[Value])
 }
 
 /// The module's printed name, when a one-field instance named `n` whose field is `x` is a module's
-/// `Base.IncludeInto` (`b.into_or`, #2355).
+/// `Base.IncludeInto`, its own `include` (`b.into_or`, #2355): not Base's (a function) or Core's (none).
 fn into_name(n: &[u8], x: &Value) -> Option<Vec<u8>>
     ensures { result ≡ b.into_name n.now x.now }
 {
     match x {
-        Value::Module(_, m) => {
-            if same(n, b"Base.IncludeInto") { Some(m.as_ref().clone()) } else { None }
+        Value::Module(k, m) => {
+            if same(n, b"Base.IncludeInto") & !((*k == 1) | (*k == 2)) { Some(m.as_ref().clone()) } else { None }
         }
         _ => None,
     }
@@ -3040,8 +3074,14 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
                         out.push(41);
                     }
                 } else {
-                    out.extend_from_slice(n);
-                    print_value(out, t);
+                    // Base's `missing` (#3194), as rc1's `show(io::IO, x::Missing)` writes it.
+                    let missing = (xs.len() == 0) & same(n, b"Missing");
+                    if missing {
+                        out.extend_from_slice(b"missing");
+                    } else {
+                        out.extend_from_slice(n);
+                        print_value(out, t);
+                    }
                 }
             }
             _ => {
@@ -3090,6 +3130,16 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::BigInt(x) => print::print_bigint(out, x.as_ref()),
         // A `BigFloat` (#1450): Julia's `string(x)`, numtext's.
         Value::BigFloat(x) => print::print_bigfloat(out, x.as_ref()),
+        // An unset field's slot (#3214): `#undef`, as rc1's `show` of a struct writes it.
+        Value::Undef => out.extend_from_slice(b"#undef"),
+        // A pointer (#3380): its type, then its offset as 16 hex digits, as rc2's `show_default` writes a
+        // primitive (`Ptr{Int64}(0x0000000000000008)`). One into a cell has no address yet (layer 4).
+        Value::Ptr(_, o, _) => {
+            values::type_of(v, out);
+            out.push(40);
+            print::show_hex(out, 16, *o as u128);
+            out.push(41);
+        }
     }
 }
 
@@ -3699,6 +3749,14 @@ fn index_end(at_first: bool, name: &[u8], vs: &[Value]) -> Outcome
     }
 }
 
+/// Core's `TypeError` for a field argument that is neither an `Int64` nor a `Symbol` (`b.field_type_error`,
+/// #2628, #3352), from builtin `f`.
+pub(crate) fn field_type_error(f: &[u8], w: &Value) -> Outcome
+    ensures { result ≡ b.field_type_error f.now w.now }
+{
+    Outcome::Thrown(Exception::TypeErrorIn(Box::new(f.to_vec()), Box::new(Vec::new()), Box::new(b"Union{Int64, Symbol}".to_vec()), Box::new(w.clone())))
+}
+
 /// `getfield` (`b.field_of`).
 fn field_of(name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.field_of name.now vs.now }
@@ -3709,7 +3767,8 @@ fn field_of(name: &[u8], vs: &[Value]) -> Outcome
     match &vs[0] {
         Value::Tuple(xs) => match &vs[1] {
             Value::Int(k) => element(xs, *k),
-            other => Outcome::Thrown(Exception::TypeError(other.clone())),
+            Value::Symbol(_) => Outcome::Thrown(Exception::Refused(1482)),
+            other => field_type_error(b"getfield", other),
         },
         _ => Outcome::Thrown(Exception::Unsupported),
     }
@@ -4328,8 +4387,8 @@ fn call_plain(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures printed { out.new ≡ out.old ++ b.printed_plain name.now vs.now }
 {
     let o = op_of(name);
-    if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) {
-        return Outcome::Thrown(Exception::Unsupported);
+    if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) | code_refusing(o, vs) {
+        return Outcome::Thrown(refusal(o, vs));
     }
     let k = big_refusal(o, vs);
     if k == 1450 {
@@ -4464,7 +4523,24 @@ fn kind_refusing(o: u64, vs: &[Value]) -> bool
         | ((ops::is_rem(o) | ops::is_mod(o)) & (c == 3))
         | ((ops::is_minus(o) | ops::is_mod(o) | ops::is_divide(o)) & ((a == 1) | (c == 1)))
         | ((ops::is_plus(o) | ops::is_times(o)) & !plain)
-        | ((ops::OP_LT <= o) & (o <= ops::OP_GE) & (a == 4) & (c == 4))
+        | ((ops::is_lt(o) | ops::is_le(o)) & (a == 4) & (c == 4))
+        | ops::is_vect(o)
+}
+
+/// What a refused call throws (`b.refusal`, #2544): `[…]` and `T[…]` with codes of their own, until vectors
+/// are values (#2060, #2061).
+fn refusal(o: u64, vs: &[Value]) -> Exception
+    ensures { result ≡ b.refusal o vs.now }
+{
+    if code_refusing(o, vs) {
+        Exception::Refused(1480)
+    } else if ops::is_vect(o) {
+        Exception::Refused(1017)
+    } else if ops::is_getindex(o) & (kind0(vs) == 3) {
+        Exception::Refused(1018)
+    } else {
+        Exception::Unsupported
+    }
 }
 
 /// Whether a value holds a mutable instance (`b.has_ref`, #740).
@@ -4531,7 +4607,7 @@ fn holds_in(vs: &[Value]) -> u64
 fn big_arith(o: u64) -> bool
     ensures { result ≡ b.big_arith o }
 {
-    ((ops::OP_PLUS <= o) & (o <= ops::OP_USHR)) | ((ops::OP_LT <= o) & (o <= ops::OP_GE)) | ops::is_bnot(o) | ops::is_divide(o)
+    ((ops::OP_PLUS <= o) & (o <= ops::OP_USHR)) | ops::is_lt(o) | ops::is_le(o) | ops::is_bnot(o) | ops::is_divide(o)
 }
 
 /// Whether a value holds a `BigInt` inside a tuple or an instance (`b.nested_hold`).
@@ -4566,7 +4642,7 @@ fn big_refusal(o: u64, vs: &[Value]) -> u64
     if big_ctor(o) {
         return if vs.len() == 1 { 0 } else { 1454 };
     }
-    let reads = ops::is_eq(o) | ops::is_ne(o) | ops::is_egal(o) | ops::is_not_egal(o) | ops::is_println(o) | ops::is_print(o) | ops::is_tuple(o) | ops::is_getfield(o) | ops::is_typeof(o)
+    let reads = ops::is_eq(o) | ops::is_egal(o) | ops::is_not_egal(o) | ops::is_println(o) | ops::is_print(o) | ops::is_tuple(o) | ops::is_getfield(o) | ops::is_typeof(o)
         | ops::is_isa(o) | ops::is_string(o) | ops::is_repr(o) | ops::is_throw(o);
     if reads {
         // `getfield` of a `BigFloat` reads its MPFR fields, which Verne doesn't have (#1450).
@@ -4615,6 +4691,11 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
 {
     let o = op_of(name);
     if o == 0 {
+        // No builtin by this name: a stand-in retired to Base's source (#2748), which a tree evaluator, with
+        // no method bodies, reaches by name (`e.test`'s `a > b`); Base exports it, so refused as R2500.
+        if crate::base_names::is_base_export(name) {
+            return Outcome::Thrown(Exception::Refused(2500));
+        }
         return Outcome::Thrown(Exception::Unsupported);
     }
     if ops::is_println(o) | ops::is_print(o) {
@@ -4728,6 +4809,12 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if ops::is_values(o) {
         return values_call(name, vs);
     }
+    if sorter_op(o) {
+        return sorter_call(o, name, vs);
+    }
+    if quoted_op(o) {
+        return quoted_call(o, vs);
+    }
     if ops::is_throw(o) {
         return throw_of(vs);
     }
@@ -4735,6 +4822,147 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
         return intrinsic_named(name, o, vs);
     }
     apply(o, name, vs)
+}
+
+// ---- Quoted code's immutable values (#1446)
+
+/// Whether operation `o` is `QuoteNode`'s or `LineNumberNode`'s constructor (`b.quoted_op`).
+fn quoted_op(o: u64) -> bool
+    ensures { result ≡ b.quoted_op o }
+{
+    ops::is_quotenode(o) | ops::is_linenumbernode(o)
+}
+
+/// `QuoteNode(v)`'s instance (`b.quote_node`).
+pub fn quote_node(v: Value) -> Value
+    ensures { result ≡ b.quote_node v }
+{
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(v);
+    Value::Instance(QUOTENODE, Box::new(b"QuoteNode".to_vec()), Box::new(Value::Tuple(fs)))
+}
+
+/// `LineNumberNode(l, f)`'s instance (`b.line_node`).
+pub fn line_node(l: u64, f: Value) -> Value
+    ensures { result ≡ b.line_node l f }
+{
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(Value::Int(l));
+    fs.push(f);
+    Value::Instance(LINENUMBERNODE, Box::new(b"LineNumberNode".to_vec()), Box::new(Value::Tuple(fs)))
+}
+
+/// Whether bytes hold a NUL (`b.has_nul`).
+fn has_nul(bs: &[u8]) -> bool
+    ensures { result ≡ b.has_nul bs.now }
+{
+    match bs.split_first() {
+        None => false,
+        Some((c, rest)) => (*c == 0) || has_nul(rest),
+    }
+}
+
+/// What `LineNumberNode(l, f)` stores as its file (`b.line_file`): a `String` as a `Symbol`, a `Symbol` or
+/// `nothing` as it is, else rc2's `TypeError` from `new`; a string with a NUL refused (R1481).
+fn line_file(f: &Value) -> Outcome
+    ensures { result ≡ b.line_file f.now }
+{
+    match f {
+        Value::Str(b) => {
+            if has_nul(b) {
+                Outcome::Thrown(Exception::Refused(1481))
+            } else {
+                Outcome::Ok(Value::Symbol(Box::new(b.as_ref().clone())))
+            }
+        }
+        Value::Symbol(b) => Outcome::Ok(Value::Symbol(Box::new(b.as_ref().clone()))),
+        Value::Nothing => Outcome::Ok(Value::Nothing),
+        _ => Outcome::Thrown(Exception::TypeErrorIn(Box::new(b"new".to_vec()), Box::new(Vec::new()), Box::new(b"Union{Nothing, Symbol}".to_vec()), Box::new(f.clone()))),
+    }
+}
+
+/// `LineNumberNode(l)` and `LineNumberNode(l, f)` of an `Int64` line (`b.line_node_of`); any other call refused
+/// (R1481).
+fn line_node_of(vs: &[Value]) -> Outcome
+    ensures { result ≡ b.line_node_of vs.now }
+{
+    if vs.len() == 1 {
+        if let Value::Int(l) = &vs[0] {
+            return Outcome::Ok(line_node(*l, Value::Nothing));
+        }
+    }
+    if vs.len() == 2 {
+        if let Value::Int(l) = &vs[0] {
+            return match line_file(&vs[1]) {
+                Outcome::Ok(g) => Outcome::Ok(line_node(*l, g)),
+                Outcome::Thrown(e) => Outcome::Thrown(e),
+            };
+        }
+    }
+    Outcome::Thrown(Exception::Refused(1481))
+}
+
+/// `QuoteNode(v)` or `LineNumberNode`'s call (`b.quoted_call`).
+fn quoted_call(o: u64, vs: &[Value]) -> Outcome
+    ensures { result ≡ b.quoted_call o vs.now }
+{
+    if ops::is_quotenode(o) {
+        if vs.len() == 1 {
+            return Outcome::Ok(quote_node(vs[0].clone()));
+        }
+        return Outcome::Thrown(Exception::Refused(1481));
+    }
+    line_node_of(vs)
+}
+
+/// Whether declaration `d` is quoted code's (`b.code_decl`): `Expr`, `QuoteNode` or `LineNumberNode`.
+fn code_decl(d: u32) -> bool
+    ensures { result ≡ b.code_decl d }
+{
+    (d == EXPR) | (d == QUOTENODE) | (d == LINENUMBERNODE)
+}
+
+/// Whether a value holds quoted code (`b.has_code`, #1446): an `Expr`, or a `QuoteNode` or `LineNumberNode`,
+/// as itself or inside a tuple or an instance.
+pub fn has_code(v: &Value) -> bool
+    ensures { result ≡ b.has_code v.now }
+{
+    match v {
+        Value::Ref(d, _, _) => *d == EXPR,
+        Value::Tuple(xs) => codes_in(xs),
+        Value::Instance(d, _, t) => code_decl(*d) | has_code(t),
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`b.codes_in`).
+pub fn codes_in(vs: &[Value]) -> bool
+    ensures { result ≡ b.codes_in vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if has_code(&vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The operations a value of quoted code may reach (`b.code_op`, #1446): `===`, `!==`, `tuple`, a tuple's
+/// `length`, indexing and iteration, `getfield`, and the constructors.
+fn code_op(o: u64) -> bool
+    ensures { result ≡ b.code_op o }
+{
+    ops::is_egal(o) | ops::is_not_egal(o) | ops::is_tuple(o) | ops::is_getfield(o) | quoted_op(o)
+        | ops::is_length(o) | ops::is_getindex(o) | ops::is_indexed_iterate(o) | ((ops::OP_FIRST <= o) & (o <= ops::OP_FIRSTINDEX))
+}
+
+/// A call of another operation on quoted code (`b.code_refusing`, #1446): refused (R1480).
+fn code_refusing(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.code_refusing o vs.now }
+{
+    !code_op(o) && codes_in(vs)
 }
 
 /// A call whose method rc1 has in the small prelude's source (`b.prelude_call`, #2065): `findfirst(f, t)`
@@ -4787,6 +5015,9 @@ pub(crate) fn throw_of(vs: &[Value]) -> Outcome
         if has_ref(&vs[0]) {
             return Outcome::Thrown(Exception::Refused(1015));
         }
+        if has_code(&vs[0]) {
+            return Outcome::Thrown(Exception::Refused(1480));
+        }
         return Outcome::Thrown(Exception::Thrown(Box::new(vs[0].clone())));
     }
     arity_thrown(b"throw", vs.len() == 0, 1)
@@ -4800,6 +5031,123 @@ fn keys_call(name: &[u8], vs: &[Value]) -> Outcome
         return Outcome::Thrown(Exception::Refused(1014));
     }
     method_error(name)
+}
+
+// ---- The helpers a keyword sorter calls (#1851)
+
+/// Whether operation `k` is a helper a keyword sorter calls (`b.sorter_op`, #1851): `isempty` or
+/// `Base.diff_names`, stand-ins until Base's source loads them (#2065).
+fn sorter_op(k: u64) -> bool
+    ensures { result ≡ b.sorter_op k }
+{
+    ops::is_isempty(k) | ops::is_diff_names(k)
+}
+
+/// `isempty(x)` (`b.isempty_of`): rc1's for a tuple; of anything else, refused (R1470).
+fn isempty_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.isempty_of name.now vs.now }
+{
+    if vs.len() != 1 {
+        return method_error(name);
+    }
+    match &vs[0] {
+        Value::Tuple(xs) => Outcome::Ok(Value::Bool(xs.len() == 0)),
+        _ => Outcome::Thrown(Exception::Refused(1470)),
+    }
+}
+
+/// Whether every value is a `Symbol` (`b.all_syms`).
+fn all_syms(vs: &[Value]) -> bool
+    ensures { result ≡ b.all_syms vs.now }
+{
+    match vs.split_first() {
+        None => true,
+        Some((v, rest)) => match v {
+            Value::Symbol(_) => all_syms(rest),
+            _ => false,
+        },
+    }
+}
+
+/// Whether the symbol named `n` is among the values (`b.sym_in`).
+fn sym_in(n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ b.sym_in n.now vs.now }
+{
+    match vs.split_first() {
+        None => false,
+        Some((v, rest)) => match v {
+            Value::Symbol(m) => {
+                if same(n, m) { true } else { sym_in(n, rest) }
+            }
+            _ => sym_in(n, rest),
+        },
+    }
+}
+
+/// The symbols of `a` not among `c`, in order, after `acc` (`b.sym_diff`).
+fn sym_diff(acc: Vec<Value>, a: &[Value], c: &[Value]) -> Vec<Value>
+    ensures { result ≡ b.sym_diff acc a.now c.now }
+{
+    match a.split_first() {
+        None => acc,
+        Some((v, rest)) => match v {
+            Value::Symbol(n) => {
+                if sym_in(n, c) {
+                    sym_diff(acc, rest, c)
+                } else {
+                    let mut more = acc;
+                    more.push(Value::Symbol(Box::new(n.to_vec())));
+                    sym_diff(more, rest, c)
+                }
+            }
+            _ => sym_diff(acc, rest, c),
+        },
+    }
+}
+
+/// `Base.diff_names(an, bn)` of its two arguments (`b.diff_pair`): rc1's, the names of `an` not in `bn`, as a
+/// tuple; of anything but two tuples of symbols, rc1's `MethodError`.
+fn diff_pair(name: &[u8], x: &Value, y: &Value) -> Outcome
+    ensures { result ≡ b.diff_pair name.now x.now y.now }
+{
+    match x {
+        Value::Tuple(a) => match y {
+            Value::Tuple(c) => {
+                if all_syms(a) && all_syms(c) {
+                    Outcome::Ok(Value::Tuple(sym_diff(Vec::new(), a, c)))
+                } else {
+                    method_error(name)
+                }
+            }
+            _ => method_error(name),
+        },
+        _ => method_error(name),
+    }
+}
+
+/// `Base.diff_names(an, bn)` (`b.diff_names_of`): `diff_pair` of two arguments, else rc1's `MethodError`.
+fn diff_names_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.diff_names_of name.now vs.now }
+{
+    match vs.split_first() {
+        Some((x, rest)) => match rest.split_first() {
+            Some((y, more)) => {
+                if more.len() == 0 { diff_pair(name, x, y) } else { method_error(name) }
+            }
+            None => method_error(name),
+        },
+        None => method_error(name),
+    }
+}
+
+/// `isempty` or `Base.diff_names` (`b.sorter_call`, #1851).
+fn sorter_call(o: u64, name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.sorter_call o name.now vs.now }
+{
+    if ops::is_isempty(o) {
+        return isempty_of(name, vs);
+    }
+    diff_names_of(name, vs)
 }
 
 /// `values` of anything but a NamedTuple (`b.values_call`, #2044): Base's `values(itr) = itr`.
@@ -5453,6 +5801,14 @@ fn intrinsic_two(o: u64, a: &Value, c: &Value) -> Outcome
                 Outcome::Ok(Value::Int(float64::to_word(*x)))
             } else {
                 Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        // `bitcast(T, p)` of a pointer (#3380): its integer.
+        (Value::Type(TyRef::TyA(_), _), Value::Ptr(_, _, _)) => {
+            if o == 16 {
+                crate::pointers::cast_from(a, c)
+            } else {
+                Outcome::Thrown(Exception::Refused(4824))
             }
         }
         (Value::Type(TyRef::TyA(h), _), Value::Int(w)) => {

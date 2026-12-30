@@ -14,8 +14,20 @@
 # title, state and base, so the comments on the issues its title names), says what it left undone and
 # to retry later, and exits 75. A second run repeats nothing and does the rest. What REST can't do: set
 # the project's Status, and say which issues a PR closes.
+# So, by default, it then waits and runs again, up to 5 waits (#3382's follow-up: a hand-off of four
+# PRs stopped halfway on the GraphQL limit). A spent quota (`gh api rate_limit` shows 0 remaining) waits
+# for its reset; otherwise the limit is the burst one, which lasted 8 minutes on 2026-12-28 with 3,500
+# points left, and it waits 60 s, doubling each time, at most HANDOFF_MAX_WAIT seconds (900). After a
+# wait, one cheap GraphQL query asks whether the limit has lifted, and only then does it run again: each
+# run's writes would feed a burst limit. A reset further off than HANDOFF_MAX_WAIT isn't waited for: it
+# says when and exits 75. Run it in the background: the waits can add up to half an hour.
+# HANDOFF_RETRIES=0 stops at the first exit 75, as before.
 #
-#   tools/shell/handoff.sh [--agent REF] [--yes] PR [PR...]
+#   tools/shell/handoff.sh [--agent REF] [--policy ID] [--yes] PR [PR...]
+#
+# ID is the context-spend policy the run worked under (#3448; `policy.ts pick`), default $VERNE_POLICY:
+# with one, each PR's body records `policy: ID` (`policy.ts record`), and so does the handoff comment,
+# on a second line (a claim is read from the first).
 #
 # REF is the agent, `<login>/<ref>` or a ref alone (the account's), as for `schedule.py claim`; default
 # $VERNE_AGENT. With neither, the comment names no agent, and it ends whichever claim holds the issue.
@@ -48,18 +60,22 @@
 # HANDOFF_ACTUALS_CMD is the command that records the actuals (`schedule.py actuals`), the issues and
 # `--apply` appended.
 # HANDOFF_REFUSALS_CMD is the command that checks the refusal codes (`refusals.ts --check-open --with`),
-# the PR numbers appended.
+# the PR numbers appended. HANDOFF_SLEEP_CMD is the command that waits between retries (`sleep`), the
+# seconds appended; HANDOFF_BACKOFF is the first burst-limit wait (60 s).
 set -euo pipefail
-usage() { sed -n '18,18p' "$0" | sed 's/^#   //' >&2; exit 2; }
+usage() { grep -m1 '^#   tools/shell/handoff.sh' "$0" | sed 's/^#   //' >&2; exit 2; }
 REPO=crutcher/verne OWNER=crutcher NUMBER=4
 SCHEDULE_DIR="$(cd "$(dirname "$0")/../python" && pwd)"
 PAUSE=${HANDOFF_PAUSE:-1}
 AGENT=${VERNE_AGENT:-}
+POLICY=${VERNE_POLICY:-}
 YES=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent) [ $# -ge 2 ] || usage; AGENT=$2; shift 2 ;;
     --agent=*) AGENT=${1#--agent=}; shift ;;
+    --policy) [ $# -ge 2 ] || usage; POLICY=$2; shift 2 ;;
+    --policy=*) POLICY=${1#--policy=}; shift ;;
     --yes) YES=yes; shift ;;
     -h|--help) usage ;;
     -*) echo "handoff.sh: unknown option $1" >&2; usage ;;
@@ -67,6 +83,50 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -ge 1 ] || usage
+
+MAX_WAIT=${HANDOFF_MAX_WAIT:-900}
+# The seconds of wait $1 after an exit 75: until the latest reset of a spent quota, or else the burst
+# limit's back-off, at most MAX_WAIT; empty when a reset is further off than that, with what to say on
+# stderr. `gh api rate_limit` doesn't count against the limit.
+retry_wait() {
+  local wait=$(( ${HANDOFF_BACKOFF:-60} << ($1 - 1) )) now resets r
+  [ "$wait" -le "$MAX_WAIT" ] || wait=$MAX_WAIT
+  now=$(date +%s)
+  resets=$(gh api rate_limit --jq '.resources.graphql, .resources.core | select(.remaining == 0) | .reset' \
+             2> /dev/null) || resets=
+  for r in $resets; do [ $((r - now + 5)) -le "$wait" ] || wait=$((r - now + 5)); done
+  if [ "$wait" -gt "$MAX_WAIT" ]; then
+    echo "handoff.sh: the rate limit resets in $wait s, past HANDOFF_MAX_WAIT ($MAX_WAIT s);" \
+         "run again then: a second run repeats nothing and does the rest." >&2
+    return
+  fi
+  echo "$wait"
+}
+
+# The retries: this script again, each run doing what the last left undone, once a cheap query gets
+# through. Each wait counts, whether or not the run follows it.
+RETRIES=${HANDOFF_RETRIES:-5}
+if [ -z "${HANDOFF_ATTEMPT:-}" ] && [ "$RETRIES" -gt 0 ]; then
+  ARGS=()
+  [ -z "$AGENT" ] || ARGS+=(--agent "$AGENT")
+  [ $YES = no ] || ARGS+=(--yes)
+  waits=0
+  for ((run = 1; ; run++)); do
+    code=0
+    HANDOFF_ATTEMPT=$run "$0" "${ARGS[@]}" "$@" || code=$?
+    [ $code = 75 ] || exit $code
+    while :; do
+      waits=$((waits + 1))
+      [ $waits -le "$RETRIES" ] || exit 75
+      secs=$(retry_wait $waits)
+      [ -n "$secs" ] || exit 75
+      echo "handoff.sh: waiting $secs s for the rate limit (wait $waits of $RETRIES)" >&2
+      ${HANDOFF_SLEEP_CMD:-sleep} "$secs"
+      if gh api graphql -f query='{ viewer { login } }' > /dev/null 2>&1; then break; fi
+      echo "handoff.sh: still rate limited" >&2
+    done
+  done
+fi
 
 # `gh project`, or with the seam set, the failure an account without project access gets.
 project_gh() {
@@ -294,6 +354,11 @@ for K in "${!INFOS[@]}"; do
   echo "handoff: $URL: $CAN$([ $PROJECT_OK = yes ] || echo ' (label only)')"
 done
 
+# The policy the run worked under, in each PR's body (#3448).
+if [ -n "$POLICY" ]; then
+  bun "$SCHEDULE_DIR/../typescript/src/policy.ts" record --policy "$POLICY" $NUMS || echo "handoff: policy.ts record failed; the PR bodies may not record policy $POLICY" >&2
+fi
+
 # One `**Handed off**` comment per issue, naming its PRs, in layer 1's form (schedule.py's claim_line).
 if [ -n "$AGENT" ] && [[ "$AGENT" != */* ]]; then
   AGENT="$(rest user --jq .login)/$AGENT"
@@ -315,7 +380,9 @@ EOF
     echo "handoff: #$I already says $BODY"
     continue
   fi
-  rest -X POST "repos/$REPO/issues/$I/comments" -f body="$BODY" > /dev/null
+  POST=$BODY
+  [ -z "$POLICY" ] || POST="$BODY"$'\n'"policy: $POLICY"
+  rest -X POST "repos/$REPO/issues/$I/comments" -f body="$POST" > /dev/null
   sleep "$PAUSE"
   echo "handoff: #$I: $BODY"
 done

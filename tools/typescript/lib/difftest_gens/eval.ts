@@ -10,19 +10,30 @@ import { ROOT } from "../toolkit.ts";
 import { at, type Choices, edgyWord, type Generator, genF64Print, genIntNear, pyMod, W } from "./common.ts";
 import type { Crate } from "./index.ts";
 
-let evalNames: number | null = null;
+let evalNames: string[] | null = null;
 
-/** How many names eval's driver calls: builtins.tsv's rows flagged `fuzz` (#1766). Read once, when first asked. */
-export function countEvalNames(): number {
+/** The names eval's driver calls, in order: builtins.tsv's rows flagged `fuzz` (#1766). Read once, when first asked. */
+export function evalNameList(): string[] {
   if (evalNames === null) {
     const table = readFileSync(join(ROOT, cratePath("eval"), "builtins.tsv"), "utf8").split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).slice(1);
-    evalNames = table.filter((t) => {
-      if (!t) return false;
+    evalNames = table.flatMap((t) => {
       const fields = t.split("\t");
-      return fields.length === 8 && (fields[7] as string).split(",").includes("fuzz");
-    }).length;
+      return fields.length === 8 && (fields[7] as string).split(",").includes("fuzz") ? [fields[1] as string] : [];
+    });
   }
   return evalNames;
+}
+
+/** How many names eval's driver calls. */
+export function countEvalNames(): number {
+  return evalNameList().length;
+}
+
+/** The index of builtin `name` among the names eval's driver calls; throws if it isn't one. */
+export function evalNameIndex(name: string): bigint {
+  const i = evalNameList().indexOf(name);
+  if (i < 0) throw new Error(`eval's driver calls no builtin named ${name}: builtins.tsv has no row for it flagged fuzz`);
+  return BigInt(i);
 }
 
 /** A builtin of eval's driver, by its index in tools/julia/difftest/eval.jl's NAMES. */
@@ -91,7 +102,9 @@ export function genVword(c: Choices): bigint {
 // integers of other widths and opposite signedness, with small words, half of them negative. `/` of such a
 // pair was wrong for months: each field drawn on its own met one about once in 12,000 cases. The focus is
 // kept on the choices `c` (`Choices.focus`, `Choices.tags`), so a case is still a function of its stream.
-const DIVIDING = [34n, 34n, 34n, 34n, 34n, 3n, 5n, 7n, 8n, 9n, 20n];
+// By name, so a row added to or retired from builtins.tsv (#2730) moves no index here.
+const DIVIDING_NAMES = ["/", "/", "/", "/", "/", "÷", "%", "mod", "fld", "cld", "<"];
+let dividing: bigint[] | null = null;
 const SIGNED_TAGS = [5n, 7n, 9n, 11n];
 const UNSIGNED_TAGS = [4n, 6n, 8n, 10n, 12n];
 
@@ -102,7 +115,8 @@ const UNSIGNED_TAGS = [4n, 6n, 8n, 10n, 12n];
 export function genCallBuiltin(c: Choices): bigint {
   c.focus = c.draw(2) === 0n;
   c.tags = [];
-  return c.focus ? at(DIVIDING, c.draw(DIVIDING.length - 1)) : genBuiltin(c);
+  dividing ??= DIVIDING_NAMES.map(evalNameIndex);
+  return c.focus ? at(dividing, c.draw(dividing.length - 1)) : genBuiltin(c);
 }
 
 /** A call's arity: `genArity`'s, or under the focus two, three times in four. */
@@ -336,10 +350,14 @@ export const CRATE: Crate = {
     call: ["callbuiltin", "callarity", "calltag", "callword", "calltag", "callword", "calltag", "callword"],
     seq: ["seqname", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
     run: ["m4prog"],
+    // The same programs under a broken pipe (#3844): which writes fail, then the program.
+    piped: ["pipemask", "m4prog"],
     floatlit: ["floatlit"],
     intr: ["intrinsic", "f64any", "f64any", "f64any"],
     iintr: ["iintrinsic", "itag1", "vword", "itag", "vword"],
     str: ["sname", "sarity", "sarg", "sarg", "sarg"],
     parse: ["ptried", "ptype", "ptext"],
   },
+  // A builtin's index shifts whenever builtins.tsv flags a row above it `fuzz` (#3113): regressions name it.
+  names: { call: evalNameList },
 };

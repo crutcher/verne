@@ -26,7 +26,7 @@ from std.Option use Option, some, none
 from std.Path use refl
 from Rattle.types.types use Node, Nominal, TypeOf, Bottom, Union, Tuple, Vararg, TypeEgal, Decl, Param, Ty, IntValue, BoolValue, SymValue, Syms, gstore-GNode, gstore-GArg,
     Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, GSyms, templates-Instance, Found, Misfit, Unmade, gsettle-Settle, Throws,
-    Declined, Intern, builtins-TYPENAME_PARAM_COUNTS
+    Declined, Intern, builtins-TYPENAME_PARAM_COUNTS, builtins-TYPENAME_COUNT
 from Rattle.types.specs.Nodes use is_bottom, is_any
 use Rattle.types.specs.Normal as sn
 use Rattle.types.specs.Instances as si
@@ -34,6 +34,7 @@ use Rattle.types.specs.Templates as stp
 from Rattle.types.specs.GStore use put_g, scoped, no_free, free_of, open_var, open_body, abstract_body, same_gargs, same_handles
 from Rattle.types.specs.GNormal use substitutable
 use Rattle.types.specs.Fast as sf
+use Rattle.types.specs.GHash as sgh
 from Rattle.types.specs.GShow use g_bottom
 from Rattle.types.specs.GSets use put_a
 from Rattle.types.specs.GUnion use USt, stage_lens, open_lens, closed_from
@@ -41,6 +42,7 @@ from Rattle.types.specs.GNodes use closed_id
 use Rattle.types.specs.GUnion as su
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
+from Rattle.types.types use GBits, Bits, GModule, ModuleValue
 
 -- ---- Outcomes
 
@@ -115,6 +117,8 @@ arg_param g (GInt v) = some (IntValue v)
 arg_param g (GBool b) = some (BoolValue b)
 arg_param g (GSym v) = some (SymValue v)
 arg_param g (GSyms v) = some (Syms v)
+arg_param g (GBits d v) = some (Bits d v)
+arg_param g (GModule d v) = some (ModuleValue d v)
 
 -- The arguments after `acc` as Stage A parameters, when all are.
 abbrev pub params_from : List gstore-GNode → List Param → List gstore-GArg → Option (List Param)
@@ -163,6 +167,10 @@ abbrev pub app_open : List Decl → ℕ → List gstore-GArg → St USt gsettle-
 app_open ds w xs s =
   bind (zoom stage_lens (declined (stp.typename_bounds w)))
     (λ bs. bind (zoom stage_lens (args_ok ds s.1 bs xs)) (λ u. zoom open_lens (put_s (App w xs)))) s
+
+-- Some argument open, the parameters' bounds `bs` given (#1236): each checked, then an `App` node.
+abbrev pub app_bounded : List Decl → List (ℕ × ℕ) → ℕ → List gstore-GArg → St USt gsettle-Settle ℕ
+app_bounded ds bs w xs s = bind (zoom stage_lens (args_ok ds s.1 bs xs)) (λ u. zoom open_lens (put_s (App w xs))) s
 
 -- Builtin type name `w` applied to `xs`: declined for a type name past the table, a count other than
 -- its parameters', or an open store of 2^32 nodes; all at Stage A, its instance; else an open node.
@@ -449,28 +457,77 @@ any_above st ds g c (x ∷ xs) =
 abbrev pub union_safe : List Node → List Decl → List gstore-GNode → List ℕ → Bool
 union_safe st ds g xs = all_tuples st g xs || elim (first_plain st ds g xs) [ | some c ↦ any_above st ds g c xs | none ↦ false ]
 
--- A body under the parameter's binders that can't be the wrapper.
-abbrev pub wrap_body : List Node → List Decl → List gstore-GNode → gstore-GNode → Bool
-wrap_body st ds g (App w xs) = any_fixed g xs
-wrap_body st ds g (GUnion xs) = union_safe st ds g xs
-wrap_body st ds g (GTypeOf a) = true
-wrap_body st ds g n = tuple_node st n
+-- Node `n` is type name `w` applied.
+abbrev pub app_of : ℕ → gstore-GNode → Bool
+app_of w (App v xs) = eqb v w
+app_of w n = false
+
+abbrev pub run_node : List gstore-GNode → ℕ → ℕ → gstore-GNode → Bool
+run_node g w j (All x l u b) =
+  scoped g j 0 && no_free g j && elim (get_elem? g (unwrap_at (length g) g j)) [ | some n ↦ app_of w n | none ↦ false ]
+run_node g w j n = false
+
+-- Handle `j` is shaped as type name `w`'s wrapper: a `UnionAll` with no variable outside it and none free,
+-- its run of binders over `w` applied. The store holds fewer than 2^32 nodes.
+abbrev pub decl_run : List gstore-GNode → ℕ → ℕ → Bool
+decl_run g w j = ltb (length g) (2 ^ 32) && elim (get_elem? g j) [ | some n ↦ run_node g w j n | none ↦ false ]
+
+-- No handle from `j` on, below `h`, is shaped as type name `w`'s wrapper, with fuel `f`.
+abbrev pub none_below : ℕ → List gstore-GNode → ℕ → ℕ → ℕ → Bool
+none_below zero g w j h = true
+none_below (suc f) g w j h = cond (ltb j h) (cond (decl_run g w j) false (none_below f g w (suc j) h)) true
+
+-- Parameter `h` is a declared type name `w`'s own wrapper (#1236): the first handle of the store shaped as
+-- one, which `structs::declare_name` puts there as it declares `w`, before any spelling a program can write.
+abbrev pub own_wrapper : List gstore-GNode → ℕ → ℕ → Bool
+own_wrapper g h w = not (ltb w builtins-TYPENAME_COUNT) && none_below h g w 0 h
+
+-- Parameter `h`, over type name `w`, is `w`'s wrapper itself (#2981), a declared type name's own wrapper
+-- (#1236), or a binder of it is narrower than its parameter (`sgh.narrower`), so that it isn't another
+-- spelling of the wrapper. Shut (`unfoldable`): opened, the walks' cases reach every goal that composes the
+-- wrapper rule (`norm_p`).
+unfoldable pub kept_app : List Node → List gstore-GNode → ℕ → ℕ → Bool
+kept_app st g h w = sgh.is_wrapper st g h w || sgh.narrower st g h w || own_wrapper g h w
+
+-- A body under the binders of parameter `h` that can't be another spelling of the wrapper: a fixed argument,
+-- `h` the wrapper itself (#2981), or a binder narrower than its parameter.
+abbrev pub wrap_body : List Node → List Decl → List gstore-GNode → ℕ → gstore-GNode → Bool
+wrap_body st ds g h (App w xs) = any_fixed g xs || kept_app st g h w
+wrap_body st ds g h (GUnion xs) = union_safe st ds g xs
+wrap_body st ds g h (GTypeOf a) = true
+wrap_body st ds g h n = tuple_node st n
 
 -- Whether the wrapper rule leaves handle `h` as it is: a datatype, a type with a variable, or a form
 -- above. The store holds fewer than 2^32 nodes.
 abbrev pub wrap_node : List Node → List Decl → List gstore-GNode → ℕ → gstore-GNode → Bool
 wrap_node st ds g h (All x l u b) =
   not (scoped g h 0 && no_free g h)
-    || elim (get_elem? g (unwrap_at (length g) g h)) [ | some n ↦ wrap_body st ds g n | none ↦ false ]
+    || elim (get_elem? g (unwrap_at (length g) g h)) [ | some n ↦ wrap_body st ds g h n | none ↦ false ]
 wrap_node st ds g h (GUnion xs) = not (scoped g h 0 && no_free g h) || union_safe st ds g xs
 wrap_node st ds g h n = true
 
 abbrev pub wrap_safe : List Node → List Decl → List gstore-GNode → ℕ → Bool
 wrap_safe st ds g h = elim (get_elem? g h) [ | some n ↦ wrap_node st ds g h n | none ↦ false ]
 
--- The wrapper rule on a normalized parameter: itself where it can't apply, else declined.
+-- The first handle from `j` on, below `h`, that is type name `w`'s wrapper, with fuel `f`; else `h`.
+abbrev pub first_wrapper : ℕ → List Node → List gstore-GNode → ℕ → ℕ → ℕ → ℕ
+first_wrapper zero st g w j h = h
+first_wrapper (suc f) st g w j h = cond (ltb j h) (cond (sgh.is_wrapper st g j w) j (first_wrapper f st g w (suc j) h)) h
+
+abbrev pub canon_body : List Node → List gstore-GNode → ℕ → gstore-GNode → ℕ
+canon_body st g h (App w xs) = cond (sgh.is_wrapper st g h w) (first_wrapper h st g w 0 h) h
+canon_body st g h n = h
+
+-- Parameter `h` with the wrapper rule's replacement (#2981): where it is a type name's wrapper, Julia puts
+-- the type name's own wrapper in its place, which a process's store holds before any other spelling of it
+-- (`process::start_g`), so the first such node; else `h`. Shut, as `kept_app` is.
+unfoldable pub canon : List Node → List gstore-GNode → ℕ → ℕ
+canon st g h = elim (get_elem? g (unwrap_at (length g) g h)) [ | some n ↦ canon_body st g h n | none ↦ h ]
+
+-- The wrapper rule on a normalized parameter: itself, or its type name's own wrapper, where it can't be
+-- another spelling of the wrapper; else declined.
 abbrev pub wrap_g : ℕ → St TSt gsettle-Settle ℕ
-wrap_g h s = cond (ltb (length s.2) (2 ^ 32) && wrap_safe s.0 s.1 s.2 h) (done h, s) (stop Declined, s)
+wrap_g h s = cond (ltb (length s.2) (2 ^ 32) && wrap_safe s.0 s.1 s.2 h) (done (canon s.0 s.2 h), s) (stop Declined, s)
 
 -- ---- The knot: a parameter normalized, at level `n`
 --
@@ -492,6 +549,10 @@ subst_g fi supers tv u b s = subst_gn (norm_p (length s.2) fi supers) fi supers 
 -- `normalize_unionalls` with the wrapper rule, as a parameter of an applied type gets it.
 abbrev pub normalize_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ
 normalize_g fi supers tv h s = norm_p (length s.2) fi supers tv h s
+
+-- Each type argument normalized as a parameter (#1236), the others as they are.
+abbrev pub norm_params : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → List gstore-GArg → St TSt gsettle-Settle (List gstore-GArg)
+norm_params fi supers tv xs s = each (subst_arg (norm_p (length s.2) fi supers tv)) xs s
 
 -- `jl_apply_type` of a builtin type name, parameters normalized.
 abbrev pub apply_g : ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → List gstore-GArg → St TSt gsettle-Settle ℕ

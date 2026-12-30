@@ -14,20 +14,45 @@
 
 pub mod compare;
 pub mod multi;
+#[cfg(test)]
+mod broken_pipe;
+#[cfg(test)]
+mod pointers;
+#[cfg(test)]
+mod worlds;
 
 use base::values::Outcome;
-use cli::{interpret_deep, render_logs, report, stderr_of, Ending, Root};
+use cli::{interpret_deep, interpret_deep_with, render_logs, report, stderr_of, Ending, Prelude, Root};
 use compare::agrees_with_julia;
 use corpus::Checker;
+use eval::process::Log;
 use expect::Text;
 
-/// `verne`'s run by evaluator `root`: its status line, warnings and output, as the `.out` file has them.
-fn run_text(root: Root, source: &[u8]) -> Vec<u8>
-    // `interpret_deep` runs the program on a thread of its own (a 1 GiB stack), which ends whenever two
-    // more locks may be taken.
+/// `verne`'s run by evaluator `root`, from the prelude's process run once (`cli::Prelude`, #3230): its
+/// status line, warnings and output, as the `.out` file has them; and its stderr, the file named `FILE`:
+/// its log records and its report. One run gives both.
+fn texts(prelude: &Prelude, root: Root, source: &[u8]) -> (Vec<u8>, Vec<u8>)
+    // `interpret_deep_with` runs the program on a thread of its own (a 1 GiB stack), which ends whenever
+    // two more locks may be taken.
     total_if { 2 < this-call.lock_limit }
 {
-    let (ending, out, _, logs) = interpret_deep(root, source);
+    let (ending, out, line, logs) = interpret_deep_with(prelude, root, source);
+    texts_of(source, ending, out, line, logs)
+}
+
+/// `texts` by `cli::interpret_deep`, which runs the prelude for this program: the proved path, against
+/// which `Copies` checks the copied prelude (#3230).
+fn fresh_texts(root: Root, source: &[u8]) -> (Vec<u8>, Vec<u8>)
+    total_if { 2 < this-call.lock_limit }
+{
+    let (ending, out, line, logs) = interpret_deep(root, source);
+    texts_of(source, ending, out, line, logs)
+}
+
+/// A run's status line, warnings and output, and its stderr, from what it ended with.
+fn texts_of(source: &[u8], ending: Ending, out: Vec<u8>, line: Option<usize>, logs: Vec<Log>) -> (Vec<u8>, Vec<u8>) {
+    let mut err: Vec<u8> = Vec::new();
+    stderr_of(b"FILE", b"FILE", source, &ending, &line, &logs, &mut err);
     let mut ours: Vec<u8> = Vec::new();
     // The status: `ok`, or the error line's text as `verne` prints it (`cli::report`).
     match ending {
@@ -39,18 +64,7 @@ fn run_text(root: Root, source: &[u8]) -> Vec<u8>
     ours.push(10);
     render_logs(b"FILE", source, &logs, &mut ours);
     ours.extend_from_slice(&out);
-    ours
-}
-
-/// `verne`'s stderr by evaluator `root`, the file named `FILE`: its log records and its report.
-fn err_text(root: Root, source: &[u8]) -> Vec<u8>
-    // As `run_text`.
-    total_if { 2 < this-call.lock_limit }
-{
-    let (ending, _, line, logs) = interpret_deep(root, source);
-    let mut err: Vec<u8> = Vec::new();
-    stderr_of(b"FILE", b"FILE", source, &ending, &line, &logs, &mut err);
-    err
+    (ours, err)
 }
 
 /// Whether the two evaluators' texts are the same (#1566); when they aren't, `why` shows both.
@@ -67,15 +81,18 @@ pub fn roots_agree(recursion: &[u8], machine: &[u8], why: &mut Text) -> bool {
 
 /// `verne`'s run: its status line and output by each evaluator, the same by both, against Julia's
 /// `.out`, by the program's modes (`compare`).
-pub struct Runs;
+#[derive(Drop)]
+pub struct Runs {
+    pub prelude: Prelude,
+}
 
 impl Checker for Runs {
     fn agrees(&self, path: &[u8], source: &[u8], expected: &[u8], why: &mut Text) -> bool
-        // `run_text` runs the program on threads of their own.
+        // `texts` runs the program on threads of their own.
         total_if { 2 < this-call.lock_limit }
     {
-        let ours = run_text(Root::Recursion, source);
-        if !roots_agree(&ours, &run_text(Root::Machine, source), why) {
+        let ours = texts(&self.prelude, Root::Recursion, source).0;
+        if !roots_agree(&ours, &texts(&self.prelude, Root::Machine, source).0, why) {
             return false;
         }
         if agrees_with_julia(path, source, expected, &ours, why) {
@@ -92,15 +109,18 @@ impl Checker for Runs {
 /// A program that ends in a syntax error (#533): all that `verne FILE` writes to stderr, its log
 /// records and its report, the same by each evaluator, against what `julia FILE` writes (`.err`, the
 /// path written `FILE`), by the program's modes (`compare`).
-pub struct Reports;
+#[derive(Drop)]
+pub struct Reports {
+    pub prelude: Prelude,
+}
 
 impl Checker for Reports {
     fn agrees(&self, path: &[u8], source: &[u8], expected: &[u8], why: &mut Text) -> bool
-        // `err_text` runs the program on threads of their own.
+        // `texts` runs the program on threads of their own.
         total_if { 2 < this-call.lock_limit }
     {
-        let err = err_text(Root::Recursion, source);
-        if !roots_agree(&err, &err_text(Root::Machine, source), why) {
+        let err = texts(&self.prelude, Root::Recursion, source).1;
+        if !roots_agree(&err, &texts(&self.prelude, Root::Machine, source).1, why) {
             return false;
         }
         if agrees_with_julia(path, source, expected, &err, why) {
@@ -117,15 +137,48 @@ impl Checker for Reports {
 /// The two evaluators on a program, Julia aside (#1566): the same status, warnings and output, and the
 /// same stderr, byte for byte. Unlike `Runs` and `Reports`, which hold the agreement only on the way to
 /// Julia's text, this holds it on a program that is known to differ from Julia too.
-pub struct Roots;
+/// One run by each evaluator gives both texts (#3230; before, each text was a run of its own).
+#[derive(Drop)]
+pub struct Roots {
+    pub prelude: Prelude,
+}
 
 impl Checker for Roots {
     fn agrees(&self, _path: &[u8], source: &[u8], _expected: &[u8], why: &mut Text) -> bool
-        // `run_text` and `err_text` run the program on threads of their own.
+        // `texts` runs the program on threads of their own.
         total_if { 2 < this-call.lock_limit }
     {
-        roots_agree(&run_text(Root::Recursion, source), &run_text(Root::Machine, source), why)
-            && roots_agree(&err_text(Root::Recursion, source), &err_text(Root::Machine, source), why)
+        let (run, err) = texts(&self.prelude, Root::Recursion, source);
+        let (run_m, err_m) = texts(&self.prelude, Root::Machine, source);
+        roots_agree(&run, &run_m, why) && roots_agree(&err, &err_m, why)
+    }
+}
+
+/// The run from a copy of the prelude's process (`texts`, #3230) gives the run's texts that the prelude
+/// run for the program gives (`fresh_texts`, `cli::interpret_deep`, the proved path), by the recursion.
+/// `interpret_deep_with` has no contract yet (the copy isn't proved equal to a fresh prelude run), so
+/// this holds every run/ program to it at each build.
+#[derive(Drop)]
+pub struct Copies {
+    pub prelude: Prelude,
+}
+
+impl Checker for Copies {
+    fn agrees(&self, _path: &[u8], source: &[u8], _expected: &[u8], why: &mut Text) -> bool
+        total_if { 2 < this-call.lock_limit }
+    {
+        let (run, err) = texts(&self.prelude, Root::Recursion, source);
+        let (run_f, err_f) = fresh_texts(Root::Recursion, source);
+        if (run == run_f) & (err == err_f) {
+            return true;
+        }
+        why.push(b"the copied prelude's run differs; from the copy:\n");
+        why.push(&run);
+        why.push(&err);
+        why.push(b"\nfrom the prelude run for it:\n");
+        why.push(&run_f);
+        why.push(&err_f);
+        false
     }
 }
 
@@ -142,7 +195,10 @@ const CODED_REFUSAL: &[u8] = b"not supported by verne yet [R";
 
 /// A program Verne must refuse (#5): `Runs`, and the expected status is the refusal, so that a
 /// `.refused` file can't hold a wrong answer or another error.
-pub struct Refuses;
+#[derive(Drop)]
+pub struct Refuses {
+    pub runs: Runs,
+}
 
 impl Checker for Refuses {
     // It runs `Runs`, so it ends when `Runs` does.
@@ -153,22 +209,55 @@ impl Checker for Refuses {
             why.push(b"its expected status isn't the refusal\n");
             return false;
         }
-        Runs.agrees(path, source, expected, why)
+        self.runs.agrees(path, source, expected, why)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use corpus::run;
+    use corpus::{run, run_part};
     use run_files::{FILES, TESTS_CONFORMANCE_RUN_KNOWN_DIFFERENCES_TXT};
     use testkit::Recorder;
 
-    use super::{Refuses, Reports, Roots, Runs};
+    use super::{Copies, Refuses, Reports, Roots, Runs};
+    use cli::Prelude;
     use super::multi::{folder_of_main, served, undir, Multis};
     use super::compare::{agrees_with_julia, compare_cases, f64_bits, floats_agree, folder_of, has_trace, header, is_untraced, modes_of, profile_entries, rename_cases, renamed_by, with_profile, without_trace};
     use compare_case_files::{COMPARE_CASES_TXT, RENAME_CASES_TXT};
     use compare_files::PROFILE_DIFFERENCES_TXT;
     use expect::{eq, expect_that_pure, Env, Failure, Log, Rng, Text};
+
+    /// A known difference alone would also pass on a refusal. Check the
+    /// result of both binder orders in both evaluators (case 0011, #3053).
+    #[test]
+    #[partial]
+    fn static_parameter_order() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+            let program = run_files::TESTS_CONFORMANCE_RUN_METHOD_STATIC_ORDER_JL;
+            let expected: &[u8] = b"ok\nInt64\nInt64\n";
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Recursion, program).0, eq(expected.to_vec()));
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Machine, program).0, eq(expected.to_vec()));
+            let relation = run_files::TESTS_CONFORMANCE_RUN_METHOD_STATIC_RELATION_JL;
+            let pair: &[u8] = b"ok\n(Int64, Union{Bool, Int64})\n(Int64, Union{Bool, Int64})\n";
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Recursion, relation).0, eq(pair.to_vec()));
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Machine, relation).0, eq(pair.to_vec()));
+            let pinned = run_files::TESTS_CONFORMANCE_RUN_METHOD_STATIC_BOUND_PIN_JL;
+            let bottom: &[u8] = b"ok\n(Union{}, Int64)\n";
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Recursion, pinned).0, eq(bottom.to_vec()));
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Machine, pinned).0, eq(bottom.to_vec()));
+            let other = run_files::TESTS_CONFORMANCE_RUN_METHOD_STATIC_BOUND_OUTER_JL;
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Recursion, other).0, eq(bottom.to_vec()));
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Machine, other).0, eq(bottom.to_vec()));
+            let kind = run_files::TESTS_CONFORMANCE_RUN_METHOD_STATIC_KIND_BOUND_JL;
+            let widened: &[u8] = b"ok\n(DataType, Union{Nothing, DataType}, true)\n";
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Recursion, kind).0, eq(widened.to_vec()));
+            expect_that_pure!(log, super::fresh_texts(cli::Root::Machine, kind).0, eq(widened.to_vec()));
+            Ok(())
+        }).finish()
+    }
 
     /// The float relation (#1634), on the cases compare.ts's tests run too (compare_cases.txt, #1771): a
     /// near miss agrees, a real difference doesn't, any NaN agrees with any NaN and not with a number,
@@ -270,14 +359,35 @@ mod tests {
         }).finish()
     }
 
+    /// run/ in this many parts (`corpus::run_part`, #3230): 485 programs took about 30 s on one evaluator.
+    const RUNS_PARTS: u64 = 2;
+    /// run/ by both evaluators in this many parts: 485 programs took about 60 s, the harness's whole limit
+    /// for one test, and timed out under load (B100).
+    const ROOTS_PARTS: u64 = 4;
+
+    /// Part 1 of 2 of run/ (#3230): each program's output as Julia's, its known differences still
+    /// differing. In parts, so each test stays under the harness's limit as the prelude grows.
     #[test]
     #[partial]
-    fn runs_as_julia() -> u8
+    fn runs_as_julia_part_1() -> u8
         requires io { [] ≡ io.old }
         always io { ⊤ }
     {
         let mut recorder = Recorder::new();
-        run(b"run", FILES, b".jl", b".out", TESTS_CONFORMANCE_RUN_KNOWN_DIFFERENCES_TXT, &Runs, &mut recorder);
+        run_part(b"run", FILES, b".jl", b".out", TESTS_CONFORMANCE_RUN_KNOWN_DIFFERENCES_TXT, &Runs { prelude: Prelude::new() }, &mut recorder, 0, RUNS_PARTS);
+        recorder.finish()
+    }
+
+    /// Part 2 of 2 of run/ (#3230): each program's output as Julia's, its known differences still
+    /// differing. In parts, so each test stays under the harness's limit as the prelude grows.
+    #[test]
+    #[partial]
+    fn runs_as_julia_part_2() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run_part(b"run", FILES, b".jl", b".out", TESTS_CONFORMANCE_RUN_KNOWN_DIFFERENCES_TXT, &Runs { prelude: Prelude::new() }, &mut recorder, 1, RUNS_PARTS);
         recorder.finish()
     }
 
@@ -289,7 +399,7 @@ mod tests {
         always io { ⊤ }
     {
         let mut recorder = Recorder::new();
-        run(b"syntax_errors", syntax_error_files::FILES, b".jl", b".err", b"", &Reports, &mut recorder);
+        run(b"syntax_errors", syntax_error_files::FILES, b".jl", b".err", b"", &Reports { prelude: Prelude::new() }, &mut recorder);
         recorder.finish()
     }
 
@@ -301,7 +411,7 @@ mod tests {
         always io { ⊤ }
     {
         let mut recorder = Recorder::new();
-        run(b"reports", report_files::FILES, b".jl", b".err", report_files::TESTS_CONFORMANCE_REPORTS_KNOWN_DIFFERENCES_TXT, &Reports, &mut recorder);
+        run(b"reports", report_files::FILES, b".jl", b".err", report_files::TESTS_CONFORMANCE_REPORTS_KNOWN_DIFFERENCES_TXT, &Reports { prelude: Prelude::new() }, &mut recorder);
         recorder.finish()
     }
 
@@ -347,23 +457,124 @@ mod tests {
         always io { ⊤ }
     {
         let mut recorder = Recorder::new();
-        run(b"unsupported", unsupported_files::FILES, b".jl", b".refused", b"", &Refuses, &mut recorder);
+        run(b"unsupported", unsupported_files::FILES, b".jl", b".refused", b"", &Refuses { runs: Runs { prelude: Prelude::new() } }, &mut recorder);
         recorder.finish()
     }
 
-    /// Every program of the corpus, by both evaluators, the same text: none is let off, not even one
-    /// that is known to differ from Julia (#1566).
+    // Every program of the corpus, by both evaluators, the same text: none is let off, not even one
+    // that is known to differ from Julia (#1566). A test for each directory, and run/ in `ROOTS_PARTS`
+    // parts (#3230), so that each stays under the harness's limit for one test as the prelude grows
+    // (#2988): the whole tree took 59-64 s under load, and run/ alone about 60 s.
+    /// run/ from a copied prelude and from the prelude run for each program, in this many parts: each
+    /// program runs once from scratch, which is about 50 ms (#3230).
+    const COPIES_PARTS: u64 = 2;
+
+    /// Part 1 of 2 of run/ (#3230): each program from a copy of the prelude's process as from the prelude
+    /// run for it (`Copies`).
     #[test]
     #[partial]
-    fn both_evaluators_agree_on_every_program() -> u8
+    fn the_copied_prelude_runs_as_a_fresh_one_part_1() -> u8
         requires io { [] ≡ io.old }
         always io { ⊤ }
     {
         let mut recorder = Recorder::new();
-        run(b"run", FILES, b".jl", b".out", b"", &Roots, &mut recorder);
-        run(b"syntax_errors", syntax_error_files::FILES, b".jl", b".err", b"", &Roots, &mut recorder);
-        run(b"reports", report_files::FILES, b".jl", b".err", b"", &Roots, &mut recorder);
-        run(b"unsupported", unsupported_files::FILES, b".jl", b".refused", b"", &Roots, &mut recorder);
+        run_part(b"run", FILES, b".jl", b".out", b"", &Copies { prelude: Prelude::new() }, &mut recorder, 0, COPIES_PARTS);
+        recorder.finish()
+    }
+
+    /// Part 2 of 2 of run/ (#3230), as part 1.
+    #[test]
+    #[partial]
+    fn the_copied_prelude_runs_as_a_fresh_one_part_2() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run_part(b"run", FILES, b".jl", b".out", b"", &Copies { prelude: Prelude::new() }, &mut recorder, 1, COPIES_PARTS);
+        recorder.finish()
+    }
+
+    /// Part 1 of 4 of run/ by both evaluators (#3230).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_run_program_part_1() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run_part(b"run", FILES, b".jl", b".out", b"", &Roots { prelude: Prelude::new() }, &mut recorder, 0, ROOTS_PARTS);
+        recorder.finish()
+    }
+
+    /// Part 2 of 4 of run/ by both evaluators (#3230).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_run_program_part_2() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run_part(b"run", FILES, b".jl", b".out", b"", &Roots { prelude: Prelude::new() }, &mut recorder, 1, ROOTS_PARTS);
+        recorder.finish()
+    }
+
+    /// Part 3 of 4 of run/ by both evaluators (#3230).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_run_program_part_3() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run_part(b"run", FILES, b".jl", b".out", b"", &Roots { prelude: Prelude::new() }, &mut recorder, 2, ROOTS_PARTS);
+        recorder.finish()
+    }
+
+    /// Part 4 of 4 of run/ by both evaluators (#3230).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_run_program_part_4() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run_part(b"run", FILES, b".jl", b".out", b"", &Roots { prelude: Prelude::new() }, &mut recorder, 3, ROOTS_PARTS);
+        recorder.finish()
+    }
+
+    /// The syntax errors, by both evaluators, the same text (#1566).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_syntax_error() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"syntax_errors", syntax_error_files::FILES, b".jl", b".err", b"", &Roots { prelude: Prelude::new() }, &mut recorder);
+        recorder.finish()
+    }
+
+    /// The reports, by both evaluators, the same text (#1566).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_report() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"reports", report_files::FILES, b".jl", b".err", b"", &Roots { prelude: Prelude::new() }, &mut recorder);
+        recorder.finish()
+    }
+
+    /// The programs Verne refuses, by both evaluators, the same text (#1566).
+    #[test]
+    #[partial]
+    fn both_evaluators_agree_on_every_refusal() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"unsupported", unsupported_files::FILES, b".jl", b".refused", b"", &Roots { prelude: Prelude::new() }, &mut recorder);
         recorder.finish()
     }
 }

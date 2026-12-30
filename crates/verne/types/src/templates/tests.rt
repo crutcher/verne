@@ -3,7 +3,8 @@ use crate::builtins::{NO_WRAPPER_INDEX, TYPENAME_COUNT, TYPENAME_PARAM_COUNTS, T
 use crate::gstore::{GArg, GNode};
 use crate::gmatch::copy_param;
 use crate::instances::same_params;
-use crate::builtins::{FLOAT64, INT64, NOTHING, NO_SUPER, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_UNITRANGE};
+use crate::builtins::{FLOAT64, INT64, NOTHING, NO_SUPER, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_UNITRANGE};
+use crate::builtins::{ADDRSPACE_CORE, TYPENAME_GENERICMEMORY, TYPENAME_GENERICMEMORYREF, TYPENAME_PTR, UINT8};
 use crate::testing::put;
 use crate::{builtins, Decl, Node, Param};
 use expect::{eq, expect_that_pure};
@@ -41,6 +42,8 @@ fn closed(g: &[GNode], t: u32, n: usize, ps: &[Param]) -> Option<(u32, Vec<Param
                     GArg::GBool(b) => out.push(Param::BoolValue(*b)),
                     GArg::GSym(_) => return None,
                     GArg::GSyms(_) => return None,
+                    GArg::GBits(_, _) => return None,
+                    GArg::GModule(_, _) => return None,
                 }
             }
             Some((*w, out))
@@ -53,7 +56,7 @@ fn closed(g: &[GNode], t: u32, n: usize, ps: &[Param]) -> Option<(u32, Vec<Param
 /// instance's supertype declaration (#1224): `UnitRange{Int64} <: AbstractUnitRange{Int64} <:
 /// OrdinalRange{Int64, Int64} <: AbstractRange{Int64} <: AbstractVector{Int64}`, as Julia 1.14.0-rc1
 /// declares them. `AbstractArray`'s supertype is `Any`, which has no template, and `SubString{String}`'s is the
-/// declaration `AbstractString` (#2199).
+/// declaration `AbstractString` (#2199), as `Core.AddrSpace{Core}`'s is `Any` (#2058).
 #[test]
 #[partial]
 fn templates_rebuild_the_builtin_chain() -> u8
@@ -101,7 +104,7 @@ fn templates_rebuild_the_builtin_chain() -> u8
                 }
             }
         }
-        expect_that_pure!(log, checked, eq(vec![30usize, 31, 32, 33, 40]));
+        expect_that_pure!(log, checked, eq(vec![30usize, 31, 32, 33, 40, 45]));
         // Interning is idempotent: a second build gives the same handles and grows nothing.
         let before = g.len();
         let again = super_template(&mut g, 4);
@@ -119,6 +122,11 @@ fn same_decl(store: &[Node], full: &[Decl], ds: &[Decl], i: usize) -> bool {
             & same_params(store, full, &a.params, &b.params),
         _ => false,
     }
+}
+
+/// `{Int64, 1}`, a vector's parameters.
+fn int_one() -> Vec<Param> {
+    vec![Param::Declared(INT64), Param::IntValue(1)]
 }
 
 /// The declaration `instantiate` gave, or `usize::MAX` for a misfit or none.
@@ -187,6 +195,125 @@ fn instantiate_rebuilds_the_chain() -> u8
             None => None,
         };
         expect_that_pure!(log, shown, eq(Some((b"AbstractMatrix{Float64}".to_vec(), NO_SUPER, 1u32))));
+        // `Array{Int64, 1}` (#2058) is made, mutable and without fields, and printed by its alias,
+        // `Vector{Int64}`; under `DenseArray{Int64, 1}`, `DenseVector{Int64}`, made first, under the
+        // builtin `AbstractVector{Int64}`. `Array{Float64, 3}` has no alias.
+        let base = ds2.len();
+        let v = decl_of(instantiate(8, &mut store, &mut ds2, &g, &supers, TYPENAME_ARRAY, &int_one()));
+        expect_that_pure!(log, v, eq(base + 1));
+        let vs = match ds2.get(v) {
+            Some(d) => Some((d.name.clone(), d.sup as usize, d.flags)),
+            None => None,
+        };
+        expect_that_pure!(log, vs, eq(Some((b"Vector{Int64}".to_vec(), base, 4u32))));
+        let vf = match ds2.get(v) {
+            Some(d) => Some(d.fields.len()),
+            None => None,
+        };
+        expect_that_pure!(log, vf, eq(Some(0usize)));
+        let dv = match ds2.get(base) {
+            Some(d) => Some((d.name.clone(), d.sup, d.flags)),
+            None => None,
+        };
+        expect_that_pure!(log, dv, eq(Some((b"DenseVector{Int64}".to_vec(), 29u32, 1u32))));
+        let cube = vec![Param::Declared(FLOAT64), Param::IntValue(3)];
+        let c = decl_of(instantiate(8, &mut store, &mut ds2, &g, &supers, TYPENAME_ARRAY, &cube));
+        let cn = match ds2.get(c) {
+            Some(d) => Some(d.name.clone()),
+            None => None,
+        };
+        expect_that_pure!(log, cn, eq(Some(b"Array{Float64, 3}".to_vec())));
+        Ok(())
+    }).finish()
+}
+
+/// `{:sym, T, Core.CPU}`, a memory's parameters (#2058): `Core.CPU` is `Core.AddrSpace{Core}`'s value with
+/// byte 0.
+fn memory_params(sym: &[u8], t: u32) -> Vec<Param> {
+    vec![Param::SymValue(sym.to_vec()), Param::Declared(t), Param::Bits(ADDRSPACE_CORE, vec![0u8])]
+}
+
+/// Declaration `d`'s name, flags and supertype's name, as a test reads them.
+fn decl_row(ds: &[Decl], d: usize) -> Option<(Vec<u8>, u32, Vec<u8>)> {
+    let x = ds.get(d)?;
+    let sup = ds.get(x.sup as usize)?;
+    Some((x.name.clone(), x.flags, sup.name.clone()))
+}
+
+/// `GenericMemory` and `GenericMemoryRef` (#2058, layer 3d-2), as Julia 1.14.0-rc1 has them: each instance
+/// made without fields (`made_here`), named by its alias as rc1's `show_typealias` prints it
+/// (`Memory{Int64}`, `AtomicMemory{Int64}`, `MemoryRef{Int64}`, `AtomicMemoryRef{Int64}`), mutable for
+/// `GenericMemory` and not for `GenericMemoryRef`, under `DenseVector{T}` and `Ref{T}`. An address space
+/// other than `Core.CPU` is fine for `apply_type`, and an `isatomic` other than the two aliases' symbols
+/// prints the instance by its type name.
+#[test]
+#[partial]
+fn memory_instances_are_made_by_alias() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut store: Vec<Node> = Vec::new();
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let cases: Vec<(u32, &[u8], u32, &[u8], u32, &[u8])> = vec![
+            (TYPENAME_GENERICMEMORY, b"not_atomic", INT64, b"Memory{Int64}", 4, b"DenseVector{Int64}"),
+            (TYPENAME_GENERICMEMORY, b"atomic", INT64, b"AtomicMemory{Int64}", 4, b"DenseVector{Int64}"),
+            (TYPENAME_GENERICMEMORYREF, b"not_atomic", FLOAT64, b"MemoryRef{Float64}", 0, b"Ref{Float64}"),
+            (TYPENAME_GENERICMEMORYREF, b"atomic", INT64, b"AtomicMemoryRef{Int64}", 0, b"Ref{Int64}"),
+            (TYPENAME_GENERICMEMORY, b"foo", INT64, b"GenericMemory{:foo, Int64, Core.AddrSpace{Core}(0x00)}", 4, b"DenseVector{Int64}"),
+        ];
+        for (w, sym, t, name, flags, sup) in cases.iter() {
+            let d = decl_of(instantiate(8, &mut store, &mut ds, &g, &supers, *w, &memory_params(sym, *t)));
+            expect_that_pure!(log, decl_row(&ds, d), eq(Some((name.to_vec(), *flags, sup.to_vec()))));
+            let fields = match ds.get(d) {
+                Some(x) => Some(x.fields.len()),
+                None => None,
+            };
+            expect_that_pure!(log, fields, eq(Some(0usize)));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// Core's `Ptr{T}` (#3380), `primitive type Ptr{T} <: Ref{T} 64 end` as rc2's boot.jl declares it: an
+/// instance is made here, primitive and isbits (flags 10), 8 bytes, with no fields, named as Julia prints
+/// it, under `Ref{T}`, which is made first; a second time finds it.
+#[test]
+#[partial]
+fn ptr_instances_are_primitive_and_eight_bytes() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut store: Vec<Node> = Vec::new();
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let base = ds.len();
+        let u8s = vec![Param::Declared(UINT8)];
+        let p = decl_of(instantiate(8, &mut store, &mut ds, &g, &supers, TYPENAME_PTR, &u8s));
+        expect_that_pure!(log, p, eq(base + 1));
+        let row = match ds.get(p) {
+            Some(d) => Some((d.name.clone(), d.sup as usize, d.flags)),
+            None => None,
+        };
+        expect_that_pure!(log, row, eq(Some((b"Ptr{UInt8}".to_vec(), base, 10u32))));
+        let shape = match ds.get(p) {
+            Some(d) => Some((d.size, d.fields.len())),
+            None => None,
+        };
+        expect_that_pure!(log, shape, eq(Some((8u32, 0usize))));
+        let sup = match ds.get(base) {
+            Some(d) => Some((d.name.clone(), d.flags & 1, d.size)),
+            None => None,
+        };
+        expect_that_pure!(log, sup, eq(Some((b"Ref{UInt8}".to_vec(), 1u32, 0u32))));
+        let again = decl_of(instantiate(8, &mut store, &mut ds, &g, &supers, TYPENAME_PTR, &u8s));
+        expect_that_pure!(log, (again, ds.len()), eq((p, base + 2)));
         Ok(())
     }).finish()
 }

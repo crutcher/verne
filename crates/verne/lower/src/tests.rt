@@ -1,7 +1,7 @@
 //! Desugaring's core trees, compared as S-expressions with `expect`: `(= x (call + x 1))`. An
 //! application's spine is written flat, its head first; a scope block's kind is `hard` or `neutral`.
 
-use super::{desugar_first as first, Core, Kind};
+use super::{desugar_first as first, Core, Kind, PType};
 use ast::Lit;
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use expect::{Show, Text};
@@ -220,9 +220,17 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
             out.push(f);
             out.push_byte(b')');
         }
-        Core::StructDecl(_, t, _, m, ns, _, _) => {
+        Core::StructDecl(_, t, s, m, ns, _, _) => {
             out.push(if *m { b"(mutable struct " as &[u8] } else { b"(struct " as &[u8] });
             out.push(t);
+            match s {
+                Some(PType::Name(x)) => {
+                    out.push(b" <: ");
+                    out.push(x);
+                }
+                Some(_) => out.push(b" <: {...}"),
+                None => {}
+            }
             for x in ns {
                 out.push_byte(b' ');
                 out.push(x);
@@ -278,7 +286,7 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
                 Some(crate::PType::VaAny) => out.push(b"..."),
                 Some(crate::PType::Va(n)) => {
                     out.push(b"::");
-                    out.push(n);
+                    out.push(&curly_text(n));
                     out.push(b"...");
                 }
                 Some(crate::PType::Curly(ns)) => {
@@ -303,6 +311,7 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
             }
         }
         Core::ModuleBlock => out.push(b"module"),
+        Core::Latest => out.push(b"latestworld"),
         Core::LabelJump(q, x) => {
             out.push(if *q { b"continue:" } else { b"break:" });
             out.push(x);
@@ -385,12 +394,13 @@ fn a_typed_name_is_declared_then_assigned() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        // `x::T = v` declares `x`'s type, its expression unevaluated, then assigns (#2351, #2080); `global`
-        // and `local` declare the name first. A bare `x::T` stays an expression.
+        // `x::T = v` declares `x`'s type, its expression unevaluated, then assigns (#2351, #2080); `local`
+        // declares the name first, and `global x::T` last, as 1.14 lowers it (#2876). A bare `x::T` stays
+        // an expression.
         expect_that_pure!(log, core_of(b"x::Int = 1"), eq(text("(seq (typed x Int) (= x 1))")));
-        expect_that_pure!(log, core_of(b"global x::Int"), eq(text("(seq (global x) (typed x Int))")));
+        expect_that_pure!(log, core_of(b"global x::Int"), eq(text("(seq (typed x Int) (global x))")));
         expect_that_pure!(log, core_of(b"local x::Int = 1"), eq(text("(seq (local x) (seq (typed x Int) (= x 1)))")));
-        expect_that_pure!(log, core_of(b"global x::Int, y"), eq(text("(seq (seq (global x) (typed x Int)) (global y))")));
+        expect_that_pure!(log, core_of(b"global x::Int, y"), eq(text("(seq (seq (typed x Int) (global x)) (global y))")));
             Ok(())
     }).finish()
 }
@@ -514,6 +524,33 @@ fn where_is_typevars_and_unionalls() -> u8
         expect_that_pure!(log, core_of(b"function f(x) where {T, S<:T}\nx\nend"),
             eq(text("(where T (call Core.TypeVar :T) (where S (call Core.TypeVar :S T) (method f (tuple x) (block x))))")));
         expect_that_pure!(log, core_of(b"f(x) where T where S = x"), eq(text("bad")));
+        // A last parameter `x::Vararg{T, N}` whose count `N` nothing else names (#2978): Julia's
+        // `Tuple{…, Vararg{T, N}} where N` is `Tuple{…, Vararg{T}}`, so `N` is dropped, as rc1's `error` is
+        // written. Where the call, another bound or the body names `N`, or `N` has bounds, it stays, refused.
+        expect_that_pure!(log, core_of(b"function error(s::Vararg{Any,N}) where {N}\ns\nend"), eq(text("(method error (tuple s::Any...) (block s))")));
+        expect_that_pure!(log, core_of(b"f(x::T, ys::Vararg{Int,N}) where {T, N} = x"),
+            eq(text("(where T (call Core.TypeVar :T) (method f (tuple x::T ys::Int...) (block x)))")));
+        expect_that_pure!(log, core_of(b"f(::Vararg{Int,N}) where N = 1"), eq(text("(method f (tuple #unused#2::Int...) (block 1))")));
+        expect_that_pure!(log, core_of(b"f(ys::Vararg{Int,N}) where N = N"),
+            eq(text("(where N (call Core.TypeVar :N) (method f (tuple bad) (block N)))")));
+        expect_that_pure!(log, core_of(b"f(x::NTuple{N,Int}, ys::Vararg{Int,N}) where N = x"),
+            eq(text("(where N (call Core.TypeVar :N) (method f (tuple x::NTuple{N, Int} bad) (block x)))")));
+        expect_that_pure!(log, core_of(b"f(ys::Vararg{Int,N}) where N<:Integer = ys"),
+            eq(text("(where N (call Core.TypeVar :N Integer) (method f (tuple bad) (block ys)))")));
+        // A struct's parameters (#1702) are its bounds, read as a method's: each a `where` around the struct,
+        // the first outermost, its `Core.TypeVar` call seeing the ones before. A supertype with parameters,
+        // `P{}`, a bound that isn't one, and inner constructors in a parametric struct aren't supported yet.
+        expect_that_pure!(log, core_of(b"struct S <: A x::Int end"), eq(text("(struct S <: A x)")));
+        expect_that_pure!(log, core_of(b"struct P{T} x::T end"), eq(text("(where T (call Core.TypeVar :T) (struct P x))")));
+        // A mutable struct's fields are marked after it is declared (#3211), none of them `const` here.
+        expect_that_pure!(log, core_of(b"mutable struct P{T<:Real, U>:Int, L<:V<:U} <: A x::T; y end"),
+            eq(text("(seq (where T (call Core.TypeVar :T Real) (where U (call Core.TypeVar :U Int Core.Any) (where V (call Core.TypeVar :V L U) (mutable struct P <: A x y)))) (call Core.#constfields P 0 0))")));
+        // A supertype with parameters (#1236), read as a field's type is; one only Core's path names isn't.
+        expect_that_pure!(log, core_of(b"struct P{T} <: A{T} x end"), eq(text("(where T (call Core.TypeVar :T) (struct P <: {...} x))")));
+        expect_that_pure!(log, core_of(b"struct P{T} <: Core.Builtin x end"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"struct P{} x end"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"struct P{1} x end"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"struct P{T}\nx::T\nP{T}(x) where T = new{T}(x)\nend"), eq(text("bad")));
             Ok(())
     }).finish()
 }
@@ -758,13 +795,14 @@ fn definitions_are_methods() -> u8
         expect_that_pure!(log, core_of(b"f(x::Base.Builtin) = x"), eq(text("(method f (tuple bad) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Core.Function) = x"), eq(text("(method f (tuple bad) (block x))")));
         // A method on Base's function by its path (#2064): no name, `#self#` of `typeof(Base.f)` first; with
-        // defaults, its methods, each shorter one calling the callee. Not a type's constructor by its path,
-        // nor a name Base doesn't bind in eval, nor another module's.
+        // defaults, its methods, each shorter one calling the callee; a name eval's Base holds no value for
+        // too, read when the method is defined (#3259). Not a type's constructor by its path, nor another
+        // module's.
         expect_that_pure!(log, core_of(b"Base.length(c::C) = 1"), eq(text("(method  (tuple #self#::typeof(Base.length) c::C) (block 1))")));
         expect_that_pure!(log, core_of(b"function Base.getindex(d::D, i::Int)\n  i\nend"),
             eq(text("(method  (tuple #self#::typeof(Base.getindex) d::D i::Int) (block i))")));
         expect_that_pure!(log, core_of(b"Base.Int64(c::C) = 1"), eq(text("(method  (tuple bad c::C) (block 1))")));
-        expect_that_pure!(log, core_of(b"Base.no_such(c::C) = 1"), eq(text("(method  (tuple bad c::C) (block 1))")));
+        expect_that_pure!(log, core_of(b"Base.no_such(c::C) = 1"), eq(text("(method  (tuple #self#::typeof(Base.no_such) c::C) (block 1))")));
         expect_that_pure!(log, core_of(b"Main.length(c::C) = 1"), eq(text("(method  (tuple bad c::C) (block 1))")));
         expect_that_pure!(log, core_of(b"f(x) = x"), eq(text("(method f (tuple x) (block x))")));
         expect_that_pure!(log, core_of(b"+(x) = x"), eq(text("(method + (tuple x) (block x))")));
@@ -772,22 +810,23 @@ fn definitions_are_methods() -> u8
         // A curly of names (#739): `Type{T}`, `Union{…}` and `Tuple{…}`, `Tuple{}` too.
         expect_that_pure!(log, core_of(b"f(x::Union{Int, Bool}, y::Tuple{}) = x"), eq(text("(method f (tuple x::Union{Int, Bool} y::Tuple{}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Type{Int}, y::Tuple{Int, Bool}) = x"), eq(text("(method f (tuple x::Type{Int} y::Tuple{Int, Bool}) (block x))")));
-        // Vararg parameters (#739): untyped, or a name's.
+        // Vararg parameters (#739): untyped or typed.
         expect_that_pure!(log, core_of(b"f(x, ys::Int...) = ys"), eq(text("(method f (tuple x ys::Int...) (block ys))")));
         expect_that_pure!(log, core_of(b"g(xs...) = xs"), eq(text("(method g (tuple xs...) (block xs))")));
-        expect_that_pure!(log, core_of(b"g(xs::Union{Int, Bool}...) = xs"), eq(text("(method g (tuple bad) (block xs))")));
+        expect_that_pure!(log, core_of(b"g(xs::Union{Int, Bool}...) = xs"), eq(text("(method g (tuple xs::Union{Int, Bool}...) (block xs))")));
         // A curly inside a curly (#764), however deep, and `Tuple{}` with no parameters.
         expect_that_pure!(log, core_of(b"f(x::Union{Int, Tuple{}}) = x"), eq(text("(method f (tuple x::Union{Int, Tuple{}}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Tuple{Int, Union{Int, Tuple{Bool}}}) = x"), eq(text("(method f (tuple x::Tuple{Int, Union{Int, Tuple{Bool}}}) (block x))")));
         // Any name as a curly's head (#2088), nested, an alias's too; `Type{Int, Bool}` is the run's error,
-        // as `Core.apply_type`'s, not lowering's. A `Vararg{…}` as the whole type is refused: lowering decides
-        // `isva` by the parameter's form. Inside a tuple it is a type like any other.
+        // as `Core.apply_type`'s, not lowering's. `Vararg{T}` as the whole type is `x::T...` (#2978), as Julia's
+        // lowering reads both forms; of anything but a name it is refused. Inside a tuple it is a type like any other.
         expect_that_pure!(log, core_of(b"f(x::Type{Int, Bool}) = x"), eq(text("(method f (tuple x::Type{Int, Bool}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::AbstractUnitRange{Bool}, y::Pair{Int, Memory{UInt8}}) = x"),
             eq(text("(method f (tuple x::AbstractUnitRange{Bool} y::Pair{Int, Memory{UInt8}}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::T{Type{Bool}, Int}) = x"), eq(text("(method f (tuple x::T{Type{Bool}, Int}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Tuple{Vararg{Bool}}) = x"), eq(text("(method f (tuple x::Tuple{Vararg{Bool}}) (block x))")));
-        expect_that_pure!(log, core_of(b"f(x::Vararg{Int}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Vararg{Int}) = x"), eq(text("(method f (tuple x::Int...) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Vararg{Union{Int, Bool}}) = x"), eq(text("(method f (tuple bad) (block x))")));
         // A call of a name, literals and quoted symbols in a computed type (#2088, layer 2), nested.
         expect_that_pure!(log, core_of(b"f(x::typeof(g), y::NTuple{2, Int}) = x"), eq(text("(method f (tuple x::typeof(g) y::NTuple{2, Int}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::RoundingMode{:Down}, y::Val{true}, z::Union{typeof(isequal), typeof(==)}) = x"),
@@ -803,10 +842,10 @@ fn definitions_are_methods() -> u8
         expect_that_pure!(log, core_of(b"f(x::g(ys...), y::g(a; k = 1)) = x"), eq(text("(method f (tuple bad bad) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Val{Base.T}) = x"), eq(text("(method f (tuple bad) (block x))")));
         // Defaults (#739): a method for each arity, the shorter calling the method's own function, `#self#`
-        // (#745), with the rest: each but the last a `let`'s variable, the last in the call, as 1.14 has them.
+        // (#745), with the rest. Save the earlier arguments before the first `let` (#3034).
         expect_that_pure!(log, core_of(b"f(x = 1) = x"), eq(text("(seq (method f (tuple) (call #self# 1)) (method f (tuple x) (block x)))")));
         expect_that_pure!(log, core_of(b"f(a, b::Int = 1, c = b) = a"),
-            eq(text("(seq (method f (tuple a) (let hard b 1 (call #self# a b b))) (seq (method f (tuple a b::Int) (call #self# a b b)) (method f (tuple a b::Int c) (block a))))")));
+            eq(text("(seq (method f (tuple a) (ssa #arg##self# #self# (ssa #arg#a a (let hard b 1 (call #arg##self# #arg#a b b))))) (seq (method f (tuple a b::Int) (call #self# a b b)) (method f (tuple a b::Int c) (block a))))")));
         // Keywords (#1851): `function f end`, the body method named by its mark until closure naming, the plain
         // methods, the last calling the body with each keyword bound to its default, and the keyword sorters,
         // call methods of `Core.kwcall` that take each keyword from `#kws#` or bind its default (layer c).
@@ -815,9 +854,17 @@ fn definitions_are_methods() -> u8
         // A typed keyword's value is checked against its type as written, rc1's keyword `TypeError` (layer c).
         expect_that_pure!(log, core_of(b"g(; k::Int = 1) = k"),
             eq(text("(seq (function g) (seq (method @0#g (tuple k::Int #self#::typeof(g)) (block k)) (seq (method g (tuple) (let hard k 1 (call @0#g k #self#))) (seq (method  (tuple #kwcall_self#::typeof(Core.kwcall) #kws# #kwself#::typeof(g)) (let hard k (KwIf (call Core.isdefined #kws# :k) (ssa #kwtmp# (call Core.getfield #kws# :k) (KwIf (call Core.isa #kwtmp# Int) #kwtmp# (call Core.throw (call Core.TypeError :keyword argument :k Int #kwtmp#)))) 1) (seq (BarBar (call Base.isempty (call Base.diff_names (call Base.keys #kws#) (tuple :k))) (call Base.kwerr #kws# #kwself#)) (call @0#g k #kwself#)))) g))))")));
-        // A keyword with no default, `kws...`: not yet.
+        // `kws...` (layer d): the body takes it after the named keywords; a plain method passes
+        // `Base.pairs(Core.NamedTuple())`, a sorter the pairs of `Base.structdiff` of what no name takes, or of
+        // `#kws#` itself, with no `Base.kwerr` check.
+        expect_that_pure!(log, core_of(b"f(x; k = 1, ks...) = x"),
+            eq(text("(seq (function f) (seq (method @0#f (tuple k ks #self#::typeof(f) x) (block x)) (seq (method f (tuple x) (let hard k 1 (let hard ks (call Base.pairs (call Core.NamedTuple)) (call @0#f k ks #self# x)))) (seq (method  (tuple #kwcall_self#::typeof(Core.kwcall) #kws# #kwself#::typeof(f) x) (let hard k (KwIf (call Core.isdefined #kws# :k) (call Core.getfield #kws# :k) 1) (let hard ks (call Base.pairs (call Base.structdiff #kws# (call Core.apply_type Core.NamedTuple (tuple :k)))) (call @0#f k ks #kwself# x)))) f))))")));
+        expect_that_pure!(log, core_of(b"g(; ks...) = ks"),
+            eq(text("(seq (function g) (seq (method @0#g (tuple ks #self#::typeof(g)) (block ks)) (seq (method g (tuple) (let hard ks (call Base.pairs (call Core.NamedTuple)) (call @0#g ks #self#))) (seq (method  (tuple #kwcall_self#::typeof(Core.kwcall) #kws# #kwself#::typeof(g)) (let hard ks (call Base.pairs #kws#) (call @0#g ks #kwself#))) g))))")));
+        // A keyword with no default, and a rest keyword anywhere but last or typed: not yet.
         expect_that_pure!(log, core_of(b"f(x; k) = x"), eq(text("bad")));
-        expect_that_pure!(log, core_of(b"f(x; ks...) = x"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"f(x; ks..., k = 1) = x"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"f(x; ks::Int...) = x"), eq(text("bad")));
         // A required parameter after a default: Julia's error, not supported yet.
         expect_that_pure!(log, core_of(b"f(x = 1, y) = x"), eq(text("bad")));
         expect_that_pure!(log, core_of(b"f(x::Vector{Int}) = x"), eq(text("(method f (tuple x::Vector{Int}) (block x))")));
@@ -993,7 +1040,8 @@ fn intrinsic_paths_are_their_names() -> u8
         expect_that_pure!(log, core_of(b"f = Base.muladd_float"), eq(text("(= f Core.muladd_float)")));
         // An intrinsic eval doesn't run, another module, a name that isn't one, and `Core.x` itself.
         // A callee that is such a path is evaluated first, bound to `#callee` (#1659), and still refused.
-        expect_that_pure!(log, core_of(b"Core.Intrinsics.pointerref(a, b)"), eq(text("(ssa #callee (Dot (Dot Core :Intrinsics) :pointerref) (call #callee a b))")));
+        expect_that_pure!(log, core_of(b"Core.Intrinsics.atomic_pointerref(a, b)"), eq(text("(ssa #callee (Dot (Dot Core :Intrinsics) :atomic_pointerref) (call #callee a b))")));
+        expect_that_pure!(log, core_of(b"Core.Intrinsics.pointerref(a, b)"), eq(text("(call Core.pointerref a b)")));
         expect_that_pure!(log, core_of(b"Core.Intrinsics.add_int(a, b)"), eq(text("(call Core.add_int a b)")));
         expect_that_pure!(log, core_of(b"Main.add_float"), eq(text("(Dot Main :add_float)")));
         expect_that_pure!(log, core_of(b"Core.add_float"), eq(text("(Dot Core :add_float)")));

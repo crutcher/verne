@@ -17,13 +17,13 @@ export const HOSTS: Record<string, Record<string, string>> = {
   "crates/rattle/bench": { host: "reads the clock, the arguments and a file, and writes the report" },
   "crates/rattle/bench/tests/host": { "impl-Suite-for-Sleeps::run": "its benchmarks sleep" },
   "crates/rattle/fuzz": { host: "reads the clock, the arguments and files, and writes" },
-  "crates/verne/cli": { interpret_deep: "starts a thread for its 1 GiB stack" },
+  "crates/verne/cli": { interpret_deep: "starts a thread for its 1 GiB stack", interpret_deep_with: "starts a thread for its 1 GiB stack, as interpret_deep does (#3230)" },
   "crates/verne/cli/verne": {
     dev_mode: "reads VERNE_DEV, the development mode's switch (#2879)",
     dev_note: "writes the development mode's lines (#2879), by the functions below",
     registry_row: "reads the embedded refusal registry, a crate of constants with no limits of its own (#2879)",
     statement_at: "reads the file a failed run's report names, for the development mode (#2879)",
-    home_tags: "reads the file system and HOME", "impl-Teller-for-Writes::tell": "writes the output as the program runs, and exits if a write fails", perform: "runs the program, which the binding writes", serving: "reads each file the program includes (#2355)" },
+    home_tags: "reads the file system and HOME", "impl-Teller-for-Writes::tell": "writes the session's own output, and exits if a write fails", "impl-Teller-for-Writes::reply": "writes the output as the program runs, and gives a failed write back to it (#3370)", perform: "runs the program, which the binding writes", serving: "reads each file the program includes (#2355)", is_dir: "reads the file system: whether a runfiles stdlib is there (#2967)", stdlib_dir: "reads VERNE_STDLIB and RUNFILES_DIR, and the runfiles beside argv[0] (#2355, #2967)" },
   "tests/driver": { read_all: "reads standard input", write_all: "writes to standard output" },
 };
 

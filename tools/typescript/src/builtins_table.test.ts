@@ -40,7 +40,8 @@ test("malformed tables are refused, by line", () => {
   expect(() => parse(table("a\ta\t=b\tfalse\tfalse\t1\t-\t-"))).toThrow(/names no op row/);
   expect(() => parse(table("a\ta\top\tmaybe\tfalse\t1\t-\t-"))).toThrow(/true or false/);
   expect(() => parse(table("a\ta\top\tfalse\tfalse\t1\t-\tshiny"))).toThrow(/unknown flag/);
-  expect(() => parse(table("a\ta\tintrinsic\tfalse\tfalse\t1\t-\tcore"))).toThrow(/no flags/);
+  expect(() => parse(table("a\ta\tintrinsic\tfalse\tfalse\t1\t-\tcore"))).toThrow(/only the flag proc/);
+  expect(parse(table("a\ta\tintrinsic\tfalse\tfalse\t1\t-\tproc"))[0]?.flags.has("proc")).toBe(true);
   expect(() => parse(table("a\tCore.Intrinsics.b\top\tfalse\tfalse\t1\t-\t-", "b\tb\tintrinsic\tfalse\tfalse\t1\t1\t-"))).toThrow(/derived/);
 });
 
@@ -59,7 +60,7 @@ test("byte strings and runs", () => {
 test("the real table: today's numbers, and its outputs are current", () => {
   const rows = parse(readFileSync(join(ROOT, TABLE), "utf8"));
   const op = (k: string) => rows.find((r) => r.key === k)?.op;
-  expect([op("plus"), op("println"), op("tuple"), op("colon"), op("char"), op("add_float")]).toEqual([1, 25, 31, 36, 57, 1000]);
+  expect([op("plus"), op("println"), op("tuple"), op("colon"), op("char"), op("add_float")]).toEqual([1, 22, 28, 33, 53, 1000]);
   expect(opRows(rows).length).toBeGreaterThanOrEqual(57);
   expect(main(["--check"])).toBe(0);
 });

@@ -2,7 +2,7 @@
 # Tests of tools/shell/handoff.sh against a fake `gh` on the PATH, without the network: the label-only
 # fallback for an account that can't write the schedule project (#1461), the `**Handed off**` comments,
 # a second run posting nothing new, a PR that closes issues its title doesn't name (#2340), each PR's mergeable state with a warning on a conflict, and a gh as old as 2.46, which has no `closingIssuesReferences` in
-# `gh pr view --json` (#1526), a refusal code named twice across the open PRs (#2544), and a closing keyword in prose. The presubmit's static checks run it.
+# `gh pr view --json` (#1526), a refusal code named twice across the open PRs (#2544), a closing keyword in prose, and the retries on a rate limit. The presubmit's static checks run it.
 #
 #   tools/shell/handoff_test.sh
 set -euo pipefail
@@ -21,9 +21,12 @@ mkdir -p "$WORK/bin" "$WORK/comments"
 # writes the error as JSON on stdout as well; `gh project` says only "unknown owner type"), and REST
 # still works. FAKE_GH_RATE=all: REST answers with it too.
 # FAKE_GH_OLD=1: gh 2.46.0, whose `gh pr view --json` refuses `closingIssuesReferences` as it does.
+# FAKE_GH_RATE may also be the content of $FAKE_GH/rate, which the fake sleep removes (the limit resets
+# during the wait). `gh api rate_limit` answers FAKE_GH_RESETS, the resets of the spent quotas.
 cat > "$WORK/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 echo "gh $*" >> "$FAKE_GH/log"
+FAKE_GH_RATE=${FAKE_GH_RATE:-$(cat "$FAKE_GH/rate" 2> /dev/null || true)}
 info() {  # a PR's number, URL, mergeable state and base, closing issues, and title, as handoff.sh's jq writes them
   case "$1" in
     1470) printf '1470 https://github.com/crutcher/verne/pull/1470 MERGEABLE main\n1460\nschedule.py: claims (#1460)\n' ;;
@@ -72,9 +75,11 @@ case "$1 $2" in
       case "$3" in
         */labels) ;;
         */comments) n=$(cut -d/ -f5 <<< "$3"); body=${5#body=}; printf '%s\n' "$body" >> "$FAKE_GH/comments/$n" ;;
+        */pulls/*) cat > "$FAKE_GH/pr_body_${3##*/}" ;;  # policy.ts record's PATCH, its JSON on stdin
         *) echo "fake gh: unexpected write: $*" >&2; exit 3 ;;
       esac
     elif [ "$1" = user ]; then echo napes
+    elif [ "$1" = rate_limit ]; then printf '%s\n' ${FAKE_GH_RESETS:-}
     elif [ "$1" = --paginate ]; then cat "$FAKE_GH/comments/$(cut -d/ -f5 <<< "$2")" 2> /dev/null || true
     else
       case "$1" in
@@ -95,6 +100,10 @@ chmod +x "$WORK/bin/actuals"
 printf '%s\n' '#!/usr/bin/env bash' 'echo "$*" >> "$FAKE_GH/refusals"' \
   '[ -z "${FAKE_REFUSALS_CLASH:-}" ] || { echo "$FAKE_REFUSALS_CLASH"; exit 1; }' 'echo ok' > "$WORK/bin/refusals"
 chmod +x "$WORK/bin/refusals"
+# The fake sleep: logs the seconds, and unless FAKE_KEEP_LIMIT is set, ends the limit $FAKE_GH/rate sets.
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$1" >> "$FAKE_GH/sleeps"' \
+  '[ -n "${FAKE_KEEP_LIMIT:-}" ] || rm -f "$FAKE_GH/rate"' > "$WORK/bin/fakesleep"
+chmod +x "$WORK/bin/fakesleep"
 
 FAILED=0
 fail() { echo "FAIL: $*" >&2; FAILED=1; }
@@ -103,7 +112,8 @@ run() {  # run handoff.sh with the fake gh; stdout and stderr go to $WORK/out an
   : > "$WORK/log"
   : > "$WORK/actuals"
   : > "$WORK/refusals"
-  PATH="$WORK/bin:$PATH" FAKE_GH="$WORK" HANDOFF_PAUSE=0 HANDOFF_ACTUALS_CMD="$WORK/bin/actuals" HANDOFF_REFUSALS_CMD="$WORK/bin/refusals" \
+  : > "$WORK/sleeps"
+  PATH="$WORK/bin:$PATH" FAKE_GH="$WORK" HANDOFF_PAUSE=0 HANDOFF_RETRIES=${HANDOFF_RETRIES:-0} HANDOFF_SLEEP_CMD="$WORK/bin/fakesleep" HANDOFF_ACTUALS_CMD="$WORK/bin/actuals" HANDOFF_REFUSALS_CMD="$WORK/bin/refusals" \
     "$ROOT/tools/shell/handoff.sh" "$@" > "$WORK/out" 2> "$WORK/err"
 }
 comments() { cat "$WORK/comments/$1" 2> /dev/null || true; }
@@ -202,7 +212,7 @@ grep -q "can't write the schedule project" "$WORK/err" && fail "a REST rate limi
 # 7. No PR: the usage, exit 2.
 code=0; run || code=$?
 expect_eq "usage exit" "$code" 2
-grep -q 'handoff.sh \[--agent REF\] \[--yes\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
+grep -q 'handoff.sh \[--agent REF\] \[--policy ID\] \[--yes\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
 
 # 8. A PR that closes issues its title doesn't name, nor a parent of (#2340): every PR is read first, the
 #    issues are listed, and nothing is written, for any PR of the run; --yes goes on. A closed issue that
@@ -243,6 +253,53 @@ expect_eq "clash line" "$(grep '^  - ' "$WORK/err")" "  - R1504 has 2 names: a.b
 grep -q 'the PR handed off later takes another code' "$WORK/err" || fail "the stop doesn't say what to do: $(cat "$WORK/err")"
 grep -q -- '-X POST' "$WORK/log" && fail "the clash stop wrote: $(grep -- '-X POST' "$WORK/log")"
 expect_eq "clash output" "$(cat "$WORK/out")" ""
+
+# 11. A policy (#3448): each PR's body records it (policy.ts record's PATCH), and the comment gives it on
+#     a second line, which schedule.py's claim parser leaves alone; VERNE_POLICY is the default.
+rm -f "$WORK/comments/"*
+VERNE_POLICY=c1 run --agent 7f3a21 1470 || fail "the policy run exits $?: $(cat "$WORK/err")"
+grep -q '"body":"pr\\n\\npolicy: c1\\n"' "$WORK/pr_body_1470" 2> /dev/null || fail "the PR body doesn't record the policy: $(cat "$WORK/pr_body_1470" 2>&1)"
+expect_eq "policy comment" "$(comments 1460)" $'**Handed off** #1470 by `napes/7f3a21`\npolicy: c1'
+python3 - "$ROOT/tools/python" "$(comments 1460)" <<'PY' || fail "schedule.py doesn't parse the comment with a policy line as a hand-off"
+import sys
+sys.path.insert(0, sys.argv[1])
+import schedule
+r = schedule.parse_comment(sys.argv[2], "napes", 1, None)
+assert (r["kind"], r["agent"], r["prs"]) == ("handed off", "napes/7f3a21", [1470]), r
+PY
+# Run again: nothing new is posted.
+VERNE_POLICY=c1 run --agent 7f3a21 1470 || fail "the second policy run exits $?"
+expect_eq "policy comment once" "$(comments 1460 | grep -c '^policy: c1$')" 1
+
+# 11. Retries (#3382's follow-up). The burst limit, gone after one wait: it waits 60 s, runs again,
+#     and finishes, exit 0, with every comment.
+rm -f "$WORK/comments/"*
+echo 1 > "$WORK/rate"
+HANDOFF_RETRIES=3 run --agent napes/7f3a21 1471 || fail "the retried run exits $? ($(cat "$WORK/err"))"
+expect_eq "retry sleeps" "$(cat "$WORK/sleeps")" "60"
+grep -q 'waiting 60 s for the rate limit (wait 1 of 3)' "$WORK/err" || fail "no wait note: $(cat "$WORK/err")"
+expect_eq "retried #1461" "$(comments 1461)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "retried #1459" "$(comments 1459)" '**Handed off** #1471 by `napes/7f3a21`'
+expect_eq "retried item-edit" "$(grep -c '^gh project item-edit' "$WORK/log")" 1
+# A limit that stays: 60 s, 120 s, then 150 s (HANDOFF_MAX_WAIT), each followed by a cheap query and not
+# by a run (its writes would feed the limit), then exit 75 after the last wait.
+rm -f "$WORK/comments/"*
+echo 1 > "$WORK/rate"
+code=0; FAKE_KEEP_LIMIT=1 HANDOFF_RETRIES=3 HANDOFF_MAX_WAIT=150 run 1471 || code=$?
+expect_eq "kept limit exit" "$code" 75
+expect_eq "kept limit sleeps" "$(tr '\n' ' ' < "$WORK/sleeps")" "60 120 150 "
+expect_eq "kept limit runs" "$(grep -c 'api -X POST repos/crutcher/verne/issues/1471/labels' "$WORK/log")" 1
+expect_eq "kept limit notes" "$(grep -c 'still rate limited' "$WORK/err")" 3
+# A spent quota: it waits for the reset (and 5 s), not the back-off.
+code=0; FAKE_GH_RESETS=$(( $(date +%s) + 200 )) HANDOFF_RETRIES=1 run 1471 || code=$?
+[ "$(cat "$WORK/sleeps")" -ge 200 ] && [ "$(cat "$WORK/sleeps")" -le 206 ] || fail "the reset wait: $(cat "$WORK/sleeps")"
+# A reset past HANDOFF_MAX_WAIT: no wait, exit 75, and when to run again.
+echo 1 > "$WORK/rate"
+code=0; FAKE_GH_RESETS=$(( $(date +%s) + 5000 )) HANDOFF_MAX_WAIT=100 HANDOFF_RETRIES=3 run 1471 || code=$?
+expect_eq "far reset exit" "$code" 75
+expect_eq "far reset sleeps" "$(cat "$WORK/sleeps")" ""
+grep -q 'past HANDOFF_MAX_WAIT (100 s); run again then' "$WORK/err" || fail "no far-reset note: $(cat "$WORK/err")"
+rm -f "$WORK/rate"
 
 [ $FAILED = 0 ] || exit 1
 echo "handoff_test.sh: ok"

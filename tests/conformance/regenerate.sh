@@ -56,7 +56,11 @@ trap 'rm -rf "$work"' EXIT
 remember=${CONFORMANCE_REUSE:-0}
 : > "$work/ran"
 : > "$work/reused"
-surroundings='include\(|include_string|open\(|read\(|readlines\(|readdir\(|eachline\(|readchomp\(|@__DIR__|ENV\[|run\(|pwd\(|cd\(|isfile\(|ispath\(|ccall|Libc\.|getpid|time\(|time_ns\(|rand\(|randn\(|Random|gethostname|homedir\(|tempname\(|mktemp|DEPOT_PATH|LOAD_PATH|objectid\(|pointer'
+# Names, with or without a call, since a name can also be handed on: `"x" |> isfile`, `map(open, files)`.
+surroundings='@__DIR__|@__FILE__|@ccall|@time|@elapsed|@threads|@spawn|\b(include|include_string|evalfile|open|read|readline|readlines|readdir|readchomp|readlink|readuntil|readbytes|readavailable|readeach|eachline|countlines|walkdir|stat|lstat|mtime|ctime|filesize|isdir|isfile|islink|ispath|issocket|samefile|run|pipeline|pwd|cd|ccall|getpid|time|time_ns|now|today|rand|randn|randstring|shuffle|Random|gethostname|homedir|tempname|tempdir|mktemp|mktempdir|objectid|pointer|pointer_from_objref|displaysize|nthreads|threadid|ENV|ARGS|PROGRAM_FILE|DEPOT_PATH|LOAD_PATH|Libc|Sys|Threads|Dates)!?\b'
+# Whether a program mentions one of them, outside of lines that are a comment. No `grep -q` behind a pipe: it ends
+# early, and with pipefail that would count as "no".
+reads_surroundings() { grep -vE '^[[:space:]]*#([^=]|$)' "$1" | grep -E "$surroundings" > /dev/null; }
 if [ "$remember" = 1 ]; then
   store=${VERNE_REUSE_DIR:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/build/reuse}/julia-runs
   binary=$(readlink -f "${julia[0]}")
@@ -66,7 +70,7 @@ jl() {
   local mode=$1
   shift
   local source=${!#}
-  if [ "$remember" != 1 ] || grep -qE "$surroundings" "$source"; then
+  if [ "$remember" != 1 ] || reads_surroundings "$source"; then
     echo >> "$work/ran"
     if [ "$mode" = merged ]; then "${julia[@]}" "$@" 2>&1; else "${julia[@]}" "$@"; fi
     return
@@ -115,46 +119,49 @@ write() {
   fi
 }
 
-# `written TARGET COMMAND...`: COMMAND's output, written as TARGET's expectation once COMMAND has
-# succeeded. What a failed run printed is never recorded.
-written() {
-  local target=$1
-  shift
-  "$@" > "$work/written"
-  write "$target" < "$work/written"
-}
-
 # The reduction proviso (docs/design/fidelity.md): under `-O1`, float reductions add in source order only
 # while the system image compiles none of them. Every expectation below rests on it.
 proviso=$("${julia[@]}" ../../tools/julia/reduction_proviso.jl) || { echo "$proviso" >&2; echo "error: the reduction proviso fails" >&2; exit 1; }
 
-for source in lex/*.jl; do
-  written "${source%.jl}.tokens" jl split tools/tokens.jl "$source"
-done
+# These tools read data. Run each once, outside jl (its key covers only the last source).
+# Check success explicitly since drift.sh runs a copy without errexit.
+batch() {
+  local tool=$1 source target i=1
+  shift
+  [ "$#" -gt 0 ] || return 0
+  "${julia[@]}" "tools/$tool.jl" --batch "$work/$tool" "$@" || return
+  for source in "$@"; do
+    target=${source%.jl}.$tool
+    if [[ $source == fixed/* ]]; then
+      # Hand-written answers for Julia bugs (ADR 0001). Only report agreement.
+      if cmp -s "$work/$tool/$i" "$target"; then
+        echo "note: Julia $reference now agrees on $source: close its ADR 0001 case" >&2
+      fi
+    else
+      write "$target" < "$work/$tool/$i"
+    fi
+    ((i += 1))
+  done
+}
 
-# The expected tokens in fixed/ are written by hand: Julia gets them wrong (ADR 0001). Once Julia gives
-# them too, the bug is fixed upstream, and its case can be closed.
-for source in fixed/*.jl; do
-  if jl split tools/tokens.jl "$source" | cmp -s - "${source%.jl}.tokens"; then
-    echo "note: Julia $reference now agrees on $source: close its ADR 0001 case" >&2
-  fi
-done
+batch tokens lex/*.jl fixed/*.jl
 
-# A parse test is a source and its `.tree` (#755, parser/check/README.md). The lossless `.green` is
-# optional: rewritten where a test has one, and never added, so a test written as a pair stays one.
-find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
-  written "${source%.jl}.tree" jl split tools/tree.jl "$source"
-  if [ -f "${source%.jl}.green" ]; then
-    written "${source%.jl}.green" jl split tools/green.jl "$source"
-  fi
+# Each parse test has a tree. Only rewrite greens that already exist (#755).
+find parse -name '*.jl' -print0 | LC_ALL=C sort -z > "$work/parse"
+mapfile -d '' -t trees < "$work/parse"
+greens=()
+for source in "${trees[@]}"; do
+  if [ -f "${source%.jl}.green" ]; then greens+=("$source"); fi
 done
+batch tree "${trees[@]}"
+batch green "${greens[@]}"
 
 # How each program is compared (#1535; docs/design/fidelity.md, "Comparing output"): its `# compare:`
 # header, or its folder's default in compare_defaults.txt, names its modes, and
 # tools/typescript/src/compare.ts applies them; tools/typescript/src/binary_check.ts applies them to
 # verne's side. `normal FILE [--merged]` is a run of FILE's output, normalised by FILE's modes.
 compare=(bun ../../tools/typescript/src/compare.ts)
-"${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl multi/*/main.jl > "$work/modes"
+"${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl broken_pipe/*.jl multi/*/main.jl > "$work/modes"
 normal() { "${compare[@]}" normalize "$@"; }
 has_mode() { awk -F '\t' -v f="$1" -v m="$2" '$1 == f && (" " $2 " ") ~ (" " m " ") { y = 1 } END { exit !y }' "$work/modes"; }
 merged() { has_mode "$1" merged; }
@@ -231,6 +238,20 @@ for source in syntax_errors/*.jl reports/*.jl; do
     { jl split "$source" 2> /dev/null || true; } > "$work/out"
     record_merged "$source" "$work/out"
   fi
+done
+
+# Programs whose writes to stdout fail (broken_pipe/README.md, #3371): each runs with stdout a pipe whose
+# reader has closed, so that each write to it fails as rc2's does (`IOError("write: broken pipe (EPIPE)",
+# -32)`), and its `.err` is all that it writes to stderr, by its modes. The pipe is a FIFO opened both ways,
+# then for writing, then closed for reading, so it has no reader before Julia starts. Not through `jl`:
+# remembering a run would put a file in the pipe's place.
+for source in broken_pipe/*.jl; do
+  fifo=$work/fifo
+  rm -f "$fifo"
+  mkfifo "$fifo"
+  exec 3<> "$fifo" 4> "$fifo" 3<&-
+  { "${julia[@]}" "$source" 2>&1 >&4 4>&- || true; } | normal "$source" | record "$source" "${source%.jl}.err"
+  exec 4>&-
 done
 
 # Multi-file programs (multi/README.md, #2355): a folder each, run as `julia main.jl` from inside it. Its

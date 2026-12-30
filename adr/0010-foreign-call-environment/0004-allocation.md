@@ -1,8 +1,9 @@
 # 0010/0004: Allocation is a far-side request; C's writes come back in the reply
 
 - **Status:** Decided by the maintainer on #2479 (2026-12-26), reading (i) of the design discussion.
-  Nothing is built yet: #2479's layers keep `Request` and `Reply` open for it (each a type with room for
-  a new constructor), and the pointer model (#2486) builds it.
+  #2479's layers keep `Request` and `Reply` open for it (each a type with room for a new constructor).
+  The pointer model is case 0007 (#2486, 2026-12-28), which names the buffers: #3378 builds the
+  request-side buffer and its write-back, and #2881 allocation as a request. Nothing is built yet.
 - **Amends:** decision 2's "State on the C side" (state Julia keeps in its own objects is read and
   written "through the process by the entry's contract").
 

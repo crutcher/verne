@@ -16,7 +16,7 @@ Verne is, how it is put together, and what is proved about each part.
   width it was compiled for, a `muladd` is fused or not as the optimiser chooses, and some names and
   hashes depend on the process. So the claim is a refinement, checked against one reference profile:
   the official Julia 1.14 build for 64-bit Linux on x86-64 with FMA (`tools/reference_julia`:
-  1.14.0-rc1 until 1.14.0 is out, #366), run as `julia -O1 --startup-file=no`. Each observable is
+  1.14.0-rc2 until 1.14.0 is out, #366, #3099), run as `julia -O1 --startup-file=no`. Each observable is
   compared by its class: exactly, exactly given that profile, up to a named normalisation (such as
   world numbers or file paths), not at all where Julia allows many outputs, or refused as not
   supported. [ADR 0008](../adr/0008-fidelity-contract/README.md) decides it, and
@@ -70,6 +70,12 @@ Where Julia itself is proven wrong, Verne may do the correct thing instead, as
 [ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is a case in
 [variants/](../variants/README.md).
 
+Where a library implements an external standard (IEEE 754, Unicode, PCRE2, ISO 8601, MPFR and the
+others #3493 lists), the spec is a model of the standard, built from its text and cited by section,
+not induced from what Julia does. Julia's library and its bindings are implementations of that model,
+and each of their divergences is recorded and classed; Verne still reproduces them unless ADR 0001
+applies ([ADR 0012](../adr/0012-external-specs-modeled-directly/README.md)).
+
 Every Rattle proof also rests on Rattle's own trusted base, which its
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.
 Rattle is a research preview and is not security audited. A verified program can still abort when it
@@ -102,30 +108,21 @@ Expr (AST)
    │  lower          crates/verne/lower
    ▼
 IR (per method: slots, statements, jumps)    crates/verne/ir
-   │  evaluate       crates/verne/eval ── types (crates/verne/types) ── heap (crates/heap)
+   │  evaluate       crates/verne/eval ── dispatch, types, base, semantics, platform
    ▼
 values, output, errors
 ```
 
-| Crate | Contents |
-|---|---|
-| `crates/verne/lexer` | Bytes, UTF-8 and Unicode classes, tokens and the lexer |
-| `crates/verne/syntax` | The syntax tree and the parser, over `crates/verne/lexer`'s tokens |
-| `crates/verne/ast` | Julia's `Expr` from the syntax tree, as JuliaSyntax builds it |
-| `crates/math/nat`, `crates/math/bigint`, `crates/math/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
-| `crates/verne/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
-| `crates/heap` | The object store, value layout and the garbage collector |
-| `crates/verne/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
-| `crates/verne/lower` | Scope resolution and lowering from the AST to IR |
-| `crates/verne/dispatch` | Method tables, and the entry a call runs (#640) |
-| `crates/verne/eval` | The interpreter; calls through `dispatch` (#641) |
-| `crates/verne/base` | Builtin functions, and the prelude written in Julia |
-| `crates/verne/cli` | The `verne` executable: run a file, or a REPL |
-| `tests/conformance` | Julia programs with the output that reference Julia gives |
+The diagram is the pipeline across crates; it is all this page says about them. What each crate
+offers, its modules and how it is checked are in the crate index, [crates/README.md](../crates/README.md),
+which drills down through each group's README (the pipeline's crates are in
+[crates/verne/README.md](../crates/verne/README.md)) to each crate's own. The heap has no crate: it
+is part of eval's store, and value layout is `types`'. Julia programs with the output that reference
+Julia gives are in [tests/conformance](../tests/conformance/README.md).
 
 A crate keeps code in `src/`, specifications in `specs/`, proofs in `proofs/`, and lemmas for other
-crates in `lemmas/`. Crates stay near a thousand lines, since a build reproves the whole of an
-edited crate.
+crates in `lemmas/`. A build reproves the whole of an edited crate, so a crate is split when an
+edit's reproof passes about 30 seconds; presubmit warns past 10,000 lines (AGENTS.md, #143).
 
 ## Claims, by part
 
@@ -172,8 +169,8 @@ against semantics of their own; the rest of its claims are structural, or checke
 - `lower(tree)` returns exactly `specs.lower tree`, and scope resolution exactly `specs.resolve`, a
   statement of Julia's scope rules. Total.
 - **`lower-refines`** (`lower/proofs/Refine.antt`): a top-level statement, after desugaring and scope
-  resolution, lowered, renumbered and run by `eval_ir` from a fresh frame, does what `reval`, an
-  evaluator of the resolved tree, does from the state with every local undefined (`Refines`). Its
+  resolution, lowered, renumbered, embedded as `XCode` and run by `eval_ir` from a fresh frame, does what
+  `reval`, an evaluator of the resolved tree, does from the state with every local undefined (`Refines`). Its
   premises: the resolved tree is in `Supp`, and the code's statements, labels and slots are fewer
   than `lw.top`. So it proves the linearizing step, not desugaring or scope resolution. `Supp` leaves
   out the six definition forms (`function f end`, a type, a struct, `new`, a method, a closure), since
@@ -185,7 +182,7 @@ against semantics of their own; the rest of its claims are structural, or checke
   runs out of nesting.
 - **What neither covers:** a program from its first definition on (methods, closures, types and
   structs, and calls of a program's own functions), and desugaring and scope resolution as
-  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.py lower`)
+  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.ts lower`)
   and the conformance programs. #975 tracks the theorems that would cover definitions.
 - **Parity with Julia's lowering** (#368; the maintainer, 2026-12-20): behaviour is the requirement,
   and statement-level parity with Julia 1.14's lowered code is the direction. `ir_parity.ts` measures
@@ -224,7 +221,7 @@ Subtyping of Existential Types for Julia* (PLDI 2024).
   - It is complete on the dispatch fragment (a concrete left side): there it ends with yes or no, and
     a yes carries the least static parameters. Completeness on a wider fragment, PLDI 2024's
     stratified one, comes later, and is stated when it is proved.
-  - Where 1.14.0-rc1 is wrong, Verne copies, fixes or refuses its answer, by the cause, with an ADR
+  - Where the reference is wrong, Verne copies, fixes or refuses its answer, by the cause, with an ADR
     0001 case for each fix.
   - Reflexivity and transitivity are tested, not promised: 1.14's `<:` has neither in general.
 - Total.
@@ -233,6 +230,19 @@ Subtyping of Existential Types for Julia* (PLDI 2024).
 
 [`design/world-age.md`](design/world-age.md) records how Julia 1.14 decides which methods and bindings a
 call can see (world age), and M7's model of it (#351).
+
+World age is the binding store's version (ADR 0010 case 0001), and its laws are laws of the store,
+each a proved lemma in eval's `lemmas/WorldAge.antt` (#2880; ledger rows `eval.world-age-laws`,
+`eval.world-age-run`):
+
+- Versions only grow: a definition's `append` moves the version one on, and the store's other writers
+  keep it.
+- The past is fixed: after a definition, no dispatch and no binding read at a version at or below the
+  old newest changes.
+- Dispatch at a version depends only on the entries whose range covers it.
+- At the end of every run, no range's first version is after the store's version, a frame's version
+  handle is at most the store's, and the later of two type-equal signatures wins.
+- A plain global's value has no version: a read gives the one cell at every version.
 
 [`design/dispatch.md`](design/dispatch.md) records how it orders methods by specificity and picks
 one, and M7's model of it (#637).

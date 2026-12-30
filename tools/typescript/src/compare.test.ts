@@ -207,10 +207,10 @@ describe("each mode on Julia's recorded output", () => {
     expect(() => parseModes("paths untraced")).toThrow(/goes with `frames`/);
   });
 
-  test("reports/ is untraced by default, and its expectations record user frames", () => {
+  test("reports/ and broken_pipe/ are untraced by default, and their expectations record user frames", () => {
     const all = untraced();
     expect(all.length).toBeGreaterThan(50);
-    expect(all.every((u) => u.program.startsWith("reports/"))).toBe(true);
+    expect(all.every((u) => u.program.startsWith("reports/") || u.program.startsWith("broken_pipe/"))).toBe(true);
     // Every runtime error has at least the frame of its top-level expression to record.
     expect(all.filter((u) => u.frames === 0)).toEqual([]);
     // Each recorded frame is the program's own: no Base path, no `[inlined]`, no count.

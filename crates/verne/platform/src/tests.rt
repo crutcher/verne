@@ -24,18 +24,23 @@ fn request(entry: Option<&[u8]>, conv: &[u8], ret: &[u8], n: usize) -> Request {
         vs.push(Value::Nothing);
         vs.push(Value::Nothing);
     }
-    call_request(&f, vs)
+    call_request(&eval::process::start_defs(), &[], &f, vs)
 }
 
 /// A reply as a number: 1 refused as unbound, 2 as a computed pointer, 3 for its signature, 4 a value, 5 an
-/// exception.
+/// exception, 6 an allocation's reply (a handle, or out of memory), 7 a number, 8 a cell's place, 9 no cell.
 fn kind(r: &Reply) -> u8 {
     match r {
         Reply::Refused(Refusal::Unbound) => 1,
         Reply::Refused(Refusal::Pointer) => 2,
         Reply::Refused(Refusal::Signature) => 3,
-        Reply::Returned(_) => 4,
+        Reply::Returned(_, _) => 4,
         Reply::Threw(_) => 5,
+        Reply::Granted(_) => 6,
+        Reply::OutOfMemory => 6,
+        Reply::Number(_) => 7,
+        Reply::Pointed(_, _) => 8,
+        Reply::Unmapped => 9,
     }
 }
 
@@ -116,14 +121,54 @@ fn clk_tck_is_100() -> u8
         expect_that_pure!(log, outcome(request(Some(b"jl_SC_CLK_TCK"), b"ccall", b"Int64", 0)), eq(Outcome::Ok(Value::Int(100))));
         expect_that_pure!(log, kind(&reply(&request(Some(b"jl_SC_CLK_TCK"), b"ccall", b"Any", 0))), eq(3u8));
         expect_that_pure!(log, kind(&reply(&request(Some(b"jl_SC_CLK_TCK"), b"ccall", b"Int64", 1))), eq(3u8));
-        let mut env = Reference {};
+        let mut env = Reference { next: 0 };
         let r = env.call(request(Some(b"jl_SC_CLK_TCK"), b"ccall", b"Int64", 0));
         expect_that_pure!(log, kind(&r), eq(4u8));
         Ok(())
     }).finish()
 }
 
-/// An unbound name and a computed pointer are refused, eval's refusal naming the entry.
+/// `jl_is_char_signed`: `true`, as rc2 gives `ccall(:jl_is_char_signed, Ref{Bool}, ())` on the reference
+/// platform (probed: `true Bool`; so `Cchar` is `Int8`); any other signature is refused.
+#[test]
+#[partial]
+fn char_is_signed() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, outcome(request(Some(b"jl_is_char_signed"), b"ccall", b"Ref{Bool}", 0)), eq(Outcome::Ok(Value::Bool(true))));
+        expect_that_pure!(log, kind(&reply(&request(Some(b"jl_is_char_signed"), b"ccall", b"Bool", 0))), eq(3u8));
+        expect_that_pure!(log, kind(&reply(&request(Some(b"jl_is_char_signed"), b"ccall", b"Ref{Bool}", 1))), eq(3u8));
+        Ok(())
+    }).finish()
+}
+
+/// `dsfmt_get_min_array_size`: `Int32(382)`, as rc2 (and rc1) gives `ccall((:dsfmt_get_min_array_size, :libdSFMT),
+/// Int32, ())` on the reference platform (probed: `382 Int32`; `Random.DSFMT.dsfmt_min_array_size` is 382);
+/// any other signature is refused.
+#[test]
+#[partial]
+fn dsfmt_min_array_size_is_382() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let n = b"dsfmt_get_min_array_size";
+        expect_that_pure!(log, outcome(request(Some(n), b"ccall", b"Int32", 0)), eq(Outcome::Ok(Value::Int32(382))));
+        expect_that_pure!(log, kind(&reply(&request(Some(n), b"ccall", b"Int64", 0))), eq(3u8));
+        expect_that_pure!(log, kind(&reply(&request(Some(n), b"ccall", b"Int32", 1))), eq(3u8));
+        expect_that_pure!(log, kind(&reply(&request(Some(n), b"stdcall", b"Int32", 0))), eq(3u8));
+        Ok(())
+    }).finish()
+}
+
+/// An unbound name (`jl_getuid`; dSFMT's `dsfmt_init_gen_rand`) and a computed pointer are refused, eval's
+/// refusal naming the entry.
 #[test]
 #[partial]
 fn refuses_the_rest() -> u8
@@ -137,20 +182,26 @@ fn refuses_the_rest() -> u8
         expect_that_pure!(log, outcome(request(Some(b"jl_getuid"), b"ccall", b"UInt64", 0)),
             eq(Outcome::Thrown(Exception::ForeignUnbound(false, b"jl_getuid".to_vec()))));
         expect_that_pure!(log, kind(&reply(&request(None, b"ccall", b"Any", 0))), eq(2u8));
-        let mut env = Reference {};
+        // dSFMT's entries that take its state's buffer wait for the pointer model (#2486).
+        expect_that_pure!(log, kind(&reply(&request(Some(b"dsfmt_init_gen_rand"), b"ccall", b"Nothing", 1))), eq(1u8));
+        let mut env = Reference { next: 0 };
         let r = env.call(request(Some(b"jl_getuid"), b"ccall", b"UInt64", 0));
         expect_that_pure!(log, kind(&r), eq(1u8));
+        // A version's number is echoed, as rc2 counts its worlds (#3540 B1).
+        let w = env.world(41);
+        expect_that_pure!(log, kind(&w), eq(7u8));
+        expect_that_pure!(log, eval::foreign::world_outcome(w), eq(Outcome::Ok(Value::UInt64(41))));
         Ok(())
     }).finish()
 }
 
 /// `ccall(:jl_get_UNAME, Any, ())`, then its value returned: two statements, as JuliaLowering gives them.
-fn uname_code() -> ir::CodeInfo {
+fn uname_code() -> xir::XCode {
     let f = ir::Foreign { entry: Some(b"jl_get_UNAME".to_vec()), conv: b"ccall".to_vec(), effects: 0, gc_safe: false, nreq: 0, nargs: 0 };
     let mut s = Vec::new();
     s.push(ir::Stmt::ForeignCall(Box::new(f), vec![ir::Operand::Literal(Value::Nothing), ir::Operand::Global(ir::Module::Core, b"Any".to_vec())]));
     s.push(ir::Stmt::Ret(ir::Operand::Ssa(1)));
-    ir::CodeInfo { code: s, slotnames: Vec::new(), nargs: 0, isva: false, site: None }
+    xir::embed(ir::CodeInfo { code: s, slotnames: Vec::new(), nargs: 0, isva: false, site: None })
 }
 
 /// Through the reference binding, both evaluators run the call (#2479, layer 3c): the recursion answers it
@@ -166,12 +217,12 @@ fn both_evaluators_answer_through_the_binding() -> u8
         total_if { ⊤ }
     {
         let mut heard: Vec<Event> = Vec::new();
-        let mut env = Reference {};
+        let mut env = Reference { next: 0 };
         let (r1, _) = eval_ir_in_with(1000, &uname_code(), start(), &mut heard, &mut env);
         expect_that_pure!(log, r1, eq(Run::Finished(Outcome::Ok(Value::Symbol(Box::new(b"Linux".to_vec()))))));
         let (r2, _) = s_eval_ir_in_with(1000, &uname_code(), start(), &mut env);
         expect_that_pure!(log, r2, eq(Run::Finished(Outcome::Ok(Value::Symbol(Box::new(b"Linux".to_vec()))))));
-        let mut none = Refusing {};
+        let mut none = Refusing { next: 0 };
         let (r3, _) = eval_ir_in_with(1000, &uname_code(), start(), &mut heard, &mut none);
         expect_that_pure!(log, r3, eq(Run::threw(Exception::ForeignUnbound(false, b"jl_get_UNAME".to_vec()))));
         let (r4, _) = s_eval_ir_in_with(1000, &uname_code(), start(), &mut none);

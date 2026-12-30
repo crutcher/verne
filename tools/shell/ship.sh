@@ -15,7 +15,8 @@ set -euo pipefail
 # One function, read whole before it runs: this script checks out `main` partway, which may rewrite
 # this very file (spill 054).
 main() {
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/ship.sh)
 cd "$root"
 merge=yes
 [ "${1:-}" = "--no-merge" ] && merge=no

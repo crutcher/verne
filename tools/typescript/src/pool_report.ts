@@ -20,6 +20,30 @@
  *     --fewer-than N          report the longest stretch with fewer than N agents running (default 2)
  *     --batch-logs DIR        also count as batch presubmits the presubmit logs (`*.log`) in DIR last
  *                             written in the window; may repeat
+ *     --ledger FILE           set the coordinator's hand ledger (`scratch/economics/runs.tsv`) beside
+ *                             the runs it recorded (#3412)
+ *     --role 'REGEX=ROLE'     runs whose description matches are of ROLE (feature, rework, lane, meta,
+ *                             coordinator) in the cost table; may repeat
+ *
+ * **Spend by source** (#3412 (d), #3448) splits each agent run's context by where it came from: the
+ * brief, later messages (the coordinator's, task notifications), each class of tool result (a Bash
+ * call by its class, `layer_check` and `quiet` among them; other tools by name), compaction summaries,
+ * and the model's own output (its text, its tool calls' inputs by `inputClassOf`, and its thinking where the transcript
+ * keeps the text). A piece's weight is its estimated tokens (4 characters a token) times the model
+ * calls that read it: every call after it until the next compaction, as each call re-reads its whole
+ * context, and the model's output also by the call that wrote it. Thinking may be dropped from later
+ * calls' context, so its row is an upper bound. Estimates, for comparing sources and policies.
+ *
+ * **By policy** (#3448): a run's context-spend policy is the `policy: ID` line of its brief
+ * (`policy.ts pick`'s), else its `handoff.sh --policy ID` or `VERNE_POLICY=ID`. Each policy's runs,
+ * layers landed (handed off, offline), and tokens and tool calls per landed layer, with the spread of
+ * the runs' own figures, so introspection can move each role's best.
+ *
+ * **Cost** (#3412) is by role: the tokens spent (each model call's input, cache reads and writes and
+ * output, counted once per API message, though the transcript repeats its usage on a record per content
+ * block) and the tool calls, in the window, against the layers handed off there (`handoff.sh`'s PR
+ * arguments) and those of them merged. Per task too, in `--json`'s rows. A task notification's "tokens",
+ * which the hand ledger records, are the run's last context, not its spend.
  *
  * **Time** is agent-hours: within a transcript, the gaps between records, leaving out gaps over 45
  * minutes (a wait for a person, or for a quota). A main session's own time (the coordinator) is its
@@ -61,6 +85,11 @@ type Span = [number, number];
 export type Call = { t: number; dur: number; cls: string; dev: boolean; background: boolean; signals: string[]; command: string };
 /** One task of a run: when its message came, the part of it that assigns work, and the issues named there. */
 export type Task = { t: number; text: string; issues: number[] };
+/** One model call's usage (an API message, counted once however many records repeat it). */
+export type Usage = { t: number; input: number; output: number; cacheRead: number; cacheWrite: number };
+/** What a run is, for the cost per layer (#3412): its role in the pool. */
+export type Role = "coordinator" | "lane" | "rework" | "meta" | "feature";
+export const ROLES: Role[] = ["feature", "rework", "lane", "meta", "coordinator"];
 export type Run = {
   id: string;
   main: boolean;
@@ -72,18 +101,31 @@ export type Run = {
   calls: Call[];
   tools: number;
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  /** Each model call's usage, and when each tool call was made, for the window's and the tasks' shares. */
+  usage: Usage[];
+  toolTimes: number[];
+  /** The last call's context and output: what a task notification reports as the run's "tokens". */
+  final: number;
+  /** The PRs the run handed off (`handoff.sh`'s arguments), each with when. */
+  handoffs: { t: number; pr: number }[];
+  /** Its context-spend policy (#3448), or null. */
+  policy: string | null;
+  /** Its context by source: estimated tokens times the calls that read them (#3412 (d)). */
+  sources: Record<string, number>;
   conflicts: string[];
   batchLogs: { t: number; path: string }[];
 };
 
 /** The classes of a Bash command, the first that matches. */
 const CLASSES: [string, RegExp][] = [
+  ["layer_check", /layer_check\.(sh|ts)/],
+  ["quiet", /quiet\.(sh|ts)/],
   ["presubmit", /presubmit(_snapshot)?\.sh/],
   ["bazel", /\bbazel (build|test|run)/],
   ["difftest", /difftest\.py|mutants\.py|compare_julia|conformance/],
   ["rebase", /git (rebase|merge|cherry-pick)/],
   ["merge", /gh pr merge|gh stack merge|ship\.sh/],
-  ["schedule", /schedule\.py|trajectory\.py|handoff\.sh/],
+  ["schedule", /schedule\.py|trajectory\.(py|ts)|handoff\.sh/],
   ["gh", /\bgh /],
   ["sleep", /^\s*sleep \d+\s*$|\bsleep \d{2,}/m],
   ["git", /\bgit /],
@@ -102,11 +144,80 @@ export function classOf(command: string): string {
   return "other";
 }
 
+/**
+ * What a tool call's input carries (#3448): for Bash, an edit (a python, perl or bun script, or `sed -i`),
+ * a file written by heredoc, a commit message, issue or PR text sent with `gh`, or a plain command; for
+ * Write, Edit and SendMessage, the tool; for MCP tools, `mcp`; else `other`. Edits made by script carry
+ * both the old text and the new, so they weigh with the edits.
+ */
+export function inputClassOf(tool: string, input: Record<string, unknown>): string {
+  if (["Write", "Edit", "SendMessage", "Agent"].includes(tool)) return tool;
+  if (tool.startsWith("mcp__")) return "mcp";
+  if (tool !== "Bash") return "other";
+  const c = String(input.command ?? "");
+  if (/git commit\b/.test(c) && /<<|-m |-F /.test(c)) return "commit message";
+  if (/\bgh (issue|pr|api)\b/.test(c) && /<<|--body|-f body|-F /.test(c)) return "gh text";
+  if (/python3?\s+(-I\s+)?-\s*<<|python3? (-I )?-c |bun -e |node -e |perl -0?p?i/.test(c)) return "edit script";
+  if (/(^|[\s;&|])(cat|tee)\b[^\n]*<<|>\s*\S+\s*<<\s*['"]?\w+/.test(c)) return "heredoc write";
+  if (/\bsed -i\b/.test(c)) return "sed -i";
+  return "command";
+}
+
+/** A command's program, for the sources of class `other`: its first word after any `cd DIR &&` and
+ *  variable assignments; a script run by bun, python or bash by its file's name. */
+export function programOf(command: string): string {
+  const words = command.replace(/^\s*(cd\s+\S+\s*(&&|;)\s*)+/, "").split(/\s+/).filter((w) => w && !/^\w+=/.test(w));
+  const first = words[0] ?? "";
+  const script = /^(bun|python3?|bash|sh|node)$/.test(first) ? words.find((w, i) => i > 0 && !w.startsWith("-")) ?? first : first;
+  return script.split("/").at(-1)!.slice(0, 40) || "?";
+}
+
 /** The part of a task's message that assigns work: from its "Next", past the reply to the last report,
  *  when that comes early; else its start. */
 export function assigningPart(text: string): string {
   const next = text.indexOf("Next");
   return next >= 0 && next < 700 ? text.slice(next, next + 1300) : text.slice(0, 1300);
+}
+
+/** The PRs a Bash call handed off: `handoff.sh`'s PR arguments (not `--agent`'s value), unless its output
+ *  shows it refused (an exit status other than 0 or 75, the rate limit's retry, which repeats nothing). */
+export function handedOff(command: string, result: string): number[] {
+  const m = /handoff\.sh\s+([^;&|>\n]*)/.exec(command);
+  if (!m || /Exit code (?!0\b|75\b)\d+/.test(result)) return [];
+  const args = m[1]!.trim().split(/\s+/);
+  const out: number[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--agent" || args[i] === "--policy") i++;
+    else if (/^#?\d+$/.test(args[i]!)) out.push(Number(args[i]!.replace("#", "")));
+  }
+  return out;
+}
+
+/** A run's role (#3412): the main session is the coordinator; a merge lane or integration run a lane;
+ *  a run whose description or brief says rework, rework; tooling, bookkeeping and planning runs meta;
+ *  the rest feature. `--role 'REGEX=ROLE'` overrides it by description. */
+export function roleOf(run: Run, assign: [RegExp, Role][] = []): Role {
+  for (const [pattern, role] of assign) if (pattern.test(run.description)) return role;
+  if (run.main) return "coordinator";
+  const brief = run.tasks[0]?.text.slice(0, 600) ?? "";
+  if (/merge lane|\blane [0-9]\b|merge coordinator/i.test(run.description) || INTEGRATION.test(run.description)) return "lane";
+  if (/\brework\b/i.test(run.description) || /\brework\b/i.test(brief)) return "rework";
+  if (/\b(tool(s|ing)?|meta|introspection|bookkeeping|planning|planner|audit|ledger|dashboard|trajectory|docs?)\b/i.test(run.description)) return "meta";
+  return "feature";
+}
+
+/** Tokens a run spent: every call's input, cache reads and writes, and output. */
+export const spend = (u: Usage) => u.input + u.output + u.cacheRead + u.cacheWrite;
+
+/** A row of the coordinator's hand ledger, `scratch/economics/runs.tsv`: date, role, task, tokens (a
+ *  task notification's, which is the run's last context), tool uses, wall seconds, layers handed off. */
+export type LedgerRow = { date: string; role: string; task: string; tokens: number; tools: number; wall: number; layers: number };
+
+export function readLedger(text: string): LedgerRow[] {
+  return text.split("\n").filter((l) => l.trim() && !l.startsWith("#")).map((l) => {
+    const [date = "", role = "", task = "", tokens = "0", tools = "0", wall = "0", layers = "0"] = l.split("\t");
+    return { date, role, task, tokens: Number(tokens), tools: Number(tools), wall: Number(wall), layers: Number(layers) };
+  });
 }
 
 /** Reads one transcript, a JSON record a line. A main session leaves out its agents' records. */
@@ -115,11 +226,17 @@ export class Reader {
   private pending = new Map<string, { t: number; name: string; input: Record<string, unknown> }>();
   private dirs = new Map<string, number>();
   private prompt: string | null = null;
+  private calls = new Map<string, Usage>();
+  private toolIds = new Set<string>();
+  private records = 0;
+  /** The context's pieces by source (estimated tokens), and when the context was compacted. */
+  private pieces: { t: number; source: string; size: number }[] = [];
+  private compactions: number[] = [];
   run: Run;
 
   constructor(id: string, main: boolean, description: string) {
     const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    this.run = { id, main, description, issues: [], tasks: [], worktree: "", spans: [], calls: [], tools: 0, tokens, conflicts: [], batchLogs: [] };
+    this.run = { id, main, description, issues: [], tasks: [], worktree: "", spans: [], calls: [], tools: 0, tokens, usage: [], toolTimes: [], final: 0, handoffs: [], policy: null, sources: {}, conflicts: [], batchLogs: [] };
   }
 
   line(text: string): void {
@@ -140,6 +257,11 @@ export class Reader {
       const text = (typeof content === "string" ? content : (content ?? []).map((x: any) => x?.text ?? "").join(" ")).trim();
       const first = this.prompt === null;
       if (first) this.prompt = text;
+      if (text !== "") {
+        const summary = text.startsWith("This session is being continued");
+        if (summary) this.compactions.push(t);
+        this.pieces.push({ t, source: first ? "brief" : summary ? "compaction summary" : "messages", size: estimate(text) });
+      }
       // A new task: the brief, and each later message from the coordinator. A summary of the
       // conversation so far, which quotes those messages, is not one.
       if (text !== "" && (first || /coordinator/i.test(text.slice(0, 120))) && !text.startsWith("This session is being continued")) {
@@ -147,22 +269,38 @@ export class Reader {
         this.run.tasks.push({ t, text: assigning, issues: [...new Set([...assigning.matchAll(/#(\d+)\b/g)].map((m) => Number(m[1])))] });
       }
     }
-    if (o.type === "assistant") {
-      const u = o.message?.usage ?? {};
-      this.run.tokens.input += u.input_tokens ?? 0;
-      this.run.tokens.output += u.output_tokens ?? 0;
-      this.run.tokens.cacheRead += u.cache_read_input_tokens ?? 0;
-      this.run.tokens.cacheWrite += u.cache_creation_input_tokens ?? 0;
+    this.records += 1;
+    if (o.type === "assistant" && Array.isArray(content)) {
+      for (const x of content) {
+        if (x?.type === "text" && x.text) this.pieces.push({ t, source: "output: text", size: estimate(x.text) });
+        else if (x?.type === "tool_use" && !this.toolIds.has(x.id)) this.pieces.push({ t, source: `output: tool input (${inputClassOf(x.name ?? "", x.input ?? {})})`, size: estimate(JSON.stringify(x.input ?? {})) });
+        else if (x?.type === "thinking" && x.thinking) this.pieces.push({ t, source: "output: thinking", size: estimate(x.thinking) });
+      }
+    }
+    if (o.type === "assistant" && o.message?.usage) {
+      // One API message is written as a record per content block, each repeating the message's usage:
+      // the last record's is the message's, counted once (summing every record overcounted ~1.6x).
+      const u = o.message.usage;
+      this.calls.set(o.message.id ?? `record ${this.records}`, {
+        t, input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 });
     }
     if (!Array.isArray(content)) return;
     for (const x of content) {
       if (x?.type === "tool_use") {
+        if (this.toolIds.has(x.id)) continue;
+        this.toolIds.add(x.id);
         this.run.tools += 1;
+        this.run.toolTimes.push(t);
         this.pending.set(x.id, { t, name: x.name, input: x.input ?? {} });
       } else if (x?.type === "tool_result" && this.pending.has(x.tool_use_id)) {
         const use = this.pending.get(x.tool_use_id)!;
         this.pending.delete(x.tool_use_id);
-        if (use.name === "Bash") this.bash(use.t, t, use.input, typeof x.content === "string" ? x.content : JSON.stringify(x.content));
+        const result = typeof x.content === "string" ? x.content : JSON.stringify(x.content);
+        const command = String(use.input.command ?? "");
+        const cls = classOf(command);
+        const source = use.name === "Bash" ? `bash:${cls}${cls === "other" ? ` (${programOf(command)})` : ""}` : use.name.startsWith("mcp__") ? "mcp" : use.name;
+        this.pieces.push({ t, source, size: estimate(result) });
+        if (use.name === "Bash") this.bash(use.t, t, use.input, result);
       }
     }
   }
@@ -176,6 +314,11 @@ export class Reader {
     const dir = /cd (\S*worktrees\/[\w-]+)/.exec(command);
     if (dir) this.dirs.set(basename(dir[1]!), (this.dirs.get(basename(dir[1]!)) ?? 0) + 1);
     for (const m of result.matchAll(/CONFLICT \([^)]*\): Merge conflict in (\S+)/g)) this.run.conflicts.push(m[1]!);
+    const handed = handedOff(command, result);
+    for (const pr of handed) if (!this.run.handoffs.some((h) => h.pr === pr)) this.run.handoffs.push({ t: t0, pr });
+    // The policy of a hand-off that ran (one that only names handoff.sh, in a heredoc or a usage line, has no PRs).
+    const policy = handed.length ? /handoff\.sh[^;&|\n]*--policy[ =]([\w.-]+)|(?:^|[;&]\s*)VERNE_POLICY=([\w.-]+)\s+(?:\S*\/)?handoff\.sh/m.exec(command) : null;
+    if (policy && this.run.policy === null) this.run.policy = policy[1] ?? policy[2]!;
     if (/(^|[;&(|]\s*|\s)(\S*\/)?presubmit_snapshot\.sh /.test(command)) {
       const log = /\bL=(\S+\.log)\b/.exec(command) ?? /presubmit_snapshot\.sh[^;&|]*>\s*(\S+\.log)\b/.exec(command);
       if (log) this.run.batchLogs.push({ t: t0, path: log[1]! });
@@ -193,9 +336,67 @@ export class Reader {
     const named = (s: string) => [...s.matchAll(/#(\d{3,5})\b/g)].map((m) => Number(m[1]));
     this.run.issues = [...new Set([...named(this.run.description), ...named((this.prompt ?? "").slice(0, 3000))])];
     this.run.tasks.sort((a, b) => a.t - b.t);
+    this.run.usage = [...this.calls.values()].sort((a, b) => a.t - b.t);
+    for (const u of this.run.usage) {
+      this.run.tokens.input += u.input;
+      this.run.tokens.output += u.output;
+      this.run.tokens.cacheRead += u.cacheRead;
+      this.run.tokens.cacheWrite += u.cacheWrite;
+    }
+    const last = this.run.usage[this.run.usage.length - 1];
+    this.run.final = last ? last.input + last.output + last.cacheRead + last.cacheWrite : 0;
     this.run.worktree = [...this.dirs.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
+    const briefed = /^policy: ([\w.-]+)/m.exec(this.prompt ?? "");
+    if (briefed) this.run.policy = briefed[1]!;
+    this.run.sources = sourcesOf(this.pieces, this.run.usage, this.compactions);
     return this.run;
   }
+}
+
+/** A text's tokens, estimated: 4 characters a token. */
+export const estimate = (text: string) => Math.ceil(text.length / 4);
+
+/** A run's context by source: each piece's tokens times the model calls that read it (those after it,
+ *  up to the next compaction); the model's output (a source starting `output`) by the call that wrote it too. */
+export function sourcesOf(pieces: { t: number; source: string; size: number }[], usage: Usage[], compactions: number[]): Record<string, number> {
+  const calls = usage.map((u) => u.t).sort((a, b) => a - b);
+  const cuts = [...compactions].sort((a, b) => a - b);
+  // The calls in (t, the next compaction after t), and in [t, ...) for a call's own output.
+  const readers = (t: number, inclusive: boolean) => {
+    const end = cuts.find((c) => c > t) ?? Infinity;
+    return calls.filter((c) => (inclusive ? c >= t : c > t) && c < end).length;
+  };
+  const out: Record<string, number> = {};
+  for (const p of pieces) out[p.source] = (out[p.source] ?? 0) + p.size * readers(p.t, p.source.startsWith("output"));
+  return out;
+}
+
+/** Spend by policy (#3448): each policy's runs, layers landed (or handed off, offline), and tokens and
+ *  tool calls per landed layer, overall and as the spread of the runs' own (those that landed one). */
+export function byPolicy(runs: Run[], since: number, until: number, prs: Pr[] | null) {
+  const merged = prs === null ? null : new Set(prs.map((p) => p.number));
+  const groups = new Map<string, Run[]>();
+  for (const r of runs) if (!r.main) groups.set(r.policy ?? "(none)", [...(groups.get(r.policy ?? "(none)") ?? []), r]);
+  return [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([policy, rs]) => {
+    const each = rs.map((r) => {
+      const layers = r.handoffs.filter((h) => h.t >= since && h.t < until && (merged === null || merged.has(h.pr))).length;
+      return { spend: r.usage.filter((u) => u.t >= since && u.t < until).reduce((a, u) => a + spend(u), 0), tools: r.toolTimes.filter((t) => t >= since && t < until).length, layers };
+    });
+    const layers = each.reduce((a, x) => a + x.layers, 0);
+    const total = each.reduce((a, x) => a + x.spend, 0), tools = each.reduce((a, x) => a + x.tools, 0);
+    const perRun = each.filter((x) => x.layers > 0).map((x) => x.spend / x.layers).sort((a, b) => a - b);
+    return { policy, runs: rs.length, landing: perRun.length, layers, landedBy: merged === null ? "handed off" : "merged",
+      spend: total, perLayer: layers ? total / layers : null, toolsPerLayer: layers ? tools / layers : null,
+      min: perRun[0] ?? null, median: perRun.length ? perRun[Math.floor((perRun.length - 1) / 2)]! : null, max: perRun.at(-1) ?? null };
+  });
+}
+
+/** The agents' context by source, summed over the runs, largest first. */
+export function sourceTotals(runs: Run[]): { source: string; weight: number; share: number }[] {
+  const sum = new Map<string, number>();
+  for (const r of runs) if (!r.main) for (const [k, v] of Object.entries(r.sources)) sum.set(k, (sum.get(k) ?? 0) + v);
+  const all = [...sum.values()].reduce((a, v) => a + v, 0);
+  return [...sum.entries()].map(([source, weight]) => ({ source, weight, share: all ? weight / all : 0 })).sort((a, b) => b.weight - a.weight || (a.source < b.source ? -1 : 1));
 }
 
 /** The part of each span inside the window. */
@@ -309,10 +510,63 @@ export function batchOutcome(log: string): { passed: boolean | null; step: strin
   return { passed: false, step, error: (error?.[1] ?? "").slice(0, 160) };
 }
 
+/** Each task's share of a run's cost in the window: the calls and tool uses from its message to the next. */
+export function taskCosts(run: Run, since: number, until: number) {
+  const within = (t: number) => t >= since && t < until;
+  return run.tasks.map((task, i) => {
+    const from = i === 0 ? -Infinity : task.t, to = run.tasks[i + 1]?.t ?? Infinity;
+    const inTask = (t: number) => within(t) && t >= from && t < to;
+    return { t: task.t, issues: task.issues.slice(0, 8), spend: run.usage.filter((u) => inTask(u.t)).reduce((a, u) => a + spend(u), 0), tools: run.toolTimes.filter(inTask).length };
+  }).filter((x) => x.spend > 0 || x.tools > 0);
+}
+
+/**
+ * The cost side of #3412, by role: tokens spent and tool calls in the window, against the output, the
+ * layers handed off in the window and those of them merged (`prs`; null offline). Per landed layer is the
+ * measurement for the velocity:spillage setting; it proposes no value. With the hand ledger, each of its
+ * rows beside the run whose last context it recorded.
+ */
+export function costOf(runs: Run[], all: Run[], since: number, until: number, prs: Pr[] | null, roles: [RegExp, Role][], ledger: LedgerRow[] | null) {
+  const merged = prs === null ? null : new Set(prs.map((p) => p.number));
+  const by = new Map<Role, { runs: number; hours: number; spend: number; output: number; tools: number; handedOff: number; landed: number | null }>();
+  for (const r of runs) {
+    const role = roleOf(r, roles);
+    const e = by.get(role) ?? { runs: 0, hours: 0, spend: 0, output: 0, tools: 0, handedOff: 0, landed: merged === null ? null : 0 };
+    const usage = r.usage.filter((u) => u.t >= since && u.t < until);
+    const handed = r.handoffs.filter((h) => h.t >= since && h.t < until);
+    by.set(role, {
+      runs: e.runs + 1, hours: e.hours + hours(r.spans), spend: e.spend + usage.reduce((a, u) => a + spend(u), 0),
+      output: e.output + usage.reduce((a, u) => a + u.output, 0), tools: e.tools + r.toolTimes.filter((t) => t >= since && t < until).length,
+      handedOff: e.handedOff + handed.length, landed: merged === null ? null : e.landed! + handed.filter((h) => merged.has(h.pr)).length,
+    });
+  }
+  const per = (x: number, n: number | null) => (n ? x / n : null);
+  // Lanes and the coordinator hand nothing off: their output is every layer merged in the window.
+  const mergedHere = prs === null ? null : prs.filter((p) => Date.parse(p.mergedAt) / 1000 >= since && Date.parse(p.mergedAt) / 1000 < until).length;
+  const roleRows = ROLES.filter((k) => by.has(k)).map((role) => {
+    const e = by.get(role)!;
+    return { role, ...e, spendPerLanded: per(e.spend, e.landed), toolsPerLanded: per(e.tools, e.landed), spendPerHandedOff: per(e.spend, e.handedOff),
+      spendPerMerged: per(e.spend, mergedHere) };
+  });
+  // A ledger row is matched to the run whose last context it recorded; failing that (a run resumed since),
+  // to the one run whose tool calls are the ledger's or up to 3 more (the notification counts a few fewer).
+  const near = (row: LedgerRow) => {
+    const close = all.filter((r) => !r.main && r.tools >= row.tools && r.tools <= row.tools + 3);
+    return close.length === 1 ? close[0]! : null;
+  };
+  const ledgerRows = ledger === null ? null : ledger.map((row) => {
+    const run = all.find((r) => !r.main && r.final === row.tokens) ?? near(row);
+    const runSpend = run ? run.usage.reduce((a, u) => a + spend(u), 0) : null;
+    return { ...row, run: run?.id ?? null, description: run?.description ?? null, roleByTool: run ? roleOf(run, roles) : null,
+      spend: runSpend, spendOverFinal: runSpend !== null && row.tokens > 0 ? runSpend / row.tokens : null, toolsSeen: run?.tools ?? null, handedOff: run?.handoffs.length ?? null };
+  });
+  return { roles: roleRows, merged: mergedHere, ledger: ledgerRows };
+}
+
 export type Report = ReturnType<typeof report>;
 
 /** The report's numbers, from the runs and what GitHub gave. */
-export function report(all: Run[], since: number, until: number, kinds: Map<number, Kind>, assign: [RegExp, Kind][], prs: Pr[] | null, pool: number | null, fewerThan: number, logs: Map<string, string>, more: string[] = []) {
+export function report(all: Run[], since: number, until: number, kinds: Map<number, Kind>, assign: [RegExp, Kind][], prs: Pr[] | null, pool: number | null, fewerThan: number, logs: Map<string, string>, more: string[] = [], costs: { roles?: [RegExp, Role][]; ledger?: LedgerRow[] } = {}) {
   const runs = all.map((r) => ({ ...r, spans: clip(r.spans, since, until), calls: r.calls.filter((c) => c.t >= since && c.t < until), batchLogs: r.batchLogs.filter((b) => b.t >= since && b.t < until) })).filter((r) => r.spans.length > 0 || r.calls.length > 0);
   // `all`'s spans, not the clipped ones, say which task a stretch belongs to; the clip is by the window.
   const rows = runs.map((r) => ({ run: r, shares: sharesOf(r, r.spans, kinds, assign), hours: hours(r.spans) }));
@@ -363,8 +617,12 @@ export function report(all: Run[], since: number, until: number, kinds: Map<numb
   waits.sort((a, b) => a - b);
   const at = (q: number) => (waits.length ? waits[Math.min(waits.length - 1, Math.floor(q * waits.length))]! : 0);
 
+  const cost = costOf(runs, all, since, until, prs, costs.roles ?? [], costs.ledger ?? null);
+  const policies = byPolicy(runs, since, until, prs);
+  const sources = sourceTotals(runs);
+
   return {
-    since, until, wall,
+    since, until, wall, cost, policies, sources,
     agentRuns: agents.length,
     agentHours: agents.reduce((s, x) => s + x.hours, 0),
     coordinator, integration, time,
@@ -375,13 +633,60 @@ export function report(all: Run[], since: number, until: number, kinds: Map<numb
     dev, signals: [...signals.entries()].map(([name, v]) => ({ name, ...v })),
     conflicts: [...conflicts.entries()].map(([path, n]) => ({ path, n })).sort((a, b) => b.n - a.n || (a.path < b.path ? -1 : 1)),
     batches,
-    rows: rows.map((x) => ({ id: x.run.id, main: x.run.main, description: x.run.description, issue: x.run.issues[0] ?? null, tasks: x.run.tasks.filter((k, i) => i === 0 || (k.t >= since && k.t < until)).length, shares: x.shares, worktree: x.run.worktree, hours: x.hours, tools: x.run.tools, tokens: x.run.tokens })),
+    rows: rows.map((x) => ({ id: x.run.id, main: x.run.main, description: x.run.description, issue: x.run.issues[0] ?? null, tasks: x.run.tasks.filter((k, i) => i === 0 || (k.t >= since && k.t < until)).length, shares: x.shares, worktree: x.run.worktree, hours: x.hours, tools: x.run.tools, tokens: x.run.tokens, role: roleOf(x.run, costs.roles ?? []), spend: x.run.usage.filter((u) => u.t >= since && u.t < until).reduce((a, u) => a + spend(u), 0), final: x.run.final, handoffs: x.run.handoffs.filter((h) => h.t >= since && h.t < until).map((h) => h.pr), byTask: taskCosts(x.run, since, until) })),
   };
 }
 
 const h = (x: number) => x.toFixed(1);
 const pct = (x: number, of: number) => (of > 0 ? `${Math.round((100 * x) / of)}%` : "-");
 const utc = (t: number) => new Date(t * 1000).toISOString().slice(0, 16).replace("T", " ") + "Z";
+
+const mtok = (x: number) => (x / 1e6).toFixed(1);
+const maybe = (x: number | null, f: (x: number) => string) => (x === null ? "-" : f(x));
+
+/** The cost section (#3412): tokens and tool calls by role, per layer handed off and per layer landed. */
+export function renderCost(c: Report["cost"]): string[] {
+  const out = ["## Cost per layer (#3412)", "",
+    "Tokens are spent tokens: every model call's input, cache reads and writes, and output, each call counted once. "
+    + "Cache reads are most of them. A layer is a PR handed off with `handoff.sh` in the window; landed, one of those merged.", "",
+    `The last column divides by every PR merged in the window (${c.merged ?? "unknown offline"}): the measure for lanes and the coordinator, which hand nothing off.`, "",
+    "| Role | Runs | Hours | Tokens (M) | Output (M) | Tool calls | Handed off | Landed | Tokens (M) per landed layer | Tool calls per landed layer | Tokens (M) per layer handed off | Tokens (M) per PR merged in the window |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|"];
+  for (const x of c.roles) {
+    out.push(`| ${x.role} | ${x.runs} | ${h(x.hours)} | ${mtok(x.spend)} | ${mtok(x.output)} | ${x.tools} | ${x.handedOff} | ${maybe(x.landed, String)} | ${maybe(x.spendPerLanded, mtok)} | ${maybe(x.toolsPerLanded, (v) => v.toFixed(0))} | ${maybe(x.spendPerHandedOff, mtok)} | ${maybe(x.spendPerMerged, mtok)} |`);
+  }
+  out.push("");
+  if (c.ledger !== null) {
+    out.push("**Against the hand ledger** (`scratch/economics/runs.tsv`). A task notification's tokens are the run's last context, "
+      + "not what it spent; each row is matched to the run whose last call had exactly that context, else to the one run with its tool calls or up to 3 more.", "",
+      "| Ledger task | Ledger role | Role here | Ledger tokens (last context) | Tokens spent (M) | Spent / ledger | Tool calls, ledger / here | Layers, ledger / handed off |",
+      "|---|---|---|---|---|---|---|---|");
+    for (const l of c.ledger) {
+      out.push(`| ${l.task.replaceAll("|", "\\|")} | ${l.role} | ${l.roleByTool ?? "(no run matched)"} | ${l.tokens} | ${maybe(l.spend, mtok)} | ${maybe(l.spendOverFinal, (v) => `${v.toFixed(0)}x`)} | ${l.tools} / ${maybe(l.toolsSeen, String)} | ${l.layers} / ${maybe(l.handedOff, String)} |`);
+    }
+    out.push("");
+  }
+  return out;
+}
+
+/** The policy and source sections (#3448, #3412 (d)). */
+export function renderPolicies(r: Pick<Report, "policies" | "sources">): string[] {
+  const out = ["## Spend by policy (#3448)", "",
+    "A run's policy is its brief's `policy:` line, else its handoff's `--policy`. Per layer divides the policy's tokens by its layers "
+    + `(${r.policies[0]?.landedBy ?? "merged"}); the spread is of the runs' own tokens per layer, over the runs that have one.`, "",
+    "| Policy | Runs | Runs with a layer | Layers | Tokens (M) | Tokens (M) per layer | Tool calls per layer | Spread per run (M): min / median / max |",
+    "|---|---|---|---|---|---|---|---|"];
+  for (const p of r.policies) {
+    out.push(`| ${p.policy} | ${p.runs} | ${p.landing} | ${p.layers} | ${mtok(p.spend)} | ${maybe(p.perLayer, mtok)} | ${maybe(p.toolsPerLayer, (v) => v.toFixed(0))} | ${maybe(p.min, mtok)} / ${maybe(p.median, mtok)} / ${maybe(p.max, mtok)} |`);
+  }
+  out.push("", "## Agents' context by source (#3412 (d))", "",
+    "Estimated tokens (4 characters a token) times the model calls that read them, until a compaction; the model's output by the call that wrote it too. "
+    + "Thinking may be dropped from later calls, so its row is an upper bound. For comparing sources, not a bill.", "",
+    "| Source | Token-reads (M) | Share |", "|---|---|---|");
+  for (const s of r.sources.slice(0, 20)) out.push(`| ${s.source} | ${mtok(s.weight)} | ${pct(s.share, 1)} |`);
+  out.push("");
+  return out;
+}
 
 /** The report as Markdown. */
 export function render(r: Report, withRuns: boolean): string {
@@ -430,6 +735,8 @@ export function render(r: Report, withRuns: boolean): string {
     for (const b of failed) out.push(`| \`${basename(b.path)}\` | ${b.step} | ${b.error.replaceAll("|", "\\|")} |`);
     out.push("");
   }
+  out.push(...renderCost(r.cost));
+  out.push(...renderPolicies(r));
   if (withRuns) {
     out.push("## Runs", "", "| Run | Tasks | Hours by Kind | Worktree | Hours | Tool calls | Tokens out | Tokens read from cache (M) |", "|---|---|---|---|---|---|---|---|");
     const split = (s: Shares) => ([...KINDS, "none"] as const).filter((k) => s[k] >= 0.05).map((k) => `${k === "none" ? "?" : k} ${h(s[k])}`).join(", ");
@@ -517,7 +824,8 @@ function time(text: string, flag: string): number {
 }
 
 async function main(argv: string[]): Promise<number> {
-  const opt = { since: "", until: "", transcripts: "", kinds: "", prs: "", pool: "", fewer: "2" };
+  const opt = { since: "", until: "", transcripts: "", kinds: "", prs: "", pool: "", fewer: "2", ledger: "" };
+  const roles: [RegExp, Role][] = [];
   const logDirs: string[] = [];
   const assign: [RegExp, Kind][] = [];
   const flags = new Set<string>();
@@ -532,6 +840,14 @@ async function main(argv: string[]): Promise<number> {
     else if (a === "--pool") opt.pool = value();
     else if (a === "--fewer-than") opt.fewer = value();
     else if (a === "--batch-logs") logDirs.push(value());
+    else if (a === "--ledger") opt.ledger = value();
+    else if (a === "--role") {
+      const v = value();
+      const at = v.lastIndexOf("=");
+      const role = v.slice(at + 1) as Role;
+      if (at < 1 || !ROLES.includes(role)) throw new Error(`--role: not REGEX=ROLE with ROLE one of ${ROLES.join(", ")}: ${v}`);
+      roles.push([new RegExp(v.slice(0, at)), role]);
+    }
     else if (a === "--assign") {
       const v = value();
       const at = v.lastIndexOf("=");
@@ -562,7 +878,8 @@ async function main(argv: string[]): Promise<number> {
       more.push(path);
     }
   }
-  const result = report(runs, since, until, kinds, assign, prs, opt.pool ? Number(opt.pool) : null, Number(opt.fewer), logs, more);
+  const ledger = opt.ledger ? readLedger(readFileSync(opt.ledger, "utf8")) : undefined;
+  const result = report(runs, since, until, kinds, assign, prs, opt.pool ? Number(opt.pool) : null, Number(opt.fewer), logs, more, { roles, ledger });
   console.log(flags.has("--json") ? JSON.stringify({ ...result, prs: result.prs, allPrs: prs }, null, 1) : render(result, flags.has("--runs")));
   return 0;
 }

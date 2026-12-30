@@ -9,9 +9,9 @@
  * a fake GitHub.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { hasMarkers, resolveText } from "./merge3.ts";
 import { ORDERED, ordered } from "../src/rowmerge.ts";
 
@@ -106,6 +106,36 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
 
 // ---- A PR's own commits
 
+/**
+ * A subject's layer tag, `(#ISSUE, layer L)` as `tag:#ISSUE layer L`, or null when it has none (B99):
+ * the key a layer keeps when a rebase or a port changes its subject's other words or its patch.
+ */
+export function layerTag(subject: string): string | null {
+  const m = /\(#(\d+),? layer ([^)\s,]+)\)/.exec(subject);
+  return m === null ? null : `tag:#${m[1]} layer ${m[2]}`;
+}
+
+/**
+ * Main's layer tags (`layerTag`), from its squash titles and their bodies' `* subject` lines, each with
+ * the last time (commit time, seconds) a commit of that tag landed. A tag isn't unique: a later stack
+ * for the same issue may number its layers from 1 again (#1236's and #2479's layer 1 each landed
+ * twice), so a tag marks a commit as landed only if it was written before the landing.
+ */
+export function knownTags(run: Runner, cwd: string): Map<string, number> {
+  const m = new Map<string, number>();
+  const log = git(run, cwd, "log", "--format=%x00%ct%x01%s%n%b", "-3000", "origin/main");
+  for (const entry of log.split("\0")) {
+    if (!entry) continue;
+    const [time, text] = entry.split("\x01");
+    const t = Number(time);
+    for (const line of (text ?? "").split("\n")) {
+      const tag = layerTag(line.startsWith("* ") ? line.slice(2) : line);
+      if (tag !== null && !((m.get(tag) ?? -1) >= t)) m.set(tag, t);
+    }
+  }
+  return m;
+}
+
 /** The subjects that mark a commit as already in main: main's squash titles with and without their
  * trailing ` (#PR)`, the `* subject` lines a squash body lists, and the queue's ledger of landed commits
  * (a PR's title may differ from its commit's subject). */
@@ -119,7 +149,7 @@ export function knownSubjects(run: Runner, cwd: string, ledger: string | null): 
   return s;
 }
 
-export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" | "in a lower PR" }
+export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" | "in main? (tag)" | "in a lower PR" }
 
 /**
  * A PR's commits from its base to its head, each with whether to pick it: merge commits never; a commit
@@ -127,9 +157,13 @@ export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "me
  * is the merge base with main for a PR on main, else its base branch. A commit with the subject of one
  * that `lower` holds, a lower layer's pick in the same batch, is that layer's: a branch that still carries
  * the old copy of a layer its owner rebased below it (L2-B31: #2679 held #2672's layer 16 as it was
- * before #2672's rebase) would otherwise pick it twice, and `land` would then stop on it.
+ * before #2672's rebase) would otherwise pick it twice, and `land` would then stop on it. A commit whose
+ * layer tag (`layerTag`) landed in main after the commit was written (`tags`, `knownTags`) is
+ * `in main? (tag)`: a branch that still carries an older version of a layer that landed through another
+ * PR (B99: #3213 held #2992's layer 1 as it was before #3175 landed it, with another patch and subject)
+ * would otherwise pick it as a change.
  */
-export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>, lower: Set<string> = new Set()): OwnCommit[] {
+export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>, lower: Set<string> = new Set(), tags: Map<string, number> = new Map()): OwnCommit[] {
   const head = git(run, cwd, "rev-parse", `origin/${info.head}`);
   const base = info.base === "main" ? git(run, cwd, "merge-base", "origin/main", head) : git(run, cwd, "rev-parse", `origin/${info.base}`);
   const shas = git(run, cwd, "rev-list", "--reverse", `${base}..${head}`).split("\n").filter(Boolean);
@@ -139,6 +173,9 @@ export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" |
     if (parents > 1) return { sha, subject, verdict: "merge" as const };
     if (git(run, cwd, "cherry", "origin/main", sha, `${sha}~1`).startsWith("-")) return { sha, subject, verdict: "in main" as const };
     if (known.has(subject)) return { sha, subject, verdict: "in main? (subject)" as const };
+    const tag = layerTag(subject);
+    const landed = tag === null ? undefined : tags.get(tag);
+    if (landed !== undefined && Number(git(run, cwd, "log", "-1", "--format=%at", sha)) <= landed) return { sha, subject, verdict: "in main? (tag)" as const };
     if (lower.has(subject)) return { sha, subject, verdict: "in a lower PR" as const };
     return { sha, subject, verdict: "pick" as const };
   });
@@ -186,14 +223,21 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
       const r = regenerateBuiltins(run, cwd, c, true);
       notes.push(...r.notes);
       if (!r.ok) return { picked, stoppedAt: c, notes };
+      const g = regenerateGenerated(run, cwd, c, true);
+      notes.push(...g.notes);
+      if (!g.ok) return { picked, stoppedAt: c, notes };
       notes.push(...reorderRows(run, cwd));
       picked.push(git(run, cwd, "rev-parse", "HEAD"));
       continue;
     }
     const all = git(run, cwd, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
-    // What eval's builtins table generates is rerun from the merged table below, never merged by lines.
-    const generated = all.filter(f => builtinsGenerated(cwd).includes(f));
+    // What eval's builtins table generates is rerun from the merged table below, never merged by lines; so is
+    // every file `.gitattributes` marks `merge=generated` (#3390).
+    const marked = generatedOf(run, cwd, all);
+    const generated = all.filter(f => builtinsGenerated(cwd).includes(f) || marked.includes(f));
     for (const f of generated) git(run, cwd, "checkout", "--ours", "--", f);
+    // Marked resolved: when its generator gives back ours exactly, nothing below would stage it.
+    if (generated.length > 0) git(run, cwd, "add", "--", ...generated);
     const files = all.filter(f => !generated.includes(f));
     if (all.length === 0) return { picked, stoppedAt: c, notes: [...notes, `${c}: failed without conflicts`] };
     // Only both-modified files are resolved here. A file deleted on one side and changed on the other has
@@ -216,6 +260,9 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
     const regen = regenerateBuiltins(run, cwd, c, false);
     notes.push(...regen.notes);
     if (!regen.ok) return { picked, stoppedAt: c, notes };
+    const regenAll = regenerateGenerated(run, cwd, c, false);
+    notes.push(...regenAll.notes);
+    if (!regenAll.ok) return { picked, stoppedAt: c, notes };
     const cont = run(["git", "-c", "core.editor=true", "cherry-pick", "--continue"], cwd);
     if (cont.status !== 0) return { picked, stoppedAt: c, notes: [...notes, cont.stderr.trim()] };
     notes.push(...reorderRows(run, cwd));
@@ -253,6 +300,48 @@ export function regenerateBuiltins(run: Runner, cwd: string, c: string, committe
   git(run, cwd, "add", "--", ...outputs);
   if (committed) git(run, cwd, "commit", "-q", "--amend", "--no-edit");
   return { ok: true, notes: [`${table}: regenerated ${changed.length} output(s) from the merged table`] };
+}
+
+const GENERATED_GEN = "tools/typescript/src/generated.ts";
+const MARK = ": merge: generated";
+const GENERATED_KEYS = "tools/generated_keys.tsv";
+
+/** Of `files`, those the checkout's `.gitattributes` gives `merge=generated` (#3390): never merged by lines. */
+export function generatedOf(run: Runner, cwd: string, files: string[]): string[] {
+  if (files.length === 0) return [];
+  return git(run, cwd, "check-attr", "merge", "--", ...files).split("\n").filter(l => l.endsWith(MARK)).map(l => l.slice(0, -MARK.length));
+}
+
+/**
+ * Where commit `c` touched a file `.gitattributes` marks `merge=generated` (#3390), rerun the generators that
+ * write it on the merged inputs (`generated.ts --fix --keyed`) and stage what they rewrote; after a clean pick
+ * (`committed`) amend the commit. The clone's `merge=generated` driver keeps one side of such a file, so
+ * without this a picked layer's outputs would be stale. A generator that fails, or a key it can't record,
+ * stops the pick.
+ */
+export function regenerateGenerated(run: Runner, cwd: string, c: string, committed: boolean): { ok: boolean; notes: string[] } {
+  if (!existsSync(join(cwd, GENERATED_GEN))) return { ok: true, notes: [] };
+  const touched = git(run, cwd, "diff-tree", "--no-commit-id", "--name-only", "-r", c).split("\n").filter(Boolean);
+  const files = generatedOf(run, cwd, touched);
+  if (files.length === 0) return { ok: true, notes: [] };
+  const gen = run([process.execPath, GENERATED_GEN, "--fix", "--keyed", ...files], cwd);
+  if (gen.status !== 0) {
+    const why = (gen.stdout + gen.stderr).trim().split("\n").slice(-1)[0];
+    return { ok: false, notes: [`${GENERATED_GEN} --fix: a generator failed or a key is stale after the pick: ${why}`] };
+  }
+  // A file still unmerged in the middle of a pick is listed once for each stage.
+  const changed = [...new Set(git(run, cwd, "diff", "--name-only").split("\n").filter(Boolean))];
+  if (changed.length === 0) return { ok: true, notes: [] };
+  // Only the generated outputs and the keys file go into the picked commit: any other change in the batch
+  // worktree (a stray edit, a generator writing outside its outputs) would land inside a PR's commit.
+  const outputs = new Set([...generatedOf(run, cwd, changed), GENERATED_KEYS]);
+  const stray = changed.filter(f => !outputs.has(f));
+  if (stray.length > 0) {
+    return { ok: false, notes: [`generated files: other files changed in the worktree, not staged: ${stray.join(", ")}; clean them and rerun the pick`] };
+  }
+  git(run, cwd, "add", "--", ...changed);
+  if (committed) git(run, cwd, "-c", "core.editor=true", "commit", "-q", "--amend", "--no-edit");
+  return { ok: true, notes: [`generated files: regenerated ${changed.length} from the merged inputs (${changed.join(", ")})`] };
 }
 
 // ---- Prechecks
@@ -341,13 +430,18 @@ export function removedDefinitions(diff: string): string[] {
 
 /** `removedDefinitions`, each name with the file kinds (`.rt`, `.antt`) it was defined in. */
 export function removedDefinitionsByKind(diff: string): Map<string, Set<string>> {
+  return new Map([...removedDefinitionsByFile(diff)].map(([n, fs]) => [n, new Set([...fs].map(f => (f.endsWith(".rt") ? ".rt" : ".antt")))]));
+}
+
+/** `removedDefinitions`, each name with the files it was removed from. */
+export function removedDefinitionsByFile(diff: string): Map<string, Set<string>> {
   const removed = new Map<string, Set<string>>(), added = new Set<string>();
   let file = "";
   for (const line of diff.split("\n")) {
-    if (line.startsWith("+++ ")) { file = line.slice(6); continue; }
-    if (line.startsWith("--- ")) continue;
-    const kind = file.endsWith(".rt") ? ".rt" : ".antt";
-    if (line.startsWith("-")) { const n = definedName(line.slice(1), file); if (n) removed.set(n, (removed.get(n) ?? new Set()).add(kind)); }
+    // A deleted file's `+++` is /dev/null: its name is on the `---` line.
+    if (line.startsWith("--- ")) { if (line !== "--- /dev/null") file = line.slice(6); continue; }
+    if (line.startsWith("+++ ")) { if (line !== "+++ /dev/null") file = line.slice(6); continue; }
+    if (line.startsWith("-")) { const n = definedName(line.slice(1), file); if (n) removed.set(n, (removed.get(n) ?? new Set()).add(file)); }
     else if (line.startsWith("+")) { const n = definedName(line.slice(1), file); if (n) added.add(n); }
   }
   for (const n of added) removed.delete(n);
@@ -370,7 +464,9 @@ export function codeOf(line: string, file: string): string {
 export function removedButUsed(run: Runner, cwd: string, base: string): Finding[] {
   const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
   const out: Finding[] = [];
-  for (const [name, kinds] of [...removedDefinitionsByKind(diff)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+  let anttFiles: string[] | null = null;
+  for (const [name, from] of [...removedDefinitionsByFile(diff)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const kinds = new Set([...from].map(f => (f.endsWith(".rt") ? ".rt" : ".antt")));
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const word = new RegExp(`(?<![\\w'\\-])${esc}(?![\\w'\\-])`);
     const globs = [...kinds].map(k => `*${k}`);
@@ -389,15 +485,58 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
         ? new RegExp(`\\blet\\s+(?:mut\\s+)?${esc}\\b|[(,]\\s*(?:mut\\s+)?${esc}\\s*:|\\|[^|\\n]*\\b${esc}\\b[^|\\n]*\\||\\bfor\\s+${esc}\\b`
           + `|\\bghost\\s*\\{\\s*from\\s+[\\w.]+\\s+use\\s+[^}]*(?<![\\w'\\-])${esc}(?![\\w'\\-])`)
         : new RegExp(`\\blet\\s+${esc}(?![\\w'\\-])|\\(${esc}\\s*:|λ[^.\\n]*(?<![\\w'\\-])${esc}(?![\\w'\\-])`);
-      return b.test(text);
+      if (b.test(text)) return true;
+      // An AnTT file that imports the name from a module other than the one it was removed from means
+      // that module's (#3016: #2944 removed eval's `is_gt`; rattle/expect imports core's `Traits.Cmp.is_gt`).
+      if (f.endsWith(".antt")) {
+        anttFiles ??= run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+        const files = anttFiles;
+        return anttImports(text.split("\n"), f).some(i => i.name === name && !moduleFiles(i.mod, files).some(m => from.has(m)));
+      }
+      return false;
     };
     const bound = new Map<string, boolean>();
+    // In Rattle, `spec.NAME` in a contract is the AnTT spec's name, not the removed Rattle one (B112: #3535
+    // removed eval's Rattle `s_run_with`; eval_ir.rt's contracts still name `spec.s_run_with`).
+    const specPath = new RegExp(`\\bspec\\.${esc}(?![\\w'\\-])`, "g");
     const uses = parsed.filter(p => {
-      if (!word.test(codeOf(p.text, p.f))) return false;
+      const code = p.f.endsWith(".rt") ? codeOf(p.text, p.f).replace(specPath, "") : codeOf(p.text, p.f);
+      if (!word.test(code)) return false;
       if (!bound.has(p.f)) bound.set(p.f, binds(p.f));
       return !bound.get(p.f);
     });
     for (const u of uses.slice(0, 5)) out.push({ check: "removed but used", detail: `\`${name}\`: ${u.h.slice(0, 160)}` });
+  }
+  return out;
+}
+
+/**
+ * A name that two layers each define in one file, or that a layer defines where the file already does,
+ * merges cleanly and doesn't build (B97: #3170 and #3165 each added `va_call` to lower's `lib.rt`; Rattle
+ * said "the name `va_call` is already taken" after a four-minute build, spill 116). For each name the
+ * batch adds a top-level definition of (`definedName` on an unindented added line of a `.rt` or `.antt`
+ * file), the file's top-level definitions of it at HEAD: two or more is a finding. Indented definitions
+ * (a method in an `impl`, a constructor) are left out, as a name may repeat there.
+ */
+export function definedTwice(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
+  const added = new Map<string, Set<string>>();
+  let file = "";
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { file = line === "+++ /dev/null" ? "" : line.slice(6); continue; }
+    if (line.startsWith("--- ") || !line.startsWith("+") || file === "" || /^\s/.test(line.slice(1))) continue;
+    const n = definedName(line.slice(1), file);
+    if (n) added.set(file, (added.get(file) ?? new Set()).add(n));
+  }
+  const out: Finding[] = [];
+  for (const [f, names] of [...added].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const path = join(cwd, f);
+    if (!existsSync(path)) continue;
+    const lines = readFileSync(path, "utf8").split("\n");
+    for (const n of [...names].sort()) {
+      const at = lines.flatMap((l, i) => (!/^\s/.test(l) && definedName(l, f) === n ? [i + 1] : []));
+      if (at.length > 1) out.push({ check: "defined twice", detail: `\`${n}\`: ${f}:${at.join(",")}` });
+    }
   }
   return out;
 }
@@ -598,6 +737,42 @@ export function closingCitations(closes: Map<number, number[]>, cites: [string, 
   return out;
 }
 
+
+/**
+ * The issues a text closes on GitHub: a closing keyword (close, closes, closed, fix, fixes, fixed, resolve,
+ * resolves, resolved), an optional colon, then `#N`. GitHub reads them in a PR's body, and in a commit
+ * message that reaches the default branch: a squash's body carries its commits' messages.
+ */
+export function messageCloses(text: string): number[] {
+  const ns = new Set<number>();
+  for (const x of text.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)/gi)) ns.add(Number(x[1]));
+  return [...ns].sort((a, b) => a - b);
+}
+
+/**
+ * Issues a batch's PR closes while a stack's later layer, still open, names them: the issue would close
+ * before its work is done. B102 landed #3159 ("… (#1485, #1503, layer 1)"), whose body named #1503 in
+ * a `Closes` line; GitHub closed #1503 at the merge, though the call side of #1503 was still open work, and
+ * `unsupported/param_type_arg.jl`, still refused, cited it. The issue had to be reopened by hand.
+ *
+ * `batch` gives each of the batch's PRs its title and the issues it closes; `open`, the titles of the open
+ * PRs outside the batch. A closed issue is noted when an open PR's title cites it, or when the closing PR's
+ * title says it is a layer (`layer N`) and names that issue: a layer should close only the issues it
+ * finishes. Notes, not failures: the last layer of a stack closes its issue rightly.
+ */
+export function earlyCloses(batch: { pr: number; title: string; closes: number[] }[], open: { pr: number; title: string }[]): string[] {
+  const cites = (title: string, n: number) => new RegExp(`#${n}(?!\\d)`).test(title);
+  const notes: string[] = [];
+  for (const b of batch) {
+    const layer = /\blayer (\d+)/i.exec(b.title);
+    for (const n of b.closes) {
+      const later = open.filter(o => o.pr !== b.pr && cites(o.title, n)).map(o => `#${o.pr}`);
+      if (later.length > 0) notes.push(`#${b.pr} closes #${n}, which open ${later.join(", ")} also cite${later.length === 1 ? "s" : ""}: does it finish #${n}, or should its body not close it?`);
+      else if (layer && cites(b.title, n)) notes.push(`#${b.pr} closes #${n} as layer ${layer[1]} of its stack: is it the last layer of #${n}'s work?`);
+    }
+  }
+  return notes;
+}
 
 // ---- Stale ports (#2015)
 
@@ -1104,6 +1279,12 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
   return false;
 }
 
+/** Whether a batch (BASE..TESTED) changes the reference Julia, `tools/reference_julia`: then the
+ * inventory's export, which isn't a presubmit artifact, has to be measured again (#3292). */
+export function changesReference(run: Runner, cwd: string, base: string, tested: string): boolean {
+  return git(run, cwd, "diff", "--name-only", base, tested, "--", "tools/reference_julia") !== "";
+}
+
 // ---- Batch holds (#2330)
 
 /**
@@ -1196,4 +1377,27 @@ export function heldBranches(branches: string[], prsOf: (branch: string) => Open
   return branches.flatMap(b => prsOf(b).filter(p => p.labels.includes(IN_BATCH)).map(p =>
     `${b}: #${p.number} (${p.url}) is in a merge batch (label \`${IN_BATCH}\`): a lane has tested its commits and lands them as they are. ` +
     `Ask the lane its last **In batch** comment names, or wait until it lands or leaves the batch.`));
+}
+
+/** Where a batch's coverage map of Julia's tests goes in the tree (#3236). */
+export const COVERAGE_FILE = "docs/design/julia-tests-coverage.json";
+
+/**
+ * Commits a batch's coverage map (#3236), `map` (its presubmit's `build/julia_tests/coverage.json`), onto
+ * the tested head `tested`, which `cwd` must have checked out: the map at `COVERAGE_FILE`, in a commit of
+ * its own that changes nothing else, a fixup on the top PR that `land` fills in (`fillPlan`). It returns the
+ * head to land, `tested` itself when the map is unchanged, or the reason it can't.
+ */
+export function commitCoverage(run: Runner, cwd: string, tested: string, map: string, name: string): { head: string; changed: boolean } | { error: string } {
+  const head = git(run, cwd, "rev-parse", "HEAD");
+  if (head !== git(run, cwd, "rev-parse", tested)) return { error: `HEAD is ${head.slice(0, 10)}, not the tested ${tested.slice(0, 10)}: check out the batch` };
+  if (git(run, cwd, "status", "--porcelain", "--untracked-files=no") !== "") return { error: "the tree has uncommitted changes" };
+  const dest = join(cwd, COVERAGE_FILE);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, readFileSync(map));
+  if (git(run, cwd, "status", "--porcelain", "--", COVERAGE_FILE) === "") return { head, changed: false };
+  git(run, cwd, "add", COVERAGE_FILE);
+  const msg = `docs: Julia's tests' coverage map, from batch ${name}'s presubmit (#3236)\n\nGenerated: the full presubmit's \`julia_tests.ts check --all\` on ${head.slice(0, 10)}, through\n\`julia_tests.ts coverage\`; committed by \`merge_queue.ts coverage ${name}\`.\n`;
+  git(run, cwd, "commit", "-q", "-m", msg);
+  return { head: git(run, cwd, "rev-parse", "HEAD"), changed: true };
 }

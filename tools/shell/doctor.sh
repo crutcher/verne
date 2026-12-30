@@ -20,7 +20,8 @@
 # .git are read for the user.bazelrc item) are for its tests.
 set -uo pipefail
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/doctor.sh) || exit 2
 json=no
 case "${1:-}" in
     --json) json=yes ;;
@@ -196,6 +197,12 @@ if [[ "$(git -C "$root" config --get merge.rows.driver 2> /dev/null)" == *rowmer
     add "row merge" optional ok "merge.rows.driver is set: ledgers, README tables and regression lists keep both sides' added rows"
 else
     add "row merge" optional absent "merge.rows.driver isn't set (speed only: bun tools/typescript/src/rowmerge.ts --install), so two layers' added rows conflict as plain text"
+fi
+# The generated files' driver (#3390), set by the same --install.
+if [[ "$(git -C "$root" config --get merge.generated.driver 2> /dev/null)" == *generated.ts* ]]; then
+    add "generated merge" optional ok "merge.generated.driver is set: a generated file keeps one side, and generated.ts --fix reruns its generator"
+else
+    add "generated merge" optional absent "merge.generated.driver isn't set (speed only: bun tools/typescript/src/rowmerge.ts --install), so generated files conflict as plain text"
 fi
 
 # --- Report -----------------------------------------------------------------------------------------

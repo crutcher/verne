@@ -13,15 +13,16 @@
 //! (J:2478), run on each parameter by `apply_g` and `apply_tuple_g` (`inst_datatype_inner`, J:2559–2575)
 //! and by the substitution's constructors, so that the knot is tied by levels (`norm_p`).
 
-use crate::builtins::TYPENAME_PARAM_COUNTS;
+use crate::builtins::{TYPENAME_COUNT, TYPENAME_PARAM_COUNTS};
 use crate::gsets::{put_a, Put};
 use crate::gshow::closed_bottom;
 use crate::fast::is_subtype_fast;
 use crate::gnormal::substitutable;
 use crate::gshow::append_vars;
-use crate::gstore::{abstract_body, copy_arg, copy_node, free_of, no_free, open_body, open_var, put_g, same_gargs, scoped, GArg, GNode};
+use crate::gstore::{abstract_body, copy_arg, copy_args, copy_node, free_of, no_free, open_body, open_var, put_g, same_gargs, scoped, GArg, GNode};
 use crate::gunion::{closed_from, union_g};
 use crate::gnodes::closed_id;
+use crate::ghash::{is_wrapper, narrower};
 use crate::instances::{copy_syms, fits};
 use crate::nodes::{is_any, is_bottom};
 use crate::normal::tuple_of;
@@ -145,11 +146,13 @@ fn arg_param(g: &[GNode], x: &GArg) -> Option<Param>
         GArg::GBool(b) => Some(Param::BoolValue(*b)),
         GArg::GSym(v) => Some(Param::SymValue(v.to_vec())),
         GArg::GSyms(v) => Some(Param::Syms(copy_syms(v))),
+        GArg::GBits(d, v) => Some(Param::Bits(*d, v.to_vec())),
+        GArg::GModule(d, v) => Some(Param::ModuleValue(*d, v.to_vec())),
     }
 }
 
 /// The arguments as Stage A parameters, when all are (`sgs.params_from`).
-fn params_from(g: &[GNode], xs: &[GArg]) -> Option<Vec<Param>>
+pub fn params_from(g: &[GNode], xs: &[GArg]) -> Option<Vec<Param>>
     ensures { result ≡ sgs.params_from g.now [] xs.now }
 {
     let mut out: Vec<Param> = Vec::new();
@@ -228,7 +231,7 @@ fn args_ok(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], bounds: &[(u32, u32)
 }
 
 /// What `instantiate` gave, at a `Closed` node (`sgs.found_closed`).
-fn found_closed(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: Instance) -> Result<u32, Settle>
+pub fn found_closed(store: &mut Vec<Node>, g: &mut Vec<GNode>, r: Instance) -> Result<u32, Settle>
     ensures { (sgs.as_settle result, (store.new, g.new)) ≡ sgs.found_closed r (store.old, g.old) }
 {
     match r {
@@ -258,6 +261,21 @@ fn app_open(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, w: u32, xs: 
         ys.push(copy_arg(x));
     }
     put_s(g, GNode::App(w, ys))
+}
+
+/// Some argument open, the parameters' bounds given (`sgs.app_bounded`, #1236): each argument checked
+/// against its bounds, then an `App` node of type name `w`, as `app_open` makes one for a builtin type name
+/// and `structs::apply_struct_g` for a declared one.
+pub fn app_bounded(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, bounds: &[(u32, u32)], w: u32, xs: &[GArg])
+    -> Result<u32, Settle>
+    requires { length g.old < 2 ^ 32 }
+    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ sgs.app_bounded ds.now bounds.now w xs.now (store.old, g.old) }
+{
+    match args_ok(store, ds, g, bounds, xs) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    put_s(g, GNode::App(w, copy_args(xs)))
 }
 
 /// Builtin type name `w` applied to `xs` (`sgs.app_g`, Julia's `jl_apply_type`): declined for a type name
@@ -884,7 +902,7 @@ fn norm_at(n: usize, f: usize, fi: usize, store: &mut Vec<Node>, ds: &mut Vec<De
 // ---- The wrapper rule (J:2478, `specs/GSettle.antt`)
 
 /// Handle `h` with its run of binders taken off, with fuel `f` (`sgs.unwrap_at`).
-fn unwrap_at(f: usize, g: &[GNode], h: u32) -> u32
+pub fn unwrap_at(f: usize, g: &[GNode], h: u32) -> u32
     ensures { result ≡ sgs.unwrap_at f g.now h }
 {
     if f == 0 {
@@ -1041,12 +1059,80 @@ fn union_safe(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> bool
     }
 }
 
-/// A body under a parameter's binders that can't be the wrapper (`sgs.wrap_body`).
-fn wrap_body(store: &[Node], ds: &[Decl], g: &[GNode], m: &GNode) -> bool
-    ensures { result ≡ sgs.wrap_body store.now ds.now g.now m.now }
+/// Whether node `n` is type name `w` applied (`sgs.app_of`).
+fn app_of(w: u32, n: &GNode) -> bool
+    ensures { result ≡ sgs.app_of w n.now }
+{
+    match n {
+        GNode::App(v, _) => *v == w,
+        _ => false,
+    }
+}
+
+/// Whether handle `j` is shaped as type name `w`'s wrapper (`sgs.decl_run`): a `UnionAll` with no
+/// variable outside it and none free, its run of binders over `w` applied.
+fn decl_run(g: &[GNode], w: u32, j: u32) -> bool
+    ensures { result ≡ sgs.decl_run g.now w j }
+{
+    if g.len() >= 4294967296 {
+        return false;
+    }
+    let i = j as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, _) => {
+            if !(scoped(g, j, 0) & no_free(g, j)) {
+                return false;
+            }
+            let k = unwrap_at(g.len(), g, j) as usize;
+            if k < g.len() { app_of(w, &g[k]) } else { false }
+        }
+        _ => false,
+    }
+}
+
+/// Whether no handle below `h` is shaped as type name `w`'s wrapper (`sgs.none_below h g w 0 h`).
+fn none_below(g: &[GNode], w: u32, h: u32) -> bool
+    ensures { result ≡ sgs.none_below h g.now w 0 h }
+{
+    let mut j: u32 = 0;
+    while j < h {
+        if decl_run(g, w, j) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether parameter `h` is a declared type name `w`'s own wrapper (`sgs.own_wrapper`, #1236): the first
+/// handle of the store shaped as one, which `structs::declare_name` puts there as it declares `w`, before
+/// any spelling a program can write.
+fn own_wrapper(g: &[GNode], h: u32, w: u32) -> bool
+    ensures { result ≡ sgs.own_wrapper g.now h w }
+{
+    (TYPENAME_COUNT as u32 <= w) & none_below(g, w, h)
+}
+
+/// Whether parameter `h`, over type name `w`, is `w`'s wrapper itself (#2981), a declared type name's own
+/// wrapper (#1236), or has a binder narrower than its parameter, so that it isn't another spelling of the
+/// wrapper (`sgs.kept_app`).
+fn kept_app(store: &[Node], g: &[GNode], h: u32, w: u32) -> bool
+    ensures { result ≡ sgs.kept_app store.now g.now h w }
+{
+    is_wrapper(store, g, h, w) | narrower(store, g, h, w) | own_wrapper(g, h, w)
+}
+
+/// A body under the binders of parameter `h` that can't be another spelling of the wrapper
+/// (`sgs.wrap_body`): a fixed argument, `h` the wrapper itself (#2981), or a binder narrower than its
+/// parameter.
+fn wrap_body(store: &[Node], ds: &[Decl], g: &[GNode], h: u32, m: &GNode) -> bool
+    ensures { result ≡ sgs.wrap_body store.now ds.now g.now h m.now }
 {
     match m {
-        GNode::App(_, xs) => any_fixed(g, xs),
+        GNode::App(w, xs) => any_fixed(g, xs) | kept_app(store, g, h, *w),
         GNode::GUnion(xs) => union_safe(store, ds, g, xs),
         GNode::GTypeOf(_) => true,
         _ => tuple_node(store, m),
@@ -1070,7 +1156,7 @@ fn wrap_safe(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> bool
             }
             let j = unwrap_at(g.len(), g, h) as usize;
             if j < g.len() {
-                wrap_body(store, ds, g, &g[j])
+                wrap_body(store, ds, g, h, &g[j])
             } else {
                 false
             }
@@ -1080,15 +1166,50 @@ fn wrap_safe(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> bool
     }
 }
 
+/// The first handle below `h` that is type name `w`'s wrapper, else `h` (`sgs.first_wrapper h … 0 h`).
+fn first_wrapper(store: &[Node], g: &[GNode], w: u32, h: u32) -> u32
+    ensures { result ≡ sgs.first_wrapper h store.now g.now w 0 h }
+{
+    let mut j: u32 = 0;
+    while j < h {
+        if is_wrapper(store, g, j, w) {
+            return j;
+        }
+        j += 1;
+    }
+    h
+}
+
+/// Parameter `h` with the wrapper rule's replacement (`sgs.canon`, #2981): where it is a type name's
+/// wrapper, the first node of the store that is, which a process's store holds before any other spelling
+/// (`process::start_g`), as Julia puts the type name's own wrapper in its place; else `h`.
+fn canon(store: &[Node], g: &[GNode], h: u32) -> u32
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sgs.canon store.now g.now h }
+{
+    let j = unwrap_at(g.len(), g, h) as usize;
+    if j >= g.len() {
+        return h;
+    }
+    let GNode::App(w, _) = &g[j] else {
+        return h
+    };
+    if is_wrapper(store, g, h, *w) {
+        first_wrapper(store, g, *w, h)
+    } else {
+        h
+    }
+}
+
 /// The wrapper rule on a normalized parameter (`sgs.wrap_g`): itself where it can't apply, else declined.
-fn wrap_g(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Result<u32, Settle>
+pub fn wrap_g(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Result<u32, Settle>
     ensures { (sgs.as_settle result, (store.now, ds.now, g.now)) ≡ sgs.wrap_g h (store.now, ds.now, g.now) }
 {
     if g.len() >= 4294967296 {
         return Err(Settle::Declined);
     }
     if wrap_safe(store, ds, g, h) {
-        Ok(h)
+        Ok(canon(store, g, h))
     } else {
         Err(Settle::Declined)
     }
@@ -1122,6 +1243,15 @@ pub fn normalize_g(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut
     ensures { (sgs.as_settle result, (store.new, ds.new, g.new)) ≡ sgs.normalize_g fi supers.now tv.now h (store.old, ds.old, g.old) }
 {
     norm_p(g.len(), fi, store, ds, g, supers, tv, h)
+}
+
+/// Each type argument normalized as a parameter of an applied type gets it (`sgs.norm_params`, #1236):
+/// `normalize_g` of each, the other arguments as they are, as `apply_g` reads them before `app_g`.
+pub fn norm_params(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], xs: &[GArg]) -> Result<Vec<GArg>, Settle>
+    ensures { (sgs.as_res result, (store.new, ds.new, g.new)) ≡ sgs.norm_params fi supers.now tv.now xs.now (store.old, ds.old, g.old) }
+{
+    norm_args(g.len(), fi, store, ds, g, supers, tv, xs)
 }
 
 /// Builtin type name `w` applied to `xs` as Julia's `jl_apply_type` does it (`sgs.apply_g`): each type

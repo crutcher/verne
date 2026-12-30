@@ -50,7 +50,30 @@ test("the table round-trips, and the check names a row with no class, a wrong cl
   const wrong = back.map((r) => (r.key === "egal" ? { ...r, cls: "stand-in" as const } : r));
   expect(problems(table, wrong)).toEqual([expect.stringMatching(/egal is Core.Builtin in rc1, so it is a primitive, not stand-in/), expect.stringMatching(/egal \(===\) is a stand-in/)]);
   expect(() => parseAudit("key\tname\n")).toThrow(/the header must be/);
-  expect(() => parseAudit(render(rows).replace("primitive", "builtin"))).toThrow(/class is primitive or stand-in/);
+  expect(() => parseAudit(render(rows).replace("primitive", "builtin"))).toThrow(/class is primitive, stand-in or retired/);
+});
+
+test("a stand-in whose row leaves builtins.tsv is kept as retired, and needs the issue that retired it", () => {
+  const before = audit(readProbe(PROBE), new Map([["plus", BEFORE], ["rem", "the prelude can't load int.jl yet, #2065"]]));
+  // `rem`'s row leaves the table: its probe line goes.
+  const probe = readProbe(PROBE).filter((p) => p.key !== "rem");
+  const after = audit(probe, new Map(before.map((r) => [r.key, r.reason])), before);
+  expect(after.map((r) => [r.key, r.cls, r.sources, r.reason])).toEqual([
+    ["egal", "primitive", "-", "-"],
+    ["add_float", "primitive", "-", "-"],
+    ["plus", "stand-in", "base/bool.jl:145;base/int.jl:88,1098", BEFORE],
+    ["rem", "retired", "base/int.jl:625", UNSTATED],
+  ]);
+  const table = probe.map(({ key, name }) => ({ key, name }));
+  expect(problems(table, parseAudit(render(after)))).toEqual([expect.stringMatching(/rem \(rem\) is retired: say in its reason column which issue/)]);
+  const stated = after.map((r) => (r.key === "rem" ? { ...r, reason: "retired by #2730: prelude/base/int.jl:625" } : r));
+  expect(problems(table, parseAudit(render(stated)))).toEqual([]);
+  // A rerun keeps it, and its reason.
+  const again = audit(probe, new Map(stated.map((r) => [r.key, r.reason])), stated);
+  expect(again).toEqual(stated);
+  // It can't come back to the table while it is retired, and the retired rows come last.
+  expect(problems([...table, { key: "rem", name: "rem" }], stated)).toContainEqual(expect.stringMatching(/rem \(rem\) is retired but is still a row/));
+  expect(problems(table, [stated[3]!, ...stated.slice(0, 3)])).toContainEqual(expect.stringMatching(/comes after a retired row/));
 });
 
 test("the checked-in audit classes every row of builtins.tsv, in order, each stand-in with its reason", () => {

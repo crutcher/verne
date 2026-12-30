@@ -29,13 +29,27 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #2585: a type variable's type, `typeof(TypeVar(:T))`, and a value a program calls.
     TypeVar,
     # #1450: the integers and floats of any size, `Base.GMP`'s and `Base.MPFR`'s.
-    BigInt, BigFloat]
+    BigInt, BigFloat,
+    # #2058: the type of `Core.CPU`, the address space in `Memory{T}`'s `GenericMemory{:not_atomic, T, Core.CPU}`.
+    Core.AddrSpace{Core},
+    # #1446: quoted code as values, Core's `Expr` (mutable), `QuoteNode` and `LineNumberNode`. Their fields are
+    # listed by hand in types' `builtin_fields` (checked below against Julia's own).
+    Expr, QuoteNode, LineNumberNode]
+
+# #1446: the builtins with fields, as types' `builtin_fields` and `builtin_ftypes` list them. A field whose type
+# Stage A can't name yet (`Vector{Any}`, `Union{Nothing, Symbol}`) ends the listed types.
+const FIELDS = Dict(Expr => ((:head, :args), (Symbol,)), QuoteNode => ((:value,), (Any,)),
+    LineNumberNode => ((:line, :file), (Int64,)))
+for (T, (fs, ts)) in FIELDS
+    fieldnames(T) == fs || error("$T's fields are $(fieldnames(T)), not $fs: change types' builtin_fields")
+    collect(fieldtypes(T))[1:length(ts)] == collect(ts) || error("$T's field types are $(fieldtypes(T)): change builtin_ftypes")
+end
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
 # A parametric instantiation is named as Julia prints it (`AbstractVector{Int64}`), any other type by its
-# name, without `Core.` (flag 16 says to print it).
-name(T) = isempty(T.parameters) ? string(nameof(T)) : repr(T)
+# name, without `Core.` (flag 16 says to print it: `AddrSpace{Core}`).
+name(T) = isempty(T.parameters) ? string(nameof(T)) : chopprefix(repr(T), "Core.")
 sup(T) = supertype(T) === Any ? NO_SUPER : index(supertype(T))
 # Bit 0: abstract. Bit 1: primitive. Bit 2: mutable. Bit 3: isbits. Bit 4: Julia prints it with
 # `Core.` first (it isn't visible from Main, as `Core.AnyType` isn't).
@@ -54,19 +68,32 @@ end
 # M9 (#1224): a parametric instantiation is an instance of its type name (Julia's `TypeName`, which an
 # alias shares: `AbstractVector{Int64}` is `AbstractArray{Int64, 1}`), with its parameters. A type name
 # isn't a declaration: it is in a table of its own. A parameter is a declared type (kind 0, its
-# declaration's index), an `Int` (kind 1) or a `Bool` (kind 2); a builtin instance has at most two.
+# declaration's index), an `Int` (kind 1), a `Bool` (kind 2) or a module (kind 3, #2058: its index in
+# `PARAM_MODULES`); a builtin instance has at most two.
 const NO_WRAPPER = 65535
 # Type names that no builtin declaration instantiates, but that are needed as type names (#2044):
-# `NamedTuple`, whose instances are made at run time.
-const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name]
-const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters)]; EXTRA_TYPENAMES])
+# `NamedTuple`, whose instances are made at run time, Core's `DenseArray` and `Array` (#2058), which
+# only aliases instantiate, Core's abstract `Ref`, and Core's `GenericMemory` and `GenericMemoryRef`
+# (#2058, `Memory{T}`'s and `MemoryRef{T}`'s type names). Then type names placed
+# last (#2058: `AddrSpace`, which `Core.AddrSpace{Core}` instantiates; #2607: Base's `Val`, whose
+# instances are made here with no fields, as rc1 declares it; #3380: Core's `Ptr`, a primitive type name
+# whose instances are made here, 8 bytes each), so that adding one leaves the others' indices as they are.
+const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name, DenseArray.body.body.name, Array.body.body.name, Ref.body.name,
+    GenericMemory.body.body.body.name, GenericMemoryRef.body.body.body.name]
+const LATE_TYPENAMES = [Base.unwrap_unionall(Core.AddrSpace).name, Val.body.name, Ptr.body.name]
+const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters) && !(T.name in LATE_TYPENAMES)];
+    EXTRA_TYPENAMES; LATE_TYPENAMES])
 wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
 params(T) = T isa DataType ? collect(T.parameters) : []
+# The modules that are builtin instances' parameters (#2058), each by its hash (`objectid`, Julia's
+# `m->hash`) and its name as `print` writes it.
+const PARAM_MODULES = unique([p for T in TYPES for p in params(T) if p isa Module])
 function param(p)
     p isa Type && return (0, index(p))
     p isa Bool && return (2, Int(p))
     p isa Int && 0 <= p < 2^32 && return (1, p)
-    error("a builtin instance's parameter $p isn't a declared type, a small Int or a Bool")
+    p isa Module && return (3, findfirst(==(p), PARAM_MODULES) - 1)
+    error("a builtin instance's parameter $p isn't a declared type, a small Int, a Bool or a module")
 end
 for T in TYPES
     length(params(T)) <= 2 || error("$T has more than two parameters: widen the tables")
@@ -157,33 +184,48 @@ tsstarts = cumsum([0; tscounts])[1:end-1]
 
 # M9 (#1225): the aliases Julia prints a type name's instances by (`AbstractVector{Int64}` for
 # `AbstractArray{Int64, 1}`, as rc1's `show_typealias` finds them among Base's bindings): a binding of Base
-# or Core whose value is `W{…} where …`, for a builtin type name `W`, with one parameter fixed to a small
-# `Int` and the others its unbounded variables in their order. Other aliases (a fixed type, bounds, more
-# fixed parameters) aren't needed by any builtin instance yet, and are refused here, not dropped silently.
+# or Core whose value is `W{…} where …`, for a builtin type name `W`, with some parameters fixed and the
+# others its unbounded variables in their order. A fixed parameter (#2058) is a small `Int`, a `Bool`, a
+# symbol or a bits value of a declared type (`Memory{T}` is `GenericMemory{:not_atomic, T, Core.CPU}`).
+# Other aliases (a fixed type, bounds) aren't needed by any builtin instance yet, and are refused here,
+# not dropped silently. A binding that Core and Base both hold is one alias, found first in Base.
+const NO_BYTES = UInt8[]
+function fix_code(p)
+    p isa Bool && return (2, Int(p), NO_BYTES)
+    p isa Int && 0 <= p < 2^32 && return (1, p, NO_BYTES)
+    p isa Symbol && return (4, 0, collect(codeunits(string(p))))
+    p isa Type && return nothing
+    isbits(p) && isprimitivetype(typeof(p)) && findfirst(==(typeof(p)), TYPES) !== nothing &&
+        return (5, index(typeof(p)), collect(reinterpret(UInt8, [p])))
+    nothing
+end
 function alias_rows()
-    rows = Tuple{String, Int, Int, Int}[]
+    rows = Tuple{String, Int, Vector{Tuple{Int, Int, Int, Vector{UInt8}}}}[]
+    seen = Any[]
     for mod in (Base, Core), s in sort(names(mod))
         isdefined(mod, s) || continue
         v = getglobal(mod, s)
         v isa UnionAll || continue
+        any(x -> x === v, seen) && continue
         b = Base.unwrap_unionall(v)
         b isa DataType || continue
         k = findfirst(==(b.name), TYPENAMES)
         (k === nothing || v === b.name.wrapper) && continue
+        push!(seen, v)
         vars = TypeVar[]
         x = v
         while x isa UnionAll
             push!(vars, x.var)
             x = x.body
         end
-        fixed = [(j, p) for (j, p) in enumerate(b.parameters) if !(p isa TypeVar)]
+        fixed = [(j - 1, fix_code(p)) for (j, p) in enumerate(b.parameters) if !(p isa TypeVar)]
         frees = [p for p in b.parameters if p isa TypeVar]
-        simple = length(fixed) == 1 && fixed[1][2] isa Int && 0 <= fixed[1][2] < 2^32 && frees == vars &&
+        simple = !isempty(fixed) && all(f -> f[2] !== nothing, fixed) && frees == vars &&
             all(t -> t.lb === Union{} && t.ub === Any, vars)
         simple || error("alias $mod.$s = $v isn't one this table can hold: widen it")
-        push!(rows, (string(s), k - 1, fixed[1][1] - 1, fixed[1][2]))
+        push!(rows, (string(s), k - 1, [(j, c...) for (j, c) in fixed]))
     end
-    length(unique([r[2:4] for r in rows])) == length(rows) || error("two aliases print the same instances")
+    length(unique([r[2:3] for r in rows])) == length(rows) || error("two aliases print the same instances")
     rows
 end
 const ALIASES = alias_rows()
@@ -246,6 +288,11 @@ obytes = reduce(vcat, [collect(codeunits(n)) for n in onames])
 anames = [r[1] for r in ALIASES]
 astarts = cumsum([0; length.(codeunits.(anames))])[1:end-1]
 abytes = isempty(anames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in anames])
+afcounts = [length(r[3]) for r in ALIASES]
+afstarts = cumsum([0; afcounts])[1:end-1]
+afixes = reduce(vcat, [r[3] for r in ALIASES])
+afbstarts = cumsum([0; [length(f[4]) for f in afixes]])[1:end-1]
+afbytes = reduce(vcat, [f[4] for f in afixes]; init = UInt8[])
 
 names = [name(T) for T in TYPES]
 starts = cumsum([0; length.(codeunits.(names))])[1:end-1]
@@ -260,7 +307,7 @@ println(io, """
 //! primitive type's size in bytes (`Nothing`'s is 0). An instance of an applied type (#1224) names its
 //! type name, `WRAPPERS[i]` (`NO_WRAPPER_INDEX` for any other), an index into the type names'
 //! `TYPENAME_NAMES` tables, and its `PARAM_COUNTS[i]` parameters (at most two): each a kind (0, a
-//! declared type; 1, an `Int`; 2, a `Bool`) and a value.
+//! declared type; 1, an `Int`; 2, a `Bool`; 3, a module of `PARAM_MODULE_HASHES`) and a value.
 """)
 table(name, xs) = println(io, "pub const $name: [u32; $(length(xs))] = [", join(xs, ", "), "];\n")
 println(io, "/// The supertype of a declaration whose supertype is `Any`.\npub const NO_SUPER: u32 = $NO_SUPER;\n")
@@ -271,6 +318,11 @@ println(io, "/// The wrapper of a declaration that is no instance of an applied 
 table("WRAPPERS", wrapper.(TYPES)); table("PARAM_COUNTS", pcount.(TYPES))
 table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [pcol(T, 1, 2) for T in TYPES])
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
+pmnames = [string(m) for m in PARAM_MODULES]
+println(io, "/// The modules that are parameters (kind 3, #2058): module `m`'s hash is `PARAM_MODULE_HASHES[m]` (Julia's\n/// `m->hash`, its `objectid`), and its name `PARAM_MODULE_LENS[m]` bytes of `PARAM_MODULE_NAMES` from\n/// `PARAM_MODULE_STARTS[m]`, as `print` writes it.")
+println(io, "pub const PARAM_MODULE_HASHES: [u64; $(length(PARAM_MODULES))] = [", join(objectid.(PARAM_MODULES), ", "), "];\n")
+table("PARAM_MODULE_NAMES", reduce(vcat, [collect(codeunits(n)) for n in pmnames]; init = UInt8[]))
+table("PARAM_MODULE_STARTS", cumsum([0; length.(codeunits.(pmnames))])[1:end-1]); table("PARAM_MODULE_LENS", length.(codeunits.(pmnames)))
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
 println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`.")
@@ -285,14 +337,20 @@ println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds th
 table("TYPENAME_PARAM_STARTS", tpstarts); table("TYPENAME_PARAM_COUNTS", tpcounts)
 table("TYPENAME_PARAM_LBS", tplbs); table("TYPENAME_PARAM_UBS", tpubs)
 println(io, "/// Type name `w`'s supertype (#1224): type name `TYPENAME_SUPER_WRAPPERS[w]` applied to\n/// `TYPENAME_SUPER_COUNTS[w]` arguments from `TYPENAME_SUPER_STARTS[w]` in `TYPENAME_SUPER_KINDS` and\n/// `TYPENAME_SUPER_VALUES` (kind 0, the type name's own parameter `value`; 1, an `Int`; 2, a `Bool`; 3, a\n/// declared type); or, where the wrapper is `NO_WRAPPER_INDEX`, declaration `TYPENAME_SUPER_DECLS[w]`\n/// (`NO_SUPER` for `Any`).")
-println(io, "/// Type name `w`'s flags (#1224), as `FLAGS` codes them, of its wrapper's body: an instance of an abstract\n/// type name is abstract.")
-table("TYPENAME_FLAGS", [flags(Base.unwrap_unionall(t.wrapper)) for t in TYPENAMES])
+println(io, "/// Type name `w`'s flags (#1224), as `FLAGS` codes them, of its wrapper's body: an instance of an abstract\n/// type name is abstract, and one of a primitive type name is isbits (#3380: `Ptr{T}`, whatever `T` is).\n/// `TYPENAME_SIZES[w]` is an instance's size in bytes: a primitive type name's (`Ptr`'s 8), 0 for the rest.")
+tbody(t) = Base.unwrap_unionall(t.wrapper)
+table("TYPENAME_FLAGS", [flags(tbody(t)) | (isprimitivetype(tbody(t)) ? 8 : 0) for t in TYPENAMES])
+table("TYPENAME_SIZES", [isprimitivetype(tbody(t)) ? sizeof(tbody(t)) : 0 for t in TYPENAMES])
 table("TYPENAME_SUPER_WRAPPERS", [r[1] for r in SUPER_ROWS]); table("TYPENAME_SUPER_DECLS", [r[2] for r in SUPER_ROWS])
 table("TYPENAME_SUPER_STARTS", tsstarts); table("TYPENAME_SUPER_COUNTS", tscounts)
 table("TYPENAME_SUPER_KINDS", [a[1] for r in SUPER_ROWS for a in r[3]]); table("TYPENAME_SUPER_VALUES", [a[2] for r in SUPER_ROWS for a in r[3]])
-println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with parameter `ALIAS_POSITIONS[a]` fixed to the `Int`\n/// `ALIAS_VALUES[a]`, its other parameters in order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
+println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with the parameters that its rows fix, its other parameters in\n/// order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
 table("ALIAS_NAMES", abytes); table("ALIAS_STARTS", astarts); table("ALIAS_LENS", length.(codeunits.(anames)))
-table("ALIAS_WRAPPERS", [r[2] for r in ALIASES]); table("ALIAS_POSITIONS", [r[3] for r in ALIASES]); table("ALIAS_VALUES", [r[4] for r in ALIASES])
+table("ALIAS_WRAPPERS", [r[2] for r in ALIASES])
+println(io, "/// Alias `a`'s fixed parameters (#2058): `ALIAS_FIX_COUNTS[a]` rows from `ALIAS_FIX_STARTS[a]`. Row `k` fixes\n/// parameter `ALIAS_FIX_POSITIONS[k]` to a value of kind `ALIAS_FIX_KINDS[k]`: 1, the `Int` `ALIAS_FIX_VALUES[k]`;\n/// 2, the `Bool` (1 for `true`); 4, the symbol of `ALIAS_FIX_LENS[k]` bytes of `ALIAS_FIX_BYTES` from\n/// `ALIAS_FIX_BYTE_STARTS[k]`; 5, the bits value of declaration `ALIAS_FIX_VALUES[k]` with those bytes.")
+table("ALIAS_FIX_STARTS", afstarts); table("ALIAS_FIX_COUNTS", afcounts)
+table("ALIAS_FIX_POSITIONS", [f[1] for f in afixes]); table("ALIAS_FIX_KINDS", [f[2] for f in afixes]); table("ALIAS_FIX_VALUES", [f[3] for f in afixes])
+table("ALIAS_FIX_BYTE_STARTS", afbstarts); table("ALIAS_FIX_LENS", [length(f[4]) for f in afixes]); table("ALIAS_FIX_BYTES", afbytes)
 println(io, "/// How many of Julia's operators there are (#1225, `show_quoted_sym`): operator `k` is `OPERATOR_LENS[k]` bytes of\n/// `OPERATOR_NAMES` from `OPERATOR_STARTS[k]`, with no suffix character; `OPERATOR_SUFFIXED[k]` is 1 when it\n/// takes one, so that it and a suffix character (and anything after) is an operator too.\npub const OPERATOR_COUNT: usize = $(length(OPERATORS));\n")
 table("OPERATOR_NAMES", obytes); table("OPERATOR_STARTS", ostarts); table("OPERATOR_LENS", length.(codeunits.(onames)))
 table("OPERATOR_SUFFIXED", [Int(r[2]) for r in OPERATORS])

@@ -1,6 +1,6 @@
 # The inventory's detectors' cases (#1992, #2541): runs inventory_split.jl over one statement a case, and
 # checks the forms it marks: each case lists tokens that must be marked and tokens that must not. Prints
-# each failing case, then `ok N` or `FAILED k of N`. `tools/python/inventory.py split` runs it first.
+# each failing case, then `ok N` or `FAILED k of N`. `tools/typescript/src/inventory.ts split` runs it first.
 #
 #     tools/shell/probe.sh --mem 1G tools/shell/julia_probe.sh tools/julia/inventory_split_test.jl
 const SPLIT = isempty(ARGS) ? joinpath(@__DIR__, "inventory_split.jl") : abspath(ARGS[1])

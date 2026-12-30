@@ -4,8 +4,10 @@
 use base::values::{string, Exception, Outcome, Value};
 use driver_outcome::{put_outcome, put_printed};
 use driver::{hex_text, hex_word, lines, put_word, read_all, words, write_all};
+use eval::binding::Wrote;
 use eval::builtins;
 use eval::eval as evaluator;
+use eval::listed::Listed;
 use syntax::validate::{has_error, parse_validated};
 
 mod names;
@@ -362,6 +364,17 @@ fn substring_arg(bs: Vec<u8>, i: u64, j: u64) -> Value {
     }
 }
 
+/// The binding whose write `k` fails with libuv's `EPIPE` (-32) where bit `k` of `mask` is set.
+fn pipe(mask: u64) -> Listed {
+    let mut replies: Vec<Wrote> = Vec::new();
+    let mut k: u32 = 0;
+    while k < 64 {
+        replies.push(if (mask >> k) & 1 == 1 { Wrote::Failed(Vec::new(), 4294967264) } else { Wrote::Wrote });
+        k += 1;
+    }
+    Listed::new(replies, Vec::new())
+}
+
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -395,6 +408,29 @@ fn respond(src: &[u8]) -> Vec<u8> {
                     None => out.extend_from_slice(b"none"),
                 }
             }
+        } else if op == b"piped" {
+            // `piped M t`: the program `t` (in hex) run under a broken pipe that fails write `k` where bit `k` of the
+            // word `M` is set (#3844): as `run t`, each write whole, a failed one's too.
+            if w.len() < 3 {
+                continue;
+            }
+            let mask = hex_word(&line[w[1].0..w[1].1]);
+            let text = hex_text(&line[w[2].0..w[2].1]);
+            let (nodes, found) = parse_validated(semantics::profile::reference().limits.parse_depth, &text);
+            let tree = if has_error(&found) { None } else { ast::to_expr(&text, &nodes) };
+            match tree {
+                Some(x) => {
+                    let mut printed: Vec<u8> = Vec::new();
+                    match evaluator::run_on(semantics::profile::reference().limits.fuel, &x, pipe(mask), &mut printed) {
+                        Outcome::Thrown(Exception::Refused(_)) => out.extend_from_slice(b"refused"),
+                        other => {
+                            put_outcome(&mut out, other);
+                            put_printed(&mut out, &printed);
+                        }
+                    }
+                }
+                None => out.extend_from_slice(b"error -"),
+            }
         } else if op == b"run" {
             // `run t`: the program `t` (in hex), parsed and run; its outcome, then what it printed.
             let text = hex_text(&line[w[1].0..w[1].1]);
@@ -406,8 +442,15 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 match ast::to_expr(&text, &nodes) {
                     Some(x) => {
                         let mut printed: Vec<u8> = Vec::new();
-                        put_outcome(&mut out, evaluator::run(semantics::profile::reference().limits.fuel, &x, &mut printed));
-                        put_printed(&mut out, &printed);
+                        match evaluator::run(semantics::profile::reference().limits.fuel, &x, &mut printed) {
+                            // A refusal is never a wrong answer (#5), as the cli driver writes one: the tree
+                            // evaluator refuses a stand-in retired to Base's source (R2500, #2748, decision B).
+                            Outcome::Thrown(Exception::Refused(_)) => out.extend_from_slice(b"refused"),
+                            other => {
+                                put_outcome(&mut out, other);
+                                put_printed(&mut out, &printed);
+                            }
+                        }
                     }
                     None => out.extend_from_slice(b"none -"),
                 }

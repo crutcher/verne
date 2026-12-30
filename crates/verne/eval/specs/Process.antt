@@ -2,30 +2,34 @@
 -- of events. The interpreter never reaches past the environment; a binding (the default one, which
 -- writes to the OS, or a test's, which records) handles the events.
 --
--- The globals carry Julia's binding kinds (#336, decided 2026-12-20): an assigned global, a constant,
--- a name declared `global` with no value yet, and an implicit import. M5 makes only assigned ones; the
--- others are here so that M6's `const`, M7's functions and M11's imports add their meaning to this
--- field, and scope resolution's "a global exists" reads it.
+-- The globals carry Julia's binding kinds (#336, #3728), as 1.14's partitions have them: a global, with the
+-- type its values have (`Any` by default) and a value if it has one; a constant; a name only declared
+-- (`global n`); and an explicit import. Scope resolution's "a global exists" reads it.
 from Rattle.facts.specs.Lemmas.Lens use Lens
 from std.Path use refl, sym, ◌≡◌, ◌∙◌
 from Rattle.facts.specs.Lemmas.Writer use tell_at, tell_at-list
 from Rattle.facts.specs.Lemmas.Zoo use list-semigroup
-from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Code use Code
 from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌^◌
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?, set
-from std.Bool use Bool, cond, true, false, not, ◌||◌
+from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, foldl, foldl-append
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, Exception, error_exception, unsupported, refused, undef_var_error, main_scope, declared_scope, main_module, base_module, core_module, module_v
+from Rattle.base.specs use identical, TyRef, ty_a, ty_g, Value, Exception, error_exception, unsupported, refused, undef_var_error, main_scope, declared_scope, main_module, base_module, core_module, module_v
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-from Rattle.types.types use Node, Decl, Nominal, Bottom, gstore-GNode, Closed, App, BVar, All, GTy, structs-TypeName, builtins-COUNT,
-    builtins-TYPENAME_NAMEDTUPLE
+from Rattle.types.types use Node, Decl, Nominal, Bottom, gstore-GNode, gstore-GArg, Closed, App, BVar, All, GTy, GInt, GSym, GBits, structs-TypeName, builtins-COUNT,
+    builtins-TYPENAME_GENERICMEMORY, builtins-TYPENAME_GENERICMEMORYREF, builtins-ADDRSPACE_CORE,
+    builtins-TYPENAME_NAMEDTUPLE, builtins-TYPENAME_ABSTRACTARRAY, builtins-TYPENAME_ABSTRACTRANGE, builtins-TYPENAME_ORDINALRANGE,
+    builtins-TYPENAME_ABSTRACTUNITRANGE, builtins-TYPENAME_UNITRANGE, builtins-TYPENAME_DENSEARRAY, builtins-TYPENAME_ARRAY, builtins-TYPENAME_REF, builtins-TYPENAME_VAL, builtins-TYPENAME_PTR, builtins-REAL,
+    Tuple, Vararg, GTuple, GVararg
+use Rattle.types.specs.GMatch as sm
 from Rattle.types.specs use builtins
 from Rattle.types.specs.Typeof use seeded
 use Rattle.eval.specs.Builtins as b
-from Rattle.dispatch.types use Entry
+from Rattle.dispatch.types use Entry, Range
+from Rattle.dispatch.specs use covers, since
 
 -- ---- Events
 
@@ -53,42 +57,158 @@ pub data Event : Type 0 where
 -- ---- Globals
 
 pub data BindingKind : Type 0 where
-  assigned : Value → BindingKind
   constant : Value → BindingKind
   declared : BindingKind
   -- An explicit import (#2354; 1.14's `PARTITION_KIND_IMPORTED`, `import M: x`, when the flag is `true`, and
   -- `PARTITION_KIND_EXPLICIT`, `using M: x`, when it is `false`): the module the binding is read from, by its
   -- index, and the name there. Its value is that binding's (`Modules.import_read`).
   imported : ℕ → List ℕ → Bool → BindingKind
-  -- A global with a declared type (#2351; 1.14's `GLOBAL` partition, its restriction a type), by the
-  -- type's handle, and its value if it has one. An untyped one assigned is `assigned`, as before.
+  -- A global (#2351, #3728; 1.14's `PARTITION_KIND_GLOBAL`, its restriction a type): its type's handle,
+  -- `Any`'s unless one was declared (`untyped`), and its value if it has one.
   typed : ℕ → Option Value → BindingKind
 
+-- ---- Binding partitions (#2875, #2868 layer 7; `docs/design/world-age.md`, "Binding partitions")
+--
+-- As 1.14 keeps a binding (`src/julia.h`): a chain of partitions, newest first, each a `Range` of the
+-- store's versions and a kind with its restriction (a constant's value, a global's declared type), and
+-- one value cell, which has no range: a global's value is the same in every world. A `BindingKind` is
+-- what a read gives, the newest partition's kind with the cell (`kind_of`); `split` takes one apart and
+-- `join` puts it back (`join-split`). A binding a process starts with has one partition, covering every
+-- version (`global_of`). A write (#2876, below `any_handle`: `rebind_at`) keeps the newest partition when
+-- the kind and its restriction stay (`same_part`), and otherwise closes it and opens a new one, newest
+-- first; a new binding opens at the version after the change's. Every read still takes the newest
+-- partition (`kind_of`), so a read gives what the binding was last made; reads at an older version are
+-- #2877.
+
+-- A partition's kind (1.14's `PARTITION_KIND_*`) and its restriction: a name declared `global` with no
+-- value; a constant, its value; an explicit import, as `imported`; a global, its type's handle, whose
+-- value is the cell's.
+pub data PartKind : Type 0 where
+  declared_p : PartKind
+  constant_p : Value → PartKind
+  imported_p : ℕ → List ℕ → Bool → PartKind
+  typed_p : ℕ → PartKind
+
+-- A partition: the versions it covers, and its kind there.
+pub record Partition : Type 0 where
+  pub live : Range
+  pub kind : PartKind
+
+-- A binding: its name, its newest partition and the older ones (newest first), and its value cell.
 pub record Global : Type 0 where
   pub name : List ℕ
-  pub kind : BindingKind
+  pub part : Partition
+  pub older : List Partition
+  pub cell : Option Value
+
+-- Every version.
+abbrev pub whole : Range
+whole = since 0
+
+-- A binding kind as a partition's kind and the cell's value.
+abbrev pub split : BindingKind → PartKind × Option Value
+split declared = (declared_p, none)
+split (constant v) = (constant_p v, none)
+split (imported j m x) = (imported_p j m x, none)
+split (typed h ov) = (typed_p h, ov)
+
+-- `Any`'s handle in every store: types' `seeded` puts it after the builtins' nominal nodes.
+abbrev pub any_handle : ℕ
+any_handle = builtins-COUNT
+
+-- A global with no declared type (#3728): of type `Any`, as 1.14's `jl_declare_global` makes it, holding
+-- `ov`.
+abbrev pub untyped : Option Value → BindingKind
+untyped ov = typed any_handle ov
+
+-- A partition's kind read with the cell. A name declared with no value reads the cell's value once one is
+-- assigned (#3812): the value has no world, so a read in a world before the assignment, whose partition is
+-- still the declared one, finds it, as rc2's read of a `PARTITION_KIND_DECLARED` partition does (`module A;
+-- global z; end; begin; A.z = 8; println(A.z); end` prints 8).
+abbrev pub join : PartKind → Option Value → BindingKind
+join declared_p (some v) = untyped (some v)
+join declared_p none = declared
+join (constant_p v) c = constant v
+join (imported_p j m x) c = imported j m x
+join (typed_p h) c = typed h c
+
+-- The binding named `n` that is `k` at every version: one partition.
+abbrev pub global_of : List ℕ → BindingKind → Global
+global_of n k = record { name = n; part = record { live = whole; kind = (split k).0 }; older = []; cell = (split k).1 }
+
+-- What a read gives: the newest partition's kind, with the cell.
+abbrev pub kind_of : Global → BindingKind
+kind_of g = join (Partition.kind (Global.part g)) (Global.cell g)
+
+-- The chain, newest first.
+abbrev pub chain : Global → List Partition
+chain g = Global.part g ∷ Global.older g
+
+-- The kind of the first partition of a chain that covers version `v`, with cell `c` (a plain search,
+-- ADR 0011); `none` where none does.
+abbrev pub kind_in : ℕ → Option Value → List Partition → Option BindingKind
+kind_in v c [] = none
+kind_in v c (q ∷ qs) = cond (covers (Partition.live q) v) (some (join (Partition.kind q) c)) (kind_in v c qs)
+
+-- What a read at version `v` gives: the kind of the partition of its chain that covers `v`, with the cell.
+abbrev pub kind_at : ℕ → Global → Option BindingKind
+kind_at v g = kind_in v (Global.cell g) (chain g)
+
+-- What a read at version `v` finds (#2877): the partition that covers `v`, as its kind with the cell
+-- (`covered`); no partition covering `v`, since the binding was made after it, with its oldest partition's
+-- kind and whether it holds a value now (`before`, where 1.14 has a guard or, for a constant, a backdated
+-- partition, and `isdefinedglobal`); or no binding of the name (`no_binding`).
+pub data Seen : Type 0 where
+  covered : BindingKind → Seen
+  before : PartKind → Bool → Seen
+  no_binding : Seen
+
+-- The kind of a binding's oldest partition: the last of its chain.
+abbrev pub oldest : Global → PartKind
+oldest g = elim (get_elem? (Global.older g) (length (Global.older g) - 1)) [ | some q ↦ Partition.kind q | none ↦ Partition.kind (Global.part g) ]
+
+-- A binding found or not, as a read of the newest partition finds it.
+abbrev pub seen_of : Option BindingKind → Seen
+seen_of (some k) = covered k
+seen_of none = no_binding
+
+-- The binding a read found, `none` where no partition covers its version or there is none.
+abbrev pub seen_kind : Seen → Option BindingKind
+seen_kind (covered k) = some k
+seen_kind (before q d) = none
+seen_kind no_binding = none
+
+-- Whether a read found only a partition made after its version, where 1.14 backdates one: a constant
+-- (`PARTITION_KIND_BACKDATED_CONST`, read with a warning), or an import. Verne refuses that read (#2877).
+abbrev pub backdated : Seen → Bool
+backdated (covered k) = false
+backdated (before declared_p d) = false
+backdated (before (constant_p v) d) = true
+backdated (before (imported_p j m x) d) = true
+backdated (before (typed_p h) d) = false
+backdated no_binding = false
 
 -- A process: Main's globals, in the order they were first bound, and the events so far.
 -- What the program has defined (#654): the type store (`seeded` first, #655), the declarations (the
--- builtins, then each function's own), the method table, and the world counter, which each
--- definition advances.
+-- builtins, then each function's own) and the method table. The world counter they are defined in is the
+-- store's version (`Store.version`, #2873), which each definition advances.
 pub record Defs : Type 0 where
   pub store : List Node
   pub decls : List Decl
   pub table : List Entry
-  pub world : ℕ
   -- The open store (#1236), each `TypeVar`'s name and bounds by its identity, the declared type names
   -- and their wrappers' handles in the open store.
   pub g : List gstore-GNode
   pub tvars : List (List ℕ × ℕ × ℕ)
   pub names : List structs-TypeName
   pub wrappers : List ℕ
-  -- Where Base's own definitions end (#2065): the world at which Base's source (the prelude) finished,
-  -- so a method entry of an earlier world is Base's. 0 while that source runs, when Base is open to it.
-  pub base_world : ℕ
-  -- How many declarations are Core's and Base's (#2732): the builtins', then those Base's source made, as
-  -- many as there were when Base was last sealed. `bases_decl` reads it.
-  pub base_decls : ℕ
+  -- The mutable structs' `const` fields (#3211): each declaration lowering has marked
+  -- (`Define.const_fields`), with a mark for each of its fields, 1 for a `const` one.
+  pub consts : List (ℕ × List ℕ)
+
+-- The version of the store a process starts with (#2873): world 1, as Julia's first.
+abbrev pub START_VERSION : ℕ
+START_VERSION = 1
 
 -- `Union{}`'s handle in the store a process starts from (#2044): after `Core.IntrinsicFunction`'s.
 abbrev pub BOTTOM_TYPE : ℕ
@@ -99,21 +219,100 @@ BOTTOM_TYPE = builtins-COUNT + 3
 abbrev pub NAMED_HEAD : ℕ
 NAMED_HEAD = 7
 
+-- Type name `w` applied to one handle, or two.
+abbrev pub app1 : ℕ → ℕ → gstore-GNode
+app1 w x = App w (GTy x ∷ [])
+
+abbrev pub app2 : ℕ → ℕ → ℕ → gstore-GNode
+app2 w x y = App w (GTy x ∷ GTy y ∷ [])
+
+-- `W{T, n} where T`'s body over `start_g`'s `BVar 0`, for an array type name `w` (`AbstractVector`'s
+-- is `AbstractArray{T, 1}`).
+abbrev pub array_of : ℕ → ℕ → gstore-GNode
+array_of w n = App w (GTy 4 ∷ GInt n ∷ [])
+
+-- Type name `w` over `start_g`'s `BVar 2`, `BVar 1` and `BVar 0` (handle 43, then 3 and 4: `isatomic`, `T`,
+-- `addrspace`), its body at handle `at`, under their binders, the last innermost.
+abbrev pub wrapper3 : ℕ → ℕ → List gstore-GNode
+wrapper3 w at = App w (GTy 43 ∷ GTy 3 ∷ GTy 4 ∷ []) ∷ All (bytes "addrspace") 0 1 at ∷ All (bytes "T") 0 1 (at + 1)
+  ∷ All (bytes "isatomic") 0 1 (at + 2) ∷ []
+
+-- `W{:sym, T, Core.CPU} where T`'s body over `start_g`'s `BVar 0`, for memory type name `w` (`Memory`'s is
+-- `GenericMemory{:not_atomic, T, Core.CPU}`): `Core.CPU` is `Core.AddrSpace{Core}`'s value with byte 0.
+abbrev pub memory_of : ℕ → List ℕ → gstore-GNode
+memory_of w sym = App w (GSym sym ∷ GTy 4 ∷ GBits builtins-ADDRSPACE_CORE (0 ∷ []) ∷ [])
+
+-- The memory aliases' wrappers, from handle 52, then the memory types' supertype templates (60, 61), then
+-- Base's `Val`'s wrapper (63, #2607) and Core's `Ptr`'s (65, #3380), the last of the builtin wrappers.
+abbrev pub memory_aliases_g : List gstore-GNode
+memory_aliases_g = memory_of builtins-TYPENAME_GENERICMEMORY (bytes "not_atomic") ∷ All (bytes "T") 0 1 52
+  ∷ memory_of builtins-TYPENAME_GENERICMEMORY (bytes "atomic") ∷ All (bytes "T") 0 1 54
+  ∷ memory_of builtins-TYPENAME_GENERICMEMORYREF (bytes "not_atomic") ∷ All (bytes "T") 0 1 56
+  ∷ memory_of builtins-TYPENAME_GENERICMEMORYREF (bytes "atomic") ∷ All (bytes "T") 0 1 58
+  ∷ App builtins-TYPENAME_DENSEARRAY (GTy 3 ∷ GInt 1 ∷ []) ∷ App builtins-TYPENAME_REF (GTy 3 ∷ [])
+  ∷ App builtins-TYPENAME_VAL (GTy 4 ∷ []) ∷ All (bytes "x") 0 1 62
+  ∷ App builtins-TYPENAME_PTR (GTy 4 ∷ []) ∷ All (bytes "T") 0 1 64 ∷ []
+
+-- Core's memory types' wrappers (#2058, layer 3d-3), from handle 43, `BVar 2`: `GenericMemory` (47) and
+-- `GenericMemoryRef` (51) over `BVar 2`, `BVar 1` and `BVar 0` (`isatomic`, `T`, `addrspace`), then the
+-- aliases `Memory` (53), `AtomicMemory` (55), `MemoryRef` (57) and `AtomicMemoryRef` (59) over `BVar 0`.
+-- Nodes 60, `DenseArray{T, 1}`, and 61, `Ref{T}`, over `T` as `BVar 1`, are their supertype templates.
+abbrev pub memory_g : List gstore-GNode
+memory_g = BVar 2 ∷ (wrapper3 builtins-TYPENAME_GENERICMEMORY 44 ++ (wrapper3 builtins-TYPENAME_GENERICMEMORYREF 48 ++ memory_aliases_g))
+
+-- Core's array types' wrappers (#2058), from handle 27: `DenseArray` (29) and `Array` (32) over `start_g`'s
+-- `BVar 1` and `BVar 0`, then the aliases `DenseVector` (34), `DenseMatrix` (36), `Vector` (38) and
+-- `Matrix` (40) over `BVar 0`. Node 27, `DenseArray{T, N}`, doubles as `Array`'s supertype template.
+-- Then Core's `Ref` (42), `MemoryRef`'s supertype, the memory types (`memory_g`), Base's `Val` (63,
+-- #2607), whose parameter is `x`, and Core's `Ptr` (65, #3380), at the end of `memory_aliases_g`. Node 41,
+-- `Ref{T}`'s body, doubles as `Ptr`'s supertype template.
+abbrev pub arrays_g : List gstore-GNode
+arrays_g = App builtins-TYPENAME_DENSEARRAY (GTy 3 ∷ GTy 4 ∷ []) ∷ All (bytes "N") 0 1 27 ∷ All (bytes "T") 0 1 28
+  ∷ App builtins-TYPENAME_ARRAY (GTy 3 ∷ GTy 4 ∷ []) ∷ All (bytes "N") 0 1 30 ∷ All (bytes "T") 0 1 31
+  ∷ array_of builtins-TYPENAME_DENSEARRAY 1 ∷ All (bytes "T") 0 1 33 ∷ array_of builtins-TYPENAME_DENSEARRAY 2 ∷ All (bytes "T") 0 1 35
+  ∷ array_of builtins-TYPENAME_ARRAY 1 ∷ All (bytes "T") 0 1 37 ∷ array_of builtins-TYPENAME_ARRAY 2 ∷ All (bytes "T") 0 1 39
+  ∷ App builtins-TYPENAME_REF (GTy 4 ∷ []) ∷ All (bytes "T") 0 1 41 ∷ memory_g
+
+-- The wrappers of the other builtin type names a program can name (#2355), after `NamedTuple`'s, each
+-- built the same way over `start_g`'s `BVar 1` and `BVar 0` (`T` and `N` of `AbstractArray{T, N}`): the
+-- bodies are `App` nodes, each under its binders, the last parameter's innermost. Handle 10 is
+-- `AbstractArray`, 12 `AbstractVector` (`AbstractArray{T, 1} where T`), 14 `AbstractMatrix`, 16
+-- `AbstractRange`, 19 `OrdinalRange`, 21 `AbstractUnitRange` and 24 `UnitRange` (`T<:Real`, its bound at
+-- 22). Nodes 11, 25, 26 and 20 double as the supertype templates of `AbstractRange`, `OrdinalRange`,
+-- `AbstractUnitRange` and `UnitRange` (`HEAD_SUPERS`), as rc1's `range.jl` declares them. Then Core's
+-- array types (`arrays_g`, #2058); node 8 doubles as `DenseArray`'s supertype template.
+abbrev pub heads_g : List gstore-GNode
+heads_g = App builtins-TYPENAME_ABSTRACTARRAY (GTy 3 ∷ GTy 4 ∷ []) ∷ All (bytes "N") 0 1 8 ∷ All (bytes "T") 0 1 9
+  ∷ array_of builtins-TYPENAME_ABSTRACTARRAY 1 ∷ All (bytes "T") 0 1 11
+  ∷ array_of builtins-TYPENAME_ABSTRACTARRAY 2 ∷ All (bytes "T") 0 1 13
+  ∷ App builtins-TYPENAME_ABSTRACTRANGE (GTy 4 ∷ []) ∷ All (bytes "T") 0 1 15
+  ∷ App builtins-TYPENAME_ORDINALRANGE (GTy 3 ∷ GTy 4 ∷ []) ∷ All (bytes "S") 0 1 17 ∷ All (bytes "T") 0 1 18
+  ∷ App builtins-TYPENAME_ABSTRACTUNITRANGE (GTy 4 ∷ []) ∷ All (bytes "T") 0 1 20
+  ∷ Closed builtins-REAL ∷ App builtins-TYPENAME_UNITRANGE (GTy 4 ∷ []) ∷ All (bytes "T") 0 22 23
+  ∷ App builtins-TYPENAME_ABSTRACTRANGE (GTy 3 ∷ []) ∷ App builtins-TYPENAME_ORDINALRANGE (GTy 4 ∷ GTy 4 ∷ [])
+  ∷ arrays_g
+
 -- The open store a process starts with (#2044): `Union{}`, `Any` and `Tuple` as closed nodes (a builtin
 -- wrapper's bounds), then `NamedTuple`'s wrapper, built as `types`' `declare_name` builds a declared one:
--- the body `NamedTuple{names, T}` over two bound variables, under `T`'s binder, under `names`' binder.
--- The open store only grows, so these handles hold for the whole process.
+-- the body `NamedTuple{names, T}` over two bound variables, under `T`'s binder, under `names`' binder;
+-- then the other builtin wrappers (`heads_g`, #2355). The open store only grows, so these handles hold for
+-- the whole process.
 abbrev pub start_g : List gstore-GNode
 start_g = Closed BOTTOM_TYPE ∷ Closed builtins-COUNT ∷ Closed (builtins-COUNT + 1) ∷ BVar 1 ∷ BVar 0
-  ∷ App builtins-TYPENAME_NAMEDTUPLE (GTy 3 ∷ GTy 4 ∷ []) ∷ All (bytes "T") 0 2 5 ∷ All (bytes "names") 0 1 6 ∷ []
+  ∷ App builtins-TYPENAME_NAMEDTUPLE (GTy 3 ∷ GTy 4 ∷ []) ∷ All (bytes "T") 0 2 5 ∷ All (bytes "names") 0 1 6 ∷ heads_g
+
+-- Each builtin type name's supertype template in `heads_g`, by type name, for `Templates.instantiate`
+-- (`builtin_supers`' answer, by handle into `start_g`): none for `AbstractArray`, `SubString`,
+-- `NamedTuple`, `Ref`, `AddrSpace` and `Val` (#2607), whose supertypes are declared types.
+abbrev pub HEAD_SUPERS : List (Option ℕ)
+HEAD_SUPERS = none ∷ some 11 ∷ some 25 ∷ some 26 ∷ some 20 ∷ none ∷ none ∷ some 8 ∷ some 27 ∷ none ∷ some 60 ∷ some 61 ∷ none ∷ none ∷ some 41 ∷ []
 
 -- The store starts with types' `seeded` nodes, then `Core.IntrinsicFunction`'s (#1650), so that its type
 -- value has a handle with no interning (`b.INTRINSIC_TYPE`), as a builtin type's does, then `Union{}`'s
 -- (`BOTTOM_TYPE`, #2044), which the open store's first node names. The open store starts as `start_g`.
 abbrev pub start_defs : Defs
-start_defs = record { store = seeded ++ (Nominal b.INTRINSIC_DECL ∷ Bottom ∷ []); decls = builtins ++ b.fn_decls; table = []; world = 1;
-    g = start_g; tvars = []; names = []; wrappers = []; base_world = 1;
-    base_decls = length (builtins ++ b.fn_decls) }
+start_defs = record { store = seeded ++ (Nominal b.INTRINSIC_DECL ∷ Bottom ∷ []); decls = builtins ++ b.fn_decls; table = [];
+    g = start_g; tvars = []; names = []; wrappers = []; consts = [] }
 
 -- A mutable struct's instance on the heap (#740): its type's declaration, its type's name as Julia
 -- prints it, and its fields' values in order.
@@ -163,39 +362,75 @@ pub record UserModule : Type 0 where
   -- Its names as `export` and `public` declared them (#2354).
   pub space : Space
 
-pub record Process : Type 0 where
+-- ---- Seals (#3426)
+
+-- A sealed image of the store: Base's, the first. Julia's later ones (the system image, the standard
+-- libraries' and each package's) will be more, each a name here.
+pub data Image : Type 0 where
+  base_image : Image
+
+-- A seal (#3426): a point on the store's clock where an image closed. The definitions made by then are the
+-- image's: its method entries are live from no later than `version`, and its declarations are the first
+-- `decls`.
+pub record Seal : Type 0 where
+  pub name : Image
+  pub version : ℕ
+  pub decls : ℕ
+
+-- The binding store (#2868; ADR 0010 case 0001's layer 2): what a run has defined, apart from where
+-- evaluation is and what it has done. Modules, globals, the method table and buffer contents are the case's
+-- layer 2; the methods' code and each module's naming state go in with them, unversioned, because they are
+-- definitions too (the maintainer's answer on #2868). `Store.antt` reads and replaces its fields through a
+-- process; it is declared here, beside `Process`, because its fields' types are this file's.
+pub record Store : Type 0 where
+  -- Main's bindings, in the order they were first bound.
   pub globals : List Global
-  pub trace : List Event
+  -- Base's own bindings (#2065): the names Base's source binds (its helpers, and the functions Verne's
+  -- static table doesn't hold), in a table of their own as a user module's are. Empty until the prelude
+  -- runs; a program never writes it, since a program never runs in Base, but for a function Base exports that a
+  -- program's method makes Base's (#3247, `EvalIr.make_base_fn`).
+  pub base_globals : List Global
+  -- The modules the program made (#2353), by their index less 3.
+  pub modules : List UserModule
+  -- The type store, the declarations and the method table (#654).
   pub defs : Defs
+  -- The store's version (#2873; world age, Julia's `jl_world_counter`): one more for each definition, by
+  -- `Store.append` alone. A method table entry is live from the version its definition made.
+  pub version : ℕ
+  -- The images sealed so far (#3426), in the order they were sealed, each at a version no later than
+  -- `version`: Base's first, but while Base's own source runs, when there are none.
+  pub seals : List Seal
   -- The program's method bodies (#656), which a `define_method` names by index: lowering adds each
   -- statement's before it runs; none before the program defines anything.
-  pub bodies : Option (List CodeInfo)
-  -- The heap (#740): mutable instances, by their place in it; none until one is made.
+  pub bodies : Option (List Code)
+  -- The heap (#740): mutable instances, by their place in it; none until one is made. Buffer contents are
+  -- the store's, though allocating is a far-side request (ADR 0010 case 0004).
   pub heap : List Cell
   -- Main's naming state (#1578): what lowering names the program's closures from, kept across its
   -- statements as module state.
   pub naming : Gen
-  -- The modules the program made (#2353), by their index less 3.
-  pub modules : List UserModule
+  -- Main's names as `export` and `public` declared them (#2354); a user module's are its own.
+  pub space : Space
+
+-- A process (#2872): its store, the trace of what it has done, and where evaluation is.
+pub record Process : Type 0 where
+  -- What the run has defined.
+  pub store : Store
+  -- The events so far (ADR 0010 case 0005: the run's outputs).
+  pub trace : List Event
   -- The module the top-level statements run in (#2353; the module `Core.eval(m, ex)` evaluates a thunk
   -- in): 0 for Main, 1 for Base while its own source runs (#2065), or a user module's index inside its
   -- `module … end`. The statements that bind a name (a function, a type, a constant) bind it there.
   pub current : ℕ
-  -- Base's own bindings (#2065): the names Base's source binds (its helpers, and the functions Verne's
-  -- static table doesn't hold), in a table of their own as a user module's are. Empty until the prelude
-  -- runs; a program never writes it, since a program never runs in Base.
-  pub base_globals : List Global
-  -- Main's names as `export` and `public` declared them (#2354); a user module's are its own.
-  pub space : Space
 
 -- The definitions and the heap after a process operation (#740).
 abbrev pub set_dh : Defs × List Cell → Process → Process
-set_dh dh p = record { globals = Process.globals p; trace = Process.trace p; defs = dh.0; bodies = Process.bodies p; heap = dh.1; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+set_dh dh p = record { store = record (Process.store p) { defs = dh.0; heap = dh.1 }; trace = Process.trace p; current = Process.current p }
 
 -- The definitions and heap, as a part of the process (#864): what a process operation acts on.
 abbrev pub process_dh : Lens Process (Defs × List Cell)
 process_dh = record {
-  get = λ p. (Process.defs p, Process.heap p);
+  get = λ p. (Store.defs (Process.store p), Store.heap (Process.store p));
   set = λ dh p. set_dh dh p;
   get-set = λ dh p. refl;
   set-get = λ p. refl;
@@ -204,48 +439,154 @@ process_dh = record {
 
 -- A new cell at the heap's end (#740).
 abbrev pub alloc : Cell → Process → Process
-alloc c p = record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = Process.bodies p;
-  heap = Process.heap p ++ (c ∷ []); naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+alloc c p = record { store = record (Process.store p) { heap = Store.heap (Process.store p) ++ (c ∷ []) }; trace = Process.trace p; current = Process.current p }
 
 -- Main's first globals (#2352): `Core`, `Base` and `Main`, constants, as 1.14 binds them in C
 -- (`toplevel.c:66-73`; `Base` by stage 2's `using .Base`, which makes it `CONST_IMPORT`, constant all the
 -- same). So `Core = 1` is the constant's error, `invalid assignment to constant Main.Core.` (#1608).
 abbrev pub module_globals : List Global
-module_globals = record { name = bytes "Core"; kind = constant core_module } ∷ record { name = bytes "Base"; kind = constant base_module }
-  ∷ record { name = bytes "Main"; kind = constant main_module } ∷ []
+module_globals = global_of (bytes "Core") (constant core_module) ∷ global_of (bytes "Base") (constant base_module)
+  ∷ global_of (bytes "Main") (constant main_module) ∷ []
 
--- Whether Base is closed to definitions (#2065): any time but while its own source runs.
-abbrev pub sealed : Defs → Bool
-sealed d = ltb 0 (Defs.base_world d)
+-- Base's seal (#3426): the first of the seals, if it is Base's.
+abbrev pub base_seal : List Seal → Option Seal
+base_seal [] = none
+base_seal (s ∷ ss) = elim (Seal.name s) [ | base_image ↦ some s ]
 
--- Base opened to its own source (#2065): its definitions go in as Base's.
-abbrev pub open_base : Defs → Defs
-open_base d = record d { base_world = 0 }
+-- Base's seal's version and declarations, if it has one.
+abbrev pub base_mark : List Seal → Option (ℕ × ℕ)
+base_mark ss = elim (base_seal ss) [ | some s ↦ some (Seal.version s, Seal.decls s) | none ↦ none ]
 
--- Base closed again at the current world (#2065): what was defined so far is Base's, its methods by their
--- world and its declarations by their count (#2732).
-abbrev pub seal_base : Defs → Defs
-seal_base d = record d { base_world = Defs.world d; base_decls = length (Defs.decls d) }
+-- Whether Base is closed to definitions (#2065): any time but while its own source runs, when it has no seal.
+abbrev pub sealed : List Seal → Bool
+sealed ss = elim (base_mark ss) [ | some m ↦ true | none ↦ false ]
+
+-- The seals a process starts with: Base's, at the version it starts with, its declarations the builtins'.
+abbrev pub start_seals : List Seal
+start_seals = record { name = base_image; version = START_VERSION; decls = length (Defs.decls start_defs) } ∷ []
+
+-- Base opened to its own source (#2065): its definitions go in as Base's. Base is the first image, so no
+-- other is sealed before it closes again.
+abbrev pub open_base : Process → Process
+open_base p = record { store = record (Process.store p) { seals = [] }; trace = Process.trace p; current = Process.current p }
+
+-- A seal pushed (#3426): image `i` closed at the store's version, its declarations by their count (#2732).
+abbrev pub push_seal : Image → Process → Process
+push_seal i p = record { store = record (Process.store p) { seals = Store.seals (Process.store p) ++
+    (record { name = i; version = Store.version (Process.store p); decls = length (Defs.decls (Store.defs (Process.store p))) } ∷ []) };
+  trace = Process.trace p; current = Process.current p }
+
+-- Base closed again at the store's version (#2065, #2873, #3426): what was defined so far is Base's, its
+-- methods by their version and its declarations by their count.
+abbrev pub seal_base : Process → Process
+seal_base p = push_seal base_image p
+
+-- The seals' order (#3426): each image sealed no later than the next, the last no later than `v`, the store's
+-- version. A process starts with it, and `append`, `push_seal` and `open_base` keep it (`lemmas/Store.antt`).
+abbrev pub next_seal : ℕ → List Seal → ℕ
+next_seal v [] = v
+next_seal v (s ∷ ss) = Seal.version s
+
+abbrev pub seals_ok : ℕ → List Seal → Bool
+seals_ok v [] = true
+seals_ok v (s ∷ ss) = leb (Seal.version s) (next_seal v ss) && seals_ok v ss
+
+-- A declaration added after the others (#2898): the dispatch cache, which the model doesn't hold, emptied.
+abbrev pub add_decl : Defs → Decl → Defs
+add_decl d dc = record d { decls = Defs.decls d ++ (dc ∷ []) }
 
 -- Whether declaration `k` is Core's or Base's (#2732): one Base's source made, or a builtin's; while Base's
 -- source runs, every declaration is. A program's own type of the same name as one of Base's is not.
-abbrev pub bases_decl : Defs → ℕ → Bool
-bases_decl d k = not (sealed d) || ltb k (Defs.base_decls d)
+abbrev pub bases_decl : List Seal → ℕ → Bool
+bases_decl ss k = elim (base_mark ss) [ | some m ↦ ltb k m.1 | none ↦ true ]
+
+-- ---- A program's own methods of a function (#2992)
+
+-- A signature's first element, the callee's type: `Tuple{c, …}`'s or `Tuple{c, …, Vararg{t}}`'s `c`, in the
+-- Stage A store (`head_a`) or the open store (`head_g`).
+abbrev pub head_a : Option Node → Option ℕ
+head_a (some (Tuple (x ∷ xs))) = some x
+head_a (some (Vararg (x ∷ xs) r)) = some x
+head_a other = none
+
+abbrev pub head_g : Option gstore-GNode → Option ℕ
+head_g (some (GTuple (x ∷ xs))) = some x
+head_g (some (GVararg (x ∷ xs) r)) = some x
+head_g other = none
+
+-- An open store node's Stage A handle, where it is a closed type.
+abbrev pub closed_g : Option gstore-GNode → Option ℕ
+closed_g (some (Closed a)) = some a
+closed_g other = none
+
+abbrev pub closed_at : List gstore-GNode → Option ℕ → Option ℕ
+closed_at g (some x) = closed_g (get_elem? g x)
+closed_at g none = none
+
+-- Whether a node is `typeof(f)` for the function of declaration `dl`, as `define` makes a method's callee.
+abbrev pub nominal_is : ℕ → Option Node → Bool
+nominal_is dl (some (Nominal d)) = eqb d dl
+nominal_is dl other = false
+
+abbrev pub fn_at : List Node → ℕ → Option ℕ → Bool
+fn_at st dl (some x) = nominal_is dl (get_elem? st x)
+fn_at st dl none = false
+
+-- Whether a signature is a method of the function of declaration `dl`: a closed one's callee, or, for a
+-- `where` signature, its body's under the binders, where that callee is closed.
+abbrev pub sig_fn : List Node → List gstore-GNode → ℕ → TyRef → Bool
+sig_fn st g dl (ty_a h) = fn_at st dl (head_a (get_elem? st h))
+sig_fn st g dl (ty_g h k f) = fn_at st dl (closed_at g (head_g (get_elem? g (sm.peel (length g) g h).1)))
+
+-- Whether an entry past world `bw` is a method of `dl`'s function.
+abbrev pub own_entry : ℕ → List Node → List gstore-GNode → ℕ → Entry → Bool
+own_entry bw st g dl e = ltb bw (Range.first (Entry.live e)) && sig_fn st g dl (Entry.sig e)
+
+-- Whether any of the entries is.
+abbrev pub own_in : ℕ → List Node → List gstore-GNode → ℕ → List Entry → Bool
+own_in bw st g dl [] = false
+own_in bw st g dl (e ∷ es) = own_entry bw st g dl e || own_in bw st g dl es
+
+-- Whether the program has defined a method of the function of declaration `dl` (#2992): an entry past
+-- Base's source (`base_entry`'s converse), in any world. None while Base's source runs.
+abbrev pub own_method : List Seal → Defs → ℕ → Bool
+own_method ss d dl = elim (base_mark ss) [ | some m ↦ own_in m.0 (Defs.store d) (Defs.g d) dl (Defs.table d) | none ↦ false ]
 
 abbrev pub start : Process
-start = record { globals = module_globals; trace = []; defs = start_defs; bodies = none; heap = []; naming = gen0; modules = []; current = 0; base_globals = []; space = space0 }
+start = record { store = record { globals = module_globals; base_globals = []; modules = []; defs = start_defs; version = START_VERSION; seals = start_seals; bodies = none; heap = []; naming = gen0; space = space0 }; trace = []; current = 0 }
 
 abbrev pub find : List ℕ → List Global → Option BindingKind
 find n [] = none
-find n (g ∷ rest) = cond (same (Global.name g) n) (some (Global.kind g)) (find n rest)
+find n (g ∷ rest) = cond (same (Global.name g) n) (some (kind_of g)) (find n rest)
+
+-- A global's binding read at version `v` (#2877): the first binding named `n`, read through the partition
+-- that covers `v` (`kind_at`); `none` where there is no such binding or no partition covers `v`.
+abbrev pub find_at : ℕ → List ℕ → List Global → Option BindingKind
+find_at v n [] = none
+find_at v n (g ∷ rest) = cond (same (Global.name g) n) (kind_at v g) (find_at v n rest)
 
 -- The value a binding holds, if it holds one.
 abbrev pub held : BindingKind → Option Value
-held (assigned v) = some v
 held (constant v) = some v
 held declared = none
 held (imported j m x) = none
 held (typed h ov) = ov
+
+-- Whether `g` holds a value now, in its newest partition (rc2's `isdefinedglobal`).
+abbrev pub defined_now : Global → Bool
+defined_now g = elim (held (kind_of g)) [ | some v ↦ true | none ↦ false ]
+
+-- What a read of `g` at version `v` finds (`kind_at`; where no partition covers `v`, its oldest partition's
+-- kind and whether it holds a value now).
+abbrev pub seen_at : ℕ → Global → Seen
+seen_at v g = elim (kind_at v g) [ | some k ↦ covered k | none ↦ before (oldest g) (defined_now g) ]
+
+-- A global's binding read at version `v`, as `find_at`, telling apart no partition covering `v` (`before`)
+-- from no binding (`no_binding`) (#2877).
+abbrev pub look_at : ℕ → List ℕ → List Global → Seen
+look_at v n [] = no_binding
+look_at v n (g ∷ rest) = cond (same (Global.name g) n) (seen_at v g) (look_at v n rest)
+
 
 -- Whether a binding is an explicit import (#2354): its value is another module's binding's.
 abbrev pub is_imported : BindingKind → Bool
@@ -255,27 +596,20 @@ is_imported other = false
 -- Why a global can't be assigned (#656): a constant's is Julia's error; an import isn't supported yet.
 abbrev pub assign_error : List ℕ → Option BindingKind → Exception
 assign_error n (some (constant v)) = error_exception (bytes "invalid assignment to constant Main." ++ n ++ bytes ". This redefinition may be permitted using the `const` keyword.")
-assign_error n (some (assigned v)) = refused 3500
 assign_error n (some declared) = refused 3501
 assign_error n (some (imported j m x)) = refused 3502
 assign_error n (some (typed h ov)) = refused 3503
 assign_error n none = refused 3504
 
--- `Any`'s handle in every store: types' `seeded` puts it after the builtins' nominal nodes.
-abbrev pub any_handle : ℕ
-any_handle = builtins-COUNT
-
--- Whether a global may be assigned: one that isn't bound, or is assigned or only declared. A
+-- Whether a global may be assigned: one that isn't bound, or is only declared, or is of type `Any`. A
 -- constant's and an import's assignment are M6's and M11's errors; until then they aren't supported.
 abbrev pub assignable : Option BindingKind → Bool
 assignable none = true
-assignable (some (assigned v)) = true
 assignable (some declared) = true
 assignable (some (constant v)) = false
 assignable (some (imported j m x)) = false
--- A typed global is assigned by `Reflect.store_typed`, which converts the value (#2351); but one of
--- type `Any` takes any value as it is, as an untyped one does (1.14's `convert(Any, v)` is `v`), and
--- becomes one (#2525: a strong declaration makes such a global, `declared_kind`).
+-- A global of type `Any` takes any value as it is (1.14's `convert(Any, v)` is `v`); one of another type is
+-- assigned by `Reflect.store_typed`, which converts the value (#2351).
 assignable (some (typed h ov)) = eqb h any_handle
 
 -- Whether a global may be declared constant (#1867, 1.14's `jl_declare_constant_val3`): one that isn't
@@ -283,16 +617,14 @@ assignable (some (typed h ov)) = eqb h any_handle
 -- program can tell from this until a call can define a global, #2355).
 abbrev pub constable : Option BindingKind → Bool
 constable none = true
-constable (some (assigned v)) = false
 constable (some declared) = true
 constable (some (constant v)) = true
 constable (some (imported j m x)) = false
 constable (some (typed h ov)) = false
 
--- Why a global can't be declared constant (#1867): an assigned one's is Julia's error; an import isn't
--- supported yet.
+-- Why a global can't be declared constant (#1867): one that is a global already is Julia's error; an import
+-- isn't supported yet.
 abbrev pub const_error : List ℕ → Option BindingKind → Exception
-const_error n (some (assigned v)) = error_exception (bytes "cannot declare Main." ++ n ++ bytes " constant; it was already declared global")
 const_error n (some (constant v)) = refused 3505
 const_error n (some declared) = refused 3506
 const_error n (some (imported j m x)) = refused 3507
@@ -301,38 +633,74 @@ const_error n none = refused 3508
 
 -- `const_error` in a user module whose printed name is `m` (#2353): the error names it.
 abbrev pub const_error_in : List ℕ → List ℕ → Option BindingKind → Exception
-const_error_in m n (some (assigned v)) = error_exception (bytes "cannot declare " ++ m ++ (46 ∷ n) ++ bytes " constant; it was already declared global")
 const_error_in m n (some (typed h ov)) = error_exception (bytes "cannot declare " ++ m ++ (46 ∷ n) ++ bytes " constant; it was already declared global")
 const_error_in m n other = const_error n other
 
--- `n = v` at the top: its binding becomes assigned `v`, in place, or a new one at the end.
-abbrev pub assign : List ℕ → Value → List Global → List Global
-assign n v [] = record { name = n; kind = assigned v } ∷ []
-assign n v (g ∷ rest) =
-  cond (same (Global.name g) n) (record { name = Global.name g; kind = assigned v } ∷ rest) (g ∷ assign n v rest)
+-- ---- Writes, by version (#2876; `docs/design/world-age.md`, "What advances `W`")
+--
+-- 1.14 advances the world counter exactly when a binding's newest partition changes: a new binding, a
+-- changed kind, a constant whose value isn't `===` the old one, or a changed declared type. A write to
+-- the value cell alone advances nothing. Each writer below takes `w`, the version the change closes an old
+-- partition at; the new partition opens at `w + 1`, and `moves` says whether there is one. The process's
+-- writers (`module_assign` and the rest, below) pass `stamp` and then `bump` the version by `moves`.
 
--- `n` bound as a constant to `v` (a function, #654; any value, #1867), in its place if it was bound.
-abbrev pub define_const : List ℕ → Value → List Global → List Global
-define_const n v [] = record { name = n; kind = constant v } ∷ []
-define_const n v (g ∷ rest) =
-  cond (same (Global.name g) n) (record { name = Global.name g; kind = constant v } ∷ rest) (g ∷ define_const n v rest)
+-- Whether two partition kinds are one partition: the same kind and restriction, a constant's value `===`
+-- the other (`identical`), the same import, the same type of a global.
+abbrev pub same_part : PartKind → PartKind → Bool
+same_part declared_p declared_p = true
+same_part (constant_p a) (constant_p b) = identical a b
+same_part (imported_p j m x) (imported_p k n y) = eqb j k && same m n && ((x && y) || (not x && not y))
+same_part (typed_p h) (typed_p k) = eqb h k
+same_part a b = false
 
--- `n`'s binding made `k` (#2351), in its place if it was bound.
-abbrev pub set_kind : List ℕ → BindingKind → List Global → List Global
-set_kind n k [] = record { name = n; kind = k } ∷ []
-set_kind n k (g ∷ rest) =
-  cond (same (Global.name g) n) (record { name = Global.name g; kind = k } ∷ rest) (g ∷ set_kind n k rest)
+-- Whether making `g` `k` changes its newest partition (`same_part`).
+abbrev pub kind_moves : BindingKind → Global → Bool
+kind_moves k g = not (same_part (Partition.kind (Global.part g)) (split k).0)
+
+-- Partition `q` closed at version `w`: its last.
+abbrev pub close_at : ℕ → Partition → Partition
+close_at w q = record { live = record { first = Range.first (Partition.live q); last = some w }; kind = Partition.kind q }
+
+-- `g` made `k` by a change closing at version `w` (1.14's `jl_replace_binding`): with the same partition
+-- kind (`same_part`), its newest partition takes `k`'s kind, its range kept, and the cell `k`'s value; else
+-- that partition closes at `w`, goes first among the older ones, and a new one opens at `w + 1`.
+abbrev pub rebind_at : ℕ → BindingKind → Global → Global
+rebind_at w k g = cond (kind_moves k g)
+  (record { name = Global.name g; part = record { live = since (suc w); kind = (split k).0 }; older = close_at w (Global.part g) ∷ Global.older g; cell = (split k).1 })
+  (record { name = Global.name g; part = record { live = Partition.live (Global.part g); kind = (split k).0 }; older = Global.older g; cell = (split k).1 })
+
+-- The binding named `n` made `k` by a change closing at version `w`: one partition, from `w + 1` on.
+abbrev pub global_at : ℕ → List ℕ → BindingKind → Global
+global_at w n k = record { name = n; part = record { live = since (suc w); kind = (split k).0 }; older = []; cell = (split k).1 }
+
+-- Whether making `n` `k` changes its newest partition: a new binding, or another kind (`same_part`).
+abbrev pub moves : List ℕ → BindingKind → List Global → Bool
+moves n k [] = true
+moves n k (g ∷ rest) = cond (same (Global.name g) n) (kind_moves k g) (moves n k rest)
+
+-- `n`'s binding made `k` (#2351), in its place if it was bound, or a new one at the end.
+abbrev pub set_kind : ℕ → List ℕ → BindingKind → List Global → List Global
+set_kind w n k [] = global_at w n k ∷ []
+set_kind w n k (g ∷ rest) =
+  cond (same (Global.name g) n) (rebind_at w k g ∷ rest) (g ∷ set_kind w n k rest)
+
+-- `n = v` at the top: its binding made a global of type `Any` that holds `v`.
+abbrev pub assign : ℕ → List ℕ → Value → List Global → List Global
+assign w n v gs = set_kind w n (untyped (some v)) gs
+
+-- `n` bound as a constant to `v` (a function, #654; any value, #1867).
+abbrev pub define_const : ℕ → List ℕ → Value → List Global → List Global
+define_const w n v gs = set_kind w n (constant v) gs
 
 -- What `global n::T` does to `n`'s binding (#2351; 1.14's `jl_declare_global`), given whether `T` is
 -- the type the binding has: 0, it takes the type (unbound, or only declared); 1, nothing changes (the
--- same type again, or `Any` for an untyped global with a value); 2, Julia's error, `type_error_of`.
-abbrev pub type_case : Bool → Bool → Option BindingKind → ℕ
-type_case same any none = 0
-type_case same any (some declared) = 0
-type_case same any (some (assigned v)) = cond any 1 2
-type_case same any (some (typed h ov)) = cond same 1 2
-type_case same any (some (constant v)) = 2
-type_case same any (some (imported j m x)) = 2
+-- same type again, `Any` for an untyped global); 2, Julia's error, `type_error_of`.
+abbrev pub type_case : Bool → Option BindingKind → ℕ
+type_case same none = 0
+type_case same (some declared) = 0
+type_case same (some (typed h ov)) = cond same 1 2
+type_case same (some (constant v)) = 2
+type_case same (some (imported j m x)) = 2
 
 -- Julia's error for a type `global n::T` can't set (#2351).
 abbrev pub type_error_of : List ℕ → Option BindingKind → Exception
@@ -347,52 +715,82 @@ unbound_error n (typed h ov) = undef_var_error n declared_scope
 unbound_error n declared = undef_var_error n declared_scope
 unbound_error n k = undef_var_error n main_scope
 
--- The handle of the type a binding has, if it is typed (#2351).
+-- The handle of the type a binding has, if it is a global (#2351).
 abbrev pub type_held : Option BindingKind → Option ℕ
 type_held (some (typed h ov)) = some h
 type_held other = none
 
+-- The type a store to a binding checks its value against (#3728): its declared type, unless that is `Any`,
+-- which 1.14 doesn't check (`jl_check_binding_assign_value`).
+abbrev pub checked_type : Option BindingKind → Option ℕ
+checked_type (some (typed h ov)) = cond (eqb h any_handle) none (some h)
+checked_type other = none
+
 -- What `Core.declare_global(Main, :n, strong)` makes of `n`'s binding, if it changes it (#2525; 1.14's
--- `jl_declare_global` with no type, `toplevel.c`): a weak declaration of a name Main doesn't bind, or
--- binds only by an implicit import, declares it; a strong one makes it a global of type `Any` with no
--- value (1.14's `PARTITION_KIND_GLOBAL`), from such a name or a weakly declared one; any other binding (a
--- global, typed or not, or a constant) stays as it is.
+-- `jl_declare_global` with no type, `toplevel.c`): a weak declaration of a name Main doesn't bind declares
+-- it; a strong one makes it a global of type `Any` with no value (1.14's `PARTITION_KIND_GLOBAL`), from such
+-- a name or a weakly declared one; any other binding (a global, typed or not, a constant, or an explicit
+-- import, #2354) stays as it is.
 abbrev pub declared_kind : Bool → Option BindingKind → Option BindingKind
-declared_kind s none = some (cond s (typed any_handle none) declared)
-declared_kind s (some (imported j m x)) = some (cond s (typed any_handle none) declared)
-declared_kind s (some declared) = cond s (some (typed any_handle none)) none
-declared_kind s (some (assigned v)) = none
+declared_kind s none = some (cond s (untyped none) declared)
+declared_kind s (some (imported j m x)) = none
+declared_kind s (some declared) = cond s (some (untyped none)) none
 declared_kind s (some (constant v)) = none
 declared_kind s (some (typed h ov)) = none
 
 -- Main's globals after `Core.declare_global(Main, :n, strong)` (#2525): `n`'s binding made what
 -- `declared_kind` says, in its place, or kept.
-abbrev pub declare : List ℕ → Bool → List Global → List Global
-declare n s gs = elim (declared_kind s (find n gs)) [ | some k ↦ set_kind n k gs | none ↦ gs ]
+abbrev pub declare : ℕ → List ℕ → Bool → List Global → List Global
+declare w n s gs = elim (declared_kind s (find n gs)) [ | some k ↦ set_kind w n k gs | none ↦ gs ]
+
+-- Whether `declare` changes `n`'s newest partition (`moves`).
+abbrev pub declare_moves : List ℕ → Bool → List Global → Bool
+declare_moves n s gs = elim (declared_kind s (find n gs)) [ | some k ↦ moves n k gs | none ↦ false ]
 
 abbrev pub set_defs : Defs → Process → Process
-set_defs d p = record { globals = Process.globals p; trace = Process.trace p; defs = d; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+set_defs d p = record { store = record (Process.store p) { defs = d }; trace = Process.trace p; current = Process.current p }
 
 abbrev pub set_globals : List Global → Process → Process
-set_globals gs p = record { globals = gs; trace = Process.trace p; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+set_globals gs p = record { store = record (Process.store p) { globals = gs }; trace = Process.trace p; current = Process.current p }
+
+-- ---- The version a binding's change advances (#2876)
+
+-- The store's version, as `Store.antt`'s `newest` reads it (that file imports this one).
+abbrev pub version_of : Process → ℕ
+version_of p = Store.version (Process.store p)
+
+-- Whether a version is left below 2^64, as `Store.antt`'s `append` needs.
+abbrev pub room : Process → Bool
+room p = ltb (suc (version_of p)) (2 ^ 64)
+
+-- The version a binding's change closes an old partition at: the newest, so the change is seen from the
+-- next version on, which `bump` makes the newest. With no version left (2^64 - 1 changes in, which no run
+-- reaches), the one before, so the change is seen from the newest.
+abbrev pub stamp : Process → ℕ
+stamp p = cond (room p) (version_of p) (version_of p - 1)
+
+-- The process a version on if `c` (a binding's newest partition changed) and one is left: `Store.antt`'s
+-- `append` (`bump-append`), the store's other writer of its version.
+abbrev pub bump : Bool → Process → Process
+bump c p = cond (c && room p) (record { store = record (Process.store p) { version = suc (version_of p) }; trace = Process.trace p; current = Process.current p }) p
 
 -- The trace, as a part of the process: it is only appended to (#864: the run's output is a Writer, told
 -- through this lens).
 abbrev pub process_trace : Lens Process (List Event)
 process_trace = record {
   get = λ p. Process.trace p;
-  set = λ t p. record { globals = Process.globals p; trace = t; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p };
+  set = λ t p. record { store = Process.store p; trace = t; current = Process.current p };
   get-set = λ t p. refl;
   set-get = λ p. refl;
   set-set = λ a b p. refl;
 }
 
 abbrev pub emit : Event → Process → Process
-emit e p = record { globals = Process.globals p; trace = Process.trace p ++ (e ∷ []); defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+emit e p = record { store = Process.store p; trace = Process.trace p ++ (e ∷ []); current = Process.current p }
 
 -- Events in order.
 abbrev pub emit_all : List Event → Process → Process
-emit_all es p = record { globals = Process.globals p; trace = Process.trace p ++ es; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+emit_all es p = record { store = Process.store p; trace = Process.trace p ++ es; current = Process.current p }
 
 -- They are `tell` through the trace's lens (stated, not the definitions: the tactic reads the records).
 pub emit-tell : (e : Event) (p : Process) → emit e p ≡ tell_at process_trace list-semigroup (e ∷ []) p
@@ -412,7 +810,7 @@ hear_all f h es = foldl f h es
 
 -- A process with its events taken out, to a binding: the rest as it was.
 abbrev pub quiet_p : Process → Process
-quiet_p p = record { globals = Process.globals p; trace = []; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+quiet_p p = record { store = Process.store p; trace = []; current = Process.current p }
 
 -- Hearing two lists in a row is hearing them joined.
 pub hear_all-++ : {H : Type 0} (f : H → Event → H) (h : H) (a b : List Event) → hear_all f h (a ++ b) ≡ hear_all f (hear_all f h a) b
@@ -429,28 +827,30 @@ pub hear_all-append : (h es : List Event) → hear_all (λ l e. l ++ (e ∷ []))
 hear_all-append h es = foldl-snoc h es
 
 -- The process with its bodies `bs` (#656).
-abbrev pub with_bodies : Option (List CodeInfo) → Process → Process
-with_bodies bs p = record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = bs; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+abbrev pub with_bodies : Option (List Code) → Process → Process
+with_bodies bs p = record { store = record (Process.store p) { bodies = bs }; trace = Process.trace p; current = Process.current p }
 
 -- The process with Main's naming state `g` (#1578).
 abbrev pub set_naming : Gen → Process → Process
-set_naming g p = record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = g; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+set_naming g p = record { store = record (Process.store p) { naming = g }; trace = Process.trace p; current = Process.current p }
 
 -- ---- User modules (#2353)
 
 -- The process with its user modules `ms`.
 abbrev pub set_modules : List UserModule → Process → Process
-set_modules ms p = record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = ms; current = Process.current p; base_globals = Process.base_globals p; space = Process.space p }
+set_modules ms p = record { store = record (Process.store p) { modules = ms }; trace = Process.trace p; current = Process.current p }
 
 -- User module `k`'s record, if `k` names one: its place in `ms` is `k - 3`.
 abbrev pub user_at : ℕ → List UserModule → Option UserModule
 user_at k ms = cond (ltb k 3) none (get_elem? ms (k - 3))
 
--- A parent's full name and printed name, for a new module under it: Main's, or a user module's. Base and
--- Core take no new modules here.
+-- A parent's full name and printed name, for a new module under it: Main's, Base's or Core's (their
+-- submodules, #2845, #3183's `Core.IR`), or a user module's.
 abbrev pub parent_names : ℕ → List UserModule → Option (List (List ℕ) × List ℕ)
 parent_names k ms = cond (eqb k 0) (some (bytes "Main" ∷ [], bytes "Main"))
-  (elim (user_at k ms) [ | some m ↦ some (UserModule.full m, UserModule.shown m) | none ↦ none ])
+  (cond (eqb k 1) (some (bytes "Base" ∷ [], bytes "Base"))
+  (cond (eqb k 2) (some (bytes "Core" ∷ [], bytes "Core"))
+  (elim (user_at k ms) [ | some m ↦ some (UserModule.full m, UserModule.shown m) | none ↦ none ])))
 
 -- A new module's printed name: its parent's, a dot, its own.
 abbrev pub child_shown : List ℕ → List ℕ → List ℕ
@@ -461,16 +861,22 @@ child_shown ps n = (ps ++ (46 ∷ [])) ++ n
 -- `isconst(M, :M)`); `bare` for a `baremodule`.
 abbrev pub fresh_module : List ℕ → ℕ → List (List ℕ) × List ℕ → ℕ → Bool → UserModule
 fresh_module n par ps k bare = record { name = n; parent = par; full = ps.0 ++ (n ∷ []); shown = child_shown ps.1 n;
-  globals = record { name = n; kind = constant (module_v k (child_shown ps.1 n)) } ∷ []; bare = bare; space = space0 }
+  globals = global_of n (constant (module_v k (child_shown ps.1 n))) ∷ []; bare = bare; space = space0 }
+
+-- 1.14's `Base.__toplevel__` (#2355, layer 6b): the module `require` runs a package's file in, where a
+-- `module` makes a root module (`enter_root`). As the current module it is this index, which no module
+-- has (each is made below it); its statements' globals are Main's, as for any index not a module's.
+abbrev pub toplevel : ℕ
+toplevel = 4294967295
 
 -- A module named `n` made under parent `par`, as `module n … end` makes it (`baremodule` if `bare`): its index, and the process
 -- holding it at the table's end. None, and the process as it was, for a parent that isn't Main or a user
--- module, or for an index past what a module value holds (2^32).
+-- module, or from `toplevel` on (a module value holds an index below 2^32).
 abbrev pub new_module : List ℕ → ℕ → Bool → Process → Option ℕ × Process
-new_module n par bare p = elim (parent_names par (Process.modules p)) [
-  | some ps ↦ cond (ltb (length (Process.modules p) + 3) (2 ^ 32))
-      (some (length (Process.modules p) + 3),
-        set_modules (Process.modules p ++ (fresh_module n par ps (length (Process.modules p) + 3) bare ∷ [])) p)
+new_module n par bare p = elim (parent_names par (Store.modules (Process.store p))) [
+  | some ps ↦ cond (ltb (length (Store.modules (Process.store p)) + 3) toplevel)
+      (some (length (Store.modules (Process.store p)) + 3),
+        set_modules (Store.modules (Process.store p) ++ (fresh_module n par ps (length (Store.modules (Process.store p)) + 3) bare ∷ [])) p)
       (none, p)
   | none ↦ (none, p)
 ]
@@ -480,30 +886,50 @@ abbrev pub with_user_globals : List Global → UserModule → UserModule
 with_user_globals gs m = record { name = UserModule.name m; parent = UserModule.parent m; full = UserModule.full m; shown = UserModule.shown m; globals = gs; bare = UserModule.bare m; space = UserModule.space m }
 
 -- `n = v` in the user module at place `j` (`assign`), or nothing for a place with none.
-abbrev pub user_assign : ℕ → List ℕ → Value → List UserModule → List UserModule
-user_assign j n v ms = elim (get_elem? ms j) [
-  | some m ↦ set ms j (with_user_globals (assign n v (UserModule.globals m)) m)
+abbrev pub user_assign : ℕ → ℕ → List ℕ → Value → List UserModule → List UserModule
+user_assign w j n v ms = elim (get_elem? ms j) [
+  | some m ↦ set ms j (with_user_globals (assign w n v (UserModule.globals m)) m)
   | none ↦ ms
 ]
+
+-- Whether making `n` `k` in the user module at place `j` changes its newest partition (`moves`); a place
+-- with none changes nothing.
+abbrev pub user_moves : ℕ → List ℕ → BindingKind → List UserModule → Bool
+user_moves j n k ms = elim (get_elem? ms j) [ | some m ↦ moves n k (UserModule.globals m) | none ↦ false ]
+
+-- Whether `module_assign k n v` changes the binding's newest partition: Main's for 0, a user module's for
+-- its index; never Base's or Core's.
+abbrev pub module_assign_moves : ℕ → List ℕ → Value → Process → Bool
+module_assign_moves k n v p = cond (eqb k 0) (moves n (untyped (some v)) (Store.globals (Process.store p)))
+  (cond (ltb k 3) false (user_moves (k - 3) n (untyped (some v)) (Store.modules (Process.store p))))
 
 -- Module `k`'s global `n` assigned `v`, as `M.n = v` assigns it: Main's bindings for 0, a user module's
--- for its index; Base's and Core's aren't assigned so.
+-- for its index; Base's and Core's aren't assigned so. The version advances when the binding's newest
+-- partition changes (#2876: a new binding, or a declared one given its first value).
 abbrev pub module_assign : ℕ → List ℕ → Value → Process → Process
-module_assign k n v p = cond (eqb k 0) (set_globals (assign n v (Process.globals p)) p)
-  (cond (ltb k 3) p (set_modules (user_assign (k - 3) n v (Process.modules p)) p))
+module_assign k n v p = cond (eqb k 0)
+  (bump (moves n (untyped (some v)) (Store.globals (Process.store p))) (set_globals (assign (stamp p) n v (Store.globals (Process.store p))) p))
+  (cond (ltb k 3) p (bump (user_moves (k - 3) n (untyped (some v)) (Store.modules (Process.store p)))
+    (set_modules (user_assign (stamp p) (k - 3) n v (Store.modules (Process.store p))) p)))
 
 -- `global n` (`declare`, strong if `s`) in the user module at place `j`, or nothing for a place with none.
-abbrev pub user_declare : ℕ → List ℕ → Bool → List UserModule → List UserModule
-user_declare j n s ms = elim (get_elem? ms j) [
-  | some m ↦ set ms j (with_user_globals (declare n s (UserModule.globals m)) m)
+abbrev pub user_declare : ℕ → ℕ → List ℕ → Bool → List UserModule → List UserModule
+user_declare w j n s ms = elim (get_elem? ms j) [
+  | some m ↦ set ms j (with_user_globals (declare w n s (UserModule.globals m)) m)
   | none ↦ ms
 ]
+
+-- Whether `user_declare` changes a newest partition (`declare_moves`).
+abbrev pub user_declare_moves : ℕ → List ℕ → Bool → List UserModule → Bool
+user_declare_moves j n s ms = elim (get_elem? ms j) [ | some m ↦ declare_moves n s (UserModule.globals m) | none ↦ false ]
 
 -- Module `k`'s global `n` declared (`Core.declare_global(M, :n, s)`, #2353): Main's bindings for 0, a
 -- user module's for its index; Base's and Core's aren't declared so.
 abbrev pub module_declare : ℕ → List ℕ → Bool → Process → Process
-module_declare k n s p = cond (eqb k 0) (set_globals (declare n s (Process.globals p)) p)
-  (cond (ltb k 3) p (set_modules (user_declare (k - 3) n s (Process.modules p)) p))
+module_declare k n s p = cond (eqb k 0)
+  (bump (declare_moves n s (Store.globals (Process.store p))) (set_globals (declare (stamp p) n s (Store.globals (Process.store p))) p))
+  (cond (ltb k 3) p (bump (user_declare_moves (k - 3) n s (Store.modules (Process.store p)))
+    (set_modules (user_declare (stamp p) (k - 3) n s (Store.modules (Process.store p))) p)))
 
 -- ---- `export` and `public` (#2354)
 
@@ -542,28 +968,36 @@ with_user_space sp m = record { name = UserModule.name m; parent = UserModule.pa
 
 -- Main's names `sp`.
 abbrev pub set_space : Space → Process → Process
-set_space sp p = record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = Process.base_globals p; space = sp }
+set_space sp p = record { store = record (Process.store p) { space = sp }; trace = Process.trace p; current = Process.current p }
 
 -- Module `k`'s names: a user module's for its index, Main's for any other.
 abbrev pub module_publics : ℕ → Process → List (List ℕ × Bool)
-module_publics k p = elim (user_at k (Process.modules p)) [ | some m ↦ Space.publics (UserModule.space m) | none ↦ Space.publics (Process.space p) ]
+module_publics k p = elim (user_at k (Store.modules (Process.store p))) [ | some m ↦ Space.publics (UserModule.space m) | none ↦ Space.publics (Store.space (Process.store p)) ]
 
 -- The current module's name, as `jl_module_public`'s errors write it.
 abbrev pub cur_name : Process → List ℕ
-cur_name p = elim (user_at (Process.current p) (Process.modules p)) [ | some m ↦ UserModule.name m | none ↦ bytes "Main" ]
+cur_name p = elim (user_at (Process.current p) (Store.modules (Process.store p))) [ | some m ↦ UserModule.name m | none ↦ bytes "Main" ]
 
 -- The current module's names set to `ps`.
 abbrev pub cur_set_publics : List (List ℕ × Bool) → Process → Process
-cur_set_publics ps p = elim (user_at (Process.current p) (Process.modules p)) [
-  | some m ↦ set_modules (set (Process.modules p) (Process.current p - 3) (with_user_space (record { publics = ps; users = Space.users (UserModule.space m) }) m)) p
-  | none ↦ set_space (record { publics = ps; users = Space.users (Process.space p) }) p
+cur_set_publics ps p = elim (user_at (Process.current p) (Store.modules (Process.store p))) [
+  | some m ↦ set_modules (set (Store.modules (Process.store p)) (Process.current p - 3) (with_user_space (record { publics = ps; users = Space.users (UserModule.space m) }) m)) p
+  | none ↦ set_space (record { publics = ps; users = Space.users (Store.space (Process.store p)) }) p
 ]
 
--- `export ns` (`x`) or `public ns` run in the current module (#2354): the error, if any, and the process
--- with the names declared up to it.
-abbrev pub declare_public : Bool → List (List ℕ) → Process → Option Exception × Process
-declare_public x ns p = let r = declare_all (cur_name p) ns x (module_publics (Process.current p) p) in
+-- `export ns` (`x`) or `public ns`, the names alone: the error, if any, and the process with the names
+-- declared up to it.
+abbrev pub declare_names : Bool → List (List ℕ) → Process → Option Exception × Process
+declare_names x ns p = let r = declare_all (cur_name p) ns x (module_publics (Process.current p) p) in
   (r.0, cur_set_publics r.1 p)
+
+-- `export ns` (`x`) or `public ns` run in the current module (#2354): the error, if any, and the process
+-- with the names declared up to it. An `export` that declares a name advances the version once (#2876):
+-- 1.14 keeps the exported flag in the binding's partition, and `jl_module_public` installs every name it
+-- changes at one new world; `public` is kept on the binding, in no world, and advances nothing.
+abbrev pub declare_public : Bool → List (List ℕ) → Process → Option Exception × Process
+declare_public x ns p = let r = declare_names x ns p in
+  (r.0, bump (x && ltb (length (module_publics (Process.current p) p)) (length (module_publics (Process.current p) r.1))) r.1)
 
 -- ---- `using` (#2354, layer 2)
 
@@ -582,20 +1016,26 @@ unbared m = record { name = UserModule.name m; parent = UserModule.parent m; ful
 
 -- The current module made a `module`'s, if it is a user module.
 abbrev pub cur_unbare : Process → Process
-cur_unbare p = elim (user_at (Process.current p) (Process.modules p)) [
-  | some m ↦ set_modules (set (Process.modules p) (Process.current p - 3) (unbared m)) p
+cur_unbare p = elim (user_at (Process.current p) (Store.modules (Process.store p))) [
+  | some m ↦ set_modules (set (Store.modules (Process.store p)) (Process.current p - 3) (unbared m)) p
   | none ↦ p
 ]
 
+-- Whether the current module is a `baremodule`, which sees Core's exports and not Base's.
+abbrev pub cur_bare : Process → Bool
+cur_bare p = elim (user_at (Process.current p) (Store.modules (Process.store p))) [ | some m ↦ UserModule.bare m | none ↦ false ]
+
 -- `using` of module `k` in the current module `c` (1.14's `jl_module_using`): nothing for the module itself,
 -- Main or Core, which it sees already or can't use (`Modules.use_module` refuses Main); Base makes a
--- `baremodule` see its exports, as a `module` does; a user module takes `c` among its users, once.
-abbrev pub add_using : ℕ → Process → Process
-add_using k p = cond (eqb k (Process.current p) || eqb k 0 || eqb k 2) p
-  (cond (eqb k 1) (cur_unbare p)
-    (elim (user_at k (Process.modules p)) [
+-- `baremodule` see its exports, as a `module` does; a user module takes `c` among its users, once. A new
+-- entry advances the version if `v` (#2876): 1.14 installs it at a new world; `Modules.use_module` passes
+-- false when the statement's binding has advanced it already, so the statement takes one world.
+abbrev pub add_using : Bool → ℕ → Process → Process
+add_using v k p = cond (eqb k (Process.current p) || eqb k 0 || eqb k 2) p
+  (cond (eqb k 1) (bump (v && cur_bare p) (cur_unbare p))
+    (elim (user_at k (Store.modules (Process.store p))) [
       | some m ↦ cond (has_index (Process.current p) (Space.users (UserModule.space m))) p
-          (set_modules (set (Process.modules p) (k - 3) (add_user (Process.current p) m)) p)
+          (bump v (set_modules (set (Store.modules (Process.store p)) (k - 3) (add_user (Process.current p) m)) p))
       | none ↦ p
     ]))
 
@@ -606,13 +1046,13 @@ add_using k p = cond (eqb k (Process.current p) || eqb k 0 || eqb k 2) p
 -- just `n`, and its name a constant of itself, as every module's is.
 abbrev pub root_fresh : List ℕ → ℕ → UserModule
 root_fresh n k = record { name = n; parent = k; full = n ∷ []; shown = n;
-  globals = record { name = n; kind = constant (module_v k n) } ∷ []; bare = false; space = space0 }
+  globals = global_of n (constant (module_v k n)) ∷ []; bare = false; space = space0 }
 
 -- A root module named `n` made at the table's end: its index, and the process holding it; none, and the
--- process as it was, past what a module value holds (2^32).
+-- process as it was, from `toplevel` on (a module value holds an index below 2^32).
 abbrev pub new_root : List ℕ → Process → Option ℕ × Process
-new_root n p = cond (ltb (length (Process.modules p) + 3) (2 ^ 32))
-  (some (length (Process.modules p) + 3), set_modules (Process.modules p ++ (root_fresh n (length (Process.modules p) + 3) ∷ [])) p)
+new_root n p = cond (ltb (length (Store.modules (Process.store p)) + 3) toplevel)
+  (some (length (Store.modules (Process.store p)) + 3), set_modules (Store.modules (Process.store p) ++ (root_fresh n (length (Store.modules (Process.store p)) + 3) ∷ [])) p)
   (none, p)
 
 -- Whether a user module is a root module: its full name is its name alone, where a module inside Main's is
@@ -628,69 +1068,102 @@ root_from j n (m ∷ ms) = cond (is_root m) (cond (same (UserModule.name m) n) (
 -- A package's root module by its name, as `require` loads it: the first root module of that name the
 -- process holds; none before one is loaded, so `using` and `import` of the package are refused (R4101).
 abbrev pub package_module : Process → List ℕ → Option ℕ
-package_module p n = root_from 0 n (Process.modules p)
+package_module p n = root_from 0 n (Store.modules (Process.store p))
 
 -- ---- The current module (#2353)
 
 -- The process running its top-level statements in module `k`.
 abbrev pub set_current : ℕ → Process → Process
-set_current k p = record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = k; base_globals = Process.base_globals p; space = Process.space p }
+set_current k p = record { store = Process.store p; trace = Process.trace p; current = k }
 
 -- The process with Base's own bindings `gs` (#2065).
 abbrev pub set_base_globals : List Global → Process → Process
-set_base_globals gs p = record { globals = Process.globals p; trace = Process.trace p; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p; base_globals = gs; space = Process.space p }
+set_base_globals gs p = record { store = record (Process.store p) { base_globals = gs }; trace = Process.trace p; current = Process.current p }
 
 -- Module `k`'s bindings, for the statements run in it: Base's own for 1 (#2065, while its source runs), a
 -- user module's for its index, and Main's for any other (0, which is Main; the process never runs in Core,
 -- or in an index naming no module).
 abbrev pub module_bindings : ℕ → Process → List Global
-module_bindings k p = cond (eqb k 1) (Process.base_globals p)
-  (elim (user_at k (Process.modules p)) [ | some m ↦ UserModule.globals m | none ↦ Process.globals p ])
+module_bindings k p = cond (eqb k 1) (Store.base_globals (Process.store p))
+  (elim (user_at k (Store.modules (Process.store p))) [ | some m ↦ UserModule.globals m | none ↦ Store.globals (Process.store p) ])
 
 -- Module `k`'s name as `print` writes it, for its errors: `Base`, `Main`, or a user module's (`Main.M`).
 abbrev pub module_shown : ℕ → Process → List ℕ
 module_shown k p = cond (eqb k 1) (bytes "Base")
-  (elim (user_at k (Process.modules p)) [ | some m ↦ UserModule.shown m | none ↦ bytes "Main" ])
+  (elim (user_at k (Store.modules (Process.store p))) [ | some m ↦ UserModule.shown m | none ↦ bytes "Main" ])
 
 -- `n` bound as a constant to `v` in the user module at place `j` (`define_const`), or nothing for a place
 -- with none.
-abbrev pub user_define_const : ℕ → List ℕ → Value → List UserModule → List UserModule
-user_define_const j n v ms = elim (get_elem? ms j) [
-  | some m ↦ set ms j (with_user_globals (define_const n v (UserModule.globals m)) m)
+abbrev pub user_define_const : ℕ → ℕ → List ℕ → Value → List UserModule → List UserModule
+user_define_const w j n v ms = elim (get_elem? ms j) [
+  | some m ↦ set ms j (with_user_globals (define_const w n v (UserModule.globals m)) m)
   | none ↦ ms
 ]
 
 -- Module `k`'s `n` bound as a constant to `v`: Base's own for 1 (#2065), a user module's for its index, and
--- Main's for any other (as `module_bindings` reads them).
+-- Main's for any other (as `module_bindings` reads them). The version advances when the binding's newest
+-- partition changes (#2876: a new constant, or a value not `===` the old one).
 abbrev pub module_define_const : ℕ → List ℕ → Value → Process → Process
-module_define_const k n v p = cond (eqb k 1) (set_base_globals (define_const n v (Process.base_globals p)) p)
-  (elim (user_at k (Process.modules p)) [
-    | some m ↦ set_modules (user_define_const (k - 3) n v (Process.modules p)) p
-    | none ↦ set_globals (define_const n v (Process.globals p)) p
+module_define_const k n v p = cond (eqb k 1)
+  (bump (moves n (constant v) (Store.base_globals (Process.store p))) (set_base_globals (define_const (stamp p) n v (Store.base_globals (Process.store p))) p))
+  (elim (user_at k (Store.modules (Process.store p))) [
+    | some m ↦ bump (moves n (constant v) (UserModule.globals m)) (set_modules (user_define_const (stamp p) (k - 3) n v (Store.modules (Process.store p))) p)
+    | none ↦ bump (moves n (constant v) (Store.globals (Process.store p))) (set_globals (define_const (stamp p) n v (Store.globals (Process.store p))) p)
   ])
 
 -- The current module's binding of `n`.
 abbrev pub cur_find : List ℕ → Process → Option BindingKind
 cur_find n p = find n (module_bindings (Process.current p) p)
 
+-- How many bindings the current module has (#3140): a catch compares it with its `enter`'s.
+abbrev pub cur_count : Process → ℕ
+cur_count p = length (module_bindings (Process.current p) p)
+
+-- Whether a name has no binding.
+abbrev pub unbound : Option BindingKind → Bool
+unbound none = true
+unbound (some k) = false
+
 -- `n` bound as a constant to `v` in the current module.
 abbrev pub cur_define_const : List ℕ → Value → Process → Process
 cur_define_const n v p = module_define_const (Process.current p) n v p
 
+-- `global n`, then `n` bound as a constant to `v`, in the current module (#2876), as 1.14 lowers a
+-- type's declaration (`Core.declare_global(M, :n, false)`, then `declare_const`): a new name is declared
+-- first, at a version of its own, and then made the constant at the next.
+abbrev pub cur_declare_const : List ℕ → Value → Process → Process
+cur_declare_const n v p = cur_define_const n v (module_declare (Process.current p) n false p)
+
+-- `n` bound to the constant `v` from version 0 on, at the list's end, if the list doesn't bind it (#2876).
+abbrev pub put_initial : List ℕ → Value → List Global → List Global
+put_initial n v gs = elim (find n gs) [ | none ↦ gs ++ (global_of n (constant v) ∷ []) | some k ↦ gs ]
+
+-- `n` bound to the constant `v` from version 0 on in module `k`, as 1.14's `jl_set_initial_const` binds a
+-- new module's standard names (#2876): Base's own for 1, a user module's for its index, Main's for any
+-- other. No version advances; a name bound already is left as it is.
+abbrev pub module_put_initial : ℕ → List ℕ → Value → Process → Process
+module_put_initial k n v p = cond (eqb k 1)
+  (set_base_globals (put_initial n v (Store.base_globals (Process.store p))) p)
+  (elim (user_at k (Store.modules (Process.store p))) [
+    | some m ↦ set_modules (set (Store.modules (Process.store p)) (k - 3) (with_user_globals (put_initial n v (UserModule.globals m)) m)) p
+    | none ↦ set_globals (put_initial n v (Store.globals (Process.store p))) p
+  ])
+
 -- `n`'s binding made `k` in the user module at place `j` (`set_kind`), or nothing for a place with none.
-abbrev pub user_set_kind : ℕ → List ℕ → BindingKind → List UserModule → List UserModule
-user_set_kind j n k ms = elim (get_elem? ms j) [
-  | some m ↦ set ms j (with_user_globals (set_kind n k (UserModule.globals m)) m)
+abbrev pub user_set_kind : ℕ → ℕ → List ℕ → BindingKind → List UserModule → List UserModule
+user_set_kind w j n k ms = elim (get_elem? ms j) [
+  | some m ↦ set ms j (with_user_globals (set_kind w n k (UserModule.globals m)) m)
   | none ↦ ms
 ]
 
 -- Module `i`'s binding of `n` made `k` (#2354): Base's own for 1, a user module's for its index, and Main's
 -- for any other.
 abbrev pub module_set_kind : ℕ → List ℕ → BindingKind → Process → Process
-module_set_kind i n k p = cond (eqb i 1) (set_base_globals (set_kind n k (Process.base_globals p)) p)
-  (elim (user_at i (Process.modules p)) [
-    | some m ↦ set_modules (user_set_kind (i - 3) n k (Process.modules p)) p
-    | none ↦ set_globals (set_kind n k (Process.globals p)) p
+module_set_kind i n k p = cond (eqb i 1)
+  (bump (moves n k (Store.base_globals (Process.store p))) (set_base_globals (set_kind (stamp p) n k (Store.base_globals (Process.store p))) p))
+  (elim (user_at i (Store.modules (Process.store p))) [
+    | some m ↦ bump (moves n k (UserModule.globals m)) (set_modules (user_set_kind (stamp p) (i - 3) n k (Store.modules (Process.store p))) p)
+    | none ↦ bump (moves n k (Store.globals (Process.store p))) (set_globals (set_kind (stamp p) n k (Store.globals (Process.store p))) p)
   ])
 
 -- The current module's binding of `n` made `k` (#2354).
@@ -701,7 +1174,7 @@ cur_set_kind n k p = module_set_kind (Process.current p) n k p
 -- and a dot (rc1's `show_type_name`, as Main can't see the type by its name); `Base.` in Base (#2065), which
 -- `show` drops from an export's; nothing in Main.
 abbrev pub cur_qual : Process → List ℕ
-cur_qual p = cond (eqb (Process.current p) 1) (bytes "Base.") (elim (user_at (Process.current p) (Process.modules p)) [
+cur_qual p = cond (eqb (Process.current p) 1) (bytes "Base.") (elim (user_at (Process.current p) (Store.modules (Process.store p))) [
   | some m ↦ UserModule.shown m ++ (46 ∷ [])
   | none ↦ []
 ])
@@ -710,17 +1183,26 @@ cur_qual p = cond (eqb (Process.current p) 1) (bytes "Base.") (elim (user_at (Pr
 -- module, the error names it (`cannot declare Main.M.x constant; …`).
 abbrev pub cur_const_error : List ℕ → Option BindingKind → Process → Exception
 cur_const_error n k p = cond (eqb (Process.current p) 1) (const_error_in (bytes "Base") n k)
-  (elim (user_at (Process.current p) (Process.modules p)) [
+  (elim (user_at (Process.current p) (Store.modules (Process.store p))) [
     | some m ↦ const_error_in (UserModule.shown m) n k
     | none ↦ const_error n k
   ])
 
--- `module n … end` begun (#2353; 1.14's `jl_eval_module_expr`): a new module under the current one, its
--- name bound in the current one as a constant to it (as `declare_const` binds it, so a global assigned
--- before is Julia's error, and a constant is replaced), and the statements that follow run in it. Past a
--- 32-bit module index, refused.
-abbrev pub enter_module : List ℕ → Bool → Process → Option Exception × Process
-enter_module n bare p = cond (constable (cur_find n p))
+-- `module n … end` begun in `Base.__toplevel__` (#2355, layer 6b; `jl_eval_module_expr`'s
+-- `is_parent__toplevel__`): a root module (`new_root`), bound nowhere, as `require` registers it instead,
+-- and the statements that follow run in it. Past the module indices, refused.
+abbrev pub enter_root : List ℕ → Process → Option Exception × Process
+enter_root n p = elim (new_root n p).0 [
+  | some k ↦ (none, set_current k (new_root n p).1)
+  | none ↦ (some (refused 3509), p)
+]
+
+-- `module n … end` begun outside `Base.__toplevel__` (#2353): a new module under the current one, its name
+-- bound in the current one as a constant to it (as `declare_const` binds it, so a global assigned before is
+-- Julia's error, and a constant is replaced), and the statements that follow run in it. Past the module
+-- indices, refused.
+abbrev pub enter_child : List ℕ → Bool → Process → Option Exception × Process
+enter_child n bare p = cond (constable (cur_find n p))
   (elim (new_module n (Process.current p) bare p).0 [
     | some k ↦ (none, set_current k (cur_define_const n (module_v k (module_shown k (new_module n (Process.current p) bare p).1))
         (new_module n (Process.current p) bare p).1))
@@ -728,9 +1210,18 @@ enter_module n bare p = cond (constable (cur_find n p))
   ])
   (some (cur_const_error n (cur_find n p) p), p)
 
--- `module … end` ended (#2353): the statements that follow run in its parent again.
+-- `module n … end` begun (#2353; 1.14's `jl_eval_module_expr`): in `Base.__toplevel__`, a root module
+-- (`enter_root`); else a child of the current module (`enter_child`).
+abbrev pub enter_module : List ℕ → Bool → Process → Option Exception × Process
+enter_module n bare p = cond (eqb (Process.current p) toplevel) (enter_root n p) (enter_child n bare p)
+
+-- `module … end` ended (#2353): the statements that follow run in its parent again; after a root module,
+-- which is its own parent, in `Base.__toplevel__` (#2355).
 abbrev pub leave_module : Process → Process
-leave_module p = set_current (elim (user_at (Process.current p) (Process.modules p)) [ | some m ↦ UserModule.parent m | none ↦ 0 ]) p
+leave_module p = set_current (elim (user_at (Process.current p) (Store.modules (Process.store p))) [
+  | some m ↦ cond (eqb (UserModule.parent m) (Process.current p)) toplevel (UserModule.parent m)
+  | none ↦ 0
+]) p
 
 -- What a builtin printed, as a write to stdout; nothing printed is no event.
 abbrev pub printed : List ℕ → Process → Process

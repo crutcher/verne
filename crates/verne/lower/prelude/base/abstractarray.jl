@@ -1,4 +1,4 @@
-# The small prelude (#2065): Julia 1.14.0-rc1's own text, each block pinned to its lines by the `#@` line
+# The small prelude (#2065): the reference Julia's own text, each block pinned to its lines by the `#@` line
 # above it. Checked by tools/typescript/src/prelude.ts --check; see ../README.md.
 
 #@ base/abstractarray.jl:474-478

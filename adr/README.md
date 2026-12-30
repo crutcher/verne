@@ -24,5 +24,6 @@ checks that every path an ADR names exists.
 | [0007](0007-fp-alignment-scope/README.md) | Specs align with standard functional-programming structures, locally | Accepted |
 | [0008](0008-fidelity-contract/README.md) | Verne refines one reference Julia profile, and every observable has a class: the fidelity contract | Accepted |
 | [0009](0009-foreign-surface/README.md) | The foreign surface: a ledger of what Verne takes from outside Rattle, Julia's `Char`, and one Unicode crate | Accepted |
-| [0010](0010-foreign-call-environment/README.md) | Foreign calls resolve through eval's environment binding, each bound entry under a formal contract | Accepted; amended by its cases 0001–0005 |
+| [0010](0010-foreign-call-environment/README.md) | Foreign calls resolve through eval's environment binding, each bound entry under a formal contract | Accepted; amended by its cases 0001–0008 |
 | [0011](0011-plain-tree-evaluators/README.md) | The tree evaluators (eval's and lowering's `reval`) are plain reference implementations, and never optimize | Accepted |
+| [0012](0012-external-specs-modeled-directly/README.md) | An external standard is modeled from the standard; Julia's library and its bindings are implementations of it that may diverge | Accepted |

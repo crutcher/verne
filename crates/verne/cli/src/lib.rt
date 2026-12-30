@@ -9,10 +9,12 @@
 pub mod lines;
 pub mod report;
 pub mod paths;
+pub mod places;
+pub mod prelude_pins;
 pub mod session;
 
 use ast::to_expr;
-use base::values::{Exception, Outcome, Value, VarScope};
+use base::values::{Exception, OpenKind, Outcome, TyRef, Value, VarScope};
 use core::marker::Model;
 use eval::process::{Event, Log};
 pub use eval::eval_ir::Root;
@@ -97,12 +99,27 @@ fn settle(e: Ending) -> Ending
     }
 }
 
-/// How a program's run ends its source (`specs.ending_at`), `broken` by a syntax error or not.
+/// A run's outcome as the command line reports it (`specs.reported`, #3298): a `MethodError` of a function of
+/// Base's that the prelude holds only some of the reference's methods of (`Base.tail`) is refused (R101),
+/// since its closest candidates, the methods Verne holds, could leave out one the reference lists.
+fn reported(o: Outcome) -> Outcome
+    ensures { result ≡ specs.reported o }
+{
+    if let Outcome::Thrown(Exception::MethodCandidates(n, _, _)) = &o {
+        if eval::prelude_methods::is_partial(n) {
+            return Outcome::Thrown(Exception::Refused(101));
+        }
+    }
+    o
+}
+
+/// How a program's run ends its source (`specs.ending_at`), `broken` by a syntax error or not, its outcome as
+/// the command line reports it.
 fn ending_at(broken: bool, x: Ended) -> Ending
     ensures { result ≡ specs.ending_at broken x }
 {
     let e = match x {
-        Ended::Ran(o) => Ending::Ran(o),
+        Ended::Ran(o) => Ending::Ran(reported(o)),
         Ended::LoweringError(x) => Ending::LoweringError(x),
         Ended::RanOut => Ending::RanOut,
     };
@@ -254,7 +271,8 @@ pub fn before_error(nodes: &[Node]) -> Option<Vec<Node>>
     Some(kept)
 }
 
-/// A syntax error's text by its code (`specs.syntax_text`, #2044): a named tuple's, rc1's.
+/// A syntax error's text by its code (`specs.syntax_text`): a named tuple's (#2044), or a name of only underscores
+/// read (3, #2266), rc1's.
 fn syntax_text(k: u8, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.syntax_text k }
 {
@@ -262,8 +280,10 @@ fn syntax_text(k: u8, out: &mut Vec<u8>)
         out.extend_from_slice(b"repeated named tuple field name");
     } else if k == 1 {
         out.extend_from_slice(b"invalid named tuple element");
-    } else {
+    } else if k == 2 {
         out.extend_from_slice(b"invalid named tuple field name");
+    } else {
+        out.extend_from_slice(b"all-underscore identifiers are write-only and their values cannot be used in expressions");
     }
 }
 
@@ -561,6 +581,63 @@ pub fn interpret_deep(root: Root, src: &[u8]) -> (Ending, Vec<u8>, Option<usize>
     r
 }
 
+/// The process every run starts from (`base_process`), made once and copied for each run (#3230): the prelude
+/// is parsed, lowered and run once per `Prelude`, not once per program. For a caller that runs many programs,
+/// such as the conformance checkers, whose runs each began by running the whole prelude again.
+#[derive(Drop)]
+pub struct Prelude {
+    base: eval::process::Process,
+}
+
+impl Prelude {
+    /// The prelude, run.
+    pub fn new() -> Prelude {
+        Prelude { base: base_process() }
+    }
+}
+
+/// `interpret_deep`, its run starting from a copy of `prelude`'s process in place of a new run of the prelude
+/// (#3230). The copy isn't proved equal to `base_process()` (eval's `Process` has a model, so its derived
+/// `clone` says nothing of it); `interpret_deep_with_prelude_is_interpret_deep` (cli's tests) checks it, and
+/// the conformance checkers, which run every program by it, compare each with Julia.
+pub fn interpret_deep_with(prelude: &Prelude, root: Root, src: &[u8]) -> (Ending, Vec<u8>, Option<usize>, Vec<Log>)
+    total_if { 2 < this-call.lock_limit }
+{
+    let text = src.to_vec();
+    let base = prelude.base.clone();
+    let (r, _) = std::thread::join_with_stack(1 << 30, move || total_if { ⊤ } {
+        let mut trace: Vec<Event> = Vec::new();
+        let mut line: Option<usize> = None;
+        let ending = interpret_trace_from(root, base, &text, &mut trace, &mut line);
+        let mut out: Vec<u8> = Vec::new();
+        eval::process::stdout_of(&trace, &mut out);
+        let mut logs: Vec<Log> = Vec::new();
+        logs_of_trace(&trace, &mut logs);
+        (ending, out, line, logs)
+    }, || total_if { ⊤ } {});
+    r
+}
+
+/// `interpret_trace_by` from the process `base` in place of `base_process()` (#3230): the same steps. With no
+/// contract, since nothing says what `base` is; `interpret_trace_by` is the proved one.
+pub fn interpret_trace_from(root: Root, base: eval::process::Process, src: &[u8], trace: &mut Vec<Event>, line: &mut Option<usize>) -> Ending {
+    *line = None;
+    *trace = Vec::new();
+    if src.len() >= 0x1000000000000000 {
+        return Ending::TooLarge;
+    }
+    let Prepared { program, nodes, broken, error } = prepare(src);
+    let Some(x) = program else {
+        *line = error;
+        return Ending::SyntaxError
+    };
+    let mut env = Reference { next: eval::store::heap_of(&base).len() };
+    let (ended, p, k) = run_program_from_with(root, fuel(), x, base, &mut env);
+    *trace = p.trace;
+    *line = line_from(src, &nodes, &error, k);
+    ending_at(broken, ended)
+}
+
 /// What `verne FILE` writes to stderr after the program's output (`specs.stderr_report`, #367): the
 /// default binding's rendering of how the run ended.
 /// The file is `full` in `in expression starting at` and the `ParseError`'s text, and `shown` in the
@@ -601,31 +678,18 @@ fn stopped_report(full: &[u8], shown: &[u8], src: &[u8], e: &Ending, line: &Opti
 }
 
 /// Candidates (`specs.candidate_lines`, #642): each one's signature, then where it is defined, after
-/// `at`.
-fn candidate_lines(at: &[u8], path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.candidate_lines at.now path.now src.now cs.now }
+/// `at`: in the program, module `m`, or in Base's source (#2911).
+fn candidate_lines(at: &[u8], m: &[u8], path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.candidate_lines at.now m.now path.now src.now cs.now }
 {
     for c in cs {
         base::print::append(out, b"  ");
         base::print::append(out, &c.0);
         out.push(10);
         base::print::append(out, at);
-        base::print::append(out, path);
-        out.push(58);
-        base::print::push_decimal(out, lines::line_at(src, c.1) as u64);
+        places::method_place(m, path, src, c.1, out);
         out.push(10);
     }
-}
-
-/// A candidate's location's lead (#2353): `lead`, the module `m` the method is defined in, and a space.
-fn at_lead(lead: &[u8], m: &[u8]) -> Vec<u8>
-    ensures { result ≡ lead.now ++ m.now ++ (32 ∷ []) }
-{
-    let mut at: Vec<u8> = Vec::new();
-    base::print::append(&mut at, lead);
-    base::print::append(&mut at, m);
-    at.push(32);
-    at
 }
 
 /// A call with no method's closest candidates, when it has any (`specs.closest_block`, #642): the first
@@ -641,8 +705,7 @@ fn closest_block(m: &[u8], path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out
     out.push(10);
     let n = if cs.len() < 3 { cs.len() } else { 3 };
     let (front, _) = cs.split_at(n);
-    let at = at_lead(b"   @ ", m);
-    candidate_lines(&at, path, src, front, out);
+    candidate_lines(b"   @ ", m, path, src, front, out);
     if 3 < cs.len() {
         base::print::append(out, b"  ...");
         out.push(10);
@@ -720,8 +783,7 @@ fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
                 base::print::append(out, b"Candidates:");
                 out.push(10);
                 let home = base::values::fn_home(n);
-                let at = at_lead(b"    @ ", &home);
-                candidate_lines(&at, path, src, &p.0, out);
+                candidate_lines(b"    @ ", &home, path, src, &p.0, out);
                 base::print::append(out, &p.1);
                 out.push(10);
             }
@@ -738,6 +800,16 @@ fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
                 out.push(10);
             }
             Exception::UndefVarError(_, VarScope::Implicit(_, h)) => implicit_hint(*h, out),
+            // A name read in a version before its binding's first partition (#2877), as it is shown
+            // (`session::world_shown`): rc2's hint at the binding's numbers.
+            Exception::UndefVarError(_, VarScope::TooNewShown(_, v, w)) => {
+                out.extend_from_slice(b"The binding may be too new: running in world age ");
+                base::print::push_decimal(out, *v);
+                out.extend_from_slice(b", while current world is ");
+                base::print::push_decimal(out, *w);
+                out.push(46);
+                out.push(10);
+            }
             Exception::UndefVarError(_, VarScope::Module(_, d)) => {
                 if *d {
                     out.extend_from_slice(b"Suggestion: add an appropriate import or assignment. This global was declared but not assigned.");
@@ -766,8 +838,34 @@ fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
             Exception::ConstructError(n, vs) => construct_body(n, vs, out),
             // An object's (#1661, #1801).
             Exception::MethodInstance(t, _, p) => instance_body(path, src, t, &p.0, &p.1, p.2, out),
+            // Base's `IOError` (#2416): the rest of rc2's `showerror`.
+            Exception::IOError(m, c) => io_hint(m, *c, out),
             _ => {}
         }
+    }
+}
+
+/// Whether the text holds a `~` (`specs.has_tilde`, #2416): rc2's `'~' in e.msg`, the same test on a
+/// String's bytes, since no byte of a longer character is ASCII.
+fn has_tilde(s: &[u8]) -> bool
+    ensures { result ≡ specs.has_tilde s.now }
+{
+    for &b in s {
+        if b == 126 {
+            return true;
+        }
+    }
+    false
+}
+
+/// What follows an `IOError`'s first line (`specs.io_hint`, #2416): rc2's `showerror` (`base/libuv.jl:92-98`)
+/// adds a line for a path not found (`UV_ENOENT`, -2, the word 4294967294) whose message holds a `~`.
+fn io_hint(m: &[u8], c: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.io_hint m.now c }
+{
+    if (c == 4294967294) & has_tilde(m) {
+        out.extend_from_slice(b"Many shells expand '~' to the home directory in unquoted strings. To replicate this behavior, call `expanduser` to expand the '~' character to the user\xe2\x80\x99s home directory.");
+        out.push(10);
     }
 }
 
@@ -928,6 +1026,8 @@ fn got(v: &Value, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.got v.now }
 {
     match v {
+        // A variable isn't a type (#1236): Julia's `showerror` writes its type, `TypeVar`.
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => out.extend_from_slice(b"a value of type TypeVar"),
         Value::Type(_, n) => {
             out.extend_from_slice(b"Type{");
             out.extend_from_slice(n);
@@ -1246,6 +1346,16 @@ fn scope_text(s: &VarScope, out: &mut Vec<u8>)
             out.extend_from_slice(m);
             out.push(96);
         }
+        VarScope::TooNew(m, _) => {
+            out.extend_from_slice(b"` not defined in `");
+            out.extend_from_slice(m);
+            out.push(96);
+        }
+        VarScope::TooNewShown(m, _, _) => {
+            out.extend_from_slice(b"` not defined in `");
+            out.extend_from_slice(m);
+            out.push(96);
+        }
         _ => out.extend_from_slice(b"` not defined in `Main`"),
     }
 }
@@ -1354,6 +1464,12 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
         }
         // A value a program threw (#2732): rc1's `showerror` of a value that is no exception is its `show`.
         Exception::Thrown(v) => eval::builtins::show_value(out, v),
+        Exception::UndefRef => out.extend_from_slice(b"UndefRefError: access to undefined reference"),
+        // Base's `IOError` (#2416): rc2's `showerror` begins with its message; `io_hint` is the rest.
+        Exception::IOError(m, _) => {
+            out.extend_from_slice(b"IOError: ");
+            out.extend_from_slice(m);
+        }
         // A builtin type's (#1649).
         Exception::ConstructError(n, vs) => no_method_line(n, vs, out),
         // A call of an instance with no method (#1661).
@@ -1650,8 +1766,9 @@ pub fn interpret_trace_by(root: Root, src: &[u8], trace: &mut Vec<Event>, line: 
         *line = error;
         return Ending::SyntaxError
     };
-    let mut env = Reference {};
-    let (ended, p, k) = run_program_from_with(root, fuel(), x, base_process(), &mut env);
+    let base = base_process();
+    let mut env = Reference { next: eval::store::heap_of(&base).len() };
+    let (ended, p, k) = run_program_from_with(root, fuel(), x, base, &mut env);
     *trace = p.trace;
     *line = line_from(src, &nodes, &error, k);
     ending_at(broken, ended)

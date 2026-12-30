@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { checkOne, generators, keyOf, readKeys, writeKeys } from "./generated.ts";
+import { capped, checkOne, generators, KEYS, keyOf, main, mergedAsGenerated, owning, readKeys, regenCommand, writeKeys } from "./generated.ts";
 
 let root = "";
 const gen = [process.execPath, "gen.ts"];
@@ -94,4 +94,55 @@ test("the slow Julia generators are keyed, and only Julia ones", () => {
   const keyed = generators().filter((g) => g.keyed).map((g) => g.gen);
   expect(keyed).toContain("tools/julia/base_methods.jl");
   for (const g of generators().filter((g) => g.keyed)) expect(g.needs).toBe("julia");
+});
+
+test("a generator that needs Julia runs under the 1 GB cap, and no other (#2774)", () => {
+  expect(capped({ needs: "julia" }, ["julia", "-O1", "x.jl"])).toEqual(["tools/shell/probe.sh", "--mem", "1G", "julia", "-O1", "x.jl"]);
+  expect(capped({ needs: null }, ["bun", "x.ts"])).toEqual(["bun", "x.ts"]);
+  // The cap is outside the command, so a key (the command's words after the binary) is as it was.
+  for (const g of generators()) if (g.command) expect(g.command[0]).not.toContain("probe.sh");
+});
+
+test("--keys and --regen name their generators: with none they refuse and run nothing (#2774)", () => {
+  const err = console.error;
+  const said: string[] = [];
+  console.error = (m: string) => said.push(m);
+  try {
+    expect(main(["--keys"])).toBe(2);
+    expect(main(["--regen"])).toBe(2);
+    expect(main(["--regen", "tools/julia/build_ids.jl"])).toBe(2);
+    expect(main(["--rerun-keyed"])).toBe(2);
+  } finally {
+    console.error = err;
+  }
+  expect(said[0]).toContain("tools/julia/base_methods.jl");
+  expect(said[2]).toContain("not a keyed generator");
+  expect(regenCommand(["a.jl", "b.ts"])).toBe("bun tools/typescript/src/generated.ts --regen a.jl b.ts");
+});
+
+test(".gitattributes gives exactly the generated files merge=generated (#3390)", () => {
+  const marked = readFileSync(join(ROOT, ".gitattributes"), "utf8")
+    .split("\n")
+    .filter((l) => /\smerge=generated$/.test(l))
+    .map((l) => l.replace(/\s+merge=generated$/, "").replace(/^\//, ""));
+  expect(marked).toEqual(mergedAsGenerated());
+  // The prelude's and the builtins table's outputs, the conflicts #3390 counted, and the keys file.
+  for (const f of ["crates/verne/lower/src/prelude_text.rt", "crates/verne/cli/src/prelude_pins.rt", "crates/verne/eval/src/ops.rt", KEYS]) {
+    expect(marked).toContain(f);
+  }
+  // A generator with no command (a measurement) can't be rerun after a merge, so its outputs merge by lines.
+  expect(marked).not.toContain("docs/design/inventory-coverage.json");
+});
+
+test("--fix reruns the generators that write the files named, or all; the keys file names the keyed ones", () => {
+  const gens = generators();
+  expect(owning(gens, []).length).toBe(gens.length);
+  expect(owning(gens, ["crates/verne/cli/src/prelude_pins.rt"]).map((g) => g.gen)).toEqual(["tools/typescript/src/prelude.ts"]);
+  expect(owning(gens, [KEYS]).every((g) => g.keyed)).toBe(true);
+  expect(main(["--fix", "README.md"])).toBe(2);
+});
+
+test("the merge driver keeps ours and never conflicts; too few arguments is a usage error", () => {
+  expect(main(["--driver", "base", "ours", "theirs", "x.rt"])).toBe(0);
+  expect(main(["--driver", "base"])).toBe(2);
 });

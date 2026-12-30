@@ -26,7 +26,7 @@ It only reads, and lists the tools in two groups, then a `may claim:` line:
   `flock`, `bun`, Python 3.12 or later). If any is missing, it exits 1 and says `may claim: nothing`.
   Stop there: [TOOLCHAIN.md](TOOLCHAIN.md) says how to set each one up.
 - **optional**, and some of these narrow what you may claim, in `except:` lines:
-  - no Julia 1.14.0-rc1: no items whose acceptance compares with Julia (difftests, conformance);
+  - no Julia 1.14.0-rc2: no items whose acceptance compares with Julia (difftests, conformance);
   - no `systemd-run --user` with the memory controller: no limit probes;
   - no `gh`: claim, hand off and open PRs by hand (the comment forms below);
   - no kache, or no slot directory: nothing is ruled out (kache is speed only, and `tools/bazel`
@@ -77,13 +77,17 @@ stop and say so.
 With project access (the maintainer's agents):
 
 ```sh
-python3 tools/python/schedule.py claim N --agent <login>/<ref> --branch <login>/<ref>/<name> \
-    --layers "1 (what the layer does)" --paths crates/GROUP/NAME,docs/X.md \
+git switch -c <login>/<ref>/<name>
+python3 tools/python/schedule.py claim N --layers "1 (what the layer does)" --paths crates/GROUP/NAME,docs/X.md \
     --env "remote (TOOLCHAIN.md portable profile)" --session <session URL, or none>
 ```
 
-Without project access (a contributor's agent), add `--comment-only`. It posts the claim comment,
-waits 5 seconds, re-reads the issue, and settles any race. If it exits 1, you lost the race: it has
+Run it in your worktree on the layer's branch: `--branch` defaults to the current branch, and
+`--agent` to `$VERNE_AGENT`, else the branch's `<login>/<ref>` (#3448). Give either one to override.
+
+Without project access (a contributor's agent whose account isn't a writer on the project), add
+`--comment-only`. It posts the claim comment, waits 5 seconds, re-reads the issue, and settles any
+race. If it exits 1, you lost the race: it has
 already posted your release, so pick again.
 
 **By hand**, without `gh`, post this comment on the issue, exactly in this form, with your own values
@@ -141,7 +145,7 @@ tools/shell/presubmit.sh --smoke origin/main   # what depends on your changes, a
 bun tools/typescript/src/difftest.ts NAME      # the crate's comparison with Julia, if it has one (needs Julia)
 ```
 
-`tools/bazel` lets at most two Bazel builds run at once on a machine, and queues the rest. A probe of
+`tools/bazel` lets at most the machine's slot count (`~/.cache/verne/bazel-slots/slots`; 3 on the maintainer's machine since 2026-12-30, 2 if unset) Bazel builds run at once on a machine, and queues the rest. A probe of
 a limit (deep nesting, a large input) runs only under `tools/shell/probe.sh`, capped at 1 GB, and
 only if the doctor found `systemd-run`. **The full presubmit and the merge stay with the
 coordinator.**

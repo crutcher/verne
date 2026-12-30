@@ -13,7 +13,9 @@ written is [STYLE.md](STYLE.md).
 
 **An agent arriving cold**, on another machine or as a contributor's agent, starts at
 [docs/AGENT_START.md](docs/AGENT_START.md): the doctor, picking a `claim:any` item, the claim
-comment, the checks, and the hand-off.
+comment, the checks, and the hand-off. **Claim in one call:** on your layer's branch,
+`tools/python/schedule.py claim N --layers ... --paths ...` (`--branch` defaults to the current branch,
+`--agent` to `$VERNE_AGENT`, else the branch's `<login>/<ref>`).
 
 ## Before writing code
 
@@ -71,10 +73,90 @@ Run each of these, difftest and presubmit through `tools/shell/quiet.sh` (`tools
 build //crates/GROUP/NAME`): it prints only errors, open goals, failures and `did NOT complete`, then one
 line with the full log's path. Every line you read is read again on each later call (#2818).
 
-**Memory is shared.** At most two Bazel builds run at once on the machine: `tools/bazel`, which bazelisk
+**Memory is shared.** At most the machine's slot count (`~/.cache/verne/bazel-slots/slots`; 3 on the maintainer's machine since 2026-12-30, 2 if unset) Bazel builds run at once on the machine: `tools/bazel`, which bazelisk
 runs in place of Bazel, makes the others wait for a slot. A probe of a limit (deep nesting, deep calls,
 a large input) runs under `tools/shell/probe.sh`, capped at 1 GB: measure small and extrapolate, never
 push a binary to its full stack. Both came after the OOM killer ended a session (2026-12-24).
+
+## A layer's checks, beyond the loop
+
+The coordinator's brief to agents used to carry these. They are here so that every agent, session
+and contributor reads the same list (the maintainer, 2026-12-28, #3448: "Solutions should be baked
+into the repo, not local memory").
+
+**Run them with one command:** `tools/shell/layer_check.sh --crates GROUP,...` builds and tests the
+crates touched (with the conformance tests, the drivers, the cli and the `verne` binary), then runs the static presubmit,
+difftest, binary_check and `julia_tests.ts check`, and prints one compact table; the whole logs go
+under `build/layer_check/` (#3448; `--plan` lists the steps, `--skip`/`--only` pick them, and
+`tools/typescript/src/layer_check.ts`'s header lists the options). Read a log only for a step that
+failed. The bullets below say why each step is there, and what the command doesn't cover.
+
+**Run any other check through a judge:** `bun tools/typescript/src/judge.ts NAME` (`worktree`, `pr
+N...`, `bazel ARGS`, `static`, `difftest`, `julia_tests`, `binary_check`, `refusals`, `ledger`; the
+rules are in `tools/typescript/src/judge_rules.json`, and `--list` names them). Silence means the
+check holds; each violation prints a line with its next step, and the whole output goes to
+`build/judge/`. A long check runs with run_in_background, then `judge.ts wait ID` gives its verdict in
+one call: never `sleep` and `tail` (#3448: agents read and interpreted about 57 tool outputs per
+layer by hand). `judge.ts bazel build|test ...` adds `--keep_going`, so every failing target's errors
+show at once: fix them all, then rebuild only those targets; `judge.ts layer_check --crates C` prints
+only the steps that failed.
+- **Changed an error enum, a value variant, or any type a driver matches on** (`IntError`, `Value`,
+  `Exception`, ...): also build `//tests/drivers/...`. The difftest drivers match those types, and
+  a missing arm otherwise fails the full presubmit late (B89, #2902's `NotBig`).
+- **Touched the cli, lowering's loading, or refusals:** build `//crates/verne/cli`, then run
+  `bun tools/typescript/src/binary_check.ts`. Neither the static presubmit nor the Bazel tests run it,
+  and a coded refusal must print its `verne dev: exception:` line under `VERNE_DEV=1` (b99a, 2026-12-27).
+- **A refused program turning into a wrong answer is a regression.** `julia_tests.ts check` replays
+  only the passing and known lines. If a change could reach refused programs (a new feature, a new
+  rule), run `bun tools/typescript/src/julia_tests.ts run` on the affected test files and compare
+  before handing off.
+- **Difftest** a crate with a driver: `bun tools/typescript/src/difftest.ts CRATE --fuzz 2000 --seed 1`,
+  under `tools/shell/probe.sh --mem 1G`.
+- **Every Julia process runs under `tools/shell/probe.sh --mem 1G`**, not only limit probes: difftest's
+  oracle, and above all its shrinking of a differing case (one shrink grew past 5 GB). If a shrink
+  needs more, restart the oracle between steps rather than raise the limit.
+- **Name the generator:** `bun tools/typescript/src/generated.ts --keys GENERATOR`. With none named it
+  reruns every keyed generator, Julia ones included (`base_methods.jl` reached 1.67 GB).
+- **A layer that adds a conformance program reruns `tests/conformance/regenerate.sh` after each
+  rebase,** with each fixup in the layer that adds the program.
+- Then `tools/shell/presubmit.sh --static`, and
+  `bun tools/typescript/src/proof_ledger.ts --missing --since origin/main` reporting 0.
+
+## Sharing the machine and the repository
+
+- **Address other agents by role, never by id.** The live agents are in one map,
+  `scratch/agents.tsv` in the main checkout (`role<TAB>id`; roles such as `coordinator`, `rework`
+  (the serial lane, 2026-12-29 to 2026-12-30), `lane-1`, `T1`–`T4`, `tool-1`; `lane-2` retired on 2026-12-29). Resolve the role in the same turn as each message
+  (`awk -F'\t' '$1=="ROLE"{print $2}' scratch/agents.tsv`); a role marked `-` has no live agent, so
+  message the coordinator. Don't keep ids in briefs, messages or memory: a message to a finished
+  agent wakes it into a worktree that may now be someone else's ([META_CYCLE.md](docs/META_CYCLE.md),
+  "Concurrency").
+- **Stay in your worktree.** Never build in, edit or check out another one. Before switching branches,
+  run `git status` and `git reflog -3` to check the worktree is still yours.
+- **Never `git stash`:** the stash is shared by every worktree, so a `pop` can apply another agent's
+  entry. Commit work in progress on your own branch. **Never `git reset --soft origin/main`** to
+  squash: another agent's `git fetch` moves `origin/main` under you
+  ([PITFALLS.md](docs/PITFALLS.md)).
+- **Force-push only your own branches, only through `bun tools/typescript/src/push.ts`**
+  (`--force-with-lease`), after `git log --oneline origin/main..HEAD` shows only your commits. Never
+  force-push a PR a merge lane holds in a batch (the `in-batch` label); tell the lane instead.
+- **Rows in shared tables** (tools/README.md, crate READMEs, generator lists) go at the place the
+  table's order says, never at the end, so parallel layers don't collide.
+- **Scratch files get unique names.** The session's scratchpad is shared by every agent: prefix each
+  file with your worktree and issue (`pool-09-3247-pr_body.md`), or use `mktemp`. On 2026-12-28 one
+  agent's PR body was overwritten by another's, and a PR briefly said it closed the wrong issue.
+- **Pace GitHub calls,** about 3 s apart. Every agent shares one account's rate limit; on a limit,
+  wait (`handoff.sh` retries by itself).
+- **Don't poll with `sleep`, and wait on a job once.** Run long jobs in the background. A judged run:
+  `judge.ts wait ID`. Any other job: run it through `quiet.sh`, or end it with `; echo "# exit $?"`
+  into a log, then `judge.ts NAME --log FILE --wait` once (#3448: polls and output reads were about
+  25 lone turns per layer).
+- **Rebase in one call:** `bun tools/typescript/src/restack.ts [--onto BASE] [--check "RULESET
+  ARGS"]... [--push]` moves your branch, and the stack's lower branches with it (`--update-refs`), onto
+  `origin/main`. It skips lower layers that landed as squash merges, resolves row files, and prints
+  only the conflicts left, as three sides: edit those hunks, then `restack.ts --continue` (#3448: a
+  rebase took about 18 turns).
+- **Never `pkill`;** stop your own processes with `tools/shell/stop.sh`.
 
 ## Rules
 
@@ -101,6 +183,12 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   issue in the ready-to-file form ([ADR 0006](adr/0006-rattle-policy/README.md)).
 - Specs prefer standard FP structures, unified locally with `facts`' stack; Haskell is the yardstick,
   not a task ([ADR 0007](adr/0007-fp-alignment-scope/README.md)).
+- Fast code (RFC 10, #2922, adopted 2026-12-27) may replace a stretch of a run only by its proved
+  result. Host (Rattle) code comes back only as a proved row behind Base's own source. Work that
+  retires a builtin or a stand-in cites #2922.
+- A new refusal carries a code, `Exception::Refused(N)`, never a bare `Exception::Unsupported`,
+  registered in `tests/refusals/registry.tsv` ([tests/refusals/README.md](tests/refusals/README.md),
+  #2544). `refusals.ts --check` in the static presubmit fails on an unregistered one.
 - Unification is the default, and a special case carries the burden of proof: it must pay for
   itself in utility and velocity above the benefit of the unification, counting the context it
   costs and the cost of manipulating it. Proofs, formality and unified implementations are future
@@ -121,6 +209,35 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   to report upstream later. Verne copies Julia's behaviour by default. It may fix a proven bug
   instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file in
   [variants/](variants/README.md).
+
+## Machine-only text
+
+Text that no person reads is an optimization surface for tokens and tool calls (the maintainer,
+2026-12-28: "Internal reasoning, agent communications, and tool control dialect choices (text which
+doesn't appear in human messages or issues) is a valid surface for optimization"; #3412). This text
+includes agent-to-agent messages, reports to the coordinator, briefs, tool control and reasoning.
+Text a person reads keeps [STYLE.md](STYLE.md)'s prose standards: issues, PR bodies, commit
+messages, docs, #39 and #1340, and anything said to the maintainer.
+
+The trial dialect, for messages between agents and to the coordinator:
+- **one line per item:** `PR #N head SHA | checks | next | blocked | spill`, with `-` for an empty
+  field. For example: `PR #3421 head b56e8375c | static ok | L2-B62 after B106 | - | -`;
+- **details go on the issue's state comment** (`state.ts N --post FILE`), and the message points
+  there instead of repeating them;
+- **filtered tool output:** `tail`, `grep` and `--jq` select the lines needed, and `tools/shell/quiet.sh`
+  runs builds and checks, rather than printing whole logs;
+- **range reads:** read the lines of a file that matter, not the whole file. To find one item, use
+  `bun tools/typescript/src/show.ts NAME... [--in PATH]` (the item and its `file:first-last` range;
+  Rattle, AnTT, TypeScript, Python and Markdown headings), and `show.ts --outline FILE` for a long
+  file's items without their bodies, before any `cat` or wide `sed -n` (#3448: reading files whole was
+  about 29% of agents' context spend). Otherwise an offset and limit, or `sed -n A,Bp`;
+- **batched calls:** put independent calls in one turn: several reads, greps and git checks as one
+  Bash command, or parallel tool calls in one message, and one script for a sequence of edits. Each
+  turn re-reads the whole context (about 190k tokens), and on 2026-12-27/28, 95% of calls were alone
+  in their turn (#3448).
+
+The dialect is a trial. Its cost is measured with `pool_report.ts`'s cost per layer (#3412), and
+changes to it go in this section.
 
 ## Tracking work
 

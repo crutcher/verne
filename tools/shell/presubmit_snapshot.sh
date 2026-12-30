@@ -11,14 +11,16 @@
 # override for the reference Julia (`tools/reference_julia`), which juliaup sets per directory: without
 # it, `julia` there would be juliaup's default, not the reference. It checks the commit, not the
 # working tree, so uncommitted edits never reach it. On a pass it copies the stamp,
-# `build/presubmit.ok`, back to the checkout for `ship.sh` and the pre-push hook on `main`. A lock refuses a second run while
+# `build/presubmit.ok`, back to the checkout for `ship.sh` and the pre-push hook on `main`, and the tree's
+# coverage map of Julia's tests, `build/presubmit.coverage.json` (#3236). A lock refuses a second run while
 # one is going: they would share the worktree.
 set -euo pipefail
 # The whole script is one function, which bash reads before running any of it: this file sits in the
 # checkout, which may change branch while a run goes on (spill 054: a run read a later version of the
 # file at an old offset, and failed after its presubmit had passed).
 main() {
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/presubmit_snapshot.sh)
 rev=HEAD
 if [ $# -gt 0 ] && [ "$1" != "--" ]; then
   rev=$1
@@ -47,8 +49,11 @@ status=0
 tools/shell/presubmit.sh "$@" 9>&- || status=$?
 # Where the run's time went, pass or fail (presubmit.sh's table).
 [ -f build/presubmit.times ] && cp build/presubmit.times "$root/build/presubmit.times"
+# The tree's coverage map (#3236), kept only from a pass: `merge_queue.ts coverage` commits it.
+rm -f "$root/build/presubmit.coverage.json"
 if [ "$status" -eq 0 ] && [ -f build/presubmit.ok ]; then
   cp build/presubmit.ok "$root/build/presubmit.ok"
+  [ -f build/julia_tests/coverage.json ] && cp build/julia_tests/coverage.json "$root/build/presubmit.coverage.json"
 fi
 return "$status"
 }

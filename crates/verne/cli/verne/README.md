@@ -55,7 +55,11 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 - **With the stdlib** (#2967): `//crates/verne/cli/verne:verne_lib` is this binary with Julia's
   pinned stdlib (`//bazel/julia:stdlib`, fetched by Bazel: [bazel/julia](../../../../bazel/julia/README.md))
   in its runfiles, for `bazel run` and checks that run the binary. The binary itself keeps the name
-  `verne`, since its crate's name is its target's.
+  `verne`, since its crate's name is its target's. A `using` loads packages from `VERNE_STDLIB` when it
+  is set, else from the first runfiles tree that has `_main/bazel/julia/stdlib`: `RUNFILES_DIR`'s (under
+  `bazel run` and in tests), then `ARGV0.runfiles` beside the binary as it was run, so
+  `bazel-bin/crates/verne/cli/verne/verne_lib FILE` finds it too (`stdlib_dir`). A binary found through
+  `PATH`, or the plain `verne`, has none and needs `VERNE_STDLIB`.
 
 ## How it is checked
 
@@ -72,15 +76,17 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   read. `main` only reads the arguments, the working directory, and the file
   `cli::session::wanted_file` names (by its absolute path, as Julia opens it, #487), and which of
   that path's prefixes is `HOME` (`home_tags`, for the `~` form), and performs
-  the effects in order, each as soon as `cli::session::step_to` tells it (`perform`, through `Writes`,
-  its binding, #921). On either evaluator a program's output is written while it runs, each write before
-  the program's next step: the machine pauses after each event, and the recursion (the default) tells each
-  step's output as the step ends. A write that fails (a closed pipe) ends the process with status 1 at
-  once (`exit_group`), even inside a statement that never ends. Whether effects are performed as they
-  are told is the `cli` `Semantics` profile's effect mode (`semantics::profile::cli().effects`, #1688): `Eager`;
-  under `Collect`, `perform` would keep them all and write them at the end. It writes nothing to stderr: Julia
-  1.14.0-rc1 raises `IOError` (EPIPE) at the `println`, which a program can catch, and if it isn't,
-  reports it and exits with status 1. Whether verne should do the same is a decision on #921. That `main` does so is by reading it and by `tools/typescript/src/binary_check.ts`, which runs
+  the effects in order, each as soon as `cli::session::step_heeded` tells it (`perform`, through
+  `Writes`, its binding, #921). On either evaluator each event a program makes is told to the binding as
+  it is made (lower's `advance_told`), so its output is written while it runs. A program's write that
+  fails (a closed pipe) is the binding's reply, which the program heeds (#3370 item 4): it throws
+  `IOError` where the write was made, as Julia 1.14.0-rc2 does (`IOError("write: broken pipe (EPIPE)",
+  -32)`), which a program can catch, and if it isn't, it is reported and the process exits with status 1.
+  A write of the session's own (the report) that fails ends the process with status 1 at once
+  (`exit_group`). That effects are performed as they are told is the binary's choice of binding
+  (#2415): `Writes`, where the drivers and tests give the collecting one; that its replies are the
+  OS's, and what the session does under them, is accepted by inspection (the session's spec has no
+  replies yet, #3686). That `main` does so is by reading it and by `tools/typescript/src/binary_check.ts`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
@@ -90,3 +96,6 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   calls don't use it (90,000 nested calls take 74 MB, not 364 MB), but parsing and lowering still
   recurse along a node, so both evaluators run on the big stack.
 - **Tested:** by the conformance programs (#292), against `julia`'s output and exit code.
+- **Finding the stdlib** (#2967): `stdlib_test` (`stdlib_test.sh`) runs `verne_lib` on `using LibUV_jll`,
+  which loads LibUV_jll and Libdl, with the stdlib found in `RUNFILES_DIR`, by an absolute and a relative
+  `ARGV0`, and checks that a `VERNE_STDLIB` with no packages is refused (R4101).

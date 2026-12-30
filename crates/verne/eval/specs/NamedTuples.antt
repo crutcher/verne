@@ -20,7 +20,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.base.specs use Value, Values, vnil, vcons, Outcome, ok, thrown, refused, tuple, instance, int, symbol, nothing, typ, ty_a, bool,
     to_list, of_list, argument_error, bounds_error, field_error
 from Rattle.types.types use Node, Nominal, Decl, Param, Ty, builtins-TYPENAME_NAMEDTUPLE
-from Rattle.types.types use builtins-NUMBER, builtins-INTEGER
+from Rattle.types.types use builtins-NUMBER, builtins-INTEGER, builtins-ABSTRACTSTRING
 from Rattle.types.specs use nominal_le
 from Rattle.base.specs use ref
 use Rattle.types.specs.Show as tshow
@@ -28,6 +28,7 @@ use Rattle.types.specs.Flags as fl
 use Rattle.types.specs.Instances as si
 use Rattle.eval.specs.Ops as ops
 use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Pointers as ptrs
 
 -- Whether declaration `d` is one of NamedTuple's instances: its type name is NamedTuple's. A program's
 -- type names come after the builtin ones (`structs::wrapper_of`), so no other declaration has it.
@@ -41,6 +42,12 @@ label_of dc n = cond (eqb (Decl.wrapper dc) builtins-TYPENAME_NAMEDTUPLE) (bytes
 
 abbrev pub type_label : List Decl → ℕ → List ℕ → List ℕ
 type_label ds d n = elim (get_elem? ds d) [ | some dc ↦ label_of dc n | none ↦ n ]
+
+-- The name `setfield!`'s error for an immutable instance gives declaration `d`'s type, shown `n` (#3252):
+-- rc1's `jl_symbol_name(st->name->name)`, the type name's symbol as its definition writes it, with no
+-- module or parameters (`S`, where `type_label` is `Main.M.S`); `NamedTuple` for one (`label_of`).
+abbrev pub bare_label : List Decl → ℕ → List ℕ → List ℕ
+bare_label ds d n = elim (get_elem? ds d) [ | some dc ↦ label_of dc (Decl.name dc) | none ↦ n ]
 
 -- Whether a value holds a NamedTuple, itself or inside a tuple or an instance.
 abbrev mutual
@@ -150,7 +157,16 @@ named_op o v xs ns ws =
   (cond (ops.is_lastindex o) (alone ws (ok (int (length xs))))
   (cond (ops.is_iterate o) (iterate_by v xs ws)
   (cond (ops.is_indexed_iterate o) (indexed_by v xs ws)
-  (thrown (refused 4601)))))))))))
+  (cond (ops.is_isempty o) (alone ws (ok (bool (eqb (length xs) 0))))
+  (thrown (refused 4601))))))))))))
+
+-- `isdefined(v, x)` of an instance (#1851; a keyword sorter's `isdefined(kws, :k)`): a NamedTuple's, whether
+-- `x` names one of its fields (all of a NamedTuple's fields are assigned, so rc1's answer is that); of any
+-- other instance or arguments, refused (R4610).
+abbrev pub isdefined_of : List Decl → List Value → Outcome
+isdefined_of ds (instance d n t ∷ symbol x ∷ []) = cond (is_named ds d)
+  (elim (find_field (fields_of ds d) x 0) [ | some i ↦ ok (bool true) | none ↦ ok (bool false) ]) (thrown (refused 4610))
+isdefined_of ds other = thrown (refused 4610)
 
 -- An operation that takes a NamedTuple among its arguments as it takes any value: `===`, `!==` and `tuple`.
 abbrev pub keeps : ℕ → Bool
@@ -203,19 +219,10 @@ named_eq ds x y = elim (named_of ds x) [
     ]
 ]
 
--- `!(x == y)`: Julia's `!` of what `==` gave.
-abbrev pub not_outcome : Outcome → Outcome
-not_outcome (ok (bool c)) = ok (bool (not c))
-not_outcome (thrown e) = thrown e
-not_outcome (ok v) = thrown (refused 4608)
-
-abbrev pub equality : ℕ → Bool
-equality o = ops.is_eq o || ops.is_ne o
-
--- `==`, `!=` or `≠` of two values one of which is a NamedTuple; none for any other call.
+-- `==` of two values one of which is a NamedTuple; none for any other call. `!=` is Base's `!(x == y)`
+-- (#2730).
 abbrev pub compared : List Decl → ℕ → List Value → Option Outcome
-compared ds o (x ∷ y ∷ []) = cond (equality o)
-  (elim (named_eq ds x y) [ | some r ↦ some (cond (ops.is_eq o) r (not_outcome r)) | none ↦ none ])
+compared ds o (x ∷ y ∷ []) = cond (ops.is_eq o) (named_eq ds x y)
   none
 compared ds o other = none
 
@@ -332,10 +339,44 @@ abbrev pub own_in : List Decl → ℕ → List Value → Bool
 own_in ds t [] = false
 own_in ds t (v ∷ vs) = own_under ds t v || own_in ds t vs
 
--- `==` or `!=` of two instances of one declaration: rc1's `==(x::T, y::T) where T<:Number` is `x === y`,
+-- Whether a value holds an instance of a program's own struct under declaration `t`, itself or inside a
+-- tuple or an immutable instance (#2082), as `has_named` looks.
+abbrev mutual
+  pub own_held : List Decl → ℕ → Value → Bool
+  own_held ds t (tuple xs) = any_own ds t xs
+  own_held ds t (instance d n x) = own_under ds t (instance d n x) || own_held ds t x
+  own_held ds t (ref d c n) = own_under ds t (ref d c n)
+  own_held ds t other = false
+  pub any_own : List Decl → ℕ → Values → Bool
+  any_own ds t vnil = false
+  any_own ds t (vcons x xs) = own_held ds t x || any_own ds t xs
+
+-- Whether any of the values holds one.
+abbrev pub held_in : List Decl → ℕ → List Value → Bool
+held_in ds t [] = false
+held_in ds t (v ∷ vs) = own_held ds t v || held_in ds t vs
+
+-- Whether a value holds an instance of a type the program declared, not a named tuple's (#2992): itself,
+-- inside a tuple, or in an instance's fields.
+abbrev mutual
+  pub has_prog : List Decl → Value → Bool
+  has_prog ds (tuple xs) = any_prog ds xs
+  has_prog ds (instance d n x) = (ltb b.INTRINSIC_DECL d && not (is_named ds d)) || has_prog ds x
+  has_prog ds (ref d c n) = ltb b.INTRINSIC_DECL d
+  has_prog ds other = false
+  pub any_prog : List Decl → Values → Bool
+  any_prog ds vnil = false
+  any_prog ds (vcons x xs) = has_prog ds x || any_prog ds xs
+
+-- Whether any of the values holds one.
+abbrev pub progs_in : List Decl → List Value → Bool
+progs_in ds [] = false
+progs_in ds (v ∷ vs) = has_prog ds v || progs_in ds vs
+
+-- `==` of two instances of one declaration (`!=` is Base's source, #2730): rc1's `==(x::T, y::T) where T<:Number` is `x === y`,
 -- which the builtin's comparison of two instances is.
 abbrev pub same_kind : ℕ → List Value → Bool
-same_kind o (instance d n x ∷ instance e m y ∷ []) = (ops.is_eq o || ops.is_ne o) && eqb d e
+same_kind o (instance d n x ∷ instance e m y ∷ []) = ops.is_eq o && eqb d e
 same_kind o vs = false
 
 -- Whether builtin operation `o` on `ws` meets a program's own number where rc1 runs Base's generic methods
@@ -343,10 +384,14 @@ same_kind o vs = false
 -- `same_kind`; or `string` given one under `Integer`, whose `string` promotes. rc1 answers these by
 -- `promote`'s error or a method the type lacks, depending on its abstract type; a builtin would answer
 -- `false` or its own `MethodError`, so the call is refused (R4609) until Base's promotion code runs from
--- the prelude.
+-- the prelude. Also any builtin but Core's given arguments that hold a program's own string, an instance
+-- of a struct under `AbstractString` (#2082): rc1 runs `AbstractString`'s generic methods on it (`print`
+-- and `==` iterate it), which call the methods the program gives it (`Base.ncodeunits(s::S)`), where
+-- a builtin would answer as for any struct.
 abbrev pub promoting : List Decl → ℕ → List Value → Bool
 promoting ds o ws = (ops.num_op o && own_in ds builtins-NUMBER ws && not (same_kind o ws))
   || (ops.is_string o && own_in ds builtins-INTEGER ws)
+  || (not (ops.core_op o) && held_in ds builtins-ABSTRACTSTRING ws)
 
 -- Builtin `n` called on `ws` in store `st` and declarations `ds` (#2044), as every evaluator runs one
 -- that is no process operation (`rf.run_builtin_at`): one that prints, on the arguments' views
@@ -354,15 +399,20 @@ promoting ds o ws = (ops.num_op o && own_in ds builtins-NUMBER ws && not (same_k
 -- (`named_call`), printing nothing; else `b.call_full`, printing `b.printed`. Shut, so that a proof about a
 -- call on values it doesn't know (`reval`'s `iter_r`) meets one unknown, as it met `b.call_full`; a proof
 -- that computes a call opens both (`Check.antt`'s rows).
+-- A `bitcast` to a `Ptr{U}` that needs no binding, a pointer retyped or `C_NULL` (#3380 K3,
+-- `Pointers.cast_to`), is answered before Core's: Core's has no store to say which `Ptr{U}` a type is.
+abbrev pub ptr_cast : List Node → List Decl → ℕ → List Value → Option Outcome
+ptr_cast st ds o ws = cond (ops.is_bitcast o) (ptrs.cast_to st ds ws) none
+
 unfoldable pub call_full : List Node → List Decl → List ℕ → List Value → Outcome
 call_full st ds n ws = cond (promoting ds (b.op_of n) ws) (thrown (refused 4609)) (cond (shown_call ds (b.op_of n) ws)
   (elim (views_l st ds ws) [ | some ys ↦ b.call_full n ys | none ↦ thrown (refused 4607) ])
-  (elim (named_call ds (b.op_of n) ws) [ | some r ↦ r | none ↦ b.call_full n ws ]))
+  (elim (named_call ds (b.op_of n) ws) [ | some r ↦ r | none ↦ elim (ptr_cast st ds (b.op_of n) ws) [ | some r ↦ r | none ↦ b.call_full n ws ] ]))
 
 unfoldable pub printed : List Node → List Decl → List ℕ → List Value → List ℕ
 printed st ds n ws = cond (promoting ds (b.op_of n) ws) [] (cond (shown_call ds (b.op_of n) ws)
   (elim (views_l st ds ws) [ | some ys ↦ b.printed n ys | none ↦ [] ])
-  (elim (named_call ds (b.op_of n) ws) [ | some r ↦ [] | none ↦ b.printed n ws ]))
+  (elim (named_call ds (b.op_of n) ws) [ | some r ↦ [] | none ↦ elim (ptr_cast st ds (b.op_of n) ws) [ | some r ↦ [] | none ↦ b.printed n ws ] ]))
 
 -- Whether a type's node is a NamedTuple's.
 abbrev pub named_at : List Decl → Option Node → Bool

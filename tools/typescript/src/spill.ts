@@ -4,8 +4,11 @@
  * wrote it and in whichever worktree, ends up as a numbered file in the main checkout's git-ignored
  * `scratch/spill/`, where the parsimony pass reviews them.
  *
- *     bun tools/typescript/src/spill.ts add --kind KIND --cost COST [--when WHEN] [--from WHO] SLUG < BODY
+ *     bun tools/typescript/src/spill.ts add --kind KIND --cost COST [--when WHEN] [--from WHO] [--issues '#A #B'] SLUG < BODY
  *         writes one candidate, `NNN-SLUG.md`, with the body on stdin (Doing, Missed, Found by, Index fix).
+ *         A `cross-conflict` (time lost to another PR's change: a rebase, a conflict, a re-proof) names
+ *         the colliding issues with `--issues`; the two-pass planner reads that line and pushes the
+ *         later of them back by the cost (`lib/plan.ts`'s `spillCollisions`, #3382).
  *     bun tools/typescript/src/spill.ts report [--from WHO] < REPORT
  *         files each spill of an agent's report: the items of its "Spills" section (below). A report
  *         with no such section, or one that says "none", files nothing.
@@ -29,7 +32,7 @@
  *       Found by: printing VERSION. Index fix: a PITFALLS entry.
  *     - `schedule.py review` takes minutes per call.
  *
- * An item's first line may give `kind:`, `cost:` and `when:`, separated by `;`. An item without them
+ * An item's first line may give `kind:`, `cost:`, `when:` and `issues:`, separated by `;`. An item without them
  * is kept as it is, as kind `unsorted`: a spill said loosely is still worth more than one not said.
  *
  * Numbers are never reused: PITFALLS cites spills by number after their files are deleted. The next
@@ -42,13 +45,14 @@ import { basename, join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
 
 /** The kinds META_CYCLE.md names, and `unsorted` for a spill whose kind nobody gave. */
-export const KINDS = ["missing-index", "missing-doc", "wrong-assumption", "name-collision", "tool-surprise", "tooling-repair", "feature-gap", "unsorted"] as const;
+export const KINDS = ["missing-index", "missing-doc", "wrong-assumption", "name-collision", "tool-surprise", "tooling-repair", "feature-gap",
+  "cross-conflict", "idle-slot", "stale-wake", "replan-churn", "costly-hold", "unsorted"] as const;
 export type Kind = (typeof KINDS)[number];
 
 export class SpillError extends Error {}
 
 /** A candidate: its front matter and body. */
-export type Spill = { kind: Kind; cost: string; when: string; from: string; body: string };
+export type Spill = { kind: Kind; cost: string; when: string; from: string; body: string; issues?: string };
 
 const isKind = (k: string): k is Kind => (KINDS as readonly string[]).includes(k);
 
@@ -66,7 +70,8 @@ export function slug(text: string): string {
 /** A candidate as its file's text. */
 export function render(s: Spill): string {
   const from = s.from === "" ? "" : `from: ${s.from}\n`;
-  return `---\nstatus: candidate\nkind: ${s.kind}\ncost: ${s.cost}\nwhen: ${s.when}\n${from}---\n${s.body.trim()}\n`;
+  const issues = s.issues ? `issues: ${s.issues}\n` : "";
+  return `---\nstatus: candidate\nkind: ${s.kind}\ncost: ${s.cost}\nwhen: ${s.when}\n${issues}${from}---\n${s.body.trim()}\n`;
 }
 
 /** A file's front matter and body; null if it has none. */
@@ -107,13 +112,13 @@ export function reportSpills(report: string, from: string, today: string): Spill
     .map((item) => {
       const first = item[0] as string;
       const fields: Record<string, string> = {};
-      // The first line is front matter only if every `;` part of it is `kind:`, `cost:` or `when:`.
-      const parts = first.split(";").map((p) => /^\s*(kind|cost|when):\s*(.+?)\s*$/.exec(p));
+      // The first line is front matter only if every `;` part of it is `kind:`, `cost:`, `when:` or `issues:`.
+      const parts = first.split(";").map((p) => /^\s*(kind|cost|when|issues):\s*(.+?)\s*$/.exec(p));
       const header = parts.every((p) => p !== null);
       if (header) for (const p of parts) fields[(p as RegExpExecArray)[1] as string] = (p as RegExpExecArray)[2] as string;
       const body = (header ? item.slice(1) : item).join("\n").trim();
       const kind = fields.kind !== undefined && isKind(fields.kind) ? fields.kind : "unsorted";
-      return { kind, cost: fields.cost ?? "?", when: fields.when ?? today, from, body } satisfies Spill;
+      return { kind, cost: fields.cost ?? "?", when: fields.when ?? today, from, body, ...(fields.issues ? { issues: fields.issues } : {}) } satisfies Spill;
     })
     .filter((s) => s.body !== "" && !/^none\.?$/i.test(s.body));
 }
@@ -220,7 +225,7 @@ export function count(dir: string): string[] {
   return [`${total} spill candidates in ${dir}`, ...rows.map(([kind, costs]) => `${String(costs.length).padStart(4)}  ${kind}  (${costs.join(", ")})`)];
 }
 
-const USAGE = `usage: bun tools/typescript/src/spill.ts add --kind KIND --cost COST [--when WHEN] [--from WHO] SLUG < BODY
+const USAGE = `usage: bun tools/typescript/src/spill.ts add --kind KIND --cost COST [--when WHEN] [--from WHO] [--issues '#A #B'] SLUG < BODY
        bun tools/typescript/src/spill.ts report [--from WHO] < REPORT
        bun tools/typescript/src/spill.ts collect [--dry-run]
        bun tools/typescript/src/spill.ts count`;
@@ -256,7 +261,8 @@ export function main(argv: string[], io: Io, where: () => Place = place): number
       const body = io.stdin();
       if (body.trim() === "") throw new SpillError("no body on stdin: say what you were doing, what was missed, how it was found, and the index fix");
       const w = where();
-      const spill: Spill = { kind: flags.kind, cost: flags.cost, when: flags.when ?? w.today, from: flags.from ?? "", body };
+      const spill: Spill = { kind: flags.kind, cost: flags.cost, when: flags.when ?? w.today, from: flags.from ?? "", body,
+        ...(flags.issues !== undefined ? { issues: flags.issues } : {}) };
       io.out(`scratch/spill/${file(join(w.main, "scratch/spill"), render(spill), words[0] as string, w.floor)}`);
       return 0;
     }

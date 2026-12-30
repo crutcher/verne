@@ -1,9 +1,7 @@
 /**
  * Planting bugs safely (#650; ported from `tools/python/plant.py`, #2116): a run's lock and backups
  * (`Planting`), a plant's edits (`apply`), and a run of plants with their checks (`run`). The command
- * line is `src/plant.ts`. `tools/python/plant.py` keeps a copy for `tools/python/mutants.py` until
- * mutants is ported; the two share `build/plant.lock` and its format, so either one's `--restore`
- * puts back the other's killed run.
+ * line is `src/plant.ts`; `lib/mutants.ts` plants its mutants through `Planting` (#829).
  *
  * - **One run at a time:** `build/plant.lock` holds the running tool's pid, and a second run refuses
  *   while that process is alive. A dead run's lock is restored from first.

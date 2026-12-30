@@ -12,7 +12,7 @@
 use crate::builtins::{NO_SUPER, TYPENAME_COUNT, TYPEOFBOTTOM};
 use crate::build_ids::MODULE_MAIN;
 use crate::flags::decl_abstract;
-use crate::gsettle::subst_g;
+use crate::gsettle::{app_bounded, found_closed, norm_params, params_from, subst_g, Settle};
 use crate::gstore::{abstract_body, no_free, put_g, union_all, GArg, GNode};
 use base::values::{TyRef, Value};
 use crate::instances::{first_misfit, instance_of};
@@ -20,18 +20,20 @@ use crate::nodes::is_tuple_node;
 use crate::premises::{params_all, wrap_free};
 use crate::show::braced;
 use crate::templates::{canonical, Instance};
+use crate::order::struct_flags;
 use crate::{intern, nominal_le, Decl, Node, Param, NO_WRAPPER};
 
 ghost { from Rattle.types.specs.Lemmas.Premises use DeclChecks };
 ghost { use Rattle.types.specs.Structs as ssr };
 ghost { use Rattle.types.specs.Templates as stp };
 ghost { use Rattle.types.specs.GStore as sgst };
+ghost { use Rattle.types.specs.GSettle as sgs };
 ghost { from native.List use drop };
 
 /// A declared type name (#1237): its name; its parameters' names and closed bounds (lower, upper, as
 /// Stage A handles); its supertype's template and each field's, as open-store handles over the
 /// parameters; its fields' names; and whether it is mutable.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct TypeName {
     pub name: Vec<u8>,
     pub vars: Vec<Vec<u8>>,
@@ -213,13 +215,15 @@ fn copy_names(fs: &[Vec<u8>]) -> Vec<Vec<u8>>
     out
 }
 
-/// The new instance's declaration (`ssr.struct_decl`): named as Julia prints it, `P{Int64}`.
+/// The new instance's declaration (`ssr.struct_decl`): named as Julia prints it, `P{Int64}`, with its
+/// flags and size from its field types (`order::struct_flags`, #3260).
 fn struct_decl(store: &[Node], ds: &[Decl], tn: &TypeName, w: u32, cs: Vec<Param>, sup: u32, fts: Vec<u32>) -> Decl
     ensures { result ≡ ssr.struct_decl store.now ds.now tn.now w cs sup fts }
 {
     let mut name = tn.name.clone();
     braced(store, ds, &cs, cs.len(), &mut name);
-    Decl { name, sup, flags: if tn.mutable { 4 } else { 0 }, size: 0, fields: copy_names(&tn.fields), ftypes: fts, wrapper: w, params: cs, name_module: MODULE_MAIN, name_init: false, qual: Vec::new() }
+    let (flags, size) = struct_flags(store, ds, tn.mutable, &fts);
+    Decl { name, sup, flags, size, fields: copy_names(&tn.fields), ftypes: fts, wrapper: w, params: cs, name_module: MODULE_MAIN, name_init: false, qual: Vec::new() }
 }
 
 /// The new declaration appended, when the premises allow it (`ssr.push_struct`), as `templates`'
@@ -307,6 +311,42 @@ pub fn instantiate_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, 
         return Instance::Misfit(i);
     }
     make_struct(fi, store, ds, g, supers, tn, w, cs)
+}
+
+/// Declared type name `k` applied to `xs`, some of them open, as Julia's `jl_apply_type` does it
+/// (`ssr.apply_struct_g`, #1236): each type argument normalized (`gsettle::norm_params`); then, all at
+/// Stage A, the instance (`instantiate_struct`) at a `Closed` node, `Throws` for a misfit; else each
+/// argument checked against the type name's bounds and an `App` node (`gsettle::app_bounded`), as
+/// `gsettle::app_g` does for a builtin type name. Declined for a type name not declared, a count other
+/// than its parameters', or a full open store.
+pub fn apply_struct_g(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], names: &[TypeName], k: usize, xs: &[GArg]) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, ds.new, g.new)) ≡ ssr.apply_struct_g fi supers.now tv.now names.now k xs.now (store.old, ds.old, g.old) }
+{
+    if k >= names.len() {
+        return Err(Settle::Declined);
+    }
+    let Some(w) = wrapper_of(k) else {
+        return Err(Settle::Declined);
+    };
+    let tn = &names[k];
+    if (xs.len() != tn.vars.len()) | (xs.len() != tn.bounds.len()) {
+        return Err(Settle::Declined);
+    }
+    let ys = match norm_params(fi, store, ds, g, supers, tv, xs) {
+        Ok(ys) => ys,
+        Err(e) => return Err(e),
+    };
+    if g.len() >= 4294967296 {
+        return Err(Settle::Declined);
+    }
+    match params_from(g, &ys) {
+        Some(ps) => {
+            let r = instantiate_struct(fi, store, ds, g, supers, names, k, &ps);
+            found_closed(store, g, r)
+        }
+        None => app_bounded(store, ds, g, &tn.bounds, w, &ys),
+    }
 }
 
 // ---- Declaring a type name (#1236, layer 2)
@@ -421,6 +461,16 @@ fn template(g: &mut Vec<GNode>, vs: &[Var], h: u32) -> Option<u32>
     if no_free(g, b) { Some(b) } else { None }
 }
 
+/// The supertype's template (`ssr.sup_template`, #1236): `Ref{T}` with `T` the parameter, as a field type's.
+fn sup_template(g: &mut Vec<GNode>, vs: &[Var], sup: &Value) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ ssr.sup_template vs.now sup.now g.old }
+{
+    let Some(h) = g_handle(g, sup) else {
+        return None;
+    };
+    template(g, vs, h)
+}
+
 /// Each field type's template, after `acc` (`ssr.templates_from`).
 fn templates(g: &mut Vec<GNode>, vs: &[Var], ts: &[Value]) -> Option<Vec<u32>>
     ensures { (sgst.as_step result, g.new) ≡ ssr.templates_from vs.now [] ts.now g.old }
@@ -506,8 +556,8 @@ fn bind_all(g: &mut Vec<GNode>, vs: &[Var], b: u32) -> Option<u32>
 /// supported yet: a parameter that isn't a `TypeVar` with closed bounds, a field type that isn't a type
 /// or holds another `TypeVar`, a full store or table.
 pub fn declare_name(g: &mut Vec<GNode>, names: &mut Vec<TypeName>, tv: &[(Vec<u8>, u32, u32)], name: &[u8], mutable: bool,
-    sup: u32, fields: &[Vec<u8>], ts: &[Value], ps: &[Value]) -> Option<u32>
-    ensures { (sgst.as_step result, (g.new, names.new)) ≡ ssr.declare_name tv.now name.now mutable sup fields.now ts.now ps.now (g.old, names.old) }
+    sup: &Value, fields: &[Vec<u8>], ts: &[Value], ps: &[Value]) -> Option<u32>
+    ensures { (sgst.as_step result, (g.new, names.new)) ≡ ssr.declare_name tv.now name.now mutable sup.now fields.now ts.now ps.now (g.old, names.old) }
 {
     let Some(w) = wrapper_of(names.len()) else {
         return None;
@@ -515,7 +565,7 @@ pub fn declare_name(g: &mut Vec<GNode>, names: &mut Vec<TypeName>, tv: &[(Vec<u8
     let Some(vs) = vars_of(g, tv, ps) else {
         return None;
     };
-    let Some(st) = put_g(g, GNode::Closed(sup)) else {
+    let Some(st) = sup_template(g, &vs, sup) else {
         return None;
     };
     let Some(fts) = templates(g, &vs, ts) else {

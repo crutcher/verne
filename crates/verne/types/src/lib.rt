@@ -48,6 +48,8 @@ use builtins::{
     COUNT, FLAGS, NAMES, NAME_LENS, NAME_STARTS, NO_SUPER, PARAM1_KINDS, PARAM1_VALUES, PARAM2_KINDS, PARAM2_VALUES,
     PARAM_COUNTS, SIZES, SUPERS, TYPENAME_LENS, TYPENAME_NAMES, TYPENAME_STARTS, WRAPPERS,
     MODULE_LENS, MODULE_NAMES, MODULE_STARTS, TYPENAME_MODULES, NAME_MODULES, NAME_INITS, DECL_MODULES,
+    PARAM_MODULE_HASHES, PARAM_MODULE_LENS, PARAM_MODULE_NAMES, PARAM_MODULE_STARTS, EXPR, QUOTENODE, LINENUMBERNODE,
+    SYMBOL, INT64,
 };
 
 /// A type node, its parts by handle (`specs/Lib.antt`'s reading of it).
@@ -70,6 +72,25 @@ pub enum Node {
     /// `Core.TypeEgal{t}` (#655): a type value's lookup type, whose only member is the type `t`; with the
     /// declaration of its value's kind, `typeof(t)` (`DataType`, `Union`, `TypeEq`, `TypeofBottom`).
     TypeEgal(u32, u32),
+}
+
+/// A copy, proved equal to the original (#3230: the prelude's process, run once and copied for each run).
+impl Clone for Node {
+    ghost is_clone = { λ original copy. copy ≡ original };
+
+    #[total]
+    fn clone(&self) -> Node {
+        match self {
+            Node::Any => Node::Any,
+            Node::Bottom => Node::Bottom,
+            Node::Nominal(d) => Node::Nominal(*d),
+            Node::Union(xs) => Node::Union(xs.clone()),
+            Node::Tuple(xs) => Node::Tuple(xs.clone()),
+            Node::Vararg(xs, t) => Node::Vararg(xs.clone(), *t),
+            Node::TypeOf(d) => Node::TypeOf(*d),
+            Node::TypeEgal(d, h) => Node::TypeEgal(*d, *h),
+        }
+    }
 }
 
 /// Whether two lists of handles are the same (`specs.same_list`).
@@ -163,9 +184,19 @@ pub fn intern(store: &mut Vec<Node>, node: Node) -> usize
 /// A parameter of an applied type (`P{Int64}`, `Array{Int64, 1}`, `Val{true}`, `Val{:x}`) (#1224,
 /// RFC 05 proposal 12): a declared type by its declaration (`Declared`, the one form of a parameter that
 /// is a nominal type), another type by its handle, or a bits value: an `Int64` as its 64-bit word (two's
-/// complement, as `base::Value::Int` holds it, #1274), a `Bool`, a symbol's bytes, or a tuple of
-/// symbols, each by its bytes (`NamedTuple`'s names, `Val{(:a, :b)}`, #2044).
-#[derive(Drop)]
+/// complement, as `base::Value::Int` holds it, #1274), a `Bool`, a symbol's bytes, a tuple of
+/// symbols, each by its bytes (`NamedTuple`'s names, `Val{(:a, :b)}`, #2044), or a value of any other
+/// primitive type (`Bits`, #2058): its type's declaration and its bytes as Julia lays them out, least
+/// significant first (`Val{3.0}`, `Val{'a'}`, `Val{Int8(1)}`, `Core.CPU` in `Memory{T}`'s
+/// `GenericMemory{:not_atomic, T, Core.CPU}`). Julia allows any isbits value as a parameter; one with
+/// fields (`Val{1 + 2im}`) is not held yet. An `Int64` or a `Bool` is always `IntValue` or `BoolValue`,
+/// never `Bits` (whoever makes one keeps to that form): two parameters are the same value exactly when they
+/// are the same form. A module (`ModuleValue`, #2058: `Core` in `Core.AddrSpace{Core}`, `Val{Main.M}`) is
+/// its hash, Julia's `m->hash` and so its `objectid` (`typehash::module_hash`), and its name as `print`
+/// writes it (`Base.Math`, `Main.M`); two are the same module when both are. A module that replaces one
+/// of the same name (`module M … end` run twice) has the same hash and name, so it is the same parameter
+/// here, where rc1 tells the two apart.
+#[derive(Clone, Drop)]
 pub enum Param {
     Declared(u32),
     Ty(u32),
@@ -173,10 +204,28 @@ pub enum Param {
     BoolValue(bool),
     SymValue(Vec<u8>),
     Syms(Vec<Vec<u8>>),
+    Bits(u32, Vec<u8>),
+    ModuleValue(u64, Vec<u8>),
+}
+
+/// Parameter module `m`'s name (`specs.param_module_name`, #2058), as `Core`.
+fn param_module_name(m: usize) -> Vec<u8>
+    ensures { result ≡ specs.param_module_name m }
+{
+    let start = at(&PARAM_MODULE_STARTS, m, 0) as usize;
+    let len = at(&PARAM_MODULE_LENS, m, 0) as usize;
+    let mut name: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    // At most `len` bytes, and none past the table's end, as `take` of `drop` gives them.
+    while (k < len) & (start + k < PARAM_MODULE_NAMES.len()) {
+        name.push((PARAM_MODULE_NAMES[start + k] % 256) as u8);
+        k += 1;
+    }
+    name
 }
 
 /// The parameter a builtin table's entry stands for (`specs.param_of`): kind 0 a declared type, 1 an
-/// `Int`, 2 a `Bool`.
+/// `Int`, 2 a `Bool`, 3 a module (#2058), by its hash and name.
 fn param_of(kind: u32, value: u32) -> Param
     ensures { result ≡ specs.param_of kind value }
 {
@@ -184,17 +233,26 @@ fn param_of(kind: u32, value: u32) -> Param
         Param::Declared(value)
     } else if kind == 1 {
         Param::IntValue(value as u64)
-    } else {
+    } else if kind == 2 {
         Param::BoolValue(value == 1)
+    } else {
+        let m = value as usize;
+        let h = if m < PARAM_MODULE_HASHES.len() { PARAM_MODULE_HASHES[m] } else { 0 };
+        Param::ModuleValue(h, param_module_name(m))
     }
 }
 
 /// The `wrapper` of a declaration that is no instance of an applied type.
 pub const NO_WRAPPER: u32 = 65535;
 
+/// The `size` of a bits struct that isn't a singleton and whose layout isn't modelled (#3260): not 0, so
+/// `order::decl_singleton` doesn't take it for one, and not a primitive's, so `layout` gives none, as it
+/// does for `UnitRange{Int64}`.
+pub const UNMODELLED_SIZE: u32 = 4294967295;
+
 /// A nominal type's declaration: its name, its supertype's declaration (`builtins::NO_SUPER` for
 /// `Any`), its flags (abstract 1, primitive 2, mutable 4, isbits 8, printed with `Core.` 16) and a
-/// primitive type's size; a struct's field names and their types' handles (#740), none for the others.
+/// primitive type's size (a bits struct's: 0 for a singleton, else `UNMODELLED_SIZE`, #3260); a struct's field names and their types' handles (#740), none for the others.
 /// An instance of an applied type (#1224) also names its wrapper, its type name (Julia's `TypeName`,
 /// in a table of its own, not a declaration: `AbstractArray`'s for `AbstractVector{Int64}`), and its
 /// parameters; any other has `NO_WRAPPER` and none.
@@ -204,7 +262,7 @@ pub const NO_WRAPPER: u32 = 65535;
 /// and whether `jl_init_types` made the type name, which then reads build id 0 whatever its module.
 /// What its name prints after (#2353): `Main.M.` for a type a user module `M` declares, which Main can't
 /// see by that name; empty for any other.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct Decl {
     pub name: Vec<u8>,
     pub sup: u32,
@@ -242,6 +300,47 @@ fn param_slot(count: u32, nth: u32, kind: u32, value: u32) -> Vec<Param>
     out
 }
 
+/// Bytes, as a list.
+fn bytes(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ b.now }
+{
+    b.to_vec()
+}
+
+/// The field names of builtin declaration `i` (`specs.builtin_fields`, #1446): `Expr`'s, `QuoteNode`'s and
+/// `LineNumberNode`'s; none for any other.
+pub fn builtin_fields(i: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.builtin_fields i }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if i == EXPR as usize {
+        out.push(bytes(b"head"));
+        out.push(bytes(b"args"));
+    } else if i == QUOTENODE as usize {
+        out.push(bytes(b"value"));
+    } else if i == LINENUMBERNODE as usize {
+        out.push(bytes(b"line"));
+        out.push(bytes(b"file"));
+    }
+    out
+}
+
+/// The types of builtin declaration `i`'s leading fields, as handles in `seeded` (`specs.builtin_ftypes`,
+/// #1446): up to the first whose type Stage A can't name.
+pub fn builtin_ftypes(i: usize) -> Vec<u32>
+    ensures { result ≡ specs.builtin_ftypes i }
+{
+    let mut out: Vec<u32> = Vec::new();
+    if i == EXPR as usize {
+        out.push(SYMBOL);
+    } else if i == QUOTENODE as usize {
+        out.push(COUNT as u32);
+    } else if i == LINENUMBERNODE as usize {
+        out.push(INT64);
+    }
+    out
+}
+
 /// Builtin declaration `i`, from the generated tables (`specs.builtin`).
 pub fn builtin(i: usize) -> Decl
     ensures { result ≡ specs.builtin i }
@@ -268,8 +367,8 @@ pub fn builtin(i: usize) -> Decl
         sup: at(&SUPERS, i, 0),
         flags: at(&FLAGS, i, 0),
         size: at(&SIZES, i, 0),
-        fields: Vec::new(),
-        ftypes: Vec::new(),
+        fields: builtin_fields(i),
+        ftypes: builtin_ftypes(i),
         wrapper: at(&WRAPPERS, i, NO_WRAPPER),
         params,
         name_module: at(&NAME_MODULES, i, NO_MODULE),

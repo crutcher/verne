@@ -10,6 +10,8 @@ import { ROOT } from "../lib/toolkit.ts";
 
 const DOCTOR = join(ROOT, "tools/shell/doctor.sh");
 const WANT = readFileSync(join(ROOT, "tools/reference_julia"), "utf8").trim();
+/** A stand-in git whose checkout is this one, and whose every other answer is COMMIT. */
+const fakeGit = (commit: string) => `#!/bin/sh\ncase "$*" in *--show-toplevel*) echo '${ROOT}';; *) echo ${commit};; esac\n`;
 const NO_JULIA = "no items whose acceptance compares with Julia (difftests, conformance)";
 const NO_PROBES = "no limit probes (tools/shell/probe.sh's memory caps)";
 
@@ -17,7 +19,7 @@ const NO_PROBES = "no limit probes (tools/shell/probe.sh's memory caps)";
 const UTILITIES = ["bash", "sh", "cat", "grep", "sed", "awk", "tr", "head", "tail", "readlink", "basename", "dirname", "flock"];
 const PIN = (/^\| Commit \| `([0-9a-f]{40})`/m.exec(readFileSync(join(ROOT, "docs/TOOLCHAIN.md"), "utf8")) as RegExpExecArray)[1] as string;
 
-// Each answers `-e 'print(VERSION)'` with its version, as julia_probe_test.py's do.
+// Each answers `-e 'print(VERSION)'` with its version, as julia_probe.test.ts's do.
 const ANSWER = '[ "$*" = "--startup-file=no -e print(VERSION)" ] && { printf %s "$version"; exit 0; }\nexit 1\n';
 const JULIA = `#!/bin/sh\nversion=VERSION\ncase "$1" in +*) exit 1 ;; esac\n${ANSWER}`;
 const LAUNCHER = `#!/bin/sh\nversion=1.12.6\n[ "$1" = "+${WANT}" ] && { version=${WANT}; shift; }\n${ANSWER}`;
@@ -47,8 +49,9 @@ class Machine {
     this.tool("rattle/rattle/build/rattle", "#!/bin/sh\n");
     this.tree.write("home/.bazelrc", `common --override_module=rattle=${this.rattle}\n`);
     this.tree.write("cgroup/user/cgroup.controllers", "cpu memory pids\n");
-    // git's one use is the Rattle checkout's commit: the pin.
-    this.tool("bin/git", `#!/bin/sh\necho ${PIN}\n`);
+    // git's two uses: the checkout the caller stands in (caller_root.sh, #3527), and the Rattle
+    // checkout's commit, the pin.
+    this.tool("bin/git", fakeGit(PIN));
     this.tool("bin/bazelisk", "#!/bin/sh\n");
     this.tree.link("bin/bazel", join(this.bin, "bazelisk"));
     this.tool("bin/bun", "#!/bin/sh\necho 1.4.0\n");
@@ -101,6 +104,9 @@ test("everything present", () => {
   // The row files' merge driver is the real clone's git config, set or not (#1742).
   expect(["ok", "absent"]).toContain(all["row merge"] as string);
   delete all["row merge"];
+  // So is the generated files' driver, which the same `--install` sets (#3390).
+  expect(["ok", "absent"]).toContain(all["generated merge"] as string);
+  delete all["generated merge"];
   expect(Object.fromEntries(Object.entries(all).filter(([, s]) => s !== "ok"))).toEqual({ "bazel slots": "absent" });
 });
 
@@ -178,7 +184,7 @@ test("rattle without a compiler fails", () => {
 });
 
 test("rattle off its pin fails", () => {
-  machine.tool("bin/git", "#!/bin/sh\necho 0123456789abcdef0123456789abcdef01234567\n");
+  machine.tool("bin/git", fakeGit("0123456789abcdef0123456789abcdef01234567"));
   const [code, report] = machine.report();
   const rattle = tool(report, "rattle");
   expect([code, rattle.state]).toEqual([1, "missing"]);

@@ -24,15 +24,35 @@ inside itself, on the host's stack. Three things follow.
 ## The shapes
 
 ```
-Machine   = { frame, process, world }            the running activation; as before
+Machine   = { frame, process }                   the running activation; as before
+Frame     = { slots, values, statics, handlers, excs, at }   an activation's own; `at` its version handle (#2878)
 State     = { code, pc, fuel, m : Machine, callers }   it, its place in its code, its fuel, and who waits
-Suspended = { code, pc, fuel, frame, world, dest }     a caller: where it goes on, and with what
+Suspended = { code, pc, fuel, frame, dest }      a caller: where it goes on, and with what
 Dest      = to_ssa i | to_place target           where the callee's value goes in it
+Process   = { store, trace, current }         what the run has defined, its events, and the module it runs in (#2872)
+Store     = { globals, base_globals, modules, defs, version, seals, bodies, heap, naming, space }   the binding store (#2868); version is world age (#2873); seals the images closed, Base's first (#3426)
 ```
 
 `callers` is a list with the innermost caller last, as the code's `Vec` holds it. `code` is a number: 0
 is the run's own code, and `b + 1` is the program's method body `b`. The process isn't in a `Suspended`,
 because there is one process: a caller goes on with whatever its callee left in it.
+
+A frame holds only a version handle into the store (ADR 0010 case 0001, #2878): `at`, the store's
+version it runs in, a world in Julia's words. A run's first frame is at the store's newest version
+(`entry`), a callee's frame at its caller's (`entry_frame`), `latestworld` moves the running frame to the
+newest, and a catch moves it back to its handler's. Dispatch reads it (`frame_at`). A pop gives the caller
+its frame back, and so its version: a `Suspended` keeps no world of its own.
+The tree evaluator's `State` holds the same handle, `at`, which a call reads as the machine's frame's
+(#2878, layer b); it defines nothing, so it stays at the start's version. Lowering's `reval` holds one
+too, `RState.at` (#2878, layer c): it starts at the newest version, as a run's first frame does, and keeps
+it, since `reval` defines nothing. A type called with no method bodies (`bare_m`, `bare_r`) reads the
+handle, as dispatch does. Refine's `Agree` relates the machine's frame's handle to `reval`'s, and Front's
+`Matches` `reval`'s to the tree evaluator's. A read of Main's global reads the handle too (#2877,
+`EvalIr.read_global`): the binding's partition that covers it (`find_at`), the machine's at the frame's
+version and `reval`'s at the state's; so do the machine's reads of Base's own bindings (`read_base`) and of a
+module's (`read_user`, `Modules.module_get_at`, #3373). While each binding is one whole partition that is the newest
+(`find_at-whole`), which is how Front's `read-agrees` meets the tree evaluator, whose globals are plain
+cells, one in every version.
 
 ## A move
 
@@ -45,7 +65,7 @@ which sees only the running activation and answers with what to do next:
 | goes on, or jumps | the same callers, a new `pc`, one unit of fuel less |
 | calls a method | push: the caller is suspended at the statement after, with the fuel it has left, and the body starts in a new frame with that same fuel |
 | calls with `depth` callers waiting | the run ends with `StackOverflowError` |
-| returns, and a caller waits | pop: the caller's frame, world and fuel again, the value put at its `Dest` |
+| returns, and a caller waits | pop: the caller's frame (so its version) and fuel again, the value put at its `Dest` |
 | returns, and none waits | the run ends with the value |
 | throws | the run ends with the exception (M10 will look for a handler among the callers first) |
 
@@ -60,10 +80,17 @@ left (`cost f d` for an activation with `f` fuel and room for `d` more callers, 
 and every move that goes on lowers it (`move-weight`), as does serving a request record (`serve-weight`; both: `turn-weight`). The code's loop has the same measure.
 
 **The foreign binding stays out of the move** (#2479, layer 3c). A step that calls a foreign entry pushes a
-request record; the drivers (`s_run_with`, `s_listen_with`), which hold the binding and its state beside
+request record; the drivers (`s_run_to`, `s_listen_with`), which hold the binding and its state beside
 the machine (`Machine × S`), serve it at the next turn (`turn`) by the binding's model, and `move` never
 sees the binding. So lowering's proofs, over the refusing binding's instances `s_run` and `s_listen`, are
 unchanged, and the agreement (`s_eval_ir_in_with-agrees`) holds for every binding's model and state.
+
+**The drivers tell** (#3370), as the recursion's do. Each move's step tells its events to the environment
+binding as the step ends (`spec.move_told`; a failed write throws), and the drivers leave the state quiet;
+from a quiet state that is `move` through the pair of bindings (`both`) with its end `hushed`
+(`move-hushed`, `turn-hushed`). `s_run_to` hears the state's events first and runs to the end, the run
+being `s_run_with` with the told events taken out. The roots that keep the old contract (`s_run`,
+`s_listen_with`, `s_eval_ir_with`) tell a collecting binding and put its events back.
 
 ## What stays
 
@@ -138,7 +165,7 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   `advance` runs a whole top-level statement, and its events come out at the statement's end, still in
   order. Through a binding it needn't pause (below): `advance_to` hands each step's events on as it ends.
 - **The recursion through a binding** (the maintainer's decision on #921: keep the recursion, and give it
-  the environment binding). The recursion still can't pause, but it needn't: it runs with an `Observer`,
+  the environment binding). The recursion still can't pause, but it needn't: it runs with a `Binding`,
   the binding's operation for effects (`crates/verne/eval/src/process.rt`), and `run_from_to` hands each
   step's events to it as the step ends, at every depth of calls. So through a binding that writes them out,
   each event reaches the outside before the next step, in order, as on the machine. What a binding keeps

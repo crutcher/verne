@@ -3,8 +3,8 @@
 //! stderr and the exit status, told to this wrapper's binding (`Writes`, a `Teller`) as the program
 //! runs. This wrapper only reads the arguments, the working directory, the one file that
 //! `cli::session::wanted_file` names, which of that path's prefixes is the home directory (`home_tags`),
-//! and each file the program `include`s, when the session asks for it (`serving`), and performs the
-//! effects in order. It is proved never to panic.
+//! and each file the program `include`s or package it loads, when the session asks for it (`serving`), the
+//! stdlib directory (`stdlib_dir`), and performs the effects in order. It is proved never to panic.
 //!
 //! **Development mode** (#2879): with `VERNE_DEV=1` in the environment, a run that fails is followed, on
 //! stderr and after rc1's report, by lines that start `verne dev:`: the evaluator, the refusal's code with
@@ -14,10 +14,10 @@
 
 use base::values::{Exception, Outcome};
 use cli::Ending;
-use cli::session::{asked_file, file_reply, open, root_of, step, step_to, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
+use cli::session::{asked_file, file_reply, open, root_of, stage_heap, step_heeded, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
 use platform::Reference;
 use refusal_registry::REGISTRY_TSV;
-use semantics::profile::{Effects, Platform, Root};
+use semantics::profile::{Platform, Root};
 use show::{Show, Text};
 use std::env;
 use std::ffi::RefOsStr;
@@ -65,14 +65,10 @@ fn home_tags(path: &[u8]) -> Vec<Vec<u8>> {
     tags
 }
 
-/// How many moves the machine makes, at most, between two writes of what it did: a few milliseconds. It
-/// also pauses after each move that makes an event, and the recursion tells each step's effects as the step
-/// ends, so each write is made before the program's next step (#921).
-const MOVES: u64 = 65536;
-
 /// The binding that performs a session's effects (#921): each write as soon as the session tells it, and
-/// the exit status kept for `main`. A write that fails ends the process at once with status 1, as no later
-/// output can follow it, even inside a statement that never ends. In development mode (`dev`, #2879) it
+/// the exit status kept for `main`. A program's write that fails is the reply (`reply`), which the program
+/// throws as `IOError` (#3370 item 4). A write of the session's own, such as the report, that fails ends
+/// the process at once with status 1, as no later output can follow it. In development mode (`dev`, #2879) it
 /// also keeps the last write to stderr, which at a failure is the report: the session writes a report
 /// whole, just before the exit status; and the exception a run ended in, as the session tells its binding
 /// (`ended`), shown as Verne holds it.
@@ -110,6 +106,33 @@ impl Teller for Writes {
         }
     }
 
+    /// A run's write performed as it is made (#3370 item 4): a failure is the reply, the libuv word of the
+    /// OS's error number (`EPIPE`: 4294967264, rc2's `-32`), which the run throws as `IOError` where the
+    /// write was made. That the reply is the OS's is accepted by inspection: the binding has no model.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32> {
+        for effect in effects {
+            match effect {
+                Effect::Write(file, bytes) => {
+                    if let Err(e) = io::write_all(file, &bytes) {
+                        let n: u32 = match e.raw_os_error() {
+                            Some(n) => if n > 0 { n as u32 } else { 5 },
+                            None => 5,
+                        };
+                        return Some(u32::MAX - n + 1);
+                    }
+                    if self.dev && file == 2 {
+                        self.report = bytes;
+                    }
+                }
+                Effect::Exit(code) => self.code = code,
+            }
+        }
+        None
+    }
+
     #[partial]
     #[never_panics]
     fn ended(&mut self, ending: &Ending) {
@@ -122,23 +145,24 @@ impl Teller for Writes {
 }
 
 /// The binding that serves the file a stage asks for (#2355, ADR 0002; `asked_file`): the file's bytes,
-/// read here, or the error number the read failed with; none when it asks for none. The session's proofs
+/// read here, or the error number the read failed with; none when it asks for none. It allocates by counting
+/// from `next`, the heap's length where the stage goes on (`stage_heap`, #2881). The session's proofs
 /// hold for any reply; that this one is the file's is accepted by inspection. `perform` wraps it in
 /// `Hosted` (#2481), which sends every other foreign call to the profile's platform's binding (`binding`).
 #[partial]
 #[never_panics]
 #[unconfined]
-fn serving(asked: Option<Vec<u8>>) -> Supplied {
+fn serving(asked: Option<Vec<u8>>, next: usize) -> Supplied {
     match asked {
-        None => Supplied { reply: None },
+        None => Supplied { reply: None, next },
         Some(path) => match fs::read(RefPath::new(RefOsStr::from_bytes(&path))) {
-            Ok(bytes) => Supplied { reply: Some(file_reply(&path, Some(bytes), 0)) },
+            Ok(bytes) => Supplied { reply: Some(file_reply(&path, Some(bytes), 0)), next },
             Err(e) => {
                 let errno: u32 = match e.raw_os_error() {
                     Some(n) => if n > 0 { n as u32 } else { 0 },
                     None => 0,
                 };
-                Supplied { reply: Some(file_reply(&path, None, errno)) }
+                Supplied { reply: Some(file_reply(&path, None, errno)), next }
             }
         },
     }
@@ -149,40 +173,26 @@ fn serving(asked: Option<Vec<u8>>) -> Supplied {
 #[never_panics]
 fn binding(p: Platform) -> Reference {
     match p {
-        Platform::Reference => Reference {},
+        Platform::Reference => Reference { next: 0 },
     }
 }
 
-/// Performs a session's effects to its exit status, as the `cli` `Semantics` profile's effect mode says
-/// (#1688): `Eager`, the binary's, performs each as soon as `step_to` tells it; `Collect` keeps them all
-/// (`step`, the collecting binding) and performs them at the end. The effects are the same either way.
-/// Before each step, a file the session asks for is read (`serving`). It loops for as long as the program
-/// runs, which may be for ever.
+/// Performs a session's effects to its exit status, each as soon as `step_heeded` tells it, through
+/// `Writes`, the binary's binding (#921), whose replies the program heeds (#3370 item 4). Which binding a host gives a run is its choice of effect mode (#2415):
+/// this one performs each effect as told; the drivers and tests keep them (the collecting binding,
+/// `step`). The effects are the same either way. Before each step, a file the session asks for is read
+/// (`serving`). It loops for as long as the program runs, which may be for ever.
 #[partial]
 #[never_panics]
 #[unconfined]
 fn perform(first: Stage, dev: bool) -> Writes {
     let mut writes = Writes { code: 0, dev, report: Vec::new(), thrown: None };
     let mut next = Some(first);
-    match semantics::profile::cli().effects {
-        Effects::Eager => {
-            while let Some(stage) = next {
-                let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
-                let (w, rest) = step_to(MOVES, stage, writes, &mut host);
-                writes = w;
-                next = rest;
-            }
-        }
-        Effects::Collect => {
-            let mut all: Vec<Effect> = Vec::new();
-            while let Some(stage) = next {
-                let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
-                let (mut some, rest) = step(MOVES, stage, &mut host);
-                all.append(&mut some);
-                next = rest;
-            }
-            writes.tell(all);
-        }
+    while let Some(stage) = next {
+        let mut host = Hosted { files: serving(asked_file(&stage), stage_heap(&stage)), platform: binding(semantics::profile::cli().platform) };
+        let (w, rest) = step_heeded(stage, writes, &mut host);
+        writes = w;
+        next = rest;
     }
     writes
 }
@@ -406,6 +416,59 @@ fn dev_note(report: &[u8], evaluator: &[u8], thrown: &Option<Vec<u8>>) -> Vec<u8
     out
 }
 
+/// Where the pinned stdlib is in a Bazel runfiles tree (#2967): `//bazel/julia:stdlib`, which
+/// `//crates/verne/cli/verne:verne_lib` carries.
+const RUNFILES_STDLIB: &[u8] = b"/_main/bazel/julia/stdlib";
+
+/// Whether `path` names a directory.
+#[never_panics]
+#[unconfined]
+fn is_dir(path: &[u8]) -> bool {
+    match fs::metadata(RefPath::new(RefOsStr::from_bytes(path))) {
+        Ok(status) => status.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// The stdlib directory the program's `using`s load packages from (#2355, layer 6b; #2967): `VERNE_STDLIB`,
+/// else the pinned stdlib in Bazel's runfiles, the first that is a directory of `RUNFILES_DIR`'s tree (under
+/// `bazel run` and in tests) and the tree beside the binary as it was run, `ARGV0.runfiles` (a `bazel-bin`
+/// binary run by its path; a relative `ARGV0` is made absolute by `cwd`). Else none, and every package is
+/// refused as before. A binary found through `PATH` has a bare name for `ARGV0`, so it needs `VERNE_STDLIB`.
+#[never_panics]
+#[unconfined]
+fn stdlib_dir(args: &[Vec<u8>], cwd: &Option<Vec<u8>>) -> Vec<u8> {
+    if let Some(dir) = env::var_bytes(b"VERNE_STDLIB") {
+        return dir.to_vec();
+    }
+    if let Some(dir) = env::var_bytes(b"RUNFILES_DIR") {
+        let mut lib = dir.to_vec();
+        lib.extend_from_slice(RUNFILES_STDLIB);
+        if is_dir(&lib) {
+            return lib;
+        }
+    }
+    let Some(argv0) = args.first() else {
+        return Vec::new()
+    };
+    let mut lib: Vec<u8> = Vec::new();
+    if argv0.first() != Some(&b'/') {
+        let Some(dir) = cwd else {
+            return Vec::new()
+        };
+        lib.extend_from_slice(dir);
+        lib.push(b'/');
+    }
+    lib.extend_from_slice(argv0);
+    lib.extend_from_slice(b".runfiles");
+    lib.extend_from_slice(RUNFILES_STDLIB);
+    if is_dir(&lib) {
+        lib
+    } else {
+        Vec::new()
+    }
+}
+
 #[never_panics]
 #[unconfined]
 fn main() -> u8 {
@@ -427,6 +490,7 @@ fn main() -> u8 {
             }
         }
     };
+    let lib = stdlib_dir(&args, &cwd);
     // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
     // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
     // Development mode (#2879): after a failed run's report, what this host can tell of it.
@@ -438,7 +502,7 @@ fn main() -> u8 {
     let (status, _) = thread::join_with_stack(
         1 << 30,
         || {
-            let writes = perform(open(&args, &cwd, &tags, &read), dev);
+            let writes = perform(open(&lib, &args, &cwd, &tags, &read), dev);
             if dev && writes.code != 0 {
                 let _ = io::write_all(2, &dev_note(&writes.report, evaluator, &writes.thrown));
             }

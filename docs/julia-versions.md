@@ -1,8 +1,8 @@
 # Julia versions: the ledger of differences
 
-Verne follows one Julia at a time, the reference: `tools/reference_julia`, now 1.14.0-rc1. The plan is
-rc1, then 1.14.0 when it is out. This page lists each difference between that reference and the Julias
-next to it. Each row comes from a drift run (`tools/shell/drift.sh`, #1542) or a probe, and gives the
+Verne follows one Julia at a time, the reference: `tools/reference_julia`, now 1.14.0-rc2 (#3099). The
+plan is rc2, then 1.14.0 when it is out (#366). This page lists each difference between that reference
+and the Julias next to it. Each row comes from a drift run (`tools/shell/drift.sh`, #1542) or a probe, and gives the
 upstream change behind it, so that the next bump starts from a list, not from archaeology.
 [ADR 0008](../adr/0008-fidelity-contract/README.md), decision 5, and
 [fidelity.md](design/fidelity.md#version-as-data) say why. The [bump playbook](julia-bump.md) says
@@ -32,6 +32,8 @@ weekly run against the nightly is a duty in [META_CYCLE.md](META_CYCLE.md#period
 
 ## 1.14.0-rc1 → nightly
 
+Measured while 1.14.0-rc1 was the reference. The next weekly run compares the nightly with 1.14.0-rc2.
+
 The newest triaged run: 2026-12-25, nightly `1.15.0-DEV.1454` (commit `64467b1b69b`), against main at
 `e8ba4940`. Of the 586 programs, 10 expectations differ, in 10 programs, in three kinds. Of the
 difftests' 853 regressions, 4 differ, all `types`' type hashes. The reduction proviso holds, and the
@@ -53,7 +55,7 @@ that are not in the corpus. Their probes are in RFC 08's record, [`docs/frontier
 | What differs | Where | 1.14.0-rc1 | nightly | Upstream | Verne | Class |
 |---|---|---|---|---|---|---|
 | `sin`, `cos`, `tan` by 1 ulp | the libm probe (`libm.jl`): 6,370, 6,372 and 7,181 of 200,000 inputs. No other of the 18 functions | rc1's bits | other bits | `06c1d18d3c` (JuliaLang/julia#63544, "Simplify, speed up, and make more accurate our trig": a branchless table kernel, `special/pi_remainders.jl`) | math in the prelude (RFC 08 §2) | intended |
-| `hash` and `objectid` of a type declared in `Main`, and so the order of a `Dict{P,…}` | the type-hash and `Dict` probes | e.g. `objectid(P) = 3736492431` | `3928572488` | `8dda794eec` (JuliaLang/julia#65077, "types: Seed TypeName hashes from the module's hash"): the seed is `module->hash`, not the random `build_id.lo` (`src/datatype.c:85`). `tools/python/typehash_model.py` reproduces both. From 1.15 the build-id table (`crates/verne/types/src/build_ids.rt`) retires | `types` store, `hash` | intended |
+| `hash` and `objectid` of a type declared in `Main`, and so the order of a `Dict{P,…}` | the type-hash and `Dict` probes | e.g. `objectid(P) = 3736492431` | `3928572488` | `8dda794eec` (JuliaLang/julia#65077, "types: Seed TypeName hashes from the module's hash"): the seed is `module->hash`, not the random `build_id.lo` (`src/datatype.c:85`). `tools/typescript/src/typehash_model.ts` reproduces both. From 1.15 the build-id table (`crates/verne/types/src/build_ids.rt`) retires | `types` store, `hash` | intended |
 | `objectid` of a `Float64` value | the type-hash probe (`1.5`) | `10457894881901740847` | `10457894883077102208` | `8dda794eec` (JuliaLang/julia#65077): `Float64` is declared in `boot.jl`, so its type hash changes, and an instance's `objectid` mixes it in (`src/builtins.c:575`) | `hash` | intended |
 | An `IdDict`'s order | the `Dict` probe | `:b, "a", 1` | `:b, 1, "a"` | Not the keys' hashes, which agree on both. The table: `904bb13225` (JuliaLang/julia#65132, an `IdDict` allocates its table on first insertion) or `73c2395747` (JuliaLang/julia#65119, the runtime's tables grow at half full). Not bisected | — | intended |
 | The first `gensym` number | the closure probe | `##4241` | `##4240` | one counter per process, advanced by Base's loading (`src/symbol.c`) | `lower` hygiene names (M12) | history |
@@ -62,7 +64,51 @@ that are not in the corpus. Their probes are in RFC 08's record, [`docs/frontier
 Unchanged in that run: `x^n` on 10^6 inputs, closure names, `Dict` order with `String`, `Int`, `Symbol`
 and tuple keys, the `sum` and `prod` values, and `hash` of numbers and strings.
 
-## 1.12.6 → 1.14.0-rc1 (how the current reference was reached)
+## 1.14.0-rc1 → 1.14.0-rc2 (the current reference)
+
+The move of 2026-12-27 (#3099): from commit `31c5bbd047` to `ca0c5c992f`, 89 commits. **No conformance
+expectation differs.** What does differ on main is one record in `tests/conformance/subtype/` (#1148),
+13 of the difftests' regressions, all of `types`, which hash a type by its module's build id, and the
+generated tables. The reduction proviso holds, and the system image's modules that declare a type are
+the same 80. The parser is unchanged, and no spec changes.
+
+**One rule is new,** and Verne refuses the programs it speaks about:
+
+| What differs | Where | 1.14.0-rc1 | 1.14.0-rc2 | Upstream | Verne | Class |
+|---|---|---|---|---|---|---|
+| The latest import of a name decides where it comes from, and a name that modules import from each other in a circle is undefined, with a warning and a hint of its own | a probe: `M` imports `a` from `M.Inner`, which has it from `M` | `isdefined(M, :a)` is `true`; other such programs hang | `false`; reading it is an `UndefVarError` | `5a5a832d61` (JuliaLang/julia#65955). It brings #3098, below | refuses such imports (#2354) | intended |
+
+**What Verne's tables follow:**
+
+| What differs | Where | 1.14.0-rc1 | 1.14.0-rc2 | Upstream | Verne | Class |
+|---|---|---|---|---|---|---|
+| The build ids of the 80 modules, and with them the `objectid` and `hash` of Base's types | `types`' regressions `thash`, `vhash` and `gthash` | that build's ids | this build's | none: each build has its own | `types`' `build_ids.rt` | build |
+| The lines of some of Base's methods | the `+` and `-` candidates' table; the audit's rows `times`, `divide`, `isconst`, `parentmodule` and `nameof`. No expectation shows one. `Core.kwcall` has one method more (1207) | `arraymath.jl:36`; `runtime_internals.jl:522` | `arraymath.jl:38`; `runtime_internals.jl:529` | `392e217472` (JuliaLang/julia#65906), `5a5a832d61` (JuliaLang/julia#65955) | `eval`'s `base_methods.rt` and `builtins_audit.tsv` | intended |
+| The lines of Julia's own tests | `julia_tests/passing.txt`: an id names a line, and each hash covers the version in its program's first line | 2,213 programs | the same 2,213, 251 of them on another line, and 4 that rc2 adds | tests added in 12 of the corpus's files | the list | intended |
+
+**Repaired bugs.** Verne never copied one of these: it was right already, or it refuses the program or
+hasn't reached the feature.
+
+| Bug | 1.14.0-rc1 | 1.14.0-rc2 | Upstream | Verne |
+|---|---|---|---|---|
+| #1042: `fieldtype` cuts its index to 32 bits | `fieldtype(P, 2^32 + 1)` is the first field's type | `BoundsError` | `d62eec7c7f` (JuliaLang/julia#66115) | refuses such a program |
+| #1148: `<:` throws when a variable's only value makes an impossible type | `TypeError` | `true` | `52e3878420` (JuliaLang/julia#66109) | can't be asked yet; the record in `subtype/` is an ordinary case now |
+| #1488: inference fails on a `try` in a `try` after a `return` | an internal error on stderr, and the right answer | the right answer | `cd5ff23eb8` (JuliaLang/julia#66043) | no inference |
+| #2207: a function that splats a constant array keeps its old values | `largest(v)` is stale after `v` changes | the current value | `ba4de7c0a4` (JuliaLang/julia#65826) | no inference, so nothing goes stale |
+| #2540: inferring `isdefined(M, :x, false)` fails | an internal error on stderr | the `TypeError` alone | `09c33fa5c7` (JuliaLang/julia#64914) | no inference |
+| #2893: `===` on structs with a `Type{Union{}}` field | a segmentation fault | answers | `a3ea3c2517` (JuliaLang/julia#65960) | no address to compare |
+| #2936: a `catch` after `@goto` into a `try` sees a variable's old value | `1` | `2` | `cd5ff23eb8` (JuliaLang/julia#66043) | no compiled code |
+| #3058: after an import that closes a circle, a constant's old value stays | the old value | the name is undefined | `5a5a832d61` (JuliaLang/julia#65955) | refuses such imports (#2354) |
+| #3061: giving a global its value behind a chain of `using` | a stack overflow | ends | `706716dd72` (JuliaLang/julia#65993) | no invalidation of compiled code |
+| #2819, one of its three cases: which method runs depends on the order of definitions | the wrong method | the right one | probably `6809019afa` (JuliaLang/julia#66104) | not reached: M9; the issue stays open |
+
+**Other changes a program can see,** none of which Verne reaches: `@nospecialize` on a keyword and
+`@specialize` after it (JuliaLang/julia#65936, 65937, 65938); a compact float rounds to the nearest
+(JuliaLang/julia#65657); `===` on types that reuse a `TypeVar` (JuliaLang/julia#66110); and repairs of
+compiled code. Of 47 small programs written for the 89 commits, 39 print something else under rc2.
+Verne refuses 46 of the 47, and on the other it printed rc2's answer already (2026-12-27).
+
+## 1.12.6 → 1.14.0-rc1 (how 1.14 was reached)
 
 From RFC 08's review run (2026-12-23), over the 434 programs the corpus had then. 121 expectations
 differ, in 89 programs. #366 followed them, in four layers. Upstream commits were found with
@@ -88,13 +134,17 @@ with `JULIA_USE_FLISP_LOWERING=true`.
 This table says what each means to the reference: behaviour that Verne copies or declares, and that a
 bump can change without any expectation in the corpus noticing. Brought level with #245 on 2026-12-25.
 By then 22 of the fixes had passed Julia's full test, built together on rc1 (`verne/1.14-patches` in
-the fork) and on the branch that becomes rc2. Nothing is filed upstream yet: the maintainer sends them
+the fork) and on the branch that became rc2. Nothing is filed upstream yet: the maintainer sends them
 as one batch.
+
+1.14.0-rc2 repairs #1042, which was in this table and is now in
+[the section on rc2](#1140-rc1--1140-rc2-the-current-reference), and brings #3098. The others that could be
+run give the same under rc2 as under rc1 (2026-12-27).
 
 **New** says whether the bug is a regression in 1.14. **Fix** is its state in #245. **Verne** is what
 Verne does: copies Julia, differs on purpose with its ADR 0001 case, or hasn't reached the feature.
 
-| Bug | What 1.14.0-rc1 does | New | Fix | Verne | Class |
+| Bug | What the reference does | New | Fix | Verne | Class |
 |---|---|---|---|---|---|
 | #540 | `<:` says yes for tuples of unions when it shouldn't | | ready | differs, case 0004 | upstream bug |
 | #579 | `<:` misses tuples of any length that need splitting | | ready, on top of #540's | differs, case 0005 | upstream bug |
@@ -131,7 +181,7 @@ Verne does: copies Julia, differs on purpose with its ADR 0001 case, or hasn't r
 | #917 | `x^n` rounds wrongly for a quarter of inputs, on x86-64 | since 1.12 | ready | not reached (#793) | upstream bug |
 | #1010 | `fourthroot(::Float16)` and `sqrt(::ComplexF16)` round more than once | yes | ready | not reached | upstream bug |
 | #1012 | `cmp(π, NaN)` has the wrong sign | yes | ready | not reached | upstream bug |
-| #1042 | `fieldtype` cuts its index to 32 bits | since 1.12 or earlier | none yet | refuses such a program | upstream bug |
+| #3098 | a name that a module imports and gets back from its submodule is lost without a warning; a later `using` can then give it another meaning | since 1.14.0-rc2 | none yet; `master` has it too | not reached: refuses such imports (#2354) | upstream bug |
 
 A patched reference, with the fixes marked ready, would change six expectations on main as of
 2026-12-23: five for #776's text and one for #775's.

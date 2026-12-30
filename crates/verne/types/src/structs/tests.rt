@@ -3,13 +3,14 @@
 //! name, its `fieldtypes`, its `supertype`, `ismutabletype`, and the `TypeError` for a parameter out of
 //! its bounds.
 
-use super::{declare_name, instantiate_struct, name_of, wrapper_of, TypeName};
+use super::{apply_struct_g, declare_name, instantiate_struct, name_of, wrapper_of, TypeName};
+use crate::gsettle::Settle;
 use base::values::{TyRef, Value};
-use crate::builtins::{FLOAT64, INT64, INT8, INTEGER, NOTHING, NO_SUPER, NUMBER, TYPENAME_ABSTRACTARRAY, TYPENAME_COUNT};
+use crate::builtins::{FLOAT64, INT64, INT8, INTEGER, NOTHING, NO_SUPER, NUMBER, TYPENAME_ABSTRACTARRAY, TYPENAME_COUNT, TYPENAME_REF};
 use crate::gstore::{intern_g, GArg, GNode};
 use crate::templates::{builtin_supers, Instance};
 use crate::testing::{handle, put, shown, tup, union};
-use crate::{builtins, Decl, Node, Param};
+use crate::{builtins, Decl, Node, Param, UNMODELLED_SIZE};
 use expect::{eq, expect_that_pure, verify_that_pure};
 use testkit::{Env, Failure, Log, Rng};
 
@@ -93,7 +94,9 @@ fn instances_as_julia() -> u8
         let pd = decl(&ds, p)?;
         expect_that_pure!(log, pd.name.clone(), eq(b"P{Int64}".to_vec()));
         expect_that_pure!(log, pd.sup, eq(NO_SUPER));
-        expect_that_pure!(log, pd.flags, eq(0u32));
+        // isbits, as rc1's `isbitstype(P{Int64})` (#3260), and not a singleton.
+        expect_that_pure!(log, pd.flags, eq(8u32));
+        expect_that_pure!(log, pd.size, eq(UNMODELLED_SIZE));
         expect_that_pure!(log, pd.fields.clone(), eq(vec![b"x".to_vec()]));
         expect_that_pure!(log, pd.ftypes.clone(), eq(vec![int_s]));
         expect_that_pure!(log, pd.wrapper, eq(TYPENAME_COUNT as u32));
@@ -194,6 +197,96 @@ fn refusals() -> u8
     }).finish()
 }
 
+/// A declared type name over open parameters (#1236), as `apply_struct_g` makes it, against what Julia
+/// 1.14.0-rc1 does: `P{T}` of a free `T` is an `App` node; `Q{T}` too, though `Q`'s parameter is bounded
+/// (rc1's `within_typevar` passes a variable); `P{Int64}` is the instance `instantiate_struct` makes, at a
+/// `Closed` node, and `Q{Float64}` throws (rc1's `TypeError`). Another number of parameters, and a type
+/// name not declared, are declined.
+#[test]
+#[partial]
+fn open_instances() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let any_s = put(&mut s, Node::Any)?;
+        let integer_s = put(&mut s, Node::Nominal(INTEGER))?;
+        let float_s = put(&mut s, Node::Nominal(FLOAT64))?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let any = handle(intern_g(&mut g, GNode::Closed(any_s)))?;
+        let bot = handle(intern_g(&mut g, GNode::Closed(bottom_s)))?;
+        let float = handle(intern_g(&mut g, GNode::Closed(float_s)))?;
+        let int = handle(intern_g(&mut g, GNode::Closed(int_s)))?;
+        let b0 = handle(intern_g(&mut g, GNode::BVar(0)))?;
+        let t = handle(intern_g(&mut g, GNode::Free(0)))?;
+        let tv: Vec<(Vec<u8>, u32, u32)> = vec![(b"T".to_vec(), bot, any)];
+        let names: Vec<TypeName> = vec![
+            type_name(b"P", &[b"T"], &[any_s], bottom_s, any, false, &[b"x"], &[b0]),
+            type_name(b"Q", &[b"T"], &[integer_s], bottom_s, any, false, &[b"a"], &[b0]),
+        ];
+        let w = TYPENAME_COUNT as u32;
+        // P{T}: an `App` node of `P`'s type name over the variable.
+        let p = apply_struct_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &names, 0, &[GArg::GTy(t)]);
+        let ph = match p {
+            Ok(h) => h,
+            Err(_) => return Err(Failure::message(b"P{T} not made")),
+        };
+        let is_app = match g.get(ph as usize) {
+            Some(GNode::App(v, xs)) => (*v == w) & (xs.len() == 1),
+            _ => false,
+        };
+        expect_that_pure!(log, is_app, eq(true));
+        // Asked again, the same node.
+        let again = match apply_struct_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &names, 0, &[GArg::GTy(t)]) {
+            Ok(h) => h,
+            Err(_) => 0,
+        };
+        expect_that_pure!(log, again, eq(ph));
+        // Q{T}: a variable passes `T<:Integer`.
+        let q = apply_struct_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &names, 1, &[GArg::GTy(t)]);
+        expect_that_pure!(log, q.is_ok(), eq(true));
+        // P{Int64}: the instance, at a closed node.
+        let n = ds.len();
+        let pi = apply_struct_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &names, 0, &[GArg::GTy(int)]);
+        let closed = match pi {
+            Ok(h) => match g.get(h as usize) {
+                Some(GNode::Closed(_)) => true,
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        expect_that_pure!(log, closed, eq(true));
+        expect_that_pure!(log, ds.len(), eq(n + 1));
+        // Q{Float64}: throws.
+        let qf = apply_struct_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &names, 1, &[GArg::GTy(float)]);
+        let throws = match qf {
+            Err(Settle::Throws) => true,
+            _ => false,
+        };
+        expect_that_pure!(log, throws, eq(true));
+        // P{T, T} and a type name not declared: declined.
+        let two = apply_struct_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &names, 0, &[GArg::GTy(t), GArg::GTy(t)]);
+        let declined = match two {
+            Err(Settle::Declined) => true,
+            _ => false,
+        };
+        expect_that_pure!(log, declined, eq(true));
+        let none = apply_struct_g(8, &mut s, &mut ds, &mut g, &supers, &tv, &names, 2, &[GArg::GTy(t)]);
+        let declined2 = match none {
+            Err(Settle::Declined) => true,
+            _ => false,
+        };
+        expect_that_pure!(log, declined2, eq(true));
+        Ok(())
+    }).finish()
+}
+
 /// A `TypeVar` value, as `Core.TypeVar` makes it: its `Free` node's handle, printed as its name.
 fn tvar(h: u32, name: &[u8]) -> Value {
     Value::Type(TyRef::TyG(h, base::values::OpenKind::Var, true), Box::new(name.to_vec()))
@@ -232,7 +325,8 @@ fn declared_names() -> u8
         let mut names: Vec<TypeName> = Vec::new();
         let ts = vec![tvar(fa, b"A"), tvar(fb, b"B"), int.clone()];
         let ps = vec![tvar(fa, b"A"), tvar(fb, b"B")];
-        let wh = match declare_name(&mut g, &mut names, &tv, b"M", true, any_s, &fields, &ts, &ps) {
+        let anyv = Value::Type(TyRef::TyA(any_s), Box::new(b"Any".to_vec()));
+        let wh = match declare_name(&mut g, &mut names, &tv, b"M", true, &anyv, &fields, &ts, &ps) {
             Some(h) => h,
             None => return Err(Failure::message(b"M wasn't declared")),
         };
@@ -263,10 +357,33 @@ fn declared_names() -> u8
         expect_that_pure!(log, misfit, eq((1usize, 1usize)));
         // Refused, nothing declared: a parameter that is no `TypeVar`, and a field type holding a
         // `TypeVar` that is no parameter (`C`).
-        expect_that_pure!(log, declare_name(&mut g, &mut names, &tv, b"N", false, any_s, &[], &[], &[int.clone()]), eq(None));
+        expect_that_pure!(log, declare_name(&mut g, &mut names, &tv, b"N", false, &anyv, &[], &[], &[int.clone()]), eq(None));
         let odd = vec![tvar(fc, b"C")];
-        expect_that_pure!(log, declare_name(&mut g, &mut names, &tv, b"O", false, any_s, &[b"x".to_vec()], &odd, &[tvar(fa, b"A")]), eq(None));
+        expect_that_pure!(log, declare_name(&mut g, &mut names, &tv, b"O", false, &anyv, &[b"x".to_vec()], &odd, &[tvar(fa, b"A")]), eq(None));
         expect_that_pure!(log, names.len(), eq(1usize));
+        // `struct S{A} <: Ref{A}; x::A; end` (#1236): the supertype a template, `Ref{BVar(0)}`, and
+        // `S{Int64}`'s supertype `Ref{Int64}`, as rc1 has it; a supertype holding a `TypeVar` that is no
+        // parameter (`Ref{C}`), refused.
+        let ref_a = handle(intern_g(&mut g, GNode::App(TYPENAME_REF, vec![GArg::GTy(fa)])))?;
+        let refv = Value::Type(TyRef::TyG(ref_a, base::values::OpenKind::Data, true), Box::new(b"Ref{A}".to_vec()));
+        let sh = match declare_name(&mut g, &mut names, &tv, b"S", false, &refv, &[b"x".to_vec()], &[tvar(fa, b"A")], &[tvar(fa, b"A")]) {
+            Some(h) => h,
+            None => return Err(Failure::message(b"S wasn't declared")),
+        };
+        verify_that_pure!(names.len(), eq(2usize))?;
+        let ref_b0 = handle(intern_g(&mut g, GNode::App(TYPENAME_REF, vec![GArg::GTy(b0)])))?;
+        expect_that_pure!(log, names[1].sup, eq(ref_b0));
+        expect_that_pure!(log, name_of(&[wh, sh], sh), eq(Some(1usize)));
+        let (k2, sd) = code(instantiate_struct(8, &mut s, &mut ds, &mut g, &supers, &names, 1, &[Param::Declared(INT64)]));
+        verify_that_pure!(k2, eq(0usize))?;
+        let sdecl = decl(&ds, sd)?;
+        expect_that_pure!(log, sdecl.name.clone(), eq(b"S{Int64}".to_vec()));
+        let sup = decl(&ds, sdecl.sup as usize)?;
+        expect_that_pure!(log, sup.name.clone(), eq(b"Ref{Int64}".to_vec()));
+        let ref_c = handle(intern_g(&mut g, GNode::App(TYPENAME_REF, vec![GArg::GTy(fc)])))?;
+        let refc = Value::Type(TyRef::TyG(ref_c, base::values::OpenKind::Data, true), Box::new(b"Ref{C}".to_vec()));
+        expect_that_pure!(log, declare_name(&mut g, &mut names, &tv, b"U", false, &refc, &[], &[], &[tvar(fa, b"A")]), eq(None));
+        expect_that_pure!(log, names.len(), eq(2usize));
         Ok(())
     }).finish()
 }
