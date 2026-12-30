@@ -2,10 +2,9 @@
 -- of events. The interpreter never reaches past the environment; a binding (the default one, which
 -- writes to the OS, or a test's, which records) handles the events.
 --
--- The globals carry Julia's binding kinds (#336, decided 2026-12-20): an assigned global, a constant,
--- a name declared `global` with no value yet, and an implicit import. M5 makes only assigned ones; the
--- others are here so that M6's `const`, M7's functions and M11's imports add their meaning to this
--- field, and scope resolution's "a global exists" reads it.
+-- The globals carry Julia's binding kinds (#336, #3728), as 1.14's partitions have them: a global, with the
+-- type its values have (`Any` by default) and a value if it has one; a constant; a name only declared
+-- (`global n`); and an explicit import. Scope resolution's "a global exists" reads it.
 from Rattle.facts.specs.Lemmas.Lens use Lens
 from std.Path use refl, sym, ◌≡◌, ◌∙◌
 from Rattle.facts.specs.Lemmas.Writer use tell_at, tell_at-list
@@ -58,15 +57,14 @@ pub data Event : Type 0 where
 -- ---- Globals
 
 pub data BindingKind : Type 0 where
-  assigned : Value → BindingKind
   constant : Value → BindingKind
   declared : BindingKind
   -- An explicit import (#2354; 1.14's `PARTITION_KIND_IMPORTED`, `import M: x`, when the flag is `true`, and
   -- `PARTITION_KIND_EXPLICIT`, `using M: x`, when it is `false`): the module the binding is read from, by its
   -- index, and the name there. Its value is that binding's (`Modules.import_read`).
   imported : ℕ → List ℕ → Bool → BindingKind
-  -- A global with a declared type (#2351; 1.14's `GLOBAL` partition, its restriction a type), by the
-  -- type's handle, and its value if it has one. An untyped one assigned is `assigned`, as before.
+  -- A global (#2351, #3728; 1.14's `PARTITION_KIND_GLOBAL`, its restriction a type): its type's handle,
+  -- `Any`'s unless one was declared (`untyped`), and its value if it has one.
   typed : ℕ → Option Value → BindingKind
 
 -- ---- Binding partitions (#2875, #2868 layer 7; `docs/design/world-age.md`, "Binding partitions")
@@ -82,11 +80,10 @@ pub data BindingKind : Type 0 where
 -- partition (`kind_of`), so a read gives what the binding was last made; reads at an older version are
 -- #2877.
 
--- A partition's kind (1.14's `PARTITION_KIND_*`) and its restriction: a global, whose value is the
--- cell's; a name declared `global` with no value; a constant, its value; an explicit import, as
--- `imported`; a global with a declared type, its handle.
+-- A partition's kind (1.14's `PARTITION_KIND_*`) and its restriction: a name declared `global` with no
+-- value; a constant, its value; an explicit import, as `imported`; a global, its type's handle, whose
+-- value is the cell's.
 pub data PartKind : Type 0 where
-  var_p : PartKind
   declared_p : PartKind
   constant_p : Value → PartKind
   imported_p : ℕ → List ℕ → Bool → PartKind
@@ -110,21 +107,26 @@ whole = since 0
 
 -- A binding kind as a partition's kind and the cell's value.
 abbrev pub split : BindingKind → PartKind × Option Value
-split (assigned v) = (var_p, some v)
 split declared = (declared_p, none)
 split (constant v) = (constant_p v, none)
 split (imported j m x) = (imported_p j m x, none)
 split (typed h ov) = (typed_p h, ov)
 
--- A partition's kind read with the cell. A global with an empty cell, which `split` never makes, reads as
--- declared. A name declared with no value reads the cell's value once one is assigned (#3812): the value has
--- no world, so a read in a world before the assignment, whose partition is still the declared one, finds it,
--- as rc2's read of a `PARTITION_KIND_DECLARED` partition does (`module A; global z; end;
--- begin; A.z = 8; println(A.z); end` prints 8).
+-- `Any`'s handle in every store: types' `seeded` puts it after the builtins' nominal nodes.
+abbrev pub any_handle : ℕ
+any_handle = builtins-COUNT
+
+-- A global with no declared type (#3728): of type `Any`, as 1.14's `jl_declare_global` makes it, holding
+-- `ov`.
+abbrev pub untyped : Option Value → BindingKind
+untyped ov = typed any_handle ov
+
+-- A partition's kind read with the cell. A name declared with no value reads the cell's value once one is
+-- assigned (#3812): the value has no world, so a read in a world before the assignment, whose partition is
+-- still the declared one, finds it, as rc2's read of a `PARTITION_KIND_DECLARED` partition does (`module A;
+-- global z; end; begin; A.z = 8; println(A.z); end` prints 8).
 abbrev pub join : PartKind → Option Value → BindingKind
-join var_p (some v) = assigned v
-join var_p none = declared
-join declared_p (some v) = assigned v
+join declared_p (some v) = untyped (some v)
 join declared_p none = declared
 join (constant_p v) c = constant v
 join (imported_p j m x) c = imported j m x
@@ -180,7 +182,6 @@ seen_kind no_binding = none
 -- (`PARTITION_KIND_BACKDATED_CONST`, read with a warning), or an import. Verne refuses that read (#2877).
 abbrev pub backdated : Seen → Bool
 backdated (covered k) = false
-backdated (before var_p d) = false
 backdated (before declared_p d) = false
 backdated (before (constant_p v) d) = true
 backdated (before (imported_p j m x) d) = true
@@ -566,7 +567,6 @@ find_at v n (g ∷ rest) = cond (same (Global.name g) n) (kind_at v g) (find_at 
 
 -- The value a binding holds, if it holds one.
 abbrev pub held : BindingKind → Option Value
-held (assigned v) = some v
 held (constant v) = some v
 held declared = none
 held (imported j m x) = none
@@ -596,27 +596,20 @@ is_imported other = false
 -- Why a global can't be assigned (#656): a constant's is Julia's error; an import isn't supported yet.
 abbrev pub assign_error : List ℕ → Option BindingKind → Exception
 assign_error n (some (constant v)) = error_exception (bytes "invalid assignment to constant Main." ++ n ++ bytes ". This redefinition may be permitted using the `const` keyword.")
-assign_error n (some (assigned v)) = refused 3500
 assign_error n (some declared) = refused 3501
 assign_error n (some (imported j m x)) = refused 3502
 assign_error n (some (typed h ov)) = refused 3503
 assign_error n none = refused 3504
 
--- `Any`'s handle in every store: types' `seeded` puts it after the builtins' nominal nodes.
-abbrev pub any_handle : ℕ
-any_handle = builtins-COUNT
-
--- Whether a global may be assigned: one that isn't bound, or is assigned or only declared. A
+-- Whether a global may be assigned: one that isn't bound, or is only declared, or is of type `Any`. A
 -- constant's and an import's assignment are M6's and M11's errors; until then they aren't supported.
 abbrev pub assignable : Option BindingKind → Bool
 assignable none = true
-assignable (some (assigned v)) = true
 assignable (some declared) = true
 assignable (some (constant v)) = false
 assignable (some (imported j m x)) = false
--- A typed global is assigned by `Reflect.store_typed`, which converts the value (#2351); but one of
--- type `Any` takes any value as it is, as an untyped one does (1.14's `convert(Any, v)` is `v`), and
--- becomes one (#2525: a strong declaration makes such a global, `declared_kind`).
+-- A global of type `Any` takes any value as it is (1.14's `convert(Any, v)` is `v`); one of another type is
+-- assigned by `Reflect.store_typed`, which converts the value (#2351).
 assignable (some (typed h ov)) = eqb h any_handle
 
 -- Whether a global may be declared constant (#1867, 1.14's `jl_declare_constant_val3`): one that isn't
@@ -624,16 +617,14 @@ assignable (some (typed h ov)) = eqb h any_handle
 -- program can tell from this until a call can define a global, #2355).
 abbrev pub constable : Option BindingKind → Bool
 constable none = true
-constable (some (assigned v)) = false
 constable (some declared) = true
 constable (some (constant v)) = true
 constable (some (imported j m x)) = false
 constable (some (typed h ov)) = false
 
--- Why a global can't be declared constant (#1867): an assigned one's is Julia's error; an import isn't
--- supported yet.
+-- Why a global can't be declared constant (#1867): one that is a global already is Julia's error; an import
+-- isn't supported yet.
 abbrev pub const_error : List ℕ → Option BindingKind → Exception
-const_error n (some (assigned v)) = error_exception (bytes "cannot declare Main." ++ n ++ bytes " constant; it was already declared global")
 const_error n (some (constant v)) = refused 3505
 const_error n (some declared) = refused 3506
 const_error n (some (imported j m x)) = refused 3507
@@ -642,7 +633,6 @@ const_error n none = refused 3508
 
 -- `const_error` in a user module whose printed name is `m` (#2353): the error names it.
 abbrev pub const_error_in : List ℕ → List ℕ → Option BindingKind → Exception
-const_error_in m n (some (assigned v)) = error_exception (bytes "cannot declare " ++ m ++ (46 ∷ n) ++ bytes " constant; it was already declared global")
 const_error_in m n (some (typed h ov)) = error_exception (bytes "cannot declare " ++ m ++ (46 ∷ n) ++ bytes " constant; it was already declared global")
 const_error_in m n other = const_error n other
 
@@ -655,16 +645,11 @@ const_error_in m n other = const_error n other
 -- writers (`module_assign` and the rest, below) pass `stamp` and then `bump` the version by `moves`.
 
 -- Whether two partition kinds are one partition: the same kind and restriction, a constant's value `===`
--- the other (`identical`), the same import, the same declared type. A global of type `Any` and an untyped
--- one are one kind, as both are 1.14's `PARTITION_KIND_GLOBAL` of type `Any`: otherwise `x = 1` after
--- `Core.declare_global(Main, :x, true)` would count twice.
+-- the other (`identical`), the same import, the same type of a global.
 abbrev pub same_part : PartKind → PartKind → Bool
-same_part var_p var_p = true
-same_part var_p (typed_p h) = eqb h any_handle
 same_part declared_p declared_p = true
 same_part (constant_p a) (constant_p b) = identical a b
 same_part (imported_p j m x) (imported_p k n y) = eqb j k && same m n && ((x && y) || (not x && not y))
-same_part (typed_p h) var_p = eqb h any_handle
 same_part (typed_p h) (typed_p k) = eqb h k
 same_part a b = false
 
@@ -699,9 +684,9 @@ set_kind w n k [] = global_at w n k ∷ []
 set_kind w n k (g ∷ rest) =
   cond (same (Global.name g) n) (rebind_at w k g ∷ rest) (g ∷ set_kind w n k rest)
 
--- `n = v` at the top: its binding made assigned `v`.
+-- `n = v` at the top: its binding made a global of type `Any` that holds `v`.
 abbrev pub assign : ℕ → List ℕ → Value → List Global → List Global
-assign w n v gs = set_kind w n (assigned v) gs
+assign w n v gs = set_kind w n (untyped (some v)) gs
 
 -- `n` bound as a constant to `v` (a function, #654; any value, #1867).
 abbrev pub define_const : ℕ → List ℕ → Value → List Global → List Global
@@ -709,14 +694,13 @@ define_const w n v gs = set_kind w n (constant v) gs
 
 -- What `global n::T` does to `n`'s binding (#2351; 1.14's `jl_declare_global`), given whether `T` is
 -- the type the binding has: 0, it takes the type (unbound, or only declared); 1, nothing changes (the
--- same type again, or `Any` for an untyped global with a value); 2, Julia's error, `type_error_of`.
-abbrev pub type_case : Bool → Bool → Option BindingKind → ℕ
-type_case same any none = 0
-type_case same any (some declared) = 0
-type_case same any (some (assigned v)) = cond any 1 2
-type_case same any (some (typed h ov)) = cond same 1 2
-type_case same any (some (constant v)) = 2
-type_case same any (some (imported j m x)) = 2
+-- same type again, `Any` for an untyped global); 2, Julia's error, `type_error_of`.
+abbrev pub type_case : Bool → Option BindingKind → ℕ
+type_case same none = 0
+type_case same (some declared) = 0
+type_case same (some (typed h ov)) = cond same 1 2
+type_case same (some (constant v)) = 2
+type_case same (some (imported j m x)) = 2
 
 -- Julia's error for a type `global n::T` can't set (#2351).
 abbrev pub type_error_of : List ℕ → Option BindingKind → Exception
@@ -731,14 +715,13 @@ unbound_error n (typed h ov) = undef_var_error n declared_scope
 unbound_error n declared = undef_var_error n declared_scope
 unbound_error n k = undef_var_error n main_scope
 
--- The handle of the type a binding has, if it is typed (#2351).
+-- The handle of the type a binding has, if it is a global (#2351).
 abbrev pub type_held : Option BindingKind → Option ℕ
 type_held (some (typed h ov)) = some h
 type_held other = none
 
 -- The type a store to a binding checks its value against (#3728): its declared type, unless that is `Any`,
--- which 1.14 doesn't check (`jl_check_binding_assign_value`). So a global of type `Any` is read and stored
--- as one with no declared type is.
+-- which 1.14 doesn't check (`jl_check_binding_assign_value`).
 abbrev pub checked_type : Option BindingKind → Option ℕ
 checked_type (some (typed h ov)) = cond (eqb h any_handle) none (some h)
 checked_type other = none
@@ -749,10 +732,9 @@ checked_type other = none
 -- a name or a weakly declared one; any other binding (a global, typed or not, a constant, or an explicit
 -- import, #2354) stays as it is.
 abbrev pub declared_kind : Bool → Option BindingKind → Option BindingKind
-declared_kind s none = some (cond s (typed any_handle none) declared)
+declared_kind s none = some (cond s (untyped none) declared)
 declared_kind s (some (imported j m x)) = none
-declared_kind s (some declared) = cond s (some (typed any_handle none)) none
-declared_kind s (some (assigned v)) = none
+declared_kind s (some declared) = cond s (some (untyped none)) none
 declared_kind s (some (constant v)) = none
 declared_kind s (some (typed h ov)) = none
 
@@ -918,16 +900,16 @@ user_moves j n k ms = elim (get_elem? ms j) [ | some m ↦ moves n k (UserModule
 -- Whether `module_assign k n v` changes the binding's newest partition: Main's for 0, a user module's for
 -- its index; never Base's or Core's.
 abbrev pub module_assign_moves : ℕ → List ℕ → Value → Process → Bool
-module_assign_moves k n v p = cond (eqb k 0) (moves n (assigned v) (Store.globals (Process.store p)))
-  (cond (ltb k 3) false (user_moves (k - 3) n (assigned v) (Store.modules (Process.store p))))
+module_assign_moves k n v p = cond (eqb k 0) (moves n (untyped (some v)) (Store.globals (Process.store p)))
+  (cond (ltb k 3) false (user_moves (k - 3) n (untyped (some v)) (Store.modules (Process.store p))))
 
 -- Module `k`'s global `n` assigned `v`, as `M.n = v` assigns it: Main's bindings for 0, a user module's
 -- for its index; Base's and Core's aren't assigned so. The version advances when the binding's newest
 -- partition changes (#2876: a new binding, or a declared one given its first value).
 abbrev pub module_assign : ℕ → List ℕ → Value → Process → Process
 module_assign k n v p = cond (eqb k 0)
-  (bump (moves n (assigned v) (Store.globals (Process.store p))) (set_globals (assign (stamp p) n v (Store.globals (Process.store p))) p))
-  (cond (ltb k 3) p (bump (user_moves (k - 3) n (assigned v) (Store.modules (Process.store p)))
+  (bump (moves n (untyped (some v)) (Store.globals (Process.store p))) (set_globals (assign (stamp p) n v (Store.globals (Process.store p))) p))
+  (cond (ltb k 3) p (bump (user_moves (k - 3) n (untyped (some v)) (Store.modules (Process.store p)))
     (set_modules (user_assign (stamp p) (k - 3) n v (Store.modules (Process.store p))) p)))
 
 -- `global n` (`declare`, strong if `s`) in the user module at place `j`, or nothing for a place with none.
