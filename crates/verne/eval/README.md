@@ -265,7 +265,7 @@ version (`Store.newest`) is world age, and `append` advances it.
 | `run-handle`, `run-mok`, `start-sok` | A frame's handle is at most `newest` at a run's end; a run from `start` begins in a state that holds the invariant. |
 | `run-newest-wins`, `run-older-loses` | The newest wins among equal signatures in the run's table (`Aged`'s `newest-wins`, `older-loses`). |
 
-## Exported lemmas (`lemmas/Renaming.antt`, #3540, layer A1)
+## Exported lemmas (`lemmas/Renaming.antt`, #3540, layers A1 and A2)
 
 Versions renamed: world ages are kept only up to a strictly increasing renaming `σ` (facts' `Mono`), so the
 law (layers A2 to A4) is that every step commutes with renaming its state's versions.
@@ -282,8 +282,10 @@ with it.
 | `room-rn`, `stamp-rn`, `bump-rn` | The 2^64 checks compare a version with a count, not with another version: room in the renamed state gives room in the first (`mono-ge`), and then `stamp` and `bump` commute. |
 | `push_seal-rn`, `open_base-rn`, `next_seal-rn`, `seals_ok-rn`, `base_mark-rn` (`rn_mark`), `sealed-rn`, `bases_decl-rn`, `own_entry-rn`, `own_in-rn`, `own_method-rn` | The seals and a program's own methods commute. |
 | `frame_at-rn`, `with_world-rn`, `entry-rn` | The machine's handle, a move to a version, and a new run's frame commute. |
+| `statics_at-rn`, `too_new-rn`, `scored_entry-rn`, `scored-rn`, `closest-rn`, `inst_error-rn`, `open_any-rn`, `open_by_any-rn`, `open_reached-rn`, `dispatch_type-rn`, `probe-rn` | Layer A2b: what a call step reads of the table at the frame's version, at `σ w` over the renamed table, is the read at `w` (with dispatch's `dispatch-rn`): the static parameters, the `MethodError`'s candidates and their "too new" note (`mono-ltb`); the open-type tests read signatures only. |
+| `rn_od`, `with_store-rn`, `convert_h-rn`, `convert_of-rn`, `convert_only-rn`, `named_new-rn`, `convert_one-rn`, `partial_then-rn`, `named_with-rn`, `partial_typed-rn`, `partial_new-rn`, `no_method_ctor-rn`, `bare_ctor-rn` | A type called with no method bodies (`bare_ctor`) at `σ w` over the renamed definitions gives what it gives at `w`, the definitions after it renamed (`rn_od`); the conversions it falls back on carry the table untouched. |
 
-Not yet (A2 to A4): dispatch and a step's partition reads, `latestworld` and a catch's restore, the module
+Not yet (A2c to A4): a step's partition reads, `latestworld` and a catch's restore, the module
 writers, suspended callers, the tree evaluator's and reval's states. `get_world_counter` carries a version's
 count, not its place.
 
