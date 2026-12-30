@@ -1,9 +1,9 @@
 # RFC 02: What a running program must remember
 
 > **Proposed, second version.** Replaces the [first version][old] (#921). [Verne][drivers] at
-> `e287c9f27`. [Research][research] at `c7c9077ca`. *Proved* means accepted by the proof checker
-> AnTT or by Rattle, the language that Verne is written in. *Ran* reports examples. *Planned* marks
-> work ahead.
+> `e287c9f27`; what it says of replies, of new globals and of renaming is as of `4d69d33fc`.
+> [Research][research] at `c7c9077ca`. *Proved* means accepted by the proof checker AnTT or by Rattle,
+> the language that Verne is written in. *Ran* reports examples. *Planned* marks work ahead.
 
 ## What this decides
 
@@ -77,17 +77,21 @@ a whole run counts turns, not fuel (RFC 01). A binding's [refusal][halt] ends th
 ### Keep each print and its reply
 
 The reply to a write is part of the run, because a write can fail. In Verne each builtin that prints
-something records one write in the [trace][print], a list of events. The trace itself always replies
-`Wrote`, which stands for success. The [syntax-tree evaluators][tree] know no other reply. The
-[evaluators of the intermediate code][tell], which the binary uses, then tell the binding all events
-of a step in order. The [`verne` binary][binary] acts on the replies: a write that fails raises
-`IOError` where it was made. The [listener][listen], which runs the machine up to the next event or
-for a number of turns, assumes that writes succeed.
+something records one write in the [trace][print], a list of events. The [evaluators of the
+intermediate code][tell], which the binary uses, tell the binding all events of a step in order. The
+syntax-tree evaluators take their replies [from a list][listed] given beforehand, so a failed write
+throws from them too. *Proved.* Under every lawful binding [they end as the machine does][trees], if it
+ends, for the statements that lowering's theorem covers and up to the trees' own limit on nesting
+(#3844). The [`verne` binary][binary] acts on the replies: a write that fails raises `IOError` where it
+was made. The [listener][listen], which runs the machine up to the next event or for a number of turns,
+assumes that writes succeed.
 
 *Proved.* For [recursion and machine][relay] the result is stated in terms of the replies that
 events got. A binding's [`keep`][keep] says which replies it may give and how its own state changes
 with each. [`Relayed`][relayed] says that the run is explained by some list of replies, whatever
-would have come after them. For foreign calls there is still a model of the binding instead.
+would have come after them. What a run asks of the foreign binding, such as a call, a new cell or a
+version's number, has a list of its own, and [the tree evaluators take the replies][feed] from it. For
+a run through a binding, [`main` records][interaction] each ask with its reply (#3540).
 
 ### Keep handlers in frames and caught exceptions in the task
 
@@ -167,11 +171,12 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 
 | Step | Done when |
 |---|---|
-| *Proved* #3694 | [Each nonempty print][print] gets [one reply][tree]. |
+| *Proved* #3694 | [Each nonempty print][print] gets [one reply][listed]. |
 | *Proved* #3517 | [Reads][codec] respect padding. [Decoding][padding] reverses successful encoding for fields that fit. |
 | *Proved* #3538, layers 1–2 | A [global][global] can lack a value. Storing into [`Any`][stored] leaves one assignment form. |
-| *Planned* before #3379, the rework of the evaluator, closes | At top level, [layer 3][layers] declares the global before the right side. Layer 4 [matches rc2][place] in `x = (g(); f())`. Declare after `g()`, before `f()`. |
-| *Planned* [versions][rename] and [allocation handles][handles] | Preserve order and equality by strictly increasing renamings. For example, `1,1,2` may become `4,4,9`. [Verne][interaction] so far compares by identity only. |
+| *Proved* #3538, layers 3–5 | At top level, `x = (g(); f())` [declares the global][layers] after `g()` and before `f()`, also inside a `let` or a nested block. *Ran:* rc2 has [the same order][place]. |
+| *Proved* #3540, [versions][rename] | A program's run and its copy, with versions renamed by a strictly increasing map, have [the same interaction][alike] up to that map, if the binding sees only their order. |
+| *Planned* #3669, [allocation handles][handles] | The same for the numbers of cells: `1,1,2` may become `4,4,9`. |
 | *Planned* replies | Pause after a partial write. Resume with the error and no repeated bytes. |
 | *Planned* M8, collection | Grow a vector holding 42 beyond capacity. Collect. Write 7 through the old reference. Read 7 there, 42 in the vector. |
 | *Planned* M10, exceptions | Replace 2 above with a box holding 42. Collect after the helper returns. Read 42 and retain the [throw location][trace]. |
@@ -183,7 +188,7 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [old]: https://github.com/crutcher/verne/blob/e287c9f27/docs/frontier/rfcs/02-the-machine.md#L1-L40
 [drivers]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L981-L991
 [research]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/README.md#L6-L17
-[interaction]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Interaction.antt#L12-L53
+[interaction]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Interaction.antt#L44-L99
 [architecture]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/ARCHITECTURE.md#L20-L29
 [move]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Step.antt#L340-L349
 [state]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/State.antt#L336-L346
@@ -204,7 +209,10 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [resume]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2216-L2252
 [turn]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2297-L2334
 [print]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/process.rt#L1175-L1190
-[tree]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval.rt#L67-L83
+[listed]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Listed.antt#L19-L31
+[trees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/PROOFS.md?plain=1#L99-L101
+[feed]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Foreign.antt#L415-L428
+[alike]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/PROOFS.md?plain=1#L254
 [tell]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L2527-L2555
 [binary]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L842-L847
 [listen]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4291-L4317
@@ -228,13 +236,13 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [codec]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L379-L386
 [global]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Eval.antt#L63-L67
 [stored]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Reflect.antt#L564-L574
-[rename]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0010-foreign-call-environment/0008-world-age-renaming.md#L3-L21
+[rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md#L13-L21
 [load]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/names/src/Caught.antt#L88-L124
 [latest]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L1948
 [tasks]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/tasks/README.md#L9-L19
 [owners]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Ownership.antt#L75-L86
-[layers]: https://github.com/crutcher/verne/issues/3696#issuecomment-8203126727
-[place]: https://github.com/crutcher/verne/issues/3538#issuecomment-8201915033
+[layers]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Lower.antt#L1279-L1291
+[place]: https://github.com/crutcher/verne/blob/4d69d33fc/tests/conformance/run/declare_block_let.jl
 [saved]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2185-L2210
 [rec]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2028-L2032
 [halt]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0010-foreign-call-environment/0006-halt-or-run.md#L9-L21
