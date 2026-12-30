@@ -197,14 +197,17 @@ name typed twice in one block, even with the same type, is 1.14's ``multiple typ
 `x` `` (`multi_type`). Each assignment to a typed local is `typed_set`: the value, then the type,
 read again, then `Core.typeassert(Base.convert(T, v), T)` into the slot, and the assignment's value is
 the value assigned, unconverted. (1.14 skips `convert` when `v isa T`, which changes nothing.) The
-declaration itself is `void`: a type no assignment reaches isn't read. What isn't supported yet
-(`r_bad`): a type other than names, Core's names and curlies over them (`texpr_of`); a type that reads a
-local where it is assigned (`reads_globals`), as each assignment would read the local; and a typed
+declaration itself is `void`. A type no assignment reaches isn't read. At a write, `write` stops at
+the frame that declared the variable. From there `texpr_res` reads each name as an expression
+(#3350). In `local y::T`, a static parameter keeps its index. A type that reads an
+ordinary local is still unsupported. Hiding `T` in a nested block leaves the conversion alone.
+Unsupported forms (`r_bad`) include a type other than names, Core's names and curlies over them
+(`texpr_of`), a shortened Core path whose root might be hidden, and a typed
 local that takes a value other than by `=`: a `for`'s element, a `let`'s own variable, a
 destructuring, `for outer`.
 
-A definition (#656) stands only in the top scope (`at_top`); anywhere else it would be a closure,
-`r_bad` for now. `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
+At the top (`at_top`), definitions use the module. Below it a named method becomes a local
+function (#1578). `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
 body is resolved in an id space of its own (`method_open`), its parameters the first locals
 (`param_binds`), in a frame inside the top scope's, opened as a hard block's (`open_method`). So an
 assignment in it makes a local, even of a top-scope global, with no warning, as JuliaLowering's
@@ -213,8 +216,7 @@ method's own `local x` or `global x` of one of its arguments, the callee's inclu
 name `x` conflicts with an existing argument from the same scope` (`arg_decl`, #1054); `arg_check` walks the
 method's own declarations once, in order, for it and for a static parameter's `local T` (`decl_clash`), after its
 destructured names. The test
-`resolves_definitions` checks these; lowering a definition is #656's next layer, so for now it's
-unsupported.
+`resolves_definitions` checks these.
 
 ## Linearizing
 
@@ -305,6 +307,17 @@ in the call. Thus `f(a, b = b)` reads the outer `b` and a later default sees the
 `let`, `saved_call` saves the preceding arguments as SSA values (#3034, ADR 0001). In
 `h(x, y = (x = 2), z = x) = (x, y, z)`, `h(1)` gives `(1, 2, 2)`. Julia 1.14 reads the first
 argument too late and gives `(2, 2, 2)`.
+
+Names in a definition see the enclosing scope (#3351). An explicit `local` can occur even at
+top level, for example in an `if`. A method there has fresh slots. Give the surrounding locals
+their own slots after the method's. Refuse a signature, field or supertype that needs one.
+If only a method body needs a local, refuse when called. This lets a caller supply all the
+arguments even if a default needs a local.
+
+An expression reads a path through a hidden `Core` or `Base` as an ordinary property. A local
+signature can read `Core.Builtin` that way too. A shortened path needs its original binding.
+Local declarations remember which module a path starts at, so hiding `Base` leaves
+`Core.Builtin` alone.
 
 A method with static parameters (#1519), `f(x::S, y::Vector{T}) where {T, S<:Vector{T}}`, lowers as 1.14
 lowers it (`where_method`): the function declared, then each static parameter's `Core.TypeVar` call in
@@ -675,7 +688,7 @@ refinement theorem (`Supp … = ⊥`).
 is bound), is 1.14's `type declarations for global variables must be at top level, not inside a function`
 (`global_type_fn`); elsewhere scope resolution binds `T`'s value to `#gtype` (`gtype_ssa`) around
 `r_gtype x`, which `cmp` lowers to `declare_global x o` and `latestworld`, its value `nothing`
-(`gtype_node`). A typed local is #2080's ("Typed locals", above). Eval converts each later assignment to the global's
+(`gtype_node`). For a local, see typed locals above (#2080). Eval converts each later assignment to the global's
 type (`store_typed`), and `reval`'s `store_global` does the same, so the refinement theorem covers an
 assignment to a typed global. Both check the binding's kind at their version (`find_at`, the frame's and
 `RState.at`, #3373), which Refine's `Agree` makes the same; the declaration itself is outside it (`Supp … = ⊥`, #975).
@@ -760,11 +773,43 @@ them all from Main's `Gen` with every global's name as the module's bindings (`R
 and puts each name in its closure (`renamed`, found by where it starts); the process keeps the state
 after (`after_lower`'s `set_naming`).
 
+A typed rest parameter remembers
+whether it used the name Vararg. Only the explicit form `Vararg{T}` needs the usual
+binding. The dots in `T...` still work when Vararg is hidden. Scope resolution checks
+bindings in the statement.
+Before naming closures, `missing` checks the definition for an unavailable slot or a
+module binding of Vararg. That list includes constants and imports. A plain rest parameter
+and an ordinary type expression still work.
+
+A local function's first method assigns its slot. Later methods extend that first function
+and read the slot as it stands (#1732). Assigning an anonymous function always replaces the
+value. For a typed binding, `typed_target` finds the same slot inside the conversion.
+Only the first method assigns it and converts the value. An explicit `global` in a top-level
+block adds ordinary methods to the named global.
+
+A signature reads its types once per definition (#3351). In `let T=Bool; f(x::T)=1; end`,
+`sig_type` resolves `T` in the defining scope before lowering. The computed type stack reads
+its slot (`tn_slot`, `sig_read`) in order with the other reads and calls. The body needs no
+capture for this. Each later method does the same. A hoisted method cannot use an enclosing
+slot. Inside a for loop Julia can move the definition outside the iteration, so `sig_limit`
+permits no slot reads there either. For a while loop, `before_loop` puts the local methods
+of the condition and body before the loop. As in a function body, `strip` leaves the new
+instances and assignments in place. Global methods keep their position. Refuse a method
+on a function argument or a global also assigned in the loop. A signature that names a
+slot of an enclosing function fails at definition, including inside an untaken branch.
+
+A local function has one type across all its methods (#3385). Before lowering moves
+method definitions out of their enclosing function, collect the first site of every
+function with an unsupported capture in any method. The first method may hold its keyword
+body (#1851). Later methods cannot add fields. Refuse the affected definitions even when
+the method with a capture is on an untaken path. This leaves unrelated functions
+and the definition of the enclosing function usable.
+
 Lowering (`Lower.antt`'s closures section): a closure that uses no capture is a struct of its own under
 `Core.Function` (`closure_type`), a method on it defined with no name, its signature's first type the
 struct (`closure_method`), and a new instance where it stands (`closure_node`). Inside a method or
 another closure, its type and method are defined first (`hoist`, before the enclosing method's
-`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures, or
+`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures an ordinary variable, or
 whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
 `user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `src/closures_tests.rt` run closures and
 compare their types' names with rc1's; `tools/typescript/lib/difftest_gens/lower.ts`'s `genClosureRunProgram` makes
