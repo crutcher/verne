@@ -623,18 +623,22 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
 
 ## Exported lemmas (`lemmas/PassRelation.antt`, #3908)
 
-What a pass has to preserve is `specs/PassRelation.antt`'s `Passes n a b`, from the run of its input to the run of its
-output: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The relation speaks only of runs in which every
-allocation was granted (`all_granted`). A failed allocation is an answer of the binding and no limit, so a program may
-catch it once it throws (#3601), and a pass that drops the cell drops the error too.
+What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, from one top-level statement and its start to
+what the pass makes of them: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The output sees and tells the
+same as the input, with fewer cells, and leaves the same process behind, all up to a map of cells' and types' numbers
+(`specs/ProcessShift.antt`). It may take more steps, but nests no deeper. The relation speaks only of runs in which every
+allocation was granted: a program may catch a failed one once it throws (#3601), and a pass that drops the cell drops the
+error too.
 
 | Name | Says |
 |---|---|
-| `dead-cell` | `C(1); 7` to `7` is a pass, at every fuel and under every counting binding that is blind to the handles' numbers. |
-| `probe-passes`, `probe-fails` | A run that asks for a cell and ends the same whatever the reply may drop it; without the condition on allocations it may not. |
-| `call-kept`, `no-new-cell`, `old-cell`, `held-cell` | Refused: a foreign call dropped, a cell added, one old cell for another, and a cell dropped that the program ends with. |
-| `not-equivalent` | `C(1); 7` and `7` aren't `Equivalent`. |
-| `same-cells`, `fields-differ` | The heap isn't in the relation: `C(1)` to `C(2)` is a pass, and with the field read afterwards it isn't. |
+| `dead-cell`, `dead-call`, `dead-try` | `C(1); 7` to `7`; `f(); 7` to `7`; `try f() catch end; 7` to `f(); 7`: each is a pass, at every depth and fuel and under every binding of `Host`. |
+| `swapped-types` | So is a dropped `typeof((1,))`, after which two types are made in the other order. |
+| `call-kept`, `print-kept`, `print-before-loop`, `no-new-cell`, `no-deeper` | Refused in what the outside sees: a foreign call or a print dropped, also before a loop that never ends; a cell added; a call added, which overflows at the last depth. |
+| `global-kept`, `field-kept` | Refused in what is left behind: a global's write dropped, another field in a new cell. |
+| `old-cell`, `held-cell`, `two-cells` | Refused in the numbers: one old cell for another, a cell dropped that the program ends with, two cells made one. |
+| `refused-kept`, `held-needed` | A refused cell isn't a dropped one; without `Held` no pass could drop a cell. |
+| `Quick`, `quick-passes`, `passes-quick` | `Passes` between two programs from one start, from runs that compute and back. |
 
 ## How it is checked
 
