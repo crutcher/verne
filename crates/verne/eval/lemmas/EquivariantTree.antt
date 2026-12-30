@@ -36,6 +36,8 @@ use Rattle.eval.specs.Eval as tv
 use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.Binding as bd
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.PointerCells use cast_value, cast_resolve, cast_address
 from Rattle.eval.specs.Lemmas.Renaming use rn_exc, rn_out, rn_defs, rn_seals, rn_global, rn_globals, module_globals-rn
 from Rattle.eval.specs.Lemmas.EquivariantCalls use RnView, run_builtin_at-rn, cond-par, unv-fix, not_callable-fix, bare_ctor-fix, apply_type_d-fix,
     apply_type_d-rn, kw_call-unv
@@ -101,6 +103,12 @@ over-leaf V rs rx k s y g l = record { grows = g; taken = []; law = λ σ h rm r
 pub over-pure : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
     (x : X) (s : S) → ((σ : ℕ → ℕ) → x ≡ rx σ x) → Over S X V rs rx (λ σ t. (x, t)) s (x, s)
 over-pure V rs rx x s fx0 = over-leaf V rs rx (λ σ t. (x, t)) s (x, s) (le-self (V s)) (λ σ h rm fs. ap (λ z. (z, rs σ fs s)) (fx0 σ))
+
+-- An action that acts as another from every renamed state is over what the other is.
+pub over-ext : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (k k' : (ℕ → ℕ) → S → X × S) (s : S) (y : X × S) → ((σ : ℕ → ℕ) (fs : List fx.Reply) → k σ (rs σ fs s) ≡ k' σ (rs σ fs s))
+    → Over S X V rs rx k' s y → Over S X V rs rx k s y
+over-ext V rs rx k k' s y e o = record { grows = o.grows; taken = o.taken; law = λ σ h rm rest. e σ (o.taken ++ rest) ∙ o.law σ h rm rest }
 
 -- A `cond` of two actions.
 pub over-cond : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
@@ -391,11 +399,72 @@ builtin-over n vs s wa =
         (tail-suc v σ h.2) (room-down σ h.0 v (tv.State.version y.1) gr rm)
       ∙ ap (λ o. (o, rn_tstate σ fs y.1)) (ro-out σ y.0))
 
--- A builtin called by name: the world ask, or any other.
+-- A pointer cast's outcome carries no version (#3380 K2): a pointer, an integer, or a refusal.
+pub resolved-fix : (σ : ℕ → ℕ) (e k : ℕ) (dn : ℕ × List ℕ) (r : fx.Reply) → fx.resolved e k dn r ≡ ro σ (fx.resolved e k dn r)
+resolved-fix σ e k dn (fx.pointed h o) = elim (ltb h e && ltb h (2 ^ 32)) as (λ c. ltb h e && ltb h (2 ^ 32) ≡ c
+    → fx.resolved e k dn (fx.pointed h o) ≡ ro σ (fx.resolved e k dn (fx.pointed h o))) [
+  | true ↦ λ z. rw (z) refl
+  | false ↦ λ z. rw (z) refl
+] refl
+resolved-fix σ e k dn r = refl
+
+pub addressed-fix : (σ : ℕ → ℕ) (sg : Bool) (o : ℕ) (r : fx.Reply) → fx.addressed sg o r ≡ ro σ (fx.addressed sg o r)
+addressed-fix σ true o (fx.number x) = refl
+addressed-fix σ false o (fx.number x) = refl
+addressed-fix σ sg o r = refl
+
+-- The cast's classifier reads no table, which is all renaming changes of the definitions.
+pub cast_asked-rn : (σ : ℕ → ℕ) (d : Defs) (n : List ℕ) (vs : List Value) → rf.cast_asked (rn_defs σ d) n vs ≡ rf.cast_asked d n vs
+cast_asked-rn σ d n vs = refl
+
+-- **A pointer cast** (#3380 K2): its value, or the reply the run took, taken again; an integer's place and a
+-- handle's digits carry no version, so the ask is the same (`feed-replay-resolve`, `feed-replay-address`).
+pub cast_t-over : (a : ptrs.Cast) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.cast_t a) s (tv.cast_t a s)
+cast_t-over (cast_value v) s = over-pure tv.State.version rn_tstate (λ σ. ro σ) (ok v) s (λ σ. refl)
+cast_t-over (cast_resolve k dn) s =
+  let n = length (tv.State.heap s) in
+  let g = (fx.feed (tv.State.asks s, n) (fx.resolve k)).0 in
+  record {
+    grows = le-self (tv.State.version s);
+    taken = g ∷ [];
+    law = λ σ h rm rest.
+      ap (λ p. (fx.resolved n k dn p.0, tv.with_asks p.1.0 (rn_tstate σ (g ∷ rest) s))) (fx.feed-replay-resolve (tv.State.asks s) rest n k)
+        ∙ ap (λ o. (o, rn_tstate σ rest (tv.cast_t (cast_resolve k dn) s).1)) (resolved-fix σ n k dn g);
+  }
+cast_t-over (cast_address sg c o) s =
+  let n = length (tv.State.heap s) in
+  let g = (fx.feed (tv.State.asks s, n) (fx.address c)).0 in
+  record {
+    grows = le-self (tv.State.version s);
+    taken = g ∷ [];
+    law = λ σ h rm rest.
+      ap (λ p. (fx.addressed sg o p.0, tv.with_asks p.1.0 (rn_tstate σ (g ∷ rest) s))) (fx.feed-replay-address (tv.State.asks s) rest n c)
+        ∙ ap (λ z. (z, rn_tstate σ rest (tv.cast_t (cast_address sg c o) s).1)) (addressed-fix σ sg o g);
+  }
+
+-- A builtin that isn't the world ask: a pointer cast, or any other.
+abbrev cast_k : List ℕ → List Value → tv.State → Outcome × tv.State
+cast_k n vs t = elim (rf.cast_asked (tv.State.defs t) n vs) [
+    | some a ↦ tv.cast_t a t
+    | none ↦ rf.run_builtin_at tv.state_view (tv.State.at t) n vs t
+  ]
+
+pub cast-over : (n : List ℕ) (vs : List Value) (s : tv.State) → rf.world_ask n vs ≡ false
+    → TOver (λ σ. ro σ) (λ σ t. cast_k n vs t) s (cast_k n vs s)
+cast-over n vs s wa =
+  elim (rf.cast_asked (tv.State.defs s) n vs) as (λ o. rf.cast_asked (tv.State.defs s) n vs ≡ o
+      → TOver (λ σ. ro σ) (λ σ t. cast_k n vs t) s (elim o [ | some a ↦ tv.cast_t a s | none ↦ rf.run_builtin_at tv.state_view (tv.State.at s) n vs s ])) [
+    | some a ↦ λ p. over-ext tv.State.version rn_tstate (λ σ. ro σ) (λ σ t. cast_k n vs t) (λ σ. tv.cast_t a) s (tv.cast_t a s)
+        (λ σ fs. grind (p, cast_asked-rn σ (tv.State.defs s) n vs)) (cast_t-over a s)
+    | none ↦ λ p. over-ext tv.State.version rn_tstate (λ σ. ro σ) (λ σ t. cast_k n vs t) (λ σ t. rf.run_builtin_at tv.state_view (tv.State.at t) n vs t) s
+        (rf.run_builtin_at tv.state_view (tv.State.at s) n vs s) (λ σ fs. grind (p, cast_asked-rn σ (tv.State.defs s) n vs)) (builtin-over n vs s wa)
+  ] refl
+
+-- A builtin called by name: the world ask, a pointer cast, or any other.
 pub named_call-over : (n : List ℕ) (vs : List Value) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.named_call n vs) s (tv.named_call n vs s)
 named_call-over n vs s =
-  over-cond-dep tv.State.version rn_tstate (λ σ. ro σ) (rf.world_ask n vs) (λ σ. tv.world_t) (λ σ t. rf.run_builtin_at tv.state_view (tv.State.at t) n vs t) s
-    (tv.world_t s) (rf.run_builtin_at tv.state_view (tv.State.at s) n vs s) (λ e. world_t-over s) (λ e. builtin-over n vs s e)
+  over-cond-dep tv.State.version rn_tstate (λ σ. ro σ) (rf.world_ask n vs) (λ σ. tv.world_t) (λ σ t. cast_k n vs t) s
+    (tv.world_t s) (cast_k n vs s) (λ e. world_t-over s) (λ e. cast-over n vs s e)
 
 -- A result its own renaming, from the renamed state too.
 pub tpure : {X : Type 0} (rx : (ℕ → ℕ) → X → X) (x : X) (s : tv.State) → ((σ : ℕ → ℕ) → x ≡ rx σ x)
