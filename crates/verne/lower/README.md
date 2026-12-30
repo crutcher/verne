@@ -78,7 +78,7 @@ call that evaluates them. Not yet: what Julia can't document (`"…" 1`, its err
 call, which no evaluator runs.
 
 Base's annotation macros (#2077, `annot_of`) add no form either. They only hint to the compiler, so
-desugaring drops them:
+desugaring drops them (what four of them say is [kept beside the code](#notes-3913)):
 - `@inline` and `@noinline` keep the expression they annotate (a definition, any other expression, or
   `function f end`), as 1.14's JuliaLowering `annotate_meta` does.
 - `@inbounds x` is `x`: Verne always checks bounds, so it differs only where Julia's answer is
@@ -99,6 +99,30 @@ Some cases stay the macro call and are refused:
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
 - in `Main`, a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which
   `Main` doesn't see.
+
+### Notes (#3913)
+
+`@assume_effects`, `@inbounds`, `@boundscheck` and `@propagate_inbounds` say what a proof about a body has to show.
+`notes_of(e)` (`src/notes.rt`) reads these claims from an expanded statement as `xir`'s `Note`s, unproved, and
+`lower_noted` is `lower` with them beside the code: with the notes dropped it is `lower` (`erase-lower_noted`,
+`erase-noted_bodies`), and the code beside them is what a run gets (`codes-noted_bodies`). No run reads one.
+
+- **Whose code.** A note's owner is the site of the definition it speaks of, so each method made from the
+  definition has it (a default argument's, the keyword body's, the sorter's), as in rc2. A default value and a
+  return type belong to the definition; a parameter's type and `where`'s bounds to the code around it.
+- **Whole or part.** An annotated definition, or a hint alone in a body, speaks of the whole body. Around an
+  expression it is a part, given by its bytes. A part never covers a definition inside it, which is a method of its
+  own.
+- **Settings, not names.** `:total`, `:foldable` and `:removable` are read as the settings they set; `!` negates
+  one, in the call's order, and a setting that ends unset claims nothing. Base's hints are read by what they set:
+  `@_foldable_meta` sets `:notaskstate` and `:inaccessiblememonly` beside `:foldable`'s. In `Main` they are
+  `false` and give no note.
+- **No note** for `@inline`, `@noinline`, `@constprop`, `@nospecialize`, `@specialize` and `@nospecializeinfer`:
+  they ask for a way to compile and claim nothing that could be false, so the notes are exactly what is to be proved.
+- **Not read:** what is under `quote`, a macro's definition, or a macro that lowering doesn't expand (`@eval`).
+  A module's statements are lowered, and noted, one by one.
+
+A part is a span of the source: `CodeInfo` doesn't say which statements came from it.
 
 `@atomic` on a field (#3307, `atomic_of`) is rc2's `make_atomic(order, ex)` (expr.jl:1456-1490):
 `@atomic a.x` is `getproperty(a, :x, :sequentially_consistent)`, `@atomic a.x = v` is
@@ -788,7 +812,7 @@ says:
 
 | Julia emits | Verne emits | Why | Decided |
 |---|---|---|---|
-| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
+| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)); what the effects' and bounds' macros claim is a note beside the code ([Notes](#notes-3913)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
 | `@boundscheck blk` as a block the compiler may skip when it inlines under a caller's `@inbounds` | `blk`, always run; `Base.@_boundscheck` is `true` | no fixed reading matches Julia's inlining choices. Running the check is always safe: it can only turn undefined behaviour into a `BoundsError` | the maintainer's answer B, #2077 |
 | a docstring's `Docs.docm` call, when `Docs` is loaded | the documented expression, its text dropped, as Core's `ignoredoc` does before `Docs` loads | Verne stores no docs. Only a program that uses the docstring's value, a `Docs.Binding`, sees it | #2076 |
 

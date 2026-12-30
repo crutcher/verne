@@ -1,0 +1,222 @@
+-- The annotations of a statement, kept as notes (#3913): `desugar` drops `@assume_effects`, `@inbounds`,
+-- `@boundscheck` and `@propagate_inbounds` (#2077), and `notes_of` reads them from the same tree, as claims
+-- on the body that they speak of. A macro is read as `desugar` reads it (`own_kind`, `annot_kind`), and a
+-- claim by its settings. No run reads a note.
+--
+-- A body is named by its definition's `site`, or `none` for the statement's own code. A note under a
+-- definition's body speaks of that definition; a default value (`f(x = v)`) and a return type run in the
+-- definition's methods, so theirs do, too; the rest of a signature runs in the code around it.
+--
+-- A hint claims nothing that a body could fail, so it makes no note: `@inline`, `@noinline`, `@constprop`,
+-- `@nospecialize`, `@specialize`, `@nospecializeinfer`. Neither does code that no run reaches: a quoted
+-- expression, or a call of a macro that `desugar` doesn't know.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.ast.specs use Expr, spine, Span
+from Rattle.ast.specs use app as e_app, sym as e_sym, head as e_head, kw as e_kw, quoted as e_quoted
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Macrocall
+from Rattle.lexer.types use Eq, KwFunction, KwMacro, ColonColon, KwQuote, KwWhere, Arrow, KwModule, KwBaremodule
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lower.specs.Desugar use macro_name_of, specialize_name, as_kw, is_call, is_props, is_typed_name,
+    is_def_lhs, is_where, doc_root, doc_macro, doc_only, doc_defines, inert_meta_of, latest_of, fn_def, purity_name,
+    annot_kind, own_kind, macro_seen, atomic_kind, effect_setting, fuel, last_of
+use Rattle.lower.specs.BaseSource as bs
+from Rattle.xir.specs.Notes use Effects, Claim, Note, assumes, inbounds, boundscheck, boundscheck_flag, propagate_inbounds
+
+-- ---- What `@assume_effects` claims
+
+-- Nothing claimed yet.
+abbrev pub no_effects : Effects
+no_effects = record { consistent = false; effect_free = false; nothrow = false; terminates_globally = false;
+  terminates_locally = false; notaskstate = false; inaccessiblememonly = false; noub = false; noub_if_noinbounds = false;
+  consistent_overlay = false; nortcall = false }
+
+-- The setting `t` made `v`, as rc2's `Base.compute_assumed_setting` does: `:foldable`, `:removable` and
+-- `:total` set several, and leave the rest as they are.
+abbrev pub set_named : Bool → List ℕ → Effects → Effects
+set_named v t e =
+  cond (same t (bytes "consistent")) (record e { consistent = v })
+  (cond (same t (bytes "effect_free")) (record e { effect_free = v })
+  (cond (same t (bytes "nothrow")) (record e { nothrow = v })
+  (cond (same t (bytes "terminates_globally")) (record e { terminates_globally = v })
+  (cond (same t (bytes "terminates_locally")) (record e { terminates_locally = v })
+  (cond (same t (bytes "notaskstate")) (record e { notaskstate = v })
+  (cond (same t (bytes "inaccessiblememonly")) (record e { inaccessiblememonly = v })
+  (cond (same t (bytes "noub")) (record e { noub = v })
+  (cond (same t (bytes "noub_if_noinbounds")) (record e { noub_if_noinbounds = v })
+  (cond (same t (bytes "foldable")) (record e { consistent = v; effect_free = v; terminates_globally = v; noub = v; nortcall = v })
+  (cond (same t (bytes "removable")) (record e { effect_free = v; nothrow = v; terminates_globally = v })
+  (cond (same t (bytes "total")) (record e { consistent = v; effect_free = v; nothrow = v; terminates_globally = v;
+    notaskstate = v; inaccessiblememonly = v; noub = v; nortcall = v })
+  e)))))))))))
+
+-- One setting: `:nothrow`, or `!:nothrow`, which unsets it.
+abbrev pub set_effect : Bool → Expr → Effects → Effects
+set_effect v (e_sym t sp) e = set_named v t e
+set_effect v (e_quoted (e_sym t sp)) e = set_named v t e
+set_effect v (e_app f x) e = set_effect (not v) x e
+set_effect v other e = e
+
+-- A call's settings in order, each over the ones before; its other argument, what it annotates, is none.
+abbrev pub set_effects : List Expr → Effects → Effects
+set_effects [] e = e
+set_effects (s ∷ rest) e = set_effects rest (cond (effect_setting s) (set_effect true s e) e)
+
+-- What Base's own hints claim (rc2's `essentials.jl`): `@_foldable_meta` also claims `:notaskstate` and
+-- `:inaccessiblememonly`, which `:foldable` doesn't.
+abbrev pub meta_effects : List ℕ → Effects
+meta_effects t =
+  cond (same t (bytes "@_total_meta")) (set_named true (bytes "total") no_effects)
+  (cond (same t (bytes "@_foldable_meta")) (record (set_named true (bytes "foldable") no_effects) { notaskstate = true; inaccessiblememonly = true })
+  (cond (same t (bytes "@_terminates_locally_meta")) (record no_effects { terminates_locally = true })
+  (cond (same t (bytes "@_terminates_globally_meta")) (record no_effects { terminates_globally = true; terminates_locally = true })
+  (cond (same t (bytes "@_terminates_globally_notaskstate_meta"))
+    (record no_effects { terminates_globally = true; terminates_locally = true; notaskstate = true })
+  (cond (same t (bytes "@_terminates_globally_noub_meta"))
+    (record no_effects { terminates_globally = true; terminates_locally = true; noub = true })
+  (cond (same t (bytes "@_effect_free_terminates_locally_meta")) (record no_effects { effect_free = true; terminates_locally = true })
+  (cond (same t (bytes "@_nothrow_noub_meta")) (record no_effects { nothrow = true; noub = true })
+  (cond (same t (bytes "@_nothrow_meta")) (record no_effects { nothrow = true })
+  (cond (same t (bytes "@_noub_meta")) (record no_effects { noub = true })
+  (cond (same t (bytes "@_notaskstate_meta")) (record no_effects { notaskstate = true })
+  (cond (same t (bytes "@_noub_if_noinbounds_meta")) (record no_effects { noub_if_noinbounds = true })
+  no_effects)))))))))))
+
+-- ---- Whose code
+
+-- Where the walk is: whose code runs here (`own`), and in a signature, whose runs a default value (`dflt`).
+pub record Place : Type 0 where
+  pub own : Option ℕ
+  pub dflt : Option (Option ℕ)
+
+-- Code of `o`'s, outside of a signature.
+abbrev pub in_code : Option ℕ → Place
+in_code o = record { own = o; dflt = none }
+
+-- The definition's own code, from a place in its signature.
+abbrev pub in_def : Place → Place
+in_def s = elim (Place.dflt s) [ | some o ↦ in_code o | none ↦ s ]
+
+-- The site of the definition under macro calls (`fn_def`).
+abbrev pub def_site : Expr → ℕ
+def_site (e_app f a) = cond (doc_root Macrocall f) (def_site a) (bs.start_of f)
+def_site other = 0
+
+-- ---- The walk
+
+-- Every argument's notes, in order.
+abbrev pub walk : (Place → Expr → List Note) → Place → List Expr → List Note
+walk d s [] = []
+walk d s (x ∷ rest) = d s x ++ walk d s rest
+
+-- The first argument's at one place, the rest's at another.
+abbrev pub first_rest : (Place → Expr → List Note) → Place → Place → List Expr → List Note
+first_rest d s r [] = []
+first_rest d s r (x ∷ rest) = d s x ++ walk d r rest
+
+-- A definition at byte `at`: its signature, where a default value is the definition's, then its body.
+abbrev pub def_notes : (Place → Expr → List Note) → Place → ℕ → List Expr → List Note
+def_notes d s at (sig ∷ body ∷ []) = d (record { own = Place.own s; dflt = some (some at) }) sig ++ d (in_code (some at)) body
+def_notes d s at args = walk d (in_code (Place.own s)) args
+
+-- Whether `=`'s left side makes it a definition, as `eq_of` reads it.
+abbrev pub defines : List Expr → Bool
+defines (l ∷ v ∷ []) = not (is_props l) && (not (is_typed_name l) && (is_def_lhs l || is_where l))
+defines args = false
+
+-- Whether `::`'s left side makes it a declared return type.
+abbrev pub returns_type : List Expr → Bool
+returns_type (l ∷ t ∷ []) = is_call l
+returns_type args = false
+
+-- A note where the macro call `sp` stands.
+abbrev pub note_at : Option ℕ → Bool → Span → Claim → Note
+note_at o w sp c = record { owner = o; whole = w; start = Span.start sp; stop = Span.stop sp; claim = c }
+
+-- A claim on a whole body: the definition that it annotates, or the code around it.
+abbrev pub on_def : Place → Span → Expr → Claim → List Note
+on_def s sp x c = cond (fn_def x) (note_at (some (def_site x)) true sp c ∷ []) (note_at (Place.own s) false sp c ∷ [])
+
+-- What the call of `t` around its last argument `x` claims.
+abbrev pub around : Place → Span → List ℕ → List Expr → Expr → List Note
+around s sp t xs x =
+  cond (same t (bytes "@inbounds")) (note_at (Place.own s) false sp inbounds ∷ [])
+  (cond (same t (bytes "@boundscheck")) (note_at (Place.own s) false sp boundscheck ∷ [])
+  (cond (same t (bytes "@propagate_inbounds")) (cond (fn_def x) (on_def s sp x propagate_inbounds) [])
+  (cond (same t (bytes "@assume_effects")) (on_def s sp x (assumes (set_effects xs no_effects))) [])))
+
+-- What the call of `t` alone claims of the body that it stands in.
+abbrev pub alone : Place → Span → List ℕ → List Expr → List Note
+alone s sp t xs =
+  cond (same t (bytes "@_propagate_inbounds_meta")) (note_at (Place.own s) true sp propagate_inbounds ∷ [])
+  (cond (same t (bytes "@assume_effects")) (note_at (Place.own s) true sp (assumes (set_effects xs no_effects)) ∷ [])
+  (cond (purity_name t) (note_at (Place.own s) true sp (assumes (meta_effects t)) ∷ []) []))
+
+-- A parameter under `@nospecialize`: its default value's notes (`as_kw`), in a signature.
+abbrev pub unspec_notes : (Place → Expr → List Note) → Place → List ℕ → List Expr → List Note
+unspec_notes d s t (x ∷ []) = cond (specialize_name t) (elim (Place.dflt s) [ | some o ↦ d s (as_kw x) | none ↦ [] ]) []
+unspec_notes d s t xs = []
+
+-- An annotation macro's call by its kind, as `by_annot` reads it.
+abbrev pub annot_notes : (Place → Expr → List Note) → Place → Span → List ℕ → List Expr → ℕ → List Note
+annot_notes d s sp t xs k =
+  cond (eqb k 1) (alone s sp t xs ++ unspec_notes d s t xs)
+  (cond (eqb k 2) (elim (last_of xs) [ | some x ↦ around s sp t xs x ++ d s x | none ↦ [] ])
+  (cond (eqb k 4) (note_at (Place.own s) false sp boundscheck_flag ∷ []) []))
+
+-- A macro call that isn't a docstring: an atomic macro's and `@ccall`'s arguments run where they stand.
+abbrev pub call_notes : (Place → Expr → List Note) → Place → Span → List Expr → List Note
+call_notes d s sp [] = []
+call_notes d s sp (m ∷ xs) = elim (macro_name_of m) [
+  | some t ↦ cond (not (eqb (atomic_kind t) 0) || same t (bytes "@ccall")) (walk d s xs)
+      (annot_notes d s sp t xs (own_kind m (cond (macro_seen m t) (annot_kind t xs) 0)))
+  | none ↦ []
+]
+
+-- A documented expression: its text's interpolated parts, then the expression if it runs.
+abbrev pub doc_notes : (Place → Expr → List Note) → Place → Span → List Expr → List Note
+doc_notes d s sp (m ∷ text ∷ x ∷ []) = cond (doc_macro m && (doc_only x || doc_defines x))
+  (d s text ++ cond (doc_only x) [] (d s x)) (call_notes d s sp (m ∷ text ∷ x ∷ []))
+doc_notes d s sp args = call_notes d s sp args
+
+abbrev pub macro_notes : (Place → Expr → List Note) → Place → Span → List Expr → List Note
+macro_notes d s sp args = cond (inert_meta_of args || latest_of args) [] (doc_notes d s sp args)
+
+-- Whether nothing below a head runs as this statement's code: a quoted expression, and a module, whose
+-- statements are lowered one by one. (A macro's definition isn't lowered yet.)
+abbrev pub runs_nowhere : Head → Bool
+runs_nowhere h = same_head h (HeadToken KwQuote) || (same_head h (HeadToken KwModule)
+  || (same_head h (HeadToken KwBaremodule) || same_head h (HeadToken KwMacro)))
+
+-- A head's notes over its arguments.
+abbrev pub head_notes : (Place → Expr → List Note) → Place → Head → Span → List Expr → List Note
+head_notes d s h sp args =
+  cond (runs_nowhere h) []
+  (cond (same_head h Macrocall) (macro_notes d s sp args)
+  (cond (same_head h (HeadToken KwFunction) || same_head h (HeadToken Arrow)) (def_notes d s (Span.start sp) args)
+  (cond (same_head h (HeadToken Eq)) (cond (defines args) (def_notes d s (Span.start sp) args) (walk d s args))
+  (cond (same_head h (HeadToken KwWhere)) (first_rest d s (in_code (Place.own s)) args)
+  (cond (same_head h (HeadToken ColonColon))
+    (first_rest d s (cond (returns_type args) (in_def s) (in_code (Place.own s))) args)
+  (walk d s args))))))
+
+-- A node's notes from its spine: a keyword argument's or a default's value (`kw`) is the definition's in a
+-- signature; a leaf has none.
+abbrev pub node_notes : (Place → Expr → List Note) → Place → Expr → List Expr → List Note
+node_notes d s (e_head h sp) args = head_notes d s h sp args
+node_notes d s e_kw args = first_rest d s (in_def s) args
+node_notes d s other args = walk d s args
+
+-- An expression's notes at a place, with `n` levels of nesting left, as `dsg`.
+abbrev pub notes_in : ℕ → Place → Expr → List Note
+notes_in zero s e = []
+notes_in (suc n) s e = node_notes (notes_in n) s (spine e).0 (spine e).1
+
+-- A statement's notes, on its own code and on each definition's in it.
+abbrev pub notes_of : Expr → List Note
+notes_of e = notes_in fuel (in_code none) e

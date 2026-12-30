@@ -1,0 +1,478 @@
+//! A statement's annotations, kept as notes (#3913; `specs/Notes.antt`): `desugar` drops
+//! `@assume_effects`, `@inbounds`, `@boundscheck` and `@propagate_inbounds`, and `notes_of` reads them from
+//! the same tree, each a claim on the body that it speaks of. A macro is read as `desugar` reads it, and a
+//! claim by its settings. No run reads a note.
+
+use core::marker::Model;
+use ast::{copy_expr, spine, Expr, Span};
+use lexer::scan::same;
+use lexer::token::Kind as TokenKind;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+use crate::base_source::start_of;
+use xir::notes::{noted, noted_all, Claim, Effects, Note, Noted};
+use eval::process::Gen;
+use crate::run::lower_stmt_warns;
+use crate::scopes::Error;
+use crate::{annot_kind, as_kw, atomic_kind, doc_defines, doc_macro, doc_only, doc_root, effect_setting, fn_def,
+    inert_meta_args, is_call, is_def_lhs, is_props, is_typed_name, is_where, kind_of, latest_args, macro_name_of,
+    purity_name, specialize_name};
+
+ghost { use Rattle.lower.specs.Desugar as ds };
+ghost { use Rattle.lower.specs.Notes as nt };
+ghost { use Rattle.lower.specs.Noted as nd };
+ghost { use Rattle.lower.specs.Run as rn };
+ghost { from native.List use take, length };
+ghost { from std.List use reverse, ◌++◌, ◌∷◌, [] };
+ghost { from std.Bool use not, true };
+
+/// Nothing claimed yet (`nt.no_effects`).
+fn no_effects() -> Effects
+    ensures { result ≡ nt.no_effects }
+{
+    Effects {
+        consistent: false,
+        effect_free: false,
+        nothrow: false,
+        terminates_globally: false,
+        terminates_locally: false,
+        notaskstate: false,
+        inaccessiblememonly: false,
+        noub: false,
+        noub_if_noinbounds: false,
+        consistent_overlay: false,
+        nortcall: false,
+    }
+}
+
+/// The setting `t` made `v` (`nt.set_named`): `:foldable`, `:removable` and `:total` set several.
+fn set_named(v: bool, t: &[u8], e: Effects) -> Effects
+    ensures { result ≡ nt.set_named v t.now e }
+{
+    let mut out = e;
+    if same(t, b"consistent") {
+        out.consistent = v;
+    } else if same(t, b"effect_free") {
+        out.effect_free = v;
+    } else if same(t, b"nothrow") {
+        out.nothrow = v;
+    } else if same(t, b"terminates_globally") {
+        out.terminates_globally = v;
+    } else if same(t, b"terminates_locally") {
+        out.terminates_locally = v;
+    } else if same(t, b"notaskstate") {
+        out.notaskstate = v;
+    } else if same(t, b"inaccessiblememonly") {
+        out.inaccessiblememonly = v;
+    } else if same(t, b"noub") {
+        out.noub = v;
+    } else if same(t, b"noub_if_noinbounds") {
+        out.noub_if_noinbounds = v;
+    } else if same(t, b"foldable") {
+        out.consistent = v;
+        out.effect_free = v;
+        out.terminates_globally = v;
+        out.noub = v;
+        out.nortcall = v;
+    } else if same(t, b"removable") {
+        out.effect_free = v;
+        out.nothrow = v;
+        out.terminates_globally = v;
+    } else if same(t, b"total") {
+        out.consistent = v;
+        out.effect_free = v;
+        out.nothrow = v;
+        out.terminates_globally = v;
+        out.notaskstate = v;
+        out.inaccessiblememonly = v;
+        out.noub = v;
+        out.nortcall = v;
+    }
+    out
+}
+
+/// One setting, `:nothrow` or `!:nothrow` (`nt.set_effect`).
+fn set_effect(v: bool, s: &Expr, e: Effects) -> Effects
+    ensures { result ≡ nt.set_effect v s.now e }
+{
+    match s {
+        Expr::Sym(t, _) => set_named(v, t, e),
+        Expr::Quoted(x) => match &**x {
+            Expr::Sym(t, _) => set_named(v, t, e),
+            _ => e,
+        },
+        Expr::App(p) => set_effect(!v, &p.1, e),
+        _ => e,
+    }
+}
+
+/// A call's settings in order, the arguments given the latest first (`nt.set_effects`).
+fn set_effects(rev: &[Expr], e: Effects) -> Effects
+    ensures { result ≡ nt.set_effects (reverse rev.now) e }
+{
+    match rev.split_last() {
+        None => e,
+        Some((s, init)) => set_effects(init, if effect_setting(s) { set_effect(true, s, e) } else { e }),
+    }
+}
+
+/// What Base's own hints claim (`nt.meta_effects`).
+fn meta_effects(t: &[u8]) -> Effects
+    ensures { result ≡ nt.meta_effects t.now }
+{
+    let mut out = no_effects();
+    if same(t, b"@_total_meta") {
+        return set_named(true, b"total", out);
+    }
+    if same(t, b"@_foldable_meta") {
+        out = set_named(true, b"foldable", out);
+        out.notaskstate = true;
+        out.inaccessiblememonly = true;
+    } else if same(t, b"@_terminates_locally_meta") {
+        out.terminates_locally = true;
+    } else if same(t, b"@_terminates_globally_meta") {
+        out.terminates_globally = true;
+        out.terminates_locally = true;
+    } else if same(t, b"@_terminates_globally_notaskstate_meta") {
+        out.terminates_globally = true;
+        out.terminates_locally = true;
+        out.notaskstate = true;
+    } else if same(t, b"@_terminates_globally_noub_meta") {
+        out.terminates_globally = true;
+        out.terminates_locally = true;
+        out.noub = true;
+    } else if same(t, b"@_effect_free_terminates_locally_meta") {
+        out.effect_free = true;
+        out.terminates_locally = true;
+    } else if same(t, b"@_nothrow_noub_meta") {
+        out.nothrow = true;
+        out.noub = true;
+    } else if same(t, b"@_nothrow_meta") {
+        out.nothrow = true;
+    } else if same(t, b"@_noub_meta") {
+        out.noub = true;
+    } else if same(t, b"@_notaskstate_meta") {
+        out.notaskstate = true;
+    } else if same(t, b"@_noub_if_noinbounds_meta") {
+        out.noub_if_noinbounds = true;
+    }
+    out
+}
+
+/// Where the walk is (`nt.Place`): whose code runs here, and in a signature, whose runs a default value.
+#[derive(Clone, Copy, Drop)]
+struct Place {
+    own: Option<usize>,
+    dflt: Option<Option<usize>>,
+}
+
+impl Model for Place {
+    ghost Value = { nt.Place };
+    ghost Place = { λ own dflt. record { own = own; dflt = dflt } };
+}
+
+/// Code of `o`'s, outside of a signature (`nt.in_code`).
+fn in_code(o: Option<usize>) -> Place
+    ensures { result ≡ nt.in_code o }
+{
+    Place { own: o, dflt: None }
+}
+
+/// The definition's own code, from a place in its signature (`nt.in_def`).
+fn in_def(s: Place) -> Place
+    ensures { result ≡ nt.in_def s }
+{
+    match s.dflt {
+        Some(o) => in_code(o),
+        None => s,
+    }
+}
+
+/// The site of the definition under macro calls (`nt.def_site`).
+fn def_site(e: &Expr) -> usize
+    ensures { result ≡ nt.def_site e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if doc_root(Head::Macrocall, &p.0) { def_site(&p.1) } else { start_of(&p.0) }
+        }
+        _ => 0,
+    }
+}
+
+/// Every argument's notes in order, the arguments given the latest first (`nt.walk`).
+fn walk(n: u64, s: Place, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.walk (nt.notes_in n) s (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(x) => {
+            notes_in(n, s, x, out);
+            walk(n, s, rest, out)
+        }
+        None => {}
+    }
+}
+
+/// The first argument's notes at `s`, the rest's at `r` (`nt.first_rest`).
+fn first_rest(n: u64, s: Place, r: Place, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.first_rest (nt.notes_in n) s r (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(x) => {
+            notes_in(n, s, x, out);
+            walk(n, r, rest, out)
+        }
+        None => {}
+    }
+}
+
+/// A definition at byte `at`: its signature, then its body (`nt.def_notes`).
+fn def_notes(n: u64, s: Place, at: usize, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.def_notes (nt.notes_in n) s at (reverse rev) }
+{
+    if rev.len() == 2 {
+        first_rest(n, Place { own: s.own, dflt: Some(Some(at)) }, in_code(Some(at)), rev, out)
+    } else {
+        walk(n, in_code(s.own), rev, out)
+    }
+}
+
+/// Whether `=`'s left side makes it a definition (`nt.defines`).
+fn defines(rev: &[Expr]) -> bool
+    ensures { result ≡ nt.defines (reverse rev.now) }
+{
+    if rev.len() != 2 {
+        return false;
+    }
+    let l = &rev[1];
+    !is_props(l) & (!is_typed_name(l) & (is_def_lhs(l) | is_where(l)))
+}
+
+/// Whether `::`'s left side makes it a declared return type (`nt.returns_type`).
+fn returns_type(rev: &[Expr]) -> bool
+    ensures { result ≡ nt.returns_type (reverse rev.now) }
+{
+    if rev.len() != 2 {
+        return false;
+    }
+    is_call(&rev[1])
+}
+
+/// A note where the macro call `sp` stands (`nt.note_at`).
+fn note_at(o: Option<usize>, w: bool, sp: Span, c: Claim) -> Note
+    ensures { result ≡ nt.note_at o w sp c }
+{
+    Note { owner: o, whole: w, start: sp.start, stop: sp.stop, claim: c }
+}
+
+/// A claim on a whole body, the definition's that it annotates, or on the code around it (`nt.on_def`).
+fn on_def(s: Place, sp: Span, x: &Expr, c: Claim, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.on_def s sp x.now c }
+{
+    if fn_def(x) {
+        out.push(note_at(Some(def_site(x)), true, sp, c))
+    } else {
+        out.push(note_at(s.own, false, sp, c))
+    }
+}
+
+/// What the call of `t` around its last argument `x` claims (`nt.around`).
+fn around(s: Place, sp: Span, t: &[u8], rev: &[Expr], x: &Expr, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.around s sp t.now (reverse rev.now) x.now }
+{
+    if same(t, b"@inbounds") {
+        out.push(note_at(s.own, false, sp, Claim::Inbounds))
+    } else if same(t, b"@boundscheck") {
+        out.push(note_at(s.own, false, sp, Claim::Boundscheck))
+    } else if same(t, b"@propagate_inbounds") {
+        if fn_def(x) {
+            on_def(s, sp, x, Claim::PropagateInbounds, out)
+        }
+    } else if same(t, b"@assume_effects") {
+        on_def(s, sp, x, Claim::Assumes(set_effects(rev, no_effects())), out)
+    }
+}
+
+/// What the call of `t` alone claims of the body that it stands in (`nt.alone`).
+fn alone(s: Place, sp: Span, t: &[u8], rev: &[Expr], out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.alone s sp t.now (reverse rev.now) }
+{
+    if same(t, b"@_propagate_inbounds_meta") {
+        out.push(note_at(s.own, true, sp, Claim::PropagateInbounds))
+    } else if same(t, b"@assume_effects") {
+        out.push(note_at(s.own, true, sp, Claim::Assumes(set_effects(rev, no_effects()))))
+    } else if purity_name(t) {
+        out.push(note_at(s.own, true, sp, Claim::Assumes(meta_effects(t))))
+    }
+}
+
+/// A parameter under `@nospecialize`: its default value's notes, in a signature (`nt.unspec_notes`).
+fn unspec_notes(n: u64, s: Place, t: &[u8], rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.unspec_notes (nt.notes_in n) s t.now (reverse rev) }
+{
+    if rev.len() != 1 {
+        return;
+    }
+    if !(specialize_name(t) & s.dflt.is_some()) {
+        return;
+    }
+    let mut rest = rev;
+    if let Some(x) = rest.pop() {
+        notes_in(n, s, as_kw(x), out)
+    }
+}
+
+/// An annotation macro's call by its kind (`nt.annot_notes`).
+fn annot_notes(n: u64, s: Place, sp: Span, t: &[u8], rev: Vec<Expr>, k: u64, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.annot_notes (nt.notes_in n) s sp t.now (reverse rev) k }
+{
+    if k == 1 {
+        alone(s, sp, t, &rev, out);
+        return unspec_notes(n, s, t, rev, out);
+    }
+    if k == 2 {
+        if rev.len() == 0 {
+            return;
+        }
+        around(s, sp, t, &rev, &rev[0], out);
+        let mut rest = rev;
+        let x = rest.remove(0);
+        return notes_in(n, s, x, out);
+    }
+    if k == 4 {
+        out.push(note_at(s.own, false, sp, Claim::BoundscheckFlag));
+    }
+}
+
+/// A macro call that isn't a docstring (`nt.call_notes`).
+fn call_notes(n: u64, s: Place, sp: Span, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.call_notes (nt.notes_in n) s sp (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(m) = rest.pop() else { return };
+    let Some(t) = macro_name_of(&m) else { return };
+    if (atomic_kind(&t) != 0) | same(&t, b"@ccall") {
+        return walk(n, s, rest, out);
+    }
+    let k = kind_of(&m, &t, &rest);
+    annot_notes(n, s, sp, &t, rest, k, out)
+}
+
+/// A documented expression, or another macro call (`nt.doc_notes`).
+fn doc_notes(n: u64, s: Place, sp: Span, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.doc_notes (nt.notes_in n) s sp (reverse rev) }
+{
+    if rev.len() != 3 {
+        return call_notes(n, s, sp, rev, out);
+    }
+    if !(doc_macro(&rev[2]) & (doc_only(&rev[0]) | doc_defines(&rev[0]))) {
+        return call_notes(n, s, sp, rev, out);
+    }
+    let only = doc_only(&rev[0]);
+    let mut rest = rev;
+    rest.pop();
+    if let Some(text) = rest.pop() {
+        notes_in(n, s, text, out);
+    }
+    if only {
+        return;
+    }
+    if let Some(x) = rest.pop() {
+        notes_in(n, s, x, out)
+    }
+}
+
+/// A macro call's notes (`nt.macro_notes`).
+fn macro_notes(n: u64, s: Place, sp: Span, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.macro_notes (nt.notes_in n) s sp (reverse rev) }
+{
+    if inert_meta_args(&rev) | latest_args(&rev) {
+        return;
+    }
+    doc_notes(n, s, sp, rev, out)
+}
+
+/// Whether nothing below a head runs as this statement's code (`nt.runs_nowhere`).
+fn runs_nowhere(h: Head) -> bool
+    ensures { result ≡ nt.runs_nowhere h }
+{
+    same_head(h, Head::Token(TokenKind::KwQuote))
+        | (same_head(h, Head::Token(TokenKind::KwModule))
+            | (same_head(h, Head::Token(TokenKind::KwBaremodule)) | same_head(h, Head::Token(TokenKind::KwMacro))))
+}
+
+/// A head's notes over its arguments (`nt.head_notes`).
+fn head_notes(n: u64, s: Place, h: Head, sp: Span, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.head_notes (nt.notes_in n) s h sp (reverse rev) }
+{
+    if runs_nowhere(h) {
+        return;
+    }
+    if same_head(h, Head::Macrocall) {
+        return macro_notes(n, s, sp, rev, out);
+    }
+    if same_head(h, Head::Token(TokenKind::KwFunction)) | same_head(h, Head::Token(TokenKind::Arrow)) {
+        return def_notes(n, s, sp.start, rev, out);
+    }
+    if same_head(h, Head::Token(TokenKind::Eq)) {
+        if defines(&rev) {
+            return def_notes(n, s, sp.start, rev, out);
+        }
+        return walk(n, s, rev, out);
+    }
+    if same_head(h, Head::Token(TokenKind::KwWhere)) {
+        return first_rest(n, s, in_code(s.own), rev, out);
+    }
+    if same_head(h, Head::Token(TokenKind::ColonColon)) {
+        let r = if returns_type(&rev) { in_def(s) } else { in_code(s.own) };
+        return first_rest(n, s, r, rev, out);
+    }
+    walk(n, s, rev, out)
+}
+
+/// An expression's notes at a place, after `out`'s (`nt.notes_in`), with `n` levels of nesting left.
+fn notes_in(n: u64, s: Place, e: Expr, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.notes_in n s e }
+{
+    if n == 0 {
+        return;
+    }
+    let (h, rev) = spine(e);
+    match h {
+        Expr::Head(hd, sp) => head_notes(n - 1, s, hd, sp, rev, out),
+        Expr::Kw => first_rest(n - 1, s, in_def(s), rev, out),
+        _ => walk(n - 1, s, rev, out),
+    }
+}
+
+/// A statement's notes, on its own code and on each definition's in it (`nt.notes_of`), in the source's
+/// order. A module's statements have their own.
+pub fn notes_of(e: &Expr) -> Vec<Note>
+    ensures { result ≡ nt.notes_of e.now }
+{
+    let mut out: Vec<Note> = Vec::new();
+    notes_in(1152921504606846976, in_code(None), copy_expr(e), &mut out);
+    out
+}
+
+/// A statement lowered as `lower_stmt_warns` lowers it, its code and each method body with the notes that
+/// speak of it (`nd.lower_noted`, `nd.noted_bodies`); then its warnings, whether it defines a method, and
+/// Main's naming state after. A run takes the code alone: with the notes dropped, it's the same code.
+pub fn lower_noted(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr)
+    -> (Result<Noted, Error>, Vec<Noted>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
+    ensures { result.0 ≡ nd.lower_noted known.now others.now g.now k e }
+    ensures bodies { result.1 ≡ nd.noted_bodies known.now others.now g.now k e }
+    ensures warns { result.2 ≡ rn.stmt_warns known.now e }
+    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
+    ensures naming { result.4 ≡ rn.stmt_gen known.now others.now g.now e }
+{
+    let ns = notes_of(&e);
+    let (r, bodies, warns, has_def, g1) = lower_stmt_warns(known, others, g, k, e);
+    let code = match r {
+        Ok(ci) => Ok(noted(&ns, ci)),
+        Err(x) => Err(x),
+    };
+    (code, noted_all(&ns, bodies), warns, has_def, g1)
+}
