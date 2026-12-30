@@ -4,15 +4,16 @@
 > and [the second][v2]. Tracking issue: #948.
 
 *Julia means 1.14.0-rc2; the examples give the same on rc1. **Proved**: accepted by AnTT, without holes, about our
-model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of
-definitions. It determines which methods and bindings are visible. An ordinary mutable global's
-value lives in one cell across worlds.*
+model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of definitions. It
+decides which methods, constants and declared globals can be seen. The value of an ordinary global isn't part of it: a
+write is seen in every world. **Binding** means here what it means in Julia, a name's entry in a module, and not the
+host's code that RFCs 01, 02, 10 and 12 call so.*
 
 ## What this decides
 
-In Julia a file runs statement by statement. Each is expanded (its macros run), lowered and run, and expanding and running can
-define things. This RFC says in which world a macro runs, and when a later line sees what an included file defined:
-[seven decisions](#decisions).
+In Julia a file runs statement by statement. Each is expanded (its macros run), lowered and run, and expanding and
+running can define things. This RFC says in which world a macro runs, and when a later line sees what an included file
+defined: [seven decisions](#decisions). To *lower* is to turn a statement into the intermediate code that runs.
 
 How a name is looked up and a file loaded is in [names][names] and [loading][loading].
 [#3087][joined] joined them in the research definition.
@@ -97,33 +98,33 @@ and how `Base` itself starts.
 
 ## What `main` has
 
-- **Modules and imports** follow [modules.md][modules]. [world-age.md][world] describes the step
-  after `include`. Explicit `Core.@latestworld` works at top level (#3711). The implicit step inside
-  a statement is still part of #2355.
-- **The top level is staged.** [`run_one`][runone] handles a marker or lowers and runs a statement in
-  the process left by the earlier ones. General `macro` definitions wait for #1448.
-- **[The loader goes by spelling][here].** With loading enabled, a whole statement `include("path")`
-  outside a `baremodule` asks for the file between statements (#2355). An alias or a call inside
-  a block takes the ordinary call path. A user's method can run there, but the loader doesn't.
-  Even a shadowed name can request a file at the top level (#3029):
+- **Modules and imports** follow [modules.md][modules]. [world-age.md][world] describes the step after `include`.
+  `Core.@latestworld`, the same step written out, works at top level (#3711). The step after an `include` inside a
+  statement is still part of #2355.
+- **The top level is staged.** [`run_one`][runone] takes one statement, or the start or end of a module, and runs it
+  in the process that the earlier ones left. A program's own `macro` definitions wait for #1448.
+- **[The loader goes by spelling][here].** A statement that is just `include("path")`, outside a `baremodule`, makes
+  the binary read the file (#2355). An alias, or a call inside a block, is an ordinary call: a user's method can run
+  there, but no file is read. And at top level the file is read even if the program gave the name another meaning
+  (#3029):
 
   ```julia
   const include = path -> println("mine: ", path)
   include("v2.jl")      # Julia prints  mine: v2.jl
   ```
 
-  Verne read the file on a build of 27 December. [The fix][fix] is built off `main` and waits for #3379.
+  Verne read the file on a build of 27 December. [The fix][fix] is built on a branch and waits for #3379, the rework
+  of the evaluator.
 - **Annotation macros go by their spelling as well** (#3030), and a macro that fails in a method that nobody calls goes
   unnoticed (#3064).
-- **A fresh global** moves the frame to the newest world [at the store][store]. An unvalued global
-  can now be represented (#3732) and a store to one typed `Any` leaves it assigned (#3733).
-  [#3538, layer 3][layers] declares the global and advances the frame before the whole right side.
-  [Layer 4][place] puts those steps where rc2 does. In `x = (g(); f())` they come after `g()`
-  and before `f()`. Both layers precede the close of #3379. The [renaming rule][rename] (#3540)
-  preserves where worlds advance and their order. The sizes of the jumps can differ. Rename raw
-  world answers with them. [Today the evaluator][raw] returns its own version as a `UInt64` for
-  `Base.get_world_counter()`. A comparison of worlds preserves order under renaming. A difference
-  of two such integers can change. The proof is open.
+- **A new global** moves the running code to the newest world. On `main` that happens [when the value is
+  stored][store]. rc2 does it earlier: in `x = (g(); f())`, after `g()` and before `f()`. #3538 brings `main` there in
+  two steps, both before #3379 closes: [first][layers] before the whole right side, [then][place] where rc2 has it. A
+  global that is declared but has no value yet is already on `main` (#3732, #3733).
+- **The numbers of worlds** needn't be Julia's. Two runs count as the same if their worlds come in the same order and
+  move on at the same places ([the rule][rename], #3540; its proof is open). A program can read the number:
+  `Base.get_world_counter()` gives [Verne's own][raw]. Comparing two of them is safe, but the difference between them
+  isn't Julia's.
 
 ## Decisions
 
@@ -138,17 +139,17 @@ and how `Base` itself starts.
 4. **What is read belongs to the value that is called.** The shortcut for `include("path")` is right only while the
    module's `include` is still the one that it was made with. Otherwise the statement runs as an ordinary call, or is
    refused before a file is read. The same goes for a macro's name (#3030).
-5. **Expansion is one more step of `run_one`,** before lowering, because a macro can print, define and throw. It spends
-   fuel from the host, and keeps the exchanges already made if it fails. A failing macro stops
-   the program at the definition that contains it. `lower` stays pure and total, over expanded code.
+5. **Expansion is one more step of `run_one`,** before lowering, because a macro can print, define and throw. It
+   spends the statement's fuel. If it fails, what it has printed and defined stays. A failing macro stops the program
+   at the definition that contains it. `lower` stays pure and total, over expanded code.
 6. **Names get their scope layers with macros (#1448), not before.** A layer is an identity, new for each expansion,
    since two expansions of one macro have separate locals. We withdraw the `Name` abbreviation: by our count of 23
    December, layers touch few proofs.
 7. **`@generated` with an `else` branch takes that branch,** as Julia's interpreter does. A function that is only
    generated stays refused until something that we load needs it.
 
-A top-level [`catch`][catch] restores the world of its `try` (#970). That doesn't undo writes to a
-mutable global. Where the old bindings aren't available the evaluator can refuse (R1565, #2877).
+A top-level [`catch`][catch] goes back to the world of its `try` (#970). That doesn't undo what was written to a
+global. Where Verne no longer has a name's old entry, it can refuse (code R1565, #2877).
 
 ## The way there
 
