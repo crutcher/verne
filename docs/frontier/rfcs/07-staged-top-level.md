@@ -1,19 +1,23 @@
 # RFC 07: Which definitions each step of a file sees
 
-> **Adopted by the maintainer on 2026-12-27.** Third version, against `main` at `b08fa24ea`. It replaces [the first][v1]
-> and [the second][v2]. Tracking issue: #948.
+> **Adopted by the maintainer on 2026-12-27.** Third version, against `main` at `e287c9f27`; what it says
+> of new globals and world numbers is as of `4d69d33fc`. It replaces [the first][v1] and [the second][v2]. Tracking
+> issue: #948.
 
 *Julia means 1.14.0-rc2; the examples give the same on rc1. **Proved**: accepted by AnTT, without holes, about our
-model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of definitions: code
-that runs in a world sees what was defined up to then.*
+model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of definitions. It
+decides which methods, constants and declared globals can be seen. The value of an ordinary global isn't part of it: a
+write is seen in every world. **Binding** means here what it means in Julia, a name's entry in a module, and not the
+host's code that RFCs 01, 02, 10 and 12 call so.*
 
 ## What this decides
 
-A file runs statement by statement. Each is expanded (its macros run), lowered and run, and expanding and running can
-define things. This RFC says in which world a macro runs, and when a later line sees what an included file defined:
-[seven decisions](#decisions).
+In Julia a file runs statement by statement. Each is expanded (its macros run), lowered and run, and expanding and
+running can define things. This RFC says in which world a macro runs, and when a later line sees what an included file
+defined: [seven decisions](#decisions). To *lower* is to turn a statement into the intermediate code that runs.
 
-How a name is looked up and a file loaded is in [names][names] and [loading][loading], and #3087 joins the two.
+How a name is looked up and a file loaded is in [names][names] and [loading][loading].
+[#3087][joined] joined them in the research definition.
 Loading left its rules 1 and 8 without a verdict; decisions 1 and 3 give it.
 
 ## In which world a macro runs
@@ -44,7 +48,8 @@ So a unit, a block and a file differ:
 
 - **A unit of work,** once handed back, ends the saved world. The next starts in the newest.
 - **A block** is one unit. All its macros run before its first line does, so even a macro at its end acts before the
-  first `println`.
+  first `println`. The exception is a `toplevel` that one of them returns: its parts are expanded one by one, when the
+  block reaches them.
 - **A file** is parsed whole, and then each of its top-level expressions is an evaluation of its own.
 
 The code that comes out runs in the newest world. That is why the second number is always `2`.
@@ -81,66 +86,77 @@ predicts the output alone (proved), so a loader needs both.
 - **The model** follows where a macro comes from, and one constant, through nested top levels, blocks, macros with
   effects, and includes by name, by alias and through a user's method.
 - **300 of 300 traces match 1.14.0-rc2.** The programs were drawn by a generator, and all predictions were saved before
-  the first run. We repeated the check for this text. Five programs written by hand, without the generator, match too:
+  the first run. Five programs written by hand, without the generator, match too:
   both spellings, the module and the file, a user's `include`, and a macro late in a block.
 - **The corrected rule** (decision 1) changes 246 of the 300 traces, which were drawn to hit such cases. If every macro
   also runs in the newest world, the model gives the trace of rc2's older lowerer for all 152 programs without a macro
   that acts inside a block. So between statements the corrected rule is the old one.
 
-**What it isn't.** The laws are about the model, not about Julia. The model is *told* where each name leads, so general
-lookup and dispatch stay open; the joined definition of names comes in #3087. One author wrote the model and the
-generator. Not covered: callbacks (`include(f, path)`), computed macro names, hygiene, the text of errors, `@generated`,
+**What it isn't.** The laws are about the model. The model is *told* where each name leads.
+The [joined lookup][joined] is separate. One author wrote the model and the generator.
+Not covered: callbacks (`include(f, path)`), computed macro names, hygiene, the text of errors, `@generated`,
 and how `Base` itself starts.
 
 ## What `main` has
 
-- **Modules and imports** are built in the layers of [modules.md][modules], and worlds for global names in #2868.
-  Nothing here changes that plan. [world-age.md][world] already lists the step after `include`.
-- **The top level is staged.** [`run_one`][runone] lowers and runs one statement in the process that the earlier ones
-  left. `macro` definitions come with #1448.
-- **`include("path")` is served between statements** (#2355). Through an alias or inside a block it is refused.
-- **But [the spelling decides what is read][here].** #3029 has this for a `baremodule`. It happens in an ordinary module
-  too:
+- **Modules and imports** follow [modules.md][modules]. [world-age.md][world] describes the step after `include`.
+  `Core.@latestworld`, the same step written out, works at top level (#3711). The step after an `include` inside a
+  statement is still part of #2355.
+- **The top level is staged.** [`run_one`][runone] takes one statement, or the start or end of a module, and runs it
+  in the process that the earlier ones left. A program's own `macro` definitions wait for #1448.
+- **[The loader goes by spelling][here].** A statement that is just `include("path")`, outside a `baremodule`, makes
+  the binary read the file (#2355). An alias, or a call inside a block, is an ordinary call: a user's method can run
+  there, but no file is read. And at top level the file is read even if the program gave the name another meaning
+  (#3029):
 
   ```julia
   const include = path -> println("mine: ", path)
   include("v2.jl")      # Julia prints  mine: v2.jl
   ```
 
-  Verne reads the file (ran, on a build of 27 December).
+  Verne read the file on a build of 27 December. [The fix][fix] is built on a branch, and isn't on `main` yet.
 - **Annotation macros go by their spelling as well** (#3030), and a macro that fails in a method that nobody calls goes
   unnoticed (#3064).
+- **A new global** moves the running code to the newest world. In `x = (g(); f())` that happens after
+  `g()` and before `f()`, in rc2 and [on `main`][place] (#3538). `main` also has the global that is declared but has no
+  value yet (#3732, #3733).
+- **The numbers of worlds** needn't be Julia's. Two runs count as the same if their worlds come in the same order and
+  move on at the same places ([the rule][rename], proved in #3540 for the machine and both tree evaluators, under a
+  binding that sees only the order). A program can read the number: `Base.get_world_counter()` gives [what the binding
+  answers][raw], and for the `verne` binary that is Verne's own count. Comparing two of them is safe, but the
+  difference between them isn't Julia's.
 
 ## Decisions
 
 1. **Every top-level statement is expanded in the newest world,** wherever it stands, also as a part of a returned
    `toplevel`. This departs from 1.14 under ADR 0001: the bug is shown and recorded, and the repair is what the manual
-   says. It is simpler too. The case goes into `variants/` with #1448. If Julia declares its behaviour intended, we
-   follow it.
+   says. It is simpler too. The case goes into `variants/` with #1448.
 2. **Within one statement all macros share one world,** as in 1.14, also those in the code that a macro returns, because
-   the lowerer is written so and nothing speaks against it. We'd change it if Julia went back to the rule of 1.13.
+   the lowerer is written so and nothing speaks against it. Only the parts of a returned `toplevel` are statements of
+   their own, by decision 1.
 3. **The step after `include` belongs to the spelling,** as in Julia. Three releases and both lowerers do it, and the
-   source calls it a special case, so it isn't a proven bug. If Julia changes it, so do we.
+   source calls it a special case, so it isn't a proven bug.
 4. **What is read belongs to the value that is called.** The shortcut for `include("path")` is right only while the
    module's `include` is still the one that it was made with. Otherwise the statement runs as an ordinary call, or is
    refused before a file is read. The same goes for a macro's name (#3030).
-5. **Expansion is one more step of `run_one`,** before lowering, because a macro can print, define and throw. It spends
-   fuel, and it keeps its effects if it fails. A failing macro stops the program at the definition that contains it.
-   `lower` stays pure and total, over expanded code. We'd reconsider if its proofs turned out to need macros.
+5. **Expansion is one more step of `run_one`,** before lowering, because a macro can print, define and throw. It
+   spends the statement's fuel. If it fails, what it has printed and defined stays. A failing macro stops the program
+   at the definition that contains it. `lower` stays pure and total, over expanded code.
 6. **Names get their scope layers with macros (#1448), not before.** A layer is an identity, new for each expansion,
    since two expansions of one macro have separate locals. We withdraw the `Name` abbreviation: by our count of 23
    December, layers touch few proofs.
 7. **`@generated` with an `else` branch takes that branch,** as Julia's interpreter does. A function that is only
    generated stays refused until something that we load needs it.
 
-A top-level `catch` that doesn't see what its `try` defined (#970) follows Julia, as world-age.md has it.
+A top-level [`catch`][catch] goes back to the world of its `try` (#970). That doesn't undo what was written to a
+global. Where Verne no longer has a name's old entry, it can refuse (code R1565, #2877).
 
 ## The way there
 
 | Step | Done when |
 |---|---|
-| **1. `include` asks its binding,** #3029, in `lower/src/run.rt`, after #3379 | the example above prints `mine: v2.jl`, or is refused |
-| **2. `include` inside a statement,** #2355, after #2877 | both spellings give their own answer in the block |
+| **1. Check the value of `include`**, #3029, in `lower/src/run.rt` | the example above prints `mine: v2.jl`, or is refused before any read |
+| **2. `include` inside a statement,** #2355 | both spellings give their own answer in the block |
 | **3. `eval` of an `Expr`,** #2581 | a nested `eval` starts in the newest world, and the caller's world comes back |
 | **4. Macros,** #1448 | the first example prints `2 2` in the module and in the file, and `1 2` in the block |
 
@@ -159,7 +175,13 @@ Two of the ten hold rc2's answer to that row, and become the case in `variants/`
 [eval]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/JuliaLowering/src/eval.jl#L847-L881
 [manual]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/doc/src/manual/worldage.md
 [lower]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/JuliaLowering/src/desugaring.jl#L2019-L2028
-[modules]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/design/modules.md#the-layers
-[world]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/design/world-age.md?plain=1#L163
-[runone]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/lower/specs/Run.antt#L374
-[here]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/lower/specs/Run.antt#L622-L633
+[modules]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/modules.md#the-layers
+[world]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/world-age.md?plain=1#L163
+[runone]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Run.antt#L375-L386
+[here]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Run.antt#L622-L646
+[joined]: https://github.com/crutcher/verne/issues/3087#issuecomment-8132833020
+[fix]: https://github.com/crutcher/verne/issues/3029#issuecomment-8171587802
+[place]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Lower.antt#L1279-L1291
+[rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md
+[catch]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L203-L224
+[raw]: https://github.com/crutcher/verne/blob/4d69d33fc/docs/design/world-age.md?plain=1#L249-L254

@@ -19,7 +19,8 @@ set -euo pipefail
 # checkout, which may change branch while a run goes on (spill 054: a run read a later version of the
 # file at an old offset, and failed after its presubmit had passed).
 main() {
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/presubmit_snapshot.sh)
 rev=HEAD
 if [ $# -gt 0 ] && [ "$1" != "--" ]; then
   rev=$1

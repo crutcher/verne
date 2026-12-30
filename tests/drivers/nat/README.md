@@ -56,8 +56,8 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
     missing. The lines and words are `testfiles`' `line_spans` and `word_spans`, so this says which line
     each answer is for. `Respond` is [`driver`](../../driver)'s, given nat's reply; the proofs, in
     `proofs/Respond.antt`, match each loop's facts to driver's lemmas, as bigint's do.
-- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
-  crates under `crates/` today. #1096 brings `tests/` crates in.
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format; `tools/typescript/src/proof_ledger.ts` reads it as
+  `nat_driver`'s (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
   against what the driver wrote for them when the difftest agreed with Julia. They also check the edges
   the proof made total: blank lines, a malformed operand, missing operands and each guarded `requires`,

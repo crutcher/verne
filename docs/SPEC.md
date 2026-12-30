@@ -108,30 +108,21 @@ Expr (AST)
    │  lower          crates/verne/lower
    ▼
 IR (per method: slots, statements, jumps)    crates/verne/ir
-   │  evaluate       crates/verne/eval ── types (crates/verne/types) ── heap (crates/heap)
+   │  evaluate       crates/verne/eval ── dispatch, types, base, semantics, platform
    ▼
 values, output, errors
 ```
 
-| Crate | Contents |
-|---|---|
-| `crates/verne/lexer` | Bytes, UTF-8 and Unicode classes, tokens and the lexer |
-| `crates/verne/syntax` | The syntax tree and the parser, over `crates/verne/lexer`'s tokens |
-| `crates/verne/ast` | Julia's `Expr` from the syntax tree, as JuliaSyntax builds it |
-| `crates/math/nat`, `crates/math/bigint`, `crates/math/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
-| `crates/verne/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
-| `crates/heap` | The object store, value layout and the garbage collector |
-| `crates/verne/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
-| `crates/verne/lower` | Scope resolution and lowering from the AST to IR |
-| `crates/verne/dispatch` | Method tables, and the entry a call runs (#640) |
-| `crates/verne/eval` | The interpreter; calls through `dispatch` (#641) |
-| `crates/verne/base` | Builtin functions, and the prelude written in Julia |
-| `crates/verne/cli` | The `verne` executable: run a file, or a REPL |
-| `tests/conformance` | Julia programs with the output that reference Julia gives |
+The diagram is the pipeline across crates; it is all this page says about them. What each crate
+offers, its modules and how it is checked are in the crate index, [crates/README.md](../crates/README.md),
+which drills down through each group's README (the pipeline's crates are in
+[crates/verne/README.md](../crates/verne/README.md)) to each crate's own. The heap has no crate: it
+is part of eval's store, and value layout is `types`'. Julia programs with the output that reference
+Julia gives are in [tests/conformance](../tests/conformance/README.md).
 
 A crate keeps code in `src/`, specifications in `specs/`, proofs in `proofs/`, and lemmas for other
-crates in `lemmas/`. Crates stay near a thousand lines, since a build reproves the whole of an
-edited crate.
+crates in `lemmas/`. A build reproves the whole of an edited crate, so a crate is split when an
+edit's reproof passes about 30 seconds; presubmit warns past 10,000 lines (AGENTS.md, #143).
 
 ## Claims, by part
 
@@ -239,6 +230,19 @@ Subtyping of Existential Types for Julia* (PLDI 2024).
 
 [`design/world-age.md`](design/world-age.md) records how Julia 1.14 decides which methods and bindings a
 call can see (world age), and M7's model of it (#351).
+
+World age is the binding store's version (ADR 0010 case 0001), and its laws are laws of the store,
+each a proved lemma in eval's `lemmas/WorldAge.antt` (#2880; ledger rows `eval.world-age-laws`,
+`eval.world-age-run`):
+
+- Versions only grow: a definition's `append` moves the version one on, and the store's other writers
+  keep it.
+- The past is fixed: after a definition, no dispatch and no binding read at a version at or below the
+  old newest changes.
+- Dispatch at a version depends only on the entries whose range covers it.
+- At the end of every run, no range's first version is after the store's version, a frame's version
+  handle is at most the store's, and the later of two type-equal signatures wins.
+- A plain global's value has no version: a read gives the one cell at every version.
 
 [`design/dispatch.md`](design/dispatch.md) records how it orders methods by specificity and picks
 one, and M7's model of it (#637).

@@ -1,0 +1,188 @@
+//! The listed binding (#3844; `specs/Listed.antt`): `Listed`, an environment whose replies are given
+//! beforehand, one list for the writes and one for the asks. The tree evaluators (`eval`, lowering's `reval`)
+//! hold one and make each exchange by the traits' methods: a write by `Binding::tell`, `Base.get_world_counter()`
+//! by `Foreign::world`. With no replies it writes everything and answers as `Refusing`.
+
+use crate::binding::{Binding, Wrote};
+use crate::eval_ir::write_failed;
+use crate::foreign::{count, digits, refusal, resolve_by, Alloc, Foreign, Refusal, Reply, Request};
+use crate::process::Event;
+use base::values::{Exception, Outcome};
+use core::marker::Model;
+
+ghost { from native.List use get_or };
+ghost { use Rattle.eval.specs.Binding as bd };
+ghost { use Rattle.eval.specs.Foreign as fx };
+ghost { use Rattle.eval.specs.Listed as ls };
+ghost { use Rattle.eval.specs.Reflect as rf };
+
+/// A binding whose replies are given beforehand (`ls.Listed`). Event `k` gets reply `k` of `replies`, and past
+/// their end is written; an ask takes the first of `asks`, and past their end the refusing binding's answer.
+#[derive(Drop)]
+pub struct Listed {
+    pub events: Vec<Event>,
+    pub replies: Vec<Wrote>,
+    pub asks: Vec<Reply>,
+    pub next: usize,
+}
+
+impl Model for Listed {
+    ghost Value = { ls.Listed };
+    ghost Listed = { λ events replies asks next. record { events = events; replies = replies; asks = asks; next = next } };
+}
+
+impl Listed {
+    /// The binding that gives `replies` to its events and `asks` to its asks, having heard nothing.
+    pub fn new(replies: Vec<Wrote>, asks: Vec<Reply>) -> Listed
+        ensures { result ≡ record { events = []; replies = replies; asks = asks; next = 0 } }
+    {
+        Listed { events: Vec::new(), replies, asks, next: 0 }
+    }
+}
+
+/// The bytes of a write that got out, as many as `acc` holds and never more than the write's own (`bd.fit`).
+fn fit(acc: &[u8], bs: &[u8]) -> Vec<u8>
+    ensures { result ≡ bd.fit acc.now bs.now }
+{
+    let n = if acc.len() < bs.len() { acc.len() } else { bs.len() };
+    bs[..n].to_vec()
+}
+
+/// Reply `k` of `ws`, made lawful for event `e` (`bd.lawful`): only a write fails.
+fn reply_to(ws: &[Wrote], k: usize, e: &Event) -> Wrote
+    ensures { result ≡ bd.lawful e.now (get_or ws.now k bd.wrote) }
+{
+    if k < ws.len() {
+        match (&ws[k], e) {
+            (Wrote::Failed(acc, c), Event::Write(_, bs)) => Wrote::Failed(fit(acc, bs), *c),
+            _ => Wrote::Wrote,
+        }
+    } else {
+        Wrote::Wrote
+    }
+}
+
+impl Binding for Listed {
+    ghost S = { ls.Listed };
+
+    ghost state = { λ it. it };
+
+    ghost keep = { ls.keep };
+
+    fn hear(&mut self, events: Vec<Event>) {
+        let mut events = events;
+        self.events.append(&mut events);
+    }
+
+    fn tell(&mut self, e: Event) -> Wrote {
+        let w = reply_to(&self.replies, self.events.len(), &e);
+        self.events.push(e);
+        w
+    }
+}
+
+impl Foreign for Listed {
+    ghost S = { ls.Listed };
+
+    ghost state = { λ it. it };
+
+    ghost answer = { ls.answered };
+
+    ghost binds = { fx.binds_all };
+
+    ghost regime = { fx.lawful_regime };
+
+    fn call(&mut self, req: Request) -> Reply {
+        if self.asks.len() == 0 {
+            return Reply::Refused(refusal(&req));
+        }
+        if req.entry.is_none() {
+            return Reply::Refused(Refusal::Pointer);
+        }
+        if let Reply::Refused(u) = &self.asks[0] {
+            return Reply::Refused(*u);
+        }
+        self.asks.remove(0)
+    }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        if self.asks.len() == 0 {
+            return count(&mut self.next);
+        }
+        match self.asks.remove(0) {
+            Reply::Granted(h) => {
+                if (h == self.next) & (h < usize::MAX) {
+                    self.next = h + 1;
+                }
+                Reply::Granted(h)
+            }
+            _ => Reply::OutOfMemory,
+        }
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        if self.asks.len() == 0 {
+            return Reply::Number(v);
+        }
+        match self.asks.remove(0) {
+            Reply::Number(n) => Reply::Number(n),
+            _ => Reply::Number(0),
+        }
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        if self.asks.len() == 0 {
+            return resolve_by(self.next, k);
+        }
+        match self.asks.remove(0) {
+            Reply::Pointed(h, o) => Reply::Pointed(h, o),
+            _ => Reply::Unmapped,
+        }
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        if self.asks.len() == 0 {
+            return Reply::Number(digits(h));
+        }
+        match self.asks.remove(0) {
+            Reply::Number(n) => Reply::Number(n),
+            _ => Reply::Number(0),
+        }
+    }
+}
+
+/// What a reply to a write throws (`bd.throws`): nothing, or a failed write's `IOError`.
+pub fn throws(w: Wrote) -> Option<Exception>
+    ensures { result ≡ bd.throws w }
+{
+    match w {
+        Wrote::Wrote => None,
+        Wrote::Failed(_, c) => Some(write_failed(c)),
+    }
+}
+
+/// A builtin's answer, or the exception of the write of its own that failed (`rf.thrown_or`).
+pub fn thrown_or(y: Option<Exception>, r: Outcome) -> Outcome
+    ensures { result ≡ rf.thrown_or y r }
+{
+    match y {
+        Some(e) => Outcome::Thrown(e),
+        None => r,
+    }
+}
+
+/// Events `es` told to `b`, in order, every one, and what the first failed write throws (`bd.fails`), as the
+/// machine's driver tells a step's.
+pub fn tell_each(b: &mut Listed, es: Vec<Event>) -> Option<Exception>
+    ensures { result ≡ bd.fails (ls.Listed.replies b.old) (length (ls.Listed.events b.old)) es }
+    ensures told { b.new ≡ ls.noted b.old es }
+{
+    let mut failed: Option<Exception> = None;
+    for e in es {
+        let y = throws(b.tell(e));
+        if failed.is_none() {
+            failed = y;
+        }
+    }
+    failed
+}

@@ -12,9 +12,15 @@
  *
  * The steps, by name (for `--skip` and `--only`):
  * - `bazel`: one `bazel test` (bazelisk, which runs `tools/bazel`, the gate) of each crate's `//DIR/...`, `//tests/conformance/...`,
- *   `//tests/drivers/...` and `//crates/verne/cli` (a test builds every target named, so the drivers and
- *   the binary are built by the same call). One call holds one of the Bazel gate's slots (`tools/bazel`,
- *   at most two builds on the machine), never two.
+ *   `//tests/drivers/...` and `//crates/verne/cli` (a test builds every target named, so the drivers are
+ *   built by the same call). When `binary_check` or `julia_tests` is chosen, the binary they run,
+ *   `//crates/verne/cli/verne` (not inside `//crates/verne/cli`, the library), is named too, with
+ *   `--keep_going`: before, they ran whatever binary was last built (stale R2500 failures, 2026-12-29).
+ *   With `--only` leaving `bazel` out, a `bazel build --keep_going` of the binary alone stands in for it;
+ *   `--skip bazel` builds nothing. The call names tests in place of libraries, since building a library
+ *   proves its tests a second time, and loses no proof by it (#3266, `lib/proved_once.ts`; `--plan` shows
+ *   it). One call holds one of the Bazel gate's slots (`tools/bazel`, at most two builds on the machine),
+ *   never two.
  * - `static`: `presubmit.sh --static`, which also runs `refusals.ts --check`, `builtins_audit.ts --check`
  *   and the proof ledgers, with `proof_ledger.ts --missing --since origin/main`'s warnings counted here.
  *   It runs beside `bazel`: it takes no Bazel slot.
@@ -24,7 +30,8 @@
  * - `binary_check`: `binary_check.ts`, the built `verne` on the conformance programs.
  * - `julia_tests`: `julia_tests.ts check`, the expected-pass set of Julia's own tests.
  * The steps after `bazel` need its build, so they wait for it, and are skipped (`skip`, with the
- * reason) when it fails.
+ * reason) when it fails. Once it has passed they run at the same time (#3565): the difftests two at a
+ * time, beside `binary_check` and `julia_tests`, none of which builds or writes what another reads.
  *
  * The output (the quiet mode, lever 2): a line per step with its status, time and key counts (bazel's
  * tests, difftest's agree and differ, the binary's runs, the ledger's warnings), then, for each step that
@@ -35,10 +42,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { hasTest, proveOnce } from "../lib/proved_once.ts";
 import { ROOT } from "../lib/toolkit.ts";
 import { filter, strip } from "./quiet.ts";
 
-export type Step = { name: string; argv: string[]; after: "bazel" | null; group: "bazel" | "static" | "difftest" | "serial" };
+export type Step = { name: string; argv: string[]; after: "bazel" | null; group: "bazel" | "static" | "difftest" | "beside" };
 export type Result = { step: Step; status: "pass" | "fail" | "skip" | "warn"; seconds: number; counts: string; first: string[]; log: string };
 
 const USAGE = "usage: tools/shell/layer_check.sh --crates A,B [--skip S,...] [--only S,...] [--fuzz N] [--keep N] [--plan]";
@@ -53,9 +61,23 @@ export function steps(crates: string[], dirs: Map<string, string>, diffable: str
     ...crates.filter((c) => diffable.includes(c)).map((c): Step => ({
       name: `difftest:${c}`, argv: [...cap, "bun", "tools/typescript/src/difftest.ts", c, "--no-build", "--reuse", "--fuzz", String(fuzz), "--seed", "1"],
       after: "bazel", group: "difftest" })),
-    { name: "binary_check", argv: ["bun", "tools/typescript/src/binary_check.ts"], after: "bazel", group: "serial" },
-    { name: "julia_tests", argv: ["bun", "tools/typescript/src/julia_tests.ts", "check"], after: "bazel", group: "serial" },
+    { name: "binary_check", argv: ["bun", "tools/typescript/src/binary_check.ts"], after: "bazel", group: "beside" },
+    { name: "julia_tests", argv: ["bun", "tools/typescript/src/julia_tests.ts", "check"], after: "bazel", group: "beside" },
   ];
+}
+
+/** The binary that `binary_check` and `julia_tests` run. */
+export const BINARY = "//crates/verne/cli/verne";
+
+/** `picked` with the binary built when a step runs it: named in the `bazel` step, or, when `--only` left
+ * that out (and `--skip bazel` didn't), built by a `bazel` step of its own. */
+export function withBinary(picked: Step[], skip: string[]): Step[] {
+  if (!picked.some((s) => s.name === "binary_check" || s.name === "julia_tests")) return picked;
+  if (picked.some((s) => s.name === "bazel")) {
+    return picked.map((s) => s.name === "bazel" ? { ...s, argv: [...s.argv.slice(0, 2), "--keep_going", ...s.argv.slice(2), BINARY] } : s);
+  }
+  if (skip.includes("bazel")) return picked;
+  return [{ name: "bazel", argv: ["bazel", "build", "--keep_going", BINARY], after: null, group: "bazel" }, ...picked];
 }
 
 /** Whether a step is chosen by `--only` and `--skip` (a name, or a prefix ending `:` or the bare
@@ -144,7 +166,8 @@ function run(step: Step, log: string, keep: number): Promise<Result> {
 
 const skipped = (step: Step, why: string): Result => ({ step, status: "skip", seconds: 0, counts: why, first: [], log: "" });
 
-/** Runs `chosen` steps: bazel beside static, then the difftests two at a time, then the rest in order. */
+/** Runs `chosen` steps: bazel beside static, then, at the same time, the difftests two at a time and
+ * each other step (#3565). */
 export async function runAll(chosenSteps: Step[], dir: string, keep: number, runner = run): Promise<Result[]> {
   const logOf = (s: Step) => join(dir, `${s.name.replace(/[^\w.-]+/g, "_")}.log`);
   const by = new Map<string, Result>();
@@ -158,14 +181,26 @@ export async function runAll(chosenSteps: Step[], dir: string, keep: number, run
   const lane = async () => {
     for (let s = queue.shift(); s; s = queue.shift()) by.set(s.name, blocked ? skipped(s, "bazel failed") : await runner(s, logOf(s), keep));
   };
-  await Promise.all([lane(), lane()]);
-  for (const s of later.filter((x) => x.group !== "difftest")) by.set(s.name, blocked ? skipped(s, "bazel failed") : await runner(s, logOf(s), keep));
+  const lanes = [lane(), lane()];
+  const beside = later.filter((x) => x.group !== "difftest").map(async (s) => by.set(s.name, blocked ? skipped(s, "bazel failed") : await runner(s, logOf(s), keep)));
+  await Promise.all([...lanes, ...beside]);
   return chosenSteps.map((s) => by.get(s.name)!);
 }
 
 const lines = (argv: string[]) => (spawnSync(argv[0]!, argv.slice(1), { cwd: ROOT, encoding: "utf8" }).stdout ?? "").split("\n").filter(Boolean);
 
-export async function main(argv: string[], out: (s: string) => void = (s) => process.stdout.write(s)): Promise<number> {
+/** Bazel's answer to a query, which takes no slot; null if it fails. */
+function query(expression: string, output: string): string | null {
+  const r = spawnSync("bazel", ["query", expression, `--output=${output}`], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
+  return r.status === 0 ? r.stdout : null;
+}
+
+/** Whether one of a crate's sources, by label, has a test. */
+const hasTests = (srcs: string[]) => srcs.some((l) => {
+  try { return hasTest(readFileSync(join(ROOT, l.replace(/^\/\//, "").replace(":", "/")), "utf8")); } catch { return hasTest(null); }
+});
+
+export async function main(argv: string[], out: (s: string) => void = (s) => process.stdout.write(s), ask = query): Promise<number> {
   let crates: string[] = [], only: string[] = [], skip: string[] = [], fuzz = 500, keep = 8, plan = false;
   const list = (s: string | undefined) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
   for (let i = 0; i < argv.length; i++) {
@@ -184,7 +219,8 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
   if (unknown.length) { process.stderr.write(`layer_check: no crate ${unknown.join(", ")} (crate_dirs.ts --all lists them)\n`); return 2; }
   const memoryCap = spawnSync("sh", ["-c", "command -v systemd-run"]).status === 0;
   const all = steps(crates, dirs, lines(["bun", "tools/typescript/src/difftest.ts", "--crates"]), fuzz, memoryCap);
-  const picked = all.filter((s) => chosen(s, only, skip));
+  const picked = withBinary(all.filter((s) => chosen(s, only, skip)), skip)
+    .map((s) => s.group === "bazel" ? { ...s, argv: proveOnce(s.argv, ask, hasTests) } : s);
   if (plan) {
     out(`${picked.map((s) => `${s.name}${s.after ? ` (after ${s.after})` : ""}: ${s.argv.join(" ")}`).join("\n")}\n`);
     return 0;
