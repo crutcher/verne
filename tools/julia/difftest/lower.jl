@@ -251,6 +251,8 @@ end
 const OPS = Dict(
     "scopes" => scopes,
     "run" => run,
+    # Under a broken pipe (#3844).
+    "piped" => piped,
     # Programs that ask about types (#740): run as any program.
     "types" => run,
     # The machine's run (#921): Verne runs it by its other evaluator; Julia, as any program.

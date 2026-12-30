@@ -1,23 +1,30 @@
 //! `reval` (#336, #434): resolved code run as a tree, in code, proved equal to `specs/Reval.antt`. It
 //! is the spec's executable twin: lower's tests check that it agrees with `eval_ir` of the lowered code
 //! on generated programs, before the refinement proofs rely on the spec.
+//! It runs under a binding of its own (`Listed`, #3844), which its state holds: a builtin's prints are told to it
+//! as the builtin ends, a failed write throwing its `IOError` there (#3710), and `Base.get_world_counter()` asks it.
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use crate::{copy_ptype, PType};
 use core::marker::Model;
-use eval::process::{self, BindingKind, Process};
+use eval::binding::Binding;
+use eval::foreign::Foreign;
+use eval::listed::{tell_each, thrown_or, Listed};
+use eval::process::{self, BindingKind, Event, Process};
 use eval::store::{defs_of, globals_of};
 use eval::store;
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::linearize::{any_kw, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
+use crate::linearize::{any_kw, block_app_l, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
 use ir::linear::LTarget;
 use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Reval as rv };
+ghost { use Rattle.eval.specs.Listed as ls };
+ghost { use Rattle.eval.specs.EvalIr as ei };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
 ghost { from Rattle.base.specs use int, unsupported };
 ghost { from text.TextBytes use bytes };
@@ -56,18 +63,21 @@ impl Model for Stop {
     ghost Starved = { rv.s_starved };
 }
 
-/// The locals, the process, and the store's version it runs at (`rv.RState`).
+/// The locals, the process, the store's version it runs at, and the binding it runs under (`rv.RState`). As in a
+/// run of the machine through its host's binding, the events told are the binding's, and the process's own trace
+/// holds those since: the spec's process has both, in order.
 #[derive(Drop)]
 pub struct RState {
     pub locals: Vec<Option<Value>>,
     pub process: Process,
     /// The version handle (#2878): what a call reads, as the machine's frame's `at`.
     pub at: u64,
+    pub binding: Listed,
 }
 
 impl Model for RState {
     ghost Value = { rv.RState };
-    ghost RState = { λ locals process at. record { locals = locals; process = process; at = at } };
+    ghost RState = { λ locals process at binding. record { locals = locals; process = ei.after (ls.Listed.events binding) process; at = at; replies = ls.Listed.replies binding; asks = ls.Listed.asks binding } };
 }
 
 /// The bindings' names, whether a loop encloses, and the index's target (`rv.RCtx`).
@@ -180,6 +190,7 @@ pub fn dup_res(r: &Res) -> Res
         Res::Const(x) => Res::Const(copy(x)),
         Res::Top(x) => Res::Top(copy(x)),
         Res::Gtype(x) => Res::Gtype(copy(x)),
+        Res::Latest => Res::Latest,
         Res::Foreign(f) => Res::Foreign(crate::copy_callee(f)),
         Res::Bad => Res::Bad,
     }
@@ -217,12 +228,52 @@ fn flow_of(o: Outcome) -> Flow<Value>
     }
 }
 
+/// A pointer cast (`rv.cast_r`, #3380 K2): its value, or the binding asked at the heap's end, its reply delivered
+/// as the machine's `answered` delivers it (`foreign::resolved`, `foreign::addressed`).
+fn cast_r(a: eval::pointers::Cast, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.cast_r a s.old).0 }
+    ensures state { s.new ≡ (rv.cast_r a s.old).1 }
+{
+    let e = eval::store::heap_of(&s.process).len();
+    match a {
+        eval::pointers::Cast::Ready(v) => Flow::Val(v),
+        eval::pointers::Cast::Resolve(k, (d, n)) => {
+            // The counting binding counts to the heap's end, as the machine's (`heap_end`).
+            s.binding.next = e;
+            let r = s.binding.resolve(k);
+            flow_of(eval::foreign::resolved(e, k, d, n, r))
+        }
+        eval::pointers::Cast::Address(sg, c, o) => {
+            s.binding.next = e;
+            let r = s.binding.address(c as u64);
+            flow_of(eval::foreign::addressed(sg, o, r))
+        }
+    }
+}
+
 /// A builtin applied, what it prints written (`rv.invoke_r`).
 fn invoke_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.invoke_r n.now vs s.old).0 }
     ensures state { s.new ≡ (rv.invoke_r n.now vs s.old).1 }
 {
-    flow_of(eval::reflect::run_builtin(n, &vs, &mut s.process))
+    // `Base.get_world_counter()` is an ask (`rv.world_r`, #3844).
+    if eval::reflect::world_ask(n, &vs) {
+        return flow_of(eval::foreign::world_outcome(s.binding.world(eval::store::newest(&s.process))));
+    }
+    // A pointer cast (`rv.cast_r`, #3380 K2): its value, or the binding's ask, as the machine's `invoked`.
+    if let Some(a) = eval::reflect::cast_asked(defs_of(&s.process), n, &vs) {
+        return cast_r(a, s);
+    }
+    // The events before are the binding's already or are heard now; then it answers the builtin's own, as the
+    // machine's driver tells it a step's (`spec.told_m`).
+    let mut before: Vec<Event> = Vec::new();
+    core::mem::swap(&mut before, &mut s.process.trace);
+    s.binding.hear(before);
+    let o = eval::reflect::run_builtin(s.at, n, &vs, &mut s.process);
+    let mut own: Vec<Event> = Vec::new();
+    core::mem::swap(&mut own, &mut s.process.trace);
+    let y = tell_each(&mut s.binding, own);
+    flow_of(thrown_or(y, o))
 }
 
 /// A value before the others (`rv.cons_vals`).
@@ -892,6 +943,54 @@ fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow<Value>
     }
 }
 
+/// `Core.declare_global` on `vs` (`rv.declare_vals`, #3538), as the machine's `declare_global_m`: the module's
+/// binding declared; in Base while its source runs, nothing to do; any other call refused.
+fn declare_vals(vs: &[Value], s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.declare_vals vs.now s.old).0 }
+    ensures state { s.new ≡ (rv.declare_vals vs.now s.old).1 }
+{
+    if vs.len() != 3 {
+        return Flow::Stop(Stop::Threw(Exception::Refused(1503)));
+    }
+    match (&vs[0], &vs[1], &vs[2]) {
+        (Value::Module(k, _), Value::Symbol(n), Value::Bool(strong)) => {
+            if (*k == 1) | (*k == 2) {
+                if (*k == 1) & !process::sealed(store::seals_of(&s.process)) {
+                    return Flow::Val(Value::Nothing);
+                }
+                return Flow::Stop(Stop::Threw(Exception::Refused(1503)));
+            }
+            process::module_declare(&mut s.process, *k, n, *strong);
+            Flow::Val(Value::Nothing)
+        }
+        _ => Flow::Stop(Stop::Threw(Exception::Refused(1503))),
+    }
+}
+
+/// A top-level assignment's declaration (`rv.declare_r`, #3538): `Main` read, `Core.declare_global(Main, :x,
+/// true)`, then the state at the newest version (`latestworld`). No fuel.
+fn declare_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.declare_r x.now c.now s.old).0 }
+    ensures state { s.new ≡ (rv.declare_r x.now c.now s.old).1 }
+{
+    match global_r(b"Main", c, s) {
+        Flow::Val(m) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.push(m);
+            vs.push(Value::Symbol(Box::new(copy(x))));
+            vs.push(Value::Bool(true));
+            match declare_vals(&vs, s) {
+                Flow::Val(_) => {
+                    s.at = eval::store::newest(&s.process);
+                    Flow::Val(Value::Nothing)
+                }
+                other => other,
+            }
+        }
+        other => other,
+    }
+}
+
 /// `x && y` (`rv.and_r`).
 fn and_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.and_r (rv.reval f) c.now (reverse rev) s.old).0 }
@@ -1521,6 +1620,112 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Valu
     }
 }
 
+/// Whether `x = v`'s `v` is a chain's inner assignment (`lw.chained`, #3538).
+fn chained(r: &Res) -> bool
+    ensures { result ≡ lw.chained r.now }
+{
+    match r {
+        Res::SetGlobal(_, _) => true,
+        Res::SetSlot(_, _) => true,
+        Res::Destructure(_) => true,
+        _ => false,
+    }
+}
+
+/// Statements in order, their values dropped (`rv.stmts_r`, #3538, layer 5).
+fn stmts_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.stmts_r (rv.reval f c.now) (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.stmts_r (rv.reval f c.now) (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Flow::Val(Value::Nothing),
+        Some(y) => match reval(f, c, y, s) {
+            Flow::Val(_) => stmts_r(f, c, rest, s),
+            other => other,
+        },
+    }
+}
+
+/// `x` declared first, then `v` (`rv.place_tail_r`'s last case).
+fn first_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.then_r (rv.declare_r x.now c.now s.old) (λ u s1. rv.reval f c.now v s1)).0 }
+    ensures state { s.new ≡ (rv.then_r (rv.declare_r x.now c.now s.old) (λ u s1. rv.reval f c.now v s1)).1 }
+{
+    match declare_r(x, c, s) {
+        Flow::Val(_) => reval(f, c, v, s),
+        other => other,
+    }
+}
+
+/// `x = v`'s value when `v` isn't a chain (`rv.place_tail_r`, #3538, layer 5): each block's statements
+/// before its last, while the last is a block; then a `let`'s first value, `x` declared, and the rest of
+/// the `let`; or `x` declared, then the rest.
+fn place_tail_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.place_tail_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).0 }
+    ensures state { s.new ≡ (rv.place_tail_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).1 }
+{
+    let mut cur = v;
+    while block_app_l(&cur) {
+        match cur {
+            Res::App(p) => {
+                let (g, a) = *p;
+                let (_, rev) = rspine_go(g, Vec::new());
+                match stmts_r(f, c, rev, s) {
+                    Flow::Val(_) => {
+                        cur = a;
+                    }
+                    other => {
+                        return other;
+                    }
+                }
+            }
+            other => {
+                cur = other;
+            }
+        }
+    }
+    match cur {
+        Res::Init(k, p) => {
+            let (w, body) = *p;
+            match body {
+                Res::Block(ids, inner) => match reval(f, c, w, s) {
+                    Flow::Val(v1) => match declare_r(x, c, s) {
+                        Flow::Val(_) => {
+                            undefine(&ids, s);
+                            set_local(k, v1, s);
+                            reval(f, c, *inner, s)
+                        }
+                        other => other,
+                    },
+                    other => other,
+                },
+                other => first_r(f, c, x, Res::Init(k, Box::new((w, other))), s),
+            }
+        }
+        other => first_r(f, c, x, other, s),
+    }
+}
+
+/// `x = v`'s value, `x` declared where rc2 declares it (`rv.place_r`, #3538, layers 4 and 5): after a chain,
+/// which keeps its value; otherwise `place_tail_r`.
+fn place_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.place_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).0 }
+    ensures state { s.new ≡ (rv.place_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).1 }
+{
+    if chained(&v) {
+        match reval(f, c, v, s) {
+            Flow::Val(w) => match declare_r(x, c, s) {
+                Flow::Val(_) => Flow::Val(w),
+                other => other,
+            },
+            other => other,
+        }
+    } else {
+        place_tail_r(f, c, x, v, s)
+    }
+}
+
 /// Resolved code run as a tree, with fuel (`rv.reval`).
 pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.reval f c.now r s.old).0 }
@@ -1546,7 +1751,7 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
             }
             other => other,
         },
-        Res::SetGlobal(x, v) => match reval(g, c, *v, s) {
+        Res::SetGlobal(x, v) => match place_r(g, c, &x, *v, s) {
             Flow::Val(w) => store_global(&x, w, s),
             other => other,
         },

@@ -44,14 +44,31 @@ refused_conversion(e, m) = e isa MethodError && any(t -> e.f === t, (Float64, In
 # `julia FILE` prints them (`S`, not `Main.anonymous.S`, #740). An exception's name stands for it, an
 # `ArgumentError`'s with its message (#2341); Julia's own errors that M4 reports as unsupported (a value of
 # another type) are `Unsupported`.
-function run(t)
+run(t) = run_as(t, () -> true)
+
+# The same through a broken pipe (#3844): write `k`, from 0, fails where bit `k` of `mask` is set, with the
+# exception that a pipe whose reader has closed gives. One `print` or `println` is one write here, as it is one
+# event of Verne's, and none if it has nothing to write; what was asked is recorded whole, failed or not.
+function piped(mask, t)
+    k = 0
+    run_as(t, () -> (k += 1; k > 64 || !isodd(mask >> (k - 1))))
+end
+
+# A program run whose writes each ask `works()` if they work.
+function run_as(t, works)
     m = Module()
     # A new module reads 1.13's grammar; `julia FILE`'s `Main` reads its own version's (#962: `break _ v`).
     isdefined(Base, :set_syntax_version) && Base.set_syntax_version(m, VersionNumber(VERSION.major, VERSION.minor))
     io = IOBuffer()
     out = IOContext(io, :module => m)
-    Core.eval(m, :(println(xs...) = Base.println($out, xs...)))
-    Core.eval(m, :(print(xs...) = Base.print($out, xs...)))
+    function told(f, xs)
+        n = position(io)
+        f(out, xs...)
+        position(io) == n || works() || throw(Base.IOError("write: broken pipe (EPIPE)", Base.UV_EPIPE))
+        nothing
+    end
+    Core.eval(m, :(println(xs...) = $told(Base.println, xs)))
+    Core.eval(m, :(print(xs...) = $told(Base.print, xs)))
     # `^` as Verne has it: one with a float isn't supported yet (#793), which an ArgumentError stands for.
     # A literal exponent calls this too (`Base.literal_pow` of a function that isn't Base's `^`), with
     # Base's value when it isn't negative; the generators write no negative one (#940).
@@ -74,7 +91,7 @@ function run(t)
         e isa Base.CodePointError ? :CodePointError :
         # The float power's stand-in is `Unsupported`; any other `ArgumentError` its message in hex (#2341).
         e isa ArgumentError ? (e.msg == "a float power" ? :Unsupported : Symbol("ArgumentError:" * bytes2hex(codeunits(e.msg)))) :
-        e isa ErrorException ? :ErrorException : rethrow()
+        e isa Base.IOError ? :IOError : e isa ErrorException ? :ErrorException : rethrow()
     end
     printed = take!(io)
     shown = threw ? string(result) : show_value(result)
