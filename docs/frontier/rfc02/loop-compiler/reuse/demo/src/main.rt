@@ -1,0 +1,318 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! Prepare a call to Main.f in a fixed process and frame world.
+
+use base::values::{Exception, Outcome, Value};
+use eval::eval_ir::{entry, read_global, room, s_listen, start_state, Root, Run, State};
+use eval::process::Process;
+use ir::{Module, Operand, Stmt};
+use lower::run::{run_one, Step};
+use xir::{XCode, XStmt};
+
+fn load(src: &[u8], base: Process) -> Option<Process> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    let limits = semantics::profile::cli().limits;
+    let (nodes, found) = syntax::validate::parse_validated(limits.parse_depth, src);
+    if syntax::validate::has_error(&found) {
+        return None;
+    }
+    let top = match ast::to_expr(src, &nodes) {
+        Some(e) => e,
+        None => return None,
+    };
+    let (_, mut statements) = ast::spine(top);
+    let stmt = match statements.pop() {
+        Some(e) => e,
+        None => return None,
+    };
+    if !statements.is_empty() {
+        return None;
+    }
+    match run_one(Root::Machine, limits.fuel, stmt, base) {
+        Step::GoOn(_, p) => Some(p),
+        Step::Stop(_, _) => None,
+    }
+}
+
+#[derive(Clone, Drop)]
+struct Book {
+    p: Process,
+    key: u64,
+    first: u64,
+}
+
+fn fresh() -> Book {
+    let p = lower::base_source::base_process();
+    Book { first: p.store.version, p, key: 1 }
+}
+
+fn install(id: u64, base: Book) -> Option<Book> {
+    let src = reuse_gate::definition(id);
+    let Some(p) = load(&src, base.p) else { return None; };
+    let first = reuse_gate::saved(base.key, p.store.version, base.first);
+    Some(Book { p, key: reuse_gate::advance(base.key, id), first })
+}
+fn caller(name: &[u8], n: u64, binary: bool) -> XCode {
+    let mut args = vec![Operand::Ssa(1), Operand::Literal(Value::Int(n))];
+    if binary {
+        args.push(Operand::Literal(Value::Int(21)));
+    }
+    XCode {
+        code: vec![
+            XStmt::Julia(Stmt::Atom(Operand::Global(Module::Main, name.to_vec()))),
+            XStmt::Julia(Stmt::Call(args)),
+            XStmt::Julia(Stmt::Ret(Operand::Ssa(2))),
+        ],
+        slotnames: Vec::new(), nargs: 0, isva: false, site: None,
+    }
+}
+
+#[derive(Drop)]
+struct Snapshot {
+    process: Process,
+    bodies: Option<Vec<XCode>>,
+    world: u64,
+    key: u64,
+    prior: bool,
+}
+
+fn snapshot(book: Book, prior: bool) -> Snapshot {
+    let mut p = book.p;
+    let world = reuse_gate::stamp(prior, book.first, p.store.version);
+    let bodies = p.store.bodies.take();
+    Snapshot { process: p, bodies, world, key: book.key, prior }
+}
+
+fn start(x: &Snapshot, ci: &XCode) -> State {
+    let mut m = entry(ci, x.process.clone());
+    m.frame.at = x.world;
+    start_state(256, m)
+}
+
+#[derive(Drop)]
+struct Target {
+    binding: Value,
+    number: usize,
+    body: Option<XCode>,
+}
+
+// Resolve a global and take the ordinary listener through the call. A method
+// starts at its first statement. A builtin may return directly to the caller.
+fn select(x: &Snapshot, name: &[u8], direct: Option<Value>) -> Option<Target> {
+    let Outcome::Ok(binding) = read_global(x.world, name, &x.process) else {
+        return None;
+    };
+    let ci = caller(name, 14, direct.is_some());
+    let mut s = start(x, &ci);
+    let result = s_listen(2, room(), &ci, &x.bodies, &mut s);
+    if result.is_some() || s.pending.is_some() || !s.m.process.trace.is_empty() {
+        return None;
+    }
+    if s.code == 0 {
+        if s.pc != 3 || direct.is_none() || s.m.frame.values.len() < 2 {
+            return None;
+        }
+        if s.m.frame.values[1] != direct {
+            return None;
+        }
+        return Some(Target { binding, number: 0, body: None });
+    }
+    if s.pc != 1 || s.m.frame.at != x.world || s.callers.len() != 1 {
+        return None;
+    }
+    let Some(bs) = &x.bodies else {
+        return None;
+    };
+    if s.code - 1 >= bs.len() {
+        return None;
+    }
+    Some(Target { binding, number: s.code, body: Some(bs[s.code - 1].clone()) })
+}
+
+fn same_target(a: &Target, b: &Target) -> bool {
+    if a.binding != b.binding {
+        return false;
+    }
+    match (&a.body, &b.body) {
+        (Some(x), Some(y)) => {
+            x.code == y.code && x.slotnames == y.slotnames && x.nargs == y.nargs &&
+                x.isva == y.isva && x.site == y.site
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Drop)]
+struct Dependencies {
+    f: Target,
+    less: Target,
+    minus: Target,
+}
+
+fn inspect(x: &Snapshot) -> Option<Dependencies> {
+    let Some(f) = select(x, b"f", None) else { return None; };
+    let Some(less) = select(x, b"<", Some(Value::Bool(true))) else { return None; };
+    let Some(minus) = select(x, b"-", Some(Value::Int(14u64.wrapping_sub(21)))) else {
+        return None;
+    };
+    Some(Dependencies { f, less, minus })
+}
+
+// The decision travels with the snapshot. Tests can present a different
+// frame age. They always use the process and bodies from this snapshot.
+#[derive(Drop)]
+struct Slot {
+    snapshot: Snapshot,
+    reuse: bool,
+}
+
+fn prepare(snapshot: Snapshot, original: &Dependencies) -> Slot {
+    let observed = match inspect(&snapshot) {
+        Some(d) => same_target(&d.f, &original.f) &&
+            same_target(&d.less, &original.less) && same_target(&d.minus, &original.minus),
+        None => false,
+    };
+    let reuse = reuse_gate::certified(snapshot.key, snapshot.prior, observed);
+    Slot { snapshot, reuse }
+}
+
+fn check_at(slot: &Slot, world: u64, n: u64, expected: Run, reuse: bool) -> bool {
+    let x = &slot.snapshot;
+    let ci = caller(b"f", n, false);
+    let mut plain = start(x, &ci);
+    let mut fast = start(x, &ci);
+    plain.m.frame.at = world;
+    fast.m.frame.at = world;
+    let allow = reuse_gate::allows(slot.reuse, x.world, fast.m.frame.at);
+    if allow != reuse { return false; }
+    let wanted = s_listen(512, room(), &ci, &x.bodies, &mut plain);
+    let got = reuse_gate::guarded(slot.reuse, x.world, room(), &ci, &x.bodies, &mut fast, 8, 512);
+    wanted == Some(expected) && got == wanted &&
+        plain.m.process.trace.is_empty() && fast.m.process.trace.is_empty()
+}
+
+fn check_gcd(slot: &Slot) -> bool {
+    check_at(slot, slot.snapshot.world, 14, Run::returned(Value::Int(7)), true) &&
+        check_at(slot, slot.snapshot.world, 21, Run::returned(Value::Int(21)), true)
+}
+
+fn nested(slot: &Slot) -> bool {
+    let x = &slot.snapshot;
+    let ci = caller(b"g", 21, false);
+    let mut plain = start(x, &ci);
+    let mut fast = start(x, &ci);
+    if x.key != 3 || x.prior || !reuse_gate::allows(slot.reuse, x.world, fast.m.frame.at) {
+        return false;
+    }
+    let wanted = s_listen(512, room(), &ci, &x.bodies, &mut plain);
+    let got = reuse_nest::nested_call(room(), &ci, &x.bodies, &mut fast, 8, 512);
+    wanted == Some(Run::returned(Value::Int(0))) && got == wanted &&
+        plain.m.process.trace.is_empty() && fast.m.process.trace.is_empty()
+}
+
+// Change definitions while g is suspended. Use its real frame age.
+// No intervening change other than these two calls to load is certified.
+fn continued(slot: &Slot) -> bool {
+    let x = &slot.snapshot;
+    if x.key != 3 || x.prior { return false; }
+    let ci = caller(b"g", 21, false);
+    let mut plain = start(x, &ci);
+    let mut fast = start(x, &ci);
+    if s_listen(2, room(), &ci, &x.bodies, &mut plain).is_some() { return false; }
+    if s_listen(2, room(), &ci, &x.bodies, &mut fast).is_some() { return false; }
+    let mut base = fast.m.process.clone();
+    base.store.bodies = x.bodies.clone();
+    let Some(mid) = load(&reuse_gate::definition(3), base) else { return false; };
+    let Some(mut later) = load(&reuse_gate::definition(4), mid) else { return false; };
+    let bodies = later.store.bodies.take();
+    // A fresh caller on this exact process sees the new method.
+    let latest = caller(b"f", 14, false);
+    let mut now = start_state(256, entry(&latest, later.clone()));
+    if reuse_gate::allows(slot.reuse, x.world, now.m.frame.at) ||
+        s_listen(512, room(), &latest, &bodies, &mut now) != Some(Run::returned(Value::Int(99))) {
+        return false;
+    }
+    plain.m.process = later.clone();
+    fast.m.process = later;
+    let allow = reuse_gate::allows(slot.reuse, x.world, fast.m.frame.at);
+    let wanted = s_listen(512, room(), &ci, &bodies, &mut plain);
+    let got = if allow {
+        reuse_nest::continue_call(room(), &ci, &bodies, &mut fast, 8, 512)
+    } else {
+        s_listen(512, room(), &ci, &bodies, &mut fast)
+    };
+    allow && wanted == Some(Run::returned(Value::Int(0))) && got == wanted &&
+        plain.m.process.trace.is_empty() && fast.m.process.trace.is_empty()
+}
+
+fn main() -> u8 {
+    let Some(p) = install(1, fresh()) else { return 1; };
+    let first = p.first;
+    let x = snapshot(p.clone(), false);
+    let Some(original) = inspect(&x) else { return 2; };
+    if !check_gcd(&prepare(x, &original)) {
+        return 3;
+    }
+
+    let fork = p.clone();
+    let Some(q) = install(2, p) else { return 4; };
+    let unrelated = prepare(snapshot(q.clone(), false), &original);
+    if !nested(&unrelated) { return 28; }
+    if !continued(&unrelated) { return 29; }
+    if !check_gcd(&unrelated) {
+        return 5;
+    }
+
+    // An unrecorded extension has the original code. The probe passes,
+    // but without a proof the listener must still run.
+    let Some(unknown) = install(2, q.clone()) else { return 24; };
+    let at = unknown.p.store.version;
+    let unset = snapshot(unknown, false);
+    let Some(probe) = inspect(&unset) else { return 25; };
+    if !same_target(&probe.f, &original.f) { return 26; }
+    if !check_at(&prepare(unset, &original), at, 14, Run::returned(Value::Int(7)), false) { return 27; }
+    let Some(q) = install(3, q) else { return 23; };
+    let Some(r) = install(4, q) else { return 6; };
+    let now = r.p.store.version;
+    let latest = prepare(snapshot(r.clone(), false), &original);
+    if !check_at(&latest, now, 14, Run::returned(Value::Int(99)), false) || !check_at(&latest, now, 21, Run::returned(Value::Int(99)), false) {
+        return 7;
+    }
+    let old = prepare(snapshot(r, true), &original);
+    if !check_gcd(&old) {
+        return 8;
+    }
+    if !check_at(&old, now, 14, Run::returned(Value::Int(99)), false) { return 9; }
+
+    let Some(s) = install(3, fork) else { return 10; };
+    let shadow = prepare(snapshot(s.clone(), false), &original);
+    if !check_gcd(&shadow) { return 11; }
+    let Some(t) = install(5, s) else { return 12; };
+    let changed = t.p.store.version;
+    let less = prepare(snapshot(t, false), &original);
+    if !check_at(&less, changed, 14, Run::threw(Exception::Refused(1584)), false) { return 13; }
+
+    // The same number and version in a different branch of the store.
+    let Some(u) = install(4, fresh()) else { return 16; };
+    let now_u = u.p.store.version;
+    let collision = snapshot(u.clone(), false);
+    let Some(other) = inspect(&collision) else { return 17; };
+    if first != now_u || original.f.number != other.f.number ||
+        original.f.binding != other.f.binding { return 18; }
+    if !check_at(&prepare(collision, &original), now_u, 14, Run::returned(Value::Int(99)), false) {
+        return 19;
+    }
+    // Put the old bytes back at a new address.
+    let Some(v) = install(1, u) else { return 20; };
+    let moved = snapshot(v.clone(), false);
+    let Some(back) = inspect(&moved) else { return 21; };
+    if original.f.number == back.f.number || !check_gcd(&prepare(moved, &original)) {
+        return 22;
+    }
+    0
+}

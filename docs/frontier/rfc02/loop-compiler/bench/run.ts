@@ -64,7 +64,8 @@ function source(name: string, file: string) {
 for (const c of std.split(",")) source(c, rattle + "/library/" + c + "/src/lib.rt");
 for (const c of crates) source(c.split("/")[1]!, "crates/" + c + "/src/lib.rt");
 
-const [mode, ...selected] = process.argv.slice(2);
+const verified = process.argv.includes("--verified");
+const [mode, ...selected] = process.argv.slice(2).filter(a => a !== "--verified");
 const linked = mode === "--check" || mode === "--time";
 const listing = mode === "--listing";
 if (listing && selected.length !== 1) throw Error("Supply one Julia file after --listing");
@@ -87,7 +88,24 @@ for (const name of listing ? [] : selected) {
 // bytes and the source bytes for a runtime check against the installation.
 if (linked) {
   const lines = cases.map(c => read(c.listing));
-  const native = compile(lines);
+  const native = compile(lines, verified ? cases.map(c => c.name) : undefined);
+  if (verified) {
+    for (const lib of ["history", "words", "verified", "plan", "playback", "jump", "entry", "resume", "invoke"]) {
+      source(lib, resolve(here, "../verified", lib === "verified" ? "" : lib, "src/lib.rt"));
+    }
+  }
+  // Only the new build links the whole-call wrappers. Keep the old
+  // timing binary independent of the proof crates.
+  const choice = verified ? read(resolve(here, "../verified/demo/src/choose.rt")) : `
+use eval::eval_ir::{s_listen, Run, State};
+use xir::XCode;
+
+pub fn call(_id: usize, lim: usize, ci: &XCode, bodies: &Option<Vec<XCode>>,
+            s: &mut State, _cap: u64, budget: u64) -> Option<Run> {
+    s_listen(budget, lim, ci, bodies, s)
+}
+`;
+  writeFileSync(work + "/choose.rt", choice + `\npub const ENABLED: bool = ${verified};\n`);
   const project = process.env.LOOP_PROJECT;
   if (project && read(resolve(project, "generated.rt")) !== native)
     throw Error("Different Rattle program from the proof run");

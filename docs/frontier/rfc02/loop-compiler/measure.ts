@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-export function measure(project: string) {
+export function measure(project: string, verified = false) {
   const here = import.meta.dir;
   const root = resolve(here, "../../../..");
   const julia = process.env.JULIA ?? "julia";
@@ -28,7 +28,7 @@ export function measure(project: string) {
     run(["tools/shell/probe.sh", "--mem", "1G", julia, "-O1", "--startup-file=no", "--threads=1",
       ...(mode === "min" ? ["--compile=min"] : []), join(here, "julia/measure.jl"), mode], mode + ".tsv");
   }
-  const bench = ["bun", join(here, "bench/run.ts")];
+  const bench = ["bun", join(here, "bench/run.ts"), ...(verified ? ["--verified"] : [])];
   run([...bench, "--check"], "pauses.tsv");
   const pauses = tables("pauses.tsv");
   const total = (j: number) => pauses.reduce((sum, row) => sum + Number(row[j]), 0);

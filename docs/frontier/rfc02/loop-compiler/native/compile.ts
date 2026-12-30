@@ -105,7 +105,7 @@ function trace(code: string[], pcs: number[], live: Map<number, Expr>): Route {
     if (literal) return { name: literal[1] + "u64", kind: "Int" };
     if (x === "true" || x === "false") return { name: x, kind: "Bool" };
     if (x === "nothing") return { name: x, kind: "Nothing" };
-    const global = /^(?:Main|Base)\.(\+|-|\*|&|\||<|>|==|%|div)$/.exec(x);
+    const global = /^(?:Main|Base)\.(\+|-|\*|&|\||<|>|==|%|div|<<|>>|>>>)$/.exec(x);
     if (global) return { name: global[1]!, kind: "Function" };
     throw new Decline("unsupported operand " + x);
   }
@@ -132,6 +132,9 @@ function trace(code: string[], pcs: number[], live: Map<number, Expr>): Route {
       case "-": body = `${u}.wrapping_sub(${v})`; break;
       case "*": body = `${u}.wrapping_mul(${v})`; break;
       case "&": case "|": body = `${u} ${op.name} ${v}`; break;
+      case "<<": body = `base::int64::shl(${u}, ${v})`; break;
+      case ">>": body = `base::int64::sshr(${u}, ${v})`; break;
+      case ">>>": body = `base::int64::ushr(${u}, ${v})`; break;
       case "==": body = `${u} == ${v}`; kind = "Bool"; break;
       case "<": case ">":
         if (op.name === ">") {
@@ -310,7 +313,19 @@ function emit(id: number, { head, live, routes }: Loop): string {
   return lines.join("\n");
 }
 
-export function compile(listings: string[]): string {
+// Installation checks stay in the driver. The proved entry reads the frame.
+function adapter(id: number, name: string): string {
+  return `fn run${id}(${args}) -> ${triple} {
+    let r = match entry::${name}_enter(room(), c, bs, s, u64::MAX, budget) {
+        Some(row) => row,
+        None => ${decline},
+    };
+    assert!(r.0);
+    (u64::MAX - r.1, budget - r.2 - r.4, r.4)
+}`;
+}
+
+export function compile(listings: string[], names?: string[]): string {
   const loops = new Map<number, Loop>();
   listings.forEach((text, id) => {
     try {
@@ -345,7 +360,7 @@ ${ids.map(i => `        ${i} => run${i}(c, bs, s, budget),`).join("\n")}
     }
 }
 
-${ids.map(i => emit(i, loops.get(i)!)).join("\n\n")}
+${ids.map(i => names ? adapter(i, names[i]!) : emit(i, loops.get(i)!)).join("\n\n")}
 `;
 }
 

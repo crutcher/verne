@@ -14,7 +14,15 @@ Replay only the last lap and that cell is empty, even though **all slots
 and the fuel agree**. [Stale.witness](Stale.antt) checks both outcomes
 and equality of the whole state after the two-path repair.
 
-## Results
+**Three parts.** This page is the compiler and its proof in terms of a
+formula for each loop. [verified](verified/README.md) proves the Rattle code
+that is built and run, for these twelve loops and a thirteenth with shifts,
+[from the Julia source on](verified/Theorems.antt#L54).
+[reuse](reuse/README.md) decides at run time whether the compiled gcd may
+still be used after functions were replaced. The times below are those of
+the first, unproved Rattle code.
+
+## Results for the original prototype
 
 One compiler accepted [12 loops](cases.tsv) with [17 paths](paths.tsv)
 back to the head. Each loop costs **zero handwritten proof lines**.
@@ -130,10 +138,12 @@ with the very same end state. A miss costs no simulated time.
    remaining fuel, turns charged to the listener, number of laps, retained
    visits and an optional exit forecast (instruction and kind).
 3. **Accept only after AnTT checks** the generated program against the
-   installed Julia code. [The project builder](../base-methods/project.ts)
-   exports the pinned crates privately and opens `head_at` for reduction
-   in that copy. [Tie](../base-methods/Tie.antt) checks the prelude
-   against its computed image. [The loader](emit.ts) checks parsing,
+   installed Julia code. For the original prototype,
+   [the project builder](../base-methods/project.ts) exports the pinned
+   crates privately and opens `head_at` in that copy.
+   [Tie](../base-methods/Tie.antt) checks the prelude against its computed
+   image. [The checked compiler](verified/Tie.antt) proves the load using
+   the public interface alone. [The loader](emit.ts) checks parsing,
    installation and dispatch. The generated `entry` checks the caller and
    all instructions before the head. These checks use the actual source
    bytes. The printed listing proposes a translation and has no authority
@@ -190,7 +200,7 @@ each path and each ordered pair of paths.
   facts at a fresh installation per file. They assume no reuse across
   histories. Arbitrary current handlers, pending requests, changed
   bindings and arbitrary heap contents are outside these templates.
-* The verified output is the **mathematical word program**. The
+* In the original build the proof ends at the **mathematical word program**. The
   [Rattle prototype](native) shares its path analysis. The printer,
   Rattle compilation, runtime recognizer and native dispatch cache
   comparison are tested. The theorem does not certify that binary.

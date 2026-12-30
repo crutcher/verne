@@ -5,6 +5,9 @@ import { certify } from "./certify";
 
 const read = (file: string) => readFileSync(join(import.meta.dir, file), "utf8");
 export const cases = read("cases.tsv").trimEnd().split("\n").slice(1).map(line => line.split("\t")[0]!);
+// The original twelve keep their published measurements. The extra
+// case exercises all three shifts in the checked implementation.
+export const verifiedCases = [...cases, "shifts"];
 export function emit(id: string, include: (name: string, text: string) => void,
     listing = read("bench/ir/" + id + ".txt"), input = read("cases/" + id + ".jl")) {
   const name = "Loop" + id;
