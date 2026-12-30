@@ -285,7 +285,7 @@ with it.
 
 | Name | Says |
 |---|---|
-| `rn`, `rn_store`, `rn_globals`, `rn_global`, `rn_parts`, `rn_part`, `rn_modules`, `rn_module`, `rn_defs`, `rn_seals`, `rn_seal`; `rn_machine`, `rn_frame`, `rn_handlers`, `rn_handler`, `rn_exc`, `rn_scope` | The action (each list by `map`, so std's, native's and facts' `map` lemmas apply): every partition's range, the table's ranges (dispatch's `rn_table`), the store's version and the seals' versions; on a machine also the frame's handle, each open handler's world, and the read's version and the newest in a pending "may be too new" `UndefVarError` (`too_new_scope`). |
+| `rn`, `rn_store`, `rn_globals`, `rn_global`, `rn_parts`, `rn_part`, `rn_modules`, `rn_module`, `rn_defs`, `rn_seals`, `rn_seal`; `rn_machine`, `rn_frame`, `rn_handlers`, `rn_handler`, `rn_exc`, `rn_scope` | The action (each list by `map`, so std's, native's and facts' `map` lemmas apply): every partition's range, the table's ranges (dispatch's `rn_table`), the store's version and the seals' versions; on a machine also the frame's handle, each open handler's world, and the read's version in a pending "may be too new" `UndefVarError` (`too_new_scope`). |
 | `newest-rn`, `kind_in-rn`, `kind_at-rn`, `find-rn`, `find_at-rn`, `oldest-rn`, `seen_at-rn`, `look_at-rn`, `moves-rn`, `chain-rn` | Reads commute: a read at `σ v` of the renamed bindings is the read at `v`. |
 | `close_at-rn`, `global_at-rn`, `rebind_at-rn`, `set_kind-rn`, `assign-rn`, `define_const-rn`, `declare-rn` | A binding's write closing at `σ w` is the write at `w` renamed by `σ`, given `σ (w + 1) ≡ σ w + 1` (facts' `TailShift` past the newest gives it). |
 | `append-rn`, `rn-append`, `put_defined-rn`, `with_defs-rn`, `define_defs-rn`, `def_put-rn` | `append` and a definition's update commute with `σ`, given `σ (v + 1) ≡ σ v + 1` at the newest `v`; the definitions' 2^64 check given room in the renamed state (`suc (σ v) < 2 ^ 64`). |
@@ -295,12 +295,52 @@ with it.
 | `frame_at-rn`, `with_world-rn`, `entry-rn` | The machine's handle, a move to a version, and a new run's frame commute. |
 | `statics_at-rn`, `too_new-rn`, `scored_entry-rn`, `scored-rn`, `closest-rn`, `inst_error-rn`, `open_any-rn`, `open_by_any-rn`, `open_reached-rn`, `dispatch_type-rn`, `probe-rn` | Layer A2b: what a call step reads of the table at the frame's version, at `σ w` over the renamed table, is the read at `w` (with dispatch's `dispatch-rn`): the static parameters, the `MethodError`'s candidates and their "too new" note (`mono-ltb`); the open-type tests read signatures only. |
 | `rn_od`, `with_store-rn`, `convert_h-rn`, `convert_of-rn`, `convert_only-rn`, `named_new-rn`, `convert_one-rn`, `partial_then-rn`, `named_with-rn`, `partial_typed-rn`, `partial_new-rn`, `no_method_ctor-rn`, `bare_ctor-rn` | A type called with no method bodies (`bare_ctor`) at `σ w` over the renamed definitions gives what it gives at `w`, the definitions after it renamed (`rn_od`); the conversions it falls back on carry the table untouched. |
+| `rn_l`, `rn_out`, `md_too_new-rn`, `fresh_or-rn`, `main_from-rn`, `base_from-rn`, `user_from-rn`, `module_from-rn`, `module_get_at-rn`, `md_global_at-rn`, `getglobal_m-rn`; `read_global-rn`, `read_base-rn`, `read_user-rn`, `unheld_base-fix`, `read-rn` | Layer A2c: a partition read at `σ v` of the renamed bindings, Main's, Base's, Core's or a user module's (and `getglobal`), is the read at `v`, its outcome renamed (`rn_out`): only a "may be too new" `UndefVarError` carries the read's version. So is an operand's read on the renamed machine (`read-rn`, for layer A3). |
+| `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offer-rn`, `offers_go-rn`, `offers-rn`, `offered-rn`, `const_is_base-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
+| `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
+| `win_ids-rn`, `own_at-rn`, `all_own-rn`, `win_own-rn`, `am_beaten-rn`, `unbeaten-rn`, `candidate-rn`, `candidates-rn`, `sigs_of-rn`, `ambiguity-rn` | A call's other reads of the renamed table and seals (`Unheld`'s, `Ambiguity`'s, for layer A3) are the same. |
 
-Not yet (A2c to A4): a step's partition reads, `latestworld` and a catch's restore, the module
-writers, suspended callers, the tree evaluator's and reval's states. On the machine `get_world_counter()` is
+Not yet (A4): the module writers are layer A4a's (`lemmas/EquivariantWrites.antt`, below); not yet:
+suspended callers, the tree evaluator's and reval's states. On the machine `get_world_counter()` is
 the binding's world ask since layer B1 (`world_ask`, `invoked`, `builtin_called`), so its number is the
 binding's answer; the tree evaluator and reval answer it inline by the refusing binding's model
 (`Reflect.world_call`), which still carries a version's count, not its place.
+
+## Exported lemmas (`lemmas/Equivariant.antt`, #3540, layer A3)
+
+A step commutes with renaming its state's versions: `Rattle.eval.specs.Lemmas.Equivariant`, the relation and
+its rules, built as `Aged`'s `Ok` is, and the machine's local steps that touch a version.
+
+| Name | Says |
+|---|---|
+| `Eqv`, `EqvOk`, `rn_step`, `rn_out-step`, `RoomPost` | `Eqv σ rx k k'`: from the renamed machine, `k'` (`k` with its arguments renamed) gives `k`'s outcome renamed (`rn_step`) and its machine renamed; asked of a machine that holds `mok`, a renaming one past its newest (facts' `TailShift`), and room after the step in the renamed state. `EqvOk` adds `k`'s `Ok`. |
+| `eqv-pure`, `eqv-throw`, `eqv-cond`, `eqv-bind`, `eqv-after_bind`, `after_bind-rn`; `eqvok-pure`, `eqvok-throw`, `eqvok-cond`, `eqvok-bind`, `eqvok-after_bind` | Its rules. A bind's middle state has room (`room-down`) and the shift (`tail-up`) from the two parts' `Grow` (`Aged`'s `kept-grow-of`); `EqvOk`'s rules build the `Ok` half with `Aged`'s, so a continuation needs no `Ok` lemma of its own. |
+| `read-eqvok`, `latestworld-eqvok`, `enter-eqvok`, `leave-eqvok`, `pop_to-eqvok`, `pop_exception-eqvok`, `the_exception-rn`, `the_exception-eqvok` | The local steps that read or move a version, or open, close or read a handler. |
+| `top-map`, `rest-map`, `module_bindings-rn`, `cur_count-rn`, `catchable-rn`, `handling-rn`, `stale-rn`, `catch_in-rn`, `catch_in-eqvok` | A catch commutes with no hypothesis at all: its handler's world is renamed with the frame, and the binding count it compares is kept. |
+| `base_of-rn`, `io_instance-rn`, `exception_value-rn` | The value a catch block sees reads the seals' and declarations' non-version fields: the same on the renamed state. |
+
+## Exported lemmas (`lemmas/EquivariantWrites.antt`, #3540, layer A4a)
+
+The machine's writing steps commute with renaming its state's versions: `Rattle.eval.specs.Lemmas.EquivariantWrites`,
+the module writers, declarations, definitions, types and an assignment's store, and with them every arm of
+`local_step`.
+
+| Name | Says |
+|---|---|
+| `user_upd-rn`, `user_set_kind-rn`, `user_assign-rn`, `user_declare-rn`, `user_define_const-rn`, `user_moves-rn`, `declare_moves-rn`, `user_declare_moves-rn`; `set_globals-rn`, `set_base_globals-rn`, `set_modules-rn` | A user module's bindings rewritten at its place commute with `σ` as the bindings' writers do; whether a write moves a binding is read alike. |
+| `stamp-sh`, `bump_at-rn`, `module_set_kind-rn`, `module_define_const-rn`, `module_assign-rn`, `module_declare-rn`, `cur_define_const-rn` | The module writers, given only the shift `σ (newest p + 1) ≡ σ (newest p) + 1` and room at `p`'s newest in the renamed state: the stamp is the newest, renamed, and `bump` commutes. |
+| `bump-le`, `module_set_kind-le`, `module_define_const-le`, `module_assign-le`, `module_declare-le`, `cur_declare_const-le`, `type_const-le`, `cur_declare_const-rn`, `type_const-rn` | No writer makes the version older, so two writers in turn take the second's hypotheses from the run's tail shift and the room after both. |
+| `grow-room`, `EqvAt`, `eqvok-at`, `PEqv`, `eqvok-zoom` | The rule for a writing step: its `Ok` gives the room before it from the room after; a process action as the machine's. |
+| `cur_find-rn`, `cur_qual-rn`, `module_shown-rn`, `cur_bare-rn`, `cur_const_error-rn`, `decl_qual-rn`, `passes_any-rn`, `types_kind-rn`, `types_name-rn`, `types_any-rn`, `md_sees_type-rn`, `sees_type-rn`, `extend_error-rn`, `module_publics-rn`, `cur_name-rn` | The current module's reads are the same on the renamed process. |
+| `extend_error-fix`, `const_error-fix`, `const_error_in-fix`, `cur_const_error-fix`, `super_error-fix`, `type_error_of-fix`, `assign_error-fix`, `kind_blocks-fix`, `user_store_blocks-fix`, `declare_global_t-fix`, `declare_params-fix`, `convert_num-fix`, `convert_elem-fix`, `convert_from-fix`, `convert_elems-fix`, `convert_tuple-fix`, `convert_h-fix`, `store_typed-fix`, `go_on-fix`, `decide-fix` | The errors these steps throw carry no version: each is its own renaming. |
+| `declare_defs-rn`, `with_defs_of-rn`, `with_decls-rn`, `make_base_fn-rn`, `declare_imported-rn`, `declare_p`, `declare_p-peqv`, `declare_m-eqvok` | `declare_function`: a new function's declaration and constant, or an explicit import's. |
+| `def_entry-rn`, `def_args-rn`, `def_fh-rn`, `define_open-rn`, `define_gopen-rn`, `made_holds-rn`, `made_decl-rn`, `sorts_made-rn`, `reached-rn`, `typed_callee-rn`, `open_callee-rn` | A method's entry over open types is renamed as `def_put-rn`'s; whether a call finds it reads the seals', bindings' and definitions' non-version fields. |
+| `define_vals-eqvok`, `define_wvals-eqvok`, `define_gvals-eqvok`, `define_typed-eqvok`, `define_wtyped-eqvok`, `read_define-eqvok`, `define_import-eqvok`, `define_m-eqvok`, `define_where-eqvok`; `each-eqvok`, `reads-eqvok` | A method defined at the newest version, its entry live from the next, renamed; operands read in turn. |
+| `new_type-eqvok`, `declared_type-eqvok`, `declare_const-eqvok`, `declare_global_t-rn`, `declare_global-eqvok`, `declare_type-eqvok`, `declare_params-rn`, `declare_param-eqvok`, `declare_struct-eqvok`, `reserved_type-eqvok`, `reserve_struct-eqvok`, `filled-eqvok`, `fill_at-eqvok`, `fill_struct-eqvok` | Types and constants: the declarations' and stores' writes carry no version, and a name bound is a module writer's. |
+| `stored-eqvok`, `branch-eqvok`, `local_step-eqvok` | **Every arm of `local_step`** commutes (a call's and an assignment's are `s_step`'s, layer A4b). |
+| `convert_h-fix`, `store_typed-rn`, `fresh_main-rn`, `fresh_user-rn`, `user_store_blocks-rn`, `module_assign_moves-rn`, `store-eqvok`, `deliver-eqvok`, `new_cell-eqv` | An assignment's store, Main's (a typed global's value converted) or a user module's, and the move to the newest it makes, decided alike; a value delivered; a cell's request. |
+| `put_initial-rn`, `module_put_initial-rn`, `parent_names-rn`, `new_module-rn`, `new_root-rn` | Bindings and modules made mid-run, live from version 0: their own renaming given `σ 0 ≡ 0`, the only lemmas that take it. |
+| `cur_unbare-rn`, `cur_unbare-newest`, `add_using-rn`, `cur_set_publics-rn`, `cur_set_publics-newest`, `declare_public-rn` | `using` and `export`: users and names carry no version; the version advances as the writers' does. |
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
@@ -310,7 +350,7 @@ frame's handle (and open handlers' worlds) at most `newest`; `sok` of a state ad
 
 | Name | Says |
 |---|---|
-| `Ok`, `Kept`, `Grow`, `keeps-bind`, `keeps-zoom`, `PKeeps` | A machine action keeps the invariant at a version no older; the rules that compose it. |
+| `Ok`, `Kept`, `Grow`, `keeps-bind`, `keeps-zoom`, `PKeeps`, `kept-grow-of` | A machine action keeps the invariant at a version no older; the rules that compose it; a kept outcome's `Grow`. |
 | `run_builtin-keeps`, `store_typed-up`, `assign-ok`, `set_kind-ok`, `aged-defs` | Every builtin's process action, and every binding write, keeps the store aged (each writes whole partitions; the table changes only by a definition). |
 | `ok-s_step`, `ok-local_step`, `ok-s_call` | Every statement of eval's machine keeps it. |
 | `move-ok`, `serve-ok`, `turn-ok`, `moved_ok` | So does every move, served request and turn: the next state (`sok`), or the stopped machine (`mok`), at a version no older. |
