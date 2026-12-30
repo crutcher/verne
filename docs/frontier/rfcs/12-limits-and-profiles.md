@@ -67,8 +67,8 @@ give another answer, and that is no matter of limits.
    and in four tests. Changing `stack_bytes` alone changes nothing, and the inequality would then be about a stack
    that nobody has.
 3. **A budget for a whole run** (#664). Fuel starts afresh with each statement, and a caller goes on with the fuel it
-   had left when it called, whatever the call spent. So no fuel bounds a whole run. RFC 01 decides that the host
-   counts the machine's turns.
+   had left when it called, whatever the call spent. So no fuel bounds a whole run. RFC 01 decides that fuel goes
+   through calls, in every evaluator's specification. A host may also count the machine's turns, which is no field.
 4. **Four bounds that no profile knows.** All four are constants in Verne's own code, and reaching one asks the binding
    nothing. Two of them stand where an answer of the binding belongs. The other two are limits.
 
@@ -91,6 +91,11 @@ Verne's heap is settled with the layer that builds this.
 session counts, so that it ends even when a file includes itself. The dots are counted as the program is read, before
 it asks for anything. rc2 has neither bound: it ran 1,048,575 included files, and an import with 1,001 dots (ran). RFC
 01's law applies to both, and isn't proved for them yet.
+
+5. **The memory of waiting calls** (#2214) becomes a limit in `Semantics`, beside their depth and with RFC 01's law: it
+   is no question to the binding, and no program sees it. Today no limit counts it, and 200,000 calls can take gigabytes.
+   Open is the line that it needs, proved for every evaluator, between the cells of a frame, which count, and those of
+   the heap, which ask the binding.
 
 A bound that no program can reach stays where it is, with the theorem that it suffices. So do the sizes that test
 generators use.
