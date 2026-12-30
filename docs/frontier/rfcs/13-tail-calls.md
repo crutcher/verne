@@ -5,6 +5,13 @@
 (layers #1691–#1699). Paths without a prefix are under `crates/verne/`. The Julia probes and their
 outputs are in [research/probes/tco/](../research/probes/tco/README.md).
 
+*Brought forward,* 2026-12-30 (the maintainer: "bring this forward, move to Semantics"). The switch is
+a field of `Semantics`, which `Env` carries: `Semantics.tail` (`semantics/src/profile.rt`), with `on`
+(off in every profile) and `keep`, the record's K (`TAIL_KEEP`, 5). `Env` (`eval/src/binding.rt`)
+holds the `Semantics` a host runs under, beside its effect and foreign bindings. The stage's IR crate
+was built as `xir`, not `compile`. Line citations below are from the 2026-12-24 draft and may have
+moved.
+
 ## Decided so far
 
 The maintainer answered on #1635, 2026-12-24 and 2026-12-25.
@@ -14,9 +21,9 @@ The maintainer answered on #1635, 2026-12-24 and 2026-12-25.
 | Question | Answer |
 |---|---|
 | Is call depth something programs observe? | **Not the concern.** The concern is the **semantics extension for backtraces**: what a backtrace means once tail calls drop frames. The reference is **SICP**. |
-| Which evaluators get tail calls? | **The machine:** an option of the environment binding. **The recursion:** also an option, for speed; it may later need its own implementation. The recursion stays (2026-12-25). |
+| Which evaluators get tail calls? | **The machine:** a field of `Semantics`, which `Env` carries (`Semantics.tail`). **The recursion:** also an option, for speed; it may later need its own implementation. The recursion stays (2026-12-25). |
 | A switch? | **Host-only, off by default**, and off in `difftest` and the reference profile. |
-| Where does the switch live? | In **one structure specifying runtime semantics**, which `Limits` becomes (#1688). The backtrace record is part of the same structure. |
+| Where does the switch live? | In **one structure specifying runtime semantics**, which `Limits` becomes (#1688): as built, `Semantics`, carried by `Env`. The switch is `Semantics.tail.on`; the backtrace record's K is `Semantics.tail.keep`. |
 | Where do the analysis and rewrites live? | **In a separate compiler stage, not in the parser or lowering**: "adding compilation steps implies a non-trivial compiler mechanic". Lowering stays a faithful port of Julia's lowering. #745's `#self#` stays in lowering, as Julia does it. |
 | A compile-time rewrite to jumps? | **Waits for the backend** (RFC 06's types, #353's seam). It then becomes a pass in that stage. |
 | What the stage produces | **An IR with its own node kinds**, not flags. A tail call becomes a node. |
@@ -304,8 +311,8 @@ extended kinds. `ir_parity` (#368) keeps comparing lowering's `CodeInfo` with Ju
 3. **The switch.** `run_program` lowers, then `embed`s, then the evaluators run `XCode`, and
    `Process.bodies` holds `XCode`. The old `CodeInfo` roots become `run_x ∘ embed`, kept until no caller
    needs them. Reflection (`code_lowered`) keeps showing lowering's `CodeInfo`.
-4. **The first new kind.** `tail_call`, with the `mark_tails` pass and tail moves under the runtime
-   switch.
+4. **The first new kind.** `tail_call`, with the `mark_tails` pass and tail moves under
+   `Semantics.tail.on`.
 
 **Cost.** A one-time move of eval and its agreement proofs onto `XCode`, with mostly mechanical
 delegation, and two code types to keep. After that, each new kind costs only the `compile` crate and
@@ -394,14 +401,14 @@ pass reruns. This is LLVM's rule for analysis invalidation, in its plainest form
 ### How the proofs compose
 
 **The relation.** Every pass proves `Refines (pass c) c` (decided: one relation). For every process
-and runtime structure (#1688), running the output gives the same result and effects as running the
+and `Semantics`, running the output gives the same result and effects as running the
 input, whenever the input's run neither overflows nor runs out of fuel. That is "up to fuel and
 depth", the same relation as the evaluators' agreement.
 
 **Why passes chain.** The relation is a preorder: reflexive, and transitive. So a pipeline is proved
 pass by pass, and it chains after `lower-refines` and `embed`.
 
-**What `tail_call` means.** Its meaning depends on the runtime structure:
+**What `tail_call` means.** Its meaning depends on the `Semantics` the run is under:
 
 - **With tail calls off,** a `tail_call` runs exactly as `call`, so `mark_tails`' `Refines` is
   equality.
@@ -473,8 +480,8 @@ option drops frames, it keeps no record. A host that wants traces runs the machi
 
 ## The evaluator options
 
-- **The machine.** At a `tail_call` statement, when the runtime structure has tail calls on, the
-  callee replaces the running activation:
+- **The machine.** At a `tail_call` statement, when `Semantics.tail.on` holds, the callee replaces the
+  running activation:
   - nothing is pushed, and there is no depth check;
   - the slot's record carries over.
 
@@ -506,10 +513,10 @@ Epic **#1690**, milestone M10. One stacked PR per layer; each layer is blocked b
 |---|---|---|---|
 | 1 | #1691 | **The IR crate**, below eval: `XStmt` (`julia : Stmt`), `XCode`, `embed`, `erase`, `erase (embed c) ≡ c` | — |
 | 2 | #1692 | **Eval runs `XCode` beside `CodeInfo`.** `s_step_x` and the `XCode` roots of both evaluators, by delegation; `run_x (embed c) ≡ run c`; `Agree` over `XCode`. The `CodeInfo` evaluators still run everything. *As built:* after #2191's pivot (#2413) the evaluators run `XCode` natively, so the `XCode` roots became compatibility names for the native ones; #2414 removed them, with `run_x (embed c) ≡ run c`. | — |
-| 3 | #1693 | **The switch-over.** `run_program` lowers, `embed`s and runs `XCode`; `Process.bodies` holds `XCode`; the old roots become `run_x ∘ embed`; the end-to-end theorem chains `lower-refines` and `embed`. Reflection keeps lowering's `CodeInfo`. *As built* (#2191, #2413): the native roots run `XCode` under their old names; no `run_x ∘ embed` remains (#2414). | — |
-| 4 | #1695 | **The passes crate**, above eval: the `Refines` preorder; `tail_at` and `tail_at-sound` (`trivial-suffix`) | — |
+| 3 | #1693 | **The switch-over.** `run_program` lowers, `embed`s and runs `XCode`; `Process.bodies` holds `XCode`; the old roots become `run_x ∘ embed`; the end-to-end theorem chains `lower-refines` and `embed`. Reflection keeps lowering's `CodeInfo`. *As built:* the two switches this row names were made by #2191's pivot (#2413): the native roots run `XCode` under their old names, `Process.bodies` holds `XCode`, and no `run_x ∘ embed` remains (#2414). #1693 itself is still open, under a proposed re-scope (a comment on #1693, from #2191's plan, §7): it becomes the stage's own switch-over, where `run_program` calls the stage's `compile : Semantics → CodeInfo → XCode` (the identity pipeline, `embed`, until a pass exists) in place of `embed`, and the end-to-end theorem chains each pass's relation. So re-scoped, it needs layer 4. | — |
+| 4 | #1695 | **The passes crate**, above eval: the `Refines` preorder; `tail_at` and `tail_at-sound` (`trivial-suffix`). *Proposed* (#3687): the relation every pass proves is #3908's, the E-plan's pass relation, so this layer keeps the crate and `tail_at`. | — |
 | 5 | #1696 | **The `tail_call` node**, which keeps its suffix and runs as `call`; the `mark_tails` pass; `mark_tails-sound`; `Refines` as equality | — |
-| 6 | #1697 | **Tail moves on the machine** under the runtime option; the record (last 5, and a count) per slot; `trace`; `tail-sim`, `trace-tail`, Clinger's bound | #1688 |
+| 6 | #1697 | **Tail moves on the machine** under `Semantics.tail.on`; the record (last 5, and a count) per slot; `trace`; `tail-sim`, `trace-tail`, Clinger's bound | #1688 |
 | 7 | #1698 | **The recursion's tail option**, without a record; agreement with the plain recursion and with layer 6 | #1688 |
 | 8 | #1699 | **Printed traces show the record** (`⋮ N tail calls (last 5: …)`); `stacktrace()` returns live frames; Relation-class comparison | #1544 |
 
@@ -532,7 +539,7 @@ None. Every question the RFC raised is answered in "Decided so far".
   tail-call rewrite.
 - **RFC 08 / ADR 0008** (fidelity): traces are Relation-class with tail calls on. #1655 belongs on RFC
   08's interpreted-against-compiled list.
-- **RFC 12** (limits and profiles) and **#1688** (one runtime-semantics structure): where the switch
-  and the record's `K` live.
+- **RFC 12** (limits and profiles) and **#1688** (one runtime-semantics structure): `Semantics`, where
+  the switch (`tail.on`) and the record's K (`tail.keep`) live.
 - **#745** (`#self#`, the same function): stays in lowering, and is the contract a later rewrite pass
   uses.
