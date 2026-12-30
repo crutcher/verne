@@ -21,7 +21,10 @@ pass's), or for the labelled linear form, which is `ir::linear`'s.
 | Item | What it is |
 |---|---|
 | `XStmt` | A statement of the stage's IR (`specs.XStmt`): `Julia(Stmt)`, a statement as lowering made it. `Show` shows it as `ir` does. |
-| `XCode` | The stage's code (`specs.XCode`): `code: Vec<XStmt>`, and `CodeInfo`'s other fields as they are (`slotnames`, `nargs`, `isva`, `site`). |
+| `XCode` | The stage's code (`specs.XCode`): `code: Vec<XStmt>`, `CodeInfo`'s other fields as they are (`slotnames`, `nargs`, `isva`, `site`), and `marks: Vec<Mark>` (#3912). |
+| `Mark` | What is proved of a body (`specs.Mark`, #3912, layer E3 of #3687): its `effects`, why (`basis`), the regime it holds under (`rely`), the `world` its proof read at, and what the proof read there (`reads`). Marks have no Julia meaning: `embed` makes none and `erase` drops them. |
+| `Effect`, `Rely`, `Basis` | A mark's parts, by name: an effect of eval's effect record (`Nothrow`, `Quiet`, `EffectFree`, `HeapKept`, `Footprint`, `WorldStable`, `HandlersKept`); a regime (`Lawful`, `AllWrote`); a basis (`Proved`; #3913 adds claimed notes). What each says of a run is eval's. |
+| `Reading` | One thing a mark's proof read, with what it found, to be found again at a frame's world: `LookedUp(ct, methods)`, a method lookup (the call's type, a Stage A handle, as `dispatch` takes it) and the bodies it found (none: a failed lookup; more than one: an ambiguity); `ReadGlobal(module, name, first)`, a global and the first world of the partition found (none: a failed read). A mark keyed by a world alone would survive a callee's redefinition (#3707). |
 | `embed(ci)` | `CodeInfo` into the stage's IR, equal to `specs.embed`: each statement as `Julia`, the other fields moved. Linear, and copies no statement. |
 | `embed_all(cs)` | A program's method bodies into the stage's IR, equal to `specs.embed_all`: each embedded, in order. |
 | `erase(x)` | Back to `CodeInfo`, equal to `specs.erase`: each statement as its Julia meaning (`erase_stmt`), the other fields moved. |
@@ -43,7 +46,8 @@ condition beside it.
 | `erase-embed` | `erase (embed c) ≡ c`, for every `CodeInfo`: `erase` is `embed`'s left inverse (`erase-embed-code` on the statements). |
 | `erase_all-embed_all` | The same on a program's method bodies: `erase_all (embed_all bs) ≡ bs`. |
 | `embed-injective` | `embed a ≡ embed b → a ≡ b`. |
-| `embed-erase` | On the Julia subset, `embed (erase x) ≡ x` (`embed-erase-code` on the statements). |
+| `embed-erase`, `embed-erase-unmarked` | On the Julia subset, `embed (erase x) ≡ unmarked x`, the code with its marks dropped (`embed-erase-code` on the statements); so `embed (erase x) ≡ x` when `x` has no mark. |
+| `marks-embed`, `erase-marks`, `erase-unmarked`, `julia_only-marks`, `stmt_at-marks`, `well_formed-marks` | Marks have no Julia meaning (#3912): `embed` makes none, and `erase`, the Julia subset, statements by place and well-formedness don't read them. |
 | `embed-julia_only` | `embed`'s image is in the Julia subset (`embed-julia_code`). |
 | `embed-length`, `embed-at` | `embed` keeps the length, and statement `i` of the embedded code is `at_map julia` of statement `i`. |
 | `erase-length`, `erase-at` | The same for `erase`, with `at_map erase_stmt`. |
@@ -59,8 +63,9 @@ condition beside it.
   Both functions end and never panic.
 - **Tests:** `src/tests.rt` (`bazel test //crates/verne/xir:xir_test`) runs a method's hand-built
   code (a branch, slots, a vararg, a site) through `embed` and `erase` and gets it back field by field,
-  with `well_formed`'s verdict kept; checks that `embed` puts each statement in place as `Julia`; and that
-  `embed_all` keeps the bodies' order and fields.
+  with `well_formed`'s verdict kept; checks that `embed` puts each statement in place as `Julia`; that
+  `embed_all` keeps the bodies' order and fields; and that `embed` makes no mark and a marked body erases
+  to the code it came from.
 - **Laws:** [`laws`](laws) checks the round trip on lowering's output: every top-level statement of
   the run corpus with its method bodies, and 2000 generated programs.
 - **Runs alike after a round trip** (#1692), in the same package: on each evaluator, lowering's code
