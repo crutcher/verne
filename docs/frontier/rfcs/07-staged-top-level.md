@@ -1,8 +1,8 @@
 # RFC 07: Which definitions each step of a file sees
 
-> **Adopted by the maintainer on 2026-12-27.** Third version, against `main` at `e287c9f27`; what it says
-> of new globals and world numbers is as of `4d69d33fc`. It replaces [the first][v1] and [the second][v2]. Tracking
-> issue: #948.
+> **Adopted by the maintainer on 2026-12-27.** Decision 1 departs from Julia 1.14 as [case 0017][case] of ADR 0001.
+> Third version, against `main` at `e287c9f27`; what it says of globals and world numbers is as of `4d69d33fc`. It
+> replaces [the first][v1] and [the second][v2]. Tracking issue: #948.
 
 *Julia means 1.14.0-rc2; the examples give the same on rc1. **Proved**: accepted by AnTT, without holes, about our
 model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of definitions. It
@@ -55,8 +55,10 @@ So a unit, a block and a file differ:
 The code that comes out runs in the newest world. That is why the second number is always `2`.
 
 **The first row is a bug of 1.14** (#3060). [The manual][manual] says that the start of every top-level statement
-raises the world. 1.12 and 1.13 do that, and so does rc2 with its older lowerer. The third row is another matter: a
-block is one statement, and the manual doesn't rule out one world for all its macros.
+raises the world. 1.12 and 1.13 do that, and so does rc2 with its older lowerer. The cause is known: when an expansion
+is a `toplevel`, the iterator goes on [with the world that it already has][kept]. A copy of it that reads the newest
+world there prints `2` (ran). [Case 0017][case] has the details. The third row is another matter: a block is one
+statement, and the manual doesn't rule out one world for all its macros.
 
 ## When a later line sees what a file defined
 
@@ -118,8 +120,8 @@ and how `Base` itself starts.
 - **Annotation macros go by their spelling as well** (#3030), and a macro that fails in a method that nobody calls goes
   unnoticed (#3064).
 - **A new global** moves the running code to the newest world. In `x = (g(); f())` that happens after
-  `g()` and before `f()`, in rc2 and [on `main`][place] (#3538). `main` also has the global that is declared but has no
-  value yet (#3732, #3733).
+  `g()` and before `f()`, in rc2 and [on `main`][place] (#3538). `main` has [one kind of global][kinds], as rc2
+  does: a type, which is `Any` if none is given, and perhaps a value (#3728).
 - **The numbers of worlds** needn't be Julia's. Two runs count as the same if their worlds come in the same order and
   move on at the same places ([the rule][rename], proved in #3540 for the machine and both tree evaluators, under a
   binding that sees only the order). A program can read the number: `Base.get_world_counter()` gives [what the binding
@@ -129,8 +131,9 @@ and how `Base` itself starts.
 ## Decisions
 
 1. **Every top-level statement is expanded in the newest world,** wherever it stands, also as a part of a returned
-   `toplevel`. This departs from 1.14 under ADR 0001: the bug is shown and recorded, and the repair is what the manual
-   says. It is simpler too. The case goes into `variants/` with #1448.
+   `toplevel`. This departs from 1.14, whose behaviour is a proven bug: #3060. It meets ADR 0001's four conditions in
+   [case 0017][case], and the repair is what the manual says. It is simpler too. #1448 builds it, with a test that holds
+   rc2's answer beside ours.
 2. **Within one statement all macros share one world,** as in 1.14, also those in the code that a macro returns, because
    the lowerer is written so and nothing speaks against it. Only the parts of a returned `toplevel` are statements of
    their own, by decision 1.
@@ -161,7 +164,7 @@ global. Where Verne no longer has a name's old entry, it can refuse (code R1565,
 | **4. Macros,** #1448 | the first example prints `2 2` in the module and in the file, and `1 2` in the block |
 
 We bring the model, which still copies the first row, its generator, and ten programs in the form of `tests/conformance`.
-Two of the ten hold rc2's answer to that row, and become the case in `variants/`.
+Two of the ten hold rc2's answer to that row, and become the test of case 0017 with #1448.
 
 ## Alternatives
 
@@ -173,7 +176,10 @@ Two of the ten hold rc2's answer to that row, and become the case in `variants/`
 [names]: https://github.com/crutcher/verne/blob/ea3f8a2bd/docs/frontier/names/README.md
 [loading]: https://github.com/crutcher/verne/blob/ea3f8a2bd/docs/frontier/loading/README.md
 [eval]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/JuliaLowering/src/eval.jl#L847-L881
-[manual]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/doc/src/manual/worldage.md
+[manual]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/doc/src/manual/worldage.md?plain=1#L83-L86
+[kept]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/JuliaLowering/src/eval.jl#L100-L128
+[case]: ../../../variants/0017-macro-world.md
+[kinds]: https://github.com/crutcher/verne/blob/4d69d33fc/docs/design/world-age.md?plain=1#L203-L208
 [lower]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/JuliaLowering/src/desugaring.jl#L2019-L2028
 [modules]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/modules.md#the-layers
 [world]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/world-age.md?plain=1#L163
