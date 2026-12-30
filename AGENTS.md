@@ -73,7 +73,7 @@ Run each of these, difftest and presubmit through `tools/shell/quiet.sh` (`tools
 build //crates/GROUP/NAME`): it prints only errors, open goals, failures and `did NOT complete`, then one
 line with the full log's path. Every line you read is read again on each later call (#2818).
 
-**Memory is shared.** At most two Bazel builds run at once on the machine: `tools/bazel`, which bazelisk
+**Memory is shared.** At most the machine's slot count (`~/.cache/verne/bazel-slots/slots`; 3 on the maintainer's machine since 2026-12-30, 2 if unset) Bazel builds run at once on the machine: `tools/bazel`, which bazelisk
 runs in place of Bazel, makes the others wait for a slot. A probe of a limit (deep nesting, deep calls,
 a large input) runs under `tools/shell/probe.sh`, capped at 1 GB: measure small and extrapolate, never
 push a binary to its full stack. Both came after the OOM killer ended a session (2026-12-24).
@@ -85,7 +85,7 @@ and contributor reads the same list (the maintainer, 2026-12-28, #3448: "Solutio
 into the repo, not local memory").
 
 **Run them with one command:** `tools/shell/layer_check.sh --crates GROUP,...` builds and tests the
-crates touched (with the conformance tests, the drivers and the cli), then runs the static presubmit,
+crates touched (with the conformance tests, the drivers, the cli and the `verne` binary), then runs the static presubmit,
 difftest, binary_check and `julia_tests.ts check`, and prints one compact table; the whole logs go
 under `build/layer_check/` (#3448; `--plan` lists the steps, `--skip`/`--only` pick them, and
 `tools/typescript/src/layer_check.ts`'s header lists the options). Read a log only for a step that
@@ -125,8 +125,8 @@ only the steps that failed.
 ## Sharing the machine and the repository
 
 - **Address other agents by role, never by id.** The live agents are in one map,
-  `scratch/agents.tsv` in the main checkout (`role<TAB>id`; roles `coordinator`, `lane-1`, `lane-2`,
-  `T1`–`T4`, `tool-1`). Resolve the role in the same turn as each message
+  `scratch/agents.tsv` in the main checkout (`role<TAB>id`; roles such as `coordinator`, `rework`
+  (the serial lane, 2026-12-29 to 2026-12-30), `lane-1`, `T1`–`T4`, `tool-1`; `lane-2` retired on 2026-12-29). Resolve the role in the same turn as each message
   (`awk -F'\t' '$1=="ROLE"{print $2}' scratch/agents.tsv`); a role marked `-` has no live agent, so
   message the coordinator. Don't keep ids in briefs, messages or memory: a message to a finished
   agent wakes it into a worktree that may now be someone else's ([META_CYCLE.md](docs/META_CYCLE.md),
