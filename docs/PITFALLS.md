@@ -46,6 +46,10 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A lemma's existential witness is opaque to another lemma** (#3540 B4, the trees, part 2): a `pub` lemma
+  is not unfolded elsewhere, so `(tree-replay …).0` is not the `Over.taken (reval-over …).1` it was built from,
+  and a second lemma about the same witness can't meet it (one build cycle). When callers will combine
+  facts about a witness, name it (`abbrev pub tree_taken …`) and state the lemma at that name, not under `×`.
 - **A spec that looks a literal up in a generated table runs the tactic out of steps when the table
   grows.** `uh.ids_of` called `index_flat` over `prelude_methods`' heads, and `arg_ids`'s `bytes "Tuple"`
   made the tactic walk the table: at 158 heads it fit, at 177 (#3398, two prelude methods added) `arg_ids`
