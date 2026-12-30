@@ -16,7 +16,8 @@ from std.Option use Option, some, none
 from Rattle.base.specs use fn_bare, fn_qualified, fn_in_base, TyRef
 from Rattle.eval.specs.BaseNames use is_base_export, is_func_export
 from Rattle.base.specs use Value, Values, vnil, vcons, ref, bool, symbol, module_v, function, typ, ty_a, ty_g, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, bigfloat, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
-from Rattle.base.specs use exception_kind
+from Rattle.base.specs use exception_kind, ptr, u64k
+from Rattle.types.types use builtins-INT64, builtins-UINT64
 from Rattle.base.types use values-ExceptionKind as ExceptionKind, Unsupported, Exhausted, StackOverflowError
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
@@ -425,13 +426,18 @@ args_for body vs = cond (co.isva body)
 -- ---- Dispatch, shared by both evaluators: a call gives a value, or a body to enter
 
 -- What a step asks the foreign binding (#2881): a foreign call's request, a new cell, whose handle the
--- binding picks (ADR 0010, case 0004), or the number of a version (#3540 B1: `Base.get_world_counter()`'s, of
--- the newest). It is what the recursion answers in place and what the machine's request record holds; it is
--- not `fx.Ask`, which carries what the binding sees (the cell's declaration and size, not its fields).
+-- binding picks (ADR 0010, case 0004), the number of a version (#3540 B1: `Base.get_world_counter()`'s, of
+-- the newest), or for a pointer (#3380 K2): the place a nonzero integer names, with the declaration and name
+-- of the `Ptr{T}` it is cast to (`ask_resolve`), or a cell's digits, with whether the integer is signed and
+-- the pointer's offset (`ask_address`). It is what the recursion answers in place and what the machine's
+-- request record holds; it is not `fx.Ask`, which carries what the binding sees (the cell's declaration and
+-- size, not its fields; an integer or a handle alone).
 pub data Asked : Type 0 where
   ask_call : Request → Asked
   ask_new : pr.Cell → Asked
   ask_world : ℕ → Asked
+  ask_resolve : ℕ → ℕ × List ℕ → Asked
+  ask_address : Bool → ℕ → ℕ → Asked
 
 -- What a call gives its statement: a value now, a method's body to enter, with its code (`b + 1` for the
 -- program's body `b`, as `code_at` counts) and the callee's first frame, or a question for the binding, whose
@@ -454,6 +460,30 @@ world_ask n (v ∷ vs) = false
 -- (`answered`), and the machine is left as it was.
 abbrev pub world_m : MS Machine Called
 world_m m = (done (asked (ask_world (newest (Machine.process m)))), m)
+
+-- `bitcast(Ptr{T}, k)` of an integer `k` (#3380 K2), the `Ptr{T}` named by the type `t` in the definitions
+-- `ds`: 0 is `C_NULL`, a pointer into no cell, pure (case 0007: "the null pointer is a value of its own");
+-- any other integer asks the binding what it names (`ask_resolve`). None for a `t` that is no `Ptr`'s.
+abbrev pub int_cast : pr.Defs → Value → ℕ → Option Called
+int_cast ds t k = elim (ptrs.ptr_type ds t) [
+  | some dn ↦ cond (eqb k 0) (some (ready (ptr dn.0 none 0 dn.1))) (some (asked (ask_resolve k dn)))
+  | none ↦ none
+]
+
+-- `bitcast(T, x)` as the binding's question (#3380 K2; ADR 0010 case 0007 as amended by Q2): `bitcast(Int, p)`
+-- or `bitcast(UInt, p)` of a pointer into cell `c` at offset `o` asks for `c`'s digits (`ask_address`); an
+-- `Int` or a `UInt` cast to a `Ptr{T}` is `int_cast`'s. None for any other cast, which the builtin answers.
+abbrev pub ptr_cast : pr.Defs → Value → Value → Option Called
+ptr_cast ds (typ (ty_a h) tn) (ptr d (some c) o pn) = cond (eqb h builtins-INT64) (some (asked (ask_address true c o)))
+  (cond (eqb h builtins-UINT64) (some (asked (ask_address false c o))) none)
+ptr_cast ds t (int k) = int_cast ds t k
+ptr_cast ds t (fixed u64k k) = int_cast ds t k
+ptr_cast ds t x = none
+
+-- Builtin `n` on `vs`, when it is a pointer cast the machine answers itself or asks the binding (`ptr_cast`).
+abbrev pub ptr_called : pr.Defs → List ℕ → List Value → Option Called
+ptr_called ds n (t ∷ x ∷ []) = cond (ops.is_bitcast (b.op_of n)) (ptr_cast ds t x) none
+ptr_called ds n vs = none
 
 -- The callee's first frame: slot 1 the function, then the arguments, the rest undefined; no statement
 -- run; at version `w`, its caller's.
@@ -1062,11 +1092,15 @@ abbrev pub made_reach : List pr.Seal → pr.Defs → List Global → List ℕ �
 made_reach ss defs gs n vs = (nt.progs_in (pr.Defs.decls defs) vs || b.refs_in vs) && not (core_prim n) && made_any ss gs
 
 -- The builtin's own call: its value, or its error unless `hidden` refuses it, or, where it defers, Base's
--- source's method (#2065); `Base.get_world_counter()` the binding's world ask (#3540 B1).
+-- source's method (#2065); `Base.get_world_counter()` the binding's world ask (#3540 B1), and a pointer
+-- cast the machine's own or the binding's (`ptr_called`, #3380 K2).
 abbrev pub builtin_run : Option (List Code) → List ℕ → List Value → MS Machine Called
-builtin_run bs n vs m = cond (world_ask n vs) (world_m m) (elim (invoke n vs m).0 [
-    | done v ↦ (done (ready v), (invoke n vs m).1)
-    | stop e ↦ settled bs n vs (hidden n e (invoke n vs m).1)
+builtin_run bs n vs m = cond (world_ask n vs) (world_m m) (elim (ptr_called (defs_of (Machine.process m)) n vs) [
+    | some c ↦ (done c, m)
+    | none ↦ elim (invoke n vs m).0 [
+        | done v ↦ (done (ready v), (invoke n vs m).1)
+        | stop e ↦ settled bs n vs (hidden n e (invoke n vs m).1)
+      ]
   ])
 
 -- A builtin's call on values with the program's methods in mind (#2064): its value, or its error unless
@@ -1358,8 +1392,10 @@ grant c dst other m = (stop (refused 4831), m)
 
 -- What a step asked, answered by the foreign binding's model `fa.0` from its state: a call's reply taken
 -- (`took`) and its value delivered to `dst`, a refusal halting, naming the entry; a new cell's reply taken by
--- `grant`; a version's number delivered as a `UInt64`, any other reply refused (`fx.world_outcome`, R4833).
--- A heap past 32-bit handles holds no more cells, which isn't supported: then the binding isn't asked. The
+-- `grant`; a version's number delivered as a `UInt64`, any other reply refused (`fx.world_outcome`, R4833);
+-- an integer's place delivered as a pointer into a cell of the heap, or into none (`fx.resolved`), a cell's
+-- digits plus the pointer's offset as its integer (`fx.addressed`), any other reply refused (R4834). Neither
+-- pointer ask changes the heap. A heap past 32-bit handles holds no more cells, which isn't supported: then the binding isn't asked. The
 -- answer is a `State S` action on the pair's second part, and the taking and the delivery actions on its
 -- first.
 abbrev pub answered : {S : Type 0} → Answers S → Asked → Dest → MS (Machine × S) Control
@@ -1373,6 +1409,12 @@ answered fa (ask_call q) dst ms =
 answered fa (ask_world v) dst ms =
   ((replied dst (fx.world_outcome (fa.0 ms.1 (fx.world v)).0) ms.0).0,
    ((replied dst (fx.world_outcome (fa.0 ms.1 (fx.world v)).0) ms.0).1, (fa.0 ms.1 (fx.world v)).1))
+answered fa (ask_resolve k dn) dst ms =
+  ((replied dst (fx.resolved (heap_end ms.0) k dn (fa.0 ms.1 (fx.resolve k)).0) ms.0).0,
+   ((replied dst (fx.resolved (heap_end ms.0) k dn (fa.0 ms.1 (fx.resolve k)).0) ms.0).1, (fa.0 ms.1 (fx.resolve k)).1))
+answered fa (ask_address sg c o) dst ms =
+  ((replied dst (fx.addressed sg o (fa.0 ms.1 (fx.address c)).0) ms.0).0,
+   ((replied dst (fx.addressed sg o (fa.0 ms.1 (fx.address c)).0) ms.0).1, (fa.0 ms.1 (fx.address c)).1))
 
 -- An action on the drivers' state, run with the refusing binding, its counter from the heap's length (#2881:
 -- the refusing binding allocates by counting, so its state is the next handle, which `grant` checks is the

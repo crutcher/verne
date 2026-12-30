@@ -16,14 +16,14 @@ use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
 use crate::store;
-use crate::foreign::{call_request, copy_buffers, entry_name, global_request, taken, world_outcome, Alloc, Foreign, Refusing, Reply, Request};
+use crate::foreign::{addressed, call_request, copy_buffers, entry_name, global_request, resolved, taken, world_outcome, Alloc, Foreign, Refusing, Reply, Request};
 use crate::process::{assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
 use crate::binding::{Binding, Env, Wrote};
 use dispatch::{dispatch_cached, new_cache, static_slots, Dispatched};
 use semantics::profile::Semantics;
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, typeof_value};
-use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, FUNCTION, NUMBER, TYPENAME_COUNT, TYPENAME_REF, TYPENAME_VAL};
+use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, FUNCTION, INT64, NUMBER, TYPENAME_COUNT, TYPENAME_REF, TYPENAME_VAL, UINT64};
 use types::flags::decl_abstract;
 use types::order::struct_flags;
 use types::{intern, nominal_le, Decl, Node, NO_WRAPPER};
@@ -2787,12 +2787,16 @@ impl Model for Dest {
 }
 
 /// What a step asks the foreign binding (`spec.Asked`, #2881): a foreign call's request, a new cell, whose
-/// handle the binding picks (ADR 0010, case 0004), or a version's number (#3540 B1).
+/// handle the binding picks (ADR 0010, case 0004), a version's number (#3540 B1), or for a pointer (#3380 K2)
+/// the place a nonzero integer names, with the `Ptr{T}`'s declaration and name, or a cell's digits, with
+/// whether the integer is signed and the pointer's offset.
 #[derive(Drop)]
 pub enum Asked {
     Call(Request),
     New(Cell),
     World(u64),
+    Resolve(u64, (u32, Vec<u8>)),
+    Address(bool, u32, u64),
 }
 
 impl Model for Asked {
@@ -2800,6 +2804,63 @@ impl Model for Asked {
     ghost Call = { spec.ask_call };
     ghost New = { spec.ask_new };
     ghost World = { spec.ask_world };
+    ghost Resolve = { spec.ask_resolve };
+    ghost Address = { spec.ask_address };
+}
+
+/// `bitcast(Ptr{T}, k)` of an integer `k` (`spec.int_cast`, #3380 K2), the `Ptr{T}` named by the type `t`: 0
+/// is `C_NULL`, a pointer into no cell, pure; any other integer asks the binding what it names. None for a
+/// `t` that is no `Ptr`'s.
+fn int_cast(ds: &Defs, t: &Value, k: u64) -> Option<Called>
+    ensures { result ≡ spec.int_cast ds.now t.now k }
+{
+    match crate::pointers::ptr_type(ds, t) {
+        Some((d, n)) => {
+            if k == 0 {
+                Some(Called::Ready(Value::Ptr(d, 0, Box::new((None, n)))))
+            } else {
+                Some(Called::Asked(Box::new(Asked::Resolve(k, (d, n)))))
+            }
+        }
+        None => None,
+    }
+}
+
+/// `bitcast(T, x)` as the binding's question (`spec.ptr_cast`, #3380 K2): `bitcast(Int, p)` or
+/// `bitcast(UInt, p)` of a pointer into a cell asks for the cell's digits; an `Int` or a `UInt` cast to a
+/// `Ptr{T}` is `int_cast`'s. None for any other cast, which the builtin answers.
+fn ptr_cast(ds: &Defs, t: &Value, x: &Value) -> Option<Called>
+    ensures { result ≡ spec.ptr_cast ds.now t.now x.now }
+{
+    match x {
+        Value::Ptr(_, o, p) => {
+            if let Some(c) = p.0 {
+                if let Value::Type(TyRef::TyA(h), _) = t {
+                    if *h == INT64 {
+                        return Some(Called::Asked(Box::new(Asked::Address(true, c, *o))));
+                    }
+                    if *h == UINT64 {
+                        return Some(Called::Asked(Box::new(Asked::Address(false, c, *o))));
+                    }
+                }
+            }
+            None
+        }
+        Value::Int(k) => int_cast(ds, t, *k),
+        Value::UInt64(k) => int_cast(ds, t, *k),
+        _ => None,
+    }
+}
+
+/// Builtin `n` on `vs`, when it is a pointer cast the machine answers itself or asks the binding
+/// (`spec.ptr_called`, #3380 K2).
+fn ptr_called(ds: &Defs, n: &[u8], vs: &[Value]) -> Option<Called>
+    ensures { result ≡ spec.ptr_called ds.now n.now vs.now }
+{
+    if vs.len() == 2 && crate::ops::is_bitcast(builtins::op_of(n)) {
+        return ptr_cast(ds, &vs[0], &vs[1]);
+    }
+    None
 }
 
 /// Where control goes after a statement (`spec.SControl`): on, into a method's body, or to the binding
@@ -3342,6 +3403,10 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) 
     // `Base.get_world_counter()`: the binding's world ask (#3540 B1).
     if world_ask(n, vs) {
         return world_m(m);
+    }
+    // A pointer cast: the machine's own value, or the binding's ask (#3380 K2).
+    if let Some(c) = ptr_called(store::defs_of(&m.process), n, vs) {
+        return SValued::Done(c);
     }
     match invoke(n, vs, m) {
         Valued::Done(v) => SValued::Done(Called::Ready(v)),
@@ -4065,8 +4130,9 @@ fn grant(c: Cell, dest: Dest, r: Reply, m: &mut Machine) -> Stepped
 /// What a step asked, answered by the binding `env` (`spec.answered`): a call's reply taken (`foreign::taken`:
 /// what it wrote into the request's buffers written back into the heap) and its value delivered to `dest`, a
 /// refusal halting, naming the entry; a new cell's reply taken by `grant`; a version's number delivered as a
-/// `UInt64`, any other reply refused (`foreign::world_outcome`, R4833). The binding's state is its own: only
-/// `env.call`, `env.alloc` and `env.world` change it.
+/// `UInt64`, any other reply refused (`foreign::world_outcome`, R4833); an integer's place delivered as a
+/// pointer (`foreign::resolved`) and a cell's digits plus the offset as an integer (`foreign::addressed`), any
+/// other reply refused (R4834). The binding's state is its own: only its methods change it.
 fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) -> Stepped
     ensures { result ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).1.0 }
@@ -4092,6 +4158,18 @@ fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) 
             }
         }
         Asked::World(v) => match world_outcome(env.world(v)) {
+            Outcome::Ok(x) => deliver(dest, x, m),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
+        Asked::Resolve(k, dn) => {
+            let e = store::heap_of(&m.process).len();
+            let (d, n) = dn;
+            match resolved(e, k, d, n, env.resolve(k)) {
+                Outcome::Ok(x) => deliver(dest, x, m),
+                Outcome::Thrown(y) => Stepped::Fail(y),
+            }
+        }
+        Asked::Address(sg, c, o) => match addressed(sg, o, env.address(c as u64)) {
             Outcome::Ok(x) => deliver(dest, x, m),
             Outcome::Thrown(e) => Stepped::Fail(e),
         },

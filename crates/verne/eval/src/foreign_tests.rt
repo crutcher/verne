@@ -5,7 +5,7 @@ use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 
 use base::values::{Exception, Outcome, Value};
 use crate::eval_ir::{eval_ir_with, s_eval_ir_with, Run};
-use crate::foreign::{call_request, cell_bytes, codec_cell, decode, global_request, outcome_of, taken, world_outcome, Alloc, Buffer, Foreign, Poking, Ranking, Refusal, Refusing, Reply, Request, Shifting, Write};
+use crate::foreign::{addressed, call_request, cell_bytes, codec_cell, decode, digits, global_request, outcome_of, resolve_by, resolved, taken, world_outcome, Alloc, Buffer, Foreign, Moving, Poking, Ranking, Refusal, Refusing, Reply, Request, Shifting, Write};
 use crate::process::{add_decl, start, start_defs, Cell, Defs, Event, Process};
 use crate::store;
 use ir::{CodeInfo, Module, Operand, Stmt};
@@ -60,6 +60,8 @@ fn kind(r: &Reply) -> u8 {
         Reply::Threw(_) => 5,
         Reply::OutOfMemory => 6,
         Reply::Number(_) => 7,
+        Reply::Pointed(_, _) => 8,
+        Reply::Unmapped => 9,
         Reply::Granted(h) => {
             if *h < 200 {
                 10 + *h as u8
@@ -611,6 +613,78 @@ fn the_ranking_binding_numbers_versions_by_their_order() -> u8
         let mut env = Ranking { tags: Vec::new(), next: 0 };
         let (r, _) = s_eval_ir_with(1000, &ci, start(), &mut env);
         expect_that_pure!(log, r, eq(Run::returned(Value::UInt64(1))));
+        Ok(())
+    }).finish()
+}
+
+/// A reply's place, if it is a cell's: its handle and offset.
+fn place_of(r: &Reply) -> Option<(u64, u64)> {
+    match r {
+        Reply::Pointed(h, o) => Some((*h, *o)),
+        _ => None,
+    }
+}
+
+/// A reply's number, if it is one.
+fn number_in(r: &Reply) -> Option<u64> {
+    match r {
+        Reply::Number(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// The pointer asks (#3380 K2): the stock digits give handle `h` the region from `(h + 1) · 2^32`, aligned
+/// to 16, and resolving inverts them among the handles below the counter (none past it, below the first region
+/// or past the last); the stock bindings answer so, and the moving binding moves every integer up by its
+/// `by`. Eval takes a place in a cell of its heap as a pointer into it, unmapped as a pointer into no cell at the
+/// integer, and a number plus the offset as the integer; any other reply, or a handle past the heap, is
+/// refused (R4834), and neither reply is a call's (R4815).
+#[test]
+#[partial]
+fn pointers_are_asked_of_the_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let r32: u64 = 4294967296;
+        expect_that_pure!(log, digits(0), eq(r32));
+        expect_that_pure!(log, digits(5), eq(6 * r32));
+        expect_that_pure!(log, digits(5) % 16, eq(0u64));
+        expect_that_pure!(log, digits(4294967294), eq(4294967295 * r32));
+        expect_that_pure!(log, digits(4294967295), eq(0u64));
+        expect_that_pure!(log, place_of(&resolve_by(3, digits(2) + 8)), eq(Some((2u64, 8u64))));
+        expect_that_pure!(log, place_of(&resolve_by(3, digits(0))), eq(Some((0u64, 0u64))));
+        expect_that_pure!(log, kind(&resolve_by(2, digits(2))), eq(9u8));
+        expect_that_pure!(log, kind(&resolve_by(3, 5)), eq(9u8));
+        expect_that_pure!(log, kind(&resolve_by(usize::MAX, u64::MAX)), eq(8u8));
+        let mut env = Refusing { next: 3 };
+        expect_that_pure!(log, number_in(&env.address(2)), eq(Some(digits(2))));
+        expect_that_pure!(log, place_of(&env.resolve(digits(1) + 16)), eq(Some((1u64, 16u64))));
+        expect_that_pure!(log, env.next, eq(3usize));
+        let mut env = Poking { next: 3 };
+        expect_that_pure!(log, place_of(&env.resolve(digits(1) + 16)), eq(Some((1u64, 16u64))));
+        let mut env = Shifting { next: 3, by: 1000 };
+        expect_that_pure!(log, number_in(&env.address(2)), eq(Some(digits(2))));
+        let mut env = Ranking { tags: Vec::new(), next: 3 };
+        expect_that_pure!(log, place_of(&env.resolve(digits(2) + 1)), eq(Some((2u64, 1u64))));
+        let by: u64 = 1099511627776;
+        let mut env = Moving { next: 3, by };
+        expect_that_pure!(log, number_in(&env.address(2)), eq(Some(digits(2) + by)));
+        expect_that_pure!(log, place_of(&env.resolve(digits(2) + by + 4)), eq(Some((2u64, 4u64))));
+        expect_that_pure!(log, kind(&env.resolve(digits(2))), eq(9u8));
+        expect_that_pure!(log, kind(&env.resolve(5)), eq(9u8));
+        let n = b"Ptr{Int64}".to_vec();
+        expect_that_pure!(log, resolved(3, 99, 7, n.clone(), Reply::Pointed(2, 8)), eq(Outcome::Ok(Value::Ptr(7, 8, Box::new((Some(2), n.clone()))))));
+        expect_that_pure!(log, resolved(2, 99, 7, n.clone(), Reply::Pointed(2, 8)), eq(Outcome::Thrown(Exception::Refused(4834))));
+        expect_that_pure!(log, resolved(3, 99, 7, n.clone(), Reply::Unmapped), eq(Outcome::Ok(Value::Ptr(7, 99, Box::new((None, n.clone()))))));
+        expect_that_pure!(log, resolved(3, 99, 7, n.clone(), Reply::Number(1)), eq(Outcome::Thrown(Exception::Refused(4834))));
+        expect_that_pure!(log, addressed(true, 8, Reply::Number(digits(2))), eq(Outcome::Ok(Value::Int(digits(2) + 8))));
+        expect_that_pure!(log, addressed(false, 8, Reply::Number(u64::MAX)), eq(Outcome::Ok(Value::UInt64(7))));
+        expect_that_pure!(log, addressed(false, 0, Reply::Unmapped), eq(Outcome::Thrown(Exception::Refused(4834))));
+        expect_that_pure!(log, outcome_of(&request(Some(b"jl_getuid")), Reply::Pointed(1, 2)), eq(Outcome::Thrown(Exception::Refused(4815))));
+        expect_that_pure!(log, outcome_of(&request(Some(b"jl_getuid")), Reply::Unmapped), eq(Outcome::Thrown(Exception::Refused(4815))));
         Ok(())
     }).finish()
 }

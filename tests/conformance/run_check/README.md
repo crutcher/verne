@@ -87,6 +87,10 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   Each ends with a value and prints the same, byte for byte, under both: the programs print only how two
   world ages compare. A program that prints its world ages shows their ranks (1, 2, 2, 3). The cli's binding
   stays the echoing one; the order-only binding is the tests' alone.
+- **A pointer's integer is the binding's** (#3380 K2; [`src/pointers.rt`](src/pointers.rt)): a program that
+  casts a pointer into a cell to `UInt` and back runs from Base's process by the machine through the refusing
+  binding (the stock digits) and the moving one (`eval::foreign::Moving`, the stock digits moved up by 2^40):
+  it prints another integer under each, and loads through the pointer it gets back under both.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
