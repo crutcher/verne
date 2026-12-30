@@ -83,8 +83,9 @@ caller has left. The [caller resumes][resume] with its own frame, and with the f
 called, whatever the call spent. The shared state is the one that the call left.
 
 [Recursion][rec] answers outside requests immediately. A [turn][turn] of the machine runs one
-instruction for one unit of fuel, or serves a saved request for free. So a host that wants to bound
-a whole run counts turns, not fuel (RFC 01). A binding's [refusal][halt] ends the run permanently.
+instruction for one unit of fuel, or serves a saved request for free. Bounding a statement together
+with all its calls means passing fuel through calls in every evaluator's specification (#664, not built); a host's count
+of turns is a tool beside that (RFC 01). A binding's [refusal][halt] ends the run permanently.
 
 ### Keep each print and its reply
 
