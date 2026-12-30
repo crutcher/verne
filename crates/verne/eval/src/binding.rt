@@ -3,7 +3,7 @@
 //! collecting binding, `Vec<Event>`. It was `process`'s `Observer`. And `Env`, what a host gives a run: its
 //! `Semantics`, the binding `B` for its effects, and the foreign binding `F` for its foreign calls.
 
-use crate::process::Event;
+use crate::process::{Event, Stream};
 use core::marker::Model;
 use semantics::profile::Semantics;
 
@@ -28,37 +28,38 @@ impl Model for Wrote {
 /// Where a run's events go as they happen (#921): the environment binding's operation for effects, which
 /// #367 put outside the interpreter. A run hands each step's events to it before its next step, so
 /// through a binding that writes them out they reach the outside at once, in order, on either evaluator.
-/// Its model is that of a foreign binding (ADR 0010, case 0003; the maintainer's decision on #3370): an
-/// answer to each event from a state of its own, `S`, which sees no process and no trace (`bd.Answer`).
-/// Only a write can fail (`others_wrote`), and a failed write's bytes that got out begin its own
-/// (`failed_prefix`). Hearing events is answering each in turn and keeping the state
-/// (`pr.hear_all (bd.heard_by answer)`); `tell` answers one. The collecting binding, a `Vec<Event>`, keeps
-/// the list, so it ends with the trace, and writes every event.
+/// Its model is that of a foreign binding (ADR 0010, case 0003; the maintainer's decision on #3370), recorded
+/// (#3370 item 4, the maintainer's decision C): a state of its own, `S`, which sees no process and no trace,
+/// and what it keeps of each exchange, `keep`: its regime (#3687 R1, `bd.Regime`), the replies it gives, and
+/// its state after each exchange, from its state, the event and the reply it gave (`bd.keeps`). A reply is
+/// in its regime at its state (`bd.reply_in`), so lawful (`bd.lawful`, the default regime, `bd.lawfully`): only a write
+/// fails, and a failed write's bytes that got out begin its own. A heard event is kept as written
+/// (`bd.taken`); `tell` gives one reply. A run is the run under the replies it was
+/// given (`bd.relay`, `bd.Relayed`), so a binding with no model (the binary's) needs none. The collecting
+/// binding, a `Vec<Event>`, keeps the list, so it ends with the trace, and writes every event.
 pub trait Binding {
     ghost S: { Type 0 };
 
     ghost state: { Self → S };
 
-    ghost answer: { bd.Answer S };
-
-    ghost others_wrote: { bd.OthersWrote answer };
-
-    ghost failed_prefix: { bd.FailedPrefix answer };
+    ghost keep: { bd.Keep S };
 
     fn hear(&mut self, events: Vec<Event>)
-        ensures { state self.new ≡ pr.hear_all (bd.heard_by answer) (state self.old) events };
+        ensures taken { state self.new ≡ pr.hear_all (bd.taken keep) (state self.old) events };
 
     fn tell(&mut self, e: Event) -> Wrote
-        ensures { (result, state self.new) ≡ answer (state self.old) e };
+        ensures kept { state self.new ≡ bd.keeps keep (state self.old) e result }
+        ensures fixed { result ≡ bd.reply_in keep (state self.old) e result };
 }
 
-/// The collecting binding (`bd.collect`): the events, kept in order (`pr.hear_all-append`), each written.
+/// The collecting binding: the events, kept in order (`pr.hear_all-append`), each written: its regime is
+/// `bd.all_wrote` (#3694).
 impl Binding for Vec<Event> {
     ghost S = { List Event };
 
     ghost state = { λ it. it };
 
-    ghost answer = { bd.collect };
+    ghost keep = { bd.kept_by bd.all_wrote (λ es e w. es ++ (e ∷ [])) };
 
     fn hear(&mut self, events: Vec<Event>) {
         let mut events = events;
@@ -82,4 +83,62 @@ pub struct Env<B, F> {
     pub semantics: Semantics,
     pub binding: B,
     pub foreign: F,
+}
+
+/// The failing binding (#3371; its state is `bd.Fails`): a test's environment whose writes to one stream fail, as
+/// writes to a pipe whose reader has closed do (`Failing::new(Stream::Stdout, 4294967264)`, rc2's
+/// `IOError("write: broken pipe (EPIPE)", -32)`). Each write to `stream` fails with `code`, none of its
+/// bytes out; every other event is written. It keeps every event it is told or hears, in order, in
+/// `events`, outside its model.
+#[derive(Drop)]
+pub struct Failing {
+    pub stream: Stream,
+    pub code: u32,
+    pub events: Vec<Event>,
+}
+
+impl Failing {
+    /// A binding whose writes to `stream` fail with `code`, having heard nothing.
+    pub fn new(stream: Stream, code: u32) -> Failing {
+        Failing { stream, code, events: Vec::new() }
+    }
+}
+
+/// Whether two streams are the same one (`bd.same_stream`).
+fn same_stream(a: Stream, b: Stream) -> bool
+    ensures { result ≡ bd.same_stream a b }
+{
+    match (a, b) {
+        (Stream::Stdout, Stream::Stdout) => true,
+        (Stream::Stderr, Stream::Stderr) => true,
+        _ => false,
+    }
+}
+
+impl Binding for Failing {
+    ghost S = { bd.Fails };
+
+    ghost state = { λ it. record { stream = it.stream; code = it.code } };
+
+    ghost keep = { bd.lawfully (λ s e w. s) };
+
+    fn hear(&mut self, events: Vec<Event>) {
+        let mut events = events;
+        self.events.append(&mut events);
+    }
+
+    fn tell(&mut self, e: Event) -> Wrote {
+        let w = match &e {
+            Event::Write(st, _) => {
+                if same_stream(self.stream, *st) {
+                    Wrote::Failed(Vec::new(), self.code)
+                } else {
+                    Wrote::Wrote
+                }
+            }
+            _ => Wrote::Wrote,
+        };
+        self.events.push(e);
+        w
+    }
 }

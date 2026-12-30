@@ -56,7 +56,11 @@ trap 'rm -rf "$work"' EXIT
 remember=${CONFORMANCE_REUSE:-0}
 : > "$work/ran"
 : > "$work/reused"
-surroundings='include\(|include_string|open\(|read\(|readlines\(|readdir\(|eachline\(|readchomp\(|@__DIR__|ENV\[|run\(|pwd\(|cd\(|isfile\(|ispath\(|ccall|Libc\.|getpid|time\(|time_ns\(|rand\(|randn\(|Random|gethostname|homedir\(|tempname\(|mktemp|DEPOT_PATH|LOAD_PATH|objectid\(|pointer'
+# Names, with or without a call, since a name can also be handed on: `"x" |> isfile`, `map(open, files)`.
+surroundings='@__DIR__|@__FILE__|@ccall|@time|@elapsed|@threads|@spawn|\b(include|include_string|evalfile|open|read|readline|readlines|readdir|readchomp|readlink|readuntil|readbytes|readavailable|readeach|eachline|countlines|walkdir|stat|lstat|mtime|ctime|filesize|isdir|isfile|islink|ispath|issocket|samefile|run|pipeline|pwd|cd|ccall|getpid|time|time_ns|now|today|rand|randn|randstring|shuffle|Random|gethostname|homedir|tempname|tempdir|mktemp|mktempdir|objectid|pointer|pointer_from_objref|displaysize|nthreads|threadid|ENV|ARGS|PROGRAM_FILE|DEPOT_PATH|LOAD_PATH|Libc|Sys|Threads|Dates)!?\b'
+# Whether a program mentions one of them, outside of lines that are a comment. No `grep -q` behind a pipe: it ends
+# early, and with pipefail that would count as "no".
+reads_surroundings() { grep -vE '^[[:space:]]*#([^=]|$)' "$1" | grep -E "$surroundings" > /dev/null; }
 if [ "$remember" = 1 ]; then
   store=${VERNE_REUSE_DIR:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/build/reuse}/julia-runs
   binary=$(readlink -f "${julia[0]}")
@@ -66,7 +70,7 @@ jl() {
   local mode=$1
   shift
   local source=${!#}
-  if [ "$remember" != 1 ] || grep -qE "$surroundings" "$source"; then
+  if [ "$remember" != 1 ] || reads_surroundings "$source"; then
     echo >> "$work/ran"
     if [ "$mode" = merged ]; then "${julia[@]}" "$@" 2>&1; else "${julia[@]}" "$@"; fi
     return
@@ -157,7 +161,7 @@ batch green "${greens[@]}"
 # tools/typescript/src/compare.ts applies them; tools/typescript/src/binary_check.ts applies them to
 # verne's side. `normal FILE [--merged]` is a run of FILE's output, normalised by FILE's modes.
 compare=(bun ../../tools/typescript/src/compare.ts)
-"${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl multi/*/main.jl > "$work/modes"
+"${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl broken_pipe/*.jl multi/*/main.jl > "$work/modes"
 normal() { "${compare[@]}" normalize "$@"; }
 has_mode() { awk -F '\t' -v f="$1" -v m="$2" '$1 == f && (" " $2 " ") ~ (" " m " ") { y = 1 } END { exit !y }' "$work/modes"; }
 merged() { has_mode "$1" merged; }
@@ -234,6 +238,20 @@ for source in syntax_errors/*.jl reports/*.jl; do
     { jl split "$source" 2> /dev/null || true; } > "$work/out"
     record_merged "$source" "$work/out"
   fi
+done
+
+# Programs whose writes to stdout fail (broken_pipe/README.md, #3371): each runs with stdout a pipe whose
+# reader has closed, so that each write to it fails as rc2's does (`IOError("write: broken pipe (EPIPE)",
+# -32)`), and its `.err` is all that it writes to stderr, by its modes. The pipe is a FIFO opened both ways,
+# then for writing, then closed for reading, so it has no reader before Julia starts. Not through `jl`:
+# remembering a run would put a file in the pipe's place.
+for source in broken_pipe/*.jl; do
+  fifo=$work/fifo
+  rm -f "$fifo"
+  mkfifo "$fifo"
+  exec 3<> "$fifo" 4> "$fifo" 3<&-
+  { "${julia[@]}" "$source" 2>&1 >&4 4>&- || true; } | normal "$source" | record "$source" "${source%.jl}.err"
+  exec 4>&-
 done
 
 # Multi-file programs (multi/README.md, #2355): a folder each, run as `julia main.jl` from inside it. Its

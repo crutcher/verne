@@ -46,6 +46,10 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A lemma's existential witness is opaque to another lemma** (#3540 B4, the trees, part 2): a `pub` lemma
+  is not unfolded elsewhere, so `(tree-replay …).0` is not the `Over.taken (reval-over …).1` it was built from,
+  and a second lemma about the same witness can't meet it (one build cycle). When callers will combine
+  facts about a witness, name it (`abbrev pub tree_taken …`) and state the lemma at that name, not under `×`.
 - **A spec that looks a literal up in a generated table runs the tactic out of steps when the table
   grows.** `uh.ids_of` called `index_flat` over `prelude_methods`' heads, and `arg_ids`'s `bytes "Tuple"`
   made the tactic walk the table: at 158 heads it fit, at 177 (#3398, two prelude methods added) `arg_ids`
@@ -109,6 +113,10 @@ belongs to.
   So the spec missed the tie at `2^-1075`, which rounds to even, to zero, and which Julia warns on
   (`0x1p-1075`). Before you call a survivor equivalent, check that the spec says what Julia does
   there.
+- **A generic impl's trait laws can't be exported from `proofs/Impls.antt`** (#3370, 15 minutes): for
+  `impl<T: Teller> Binding for Telling<T>` there is no importable name for `T-Teller`'s type, so give each
+  ghost member inline in the impl, `ghost keep = { λ h e w. … };`. A test file's impls owe the trait's
+  clauses too.
 - **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
 - **A file left out of the build passes silently:** a new proofs file needs its `pub mod` in
   `proofs/Lib.antt`.
@@ -495,7 +503,7 @@ a sibling layer, so the rule is what to do before handing off.
 - **Probes and builds share the machine's memory:** a session measuring `verne`'s stack with very deep
   nesting and calls, beside other agents' builds, filled it, and the OOM killer ended the session
   (2026-12-24). Run a limit probe under `tools/shell/probe.sh` (a 1 GB cgroup cap), measure at small
-  sizes and extrapolate. `tools/bazel` lets two Bazel builds run at once and queues the rest.
+  sizes and extrapolate. `tools/bazel` lets the machine's slot count (`~/.cache/verne/bazel-slots/slots`; 3 on the maintainer's machine since 2026-12-30, 2 if unset) Bazel builds run at once and queues the rest.
 - **Bazel colours its output, so `grep "^ERROR"` misses a failed build:** the line starts
   `\x1b[31m\x1b[1mERROR:`, the build looked clean, and the old binary ran (spill 053). Gate on the
   build's exit code (`bazel build … && ./bazel-bin/…`), or pass `--color=no` before grepping.
