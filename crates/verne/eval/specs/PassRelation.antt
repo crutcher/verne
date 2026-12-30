@@ -17,12 +17,18 @@
 --   renamed reply (`blind_call`, `blind_tell`, up to a relation on its states, as `EquivariantRun.Blind` has it
 --   for versions).
 -- - **The relation** (`Passes`): under every such binding, if the input's run ended, neither at a limit nor by a
---   refusal (`ended`), the output's run `Shrinks` it. Reflexive (`passes-refl`), and it composes, so passes chain
---   (`passes-trans`).
+--   refusal (`ended`), and was granted every cell it asked for (`all_granted`), the output's run `Shrinks` it.
+--   Reflexive (`passes-refl`), and it composes, so passes chain (`passes-trans`).
+-- - **Why every cell granted:** a failed allocation is an answer of the binding, not a limit. Once it throws an
+--   `OutOfMemoryError` (#3601), a program may catch that, and a pass that drops the cell drops the error. So a
+--   pass assumes that allocations succeed. That is asked of the run and not of the binding, as a counting binding
+--   fails at its last handle; one that keeps `Foreign.alloc_succeeds` grants every cell. `Lemmas.PassRelation`'s
+--   `probe-passes` needs the condition (`probe-fails`).
 --
 -- Not here:
 -- - A run that never ends: it allows any output (`unended-passes`), so a pass may drop a write that a program does
 --   before it loops forever. That takes a relation on the exchanges of a run that stopped at its fuel.
+-- - A run with a failed allocation: it allows any output, too (`failed-passes`).
 -- - A pass that adds cells: its map would be partial on both sides.
 -- - A cell's address or a world's number asked for, once an earlier cell or version is dropped: the reply holds
 --   the handle's digits or the version, and the relation keeps every reply's number as it is. It is too strict
@@ -32,7 +38,7 @@
 --   related, and reading the field afterwards tells them apart (`Lemmas.PassRelation`'s `fields-differ`). For a
 --   part of a program the process after the run has to be related, too.
 from Prim.Native.Nat use ℕ, ◌<◌
-from std.Bool use Bool, true, false
+from std.Bool use Bool, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌, map
 from std.Logic use ◌⊎◌, inl, inr
 from std.Option use Option, some, none, map as opt_map
@@ -329,6 +335,33 @@ fewer-trans s t (x ∷ xs) (y ∷ ys) (z ∷ zs) (inr a) (inl b) = inl (subst (D
 fewer-trans s t (x ∷ xs) (y ∷ ys) (z ∷ zs) (inr a) (inr b) =
   inr (sym (shift_exchange-after t s z) ∙ ap (shift_exchange s) b.0 ∙ a.0, fewer-trans s t xs ys zs a.1 b.1)
 
+-- ---- Every cell granted
+
+-- Whether an exchange isn't a failed allocation: what `Foreign.allocated` says of the reply, if it asked for a cell.
+abbrev pub cell_given : Exchange → Bool
+cell_given (asked (fx.alloc x) r) = fx.allocated r
+cell_given x = true
+
+abbrev pub all_granted : List Exchange → Bool
+all_granted [] = true
+all_granted (x ∷ xs) = cell_given x && all_granted xs
+
+cell_given-shift : (s : Shift) (x : Exchange) → cell_given (shift_exchange s x) ≡ cell_given x
+cell_given-shift s (asked (fx.alloc x) (fx.granted h)) = refl
+cell_given-shift s (asked (fx.alloc x) r) = refl
+cell_given-shift s x = refl
+
+-- A pass's output was granted every cell it asked for, if the input was.
+pub fewer-granted : (s : Shift) (xs ys : List Exchange) → Fewer s xs ys → all_granted xs ≡ true → all_granted ys ≡ true
+fewer-granted s [] [] f h = refl
+fewer-granted s [] (y ∷ ys) f h = elim f [ ]
+fewer-granted s (x ∷ xs) [] f h = refl
+fewer-granted s (x ∷ xs) (y ∷ ys) (inl f) h = fewer-granted s xs (y ∷ ys) f.1 (grind (h))
+fewer-granted s (x ∷ xs) (y ∷ ys) (inr f) h =
+  let k : cell_given y ≡ true = sym (cell_given-shift s y) ∙ ap cell_given f.0 ∙ grind (h) in
+  let l = fewer-granted s xs ys f.1 (grind (h)) in
+  grind (k, l)
+
 -- ---- One run after a pass
 
 -- A run that ended, neither at a limit (fuel, depth, `exhausted`) nor by a refusal: with a value, or with an
@@ -409,20 +442,26 @@ bound n h = record {
 
 -- `b` is what a pass may make of `a`, both from a process with `n` cells.
 abbrev pub Passes : ℕ → Run → Run → Type 1
-Passes n a b = (h : Host n) → ended (Interaction.ending (a (bound n h))) ≡ true → Shrinks n (a (bound n h)) (b (bound n h))
+Passes n a b = (h : Host n) → ended (Interaction.ending (a (bound n h))) ≡ true → all_granted (Interaction.exchanges (a (bound n h))) ≡ true
+  → Shrinks n (a (bound n h)) (b (bound n h))
 
 pub passes-refl : (n : ℕ) (a : Run) → Passes n a a
-passes-refl n a h e = shrinks-refl n (a (bound n h))
+passes-refl n a h e g = shrinks-refl n (a (bound n h))
 
 pub passes-trans : (n : ℕ) (a b c : Run) → Passes n a b → Passes n b c → Passes n a c
-passes-trans n a b c x y h e =
-  let l : Shrinks n (a (bound n h)) (b (bound n h)) = x h e in
+passes-trans n a b c x y h e g =
+  let l : Shrinks n (a (bound n h)) (b (bound n h)) = x h e g in
   shrinks-trans n (a (bound n h)) (b (bound n h)) (c (bound n h)) l
-    (y h (sym (ended-shift (Shrinks.shift l) (Interaction.ending (b (bound n h)))) ∙ ap ended (Shrinks.ending l) ∙ e))
+    (y h (sym (ended-shift (Shrinks.shift l) (Interaction.ending (b (bound n h)))) ∙ ap ended (Shrinks.ending l) ∙ e)
+      (fewer-granted (Shrinks.shift l) (Interaction.exchanges (a (bound n h))) (Interaction.exchanges (b (bound n h))) (Shrinks.fewer l) g))
 
 -- The limit of `ended`: a run that ends under no such binding, or only at a limit or by a refusal, allows any output.
 pub unended-passes : (n : ℕ) (a b : Run) → ((h : Host n) → ended (Interaction.ending (a (bound n h))) ≡ false) → Passes n a b
-unended-passes n a b u h q = grind (sym (u h) ∙ q)
+unended-passes n a b u h q g = grind (sym (u h) ∙ q)
+
+-- The limit of `all_granted`: so does a run with a failed allocation under every such binding.
+pub failed-passes : (n : ℕ) (a b : Run) → ((h : Host n) → all_granted (Interaction.exchanges (a (bound n h))) ≡ false) → Passes n a b
+failed-passes n a b u h q g = grind (sym (u h) ∙ g)
 
 -- ---- Equivalent runs
 
@@ -450,4 +489,4 @@ alike-shrinks n i j (ρ, h) = record {
 
 -- So an `Equivalent` output is one that a pass may make.
 pub equivalent-passes : (n : ℕ) (a b : Run) → Equivalent b a → Passes n a b
-equivalent-passes n a b q h e = alike-shrinks n (a (bound n h)) (b (bound n h)) (q (bound n h))
+equivalent-passes n a b q h e g = alike-shrinks n (a (bound n h)) (b (bound n h)) (q (bound n h))

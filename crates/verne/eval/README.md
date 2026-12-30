@@ -622,6 +622,21 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
 | `write-laid` | Fields at offsets that `types`' `lays` holds of are written: none begins before the last has ended. |
 | `le-le_bytes`, `length-le_bytes` | Bytes written little-endian (`hs.le_bytes`) read back (`hs.le`) as the word, at any offset. |
 
+## Exported lemmas (`lemmas/PassRelation.antt`, #3908)
+
+What a pass has to preserve is `specs/PassRelation.antt`'s `Passes n a b`, from the run of its input to the run of its
+output: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The relation speaks only of runs in which every
+allocation was granted (`all_granted`). A failed allocation is an answer of the binding and no limit, so a program may
+catch it once it throws (#3601), and a pass that drops the cell drops the error too.
+
+| Name | Says |
+|---|---|
+| `dead-cell` | `C(1); 7` to `7` is a pass, at every fuel and under every counting binding that is blind to the handles' numbers. |
+| `probe-passes`, `probe-fails` | A run that asks for a cell and ends the same whatever the reply may drop it; without the condition on allocations it may not. |
+| `call-kept`, `no-new-cell`, `old-cell`, `held-cell` | Refused: a foreign call dropped, a cell added, one old cell for another, and a cell dropped that the program ends with. |
+| `not-equivalent` | `C(1); 7` and `7` aren't `Equivalent`. |
+| `same-cells`, `fields-differ` | The heap isn't in the relation: `C(1)` to `C(2)` is a pass, and with the field read afterwards it isn't. |
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
