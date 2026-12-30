@@ -95,7 +95,7 @@ impl Model for Request {
 
 /// A binding's answer (`fx.Reply`). To a call: the statement's value and what the entry wrote into the
 /// request's buffers, an exception to throw, or a refusal. To an allocation: the handle the binding picked,
-/// or out of memory.
+/// or out of memory. To a version (#3540 B1): its number, the word Julia shows for it.
 #[derive(Drop)]
 pub enum Reply {
     Returned(Value, Vec<Write>),
@@ -103,6 +103,7 @@ pub enum Reply {
     Refused(Refusal),
     Granted(usize),
     OutOfMemory,
+    Number(u64),
 }
 
 impl Model for Reply {
@@ -112,15 +113,17 @@ impl Model for Reply {
     ghost Refused = { fx.refused };
     ghost Granted = { fx.granted };
     ghost OutOfMemory = { fx.out_of_memory };
+    ghost Number = { fx.number };
 }
 
 /// Where a run's foreign calls and allocations go (ADR 0010): the environment binding's operation for them.
 /// Its own state is `S`, read off the binding by `state` (case 0003: private, never in eval's), and `call`
 /// and `alloc` answer as the model `answer` says, from that state to the next. It sees no process. What it
 /// binds is `binds`. Every binding refuses a computed pointer and a name it doesn't bind, a refusal changes
-/// nothing, and an allocation is answered with a handle or out of memory (#2881). Its regime (#3687 R1,
-/// `fx.Regime`) is the replies its model gives (`regime_holds`), so each reply of `call` and `alloc` is one
-/// of them (`fx.reply-fixed`); the default is every lawful reply (`fx.lawful_regime`).
+/// nothing, and each ask is answered with a reply that fits it (`fx.Fits`): an allocation with a handle or
+/// out of memory (#2881), a version with a number (#3540 B1). Its regime (#3687 R1, `fx.Regime`) is the
+/// replies its model gives (`regime_holds`), so each reply of `call`, `alloc` and `world` is one of them
+/// (`fx.reply-fixed`); the default is every lawful reply (`fx.lawful_regime`).
 pub trait Foreign {
     ghost S: { Type 0 };
 
@@ -136,7 +139,7 @@ pub trait Foreign {
 
     ghost refusal_keeps: { fx.RefusalKeeps answer };
 
-    ghost alloc_answers: { fx.AllocAnswers answer };
+    ghost replies_fit: { fx.Fits answer };
 
     ghost regime: { fx.Regime };
 
@@ -147,6 +150,9 @@ pub trait Foreign {
 
     fn alloc(&mut self, a: Alloc) -> Reply
         ensures { (result, state self.new) ≡ answer (state self.old) (fx.alloc a) };
+
+    fn world(&mut self, v: u64) -> Reply
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.world v) };
 }
 
 /// A foreign call's request (`fx.call_request`): the statement's static parts, its operands' values, and
@@ -346,6 +352,28 @@ pub fn outcome_of(req: &Request, r: Reply) -> Outcome
         Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(req.global, entry_name(&req.entry))),
         Reply::Granted(_) => Outcome::Thrown(Exception::Refused(4815)),
         Reply::OutOfMemory => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Number(_) => Outcome::Thrown(Exception::Refused(4815)),
+    }
+}
+
+/// A version's reply as `Base.get_world_counter()`'s outcome (`fx.world_outcome`, #3540 B1): a number as a
+/// `UInt64`; any other reply refused (R4833), which a lawful binding never gives.
+pub fn world_outcome(r: Reply) -> Outcome
+    ensures { result ≡ fx.world_outcome r }
+{
+    match r {
+        Reply::Number(n) => Outcome::Ok(Value::UInt64(n)),
+        _ => Outcome::Thrown(Exception::Refused(4833)),
+    }
+}
+
+/// A reply's number, if it is one (`fx.number_of`): what a host that shows a version takes.
+pub fn number_of(r: Reply) -> Option<u64>
+    ensures { result ≡ fx.number_of r }
+{
+    match r {
+        Reply::Number(n) => Some(n),
+        _ => None,
     }
 }
 
@@ -578,7 +606,7 @@ fn write_back(ds: &Defs, bufs: Vec<Buffer>, ws: &[Write], h: &mut Vec<Cell>) -> 
 /// A reply taken against the heap `h` (`fx.taken`), given its request's buffers `bufs`, kind `global` and
 /// entry name `name`: its outcome, with its writes made in `h`. A reply that writes outside `bufs` is refused
 /// (R4814) before anything is written; one whose cell can't take its bytes, at that cell (R4813); an
-/// allocation's reply, a handle or out of memory, isn't a call's (R4815).
+/// allocation's reply, a handle or out of memory, and a version's, a number, aren't a call's (R4815).
 pub fn taken(bufs: Vec<Buffer>, global: bool, name: Vec<u8>, r: Reply, ds: &Defs, h: &mut Vec<Cell>) -> Outcome
     ensures { result ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).0 }
     ensures heap { h.new ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).1 }
@@ -599,6 +627,7 @@ pub fn taken(bufs: Vec<Buffer>, global: bool, name: Vec<u8>, r: Reply, ds: &Defs
         Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(global, name)),
         Reply::Granted(_) => Outcome::Thrown(Exception::Refused(4815)),
         Reply::OutOfMemory => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Number(_) => Outcome::Thrown(Exception::Refused(4815)),
     }
 }
 
@@ -634,7 +663,7 @@ pub fn count(next: &mut usize) -> Reply
 /// The refusing binding (`fx.refuse`): it binds no name, so it refuses every call and changes nothing; it
 /// allocates by counting from `next` (#2881: the maintainer, issuecomment-8167023179), so a program with a
 /// mutable struct runs under it. A root given no foreign binding runs with it, from the heap's length, the
-/// handle `grant` takes next.
+/// handle `grant` takes next. It echoes a version's number (#3540 B1).
 #[derive(Drop)]
 pub struct Refusing {
     pub next: usize,
@@ -658,11 +687,16 @@ impl Foreign for Refusing {
     fn alloc(&mut self, a: Alloc) -> Reply {
         count(&mut self.next)
     }
+
+    fn world(&mut self, v: u64) -> Reply {
+        Reply::Number(v)
+    }
 }
 
 /// The poking binding (`fx.poke`, #3380): the tests' writer through a real `Ptr`. It binds every name,
 /// answering `nothing` after writing byte 1 where the request's first pointer into a cell points, in that
-/// cell's buffer; a computed pointer it refuses. It allocates by counting from `next`.
+/// cell's buffer; a computed pointer it refuses. It allocates by counting from `next`, and echoes a version's
+/// number.
 #[derive(Drop)]
 pub struct Poking {
     pub next: usize,
@@ -688,6 +722,48 @@ impl Foreign for Poking {
 
     fn alloc(&mut self, a: Alloc) -> Reply {
         count(&mut self.next)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        Reply::Number(v)
+    }
+}
+
+/// The shifting binding (`fx.shift`, #3540 B1): the tests' renumbering of versions. It refuses every call,
+/// as `Refusing` does, allocates by counting from `next`, and numbers version `v` as `v + by`, a strictly
+/// increasing renaming, below the last machine word (at it, `v`), so a test sees that a version's number is
+/// the binding's answer.
+#[derive(Drop)]
+pub struct Shifting {
+    pub next: usize,
+    pub by: u64,
+}
+
+impl Foreign for Shifting {
+    ghost S = { ℕ × ℕ };
+
+    ghost state = { λ it. (it.next, it.by) };
+
+    ghost answer = { fx.shift };
+
+    ghost binds = { fx.binds_none };
+
+    ghost regime = { fx.lawful_regime };
+
+    fn call(&mut self, req: Request) -> Reply {
+        Reply::Refused(refusal(&req))
+    }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        if v < u64::MAX - self.by {
+            Reply::Number(v + self.by)
+        } else {
+            Reply::Number(v)
+        }
     }
 }
 

@@ -1,14 +1,14 @@
-//! The foreign-call binding's requests, replies and refusing bindings (ADR 0010, #2479), and allocation by
-//! counting (#2881).
+//! The foreign-call binding's requests, replies and refusing bindings (ADR 0010, #2479), allocation by
+//! counting (#2881), and a version's number asked of the binding (#3540 B1).
 
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 
 use base::values::{Exception, Outcome, Value};
 use crate::eval_ir::{eval_ir_with, s_eval_ir_with, Run};
-use crate::foreign::{call_request, cell_bytes, codec_cell, decode, global_request, outcome_of, taken, Alloc, Buffer, Foreign, Poking, Refusal, Refusing, Reply, Request, Write};
+use crate::foreign::{call_request, cell_bytes, codec_cell, decode, global_request, outcome_of, taken, world_outcome, Alloc, Buffer, Foreign, Poking, Refusal, Refusing, Reply, Request, Shifting, Write};
 use crate::process::{add_decl, start, start_defs, Cell, Defs, Event, Process};
 use crate::store;
-use ir::{CodeInfo, Operand, Stmt};
+use ir::{CodeInfo, Module, Operand, Stmt};
 use types::{Decl, NO_WRAPPER};
 use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, STRING, UINT8, UINT16, UINT32, UINT64, UINT128};
 
@@ -50,7 +50,7 @@ fn ptr_operands(ps: &[Value]) -> Vec<Value> {
 }
 
 /// A reply as a number: 1 refused as unbound, 2 as a computed pointer, 3 for its signature, 4 a value, 5
-/// an exception, 6 out of memory, and 10 + h the handle h.
+/// an exception, 6 out of memory, 7 a version's number, and 10 + h the handle h.
 fn kind(r: &Reply) -> u8 {
     match r {
         Reply::Refused(Refusal::Unbound) => 1,
@@ -59,6 +59,7 @@ fn kind(r: &Reply) -> u8 {
         Reply::Returned(_, _) => 4,
         Reply::Threw(_) => 5,
         Reply::OutOfMemory => 6,
+        Reply::Number(_) => 7,
         Reply::Granted(h) => {
             if *h < 200 {
                 10 + *h as u8
@@ -505,6 +506,74 @@ fn a_call_writes_a_padded_field_on_both_roots() -> u8
         let (r, p) = s_eval_ir_with(1000, &ci, padded_process(), &mut env);
         expect_that_pure!(log, r, eq(Run::returned(Value::Nothing)));
         expect_that_pure!(log, all_fields(store::heap_of(&p)), eq(want.to_vec()));
+        Ok(())
+    }).finish()
+}
+
+/// `Base.get_world_counter()` as a whole program (#3540 B1).
+fn world_program() -> crate::code::Code {
+    let mut s: Vec<Stmt> = Vec::new();
+    let mut f: Vec<Operand> = Vec::new();
+    f.push(Operand::Global(Module::Base, b"get_world_counter".to_vec()));
+    s.push(Stmt::Call(f));
+    s.push(Stmt::Ret(Operand::Ssa(1)));
+    xir::embed(CodeInfo { code: s, slotnames: Vec::new(), nargs: 0, isva: false, site: None })
+}
+
+/// A version's number is the binding's answer (#3540 B1): every stock binding echoes it, and a number is no
+/// call's reply (R4815); any other reply to a version is refused (R4833).
+#[test]
+#[partial]
+fn versions_are_numbered_by_the_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut env = Refusing { next: 0 };
+        expect_that_pure!(log, world_outcome(env.world(7)), eq(Outcome::Ok(Value::UInt64(7))));
+        let mut poking = Poking { next: 0 };
+        expect_that_pure!(log, world_outcome(poking.world(7)), eq(Outcome::Ok(Value::UInt64(7))));
+        let mut shifting = Shifting { next: 0, by: 1000 };
+        expect_that_pure!(log, world_outcome(shifting.world(7)), eq(Outcome::Ok(Value::UInt64(1007))));
+        expect_that_pure!(log, world_outcome(shifting.world(u64::MAX)), eq(Outcome::Ok(Value::UInt64(u64::MAX))));
+        expect_that_pure!(log, world_outcome(Reply::Granted(0)), eq(Outcome::Thrown(Exception::Refused(4833))));
+        expect_that_pure!(log, world_outcome(Reply::Refused(Refusal::Unbound)), eq(Outcome::Thrown(Exception::Refused(4833))));
+        let o = outcome_of(&request(Some(b"jl_getuid")), Reply::Number(7));
+        expect_that_pure!(log, o, eq(Outcome::Thrown(Exception::Refused(4815))));
+        Ok(())
+    }).finish()
+}
+
+/// `Base.get_world_counter()` asks the binding on both roots, the recursion (`eval_ir_with`) and the machine
+/// (`s_eval_ir_with`) (#3540 B1): the refusing binding echoes the newest version, and the shifting one
+/// answers it plus 1000, which is what the program gets.
+#[test]
+#[partial]
+fn the_world_counter_is_asked_on_both_roots() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ci = world_program();
+        let w = store::newest(&start());
+        let shifted = match w.checked_add(1000) {
+            Some(x) => x,
+            None => 0,
+        };
+        let mut heard: Vec<Event> = Vec::new();
+        let mut env = Refusing { next: 0 };
+        let (r, _) = eval_ir_with(1000, &ci, start(), &mut heard, &mut env);
+        expect_that_pure!(log, r, eq(Run::returned(Value::UInt64(w))));
+        let mut env = Shifting { next: 0, by: 1000 };
+        let (r, _) = eval_ir_with(1000, &ci, start(), &mut heard, &mut env);
+        expect_that_pure!(log, r, eq(Run::returned(Value::UInt64(shifted))));
+        let mut env = Shifting { next: 0, by: 1000 };
+        let (r, _) = s_eval_ir_with(1000, &ci, start(), &mut env);
+        expect_that_pure!(log, r, eq(Run::returned(Value::UInt64(shifted))));
         Ok(())
     }).finish()
 }
