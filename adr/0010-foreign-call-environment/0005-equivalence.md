@@ -1,7 +1,11 @@
 # 0010/0005: Equivalence of runs is defined once, as the same interaction under every binding
 
 - **Status:** Decided by the maintainer on #2479 (2026-12-26). The definition is
-  `crates/verne/eval/specs/Interaction.antt` (#2479's layer 1); it has no laws yet.
+  `crates/verne/eval/specs/Interaction.antt` (#2479's layer 1). Since #3540's layer B2 an exchange is
+  any ask (`fx.Ask`: a call, an allocation, a version's number) and its reply, a binding answers on both
+  channels, a run is the machine's root through a binding that records its exchanges (`run_of`), and a
+  renaming is of versions (case 0008; handles are kept, since every binding counts). Its only laws so far:
+  `Alike` and `Equivalent` are reflexive and transitive.
 - **Amends:** decision 2's "Both roots make the same requests in the same order, so under one model they
   get the same answers": that is now an instance of this definition.
 

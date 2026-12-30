@@ -1,0 +1,684 @@
+-- The heap's length, kept by every statement (#2881, option A: the maintainer, issuecomment-8177061528). A
+-- statement's step in the machine (`s_step`) leaves the heap as long as it was: a mutable `new` asks the
+-- binding for its cell (`new_cell`), which `grant` pushes. A foreign call's answer keeps it too, whatever the
+-- binding and its reply (`WriteBack`'s `taken-length`). So between allocations the heap's length is a value of the machine
+-- that no other statement moves, and a counter that allocation alone advances can be read off it: what lets
+-- lowering's chain, which carries the refusing binding's counter across statements, agree with its roots,
+-- which start the counter afresh at each.
+--
+-- - `Keeps k`: `k` leaves the heap's length (`heap_len`) as it was. It holds of a sequence when it holds of
+--   its parts (`keeps-bind`, `keeps-each`, `keeps-cond`), as `Plain.antt`'s `Same` and `Trace.antt`'s
+--   `Blind` do, and the walk below is `Plain.antt`'s, statement by statement.
+-- - `keeps-s_step`: every statement's step keeps it.
+-- - `keeps-answered`: a foreign call's answer keeps it, for any binding.
+-- - `PHeap g`: a change to the process that leaves the heap as it was; a builtin keeps its length (`run_builtin-heap`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use length, take, length-set, get_or
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, Outcome, thrown, unsupported, ok, not_callable, refused
+from Rattle.facts.specs.Lemmas.State use Step as SStep, St, done, stop, bind as sbind, bind_step, each, map_step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Target, Rhs, Foreign
+use Rattle.ir.specs as i
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.types.types use Nominal, Node, Decl
+from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind
+from Rattle.eval.specs.Foreign use refuse, Request, call_request, decode, entry_name
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Lemmas.WriteBack use taken-length
+from Rattle.eval.specs.Lemmas.Trace use step-factor-calls
+from Rattle.eval.specs.EvalIr use ask_call, ask_world, ask_resolve, ask_address, asked, world_ask, world_m, own_op, builtin_called, invoked
+from Rattle.eval.specs.EvalIr use Answers, refusing, calls, told_m, ptr_called, heap_end, ptr_or, invoke_settled
+from Rattle.eval.specs.Store use defs_of, seals_of, base_globals_of, heap_of, globals_of, modules_of, with_defs
+from Rattle.types.specs use intern
+from Rattle.types.specs.Show use decl_name_shown, valid_name
+from Rattle.base.specs use typ, ty_a
+from Rattle.eval.specs.Process use Process, Defs, BindingKind, module_assign, module_declare, module_define_const, module_set_kind, cur_define_const, cur_declare_const
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Ops as ops
+from Rattle.eval.specs.Lemmas.AgedRun use cond-eq
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, handlers, read_m, callee_m, invoke,
+    kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_where_op, where_m, is_declare_op, declare_global_m, declare_const_call, constfields_m, decl_op_m, builtin_call, decl_of, has_bodies, bare_m, isva_at,
+    static_at, declare_m, define_vals, define_wvals, define_where, typed_callee, define_typed, define_wtyped, define_m, define_import, new_type, declared_type, declare_type_v, declare_const_v, declare_global_v,
+    declare_struct_v, declare_param_v, reserve_struct_v, fill_struct_v, new_m, local_step, step_with, runner, depth, stmt_at, step, run_from, catch_in,
+    Called, ready, enter, ready_m, s_apply, s_fn, made_found, builtin_run, made_reach, eq_inside, closed, all_owned, any_base, s_user_call, s_builtin, s_kw_found, s_kw, kw_values, s_kwcall_m, s_base, read_base, frame_at, base_entry, prelude_fits, s_named, s_found, guarded, hidden, settled, deferred, deferred_found, defers, probe, may_take, meets_base,
+    s_call_with, is_rethrow, rethrow_m, excs, top, is_apply_iterate, splats, s_value_call, s_splat_then, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, s_ask, plain_m,
+    store, deliver, on_called, s_step, run_called, run_control, replied, answered, on_m, the_exception_m, pop_to, leave_m, own_or_ask, s_foreign, took, enter_m, leave_m, type_const
+use Rattle.eval.specs.Builtins as b
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+use Rattle.eval.specs.Process as pr
+
+
+-- ---- Actions that keep the heap's length
+
+-- The heap's length in a machine.
+abbrev pub heap_len : Machine → ℕ
+heap_len m = length (heap_of (Machine.process m))
+
+-- ---- The process: changes that keep the heap
+
+-- A change to the process that leaves its heap as it was.
+abbrev pub PHeap : (Process → Process) → Type 0
+PHeap g = (p : Process) → heap_of (g p) ≡ heap_of p
+
+pub printed-heap : (ws : List ℕ) → PHeap (pr.printed ws)
+printed-heap [] p = refl
+printed-heap (w ∷ ws) p = refl
+
+pub bump-heap : (c : Bool) → PHeap (pr.bump c)
+bump-heap c p = grind
+
+pub module_assign-heap : (k : ℕ) (n : List ℕ) (x : Value) → PHeap (module_assign k n x)
+module_assign-heap k n x p = grind (λ (c : Bool) (q : Process). bump-heap c q)
+
+pub module_declare-heap : (k : ℕ) (n : List ℕ) (s : Bool) → PHeap (module_declare k n s)
+module_declare-heap k n s p = grind (λ (c : Bool) (q : Process). bump-heap c q)
+
+pub module_define_const-heap : (k : ℕ) (n : List ℕ) (x : Value) → PHeap (module_define_const k n x)
+module_define_const-heap k n x p = grind (λ (c : Bool) (q : Process). bump-heap c q)
+
+pub module_set_kind-heap : (k : ℕ) (n : List ℕ) (b : BindingKind) → PHeap (module_set_kind k n b)
+module_set_kind-heap k n b p = grind (λ (c : Bool) (q : Process). bump-heap c q)
+
+pub cur_declare_const-heap : (n : List ℕ) (x : Value) → PHeap (cur_declare_const n x)
+cur_declare_const-heap n x p =
+  grind (module_declare-heap (Process.current p) n false p, λ (k : ℕ) (q : Process). module_define_const-heap k n x q)
+
+pub cur_define_const-heap : (n : List ℕ) (x : Value) → PHeap (cur_define_const n x)
+cur_define_const-heap n x p = grind (λ (k : ℕ) (q : Process). module_define_const-heap k n x q)
+
+pub type_const-heap : (t : List ℕ) (x : Value) → PHeap (type_const t x)
+type_const-heap t x p = grind (cur_define_const-heap t x p, cur_declare_const-heap t x p)
+
+pub typed_store_p-heap : (a : Bool × List ℕ × ℕ × Value) (p : Process) → heap_of (rf.typed_store_p a p).1 ≡ heap_of p
+typed_store_p-heap a p = grind (λ (k : BindingKind) (q : Process). module_set_kind-heap 0 a.1 k q)
+
+-- ---- A builtin: a write into a cell keeps the heap's length
+
+pub store_field-heap : (bb : List ℕ) (dd c k : ℕ) (v : Value) (ds : Defs) (h : List pr.Cell) → length (rf.store_field bb dd c k v ds h).1.1 ≡ length h
+store_field-heap bb dd c k v ds h = grind (λ (y : pr.Cell). length-set h c y)
+
+pub put_slot-heap : (h : List pr.Cell) (c k : ℕ) (y : Value) → length (rf.put_slot h c k y) ≡ length h
+put_slot-heap h c k y = grind (λ (z : pr.Cell). length-set h c z)
+
+pub setfield-heap : (ss : List pr.Seal) (vs : List Value) (ds : Defs) (h : List pr.Cell) → length (rf.setfield_p ss vs ds h).1.1 ≡ length h
+setfield-heap ss vs ds h = grind (λ (bb : List ℕ) (dd c k : ℕ) (v : Value) (es : Defs). store_field-heap bb dd c k v es h)
+
+pub swapfield-heap : (ss : List pr.Seal) (vs : List Value) (ds : Defs) (h : List pr.Cell) → length (rf.swapfield_p ss vs ds h).1.1 ≡ length h
+swapfield-heap ss vs ds h = grind (λ (bb : List ℕ) (dd c k : ℕ) (v : Value) (es : Defs). store_field-heap bb dd c k v es h)
+
+pub replacefield-heap : (ss : List pr.Seal) (vs : List Value) (ds : Defs) (h : List pr.Cell) → length (rf.replacefield_p ss vs ds h).1.1 ≡ length h
+replacefield-heap ss vs ds h = grind (λ (c k : ℕ) (y : Value). put_slot-heap h c k y)
+
+pub pointerset-heap : (ds : Defs) (h : List pr.Cell) (vs : List Value) → length (ptrs.store ds h vs).1 ≡ length h
+pointerset-heap ds h vs = grind (λ (c : ℕ) (y : pr.Cell). length-set h c y)
+
+pub call_process-heap : (ss : List pr.Seal) (n : List ℕ) (vs : List Value) (ds : Defs) (h : List pr.Cell) → length (rf.call_process ss n vs ds h).1.1 ≡ length h
+call_process-heap ss n vs ds h =
+  let T = λ (r : Outcome × (Defs × List pr.Cell)). length r.1.1 in
+  let o = b.op_of n in
+  cond-eq T (ops.is_getfield o) _ _ (length h) refl (
+  cond-eq T (ops.is_setfield o) _ _ (length h) (setfield-heap ss vs ds h) (
+  cond-eq T (ops.is_swapfield o) _ _ (length h) (swapfield-heap ss vs ds h) (
+  cond-eq T (ops.is_replacefield o) _ _ (length h) (replacefield-heap ss vs ds h) (
+  cond-eq T (ops.is_throw o) _ _ (length h) refl (
+  cond-eq T (ops.is_isdefined o) _ _ (length h) refl (
+  cond-eq T (ops.is_pointerref o) _ _ (length h) refl (
+  cond-eq T (ops.is_pointerset o) _ _ (length h) (pointerset-heap ds h vs) refl)))))))
+
+-- **A builtin keeps the heap's length**: a module's change keeps the heap, a write into a cell its length, and
+-- a print or a read changes neither.
+pub run_builtin-heap : (a : ℕ) (n : List ℕ) (vs : List Value) (p : Process) → length (heap_of (rf.run_builtin a n vs p).1) ≡ length (heap_of p)
+run_builtin-heap a n vs p =
+  let G = length (heap_of (rf.run_builtin a n vs p).1) ≡ length (heap_of p) in
+  elim (b.proc_op (b.op_of n)) as (λ c. b.proc_op (b.op_of n) ≡ c → G) [
+    | true ↦ λ e. elim (ops.is_get_world_counter (b.op_of n)) as (λ c. ops.is_get_world_counter (b.op_of n) ≡ c → G) [
+     | true ↦ λ wc. rw (e, wc) refl
+     | false ↦ λ wc. elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c → G) [
+        | true ↦ λ mc. elim (md.typed_target (b.op_of n) vs (globals_of p)) as (λ o. md.typed_target (b.op_of n) vs (globals_of p) ≡ o → G) [
+            | some a ↦ λ et. rw (e, wc, mc, et) (ap length (typed_store_p-heap a p))
+            | none ↦ λ et. elim (md.module_store (b.op_of n) vs (globals_of p) (modules_of p))
+                as (λ o. md.module_store (b.op_of n) vs (globals_of p) (modules_of p) ≡ o → G) [
+                | some a ↦ λ ms. rw (e, wc, mc, et, ms) (ap length (module_assign-heap a.0 a.1 a.2 p))
+                | none ↦ λ ms. rw (e, wc, mc, et, ms) refl
+              ] refl
+          ] refl
+        | false ↦ λ mc. rw (e, wc, mc) (call_process-heap (seals_of p) n vs (defs_of p) (heap_of p))
+      ] refl
+     ] refl
+    | false ↦ λ e. elim (rf.heap_args (Defs.decls (defs_of p)) (heap_of p) n vs)
+        as (λ o. rf.heap_args (Defs.decls (defs_of p)) (heap_of p) n vs ≡ o → G) [
+          | some ws ↦ λ hh. rw (e, hh) (ap length (printed-heap _ p))
+          | none ↦ λ hh. rw (e, hh) refl
+        ] refl
+  ] refl
+
+abbrev pub Keeps : {X : Type 0} → MS Machine X → Type 0
+Keeps k = (m : Machine) → heap_len (k m).1 ≡ heap_len m
+
+pub keeps-step : {A B : Type 0} (r : Step A × Machine) (k : A → MS Machine B) → ((a : A) → Keeps (k a)) → heap_len (bind_step r k).1 ≡ heap_len r.1
+keeps-step (done a, m) k h = h a m
+keeps-step (stop e, m) k h = refl
+
+pub keeps-bind : {A B : Type 0} (k : MS Machine A) (h : A → MS Machine B) → Keeps k → ((a : A) → Keeps (h a)) → Keeps (bind k h)
+keeps-bind k h sk sh m = keeps-step (k m) h sh ∙ sk m
+
+pub keeps-each : {A B : Type 0} (f : A → MS Machine B) → ((a : A) → Keeps (f a)) → (xs : List A) → Keeps (traverse f xs)
+keeps-each f h [] m = refl
+keeps-each f h (x ∷ xs) m = keeps-bind (f x) _ (h x) (λ v. keeps-bind (traverse f xs) _ (keeps-each f h xs) (λ vs u. refl)) m
+
+pub keeps-cond : {X : Type 0} (c : Bool) (k h : MS Machine X) → Keeps k → Keeps h → Keeps (cond c k h)
+keeps-cond true k h sk sh = sk
+keeps-cond false k h sk sh = sh
+
+pub keeps-ready : (k : MS Machine Value) → Keeps k → Keeps (ready_m k)
+keeps-ready k h m = h m
+
+pub keeps-plain : (k : MS Machine Control) → Keeps k → Keeps (plain_m k)
+keeps-plain k h m = h m
+
+-- ---- What a statement does
+
+keeps-read : (ci : Code) (x : Operand) → Keeps (read_m ci x)
+keeps-read ci (i.slot s) m = refl
+keeps-read ci (i.ssa j) m = refl
+keeps-read ci (i.global i.main n) m = refl
+keeps-read ci (i.global i.base n) m = refl
+keeps-read ci (i.global i.core n) m = refl
+keeps-read ci (i.global (i.user k) n) m = refl
+keeps-read ci (i.literal v) m = refl
+
+keeps-reads : (ci : Code) (xs : List Operand) → Keeps (traverse (read_m ci) xs)
+keeps-reads ci xs = keeps-each (read_m ci) (keeps-read ci) xs
+
+keeps-invoke : (n : List ℕ) (vs : List Value) → Keeps (invoke n vs)
+keeps-invoke n vs m = run_builtin-heap (frame_at m) n vs (Machine.process m)
+
+keeps-callee : (ci : Code) (f : Operand) → Keeps (callee_m ci f)
+keeps-callee ci (i.global i.main n) m = refl
+keeps-callee ci (i.global i.base n) m = refl
+keeps-callee ci (i.global i.core n) m = refl
+keeps-callee ci (i.global (i.user k) n) m = refl
+keeps-callee ci (i.slot s) m = keeps-bind {B = List ℕ} (read_m ci (i.slot s)) (λ v. throw unsupported) (keeps-read ci (i.slot s)) (λ v u. refl) m
+keeps-callee ci (i.ssa j) m = keeps-bind {B = List ℕ} (read_m ci (i.ssa j)) (λ v. throw unsupported) (keeps-read ci (i.ssa j)) (λ v u. refl) m
+keeps-callee ci (i.literal v) m = keeps-bind {B = List ℕ} (read_m ci (i.literal v)) (λ w. throw unsupported) (keeps-read ci (i.literal v)) (λ w u. refl) m
+
+keeps-apply_type : (vs : List Value) → Keeps (apply_type_m vs)
+keeps-apply_type vs m = refl
+
+keeps-where_m : (n : List ℕ) (vs : List Value) → Keeps (where_m n vs)
+keeps-where_m n vs m = refl
+
+keeps-declare_global_m : (vs : List Value) → Keeps (declare_global_m vs)
+keeps-declare_global_m vs m = grind (λ (k : ℕ) (n : List ℕ) (s : Bool) (q : Process). ap length (module_declare-heap k n s q))
+
+keeps-constfields_m : (vs : List Value) → Keeps (constfields_m vs)
+keeps-constfields_m vs m = refl
+
+keeps-declare_const_call : (vs : List Value) → Keeps (declare_const_call vs)
+keeps-declare_const_call vs m = grind (keeps-invoke (bytes "declare_const") vs m, λ (k : ℕ) (n : List ℕ) (x : Value) (q : Process). ap length (module_define_const-heap k n x q))
+
+keeps-decl_op_m : (n : List ℕ) (vs : List Value) → Keeps (decl_op_m n vs)
+keeps-decl_op_m n vs = keeps-cond (same n (bytes "#constfields")) (constfields_m vs) (cond (same n (bytes "declare_const")) (declare_const_call vs) (declare_global_m vs)) (keeps-constfields_m vs)
+  (keeps-cond (same n (bytes "declare_const")) (declare_const_call vs) (declare_global_m vs) (keeps-declare_const_call vs) (keeps-declare_global_m vs))
+
+keeps-builtin_call : (ci : Code) (f : Operand) (args : List Operand) → Keeps (builtin_call ci f args)
+keeps-builtin_call ci f args =
+  keeps-bind (callee_m ci f) _ (keeps-callee ci f) (λ n.
+    keeps-bind (traverse (read_m ci) args) _ (keeps-reads ci args) (λ vs.
+      keeps-cond (is_apply_type f) (apply_type_m vs) (cond (is_where_op f) (where_m n vs) (cond (is_declare_op f) (decl_op_m n vs) (invoke n vs))) (keeps-apply_type vs)
+        (keeps-cond (is_where_op f) (where_m n vs) (cond (is_declare_op f) (decl_op_m n vs) (invoke n vs)) (keeps-where_m n vs)
+          (keeps-cond (is_declare_op f) (decl_op_m n vs) (invoke n vs) (keeps-decl_op_m n vs) (keeps-invoke n vs)))))
+
+keeps-kwcall : (ci : Code) (xs : List Operand) → Keeps (kwcall_m ci xs)
+keeps-kwcall ci [] m = refl
+keeps-kwcall ci (x ∷ []) m = refl
+keeps-kwcall ci (nt ∷ f ∷ args) m =
+  keeps-bind (read_m ci nt) _ (keeps-read ci nt) (λ a. keeps-bind (read_m ci f) _ (keeps-read ci f) (λ fv.
+    keeps-bind (traverse (read_m ci) args) _ (keeps-reads ci args) (λ vs u. refl))) m
+
+keeps-s_apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Keeps (s_apply bs dl fv vs)
+keeps-s_apply bs dl fv vs m = grind
+
+keeps-probe : (fv : Value) (xs : List Value) (m : Machine) → heap_len (probe fv xs m).1 ≡ heap_len m
+keeps-probe fv xs m = grind
+
+keeps-made_found : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Keeps (made_found bs dl fv vs o)
+keeps-made_found bs dl fv vs (some (Runs k)) = λ m. grind (keeps-s_apply bs dl fv vs m)
+keeps-made_found bs dl fv vs (some NoMethod) = λ m. refl
+keeps-made_found bs dl fv vs (some (Ambiguous a)) = λ m. refl
+keeps-made_found bs dl fv vs (some GaveUp) = λ m. refl
+keeps-made_found bs dl fv vs none = λ m. refl
+
+keeps-s_fn : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Keeps (s_fn bs dl fv vs)
+keeps-s_fn bs dl fv vs m =
+  let bp = keeps-probe fv vs m in
+  let bf = keeps-made_found bs dl fv vs (probe fv vs m).0 (probe fv vs m).1 in
+  grind (bp, bf, keeps-s_apply bs dl fv vs m)
+
+-- The world ask (#3540 B1) leaves the machine as it was.
+keeps-world_m : Keeps world_m
+keeps-world_m m = refl
+
+-- A pointer cast's value or ask leaves the machine as it was; any other call is `k`'s (#3380 K2a).
+keeps-ptr_or : (n : List ℕ) (vs : List Value) (k : MS Machine Called) → Keeps k → Keeps (ptr_or n vs k)
+keeps-ptr_or n vs k hk m =
+  elim (ptr_called (defs_of (Machine.process m)) n vs) as (λ o. ptr_called (defs_of (Machine.process m)) n vs ≡ o → heap_len (ptr_or n vs k m).1 ≡ heap_len m) [
+    | some c ↦ λ p. rw (p) refl
+    | none ↦ λ p. rw (p) (hk m)
+  ] refl
+
+keeps-invoked : (n : List ℕ) (vs : List Value) → Keeps (invoked n vs)
+keeps-invoked n vs = keeps-cond (world_ask n vs) world_m (ptr_or n vs (ready_m (invoke n vs))) keeps-world_m (keeps-ptr_or n vs (ready_m (invoke n vs)) (keeps-ready (invoke n vs) (keeps-invoke n vs)))
+
+keeps-builtin : (ci : Code) (n : List ℕ) (args : List Operand) → Keeps (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+keeps-builtin ci n args = keeps-bind (traverse (read_m ci) args) (λ vs. invoked n vs) (keeps-reads ci args) (λ vs. keeps-invoked n vs)
+
+keeps-builtin_called : (ci : Code) (f : Operand) (args : List Operand) → Keeps (builtin_called ci f args)
+keeps-builtin_called ci f args = keeps-cond (own_op f) (ready_m (builtin_call ci f args)) (bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoked n vs)))
+  (keeps-ready (builtin_call ci f args) (keeps-builtin_call ci f args)) (keeps-bind (callee_m ci f) _ (keeps-callee ci f) (λ n. keeps-builtin ci n args))
+
+keeps-bare : (fv : Value) (vs : List Value) → Keeps (ready_m (bare_m fv vs))
+keeps-bare fv vs m = grind
+
+keeps-method : (bs : Option (List Code)) (ci : Code) (fv : Value) (args : List Operand)
+    → Keeps (bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs))))
+keeps-method bs ci fv args =
+  keeps-bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs))) (keeps-reads ci args)
+    (λ vs. keeps-cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)) (keeps-s_fn bs (decl_of fv) fv vs) (keeps-bare fv vs))
+
+
+keeps-hidden : (n : List ℕ) (e : Exception) → Keeps (hidden n e)
+keeps-hidden n e m = grind (λ (fv : Value) (xs : List Value). keeps-probe fv xs m)
+
+keeps-deferred_found : (bs : Option (List Code)) (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched) → Keeps (deferred_found bs fv vs x o)
+keeps-deferred_found bs fv vs x (some NoMethod) = λ m. refl
+keeps-deferred_found bs fv vs x (some (Runs k)) = keeps-s_apply bs (decl_of fv) fv vs
+keeps-deferred_found bs fv vs x (some (Ambiguous a)) = keeps-s_apply bs (decl_of fv) fv vs
+keeps-deferred_found bs fv vs x (some GaveUp) = λ m. refl
+keeps-deferred_found bs fv vs x none = λ m. refl
+
+keeps-deferred : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (x : Exception) → Keeps (deferred bs n vs x)
+keeps-deferred bs n vs x m =
+  elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → heap_len (deferred bs n vs x m).1 ≡ heap_len m) [
+    | none ↦ λ h2. grind only (h2)
+    | some fv ↦ λ h2.
+        let bp = keeps-probe fv vs m in
+        let bf = keeps-deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1 in
+        grind only (h2, bp, bf)
+  ] refl
+
+keeps-settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (r : Step Called × Machine) → heap_len (settled bs n vs r).1 ≡ heap_len r.1
+keeps-settled bs n vs (done c, m) = refl
+keeps-settled bs n vs (stop x, m) =
+  elim (defers x) as (λ c. defers x ≡ c → heap_len (settled bs n vs (stop x, m)).1 ≡ heap_len m) [
+    | false ↦ λ h. grind only (h)
+    | true ↦ λ h. grind only (h, keeps-deferred bs n vs x m)
+  ] refl
+
+keeps-invoke_settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Keeps (invoke_settled bs n vs)
+keeps-invoke_settled bs n vs m =
+  let bh = λ (e : Exception). keeps-hidden n e (invoke n vs m).1 in
+  let bs2 = λ (e : Exception). keeps-settled bs n vs (hidden n e (invoke n vs m).1) in
+  grind (bh, bs2, keeps-invoke n vs m)
+
+keeps-builtin_run : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Keeps (builtin_run bs n vs)
+keeps-builtin_run bs n vs m =
+  elim (world_ask n vs) as (λ c. world_ask n vs ≡ c → heap_len (builtin_run bs n vs m).1 ≡ heap_len m) [
+    | true ↦ λ w. grind (w)
+    | false ↦ λ w. rw (w) (keeps-ptr_or n vs (invoke_settled bs n vs) (keeps-invoke_settled bs n vs) m)
+  ] refl
+
+keeps-guarded : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Keeps (guarded bs n vs)
+keeps-guarded bs n vs m =
+  let ds = pr.Defs.decls (defs_of (Machine.process m)) in
+  let R = made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) n vs in
+  elim (eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs) as (λ c. eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs ≡ c → heap_len (guarded bs n vs m).1 ≡ heap_len m) [
+    | true ↦ λ h. grind only (h)
+    | false ↦ λ h. elim (closed n && all_owned ds vs && not (any_base (seals_of (Machine.process m)) vs)) as (λ c. closed n && all_owned ds vs && not (any_base (seals_of (Machine.process m)) vs) ≡ c → heap_len (guarded bs n vs m).1 ≡ heap_len m) [
+        | true ↦ λ h2. grind only (h, h2)
+        | false ↦ λ h2. elim R as (λ c. R ≡ c → heap_len (guarded bs n vs m).1 ≡ heap_len m) [
+            | true ↦ λ h3. grind only (h, h2, h3)
+            | false ↦ λ h3. grind only (h, h2, h3, keeps-builtin_run bs n vs m)
+          ] refl
+      ] refl
+  ] refl
+
+keeps-s_found : (bs : Option (List Code)) (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Keeps (s_found bs n fv vs o)
+keeps-s_found bs n fv vs (some NoMethod) = keeps-guarded bs n vs
+keeps-s_found bs n fv vs (some (Runs k)) = λ m.
+  elim (base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits n vs m)) as (λ c. base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits n vs m) ≡ c → heap_len (s_found bs n fv vs (some (Runs k)) m).1 ≡ heap_len m) [
+    | true ↦ λ h. grind only (h, keeps-guarded bs n vs m)
+    | false ↦ λ h. grind only (h, keeps-s_apply bs (decl_of fv) fv vs m)
+  ] refl
+keeps-s_found bs n fv vs (some (Ambiguous a)) = keeps-s_apply bs (decl_of fv) fv vs
+keeps-s_found bs n fv vs (some GaveUp) = λ m. refl
+keeps-s_found bs n fv vs none = keeps-guarded bs n vs
+
+keeps-s_base : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Keeps (s_base bs n vs)
+keeps-s_base bs n vs m =
+  elim (read_base (frame_at m) n (Machine.process m)) as (λ r. read_base (frame_at m) n (Machine.process m) ≡ r → heap_len (s_base bs n vs m).1 ≡ heap_len m) [
+    | ok fv ↦ λ h. grind only (h, keeps-s_fn bs (decl_of fv) fv vs m)
+    | thrown e ↦ λ h. grind only (h, keeps-guarded bs n vs m)
+  ] refl
+
+-- The builtin's own call, past `s_base` (#2730): what `keeps-s_builtin` needs where the op is not 0.
+keeps-s_builtin_op : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (m : Machine) → heap_len (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [
+    | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+    | none ↦ guarded bs n vs m
+  ]) (guarded bs n vs m)).1 ≡ heap_len m
+keeps-s_builtin_op bs n vs m =
+  elim (may_take n vs || meets_base n vs m) as (λ c. (may_take n vs || meets_base n vs m) ≡ c → heap_len (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [ | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1 | none ↦ guarded bs n vs m ]) (guarded bs n vs m)).1 ≡ heap_len m) [
+    | false ↦ λ h. grind only (h, keeps-guarded bs n vs m)
+    | true ↦ λ h. elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → heap_len (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [ | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1 | none ↦ guarded bs n vs m ]) (guarded bs n vs m)).1 ≡ heap_len m) [
+        | none ↦ λ h2. grind only (h, h2, keeps-guarded bs n vs m)
+        | some fv ↦ λ h2.
+            let bp = keeps-probe fv vs m in
+            let bf = keeps-s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1 in
+            grind only (h, h2, bp, bf)
+      ] refl
+  ] refl
+
+-- A keyword call (#1851): the sorter's entry, or `kw_values`, which changes nothing.
+keeps-kw_values : (vs : List Value) → Keeps (kw_values vs)
+keeps-kw_values (a ∷ fv ∷ vs) m = refl
+keeps-kw_values (a ∷ []) m = keeps-invoke (bytes "kwcall") (a ∷ []) m
+keeps-kw_values [] m = keeps-invoke (bytes "kwcall") [] m
+
+keeps-s_kw_found : (bs : Option (List Code)) (kf : Value) (vs : List Value) (o : Option Dispatched) → Keeps (s_kw_found bs kf vs o)
+keeps-s_kw_found bs kf vs (some NoMethod) = keeps-ready (kw_values vs) (keeps-kw_values vs)
+keeps-s_kw_found bs kf vs (some (Runs k)) = keeps-s_apply bs (decl_of kf) kf vs
+keeps-s_kw_found bs kf vs (some (Ambiguous a)) = keeps-s_apply bs (decl_of kf) kf vs
+keeps-s_kw_found bs kf vs (some GaveUp) = keeps-ready (kw_values vs) (keeps-kw_values vs)
+keeps-s_kw_found bs kf vs none = keeps-ready (kw_values vs) (keeps-kw_values vs)
+
+keeps-s_kw : (bs : Option (List Code)) (vs : List Value) → Keeps (s_kw bs vs)
+keeps-s_kw bs vs m =
+  elim (b.fn_of_op (b.op_of (bytes "kwcall"))) as (λ o. b.fn_of_op (b.op_of (bytes "kwcall")) ≡ o → heap_len (s_kw bs vs m).1 ≡ heap_len m) [
+    | none ↦ λ h. grind only (h, keeps-ready (kw_values vs) (keeps-kw_values vs) m)
+    | some kf ↦ λ h.
+        let bp = keeps-probe kf vs m in
+        let bf = keeps-s_kw_found bs kf vs (probe kf vs m).0 (probe kf vs m).1 in
+        grind only (h, bp, bf)
+  ] refl
+
+keeps-s_builtin : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Keeps (s_builtin bs n vs)
+keeps-s_builtin bs n vs m =
+  elim (same n (bytes "kwcall")) as (λ c. same n (bytes "kwcall") ≡ c → heap_len (s_builtin bs n vs m).1 ≡ heap_len m) [
+    | true ↦ λ hk. grind only (hk, keeps-s_kw bs vs m)
+    | false ↦ λ hk.
+      elim (eqb (b.op_of n) 0) as (λ c. eqb (b.op_of n) 0 ≡ c → heap_len (s_builtin bs n vs m).1 ≡ heap_len m) [
+        | true ↦ λ h. grind only (hk, h, keeps-s_base bs n vs m)
+        | false ↦ λ h. grind only (hk, h, keeps-s_builtin_op bs n vs m)
+      ] refl
+  ] refl
+
+keeps-s_named : (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) → Keeps (s_named bs ci f args)
+keeps-s_named bs ci f args =
+  keeps-bind (callee_m ci f) _ (keeps-callee ci f) (λ n.
+    keeps-bind (traverse (read_m ci) args) _ (keeps-reads ci args) (λ vs.
+      keeps-cond (is_apply_type f) (ready_m (apply_type_m vs)) (cond (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)))
+        (keeps-ready (apply_type_m vs) (keeps-apply_type vs))
+        (keeps-cond (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)) (keeps-ready (where_m n vs) (keeps-where_m n vs))
+          (keeps-cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs) (keeps-ready (decl_op_m n vs) (keeps-decl_op_m n vs)) (keeps-s_builtin bs n vs)))))
+
+keeps-opened : (bs : Option (List Code)) (ci : Code) (n : List ℕ) (args : List Operand)
+    → Keeps (cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs)) (bind (traverse (read_m ci) args) (λ vs. invoked n vs)))
+keeps-opened bs ci n args =
+  keeps-cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs)) (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+    (keeps-bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs) (keeps-reads ci args) (λ vs. keeps-s_builtin bs n vs))
+    (keeps-builtin ci n args)
+
+keeps-s_user_call : (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) → Keeps (s_user_call bs ci f args)
+keeps-s_user_call bs ci f args = keeps-bind (read_m ci f) _ (keeps-read ci f) (λ fv.
+  elim (b.builtin_of fv) as (λ o. Keeps (elim o [
+      | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs))
+          (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+      | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+    ])) [
+    | some n ↦ keeps-opened bs ci n args
+    | none ↦ keeps-method bs ci fv args
+  ])
+
+keeps-s_value_call : (bs : Option (List Code)) (fv : Value) (vs : List Value) → Keeps (s_value_call bs fv vs)
+keeps-s_value_call bs fv vs m =
+  elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → heap_len (s_value_call bs fv vs m).1 ≡ heap_len m) [
+    | some n ↦ λ h. grind (h, keeps-cond (has_bodies bs) (s_builtin bs n vs) (invoked n vs)
+        (keeps-s_builtin bs n vs) (keeps-invoked n vs) m)
+    | none ↦ λ h. grind (h, keeps-cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (throw (not_callable fv vs))
+        (keeps-s_fn bs (decl_of fv) fv vs) (λ m2. refl) m)
+  ] refl
+
+keeps-s_splat_then : (bs : Option (List Code)) (fv : Value) (r : Step (List Value)) → Keeps (s_splat_then bs fv r)
+keeps-s_splat_then bs fv (done vs) m = keeps-s_value_call bs fv vs m
+keeps-s_splat_then bs fv (stop y) m = refl
+
+keeps-s_splat : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → Keeps (s_splat_m bs ci xs)
+keeps-s_splat bs ci [] m = refl
+keeps-s_splat bs ci (x ∷ []) m = refl
+keeps-s_splat bs ci (it ∷ f ∷ args) m =
+  keeps-bind (read_m ci it) _ (keeps-read ci it) (λ iv. keeps-bind (read_m ci f) _ (keeps-read ci f) (λ fv.
+    keeps-bind (traverse (read_m ci) args) _ (keeps-reads ci args) (λ cs. keeps-s_splat_then bs fv (splats cs)))) m
+
+keeps-s_kwcall : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → Keeps (s_kwcall_m bs ci xs)
+keeps-s_kwcall bs ci xs = keeps-bind (traverse (read_m ci) xs) _ (keeps-reads ci xs) (λ vs. keeps-s_kw bs vs)
+
+-- `Base.rethrow()` changes nothing (#2091).
+keeps-rethrow : Keeps rethrow_m
+keeps-rethrow m = elim (top (excs m)) as (λ o. top (excs m) ≡ o → heap_len (rethrow_m m).1 ≡ heap_len m) [
+    | some y ↦ λ e. grind (e)
+    | none ↦ λ e. grind (e)
+  ] refl
+
+keeps-s_call : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → Keeps (s_call_with bs ci xs)
+keeps-s_call bs ci [] m = refl
+keeps-s_call bs ci (f ∷ args) m =
+  let U = s_user_call bs ci f args in
+  let N = cond (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args) in
+  let B = cond (by_name f) N U in
+  let A = cond (is_apply_iterate f) (s_splat_m bs ci args) B in
+  let R = cond (is_rethrow f args) rethrow_m A in
+  let K = cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) in
+  keeps-cond (is_kwcall f) K R
+    (keeps-cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) (keeps-s_kwcall bs ci args) (keeps-ready (kwcall_m ci args) (keeps-kwcall ci args)))
+    (keeps-cond (is_rethrow f args) rethrow_m A keeps-rethrow
+    (keeps-cond (is_apply_iterate f) (s_splat_m bs ci args) B (keeps-s_splat bs ci args)
+      (keeps-cond (by_name f) N U
+        (keeps-cond (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args) (keeps-s_named bs ci f args) (keeps-builtin_called ci f args))
+        (keeps-s_user_call bs ci f args)))) m
+
+keeps-s_rhs : (bs : Option (List Code)) (ci : Code) (x : Rhs) → Keeps (s_rhs_with bs ci x)
+keeps-s_rhs bs ci (i.rhs_call xs) = keeps-s_call bs ci xs
+keeps-s_rhs bs ci (i.rhs_atom x) = keeps-ready (read_m ci x) (keeps-read ci x)
+
+keeps-store : (x : Target) (v : Value) → Keeps (store x v)
+keeps-store x v m = grind
+
+pub keeps-deliver : (d : Dest) (v : Value) → Keeps (deliver d v)
+keeps-deliver (to_ssa j) v m = refl
+keeps-deliver (to_place x) v m = keeps-store x v m
+
+keeps-on_called : (d : Dest) (c : Called) → Keeps (on_called d c)
+keeps-on_called d (ready v) m = keeps-deliver d v m
+keeps-on_called d (enter k fr) m = refl
+keeps-on_called d (asked q) m = refl
+
+keeps-replied : (d : Dest) (o : Outcome) → Keeps (replied d o)
+keeps-replied d (ok v) m = keeps-deliver d v m
+keeps-replied d (thrown y) m = refl
+
+-- A foreign call taken (#3380): an entry eval answers itself is delivered; any other is asked.
+keeps-own_or_ask : (d : Dest) (o : Option Outcome) (q : Request) → Keeps (own_or_ask d o q)
+keeps-own_or_ask d (some o) q m = keeps-replied d o m
+keeps-own_or_ask d none q m = refl
+
+keeps-s_foreign : (f : Foreign) (d : Dest) (vs : List Value) → Keeps (s_foreign f d vs)
+keeps-s_foreign f d vs m = keeps-own_or_ask d (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+  (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m
+
+keeps-declare : (f : List ℕ) → Keeps (declare_m f)
+keeps-declare f m = grind
+
+keeps-define_vals : (e : Exception) (dl : Node) (vs : List Value) (k : ℕ) (va : Bool) → Keeps (define_vals e dl vs k va)
+keeps-define_vals e dl vs k va m = grind
+
+-- A method of an imported function (#2354): `define_vals` on the import's function.
+keeps-define_import : (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Keeps (define_import ci f ts k va)
+keeps-define_import ci f ts k va m =
+  grind (λ (dl : ℕ). keeps-bind (traverse (read_m ci) ts) (λ vs. define_vals (refused 1570) (Nominal dl) vs k va) (keeps-reads ci ts) (λ vs. keeps-define_vals (refused 1570) (Nominal dl) vs k va) m)
+
+keeps-define_typed : (vs : List Value) (k : ℕ) (va : Bool) → Keeps (define_typed vs k va)
+keeps-define_typed vs k va m = grind
+
+keeps-define : (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Keeps (define_m ci f ts k va)
+keeps-define ci f ts k va m =
+  elim (eqb (length f) 0) as (λ c. eqb (length f) 0 ≡ c → heap_len (define_m ci f ts k va m).1 ≡ heap_len m) [
+    | true ↦ λ e. grind (e, keeps-bind (traverse (read_m ci) ts) (λ vs. define_typed vs k va) (keeps-reads ci ts) (λ vs. keeps-define_typed vs k va) m)
+    | false ↦ λ e. grind only (e, λ (c : Node). keeps-bind (traverse (read_m ci) ts) (λ vs. define_vals unsupported c vs k va) (keeps-reads ci ts) (λ vs. keeps-define_vals unsupported c vs k va) m,
+        keeps-define_import ci f ts k va m)
+  ] refl
+
+keeps-define_wvals : (dl : Node) (vs ws : List Value) (k : ℕ) (va : Bool) → Keeps (define_wvals dl vs ws k va)
+keeps-define_wvals dl vs ws k va m = grind
+
+keeps-define_wtyped : (vs ws : List Value) (k : ℕ) (va : Bool) → Keeps (define_wtyped vs ws k va)
+keeps-define_wtyped vs ws k va m = grind
+
+keeps-define_where : (ci : Code) (f : List ℕ) (ts vs : List Operand) (k : ℕ) (va : Bool) → Keeps (define_where ci f ts vs k va)
+keeps-define_where ci f ts vs k va m =
+  elim (eqb (length f) 0) as (λ c. eqb (length f) 0 ≡ c → heap_len (define_where ci f ts vs k va m).1 ≡ heap_len m) [
+    | true ↦ λ e. grind (e,
+        keeps-bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws k va)) (keeps-reads ci ts)
+          (λ xs. keeps-bind (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws k va) (keeps-reads ci vs)
+            (λ ws. keeps-define_wtyped xs ws k va)) m)
+    | false ↦ λ e. grind (e, λ (c : Node).
+        keeps-bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws k va)) (keeps-reads ci ts)
+          (λ xs. keeps-bind (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws k va) (keeps-reads ci vs)
+            (λ ws. keeps-define_wvals c xs ws k va)) m)
+  ] refl
+
+keeps-new_type : (n : List ℕ) (dc : Decl) → Keeps (new_type n dc)
+keeps-new_type t dc m =
+  let p = Machine.process m in
+  let defs = defs_of p in
+  let dn = length (pr.Defs.decls defs) in
+  let st = intern (pr.Defs.store defs) (Nominal dn) in
+  let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (dc ∷ []);
+       table = pr.Defs.table defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
+       names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs;
+       consts = pr.Defs.consts defs } in
+  let x = typ (ty_a st.1) (Decl.qual dc ++ decl_name_shown t) in
+  let L = λ (r : Step Control × Process). length (heap_of r.1) in
+  cond-eq (λ (r : Step Control × Machine). heap_len r.1) (valid_name t || eqb (get_or t 0 0) 35) _ _ (heap_len m)
+    (cond-eq L (ltb dn (2 ^ 32)) _ _ (length (heap_of p))
+      (cond-eq L (ltb st.1 (2 ^ 32)) _ _ (length (heap_of p)) (ap length (type_const-heap t x (with_defs defs2 p))) refl)
+      refl)
+    refl
+
+keeps-declared_type : (n : List ℕ) (dc : Decl) → Keeps (declared_type n dc)
+keeps-declared_type n dc m = grind (λ (e : Decl). keeps-new_type n e m)
+
+keeps-declare_const : (n : List ℕ) (v : Value) → Keeps (declare_const_v n v)
+keeps-declare_const n v m = grind
+
+keeps-declare_global : (n : List ℕ) (v : Value) → Keeps (declare_global_v n v)
+keeps-declare_global n v m = grind
+
+keeps-declare_type : (n : List ℕ) (v : Value) → Keeps (declare_type_v n v)
+keeps-declare_type n v m = grind (λ (dc : Decl). keeps-declared_type n dc m)
+
+keeps-declare_struct : (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value) → Keeps (declare_struct_v n mu fs v vs)
+keeps-declare_struct n mu fs v vs m = grind (λ (dc : Decl). keeps-declared_type n dc m)
+
+keeps-declare_param : (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs ps : List Value) → Keeps (declare_param_v n mu fs v vs ps)
+keeps-declare_param n mu fs v vs ps m = grind
+
+keeps-reserve_struct : (j : ℕ) (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) → Keeps (reserve_struct_v j n mu fs v)
+keeps-reserve_struct j n mu fs v m = grind
+
+keeps-fill_struct : (x : Value) (vs : List Value) → Keeps (fill_struct_v x vs)
+keeps-fill_struct x vs m = grind
+
+keeps-static_param : (bs : Option (List Code)) (ci : Code) (j k : ℕ) → Keeps (local_step bs ci j (i.static_param k))
+keeps-static_param bs ci j k m = elim (static_at (Frame.statics (Machine.frame m)) k) as
+    (λ z. static_at (Frame.statics (Machine.frame m)) k ≡ z → heap_len (local_step bs ci j (i.static_param k) m).1 ≡ heap_len m) [
+  | some v ↦ λ e. grind (e)
+  | none ↦ λ e. grind (e)
+  ] refl
+
+-- A `new`'s step: an immutable instance stored, or a mutable one's cell asked of the binding (`new_cell`).
+keeps-new_m : (j : ℕ) (vs : List Value) → Keeps (new_m j vs)
+keeps-new_m j vs m = grind
+
+keeps-enter : (ci : Code) (j l : ℕ) → Keeps (enter_m ci j l)
+keeps-enter ci j l m = grind
+
+keeps-leave : (k : ℕ) → Keeps (leave_m k)
+keeps-leave k m = grind
+
+-- **A statement's step keeps the heap's length.**
+pub keeps-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → Keeps (s_step bs ci j st)
+keeps-s_step bs ci j (julia (i.call xs)) m = keeps-bind (s_call_with bs ci xs) _ (keeps-s_call bs ci xs) (keeps-on_called (to_ssa j)) m
+keeps-s_step bs ci j (julia (i.assign x r)) m = keeps-bind (s_rhs_with bs ci r) _ (keeps-s_rhs bs ci r) (keeps-on_called (to_place x)) m
+keeps-s_step bs ci j (julia (i.atom x)) m = keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v u. refl) m
+keeps-s_step bs ci j (julia (i.goto l)) m = refl
+keeps-s_step bs ci j (julia (i.gotoifnot c l)) m = keeps-bind (read_m ci c) _ (keeps-read ci c) (λ v u. refl) m
+keeps-s_step bs ci j (julia (i.ret x)) m = keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v u. refl) m
+keeps-s_step bs ci j (julia i.unreachable) m = refl
+keeps-s_step bs ci j (julia (i.foreign_call f xs)) m = keeps-bind (traverse (read_m ci) xs) _ (keeps-reads ci xs) (keeps-s_foreign f (to_ssa j)) m
+keeps-s_step bs ci j (julia (i.foreign_global e x)) m = keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v u. refl) m
+keeps-s_step bs ci j (julia (i.newvar s)) m = refl
+keeps-s_step bs ci j (julia (i.isdefined s)) m = refl
+keeps-s_step bs ci j (julia (i.declare_function f)) m = keeps-declare f m
+keeps-s_step bs ci j (julia (i.define_method f ts [] k)) m = keeps-define ci f ts k (isva_at bs k) m
+keeps-s_step bs ci j (julia (i.define_method f ts (v ∷ vs) k)) m = keeps-define_where ci f ts (v ∷ vs) k (isva_at bs k) m
+keeps-s_step bs ci j (julia (i.static_param k)) m = keeps-static_param bs ci j k m
+keeps-s_step bs ci j (julia (i.enter l)) m = keeps-enter ci j l m
+keeps-s_step bs ci j (julia (i.leave hs)) m = keeps-leave (length hs) m
+keeps-s_step bs ci j (julia (i.pop_exception h)) m = keeps-bind (read_m ci h) _ (keeps-read ci h) (λ v u. grind) m
+keeps-s_step bs ci j (julia i.the_exception) m = grind
+keeps-s_step bs ci j (julia (i.declare_type n x)) m = keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v. keeps-declare_type n v) m
+keeps-s_step bs ci j (julia (i.new_struct xs)) m = keeps-bind (traverse (read_m ci) xs) _ (keeps-reads ci xs) (keeps-new_m j) m
+keeps-s_step bs ci j (julia (i.declare_struct n x mu fs ts ps)) m =
+  keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v.
+    keeps-bind (traverse (read_m ci) ts) _ (keeps-reads ci ts) (λ vs.
+      keeps-bind (traverse (read_m ci) ps) _ (keeps-reads ci ps) (λ pvs.
+        keeps-cond (eqb (length pvs) 0) (declare_struct_v n mu fs v vs) (declare_param_v n mu fs v vs pvs)
+          (keeps-declare_struct n mu fs v vs) (keeps-declare_param n mu fs v vs pvs)))) m
+keeps-s_step bs ci j (julia (i.declare_const n x)) m = keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v. keeps-declare_const n v) m
+keeps-s_step bs ci j (julia (i.reserve_struct n x mu fs)) m = keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v. keeps-reserve_struct j n mu fs v) m
+keeps-s_step bs ci j (julia (i.fill_struct x ts)) m =
+  keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v. keeps-bind (traverse (read_m ci) ts) _ (keeps-reads ci ts) (λ vs. keeps-fill_struct v vs)) m
+keeps-s_step bs ci j (julia (i.declare_global n x)) m = keeps-bind (read_m ci x) _ (keeps-read ci x) (λ v. keeps-declare_global n v) m
+keeps-s_step bs ci j (julia i.latestworld) m = refl
+
+-- **A foreign call's answer keeps the heap's length**, whatever the binding and its reply: the reply's
+-- write-back changes cells, never their number (`taken-length`), and its delivery keeps it.
+pub keeps-answered : {S : Type 0} (fa : Answers S) (q : Request) (dst : Dest) (m : Machine) (s : S)
+    → heap_len (answered fa (ask_call q) dst (m, s)).1.0 ≡ heap_len m
+keeps-answered fa q dst m s =
+  keeps-replied dst (took q (fa.0 s (fx.call q)).0 m).0 (took q (fa.0 s (fx.call q)).0 m).1
+  ∙ taken-length (decode (defs_of (Machine.process m))) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) (fa.0 s (fx.call q)).0 (heap_of (Machine.process m))
+
+-- A version's number delivered (#3540 B1) leaves the heap.
+pub keeps-answered-world : {S : Type 0} (fa : Answers S) (v : ℕ) (dst : Dest) (m : Machine) (s : S)
+    → heap_len (answered fa (ask_world v) dst (m, s)).1.0 ≡ heap_len m
+keeps-answered-world fa v dst m s = keeps-replied dst (fx.world_outcome (fa.0 s (fx.world v)).0) m
+
+-- A pointer's ask (#3380 K2) changes no cell.
+pub keeps-answered-resolve : {S : Type 0} (fa : Answers S) (k : ℕ) (dn : ℕ × List ℕ) (dst : Dest) (m : Machine) (s : S)
+    → heap_len (answered fa (ask_resolve k dn) dst (m, s)).1.0 ≡ heap_len m
+keeps-answered-resolve fa k dn dst m s = keeps-replied dst (fx.resolved (heap_end m) k dn (fa.0 s (fx.resolve k)).0) m
+
+pub keeps-answered-address : {S : Type 0} (fa : Answers S) (sg : Bool) (c o : ℕ) (dst : Dest) (m : Machine) (s : S)
+    → heap_len (answered fa (ask_address sg c o) dst (m, s)).1.0 ≡ heap_len m
+keeps-answered-address fa sg c o dst m s = keeps-replied dst (fx.addressed sg o (fa.0 s (fx.address c)).0) m

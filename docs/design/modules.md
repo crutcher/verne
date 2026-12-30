@@ -269,8 +269,8 @@ globals, backed by static name tables.
   `Base`'s and `Core`'s are lowering's `top` and `core` references.
 - **The process's globals** are `Main`'s, a flat list in the order they were first bound, scanned
   by `find` (`eval/specs/Process.antt:52-138`, `eval/src/process.rt:61-207`). A `Global` is a name and
-  a `BindingKind`: `assigned v | constant v | declared | imported`, chosen on 2026-12-20 (#336) so
-  that M6's `const` and M11's imports could add their meaning. Only `assigned` and `constant` are
+  a `BindingKind`: `constant v | declared | imported | typed h ov` (a global of type `h`, `Any` by default, #3728), chosen on 2026-12-20 (#336) so
+  that M6's `const` and M11's imports could add their meaning. Only a global and `constant` are
   made; `constant` only by `define_const`, for functions and types. There is no module on a global
   and no world range. The store's version (`Store.version`, #2873) is the one counter. `Process.naming` is the only per-module state,
   after `jl_module_t.counter`.

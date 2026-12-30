@@ -10,7 +10,11 @@
 //! tuple. `sub_open` is the `<:` specificity asks: `gsearch::search_open`, then this where that gives up.
 //! `sub_closed` is the one dispatch asks of a call's closed type: `gsearch::search`, then `refute_closed`.
 
+use crate::meet::pad;
 use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, put_a, reads_ok, ub_ok, Put, Verdict};
+use crate::gsets::leaf_lb;
+use crate::premises::sup_abstract;
+use crate::flags::decl_abstract;
 use crate::gsearch::{is_top, lrun, search, search_open, tuple_at};
 use crate::gnodes::closed_id;
 use crate::gstore::scoped;
@@ -185,6 +189,20 @@ fn kind_pick(ds: &[Decl], ks: &[u32]) -> Option<u32>
         }
     }
     acc
+}
+
+/// A type object we know the node contains. Return the type it names.
+fn object_of(store: &[Node], ds: &[Decl], n: &Node) -> Option<u32>
+    ensures { result ≡ sr.object_of store.now ds.now n.now }
+{
+    match n {
+        Node::TypeEgal(k, x) => if kind_ok(ds, *k) { Some(*x) } else { None },
+        Node::TypeOf(x) => match kind_pick(ds, &member_kinds(store, *x)) {
+            Some(_) => Some(*x),
+            None => None,
+        },
+        _ => None,
+    }
 }
 
 /// Whether the closed `c` has a type object whose type isn't below the closed `u` (`sr.obj_out`):
@@ -394,10 +412,49 @@ fn app_out(store: &[Node], ds: &[Decl], w: u32, c: u32) -> bool
     }
 }
 
+/// The type object at z fixes a type for the next argument.
+/// If y has even one value outside that type, this pair cannot fit.
+fn pin_pair(store: &[Node], ds: &[Decl], g: &[GNode], z: u32, y: u32, a: u32, b: u32) -> bool
+    ensures { result ≡ sr.pin_pair store.now ds.now g.now z y a b }
+{
+    if (a as usize) >= g.len() || (b as usize) >= g.len() || (z as usize) >= store.len() {
+        return false;
+    }
+    match &g[a as usize] {
+        GNode::GTypeOf(t) => { if *t != b { return false; } }
+        _ => return false,
+    }
+    match &g[b as usize] {
+        GNode::BVar(_) => {}
+        _ => return false,
+    }
+    match object_of(store, ds, &store[z as usize]) {
+        Some(x) => !is_subtype(store, ds, y, x),
+        None => false,
+    }
+}
+
+/// Look for adjacent Type{T} and T, including after a fixed prefix.
+fn pin_scan(store: &[Node], ds: &[Decl], g: &[GNode], ys: &[u32], xs: &[u32]) -> bool
+    requires { length ys.now ≡ length xs.now }
+    ensures { result ≡ sr.pin_scan store.now ds.now g.now ys.now xs.now }
+{
+    let mut acc = false;
+    let mut i = xs.len();
+    while i > 0 {
+        let j = i;
+        i -= 1;
+        if j < xs.len() {
+            acc = pin_pair(store, ds, g, ys[i], ys[j], xs[i], xs[j]) | acc;
+        }
+    }
+    acc
+}
+
 /// Test the fixed positions. A rest argument allows extra values but never removes a
 /// required position (`sr.tup_out`, #3215).
 fn tup_out(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32], c: u32, rest: bool, xs: &[u32]) -> bool
-    ensures { result ≡ elim (get_elem? store.old c) [ | Some m ↦ sr.tup_out (λ y x. sr.out_part f store.old ds.now g.now tau.now y x) store.old ds.now rest xs.now m | None ↦ false ] }
+    ensures { result ≡ elim (get_elem? store.old c) [ | Some m ↦ sr.tup_out (λ y x. sr.out_part f store.old ds.now g.now tau.now y x) f store.old ds.now g.now rest xs.now m | None ↦ false ] }
     ensures { store.new ≡ store.old }
 {
     let ci = c as usize;
@@ -417,6 +474,7 @@ fn tup_out(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32
         return true;
     }
     out_list(f, store, ds, g, tau, &ys, xs)
+        || (!rest && f > 1 && pin_scan(store, ds, g, &ys, xs))
 }
 
 /// Whether the closed `c` has a value that part `h` has under no binder values below `tau`'s, in `f`
@@ -441,12 +499,156 @@ pub fn out_part(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: 
     }
     let k = f - 1;
     match &g[i] {
-        GNode::GTypeOf(a) => ty_out(store, ds, g, tau, c, *a),
+        GNode::GTypeOf(a) => {
+            if ty_out(store, ds, g, tau, c, *a) {
+                return true;
+            }
+            let ci = c as usize;
+            if ci >= store.len() {
+                return false;
+            }
+            // If x has even one value that a lacks, its type object
+            // cannot be in Type{a}. A tuple itself is never an object of this form.
+            match object_of(store, ds, &store[ci]) {
+                Some(x) => out_part(k, store, ds, g, tau, x, *a),
+                None => match &store[ci] {
+                    Node::Tuple(ys) => inh_list(store.len(), store, ds, ys),
+                    _ => false,
+                },
+            }
+        }
         GNode::GTuple(xs) => tup_out(k, store, ds, g, tau, c, false, xs),
         GNode::GVararg(xs, _) => tup_out(k, store, ds, g, tau, c, true, xs),
         GNode::App(w, _) => app_out(store, ds, *w, c),
         _ => false,
     }
+}
+
+/// A direct occurrence of the innermost binder.
+fn direct(g: &[GNode], x: u32) -> bool
+    ensures { result ≡ sr.direct g.now x }
+{
+    let i = x as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::BVar(k) => *k == 0,
+        _ => false,
+    }
+}
+
+/// A foreign value fits no leaf. An instance forces a particular
+/// concrete declaration, which must agree with the rest of the tuple.
+fn diag_step(store: &[Node], ds: &[Decl], g: &[GNode], y: u32, x: u32, r: (bool, Option<u32>)) -> (bool, Option<u32>)
+    ensures { result ≡ sr.diag_step store.now ds.now g.now y x r }
+{
+    let i = y as usize;
+    if !direct(g, x) || i >= store.len() {
+        return r;
+    }
+    match &store[i] {
+        Node::Any => (true, None),
+        Node::Nominal(d) => {
+            if !kind_ok(ds, *d) {
+                return r;
+            }
+            let clash = match r.1 {
+                Some(e) => e != *d,
+                None => false,
+            };
+            (r.0 | decl_abstract(ds, *d) | clash, Some(*d))
+        }
+        _ => r,
+    }
+}
+
+/// Fold the demands from right to left.
+fn diag_scan(store: &[Node], ds: &[Decl], g: &[GNode], ys: &[u32], xs: &[u32]) -> (bool, Option<u32>)
+    requires { length xs.now ≤ length ys.now }
+    ensures { result ≡ sr.diag_scan store.now ds.now g.now ys.now xs.now }
+{
+    let mut acc: (bool, Option<u32>) = (false, None);
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = diag_step(store, ds, g, ys[i], xs[i], acc);
+    }
+    acc
+}
+
+/// Count uses that cannot be skipped by choosing a union arm.
+fn direct_count(g: &[GNode], xs: &[u32]) -> usize
+    ensures { result ≡ sr.direct_count g.now xs.now }
+{
+    let mut count = 0usize;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        if direct(g, xs[i]) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// At this call length a rest parameter supplies each missing position.
+/// If the prefix is too long, the length check below rejects the attempt.
+fn diag_slots(g: &[GNode], b: u32, n: usize) -> Option<Vec<u32>>
+    ensures { result ≡ sr.diag_slots g.now b n }
+{
+    let i = b as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::GVararg(xs, r) => Some(pad(xs, *r, n)),
+        _ => tuple_at(g, b),
+    }
+}
+
+/// A nested tuple can itself require a pair of incompatible leaves.
+fn diag_nested(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ys: &[u32], xs: &[u32]) -> bool
+    requires { length ys.now ≡ length xs.now }
+    ensures { result ≡ sr.some_out (λ y x. sr.diag_part f store.now ds.now g.now y x) ys.now xs.now }
+{
+    let mut i = xs.len();
+    let mut acc = false;
+    while i > 0 {
+        i -= 1;
+        acc = diag_part(f, store, ds, g, ys[i], xs[i]) | acc;
+    }
+    acc
+}
+
+fn diag_part(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], c: u32, b: u32) -> bool
+    ensures { result ≡ sr.diag_part f store.now ds.now g.now c b }
+{
+    let i = c as usize;
+    if f == 0 || i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Tuple(ys) => match diag_slots(g, b, ys.len()) {
+            Some(xs) => {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                if diag_scan(store, ds, g, ys, &xs).0 && direct_count(g, &xs) > 1 && sup_abstract(ds) {
+                    return inh_list(store.len(), store, ds, ys);
+                }
+                diag_nested(f - 1, store, ds, g, ys, &xs) && inh_list(store.len(), store, ds, ys)
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn diag_out(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, l: u32, b: u32) -> bool
+    ensures { result ≡ sr.diag_out store.now ds.now g.now c l b }
+{
+    diag_part(g.len(), store, ds, g, c, b) && leaf_lb(store, ds, g, l) && diagonal(g, b)
 }
 
 /// `h`'s run of binders under `tau`, refuted for the closed `c` (`sr.out_run`): each upper bound covariant,
@@ -464,7 +666,10 @@ pub fn out_run(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &
     }
     let k = f - 1;
     match &g[i] {
-        GNode::All(_, _, u, b) => {
+        GNode::All(_, l, u, b) => {
+            if diag_out(store, ds, g, c, *l, *b) {
+                return true;
+            }
             if !cov_ok(k, g, *u) {
                 return false;
             }
@@ -609,12 +814,20 @@ fn leaf_from(f: usize, store: &[Node], ds: &[Decl], u: u32, i: usize) -> Option<
 }
 
 /// A binder's value in try `i` (`sr.pick`): for a diagonal one, the `i`th leaf candidate below its
-/// closed upper bound `t`, interned; else `t`.
+/// closed upper bound. Try an arm of a union or an interned declaration. Other binders get the bound.
 fn pick(i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, t: u32) -> Option<u32>
     ensures { (sgst.as_step result, store.new) ≡ sr.pick i ds.now g.now b t store.old }
 {
     if !diagonal(g, b) {
         return Some(t);
+    }
+    // A union already names candidates. Each arm still has to pass
+    // the same leaf and bound checks as a declaration we looked up.
+    let ti = t as usize;
+    if ti < store.len() {
+        if let Node::Union(xs) = &store[ti] {
+            return if i < xs.len() { Some(xs[i]) } else { None };
+        }
     }
     match leaf_from(ds.len(), store, ds, t, i) {
         Some(d) => {

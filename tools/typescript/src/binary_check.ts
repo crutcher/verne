@@ -21,6 +21,9 @@
  * run with both streams in one pipe, which must give that file up to its first `ERROR: `: the streams'
  * writes are in Julia's order (#957). Programs in `run/known_differences.txt` and
  * `reports/known_differences.txt` are skipped, as the conformance test expects them to differ.
+ * - `tests/conformance/broken_pipe` (#3372): each runs with stdout a pipe whose reader has closed, made as
+ *   `regenerate.sh` makes it, so that every write to it fails; its whole stderr is the `.err` file, and it
+ *   exits 1: the binary heeds its binding's replies, so a failed write throws rc2's `IOError` (#3370).
  * - `tests/conformance/multi` (#2355): each folder is a program of several files, run as `verne main.jl`
  *   from a copy of the folder. Its stdout and stderr, with the copy's path written `DIR`, are `main.out`
  *   and `main.err`, by main.jl's modes, and it exits 0 only when stderr has no `ERROR: `.
@@ -28,7 +31,7 @@
  * Every check runs twice (#1566): as `verne FILE`, by the default evaluator (the recursion), and as
  * `verne --machine FILE`, by the machine. `verne --help` must write the usage to stdout and exit 0.
  * Programs that never end (`ENDLESS`, #921) must write what they print while they run, and one that prints
- * for ever must keep its memory: by both evaluators, as the recursion tells each step's output as it ends.
+ * for ever must keep its memory: by both evaluators, as each tells an event to the binding as it is made.
  *
  * Every run gets the caller's environment less `VERNE_DEV`, so that what is checked is the default output.
  * The development mode (`VERNE_DEV=1`, #2879) is checked on its own, on the programs of `reports` and
@@ -52,6 +55,7 @@ const RUN = join(ROOT, "tests", "conformance", "run");
 const SYNTAX = join(ROOT, "tests", "conformance", "syntax_errors");
 const REPORTS = join(ROOT, "tests", "conformance", "reports");
 const MULTI = join(ROOT, "tests", "conformance", "multi");
+const BROKEN_PIPE = join(ROOT, "tests", "conformance", "broken_pipe");
 const UNSUPPORTED = join(ROOT, "tests", "conformance", "unsupported");
 
 /** The passes: the options before FILE, and the name a failure is reported under (#1566). */
@@ -95,6 +99,21 @@ function run(source: string, work: string, given = "FILE", home = "", flags: str
   const done = spawnSync(BINARY, [...flags, given], { cwd: work, env: envFor(home, dev), stdio: ["inherit", "pipe", "pipe"], maxBuffer: 1 << 30 });
   if (done.error !== undefined) throw done.error;
   return { out: latin1(done.stdout), err: latin1(done.stderr), code: status(done) };
+}
+
+/**
+ * `verne FLAGS FILE` on a copy of `source`, its stdout a pipe whose reader has closed (#3372): a FIFO
+ * opened both ways, then for writing, then closed for reading, as `regenerate.sh` makes it, so it has no
+ * reader before the binary starts. Its stderr and status.
+ */
+function runBroken(source: string, work: string, flags: string[] = []): Ran {
+  writeFileSync(join(work, "FILE"), readFileSync(source));
+  const fifo = join(work, "fifo");
+  rmSync(fifo, { force: true });
+  const script = 'fifo=$1; shift; mkfifo "$fifo" && exec 3<> "$fifo" 4> "$fifo" 3<&- && rm -f "$fifo" && exec "$@" >&4 4>&-';
+  const done = spawnSync("sh", ["-c", script, "sh", fifo, BINARY, ...flags, "FILE"], { cwd: work, env: envFor(""), stdio: ["inherit", "ignore", "pipe"], maxBuffer: 1 << 30 });
+  if (done.error !== undefined) throw done.error;
+  return { out: "", err: latin1(done.stderr), code: status(done) };
 }
 
 /** What `verne FLAGS FILE` writes with stdout and stderr in one pipe, cut by the `merged` mode. */
@@ -181,10 +200,9 @@ function startsLike(source: string, got: string, want: string): boolean {
 }
 
 /**
- * Programs that never end (#921), each with the options it is checked under: a print, then a loop, by
- * either evaluator (the print is a statement of its own, so even the recursion writes it before the loop);
- * and a loop that prints, by the machine only, which writes inside a statement (the recursion, the
- * default, writes a statement's output when it ends, so it writes none of this one's).
+ * Programs that never end (#921), each with the options it is checked under: a print, then a loop; and a
+ * loop that prints, which writes inside a statement that never ends. Both by either evaluator: each tells
+ * its binding an event as it is made (lower's `advance_told`, #3370 item 4).
  */
 export const ENDLESS: [string, string, number, string[][]][] = [
   ["a loop after a print", "println(1); while true end\n", 1, [[], ["--machine"]]],
@@ -376,6 +394,14 @@ function checkPass(work: string, flags: string[], tag: string, bad: string[]): n
       }
     }
   });
+  for (const source of programs(BROKEN_PIPE)) {
+    const r = runBroken(source, work, flags);
+    const err = normal(source, r.err, work);
+    checked += 1;
+    if (!same(source, err, named(read(withSuffix(source, ".err")), work)) || r.code !== 1) {
+      bad.push(`${rel(source)}${tag}: with stdout a broken pipe, stderr or status differs (status ${r.code})`);
+    }
+  }
   const knownReports = knownDifferences(REPORTS);
   for (const source of programs(REPORTS)) {
     const r0 = rel(source);
@@ -463,7 +489,7 @@ function checkDev(work: string, bad: string[]): number {
 export async function main(): Promise<number> {
   try {
     if (!existsSync(BINARY)) throw new Exit(`error: no ${rel(BINARY)}: build //${cratePath("cli")}/verne first`);
-    readModes([...programs(SYNTAX), ...programs(REPORTS), ...programs(RUN), ...multiPrograms()]);
+    readModes([...programs(SYNTAX), ...programs(REPORTS), ...programs(BROKEN_PIPE), ...programs(RUN), ...multiPrograms()]);
     const bad: string[] = [];
     let checked = 0;
     const work = mkdtempSync(join(tmpdir(), "binary_check-"));

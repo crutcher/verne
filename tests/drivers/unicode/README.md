@@ -59,8 +59,8 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
     given unicode's reply, and `proofs/Respond.antt` matches the loop's facts to driver's lemmas.
 - **Not proved:** what `runs` writes. It is total, but no spec says its lines are the runs of the
   function's answers; `unicode_check.sh` compares them with Julia's, every code point.
-- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
-  crates under `crates/` today (#1096).
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format; `tools/typescript/src/proof_ledger.ts` reads it as
+  `unicode_driver`'s (#1096).
 - **Tests** (`src/tests.rt`): the tests check `respond` on known answers of Julia 1.14.0-rc1, one code
   point at a time (past U+10FFFF and past 0x1fffff too) and as runs (`isspace`'s first and last), on a
   name it doesn't know, and on the edges the proof made total.
