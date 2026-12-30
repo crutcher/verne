@@ -304,6 +304,7 @@ with it.
 | `rn_l`, `rn_out`, `md_too_new-rn`, `fresh_or-rn`, `main_from-rn`, `base_from-rn`, `user_from-rn`, `module_from-rn`, `module_get_at-rn`, `md_global_at-rn`, `getglobal_m-rn`; `read_global-rn`, `read_base-rn`, `read_user-rn`, `unheld_base-fix`, `read-rn` | Layer A2c: a partition read at `σ v` of the renamed bindings, Main's, Base's, Core's or a user module's (and `getglobal`), is the read at `v`, its outcome renamed (`rn_out`): only a "may be too new" `UndefVarError` carries the read's version. So is an operand's read on the renamed machine (`read-rn`, for layer A3). |
 | `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offer-rn`, `offers_go-rn`, `offers-rn`, `offered-rn`, `const_is_base-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
 | `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
+| `map-fixed`, `rn_last-id`, `rn_range-id`, `rn_entry-id`, `rn_table-id`, `rn_part-id`, `rn_global-id`, `rn_globals-id`, `rn_module-id`, `rn_defs-id`, `rn_seals-id`, `rn_store-id`, `rn-id`, `rn_scope-id`, `rn_exc-id`, `rn_out-id` | **The identity renames nothing** (#3540 B4, the trees, part 2): a law of a renamed run, at `λ x. x`, is a law of the run itself. |
 | `win_ids-rn`, `own_at-rn`, `all_own-rn`, `win_own-rn`, `am_beaten-rn`, `unbeaten-rn`, `candidate-rn`, `candidates-rn`, `sigs_of-rn`, `ambiguity-rn` | A call's other reads of the renamed table and seals (`Unheld`'s, `Ambiguity`'s, for layer A3) are the same. |
 
 Not yet (A4): the module writers are layer A4a's (`lemmas/EquivariantWrites.antt`, below), the calls and
@@ -423,6 +424,7 @@ same kit (`lower`'s `lemmas/EquivariantReval.antt`).
 | `over-leaf`, `over-pure`, `over-cond`, `over-at`, `over-bind`, `over-then`, `over-map`, `over-pre`, `ro`, `ro-out`, `le-self`, `le-tr` | The kit: an action that takes no reply, a branch, a bind (the replies taken in order), a state changed first. |
 | `world_outcome-fix`, `fails-fix` | A version's number and a builtin's failure carry no version. |
 | `declare_t-rn`, `store_var-over`, `assign-over`, `node-over` | A global declared and stored, an assignment, a node by its head. |
+| `hyp-id`, `room-id`, `rn_tstate-id`, `eval-retake` | **At the identity** (#3540 B4, the trees, part 2): `Hyp` holds of `λ x. x`, room for `σ` is room for it, and so a run under the replies it took, then any, ends as it did (`eval-retake`): one list of replies runs a tree and its renamed copy. |
 | `eval-over`, `eval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `tv.eval f e (rn_tstate σ (taken ++ rest) s) ≡ (rn_out σ o, rn_tstate σ rest s')`. |
 
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
@@ -454,7 +456,7 @@ A program's run and its copy with versions renamed are alike under the order-onl
 `Rattle.eval.specs.Lemmas.WorldAgeEquivalent`, A4c's run law with B3's blind binding, through the recording.
 Hypotheses: A4c's (`StrictMono`, an `aged` store, `TailShift` at the start, room at the original run's last
 process) and B3's (the wrapped binding is `Unversioned`). Reval's law is `lower`'s `trees-ranked-alike`
-(`proofs/TreesRenaming.antt`); the tree evaluator's waits for #3845.
+(`proofs/TreesRenaming.antt`); the tree evaluator's is `lower`'s `eval-ranked-alike` (`proofs/EvalAgrees.antt`).
 
 | Name | Says |
 |---|---|
