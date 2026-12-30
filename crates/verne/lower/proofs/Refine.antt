@@ -1,10 +1,18 @@
 -- The refinement theorem (#336), layers 2 to 7: a node's segment of lowered code, walked, does what
 -- `reval` does with the node. Atoms first.
 from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false, eqb, ltb, ◌||◌
-mod Refine ⦃this_target : ThisTarget⦄ where
+from std.List use List
+from Rattle.eval.specs.Binding use Wrote
+mod Refine ⦃this_target : ThisTarget⦄ (replies : List Wrote) where
+
+-- `replies` are the run's (#3710): a stream, which `reval`'s state and the machine's run both hear.
+
+from Rattle.eval.specs.EvalIr use Result, eval_ir_under, both, runner, depth
+from Rattle.eval.specs.Foreign use refuse
+from Rattle.eval.specs.Lemmas.Plain use plain_walk
 
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use get_elem?, get_or, set, length, lengths, elements, replicate, take, take-nil
+from native.List use get_elem?, get_or, set, length, lengths, elements, replicate, take, take-nil, drop
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌, fun_ext
@@ -53,8 +61,10 @@ from Rattle.eval.specs.Monad use traverse
 from Rattle.facts.specs.Lemmas.State use done, stop
 from Rattle.ir.specs.Linear use operands
 from Rattle.eval.specs.Lemmas.Walk use Walked, at, ended
--- Lowered code is walked as from no open handler (RFC 02, #1637): a throw ends the walk (`Plain.antt`).
-from Rattle.eval.specs.Lemmas.Plain use plain_walk as walk, plain_walk-append as walk-append, then_plain as then_walk, run_from-plain
+from Rattle.eval.specs.Lemmas.Replies use heard_walk, heard_walk-append, heard_walk-none, then_heard, fails_since-same, run_from-heard
+from Rattle.eval.specs.Lemmas.Plain use run_from-plain
+from Rattle.eval.specs.EvalIr use world_ask, world_name
+use Rattle.eval.specs.Binding as bd
 from Rattle.eval.specs.EvalIr use eval_ir, entry
 from Rattle.eval.specs.EvalIr use s_eval_ir
 from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
@@ -86,6 +96,21 @@ from Rattle.ast.specs use Lit
 from Rattle.lower.specs.Desugar use is_intrinsic
 from Rattle.eval.specs.EvalIr use core_value
 
+-- Lowered code is walked as from no open handler (RFC 02, #1637), a throw ending the walk, and under the run's
+-- replies (#3710): a failed write throws (`Replies.antt`).
+abbrev pub walk : XCode → ℕ → ℕ → Machine → Walked
+walk = heard_walk replies
+
+abbrev pub then_walk : XCode → ℕ → Walked → Walked
+then_walk = then_heard replies
+
+pub walk-append : (ci : XCode) (j k i : ℕ) (m : Machine) → walk ci (j + k) i m ≡ then_walk ci k (walk ci j i m)
+walk-append = heard_walk-append replies
+
+-- A statement that told nothing failed no write.
+pub quiet : (m : Machine) → bd.fails_since replies (pr.Process.trace (Machine.process m)) (pr.Process.trace (Machine.process m)) ≡ none
+quiet m = fails_since-same replies (pr.Process.trace (Machine.process m))
+
 -- A global read's statement, walked: as `reval` reads the global, it goes on with the value stored, or
 -- the run ends with the exception.
 pub global-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (x : List ℕ) (m : Machine)
@@ -100,8 +125,8 @@ global-walks lin xs ys t x m is =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_atom (l_global main x))) in
   elim (read_global (frame_at m) x (Machine.process m)) as (λ o. read_global (frame_at m) x (Machine.process m) ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m
       ≡ elim o [ | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v m) | thrown y ↦ ended (finished (thrown y)) m ]) [
-    | ok v ↦ λ e. grind (found, e)
-    | thrown y ↦ λ e. grind (found, e)
+    | ok v ↦ λ e. grind (found, quiet m, e)
+    | thrown y ↦ λ e. grind (found, quiet m, e)
   ] refl
 
 -- The value a statement stored, read through its temporary, in numbered code.
@@ -123,12 +148,14 @@ abbrev pub Keeps : ℕ → Machine → Machine → Type 0
 Keeps i m m' = (t : ℕ) → t < i → get_or (Frame.values (Machine.frame m')) t none ≡ get_or (Frame.values (Machine.frame m)) t none
 
 -- The machine agrees with `reval`'s state: the same process, each local's slot holding what the
--- local does, and the same version handle (#2878): the frame's is the state's.
+-- local does, and the same version handle (#2878): the frame's is the state's. The state's replies are the
+-- run's (#3710), which the walk hears by.
 abbrev pub Agree : Machine → rv.RState → Type 0
 Agree m s = (Machine.process m ≡ rv.RState.process s)
   × ((k : ℕ) → k < length (rv.RState.locals s) → get_or (Frame.slots (Machine.frame m)) k none ≡ get_or (rv.RState.locals s) k none)
   × (length (rv.RState.locals s) ≤ length (Frame.slots (Machine.frame m)))
   × (frame_at m ≡ rv.RState.at s)
+  × (rv.RState.replies s ≡ replies)
 
 -- A statement's value, read in a machine that keeps it, reads alike.
 pub ssa-kept : (ci : XCode) (j : ℕ) (m m' : Machine)
@@ -197,7 +224,7 @@ pub unreachable-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (m : Machin
 unreachable-walks lin xs ys t m is =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia unreachable) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t l_unreachable) in
-  grind (found)
+  grind (found, quiet m)
 
 -- ---- Layer 2: a global read, outside an index
 
@@ -219,7 +246,7 @@ global-read-sim lin lp xs post t x m s shape h same room =
               ≡ get_or (Frame.values (Machine.frame (put_value (count xs + 1) v m))) (count xs + 1 - 1) none =
             grind (kept (count xs) (grind)) in
           grind (opis, reads, ssa-kept (embed (renumber lin)) (count xs + 1) (put_value (count xs + 1) v m) m2 same-entry) in
-        (1, put_value (count xs + 1) v m, grind (walks, e), stable, (same.0, same.1, same.2, grind (same.3)), grind (keeps), grind (lengths), refl)
+        (1, put_value (count xs + 1) v m, grind (walks, e), stable, (same.0, same.1, same.2, grind (same.3), same.4), grind (keeps), grind (lengths), refl)
     | thrown y ↦ λ e. (1, m, grind (walks, e), same.0)
   ] refl
 
@@ -753,9 +780,22 @@ called_by xs m r = elim r.0 [
   | thrown y ↦ ended (finished (thrown y)) (with_process r.1 m)
 ]
 
--- Where a call of the builtin named `n` on `vs` leaves the walk.
+-- Whether a write among the events that led from the first process to the second failed, by the run's replies.
+abbrev pub failed_write : Process → Process → Option Exception
+failed_write p q = bd.fails_since replies (Process.trace p) (Process.trace q)
+
+-- Where a call of the builtin named `n` on `vs` leaves the walk: where its answer does, unless a write of its
+-- own failed. That throws, from the machine the answer left (#3710).
 abbrev pub called : List Item → Machine → List ℕ → List Value → Walked
-called xs m n vs = called_by xs m (rf.run_builtin (frame_at m) n vs (Machine.process m))
+called xs m n vs =
+  let r = rf.run_builtin (frame_at m) n vs (Machine.process m) in
+  elim (failed_write (Machine.process m) r.1) [
+    | none ↦ called_by xs m r
+    | some y ↦ ended (finished (thrown y)) (elim r.0 [
+        | ok v ↦ put_value (count xs + 1) v (with_process r.1 m)
+        | thrown z ↦ with_process r.1 m
+      ])
+  ]
 
 -- A call that runs `F` on the process, walked to `called_by`: `F`'s flow and process, in `reval` too
 -- (its process is `eval_ir`'s, by `Agree`).
@@ -794,10 +834,36 @@ pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List It
     → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs
     → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1
 invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
-  -- The builtin reads a module at the frame's version, the state's (`Agree`, #3812).
-  subst (λ a. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of (rf.run_builtin a n vs (rv.RState.process s)).0)
-      (rv.with_process (rf.run_builtin a n vs (rv.RState.process s)).1 s)) agree.3
-    (proc-sim lin lp xs ys t cs (rf.run_builtin (frame_at m) n vs) m s is h agree room cw)
+  let r = rf.run_builtin (frame_at m) n vs (Machine.process m) in
+  let P : Option Exception → Type 0 = λ o. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of (rf.thrown_or o r.0)) (rv.with_process r.1 s) in
+  let same : (rv.flow_of (rf.thrown_or (failed_write (Machine.process m) r.1) r.0), rv.with_process r.1 s) ≡ rv.invoke_r n vs s =
+    ap (λ q. (rv.flow_of (rf.thrown_or (bd.fails_since replies (Process.trace q) (Process.trace (rf.run_builtin (frame_at m) n vs q).1)) (rf.run_builtin (frame_at m) n vs q).0),
+              rv.with_process (rf.run_builtin (frame_at m) n vs q).1 s)) agree.0
+    -- The builtin reads a module at the frame's version, the state's (`Agree`, #3812).
+    ∙ ap (λ a. (rv.flow_of (rf.thrown_or (bd.fails_since replies (Process.trace (rv.RState.process s)) (Process.trace (rf.run_builtin a n vs (rv.RState.process s)).1)) (rf.run_builtin a n vs (rv.RState.process s)).0),
+              rv.with_process (rf.run_builtin a n vs (rv.RState.process s)).1 s)) agree.3
+    ∙ ap (λ ws. (rv.flow_of (rf.thrown_or (bd.fails_since ws (Process.trace (rv.RState.process s)) (Process.trace (rf.run_builtin (rv.RState.at s) n vs (rv.RState.process s)).1)) (rf.run_builtin (rv.RState.at s) n vs (rv.RState.process s)).0),
+              rv.with_process (rf.run_builtin (rv.RState.at s) n vs (rv.RState.process s)).1 s)) (sym agree.4) in
+  subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) same
+    (elim (failed_write (Machine.process m) r.1) as (λ o. failed_write (Machine.process m) r.1 ≡ o → P o) [
+      | none ↦ λ e.
+          let cw2 : walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m r = cw ∙ (rw (e) refl) in
+          let ps = proc-sim lin lp xs ys t cs (rf.run_builtin (frame_at m) n vs) m s is h agree room cw2 in
+          subst (λ q. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of (rf.run_builtin (frame_at m) n vs q).0) (rv.with_process (rf.run_builtin (frame_at m) n vs q).1 s)) (sym agree.0) ps
+      | some y ↦ λ e.
+          let m2 : Machine = elim r.0 [ | ok v ↦ put_value (count xs + 1) v (with_process r.1 m) | thrown z ↦ with_process r.1 m ] in
+          let same_p : Machine.process m2 ≡ r.1 = elim r.0 as (λ o. Machine.process (elim o [ | ok v ↦ put_value (count xs + 1) v (with_process r.1 m) | thrown z ↦ with_process r.1 m ]) ≡ r.1) [ | ok v ↦ refl | thrown z ↦ refl ] in
+          (1, m2, cw ∙ (rw (e) refl), same_p)
+    ] refl)
+
+-- A call's operands are none exactly when its values are, so the statement's test of the world ask (#3540 B1) is
+-- the values'.
+pub world-tests : (lin : Linear) (md : Module) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
+    → AllStable lin ops vs i m → world_name (global md f) (operands (tables lin).0 ops) ≡ world_ask f vs
+world-tests lin md f [] [] i m st = refl
+world-tests lin md f (op ∷ ops) (v ∷ vs) i m st = refl
+world-tests lin md f [] (v ∷ vs) i m st = absurd st
+world-tests lin md f (op ∷ ops) [] i m st = absurd st
 
 pub call-walks : (lin : Linear) (md : Module) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
     → Callable md f → is_rethrow (global md f) (operands (tables lin).0 ops) ≡ false
@@ -808,13 +874,22 @@ call-walks lin md xs ys t f ops vs i m cl nr is st =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global md f ∷ ops))) in
   let args = reads-all lin ops vs i m st in
   let cc = callable-callee (embed (renumber lin)) md f cl in
-  elim ((rf.run_builtin (frame_at m) f vs (Machine.process m)).0) as (λ o. (rf.run_builtin (frame_at m) f vs (Machine.process m)).0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m
-      ≡ elim o [
-          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process ((rf.run_builtin (frame_at m) f vs (Machine.process m)).1) m))
-          | thrown y ↦ ended (finished (thrown y)) (with_process ((rf.run_builtin (frame_at m) f vs (Machine.process m)).1) m)
-        ]) [
-    | ok v ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
-    | thrown y ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+  let wt = world-tests lin md f ops vs i m st in
+  let r = rf.run_builtin (frame_at m) f vs (Machine.process m) in
+  let fw = failed_write (Machine.process m) r.1 in
+  elim (world_ask f vs) as (λ c. world_ask f vs ≡ c → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+    | true ↦ λ a. grind (found, a, wt, args, quiet m, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+    | false ↦ λ a.
+        elim fw as (λ w. fw ≡ w → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+        | none ↦ λ w. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+            | ok v ↦ λ e. grind (found, a, wt, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+            | thrown y ↦ λ e. grind (found, a, wt, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+          ] refl
+        | some x ↦ λ w. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+            | ok v ↦ λ e. grind (found, a, wt, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+            | thrown y ↦ λ e. grind (found, a, wt, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+          ] refl
+      ] refl
   ] refl
 
 -- ---- Steps and parts
@@ -963,8 +1038,8 @@ apply-walks lin xs ys t ops vs i m is st =
           | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (apply_p vs (Machine.process m)).1 m))
           | thrown y ↦ ended (finished (thrown y)) (with_process (apply_p vs (Machine.process m)).1 m)
         ]) [
-    | ok v ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2)
-    | thrown y ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2)
+    | ok v ↦ λ e. grind (found, quiet m, args, e, cc.0, cc.1, cc.2)
+    | thrown y ↦ λ e. grind (found, quiet m, args, e, cc.0, cc.1, cc.2)
   ] refl
 
 -- That call, simulated: `apply_vals`' flow and state.
@@ -1005,8 +1080,8 @@ where-walks lin xs ys t g ops vs i m e ew is st =
           | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (where_p g vs (Machine.process m)).1 m))
           | thrown y ↦ ended (finished (thrown y)) (with_process (where_p g vs (Machine.process m)).1 m)
         ]) [
-    | ok v ↦ λ o. grind (found, args, o, cc.0, cc.1, cc.2, cc.3)
-    | thrown y ↦ λ o. grind (found, args, o, cc.0, cc.1, cc.2, cc.3)
+    | ok v ↦ λ o. grind (found, quiet m, args, o, cc.0, cc.1, cc.2, cc.3)
+    | thrown y ↦ λ o. grind (found, quiet m, args, o, cc.0, cc.1, cc.2, cc.3)
   ] refl
 
 -- That call, simulated: `where_vals`' flow and state.
@@ -1040,13 +1115,21 @@ call-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (ssa j0 ∷ operands (tables lin).0 ops))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
   let args = reads-all lin ops vs i m st in
-  elim ((rf.run_builtin (frame_at m) n vs (Machine.process m)).0) as (λ o. (rf.run_builtin (frame_at m) n vs (Machine.process m)).0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m
-      ≡ elim o [
-          | ok w ↦ at (count xs + 2) (put_value (count xs + 1) w (with_process ((rf.run_builtin (frame_at m) n vs (Machine.process m)).1) m))
-          | thrown y ↦ ended (finished (thrown y)) (with_process ((rf.run_builtin (frame_at m) n vs (Machine.process m)).1) m)
-        ]) [
-    | ok w ↦ λ e. grind (found, args, e, rv0, z)
-    | thrown y ↦ λ e. grind (found, args, e, rv0, z)
+  let r = rf.run_builtin (frame_at m) n vs (Machine.process m) in
+  let fw = failed_write (Machine.process m) r.1 in
+  elim (world_ask n vs) as (λ c. world_ask n vs ≡ c → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+    | true ↦ λ a. grind (found, a, args, quiet m, rv0, z)
+    | false ↦ λ a.
+        elim fw as (λ h. fw ≡ h → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+        | none ↦ λ h. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+            | ok w ↦ λ e. grind (found, a, args, e, h, rv0, z)
+            | thrown y ↦ λ e. grind (found, a, args, e, h, rv0, z)
+          ] refl
+        | some x ↦ λ h. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+            | ok w ↦ λ e. grind (found, a, args, e, h, rv0, z)
+            | thrown y ↦ λ e. grind (found, a, args, e, h, rv0, z)
+          ] refl
+      ] refl
   ] refl
 
 -- Else, with no method bodies, a value that isn't a type isn't called: the arguments read, `not_callable` (#1801).
@@ -1058,7 +1141,7 @@ call-walks-other lin xs ys t op0 j0 ops vs i m v oj rv0 z nt is st =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (ssa j0 ∷ operands (tables lin).0 ops))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
   let args = reads-all lin ops vs i m st in
-  grind (found, args, rv0, z, nt)
+  grind (found, quiet m, args, rv0, z, nt)
 
 -- A type called with no method bodies (#2435), run on a process at version `w`: `ctor.bare_ctor` on its
 -- definitions.
@@ -1080,8 +1163,8 @@ call-walks-type lin xs ys t op0 j0 ops vs i m v oj rv0 z ty is st =
           | ok w ↦ at (count xs + 2) (put_value (count xs + 1) w (with_process (bare_p v vs (frame_at m) (Machine.process m)).1 m))
           | thrown y ↦ ended (finished (thrown y)) (with_process (bare_p v vs (frame_at m) (Machine.process m)).1 m)
         ]) [
-    | ok w ↦ λ e. grind (found, args, e, rv0, z, ty)
-    | thrown y ↦ λ e. grind (found, args, e, rv0, z, ty)
+    | ok w ↦ λ e. grind (found, quiet m, args, e, rv0, z, ty)
+    | thrown y ↦ λ e. grind (found, quiet m, args, e, rv0, z, ty)
   ] refl
 
 -- The call statement of a value the callee's statement read, on operands that read their values:
@@ -1277,8 +1360,8 @@ slot-walks lin xs ys t k m is =
           | some v ↦ at (count xs + 2) (put_value (count xs + 1) v m)
           | none ↦ ended (finished (thrown (undef_var_error (get_or (Linear.slotnames lin) k []) local_scope))) m
         ]) [
-    | some v ↦ λ e. grind (found, e)
-    | none ↦ λ e. grind (found, e)
+    | some v ↦ λ e. grind (found, quiet m, e)
+    | none ↦ λ e. grind (found, quiet m, e)
   ] refl
 
 -- A local's read, as `cmp` lowers it: the slot holds what `reval`'s local does (`Agree`), so the walk
@@ -1318,7 +1401,7 @@ slot-node n f c rc k b post lin m s inside small named is h agree room =
           let fl : (rv.reval (suc f) rc (sc.slot k) s).0 ≡ rv.value v = grind (e) in
           let st : (rv.reval (suc f) rc (sc.slot k) s).1 ≡ s = refl in
           let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) (l_temp t) m (rv.value v) s =
-            (1, put_value (count xs + 1) v m, grind (walks, held, e), stable, (agree.0, agree.1, agree.2, grind (agree.3)), grind (keeps), grind (lengths), refl) in
+            (1, put_value (count xs + 1) v m, grind (walks, held, e), stable, (agree.0, agree.1, agree.2, grind (agree.3), agree.4), grind (keeps), grind (lengths), refl) in
           grind (here, fl, st)
       | none ↦ λ e.
           let y = undef_var_error (get_or (rv.RCtx.names rc) k []) local_scope in
@@ -1336,7 +1419,7 @@ pub assign-walks : (lin : Linear) (xs ys : List Item) (t k : ℕ) (op : LOperand
 assign-walks lin xs ys t k op w m is reads =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (assign (to_slot (k + 1)) (rhs_atom (operand (tables lin).0 op)))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_assign (l_to_slot (k + 1)) (l_rhs_atom op))) in
-  grind (found, reads)
+  grind (found, quiet m, reads)
 
 -- An assignment to a local: its value's code (the value's node lemma), then the assignment, does what
 -- `reval` does: the value in the slot and in `reval`'s local, the node's operand the value's own.
@@ -1373,7 +1456,7 @@ set-slot-node n f c rc k v small ih = λ b.
               walk-append (embed (renumber lin)) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (embed (renumber lin)) 1) sm.2 ∙ assign-walks lin xs post t k r.0 w m1 shape reads in
             let stable : Stable lin r.0 (count xs + 2 - 1) m2 w = λ m3 kept. sm.3 m3 (λ i lt. grind (kept i (grind (lt)))) in
             let agree2 : Agree m2 (rv.set_local k w s1) =
-              (grind (sm.4.0), λ j lt. grind (sm.4.1 j (grind (lt, lengths)), sm.4.2, lt, elements, lengths), grind (sm.4.2, lengths), grind (sm.4.3)) in
+              (grind (sm.4.0), λ j lt. grind (sm.4.1 j (grind (lt, lengths)), sm.4.2, lt, elements, lengths), grind (sm.4.2, lengths), grind (sm.4.3), sm.4.4) in
             let keeps : Keeps (count (lw.Build.items b) + 1 - 1) m m2 = λ i lt. grind (sm.5 i lt) in
             (sm.0 + 1, m2, wk, stable, agree2, keeps, grind (sm.6), grind (sm.7, lengths))
         | rv.threw y ↦ λ e sm. sm
@@ -1409,6 +1492,10 @@ pub bound-at : (c : Bool) (m : Machine) (s : rv.RState) → Machine.process m �
 bound-at true m s e a = ap sto.newest e
 bound-at false m s e a = a
 
+pub bound-replies : (c : Bool) (s : rv.RState) → rv.RState.replies (rv.bind_moved c (rv.value nothing, s)).1 ≡ rv.RState.replies s
+bound-replies true s = refl
+bound-replies false s = refl
+
 -- Where an assignment to a global that `assignable` refused, giving `r` (`rf.store_typed`'s outcome and
 -- process, #2351), leaves the walk: on past it, or ended with the exception; the process `r.1` either way.
 abbrev pub stored_by : List Item → Machine → Outcome × Process → Walked
@@ -1433,12 +1520,12 @@ assign-global-walks lin xs ys t x op w m is reads =
       → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ cond q
           (at (count xs + 2) (bound_m (fresh_main (frame_at m) x w (Machine.process m)) (with_process (pr.module_assign 0 x w (Machine.process m)) m)))
           (stored_by xs m (rf.store_typed x w (Machine.process m)))) [
-    | true ↦ λ e. grind (found, reads, e)
+    | true ↦ λ e. grind (found, quiet m, reads, e)
     | false ↦ λ e.
         elim (rf.store_typed x w (Machine.process m)).0 as (λ o. (rf.store_typed x w (Machine.process m)).0 ≡ o
             → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ stored_by xs m (rf.store_typed x w (Machine.process m))) [
-          | ok u ↦ λ e2. grind (found, reads, e, e2)
-          | thrown y ↦ λ e2. grind (found, reads, e, e2)
+          | ok u ↦ λ e2. grind (found, quiet m, reads, e, e2)
+          | thrown y ↦ λ e2. grind (found, quiet m, reads, e, e2)
         ] refl
   ] refl
 
@@ -1491,7 +1578,7 @@ assign-global-sim c rc x code run ih = λ b.
                   let ba = bound-at fc m0 s2 (grind (pe)) (grind (sm.4.3)) in
                   let stable : Stable lin r.0 (count xs + 2 - 1) m2 w = λ m3 kept. sm.3 m3 (λ i lt. grind (bv, kept i (grind (lt)))) in
                   let here : Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.value w) (rv.bind_moved fc (rv.value nothing, s2)).1 =
-                    (sm.0 + 1, m2, wk, stable, (grind (pe, bp, fc), grind (bs, sm.4.1, fc), grind (bs, sm.4.2, fc), ba), λ i lt. grind (bv, sm.5 i lt), grind (bv, sm.6), grind (bs, sm.7)) in
+                    (sm.0 + 1, m2, wk, stable, (grind (pe, bp, fc), grind (bs, sm.4.1, fc), grind (bs, sm.4.2, fc), ba, bound-replies fc s2 ∙ sm.4.4), λ i lt. grind (bv, sm.5 i lt), grind (bv, sm.6), grind (bs, sm.7)) in
                   grind (here, q, pe)
               | false ↦ λ q.
                   let R = rf.store_typed x w (rv.RState.process s1) in
@@ -1504,7 +1591,7 @@ assign-global-sim c rc x code run ih = λ b.
                           walk-append (embed (renumber lin)) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (embed (renumber lin)) 1) sm.2 ∙ grind (gw2, e2) in
                         let stable : Stable lin r.0 (count xs + 2 - 1) m2 w = λ m3 kept. sm.3 m3 (λ i lt. grind (kept i (grind (lt)))) in
                         let here : Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.value w) (rv.with_process R.1 s1) =
-                          (sm.0 + 1, m2, wk, stable, (refl, sm.4.1, sm.4.2, grind (sm.4.3)), λ i lt. grind (sm.5 i lt), grind (sm.6), grind (sm.7)) in
+                          (sm.0 + 1, m2, wk, stable, (refl, sm.4.1, sm.4.2, grind (sm.4.3), sm.4.4), λ i lt. grind (sm.5 i lt), grind (sm.6), grind (sm.7)) in
                         grind (here, q, e2)
                     | thrown y ↦ λ e2.
                         let wk : walk (embed (renumber lin)) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ ended (finished (thrown y)) m2 =
@@ -1640,7 +1727,7 @@ pub newvar-walks : (lin : Linear) (xs ys : List Item) (t k : ℕ) (m : Machine)
 newvar-walks lin xs ys t k m is =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (newvar (k + 1))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_newvar (k + 1))) in
-  grind (found)
+  grind (found, quiet m)
 
 -- `newvars` only appends: it is a `mapM_` of emits over facts' `PSt` (#838), so facts' loop rule
 -- gives it from `ext-emit`, with no induction here.
@@ -1667,7 +1754,7 @@ newvars-sim lin (k ∷ ks) b post m s small is agree =
   let m1 = put_slot (k + 1) none m in
   let s1 = rv.with_locals (set (rv.RState.locals s) k none) s in
   let agree1 : Agree m1 s1 =
-    (agree.0, λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths), grind (agree.3)) in
+    (agree.0, λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths), grind (agree.3), agree.4) in
   let tail = newvars-sim lin ks b1 post m1 s1 small.1 (grind (is, sat)) agree1 in
   let w1 = newvar-walks lin (lw.Build.items b) (rest.0 ++ post) (lw.Build.temps b) k m shape in
   let lk : length (k ∷ ks) ≡ 1 + length ks = grind (lengths) in
@@ -1790,7 +1877,7 @@ init-plain-node n f c rc k v body small nb ihv ihb = λ b.
             let s2 = rv.set_local k w s1 in
             let wa = assign-walks lin xs (cb.0.0 ++ post) t k rv1.0 w m1 shape-a reads in
             let agree2 : Agree m2 s2 =
-              (grind (sm.4.0), λ j lt. grind (sm.4.1 j (grind (lt, lengths)), sm.4.2, lt, elements, lengths), grind (sm.4.2, lengths), grind (sm.4.3)) in
+              (grind (sm.4.0), λ j lt. grind (sm.4.1 j (grind (lt, lengths)), sm.4.2, lt, elements, lengths), grind (sm.4.2, lengths), grind (sm.4.3), sm.4.4) in
             let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6)) (room-at c rb.1 rb.1 m m2 s s2 (grind (rm, ec)) (λ lt. grind) (grind (sm.7, lengths)) (set_local-len k w s1 ∙ reval-len f rc v s))
               (grind (lab, ec)) (ctx-later lin c rc (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items ba) + 1 - 1) m m2 tg (grind (le1, items-a, count-append xs (item-a ∷ []))) (λ i lt. sm.5 i lt)) in
             let ja : count (lw.Build.items ba) + 1 ≡ count xs + 2 = grind (items-a, count-append xs (item-a ∷ [])) in
@@ -1862,7 +1949,7 @@ init-block-sim n f c rc k codev runv ids inner small smalls ihv kv ihi = λ b.
             let s2 = rv.set_local k w (rv.undefine ids s1) in
             let wa = assign-walks lin xs (cb.0.0 ++ post) t k rv1.0 w m1n shape-a reads in
             let agree2 : Agree m2 s2 =
-              (grind (nv.2.0), λ j lt. grind (nv.2.1 j (grind (lt, lengths)), nv.2.2, lt, elements, lengths), grind (nv.2.2, lengths), grind (nv.2.3)) in
+              (grind (nv.2.0), λ j lt. grind (nv.2.1 j (grind (lt, lengths)), nv.2.2, lt, elements, lengths), grind (nv.2.2, lengths), grind (nv.2.3), nv.2.4) in
             let sb = cb.1 post lin m2 s2 is-r h agree2 (grind (room, sm.6, nv.4)) (room-at c rb.1 rb.1 m m2 s s2 (grind (rm, ec)) (λ lt. grind) (grind (sm.7, nv.5, lengths))
               (set_local-len k w (rv.undefine ids s1) ∙ undefine-len ids s1 ∙ kv s)) (grind (lab, ec))
               (ctx-later lin c rc (count (lw.Build.items b) + 1 - 1) (count (lw.Build.items ba) + 1 - 1) m m2 tg (grind (le1, nx.1, items-a, count-append xs (item-a ∷ []), count-append (lw.Build.items rv1.1) nx.0)) (λ i lt. grind (nv.3 i (grind (lt, le1)), sm.5 i lt))) in
@@ -1918,10 +2005,10 @@ gotoifnot-walks lin xs ys pre post2 t l cnd u m is isl h small reads =
       | other ↦ ended (finished (thrown (type_error other))) m
     ]) [
     | bool q ↦ λ e. elim q as (λ y. q ≡ y → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ cond y (at (count xs + 2) m) (at (count pre + 1) m)) [
-        | true ↦ λ e2. grind (found, reads, e, e2)
-        | false ↦ λ e2. grind (found, target, reads, e, e2)
+        | true ↦ λ e2. grind (found, quiet m, reads, e, e2)
+        | false ↦ λ e2. grind (found, quiet m, target, reads, e, e2)
       ] refl
-    | other ↦ λ e. grind (found, reads, e)
+    | other ↦ λ e. grind (found, quiet m, reads, e)
   ] refl
 
 -- A jump to label `l`, placed after `pre`, in numbered code, walked: the statement after the label.
@@ -1933,14 +2020,14 @@ goto-walks lin xs ys pre post2 t l m is isl h small =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (goto (get_or (tables lin).1 l 0))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_goto l)) in
   let target : get_or (tables lin).1 l 0 ≡ count pre + 1 = ordered-labels lin pre post2 l isl h small in
-  grind (found, target)
+  grind (found, quiet m, target)
 
 -- ---- Merges
 
 -- A slot past every local's leaves the machine agreeing with `reval`'s state.
 pub agree-past : (m : Machine) (s : rv.RState) (k : ℕ) (x : Option Value) → Agree m s → length (rv.RState.locals s) ≤ k
     → Agree (put_slot (k + 1) x m) s
-agree-past m s k x a le = (a.0, λ j lt. grind (a.1 j lt, elements, lengths, lt, le), grind (a.2, lengths), grind (a.3))
+agree-past m s k x a le = (a.0, λ j lt. grind (a.1 j lt, elements, lengths, lt, le), grind (a.2, lengths), grind (a.3), a.4)
 
 -- A merge slot's read, as statement `j`, walked when the slot holds `w`: `w` stored for the read's
 -- operand, which reads it stably.
@@ -2152,7 +2239,7 @@ diamond-sim c rc cnd ca cb rk ra rb sk sa sb kk ka kb = λ b.
                             let k1 = sm.5 i lt in
                             let k2 = sm2.5 i (grind (lt, c-bg, le0)) in
                             grind (k1, k2, elements, lengths, lt, le0, c-y, c-z, c-res) in
-                          (sm.0 + 1 + sm2.0 + 1 + 1 + 1, m4, w5, mr.1, (a3.0, a3.1, a3.2, grind (a3.3)), keeps,
+                          (sm.0 + 1 + sm2.0 + 1 + 1 + 1, m4, w5, mr.1, (a3.0, a3.1, a3.2, grind (a3.3), a3.4), keeps,
                            grind (lengths, sm2.6, sm.6), grind (lengths, sm2.7, sm.7))
                       | rv.threw z ↦ λ e2 sm2.
                           (sm.0 + 1 + sm2.0, sm2.1, walk-then (embed (renumber lin)) (sm.0 + 1) sm2.0 J (count (lw.Build.items bg) + 1) m m1 _ w1 sm2.2, sm2.3)
@@ -2190,7 +2277,7 @@ diamond-sim c rc cnd ca cb rk ra rb sk sa sb kk ka kb = λ b.
                             let k1 = sm.5 i lt in
                             let k2 = sm2.5 i (grind (lt, c-b1, c-y, le0)) in
                             grind (k1, k2, elements, lengths, lt, le0, c-y, c-z, c-res) in
-                          (sm.0 + 1 + sm2.0 + 1 + 1, m4, w4, mr.1, (a3.0, a3.1, a3.2, grind (a3.3)), keeps,
+                          (sm.0 + 1 + sm2.0 + 1 + 1, m4, w4, mr.1, (a3.0, a3.1, a3.2, grind (a3.3), a3.4), keeps,
                            grind (lengths, sm2.6, sm.6), grind (lengths, sm2.7, sm.7))
                       | rv.threw z ↦ λ e2 sm2.
                           (sm.0 + 1 + sm2.0, sm2.1, walk-then (embed (renumber lin)) (sm.0 + 1) sm2.0 J (count (lw.Build.items b1) + 1) m m1 _ w1 sm2.2, sm2.3)
@@ -2557,7 +2644,7 @@ chain-sim n f c rc a op y rest iha ihy ihl = λ b.
                     let w2 = walk-then (embed (renumber lin)) (sm.0 + 1) 1 (cT + 1) (cR + 2) m3 m5 (at jr m5) w1 (grind (gw2, c-go, c-le, c-res)) in
                     let w3 = walk-then (embed (renumber lin)) (sm.0 + 1 + 1) 1 (cT + 1) jr m3 m5 (at Je m6) w2 (grind (mr.0, c-res)) in
                     let a = a4 k (some v) sm.2 kloc in
-                    (sm.0 + 1 + 1 + 1, m6, w3, mr.1, (a.0, a.1, a.2, grind (a.3)), λ i lt. grind (sm.3 i lt, elements, lengths, lt, c-r, c-res),
+                    (sm.0 + 1 + 1 + 1, m6, w3, mr.1, (a.0, a.1, a.2, grind (a.3), a.4), λ i lt. grind (sm.3 i lt, elements, lengths, lt, c-r, c-res),
                      grind (lengths, sm.4), grind (lengths, sm.5))
                 | inr q ↦
                     let reads-f : read (embed (renumber lin)) (operand (tables lin).0 (l_literal (bool false))) m4 ≡ ok (bool false) = grind in
@@ -2572,7 +2659,7 @@ chain-sim n f c rc a op y rest iha ihy ihl = λ b.
                     let w2 = walk-then (embed (renumber lin)) (sm.0 + 1) 1 (cT + 1) jr m3 m5 (at Je m6) w1 (grind (mr.0, c-res)) in
                     let a = a4 k (some (bool false)) sm.2 kloc in
                     let stv : Stable lin res.0 jr m6 v = subst (λ (x : Value). Stable lin res.0 jr m6 x) (sym q.0) mr.1 in
-                    (sm.0 + 1 + 1, m6, w2, stv, (a.0, a.1, a.2, grind (a.3)), λ i lt. grind (sm.3 i lt, elements, lengths, lt, c-r, c-res),
+                    (sm.0 + 1 + 1, m6, w2, stv, (a.0, a.1, a.2, grind (a.3), a.4), λ i lt. grind (sm.3 i lt, elements, lengths, lt, c-r, c-res),
                      grind (lengths, sm.4), grind (lengths, sm.5))
               ]
           | rv.threw z ↦ λ e sm. sm
@@ -2661,7 +2748,7 @@ pub goto-at : (lin : Linear) (xs ys : List Item) (t l : ℕ) (m : Machine)
 goto-at lin xs ys t l m is =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (goto (get_or (tables lin).1 l 0))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_goto l)) in
-  grind (found)
+  grind (found, quiet m)
 
 -- A return, walked, its operand reading `v`: the run ends with `v`.
 pub ret-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (op : LOperand) (v : Value) (m : Machine)
@@ -2670,7 +2757,7 @@ pub ret-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (op : LOperand) (v 
 ret-walks lin xs ys t op v m is reads =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (ret (operand (tables lin).0 op))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_ret op)) in
-  grind (found, reads)
+  grind (found, quiet m, reads)
 
 -- The lowering is inside a loop just when `reval` is, and at top level, which is the code `reval` runs
 -- (#1648: an intrinsic called by its path there, `lw.core_callee`); and each loop's result slot is held
@@ -3042,7 +3129,7 @@ while-run n f c rc k body b ihk ihb post lin is h lab (suc wf) m s agree room rm
       let mr = merge-read lin (lw.Build.items bx) post (lw.Build.temps bx) kk m3 w jr (grind (c-res, c-bx)) shape-R h (grind (room-r, lv3)) held in
       let m4 = put_value jr w m3 in
       (k3 + 1, m4, walk-then (embed (renumber lin)) k3 1 J jr m m3 (at Je m4) w3 (grind (mr.0, c-res)), mr.1,
-       (ag3.0, ag3.1, ag3.2, ag3.3), λ t lt. grind (kp3 t lt, elements, lengths, lt, c-k, c-b, c-bx, lv3, room-r),
+       (ag3.0, ag3.1, ag3.2, ag3.3, ag3.4), λ t lt. grind (kp3 t lt, elements, lengths, lt, c-k, c-b, c-bx, lv3, room-r),
        grind (lengths, lv3), grind (lengths, ls3)) in
   elim RK.0 as (λ fl. RK.0 ≡ fl → Sim lin lp J (cK + 1) rk.0 m fl RK.1
       → Sim lin lp J Je res.0 m (rv.then_r (fl, RK.1) (λ v. rv.decide_r v LOOP EXIT)).0 (rv.then_r (fl, RK.1) (λ v. rv.decide_r v LOOP EXIT)).1) [
@@ -3071,7 +3158,7 @@ while-run n f c rc k body b ihk ihb post lin is h lab (suc wf) m s agree room rm
                   let st1 : walk (embed (renumber lin)) 1 (count (lw.Build.items ba) + 1) m1a ≡ at (count (lw.Build.items bg) + 1) m1a = grind (gw, eq, eq2, c-ba, c-bg) in
                   let p1 = walk-then (embed (renumber lin)) (smk.0 + 1) 1 J (count (lw.Build.items ba) + 1) m m1a (at (count (lw.Build.items bg) + 1) m1a) pa st1 in
                   let le1 : J - 1 ≤ count (lw.Build.items bg) + 1 - 1 = grind (c-k, c-bg) in
-                  let sb = cb.1 (iJ ∷ label ex.0 ∷ iR ∷ post) lin m1a s1 is-r h (ag1.0, ag1.1, ag1.2, grind (ag1.3)) (grind (room, lv1a, c-res))
+                  let sb = cb.1 (iJ ∷ label ex.0 ∷ iR ∷ post) lin m1a s1 is-r h (ag1.0, ag1.1, ag1.2, grind (ag1.3), ag1.4) (grind (room, lv1a, c-res))
                     (room-at c rb.1 res.1 m m1a s s1 rm (λ lt. grind) ls1a (reval-len f rc k s)) (in-range-at rb.1 res.1 lin lab (λ lt. grind))
                     (ctx-later lin c rc (J - 1) (count (lw.Build.items bg) + 1 - 1) m m1a tg le1 kp1) in
                   let RB = rv.reval f (rv.in_loop_r rc) body s1 in
@@ -3113,7 +3200,7 @@ while-run n f c rc k body b ihk ihb post lin is h lab (suc wf) m s agree room rm
                   ] refl sb
               | false ↦ λ eq2.
                   let w3 = walk-then (embed (renumber lin)) (smk.0 + 1) 1 J (count (lw.Build.items ba) + 1) m m1a (at jr m1a) pa (grind (gw, eq, eq2, t-ex, c-bj, c-bx)) in
-                  leave m1a s1 (smk.0 + 1 + 1) nothing w3 kp1 lv1a ls1a (ag1.0, ag1.1, ag1.2, grind (ag1.3)) held1
+                  leave m1a s1 (smk.0 + 1 + 1) nothing w3 kp1 lv1a ls1a (ag1.0, ag1.1, ag1.2, grind (ag1.3), ag1.4) held1
             ] refl
           | other ↦ λ eq. (smk.0 + 1 + 1, m1a, walk-then (embed (renumber lin)) (smk.0 + 1) 1 J (count (lw.Build.items ba) + 1) m m1a _ pa (grind (gw, eq)), ag1.0)
         ] refl
@@ -3389,7 +3476,7 @@ for-run n f c rc later it body b ihb hl post lin is h lab (suc wf) iv nv m s agr
     λ mL sL kL w wL kpL lvL lsL agL hd.
       let mrr = merge-read lin (lw.Build.items fin0) post (lw.Build.temps fin0) kr mL w jr (grind (c-fin0, c-fin)) shape-Rd h (grind (room, lvL, c-fin, c-fin0)) hd in
       let mE = put_value jr w mL in
-      (kL + 1, mE, walk-then (embed (renumber lin)) kL 1 JT jr m mL (at Je mE) wL (grind (mrr.0, c-fin)), mrr.1, (agL.0, agL.1, agL.2, agL.3),
+      (kL + 1, mE, walk-then (embed (renumber lin)) kL 1 JT jr m mL (at Je mE) wL (grind (mrr.0, c-fin)), mrr.1, (agL.0, agL.1, agL.2, agL.3, agL.4),
        λ t lt. grind (kpL t lt, elements, lengths, lt, c-b, c-fin, c-bt, lvL, room), grind (lengths, lvL), grind (lengths, lsL)) in
   -- `reval`'s rest of the iteration, after each step.
   let NOTHING : rv.RState → rv.Flow × rv.RState = λ s3. (rv.value nothing, s3) in
@@ -3412,7 +3499,7 @@ for-run n f c rc later it body b ihb hl post lin is h lab (suc wf) iv nv m s agr
   let kp1 : Keeps (JT - 1) m m1 = λ t lt. grind (elements, lengths, lt) in
   let lv1 : length (Frame.values (Machine.frame m1)) ≡ length (Frame.values (Machine.frame m)) = grind (lengths) in
   let ls1 : length (Frame.slots (Machine.frame m1)) ≡ length (Frame.slots (Machine.frame m)) = grind (lengths) in
-  let ag1 : Agree m1 s = (agree.0, agree.1, agree.2, grind (agree.3)) in
+  let ag1 : Agree m1 s = (agree.0, agree.1, agree.2, grind (agree.3), agree.4) in
   let w1 : walk (embed (renumber lin)) 1 JT m ≡ at (count (lw.Build.items rn.1) + 1) m1 = grind (mr.0, c-rn) in
   let le1 : JT - 1 ≤ count (lw.Build.items rn.1) + 1 - 1 = grind (c-rn) in
   -- 2. `===` of it and `nothing`.
@@ -3467,7 +3554,7 @@ for-run n f c rc later it body b ihb hl post lin is h lab (suc wf) iv nv m s agr
                 let INV3 = rv.invoke_r (bytes "getfield") (nv ∷ int 1 ∷ []) s2' in
                 let sE = call-step lin lp core (lw.Build.items bif) (iS ∷ R) (lw.Build.temps bif) (bytes "getfield") (rn.0 ∷ l_literal (int 1) ∷ []) (nv ∷ int 1 ∷ []) m3a s2'
                   refl grind shape-E h (stable-later lin rn.0 JT (count (lw.Build.items bif) + 1 - 1) m1 m3a nv mr.1 (grind (c-bif)) kpN3, (λ m' kept. refl, tt))
-                  (ag3a.0, ag3a.1, ag3a.2, grind (ag3a.3)) (grind (room, c-fin, c-b, c-bif, lv3a)) in
+                  (ag3a.0, ag3a.1, ag3a.2, grind (ag3a.3), ag3a.4) (grind (room, c-fin, c-b, c-bif, lv3a)) in
                 bind-sim lin lp JT (count (lw.Build.items bif) + 1) (count (lw.Build.items bif) + 2) Je (l_temp (lw.Build.temps bif)) fr.0 m m3a (1 + smd.0 + smg.0 + 1 + 1)
                   INV3.0 INV3.1 (λ ev s4. rv.then_r (rv.invoke_r (bytes "getfield") (nv ∷ int 2 ∷ []) s4) (λ sv s5. AFT ev sv s5)) (grind (c-bif)) w4 kp3a lv3a ls3a sE (λ ev sme.
                   let m4 = sme.1 in
@@ -3544,7 +3631,7 @@ for-run n f c rc later it body b ihb hl post lin is h lab (suc wf) iv nv m s agr
                           let kloc6 : length (rv.RState.locals s6) ≤ k = grind (kloc, reval-len f (rv.for_ctx_r rc ev) body s4') in
                           let ag9 = agree-past m8 s6 k (some n2) smi.4 kloc6 in
                           let held9 : get_or (Frame.slots (Machine.frame m9)) k none ≡ some n2 = grind (elements, lengths, kin, smi.7, ls7) in
-                          let ih = for-run n f c rc later it body b ihb hl post lin is h lab wf iv n2 m9 s6 (ag9.0, ag9.1, ag9.2, grind (ag9.3)) (grind (room, lv9))
+                          let ih = for-run n f c rc later it body b ihb hl post lin is h lab wf iv n2 m9 s6 (ag9.0, ag9.1, ag9.2, grind (ag9.3), ag9.4) (grind (room, lv9))
                             (room-at c fin fin m m9 s s6 rm (λ lt. grind) ls9 (grind (reval-len f (rv.for_ctx_r rc ev) body s4')))
                             (ctx-later lin c rc (JT - 1) (JT - 1) m m9 tg (grind) kp9) (stable-later lin ri.0 (JT - 1) (JT - 1) m m9 iv sti (grind) kp9) held9 in
                           sim-then lin lp JT JT Je fr.0 m m9 k9 (rv.iter_r wf (rv.reval f) rc later iv body n2 s6).0 (rv.iter_r wf (rv.reval f) rc later iv body n2 s6).1
@@ -3562,7 +3649,7 @@ for-run n f c rc later it body b ihb hl post lin is h lab (suc wf) iv nv m s agr
             | false ↦ λ eq2.
                 leave m3a s2' (1 + smd.0 + smg.0 + 1 + 1) nothing
                   (walk-then (embed (renumber lin)) (1 + smd.0 + smg.0 + 1) 1 JT (count (lw.Build.items bas) + 1) m m3a (at jr m3a) w3a (grind (gw, eq, eq2, c-bg, c-fin)))
-                  kp3a lv3a ls3a (ag3a.0, ag3a.1, ag3a.2, grind (ag3a.3)) held3a
+                  kp3a lv3a ls3a (ag3a.0, ag3a.1, ag3a.2, grind (ag3a.3), ag3a.4) held3a
           ] refl
         | other ↦ λ eq. (1 + smd.0 + smg.0 + 1 + 1, m3a, walk-then (embed (renumber lin)) (1 + smd.0 + smg.0 + 1) 1 JT (count (lw.Build.items bas) + 1) m m3a _ w3a (grind (gw, eq)), ag3a.0)
       ] refl))
@@ -3754,7 +3841,7 @@ for-sim n f c rc later it body ihi ihb hl = λ b.
         let ag3 = agree-past m2 s2 k (some n0) smi.4 kloc2 in
         let held3 : get_or (Frame.slots (Machine.frame m3)) k none ≡ some n0 = grind (elements, lengths, kin, smx.7, smi.7) in
         let le3 : J - 1 ≤ JT - 1 = grind (le0, c-bs) in
-        let run = for-run n f c rc later it body b ihb hl post lin is h lab f iv n0 m3 s2 (ag3.0, ag3.1, ag3.2, grind (ag3.3)) (grind (room, lv3))
+        let run = for-run n f c rc later it body b ihb hl post lin is h lab f iv n0 m3 s2 (ag3.0, ag3.1, ag3.2, grind (ag3.3), ag3.4) (grind (room, lv3))
           (room-at c fin fin m m3 s s2 rm (λ lt. grind) ls3 (grind (reval-len f rc it s)))
           (ctx-later lin c rc (J - 1) (JT - 1) m m3 tg le3 kp3)
           (stable-later lin ri.0 (cX + 1 - 1) (JT - 1) m1 m3 iv smx.3 (grind (c-bs)) (λ t lt. grind (smi.5 t lt))) held3 in
@@ -3793,7 +3880,7 @@ global-read-run lin lp x b post m s is h same room =
                 ≡ get_or (Frame.values (Machine.frame (put_value (count xs + 1) v m))) (count xs + 1 - 1) none =
               grind (kept (count xs) (grind)) in
             grind (opis, reads, ssa-kept (embed (renumber lin)) (count xs + 1) (put_value (count xs + 1) v m) m2 same-entry) in
-          (1, put_value (count xs + 1) v m, grind (walks, e), stable, (same.0, same.1, same.2, grind (same.3)), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
+          (1, put_value (count xs + 1) v m, grind (walks, e), stable, (same.0, same.1, same.2, grind (same.3), same.4), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
       | thrown y ↦ λ e. (1, m, grind (walks, e), same.0)
     ] refl in
   grind (core, same.0, same.3)
@@ -4120,7 +4207,7 @@ take-slot-node n f c rc k small = λ b.
     let m2 = put_slot (k + 1) (some w) m in
     let wk : walk (embed (renumber lin)) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = assign-walks lin xs post t k (lw.Ctx.elem c) w m shape reads in
     let agree2 : Agree m2 (rv.set_local k w s) =
-      (grind (agree.0), λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths), grind (agree.3)) in
+      (grind (agree.0), λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths), grind (agree.3), agree.4) in
     let j2 : count (lw.Build.items (lw.cmp (suc n) c (sc.take_slot k) b).1) + 1 ≡ count xs + 2 = grind (ec, count-append xs (item t asg ∷ [])) in
     let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.set_local k w s) =
       (1, m2, wk, λ m3 kept. refl, agree2, λ i lt. grind, grind, grind (lengths)) in
@@ -4158,7 +4245,7 @@ take-global-node n f c rc x = λ b.
             let bp = bound_m-process fc m0 in
             let ba = bound-at fc m0 s2 (grind (pe)) (grind (agree.3)) in
             let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.bind_moved fc (rv.value nothing, s2)).1 =
-              (1, m2, wk, λ m3 kept. refl, (grind (pe, bp, fc), grind (bs, agree.1, fc), grind (bs, agree.2, fc), ba), λ i lt. grind (bv), grind (bv), grind (bs)) in
+              (1, m2, wk, λ m3 kept. refl, (grind (pe, bp, fc), grind (bs, agree.1, fc), grind (bs, agree.2, fc), ba, bound-replies fc s2 ∙ agree.4), λ i lt. grind (bv), grind (bv), grind (bs)) in
             grind (here, q, pe)
         | false ↦ λ q.
             let R = rf.store_typed x w (rv.RState.process s) in
@@ -4168,7 +4255,7 @@ take-global-node n f c rc x = λ b.
               | ok u ↦ λ e2.
                   let wk : walk (embed (renumber lin)) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = grind (gw2, e2) in
                   let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.with_process R.1 s) =
-                    (1, m2, wk, λ m3 kept. refl, (refl, agree.1, agree.2, grind (agree.3)), λ i lt. grind, grind, grind) in
+                    (1, m2, wk, λ m3 kept. refl, (refl, agree.1, agree.2, grind (agree.3), agree.4), λ i lt. grind, grind, grind) in
                   grind (here, q, e2)
               | thrown y' ↦ λ e2.
                   let wk : walk (embed (renumber lin)) 1 (count xs + 1) m ≡ ended (finished (thrown y')) m2 = grind (gw2, e2) in
@@ -4653,8 +4740,8 @@ kwcall-walks lin xs ys t nt op0 ops tv fv vs i m is rd rf st =
   let args = reads-all lin ops vs i m st in
   elim (kw_out (Machine.process m) fv tv vs) as (λ o. kw_out (Machine.process m) fv tv vs ≡ o
       → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ kw_walked xs m o) [
-    | ok v ↦ λ e. grind (found, rd, rf, args, e)
-    | thrown y ↦ λ e. grind (found, rd, rf, args, e)
+    | ok v ↦ λ e. grind (found, quiet m, rd, rf, args, e)
+    | thrown y ↦ λ e. grind (found, quiet m, rd, rf, args, e)
   ] refl
 
 -- That call, simulated: `kw_res`'s flow and state, its process `eval_ir`'s by `Agree`.
@@ -5022,7 +5109,7 @@ pat-slot-sim n c k x v small = λ b.
     let m2 = put_slot (k + 1) (some v) m in
     let wk = assign-walks lin xs post t k x v m shape reads in
     let agree2 : Agree m2 (rv.set_local k v s) =
-      (grind (agree.0), λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths), grind (agree.3)) in
+      (grind (agree.0), λ j lt. grind (agree.1 j (grind (lt, lengths)), agree.2, lt, elements, lengths), grind (agree.2, lengths), grind (agree.3), agree.4) in
     let j2 : count (lw.Build.items (lw.unpack (suc n) (sc.slot k) x b)) + 1 ≡ count xs + 2 = grind (ec, count-append xs (item t asg ∷ [])) in
     let er : rv.unpack_r (suc n) (sc.slot k) v s ≡ (rv.value nothing, rv.set_local k v s) = grind (sat) in
     let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.set_local k v s) =
@@ -5058,7 +5145,7 @@ pat-global-sim n c y x v = λ b.
             let bp = bound_m-process fc m0 in
             let ba = bound-at fc m0 s2 (grind (pe)) (grind (agree.3)) in
             let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.bind_moved fc (rv.value nothing, s2)).1 =
-              (1, m2, wk, λ m3 kept. refl, (grind (pe, bp, fc), grind (bs, agree.1, fc), grind (bs, agree.2, fc), ba), λ i lt. grind (bv), grind (bv), grind (bs)) in
+              (1, m2, wk, λ m3 kept. refl, (grind (pe, bp, fc), grind (bs, agree.1, fc), grind (bs, agree.2, fc), ba, bound-replies fc s2 ∙ agree.4), λ i lt. grind (bv), grind (bv), grind (bs)) in
             grind (here, q, pe)
         | false ↦ λ q.
             let R = rf.store_typed y v (rv.RState.process s) in
@@ -5068,7 +5155,7 @@ pat-global-sim n c y x v = λ b.
               | ok u ↦ λ e2.
                   let wk : walk (embed (renumber lin)) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = grind (gw2, e2) in
                   let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.with_process R.1 s) =
-                    (1, m2, wk, λ m3 kept. refl, (refl, agree.1, agree.2, grind (agree.3)), λ i lt. grind, grind, grind) in
+                    (1, m2, wk, λ m3 kept. refl, (refl, agree.1, agree.2, grind (agree.3), agree.4), λ i lt. grind, grind, grind) in
                   grind (here, q, e2)
               | thrown y' ↦ λ e2.
                   let wk : walk (embed (renumber lin)) 1 (count xs + 1) m ≡ ended (finished (thrown y')) m2 = grind (gw2, e2) in
@@ -5636,7 +5723,7 @@ pub atom-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (o : LOperand) (w 
 atom-walks lin xs ys t o w m is rd =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (atom (operand (tables lin).0 o))) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_atom o)) in
-  grind (found, rd)
+  grind (found, quiet m, rd)
 
 -- A callee bound to a name, read into a statement of its own: its operand reads the value bound to the
 -- name in `reval`'s context (`ssa-some`), which is what `callee_r` reads.
@@ -5663,8 +5750,8 @@ ssa-callee c rc x o e = λ b.
         grind (kept (count xs) (grind)) in
       grind (opis, reads, ssa-kept (embed (renumber lin)) (count xs + 1) (put_value (count xs + 1) w m) m2 same-entry) in
     let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) (l_temp t) m (rv.value w) s =
-      (1, put_value (count xs + 1) w m, walks, stable, (agree.0, agree.1, agree.2, grind (agree.3)), grind (keeps), grind (lengths), refl) in
-    let fl : rv.flow_of (rv.callee_r rc (sc.r_ssa_ref x) s) ≡ rv.value w = grind (found.1) in
+      (1, put_value (count xs + 1) w m, walks, stable, (agree.0, agree.1, agree.2, grind (agree.3), agree.4), grind (keeps), grind (lengths), refl) in
+    let fl : rv.flow_of (rv.callee_r rc (sc.r_ssa_ref x) s) ≡ rv.value w = grind (found, quiet m) in
     grind (here, j2, fl))
 
 -- A call of a callee that `reval` reads as its operand's code does: with keyword values, `kw-sim`; else
@@ -5767,7 +5854,7 @@ call-any n c rc (sc.r_ssa_ref x ∷ args) il ih sup =
     | some o ↦ λ e.
         let READ = rv.read_call_r (rv.reval n) rc (sc.r_ssa_ref x) args in
         sim-by-ctx c rc CODE RUN READ
-          (λ lin i m tg s. let found = ssa-some lin c rc x o i m e tg in grind (found.1))
+          (λ lin i m tg s. let found = ssa-some lin c rc x o i m e tg in grind (found, quiet m))
           (sim-eq c rc CODE (lw.call_read (lw.cmp n) c o args) READ READ (λ b. grind (e)) (λ s. refl)
             (read-any n c rc o (sc.r_ssa_ref x) args (ssa-callee c rc x o e) il ih sup))
     | none ↦ λ e.
@@ -6081,7 +6168,7 @@ pub latest-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (m : Machine)
 latest-walks lin xs ys t m is =
   let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia latestworld) =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t l_latestworld) in
-  grind (found)
+  grind (found, quiet m)
 
 -- Its code does what `reval`'s `at_newest` does: `nothing`, the state at the newest version.
 pub latest-sim : (c : lw.Ctx) (rc : rv.RCtx) → Simulates c rc (λ b. (lw.nothing_op, lw.emit_ l_latestworld b)) (λ s. (rv.value nothing, rv.at_newest s))
@@ -6093,7 +6180,7 @@ latest-sim c rc = λ b.
     let shape : Linear.items lin ≡ xs ++ (item t l_latestworld ∷ post) = grind (is, append_assoc) in
     let m2 = with_world (sto.newest (Machine.process m)) m in
     let wk = latest-walks lin xs post t m shape in
-    let agree2 : Agree m2 (rv.at_newest s) = (grind (agree.0), λ j lt. grind (agree.1 j lt), grind (agree.2), grind (agree.0)) in
+    let agree2 : Agree m2 (rv.at_newest s) = (grind (agree.0), λ j lt. grind (agree.1 j lt), grind (agree.2), grind (agree.0), agree.4) in
     let j2 : count (lw.Build.items (lw.emit_ l_latestworld b)) + 1 ≡ count xs + 2 = grind (count-append xs (item t l_latestworld ∷ [])) in
     let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.at_newest s) =
       (1, m2, wk, λ m3 kept. refl, agree2, λ i lt. grind, grind, grind) in
@@ -6118,12 +6205,12 @@ decl-walks lin xs ys t ops vs i m is st =
       × (is_kwcall (global core g) ≡ false) × (is_apply_type (global core g) ≡ false) × (is_where_op (global core g) ≡ false)
       × (is_declare_op (global core g) ≡ true) = (refl, refl, refl, refl, refl) in
   elim (declare_args vs) as (λ o. declare_args vs ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (Machine.process m))) [
-    | some a ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2, cc.3, cc.4)
+    | some a ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
     | none ↦ λ e.
         elim (base_declare vs (Machine.process m)) as (λ q. base_declare vs (Machine.process m) ≡ q
             → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (Machine.process m))) [
-          | true ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4)
-          | false ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4)
+          | true ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
+          | false ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
         ] refl
   ] refl
 
@@ -6397,31 +6484,66 @@ abbrev pub rctx0 : List (List ℕ) → rv.RCtx
 rctx0 names = record { names = names; in_loop = false; target = none; pos = 0; count = 0; elem = nothing; ssa = []; caught = none }
 
 abbrev pub state0 : List (List ℕ) → Process → rv.RState
-state0 names p = record { locals = replicate (length names) none; process = p; at = sto.newest p }
+state0 names p = record { locals = replicate (length names) none; process = p; at = sto.newest p; replies = replies }
 
--- What a run of code does, against `reval`'s flow: with enough fuel, for a value or a return, it
--- returns that value; for an exception, it ends with it; either way leaving `reval`'s process.
+-- What code walked from its start does, against `reval`'s flow: for a value or a return, it ends with that
+-- value; for an exception, with it; either way leaving `reval`'s process.
+abbrev pub EndsAs : XCode → Process → Outcome → rv.RState → Type 0
+EndsAs ci p o s = (k : ℕ) × (m : Machine) × (walk ci k 1 (entry ci p) ≡ ended (finished o) m) × (Machine.process m ≡ rv.RState.process s)
+
+abbrev pub Walks : XCode → Process → rv.Flow → rv.RState → Type 0
+Walks ci p (rv.value v) s = EndsAs ci p (ok v) s
+Walks ci p (rv.returned v) s = EndsAs ci p (ok v) s
+Walks ci p (rv.threw y) s = EndsAs ci p (thrown y) s
+Walks ci p other s = Unit {0}
+
+-- What a run of code does so, with enough fuel, every write written.
 abbrev pub Refines : XCode → Process → rv.Flow → rv.RState → Type 0
 Refines ci p (rv.value v) s = (k : ℕ) × ((f : ℕ) → s_eval_ir (k + f) ci p ≡ (finished (ok v), rv.RState.process s))
 Refines ci p (rv.returned v) s = (k : ℕ) × ((f : ℕ) → s_eval_ir (k + f) ci p ≡ (finished (ok v), rv.RState.process s))
 Refines ci p (rv.threw y) s = (k : ℕ) × ((f : ℕ) → s_eval_ir (k + f) ci p ≡ (finished (thrown y), rv.RState.process s))
 Refines ci p other s = Unit {0}
 
+-- The machine's run of code in process `p` under the replies (#3710): its writes answered by the stream from
+-- the process's place in it, its trace's length on, and its foreign calls refused.
+abbrev pub heard_run : List Wrote → ℕ → XCode → Process → Result × Process × (List Wrote × ℕ)
+heard_run ws fuel ci p = eval_ir_under depth (both bd.stream refuse) fuel ci p (drop (length (Process.trace p)) ws, length (sto.heap_of p))
+
+-- How it ends as `reval` does: the outcome, the process, and the replies no event of the run asked for.
+abbrev pub heard_end : List Wrote → Outcome → Process → Result × Process × (List Wrote × ℕ)
+heard_end ws o p = (finished o, p, (drop (length (Process.trace p)) ws, length (sto.heap_of p)))
+
+abbrev pub Hears : XCode → Process → rv.Flow → rv.RState → Type 0
+Hears ci p (rv.value v) s = (k : ℕ) × ((f : ℕ) → heard_run replies (k + f) ci p ≡ heard_end replies (ok v) (rv.RState.process s))
+Hears ci p (rv.returned v) s = (k : ℕ) × ((f : ℕ) → heard_run replies (k + f) ci p ≡ heard_end replies (ok v) (rv.RState.process s))
+Hears ci p (rv.threw y) s = (k : ℕ) × ((f : ℕ) → heard_run replies (k + f) ci p ≡ heard_end replies (thrown y) (rv.RState.process s))
+Hears ci p other s = Unit {0}
+
 -- A run that walks to its end ends so, with any fuel past the walk's steps: it starts with no handler open.
-pub ended-runs : (ci : XCode) (p : Process) (k : ℕ) (o : Outcome) (m : Machine)
-    → walk ci k 1 (entry ci p) ≡ ended (finished o) m → (f : ℕ) → s_eval_ir (k + f) ci p ≡ (finished o, Machine.process m)
-ended-runs ci p k o m w f = grind (s_eval_ir-flat (k + f) ci p, run_from-plain ci k f 1 (entry ci p) o m refl w)
+pub ended-hears : (ci : XCode) (p : Process) (o : Outcome) (s : rv.RState) → EndsAs ci p o s
+    → (k : ℕ) × ((f : ℕ) → heard_run replies (k + f) ci p ≡ heard_end replies o (rv.RState.process s))
+ended-hears ci p o s e =
+  (e.0, λ f. ap (λ (x : Result × (Machine × (List Wrote × ℕ))). (x.0, Machine.process x.1.0, x.1.1))
+      (run_from-heard replies (runner (both bd.stream refuse) none depth) ci e.0 f 1 (entry ci p) o e.1 refl e.2)
+    ∙ ap (heard_end replies o) e.3)
+
+pub ended-runs : (ci : XCode) (p : Process) (o : Outcome) (s : rv.RState) → replies ≡ [] → EndsAs ci p o s
+    → (k : ℕ) × ((f : ℕ) → s_eval_ir (k + f) ci p ≡ (finished o, rv.RState.process s))
+ended-runs ci p o s z e =
+  let w : plain_walk ci e.0 1 (entry ci p) ≡ ended (finished o) e.1 =
+    sym (heard_walk-none ci e.0 1 (entry ci p)) ∙ ap (λ ws. heard_walk ws ci e.0 1 (entry ci p)) (sym z) ∙ e.2 in
+  (e.0, λ f. grind (s_eval_ir-flat (e.0 + f) ci p, run_from-plain ci e.0 f 1 (entry ci p) o e.1 refl w, e.3))
 
 -- **The linearizing pass's theorem** (#336): a covered top-level statement, lowered, renumbered and
--- embedded, run by `eval_ir` from a fresh frame in process `p`, does what `reval` does from the state with every
--- local undefined (`Refines`). Its premises are sizes only: the lowered code's statements, labels and
+-- embedded, walked from a fresh frame in process `p` under the replies, does what `reval` does from the state with
+-- every local undefined (`Walks`). Its premises are sizes only: the lowered code's statements, labels and
 -- slots within `top` (any program that fits in memory). That the code is `ordered`, which `renumber`
 -- needs, is proved (#467): its temporaries in order (`TempsOK`) and each label placed once (`Fresh`).
-pub lower-refines : (names : List (List ℕ)) (r : Res) (p : Process)
+pub lower-walks : (names : List (List ℕ)) (r : Res) (p : Process)
     → Supp lw.fuel (ctx0 names) r → count (Linear.items (lw.lower names r)) < lw.top
     → Linear.labels (lw.lower names r) < lw.top → length (Linear.slotnames (lw.lower names r)) < lw.top
-    → Refines (embed (renumber (lw.lower names r))) p (rv.reval lw.fuel (rctx0 names) r (state0 names p)).0 (rv.reval lw.fuel (rctx0 names) r (state0 names p)).1
-lower-refines names r p sup small-c small-l small-s =
+    → Walks (embed (renumber (lw.lower names r))) p (rv.reval lw.fuel (rctx0 names) r (state0 names p)).0 (rv.reval lw.fuel (rctx0 names) r (state0 names p)).1
+lower-walks names r p sup small-c small-l small-s =
   let c = ctx0 names in
   let rc = rctx0 names in
   let s = state0 names p in
@@ -6441,20 +6563,56 @@ lower-refines names r p sup small-c small-l small-s =
   let lc : length (Frame.values (Machine.frame m)) ≡ cR + 1 =
     grind (lengths, length-embed (renumber lin), stmts-length (tables lin).0 (tables lin).1 (Linear.items lin), count-append (lw.Build.items res.1) (it ∷ [])) in
   let ls : length (Frame.slots (Machine.frame m)) ≡ length names + lw.Build.extra res.1 = grind (lengths) in
-  let agree : Agree m s = (refl, λ k lt. grind (elements, lengths, lt), grind (lengths), refl) in
+  let agree : Agree m s = (refl, λ k lt. grind (elements, lengths, lt), grind (lengths), refl, refl) in
   let room : Room c res.1 m s = (grind (lengths), grind (ls), grind (ls, small-s, lengths)) in
   let lab : InRange res.1 lin = (grind, small-l) in
   let tg : CtxAgree lin c rc (count (lw.Build.items lw.empty) + 1 - 1) m = (refl, refl, refl, λ k lt. grind (elements, lengths, lt), λ m' kept. refl, tt) in
   let sm = (pass-refines lw.fuel c rc r (refl, refl, refl, refl, refl) sup lw.empty).1 (it ∷ []) lin m s is h agree (grind (lc)) room lab tg in
   let R = rv.reval lw.fuel rc r s in
-  elim R.0 as (λ fl. R.0 ≡ fl → Sim lin [] 1 (cR + 1) res.0 m fl R.1 → Refines ci p fl R.1) [
+  elim R.0 as (λ fl. R.0 ≡ fl → Sim lin [] 1 (cR + 1) res.0 m fl R.1 → Walks ci p fl R.1) [
     | rv.value v ↦ λ e sm2.
         let rw = ret-walks lin (lw.Build.items res.1) [] (lw.Build.temps res.1) res.0 v sm2.1 is (sm2.3 sm2.1 (λ i lt. refl)) in
         let w = walk-then ci sm2.0 1 1 (cR + 1) m sm2.1 (ended (finished (ok v)) sm2.1) sm2.2 rw in
-        (sm2.0 + 1, λ f. grind (ended-runs ci p (sm2.0 + 1) (ok v) sm2.1 w f, sm2.4.0))
-    | rv.returned v ↦ λ e sm2. (sm2.0, λ f. grind (ended-runs ci p sm2.0 (ok v) sm2.1 sm2.2 f, sm2.3))
-    | rv.threw y ↦ λ e sm2. (sm2.0, λ f. grind (ended-runs ci p sm2.0 (thrown y) sm2.1 sm2.2 f, sm2.3))
+        (sm2.0 + 1, sm2.1, w, sm2.4.0)
+    | rv.returned v ↦ λ e sm2. (sm2.0, sm2.1, sm2.2, sm2.3)
+    | rv.threw y ↦ λ e sm2. (sm2.0, sm2.1, sm2.2, sm2.3)
     | rv.broke bv ↦ λ e sm2. tt
     | rv.continued ↦ λ e sm2. tt
     | rv.starved ↦ λ e sm2. tt
   ] refl sm
+
+pub walks-hear : (ci : XCode) (p : Process) (fl : rv.Flow) (s : rv.RState) → Walks ci p fl s → Hears ci p fl s
+walks-hear ci p (rv.value v) s e = ended-hears ci p (ok v) s e
+walks-hear ci p (rv.returned v) s e = ended-hears ci p (ok v) s e
+walks-hear ci p (rv.threw y) s e = ended-hears ci p (thrown y) s e
+walks-hear ci p (rv.broke bv) s e = tt
+walks-hear ci p rv.continued s e = tt
+walks-hear ci p rv.starved s e = tt
+
+pub walks-run : (ci : XCode) (p : Process) (fl : rv.Flow) (s : rv.RState) → replies ≡ [] → Walks ci p fl s → Refines ci p fl s
+walks-run ci p (rv.value v) s z e = ended-runs ci p (ok v) s z e
+walks-run ci p (rv.returned v) s z e = ended-runs ci p (ok v) s z e
+walks-run ci p (rv.threw y) s z e = ended-runs ci p (thrown y) s z e
+walks-run ci p (rv.broke bv) s z e = tt
+walks-run ci p rv.continued s z e = tt
+walks-run ci p rv.starved s z e = tt
+
+-- **A tree's run and the machine's agree under one stream of replies** (#3710): `reval` of a covered statement and
+-- `eval_ir`'s run of its lowered code end with one outcome, one process, its trace with it, and at one
+-- place in the stream, whichever writes it fails.
+pub lower-hears : (names : List (List ℕ)) (r : Res) (p : Process)
+    → Supp lw.fuel (ctx0 names) r → count (Linear.items (lw.lower names r)) < lw.top
+    → Linear.labels (lw.lower names r) < lw.top → length (Linear.slotnames (lw.lower names r)) < lw.top
+    → Hears (embed (renumber (lw.lower names r))) p (rv.reval lw.fuel (rctx0 names) r (state0 names p)).0 (rv.reval lw.fuel (rctx0 names) r (state0 names p)).1
+lower-hears names r p sup small-c small-l small-s =
+  let R = rv.reval lw.fuel (rctx0 names) r (state0 names p) in
+  walks-hear (embed (renumber (lw.lower names r))) p R.0 R.1 (lower-walks names r p sup small-c small-l small-s)
+
+-- And with every write written, as `s_eval_ir` runs it.
+pub lower-refines : (names : List (List ℕ)) (r : Res) (p : Process) → replies ≡ []
+    → Supp lw.fuel (ctx0 names) r → count (Linear.items (lw.lower names r)) < lw.top
+    → Linear.labels (lw.lower names r) < lw.top → length (Linear.slotnames (lw.lower names r)) < lw.top
+    → Refines (embed (renumber (lw.lower names r))) p (rv.reval lw.fuel (rctx0 names) r (state0 names p)).0 (rv.reval lw.fuel (rctx0 names) r (state0 names p)).1
+lower-refines names r p z sup small-c small-l small-s =
+  let R = rv.reval lw.fuel (rctx0 names) r (state0 names p) in
+  walks-run (embed (renumber (lw.lower names r))) p R.0 R.1 z (lower-walks names r p sup small-c small-l small-s)
