@@ -17,21 +17,27 @@ use lexer::token::Kind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
+use crate::binding::Binding as Told;
 use crate::builtins;
+use crate::foreign::Foreign;
+use crate::listed::{thrown_or, throws, Listed};
 use crate::ops;
 use crate::process::{self, BindingKind, Cell, Defs, Event, Global, PartKind, Partition, Stream};
 use dispatch::Range;
 
 ghost { use Rattle.eval.specs.Eval as e };
 
+ghost { use Rattle.eval.specs.Listed as ls };
+
 ghost { use Rattle.facts.specs.Lemmas.State as st };
 
 ghost { use Rattle.base.specs as bs };
-/// A global: its name and value, and the version its partition opens at (#2876).
+/// A global: its name and value, none if it is declared with no value (#3538), and the version its
+/// partition opens at (#2876).
 #[derive(Drop)]
 pub struct Binding {
     pub name: Vec<u8>,
-    pub value: Value,
+    pub value: Option<Value>,
     pub opened: u64,
 }
 
@@ -40,11 +46,12 @@ impl Model for Binding {
     ghost Binding = { λ name value opened. record { name = name; value = value; opened = opened } };
 }
 
-/// The globals, in the order they were first set, and the events so far: writes to stdout (#367).
+/// The globals, in the order they were first set, and the binding it runs under (#3844): `Listed`, which holds
+/// the events so far (#367), the replies its writes get and those left for what it asks.
 #[derive(Drop)]
 pub struct State {
     pub globals: Vec<Binding>,
-    pub trace: Vec<Event>,
+    pub binding: Listed,
     /// The definitions, as a process has them (#740).
     pub defs: Defs,
     /// And the heap (#740).
@@ -59,16 +66,19 @@ pub struct State {
 
 impl Model for State {
     ghost Value = { e.State };
-    ghost State = { λ globals trace defs heap at version seals. record { globals = globals; trace = trace; defs = defs; heap = heap; at = at; version = version; seals = seals } };
+    ghost State = { λ globals binding defs heap at version seals. record { globals = globals; trace = ls.Listed.events binding; defs = defs; heap = heap; at = at; version = version; seals = seals; replies = ls.Listed.replies binding; asks = ls.Listed.asks binding } };
 }
 
-/// What a builtin printed, as a write to stdout; nothing printed is no event (`e.emit`).
-fn emit(st: &mut State, bytes: Vec<u8>)
-    ensures { st.new ≡ e.emit st.old bytes }
+/// What a builtin printed, as a write to stdout, told to the binding (`e.told`): what its reply throws, a failed
+/// write's `IOError` (#3710). Nothing printed is no event.
+fn emit(st: &mut State, bytes: Vec<u8>) -> Option<Exception>
+    ensures { result ≡ (e.told bytes st.old).0 }
+    ensures state { st.new ≡ (e.told bytes st.old).1 }
 {
-    if bytes.len() > 0 {
-        st.trace.push(Event::Write(Stream::Stdout, bytes));
+    if bytes.len() == 0 {
+        return None;
     }
+    throws(st.binding.tell(Event::Write(Stream::Stdout, bytes)))
 }
 
 /// A call's argument values, or the first exception (`e.Got`).
@@ -108,16 +118,28 @@ fn copy(bytes: &[u8]) -> Vec<u8>
     out
 }
 
-/// A global's value (`e.lookup`).
+/// A global's value, none if it has no binding or holds no value (`e.lookup`).
 fn lookup(globals: &[Binding], n: &[u8]) -> Option<Value>
     ensures { result ≡ e.lookup n.now globals.now }
 {
     for g in globals {
         if same(&g.name, n) {
-            return Some(g.value.clone());
+            return g.value.clone();
         }
     }
     None
+}
+
+/// Whether a name has no binding at all (`e.fresh`).
+fn fresh(globals: &[Binding], n: &[u8]) -> bool
+    ensures { result ≡ e.fresh n.now globals.now }
+{
+    for g in globals {
+        if same(&g.name, n) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A global set by a change closing at version `w` (`e.bind`): whether it was new (`e.fresh`).
@@ -129,13 +151,40 @@ fn bind(globals: &mut Vec<Binding>, w: u64, n: &[u8], v: Value) -> bool
     let mut k: usize = 0;
     while k < globals.len() {
         if same(&globals[k].name, n) {
-            globals[k].value = v;
+            globals[k].value = Some(v);
             return false;
         }
         k += 1;
     }
-    globals.push(Binding { name: copy(n), value: v, opened: w + 1 });
+    globals.push(Binding { name: copy(n), value: Some(v), opened: w + 1 });
     true
+}
+
+/// A global declared (`e.declb`, #3538): a name with no binding gets one with no value, opened after `w`.
+fn declb(globals: &mut Vec<Binding>, w: u64, n: &[u8])
+    requires { w + 1 < 2 ^ 64 }
+    ensures { globals.new ≡ e.declb w n.now globals.old }
+{
+    if fresh(globals, n) {
+        globals.push(Binding { name: copy(n), value: None, opened: w + 1 });
+    }
+}
+
+/// A top-level assignment's declaration (`e.declare_t`, #3538): a new name (not a module's) declared with no
+/// value, which advances the version; the state at the newest version either way. No fuel.
+fn declare_t(n: &[u8], st: &mut State)
+    ensures { st.new ≡ e.declare_t n.now st.old }
+{
+    if let None = named_module(n) {
+        let room = st.version < 18446744073709551615;
+        let w = if room { st.version } else { st.version - 1 };
+        let fresh = fresh(&st.globals, n);
+        declb(&mut st.globals, w, n);
+        if fresh & room {
+            st.version = st.version + 1;
+        }
+    }
+    st.at = st.version;
 }
 
 /// A global set (`e.set_global`, #2876): a new one advances the version.
@@ -163,8 +212,21 @@ fn read_var(n: &[u8], st: &State) -> Outcome
     }
     match lookup(&st.globals, n) {
         Some(v) => Outcome::Ok(v),
-        None => base_name(n),
+        None => {
+            if fresh(&st.globals, n) {
+                base_name(n)
+            } else {
+                unassigned(n)
+            }
+        }
     }
+}
+
+/// A global declared with no value, read (`e.unassigned`, #3538): as a process reads it.
+fn unassigned(n: &[u8]) -> Outcome
+    ensures { result ≡ e.unassigned n.now }
+{
+    crate::modules::main_found(n, Some(crate::process::untyped(None)), &[])
 }
 
 /// The modules reached by name from Main, Base and Core (`e.named_module`, #2352).
@@ -529,24 +591,54 @@ fn value_call(v: &Value, vs: Vec<Value>, st: &mut State) -> Outcome
     }
 }
 
+/// A pointer cast (`e.cast_t`, #3380 K2): its value, or the binding asked at the heap's end, its reply delivered
+/// as the machine's `answered` delivers it (`foreign::resolved`, `foreign::addressed`).
+fn cast_t(a: crate::pointers::Cast, st: &mut State) -> Outcome
+    ensures { result ≡ (e.cast_t a st.old).0 }
+    ensures state { st.new ≡ (e.cast_t a st.old).1 }
+{
+    match a {
+        crate::pointers::Cast::Ready(v) => Outcome::Ok(v),
+        crate::pointers::Cast::Resolve(k, (d, n)) => {
+            // The counting binding counts to the heap's end, as the machine's (`heap_end`).
+            st.binding.next = st.heap.len();
+            let r = st.binding.resolve(k);
+            crate::foreign::resolved(st.heap.len(), k, d, n, r)
+        }
+        crate::pointers::Cast::Address(sg, c, o) => {
+            st.binding.next = st.heap.len();
+            let r = st.binding.address(c as u64);
+            crate::foreign::addressed(sg, o, r)
+        }
+    }
+}
+
 /// A builtin called by its name, with what it prints (`e.named_call`).
-fn named_call(n: &[u8], vs: Vec<Value>, st: &mut State) -> Outcome
+pub(crate) fn named_call(n: &[u8], vs: Vec<Value>, st: &mut State) -> Outcome
     ensures { result ≡ (e.named_call n.now vs st.old).0 }
     ensures state { st.new ≡ (e.named_call n.now vs st.old).1 }
 {
+    // `Base.get_world_counter()` is an ask (`e.world_t`, #3844), of the evaluator's newest version (#2876).
+    if crate::reflect::world_ask(n, &vs) {
+        return crate::foreign::world_outcome(st.binding.world(st.version));
+    }
+    // A pointer cast (`e.cast_t`, #3380 K2): its value, or the binding's ask, as the machine's `invoked`.
+    if let Some(a) = crate::reflect::cast_asked(&st.defs, n, &vs) {
+        return cast_t(a, st);
+    }
     if builtins::proc_op(builtins::op_of(n)) {
-        // The world counter, the evaluator's newest version (#2876).
+        // The world counter with arguments: no method matches.
         if ops::is_get_world_counter(builtins::op_of(n)) {
-            return crate::reflect::world_call(&vs, st.version);
+            return crate::reflect::world_call();
         }
         // A call on a module (#2352), on Main's bindings as a process holds them.
         if crate::modules::is_module_call(builtins::op_of(n), &vs) {
             let gs = state_globals(st);
-            // A typed global, which the tree evaluator never holds, isn't supported.
-            if crate::modules::typed_target(builtins::op_of(n), &vs, &gs).is_some() {
+            // One with a type to check: the tree evaluator holds none, as each is of type `Any` (#3728).
+            if let Some(_) = crate::modules::typed_target(builtins::op_of(n), &vs, &gs) {
                 return Outcome::Thrown(Exception::Refused(2515));
             }
-            let r = crate::modules::module_call(builtins::op_of(n), &vs, &gs, &[], &[]);
+            let r = crate::modules::module_call(Some((st.at, st.version)), builtins::op_of(n), &vs, &gs, &[], &[]);
             // The global it assigns, if any (`e.set_global`): Main's, as the tree evaluator makes no module.
             if let Some((_, x, v)) = crate::modules::module_store(builtins::op_of(n), &vs, &gs, &[]) {
                 set_global(&x, v, st);
@@ -563,26 +655,25 @@ fn named_call(n: &[u8], vs: Vec<Value>, st: &mut State) -> Outcome
             Some(ws) => {
                 let mut out: Vec<u8> = Vec::new();
                 let r = crate::named_tuples::call(&st.defs.store, &st.defs.decls, n, &ws, &mut out);
-                emit(st, out);
-                r
+                thrown_or(emit(st, out), r)
             }
             None => Outcome::Thrown(Exception::Unsupported),
         };
     }
     let mut out: Vec<u8> = Vec::new();
     let r = crate::named_tuples::call(&st.defs.store, &st.defs.decls, n, &vs, &mut out);
-    emit(st, out);
-    r
+    thrown_or(emit(st, out), r)
 }
 
 /// Main's bindings as a process holds them (`e.state_globals`, #2352): its module constants, then each
-/// global assigned.
+/// global, of type `Any` with its value, if it holds one (`pr.untyped`, #3728).
 fn state_globals(st: &State) -> Vec<Global>
     ensures { result ≡ e.state_globals st.now }
 {
     let mut gs = crate::process::module_globals();
     for b in st.globals.iter() {
-        gs.push(Global { name: b.name.clone(), part: Partition { live: Range { first: b.opened, last: None }, kind: PartKind::Var }, older: Vec::new(), cell: Some(b.value.clone()) });
+        let kind = PartKind::Typed(crate::process::ANY_HANDLE);
+        gs.push(Global { name: b.name.clone(), part: Partition { live: Range { first: b.opened, last: None }, kind }, older: Vec::new(), cell: b.value.clone() });
     }
     gs
 }
@@ -1004,6 +1095,74 @@ fn store_var(n: &[u8], v: Value, st: &mut State) -> Outcome
     }
 }
 
+/// Whether `x = v`'s `v` is an assignment, a chain's inner one (`e.chained_t`, #3538).
+fn chained_t(x: &Expr) -> bool
+    ensures { result ≡ e.chained_t x.now }
+{
+    match x {
+        Expr::App(_) => match head_of(x) {
+            Some(h) => same_head(h, Head::Token(Kind::Eq)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `v` is a block (`e.block_t`, #3538).
+fn block_t(x: &Expr) -> bool
+    ensures { result ≡ e.block_t x.now }
+{
+    match x {
+        Expr::App(_) => match head_of(x) {
+            Some(h) => same_head(h, Head::Block),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Not a chain (`e.place_tail_t`, #3538, layer 5): a block's statements before the last, then the last the
+/// same way; otherwise `x` declared first.
+fn place_tail_t(f: u64, n: &[u8], x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.place_tail_t (e.eval f) n.now x.now st.old).0 }
+    ensures state { st.new ≡ (e.place_tail_t (e.eval f) n.now x.now st.old).1 }
+{
+    if block_t(x) {
+        match x {
+            Expr::App(p) => match seq(f, false, &p.0, st) {
+                Outcome::Ok(_) => place_tail_t(f, n, &p.1, st),
+                Outcome::Thrown(err) => Outcome::Thrown(err),
+            },
+            _ => {
+                declare_t(n, st);
+                eval(f, x, st)
+            }
+        }
+    } else {
+        declare_t(n, st);
+        eval(f, x, st)
+    }
+}
+
+/// `x = v`'s value, `x` declared where rc2 declares it (`e.place_t`, #3538, layers 4 and 5): after a chain;
+/// in a block, before the last statement, and again inside the last while it is a block; otherwise first.
+fn place_t(f: u64, n: &[u8], x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.place_t (e.eval f) n.now x.now st.old).0 }
+    ensures state { st.new ≡ (e.place_t (e.eval f) n.now x.now st.old).1 }
+{
+    if chained_t(x) {
+        match eval(f, x, st) {
+            Outcome::Ok(w) => {
+                declare_t(n, st);
+                Outcome::Ok(w)
+            }
+            Outcome::Thrown(err) => Outcome::Thrown(err),
+        }
+    } else {
+        place_tail_t(f, n, x, st)
+    }
+}
+
 fn assign(f: u64, x: &Expr, st: &mut State) -> Outcome
     ensures { result ≡ (e.assign (e.eval f) x.now st.old).0 }
     ensures state { st.new ≡ (e.assign (e.eval f) x.now st.old).1 }
@@ -1012,7 +1171,7 @@ fn assign(f: u64, x: &Expr, st: &mut State) -> Outcome
         Expr::App(p) => match &p.0 {
             Expr::App(q) => match &q.0 {
                 Expr::Head(_, _) => match &q.1 {
-                    Expr::Sym(n, _) => match eval(f, &p.1, st) {
+                    Expr::Sym(n, _) => match place_t(f, n, &p.1, st) {
                         Outcome::Ok(v) => store_var(n, v, st),
                         Outcome::Thrown(err) => Outcome::Thrown(err),
                     },
@@ -1111,10 +1270,20 @@ pub fn run(fuel: u64, x: &Expr, out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ (e.run fuel x.now).0 }
     ensures printed { out.new ≡ out.old ++ (e.run fuel x.now).1 }
 {
+    run_on(fuel, x, Listed::new(Vec::new(), Vec::new()), out)
+}
+
+/// The same under the binding `b`, before it heard anything (`e.run_on`, #3710, #3844): its replies answer the
+/// program's writes and asks. `out` gets the whole of each write, a failed one's too, as the trace has it.
+pub fn run_on(fuel: u64, x: &Expr, b: Listed, out: &mut Vec<u8>) -> Outcome
+    requires { ls.Listed.events b ≡ [] }
+    ensures { result ≡ (e.run_on (ls.Listed.replies b) (ls.Listed.asks b) fuel x.now).0 }
+    ensures printed { out.new ≡ out.old ++ (e.run_on (ls.Listed.replies b) (ls.Listed.asks b) fuel x.now).1 }
+{
     let defs = crate::process::start_defs();
     let seals = crate::process::start_seals(defs.decls.len());
-    let mut st = State { globals: Vec::new(), trace: Vec::new(), defs, heap: Vec::new(), at: crate::process::START_VERSION, version: crate::process::START_VERSION, seals };
+    let mut st = State { globals: Vec::new(), binding: b, defs, heap: Vec::new(), at: crate::process::START_VERSION, version: crate::process::START_VERSION, seals };
     let o = eval(fuel, x, &mut st);
-    process::stdout_of(&st.trace, out);
+    process::stdout_of(&st.binding.events, out);
     o
 }

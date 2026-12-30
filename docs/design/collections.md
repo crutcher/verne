@@ -291,7 +291,7 @@ Verne is at origin/main 40a7b86f.
 - `# compare:` headers exist, with the classes `exact`, `paths`, `frames`, `worlds`, `gensyms`, `addresses`, `merged` and `float`.
 - `structure` is #1537: PRs #1935 and #1936 are open. Its design already includes `Dict(…)`, `Set([…])` and `IdDict(…)` with sorted entries.
 - Profiles are #1536: PRs #1933 and #1934 are open.
-- The oracles `tools/julia/typehash_probe.jl` and `tools/python/typehash_model.py` already print type-keyed `Dict` orders.
+- The oracles `tools/julia/typehash_probe.jl` and `tools/typescript/src/typehash_model.ts` already print type-keyed `Dict` orders.
 
 ## 4. Built in, or loaded from Julia's source
 

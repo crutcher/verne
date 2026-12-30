@@ -46,8 +46,8 @@ version-tagged expectation (`X.out@1.15`) is the same thing: a profile named for
    file. (`profiles.ts record` is the rule; `regenerate.sh` pipes each expectation through it.)
 5. **Run `bun tools/typescript/src/profiles.ts check`.** Presubmit runs it: each tagged file names a
    profile here, sits beside its reference file, and differs from it.
-6. **Say why each tagged file exists,** in the ledger of version differences once #1542 adds it, and in
-   the pull request until then.
+6. **Say why each tagged file exists,** in the ledger of version differences,
+   [docs/julia-versions.md](../../../docs/julia-versions.md) (#1542), and in the pull request.
 
 `tools/reference_julia` and `tools/reference_julia_flags` stay the files the tools read for the
 reference. `check` holds `rc2.toml`'s version and flags equal to them, so a version bump changes all

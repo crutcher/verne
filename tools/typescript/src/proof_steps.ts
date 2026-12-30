@@ -243,7 +243,7 @@ export function readCrates(states: { crate: string; pkg: string; state: string }
     if (found.all.length === 0) continue;
     const dir = join(s.state, "theorem.cache", "records");
     const newest = Math.max(...readdirSync(dir).map((f) => statSync(join(dir, f)).mtimeMs));
-    out.push({ ...s, ...found, ageHours: (now - newest) / 3.6e6 });
+    out.push({ ...s, ...found, ageHours: Math.max(0, now - newest) / 3.6e6 });
   }
   return out;
 }
