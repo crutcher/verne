@@ -571,7 +571,12 @@ check_conformance() {
   if have_julia; then
     # Julia's run of a program whose bytes it has run before, under the same Julia, is replayed
     # (regenerate.sh's `jl`, #2253), unless PRESUBMIT_FRESH=1; each expectation is compared either way.
-    CONFORMANCE_REUSE=$([ ${#reuse[@]} -gt 0 ] && echo 1 || echo 0) tests/conformance/regenerate.sh
+    # The runs are shared by all checkouts (conformance_reuse.ts, #3404).
+    if [ ${#reuse[@]} -gt 0 ]; then
+      bun tools/typescript/src/conformance_reuse.ts
+    else
+      CONFORMANCE_REUSE=0 tests/conformance/regenerate.sh
+    fi
     [ -z "$(git status --porcelain tests/conformance)" ] ||
       fail "regenerating changed the expected output: $(git status --porcelain tests/conformance | head -5)"
     echo "unchanged"

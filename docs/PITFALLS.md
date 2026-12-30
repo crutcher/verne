@@ -46,6 +46,10 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A lemma's existential witness is opaque to another lemma** (#3540 B4, the trees, part 2): a `pub` lemma
+  is not unfolded elsewhere, so `(tree-replay …).0` is not the `Over.taken (reval-over …).1` it was built from,
+  and a second lemma about the same witness can't meet it (one build cycle). When callers will combine
+  facts about a witness, name it (`abbrev pub tree_taken …`) and state the lemma at that name, not under `×`.
 - **A spec that looks a literal up in a generated table runs the tactic out of steps when the table
   grows.** `uh.ids_of` called `index_flat` over `prelude_methods`' heads, and `arg_ids`'s `bytes "Tuple"`
   made the tactic walk the table: at 158 heads it fit, at 177 (#3398, two prelude methods added) `arg_ids`
@@ -111,8 +115,8 @@ belongs to.
   there.
 - **A generic impl's trait laws can't be exported from `proofs/Impls.antt`** (#3370, 15 minutes): for
   `impl<T: Teller> Binding for Telling<T>` there is no importable name for `T-Teller`'s type, so give each
-  law inline in the impl, `ghost others_wrote = { bd.writes_all-others (λ …) };`. A test file's impls owe
-  the laws too.
+  ghost member inline in the impl, `ghost keep = { λ h e w. … };`. A test file's impls owe the trait's
+  clauses too.
 - **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
 - **A file left out of the build passes silently:** a new proofs file needs its `pub mod` in
   `proofs/Lib.antt`.
@@ -373,10 +377,6 @@ belongs to.
   worktree, write `user.bazelrc` with `common --override_module=rattle=$HOME/git/rattle/rattle` (the
   full path) before building. `tools/shell/worktree.sh PATH [REV]` makes a sibling worktree with the
   checkout's `user.bazelrc` and the reference Julia's override (#794).
-- **A Python file restored after a plant can run as the plant.** Python's bytecode cache checks a source's
-  size and its modification time to the second. Restoring a planted `tools/*.py` from a copy of the same
-  size within the same second keeps the planted bytecode, and the tests fail on correct code (#515).
-  After restoring, delete `tools/__pycache__`, or plant with a change of size.
 - **A background presubmit's "exit code 0" is its wrapper's.** Run as `tools/shell/presubmit.sh > out;
   echo "presubmit-exit $?" >> out`, the task reports the `echo`'s status. Read the `presubmit-exit`
   line, and gate the push on it (`grep -q 'presubmit-exit 0' out && git push …`): #680 was pushed
@@ -499,7 +499,7 @@ a sibling layer, so the rule is what to do before handing off.
 - **Probes and builds share the machine's memory:** a session measuring `verne`'s stack with very deep
   nesting and calls, beside other agents' builds, filled it, and the OOM killer ended the session
   (2026-12-24). Run a limit probe under `tools/shell/probe.sh` (a 1 GB cgroup cap), measure at small
-  sizes and extrapolate. `tools/bazel` lets two Bazel builds run at once and queues the rest.
+  sizes and extrapolate. `tools/bazel` lets the machine's slot count (`~/.cache/verne/bazel-slots/slots`; 3 on the maintainer's machine since 2026-12-30, 2 if unset) Bazel builds run at once and queues the rest.
 - **Bazel colours its output, so `grep "^ERROR"` misses a failed build:** the line starts
   `\x1b[31m\x1b[1mERROR:`, the build looked clean, and the old binary ran (spill 053). Gate on the
   build's exit code (`bazel build … && ./bazel-bin/…`), or pass `--color=no` before grepping.
