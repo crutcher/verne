@@ -20,7 +20,7 @@ pass's), or for the labelled linear form, which is `ir::linear`'s.
 
 | Item | What it is |
 |---|---|
-| `XStmt` | A statement of the stage's IR (`specs.XStmt`): `Julia(Stmt)`, a statement as lowering made it. `Show` shows it as `ir` does. |
+| `XStmt` | A statement of the stage's IR (`specs.XStmt`): `Julia(Stmt)`, a statement as lowering made it; or `TailCall(Stmt)` (RFC 13, #1696), a call statement in tail position, kept whole, which only `passes::mark_tails` makes. Its Julia meaning is its call; `Show` shows either as `ir` does. |
 | `XCode` | The stage's code (`specs.XCode`): `code: Vec<XStmt>`, `CodeInfo`'s other fields as they are (`slotnames`, `nargs`, `isva`, `site`), and `marks: Vec<Mark>` (#3912). |
 | `Mark` | What is proved of a body (`specs.Mark`, #3912, layer E3 of #3687): its `effects`, why (`basis`), the regime it holds under (`rely`), the `world` its proof read at, and what the proof read there (`reads`). Marks have no Julia meaning: `embed` makes none and `erase` drops them. |
 | `Effect`, `Rely`, `Basis` | A mark's parts, by name: an effect of eval's effect record (`Nothrow`, `Quiet`, `EffectFree`, `HeapKept`, `Footprint`, `WorldStable`, `HandlersKept`); a regime (`Lawful`, `AllWrote`); a basis (`Proved`; #3913 adds claimed notes). What each says of a run is eval's. |

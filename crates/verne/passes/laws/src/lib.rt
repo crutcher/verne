@@ -1,0 +1,165 @@
+//! The laws of `passes` on lowering's output (#1696): `mark_tails` keeps every code's Julia meaning
+//! (`erase`, `KeepsMeaning`), and a marked code runs as the unmarked one on both evaluators while
+//! `tail_call` runs as `call` (`MarkedRunsAlike`, `GeneratedMarkedRunsAlike`): the run-level check of
+//! `Refines` as equality, whose proof is #3908's relation. `lemmas/Tails.antt` proves the first for every
+//! code. A crate of its own, apart from `passes`, since it needs `lower`.
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use check::{Choices, Property};
+use corpus::Checker;
+use eval::eval_ir::{eval_ir_by, Root};
+use eval::process::{start, stdout_of, Process};
+use expect::{eq, note, quoted, verify_that_why};
+use ir::CodeInfo;
+use lower_testing::program;
+use passes::{mark_tails, tail_sites};
+use testkit::Text;
+use xir::{embed, erase};
+
+/// Every top-level statement of a program, lowered with no globals known, each followed by the method
+/// bodies it defines; none if the program doesn't parse. A statement that doesn't lower gives nothing.
+pub fn lowered(src: &[u8]) -> Vec<CodeInfo> {
+    let mut out: Vec<CodeInfo> = Vec::new();
+    let Some(top) = lower::parse_top(src) else { return out };
+    let (_, rev) = ast::spine(top);
+    let none: Vec<Vec<u8>> = Vec::new();
+    let g = eval::process::gen0();
+    for e in rev {
+        let (r, bodies, _, _, _) = lower::run::lower_stmt_warns(&none, &none, &g, 0, e);
+        if let Ok(ci) = r {
+            out.push(ci);
+        }
+        for b in bodies {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Whether `erase(mark_tails(embed(ci)))` is `ci`'s code.
+pub fn keeps_meaning(ci: CodeInfo, why: &mut Text) -> bool {
+    let want = ci.code.clone();
+    let back = erase(mark_tails(embed(ci)));
+    verify_that_why!(why, back.code, eq(want))
+}
+
+/// What a run printed to stdout.
+fn printed(p: &Process) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    stdout_of(&p.trace, &mut out);
+    out
+}
+
+/// Compare a run of a code with a run of it marked, on `root`.
+pub fn runs_alike(root: Root, ci: CodeInfo, why: &mut Text) -> bool {
+    let x = embed(ci);
+    let marked = mark_tails(x.clone());
+    let (want, p) = eval_ir_by(root, 100000, &x, start());
+    let (got, q) = eval_ir_by(root, 100000, &marked, start());
+    verify_that_why!(why, got, eq(want)) && verify_that_why!(why, printed(&q), eq(printed(&p)))
+}
+
+/// Whether every code keeps its meaning, and runs alike marked, on both roots.
+pub fn all_alike(codes: Vec<CodeInfo>, why: &mut Text) -> bool {
+    let mut ok = true;
+    for ci in codes {
+        let a = ci.clone();
+        let b = ci.clone();
+        ok = ok && keeps_meaning(ci, why) && runs_alike(Root::Recursion, a, why) && runs_alike(Root::Machine, b, why);
+    }
+    ok
+}
+
+/// How many codes, statements and tail calls the files' programs lower to, all told.
+pub fn count_tails(files: &[(&[u8], &[u8])]) -> (usize, usize, usize) {
+    let mut codes: usize = 0;
+    let mut stmts: usize = 0;
+    let mut tails: usize = 0;
+    for f in files {
+        let (_, source) = *f;
+        for ci in lowered(source) {
+            let x = embed(ci);
+            codes = codes.saturating_add(1);
+            stmts = stmts.saturating_add(x.code.len());
+            tails = tails.saturating_add(tail_sites(&x).len());
+        }
+    }
+    (codes, stmts, tails)
+}
+
+/// A corpus program's lowered code keeps its meaning marked, and runs alike, on both roots.
+pub struct MarkedRunsAlike;
+
+impl Checker for MarkedRunsAlike {
+    fn agrees(&self, _path: &[u8], source: &[u8], _expected: &[u8], why: &mut Text) -> bool {
+        all_alike(lowered(source), why)
+    }
+}
+
+/// A generated program's lowered code keeps its meaning marked, and runs alike, on both roots.
+pub struct GeneratedMarkedRunsAlike;
+
+impl Property for GeneratedMarkedRunsAlike {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let src = program(c);
+        let shown = quoted(&src);
+        note!(why, shown);
+        all_alike(lowered(&src), why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{count_tails, GeneratedMarkedRunsAlike, MarkedRunsAlike};
+    use check::{check_pure, Config};
+    use corpus::run;
+    use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+    use run_files::FILES;
+    use testkit::Recorder;
+
+    /// Every program of the run corpus: marked, its code keeps its meaning and runs alike.
+    #[test]
+    #[partial]
+    fn the_run_corpus_runs_alike_marked() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"run", FILES, b".jl", b".out", b"", &MarkedRunsAlike, &mut recorder);
+        recorder.finish()
+    }
+
+    /// The corpus is no empty check: it lowers to codes with tail calls in them.
+    #[test]
+    #[partial]
+    fn the_corpus_has_tail_calls() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            // 13,723 codes, 71,715 statements and 4,518 tail calls on 2026-12-30.
+            let (codes, stmts, tails) = count_tails(FILES);
+            expect_that_pure!(log, (codes > 10000, stmts > 50000, tails > 3000), eq((true, true, true)));
+            Ok(())
+        }).finish()
+    }
+
+    /// Generated programs: marked, their code keeps its meaning and runs alike.
+    #[test]
+    #[partial]
+    fn generated_programs_run_alike_marked() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            check_pure(b"generated_marked_runs_alike", &GeneratedMarkedRunsAlike, Config { cases: 500, seed: 1 }, log);
+            Ok(())
+        }).finish()
+    }
+}
