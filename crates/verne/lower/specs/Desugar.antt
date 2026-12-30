@@ -191,6 +191,10 @@ pub data Core : Type 0 where
   -- A named jump outside a labelled block (#962). A labelled block stays unopened (#3068),
   -- so only an unmatched jump reaches the syntax check (`sc.bad_label`).
   label_jump : Bool → List ℕ → Core
+  -- An unnamed jump (true for an explicit underscore), or a loop with a jump in its header.
+  jump : Head → Bool → Core
+  header_jump : Bool → Core → Core → Core
+  label_body : Bool → Core → Core
   -- A syntax error JuliaLowering's desugaring finds, by its code (#2044, `sc.syntax_code`): a named tuple's
   -- repeated field name (0), invalid element (1) or invalid field name (2). A node of its own, as `ffi_err`,
   -- so the statement's errors come in Julia's order.
@@ -212,6 +216,8 @@ csize (path_ref m s d) = csize s + csize d + 1
 csize (where_m x v b) = csize v + csize b + 1
 csize (loop_for l it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
+csize (header_jump w a b) = csize a + csize b + 1
+csize (label_body is_named b) = csize b + 1
 csize (destructure p sp v) = csize p + csize v + 1
 csize (method f at ps b) = csize ps + csize b + 1
 csize (lambda self at ps b) = csize ps + csize b + 1
@@ -407,9 +413,8 @@ generic d h args = capply (head h) (map d args)
 -- Julia 1.14's labelled jumps: `break _ v` leaves the innermost loop with the value `v`, and `break _`
 -- and `continue _` are its plain jumps; these desugar to a `break` with its value or a plain jump. A
 -- named label (`break name`, `continue name`) outside an unopened `@label` block is
--- 1.14's syntax error (`label_jump`). And a jump in a `while`'s condition or a `for`'s iterator belongs to
--- that loop in Julia (its `loop-exit`, the enclosing loop's `loop-cont`), where both evaluators give it
--- the enclosing loop; until they model it (#962), such a loop is refused here (`bad`).
+-- 1.14’s syntax error (`label_jump`). Keep a loop with a jump in its header long enough to check
+-- syntax (#1057). Neither evaluator yet implements the header’s jump targets (#962).
 
 -- Whether a head is `break`'s or `continue`'s.
 abbrev pub jump_head : Head → Bool
@@ -422,7 +427,7 @@ has_jump (e_head h sp) = jump_head h
 has_jump other = false
 
 abbrev pub while_of : (Expr → Core) → List Expr → Core
-while_of d (c ∷ body ∷ []) = cond (has_jump c) bad (capply (head (HeadToken KwWhile)) (d c ∷ scope neutral (d body) ∷ []))
+while_of d (c ∷ body ∷ []) = cond (has_jump c) (header_jump true (d c) (d body)) (capply (head (HeadToken KwWhile)) (d c ∷ scope neutral (d body) ∷ []))
 while_of d args = bad
 
 -- ---- `try` (#2091), as JuliaLowering's `expand_try` (`desugaring.jl:2222`)
@@ -476,7 +481,7 @@ try_of d (b ∷ v ∷ c ∷ rest) = try_tail d b v c rest
 try_of d other = bad
 
 abbrev pub for_of : (Expr → Core) → List Expr → Core
-for_of d (sps ∷ body ∷ []) = cond (has_jump sps) bad (fors d false (parts sps) [] (d body))
+for_of d (sps ∷ body ∷ []) = cond (has_jump sps) (header_jump false (d sps) (d body)) (fors d false (parts sps) [] (d body))
 for_of d args = bad
 
 -- Whether a node has arguments.
@@ -492,8 +497,8 @@ label_of other = none
 -- What follows a jump's `_`: nothing, the innermost loop's plain jump; for `break`, a value, which the
 -- loop leaves with (`break _ v`). Anything else (which 1.14's parser rejects) is refused.
 abbrev pub jump_rest : (Expr → Core) → Head → List Expr → Core
-jump_rest d h [] = generic d h []
-jump_rest d h (v ∷ []) = cond (same_head h (HeadToken KwBreak)) (generic d h (v ∷ [])) bad
+jump_rest d h [] = jump h true
+jump_rest d h (v ∷ []) = cond (same_head h (HeadToken KwBreak)) (app (jump h true) (d v)) bad
 jump_rest d h other = bad
 
 -- A jump whose label isn't a name (`label_of` is `none`): `_` and what follows it (`jump_rest`); any
@@ -509,7 +514,7 @@ jump_of d h args = elim (label_of args) [ | some x ↦ label_jump (same_head h (
 -- Any other head over its arguments (`generic`); a jump with a label or a value, `jump_of`. (The head is
 -- tested first, so that for any other head this is `generic` whatever the arguments.)
 abbrev pub other_of : (Expr → Core) → Head → List Expr → Core
-other_of d h args = cond (jump_head h && has_args args) (jump_of d h args) (generic d h args)
+other_of d h args = cond (jump_head h) (cond (has_args args) (jump_of d h args) (jump h false)) (generic d h args)
 
 abbrev pub let_of : (Expr → Core) → List Expr → Core
 let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
@@ -2991,6 +2996,29 @@ named_jump other = false
 abbrev pub label_args : List Expr → Bool
 label_args (m ∷ x ∷ b ∷ []) = elim (macro_name_of m) [ | some t ↦ same t (bytes "@label") && named_jump b | none ↦ false ]
 label_args other = false
+-- A jump in quoted syntax cannot transfer control. A label may supply its own
+-- target. Its body still needs checking even though execution is unsupported.
+abbrev pub jump_context : List Expr → ℕ
+jump_context (m ∷ b ∷ []) = cond (has_jump b)
+  (elim (macro_name_of m) [ | none ↦ 0 | some t ↦ cond (same t (bytes "@label")) 2
+    (cond (same t (bytes "@macroexpand") || same t (bytes "@macroexpand1") || same t (bytes "@eval")) 1 0) ]) 0
+jump_context (m ∷ x ∷ b ∷ []) = cond (has_jump b)
+  (elim (macro_name_of m) [ | none ↦ 0 | some t ↦ cond (same t (bytes "@label")) 3 0 ]) 0
+jump_context other = 0
+
+abbrev pub label_tail : (Expr → Core) → Bool → List Expr → Core
+label_tail d b (x ∷ y ∷ rest) = label_body b (d y)
+label_tail d b (x ∷ []) = label_body b (d x)
+label_tail d b [] = bad
+
+abbrev pub last_body : (Expr → Core) → Bool → List Expr → Core
+last_body d b (m ∷ rest) = label_tail d b rest
+last_body d b [] = bad
+
+abbrev pub check_macro_body : (Expr → Core) → List Expr → Core → Core
+check_macro_body d args fallback =
+  let k = jump_context args in
+  cond (eqb k 0) fallback (cond (eqb k 1) bad (last_body d (eqb k 3) args))
 
 -- A macro call: `@label` unopened (#3068), a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
 -- the text dropped and its interpolated parts run (`doc_of`, #2133); `Base.Experimental.@optlevel n` and
@@ -3000,6 +3028,9 @@ label_args other = false
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
 macrocall_of d h args = cond (label_args args) unexpanded (cond (inert_meta_of args) (lit l_nothing) (cond (latest_of args) latest
   (elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ]))
+
+abbrev pub checked_macro : (Expr → Core) → Head → List Expr → Core
+checked_macro d h args = cond (label_args args) unexpanded (check_macro_body d args (macrocall_of d h args))
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, `const x = v` (#1867), implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
@@ -3497,7 +3528,7 @@ by_head d h sp args =
                           (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args)
                             (cond (same_head h (HeadToken KwDo)) (do_of d args)
                             (cond (same_head h (HeadToken KwTry)) (try_of d args)
-                            (cond (same_head h Macrocall) (macrocall_of d h args)
+                            (cond (same_head h Macrocall) (checked_macro d h args)
                             (cond (same_head h Tuple) (tuple_of d h args) (other_of d h args)))))))))))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
