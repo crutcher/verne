@@ -24,6 +24,14 @@ mod Check ⦃this_target : ThisTarget⦄ where
 --   - (layer 5) `mod`, `fld`, `cld`, `<<`, `>>`, `>>>`, `^` of two; `+ * & | xor ⊻` of one and of three;
 --     `println`, `print` of none, two or three.
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌
+from native.List use get_or, length
+from Rattle.facts.specs.Lemmas.Lens use zoom
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Construct as cs
+from Rattle.eval.specs.Process use Event, wrote, Defs, any_handle
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Ops as ops
 from native.Bool use eqb
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Bool use Bool, true, false, cond, not, ◌&&◌, false≢true
@@ -40,7 +48,7 @@ from RattleIeee.Float use Float
 use Rattle.base.specs.Float64 as f
 use Rattle.base.specs.Int64 as i
 use Rattle.lexer.specs.Lex as lx
-from Rattle.base.specs use Value, int, ok, bool, float, nothing, Outcome, thrown, Exception, stack_overflow
+from Rattle.base.specs use Value, int, ok, bool, float, nothing, Outcome, thrown, unsupported, refused, not_callable, Exception, stack_overflow
 
 -- ---- Types, and what they mean of a value
 
@@ -147,6 +155,95 @@ fn_of n = elim (e.base_name n) [ | ok v ↦ v | thrown y ↦ nothing ]
 abbrev pub row_call : List ℕ → List Value → e.State → Outcome × e.State
 row_call n vs s = e.value_call (fn_of n) vs s
 
+-- ---- A call whose write is told (#3710)
+
+-- `s` with no replies: every write succeeds there, so a row's call computes.
+abbrev pub quiet : e.State → e.State
+quiet s = record {
+  globals = e.State.globals s; trace = e.State.trace s; defs = e.State.defs s; heap = e.State.heap s; at = e.State.at s;
+  version = e.State.version s; seals = e.State.seals s; replies = [];
+}
+
+-- What a call gave, allowed and its globals kept, for a call from `s`.
+abbrev pub Kept : Ty → e.State → Outcome × e.State → Type 0
+Kept t s r = (okty t r.0 ≡ true) × (e.State.globals r.1 ≡ e.State.globals s)
+
+-- A failed write throws an `IOError`, never `StackOverflowError`, so a type allows it.
+pub failed-okty : (t : Ty) (ws : List bd.Wrote) (k : ℕ) (es : List Event) (o : Outcome) → okty t o ≡ true
+    → okty t (rf.thrown_or (bd.failed_at ws k es) o) ≡ true
+failed-okty t ws k [] o h = h
+failed-okty t ws k (ev ∷ es) o h = go (bd.lawful ev (get_or ws k bd.wrote)) (failed-okty t ws (suc k) es o h)
+  where
+    go : (w : bd.Wrote) → okty t (rf.thrown_or (bd.failed_at ws (suc k) es) o) ≡ true
+      → okty t (rf.thrown_or (elim (bd.throws w) [ | none ↦ bd.failed_at ws (suc k) es | some y ↦ some y ]) o) ≡ true
+    go bd.wrote ih = ih
+    go (bd.failed acc c) ih = refl
+
+pub fails-okty : (t : Ty) (ws : List bd.Wrote) (k : ℕ) (es : List Event) (o : Outcome) → okty t o ≡ true
+    → okty t (rf.thrown_or (bd.fails ws k es) o) ≡ true
+fails-okty t [] k es o h = h
+fails-okty t (w ∷ ws) k es o h = failed-okty t (w ∷ ws) k es o h
+
+-- **A row under any replies.** What a type allows of a call when every write succeeds, it allows whatever the
+-- world replies: a reply changes the outcome alone, and to an `IOError`.
+pub named-heard : (t : Ty) (n : List ℕ) (vs : List Value) (s : e.State) → Kept t s (e.named_call n vs (quiet s)) → Kept t s (e.named_call n vs s)
+named-heard t n vs s = proc (b.proc_op (b.op_of n))
+  where
+    plain : (got : Option (List Value))
+      → (es : List Value → List ℕ) (o : List Value → Outcome)
+      → Kept t s (elim got [ | some ws ↦ (rf.thrown_or (e.told (es ws) (quiet s)).0 (o ws), (e.told (es ws) (quiet s)).1) | none ↦ (thrown unsupported, quiet s) ])
+      → Kept t s (elim got [ | some ws ↦ (rf.thrown_or (e.told (es ws) s).0 (o ws), (e.told (es ws) s).1) | none ↦ (thrown unsupported, s) ])
+    plain none es o h = h
+    plain (some ws) es o h = (fails-okty t (e.State.replies s) (length (e.State.trace s)) (wrote (es ws)) (o ws) h.0, h.1)
+    typed : (a : Bool × List ℕ × ℕ × Value) (c d : Bool) (o : Outcome) (r : Outcome × Defs)
+      → Kept t s (cond c (cond d (o, (quiet s)) (elim r.0 [ | ok w ↦ (ok w, e.set_global a.1 w (e.with_dh (r.1, e.State.heap s) (quiet s))) | thrown y ↦ (thrown y, e.with_dh (r.1, e.State.heap s) (quiet s)) ])) (thrown (refused 2515), (quiet s)))
+      → Kept t s (cond c (cond d (o, s) (elim r.0 [ | ok w ↦ (ok w, e.set_global a.1 w (e.with_dh (r.1, e.State.heap s) s)) | thrown y ↦ (thrown y, e.with_dh (r.1, e.State.heap s) s) ])) (thrown (refused 2515), s))
+    typed a true true o r h = h
+    typed a true false o (ok w, ds) h = h
+    typed a true false o (thrown y, ds) h = h
+    typed a false d o r h = h
+    -- A process operation prints nothing, and reads no reply.
+    process : (c1 c2 : Bool) (ta : Option (Bool × List ℕ × ℕ × Value)) (o : Outcome) (ms : Option (ℕ × List ℕ × Value))
+      → Kept t s (cond c1 (rf.world_call vs (e.State.version s), (quiet s)) (cond c2
+            (elim ta [
+              | some a ↦ rf.View.store_typed e.state_view a (quiet s)
+              | none ↦ (o, elim ms [ | some a ↦ e.set_global a.1 a.2 (quiet s) | none ↦ (quiet s) ])
+            ])
+            (zoom e.state_dh (λ q. rf.call_process (e.State.seals s) n vs q.0 q.1) (quiet s))))
+      → Kept t s (cond c1 (rf.world_call vs (e.State.version s), s) (cond c2
+            (elim ta [
+              | some a ↦ rf.View.store_typed e.state_view a s
+              | none ↦ (o, elim ms [ | some a ↦ e.set_global a.1 a.2 s | none ↦ s ])
+            ])
+            (zoom e.state_dh (λ q. rf.call_process (e.State.seals s) n vs q.0 q.1) s)))
+    process true c2 ta o ms h = h
+    process false false ta o ms h = h
+    process false true none o none h = h
+    process false true none o (some a) h = h
+    process false true (some a) o ms h =
+      typed a (eqb a.2 any_handle) a.0 (ok (rf.type_at (Defs.store (e.State.defs s)) (Defs.decls (e.State.defs s)) a.2)) (rf.isa_h a.1 a.2 a.3 (e.State.defs s)) h
+    proc : (c : Bool)
+      → Kept t s (cond c (rf.proc_at e.state_view n vs (quiet s)) (rf.plain_at e.state_view n vs (quiet s)))
+      → Kept t s (cond c (rf.proc_at e.state_view n vs s) (rf.plain_at e.state_view n vs s))
+    proc true h = process (ops.is_get_world_counter (b.op_of n)) (md.is_module_call (b.op_of n) vs) (md.typed_target (b.op_of n) vs (e.state_globals s))
+      (md.module_call (b.op_of n) vs (e.state_globals s) [] []) (md.module_store (b.op_of n) vs (e.state_globals s) []) h
+    proc false h = plain _ _ _ h
+
+pub value-heard : (t : Ty) (v : Value) (vs : List Value) (s : e.State) → Kept t s (e.value_call v vs (quiet s)) → Kept t s (e.value_call v vs s)
+value-heard t v vs s = go (b.builtin_of v)
+  where
+    go : (o : Option (List ℕ))
+      → Kept t s (elim o [ | some n ↦ e.named_call n vs (quiet s) | none ↦ cond (cs.is_typ v) (zoom e.state_dh (λ q. ((cs.bare_ctor v vs (e.State.at s) q.0).0, ((cs.bare_ctor v vs (e.State.at s) q.0).1, q.1))) (quiet s)) (thrown (not_callable v vs), quiet s) ])
+      → Kept t s (elim o [ | some n ↦ e.named_call n vs s | none ↦ cond (cs.is_typ v) (zoom e.state_dh (λ q. ((cs.bare_ctor v vs (e.State.at s) q.0).0, ((cs.bare_ctor v vs (e.State.at s) q.0).1, q.1))) s) (thrown (not_callable v vs), s) ])
+    go (some n) h = named-heard t n vs s h
+    go none h = split (cs.is_typ v) h
+      where
+        split : (c : Bool)
+          → Kept t s (cond c (zoom e.state_dh (λ q. ((cs.bare_ctor v vs (e.State.at s) q.0).0, ((cs.bare_ctor v vs (e.State.at s) q.0).1, q.1))) (quiet s)) (thrown (not_callable v vs), quiet s))
+          → Kept t s (cond c (zoom e.state_dh (λ q. ((cs.bare_ctor v vs (e.State.at s) q.0).0, ((cs.bare_ctor v vs (e.State.at s) q.0).1, q.1))) s) (thrown (not_callable v vs), s))
+        split true h2 = h2
+        split false h2 = h2
+
 -- A row holds: the name reads as a builtin, and a call of it on values of the row's types throws (not
 -- `StackOverflowError`) or gives a value of its type, and leaves the globals as they were.
 abbrev pub RowOk : List ℕ → List Ty → Ty → Type 0
@@ -159,42 +256,42 @@ abbrev pub Row2 : List ℕ → Ty → Ty → Ty → Value → Value → e.State 
 Row2 n t1 t2 r x y s = (okty r (row_call n (canon_of t1 x ∷ canon_of t2 y ∷ []) s).0 ≡ true)
   × (e.State.globals (row_call n (canon_of t1 x ∷ canon_of t2 y ∷ []) s).1 ≡ e.State.globals s)
 
-pub row-2-at : (n : List ℕ) (t1 t2 r : Ty) → ((x y : Value) (s : e.State) → Row2 n t1 t2 r x y s)
+pub row-2-at : (n : List ℕ) (t1 t2 r : Ty) → ((x y : Value) (s : e.State) → Row2 n t1 t2 r x y (quiet s))
     → (vs : List Value) (s : e.State) → all_ty (t1 ∷ t2 ∷ []) vs ≡ true
     → (okty r (row_call n vs s).0 ≡ true) × (e.State.globals (row_call n vs s).1 ≡ e.State.globals s)
 row-2-at n t1 t2 r k (x ∷ y ∷ []) s h =
   let ex : x ≡ canon_of t1 x = ty-canon t1 x (grind (h)) in
   let ey : y ≡ canon_of t2 y = ty-canon t2 y (grind (h)) in
   let ev : (x ∷ y ∷ []) ≡ (canon_of t1 x ∷ canon_of t2 y ∷ []) = grind (ex, ey) in
-  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (k x y s)
+  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (value-heard r (fn_of n) _ s (k x y s))
 row-2-at n t1 t2 r k vs s h = absurd (grind (h))
 
 pub row-2 : (n : List ℕ) (t1 t2 r : Ty) → e.base_name n ≡ ok (fn_of n)
-    → ((x y : Value) (s : e.State) → Row2 n t1 t2 r x y s) → RowOk n (t1 ∷ t2 ∷ []) r
+    → ((x y : Value) (s : e.State) → Row2 n t1 t2 r x y (quiet s)) → RowOk n (t1 ∷ t2 ∷ []) r
 row-2 n t1 t2 r bn k = (bn, row-2-at n t1 t2 r k)
 
 abbrev pub Row1 : List ℕ → Ty → Ty → Value → e.State → Type 0
 Row1 n t1 r x s = (okty r (row_call n (canon_of t1 x ∷ []) s).0 ≡ true)
   × (e.State.globals (row_call n (canon_of t1 x ∷ []) s).1 ≡ e.State.globals s)
 
-pub row-1-at : (n : List ℕ) (t1 r : Ty) → ((x : Value) (s : e.State) → Row1 n t1 r x s)
+pub row-1-at : (n : List ℕ) (t1 r : Ty) → ((x : Value) (s : e.State) → Row1 n t1 r x (quiet s))
     → (vs : List Value) (s : e.State) → all_ty (t1 ∷ []) vs ≡ true
     → (okty r (row_call n vs s).0 ≡ true) × (e.State.globals (row_call n vs s).1 ≡ e.State.globals s)
 row-1-at n t1 r k (x ∷ []) s h =
   let ex : x ≡ canon_of t1 x = ty-canon t1 x (grind (h)) in
   let ev : (x ∷ []) ≡ (canon_of t1 x ∷ []) = grind (ex) in
-  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (k x s)
+  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (value-heard r (fn_of n) _ s (k x s))
 row-1-at n t1 r k vs s h = absurd (grind (h))
 
 pub row-1 : (n : List ℕ) (t1 r : Ty) → e.base_name n ≡ ok (fn_of n)
-    → ((x : Value) (s : e.State) → Row1 n t1 r x s) → RowOk n (t1 ∷ []) r
+    → ((x : Value) (s : e.State) → Row1 n t1 r x (quiet s)) → RowOk n (t1 ∷ []) r
 row-1 n t1 r bn k = (bn, row-1-at n t1 r k)
 
 abbrev pub Row3 : List ℕ → Ty → Ty → Ty → Ty → Value → Value → Value → e.State → Type 0
 Row3 n t1 t2 t3 r x y z s = (okty r (row_call n (canon_of t1 x ∷ canon_of t2 y ∷ canon_of t3 z ∷ []) s).0 ≡ true)
   × (e.State.globals (row_call n (canon_of t1 x ∷ canon_of t2 y ∷ canon_of t3 z ∷ []) s).1 ≡ e.State.globals s)
 
-pub row-3-at : (n : List ℕ) (t1 t2 t3 r : Ty) → ((x y z : Value) (s : e.State) → Row3 n t1 t2 t3 r x y z s)
+pub row-3-at : (n : List ℕ) (t1 t2 t3 r : Ty) → ((x y z : Value) (s : e.State) → Row3 n t1 t2 t3 r x y z (quiet s))
     → (vs : List Value) (s : e.State) → all_ty (t1 ∷ t2 ∷ t3 ∷ []) vs ≡ true
     → (okty r (row_call n vs s).0 ≡ true) × (e.State.globals (row_call n vs s).1 ≡ e.State.globals s)
 row-3-at n t1 t2 t3 r k (x ∷ y ∷ z ∷ []) s h =
@@ -202,18 +299,18 @@ row-3-at n t1 t2 t3 r k (x ∷ y ∷ z ∷ []) s h =
   let ey : y ≡ canon_of t2 y = ty-canon t2 y (grind (h)) in
   let ez : z ≡ canon_of t3 z = ty-canon t3 z (grind (h)) in
   let ev : (x ∷ y ∷ z ∷ []) ≡ (canon_of t1 x ∷ canon_of t2 y ∷ canon_of t3 z ∷ []) = grind (ex, ey, ez) in
-  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (k x y z s)
+  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (value-heard r (fn_of n) _ s (k x y z s))
 row-3-at n t1 t2 t3 r k vs s h = absurd (grind (h))
 
 pub row-3 : (n : List ℕ) (t1 t2 t3 r : Ty) → e.base_name n ≡ ok (fn_of n)
-    → ((x y z : Value) (s : e.State) → Row3 n t1 t2 t3 r x y z s) → RowOk n (t1 ∷ t2 ∷ t3 ∷ []) r
+    → ((x y z : Value) (s : e.State) → Row3 n t1 t2 t3 r x y z (quiet s)) → RowOk n (t1 ∷ t2 ∷ t3 ∷ []) r
 row-3 n t1 t2 t3 r bn k = (bn, row-3-at n t1 t2 t3 r k)
 
 abbrev pub Row4 : List ℕ → Ty → Ty → Ty → Ty → Ty → Value → Value → Value → Value → e.State → Type 0
 Row4 n t1 t2 t3 t4 r x y z w s = (okty r (row_call n (canon_of t1 x ∷ canon_of t2 y ∷ canon_of t3 z ∷ canon_of t4 w ∷ []) s).0 ≡ true)
   × (e.State.globals (row_call n (canon_of t1 x ∷ canon_of t2 y ∷ canon_of t3 z ∷ canon_of t4 w ∷ []) s).1 ≡ e.State.globals s)
 
-pub row-4-at : (n : List ℕ) (t1 t2 t3 t4 r : Ty) → ((x y z w : Value) (s : e.State) → Row4 n t1 t2 t3 t4 r x y z w s)
+pub row-4-at : (n : List ℕ) (t1 t2 t3 t4 r : Ty) → ((x y z w : Value) (s : e.State) → Row4 n t1 t2 t3 t4 r x y z w (quiet s))
     → (vs : List Value) (s : e.State) → all_ty (t1 ∷ t2 ∷ t3 ∷ t4 ∷ []) vs ≡ true
     → (okty r (row_call n vs s).0 ≡ true) × (e.State.globals (row_call n vs s).1 ≡ e.State.globals s)
 row-4-at n t1 t2 t3 t4 r k (x ∷ y ∷ z ∷ w ∷ []) s h =
@@ -222,22 +319,22 @@ row-4-at n t1 t2 t3 t4 r k (x ∷ y ∷ z ∷ w ∷ []) s h =
   let ez : z ≡ canon_of t3 z = ty-canon t3 z (grind (h)) in
   let ew : w ≡ canon_of t4 w = ty-canon t4 w (grind (h)) in
   let ev : (x ∷ y ∷ z ∷ w ∷ []) ≡ (canon_of t1 x ∷ canon_of t2 y ∷ canon_of t3 z ∷ canon_of t4 w ∷ []) = grind (ex, ey, ez, ew) in
-  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (k x y z w s)
+  subst (λ ws. (okty r (row_call n ws s).0 ≡ true) × (e.State.globals (row_call n ws s).1 ≡ e.State.globals s)) (sym ev) (value-heard r (fn_of n) _ s (k x y z w s))
 row-4-at n t1 t2 t3 t4 r k vs s h = absurd (grind (h))
 
 pub row-4 : (n : List ℕ) (t1 t2 t3 t4 r : Ty) → e.base_name n ≡ ok (fn_of n)
-    → ((x y z w : Value) (s : e.State) → Row4 n t1 t2 t3 t4 r x y z w s) → RowOk n (t1 ∷ t2 ∷ t3 ∷ t4 ∷ []) r
+    → ((x y z w : Value) (s : e.State) → Row4 n t1 t2 t3 t4 r x y z w (quiet s)) → RowOk n (t1 ∷ t2 ∷ t3 ∷ t4 ∷ []) r
 row-4 n t1 t2 t3 t4 r bn k = (bn, row-4-at n t1 t2 t3 t4 r k)
 
 pub row-0-at : (n : List ℕ) (r : Ty)
-    → ((s : e.State) → (okty r (row_call n [] s).0 ≡ true) × (e.State.globals (row_call n [] s).1 ≡ e.State.globals s))
+    → ((s : e.State) → Kept r s (row_call n [] (quiet s)))
     → (vs : List Value) (s : e.State) → all_ty [] vs ≡ true
     → (okty r (row_call n vs s).0 ≡ true) × (e.State.globals (row_call n vs s).1 ≡ e.State.globals s)
-row-0-at n r k [] s h = k s
+row-0-at n r k [] s h = value-heard r (fn_of n) [] s (k s)
 row-0-at n r k vs s h = absurd (grind (h))
 
 pub row-0 : (n : List ℕ) (r : Ty) → e.base_name n ≡ ok (fn_of n)
-    → ((s : e.State) → (okty r (row_call n [] s).0 ≡ true) × (e.State.globals (row_call n [] s).1 ≡ e.State.globals s)) → RowOk n [] r
+    → ((s : e.State) → Kept r s (row_call n [] (quiet s))) → RowOk n [] r
 row-0 n r bn k = (bn, row-0-at n r k)
 
 -- ---- The table
@@ -278,12 +375,12 @@ abbrev pub Named2 : List ℕ → Ty → Ty → Ty → Value → Value → e.Stat
 Named2 n t1 t2 r x y s = (okty r (e.named_call n (canon_of t1 x ∷ canon_of t2 y ∷ []) s).0 ≡ true)
   × (e.State.globals (e.named_call n (canon_of t1 x ∷ canon_of t2 y ∷ []) s).1 ≡ e.State.globals s)
 
-pub named-2 : (n : List ℕ) (t1 t2 r : Ty) → ((x y : Value) (s : e.State) → Named2 n t1 t2 r x y s) → NamedOk n (t1 ∷ t2 ∷ []) r
+pub named-2 : (n : List ℕ) (t1 t2 r : Ty) → ((x y : Value) (s : e.State) → Named2 n t1 t2 r x y (quiet s)) → NamedOk n (t1 ∷ t2 ∷ []) r
 named-2 n t1 t2 r k (x ∷ y ∷ []) s h =
   let ex : x ≡ canon_of t1 x = ty-canon t1 x (grind (h)) in
   let ey : y ≡ canon_of t2 y = ty-canon t2 y (grind (h)) in
   let ev : (x ∷ y ∷ []) ≡ (canon_of t1 x ∷ canon_of t2 y ∷ []) = grind (ex, ey) in
-  subst (λ ws. (okty r (e.named_call n ws s).0 ≡ true) × (e.State.globals (e.named_call n ws s).1 ≡ e.State.globals s)) (sym ev) (k x y s)
+  subst (λ ws. (okty r (e.named_call n ws s).0 ≡ true) × (e.State.globals (e.named_call n ws s).1 ≡ e.State.globals s)) (sym ev) (named-heard r n _ s (k x y s))
 named-2 n t1 t2 r k vs s h = absurd (grind (h))
 
 abbrev pub AllNamed : List Row → Type 0
