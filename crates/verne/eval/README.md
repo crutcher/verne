@@ -51,7 +51,7 @@ and what the binding can see (#4037).
   `EvalIr.answered`. [`Foreign.digits`](specs/Foreign.antt) takes the place of the cell's region ([`Regions`](specs/Regions.antt)),
   not the handle, and returns `(i + 1) * 2^32` for places `i` below `2^32 - 1` and zero otherwise. `counted` uses it.
   `default`, `refuse`, `poke`, and `shift` answer 0, which is no address. `move` shifts the digits when the sum is below
-  `LAST_HANDLE`, then falls back to the stock digits. `feed` may supply its own reply, and
+  `LAST_HANDLE`, then falls back to the region's own digits. `feed` may supply its own reply, and
   `ranking` forwards the request. `Foreign.addressed` adds the offset modulo 2^64 and returns an
   `Int` or `UInt`. Casting a number back uses the separate resolve request.
   A [round-trip test](../../../tests/conformance/run/observer_pointer_roundtrip.jl)
