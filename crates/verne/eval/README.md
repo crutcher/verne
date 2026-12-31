@@ -403,6 +403,16 @@ is how lowering's trees make one. The machine makes one from a frame, and the tw
 | `walked-call` | A walk of that one statement goes on with the value, or ends with the throw. |
 | `perform-more` | A call with more fuel gives the same, unless its fuel ended (`runner_more` in `lemmas/Fuel.antt`, for a body's run). |
 
+In code it is `eval_ir::perform_to(pick, at, p, depth, bodies, fuel, obs, env)`: `p` is a process with no event left to tell, the
+binding `obs` is told each event as it happens, and `env` answers what the call asks. Its contract is `perform` under the
+replies given (`Binding.Relayed`). It leaves `p` with no event, so a caller that keeps its events, as lowering's `reval`
+does, gives it a binding that notes what it is told and what the reply was (`binding::Noting`, the spec's `noting`):
+
+| Name | Says |
+|---|---|
+| `performed-noted` (`lemmas/Noted.antt`) | A call performed through a noting binding notes the events that its process holds, and one reply for each. |
+| `performed-runs` (`lemmas/Perform.antt`) | The call from a process with its events set aside, then those put back before the noted ones: `perform` from the process as it was, in any run whose replies begin with those given. |
+
 ## Exported lemmas (`lemmas/Fuel.antt`, #1454)
 
 `Rattle.eval.specs.Lemmas.Fuel` compares `run_from_with` from any statement.
