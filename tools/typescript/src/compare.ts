@@ -95,7 +95,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { dump, readValue, structureAgreeBytes } from "../lib/structure.ts";
+import { dump, floatBits, readValue, structureAgreeBytes } from "../lib/structure.ts";
 import { ROOT } from "../lib/toolkit.ts";
 import { writeOut } from "../lib/output.ts";
 
@@ -334,17 +334,6 @@ export type FloatToken = { start: number; end: number; width: 16 | 32 | 64; valu
  * as a Float64, which is stricter than its own type.
  */
 const FLOAT = /(?<![A-Za-z0-9_.])(?:(\d+\.\d+)(?:([ef])(-?\d+))?|(Inf|NaN)(32|16)?)(?![A-Za-z0-9_]|\.\d)/g;
-
-/** The unsigned bit pattern of `x` rounded to a float of `width` bits (32 or 64). */
-function floatBits(x: number, width: 32 | 64): bigint {
-  const view = new DataView(new ArrayBuffer(8));
-  if (width === 32) {
-    view.setFloat32(0, Math.fround(x));
-    return BigInt(view.getUint32(0));
-  }
-  view.setFloat64(0, x);
-  return view.getBigUint64(0);
-}
 
 export function floatTokens(text: string): FloatToken[] {
   const out: FloatToken[] = [];

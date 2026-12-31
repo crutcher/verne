@@ -1,0 +1,142 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! The passes of ADR 0013's `AnalyzerPhase` and `OptimizerPhase` (#4054, layer 5, #4061): analyses and
+//! rewrites of `xir`'s code, between embedding and an evaluator. The first is `tail_at`, RFC 13's
+//! tail-position analysis, equal to its spec (`specs/Lib.antt`). Its result is a fact
+//! (`XCode.facts.tail_position`), never a statement kind; the analysis manager is layer 6 (#4062).
+
+pub mod calls;
+pub mod defined;
+pub mod effects;
+pub mod manager;
+
+pub use calls::{free_check, free_mark, free_reads};
+pub use defined::defined_slots;
+pub use effects::infer;
+pub use manager::{apply, prepare, require, AnalyzerPhase, OptimizerPhase};
+
+use core::marker::Model;
+use ir::{Operand, Stmt};
+use xir::{XCode, XStmt};
+
+/// A carrier of a call's value (`specs.Carrier`): an SSA value. Not yet a local slot, whose write a frame
+/// too short for it loses (RFC 13's `tail-sim`, #1697).
+#[derive(Clone, Copy, Drop)]
+pub enum Carrier {
+    Ssa(usize),
+}
+
+impl Model for Carrier {
+    ghost Value = { specs.Carrier };
+    ghost Ssa = { specs.c_ssa };
+}
+
+/// Whether two carriers are the same (`specs.same`).
+fn same(a: Carrier, b: Carrier) -> bool
+    ensures { result ≡ specs.same a b }
+{
+    match (a, b) {
+        (Carrier::Ssa(x), Carrier::Ssa(y)) => x == y,
+    }
+}
+
+/// Whether `c` is one of the carriers `v` (`specs.has`).
+fn has(c: Carrier, v: &[Carrier]) -> bool
+    ensures { result ≡ specs.has c v.now }
+{
+    for d in v {
+        if same(c, *d) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether operand `x` reads a carrier of `v` (`specs.holds`).
+fn holds(v: &[Carrier], x: &Operand) -> bool
+    ensures { result ≡ specs.holds v.now x.now }
+{
+    match x {
+        Operand::Ssa(n) => has(Carrier::Ssa(*n), v),
+        _ => false,
+    }
+}
+
+/// The walk from statement `j + 1` (`j` from 0) with carriers `v`, bounded by the body's length
+/// (`specs.tail_walk`): whether it reaches a `return` of a carrier through carrier moves and `goto`s only.
+fn walk(code: &[XStmt], v: Vec<Carrier>, j: usize) -> bool
+    ensures { result ≡ specs.tail_walk (length code.now) code.now v (j + 1) }
+{
+    let mut v = v;
+    let mut j = j;
+    let mut n = code.len();
+    while n > 0 {
+        n -= 1;
+        if j >= code.len() {
+            return false;
+        }
+        match &code[j] {
+            XStmt::Julia(Stmt::Atom(y)) => {
+                if holds(&v, y) {
+                    v.push(Carrier::Ssa(j + 1));
+                    j += 1;
+                } else {
+                    return false;
+                }
+            }
+            XStmt::Julia(Stmt::Goto(l)) => {
+                if *l == 0 {
+                    return false;
+                }
+                j = *l - 1;
+            }
+            XStmt::Julia(Stmt::Ret(y)) => {
+                return holds(&v, y);
+            }
+            _ => {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether statement `p` (from 1) of `x` is a call in tail position (`specs.tail_at`, RFC 13): a call whose
+/// value goes to `%p`, after which the caller only moves that value, through `goto`s, to a
+/// `return` of it. Linear in the body; it annotates and never rewrites.
+pub fn tail_at(x: &XCode, p: usize) -> bool
+    ensures { result ≡ specs.tail_at x.now p }
+{
+    let code: &[XStmt] = &x.code;
+    if p == 0 {
+        return false;
+    }
+    if p > code.len() {
+        return false;
+    }
+    let mut v: Vec<Carrier> = Vec::new();
+    match &code[p - 1] {
+        XStmt::Julia(Stmt::Call(_)) => v.push(Carrier::Ssa(p)),
+        _ => return false,
+    }
+    walk(code, v, p)
+}
+
+/// Every statement of `x` (from 1) that is a call in tail position, in order (`specs.tail_sites`).
+/// Quadratic at worst, linear when no walk is long.
+pub fn tail_sites(x: &XCode) -> Vec<usize>
+    ensures { result ≡ specs.tail_sites x.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    for j in 0..x.code.len() {
+        if tail_at(x, j + 1) {
+            out.push(j + 1);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

@@ -39,6 +39,10 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --seconds 60 --seed 7
 | `--from N` | The first case's number, 0 if it isn't given. `--seed S --from K --cases 1` runs one case again. Leave out `--corpus` then: with kept streams, the case may be made from one of them instead. |
 | `--corpus DIR` | Keeps each target's corpus in `DIR/TARGET/`, which is made if it isn't there. |
 | `--list` | Names the targets, and runs none. |
+| `--replay FILE` | Runs the stream in `FILE` once through one target, reports it, and runs nothing else ([Replaying one stream](#replaying-one-stream)). |
+| `--replay-stream HEX` | The same, for a stream given as its choices in hex, `0x0,0x1f`. |
+| `--prune` | With `--corpus`, prunes each target's corpus, and runs no case ([Pruning a corpus](#pruning-a-corpus)). |
+| `--delete` | With `--prune`, removes the files that don't decode to a case too. |
 
 It reports to standard error. The exit status is 0 if every target held, 1 if one failed, and 2 if the
 command line is wrong, a corpus can't be read or written, or a `find-*` or `new-*` file in it holds no
@@ -71,6 +75,49 @@ what the file holds, so the same stream, or the same stopped case, is kept once.
 
 The last line of a run says how many streams of the corpus it replayed, also when there were none, so
 that a mistyped `DIR` shows.
+
+## Replaying one stream
+
+`--replay FILE` runs one kept stream through its target once, as the corpus replays it, and reports it
+as a find is reported: its choices, the `check_kept_pure` call that keeps it if it fails, and what the
+property says of the case. `--replay-stream HEX` does the same for a stream given on the command line,
+its choices as a stream file's list holds them (`0x0,0x1f`). A case made from a kept stream can't be
+rerun by `--seed` and `--from`; this reruns it, or any stream saved from a run.
+
+```
+bazel-bin/crates/math/nat/fuzz/nat_fuzz --replay corpus/AddsBack/find-3f2a9c01d4e8b765
+bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --replay-stream 0x0,0x1,0x1
+```
+
+- **The target** is the one named, or with none named, the one whose corpus folder holds the file
+  (`DIR/TARGET/…`). Naming two, or giving both kinds of stream, is an error.
+- **The exit status** is the verdict: 0 if the property holds, 1 if it fails, and 2 if the file can't be
+  read or holds no stream. Nothing is saved, and the corpus isn't read.
+- **A stream that isn't exactly a case** is said to be: when the property draws more choices than the
+  stream holds (the rest are 0), fewer, or one above its bound (cut to it). That is what a kept stream
+  does once its generators change.
+
+## Pruning a corpus
+
+`--corpus DIR --prune` replays each target's `find-*` and `new-*` streams, as a run does, and removes the
+`new-*` streams that the others make needless: one is removed if every feature it reaches is reached by
+another stream that stays. The longer streams are looked at first, so of streams that reach the same
+features the shortest stays (and of equal ones, the first by name). A find is never removed as needless:
+only, with `--delete`, when it no longer decodes to a case.
+
+```
+bazel-bin/crates/math/nat/fuzz/nat_fuzz --corpus corpus --prune
+bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --corpus corpus --prune --delete
+```
+
+- **A file that doesn't decode to a case** is reported, and removed only with `--delete`: one that holds
+  no stream, or whose stream isn't exactly a case any more (see `--replay`), as old streams become once
+  their generators change. It counts for no feature.
+- **A stream that fails** is reported and stays; `--replay` shows it.
+- **Deterministic:** the same corpus prunes to the same files. `running`, `stopped-*` and other files aren't
+  touched.
+- **The exit status:** 1 if a stream fails, else 2 if a file that holds no stream is left, the corpus
+  can't be read, or a file can't be removed, else 0.
 
 ## A find
 
@@ -118,10 +165,10 @@ what counts.
 | Module | What it holds |
 |---|---|
 | the crate root | `fuzz_targets!`, a binary's whole `main`. |
-| `options` | The command line: `parse`, `Options`, and `Budget`, whose `is_spent` is proved to be `specs.spent`. |
+| `options` | The command line: `parse`, `Options`, and `Budget`, whose `is_spent` is proved to be `specs.spent`; `read` gives also the `Mode`, to run or to replay one stream from a `Source`. |
 | `mutate` | New streams from kept ones, in one of five ways. |
 | `stream` | The text of a kept stream: `write`, `read` and its file `name`. |
-| `session` | One target's run, with no I/O: `next` gives a case, `run` runs it, and what to do about it comes back as `Effect`s. |
+| `session` | One target's run, with no I/O: `next` gives a case, `run` runs it, and what to do about it comes back as `Effect`s. `replay` is `--replay`'s, one stream and its report, and `prune` is `--prune`'s. |
 | `host` | The I/O: it reads the arguments, the clock and the corpus, and performs the effects. |
 | `memory` | A second host, for tests: a corpus as a list, a clock of a millisecond a case (`run_losing_clock`: one that fails from a given reading on), and all that was said and saved given back, with the exit status. |
 
@@ -144,8 +191,8 @@ what counts.
   performs its effects, and keeps `running` itself ([ADR 0002, case 0004](../../../adr/0002-prove-to-a-proxy-at-the-boundary/0004-fuzz-binary.md)).
 - **Tests:** `crates/rattle/fuzz/tests`, in a package of its own because it uses `expect`: sessions run
   against the host in `memory`, and one test runs the real host on a directory.
-  [`nat_fuzz_tests`](../../math/nat/fuzz/tests) plants a bug in a copy of a law of `Nat`, and follows it
-  through finding, shrinking, saving and replaying.
+  [`nat_fuzz_tests`](../../math/nat/fuzz/tests) keeps a copy of a law of `Nat` with a bug in it, a standing
+  fixture, and follows the bug through finding, shrinking, saving and replaying.
 
 ## Pitfalls
 

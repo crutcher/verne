@@ -9,17 +9,19 @@ from native.Bool use eqb, ltb, leb
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
+use Rattle.ast.specs as ast
+from Rattle.syntax.types use tree-Node as Node, Generator
 from Rattle.ast.specs use Expr, Lit, spine, apply
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
-from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
-from Rattle.syntax.types use Comparison, Macrocall, StringLit
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Toplevel, Call, Tuple, Parameters, Curly, Splat, Ref
+from Rattle.syntax.types use Comparison, Macrocall, StringLit, Comprehension, TypedComprehension
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use Dollar, KwIf, BarBar
+from Rattle.lexer.types use Dollar, KwIf, BarBar, AmpAmp, Colon, KwAs, KwImport, KwUsing
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
 from Rattle.lexer.types use KwReturn, KwBreak, KwContinue, KwTry, KwCatch, KwFinally
 from Rattle.syntax.specs.Classes use same_head
@@ -28,6 +30,7 @@ from Rattle.ir.specs use Foreign
 from RattleGenerated.Prelude use min
 use Rattle.eval.specs.Ops as eops
 use Rattle.eval.specs.Eval as ev
+from Rattle.eval.specs.BaseNames use is_base_export, is_base_public, is_core_export
 from Rattle.base.specs use ok, thrown, Value, function
 from Rattle.ir.specs use Module, base as m_base
 
@@ -37,7 +40,7 @@ pub data Kind : Type 0 where
   neutral : Kind
 
 -- A node of a computed signature type (#764, #1925, #2088), in the order 1.14 evaluates them, each
--- pushing one value: a global of Main, read (`tn_name`); a literal, `NTuple{2, Int}`'s `2` (`tn_lit`); a
+-- pushing one value: a name in the defining scope (`tn_name`); a literal, `NTuple{2, Int}`'s `2` (`tn_lit`); a
 -- quoted symbol, `Val{:a}`'s (`tn_sym`); `Core.apply_type` of the last `k + 1` values, a curly's head's and
 -- its `k` parameters' (`tn_apply k`, a curly's close); a call of the last `k + 1`, the callee's and its `k`
 -- arguments' (`tn_call k`, `typeof(g)`). A curly's anonymous bound, `Vector{<:Real}`, is three nodes: its
@@ -47,8 +50,12 @@ pub data Kind : Type 0 where
 -- (`tn_unionall`).
 pub data TNode : Type 0 where
   tn_name : List ℕ → TNode
+  -- A local read in the defining frame, after scope resolution (#3351).
+  tn_slot : ℕ → TNode
   tn_lit : Lit → TNode
   tn_sym : List ℕ → TNode
+  -- A binding of Base inserted by lowering, such as getproperty.
+  tn_top : List ℕ → TNode
   tn_apply : ℕ → TNode
   tn_call : ℕ → TNode
   tn_tvar : List ℕ → Bool → TNode
@@ -66,7 +73,8 @@ pub data PType : Type 0 where
   -- The last parameter takes the rest of a call's arguments (#739): `ys...`, of type `Vararg{Any}`, and
   -- `ys::T...` with `T` a name or computed type, `Vararg{T}`.
   tva_any : PType
-  tva : List TNode → PType
+  -- True only for an explicit Vararg{T}. The spelling T... needs no binding of Vararg.
+  tva : Bool → List TNode → PType
   -- A type only Core's path names, `x::Core.Builtin` (#1650): Core's global, not Main's.
   tcore : List ℕ → PType
   -- The type of Base's function `f`, `typeof(Base.f)` (#2064): the callee's type in a method whose signature
@@ -161,7 +169,7 @@ pub data Core : Type 0 where
   -- `struct t <: s … end` (#740): where it starts (its first byte, its constructor's site), the type's
   -- name, its supertype's (none: `Any`), whether it is mutable, its fields' names and types (none:
   -- `Any`), and whether it has the default constructors (none when its body defines a constructor, #1700).
-  struct_decl : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → Core
+  struct_decl : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → ℕ → Core
   -- `const x = v` (#1867): `x` declared constant to the value an enclosing `ssa_let` binds to `const_ssa`.
   const_decl : List ℕ → Core
   -- `x::T` declared (#2351, #2080): the name and its type's expression, unevaluated (a global's is evaluated
@@ -183,13 +191,19 @@ pub data Core : Type 0 where
   -- `Core.@latestworld` (#2877): the frame moves to the newest world, as 1.14's `latestworld` statement
   -- does; only the top level allows it (`sc.top_only`), and its value is `nothing`.
   latest : Core
-  -- `break name` or `continue name` (`true`), with a name other than `_` (#962): no `@label` can enclose one
-  -- before macros (M12), so it is 1.14's syntax error (`sc.bad_label`), by whether a loop encloses it.
+  -- A named jump outside a labelled block (#962). A labelled block stays unopened (#3068),
+  -- so only an unmatched jump reaches the syntax check (`sc.bad_label`).
   label_jump : Bool → List ℕ → Core
+  -- An unnamed jump (true for an explicit underscore), or a loop with a jump in its header.
+  jump : Head → Bool → Core
+  header_jump : Bool → Core → Core → Core
+  label_body : Bool → Core → Core
   -- A syntax error JuliaLowering's desugaring finds, by its code (#2044, `sc.syntax_code`): a named tuple's
   -- repeated field name (0), invalid element (1) or invalid field name (2). A node of its own, as `ffi_err`,
   -- so the statement's errors come in Julia's order.
   syntax_err : ℕ → Core
+  -- Expansion stopped here. Scope checking must leave the arguments alone (#3068).
+  unexpanded : Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -205,6 +219,8 @@ csize (path_ref m s d) = csize s + csize d + 1
 csize (where_m x v b) = csize v + csize b + 1
 csize (loop_for l it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
+csize (header_jump w a b) = csize a + csize b + 1
+csize (label_body is_named b) = csize b + 1
 csize (destructure p sp v) = csize p + csize v + 1
 csize (method f at ps b) = csize ps + csize b + 1
 csize (lambda self at ps b) = csize ps + csize b + 1
@@ -221,11 +237,12 @@ op_of t = take (length t - 1) t
 
 -- `l op v`, the call an update `l op= v` makes (`op` is `t` without its `=`). For `^=` by a negative literal
 -- (`x ^= -1`), Julia's `Base.literal_pow(^, l, Val(v))` (#940): `Core.literal_pow` of `^` as the scope has it.
+-- A dotted update also needs broadcasting, even though it has no call head (#2706).
 -- Opaque to tactics, so that `named_of`'s branches meet it whole, as `op_call`'s `ensures` gives it.
 unfoldable pub op_call : List ℕ → Core → Expr → Core → Core
-op_call t l r dr = cond (same t (bytes "^=") && negative r)
+op_call t l r dr = cond (ev.broadcast_name (op_of t)) bad (cond (same t (bytes "^=") && negative r)
   (capply (head Call) (core_ref (bytes "literal_pow") ∷ ref (op_of t) ∷ l ∷ dr ∷ []))
-  (capply (head Call) (ref (op_of t) ∷ l ∷ dr ∷ []))
+  (capply (head Call) (ref (op_of t) ∷ l ∷ dr ∷ [])))
 
 -- `for`'s variable, from its spec `x = xs`.
 abbrev pub spec_var : Expr → List ℕ
@@ -247,9 +264,19 @@ abbrev pub is_sym : Expr → Bool
 is_sym (e_sym t _) = true
 is_sym other = false
 
+-- Whether a name is only underscores (rc1's `is_writeonly_est_name`, without its `UNUSED`): a placeholder
+-- (#1055, below), which no program may read (#2266).
+abbrev pub all_under : List ℕ → Bool
+all_under [] = true
+all_under (c ∷ cs) = eqb c 95 && all_under cs
+
+abbrev pub placeholder : List ℕ → Bool
+placeholder [] = false
+placeholder (c ∷ cs) = eqb c 95 && all_under cs
+
 -- A declaration's maker: `global`'s or `local`'s.
 abbrev pub mk : Bool → List ℕ → Core
-mk g x = cond g (decl_global x) (decl_local x)
+mk g x = cond (placeholder x) (lit l_nothing) (cond g (decl_global x) (decl_local x))
 
 abbrev pub is_block : Expr → Bool
 is_block (e_head h _) = same_head h Block
@@ -296,7 +323,7 @@ typed_var other = []
 
 -- `x::T = w` (#2351, #2080): `x` declared of type `T`, then assigned `w`.
 abbrev pub typed_assign : (Expr → Core) → Span → Expr → Core → Core
-typed_assign d sp (e_app (e_app (e_head c csp) (e_sym x _)) t) w = seq (typed_decl x (d t)) (assign x sp w)
+typed_assign d sp (e_app (e_app (e_head c csp) (e_sym x _)) t) w = cond (placeholder x) w (seq (typed_decl x (d t)) (assign x sp w))
 typed_assign d sp other w = bad
 
 -- One declaration of `local` or `global` (`g`, made by `mk g`): a name, or a name and its value; either
@@ -305,8 +332,9 @@ typed_assign d sp other w = bad
 -- then typed.
 abbrev pub decl1 : (Expr → Core) → Bool → Expr → Core
 decl1 d g (e_sym x _) = mk g x
-decl1 d g (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk g x) (assign x sp (d v)))
-  (cond (same_head h (HeadToken ColonColon)) (cond g (seq (typed_decl x (d v)) (mk g x)) (seq (mk g x) (typed_decl x (d v)))) bad)
+decl1 d g (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (cond (placeholder x) (d v) (seq (mk g x) (assign x sp (d v))))
+  (cond (same_head h (HeadToken ColonColon)) (cond (placeholder x) (lit l_nothing)
+    (cond g (seq (typed_decl x (d v)) (mk g x)) (seq (mk g x) (typed_decl x (d v))))) bad)
 decl1 d g (e_app (e_app (e_named t sp) (e_sym x _)) v) =
   seq (mk g x) (assign x sp (op_call t (ref x) v (d v)))
 decl1 d g (e_app (e_app (e_head h sp) l) v) =
@@ -361,7 +389,7 @@ spec_span other = record { start = 0; stop = 0 }
 -- names, each its own local, destructuring it.
 abbrev pub takes_of : (Expr → Core) → Expr → Core → Core
 takes_of d sp rest = cond (spec_outer sp) (seq (next_outer (spec_var sp)) rest) (elim (spec_pat d sp) [
-  | some p ↦ seq (decl_all decl_local (pnames p)) (seq (destructure p (spec_span sp) the_elem) rest)
+  | some p ↦ seq (decl_all (mk false) (pnames p)) (seq (destructure p (spec_span sp) the_elem) rest)
   | none ↦ takes (spec_var sp) rest
 ])
 
@@ -369,16 +397,6 @@ takes_of d sp rest = cond (spec_outer sp) (seq (next_outer (spec_var sp)) rest) 
 -- `outer`.
 abbrev pub spec_names : (Expr → Core) → Expr → List (List ℕ)
 spec_names d sp = cond (spec_outer sp) [] (elim (spec_pat d sp) [ | some p ↦ pnames p | none ↦ spec_var sp ∷ [] ])
-
--- Whether a name is only underscores (rc1's `is_writeonly_est_name`, without its `UNUSED`): a placeholder
--- (#1055, below), which no program may read (#2266).
-abbrev pub all_under : List ℕ → Bool
-all_under [] = true
-all_under (c ∷ cs) = eqb c 95 && all_under cs
-
-abbrev pub placeholder : List ℕ → Bool
-placeholder [] = false
-placeholder (c ∷ cs) = eqb c 95 && all_under cs
 
 -- Each outer variable copied around `inner`; a placeholder isn't, as no program reads one (#2266).
 abbrev pub copies : List (List ℕ) → Core → Core
@@ -399,10 +417,9 @@ generic d h args = capply (head h) (map d args)
 --
 -- Julia 1.14's labelled jumps: `break _ v` leaves the innermost loop with the value `v`, and `break _`
 -- and `continue _` are its plain jumps; these desugar to a `break` with its value or a plain jump. A
--- named label (`break name`, `continue name`) has no `@label` to enclose it before macros, so it is
--- 1.14's syntax error (`label_jump`). And a jump in a `while`'s condition or a `for`'s iterator belongs to
--- that loop in Julia (its `loop-exit`, the enclosing loop's `loop-cont`), where both evaluators give it
--- the enclosing loop; until they model it (#962), such a loop is refused here (`bad`).
+-- named label (`break name`, `continue name`) outside an unopened `@label` block is
+-- 1.14’s syntax error (`label_jump`). Keep a loop with a jump in its header long enough to check
+-- syntax (#1057). Neither evaluator yet implements the header’s jump targets (#962).
 
 -- Whether a head is `break`'s or `continue`'s.
 abbrev pub jump_head : Head → Bool
@@ -415,7 +432,7 @@ has_jump (e_head h sp) = jump_head h
 has_jump other = false
 
 abbrev pub while_of : (Expr → Core) → List Expr → Core
-while_of d (c ∷ body ∷ []) = cond (has_jump c) bad (capply (head (HeadToken KwWhile)) (d c ∷ scope neutral (d body) ∷ []))
+while_of d (c ∷ body ∷ []) = cond (has_jump c) (header_jump true (d c) (d body)) (capply (head (HeadToken KwWhile)) (d c ∷ scope neutral (d body) ∷ []))
 while_of d args = bad
 
 -- ---- `try` (#2091), as JuliaLowering's `expand_try` (`desugaring.jl:2222`)
@@ -469,7 +486,7 @@ try_of d (b ∷ v ∷ c ∷ rest) = try_tail d b v c rest
 try_of d other = bad
 
 abbrev pub for_of : (Expr → Core) → List Expr → Core
-for_of d (sps ∷ body ∷ []) = cond (has_jump sps) bad (fors d false (parts sps) [] (d body))
+for_of d (sps ∷ body ∷ []) = cond (has_jump sps) (header_jump false (d sps) (d body)) (fors d false (parts sps) [] (d body))
 for_of d args = bad
 
 -- Whether a node has arguments.
@@ -485,8 +502,8 @@ label_of other = none
 -- What follows a jump's `_`: nothing, the innermost loop's plain jump; for `break`, a value, which the
 -- loop leaves with (`break _ v`). Anything else (which 1.14's parser rejects) is refused.
 abbrev pub jump_rest : (Expr → Core) → Head → List Expr → Core
-jump_rest d h [] = generic d h []
-jump_rest d h (v ∷ []) = cond (same_head h (HeadToken KwBreak)) (generic d h (v ∷ [])) bad
+jump_rest d h [] = jump h true
+jump_rest d h (v ∷ []) = cond (same_head h (HeadToken KwBreak)) (app (jump h true) (d v)) bad
 jump_rest d h other = bad
 
 -- A jump whose label isn't a name (`label_of` is `none`): `_` and what follows it (`jump_rest`); any
@@ -502,7 +519,7 @@ jump_of d h args = elim (label_of args) [ | some x ↦ label_jump (same_head h (
 -- Any other head over its arguments (`generic`); a jump with a label or a value, `jump_of`. (The head is
 -- tested first, so that for any other head this is `generic` whatever the arguments.)
 abbrev pub other_of : (Expr → Core) → Head → List Expr → Core
-other_of d h args = cond (jump_head h && has_args args) (jump_of d h args) (generic d h args)
+other_of d h args = cond (jump_head h) (cond (has_args args) (jump_of d h args) (jump h false)) (generic d h args)
 
 abbrev pub let_of : (Expr → Core) → List Expr → Core
 let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
@@ -634,7 +651,7 @@ vararg_elem other = none
 
 -- A named or unnamed parameter's type: `Vararg{T}` (`vararg_elem`), or `ptype_of`'s.
 abbrev pub vtype_of : Expr → Option PType
-vtype_of t = elim (vararg_elem t) [ | some u ↦ some (tva (tn_name u ∷ [])) | none ↦ ptype_of t ]
+vtype_of t = elim (vararg_elem t) [ | some u ↦ some (tva true (tn_name u ∷ [])) | none ↦ ptype_of t ]
 
 -- A macro's name: `@m`, `Base.@m`, or Base's `@m` as `in_base` resolves it, a `GlobalRef` (#2077, #2449;
 -- the annotation macros are read below, with docstrings).
@@ -663,15 +680,15 @@ abbrev pub unspec : Expr → Expr
 unspec (e_app (e_app (e_head h sp) m) a) = cond (same_head h Macrocall && specialize_macro m) (as_kw a) (e_app (e_app (e_head h sp) m) a)
 unspec other = other
 
--- An unnamed parameter's name (#2078), `::T` and `::T...`: one no program can write (Julia's slot has no
--- name), made of where the `::` starts, so that each is a local of its own.
+-- The first byte tags a generated parameter (#3357). No UTF-8 identifier, even a quoted
+-- one, contains 255. The position distinguishes two unnamed parameters in one signature.
 abbrev pub unused_name : Span → List ℕ
-unused_name sp = bytes "#unused#" ++ decimal (Span.start sp)
+unused_name sp = 255 ∷ (bytes "#unused#" ++ decimal (Span.start sp))
 
 -- A destructured parameter's name (#2079), `(a, b)`'s: one no program can write (Julia's slot has no name),
 -- made of where its tuple starts, as an unnamed parameter's is.
 abbrev pub destruct_name : Span → List ℕ
-destruct_name sp = bytes "#destruct#" ++ decimal (Span.start sp)
+destruct_name sp = 255 ∷ (bytes "#destruct#" ++ decimal (Span.start sp))
 
 -- Where a tuple starts, `(a, b)`'s (#2079); none for anything else.
 abbrev pub tuple_at : Expr → Option Span
@@ -699,8 +716,8 @@ param_typed sp other = bad
 abbrev pub splat_type : List ℕ → Expr → Core
 splat_type x t = elim (ptype_of t) [
   | some p ↦ elim p [
-    | tname n ↦ param x (some (tva (tn_name n ∷ [])))
-    | tcurly ns ↦ param x (some (tva ns))
+    | tname n ↦ param x (some (tva false (tn_name n ∷ [])))
+    | tcurly ns ↦ param x (some (tva false ns))
     | other ↦ bad ]
   | none ↦ bad ]
 
@@ -913,7 +930,7 @@ kwd_sig f ks req opt = capply (head Tuple)
 -- Whether a parameter's type is a vararg's: it takes the rest of a call's arguments, `xs...`.
 abbrev pub va_type : Option PType → Bool
 va_type (some tva_any) = true
-va_type (some (tva t)) = true
+va_type (some (tva explicit t)) = true
 va_type other = false
 
 -- The body method `m` called with a last argument `x` splatted, after the arguments `t` holds as a tuple:
@@ -1267,40 +1284,26 @@ def_call d at sig body = let (h, args) = spine sig in def_shape d at h args body
 
 -- ---- Declared return types (#2085)
 
+-- The name a method's declared return type is bound to, which no program can write. Lowering a `return` reads
+-- it (`lw.ret_out`).
+abbrev pub ret_ssa : List ℕ
+ret_ssa = bytes "#rt"
+
 -- A value converted to the declared return type, bound to `#rt`, and asserted to be one:
--- `Core.typeassert(Base.convert(T, v), T)`, as JuliaLowering's `emit_return` converts. (Its `isa` test
+-- `Core.typeassert(Base.convert(T, v), T)`, as JuliaLowering's `_actually_return` converts. (Its `isa` test
 -- first only skips a `convert` that would give the value back; typed locals convert the same way, #2080.)
 abbrev pub rt_conv : Core → Core
 rt_conv v = ssa_let (bytes "#rv") v
   (capply (head Call) (core_ref (bytes "typeassert")
-    ∷ capply (head Call) (top_ref (bytes "convert") ∷ ssa_ref (bytes "#rt") ∷ ssa_ref (bytes "#rv") ∷ [])
-    ∷ ssa_ref (bytes "#rt") ∷ []))
-
--- Whether a tree is the `return` head.
-abbrev pub is_return : Core → Bool
-is_return (head h) = same_head h (HeadToken KwReturn)
-is_return other = false
-
--- A body's `return`s, each value converted (`rt_conv`); a bare `return` converts `nothing`. A function
--- defined inside the body (a method or a lambda) keeps its own `return`s.
-abbrev pub rt_returns : Core → Core
-rt_returns (head h) = cond (same_head h (HeadToken KwReturn)) (app (head h) (rt_conv (lit l_nothing))) (head h)
-rt_returns (app f a) = cond (is_return f) (app f (rt_conv (rt_returns a))) (app (rt_returns f) (rt_returns a))
-rt_returns (assign x sp v) = assign x sp (rt_returns v)
-rt_returns (typed_decl x t) = typed_decl x (rt_returns t)
-rt_returns (scope k b) = scope k (rt_returns b)
-rt_returns (let_in k x v b) = let_in k x (rt_returns v) (rt_returns b)
-rt_returns (ssa_let x v b) = ssa_let x (rt_returns v) (rt_returns b)
-rt_returns (loop_for l it b) = loop_for l (rt_returns it) (rt_returns b)
-rt_returns (seq a b) = seq (rt_returns a) (rt_returns b)
-rt_returns (destructure p sp v) = destructure p sp (rt_returns v)
-rt_returns other = other
+    ∷ capply (head Call) (top_ref (bytes "convert") ∷ ssa_ref ret_ssa ∷ ssa_ref (bytes "#rv") ∷ [])
+    ∷ ssa_ref ret_ssa ∷ []))
 
 -- A method's body under its declared return type `t`: `t` evaluated once, first, and bound to `#rt` (as
 -- JuliaLowering's `ret_type` is, in the body, where the parameters and static parameters are seen); then
--- each `return`'s value and the body's own value converted to it.
+-- the body's own value converted to it. A `return` stays as written: its value is converted where it leaves
+-- the method, after the `try` blocks around it, which only lowering knows (`lw.ret_out`).
 abbrev pub rt_body : Core → Core → Core
-rt_body t body = ssa_let (bytes "#rt") t (rt_conv (rt_returns body))
+rt_body t body = ssa_let ret_ssa t (rt_conv body)
 
 -- Whether a signature declares a return type: `f(x)::T`, `::` over a call. (Julia refuses one on an
 -- anonymous function, `function (x)::T`, "expected `call` expression": that stays unsupported.)
@@ -1344,8 +1347,12 @@ tv_shape d (e_head h _) (e_sym t _ ∷ u ∷ []) = tv_pair d h t u
 tv_shape d (e_head h _) (l ∷ e_sym o _ ∷ e_sym t _ ∷ e_sym o2 _ ∷ u ∷ []) = cond (same_head h Comparison) (tv_chain d o o2 t l u) none
 tv_shape d other args = none
 
+abbrev pub bound_head : Expr → Expr
+bound_head (e_global m t sp) = cond (same m (bytes "Core") && same t (bytes "#comparison")) (e_head Comparison sp) (e_global m t sp)
+bound_head other = other
+
 abbrev pub tv_of : (Expr → Core) → Expr → Option (List ℕ × List Core)
-tv_of d e = let (h, args) = spine e in tv_shape d h args
+tv_of d e = let (h, args) = spine e in tv_shape d (bound_head h) args
 
 -- A `where`'s bounds, each by `tv_of`, after `acc`: ast splices braces, so `A where {T, S<:T}` is
 -- `(where A T (<: S T))` and `A where {}` is `(where A)` (#296 layer 4).
@@ -1465,7 +1472,7 @@ has_def (method f at ps b) = true
 has_def (lambda self at ps b) = true
 has_def (fn_decl f) = true
 has_def (type_decl t s) = true
-has_def (struct_decl at t s m ns ts dc) = true
+has_def (struct_decl at t s m ns ts dc _) = true
 has_def (app f a) = has_def f || has_def a
 has_def (assign x sp v) = has_def v
 has_def (typed_decl x t) = has_def t
@@ -1488,12 +1495,6 @@ function_of d at args = bad
 abbrev pub is_getter : Core → Bool
 is_getter (app (app (head h) a) (quoted x)) = same_head h (HeadToken Dot)
 is_getter other = false
-
--- `a.x = v`: the `.` node's parts and `v`, one `.` node over three, which lowering makes
--- `Base.setproperty!(a, :x, v)` with `v`'s value (#740, #826).
-abbrev pub setter : Core → Core → Core
-setter (app (app (head h) a) (quoted x)) v = capply (head h) (a ∷ quoted x ∷ v ∷ [])
-setter other v = bad
 
 -- ---- Keyword names (#397)
 
@@ -1643,6 +1644,43 @@ struct_body t other items = none
 abbrev pub struct_fields : List ℕ → Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
 struct_fields t body = let (h, items) = spine body in struct_body t h items
 
+abbrev pub init_head : Head → Expr → Bool
+init_head h (e_head g _) = same_head g h
+init_head h other = false
+
+abbrev pub unqualified_new : Expr → Bool
+unqualified_new (e_sym x _) = same x (bytes "new")
+unqualified_new other = false
+
+-- The callee is an unqualified `new` or `new{…}`. Its type arguments do not initialize fields.
+abbrev pub init_new_callee : Expr → Bool
+init_new_callee (e_app f x) = cond (ast.is_app f) (init_new_callee f) (init_head Curly f && unqualified_new x)
+init_new_callee e = unqualified_new e
+
+-- A splat must supply all fields. Otherwise the call contributes its argument count.
+abbrev pub initialized_arg : ℕ → ℕ → Expr → ℕ
+initialized_arg k n e = cond (doc_root Splat e) k (cond (leb k n) n (n + 1))
+
+-- Reduce the minimum `low` with the calls in an expression. An application contributes one
+-- argument to its callee's spine. Each argument starts a separate spine. Julia 1.14.0-rc2
+-- also visits applications inside quotes.
+abbrev pub initialized_in : ℕ → ℕ → ℕ → Expr → ℕ
+initialized_in k low count (e_app f a) = cond (init_head Call f && init_new_callee a) (min low count)
+  (initialized_in k (initialized_in k low (initialized_arg k count a) f) 0 a)
+initialized_in k low count other = low
+
+abbrev pub initialized_pending : ℕ → ℕ → List (Expr × ℕ) → ℕ
+initialized_pending k low [] = low
+initialized_pending k low ((e, count) ∷ es) = initialized_pending k (initialized_in k low count e) es
+
+abbrev pub initialized_size : List (Expr × ℕ) → ℕ
+initialized_size [] = 0
+initialized_size ((e, _) ∷ es) = ast.size e + initialized_size es
+
+abbrev pub min_initialized : ℕ → List Expr → ℕ
+min_initialized k [] = k
+min_initialized k (c ∷ cs) = min_initialized (initialized_in k k 0 c) cs
+
 -- `new`'s callee in a constructor of a struct of `k` fields: `Core.#new`, given `k` and `#ctor-self#`
 -- first (`Lower.antt`'s `new_node` checks the count).
 abbrev pub new_head : ℕ → Core
@@ -1731,9 +1769,9 @@ struct_sig d e = elim (type_sig e) [
 -- constructors in its body isn't supported yet (#1704).
 abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option PType × List (List ℕ × List Core)) → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
 struct_parts d at m (some p) (some f) = cond (has_dup f.0) bad (elim f.2 [
-    | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true)
+    | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true (length f.0))
     | c ∷ cs ↦ elim p.2 [
-        | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
+        | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false (min_initialized (length f.0) (c ∷ cs))) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
         | x ∷ xs ↦ bad ]
   ])
 struct_parts d at m p f = bad
@@ -2462,16 +2500,22 @@ call_entry d x = cond (eqb (nt_kind true x) 0) (capply kw (quoted (nt_name x) �
 abbrev pub call_arg : (Expr → Core) → Expr → Core
 call_arg d x = cond (doc_root Parameters x) (capply (head Parameters) (map (call_entry d) (spine x).1)) (d x)
 
+-- The AST spells a broadcast operator call as an ordinary call of a dotted name.
+-- JuliaLowering turns it back into a dotcall before looking up any names (#2706).
+abbrev pub broadcast_callee : Expr → Bool
+broadcast_callee (e_sym n _) = ev.broadcast_name n
+broadcast_callee _ = false
+
 -- A call (#1659): a callee that `stands_as_callee`, its spine as it is; any other (`(x -> x)(1)`,
 -- `k(1)(5)`, `pair[2](1)`) evaluated first and bound to `callee_name`, which the call reads, as
 -- JuliaLowering calls the statement's value (`%3 = (%2)(1)`, `(%3)(5)`).
 abbrev pub call_of : (Expr → Core) → Head → List Expr → Core
 call_of d h [] = head h
-call_of d h (g ∷ rest) = cond (named_form (bytes "ccall") g) (ccall_of d rest)
+call_of d h (g ∷ rest) = cond (broadcast_callee g) bad (cond (named_form (bytes "ccall") g) (ccall_of d rest)
   (cond (named_form (bytes "cglobal") g) (cglobal_of d rest)
   (cond (any_splat rest) (splat_call d h (d g) rest)
   (cond (stands_as_callee (d g)) (capply (app (head h) (standing_callee (d g))) (map (call_arg d) rest))
-    (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map (call_arg d) rest))))))
+    (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map (call_arg d) rest)))))))
 
 -- `a.x`, a name after a dot, which ast quotes (#740, #296 layer 6): `getproperty(a, :x)`, as Julia
 -- lowers it; an intrinsic's path, its name (`dot_name`, #1595). Any other dot isn't supported.
@@ -2753,11 +2797,286 @@ doc_of d [] x = cond (doc_only x) (lit l_nothing) (d x)
 doc_of d (p ∷ ps) x = cond (doc_module x) bad (cond (doc_only x) (doc_seq (p ∷ ps) (lit l_nothing))
   (ssa_let doc_ssa (d x) (doc_seq (p ∷ ps) (ssa_ref doc_ssa))))
 
+-- Only a binding visible at the call site can survive until execution. Keep an
+-- opaque head (bad) with its arguments, so validation still visits nested calls.
+abbrev pub known_macro : Expr → List ℕ → Bool
+known_macro (e_sym s sp) t = is_base_export t
+known_macro other t = is_base_export t || is_base_public t
+  || same t (bytes "@as_foreground_task") || same t (bytes "@_lock_ios") || same t (bytes "@handle_as")
+
+-- Whether an expression is the head `h` itself.
+abbrev pub head_is : Head → Expr → Bool
+head_is h (e_head g sp) = same_head g h
+head_is h other = false
+
+abbrev pub qualified : Expr → List ℕ → List ℕ → Bool
+qualified (e_app (e_app (e_head h _) (e_sym m _)) (e_quoted (e_sym x _))) owner name =
+  same_head h (HeadToken Dot) && same m owner && same x name
+qualified other owner name = false
+
+-- A decimal integer literal of at most 18 digits: an `Int` whatever its value.
+abbrev pub small_int : Expr → Bool
+small_int (e_lit (l_int s v) sp) = eqb (IntLiteral.base v) 10 && leb (IntLiteral.digits v) 18
+small_int other = false
+
+-- @static evaluates the condition now. Recognise boolean combinations
+-- of operating system tests and comparisons of platform constants.
+abbrev pub platform_eq : Expr → Expr → Expr → Bool
+platform_eq (e_app (e_head h _) (e_sym t _)) x y = same_head h Call && (same t (bytes "===") || same t (bytes "=="))
+  && ((qualified x (bytes "Sys") (bytes "WORD_SIZE") && small_int y)
+    || ((qualified x (bytes "Sys") (bytes "ARCH") || qualified x (bytes "Sys") (bytes "KERNEL")) && is_qsym y))
+platform_eq other x y = false
+
+abbrev pub platform_atom : Expr → Bool
+platform_atom (e_app (e_head h _) (e_app (e_app (e_head g _) (e_sym m _)) (e_quoted (e_sym x _)))) =
+  same_head h Call && same_head g (HeadToken Dot) && same m (bytes "Sys")
+  && (same x (bytes "iswindows") || same x (bytes "isunix") || same x (bytes "islinux") || same x (bytes "isapple")
+      || same x (bytes "isfreebsd"))
+platform_atom (e_app (e_app (e_head h _) (e_sym t _)) x) = same_head h Macrocall && same t (bytes "@isdefined") && is_sym x
+platform_atom (e_lit (lit_bool b) _) = true
+platform_atom other = false
+
+abbrev pub negation : Expr → Expr → Bool
+negation (e_head h _) (e_sym t _) = same_head h Call && same t (bytes "!")
+negation f x = false
+
+abbrev pub platform_test : Expr → Bool
+platform_test (e_app (e_app f x) y) =
+  cond (head_is (HeadToken AmpAmp) f || head_is (HeadToken BarBar) f) (platform_test x && platform_test y)
+  (cond (negation f x) (platform_test y)
+    (platform_eq f x y || platform_atom (e_app (e_app f x) y)))
+platform_test other = platform_atom other
+
+abbrev pub static_test : Expr → Bool
+static_test (e_app (e_app (e_app (e_head h _) c) a) b) = same_head h (HeadToken KwIf) && platform_test c
+static_test (e_app (e_app (e_head h _) c) a) =
+  (same_head h (HeadToken KwIf) || same_head h (HeadToken AmpAmp) || same_head h (HeadToken BarBar)) && platform_test c
+static_test other = false
+
+
+abbrev pub preserve_args : List Expr → Bool
+preserve_args [] = false
+preserve_args (x ∷ []) = true
+preserve_args (x ∷ y ∷ rest) = is_sym x && preserve_args (y ∷ rest)
+
+-- A positive grammar for a fraction of PCRE. Ordinary atoms, anchors,
+-- escaped characters, alternation, repetition, groups and character classes.
+-- Reject other syntax, including extended mode, rather than ignore it.
+abbrev pub regex_flags : List ℕ → Bool
+regex_flags [] = true
+regex_flags (b ∷ bs) = (eqb b 97 || eqb b 105 || eqb b 109 || eqb b 115) && regex_flags bs
+
+abbrev pub escape : ℕ → Bool
+escape b = (ltb b 48 || (ltb 57 b && ltb b 65) || (ltb 90 b && ltb b 97) || (ltb 122 b && ltb b 128))
+  || eqb b 100 || eqb b 68 || eqb b 115 || eqb b 83 || eqb b 119 || eqb b 87
+  || eqb b 110 || eqb b 114 || eqb b 116 || eqb b 101 || eqb b 48
+
+-- Short counts on single atoms. Stop at two digits. For an interval,
+-- compare the first digits before consuming a possible second digit.
+abbrev pub regex_count : ℕ → ℕ → ℕ → ℕ
+regex_count k prev b =
+  let digit = leb 48 b && leb b 57 in
+  cond (eqb k 13) (cond digit 14 255)
+  (cond (eqb k 14) (cond digit 15 (cond (eqb b 44) 16 (cond (eqb b 125) 2 255)))
+  (cond (eqb k 15) (cond (eqb b 125) 2 255)
+  (cond (eqb k 16) (cond digit (cond (leb prev b) 17 18) (cond (eqb b 125) 2 255))
+    (cond (digit && ltb 48 prev) 15 (cond (eqb b 125 && eqb k 17) 2 255)))))
+
+-- 0, 1, 2 are before an atom, after an atom and after a quantifier.
+-- 3, 4 open a group. 5..8 and 12 scan a class, retaining the start
+-- byte for a range. 9 introduces an escape, 10 and 11 quote, 255 fails.
+abbrev pub regex_step : ℕ → ℕ → ℕ → ℕ
+regex_step k prev b =
+  let hex = (leb 48 b && leb b 57) || (leb 65 b && leb b 70) || (leb 97 b && leb b 102) in
+  cond (leb 13 k && leb k 18) (regex_count k prev b)
+  (cond (eqb k 19 || eqb k 20) (cond hex (cond (eqb k 19) 20 1) 255)
+  (cond (eqb k 4) (cond (eqb b 58) 0 255)
+  (cond (eqb k 8) (cond (escape b) 12 255)
+  (cond (eqb k 9) (cond (eqb b 81) 10 (cond (eqb b 120) 19 (cond (escape b) 1 255)))
+  (cond (eqb k 10) (cond (eqb b 92) 11 10)
+  (cond (eqb k 11) (cond (eqb b 69) 0 (cond (eqb b 92) 11 10))
+  (cond (leb 32 k) (cond (eqb b 93) 1 (cond (leb k b && ltb b 127 && not (eqb b 92) && not (eqb b 91)) 12 255))
+  (cond (leb 5 k)
+    (cond (eqb b 93) (cond (eqb k 7 || eqb k 12) 1 255)
+    (cond (eqb k 5 && eqb b 94) 6
+    (cond (eqb b 92) 8
+    (cond (ltb b 32 || leb 127 b || eqb b 91) 255
+    (cond (eqb b 45) (cond (eqb k 7) prev (cond (eqb k 12) 255 7)) 7)))))
+  (cond (eqb k 3 && eqb b 63) 4
+  (cond (eqb k 2 && (eqb b 63 || eqb b 43)) 0
+  (cond (eqb b 42 || eqb b 43 || eqb b 63) (cond (eqb k 1) 2 255)
+  (cond (eqb b 123) (cond (eqb k 1 && not (eqb prev 41)) 13 255)
+  (cond (eqb b 40) 3
+  (cond (eqb b 91) 5
+  (cond (eqb b 92) 9
+  (cond (eqb b 94 || eqb b 36 || eqb b 124) 0 1))))))))))))))))
+
+abbrev pub regex_text : ℕ → ℕ → ℕ → List ℕ → Bool
+regex_text k prev depth [] = eqb depth 0 && (ltb k 3 || eqb k 10 || eqb k 11)
+regex_text k prev depth (b ∷ bs) =
+  let next = regex_step k prev b in
+  not (eqb next 255) && cond (eqb next 3)
+    (ltb depth 100 && regex_text next b (min (depth + 1) 18446744073709551615) bs)
+    (cond (ltb k 4 && eqb b 41) (not (eqb depth 0) && regex_text next b (depth - 1) bs)
+      (regex_text next (cond (eqb next 16) prev b) depth bs))
+
+abbrev pub regex_args : List Expr → Bool
+regex_args (e_lit (l_str s) sp ∷ []) = leb (length s) 1024 && regex_text 0 0 0 s
+regex_args (e_lit (l_str s) sp ∷ e_lit (l_str f) fp ∷ []) =
+  leb (length s) 1024 && leb (length f) 1024 && regex_flags f && regex_text 0 0 0 s
+regex_args other = false
+abbrev pub submodule : Expr → List ℕ → List ℕ → Bool
+submodule (e_app (e_app (e_head h _) m) (e_quoted (e_sym x _))) owner name =
+  same_head h (HeadToken Dot) && qualified m (bytes "Base") owner && same x name
+submodule other owner name = false
+
+abbrev pub loop_body : Expr → Bool
+loop_body body = doc_root (HeadToken KwFor) body || doc_root Comprehension body || doc_root TypedComprehension body
+
+abbrev pub schedule : Expr → Bool
+schedule (e_quoted (e_sym t _)) = same t (bytes "static") || same t (bytes "dynamic") || same t (bytes "greedy")
+schedule other = false
+
+abbrev pub threaded : List Expr → Bool
+threaded [] = false
+threaded (x ∷ []) = loop_body x
+threaded (x ∷ body ∷ xs) = loop_body body && eqb (length xs) 0 && schedule x
+
+abbrev pub callback : Expr → Bool
+callback (e_sym t _) = is_base_export t
+callback x = doc_root (HeadToken Dollar) x || doc_root (HeadToken Arrow) x || doc_root (HeadToken KwFunction) x
+
+abbrev pub cpu_args : List Expr → Bool
+cpu_args [] = true
+cpu_args (e_lit (l_str _) _ ∷ rest) = cpu_args rest
+cpu_args (x ∷ rest) = is_sym x && cpu_args rest
+
+abbrev pub simd_args : Expr → List Expr → Bool
+simd_args x [] = doc_root (HeadToken KwFor) x && not (has_jump x)
+simd_args (e_sym name _) (body ∷ rest) = same name (bytes "ivdep") && eqb (length rest) 0 && doc_root (HeadToken KwFor) body && not (has_jump body)
+simd_args x other = false
+
+-- A decimal version with one to three components that fit in UInt32.
+abbrev pub version_digits : ℕ → ℕ → List ℕ → Bool
+version_digits dots n [] = not (eqb n 0)
+version_digits dots n (b ∷ bs) = cond (eqb b 46)
+  (not (eqb n 0) && ltb dots 2 && version_digits (min (dots + 1) 18446744073709551615) 0 bs)
+  (leb 48 b && leb b 57 && ltb n 9 && version_digits dots (min (n + 1) 18446744073709551615) bs)
+
+abbrev pub version_arg : Expr → Bool
+version_arg (e_lit (l_str s) _) = version_digits 0 0 s
+version_arg other = false
+
+-- A byte literal runs Base.unescape_string during expansion.
+abbrev pub byte_arg : Expr → Bool
+byte_arg (e_lit (l_str s) _) = elim (Rattle.eval.specs.Text.unescape s) [ | ok v ↦ true | thrown e ↦ false ]
+byte_arg other = false
+
+-- A plain command can contain quoted words and interpolations. Leave shell
+-- operators (including redirects and pipelines) to the command parser.
+abbrev pub command_meta : ℕ → Bool
+command_meta b = eqb b 35 || eqb b 123 || eqb b 125 || eqb b 91 || eqb b 93 || eqb b 60 || eqb b 62
+  || eqb b 124 || eqb b 38 || eqb b 42 || eqb b 63 || eqb b 59
+
+abbrev pub command_text : ℕ → ℕ → Bool → Bool → List ℕ → Bool
+command_text q d esc dollar [] = eqb q 0 && eqb d 0 && not esc && not dollar
+command_text q d esc dollar (b ∷ bs) =
+  cond esc (command_text q d false false bs)
+  (cond (eqb q 39) (command_text (cond (eqb b 39) 0 q) d false false bs)
+  (cond (eqb b 92) (command_text q d true false bs)
+  (cond (eqb b 34 || (eqb q 0 && eqb b 39)) (command_text (cond (eqb b q) 0 b) d false false bs)
+  (cond (eqb b 40 && (dollar || ltb 0 d)) (command_text q (min (d + 1) 18446744073709551615) false false bs)
+  (cond (eqb b 41 && ltb 0 d) (command_text q (d - 1) false false bs)
+    ((not (eqb q 0) || not (eqb d 0) || not (command_meta b || eqb b 40 || eqb b 41))
+      && not (dollar && leb b 32) && command_text q d false (eqb b 36) bs))))))
+
+abbrev pub command_args : List Expr → Bool
+command_args (e_lit (l_str s) _ ∷ []) = leb (length s) 1024 && command_text 0 0 false false s
+command_args other = false
+
+-- Base.destructure_callex accepts calls, reads and writes of properties or indices.
+abbrev pub location : Expr → Bool
+location e = doc_root Ref e || doc_root (HeadToken Dot) e
+
+abbrev pub invoke_write : Expr → Bool
+invoke_write (e_app (e_app (e_head h _) l) r) = same_head h (HeadToken Eq) && location l
+invoke_write other = false
+
+abbrev pub callback_type : Expr → Bool
+callback_type (e_sym t _) = is_base_export t
+callback_type (e_app (e_head h _) (e_sym t _)) = same_head h Curly && is_base_export t
+callback_type (e_app f a) = callback_type f
+callback_type other = false
+
+abbrev pub callback_tuple : Expr → Bool
+callback_tuple (e_app f a) = callback_type a && callback_tuple f
+callback_tuple other = head_is Tuple other
+
+abbrev pub callback_types : List Expr → Bool
+callback_types (rt ∷ args ∷ []) = callback_type rt && callback_tuple args
+callback_types other = false
+
+abbrev pub ordinary_args : List ℕ → List Expr → Bool
+ordinary_args t xs =
+  cond (same t (bytes "@lock") || same t (bytes "@acquire") || same t (bytes "@_lock_ios") || same t (bytes "@handle_as")) (eqb (length xs) 1)
+  (cond (same t (bytes "@time") || same t (bytes "@timev") || same t (bytes "@eval")) (leb (length xs) 1)
+  (cond (same t (bytes "@show") || same t (bytes "@assert") || same t (bytes "@warn") || same t (bytes "@debug")
+      || same t (bytes "@error") || same t (bytes "@info") || same t (bytes "@something") || same t (bytes "@coalesce")) true
+    (eqb (length xs) 0 && not (same t (bytes "@goto") || same t (bytes "@label")
+      || same t (bytes "@int128_str") || same t (bytes "@uint128_str") || same t (bytes "@generated")
+      || same t (bytes "@enum") || same t (bytes "@deprecate") || same t (bytes "@__FUNCTION__")
+      || same t (bytes "@inbounds") || same t (bytes "@boundscheck") || same t (bytes "@__MODULE__") || same t (bytes "@locals")))))
+
+abbrev pub delayed_args : List ℕ → List Expr → Bool
+delayed_args t [] = same t (bytes "@show") || same t (bytes "@__MODULE__")
+  || same t (bytes "@__FUNCTION__") || same t (bytes "@locals")
+delayed_args t (x ∷ xs) =
+  cond (same t (bytes "@b_str")) (eqb (length xs) 0 && byte_arg x)
+  (cond (same t (bytes "@v_str")) (eqb (length xs) 0 && version_arg x)
+  (cond (same t (bytes "@isdefined")) (is_sym x && eqb (length xs) 0)
+  (cond (same t (bytes "@static")) (static_test x && eqb (length xs) 0)
+  (cond (same t (bytes "@view")) (doc_root Ref x && eqb (length xs) 0)
+  (cond (same t (bytes "@cpu_supports")) (is_sym x && not (eqb (length xs) 0) && cpu_args xs)
+  (cond (same t (bytes "@cfunction")) (callback x && callback_types xs)
+  (cond (same t (bytes "@invoke") || same t (bytes "@invokelatest"))
+    (eqb (length xs) 0 && (doc_root Call x || location x || invoke_write x))
+  (cond (same t (bytes "@threadcall")) (leb 2 (length xs))
+  (cond (same t (bytes "@simd")) (simd_args x xs) (ordinary_args t xs))))))))))
+abbrev pub qualified_delay : Expr → List Expr → Bool
+qualified_delay (e_global owner name _) xs = same owner (bytes "Core") && same name (bytes "@cmd") && command_args xs
+qualified_delay m xs = (qualified m (bytes "GC") (bytes "@preserve") && preserve_args xs)
+  || (qualified m (bytes "Threads") (bytes "@spawn") && (eqb (length xs) 1 || eqb (length xs) 2))
+  || (qualified m (bytes "Threads") (bytes "@threads") && threaded xs)
+  || (submodule m (bytes "ScopedValues") (bytes "@with") && leb 2 (length xs))
+
+-- Some arguments have no core representation yet. Check the names before
+-- those subtrees are lost. A quote is data, as in source_in.
+abbrev pub nested_names : Expr → Bool
+nested_names (e_app (e_head h _) a) = same_head h (HeadToken KwQuote) ||
+  cond (same_head h Macrocall)
+    (elim (macro_name_of a) [ | some t ↦ known_macro a t | none ↦ true ])
+    (nested_names a)
+nested_names (e_app f a) = nested_names f && nested_names a
+nested_names other = true
+
+abbrev pub argument_names : List Expr → Bool
+argument_names [] = true
+argument_names (x ∷ xs) = nested_names x && argument_names xs
+
+abbrev pub deferrable : Expr → List Expr → Bool
+deferrable m xs = argument_names xs && elim (macro_name_of m) [
+  | some t ↦ known_macro m t && cond (same t (bytes "@r_str")) (regex_args xs) (delayed_args t xs)
+  | none ↦ qualified_delay m xs ]
+
+abbrev pub residual : Head → List Expr → Core
+residual h (m ∷ xs) = cond (deferrable m xs) bad (head h)
+residual h [] = head h
+
 -- An annotation macro's call, by `annot_kind` (#2077): kept, `nothing`, its last argument, `false` or `true`.
 abbrev pub by_annot : (Expr → Core) → Head → List Expr → List Expr → ℕ → Core
 by_annot d h args xs k = cond (eqb k 1) (lit l_nothing)
   (cond (eqb k 2) (elim (last_of xs) [ | some x ↦ d x | none ↦ bad ])
-  (cond (eqb k 3) (lit (lit_bool false)) (cond (eqb k 4) (lit (lit_bool true)) (generic d h args))))
+  (cond (eqb k 3) (lit (lit_bool false)) (cond (eqb k 4) (lit (lit_bool true)) (capply (residual h args) (map d args)))))
 
 -- The annotation macros that `Base` exports, which a program's `Main` sees by their bare names; the others
 -- (`@propagate_inbounds`, `@constprop`, `@assume_effects`, `@nospecializeinfer`, `@_boundscheck`, the
@@ -2858,16 +3177,31 @@ replace_of d h args other = generic d h args
 abbrev pub atomic_kind : List ℕ → ℕ
 atomic_kind t = cond (same t (bytes "@atomic")) 6 (cond (same t (bytes "@atomicswap")) 7 (cond (same t (bytes "@atomicreplace")) 8 0))
 
+-- The remaining atomic operations expand on a field or indexed location.
+-- An assignment to a local, for example, fails during expansion.
+abbrev pub atomic_write : Expr → Bool
+atomic_write (e_app (e_app (e_named _ _) l) r) = location l
+atomic_write (e_app (e_app (e_head h _) l) r) = same_head h (HeadToken Eq) && doc_root Ref l
+atomic_write other = false
+
+abbrev pub atomic_later : List Expr → Bool
+atomic_later (e ∷ []) = atomic_write e
+atomic_later (order ∷ e ∷ []) = atomic_write e
+atomic_later (l ∷ op ∷ r ∷ []) = location l && is_sym op
+atomic_later other = false
+
 -- An atomic macro's call by its kind `k` (`atomic_kind`).
 abbrev pub atomics_of : (Expr → Core) → Head → ℕ → List Expr → List Expr → Core
-atomics_of d h k args xs = cond (eqb k 6) (atomic_of d h args xs) (cond (eqb k 7) (swap_of d h args xs) (replace_of d h args xs))
+atomics_of d h k args xs = cond (eqb k 6)
+  (cond (atomic_later xs) (capply bad (map d args)) (atomic_of d h args xs))
+  (cond (eqb k 7) (swap_of d h args xs) (replace_of d h args xs))
 
 abbrev pub annot_of : (Expr → Core) → Head → List Expr → Core
 annot_of d h (m ∷ xs) = elim (macro_name_of m) [
   | some t ↦ cond (eqb (atomic_kind t) 0)
       (cond (same t (bytes "@ccall")) (ccall_macro_of d xs) (by_annot d h (m ∷ xs) xs (own_kind m (cond (macro_seen m t) (annot_kind t xs) 0))))
       (atomics_of d h (atomic_kind t) (m ∷ xs) xs)
-  | none ↦ generic d h (m ∷ xs)
+  | none ↦ capply (residual h (m ∷ xs)) (map d (m ∷ xs))
 ]
 annot_of d h [] = generic d h []
 
@@ -2897,11 +3231,6 @@ base_macro (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts))) =
   cond (same_head h (HeadToken Dot) && same b (bytes "Base") && annot_name t) (e_global (bytes "Base") t ts)
     (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts)))
 base_macro other = other
-
--- Whether an expression is the head `h` itself.
-abbrev pub head_is : Head → Expr → Bool
-head_is h (e_head g sp) = same_head g h
-head_is h other = false
 
 -- A statement of `Base`, each macro call's name resolved there (`base_macro`), and nothing below a `quote`.
 abbrev pub in_base : Expr → Expr
@@ -2953,11 +3282,6 @@ abbrev pub latest_of : List Expr → Bool
 latest_of (m ∷ []) = core_macro (bytes "@latestworld") m
 latest_of other = false
 
--- A decimal integer literal of at most 18 digits: an `Int` whatever its value.
-abbrev pub small_int : Expr → Bool
-small_int (e_lit (l_int s v) sp) = eqb (IntLiteral.base v) 10 && leb (IntLiteral.digits v) 18
-small_int other = false
-
 -- A decimal integer literal from 1 to 4, unsigned: the `n` rc1's `@max_methods n` takes.
 abbrev pub method_level : Expr → Bool
 method_level (e_lit (l_int s v) sp) = not s && eqb (IntLiteral.base v) 10
@@ -2971,14 +3295,80 @@ inert_meta_of (m ∷ n ∷ []) = (experimental_macro (bytes "@optlevel") m && sm
   || (experimental_macro (bytes "@max_methods") m && method_level n)
 inert_meta_of other = false
 
--- A macro call: a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
+-- An unopened block matters only when its body contains a named jump. A
+-- method with an unused label and plain loop jumps can still be installed.
+abbrev pub names_label : Expr → Expr → Bool
+names_label (e_head h sp) (e_sym x xp) = jump_head h && not (same x (bytes "_"))
+names_label f a = false
+
+abbrev pub named_jump : Expr → Bool
+named_jump (e_app f a) = cond (head_is (HeadToken KwQuote) f) false (names_label f a || named_jump f || named_jump a)
+named_jump other = false
+
+abbrev pub label_args : List Expr → Bool
+label_args (m ∷ x ∷ b ∷ []) = elim (macro_name_of m) [ | some t ↦ same t (bytes "@label") && named_jump b | none ↦ false ]
+label_args other = false
+-- A jump in quoted syntax cannot transfer control. A label may supply its own
+-- target. Its body still needs checking even though execution is unsupported.
+abbrev pub jump_context : List Expr → ℕ
+jump_context (m ∷ b ∷ []) = cond (has_jump b)
+  (elim (macro_name_of m) [ | none ↦ 0 | some t ↦ cond (same t (bytes "@label")) 2
+    (cond (same t (bytes "@macroexpand") || same t (bytes "@macroexpand1") || same t (bytes "@eval")) 1 0) ]) 0
+jump_context (m ∷ x ∷ b ∷ []) = cond (has_jump b)
+  (elim (macro_name_of m) [ | none ↦ 0 | some t ↦ cond (same t (bytes "@label")) 3 0 ]) 0
+jump_context other = 0
+
+abbrev pub label_tail : (Expr → Core) → Bool → List Expr → Core
+label_tail d b (x ∷ y ∷ rest) = label_body b (d y)
+label_tail d b (x ∷ []) = label_body b (d x)
+label_tail d b [] = bad
+
+abbrev pub last_body : (Expr → Core) → Bool → List Expr → Core
+last_body d b (m ∷ rest) = label_tail d b rest
+last_body d b [] = bad
+
+abbrev pub check_macro_body : (Expr → Core) → List Expr → Core → Core
+check_macro_body d args fallback =
+  let k = jump_context args in
+  cond (eqb k 0) fallback (cond (eqb k 1) bad (last_body d (eqb k 3) args))
+
+-- A macro call: `@label` unopened (#3068), a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
 -- the text dropped and its interpolated parts run (`doc_of`, #2133); `Base.Experimental.@optlevel n` and
 -- `@max_methods n`, `nothing` (`inert_meta_of`, #3251, #3267); `Core.@latestworld`, `latest` (`latest_of`,
 -- #2877); an annotation macro (`annot_of`, #2077) or `@ccall` (`ccall_macro_of`, #2083); any
 -- other, the head over its arguments, which no evaluator runs.
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
-macrocall_of d h args = cond (inert_meta_of args) (lit l_nothing) (cond (latest_of args) latest
-  (elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ]))
+macrocall_of d h args = cond (latest_of args) latest
+  (elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ])
+
+-- `@eval x` and `@eval m x` quote `x` (base/essentials.jl:488–500), so what `x` defines or assigns belongs to
+-- no scope of the caller (#4016). What `$` splices into it is the caller's code: these expressions, in
+-- order, before `acc`. A quote inside keeps its own.
+abbrev pub splices : List Expr → Expr → List Expr
+splices acc (e_app f x) = cond (head_is (HeadToken Dollar) f) (x ∷ acc)
+  (cond (head_is (HeadToken KwQuote) f) acc (splices (splices acc x) f))
+splices acc (e_quoted x) = splices acc x
+splices acc other = acc
+
+abbrev pub eval_args : List Expr → Bool
+eval_args [] = false
+eval_args (m ∷ xs) = elim (macro_name_of m) [
+  | some t ↦ same t (bytes "@eval") && (eqb (length xs) 1 || eqb (length xs) 2)
+  | none ↦ false
+]
+
+abbrev pub unquoted : List Expr → List Expr
+unquoted (m ∷ x ∷ []) = m ∷ splices [] x
+unquoted (m ∷ y ∷ x ∷ []) = m ∷ y ∷ splices [] x
+unquoted args = args
+
+-- The call, refused when it is reached, over the arguments that the caller evaluates.
+abbrev pub eval_of : (Expr → Core) → Head → List Expr → Core
+eval_of d h args = capply (residual h args) (map d (unquoted args))
+
+abbrev pub checked_macro : (Expr → Core) → Head → List Expr → Core
+checked_macro d h args = cond (label_args args) unexpanded (cond (eval_args args) (eval_of d h args)
+  (check_macro_body d args (cond (inert_meta_of args) (lit l_nothing) (macrocall_of d h args))))
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, `const x = v` (#1867), implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
@@ -3085,11 +3475,12 @@ alias_lhs d e = let (h, args) = spine e in alias_of d h args
 -- `T` first, as 1.14 converts it (its `isa` test first, and its `typeassert` after, change nothing that
 -- `convert` gives); otherwise a tuple of names (`const_tuple`, #2373).
 abbrev pub const_lhs : (Expr → Core) → Span → Expr → Expr → Core
-const_lhs d sp (e_sym x _) v = ssa_let const_ssa (d v) (const_decl x)
+const_lhs d sp (e_sym x _) v = cond (placeholder x) (d v) (ssa_let const_ssa (d v) (const_decl x))
 const_lhs d sp l v = elim (alias_lhs d l) [
   | some x ↦ ssa_let const_ssa (wrap_where x.1 (d v)) (const_decl x.0)
   | none ↦ cond (is_typed_name l)
-      (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d (typed_type l) ∷ d v ∷ [])) (const_decl (typed_var l)))
+      (cond (placeholder (typed_var l)) (d v)
+        (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d (typed_type l) ∷ d v ∷ [])) (const_decl (typed_var l))))
       (const_tuple d sp l v) ]
 
 -- One `const` statement's assignment (`const_lhs`).
@@ -3110,7 +3501,7 @@ const_names d other = []
 -- lowers both (`Core.declare_global`, then `Core.declare_const`); in a `let` too, where `global` makes
 -- `x` the module's. In a function, it is 1.14's `const` error, as any `const` there is.
 abbrev pub global_const : (Expr → Core) → Expr → Core
-global_const d e = seq (decl_all decl_global (const_names d e)) (const1 d e)
+global_const d e = seq (decl_all (mk true) (const_names d e)) (const1 d e)
 
 -- A `const` statement (`const1`), or `const global` (`global_const`). Any other `const` (a curly's alias,
 -- `const local`, a nested pattern) isn't supported yet (#2373).
@@ -3255,6 +3646,15 @@ stays (core_ref x) = true
 stays (top_ref x) = true
 stays (ssa_ref x) = true
 stays other = false
+
+-- JuliaLowering's expand_assignment saves a computed receiver before the right side.
+-- A name is read by the call itself, after any computation on the right. Bind that
+-- computation once so the three-operand dot also returns its value (#740, #826).
+abbrev pub setter : Core → Core → Core
+setter (app (app (head h) a) (quoted x)) v = cond (stays a && not (stays v))
+  (ssa_let set_rhs v (capply (head h) (a ∷ quoted x ∷ ssa_ref set_rhs ∷ [])))
+  (capply (head h) (a ∷ quoted x ∷ v ∷ []))
+setter other v = bad
 
 -- The name the `k`-th part is bound to: `#u0` for the indexed value, then `#u1`, … for the indices.
 abbrev pub upd_name : ℕ → List ℕ
@@ -3408,7 +3808,10 @@ chain_read other = ssa_ref chain_name
 -- One left side assigned `c`.
 abbrev pub chain_one : (Expr → Core) → Expr → Span → Core → Core
 chain_one d (e_sym x xsp) sp c = assign x sp c
-chain_one d l sp c = cond (doc_root Ref l) (set_of d (spine l).1 c) bad
+chain_one d l sp c = cond (doc_root Ref l) (set_of d (spine l).1 c)
+  (cond (doc_root (HeadToken Dot) l) (setter (d l) c)
+  (cond (is_typed_name l) (typed_assign d sp l c)
+    (cond (pat (d l)) (destructure (d l) sp c) bad)))
 
 -- The left sides, the innermost first, each assigned the read of `r`; then that read, the value.
 abbrev pub chain_sets : (Expr → Core) → List (Expr × Span) → Expr → Core
@@ -3423,7 +3826,7 @@ chain_of d sp l v = cond (is_sym (chain_rest v).1)
 
 -- Whether `v` assigns to an index, `a[…] = w` (#2603).
 abbrev pub set_eq : Expr → Bool
-set_eq (e_app (e_app (e_head h sp) l) w) = same_head h (HeadToken Eq) && doc_root Ref l
+set_eq (e_app (e_app (e_head h sp) l) w) = same_head h (HeadToken Eq) && (doc_root Ref l || doc_root (HeadToken Dot) l)
 set_eq other = false
 
 -- `x = v`, or a chain `x = a[…] = w` (`chain_of`); `(; a, b) = v`, property destructuring (`props_of`, #3126);
@@ -3435,8 +3838,9 @@ eq_of d h sp (l ∷ v ∷ []) = cond (is_props l) (props_of d sp l (d v))
   (cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
   (cond (is_where l) (def_where d (Span.start sp) l v)
   (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) (chain_of d sp l v) (set_of d (spine l).1 (d v)))
+  (cond (doc_root (HeadToken Dot) l && doc_root (HeadToken Eq) v) (chain_of d sp l v)
   (cond (is_getter (d l)) (setter (d l) (d v))
-    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))))))))
+    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))))))
 eq_of d h sp args = generic d h args
 
 -- A `global` statement (`decls`), or `global const` (`global_const`, #2373).
@@ -3459,8 +3863,9 @@ by_head d h sp args =
         (cond (same_head h (HeadToken KwWhile)) (while_of d args)
           (cond (same_head h (HeadToken KwFor)) (for_of d args)
             (cond (same_head h (HeadToken KwLet)) (let_of d args)
-              (cond (same_head h Juxtapose) (capply (app (head Call) (ref (bytes "*"))) (map d args))
               (cond (same_head h (HeadToken Subtype)) (capply (app (head Call) (ref (bytes "<:"))) (map d args))
+              (cond (same_head h (HeadToken Supertype))
+                (cond (eqb (length args) 2) (capply (app (head Call) (ref (bytes ">:"))) (map d args)) (generic d h args))
               (cond (same_head h (HeadToken ColonColon)) (typeassert_of d h args)
               (cond (same_head h (HeadToken KwQuote)) (quote_of args)
               (cond (same_head h (HeadToken Dot)) (dot_of d args)
@@ -3476,7 +3881,7 @@ by_head d h sp args =
                           (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args)
                             (cond (same_head h (HeadToken KwDo)) (do_of d args)
                             (cond (same_head h (HeadToken KwTry)) (try_of d args)
-                            (cond (same_head h Macrocall) (macrocall_of d h args)
+                            (cond (same_head h Macrocall) (checked_macro d h args)
                             (cond (same_head h Tuple) (tuple_of d h args) (other_of d h args)))))))))))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
@@ -3484,11 +3889,273 @@ abbrev pub name_getter : Core → Option (List ℕ × List ℕ)
 name_getter (app (app (head h) (ref a)) (quoted x)) = cond (same_head h (HeadToken Dot)) (some (a, x)) none
 name_getter other = none
 
--- `a.x op= v` (#740): `a.x = a.x op v`, the `.` nodes over the name `a`, which Julia reads once; a name
--- read twice before `v` reads the same value.
+-- `a.x op= v` (#740): `a.x = a.x op v`, the `.` nodes over the name `a`, which Julia reads twice. The
+-- first read gets the old field. The second selects the receiver after the update call.
 abbrev pub field_update : List ℕ → List ℕ → List ℕ → Expr → Core → Core
-field_update t a x r v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
-  ∷ op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v ∷ [])
+field_update t a x r v = setter (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ []))
+  (op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v)
+
+-- The bindings needed by source shortcuts, in statement order (#3030). An explicit binding
+-- records the original Base name, or an empty name when that origin is unknown.
+pub record MacroScope : Type 0 where
+  pub has_base : Bool
+  pub uses_base : Bool
+  pub renamed : List (List ℕ × List ℕ)
+
+abbrev pub standard_scope : Bool → MacroScope
+standard_scope std = record { has_base = std; uses_base = std; renamed = [] }
+
+abbrev pub module_scope : Expr → Option Bool
+module_scope (e_app (e_app h (e_lit (lit_bool b) sp)) nm) = cond (head_is (HeadToken KwModule) h) (some b) none
+module_scope other = none
+
+abbrev pub base_import : Expr → Bool
+base_import (e_app h (e_sym x sp)) = head_is (HeadToken Dot) h && same x (bytes "Base")
+base_import other = false
+
+-- Which list this item belongs to. The path before a colon is not itself an import.
+abbrev pub import_list : Expr → ℕ
+import_list (e_app f a) = cond (head_is (HeadToken Colon) f) (cond (base_import a) 3 4) (import_list f)
+import_list f = cond (head_is Toplevel f) 5 (cond (head_is (HeadToken KwUsing) f) 1 (cond (head_is (HeadToken KwImport) f) 2 0))
+
+abbrev pub macro_item : Expr → Option (Bool × List ℕ × List ℕ)
+macro_item (e_app (e_app h (e_app p (e_sym t ts))) (e_sym x xs)) =
+  cond (head_is (HeadToken KwAs) h) (some (base_import p, t, x)) none
+macro_item (e_app f (e_sym x sp)) = cond (head_is (HeadToken Dot) f || base_import f) (some (base_import f, x, x)) none
+macro_item other = none
+
+abbrev pub shortcut : List ℕ → Bool
+shortcut x = exported_name x || same x (bytes "@ccall") || not (eqb (atomic_kind x) 0)
+  || same x (bytes "@__FILE__") || same x (bytes "@__DIR__") || same x (bytes "@__LINE__")
+
+abbrev pub macro_id : List ℕ → Bool
+macro_id [] = false
+macro_id (b ∷ bs) = eqb b 64
+
+abbrev pub shadow : Expr → Option (List ℕ)
+shadow (e_app (e_head h _) a) = cond (same_head h (HeadToken KwConst)) (shadow a) none
+shadow (e_app (e_app (e_head h _) (e_sym x _)) a) = cond (same_head h (HeadToken Eq)) (some x) none
+shadow other = none
+
+abbrev pub watched : List ℕ → Bool
+watched x = macro_id x || same x (bytes "Sys") || same x (bytes "GC") || same x (bytes "Threads")
+
+abbrev pub bind_macro : MacroScope → ℕ → Bool → List ℕ → List ℕ → MacroScope
+bind_macro s k direct t x = cond (eqb k 0 || eqb k 5) s
+  (cond (same x (bytes "Base"))
+    (record { has_base = same t x; uses_base = s.uses_base || (eqb k 1 && same t x); renamed = s.renamed })
+    (cond (watched x)
+      (let origin = cond ((direct || eqb k 3) && (not (shortcut x) || shortcut t)) t [] in
+       record { has_base = s.has_base; uses_base = s.uses_base; renamed = s.renamed ++ ((x, origin) ∷ []) }) s))
+
+abbrev pub note_macro : MacroScope → Expr → Expr → MacroScope
+note_macro s f a = cond (eqb (import_list f) 5)
+  (elim (shadow a) [
+    | some x ↦ cond (same x (bytes "Base"))
+        (record { has_base = false; uses_base = s.uses_base; renamed = s.renamed }) (cond (watched x)
+        (record { has_base = s.has_base; uses_base = s.uses_base; renamed = s.renamed ++ ((x, []) ∷ []) }) s)
+    | none ↦ s ])
+  (elim (macro_item a) [ | none ↦ s | some item ↦ bind_macro s (import_list f) item.0 item.1 item.2 ])
+
+abbrev pub macro_binding : List (List ℕ × List ℕ) → List ℕ → Bool → List ℕ
+macro_binding [] x std = cond std x []
+macro_binding ((y, t) ∷ rest) x std = cond (same x y) t (macro_binding rest x std)
+
+-- Stop before the file macros are substituted. Keep the whole call opaque when desugaring.
+abbrev pub stopped : Span → Expr
+stopped sp = e_global (bytes "Core") (bytes "#unexpanded") sp
+
+abbrev pub original : MacroScope → List ℕ → Bool
+original s x = same (macro_binding (reverse s.renamed) x s.uses_base) x
+
+abbrev pub blocked : MacroScope → Expr → Bool
+blocked s x =
+  ((qualified x (bytes "Threads") (bytes "@spawn") || qualified x (bytes "Threads") (bytes "@threads"))
+    && not (original s (bytes "Threads")))
+  || (submodule x (bytes "ScopedValues") (bytes "@with") && not s.has_base)
+  || (qualified x (bytes "GC") (bytes "@preserve") && not (original s (bytes "GC")))
+  || elim (macro_name_of x) [
+    | some t ↦ (not s.has_base && macro_id t) || (same t (bytes "@static") && not (original s (bytes "Sys")))
+    | none ↦ false ]
+
+abbrev pub macro_prefix : MacroScope → Expr → Expr → Expr
+macro_prefix s h (e_sym t sp) = cond (macro_id t)
+  (let m = macro_binding (reverse s.renamed) t (s.uses_base || is_core_export t) in
+   cond (eqb (length m) 0 || (same m (bytes "@static") && not (original s (bytes "Sys"))))
+     (stopped sp) (e_app h (e_sym m sp))) (e_app h (e_sym t sp))
+macro_prefix s (e_head g sp) x = cond (blocked s x) (stopped sp) (e_app (e_head g sp) x)
+macro_prefix s h x = e_app h x
+
+-- A discard in expression position evaluates only its right side (#3625).
+-- Keep the block around the value so a nested assignment cannot turn into
+-- an enclosing call's keyword. Binding lists use the same syntax as writes.
+abbrev pub discard_lhs : Expr → Option Span
+discard_lhs (e_app f (e_sym x sp)) = cond (head_is (HeadToken Eq) f && placeholder x) (some sp) none
+discard_lhs other = none
+
+abbrev pub binder_child : Bool → Expr → Bool
+binder_child bind f = head_is (HeadToken KwLet) f || head_is (HeadToken KwFor) f
+  || (bind && doc_root Block f) || doc_root Generator f || doc_root Tuple f
+  || doc_root (HeadToken KwLocal) f || doc_root (HeadToken KwGlobal) f || doc_root (HeadToken KwConst) f
+
+-- binder_child's roots other than a block. No application changes a spine's root, so
+-- macros.rt's source_in keeps this beside each prepared tree instead of walking its spine.
+abbrev pub binder_roots : Expr → Bool
+binder_roots f = doc_root Generator f || doc_root Tuple f
+  || doc_root (HeadToken KwLocal) f || doc_root (HeadToken KwGlobal) f || doc_root (HeadToken KwConst) f
+
+abbrev pub source_app : Bool → Expr → Expr → Expr
+source_app bind g b = cond bind (e_app g b) (elim (discard_lhs g) [
+  | some sp ↦ e_app (e_head Block sp) b
+  | none ↦ e_app g b ])
+
+-- Julia 1.14 defers names in keyword calls until after later arguments can change them
+-- (#3596, ADR 0001 case 0015). A block around a read gives it its own statement. The
+-- callee is then a computed callee, bound first by call_of. prep evaluates positional
+-- and inline reads in order. The parameters after a semicolon already run last.
+abbrev pub keyword_call : Expr → Bool
+keyword_call (e_app f a) =
+  ((kw_shaped a || doc_root Parameters a) && doc_root Call f) || keyword_call f
+keyword_call other = false
+
+-- The application spine under preparation. A signature (1) uses the same syntax as
+-- a call (2 for one with keywords). Its defaults can themselves contain calls.
+abbrev pub source_mode : Bool → Expr → ℕ
+source_mode sig e = cond sig 1 (cond (keyword_call e) 2 0)
+
+-- A semicolon in @ccall separates the variadic part of its signature.
+abbrev pub foreign_signature : Expr → Bool
+foreign_signature (e_app f m) =
+  (head_is Macrocall f && elim (macro_name_of m) [ | some t ↦ same t (bytes "@ccall") | none ↦ false ])
+  || foreign_signature f
+foreign_signature other = false
+
+abbrev pub signature_child : ℕ → Expr → Bool
+signature_child mode f = foreign_signature f || head_is (HeadToken Eq) f || head_is (HeadToken KwFunction) f
+  || (eqb mode 1 && (head_is (HeadToken KwWhere) f || head_is (HeadToken ColonColon) f))
+
+abbrev pub read_here : Expr → Expr
+read_here (e_sym x sp) = e_app (e_head Block sp) (e_sym x sp)
+read_here other = other
+
+abbrev pub source_operand : Expr → Expr
+source_operand (e_app (e_app e_kw k) v) = e_app (e_app e_kw k) (read_here v)
+source_operand other = read_here other
+
+-- Source comparisons use the program's bindings. A quote is data. Each module starts
+-- with its own scope, and only the enclosing scope survives a module body.
+abbrev pub call_operand : ℕ → Expr → Expr
+call_operand mode b = cond (eqb mode 2) (source_operand b) b
+
+abbrev pub source_in : MacroScope → Bool → Bool → ℕ → Expr → Expr × MacroScope
+source_in s active bind mode (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a, s)
+  (cond (head_is Macrocall f) (macro_prefix s f a, s)
+    (elim (module_scope f) [
+      | some std ↦ (e_app f (source_in (standard_scope std) true false 0 a).0, s)
+      | none ↦ let (g, u) = source_in s active bind mode f in
+               let child = source_mode (signature_child mode g) a in
+               let (b, v) = source_in (cond active (note_macro u g a) u) (active && not (eqb (import_list a) 0)) (binder_child bind g) child a in
+               (source_app bind g (call_operand mode b), v) ]))
+source_in s active bind mode (e_head Comparison sp) = (e_global (bytes "Core") (bytes "#comparison") sp, s)
+source_in s active bind mode other = (other, s)
+
+abbrev pub source : Expr → Expr
+source e = (source_in (standard_scope true) true false (source_mode false e) e).0
+
+abbrev pub program : Option Expr → Option Expr
+program (some e) = some (source e)
+program none = none
+
+abbrev pub to_expr : List ℕ → List Node → Option Expr
+to_expr src ns = program (ast.to_expr src ns)
+
+-- A scalar run short-circuits internally. Across dots, evaluate the runs and broadcast
+-- arguments in order, then call the dotted operators and combine the results with Base.&.
+pub data Links : Type 0 where
+  scalar_run : ℕ → Core → Option (List ℕ × Core) → Links → Links
+  dot_link : ℕ → List ℕ → Core → Core → Links → Links
+  no_links : Links
+  bad_links : Links
+
+abbrev pub link_size : Links → ℕ
+link_size (scalar_run k c m t) = suc (link_size t)
+link_size (dot_link k op x y t) = suc (link_size t)
+link_size other = 0
+
+abbrev pub link_call : Core → Core → Core → Core
+link_call f l r = app (app (app (head Call) f) l) r
+
+abbrev pub both : Core → Core → Core
+both a b = app (app (head (HeadToken AmpAmp)) a) b
+
+abbrev pub link_name : List ℕ → ℕ → List ℕ
+link_name x k = x ++ decimal k
+
+abbrev pub right_name : ℕ → List ℕ
+right_name k = link_name (bytes "#right") k
+
+abbrev pub join_link : ℕ → Core → Core → Core → Bool → Links → Links
+join_link k op l r simple (scalar_run i t early rest) = scalar_run k
+  (cond simple (both (link_call op l r) t)
+    (ssa_let (bytes "#op") op (ssa_let (bytes "#left") l (ssa_let (right_name k) r
+      (both (link_call (ssa_ref (bytes "#op")) (ssa_ref (bytes "#left")) (ssa_ref (right_name k))) t))))) early rest
+join_link k op l r simple no_links = scalar_run k (link_call op l r) none no_links
+join_link k op l r simple rest = cond simple (scalar_run k (link_call op l r) none rest)
+  (scalar_run k (link_call op l (ssa_ref (right_name k))) (some (right_name k, r)) rest)
+
+abbrev pub dot_op : List ℕ → Option (List ℕ)
+dot_op [] = none
+dot_op (c ∷ cs) = cond (eqb c 46) (some cs) none
+
+abbrev pub links : (Expr → Core) → Core → List Expr → Links
+links d l (e_sym op sp ∷ y ∷ rest) =
+  let k = Span.start sp in
+  let tail = links d (cond (atom_arg y) (d y) (ssa_ref (right_name k))) rest in
+  elim (dot_op op) [
+    | some f ↦ dot_link k f l (d y) tail
+    | none ↦ join_link k (ref op) l (d y) (atom_arg y) tail ]
+links d l [] = no_links
+links d l other = bad_links
+
+abbrev pub either_test : Core → Core → Core
+either_test a b = app (app (head (HeadToken BarBar)) a) b
+
+abbrev pub scalar_is : List ℕ → List ℕ → Core
+scalar_is x t = link_call (core_ref (bytes "isa")) (ssa_ref x) (top_ref t)
+
+abbrev pub scalar_test : List ℕ → Core
+scalar_test x = either_test (scalar_is x (bytes "Number")) (either_test (scalar_is x (bytes "String"))
+  (either_test (scalar_is x (bytes "Symbol")) (either_test (scalar_is x (bytes "Nothing")) (scalar_is x (bytes "Char")))))
+
+abbrev pub when_scalar : Core → Core → Core
+when_scalar p c = app (app (app (head (HeadToken KwIf)) p) c) bad
+
+abbrev pub combine_link : Option Core → Core → Option Core
+combine_link none c = some c
+combine_link (some p) c = some (link_call (top_ref (bytes "&")) p c)
+
+abbrev pub finish_links : Option Core → Links → Core
+finish_links acc (scalar_run k c early rest) =
+  let v = link_name (bytes "#run") k in
+  let b = ssa_let v c (finish_links (combine_link acc (when_scalar (scalar_test v) (ssa_ref v))) rest) in
+  elim early [ | none ↦ b | some pair ↦ ssa_let pair.0 pair.1 b ]
+finish_links acc (dot_link k op l r rest) =
+  let f = link_name (bytes "#dot") k in
+  let x = link_name (bytes "#x") k in
+  let y = right_name k in
+  let c = when_scalar (both (scalar_test x) (scalar_test y)) (link_call (ssa_ref f) (ssa_ref x) (ssa_ref y)) in
+  ssa_let f (ref op) (ssa_let x l (ssa_let y r (finish_links (combine_link acc c) rest)))
+finish_links acc no_links = elim acc [ | none ↦ bad | some c ↦ c ]
+finish_links acc bad_links = bad
+
+abbrev pub materialize_links : Links → Core
+materialize_links (scalar_run k c none no_links) = c
+materialize_links other = finish_links none other
+
+abbrev pub comparison : (Expr → Core) → List Expr → Core
+comparison d (x ∷ rest) = materialize_links (links d (d x) rest)
+comparison d [] = bad
+
 
 -- A node from its spine: a literal, a name, a quoted name (`:x`), a head over its arguments, a keyword
 -- argument (its name quoted), `x op= v`, or `a.x op= v` for a name `a`.
@@ -3501,6 +4168,8 @@ shape d e_kw (e_sym k _ ∷ rest) = capply kw (quoted k ∷ map d rest)
 shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (op_call t (ref x) r (d r))
 shape d (e_named t sp) (l ∷ r ∷ []) = cond (doc_root Ref l) (upd_of d t (spine l).1 r)
   (elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ])
+shape d (e_global m t _) args = cond (same m (bytes "Core") && same t (bytes "#comparison")) (comparison d args)
+  (cond (same m (bytes "Core") && same t (bytes "#unexpanded")) unexpanded bad)
 shape d other args = bad
 
 -- A power by a negative literal, `x^-1` (also `^(x, -1)` and `x^(-1)`), as Julia expands it here (#940):

@@ -13,6 +13,7 @@ ghost { use Rattle.lower.specs.Scopes as sc };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.lower.specs.Run as rn };
 ghost { from native.List use length };
+ghost { from std.List use map };
 
 /// What a name is bound to in a frame (`sc.Bound`).
 #[derive(Clone, Copy)]
@@ -32,20 +33,20 @@ impl Model for Bound {
     ghost Static = { sc.static };
 }
 
-/// A typed local's type (`sc.TExpr`, #2080): a global, a global of Core, a curly's head, and
+/// A typed local's type (`sc.TExpr`, #2080): a name, a global of Core, a curly's head, and
 /// applications of them.
 #[derive(Drop)]
 #[total]
 pub enum TExpr {
-    Global(Vec<u8>),
-    Core(Vec<u8>),
+    Name(Vec<u8>),
+    Core(Vec<u8>, Vec<u8>),
     Curly,
     App(Box<(TExpr, TExpr)>),
 }
 
 impl Model for TExpr {
     ghost Value = { sc.TExpr };
-    ghost Global = { sc.ty_global };
+    ghost Name = { sc.ty_name };
     ghost Core = { sc.ty_core };
     ghost Curly = { sc.ty_curly };
     ghost App = { λ pair. sc.ty_app pair.0 pair.1 };
@@ -108,6 +109,8 @@ pub enum Error {
     /// A syntax error JuliaLowering's desugaring finds, by its code (#2044, `sc.syntax_code`): a named
     /// tuple's repeated field name (0), invalid element (1) or invalid field name (2).
     Syntax(u8),
+    /// A missing macro expansion, reported as a refusal (#3068).
+    ExpansionGap,
 }
 
 impl Model for Error {
@@ -130,6 +133,7 @@ impl Model for Error {
     ghost TopOnly = { sc.top_only };
     ghost BadLabel = { sc.bad_label };
     ghost Syntax = { sc.syntax_code };
+    ghost ExpansionGap = { sc.expansion_gap };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -199,7 +203,7 @@ pub enum Res {
     /// `abstract type t <: s end` (#740): the type's name, and its supertype's (none: `Any`).
     TypeDecl(Vec<u8>, Option<Vec<u8>>),
     /// `struct t <: s … end` (#740): its name, supertype, mutability, fields' names and types.
-    StructDecl(usize, Vec<u8>, Option<PType>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool),
+    StructDecl(usize, Vec<u8>, Option<PType>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool, usize),
     /// A struct's default constructor's body (#740): `new(t, x…)` of its parameters, the fields named,
     /// each flagged one converted to its field's type first (the converting constructor's).
     New(Vec<u8>, Vec<Vec<u8>>, Vec<bool>),
@@ -323,24 +327,38 @@ fn copy_texpr(t: &TExpr) -> TExpr
     ensures { result ≡ t.now }
 {
     match t {
-        TExpr::Global(x) => TExpr::Global(copy(x)),
-        TExpr::Core(k) => TExpr::Core(copy(k)),
+        TExpr::Name(x) => TExpr::Name(copy(x)),
+        TExpr::Core(m, k) => TExpr::Core(copy(m), copy(k)),
         TExpr::Curly => TExpr::Curly,
         TExpr::App(p) => TExpr::App(Box::new((copy_texpr(&p.0), copy_texpr(&p.1)))),
     }
 }
 
-/// A type as the resolved tree reads it (`sc.texpr_res`).
-fn texpr_res(t: TExpr) -> Res
-    ensures { result ≡ sc.texpr_res t }
+/// A type read in the declaring scope (`sc.texpr_res`, #3350).
+fn texpr_res(env: &[Frame], t: TExpr) -> Option<Res>
+    ensures { result ≡ sc.texpr_res env.now t }
 {
     match t {
-        TExpr::Global(x) => Res::Global(x),
-        TExpr::Core(k) => Res::CoreRef(k),
-        TExpr::Curly => Res::Head(Head::Curly),
+        TExpr::Name(x) => {
+            if is_local(env, &x) { None } else { Some(read(env, x)) }
+        }
+        TExpr::Core(m, k) => {
+            if hides_global(env, &m) | is_local(env, b"Core") | is_local(env, b"Base") {
+                None
+            } else {
+                Some(Res::CoreRef(k))
+            }
+        }
+        TExpr::Curly => Some(Res::Head(Head::Curly)),
         TExpr::App(p) => {
             let (f, a) = *p;
-            Res::App(Box::new((texpr_res(f), texpr_res(a))))
+            match texpr_res(env, f) {
+                Some(g) => match texpr_res(env, a) {
+                    Some(v) => Some(Res::App(Box::new((g, v)))),
+                    None => None,
+                },
+                None => None,
+            }
         }
     }
 }
@@ -356,6 +374,19 @@ fn type_of(env: &[Frame], x: &[u8]) -> Option<Option<TExpr>>
         }
     }
     None
+}
+
+/// Whether the current frame itself holds a supported type for `x` (`sc.typed_here`).
+fn typed_here(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.typed_here env.now x.now }
+{
+    match env.split_first() {
+        Some((f, _)) => match in_types(&f.types, x) {
+            Some(Some(_)) => true,
+            _ => false,
+        },
+        None => false,
+    }
 }
 
 /// The innermost binding (`sc.lookup`); `env` innermost first.
@@ -400,7 +431,7 @@ fn has(list: &[Vec<u8>], x: &[u8]) -> bool
 /// The globals that can make an assignment ambiguous. In a running program
 /// the list in the contract is a view of the bindings at this statement.
 #[derive(Drop)]
-pub(crate) enum Known<'a> {
+pub enum Known<'a> {
     Listed(&'a [Vec<u8>]),
     Globals(&'a [Global]),
 }
@@ -885,9 +916,12 @@ fn texpr_of(c: &Core) -> Option<TExpr>
     ensures { result ≡ sc.texpr_of c.now }
 {
     match c {
-        Core::Ref(x) => Some(TExpr::Global(copy(x))),
-        Core::CoreRef(k) => Some(TExpr::Core(copy(k))),
-        Core::PathRef(_, p) => texpr_of(&p.0),
+        Core::Ref(x) => Some(TExpr::Name(copy(x))),
+        Core::CoreRef(k) => Some(TExpr::Core(copy(b"Core"), copy(k))),
+        Core::PathRef(m, p) => match &p.0 {
+            Core::CoreRef(k) => Some(TExpr::Core(copy(m), copy(k))),
+            other => texpr_of(other),
+        },
         Core::Head(g) => {
             if same_head(*g, Head::Curly) { Some(TExpr::Curly) } else { None }
         }
@@ -902,16 +936,11 @@ fn texpr_of(c: &Core) -> Option<TExpr>
     }
 }
 
-/// Whether a type reads only globals in frames `env` (`sc.reads_globals`).
-fn reads_globals(env: &[Frame], t: &TExpr) -> bool
-    ensures { result ≡ sc.reads_globals env.now t.now }
+/// Whether a local or static parameter hides the global (`sc.hides_global`).
+fn hides_global(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.hides_global env.now x.now }
 {
-    match t {
-        TExpr::Global(x) => !is_local(env, x),
-        TExpr::Core(_) => !(is_local(env, b"Core") | is_local(env, b"Base")),
-        TExpr::Curly => true,
-        TExpr::App(p) => reads_globals(env, &p.0) & reads_globals(env, &p.1),
-    }
+    is_local(env, x) | is_static(env, x)
 }
 
 /// A typed declaration's entry, if it is of one of the block's own locals (`sc.own_type`).
@@ -997,13 +1026,13 @@ fn with_types(bs: &[(Vec<u8>, Bound)], body: &Core, st: State) -> (Vec<(Vec<u8>,
 
 /// An assignment to typed local `k` (`sc.typed_set`): the value and the type bound, `convert`ed and
 /// `typeassert`ed into the slot; its value the value assigned.
-fn typed_set(k: usize, t: TExpr, v: Res) -> Res
+fn typed_set(k: usize, t: Res, v: Res) -> Res
     ensures { result ≡ sc.typed_set k t v }
 {
     let conv = call2(Res::Top(b"convert".to_vec()), Res::SsaRef(b"#type".to_vec()), Res::SsaRef(b"#val".to_vec()));
     let asserted = call2(Res::CoreRef(b"typeassert".to_vec()), conv, Res::SsaRef(b"#type".to_vec()));
     let body = Res::Seq(Box::new((Res::SetSlot(k, Box::new(asserted)), Res::SsaRef(b"#val".to_vec()))));
-    let inner = Res::SsaLet(b"#type".to_vec(), Box::new((texpr_res(t), body)));
+    let inner = Res::SsaLet(b"#type".to_vec(), Box::new((t, body)));
     Res::SsaLet(b"#val".to_vec(), Box::new((v, inner)))
 }
 
@@ -1022,21 +1051,26 @@ fn typed_slot(env: &[Frame], ty: Option<Option<TExpr>>, k: usize, v: Res) -> Res
 {
     match ty {
         None => Res::SetSlot(k, Box::new(v)),
-        Some(Some(t)) => {
-            if reads_globals(env, &t) { typed_set(k, t, v) } else { Res::Bad }
-        }
+        Some(Some(t)) => match texpr_res(env, t) {
+            Some(r) => typed_set(k, r, v),
+            None => Res::Bad,
+        },
         Some(None) => Res::Bad,
     }
 }
 
-/// A name assigned (`sc.write`): a typed local's value converted (#2080).
+/// A name assigned (`sc.write`). Only the declaring frame and its parents can bind names in the type.
 fn write(env: &[Frame], x: Vec<u8>, v: Res) -> Res
     ensures { result ≡ sc.write env.now x v }
 {
-    match lookup(env, &x) {
-        Some(Bound::Local(k)) => typed_slot(env, type_of(env, &x), k, v),
-        Some(Bound::Static(_)) => Res::Bad,
-        _ => Res::SetGlobal(x, Box::new(v)),
+    match env.split_first() {
+        None => Res::SetGlobal(x, Box::new(v)),
+        Some((f, rest)) => match in_frame(&f.binds, &x) {
+            Some(Bound::Local(k)) => typed_slot(env, in_types(&f.types, &x), k, v),
+            Some(Bound::Static(_)) => Res::Bad,
+            Some(_) => Res::SetGlobal(x, Box::new(v)),
+            None => write(rest, x, v),
+        },
     }
 }
 
@@ -1144,6 +1178,7 @@ fn jl_first(c: &Core) -> Option<Error>
         Core::FfiErr(k) => Some(Error::ForeignSyntax(*k)),
         Core::ModuleBlock => Some(Error::TopOnly(false)),
         Core::SyntaxErr(k) => Some(Error::Syntax(*k)),
+        Core::Unexpanded => Some(Error::ExpansionGap),
         Core::Method(_, _, p) => jl_first(&p.1),
         Core::Lambda(_, _, p) => jl_first(&p.1),
         _ => None,
@@ -1212,7 +1247,7 @@ fn gdecls(c: &Core, out: &mut Vec<Vec<u8>>)
 }
 
 /// Every global a resolved tree assigns, closures in it too, after `out` (`sc.gsets`).
-fn gsets(r: &Res, out: &mut Vec<Vec<u8>>)
+pub(crate) fn gsets(r: &Res, out: &mut Vec<Vec<u8>>)
     ensures { out.new ≡ out.old ++ sc.gsets r.now }
 {
     match r {
@@ -1288,41 +1323,91 @@ fn placeholder_gen(f: &Core, a: &Core) -> bool
     }
 }
 
+/// An application of a macro head to a resolved name.
+fn macro_prefix_is(c: &Core, name: &[u8]) -> bool
+    ensures { result ≡ sc.macro_prefix_is c.now name.now }
+{
+    let Core::App(p) = c else { return false };
+    let (Core::Head(h), Core::Ref(t)) = (&p.0, &p.1) else { return false };
+    same_head(*h, Head::Macrocall) & same(t, name)
+}
+
+/// Look through applications in this body, never through a nested function.
+fn target_count(c: &Core, x: &[u8]) -> u64
+    ensures { result ≡ sc.target_count c.now x.now }
+{
+    let Core::App(p) = c else { return 0 };
+    if let Core::Ref(y) = &p.1 {
+        if macro_prefix_is(&p.0, b"@label") & same(x, y) { return 1; }
+        return target_count(&p.0, x);
+    }
+    target_count(&p.0, x).saturating_add(target_count(&p.1, x))
+}
+
+/// An application prefix alone cannot establish that this is a one-argument call.
+fn extra_jump(f: &Core) -> bool
+    ensures { result ≡ sc.extra_jump f.now }
+{
+    let Core::App(p) = f else { return false };
+    macro_prefix_is(&p.0, b"@label") | macro_prefix_is(&p.0, b"@goto")
+}
+
+fn paired(body: &Core, f: &Core, a: &Core) -> bool
+    ensures { result ≡ sc.paired body.now f.now a.now }
+{
+    let Core::Ref(x) = a else { return false };
+    !same(x, b"_") && (macro_prefix_is(f, b"@label") | macro_prefix_is(f, b"@goto")) && (target_count(body, x) == 1)
+}
+
+/// A zero-argument @generated is the marker in an if condition.
+fn generated_condition(f: &Core, a: &Core) -> bool
+    ensures { result ≡ sc.generated_condition f.now a.now }
+{
+    let Core::Head(h) = f else { return false };
+    same_head(*h, Head::Token(lexer::token::Kind::KwIf)) & macro_prefix_is(a, b"@generated")
+}
+
 /// The first of 1.14's validation errors in a tree, in tree order (`sc.valid_first`; #405, #1867, #2353):
 /// an `&` anywhere; a name of only underscores read, but `(_ for _ in it)`'s body (`placeholder_gen`, #3219); in
-/// a function's body (`in_fn`), a `const` or a form only the top level allows.
-fn valid_first(in_fn: bool, c: &Core) -> Option<Error>
-    ensures { result ≡ sc.valid_first in_fn c.now }
+/// a function's body (`in_fn`), a `const` or a form only the top level allows. A macro call still present in the body
+/// needs expansion before installation (#3064).
+fn valid_first(in_fn: bool, body: &Core, c: &Core) -> Option<Error>
+    ensures { result ≡ sc.valid_in in_fn body.now c.now }
 {
     match c {
         Core::App(p) => {
-            if placeholder_gen(&p.0, &p.1) {
-                valid_first(in_fn, &p.1)
+            if in_fn && generated_condition(&p.0, &p.1) { return None; }
+            if in_fn && extra_jump(&p.0) { return Some(Error::ExpansionGap); }
+            if placeholder_gen(&p.0, &p.1) || (in_fn && paired(body, &p.0, &p.1)) {
+                valid_first(in_fn, body, &p.1)
             } else {
-                valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1)
+                valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1)
             }
         }
-        Core::Assign(_, _, v) => valid_first(in_fn, v),
-        Core::TypedDecl(_, t) => valid_first(in_fn, t),
-        Core::Scope(_, b) => valid_first(in_fn, b),
-        Core::LetIn(_, _, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::LoopFor(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::Seq(p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::SsaLet(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::Where(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::Assign(_, _, v) => valid_first(in_fn, body, v),
+        Core::TypedDecl(_, t) => valid_first(in_fn, body, t),
+        Core::Scope(_, b) => valid_first(in_fn, body, b),
+        Core::LetIn(_, _, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::LoopFor(_, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::Seq(p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::SsaLet(_, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::Where(_, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
         // A destructuring's pattern assigns its names, which reads none of them (#2266).
-        Core::Destructure(p, _) => valid_first(in_fn, &p.1),
-        Core::Method(_, _, p) => valid_first(true, &p.1),
-        Core::Lambda(_, _, p) => valid_first(true, &p.1),
+        Core::Destructure(p, _) => valid_first(in_fn, body, &p.1),
+        Core::Method(_, _, p) => valid_first(true, &p.1, &p.1),
+        Core::Lambda(_, _, p) => valid_first(true, &p.1, &p.1),
         Core::Ref(x) => under_read(x),
         Core::LabelJump(_, x) => under_read(x),
         Core::Invalid => Some(Error::InvalidSyntax),
         Core::ConstDecl(_) => if in_fn { Some(Error::ConstFunction) } else { None },
         Core::ModuleBlock => top_only_in(in_fn),
         Core::Latest => top_only_in(in_fn),
-        Core::StructDecl(_, _, _, _, _, _, _) => top_only_in(in_fn),
+        Core::StructDecl(_, _, _, _, _, _, _, _) => top_only_in(in_fn),
         Core::TypeDecl(_, _) => top_only_in(in_fn),
-        Core::Head(g) => if top_form(*g) { top_only_in(in_fn) } else { None },
+        // The body must be expanded before installation, even for an uncalled method (#3064).
+        Core::Head(g) => if in_fn & same_head(*g, Head::Macrocall) {
+            Some(Error::ExpansionGap)
+        } else if top_form(*g) { top_only_in(in_fn) } else { None },
         _ => None,
     }
 }
@@ -1351,12 +1436,12 @@ fn top_only_in(in_fn: bool) -> Option<Error>
 }
 
 /// A first error found, or the next part's (`sc.or_else` of `sc.valid_first`).
-fn valid_or_else(a: Option<Error>, in_fn: bool, b: &Core) -> Option<Error>
-    ensures { result ≡ sc.or_else a (sc.valid_first in_fn b.now) }
+fn valid_or_else(a: Option<Error>, in_fn: bool, body: &Core, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.valid_in in_fn body.now b.now) }
 {
     match a {
         Some(e) => Some(e),
-        None => valid_first(in_fn, b),
+        None => valid_first(in_fn, body, b),
     }
 }
 
@@ -1368,11 +1453,12 @@ fn first_err(c: &Core) -> Option<Error>
     if let Core::ModuleBlock = c {
         return None;
     }
-    match valid_first(false, c) {
+    let outer = Core::Bad;
+    match valid_first(false, &outer, c) {
         Some(e) => Some(e),
         None => match jl_first(c) {
             Some(e) => Some(e),
-            None => label_first(false, c),
+            None => label_first(false, JumpSite::Ordinary, c),
         },
     }
 }
@@ -1390,35 +1476,111 @@ fn heads_while(f: &Core) -> bool
     }
 }
 
-/// The first named jump in a tree, and whether a loop encloses it (`sc.label_first`, #962).
-fn label_first(in_loop: bool, c: &Core) -> Option<Error>
-    ensures { result ≡ sc.label_first in_loop c.now }
+/// Whether a function boundary or loop header intervenes before a jump target (#1057).
+#[derive(Clone, Copy)]
+enum JumpSite {
+    Ordinary,
+    AcrossFn,
+    WhileTest,
+    InnerHeader,
+    AnonBlock,
+    NamedBlock,
+}
+
+impl Model for JumpSite {
+    ghost Value = { sc.JumpSite };
+    ghost Ordinary = { sc.ordinary };
+    ghost AcrossFn = { sc.across_fn };
+    ghost WhileTest = { sc.while_test };
+    ghost InnerHeader = { sc.inner_header };
+    ghost AnonBlock = { sc.anon_block };
+    ghost NamedBlock = { sc.named_block };
+}
+
+fn body_site(site: JumpSite, body: bool) -> JumpSite
+    ensures { result ≡ sc.body_site site body }
+{
+    match site {
+        JumpSite::Ordinary => JumpSite::Ordinary,
+        _ => if body { JumpSite::Ordinary } else { site },
+    }
+}
+
+/// A while condition has an exit. A nested header intercepts continue.
+fn header_site(outer: bool, w: bool) -> JumpSite
+    ensures { result ≡ sc.header_site outer w }
+{
+    if outer { JumpSite::InnerHeader } else if w { JumpSite::WhileTest } else { JumpSite::Ordinary }
+}
+
+fn jump_error(inside: bool, site: JumpSite, q: bool, u: bool) -> Option<Error>
+    ensures { result ≡ sc.jump_error inside site q u }
+{
+    match site {
+        JumpSite::Ordinary => {
+            if inside { None } else { Some(Error::Syntax(if q { 5 } else if u { 8 } else { 4 })) }
+        }
+        JumpSite::AcrossFn => Some(Error::Syntax(if q { 7 } else { 6 })),
+        JumpSite::WhileTest => if q { Some(Error::Syntax(7)) } else { None },
+        JumpSite::InnerHeader => if q { Some(Error::Syntax(9)) } else { None },
+        JumpSite::AnonBlock => if q { Some(Error::Syntax(if inside { 9 } else { 5 })) } else { None },
+        JumpSite::NamedBlock => if inside { Some(Error::ExpansionGap) } else { Some(Error::Syntax(if q { 5 } else { 6 })) },
+    }
+}
+
+/// Check the statement before execution. A named jump sees the lexical loop (#962), while a
+/// plain jump cannot cross a function boundary (#1057).
+fn label_first(in_loop: bool, site: JumpSite, c: &Core) -> Option<Error>
+    ensures { result ≡ sc.check_jumps in_loop site c.now }
 {
     match c {
-        Core::App(p) => label_or_else(label_first(in_loop, &p.0), in_loop | heads_while(&p.0), &p.1),
-        Core::Assign(_, _, v) => label_first(in_loop, v),
-        Core::TypedDecl(_, t) => label_first(in_loop, t),
-        Core::Scope(_, b) => label_first(in_loop, b),
-        Core::LetIn(_, _, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::LoopFor(_, p) => label_or_else(label_first(in_loop, &p.0), true, &p.1),
-        Core::Seq(p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::SsaLet(_, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::Where(_, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::Destructure(p, _) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::Method(_, _, p) => label_first(in_loop, &p.1),
-        Core::Lambda(_, _, p) => label_first(in_loop, &p.1),
+        Core::App(p) => {
+            let body = heads_while(&p.0);
+            label_or_else(label_first(in_loop, site, &p.0), in_loop | body, body_site(site, body), &p.1)
+        }
+        Core::Assign(_, _, v) => label_first(in_loop, site, v),
+        Core::TypedDecl(_, t) => label_first(in_loop, site, t),
+        Core::Scope(_, b) => label_first(in_loop, site, b),
+        Core::LetIn(_, _, p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::LoopFor(_, p) => label_or_else(label_first(in_loop, site, &p.0), true, JumpSite::Ordinary, &p.1),
+        Core::LabelBody(is_named, b) => label_first(in_loop, if *is_named { JumpSite::NamedBlock } else { JumpSite::AnonBlock }, b),
+        Core::HeaderJump(w, p) => {
+            let err = label_first(in_loop | *w, header_site(in_loop, *w), &p.0);
+            label_or_else(err, true, JumpSite::Ordinary, &p.1)
+        }
+        Core::Seq(p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::SsaLet(_, p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::Where(_, p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::Destructure(p, _) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::Method(_, _, p) => label_first(in_loop, if in_loop { JumpSite::AcrossFn } else { JumpSite::Ordinary }, &p.1),
+        Core::Lambda(_, _, p) => label_first(in_loop, if in_loop { JumpSite::AcrossFn } else { JumpSite::Ordinary }, &p.1),
         Core::LabelJump(q, x) => Some(Error::BadLabel(*q, in_loop, x.clone())),
+        Core::Jump(g, u) => jump_error(in_loop, site, same_head(*g, Head::Token(lexer::token::Kind::KwContinue)), *u),
         _ => None,
     }
 }
 
-/// A first error found, or the next part's (`sc.or_else` of `sc.label_first`).
-fn label_or_else(a: Option<Error>, in_loop: bool, b: &Core) -> Option<Error>
-    ensures { result ≡ sc.or_else a (sc.label_first in_loop b.now) }
+/// A first error found, or the next part's.
+fn label_or_else(a: Option<Error>, in_loop: bool, site: JumpSite, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.check_jumps in_loop site b.now) }
 {
     match a {
         Some(e) => Some(e),
-        None => label_first(in_loop, b),
+        None => label_first(in_loop, site, b),
+    }
+}
+
+/// An empty pattern consumes one field without writing a global (#3625).
+fn discard_pattern(p: Res) -> Res
+    ensures { result ≡ sc.discard_pattern p }
+{
+    match p {
+        Res::Global(x) => if crate::placeholder(&x) { Res::Head(Head::Tuple) } else { Res::Global(x) },
+        Res::App(q) => {
+            let (f, a) = *q;
+            Res::App(Box::new((discard_pattern(f), discard_pattern(a))))
+        }
+        other => other,
     }
 }
 
@@ -1436,7 +1598,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::Foreign(f) => (Res::Foreign(f), st),
         Core::PathRef(m, p) => {
             let (s, d) = *p;
-            if is_local(env, &m) { res(known, env, h, d, st) } else { res(known, env, h, s, st) }
+            if hides_global(env, &m) { res(known, env, h, d, st) } else { res(known, env, h, s, st) }
         }
         Core::SsaRef(x) => (Res::SsaRef(x), st),
         Core::SsaLet(x, p) => {
@@ -1546,7 +1708,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let typed = any_typed(env, &crate::pnames(&pt));
             let (rv, st1) = res(known, env, h, v, st);
             let (rp, st2) = res(known, env, h, pt, st1);
-            if typed { (Res::Bad, st2) } else { (Res::Destructure(Box::new((rp, rv))), st2) }
+            if typed { (Res::Bad, st2) } else { (Res::Destructure(Box::new((discard_pattern(rp), rv))), st2) }
         }
         Core::NextOuter(x) => {
             let found = if env.len() > 0 { lookup(&env[1..], &x) } else { None };
@@ -1566,10 +1728,14 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::TheElem => (Res::Elem, st),
         Core::KwRepeat => (Res::Bad, st),
         Core::FfiErr(_) => (Res::Bad, st),
+        Core::Jump(g, _) => (Res::Head(g), st),
+        Core::HeaderJump(_, _) => (Res::Bad, st),
+        Core::LabelBody(_, _) => (Res::Bad, st),
         Core::LabelJump(_, _) => (Res::Bad, st),
         Core::ModuleBlock => (Res::Bad, st),
         Core::Latest => (Res::Latest, st),
         Core::SyntaxErr(_) => (Res::Bad, st),
+        Core::Unexpanded => (Res::Bad, st),
         Core::Invalid => (Res::Bad, st),
         Core::Bad => (Res::Bad, st),
         Core::FnDecl(f) => {
@@ -1581,7 +1747,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             }
         }
         Core::TypeDecl(t, s) => {
-            if at_top(env) { (Res::TypeDecl(t, s), st) } else { (Res::Bad, st) }
+            if at_top(env) & !hidden_super(env, &s) { (Res::TypeDecl(t, s), st) } else { (Res::Bad, st) }
         }
         // `const x = v` (#1867): of a global, its declaration; of a local, the error.
         Core::ConstDecl(x) => {
@@ -1598,10 +1764,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         // refused; a global's, in a method, is 1.14's error; else `T`'s value bound to `#gtype`.
         Core::TypedDecl(x, t) => {
             if is_local(env, &x) {
-                match type_of(env, &x) {
-                    Some(Some(_)) => (Res::Void, st),
-                    _ => (Res::Bad, st),
-                }
+                if typed_here(env, &x) { (Res::Void, st) } else { (Res::Bad, st) }
             } else if in_method(env) {
                 let mut st1 = st;
                 fail(&mut st1, Error::GlobalTypeFn);
@@ -1611,8 +1774,12 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 (Res::SsaLet(b"#gtype".to_vec(), Box::new((rt, Res::Gtype(x)))), st1)
             }
         }
-        Core::StructDecl(at, t, s, m, ns, ts, dc) => {
-            if at_top(env) { (Res::StructDecl(at, t, s, m, ns, ts, dc), st) } else { (Res::Bad, st) }
+        Core::StructDecl(at, t, s, m, ns, ts, dc, ninit) => {
+            if at_top(env) & !(captures_param(env, &s) | captures_signature(env, &ts)) {
+                (Res::StructDecl(at, t, s, m, ns, ts, dc, ninit), st)
+            } else {
+                (Res::Bad, st)
+            }
         }
         Core::Param(_, _) => (Res::Bad, st),
         Core::Lambda(f, at, p) => {
@@ -1623,7 +1790,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             hoist(env, ds, r)
         }
         Core::Method(f, at, p) => {
-            if !at_top(env) {
+            if !global_method(env, &f) {
                 // A call method (#1850) isn't supported below the top scope yet, but a local function's keyword
                 // sorter is (#1851).
                 if f.len() == 0 {
@@ -1638,7 +1805,6 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 }
                 // A local function (#1578), or a keyword method's body (#1851), named by its mark: its closure,
                 // which `f` takes.
-                // A local function (#1578): its closure, which `f` takes.
                 let (ps, body) = *p;
                 let mut ds: Vec<Vec<u8>> = Vec::new();
                 gdecls(&body, &mut ds);
@@ -1654,13 +1820,22 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             match opened {
                 None => (Res::Bad, State { names: outer, warns: Vec::new(), err: None }),
                 Some((fr, ids, st1, ts)) => {
+                    let unsupported = unsupported_method(env, &fr, &ts);
                     let mut ds: Vec<Vec<u8>> = Vec::new();
                     gdecls(&body, &mut ds);
+                    let cs = cap_ids(st1.names.len(), visible(&all_binds(env)));
+                    let types = cap_types(env, &cs);
+                    env.insert(0, Frame { top: false, binds: cap_binds(&cs), types });
                     env.insert(0, fr);
-                    let (rb, st2) = res(known, env, true, body, st1);
+                    let (rb, st2) = res(known, env, true, body, with_caps(st1, &cs));
+                    env.remove(0);
                     env.remove(0);
                     let State { names, warns, err } = st2;
-                    let r = (Res::Method(f, at, names, ts, Box::new(Res::Block(ids, Box::new(rb)))), State { names: outer, warns, err });
+                    let term = if used_caps(&rb, cs).len() == 0 { rb } else { Res::Seq(Box::new((Res::Bad, rb))) };
+                    if unsupported {
+                        return (Res::Bad, State { names: outer, warns, err });
+                    }
+                    let r = (Res::Method(f, at, names, ts, Box::new(Res::Block(ids, Box::new(term)))), State { names: outer, warns, err });
                     hoist(env, ds, r)
                 }
             }
@@ -1837,7 +2012,10 @@ fn closure_st(ns: &[Vec<u8>], cs: &[(Vec<u8>, usize, usize)], st: State) -> Stat
 fn closure_fin(lf: bool, env: &[Frame], f: Vec<u8>, r: Res, st: State) -> (Res, State)
     ensures { result ≡ sc.closure_fin lf env.now f (r, st) }
 {
-    if lf { (write(env, f, r), st) } else { (r, st) }
+    if !lf {
+        return (r, st);
+    }
+    if is_local(env, &f) { (write(env, f, r), st) } else { (Res::Bad, st) }
 }
 
 /// Whether a frame binds a static parameter (`sc.binds_static`, #1519).
@@ -1863,6 +2041,175 @@ fn has_static(env: &[Frame]) -> bool
     }
 }
 
+/// A top-level method, including an explicit global inside a block (sc.global_method).
+fn global_method(env: &[Frame], f: &[u8]) -> bool
+    ensures { result ≡ sc.global_method env.now f.now }
+{
+    let declared = match lookup(env, f) {
+        Some(Bound::Declared) => true,
+        _ => false,
+    };
+    (at_top(env) & !is_local(env, f)) | (!in_method(env) & declared)
+}
+
+/// A computed type with an unavailable local (`sc.captures_type`).
+fn captures_type(env: &[Frame], ns: &[crate::TNode]) -> bool
+    ensures { result ≡ sc.captures_type env.now ns.now }
+{
+    match ns.split_first() {
+        None => false,
+        Some((crate::TNode::Name(x), rest)) => is_local(env, x) | captures_type(env, rest),
+        Some((_, rest)) => captures_type(env, rest),
+    }
+}
+
+fn captures_param(env: &[Frame], t: &Option<PType>) -> bool
+    ensures { result ≡ sc.captures_param env.now t.now }
+{
+    match t {
+        Some(PType::Name(x)) => is_local(env, x),
+        Some(PType::Curly(ns)) => captures_type(env, ns),
+        Some(PType::Va(explicit, ns)) => {
+            let hidden = match lookup(env, b"Vararg") {
+                Some(_) => true,
+                None => false,
+            };
+            (*explicit & hidden) | captures_type(env, ns)
+        }
+        Some(PType::CoreType(_)) => hides_global(env, b"Core"),
+        Some(PType::Fn(_)) => hides_global(env, b"Base"),
+        _ => false,
+    }
+}
+
+/// Whether any type needs a binding its lowered form cannot read (`sc.captures_signature`).
+fn captures_signature(env: &[Frame], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ sc.captures_signature env.now ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((t, rest)) => captures_param(env, t) | captures_signature(env, rest),
+    }
+}
+
+/// The generated self parameter gets its type from closure naming (#1851).
+fn kw_captures(env: &[Frame], ns: &[Vec<u8>], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ sc.kw_captures env.now ns.now ts.now }
+{
+    match ns.split_first() {
+        None => captures_signature(env, ts),
+        Some((n, names)) => match ts.split_first() {
+            None => false,
+            Some((t, rest)) => {
+                let generated = same(n, b"#self#") | same(n, b"#kwself#");
+                (!generated & captures_param(env, t)) | kw_captures(env, names, rest)
+            }
+        },
+    }
+}
+
+/// Whether a method's own bindings hide a static parameter (`sc.shadows_static`).
+fn shadows_static(env: &[Frame], bs: &[(Vec<u8>, Bound)]) -> bool
+    ensures { result ≡ sc.shadows_static env.now bs.now }
+{
+    match bs.split_first() {
+        None => false,
+        Some((b, rest)) => is_static(env, &b.0) | shadows_static(env, rest),
+    }
+}
+
+/// Reserve the possible captures after a method's own slots (sc.with_caps).
+fn with_caps(st: State, cs: &[(Vec<u8>, usize, usize)]) -> State
+    ensures { result ≡ sc.with_caps st cs.now }
+{
+    let mut out = st;
+    let mut extra = cap_names(cs);
+    out.names.append(&mut extra);
+    out
+}
+
+/// A method with a binding its signature or fresh body cannot use (`sc.unsupported_method`).
+fn unsupported_method(env: &[Frame], fr: &Frame, ts: &[Option<PType>]) -> bool
+    ensures { result ≡ sc.unsupported_method env.now fr.now ts.now }
+{
+    shadows_static(env, &fr.binds) | captures_signature(env, ts)
+}
+
+/// An abstract supertype is read by global name (`sc.hidden_super`).
+fn hidden_super(env: &[Frame], s: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ sc.hidden_super env.now s.now }
+{
+    match s {
+        None => false,
+        Some(x) => hides_global(env, x),
+    }
+}
+
+/// A signature's name resolved in the defining frame (`sc.sig_node`).
+fn sig_node(env: &[Frame], n: &crate::TNode) -> crate::TNode
+    ensures { result ≡ sc.sig_node env.now n.now }
+{
+    match n {
+        crate::TNode::Name(x) => match read(env, copy(x)) {
+            Res::Slot(k) => crate::TNode::Slot(k),
+            _ => crate::TNode::Name(copy(x)),
+        },
+        _ => crate::copy_node(n),
+    }
+}
+
+/// Resolve the names in order, leaving each read at its place on the stack (`sc.sig_node`).
+fn sig_nodes(env: &[Frame], ns: &[crate::TNode]) -> Vec<crate::TNode>
+    ensures { result ≡ map (sc.sig_node env.now) ns.now }
+{
+    let mut out = Vec::new();
+    for n in ns {
+        out.push(sig_node(env, n));
+    }
+    out
+}
+
+/// A local by itself uses the same stack as a computed type (`sc.sig_type`).
+fn sig_type(env: &[Frame], t: &Option<PType>) -> Option<PType>
+    ensures { result ≡ sc.sig_type env.now t.now }
+{
+    match t {
+        Some(PType::Name(x)) => match read(env, copy(x)) {
+            Res::Slot(k) => {
+                let mut ns = Vec::new();
+                ns.push(crate::TNode::Slot(k));
+                Some(PType::Curly(ns))
+            }
+            _ => Some(PType::Name(copy(x))),
+        },
+        Some(PType::CoreType(x)) => match read(env, b"Core".to_vec()) {
+            Res::Slot(k) => {
+                let mut ns = Vec::new();
+                ns.push(crate::TNode::TopRef(b"getproperty".to_vec()));
+                ns.push(crate::TNode::Slot(k));
+                ns.push(crate::TNode::Sym(copy(x)));
+                ns.push(crate::TNode::Call(2));
+                Some(PType::Curly(ns))
+            }
+            _ => Some(PType::CoreType(copy(x))),
+        },
+        Some(PType::Curly(ns)) => Some(PType::Curly(sig_nodes(env, ns))),
+        Some(PType::Va(explicit, ns)) => Some(PType::Va(*explicit, sig_nodes(env, ns))),
+        _ => copy_ptype(t),
+    }
+}
+
+/// A closure's signature in the scope of the definition (`sc.sig_type`, #3351).
+fn sig_types(env: &[Frame], ts: &[Option<PType>]) -> Vec<Option<PType>>
+    ensures { result ≡ map (sc.sig_type env.now) ts.now }
+{
+    let mut out = Vec::new();
+    for t in ts {
+        out.push(sig_type(env, t));
+    }
+    out
+}
+
 /// A closure resolved (`sc.closure_case`, its body by `sc.res`): a local function's when `lf`.
 fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
     ensures { result ≡ sc.closure_case known.now env.old lf f at ps body st (λ e s. sc.res known.now e true body s) }
@@ -1875,6 +2222,11 @@ fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
     match params(&ps) {
         None => closure_fin(lf, env, f, Res::Bad, st),
         Some((ns, ts)) => {
+            let ts = if crate::is_kwd_mark(&f) | at_top(env) { ts } else { sig_types(env, &ts) };
+            let unsupported = if crate::is_kwd_mark(&f) { kw_captures(env, &ns, &ts) } else { captures_signature(env, &ts) };
+            if unsupported {
+                return closure_fin(lf, env, f, Res::Bad, st);
+            }
             let cs = caps_of(env, ns.len());
             let outer = crate::reval::copy_names(&st.names);
             let st0 = closure_st(&ns, &cs, st);
@@ -1964,7 +2316,7 @@ fn sorter_res(known: &Known<'_>, env: &mut Vec<Frame>, at: usize, ps: Core, body
     match params(&ps) {
         None => (Res::Bad, st),
         Some((ns, ts)) => {
-            if ns.len() == 0 {
+            if kw_captures(env, &ns, &ts) | (ns.len() == 0) {
                 return (Res::Bad, st);
             }
             let mut rest = crate::reval::copy_names(&ns);
@@ -2068,7 +2420,7 @@ pub fn resolve(known: &[Vec<u8>], c: Core) -> (Res, State)
 }
 
 /// Resolve a statement with the current globals or an explicit list (`sc.resolve`).
-pub(crate) fn resolve_in(known: &Known<'_>, c: Core) -> (Res, State)
+pub fn resolve_in(known: &Known<'_>, c: Core) -> (Res, State)
     ensures { result ≡ sc.resolve known.now c }
 {
     let mut st = State { names: Vec::new(), warns: Vec::new(), err: None };

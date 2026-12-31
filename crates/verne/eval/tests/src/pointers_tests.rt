@@ -1,0 +1,451 @@
+//! Core's `Ptr{T}` as a value (#3380): a pointer's integer, and how it prints (layer 2); a pointer into a
+//! heap cell, from `jl_value_ptr`, and `pointerref` and `pointerset` through it (layer 3). These build the
+//! values and the definitions directly.
+
+use base::values::{Exception, Outcome, TyRef, Value};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use types::builtins::{FLOAT64, INT8, INT32, INT64, NOTHING, TYPENAME_PTR, UINT32, UINT64};
+use types::{Decl, Node, Param, NO_WRAPPER};
+
+use eval::builtins::{call, print_value};
+use eval::pointers::{arith, cast_to, load, objref, own_entry, ptr_int, store};
+use eval::process::{add_decl, start_defs, Cell, Defs, Seal};
+use eval::reflect::call_process;
+use eval::foreign::Reply;
+use eval::listed::Listed;
+
+/// A pointer of declaration `d` into cell `c` at offset `o`, named `n`.
+fn ptr_v(d: u32, c: Option<u32>, o: u64, n: &[u8]) -> Value {
+    Value::Ptr(d, o, Box::new((c, n.to_vec())))
+}
+
+/// The builtin type at handle `h`, shown `n`.
+fn ty(h: u32, n: &[u8]) -> Value {
+    Value::Type(TyRef::TyA(h), Box::new(n.to_vec()))
+}
+
+/// A pointer's integer is its offset where it points into no cell, as rc2's `bitcast(Int, p)` and
+/// `bitcast(UInt, p)` give it; one into a cell is refused (R4822), which only the builtin run on its own gives,
+/// every evaluator asking its binding first (#3380 K2), and so is `bitcast` to another type (R4823).
+#[test]
+#[partial]
+fn a_pointers_integer_is_its_offset() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = ptr_v(70, None, 0xfffffffffffffff8, b"Ptr{Int64}");
+        let q = ptr_v(70, Some(2), 8, b"Ptr{Int64}");
+        expect_that_pure!(log, ptr_int(true, &p), eq(Outcome::Ok(Value::Int(0xfffffffffffffff8))));
+        expect_that_pure!(log, ptr_int(false, &p), eq(Outcome::Ok(Value::UInt64(0xfffffffffffffff8))));
+        expect_that_pure!(log, ptr_int(true, &q), eq(Outcome::Thrown(Exception::Refused(4822))));
+        let mut out: Vec<u8> = Vec::new();
+        let mut two: Vec<Value> = Vec::new();
+        two.push(ty(INT64, b"Int64"));
+        two.push(p.clone());
+        expect_that_pure!(log, call(b"Core.Intrinsics.bitcast", &two, &mut out), eq(Outcome::Ok(Value::Int(0xfffffffffffffff8))));
+        let mut to_u: Vec<Value> = Vec::new();
+        to_u.push(ty(UINT64, b"UInt64"));
+        to_u.push(p.clone());
+        expect_that_pure!(log, call(b"Core.Intrinsics.bitcast", &to_u, &mut out), eq(Outcome::Ok(Value::UInt64(0xfffffffffffffff8))));
+        let mut to_f: Vec<Value> = Vec::new();
+        to_f.push(ty(FLOAT64, b"Float64"));
+        to_f.push(p.clone());
+        expect_that_pure!(log, call(b"Core.Intrinsics.bitcast", &to_f, &mut out), eq(Outcome::Thrown(Exception::Refused(4823))));
+        let mut in_cell: Vec<Value> = Vec::new();
+        in_cell.push(ty(UINT64, b"UInt64"));
+        in_cell.push(q.clone());
+        expect_that_pure!(log, call(b"Core.Intrinsics.bitcast", &in_cell, &mut out), eq(Outcome::Thrown(Exception::Refused(4822))));
+        expect_that_pure!(log, out, eq(Vec::new()));
+        Ok(())
+    }).finish()
+}
+
+/// `add_ptr` and `sub_ptr` move a pointer by bytes, mod 2^64, its cell kept, as rc2's pointer.jl:315-316 call
+/// them (#3380 K3); through the builtin's name too; any other operands are refused (R4835).
+#[test]
+#[partial]
+fn add_ptr_and_sub_ptr_move_a_pointer_by_bytes() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let q = ptr_v(70, Some(2), 8, b"Ptr{Int64}");
+        expect_that_pure!(log, arith(false, &q, &Value::UInt64(8)), eq(Outcome::Ok(ptr_v(70, Some(2), 16, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(true, &q, &Value::UInt64(8)), eq(Outcome::Ok(ptr_v(70, Some(2), 0, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(true, &q, &Value::UInt64(16)), eq(Outcome::Ok(ptr_v(70, Some(2), 0xfffffffffffffff8, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(false, &ptr_v(70, None, 0xfffffffffffffff8, b"Ptr{Int64}"), &Value::UInt64(16)), eq(Outcome::Ok(ptr_v(70, None, 8, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(false, &q, &Value::Int(8)), eq(Outcome::Thrown(Exception::Refused(4835))));
+        let mut out: Vec<u8> = Vec::new();
+        let mut two: Vec<Value> = Vec::new();
+        two.push(q.clone());
+        two.push(Value::UInt64(8));
+        expect_that_pure!(log, call(b"Core.Intrinsics.add_ptr", &two, &mut out), eq(Outcome::Ok(ptr_v(70, Some(2), 16, b"Ptr{Int64}"))));
+        expect_that_pure!(log, call(b"Core.Intrinsics.sub_ptr", &two, &mut out), eq(Outcome::Ok(ptr_v(70, Some(2), 0, b"Ptr{Int64}"))));
+        expect_that_pure!(log, out, eq(Vec::new()));
+        Ok(())
+    }).finish()
+}
+
+/// A pointer prints as rc2's `show_default` writes a primitive: its type, then its offset in 16 hex digits.
+#[test]
+#[partial]
+fn a_pointer_prints_as_its_type_and_offset() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut out: Vec<u8> = Vec::new();
+        print_value(&mut out, &ptr_v(70, None, 8, b"Ptr{Int64}"));
+        expect_that_pure!(log, out, eq(b"Ptr{Int64}(0x0000000000000008)".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+/// A declaration's index once added, as the last.
+fn last(ds: &Defs) -> u32 {
+    let n = ds.decls.len();
+    if n > 0 && n < 65536 { (n - 1) as u32 } else { 0 }
+}
+
+/// `Ptr{T}`'s declaration, for the builtin `t` shown `n`, added to `ds`.
+fn ptr_decl(ds: &mut Defs, t: u32, n: &[u8]) -> u32 {
+    let mut ps: Vec<Param> = Vec::new();
+    ps.push(Param::Declared(t));
+    add_decl(ds, Decl { name: n.to_vec(), sup: 0, flags: 0, size: 8, fields: Vec::new(), ftypes: Vec::new(), wrapper: TYPENAME_PTR,
+        params: ps, name_module: 0, name_init: false, ninit: 0, qual: Vec::new() });
+    last(ds)
+}
+
+/// The start's definitions with `mutable struct R; a::Int64; b::Float64; c::Int32; d::UInt32; end` (24
+/// bytes, no padding) and the `Ptr`s of `Int64`, `Float64`, `Int32` and `Nothing`: their declarations, in
+/// that order after `R`'s.
+fn ptr_defs() -> (Defs, [u32; 5]) {
+    let mut ds = start_defs();
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    fields.push(b"a".to_vec());
+    fields.push(b"b".to_vec());
+    fields.push(b"c".to_vec());
+    fields.push(b"d".to_vec());
+    let ts: Vec<u32> = [INT64, FLOAT64, INT32, UINT32].to_vec();
+    add_decl(&mut ds, Decl { name: b"R".to_vec(), sup: 0, flags: 0, size: 0, fields, ftypes: ts, wrapper: NO_WRAPPER,
+        params: Vec::new(), name_module: 0, name_init: false, ninit: 0, qual: Vec::new() });
+    let r = last(&ds);
+    let p64 = ptr_decl(&mut ds, INT64, b"Ptr{Int64}");
+    let pf = ptr_decl(&mut ds, FLOAT64, b"Ptr{Float64}");
+    let p32 = ptr_decl(&mut ds, INT32, b"Ptr{Int32}");
+    let pn = ptr_decl(&mut ds, NOTHING, b"Ptr{Nothing}");
+    (ds, [r, p64, pf, p32, pn])
+}
+
+/// A heap of `R(1, 2.5, 3, 4)` of declaration `r`, then a cell of it whose first field holds a `String`,
+/// which the codec has no bytes for.
+fn heap(r: u32) -> Vec<Cell> {
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(Value::Int(1));
+    fs.push(Value::Float(2.5));
+    fs.push(Value::Int32(3));
+    fs.push(Value::UInt32(4));
+    let mut h: Vec<Cell> = Vec::new();
+    h.push(Cell { decl: r, name: b"R".to_vec(), fields: fs });
+    let mut gs: Vec<Value> = Vec::new();
+    gs.push(Value::Str(Box::new(b"x".to_vec())));
+    h.push(Cell { decl: r, name: b"R".to_vec(), fields: gs });
+    h
+}
+
+/// `ccall(:jl_value_ptr, RT, (Any,), x)`'s operands, `RT` the type at handle `k` shown `n`.
+fn objref_operands(k: usize, n: &[u8], x: Value) -> Vec<Value> {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(Value::Nothing);
+    vs.push(ty(if k < 65536 { k as u32 } else { 0 }, n));
+    vs.push(Value::Nothing);
+    vs.push(x.clone());
+    vs.push(x);
+    vs
+}
+
+/// `ccall`'s static parts for entry `e`, of `n` arguments.
+fn ccall_of(e: &[u8], n: usize) -> ir::Foreign {
+    ir::Foreign { entry: Some(e.to_vec()), conv: b"ccall".to_vec(), effects: 0, gc_safe: false, nreq: 0, nargs: n }
+}
+
+/// Field `j` of the heap's first cell (`nothing` if there is none).
+fn field_of(h: &[Cell], j: usize) -> Value {
+    if h.len() == 0 {
+        return Value::Nothing;
+    }
+    if j >= h[0].fields.len() {
+        return Value::Nothing;
+    }
+    h[0].fields[j].clone()
+}
+
+/// `bitcast(Ptr{U}, p)` retypes a pointer, its cell and offset kept, and `bitcast(Ptr{U}, 0)` is the null
+/// pointer, by the store's node for `Ptr{U}` (#3380 K3); a nonzero integer, or a type that isn't a `Ptr`'s, is
+/// none of these.
+#[test]
+#[partial]
+fn a_pointer_retypes_and_zero_is_null() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (mut ds, d) = ptr_defs();
+        ds.store.push(Node::Nominal(d[4]));
+        let k = ds.store.len() - 1;
+        let pn = ty(if k < 65536 { k as u32 } else { 0 }, b"Ptr{Nothing}");
+        let q = ptr_v(d[1], Some(2), 8, b"Ptr{Int64}");
+        let mut vs: Vec<Value> = Vec::new();
+        vs.push(pn.clone());
+        vs.push(q);
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &vs), eq(Some(Outcome::Ok(ptr_v(d[4], Some(2), 8, b"Ptr{Nothing}")))));
+        let mut zs: Vec<Value> = Vec::new();
+        zs.push(pn.clone());
+        zs.push(Value::UInt64(0));
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &zs), eq(Some(Outcome::Ok(ptr_v(d[4], None, 0, b"Ptr{Nothing}")))));
+        let mut ks: Vec<Value> = Vec::new();
+        ks.push(pn);
+        ks.push(Value::Int(8));
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &ks), eq(None));
+        let mut is: Vec<Value> = Vec::new();
+        is.push(ty(INT64, b"Int64"));
+        is.push(Value::Int(0));
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &is), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// `pointerref(x, i, 1)`'s arguments.
+fn at_args(x: &Value, i: u64) -> Vec<Value> {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(x.clone());
+    vs.push(Value::Int(i));
+    vs.push(Value::Int(1));
+    vs
+}
+
+/// `pointerset(x, v, i, 1)`'s arguments.
+fn set_args(x: &Value, v: Value, i: u64) -> Vec<Value> {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(x.clone());
+    vs.push(v);
+    vs.push(Value::Int(i));
+    vs.push(Value::Int(1));
+    vs
+}
+
+/// eval answers `jl_value_ptr` itself, which `pointer_from_objref` calls (#3380, the maintainer's answer to
+/// its first question): a pointer at offset 0 into a mutable instance's cell the codec reads and writes, of
+/// the call's return type; any other object refused (R4825), and a return type that isn't a `Ptr`'s or
+/// another count (R4826). Any other entry is the binding's.
+#[test]
+#[partial]
+fn value_ptr_points_into_a_codec_cell() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // The return type's handle in the store is the program's to make (`tests/conformance/run/ptr_into_cell.jl`
+        // runs the whole call); here, the object's side.
+        let (ds, d) = ptr_defs();
+        let h = heap(d[0]);
+        let r0 = Value::Ref(d[0], 0, Box::new(b"R".to_vec()));
+        expect_that_pure!(log, objref(&ds, &h, d[1], b"Ptr{Int64}".to_vec(), &r0), eq(Outcome::Ok(ptr_v(d[1], Some(0), 0, b"Ptr{Int64}"))));
+        let r1 = Value::Ref(d[0], 1, Box::new(b"R".to_vec()));
+        expect_that_pure!(log, objref(&ds, &h, d[1], b"Ptr{Int64}".to_vec(), &r1), eq(Outcome::Thrown(Exception::Refused(4825))));
+        expect_that_pure!(log, objref(&ds, &h, d[1], b"Ptr{Int64}".to_vec(), &Value::Int(3)), eq(Outcome::Thrown(Exception::Refused(4825))));
+        let gone = Value::Ref(d[0], 9, Box::new(b"R".to_vec()));
+        expect_that_pure!(log, objref(&ds, &h, d[1], b"Ptr{Int64}".to_vec(), &gone), eq(Outcome::Thrown(Exception::Refused(4825))));
+        // A return type that isn't a `Ptr`'s (`Int64`, a builtin whose handle is its declaration's), or two arguments.
+        let f = ccall_of(b"jl_value_ptr", 1);
+        expect_that_pure!(log, own_entry(&f, &objref_operands(INT64 as usize, b"Int64", r0.clone()), &ds, &h), eq(Some(Outcome::Thrown(Exception::Refused(4826)))));
+        expect_that_pure!(log, own_entry(&ccall_of(b"jl_value_ptr", 2), &objref_operands(INT64 as usize, b"Int64", r0.clone()), &ds, &h), eq(Some(Outcome::Thrown(Exception::Refused(4826)))));
+        expect_that_pure!(log, own_entry(&ccall_of(b"jl_getuid", 1), &objref_operands(INT64 as usize, b"Int64", r0), &ds, &h), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// `pointerref` reads the `i`th element of the pointer's type at its own width from its cell (#3380, ADR 0010
+/// case 0007), as rc2 reads `R`'s bytes, through `call_process` as a program reaches it. A pointer into no
+/// cell is refused (R4827), a read past the cell's bytes (R4828), and one where no field of that width
+/// begins or of an element type the codec doesn't read (R4829); other arguments (R4830).
+#[test]
+#[partial]
+fn pointerref_reads_a_field_at_its_width() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (ds, d) = ptr_defs();
+        let h = heap(d[0]);
+        let p = ptr_v(d[1], Some(0), 0, b"Ptr{Int64}");
+        let q = ptr_v(d[3], Some(0), 0, b"Ptr{Int32}");
+        expect_that_pure!(log, load(&at_args(&p, 1), &ds, &h), eq(Outcome::Ok(Value::Int(1))));
+        // 2.5's bits, read as an `Int64`.
+        expect_that_pure!(log, load(&at_args(&p, 2), &ds, &h), eq(Outcome::Ok(Value::Int(4612811918334230528))));
+        expect_that_pure!(log, load(&at_args(&ptr_v(d[2], Some(0), 0, b"Ptr{Float64}"), 2), &ds, &h), eq(Outcome::Ok(Value::Float(2.5))));
+        expect_that_pure!(log, load(&at_args(&q, 5), &ds, &h), eq(Outcome::Ok(Value::Int32(3))));
+        expect_that_pure!(log, load(&at_args(&q, 6), &ds, &h), eq(Outcome::Ok(Value::Int32(4))));
+        expect_that_pure!(log, load(&at_args(&q, 1), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        expect_that_pure!(log, load(&at_args(&p, 4), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4828))));
+        expect_that_pure!(log, load(&at_args(&p, 0), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4828))));
+        expect_that_pure!(log, load(&at_args(&ptr_v(d[4], Some(0), 0, b"Ptr{Nothing}"), 1), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        expect_that_pure!(log, load(&at_args(&ptr_v(d[1], None, 0, b"Ptr{Int64}"), 1), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4827))));
+        expect_that_pure!(log, load(&at_args(&ptr_v(d[1], Some(1), 0, b"Ptr{Int64}"), 1), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        expect_that_pure!(log, load(&at_args(&Value::Int(0), 1), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4830))));
+        let mut two: Vec<Value> = Vec::new();
+        two.push(p.clone());
+        two.push(Value::Int(1));
+        expect_that_pure!(log, load(&two, &ds, &h), eq(Outcome::Thrown(Exception::Refused(4830))));
+        let mut ds2 = ds.clone();
+        let mut h2 = h.clone();
+        let ss: Vec<Seal> = Vec::new();
+        expect_that_pure!(log, call_process(&ss, b"Core.Intrinsics.pointerref", &at_args(&p, 1), &mut ds2, &mut h2), eq(Outcome::Ok(Value::Int(1))));
+        Ok(())
+    }).finish()
+}
+
+/// `pointerset` writes a value of the pointer's element type at its own width into its cell, and gives the
+/// pointer back (#3380); a value of another type is refused (R4829), and the cell is left; the other refusals
+/// are `pointerref`'s.
+#[test]
+#[partial]
+fn pointerset_writes_a_field_at_its_width() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (ds, d) = ptr_defs();
+        let mut h = heap(d[0]);
+        let p = ptr_v(d[1], Some(0), 0, b"Ptr{Int64}");
+        let pf = ptr_v(d[2], Some(0), 0, b"Ptr{Float64}");
+        let q = ptr_v(d[3], Some(0), 0, b"Ptr{Int32}");
+        expect_that_pure!(log, store(&set_args(&p, Value::Int(9), 1), &ds, &mut h), eq(Outcome::Ok(p.clone())));
+        expect_that_pure!(log, field_of(&h, 0), eq(Value::Int(9)));
+        expect_that_pure!(log, store(&set_args(&pf, Value::Float(1.5), 2), &ds, &mut h), eq(Outcome::Ok(pf.clone())));
+        expect_that_pure!(log, field_of(&h, 1), eq(Value::Float(1.5)));
+        expect_that_pure!(log, store(&set_args(&q, Value::Int32(7), 6), &ds, &mut h), eq(Outcome::Ok(q.clone())));
+        expect_that_pure!(log, field_of(&h, 3), eq(Value::UInt32(7)));
+        expect_that_pure!(log, store(&set_args(&p, Value::Float(1.5), 1), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        expect_that_pure!(log, store(&set_args(&q, Value::Int32(7), 1), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        expect_that_pure!(log, store(&set_args(&p, Value::Int(5), 4), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4828))));
+        expect_that_pure!(log, store(&set_args(&ptr_v(d[1], None, 0, b"Ptr{Int64}"), Value::Int(5), 1), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4827))));
+        expect_that_pure!(log, store(&set_args(&ptr_v(d[1], Some(7), 0, b"Ptr{Int64}"), Value::Int(5), 1), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4827))));
+        expect_that_pure!(log, field_of(&h, 0), eq(Value::Int(9)));
+        let mut ds2 = ds.clone();
+        let ss: Vec<Seal> = Vec::new();
+        expect_that_pure!(log, call_process(&ss, b"Core.Intrinsics.pointerset", &set_args(&p, Value::Int(2), 1), &mut ds2, &mut h), eq(Outcome::Ok(p.clone())));
+        expect_that_pure!(log, field_of(&h, 0), eq(Value::Int(2)));
+        Ok(())
+    }).finish()
+}
+
+/// A load and a store reach a padded cell's fields at their offsets in rc2's layout (#3517): `R(a::Int8,
+/// b::Int64)`'s second field is the second `Int64`, and no `Int64` begins at byte 0. Past the 16 bytes is
+/// refused (R4828), and so is a byte of the padding (R4829).
+#[test]
+#[partial]
+fn a_padded_cells_fields_are_at_their_offsets() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = start_defs();
+        let mut fields: Vec<Vec<u8>> = Vec::new();
+        fields.push(b"a".to_vec());
+        fields.push(b"b".to_vec());
+        add_decl(&mut ds, Decl { name: b"R".to_vec(), sup: 0, flags: 0, size: 0, fields, ftypes: [INT8, INT64].to_vec(), wrapper: NO_WRAPPER,
+            params: Vec::new(), name_module: 0, name_init: false, ninit: 0, qual: Vec::new() });
+        let r = last(&ds);
+        let p64 = ptr_decl(&mut ds, INT64, b"Ptr{Int64}");
+        let p8 = ptr_decl(&mut ds, INT8, b"Ptr{Int8}");
+        let mut fs: Vec<Value> = Vec::new();
+        fs.push(Value::Int8(1));
+        fs.push(Value::Int(2));
+        let mut h: Vec<Cell> = Vec::new();
+        h.push(Cell { decl: r, name: b"R".to_vec(), fields: fs });
+        let p = ptr_v(p64, Some(0), 0, b"Ptr{Int64}");
+        let q = ptr_v(p8, Some(0), 0, b"Ptr{Int8}");
+        let r0 = Value::Ref(r, 0, Box::new(b"R".to_vec()));
+        expect_that_pure!(log, objref(&ds, &h, p64, b"Ptr{Int64}".to_vec(), &r0), eq(Outcome::Ok(p.clone())));
+        expect_that_pure!(log, load(&at_args(&p, 2), &ds, &h), eq(Outcome::Ok(Value::Int(2))));
+        expect_that_pure!(log, load(&at_args(&q, 1), &ds, &h), eq(Outcome::Ok(Value::Int8(1))));
+        expect_that_pure!(log, load(&at_args(&p, 1), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        expect_that_pure!(log, load(&at_args(&q, 2), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        expect_that_pure!(log, load(&at_args(&p, 3), &ds, &h), eq(Outcome::Thrown(Exception::Refused(4828))));
+        expect_that_pure!(log, store(&set_args(&p, Value::Int(77), 2), &ds, &mut h), eq(Outcome::Ok(p.clone())));
+        expect_that_pure!(log, field_of(&h, 1), eq(Value::Int(77)));
+        expect_that_pure!(log, field_of(&h, 0), eq(Value::Int8(1)));
+        expect_that_pure!(log, store(&set_args(&q, Value::Int8(5), 1), &ds, &mut h), eq(Outcome::Ok(q.clone())));
+        expect_that_pure!(log, field_of(&h, 0), eq(Value::Int8(5)));
+        expect_that_pure!(log, field_of(&h, 1), eq(Value::Int(77)));
+        expect_that_pure!(log, store(&set_args(&q, Value::Int8(5), 2), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        Ok(())
+    }).finish()
+}
+
+/// `bitcast(T, x)` by the tree evaluator.
+fn tree_cast(st: &mut eval::eval::State, t: &Value, x: &Value) -> Outcome {
+    let mut two: Vec<Value> = Vec::new();
+    two.push(t.clone());
+    two.push(x.clone());
+    eval::eval::named_call(b"Core.Intrinsics.bitcast", two, st)
+}
+
+/// The tree evaluator's pointer casts ask its binding, as the machine's do (#3380 K2, the trees): a pointer
+/// into a cell to `UInt` or `Int` asks for the cell's digits, the stock ones a pure function of the handle,
+/// another binding's its own; a reply that isn't a number the listed binding answers as 0, as its stream
+/// does (`Foreign.feed`). A pointer into no cell asks nothing. The tests compare integers, never show them.
+#[test]
+#[partial]
+fn the_tree_evaluator_asks_for_a_pointer_s_integer() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let u64t = ty(UINT64, b"UInt64");
+        let i64t = ty(INT64, b"Int64");
+        // 0: the stock answers; 1: another binding's digits, 2^40; 2: a reply that isn't a number, so 0.
+        for which in 0..3u32 {
+            let (ds, d) = ptr_defs();
+            let mut asks: Vec<Reply> = Vec::new();
+            if which == 1 {
+                asks.push(Reply::Number(1099511627776));
+                asks.push(Reply::Number(1099511627776));
+            } else if which == 2 {
+                asks.push(Reply::Unmapped);
+            }
+            let seals = eval::process::start_seals(start_defs().decls.len());
+            let mut st = eval::eval::State { globals: Vec::new(), binding: Listed::new(Vec::new(), asks), defs: ds, heap: heap(d[0]),
+                at: eval::process::START_VERSION, version: eval::process::START_VERSION, seals };
+            let q = ptr_v(d[1], Some(0), 8, b"Ptr{Int64}");
+            let off = ptr_v(d[1], None, 8, b"Ptr{Int64}");
+            if which == 0 {
+                let base = eval::foreign::digits(0);
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &q), eq(Outcome::Ok(Value::UInt64(base + 8))));
+                expect_that_pure!(log, tree_cast(&mut st, &i64t, &q), eq(Outcome::Ok(Value::Int(base + 8))));
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &off), eq(Outcome::Ok(Value::UInt64(8))));
+            } else if which == 1 {
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &q), eq(Outcome::Ok(Value::UInt64(1099511627784))));
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &off), eq(Outcome::Ok(Value::UInt64(8))));
+                expect_that_pure!(log, st.binding.asks.len(), eq(1));
+                expect_that_pure!(log, tree_cast(&mut st, &i64t, &q), eq(Outcome::Ok(Value::Int(1099511627784))));
+                expect_that_pure!(log, st.binding.asks.is_empty(), eq(true));
+            } else {
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &q), eq(Outcome::Ok(Value::UInt64(8))));
+                expect_that_pure!(log, st.binding.asks.is_empty(), eq(true));
+            }
+        }
+        Ok(())
+    }).finish()
+}

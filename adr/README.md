@@ -15,7 +15,7 @@ checks that every path an ADR names exists.
 
 | Number | Decision | Status |
 |---|---|---|
-| [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted |
+| [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted; condition 5 added 2026-12-30 (#3976) |
 | [0002](0002-prove-to-a-proxy-at-the-boundary/README.md) | Prove to a proxy at every boundary with the outside world; one thin host per real system | Accepted |
 | [0003](0003-build-our-own-surface/README.md) | Where Rattle's surface is thin, build our own clean library over its machinery | Accepted |
 | [0004](0004-strongest-marks/README.md) | Our own code carries the strongest marks it can prove | Accepted |
@@ -27,3 +27,4 @@ checks that every path an ADR names exists.
 | [0010](0010-foreign-call-environment/README.md) | Foreign calls resolve through eval's environment binding, each bound entry under a formal contract | Accepted; amended by its cases 0001–0008 |
 | [0011](0011-plain-tree-evaluators/README.md) | The tree evaluators (eval's and lowering's `reval`) are plain reference implementations, and never optimize | Accepted |
 | [0012](0012-external-specs-modeled-directly/README.md) | An external standard is modeled from the standard; Julia's library and its bindings are implementations of it that may diverge | Accepted |
+| [0013](0013-phase-names/README.md) | The pipeline's phases have identifier names, `{AgentNoun}Phase`, and a pass is named for its phase (`{Thing}{AgentNoun}Pass`); "compile" is kept for code generation | Accepted |
