@@ -1,0 +1,364 @@
+-- Every statement keeps the machine valid (#4391): the definitions, types and globals that it makes, the slots and
+-- values that it writes, and the exceptions that it catches.
+--
+-- - `fits_ctl`, `fits_sc`: what a step says next, a value to return, a frame to enter or an ask, is valid.
+-- - `rows-set`: a declaration that isn't a primitive builtin's may be replaced (`fill_struct` does).
+-- - `sound-s_step`: every statement whose literals are valid (`fits_st`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or, set, take, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Outcome, Exception, ok, thrown, nothing, int, bool, function, typ, ty_a, instance, refused, unsupported, type_error
+from Rattle.types.types use Node, Decl, Nominal
+from Rattle.types.specs.Show use valid_name, decl_name_shown
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind, pure
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Target, to_slot, to_global, Stmt
+use Rattle.ir.specs as i
+use Rattle.eval.specs.Params as pm
+from Rattle.types.specs use intern
+use Rattle.types.specs.Lemmas.Appends as ap
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Defs, Process, constant, typed
+from Rattle.eval.specs.Store use Version, newest, globals_of, modules_of, base_globals_of, heap_of, seals_of, defs_of, with_defs
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Reflect as rf
+from Rattle.eval.specs.EvalIr use Machine, Frame, with_process
+use Rattle.eval.specs.EvalIr as ev
+from Rattle.eval.specs.Lemmas.Valid use own, fits, fits_l, fits_o, fits_x, fits_ox, fits_ov, both0, both1
+from Rattle.eval.specs.Lemmas.ValidTable use Rows, Good, rows-grow, rows-set, not-own, own-new
+from Rattle.eval.specs.Lemmas.ValidProcess use convert_h-good, exception_value-fit
+from Rattle.eval.specs.Lemmas.ValidCalls use new_of-fit, new_ref-own, cell_fields-fit
+from Rattle.eval.specs.Lemmas.ValidStore use fits_ms, fits_gs, import_read-fit, ValidP, GoodP, module_declare-valid, module_define_const-valid, module_assign-valid, module_set_kind-valid, fits_k
+from Rattle.eval.specs.Lemmas.ValidModules use with_table, kind_blocks-fit, const_error-fit, const_error_in-fit
+from Rattle.eval.specs.Lemmas.ValidStep use fits_vo, fits_f, fits_s, ValidM, OkM, Sound, any, of_o, sound-step, sound-bind, sound-cond, sound-throw, sound-map, okm-cond, okm-opt,
+  fits_op, fits_ops, fits_st, sound-read, sound-reads, excs-fit, rs-append, rs-take, vo-at, put_slot-valid, put_value-valid, with_handling-valid
+from Rattle.eval.specs.Lemmas.ValidApply use fits_asked, fits_called, valid-process, rows-of, sound-args, sound-call_with, sound-rhs_with, top-fit
+
+-- ---- What a statement says next
+
+abbrev pub fits_ctl : ev.Control → Bool
+fits_ctl (ev.returned v) = fits v
+fits_ctl other = true
+
+abbrev pub fits_sc : ev.SControl → Bool
+fits_sc (ev.plain c) = fits_ctl c
+fits_sc (ev.s_call k fr dst) = fits_f fr
+fits_sc (ev.s_ask q dst) = fits_asked q
+
+-- ---- Values stored
+
+sound-stored : (k : ℕ) (v : Value) → fits v ≡ true → Sound fits_ctl (ev.stored k v)
+sound-stored k v hv m h = (refl, put_value-valid k v m hv h)
+
+after_bind-ok : (c : Bool) (r : Step ev.Control × Machine) → OkM fits_ctl r → OkM fits_ctl (ev.after_bind c r)
+after_bind-ok true r h = h
+after_bind-ok false r h = h
+
+go_on-fit : (o : Outcome) → fits_o o ≡ true → fits_s fits_ctl (ev.go_on o) ≡ true
+go_on-fit (ok v) h = refl
+go_on-fit (thrown e) h = h
+
+-- A step on the process alone.
+abbrev OkP : Step ev.Control × Process → Type 0
+OkP r = (fits_s fits_ctl r.0 ≡ true) × ValidP r.1
+
+okp-cond : (c : Bool) (x y : Step ev.Control × Process) → OkP x → OkP y → OkP (cond c x y)
+okp-cond true x y hx hy = hx
+okp-cond false x y hx hy = hy
+
+okp-opt : {X : Type 0} (o : Option X) (s : X → Step ev.Control × Process) (n : Step ev.Control × Process) → ((x : X) → o ≡ some x → OkP (s x)) → OkP n → OkP (elim o [ | some x ↦ s x | none ↦ n ])
+okp-opt (some x) s n hs hn = hs x refl
+okp-opt none s n hs hn = hn
+
+zoomed : (r : Step ev.Control × Process) (m : Machine) → OkP r → ValidM m → OkM fits_ctl (r.0, with_process r.1 m)
+zoomed r m hr h = (hr.0, (h.0, hr.1))
+
+typed_set-valid : (n : List ℕ) (k : ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → GoodP (rf.typed_set n k v p)
+typed_set-valid n k v p hv h = kept (rf.convert_h k v (defs_of p)) (convert_h-good k v (defs_of p) hv h.1.1.1.1)
+  where
+    kept : (r : Outcome × Defs) → Good r → GoodP (elim r.0 as (λ x. Outcome × Process) [
+      | ok w ↦ (ok w, pr.module_set_kind 0 n (typed k (some w)) (with_defs r.1 p)) | thrown e ↦ (thrown e, with_defs r.1 p) ])
+    kept (ok w, ds) hr = (hr.0, module_set_kind-valid 0 n (typed k (some w)) (with_defs ds p) hr.0 (with_table p ds hr.1 h))
+    kept (thrown e, ds) hr = (hr.0, with_table p ds hr.1 h)
+
+store_typed-valid : (n : List ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → GoodP (rf.store_typed n v p)
+store_typed-valid n v p hv h = elim (pr.checked_type (pr.find n (globals_of p))) as (λ o. pr.checked_type (pr.find n (globals_of p)) ≡ o → GoodP (rf.store_typed n v p)) [
+  | some k ↦ λ e. grind (e, typed_set-valid n k v p hv h)
+  | none ↦ λ e. grind (e, h) ] refl
+
+blocks-fit : (k : ℕ) (n : List ℕ) (us : List pr.UserModule) (e : Exception) → md.user_store_blocks k n us ≡ some e → fits_x e ≡ true
+blocks-fit k n us e q = grind (q, kind_blocks-fit)
+
+bound : (c : Bool) (r : Step ev.Control × Process) (m : Machine) → OkP r → ValidM m → OkM fits_ctl (ev.after_bind c (r.0, with_process r.1 m))
+bound c r m hr h = after_bind-ok c (r.0, with_process r.1 m) (zoomed r m hr h)
+
+abbrev main_store : Version → List ℕ → Value → Process → Step ev.Control × Process
+main_store w n v p = cond (pr.assignable (pr.find_at w n (globals_of p))) (done ev.next, pr.module_assign 0 n v p) (ev.go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)
+
+main_store-ok : (w : Version) (n : List ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → OkP (main_store w n v p)
+main_store-ok w n v p hv h = okp-cond (pr.assignable (pr.find_at w n (globals_of p))) (done ev.next, pr.module_assign 0 n v p) (ev.go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)
+  (refl, module_assign-valid 0 n v p hv h) (go_on-fit (rf.store_typed n v p).0 (store_typed-valid n v p hv h).0, (store_typed-valid n v p hv h).1)
+
+abbrev user_store : ℕ → List ℕ → Value → Process → Step ev.Control × Process
+user_store k n v p = elim (md.user_store_blocks k n (modules_of p)) [ | some e ↦ (stop e, p) | none ↦ (done ev.next, pr.module_assign k n v p) ]
+
+user_store-ok : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → OkP (user_store k n v p)
+user_store-ok k n v p hv h = okp-opt (md.user_store_blocks k n (modules_of p)) (λ e. (stop e, p)) (done ev.next, pr.module_assign k n v p)
+  (λ e q. (blocks-fit k n (modules_of p) e q, h)) (refl, module_assign-valid k n v p hv h)
+
+pub sound-store : (t : Target) (v : Value) → fits v ≡ true → Sound fits_ctl (ev.store t v)
+sound-store (to_slot s) v hv m h = (refl, put_slot-valid s (some v) m hv h)
+sound-store (to_global i.main n) v hv m h = bound (ev.fresh_main (ev.frame_at m) n v (Machine.process m)) (main_store (ev.frame_at m) n v (Machine.process m)) m (main_store-ok (ev.frame_at m) n v (Machine.process m) hv h.1) h
+sound-store (to_global (i.user k) n) v hv m h = bound (ev.fresh_user k n v (Machine.process m)) (user_store k n v (Machine.process m)) m (user_store-ok k n v (Machine.process m) hv h.1) h
+sound-store (to_global i.base n) v hv m h = (refl, h)
+sound-store (to_global i.core n) v hv m h = (refl, h)
+
+pub sound-deliver : (dst : ev.Dest) (v : Value) → fits v ≡ true → Sound fits_ctl (ev.deliver dst v)
+sound-deliver (ev.to_ssa k) v hv = sound-stored k v hv
+sound-deliver (ev.to_place t) v hv = sound-store t v hv
+
+pub sound-replied : (dst : ev.Dest) (o : Outcome) → fits_o o ≡ true → Sound fits_ctl (ev.replied dst o)
+sound-replied dst (ok v) h = sound-deliver dst v h
+sound-replied dst (thrown e) h = sound-throw fits_ctl e h
+
+sound-plain : (k : MS Machine ev.Control) → Sound fits_ctl k → Sound fits_sc (ev.plain_m k)
+sound-plain k hk = sound-map fits_ctl fits_sc ev.plain k (λ c h. h) hk
+
+sound-on_called : (dst : ev.Dest) (c : ev.Called) → fits_called c ≡ true → Sound fits_sc (ev.on_called dst c)
+sound-on_called dst (ev.ready v) h = sound-plain (ev.deliver dst v) (sound-deliver dst v h)
+sound-on_called dst (ev.enter k fr) h = λ m hm. (h, hm)
+sound-on_called dst (ev.asked q) h = λ m hm. (h, hm)
+
+-- ---- A function and its methods
+
+declared : (n : List ℕ) (k : ℕ) (q : List ℕ) (p : Process) → ValidP p → ValidP (with_defs (d.declare_defs (defs_of p) n q) p)
+declared n k q p h = with_table p (d.declare_defs (defs_of p) n q) (rows-grow (Defs.decls (defs_of p)) _ h.1.1.1.1) h
+
+make_base_fn-valid : (g : List ℕ) (p : Process) → ValidP p → ValidP (ev.make_base_fn g p)
+make_base_fn-valid g p h = module_define_const-valid 1 g (function (length (Defs.decls (defs_of p))) (bytes "Base." ++ g)) (with_defs (d.declare_defs (defs_of p) g []) p) (grind (own-new (Defs.decls (defs_of p)) h.1.1.1.1))
+  (declared g 0 [] p h)
+
+extend_error-fit : (k : pr.BindingKind) (cur : List ℕ) (us : List pr.UserModule) (bg : List pr.Global) → fits_ms us ≡ true → fits_gs bg ≡ true → fits_ox (md.extend_error k cur us bg) ≡ true
+extend_error-fit (pr.imported j n x) cur us bg hu hb = grind only (import_read-fit none j n us bg hu hb)
+extend_error-fit (constant v) cur us bg hu hb = refl
+extend_error-fit pr.declared cur us bg hu hb = refl
+extend_error-fit (typed k o) cur us bg hu hb = refl
+
+declare_imported-ok : (n : List ℕ) (p : Process) → ValidP p → OkP (ev.declare_imported n p)
+declare_imported-ok n p h = okp-opt (pr.cur_find n p) _ _ (λ k e. okp-opt (md.extend_error k (pr.module_shown (Process.current p) p) (modules_of p) (base_globals_of p)) _ _
+    (λ x q. okp-opt (ev.lacking k x) _ _ (λ g r. (refl, make_base_fn-valid g p h)) (ap fits_ox (sym q) ∙ extend_error-fit k _ _ _ h.1.1.0 h.1.0, h)) (refl, h)) (refl, h)
+
+-- What `declare_m` does in each of `binding_case`'s cases.
+abbrev declare_case : List ℕ → Process → ℕ → Step ev.Control × Process
+declare_case f p c = elim c [
+  | zero ↦ cond (ev.sees_type f p) (stop (refused 1513), p) (cond (not (eqb (length (ev.decl_qual f p)) 0) && not (valid_name f || eqb (get_or f 0 0) 35)) (stop (refused 1510), p)
+          (done ev.next, with_defs (d.declare_defs (defs_of p) f (ev.decl_qual f p))
+            (pr.cur_define_const f (function (length (Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p)))
+  | suc k ↦ cond (eqb k 0) (done ev.next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (ev.declare_imported f p)) ]
+
+abbrev declare_p : List ℕ → Process → Step ev.Control × Process
+declare_p f p = cond (ltb (length (Defs.decls (defs_of p))) (2 ^ 32) && ltb (suc (newest p)) (2 ^ 64)) (declare_case f p (d.binding_case (pr.cur_find f p))) (stop unsupported, p)
+
+declare_case-ok : (f : List ℕ) (p : Process) (c : ℕ) → ValidP p → OkP (declare_case f p c)
+declare_case-ok f p zero h = okp-cond (ev.sees_type f p) _ _ (refl, h) (okp-cond (not (eqb (length (ev.decl_qual f p)) 0) && not (valid_name f || eqb (get_or f 0 0) 35)) _ _ (refl, h)
+  (refl, with_table (pr.cur_define_const f (function (length (Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p) (d.declare_defs (defs_of p) f (ev.decl_qual f p)) (rows-grow (Defs.decls (defs_of p)) _ h.1.1.1.1)
+    (module_define_const-valid (Process.current p) f (function (length (Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p (grind (own-new (Defs.decls (defs_of p)) h.1.1.1.1)) h)))
+declare_case-ok f p (suc k) h = okp-cond (eqb k 0) _ _ (refl, h) (okp-cond (eqb k 1) _ _ (refl, h) (declare_imported-ok f p h))
+
+sound-declare : (n : List ℕ) → Sound fits_ctl (ev.declare_m n)
+sound-declare n m h = zoomed (declare_p n (Machine.process m)) m
+  (okp-cond (ltb (length (Defs.decls (defs_of (Machine.process m)))) (2 ^ 32) && ltb (suc (newest (Machine.process m))) (2 ^ 64)) _ _
+    (declare_case-ok n (Machine.process m) (d.binding_case (pr.cur_find n (Machine.process m))) h.1) (refl, h.1)) h
+
+-- The definitions with a method more: the same declarations, or more.
+put_defined-valid : (r : Defs × Bool) (p : Process) → Rows (Defs.decls r.0) → ValidP p → ValidP (ev.put_defined r p)
+put_defined-valid (ds, true) p hr h = with_table p ds hr h
+put_defined-valid (ds, false) p hr h = with_table p ds hr h
+
+define_defs-rows : (ds : Defs) (n : Node) (ts : List ℕ) (b : ℕ) (va : Bool) (v : ℕ) → Rows (Defs.decls ds) → Rows (Defs.decls (d.define_defs ds n ts b va v).0)
+define_defs-rows ds n ts b va v h = grind (h)
+
+def_put-rows : (o : Option ℕ) (b v : ℕ) (ds : Defs) → Rows (Defs.decls ds) → Rows (Defs.decls (pm.def_put o b v ds).0)
+def_put-rows o b v ds h = grind (h)
+
+def_entry-rows : (tvs : List Value) (r : _) (b v : ℕ) (ds : Defs) → Rows r.1.1 → Rows (Defs.decls (pm.def_entry tvs r b v ds).0)
+def_entry-rows tvs r b v ds h = grind (h, def_put-rows)
+
+def_args-rows : (tvs : List Value) (r : _) (fh b : ℕ) (va : Bool) (v : ℕ) (ds : Defs) → Rows (Defs.decls ds) → Rows (Defs.decls (pm.def_args tvs r fh b va v ds).0)
+def_args-rows tvs (done xs, g) fh b va v ds h = def_entry-rows tvs _ b v (pm.with_g g ds) (ap.apply_tuple_g-grows Rows rows-grow pm.FUEL [] (Defs.tvars ds) (fh ∷ take (cond va (length xs - 1) (length xs)) xs)
+  (cond (va && ltb 0 (length xs)) (get_elem? xs (length xs - 1)) none) (Defs.store ds, Defs.decls ds, g) h)
+def_args-rows tvs (stop e, g) fh b va v ds h = h
+
+define_open-rows : (ds : Defs) (c : Node) (vs tvs : List Value) (b : ℕ) (va : Bool) (v : ℕ) → Rows (Defs.decls ds) → Rows (Defs.decls (pm.define_open ds c vs tvs b va v).0)
+define_open-rows ds c vs tvs b va v h = grind (h, def_args-rows)
+
+-- A method defined on the types `vs`: refused, or a row of the method table more.
+abbrev vals_p : Node → List Value → ℕ → Bool → Process → Step ev.Control × Process
+vals_p dl vs b va p = elim (d.type_handles vs []) [
+    | some hs ↦ (cond (d.define_defs (defs_of p) dl hs b va (newest p)).1 (done ev.next) (stop unsupported),
+        ev.put_defined (d.define_defs (defs_of p) dl hs b va (newest p)) p)
+    | none ↦ (cond (pm.define_open (defs_of p) dl vs [] b va (newest p)).1 (done ev.next) (stop (refused 1516)),
+        ev.put_defined (pm.define_open (defs_of p) dl vs [] b va (newest p)) p)
+  ]
+
+either : (c : Bool) (e : Exception) → fits_x e ≡ true → fits_s fits_ctl (cond c (done ev.next) (stop e)) ≡ true
+either true e h = refl
+either false e h = h
+
+vals_p-ok : (dl : Node) (vs : List Value) (b : ℕ) (va : Bool) (p : Process) → ValidP p → OkP (vals_p dl vs b va p)
+vals_p-ok dl vs b va p h = okp-opt (d.type_handles vs []) _ _
+  (λ hs e. (either (d.define_defs (defs_of p) dl hs b va (newest p)).1 unsupported refl, put_defined-valid (d.define_defs (defs_of p) dl hs b va (newest p)) p (define_defs-rows (defs_of p) dl hs b va (newest p) h.1.1.1.1) h))
+  (either (pm.define_open (defs_of p) dl vs [] b va (newest p)).1 (refused 1516) refl,
+    put_defined-valid (pm.define_open (defs_of p) dl vs [] b va (newest p)) p (define_open-rows (defs_of p) dl vs [] b va (newest p) h.1.1.1.1) h)
+
+sound-define_vals : (e : Exception) (dl : Node) (vs : List Value) (b : ℕ) (va : Bool) → fits_x e ≡ true → Sound fits_ctl (ev.define_vals e dl vs b va)
+sound-define_vals e dl vs b va he m h = okm-cond fits_ctl (ev.reached dl vs va (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m))) _ _
+  (zoomed (vals_p dl vs b va (Machine.process m)) m (vals_p-ok dl vs b va (Machine.process m) h.1) h) (he, h)
+
+sound-define_wvals : (dl : Node) (vs ws : List Value) (b : ℕ) (va : Bool) → Sound fits_ctl (ev.define_wvals dl vs ws b va)
+sound-define_wvals dl vs ws b va m h = okm-cond fits_ctl (ev.reached dl vs va (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m))) _ _
+  (either (pm.define_open (defs_of (Machine.process m)) dl vs ws b va (newest (Machine.process m))).1 (refused 1505) refl,
+    (h.0, put_defined-valid (pm.define_open (defs_of (Machine.process m)) dl vs ws b va (newest (Machine.process m))) (Machine.process m)
+      (define_open-rows (defs_of (Machine.process m)) dl vs ws b va (newest (Machine.process m)) (rows-of m h)) h.1))
+  (refl, h)
+
+sound-define_gvals : (e : Exception) (k : ℕ) (vs ws : List Value) (b : ℕ) (va : Bool) → fits_x e ≡ true → Sound fits_ctl (ev.define_gvals e k vs ws b va)
+sound-define_gvals e k [] ws b va he m h = (he, h)
+sound-define_gvals e k (v ∷ vs) ws b va he m h =
+  (either (pm.define_gopen (defs_of (Machine.process m)) k vs ws b va (newest (Machine.process m))).1 e he,
+    (h.0, put_defined-valid (pm.define_gopen (defs_of (Machine.process m)) k vs ws b va (newest (Machine.process m))) (Machine.process m)
+      (def_args-rows ws (pm.g_handles vs [] (Defs.g (defs_of (Machine.process m)))) k b va (newest (Machine.process m)) (defs_of (Machine.process m)) (rows-of m h)) h.1))
+
+sound-define_typed : (vs : List Value) (b : ℕ) (va : Bool) → Sound fits_ctl (ev.define_typed vs b va)
+sound-define_typed vs b va m h = okm-opt fits_ctl (ev.typed_callee vs (defs_of (Machine.process m))) _ _ (λ c e. sound-define_vals unsupported c (drop 1 vs) b va refl m h)
+  (okm-opt fits_ctl (ev.open_callee vs (defs_of (Machine.process m))) _ _ (λ k e. sound-define_gvals (refused 1521) k vs [] b va refl m h) (refl, h))
+
+sound-define_wtyped : (vs ws : List Value) (b : ℕ) (va : Bool) → Sound fits_ctl (ev.define_wtyped vs ws b va)
+sound-define_wtyped vs ws b va m h = okm-opt fits_ctl (ev.typed_callee vs (defs_of (Machine.process m))) _ _ (λ c e. sound-define_wvals c (drop 1 vs) ws b va m h)
+  (okm-opt fits_ctl (ev.open_callee vs (defs_of (Machine.process m))) _ _ (λ k e. sound-define_gvals (refused 1505) k vs ws b va refl m h) (refl, h))
+
+sound-define_import : (ci : Code) (f : List ℕ) (ts : List Operand) (b : ℕ) (va : Bool) → fits_ops ts ≡ true → Sound fits_ctl (ev.define_import ci f ts b va)
+sound-define_import ci f ts b va ht m h = okm-opt fits_ctl (pr.cur_find f (Machine.process m)) _ _
+  (λ k e. okm-opt fits_ctl (md.fn_of (md.imp_value none k (modules_of (Machine.process m)) (base_globals_of (Machine.process m)))) _ _
+    (λ dl q. sound-args fits_ctl ci ts (λ vs. ev.define_vals (refused 1570) (Nominal dl) vs b va) ht (λ vs hv. sound-define_vals (refused 1570) (Nominal dl) vs b va refl) m h) (refl, h)) (refl, h)
+
+sound-define : (ci : Code) (f : List ℕ) (ts : List Operand) (b : ℕ) (va : Bool) → fits_ops ts ≡ true → Sound fits_ctl (ev.define_m ci f ts b va)
+sound-define ci f ts b va ht m h = okm-cond fits_ctl (eqb (length f) 0) _ _ (sound-args fits_ctl ci ts (λ vs. ev.define_typed vs b va) ht (λ vs hv. sound-define_typed vs b va) m h)
+  (okm-opt fits_ctl (d.callee_node (Defs.store (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m))) _ _
+    (λ c e. sound-args fits_ctl ci ts (λ vs. ev.define_vals unsupported c vs b va) ht (λ vs hv. sound-define_vals unsupported c vs b va refl) m h) (sound-define_import ci f ts b va ht m h))
+
+sound-define_where : (ci : Code) (f : List ℕ) (ts vs : List Operand) (b : ℕ) (va : Bool) → fits_ops ts ≡ true → fits_ops vs ≡ true → Sound fits_ctl (ev.define_where ci f ts vs b va)
+sound-define_where ci f ts vs b va ht hv m h = okm-cond fits_ctl (eqb (length f) 0) _ _
+  (sound-args fits_ctl ci ts (λ xs. bind (traverse (ev.read_m ci) vs) (λ ws. ev.define_wtyped xs ws b va)) ht
+    (λ xs hx. sound-args fits_ctl ci vs (λ ws. ev.define_wtyped xs ws b va) hv (λ ws hw. sound-define_wtyped xs ws b va)) m h)
+  (okm-opt fits_ctl (d.callee_node (Defs.store (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m))) _ _
+    (λ c e. sound-args fits_ctl ci ts (λ xs. bind (traverse (ev.read_m ci) vs) (λ ws. ev.define_wvals c xs ws b va)) ht
+      (λ xs hx. sound-args fits_ctl ci vs (λ ws. ev.define_wvals c xs ws b va) hv (λ ws hw. sound-define_wvals c xs ws b va)) m h) (refl, h))
+
+-- ---- Types, constants and globals
+
+declare_const-valid : (t : List ℕ) (x : Value) (p : Process) → fits x ≡ true → ValidP p → ValidP (pr.cur_declare_const t x p)
+declare_const-valid t x p hx h = module_define_const-valid (Process.current (pr.module_declare (Process.current p) t false p)) t x (pr.module_declare (Process.current p) t false p) hx
+  (module_declare-valid (Process.current p) t false p h)
+
+type_const-valid : (t : List ℕ) (x : Value) (p : Process) → fits x ≡ true → ValidP p → ValidP (ev.type_const t x p)
+type_const-valid t x p hx h = split (eqb (get_or t 0 0) 35)
+  where
+    split : (c : Bool) → ValidP (cond c (pr.cur_define_const t x p) (pr.cur_declare_const t x p))
+    split true = module_define_const-valid (Process.current p) t x p hx h
+    split false = declare_const-valid t x p hx h
+
+-- The definitions with the declaration `dc` more, and its type's node.
+abbrev one_more : Decl → Defs → Defs
+one_more dc ds = ev.with_decls (intern (Defs.store ds) (Nominal (length (Defs.decls ds)))).0 (Defs.decls ds ++ (dc ∷ [])) ds
+
+one_more-valid : (dc : Decl) (p : Process) → ValidP p → ValidP (with_defs (one_more dc (defs_of p)) p)
+one_more-valid dc p h = with_table p (one_more dc (defs_of p)) (rows-grow (Defs.decls (defs_of p)) dc h.1.1.1.1) h
+
+abbrev new_type_p : List ℕ → Decl → Process → Step ev.Control × Process
+new_type_p t dc p = cond (ltb (length (Defs.decls (defs_of p))) (2 ^ 32))
+     (cond (ltb (intern (Defs.store (defs_of p)) (Nominal (length (Defs.decls (defs_of p))))).1 (2 ^ 32))
+       (done ev.next, ev.type_const t (typ (ty_a (intern (Defs.store (defs_of p)) (Nominal (length (Defs.decls (defs_of p))))).1) (Decl.qual dc ++ decl_name_shown t)) (with_defs (one_more dc (defs_of p)) p))
+       (stop unsupported, with_defs (one_more dc (defs_of p)) p))
+    (stop unsupported, p)
+
+new_type_p-ok : (t : List ℕ) (dc : Decl) (p : Process) → ValidP p → OkP (new_type_p t dc p)
+new_type_p-ok t dc p h = okp-cond (ltb (length (Defs.decls (defs_of p))) (2 ^ 32)) _ _
+  (okp-cond (ltb (intern (Defs.store (defs_of p)) (Nominal (length (Defs.decls (defs_of p))))).1 (2 ^ 32)) _ _
+    (refl, type_const-valid t (typ (ty_a (intern (Defs.store (defs_of p)) (Nominal (length (Defs.decls (defs_of p))))).1) (Decl.qual dc ++ decl_name_shown t)) (with_defs (one_more dc (defs_of p)) p) refl (one_more-valid dc p h))
+    (refl, one_more-valid dc p h)) (refl, h)
+
+sound-new_type : (t : List ℕ) (dc : Decl) → Sound fits_ctl (ev.new_type t dc)
+sound-new_type t dc m h = okm-cond fits_ctl (valid_name t || eqb (get_or t 0 0) 35) _ _ (zoomed (new_type_p t dc (Machine.process m)) m (new_type_p-ok t dc (Machine.process m) h.1) h) (refl, h)
+
+sound-declared_type : (t : List ℕ) (dc : Decl) → Sound fits_ctl (ev.declared_type t dc)
+sound-declared_type t dc m h = okm-cond fits_ctl (d.bound_to (Defs.store (defs_of (Machine.process m))) (Defs.decls (defs_of (Machine.process m))) (d.homed (Process.current (Machine.process m)) dc) (pr.cur_find t (Machine.process m))) _ _ (refl, h)
+  (okm-cond fits_ctl (d.type_bindable (pr.cur_find t (Machine.process m))) _ _ (sound-new_type t (d.homed (Process.current (Machine.process m)) dc) m h) (refl, h))
+
+sound-reserved_type : (k : ℕ) (t : List ℕ) (dc : Decl) → Sound fits_ctl (ev.reserved_type k t dc)
+sound-reserved_type k t dc m h = okm-cond fits_ctl (ltb (length (Defs.decls (defs_of (Machine.process m)))) (2 ^ 32)) _ _
+  (okm-cond fits_ctl (ltb (intern (Defs.store (defs_of (Machine.process m))) (Nominal (length (Defs.decls (defs_of (Machine.process m)))))).1 (2 ^ 32)) _ _
+    (sound-stored k (typ (ty_a (intern (Defs.store (defs_of (Machine.process m))) (Nominal (length (Defs.decls (defs_of (Machine.process m)))))).1) (Decl.qual (d.homed (Process.current (Machine.process m)) dc) ++ decl_name_shown t)) refl
+      (with_process (with_defs (one_more (d.homed (Process.current (Machine.process m)) dc) (defs_of (Machine.process m))) (Machine.process m)) m) (more (d.homed (Process.current (Machine.process m)) dc)))
+    (refl, more (d.homed (Process.current (Machine.process m)) dc))) (refl, h)
+  where
+    more : (x : Decl) → ValidM (with_process (with_defs (one_more x (defs_of (Machine.process m))) (Machine.process m)) m)
+    more x = (h.0, one_more-valid x (Machine.process m) h.1)
+
+super_error-fit : (st : List Node) (ds : List Decl) (g : _) (v : Value) (t : List ℕ) → fits v ≡ true → fits_x (d.super_error st ds g v t) ≡ true
+super_error-fit st ds g v t h = grind (h)
+
+non_type-fit : (vs : List Value) (x : Value) → fits_l vs ≡ true → d.non_type vs ≡ some x → fits x ≡ true
+non_type-fit vs x h e = ap fits_ov (sym e) ∙ found vs h
+  where
+    found : (vs : List Value) → fits_l vs ≡ true → fits_ov (d.non_type vs) ≡ true
+    found [] h = refl
+    found (y ∷ ys) h = grind (h, found ys)
+
+sound-declare_type : (t : List ℕ) (v : Value) → fits v ≡ true → Sound fits_ctl (ev.declare_type_v t v)
+sound-declare_type t v hv m h = okm-opt fits_ctl (d.super_of (Defs.store (defs_of (Machine.process m))) (Defs.decls (defs_of (Machine.process m))) v) _ _
+  (λ s e. sound-declared_type t (d.abstract_decl t s (ev.decl_qual t (Machine.process m))) m h) (super_error-fit _ _ _ v t hv, h)
+
+sound-declare_struct : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value) → fits v ≡ true → fits_l vs ≡ true → Sound fits_ctl (ev.declare_struct_v t mu fs v vs)
+sound-declare_struct t mu fs v vs hv hs m h = okm-opt fits_ctl (d.super_of (Defs.store (defs_of (Machine.process m))) (Defs.decls (defs_of (Machine.process m))) v) _ _
+  (λ s e. okm-opt fits_ctl (d.type_handles vs []) _ _ (λ ks q. sound-declared_type t _ m h)
+    (okm-opt fits_ctl (d.non_type vs) _ _ (λ x q. (non_type-fit vs x hs q, h)) (refl, h))) (super_error-fit _ _ _ v t hv, h)
+
+sound-reserve_struct : (k : ℕ) (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) → fits v ≡ true → Sound fits_ctl (ev.reserve_struct_v k t mu fs v)
+sound-reserve_struct k t mu fs v hv m h = okm-opt fits_ctl (d.super_of (Defs.store (defs_of (Machine.process m))) (Defs.decls (defs_of (Machine.process m))) v) _ _
+  (λ s e. okm-cond fits_ctl (valid_name t && not (eqb (length fs) 0)) _ _ (sound-reserved_type k t _ m h) (refl, h)) (super_error-fit _ _ _ v t hv, h)
+
+sound-declare_const : (x : List ℕ) (v : Value) → fits v ≡ true → Sound fits_ctl (ev.declare_const_v x v)
+sound-declare_const x v hv m h = zoomed (cond (pr.constable (pr.cur_find x (Machine.process m))) (done ev.next, pr.cur_define_const x v (Machine.process m)) (stop (pr.cur_const_error x (pr.cur_find x (Machine.process m)) (Machine.process m)), Machine.process m)) m
+  (okp-cond (pr.constable (pr.cur_find x (Machine.process m))) _ _ (refl, module_define_const-valid (Process.current (Machine.process m)) x v (Machine.process m) hv h.1) (grind (const_error-fit, const_error_in-fit), h.1)) h
+
+declare_global_t-valid : (n : List ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → GoodP (rf.declare_global_t n v p)
+declare_global_t-valid n v p hv h = grind (hv, h, λ (k : ℕ). module_set_kind-valid 0 n (typed k none) p refl h)
+
+sound-declare_global : (x : List ℕ) (v : Value) → fits v ≡ true → Sound fits_ctl (ev.declare_global_v x v)
+sound-declare_global x v hv m h = zoomed (cond (eqb (Process.current (Machine.process m)) 0) (ev.go_on (rf.declare_global_t x v (Machine.process m)).0, (rf.declare_global_t x v (Machine.process m)).1) (stop (refused 1508), Machine.process m)) m
+  (okp-cond (eqb (Process.current (Machine.process m)) 0) (ev.go_on (rf.declare_global_t x v (Machine.process m)).0, (rf.declare_global_t x v (Machine.process m)).1) (stop (refused 1508), Machine.process m)
+  (go_on-fit (rf.declare_global_t x v (Machine.process m)).0 (declare_global_t-valid x v (Machine.process m) hv h.1).0, (declare_global_t-valid x v (Machine.process m) hv h.1).1) (refl, h.1)) h
+
+-- A type with parameters is a name, not a declaration: the rows stay.
+declare_params-good : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs ps : List Value) (ds : Defs) → fits_l vs ≡ true → Rows (Defs.decls ds)
+    → Good (pm.declare_params t mu fs v vs ps ds)
+declare_params-good t mu fs v vs ps ds hv h = grind (h, λ (x : Value). non_type-fit vs x hv)
+
+sound-declare_param : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs ps : List Value) → fits_l vs ≡ true → Sound fits_ctl (ev.declare_param_v t mu fs v vs ps)
+sound-declare_param t mu fs v vs ps hs m h = okm-cond fits_ctl (not (eqb (length (pr.cur_qual (Machine.process m))) 0)) _ _ (refl, h)
+  (okm-cond fits_ctl (pm.name_free (pr.cur_find t (Machine.process m))) _ _ (got (pm.declare_params t mu fs v vs ps (defs_of (Machine.process m))) (declare_params-good t mu fs v vs ps (defs_of (Machine.process m)) hs (rows-of m h))) (refl, h))
+  where
+    got : (r : Outcome × Defs) → Good r → OkM fits_ctl (elim r.0 as (λ x. Step ev.Control × Machine) [
+      | ok w ↦ (done ev.next, with_process (pr.cur_declare_const t w (with_defs r.1 (Machine.process m))) m)
+      | thrown e ↦ (stop e, with_process (with_defs r.1 (Machine.process m)) m) ])
+    got (ok w, ds) hr = (refl, (h.0, declare_const-valid t w (with_defs ds (Machine.process m)) hr.0 (with_table (Machine.process m) ds hr.1 h.1)))
+    got (thrown e, ds) hr = (hr.0, (h.0, with_table (Machine.process m) ds hr.1 h.1))
