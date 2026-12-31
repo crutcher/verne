@@ -1,0 +1,287 @@
+//! Effect inference (#3914, E4 of #3687; `specs/Effects.antt`): the marks proved of a body, each equal to its
+//! spec. Its first row is `world_stable` of a body each of whose statements keeps to its frame (no
+//! `latestworld`, no global assigned); its second, `quiet` and `effect_free` of a body each of whose
+//! statements acts on its frame alone (a move, a branch, a `return`, a slot's write, or a call of the builtin
+//! table's: `===`, `!==`, `tuple`); its fourth, `nothrow` of a body each of whose statements is calm under the
+//! definite-assignment certificate cached in its facts, checked again here (a slot read only where it is defined, a
+//! statement's value or a literal read, a branch on a literal `Bool`). Every mark it gives is sound
+//! (`lemmas/Infer.antt`, `infer-sound`).
+
+use eval::process::Process;
+use base::values::{same_bytes, Value};
+use crate::defined::{before, check, index, mem};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::{Basis, Effect, Mark, Rely, XCode, XStmt};
+
+ghost { use Rattle.passes.specs.Effects as fx };
+ghost { use Rattle.eval.specs.Lemmas.FrameRun as fr };
+
+/// Whether `st` keeps to its frame (eval's `frame_only`): no `latestworld`, no global assigned.
+fn frame_only(st: &XStmt) -> bool
+    ensures { result ≡ fr.frame_only st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Assign(t, _)) => match t {
+            Target::ToSlot(_) => true,
+            Target::ToGlobal(_, _) => false,
+        },
+        XStmt::Julia(Stmt::LatestWorld) => false,
+        _ => true,
+    }
+}
+
+/// Whether every statement of `code` keeps to its frame (`fx.all_frame_only`).
+fn all_frame_only(code: &[XStmt]) -> bool
+    ensures { result ≡ fx.all_frame_only code.now }
+{
+    for st in code {
+        if !frame_only(st) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `n` names a row of the builtin table (`fx.builtin_row`): `===`, `!==` or `tuple`.
+fn builtin_row(n: &[u8]) -> bool
+    ensures { result ≡ fx.builtin_row n.now }
+{
+    same_bytes(n, b"===") | same_bytes(n, b"!==") | same_bytes(n, b"tuple")
+}
+
+/// Whether a callee is a row of the builtin table, by Core's or Base's name (`fx.row_callee`).
+fn row_callee(f: &Operand) -> bool
+    ensures { result ≡ fx.row_callee f.now }
+{
+    match f {
+        Operand::Global(Module::Core, n) => builtin_row(n),
+        Operand::Global(Module::Base, n) => builtin_row(n),
+        _ => false,
+    }
+}
+
+/// Whether a call (its callee, then its arguments) is of a row of the builtin table (`fx.row_call`).
+fn row_call(xs: &[Operand]) -> bool
+    ensures { result ≡ fx.row_call xs.now }
+{
+    match xs.split_first() {
+        Some((f, _)) => row_callee(f),
+        None => false,
+    }
+}
+
+/// Whether `st` acts on its frame alone (`fx.pure_frame`): a move, a branch, a `return`, a slot cleared or
+/// tested, a value stored to a slot, a call of the builtin table's.
+fn pure_frame(st: &XStmt) -> bool
+    ensures { result ≡ fx.pure_frame st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Atom(_)) => true,
+        XStmt::Julia(Stmt::Goto(_)) => true,
+        XStmt::Julia(Stmt::GotoIfNot(_, _)) => true,
+        XStmt::Julia(Stmt::Ret(_)) => true,
+        XStmt::Julia(Stmt::Newvar(_)) => true,
+        XStmt::Julia(Stmt::Isdefined(_)) => true,
+        XStmt::Julia(Stmt::Call(xs)) => row_call(xs),
+        XStmt::Julia(Stmt::Assign(t, r)) => match t {
+            Target::ToSlot(_) => match r {
+                Rhs::Atom(_) => true,
+                Rhs::Call(xs) => row_call(xs),
+            },
+            Target::ToGlobal(_, _) => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether every statement of `code` acts on its frame alone (`fx.all_pure`).
+fn all_pure(code: &[XStmt]) -> bool
+    ensures { result ≡ fx.all_pure code.now }
+{
+    for st in code {
+        if !pure_frame(st) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether reading `y` throws nothing a handler catches when the slots `d` hold values (`fx.safe`): a slot of
+/// `d`, a statement's value or a literal.
+fn safe(d: &[usize], y: &Operand) -> bool
+    ensures { result ≡ fx.safe d.now y.now }
+{
+    match y {
+        Operand::Slot(n) => mem(index(*n), d),
+        Operand::Ssa(_) => true,
+        Operand::Literal(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `n` is `===` or `!==`, whose call on two arguments gives a `Bool` (`fx.egal_name`).
+fn egal_name(n: &[u8]) -> bool
+    ensures { result ≡ fx.egal_name n.now }
+{
+    same_bytes(n, b"===") | same_bytes(n, b"!==")
+}
+
+/// Whether a callee is `===` or `!==`, by Core's or Base's name (`fx.egal_callee`).
+fn egal_callee(f: &Operand) -> bool
+    ensures { result ≡ fx.egal_callee f.now }
+{
+    match f {
+        Operand::Global(Module::Core, n) => egal_name(n),
+        Operand::Global(Module::Base, n) => egal_name(n),
+        _ => false,
+    }
+}
+
+/// Whether a call (callee, then arguments) is of `===` or `!==` on two arguments (`fx.egal_shape`).
+fn egal_shape(xs: &[Operand]) -> bool
+    ensures { result ≡ fx.egal_shape xs.now }
+{
+    match xs.split_first() {
+        Some((f, r1)) => match r1.split_first() {
+            Some((_, r2)) => match r2.split_first() {
+                Some((_, r3)) => match r3.split_first() {
+                    Some(_) => false,
+                    None => egal_callee(f),
+                },
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether a call is of `===` or `!==` on two arguments that are safe when the slots `d` hold values
+/// (`fx.egal_call`).
+fn egal_call(d: &[usize], xs: &[Operand]) -> bool
+    ensures { result ≡ fx.egal_call d.now xs.now }
+{
+    match xs.split_first() {
+        Some((f, r1)) => match r1.split_first() {
+            Some((y1, r2)) => match r2.split_first() {
+                Some((y2, r3)) => match r3.split_first() {
+                    Some(_) => false,
+                    None => egal_callee(f) & safe(d, y1) & safe(d, y2),
+                },
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether `st` gives a `Bool` as its value (`fx.gives_bool`): an `isdefined`, or a call of `===` or `!==` on two
+/// arguments.
+fn gives_bool(st: &XStmt) -> bool
+    ensures { result ≡ fx.gives_bool st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Isdefined(_)) => true,
+        XStmt::Julia(Stmt::Call(xs)) => egal_shape(xs),
+        _ => false,
+    }
+}
+
+/// Whether statement `j` (from 1) of `code` gives a `Bool` (`fx.bool_at`).
+fn bool_at(code: &[XStmt], j: usize) -> bool
+    ensures { result ≡ fx.bool_at code.now j }
+{
+    if j == 0 {
+        return false;
+    }
+    if j - 1 < code.len() {
+        gives_bool(&code[j - 1])
+    } else {
+        false
+    }
+}
+
+/// Whether `st`, a statement of `code`, throws nothing a handler catches when the slots `d` hold values (`fx.calm`): a
+/// move, a `return` or a slot's store of a safe operand, a `goto`, a slot cleared or tested, a branch on a literal
+/// `Bool` or on the value of a statement that gives one, and a call of `===` or `!==` on two safe arguments.
+fn calm(code: &[XStmt], d: &[usize], st: &XStmt) -> bool
+    ensures { result ≡ fx.calm code.now d.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Atom(y)) => safe(d, y),
+        XStmt::Julia(Stmt::Ret(y)) => safe(d, y),
+        XStmt::Julia(Stmt::Assign(t, r)) => match t {
+            Target::ToSlot(_) => match r {
+                Rhs::Atom(y) => safe(d, y),
+                Rhs::Call(_) => false,
+            },
+            Target::ToGlobal(_, _) => false,
+        },
+        XStmt::Julia(Stmt::Goto(_)) => true,
+        XStmt::Julia(Stmt::Newvar(_)) => true,
+        XStmt::Julia(Stmt::Isdefined(_)) => true,
+        XStmt::Julia(Stmt::GotoIfNot(c, _)) => match c {
+            Operand::Literal(Value::Bool(_)) => true,
+            Operand::Ssa(j) => bool_at(code, *j),
+            _ => false,
+        },
+        XStmt::Julia(Stmt::Call(xs)) => egal_call(d, xs),
+        _ => false,
+    }
+}
+
+/// Whether every statement of `code` is calm with the slots `r` calls defined before it (`fx.all_calm`, from
+/// statement 1).
+fn all_calm(r: &[Vec<usize>], code: &[XStmt]) -> bool
+    ensures { result ≡ fx.all_calm r.now code.now code.now 1 }
+{
+    let mut k: usize = 0;
+    while k < code.len() {
+        if !calm(code, &before(r, k + 1), &code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether `r` is a certificate for `x` under which every statement is calm (`fx.calm_body`).
+fn calm_body(x: &XCode, r: &[Vec<usize>]) -> bool
+    ensures { result ≡ fx.calm_body x.now r.now }
+{
+    check(x, r) && all_calm(r, &x.code)
+}
+
+/// The marks inferred of `x` in process `_p` at world `w` (`fx.infer`), each proved under any lawful reply,
+/// at `w`, reading nothing: `world_stable` when every statement keeps to its frame, then `quiet` and
+/// `effect_free` when every statement acts on the frame alone, then `nothrow` when every statement is calm under the
+/// defined slots cached in `x`'s facts (none claimed when there are none). The process is the context later rows read
+/// (the method table, for the meet over dispatch's candidates).
+pub fn infer(_p: &Process, w: u64, x: &XCode) -> Vec<Mark>
+    ensures { result ≡ fx.infer (fx.context _p.now w) x.now }
+{
+    let mut out: Vec<Mark> = Vec::new();
+    if all_frame_only(&x.code) {
+        let mut effects: Vec<Effect> = Vec::new();
+        effects.push(Effect::WorldStable);
+        out.push(Mark { basis: Basis::Proved, effects, rely: Rely::Lawful, world: w, reads: Vec::new() });
+    }
+    if all_pure(&x.code) {
+        let mut effects: Vec<Effect> = Vec::new();
+        effects.push(Effect::Quiet);
+        effects.push(Effect::EffectFree);
+        out.push(Mark { basis: Basis::Proved, effects, rely: Rely::Lawful, world: w, reads: Vec::new() });
+    }
+    let none: Vec<Vec<usize>> = Vec::new();
+    let calm = match &x.facts.defined_slots {
+        Some(r) => calm_body(x, r),
+        None => calm_body(x, &none),
+    };
+    if calm {
+        let mut effects: Vec<Effect> = Vec::new();
+        effects.push(Effect::Nothrow);
+        out.push(Mark { basis: Basis::Proved, effects, rely: Rely::Lawful, world: w, reads: Vec::new() });
+    }
+    out
+}
