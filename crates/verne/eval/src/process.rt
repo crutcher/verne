@@ -69,7 +69,8 @@ pub enum BindingKind {
     Declared,
     /// An explicit import (#2354): the module it reads from, by index, the name there, and whether it is
     /// `import`'s (`true`: its function may be extended) or `using M: x`'s.
-    Imported(u32, Vec<u8>, bool),
+    /// The final field is the immediate source module name for assignment errors.
+    Imported(u32, Vec<u8>, bool, Option<Vec<u8>>),
     /// A global (#2351, #3728): its type's handle, `Any`'s unless one was declared (`untyped`), and its value
     /// if it has one.
     Typed(u32, Option<Value>),
@@ -89,7 +90,7 @@ impl Model for BindingKind {
 pub enum PartKind {
     Declared,
     Constant(Value),
-    Imported(u32, Vec<u8>, bool),
+    Imported(u32, Vec<u8>, bool, Option<Vec<u8>>),
     Typed(u32),
 }
 
@@ -145,7 +146,7 @@ pub fn split(k: BindingKind) -> (PartKind, Option<Value>)
     match k {
         BindingKind::Declared => (PartKind::Declared, None),
         BindingKind::Constant(v) => (PartKind::Constant(v), None),
-        BindingKind::Imported(j, m, x) => (PartKind::Imported(j, m, x), None),
+        BindingKind::Imported(j, m, x, via) => (PartKind::Imported(j, m, x, via), None),
         BindingKind::Typed(h, ov) => (PartKind::Typed(h), ov),
     }
 }
@@ -161,7 +162,7 @@ pub fn join(q: PartKind, c: Option<Value>) -> BindingKind
             None => BindingKind::Declared,
         },
         PartKind::Constant(v) => BindingKind::Constant(v),
-        PartKind::Imported(j, m, x) => BindingKind::Imported(j, m, x),
+        PartKind::Imported(j, m, x, via) => BindingKind::Imported(j, m, x, via),
         PartKind::Typed(h) => BindingKind::Typed(h, c),
     }
 }
@@ -175,14 +176,14 @@ pub fn global_of(n: Vec<u8>, k: BindingKind) -> Global
 }
 
 /// Whether two partition kinds are one partition (`pr.same_part`, #2876): the same kind and restriction, a
-/// constant's value `===` the other, a global's type the same.
+/// constant's value `===` the other, a global's type the same, an import's binding (not the module it came by).
 pub fn same_part(a: &PartKind, b: &PartKind) -> bool
     ensures { result ≡ pr.same_part a.now b.now }
 {
     match (a, b) {
         (PartKind::Declared, PartKind::Declared) => true,
         (PartKind::Constant(x), PartKind::Constant(y)) => base::values::same(x, y),
-        (PartKind::Imported(j, m, x), PartKind::Imported(k, n, y)) => (*j == *k) & same(m, n) & ((*x & *y) | (!*x & !*y)),
+        (PartKind::Imported(j, m, x, _), PartKind::Imported(k, n, y, _)) => (*j == *k) & same(m, n) & ((*x & *y) | (!*x & !*y)),
         (PartKind::Typed(h), PartKind::Typed(k)) => *h == *k,
         _ => false,
     }
@@ -319,7 +320,7 @@ pub fn backdated(s: &Seen) -> bool
 {
     match s {
         Seen::Before(PartKind::Constant(_), _) => true,
-        Seen::Before(PartKind::Imported(_, _, _), _) => true,
+        Seen::Before(PartKind::Imported(_, _, _, _), _) => true,
         _ => false,
     }
 }
@@ -428,11 +429,20 @@ impl Model for Space {
     ghost Space = { λ publics users. record { publics = publics; users = users } };
 }
 
-/// A new module's (`pr.space0`): nothing declared, no user.
+/// Empty placeholder for an unused process (`pr.space0`).
 pub fn space0() -> Space
     ensures { result ≡ pr.space0 }
 {
     Space { publics: Vec::new(), users: Vec::new() }
+}
+
+/// A module starts by exporting its own name (`pr.module_space`).
+fn module_space(n: &[u8]) -> Space
+    ensures { result ≡ pr.module_space n.now }
+{
+    let mut publics: Vec<(Vec<u8>, bool)> = Vec::new();
+    publics.push((copy(n), true));
+    Space { publics, users: Vec::new() }
 }
 
 /// A module the program made (`pr.UserModule`, #2353): its name, its parent's index, its full name from the
@@ -972,7 +982,7 @@ pub fn start() -> Process
     let defs = start_defs();
     let seals = start_seals(defs.decls.len());
     Process {
-        store: Store { globals: module_globals(), base_globals: Vec::new(), modules: Vec::new(), defs, version: START_VERSION, seals, bodies: None, heap: Vec::new(), naming: gen0(), space: space0() },
+        store: Store { globals: module_globals(), base_globals: Vec::new(), modules: Vec::new(), defs, version: START_VERSION, seals, bodies: None, heap: Vec::new(), naming: gen0(), space: module_space(b"Main") },
         trace: Vec::new(),
         current: 0,
     }
@@ -1023,13 +1033,37 @@ pub fn held(k: BindingKind) -> Option<Value>
     match k {
         BindingKind::Constant(v) => Some(v),
         BindingKind::Declared => None,
-        BindingKind::Imported(_, _, _) => None,
+        BindingKind::Imported(_, _, _, _) => None,
         BindingKind::Typed(_, ov) => ov,
     }
 }
 
-/// Why a global can't be assigned (`pr.assign_error`, #656): a constant's is Julia's error; an import
-/// isn't supported yet.
+/// The spelling of the binding in the error, even after a rename.
+fn import_variable(nm: &[u8], n: &[u8]) -> Vec<u8>
+    ensures { result ≡ pr.import_variable nm.now n.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, b"cannot assign a value to imported variable ");
+    print::append(&mut m, nm);
+    print::append(&mut m, b".");
+    print::append(&mut m, n);
+    m
+}
+
+/// An assignment to a self-import has no suffix.
+pub fn import_assign(nm: &[u8], n: &[u8], via: &Option<Vec<u8>>) -> Exception
+    ensures { result ≡ pr.import_assign nm.now n.now via.now }
+{
+    if let Some(s) = via {
+        let mut m = import_variable(s, n);
+        print::append(&mut m, b" from module ");
+        print::append(&mut m, nm);
+        return Exception::ErrorException(m);
+    }
+    Exception::ErrorException(import_variable(nm, n))
+}
+
+/// Why a global in Main cannot be assigned (`pr.assign_error`, #656, #3054).
 pub fn assign_error(n: &[u8], k: &Option<BindingKind>) -> Exception
     ensures { result ≡ pr.assign_error n.now k.now }
 {
@@ -1042,7 +1076,7 @@ pub fn assign_error(n: &[u8], k: &Option<BindingKind>) -> Exception
             Exception::ErrorException(msg)
         }
         Some(BindingKind::Declared) => Exception::Refused(3501),
-        Some(BindingKind::Imported(_, _, _)) => Exception::Refused(3502),
+        Some(BindingKind::Imported(_, _, _, via)) => import_assign(b"Main", n, via),
         Some(BindingKind::Typed(_, _)) => Exception::Refused(3503),
         None => Exception::Refused(3504),
     }
@@ -1066,7 +1100,7 @@ pub fn assignable(k: Option<BindingKind>) -> bool
         None => true,
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => false,
-        Some(BindingKind::Imported(_, _, _)) => false,
+        Some(BindingKind::Imported(_, _, _, _)) => false,
         Some(BindingKind::Typed(h, _)) => h == ANY_HANDLE,
     }
 }
@@ -1079,7 +1113,7 @@ pub fn constable(k: &Option<BindingKind>) -> bool
         None => true,
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => true,
-        Some(BindingKind::Imported(_, _, _)) => false,
+        Some(BindingKind::Imported(_, _, _, _)) => false,
         Some(BindingKind::Typed(_, _)) => false,
     }
 }
@@ -1099,7 +1133,7 @@ pub fn const_error(n: &[u8], k: &Option<BindingKind>) -> Exception
         }
         Some(BindingKind::Constant(_)) => Exception::Refused(3505),
         Some(BindingKind::Declared) => Exception::Refused(3506),
-        Some(BindingKind::Imported(_, _, _)) => Exception::Refused(3507),
+        Some(BindingKind::Imported(_, _, _, _)) => Exception::Refused(3507),
         None => Exception::Refused(3508),
     }
 }
@@ -1176,7 +1210,7 @@ pub fn declared_kind(s: bool, k: &Option<BindingKind>) -> Option<BindingKind>
     let made = if s { untyped(None) } else { BindingKind::Declared };
     match k {
         None => Some(made),
-        Some(BindingKind::Imported(_, _, _)) => None,
+        Some(BindingKind::Imported(_, _, _, _)) => None,
         Some(BindingKind::Declared) => if s { Some(made) } else { None },
         Some(BindingKind::Constant(_)) => None,
         Some(BindingKind::Typed(_, _)) => None,
@@ -1206,7 +1240,7 @@ pub fn type_case(same_t: bool, k: &Option<BindingKind>) -> u64
         Some(BindingKind::Declared) => 0,
         Some(BindingKind::Typed(_, _)) => if same_t { 1 } else { 2 },
         Some(BindingKind::Constant(_)) => 2,
-        Some(BindingKind::Imported(_, _, _)) => 2,
+        Some(BindingKind::Imported(_, _, _, _)) => 2,
     }
 }
 
@@ -1221,7 +1255,7 @@ pub fn type_error_of(n: &[u8], k: &Option<BindingKind>) -> Exception
             base::print::append(&mut msg, n);
             base::print::append(&mut msg, b".");
         }
-        Some(BindingKind::Imported(_, _, _)) => {
+        Some(BindingKind::Imported(_, _, _, _)) => {
             base::print::append(&mut msg, b"cannot set type for imported binding Main.");
             base::print::append(&mut msg, n);
             base::print::append(&mut msg, b".");
@@ -1335,7 +1369,7 @@ pub fn new_module(p: &mut Process, n: &[u8], par: u32, bare: bool) -> Option<u32
                 print::append(&mut sh, n);
                 let mut gs: Vec<Global> = Vec::new();
                 gs.push(global_of(copy(n), BindingKind::Constant(Value::Module(k, Box::new(copy(&sh))))));
-                p.store.modules.push(UserModule { name: copy(n), parent: par, full: f, shown: sh, globals: gs, bare, space: space0() });
+                p.store.modules.push(UserModule { name: copy(n), parent: par, full: f, shown: sh, globals: gs, bare, space: module_space(n) });
                 Some(k)
             } else {
                 None
@@ -1751,7 +1785,7 @@ pub fn new_root(p: &mut Process, n: &[u8]) -> Option<u32>
         f.push(copy(n));
         let mut gs: Vec<Global> = Vec::new();
         gs.push(global_of(copy(n), BindingKind::Constant(Value::Module(k, Box::new(copy(n))))));
-        p.store.modules.push(UserModule { name: copy(n), parent: k, full: f, shown: copy(n), globals: gs, bare: false, space: space0() });
+        p.store.modules.push(UserModule { name: copy(n), parent: k, full: f, shown: copy(n), globals: gs, bare: false, space: module_space(n) });
         Some(k)
     } else {
         None
@@ -1938,7 +1972,7 @@ impl Show for BindingKind {
                 v.show(out);
             }
             BindingKind::Declared => out.push(b"declared"),
-            BindingKind::Imported(_, _, _) => out.push(b"imported"),
+            BindingKind::Imported(_, _, _, _) => out.push(b"imported"),
             BindingKind::Typed(h, ov) => {
                 out.push(b"typed ");
                 out.push_decimal(*h as u64);
