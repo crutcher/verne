@@ -262,6 +262,19 @@ A call through a global that holds a function no builtin runs (E4 layer 3b): the
 | `apply-fn`, `probe-types`, `s_fn-fn`, `user-call-fn`, `call-fn` | Dispatch's call of a function (`s_apply`, `s_fn`), and a call of Main's global that reads one whose declaration no builtin has (`op_decl` false), end so. |
 | `bound_reading`, `bound_readings`, `reads-defined`, `reads-typesonly` | Readings of bindings alone (no lookup) find the same in processes with the same `defined`, so a call that only interns types, grows the heap or tells keeps a mark's readings. |
 
+## Exported lemmas (`lemmas/ValidSlot.antt`, #4391)
+
+From "dispatch chose `f(x::Int64)`" to "slot `x` holds an `Int64`", for a method with a closed signature that isn't a
+vararg one.
+
+| Name | Says |
+|---|---|
+| `entered-int` | **A call that enters a method whose parameter `i` is declared `Int64` has an `int` in that slot.** Premises: the callee and the arguments are valid (`Valid`'s `fits_l`), and `CallOk`, `IntColumn`. |
+| `CallOk`, `IntColumn` | The call's store is well formed and has the types among the arguments, and nothing is below `Int64`; the chosen entry's signature has `Int64` at place `i`. |
+| `chosen-int`, `frame-int` | Its two halves: from dispatch's answer to the argument, and from there to the frame. |
+| `int-form`, `bool-form` | A valid value of declaration `Int64` is an `int`, one of `Bool` a `bool`. |
+| `start-leaf` | Nothing is below `Int64` in the table every process starts with. |
+
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
 What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.
