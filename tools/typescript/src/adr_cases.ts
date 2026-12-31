@@ -137,6 +137,13 @@ export function cases(): Case[] {
       what: "Blank lines change the indentation of a triple-quoted string",
       places: ["tests/conformance/run/known_differences.txt", "crates/verne/syntax/specs/Parse.antt"],
     },
+    {
+      n: "0015",
+      file: "0015-keyword-order.md",
+      issue: 3596,
+      what: "A keyword call reads earlier names too late",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
+    },
     // Its other places (lower's specs, the conformance test, known_differences.txt) come with #1448, which builds macros.
     {
       n: "0017",
