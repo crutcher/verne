@@ -7,7 +7,12 @@ the pipe), by the folder's default comparison modes, `paths frames untraced`, as
 ([`../compare_defaults.txt`](../compare_defaults.txt)).
 
 Verne's side is the failing binding (`eval::binding::Failing`, `Failing::new(Stream::Stdout, EPIPE)`):
-each write to stdout fails with that code. eval's tests run it on both evaluators
+each write to stdout fails with that code. That is its regime, `bd.fails_by` (its keep is `bd.failing`,
+#3910), which its `tell` is proved to keep. The claims below are theorems under it, in
+[`../run_check/proofs/BrokenPipe.antt`](../run_check/proofs/BrokenPipe.antt): a step told through it,
+heeded, whatever replies it was given, throws rc2's `IOError("write: broken pipe (EPIPE)", -32)` exactly
+when it writes to stdout, and the binding stays as it was, so each later write fails the same way
+(`broken-pipe-told`, from eval's `tell_trace`). eval's tests run it on both evaluators
 (`a_failed_write_throws_io_error`). Lowering runs these programs from source through it, heeding its
 answers (`advance_told`, #3370), on both evaluators, and checks that each ends in the exception its
 `.err`'s first line names (`broken_pipe_runs_end_as_rc2_reports`, in

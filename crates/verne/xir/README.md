@@ -21,7 +21,11 @@ pass's), or for the labelled linear form, which is `ir::linear`'s.
 | Item | What it is |
 |---|---|
 | `XStmt` | A statement of the stage's IR (`specs.XStmt`): `Julia(Stmt)`, a statement as lowering made it. `Show` shows it as `ir` does. |
-| `XCode` | The stage's code (`specs.XCode`): `code: Vec<XStmt>`, and `CodeInfo`'s other fields as they are (`slotnames`, `nargs`, `isva`, `site`). |
+| `XCode` | The stage's code (`specs.XCode`): `code: Vec<XStmt>`, `CodeInfo`'s other fields as they are (`slotnames`, `nargs`, `isva`, `site`), and `facts: Facts` (#4054). |
+| `Facts` | The analyses' results on one code (`specs.Facts`, #4054, layer 3; docs/design/phase-reification.md, 3.4): one `Option` an analysis of semantics' `phases::Analysis`, `None` when it wasn't computed or a transform dropped it: `effects` (the marks, #3912), `tail_position` (the places of the calls in tail position) and `defined_slots` (before each statement, the slots definitely defined). `Facts::none()` has none. |
+| `Mark` | What is proved of a body (`specs.Mark`, #3912, layer E3 of #3687): its `effects`, why (`basis`), the regime it holds under (`rely`), the `world` its proof read at, and what the proof read there (`reads`). A body's marks are its `facts.effects`. |
+| `Effect`, `Rely`, `Basis` | A mark's parts, by name: an effect of eval's effect record (`Nothrow`, `Quiet`, `EffectFree`, `HeapKept`, `Footprint`, `WorldStable`, `HandlersKept`); a regime (`Lawful`, `AllWrote`); a basis (`Proved`; #3913 adds claimed notes). What each says of a run is eval's. |
+| `Reading` | One thing a mark's proof read, with what it found, to be found again at a frame's world: `LookedUp(ct, entries)`, a method lookup (the call's type, a Stage A handle, as `dispatch` takes it) and the method table's entries it found, by index (none: a failed lookup; more than one: an ambiguity; an entry is never rewritten, so its index names one body for good); `ReadGlobal(module, name, first)`, a global and the first world of the partition found (none: a failed read). A mark keyed by a world alone would survive a callee's redefinition (#3707). |
 | `embed(ci)` | `CodeInfo` into the stage's IR, equal to `specs.embed`: each statement as `Julia`, the other fields moved. Linear, and copies no statement. |
 | `embed_all(cs)` | A program's method bodies into the stage's IR, equal to `specs.embed_all`: each embedded, in order. |
 | `erase(x)` | Back to `CodeInfo`, equal to `specs.erase`: each statement as its Julia meaning (`erase_stmt`), the other fields moved. |
@@ -43,7 +47,9 @@ condition beside it.
 | `erase-embed` | `erase (embed c) ≡ c`, for every `CodeInfo`: `erase` is `embed`'s left inverse (`erase-embed-code` on the statements). |
 | `erase_all-embed_all` | The same on a program's method bodies: `erase_all (embed_all bs) ≡ bs`. |
 | `embed-injective` | `embed a ≡ embed b → a ≡ b`. |
-| `embed-erase` | On the Julia subset, `embed (erase x) ≡ x` (`embed-erase-code` on the statements). |
+| `embed-erase`, `embed-erase-bare` | On the Julia subset, `embed (erase x) ≡ bare x`, the code with its facts dropped (`embed-erase-code` on the statements); so `embed (erase x) ≡ x` when `x` has no fact. |
+| `facts-embed`, `fact-embed`, `erase-facts`, `erase-bare`, `julia_only-facts`, `stmt_at-facts`, `well_formed-facts` | Facts have no Julia meaning (#4054, #3912): `embed` makes none, and `erase`, the Julia subset, statements by place and well-formedness don't read them. |
+| `fact-with`, `code-with`, `code-keep_only`, `erase-keep_only`, `fact-keep_only`, `fact-keep_only-kept`, `kept-fact`, `keep_only-sound` | The table's laws: a result set is found; `keep_only ks` (what a transform does to the analyses it doesn't preserve) leaves the statements, drops each result not in `ks` and keeps the rest unchanged, so it keeps `SoundFacts` for a soundness that doesn't read the facts. |
 | `embed-julia_only` | `embed`'s image is in the Julia subset (`embed-julia_code`). |
 | `embed-length`, `embed-at` | `embed` keeps the length, and statement `i` of the embedded code is `at_map julia` of statement `i`. |
 | `erase-length`, `erase-at` | The same for `erase`, with `at_map erase_stmt`. |
@@ -59,8 +65,9 @@ condition beside it.
   Both functions end and never panic.
 - **Tests:** `src/tests.rt` (`bazel test //crates/verne/xir:xir_test`) runs a method's hand-built
   code (a branch, slots, a vararg, a site) through `embed` and `erase` and gets it back field by field,
-  with `well_formed`'s verdict kept; checks that `embed` puts each statement in place as `Julia`; and that
-  `embed_all` keeps the bodies' order and fields.
+  with `well_formed`'s verdict kept; checks that `embed` puts each statement in place as `Julia`; that
+  `embed_all` keeps the bodies' order and fields; and that `embed` makes no mark and a marked body erases
+  to the code it came from.
 - **Laws:** [`laws`](laws) checks the round trip on lowering's output: every top-level statement of
   the run corpus with its method bodies, and 2000 generated programs.
 - **Runs alike after a round trip** (#1692), in the same package: on each evaluator, lowering's code

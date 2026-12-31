@@ -103,7 +103,8 @@ only the steps that failed.
 - **Changed an error enum, a value variant, or any type a driver matches on** (`IntError`, `Value`,
   `Exception`, ...): also build `//tests/drivers/...`. The difftest drivers match those types, and
   a missing arm otherwise fails the full presubmit late (B89, #2902's `NotBig`).
-- **Touched the cli, lowering's loading, or refusals:** build `//crates/verne/cli`, then run
+- **Touched the cli, lowering's loading, or refusals:** build `//crates/verne/cli/verne` (the binary;
+  `//crates/verne/cli` is only the library), then run
   `bun tools/typescript/src/binary_check.ts`. Neither the static presubmit nor the Bazel tests run it,
   and a coded refusal must print its `verne dev: exception:` line under `VERNE_DEV=1` (b99a, 2026-12-27).
 - **A refused program turning into a wrong answer is a regression.** `julia_tests.ts check` replays

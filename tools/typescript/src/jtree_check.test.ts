@@ -6,7 +6,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Leaf, Node, oneLine, PrintError, source, write } from "../lib/jtree.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
-import { fill, Gen, parseArgs, pyRepr } from "./jtree_check.ts";
+import { fill, Gen, parseArgs } from "./jtree_check.ts";
+import { pyRepr } from "../lib/pyrepr.ts";
 
 test("seed 1 draws the programs and layouts the Python tool drew", () => {
   // jtree_check_testdata/seed1.txt: the first 20 of Python's `Gen(random.Random(1))`, each as its tree

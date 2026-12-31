@@ -1,0 +1,461 @@
+-- What a pass has to preserve (#3908, a layer of #3687): one relation with a direction, `Passes p s A B`, from the code
+-- of one top-level statement to what a pass makes of it. "Input" is what the pass is given and "output" what it makes;
+-- every map goes from the output's numbers to the input's (`ProcessShift`). `Interaction`'s `Equivalent` is too strict
+-- for a pass that drops a cell: every cell is an exchange, and equivalent runs have equally many. The first programs are
+-- `Lemmas.PassRelation`'s.
+--
+-- - **Fewer cells** (`Fewer`): the output's exchanges are the input's, in order and shifted, without some of the
+--   allocations that were granted (`Dropped`); the shift gives no cell the number of a dropped one. A foreign call, a
+--   version's number, an ask for an address and a told event are never dropped.
+-- - **The bindings** (`Host p`): every binding that counts its cells beside its own state, and to which the
+--   numbers of cells and types that `p` hasn't mean nothing. `p` is the process that the program began in. To a shifted
+--   ask it gives the shifted reply, its own state being shifted with them (`act`). So **an address says nothing of the
+--   cell's number** (#3915): a binding may number addresses in the order in which they're asked (`Lemmas.PassRelation`'s
+--   `first_asked`), and a pass that drops a cell needs no proof that nothing asks for an address afterwards. A binding
+--   that makes an address from the cell's number (`fx.digits`), as the refusing one does, isn't one of these.
+-- - **The relation** (`Passes`), for every such binding, every state of it that holds no number which the output's start
+--   hasn't (`Held`), and all limits (`d` nested calls, `f` steps):
+--   - `does`: if the input ended (with a value, or an exception that a `catch` could have: `ended`) and was granted every
+--     cell, the output does the same (`Does`): fewer cells, the same ending, and **the same process and binding left
+--     behind**, shifted. So the next statement starts from `Does.after` as this one did from `begins`.
+--   - `ahead`: ended or not, the output tells the outside all that the input told before a cell was refused. A pass can't
+--     drop a write that a program does before it loops forever.
+--   - `behind`: the output tells nothing that the input doesn't, and the input ends if the output does, unless the input
+--     was refused a cell or is a program that Verne refuses (`stuck`).
+--   Reflexive (`passes-refl`), and it composes, so passes chain (`passes-trans`).
+-- - **Why steps may differ and depth may not:** `does` and `ahead` let the output take more steps (`f ≤ f'`), as how many a
+--   run takes is no part of what the outside sees. The depth is: past it a program gets a `StackOverflowError`. So where the
+--   input ends, and up to what it told, the output may nest no deeper. In `behind`, the input may need more of both.
+-- - **Why every cell granted:** a failed allocation is an answer of the binding, not a limit. Once it throws an
+--   `OutOfMemoryError` (#3601), a program may catch that, and a pass that drops the cell drops the error. So a pass
+--   assumes that allocations succeed. That is asked of the run and not of the binding, as a counting binding fails at its
+--   last cell. A cell that was refused isn't `Dropped` (`Lemmas.PassRelation`'s `refused-kept`).
+--   Today no run is refused one: eval gives up at 2^32 cells (`unsupported`), long before the counter does.
+--
+-- What a pass's own theorem has to assume, as `Passes` doesn't say it:
+-- - Both starts are ones that a run can reach. `Same` relates tables that no run makes, too: with a type before its own
+--   parts, which eval refuses, or with one type twice, of which a lookup finds the first and the shift may take the
+--   second. And the tables of `p` hold the types that every process has.
+-- - The method bodies of the two starts are related by the same pass. `Same` leaves them out, and a run doesn't change
+--   them. So nothing here relates two pieces of code, nor their facts (xir's `Facts`), which no run reads
+--   yet. The marks there hold types' numbers and `tail_position` holds statements' places: a pass that changes either has
+--   to change them there too, or drop the fact.
+--
+-- Not here:
+-- - An output that nests deeper where the input neither ends nor tells anything more (#4012): `while true end` passes to
+--   `f(); while true end`, which overflows at the last level.
+-- - The step from one statement to a program: that lowering the next statement from two processes of one state gives
+--   related code, and that neither lowered code nor what a run asks and tells holds a cell's or type's number that the
+--   process hasn't. Then the binding's state holds none either (`held-ask`, `held-tell`), so that the next statement may
+--   start from it.
+-- - Runs under a binding that isn't a `Host`, also where the program asks for no address.
+-- - The path of an uncaught exception (the machine's `flight`, #3825): it is made of statements' numbers, which a pass may
+--   change. `Ran` has the ending and leaves the path out.
+-- - A pass that adds cells or types: its map would be partial on both sides.
+-- - A pass that drops a definition: versions and the tables that a definition adds to are equal (`ProcessShift`).
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.Bool use Bool, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from native.List use length
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Mono use mono-inj
+from Rattle.base.types use values-ExceptionKind as ExceptionKind, Unsupported
+from Rattle.base.specs use Exception, ok, thrown, inexact_error, exception_kind
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.Store use heap_of
+from Rattle.eval.specs.Foreign use Reply, Ask
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.EvalIr use Answers, Result, finished, out_of_fuel, catchable, s_eval_ir_in_under
+from Rattle.eval.specs.HandleMap use cn_exc
+from Rattle.eval.specs.TypeMap use tn_exc
+from Rattle.eval.specs.Interaction use Exchange, asked, recorded
+from Rattle.eval.specs.ProcessShift use Shift, still, after, sh_ask, sh_reply, sh_event, sh_exchange, sh_exchange-still, sh_exchange-after,
+    sh_result, sh_result-still, sh_result-after, Same, same-refl, same-after, Agree, agree-refl, agree-after, agree-still,
+    Within, agree-within
+
+-- ---- Fewer cells
+
+-- The cell an exchange was granted: an allocation's, and none for every other exchange.
+abbrev pub cell_of : Exchange → Option ℕ
+cell_of (asked (fx.alloc x) (fx.granted h)) = some h
+cell_of x = none
+
+-- An exchange that a pass may drop: a granted allocation to whose cell the shift takes none of the output's. So the input
+-- neither passes such a cell on afterwards nor ends with it: what it does pass on is the output's, shifted.
+abbrev pub Dropped : Shift → Exchange → Type 0
+Dropped s x = (h : ℕ) × (cell_of x ≡ some h) × ((k : ℕ) → Shift.cells s k ≡ h → ⊥)
+
+-- The output's exchanges `ys` are the input's `xs` in order, each shifted, without the dropped ones.
+abbrev pub Fewer : Shift → List Exchange → List Exchange → Type 0
+Fewer s [] [] = Unit {0}
+Fewer s [] (y ∷ ys) = ⊥
+Fewer s (x ∷ xs) [] = Dropped s x × Fewer s xs []
+Fewer s (x ∷ xs) (y ∷ ys) = (Dropped s x × Fewer s xs (y ∷ ys)) ⊎ ((sh_exchange s y ≡ x) × Fewer s xs ys)
+
+pub fewer-refl : (xs : List Exchange) → Fewer still xs xs
+fewer-refl [] = tt
+fewer-refl (x ∷ xs) = inr (sh_exchange-still x, fewer-refl xs)
+
+-- An allocation dropped at the front, whatever is left of the output.
+pub fewer-drop : (s : Shift) (x : Exchange) (xs ys : List Exchange) → Dropped s x → Fewer s xs ys → Fewer s (x ∷ xs) ys
+fewer-drop s x xs [] h r = (h, r)
+fewer-drop s x xs (y ∷ ys) h r = inl (h, r)
+
+-- What the first pass drops, both drop; what the second drops, both drop where the first took it.
+dropped-first : (s u : Shift) (x : Exchange) → Dropped s x → Dropped (after u s) x
+dropped-first s u x (h, c, d) = (h, c, λ k e. d (Shift.cells u k) e)
+
+cell_of-shift : (s : Shift) (x : Exchange) → cell_of (sh_exchange s x) ≡ opt_map (Shift.cells s) (cell_of x)
+cell_of-shift s (asked (fx.alloc x) (fx.granted h)) = refl
+cell_of-shift s x = refl
+
+dropped-second : (s u : Shift) (y : Exchange) → Dropped u y → Dropped (after u s) (sh_exchange s y)
+dropped-second s u y (h, c, d) = (Shift.cells s h, cell_of-shift s y ∙ ap (opt_map (Shift.cells s)) c,
+  λ k e. d k (mono-inj (Shift.cells s) (Shift.cells-mono s) (Shift.cells u k) h e))
+
+-- `xs` to `ys` by `s`, then `ys` to `zs` by `u`.
+pub fewer-after : (s u : Shift) (xs ys zs : List Exchange) → Fewer s xs ys → Fewer u ys zs → Fewer (after u s) xs zs
+fewer-after s u [] [] [] a b = tt
+fewer-after s u [] [] (z ∷ zs) a b = elim b [ ]
+fewer-after s u [] (y ∷ ys) zs a b = elim a [ ]
+fewer-after s u (x ∷ xs) [] (z ∷ zs) a b = elim b [ ]
+fewer-after s u (x ∷ xs) [] [] a b = (dropped-first s u x a.0, fewer-after s u xs [] [] a.1 b)
+fewer-after s u (x ∷ xs) (y ∷ ys) [] (inl a) b = (dropped-first s u x a.0, fewer-after s u xs (y ∷ ys) [] a.1 b)
+fewer-after s u (x ∷ xs) (y ∷ ys) [] (inr a) b = (subst (Dropped (after u s)) a.0 (dropped-second s u y b.0), fewer-after s u xs ys [] a.1 b.1)
+fewer-after s u (x ∷ xs) (y ∷ ys) (z ∷ zs) (inl a) b = inl (dropped-first s u x a.0, fewer-after s u xs (y ∷ ys) (z ∷ zs) a.1 b)
+fewer-after s u (x ∷ xs) (y ∷ ys) (z ∷ zs) (inr a) (inl b) = inl (subst (Dropped (after u s)) a.0 (dropped-second s u y b.0), fewer-after s u xs ys (z ∷ zs) a.1 b.1)
+fewer-after s u (x ∷ xs) (y ∷ ys) (z ∷ zs) (inr a) (inr b) =
+  inr (sym (sh_exchange-after u s z) ∙ ap (sh_exchange s) b.0 ∙ a.0, fewer-after s u xs ys zs a.1 b.1)
+
+-- Fewer in one part of a run and then in the next, and back: a part of the output comes from a part of the input.
+pub fewer-append : (s : Shift) (xs ys us vs : List Exchange) → Fewer s xs ys → Fewer s us vs → Fewer s (xs ++ us) (ys ++ vs)
+fewer-append s [] [] us vs a b = b
+fewer-append s [] (y ∷ ys) us vs a b = elim a [ ]
+fewer-append s (x ∷ xs) [] us vs a b = fewer-drop s x (xs ++ us) vs a.0 (fewer-append s xs [] us vs a.1 b)
+fewer-append s (x ∷ xs) (y ∷ ys) us vs (inl a) b = inl (a.0, fewer-append s xs (y ∷ ys) us vs a.1 b)
+fewer-append s (x ∷ xs) (y ∷ ys) us vs (inr a) b = inr (a.0, fewer-append s xs ys us vs a.1 b)
+
+pub fewer-split : (s : Shift) (xs ys zs : List Exchange) → Fewer s xs (ys ++ zs) → (us vs : List Exchange) × (xs ≡ us ++ vs) × Fewer s us ys × Fewer s vs zs
+fewer-split s xs [] zs f = ([], xs, refl, tt, f)
+fewer-split s [] (y ∷ ys) zs f = elim f [ ]
+fewer-split s (x ∷ xs) (y ∷ ys) zs (inl f) = let r = fewer-split s xs (y ∷ ys) zs f.1 in (x ∷ r.0, r.1, ap (λ l. x ∷ l) r.2, inl (f.0, r.3), r.4)
+fewer-split s (x ∷ xs) (y ∷ ys) zs (inr f) = let r = fewer-split s xs ys zs f.1 in (x ∷ r.0, r.1, ap (λ l. x ∷ l) r.2, inr (f.0, r.3), r.4)
+
+-- And a part of the input goes to a part of the output.
+fewer-none : (s : Shift) (us vs : List Exchange) → Fewer s (us ++ vs) [] → Fewer s us [] × Fewer s vs []
+fewer-none s [] vs f = (tt, f)
+fewer-none s (x ∷ us) vs f = let r = fewer-none s us vs f.1 in ((f.0, r.0), r.1)
+
+pub fewer-cut : (s : Shift) (us vs zs : List Exchange) → Fewer s (us ++ vs) zs → (xs ys : List Exchange) × (zs ≡ xs ++ ys) × Fewer s us xs × Fewer s vs ys
+fewer-cut s [] vs zs f = ([], zs, refl, tt, f)
+fewer-cut s (x ∷ us) vs [] f = let r = fewer-none s (x ∷ us) vs f in ([], [], refl, r.0, r.1)
+fewer-cut s (x ∷ us) vs (z ∷ zs) (inl f) = let r = fewer-cut s us vs (z ∷ zs) f.1 in (r.0, r.1, r.2, fewer-drop s x us r.0 f.0 r.3, r.4)
+fewer-cut s (x ∷ us) vs (z ∷ zs) (inr f) = let r = fewer-cut s us vs zs f.1 in (z ∷ r.0, r.1, ap (λ l. z ∷ l) r.2, inr (f.0, r.3), r.4)
+
+-- ---- Every cell granted
+
+-- Whether an exchange isn't a failed allocation: what `Foreign.allocated` says of the reply, if it asked for a cell.
+abbrev pub cell_given : Exchange → Bool
+cell_given (asked (fx.alloc x) r) = fx.allocated r
+cell_given x = true
+
+abbrev pub all_granted : List Exchange → Bool
+all_granted [] = true
+all_granted (x ∷ xs) = cell_given x && all_granted xs
+
+cell_given-shift : (s : Shift) (x : Exchange) → cell_given (sh_exchange s x) ≡ cell_given x
+cell_given-shift s (asked (fx.alloc x) (fx.granted h)) = refl
+cell_given-shift s (asked (fx.alloc x) r) = refl
+cell_given-shift s x = refl
+
+-- The output was granted every cell it asked for, if the input was.
+pub fewer-granted : (s : Shift) (xs ys : List Exchange) → Fewer s xs ys → all_granted xs ≡ true → all_granted ys ≡ true
+fewer-granted s [] [] f h = refl
+fewer-granted s [] (y ∷ ys) f h = elim f [ ]
+fewer-granted s (x ∷ xs) [] f h = refl
+fewer-granted s (x ∷ xs) (y ∷ ys) (inl f) h = fewer-granted s xs (y ∷ ys) f.1 (grind (h))
+fewer-granted s (x ∷ xs) (y ∷ ys) (inr f) h =
+  let k : cell_given y ≡ true = sym (cell_given-shift s y) ∙ ap cell_given f.0 ∙ grind (h) in
+  let l = fewer-granted s xs ys f.1 (grind (h)) in
+  grind (k, l)
+
+fewer-refused : (s : Shift) (xs ys : List Exchange) → Fewer s xs ys → all_granted ys ≡ false → all_granted xs ≡ false
+fewer-refused s xs ys f h =
+  let at : (b : Bool) → all_granted xs ≡ b → all_granted xs ≡ false = λ b. elim b as (λ b. all_granted xs ≡ b → all_granted xs ≡ false) [
+    | true ↦ λ e. grind (fewer-granted s xs ys f e, h)
+    | false ↦ λ e. e ] in
+  at (all_granted xs) refl
+
+refused-append : (xs more : List Exchange) → all_granted xs ≡ false → all_granted (xs ++ more) ≡ false
+refused-append [] more h = grind (h)
+refused-append (x ∷ xs) more h =
+  elim (cell_given x) as (λ b. (b && all_granted xs) ≡ false → (b && all_granted (xs ++ more)) ≡ false) [
+    | true ↦ λ k. refused-append xs more k
+    | false ↦ λ k. refl ] h
+
+-- ---- Endings
+
+-- A run that ended, neither at a limit (fuel, depth, `exhausted`) nor by a refusal: with a value, or with an exception
+-- that a `catch` could have had.
+abbrev pub ended : Result → Bool
+ended (finished (ok v)) = true
+ended (finished (thrown e)) = catchable e
+ended out_of_fuel = false
+
+-- A run that ended at what Verne doesn't support, or that a binding refused. The limit on cells is one such, and asks
+-- nothing of the binding.
+abbrev pub refusal : ExceptionKind → Bool
+refusal Unsupported = true
+refusal k = false
+
+abbrev pub stuck : Result → Bool
+stuck (finished (thrown e)) = refusal (exception_kind e)
+stuck r = false
+
+catchable-cn : (f : ℕ → ℕ) (e : Exception) → catchable (cn_exc f e) ≡ catchable e
+catchable-cn f (inexact_error n v) = refl
+catchable-cn f e = refl
+
+catchable-tn : (s : Shift) (e : Exception) → catchable (tn_exc (Shift.types s) e) ≡ catchable e
+catchable-tn s (inexact_error n v) = refl
+catchable-tn s e = refl
+
+pub ended-shift : (s : Shift) (r : Result) → ended (sh_result s r) ≡ ended r
+ended-shift s (finished (ok v)) = refl
+ended-shift s (finished (thrown e)) = catchable-cn (Shift.cells s) (tn_exc (Shift.types s) e) ∙ catchable-tn s e
+ended-shift s out_of_fuel = refl
+
+-- ---- The bindings
+
+-- What a counting binding does beside counting: a model with its own state, to which the numbers of cells and types that
+-- `p` hasn't mean nothing. It answers every ask but an allocation, which the counter does (`answers`). A shift that keeps
+-- `p`'s acts on its states, so that a model may remember a cell it was given, or the cells whose addresses were asked.
+pub record Host (p : Process) : Type 1 where
+  pub T : Type 0
+  pub reply : T → Ask → Reply × T
+  pub tell : bd.Answer T
+  pub start : T
+  pub act : Shift → T → T
+  pub act-still : (t : T) → act still t ≡ t
+  pub act-after : (s u : Shift) (t : T) → act u (act s t) ≡ act (after s u) t
+  pub act-start : (s s' : Shift) → Agree p s s' → act s start ≡ act s' start
+  pub blind_ask : (s : Shift) → Agree p s still → (t : T) (q : Ask) → reply (act s t) (sh_ask s q) ≡ (sh_reply s (reply t q).0, act s (reply t q).1)
+  pub blind_tell : (s : Shift) → Agree p s still → (t : T) (e : Event) → tell (act s t) (sh_event s e) ≡ ((tell t e).0, act s (tell t e).1)
+
+-- A state holds no number that `q` hasn't: shifts that keep `p`'s and agree on `q` do the same to it.
+abbrev pub Held : {p : Process} (h : Host p) → Process → Host.T h → Type 0
+Held {p} h q t = (s s' : Shift) → Agree p s still → Agree p s' still → Agree q s s' → Host.act h s t ≡ Host.act h s' t
+
+pub held-start : {p : Process} (h : Host p) → Held h p (Host.start h)
+held-start h s s' k k' a = Host.act-start h s s' a
+
+-- **As a shift grows:** a state `x` that is `t` shifted by `s` stays that by every `s'` that agrees with `s` on `q`.
+pub held-on : {p : Process} (h : Host p) (q : Process) (t : Host.T h) → Held h q t → (s s' : Shift) → Agree p s still → Agree p s' still → Agree q s s'
+  → (x : Host.T h) → x ≡ Host.act h s t → x ≡ Host.act h s' t
+held-on h q t k s s' g g' a x e = e ∙ k s s' g g' a
+
+-- As the process grows: `r` has the numbers that `q` has.
+pub held-later : {p : Process} (h : Host p) (q r : Process) (t : Host.T h) → Within q r → Held h q t → Held h r t
+held-later h q r t w k s s' g g' a = k s s' g g' (agree-within q r s s' w a)
+
+-- And as the binding answers what holds no number that `q` hasn't: neither its next state nor its reply holds one.
+pub held-ask : {p : Process} (h : Host p) (q : Process) (t : Host.T h) (r : Ask) → Held h q t
+  → ((s s' : Shift) → Agree q s s' → sh_ask s r ≡ sh_ask s' r)
+  → Held h q (Host.reply h t r).1
+    × ((s s' : Shift) → Agree p s still → Agree p s' still → Agree q s s' → sh_reply s (Host.reply h t r).0 ≡ sh_reply s' (Host.reply h t r).0)
+held-ask {p} h q t r k n =
+  let both : (s s' : Shift) → Agree p s still → Agree p s' still → Agree q s s'
+      → (sh_reply s (Host.reply h t r).0, Host.act h s (Host.reply h t r).1) ≡ (sh_reply s' (Host.reply h t r).0, Host.act h s' (Host.reply h t r).1) = λ s s' g g' a.
+    sym (Host.blind_ask h s g t r) ∙ ap (λ x. Host.reply h x (sh_ask s r)) (k s s' g g' a) ∙ ap (Host.reply h (Host.act h s' t)) (n s s' a) ∙ Host.blind_ask h s' g' t r in
+  (λ s s' g g' a. ap (λ x. x.1) (both s s' g g' a), λ s s' g g' a. ap (λ x. x.0) (both s s' g g' a))
+
+pub held-tell : {p : Process} (h : Host p) (q : Process) (t : Host.T h) (e : Event) → Held h q t
+  → ((s s' : Shift) → Agree q s s' → sh_event s e ≡ sh_event s' e) → Held h q (Host.tell h t e).1
+held-tell h q t e k n s s' g g' a = ap (λ x. x.1)
+  (sym (Host.blind_tell h s g t e) ∙ ap (λ x. Host.tell h x (sh_event s e)) (k s s' g g' a) ∙ ap (Host.tell h (Host.act h s' t)) (n s s' a) ∙ Host.blind_tell h s' g' t e)
+
+-- ---- One statement's run
+
+-- Its code, and the process it starts in, method bodies included.
+pub record Side : Type 0 where
+  pub code : Code
+  pub start : Process
+
+pub record Ran (T : Type 0) : Type 0 where
+  pub ending : Result
+  pub process : Process
+  pub state : T
+  pub log : List Exchange
+
+-- An allocation is answered by counting, as `fx.counted` does, and any other ask by the model.
+abbrev pub counting : {T : Type 0} → (T → Ask → Reply × T) → fx.Answer (T × ℕ)
+counting r s (fx.alloc x) = ((fx.count s.1).0, (s.0, (fx.count s.1).1))
+counting r s (fx.call q) = ((r s.0 (fx.call q)).0, ((r s.0 (fx.call q)).1, s.1))
+counting r s (fx.world v) = ((r s.0 (fx.world v)).0, ((r s.0 (fx.world v)).1, s.1))
+counting r s (fx.resolve k) = ((r s.0 (fx.resolve k)).0, ((r s.0 (fx.resolve k)).1, s.1))
+counting r s (fx.address c) = ((r s.0 (fx.address c)).0, ((r s.0 (fx.address c)).1, s.1))
+
+-- The model beside the counter: a binding.
+abbrev pub answers : {p : Process} (h : Host p) → Answers (Host.T h × ℕ)
+answers h = (counting (Host.reply h), λ s e. ((Host.tell h s.0 e).0, ((Host.tell h s.0 e).1, s.1)))
+
+abbrev pub ran_of : {T : Type 0} → Result × Process × ((T × ℕ) × List Exchange) → Ran T
+ran_of r = record { ending = r.0; process = r.1; state = r.2.0.0; log = r.2.1 }
+
+-- With calls nesting `d` deep at most and `f` steps, from the model's state `t`. Cells are counted from the heap's end,
+-- since eval takes no other (`EvalIr.grant`).
+abbrev pub run : {p : Process} (h : Host p) → ℕ → ℕ → Side → Host.T h → Ran (Host.T h)
+run h d f A t = ran_of (s_eval_ir_in_under d (recorded (answers h)) f (Side.code A) (Side.start A) ((t, length (heap_of (Side.start A))), []))
+
+-- ---- The relation
+
+-- The output's run `b` does the same as the input's `a`, by a shift that agrees with the start's (`s`) on every number that
+-- the output had there. `B` is the output's side.
+pub record Does {p : Process} (h : Host p) (s : Shift) (B : Side) (a b : Ran (Host.T h)) : Type 0 where
+  pub shift : Shift
+  pub extends : Agree (Side.start B) shift s
+  pub began : Agree p shift still
+  pub fewer : Fewer shift (Ran.log a) (Ran.log b)
+  pub ending : sh_result shift (Ran.ending b) ≡ Ran.ending a
+  pub state : Ran.state a ≡ Host.act h shift (Ran.state b)
+  pub after : Same shift (Ran.process b) (Ran.process a)
+
+-- The output's run `b` begins with the input's exchanges `xs`.
+abbrev pub Told : {T : Type 0} → Shift → Side → List Exchange → Ran T → Type 0
+Told s B xs b = (u : Shift) × Agree (Side.start B) u s × (ys rest : List Exchange) × (Ran.log b ≡ ys ++ rest) × Fewer u xs ys
+
+-- The input's run `a` begins with all of the output's `b`, and ends or is refused if that is.
+abbrev pub Covers : {T : Type 0} → Shift → Side → Ran T → Ran T → Type 0
+Covers s B a b = (ended (Ran.ending b) ≡ true → ended (Ran.ending a) ≡ true) × (stuck (Ran.ending b) ≡ true → stuck (Ran.ending a) ≡ true)
+  × (u : Shift) × Agree (Side.start B) u s × (xs rest : List Exchange) × (Ran.log a ≡ xs ++ rest) × Fewer u xs (Ran.log b)
+
+abbrev pub Refused : {T : Type 0} → Ran T → Type 0
+Refused a = (all_granted (Ran.log a) ≡ false) ⊎ (stuck (Ran.ending a) ≡ true)
+
+-- `A` is the input and `B` the output, in a program that began in `p`, where the shift between their starts is `s`. The input's
+-- model starts in the output's state, shifted.
+pub record Passes (p : Process) (s : Shift) (A B : Side) : Type 1 where
+  pub begins : Same s (Side.start B) (Side.start A)
+  pub began : Agree p s still
+  pub does : (h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → ended (Ran.ending (run h d f A (Host.act h s t))) ≡ true
+    → all_granted (Ran.log (run h d f A (Host.act h s t))) ≡ true
+    → (f' : ℕ) × (f ≤ f') × Does h s B (run h d f A (Host.act h s t)) (run h d f' B t)
+  pub ahead : (h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) (xs more : List Exchange) → Ran.log (run h d f A (Host.act h s t)) ≡ xs ++ more
+    → all_granted xs ≡ true → (f' : ℕ) × (f ≤ f') × Told s B xs (run h d f' B t)
+  pub behind : (h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → (d' f' : ℕ) × (d ≤ d') × (f ≤ f')
+    × (Refused (run h d' f' A (Host.act h s t)) ⊎ Covers s B (run h d' f' A (Host.act h s t)) (run h d f B t))
+
+-- A pass whose output never needs more steps: `does` and `ahead` at the input's own limits.
+pub at-same-limits : (p : Process) (s : Shift) (A B : Side) → Same s (Side.start B) (Side.start A) → Agree p s still
+  → ((h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → ended (Ran.ending (run h d f A (Host.act h s t))) ≡ true
+      → all_granted (Ran.log (run h d f A (Host.act h s t))) ≡ true → Does h s B (run h d f A (Host.act h s t)) (run h d f B t))
+  → ((h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) (xs more : List Exchange) → Ran.log (run h d f A (Host.act h s t)) ≡ xs ++ more
+      → all_granted xs ≡ true → Told s B xs (run h d f B t))
+  → ((h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → (d' f' : ℕ) × (d ≤ d') × (f ≤ f')
+      × (Refused (run h d' f' A (Host.act h s t)) ⊎ Covers s B (run h d' f' A (Host.act h s t)) (run h d f B t)))
+  → Passes p s A B
+at-same-limits p s A B b g does ahead behind = record { begins = b; began = g;
+  does = λ h t k d f e a. (f, omega, does h t k d f e a);
+  ahead = λ h t k d f xs more l a. (f, omega, ahead h t k d f xs more l a);
+  behind = behind }
+
+-- ---- Reflexive
+
+pub no-more : (xs : List Exchange) → xs ≡ xs ++ []
+no-more [] = refl
+no-more (x ∷ xs) = ap (λ l. x ∷ l) (no-more xs)
+
+pub does-refl : {p : Process} (h : Host p) (B : Side) (b : Ran (Host.T h)) → Does h still B b b
+does-refl {p} h B b = record { shift = still; extends = agree-refl (Side.start B) still; began = agree-refl p still; fewer = fewer-refl (Ran.log b);
+  ending = sh_result-still (Ran.ending b); state = sym (Host.act-still h (Ran.state b)); after = same-refl (Ran.process b) }
+
+pub covers-refl : {T : Type 0} (B : Side) (b : Ran T) → Covers still B b b
+covers-refl B b = (λ e. e, λ e. e, still, agree-refl (Side.start B) still, Ran.log b, [], no-more (Ran.log b), fewer-refl (Ran.log b))
+
+pub passes-refl : (p : Process) (A : Side) → Passes p still A A
+passes-refl p A = record { begins = same-refl (Side.start A); began = agree-refl p still;
+  does = λ h t k d f e g. (f, omega, subst (λ w. Does h still A (run h d f A w) (run h d f A t)) (sym (Host.act-still h t)) (does-refl h A (run h d f A t)));
+  ahead = λ h t k d f xs more l g. (f, omega, (still, agree-refl (Side.start A) still, xs, more,
+    ap (λ w. Ran.log (run h d f A w)) (sym (Host.act-still h t)) ∙ l, fewer-refl xs));
+  behind = λ h t k d f. (d, f, omega, omega, inr (subst (λ w. Covers still A (run h d f A w) (run h d f A t)) (sym (Host.act-still h t)) (covers-refl A (run h d f A t)))) }
+
+-- ---- One pass after another
+
+-- `a` to `b` by one pass and `b` to `c` by the next, whose output's side is `C`.
+pub does-after : {p : Process} (h : Host p) (s u : Shift) (B C : Side) (a b c : Ran (Host.T h)) → Same u (Side.start C) (Side.start B)
+  → Does h s B a b → Does h u C b c → Does h (after u s) C a c
+does-after {p} h s u B C a b c m x y =
+  let s' = Does.shift x in
+  let u' = Does.shift y in
+  record {
+    shift = after u' s';
+    extends = agree-after u u' s s' (Side.start C) (Side.start B) m (Does.extends y) (Does.extends x);
+    began = agree-still p u' s' (Does.began y) (Does.began x);
+    fewer = fewer-after s' u' (Ran.log a) (Ran.log b) (Ran.log c) (Does.fewer x) (Does.fewer y);
+    ending = sym (sh_result-after u' s' (Ran.ending c)) ∙ ap (sh_result s') (Does.ending y) ∙ Does.ending x;
+    state = Does.state x ∙ ap (Host.act h s') (Does.state y) ∙ Host.act-after h u' s' (Ran.state c);
+    after = same-after u' s' (Ran.process c) (Ran.process b) (Ran.process a) (Does.after y) (Does.after x)
+  }
+
+-- The input's run covers the output's, or was refused, if both do so of the run between them.
+refused-after : {T : Type 0} (s : Shift) (B : Side) (a b : Ran T) → Refused a ⊎ Covers s B a b → Refused b → Refused a
+refused-after s B a b (inl r) x = r
+refused-after s B a b (inr (e, k, v, g, xs, rest, l, f)) (inl x) =
+  inl (ap all_granted l ∙ refused-append xs rest (fewer-refused v xs (Ran.log b) f x))
+refused-after s B a b (inr (e, k, v, g, xs, rest, l, f)) (inr x) = inr (k x)
+
+covers-after : {T : Type 0} (s u : Shift) (B C : Side) (a b c : Ran T) → Same u (Side.start C) (Side.start B)
+  → Covers s B a b → Covers u C b c → Covers (after u s) C a c
+covers-after s u B C a b c m (e, k, v, g, xs, rest, l, f) (e', k', v', g', ys, rest', l', f') =
+  let r = fewer-split v xs ys rest' (subst (Fewer v xs) l' f) in
+  (λ x. e (e' x), λ x. k (k' x), after v' v, agree-after u v' s v (Side.start C) (Side.start B) m g' g, r.0, r.1 ++ rest,
+   l ∙ ap (λ z. z ++ rest) r.2 ∙ append-append r.0 r.1 rest, fewer-after v v' r.0 ys (Ran.log c) r.3 f')
+  where
+    append-append : (l m n : List Exchange) → (l ++ m) ++ n ≡ l ++ (m ++ n)
+    append-append [] m n = refl
+    append-append (x ∷ l) m n = ap (λ z. x ∷ z) (append-append l m n)
+
+both-after : {T : Type 0} (s u : Shift) (B C : Side) (a b c : Ran T) → Same u (Side.start C) (Side.start B)
+  → Refused a ⊎ Covers s B a b → Refused b ⊎ Covers u C b c → Refused a ⊎ Covers (after u s) C a c
+both-after s u B C a b c m x (inl r) = inl (refused-after s B a b x r)
+both-after s u B C a b c m (inl r) (inr y) = inl r
+both-after s u B C a b c m (inr x) (inr y) = inr (covers-after s u B C a b c m x y)
+
+-- The state between the two passes holds no number that the process there hasn't.
+held-after : {p : Process} (h : Host p) (u : Shift) (q r : Process) → Same u q r → Agree p u still → (t : Host.T h) → Held h q t → Held h r (Host.act h u t)
+held-after {p} h u q r m b t k s s' g g' a = Host.act-after h u s t
+  ∙ k (after u s) (after u s') (agree-still p u s b g) (agree-still p u s' b g') (agree-after u u s' s q r m (agree-refl q u) a) ∙ sym (Host.act-after h u s' t)
+
+-- `A` to `B`, then `B` to `C`: the second pass is taken at the limits that the first one gives.
+pub passes-trans : (p : Process) (s u : Shift) (A B C : Side) → Passes p s A B → Passes p u B C → Passes p (after u s) A C
+passes-trans p s u A B C x y = let m = Passes.begins y in record {
+  begins = same-after u s (Side.start C) (Side.start B) (Side.start A) m (Passes.begins x);
+  began = agree-still p u s (Passes.began y) (Passes.began x);
+  does = λ h t k d f. subst (λ w. ended (Ran.ending (run h d f A w)) ≡ true → all_granted (Ran.log (run h d f A w)) ≡ true
+      → (f' : ℕ) × (f ≤ f') × Does h (after u s) C (run h d f A w) (run h d f' C t)) (Host.act-after h u s t)
+    (λ e g.
+      let v = Host.act h u t in
+      let one = Passes.does x h v (held-after h u (Side.start C) (Side.start B) m (Passes.began y) t k) d f e g in
+      let a = run h d f A (Host.act h s v) in
+      let b = run h d one.0 B v in
+      let q = one.2 in
+      let ends : ended (Ran.ending b) ≡ true = sym (ended-shift (Does.shift q) (Ran.ending b)) ∙ ap ended (Does.ending q) ∙ e in
+      let two = Passes.does y h t k d one.0 ends (fewer-granted (Does.shift q) (Ran.log a) (Ran.log b) (Does.fewer q) g) in
+      let l = one.1 in let l' = two.1 in
+      (two.0, omega, does-after h s u B C a b (run h d two.0 C t) m q two.2));
+  ahead = λ h t k d f xs more. subst (λ w. Ran.log (run h d f A w) ≡ xs ++ more → all_granted xs ≡ true
+      → (f' : ℕ) × (f ≤ f') × Told (after u s) C xs (run h d f' C t)) (Host.act-after h u s t)
+    (λ l g.
+      let (f1, le1, (v, a1, ys, rest, l1, w1)) = Passes.ahead x h (Host.act h u t) (held-after h u (Side.start C) (Side.start B) m (Passes.began y) t k) d f xs more l g in
+      let (f2, le2, (v', a2, zs, rest', l2, w2)) = Passes.ahead y h t k d f1 ys rest l1 (fewer-granted v xs ys w1 g) in
+      (f2, omega, (after v' v, agree-after u v' s v (Side.start C) (Side.start B) m a2 a1, zs, rest', l2, fewer-after v v' xs ys zs w1 w2)));
+  behind = λ h t k d f.
+    let (d1, f1, k1, l1, r1) = Passes.behind y h t k d f in
+    let (d2, f2, k2, l2, r2) = Passes.behind x h (Host.act h u t) (held-after h u (Side.start C) (Side.start B) m (Passes.began y) t k) d1 f1 in
+    (d2, f2, omega, omega, subst (λ w. Refused (run h d2 f2 A w) ⊎ Covers (after u s) C (run h d2 f2 A w) (run h d f C t)) (Host.act-after h u s t)
+      (both-after s u B C (run h d2 f2 A (Host.act h s (Host.act h u t))) (run h d1 f1 B (Host.act h u t)) (run h d f C t) m r2 r1))
+}
