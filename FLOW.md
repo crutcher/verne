@@ -202,6 +202,15 @@ coordinator agent should work to be more robust against this form of slippage"):
 - hardening its own tooling is part of the role: the merge queue, its resolvers, and cheap prechecks
   before the long presubmit. Why: batches kept slipping after a green presubmit, from resolver
   residue, stacks GitHub refused to merge, and table conflicts between parallel PRs.
+- speedups that keep what the build checks go first; a small, restorable churn is acceptable, with
+  the restore filed. A PR that speeds up the build or the tests goes to the head of the next batch
+  if no contract is weakened, no proof or test is dropped or made weaker, no coverage is lost, and
+  the same tests pass, compared by name; the lane checks its description for these before batching
+  it. Acceptable churn: other PRs rebased over moved tests, a conflict resolved in-batch, a test
+  reshaped, a small gap with an obvious way back, whose restore issue is ranked right behind it and
+  named in the landing post on #39. A large loss, or one with no clear way back, is held. Not at all
+  costs: we take process improvements, large ones above all, because they make all later work
+  cheaper (the maintainer, 2026-12-30, #4283).
  One branch of one's own ships
 with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or many of one's own.
 1. **Assemble** on a local branch from `origin/main`: `merge_queue.ts range --record PR...` gives
