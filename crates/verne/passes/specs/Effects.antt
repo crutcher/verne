@@ -1,0 +1,264 @@
+-- Effect inference (#3914, E4 of #3687's E-plan): what an `Effects` mark (xir's `Mark`) says of a body, and
+-- the marks the inference proves. The meaning is eval's: each effect a mark names is one of E2's
+-- conditions on how a call ends (`Rattle.eval.specs.Effects`), and a mark holds at a frame's world when
+-- every reading of its proof finds there what it found (`Marks`' `holds_at`, E3).
+--
+-- - **What an analysis reads** (`Context`): the process, whose method table and globals a call's readings
+--   name, and the world the code is prepared at.
+-- - **What a mark says** (`MarkSound`): each effect it names holds of every run of the body that starts
+--   where the mark holds (`Starts`), through every binding whose replies are in its regime (`regime_of`),
+--   with any table of bodies, at every depth and fuel (eval's `Has`). The effects of what a body tells
+--   and asks (`quiet`, `effect_free`, `footprint`) are stated through the recording binding (`recorded`),
+--   the rest through the binding itself. `world_stable` starts from anchored handlers, as a call's first
+--   frame is (eval's `Anchored`).
+-- - **Where `nothrow` starts** (`Entered`): the arguments' slots hold values and the frame has a place for each
+--   slot the body names, as a call's first frame does (eval's `entry_frame`).
+-- - **What is inferred** (`infer`), its first row: `world_stable` of a body each of whose statements keeps to
+--   its frame (`frame_only`: no `latestworld`, no global assigned), at the context's world, reading nothing.
+--   A callee's frame is its own, so this asks nothing of the bodies called (`has-world-frame`). The second:
+--   `quiet` and `effect_free` of a body each of whose statements acts on the frame alone (`pure_frame`), which
+--   enters no body, so asks nothing of the table (eval's `has-logged-at`, `has-effectfree-at`). The third: the
+--   builtin table (`builtin_row`), whose calls count as acting on the frame alone. The fourth: `nothrow` of a body
+--   each of whose statements reads only slots definite assignment calls defined there (`Defined`), a statement's
+--   value or a literal, and branches only on a literal `Bool` (`calm`): its certificate, cached in the body's
+--   facts, is checked again here, so the mark's proof needs nothing of the cache. The meet over dispatch's
+--   candidates and the fixpoint over a call graph are the next rows.
+from Prim.Native.Nat use ℕ, suc, ◌≤◌, ◌-◌
+from native.List use length, get_or, get_elem?
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.ir.specs use slot, ssa, literal
+from Rattle.base.specs use Value, bool
+from Rattle.ir.specs use Operand, global, core, base, call, atom, goto, gotoifnot, ret, newvar, isdefined, assign, to_slot, to_global, rhs_atom, rhs_call
+from Rattle.xir.specs use Facts
+from Rattle.passes.specs.Defined use mem, upto, before, check
+from Rattle.xir.specs use julia, XCode, XStmt, Mark, Effect, nothrow, quiet, effect_free, heap_kept, footprint, world_stable,
+    handlers_kept, Rely, lawful_rely, all_wrote_rely, proved, bare
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, any_handle
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, frame_at
+from Rattle.eval.specs.Interaction use Exchange, recorded
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Effects use Post, Has, NoThrow, Quiet, EffectFree, Footprint, WorldStable, InRegime
+from Rattle.eval.specs.Lemmas.Effects use HeapKept, HandlersKept, Anchored
+from Rattle.eval.specs.Lemmas.FrameRun use frame_only
+from Rattle.eval.specs.Marks use holds_at
+from Rattle.passes.specs use In
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from text.TextBytes use bytes
+
+-- ---- What an analysis reads
+
+-- What an interprocedural analysis reads besides the code (the design, 3.1): the process, whose method table
+-- and globals a reading names, and the world the code is prepared at.
+pub record Context : Type 0 where
+  pub process : Process
+  pub world : ℕ
+
+-- The context of process `p` at world `w`.
+abbrev pub context : Process → ℕ → Context
+context p w = record { process = p; world = w }
+
+-- ---- What a mark says
+
+-- A run of body `b` from `s` that starts where mark `m` of `x` holds: `b` is `x` but for its facts, every
+-- reading of `m`'s proof finds at the frame's world what it found, and the start meets `J`.
+abbrev pub Starts : {S : Type 0} → XCode → Mark → (Machine → Type 0) → Code → Machine × S → Type 0
+Starts x m J b s = (bare b ≡ bare x) × (holds_at (Machine.process s.0) (frame_at s.0) m ≡ true) × J s.0
+
+-- The replies a mark relies on, by its name: any lawful reply, or every write written.
+abbrev pub regime_of : {S : Type 0} → Rely → bd.Regime S
+regime_of lawful_rely = bd.lawful_regime
+regime_of all_wrote_rely = bd.all_wrote
+
+-- `Q` of every run of `x` that starts where `m` holds and `J`, through every binding in `m`'s regime, with any
+-- table of bodies, at every depth and fuel.
+abbrev pub Through : XCode → Mark → (Machine → Type 0) → ((S : Type 0) → Post S) → Type 1
+Through x m J Q = (S : Type 0) (fa : Answers S) (bs : Option (List Code)) → InRegime (regime_of (Mark.rely m)) fa.1
+  → Has fa bs (Starts x m J) (Q S)
+
+-- The same through the recording binding, for an effect on what a call tells and asks.
+abbrev pub ThroughLog : XCode → Mark → (Machine → Type 0) → ((S : Type 0) → Post (S × List Exchange)) → Type 1
+ThroughLog x m J Q = (S : Type 0) (fa : Answers S) (bs : Option (List Code)) → InRegime (regime_of (Mark.rely m)) fa.1
+  → Has (recorded fa) bs (Starts x m J) (Q S)
+
+-- No condition on the start.
+abbrev pub anywhere : Machine → Type 0
+anywhere n = Unit {0}
+
+-- Whether slot `k` (from 0) of the slots `l` holds a value.
+abbrev pub held_in : List (Option Value) → ℕ → Bool
+held_in l k = elim (get_or l k none) [ | some v ↦ true | none ↦ false ]
+
+-- Every slot of `d` holds a value in `fr`.
+abbrev pub Held : List ℕ → Frame → Type 0
+Held d fr = (k : ℕ) → mem k d ≡ true → held_in (Frame.slots fr) k ≡ true
+
+-- The frame has a place for each slot `x` names.
+abbrev pub Roomy : XCode → Frame → Type 0
+Roomy x fr = length (XCode.slotnames x) ≤ length (Frame.slots fr)
+
+-- Whether statement `st` gives a `Bool` as its value: an `isdefined`.
+abbrev pub gives_bool : XStmt → Bool
+gives_bool (julia (isdefined n)) = true
+gives_bool other = false
+
+-- Whether a statement, if there is one, gives a `Bool`.
+abbrev pub gives_at : Option XStmt → Bool
+gives_at (some st) = gives_bool st
+gives_at none = false
+
+-- Whether statement `j` (from 1) of `code` gives a `Bool`.
+abbrev pub bool_at : List XStmt → ℕ → Bool
+bool_at code j = cond (eqb j 0) false (gives_at (get_elem? code (j - 1)))
+
+-- Whether a statement's value is not there yet, or a `Bool`.
+abbrev pub none_or_bool : Option Value → Bool
+none_or_bool none = true
+none_or_bool (some (bool c)) = true
+none_or_bool (some other) = false
+
+-- The value of each statement of `x` that gives a `Bool` is not there yet, or a `Bool`.
+abbrev pub BoolVals : XCode → Frame → Type 0
+BoolVals x fr = (j : ℕ) → bool_at (XCode.code x) j ≡ true → none_or_bool (get_or (Frame.values fr) (j - 1) none) ≡ true
+
+-- **Where `nothrow` starts**: the arguments' slots of `x` hold values, the frame has a place for each of its slots, and
+-- no statement that gives a `Bool` holds anything else, as a call's first frame does (eval's `entry_frame`: the
+-- arguments, then the other slots undefined, and no statement's value).
+abbrev pub Entered : XCode → Machine → Type 0
+Entered x m = Held (upto (XCode.nargs x)) (Machine.frame m) × Roomy x (Machine.frame m) × BoolVals x (Machine.frame m)
+
+-- **What effect `e` of mark `m` says of body `x`**: eval's condition of that name, of every run from where `m`
+-- holds.
+abbrev pub EffectHolds : XCode → Mark → Effect → Type 1
+EffectHolds x m nothrow = Through x m (Entered x) (λ S. NoThrow {S = S})
+EffectHolds x m quiet = ThroughLog x m anywhere (λ S. Quiet {S = S})
+EffectHolds x m effect_free = ThroughLog x m anywhere (λ S. EffectFree {S = S})
+EffectHolds x m heap_kept = Through x m anywhere (λ S. HeapKept {S = S})
+EffectHolds x m footprint = ThroughLog x m anywhere (λ S. Footprint {S = S})
+EffectHolds x m world_stable = Through x m Anchored (λ S. WorldStable {S = S})
+EffectHolds x m handlers_kept = Through x m anywhere (λ S. HandlersKept {S = S})
+
+-- **A mark is sound for `x`** when every effect it names holds of `x`.
+abbrev pub MarkSound : XCode → Mark → Type 1
+MarkSound x m = (e : Effect) → In e (Mark.effects m) → EffectHolds x m e
+
+-- ---- What is inferred
+
+-- Whether every statement keeps to its frame.
+abbrev pub all_frame_only : List XStmt → Bool
+all_frame_only [] = true
+all_frame_only (st ∷ rest) = frame_only st && all_frame_only rest
+
+-- ---- The builtin table
+
+-- **The rows of the builtin table** (the third row of `infer`): Base's or Core's functions whose call by name acts on
+-- the frame alone, with or without the program's methods. Each row's facts are proved of it (`row-egal` ...,
+-- `../lemmas/Builtins.antt`): no program's method can apply (eval's `opens` and `fresh` don't name it, #2064), it is
+-- no process operation, print, world ask or pointer cast, and none of its errors defers to Base's source or meets a
+-- program's method, so its call gives a value or an exception and leaves the process as it was.
+abbrev pub builtin_row : List ℕ → Bool
+builtin_row n = same_bytes n (bytes "===") || same_bytes n (bytes "!==") || same_bytes n (bytes "tuple")
+
+-- A callee that is a row, by Core's or Base's name.
+abbrev pub row_callee : Operand → Bool
+row_callee (global core n) = builtin_row n
+row_callee (global base n) = builtin_row n
+row_callee other = false
+
+-- A call (callee, then arguments) of a row.
+abbrev pub row_call : List Operand → Bool
+row_call [] = false
+row_call (f ∷ args) = row_callee f
+
+-- A statement whose step acts on the frame alone and gives a plain control: a move, a branch, a `return`, a
+-- slot cleared or tested, a value stored to a slot, a call of the builtin table's (`row_call`), its value stored to
+-- the statement's own value or a slot. Its step tells nothing, asks nothing, enters no body and
+-- leaves the process as it was (`pure-s_step`).
+abbrev pub pure_frame : XStmt → Bool
+pure_frame (julia (atom x)) = true
+pure_frame (julia (goto l)) = true
+pure_frame (julia (gotoifnot c l)) = true
+pure_frame (julia (ret x)) = true
+pure_frame (julia (newvar n)) = true
+pure_frame (julia (isdefined n)) = true
+pure_frame (julia (assign (to_slot n) (rhs_atom x))) = true
+pure_frame (julia (call xs)) = row_call xs
+pure_frame (julia (assign (to_slot n) (rhs_call xs))) = row_call xs
+pure_frame (julia (assign (to_global g n) r)) = false
+pure_frame other = false
+
+-- Whether every statement acts on the frame alone.
+abbrev pub all_pure : List XStmt → Bool
+all_pure [] = true
+all_pure (st ∷ rest) = pure_frame st && all_pure rest
+
+-- ---- `nothrow` from definite assignment
+
+-- An operand whose read throws nothing a handler can catch when the slots `d` hold values: a slot of `d`, a
+-- statement's value (one not yet run can't be in well-formed code, and isn't supported, which no handler catches),
+-- or a literal. Not a global: its read throws `UndefVarError` where it has no value.
+abbrev pub safe : List ℕ → Operand → Bool
+safe d (slot n) = mem (n - 1) d
+safe d (ssa j) = true
+safe d (literal v) = true
+safe d other = false
+
+-- A statement that throws nothing a handler can catch when the slots `d` hold values: a move, a `return` or a slot's
+-- store of a safe operand, a `goto`, a slot cleared or tested, and a branch on a literal `Bool` or on the value of a
+-- statement of `code` that gives one (`bool_at`). Not yet a branch on anything else (a value that isn't a `Bool` is a
+-- `TypeError`), nor a call (`===` with the wrong number of arguments throws).
+abbrev pub calm : List XStmt → List ℕ → XStmt → Bool
+calm code d (julia (atom y)) = safe d y
+calm code d (julia (ret y)) = safe d y
+calm code d (julia (assign (to_slot n) (rhs_atom y))) = safe d y
+calm code d (julia (goto l)) = true
+calm code d (julia (newvar n)) = true
+calm code d (julia (isdefined n)) = true
+calm code d (julia (gotoifnot (literal (bool c)) l)) = true
+calm code d (julia (gotoifnot (ssa j) l)) = bool_at code j
+calm code d other = false
+
+-- Whether each statement of `l`, from statement `i` of `code`, is calm with the slots `r` calls defined before it.
+abbrev pub all_calm : List (List ℕ) → List XStmt → List XStmt → ℕ → Bool
+all_calm r code [] i = true
+all_calm r code (st ∷ rest) i = calm code (before r i) st && all_calm r code rest (suc i)
+
+-- The defined slots cached in `x`'s facts; none claimed when there are none.
+abbrev pub cached_slots : XCode → List (List ℕ)
+cached_slots x = elim (Facts.defined_slots (XCode.facts x)) [ | some r ↦ r | none ↦ [] ]
+
+-- Whether `r` is a certificate for `x` (`Defined`'s `check`) under which every statement is calm.
+abbrev pub calm_body : XCode → List (List ℕ) → Bool
+calm_body x r = check x r && all_calm r (XCode.code x) (XCode.code x) 1
+
+-- The mark of a body that keeps to its frame: `world_stable`, proved, under any lawful reply, at the context's
+-- world, for calls of any type and with no claim on what the body returns (`Any` for both), reading nothing.
+abbrev pub stable_mark : Context → Mark
+stable_mark cx = record { basis = proved; entry = any_handle; result = any_handle; effects = world_stable ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
+
+-- The mark of a body that acts on its frame alone: `quiet` and `effect_free`, the same way.
+abbrev pub free_mark : Context → Mark
+free_mark cx = record { basis = proved; entry = any_handle; result = any_handle; effects = quiet ∷ effect_free ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
+
+-- The mark of a body that throws nothing a handler can catch: `nothrow`, the same way.
+abbrev pub nothrow_mark : Context → Mark
+nothrow_mark cx = record { basis = proved; entry = any_handle; result = any_handle; effects = nothrow ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
+
+-- The marks of the fourth row: `nothrow_mark` when the cached defined slots are a certificate under which every
+-- statement is calm.
+abbrev pub infer_nothrow : Context → XCode → List Mark
+infer_nothrow cx x = cond (calm_body x (cached_slots x)) (nothrow_mark cx ∷ []) []
+
+-- The marks of the second row and on: `free_mark` when every statement acts on the frame alone, then the fourth row's.
+abbrev pub infer_free : Context → XCode → List Mark
+infer_free cx x = cond (all_pure (XCode.code x)) (free_mark cx ∷ infer_nothrow cx x) (infer_nothrow cx x)
+
+-- **The marks inferred of `x` in context `cx`**: `world_stable` when every statement keeps to its frame, then
+-- `quiet` and `effect_free` when every statement acts on the frame alone, then `nothrow` when every statement is calm
+-- under the cached defined slots.
+abbrev pub infer : Context → XCode → List Mark
+infer cx x = cond (all_frame_only (XCode.code x)) (stable_mark cx ∷ infer_free cx x) (infer_free cx x)

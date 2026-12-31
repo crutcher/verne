@@ -1,0 +1,408 @@
+-- `nothrow` from definite assignment (#3914, E4 of #3687, the fourth row): a body each of whose statements is calm
+-- (`Effects`' `calm`) under a certificate of definite assignment (`Defined`'s `check`) throws nothing a handler can
+-- catch, from every start where its arguments' slots hold values (`nothrow-holds`).
+--
+-- - **The facts at a place** (`NoThrowAt`): before statement `j`, the slots the certificate calls defined there
+--   hold values (not at place 0, which a `goto 0` may name and no statement has), the frame has a place for
+--   each of the body's slots, and each statement that gives a `Bool` holds none or a `Bool` (`BoolVals`: a
+--   statement's value is written by its own step alone, `vals-put`). The start meets them (`check`'s first part), and each calm step keeps them along the
+--   edges `check` checks (`calm-s_step`): a store defines its slot, a `newvar` clears only its own.
+-- - **A calm step** reads only a slot that holds a value, a statement's value (unsupported if missing, which no
+--   handler catches) or a literal, so its step ends at a place, a return or an uncatchable throw (`StepOk`). It
+--   writes no event (`pure-silent`), so its telling is the step itself (`told_m-quiet`).
+-- - Then eval's `lift-nothrow` covers every call, at every depth and fuel. See ../README.md.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb, eqb-eq-true_iff, eqb-eq-false_iff, ltb-eq-true_iff, ltb-eq-false_iff
+from native.List use get_elem?, get_or, set, length, length-set, get_or-set_same, get_or-set-ne, get_or-eq_default, set_of_length-le
+from native.Nat use suc-add, add-suc, lt_of_lt_of_le
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none, some-injective
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, bool
+from Rattle.ir.specs use Operand, slot, ssa, literal, atom, goto, gotoifnot, ret, newvar, isdefined, assign, to_slot, rhs_atom
+from Rattle.xir.specs use XCode, XStmt, julia, nothrow
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Binding use tell_all
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, SControl, plain, s_call, s_ask, next, jump, returned, Result, s_step, told_m,
+    quiet_m, trace_m, failure, put_slot, put_value, defined, read, caught, run_control, catchable, stmt_at, step_with
+from Rattle.eval.specs.Effects use throws_catchable
+from Rattle.eval.specs.Lemmas.Lift use After
+from Rattle.eval.specs.Lemmas.Effects use lift-nothrow
+from Rattle.passes.specs.Defined use mem, sub, at, before, upto, drop_slot, transfer, edge_at, edge_ok, stmt_ok, all_ok, check
+from Rattle.passes.specs.Effects use Context, EffectHolds, Starts, Entered, Held, held_in, Roomy, safe, calm, all_calm, calm_body,
+    nothrow_mark, pure_frame, BoolVals, bool_at, gives_bool, gives_at, none_or_bool
+from Rattle.passes.specs.Lemmas.Effects use and-true, AsX, pure-silent
+
+-- ---- Sets of slots
+
+-- The right side of a disjunction.
+pub or-right : (a b : Bool) → b ≡ true → a || b ≡ true
+or-right true b h = refl
+or-right false b h = h
+
+-- The left side of a disjunction whose right side is false.
+pub or-left : (a b : Bool) → a || b ≡ true → b ≡ false → a ≡ true
+or-left true b h n = refl
+or-left false b h n = absurd (false≢true (sym n ∙ h))
+
+-- What is in `a` is in `b`, when `a` is within `b`.
+pub mem-sub : (a b : List ℕ) (k : ℕ) → sub a b ≡ true → mem k a ≡ true → mem k b ≡ true
+mem-sub [] b k h m = absurd (false≢true m)
+mem-sub (e ∷ a) b k h m =
+  elim (eqb k e) as (λ c. eqb k e ≡ c → mem k b ≡ true) [
+    | true ↦ λ q. subst (λ j. mem j b ≡ true) (sym ((eqb-eq-true_iff k e).0 q)) (and-true (mem e b) (sub a b) h).0
+    | false ↦ λ q. mem-sub a b k (and-true (mem e b) (sub a b) h).1 (subst (λ c. c || mem k a ≡ true) q m)
+  ] refl
+
+-- What holds values in `b` holds them in `a`, when `a` is within `b`.
+pub held-sub : (a b : List ℕ) (fr : Frame) → sub a b ≡ true → Held b fr → Held a fr
+held-sub a b fr s h k m = h k (mem-sub a b k s m)
+
+-- What is in `d` with `j` added is in `d` or is `j`.
+pub mem-add : (d : List ℕ) (j k : ℕ) → mem k (d ++ (j ∷ [])) ≡ true → (mem k d ≡ true) ⊎ (k ≡ j)
+mem-add [] j k h = inr ((eqb-eq-true_iff k j).0 (or-left (eqb k j) false h refl))
+mem-add (e ∷ d) j k h =
+  elim (eqb k e) as (λ c. eqb k e ≡ c → (mem k (e ∷ d) ≡ true) ⊎ (k ≡ j)) [
+    | true ↦ λ q. inl (rw (q) refl)
+    | false ↦ λ q. elim (mem-add d j k (subst (λ c. c || mem k (d ++ (j ∷ [])) ≡ true) q h)) [
+        | inl i ↦ inl (or-right (eqb k e) (mem k d) i)
+        | inr z ↦ inr z
+      ]
+  ] refl
+
+-- What is in `d` without `j` is in `d`, and isn't `j`.
+pub mem-drop : (d : List ℕ) (j k : ℕ) → mem k (drop_slot j d) ≡ true → (mem k d ≡ true) × (j ≡ k → ⊥)
+mem-drop [] j k h = absurd (false≢true h)
+mem-drop (e ∷ d) j k h =
+  elim (eqb j e) as (λ c. eqb j e ≡ c → (mem k (e ∷ d) ≡ true) × (j ≡ k → ⊥)) [
+    | true ↦ λ q. let ih : (mem k d ≡ true) × (j ≡ k → ⊥) = mem-drop d j k (subst (λ c. mem k (cond c (drop_slot j d) (e ∷ drop_slot j d)) ≡ true) q h) in
+        (or-right (eqb k e) (mem k d) ih.0, ih.1)
+    | false ↦ λ q.
+        let h1 : eqb k e || mem k (drop_slot j d) ≡ true = subst (λ c. mem k (cond c (drop_slot j d) (e ∷ drop_slot j d)) ≡ true) q h in
+        elim (eqb k e) as (λ c. eqb k e ≡ c → (mem k (e ∷ d) ≡ true) × (j ≡ k → ⊥)) [
+          | true ↦ λ r. (rw (r) refl, λ z. false≢true (sym q ∙ (eqb-eq-true_iff j e).1 (z ∙ (eqb-eq-true_iff k e).0 r)))
+          | false ↦ λ r. let ih : (mem k d ≡ true) × (j ≡ k → ⊥) = mem-drop d j k (subst (λ c. c || mem k (drop_slot j d) ≡ true) r h1) in
+              (or-right (eqb k e) (mem k d) ih.0, ih.1)
+        ] refl
+  ] refl
+
+-- ---- Slots that hold values
+
+-- A slot that holds a value is in the frame.
+pub held-lt : (l : List (Option Value)) (k : ℕ) → held_in l k ≡ true → k < length l
+held-lt l k h = grind (get_or-eq_default l none {n = k})
+
+-- A slot other than `j` keeps what it holds when slot `j` is set.
+pub held-set-ne : (l : List (Option Value)) (j k : ℕ) (o : Option Value) → (j ≡ k → ⊥) → held_in l k ≡ true
+    → held_in (set l j o) k ≡ true
+held-set-ne l j k o ne h = rw (get_or-set-ne l j k o none ne) h
+
+-- A slot in the frame holds a value once one is stored in it.
+pub held-set-same : (l : List (Option Value)) (j : ℕ) (v : Value) → j < length l → held_in (set l j (some v)) j ≡ true
+held-set-same l j v lt = rw (get_or-set_same l j (some v) none lt) refl
+
+-- A slot that holds a value still does when any slot is given one.
+pub held-set-some : (l : List (Option Value)) (j k : ℕ) (v : Value) → held_in l k ≡ true → held_in (set l j (some v)) k ≡ true
+held-set-some l j k v h =
+  elim (eqb j k) as (λ c. eqb j k ≡ c → held_in (set l j (some v)) k ≡ true) [
+    | true ↦ λ q. subst (λ i. held_in (set l i (some v)) k ≡ true) (sym ((eqb-eq-true_iff j k).0 q)) (held-set-same l k v (held-lt l k h))
+    | false ↦ λ q. held-set-ne l j k (some v) (λ z. false≢true (sym q ∙ (eqb-eq-true_iff j k).1 z)) h
+  ] refl
+
+-- ---- The facts at a place
+
+-- Before statement `j` of body `b`, a body `x` but for its facts: what `r` calls defined holds values (not at place
+-- 0, no statement's), the frame has a place for each of `x`'s slots, and the `Bool`s' statements hold none or `Bool`s.
+abbrev pub NoThrowAt : XCode → List (List ℕ) → Code → ℕ → Frame → Type 0
+NoThrowAt x r b j fr = AsX x b × ((eqb j 0 ≡ false) → Held (before r j) fr) × Roomy x fr × BoolVals x fr
+
+-- The set before statement `i + 1` is the set at index `i`.
+pub before-suc : (r : List (List ℕ)) (i : ℕ) → before r (suc i) ≡ at r i
+before-suc r i = grind
+
+-- An edge to the next statement that `check` keeps: the facts hold there.
+pub next-ok : (x : XCode) (r : List (List ℕ)) (b : Code) (i : ℕ) (t : List ℕ) (fr : Frame) → AsX x b → edge_at r i t ≡ true
+    → Held t fr → Roomy x fr → BoolVals x fr → NoThrowAt x r b (suc i) fr
+next-ok x r b i t fr a e h rm bv =
+  (a, λ z. subst (λ d. Held d fr) (sym (before-suc r i)) (held-sub (at r i) t fr e h), rm, bv)
+
+-- An edge to label `l` that `check` keeps: the facts hold there.
+pub jump-ok : (x : XCode) (r : List (List ℕ)) (b : Code) (l : ℕ) (t : List ℕ) (fr : Frame) → AsX x b → edge_ok r l t ≡ true
+    → Held t fr → Roomy x fr → BoolVals x fr → NoThrowAt x r b l fr
+jump-ok x r b l t fr a e h rm bv = (a, λ z. held-sub (before r l) t fr (or-left (sub (before r l) t) (eqb l 0) e z) h, rm, bv)
+
+-- ---- A calm step
+
+-- What a calm step may end in: a place whose facts `J` hold of the frame, a return, or a throw no handler catches.
+abbrev pub StepOk : (ℕ → Frame → Type 0) → ℕ → Step SControl → Frame → Type 0
+StepOk J i (done (plain next)) fr = J (suc i) fr
+StepOk J i (done (plain (jump l))) fr = J l fr
+StepOk J i (done (plain (returned v))) fr = Unit {0}
+StepOk J i (done (s_call k f d)) fr = ⊥
+StepOk J i (done (s_ask q d)) fr = ⊥
+StepOk J i (stop y) fr = catchable y ≡ false
+
+-- A read that gives a value, or throws what no handler catches.
+abbrev pub ReadOk : Step Value → Type 0
+ReadOk (done v) = Unit {0}
+ReadOk (stop y) = catchable y ≡ false
+
+-- A slot that holds no value isn't held.
+pub held-none : (l : List (Option Value)) (k : ℕ) → get_or l k none ≡ none → held_in l k ≡ false
+held-none l k e = rw (e) refl
+
+-- **A safe operand's read** throws nothing a handler catches.
+pub read-safe : (ci : Code) (d : List ℕ) (y : Operand) (m : Machine) → safe d y ≡ true → Held d (Machine.frame m) → ReadOk (read ci y m)
+read-safe ci d (slot n) m s h =
+  elim (get_or (Frame.slots (Machine.frame m)) (n - 1) none)
+    as (λ o. get_or (Frame.slots (Machine.frame m)) (n - 1) none ≡ o → ReadOk (read ci (slot n) m)) [
+    | some v ↦ λ e. rw (e) tt
+    | none ↦ λ e. absurd (false≢true (sym (held-none (Frame.slots (Machine.frame m)) (n - 1) e) ∙ h (n - 1) s))
+  ] refl
+read-safe ci d (ssa j) m s h =
+  elim (get_or (Frame.values (Machine.frame m)) (j - 1) none)
+    as (λ o. get_or (Frame.values (Machine.frame m)) (j - 1) none ≡ o → ReadOk (read ci (ssa j) m)) [
+    | some v ↦ λ e. rw (e) tt
+    | none ↦ λ e. rw (e) refl
+  ] refl
+read-safe ci d (literal v) m s h = tt
+read-safe ci d other m s h = absurd (false≢true s)
+
+-- What a store to slot `n` defines: what was defined, and slot `n` if the frame names it.
+pub mem-transfer : (nslots n : ℕ) (y : _) (d : List ℕ) (k : ℕ) → mem k (transfer nslots (julia (assign (to_slot n) y)) d) ≡ true
+    → (mem k d ≡ true) ⊎ ((k ≡ n - 1) × (ltb (n - 1) nslots ≡ true))
+mem-transfer nslots n y d k h =
+  elim (ltb (n - 1) nslots) as (λ c. ltb (n - 1) nslots ≡ c → (mem k d ≡ true) ⊎ ((k ≡ n - 1) × (ltb (n - 1) nslots ≡ true))) [
+    | true ↦ λ q. elim (mem-add d (n - 1) k (subst (λ c. mem k (cond c (d ++ ((n - 1) ∷ [])) d) ≡ true) q h)) [
+        | inl i ↦ inl i
+        | inr z ↦ inr (z, q)
+      ]
+    | false ↦ λ q. inl (subst (λ c. mem k (cond c (d ++ ((n - 1) ∷ [])) d) ≡ true) q h)
+  ] refl
+
+-- After a store of `v` to slot `n`, what the store defines holds values.
+pub held-store : (x : XCode) (n : ℕ) (y : _) (d : List ℕ) (l : List (Option Value)) (v : Value)
+    → ((k : ℕ) → mem k d ≡ true → held_in l k ≡ true) → length (XCode.slotnames x) ≤ length l
+    → (k : ℕ) → mem k (transfer (length (XCode.slotnames x)) (julia (assign (to_slot n) y)) d) ≡ true
+    → held_in (set l (n - 1) (some v)) k ≡ true
+held-store x n y d l v h rm k m = elim (mem-transfer (length (XCode.slotnames x)) n y d k m) [
+  | inl i ↦ held-set-some l (n - 1) k v (h k i)
+  | inr z ↦ subst (λ j. held_in (set l (n - 1) (some v)) j ≡ true) (sym z.0)
+      (held-set-same l (n - 1) v (lt_of_lt_of_le ((ltb-eq-true_iff (n - 1) (length (XCode.slotnames x))).0 z.1) rm))
+  ]
+
+-- After a `newvar` of slot `n`, what it leaves defined holds values.
+pub held-clear : (n : ℕ) (d : List ℕ) (l : List (Option Value)) → ((k : ℕ) → mem k d ≡ true → held_in l k ≡ true)
+    → (k : ℕ) → mem k (drop_slot (n - 1) d) ≡ true → held_in (set l (n - 1) none) k ≡ true
+held-clear n d l h k m = held-set-ne l (n - 1) k none (mem-drop d (n - 1) k m).1 (h k (mem-drop d (n - 1) k m).0)
+
+-- A list set at `k`: there, what was set, or what was there (past the end).
+pub get_or-set-either : {A : Type 0} (l : List A) (k : ℕ) (a d : A)
+    → (get_or (set l k a) k d ≡ a) ⊎ (get_or (set l k a) k d ≡ get_or l k d)
+get_or-set-either l k a d =
+  elim (ltb k (length l)) as (λ c. ltb k (length l) ≡ c → (get_or (set l k a) k d ≡ a) ⊎ (get_or (set l k a) k d ≡ get_or l k d)) [
+    | true ↦ λ q. inl (get_or-set_same l k a d ((ltb-eq-true_iff k (length l)).0 q))
+    | false ↦ λ q. inr (ap (λ z. get_or z k d) (set_of_length-le l k a (grind ((ltb-eq-false_iff k (length l)).0 q))))
+  ] refl
+
+-- A statement that gives a `Bool`, at place `j`.
+pub bool_at-get : (code : List XStmt) (j : ℕ) (st : XStmt) → bool_at code j ≡ true → get_elem? code (j - 1) ≡ some st
+    → gives_bool st ≡ true
+bool_at-get code j st h g =
+  elim (eqb j 0) as (λ c. eqb j 0 ≡ c → cond c false (gives_at (get_elem? code (j - 1))) ≡ true → gives_bool st ≡ true) [
+    | true ↦ λ q k. absurd (false≢true k)
+    | false ↦ λ q k. subst (λ o. gives_at o ≡ true) g k
+  ] refl h
+
+pub bool_at-pos : (code : List XStmt) (j : ℕ) → bool_at code j ≡ true → eqb j 0 ≡ false
+bool_at-pos code j h =
+  elim (eqb j 0) as (λ c. eqb j 0 ≡ c → cond c false (gives_at (get_elem? code (j - 1))) ≡ true → c ≡ false) [
+    | true ↦ λ q k. absurd (false≢true k)
+    | false ↦ λ q k. refl
+  ] refl h
+
+-- **Statement `i`'s value written**: the `Bool`s' statements still hold none or `Bool`s, when statement `i` is `st` and
+-- gives a `Bool` if it is one of them.
+pub vals-put : (x : XCode) (l : List (Option Value)) (i : ℕ) (st : XStmt) (v : Value)
+    → ((j : ℕ) → bool_at (XCode.code x) j ≡ true → none_or_bool (get_or l (j - 1) none) ≡ true)
+    → get_elem? (XCode.code x) (i - 1) ≡ some st → eqb i 0 ≡ false → (gives_bool st ≡ true → none_or_bool (some v) ≡ true)
+    → (j : ℕ) → bool_at (XCode.code x) j ≡ true → none_or_bool (get_or (set l (i - 1) (some v)) (j - 1) none) ≡ true
+vals-put x l i st v bv g iz gv j bj =
+  elim (eqb (i - 1) (j - 1)) as (λ c. eqb (i - 1) (j - 1) ≡ c
+      → none_or_bool (get_or (set l (i - 1) (some v)) (j - 1) none) ≡ true) [
+    | true ↦ λ q. let e : i - 1 ≡ j - 1 = (eqb-eq-true_iff (i - 1) (j - 1)).0 q in
+        subst (λ p. none_or_bool (get_or (set l (i - 1) (some v)) p none) ≡ true) e
+          (elim (get_or-set-either l (i - 1) (some v) none) [
+            | inl w ↦ subst (λ o. none_or_bool o ≡ true) (sym w)
+                (gv (bool_at-get (XCode.code x) j st bj (subst (λ p. get_elem? (XCode.code x) p ≡ some st) e g)))
+            | inr w ↦ subst (λ o. none_or_bool o ≡ true) (sym w) (subst (λ p. none_or_bool (get_or l p none) ≡ true) (sym e) (bv j bj))
+          ])
+    | false ↦ λ q. subst (λ o. none_or_bool o ≡ true)
+        (sym (get_or-set-ne l (i - 1) (j - 1) (some v) none ((eqb-eq-false_iff (i - 1) (j - 1)).0 q))) (bv j bj)
+  ] refl
+
+-- A branch on the value of a statement that gives a `Bool`: none (unsupported, which no handler catches), or a
+-- `Bool`, which decides.
+pub branch-ssa : (x : XCode) (r : List (List ℕ)) (b : Code) (bs : Option (List Code)) (i j l : ℕ) (m : Machine)
+    → AsX x b → stmt_ok (length (XCode.slotnames x)) r i (julia (gotoifnot (ssa j) l)) ≡ true
+    → Held (before r i) (Machine.frame m) → Roomy x (Machine.frame m) → BoolVals x (Machine.frame m)
+    → (o : Option Value) → get_or (Frame.values (Machine.frame m)) (j - 1) none ≡ o → none_or_bool o ≡ true
+    → StepOk (NoThrowAt x r b) i (s_step bs b i (julia (gotoifnot (ssa j) l)) m).0
+        (Machine.frame (s_step bs b i (julia (gotoifnot (ssa j) l)) m).1)
+branch-ssa x r b bs i j l m a ok h rm bv none e k = rw (e) refl
+branch-ssa x r b bs i j l m a ok h rm bv (some (bool true)) e k =
+  rw (e) (next-ok x r b i (before r i) (Machine.frame m) a (and-true (edge_at r i (before r i)) (edge_ok r l (before r i)) ok).0 h rm bv)
+branch-ssa x r b bs i j l m a ok h rm bv (some (bool false)) e k =
+  rw (e) (jump-ok x r b l (before r i) (Machine.frame m) a (and-true (edge_at r i (before r i)) (edge_ok r l (before r i)) ok).1 h rm bv)
+branch-ssa x r b bs i j l m a ok h rm bv (some other) e k = absurd (false≢true k)
+
+-- **A calm step**, from where its set holds values, ends at a place whose facts hold, a return, or an uncatchable throw.
+pub calm-s_step : (x : XCode) (r : List (List ℕ)) (b : Code) (bs : Option (List Code)) (i : ℕ) (st : XStmt) (m : Machine)
+    → AsX x b → get_elem? (XCode.code x) (i - 1) ≡ some st → eqb i 0 ≡ false
+    → calm (XCode.code x) (before r i) st ≡ true → stmt_ok (length (XCode.slotnames x)) r i st ≡ true
+    → Held (before r i) (Machine.frame m) → Roomy x (Machine.frame m) → BoolVals x (Machine.frame m)
+    → StepOk (NoThrowAt x r b) i (s_step bs b i st m).0 (Machine.frame (s_step bs b i st m).1)
+calm-s_step x r b bs i (julia (atom y)) m a g iz c ok h rm bv =
+  elim (read b y m) as (λ o. read b y m ≡ o → ReadOk o
+      → StepOk (NoThrowAt x r b) i (s_step bs b i (julia (atom y)) m).0 (Machine.frame (s_step bs b i (julia (atom y)) m).1)) [
+    | done v ↦ λ e w. rw (e) (next-ok x r b i (before r i) (Machine.frame (put_value i v m)) a ok h rm
+        (vals-put x (Frame.values (Machine.frame m)) i (julia (atom y)) v bv g iz (λ q. absurd (false≢true q))))
+    | stop z ↦ λ e w. rw (e) w
+  ] refl (read-safe b (before r i) y m c h)
+calm-s_step x r b bs i (julia (ret y)) m a g iz c ok h rm bv =
+  elim (read b y m) as (λ o. read b y m ≡ o → ReadOk o
+      → StepOk (NoThrowAt x r b) i (s_step bs b i (julia (ret y)) m).0 (Machine.frame (s_step bs b i (julia (ret y)) m).1)) [
+    | done v ↦ λ e w. rw (e) tt
+    | stop z ↦ λ e w. rw (e) w
+  ] refl (read-safe b (before r i) y m c h)
+calm-s_step x r b bs i (julia (assign (to_slot n) (rhs_atom y))) m a g iz c ok h rm bv =
+  elim (read b y m) as (λ o. read b y m ≡ o → ReadOk o
+      → StepOk (NoThrowAt x r b) i (s_step bs b i (julia (assign (to_slot n) (rhs_atom y))) m).0
+          (Machine.frame (s_step bs b i (julia (assign (to_slot n) (rhs_atom y))) m).1)) [
+    | done v ↦ λ e w. rw (e) (a, λ z. subst (λ d. Held d (Machine.frame (put_slot n (some v) m))) (sym (before-suc r i))
+        (λ k q. held-store x n (rhs_atom y) (before r i) (Frame.slots (Machine.frame m)) v h rm k
+          (mem-sub (at r i) _ k ok q)),
+        subst (λ u. length (XCode.slotnames x) ≤ u) (sym (length-set (Frame.slots (Machine.frame m)) (n - 1) (some v))) rm, bv)
+    | stop z ↦ λ e w. rw (e) w
+  ] refl (read-safe b (before r i) y m c h)
+calm-s_step x r b bs i (julia (goto l)) m a g iz c ok h rm bv = jump-ok x r b l (before r i) (Machine.frame m) a ok h rm bv
+calm-s_step x r b bs i (julia (gotoifnot (literal (bool true)) l)) m a g iz c ok h rm bv =
+  next-ok x r b i (before r i) (Machine.frame m) a (and-true (edge_at r i (before r i)) (edge_ok r l (before r i)) ok).0 h rm bv
+calm-s_step x r b bs i (julia (gotoifnot (literal (bool false)) l)) m a g iz c ok h rm bv =
+  jump-ok x r b l (before r i) (Machine.frame m) a (and-true (edge_at r i (before r i)) (edge_ok r l (before r i)) ok).1 h rm bv
+calm-s_step x r b bs i (julia (gotoifnot (ssa j) l)) m a g iz c ok h rm bv =
+  branch-ssa x r b bs i j l m a ok h rm bv (get_or (Frame.values (Machine.frame m)) (j - 1) none) refl (bv j c)
+calm-s_step x r b bs i (julia (newvar n)) m a g iz c ok h rm bv =
+  (a, λ z. subst (λ d. Held d (Machine.frame (put_slot n none m))) (sym (before-suc r i))
+      (λ k q. held-clear n (before r i) (Frame.slots (Machine.frame m)) h k (mem-sub (at r i) _ k ok q)),
+   subst (λ u. length (XCode.slotnames x) ≤ u) (sym (length-set (Frame.slots (Machine.frame m)) (n - 1) none)) rm, bv)
+calm-s_step x r b bs i (julia (isdefined n)) m a g iz c ok h rm bv =
+  next-ok x r b i (before r i) (Machine.frame (put_value i (bool (defined n m)) m)) a ok h rm
+  (vals-put x (Frame.values (Machine.frame m)) i (julia (isdefined n)) (bool (defined n m)) bv g iz (λ q. refl))
+calm-s_step x r b bs i other m a g iz c ok h rm bv = absurd (false≢true c)
+
+-- A calm statement acts on its frame alone.
+pub calm-pure : (code : List XStmt) (d : List ℕ) (st : XStmt) → calm code d st ≡ true → pure_frame st ≡ true
+calm-pure code d (julia (atom y)) c = refl
+calm-pure code d (julia (ret y)) c = refl
+calm-pure code d (julia (assign (to_slot n) (rhs_atom y))) c = refl
+calm-pure code d (julia (goto l)) c = refl
+calm-pure code d (julia (gotoifnot y l)) c = refl
+calm-pure code d (julia (newvar n)) c = refl
+calm-pure code d (julia (isdefined n)) c = refl
+calm-pure code d other c = absurd (false≢true c)
+
+-- ---- A calm step through the binding
+
+-- A step that writes no event is told as it is: its control, and its frame.
+pub told_m-quiet : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (ms : Machine × S) → trace_m (k (quiet_m ms.0)).1 ≡ []
+    → ((told_m fa k ms).0 ≡ (k (quiet_m ms.0)).0) × (Machine.frame (told_m fa k ms).1.0 ≡ Machine.frame (k (quiet_m ms.0)).1)
+unfolding told_m tell_all failure
+told_m-quiet fa k ms e = (rw (e) refl, refl)
+
+-- A throw no handler catches leaves the activation.
+pub caught-uncatchable : {S : Type 0} (i : ℕ) (y : _) (u : Machine × S) → catchable y ≡ false → (caught i (stop y, u)).0 ≡ stop y
+caught-uncatchable i y u h = rw (h) refl
+
+-- A told step that ends well, its control run in place: `lift-nothrow`'s `After`.
+pub after-told : {S : Type 0} (fa : Answers S) (rr : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+    (J : ℕ → Frame → Type 0) (i : ℕ) (y : Step SControl × (Machine × S)) → StepOk J i y.0 (Machine.frame y.1.0)
+    → After fa bs (λ j u. J j (Machine.frame u.0)) (λ res u. throws_catchable res ≡ false) i (caught i (bind_step y (run_control fa rr bs)))
+after-told fa rr bs J i (done (plain next), u) h = h
+after-told fa rr bs J i (done (plain (jump l)), u) h = h
+after-told fa rr bs J i (done (plain (returned v)), u) h = refl
+after-told fa rr bs J i (done (s_call k f d), u) h = absurd h
+after-told fa rr bs J i (done (s_ask q d), u) h = absurd h
+after-told fa rr bs J i (stop y, u) h =
+  subst (λ o. After fa bs (λ j t. J j (Machine.frame t.0)) (λ res t. throws_catchable res ≡ false) i (o, (caught i (stop y, u)).1))
+    (sym (caught-uncatchable i y u h)) h
+
+-- ---- The certificate's walk, by place
+
+-- Statement `i` of a body is at index `i - 1`, and `i` isn't 0.
+pub stmt_at-get : (b : Code) (i : ℕ) (st : XStmt) → stmt_at b i ≡ some st
+    → (eqb i 0 ≡ false) × (get_elem? (XCode.code b) (i - 1) ≡ some st)
+stmt_at-get b i st e =
+  elim (eqb i 0) as (λ c. eqb i 0 ≡ c → cond c none (get_elem? (XCode.code b) (i - 1)) ≡ some st
+      → (eqb i 0 ≡ false) × (get_elem? (XCode.code b) (i - 1) ≡ some st)) [
+  | true ↦ λ q g. absurd (cc (g))
+  | false ↦ λ q g. (q, g)
+  ] refl e
+
+-- Each statement of a calm walk is calm, by its place.
+pub all_calm-get : (r : List (List ℕ)) (code l : List XStmt) (k j : ℕ) (st : XStmt) → all_calm r code l k ≡ true
+    → get_elem? l j ≡ some st → calm code (before r (k + j)) st ≡ true
+all_calm-get r code [] k j st h e = absurd (cc (e))
+all_calm-get r code (s ∷ rest) k zero st h e =
+  subst (λ t. calm code (before r (k + zero)) t ≡ true) (some-injective s st e)
+    (subst (λ p. calm code (before r p) s ≡ true) (grind) (and-true (calm code (before r k) s) (all_calm r code rest (suc k)) h).0)
+all_calm-get r code (s ∷ rest) k (suc j) st h e =
+  subst (λ p. calm code (before r p) st ≡ true) (suc-add k j ∙ sym (add-suc k j))
+    (all_calm-get r code rest (suc k) j st (and-true (calm code (before r k) s) (all_calm r code rest (suc k)) h).1 e)
+
+-- Each statement of a checked walk keeps its edges, by its place.
+pub all_ok-get : (nslots : ℕ) (r : List (List ℕ)) (l : List XStmt) (k j : ℕ) (st : XStmt) → all_ok nslots r l k ≡ true
+    → get_elem? l j ≡ some st → stmt_ok nslots r (k + j) st ≡ true
+all_ok-get nslots r [] k j st h e = absurd (cc (e))
+all_ok-get nslots r (s ∷ rest) k zero st h e =
+  subst (λ t. stmt_ok nslots r (k + zero) t ≡ true) (some-injective s st e)
+    (subst (λ p. stmt_ok nslots r p s ≡ true) (grind) (and-true (stmt_ok nslots r k s) (all_ok nslots r rest (suc k)) h).0)
+all_ok-get nslots r (s ∷ rest) k (suc j) st h e =
+  subst (λ p. stmt_ok nslots r p st ≡ true) (suc-add k j ∙ sym (add-suc k j))
+    (all_ok-get nslots r rest (suc k) j st (and-true (stmt_ok nslots r k s) (all_ok nslots r rest (suc k)) h).1 e)
+
+-- Statement `i`, from 1, is at `1 + (i - 1)`.
+pub one-pred : (i : ℕ) → eqb i 0 ≡ false → 1 + (i - 1) ≡ i
+one-pred i h = grind ((eqb-eq-true_iff i 0))
+
+-- ---- The row
+
+-- **`nothrow` of a calm body**: from every start where its arguments' slots hold values, through every binding.
+pub nothrow-holds : (cx : Context) (x : XCode) (r : List (List ℕ)) → calm_body x r ≡ true → EffectHolds x (nothrow_mark cx) nothrow
+nothrow-holds cx x r h = λ S fa bs reg.
+  let hc : (check x r ≡ true) × (all_calm r (XCode.code x) (XCode.code x) 1 ≡ true) =
+    and-true (check x r) (all_calm r (XCode.code x) (XCode.code x) 1) h in
+  let ck : (sub (before r 1) (upto (XCode.nargs x)) ≡ true) × (all_ok (length (XCode.slotnames x)) r (XCode.code x) 1 ≡ true) =
+    and-true (sub (before r 1) (upto (XCode.nargs x))) (all_ok (length (XCode.slotnames x)) r (XCode.code x) 1) hc.0 in
+  lift-nothrow fa bs (Starts x (nothrow_mark cx) (Entered x)) (λ b s j t. NoThrowAt x r b j (Machine.frame t.0))
+    (λ b s p. (p.0, λ z. held-sub (before r 1) (upto (XCode.nargs x)) (Machine.frame s.0) ck.0 p.2.0, p.2.1, p.2.2))
+    (λ rr mt b s i st t g inv.
+      let gi : (eqb i 0 ≡ false) × (get_elem? (XCode.code b) (i - 1) ≡ some st) = stmt_at-get b i st g in
+      let gx : get_elem? (XCode.code x) (i - 1) ≡ some st = subst (λ c. get_elem? c (i - 1) ≡ some st) (ap XCode.code inv.0) gi.1 in
+      let ip : 1 + (i - 1) ≡ i = one-pred i gi.0 in
+      let c : calm (XCode.code x) (before r i) st ≡ true =
+        subst (λ p. calm (XCode.code x) (before r p) st ≡ true) ip (all_calm-get r (XCode.code x) (XCode.code x) 1 (i - 1) st hc.1 gx) in
+      let ok : stmt_ok (length (XCode.slotnames x)) r i st ≡ true =
+        subst (λ p. stmt_ok (length (XCode.slotnames x)) r p st ≡ true) ip
+          (all_ok-get (length (XCode.slotnames x)) r (XCode.code x) 1 (i - 1) st ck.1 gx) in
+      let q : ((told_m fa (s_step bs b i st) t).0 ≡ (s_step bs b i st (quiet_m t.0)).0)
+          × (Machine.frame (told_m fa (s_step bs b i st) t).1.0 ≡ Machine.frame (s_step bs b i st (quiet_m t.0)).1) =
+        told_m-quiet fa (s_step bs b i st) t (pure-silent bs b i st t.0 (calm-pure (XCode.code x) (before r i) st c)) in
+      after-told fa rr bs (NoThrowAt x r b) i (told_m fa (s_step bs b i st) t)
+        (subst (λ o. StepOk (NoThrowAt x r b) i o (Machine.frame (told_m fa (s_step bs b i st) t).1.0)) (sym q.0)
+          (subst (λ fr. StepOk (NoThrowAt x r b) i (s_step bs b i st (quiet_m t.0)).0 fr) (sym q.1)
+            (calm-s_step x r b bs i st (quiet_m t.0) inv.0 gx gi.0 c ok (inv.1 gi.0) inv.2 inv.3))))
