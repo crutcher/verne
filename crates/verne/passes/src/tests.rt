@@ -2,13 +2,15 @@
 //! moves through SSA values (tail); a call then another call, a value through a slot (not yet a carrier,
 //! #1697), a `leave`, a `GotoIfNot`, a global store, a cycle of `goto`s (not tail).
 
-use super::{prepare, require, tail_at, tail_sites};
+use super::defined::check;
+use super::{defined_slots, infer, prepare, require, tail_at, tail_sites};
+use eval::process::start;
 use base::values::Value;
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 use semantics::phases::Analysis;
 use semantics::profile::reference;
-use xir::{embed, Facts, XCode, XStmt};
+use xir::{embed, Effect, Facts, XCode, XStmt};
 
 fn name(b: u8) -> Vec<u8> {
     let mut v = Vec::new();
@@ -115,16 +117,222 @@ fn prepare_runs_only_what_is_planned() -> u8
         ];
         let ci = CodeInfo { code: stmts.clone(), slotnames: Vec::new(), nargs: 1, isva: false, site: None };
         let off = reference();
-        let x = prepare(&off, ci.clone());
+        let p = start();
+        let x = prepare(&off, &p, 0, ci.clone());
         expect_that_pure!(log, x.code.clone(), eq(embed(ci.clone()).code));
         expect_that_pure!(log, (x.facts.tail_position.clone(), x.facts.effects.is_none()), eq((None, true)));
-        let refused = require(&off, Analysis::TailPosition, embed(ci.clone()));
+        let refused = require(&off, &p, 0, Analysis::TailPosition, embed(ci.clone()));
         expect_that_pure!(log, refused.facts.tail_position, eq(None));
         let mut on = reference();
         on.tail.on = true;
-        let y = prepare(&on, ci.clone());
+        let y = prepare(&on, &p, 0, ci.clone());
         expect_that_pure!(log, y.code.clone(), eq(embed(ci).code));
         expect_that_pure!(log, (y.facts.tail_position.clone(), y.facts.effects.is_none()), eq((Some(vec![3]), true)));
         Ok(())
     }).finish()
 }
+
+/// Effect inference's rows (#3914): a body that keeps to its frame (calls, moves, a slot's store, a `return`)
+/// gets one mark, `world_stable`, proved under any lawful reply, at the world given, reading nothing; one that
+/// acts on its frame alone (no call but the builtin table's, `===`, `!==`, `tuple`) gets a second, `quiet` and
+/// `effect_free`; a call of `+`, which a program's method may take, doesn't; a `latestworld` or a global's store
+/// leaves none.
+#[test]
+#[partial]
+fn infer_marks_frame_only_bodies() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let local = code(vec![
+            Stmt::Call(f_of(Operand::Slot(2))),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Ssa(1))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        let ms = infer(&p, 7, &local);
+        let mut named: Vec<(usize, bool)> = Vec::new();
+        let mut at: Vec<(u64, usize)> = Vec::new();
+        for m in &ms {
+            let stable = match m.effects.first() {
+                Some(e) => *e == Effect::WorldStable,
+                None => false,
+            };
+            named.push((m.effects.len(), stable));
+            at.push((m.world, m.reads.len()));
+        }
+        expect_that_pure!(log, named, eq(vec![(1, true)]));
+        expect_that_pure!(log, at, eq(vec![(7, 0)]));
+        let pure = code(vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::GotoIfNot(Operand::Slot(3), 4),
+            Stmt::Ret(Operand::Slot(3)),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        let mut kinds: Vec<(bool, bool)> = Vec::new();
+        for m in &infer(&p, 7, &pure) {
+            let quiet = match m.effects.first() {
+                Some(e) => *e == Effect::Quiet,
+                None => false,
+            };
+            let free = match m.effects.last() {
+                Some(e) => *e == Effect::EffectFree,
+                None => false,
+            };
+            kinds.push((quiet, free));
+        }
+        expect_that_pure!(log, kinds, eq(vec![(false, false), (true, true)]));
+        let table = code(vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Slot(2)]),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(vec![Operand::Global(Module::Base, vec![b'!', b'=', b'=']), Operand::Slot(2), Operand::Ssa(1)])),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(vec![Operand::Global(Module::Core, vec![b't', b'u', b'p', b'l', b'e']), Operand::Slot(3)])),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &table).len(), eq(2));
+        let plus = code(vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(vec![Operand::Global(Module::Base, vec![b'+']), Operand::Slot(2), Operand::Slot(2)])),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &plus).len(), eq(1));
+        let newer = code(vec![Stmt::LatestWorld, Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, infer(&p, 7, &newer).len(), eq(0));
+        let global = code(vec![
+            Stmt::Assign(Target::ToGlobal(Module::Main, name(b'g')), Rhs::Atom(Operand::Slot(2))),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &global).len(), eq(0));
+        Ok(())
+    }).finish()
+}
+
+/// A body of `nargs` arguments and four slots.
+fn slotted(nargs: usize, stmts: Vec<Stmt>) -> XCode {
+    let mut x = code(stmts);
+    x.nargs = nargs;
+    x.slotnames = vec![name(b'a'), name(b'b'), name(b'c'), name(b'd')];
+    x
+}
+
+/// Definite assignment (#3914): the arguments' slots at entry; a store defines its slot; at a join only what both
+/// ways define; a `newvar` clears its slot; a `try`'s catch block has nothing; a set that claims more than the
+/// arguments at entry isn't a certificate.
+#[test]
+#[partial]
+fn defined_slots_must_analysis() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let straight = slotted(2, vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, defined_slots(&straight), eq(vec![vec![0, 1], vec![0, 1, 2]]));
+        let join = slotted(2, vec![
+            Stmt::GotoIfNot(Operand::Slot(2), 4),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Literal(Value::Int(1)))),
+            Stmt::Goto(5),
+            Stmt::Assign(Target::ToSlot(4), Rhs::Atom(Operand::Literal(Value::Int(1)))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, defined_slots(&join), eq(vec![vec![0, 1], vec![0, 1], vec![0, 1, 2], vec![0, 1], vec![0, 1]]));
+        let cleared = slotted(3, vec![Stmt::Newvar(3), Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, defined_slots(&cleared), eq(vec![vec![0, 1, 2], vec![0, 1]]));
+        let caught = slotted(2, vec![Stmt::Enter(3), Stmt::Ret(Operand::Slot(2)), Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, defined_slots(&caught), eq(vec![vec![0, 1], vec![0, 1], Vec::new()]));
+        let looped = slotted(2, vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::GotoIfNot(Operand::Slot(3), 5),
+            Stmt::Newvar(3),
+            Stmt::Goto(1),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, defined_slots(&looped), eq(vec![vec![0, 1], vec![0, 1, 2], vec![0, 1, 2], vec![0, 1], vec![0, 1, 2]]));
+        expect_that_pure!(log, (check(&straight, &vec![vec![0, 1, 2]]), check(&straight, &Vec::new())), eq((false, true)));
+        Ok(())
+    }).finish()
+}
+
+/// Effect inference's `nothrow` row (#3914): a body whose reads are of slots definite assignment calls defined, of
+/// statement values or of literals, and whose branch is on a literal `Bool`, gets `nothrow` once its defined slots
+/// are cached, and so does one whose branch is on an `isdefined`'s value; without them, or with a read of a slot that
+/// may be undefined, or a branch on a slot or on a value not known to be a `Bool`, it doesn't.
+#[test]
+#[partial]
+fn infer_marks_calm_bodies_nothrow() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let mut calm = slotted(2, vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::GotoIfNot(Operand::Literal(Value::Bool(true)), 4),
+            Stmt::Ret(Operand::Slot(3)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &calm).len(), eq(2));
+        calm.facts.defined_slots = Some(defined_slots(&calm));
+        let ms = infer(&p, 7, &calm);
+        let last = match ms.last() {
+            Some(m) => match m.effects.first() {
+                Some(e) => *e == Effect::Nothrow,
+                None => false,
+            },
+            None => false,
+        };
+        expect_that_pure!(log, (ms.len(), last), eq((3, true)));
+        let mut unset = slotted(2, vec![Stmt::Ret(Operand::Slot(4))]);
+        unset.facts.defined_slots = Some(defined_slots(&unset));
+        expect_that_pure!(log, infer(&p, 7, &unset).len(), eq(2));
+        let mut branch = slotted(2, vec![
+            Stmt::GotoIfNot(Operand::Slot(2), 3),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Slot(1)),
+        ]);
+        branch.facts.defined_slots = Some(defined_slots(&branch));
+        expect_that_pure!(log, infer(&p, 7, &branch).len(), eq(2));
+        let mut tested = slotted(2, vec![
+            Stmt::Isdefined(3),
+            Stmt::GotoIfNot(Operand::Ssa(1), 4),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        tested.facts.defined_slots = Some(defined_slots(&tested));
+        expect_that_pure!(log, infer(&p, 7, &tested).len(), eq(3));
+        let mut moved = slotted(2, vec![
+            Stmt::Atom(Operand::Slot(2)),
+            Stmt::GotoIfNot(Operand::Ssa(1), 4),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        moved.facts.defined_slots = Some(defined_slots(&moved));
+        expect_that_pure!(log, infer(&p, 7, &moved).len(), eq(2));
+        let mut compared = slotted(2, vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Literal(Value::Int(1))]),
+            Stmt::Call(vec![Operand::Global(Module::Base, vec![b'!', b'=', b'=']), Operand::Slot(1), Operand::Ssa(1)]),
+            Stmt::GotoIfNot(Operand::Ssa(2), 5),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        compared.facts.defined_slots = Some(defined_slots(&compared));
+        expect_that_pure!(log, infer(&p, 7, &compared).len(), eq(3));
+        let mut three = slotted(2, vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Slot(2), Operand::Slot(2)]),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        three.facts.defined_slots = Some(defined_slots(&three));
+        expect_that_pure!(log, infer(&p, 7, &three).len(), eq(2));
+        let mut unset_arg = slotted(2, vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Slot(4)]),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        unset_arg.facts.defined_slots = Some(defined_slots(&unset_arg));
+        expect_that_pure!(log, infer(&p, 7, &unset_arg).len(), eq(2));
+        Ok(())
+    }).finish()
+}
+
