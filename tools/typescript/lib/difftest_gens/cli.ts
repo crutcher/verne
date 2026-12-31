@@ -73,5 +73,7 @@ export const CRATE: Crate = {
     showerrorany: ["source"],
     stderr: ["programtext"],
     abspath: ["pathtext", "pathtext"],
+    // lower's `piped`, with the trees and the machine under the session's own bindings (#3852).
+    live: ["pipemask", "piperun"],
   },
 };

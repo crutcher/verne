@@ -140,7 +140,8 @@ pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them
 | new, missed by the call | `Lift.add-missed` | `missed` is `true` in the new program |
 
 - `missed` is `misses` of `Frame`: the call has another function, another number of arguments, or an argument outside
-  its type or its variable's upper bound, where that is closed or a type name's, like `Ptr`. It is computed.
+  its type or its variable's upper bound, where that is closed or a type name's, like `Ptr`. A type as argument at
+  `::Type{T}` counts too. It is computed.
   `Miss.misses-more` carries it from the old program to every larger one, whatever the other bounds are.
 - `Pick.single` takes a call with one applicable method, and `Compare.several` one with several, if each two of them
   are closed and one is below the other (`chain`, computed once). `Pick.frame` is the general form: it needs that the
@@ -151,6 +152,6 @@ pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them
   `f(x::Tuple{Q})` and `f(x)`, after `f(x::T) where {T <: Q}` and `f(x::T) where {T <: P}`, `P` a type name; and
   `f(x::T) where T` does after the first of them.
 
-**Open:** a new method that misses the call only by the parameters of a type, as `Vector{T}` where both are vectors,
-or at `::Type{T}`; two applicable methods of which neither is below the other, or one is open; and an old open method that applies and
+**Open:** a new method that misses the call only by the parameters of a type, as `Vector{T}` where both are vectors;
+two applicable methods of which neither is below the other, or one is open; and an old open method that applies and
 isn't of the form above.
