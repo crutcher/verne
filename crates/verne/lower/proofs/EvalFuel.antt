@@ -1,311 +1,414 @@
--- The tree evaluator's fuel (#336, layer 7b): a run of `eval` that doesn't run out of nesting fuel gives
--- the same outcome and state with any more fuel. Every form passes an exception out, so a part that ran
--- out would make the whole run out; each lemma below takes that inward, one combinator at a time.
-from Rattle.facts.specs.Lemmas.Cases use dec
-from Prim.Native.Nat use ℕ, suc, zero
-from RattleGenerated.Prelude use ◌≤◌, true, false, inl, inr
-from std.Bool use Bool, cond, not
-from std.Option use Option, some, none
-from std.Path use refl, ◌≡◌
-from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, unsupported, bool
-from std.List use List, [], ◌∷◌
+-- `eval`'s fuel (#336, layer 7b; #3852, RFC 01's limit law on the trees): what a run that has more nesting fuel does
+-- beside one that has less, over any binding (`Ahead`).
+--
+-- - **The same run**: a run that doesn't run out of fuel ends as it does with any more (`eval-mono`).
+-- - **Cut short**: from where a run ran out, the state that a run with more fuel ends in is reached by further
+--   exchanges with the binding, whose events are what the longer trace has beyond the shorter (`eval-cut`).
+-- - **What a run changes outside itself** is by its exchanges, told and asked, and it traces what it told (`eval-since`).
+--
+-- Every form passes an exception out, and running out is one (`stack_overflow`), so `Ahead.antt`'s rule carries each.
+from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false
+from Rattle.eval.specs.EvalIr use Answers
+mod EvalFuel ⦃this_target : ThisTarget⦄ {S : Type 0} (fa : Answers S) where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from text.TextBytes use bytes
+from std.Path use refl, ◌≡◌, ap
+from std.Bool use Bool, cond, ◌||◌
+from std.Option use none, some, Option
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.facts.specs.Lemmas.State use bind_step, bind_split, split_step
+from Rattle.base.specs use Value, Outcome, OutcomeP, ok, thrown, stack_overflow, unsupported, nothing, bool, refused, type_error, not_callable
+use Rattle.lower.crate.proofs.Ahead as ah
 use Rattle.eval.specs.Eval as e
 from Rattle.eval.specs.Eval use State
-from Rattle.eval.specs.EvalIr use Answers
+from Rattle.eval.specs.Process use Defs, wrote, assign_error, constant
+from Rattle.eval.specs.Modules use named_module
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.PointerCells use cast_value, cast_resolve, cast_address
+use Rattle.eval.specs.Construct as cs
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Keywords as kw
+use Rattle.eval.specs.NamedTuples as nt
 use Rattle.ast.specs as a
 from Rattle.ast.specs use Expr
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Toplevel, Block, Call, Comparison
+from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.types use Eq, AmpAmp, BarBar
+
+-- `eval`'s state beside the binding's.
+abbrev pub ES : Type 0
+ES = State × S
+
+abbrev pub Ev : Type 0
+Ev = Expr → ES → Outcome × ES
+
+-- Its trace, and the binding's state.
+abbrev pub seen : ah.Look ES S
+seen s = (State.trace s.0, s.1)
+
+abbrev pub Since : ES → ES → Type 0
+Since s t = ah.Since fa seen s t
+
+pub since-same : (s t : ES) → seen t ≡ seen s → Since s t
+since-same s t q = ah.since-same fa seen s t q
+
+pub since-refl : (s : ES) → Since s s
+since-refl s = since-same s s refl
+
+-- `y` (more fuel) beside `x` (less), both from `s`.
+abbrev pub Ahead : {A : Type 0} → ES → OutcomeP A × ES → OutcomeP A × ES → Type 0
+Ahead s x y = ah.AheadBy fa seen (thrown stack_overflow) s x y
+
+-- What takes no fuel is the same run on both sides.
+pub alike : {A : Type 0} (s : ES) (x : OutcomeP A × ES) → Since s x.1 → Ahead s x x
+alike s x h = (h, inl refl)
+
+pub still : {A : Type 0} (o : OutcomeP A) (s : ES) → Ahead s (o, s) (o, s)
+still o s = alike s (o, s) (since-refl s)
+
+pub ahead-from : {A : Type 0} (s t : ES) (x y : OutcomeP A × ES) → seen t ≡ seen s → Ahead t x y → Ahead s x y
+ahead-from s t x y q h = (ah.since-trans fa seen s t y.1 (since-same s t q) h.0, h.1)
+
+pub ahead-bind : {A B : Type 0} (s : ES) (x y : OutcomeP A × ES) (k k2 : A → ES → OutcomeP B × ES)
+    → Ahead s x y → ((v : A) (u : ES) → Ahead u (k v u) (k2 v u)) → Ahead s (bind_step x k) (bind_step y k2)
+ahead-bind {A} {B} s x y k k2 h hk =
+  ah.then-by fa seen (thrown stack_overflow) (thrown stack_overflow) s x y (λ o u. bind_step (o, u) k) (λ o u. bind_step (o, u) k2) h step (λ u. refl)
+  where
+    step : (o : OutcomeP A) (u : ES) → Ahead u (bind_step (o, u) k) (bind_step (o, u) k2)
+    step (ok v) u = hk v u
+    step (thrown z) u = still {A = B} (thrown z) u
+
+pub ahead-cond : {A : Type 0} (s : ES) (c : Bool) (x y x2 y2 : OutcomeP A × ES) → Ahead s x x2 → Ahead s y y2 → Ahead s (cond c x y) (cond c x2 y2)
+ahead-cond s true x y x2 y2 p q = p
+ahead-cond s false x y x2 y2 p q = q
+
+-- ---- What takes no fuel
+
+told-since : (bs : List ℕ) (s : ES) → Since s (e.told fa bs s).1
+told-since bs s = ah.since-told fa seen s (e.told fa bs s).1 (wrote bs) refl
+
+plain-since : (n : List ℕ) (vs : List Value) (s : ES) → Since s (rf.plain_at (e.state_view fa) n vs s).1
+plain-since n vs s =
+  let ds = State.defs s.0 in
+  let G : Option (List Value) → Outcome × ES = λ o. elim o [
+    | some ws ↦ (rf.thrown_or (e.told fa (nt.printed (Defs.store ds) (Defs.decls ds) n (rf.print_view [] (b.op_of n) ws)) s).0
+          (nt.call_full (Defs.store ds) (Defs.decls ds) n (rf.print_view [] (b.op_of n) ws)),
+        (e.told fa (nt.printed (Defs.store ds) (Defs.decls ds) n (rf.print_view [] (b.op_of n) ws)) s).1)
+    | none ↦ (thrown unsupported, s)
+  ] in
+  elim (rf.heap_args (Defs.decls ds) (State.heap s.0) n vs) as (λ o. Since s (G o).1) [
+    | some ws ↦ told-since (nt.printed (Defs.store ds) (Defs.decls ds) n (rf.print_view [] (b.op_of n) ws)) s
+    | none ↦ since-refl s
+  ]
+
+proc-since : (n : List ℕ) (vs : List Value) (s : ES) → Since s (rf.proc_at (e.state_view fa) (State.at s.0) n vs s).1
+proc-since n vs s = since-same s (rf.proc_at (e.state_view fa) (State.at s.0) n vs s).1 (
+  elim (ops.is_get_world_counter (b.op_of n)) as (λ c. ops.is_get_world_counter (b.op_of n) ≡ c → seen (rf.proc_at (e.state_view fa) (State.at s.0) n vs s).1 ≡ seen s) [
+    | true ↦ λ q. grind (q)
+    | false ↦ λ q. elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c → seen (rf.proc_at (e.state_view fa) (State.at s.0) n vs s).1 ≡ seen s) [
+        | false ↦ λ q2. grind (q, q2)
+        | true ↦ λ q2.
+            let gs = e.state_globals s.0 in
+            elim (md.typed_target (b.op_of n) vs gs) as (λ o. md.typed_target (b.op_of n) vs gs ≡ o → seen (rf.proc_at (e.state_view fa) (State.at s.0) n vs s).1 ≡ seen s) [
+              | some x ↦ λ q3. grind (q, q2, q3)
+              | none ↦ λ q3. elim (md.module_store (b.op_of n) vs gs []) as (λ o. md.module_store (b.op_of n) vs gs [] ≡ o → seen (rf.proc_at (e.state_view fa) (State.at s.0) n vs s).1 ≡ seen s) [
+                  | some x ↦ λ q4. grind (q, q2, q3, q4)
+                  | none ↦ λ q4. grind (q, q2, q3, q4)
+                ] refl
+            ] refl
+      ] refl
+  ] refl)
+
+builtin-since : (n : List ℕ) (vs : List Value) (s : ES) → Since s (rf.run_builtin_at (e.state_view fa) (State.at s.0) n vs s).1
+builtin-since n vs s =
+  elim (b.proc_op (b.op_of n)) as (λ c. Since s (cond c (rf.proc_at (e.state_view fa) (State.at s.0) n vs s) (rf.plain_at (e.state_view fa) n vs s)).1) [
+    | true ↦ proc-since n vs s
+    | false ↦ plain-since n vs s
+  ]
+
+cast-since : (x : ptrs.Cast) (s : ES) → Since s (e.cast_t fa x s).1
+cast-since (cast_value v) s = since-refl s
+cast-since (cast_resolve k dn) s = ah.since-asked fa seen s (e.cast_t fa (cast_resolve k dn) s).1 (fx.resolve k) refl
+cast-since (cast_address sg c o) s = ah.since-asked fa seen s (e.cast_t fa (cast_address sg c o) s).1 (fx.address c) refl
+
+pub named-since : (n : List ℕ) (vs : List Value) (s : ES) → Since s (e.named_call fa n vs s).1
+named-since n vs s =
+  let G : Option ptrs.Cast → Outcome × ES = λ o. elim o [
+    | some x ↦ e.cast_t fa x s
+    | none ↦ rf.run_builtin_at (e.state_view fa) (State.at s.0) n vs s
+  ] in
+  elim (rf.world_ask n vs) as (λ c. Since s (cond c (e.world_t fa s) (G (rf.cast_asked (State.defs s.0) n vs))).1) [
+    | true ↦ ah.since-asked fa seen s (e.world_t fa s).1 (fx.world (State.version s.0)) refl
+    | false ↦ elim (rf.cast_asked (State.defs s.0) n vs) as (λ o. Since s (G o).1) [
+        | some x ↦ cast-since x s
+        | none ↦ builtin-since n vs s
+      ]
+  ]
+
+pub named-ahead : (n : List ℕ) (vs : List Value) (s : ES) → Ahead s (e.named_call fa n vs s) (e.named_call fa n vs s)
+named-ahead n vs s = alike s (e.named_call fa n vs s) (named-since n vs s)
+
+pub value-ahead : (v : Value) (vs : List Value) (s : ES) → Ahead s (e.value_call fa v vs s) (e.value_call fa v vs s)
+value-ahead v vs s =
+  let bare : Outcome × ES = zoom e.on_dh (λ q. ((cs.bare_ctor v vs (State.at s.0) q.0).0, ((cs.bare_ctor v vs (State.at s.0) q.0).1, q.1))) s in
+  let G : Option (List ℕ) → Outcome × ES = λ o. elim o [
+    | some n ↦ e.named_call fa n vs s
+    | none ↦ cond (cs.is_typ v) bare (thrown (not_callable v vs), s)
+  ] in
+  elim (b.builtin_of v) as (λ o. Ahead s (G o) (G o)) [
+    | some n ↦ named-ahead n vs s
+    | none ↦ ahead-cond s (cs.is_typ v) _ _ _ _ (alike s bare (since-same s bare.1 refl)) (still (thrown (not_callable v vs)) s)
+  ]
+
+pub declare-traced : (n : List ℕ) (s : State) → State.trace (e.declare_t n s) ≡ State.trace s
+declare-traced n s = elim (named_module n) as (λ o. State.trace (elim o as (λ x. State) [
+    | some m ↦ e.latest s
+    | none ↦ record s { globals = e.declb (e.t_stamp s) n (State.globals s); at = e.t_bumped n s; version = e.t_bumped n s }
+  ]) ≡ State.trace s) [
+  | some m ↦ refl
+  | none ↦ refl
+]
+
+declare-seen : (n : List ℕ) (s : ES) → seen (e.declare_t n s.0, s.1) ≡ seen s
+declare-seen n s = ap (λ l. (l, s.1)) (declare-traced n s.0)
+
+store-ahead : (n : List ℕ) (v : Value) (s : ES) → Ahead s (e.store_var n v s) (e.store_var n v s)
+store-ahead n v s =
+  let G : Option Value → Outcome × ES = λ o. elim o [
+    | some m ↦ (thrown (assign_error n (some (constant m))), s)
+    | none ↦ (ok v, (e.set_global n v s.0, s.1))
+  ] in
+  elim (named_module n) as (λ o. Ahead s (G o) (G o)) [
+    | some m ↦ still (thrown (assign_error n (some (constant m)))) s
+    | none ↦ alike s (ok v, (e.set_global n v s.0, s.1)) (since-same s (e.set_global n v s.0, s.1) refl)
+  ]
+
+-- ---- The forms, by their parts' runs
+
+-- What the parts' runs must do: from every state, `ev2` (more fuel) beside `ev`.
+abbrev pub Parts : Ev → Ev → Type 0
+Parts ev ev2 = (x : Expr) (s : ES) → Ahead s (ev x s) (ev2 x s)
+
+pub seq-ahead : (top : Bool) (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.seq top ev x s) (e.seq top ev2 x s)
+seq-ahead top ev ev2 H (a.app f y) s =
+  ahead-bind s _ _ _ _ (seq-ahead top ev ev2 H f s) (λ v u. ahead-from u (e.next_of top u.0, u.1) _ _ (next top u) (H y (e.next_of top u.0, u.1)))
+  where
+    next : (t : Bool) (u : ES) → seen (e.next_of t u.0, u.1) ≡ seen u
+    next true u = refl
+    next false u = refl
+seq-ahead top ev ev2 H other s = still (ok nothing) s
+
+pub values-ahead : (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.values ev x s) (e.values ev2 x s)
+values-ahead ev ev2 H (a.app (a.head h0 sp) c) s = still (ok []) s
+values-ahead ev ev2 H (a.app (a.app f c) y) s =
+  ahead-bind s _ _ _ _ (values-ahead ev ev2 H (a.app f c) s) (λ vs u. ahead-bind u _ _ _ _ (H y u) (λ v u2. still (ok (vs ++ (v ∷ []))) u2))
+values-ahead ev ev2 H other s = still (ok []) s
+
+pub prep-ahead : (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.prep_e ev x s) (e.prep_e ev2 x s)
+prep-ahead ev ev2 H (a.app (a.head h0 sp) c) s = still (ok ([], [])) s
+prep-ahead ev ev2 H (a.app (a.app f c) y) s =
+  ahead-bind s _ _ _ _ (prep-ahead ev ev2 H (a.app f c) s) (λ kp u.
+    ahead-cond u (e.is_atom (e.arg_of y)) _ _ _ _ (still (ok (e.add_arg y (e.elater (e.arg_of y)) kp)) u)
+      (ahead-bind u _ _ _ _ (H (e.arg_of y) u) (λ v u2. still (ok (e.add_arg y (e.enow v) kp)) u2)))
+prep-ahead ev ev2 H other s = still (ok ([], [])) s
+
+pub atom-ahead : (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.atom_e ev x s) (e.atom_e ev2 x s)
+atom-ahead ev ev2 H (a.lit l sp) s = H (a.lit l sp) s
+atom-ahead ev ev2 H (a.sym n sp) s = H (a.sym n sp) s
+atom-ahead ev ev2 H other s = still (thrown (refused 2516)) s
+
+pub cons-ahead : (v : Value) (s : ES) (x y : e.Got × ES) → Ahead s x y → Ahead s (e.cons_got v x.0, x.1) (e.cons_got v y.0, y.1)
+cons-ahead v s x y h =
+  ah.then-by fa seen (thrown stack_overflow) (thrown stack_overflow) s x y (λ o u. (e.cons_got v o, u)) (λ o u. (e.cons_got v o, u)) h
+    (λ o u. still (e.cons_got v o) u) (λ u. refl)
+
+pub args-ahead : (ev ev2 : Ev) → Parts ev ev2 → (xs : List e.EArg) (s : ES) → Ahead s (e.args_e ev xs s) (e.args_e ev2 xs s)
+args-ahead ev ev2 H [] s = still (ok []) s
+args-ahead ev ev2 H (e.enow v ∷ xs) s = cons-ahead v s (e.args_e ev xs s) (e.args_e ev2 xs s) (args-ahead ev ev2 H xs s)
+args-ahead ev ev2 H (e.elater y ∷ xs) s =
+  ahead-bind s _ _ _ _ (atom-ahead ev ev2 H y s) (λ v u. cons-ahead v u (e.args_e ev xs u) (e.args_e ev2 xs u) (args-ahead ev ev2 H xs u))
+
+kw_type-ahead : (ns : List (List ℕ)) (s : ES) → Ahead s (e.kw_type_e fa ns s) (e.kw_type_e fa ns s)
+kw_type-ahead ns s = ahead-bind s _ _ _ _ (named-ahead (bytes "tuple") (nt.syms ns) s) (λ t u.
+  alike u (e.apply_e (e.nt_e ∷ t ∷ []) u) (since-same u (e.apply_e (e.nt_e ∷ t ∷ []) u).1 refl))
+
+pub rest-ahead : (ev ev2 : Ev) → Parts ev ev2 → (n : List ℕ) (ns : List (List ℕ)) (kp : List e.EArg × List e.EArg) (s : ES)
+    → Ahead s (e.kw_rest fa ev n ns kp s) (e.kw_rest fa ev2 n ns kp s)
+rest-ahead ev ev2 H n ns kp s =
+  ahead-bind s _ _ _ _ (kw_type-ahead ns s) (λ ty u2.
+  ahead-bind u2 _ _ _ _ (args-ahead ev ev2 H kp.0 u2) (λ kv u3.
+  ahead-bind u3 _ _ _ _ (named-ahead (bytes "tuple") kv u3) (λ t u4.
+  ahead-bind u4 _ _ _ _ (value-ahead ty (t ∷ []) u4) (λ nv u5.
+  ahead-bind u5 _ _ _ _ (args-ahead ev ev2 H kp.1 u5) (λ pv u6.
+  ahead-bind u6 _ _ _ _ (still (e.read_var n u6.0) u6) (λ fv u7. still (kw.kw_call (Defs.decls (State.defs u7.0)) fv nv pv) u7))))))
+
+pub kwcall-ahead : (ev ev2 : Ev) → Parts ev ev2 → (n : List ℕ) (x : Expr) (s : ES) → Ahead s (e.kwcall fa ev n x s) (e.kwcall fa ev2 n x s)
+kwcall-ahead ev ev2 H n x s =
+  let G : Ev → Option (List (List ℕ)) → Outcome × ES = λ r o. elim o [
+    | some ns ↦ bind_step (e.prep_e r x s) (λ kp u. e.kw_rest fa r n ns kp u)
+    | none ↦ (thrown (refused 2517), s)
+  ] in
+  elim (e.kw_names_e x) as (λ o. Ahead s (G ev o) (G ev2 o)) [
+    | some ns ↦ ahead-bind s _ _ _ _ (prep-ahead ev ev2 H x s) (λ kp u. rest-ahead ev ev2 H n ns kp u)
+    | none ↦ still (thrown (refused 2517)) s
+  ]
+
+pub call-ahead : (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.call fa ev x s) (e.call fa ev2 x s)
+call-ahead ev ev2 H x s =
+  let G : Ev → Option (List ℕ) → Outcome × ES = λ r o. elim o [
+    | none ↦ (thrown (refused 2502), s)
+    | some n ↦ cond (e.has_kw x) (e.kwcall fa r n x s)
+        (bind_step (e.read_var n s.0, s) (λ v u. bind_step (e.values r x u) (λ vs u2. e.value_call fa v vs u2)))
+  ] in
+  elim (e.callee x) as (λ o. Ahead s (G ev o) (G ev2 o)) [
+    | none ↦ still (thrown (refused 2502)) s
+    | some n ↦ ahead-cond s (e.has_kw x) _ _ _ _ (kwcall-ahead ev ev2 H n x s)
+        (ahead-bind s _ _ _ _ (still (e.read_var n s.0) s) (λ v u. ahead-bind u _ _ _ _ (values-ahead ev ev2 H x u) (λ vs u2. value-ahead v vs u2)))
+  ]
+
+pub lit_call-ahead : (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.lit_call fa ev x s) (e.lit_call fa ev2 x s)
+lit_call-ahead ev ev2 H (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) s =
+  ahead-bind s _ _ _ _ (H (a.sym f fsp) s) (λ v u.
+    ahead-bind u _ _ _ _ (values-ahead ev ev2 H (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) u) (λ vs u2. named-ahead (bytes "literal_pow") (v ∷ vs) u2))
+lit_call-ahead ev ev2 H other s = still (thrown (refused 2503)) s
+
+-- ---- Comparison chains: a chain is out where its outcome is
+
+abbrev pub AheadC : ES → e.Chain × ES → e.Chain × ES → Type 0
+AheadC s x y = ah.AheadBy fa seen (e.stopped (thrown stack_overflow)) s x y
+
+stillC : (c : e.Chain) (s : ES) → AheadC s (c, s) (c, s)
+stillC c s = (since-refl s, inl refl)
+
+chain-part : (s : ES) (x y : Outcome × ES) (k k2 : Value → ES → e.Chain × ES)
+    → Ahead s x y → ((v : Value) (u : ES) → AheadC u (k v u) (k2 v u)) → AheadC s (bind_split e.outcome_chain x k) (bind_split e.outcome_chain y k2)
+chain-part s x y k k2 h hk =
+  ah.then-by fa seen (thrown stack_overflow) (e.stopped (thrown stack_overflow)) s x y
+    (λ o u. split_step (e.outcome_chain o) u k) (λ o u. split_step (e.outcome_chain o) u k2) h step (λ u. refl)
+  where
+    step : (o : Outcome) (u : ES) → AheadC u (split_step (e.outcome_chain o) u k) (split_step (e.outcome_chain o) u k2)
+    step (ok v) u = hk v u
+    step (thrown z) u = stillC (e.stopped (thrown z)) u
+
+test-ahead : (v : Value) (op : List ℕ) (w : Value) (s : ES) → AheadC s (e.test fa v op w s) (e.test fa v op w s)
+test-ahead v op w s = (named-since op (v ∷ w ∷ []) s, inl refl)
+
+pub first-ahead : (ev ev2 : Ev) → Parts ev ev2 → (g y : Expr) (s : ES) → AheadC s (e.first fa ev g y s) (e.first fa ev2 g y s)
+first-ahead ev ev2 H (a.app (a.app (a.head h0 sp) x) (a.sym op osp)) y s =
+  chain-part s _ _ _ _ (H x s) (λ v u. chain-part u _ _ _ _ (H y u) (λ w u2. test-ahead v op w u2))
+first-ahead ev ev2 H other y s = stillC (e.stopped (thrown (refused 2504))) s
+
+pub link-ahead : (ev ev2 : Ev) → Parts ev ev2 → (c : e.Chain) (y : Expr) (s : ES) → AheadC s (e.link fa ev c y s) (e.link fa ev2 c y s)
+link-ahead ev ev2 H (e.left v t) (a.sym op osp) s = stillC (e.link fa ev (e.left v t) (a.sym op osp) s).0 s
+link-ahead ev ev2 H (e.left v t) other s = stillC (e.stopped (thrown (refused 2505))) s
+link-ahead ev ev2 H (e.pending v op) y s = chain-part s _ _ _ _ (H y s) (λ w u. test-ahead v op w u)
+link-ahead ev ev2 H (e.stopped o) y s = stillC (e.stopped o) s
+
+pub chain-ahead : (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → AheadC s (e.chain fa ev x s) (e.chain fa ev2 x s)
+chain-ahead ev ev2 H (a.app g y) s =
+  elim (e.opens g) as (λ c. AheadC s (cond c (e.first fa ev g y s) (e.link fa ev (e.chain fa ev g s).0 y (e.chain fa ev g s).1))
+      (cond c (e.first fa ev2 g y s) (e.link fa ev2 (e.chain fa ev2 g s).0 y (e.chain fa ev2 g s).1))) [
+    | true ↦ first-ahead ev ev2 H g y s
+    | false ↦ ah.then-by fa seen (e.stopped (thrown stack_overflow)) (e.stopped (thrown stack_overflow)) s (e.chain fa ev g s) (e.chain fa ev2 g s)
+        (λ c u. e.link fa ev c y u) (λ c u. e.link fa ev2 c y u) (chain-ahead ev ev2 H g s) (λ c u. link-ahead ev ev2 H c y u) (λ u. refl)
+  ]
+chain-ahead ev ev2 H other s = stillC (e.stopped (thrown (refused 2506))) s
+
+pub finish-ahead : (s : ES) (x y : e.Chain × ES) → AheadC s x y → Ahead s (e.finish x.0, x.1) (e.finish y.0, y.1)
+finish-ahead s x y h =
+  ah.then-by fa seen (e.stopped (thrown stack_overflow)) (thrown stack_overflow) s x y (λ c u. (e.finish c, u)) (λ c u. (e.finish c, u)) h
+    (λ c u. still (e.finish c) u) (λ u. refl)
+
+-- ---- Assignments and conditions
+
+pub place_tail-ahead : (ev ev2 : Ev) → Parts ev ev2 → (n : List ℕ) (x : Expr) (s : ES) → Ahead s (e.place_tail_t ev n x s) (e.place_tail_t ev2 n x s)
+place_tail-ahead ev ev2 H n (a.app g y) s =
+  ahead-cond s (e.block_t (a.app g y)) _ _ _ _ (ahead-bind s _ _ _ _ (seq-ahead false ev ev2 H g s) (λ v u. place_tail-ahead ev ev2 H n y u))
+    (ahead-from s (e.declare_t n s.0, s.1) _ _ (declare-seen n s) (H (a.app g y) (e.declare_t n s.0, s.1)))
+place_tail-ahead ev ev2 H n other s = ahead-from s (e.declare_t n s.0, s.1) _ _ (declare-seen n s) (H other (e.declare_t n s.0, s.1))
+
+pub place-ahead : (ev ev2 : Ev) → Parts ev ev2 → (n : List ℕ) (x : Expr) (s : ES) → Ahead s (e.place_t ev n x s) (e.place_t ev2 n x s)
+place-ahead ev ev2 H n x s =
+  ahead-cond s (e.chained_t x) _ _ _ _
+    (ahead-bind s _ _ _ _ (H x s) (λ w u. alike u (ok w, (e.declare_t n u.0, u.1)) (since-same u (e.declare_t n u.0, u.1) (declare-seen n u))))
+    (place_tail-ahead ev ev2 H n x s)
+
+pub assign-ahead : (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.assign ev x s) (e.assign ev2 x s)
+assign-ahead ev ev2 H (a.app (a.app (a.head h0 sp) (a.sym n nsp)) x) s = ahead-bind s _ _ _ _ (place-ahead ev ev2 H n x s) (λ v u. store-ahead n v u)
+assign-ahead ev ev2 H other s = still (thrown (refused 2508)) s
+
+pub short-ahead : (c : Bool) (ev ev2 : Ev) → Parts ev ev2 → (x : Expr) (s : ES) → Ahead s (e.short c ev x s) (e.short c ev2 x s)
+short-ahead c ev ev2 H (a.app (a.app (a.head h0 sp) x) y) s =
+  ahead-bind s _ _ _ _ (H x s) (λ v u.
+    let G : Ev → Value → Outcome × ES = λ r w. elim w [
+      | bool t ↦ cond t (cond c (r y u) (ok (bool true), u)) (cond c (ok (bool false), u) (r y u))
+      | other ↦ (thrown (type_error other), u)
+    ] in
+    elim v as (λ w. Ahead u (G ev w) (G ev2 w)) [
+      | bool t ↦ ahead-cond u t _ _ _ _ (ahead-cond u c _ _ _ _ (H y u) (still (ok (bool true)) u)) (ahead-cond u c _ _ _ _ (still (ok (bool false)) u) (H y u))
+      | other ↦ still (thrown (type_error other)) u
+    ])
+short-ahead c ev ev2 H other s = still (thrown (refused 2509)) s
+
+-- ---- A node, and `eval`
+
+pub node-ahead : (ev ev2 : Ev) → Parts ev ev2 → (h0 : Head) (x : Expr) (s : ES) → Ahead s (e.node fa ev h0 x s) (e.node fa ev2 h0 x s)
+node-ahead ev ev2 H h0 x s =
+  ahead-cond s (same_head h0 Toplevel || same_head h0 Block) _ _ _ _ (seq-ahead (same_head h0 Toplevel) ev ev2 H x s) (
+  ahead-cond s (same_head h0 Call) _ _ _ _
+    (ahead-cond s (a.literal_power x) _ _ _ _ (lit_call-ahead ev ev2 H x s) (ahead-cond s (e.broadcast_call x) _ _ _ _ (still (thrown unsupported) s) (call-ahead ev ev2 H x s))) (
+  ahead-cond s (same_head h0 Comparison) _ _ _ _ (finish-ahead s (e.chain fa ev x s) (e.chain fa ev2 x s) (chain-ahead ev ev2 H x s)) (
+  ahead-cond s (same_head h0 (HeadToken Eq)) _ _ _ _ (assign-ahead ev ev2 H x s) (
+  ahead-cond s (same_head h0 (HeadToken AmpAmp)) _ _ _ _ (short-ahead true ev ev2 H x s) (
+  ahead-cond s (same_head h0 (HeadToken BarBar)) _ _ _ _ (short-ahead false ev ev2 H x s) (still (thrown (refused 2510)) s))))))
+
+-- One level of nesting, its parts at `f` and `g`.
+level-ahead : (f g : ℕ) → Parts (e.eval fa f) (e.eval fa g) → Parts (e.eval fa (suc f)) (e.eval fa (suc g))
+level-ahead f g H (a.head h0 sp) s = node-ahead (e.eval fa f) (e.eval fa g) H h0 (a.head h0 sp) s
+level-ahead f g H (a.app g0 y) s =
+  let G : ℕ → Option Head → Outcome × ES = λ k o. elim o [ | none ↦ (thrown unsupported, s) | some h0 ↦ e.node fa (e.eval fa k) h0 (a.app g0 y) s ] in
+  elim (e.head_of g0) as (λ o. Ahead s (G f o) (G g o)) [
+    | none ↦ still (thrown unsupported) s
+    | some h0 ↦ node-ahead (e.eval fa f) (e.eval fa g) H h0 (a.app g0 y) s
+  ]
+level-ahead f g H other s = still (e.eval fa (suc f) other s).0 s
+
+pub eval-ahead : (f g : ℕ) → f ≤ g → Parts (e.eval fa f) (e.eval fa g)
+eval-ahead zero zero le x s = still (thrown stack_overflow) s
+eval-ahead zero (suc g) le x s = let up = (level-ahead g g (eval-ahead g g (grind)) x s).0 in (up, inr (refl, up))
+eval-ahead (suc f) zero le x s = absurd (grind (le))
+eval-ahead (suc f) (suc g) le x s = level-ahead f g (eval-ahead f g (grind (le))) x s
+
+-- What a run traces and does to the binding, it does by its exchanges.
+pub eval-since : (f : ℕ) (x : Expr) (s : ES) → Since s (e.eval fa f x s).1
+eval-since f x s = (eval-ahead f f (grind) x s).0
 
 -- Whether an outcome is running out of nesting fuel.
 abbrev pub isov : Outcome → Bool
 isov (thrown stack_overflow) = true
 isov other = false
 
-abbrev pub isovG : e.Got → Bool
-isovG (thrown stack_overflow) = true
-isovG other = false
+-- `ev2` does what `ev` does, wherever `ev` doesn't run out.
+abbrev pub Mono : Ev → Ev → Type 0
+Mono ev ev2 = (x : Expr) (s : ES) → isov (ev x s).0 ≡ false → ev2 x s ≡ ev x s
 
--- `ev'` does what `ev` does, wherever `ev` doesn't run out.
-abbrev pub Mono : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → (Expr → State × S → Outcome × (State × S)) → Type 0
-Mono {S = S} ev ev2 = (x : Expr) (s : State × S) → isov (ev x s).0 ≡ false → ev2 x s ≡ ev x s
+-- **More fuel changes nothing**, where a run doesn't run out.
+pub eval-mono : (f g : ℕ) → f ≤ g → Mono (e.eval fa f) (e.eval fa g)
+eval-mono f g le x s h = elim (eval-ahead f g le x s).1 [
+  | inl q ↦ q
+  | inr q ↦ absurd (grind (h, q.0))
+]
 
-pub seq-mono : {S : Type 0} (top : Bool) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isov (e.seq top ev x s).0 ≡ false → e.seq top ev2 x s ≡ e.seq top ev x s
-seq-mono top ev ev2 mo (a.app f y) s h =
-  let r = e.seq top ev f s in
-  elim r.0 as (λ z. r.0 ≡ z → e.seq top ev2 (a.app f y) s ≡ e.seq top ev (a.app f y) s) [
-    | ok v ↦ λ eq.
-        let ih = seq-mono top ev ev2 mo f s (grind (eq)) in
-        let m2 = mo y ((e.next_of top r.1.0, r.1.1)) (grind (h, eq)) in
-        grind (eq, ih, m2)
-    | thrown x ↦ λ eq. let ih = seq-mono top ev ev2 mo f s (grind (eq, h)) in grind (eq, ih)
-  ] refl
-seq-mono top ev ev2 mo other s h = refl
-
-pub values-mono : {S : Type 0} (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isovG (e.values ev x s).0 ≡ false → e.values ev2 x s ≡ e.values ev x s
-values-mono ev ev2 mo (a.app (a.head h0 sp) c) s h = refl
-values-mono ev ev2 mo (a.app (a.app f c) y) s h =
-  let r = e.values ev (a.app f c) s in
-  elim r.0 as (λ z. r.0 ≡ z → e.values ev2 (a.app (a.app f c) y) s ≡ e.values ev (a.app (a.app f c) y) s) [
-    | ok vs ↦ λ eq.
-        let ih = values-mono ev ev2 mo (a.app f c) s (grind (eq)) in
-        let m2 = mo y r.1 (grind (h, eq)) in
-        grind (eq, ih, m2)
-    | thrown x ↦ λ eq. let ih = values-mono ev ev2 mo (a.app f c) s (grind (eq, h)) in grind (eq, ih)
-  ] refl
-values-mono ev ev2 mo other s h = refl
-
-abbrev pub isovK : e.KP → Bool
-isovK (thrown stack_overflow) = true
-isovK other = false
-
--- A keyword call's first pass (#2046): each compound argument by `ev`.
-pub prep-mono : {S : Type 0} (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isovK (e.prep_e ev x s).0 ≡ false → e.prep_e ev2 x s ≡ e.prep_e ev x s
-prep-mono ev ev2 mo (a.app (a.head h0 sp) c) s h = refl
-prep-mono ev ev2 mo (a.app (a.app f c) y) s h =
-  let r = e.prep_e ev (a.app f c) s in
-  elim r.0 as (λ z. r.0 ≡ z → e.prep_e ev2 (a.app (a.app f c) y) s ≡ e.prep_e ev (a.app (a.app f c) y) s) [
-    | ok kp ↦ λ eq.
-        let ih = prep-mono ev ev2 mo (a.app f c) s (grind (eq)) in
-        elim (e.is_atom (e.arg_of y)) as (λ b0. e.is_atom (e.arg_of y) ≡ b0 → e.prep_e ev2 (a.app (a.app f c) y) s ≡ e.prep_e ev (a.app (a.app f c) y) s) [
-          | true ↦ λ ea. grind (eq, ih, ea)
-          | false ↦ λ ea. let m2 = mo (e.arg_of y) r.1 (grind (h, eq, ea)) in grind (eq, ih, ea, m2)
-        ] refl
-    | thrown x ↦ λ eq. let ih = prep-mono ev ev2 mo (a.app f c) s (grind (eq, h)) in grind (eq, ih)
-  ] refl
-prep-mono ev ev2 mo other s h = refl
-
--- An atom read later: `ev`'s literal or name.
-pub atom-mono : {S : Type 0} (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (y : Expr) (s : State × S)
-    → isov (e.atom_e ev y s).0 ≡ false → e.atom_e ev2 y s ≡ e.atom_e ev y s
-atom-mono ev ev2 mo (a.lit l sp) s h = mo (a.lit l sp) s h
-atom-mono ev ev2 mo (a.sym n sp) s h = mo (a.sym n sp) s h
-atom-mono ev ev2 mo other s h = refl
-
-pub cons-ov : (v : Value) (g : e.Got) → isovG (e.cons_got v g) ≡ isovG g
-cons-ov v (ok vs) = refl
-cons-ov v (thrown y) = refl
-
--- The arguments' values, each atom read by `ev`.
-pub args-mono : {S : Type 0} (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (xs : List e.EArg) (s : State × S)
-    → isovG (e.args_e ev xs s).0 ≡ false → e.args_e ev2 xs s ≡ e.args_e ev xs s
-args-mono ev ev2 mo [] s h = refl
-args-mono ev ev2 mo (e.enow v ∷ xs) s h =
-  let ih = args-mono ev ev2 mo xs s (grind (h, cons-ov v (e.args_e ev xs s).0)) in grind (ih)
-args-mono ev ev2 mo (e.elater y ∷ xs) s h =
-  let r = e.atom_e ev y s in
-  elim r.0 as (λ z. r.0 ≡ z → e.args_e ev2 (e.elater y ∷ xs) s ≡ e.args_e ev (e.elater y ∷ xs) s) [
-    | ok v ↦ λ eq.
-        let am = atom-mono ev ev2 mo y s (grind (eq)) in
-        let ih = args-mono ev ev2 mo xs r.1 (grind (h, eq, cons-ov v (e.args_e ev xs r.1).0)) in
-        grind (eq, am, ih)
-    | thrown x ↦ λ eq. let am = atom-mono ev ev2 mo y s (grind (eq, h)) in grind (eq, am)
-  ] refl
-
--- After the first pass: only the arguments' atoms read by `ev`.
-pub rest-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (n : _) (ns : List (List ℕ)) (kp : List e.EArg × List e.EArg) (s : State × S)
-    → isov (e.kw_rest fa ev n ns kp s).0 ≡ false → e.kw_rest fa ev2 n ns kp s ≡ e.kw_rest fa ev n ns kp s
-rest-mono fa ev ev2 mo n ns kp s h =
-  let T = e.kw_type_e fa ns s in
-  elim T.0 as (λ z. T.0 ≡ z → e.kw_rest fa ev2 n ns kp s ≡ e.kw_rest fa ev n ns kp s) [
-    | thrown y ↦ λ et. grind (et)
-    | ok ty ↦ λ et.
-        let A = e.args_e ev kp.0 T.1 in
-        elim A.0 as (λ z. A.0 ≡ z → e.kw_rest fa ev2 n ns kp s ≡ e.kw_rest fa ev n ns kp s) [
-          | thrown y ↦ λ ea. grind (et, ea, args-mono ev ev2 mo kp.0 T.1 (grind (h, et, ea)))
-          | ok kv ↦ λ ea.
-              let am = args-mono ev ev2 mo kp.0 T.1 (grind (ea)) in
-              let U = e.named_call fa (bytes "tuple") kv A.1 in
-              elim U.0 as (λ z. U.0 ≡ z → e.kw_rest fa ev2 n ns kp s ≡ e.kw_rest fa ev n ns kp s) [
-                | thrown y ↦ λ eu. grind (et, ea, am, eu)
-                | ok t ↦ λ eu.
-                    let V = e.value_call fa ty (t ∷ []) U.1 in
-                    elim V.0 as (λ z. V.0 ≡ z → e.kw_rest fa ev2 n ns kp s ≡ e.kw_rest fa ev n ns kp s) [
-                      | thrown y ↦ λ evv. grind (et, ea, am, eu, evv)
-                      | ok nv ↦ λ evv.
-                          let B = e.args_e ev kp.1 V.1 in
-                          elim B.0 as (λ z. B.0 ≡ z → e.kw_rest fa ev2 n ns kp s ≡ e.kw_rest fa ev n ns kp s) [
-                            | thrown y ↦ λ eb. grind (et, ea, am, eu, evv, eb, args-mono ev ev2 mo kp.1 V.1 (grind (h, et, ea, eu, evv, eb)))
-                            | ok pv ↦ λ eb. grind (et, ea, am, eu, evv, eb, args-mono ev ev2 mo kp.1 V.1 (grind (eb)))
-                          ] refl
-                    ] refl
-              ] refl
-        ] refl
-  ] refl
-
-pub kwcall-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (n : _) (x : Expr) (s : State × S)
-    → isov (e.kwcall fa ev n x s).0 ≡ false → e.kwcall fa ev2 n x s ≡ e.kwcall fa ev n x s
-kwcall-mono fa ev ev2 mo n x s h =
-  elim (e.kw_names_e x) as (λ z. e.kw_names_e x ≡ z → e.kwcall fa ev2 n x s ≡ e.kwcall fa ev n x s) [
-    | none ↦ λ en. grind (en)
-    | some ns ↦ λ en.
-        let P = e.prep_e ev x s in
-        elim P.0 as (λ z. P.0 ≡ z → e.kwcall fa ev2 n x s ≡ e.kwcall fa ev n x s) [
-          | thrown y ↦ λ ep. grind (en, ep, prep-mono ev ev2 mo x s (grind (h, en, ep)))
-          | ok kp ↦ λ ep.
-              let pm = prep-mono ev ev2 mo x s (grind (ep)) in
-              grind (en, ep, pm, rest-mono fa ev ev2 mo n ns kp P.1 (grind (h, en, ep)))
-        ] refl
-  ] refl
-
-pub call-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isov (e.call fa ev x s).0 ≡ false → e.call fa ev2 x s ≡ e.call fa ev x s
-call-mono fa ev ev2 mo x s h =
-  elim (e.callee x) as (λ z. e.callee x ≡ z → e.call fa ev2 x s ≡ e.call fa ev x s) [
-    | none ↦ λ ec. grind (ec)
-    | some n ↦ λ ec.
-        elim (e.has_kw x) as (λ b0. e.has_kw x ≡ b0 → e.call fa ev2 x s ≡ e.call fa ev x s) [
-          | true ↦ λ ek. grind (ec, ek, kwcall-mono fa ev ev2 mo n x s (grind (ec, ek, h)))
-          | false ↦ λ ek. elim (e.read_var n s.0) as (λ o. e.read_var n s.0 ≡ o → e.call fa ev2 x s ≡ e.call fa ev x s) [
-              | ok v ↦ λ er. grind (ec, ek, er, values-mono ev ev2 mo x s (grind (ec, ek, er, h)))
-              | thrown y ↦ λ er. grind (ec, ek, er)
-            ] refl
-        ] refl
-  ] refl
-
--- A literal power's call (#940): `^` by its name, then the operands.
-pub lit_call-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isov (e.lit_call fa ev x s).0 ≡ false → e.lit_call fa ev2 x s ≡ e.lit_call fa ev x s
-lit_call-mono fa ev ev2 mo (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) s h =
-  let q = ev (a.sym f fsp) s in
-  let m1 = mo (a.sym f fsp) s (grind (h)) in
-  elim q.0 as (λ z. q.0 ≡ z → e.lit_call fa ev2 (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) s
-      ≡ e.lit_call fa ev (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) s) [
-    | ok v ↦ λ eq. grind (eq, m1, values-mono ev ev2 mo (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) q.1 (grind (h, eq, m1)))
-    | thrown z ↦ λ eq. grind (eq, m1, h)
-  ] refl
-lit_call-mono fa ev ev2 mo other s h = refl
-
--- A chain's state ran out when its outcome would.
-pub first-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (g y : Expr) (s : State × S)
-    → isov (e.finish (e.first fa ev g y s).0) ≡ false → e.first fa ev2 g y s ≡ e.first fa ev g y s
-first-mono fa ev ev2 mo (a.app (a.app (a.head h0 sp) x) (a.sym op osp)) y s h =
-  let r = ev x s in
-  let m1 = mo x s (grind (h)) in
-  elim r.0 as (λ z. r.0 ≡ z → e.first fa ev2 (a.app (a.app (a.head h0 sp) x) (a.sym op osp)) y s ≡ e.first fa ev (a.app (a.app (a.head h0 sp) x) (a.sym op osp)) y s) [
-    | ok v ↦ λ eq. let m2 = mo y r.1 (grind (h, eq)) in grind (eq, m1, m2)
-    | thrown z ↦ λ eq. grind (eq, m1)
-  ] refl
-first-mono fa ev ev2 mo other y s h = refl
-
-pub link-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (c : e.Chain) (y : Expr) (s : State × S)
-    → isov (e.finish (e.link fa ev c y s).0) ≡ false → e.link fa ev2 c y s ≡ e.link fa ev c y s
-link-mono fa ev ev2 mo (e.left v t) (a.sym op osp) s h = refl
-link-mono fa ev ev2 mo (e.left v t) other s h = refl
-link-mono fa ev ev2 mo (e.pending v op) y s h = let m1 = mo y s (grind (h)) in grind (m1)
-link-mono fa ev ev2 mo (e.stopped o) y s h = refl
-
-pub link-keeps : {S : Type 0} (fa : Answers S) (ev : Expr → State × S → Outcome × (State × S)) (c : e.Chain) (y : Expr) (s : State × S)
-    → isov (e.finish (e.link fa ev c y s).0) ≡ false → isov (e.finish c) ≡ false
-link-keeps fa ev (e.left v t) y s h = refl
-link-keeps fa ev (e.pending v op) y s h = refl
-link-keeps fa ev (e.stopped o) y s h = h
-
-pub chain-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isov (e.finish (e.chain fa ev x s).0) ≡ false → e.chain fa ev2 x s ≡ e.chain fa ev x s
-chain-mono fa ev ev2 mo (a.app g y) s h =
-  elim (e.opens g) as (λ b0. e.opens g ≡ b0 → e.chain fa ev2 (a.app g y) s ≡ e.chain fa ev (a.app g y) s) [
-    | true ↦ λ eo. grind (eo, first-mono fa ev ev2 mo g y s (grind (eo, h)))
-    | false ↦ λ eo.
-        let r = e.chain fa ev g s in
-        let ih = chain-mono fa ev ev2 mo g s (link-keeps fa ev r.0 y r.1 (grind (eo, h))) in
-        let lm = link-mono fa ev ev2 mo r.0 y r.1 (grind (eo, h)) in
-        grind (eo, ih, lm)
-  ] refl
-chain-mono fa ev ev2 mo other s h = refl
-
--- Where `x = v` declares `x` (#3538, layers 4 and 5): a block's statements before the last, then the last
--- the same way.
-pub place_tail-mono : {S : Type 0} (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (n : List ℕ) (x : Expr) (s : State × S)
-    → isov (e.place_tail_t ev n x s).0 ≡ false → e.place_tail_t ev2 n x s ≡ e.place_tail_t ev n x s
-place_tail-mono ev ev2 mo n (a.app f y) s h =
-  elim (dec (e.block_t (a.app f y))) [
-    | inl t ↦
-        let r = e.seq false ev f s in
-        elim r.0 as (λ z. r.0 ≡ z → e.place_tail_t ev2 n (a.app f y) s ≡ e.place_tail_t ev n (a.app f y) s) [
-          | ok v ↦ λ eq.
-              let ih = seq-mono false ev ev2 mo f s (grind (eq)) in
-              let m2 = place_tail-mono ev ev2 mo n y r.1 (grind (h, eq, t)) in
-              grind (t, eq, ih, m2)
-          | thrown z ↦ λ eq. let ih = seq-mono false ev ev2 mo f s (grind (eq, h, t)) in grind (t, eq, ih)
-        ] refl
-    | inr t ↦ grind (t, mo (a.app f y) (e.declare_t n s.0, s.1) (grind (t, h)))
-  ]
-place_tail-mono ev ev2 mo n other s h = mo other (e.declare_t n s.0, s.1) h
-
-pub place-mono : {S : Type 0} (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (n : List ℕ) (x : Expr) (s : State × S)
-    → isov (e.place_t ev n x s).0 ≡ false → e.place_t ev2 n x s ≡ e.place_t ev n x s
-place-mono ev ev2 mo n x s h =
-  elim (dec (e.chained_t x)) [
-    | inl t ↦
-        let r = ev x s in
-        elim r.0 as (λ z. r.0 ≡ z → e.place_t ev2 n x s ≡ e.place_t ev n x s) [
-          | ok v ↦ λ eq. grind (t, eq, mo x s (grind (eq)))
-          | thrown y ↦ λ eq. grind (t, eq, mo x s (grind (eq, t, h)))
-        ] refl
-    | inr f ↦ grind (f, place_tail-mono ev ev2 mo n x s (grind (f, h)))
-  ]
-
-pub assign-mono : {S : Type 0} (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isov (e.assign ev x s).0 ≡ false → e.assign ev2 x s ≡ e.assign ev x s
-assign-mono ev ev2 mo (a.app (a.app (a.head h0 sp) (a.sym n nsp)) x) s h =
-  let r = e.place_t ev n x s in
-  elim r.0 as (λ z. r.0 ≡ z → e.assign ev2 (a.app (a.app (a.head h0 sp) (a.sym n nsp)) x) s ≡ e.assign ev (a.app (a.app (a.head h0 sp) (a.sym n nsp)) x) s) [
-    | ok v ↦ λ eq. grind (eq, place-mono ev ev2 mo n x s (grind (eq)))
-    | thrown y ↦ λ eq. grind (eq, place-mono ev ev2 mo n x s (grind (eq, h)))
-  ] refl
-assign-mono ev ev2 mo other s h = refl
-
-pub short-mono : {S : Type 0} (b0 : Bool) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (x : Expr) (s : State × S)
-    → isov (e.short b0 ev x s).0 ≡ false → e.short b0 ev2 x s ≡ e.short b0 ev x s
-short-mono b0 ev ev2 mo (a.app (a.app (a.head h0 sp) x) y) s h =
-  let r = ev x s in
-  let m1 = mo x s (grind (h)) in
-  elim r.0 as (λ z. r.0 ≡ z → e.short b0 ev2 (a.app (a.app (a.head h0 sp) x) y) s ≡ e.short b0 ev (a.app (a.app (a.head h0 sp) x) y) s) [
-    | ok v ↦ λ eq.
-        elim v as (λ w. v ≡ w → e.short b0 ev2 (a.app (a.app (a.head h0 sp) x) y) s ≡ e.short b0 ev (a.app (a.app (a.head h0 sp) x) y) s) [
-          | bool c ↦ λ ev0.
-              elim (cond c b0 (not b0)) as (λ u. cond c b0 (not b0) ≡ u → e.short b0 ev2 (a.app (a.app (a.head h0 sp) x) y) s ≡ e.short b0 ev (a.app (a.app (a.head h0 sp) x) y) s) [
-                | true ↦ λ eu. let m2 = mo y r.1 (grind (h, eq, ev0, eu)) in grind (eq, ev0, eu, m1, m2)
-                | false ↦ λ eu. grind (eq, ev0, eu, m1)
-              ] refl
-          | other ↦ λ ev0. grind (eq, ev0, m1)
-        ] refl
-    | thrown z ↦ λ eq. grind (eq, m1)
-  ] refl
-short-mono b0 ev ev2 mo other s h = refl
-
--- A node, by its head.
-pub node-mono : {S : Type 0} (fa : Answers S) (ev ev2 : Expr → State × S → Outcome × (State × S)) → Mono ev ev2 → (h0 : Head) (x : Expr) (s : State × S)
-    → isov (e.node fa ev h0 x s).0 ≡ false → e.node fa ev2 h0 x s ≡ e.node fa ev h0 x s
-node-mono fa ev ev2 mo Toplevel x s h = seq-mono true ev ev2 mo x s h
-node-mono fa ev ev2 mo Block x s h = seq-mono false ev ev2 mo x s h
-node-mono {S = S} fa ev ev2 mo Call x s h = either (a.literal_power x) (e.broadcast_call x) h
-  where
-    route : (Expr → State × S → Outcome × (State × S)) → Bool → Bool → Outcome × (State × S)
-    route run lit dot = cond lit (e.lit_call fa run x s) (cond dot (thrown unsupported, s) (e.call fa run x s))
-    either : (lit dot : Bool) → isov (route ev lit dot).0 ≡ false → route ev2 lit dot ≡ route ev lit dot
-    either true dot q = lit_call-mono fa ev ev2 mo x s q
-    either false true q = refl
-    either false false q = call-mono fa ev ev2 mo x s q
-node-mono fa ev ev2 mo Comparison x s h = grind (chain-mono fa ev ev2 mo x s h)
-node-mono fa ev ev2 mo (HeadToken Eq) x s h = assign-mono ev ev2 mo x s h
-node-mono fa ev ev2 mo (HeadToken AmpAmp) x s h = short-mono true ev ev2 mo x s h
-node-mono fa ev ev2 mo (HeadToken BarBar) x s h = short-mono false ev ev2 mo x s h
-node-mono fa ev ev2 mo other x s h = refl
-
--- So `eval` with more fuel does the same, wherever it didn't run out.
-pub eval-mono : {S : Type 0} (fa : Answers S) (f g : ℕ) → f ≤ g → Mono (e.eval fa f) (e.eval fa g)
-eval-mono fa zero g le x s h = absurd (grind (h))
-eval-mono fa (suc f) zero le x s h = absurd (grind (le))
-eval-mono fa (suc f) (suc g) le (a.head h0 sp) s h = node-mono fa (e.eval fa f) (e.eval fa g) (eval-mono fa f g (grind (le))) h0 (a.head h0 sp) s h
-eval-mono fa (suc f) (suc g) le (a.app g0 y) s h =
-  elim (e.head_of g0) as (λ z. e.head_of g0 ≡ z → e.eval fa (suc g) (a.app g0 y) s ≡ e.eval fa (suc f) (a.app g0 y) s) [
-    | none ↦ λ eh. grind (eh)
-    | some h0 ↦ λ eh. grind (eh, node-mono fa (e.eval fa f) (e.eval fa g) (eval-mono fa f g (grind (le))) h0 (a.app g0 y) s (grind (eh, h)))
-  ] refl
-eval-mono fa (suc f) (suc g) le other s h = refl
+-- **The limit law**: whatever the fuel `f`, a run with more goes on from what its run told and asked: its trace is a
+-- beginning of the longer one, and the binding is where the longer run finds it.
+pub eval-cut : (f g : ℕ) → f ≤ g → (x : Expr) (s : ES) → Since (e.eval fa f x s).1 (e.eval fa g x s).1
+eval-cut f g le x s = elim (eval-ahead f g le x s).1 [
+  | inl q ↦ since-same (e.eval fa f x s).1 (e.eval fa g x s).1 (ap (λ y. seen y.1) q)
+  | inr q ↦ q.1
+]
