@@ -93,6 +93,10 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   it prints another integer under each, and loads through the pointer it gets back under both.
   It also retypes the pointer and moves it by bytes (`add_ptr`, `sub_ptr`), and `run/ptr_null.jl` compares Base's
   `C_NULL` (the prelude's, #3380 K3): neither asks the binding anything.
+- **Who can tell two runs apart** (#4037; [`src/observers.rt`](src/observers.rt)): pairs of programs that
+  differ by one silent statement, for the table in [eval's README](../../../crates/verne/eval/README.md): a
+  binding with no memory left shows an unused cell, and a world number shows an unused method, by both
+  evaluators.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
