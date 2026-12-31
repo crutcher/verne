@@ -316,6 +316,8 @@ test("the ladder: a unit's load rung by parse and the share that lowers, its tes
   expect(file("base/array.jl")).not.toHaveProperty("parse");
   // A group is not parsed only when none of its files is: base/compiler/ lowers 30 of 32.
   expect(base.groups.map((g: any) => [g.name, g.ladder])).toEqual([["base/compiler/", [4, null]], ["base/", [2, null]]]);
+  // A root rolls up its files: Base lowers 44 of 62.
+  expect([base.statements, base.lower, base.ladder]).toEqual([62, 44, [3, null]]);
 });
 
 test("a bad coverage file is refused", () => {
@@ -370,6 +372,7 @@ test("Julia's tests: groups, files and roots get theirs", () => {
   // The tests' rung: 3 of 5 of array.jl's agree; 4 of base/'s 7; none tested of tuple.jl or base/compiler/.
   expect([array.ladder, group["base/"].ladder, group["base/compiler/"].ladder]).toEqual([[2, 7], [2, 7], [5, null]]);
   expect(group["base/"].files.find((f: any) => f.path === "base/tuple.jl").ladder).toEqual([3, null]);
+  expect([base.ladder[1], std.ladder[1]]).toEqual([7, 7]);
   expect(std.groups[0].tests.julia_error).toBe(1);
   expect([base.tests.agree, std.tests.extracted]).toEqual([5, 3]);
 });

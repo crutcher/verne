@@ -810,7 +810,8 @@ export function testRung(t: { extracted: number; agree: number } | undefined): n
  * folder, a stdlib package) and their files, each with its statements and the statements that lower,
  * the files' top gaps as indices into `gaps`, and the age of the measurement in days. A stdlib package
  * the export's `packages` calls external (its source is fetched, not in Julia's tree) is `external`. Each
- * file and group has its `ladder`: [its load rung, its tests' rung or null], `testsView` setting the second;
+ * file, group and root has its `ladder`: [its load rung, its tests' rung or null], `testsView` setting the second
+ * (a group's and a root's roll up their files: the share of all their statements that lower, of all their tests that agree);
  * `ladder` names the rungs. A root is any part of the corpus (Base, the stdlib; later, packages). */
 export function coverageView(cov: any, today: string): any {
   for (const k of ["measured", "verne", "julia", "roots", "gaps", "files"]) {
@@ -847,7 +848,7 @@ export function coverageView(cov: any, today: string): any {
     groups.sort((a, b) => b.statements - a.statements || byCodePoint(a.name, b.name));
     const [n, low] = total(groups);
     outRoots.push({ id: root, name: ROOT_NAMES[root] ?? root, module: meta.module ?? null, statements: n, lower: low, groups,
-      not_measured: meta.not_measured || {} });
+      not_measured: meta.not_measured || {}, ladder: [loadRung(n, low, groups.length === 0 || groups.some(g => g.ladder[0] !== 0)), null] });
   }
   // A third item is the gap's refusal code (#2544), when it has one.
   const gaps = (cov.gaps as any[]).map(([name, issue, ...code]) => {
@@ -916,7 +917,11 @@ export function testsView(cov: any, tests: any, today: string): any {
     f.tests.of.push(t.test);
     f.ladder[1] = testRung(f.tests);
   }
-  for (const r of cov.roots) if (r.id in tests.roots) r.tests = counts(tests.roots[r.id], r.id);
+  for (const r of cov.roots) {
+    if (!(r.id in tests.roots)) continue;
+    r.tests = counts(tests.roots[r.id], r.id);
+    r.ladder[1] = testRung(r.tests);
+  }
   cov.tests = { measured: tests.measured, age_days: daysBetween(today, tests.measured), verne: tests.verne,
     julia: tests.julia, julia_commit: tests.julia_commit, totals: counts(tests.totals, "the totals"), orphans: orphans.sort(byCodePoint), unmapped: [...tests.unmapped] };
   if (tests.stdlib_reach !== undefined) reachView(cov, tests.stdlib_reach);
