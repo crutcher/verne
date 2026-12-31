@@ -1,0 +1,532 @@
+-- **RFC 13's `tail-sim`** (#1697): where the recursion's run of code with sound marks ends at no limit of the
+-- evaluator, the machine's run, which takes the tail move (`tail_moved`), ends as it does: the same result
+-- (up to `out_of_calls`), process and binding's state.
+--
+-- - `tsim`: how. A run of code `kc` by the recursion with `kr` levels of calls left, that ends at no limit,
+--   ends as the machine's run of it with no caller below and room for `km ≥ kr` (`TOut`). By induction on
+--   `kr` and, within it, on the fuel, as `Agree`'s `sim`, with two changes. Room: the machine may have more
+--   than the recursion, since a tail move pushes nothing where the recursion goes a level down. And a tail
+--   call from a `shut` activation (`t-tail`): the machine runs the callee in the caller's place, with the
+--   room the caller had; the recursion runs it a level down, then the caller's trivial suffix, which returns
+--   the callee's value with the process and the binding's state as the callee left them (`tail_at-sound`),
+--   or ends at a limit, which the premise rules out. A callee's throw passes through the shut caller as it
+--   is (`catch_in` with no handler).
+-- - Where the recursion ends at a limit (`limited`: out of fuel, or `StackOverflowError`, `exhausted`, a
+--   refusal), nothing is claimed: there the machine may go on, which is what tail calls are for.
+-- - `tail-sim`: the run; `s_eval_ir_in_under-tail` and the rest: the roots.
+--
+-- The helpers are `Agree`'s, with the recursion's levels (`kr`) and the machine's room (`km`) apart, and
+-- the premise carried (`TReach`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from std.Logic use ◌⊎◌, inl, inr
+from native.Bool use ltb, eqb
+from native.List use length, get_elem?, take, lengths
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow, exhausted
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia, tail_call, erase_stmt, embed, erase
+from Rattle.ir.specs use Stmt, Operand, call
+from Rattle.passes.specs use tail_at, SoundTails
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, step_with, runner, depth,
+    run_from_with, stmt_at, entry, with_process, Dest, to_ssa, to_place, SControl, plain, s_call, deliver, store,
+    stored, s_step, s_step_julia, code_at, body_at, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move,
+    s_run, start_at, suspend, with_frame, run_called, run_control, returned_from, out_of_calls, ending,
+    run_program, s_run_program, eval_ir_in, s_eval_ir_in, s_ask, answered, turn, s_run_with, eval_ir_in_with, s_eval_ir_in_with, eval_ir_in_under, s_eval_ir_in_under,
+    catch_in, caught, raise, unwind, step_result, catchable, handlers, excs, shut, moved_at, tail_moved, put_value, Asked,
+    Called, ready, enter, asked, on_called, s_call_with, failure, trace_m, quiet_m
+from Rattle.eval.specs.EvalIr use Answers, refusing, told_m, heap_end
+from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split
+from Rattle.eval.specs.Lemmas.Machine use step-factor, deliver-next, answered-next, above, lifted, s_walk, s_walk-above, turn-above, s_run_with-going, s_run_with-stopped,
+    raise-done, raise-stop, returned_to-stop
+from Rattle.eval.specs.Lemmas.Trace use tail-open, tail-some
+from Rattle.eval.specs.Lemmas.Agree use at_code, Ends, ends-now, ends-step, walk-ends, ends-run, ends-above, occ-ok, occ-same, code_at-body,
+    Agrees, go_on, Reach, reach-out, reach-walk
+from Rattle.eval.specs.Lemmas.Tails use SoundMarks, limited, Suffix, tail_at-sound, tail_at-call, run-at, s_step-erase
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use bodies_of, with_bodies
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Binding as bd
+
+-- ---- The claim, with the premise carried
+
+-- After a turn, the machine reaches what `R` says, if `R` ends at no limit.
+abbrev pub TReach : {S : Type 0} → Answers S → ℕ → Code → Option (List Code) → Moved → S → Result × (Machine × S) → Type 0
+TReach {S} fa km ci bs x s R = limited R.0 ≡ false → Reach fa km ci bs x s R
+
+-- Code `kc` (`c`) from `i` with `f` fuel: the recursion's run with `kr` levels of calls left, if it ends at
+-- no limit, is the machine's run with no caller below and room for `km`.
+abbrev pub TOut : {S : Type 0} → Answers S → ℕ → ℕ → ℕ → Code → Option (List Code) → ℕ → Code → ℕ → Machine → S → Type 0
+TOut {S} fa kr km f ci bs kc c i m s = TReach fa km ci bs (going (at_code kc i f m)) s (run_from_with fa (runner fa bs kr) bs c f i (m, s))
+
+abbrev pub TAt : {S : Type 0} → Answers S → ℕ → ℕ → ℕ → Code → Option (List Code) → Type 0
+TAt {S} fa kr km f ci bs = (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) → code_at ci bs kc ≡ some c → TOut fa kr km f ci bs kc c i m s
+
+-- After a turn, `TReach` is the claim.
+t-out : {S : Type 0} (fa : Answers S) (km : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S) (x : Moved) (s1 : S)
+    (R : Result × (Machine × S)) → turn fa km ci bs st s ≡ (x, s1) → TReach fa km ci bs x s1 R → TReach fa km ci bs (going st) s R
+t-out fa km ci bs st s x s1 R mv h u = reach-out fa km ci bs st s x s1 R mv (h u)
+
+-- A run equal to another: the claim moves along.
+t-eq : {S : Type 0} (fa : Answers S) (km : ℕ) (ci : Code) (bs : Option (List Code)) (x : Moved) (s : S) (R Q : Result × (Machine × S))
+    → R ≡ Q → TReach fa km ci bs x s Q → TReach fa km ci bs x s R
+t-eq fa km ci bs x s R Q e h = subst (TReach fa km ci bs x s) (sym e) h
+
+-- ---- Throws
+
+caught-done : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code) (f i : ℕ)
+    (y : Exception) (ms : Machine × S) (l : ℕ) → (catch_in y ms.0).0 ≡ done l
+    → go_on fa r bs c f i (stop y, ms) ≡ run_from_with fa r bs c f l ((catch_in y ms.0).1, ms.1)
+caught-done fa r bs c f i y ms l d = rw (d) refl
+
+caught-stop : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code) (f i : ℕ)
+    (y : Exception) (ms : Machine × S) (z : Exception) → (catch_in y ms.0).0 ≡ stop z
+    → go_on fa r bs c f i (stop y, ms) ≡ (finished (thrown z), ((catch_in y ms.0).1, ms.1))
+caught-stop fa r bs c f i y ms z d = rw (d) refl
+
+-- An exception no program may catch ends the run with it: a limit.
+pub go_on-limit : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code) (f i : ℕ)
+    (y : Exception) (ms : Machine × S) → catchable y ≡ false → limited (go_on fa r bs c f i (stop y, ms)).0 ≡ true
+go_on-limit fa r bs c f i y ms h = rw (h) (rw (h) refl)
+
+-- A throw in a shut activation (no handler open) leaves it as it is.
+pub go_on-shut : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code) (f i : ℕ)
+    (y : Exception) (ms : Machine × S) → catchable y ≡ true → handlers ms.0 ≡ []
+    → go_on fa r bs c f i (stop y, ms) ≡ (finished (thrown y), ms)
+go_on-shut fa r bs c f i y ms h e = rw (h, e) refl
+
+-- A shut machine has no handler open.
+pub shut-handlers : (m : Machine) → shut m ≡ true → handlers m ≡ []
+shut-handlers m h = elim (handlers m) as (λ l. handlers m ≡ l → handlers m ≡ []) [
+  | [] ↦ λ e. e
+  | x ∷ xs ↦ λ e. let z0 : eqb (suc (length xs)) 0 ≡ false = grind in let z : shut m ≡ false = rw (e, z0) refl in absurd (cc (h, z))
+] refl
+
+t-raise : {S : Type 0} (fa : Answers S) (kr km f : ℕ) (ci : Code) (bs : Option (List Code)) (rest : TAt fa kr km f ci bs) (kc : ℕ) (c : Code) (i : ℕ)
+    (y : Exception) (m : Machine) (s : S)
+    → code_at ci bs kc ≡ some c → TReach fa km ci bs (raise kc f [] y m) s (go_on fa (runner fa bs kr) bs c f i (stop y, (m, s)))
+t-raise fa kr km f ci bs rest kc c i y m s hc =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → TReach fa km ci bs (raise kc f [] y m) s (go_on fa (runner fa bs kr) bs c f i (stop y, (m, s)))) [
+    | done l ↦ λ d. rw (raise-done kc f [] y m l d, caught-done fa (runner fa bs kr) bs c f i y (m, s) l d) (rest kc c l (catch_in y m).1 s hc)
+    | stop z ↦ λ d. rw (raise-stop kc f [] y m z d, caught-stop fa (runner fa bs kr) bs c f i y (m, s) z d) (λ u. (refl, refl, refl))
+  ] refl
+
+unwind-one : (kc i f : ℕ) (m1 m2 mret : Machine) (dst : Dest) (y : Exception) → resumed (suspend kc i f m1 dst) m2 ≡ mret
+    → unwind y (suspend kc i f m1 dst ∷ []) m2 ≡ raise kc f [] y mret
+unwind-one kc i f m1 m2 mret dst y e = subst (λ x. unwind y (suspend kc i f m1 dst ∷ []) m2 ≡ raise kc f [] y x) e refl
+
+t-throw-deep : {S : Type 0} (fa : Answers S) (kr km f : ℕ) (ci : Code) (bs : Option (List Code)) (rest : TAt fa kr km f ci bs) (kc : ℕ) (c : Code) (i : ℕ)
+    (m1 m2 mret : Machine) (dst : Dest) (s2 : S) (r : Result) (y : Exception)
+    → code_at ci bs kc ≡ some c → out_of_calls r ≡ out_of_calls (finished (thrown y)) → resumed (suspend kc i f m1 dst) m2 ≡ mret
+    → TReach fa km ci bs (lifted (suspend kc i f m1 dst ∷ []) (stopped r m2)) s2 (go_on fa (runner fa bs kr) bs c f i (stop y, (mret, s2)))
+t-throw-deep fa kr km f ci bs rest kc c i m1 m2 mret dst s2 r y hc a back = elim (occ-same r y a) [
+  | inl q ↦ rw (q, unwind-one kc i f m1 m2 mret dst y back) (t-raise fa kr km f ci bs rest kc c i y mret s2 hc)
+  | inr q ↦ rw (q.0, q.1) (λ u. (refl, ap (λ x. Machine.process x) back, refl))
+]
+
+t-value-deep : {S : Type 0} (fa : Answers S) (kr km f : ℕ) (ci : Code) (bs : Option (List Code)) (rest : TAt fa kr km f ci bs) (kc : ℕ) (c : Code) (i : ℕ)
+    (m1 m2 mret : Machine) (dst : Dest) (s2 : S) (v : Value) → code_at ci bs kc ≡ some c → resumed (suspend kc i f m1 dst) m2 ≡ mret
+    → TReach fa km ci bs (returned_to (suspend kc i f m1 dst) [] v m2) s2
+        (go_on fa (runner fa bs kr) bs c f i ((deliver dst v mret).0, ((deliver dst v mret).1, s2)))
+t-value-deep fa kr km f ci bs rest kc c i m1 m2 mret dst s2 v hc back =
+  let sus = suspend kc i f m1 dst in
+  let G : Machine → Type 0 = λ x. TReach fa km ci bs (returned_to sus [] v m2) s2 (go_on fa (runner fa bs kr) bs c f i ((deliver dst v x).0, ((deliver dst v x).1, s2))) in
+  let mr = resumed sus m2 in
+  subst G back
+    (elim (deliver dst v mr).0 as (λ z. (deliver dst v mr).0 ≡ z → G mr) [
+      | done c0 ↦ λ ed.
+          let nx : (deliver dst v mr).0 ≡ done next = ed ∙ ap (λ x. done x) (deliver-next dst v mr c0 ed) in
+          rw (nx) (rest kc c (suc i) (deliver dst v mr).1 s2 hc)
+      | stop y ↦ λ ed.
+          let g : go_on fa (runner fa bs kr) bs c f i ((deliver dst v mr).0, ((deliver dst v mr).1, s2)) ≡ go_on fa (runner fa bs kr) bs c f i (stop y, ((deliver dst v mr).1, s2)) =
+            ap (λ x. go_on fa (runner fa bs kr) bs c f i (x, ((deliver dst v mr).1, s2))) ed in
+          rw (returned_to-stop sus [] v m2 y ed, g) (t-raise fa kr km f ci bs rest kc c i y (deliver dst v mr).1 s2 hc)
+    ] refl)
+
+-- A step that throws, on both.
+t-throw-step : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (kr km f : ℕ) (rest : TAt fa kr km f ci bs) (kc : ℕ) (c : Code) (i : ℕ)
+    (m : Machine) (s : S) (st : XStmt) (y : Exception) (m1 : Machine) (s1 : S)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → turn fa km ci bs (at_code kc i (suc f) m) s ≡ (raise kc f [] y m1, s1)
+    → step_with fa (runner fa bs kr f) bs c i st (m, s) ≡ (stop y, (m1, s1)) → TOut fa kr km (suc f) ci bs kc c i m s
+t-throw-step fa ci bs kr km f rest kc c i m s st y m1 s1 hc e mv sx =
+  t-eq fa km ci bs (going (at_code kc i (suc f) m)) s _ _ (run-at fa (runner fa bs kr) bs c f i (m, s) st (stop y, (m1, s1)) e sx)
+    (t-out fa km ci bs (at_code kc i (suc f) m) s (raise kc f [] y m1) s1 (go_on fa (runner fa bs kr) bs c f i (stop y, (m1, s1))) mv
+      (t-raise fa kr km f ci bs rest kc c i y m1 s1 hc))
+
+-- Both stop now, the same.
+t-now : {S : Type 0} (fa : Answers S) (kr km f : ℕ) (ci : Code) (bs : Option (List Code)) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S)
+    (r : Result) (m2 : Machine) (s2 : S)
+    → turn fa km ci bs (at_code kc i f m) s ≡ (stopped r m2, s2) → run_from_with fa (runner fa bs kr) bs c f i (m, s) ≡ (r, (m2, s2))
+    → TOut fa kr km f ci bs kc c i m s
+t-now fa kr km f ci bs kc c i m s r m2 s2 mv rr u =
+  (r, m2, s2, ends-now fa km ci bs (at_code kc i f m) s r m2 s2 mv,
+    (ap (λ x. out_of_calls x.0) (sym rr), ap (λ x. Machine.process x.1.0) (sym rr), ap (λ x. x.1.1) (sym rr)))
+
+-- Both go on to the same statement, with the same fuel, machine and binding's state.
+t-next : {S : Type 0} (fa : Answers S) (kr km f f2 : ℕ) (ci : Code) (bs : Option (List Code)) (kc : ℕ) (c : Code) (i j : ℕ) (m m1 : Machine) (s s1 : S)
+    → turn fa km ci bs (at_code kc i f m) s ≡ (going (at_code kc j f2 m1), s1)
+    → run_from_with fa (runner fa bs kr) bs c f i (m, s) ≡ run_from_with fa (runner fa bs kr) bs c f2 j (m1, s1)
+    → TOut fa kr km f2 ci bs kc c j m1 s1 → TOut fa kr km f ci bs kc c i m s
+t-next fa kr km f f2 ci bs kc c i j m m1 s s1 mv rr h =
+  t-eq fa km ci bs (going (at_code kc i f m)) s _ _ rr
+    (t-out fa km ci bs (at_code kc i f m) s (going (at_code kc j f2 m1)) s1 (run_from_with fa (runner fa bs kr) bs c f2 j (m1, s1)) mv h)
+
+-- ---- Calls
+
+-- The callee's end, when the caller's run ends at no limit: the callee's ends at none either, or the
+-- caller's would be a limit.
+callee-ok : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code) (f i : ℕ)
+    (y : Exception) (ms : Machine × S) → limited (go_on fa r bs c f i (stop y, ms)).0 ≡ false → catchable y ≡ true
+callee-ok fa r bs c f i y ms u = elim (catchable y) as (λ b. catchable y ≡ b → catchable y ≡ true) [
+  | true ↦ λ e. e
+  | false ↦ λ e. absurd (cc (u, go_on-limit fa r bs c f i y ms e))
+] refl
+
+-- A call that pushes, `k2 + 1` levels left and room for `km2 + 1`: the callee walked above its caller, then
+-- the caller again (`Agree`'s `call-deep`; the callee's claim is taken where its end is no limit, which the
+-- caller's being none gives).
+t-call-deep : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (k2 km2 f : ℕ) (ih : TAt fa k2 km2 f ci bs) (rest : TAt fa (suc k2) (suc km2) f ci bs)
+    (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
+    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+    → moved_at st (suc km2) ci bs kc i f [] (s_call b fr dst) (told_m fa (s_step bs c i st) (m, s)).1.0 ≡ moved (suc km2) ci bs kc i f [] (s_call b fr dst) (told_m fa (s_step bs c i st) (m, s)).1.0
+    → TOut fa (suc k2) (suc km2) (suc f) ci bs kc c i m s
+unfolding runner
+t-call-deep {S = S} fa ci bs k2 km2 f ih rest kc c i m s st b fr dst body hc e dd eb ma =
+  let K = suc k2 in
+  let KM = suc km2 in
+  let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+  let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+  let cm = with_frame fr m1 in
+  let sus = suspend kc i f m1 dst in
+  let rc = run_from_with fa (runner fa bs k2) bs body f 1 (cm, sb) in
+  let mret = with_process (Machine.process rc.1.0) m1 in
+  let sret = rc.1.1 in
+  let sf = step-factor fa (runner fa bs K f) bs c i st (m, s) in
+  let s0 = at_code kc i (suc f) m in
+  let s1 = above (sus ∷ []) (at_code b 1 f cm) in
+  let mv1 : turn fa KM ci bs s0 s ≡ (going s1, sb) = grind (hc, e, dd, eb, ma) in
+  let lk : km2 + length (sus ∷ []) ≡ KM = grind (lengths) in
+  let whole : (x : Step Control × (Machine × S)) → step_with fa (runner fa bs K f) bs c i st (m, s) ≡ x
+      → TReach fa KM ci bs (going s1) sb (go_on fa (runner fa bs K) bs c f i x) → TOut fa K KM (suc f) ci bs kc c i m s =
+    λ x sx h. t-eq fa KM ci bs (going s0) s _ _ (run-at fa (runner fa bs K) bs c f i (m, s) st x e sx)
+      (t-out fa KM ci bs s0 s (going s1) sb (go_on fa (runner fa bs K) bs c f i x) mv1 h) in
+  let after : (uc : limited rc.0 ≡ false) (R : Result × (Machine × S))
+      → ((cr : Result) (cm2 : Machine) → out_of_calls cr ≡ out_of_calls rc.0 → Machine.process cm2 ≡ Machine.process rc.1.0
+          → TReach fa KM ci bs (lifted (sus ∷ []) (stopped cr cm2)) sret R)
+      → TReach fa KM ci bs (going s1) sb R =
+    λ uc R k u.
+      let callee = ih b body 1 cm sb (code_at-body ci bs b body eb) uc in
+      let U = ends-above fa km2 ci bs (sus ∷ []) (at_code b 1 f cm) sb callee.0 callee.1 callee.2 callee.3 in
+      let walk : s_walk fa U.0 KM ci bs s1 sb ≡ (going U.1, U.2) = subst (λ l. s_walk fa U.0 l ci bs s1 sb ≡ (going U.1, U.2)) lk U.3 in
+      let last : turn fa KM ci bs U.1 U.2 ≡ (lifted (sus ∷ []) (stopped callee.0 callee.1), sret) =
+        subst (λ l. turn fa l ci bs U.1 U.2 ≡ (lifted (sus ∷ []) (stopped callee.0 callee.1), callee.2)) lk U.4
+          ∙ ap (λ z. (lifted (sus ∷ []) (stopped callee.0 callee.1), z)) callee.4.2 in
+      reach-walk fa U.0 KM ci bs s1 sb U.1 U.2 R walk
+        (reach-out fa KM ci bs U.1 U.2 (lifted (sus ∷ []) (stopped callee.0 callee.1)) sret R last (k callee.0 callee.1 callee.4.0 callee.4.1 u)) in
+  elim rc.0 as (λ x. rc.0 ≡ x → TOut fa K KM (suc f) ci bs kc c i m s) [
+    | finished o ↦ λ er. elim o as (λ y. o ≡ y → TOut fa K KM (suc f) ci bs kc c i m s) [
+        | ok v ↦ λ eo.
+            let x : Step Control × (Machine × S) = ((deliver dst v mret).0, ((deliver dst v mret).1, sret)) in
+            whole x (sf ∙ grind (dd, eb, er, eo)) (after (grind (er, eo)) (go_on fa (runner fa bs K) bs c f i x) (λ cr cm2 a pr.
+              let back : resumed sus cm2 ≡ mret = ap (λ p. with_process p m1) pr in
+              let rok : cr ≡ finished (ok v) = occ-ok cr v (a ∙ grind (er, eo)) in
+              let lv : lifted (sus ∷ []) (stopped cr cm2) ≡ returned_to sus [] v cm2 = grind (rok) in
+              rw (lv) (t-value-deep fa K KM f ci bs rest kc c i m1 cm2 mret dst sret v hc back)))
+        | thrown y ↦ λ eo.
+            let x : Step Control × (Machine × S) = (stop y, (mret, sret)) in
+            whole x (sf ∙ grind (dd, eb, er, eo)) (λ u.
+              after (grind (er, eo, callee-ok fa (runner fa bs K) bs c f i y (mret, sret) u)) (go_on fa (runner fa bs K) bs c f i x) (λ cr cm2 a pr.
+                let back : resumed sus cm2 ≡ mret = ap (λ p. with_process p m1) pr in
+                t-throw-deep fa K KM f ci bs rest kc c i m1 cm2 mret dst sret cr y hc (a ∙ grind (er, eo)) back) u)
+      ] refl
+    | out_of_fuel ↦ λ er.
+        whole (stop exhausted, (mret, sret)) (sf ∙ grind (dd, eb, er))
+          (λ u. absurd (cc (u, go_on-limit fa (runner fa bs K) bs c f i exhausted (mret, sret) refl)))
+  ] refl
+
+-- A call at no level left: the recursion overflows, a limit.
+t-call-zero : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (km f : ℕ)
+    (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
+    → stmt_at c i ≡ some st → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+    → TOut fa zero km (suc f) ci bs kc c i m s
+unfolding runner
+t-call-zero fa ci bs km f kc c i m s st b fr dst body e dd eb u =
+  let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+  let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+  let sf = step-factor fa (runner fa bs zero f) bs c i st (m, s) in
+  let sx : step_with fa (runner fa bs zero f) bs c i st (m, s) ≡ (stop stack_overflow, (with_process (Machine.process m1) m1, sb)) = sf ∙ grind (dd, eb) in
+  let run = run-at fa (runner fa bs zero) bs c f i (m, s) st _ e sx in
+  absurd (cc (u, run, go_on-limit fa (runner fa bs zero) bs c f i stack_overflow (with_process (Machine.process m1) m1, sb) refl))
+
+-- ---- The tail move
+
+-- The value of a call statement goes to `%i`.
+call_dest : Step SControl → Dest → Dest
+call_dest (done (s_call b fr d)) x = d
+call_dest other x = x
+
+on_called-dest : (d : Dest) (cl : Called) (m : Machine) (b : ℕ) (fr : Frame) (dst : Dest) → (on_called d cl m).0 ≡ done (s_call b fr dst) → dst ≡ d
+unfolding call_dest
+on_called-dest d (ready v) m b fr dst h = elim (deliver d v m).0 as (λ z. (deliver d v m).0 ≡ z → dst ≡ d) [
+  | done c0 ↦ λ e. absurd (cc (h, e))
+  | stop y ↦ λ e. absurd (cc (h, e))
+] refl
+on_called-dest d (enter k fr2) m b fr dst h = sym (ap (λ z. call_dest z d) h)
+on_called-dest d (asked q) m b fr dst h = absurd (cc (h))
+
+-- A step's bind, on an outcome already reached.
+step-stopped : {A B : Type 0} (x : Step A × Machine) (k : A → MS Machine B) (y : Exception) → x.0 ≡ stop y → (bind_step x k).0 ≡ stop y
+step-stopped (done a, m) k y h = absurd (cc (h))
+step-stopped (stop e, m) k y h = let q : e ≡ y = cc (h) in ap (λ z. stop z) q
+
+step-done : {A B : Type 0} (x : Step A × Machine) (k : A → MS Machine B) (a : A) → x.0 ≡ done a → bind_step x k ≡ k a x.1
+step-done (done a2, m) k a h = let q : a2 ≡ a = cc (h) in ap (λ z. k z m) q
+step-done (stop e, m) k a h = absurd (cc (h))
+
+-- A tail call's step, when it enters a body, has its value go to `%i`.
+pub call-dest : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (c : Code) (i : ℕ) (st : XStmt) (xs : List Operand) (m : Machine) (s : S)
+    (b : ℕ) (fr : Frame) (dst : Dest)
+    → erase_stmt st ≡ call xs → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → dst ≡ to_ssa i
+unfolding told_m failure
+call-dest fa bs c i st xs m s b fr dst es h =
+  let k = s_step bs c i st in
+  let ks : k ≡ s_step_julia bs c i (call xs) = s_step-erase bs c i st ∙ ap (s_step_julia bs c i) es in
+  let F = failure (bd.tell_all fa.1 s (trace_m (k (quiet_m m)).1)).0 in
+  elim F as (λ o. F ≡ o → dst ≡ to_ssa i) [
+    | some y ↦ λ ef. absurd (cc (h, ef))
+    | none ↦ λ ef.
+        let h1 : (k (quiet_m m)).0 ≡ done (s_call b fr dst) = grind (h, ef) in
+        let h2 : (s_step_julia bs c i (call xs) (quiet_m m)).0 ≡ done (s_call b fr dst) = ap (λ q. (q (quiet_m m)).0) (sym ks) ∙ h1 in
+        let K = s_call_with bs c xs (quiet_m m) in
+        let G = on_called (to_ssa i) in
+        elim K.0 as (λ z. K.0 ≡ z → dst ≡ to_ssa i) [
+          | done cl ↦ λ ek. on_called-dest (to_ssa i) cl K.1 b fr dst (sym (ap (λ q. q.0) (step-done K G cl ek)) ∙ h2)
+          | stop y ↦ λ ek. let w : done (s_call b fr dst) ≡ stop y = sym h2 ∙ step-stopped K G y ek in absurd (cc (w))
+        ] refl
+  ] refl
+
+-- **The tail move** from a shut activation into a body, `k2 + 1` levels left and room for `km`: the machine
+-- runs the callee in the caller's place, with the caller's room; the recursion runs it a level down, then
+-- the caller's trivial suffix (`tail_at-sound`), which returns the callee's value with the process and the
+-- binding as the callee left them, or ends at a limit. A callee's throw passes the shut caller as it is.
+t-tail : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (k2 km f : ℕ) (ih : TAt fa k2 km f ci bs)
+    (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → tail_at (embed (erase c)) i ≡ true
+    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+    → shut (told_m fa (s_step bs c i st) (m, s)).1.0 ≡ true
+    → moved_at st km ci bs kc i f [] (s_call b fr dst) (told_m fa (s_step bs c i st) (m, s)).1.0
+        ≡ going (at_code b 1 f (with_frame fr (told_m fa (s_step bs c i st) (m, s)).1.0))
+    → TOut fa (suc k2) km (suc f) ci bs kc c i m s
+unfolding runner
+t-tail {S = S} fa ci bs k2 km f ih kc c i m s st b fr dst body hc e ht dd eb sh ts =
+  let K = suc k2 in
+  let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+  let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+  let cm = with_frame fr m1 in
+  let rc = run_from_with fa (runner fa bs k2) bs body f 1 (cm, sb) in
+  let mret = with_process (Machine.process rc.1.0) m1 in
+  let sret = rc.1.1 in
+  let sf = step-factor fa (runner fa bs K f) bs c i st (m, s) in
+  let s0 = at_code kc i (suc f) m in
+  let s1 = at_code b 1 f cm in
+  let mv1 : turn fa km ci bs s0 s ≡ (going s1, sb) = grind (hc, e, dd, ts) in
+  let tc = tail_at-call c i ht in
+  let est : st ≡ tc.0 = cc (e, tc.2) in
+  let ed : dst ≡ to_ssa i = call-dest fa bs c i st tc.1 m s b fr dst (ap erase_stmt est ∙ tc.3) dd in
+  let callee-at = code_at-body ci bs b body eb in
+  let whole : (x : Step Control × (Machine × S)) → step_with fa (runner fa bs K f) bs c i st (m, s) ≡ x
+      → TReach fa km ci bs (going s1) sb (go_on fa (runner fa bs K) bs c f i x) → TOut fa K km (suc f) ci bs kc c i m s =
+    λ x sx h. t-eq fa km ci bs (going s0) s _ _ (run-at fa (runner fa bs K) bs c f i (m, s) st x e sx)
+      (t-out fa km ci bs s0 s (going s1) sb (go_on fa (runner fa bs K) bs c f i x) mv1 h) in
+  elim rc.0 as (λ x. rc.0 ≡ x → TOut fa K km (suc f) ci bs kc c i m s) [
+    | finished o ↦ λ er. elim o as (λ y. o ≡ y → TOut fa K km (suc f) ci bs kc c i m s) [
+        | ok v ↦ λ eo.
+            let x : Step Control × (Machine × S) = ((deliver dst v mret).0, ((deliver dst v mret).1, sret)) in
+            let RS = run_from_with fa (runner fa bs K) bs c f (suc i) (put_value i v mret, sret) in
+            let gx : go_on fa (runner fa bs K) bs c f i x ≡ RS = rw (ed) refl in
+            let eo2 : rc.0 ≡ finished (ok v) = er ∙ ap (λ z. finished z) eo in
+            whole x (sf ∙ grind (dd, eb, er, eo)) (λ u.
+              let u2 : limited RS.0 ≡ false = subst (λ R. limited R.0 ≡ false) gx u in
+              elim (tail_at-sound fa (runner fa bs K) bs c i f mret sret v ht) [
+                | inl l ↦ absurd (cc (u2, l))
+                | inr q ↦
+                    let callee = ih b body 1 cm sb callee-at (ap limited eo2) in
+                    (callee.0, callee.1, callee.2, callee.3,
+                      (callee.4.0 ∙ ap out_of_calls (eo2 ∙ sym q.0) ∙ ap (λ R. out_of_calls R.0) (sym gx),
+                       callee.4.1 ∙ sym q.1 ∙ ap (λ R. Machine.process R.1.0) (sym gx),
+                       callee.4.2 ∙ sym q.2 ∙ ap (λ R. R.1.1) (sym gx)))
+              ])
+        | thrown y ↦ λ eo.
+            let x : Step Control × (Machine × S) = (stop y, (mret, sret)) in
+            let eo2 : rc.0 ≡ finished (thrown y) = er ∙ ap (λ z. finished z) eo in
+            whole x (sf ∙ grind (dd, eb, er, eo)) (λ u.
+              let cy = callee-ok fa (runner fa bs K) bs c f i y (mret, sret) u in
+              let gs : go_on fa (runner fa bs K) bs c f i x ≡ (finished (thrown y), (mret, sret)) =
+                go_on-shut fa (runner fa bs K) bs c f i y (mret, sret) cy (shut-handlers m1 sh) in
+              let callee = ih b body 1 cm sb callee-at (ap limited eo2 ∙ grind (cy)) in
+              (callee.0, callee.1, callee.2, callee.3,
+                (callee.4.0 ∙ ap out_of_calls eo2 ∙ ap (λ R. out_of_calls R.0) (sym gs),
+                 callee.4.1 ∙ ap (λ R. Machine.process R.1.0) (sym gs),
+                 callee.4.2 ∙ ap (λ R. R.1.1) (sym gs))))
+      ] refl
+    | out_of_fuel ↦ λ er.
+        whole (stop exhausted, (mret, sret)) (sf ∙ grind (dd, eb, er))
+          (λ u. absurd (cc (u, go_on-limit fa (runner fa bs K) bs c f i exhausted (mret, sret) refl)))
+  ] refl
+
+-- A call with a body, by the machine's move: at no level left the recursion overflows; else it pushes
+-- (`t-call-deep`), with room for one more on the machine.
+t-call : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (kr km f : ℕ) (le : kr ≤ km)
+    (ih : (k2 km2 : ℕ) → kr ≡ suc k2 → k2 ≤ km2 → TAt fa k2 km2 f ci bs) (rest : TAt fa kr km f ci bs)
+    (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
+    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+    → moved_at st km ci bs kc i f [] (s_call b fr dst) (told_m fa (s_step bs c i st) (m, s)).1.0 ≡ moved km ci bs kc i f [] (s_call b fr dst) (told_m fa (s_step bs c i st) (m, s)).1.0
+    → TOut fa kr km (suc f) ci bs kc c i m s
+t-call fa ci bs zero km f le ih rest kc c i m s st b fr dst body hc e dd eb ma = t-call-zero fa ci bs km f kc c i m s st b fr dst body e dd eb
+t-call fa ci bs (suc k2) zero f le ih rest kc c i m s st b fr dst body hc e dd eb ma = absurd (omega (le))
+t-call fa ci bs (suc k2) (suc km2) f le ih rest kc c i m s st b fr dst body hc e dd eb ma =
+  t-call-deep fa ci bs k2 km2 f (ih k2 km2 refl (omega (le))) rest kc c i m s st b fr dst body hc e dd eb ma
+
+-- A foreign call: as `Agree`'s `ask-case`, the premise carried.
+t-ask : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (kr km f : ℕ) (rest : TAt fa kr km f ci bs)
+    (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (q : Asked) (dst : Dest)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
+    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_ask q dst)
+    → moved_at st km ci bs kc i f [] (s_ask q dst) (told_m fa (s_step bs c i st) (m, s)).1.0 ≡ moved km ci bs kc i f [] (s_ask q dst) (told_m fa (s_step bs c i st) (m, s)).1.0
+    → TOut fa kr km (suc f) ci bs kc c i m s
+t-ask fa ci bs kr km f rest kc c i m s st q dst hc e dd ma =
+  let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+  let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+  let sf = step-factor fa (runner fa bs kr f) bs c i st (m, s) in
+  let s1 : State = record { code = kc; pc = suc i; fuel = f; m = m1; callers = []; pending = some (record { request = q; dest = dst }) } in
+  let s0 = at_code kc i (suc f) m in
+  let mv1 : turn fa km ci bs s0 s ≡ (going s1, sb) = grind (hc, e, dd, ma) in
+  let A = answered fa q dst (m1, sb) in
+  elim A.0 as (λ z. A.0 ≡ z → TOut fa kr km (suc f) ci bs kc c i m s) [
+    | done c0 ↦ λ ea.
+        let nx : c0 ≡ next = answered-next fa q dst (m1, sb) c0 ea in
+        let mv2 : turn fa km ci bs s1 sb ≡ (going (at_code kc (suc i) f A.1.0), A.1.1) = grind (ea) in
+        let rr : run_from_with fa (runner fa bs kr) bs c (suc f) i (m, s) ≡ run_from_with fa (runner fa bs kr) bs c f (suc i) (A.1.0, A.1.1) =
+          grind (e, sf, dd, ea, nx) in
+        let R2 = run_from_with fa (runner fa bs kr) bs c f (suc i) (A.1.0, A.1.1) in
+        t-eq fa km ci bs (going s0) s _ R2 rr
+          (t-out fa km ci bs s0 s (going s1) sb R2 mv1
+            (t-out fa km ci bs s1 sb (going (at_code kc (suc i) f A.1.0)) A.1.1 R2 mv2 (rest kc c (suc i) A.1.0 A.1.1 hc)))
+    | stop y ↦ λ ea.
+        let R = go_on fa (runner fa bs kr) bs c f i (stop y, (A.1.0, A.1.1)) in
+        let mv2 : turn fa km ci bs s1 sb ≡ (raise kc f [] y A.1.0, A.1.1) = grind (ea) in
+        let sx : step_with fa (runner fa bs kr f) bs c i st (m, s) ≡ (stop y, (A.1.0, A.1.1)) = sf ∙ grind (dd, ea) in
+        t-eq fa km ci bs (going s0) s _ _ (run-at fa (runner fa bs kr) bs c f i (m, s) st (stop y, (A.1.0, A.1.1)) e sx)
+          (t-out fa km ci bs s0 s (going s1) sb R mv1
+            (t-out fa km ci bs s1 sb (raise kc f [] y A.1.0) A.1.1 R mv2 (t-raise fa kr km f ci bs rest kc c i y A.1.0 A.1.1 hc)))
+  ] refl
+
+-- Every control but a call into a body is `moved`'s, whatever the statement.
+plain-moved : (st : XStmt) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (c0 : Control) (m : Machine)
+    → moved_at st lim ci bs k i f cs (plain c0) m ≡ moved lim ci bs k i f cs (plain c0) m
+plain-moved (julia x) lim ci bs k i f cs c0 m = refl
+plain-moved (tail_call x) lim ci bs k i f cs c0 m = refl
+
+ask-moved : (st : XStmt) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (q : Asked) (dst : Dest) (m : Machine)
+    → moved_at st lim ci bs k i f cs (s_ask q dst) m ≡ moved lim ci bs k i f cs (s_ask q dst) m
+ask-moved (julia x) lim ci bs k i f cs q dst m = refl
+ask-moved (tail_call x) lim ci bs k i f cs q dst m = refl
+
+-- A call into no body of the program's is refused, whatever the statement.
+none-moved : (st : XStmt) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (b : ℕ) (fr : Frame) (dst : Dest) (m : Machine)
+    → body_at bs b ≡ none → moved_at st lim ci bs k i f cs (s_call b fr dst) m ≡ raise k f cs unsupported m
+none-moved (julia x) lim ci bs k i f cs b fr dst m eb = rw (eb) refl
+none-moved (tail_call x) lim ci bs k i f cs b fr dst m eb =
+  elim (shut m) as (λ z. shut m ≡ z → moved_at (tail_call x) lim ci bs k i f cs (s_call b fr dst) m ≡ raise k f cs unsupported m) [
+    | true ↦ λ h. rw (h, eb) refl
+    | false ↦ λ h. rw (h, eb) refl
+  ] refl
+
+-- A call into a body, by its statement: a Julia call pushes; a tail call from a shut activation is the tail
+-- move (its marks sound: `SoundMarks`), and from any other it pushes.
+t-call-at : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (SM : SoundMarks ci bs) (kr km f : ℕ) (le : kr ≤ km)
+    (ih : (k2 km2 : ℕ) → kr ≡ suc k2 → k2 ≤ km2 → TAt fa k2 km2 f ci bs) (rest : TAt fa kr km f ci bs)
+    (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
+    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+    → TOut fa kr km (suc f) ci bs kc c i m s
+t-call-at fa ci bs SM kr km f le ih rest kc c i m s (julia x) b fr dst body hc e dd eb =
+  t-call fa ci bs kr km f le ih rest kc c i m s (julia x) b fr dst body hc e dd eb refl
+t-call-at fa ci bs SM kr km f le ih rest kc c i m s (tail_call x) b fr dst body hc e dd eb =
+  let m1 = (told_m fa (s_step bs c i (tail_call x)) (m, s)).1.0 in
+  elim (shut m1) as (λ z. shut m1 ≡ z → TOut fa kr km (suc f) ci bs kc c i m s) [
+    | false ↦ λ h. t-call fa ci bs kr km f le ih rest kc c i m s (tail_call x) b fr dst body hc e dd eb
+        (tail-open km ci bs kc i f [] b fr dst m1 h)
+    | true ↦ λ h. elim kr as (λ k. kr ≡ k → TOut fa kr km (suc f) ci bs kc c i m s) [
+        | zero ↦ λ ek. rw (ek) (t-call-zero fa ci bs km f kc c i m s (tail_call x) b fr dst body e dd eb)
+        | suc k2 ↦ λ ek. rw (ek) (t-tail fa ci bs k2 km f (ih k2 km ek (omega (le, ek))) kc c i m s (tail_call x) b fr dst body hc e
+            (SM kc c hc i x e) dd eb h (tail-some km ci bs kc i f [] b fr dst m1 body h eb))
+      ] refl
+  ] refl
+
+-- One statement, `f + 1` fuel: the step, then the same turn on both, or the tail move.
+t-step : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (SM : SoundMarks ci bs) (kr km f : ℕ) (le : kr ≤ km)
+    (ih : (k2 km2 : ℕ) → kr ≡ suc k2 → k2 ≤ km2 → TAt fa k2 km2 f ci bs)
+    (rest : TAt fa kr km f ci bs) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → TOut fa kr km (suc f) ci bs kc c i m s
+t-step fa ci bs SM kr km f le ih rest kc c i m s st hc e =
+  let sf = step-factor fa (runner fa bs kr f) bs c i st (m, s) in
+  let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+  let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+  elim (told_m fa (s_step bs c i st) (m, s)).0 as (λ x. (told_m fa (s_step bs c i st) (m, s)).0 ≡ x → TOut fa kr km (suc f) ci bs kc c i m s) [
+    | done sc ↦ λ dd. elim sc as (λ y. sc ≡ y → TOut fa kr km (suc f) ci bs kc c i m s) [
+        | plain c0 ↦ λ q.
+            let pm = plain-moved st km ci bs kc i f [] c0 m1 in
+            elim c0 as (λ z. c0 ≡ z → TOut fa kr km (suc f) ci bs kc c i m s) [
+              | next ↦ λ q2. t-next fa kr km (suc f) f ci bs kc c i (suc i) m m1 s sb (grind (hc, e, dd, q, q2, pm)) (grind (e, sf, dd, q, q2)) (rest kc c (suc i) m1 sb hc)
+              | jump l ↦ λ q2. t-next fa kr km (suc f) f ci bs kc c i l m m1 s sb (grind (hc, e, dd, q, q2, pm)) (grind (e, sf, dd, q, q2)) (rest kc c l m1 sb hc)
+              | returned v ↦ λ q2. t-now fa kr km (suc f) ci bs kc c i m s (finished (ok v)) m1 sb (grind (hc, e, dd, q, q2, pm)) (grind (e, sf, dd, q, q2))
+            ] refl
+        | s_call b fr dst ↦ λ q.
+            let dd2 : (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) = dd ∙ ap (λ w. done w) q in
+            elim (body_at bs b) as (λ o. body_at bs b ≡ o → TOut fa kr km (suc f) ci bs kc c i m s) [
+              | none ↦ λ eb. t-throw-step fa ci bs kr km f rest kc c i m s st unsupported m1 sb hc e
+                  (grind (hc, e, dd2, eb, none-moved st km ci bs kc i f [] b fr dst m1 eb)) (sf ∙ grind (dd, q, eb))
+              | some body ↦ λ eb. t-call-at fa ci bs SM kr km f le ih rest kc c i m s st b fr dst body hc e dd2 eb
+            ] refl
+        | s_ask rq dst ↦ λ q. t-ask fa ci bs kr km f rest kc c i m s st rq dst hc e (dd ∙ ap (λ w. done w) q) (ask-moved st km ci bs kc i f [] rq dst m1)
+      ] refl
+    | stop y ↦ λ dd. t-throw-step fa ci bs kr km f rest kc c i m s st y m1 sb hc e (grind (hc, e, dd)) (sf ∙ grind (dd))
+  ] refl
+
+-- `kr` levels left, by induction on the fuel.
+t-fuel : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (SM : SoundMarks ci bs) (kr km : ℕ) (le : kr ≤ km)
+    (ih : (k2 km2 : ℕ) → kr ≡ suc k2 → k2 ≤ km2 → (f : ℕ) → TAt fa k2 km2 f ci bs) (f : ℕ) → TAt fa kr km f ci bs
+t-fuel fa ci bs SM kr km le ih zero kc c i m s hc = t-now fa kr km zero ci bs kc c i m s out_of_fuel m s refl refl
+t-fuel fa ci bs SM kr km le ih (suc f) kc c i m s hc =
+  elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → TOut fa kr km (suc f) ci bs kc c i m s) [
+    | none ↦ λ e. t-now fa kr km (suc f) ci bs kc c i m s (finished (thrown unsupported)) m s (grind (hc, e)) (grind (e))
+    | some st ↦ λ e. t-step fa ci bs SM kr km f le (λ k2 km2 ek le2. ih k2 km2 ek le2 f) (t-fuel fa ci bs SM kr km le ih f) kc c i m s st hc e
+  ] refl
+
+-- **The simulation:** at every level `kr`, room `km ≥ kr` and fuel, through any binding, on code with sound
+-- marks.
+pub tsim : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) → SoundMarks ci bs → (kr km f : ℕ) → kr ≤ km → TAt fa kr km f ci bs
+tsim fa ci bs SM zero km f le = t-fuel fa ci bs SM zero km le (λ k2 km2 e. absurd (omega (e))) f
+tsim fa ci bs SM (suc k) km f le =
+  t-fuel fa ci bs SM (suc k) km le (λ k2 km2 e le2 f2.
+    let ek : k2 ≡ k = omega (e) in
+    subst (λ x. TAt fa x km2 f2 ci bs) (sym ek) (tsim fa ci bs SM k km2 f2 (omega (le2, e)))) f
+
+-- **`tail-sim`** (RFC 13, #1697): the machine's run with room for `d` callers, on code with sound marks, ends as
+-- the recursion's at `d` levels wherever that ends at no limit of the evaluator: the same result up to
+-- `out_of_calls`, the same process and the same binding's state, for every depth, binding and state.
+pub tail-sim : {S : Type 0} (fa : Answers S) (d : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (m : Machine) (s : S)
+    → SoundMarks ci bs → limited (run_from_with fa (runner fa bs d) bs ci f 1 (m, s)).0 ≡ false
+    → Agrees (run_from_with fa (runner fa bs d) bs ci f 1 (m, s))
+        (s_run_with fa d ci bs (start_at 1 f m) s).0 (s_run_with fa d ci bs (start_at 1 f m) s).1.0 (s_run_with fa d ci bs (start_at 1 f m) s).1.1
+tail-sim fa d ci bs f m s SM u =
+  let h = tsim fa ci bs SM d d f (omega) 0 ci 1 m s refl u in
+  let run : s_run_with fa d ci bs (start_at 1 f m) s ≡ (h.0, (h.1, h.2)) = ends-run fa d ci bs (at_code 0 1 f m) s h.0 h.1 h.2 h.3 in
+  (ap (λ x. out_of_calls x.0) run ∙ h.4.0, ap (λ x. Machine.process x.1.0) run ∙ h.4.1, ap (λ x. x.1.1) run ∙ h.4.2)
