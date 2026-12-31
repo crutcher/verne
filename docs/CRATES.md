@@ -145,7 +145,8 @@ between the summary and **How it is checked**.
   ([PACKAGING.md](PACKAGING.md)). A test checks it.
 - **Listed:** a library has a row in its group's README (`crates/GROUP/README.md`, which
   `crate_docs.ts` checks), and a lemma library one in its crate's row; a tool, in
-  [tools/README.md](../tools/README.md).
+  [tools/README.md](../tools/README.md). A crate's test package (`<crate>/tests`, split out so that its proofs
+  don't re-prove the library) is listed by that crate's README, not by the group table.
 
 ## No roll-up docs
 
