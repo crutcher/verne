@@ -55,6 +55,11 @@ proving them doesn't prove the crate again (#4282).
   values are valid (`hosted-program`, #4391); and a program leaves a name that it doesn't write as Base's
   process has it, if `never_binds` says yes (`means-leaves`, #4386). `tests/` asks it of `+` and
   `y = 1; f(x::Int64) = (x + 1; x); println(f(y))`, and of programs that it refuses.
+- **Every program does the same with a pass that asks first** (`lemmas/EveryProgram.antt`, #4425): before each statement
+  at top level `asks` (`passes`' `lemmas/Asks.antt`) decides on its code, the bodies and the process; with a yes it runs with
+  `unused-ints`, with a no as written. `every-program`: the binary's session, with the files and packages that it loads, is
+  the same, for all arguments and files read, whatever is told its effects. No premise is left and no program is computed.
+  `lemmas/SessionBy.antt` is the session with its statements run by a given function.
 - **A program does the same without its unused sum** (`lemmas/UnusedSum.antt`, #4391): `f(x::Int64) = (x + 1; x)`, then
   `f(1)`, from its source text, as the binary runs it. With `passes`' `unused-ints` between lowering and the evaluator
   `f`'s body has no `x + 1` (`sum-goes`), and the session's effects, its report and its status are the same (`same-run`),
