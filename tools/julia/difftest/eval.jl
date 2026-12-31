@@ -122,9 +122,9 @@ function unsupported_round(f, args)
     false
 end
 
-# `Char` of anything but one `Int64`, `Bool` or `Float64` (#1643): Verne refuses it, since Julia's
+# `Char` of anything but one integer or `Float64` (#1643): Verne refuses it, since Julia's
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
-unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64})
+unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64, OTHER_WIDTH})
 
 # `Float64`, `Int64` or `Bool` that Verne refuses (#1649, #1682): eval's `Candidates` lists every call of
 # values of the kinds its tables know, but not one with a struct's instance (whose type may be under
