@@ -4,8 +4,7 @@
   [JuliaLang/julia#44570](https://github.com/JuliaLang/julia/issues/44570) ("BigInt parsing allows
   whitespace", open, labelled `bug`). The second sign isn't reported upstream.
 - **Julia:** 1.14.0-rc1 and 1.13.5, `base/gmp.jl` (`tryparse_internal(::Type{BigInt}, …)`)
-- **Applies to:** bigint's text layer, `crates/math/bigint/specs/Lib.antt` (`read_signed`) and
-  `BigInt::from_text`
+- **Applies to:** `BigInt::from_text` and Julia-level `parse` and `tryparse` of a `BigInt`.
 - **Decided by:** the maintainer, 2026-12-25, on #189 ("record both", answering the `decision` comment;
   [the answer](https://github.com/crutcher/verne/issues/189#issuecomment-8075236595)). Verne's spec already read `Int`'s grammar, so the decision records it and
   changes no behaviour.
@@ -49,7 +48,9 @@ doesn't: that is a plain gap, not this case.)
   (`tools/julia/difftest/bigint.jl`). Its generator keeps away from the difference: `genSignedText`
   (`tools/typescript/lib/difftest_gens/bigint.ts`) adds at most one sign, and `TEXT_CHARS`
   (`common.ts`) has no space or sign.
-- No Julia program reaches it yet: `tryparse(BigInt, …)` is "not supported by verne yet".
+- Julia-level `parse` and `tryparse` use [`read_big`](../crates/util/numtext/specs/Ints.antt). It keeps
+  the integer preamble and reads digits after trimming trailing Julia whitespace. The case
+  is recorded in the [run corpus](../tests/conformance/run/known_differences.txt) (#3667).
 - If a Base or compliance test turns out to depend on GMP's reading, `read_signed` can model it
   instead, and this case closes, as 0001 did.
 - **Still open, under #963:** ADR 0001 asks the conformance tooling to set the affected inputs aside
