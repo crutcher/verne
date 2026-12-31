@@ -372,6 +372,9 @@ fn reported(o: u64, vs: Vec<Value>) -> (Vec<u8>, Vec<Value>)
         return (lit(canon(o)), vs);
     }
     if n == 2 {
+        if ops::is_firstindex(o) | ops::is_lastindex(o) {
+            return (lit(b"axes"), vs);
+        }
         if ops::is_lt(o) | ops::is_le(o) {
             return (lit(b"isless"), vs);
         }
@@ -1579,17 +1582,23 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
 
-/// Two strings or two characters are ordered (`b.ordering`, #744): `<`, `<=`, `>`, `>=` and `isless`.
+/// Strings, characters and symbols are ordered (`b.ordering`, #744): `<`, `<=`, `>`, `>=` and `isless`.
 fn ordering(o: u64) -> bool
     ensures { result ≡ b.ordering o }
 {
     ops::is_lt(o) | ops::is_le(o) | ops::is_isless(o)
 }
 
-/// A call of two arguments that reads strings or characters (`b.text_pair`).
+/// A call of two arguments that reads strings, characters, symbols or tuples (`b.text_pair`).
 fn text_pair(o: u64, x: &Value, y: &Value) -> bool
     ensures { result ≡ b.text_pair o x.now y.now }
 {
+    if let (Value::Symbol(_), Value::Symbol(_)) = (x, y) {
+        return ordering(o) | ops::is_isequal(o);
+    }
+    if let (Value::Tuple(_), Value::Tuple(_)) = (x, y) {
+        return ops::is_isless(o) | ops::is_isequal(o);
+    }
     match x {
         Value::Str(_) => match y {
             Value::Int(_) => ops::is_getindex(o) | ops::is_iterate(o) | ops::is_thisind(o) | ops::is_nextind(o) | ops::is_isequal(o) | ops::is_prevind(o) | ops::is_isvalid(o) | ops::is_pow(o) | ops::is_lpad(o) | ops::is_rpad(o),
@@ -1617,10 +1626,10 @@ fn text_pair(o: u64, x: &Value, y: &Value) -> bool
     }
 }
 
-/// Whether a call reads strings or characters as `text_call` does (`b.text_shape`, #744): `length`,
+/// Whether a call reads strings, characters, symbols or tuples as `text_call` does (`b.text_shape`, #744): `length`,
 /// `ncodeunits`, `iterate`, `lastindex` and `firstindex` of a `String`; `getindex`, `iterate`, `thisind` and
 /// `nextind` of one and an `Int64`; `length` and `ncodeunits` of a `Char`; the order of two strings or two
-/// characters; `isequal` of one and anything.
+/// characters; `isequal` of one and anything; equality and order of symbols and tuples.
 fn text_shape(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.text_shape o vs.now }
 {
@@ -1673,10 +1682,48 @@ fn ordered_by(o: u64, l: bool, g: bool) -> bool
     l
 }
 
-/// A call of two arguments that reads strings or characters (`b.text_call2`): `isequal` of one is `===`.
+/// Whether ordinary equality and order decide `isequal` and `isless` on this value (`b.simple_order`).
+fn simple_order(v: &Value) -> bool
+    ensures { result ≡ b.simple_order v.now }
+{
+    if let Value::Tuple(xs) = v {
+        let mut i = 0;
+        while i < xs.len() {
+            if !simple_order(&xs[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    match v {
+        Value::Int(_) => true,
+        Value::Bool(_) => true,
+        Value::Symbol(_) => true,
+        _ => false,
+    }
+}
+
+/// Compare symbols and tuples (#2925). Strings and characters use
+/// identity for equality (`b.text_call2`).
 fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
     ensures { result ≡ b.text_call2 o x.now y.now }
 {
+    if let (Value::Tuple(_), Value::Tuple(_)) = (x, y) {
+        if !(simple_order(x) & simple_order(y)) {
+            return Outcome::Thrown(Exception::Refused(1473));
+        }
+        if ops::is_isequal(o) {
+            return eq_answer(equal(x, y));
+        }
+        return less(x, y);
+    }
+    if let (Value::Symbol(a), Value::Symbol(b)) = (x, y) {
+        if ops::is_isequal(o) {
+            return eq_answer(equal(x, y));
+        }
+        return Outcome::Ok(Value::Bool(ordered_by(o, bytes_less(a, b), bytes_less(b, a))));
+    }
     match x {
         Value::Str(bs) => match y {
             Value::Int(k) => {
@@ -2747,6 +2794,9 @@ pub fn less(a: &Value, c: &Value) -> Outcome
     if let (Value::Range(a0, a1), Value::Range(c0, c1)) = (a, c) {
         return Outcome::Ok(Value::Bool(range_less(*a0, *a1, *c0, *c1)));
     }
+    if let (Value::Symbol(x), Value::Symbol(y)) = (a, c) {
+        return Outcome::Ok(Value::Bool(bytes_less(x, y)));
+    }
     if is_number(a) & is_number(c) {
         binary_lt(a, c)
     } else {
@@ -3248,17 +3298,14 @@ fn show_fn(out: &mut Vec<u8>, v: &Value, d: u32, n: &[u8])
     }
 }
 
-/// What `show` writes of an element (`b.show_elem`): a symbol as `:x` (#740), a string and a character as
+/// What `show` writes of an element (`b.show_elem`): a symbol as Julia quotes it (#2037), a string and a character as
 /// Julia's `repr` (#744), an intrinsic's value as its path (#1607), a function as `show_function` writes it
 /// (#2065, #2353), any other value as `print` does.
 pub fn show_value(out: &mut Vec<u8>, v: &Value)
     ensures { out.new ≡ out.old ++ b.show_elem v.now }
 {
     match v {
-        Value::Symbol(_) => {
-            out.push(58);
-            print_value(out, v);
-        }
+        Value::Symbol(x) => types::show::push_symbol(out, x),
         Value::Str(x) => out.extend_from_slice(&repr_invalid(x)),
         Value::Sub(x, o, n) => out.extend_from_slice(&repr_invalid(values::sub_bytes(x, *o, *n))),
         Value::Char(c) => {
@@ -3345,13 +3392,9 @@ fn all_one(xs: &[Value]) -> bool
     ensures { result ≡ b.all_one xs.now }
 {
     for x in xs {
-        match as_int(x) {
-            Some(w) => {
-                if w != 1 {
-                    return false;
-                }
-            }
-            None => return false,
+        let one = Value::Int(1);
+        if !number_equal(x, &one) {
+            return false;
         }
     }
     true
@@ -3362,7 +3405,7 @@ fn all_integer(xs: &[Value]) -> bool
     ensures { result ≡ b.all_integer xs.now }
 {
     for x in xs {
-        if as_int(x).is_none() {
+        if !(is_integer_value(x) | is_big(x)) {
             return false;
         }
     }
@@ -3388,13 +3431,26 @@ fn word_of(v: &Value) -> u64
     }
 }
 
-/// Indices as words (`b.words`).
-fn words(xs: &[Value]) -> Vec<Value>
-    ensures { result ≡ b.words xs.now }
+/// Convert a range index that fits `Int64` (`b.to_index`). Preserve any other value for `not_index`.
+fn to_index(v: &Value) -> Value
+    ensures { result ≡ b.to_index v.now }
+{
+    if let Value::BigInt(n) = v {
+        return match n.as_ref().to_i64() {
+            Some(k) => Value::Int(k.cast_unsigned()),
+            None => v.clone(),
+        };
+    }
+    demote(v)
+}
+
+/// Convert all of a range's indices (`b.range_indices`).
+fn range_indices(xs: &[Value]) -> Vec<Value>
+    ensures { result ≡ b.range_indices xs.now }
 {
     let mut out: Vec<Value> = Vec::new();
     for x in xs {
-        out.push(Value::Int(word_of(x)));
+        out.push(to_index(x));
     }
     out
 }
@@ -3409,37 +3465,37 @@ fn rebound(c: Value, ks: Vec<Value>, o: Outcome) -> Outcome
     }
 }
 
+/// Check a range's converted indices (`b.range_many`).
+fn range_many(a: u64, z: u64, is: &[Value]) -> Outcome
+    ensures { result ≡ b.range_many a z is.now }
+{
+    if is.len() == 0 {
+        if a == z {
+            return Outcome::Ok(Value::Int(a));
+        }
+        return Outcome::Thrown(Exception::BoundsError(Value::Range(a, z), Vec::new()));
+    }
+    let (first, rest) = is.split_at(1);
+    match &first[0] {
+        Value::Int(w) => {
+            if !all_int(rest) {
+                not_index_in(rest)
+            } else if all_one(rest) {
+                rebound(Value::Range(a, z), is.to_vec(), range_at(a, z, *w))
+            } else {
+                Outcome::Thrown(Exception::BoundsError(Value::Range(a, z), is.to_vec()))
+            }
+        }
+        x => not_index(x),
+    }
+}
+
 /// `v[]` and `v[i, j, ...]` (`b.index_many`).
 fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
     ensures { result ≡ b.index_many name.now v.now is.now }
 {
     match v {
-        Value::Range(a, z) => {
-            if is.len() == 0 {
-                // `r[]` is a range's only element (#2057).
-                if *a == *z {
-                    return Outcome::Ok(Value::Int(*a));
-                }
-                // `r[]`: a one-element range's element (#2120 found it), as an array's.
-                if *a == *z {
-                    return Outcome::Ok(Value::Int(*a));
-                }
-                return Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), Vec::new()));
-            }
-            let (first, rest) = is.split_at(1);
-            match &first[0] {
-                Value::Int(w) => {
-                    if !all_int(rest) {
-                        not_index_in(rest)
-                    } else if all_one(rest) {
-                        rebound(Value::Range(*a, *z), words(is), range_at(*a, *z, *w))
-                    } else {
-                        Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), words(is)))
-                    }
-                }
-                x => not_index(x),
-            }
-        }
+        Value::Range(a, z) => range_many(*a, *z, &range_indices(is)),
         Value::Tuple(_) => method_error(name),
         Value::Nothing => method_error(name),
         other => {
@@ -3448,7 +3504,7 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
             } else if all_one(is) {
                 Outcome::Ok(other.clone())
             } else {
-                Outcome::Thrown(Exception::BoundsError(other.clone(), words(is)))
+                Outcome::Thrown(Exception::BoundsError(other.clone(), is.to_vec()))
             }
         }
     }
@@ -3485,10 +3541,57 @@ fn index_all(name: &[u8], v: &Value) -> Outcome
     }
 }
 
+/// A lone range index uses its own width in start + (index - 1) (#3605).
+/// Form the exact sum before narrowing. Overflow past the element type cannot
+/// land in bounds. Unsigned promotion also puts a negative sum above the stop.
+fn range_candidate(a: u64, i: &Value) -> Option<u64>
+    ensures { result ≡ b.range_candidate a i.now }
+{
+    let start = Value::Int(a);
+    let Some(x) = as_big(&start) else { return None; };
+    let Some(k) = as_big(i) else { return None; };
+    if k.is_negative() | k.is_zero() {
+        return None;
+    }
+    let val = x.add(&k.sub(&BigInt::from_u64(1)));
+    if let Some((w, signed, _)) = values::typed(i) {
+        if (64 <= w) & !signed & val.is_negative() {
+            return None;
+        }
+    }
+    match val.to_i64() {
+        Some(v) => Some(v.cast_unsigned()),
+        None => None,
+    }
+}
+
+/// A single wide index (#3605). Bounds errors keep the original index. A range converts
+/// several indices to Int first, but tests a single integer against its bounds as given.
+fn wide_index(v: &Value, i: &Value) -> Outcome
+    ensures { result ≡ b.wide_index v.now i.now }
+{
+    if let Value::Range(a, z) = v {
+        if let Some(t) = range_candidate(*a, i) {
+            if !int64::less(*z, t) & !int64::less(t, *a) {
+                return Outcome::Ok(Value::Int(t));
+            }
+        }
+    } else {
+        let one = Value::Int(1);
+        if number_equal(i, &one) {
+            return Outcome::Ok(v.clone());
+        }
+    }
+    Outcome::Thrown(Exception::BoundsError(v.clone(), one_of(i)))
+}
+
 /// One position into a value (`b.index_one`).
 fn index_one(name: &[u8], v: &Value, i: &Value) -> Outcome
     ensures { result ≡ b.index_one name.now v.now i.now }
 {
+    if (is_fixed(i) | is_big(i)) & (is_number(v) | is_range(v)) {
+        return wide_index(v, i);
+    }
     match v {
         Value::Range(a, z) => range_index(*a, *z, i),
         other => index_plain(name, other, i),
@@ -3590,10 +3693,20 @@ fn bad_index(v: &Value) -> bool
     }
 }
 
-/// An index a range doesn't take (`b.not_index`): `invalid index: 2.0 of type Float64`, or refused.
+/// An index a range cannot use (`b.not_index`).
 fn not_index(v: &Value) -> Outcome
     ensures { result ≡ b.not_index v.now }
 {
+    if is_big(v) {
+        return Outcome::Thrown(Exception::InexactError(b"Int64".to_vec(), v.clone()));
+    }
+    if is_fixed(v) {
+        let f = match v {
+            Value::UInt64(_) => b"convert".to_vec(),
+            _ => b"trunc".to_vec(),
+        };
+        return Outcome::Thrown(Exception::InexactTo(Box::new(f), Box::new(b"Int64".to_vec()), v.clone()));
+    }
     if !bad_index(v) {
         return Outcome::Thrown(Exception::Unsupported);
     }
@@ -3659,7 +3772,7 @@ fn colon(name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.colon name.now vs.now }
 {
     if vs.len() == 3 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(1474));
     }
     if vs.len() != 2 {
         return method_error(name);
@@ -4494,6 +4607,7 @@ fn unscalar(v: &Value) -> bool
     ensures { result ≡ b.unscalar v.now }
 {
     match v {
+        Value::Module(_, _) => true,
         Value::Function(_, _) => true,
         Value::Type(_, _) => true,
         Value::Instance(_, _, _) => true,
@@ -4590,6 +4704,19 @@ fn no_range(xs: &[Value]) -> bool
     true
 }
 
+/// Indexing independent of integer width. A module has no method at any width (`b.width_handled`).
+fn width_handled(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.width_handled o vs.now }
+{
+    if vs.len() < 2 {
+        return false;
+    }
+    if let Value::Module(_, _) = &vs[0] {
+        return ops::is_getindex(o);
+    }
+    ops::is_getindex(o) & (is_number(&vs[0]) | is_range(&vs[0]))
+}
+
 /// A call Julia has a method for that the operations here lack (`b.kind_refusing`, #2057): not supported yet.
 fn kind_refusing(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.kind_refusing o vs.now }
@@ -4599,12 +4726,11 @@ fn kind_refusing(o: u64, vs: &[Value]) -> bool
     let d = kind2(vs);
     let plain = no_range(vs);
     let scalar = ops::is_length(o) | ops::is_getindex(o) | ops::is_indexed_iterate(o) | ((ops::OP_FIRST <= o) & (o <= ops::OP_FIRSTINDEX));
-    (scalar & ((c == 5) | (d == 5)))
+    (scalar & !width_handled(o, vs) & ((c == 5) | (d == 5)))
         | (ops::is_getindex(o) & (a == 3))
         | ((ops::is_rem(o) | ops::is_mod(o)) & (c == 3))
         | ((ops::is_minus(o) | ops::is_mod(o) | ops::is_divide(o)) & ((a == 1) | (c == 1)))
         | ((ops::is_plus(o) | ops::is_times(o)) & !plain)
-        | ((ops::is_lt(o) | ops::is_le(o)) & (a == 4) & (c == 4))
         | ops::is_vect(o)
 }
 
@@ -4734,7 +4860,7 @@ fn big_refusal(o: u64, vs: &[Value]) -> u64
     }
     let moves = ops::is_length(o) | ops::is_getindex(o) | ops::is_indexed_iterate(o) | ((ops::OP_FIRST <= o) & (o <= ops::OP_FIRSTINDEX));
     if moves {
-        if (kind0(vs) == 6) | (kind1(vs) == 6) | (kind2(vs) == 6) {
+        if !width_handled(o, vs) & ((kind0(vs) == 6) | (kind1(vs) == 6) | (kind2(vs) == 6)) {
             return 1450;
         }
         if (kind0(vs) == 7) | (kind1(vs) == 7) | (kind2(vs) == 7) {
