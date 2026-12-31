@@ -8,17 +8,17 @@ use check::{check_kept_pure, Choices, Config, Property};
 use lower_testing::{definition, program, statement};
 use eval::eval_ir::{eval_ir, run_ir, s_eval_ir_under, Run};
 use eval::process::{global_of, start, untyped, BindingKind, Event, Global, Process, Stream};
-use eval::binding::{Binding, Env as Host, Wrote};
-use eval::foreign::Reply;
+use eval::binding::{Binding, Env as Host, Failing, Wrote};
+use eval::foreign::{Refusing, Reply};
 use eval::listed::Listed;
 
 ghost { use Rattle.eval.specs.Binding as bd };
 ghost { use Rattle.eval.specs.Listed as ls };
-use eval::store::{bodies_of, defs_of, globals_of, newest};
+use eval::store::{bodies_of, defs_of, globals_of};
 use expect::{elements_are, eq, is_empty, note, quoted, Show, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
-use lower::reval::{reval, Flow, RCtx, RState, Stop};
+use lower::reval::{reval_under, Flow, Stop};
 use lower::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, reval_run_on, tree_run, tree_run_on};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
@@ -799,7 +799,7 @@ fn only_assigned_globals_are_known() -> u8
         globals.push(global_of(b"a".to_vec(), untyped(Some(Value::Int(1)))));
         globals.push(global_of(b"d".to_vec(), BindingKind::Declared));
         globals.push(global_of(b"c".to_vec(), BindingKind::Constant(Value::Int(1))));
-        globals.push(global_of(b"p".to_vec(), BindingKind::Imported(1, b"p".to_vec(), true)));
+        globals.push(global_of(b"p".to_vec(), BindingKind::Imported(1, b"p".to_vec(), true, Some(b"Base".to_vec()))));
         globals.push(global_of(b"b".to_vec(), untyped(Some(Value::Nothing))));
         let mut want: Vec<Vec<u8>> = Vec::new();
         want.push(b"a".to_vec());
@@ -1233,8 +1233,23 @@ fn piped(mask: u64) -> Listed
     Listed::new(replies, vec![Reply::Number(71), Reply::Number(69)])
 }
 
+/// How a run of `reval` ended; none if it ran out of fuel, or left a loop that isn't there.
+fn ended(flow: Flow<Value>) -> Option<Outcome> {
+    match flow {
+        Flow::Val(v) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
+        _ => None,
+    }
+}
+
 /// The same under one binding, `piped(mask)`, for `reval` and for the machine.
 fn reval_agrees_under(src: &[u8], mask: u64, why: &mut Text) -> bool {
+    reval_agrees_from(src, start(), mask, why)
+}
+
+/// The same from the process `p`, whose events both bindings hear first, so that they take the first replies (#3852).
+fn reval_agrees_from(src: &[u8], p: Process, mask: u64, why: &mut Text) -> bool {
     // A splat (#2084) lowers to `Core._apply_iterate`, which `reval` doesn't run: `Refine`'s `Supp` leaves
     // it out, as it does `Core.#new` (#2451 would add it).
     if has_splat(src) {
@@ -1243,42 +1258,20 @@ fn reval_agrees_under(src: &[u8], mask: u64, why: &mut Text) -> bool {
     let Some(ci) = lower_first(src) else { return true };
     let Some((names, res)) = resolve_first(src) else { return true };
     let mut host = Host { semantics: semantics::profile::testing(), binding: piped(mask), foreign: piped(mask) };
-    let (run, lowered) = s_eval_ir_under(10000, &xir::embed(ci), start(), &mut host);
-    let mut locals = Vec::new();
-    for _ in names.iter() {
-        locals.push(None);
-    }
-    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let p = start();
-    let at = newest(&p);
-    let mut st = RState { locals, process: p, at, binding: piped(mask) };
-    let flow = reval(10000, &ctx, res, &mut st);
-    let tree: Option<Outcome> = match flow {
-        Flow::Val(v) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
-        _ => None,
-    };
+    let (run, lowered) = s_eval_ir_under(10000, &xir::embed(ci), p.clone(), &mut host);
+    let (flow, process, binding, _) = reval_under(10000, names, res, p, piped(mask), piped(mask));
+    let tree = ended(flow);
     let code: Option<Outcome> = match run {
         Run::Finished(o) => Some(o),
         Run::OutOfFuel => None,
     };
     match (code, tree) {
         (Some(a), Some(b)) => {
-            let globals = same_globals(&lowered, &st.process);
-            verify_that_why!(why, a, eq(b)) && verify_that_why!(why, globals, eq(true)) && verify_that_why!(why, host.binding.events, eq(events_of(st)))
+            let globals = same_globals(&lowered, &process);
+            verify_that_why!(why, a, eq(b)) && verify_that_why!(why, globals, eq(true)) && verify_that_why!(why, host.binding.events, eq(binding.events)) && verify_that_why!(why, host.binding.events, eq(process.trace))
         }
         _ => true,
     }
-}
-
-/// The events of a run of `reval`: those its binding was told, and any since (declarations tell none).
-fn events_of(st: RState) -> Vec<Event> {
-    let RState { process, binding, .. } = st;
-    let mut es = binding.events;
-    let mut last = process.trace;
-    es.append(&mut last);
-    es
 }
 
 struct RevalAgrees;
@@ -1303,20 +1296,8 @@ impl Property for RevalAgrees {
 /// process without Base's source; from Base's process the lowered code runs rc1's methods.
 fn reval_outcome(src: &[u8]) -> Option<Outcome> {
     let Some((names, res)) = resolve_first(src) else { return None };
-    let mut locals = Vec::new();
-    for _ in names.iter() {
-        locals.push(None);
-    }
-    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let p = start();
-    let at = newest(&p);
-    let mut st = RState { locals, process: p, at, binding: Listed::new(Vec::new(), Vec::new()) };
-    match reval(10000, &ctx, res, &mut st) {
-        Flow::Val(v) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
-        _ => None,
-    }
+    let (flow, _, _, _) = reval_under(10000, names, res, start(), Vec::new(), Refusing { next: 0 });
+    ended(flow)
 }
 
 #[test]
@@ -1435,24 +1416,83 @@ fn the_trees_run_under_a_broken_pipe() -> u8
 /// `reval` of a program's first statement: how it ended (none if out of fuel) and what it printed.
 fn reval_first(src: &[u8]) -> Option<(Option<Outcome>, Vec<u8>)> {
     let Some((names, res)) = resolve_first(src) else { return None };
-    let mut locals = Vec::new();
-    for _ in names.iter() {
-        locals.push(None);
-    }
-    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let p = start();
-    let at = newest(&p);
-    let mut st = RState { locals, process: p, at, binding: Listed::new(Vec::new(), Vec::new()) };
-    let flow = reval(10000, &ctx, res, &mut st);
-    let ended: Option<Outcome> = match flow {
-        Flow::Val(v) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
-        _ => None,
-    };
-    st.process.trace = Vec::new();
-    core::mem::swap(&mut st.process.trace, &mut st.binding.events);
-    Some((ended, stdout(&st.process)))
+    let (flow, process, _, _) = reval_under(10000, names, res, start(), Vec::new(), Refusing { next: 0 });
+    Some((ended(flow), stdout(&process)))
+}
+
+/// `reval` under bindings of a host (#3852): each write goes to the binding as it happens, and its reply is heeded there
+/// and then. Under one that writes everything both are told; under one whose stdout fails the first ends the program, so
+/// the second is never told. The process's trace is what the binding was told.
+#[test]
+#[partial]
+fn reval_runs_under_any_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let src = b"begin\nprint(1)\nprint(2)\ntrue\nend\n";
+        let one = Event::Write(Stream::Stdout, b"1".to_vec());
+        let two = Event::Write(Stream::Stdout, b"2".to_vec());
+        let Some((names, res)) = resolve_first(src) else { expect_that_pure!(log, false, eq(true)); return Ok(()) };
+        let (flow, p, heard, foreign) = reval_under(100, names, res, start(), Vec::new(), Refusing { next: 7 });
+        expect_that_pure!(log, ended(flow), eq(Some(Outcome::Ok(Value::Bool(true)))));
+        expect_that_pure!(log, p.trace, eq(vec![one.clone(), two.clone()]));
+        expect_that_pure!(log, heard, eq(vec![one.clone(), two]));
+        expect_that_pure!(log, foreign.next, eq(7));
+
+        let Some((names, res)) = resolve_first(src) else { expect_that_pure!(log, false, eq(true)); return Ok(()) };
+        let (flow, p, failing, _) = reval_under(100, names, res, start(), Failing::new(Stream::Stdout, 4294967264), Refusing { next: 0 });
+        expect_that_pure!(log, ended(flow), eq(Some(broken())));
+        expect_that_pure!(log, p.trace, eq(vec![one.clone()]));
+        expect_that_pure!(log, failing.events, eq(vec![one]));
+        Ok(())
+    }).finish()
+}
+
+/// A process that has written "a" and "b" to stdout.
+fn printed_ab() -> Process {
+    let mut p = start();
+    p.trace.push(Event::Write(Stream::Stdout, b"a".to_vec()));
+    p.trace.push(Event::Write(Stream::Stdout, b"b".to_vec()));
+    p
+}
+
+/// A process that holds events already (#3852): the binding hears them before the run, so they take the first replies and
+/// the program's first write the one after them, for `reval` as for the machine.
+#[test]
+#[partial]
+fn reval_hears_the_process_first() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let src: &[u8] = b"begin\nprint(1)\nprint(2)\n3\nend\n";
+        // The process's two events, then the program's: the third reply is its first write's.
+        for (mask, ends, out) in [
+            (0u64, Outcome::Ok(Value::Int(3)), b"ab12".to_vec()),
+            (3, Outcome::Ok(Value::Int(3)), b"ab12".to_vec()),
+            (4, broken(), b"ab1".to_vec()),
+            (8, broken(), b"ab12".to_vec()),
+        ] {
+            let mut why = Text::new();
+            let agrees = reval_agrees_from(src, printed_ab(), mask, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+            let ran = match reval_run_on(src, printed_ab(), piped(mask)) {
+                Some((o, es)) => {
+                    let mut printed = Vec::new();
+                    eval::process::stdout_of(&es, &mut printed);
+                    Some((o, printed))
+                }
+                None => None,
+            };
+            expect_that_pure!(log, ran, eq(Some((Some(ends), out))));
+        }
+        Ok(())
+    }).finish()
 }
 
 /// `try` (#1637, #2091): `reval`'s handlers print what rc1 prints: a catch block runs on a throw a program
@@ -2585,14 +2625,14 @@ fn file_named<'a>(files: &[(&[u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> 
 
 /// A program begun to load (#2355), run by evaluator `root` `n` moves at a time, each `include("path")`
 /// it stops before served from `files`: the file run as a program of its own in the process, then the
-/// includer resumed with its last value. The ending and every event, in order; `None` for a file not
-/// among `files`, or a source that doesn't parse.
+/// includer resumed with its last value. Record each file request before looking for its text.
+/// Return the ending and every event, or `None` for a missing file or a source that fails to parse.
 #[partial]
-fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files: &[(&[u8], &[u8])]) -> Option<(lower::run::Ended, Vec<Event>)> {
+fn run_loading(base: &Process, root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files: &[(&[u8], &[u8])], requests: &mut Vec<Vec<u8>>) -> Option<(lower::run::Ended, Vec<Event>)> {
     use lower::run::{advance, begin_program_loading, resume, take_trace, Ended, Going};
     let mut events: Vec<Event> = Vec::new();
     let mut outer: Vec<lower::run::Running> = Vec::new();
-    let mut now = begin_program_loading(root, fuel, parse_top(main)?, eval::process::start());
+    let mut now = begin_program_loading(root, fuel, parse_top(main)?, base.clone());
     loop {
         let mut taken = take_trace(&mut now);
         events.append(&mut taken);
@@ -2600,6 +2640,7 @@ fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files:
             Going::More(r) => now = r,
             Going::Needs(lower::run::Load::Package(_), _, _, _) => return None,
             Going::Needs(lower::run::Load::File(path), _, r, p) => {
+                requests.push(path.clone());
                 let top = parse_top(file_named(files, &path)?)?;
                 outer.push(r);
                 now = begin_program_loading(root, fuel, top, p);
@@ -2624,12 +2665,13 @@ fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files:
 /// Whether a program whose `include`s are served from `files` does what `inlined` does, the files' text
 /// in place of each `include` (#2355): the same ending and the same events, in order.
 #[partial]
-fn loads_as_inlined(root: eval::eval_ir::Root, n: u64, main: &[u8], files: &[(&[u8], &[u8])], inlined: &[u8]) -> bool {
+fn loads_as_inlined(base: &Process, root: eval::eval_ir::Root, n: u64, main: &[u8], files: &[(&[u8], &[u8])], inlined: &[u8]) -> bool {
     let Some(whole) = parse_top(inlined) else {
         return false
     };
-    let (ended, p, _) = lower::run::run_program_at(500, whole);
-    match run_loading(root, 500, n, main, files) {
+    let (ended, p, _) = lower::run::run_program_from_by(root, 1000000, whole, base.clone());
+    let mut requests = Vec::new();
+    match run_loading(base, root, 1000000, n, main, files, &mut requests) {
         Some((x, events)) => (x == ended) & (events == p.trace),
         None => false,
     }
@@ -2644,6 +2686,7 @@ fn includes_run_as_inlined() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    let base = lower::base_source::base_process();
     Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
         let files: [(&[u8], &[u8]); 4] = [
             (b"a.jl", b"y = 2\nprintln(\"in a\")\n"),
@@ -2663,9 +2706,65 @@ fn includes_run_as_inlined() -> u8
         for (main, inlined) in &cases {
             for root in &roots {
                 for n in &[1u64, 7, 1000000] {
-                    if !expect_that_pure!(log, loads_as_inlined(*root, *n, main, &files, inlined), eq(true)) {
+                    if !expect_that_pure!(log, loads_as_inlined(&base, *root, *n, main, &files, inlined), eq(true)) {
                         log.note(b"program", &quoted(main));
                     }
+                }
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
+/// Only a call of this module's own loader asks for a file (#3029). Start with Base so that Main
+/// and an ordinary module really have that value. Record requests even if the run later fails.
+#[test]
+#[partial]
+fn include_requests_follow_the_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    use lower::run::Ended;
+    let base = lower::base_source::base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let files: [(&[u8], &[u8]); 1] = [(b"x.jl", b"x = 5\n")];
+        // Source, number of requests, stdout, refusal code (zero for success).
+        let cases: [(&[u8], usize, &[u8], u32); 12] = [
+            (b"module A\nend\nbaremodule B\nusing Base\nimport ..A: include\ninclude(\"x.jl\")\nend\n", 0, b"", 5),
+            (b"baremodule B\nusing Base\ninclude(path) = println(\"mine\")\ninclude(\"x.jl\")\nend\n", 0, b"mine\n", 0),
+            (b"baremodule B\nusing Base\ninclude(\"x.jl\")\nend\n", 0, b"", 2500),
+            (b"f(path) = println(\"mine\")\nconst include = f\ninclude(\"x.jl\")\n", 0, b"mine\n", 0),
+            (b"module B\ninclude(\"x.jl\")\nend\nprintln(B.x)\n", 1, b"5\n", 0),
+            (b"module A\nend\nbaremodule B\nusing Base\nusing ..A: include\ninclude(\"x.jl\")\nend\n", 0, b"", 5),
+            (b"module A\nend\nmodule B\nconst include = Main.A.include\ninclude(\"x.jl\")\nend\n", 0, b"", 5),
+            (b"include(\"x.jl\")\nf(path) = println(x)\nconst include = f\ninclude(\"x.jl\")\n", 1, b"5\n", 0),
+            (b"module A\nf(path) = println(\"mine\")\nconst include = f\nend\nbaremodule B\nusing Base\nimport ..A: include\ninclude(\"x.jl\")\nend\n", 0, b"mine\n", 0),
+            (b"module B\nf(path) = println(\"mine\")\nconst include = f\ninclude(\"x.jl\")\nconst include = Base.IncludeInto(B)\ninclude(\"x.jl\")\nend\nprintln(B.x)\n", 1, b"mine\n5\n", 0),
+            (b"Base.include(Main, \"x.jl\")\n", 0, b"", 4011),
+            (b"f() = include(\"x.jl\")\nf()\n", 0, b"", 5),
+        ];
+        for root in &[eval::eval_ir::Root::Machine, eval::eval_ir::Root::Recursion] {
+            for (main, count, out, code) in &cases {
+                let mut requests: Vec<Vec<u8>> = Vec::new();
+                let got = run_loading(&base, *root, 1000000, 7, main, &files, &mut requests);
+                let mut ok = expect_that_pure!(log, requests.len(), eq(*count));
+                for path in &requests {
+                    ok = ok & expect_that_pure!(log, path.clone(), eq(b"x.jl".to_vec()));
+                }
+                ok = ok & expect_that_pure!(log, got.is_some(), eq(true));
+                if let Some((end, events)) = got {
+                    let mut wrote = Vec::new();
+                    eval::process::stdout_of(&events, &mut wrote);
+                    ok = ok & expect_that_pure!(log, wrote, eq(out.to_vec()));
+                    let refusal = match end {
+                        Ended::Ran(Outcome::Ok(_)) => Some(0u32),
+                        Ended::Ran(Outcome::Thrown(Exception::Refused(n))) => Some(n),
+                        _ => None,
+                    };
+                    ok = ok & expect_that_pure!(log, refusal, eq(Some(*code)));
+                }
+                if !ok {
+                    log.note(b"program", &quoted(main));
                 }
             }
         }
@@ -2749,7 +2848,8 @@ fn stops_before_using_a_package() -> u8
                     log.note(b"program", &quoted(main));
                 }
             }
-            expect_that_pure!(log, first_load(root, b"include(\"a.jl\")\n") == Some(Load::File(b"a.jl".to_vec())), eq(true));
+            // Without the prelude even Main has no `include`.
+            expect_that_pure!(log, first_load(root, b"include(\"a.jl\")\n") == None, eq(true));
             expect_that_pure!(log, first_load(root, b"using Core, Base\nmodule M\nend\nusing .M\n") == None, eq(true));
             expect_that_pure!(log, first_load(root, b"import Base: +, Core.Int64\nmodule M\nend\nimport .M: x\n") == None, eq(true));
         }
@@ -3593,10 +3693,10 @@ fn after_base(b: &[u8], src: &[u8]) -> Option<(Option<Run>, Vec<u8>)> {
     Some((ended_run(pe), stdout(&q)))
 }
 
-/// How the small prelude (`prelude_text::prelude()`) ends when it runs as Base's, with the `cli` profile's
+/// How the small prelude (`base_source::parse_files`) ends when it runs as Base's, with the `cli` profile's
 /// fuel, as `base_source::base_process` runs it: `ran to its end`, or what stopped it (#2832).
 fn prelude_ending() -> Vec<u8> {
-    let top = match parse_top(&lower::prelude_text::prelude()) {
+    let top = match lower::base_source::parse_files(lower::prelude_text::FILE_COUNT) {
         Some(t) => t,
         None => return b"doesn't parse".to_vec(),
     };
