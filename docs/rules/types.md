@@ -73,3 +73,31 @@ println(F{0,Int,String})
 The arguments are put in one after the other, each for the outermost parameter
 ([application](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/types.md#L1126)). `NTuple{0,T}` is `Tuple{}`, so Julia drops `T` as unused.
 `Int` then lands in `U`, and `String` is lost without an error. Every version since 1.10 does that.
+
+**A union can cover a tuple type by taking the empty tuple in one arm and the rest in another.**
+*a bug* · [#579](https://github.com/crutcher/verne/issues/579) · Exact · Verne refuses it so far ([#2611](https://github.com/crutcher/verne/issues/2611))
+
+```julia
+A = Tuple{Vararg{Int}}
+B = Tuple{Int,Vararg{Integer}}
+println(A <: Union{Tuple{},B})
+# true; 1.14.0-rc1 and rc2: false
+```
+
+[`Vararg{Int}`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/types.md#L1032) admits any number of integers of type `Int`.
+If there's a first one, `B` takes it and admits every remaining element. That covers [every tuple](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/devdocs/types.md#L22) in `A`.
+
+**A value that belongs to two types also belongs to their intersection.**
+*a bug* · [#2885](https://github.com/crutcher/verne/issues/2885) · Exact · Verne refuses it so far ([#2611](https://github.com/crutcher/verne/issues/2611))
+
+```julia
+A = Tuple{Real,Vararg{Union{String,T}}} where T<:Real
+B = Tuple{S,Vararg{Union{String,S}}} where S
+X = Tuple{Int,Int,String}
+println((X <: A, X <: B, X <: typeintersect(A, Union{Nothing,B})))
+# (true, true, true); 1.14.0-rc1 and rc2: (true, true, false)
+```
+
+Choose `Int` for both parameters. The second element uses that choice and the third uses
+`String`. Adding `Nothing` to one side cannot remove this common tuple
+([even an approximate intersection must contain it](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/runtime_internals.jl#L1225)).
