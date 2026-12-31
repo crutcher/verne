@@ -2,7 +2,8 @@
 -- analysis computes and what its result says (`run`, `Sound`), the one way an analysis runs (`require`,
 -- which refuses what isn't planned and caches in the code's own facts), a transform's step (`apply`,
 -- which drops every fact it doesn't preserve), and ADR 0013's three phases after lowering:
--- `analyze` (`AnalyzerPhase`), `optimize` (`OptimizerPhase`) and `prepare`, which is `embed` then both.
+-- `analyze` (`AnalyzerPhase`), `optimize` (`OptimizerPhase`) and `prepare`, which is `embed` then both. Each
+-- takes the `Context` an analysis reads besides the code (the design, 3.1).
 -- The plan (`ph.planned`, `ph.at_exit`) is semantics'; the facts' table (`fact`, `with_fact`,
 -- `keep_only`) is xir's.
 from Prim.Native.Nat use ℕ
@@ -17,12 +18,8 @@ from Rattle.semantics.types use phases-Analysis, TailPosition, Effects, phases-O
     profile-Semantics
 use Rattle.semantics.specs.Phases as ph
 from Rattle.xir.specs use XCode, Mark, R, fact, with_fact, keep_only, embed
-from Rattle.passes.specs use tail_at, tail_sites
-
--- `e` is one of `l`.
-abbrev pub In : {A : Type 0} → A → List A → Type 0
-In e [] = ⊥
-In e (d ∷ ds) = (e ≡ d) ⊎ In e ds
+from Rattle.passes.specs use In, Up, tail_at, tail_sites
+from Rattle.passes.specs.Effects use Context, MarkSound, infer
 
 -- Whether an option holds a value.
 abbrev pub known : {A : Type 0} → Option A → Bool
@@ -31,18 +28,19 @@ known (some y) = true
 
 -- ---- An analysis (3.1)
 
--- What analysis `a` computes on `x`. The tail positions are `tail_sites`. No effect is inferred yet
--- (E4, #3914, makes the inference): the empty result, which claims nothing.
-abbrev pub run : (a : phases-Analysis) → XCode → R a
-run TailPosition x = tail_sites x
-run Effects x = []
+-- What analysis `a` computes on `x` in context `cx` (what it reads besides the code). The tail positions are
+-- `tail_sites`, which read no context; the effects are E4's inference (`Effects`' `infer`).
+abbrev pub run : (a : phases-Analysis) → Context → XCode → R a
+run TailPosition cx x = tail_sites x
+run Effects cx x = infer cx x
 
 -- What a result says of the code. A tail position is a place where `tail_at` holds (RFC 13's
--- `SoundTails`, over the fact). No mark is sound yet: E4 gives a mark's meaning by E1's lift, and until
--- then only the empty result is.
-abbrev pub Sound : (a : phases-Analysis) → XCode → R a → Type 0
-Sound TailPosition x r = (p : ℕ) → In p r → tail_at x p ≡ true
-Sound Effects x r = (m : Mark) → In m r → ⊥
+-- `SoundTails`, over the fact). A mark is sound when each effect it names holds of every run from where
+-- the mark holds (`Effects`' `MarkSound`, by E1's lift). In `Type 1`, as a mark's soundness speaks of every
+-- binding's state type.
+abbrev pub Sound : (a : phases-Analysis) → XCode → R a → Type 1
+Sound TailPosition x r = Up ((p : ℕ) → In p r → tail_at x p ≡ true)
+Sound Effects x r = (m : Mark) → In m r → MarkSound x m
 
 -- `r′` claims no more than `r`: each of its entries is one of `r`'s.
 abbrev pub Fewer : (a : phases-Analysis) → R a → R a → Type 0
@@ -51,18 +49,18 @@ Fewer Effects r′ r = (m : Mark) → In m r′ → In m r
 
 -- ---- Running an analysis (3.3)
 
--- `a`'s result on `x` cached in `x`: the one already there, or a run.
-abbrev pub fill : phases-Analysis → XCode → XCode
-fill a x = elim (fact a x) [ | some r ↦ x | none ↦ with_fact a (run a x) x ]
+-- `a`'s result on `x` cached in `x`: the one already there, or a run in context `cx`.
+abbrev pub fill : phases-Analysis → Context → XCode → XCode
+fill a cx x = elim (fact a x) [ | some r ↦ x | none ↦ with_fact a (run a cx x) x ]
 
 -- The one way an analysis runs: under `s`, `fill` if `a` is planned; refused (`x` as it is) if not.
-abbrev pub require : profile-Semantics → phases-Analysis → XCode → XCode
-require s a x = cond (ph.planned s a) (fill a x) x
+abbrev pub require : profile-Semantics → Context → phases-Analysis → XCode → XCode
+require s cx a x = cond (ph.planned s a) (fill a cx x) x
 
 -- `require` for each of `bs`, in order.
-abbrev pub require_all : profile-Semantics → List phases-Analysis → XCode → XCode
-require_all s [] x = x
-require_all s (a ∷ bs) x = require_all s bs (require s a x)
+abbrev pub require_all : profile-Semantics → Context → List phases-Analysis → XCode → XCode
+require_all s cx [] x = x
+require_all s cx (a ∷ bs) x = require_all s cx bs (require s cx a x)
 
 -- ---- A transform (3.3)
 
@@ -93,19 +91,19 @@ is_analyzer Analyzer = true
 is_analyzer other = false
 
 -- `AnalyzerPhase`: `require` for each analysis homed there; each runs only if it is planned.
-abbrev pub analyze : profile-Semantics → XCode → XCode
-analyze s x = require_all s (ph.keep (λ a. is_analyzer (ph.home a)) ph.analyses) x
+abbrev pub analyze : profile-Semantics → Context → XCode → XCode
+analyze s cx x = require_all s cx (ph.keep (λ a. is_analyzer (ph.home a)) ph.analyses) x
 
 -- The optimizer's exit: `require` for each of `bs` that the evaluator must find.
-abbrev pub exit_from : profile-Semantics → List phases-Analysis → XCode → XCode
-exit_from s [] x = x
-exit_from s (a ∷ bs) x = exit_from s bs (cond (ph.at_exit_has s a) (require s a x) x)
+abbrev pub exit_from : profile-Semantics → Context → List phases-Analysis → XCode → XCode
+exit_from s cx [] x = x
+exit_from s cx (a ∷ bs) x = exit_from s cx bs (cond (ph.at_exit_has s a) (require s cx a x) x)
 
 -- `OptimizerPhase`: each transform that is on, then the exit, which recomputes a fact the evaluator
 -- needs if a transform dropped it.
-abbrev pub optimize : profile-Semantics → XCode → XCode
-optimize s x = exit_from s ph.analyses (transform_all s ph.passes x)
+abbrev pub optimize : profile-Semantics → Context → XCode → XCode
+optimize s cx x = exit_from s cx ph.analyses (transform_all s ph.passes x)
 
--- `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code, under `s`'s options.
-abbrev pub prepare : profile-Semantics → CodeInfo → XCode
-prepare s c = optimize s (analyze s (embed c))
+-- `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code, under `s`'s options, in context `cx`.
+abbrev pub prepare : profile-Semantics → Context → CodeInfo → XCode
+prepare s cx c = optimize s cx (analyze s cx (embed c))

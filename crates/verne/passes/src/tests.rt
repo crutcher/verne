@@ -2,13 +2,14 @@
 //! moves through SSA values (tail); a call then another call, a value through a slot (not yet a carrier,
 //! #1697), a `leave`, a `GotoIfNot`, a global store, a cycle of `goto`s (not tail).
 
-use super::{prepare, require, tail_at, tail_sites};
+use super::{infer, prepare, require, tail_at, tail_sites};
+use eval::process::start;
 use base::values::Value;
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 use semantics::phases::Analysis;
 use semantics::profile::reference;
-use xir::{embed, Facts, XCode, XStmt};
+use xir::{embed, Effect, Facts, XCode, XStmt};
 
 fn name(b: u8) -> Vec<u8> {
     let mut v = Vec::new();
@@ -115,16 +116,58 @@ fn prepare_runs_only_what_is_planned() -> u8
         ];
         let ci = CodeInfo { code: stmts.clone(), slotnames: Vec::new(), nargs: 1, isva: false, site: None };
         let off = reference();
-        let x = prepare(&off, ci.clone());
+        let p = start();
+        let x = prepare(&off, &p, 0, ci.clone());
         expect_that_pure!(log, x.code.clone(), eq(embed(ci.clone()).code));
         expect_that_pure!(log, (x.facts.tail_position.clone(), x.facts.effects.is_none()), eq((None, true)));
-        let refused = require(&off, Analysis::TailPosition, embed(ci.clone()));
+        let refused = require(&off, &p, 0, Analysis::TailPosition, embed(ci.clone()));
         expect_that_pure!(log, refused.facts.tail_position, eq(None));
         let mut on = reference();
         on.tail.on = true;
-        let y = prepare(&on, ci.clone());
+        let y = prepare(&on, &p, 0, ci.clone());
         expect_that_pure!(log, y.code.clone(), eq(embed(ci).code));
         expect_that_pure!(log, (y.facts.tail_position.clone(), y.facts.effects.is_none()), eq((Some(vec![3]), true)));
+        Ok(())
+    }).finish()
+}
+
+/// Effect inference's first row (#3914): a body that keeps to its frame (calls, moves, a slot's store, a
+/// `return`) gets one mark, `world_stable`, proved under any lawful reply, at the world given, reading
+/// nothing; a `latestworld` or a global's store leaves none.
+#[test]
+#[partial]
+fn infer_marks_frame_only_bodies() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let local = code(vec![
+            Stmt::Call(f_of(Operand::Slot(2))),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Ssa(1))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        let ms = infer(&p, 7, &local);
+        let mut named: Vec<(usize, bool)> = Vec::new();
+        let mut at: Vec<(u64, usize)> = Vec::new();
+        for m in &ms {
+            let stable = match m.effects.first() {
+                Some(e) => *e == Effect::WorldStable,
+                None => false,
+            };
+            named.push((m.effects.len(), stable));
+            at.push((m.world, m.reads.len()));
+        }
+        expect_that_pure!(log, named, eq(vec![(1, true)]));
+        expect_that_pure!(log, at, eq(vec![(7, 0)]));
+        let newer = code(vec![Stmt::LatestWorld, Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, infer(&p, 7, &newer).len(), eq(0));
+        let global = code(vec![
+            Stmt::Assign(Target::ToGlobal(Module::Main, name(b'g')), Rhs::Atom(Operand::Slot(2))),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &global).len(), eq(0));
         Ok(())
     }).finish()
 }
