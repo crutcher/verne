@@ -553,6 +553,22 @@ the module writers, declarations, definitions, types and an assignment's store, 
 | `put_initial-rn`, `module_put_initial-rn`, `parent_names-rn`, `new_module-rn`, `new_root-rn` | Bindings and modules made mid-run, live from version 0: their own renaming given `σ 0 ≡ 0`, the only lemmas that take it. |
 | `cur_unbare-rn`, `cur_unbare-newest`, `add_using-rn`, `cur_set_publics-rn`, `cur_set_publics-newest`, `declare_public-rn` | `using` and `export`: users and names carry no version; the version advances as the writers' does. |
 
+## Exported lemmas (`lemmas/Valid.antt`, `ValidTable.antt`, `ValidProcess.antt`, #4391)
+
+A valid value claims a primitive builtin type only by having its form: no instance, mutable instance, function
+or pointer in it, at any depth, carries the declaration of `Int64`, `Bool`, `Char` or another primitive builtin
+type (`own`). So a valid value whose type is `Int64` is an `int`. The builtins on values, and a builtin's step on
+the definitions and the heap, answer and store valid values given valid ones.
+
+| Name | Says |
+|---|---|
+| `own`, `fits`, `fits_vs`, `fits_l`, `fits_x`, `fits_o` | A primitive builtin type's declaration; a valid value, field list, argument list, exception and outcome. |
+| `new_nothing`, `new_int` | Which types it is about, by two programs: the model's `new` does make an instance with `Nothing`'s declaration, and refuses `Int64`. |
+| `call_full-fit` | **The builtins on values:** `fits_o (b.call_full n vs) ≡ true` given `fits_l vs ≡ true`. |
+| `Rows`, `rows-start`, `rows-grow`, `not-own`, `own-new` (`ValidTable`) | The primitive builtins' rows in a table of declarations, which every table that grew from the first has (types' `Appends`): a declaration of another kind, and a new one, isn't `own`. |
+| `Good`, `apply_param-good`, `apply_open-good`, `named_with-good`, `where_op-good` (`ValidTable`) | An answer that is valid with a table that has the rows; the type operations give one. |
+| `fits_h`, `GoodH`, `call_process-good` (`ValidProcess`) | A heap of valid cells; **the builtins on the definitions and the heap** (`Reflect.call_process`: `new`, `getfield`, `setfield!`, `convert`, `throw` and the others) keep heap and table so, and answer validly. |
+
 ## Exported lemmas (`lemmas/Unversioned.antt`, #3540, layer A4b2)
 
 No builtin on values gives a version: `Rattle.eval.specs.Lemmas.Unversioned`, that Core's and Base's builtins
