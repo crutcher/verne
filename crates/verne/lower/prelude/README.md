@@ -33,18 +33,21 @@ is the reference's, recorded, not written by hand. Such a block goes away when V
 
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
-  `share/julia/base/` (a static presubmit step, where the reference Julia is installed).
+  `share/julia/base/`. It also checks that parsing each file gives the same statements and byte
+  positions as parsing the joined source. Static presubmit runs it where Julia is installed.
 - `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, a constant for each file and
-  `prelude()`, their concatenation; its spec `../specs/PreludeText.antt`; and the pins as a table in
-  `cli/src/prelude_pins.rt`, each naming its file by its index (`file_name`, the rc1 file its pins name).
+  its offset in `prelude()`, their concatenation. It writes the spec in `../specs/PreludeText.antt`
+  and the proof in `../proofs/PreludeText.antt`. The table in `cli/src/prelude_pins.rt` records each
+  pin's file by index (`file_name` gives the rc1 file).
   A constant that a spec names may not exceed 10,000 bytes (#2988), so the generator refuses a file past
   that: split it into pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one
   file's pins must name one rc1 file;
   `generated.ts --check` fails while it is stale.
 
-**How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_prelude` (Base's files by `run_base`, then `Sys/`'s, above): each
-statement expanded as Base's, a definition of Base's function renamed `Base.f`, run in Base so its code's
-globals are Base's and a name it binds is Base's own, Base sealed after it (lower's README, "Base's own
+**How it runs.** `lower::base_source::base_process` (#2748) parses the files one by one, with positions
+relative to the joined source. It assembles the statements and runs them with `lower::base_source::run_prelude`
+(Base's files first, then `Sys/`'s). A definition of Base's function is renamed `Base.f` and run
+in Base so its globals and bindings are Base's. Base is sealed afterward (lower's README, "Base's own
 source"). It is program code that eval runs: no
 axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. Its statements may add
 methods to functions Base already binds, and bind Base's own helpers (`_findfirst_rec`), which Main sees
@@ -61,13 +64,13 @@ R1507, and eval then runs the method dispatch finds for Base's function on those
 (`deferred`): the prelude's rc1 method, when it has one. A call the host can answer never reaches it.
 A stand-in builtin also refuses with R1507 where rc1's method for its arguments is one the prelude gives
 (`builtins::prelude_call`: `findfirst`/`findlast(f, ::Tuple)`, `reverse(::Tuple)`); any other refusal
-stands. A name Base's source binds that Base exports (`isnothing`) is seen from Main, so the prelude binds
-such a name only with every one of rc1's methods for it: a missing method would be a `MethodError` where
-rc1 answers.
+stands. For an export with missing methods the generated table in
+`eval/src/prelude_methods.rt` keeps calls that may need them refused (#3031).
+Regenerate that table with the prelude after changing its pins.
 
 **Adding a method.** Copy rc1's lines with their pin into the file named after rc1's, rerun the generator,
-and add a conformance program that reaches it. A block that can't be rc1's text verbatim doesn't go here
-until Verne runs that text.
+and add a conformance program that reaches it. The Float64 specialization
+below also checks its kernel inputs against their pins (#1541).
 
 | Block | rc1 | Reached by |
 |---|---|---|
@@ -82,6 +85,7 @@ until Verne runs that text.
 | `argtail`, `tail(x::Tuple)`, `tail(::Tuple{})` | `base/essentials.jl:523`, `:541-542` | Base's own helper, which `_findfirst_rec` calls, and `Base.tail` |
 | `cconvert` (its `function` line, `cconvert(::Type{T}, x) where {T}`, `cconvert(::Type{Union{}}, x...)`), `unsafe_convert(::Type{T}, x::T) where {T}` | `base/essentials.jl:737-740`, `:742` | What rc2's lowering of every `ccall` with an argument calls on each argument (#2479). A bits argument passes them to the binding: rc2's unheld `cconvert(::Type{<:Ptr}, x)` doesn't take `Int32`, since a `Type{X}` position is looked up by `X`'s names (#3455). Needed #3398: a call with a type among its arguments, or a type called, gave up (R1580) beside these open `::Type{T}` signatures. Not here: `cconvert(::Type{<:Ptr}, x)` (`:741`) and the `Ptr` methods (`:743-746`), since a `Ptr` value waits on #3380 (its type is Core's since #3380's first layer). Conformance `unsupported/foreign_call_bits.jl` (refused by the binding at `jl_gc_enable`, #2483) |
 | `Exception`, `ErrorException(msg)`, `DivideError()`, `DomainError(val, msg)`, `OverflowError(msg)`, `ArgumentError(msg)` (types, with their inner constructors) | `base/boot.jl:464-468`, `:477-479`, `:513-518`, `:539-542`, `:544-547` | Core's exception types as values (#2732): conformance `run/exception_values.jl`. `throw` of Base's own `ErrorException` or `ArgumentError` is base's exception, reported by its own `showerror` (`reflect::throw_p`; conformance `reports/throw_error_exception.jl`, `throw_argument_error.jl`); a program's own type of that name is thrown as it is (`throw_own_error_exception.jl`). `error(msg...)` is the row below |
+| `>:` | `base/boot.jl:1314` | Julia's binary supertype method (#2521), loaded in Base here. It calls `<:` with the arguments reversed. See `run/supertype_operator.jl`. |
 | `abstract type AbstractLock end` | `base/condition.jl:18` | `Base.AbstractLock`, and a program's lock declared under it (`import Base: AbstractLock`), the first of rc2's lock types (#2720). Base makes it public without exporting it, so it prints `Base.AbstractLock`, and Main doesn't see it bare (R2518, #3302). Conformance `run/base_abstract_lock.jl`. The rest of rc2's `lock.jl` waits: `struct Lockable{T, L <: AbstractLock}` is a parametric struct outside `Main` (R1596, #1236), and `OncePerProcess` also needs `@atomic` fields (#3307) and `ReentrantLock` (#3023). `lock`, `unlock` and `trylock` stay unbound until the prelude can hold all of rc2's methods for them |
 | `error(s::Vararg{Any,N}) where {N}` | `base/error.jl:47-57` | every `error(…)` (#2978): an export Verne didn't hold (R2500), now Base's own binding, rc1's only method. Its signature lowers as `s::Any...`: lowering drops a `Vararg`'s count that nothing else names (`ds.va_strip`), since `Tuple{…, Vararg{T,N}} where N` is `Tuple{…, Vararg{T}}`. It throws Base's `ErrorException` of `Main.Base.string(s...)`. Conformance `reports/error_call.jl`, `error_message_parts.jl`, `error_no_message.jl`; a `catch` waits for the try line (#1637) |
 | `!=(x, y)`, `const ≠ = !=`, `>(x, y)`, `>=(x, y)`, `const ≥ = >=`, and the curried `!=(x)`, `>=(x)`, `>(x)` | `base/operators.jl:323`, `:325`, `:428`, `:484`, `:486`, `:1268`, `:1281`, `:1307` | every `a != b`, `a > b`, `a >= b`, `≠`, `≥`: the first stand-ins retired (#2730, #2748 decision B), their builtin rows gone, so these are Base's own bindings, which Main sees. They call `!`, `==`, `<` and `<=`, which are still builtins. The curried methods call `Fix2`, which Verne doesn't hold: refused (R2500), as before. The tree evaluators (`e.run`, `reval`) run no method bodies, so there these names refuse (R2500). Conformance `run/base_derived_cmp.jl` |
@@ -95,3 +99,42 @@ until Verne runs that text.
 | `checked_abs` … `mul_with_overflow` and `checked_pow` of a `BigInt` | `base/gmp.jl:854-866`, `:869-871` | rc1's methods for `BigInt`, so that a `BigInt` never meets `checked.jl`'s generic fallbacks, which would answer otherwise |
 | `struct IOError <: Exception` (its message, a `String`, and its `code::Int32`; Base doesn't export it) | `base/libuv.jl:86-90` | `Base.IOError(msg, code)` (#2416), the exception a failed write raises. `throw` of Base's instance is base's `Exception::IOError` (`reflect::base_exception`), a catch sees Base's instance again (`reflect::io_instance`), and the cli writes it uncaught as rc2's `showerror` does (`base/libuv.jl:92-98`: `IOError: ` and the message, and for `UV_ENOENT` with a `~` in the message the hint about shells). Conformance `run/base_ioerror.jl`, `reports/ioerror_uncaught.jl`, `ioerror_tilde_hint.jl`, `ioerror_tilde_other_code.jl` |
 | `Base.Sys`: `const ARCH` (`base/sysinfo.jl:92`, by the reference binding's `jl_get_ARCH`); `const WORD_SIZE = Core.sizeof(Int) * 8` (`base/sysinfo.jl:107`, eval's `Core.sizeof`: 64); `export KERNEL, …`, `const KERNEL`, `isunix(os::Symbol)`, `islinux`, `isbsd`, `isfreebsd`, `isopenbsd`, `isnetbsd`, `isdragonfly`, `iswindows`, `isapple`, `isjsvm` of a `Symbol`; and each predicate of no arguments, expanded | `base/osinfo.jl:4-15`, `:22`, `:29-43`, `:51`, `:64`, `:78`, `:92`, `:106`, `:120`, `:128`, `:136`, `:147`; `:171` expanded | `Sys.iswindows()`, `Sys.isapple()`, `Sys.KERNEL`, … (#3152): the jll packages' first statements, R4119 before. `KERNEL` by the reference binding's `jl_get_UNAME`. A call of one no method applies to is refused (R1583): rc1's has BinaryPlatforms' methods too. `detectwsl` (it reads files) isn't here. Conformance `run/base_sys_predicates.jl`, `unsupported/base_sys_no_method.jl`; `WORD_SIZE` in `run/core_sizeof.jl` |
+
+## Float64 sine and cosine (#4031)
+
+`base/trig.jl` pins the public methods and coefficients of v1.14.0-rc2,
+ca0c5c992f. `trig_kernels.jl` pins the four kernel bodies and the
+two-constant reducer. Only the public methods bind names. For these two
+methods `prelude_trig.ts` specializes the Float64 branches by hand, folds
+the tiny cutoffs and inlines the pinned kernel expressions. It expands
+each Horner call from the last coefficient using the map below (#1541).
+The other numeric methods stay unheld. Replace this step when Math and
+generated tuple evalpoly run. The pins check the input text. The sweep
+checks the resulting arithmetic on samples.
+
+Below Float64(pi)/4 the scalar kernels run. High words 0x3fe921fc through
+0x3ff921fa of the magnitude take the two-constant reduction with n = ±1.
+Outside these intervals NaNs pass through and the remaining calls reach
+the missing Math binding. This excludes equality at the first cutoff.
+
+Run from the root with a fresh directory D and the reference Julia.
+```sh
+p=crates/verne/lower/prelude
+bun tools/typescript/src/prelude_trig.ts < "$p/base/trig.jl" > "$D/impl.jl"
+tools/shell/probe.sh --mem 1G tools/shell/julia_probe.sh --threads=1 "$p/sweep.jl" "$D/impl.jl"
+```
+
+The map gives mismatch counts after changing one fused Horner step to two
+roundings in a million samples of its range on x86-64 with FMA at -O1.
+Zero means either in this sample. Sites run in emitted order. Each label
+names the addend from special/trig.jl.
+
+| Call | Line | Fused sites and mismatches |
+|---|---|---|
+| sine | 78 | DS3 0, DS5 0, DS2 1 |
+| sine after reduction | 137 | DC2 0, DC5 0, DC1 39, DC4 0 |
+| cosine | 145 | DC2 0, DC5 0, DC1 39, DC4 0 |
+| cosine after reduction | 71 | DS3 1, DS5 0, DS2 4 |
+
+At special/rem_pio2.jl:52–54 each multiplier is ±1. The products are exact,
+so all three sites use subtraction and either rounding gives the same bits.
