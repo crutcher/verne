@@ -10,7 +10,10 @@ What `xir` claims, and how each claim stands (#369; the format is `tools/typescr
 | `xir.erase_all` | `erase_all` is `specs.erase_all`: each body erased, in order | proved: `erase_all` | `xir.erase` |
 | `xir.erase-embed` | `erase (embed c) ≡ c` for every `CodeInfo` | proved: `erase-embed` | |
 | `xir.erase_all-embed_all` | `erase_all (embed_all bs) ≡ bs` for a program's method bodies | proved: `erase_all-embed_all` | `xir.erase-embed` |
-| `xir.embed-erase` | on the Julia subset, `embed (erase x) ≡ x`, and `embed`'s image is in it | proved: `embed-erase` | |
+| `xir.embed-erase` | on the Julia subset, `embed (erase x) ≡ x` with `x`'s facts dropped (`bare`), so `x` itself when it has none, and `embed`'s image is in it | proved: `embed-erase` | |
+| `xir.facts-no-meaning` | a body's facts (#4054; the marks of #3912 among them) have no Julia meaning: `embed` makes none; `erase`, the Julia subset, statements by place and well-formedness don't read them | proved: `erase-facts` | |
+| `xir.facts-table` | the facts are a table keyed by analysis: a result set is found (`fact-with`), `keep_only` drops what it doesn't keep (`fact-keep_only`), keeps the rest unchanged, and so keeps every fact sound for a soundness that doesn't read the facts (`keep_only-sound`) | proved: `keep_only-sound` | |
+| `xir.facts-none` | `Facts::none` is the table with no result | proved: `none` | |
 | `xir.stmt_at-embed` | statement `i` of `embed c` is `at_map julia` of `c`'s statement `i` | proved: `stmt_at-embed` | |
 | `xir.stmt_at-embed-some` | from `julia_stmt_at c i ≡ some s`, statement `i` of `embed c` is `some (julia s)` | proved: `stmt_at-embed-some` | `xir.stmt_at-embed` |
 | `xir.length-embed` | `embed c` has as many statements as `c` | proved: `length-embed` | |

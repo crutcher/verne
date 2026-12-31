@@ -14,9 +14,9 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 ```
 
 - **Input:** the path of a Julia source file, and before it at most one option (#1566):
-  - `--recursion`: calls run by the recursive evaluator, `eval_ir` (the default);
-  - `--machine`: calls run by the machine (#921), which keeps its waiting callers on the heap, not
-    on the native stack. The output, the report and the exit code are the same, proved (`cli`'s
+  - `--machine`: calls run by the machine (#921; the default since #2847), which keeps its waiting
+    callers on the heap, not on the native stack;
+  - `--recursion`: calls run by the recursive evaluator, `eval_ir`. The output, the report and the exit code are the same, proved (`cli`'s
     `interpret_trace_by`, by eval's `lemmas/Agree.antt`), and checked on the conformance programs;
   - `--help`, `-h`: writes the usage and these options to standard output, and exits 0.
 - **Output:** on standard output, what the program prints. When it stops at an exception, a syntax
@@ -85,14 +85,14 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   A write of the session's own (the report) that fails ends the process with status 1 at once
   (`exit_group`). That effects are performed as they are told is the binary's choice of binding
   (#2415): `Writes`, where the drivers and tests give the collecting one; that its replies are the
-  OS's, and what the session does under them, is accepted by inspection (the session's spec has no
-  replies yet, #3686). That `main` does so is by reading it and by `tools/typescript/src/binary_check.ts`, which runs
+  OS's is accepted by inspection; what the session does under them is `session::step_heeded`'s
+  contract (#3686), proved given `ss.FileKept` (#3941). That `main` does so is by reading it and by `tools/typescript/src/binary_check.ts`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
   one node, so `main` runs the session on a thread with a 1 GiB stack (`thread::join_with_stack`),
   reserved, not used until needed (#310). 2,000,000 statements run (in 31 s, with 2 GiB of memory);
-  presubmit runs 300,000. The stack is outside every theorem (SPEC.md). With `--machine` a program's
+  presubmit runs 300,000. The stack is outside every theorem (SPEC.md). On the machine (the default) a program's
   calls don't use it (90,000 nested calls take 74 MB, not 364 MB), but parsing and lowering still
   recurse along a node, so both evaluators run on the big stack.
 - **Tested:** by the conformance programs (#292), against `julia`'s output and exit code.

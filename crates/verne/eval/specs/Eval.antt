@@ -37,18 +37,20 @@ from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.syntax.types use tree-Head as Head, Toplevel, Block, Call, Comparison, Token as HeadToken
 from Rattle.lexer.types use Eq, AmpAmp, BarBar
-from Rattle.syntax.specs.Classes use same_head
-from Rattle.lexer.specs.Lex use same
+from Rattle.syntax.specs.Classes use same_head, is_operator
+from Rattle.syntax.specs.Parse use is_word_operator
+from Rattle.lexer.specs.Lex use same, first as first_token
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Intrinsics as n
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Seal, start_seals, START_VERSION, Cell, assign_error, constant, Global, typed_p, module_globals
-from Rattle.eval.specs.Process use untyped, any_handle
+from Rattle.eval.specs.Process use untyped, any_handle, BindingKind, split
 from Rattle.eval.specs.Store use Version
 from Rattle.dispatch.specs use since
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin_at
+from Rattle.eval.specs.EvalIr use Answers, both, failure
 -- Main's, Base's and Core's names (#2352), held below `Reflect.antt`, which reads them for a module's globals.
 pub from Rattle.eval.specs.Modules use named_module, base_value, base_name
 from Rattle.eval.specs.Modules use main_found
@@ -88,13 +90,10 @@ pub record State : Type 0 where
   pub version : Version
   -- And the seals (#3426): the tree evaluator runs no Base source, so Base's, as a process starts with it.
   pub seals : List Seal
-  -- And the replies its run's events get, a stream from the start (#3710), which no step changes: event `k`
-  -- of the trace gets reply `k`, and past the stream's end every write is written (`Binding.fails`).
-  pub replies : List bd.Wrote
-  -- And the replies left for what it asks its binding (#3844): each ask takes the next one, and past the
-  -- stream's end the refusing binding answers (`Foreign.feed`). An ask adds no event, so the trace's length
-  -- doesn't count them; how many are left is the stream's position. A builtin that isn't an ask takes none.
-  pub asks : List fx.Reply
+  -- And the version Main's module constants are live from (#3871): 0 at every start, as a process's are; a
+  -- renaming of the versions moves it, as it moves the process's (ADR 0010 case 0008). A ghost: no step reads
+  -- or changes it but the store's view (`state_globals`).
+  pub origin : ℕ
 
 -- The value `n` holds: none if it has no binding, or one declared with no value (`fresh` tells them apart).
 abbrev pub lookup : List ℕ → List Binding → Option Value
@@ -124,10 +123,20 @@ abbrev pub globals_of : List Binding → List Global
 globals_of [] = []
 globals_of (g ∷ gs) = record { name = Binding.name g; part = record { live = since (Binding.opened g); kind = typed_p any_handle }; older = []; cell = Binding.value g } ∷ globals_of gs
 
--- Main's bindings as a process holds them (#2352): its module constants first (`module_globals`), then
--- the state's globals, which the tree evaluator keeps apart, as no program of its can assign them.
+-- A binding that is `k` at every version from `o` on: `Process.global_of`, live from `o` instead of 0.
+abbrev pub global_from : ℕ → List ℕ → BindingKind → Global
+global_from o n k = record { name = n; part = record { live = since o; kind = (split k).0 }; older = []; cell = (split k).1 }
+
+-- Main's module constants (`Process.module_globals`), live from `o` (#3871): from 0, they are the process's
+-- (`module_globals_from 0 ≡ module_globals` by `refl`); renamed, they are live from the origin renamed.
+abbrev pub module_globals_from : ℕ → List Global
+module_globals_from o = global_from o (bytes "Core") (constant core_module) ∷ global_from o (bytes "Base") (constant base_module)
+  ∷ global_from o (bytes "Main") (constant main_module) ∷ []
+
+-- Main's bindings as a process holds them (#2352): its module constants first, live from the state's origin
+-- (#3871), then the state's globals, which the tree evaluator keeps apart, as no program of its can assign them.
 abbrev pub state_globals : State → List Global
-state_globals s = module_globals ++ globals_of (State.globals s)
+state_globals s = module_globals_from (State.origin s) ++ globals_of (State.globals s)
 
 -- Whether a version is left below 2^64 (`Process.room`).
 abbrev pub t_room : State → Bool
@@ -144,8 +153,8 @@ t_bumped n s = cond (fresh n (State.globals s) && t_room s) (suc (State.version 
 -- A global set (#2876): a new one advances the version, as `Process.module_assign` does, and moves the state
 -- to it, as the machine's frame (`EvalIr.after_bind`).
 abbrev pub set_global : List ℕ → Value → State → State
-set_global n v s = record { globals = bind (t_stamp s) n v (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s;
-  at = cond (fresh n (State.globals s)) (t_bumped n s) (State.at s); version = t_bumped n s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+set_global n v s = record s { globals = bind (t_stamp s) n v (State.globals s);
+  at = cond (fresh n (State.globals s)) (t_bumped n s) (State.at s); version = t_bumped n s }
 
 
 -- What a builtin printed: a write to stdout, none for nothing printed (`Process.printed`).
@@ -153,23 +162,14 @@ set_global n v s = record { globals = bind (t_stamp s) n v (State.globals s); tr
 abbrev pub state_trace : Lens State (List Event)
 state_trace = record {
   get = λ s. State.trace s;
-  set = λ t s. record { globals = State.globals s; trace = t; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s };
+  set = λ t s. record s { trace = t };
   get-set = λ t s. refl;
   set-get = λ s. refl;
   set-set = λ a b s. refl;
 }
 
 abbrev pub emit : State → List ℕ → State
-emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
-
--- The state with other replies left for its asks.
-abbrev pub with_asks : List fx.Reply → State → State
-with_asks fs s = record { globals = State.globals s; trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = fs }
-
--- What a builtin printed, told (#3710): written to the trace, whole, as the machine's `told_m` keeps it, also
--- when the write fails; the replies say whether it does, and a failed one throws its `IOError`.
-abbrev pub told : List ℕ → State → Option Exception × State
-told bs s = (bd.fails (State.replies s) (length (State.trace s)) (wrote bs), emit s bs)
+emit s bs = record s { trace = State.trace s ++ wrote bs }
 
 -- `emit` and `raised` are `tell` through the trace's lens (stated, not the definitions: the tactic reads
 -- the records).
@@ -178,7 +178,7 @@ emit-tell s bs = path_sym (tell_at-list state_trace (wrote bs) s)
 
 -- The definitions and the heap after a process operation (#740).
 abbrev pub with_dh : Defs × List Cell → State → State
-with_dh dh s = record { globals = State.globals s; trace = State.trace s; defs = dh.0; heap = dh.1; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+with_dh dh s = record s { defs = dh.0; heap = dh.1 }
 
 -- The definitions and heap, as a part of the state (#838): a process operation acts on them alone.
 abbrev pub state_dh : Lens State (Defs × List Cell)
@@ -192,7 +192,7 @@ state_dh = record {
 
 -- An exception that reached the top, recorded as a process records it.
 abbrev pub raised : Exception → State → State
-raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+raised y s = record s { trace = State.trace s ++ (uncaught y ∷ []) }
 
 pub raised-tell : (y : Exception) (s : State) → raised y s ≡ tell_at state_trace list-semigroup (uncaught y ∷ []) s
 raised-tell y s = path_sym (tell_at-list state_trace (uncaught y ∷ []) s)
@@ -294,16 +294,45 @@ callee (app (head h sp) (sym n _)) = some n
 callee (app (app f c) a) = callee (app f c)
 callee other = none
 
+-- JuliaLowering's compat.jl:2–6. A dot followed by one operator makes a broadcast
+-- callee (#2706). The operator `..` and a name like `.foo` are ordinary names.
+abbrev pub broadcast_name : List ℕ → Bool
+broadcast_name (x ∷ y ∷ ys) =
+  let t = first_token none y ys in
+  eqb x 46 && not (eqb y 46) && eqb t.length (suc (length ys)) && is_operator t.kind && not (is_word_operator t.kind)
+broadcast_name _ = false
+
+abbrev pub broadcast_call : Expr → Bool
+broadcast_call e = elim (callee e) [ | some n ↦ broadcast_name n | none ↦ false ]
+
 -- ---- eval's step is facts' `State` monad (#838, #864): an outcome is facts' `Step Exception`, its value
 -- going on and its exception ending the node.
+--
+-- The evaluator runs on `State × S` (#3852): the tree's state beside its bindings' own, as the machine's drivers
+-- run on `Machine × S` (`EvalIr.on_machine`), the bindings' models `fa : Answers S` answering what it tells and
+-- asks (`told`, `ask_t`). The steps that neither tell nor ask are generic over `S` and leave it as it was.
 
-abbrev pub then_o : Outcome × State → (Value → State → Outcome × State) → Outcome × State
+abbrev pub then_o : {T : Type 0} → Outcome × T → (Value → T → Outcome × T) → Outcome × T
 then_o r k = bind_step r k
+
+-- The tree's state, as a part of the evaluator's: the bindings' state left as it was.
+abbrev pub on_t : {S : Type 0} → Lens (State × S) State
+on_t = record { get = λ ts. ts.0; set = λ t ts. (t, ts.1); get-set = λ a ts. refl; set-get = λ ts. refl; set-set = λ a b ts. refl }
+
+-- The definitions and heap, as a part of the evaluator's state (`state_dh` through `on_t`).
+abbrev pub on_dh : {S : Type 0} → Lens (State × S) (Defs × List Cell)
+on_dh = record {
+  get = λ ts. (State.defs ts.0, State.heap ts.0);
+  set = λ dh ts. (with_dh dh ts.0, ts.1);
+  get-set = λ dh ts. refl;
+  set-get = λ ts. refl;
+  set-set = λ a b ts. refl;
+}
 
 -- The state a top-level statement starts in (#2876): at the store's newest version, as 1.14 runs each
 -- top-level statement in the latest world (`docs/design/world-age.md`).
 abbrev pub latest : State → State
-latest s = record { globals = State.globals s; trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.version s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+latest s = record s { at = State.version s }
 
 -- What a statement after another starts from: a top-level one (`top`) from the newest version (`latest`),
 -- one in a block from where the one before left.
@@ -312,8 +341,8 @@ next_of top s = cond top (latest s) s
 
 -- Statements, in order: the last one's outcome, `nothing` for none, or the first exception. Each after
 -- the first starts from `next_of top`.
-abbrev pub seq : Bool → (Expr → State → Outcome × State) → Expr → State → Outcome × State
-seq top ev (app f a) s = then_o (seq top ev f s) (λ v s1. ev a (next_of top s1))
+abbrev pub seq : {S : Type 0} → Bool → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Outcome × (State × S)
+seq top ev (app f a) s = then_o (seq top ev f s) (λ v s1. ev a (next_of top s1.0, s1.1))
 seq top ev other s = (ok nothing, s)
 
 -- A call's argument values, in order, or the first exception (#864).
@@ -340,64 +369,71 @@ is_atom (lit l _) = true
 is_atom (sym n _) = true
 is_atom other = false
 
-abbrev pub values : (Expr → State → Outcome × State) → Expr → State → Got × State
+abbrev pub values : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Got × (State × S)
 values ev (app (head h sp) c) s = (ok [], s)
 values ev (app (app f c) a) s =
   bind_step (values ev (app f c) s) (λ vs s1. bind_step (ev a s1) (λ v s2. (ok (vs ++ (v ∷ [])), s2)))
 values ev other s = (ok [], s)
 
+-- What a builtin printed, told (#3710): written to the trace, whole, as the machine's `told_m` keeps it, also
+-- when the write fails; the environment binding `fa.1` is told its events, from its state, and a write it
+-- failed throws its `IOError` (`EvalIr.failure`).
+abbrev pub told : {S : Type 0} → Answers S → List ℕ → State × S → Option Exception × (State × S)
+told fa bs s = (failure (bd.tell_all fa.1 s.1 (wrote bs)).0, (emit s.0 bs, (bd.tell_all fa.1 s.1 (wrote bs)).1))
 
 -- The tree evaluator's state seen as a store (#3426): its definitions and heap, its start seals and Main's
 -- bindings; it holds no user module and no Base binding of its own, and Main sees nothing by name. A global is
 -- assigned by `set_global`; one with a type to check, which it never holds (each is of type `Any`, #3728), is
 -- refused (R2515); a print is told, and throws if its write fails (#3710).
-abbrev pub state_view : rf.View State
-state_view = record {
-  defs_heap = state_dh;
-  seals = State.seals;
-  main_globals = state_globals;
+abbrev pub state_view : {S : Type 0} → Answers S → rf.View (State × S)
+state_view fa = record {
+  defs_heap = on_dh;
+  seals = λ t. State.seals t.0;
+  main_globals = λ t. state_globals t.0;
   user_modules = λ t. [];
   base_globals = λ t. [];
   main_pairs = λ t. [];
-  assign_global = λ k x v t. set_global x v t;
+  assign_global = λ k x v t. (set_global x v t.0, t.1);
   store_typed = λ a t. (thrown (refused 2515), t);
-  write_printed = told;
-  world = State.version;
+  write_printed = told fa;
+  world = λ t. State.version t.0;
 }
 
--- What the state asks its binding (#3844): the next reply, and the state with those left. The replies are all
--- that changes: a call's own effects are its reply's to give, and an allocation's cell its caller's to make.
-abbrev pub ask_t : fx.Ask → State → fx.Reply × State
-ask_t q s = ((rf.ask_left (State.asks s) (length (State.heap s)) q).0, with_asks (rf.ask_left (State.asks s) (length (State.heap s)) q).1 s)
+-- What the evaluator asks its binding (#3844): the foreign binding's reply `fa.0`, from its state, and its
+-- state after. The binding's state is all that changes: a call's own effects are its reply's to give, and an
+-- allocation's cell its caller's to make.
+abbrev pub ask_t : {S : Type 0} → Answers S → fx.Ask → State × S → fx.Reply × (State × S)
+ask_t fa q s = ((fa.0 s.1 q).0, (s.0, (fa.0 s.1 q).1))
 
 -- `Base.get_world_counter()`: the number of the newest version, asked, as 1.14's `jl_get_world_counter` reads
 -- it and the machine asks it (`EvalIr.world_m`, `answered`).
-abbrev pub world_t : State → Outcome × State
-world_t s = (fx.world_outcome (ask_t (fx.world (State.version s)) s).0, (ask_t (fx.world (State.version s)) s).1)
+abbrev pub world_t : {S : Type 0} → Answers S → State × S → Outcome × (State × S)
+world_t fa s = (fx.world_outcome (ask_t fa (fx.world (State.version s.0)) s).0, (ask_t fa (fx.world (State.version s.0)) s).1)
 
 -- A pointer cast (`rf.cast_asked`, #3380 K2), as the machine's `ptr_called`: its value, or the binding asked
--- (`ask_t`) at the heap's end, its reply delivered as the machine's `answered` delivers it (`rf.cast_out`).
-abbrev pub cast_t : ptrs.Cast → State → Outcome × State
-cast_t a s = rf.cast_out ask_t (length (State.heap s)) a s
+-- (`ask_t`) from the state it is in, its reply delivered as the machine's `answered` delivers it, with the heap's length
+-- (`rf.cast_out`).
+abbrev pub cast_t : {S : Type 0} → Answers S → ptrs.Cast → State × S → Outcome × (State × S)
+cast_t fa a s = rf.cast_out (ask_t fa) (length (State.heap s.0)) a s
 
 -- A builtin called by its name on its values, with what it prints; a process operation on the state's
 -- definitions (#740), and one on a module on its bindings (`state_globals`, #2352), as `Reflect.run_builtin`
 -- runs it on a process's; a module's bindings read at the state's version, as the machine's at its frame's
 -- (#3812). `Base.get_world_counter()` is an ask (`world_t`), caught first, and then a pointer cast (`cast_t`), as
 -- the machine's `invoked` does.
-abbrev pub named_call : List ℕ → List Value → State → Outcome × State
-named_call n vs s = cond (rf.world_ask n vs) (world_t s) (elim (rf.cast_asked (State.defs s) n vs) [
-    | some a ↦ cast_t a s
-    | none ↦ run_builtin_at state_view (State.at s) n vs s
+abbrev pub named_call : {S : Type 0} → Answers S → List ℕ → List Value → State × S → Outcome × (State × S)
+named_call fa n vs s = cond (rf.world_ask n vs) (world_t fa s) (elim (rf.cast_asked (State.defs s.0) n vs) [
+    | some a ↦ cast_t fa a s
+    | none ↦ run_builtin_at (state_view fa) (State.at s.0) n vs s
   ])
 
 -- A call of a value: the builtin behind it, by its name (#667); with no method bodies (#656, as `eval_ir`'s
 -- `user_call` without them), a type constructed as `cs.bare_ctor` says on the state's definitions (#2435),
 -- and any other value isn't callable: `not_callable`, rc1's `MethodError` for a value of a builtin type (#1801).
-abbrev pub value_call : Value → List Value → State → Outcome × State
-value_call v vs s = elim (b.builtin_of v) [
-    | some n ↦ named_call n vs s
-    | none ↦ cond (cs.is_typ v) (zoom state_dh (λ q. ((cs.bare_ctor v vs (State.at s) q.0).0, ((cs.bare_ctor v vs (State.at s) q.0).1, q.1))) s) (thrown (not_callable v vs), s)
+abbrev pub value_call : {S : Type 0} → Answers S → Value → List Value → State × S → Outcome × (State × S)
+value_call fa v vs s = elim (b.builtin_of v) [
+    | some n ↦ named_call fa n vs s
+    | none ↦ cond (cs.is_typ v) (zoom on_dh (λ q. ((cs.bare_ctor v vs (State.at s.0) q.0).0, ((cs.bare_ctor v vs (State.at s.0) q.0).1, q.1))) s) (thrown (not_callable v vs), s)
   ]
 
 
@@ -423,18 +459,18 @@ abbrev pub add_arg : Expr → EArg → List EArg × List EArg → List EArg × L
 add_arg a x kp = cond (is_kw a) (kp.0 ++ (x ∷ []), kp.1) (kp.0, kp.1 ++ (x ∷ []))
 
 -- One argument in the first pass: an atom kept, any other evaluated now.
-abbrev pub prep_one : (Expr → State → Outcome × State) → Expr → List EArg × List EArg → State → KP × State
+abbrev pub prep_one : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → Expr → List EArg × List EArg → State × S → KP × (State × S)
 prep_one ev a kp s = cond (is_atom (arg_of a)) (ok (add_arg a (elater (arg_of a)) kp), s)
   (bind_step (ev (arg_of a) s) (λ v s1. (ok (add_arg a (enow v) kp), s1)))
 
 -- The first pass over a call's arguments after the callee, in order.
-abbrev pub prep_e : (Expr → State → Outcome × State) → Expr → State → KP × State
+abbrev pub prep_e : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → KP × (State × S)
 prep_e ev (app (head h sp) c) s = (ok ([], []), s)
 prep_e ev (app (app f c) a) s = bind_step (prep_e ev (app f c) s) (λ kp s1. prep_one ev a kp s1)
 prep_e ev other s = (ok ([], []), s)
 
 -- An atom read where it is used: what `ev` gives a literal or a name (any other expression isn't kept).
-abbrev pub atom_e : (Expr → State → Outcome × State) → Expr → State → Outcome × State
+abbrev pub atom_e : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Outcome × (State × S)
 atom_e ev (lit l sp) s = ev (lit l sp) s
 atom_e ev (sym n sp) s = ev (sym n sp) s
 atom_e ev other s = (thrown (refused 2516), s)
@@ -445,7 +481,7 @@ cons_got v (ok vs) = ok (v ∷ vs)
 cons_got v (thrown y) = thrown y
 
 -- The arguments' values, in order: each kept value, each atom read now.
-abbrev pub args_e : (Expr → State → Outcome × State) → List EArg → State → Got × State
+abbrev pub args_e : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → List EArg → State × S → Got × (State × S)
 args_e ev [] s = (ok [], s)
 args_e ev (enow v ∷ xs) s = let r = args_e ev xs s in (cons_got v r.0, r.1)
 args_e ev (elater a ∷ xs) s = bind_step (atom_e ev a s) (λ v s1. let r = args_e ev xs s1 in (cons_got v r.0, r.1))
@@ -468,46 +504,46 @@ abbrev pub nt_e : Value
 nt_e = elim (core_value (bytes "NamedTuple")) [ | some v ↦ v | none ↦ nothing ]
 
 -- `Core.apply_type` on the values, on the state's definitions, as `eval_ir`'s `apply_type_m`.
-abbrev pub apply_e : List Value → State → Outcome × State
-apply_e vs s = zoom state_dh (λ q. ((rf.apply_type_d vs q.0).0, ((rf.apply_type_d vs q.0).1, q.1))) s
+abbrev pub apply_e : {S : Type 0} → List Value → State × S → Outcome × (State × S)
+apply_e vs s = zoom on_dh (λ q. ((rf.apply_type_d vs q.0).0, ((rf.apply_type_d vs q.0).1, q.1))) s
 
 -- The keywords' `NamedTuple` type: their names' tuple, then `Core.apply_type(Core.NamedTuple, names)`.
-abbrev pub kw_type_e : List (List ℕ) → State → Outcome × State
-kw_type_e ns s = then_o (named_call (bytes "tuple") (ntt.syms ns) s) (λ t s1. apply_e (nt_e ∷ t ∷ []) s1)
+abbrev pub kw_type_e : {S : Type 0} → Answers S → List (List ℕ) → State × S → Outcome × (State × S)
+kw_type_e fa ns s = then_o (named_call fa (bytes "tuple") (ntt.syms ns) s) (λ t s1. apply_e (nt_e ∷ t ∷ []) s1)
 
 -- After the first pass: the type, the keyword values and their tuple, the type called on it, the
 -- positional values, the callee's read, then `Keywords.kw_call`.
-abbrev pub kw_rest : (Expr → State → Outcome × State) → List ℕ → List (List ℕ) → List EArg × List EArg → State → Outcome × State
-kw_rest ev n ns kp s =
-  then_o (kw_type_e ns s) (λ ty s2.
+abbrev pub kw_rest : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → List ℕ → List (List ℕ) → List EArg × List EArg → State × S → Outcome × (State × S)
+kw_rest fa ev n ns kp s =
+  then_o (kw_type_e fa ns s) (λ ty s2.
   bind_step (args_e ev kp.0 s2) (λ kv s3.
-  then_o (named_call (bytes "tuple") kv s3) (λ t s4.
-  then_o (value_call ty (t ∷ []) s4) (λ nv s5.
+  then_o (named_call fa (bytes "tuple") kv s3) (λ t s4.
+  then_o (value_call fa ty (t ∷ []) s4) (λ nv s5.
   bind_step (args_e ev kp.1 s5) (λ pv s6.
-  then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7)))))))
+  then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7)))))))
 
-abbrev pub kwcall : (Expr → State → Outcome × State) → List ℕ → Expr → State → Outcome × State
-kwcall ev n e s = elim (kw_names_e e) [
-  | some ns ↦ bind_step (prep_e ev e s) (λ kp s1. kw_rest ev n ns kp s1)
+abbrev pub kwcall : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → List ℕ → Expr → State × S → Outcome × (State × S)
+kwcall fa ev n e s = elim (kw_names_e e) [
+  | some ns ↦ bind_step (prep_e ev e s) (λ kp s1. kw_rest fa ev n ns kp s1)
   | none ↦ (thrown (refused 2517), s) ]
 
 -- `f(a, ...)`: the name's value (`read_var`: Main's global, or Base's), then the arguments' values in order,
 -- then the value called (#667, 667c-2: Julia 1.14 reads the callee first); with a keyword argument, `kwcall`.
-abbrev pub call : (Expr → State → Outcome × State) → Expr → State → Outcome × State
-call ev e s = elim (callee e) [
+abbrev pub call : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Outcome × (State × S)
+call fa ev e s = elim (callee e) [
   | none ↦ (thrown (refused 2502), s)
-  | some n ↦ cond (has_kw e) (kwcall ev n e s)
-      (then_o (read_var n s, s) (λ v s1. bind_step (values ev e s1) (λ vs s2. value_call v vs s2)))
+  | some n ↦ cond (has_kw e) (kwcall fa ev n e s)
+      (then_o (read_var n s.0, s) (λ v s1. bind_step (values ev e s1) (λ vs s2. value_call fa v vs s2)))
 ]
 
 -- `x^p` for a negative literal `p` (#940): Julia's `Base.literal_pow(^, x, Val(p))`, as lowering has it: `^`'s
 -- value (the name evaluated, as lowering's `Core.literal_pow(^, x, p)` evaluates its first argument), then
 -- `x`'s and `p`'s, then the builtin `literal_pow` on the three (`Builtins.literal_pow_of`).
-abbrev pub lit_call : (Expr → State → Outcome × State) → Expr → State → Outcome × State
-lit_call ev (app (app (app (head h sp) (sym f fsp)) x) r) s =
+abbrev pub lit_call : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Outcome × (State × S)
+lit_call fa ev (app (app (app (head h sp) (sym f fsp)) x) r) s =
   then_o (ev (sym f fsp) s) (λ v s1. bind_step (values ev (app (app (app (head h sp) (sym f fsp)) x) r) s1)
-    (λ vs s2. named_call (bytes "literal_pow") (v ∷ vs) s2))
-lit_call ev other s = (thrown (refused 2503), s)
+    (λ vs s2. named_call fa (bytes "literal_pow") (v ∷ vs) s2))
+lit_call fa ev other s = (thrown (refused 2503), s)
 
 -- Where a chain `a < b <= c` has got to after its first comparison: the last right operand and the
 -- last comparison's value, waiting for the next operator; a value and an operator waiting for the right
@@ -525,8 +561,8 @@ compared w (ok t) = left w t
 compared w (thrown e) = stopped (thrown e)
 
 -- One comparison, `v op w`, as a call of `op` (`named_call`: `a <: b <: c` is a chain too, #740).
-abbrev pub test : Value → List ℕ → Value → State → Chain × State
-test v op w s = (compared w (named_call op (v ∷ w ∷ []) s).0, (named_call op (v ∷ w ∷ []) s).1)
+abbrev pub test : {S : Type 0} → Answers S → Value → List ℕ → Value → State × S → Chain × (State × S)
+test fa v op w s = (compared w (named_call fa op (v ∷ w ∷ []) s).0, (named_call fa op (v ∷ w ∷ []) s).1)
 
 -- Whether a spine holds just a head and two arguments: a chain's first operand and operator.
 abbrev pub opens : Expr → Bool
@@ -540,24 +576,24 @@ outcome_chain (thrown e) = inr (stopped (thrown e))
 
 -- A chain's first comparison, `a op b`, its operands left to right, as JuliaLowering (Julia 1.14,
 -- #366) evaluates a chain. (1.13's flisp evaluated a compound `b` first, #309.)
-abbrev pub first : (Expr → State → Outcome × State) → Expr → Expr → State → Chain × State
-first ev (app (app (head h sp) a) (sym op _)) y s =
-  bind_split outcome_chain (ev a s) (λ v s1. bind_split outcome_chain (ev y s1) (λ w s2. test v op w s2))
-first ev other y s = (stopped (thrown (refused 2504)), s)
+abbrev pub first : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → Expr → Expr → State × S → Chain × (State × S)
+first fa ev (app (app (head h sp) a) (sym op _)) y s =
+  bind_split outcome_chain (ev a s) (λ v s1. bind_split outcome_chain (ev y s1) (λ w s2. test fa v op w s2))
+first fa ev other y s = (stopped (thrown (refused 2504)), s)
 
 -- One more argument of a chain, after its first comparison.
-abbrev pub link : (Expr → State → Outcome × State) → Chain → Expr → State → Chain × State
-link ev (left v t) (sym op _) s = (elim t [
+abbrev pub link : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → Chain → Expr → State × S → Chain × (State × S)
+link fa ev (left v t) (sym op _) s = (elim t [
     | bool c ↦ cond c (pending v op) (stopped (ok (bool false)))
     | other ↦ stopped (thrown (type_error other))
   ], s)
-link ev (left v t) other s = (stopped (thrown (refused 2505)), s)
-link ev (pending v op) a s = bind_split outcome_chain (ev a s) (λ w s1. test v op w s1)
-link ev (stopped o) a s = (stopped o, s)
+link fa ev (left v t) other s = (stopped (thrown (refused 2505)), s)
+link fa ev (pending v op) a s = bind_split outcome_chain (ev a s) (λ w s1. test fa v op w s1)
+link fa ev (stopped o) a s = (stopped o, s)
 
-abbrev pub chain : (Expr → State → Outcome × State) → Expr → State → Chain × State
-chain ev (app g y) s = cond (opens g) (first ev g y s) (let r = chain ev g s in link ev r.0 y r.1)
-chain ev other s = (stopped (thrown (refused 2506)), s)
+abbrev pub chain : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Chain × (State × S)
+chain fa ev (app g y) s = cond (opens g) (first fa ev g y s) (let r = chain fa ev g s in link fa ev r.0 y r.1)
+chain fa ev other s = (stopped (thrown (refused 2506)), s)
 
 -- A chain's outcome: the last comparison's value, when every one before it held.
 abbrev pub finish : Chain → Outcome
@@ -567,10 +603,10 @@ finish other = thrown (refused 2507)
 
 -- The global `n` takes `v`; but a module's name is Main's constant (#2352), whose assignment is 1.14's
 -- error, as a process gives it (`assign_error`).
-abbrev pub store_var : List ℕ → Value → State → Outcome × State
+abbrev pub store_var : {S : Type 0} → List ℕ → Value → State × S → Outcome × (State × S)
 store_var n v s = elim (named_module n) [
   | some m ↦ (thrown (assign_error n (some (constant m))), s)
-  | none ↦ (ok v, set_global n v s)
+  | none ↦ (ok v, (set_global n v s.0, s.1))
 ]
 
 -- A top-level assignment's declaration (#3538), as rc2's `Core.declare_global(Main, :x, true)` and
@@ -580,8 +616,7 @@ store_var n v s = elim (named_module n) [
 abbrev pub declare_t : List ℕ → State → State
 declare_t n s = elim (named_module n) [
   | some m ↦ latest s
-  | none ↦ record { globals = declb (t_stamp s) n (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s;
-      at = t_bumped n s; version = t_bumped n s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+  | none ↦ record s { globals = declb (t_stamp s) n (State.globals s); at = t_bumped n s; version = t_bumped n s }
 ]
 
 -- Where `x = v` declares `x` (#3538, layers 4 and 5), as rc2 does where lowering reaches `v`'s value: after
@@ -597,24 +632,24 @@ block_t other = false
 
 -- Not a chain: a block's statements before the last (`seq`), then the last the same way; else `x` declared,
 -- then the value.
-abbrev pub place_tail_t : (Expr → State → Outcome × State) → List ℕ → Expr → State → Outcome × State
+abbrev pub place_tail_t : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → List ℕ → Expr → State × S → Outcome × (State × S)
 place_tail_t ev n (app g a) s = cond (block_t (app g a)) (then_o (seq false ev g s) (λ v s1. place_tail_t ev n a s1))
-  (ev (app g a) (declare_t n s))
-place_tail_t ev n other s = ev other (declare_t n s)
+  (ev (app g a) (declare_t n s.0, s.1))
+place_tail_t ev n other s = ev other (declare_t n s.0, s.1)
 
-abbrev pub place_t : (Expr → State → Outcome × State) → List ℕ → Expr → State → Outcome × State
-place_t ev n x s = cond (chained_t x) (then_o (ev x s) (λ w s1. (ok w, declare_t n s1))) (place_tail_t ev n x s)
+abbrev pub place_t : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → List ℕ → Expr → State × S → Outcome × (State × S)
+place_t ev n x s = cond (chained_t x) (then_o (ev x s) (λ w s1. (ok w, (declare_t n s1.0, s1.1)))) (place_tail_t ev n x s)
 
 -- `x = e`: the value of `e`, `x` declared where rc2 declares it (`place_t`), which the global `x` takes
 -- (`store_var`).
-abbrev pub assign : (Expr → State → Outcome × State) → Expr → State → Outcome × State
+abbrev pub assign : {S : Type 0} → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Outcome × (State × S)
 assign ev (app (app (head h sp) (sym n _)) x) s =
   then_o (place_t ev n x s) (store_var n)
 assign ev other s = (thrown (refused 2508), s)
 
 -- `a && b` and `a || b`: the left a `Bool`, or `TypeError`; the right only if the left doesn't decide,
 -- and then as it is.
-abbrev pub short : Bool → (Expr → State → Outcome × State) → Expr → State → Outcome × State
+abbrev pub short : {S : Type 0} → Bool → (Expr → State × S → Outcome × (State × S)) → Expr → State × S → Outcome × (State × S)
 short is_and ev (app (app (head h sp) x) y) s =
   then_o (ev x s) (λ v s1. elim v [
     | bool c ↦ cond c (cond is_and (ev y s1) (ok (bool true), s1)) (cond is_and (ok (bool false), s1) (ev y s1))
@@ -624,33 +659,53 @@ short is_and ev other s = (thrown (refused 2509), s)
 
 -- An inner node, by its head. A power by a negative literal, `x^-1`, is `Base.literal_pow`'s in Julia, whose
 -- value isn't the call's (`lit_call`, #940), as lowering has it (`dsg`).
-abbrev pub node : (Expr → State → Outcome × State) → Head → Expr → State → Outcome × State
-node ev h e s =
+abbrev pub node : {S : Type 0} → Answers S → (Expr → State × S → Outcome × (State × S)) → Head → Expr → State × S → Outcome × (State × S)
+node fa ev h e s =
   cond (same_head h Toplevel || same_head h Block) (seq (same_head h Toplevel) ev e s) (
-  cond (same_head h Call) (cond (literal_power e) (lit_call ev e s) (call ev e s)) (
-  cond (same_head h Comparison) (let r = chain ev e s in (finish r.0, r.1)) (
+  cond (same_head h Call) (cond (literal_power e) (lit_call fa ev e s) (cond (broadcast_call e) (thrown unsupported, s) (call fa ev e s))) (
+  cond (same_head h Comparison) (let r = chain fa ev e s in (finish r.0, r.1)) (
   cond (same_head h (HeadToken Eq)) (assign ev e s) (
   cond (same_head h (HeadToken AmpAmp)) (short true ev e s) (
   cond (same_head h (HeadToken BarBar)) (short false ev e s) (thrown (refused 2510), s))))))
 
 -- Evaluating with `fuel` levels of nesting left; none left is `StackOverflowError`. A bare head is a
 -- node with no arguments: `(toplevel)` of an empty program, `(block)` of `begin end`.
-abbrev pub eval : ℕ → Expr → State → Outcome × State
-eval zero e s = (thrown stack_overflow, s)
-eval (suc f) (lit l _) s = (lit_value l, s)
-eval (suc f) (sym n _) s = (read_var n s, s)
-eval (suc f) (head h sp) s = node (eval f) h (head h sp) s
-eval (suc f) kw s = (thrown (refused 2511), s)
-eval (suc f) (named t sp) s = (thrown (refused 2512), s)
-eval (suc f) (quoted e) s = (thrown (refused 2513), s)
-eval (suc f) (global_ref m t sp) s = (thrown (refused 2514), s)
-eval (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s) | some h ↦ node (eval f) h (app g a) s ]
+abbrev pub eval : {S : Type 0} → Answers S → ℕ → Expr → State × S → Outcome × (State × S)
+eval fa zero e s = (thrown stack_overflow, s)
+eval fa (suc f) (lit l _) s = (lit_value l, s)
+eval fa (suc f) (sym n _) s = (read_var n s.0, s)
+eval fa (suc f) (head h sp) s = node fa (eval fa f) h (head h sp) s
+eval fa (suc f) kw s = (thrown (refused 2511), s)
+eval fa (suc f) (named t sp) s = (thrown (refused 2512), s)
+eval fa (suc f) (quoted e) s = (thrown (refused 2513), s)
+eval fa (suc f) (global_ref m t sp) s = (thrown (refused 2514), s)
+eval fa (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s) | some h ↦ node fa (eval fa f) h (app g a) s ]
+
+-- ---- The stream instance (#3710, #3844)
+
+-- A stream of replies to the writes and one to the asks, with the next handle: the bindings' state of a run
+-- whose replies are given beforehand (`Listed`).
+abbrev pub Streams : Type 0
+Streams = List bd.Wrote × (List fx.Reply × ℕ)
+
+-- The bindings that answer from them: each event takes the next write's reply (`bd.stream`), each ask the next
+-- ask's (`fx.feed`), and past either stream's end, every write is written and the refusing binding answers.
+abbrev pub streams : Answers Streams
+streams = both bd.stream fx.feed
+
+-- The evaluator's state with other replies left for its asks, the next handle as it was.
+abbrev pub with_asks : List fx.Reply → State × Streams → State × Streams
+with_asks fs s = (s.0, (s.1.0, (fs, s.1.1.1)))
+
+-- The state a program starts from: no globals, no events, the builtin definitions.
+abbrev pub start : State
+start = record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; origin = 0 }
 
 -- A program under a stream of replies to its writes (#3710) and one to its asks (#3844): its outcome and its
 -- output, from no globals and the builtin definitions.
 abbrev pub run_on : List bd.Wrote → List fx.Reply → ℕ → Expr → Outcome × List ℕ
-run_on ws fs fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = ws; asks = fs }) in (r.0, out_of r.1)
+run_on ws fs fuel e = let r = eval streams fuel e (start, (ws, (fs, 0))) in (r.0, out_of r.1.0)
 
 -- A program, each of its writes written and its asks answered as the refusing binding answers them.
 abbrev pub run : ℕ → Expr → Outcome × List ℕ
-run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = []; asks = [] }) in (r.0, out_of r.1)
+run fuel e = run_on [] [] fuel e

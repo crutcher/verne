@@ -28,8 +28,8 @@
  *   from a copy of the folder. Its stdout and stderr, with the copy's path written `DIR`, are `main.out`
  *   and `main.err`, by main.jl's modes, and it exits 0 only when stderr has no `ERROR: `.
  *
- * Every check runs twice (#1566): as `verne FILE`, by the default evaluator (the recursion), and as
- * `verne --machine FILE`, by the machine. `verne --help` must write the usage to stdout and exit 0.
+ * Every check runs twice (#1566): as `verne FILE`, by the default evaluator (the machine, #2847), and as
+ * `verne --recursion FILE`, by the recursion. `verne --help` must write the usage to stdout and exit 0.
  * Programs that never end (`ENDLESS`, #921) must write what they print while they run, and one that prints
  * for ever must keep its memory: by both evaluators, as each tells an event to the binding as it is made.
  *
@@ -61,7 +61,7 @@ const UNSUPPORTED = join(ROOT, "tests", "conformance", "unsupported");
 /** The passes: the options before FILE, and the name a failure is reported under (#1566). */
 export const PASSES: [string[], string][] = [
   [[], ""],
-  [["--machine"], " [--machine]"],
+  [["--recursion"], " [--recursion]"],
 ];
 
 /** Bytes, as a `latin1` string. */
@@ -205,8 +205,8 @@ function startsLike(source: string, got: string, want: string): boolean {
  * its binding an event as it is made (lower's `advance_told`, #3370 item 4).
  */
 export const ENDLESS: [string, string, number, string[][]][] = [
-  ["a loop after a print", "println(1); while true end\n", 1, [[], ["--machine"]]],
-  ["a loop that prints", "i = 0\nwhile true\n  global i = i + 1\n  println(i)\nend\n", 40000, [[], ["--machine"]]],
+  ["a loop after a print", "println(1); while true end\n", 1, [[], ["--recursion"]]],
+  ["a loop that prints", "i = 0\nwhile true\n  global i = i + 1\n  println(i)\nend\n", 40000, [[], ["--recursion"]]],
 ];
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));

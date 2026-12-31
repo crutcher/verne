@@ -1,0 +1,794 @@
+-- The pass relation (`specs/PassRelation.antt`) on its first programs (#3908), each at every depth and fuel, and under every
+-- binding of `Host`.
+--
+-- **What a pass may do:**
+-- - **A dead cell** (`dead-cell`): with `mutable struct C; x; end`, `C(1); 7` to `7`. Later cells go one up, from the output to
+--   the input.
+-- - **A dead call** (`dead-call`, #3917's smallest case): with `f() = 7`, `f(); 7` to `7`. And `typeof((1,)); (typeof((1, 2)),
+--   typeof((1,)))` without its first statement (`swapped-types`): the two new types are made in the other order, so no
+--   increasing map of their numbers relates the two.
+-- - **A `try` around what doesn't throw** (`dead-try`, #3916's smallest): `try f() catch end; 7` to `f(); 7`.
+--
+-- **What it refuses:**
+-- - **In what the outside sees:** a foreign call dropped (`call-kept`), a print dropped (`print-kept`), also where the
+--   program then loops forever (`print-before-loop`); a cell added (`no-new-cell`).
+-- - **In what is left behind:** `x = 1; 7` to `7` (`global-kept`), `C(2)` for `C(1)` (`field-kept`).
+-- - **In the numbers:** one old cell for another (`old-cell`); a cell dropped that the program ends with (`held-cell`); two
+--   cells made one (`two-cells`).
+-- - **In the depth:** `7` to `f(); 7`, as at the last level the call throws a `StackOverflowError` (`no-deeper`).
+-- - A cell that was refused isn't a dropped one (`refused-kept`), so `Passes` asks that every cell was granted.
+--
+-- `held-needed`: without `Held`, no pass could drop a cell.
+--
+-- **Addresses** (#3915): `first_asked` is a binding of `Host` that numbers them in the order in which they're asked. Under it
+-- `D(1); UInt(pointer_from_objref(D(2)))` gives the same without `D(1)` (`address-same`), and under one that makes an address from
+-- the cell's number it doesn't (`address-moves`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from std.Bool use Bool, true, false, cond
+from native.Bool use eqb, leb
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
+from native.List use length, get_elem?, length-map
+from std.Logic use ◌⊎◌, inr
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.facts.specs.Lemmas.Zoo use list-<>
+from Rattle.facts.specs.Lemmas.Mono use mono-inj
+from Rattle.facts.specs.Lemmas.Lists use get_elem?-map
+from Rattle.base.specs use Value, ok, thrown, stack_overflow, int, fixed, u64k, typ, ty_a, ref, nothing, tuple, vnil, vcons
+from Rattle.types.types use builtins-INT64, builtins-UINT64
+from Rattle.ir.specs use Foreign, Operand, literal, ssa, global, core, base, main, call, foreign_call, new_struct, declare_struct, latestworld, ret, declare_function,
+    define_method, enter, leave, pop_exception, goto, assign, to_global, rhs_atom
+from Rattle.xir.specs use XStmt, julia, no_facts
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Store use with_bodies, with_heap, heap_of
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.EvalIr as e
+from Rattle.eval.specs.Interaction use Exchange, asked, recorded
+from Rattle.eval.specs.HandleMap use opt-id, opt-then, map-id, map-then
+from Rattle.eval.specs.HeapMap use HeapMap, heap-map-id, cn_global
+use Rattle.eval.specs.TypeMap as ty
+from Rattle.eval.specs.TypeMap use Types
+from Rattle.eval.specs.ProcessShift use Shift, still, sh_ask, sh_reply, sh_result, Same, same-refl, same-types-refl, Table, Agree, agree-refl, defs_of
+from Rattle.eval.specs.PassRelation use no-more, Fewer, Dropped, fewer-cut, Host, Held, Side, Ran, ran_of, answers, run, Does, Told, Covers, Refused, ended, stuck,
+    all_granted, cell_of, Passes, does-refl
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees
+from Rattle.eval.specs.Lemmas.Identity use eqb-cn
+
+-- ---- A run by the recursion, which computes
+
+pub quick : {p : pr.Process} (h : Host p) → ℕ → ℕ → Side → Host.T h → Ran (Host.T h)
+quick h d f A t = ran_of (e.eval_ir_in_under d (recorded (answers h)) f (Side.code A) (Side.start A) ((t, length (heap_of (Side.start A))), []))
+
+pub run-quick : {p : pr.Process} (h : Host p) (d f : ℕ) (A : Side) (t : Host.T h) → run h d f A t ≡ quick h d f A t
+unfolding quick
+run-quick h d f A t = ap ran_of (s_eval_ir_in_under-agrees d (recorded (answers h)) f (Side.code A) (Side.start A) ((t, length (heap_of (Side.start A))), []))
+
+-- A pass that starts from one process with its input, judged by the recursion: its three parts at each binding, state and limit.
+pub record Quick {p : pr.Process} (h : Host p) (A B : Side) (t : Host.T h) (d f : ℕ) : Type 0 where
+  pub does : ended (Ran.ending (quick h d f A t)) ≡ true → (f' : ℕ) × (f ≤ f') × Does h still B (quick h d f A t) (quick h d f' B t)
+  pub ahead : (f' : ℕ) × (f ≤ f') × Told still B (Ran.log (quick h d f A t)) (quick h d f' B t)
+  pub behind : (d' f' : ℕ) × (d ≤ d') × (f ≤ f') × (Refused (quick h d' f' A t) ⊎ Covers still B (quick h d' f' A t) (quick h d f B t))
+
+-- The input's first exchanges are among the output's if all of them are.
+told-first : {T : Type 0} (B : Side) (xs more : List Exchange) (b : Ran T) → Told still B (xs ++ more) b → Told still B xs b
+told-first B xs more b (u, g, ys, rest, l, f) =
+  let r = fewer-cut u xs more ys f in
+  (u, g, r.0, r.1 ++ rest, l ∙ ap (λ z. z ++ rest) r.2 ∙ append-append r.0 r.1 rest, r.3)
+  where
+    append-append : (l m n : List Exchange) → (l ++ m) ++ n ≡ l ++ (m ++ n)
+    append-append [] m n = refl
+    append-append (x ∷ l) m n = ap (λ z. x ∷ z) (append-append l m n)
+
+pub quick-passes : (p q : pr.Process) (a b : Code) → ((h : Host p) (t : Host.T h) → Held h q t → (d f : ℕ)
+    → Quick h (record { code = a; start = q }) (record { code = b; start = q }) t d f)
+  → Passes p still (record { code = a; start = q }) (record { code = b; start = q })
+quick-passes p q a b w =
+  let A : Side = record { code = a; start = q } in
+  let B : Side = record { code = b; start = q } in
+  let into : (h : Host p) (t : Host.T h) (d f : ℕ) → run h d f A (Host.act h still t) ≡ quick h d f A t
+    = λ h t d f. ap (run h d f A) (Host.act-still h t) ∙ run-quick h d f A t in
+  record { begins = same-refl q; began = agree-refl p still;
+    does = λ h t k d f x g.
+      let r = Quick.does (w h t k d f) (sym (ap (λ y. ended (Ran.ending y)) (into h t d f)) ∙ x) in
+      (r.0, r.1, subst (λ y. Does h still B y (run h d r.0 B t)) (sym (into h t d f)) (subst (λ y. Does h still B (quick h d f A t) y) (sym (run-quick h d r.0 B t)) r.2));
+    ahead = λ h t k d f xs more l g.
+      let r = Quick.ahead (w h t k d f) in
+      (r.0, r.1, told-first B xs more (run h d r.0 B t) (subst (λ z. Told still B z (run h d r.0 B t)) (ap (λ y. Ran.log y) (sym (into h t d f)) ∙ l)
+        (subst (λ y. Told still B (Ran.log (quick h d f A t)) y) (sym (run-quick h d r.0 B t)) r.2)));
+    behind = λ h t k d f.
+      let (d1, f1, l1, l2, r) = Quick.behind (w h t k d f) in
+      (d1, f1, l1, l2, subst (λ y. Refused y ⊎ Covers still B y (run h d f B t)) (sym (into h t d1 f1))
+        (subst (λ y. Refused (quick h d1 f1 A t) ⊎ Covers still B (quick h d1 f1 A t) y) (sym (run-quick h d f B t)) r)) }
+
+-- And what a pass from one process to itself gives of two runs that compute, at an input's limits where it ended.
+pub passes-quick : (p q : pr.Process) (a b : Code) → Passes p still (record { code = a; start = q }) (record { code = b; start = q })
+  → (h : Host p) (t : Host.T h) → Held h q t → (d f : ℕ) → ended (Ran.ending (quick h d f (record { code = a; start = q }) t)) ≡ true
+  → all_granted (Ran.log (quick h d f (record { code = a; start = q }) t)) ≡ true
+  → (f' : ℕ) × (f ≤ f') × Does h still (record { code = b; start = q }) (quick h d f (record { code = a; start = q }) t) (quick h d f' (record { code = b; start = q }) t)
+passes-quick p q a b w h t k d f e g =
+  let A : Side = record { code = a; start = q } in
+  let B : Side = record { code = b; start = q } in
+  let into : run h d f A (Host.act h still t) ≡ quick h d f A t = ap (run h d f A) (Host.act-still h t) ∙ run-quick h d f A t in
+  let r = Passes.does w h t k d f (ap (λ y. ended (Ran.ending y)) into ∙ e) (ap (λ y. all_granted (Ran.log y)) into ∙ g) in
+  (r.0, r.1, subst (λ y. Does h still B y (quick h d r.0 B t)) into (subst (λ y. Does h still B (run h d f A (Host.act h still t)) y) (run-quick h d r.0 B t) r.2))
+
+-- A binding that answers every call with `nothing` and writes every event.
+abbrev pub answers_nothing : (p : pr.Process) → Host p
+answers_nothing p = record {
+  T = Unit {0};
+  reply = λ s q. (fx.returned nothing [], tt);
+  tell = λ s e. (bd.wrote, tt);
+  start = tt;
+  act = λ s t. t;
+  act-still = λ t. refl; act-after = λ s u t. refl; act-start = λ s s' a. refl;
+  blind_ask = λ s a t q. refl; blind_tell = λ s a t e. refl
+}
+
+-- A binding that keeps one cell's number, or none.
+abbrev pub remembers : Host pr.start
+remembers = record {
+  T = Option ℕ;
+  reply = λ t q. (fx.returned nothing [], t);
+  tell = λ t e. (bd.wrote, t);
+  start = none;
+  act = λ s t. opt_map (Shift.cells s) t;
+  act-still = opt-id (λ x. x) (λ x. refl); act-after = λ s u. opt-then (Shift.cells s) (Shift.cells u) (λ x. Shift.cells u (Shift.cells s x)) (λ x. refl);
+  act-start = λ s s' a. refl;
+  blind_ask = λ s a t q. refl; blind_tell = λ s a t e. refl
+}
+
+-- ---- A binding that numbers addresses blind to the cell
+
+-- A cell's place in the order in which addresses were first asked (#3915's decision): among those asked, or after them.
+abbrev pub place_in : ℕ → List ℕ → ℕ
+place_in c [] = 0
+place_in c (x ∷ xs) = cond (eqb x c) 0 (suc (place_in c xs))
+
+abbrev pub place_named : Bool → Option ℕ → ℕ → fx.Reply
+place_named true (some c) o = fx.pointed c o
+place_named b other o = fx.unmapped
+
+-- The first cell that is asked has the first region's address, the next the second's. An integer in a region names the cell
+-- that has it, once that one was asked. A call is refused, and a version's number echoed.
+abbrev pub first_asked_reply : List ℕ → fx.Ask → fx.Reply × List ℕ
+first_asked_reply t (fx.address c) = (fx.number ((place_in c t + 1) * fx.REGION), fx.seen c t)
+first_asked_reply t (fx.resolve k) = (place_named (leb 1 (k / fx.REGION)) (get_elem? t (k / fx.REGION - 1)) (k % fx.REGION), t)
+first_asked_reply t (fx.call q) = (fx.refused (fx.refusal_for (fx.Request.entry q)), t)
+first_asked_reply t (fx.world v) = (fx.number v, t)
+first_asked_reply t (fx.alloc x) = (fx.out_of_memory, t)
+
+place-shift : (f : ℕ → ℕ) → ((a b : ℕ) → f a ≡ f b → a ≡ b) → (c : ℕ) (t : List ℕ) → place_in (f c) (map f t) ≡ place_in c t
+place-shift f i c [] = refl
+place-shift f i c (x ∷ t) = ap (λ b. cond b 0 (suc (place_in (f c) (map f t)))) (eqb-cn f i x c) ∙ ap (λ n. cond (eqb x c) 0 (suc n)) (place-shift f i c t)
+
+has-shift : (f : ℕ → ℕ) → ((a b : ℕ) → f a ≡ f b → a ≡ b) → (c : ℕ) (t : List ℕ) → fx.has (f c) (map f t) ≡ fx.has c t
+has-shift f i c [] = refl
+has-shift f i c (x ∷ t) = ap (λ b. cond b true (fx.has (f c) (map f t))) (eqb-cn f i x c) ∙ ap (λ n. cond (eqb x c) true n) (has-shift f i c t)
+
+seen-shift : (f : ℕ → ℕ) → ((a b : ℕ) → f a ≡ f b → a ≡ b) → (c : ℕ) (t : List ℕ) → fx.seen (f c) (map f t) ≡ map f (fx.seen c t)
+seen-shift f i c t = ap (λ b. cond b (map f t) (map f t ++ (f c ∷ []))) (has-shift f i c t) ∙ (elim (fx.has c t) as (λ b. cond b (map f t) (map f t ++ (f c ∷ [])) ≡ map f (cond b t (t ++ (c ∷ [])))) [
+  | true ↦ refl
+  | false ↦ sym (map-append f t (c ∷ [])) ])
+
+named-shift : (s : Shift) (b : Bool) (c : Option ℕ) (o : ℕ) → place_named b (opt_map (Shift.cells s) c) o ≡ sh_reply s (place_named b c o)
+named-shift s true (some c) o = refl
+named-shift s true none o = refl
+named-shift s false (some c) o = refl
+named-shift s false none o = refl
+
+pub first-blind : (s : Shift) (t : List ℕ) (q : fx.Ask) → first_asked_reply (map (Shift.cells s) t) (sh_ask s q) ≡ (sh_reply s (first_asked_reply t q).0, map (Shift.cells s) (first_asked_reply t q).1)
+first-blind s t (fx.address c) = let f = Shift.cells s in let i : (a b : ℕ) → f a ≡ f b → a ≡ b = mono-inj f (Shift.cells-mono s) in
+  ap (λ n. (fx.number ((n + 1) * fx.REGION), fx.seen (f c) (map f t))) (place-shift f i c t) ∙ ap (λ l. (fx.number ((place_in c t + 1) * fx.REGION), l)) (seen-shift f i c t)
+first-blind s t (fx.resolve k) = let f = Shift.cells s in let i = k / fx.REGION - 1 in
+  ap (λ o. (place_named (leb 1 (k / fx.REGION)) o (k % fx.REGION), map f t)) (get_elem?-map f t i)
+    ∙ ap (λ r. (r, map f t)) (named-shift s (leb 1 (k / fx.REGION)) (get_elem? t i) (k % fx.REGION))
+first-blind s t (fx.call q) = refl
+first-blind s t (fx.world v) = refl
+first-blind s t (fx.alloc x) = refl
+
+abbrev pub first_asked : (p : pr.Process) → Host p
+first_asked p = record {
+  T = List ℕ;
+  reply = first_asked_reply;
+  tell = λ t e. (bd.wrote, t);
+  start = [];
+  act = λ s t. map (Shift.cells s) t;
+  act-still = map-id (λ x. x) (λ x. refl);
+  act-after = λ s u. map-then (Shift.cells s) (Shift.cells u) (λ x. Shift.cells u (Shift.cells s x)) (λ x. refl);
+  act-start = λ s s' a. refl;
+  blind_ask = λ s a t q. first-blind s t q;
+  blind_tell = λ s a t e. refl
+}
+
+-- ---- Two tables, compared by computing
+
+abbrev look : {A : Type 0} → (ℕ → ℕ) → List A → ℕ → List A → List (Option A)
+look f to k [] = []
+look f to k (x ∷ xs) = get_elem? to (f k) ∷ look f to (suc k) xs
+
+heads : {A : Type 0} (x y : Option A) (xs ys : List (Option A)) → x ∷ xs ≡ y ∷ ys → (x ≡ y) × (xs ≡ ys)
+heads x y xs ys q = (grind (q), grind (q))
+
+look-at : {A : Type 0} (f : ℕ → ℕ) (g : A → A) (to xs : List A) (k : ℕ) → look f to k xs ≡ map (λ x. some (g x)) xs
+  → (i : ℕ) (x : A) → get_elem? xs i ≡ some x → get_elem? to (f (k + i)) ≡ some (g x)
+look-at f g to [] k q i x h = grind (h)
+look-at {A} f g to (y ∷ ys) k q zero x h =
+  let a : k ≡ k + zero = omega in
+  let b : y ≡ x = grind (h) in
+  subst (λ n. get_elem? to (f n) ≡ some (g x)) a (subst (λ z. get_elem? to (f k) ≡ some (g z)) b ((heads _ _ _ _ q).0))
+look-at f g to (y ∷ ys) k q (suc i) x h =
+  let a : suc k + i ≡ k + suc i = omega in
+  subst (λ n. get_elem? to (f n) ≡ some (g x)) a (look-at f g to ys (suc k) ((heads _ _ _ _ q).1) i x h)
+
+-- `Table`, from one equation of two lists.
+pub table-of : {A : Type 0} (f : ℕ → ℕ) (g : A → A) (xs to : List A) → look f to 0 xs ≡ map (λ x. some (g x)) xs → Table f g xs to
+table-of f g xs to q = λ i x h. let a : 0 + i ≡ i = omega in subst (λ n. get_elem? to (f n) ≡ some (g x)) a (look-at f g to xs 0 q i x h)
+
+-- ---- The programs
+
+abbrev pub from_start : Code → Side
+from_start c = record { code = c; start = pr.start }
+
+abbrev code_of : List XStmt → Code
+code_of xs = record { code = xs; slotnames = []; nargs = 0; isva = false; site = none; facts = no_facts }
+
+-- `mutable struct C; x; end`, then `xs`.
+abbrev with_struct : List XStmt → Code
+with_struct xs = code_of (julia (declare_struct (bytes "C") (literal (typ (ty_a pr.any_handle) (bytes "Any"))) true (bytes "x" ∷ [])
+  (literal (typ (ty_a pr.any_handle) (bytes "Any")) ∷ []) []) ∷ julia latestworld ∷ xs)
+
+-- `C(k)`, the third statement.
+abbrev new_c : ℕ → XStmt
+new_c k = julia (new_struct (literal (typ (ty_a 53) (bytes "C")) ∷ literal (int k) ∷ []))
+
+abbrev seven : XStmt
+seven = julia (ret (literal (int 7)))
+
+abbrev new_seven : Code
+new_seven = with_struct (new_c 1 ∷ seven ∷ [])
+abbrev only_seven : Code
+only_seven = with_struct (seven ∷ [])
+
+-- `f() = 7`, then `f(); 7`, `7`, and `try f() catch end; 7`. The process has the body, as lowering gives it.
+abbrev f_body : Code
+f_body = record { code = seven ∷ []; slotnames = []; nargs = 1; isva = false; site = none; facts = no_facts }
+abbrev pub with_f : pr.Process
+with_f = with_bodies (some (f_body ∷ [])) pr.start
+abbrev pub from_f : Code → Side
+from_f c = record { code = c; start = with_f }
+abbrev define_f : List XStmt → Code
+define_f xs = code_of (julia (declare_function (bytes "f")) ∷ julia latestworld ∷ julia (define_method (bytes "f") [] [] 0) ∷ julia latestworld ∷ xs)
+abbrev call_f : XStmt
+call_f = julia (call (global main (bytes "f") ∷ []))
+abbrev call_seven : Code
+call_seven = define_f (call_f ∷ seven ∷ [])
+abbrev f_seven : Code
+f_seven = define_f (seven ∷ [])
+abbrev try_seven : Code
+try_seven = define_f (julia (enter 9) ∷ call_f ∷ julia (leave (ssa 5 ∷ [])) ∷ julia (goto 10) ∷ julia (pop_exception (ssa 5)) ∷ seven ∷ [])
+
+-- `typeof((1,)); (typeof((1, 2)), typeof((1,)))`, and without the first statement: the types `Tuple{Int}` and
+-- `Tuple{Int,Int}` are made in the other order.
+abbrev one : Operand
+one = literal (int 1)
+abbrev tup : List Operand → XStmt
+tup xs = julia (call (global core (bytes "tuple") ∷ xs))
+abbrev type_of : ℕ → XStmt
+type_of k = julia (call (global core (bytes "typeof") ∷ ssa k ∷ []))
+abbrev types_a : Code
+types_a = code_of (tup (one ∷ []) ∷ type_of 1 ∷ tup (one ∷ one ∷ []) ∷ type_of 3 ∷ tup (one ∷ []) ∷ type_of 5 ∷ tup (ssa 4 ∷ ssa 6 ∷ []) ∷ julia (ret (ssa 7)) ∷ [])
+abbrev types_b : Code
+types_b = code_of (tup (one ∷ one ∷ []) ∷ type_of 1 ∷ tup (one ∷ []) ∷ type_of 3 ∷ tup (ssa 2 ∷ ssa 4 ∷ []) ∷ julia (ret (ssa 5)) ∷ [])
+
+abbrev swap : ℕ → ℕ
+swap n = cond (eqb n 53) 54 (cond (eqb n 54) 53 n)
+swap-one : (x y : ℕ) → swap x ≡ swap y → x ≡ y
+swap-one x y q = grind (q)
+abbrev swapped : Shift
+swapped = record still { types = record ty.still { nodes = swap; one-one = (swap-one, λ x y e. e, λ x y e. e, λ x y e. e) } }
+
+-- `ccall(:srand, Cvoid, ()); 7`, `print(7); 7`, and `print(7)` before a loop without an end.
+abbrev srand : Foreign
+srand = record { entry = some (bytes "srand"); conv = bytes "ccall"; effects = 0; gc_safe = false; nreq = 0; nargs = 0 }
+abbrev foreign_seven : Code
+foreign_seven = code_of (julia (foreign_call srand (literal nothing ∷ literal nothing ∷ [])) ∷ seven ∷ [])
+abbrev print_7 : XStmt
+print_7 = julia (call (global base (bytes "print") ∷ literal (int 7) ∷ []))
+abbrev print_seven : Code
+print_seven = code_of (print_7 ∷ seven ∷ [])
+abbrev just_seven : Code
+just_seven = code_of (seven ∷ [])
+abbrev print_loop : Code
+print_loop = code_of (print_7 ∷ julia (goto 2) ∷ [])
+abbrev just_loop : Code
+just_loop = code_of (julia (goto 1) ∷ [])
+
+-- `mutable struct D; x::Int; end` and `Ptr{Int}`, then `D(1); UInt(pointer_from_objref(D(2)))`, and without `D(1)`.
+abbrev int_type : Operand
+int_type = literal (typ (ty_a builtins-INT64) (bytes "Int64"))
+abbrev with_ptr : List XStmt → Code
+with_ptr xs = code_of (julia (declare_struct (bytes "D") (literal (typ (ty_a pr.any_handle) (bytes "Any"))) true (bytes "x" ∷ []) (int_type ∷ []) [])
+  ∷ julia latestworld ∷ julia (call (global core (bytes "apply_type") ∷ global core (bytes "Ptr") ∷ int_type ∷ [])) ∷ xs)
+abbrev new_d : ℕ → XStmt
+new_d k = julia (new_struct (literal (typ (ty_a 53) (bytes "D")) ∷ literal (int k) ∷ []))
+abbrev value_ptr : Foreign
+value_ptr = record { entry = some (bytes "jl_value_ptr"); conv = bytes "ccall"; effects = 0; gc_safe = false; nreq = 0; nargs = 1 }
+-- The address of statement `k`'s cell, by the two statements after it.
+abbrev address_of : ℕ → List XStmt
+address_of k = julia (foreign_call value_ptr (literal nothing ∷ ssa 3 ∷ literal nothing ∷ ssa k ∷ []))
+  ∷ julia (call (global core (bytes "bitcast") ∷ literal (typ (ty_a builtins-UINT64) (bytes "UInt64")) ∷ ssa (suc k) ∷ []))
+  ∷ julia (ret (ssa (suc (suc k)))) ∷ []
+abbrev new_address : Code
+new_address = with_ptr (new_d 1 ∷ new_d 2 ∷ address_of 5)
+abbrev only_address : Code
+only_address = with_ptr (new_d 2 ∷ address_of 4)
+
+-- `x = 1; 7`.
+abbrev set_seven : Code
+set_seven = code_of (julia (assign (to_global main (bytes "x")) (rhs_atom (literal (int 1)))) ∷ seven ∷ [])
+
+-- `C(2); 7`; `C(1)`, and its cell without asking for it; `(C(1), C(1))`, and `c = C(1); (c, c)`.
+abbrev new2_seven : Code
+new2_seven = with_struct (new_c 2 ∷ seven ∷ [])
+abbrev new_only : Code
+new_only = with_struct (new_c 1 ∷ julia (ret (ssa 3)) ∷ [])
+abbrev names_cell : Code
+names_cell = with_struct (julia (ret (literal (ref 190 0 (bytes "C")))) ∷ [])
+abbrev new_pair : Code
+new_pair = with_struct (new_c 1 ∷ new_c 1 ∷ tup (ssa 3 ∷ ssa 4 ∷ []) ∷ julia (ret (ssa 5)) ∷ [])
+abbrev same_pair : Code
+same_pair = with_struct (new_c 1 ∷ tup (ssa 3 ∷ ssa 3 ∷ []) ∷ julia (ret (ssa 4)) ∷ [])
+
+-- A process with two cells, and one of them returned.
+abbrev two_cells_there : pr.Process
+two_cells_there = with_heap (record { decl = 53; name = bytes "C"; fields = int 1 ∷ [] } ∷ record { decl = 53; name = bytes "C"; fields = int 1 ∷ [] } ∷ []) pr.start
+abbrev old : ℕ → Code
+old k = code_of (julia (ret (literal (ref 53 k (bytes "C")))) ∷ [])
+
+no : {A : Type 0} → false ≡ true → A
+no h = grind (h)
+
+-- An input that told nothing yet.
+told-none : {T : Type 0} (B : Side) (xs : List Exchange) (b : Ran T) → xs ≡ [] → Told still B xs b
+told-none B xs b l = (still, agree-refl (Side.start B) still, [], Ran.log b, refl, subst (λ xs. Fewer still xs []) (sym l) tt)
+
+-- An input that ended covers an output that Verne doesn't refuse, by any shift of the start's numbers.
+covers-ended : {T : Type 0} (B : Side) (u : Shift) (a b : Ran T) → Agree (Side.start B) u still → ended (Ran.ending a) ≡ true → stuck (Ran.ending b) ≡ false
+  → Fewer u (Ran.log a) (Ran.log b) → Covers still B a b
+covers-ended B u a b g e k f = (λ x. e, λ x. no (sym k ∙ x), u, g, Ran.log a, [], no-more (Ran.log a), f)
+
+mod _ where
+  unfolding quick Rattle.eval.specs.EvalIr.told_m Rattle.eval.specs.EvalIr.runner Rattle.eval.specs.EvalIr.failure
+    Rattle.eval.specs.Binding.tell_all Rattle.eval.specs.Ops.op_of Rattle.eval.specs.BaseNames.is_type_export
+    Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.eval.specs.NamedTuples.call_full
+    Rattle.eval.specs.NamedTuples.printed Rattle.eval.specs.Unheld.unheld Rattle.eval.specs.Unheld.win_own
+    Rattle.eval.specs.Construct.call_type Rattle.eval.specs.Construct.dispatch_type Rattle.base.specs.fn_in_base
+    native.List.replicate
+
+  -- ---- A dead cell
+
+  -- Every cell one up.
+  abbrev up : Shift
+  up = record { cells = λ x. suc x; cells-mono = λ x y l. omega (l); types = ty.still }
+  up-new : Agree pr.start up still
+  up-new = record { cells = λ i l. omega (l); nodes = λ i l. refl; decls = λ i l. refl; opens = λ i l. refl; vars = λ i l. refl }
+
+  mod _ (h : Host pr.start) (t : Host.T h) where
+    abbrev cell_a : ℕ → ℕ → Ran (Host.T h)
+    cell_a d f = quick h d f (from_start new_seven) t
+    abbrev cell_b : ℕ → ℕ → Ran (Host.T h)
+    cell_b d f = quick h d f (from_start only_seven) t
+    abbrev past3 : ℕ → ℕ
+    past3 f = suc (suc (suc (suc f)))
+
+    one_cell : (d f : ℕ) → (x : fx.Alloc) × (Ran.log (cell_a d (past3 f)) ≡ asked (fx.alloc x) (fx.granted 0) ∷ [])
+    one_cell d f = (_, list-<> _ _)
+    one_cell3 : (d : ℕ) → (x : fx.Alloc) × (Ran.log (cell_a d 3) ≡ asked (fx.alloc x) (fx.granted 0) ∷ [])
+    one_cell3 d = (_, list-<> _ _)
+
+    cell_fewer : (x : fx.Alloc) (xs ys : List Exchange) → xs ≡ asked (fx.alloc x) (fx.granted 0) ∷ [] → ys ≡ [] → Fewer up xs ys
+    cell_fewer x xs ys l m = subst (λ xs. Fewer up xs ys) (sym l) (subst (Fewer up (asked (fx.alloc x) (fx.granted 0) ∷ [])) (sym m) ((0, refl, λ k e. omega (e)), tt))
+
+    cell_quiet : (d f : ℕ) → (stuck (Ran.ending (cell_b d f)) ≡ false) × (Ran.log (cell_b d f) ≡ [])
+    cell_quiet d zero = (refl, refl)
+    cell_quiet d (suc zero) = (refl, refl)
+    cell_quiet d (suc (suc zero)) = (refl, refl)
+    cell_quiet d (suc (suc (suc f))) = (refl, refl)
+
+    cell_same : (d f : ℕ) → Same up (Ran.process (cell_b d (past3 f))) (Ran.process (cell_a d (past3 f)))
+    cell_same d f = record { rest = refl; types = same-types-refl (defs_of (Ran.process (cell_b d (past3 f))));
+      heaps = record { one-one = λ a b e. omega (e); longer = omega; end = refl; tail = λ x l. refl; cells = λ c. refl } }
+
+    cell_does : Held h pr.start t → (d f : ℕ) → ended (Ran.ending (cell_a d f)) ≡ true → (f' : ℕ) × (f ≤ f') × Does h still (from_start only_seven) (cell_a d f) (cell_b d f')
+    cell_does k d zero e = no e
+    cell_does k d (suc zero) e = no e
+    cell_does k d (suc (suc zero)) e = no e
+    cell_does k d (suc (suc (suc zero))) e = no e
+    cell_does k d (suc (suc (suc (suc f)))) e = (past3 f, omega, record { shift = up; extends = up-new; began = up-new; ending = refl;
+      fewer = cell_fewer (one_cell d f).0 _ _ (one_cell d f).1 refl; state = sym (k up still up-new (agree-refl pr.start still) up-new ∙ Host.act-still h t); after = cell_same d f })
+
+    cell_ahead : (d f : ℕ) → Told still (from_start only_seven) (Ran.log (cell_a d f)) (cell_b d f)
+    cell_ahead d zero = told-none (from_start only_seven) _ (cell_b d 0) refl
+    cell_ahead d (suc zero) = told-none (from_start only_seven) _ (cell_b d 1) refl
+    cell_ahead d (suc (suc zero)) = told-none (from_start only_seven) _ (cell_b d 2) refl
+    cell_ahead d (suc (suc (suc zero))) = (up, up-new, [], [], refl, cell_fewer (one_cell3 d).0 _ _ (one_cell3 d).1 refl)
+    cell_ahead d (suc (suc (suc (suc f)))) = (up, up-new, [], [], refl, cell_fewer (one_cell d f).0 _ _ (one_cell d f).1 refl)
+
+    cell_quick : Held h pr.start t → (d f : ℕ) → Quick h (from_start new_seven) (from_start only_seven) t d f
+    cell_quick k d f = record { does = cell_does k d f; ahead = (f, omega, cell_ahead d f);
+      behind = (d, past3 f, omega, omega, inr (covers-ended (from_start only_seven) up (cell_a d (past3 f)) (cell_b d f) up-new refl
+        (cell_quiet d f).0 (cell_fewer (one_cell d f).0 _ _ (one_cell d f).1 (cell_quiet d f).1))) }
+
+  -- ---- A dead call, and a `try` around it
+
+  -- Both programs define `f() = 7` first, and tell nothing.
+  mod _ (h : Host with_f) (t : Host.T h) where
+    abbrev call_a : ℕ → ℕ → Ran (Host.T h)
+    call_a d f = quick h d f (from_f call_seven) t
+    abbrev call_b : ℕ → ℕ → Ran (Host.T h)
+    call_b d f = quick h d f (from_f f_seven) t
+    abbrev try_a : ℕ → ℕ → Ran (Host.T h)
+    try_a d f = quick h d f (from_f try_seven) t
+
+    abbrev silent : (ℕ → ℕ → Ran (Host.T h)) → ℕ → ℕ → Type 0
+    silent r d f = (stuck (Ran.ending (r d f)) ≡ false) × (Ran.log (r d f) ≡ [])
+
+    f_silent : (d f : ℕ) → silent call_b d f
+    f_silent d zero = (refl, refl)
+    f_silent d (suc zero) = (refl, refl)
+    f_silent d (suc (suc zero)) = (refl, refl)
+    f_silent d (suc (suc (suc zero))) = (refl, refl)
+    f_silent d (suc (suc (suc (suc zero)))) = (refl, refl)
+    f_silent d (suc (suc (suc (suc (suc f))))) = (refl, refl)
+
+    call_silent : (d f : ℕ) → silent call_a d f
+    call_silent d zero = (refl, refl)
+    call_silent d (suc zero) = (refl, refl)
+    call_silent d (suc (suc zero)) = (refl, refl)
+    call_silent d (suc (suc (suc zero))) = (refl, refl)
+    call_silent d (suc (suc (suc (suc zero)))) = (refl, refl)
+    call_silent zero (suc (suc (suc (suc (suc f))))) = (refl, refl)
+    call_silent (suc d) (suc (suc (suc (suc (suc zero))))) = (refl, refl)
+    call_silent (suc d) (suc (suc (suc (suc (suc (suc f)))))) = (refl, refl)
+
+    call_does : (d f : ℕ) → ended (Ran.ending (call_a d f)) ≡ true → (f' : ℕ) × (f ≤ f') × Does h still (from_f f_seven) (call_a d f) (call_b d f')
+    call_does d zero e = no e
+    call_does d (suc zero) e = no e
+    call_does d (suc (suc zero)) e = no e
+    call_does d (suc (suc (suc zero))) e = no e
+    call_does d (suc (suc (suc (suc zero)))) e = no e
+    call_does zero (suc (suc (suc (suc (suc f))))) e = no e
+    call_does (suc d) (suc (suc (suc (suc (suc zero))))) e = no e
+    call_does (suc d) (suc (suc (suc (suc (suc (suc f)))))) e = ((suc (suc (suc (suc (suc (suc f)))))), omega, does-refl h (from_f f_seven) (call_b (suc d) (suc (suc (suc (suc (suc (suc f))))))))
+
+    call_quick : (d f : ℕ) → Quick h (from_f call_seven) (from_f f_seven) t d f
+    call_quick d f = record { does = call_does d f; ahead = (f, omega, told-none (from_f f_seven) _ (call_b d f) (call_silent d f).1);
+      behind = (suc d, (suc (suc (suc (suc (suc (suc f)))))), omega, omega, inr (covers-ended (from_f f_seven) still (call_a (suc d) (suc (suc (suc (suc (suc (suc f))))))) (call_b d f) (agree-refl with_f still) refl
+        (f_silent d f).0 (subst (Fewer still []) (sym (f_silent d f).1) tt))) }
+
+    try_silent : (d f : ℕ) → silent try_a d f
+    try_silent d zero = (refl, refl)
+    try_silent d (suc zero) = (refl, refl)
+    try_silent d (suc (suc zero)) = (refl, refl)
+    try_silent d (suc (suc (suc zero))) = (refl, refl)
+    try_silent d (suc (suc (suc (suc zero)))) = (refl, refl)
+    try_silent d (suc (suc (suc (suc (suc zero))))) = (refl, refl)
+    try_silent zero (suc (suc (suc (suc (suc (suc f)))))) = (refl, refl)
+    try_silent (suc d) (suc (suc (suc (suc (suc (suc zero)))))) = (refl, refl)
+    try_silent (suc d) (suc (suc (suc (suc (suc (suc (suc zero))))))) = (refl, refl)
+    try_silent (suc d) (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) = (refl, refl)
+    try_silent (suc d) (suc (suc (suc (suc (suc (suc (suc (suc (suc f))))))))) = (refl, refl)
+
+    try_does : (d f : ℕ) → ended (Ran.ending (try_a d f)) ≡ true → (f' : ℕ) × (f ≤ f') × Does h still (from_f call_seven) (try_a d f) (call_a d f')
+    try_does d zero e = no e
+    try_does d (suc zero) e = no e
+    try_does d (suc (suc zero)) e = no e
+    try_does d (suc (suc (suc zero))) e = no e
+    try_does d (suc (suc (suc (suc zero)))) e = no e
+    try_does d (suc (suc (suc (suc (suc zero))))) e = no e
+    try_does zero (suc (suc (suc (suc (suc (suc f)))))) e = no e
+    try_does (suc d) (suc (suc (suc (suc (suc (suc zero)))))) e = no e
+    try_does (suc d) (suc (suc (suc (suc (suc (suc (suc zero))))))) e = no e
+    try_does (suc d) (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) e = no e
+    try_does (suc d) (suc (suc (suc (suc (suc (suc (suc (suc (suc f))))))))) e = ((suc (suc (suc (suc (suc (suc (suc (suc (suc f))))))))), omega, does-refl h (from_f call_seven) (call_a (suc d) (suc (suc (suc (suc (suc (suc (suc (suc (suc f)))))))))))
+
+    try_quick : (d f : ℕ) → Quick h (from_f try_seven) (from_f call_seven) t d f
+    try_quick d f = record { does = try_does d f; ahead = (f, omega, told-none (from_f call_seven) _ (call_a d f) (try_silent d f).1);
+      behind = (suc d, (suc (suc (suc (suc (suc (suc (suc (suc (suc f))))))))), omega, omega, inr (covers-ended (from_f call_seven) still (try_a (suc d) (suc (suc (suc (suc (suc (suc (suc (suc (suc f)))))))))) (call_a d f) (agree-refl with_f still) refl
+        (call_silent d f).0 (subst (Fewer still []) (sym (call_silent d f).1) tt))) }
+
+  -- ---- An address after a dead cell
+
+  -- Numbered by asking, the address is the same without the dead cell.
+  pub address-same : (Ran.ending (quick (first_asked pr.start) 0 9 (from_start new_address) []) ≡ e.finished (ok (fixed u64k 4294967296)))
+    × (Ran.ending (quick (first_asked pr.start) 0 9 (from_start only_address) []) ≡ e.finished (ok (fixed u64k 4294967296)))
+  address-same = (refl, refl)
+
+  -- Made from the cell's own number, as the refusing binding does, it isn't: that binding is no `Host`.
+  pub address-moves : (((e.eval_ir_in_under 0 (fx.refuse, λ n o. (bd.wrote, n)) 9 new_address pr.start 0).0) ≡ e.finished (ok (fixed u64k 8589934592)))
+    × (((e.eval_ir_in_under 0 (fx.refuse, λ n o. (bd.wrote, n)) 9 only_address pr.start 0).0) ≡ e.finished (ok (fixed u64k 4294967296)))
+  address-moves = (refl, refl)
+
+  -- ---- Two types made in the other order
+
+  swapped-new : Agree pr.start swapped still
+  swapped-new = record { cells = λ i l. refl; nodes = λ i l. grind (l); decls = λ i l. refl; opens = λ i l. refl; vars = λ i l. refl }
+
+  mod _ (h : Host pr.start) (t : Host.T h) where
+    abbrev type_a : ℕ → ℕ → Ran (Host.T h)
+    type_a d f = quick h d f (from_start types_a) t
+    abbrev type_b : ℕ → ℕ → Ran (Host.T h)
+    type_b d f = quick h d f (from_start types_b) t
+
+    type_silent : (d f : ℕ) → (stuck (Ran.ending (type_b d f)) ≡ false) × (Ran.log (type_b d f) ≡ [])
+    type_silent d zero = (refl, refl)
+    type_silent d (suc zero) = (refl, refl)
+    type_silent d (suc (suc zero)) = (refl, refl)
+    type_silent d (suc (suc (suc zero))) = (refl, refl)
+    type_silent d (suc (suc (suc (suc zero)))) = (refl, refl)
+    type_silent d (suc (suc (suc (suc (suc zero))))) = (refl, refl)
+    type_silent d (suc (suc (suc (suc (suc (suc f)))))) = (refl, refl)
+
+    type_log : (d f : ℕ) → Ran.log (type_a d f) ≡ []
+    type_log d zero = refl
+    type_log d (suc zero) = refl
+    type_log d (suc (suc zero)) = refl
+    type_log d (suc (suc (suc zero))) = refl
+    type_log d (suc (suc (suc (suc zero)))) = refl
+    type_log d (suc (suc (suc (suc (suc zero))))) = refl
+    type_log d (suc (suc (suc (suc (suc (suc zero)))))) = refl
+    type_log d (suc (suc (suc (suc (suc (suc (suc zero))))))) = refl
+    type_log d (suc (suc (suc (suc (suc (suc (suc (suc f)))))))) = refl
+
+    type_same : (d f : ℕ) → Same swapped (Ran.process (type_b d (suc (suc (suc (suc (suc (suc (suc (suc f)))))))))) (Ran.process (type_a d (suc (suc (suc (suc (suc (suc (suc (suc f))))))))))
+    type_same d f =
+      let u = Shift.types swapped in
+      let o : pr.Defs = defs_of (Ran.process (type_b d (suc (suc (suc (suc (suc (suc (suc (suc f)))))))))) in
+      let n : pr.Defs = defs_of (Ran.process (type_a d (suc (suc (suc (suc (suc (suc (suc (suc f)))))))))) in
+      record { rest = refl; heaps = heap-map-id [];
+        types = record { nodes = table-of (Types.nodes u) (ty.tn_node u) (pr.Defs.store o) (pr.Defs.store n) refl;
+          decls = table-of (Types.decls u) (ty.tn_decl u) (pr.Defs.decls o) (pr.Defs.decls n) refl;
+          opens = table-of (Types.opens u) (ty.tn_open u) (pr.Defs.g o) (pr.Defs.g n) refl;
+          vars = table-of (Types.vars u) (ty.tn_var u) (pr.Defs.tvars o) (pr.Defs.tvars n) refl;
+          methods = refl; names = refl; wrappers = refl; consts = refl } }
+
+    type_does : Held h pr.start t → (d f : ℕ) → ended (Ran.ending (type_a d f)) ≡ true → (f' : ℕ) × (f ≤ f') × Does h still (from_start types_b) (type_a d f) (type_b d f')
+    type_does k d zero e = no e
+    type_does k d (suc zero) e = no e
+    type_does k d (suc (suc zero)) e = no e
+    type_does k d (suc (suc (suc zero))) e = no e
+    type_does k d (suc (suc (suc (suc zero)))) e = no e
+    type_does k d (suc (suc (suc (suc (suc zero))))) e = no e
+    type_does k d (suc (suc (suc (suc (suc (suc zero)))))) e = no e
+    type_does k d (suc (suc (suc (suc (suc (suc (suc zero))))))) e = no e
+    type_does k d (suc (suc (suc (suc (suc (suc (suc (suc f)))))))) e = ((suc (suc (suc (suc (suc (suc (suc (suc f)))))))), omega, record { shift = swapped; extends = swapped-new; began = swapped-new; ending = refl;
+      fewer = tt; state = sym (k swapped still swapped-new (agree-refl pr.start still) swapped-new ∙ Host.act-still h t); after = type_same d f })
+
+    type_quick : Held h pr.start t → (d f : ℕ) → Quick h (from_start types_a) (from_start types_b) t d f
+    type_quick k d f = record { does = type_does k d f; ahead = (f, omega, told-none (from_start types_b) _ (type_b d f) (type_log d f));
+      behind = (d, (suc (suc (suc (suc (suc (suc (suc (suc f)))))))), omega, omega, inr (covers-ended (from_start types_b) still (type_a d (suc (suc (suc (suc (suc (suc (suc (suc f))))))))) (type_b d f) (agree-refl pr.start still) refl
+        (type_silent d f).0 (subst (Fewer still []) (sym (type_silent d f).1) tt))) }
+
+  -- ---- What is refused, under the binding that answers `nothing`
+
+  abbrev seen : ℕ → pr.Process → Code → Ran (Unit {0})
+  seen f q c = quick (answers_nothing q) 3 f (record { code = c; start = q }) tt
+  abbrev past9 : ℕ → ℕ
+  past9 f = (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc f))))))))))
+
+  -- What the outputs do, however many steps more they get.
+  later : (P : ℕ → Type 0) → ((f : ℕ) → P (past9 f)) → (f : ℕ) → 10 ≤ f → P f
+  later P w f l = let e : past9 (f - 10) ≡ f = omega in subst P e (w (f - 10))
+
+  foreign_log : (x : Exchange) × (Ran.log (seen 10 pr.start foreign_seven) ≡ x ∷ []) × (cell_of x ≡ none) × (all_granted (x ∷ []) ≡ true)
+  foreign_log = (_, list-<> _ _, refl, refl)
+  print_log : (x : Exchange) × (Ran.log (seen 10 pr.start print_seven) ≡ x ∷ []) × (cell_of x ≡ none) × (all_granted (x ∷ []) ≡ true)
+  print_log = (_, list-<> _ _, refl, refl)
+  loop_told : (x : Exchange) × (Ran.log (seen 1 pr.start print_loop) ≡ x ∷ []) × (cell_of x ≡ none) × (all_granted (x ∷ []) ≡ true)
+  loop_told = (_, list-<> _ _, refl, refl)
+  new_log : (x : fx.Alloc) × (Ran.log (seen 10 pr.start new_seven) ≡ asked (fx.alloc x) (fx.granted 0) ∷ [])
+  new_log = (_, list-<> _ _)
+  only_log : (x : fx.Alloc) × (Ran.log (seen 10 pr.start new_only) ≡ asked (fx.alloc x) (fx.granted 0) ∷ [])
+  only_log = (_, list-<> _ _)
+  pair_log : (xs : List Exchange) × (y : fx.Alloc) × (Ran.log (seen 10 pr.start new_pair) ≡ xs ++ (asked (fx.alloc y) (fx.granted 1) ∷ [])) × ((x : fx.Alloc) × (xs ≡ asked (fx.alloc x) (fx.granted 0) ∷ []))
+  pair_log = (_, _, list-<> _ _, (_, list-<> _ _))
+  seven_log : (f : ℕ) → Ran.log (seen (past9 f) pr.start just_seven) ≡ []
+  seven_log f = refl
+  names_log : (f : ℕ) → Ran.log (seen (past9 f) pr.start names_cell) ≡ []
+  names_log f = refl
+  new_out : (f : ℕ) → (x : fx.Alloc) × (Ran.log (seen (past9 f) pr.start new_seven) ≡ asked (fx.alloc x) (fx.granted 0) ∷ [])
+  new_out f = (_, list-<> _ _)
+  loop_log : (f : ℕ) → Ran.log (seen f pr.start just_loop) ≡ []
+  loop_log zero = refl
+  loop_log (suc f) = loop_log f
+
+  in_ends : (ended (Ran.ending (seen 10 pr.start foreign_seven)) ≡ true) × (ended (Ran.ending (seen 10 pr.start print_seven)) ≡ true)
+    × (ended (Ran.ending (seen 10 pr.start set_seven)) ≡ true) × (ended (Ran.ending (seen 10 pr.start new_seven)) ≡ true)
+    × (ended (Ran.ending (seen 10 pr.start only_seven)) ≡ true)
+  in_ends = (refl, refl, refl, refl, refl)
+  no_ask : (Ran.log (seen 10 pr.start set_seven) ≡ []) × (Ran.log (seen 10 pr.start only_seven) ≡ []) × (Ran.log (seen 10 two_cells_there (old 1)) ≡ [])
+  no_ask = (refl, refl, refl)
+
+  -- At depth 0, a call overflows.
+  shallow : (h : Host with_f) (t : Host.T h) → (Ran.ending (quick h 0 10 (from_f f_seven) t) ≡ e.finished (ok (int 7))) × (Ran.log (quick h 0 10 (from_f f_seven) t) ≡ [])
+    × ((f : ℕ) → Ran.ending (quick h 0 (past9 f) (from_f call_seven) t) ≡ e.finished (thrown stack_overflow))
+  shallow h t = (refl, refl, λ f. refl)
+
+  -- The endings that name a cell.
+  abbrev cell_at : ℕ → Value
+  cell_at k = ref 190 k (bytes "C")
+  in_cells : (Ran.ending (seen 10 pr.start new_only) ≡ e.finished (ok (cell_at 0))) × (Ran.ending (seen 10 two_cells_there (old 1)) ≡ e.finished (ok (ref 53 1 (bytes "C"))))
+    × (Ran.ending (seen 10 pr.start new_pair) ≡ e.finished (ok (tuple (vcons (cell_at 0) (vcons (cell_at 1) vnil)))))
+  in_cells = (refl, refl, refl)
+  out_cells : (f : ℕ) → (Ran.ending (seen (past9 f) pr.start names_cell) ≡ e.finished (ok (cell_at 0))) × (Ran.ending (seen (past9 f) two_cells_there (old 0)) ≡ e.finished (ok (ref 53 0 (bytes "C"))))
+    × (Ran.ending (seen (past9 f) pr.start same_pair) ≡ e.finished (ok (tuple (vcons (cell_at 0) (vcons (cell_at 0) vnil)))))
+  out_cells f = (refl, refl, refl)
+
+  -- Main's globals, by their number, and the first cell.
+  abbrev globals_of : pr.Process → ℕ
+  globals_of p = length (pr.Store.globals (pr.Process.store p))
+  globals_after : (globals_of (Ran.process (seen 10 pr.start set_seven)) ≡ suc (globals_of pr.start)) × ((f : ℕ) → globals_of (Ran.process (seen (past9 f) pr.start just_seven)) ≡ globals_of pr.start)
+  globals_after = (refl, λ f. refl)
+  cells_after : (get_elem? (heap_of (Ran.process (seen 10 pr.start new_seven))) 0 ≡ some (record { decl = 190; name = bytes "C"; fields = int 1 ∷ [] }))
+    × (length (heap_of (Ran.process (seen 10 pr.start new_seven))) ≡ 1)
+    × ((f : ℕ) → heap_of (Ran.process (seen (past9 f) pr.start new2_seven)) ≡ record { decl = 190; name = bytes "C"; fields = int 2 ∷ [] } ∷ [])
+  cells_after = (refl, refl, λ f. refl)
+
+  remembers_in : (x : fx.Alloc) × (Ran.log (quick remembers 3 10 (from_start new_seven) (some 5)) ≡ asked (fx.alloc x) (fx.granted 0) ∷ []) × (Ran.state (quick remembers 3 10 (from_start new_seven) (some 5)) ≡ some 5)
+  remembers_in = (_, list-<> _ _, refl)
+  remembers_out : (f : ℕ) → (Ran.log (quick remembers 3 f (from_start only_seven) (some 5)) ≡ []) × (Ran.state (quick remembers 3 f (from_start only_seven) (some 5)) ≡ some 5)
+  remembers_out zero = (refl, refl)
+  remembers_out (suc zero) = (refl, refl)
+  remembers_out (suc (suc zero)) = (refl, refl)
+  remembers_out (suc (suc (suc f))) = (refl, refl)
+
+-- `C(1); 7` to `7`.
+pub dead-cell : Passes pr.start still (from_start new_seven) (from_start only_seven)
+dead-cell = quick-passes pr.start pr.start new_seven only_seven (λ h t k d f. cell_quick h t k d f)
+
+-- `f(); 7` to `7`.
+pub dead-call : Passes with_f still (from_f call_seven) (from_f f_seven)
+dead-call = quick-passes with_f with_f call_seven f_seven (λ h t k d f. call_quick h t d f)
+
+-- `try f() catch end; 7` to `f(); 7`.
+pub dead-try : Passes with_f still (from_f try_seven) (from_f call_seven)
+dead-try = quick-passes with_f with_f try_seven call_seven (λ h t k d f. try_quick h t d f)
+
+-- `typeof((1,)); (typeof((1, 2)), typeof((1,)))` to `(typeof((1, 2)), typeof((1,)))`.
+pub swapped-types : Passes pr.start still (from_start types_a) (from_start types_b)
+swapped-types = quick-passes pr.start pr.start types_a types_b (λ h t k d f. type_quick h t k d f)
+
+-- ---- What is refused
+
+-- An exchange for no cell isn't dropped.
+kept : (u : Shift) (x : Exchange) (xs ys : List Exchange) → xs ≡ x ∷ [] → cell_of x ≡ none → ys ≡ [] → Fewer u xs ys → ⊥
+kept u x xs ys l c m f = let d = (subst (λ ys. Fewer u (x ∷ []) ys) m (subst (λ xs. Fewer u xs ys) l f)).0 in grind (sym c ∙ d.1)
+
+-- What `Passes` says of a pass from `q` under the binding that answers `nothing`, at depth 3 and 10 steps.
+at-ten : (q : pr.Process) (a b : Code) → Passes q still (record { code = a; start = q }) (record { code = b; start = q })
+  → ended (Ran.ending (seen 10 q a)) ≡ true → all_granted (Ran.log (seen 10 q a)) ≡ true
+  → (f : ℕ) × (10 ≤ f) × Does (answers_nothing q) still (record { code = b; start = q }) (seen 10 q a) (seen f q b)
+at-ten q a b w e g = passes-quick q q a b w (answers_nothing q) tt (λ s s' g g' a. refl) 3 10 e g
+
+-- `ccall(:srand, Cvoid, ()); 7` to `7`, though the call changes nothing in the process, ends and throws nothing.
+pub call-kept : Passes pr.start still (from_start foreign_seven) (from_start just_seven) → ⊥
+call-kept w =
+  let r = at-ten pr.start foreign_seven just_seven w in_ends.0 (ap all_granted foreign_log.1 ∙ foreign_log.3) in
+  kept (Does.shift r.2) foreign_log.0 _ _ foreign_log.1 foreign_log.2 (later (λ f. Ran.log (seen f pr.start just_seven) ≡ []) seven_log r.0 r.1) (Does.fewer r.2)
+
+-- `print(7); 7` to `7`.
+pub print-kept : Passes pr.start still (from_start print_seven) (from_start just_seven) → ⊥
+print-kept w =
+  let r = at-ten pr.start print_seven just_seven w in_ends.1 (ap all_granted print_log.1 ∙ print_log.3) in
+  kept (Does.shift r.2) print_log.0 _ _ print_log.1 print_log.2 (later (λ f. Ran.log (seen f pr.start just_seven) ≡ []) seven_log r.0 r.1) (Does.fewer r.2)
+
+-- `print(7)` and then a loop without an end, to the loop alone: the input never ends, so this is `Passes.ahead`'s.
+pub print-before-loop : Passes pr.start still (from_start print_loop) (from_start just_loop) → ⊥
+print-before-loop w =
+  let h = answers_nothing pr.start in
+  let l : Ran.log (run h 3 1 (from_start print_loop) tt) ≡ (loop_told.0 ∷ []) ++ [] = ap (λ y. Ran.log y) (run-quick h 3 1 (from_start print_loop) tt) ∙ loop_told.1 in
+  let (f, k, (u, a, ys, rest, m, s)) = Passes.ahead w h tt (λ s s' g g' a. refl) 3 1 (loop_told.0 ∷ []) [] l loop_told.3 in
+  let none : ys ++ rest ≡ [] = sym m ∙ ap (λ y. Ran.log y) (run-quick h 3 f (from_start just_loop) tt) ∙ loop_log f in
+  kept u loop_told.0 _ ys refl loop_told.2 (grind (none)) s
+
+-- `7` to `C(1); 7`: a cell isn't added.
+pub no-new-cell : Passes pr.start still (from_start only_seven) (from_start new_seven) → ⊥
+no-new-cell w =
+  let r = at-ten pr.start only_seven new_seven w in_ends.4 (ap all_granted no_ask.1) in
+  let o = later (λ f. (x : fx.Alloc) × (Ran.log (seen f pr.start new_seven) ≡ asked (fx.alloc x) (fx.granted 0) ∷ [])) new_out r.0 r.1 in
+  subst (Fewer (Does.shift r.2) []) o.1 (subst (λ xs. Fewer (Does.shift r.2) xs (Ran.log (seen r.0 pr.start new_seven))) no_ask.1 (Does.fewer r.2))
+
+-- `7` to `f(); 7`: at depth 0 the output overflows.
+pub no-deeper : Passes with_f still (from_f f_seven) (from_f call_seven) → ⊥
+no-deeper w =
+  let h = answers_nothing with_f in
+  let c = shallow h tt in
+  let r = passes-quick with_f with_f f_seven call_seven w h tt (λ s s' g g' a. refl) 0 10 (ap ended c.0) (ap all_granted c.1) in
+  let o = later (λ f. Ran.ending (quick h 0 f (from_f call_seven) tt) ≡ e.finished (thrown stack_overflow)) c.2 r.0 r.1 in
+  grind (sym (ap (sh_result (Does.shift r.2)) o) ∙ Does.ending r.2 ∙ c.0)
+
+-- `x = 1; 7` to `7`: `x` is there afterwards.
+globals-kept : (s : Shift) (p q : pr.Process) → Same s p q → length (pr.Store.globals (pr.Process.store q)) ≡ length (pr.Store.globals (pr.Process.store p))
+globals-kept s p q m =
+  let gs = pr.Store.globals (pr.Process.store p) in
+  let c : pr.Global → pr.Global = cn_global (Shift.cells s) in
+  let u : pr.Global → pr.Global = ty.tn_global (Shift.types s) in
+  ap (λ x. length (pr.Store.globals (pr.Process.store x))) (Same.rest m) ∙ length-map (map u gs) c ∙ length-map gs u
+
+pub global-kept : Passes pr.start still (from_start set_seven) (from_start just_seven) → ⊥
+global-kept w =
+  let r = at-ten pr.start set_seven just_seven w in_ends.2 (ap all_granted no_ask.0) in
+  let n = globals-kept (Does.shift r.2) _ _ (Does.after r.2) in
+  let b = later (λ f. globals_of (Ran.process (seen f pr.start just_seven)) ≡ globals_of pr.start) globals_after.1 r.0 r.1 in
+  let e = sym globals_after.0 ∙ n ∙ b in omega (e)
+
+-- `C(1); 7` to `C(2); 7`: the field is another one.
+pub field-kept : Passes pr.start still (from_start new_seven) (from_start new2_seven) → ⊥
+field-kept w =
+  let r = at-ten pr.start new_seven new2_seven w in_ends.3 (ap all_granted new_log.1) in
+  let s = Does.shift r.2 in
+  let c = later (λ f. heap_of (Ran.process (seen f pr.start new2_seven)) ≡ record { decl = 190; name = bytes "C"; fields = int 2 ∷ [] } ∷ []) cells_after.2 r.0 r.1 in
+  let m = subst (λ h. HeapMap (Shift.cells s) (map (ty.tn_cell (Shift.types s)) h) (heap_of (Ran.process (seen 10 pr.start new_seven)))) c (Same.heaps (Does.after r.2)) in
+  let z : Shift.cells s 0 ≡ 0 = let a = Shift.cells-mono s 0 1 omega in let b = HeapMap.end m in let n = cells_after.1 in omega (a, b, n) in
+  let at = HeapMap.cells m 0 in
+  grind (sym cells_after.0 ∙ ap (get_elem? (heap_of (Ran.process (seen 10 pr.start new_seven)))) (sym z) ∙ at)
+
+-- With two cells at the start, one returned for the other. The proof is by `Does.extends`: the shift keeps the cells that were
+-- there. What is left behind and the ending refuse it as well: both heaps have two cells, so an increasing map between them
+-- keeps each, and the two results are different cells.
+pub old-cell : Passes two_cells_there still (record { code = old 1; start = two_cells_there }) (record { code = old 0; start = two_cells_there }) → ⊥
+old-cell w =
+  let r = at-ten two_cells_there (old 1) (old 0) w (ap ended in_cells.1) (ap all_granted no_ask.2) in
+  let s = Does.shift r.2 in
+  let o = later (λ f. Ran.ending (seen f two_cells_there (old 0)) ≡ e.finished (ok (ref 53 0 (bytes "C")))) (λ f. (out_cells f).1) r.0 r.1 in
+  grind (Agree.cells (Does.extends r.2) 0 omega, sym (ap (sh_result s) o) ∙ Does.ending r.2 ∙ in_cells.1)
+
+-- `C(1)` to its cell, not asked for. The proof is by `Dropped`: the shift gives no cell a dropped one's number. What is left
+-- behind and the ending refuse it as well: only the input's heap has a cell, so the shift takes the first number to the second.
+pub held-cell : Passes pr.start still (from_start new_only) (from_start names_cell) → ⊥
+held-cell w =
+  let r = at-ten pr.start new_only names_cell w (ap ended in_cells.0) (ap all_granted only_log.1) in
+  let s = Does.shift r.2 in
+  let o = later (λ f. Ran.ending (seen f pr.start names_cell) ≡ e.finished (ok (cell_at 0))) (λ f. (out_cells f).0) r.0 r.1 in
+  let l = later (λ f. Ran.log (seen f pr.start names_cell) ≡ []) names_log r.0 r.1 in
+  let d = (subst (Fewer s (asked (fx.alloc only_log.0) (fx.granted 0) ∷ [])) l (subst (λ xs. Fewer s xs (Ran.log (seen r.0 pr.start names_cell))) only_log.1 (Does.fewer r.2))).0 in
+  let q = sym (ap (sh_result s) o) ∙ Does.ending r.2 ∙ in_cells.0 in
+  d.2 0 (grind (d.1, q))
+
+-- `(C(1), C(1))` to `c = C(1); (c, c)`: two cells aren't one.
+pub two-cells : Passes pr.start still (from_start new_pair) (from_start same_pair) → ⊥
+two-cells w =
+  let r = at-ten pr.start new_pair same_pair w (ap ended in_cells.2) (ap all_granted (pair_log.2 ∙ ap (λ xs. xs ++ (asked (fx.alloc pair_log.1) (fx.granted 1) ∷ [])) pair_log.3.1)) in
+  let s = Does.shift r.2 in
+  let o = later (λ f. Ran.ending (seen f pr.start same_pair) ≡ e.finished (ok (tuple (vcons (cell_at 0) (vcons (cell_at 0) vnil))))) (λ f. (out_cells f).2) r.0 r.1 in
+  let q = sym (ap (sh_result s) o) ∙ Does.ending r.2 ∙ in_cells.2 in
+  grind (q)
+
+-- An ask for a cell that wasn't granted isn't dropped, so a run in which one was refused has no output without it.
+pub refused-kept : (s : Shift) (x : fx.Alloc) (r : fx.Reply) → fx.allocated r ≡ false → Dropped s (asked (fx.alloc x) r) → ⊥
+refused-kept s x (fx.granted h) e d = no (sym e)
+refused-kept s x r e d = grind (d.1)
+
+-- ---- Why a binding's state may hold no unknown number
+
+-- From a state that names cell 5, which isn't there, no output without the cell does the same as `C(1); 7`. So `Passes` asks
+-- for `Held`, or no pass could drop a cell.
+positive : (n : ℕ) → (n ≡ 0 → ⊥) → 0 < n
+positive zero z = absurd (z refl)
+positive (suc n) z = omega
+
+above : (s : Shift) → ((k : ℕ) → Shift.cells s k ≡ 0 → ⊥) → (n : ℕ) → n < Shift.cells s n
+above s z zero = positive (Shift.cells s 0) (z 0)
+above s z (suc n) = let a = above s z n in let b = Shift.cells-mono s n (suc n) omega in omega (a, b)
+
+pub held-needed : (f : ℕ) → Does remembers still (from_start only_seven) (quick remembers 3 10 (from_start new_seven) (some 5)) (quick remembers 3 f (from_start only_seven) (some 5)) → ⊥
+held-needed f r =
+  let s = Does.shift r in
+  let o = remembers_out f in
+  let d = (subst (Fewer s (asked (fx.alloc remembers_in.0) (fx.granted 0) ∷ [])) o.0 (subst (λ xs. Fewer s xs (Ran.log (quick remembers 3 f (from_start only_seven) (some 5)))) remembers_in.1 (Does.fewer r))).0 in
+  let z : (k : ℕ) → Shift.cells s k ≡ 0 → ⊥ = λ k e. d.2 k (grind (d.1, e)) in
+  let e : some 5 ≡ some (Shift.cells s 5) = sym remembers_in.2 ∙ Does.state r ∙ ap (opt_map (Shift.cells s)) o.1 in
+  let a = above s z 5 in let b : 5 ≡ Shift.cells s 5 = grind (e) in omega (a, b)
