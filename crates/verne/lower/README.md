@@ -1067,7 +1067,7 @@ proving them doesn't prove the crate again (#3266).
   block taken for a keyword). 23 hand-picked programs agree with Julia 1.14, the order-sensitive ones
   among them (an undefined name read after a keyword value prints), and so do 60,042 generated
   cases; the tree evaluator's `kwcall` (#307) orders the arguments the same way, and the property
-  `lowering_agrees_with_the_tree_evaluator` now makes some keyword calls.
+  `lowers_as_evaluated` now makes some keyword calls.
 - **Calls through a local** (#745): `call_read`, `read_call_r`, `callee_r` and `local_r` are proved equal
   to the spec, and so are `fill`, and `#self#` in `self_call` and `open_method`. Thirteen planted bugs were
   refused (the callee read after the arguments, its slot off by one, a local not lowered or not read, an
@@ -1105,7 +1105,7 @@ proving them doesn't prove the crate again (#3266).
 - **Lowering end to end** (`tests/src/lower_tests.rt`, with `expect` and `check`): programs lowered,
   well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
   `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
-  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ embed ∘ lower` gives the
+  property `lowers_as_evaluated`: on 2,000 generated M4 programs in four parts (#3269), `eval_ir ∘ embed ∘ lower` gives the
   tree evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
 - **Definitions' operands are arguments** (#1925): a `Main` global that a definition passes to

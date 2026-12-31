@@ -19,3 +19,14 @@ under `src/`.
 
 Rattle checks the tests against the library's contracts. The runner checks
 the examples. Passing them does not establish agreement with Julia on all inputs.
+
+## Replaying a generated failure
+
+The runner runs the four parts of `lowering_agrees_with_the_tree_evaluator`
+in turn. Each checks 500 programs in four parallel batches of 125. The
+kept cases have a test of their own. Together the batches use every case
+of the original run with seed 1, in order within each batch.
+
+A failure gives the batch seed and the case within that batch. Use that
+seed with `check::case_seed` and the printed case to reproduce its stream,
+or add the printed shrunk stream to the kept cases in `src/lower_tests.rt`.
