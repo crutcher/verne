@@ -1,0 +1,476 @@
+-- The process keeps values valid (#4391): its bindings (Main's, Base's and a user module's, their older partitions
+-- included), its heap and its table of declarations (`ValidP`). Every read of a global answers validly, and every
+-- write of a valid value, `using`, `import`, `export` and `module` keep the process so.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use map, List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from RattleIeee.Float use binary64
+from RattleIeee.Bits use of_bits
+from Rattle.eval.specs.BaseNames use is_base_export, is_base_public
+from Rattle.types.types use builtins-COUNT, builtins-FLAGS, Decl
+from Rattle.base.specs use Value, Values, Outcome, Exception, ok, thrown, nothing, int, float, bool, symbol, typ, ty_a, ty_g, tuple, vnil, vcons, instance, ref, function, module_v, to_list, of_list, refused, undef_var_error, implicit_scope, main_scope
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Defs, Cell, Global, Partition, PartKind, BindingKind, constant, declared, imported, typed, constant_p, declared_p, imported_p, typed_p, UserModule, Process, Store,
+  Seen, covered, before, no_binding, user_at, find, held
+from Rattle.eval.specs.Store use globals_of, modules_of, base_globals_of, defs_of, heap_of
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Params as pm
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Define as d
+from Rattle.eval.specs.Lemmas.Valid use own, fits, fits_l, fits_vs, fits_o, fits_x, fits_ox, fits_oo, fits_ov, both0, both1, at-fit, to_list-fit, of_list-fit, cond-fit1
+from Rattle.eval.specs.Lemmas.ValidTable use Rows, rows-start
+from Rattle.eval.specs.Lemmas.ValidProcess use fits_h
+from Rattle.eval.specs.Lemmas.ValidCalls use new_of-fit
+
+-- ---- What a binding holds
+
+abbrev pub fits_k : BindingKind → Bool
+fits_k (constant v) = fits v
+fits_k declared = true
+fits_k (imported j m x) = true
+fits_k (typed h ov) = fits_ov ov
+
+abbrev pub fits_ok : Option BindingKind → Bool
+fits_ok (some k) = fits_k k
+fits_ok none = true
+
+abbrev pub fits_pk : PartKind → Bool
+fits_pk (constant_p v) = fits v
+fits_pk declared_p = true
+fits_pk (imported_p j m x) = true
+fits_pk (typed_p h) = true
+
+abbrev pub fits_ps : List Partition → Bool
+fits_ps [] = true
+fits_ps (q ∷ qs) = fits_pk (Partition.kind q) && fits_ps qs
+
+abbrev pub fits_g : Global → Bool
+fits_g g = fits_ps (pr.chain g) && fits_ov (Global.cell g)
+
+abbrev pub fits_gs : List Global → Bool
+fits_gs [] = true
+fits_gs (g ∷ gs) = fits_g g && fits_gs gs
+
+abbrev pub fits_ms : List UserModule → Bool
+fits_ms [] = true
+fits_ms (m ∷ ms) = fits_gs (UserModule.globals m) && fits_ms ms
+
+abbrev pub fits_um : Option UserModule → Bool
+fits_um (some m) = fits_gs (UserModule.globals m)
+fits_um none = true
+
+pub split-fit : (k : BindingKind) → fits_k k ≡ true → (fits_pk (pr.split k).0 ≡ true) × (fits_ov (pr.split k).1 ≡ true)
+split-fit k h = grind (h)
+
+pub join-fit : (p : PartKind) (c : Option Value) → fits_pk p ≡ true → fits_ov c ≡ true → fits_k (pr.join p c) ≡ true
+join-fit p c hp hc = grind (hp, hc)
+
+pub kind_in-fit : (v : ℕ) (c : Option Value) (qs : List Partition) → fits_ov c ≡ true → fits_ps qs ≡ true → fits_ok (pr.kind_in v c qs) ≡ true
+kind_in-fit v c [] hc h = refl
+kind_in-fit v c (q ∷ qs) hc h = grind (join-fit (Partition.kind q) c (both0 h) hc, kind_in-fit v c qs hc (both1 h))
+
+pub kind_of-fit : (g : Global) → fits_g g ≡ true → fits_k (pr.kind_of g) ≡ true
+kind_of-fit g h = join-fit (Partition.kind (Global.part g)) (Global.cell g) (both0 (both0 h)) (both1 h)
+
+pub find-fit : (n : List ℕ) (gs : List Global) → fits_gs gs ≡ true → fits_ok (find n gs) ≡ true
+find-fit n [] h = refl
+find-fit n (g ∷ gs) h = grind (kind_of-fit g (both0 h), find-fit n gs (both1 h))
+
+pub look_at-fit : (v : ℕ) (n : List ℕ) (gs : List Global) → fits_gs gs ≡ true → fits_ok (pr.seen_kind (pr.look_at v n gs)) ≡ true
+look_at-fit v n [] h = refl
+look_at-fit v n (g ∷ gs) h = grind (kind_in-fit v (Global.cell g) (pr.chain g) (both1 (both0 h)) (both0 (both0 h)), look_at-fit v n gs (both1 h))
+
+pub look_of-fit : (l : Option (ℕ × ℕ)) (n : List ℕ) (gs : List Global) → fits_gs gs ≡ true → fits_ok (pr.seen_kind (md.look_of l n gs)) ≡ true
+look_of-fit none n gs h = grind (find-fit n gs h)
+look_of-fit (some vw) n gs h = look_at-fit vw.0 n gs h
+
+pub held-fit : (k : BindingKind) → fits_k k ≡ true → fits_ov (held k) ≡ true
+held-fit k h = grind (h)
+
+pub module-at : (ms : List UserModule) (j : ℕ) → fits_ms ms ≡ true → fits_um (get_elem? ms j) ≡ true
+module-at [] j h = refl
+module-at (m ∷ ms) zero h = both0 h
+module-at (m ∷ ms) (suc j) h = module-at ms j (both1 h)
+
+pub user_at-fit : (k : ℕ) (ms : List UserModule) → fits_ms ms ≡ true → fits_um (user_at k ms) ≡ true
+user_at-fit k ms h = grind (module-at ms (k - 3) h)
+
+-- ---- What a binding becomes
+
+pub rebind-fit : (w : ℕ) (k : BindingKind) (g : Global) → fits_k k ≡ true → fits_g g ≡ true → fits_g (pr.rebind_at w k g) ≡ true
+rebind-fit w k g hk hg = grind ((split-fit k hk).0, (split-fit k hk).1, hg)
+
+pub set_kind-fit : (w : ℕ) (n : List ℕ) (k : BindingKind) (gs : List Global) → fits_k k ≡ true → fits_gs gs ≡ true → fits_gs (pr.set_kind w n k gs) ≡ true
+set_kind-fit w n k [] hk h = grind ((split-fit k hk).0, (split-fit k hk).1)
+set_kind-fit w n k (g ∷ gs) hk h = grind (h, rebind-fit w k g hk (both0 h), set_kind-fit w n k gs hk (both1 h))
+
+pub declare-fit : (w : ℕ) (n : List ℕ) (s : Bool) (gs : List Global) → fits_gs gs ≡ true → fits_gs (pr.declare w n s gs) ≡ true
+declare-fit w n s gs h = grind (h, set_kind-fit w n)
+
+pub append-globals : (gs : List Global) (g : Global) → fits_gs gs ≡ true → fits_g g ≡ true → fits_gs (gs ++ (g ∷ [])) ≡ true
+append-globals [] g h hg = grind (hg)
+append-globals (x ∷ gs) g h hg = grind (h, append-globals gs g (both1 h) hg)
+
+pub put_initial-fit : (n : List ℕ) (v : Value) (gs : List Global) → fits v ≡ true → fits_gs gs ≡ true → fits_gs (pr.put_initial n v gs) ≡ true
+put_initial-fit n v gs hv h = grind (h, hv, append-globals gs (pr.global_of n (constant v)) h)
+
+pub set_module-fit : (ms : List UserModule) (j : ℕ) (m : UserModule) → fits_ms ms ≡ true → fits_gs (UserModule.globals m) ≡ true → fits_ms (set ms j m) ≡ true
+set_module-fit [] j m h hm = refl
+set_module-fit (x ∷ ms) zero m h hm = grind (h, hm)
+set_module-fit (x ∷ ms) (suc j) m h hm = grind (h, set_module-fit ms j m (both1 h) hm)
+
+pub append-modules : (ms : List UserModule) (m : UserModule) → fits_ms ms ≡ true → fits_gs (UserModule.globals m) ≡ true → fits_ms (ms ++ (m ∷ [])) ≡ true
+append-modules [] m h hm = grind (hm)
+append-modules (x ∷ ms) m h hm = grind (h, append-modules ms m (both1 h) hm)
+
+-- ---- The process
+
+-- Its globals, Base's, the user modules, the heap and the table of declarations.
+abbrev pub ValidP : Process → Type 0
+ValidP p = (fits_gs (globals_of p) ≡ true) × ((fits_gs (base_globals_of p) ≡ true) × ((fits_ms (modules_of p) ≡ true) × ((fits_h (heap_of p) ≡ true) × Rows (Defs.decls (defs_of p)))))
+
+abbrev pub GoodP : Outcome × Process → Type 0
+GoodP r = (fits_o r.0 ≡ true) × ValidP r.1
+
+abbrev pub GoodE : Option Exception × Process → Type 0
+GoodE r = (fits_ox r.0 ≡ true) × ValidP r.1
+
+-- The process at the start.
+pub start-valid : ValidP pr.start
+start-valid = (refl, (refl, (refl, (refl, rows-start))))
+
+pub bump-valid : (c : Bool) (p : Process) → ValidP p → ValidP (pr.bump c p)
+bump-valid c p h = grind (h)
+
+pub user_module-fit : (p : Process) (k : ℕ) → ValidP p → fits_um (user_at k (modules_of p)) ≡ true
+user_module-fit p k h = user_at-fit k (modules_of p) h.1.1.0
+
+pub module_bindings-fit : (k : ℕ) (p : Process) → ValidP p → fits_gs (pr.module_bindings k p) ≡ true
+module_bindings-fit k p h = grind (h, user_module-fit p k h)
+
+pub cur_find-fit : (n : List ℕ) (p : Process) → ValidP p → fits_ok (pr.cur_find n p) ≡ true
+cur_find-fit n p h = find-fit n (pr.module_bindings (Process.current p) p) (module_bindings-fit (Process.current p) p h)
+
+-- A user module's bindings changed.
+pub user_set-fit : (ms : List UserModule) (j : ℕ) (f : List Global → List Global) → ((gs : List Global) → fits_gs gs ≡ true → fits_gs (f gs) ≡ true) → fits_ms ms ≡ true
+    → fits_ms (elim (get_elem? ms j) [ | some m ↦ set ms j (pr.with_user_globals (f (UserModule.globals m)) m) | none ↦ ms ]) ≡ true
+user_set-fit ms j f hf h = elim (get_elem? ms j) as (λ o. get_elem? ms j ≡ o →
+    fits_ms (elim o [ | some m ↦ set ms j (pr.with_user_globals (f (UserModule.globals m)) m) | none ↦ ms ]) ≡ true) [
+  | some m ↦ λ e. set_module-fit ms j (pr.with_user_globals (f (UserModule.globals m)) m) h (hf (UserModule.globals m) (grind (module-at ms j h, e)))
+  | none ↦ λ e. h ] refl
+
+pub module_assign-valid : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → ValidP (pr.module_assign k n v p)
+module_assign-valid k n v p hv h = elim (eqb k 0) as (λ c. ValidP (cond c
+    (pr.bump (pr.moves n (pr.untyped (some v)) (globals_of p)) (pr.set_globals (pr.assign (pr.stamp p) n v (globals_of p)) p))
+    (cond (ltb k 3) p (pr.bump (pr.user_moves (k - 3) n (pr.untyped (some v)) (modules_of p)) (pr.set_modules (pr.user_assign (pr.stamp p) (k - 3) n v (modules_of p)) p))))) [
+  | true ↦ bump-valid (pr.moves n (pr.untyped (some v)) (globals_of p)) (pr.set_globals (pr.assign (pr.stamp p) n v (globals_of p)) p) (set_kind-fit (pr.stamp p) n (pr.untyped (some v)) (globals_of p) hv h.0, h.1)
+  | false ↦ elim (ltb k 3) as (λ c. ValidP (cond c p
+        (pr.bump (pr.user_moves (k - 3) n (pr.untyped (some v)) (modules_of p)) (pr.set_modules (pr.user_assign (pr.stamp p) (k - 3) n v (modules_of p)) p)))) [
+      | true ↦ h
+      | false ↦ bump-valid (pr.user_moves (k - 3) n (pr.untyped (some v)) (modules_of p)) (pr.set_modules (pr.user_assign (pr.stamp p) (k - 3) n v (modules_of p)) p) (h.0, (h.1.0, (user_set-fit (modules_of p) (k - 3) (pr.assign (pr.stamp p) n v) (λ gs hg. set_kind-fit (pr.stamp p) n (pr.untyped (some v)) gs hv hg) h.1.1.0, h.1.1.1))) ] ]
+
+pub module_declare-valid : (k : ℕ) (n : List ℕ) (s : Bool) (p : Process) → ValidP p → ValidP (pr.module_declare k n s p)
+module_declare-valid k n s p h = elim (eqb k 0) as (λ c. ValidP (cond c
+    (pr.bump (pr.declare_moves n s (globals_of p)) (pr.set_globals (pr.declare (pr.stamp p) n s (globals_of p)) p))
+    (cond (ltb k 3) p (pr.bump (pr.user_declare_moves (k - 3) n s (modules_of p)) (pr.set_modules (pr.user_declare (pr.stamp p) (k - 3) n s (modules_of p)) p))))) [
+  | true ↦ bump-valid (pr.declare_moves n s (globals_of p)) (pr.set_globals (pr.declare (pr.stamp p) n s (globals_of p)) p) (declare-fit (pr.stamp p) n s (globals_of p) h.0, h.1)
+  | false ↦ elim (ltb k 3) as (λ c. ValidP (cond c p
+        (pr.bump (pr.user_declare_moves (k - 3) n s (modules_of p)) (pr.set_modules (pr.user_declare (pr.stamp p) (k - 3) n s (modules_of p)) p)))) [
+      | true ↦ h
+      | false ↦ bump-valid (pr.user_declare_moves (k - 3) n s (modules_of p)) (pr.set_modules (pr.user_declare (pr.stamp p) (k - 3) n s (modules_of p)) p) (h.0, (h.1.0, (user_set-fit (modules_of p) (k - 3) (pr.declare (pr.stamp p) n s) (declare-fit (pr.stamp p) n s) h.1.1.0, h.1.1.1))) ] ]
+
+pub module_set_kind-valid : (i : ℕ) (n : List ℕ) (k : BindingKind) (p : Process) → fits_k k ≡ true → ValidP p → ValidP (pr.module_set_kind i n k p)
+module_set_kind-valid i n k p hk h = elim (eqb i 1) as (λ c. ValidP (cond c
+    (pr.bump (pr.moves n k (base_globals_of p)) (pr.set_base_globals (pr.set_kind (pr.stamp p) n k (base_globals_of p)) p))
+    (elim (user_at i (modules_of p)) [
+      | some m ↦ pr.bump (pr.moves n k (UserModule.globals m)) (pr.set_modules (pr.user_set_kind (pr.stamp p) (i - 3) n k (modules_of p)) p)
+      | none ↦ pr.bump (pr.moves n k (globals_of p)) (pr.set_globals (pr.set_kind (pr.stamp p) n k (globals_of p)) p)
+    ]))) [
+  | true ↦ bump-valid (pr.moves n k (base_globals_of p)) (pr.set_base_globals (pr.set_kind (pr.stamp p) n k (base_globals_of p)) p) (h.0, (set_kind-fit (pr.stamp p) n k (base_globals_of p) hk h.1.0, h.1.1))
+  | false ↦ elim (user_at i (modules_of p)) as (λ o. ValidP (elim o [
+      | some m ↦ pr.bump (pr.moves n k (UserModule.globals m)) (pr.set_modules (pr.user_set_kind (pr.stamp p) (i - 3) n k (modules_of p)) p)
+      | none ↦ pr.bump (pr.moves n k (globals_of p)) (pr.set_globals (pr.set_kind (pr.stamp p) n k (globals_of p)) p) ])) [
+      | some m ↦ bump-valid (pr.moves n k (UserModule.globals m)) (pr.set_modules (pr.user_set_kind (pr.stamp p) (i - 3) n k (modules_of p)) p) (h.0, (h.1.0, (user_set-fit (modules_of p) (i - 3) (pr.set_kind (pr.stamp p) n k) (λ gs hg. set_kind-fit (pr.stamp p) n k gs hk hg) h.1.1.0, h.1.1.1)))
+      | none ↦ bump-valid (pr.moves n k (globals_of p)) (pr.set_globals (pr.set_kind (pr.stamp p) n k (globals_of p)) p) (set_kind-fit (pr.stamp p) n k (globals_of p) hk h.0, h.1) ] ]
+
+pub module_define_const-valid : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → ValidP (pr.module_define_const k n v p)
+module_define_const-valid k n v p hv h = module_set_kind-valid k n (constant v) p hv h
+
+pub module_put_initial-valid : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → fits v ≡ true → ValidP p → ValidP (pr.module_put_initial k n v p)
+module_put_initial-valid k n v p hv h = elim (eqb k 1) as (λ c. ValidP (cond c
+    (pr.set_base_globals (pr.put_initial n v (base_globals_of p)) p)
+    (elim (user_at k (modules_of p)) [
+      | some m ↦ pr.set_modules (set (modules_of p) (k - 3) (pr.with_user_globals (pr.put_initial n v (UserModule.globals m)) m)) p
+      | none ↦ pr.set_globals (pr.put_initial n v (globals_of p)) p ]))) [
+  | true ↦ (h.0, (put_initial-fit n v (base_globals_of p) hv h.1.0, h.1.1))
+  | false ↦ elim (user_at k (modules_of p)) as (λ o. user_at k (modules_of p) ≡ o → ValidP (elim o [
+      | some m ↦ pr.set_modules (set (modules_of p) (k - 3) (pr.with_user_globals (pr.put_initial n v (UserModule.globals m)) m)) p
+      | none ↦ pr.set_globals (pr.put_initial n v (globals_of p)) p ])) [
+      | some m ↦ λ e. (h.0, (h.1.0, (set_module-fit (modules_of p) (k - 3) (pr.with_user_globals (pr.put_initial n v (UserModule.globals m)) m) h.1.1.0
+          (put_initial-fit n v (UserModule.globals m) hv (grind (user_module-fit p k h, e))), h.1.1.1)))
+      | none ↦ λ e. (put_initial-fit n v (globals_of p) hv h.0, h.1) ] refl ]
+
+-- ---- Modules made, entered and left
+
+-- What makes or enters a module answers a number or a refusal.
+abbrev pub KeepsP : {A : Type 0} → A × Process → Type 0
+KeepsP r = ValidP r.1
+
+pub add_module-valid : (p : Process) (m : UserModule) → fits_gs (UserModule.globals m) ≡ true → ValidP p → ValidP (pr.set_modules (modules_of p ++ (m ∷ [])) p)
+add_module-valid p m hm h = (h.0, (h.1.0, (append-modules (modules_of p) m h.1.1.0 hm, h.1.1.1)))
+
+pub new_module-valid : (n : List ℕ) (par : ℕ) (bare : Bool) (p : Process) → ValidP p → ValidP (pr.new_module n par bare p).1
+new_module-valid n par bare p h = grind (h, add_module-valid p)
+
+pub new_root-valid : (n : List ℕ) (p : Process) → ValidP p → ValidP (pr.new_root n p).1
+new_root-valid n p h = grind (h, add_module-valid p)
+
+pub enter_root-valid : (n : List ℕ) (p : Process) → ValidP p → GoodE (pr.enter_root n p)
+enter_root-valid n p h = grind (h, new_root-valid n p h)
+
+pub enter_child-valid : (n : List ℕ) (bare : Bool) (p : Process) → ValidP p → GoodE (pr.enter_child n bare p)
+enter_child-valid n bare p h = grind (h, new_module-valid n (Process.current p) bare p h, module_define_const-valid)
+
+pub enter_module-valid : (n : List ℕ) (bare : Bool) (p : Process) → ValidP p → GoodE (pr.enter_module n bare p)
+enter_module-valid n bare p h = grind (enter_root-valid n p h, enter_child-valid n bare p h)
+
+pub include_into-fit : (p : Process) → ValidP p → fits_ov (md.include_into p) ≡ true
+include_into-fit p h = elim (find (bytes "IncludeInto") (base_globals_of p)) as (λ o. find (bytes "IncludeInto") (base_globals_of p) ≡ o → fits_ov (elim o [
+      | some k ↦ elim (held k) [
+          | some t ↦ d.new_of (Defs.store (defs_of p)) (Defs.decls (defs_of p)) (t ∷ module_v (Process.current p) (pr.module_shown (Process.current p) p) ∷ [])
+          | none ↦ none ]
+      | none ↦ none ]) ≡ true) [
+  | some k ↦ λ e. grind only (held-fit k (grind (find-fit (bytes "IncludeInto") (base_globals_of p) h.1.0, e)), new_of-fit (Defs.store (defs_of p)) (Defs.decls (defs_of p)), h.1.1.1.1)
+  | none ↦ λ e. refl ] refl
+
+pub standard_imports-valid : (p : Process) → ValidP p → ValidP (md.standard_imports p)
+standard_imports-valid p h = grind (h, include_into-fit p h, module_put_initial-valid)
+
+pub entered-valid : (bare : Bool) (r : Option Exception × Process) → GoodE r
+    → GoodE (elim r.0 [ | none ↦ (none, cond bare r.1 (md.standard_imports r.1)) | some x ↦ (some x, r.1) ])
+entered-valid true (none, p) h = h
+entered-valid false (none, p) h = (refl, standard_imports-valid p h.1)
+entered-valid bare (some x, p) h = h
+
+pub enter_standard-valid : (n : List ℕ) (bare : Bool) (p : Process) → ValidP p → GoodE (md.enter_standard n bare p)
+enter_standard-valid n bare p h = entered-valid bare (pr.enter_module n bare p) (enter_module-valid n bare p h)
+
+-- ---- `export`, `public` and `using`
+
+-- A user module changed, its bindings kept.
+pub keep_module-valid : (p : Process) (k : ℕ) (m n : UserModule) → user_at k (modules_of p) ≡ some m → UserModule.globals n ≡ UserModule.globals m → ValidP p
+    → ValidP (pr.set_modules (set (modules_of p) (k - 3) n) p)
+keep_module-valid p k m n e en h = (h.0, (h.1.0, (set_module-fit (modules_of p) (k - 3) n h.1.1.0 (grind (en, e, user_module-fit p k h)), h.1.1.1)))
+
+pub cur_set_publics-valid : (ps : List (List ℕ × Bool)) (p : Process) → ValidP p → ValidP (pr.cur_set_publics ps p)
+cur_set_publics-valid ps p h = grind (h, keep_module-valid p (Process.current p))
+
+pub declare_public-valid : (x : Bool) (ns : List (List ℕ)) (p : Process) → ValidP p → ValidP (pr.declare_public x ns p).1
+declare_public-valid x ns p h = grind (cur_set_publics-valid (pr.declare_all (pr.cur_name p) ns x (pr.module_publics (Process.current p) p)).1 p h, bump-valid)
+
+pub cur_unbare-valid : (p : Process) → ValidP p → ValidP (pr.cur_unbare p)
+cur_unbare-valid p h = grind (h, keep_module-valid p (Process.current p))
+
+pub add_using-valid : (v : Bool) (k : ℕ) (p : Process) → ValidP p → ValidP (pr.add_using v k p)
+add_using-valid v k p h = grind (h, cur_unbare-valid p h, keep_module-valid p k, bump-valid)
+
+-- ---- What a global answers
+
+pub past-own : (xs : List ℕ) (k : ℕ) → length xs ≤ k → get_or xs k 0 ≡ 0
+past-own [] k h = refl
+past-own (x ∷ xs) zero h = absurd (grind (h))
+past-own (x ∷ xs) (suc k) h = past-own xs k (grind (h))
+
+-- A builtin function's declaration comes after the builtin types'.
+pub fn-own : (k : ℕ) → own (builtins-COUNT + k - 1) ≡ false
+unfolding own
+fn-own zero = refl
+fn-own (suc k) = ap (λ t. eqb t 10) (past-own builtins-FLAGS (builtins-COUNT + suc k - 1) (grind))
+
+pub fn_of_op-fit : (k : ℕ) → fits_ov (b.fn_of_op k) ≡ true
+fn_of_op-fit k = grind (fn-own k)
+
+pub intrinsic_of-fit : (n : List ℕ) → fits_ov (b.intrinsic_of n) ≡ true
+unfolding b.intrinsic_of own
+intrinsic_of-fit n = grind
+
+pub core_fn_of-fit : (n : List ℕ) → fits_ov (b.core_fn_of n) ≡ true
+unfolding b.core_fn_of
+core_fn_of-fit n = grind (fn_of_op-fit (b.op_of n))
+
+pub head_value-fit : (n : List ℕ) → fits_ov (pm.head_value n) ≡ true
+head_value-fit n = grind
+
+pub type_or-fit : (o : Option (ℕ × List ℕ)) (c : Bool) (v : Option Value) → fits_ov v ≡ true
+    → fits_ov (elim o [ | some t ↦ some (typ (ty_a t.0) t.1) | none ↦ cond c (some pm.named_head) v ]) ≡ true
+type_or-fit (some t) c v h = refl
+type_or-fit none true v h = refl
+type_or-fit none false v h = h
+
+pub base_type-fit : (n : List ℕ) → fits_ov (pm.base_type n) ≡ true
+base_type-fit n = type_or-fit _ (same n (bytes "NamedTuple")) (pm.head_value n) (head_value-fit n)
+
+pub else-fit : (o r : Option Value) → fits_ov o ≡ true → fits_ov r ≡ true → fits_ov (elim o [ | some v ↦ some v | none ↦ r ]) ≡ true
+else-fit (some v) r h k = h
+else-fit none r h k = k
+
+pub ok_or-fit : (o : Option Value) (r : Outcome) → fits_ov o ≡ true → fits_o r ≡ true → fits_o (elim o [ | some v ↦ ok v | none ↦ r ]) ≡ true
+ok_or-fit (some v) r h k = h
+ok_or-fit none r h k = k
+
+pub core_type-fit : (n : List ℕ) → fits_ov (pm.core_type n) ≡ true
+core_type-fit n = grind (base_type-fit n)
+
+pub core_value-fit : (n : List ℕ) → fits_ov (md.core_value n) ≡ true
+core_value-fit n = else-fit (pm.core_type n) _ (core_type-fit n) (else-fit (b.core_type_of n) _ (grind) (else-fit (b.intrinsic_of n) _ (intrinsic_of-fit n) (core_fn_of-fit n)))
+
+pub core_name-fit : (n : List ℕ) → fits_o (md.core_name n) ≡ true
+core_name-fit n = grind (core_value-fit n)
+
+pub unknown_base-fit : (c e : Bool) (n : List ℕ) → fits_o (cond c (thrown (refused 2500)) (cond e (thrown (refused 2518)) (thrown (undef_var_error n main_scope)))) ≡ true
+unknown_base-fit true e n = refl
+unknown_base-fit false true n = refl
+unknown_base-fit false false n = refl
+
+pub base_value-fit : (n : List ℕ) → fits_o (md.base_value n) ≡ true
+base_value-fit n = cond-fit1 (same n (bytes "nothing")) _ _ refl (cond-fit1 (same n (bytes "Inf")) (ok (float (of_bits binary64 9218868437227405312))) _ refl
+  (cond-fit1 (same n (bytes "NaN")) (ok (float (of_bits binary64 9221120237041090560))) _ refl (ok_or-fit (pm.base_type n) _ (base_type-fit n)
+    (cond-fit1 (eqb (b.op_of n) 0 || md.hidden_core n) _ _ (unknown_base-fit (is_base_export n) (is_base_public n) n) (ok_or-fit (b.fn_of_op (b.op_of n)) (thrown (refused 2501)) (fn_of_op-fit (b.op_of n)) refl)))))
+
+pub base_name-fit : (n : List ℕ) → fits_o (md.base_name n) ≡ true
+base_name-fit n = grind (base_value-fit n)
+
+pub base_found-fit : (n : List ℕ) (k : Option BindingKind) → fits_ok k ≡ true → fits_o (md.base_found n k) ≡ true
+base_found-fit n k hk = grind (hk, base_name-fit n, held-fit)
+
+pub base_read-fit : (bg : List Global) (n : List ℕ) → fits_gs bg ≡ true → fits_o (md.base_read bg n) ≡ true
+base_read-fit bg n h = base_found-fit n (find n bg) (find-fit n bg h)
+
+pub base_seen-fit : (bg : List Global) (n : List ℕ) → fits_gs bg ≡ true → fits_o (md.base_seen bg n) ≡ true
+base_seen-fit bg n h = grind (base_read-fit bg n h, base_name-fit n)
+
+pub held_there-fit : (o : Outcome) → fits_o o ≡ true → fits_o (md.held_there o) ≡ true
+held_there-fit o h = grind (h)
+
+pub core_get-fit : (n : List ℕ) → fits_o (md.core_get n) ≡ true
+core_get-fit n = grind (core_name-fit n)
+
+pub core_sub_from-fit : (i : ℕ) (n : List ℕ) (us : List UserModule) → fits_ov (md.core_sub_from i n us) ≡ true
+core_sub_from-fit i n [] = refl
+core_sub_from-fit i n (m ∷ ms) = grind (core_sub_from-fit (suc i) n ms)
+
+pub core_read-fit : (n : List ℕ) (us : List UserModule) → fits_o (md.core_read n us) ≡ true
+core_read-fit n us = grind (core_sub_from-fit 0 n us, core_get-fit n)
+
+-- What a binding that was found holds, or a refusal.
+pub taken-fit : (k : Option BindingKind) (o : Outcome) (f : BindingKind → Outcome) → fits_ok k ≡ true → fits_o o ≡ true → ((b : BindingKind) → fits_o (f b) ≡ true)
+    → fits_o (elim k [ | some b ↦ elim (held b) [ | some v ↦ ok v | none ↦ f b ] | none ↦ o ]) ≡ true
+taken-fit (some b) o f hk ho hf = grind (held-fit b hk, hf b)
+taken-fit none o f hk ho hf = ho
+
+pub import_user-fit : (l : Option (ℕ × ℕ)) (m : List ℕ) (u : UserModule) → fits_gs (UserModule.globals u) ≡ true
+    → fits_o (elim (pr.seen_kind (md.look_of l m (UserModule.globals u))) [
+        | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown (refused 4113) ]
+        | none ↦ cond (pr.backdated (md.look_of l m (UserModule.globals u))) (thrown (refused 4126)) (cond (md.is_sys u) (thrown (refused 4119)) (thrown (refused 4113)))
+      ]) ≡ true
+import_user-fit l m u h = taken-fit (pr.seen_kind (md.look_of l m (UserModule.globals u)))
+  (cond (pr.backdated (md.look_of l m (UserModule.globals u))) (thrown (refused 4126)) (cond (md.is_sys u) (thrown (refused 4119)) (thrown (refused 4113))))
+  (λ b. thrown (refused 4113)) (look_of-fit l m (UserModule.globals u) h) (grind) (λ b. refl)
+
+pub import_read-fit : (l : Option (ℕ × ℕ)) (j : ℕ) (m : List ℕ) (us : List UserModule) (bg : List Global) → fits_ms us ≡ true → fits_gs bg ≡ true
+    → fits_o (md.import_read l j m us bg) ≡ true
+import_read-fit l j m us bg hu hb = grind (held_there-fit (md.base_read bg m) (base_read-fit bg m hb), held_there-fit (md.core_read m us) (core_read-fit m us), user_at-fit j us hu, import_user-fit l m)
+
+pub imp_value-fit : (l : Option (ℕ × ℕ)) (k : BindingKind) (us : List UserModule) (bg : List Global) → fits_ms us ≡ true → fits_gs bg ≡ true
+    → fits_o (md.imp_value l k us bg) ≡ true
+imp_value-fit l k us bg hu hb = grind (import_read-fit l, hu, hb)
+
+pub missing-fit : (c : Bool) (n : List ℕ) (k : BindingKind) → fits_x (cond c (pr.unbound_error n k) (md.hinted k)) ≡ true
+missing-fit true n k = grind
+missing-fit false n k = grind
+
+pub main_found-fit : (n : List ℕ) (k : Option BindingKind) (bg : List Global) → fits_ok k ≡ true → fits_gs bg ≡ true → fits_o (md.main_found n k bg) ≡ true
+main_found-fit n k bg hk hb = taken-fit k (md.base_seen bg n)
+  (λ k. cond (pr.is_imported k) (md.imp_value none k [] bg) (thrown (cond (md.base_lacks bg n) (pr.unbound_error n k) (md.hinted k)))) hk (base_seen-fit bg n hb)
+  (λ k. cond-fit1 (pr.is_imported k) (md.imp_value none k [] bg) (thrown (cond (md.base_lacks bg n) (pr.unbound_error n k) (md.hinted k))) (imp_value-fit none k [] bg refl hb) (missing-fit (md.base_lacks bg n) n k))
+
+pub bare_unbound-fit : (n : List ℕ) → fits_o (md.bare_unbound n) ≡ true
+bare_unbound-fit n = grind (base_name-fit n)
+
+pub bare_found-fit : (n : List ℕ) (k : Option BindingKind) → fits_ok k ≡ true → fits_o (md.bare_found n k) ≡ true
+bare_found-fit n k hk = taken-fit k (md.bare_unbound n)
+  (λ k. cond (pr.is_imported k) (md.imp_value none k [] []) (thrown (cond (md.base_lacks [] n) (pr.unbound_error n k) (md.hinted k)))) hk (bare_unbound-fit n)
+  (λ k. cond-fit1 (pr.is_imported k) (md.imp_value none k [] []) (thrown (cond (md.base_lacks [] n) (pr.unbound_error n k) (md.hinted k))) (imp_value-fit none k [] [] refl refl) (missing-fit (md.base_lacks [] n) n k))
+
+pub offered-fit : (l : Option (ℕ × ℕ)) (n : List ℕ) (us : List UserModule) (j : ℕ) (s : List ℕ) → fits_ms us ≡ true → fits_o (md.offered l n us j s) ≡ true
+offered-fit l n us j s hu = elim (get_elem? us j) as (λ o. get_elem? us j ≡ o → fits_o (elim o [
+      | some m ↦ elim (pr.seen_kind (md.look_of l n (UserModule.globals m))) [
+          | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown (undef_var_error n (implicit_scope s 0)) ]
+          | none ↦ cond (pr.backdated (md.look_of l n (UserModule.globals m))) (thrown (refused 4126)) (thrown (refused 4105)) ]
+      | none ↦ thrown (refused 4105) ]) ≡ true) [
+  | some m ↦ λ e. taken-fit (pr.seen_kind (md.look_of l n (UserModule.globals m))) (cond (pr.backdated (md.look_of l n (UserModule.globals m))) (thrown (refused 4126)) (thrown (refused 4105)))
+      (λ b. thrown (undef_var_error n (implicit_scope s 0))) (look_of-fit l n (UserModule.globals m) (grind (module-at us j hu, e))) (grind) (λ b. refl)
+  | none ↦ λ e. refl ] refl
+
+pub ambiguous-fit : (bare : Bool) (n s : List ℕ) (bg : List Global) → fits_o (md.ambiguous bare n s bg) ≡ true
+ambiguous-fit true n s bg = refl
+ambiguous-fit false n s bg = cond-fit1 (md.base_lacks bg n) (thrown (undef_var_error n (implicit_scope s 1))) (thrown (undef_var_error n (implicit_scope s 2))) refl refl
+
+pub used_read-fit : (l : Option (ℕ × ℕ)) (n : List ℕ) (c : ℕ) (us : List UserModule) (bg : List Global) (bare : Bool) (s : List ℕ) (fb : Outcome) → fits_ms us ≡ true → fits_o fb ≡ true
+    → fits_o (md.used_read l n c us bg bare s fb) ≡ true
+used_read-fit l n c us bg bare s fb hu hf =
+  let x = cond (eqb (md.offers n c us).1 1 && (not (md.sees_too bare n) || (not bare && md.offers_base n us (md.offers n c us).0 bg)))
+      (md.offered l n us (md.offers n c us).0 s) (md.ambiguous bare n s bg) in
+  cond-fit1 (md.offers n c us).2 (thrown (refused 4105)) (cond (eqb (md.offers n c us).1 0) fb x) refl
+    (cond-fit1 (eqb (md.offers n c us).1 0) fb x hf
+      (cond-fit1 (eqb (md.offers n c us).1 1 && (not (md.sees_too bare n) || (not bare && md.offers_base n us (md.offers n c us).0 bg)))
+        (md.offered l n us (md.offers n c us).0 s) (md.ambiguous bare n s bg) (offered-fit l n us (md.offers n c us).0 s hu) (ambiguous-fit bare n s bg)))
+
+pub seen_found-fit : (l : Option (ℕ × ℕ)) (n : List ℕ) (k : Option BindingKind) (c : ℕ) (us : List UserModule) (bg : List Global) (s : List ℕ) → fits_ok k ≡ true → fits_ms us ≡ true
+    → fits_gs bg ≡ true → fits_o (md.seen_found l n k c us bg s) ≡ true
+seen_found-fit l n (some k) c us bg s hk hu hb = grind (imp_value-fit l k us bg hu hb, main_found-fit n (some k) bg hk hb)
+seen_found-fit l n none c us bg s hk hu hb = used_read-fit l n c us bg false s (md.main_found n none bg) hu (main_found-fit n none bg refl hb)
+
+pub bare_seen_found-fit : (l : Option (ℕ × ℕ)) (n : List ℕ) (k : Option BindingKind) (c : ℕ) (us : List UserModule) (s : List ℕ) → fits_ok k ≡ true → fits_ms us ≡ true
+    → fits_o (md.bare_seen_found l n k c us s) ≡ true
+bare_seen_found-fit l n (some k) c us s hk hu = grind (imp_value-fit l k us [] hu refl, bare_found-fit n (some k) hk)
+bare_seen_found-fit l n none c us s hk hu = used_read-fit l n c us [] true s (md.bare_found n none) hu (bare_found-fit n none refl)
+
+pub in_module-fit : (s : List ℕ) (o : Outcome) → fits_o o ≡ true → fits_o (md.in_module s o) ≡ true
+in_module-fit s o h = grind (h)
+
+pub user_found-fit : (l : Option (ℕ × ℕ)) (k : ℕ) (m : UserModule) (n : List ℕ) (f : Option BindingKind) (us : List UserModule) (bg : List Global) → fits_ok f ≡ true → fits_ms us ≡ true
+    → fits_gs bg ≡ true → fits_o (md.user_found l k m n f us bg) ≡ true
+user_found-fit l k m n f us bg hf hu hb = cond-fit1 (md.sys_found m n f) (thrown (refused 4119)) _ refl (in_module-fit (UserModule.shown m)
+  (cond (UserModule.bare m) (md.bare_seen_found l n f k us (UserModule.shown m)) (md.seen_found l n f k us bg (UserModule.shown m)))
+  (cond-fit1 (UserModule.bare m) (md.bare_seen_found l n f k us (UserModule.shown m)) (md.seen_found l n f k us bg (UserModule.shown m))
+    (bare_seen_found-fit l n f k us (UserModule.shown m) hf hu) (seen_found-fit l n f k us bg (UserModule.shown m) hf hu hb)))
+
+pub fresh_or-fit : (l : Option (ℕ × ℕ)) (s : Seen) (o : Outcome) → fits_o o ≡ true → fits_o (md.fresh_or l s o) ≡ true
+fresh_or-fit l s o h = grind (h)
+
+pub main_from-fit : (l : Option (ℕ × ℕ)) (n : List ℕ) (gs : List Global) (us : List UserModule) (bg : List Global) → fits_gs gs ≡ true → fits_ms us ≡ true → fits_gs bg ≡ true
+    → fits_o (md.main_from l n gs us bg) ≡ true
+main_from-fit l n gs us bg hg hu hb = fresh_or-fit l (md.look_of l n gs) (md.seen_found l n (pr.seen_kind (md.look_of l n gs)) 0 us bg (bytes "Main"))
+  (seen_found-fit l n (pr.seen_kind (md.look_of l n gs)) 0 us bg (bytes "Main") (look_of-fit l n gs hg) hu hb)
+
+pub module_user-fit : (l : Option (ℕ × ℕ)) (k : ℕ) (n : List ℕ) (m : UserModule) (us : List UserModule) (bg : List Global) → fits_gs (UserModule.globals m) ≡ true → fits_ms us ≡ true
+    → fits_gs bg ≡ true → fits_o (md.fresh_or l (md.look_of l n (UserModule.globals m)) (md.user_found l k m n (pr.seen_kind (md.look_of l n (UserModule.globals m))) us bg)) ≡ true
+module_user-fit l k n m us bg hm hu hb = fresh_or-fit l (md.look_of l n (UserModule.globals m)) (md.user_found l k m n (pr.seen_kind (md.look_of l n (UserModule.globals m))) us bg)
+  (user_found-fit l k m n (pr.seen_kind (md.look_of l n (UserModule.globals m))) us bg (look_of-fit l n (UserModule.globals m) hm) hu hb)
+
+pub known-fit : (o : Outcome) → fits_o o ≡ true → fits_o (md.known o) ≡ true
+known-fit o h = grind (h)
+
+pub module_from-fit : (l : Option (ℕ × ℕ)) (k : ℕ) (n : List ℕ) (gs : List Global) (us : List UserModule) (bg : List Global) → fits_gs gs ≡ true → fits_ms us ≡ true → fits_gs bg ≡ true
+    → fits_o (md.module_from l k n gs us bg) ≡ true
+module_from-fit l k n gs us bg hg hu hb = grind only (main_from-fit l n gs us bg hg hu hb,
+  fresh_or-fit l (md.look_of l n bg) (md.known (md.base_found n (pr.seen_kind (md.look_of l n bg)))) (known-fit (md.base_found n (pr.seen_kind (md.look_of l n bg))) (base_found-fit n (pr.seen_kind (md.look_of l n bg)) (look_of-fit l n bg hb))),
+  core_read-fit n us, user_at-fit k us hu, module_user-fit l k n, hu, hb)
