@@ -11,6 +11,12 @@
  * unassigned or separator character, but the space. */
 const PRINTABLE = /^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$/u;
 
+/** Python's `Path.suffix` of a file name: from its last dot, unless the name starts or ends there. */
+export function pySuffix(name: string): string {
+  const i = name.lastIndexOf(".");
+  return i > 0 && i < name.length - 1 ? name.slice(i) : "";
+}
+
 /** Python's `repr` of a string. */
 export function pyRepr(s: string): string {
   const quote = s.includes("'") && !s.includes('"') ? '"' : "'";
