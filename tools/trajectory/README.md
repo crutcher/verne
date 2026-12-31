@@ -86,8 +86,9 @@ The **Plan** tab draws the two-pass planner's reasons (#3382; [docs/PLANNING.md]
 ## Base and stdlib coverage
 
 The **coverage map** (#2541, #2862) is a roll-up treemap of the corpus's **libraries** (Base, each
-stdlib package; later, packages and their dependencies, #3829, #4010), their folders and their files.
-A library is in one or more **sets** (`base`, `stdlib`; later more): the maintainer, 2026-12-30, "treat
+stdlib package, and the corpus's packages outside Julia's tree with their dependencies, #4082), their
+folders and their files. A library is in one or more **sets** (`base`, `stdlib`, and the packages' own:
+`algebraicjulia`, `aj-core`, `aj-light`, `picked`, `deps`): the maintainer, 2026-12-30, "treat
 `stdlib` as a set-selector operation over libraries that we may add more to". So the top level is
 every library side by side, with no `stdlib` box; each library's box carries a tag for each set it is
 in, said in its label too. A row of toggles above the map, one per set, all on at first, chooses the
@@ -127,7 +128,8 @@ for a library its sets and the module it is lowered as, and its tests by verdict
 errs, not extracted, in the expected-pass set) with its test files linked at the tests' Julia commit,
 or for a group the refusal blockers that stop the most of its tests, linked to their issues. A file
 links to its source at the map's Julia commit, except in a stdlib package fetched from outside Julia's
-tree (the export's `packages`, `external`). A gap with no detector is *unclassified*; a gap that has a
+tree (the export's `packages`, `external`), and in a corpus package, whose files link into its
+repository at its pinned commit, and whose detail names its version and commit (`pin`). A gap with no detector is *unclassified*; a gap that has a
 refusal code (#2544's `not supported by verne yet [RN]`) shows it beside its name. A finder dims the
 boxes that neither match nor hold or sit in a match. There is no list of the test runs (the maintainer,
 2026-12-30): the detail holds them. The header says when each was measured, at which Verne commit,
@@ -144,14 +146,15 @@ refusal code or exception, the place and its statement). A tile counts the packa
 
 The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/design/base-inventory.md),
 [docs/design/stdlib-inventory.md](../../docs/design/stdlib-inventory.md)), exported per file by
-`bun tools/typescript/src/inventory.ts coverage base stdlib` into `docs/design/inventory-coverage.json`, which
+`bun tools/typescript/src/inventory.ts coverage base stdlib packages` into `docs/design/inventory-coverage.json`, which
 `trajectory.ts --coverage` reads into `trajectory.json`'s `coverage` (`libraryView`): `sets` (each its
 `id`, `name`, the `module` its libraries are lowered as, its `libraries` count and what it didn't
 measure) and `libraries`, a flat list, each with its `sets`, `module`, statements and those that
 lower, `ladder` (its load rung, and its tests' rung or null; a library's and a folder's roll up their
-files), `tests`, a stdlib package's `reach` and `external`, its `folders` (each `name`, `path`, the same
+files), `tests`, a stdlib package's `reach` and `external`, a corpus package's `pin`, its `folders` (each `name`, `path`, the same
 counts and its `files`) and its own `files`. An export root with `packages` (the stdlib) gives a
-library per package; any other (Base) is one library. The corpus's own export (#4010's `corpus.json`,
+library per package; any other (Base) is one library. A root whose packages name their own sets (the
+export's `sets`, from tests/conformance/corpus/packages.tsv) gives those sets in place of its id. The corpus's own export (#4010's `corpus.json`,
 #4026) is to have the same libraries and sets. A file that doesn't parse clean carries its parse errors in the export (a seventh item;
 -1 when the parser gave no answer), and is *not parsed* on the ladder; today every file parses. Without `--coverage` the section
 is hidden. Measuring again takes an hour or more and is done when the inventory pages are
