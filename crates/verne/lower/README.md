@@ -498,7 +498,7 @@ The refinement theorem relates the code to `reval`. These proofs relate `reval` 
   - Premises: each statement is M4 (`StmtOk`, within `lower-refines`' size bounds), and an inner `toplevel` is not empty (`NestOk`).
 - **`prog-runs`:** the statements run in turn, against `evalS`, `eval` per statement, as Julia's `include` runs them.
 - **`m4-lowers`:** one statement. It composes `lower-refines` with `corr` through `resolve-flat`: an M4 statement resolves with every name a global, and with no error or warning.
-- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output).
+- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output). `eval`'s side is its state beside the binding's at the stream instance (`State × e.Streams`, #3852): reval's replies past the trace's events, and its asks with the heap's length.
 
 **The forms' correspondences (`StepRel`).**
 
@@ -515,7 +515,7 @@ Calls with keywords (#2046, option B): `eval` builds and interns the keywords' N
 
 **Supporting results.**
 - **`supp-m4`:** every translation meets `lower-refines`' premise.
-- **`eval-mono` (`EvalFuel.antt`):** wherever `eval f` doesn't run out of fuel, `eval g` with `g ≥ f` is the same. Each combinator passes an exception out.
+- **`eval-mono` (`EvalFuel.antt`):** wherever `eval f` doesn't run out of fuel, `eval g` with `g ≥ f` is the same, over any binding (`fa : Answers S`, #3852). Each combinator passes an exception out.
 
 **Found by these proofs:** `eval` required a chain's last comparison to give a `Bool`. Julia returns it as it is (#499).
 

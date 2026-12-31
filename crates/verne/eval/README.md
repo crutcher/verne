@@ -178,6 +178,10 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `Anchored`, `anchored-none`, `Steady`, `steady-closed`, `steady-of`, `steady-s_step` | Every open handler's world is the frame's version (`Anchored`; so with none open). `Steady`: the version kept and the handlers anchored if they were, a preorder; a `frame_only` statement's step is steady (`enter` opens a handler at the running world). |
 | `told_m-steady`, `returned_from-steady`, `run_called-steady`, `answered-steady`, `run_control-steady`, `step_with-steady`, `LocalIn` | A step's telling, a callee's run (the caller's frame given back) and an answer delivered in the frame (`LocalIn`) are steady. |
 | `catch-steady`, `caught-steady`, `WorldAt`, `has-world` | **`world_stable` from each step**: a catch from anchored handlers goes back to the frame's version; so bodies whose statements are `frame_only`, their controls' destinations in the frame, keep the version from an anchored start. Nothing is asked of the bodies called. |
+| `AllocOnly`, `HeapGrew`, `definitions`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (the store but the heap, and the current module). |
+| `alloconly-untold`, `alloconly-newonly`, `effectfree-quiet`, `effectfree-asksnew` | `effect_free` is `quiet` and `AsksNew`. |
+| `heapgrew-closed`, `freefrom-closed`, `closed-then`, `lift-rel`, `lift-effectfree` | `HeapGrew` and `FreeFrom` are preorders; `lift-rel` lifts any preorder on states through calls (`lift-kept`, `lift-logged`, `lift-footprint` have its shape). |
+| `MachFree`, `told_m-free`, `run_control-free`, `answered-free`, `catch-process`, `step_with-free`, `RunsFree`, `has-effectfree` | **`effect_free` from each step**: the bodies `B`, which every call stays in, when each step writes no event, on the machine only grows the heap and defines nothing (`MachFree`), and asks for nothing but a new cell delivered in the frame. A catch moves the frame alone (`catch-process`). |
 | `Gives`, `Yields`, `yields-bind`, `yields-plain`, `local-s_step`, `told_m-gives`, `has-world-frame` | An action's values in `X`, through a sequence; a `frame_only` statement's controls go to the frame (`LocalIn`), so **`world_stable` from `frame_only` alone**. |
 | `Somes`, `every-take`, `every-get` | `Every` of a prefix, and of an element got. |
 | `cell_at`, `grant_of`, `Ungrants`, `WroteOnly`, `Footprint`, `wroteonly-closed`, `every-split`, `lift-footprint` | `footprint`: every cell not granted in the call's exchanges is as it was, a preorder; through calls as `lift-logged`. |
@@ -523,19 +527,30 @@ the tail shift at the start, and room at the original run's last machine.
 
 The tree evaluator's run commutes with renaming its versions, over the world asks' replies it took:
 `Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `TailShift` at the
-start's version, and room at the run's last version: every renaming the machine's law covers (#3871). The tree's
-view puts Main's module constants live from the state's ghost `origin` (`Eval.state_globals`), which `rn_tstate`
-renames as `rn` renames the process's. Lowering's reval uses the
+start's version, and room at the run's last version: every renaming the machine's law covers (#3871). The law is
+said at the stream instance (`Eval.streams`, #3852): a state is the tree's (`rn_t` renames it) with its binding's
+replies, the asks' replaced (`rn_tstate`). The tree's view puts Main's module constants live from the state's ghost
+`origin` (`Eval.state_globals`), which `rn_t` renames as `rn` renames the process's. Lowering's reval uses the
 same kit (`lower`'s `lemmas/EquivariantReval.antt`).
 
 | Name | Says |
 |---|---|
 | `Hyp`, `Over`, `TOver` | **The law's shape:** a run's growth (its version no older), the replies it took (`taken`), and, for every `σ` with `Hyp` and room, the renamed run from the state renamed with `taken ++ rest` ends as the run, renamed, with `rest` left. |
 | `over-leaf`, `over-pure`, `over-cond`, `over-at`, `over-bind`, `over-then`, `over-map`, `over-pre`, `ro`, `ro-out`, `le-self`, `le-tr` | The kit: an action that takes no reply, a branch, a bind (the replies taken in order), a state changed first. |
-| `world_outcome-fix`, `fails-fix` | A version's number and a builtin's failure carry no version. |
+| `world_outcome-fix`, `fails-fix`, `failure-fix` | A version's number and a builtin's failure carry no version, nor does a failed write the binding said. |
 | `declare_t-rn`, `store_var-over`, `assign-over`, `node-over` | A global declared and stored, an assignment, a node by its head. |
-| `hyp-id`, `room-id`, `rn_tstate-id`, `eval-retake` | **At the identity** (#3540 B4, the trees, part 2): `Hyp` holds of `λ x. x`, room for `σ` is room for it, and so a run under the replies it took, then any, ends as it did (`eval-retake`): one list of replies runs a tree and its renamed copy. |
+| `hyp-id`, `room-id`, `rn_t-id`, `rn_tstate-id`, `eval-retake` | **At the identity** (#3540 B4, the trees, part 2): `Hyp` holds of `λ x. x`, room for `σ` is room for it, and so a run under the replies it took, then any, ends as it did (`eval-retake`): one list of replies runs a tree and its renamed copy. |
 | `eval-over`, `eval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `tv.eval f e (rn_tstate σ (taken ++ rest) s) ≡ (rn_out σ o, rn_tstate σ rest s')`. |
+
+## Exported lemmas (`lemmas/TreeStreams.antt`, #3852)
+
+The tree evaluator at its stream instance (`Eval.streams`: `Binding.stream` for the writes, `Foreign.feed` for the
+asks): `Rattle.eval.specs.Lemmas.TreeStreams`.
+
+| Name | Says |
+|---|---|
+| `told-streams`, `told-streams-nil` | A print told to the streams, the replies past event `k` left: the failure `Binding.fails` gives by position, the trace with the write, and the replies past it. Under no replies, none fails. |
+| `feed-world-n`, `feed-resolve-n`, `feed-address-n` | An ask that isn't an allocation keeps the count the binding answers an allocation from. |
 
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
 
@@ -662,6 +677,8 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
 
 ## How it is checked
 
+- **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
+  alone; `bazel test //crates/verne/eval/tests:eval_tests_test`.
 - **Proofs:** every function is proved equal to its spec.
   - `builtins`: `apply`'s fold is proved in `proofs/Builtins.antt`, and the rest by the tactic.
   - The builtins' table (#350): `proofs/TableSound.antt`'s `table-sound`, generated from
@@ -703,11 +720,11 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
     bugs were refused (a branch's sense, a statement's value one place off, a call's print dropped,
     a step skipping a statement, Base's names read as Main's, assignment to any global, and a
     one-byte print dropped).
-- **Tests of user modules** (#2353): `src/modules_tests.rt` checks the table and the builtins on it against
+- **Tests of user modules** (#2353): `tests/src/modules_tests.rt` checks the table and the builtins on it against
   rc1's answers for `module M; module N; end; end`: reads, `isdefined`, `isconst`, `parentmodule`, `nameof`,
   `fullname`, and assignment through a module with its errors.
 - **Tests of `eval_ir`** (with `expect`: `Run`, `Event`, `Stream` and `BindingKind` have `PartialEq` and
-  `Show`): `src/eval_ir_tests.rt` embeds and runs hand-built `CodeInfo` shaped as Julia lowers
+  `Show`): `tests/src/eval_ir_tests.rt` embeds and runs hand-built `CodeInfo` shaped as Julia lowers
   M5's forms: a global set and printed, a loop over slots, an undefined slot and an unbound global
   (`UndefVarError`), a non-`Bool` condition (`TypeError`), a print before an exception (both
   events, in order), and an endless loop (out of fuel). `eval_ir ∘ embed ∘ lower` against the
@@ -734,7 +751,7 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
   hangs only on what it printed), and `call`'s own answers say `unfolding`. Six planted bugs were
   refused (the last element out of range, `length(nothing)` as 0, tuples of different lengths
   `==`, a number's index past 1 throwing `TypeError`, `tuple` dropping arguments, and a false lemma
-  on two-element lists). `src/builtins_tests.rt` checks each against Julia 1.14's answers.
+  on two-element lists). `tests/src/builtins_tests.rt` checks each against Julia 1.14's answers.
 - **`Core` callees** (#378): `eval_ir` takes a global of `Core` as a builtin's name too, as it does
   `Base`'s, so lowering's `Core.tuple` is the `tuple` builtin.
 - **Ranges and `iterate`** (#338): `a:b` (an empty range's last made `a - 1`; two `Bool`s, a float
@@ -743,7 +760,7 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
   range equal), printing (`1:3`), and `iterate` of a range (the state ends it only at its last, as
   Julia's), a tuple (by position) and a number (once). `indexed_iterate` of anything but a tuple goes
   through `iterate`, its end a `BoundsError`. Proved equal to the spec; seven planted bugs refused;
-  29 hand-picked programs agree with Julia, and `src/builtins_tests.rt` checks each case.
+  29 hand-picked programs agree with Julia, and `tests/src/builtins_tests.rt` checks each case.
 - **Values that are no numbers** (#2057): a number indexes and iterates as its own one element, and a
   struct's instance, a symbol, a type and a function did too: `for x in N()` ran once, and `Int[]`
   was `Int`. `call_full` now gives those Julia's `MethodError` before the operation runs
@@ -755,14 +772,14 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
   (`field_of`, `iterate_at`, `iterate_of`); `element`'s `found` clause bounds the next position, so
   `k + 1` can't overflow. Four planted bugs were refused (the position not advanced, a number's pair
   reversed, a non-`Int` field position as `BoundsError`, a state taken as the first call), and
-  `src/builtins_tests.rt` checks each case against Julia 1.14.
+  `tests/src/builtins_tests.rt` checks each case against Julia 1.14.
 - **Printing instances** (#740): `print_value` writes a struct's instance as Julia does, its name then
   its fields as a tuple, `Q(1, 2.0)`, `E()`, but one field without the tuple's comma, `P(1)`;
   `==` on instances is `===`, Julia's default. Tests: `instances_print_and_compare_as_julia_does`.
 - **Printing tuples** (#378): `print_value` writes a tuple as Julia does, `()`, `(1,)` or
   `(1, 2.0)`, recursing on its elements by `base`'s `size` (`proofs/Tuples.antt`: `elems-next`, one
   more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two
-  elements, `,` without its space, and `close` without the comma in the spec). `src/builtins_tests.rt`
+  elements, `,` without its space, and `close` without the comma in the spec). `tests/src/builtins_tests.rt`
   checks `print` and `println` of tuples, nested and empty, against what Julia 1.14 prints.
 - **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type (numbers of every width, `nothing`, and since #2057 a symbol, a type, a tuple, a range, a struct's instance and a function), Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)), including what they print. 80,000 cases on four seeds agree, and every call of one or two of those kinds with each builtin (39,000 calls, and 88,000 of three), with the regressions in [`tests/difftest/eval`](../../../tests/difftest/eval).
 - **Float literals:** `tools/typescript/src/difftest.ts eval`'s `floatlit` runs `floatlit`'s literals against Julia's

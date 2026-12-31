@@ -27,6 +27,8 @@ from Rattle.lower.crate.proofs.Place use Leaf, leaf-app
 from Rattle.lower.crate.proofs.Refine replies use lower-walks, walks-hear, walks-run, heard_run, heard_end, Walks, Refines, Hears, rctx0, state0, ctx0
 from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
 from Rattle.eval.specs.Lemmas.Replies use fails_since-same, fails_since-append, quiet-run_builtin
+from Rattle.eval.specs.Lemmas.TreeStreams use told-streams, feed-world-n, feed-resolve-n, feed-address-n
+from Rattle.eval.specs.Lemmas.HeapRun use run_builtin-heap
 use Rattle.eval.specs.Binding as bd
 from Rattle.eval.specs.Lemmas.Partitions use AllOpenBy, AllOpenBy-append, find_at-open, module_globals-open, opened_at-open, leb-trans, join-split
 from Rattle.ir.specs.Linear use Linear, renumber
@@ -50,7 +52,7 @@ from Rattle.lexer.types use KwModule
 use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Ops as ops
 from RattleGenerated.Prelude use Ok, Err, Result, ◌<◌, ◌⊎◌
-from native.List use length
+from native.List use length, drop, length-append, drop-nil
 from Rattle.lower.specs.Reval use RCtx
 from Rattle.base.specs use unsupported, refused, not_callable, main_module, core_module, base_module
 use Rattle.eval.specs.Construct as ctor
@@ -106,6 +108,11 @@ from Rattle.facts.specs.Lemmas.Lists use rev-nonempty
 
 -- ---- The state relation
 
+-- The tree evaluator's state with its binding's at the stream instance (#3852): the replies left to its
+-- writes, and those left to its asks with the count it answers an allocation from.
+abbrev pub TS : Type 0
+TS = State × e.Streams
+
 -- `eval`'s state and `reval`'s agree: the same globals, each assigned, after Main's module constants
 -- (#2352), the same trace (#367, option B), and the same definitions (#740), at the same version: the
 -- process's newest is the tree evaluator's (#2873), which a new global advances (#2876); and `reval`'s
@@ -115,27 +122,29 @@ abbrev pub opened_by : ℕ → List Binding → Bool
 opened_by v [] = true
 opened_by v (g ∷ gs) = leb (Binding.opened g) v && opened_by v gs
 
-abbrev pub Matches : State → rv.RState → Type 0
-Matches s rs = (st.globals_of (rv.RState.process rs) ≡ e.module_globals_from (State.origin s) ++ globals_of (State.globals s))
-  × (Process.trace (rv.RState.process rs) ≡ State.trace s)
-  × (st.defs_of (rv.RState.process rs) ≡ State.defs s)
-  × (st.heap_of (rv.RState.process rs) ≡ State.heap s)
+abbrev pub Matches : TS → rv.RState → Type 0
+Matches s rs = (st.globals_of (rv.RState.process rs) ≡ e.module_globals_from (State.origin s.0) ++ globals_of (State.globals s.0))
+  × (Process.trace (rv.RState.process rs) ≡ State.trace s.0)
+  × (st.defs_of (rv.RState.process rs) ≡ State.defs s.0)
+  × (st.heap_of (rv.RState.process rs) ≡ State.heap s.0)
   -- The tree evaluator makes no module (#2353), nor does a flat statement.
   × (st.modules_of (rv.RState.process rs) ≡ [])
   -- It runs in Main, with no Base source loaded (#2065): Base's own bindings are none.
   × (Process.current (rv.RState.process rs) ≡ 0) × (st.base_globals_of (rv.RState.process rs) ≡ [])
-  × (st.newest (rv.RState.process rs) ≡ State.version s) × (rv.RState.at rs ≡ State.at s)
+  × (st.newest (rv.RState.process rs) ≡ State.version s.0) × (rv.RState.at rs ≡ State.at s.0)
   -- And Base sealed alike (#3426): the tree evaluator's seals are the process's.
-  × (st.seals_of (rv.RState.process rs) ≡ State.seals s)
+  × (st.seals_of (rv.RState.process rs) ≡ State.seals s.0)
   -- Every binding opened by the state's version, which is at most the newest (#2876): `reval` reads each
   -- at its version as the tree evaluator reads it.
-  × ((opened_by (State.at s) (State.globals s) && leb (State.at s) (State.version s)) ≡ true)
-  -- Both hear the run's replies (#3710), which no step changes.
-  × ((rv.RState.replies rs ≡ replies) × (State.replies s ≡ replies))
-  -- And as many replies are left for the asks of each (#3844): the same ones.
-  × (State.asks s ≡ rv.RState.asks rs)
+  × ((opened_by (State.at s.0) (State.globals s.0) && leb (State.at s.0) (State.version s.0)) ≡ true)
+  -- Both hear the run's replies (#3710): `reval` holds them all, and the tree evaluator's binding has those
+  -- left past its trace (#3852).
+  × ((rv.RState.replies rs ≡ replies) × (s.1.0 ≡ drop (length (State.trace s.0)) replies))
+  -- And as many replies are left for the asks of each (#3844), the same ones, the binding counting from the
+  -- heap's end as `reval` asks (#3852).
+  × (s.1.1 ≡ (rv.RState.asks rs, length (State.heap s.0)))
   -- And Main's module constants live by the state's version (#3871): from its origin, at most that version.
-  × (leb (State.origin s) (State.at s) ≡ true)
+  × (leb (State.origin s.0) (State.at s.0) ≡ true)
 
 -- ---- Reading and writing globals
 
@@ -190,11 +199,11 @@ module_globals_from-open v o h =
     (opened_at-open v o (bytes "Main") (constant main_module) h, tt)))
 
 -- So `reval`'s process holds Main's bindings each opened by its version.
-pub matches-open : (s : State) (rs : rv.RState) → Matches s rs → AllOpenBy (rv.RState.at rs) (st.globals_of (rv.RState.process rs))
+pub matches-open : (s : TS) (rs : rv.RState) → Matches s rs → AllOpenBy (rv.RState.at rs) (st.globals_of (rv.RState.process rs))
 matches-open s rs m = subst (λ gl. AllOpenBy (rv.RState.at rs) gl) (sym m.0)
-  (subst (λ v. AllOpenBy v (e.module_globals_from (State.origin s) ++ globals_of (State.globals s))) (sym m.8)
-    (AllOpenBy-append (State.at s) (e.module_globals_from (State.origin s)) (globals_of (State.globals s)) (module_globals_from-open (State.at s) (State.origin s) m.13)
-      (globals_of-open (State.at s) (State.globals s) (and-l _ _ m.10))))
+  (subst (λ v. AllOpenBy v (e.module_globals_from (State.origin s.0) ++ globals_of (State.globals s.0))) (sym m.8)
+    (AllOpenBy-append (State.at s.0) (e.module_globals_from (State.origin s.0)) (globals_of (State.globals s.0)) (module_globals_from-open (State.at s.0) (State.origin s.0) m.13)
+      (globals_of-open (State.at s.0) (State.globals s.0) (and-l _ _ m.10))))
 
 -- A later version: every binding still opened by it.
 pub opened_by-mono : (v u : ℕ) (gs : List Binding) → opened_by v gs ≡ true → leb v u ≡ true → opened_by u gs ≡ true
@@ -243,19 +252,19 @@ set_global-opened n v s h =
 -- So a name reads alike: a module's name as the module, any other as before; a global with no value
 -- (#3538) as the process's of type `Any` with none. `reval` reads at its version (#2877), through the
 -- partition that covers it, which is the binding's one whole partition.
-pub read-agrees : (n : List ℕ) (s : State) (rs : rv.RState) → Matches s rs
-    → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s
+pub read-agrees : (n : List ℕ) (s : TS) (rs : rv.RState) → Matches s rs
+    → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s.0
 read-agrees n s rs m =
-  let fm = find-modules (State.origin s) n (globals_of (State.globals s)) in
-  let f = find-globals_of n (State.globals s) in
-  let le = lookup-entry n (State.globals s) in
-  let fe = fresh-entry n (State.globals s) in
+  let fm = find-modules (State.origin s.0) n (globals_of (State.globals s.0)) in
+  let f = find-globals_of n (State.globals s.0) in
+  let le = lookup-entry n (State.globals s.0) in
+  let fe = fresh-entry n (State.globals s.0) in
   let rn = read_global-open (rv.RState.at rs) n (rv.RState.process rs) m.4 (matches-open s rs m) in
-  elim (named_module n) as (λ o. named_module n ≡ o → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s) [
+  elim (named_module n) as (λ o. named_module n ≡ o → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s.0) [
     | some md ↦ λ nm. grind (rn, m.0, m.6, fm, nm)
     | none ↦ λ nm.
-        elim (entry n (State.globals s)) as (λ o. entry n (State.globals s) ≡ o → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s) [
-          | some c ↦ λ eq. elim c as (λ c2. entry n (State.globals s) ≡ some c2 → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s) [
+        elim (entry n (State.globals s.0)) as (λ o. entry n (State.globals s.0) ≡ o → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s.0) [
+          | some c ↦ λ eq. elim c as (λ c2. entry n (State.globals s.0) ≡ some c2 → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s.0) [
               | some v ↦ λ eq2. grind (rn, m.0, m.6, fm, nm, f, le, fe, eq2)
               | none ↦ λ eq2. grind (rn, m.0, m.6, fm, nm, f, le, fe, eq2)
             ] eq
@@ -322,26 +331,26 @@ set_global-at n v s le = elim (fresh n (State.globals s)) as (λ c. fresh n (Sta
 
 -- So a store is `eval`'s `store_var`, and keeps the states matched: a global's `set_global`, and a module's
 -- name the constant's error in both, with nothing changed (#2352).
-pub store-agrees : (n : List ℕ) (v : Value) (s : State) (rs : rv.RState) → Matches s rs
+pub store-agrees : (n : List ℕ) (v : Value) (s : TS) (rs : rv.RState) → Matches s rs
     → OutRel (store_var n v s).0 (rv.store_global n v rs).0 × Matches (store_var n v s).1 (rv.store_global n v rs).1
 store-agrees n v s rs m =
   let fw = find_at-open (rv.RState.at rs) n (st.globals_of (rv.RState.process rs)) (matches-open s rs m) in
   elim (named_module n) as (λ o. named_module n ≡ o
       → OutRel (store_var n v s).0 (rv.store_global n v rs).0 × Matches (store_var n v s).1 (rv.store_global n v rs).1) [
     | some md ↦ λ nm.
-        let fm = find-modules (State.origin s) n (globals_of (State.globals s)) in
+        let fm = find-modules (State.origin s.0) n (globals_of (State.globals s.0)) in
         let k : find n (st.globals_of (rv.RState.process rs)) ≡ some (constant md) = grind (fw, m.0, fm, nm) in
         (grind (fw, k, nm), (grind (fw, k, nm, m.0), grind (fw, k, nm, m.1), grind (fw, k, nm, m.2), grind (fw, k, nm, m.3), grind (fw, k, nm, m.4), grind (fw, k, nm, m.5), grind (fw, k, nm, m.6), grind (fw, k, nm, m.7), grind (fw, k, nm, m.8), grind (fw, k, nm, m.9), grind (fw, k, nm, m.10), grind (m.11), grind (fw, k, nm, m.12), grind (fw, k, nm, m.13)))
     | none ↦ λ nm.
-        let fm = find-modules (State.origin s) n (globals_of (State.globals s)) in
-        let a = assignable-globals_of (State.origin s) n (State.globals s) nm in
-        let w = e.t_stamp s in
-        let am = assign-modules (State.origin s) w n v (globals_of (State.globals s)) nm in
-        let mm = moves-modules (State.origin s) n (untyped (some v)) (globals_of (State.globals s)) nm in
-        let mg = moves-globals_of n v (State.globals s) in
-        let ag = assign-globals_of w n v (State.globals s) in
-        let so = set_global-opened n v s m.10 in
-        let sa = leb-trans (State.origin s) (State.at s) (State.at (set_global n v s)) m.13 (set_global-at n v s (and-r _ _ m.10)) in
+        let fm = find-modules (State.origin s.0) n (globals_of (State.globals s.0)) in
+        let a = assignable-globals_of (State.origin s.0) n (State.globals s.0) nm in
+        let w = e.t_stamp s.0 in
+        let am = assign-modules (State.origin s.0) w n v (globals_of (State.globals s.0)) nm in
+        let mm = moves-modules (State.origin s.0) n (untyped (some v)) (globals_of (State.globals s.0)) nm in
+        let mg = moves-globals_of n v (State.globals s.0) in
+        let ag = assign-globals_of w n v (State.globals s.0) in
+        let so = set_global-opened n v s.0 m.10 in
+        let sa = leb-trans (State.origin s.0) (State.at s.0) (State.at (set_global n v s.0)) m.13 (set_global-at n v s.0 (and-r _ _ m.10)) in
         (grind (fw, m.0, a, nm), (grind (fw, m.0, m.7, a, nm, am, ag), grind (fw, m.0, m.1, a, nm), grind (fw, m.0, m.2, a, nm), grind (fw, m.0, m.3, a, nm), grind (fw, m.0, m.4, a, nm), grind (fw, m.0, m.5, a, nm), grind (fw, m.0, m.6, a, nm), grind (fw, m.0, m.7, a, nm, mm, mg), grind (fw, m.0, m.7, m.8, a, nm, mm, mg), grind (fw, m.0, m.9, a, nm), grind (fw, m.0, a, nm, mm, mg, so), grind (m.11), grind (fw, m.0, m.12, a, nm), grind (fw, m.0, a, nm, sa)))
   ] refl
 
@@ -429,7 +438,7 @@ declb-opened w u n gs h c =
   ]
 
 -- `Main` reads as Main's module, in any context: the declaration's first statement.
-pub main-reads : (c : rv.RCtx) (s : State) (rs : rv.RState) → Matches s rs → rv.global_r (bytes "Main") c rs ≡ (rv.value main_module, rs)
+pub main-reads : (c : rv.RCtx) (s : TS) (rs : rv.RState) → Matches s rs → rv.global_r (bytes "Main") c rs ≡ (rv.value main_module, rs)
 main-reads c s rs m =
   let ra = read-agrees (bytes "Main") s rs m in
   elim (rv.RCtx.target c) as (λ o. rv.RCtx.target c ≡ o → rv.global_r (bytes "Main") c rs ≡ (rv.value main_module, rs)) [
@@ -439,44 +448,44 @@ main-reads c s rs m =
 
 -- So the declaration agrees (#3538): `nothing`, Main's binding declared as `eval` declares it, and both at
 -- the newest version.
-pub decl-agrees : (n : List ℕ) (c : rv.RCtx) (s : State) (rs : rv.RState) → Matches s rs
-    → ((rv.declare_r n c rs).0 ≡ rv.value nothing) × Matches (e.declare_t n s) (rv.declare_r n c rs).1
+pub decl-agrees : (n : List ℕ) (c : rv.RCtx) (s : TS) (rs : rv.RState) → Matches s rs
+    → ((rv.declare_r n c rs).0 ≡ rv.value nothing) × Matches ((e.declare_t n s.0, s.1)) (rv.declare_r n c rs).1
 decl-agrees n c s rs m =
   let mr = main-reads c s rs m in
   let P = rv.RState.process rs in
-  let gs = State.globals s in
+  let gs = State.globals s.0 in
   let dr : rv.declare_r n c rs ≡ (rv.value nothing, rv.at_newest (rv.with_process (pr.module_declare 0 n true P) rs)) = grind (mr) in
   let le = and-r _ _ m.10 in
   let o = and-l _ _ m.10 in
   elim (named_module n) as (λ q. named_module n ≡ q
-      → ((rv.declare_r n c rs).0 ≡ rv.value nothing) × Matches (e.declare_t n s) (rv.declare_r n c rs).1) [
+      → ((rv.declare_r n c rs).0 ≡ rv.value nothing) × Matches ((e.declare_t n s.0, s.1)) (rv.declare_r n c rs).1) [
     | some md ↦ λ nm.
-        let dm = declare-module-name (State.origin s) (pr.stamp P) n (globals_of gs) md nm in
+        let dm = declare-module-name (State.origin s.0) (pr.stamp P) n (globals_of gs) md nm in
         (grind (dr), (grind (dr, m.0, dm.0, dm.1, nm), grind (dr, m.1, nm), grind (dr, m.2, nm), grind (dr, m.3, nm), grind (dr, m.4, nm), grind (dr, m.5, nm), grind (dr, m.6, nm),
           grind (dr, m.0, m.7, dm.1, nm), grind (dr, m.0, m.7, dm.1, nm), grind (dr, m.9, nm),
-          grind (dr, m.0, m.7, dm.1, nm, opened_by-mono (State.at s) (State.version s) gs o le), grind (dr, m.11, nm), grind (dr, m.12, nm),
-          grind (dr, nm, leb-trans (State.origin s) (State.at s) (State.version s) m.13 le)))
+          grind (dr, m.0, m.7, dm.1, nm, opened_by-mono (State.at s.0) (State.version s.0) gs o le), grind (dr, m.11, nm), grind (dr, m.12, nm),
+          grind (dr, nm, leb-trans (State.origin s.0) (State.at s.0) (State.version s.0) m.13 le)))
     | none ↦ λ nm.
-        let w = e.t_stamp s in
-        let dmod = declare-modules (State.origin s) (pr.stamp P) n (globals_of gs) nm in
-        let mmod = declare_moves-modules (State.origin s) n (globals_of gs) nm in
+        let w = e.t_stamp s.0 in
+        let dmod = declare-modules (State.origin s.0) (pr.stamp P) n (globals_of gs) nm in
+        let mmod = declare_moves-modules (State.origin s.0) n (globals_of gs) nm in
         let dg = declare-globals_of w n gs in
         let mg = declare_moves-globals_of n gs in
         let OB : ℕ → Type 0 = λ u. opened_by u (e.declb w n gs) ≡ true in
-        let ob : opened_by (e.t_bumped n s) (e.declb w n gs) ≡ true =
+        let ob : opened_by (e.t_bumped n s.0) (e.declb w n gs) ≡ true =
           elim (dec (fresh n gs)) [
-            | inl t ↦ elim (dec (e.t_room s)) [
-                | inl r ↦ let tb : suc (State.version s) ≡ e.t_bumped n s = grind (t, r) in subst OB tb
-                    (declb-opened w (suc (State.version s)) n gs (opened_by-mono (State.at s) (suc (State.version s)) gs o (grind (le))) (λ q. grind (r)))
-                | inr r ↦ let tb : State.version s ≡ e.t_bumped n s = grind (t, r) in subst OB tb
-                    (declb-opened w (State.version s) n gs (opened_by-mono (State.at s) (State.version s) gs o le) (λ q. grind (r)))
+            | inl t ↦ elim (dec (e.t_room s.0)) [
+                | inl r ↦ let tb : suc (State.version s.0) ≡ e.t_bumped n s.0 = grind (t, r) in subst OB tb
+                    (declb-opened w (suc (State.version s.0)) n gs (opened_by-mono (State.at s.0) (suc (State.version s.0)) gs o (grind (le))) (λ q. grind (r)))
+                | inr r ↦ let tb : State.version s.0 ≡ e.t_bumped n s.0 = grind (t, r) in subst OB tb
+                    (declb-opened w (State.version s.0) n gs (opened_by-mono (State.at s.0) (State.version s.0) gs o le) (λ q. grind (r)))
               ]
-            | inr f ↦ let tb : State.version s ≡ e.t_bumped n s = grind (f) in subst OB tb
-                (declb-opened w (State.version s) n gs (opened_by-mono (State.at s) (State.version s) gs o le) (λ q. grind (f, q)))
+            | inr f ↦ let tb : State.version s.0 ≡ e.t_bumped n s.0 = grind (f) in subst OB tb
+                (declb-opened w (State.version s.0) n gs (opened_by-mono (State.at s.0) (State.version s.0) gs o le) (λ q. grind (f, q)))
           ] in
         (grind (dr), (grind (dr, m.0, m.7, nm, dmod, dg), grind (dr, m.1, nm), grind (dr, m.2, nm), grind (dr, m.3, nm), grind (dr, m.4, nm), grind (dr, m.5, nm), grind (dr, m.6, nm),
           grind (dr, m.0, m.7, nm, mmod, mg), grind (dr, m.0, m.7, nm, mmod, mg), grind (dr, m.9, nm), grind (dr, m.0, m.7, nm, mmod, mg, ob), grind (dr, m.11, nm), grind (dr, m.12, nm),
-          grind (dr, nm, leb-trans (State.origin s) (State.at s) (e.t_bumped n s) m.13 (leb-trans (State.at s) (State.version s) (e.t_bumped n s) le (t_bumped-ge n s)))))
+          grind (dr, nm, leb-trans (State.origin s.0) (State.at s.0) (e.t_bumped n s.0) m.13 (leb-trans (State.at s.0) (State.version s.0) (e.t_bumped n s.0) le (t_bumped-ge n s.0)))))
   ] refl
 
 -- A flow that is a value goes on.
@@ -1194,14 +1203,14 @@ apply-app g x [] = (g, x, refl)
 apply-app g x (y ∷ ys) = apply-app (a.app g x) y ys
 
 -- `eval` of a node: its head's rule over the whole expression.
-pub eval-node : (f : ℕ) (h : Head) (sp : a.Span) (args : List Expr) (s : State)
-    → e.eval (suc f) (a.apply (a.head h sp) args) s ≡ e.node (e.eval f) h (a.apply (a.head h sp) args) s
+pub eval-node : (f : ℕ) (h : Head) (sp : a.Span) (args : List Expr) (s : TS)
+    → e.eval e.streams (suc f) (a.apply (a.head h sp) args) s ≡ e.node e.streams (e.eval e.streams f) h (a.apply (a.head h sp) args) s
 eval-node f h sp [] s = refl
 eval-node f h sp (x ∷ xs) s =
   let ra = apply-app (a.head h sp) x xs in
   let ho = head_of-apply (a.head h sp) (x ∷ xs) in
-  let e1 : e.eval (suc f) (a.apply (a.head h sp) (x ∷ xs)) s ≡ e.eval (suc f) (a.app ra.0 ra.1) s = ap (λ z. e.eval (suc f) z s) ra.2 in
-  e1 ∙ grind (ho, ra.2) ∙ ap (λ z. e.node (e.eval f) h z s) (sym ra.2)
+  let e1 : e.eval e.streams (suc f) (a.apply (a.head h sp) (x ∷ xs)) s ≡ e.eval e.streams (suc f) (a.app ra.0 ra.1) s = ap (λ z. e.eval e.streams (suc f) z s) ra.2 in
+  e1 ∙ grind (ho, ra.2) ∙ ap (λ z. e.node e.streams (e.eval e.streams f) h z s) (sym ra.2)
 
 
 -- ---- Outcomes, steps, and sequences (layer 4b)
@@ -1209,11 +1218,11 @@ eval-node f h sp (x ∷ xs) s =
 -- `OutRel`, an outcome and a flow that correspond, is above (`store-agrees` uses it).
 
 -- An `eval` step and a `reval` step correspond from every pair of matched states.
-abbrev pub StepRel : (State → Outcome × State) → (rv.RState → rv.Flow × rv.RState) → Type 0
-StepRel ev go = (s : State) (rs : rv.RState) → Matches s rs → OutRel (ev s).0 (go rs).0 × Matches (ev s).1 (go rs).1
+abbrev pub StepRel : (TS → Outcome × TS) → (rv.RState → rv.Flow × rv.RState) → Type 0
+StepRel ev go = (s : TS) (rs : rv.RState) → Matches s rs → OutRel (ev s).0 (go rs).0 × Matches (ev s).1 (go rs).1
 
 -- Two lists of terms, each pair's steps corresponding.
-abbrev pub PairRel : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
+abbrev pub PairRel : (Expr → TS → Outcome × TS) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
 PairRel ev go [] [] = Unit {0}
 PairRel ev go (x ∷ xs) (r ∷ rs) = StepRel (ev x) (go r) × PairRel ev go xs rs
 PairRel ev go xs rs = ⊥
@@ -1224,17 +1233,17 @@ apply-snoc g [] y = refl
 apply-snoc g (x ∷ xs) y = apply-snoc (a.app g x) xs y
 
 -- Two bound steps, from corresponding outcomes.
-pub bind-out : (K : Value → State → Outcome × State) (L : Value → rv.RState → rv.Flow × rv.RState)
+pub bind-out : (K : Value → TS → Outcome × TS) (L : Value → rv.RState → rv.Flow × rv.RState)
     → ((v : Value) → StepRel (K v) (L v))
-    → (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
+    → (o : Outcome) (fl : rv.Flow) (s1 : TS) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
     → OutRel (e.then_o (o, s1) K).0 (rv.then_r (fl, rs1) L).0 × Matches (e.then_o (o, s1) K).1 (rv.then_r (fl, rs1) L).1
 bind-out K L kl (ok v) (rv.value w) s1 rs1 eq m = subst (λ (u : Value). OutRel (K v s1).0 (L u rs1).0 × Matches (K v s1).1 (L u rs1).1) eq (kl v s1 rs1 m)
 bind-out K L kl (thrown x) (rv.threw y) s1 rs1 eq m = (eq, m)
 bind-out K L kl (thrown x) rv.starved s1 rs1 eq m = (eq, m)
 bind-out K L kl o fl s1 rs1 eq m = absurd eq
 
-pub bind-corr : (A : State → Outcome × State) (B : rv.RState → rv.Flow × rv.RState)
-    (K : Value → State → Outcome × State) (L : Value → rv.RState → rv.Flow × rv.RState)
+pub bind-corr : (A : TS → Outcome × TS) (B : rv.RState → rv.Flow × rv.RState)
+    (K : Value → TS → Outcome × TS) (L : Value → rv.RState → rv.Flow × rv.RState)
     → StepRel A B → ((v : Value) → StepRel (K v) (L v)) → StepRel (λ s. e.then_o (A s) K) (λ rs. rv.then_r (B rs) L)
 bind-corr A B K L ab kl = λ s rs m. let r = ab s rs m in bind-out K L kl (A s).0 (B rs).0 (A s).1 (B rs).1 r.0 r.1
 
@@ -1261,7 +1270,7 @@ stmts-seq go c (z ∷ z2 ∷ zs) K s =
   ∙ ap (λ q. rv.then_r (go c z s) q) (fun_ext (λ v. fun_ext (λ s1. stmts-seq go c (z2 ∷ zs) K s1)))
   ∙ sym (then-assoc (go c z s).0 (go c z s).1 (λ v s1. rv.seq_r go c (z2 ∷ zs) s1) (λ u s1. K s1))
 
-pub seq-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub seq-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (h : Head) (sp : a.Span) (ys : List Expr) (rs : List Res) → PairRel ev (go c) ys rs
     → StepRel (λ s. e.seq false ev (a.apply (a.head h sp) (reverse ys)) s) (λ rs1. rv.seq_r go c (reverse rs) rs1)
 seq-corr ev go c h sp [] [] pr = λ s rs1 m. (refl, m)
@@ -1289,31 +1298,31 @@ seq-corr ev go c h sp (y ∷ y2 ∷ ys) (r ∷ []) pr = absurd pr.1
 -- `x = v`: the value, with `x` declared where rc2 declares it (`place-corr`, #3538), then the global takes the
 -- value (`eval`'s `assign` against `reval`'s store, `store-agrees`); a module's name, the constant's error in
 -- both (#2352).
-pub assign-corr : (ev : Expr → State → Outcome × State) (go : rv.RState → rv.Flow × rv.RState) (h : Head) (sp nsp : a.Span)
+pub assign-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RState → rv.Flow × rv.RState) (h : Head) (sp nsp : a.Span)
     (n : List ℕ) (x : Expr) → StepRel (λ s. e.place_t ev n x s) go
     → StepRel (λ s. e.assign ev (a.app (a.app (a.head h sp) (a.sym n nsp)) x) s)
         (λ rs. rv.then_r (go rs) (λ w s1. rv.store_global n w s1))
 assign-corr ev go h sp nsp n x sx = bind-corr (λ s. e.place_t ev n x s) go (store_var n) (λ w s1. rv.store_global n w s1) sx (λ v. store-agrees n v)
 
 -- The declaration first, then a step (#3538): both sides declare alike (`decl-agrees`).
-pub decl-first-corr : (n : List ℕ) (c : rv.RCtx) (A : State → Outcome × State) (B : rv.RState → rv.Flow × rv.RState) → StepRel A B
-    → StepRel (λ s. A (e.declare_t n s)) (λ rs. rv.then_r (rv.declare_r n c rs) (λ u s0. B s0))
+pub decl-first-corr : (n : List ℕ) (c : rv.RCtx) (A : TS → Outcome × TS) (B : rv.RState → rv.Flow × rv.RState) → StepRel A B
+    → StepRel (λ s. A ((e.declare_t n s.0, s.1))) (λ rs. rv.then_r (rv.declare_r n c rs) (λ u s0. B s0))
 decl-first-corr n c A B ab = λ s rs m.
   let d = decl-agrees n c s rs m in
   let tv = then-value (rv.declare_r n c rs) (λ u s0. B s0) nothing d.0 in
-  let r = ab (e.declare_t n s) (rv.declare_r n c rs).1 d.1 in
+  let r = ab ((e.declare_t n s.0, s.1)) (rv.declare_r n c rs).1 d.1 in
   grind (tv, r)
 
 -- A value kept, then the declaration (#3538, layer 4): a chain's inner assignment runs whole first.
 pub decl-after-corr : (n : List ℕ) (c : rv.RCtx) (w : Value)
-    → StepRel (λ s. (ok w, e.declare_t n s)) (λ rs. rv.then_r (rv.declare_r n c rs) (λ u s2. (rv.value w, s2)))
+    → StepRel (λ s. (ok w, (e.declare_t n s.0, s.1))) (λ rs. rv.then_r (rv.declare_r n c rs) (λ u s2. (rv.value w, s2)))
 decl-after-corr n c w = λ s rs m.
   let d = decl-agrees n c s rs m in
   let tv = then-value (rv.declare_r n c rs) (λ u s2. (rv.value w, s2)) nothing d.0 in
   grind (tv, d.1)
 
 -- A decision on a value: a `Bool` takes its branch, any other value is a `TypeError` in both.
-pub decide-corr : (Y N : State → Outcome × State) (GY GN : rv.RState → rv.Flow × rv.RState) → StepRel Y GY → StepRel N GN
+pub decide-corr : (Y N : TS → Outcome × TS) (GY GN : rv.RState → rv.Flow × rv.RState) → StepRel Y GY → StepRel N GN
     → (v : Value) → StepRel (λ s1. elim v [ | bool c ↦ cond c (Y s1) (N s1) | other ↦ (thrown (type_error other), s1) ])
         (λ rs1. rv.decide_r v GY GN rs1)
 decide-corr Y N GY GN sy sn (bool true) = sy
@@ -1321,7 +1330,7 @@ decide-corr Y N GY GN sy sn (bool false) = sn
 decide-corr Y N GY GN sy sn other = λ s1 rs1 m. (refl, m)
 
 -- `x && y`: `x`'s value decides; `y` only if it is `true`.
-pub and-corr : (ev : Expr → State → Outcome × State) (gx gy : rv.RState → rv.Flow × rv.RState) (h : Head) (sp : a.Span) (x y : Expr)
+pub and-corr : (ev : Expr → TS → Outcome × TS) (gx gy : rv.RState → rv.Flow × rv.RState) (h : Head) (sp : a.Span) (x y : Expr)
     → StepRel (ev x) gx → StepRel (ev y) gy
     → StepRel (λ s. e.short true ev (a.app (a.app (a.head h sp) x) y) s)
         (λ rs. rv.then_r (gx rs) (λ v. rv.decide_r v gy (λ s2. (rv.value (bool false), s2))))
@@ -1332,7 +1341,7 @@ and-corr ev gx gy h sp x y sx sy = λ s rs m.
   grind (b)
 
 -- `x || y`: `x`'s value decides; `y` only if it is `false`.
-pub or-corr : (ev : Expr → State → Outcome × State) (gx gy : rv.RState → rv.Flow × rv.RState) (h : Head) (sp : a.Span) (x y : Expr)
+pub or-corr : (ev : Expr → TS → Outcome × TS) (gx gy : rv.RState → rv.Flow × rv.RState) (h : Head) (sp : a.Span) (x y : Expr)
     → StepRel (ev x) gx → StepRel (ev y) gy
     → StepRel (λ s. e.short false ev (a.app (a.app (a.head h sp) x) y) s)
         (λ rs. rv.then_r (gx rs) (λ v. rv.decide_r v (λ s2. (rv.value (bool true), s2)) gy))
@@ -1350,8 +1359,8 @@ VRel (ok vs) (rv.value ws) = vs ≡ ws
 VRel (thrown x) fl = OutRel (thrown x) (rv.vals_flow fl)
 VRel g v = ⊥
 
-abbrev pub VStep : (State → e.Got × State) → (rv.RState → rv.Vals × rv.RState) → Type 0
-VStep ev go = (s : State) (rs : rv.RState) → Matches s rs → VRel (ev s).0 (go rs).0 × Matches (ev s).1 (go rs).1
+abbrev pub VStep : (TS → e.Got × TS) → (rv.RState → rv.Vals × rv.RState) → Type 0
+VStep ev go = (s : TS) (rs : rv.RState) → Matches s rs → VRel (ev s).0 (go rs).0 × Matches (ev s).1 (go rs).1
 
 -- One more value gathered, last.
 pub values_r-snoc : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (rs : List Res) (r : Res) (s : rv.RState)
@@ -1360,7 +1369,7 @@ pub values_r-snoc : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState
 values_r-snoc go c rs r s = ap (λ m. m s) (mapM-snoc rv.flow-core (go c) rs r)
 
 -- One more value gathered, from corresponding outcomes.
-pub vstep-out : (vs ws : List Value) (o : Outcome) (fl : rv.Flow) (s2 : State) (rs2 : rv.RState) → vs ≡ ws → OutRel o fl → Matches s2 rs2
+pub vstep-out : (vs ws : List Value) (o : Outcome) (fl : rv.Flow) (s2 : TS) (rs2 : rv.RState) → vs ≡ ws → OutRel o fl → Matches s2 rs2
     → VRel (elim o [ | ok v ↦ ok (vs ++ (v ∷ [])) | thrown x ↦ thrown x ])
            (split_step (rv.flow_split fl) rs2 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3))).0 × Matches s2 (split_step (rv.flow_split fl) rs2 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3))).1
 vstep-out vs ws (ok v) (rv.value w) s2 rs2 e1 e2 m = (grind (e1, e2), m)
@@ -1369,8 +1378,8 @@ vstep-out vs ws (thrown x) rv.starved s2 rs2 e1 e2 m = (e2, m)
 vstep-out vs ws o fl s2 rs2 e1 e2 m = absurd e2
 
 -- The values so far, then one more, from corresponding gathers.
-pub vouter-out : (A : State → Outcome × State) (B : rv.RState → rv.Flow × rv.RState) → StepRel A B
-    → (g : e.Got) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
+pub vouter-out : (A : TS → Outcome × TS) (B : rv.RState → rv.Flow × rv.RState) → StepRel A B
+    → (g : e.Got) (vv : rv.Vals) (s1 : TS) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
     → VRel (elim g [ | ok vs ↦ elim (A s1).0 [ | ok v ↦ ok (vs ++ (v ∷ [])) | thrown x ↦ thrown x ] | thrown x ↦ thrown x ])
            (split_step (rv.flow_split vv) rs1 (λ ws s2. split_step (rv.flow_split (B s2).0) (B s2).1 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3)))).0
       × Matches (elim g [ | ok vs ↦ (A s1).1 | thrown x ↦ s1 ]) (split_step (rv.flow_split vv) rs1 (λ ws s2. split_step (rv.flow_split (B s2).0) (B s2).1 (λ v s3. (rv.value (ws ++ (v ∷ [])), s3)))).1
@@ -1381,7 +1390,7 @@ vouter-out A B ab ca3 ca4 s1 rs1 eq m = absurd eq
 
 -- A call's argument values, after its callee: `eval`'s `values` over the spine against `values_r`
 -- over the translations, the lists reversed for the induction.
-pub values-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub values-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (h : Head) (sp : a.Span) (c0 : Expr) (ys : List Expr) (rs : List Res) → PairRel ev (go c) ys rs
     → VStep (λ s. e.values ev (a.apply (a.head h sp) (c0 ∷ reverse ys)) s) (λ rs1. rv.values_r go c (reverse rs) rs1)
 values-corr ev go c h sp c0 [] [] pr = λ s rs1 m. (refl, m)
@@ -1438,8 +1447,8 @@ printed-keeps (b ∷ bs) p = (refl, refl, refl, refl, refl, refl)
 -- A NamedTuple's builtins (#2044) answer first (`nt.call_full`, on the definitions `df`' store and declarations).
 -- A process's print is on its arguments as Main sees them (#2844, `rf.print_view`), which are the arguments
 -- themselves where the process holds no user module, as the tree evaluator's never does.
-abbrev pub plain-l : List ℕ → Defs → Option (List Value) → State → Outcome × State
-plain-l n df w s = elim w [ | some ws ↦ (rf.thrown_or (e.told (nt.printed (Defs.store df) (Defs.decls df) n ws) s).0 (nt.call_full (Defs.store df) (Defs.decls df) n ws), (e.told (nt.printed (Defs.store df) (Defs.decls df) n ws) s).1) | none ↦ (thrown unsupported, s) ]
+abbrev pub plain-l : List ℕ → Defs → Option (List Value) → TS → Outcome × TS
+plain-l n df w s = elim w [ | some ws ↦ (rf.thrown_or (e.told e.streams (nt.printed (Defs.store df) (Defs.decls df) n ws) s).0 (nt.call_full (Defs.store df) (Defs.decls df) n ws), (e.told e.streams (nt.printed (Defs.store df) (Defs.decls df) n ws) s).1) | none ↦ (thrown unsupported, s) ]
 
 abbrev pub plain-r : List ℕ → Defs → Option (List Value) → Process → Outcome × Process
 plain-r n df w p = elim w [
@@ -1471,10 +1480,10 @@ invoke-quiet n vs rs pq =
   ap (λ o. (rv.flow_of (rf.thrown_or o r.0), rv.with_process r.1 rs))
     (ap (bd.fails_since (rv.RState.replies rs) (Process.trace p)) (quiet-run_builtin (rv.RState.at rs) n vs p pq) ∙ fails_since-same (rv.RState.replies rs) (Process.trace p))
 
-abbrev pub Alike : Outcome × State → Outcome × Process → rv.RState → Type 0
+abbrev pub Alike : Outcome × TS → Outcome × Process → rv.RState → Type 0
 Alike l r rs = ((heeded r rs).0 ≡ rv.flow_of l.0) × Matches l.1 (rv.with_process r.1 rs)
 
-pub plain-flow : (n : List ℕ) (df : Defs) (w : Option (List Value)) (s1 : State) (rs1 : rv.RState) → Matches s1 rs1
+pub plain-flow : (n : List ℕ) (df : Defs) (w : Option (List Value)) (s1 : TS) (rs1 : rv.RState) → Matches s1 rs1
     → Alike (plain-l n df w s1) (plain-r n df w (rv.RState.process rs1)) rs1
 plain-flow n df none s1 rs1 m =
   (ap (λ o. rv.flow_of (rf.thrown_or o (thrown unsupported))) (fails_since-same (rv.RState.replies rs1) (Process.trace (rv.RState.process rs1))), m)
@@ -1483,20 +1492,37 @@ plain-flow n df (some ws) s1 rs1 m =
   let bs = nt.printed (Defs.store df) (Defs.decls df) n ws in
   let k = printed-keeps bs p in
   let C = nt.call_full (Defs.store df) (Defs.decls df) n ws in
+  -- The tree evaluator's binding has the replies left past its trace: the print told to them (`told-streams`).
+  let K = length (State.trace s1.0) in
+  let N : TS = (e.emit s1.0 bs, (drop (K + length (wrote bs)) replies, s1.1.1)) in
+  let T : e.told e.streams bs s1 ≡ (bd.fails replies K (wrote bs), N) =
+    ap (λ w. e.told e.streams bs (s1.0, (w, s1.1.1))) m.11.1 ∙ told-streams bs s1.0 replies K s1.1.1 in
   -- The write's failure is alike: one stream, from one place.
-  let fw : bd.fails_since (rv.RState.replies rs1) (Process.trace p) (Process.trace (printed bs p)) ≡ (e.told bs s1).0 =
+  let fw : bd.fails_since (rv.RState.replies rs1) (Process.trace p) (Process.trace (printed bs p)) ≡ bd.fails replies K (wrote bs) =
     ap (bd.fails_since (rv.RState.replies rs1) (Process.trace p)) (printed-agrees bs p)
       ∙ fails_since-append (rv.RState.replies rs1) (Process.trace p) (wrote bs)
-      ∙ ap (λ ws2. bd.fails ws2 (length (Process.trace p)) (wrote bs)) (m.11.0 ∙ sym m.11.1)
-      ∙ ap (λ tr. bd.fails (State.replies s1) (length tr) (wrote bs)) m.1 in
-  rw (main_pairs-none p m.4) (ap (λ o. rv.flow_of (rf.thrown_or o C)) fw, (k.0 ∙ m.0, printed-agrees bs p ∙ ap (λ t. t ++ wrote bs) m.1, k.1 ∙ m.2, k.2 ∙ m.3, k.3 ∙ m.4, k.4 ∙ m.5, k.5 ∙ m.6, grind (m.7), grind (m.8), grind (m.9), m.10, m.11, m.12, m.13))
+      ∙ ap (λ ws2. bd.fails ws2 (length (Process.trace p)) (wrote bs)) m.11.0
+      ∙ ap (λ tr. bd.fails replies (length tr) (wrote bs)) m.1 in
+  let dl : drop (K + length (wrote bs)) replies ≡ drop (length (State.trace s1.0 ++ wrote bs)) replies =
+    ap (λ j. drop j replies) (sym (length-append (State.trace s1.0) (wrote bs))) in
+  let mn : Matches N (rv.with_process (printed bs p) rs1) =
+    (k.0 ∙ m.0, printed-agrees bs p ∙ ap (λ t. t ++ wrote bs) m.1, k.1 ∙ m.2, k.2 ∙ m.3, k.3 ∙ m.4, k.4 ∙ m.5, k.5 ∙ m.6, grind (m.7), grind (m.8), grind (m.9), m.10,
+      (m.11.0, dl), m.12, m.13) in
+  rw (main_pairs-none p m.4) (subst (λ z. ((heeded (C, printed bs p) rs1).0 ≡ rv.flow_of (rf.thrown_or z.0 C)) × Matches z.1 (rv.with_process (printed bs p) rs1)) (sym T)
+    (ap (λ o. rv.flow_of (rf.thrown_or o C)) fw, mn))
+
+-- A step that keeps the binding's count and the heap's length keeps the count matched to the heap's end (#3852).
+asks-kept : (s s2 : TS) (rs : rv.RState) (P : Process) → s2.1.1 ≡ s.1.1 → length (st.heap_of P) ≡ length (st.heap_of (rv.RState.process rs))
+    → st.heap_of (rv.RState.process rs) ≡ State.heap s.0 → st.heap_of P ≡ State.heap s2.0
+    → s.1.1 ≡ (rv.RState.asks rs, length (State.heap s.0)) → s2.1.1 ≡ (rv.RState.asks (rv.with_process P rs), length (State.heap s2.0))
+asks-kept s s2 rs P k l h1 h2 a = k ∙ a ∙ ap (λ y. (rv.RState.asks rs, y)) (ap length (sym h1) ∙ sym l ∙ ap length h2)
 
 -- A builtin called by its name, but for the world ask.
-abbrev told_call : List ℕ → List Value → State → Outcome × State
-told_call n vs s = rf.run_builtin_at e.state_view (State.at s) n vs s
+abbrev told_call : List ℕ → List Value → TS → Outcome × TS
+told_call n vs s = rf.run_builtin_at (e.state_view e.streams) (State.at s.0) n vs s
 
 -- What it returns and prints, alike; a process operation (#740) on the definitions, which match.
-told-flow : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
+told-flow : (n : List ℕ) (vs ws : List Value) (s1 : TS) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
     → ((heeded (run_builtin (rv.RState.at rs1) n ws (rv.RState.process rs1)) rs1).0 ≡ rv.flow_of (told_call n vs s1).0) × Matches (told_call n vs s1).1 (heeded (run_builtin (rv.RState.at rs1) n ws (rv.RState.process rs1)) rs1).1
 told-flow n vs ws s1 rs1 eq m =
   elim (b.proc_op (b.op_of n)) as (λ q. b.proc_op (b.op_of n) ≡ q
@@ -1510,11 +1536,11 @@ told-flow n vs ws s1 rs1 eq m =
         elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c
             → (I.0 ≡ rv.flow_of (told_call n vs s1).0) × Matches (told_call n vs s1).1 I.1) [
           | true ↦ λ mc.
-              let G = state_globals s1 in
+              let G = state_globals s1.0 in
               elim (md.typed_target (b.op_of n) vs G) as (λ o. md.typed_target (b.op_of n) vs G ≡ o
                   → (I.0 ≡ rv.flow_of (told_call n vs s1).0) × Matches (told_call n vs s1).1 I.1) [
                 -- No global has a type to check (#3728).
-                | some a ↦ λ ta. absurd (grind (none-checked (State.origin s1) a.1 (State.globals s1), typed-target-held (b.op_of n) vs G a ta))
+                | some a ↦ λ ta. absurd (grind (none-checked (State.origin s1.0) a.1 (State.globals s1.0), typed-target-held (b.op_of n) vs G a ta))
                 | none ↦ λ tn.
                   let tw : md.typed_target (b.op_of n) ws (st.globals_of (rv.RState.process rs1)) ≡ none = grind (tn, eq, m.0) in
                   elim (md.module_store (b.op_of n) vs G []) as (λ o. md.module_store (b.op_of n) vs G [] ≡ o
@@ -1522,14 +1548,14 @@ told-flow n vs ws s1 rs1 eq m =
                     | some a ↦ λ ms.
                         -- It assigns a global of Main's, which is no module's, alike in both.
                         let z = (store-blocks (b.op_of n) vs G a ms).0 in
-                        let nb = store-not-module (State.origin s1) (b.op_of n) vs (globals_of (State.globals s1)) a ms in
-                        let am = assign-modules (State.origin s1) (e.t_stamp s1) a.1 a.2 (globals_of (State.globals s1)) nb in
-                        let ag = assign-globals_of (e.t_stamp s1) a.1 a.2 (State.globals s1) in
-                        let mm = moves-modules (State.origin s1) a.1 (untyped (some a.2)) (globals_of (State.globals s1)) nb in
-                        let mg = moves-globals_of a.1 a.2 (State.globals s1) in
-                        let fr = store-found (State.origin s1) (b.op_of n) vs (State.globals s1) a ms in
-                        let so = set_global-opened a.1 a.2 s1 m.10 in
-                        let sa = leb-trans (State.origin s1) (State.at s1) (State.at (set_global a.1 a.2 s1)) m.13 (set_global-at a.1 a.2 s1 (and-r _ _ m.10)) in
+                        let nb = store-not-module (State.origin s1.0) (b.op_of n) vs (globals_of (State.globals s1.0)) a ms in
+                        let am = assign-modules (State.origin s1.0) (e.t_stamp s1.0) a.1 a.2 (globals_of (State.globals s1.0)) nb in
+                        let ag = assign-globals_of (e.t_stamp s1.0) a.1 a.2 (State.globals s1.0) in
+                        let mm = moves-modules (State.origin s1.0) a.1 (untyped (some a.2)) (globals_of (State.globals s1.0)) nb in
+                        let mg = moves-globals_of a.1 a.2 (State.globals s1.0) in
+                        let fr = store-found (State.origin s1.0) (b.op_of n) vs (State.globals s1.0) a ms in
+                        let so = set_global-opened a.1 a.2 s1.0 m.10 in
+                        let sa = leb-trans (State.origin s1.0) (State.at s1.0) (State.at (set_global a.1 a.2 s1.0)) m.13 (set_global-at a.1 a.2 s1.0 (and-r _ _ m.10)) in
                         (grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z), (grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, m.7, z, am, ag), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, m.1), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, m.2),
                           grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, m.3), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, m.5), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, m.7, mm, mg), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, m.8, fr), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, m.9), grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, so), grind (m.11), grind (m.12),
                           grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, z, sa)))
@@ -1538,18 +1564,24 @@ told-flow n vs ws s1 rs1 eq m =
                           grind (pq, mc, ms, tn, tw, eq, m.0, m.4, m.6, m.13)))
                   ] refl
               ] refl
-          | false ↦ λ mc. (grind (pq, mc, eq, m.9, m.2), (grind (pq, mc, eq, m.9, m.0), grind (pq, mc, eq, m.9, m.1), grind (pq, mc, eq, m.9, m.2), grind (pq, mc, eq, m.9, m.3), grind (pq, mc, eq, m.9, m.4), grind (pq, mc, eq, m.9, m.5), grind (pq, mc, eq, m.9, m.6), grind (pq, mc, eq, m.9, m.7), grind (pq, mc, eq, m.9, m.8), grind (pq, mc, eq, m.9, m.9), grind (pq, mc, eq, m.9, m.10), grind (m.11), grind (m.12), grind (pq, mc, eq, m.9, m.13)))
+          | false ↦ λ mc.
+              -- A process operation on the definitions and heap keeps the heap's length (`run_builtin-heap`), which the
+              -- binding counts from.
+              let h3 : st.heap_of (run_builtin (rv.RState.at rs1) n ws (rv.RState.process rs1)).1 ≡ State.heap (told_call n vs s1).1.0 = grind (pq, mc, eq, m.9, m.3) in
+              let a12 = asks-kept s1 (told_call n vs s1).1 rs1 (run_builtin (rv.RState.at rs1) n ws (rv.RState.process rs1)).1 (grind (pq, mc, eq))
+                (run_builtin-heap (rv.RState.at rs1) n ws (rv.RState.process rs1)) m.3 h3 m.12 in
+              (grind (pq, mc, eq, m.9, m.2), (grind (pq, mc, eq, m.9, m.0), grind (pq, mc, eq, m.9, m.1), grind (pq, mc, eq, m.9, m.2), h3, grind (pq, mc, eq, m.9, m.4), grind (pq, mc, eq, m.9, m.5), grind (pq, mc, eq, m.9, m.6), grind (pq, mc, eq, m.9, m.7), grind (pq, mc, eq, m.9, m.8), grind (pq, mc, eq, m.9, m.9), grind (pq, mc, eq, m.9, m.10), grind (m.11), a12, grind (pq, mc, eq, m.9, m.13)))
         ] refl)
     | false ↦ λ pq.
         let p = rv.RState.process rs1 in
-        let wa = heap_args (Defs.decls (State.defs s1)) (State.heap s1) n vs in
+        let wa = heap_args (Defs.decls (State.defs s1.0)) (State.heap s1.0) n vs in
         let ha : heap_args (Defs.decls (st.defs_of p)) (st.heap_of p) n ws ≡ wa =
-          ap (λ dd. heap_args (Defs.decls dd) (st.heap_of p) n ws) m.2 ∙ ap (λ h. heap_args (Defs.decls (State.defs s1)) h n ws) m.3
-            ∙ ap (λ z. heap_args (Defs.decls (State.defs s1)) (State.heap s1) n z) (sym eq) in
-        let dd : st.defs_of p ≡ State.defs s1 = m.2 in
-        let ds1 = State.defs s1 in
+          ap (λ dd. heap_args (Defs.decls dd) (st.heap_of p) n ws) m.2 ∙ ap (λ h. heap_args (Defs.decls (State.defs s1.0)) h n ws) m.3
+            ∙ ap (λ z. heap_args (Defs.decls (State.defs s1.0)) (State.heap s1.0) n z) (sym eq) in
+        let dd : st.defs_of p ≡ State.defs s1.0 = m.2 in
+        let ds1 = State.defs s1.0 in
         let l : told_call n vs s1 ≡ plain-l n ds1 wa s1 =
-          rf.run_builtin_at-plain e.state_view (State.at s1) n vs s1 pq in
+          rf.run_builtin_at-plain (e.state_view e.streams) (State.at s1.0) n vs s1 pq in
         let r0 : run_builtin (rv.RState.at rs1) n ws p ≡ plain-r n (st.defs_of p) (heap_args (Defs.decls (st.defs_of p)) (st.heap_of p) n ws) p =
           rf.run_builtin_at-plain rf.process_view (rv.RState.at rs1) n ws p pq in
         let r : run_builtin (rv.RState.at rs1) n ws p ≡ plain-r n ds1 wa p =
@@ -1558,85 +1590,98 @@ told-flow n vs ws s1 rs1 eq m =
           (subst (λ z. Alike (plain-l n ds1 wa s1) z rs1) (sym r) (plain-flow n ds1 wa s1 rs1 m))
   ] refl
 
+-- An ask of the binding (#3844, #3852) that keeps its count: both hear the same reply, the tree evaluator's
+-- binding from its replies and count, `reval` from its replies and the heap's end, which are the same.
+asked : (s1 : TS) (rs1 : rv.RState) (q : fx.Ask) → Matches s1 rs1 → (fx.feed s1.1.1 q).1.1 ≡ s1.1.1.1
+    → (rf.ask_left (rv.RState.asks rs1) (length (st.heap_of (rv.RState.process rs1))) q ≡ ((fx.feed s1.1.1 q).0, (fx.feed s1.1.1 q).1.0))
+      × Matches (s1.0, (s1.1.0, (fx.feed s1.1.1 q).1)) (rv.with_asks (rf.ask_left (rv.RState.asks rs1) (length (st.heap_of (rv.RState.process rs1))) q).1 rs1)
+asked s1 rs1 q m kn =
+  let p = rv.RState.process rs1 in
+  let pq : (rv.RState.asks rs1, length (st.heap_of p)) ≡ s1.1.1 = ap (λ h. (rv.RState.asks rs1, length h)) m.3 ∙ sym m.12 in
+  let F = fx.feed (rv.RState.asks rs1, length (st.heap_of p)) q in
+  let F2 = fx.feed s1.1.1 q in
+  let same : F ≡ F2 = ap (λ z. fx.feed z q) pq in
+  let c : F2.1.1 ≡ length (State.heap s1.0) = kn ∙ ap (λ x. x.1) m.12 in
+  (ap (λ r. (r.0, r.1.0)) same,
+   (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.8, m.9, m.10, m.11, ap (λ x. (x, F2.1.1)) (ap (λ r. r.1.0) (sym same)) ∙ ap (λ y. (F.1.0, y)) c, m.13))
+
 -- The world ask (#3844): both take the next reply, from as many left, and ask of one version.
-ask-flow : (s1 : State) (rs1 : rv.RState) → Matches s1 rs1
-    → ((rv.world_r rs1).0 ≡ rv.flow_of (e.world_t s1).0) × Matches (e.world_t s1).1 (rv.world_r rs1).1
+ask-flow : (s1 : TS) (rs1 : rv.RState) → Matches s1 rs1
+    → ((rv.world_r rs1).0 ≡ rv.flow_of (e.world_t e.streams s1).0) × Matches (e.world_t e.streams s1).1 (rv.world_r rs1).1
 ask-flow s1 rs1 m =
-  let same : rf.ask_left (rv.RState.asks rs1) (length (st.heap_of (rv.RState.process rs1))) (fx.world (st.newest (rv.RState.process rs1)))
-      ≡ rf.ask_left (State.asks s1) (length (State.heap s1)) (fx.world (State.version s1)) =
-    ap (λ fs. rf.ask_left fs (length (st.heap_of (rv.RState.process rs1))) (fx.world (st.newest (rv.RState.process rs1)))) (sym m.12)
-      ∙ ap (λ h. rf.ask_left (State.asks s1) (length h) (fx.world (st.newest (rv.RState.process rs1)))) m.3
-      ∙ ap (λ v. rf.ask_left (State.asks s1) (length (State.heap s1)) (fx.world v)) m.7 in
-  (ap (λ (r : Reply × List Reply). rv.flow_of (fx.world_outcome r.0)) same,
-   (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.8, m.9, m.10, m.11, ap (λ (r : Reply × List Reply). r.1) (sym same), m.13))
+  let q = fx.world (State.version s1.0) in
+  let L = length (st.heap_of (rv.RState.process rs1)) in
+  let A = asked s1 rs1 q m (feed-world-n s1.1.1.0 s1.1.1.1 (State.version s1.0)) in
+  let W : rv.world_r rs1 ≡ (rv.flow_of (fx.world_outcome (rf.ask_left (rv.RState.asks rs1) L q).0), rv.with_asks (rf.ask_left (rv.RState.asks rs1) L q).1 rs1) =
+    ap (λ v. (rv.flow_of (fx.world_outcome (rf.ask_left (rv.RState.asks rs1) L (fx.world v)).0), rv.with_asks (rf.ask_left (rv.RState.asks rs1) L (fx.world v)).1 rs1)) m.7 in
+  subst (λ z. (z.0 ≡ rv.flow_of (e.world_t e.streams s1).0) × Matches (e.world_t e.streams s1).1 z.1) (sym W)
+    (ap (λ (r : Reply × List Reply). rv.flow_of (fx.world_outcome r.0)) A.0, A.1)
 
 -- A pointer cast (#3380 K2): its value, or the same ask of the same replies at the same heap's end.
-cast-flow : (a : ptrs.Cast) (s1 : State) (rs1 : rv.RState) → Matches s1 rs1
-    → ((rv.cast_r a rs1).0 ≡ rv.flow_of (e.cast_t a s1).0) × Matches (e.cast_t a s1).1 (rv.cast_r a rs1).1
+cast-flow : (a : ptrs.Cast) (s1 : TS) (rs1 : rv.RState) → Matches s1 rs1
+    → ((rv.cast_r a rs1).0 ≡ rv.flow_of (e.cast_t e.streams a s1).0) × Matches (e.cast_t e.streams a s1).1 (rv.cast_r a rs1).1
 cast-flow (cast_value v) s1 rs1 m = (refl, m)
 cast-flow (cast_resolve k dn) s1 rs1 m =
-  let pair : (rv.RState.asks rs1, length (st.heap_of (rv.RState.process rs1))) ≡ (State.asks s1, length (State.heap s1)) =
-    ap (λ fs. (fs, length (st.heap_of (rv.RState.process rs1)))) (sym m.12) ∙ ap (λ h. (State.asks s1, length h)) m.3 in
-  (ap (λ (q : List Reply × ℕ). rv.flow_of (fx.resolved q.1 k dn (rf.ask_left q.0 q.1 (fx.resolve k)).0)) pair,
-   (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.8, m.9, m.10, m.11, ap (λ (q : List Reply × ℕ). (rf.ask_left q.0 q.1 (fx.resolve k)).1) (sym pair), m.13))
+  let L = length (st.heap_of (rv.RState.process rs1)) in
+  let A = asked s1 rs1 (fx.resolve k) m (feed-resolve-n s1.1.1.0 s1.1.1.1 k) in
+  (ap (λ n0. rv.flow_of (fx.resolved n0 k dn (rf.ask_left (rv.RState.asks rs1) L (fx.resolve k)).0)) (ap length m.3)
+     ∙ ap (λ (r : Reply × List Reply). rv.flow_of (fx.resolved (length (State.heap s1.0)) k dn r.0)) A.0, A.1)
 cast-flow (cast_address sg c o) s1 rs1 m =
-  let pair : (rv.RState.asks rs1, length (st.heap_of (rv.RState.process rs1))) ≡ (State.asks s1, length (State.heap s1)) =
-    ap (λ fs. (fs, length (st.heap_of (rv.RState.process rs1)))) (sym m.12) ∙ ap (λ h. (State.asks s1, length h)) m.3 in
-  (ap (λ (q : List Reply × ℕ). rv.flow_of (fx.addressed sg o (rf.ask_left q.0 q.1 (fx.address c)).0)) pair,
-   (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.8, m.9, m.10, m.11, ap (λ (q : List Reply × ℕ). (rf.ask_left q.0 q.1 (fx.address c)).1) (sym pair), m.13))
+  let A = asked s1 rs1 (fx.address c) m (feed-address-n s1.1.1.0 s1.1.1.1 c) in
+  (ap (λ (r : Reply × List Reply). rv.flow_of (fx.addressed sg o r.0)) A.0, A.1)
 
 -- A builtin that isn't the world ask, on each side: a pointer cast, or any other.
-abbrev cast_or_e : Option ptrs.Cast → List ℕ → List Value → State → Outcome × State
-cast_or_e o n vs s = elim o [ | some a ↦ e.cast_t a s | none ↦ told_call n vs s ]
+abbrev cast_or_e : Option ptrs.Cast → List ℕ → List Value → TS → Outcome × TS
+cast_or_e o n vs s = elim o [ | some a ↦ e.cast_t e.streams a s | none ↦ told_call n vs s ]
 
 abbrev cast_or_r : Option ptrs.Cast → List ℕ → List Value → rv.RState → rv.Flow × rv.RState
 cast_or_r o n ws rs = elim o [ | some a ↦ rv.cast_r a rs | none ↦ heeded (run_builtin (rv.RState.at rs) n ws (rv.RState.process rs)) rs ]
 
-cast-or-flow : (o : Option ptrs.Cast) (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
+cast-or-flow : (o : Option ptrs.Cast) (n : List ℕ) (vs ws : List Value) (s1 : TS) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
     → ((cast_or_r o n ws rs1).0 ≡ rv.flow_of (cast_or_e o n vs s1).0) × Matches (cast_or_e o n vs s1).1 (cast_or_r o n ws rs1).1
 cast-or-flow (some a) n vs ws s1 rs1 eq m = cast-flow a s1 rs1 m
 cast-or-flow none n vs ws s1 rs1 eq m = told-flow n vs ws s1 rs1 eq m
 
 -- A builtin called by its name: what it returns and prints, and the replies it leaves, alike.
-pub named-flow : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
-    → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1
+pub named-flow : (n : List ℕ) (vs ws : List Value) (s1 : TS) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
+    → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call e.streams n vs s1).0) × Matches (e.named_call e.streams n vs s1).1 (rv.invoke_r n ws rs1).1
 named-flow n vs ws s1 rs1 eq m =
-  let X = rf.cast_asked (State.defs s1) n vs in
+  let X = rf.cast_asked (State.defs s1.0) n vs in
   let D : rf.cast_asked (st.defs_of (rv.RState.process rs1)) n ws ≡ X =
-    ap (λ d. rf.cast_asked d n ws) m.2 ∙ ap (λ w. rf.cast_asked (State.defs s1) n w) (sym eq) in
-  subst (λ c. ((cond c (rv.world_r rs1) (cast_or_r (rf.cast_asked (st.defs_of (rv.RState.process rs1)) n ws) n ws rs1)).0 ≡ rv.flow_of (e.named_call n vs s1).0)
-      × Matches (e.named_call n vs s1).1 (cond c (rv.world_r rs1) (cast_or_r (rf.cast_asked (st.defs_of (rv.RState.process rs1)) n ws) n ws rs1)).1)
+    ap (λ d. rf.cast_asked d n ws) m.2 ∙ ap (λ w. rf.cast_asked (State.defs s1.0) n w) (sym eq) in
+  subst (λ c. ((cond c (rv.world_r rs1) (cast_or_r (rf.cast_asked (st.defs_of (rv.RState.process rs1)) n ws) n ws rs1)).0 ≡ rv.flow_of (e.named_call e.streams n vs s1).0)
+      × Matches (e.named_call e.streams n vs s1).1 (cond c (rv.world_r rs1) (cast_or_r (rf.cast_asked (st.defs_of (rv.RState.process rs1)) n ws) n ws rs1)).1)
     (ap (rf.world_ask n) eq)
-    (subst (λ o. ((cond (rf.world_ask n vs) (rv.world_r rs1) (cast_or_r o n ws rs1)).0 ≡ rv.flow_of (e.named_call n vs s1).0)
-        × Matches (e.named_call n vs s1).1 (cond (rf.world_ask n vs) (rv.world_r rs1) (cast_or_r o n ws rs1)).1)
+    (subst (λ o. ((cond (rf.world_ask n vs) (rv.world_r rs1) (cast_or_r o n ws rs1)).0 ≡ rv.flow_of (e.named_call e.streams n vs s1).0)
+        × Matches (e.named_call e.streams n vs s1).1 (cond (rf.world_ask n vs) (rv.world_r rs1) (cast_or_r o n ws rs1)).1)
       (sym D)
-      (elim (rf.world_ask n vs) as (λ c. ((cond c (rv.world_r rs1) (cast_or_r X n ws rs1)).0 ≡ rv.flow_of (cond c (e.world_t s1) (cast_or_e X n vs s1)).0)
-        × Matches (cond c (e.world_t s1) (cast_or_e X n vs s1)).1 (cond c (rv.world_r rs1) (cast_or_r X n ws rs1)).1) [
+      (elim (rf.world_ask n vs) as (λ c. ((cond c (rv.world_r rs1) (cast_or_r X n ws rs1)).0 ≡ rv.flow_of (cond c (e.world_t e.streams s1) (cast_or_e X n vs s1)).0)
+        × Matches (cond c (e.world_t e.streams s1) (cast_or_e X n vs s1)).1 (cond c (rv.world_r rs1) (cast_or_r X n ws rs1)).1) [
         | true ↦ ask-flow s1 rs1 m
         | false ↦ cast-or-flow X n vs ws s1 rs1 eq m
       ]))
 
-pub named-out : (n : List ℕ) (vs ws : List Value) (s1 : State) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
-    → OutRel (e.named_call n vs s1).0 (rv.invoke_r n ws rs1).0 × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1
+pub named-out : (n : List ℕ) (vs ws : List Value) (s1 : TS) (rs1 : rv.RState) → vs ≡ ws → Matches s1 rs1
+    → OutRel (e.named_call e.streams n vs s1).0 (rv.invoke_r n ws rs1).0 × Matches (e.named_call e.streams n vs s1).1 (rv.invoke_r n ws rs1).1
 named-out n vs ws s1 rs1 eq m =
   let nf = named-flow n vs ws s1 rs1 eq m in
-  (subst (λ z. OutRel (e.named_call n vs s1).0 z) (sym nf.0) (flow-out (e.named_call n vs s1).0), nf.1)
+  (subst (λ z. OutRel (e.named_call e.streams n vs s1).0 z) (sym nf.0) (flow-out (e.named_call e.streams n vs s1).0), nf.1)
 
 -- A value called on the gathered values: what it returns and prints, alike. A builtin's function, or a
 -- type that converts, is that builtin by its name (#667).
-pub call-out : (v : Value) (g : e.Got) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
-    → OutRel (elim g [ | ok vs ↦ (e.value_call v vs s1).0 | thrown x ↦ thrown x ]) (rv.value_vals v (vv, rs1)).0
-      × Matches (elim g [ | ok vs ↦ (e.value_call v vs s1).1 | thrown x ↦ s1 ]) (rv.value_vals v (vv, rs1)).1
+pub call-out : (v : Value) (g : e.Got) (vv : rv.Vals) (s1 : TS) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
+    → OutRel (elim g [ | ok vs ↦ (e.value_call e.streams v vs s1).0 | thrown x ↦ thrown x ]) (rv.value_vals v (vv, rs1)).0
+      × Matches (elim g [ | ok vs ↦ (e.value_call e.streams v vs s1).1 | thrown x ↦ s1 ]) (rv.value_vals v (vv, rs1)).1
 call-out v (ok vs) (rv.value ws) s1 rs1 eq m =
   elim (eqb (b.value_op v) 0) as (λ q. eqb (b.value_op v) 0 ≡ q
-      → OutRel (e.value_call v vs s1).0 (rv.value_call_r v ws rs1).0 × Matches (e.value_call v vs s1).1 (rv.value_call_r v ws rs1).1) [
+      → OutRel (e.value_call e.streams v vs s1).0 (rv.value_call_r v ws rs1).0 × Matches (e.value_call e.streams v vs s1).1 (rv.value_call_r v ws rs1).1) [
     | true ↦ λ z. elim (ctor.is_typ v) as (λ q2. ctor.is_typ v ≡ q2
-          → OutRel (e.value_call v vs s1).0 (rv.value_call_r v ws rs1).0 × Matches (e.value_call v vs s1).1 (rv.value_call_r v ws rs1).1) [
+          → OutRel (e.value_call e.streams v vs s1).0 (rv.value_call_r v ws rs1).0 × Matches (e.value_call e.streams v vs s1).1 (rv.value_call_r v ws rs1).1) [
         | true ↦ λ ty.
-            let R = ctor.bare_ctor v vs (State.at s1) (State.defs s1) in
-            let dq : st.defs_of (rv.RState.process rs1) ≡ State.defs s1 = m.2 in
-            let wq : rv.RState.at rs1 ≡ State.at s1 = m.8 in
-            let l : (e.value_call v vs s1).0 ≡ R.0 = grind (z, ty) in
+            let R = ctor.bare_ctor v vs (State.at s1.0) (State.defs s1.0) in
+            let dq : st.defs_of (rv.RState.process rs1) ≡ State.defs s1.0 = m.2 in
+            let wq : rv.RState.at rs1 ≡ State.at s1.0 = m.8 in
+            let l : (e.value_call e.streams v vs s1).0 ≡ R.0 = grind (z, ty) in
             let r : (rv.value_call_r v ws rs1).0 ≡ rv.flow_of R.0 = grind (z, ty, eq, dq, wq) in
             (subst (λ y. OutRel y (rv.value_call_r v ws rs1).0) (sym l) (subst (λ y. OutRel R.0 y) (sym r) (flow-out R.0)),
              grind (m, z, ty, eq, dq, wq))
@@ -1652,18 +1697,18 @@ call-out v ca1 ca2 s1 rs1 eq m = absurd eq
 
 -- A call with no keyword argument: the callee's value first (as Julia 1.14 reads it, #667), then the
 -- arguments' values in order, then the value called.
-pub call-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub call-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (h : Head) (sp fsp : a.Span) (f : List ℕ) (ys : List Expr) (rs : List Res) → PairRel ev (go c) ys rs
     → kw_any (reverse ys) ≡ false → EachR IsPos (reverse rs)
-    → StepRel (λ s. e.call ev (a.apply (a.head h sp) (a.sym f fsp ∷ reverse ys)) s) (λ rs1. rv.call_r go c (global f ∷ reverse rs) rs1)
+    → StepRel (λ s. e.call e.streams ev (a.apply (a.head h sp) (a.sym f fsp ∷ reverse ys)) s) (λ rs1. rv.call_r go c (global f ∷ reverse rs) rs1)
 call-corr ev go c h sp fsp f ys rs pr nk ip = λ s rs1 m.
   let X = a.apply (a.head h sp) (a.sym f fsp ∷ reverse ys) in
   let rd = read-agrees f s rs1 m in
   let ce = callee-apply (a.head h sp) (a.sym f fsp) (reverse ys) in
   let hk = has_kw-apply (a.app (a.head h sp) (a.sym f fsp)) (reverse ys) refl nk in
   let cp = classify-pos (reverse rs) ip in
-  elim (read_var f s) as (λ o. read_var f s ≡ o
-      → OutRel (e.call ev X s).0 (rv.call_r go c (global f ∷ reverse rs) rs1).0 × Matches (e.call ev X s).1 (rv.call_r go c (global f ∷ reverse rs) rs1).1) [
+  elim (read_var f s.0) as (λ o. read_var f s.0 ≡ o
+      → OutRel (e.call e.streams ev X s).0 (rv.call_r go c (global f ∷ reverse rs) rs1).0 × Matches (e.call e.streams ev X s).1 (rv.call_r go c (global f ∷ reverse rs) rs1).1) [
     | ok v ↦ λ er.
         let vc = values-corr ev go c h sp (a.sym f fsp) ys rs pr s rs1 m in
         let E = e.values ev X s in
@@ -1676,49 +1721,49 @@ call-corr ev go c h sp fsp f ys rs pr nk ip = λ s rs1 m.
 -- ---- Comparison chains (layer 4f)
 
 -- A chain's later arguments, each linked in turn (`eval`'s `link`, left to right).
-abbrev pub linksE : (Expr → State → Outcome × State) → e.Chain → List Expr → State → e.Chain × State
+abbrev pub linksE : (Expr → TS → Outcome × TS) → e.Chain → List Expr → TS → e.Chain × TS
 linksE ev ch [] s = (ch, s)
-linksE ev ch (x ∷ xs) s = let r = e.link ev ch x s in linksE ev r.0 xs r.1
+linksE ev ch (x ∷ xs) s = let r = e.link e.streams ev ch x s in linksE ev r.0 xs r.1
 
 -- A chain's outcome, with the state.
-abbrev pub finL : e.Chain × State → Outcome × State
+abbrev pub finL : e.Chain × TS → Outcome × TS
 finL r = (e.finish r.0, r.1)
 
 -- A decided chain stays decided.
-pub linksE-stopped : (ev : Expr → State → Outcome × State) (o : Outcome) (xs : List Expr) (s : State)
+pub linksE-stopped : (ev : Expr → TS → Outcome × TS) (o : Outcome) (xs : List Expr) (s : TS)
     → linksE ev (e.stopped o) xs s ≡ (e.stopped o, s)
 linksE-stopped ev o [] s = refl
 linksE-stopped ev o (x ∷ xs) s = linksE-stopped ev o xs s
 
 -- A chain's later arguments and their translations: the same operator, and corresponding operands.
-abbrev pub ChainPairs : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
+abbrev pub ChainPairs : (Expr → TS → Outcome × TS) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List Res → Type 0
 ChainPairs ev go [] [] = Unit {0}
 ChainPairs ev go (a.sym op osp ∷ z ∷ P) (global op2 ∷ rz ∷ Q) = (op ≡ op2) × StepRel (ev z) (go rz) × ChainPairs ev go P Q
 ChainPairs ev go P Q = ⊥
 
 -- One comparison, then the rest of the chain: the builtin's value goes on as the last comparison, or
 -- its exception stops the chain; what it prints, alike.
-pub test-then : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub test-then : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (P : List Expr) (Q : List Res) (op op2 : List ℕ) → op ≡ op2
     → ((w2 t2 : Value) → StepRel (λ s0. finL (linksE ev (e.left w2 t2) P s0)) (λ rs0. rv.links_r go c w2 t2 Q rs0))
-    → (w w2 : Value) → StepRel (λ s2. finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1))
+    → (w w2 : Value) → StepRel (λ s2. finL (linksE ev (e.compared w2 (e.named_call e.streams op (w ∷ w2 ∷ []) s2).0) P (e.named_call e.streams op (w ∷ w2 ∷ []) s2).1))
         (λ rs2. rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3))
 test-then ev go c P Q op op2 eq ih w w2 = λ s2 rs2 m2.
   let nf = named-flow op (w ∷ w2 ∷ []) (w ∷ w2 ∷ []) s2 rs2 refl m2 in
-  elim (e.named_call op (w ∷ w2 ∷ []) s2).0 as (λ o. (e.named_call op (w ∷ w2 ∷ []) s2).0 ≡ o
-      → OutRel (finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1)).0
+  elim (e.named_call e.streams op (w ∷ w2 ∷ []) s2).0 as (λ o. (e.named_call e.streams op (w ∷ w2 ∷ []) s2).0 ≡ o
+      → OutRel (finL (linksE ev (e.compared w2 (e.named_call e.streams op (w ∷ w2 ∷ []) s2).0) P (e.named_call e.streams op (w ∷ w2 ∷ []) s2).1)).0
           (rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)).0
-        × Matches (finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1)).1
+        × Matches (finL (linksE ev (e.compared w2 (e.named_call e.streams op (w ∷ w2 ∷ []) s2).0) P (e.named_call e.streams op (w ∷ w2 ∷ []) s2).1)).1
           (rv.then_r (rv.op_r (global op2) w w2 rs2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)).1) [
     | ok t2 ↦ λ ec.
-        let r = ih w2 t2 (e.named_call op (w ∷ w2 ∷ []) s2).1 (rv.invoke_r op (w ∷ w2 ∷ []) rs2).1 nf.1 in
+        let r = ih w2 t2 (e.named_call e.streams op (w ∷ w2 ∷ []) s2).1 (rv.invoke_r op (w ∷ w2 ∷ []) rs2).1 nf.1 in
         grind (r, ec, eq, nf.0)
-    | thrown x ↦ λ ec. grind (ec, eq, nf.0, nf.1, linksE-stopped ev (thrown x) P (e.named_call op (w ∷ w2 ∷ []) s2).1)
+    | thrown x ↦ λ ec. grind (ec, eq, nf.0, nf.1, linksE-stopped ev (thrown x) P (e.named_call e.streams op (w ∷ w2 ∷ []) s2).1)
   ] refl
 
 -- A chain's later links, from its last right operand `w` and comparison `t`, against `links_r`:
 -- each `t` decides, then the next operand and comparison; the last comparison's value.
-pub links-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub links-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (P : List Expr) (Q : List Res) → ChainPairs ev (go c) P Q
     → (w t : Value) → StepRel (λ s. finL (linksE ev (e.left w t) P s)) (λ rs. rv.links_r go c w t Q rs)
 links-corr ev go c [] [] cp w t = λ s rs m. (refl, m)
@@ -1731,7 +1776,7 @@ links-corr ev go c (a.sym op osp ∷ z ∷ P) (global op2 ∷ rz ∷ Q) cp w t =
           (rv.links_r go c w t (global op2 ∷ rz ∷ Q) rs).1) [
     | bool true ↦ λ et.
         let b = bind-corr (ev z) (go c rz)
-          (λ w2 s2. finL (linksE ev (e.compared w2 (e.named_call op (w ∷ w2 ∷ []) s2).0) P (e.named_call op (w ∷ w2 ∷ []) s2).1))
+          (λ w2 s2. finL (linksE ev (e.compared w2 (e.named_call e.streams op (w ∷ w2 ∷ []) s2).0) P (e.named_call e.streams op (w ∷ w2 ∷ []) s2).1))
           (λ w2 s2. rv.then_r (rv.op_r (global op2) w w2 s2) (λ t2 s3. rv.links_r go c w2 t2 Q s3)) cp.1
           (λ w2 s2 rs2 m2. test-then ev go c P Q op op2 cp.0 ih w w2 s2 rs2 m2) s rs m in
         grind (b, et, linksE-stopped)
@@ -1745,39 +1790,39 @@ pub opens-long : (g x o y : Expr) (L : List Expr) → e.opens (a.apply (a.app (a
 opens-long g x o y [] = refl
 opens-long g x o y (z ∷ L) = opens-long (a.app g x) o y z L
 
-pub linksE-snoc : (ev : Expr → State → Outcome × State) (ch : e.Chain) (L : List Expr) (z : Expr) (s : State)
-    → linksE ev ch (L ++ (z ∷ [])) s ≡ (let r = linksE ev ch L s in e.link ev r.0 z r.1)
+pub linksE-snoc : (ev : Expr → TS → Outcome × TS) (ch : e.Chain) (L : List Expr) (z : Expr) (s : TS)
+    → linksE ev ch (L ++ (z ∷ [])) s ≡ (let r = linksE ev ch L s in e.link e.streams ev r.0 z r.1)
 linksE-snoc ev ch [] z s = refl
-linksE-snoc ev ch (x ∷ L) z s = let r = e.link ev ch x s in linksE-snoc ev r.0 L z r.1
+linksE-snoc ev ch (x ∷ L) z s = let r = e.link e.streams ev ch x s in linksE-snoc ev r.0 L z r.1
 
 -- `eval`'s chain over its spine: the first comparison, then the later links in order (the list
 -- reversed for the induction).
-pub chain-apply : (ev : Expr → State → Outcome × State) (hd x o y : Expr) (ys : List Expr) (s : State)
-    → e.chain ev (a.apply hd (x ∷ o ∷ y ∷ reverse ys)) s
-      ≡ (let r0 = e.chain ev (a.apply hd (x ∷ o ∷ y ∷ [])) s in linksE ev r0.0 (reverse ys) r0.1)
+pub chain-apply : (ev : Expr → TS → Outcome × TS) (hd x o y : Expr) (ys : List Expr) (s : TS)
+    → e.chain e.streams ev (a.apply hd (x ∷ o ∷ y ∷ reverse ys)) s
+      ≡ (let r0 = e.chain e.streams ev (a.apply hd (x ∷ o ∷ y ∷ [])) s in linksE ev r0.0 (reverse ys) r0.1)
 chain-apply ev hd x o y [] s = refl
 chain-apply ev hd x o y (z ∷ ys) s =
   let ae : a.apply hd (x ∷ o ∷ y ∷ reverse (z ∷ ys)) ≡ a.app (a.apply hd (x ∷ o ∷ y ∷ reverse ys)) z =
     ap (λ l. a.apply hd (x ∷ o ∷ y ∷ l)) (reverse-cons z ys) ∙ apply-snoc hd (x ∷ o ∷ y ∷ reverse ys) z in
   let op = opens-long hd x o y (reverse ys) in
   let ih = chain-apply ev hd x o y ys s in
-  let r0 = e.chain ev (a.apply hd (x ∷ o ∷ y ∷ [])) s in
+  let r0 = e.chain e.streams ev (a.apply hd (x ∷ o ∷ y ∷ [])) s in
   let ls = linksE-snoc ev r0.0 (reverse ys) z r0.1 in
   grind (ae, op, ih, ls, reverse-cons z ys)
 
 -- The first comparison and the links after it, as binds.
-pub chain-first : (ev : Expr → State → Outcome × State) (h : Head) (sp osp : a.Span) (x y : Expr) (op : List ℕ) (P : List Expr) (s : State)
-    → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
+pub chain-first : (ev : Expr → TS → Outcome × TS) (h : Head) (sp osp : a.Span) (x y : Expr) (op : List ℕ) (P : List Expr) (s : TS)
+    → finL (let r0 = e.chain e.streams ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
       ≡ e.then_o (ev x s) (λ v s1. e.then_o (ev y s1) (λ w s2.
-          finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))
+          finL (linksE ev (e.compared w (e.named_call e.streams op (v ∷ w ∷ []) s2).0) P (e.named_call e.streams op (v ∷ w ∷ []) s2).1)))
 chain-first ev h sp osp x y op P s =
-  elim (ev x s).0 as (λ o1. (ev x s).0 ≡ o1 → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
+  elim (ev x s).0 as (λ o1. (ev x s).0 ≡ o1 → finL (let r0 = e.chain e.streams ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
       ≡ e.then_o (o1, (ev x s).1) (λ v s1. e.then_o (ev y s1) (λ w s2.
-          finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))) [
+          finL (linksE ev (e.compared w (e.named_call e.streams op (v ∷ w ∷ []) s2).0) P (e.named_call e.streams op (v ∷ w ∷ []) s2).1)))) [
     | ok v ↦ λ e1. elim (ev y (ev x s).1).0 as (λ o2. (ev y (ev x s).1).0 ≡ o2
-          → finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
+          → finL (let r0 = e.chain e.streams ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1)
             ≡ e.then_o (ok v, (ev x s).1) (λ v0 s1. e.then_o (ev y s1) (λ w s2.
-                finL (linksE ev (e.compared w (e.named_call op (v0 ∷ w ∷ []) s2).0) P (e.named_call op (v0 ∷ w ∷ []) s2).1)))) [
+                finL (linksE ev (e.compared w (e.named_call e.streams op (v0 ∷ w ∷ []) s2).0) P (e.named_call e.streams op (v0 ∷ w ∷ []) s2).1)))) [
         | ok w ↦ λ e2. grind (e1, e2)
         | thrown z ↦ λ e2. grind (e1, e2, linksE-stopped ev (thrown z) P (ev y (ev x s).1).1)
       ] refl
@@ -1786,18 +1831,18 @@ chain-first ev h sp osp x y op P s =
 
 -- A comparison chain: its operands left to right, each comparison after its right operand, a later
 -- link only after a `true`; the last comparison's value (#499).
-pub chain-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub chain-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (h : Head) (sp osp : a.Span) (x y : Expr) (op op2 : List ℕ) (rx ry : Res) (P : List Expr) (Q : List Res)
     → StepRel (ev x) (go c rx) → StepRel (ev y) (go c ry) → op ≡ op2 → ChainPairs ev (go c) P Q
-    → StepRel (λ s. finL (let r0 = e.chain ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1))
+    → StepRel (λ s. finL (let r0 = e.chain e.streams ev (a.apply (a.head h sp) (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE ev r0.0 P r0.1))
         (λ rs. rv.chain_r go c (rx ∷ global op2 ∷ ry ∷ Q) rs)
 chain-corr ev go c h sp osp x y op op2 rx ry P Q sx sy eq cp = λ s rs m.
   let lc = links-corr ev go c P Q cp in
   let b = bind-corr (ev x) (go c rx)
-    (λ v s1. e.then_o (ev y s1) (λ w s2. finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1)))
+    (λ v s1. e.then_o (ev y s1) (λ w s2. finL (linksE ev (e.compared w (e.named_call e.streams op (v ∷ w ∷ []) s2).0) P (e.named_call e.streams op (v ∷ w ∷ []) s2).1)))
     (λ v s1. rv.then_r (go c ry s1) (λ w s2. rv.then_r (rv.op_r (global op2) v w s2) (λ t s3. rv.links_r go c w t Q s3))) sx
     (λ v. bind-corr (ev y) (go c ry)
-      (λ w s2. finL (linksE ev (e.compared w (e.named_call op (v ∷ w ∷ []) s2).0) P (e.named_call op (v ∷ w ∷ []) s2).1))
+      (λ w s2. finL (linksE ev (e.compared w (e.named_call e.streams op (v ∷ w ∷ []) s2).0) P (e.named_call e.streams op (v ∷ w ∷ []) s2).1))
       (λ w s2. rv.then_r (rv.op_r (global op2) v w s2) (λ t s3. rv.links_r go c w t Q s3)) sy
       (λ w. test-then ev go c P Q op op2 eq lc v w)) s rs m in
   grind (b, chain-first ev h sp osp x y op P s)
@@ -1806,12 +1851,12 @@ chain-corr ev go c h sp osp x y op op2 rx ry P Q sx sy eq cp = λ s rs m.
 
 -- A call's argument against its classified translation: a keyword argument's value, or a positional
 -- argument; each corresponding, and a name or a literal exactly when Julia reads it where it is used.
-abbrev pub KwArg : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → Expr → lw.CallArg → Type 0
+abbrev pub KwArg : (Expr → TS → Outcome × TS) → (Res → rv.RState → rv.Flow × rv.RState) → Expr → lw.CallArg → Type 0
 KwArg ev go (a.app (a.app a.kw k) x) (lw.i_kw v) = StepRel (ev x) (go v) × (lw.is_simple v ≡ e.is_atom x)
 KwArg ev go y (lw.i_pos r) = (e.is_kw y ≡ false) × StepRel (ev y) (go r) × (lw.is_simple r ≡ e.is_atom y)
 KwArg ev go y ca = ⊥
 
-abbrev pub KwArgs : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List lw.CallArg → Type 0
+abbrev pub KwArgs : (Expr → TS → Outcome × TS) → (Res → rv.RState → rv.Flow × rv.RState) → List Expr → List lw.CallArg → Type 0
 KwArgs ev go [] [] = Unit {0}
 KwArgs ev go (y ∷ L) (ca ∷ cs) = KwArg ev go y ca × KwArgs ev go L cs
 KwArgs ev go L cs = ⊥
@@ -1838,7 +1883,7 @@ tuple-invoke vs s =
 
 -- Classified arguments with no `parameters` block: none of a block's entries, and a keyword exactly
 -- where the source has one.
-pub kwargs-blocks : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+pub kwargs-blocks : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
     (L : List Expr) (cs : List lw.CallArg) → KwArgs ev go L cs → lw.blocks_of cs ≡ []
 kwargs-blocks ev go [] [] ka = refl
 kwargs-blocks ev go (a.app (a.app a.kw k) x ∷ L) (lw.i_kw v ∷ cs) ka = kwargs-blocks ev go L cs ka.1
@@ -1846,7 +1891,7 @@ kwargs-blocks ev go (y ∷ L) (lw.i_pos r ∷ cs) ka = kwargs-blocks ev go L cs 
 kwargs-blocks ev go (y ∷ L) (ca ∷ cs) ka = absurd ka.0
 kwargs-blocks ev go L cs ka = absurd ka
 
-pub kwargs-has : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+pub kwargs-has : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
     (L : List Expr) (cs : List lw.CallArg) → KwArgs ev go L cs → lw.has_kw cs ≡ kw_any L
 kwargs-has ev go [] [] ka = refl
 kwargs-has ev go (a.app (a.app a.kw k) x ∷ L) (lw.i_kw v ∷ cs) ka = refl
@@ -1912,17 +1957,17 @@ pub names-m4 : (n0 : ℕ) (h : Head) (sp fsp : a.Span) (f : List ℕ) (L : List 
 names-m4 n0 h sp fsp f L e0 = names-fold (a.head h sp) (a.sym f fsp) L ∙ nfold-m4 n0 [] L e0
 
 -- An argument after the first pass against `prep_r`'s: the same value, or an atom whose read corresponds.
-abbrev pub ARel : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → e.EArg → rv.RArg → Type 0
+abbrev pub ARel : (Expr → TS → Outcome × TS) → (Res → rv.RState → rv.Flow × rv.RState) → e.EArg → rv.RArg → Type 0
 ARel ev go (e.enow v) (rv.rnow w) = v ≡ w
 ARel ev go (e.elater x) (rv.rlater r) = StepRel (e.atom_e ev x) (go r)
 ARel ev go p q = ⊥
 
-abbrev pub AsRel : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List e.EArg → List rv.RArg → Type 0
+abbrev pub AsRel : (Expr → TS → Outcome × TS) → (Res → rv.RState → rv.Flow × rv.RState) → List e.EArg → List rv.RArg → Type 0
 AsRel ev go [] [] = Unit {0}
 AsRel ev go (p ∷ ps) (q ∷ qs) = ARel ev go p q × AsRel ev go ps qs
 AsRel ev go ps qs = ⊥
 
-pub asrel-snoc : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+pub asrel-snoc : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
     (ps : List e.EArg) (qs : List rv.RArg) (p : e.EArg) (q : rv.RArg) → AsRel ev go ps qs → ARel ev go p q
     → AsRel ev go (ps ++ (p ∷ [])) (qs ++ (q ∷ []))
 asrel-snoc ev go [] [] p q r a0 = (a0, tt)
@@ -1930,7 +1975,7 @@ asrel-snoc ev go (x ∷ ps) (y ∷ qs) p q r a0 = (r.0, asrel-snoc ev go ps qs p
 asrel-snoc ev go ca2 ca3 p q r a0 = absurd r
 
 -- An atom read where it is used is `ev` of it.
-pub atom-step : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (x : Expr) (r : Res)
+pub atom-step : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState) (x : Expr) (r : Res)
     → e.is_atom x ≡ true → StepRel (ev x) (go r) → StepRel (e.atom_e ev x) (go r)
 atom-step ev go (a.lit l sp) r ia st = st
 atom-step ev go (a.sym n sp) r ia st = st
@@ -1944,9 +1989,9 @@ vrel-cons v w (thrown x) rv.starved e1 e2 = e2
 vrel-cons v w g vv e1 e2 = absurd e2
 
 -- An atom read, then the arguments after it, from corresponding outcomes.
-pub args-out : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub args-out : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (L : List e.EArg) (R : List rv.RArg) → VStep (e.args_e ev L) (rv.args_r go c R)
-    → (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
+    → (o : Outcome) (fl : rv.Flow) (s1 : TS) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
     → VRel (bind_step (o, s1) (λ v s2. (e.cons_got v (e.args_e ev L s2).0, (e.args_e ev L s2).1))).0
            (bind_split rv.flow_split (fl, rs1) (λ v s2. (rv.cons_vals v (rv.args_r go c R s2).0, (rv.args_r go c R s2).1))).0
       × Matches (bind_step (o, s1) (λ v s2. (e.cons_got v (e.args_e ev L s2).0, (e.args_e ev L s2).1))).1
@@ -1958,7 +2003,7 @@ args-out ev go c L R ih (thrown x) rv.starved s1 rs1 eq m = (eq, m)
 args-out ev go c L R ih o fl s1 rs1 eq m = absurd eq
 
 -- `args_e` against `args_r`, arm for arm.
-pub args-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub args-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (L : List e.EArg) (R : List rv.RArg) → AsRel ev (go c) L R → VStep (e.args_e ev L) (rv.args_r go c R)
 args-corr ev go c [] [] ar = λ s rs m. (refl, m)
 args-corr ev go c (e.enow v ∷ L) (rv.rnow w ∷ R) ar = λ s rs m.
@@ -1971,9 +2016,9 @@ args-corr ev go c (e.elater x ∷ L) (rv.rnow w ∷ R) ar = absurd ar.0
 args-corr ev go c L R ar = absurd ar
 
 -- Values gathered, then a step on them, from corresponding gathers.
-pub vbind-out : (K : List Value → State → Outcome × State) (Lr : List Value → rv.RState → rv.Flow × rv.RState)
+pub vbind-out : (K : List Value → TS → Outcome × TS) (Lr : List Value → rv.RState → rv.Flow × rv.RState)
     → ((vs : List Value) → StepRel (K vs) (Lr vs))
-    → (g : e.Got) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
+    → (g : e.Got) (vv : rv.Vals) (s1 : TS) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
     → OutRel (bind_step (g, s1) K).0 (rv.then_vals (vv, rs1) Lr).0 × Matches (bind_step (g, s1) K).1 (rv.then_vals (vv, rs1) Lr).1
 vbind-out K Lr kl (ok vs) (rv.value ws) s1 rs1 eq m =
   subst (λ (u : List Value). OutRel (K vs s1).0 (Lr u rs1).0 × Matches (K vs s1).1 (Lr u rs1).1) eq (kl vs s1 rs1 m)
@@ -1981,40 +2026,40 @@ vbind-out K Lr kl (thrown x) (rv.threw y) s1 rs1 eq m = (eq, m)
 vbind-out K Lr kl (thrown x) rv.starved s1 rs1 eq m = (eq, m)
 vbind-out K Lr kl g vv s1 rs1 eq m = absurd eq
 
-pub vbind-corr : (G : State → e.Got × State) (V : rv.RState → rv.Vals × rv.RState)
-    (K : List Value → State → Outcome × State) (Lr : List Value → rv.RState → rv.Flow × rv.RState)
+pub vbind-corr : (G : TS → e.Got × TS) (V : rv.RState → rv.Vals × rv.RState)
+    (K : List Value → TS → Outcome × TS) (Lr : List Value → rv.RState → rv.Flow × rv.RState)
     → VStep G V → ((vs : List Value) → StepRel (K vs) (Lr vs)) → StepRel (λ s. bind_step (G s) K) (λ rs. rv.then_vals (V rs) Lr)
 vbind-corr G V K Lr gv kl = λ s rs m. let r = gv s rs m in vbind-out K Lr kl (G s).0 (V rs).0 (G s).1 (V rs).1 r.0 r.1
 
 -- `Core.apply_type` on the definitions, which match: the same outcome and definitions.
 pub apply-step : (vs : List Value) → StepRel (e.apply_e vs) (λ rs. rv.apply_vals (rv.value vs, rs))
 apply-step vs = λ s rs m.
-  let D = rf.apply_type_d vs (State.defs s) in
-  let dq : st.defs_of (rv.RState.process rs) ≡ State.defs s = m.2 in
+  let D = rf.apply_type_d vs (State.defs s.0) in
+  let dq : st.defs_of (rv.RState.process rs) ≡ State.defs s.0 = m.2 in
   let r : (rv.apply_vals (rv.value vs, rs)).0 ≡ rv.flow_of D.0 = ap (λ d. rv.flow_of (rf.apply_type_d vs d).0) dq in
   (subst (λ y. OutRel D.0 y) (sym r) (flow-out D.0), grind (m, dq))
 
 -- The keywords' `NamedTuple` type: the names' tuple, then `Core.apply_type`.
-pub type-step : (ns : List (List ℕ)) → StepRel (e.kw_type_e ns) (rv.kw_type_r ns)
+pub type-step : (ns : List (List ℕ)) → StepRel (e.kw_type_e e.streams ns) (rv.kw_type_r ns)
 type-step ns =
-  bind-corr (e.named_call (bytes "tuple") (nt.syms ns)) (rv.invoke_r (bytes "tuple") (rv.syms ns))
+  bind-corr (e.named_call e.streams (bytes "tuple") (nt.syms ns)) (rv.invoke_r (bytes "tuple") (rv.syms ns))
     (λ t s1. e.apply_e (e.nt_e ∷ t ∷ []) s1) (λ t s1. rv.apply_vals (rv.value (rv.nt_core ∷ t ∷ []), s1))
     (λ s rs m. named-out (bytes "tuple") (nt.syms ns) (rv.syms ns) s rs (syms-agree ns) m)
     (λ t. apply-step (e.nt_e ∷ t ∷ []))
 
 -- `Core.kwcall` after the positional values: the callee read last, then `Keywords.kw_call` on the declarations.
 pub fin-step : (c : rv.RCtx) (n : List ℕ) (nv : Value) (pv : List Value)
-    → StepRel (λ s. e.then_o (read_var n s, s) (λ fv s1. (kw.kw_call (Defs.decls (State.defs s1)) fv nv pv, s1)))
+    → StepRel (λ s. e.then_o (read_var n s.0, s) (λ fv s1. (kw.kw_call (Defs.decls (State.defs s1.0)) fv nv pv, s1)))
         (λ rs. rv.kw_res (rv.callee_r c (global n) rs) nv pv rs)
 fin-step c n nv pv = λ s rs m.
   let rd = read-agrees n s rs m in
-  let dq : st.defs_of (rv.RState.process rs) ≡ State.defs s = m.2 in
-  elim (read_var n s) as (λ o. read_var n s ≡ o
-      → OutRel (e.then_o (read_var n s, s) (λ fv s1. (kw.kw_call (Defs.decls (State.defs s1)) fv nv pv, s1))).0 (rv.kw_res (rv.callee_r c (global n) rs) nv pv rs).0
-        × Matches (e.then_o (read_var n s, s) (λ fv s1. (kw.kw_call (Defs.decls (State.defs s1)) fv nv pv, s1))).1 (rv.kw_res (rv.callee_r c (global n) rs) nv pv rs).1) [
+  let dq : st.defs_of (rv.RState.process rs) ≡ State.defs s.0 = m.2 in
+  elim (read_var n s.0) as (λ o. read_var n s.0 ≡ o
+      → OutRel (e.then_o (read_var n s.0, s) (λ fv s1. (kw.kw_call (Defs.decls (State.defs s1.0)) fv nv pv, s1))).0 (rv.kw_res (rv.callee_r c (global n) rs) nv pv rs).0
+        × Matches (e.then_o (read_var n s.0, s) (λ fv s1. (kw.kw_call (Defs.decls (State.defs s1.0)) fv nv pv, s1))).1 (rv.kw_res (rv.callee_r c (global n) rs) nv pv rs).1) [
     | ok fv ↦ λ er.
-        let o = kw.kw_call (Defs.decls (State.defs s)) fv nv pv in
-        let l : e.then_o (read_var n s, s) (λ fv1 s1. (kw.kw_call (Defs.decls (State.defs s1)) fv1 nv pv, s1)) ≡ (o, s) = grind (er) in
+        let o = kw.kw_call (Defs.decls (State.defs s.0)) fv nv pv in
+        let l : e.then_o (read_var n s.0, s) (λ fv1 s1. (kw.kw_call (Defs.decls (State.defs s1.0)) fv1 nv pv, s1)) ≡ (o, s) = grind (er) in
         let r : rv.kw_res (rv.callee_r c (global n) rs) nv pv rs ≡ (rv.flow_of o, rs) = grind (rd, er, dq) in
         subst (λ z. OutRel z.0 (rv.kw_res (rv.callee_r c (global n) rs) nv pv rs).0 × Matches z.1 (rv.kw_res (rv.callee_r c (global n) rs) nv pv rs).1) (sym l)
           (subst (λ z. OutRel o z.0 × Matches s z.1) (sym r) (flow-out o, m))
@@ -2022,84 +2067,84 @@ fin-step c n nv pv = λ s rs m.
   ] refl
 
 -- The type called on the keyword values' tuple, then the positional values, then `fin-step`.
-pub tup-step : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub tup-step : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (n : List ℕ) (ty t : Value) (ps : List e.EArg) (qs : List rv.RArg) → AsRel ev (go c) ps qs
-    → StepRel (λ s. e.then_o (e.value_call ty (t ∷ []) s) (λ nv s5. bind_step (e.args_e ev ps s5) (λ pv s6.
-          e.then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7)))))
+    → StepRel (λ s. e.then_o (e.value_call e.streams ty (t ∷ []) s) (λ nv s5. bind_step (e.args_e ev ps s5) (λ pv s6.
+          e.then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7)))))
         (λ rs. rv.kw_tup go c (global n) qs (rv.value_call_r ty (t ∷ []) rs).0 (rv.value_call_r ty (t ∷ []) rs).1)
 tup-step ev go c n ty t ps qs ar =
-  bind-corr (e.value_call ty (t ∷ [])) (rv.value_call_r ty (t ∷ []))
-    (λ nv s5. bind_step (e.args_e ev ps s5) (λ pv s6. e.then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7))))
+  bind-corr (e.value_call e.streams ty (t ∷ [])) (rv.value_call_r ty (t ∷ []))
+    (λ nv s5. bind_step (e.args_e ev ps s5) (λ pv s6. e.then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7))))
     (λ nv s5. rv.kw_fin c (global n) nv (rv.args_r go c qs s5).0 (rv.args_r go c qs s5).1)
     (λ s rs m. call-out ty (ok (t ∷ [])) (rv.value (t ∷ [])) s rs refl m)
     (λ nv. vbind-corr (e.args_e ev ps) (rv.args_r go c qs)
-      (λ pv s6. e.then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7)))
+      (λ pv s6. e.then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7)))
       (λ pv s1. rv.kw_res (rv.callee_r c (global n) s1) nv pv s1)
       (args-corr ev go c ps qs ar) (λ pv. fin-step c n nv pv))
 
 -- The keyword values, their tuple (no `parameters` block adds any), then `tup-step`.
-pub keys-step : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub keys-step : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (n : List ℕ) (ty : Value) (kp : List e.EArg × List e.EArg) (kq : List rv.RArg × List rv.RArg)
     → AsRel ev (go c) kp.0 kq.0 → AsRel ev (go c) kp.1 kq.1
     → StepRel (λ s. bind_step (e.args_e ev kp.0 s) (λ kv s3.
-          e.then_o (e.named_call (bytes "tuple") kv s3) (λ t s4. e.then_o (e.value_call ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
-          e.then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7)))))))
+          e.then_o (e.named_call e.streams (bytes "tuple") kv s3) (λ t s4. e.then_o (e.value_call e.streams ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
+          e.then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7)))))))
         (λ rs. rv.kw_key go c (global n) [] kq.1 ty (rv.args_r go c kq.0 rs).0 (rv.args_r go c kq.0 rs).1)
 keys-step ev go c n ty kp kq a0 a1 =
   vbind-corr (e.args_e ev kp.0) (rv.args_r go c kq.0)
-    (λ kv s3. e.then_o (e.named_call (bytes "tuple") kv s3) (λ t s4. e.then_o (e.value_call ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
-          e.then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7))))))
+    (λ kv s3. e.then_o (e.named_call e.streams (bytes "tuple") kv s3) (λ t s4. e.then_o (e.value_call e.streams ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
+          e.then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7))))))
     (λ kv s1. rv.kw_blk go c (global n) kq.1 ty kv (rv.values_r go c [] s1).0 (rv.values_r go c [] s1).1)
     (args-corr ev go c kp.0 kq.0 a0)
-    (λ kv. bind-corr (e.named_call (bytes "tuple") kv) (rv.invoke_r (bytes "tuple") (kv ++ []))
-      (λ t s4. e.then_o (e.value_call ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
-          e.then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7)))))
+    (λ kv. bind-corr (e.named_call e.streams (bytes "tuple") kv) (rv.invoke_r (bytes "tuple") (kv ++ []))
+      (λ t s4. e.then_o (e.value_call e.streams ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
+          e.then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7)))))
       (λ t s1. rv.kw_tup go c (global n) kq.1 (rv.value_call_r ty (t ∷ []) s1).0 (rv.value_call_r ty (t ∷ []) s1).1)
       (λ s rs m. named-out (bytes "tuple") kv (kv ++ []) s rs (sym (append-nil kv)) m)
       (λ t. tup-step ev go c n ty t kp.1 kq.1 a1))
 
 -- After the first pass: `kw_rest` against `kw_typed` on the names' type, stage by stage.
-pub rest-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub rest-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (n : List ℕ) (ns : List (List ℕ)) (kp : List e.EArg × List e.EArg) (kq : List rv.RArg × List rv.RArg)
     → AsRel ev (go c) kp.0 kq.0 → AsRel ev (go c) kp.1 kq.1
-    → StepRel (e.kw_rest ev n ns kp) (λ rs. rv.kw_typed go c (global n) [] kq (rv.kw_type_r ns rs).0 (rv.kw_type_r ns rs).1)
+    → StepRel (e.kw_rest e.streams ev n ns kp) (λ rs. rv.kw_typed go c (global n) [] kq (rv.kw_type_r ns rs).0 (rv.kw_type_r ns rs).1)
 rest-corr ev go c n ns kp kq a0 a1 =
-  bind-corr (e.kw_type_e ns) (rv.kw_type_r ns)
+  bind-corr (e.kw_type_e e.streams ns) (rv.kw_type_r ns)
     (λ ty s2. bind_step (e.args_e ev kp.0 s2) (λ kv s3.
-          e.then_o (e.named_call (bytes "tuple") kv s3) (λ t s4. e.then_o (e.value_call ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
-          e.then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7)))))))
+          e.then_o (e.named_call e.streams (bytes "tuple") kv s3) (λ t s4. e.then_o (e.value_call e.streams ty (t ∷ []) s4) (λ nv s5. bind_step (e.args_e ev kp.1 s5) (λ pv s6.
+          e.then_o (read_var n s6.0, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7.0)) fv nv pv, s7)))))))
     (λ ty s1. rv.kw_key go c (global n) [] kq.1 ty (rv.args_r go c kq.0 s1).0 (rv.args_r go c kq.0 s1).1)
     (type-step ns) (λ ty. keys-step ev go c n ty kp kq a0 a1)
 
 -- `eval`'s first pass over a spine, as a fold over its arguments from the left.
-abbrev pub foldP : (Expr → State → Outcome × State) → e.KP × State → List Expr → e.KP × State
+abbrev pub foldP : (Expr → TS → Outcome × TS) → e.KP × TS → List Expr → e.KP × TS
 foldP ev r [] = r
 foldP ev r (y ∷ L) = foldP ev (bind_step r (λ kp s1. e.prep_one ev y kp s1)) L
 
-pub prep-fold : (ev : Expr → State → Outcome × State) (p q : Expr) (L : List Expr) (s : State)
+pub prep-fold : (ev : Expr → TS → Outcome × TS) (p q : Expr) (L : List Expr) (s : TS)
     → e.prep_e ev (a.apply (a.app p q) L) s ≡ foldP ev (e.prep_e ev (a.app p q) s) L
 prep-fold ev p q [] s = refl
 prep-fold ev p q (y ∷ L) s = prep-fold ev (a.app p q) y L s
 
-pub foldP-stop : (ev : Expr → State → Outcome × State) (x : Exception) (s : State) (L : List Expr) → foldP ev (thrown x, s) L ≡ (thrown x, s)
+pub foldP-stop : (ev : Expr → TS → Outcome × TS) (x : Exception) (s : TS) (L : List Expr) → foldP ev (thrown x, s) L ≡ (thrown x, s)
 foldP-stop ev x s [] = refl
 foldP-stop ev x s (y ∷ L) = foldP-stop ev x s L
 
 -- The fold's result against `prep_r`'s, after the accumulated `acc`: both go on, their arguments
 -- corresponding, or the same exception as a stop.
-abbrev pub PO : (Expr → State → Outcome × State) → (Res → rv.RState → rv.Flow × rv.RState) → List rv.RArg × List rv.RArg → e.KP → rv.Prep → Type 0
+abbrev pub PO : (Expr → TS → Outcome × TS) → (Res → rv.RState → rv.Flow × rv.RState) → List rv.RArg × List rv.RArg → e.KP → rv.Prep → Type 0
 PO ev go acc (ok kp) (rv.value kq) = AsRel ev go kp.0 (acc.0 ++ kq.0) × AsRel ev go kp.1 (acc.1 ++ kq.1)
 PO ev go acc (thrown x) fl = OutRel (thrown x) (rv.prep_flow fl)
 PO ev go acc o p = ⊥
 
-abbrev pub FoldRel : (Expr → State → Outcome × State) → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx
+abbrev pub FoldRel : (Expr → TS → Outcome × TS) → (rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) → rv.RCtx
     → List Expr → List lw.CallArg → Type 0
 FoldRel ev go c L cs = (ae : List e.EArg × List e.EArg) (ar : List rv.RArg × List rv.RArg) → AsRel ev (go c) ae.0 ar.0 → AsRel ev (go c) ae.1 ar.1
-  → (s : State) (rs : rv.RState) → Matches s rs
+  → (s : TS) (rs : rv.RState) → Matches s rs
   → PO ev (go c) ar (foldP ev (ok ae, s) L).0 (rv.prep_r go c cs rs).0 × Matches (foldP ev (ok ae, s) L).1 (rv.prep_r go c cs rs).1
 
 -- One more keyword value, or positional argument: first in `prep_r`'s result, last in the accumulated ones.
-pub po-kw : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+pub po-kw : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
     (ar : List rv.RArg × List rv.RArg) (b : rv.RArg) (o : e.KP) (p : rv.Prep)
     → PO ev go (ar.0 ++ (b ∷ []), ar.1) o p → PO ev go ar o (rv.kw_add b p)
 po-kw ev go ar b (ok kp) (rv.value kq) po = (subst (λ l. AsRel ev go kp.0 l) (append_assoc ar.0 (b ∷ []) kq.0) po.0, po.1)
@@ -2107,7 +2152,7 @@ po-kw ev go ar b (thrown x) (rv.threw y) po = po
 po-kw ev go ar b (thrown x) rv.starved po = po
 po-kw ev go ar b o p po = absurd po
 
-pub po-pos : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+pub po-pos : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
     (ar : List rv.RArg × List rv.RArg) (b : rv.RArg) (o : e.KP) (p : rv.Prep)
     → PO ev go (ar.0, ar.1 ++ (b ∷ [])) o p → PO ev go ar o (rv.pos_add b p)
 po-pos ev go ar b (ok kp) (rv.value kq) po = (po.0, subst (λ l. AsRel ev go kp.1 l) (append_assoc ar.1 (b ∷ []) kq.1) po.1)
@@ -2133,14 +2178,14 @@ stepP-eq add go c cs (rv.returned v) rs1 = refl
 
 -- A compound argument evaluated in the first pass, from corresponding outcomes: `eval` puts its value
 -- last in the accumulated ones, `prep_r` first in what the rest gives (`add`).
-pub now-step : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub now-step : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (L : List Expr) (cs : List lw.CallArg) (y : Expr) (add : rv.RArg → rv.Prep × rv.RState → rv.Prep × rv.RState)
     (addR : rv.RArg → List rv.RArg × List rv.RArg → List rv.RArg × List rv.RArg)
     (ae : List e.EArg × List e.EArg) (ar : List rv.RArg × List rv.RArg)
     → FoldRel ev go c L cs
     → ((w : Value) → AsRel ev (go c) (e.add_arg y (e.enow w) ae).0 (addR (rv.rnow w) ar).0 × AsRel ev (go c) (e.add_arg y (e.enow w) ae).1 (addR (rv.rnow w) ar).1)
     → ((b : rv.RArg) (o : e.KP) (p : rv.Prep) (st : rv.RState) → PO ev (go c) (addR b ar) o p → PO ev (go c) ar o (add b (p, st)).0 × ((add b (p, st)).1 ≡ st))
-    → (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
+    → (o : Outcome) (fl : rv.Flow) (s1 : TS) (rs1 : rv.RState) → OutRel o fl → Matches s1 rs1
     → PO ev (go c) ar (foldP ev (bind_step (o, s1) (λ v s2. (ok (e.add_arg y (e.enow v) ae), s2))) L).0 (stepP add go c cs fl rs1).0
       × Matches (foldP ev (bind_step (o, s1) (λ v s2. (ok (e.add_arg y (e.enow v) ae), s2))) L).1 (stepP add go c cs fl rs1).1
 now-step ev go c L cs y add addR ae ar fr hA hP (ok w) (rv.value v) s1 rs1 eq mt =
@@ -2163,7 +2208,7 @@ add-pos y x ae k = ap (λ b. cond b (ae.0 ++ (x ∷ []), ae.1) (ae.0, ae.1 ++ (x
 
 -- The first pass against `prep_r`, argument by argument: each compound argument evaluated in order, the
 -- names and literals kept to read where they are used.
-pub fold-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub fold-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (L : List Expr) (cs : List lw.CallArg) → KwArgs ev (go c) L cs → FoldRel ev go c L cs
 fold-corr ev go c [] [] ka = λ ae ar a0 a1 s rs mt.
   ((subst (λ l. AsRel ev (go c) ae.0 l) (sym (append-nil ar.0)) a0, subst (λ l. AsRel ev (go c) ae.1 l) (sym (append-nil ar.1)) a1), mt)
@@ -2240,10 +2285,10 @@ fold-corr ev go c (y ∷ L) (ca ∷ cs) ka = absurd ka.0
 fold-corr ev go c L cs ka = absurd ka
 
 -- The first pass, then the rest: both go on with corresponding arguments, or stop alike.
-pub prep-out : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
-    (K : List e.EArg × List e.EArg → State → Outcome × State) (Lr : List rv.RArg × List rv.RArg → rv.RState → rv.Flow × rv.RState)
+pub prep-out : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
+    (K : List e.EArg × List e.EArg → TS → Outcome × TS) (Lr : List rv.RArg × List rv.RArg → rv.RState → rv.Flow × rv.RState)
     → ((kp : List e.EArg × List e.EArg) (kq : List rv.RArg × List rv.RArg) → AsRel ev go kp.0 kq.0 → AsRel ev go kp.1 kq.1 → StepRel (K kp) (Lr kq))
-    → (o : e.KP) (p : rv.Prep) (s1 : State) (rs1 : rv.RState) → PO ev go ([], []) o p → Matches s1 rs1
+    → (o : e.KP) (p : rv.Prep) (s1 : TS) (rs1 : rv.RState) → PO ev go ([], []) o p → Matches s1 rs1
     → OutRel (bind_step (o, s1) K).0 (bind_split rv.flow_split (p, rs1) Lr).0 × Matches (bind_step (o, s1) K).1 (bind_split rv.flow_split (p, rs1) Lr).1
 prep-out ev go K Lr kl (ok kp) (rv.value kq) s1 rs1 po m = kl kp kq po.0 po.1 s1 rs1 m
 prep-out ev go K Lr kl (thrown x) (rv.threw y) s1 rs1 po m = (po, m)
@@ -2267,18 +2312,18 @@ lit-out (ok v) h = refl
 lit-out (thrown x) h = h x refl
 
 pub lit-corr : (f : ℕ) (c : RCtx) (l : a.Lit) (sp : a.Span)
-    → StepRel (e.eval (suc f) (a.lit l sp)) (rv.reval (suc f) c (r_lit l))
+    → StepRel (e.eval e.streams (suc f) (a.lit l sp)) (rv.reval (suc f) c (r_lit l))
 lit-corr f c l sp = λ s rs m. (lit-out (e.lit_value l) (lit-throws l), m)
 
 -- A name, outside an index: a read of the global, alike.
 pub sym-corr : (f : ℕ) (c : RCtx) (n : List ℕ) (sp : a.Span) → RCtx.target c ≡ none
-    → StepRel (e.eval (suc f) (a.sym n sp)) (rv.reval (suc f) c (global n))
+    → StepRel (e.eval e.streams (suc f) (a.sym n sp)) (rv.reval (suc f) c (global n))
 sym-corr f c n sp tc = λ s rs m.
   let et : (rv.global_r n c rs).1 ≡ rs = grind (tc) in
-  (grind (tc, read-agrees n s rs m, flow-out (read_var n s)), subst (λ z. Matches s z) (sym et) m)
+  (grind (tc, read-agrees n s rs m, flow-out (read_var n s.0)), subst (λ z. Matches s z) (sym et) m)
 
 -- Out of fuel: `StackOverflowError`, and starved.
-pub zero-corr : (c : RCtx) (x : Expr) (r : Res) → StepRel (e.eval zero x) (rv.reval zero c r)
+pub zero-corr : (c : RCtx) (x : Expr) (r : Res) → StepRel (e.eval e.streams zero x) (rv.reval zero c r)
 zero-corr c x r = λ s rs m. (refl, m)
 
 -- ---- Atoms: Julia reads a name or a literal where it is used
@@ -2387,7 +2432,7 @@ sort-kw m k ksp v = refl
 -- ---- The parts' correspondences, gathered
 
 -- A call's arguments, against their classified translations.
-pub kwargs-of : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (n0 m0 : ℕ)
+pub kwargs-of : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState) (n0 m0 : ℕ)
     → ((y : Expr) → M4 (suc n0) y → StepRel (ev y) (go (glob (dsg (suc (suc m0)) y))))
     → ((y : Expr) → M4 (suc n0) y → StepRel (ev y) (go (glob (dsg (suc m0) y))))
     → (L : List Expr) → EachE (CallArg (M4 (suc n0))) L
@@ -2403,19 +2448,19 @@ kwargs-of ev go n0 m0 ihp ihk (y ∷ L) e0 =
    kwargs-of ev go n0 m0 ihp ihk L e0.1)
 
 -- Parts and their translations, each corresponding.
-pub pairs-of : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (P : Expr → Type 0) (g : Expr → Res)
+pub pairs-of : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState) (P : Expr → Type 0) (g : Expr → Res)
     → ((y : Expr) → P y → StepRel (ev y) (go (g y))) → (L : List Expr) → EachE P L → PairRel ev go L (map g L)
 pairs-of ev go P g ih [] e0 = tt
 pairs-of ev go P g ih (y ∷ L) e0 = (ih y e0.0, pairs-of ev go P g ih L e0.1)
 
-pub pairs-snoc : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+pub pairs-snoc : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
     (L : List Expr) (R : List Res) (y : Expr) (r : Res) → PairRel ev go L R → StepRel (ev y) (go r)
     → PairRel ev go (L ++ (y ∷ [])) (R ++ (r ∷ []))
 pairs-snoc ev go [] [] y r pr st = (st, tt)
 pairs-snoc ev go (x ∷ L) (q ∷ R) y r pr st = (pr.0, pairs-snoc ev go L R y r pr.1 st)
 pairs-snoc ev go ca2 ca3 y r pr st = absurd pr
 
-pub pairs-rev : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
+pub pairs-rev : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState)
     (L : List Expr) (R : List Res) → PairRel ev go L R → PairRel ev go (reverse L) (reverse R)
 pairs-rev ev go [] [] pr = tt
 pairs-rev ev go (x ∷ L) (q ∷ R) pr =
@@ -2427,8 +2472,8 @@ pairs-rev ev go ca2 ca3 pr = absurd pr
 -- ---- The induction (layer 5b)
 
 -- A correspondence carried across equal steps on each side.
-pub steprel-eq : (A A2 : State → Outcome × State) (B B2 : rv.RState → rv.Flow × rv.RState)
-    → ((s : State) → A s ≡ A2 s) → ((rs : rv.RState) → B rs ≡ B2 rs) → StepRel A2 B2 → StepRel A B
+pub steprel-eq : (A A2 : TS → Outcome × TS) (B B2 : rv.RState → rv.Flow × rv.RState)
+    → ((s : TS) → A s ≡ A2 s) → ((rs : rv.RState) → B rs ≡ B2 rs) → StepRel A2 B2 → StepRel A B
 steprel-eq A A2 B B2 ea eb st = λ s rs m.
   subst (λ z. OutRel z.0 (B rs).0 × Matches z.1 (B rs).1) (sym (ea s))
     (subst (λ z. OutRel (A2 s).0 z.0 × Matches (A2 s).1 z.1) (sym (eb rs)) (st s rs m))
@@ -2455,7 +2500,7 @@ each-zero (a.app (a.app a.kw (a.sym k sp)) v ∷ L) e0 = absurd e0.0
 each-zero (y ∷ L) e0 = absurd e0.0
 
 -- A chain's later arguments and their translations.
-pub chainpairs-of : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState) (P : Expr → Type 0) (m : ℕ)
+pub chainpairs-of : (ev : Expr → TS → Outcome × TS) (go : Res → rv.RState → rv.Flow × rv.RState) (P : Expr → Type 0) (m : ℕ)
     → ((y : Expr) → P y → StepRel (ev y) (go (glob (dsg (suc m) y)))) → (L : List Expr) → ChainRest P L
     → ChainPairs ev go L (map glob (map (dsg (suc m)) L))
 chainpairs-of ev go P m ih [] e0 = tt
@@ -2473,19 +2518,19 @@ ispos-any (suc n0) m L e0 = ispos-of n0 m L e0
 
 -- What the induction gives at fuel `k`: each M4 expression, desugared with enough fuel, corresponds.
 abbrev pub IH : ℕ → RCtx → Type 0
-IH k c = (n m : ℕ) (y : Expr) → M4 n y → 2 * n ≤ m → StepRel (e.eval k y) (rv.reval k c (glob (dsg m y)))
+IH k c = (n m : ℕ) (y : Expr) → M4 n y → 2 * n ≤ m → StepRel (e.eval e.streams k y) (rv.reval k c (glob (dsg m y)))
 
 -- A node whose desugaring is its head over its parts: both sides dispatch on the head, to steps that
 -- correspond.
 pub generic-node : (k : ℕ) (c : RCtx) (h : Head) (sp : a.Span) (m : ℕ) (args : List Expr)
-    (A2 : State → Outcome × State) (B2 : rv.RState → rv.Flow × rv.RState)
-    → ((s : State) → e.node (e.eval k) h (a.apply (a.head h sp) args) s ≡ A2 s)
+    (A2 : TS → Outcome × TS) (B2 : rv.RState → rv.Flow × rv.RState)
+    → ((s : TS) → e.node e.streams (e.eval e.streams k) h (a.apply (a.head h sp) args) s ≡ A2 s)
     → ((rs : rv.RState) → rv.node_r k (rv.reval k) c h (map glob (map (dsg m) args)) rs ≡ B2 rs)
     → by_head (dsg m) h sp args ≡ capply (c_head h) (map (dsg m) args)
     → StepRel A2 B2
-    → StepRel (e.eval (suc k) (a.apply (a.head h sp) args)) (rv.reval (suc k) c (glob (by_head (dsg m) h sp args)))
+    → StepRel (e.eval e.streams (suc k) (a.apply (a.head h sp) args)) (rv.reval (suc k) c (glob (by_head (dsg m) h sp args)))
 generic-node k c h sp m args A2 B2 na nb bh st =
-  steprel-eq (e.eval (suc k) (a.apply (a.head h sp) args)) A2 (rv.reval (suc k) c (glob (by_head (dsg m) h sp args))) B2
+  steprel-eq (e.eval e.streams (suc k) (a.apply (a.head h sp) args)) A2 (rv.reval (suc k) c (glob (by_head (dsg m) h sp args))) B2
     (λ s. eval-node k h sp args s ∙ na s)
     (λ rs. ap (λ z. rv.reval (suc k) c (glob z) rs) bh
       ∙ ap (λ r. rv.reval (suc k) c r rs) (glob-capply (c_head h) (map (dsg m) args))
@@ -2495,34 +2540,34 @@ generic-node k c h sp m args A2 B2 na nb bh st =
 -- `toplevel` and `block`: the parts in order.
 pub seq-core : (k : ℕ) (c : RCtx) (h : Head) (sp : a.Span) (n m : ℕ) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
     → EachE (M4 n) args
-    → StepRel (λ s. e.seq false (e.eval k) (a.apply (a.head h sp) args) s) (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs)
+    → StepRel (λ s. e.seq false (e.eval e.streams k) (a.apply (a.head h sp) args) s) (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs)
 seq-core k c h sp n m args ih le ea =
   let R = map glob (map (dsg m) args) in
-  let pr0 = pairs-of (e.eval k) (rv.reval k c) (M4 n) (λ y. glob (dsg m y)) (λ y ey. ih n m y ey (grind (le))) args ea in
-  let pr : PairRel (e.eval k) (rv.reval k c) args R = subst (λ z. PairRel (e.eval k) (rv.reval k c) args z) (sym (map-glob (dsg m) args)) pr0 in
-  let sc0 = seq-corr (e.eval k) (rv.reval k) c h sp (reverse args) (reverse R) (pairs-rev (e.eval k) (rv.reval k c) args R pr) in
-  steprel-eq (λ s. e.seq false (e.eval k) (a.apply (a.head h sp) args) s) (λ s. e.seq false (e.eval k) (a.apply (a.head h sp) (reverse (reverse args))) s)
+  let pr0 = pairs-of (e.eval e.streams k) (rv.reval k c) (M4 n) (λ y. glob (dsg m y)) (λ y ey. ih n m y ey (grind (le))) args ea in
+  let pr : PairRel (e.eval e.streams k) (rv.reval k c) args R = subst (λ z. PairRel (e.eval e.streams k) (rv.reval k c) args z) (sym (map-glob (dsg m) args)) pr0 in
+  let sc0 = seq-corr (e.eval e.streams k) (rv.reval k) c h sp (reverse args) (reverse R) (pairs-rev (e.eval e.streams k) (rv.reval k c) args R pr) in
+  steprel-eq (λ s. e.seq false (e.eval e.streams k) (a.apply (a.head h sp) args) s) (λ s. e.seq false (e.eval e.streams k) (a.apply (a.head h sp) (reverse (reverse args))) s)
     (λ rs. rv.seq_r (rv.reval k) c R rs) (λ rs. rv.seq_r (rv.reval k) c (reverse (reverse R)) rs)
-    (λ s. ap (λ l. e.seq false (e.eval k) (a.apply (a.head h sp) l) s) (sym (reverse-reverse args)))
+    (λ s. ap (λ l. e.seq false (e.eval e.streams k) (a.apply (a.head h sp) l) s) (sym (reverse-reverse args)))
     (λ rs. ap (λ l. rv.seq_r (rv.reval k) c l rs) (sym (reverse-reverse R)))
     sc0
 
 -- A call with no keyword argument.
 pub call-pos : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
     → EachE (M4 n) rest → kw_any rest ≡ false
-    → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+    → StepRel (λ s. e.call e.streams (e.eval e.streams k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
         (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
 call-pos k c sp fsp fn rest n m1 ih le ea kn =
   let R = map glob (map (dsg (suc m1)) rest) in
-  let pr0 = pairs-of (e.eval k) (rv.reval k c) (M4 n) (λ y. glob (dsg (suc m1) y)) (λ y ey. ih n (suc m1) y ey (grind (le))) rest ea in
-  let pr : PairRel (e.eval k) (rv.reval k c) rest R = subst (λ z. PairRel (e.eval k) (rv.reval k c) rest z) (sym (map-glob (dsg (suc m1)) rest)) pr0 in
+  let pr0 = pairs-of (e.eval e.streams k) (rv.reval k c) (M4 n) (λ y. glob (dsg (suc m1) y)) (λ y ey. ih n (suc m1) y ey (grind (le))) rest ea in
+  let pr : PairRel (e.eval e.streams k) (rv.reval k c) rest R = subst (λ z. PairRel (e.eval e.streams k) (rv.reval k c) rest z) (sym (map-glob (dsg (suc m1)) rest)) pr0 in
   let nk : kw_any (reverse (reverse rest)) ≡ false = subst (λ l. kw_any l ≡ false) (sym (reverse-reverse rest)) kn in
   let ip : EachR IsPos (reverse (reverse R)) = subst (λ l. EachR IsPos l) (sym (reverse-reverse R)) (ispos-any n m1 rest ea) in
-  let cc = call-corr (e.eval k) (rv.reval k) c Call sp fsp fn (reverse rest) (reverse R) (pairs-rev (e.eval k) (rv.reval k c) rest R pr) nk ip in
-  steprel-eq (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
-    (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ reverse (reverse rest))) s)
+  let cc = call-corr (e.eval e.streams k) (rv.reval k) c Call sp fsp fn (reverse rest) (reverse R) (pairs-rev (e.eval e.streams k) (rv.reval k c) rest R pr) nk ip in
+  steprel-eq (λ s. e.call e.streams (e.eval e.streams k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+    (λ s. e.call e.streams (e.eval e.streams k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ reverse (reverse rest))) s)
     (λ rs. rv.call_r (rv.reval k) c (global fn ∷ R) rs) (λ rs. rv.call_r (rv.reval k) c (global fn ∷ reverse (reverse R)) rs)
-    (λ s. ap (λ l. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ l)) s) (sym (reverse-reverse rest)))
+    (λ s. ap (λ l. e.call e.streams (e.eval e.streams k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ l)) s) (sym (reverse-reverse rest)))
     (λ rs. ap (λ l. rv.call_r (rv.reval k) c (global fn ∷ l) rs) (sym (reverse-reverse R)))
     cc
 
@@ -2550,16 +2595,16 @@ keys-m4 n0 m0 (y ∷ L) e0 =
   (grind (ih.0, pk.0), grind (ih.1, pk.1))
 
 -- A keyword call, by its spine: `eval`'s `kwcall` against `kw_r`, stage by stage.
-pub call-kw-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub call-kw-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (h : Head) (sp fsp : a.Span) (f : List ℕ) (L : List Expr) (rs : List Res)
     → KwArgs ev (go c) L (lw.classify rs) → kw_any L ≡ true
     → e.kw_names_e (a.apply (a.head h sp) (a.sym f fsp ∷ L)) ≡ some (lw.kw_names rs)
-    → StepRel (λ s. e.call ev (a.apply (a.head h sp) (a.sym f fsp ∷ L)) s) (λ rs1. rv.call_r go c (global f ∷ rs) rs1)
+    → StepRel (λ s. e.call e.streams ev (a.apply (a.head h sp) (a.sym f fsp ∷ L)) s) (λ rs1. rv.call_r go c (global f ∷ rs) rs1)
 call-kw-corr ev go c h sp fsp f L rs ka kn nm =
   let cs = lw.classify rs in
   let ns = lw.kw_names rs in
   let X = a.apply (a.head h sp) (a.sym f fsp ∷ L) in
-  let K : List e.EArg × List e.EArg → State → Outcome × State = λ kp s1. e.kw_rest ev f ns kp s1 in
+  let K : List e.EArg × List e.EArg → TS → Outcome × TS = λ kp s1. e.kw_rest e.streams ev f ns kp s1 in
   let Lr : List rv.RArg × List rv.RArg → rv.RState → rv.Flow × rv.RState = λ kq s1. rv.kw_typed go c (global f) [] kq (rv.kw_type_r ns s1).0 (rv.kw_type_r ns s1).1 in
   let fr = fold-corr ev go c L cs ka in
   let pb : StepRel (λ s. bind_step (foldP ev (ok ([], []), s) L) K) (λ rs1. bind_split rv.flow_split (rv.prep_r go c cs rs1) Lr) = λ s rs1 m.
@@ -2570,7 +2615,7 @@ call-kw-corr ev go c h sp fsp f L rs ka kn nm =
   let hk = has_kw-apply-true (a.app (a.head h sp) (a.sym f fsp)) L kn in
   let kh = kwargs-has ev (go c) L cs ka in
   let kb = kwargs-blocks ev (go c) L cs ka in
-  steprel-eq (λ s. e.call ev X s) (λ s. bind_step (foldP ev (ok ([], []), s) L) K)
+  steprel-eq (λ s. e.call e.streams ev X s) (λ s. bind_step (foldP ev (ok ([], []), s) L) K)
     (λ rs1. rv.call_r go c (global f ∷ rs) rs1) (λ rs1. bind_split rv.flow_split (rv.prep_r go c cs rs1) Lr)
     (λ s. grind (ce, hk, nm, prep-fold ev (a.head h sp) (a.sym f fsp) L s))
     (λ rs1. grind (kh, kn, kb))
@@ -2579,7 +2624,7 @@ call-kw-corr ev go c h sp fsp f L rs ka kn nm =
 -- A call with a keyword argument: the names read alike on each side, then `call-kw-corr`.
 pub call-kw : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
     → M4Call (M4 n) (a.sym fn fsp ∷ rest) → kw_any rest ≡ true
-    → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+    → StepRel (λ s. e.call e.streams (e.eval e.streams k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
         (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
 call-kw k c sp fsp fn rest zero m1 ih le e0 kn = absurd (grind (kn, each-zero rest e0.0))
 call-kw k c sp fsp fn rest (suc n0) zero ih le e0 kn = absurd (grind (le))
@@ -2587,19 +2632,19 @@ call-kw k c sp fsp fn rest (suc n0) (suc m0) ih le e0 kn =
   let R = map glob (map (dsg (suc (suc m0))) rest) in
   let ks = keys-m4 n0 m0 rest e0.0 in
   let kq : lw.kw_names R ≡ knames rest = ap (λ l. l ++ lw.bkeys R) ks.0 ∙ ap (λ l. knames rest ++ l) ks.1 ∙ append-nil (knames rest) in
-  call-kw-corr (e.eval k) (rv.reval k) c Call sp fsp fn rest R
-    (kwargs-of (e.eval k) (rv.reval k c) n0 m0
+  call-kw-corr (e.eval e.streams k) (rv.reval k) c Call sp fsp fn rest R
+    (kwargs-of (e.eval e.streams k) (rv.reval k c) n0 m0
       (λ y ey. ih (suc n0) (suc (suc m0)) y ey (grind (le)))
       (λ y ey. ih (suc n0) (suc m0) y ey (grind (le))) rest e0.0)
     kn (names-m4 n0 Call sp fsp fn rest e0.0 ∙ ap some (sym kq))
 
 pub call-any : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
     → M4Call (M4 n) (a.sym fn fsp ∷ rest)
-    → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+    → StepRel (λ s. e.call e.streams (e.eval e.streams k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
         (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
 call-any k c sp fsp fn rest n m1 ih le e0 =
   elim (kw_any rest) as (λ z. kw_any rest ≡ z
-      → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
+      → StepRel (λ s. e.call e.streams (e.eval e.streams k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
           (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)) [
     | false ↦ λ kn. call-pos k c sp fsp fn rest n m1 ih le (each-nokw (M4 n) rest kn e0.0) kn
     | true ↦ λ kn. call-kw k c sp fsp fn rest n m1 ih le e0 kn
@@ -2608,30 +2653,30 @@ call-any k c sp fsp fn rest n m1 ih le e0 =
 -- A comparison chain.
 pub chain-core : (k : ℕ) (c : RCtx) (sp osp : a.Span) (x y : Expr) (op : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c
     → 2 * n + 1 ≤ suc m1 → M4Chain (M4 n) (x ∷ a.sym op osp ∷ y ∷ rest)
-    → StepRel (λ s. finL (e.chain (e.eval k) (a.apply (a.head Comparison sp) (x ∷ a.sym op osp ∷ y ∷ rest)) s))
+    → StepRel (λ s. finL (e.chain e.streams (e.eval e.streams k) (a.apply (a.head Comparison sp) (x ∷ a.sym op osp ∷ y ∷ rest)) s))
         (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs)
 chain-core k c sp osp x y op rest n m1 ih le e0 =
   let hd = a.head Comparison sp in
-  let cc = chain-corr (e.eval k) (rv.reval k) c Comparison sp osp x y op op (glob (dsg (suc m1) x)) (glob (dsg (suc m1) y))
+  let cc = chain-corr (e.eval e.streams k) (rv.reval k) c Comparison sp osp x y op op (glob (dsg (suc m1) x)) (glob (dsg (suc m1) y))
     rest (map glob (map (dsg (suc m1)) rest))
     (ih n (suc m1) x e0.0 (grind (le))) (ih n (suc m1) y e0.1 (grind (le))) refl
-    (chainpairs-of (e.eval k) (rv.reval k c) (M4 n) m1 (λ z ez. ih n (suc m1) z ez (grind (le))) rest e0.2) in
-  steprel-eq (λ s. finL (e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ rest)) s))
-    (λ s. finL (let r0 = e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE (e.eval k) r0.0 rest r0.1))
+    (chainpairs-of (e.eval e.streams k) (rv.reval k c) (M4 n) m1 (λ z ez. ih n (suc m1) z ez (grind (le))) rest e0.2) in
+  steprel-eq (λ s. finL (e.chain e.streams (e.eval e.streams k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ rest)) s))
+    (λ s. finL (let r0 = e.chain e.streams (e.eval e.streams k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE (e.eval e.streams k) r0.0 rest r0.1))
     (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs)
     (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs)
-    (λ s. ap finL (subst (λ l. e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ l)) s
-        ≡ (let r0 = e.chain (e.eval k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE (e.eval k) r0.0 l r0.1))
-      (reverse-reverse rest) (chain-apply (e.eval k) hd x (a.sym op osp) y (reverse rest) s)))
+    (λ s. ap finL (subst (λ l. e.chain e.streams (e.eval e.streams k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ l)) s
+        ≡ (let r0 = e.chain e.streams (e.eval e.streams k) (a.apply hd (x ∷ a.sym op osp ∷ y ∷ [])) s in linksE (e.eval e.streams k) r0.0 l r0.1))
+      (reverse-reverse rest) (chain-apply (e.eval e.streams k) hd x (a.sym op osp) y (reverse rest) s)))
     (λ rs. refl)
     cc
 
 -- A literal power (#940): `^`'s value, then the operands', then `literal_pow` of the three, against the
 -- call `Core.literal_pow(^, x, r)`: its arguments' values in order, then the builtin by its name.
-pub power-tail : (v : Value) (g : e.Got) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
-    → OutRel (bind_step (g, s1) (λ vs s2. e.named_call (bytes "literal_pow") (v ∷ vs) s2)).0
+pub power-tail : (v : Value) (g : e.Got) (vv : rv.Vals) (s1 : TS) (rs1 : rv.RState) → VRel g vv → Matches s1 rs1
+    → OutRel (bind_step (g, s1) (λ vs s2. e.named_call e.streams (bytes "literal_pow") (v ∷ vs) s2)).0
         (rv.call_vals (bytes "literal_pow") (bind_step (vv, rs1) (λ ws s2. (rv.value (v ∷ ws), s2)))).0
-      × Matches (bind_step (g, s1) (λ vs s2. e.named_call (bytes "literal_pow") (v ∷ vs) s2)).1
+      × Matches (bind_step (g, s1) (λ vs s2. e.named_call e.streams (bytes "literal_pow") (v ∷ vs) s2)).1
         (rv.call_vals (bytes "literal_pow") (bind_step (vv, rs1) (λ ws s2. (rv.value (v ∷ ws), s2)))).1
 power-tail v (ok vs) (rv.value ws) s1 rs1 eq m = named-out (bytes "literal_pow") (v ∷ vs) (v ∷ ws) s1 rs1 (ap (λ l. v ∷ l) eq) m
 power-tail v (thrown x) (rv.threw y) s1 rs1 eq m = (eq, m)
@@ -2644,14 +2689,14 @@ pub power-r : (G : rv.Flow × rv.RState) (K : Value → rv.RState → rv.Vals ×
 power-r (done w, s) K = refl
 power-r (halt t, s) K = refl
 
-pub power-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
+pub power-corr : (ev : Expr → TS → Outcome × TS) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (hsp fsp : a.Span) (f : List ℕ) (x r : Expr) (gx gr : Res)
     → StepRel (ev (a.sym f fsp)) (go c (global f)) → PairRel ev (go c) (r ∷ x ∷ []) (gr ∷ gx ∷ [])
-    → StepRel (λ s. e.lit_call ev (a.app (a.app (a.app (a.head Call hsp) (a.sym f fsp)) x) r) s)
+    → StepRel (λ s. e.lit_call e.streams ev (a.app (a.app (a.app (a.head Call hsp) (a.sym f fsp)) x) r) s)
         (λ rs. rv.call_vals (bytes "literal_pow") (rv.values_r go c (global f ∷ gx ∷ gr ∷ []) rs))
 power-corr ev go c hsp fsp f x r gx gr sf pr =
   let Y = a.app (a.app (a.app (a.head Call hsp) (a.sym f fsp)) x) r in
-  let K = λ (v : Value) (s1 : State). bind_step (e.values ev Y s1) (λ vs s2. e.named_call (bytes "literal_pow") (v ∷ vs) s2) in
+  let K = λ (v : Value) (s1 : TS). bind_step (e.values ev Y s1) (λ vs s2. e.named_call e.streams (bytes "literal_pow") (v ∷ vs) s2) in
   let M = λ (w : Value) (rs1 : rv.RState). bind_step (rv.values_r go c (gx ∷ gr ∷ []) rs1) (λ ws s2. (rv.value (w ∷ ws), s2)) in
   let L = λ (w : Value) (rs1 : rv.RState). rv.call_vals (bytes "literal_pow") (M w rs1) in
   let kl : (v : Value) → StepRel (K v) (L v) = λ v s1 rs1 m1.
@@ -2659,47 +2704,47 @@ power-corr ev go c hsp fsp f x r gx gr sf pr =
     let E = e.values ev Y s1 in
     let R = rv.values_r go c (gx ∷ gr ∷ []) rs1 in
     power-tail v E.0 R.0 E.1 R.1 vc.0 vc.1 in
-  steprel-eq (λ s. e.lit_call ev Y s) (λ s. e.then_o (ev (a.sym f fsp) s) K)
+  steprel-eq (λ s. e.lit_call e.streams ev Y s) (λ s. e.then_o (ev (a.sym f fsp) s) K)
     (λ rs. rv.call_vals (bytes "literal_pow") (rv.values_r go c (global f ∷ gx ∷ gr ∷ []) rs)) (λ rs. rv.then_r (go c (global f) rs) L)
     (λ s. refl) (λ rs. power-r (go c (global f) rs) M)
     (bind-corr (ev (a.sym f fsp)) (go c (global f)) K L sf kl)
 
 -- A name, at any fuel.
 pub sym-step : (k : ℕ) (c : RCtx) (f : List ℕ) (fsp : a.Span) → RCtx.target c ≡ none
-    → StepRel (e.eval k (a.sym f fsp)) (rv.reval k c (global f))
+    → StepRel (e.eval e.streams k (a.sym f fsp)) (rv.reval k c (global f))
 sym-step zero c f fsp tc = zero-corr c (a.sym f fsp) (global f)
 sym-step (suc k) c f fsp tc = sym-corr k c f fsp tc
 
 -- A keyword argument as an operand: both refuse it, the state untouched.
 pub kw-step : (k : ℕ) (c : RCtx) (m1 : ℕ) (kk : List ℕ) (ksp : a.Span) (v : Expr)
-    → StepRel (e.eval k (a.app (a.app a.kw (a.sym kk ksp)) v)) (rv.reval k c (glob (dsg (suc m1) (a.app (a.app a.kw (a.sym kk ksp)) v))))
+    → StepRel (e.eval e.streams k (a.app (a.app a.kw (a.sym kk ksp)) v)) (rv.reval k c (glob (dsg (suc m1) (a.app (a.app a.kw (a.sym kk ksp)) v))))
 kw-step zero c m1 kk ksp v =
   zero-corr c (a.app (a.app a.kw (a.sym kk ksp)) v) (glob (dsg (suc m1) (a.app (a.app a.kw (a.sym kk ksp)) v)))
 kw-step (suc k) c m1 kk ksp v = λ s rs m. (refl, m)
 
 -- A call's argument as an operand.
 pub arg-step : (k : ℕ) (c : RCtx) (n m1 : ℕ) (y : Expr) → IH k c → 2 * n ≤ suc m1 → CallArg (M4 n) y
-    → StepRel (e.eval k y) (rv.reval k c (glob (dsg (suc m1) y)))
+    → StepRel (e.eval e.streams k y) (rv.reval k c (glob (dsg (suc m1) y)))
 arg-step k c n m1 (a.app (a.app a.kw (a.sym kk ksp)) v) ih le ca = kw-step k c m1 kk ksp v
 arg-step k c n m1 other ih le ca = ih n (suc m1) other ca le
 
 -- An M4 power by a negative literal: `eval`'s `lit_call` against its translation's call.
 pub corr-power : (k : ℕ) (c : RCtx) → RCtx.target c ≡ none → (n m : ℕ) (y : Expr) → IH k c → 2 * n + 1 ≤ m
     → a.literal_power y ≡ true → M4 (suc n) y
-    → StepRel (e.eval (suc k) y) (rv.reval (suc k) c (glob (power_of (dsg m) y)))
+    → StepRel (e.eval e.streams (suc k) y) (rv.reval (suc k) c (glob (power_of (dsg m) y)))
 corr-power k c tc n zero y ih le q e0 = absurd (grind (le))
 corr-power k c tc n (suc m1) (a.app (a.app (a.app (a.head Call hsp) (a.sym f fsp)) x) r) ih le q e0 =
   let Y = a.app (a.app (a.app (a.head Call hsp) (a.sym f fsp)) x) r in
   let gx = glob (dsg (suc m1) x) in
   let gr = glob (dsg (suc m1) r) in
-  let pr : PairRel (e.eval k) (rv.reval k c) (r ∷ x ∷ []) (gr ∷ gx ∷ []) =
+  let pr : PairRel (e.eval e.streams k) (rv.reval k c) (r ∷ x ∷ []) (gr ∷ gx ∷ []) =
     (arg-step k c n m1 r ih (grind (le)) e0.0.1.0, (arg-step k c n m1 x ih (grind (le)) e0.0.0, tt)) in
-  steprel-eq (e.eval (suc k) Y) (λ s. e.lit_call (e.eval k) Y s)
+  steprel-eq (e.eval e.streams (suc k) Y) (λ s. e.lit_call e.streams (e.eval e.streams k) Y s)
     (rv.reval (suc k) c (glob (power_of (dsg (suc m1)) Y)))
     (λ rs. rv.call_vals (bytes "literal_pow") (rv.values_r (rv.reval k) c (global f ∷ gx ∷ gr ∷ []) rs))
-    (λ s. ap (λ b. cond b (e.lit_call (e.eval k) Y s) (cond (e.broadcast_call Y) (thrown unsupported, s) (e.call (e.eval k) Y s))) q)
+    (λ s. ap (λ b. cond b (e.lit_call e.streams (e.eval e.streams k) Y s) (cond (e.broadcast_call Y) (thrown unsupported, s) (e.call e.streams (e.eval e.streams k) Y s))) q)
     (λ rs. grind (lp-intrinsic, lp-callable))
-    (power-corr (e.eval k) (rv.reval k) c hsp fsp f x r gx gr (sym-step k c f fsp tc) pr)
+    (power-corr (e.eval e.streams k) (rv.reval k) c hsp fsp f x r gx gr (sym-step k c f fsp tc) pr)
 corr-power k c tc n (suc m1) (a.app (a.app (a.app (a.head h hsp) (a.sym f fsp)) x) r) ih le q e0 = absurd (grind (q))
 corr-power k c tc n (suc m1) (a.app (a.app (a.named t tsp) l) r) ih le q e0 = absurd e0
 corr-power k c tc n (suc m1) other ih le q e0 = absurd (grind (q))
@@ -2716,7 +2761,7 @@ TailView (suc n) v r =
       × (v ≡ a.app (a.apply (a.head Block sp) init) y) × EachE (M4 n) init × M4 n y
       × (r ≡ r_app (lw.refold (r_head Block) (map glob (map (dsg m1) init))) (glob (dsg m1 y)))
       × TailView n y (glob (dsg m1 y)))
-  ⊎ (((ev : Expr → State → Outcome × State) (x : List ℕ) (s : State) → e.place_tail_t ev x v s ≡ ev v (e.declare_t x s))
+  ⊎ (((ev : Expr → TS → Outcome × TS) (x : List ℕ) (s : TS) → e.place_tail_t ev x v s ≡ ev v ((e.declare_t x s.0, s.1)))
       × Leaf r)
 
 abbrev pub PlaceView : ℕ → Expr → Res → Type 0
@@ -2757,8 +2802,8 @@ refold-snoc f [] y = refl
 refold-snoc f (x ∷ xs) y = refold-snoc (r_app f x) xs y
 
 -- The tree's tail of a value that isn't a block: the declaration, then the value.
-pub tail-leaf-t : (ev : Expr → State → Outcome × State) (x : List ℕ) (v : Expr) (s : State) → e.block_t v ≡ false
-    → e.place_tail_t ev x v s ≡ ev v (e.declare_t x s)
+pub tail-leaf-t : (ev : Expr → TS → Outcome × TS) (x : List ℕ) (v : Expr) (s : TS) → e.block_t v ≡ false
+    → e.place_tail_t ev x v s ≡ ev v ((e.declare_t x s.0, s.1))
 tail-leaf-t ev x (a.app g y) s q = grind (q)
 tail-leaf-t ev x (a.lit l sp) s q = refl
 tail-leaf-t ev x (a.sym n sp) s q = refl
@@ -2863,16 +2908,16 @@ place-view (suc n) (suc m) v e0 le = go (λ m2 y ey le2. place-view n m2 y ey le
 
 -- A tail, by its view (#3538, layer 5): a block runs its statements before its last, then its last's tail;
 -- a leaf declares, then runs whole.
-pub tail-corr : (k : ℕ) (c : RCtx) (x : List ℕ) (n : ℕ) (v : Expr) (r : Res) → IH k c → StepRel (e.eval k v) (rv.reval k c r)
+pub tail-corr : (k : ℕ) (c : RCtx) (x : List ℕ) (n : ℕ) (v : Expr) (r : Res) → IH k c → StepRel (e.eval e.streams k v) (rv.reval k c r)
     → TailView n v r
-    → StepRel (λ s. e.place_tail_t (e.eval k) x v s) (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
+    → StepRel (λ s. e.place_tail_t (e.eval e.streams k) x v s) (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
 tail-corr k c x zero v r ih sv tv = absurd tv
 tail-corr k c x (suc n) v r ih sv (inr lf) =
-  steprel-eq (λ s. e.place_tail_t (e.eval k) x v s) (λ s. e.eval k v (e.declare_t x s))
+  steprel-eq (λ s. e.place_tail_t (e.eval e.streams k) x v s) (λ s. e.eval e.streams k v ((e.declare_t x s.0, s.1)))
     (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
     (λ rs. rv.then_r (rv.declare_r x c rs) (λ u s0. rv.reval k c r s0))
-    (λ s. lf.0 (e.eval k) x s) (λ rs. lf.1.1 (rv.reval k c) (rv.declare_r x c) rs)
-    (decl-first-corr x c (e.eval k v) (rv.reval k c r) sv)
+    (λ s. lf.0 (e.eval e.streams k) x s) (λ rs. lf.1.1 (rv.reval k c) (rv.declare_r x c) rs)
+    (decl-first-corr x c (e.eval e.streams k v) (rv.reval k c r) sv)
 tail-corr k c x (suc n) v r ih sv (inl b) =
   let m1 = b.0 in let sp = b.2 in let init = b.3 in let y = b.4 in
   let G = a.apply (a.head Block sp) init in
@@ -2886,37 +2931,37 @@ tail-corr k c x (suc n) v r ih sv (inl b) =
   let sp1 : (lw.rspine RG).1 ≡ RI = ap (λ p. p.1) (rspine-node Block RI) in
   let seq = seq-core k c Block sp n m1 init ih b.1 b.6 in
   let last = tail-corr k c x n y ry ih (ih n m1 y b.7 (grind (b.1))) b.9 in
-  let et : (s : State) → e.place_tail_t (e.eval k) x (a.app G y) s ≡ e.then_o (e.seq false (e.eval k) G s) (λ w s1. e.place_tail_t (e.eval k) x y s1) =
+  let et : (s : TS) → e.place_tail_t (e.eval e.streams k) x (a.app G y) s ≡ e.then_o (e.seq false (e.eval e.streams k) G s) (λ w s1. e.place_tail_t (e.eval e.streams k) x y s1) =
     λ s. grind (bl) in
   let er : (rs : rv.RState) → rv.place_tail_r (rv.reval k c) (rv.declare_r x c) (r_app RG ry) rs
       ≡ rv.then_r (rv.stmts_r (rv.reval k c) (lw.rspine RG).1 rs) (λ u s1. K s1) = λ rs. grind (bh) in
-  steprel-eq (λ s. e.place_tail_t (e.eval k) x v s) (λ s. e.then_o (e.seq false (e.eval k) G s) (λ w s1. e.place_tail_t (e.eval k) x y s1))
+  steprel-eq (λ s. e.place_tail_t (e.eval e.streams k) x v s) (λ s. e.then_o (e.seq false (e.eval e.streams k) G s) (λ w s1. e.place_tail_t (e.eval e.streams k) x y s1))
     (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
     (λ rs. rv.then_r (rv.seq_r (rv.reval k) c RI rs) (λ u s1. K s1))
-    (λ s. ap (λ z. e.place_tail_t (e.eval k) x z s) b.5 ∙ et s)
+    (λ s. ap (λ z. e.place_tail_t (e.eval e.streams k) x z s) b.5 ∙ et s)
     (λ rs. ap (λ z. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) z rs) b.8 ∙ er rs
       ∙ ap (λ l. rv.then_r (rv.stmts_r (rv.reval k c) l rs) (λ u s1. K s1)) sp1 ∙ stmts-seq (rv.reval k) c RI K rs)
-    (bind-corr (λ s. e.seq false (e.eval k) G s) (λ rs. rv.seq_r (rv.reval k) c RI rs) (λ w s1. e.place_tail_t (e.eval k) x y s1)
+    (bind-corr (λ s. e.seq false (e.eval e.streams k) G s) (λ rs. rv.seq_r (rv.reval k) c RI rs) (λ w s1. e.place_tail_t (e.eval e.streams k) x y s1)
       (λ u s1. K s1) seq (λ w. last))
 
 -- `place_t` against `place_r`, by the view: a chain runs whole and then declares; anything else by its tail.
-pub place-corr : (k : ℕ) (c : RCtx) (x : List ℕ) (n : ℕ) (v : Expr) (r : Res) → IH k c → StepRel (e.eval k v) (rv.reval k c r)
+pub place-corr : (k : ℕ) (c : RCtx) (x : List ℕ) (n : ℕ) (v : Expr) (r : Res) → IH k c → StepRel (e.eval e.streams k v) (rv.reval k c r)
     → PlaceView n v r
-    → StepRel (λ s. e.place_t (e.eval k) x v s) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
+    → StepRel (λ s. e.place_t (e.eval e.streams k) x v s) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
 place-corr k c x n v r ih sv pv =
   elim (lw.chained r) as (λ q. lw.chained r ≡ q
-      → StepRel (λ s. e.place_t (e.eval k) x v s) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)) [
+      → StepRel (λ s. e.place_t (e.eval e.streams k) x v s) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)) [
     | true ↦ λ q.
         let ct : e.chained_t v ≡ true = pv.0 ∙ q in
-        steprel-eq (λ s. e.place_t (e.eval k) x v s) (λ s. e.then_o (e.eval k v s) (λ w s1. (ok w, e.declare_t x s1)))
+        steprel-eq (λ s. e.place_t (e.eval e.streams k) x v s) (λ s. e.then_o (e.eval e.streams k v s) (λ w s1. (ok w, (e.declare_t x s1.0, s1.1))))
           (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
           (λ rs. rv.then_r (rv.reval k c r rs) (λ w s1. rv.then_r (rv.declare_r x c s1) (λ u s2. (rv.value w, s2))))
           (λ s. grind (ct)) (λ rs. grind (q))
-          (bind-corr (e.eval k v) (rv.reval k c r) (λ w s1. (ok w, e.declare_t x s1))
+          (bind-corr (e.eval e.streams k v) (rv.reval k c r) (λ w s1. (ok w, (e.declare_t x s1.0, s1.1)))
             (λ w s1. rv.then_r (rv.declare_r x c s1) (λ u s2. (rv.value w, s2))) sv (λ w. decl-after-corr x c w))
     | false ↦ λ q.
         let ct : e.chained_t v ≡ false = pv.0 ∙ q in
-        steprel-eq (λ s. e.place_t (e.eval k) x v s) (λ s. e.place_tail_t (e.eval k) x v s)
+        steprel-eq (λ s. e.place_t (e.eval e.streams k) x v s) (λ s. e.place_tail_t (e.eval e.streams k) x v s)
           (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
           (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
           (λ s. grind (ct)) (λ rs. grind (q))
@@ -2926,10 +2971,10 @@ place-corr k c x n v r ih sv pv =
 -- An M4 node, by its head: the step of the induction.
 pub corr-node : (k : ℕ) (c : RCtx) (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
     → a.literal_power (a.apply (a.head h sp) args) ≡ false → M4Node (M4 n) h args
-    → StepRel (e.eval (suc k) (a.apply (a.head h sp) args)) (rv.reval (suc k) c (glob (by_head (dsg m) h sp args)))
+    → StepRel (e.eval e.streams (suc k) (a.apply (a.head h sp) args)) (rv.reval (suc k) c (glob (by_head (dsg m) h sp args)))
 corr-node k c n m Toplevel sp args ih le np e0 = absurd e0
 corr-node k c n m Block sp args ih le np e0 =
-  generic-node k c Block sp m args (λ s. e.seq false (e.eval k) (a.apply (a.head Block sp) args) s)
+  generic-node k c Block sp m args (λ s. e.seq false (e.eval e.streams k) (a.apply (a.head Block sp) args) s)
     (λ rs. rv.seq_r (rv.reval k) c (map glob (map (dsg m) args)) rs) (λ s. refl) (λ rs. refl) refl
     (seq-core k c Block sp n m args ih le e0)
 corr-node k c n zero Call sp args ih le np e0 = absurd (grind (le))
@@ -2941,16 +2986,16 @@ corr-node k c n (suc m1) Call sp (a.sym fn fsp ∷ rest) ih le np e0 =
     ap (λ o. elim o [ | some name ↦ e.broadcast_name name | none ↦ false ])
       (callee-apply (a.head Call sp) (a.sym fn fsp) rest) in
   elim (e.broadcast_name fn) as (λ q. e.broadcast_name fn ≡ q
-      → StepRel (e.eval (suc k) x) (rv.reval (suc k) c (glob bh))) [
+      → StepRel (e.eval e.streams (suc k) x) (rv.reval (suc k) c (glob bh))) [
     | true ↦ λ dot.
       let stop : bh ≡ c_bad = grind (e0.1, dot) in
-      steprel-eq (e.eval (suc k) x) (λ s. (thrown unsupported, s))
+      steprel-eq (e.eval e.streams (suc k) x) (λ s. (thrown unsupported, s))
         (rv.reval (suc k) c (glob bh)) (λ rs. (rv.threw unsupported, rs))
         (λ s. eval-node k Call sp args s ∙ grind only (np, bc, dot))
         (λ rs. ap (λ t. rv.reval (suc k) c (glob t) rs) stop)
         (λ s rs m. (refl, m))
     | false ↦ λ plain. generic-node k c Call sp (suc m1) args
-        (λ s. e.call (e.eval k) x s)
+        (λ s. e.call e.streams (e.eval e.streams k) x s)
         (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
         (λ s. grind only (np, bc, plain)) (λ rs. refl)
         (grind (plain, e0.1, e0.2, callargs-not-splat n rest e0.0, callargs-plain n (suc m1) rest e0.0))
@@ -2960,34 +3005,34 @@ corr-node k c n (suc m1) Call sp other ih le np e0 = absurd e0
 corr-node k c n zero Comparison sp args ih le np e0 = absurd (grind (le))
 corr-node k c n (suc m1) Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih le np e0 =
   generic-node k c Comparison sp (suc m1) (x ∷ a.sym op osp ∷ y ∷ rest)
-    (λ s. finL (e.chain (e.eval k) (a.apply (a.head Comparison sp) (x ∷ a.sym op osp ∷ y ∷ rest)) s))
+    (λ s. finL (e.chain e.streams (e.eval e.streams k) (a.apply (a.head Comparison sp) (x ∷ a.sym op osp ∷ y ∷ rest)) s))
     (λ rs. rv.chain_r (rv.reval k) c (map glob (map (dsg (suc m1)) (x ∷ a.sym op osp ∷ y ∷ rest))) rs) (λ s. refl) (λ rs. refl) refl
     (chain-core k c sp osp x y op rest n m1 ih le e0)
 corr-node k c n (suc m1) Comparison sp other ih le np e0 = absurd e0
 corr-node k c n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) ih le np e0 =
-  steprel-eq (e.eval (suc k) (a.apply (a.head (HeadToken Eq) sp) (a.sym x xsp ∷ v ∷ [])))
-    (λ s. e.assign (e.eval k) (a.app (a.app (a.head (HeadToken Eq) sp) (a.sym x xsp)) v) s)
+  steprel-eq (e.eval e.streams (suc k) (a.apply (a.head (HeadToken Eq) sp) (a.sym x xsp ∷ v ∷ [])))
+    (λ s. e.assign (e.eval e.streams k) (a.app (a.app (a.head (HeadToken Eq) sp) (a.sym x xsp)) v) s)
     (rv.reval (suc k) c (glob (by_head (dsg m) (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []))))
     (λ rs. rv.then_r (rv.place_r (rv.reval k c) (rv.declare_r x c) (glob (dsg m v)) rs) (λ w s1. rv.store_global x w s1))
     (λ s. eval-node k (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) s)
     (λ rs. ap (λ t. rv.reval (suc k) c (glob t) rs) (eq-name-m4 n m sp x xsp v e0))
-    (assign-corr (e.eval k) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) (glob (dsg m v)) rs) (HeadToken Eq) sp xsp x v
+    (assign-corr (e.eval e.streams k) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) (glob (dsg m v)) rs) (HeadToken Eq) sp xsp x v
       (place-corr k c x n v (glob (dsg m v)) ih (ih n m v e0 (grind (le))) (place-view n m v e0 (grind (le)))))
 corr-node k c n m (HeadToken Eq) sp other ih le np e0 = absurd e0
 corr-node k c n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) ih le np e0 =
   generic-node k c (HeadToken AmpAmp) sp m (x ∷ y ∷ [])
-    (λ s. e.short true (e.eval k) (a.app (a.app (a.head (HeadToken AmpAmp) sp) x) y) s)
+    (λ s. e.short true (e.eval e.streams k) (a.app (a.app (a.head (HeadToken AmpAmp) sp) x) y) s)
     (λ rs. rv.then_r (rv.reval k c (glob (dsg m x)) rs) (λ v. rv.decide_r v (rv.reval k c (glob (dsg m y))) (λ s2. (rv.value (bool false), s2))))
     (λ s. refl) (λ rs. refl) refl
-    (and-corr (e.eval k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken AmpAmp) sp x y
+    (and-corr (e.eval e.streams k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken AmpAmp) sp x y
       (ih n m x e0.0 (grind (le))) (ih n m y e0.1 (grind (le))))
 corr-node k c n m (HeadToken AmpAmp) sp other ih le np e0 = absurd e0
 corr-node k c n m (HeadToken BarBar) sp (x ∷ y ∷ []) ih le np e0 =
   generic-node k c (HeadToken BarBar) sp m (x ∷ y ∷ [])
-    (λ s. e.short false (e.eval k) (a.app (a.app (a.head (HeadToken BarBar) sp) x) y) s)
+    (λ s. e.short false (e.eval e.streams k) (a.app (a.app (a.head (HeadToken BarBar) sp) x) y) s)
     (λ rs. rv.then_r (rv.reval k c (glob (dsg m x)) rs) (λ v. rv.decide_r v (λ s2. (rv.value (bool true), s2)) (rv.reval k c (glob (dsg m y)))))
     (λ s. refl) (λ rs. refl) refl
-    (or-corr (e.eval k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken BarBar) sp x y
+    (or-corr (e.eval e.streams k) (rv.reval k c (glob (dsg m x))) (rv.reval k c (glob (dsg m y))) (HeadToken BarBar) sp x y
       (ih n m x e0.0 (grind (le))) (ih n m y e0.1 (grind (le))))
 corr-node k c n m (HeadToken BarBar) sp other ih le np e0 = absurd e0
 corr-node k c n m other sp args ih le np e0 = absurd e0
@@ -2995,7 +3040,7 @@ corr-node k c n m other sp args ih le np e0 = absurd e0
 -- A spine of M4's: a literal, a name, or a node.
 pub corr-shape : (k : ℕ) (c : RCtx) → RCtx.target c ≡ none → (n m : ℕ) (h0 : Expr) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
     → a.literal_power (a.apply h0 args) ≡ false → M4Spine (M4 n) h0 args
-    → StepRel (e.eval (suc k) (a.apply h0 args)) (rv.reval (suc k) c (glob (shape (dsg m) h0 args)))
+    → StepRel (e.eval e.streams (suc k) (a.apply h0 args)) (rv.reval (suc k) c (glob (shape (dsg m) h0 args)))
 corr-shape k c tc n m (a.lit l sp) [] ih le np e0 = lit-corr k c l sp
 corr-shape k c tc n m (a.sym x sp) [] ih le np e0 = sym-corr k c x sp tc
 corr-shape k c tc n m (a.head h sp) args ih le np e0 = corr-node k c n m h sp args ih le np e0
@@ -3011,11 +3056,11 @@ corr (suc k) c tc (suc n) (suc m) y e0 le = go (corr k c tc) (a.literal_power y)
   where
     S : Core
     S = shape (dsg m) (a.spine y).0 (a.spine y).1
-    go : IH k c → (b : Bool) → a.literal_power y ≡ b → StepRel (e.eval (suc k) y) (rv.reval (suc k) c (glob (cond b (power_of (dsg m) y) S)))
+    go : IH k c → (b : Bool) → a.literal_power y ≡ b → StepRel (e.eval e.streams (suc k) y) (rv.reval (suc k) c (glob (cond b (power_of (dsg m) y) S)))
     go ih true q = corr-power k c tc n m y ih (grind (le)) q e0
-    go ih false q = steprel-eq (e.eval (suc k) y) (e.eval (suc k) (a.apply (a.spine y).0 (a.spine y).1))
+    go ih false q = steprel-eq (e.eval e.streams (suc k) y) (e.eval e.streams (suc k) (a.apply (a.spine y).0 (a.spine y).1))
       (rv.reval (suc k) c (glob S)) (rv.reval (suc k) c (glob S))
-      (λ s. ap (λ z. e.eval (suc k) z s) (sym (spine-apply y))) (λ rs. refl)
+      (λ s. ap (λ z. e.eval e.streams (suc k) z s) (sym (spine-apply y))) (λ rs. refl)
       (corr-shape k c tc n m (a.spine y).0 (a.spine y).1 ih (grind (le)) (ap a.literal_power (spine-apply y) ∙ q) e0)
 
 -- ---- What pass (i) needs of a translation (layer 6a)
@@ -3241,35 +3286,35 @@ lower_stmt-m4 known others g k e0 fl =
   let go : stmt_gen known others g e0 ≡ g = ap (λ q. cond q (named others g R.0).1 g) nd in
   (lo ∙ ap lowered rf, ap (λ q. sc.State.warns q.1) rf, bo, go)
 
--- A `State` against a process: its globals and trace.
-abbrev pub MatchesGT : State → Process → Type 0
-MatchesGT s q = (st.globals_of q ≡ e.module_globals_from (State.origin s) ++ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
-  × (st.defs_of q ≡ State.defs s) × (st.heap_of q ≡ State.heap s) × (st.modules_of q ≡ [])
-  × (Process.current q ≡ 0) × (st.base_globals_of q ≡ []) × (st.newest q ≡ State.version s) × (st.seals_of q ≡ State.seals s)
-  × (opened_by (State.version s) (State.globals s) ≡ true)
-  × (State.replies s ≡ replies)
-  × (leb (State.origin s) (State.version s) ≡ true)
+-- A `TS` against a process: its globals and trace.
+abbrev pub MatchesGT : TS → Process → Type 0
+MatchesGT s q = (st.globals_of q ≡ e.module_globals_from (State.origin s.0) ++ globals_of (State.globals s.0)) × (Process.trace q ≡ State.trace s.0)
+  × (st.defs_of q ≡ State.defs s.0) × (st.heap_of q ≡ State.heap s.0) × (st.modules_of q ≡ [])
+  × (Process.current q ≡ 0) × (st.base_globals_of q ≡ []) × (st.newest q ≡ State.version s.0) × (st.seals_of q ≡ State.seals s.0)
+  × (opened_by (State.version s.0) (State.globals s.0) ≡ true)
+  × (s.1.0 ≡ drop (length (State.trace s.0)) replies)
+  × (leb (State.origin s.0) (State.version s.0) ≡ true)
 
 -- The same, in a run of statements: the program has defined nothing (no bodies), as M4's statements
 -- define nothing, and no reply is given to its asks (`m4-hears` is the theorem under any).
-abbrev pub MatchesP : State → Process → Type 0
-MatchesP s q = MatchesGT s q × (st.bodies_of q ≡ none) × (State.asks s ≡ [])
+abbrev pub MatchesP : TS → Process → Type 0
+MatchesP s q = MatchesGT s q × (st.bodies_of q ≡ none) × (s.1.1 ≡ ([], length (State.heap s.0)))
 
 -- Code runs as `eval` ran: with enough fuel it finishes with `eval`'s outcome, in a process that
 -- matches `eval`'s state; but for `eval`'s own running out of nesting fuel, which claims nothing.
-abbrev pub RunsAs : XCode → Process → Outcome → State → Type 0
-RunsAs ci p (ok v) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (ok v), q)) × MatchesGT s1 q × (State.asks s1 ≡ [])
+abbrev pub RunsAs : XCode → Process → Outcome → TS → Type 0
+RunsAs ci p (ok v) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (ok v), q)) × MatchesGT s1 q × (s1.1.1 ≡ ([], length (State.heap s1.0)))
 RunsAs ci p (thrown x) s1 = (x ≡ stack_overflow)
-  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (thrown x), q)) × MatchesGT s1 q × (State.asks s1 ≡ []))
+  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → eval_ir (k + f) ci p ≡ (finished (thrown x), q)) × MatchesGT s1 q × (s1.1.1 ≡ ([], length (State.heap s1.0))))
 
-pub runs-of : (ci : XCode) (p : Process) (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState)
+pub runs-of : (ci : XCode) (p : Process) (o : Outcome) (fl : rv.Flow) (s1 : TS) (rs1 : rv.RState)
     → OutRel o fl → Matches s1 rs1 → Refines ci p fl rs1 → RunsAs ci p o s1
 runs-of ci p (ok v) (rv.value w) s1 rs1 eq m rf =
   (rf.0, rv.RState.process rs1,
-   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (ok z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1) (State.version s1) (State.globals s1) (and-l _ _ m.10) (and-r _ _ m.10), m.11.1, leb-trans (State.origin s1) (State.at s1) (State.version s1) m.13 (and-r _ _ m.10)), m.12 ∙ rf.2)
+   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (ok z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1.0) (State.version s1.0) (State.globals s1.0) (and-l _ _ m.10) (and-r _ _ m.10), m.11.1, leb-trans (State.origin s1.0) (State.at s1.0) (State.version s1.0) m.13 (and-r _ _ m.10)), m.12 ∙ ap (λ x. (x, length (State.heap s1.0))) rf.2)
 runs-of ci p (thrown x) (rv.threw y) s1 rs1 eq m rf =
   inr (rf.0, rv.RState.process rs1,
-   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (thrown z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1) (State.version s1) (State.globals s1) (and-l _ _ m.10) (and-r _ _ m.10), m.11.1, leb-trans (State.origin s1) (State.at s1) (State.version s1) m.13 (and-r _ _ m.10)), m.12 ∙ rf.2)
+   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (thrown z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1.0) (State.version s1.0) (State.globals s1.0) (and-l _ _ m.10) (and-r _ _ m.10), m.11.1, leb-trans (State.origin s1.0) (State.at s1.0) (State.version s1.0) m.13 (and-r _ _ m.10)), m.12 ∙ ap (λ x. (x, length (State.heap s1.0))) rf.2)
 runs-of ci p (thrown x) rv.starved s1 rs1 eq m rf = inl eq
 runs-of ci p o fl s1 rs1 eq m rf = absurd eq
 
@@ -3280,53 +3325,53 @@ inner_fuel = 1152921504606846975
 -- #336: an M4 statement, lowered and run by `eval_ir`, runs as the tree evaluator `eval` runs it,
 -- from matched states: the same value or exception, and the same globals and trace after. (The code's
 -- size bounds are `lower-walks`' premises. Every write written: `m4-hears` is the theorem under any replies.)
-pub m4-lowers : (n : ℕ) (e0 : Expr) (s : State) (p : Process) → M4 n e0 → 2 * n ≤ lw.fuel
+pub m4-lowers : (n : ℕ) (e0 : Expr) (s : TS) (p : Process) → M4 n e0 → 2 * n ≤ lw.fuel
     → Matches s (state0 [] p []) → replies ≡ []
     → count (Linear.items (lw.lower [] (r_block [] (glob (desugar e0))))) < lw.top
     → Linear.labels (lw.lower [] (r_block [] (glob (desugar e0)))) < lw.top
     → length (Linear.slotnames (lw.lower [] (r_block [] (glob (desugar e0))))) < lw.top
-    → RunsAs (embed (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) p (e.eval inner_fuel e0 s).0 (e.eval inner_fuel e0 s).1
+    → RunsAs (embed (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) p (e.eval e.streams inner_fuel e0 s).0 (e.eval e.streams inner_fuel e0 s).1
 m4-lowers n e0 s p m4 le m z c1 c2 c3 =
   let g = glob (desugar e0) in
   let sup = supp-m4 inner_fuel (ctx0 []) refl n lw.fuel e0 m4 (grind (le)) le in
   let lr = walks-run (embed (renumber (lw.lower [] (r_block [] g)))) p (rv.reval inner_fuel (rctx0 []) g (state0 [] p [])).0 (rv.reval inner_fuel (rctx0 []) g (state0 [] p [])).1 z
     (lower-walks [] (r_block [] g) p [] (tt, sup) c1 c2 c3) in
   let cr = corr inner_fuel (rctx0 []) refl n lw.fuel e0 m4 le s (state0 [] p []) m in
-  runs-of (embed (renumber (lw.lower [] (r_block [] g)))) p (e.eval inner_fuel e0 s).0 (rv.reval inner_fuel (rctx0 []) g (state0 [] p [])).0
-    (e.eval inner_fuel e0 s).1 (rv.reval inner_fuel (rctx0 []) g (state0 [] p [])).1 cr.0 cr.1 lr
+  runs-of (embed (renumber (lw.lower [] (r_block [] g)))) p (e.eval e.streams inner_fuel e0 s).0 (rv.reval inner_fuel (rctx0 []) g (state0 [] p [])).0
+    (e.eval e.streams inner_fuel e0 s).1 (rv.reval inner_fuel (rctx0 []) g (state0 [] p [])).1 cr.0 cr.1 lr
 
 -- The tree evaluator's run and the machine's, under the replies (#3710): with enough fuel the machine ends with
 -- `eval`'s outcome, in a process that matches `eval`'s state, its trace with it, at the place in the stream
 -- that `eval` came to, and with the replies to its asks that `eval` left (#3844). `eval`'s own running out of
 -- nesting fuel claims nothing.
-abbrev pub HearsAs : XCode → Process → List Reply → Outcome → State → Type 0
+abbrev pub HearsAs : XCode → Process → List Reply → Outcome → TS → Type 0
 HearsAs ci p fs o s1 = (o ≡ thrown stack_overflow)
-  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → heard_run replies fs (k + f) ci p ≡ heard_end replies (State.asks s1) o q) × MatchesGT s1 q)
+  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → heard_run replies fs (k + f) ci p ≡ heard_end replies s1.1.1.0 o q) × MatchesGT s1 q)
 
-pub matches-gt : (s1 : State) (rs1 : rv.RState) → Matches s1 rs1 → MatchesGT s1 (rv.RState.process rs1)
-matches-gt s1 rs1 m = (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1) (State.version s1) (State.globals s1) (and-l _ _ m.10) (and-r _ _ m.10), m.11.1,
-  leb-trans (State.origin s1) (State.at s1) (State.version s1) m.13 (and-r _ _ m.10))
+pub matches-gt : (s1 : TS) (rs1 : rv.RState) → Matches s1 rs1 → MatchesGT s1 (rv.RState.process rs1)
+matches-gt s1 rs1 m = (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1.0) (State.version s1.0) (State.globals s1.0) (and-l _ _ m.10) (and-r _ _ m.10), m.11.1,
+  leb-trans (State.origin s1.0) (State.at s1.0) (State.version s1.0) m.13 (and-r _ _ m.10))
 
-pub hears-of : (ci : XCode) (p : Process) (fs : List Reply) (o : Outcome) (fl : rv.Flow) (s1 : State) (rs1 : rv.RState)
+pub hears-of : (ci : XCode) (p : Process) (fs : List Reply) (o : Outcome) (fl : rv.Flow) (s1 : TS) (rs1 : rv.RState)
     → OutRel o fl → Matches s1 rs1 → Hears ci p fs fl rs1 → HearsAs ci p fs o s1
 hears-of ci p fs (ok v) (rv.value w) s1 rs1 eq m h =
   inr (h.0, rv.RState.process rs1,
-   (λ f. subst (λ z. heard_run replies fs (h.0 + f) ci p ≡ heard_end replies (rv.RState.asks rs1) (ok z) (rv.RState.process rs1)) (sym eq) (h.1 f) ∙ ap (λ gs. heard_end replies gs (ok v) (rv.RState.process rs1)) (sym m.12)), matches-gt s1 rs1 m)
+   (λ f. subst (λ z. heard_run replies fs (h.0 + f) ci p ≡ heard_end replies (rv.RState.asks rs1) (ok z) (rv.RState.process rs1)) (sym eq) (h.1 f) ∙ ap (λ gs. heard_end replies gs (ok v) (rv.RState.process rs1)) (ap (λ x. x.0) (sym m.12))), matches-gt s1 rs1 m)
 hears-of ci p fs (thrown x) (rv.threw y) s1 rs1 eq m h =
   inr (h.0, rv.RState.process rs1,
-   (λ f. subst (λ z. heard_run replies fs (h.0 + f) ci p ≡ heard_end replies (rv.RState.asks rs1) (thrown z) (rv.RState.process rs1)) (sym eq) (h.1 f) ∙ ap (λ gs. heard_end replies gs (thrown x) (rv.RState.process rs1)) (sym m.12)), matches-gt s1 rs1 m)
+   (λ f. subst (λ z. heard_run replies fs (h.0 + f) ci p ≡ heard_end replies (rv.RState.asks rs1) (thrown z) (rv.RState.process rs1)) (sym eq) (h.1 f) ∙ ap (λ gs. heard_end replies gs (thrown x) (rv.RState.process rs1)) (ap (λ x. x.0) (sym m.12))), matches-gt s1 rs1 m)
 hears-of ci p fs (thrown x) rv.starved s1 rs1 eq m h = inl (ap thrown eq)
 hears-of ci p fs o fl s1 rs1 eq m h = absurd eq
 
 -- **`eval`'s run of an M4 statement and the machine's run of its lowered code agree under one stream of
 -- replies to their writes** (#3710) **and one to their asks** (#3844), whatever the replies are: a failed write is
 -- the statement's `IOError` in both, what ran before it is kept, and both leave the same replies.
-pub m4-hears : (n : ℕ) (e0 : Expr) (s : State) (p : Process) (fs : List Reply) → M4 n e0 → 2 * n ≤ lw.fuel
+pub m4-hears : (n : ℕ) (e0 : Expr) (s : TS) (p : Process) (fs : List Reply) → M4 n e0 → 2 * n ≤ lw.fuel
     → Matches s (state0 [] p fs)
     → count (Linear.items (lw.lower [] (r_block [] (glob (desugar e0))))) < lw.top
     → Linear.labels (lw.lower [] (r_block [] (glob (desugar e0)))) < lw.top
     → length (Linear.slotnames (lw.lower [] (r_block [] (glob (desugar e0))))) < lw.top
-    → HearsAs (embed (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) p fs (e.eval inner_fuel e0 s).0 (e.eval inner_fuel e0 s).1
+    → HearsAs (embed (renumber (lw.lower [] (r_block [] (glob (desugar e0)))))) p fs (e.eval e.streams inner_fuel e0 s).0 (e.eval e.streams inner_fuel e0 s).1
 m4-hears n e0 s p fs m4 le m c1 c2 c3 =
   let g = glob (desugar e0) in
   let ci = embed (renumber (lw.lower [] (r_block [] g))) in
@@ -3334,7 +3379,7 @@ m4-hears n e0 s p fs m4 le m c1 c2 c3 =
   let sup = supp-m4 inner_fuel (ctx0 []) refl n lw.fuel e0 m4 (grind (le)) le in
   let lh = walks-hear ci p fs R.0 R.1 (lower-walks [] (r_block [] g) p fs (tt, sup) c1 c2 c3) in
   let cr = corr inner_fuel (rctx0 []) refl n lw.fuel e0 m4 le s (state0 [] p fs) m in
-  hears-of ci p fs (e.eval inner_fuel e0 s).0 R.0 (e.eval inner_fuel e0 s).1 R.1 cr.0 cr.1 lh
+  hears-of ci p fs (e.eval e.streams inner_fuel e0 s).0 R.0 (e.eval e.streams inner_fuel e0 s).1 R.1 cr.0 cr.1 lh
 
 -- ---- Programs (layer 7a): each top-level statement in turn, as Julia's `include` runs a file
 
@@ -3347,42 +3392,48 @@ StmtOk x = (n : ℕ) × M4 n x × (2 * n ≤ lw.fuel)
 
 -- The reference: each statement run by `eval` in turn, from the state the one before left at its newest
 -- version (#2876, `e.latest`); the last statement's value, or the first exception.
-abbrev pub evalS : Value → List Expr → State → Outcome × State
+abbrev pub evalS : Value → List Expr → TS → Outcome × TS
 evalS v [] s = (ok v, s)
-evalS v (x ∷ xs) s = let r = e.eval inner_fuel x (e.latest s) in elim r.0 [ | ok w ↦ evalS w xs r.1 | thrown y ↦ (thrown y, r.1) ]
+evalS v (x ∷ xs) s = let r = e.eval e.streams inner_fuel x ((e.latest s.0, s.1)) in elim r.0 [ | ok w ↦ evalS w xs r.1 | thrown y ↦ (thrown y, r.1) ]
 
-abbrev pub stepS : List Expr → Outcome → State → Outcome × State
+abbrev pub stepS : List Expr → Outcome → TS → Outcome × TS
 stepS xs (ok w) s1 = evalS w xs s1
 stepS xs (thrown y) s1 = (thrown y, s1)
 
-pub stepS-eq : (xs : List Expr) (o : Outcome) (s1 : State)
+pub stepS-eq : (xs : List Expr) (o : Outcome) (s1 : TS)
     → stepS xs o s1 ≡ elim o [ | ok w ↦ evalS w xs s1 | thrown y ↦ (thrown y, s1) ]
 stepS-eq xs (ok w) s1 = refl
 stepS-eq xs (thrown y) s1 = refl
 
 -- A statement's run: with enough fuel it goes on with `eval`'s value, or stops with its exception.
-abbrev pub OneRuns : Expr → Process → Outcome → State → Type 0
+abbrev pub OneRuns : Expr → Process → Outcome → TS → Type 0
 OneRuns x p (ok w) s1 = (k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ go_on w q) × MatchesP s1 q
 OneRuns x p (thrown y) s1 = (y ≡ stack_overflow)
-  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ stop (ran (thrown y)) q) × MatchesP (e.raised y s1) q)
+  ⊎ ((k : ℕ) × (q : Process) × ((f : ℕ) → run_one (k + f) x p ≡ stop (ran (thrown y)) q) × MatchesP ((e.raised y s1.0, s1.1)) q)
 
 -- Matched states, after an uncaught exception, recorded by both.
-pub matches-uncaught : (s : State) (q : Process) (y : _) → MatchesP s q → MatchesP (e.raised y s) (emit (uncaught y) q)
-matches-uncaught s q y m = ((m.0.0, ap (λ t. t ++ (uncaught y ∷ [])) m.0.1, m.0.2, m.0.3, m.0.4, m.0.5, m.0.6, m.0.7, m.0.8, m.0.9, m.0.10, m.0.11), m.1, m.2)
+-- With no replies to the writes (#3852), the binding has none left past the uncaught event either.
+pub matches-uncaught : (s : TS) (q : Process) (y : _) → replies ≡ [] → MatchesP s q → MatchesP (e.raised y s.0, s.1) (emit (uncaught y) q)
+matches-uncaught s q y z m =
+  let k = length (State.trace s.0) in
+  let k2 = length (State.trace s.0 ++ (uncaught y ∷ [])) in
+  let w : s.1.0 ≡ drop k2 replies =
+    m.0.10 ∙ ap (λ r. drop k r) z ∙ drop-nil k ∙ sym (drop-nil k2) ∙ ap (λ r. drop k2 r) (sym z) in
+  ((m.0.0, ap (λ t. t ++ (uncaught y ∷ [])) m.0.1, m.0.2, m.0.3, m.0.4, m.0.5, m.0.6, m.0.7, m.0.8, m.0.9, w, m.0.11), m.1, m.2)
 
-pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : State)
+pub one-of : (x : Expr) (p : Process) (ci : CodeInfo) (o : Outcome) (s1 : TS) → replies ≡ []
     → ((F : ℕ) → run_one F x p ≡ ended_of (run_code F ci none (emit_all [] p)))
     → RunsAs (embed ci) (emit_all [] p) o s1 → OneRuns x p o s1
-one-of x p ci (ok w) s1 ro ra = (ra.0, st.with_bodies none ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), (ra.3, refl, ra.4))
-one-of x p ci (thrown y) s1 ro (inl ov) = inl ov
-one-of x p ci (thrown y) s1 ro (inr ra) =
+one-of x p ci (ok w) s1 z ro ra = (ra.0, st.with_bodies none ra.1, λ f. grind (ro (ra.0 + f), ra.2 f), (ra.3, refl, ra.4))
+one-of x p ci (thrown y) s1 z ro (inl ov) = inl ov
+one-of x p ci (thrown y) s1 z ro (inr ra) =
   -- The process holds no user module, so the exception is reported as it is (#2844).
   let mp = main_pairs-none (st.with_bodies none ra.1) ra.3.4 in
-  inr (ra.0, emit (uncaught y) (st.with_bodies none ra.1), λ f. grind (ro (ra.0 + f), ra.2 f, mp), matches-uncaught s1 (st.with_bodies none ra.1) y (ra.3, refl, ra.4))
+  inr (ra.0, emit (uncaught y) (st.with_bodies none ra.1), λ f. grind (ro (ra.0 + f), ra.2 f, mp), matches-uncaught s1 (st.with_bodies none ra.1) y z (ra.3, refl, ra.4))
 
 -- One M4 statement, through `run_one`: as `eval` runs it.
-pub stmt-runs : (x : Expr) (p : Process) (s : State) → replies ≡ [] → StmtOk x → MatchesP s p
-    → OneRuns x p (e.eval inner_fuel x (e.latest s)).0 (e.eval inner_fuel x (e.latest s)).1
+pub stmt-runs : (x : Expr) (p : Process) (s : TS) → replies ≡ [] → StmtOk x → MatchesP s p
+    → OneRuns x p (e.eval e.streams inner_fuel x ((e.latest s.0, s.1))).0 (e.eval e.streams inner_fuel x ((e.latest s.0, s.1))).1
 stmt-runs x p s z ok0 m =
   let fl = dsg-flat ok0.0 lw.fuel x ok0.2 ok0.1 in
   let K = length (prog_bodies (st.bodies_of p)) in
@@ -3393,8 +3444,8 @@ stmt-runs x p s z ok0 m =
   let nd : has_def (desugar x) ≡ false = flat-no-def (desugar x) fl in
   let ci = renumber (lw.lower [] (r_block [] (glob (desugar x)))) in
   -- The statement starts at the newest version, in both (#2876).
-  let m2 : Matches (e.latest s) (state0 [] (emit_all [] p) []) = (m.0.0, grind (m.0.1, append-nil), grind (m.0.2), grind (m.0.3), grind (m.0.4), grind (m.0.5), grind (m.0.6), grind (m.0.7), grind (m.0.7), grind (m.0.8), grind (m.0.9), (refl, m.0.10), m.2, m.0.11) in
-  let ra = m4-lowers ok0.0 x (e.latest s) (emit_all [] p) ok0.1 ok0.2 m2 z ok0.3 ok0.4 ok0.5 in
+  let m2 : Matches ((e.latest s.0, s.1)) (state0 [] (emit_all [] p) []) = (m.0.0, grind (m.0.1, append-nil), grind (m.0.2), grind (m.0.3), grind (m.0.4), grind (m.0.5), grind (m.0.6), grind (m.0.7), grind (m.0.7), grind (m.0.8), grind (m.0.9), (refl, m.0.10), m.2, m.0.11) in
+  let ra = m4-lowers ok0.0 x ((e.latest s.0, s.1)) (emit_all [] p) ok0.1 ok0.2 m2 z ok0.3 ok0.4 ok0.5 in
   let bs : next_bodies (st.bodies_of p) (has_def (desugar x)) (stmt_bodies N O G K x) ≡ none =
     ap (λ b. next_bodies b (has_def (desugar x)) (stmt_bodies N O G K x)) m.1
       ∙ ap (λ d. next_bodies none d (stmt_bodies N O G K x)) nd in
@@ -3408,14 +3459,14 @@ stmt-runs x p s z ok0 m =
     let w0 : emit_all (logs_of (stmt_warns N x)) P0 ≡ emit_all [] p = ap (λ w. emit_all (logs_of w) P0) ls.1 ∙ ap (λ q. emit_all [] q) pn in
     l1 ∙ ap (λ b. ended_of (run_code F ci b (emit_all (logs_of (stmt_warns N x)) P0))) bs
       ∙ ap (λ q. ended_of (run_code F ci none q)) w0 in
-  one-of x p ci (e.eval inner_fuel x (e.latest s)).0 (e.eval inner_fuel x (e.latest s)).1 ro ra
+  one-of x p ci (e.eval e.streams inner_fuel x ((e.latest s.0, s.1))).0 (e.eval e.streams inner_fuel x ((e.latest s.0, s.1))).1 z ro ra
 
 -- Statements run in turn: with enough fuel each, they end with `evalS`'s outcome, in a matched process;
 -- but for `eval` running out of nesting fuel.
-abbrev pub ProgRuns : List Expr → Value → Process → Outcome → State → Type 0
+abbrev pub ProgRuns : List Expr → Value → Process → Outcome → TS → Type 0
 ProgRuns xs v p (ok w) s1 = (K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (ok w), q)) × MatchesP s1 q
 ProgRuns xs v p (thrown y) s1 = (y ≡ stack_overflow)
-  ⊎ ((K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (thrown y), q)) × MatchesP (e.raised y s1) q)
+  ⊎ ((K : ℕ) × (q : Process) × ((f : ℕ) → run_stmts (K + f) v xs p ≡ (ran (thrown y), q)) × MatchesP ((e.raised y s1.0, s1.1)) q)
 
 -- `run_stmts` after its first statement's step.
 abbrev pub afterOne : ℕ → List Expr → Step → Ended × Process
@@ -3423,7 +3474,7 @@ afterOne F xs st = elim st.0 [ | done w ↦ run_stmts F w xs st.1 | halt x ↦ (
 
 -- A first statement that goes on, then the rest.
 pub prog-cons : (x : Expr) (xs : List Expr) (v w : Value) (p q : Process) (k : ℕ) → ((f : ℕ) → run_one (k + f) x p ≡ go_on w q)
-    → (o2 : Outcome) (s2 : State) → ProgRuns xs w q o2 s2 → ProgRuns (x ∷ xs) v p o2 s2
+    → (o2 : Outcome) (s2 : TS) → ProgRuns xs w q o2 s2 → ProgRuns (x ∷ xs) v p o2 s2
 prog-cons x xs v w p q k h (ok u) s2 pr =
   (k + pr.0, pr.1, λ f.
     let e1 : k + (pr.0 + f) ≡ (k + pr.0) + f = omega in
@@ -3444,8 +3495,8 @@ prog-cons x xs v w p q k h (thrown y) s2 (inr pr) =
 
 -- A first statement that stops the run.
 pub prog-step : (x : Expr) (xs : List Expr) (v : Value) (p : Process)
-    → ((w : Value) (q : Process) (s1 : State) → MatchesP s1 q → ProgRuns xs w q (evalS w xs s1).0 (evalS w xs s1).1)
-    → (o : Outcome) (s1 : State) → OneRuns x p o s1 → ProgRuns (x ∷ xs) v p (stepS xs o s1).0 (stepS xs o s1).1
+    → ((w : Value) (q : Process) (s1 : TS) → MatchesP s1 q → ProgRuns xs w q (evalS w xs s1).0 (evalS w xs s1).1)
+    → (o : Outcome) (s1 : TS) → OneRuns x p o s1 → ProgRuns (x ∷ xs) v p (stepS xs o s1).0 (stepS xs o s1).1
 prog-step x xs v p ih (ok w) s1 one =
   prog-cons x xs v w p one.1 one.0 one.2 (evalS w xs s1).0 (evalS w xs s1).1 (ih w one.1 s1 one.3)
 prog-step x xs v p ih (thrown y) s1 (inl ov) = inl ov
@@ -3453,22 +3504,22 @@ prog-step x xs v p ih (thrown y) s1 (inr one) = inr (one.0, one.1, λ f. ap (aft
 
 -- #336 at the program level: M4 statements, each lowered and run by `eval_ir` in turn (`run_stmts`),
 -- run as `eval` runs them in turn, from matched states.
-pub prog-runs : (xs : List Expr) (v : Value) (p : Process) (s : State) → replies ≡ [] → EachE StmtOk xs → MatchesP s p
+pub prog-runs : (xs : List Expr) (v : Value) (p : Process) (s : TS) → replies ≡ [] → EachE StmtOk xs → MatchesP s p
     → ProgRuns xs v p (evalS v xs s).0 (evalS v xs s).1
 prog-runs [] v p s z e0 m = (0, p, λ f. refl, m)
 prog-runs (x ∷ xs) v p s z e0 m =
-  let o = e.eval inner_fuel x (e.latest s) in
+  let o = e.eval e.streams inner_fuel x ((e.latest s.0, s.1)) in
   let st = prog-step x xs v p (λ w q s1 m1. prog-runs xs w q s1 z e0.1 m1) o.0 o.1 (stmt-runs x p s z e0.0 m) in
   subst (λ q. ProgRuns (x ∷ xs) v p q.0 q.1) (stepS-eq xs o.0 o.1) st
 
 -- ---- A whole program (layer 7c): `eval`'s run of the file against `run_program`
 
 -- Statements in order, from the left: the last one's value (`v` for none), or the first exception.
-abbrev pub seqL : (Expr → State → Outcome × State) → Value → List Expr → State → Outcome × State
+abbrev pub seqL : (Expr → TS → Outcome × TS) → Value → List Expr → TS → Outcome × TS
 seqL ev v [] s = (ok v, s)
 seqL ev v (x ∷ xs) s = let r = ev x s in elim r.0 [ | ok w ↦ seqL ev w xs r.1 | thrown y ↦ (thrown y, r.1) ]
 
-pub seqL-snoc : (ev : Expr → State → Outcome × State) (v : Value) (L : List Expr) (y : Expr) (s : State)
+pub seqL-snoc : (ev : Expr → TS → Outcome × TS) (v : Value) (L : List Expr) (y : Expr) (s : TS)
     → seqL ev v (L ++ (y ∷ [])) s ≡ (let r = seqL ev v L s in elim r.0 [ | ok w ↦ ev y r.1 | thrown z ↦ (thrown z, r.1) ])
 seqL-snoc ev v [] y s =
   let q = ev y s in
@@ -3481,15 +3532,15 @@ seqL-snoc ev v (x ∷ L) y s =
   grind (seqL-snoc ev v L y q.1)
 
 -- A step run from the newest version, as a top-level statement is (#2876, `e.latest`).
-abbrev pub topv : (Expr → State → Outcome × State) → Expr → State → Outcome × State
-topv ev x s = ev x (e.latest s)
+abbrev pub topv : (Expr → TS → Outcome × TS) → Expr → TS → Outcome × TS
+topv ev x s = ev x ((e.latest s.0, s.1))
 
-pub topv-mono : (ev ev2 : Expr → State → Outcome × State) → Mono ev ev2 → Mono (topv ev) (topv ev2)
-topv-mono ev ev2 mo = λ x s h. mo x (e.latest s) h
+pub topv-mono : (ev ev2 : Expr → TS → Outcome × TS) → Mono ev ev2 → Mono (topv ev) (topv ev2)
+topv-mono ev ev2 mo = λ x s h. mo x ((e.latest s.0, s.1)) h
 
 -- `eval`'s `seq` of top-level statements over a node's spine is the fold over its arguments, each from the
 -- newest version.
-pub seq-apply-rev : (ev : Expr → State → Outcome × State) (h : Head) (sp : a.Span) (ys : List Expr) (s : State)
+pub seq-apply-rev : (ev : Expr → TS → Outcome × TS) (h : Head) (sp : a.Span) (ys : List Expr) (s : TS)
     → e.seq true ev (a.apply (a.head h sp) (reverse ys)) s ≡ seqL (topv ev) nothing (reverse ys) s
 seq-apply-rev ev h sp [] s = refl
 seq-apply-rev ev h sp (y ∷ ys) s =
@@ -3497,13 +3548,13 @@ seq-apply-rev ev h sp (y ∷ ys) s =
     ap (λ l. a.apply (a.head h sp) l) (reverse-cons y ys) ∙ apply-snoc (a.head h sp) (reverse ys) y in
   grind (ae, seq-apply-rev ev h sp ys s, reverse-cons y ys, seqL-snoc (topv ev) nothing (reverse ys) y s)
 
-pub seq-apply : (ev : Expr → State → Outcome × State) (h : Head) (sp : a.Span) (L : List Expr) (s : State)
+pub seq-apply : (ev : Expr → TS → Outcome × TS) (h : Head) (sp : a.Span) (L : List Expr) (s : TS)
     → e.seq true ev (a.apply (a.head h sp) L) s ≡ seqL (topv ev) nothing L s
 seq-apply ev h sp L s =
   subst (λ l. e.seq true ev (a.apply (a.head h sp) l) s ≡ seqL (topv ev) nothing l s) (reverse-reverse L) (seq-apply-rev ev h sp (reverse L) s)
 
 -- The fold with more fuel, wherever it didn't run out; and `evalS` is the fold at `inner_fuel`.
-pub seqL-mono : (ev ev2 : Expr → State → Outcome × State) → Mono ev ev2 → (v : Value) (L : List Expr) (s : State)
+pub seqL-mono : (ev ev2 : Expr → TS → Outcome × TS) → Mono ev ev2 → (v : Value) (L : List Expr) (s : TS)
     → isov (seqL ev v L s).0 ≡ false → seqL ev2 v L s ≡ seqL ev v L s
 seqL-mono ev ev2 mo v [] s h = refl
 seqL-mono ev ev2 mo v (x ∷ L) s h =
@@ -3514,15 +3565,15 @@ seqL-mono ev ev2 mo v (x ∷ L) s h =
     | thrown y ↦ λ eq. grind (eq, m1)
   ] refl
 
-pub evalS-seqL : (v : Value) (L : List Expr) (s : State) → evalS v L s ≡ seqL (topv (e.eval inner_fuel)) v L s
+pub evalS-seqL : (v : Value) (L : List Expr) (s : TS) → evalS v L s ≡ seqL (topv (e.eval e.streams inner_fuel)) v L s
 evalS-seqL v [] s = refl
-evalS-seqL v (x ∷ L) s = let r = e.eval inner_fuel x (e.latest s) in grind (evalS-seqL v L r.1)
+evalS-seqL v (x ∷ L) s = let r = e.eval e.streams inner_fuel x ((e.latest s.0, s.1)) in grind (evalS-seqL v L r.1)
 
-pub evalS-append : (v : Value) (L M : List Expr) (s : State)
+pub evalS-append : (v : Value) (L M : List Expr) (s : TS)
     → evalS v (L ++ M) s ≡ (let r = evalS v L s in elim r.0 [ | ok w ↦ evalS w M r.1 | thrown y ↦ (thrown y, r.1) ])
 evalS-append v [] M s = refl
 evalS-append v (x ∷ L) M s =
-  let r = e.eval inner_fuel x (e.latest s) in
+  let r = e.eval e.streams inner_fuel x ((e.latest s.0, s.1)) in
   elim r.0 as (λ z. r.0 ≡ z → evalS v ((x ∷ L) ++ M) s
       ≡ (let r2 = evalS v (x ∷ L) s in elim r2.0 [ | ok w ↦ evalS w M r2.1 | thrown y ↦ (thrown y, r2.1) ])) [
     | ok w ↦ λ eq. grind (eq, evalS-append w L M r.1)
@@ -3538,14 +3589,14 @@ NonNil (y ∷ ys) = Unit {0}
 abbrev pub NestOk : Expr → Type 0
 NestOk x = cond (top_head (a.spine x).0) (NonNil (a.spine x).1) (Unit {0})
 
-pub evalS-start : (v w : Value) (ys : List Expr) (s : State) → NonNil ys → evalS v ys (e.latest s) ≡ evalS w ys s
+pub evalS-start : (v w : Value) (ys : List Expr) (s : TS) → NonNil ys → evalS v ys ((e.latest s.0, s.1)) ≡ evalS w ys s
 evalS-start v w [] s ne = absurd ne
 evalS-start v w (y ∷ ys) s ne = refl
 
 -- A `toplevel` node: its statements in order, with one less fuel.
-pub top-eval : (f : ℕ) (hx : Expr) (ys : List Expr) (s : State) → top_head hx ≡ true
-    → e.eval (suc f) (a.apply hx ys) s ≡ seqL (topv (e.eval f)) nothing ys s
-top-eval f (a.head h sp) ys s t = eval-node f h sp ys s ∙ grind (t, seq-apply (e.eval f) h sp ys s)
+pub top-eval : (f : ℕ) (hx : Expr) (ys : List Expr) (s : TS) → top_head hx ≡ true
+    → e.eval e.streams (suc f) (a.apply hx ys) s ≡ seqL (topv (e.eval e.streams f)) nothing ys s
+top-eval f (a.head h sp) ys s t = eval-node f h sp ys s ∙ grind (t, seq-apply (e.eval e.streams f) h sp ys s)
 top-eval f other ys s t = absurd (grind (t))
 
 -- ---- An M4 program has no `module` (#2353): each statement opens to itself.
@@ -3603,45 +3654,45 @@ opens-m4 (y ∷ ys) rest oks =
 
 -- The file's statements at the fuel its node leaves, against each run at `inner_fuel`, one level of
 -- `toplevel` taken apart as `flat` does.
-pub flat-eval : (f : ℕ) → f ≤ inner_fuel → (v : Value) (L : List Expr) (s : State) → EachE NestOk L → EachE StmtOk (flat L)
-    → isov (seqL (topv (e.eval f)) v L s).0 ≡ false → seqL (topv (e.eval f)) v L s ≡ evalS v (flat L) s
+pub flat-eval : (f : ℕ) → f ≤ inner_fuel → (v : Value) (L : List Expr) (s : TS) → EachE NestOk L → EachE StmtOk (flat L)
+    → isov (seqL (topv (e.eval e.streams f)) v L s).0 ≡ false → seqL (topv (e.eval e.streams f)) v L s ≡ evalS v (flat L) s
 flat-eval f le v [] s en oks h = refl
 flat-eval zero le v (x ∷ L) s en oks h = absurd (grind (h))
 flat-eval (suc f) le v (x ∷ L) s en oks h =
   let okL : EachE StmtOk (flat L) = eache-suffix StmtOk (parts x) (flat L) oks in
-  elim (top_head (a.spine x).0) as (λ z. top_head (a.spine x).0 ≡ z → seqL (topv (e.eval (suc f))) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
+  elim (top_head (a.spine x).0) as (λ z. top_head (a.spine x).0 ≡ z → seqL (topv (e.eval e.streams (suc f))) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
     | false ↦ λ et.
-        let r = e.eval (suc f) x (e.latest s) in
-        let m1 = eval-mono (suc f) inner_fuel le x (e.latest s) (grind (h)) in
+        let r = e.eval e.streams (suc f) x ((e.latest s.0, s.1)) in
+        let m1 = eval-mono e.streams (suc f) inner_fuel le x ((e.latest s.0, s.1)) (grind (h)) in
         -- An M4 statement opens to itself (#2353).
         let ok1 : EachE StmtOk (open_go true x ++ flat L) = subst (λ b. EachE StmtOk (cond b (opens (a.spine x).1) (open_go true x) ++ flat L)) et oks in
         let fl : flat (x ∷ L) ≡ x ∷ flat L =
           ap (λ b. cond b (opens (a.spine x).1) (open_go true x) ++ flat L) et ∙ ap (λ l. l ++ flat L) (open-m4 x (flat L) ok1) in
-        elim r.0 as (λ z. r.0 ≡ z → seqL (topv (e.eval (suc f))) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
+        elim r.0 as (λ z. r.0 ≡ z → seqL (topv (e.eval e.streams (suc f))) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
           | ok w ↦ λ eq. grind (fl, eq, m1, flat-eval (suc f) le w L r.1 en.1 okL (grind (h, eq)))
           | thrown y ↦ λ eq. grind (fl, eq, m1)
         ] refl
     | true ↦ λ et.
         let ys = (a.spine x).1 in
-        let te : e.eval (suc f) x (e.latest s) ≡ seqL (topv (e.eval f)) nothing ys (e.latest s) =
-          ap (λ z. e.eval (suc f) z (e.latest s)) (sym (spine-apply x)) ∙ top-eval f (a.spine x).0 ys (e.latest s) et in
+        let te : e.eval e.streams (suc f) x ((e.latest s.0, s.1)) ≡ seqL (topv (e.eval e.streams f)) nothing ys ((e.latest s.0, s.1)) =
+          ap (λ z. e.eval e.streams (suc f) z ((e.latest s.0, s.1))) (sym (spine-apply x)) ∙ top-eval f (a.spine x).0 ys ((e.latest s.0, s.1)) et in
         let ne : NonNil ys = subst (λ b. cond b (NonNil ys) (Unit {0})) et en.0 in
-        let lift : seqL (topv (e.eval inner_fuel)) nothing ys (e.latest s) ≡ seqL (topv (e.eval f)) nothing ys (e.latest s) =
-          seqL-mono (topv (e.eval f)) (topv (e.eval inner_fuel)) (topv-mono (e.eval f) (e.eval inner_fuel) (eval-mono f inner_fuel (grind (le)))) nothing ys (e.latest s) (grind (h, te)) in
-        let ev : e.eval (suc f) x (e.latest s) ≡ evalS v ys s = te ∙ sym lift ∙ sym (evalS-seqL nothing ys (e.latest s)) ∙ evalS-start nothing v ys s ne in
+        let lift : seqL (topv (e.eval e.streams inner_fuel)) nothing ys ((e.latest s.0, s.1)) ≡ seqL (topv (e.eval e.streams f)) nothing ys ((e.latest s.0, s.1)) =
+          seqL-mono (topv (e.eval e.streams f)) (topv (e.eval e.streams inner_fuel)) (topv-mono (e.eval e.streams f) (e.eval e.streams inner_fuel) (eval-mono e.streams f inner_fuel (grind (le)))) nothing ys ((e.latest s.0, s.1)) (grind (h, te)) in
+        let ev : e.eval e.streams (suc f) x ((e.latest s.0, s.1)) ≡ evalS v ys s = te ∙ sym lift ∙ sym (evalS-seqL nothing ys ((e.latest s.0, s.1))) ∙ evalS-start nothing v ys s ne in
         let ok1 : EachE StmtOk (opens ys ++ flat L) = subst (λ b. EachE StmtOk (cond b (opens ys) (open_go true x) ++ flat L)) et oks in
         let fl : flat (x ∷ L) ≡ ys ++ flat L =
           ap (λ b. cond b (opens ys) (open_go true x) ++ flat L) et ∙ ap (λ l. l ++ flat L) (opens-m4 ys (flat L) ok1) in
         let R = evalS v ys s in
-        elim R.0 as (λ z. R.0 ≡ z → seqL (topv (e.eval (suc f))) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
+        elim R.0 as (λ z. R.0 ≡ z → seqL (topv (e.eval e.streams (suc f))) v (x ∷ L) s ≡ evalS v (flat (x ∷ L)) s) [
           | ok w ↦ λ eq. grind (ev, eq, fl, evalS-append v ys (flat L) s, flat-eval (suc f) le w L R.1 en.1 okL (grind (h, ev, eq)))
           | thrown y ↦ λ eq. grind (ev, eq, fl, evalS-append v ys (flat L) s)
         ] refl
   ] refl
 
--- `eval`'s start: no globals, nothing printed.
-abbrev pub s0 : State
-s0 = record { globals = []; trace = []; defs = pr.start_defs; heap = []; at = pr.START_VERSION; version = pr.START_VERSION; seals = pr.start_seals; replies = replies; asks = []; origin = 0 }
+-- `eval`'s start: no globals, nothing printed; the binding with the run's replies to its writes, none to its asks.
+abbrev pub s0 : TS
+s0 = (e.start, (replies, ([], 0)))
 
 -- #336: an M4 program, as `julia FILE` runs it, lowered: `run_program`, with enough fuel for each
 -- statement, ends with the outcome of the tree evaluator's run of the file (`e.run`), in a process
@@ -3649,15 +3700,15 @@ s0 = record { globals = []; trace = []; defs = pr.start_defs; heap = []; at = pr
 -- end if there is one (`e.raised`); but for `eval` running out of nesting fuel. Each top-level
 -- statement must be M4 within `lower-walks`' bounds, and an inner `toplevel` not empty.
 pub program-lowers : (F : ℕ) (sp : a.Span) (args : List Expr) → replies ≡ [] → F ≤ lw.fuel → EachE NestOk args → EachE StmtOk (flat args)
-    → isov (e.eval F (a.apply (a.head Toplevel sp) args) s0).0 ≡ false
+    → isov (e.eval e.streams F (a.apply (a.head Toplevel sp) args) s0).0 ≡ false
     → ProgRuns (flat (a.spine (a.apply (a.head Toplevel sp) args)).1) nothing pr.start
-        (e.eval F (a.apply (a.head Toplevel sp) args) s0).0 (e.eval F (a.apply (a.head Toplevel sp) args) s0).1
+        (e.eval e.streams F (a.apply (a.head Toplevel sp) args) s0).0 (e.eval e.streams F (a.apply (a.head Toplevel sp) args) s0).1
 program-lowers zero sp args z le en es h = absurd (grind (h))
 program-lowers (suc f) sp args z le en es h =
   let top = a.apply (a.head Toplevel sp) args in
-  let ee : e.eval (suc f) top s0 ≡ seqL (topv (e.eval f)) nothing args s0 = top-eval f (a.head Toplevel sp) args s0 refl in
-  let fe : seqL (topv (e.eval f)) nothing args s0 ≡ evalS nothing (flat args) s0 = flat-eval f (grind (le)) nothing args s0 en es (grind (h, ee)) in
+  let ee : e.eval e.streams (suc f) top s0 ≡ seqL (topv (e.eval e.streams f)) nothing args s0 = top-eval f (a.head Toplevel sp) args s0 refl in
+  let fe : seqL (topv (e.eval e.streams f)) nothing args s0 ≡ evalS nothing (flat args) s0 = flat-eval f (grind (le)) nothing args s0 en es (grind (h, ee)) in
   let pr0 = prog-runs (flat args) nothing pr.start s0 z es ((refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl), refl, refl) in
   let sa : flat (a.spine top).1 ≡ flat args = ap (λ q. flat q.1) (spine-of-apply (a.head Toplevel sp) args refl) in
-  subst (λ l. ProgRuns l nothing pr.start (e.eval (suc f) top s0).0 (e.eval (suc f) top s0).1) (sym sa)
+  subst (λ l. ProgRuns l nothing pr.start (e.eval e.streams (suc f) top s0).0 (e.eval e.streams (suc f) top s0).1) (sym sa)
     (subst (λ z. ProgRuns (flat args) nothing pr.start z.0 z.1) (sym (ee ∙ fe)) pr0)
