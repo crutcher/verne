@@ -414,7 +414,9 @@ export function definedName(line: string, file: string): string | null {
     const m = line.match(/^(?:(?:pub|abbrev|unfoldable|pattern|instance|data|record)\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/)
       // A `data` or `record` head with explicit parameters, `pub record Lens (S : Type 0) … where`, which
       // the line above reads as no definition (B60: facts' `Functor`, `Lens`, `Step`).
-      ?? line.match(/^(?:(?:pub|abbrev|unfoldable)\s+)*(?:data|record)\s+([A-Za-z_][\w'\-]*)(?=[\s:({]|$)/);
+      ?? line.match(/^(?:(?:pub|abbrev|unfoldable)\s+)*(?:data|record)\s+([A-Za-z_][\w'\-]*)(?=[\s:({]|$)/)
+      // A named list of definitions to open, `pub unfolding running = (` (#4420's `lower/lemmas/Opened.antt`).
+      ?? line.match(/^(?:pub\s+)*unfolding\s+([A-Za-z_][\w'\-]*)\s*=/);
     return m ? m[1]! : null;
   }
   return null;
