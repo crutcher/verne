@@ -692,11 +692,13 @@ Base is open (`homes::base_sited`), and their foreign calls go to the reference 
 is `:Linux`. `run_base` is `run_prelude` with no statements of `Sys`'s.
 
 `base_source::base_process` (`BaseSource.base_process`, #2748) is the process every run of a program
-starts from: the small prelude (`prelude/`, its README; `prelude_text::prelude()`, the concatenation of a
-constant for each of its files, generated with its spec `specs/PreludeText.antt` by
-`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel,
+starts from: the small prelude (`prelude/`, its README; a constant for each of its files, generated with
+their spec `specs/PreludeText.antt` by `tools/typescript/src/prelude.ts`, #2988) parsed file by file
+(`parse_files`, #4030: the parser's spec takes steps that grow with the square of a text's length, so a proof
+can compute the parse of each file but not of their concatenation; an expression's place still counts from the
+start of the joined text, `prelude_text::prelude()`) and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel,
 kept only if that run ended with Base sealed and Main `kept` (`ran_or_start`, #3937; else a new process, as
-for a prelude that doesn't parse). So its trace is empty (`BaseSource.base_process-quiet`), and a host that
+for a file that doesn't parse). So its trace is empty (`BaseSource.base_process-quiet`), and a host that
 hears a program's events hears none of the prelude's. It
 lives here, below the command line, the drivers and the tests, so that each of them can start from it:
 the lower driver's `run` does (#2748), and `runs_from_the_prelude` checks that a program run from it
@@ -765,6 +767,20 @@ first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`
 dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
+## Exported lemmas (`lemmas/ValidRun.antt`, `ValidBase.antt`, #4391)
+
+What a program computes is valid (eval's `ValidP`): no value in it carries a builtin type's declaration without that
+type's form.
+
+| Name | Says |
+|---|---|
+| `base-sound` (`ValidBase`) | **`base_process`, where every program starts, is `Sound`:** its globals, heap and declarations are valid, and so are the literals of its method bodies. |
+| `program-valid` (`ValidBase`) | **A program from there**, through a host whose replies are valid, up to its end or the first file it loads. |
+| `run_one-valid`, `run-valid`, `until-valid` (`ValidRun`) | One statement, a whole program, and one up to a load, from any `Sound` process. |
+| `HostFits`, `kept-fits`, `bound-fits` | The premise on the host; one of a foreign binding alone, and one beside an environment binding, meet it if the foreign binding does. |
+| `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
+| `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
+
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
 ADR 0008 makes closure names Exact: `f = x -> x; println(f)` prints `#1` on rc1, as a file and under
@@ -1116,7 +1132,8 @@ proving them doesn't prove the crate again (#3266).
   1.14 reads it, and `ir`'s `well_formed` accepts the code. `proofs/Args.antt` proves the operands are
   arguments (`type_ops-args`, `sup_operand-arg`, `new_fields-args`, and `all_args-is_arg`: renumbering
   keeps it). `proofs/Operands.antt` proves it of every statement, over every tree (#2035: `lower-args`,
-  `body-args`, by induction on the fuel in `cmp-args`). `proofs/Slots.antt` proves every slot is in range
+  `body-args`, by induction on the fuel in `cmp-args`), and that every literal is a valid value (#4391:
+  `lower-literals`, `body-literals`). `proofs/Slots.antt` proves every slot is in range
   (`lower-slots`, `body-slots`; by induction in `cmp-slots`), given the resolved tree's slots below its
   bindings' (`slots_in`), which `resolve` gives but no proof states yet. `proofs/Ends.antt` proves the code ends with a
   terminator (`lower-ends`, `body-ends`): the `return` `lower_build` ends it with. `proofs/Labels.antt` proves every
