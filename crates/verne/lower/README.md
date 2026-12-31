@@ -418,10 +418,10 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 **The theorem, `lower-refines`.**
 - **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, embedded as `XCode`, and run by `eval_ir` from a fresh frame in process `p`.
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
-- **Under replies, `lower-hears` (#3710):** the file's parameter `replies` is a stream of the world's answers to the writes, event `k` of the trace answered by reply `k`. Under any one stream both end alike and at one place in it, a failed write throwing its `IOError` in both. The same holds of any list of replies to their asks of the foreign binding (`State.asks`, `RState.asks`, #3844; so far `get_world_counter()`): both take the same ones and leave the same. `lower-refines` is that for two empty streams, where every write succeeds and `Refusing` answers.
-- **Under every lawful binding, `trees-agree` (`proofs/TreesAgree.antt`, #3844):** a host's binding is no list of replies, but a run under it is the run under the list of those it gave (eval's `run-listed`). So when the machine's run under any lawful binding ends, `reval` under the replies given in that run ends alike. This is the corollary to cite for a real host: its premises say what lawful means, for writes (`LawfulReplies`) and for asks (`Fits`, `RefusesPointer`).
-- **Renamed, under the order-only binding, `trees-ranked-alike` (`proofs/TreesRenaming.antt`, #3540 B4):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed, under the order-only binding (`fx.ranking` on the asks): each under the replies the binding gave its run (`trees-agree` with A4c's machine law, `s_eval_ir_under-rn`, `both-ranked-blind`), and both under the replies the original took (`tree_taken`): the renamed one ends renamed (`tree-replay`, A4d's `reval-rn`) and the original ends as it did (`tree-retake`, the same law at the identity), where the original settled (`Settled`). So one list of replies runs both trees to their machines' ends. Hypotheses: `trees-agree`'s, B3's `Unversioned`, A4d's `Hyp`, an aged store, room at the machine's last process.
-- **The tree evaluator under every lawful binding, `eval-agrees` (`proofs/EvalAgrees.antt`, #3540 B4):** `eval`'s run of an M4 statement (`Front`'s `m4-hears`) under the replies a lawful binding gave in the machine's run of its lowered code (`trees-agree`'s lists) ends as that run ends, from any state that matches the run's process: the same outcome, in a state that matches its last process; `eval` out of nesting fuel claims nothing. Renamed, `eval-ranked-alike` is `trees-ranked-alike` for `eval`: under the replies the original `eval` took, it ends as before (`eval-retake`), and from its state renamed, which matches the renamed process (`matches-rn`), it ends with the outcome renamed in a state that matches the renamed machine's (`eval-rn`, `matches_gt-rn`; `eval-replay`).
+- **Under any binding, `lower-hears` (#3710, #3844, #3852):** the file's parameter `fa : Answers S` is a binding, answering the asks of the foreign binding and the writes from a state of its own; `reval` runs over the same (`rv.reval fa`, its state `RState × S`). From one state of the binding both end alike and leave it in one state, a failed write throwing its `IOError` in both. Nothing is asked of the binding. `lower-refines` (`proofs/RefineRun.antt`) is that for the refusing binding, where every write succeeds, which is what `s_eval_ir` runs under.
+- **From the machine's side, `trees-agree` (`proofs/TreesAgree.antt`, #3844, #3852):** when the machine's run of a covered statement under any binding ends, with any fuel, `reval` under that binding, from the same state of it, ends alike and leaves it in the same state. This is the corollary to cite for a real host. `trees-listed` says it for the replies that a lawful binding gave in that run (eval's `run-listed`), taken as lists: its premises say what lawful means, for writes (`LawfulReplies`) and for asks (`Fits`, `RefusesPointer`).
+- **Renamed, under the order-only binding, `trees-ranked-alike` (`proofs/TreesRenaming.antt`, #3540 B4):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed, under the order-only binding (`fx.ranking` on the asks): each runs under the binding itself (`trees-agree`, with A4c's machine law, `s_eval_ir_under-rn`, `both-ranked-blind`). Hypotheses: `trees-agree`'s, B3's `Unversioned`, A4d's `Hyp`, an aged store, room at the machine's last process. **`trees-ranked-replay`:** when the binding is lawful, both run under the replies the original took (`tree_taken`): the renamed one ends renamed (`tree-replay`, A4d's `reval-rn`) and the original ends as it did (`tree-retake`, the same law at the identity), where the original settled (`Settled`). So one list of replies runs both trees to their machines' ends.
+- **The tree evaluator under every binding, `eval-agrees` (`proofs/EvalAgrees.antt`, #3540 B4, #3852):** `eval`'s run of an M4 statement (`Front`'s `m4-hears`) under the binding ends as the machine's run of its lowered code under it ends, from any state that matches the run's process: the same outcome, in a state that matches its last process, the binding left in the same state; `eval` out of nesting fuel claims nothing. `eval-listed` says it for the replies that a lawful binding gave. Renamed, `eval-ranked-alike` is `trees-ranked-alike` for `eval`, and `eval-ranked-replay` is `trees-ranked-replay`: under the replies the original `eval` took, it ends as before (`eval-retake`), and from its state renamed, which matches the renamed process (`matches-rn`), it ends with the outcome renamed in a state that matches the renamed machine's (`eval-rn`, `matches_gt-rn`; `eval-replay`).
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
 
 **The induction, `pass-refines`.**
@@ -488,7 +488,7 @@ rest's values, as `reval`'s `cons_r` combines them; `cons-stops` is their `-stop
 
 The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
 
-### Against the tree evaluator (`proofs/Front.antt`, `proofs/EvalFuel.antt`, #336 pass (ii))
+### Against the tree evaluator (`proofs/Front.antt`, `proofs/Programs.antt`, `proofs/EvalFuel.antt`, #336 pass (ii))
 
 The refinement theorem relates the code to `reval`. These proofs relate `reval` and the lowered code to `eval`'s tree evaluator, an independent semantics of M4's subset. So lowering is proved correct against it.
 
@@ -497,8 +497,8 @@ The refinement theorem relates the code to `reval`. These proofs relate `reval` 
   - Nothing is claimed when `eval` runs out of nesting fuel.
   - Premises: each statement is M4 (`StmtOk`, within `lower-refines`' size bounds), and an inner `toplevel` is not empty (`NestOk`).
 - **`prog-runs`:** the statements run in turn, against `evalS`, `eval` per statement, as Julia's `include` runs them.
-- **`m4-lowers`:** one statement. It composes `lower-refines` with `corr` through `resolve-flat`: an M4 statement resolves with every name a global, and with no error or warning.
-- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output). `eval`'s side is its state beside the binding's at the stream instance (`State × e.Streams`, #3852): reval's replies past the trace's events, and its asks with the heap's length.
+- **`m4-lowers`:** one statement. It is `m4-hears`, which holds under any binding and composes `lower-hears` with `corr` through `resolve-flat` (an M4 statement resolves with every name a global, and with no error or warning), at the streams with no reply left, which answer as the refusing binding does (eval's `no-replies`, `SameAnswers.antt`).
+- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output). `eval`'s side is its state beside the binding's (`State × S`, #3852), and the two runs leave the binding in one state, whichever binding it is.
 
 **The forms' correspondences (`StepRel`).**
 
@@ -515,7 +515,9 @@ Calls with keywords (#2046, option B): `eval` builds and interns the keywords' N
 
 **Supporting results.**
 - **`supp-m4`:** every translation meets `lower-refines`' premise.
-- **`eval-mono` (`EvalFuel.antt`):** wherever `eval f` doesn't run out of fuel, `eval g` with `g ≥ f` is the same, over any binding (`fa : Answers S`, #3852). Each combinator passes an exception out.
+- **`eval-mono` (`EvalFuel.antt`), `reval-mono` (`RevalFuel.antt`):** a run that doesn't run out of fuel is the same with any more, over any binding (`fa : Answers S`, #3852).
+- **`eval-cut`, `reval-cut` (the same files):** a run with more fuel goes on from where a run cut short stopped (RFC 01's limit law, on the trees). The cut run's trace is a beginning of the longer one's, and the longer run leaves the binding in the state that further exchanges, told or asked, lead to from where the cut run left it. Running out leaves every form at once, so both evaluators share one rule for a step on (`Ahead.antt`).
+- **`eval-unread`, `reval-unread` (`Unread.antt`):** where the binding is two lists of replies, a run leaves the replies to writes past its trace, whether it finished or ran out.
 
 **Found by these proofs:** `eval` required a chain's last comparison to give a `Bool`. Julia returns it as it is (#499).
 
@@ -690,11 +692,13 @@ Base is open (`homes::base_sited`), and their foreign calls go to the reference 
 is `:Linux`. `run_base` is `run_prelude` with no statements of `Sys`'s.
 
 `base_source::base_process` (`BaseSource.base_process`, #2748) is the process every run of a program
-starts from: the small prelude (`prelude/`, its README; `prelude_text::prelude()`, the concatenation of a
-constant for each of its files, generated with its spec `specs/PreludeText.antt` by
-`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel,
+starts from: the small prelude (`prelude/`, its README; a constant for each of its files, generated with
+their spec `specs/PreludeText.antt` by `tools/typescript/src/prelude.ts`, #2988) parsed file by file
+(`parse_files`, #4030: the parser's spec takes steps that grow with the square of a text's length, so a proof
+can compute the parse of each file but not of their concatenation; an expression's place still counts from the
+start of the joined text, `prelude_text::prelude()`) and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel,
 kept only if that run ended with Base sealed and Main `kept` (`ran_or_start`, #3937; else a new process, as
-for a prelude that doesn't parse). So its trace is empty (`BaseSource.base_process-quiet`), and a host that
+for a file that doesn't parse). So its trace is empty (`BaseSource.base_process-quiet`), and a host that
 hears a program's events hears none of the prelude's. It
 lives here, below the command line, the drivers and the tests, so that each of them can start from it:
 the lower driver's `run` does (#2748), and `runs_from_the_prelude` checks that a program run from it
@@ -788,7 +792,7 @@ binding, even one without a value. Callers with an explicit list of names use th
 search. Both have the list as their model.
 
 `name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). `Gen` is `eval`'s: the process keeps
-Main's (`st.naming_of`, in its store) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
+Main's (`st.naming_of`, in its store) across statements (#1578). The tests in `tests/src/mangle_tests.rt` name rc1's
 programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
 counter is the process's (`src/symbol.c:129`), compared up to renaming (M12, #1448).
 
@@ -846,7 +850,7 @@ struct (`closure_method`), and a new instance where it stands (`closure_node`). 
 another closure, its type and method are defined first (`hoist`, before the enclosing method's
 `define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures an ordinary variable, or
 whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
-`user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `src/closures_tests.rt` run closures and
+`user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `tests/src/closures_tests.rt` run closures and
 compare their types' names with rc1's; `tools/typescript/lib/difftest_gens/lower.ts`'s `genClosureRunProgram` makes
 programs of them for `difftest lower run`.
 
@@ -887,6 +891,9 @@ decision, if it is kept, or else to the gaps, with its issue.
 
 ## How it is checked
 
+The crate's tests are a package of their own, [`tests/`](tests/). They see the crate's contracts only, so
+proving them doesn't prove the crate again (#3266).
+
 - **Proofs:** `desugar` and `scopes::resolve` are proved equal to their specs. Its functions recurse mutually, measured
   by (64 × level + rank) × 2^64 plus a list's length (`proofs/Invariants.antt`). The pops are proved
   in `proofs/Desugar.antt`, with `facts`' `pop-rev`. Eight planted bugs were refused: a hard `while`,
@@ -902,7 +909,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   `cmp`'s build split by the kind of expression, which the tactic stopped proving at once when
   `node` grew). Five planted bugs were refused (`Base.tuple` for `Core.tuple`, a global's assignment
   missed in a tuple, `getfield` for `getindex`, `Core` callees not resolved, and a false `cmp-head`).
-  `src/lower_tests.rt`'s `lowers_tuples_and_indexing` runs tuples, nesting, printing, `BoundsError`,
+  `tests/src/lower_tests.rt`'s `lowers_tuples_and_indexing` runs tuples, nesting, printing, `BoundsError`,
   `==` and a named tuple.
 - **Lowering destructuring** (#378): `unpack`, `unpack_args` (with `iterate_op` and `field_op`),
   `assign_each`, `refold` and `destructure_node` are proved equal to the spec (`proofs/Tuples.antt`:
@@ -1064,7 +1071,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   block taken for a keyword). 23 hand-picked programs agree with Julia 1.14, the order-sensitive ones
   among them (an undefined name read after a keyword value prints), and so do 60,042 generated
   cases; the tree evaluator's `kwcall` (#307) orders the arguments the same way, and the property
-  `lowering_agrees_with_the_tree_evaluator` now makes some keyword calls.
+  `lowers_as_evaluated` now makes some keyword calls.
 - **Calls through a local** (#745): `call_read`, `read_call_r`, `callee_r` and `local_r` are proved equal
   to the spec, and so are `fill`, and `#self#` in `self_call` and `open_method`. Thirteen planted bugs were
   refused (the callee read after the arguments, its slot off by one, a local not lowered or not read, an
@@ -1099,10 +1106,10 @@ decision, if it is kept, or else to the gaps, with its issue.
   a lowering error or as going on, the `uncaught` event replaced, the last value not updated, the
   lowering error's check inverted, the globals' names reversed, a statement's arguments dropped, a
   `block` flattened as a `toplevel`, and false conclusions in two lemmas.
-- **Lowering end to end** (`src/lower_tests.rt`, with `expect` and `check`): programs lowered,
+- **Lowering end to end** (`tests/src/lower_tests.rt`, with `expect` and `check`): programs lowered,
   well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
   `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
-  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ embed ∘ lower` gives the
+  property `lowers_as_evaluated`: on 2,000 generated M4 programs in four parts (#3269), `eval_ir ∘ embed ∘ lower` gives the
   tree evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
 - **Definitions' operands are arguments** (#1925): a `Main` global that a definition passes to
@@ -1125,7 +1132,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   reverse, the pattern and the value swapped, the names not assigned, `local` declared `global`,
   and a false `eq_of-other`). The scopes difftest's `scopetle` destructures (plain, nested, after
   `local` and `global`).
-- **Tests:** `src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
+- **Tests:** `tests/src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
   its proof can be answered) and checks their cores, written as S-expressions and compared with
   `expect`: compound assignment (and `global x += 1`), `let`'s
   blocks (with and without values, and with none), `for`'s copies, declarations, `while`, and a

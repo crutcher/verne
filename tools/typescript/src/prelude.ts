@@ -8,7 +8,7 @@
  *                                                   and cli/src/prelude_pins.rt
  *                                                   from the source files, in order
  *     bun tools/typescript/src/prelude.ts --check   check each pinned block against the reference Julia's
- *                                                   own base/ files (needs the reference Julia)
+ *                                                   own base/ files and check the file boundaries
  *
  * The source is `crates/verne/lower/prelude/base/*.jl`, read in path order. Each block of text there is
  * preceded by a pin, a comment line `#@ base/FILE.jl:A-B`, and is lines A to B of rc1's `base/FILE.jl`,
@@ -19,7 +19,8 @@
  * Rattle has no `include_bytes!`, so the generated file holds the bytes as constant arrays, as
  * `eval/src/base_methods.rt` holds rc1's tables: one for each file, since a constant that a spec names may
  * not exceed 10,000 bytes (#2988), and `prelude()`, their concatenation, whose spec and proof
- * (`lower/specs/PreludeText.antt`, `lower/proofs/PreludeText.antt`) are generated too. A file's pins must
+ * (`lower/specs/PreludeText.antt`, `lower/proofs/PreludeText.antt`) are generated too. `file_text` gives
+ * each file's bytes and `file_start` gives their first byte's offset in the joined text (#4030). A file's pins must
  * all name one rc1 file, which `file_name` gives by the file's index; a file that grows past the limit is
  * split into pieces (`boot_2.jl`) whose pins name the same rc1 file. Beside them stand the pins, by which a
  * report shows a method of Base's source at rc1's file and line (#2911, `cli::places`), each naming its
@@ -178,6 +179,17 @@ export function sysFrom(parts: Part[]): number {
   return parts.filter((p) => !inSys(p.path)).reduce((n, p) => n + p.bytes.length, 0);
 }
 
+/** The zero-based byte offset of each part and the length of the joined text. */
+export function fileLayout(parts: readonly { bytes: Uint8Array }[]): { starts: number[]; length: number } {
+  let length = 0;
+  const starts = parts.map((part) => {
+    const start = length;
+    length += part.bytes.length;
+    return start;
+  });
+  return { starts, length };
+}
+
 /** The prelude's parts, in order, and what is wrong with them: a file over `MAX_FILE_BYTES` (split it into
  * pieces, `boot_2.jl` beside `boot.jl`, whose pins name the same rc1 file), or one whose pins name more than
  * one rc1 file. A file with no pin names the rc1 file of its own name. */
@@ -237,8 +249,20 @@ function appended(terms: string[]): string {
   return terms.reduce((acc, t) => `(${acc} ++ ${t})`, "[]");
 }
 
-/** The generated Rattle file holding the prelude's bytes: a constant for each file, `file_name` and `prelude`. */
+/** A Rattle function body that selects a value by file index. */
+function rattleCases(values: string[], missing: string): string[] {
+  if (values.length === 0) return [`    ${missing}`];
+  return [
+    ...values.flatMap((value, i) => [`    ${i === 0 ? "if" : "} else if"} i == ${i} {`, `        ${value}`]),
+    "    } else {",
+    `        ${missing}`,
+    "    }",
+  ];
+}
+
+/** The generated Rattle file holding the prelude's bytes and their positions in the joined text. */
 export function rattleFile(parts: Part[]): string {
+  const { starts, length } = fileLayout(parts);
   const out = [
     "//! The small prelude's text (#2065): Base's methods as Julia source, run as Base's before a program",
     "//! (`lower::base_source::run_base`), a constant for each of its files (`specs/PreludeText.antt`). The",
@@ -255,12 +279,31 @@ export function rattleFile(parts: Part[]): string {
     out.push(`pub const ${p.constant}: [u8; ${p.bytes.length}] = [${Array.from(p.bytes).join(", ")}];`);
     out.push("");
   }
+  out.push("/// The number of source files, in Base then Base.Sys order.");
+  out.push(`pub const FILE_COUNT: u64 = ${parts.length};`);
+  out.push("");
+  out.push("/// The total number of bytes in `prelude()`.");
+  out.push(`pub const PRELUDE_LEN: usize = ${length};`);
+  out.push("");
+  out.push("/// The bytes of file `i`, or empty bytes past the last file (`pt.file_text`).");
+  out.push("pub fn file_text(i: u64) -> &'static [u8]");
+  out.push("    ensures { result.now ≡ pt.file_text i }");
+  out.push("{");
+  out.push(...rattleCases(parts.map((p) => `&${p.constant}`), 'b""'));
+  out.push("}");
+  out.push("");
+  out.push("/// The byte offset of file `i` in `prelude()`, or zero past the last file (`pt.file_start`).");
+  out.push("pub fn file_start(i: u64) -> usize");
+  out.push("    ensures { result ≡ pt.file_start i }");
+  out.push("{");
+  out.push(...rattleCases(starts.map(String), "0"));
+  out.push("}");
+  out.push("");
   out.push("/// The name under rc1's `base/` of the file the prelude's file `i` is from (`pt.file_name`).");
   out.push("pub fn file_name(i: u64) -> &'static [u8]");
   out.push("    ensures { result.now ≡ pt.file_name i }");
   out.push("{");
-  parts.forEach((p, i) => out.push(`    ${i === 0 ? "if" : "} else if"} i == ${i} {`, `        b"${p.rc1}"`));
-  out.push(...(parts.length === 0 ? ["    b\"\""] : ["    } else {", '        b""', "    }"]));
+  out.push(...rattleCases(parts.map((p) => `b"${p.rc1}"`), 'b""'));
   out.push("}");
   out.push("");
   out.push("/// Where the files that run in `Base.Sys` start in the prelude's text (#3152): Base's files' bytes.");
@@ -277,9 +320,14 @@ export function rattleFile(parts: Part[]): string {
   return `${out.join("\n")}\n`;
 }
 
-/** The generated spec of the prelude's text: the files' concatenation and their rc1 names. */
+/** An AnTT term that selects a value by file index. */
+function specCases(values: string[], missing: string): string {
+  return values.reduceRight((acc, value, i) => `cond (eqb i ${i}) (${value}) (${acc})`, missing);
+}
+
+/** The generated spec of the prelude's text, its file offsets and their rc1 names. */
 export function specFile(parts: Part[]): string {
-  const names = parts.reduceRight((acc, p, i) => `cond (eqb i ${i}) (bytes "${p.rc1}") (${acc})`, "[]");
+  const texts = parts.map((p) => `prelude_text-${p.constant}`);
   const imports = parts.length === 0 ? [] : [`from Rattle.lower.types use ${parts.map((p) => `prelude_text-${p.constant}`).join(", ")}`];
   return [
     "-- The small prelude's text (#2065, #2988): a constant for each of its files (`prelude_text.rt`), each under",
@@ -296,18 +344,62 @@ export function specFile(parts: Part[]): string {
     "",
     "-- The prelude's text: its files' bytes, one after another, in order. Shut, so that a proof never expands it.",
     "unfoldable pub prelude : List ℕ",
-    `prelude = ${appended(parts.map((p) => `prelude_text-${p.constant}`))}`,
+    `prelude = ${appended(texts)}`,
+    "",
+    "-- The bytes of file i, or empty bytes past the last file.",
+    "abbrev pub file_text : ℕ → List ℕ",
+    `file_text i = ${specCases(texts, "[]")}`,
+    "",
+    "-- The zero-based byte offset of file i in the joined text, or zero past the last file.",
+    "abbrev pub file_start : ℕ → ℕ",
+    `file_start i = ${specCases(fileLayout(parts).starts.map(String), "0")}`,
     "",
     "-- The name under rc1's `base/` of the file that the prelude's file `i` is from; none past the last.",
     "abbrev pub file_name : ℕ → List ℕ",
-    `file_name i = ${names}`,
+    `file_name i = ${specCases(parts.map((p) => `bytes "${p.rc1}"`), "[]")}`,
     "",
   ].join("\n");
 }
 
-/** The generated proof that `prelude()` is `pt.prelude`: its appends, one for each file, in order, a step
- * each, each a path written out (`append`'s ensures after `ap` of the step before), not a `grind`: a `grind`
- * over the growing sum of the files' constants ran past its step limit at thirteen files (#3152). */
+/** Follow the lookup's tests explicitly so the tactic only proves facts about indices. */
+function fileTextProof(parts: Part[]): string[] {
+  const lines = [
+    "pub prelude_text-file_text-returns {𝓁} : prelude_text-file_text-returns-goal {𝓁}",
+    "prelude_text-file_text-returns known =",
+    `  let tail${parts.length} : List ℕ = [] in`,
+  ];
+  for (let i = parts.length - 1; i > 0; i--) {
+    lines.push(`  let tail${i} : List ℕ = cond (eqb known.args.i ${i}) prelude_text-${parts[i]!.constant} tail${i + 1} in`);
+  }
+  function branch(i: number, known: string, indent: string): void {
+    const field = `if-i-eq${i}`;
+    const way = `way${i}`;
+    const choose = `ap (λ b. cond b prelude_text-${parts[i]!.constant} tail${i + 1})`;
+    const value = `ap (λ a. a.now) ${way}.value-is`;
+    lines.push(
+      `${indent}elim ${known}.${field}.branch [`,
+      `${indent}  | inl ${way} ↦`,
+      `${indent}    let yes : eqb known.args.i ${i} ≡ true = grind (${way}.${field}.is) in`,
+      `${indent}    ${value} ∙ sym (${choose} yes)`,
+      `${indent}  | inr ${way} ↦`,
+      `${indent}    let no : eqb known.args.i ${i} ≡ false = grind (${way}.${field}.is) in`,
+    );
+    if (i + 1 === parts.length) {
+      lines.push(`${indent}    ${value} ∙ sym (${choose} no)`);
+    } else {
+      lines.push(`${indent}    ${value} ∙ (`);
+      branch(i + 1, way, indent + "      ");
+      lines.push(`${indent}    ) ∙ sym (${choose} no)`);
+    }
+    lines.push(`${indent}]`);
+  }
+  if (parts.length === 0) lines.push("  refl");
+  else branch(0, "known", "  ");
+  return lines;
+}
+
+/** The generated file lookup and joined text proofs. Write out each append path. A grind over the
+ * growing sum of file constants ran past its step limit at thirteen files (#3152). */
 export function proofFile(parts: Part[]): string {
   const suffix = (i: number) => (i === 0 ? "" : `-${i + 1}`);
   const steps: string[] = [];
@@ -326,9 +418,13 @@ export function proofFile(parts: Part[]): string {
     "-- `prelude_text::prelude()` is the prelude's text (#2988): its files' constants appended in order.",
     "--",
     "-- Generated by tools/typescript/src/prelude.ts: don't edit it by hand.",
-    "from std.List use [], ◌++◌",
-    "from std.Path use ap, ◌≡◌, ◌∙◌",
-    "from Rattle.lower.crate.needs use prelude_text-prelude-returns-goal",
+    "from Prim.Native.Nat use ℕ",
+    "from native.Bool use eqb",
+    "from std.Bool use cond, false, true",
+    "from std.List use List, [], ◌++◌",
+    "from std.Logic use inl, inr",
+    "from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌",
+    "from Rattle.lower.crate.needs use prelude_text-prelude-returns-goal, prelude_text-file_text-returns-goal",
     "from Rattle.lower.specs.PreludeText use prelude",
     ...imports,
     "",
@@ -336,6 +432,8 @@ export function proofFile(parts: Part[]): string {
     "prelude_text-prelude-returns known =",
     ...steps,
     `  unfold prelude in ${last}`,
+    "",
+    ...fileTextProof(parts),
     "",
   ].join("\n");
 }
@@ -382,7 +480,7 @@ function main(args: string[]): number {
     console.error("prelude.ts --check: the reference Julia isn't installed (tools/shell/julia_probe.sh)");
     return 2;
   }
-  const problems: string[] = [...partsOf().problems];
+  const { parts, problems } = partsOf();
   const expanded: Expansion[] = [];
   let count = 0;
   for (const f of [...sourceFiles(), TRIG_KERNELS]) {
@@ -407,15 +505,20 @@ function main(args: string[]): number {
       if (d !== null) problems.push(d);
     }
   }
-  if (expanded.length > 0) {
-    const cmd = [join(ROOT, "tools/shell/probe.sh"), "--mem", "1G", join(ROOT, "tools/shell/julia_probe.sh"), "-e", expansionScript(expanded)];
+  if (problems.length === 0) {
+    const checks = `include(popfirst!(ARGS))\n${expansionScript(expanded)}`;
+    const cmd = [
+      join(ROOT, "tools/shell/probe.sh"), "--mem", "1G",
+      join(ROOT, "tools/shell/julia_probe.sh"), "--threads=1", "-e", checks,
+      join(ROOT, "tools/julia/prelude_boundaries.jl"), ...parts.map((p) => join(ROOT, p.path)),
+    ];
     const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
-    if (r.status !== 0) problems.push(`the reference Julia failed checking the expanded blocks:\n${r.stderr}`);
+    if (r.status !== 0) problems.push(`the reference Julia failed checking prelude syntax or expansions:\n${r.stderr}`);
     else problems.push(...r.stdout.split("\n").filter((l) => l.length > 0));
   }
   for (const p of problems) console.error(p);
   if (problems.length > 0) return 1;
-  console.log(`prelude.ts: ${count} block${count === 1 ? "" : "s"}, ${count === 1 ? "rc1's text" : "each rc1's text"}`);
+  console.log(`prelude.ts: ${count} block${count === 1 ? "" : "s"}, ${count === 1 ? "rc1's text" : "each rc1's text"}; ${parts.length} files parse independently`);
   return 0;
 }
 
