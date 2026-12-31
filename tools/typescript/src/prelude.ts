@@ -12,7 +12,7 @@
  *
  * The source is `crates/verne/lower/prelude/base/*.jl`, read in path order. Each block of text there is
  * preceded by a pin, a comment line `#@ base/FILE.jl:A-B`, and is lines A to B of rc1's `base/FILE.jl`,
- * byte for byte (`--check`): the prelude is rc1's text, not a transcription. A block ends at the next pin
+ * byte for byte (`--check`). Only trig.jl is specialized before embedding (#4031). A block ends at the next pin
  * or at the end of its file, its trailing blank lines left out. Lines before a file's first pin are
  * comments, and Julia ignores them.
  *
@@ -40,6 +40,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { ROOT } from "../lib/toolkit.ts";
 import { cratePath } from "../lib/crate_dirs.ts";
+import { specializeTrig, TRIG_KERNELS } from "./prelude_trig.ts";
 
 export const SOURCE_DIR = `${cratePath("lower")}/prelude/base`;
 /** The files run in `Base.Sys` (#3152), after Base's. */
@@ -196,7 +197,8 @@ export function partsOf(root: string = ROOT): { parts: Part[]; problems: string[
   const parts: Part[] = [];
   const problems: string[] = [];
   for (const path of sourceFiles(root)) {
-    const bytes = new Uint8Array(readFileSync(join(root, path)));
+    const raw = readFileSync(join(root, path));
+    const bytes = path === `${SOURCE_DIR}/trig.jl` ? new TextEncoder().encode(specializeTrig(raw.toString("utf8"), root)) : new Uint8Array(raw);
     const names = new Set(blocks(path, Buffer.from(bytes).toString("utf8")).blocks.map((b) => b.rc1.slice("base/".length)));
     if (names.size > 1) problems.push(`${path}: its pins name more than one rc1 file (${[...names].join(", ")}); give each its own file`);
     if (bytes.length > MAX_FILE_BYTES) {
@@ -481,8 +483,8 @@ function main(args: string[]): number {
   const { parts, problems } = partsOf();
   const expanded: Expansion[] = [];
   let count = 0;
-  for (const { path, bytes } of parts) {
-    const got = blocks(path, Buffer.from(bytes).toString("utf8"));
+  for (const f of [...sourceFiles(), TRIG_KERNELS]) {
+    const got = blocks(f, readFileSync(join(ROOT, f), "utf8"));
     problems.push(...got.problems);
     for (const b of got.blocks) {
       count++;
