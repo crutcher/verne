@@ -89,6 +89,8 @@ Next is a gap that is already open:
 | [09](rfcs/09-foreign-surface-and-text.md) | The foreign surface: a ledger, Julia's `Char`, one Unicode crate, a regex subset | `Char` recorded in #744 now, binding at M8; the Unicode crate before #744's layer 3; the ledger when #101 starts | near zero | a `Value` change under every printer |
 | [10](rfcs/10-performance-runway.md) | A performance runway that keeps the contracts | stage 0 now | a short stack of PRs | — (the rules matter more than the speed) |
 | [11](rfcs/11-proofs-about-programs.md) | Proofs about Julia programs: now a section of 04 | with 04 | – | – |
+| [13](rfcs/13-tail-calls.md) | Tail calls and what a backtrace means: a space property of the machine, behind `Semantics.tail` (written 2026-12-24, decided 2026-12-25 on #1635; on `main` 2026-12-30; probes in [research/probes/tco/](research/probes/tco/README.md)) | decided; built as epic #1690 | the passes crate and `tail_at`, the `tail_call` node, tail moves on the machine | M10's backtraces defined without saying which list they show |
+| [12](rfcs/12-limits-and-profiles.md) | What a host chooses before a run: limits, profiles and switches (second version) | on `main`; the rest with #1727 and #664 | a text | bounds that each host sets its own way |
 
 ### Order
 

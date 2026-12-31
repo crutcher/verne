@@ -422,6 +422,8 @@ M7's model:
 
 ## The layers
 
+*Task list frozen at 2026-12-28; the plan is [#26](https://github.com/crutcher/verne/issues/26)'s sub-issues.*
+
 1. **Specificity, spec and difftest** (`crates/verne/types`): `specs/Specific.antt`, a driver, and the
    difftest against `Base.morespecific`.
 2. **Specificity, code and theorems:** `specific.rt` proved equal to the spec; irreflexive,
@@ -468,5 +470,6 @@ M7's model:
      methods (#762): the rest prints `::T...` if every argument past the fixed ones is under `T`,
      `!Matched::T...` if not, and `T...` when the call has just the fixed ones. Each argument past
      them under `T` counts as a match;
-   - **next:** a curly inside a curly. Curly types as values
-     (`println(Union{Int, Bool})`) come after #740, since they reach lowering's refinement theorem.
+   - **since:** a curly inside a curly (#764), and curly types as values
+     (`println(Union{Int, Bool})`), which waited on #740 since they reach lowering's refinement
+     theorem; both run.

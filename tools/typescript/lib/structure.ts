@@ -54,8 +54,8 @@ const PLAIN = /^[\p{L}_][\p{L}\p{N}_!]*$/u;
 /** A name's leaf: its text if it is a plain name, else its bytes in hex (after `#`). */
 const named = (head: string, name: string): Node => leaf(head, PLAIN.test(name) ? name : `#${hex(utf8(name))}`);
 
-/** The bit pattern of a float of `width` bits, in hex. */
-function floatBits(x: number, width: 32 | 64): bigint {
+/** The unsigned bit pattern of `x` rounded to a float of `width` bits (32 or 64). */
+export function floatBits(x: number, width: 32 | 64): bigint {
   const view = new DataView(new ArrayBuffer(8));
   if (width === 32) {
     view.setFloat32(0, Math.fround(x));
