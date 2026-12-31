@@ -59,7 +59,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
 | `struct_decl t s m ns ts dc` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`struct_sig`: `type_sig`'s, or `P{b…}` and `P{b…} <: S`, #1702), whether mutable, the fields' names and types (`items_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`), and whether it has the default constructors: with a constructor in its body (`ctor_def`, #1700), `seq` of it and those. A parametric struct's bounds are read as a method's static parameters (`tv_bounds`), and it is declared inside their `where`s, the first outermost (`wrap_static`). Not yet: an inner function that isn't a constructor, `new` with fewer fields or a constructor with `where`, docstrings, a parametric struct with constructors in its body (#1704), a supertype with parameters, `P{}`, and a field named twice (Julia's syntax error) (`bad`) |
-| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a computed type, `tcurly`: a curly with any name as its head (`Type{T}`, `Union{…}`, `Tuple{…}`, `Vector{Int}`, an alias's `T{…}`, #655, #739, #2088) or a call of a name (`typeof(g)`, #2088), literals and quoted symbols among their parameters (`NTuple{2, Int}`, `Val{:a}`), and a curly's anonymous bounds (`Vector{<:Real}`, `Type{>:Int}`, #2088: each bound's `Core.TypeVar(:#Tk, …)` made before the head is read, the variable as the parameter, and a `Core.UnionAll` for each after the curly, the first outermost; `curly_parts`), but not a `Vararg{…}` as the whole type (`va_curly`): `x::Vararg{T}`, `T` a name, is `x::T...` (`vtype_of`, #2978), and in a `where` signature a last parameter's count `N` that nothing else names (not the call, another bound or the body) is dropped with its bound (`va_strip`: `Tuple{…, Vararg{T,N}} where N` is `Tuple{…, Vararg{T}}`), as rc1's `error` is written, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248, #764), as its nodes head first (`TNode`: a name, a literal, a symbol, a close of `k` that applies `Core.apply_type` or calls, a bound's variable, a pick of a value below the top, or a `UnionAll`), which lowering reads each head before its parameters and makes the calls innermost first, as Julia does (`curly_ops`, `call_top`, #1925); or a vararg, `tva_any` and `tva` (#739), the latter with the nodes of its element type, including static parameters in `xs::Union{S,T}...`; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. An unnamed parameter, `::T` or `::T...` (#2078), is a `param` with `unused_name`, `#unused#` and where its `::` starts: no program can write it, so nothing reads it, and each is a local of its own (Julia's slot has no name). A destructured parameter, `(a, b)`, `(a, b)::T`, `(a, b) = v` or `(a, b)...` (#2079), is a `param` with `destruct_name`, `#destruct#` and where its tuple starts, and the body starts with its names declared (`decl_arg`) and `destructure` of the parameter into them (`destructs`), as JuliaLowering's `local (a, b) = arg`; a method with fewer arguments passes a default on, and only the one that takes it destructures it. Scopes checks each `decl_arg` in order (`arg_clash`): a name that is an argument's (the callee's too), a static parameter's, or destructured before it is 1.14's lowering error, `destructured_arg`. A tuple that isn't a pattern of names (`(a, b...)`, `(; a, b)`, `()`) makes the definition `bad` for now. Defaults split into methods (#739, `defaults_with`); keywords make `function f end`, a body method named by its mark, the plain methods and the keyword sorters, call methods of `Core.kwcall` on `typeof(Core.kwcall)` (`tcorefn`) that take the keywords out of a `NamedTuple` (#1851, `kwd_def`, `kws_binds`, `kws_tail`; `docs/design/keywords.md`); a rest keyword, `kws...`, last, is the body's parameter after the named keywords, bound to `Base.pairs` of `Core.NamedTuple()` in the plain methods and of `Base.structdiff(#kws#, NamedTuple{(:k, …)})` in a sorter, which then makes no `Base.kwerr` check (`kwd_rest`, `with_rest`, `kws_end`; `proofs/KwRest.antt`). Not yet: keywords with no default, a typed rest keyword or one not last, a bound in a call's arguments (`g(<:Int)`), a named variable (`where T`, #1519) and a dotted name (`Base.T`, #2081) (`bad` parameters), `where` (`bad`). A declared return type, `f(x)::T` (#2085, `def_rt`), puts the body under `ssa_let #rt T`: `T` evaluated once, first, in the body, as JuliaLowering's `ret_type`; the body's value and each `return`'s (a bare one's `nothing`) become `Core.typeassert(Base.convert(#rt, v), #rt)` (`rt_conv`, `rt_returns`), but not a function's defined inside it. With defaults only the method with every parameter converts, as 1.14's. On an anonymous function, `function (x)::T`, it is Julia's syntax error, not supported |
+| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a computed type, `tcurly`: a curly with any name as its head (`Type{T}`, `Union{…}`, `Tuple{…}`, `Vector{Int}`, an alias's `T{…}`, #655, #739, #2088) or a call of a name (`typeof(g)`, #2088), literals and quoted symbols among their parameters (`NTuple{2, Int}`, `Val{:a}`), and a curly's anonymous bounds (`Vector{<:Real}`, `Type{>:Int}`, #2088: each bound's `Core.TypeVar(:#Tk, …)` made before the head is read, the variable as the parameter, and a `Core.UnionAll` for each after the curly, the first outermost; `curly_parts`), but not a `Vararg{…}` as the whole type (`va_curly`): `x::Vararg{T}`, `T` a name, is `x::T...` (`vtype_of`, #2978), and in a `where` signature a last parameter's count `N` that nothing else names (not the call, another bound or the body) is dropped with its bound (`va_strip`: `Tuple{…, Vararg{T,N}} where N` is `Tuple{…, Vararg{T}}`), as rc1's `error` is written, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248, #764), as its nodes head first (`TNode`: a name, a literal, a symbol, a close of `k` that applies `Core.apply_type` or calls, a bound's variable, a pick of a value below the top, or a `UnionAll`), which lowering reads each head before its parameters and makes the calls innermost first, as Julia does (`curly_ops`, `call_top`, #1925); or a vararg, `tva_any` and `tva` (#739), the latter with the nodes of its element type, including static parameters in `xs::Union{S,T}...`; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. An unnamed parameter, `::T` or `::T...` (#2078), is a `param` with `unused_name`, a generated tag (byte 255, absent from UTF-8 identifiers even in `var"…"`, #3357), `#unused#` and where its `::` starts: no program can write it, so nothing reads it, and each is a local of its own (Julia's slot has no name). A destructured parameter, `(a, b)`, `(a, b)::T`, `(a, b) = v` or `(a, b)...` (#2079), is a `param` with `destruct_name`, the same tag, `#destruct#` and where its tuple starts, and the body starts with its names declared (`decl_arg`) and `destructure` of the parameter into them (`destructs`), as JuliaLowering's `local (a, b) = arg`; a method with fewer arguments passes a default on, and only the one that takes it destructures it. Scopes checks each `decl_arg` in order (`arg_clash`): a name that is an argument's (the callee's too), a static parameter's, or destructured before it is 1.14's lowering error, `destructured_arg`. A tuple that isn't a pattern of names (`(a, b...)`, `(; a, b)`, `()`) makes the definition `bad` for now. Defaults split into methods (#739, `defaults_with`); keywords make `function f end`, a body method named by its mark, the plain methods and the keyword sorters, call methods of `Core.kwcall` on `typeof(Core.kwcall)` (`tcorefn`) that take the keywords out of a `NamedTuple` (#1851, `kwd_def`, `kws_binds`, `kws_tail`; `docs/design/keywords.md`); a rest keyword, `kws...`, last, is the body's parameter after the named keywords, bound to `Base.pairs` of `Core.NamedTuple()` in the plain methods and of `Base.structdiff(#kws#, NamedTuple{(:k, …)})` in a sorter, which then makes no `Base.kwerr` check (`kwd_rest`, `with_rest`, `kws_end`; `proofs/KwRest.antt`). Not yet: keywords with no default, a typed rest keyword or one not last, a bound in a call's arguments (`g(<:Int)`), a named variable (`where T`, #1519) and a dotted name (`Base.T`, #2081) (`bad` parameters), `where` (`bad`). A declared return type, `f(x)::T` (#2085, `def_rt`), puts the body under `ssa_let #rt T`: `T` evaluated once, first, in the body, as JuliaLowering's `ret_type`; the body's value and each `return`'s (a bare one's `nothing`) become `Core.typeassert(Base.convert(#rt, v), #rt)` (`rt_conv`, `rt_returns`), but not a function's defined inside it. With defaults only the method with every parameter converts, as 1.14's. On an anonymous function, `function (x)::T`, it is Julia's syntax error, not supported |
 | `where_m x tv m` | a method's static parameter `x` (#1519): `tv` its `Core.TypeVar` call, `m` the method, or the next `where_m`; the first outermost (`wrap_static`) |
 | `bad` | what isn't supported, or no parse gives |
 
@@ -76,6 +76,12 @@ module, as every stdlib package's `src/PKG.jl` starts, is opened by `run` as the
 `rn.doc_go`): its parts run in the module after its body, where rc1's `Docs.moduledoc` puts the `doc!`
 call that evaluates them. Not yet: what Julia can't document (`"…" 1`, its error); it stays the macro
 call, which no evaluator runs.
+
+Before a file macro becomes a literal or an annotation gets stripped, `macros::prepare`
+checks the top-level imports in that source tree (#3030). Each module starts afresh. A bare module can
+name `Base` after `import Base`, but needs `using Base` or an explicit import for a bare macro.
+An alias for another known shortcut uses that shortcut. An unknown origin stops expansion
+with R102. Only imports that the statement runner can install count. This pass skips quotes. It does not follow includes or expand user macros.
 
 Base's annotation macros (#2077, `annot_of`) add no form either. They only hint to the compiler, so
 desugaring drops them:
@@ -197,14 +203,17 @@ name typed twice in one block, even with the same type, is 1.14's ``multiple typ
 `x` `` (`multi_type`). Each assignment to a typed local is `typed_set`: the value, then the type,
 read again, then `Core.typeassert(Base.convert(T, v), T)` into the slot, and the assignment's value is
 the value assigned, unconverted. (1.14 skips `convert` when `v isa T`, which changes nothing.) The
-declaration itself is `void`: a type no assignment reaches isn't read. What isn't supported yet
-(`r_bad`): a type other than names, Core's names and curlies over them (`texpr_of`); a type that reads a
-local where it is assigned (`reads_globals`), as each assignment would read the local; and a typed
+declaration itself is `void`. A type no assignment reaches isn't read. At a write, `write` stops at
+the frame that declared the variable. From there `texpr_res` reads each name as an expression
+(#3350). In `local y::T`, a static parameter keeps its index. A type that reads an
+ordinary local is still unsupported. Hiding `T` in a nested block leaves the conversion alone.
+Unsupported forms (`r_bad`) include a type other than names, Core's names and curlies over them
+(`texpr_of`), a shortened Core path whose root might be hidden, and a typed
 local that takes a value other than by `=`: a `for`'s element, a `let`'s own variable, a
 destructuring, `for outer`.
 
-A definition (#656) stands only in the top scope (`at_top`); anywhere else it would be a closure,
-`r_bad` for now. `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
+At the top (`at_top`), definitions use the module. Below it a named method becomes a local
+function (#1578). `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
 body is resolved in an id space of its own (`method_open`), its parameters the first locals
 (`param_binds`), in a frame inside the top scope's, opened as a hard block's (`open_method`). So an
 assignment in it makes a local, even of a top-scope global, with no warning, as JuliaLowering's
@@ -213,8 +222,7 @@ method's own `local x` or `global x` of one of its arguments, the callee's inclu
 name `x` conflicts with an existing argument from the same scope` (`arg_decl`, #1054); `arg_check` walks the
 method's own declarations once, in order, for it and for a static parameter's `local T` (`decl_clash`), after its
 destructured names. The test
-`resolves_definitions` checks these; lowering a definition is #656's next layer, so for now it's
-unsupported.
+`resolves_definitions` checks these.
 
 ## Linearizing
 
@@ -239,6 +247,13 @@ then the keyword values, in the same order, their tuple, and the type called on 
 positional arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes
 keywords. The tree evaluator's M4 claim (`Front`) covers keyword calls (#2046, option B): the tree
 evaluator builds and interns the named tuple's type as `reval` does (`call-kw-corr`).
+A broadcast operator looks like an ordinary callee in the AST (`.+`, `.√`).
+As in JuliaLowering’s `compat.jl`, `broadcast_callee` recognizes a leading dot
+followed by a single operator, excluding `..`. Lowering refuses this call (#2706)
+before looking up any variables or running its arguments. The tree evaluator
+recognizes the same form. An update such as `x .+= 3` produces the same
+refusal at its operator call. Broadcast itself is still open (#2093).
+
 `f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`, #940):
 JuliaLowering expands every literal power to `Base.literal_pow(^, x, Val(p))`, which with a `p` that isn't negative
 gives the call's value, and with a negative one another (`2^-1` is `0.5`). Only the negative ones desugar to a call
@@ -305,6 +320,17 @@ in the call. Thus `f(a, b = b)` reads the outer `b` and a later default sees the
 `let`, `saved_call` saves the preceding arguments as SSA values (#3034, ADR 0001). In
 `h(x, y = (x = 2), z = x) = (x, y, z)`, `h(1)` gives `(1, 2, 2)`. Julia 1.14 reads the first
 argument too late and gives `(2, 2, 2)`.
+
+Names in a definition see the enclosing scope (#3351). An explicit `local` can occur even at
+top level, for example in an `if`. A method there has fresh slots. Give the surrounding locals
+their own slots after the method's. Refuse a signature, field or supertype that needs one.
+If only a method body needs a local, refuse when called. This lets a caller supply all the
+arguments even if a default needs a local.
+
+An expression reads a path through a hidden `Core` or `Base` as an ordinary property. A local
+signature can read `Core.Builtin` that way too. A shortened path needs its original binding.
+Local declarations remember which module a path starts at, so hiding `Base` leaves
+`Core.Builtin` alone.
 
 A method with static parameters (#1519), `f(x::S, y::Vector{T}) where {T, S<:Vector{T}}`, lowers as 1.14
 lowers it (`where_method`): the function declared, then each static parameter's `Core.TypeVar` call in
@@ -536,6 +562,16 @@ accepted only for `e` of `x`'s type (Julia converts), while a top-level `x = e` 
 through `base_name`, as Julia infers a `const` global; `nothing-checks`); a chain is checked only when every
 comparison that runs is a `Bool` or throws.
 
+Source lowering (#2265) starts at `to_expr` or `parse_top`. The private comparison head from
+`source` becomes ordinary calls joined by `&&`. Each link reads its operator in scope before
+its operands. A name in the middle is read again. An expression there runs once, saved with
+`SsaLet`. A dotted comparison breaks the chain into separate scalar runs. A compound operand
+shared with the next broadcast is evaluated before its run. `finish_links` evaluates runs and
+broadcast arguments in order, then calls the undotted operators and combines the results with
+`Base.&`. The broadcast path accepts numbers, strings, symbols, characters and `nothing`. Other
+shapes still need Base. A type variable between bounds stays a bound. Raw `ast::Expr` for
+the M4 tree evaluator keeps its fixed builtin comparisons.
+
 Comparison chains (`a < b <= c`) follow `eval`'s `chain`, `first`, `link` and `finish`. The checker's view of
 a chain's state (`CTy`) is a comparison done with its right operand's type, or an operator waiting for
 its right side, or stopped; `CRes` says what a step of `eval`'s `Chain` claims for it. A chain calls each
@@ -675,7 +711,7 @@ refinement theorem (`Supp … = ⊥`).
 is bound), is 1.14's `type declarations for global variables must be at top level, not inside a function`
 (`global_type_fn`); elsewhere scope resolution binds `T`'s value to `#gtype` (`gtype_ssa`) around
 `r_gtype x`, which `cmp` lowers to `declare_global x o` and `latestworld`, its value `nothing`
-(`gtype_node`). A typed local is #2080's ("Typed locals", above). Eval converts each later assignment to the global's
+(`gtype_node`). For a local, see typed locals above (#2080). Eval converts each later assignment to the global's
 type (`store_typed`), and `reval`'s `store_global` does the same, so the refinement theorem covers an
 assignment to a typed global. Both check the binding's kind at their version (`find_at`, the frame's and
 `RState.at`, #3373), which Refine's `Agree` makes the same; the declaration itself is outside it (`Supp … = ⊥`, #975).
@@ -760,11 +796,43 @@ them all from Main's `Gen` with every global's name as the module's bindings (`R
 and puts each name in its closure (`renamed`, found by where it starts); the process keeps the state
 after (`after_lower`'s `set_naming`).
 
+A typed rest parameter remembers
+whether it used the name Vararg. Only the explicit form `Vararg{T}` needs the usual
+binding. The dots in `T...` still work when Vararg is hidden. Scope resolution checks
+bindings in the statement.
+Before naming closures, `missing` checks the definition for an unavailable slot or a
+module binding of Vararg. That list includes constants and imports. A plain rest parameter
+and an ordinary type expression still work.
+
+A local function's first method assigns its slot. Later methods extend that first function
+and read the slot as it stands (#1732). Assigning an anonymous function always replaces the
+value. For a typed binding, `typed_target` finds the same slot inside the conversion.
+Only the first method assigns it and converts the value. An explicit `global` in a top-level
+block adds ordinary methods to the named global.
+
+A signature reads its types once per definition (#3351). In `let T=Bool; f(x::T)=1; end`,
+`sig_type` resolves `T` in the defining scope before lowering. The computed type stack reads
+its slot (`tn_slot`, `sig_read`) in order with the other reads and calls. The body needs no
+capture for this. Each later method does the same. A hoisted method cannot use an enclosing
+slot. Inside a for loop Julia can move the definition outside the iteration, so `sig_limit`
+permits no slot reads there either. For a while loop, `before_loop` puts the local methods
+of the condition and body before the loop. As in a function body, `strip` leaves the new
+instances and assignments in place. Global methods keep their position. Refuse a method
+on a function argument or a global also assigned in the loop. A signature that names a
+slot of an enclosing function fails at definition, including inside an untaken branch.
+
+A local function has one type across all its methods (#3385). Before lowering moves
+method definitions out of their enclosing function, collect the first site of every
+function with an unsupported capture in any method. The first method may hold its keyword
+body (#1851). Later methods cannot add fields. Refuse the affected definitions even when
+the method with a capture is on an untaken path. This leaves unrelated functions
+and the definition of the enclosing function usable.
+
 Lowering (`Lower.antt`'s closures section): a closure that uses no capture is a struct of its own under
 `Core.Function` (`closure_type`), a method on it defined with no name, its signature's first type the
 struct (`closure_method`), and a new instance where it stands (`closure_node`). Inside a method or
 another closure, its type and method are defined first (`hoist`, before the enclosing method's
-`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures, or
+`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures an ordinary variable, or
 whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
 `user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `src/closures_tests.rt` run closures and
 compare their types' names with rc1's; `tools/typescript/lib/difftest_gens/lower.ts`'s `genClosureRunProgram` makes
@@ -798,8 +866,7 @@ says:
 - by milestone (#368's plan): M5 `latestworld` as a no-op; M6 `declare_global`, typed globals,
   `get_binding_type` and `convert`; M7 `GlobalRef` forms and world age;
 - where Verne's code says less than Julia's, so that a translation to Julia's IR can't repair it (#2241's
-  research): a keyword call's names (#2046); a comparison chain's operator, `Base`'s and not the
-  program's (#2265); broadcasting (#2093); a type's own name inside its definition (#1008);
+  research): a keyword call's names (#2046); broadcasting (#2093); a type's own name inside its definition (#1008);
 - line-number statements (Julia's `quote (line info)`, 506 statements in the measure): Verne emits
   none. No decision yet; it bears on stack traces and error lines, not on values.
 
@@ -923,11 +990,15 @@ decision, if it is kept, or else to the gaps, with its issue.
   false`, `jl_first`). Validation's errors (`valid_first`: an `&` anywhere, a `const` or such a form in a
   function) come first, in tree order, then desugaring's. The conformance programs `module_in_function.jl`,
   `module_in_block.jl`, `struct_in_function.jl` and `module_in_function_order.jl` agree with Julia 1.14.
+- **Plain jumps** (#1057) keep their target syntax until `check_jumps` has checked the whole statement,
+  including untaken branches and uncalled functions. A function cannot jump to an outer loop. A
+  `while` condition can break, but a loop header has no continue target. A jump in a header can still
+  prevent execution (#962). Quotes and unopened macros hide their arguments.
 - **Named jumps** (#962): desugaring makes `break name` or `continue name` (a name other than `_`)
   `label_jump`, and `label_first` reports it after validation's and desugaring's errors as 1.14's lowering
   error `bad_label`: inside a loop, lexically (through a function's or a closure's body, and a `while`'s
-  condition), that no `@label name` encloses it; outside any, the loop's lack. Verne has no `@label`
-  yet, so every named jump is that error, as it is in 1.14 without one. The conformance programs
+  condition), that no `@label name` encloses it; outside any, the absence of a loop. A `@label` block with a named jump stays
+  unopened (`unexpanded`, #3068). The command line refuses it with R102. The conformance programs
   `labelled_break_name.jl`, `labelled_continue_name.jl` and `labelled_break_outside.jl` agree with Julia
   1.14, and the scope oracle reads by 1.14's grammar (`set_syntax_version`), as `julia FILE` does.
 - **Jumps to `_`** (#962): `break _ v` desugars to a `break` with its value, and `break _` and `continue _`
