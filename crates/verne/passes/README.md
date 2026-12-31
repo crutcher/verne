@@ -26,7 +26,7 @@ every transform here is to prove, so passes chain.
 |---|---|
 | `tail_at(x, p)` | Whether statement `p` (from 1) of `x` is a call in tail position, equal to `specs.tail_at`: a call whose value goes to `%p`, after which the walk from `p + 1`, bounded by the body's length, meets only moves of a carrier of the value (`%q = x`), `goto`s, and then a `return` of a carrier. Anything else (a call, a store to a slot or a global, `GotoIfNot`, `enter`, `leave`, `new`) ends the walk: not tail. Linear in the body. |
 | `tail_sites(x)` | Every statement of `x` that `tail_at` finds, in order, equal to `specs.tail_sites`: the result the tail-position analysis is to store (layer 7). |
-| `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its first row: `world_stable`, under any lawful reply, at `w`, reading nothing, when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned). Each mark is sound (`infer-sound`). |
+| `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its rows, each under any lawful reply, at `w`, for calls of any type (`entry` and `result` are `Any`), reading nothing: `world_stable` when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned); `quiet` and `effect_free` when every statement acts on the frame alone (`pure_frame`: a move, a branch, a `return`, a slot's write). Each mark is sound (`infer-sound`). |
 | `prepare(s, p, w, c)` | `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code under `s`'s options, in process `p` at world `w` (`mg.prepare`). Every fact of its result is sound (`prepare-sound`, no premise); with no transform on, its statements are `embed`'s (`prepare-code`). |
 | `require(s, p, w, a, x)` | Analysis `a`'s result on `x` (`mg.require`): the cached one, or a run in context `(p, w)` cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
 | `AnalyzerPhase::run(s, p, w, x)` | `require` for each analysis homed in `AnalyzerPhase` (`mg.analyze`). |
@@ -64,7 +64,7 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 | Lemma | Says |
 |---|---|
 | `run-sound`, `Sound-weaken` | Each analysis's run is sound; a result that claims less than a sound one is sound. |
-| `infer-sound` (`lemmas/Effects.antt`) | Every mark `infer` gives is `MarkSound`; `stable-holds` is its `world_stable` row, eval's `has-world-frame` at the body. |
+| `infer-sound` (`lemmas/Effects.antt`) | Every mark `infer` gives is `MarkSound`. `stable-holds` is its `world_stable` row, eval's `has-world-frame` at the body; `quiet-holds` and `free-holds` its second row, eval's `has-logged-at` and `has-effectfree-at` with `pure-s_step` (a `pure_frame` statement's step gives a plain control and keeps the process). |
 | `prepare-sound` | `SoundFacts Sound (prepare s cx c)` for every `s`, `cx` and `c`: the premise an evaluator feature needs (`SoundProgram`). Built from `embed-sound`, `require-sound`, `apply-sound` and the phases' `-sound` lemmas. |
 | `optimize-exit` | Every analysis in `at_exit s` has its result in `optimize s x`. |
 | `optimize-none`, `prepare-code` | With no transform on, the optimizer and `prepare` change no statement. |
@@ -84,7 +84,7 @@ own frame), is open on #4063.
 - Every function is proved equal to its spec (`PROOFS.md`).
 - `passes_test`: `tail_at` on the shapes of RFC 13's `lowered.out`; `prepare` under the reference
   profile (no fact) and with tail calls on (the tail positions, nothing else); `infer` on a body that keeps
-  to its frame (one `world_stable` mark) and on one with a `latestworld` or a global's store (none).
+  to its frame (one `world_stable` mark) a body with no call (that mark, then `quiet` and `effect_free`), and one with a `latestworld` or a global's store (none).
 
 ```
 bazel test //crates/verne/passes/...
