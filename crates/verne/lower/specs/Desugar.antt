@@ -15,7 +15,7 @@ from Rattle.ast.specs use Expr, Lit, spine, apply
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
-from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Toplevel, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Toplevel, Call, Tuple, Parameters, Curly, Splat, Ref
 from Rattle.syntax.types use Comparison, Macrocall, StringLit, Comprehension, TypedComprehension
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lexer.specs.Lex use same
@@ -170,7 +170,7 @@ pub data Core : Type 0 where
   -- `struct t <: s … end` (#740): where it starts (its first byte, its constructor's site), the type's
   -- name, its supertype's (none: `Any`), whether it is mutable, its fields' names and types (none:
   -- `Any`), and whether it has the default constructors (none when its body defines a constructor, #1700).
-  struct_decl : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → Core
+  struct_decl : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → ℕ → Core
   -- `const x = v` (#1867): `x` declared constant to the value an enclosing `ssa_let` binds to `const_ssa`.
   const_decl : List ℕ → Core
   -- `x::T` declared (#2351, #2080): the name and its type's expression, unevaluated (a global's is evaluated
@@ -1348,40 +1348,26 @@ def_call d at sig body = let (h, args) = spine sig in def_shape d at h args body
 
 -- ---- Declared return types (#2085)
 
+-- The name a method's declared return type is bound to, which no program can write. Lowering a `return` reads
+-- it (`lw.ret_out`).
+abbrev pub ret_ssa : List ℕ
+ret_ssa = bytes "#rt"
+
 -- A value converted to the declared return type, bound to `#rt`, and asserted to be one:
--- `Core.typeassert(Base.convert(T, v), T)`, as JuliaLowering's `emit_return` converts. (Its `isa` test
+-- `Core.typeassert(Base.convert(T, v), T)`, as JuliaLowering's `_actually_return` converts. (Its `isa` test
 -- first only skips a `convert` that would give the value back; typed locals convert the same way, #2080.)
 abbrev pub rt_conv : Core → Core
 rt_conv v = ssa_let (bytes "#rv") v
   (capply (head Call) (core_ref (bytes "typeassert")
-    ∷ capply (head Call) (top_ref (bytes "convert") ∷ ssa_ref (bytes "#rt") ∷ ssa_ref (bytes "#rv") ∷ [])
-    ∷ ssa_ref (bytes "#rt") ∷ []))
-
--- Whether a tree is the `return` head.
-abbrev pub is_return : Core → Bool
-is_return (head h) = same_head h (HeadToken KwReturn)
-is_return other = false
-
--- A body's `return`s, each value converted (`rt_conv`); a bare `return` converts `nothing`. A function
--- defined inside the body (a method or a lambda) keeps its own `return`s.
-abbrev pub rt_returns : Core → Core
-rt_returns (head h) = cond (same_head h (HeadToken KwReturn)) (app (head h) (rt_conv (lit l_nothing))) (head h)
-rt_returns (app f a) = cond (is_return f) (app f (rt_conv (rt_returns a))) (app (rt_returns f) (rt_returns a))
-rt_returns (assign x sp v) = assign x sp (rt_returns v)
-rt_returns (typed_decl x t) = typed_decl x (rt_returns t)
-rt_returns (scope k b) = scope k (rt_returns b)
-rt_returns (let_in k x v b) = let_in k x (rt_returns v) (rt_returns b)
-rt_returns (ssa_let x v b) = ssa_let x (rt_returns v) (rt_returns b)
-rt_returns (loop_for l it b) = loop_for l (rt_returns it) (rt_returns b)
-rt_returns (seq a b) = seq (rt_returns a) (rt_returns b)
-rt_returns (destructure p sp v) = destructure p sp (rt_returns v)
-rt_returns other = other
+    ∷ capply (head Call) (top_ref (bytes "convert") ∷ ssa_ref ret_ssa ∷ ssa_ref (bytes "#rv") ∷ [])
+    ∷ ssa_ref ret_ssa ∷ []))
 
 -- A method's body under its declared return type `t`: `t` evaluated once, first, and bound to `#rt` (as
 -- JuliaLowering's `ret_type` is, in the body, where the parameters and static parameters are seen); then
--- each `return`'s value and the body's own value converted to it.
+-- the body's own value converted to it. A `return` stays as written: its value is converted where it leaves
+-- the method, after the `try` blocks around it, which only lowering knows (`lw.ret_out`).
 abbrev pub rt_body : Core → Core → Core
-rt_body t body = ssa_let (bytes "#rt") t (rt_conv (rt_returns body))
+rt_body t body = ssa_let ret_ssa t (rt_conv body)
 
 -- Whether a signature declares a return type: `f(x)::T`, `::` over a call. (Julia refuses one on an
 -- anonymous function, `function (x)::T`, "expected `call` expression": that stays unsupported.)
@@ -1550,7 +1536,7 @@ has_def (method f at ps b) = true
 has_def (lambda self at ps b) = true
 has_def (fn_decl f) = true
 has_def (type_decl t s) = true
-has_def (struct_decl at t s m ns ts dc) = true
+has_def (struct_decl at t s m ns ts dc _) = true
 has_def (app f a) = has_def f || has_def a
 has_def (assign x sp v) = has_def v
 has_def (typed_decl x t) = has_def t
@@ -1722,6 +1708,43 @@ struct_body t other items = none
 abbrev pub struct_fields : List ℕ → Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
 struct_fields t body = let (h, items) = spine body in struct_body t h items
 
+abbrev pub init_head : Head → Expr → Bool
+init_head h (e_head g _) = same_head g h
+init_head h other = false
+
+abbrev pub unqualified_new : Expr → Bool
+unqualified_new (e_sym x _) = same x (bytes "new")
+unqualified_new other = false
+
+-- The callee is an unqualified `new` or `new{…}`. Its type arguments do not initialize fields.
+abbrev pub init_new_callee : Expr → Bool
+init_new_callee (e_app f x) = cond (ast.is_app f) (init_new_callee f) (init_head Curly f && unqualified_new x)
+init_new_callee e = unqualified_new e
+
+-- A splat must supply all fields. Otherwise the call contributes its argument count.
+abbrev pub initialized_arg : ℕ → ℕ → Expr → ℕ
+initialized_arg k n e = cond (doc_root Splat e) k (cond (leb k n) n (n + 1))
+
+-- Reduce the minimum `low` with the calls in an expression. An application contributes one
+-- argument to its callee's spine. Each argument starts a separate spine. Julia 1.14.0-rc2
+-- also visits applications inside quotes.
+abbrev pub initialized_in : ℕ → ℕ → ℕ → Expr → ℕ
+initialized_in k low count (e_app f a) = cond (init_head Call f && init_new_callee a) (min low count)
+  (initialized_in k (initialized_in k low (initialized_arg k count a) f) 0 a)
+initialized_in k low count other = low
+
+abbrev pub initialized_pending : ℕ → ℕ → List (Expr × ℕ) → ℕ
+initialized_pending k low [] = low
+initialized_pending k low ((e, count) ∷ es) = initialized_pending k (initialized_in k low count e) es
+
+abbrev pub initialized_size : List (Expr × ℕ) → ℕ
+initialized_size [] = 0
+initialized_size ((e, _) ∷ es) = ast.size e + initialized_size es
+
+abbrev pub min_initialized : ℕ → List Expr → ℕ
+min_initialized k [] = k
+min_initialized k (c ∷ cs) = min_initialized (initialized_in k k 0 c) cs
+
 -- `new`'s callee in a constructor of a struct of `k` fields: `Core.#new`, given `k` and `#ctor-self#`
 -- first (`Lower.antt`'s `new_node` checks the count).
 abbrev pub new_head : ℕ → Core
@@ -1810,9 +1833,9 @@ struct_sig d e = elim (type_sig e) [
 -- constructors in its body isn't supported yet (#1704).
 abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option PType × List (List ℕ × List Core)) → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
 struct_parts d at m (some p) (some f) = cond (has_dup f.0) bad (elim f.2 [
-    | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true)
+    | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true (length f.0))
     | c ∷ cs ↦ elim p.2 [
-        | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
+        | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false (min_initialized (length f.0) (c ∷ cs))) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
         | x ∷ xs ↦ bad ]
   ])
 struct_parts d at m p f = bad
@@ -3344,9 +3367,34 @@ abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
 macrocall_of d h args = cond (latest_of args) latest
   (elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ])
 
+-- `@eval x` and `@eval m x` quote `x` (base/essentials.jl:488–500), so what `x` defines or assigns belongs to
+-- no scope of the caller (#4016). What `$` splices into it is the caller's code: these expressions, in
+-- order, before `acc`. A quote inside keeps its own.
+abbrev pub splices : List Expr → Expr → List Expr
+splices acc (e_app f x) = cond (head_is (HeadToken Dollar) f) (x ∷ acc)
+  (cond (head_is (HeadToken KwQuote) f) acc (splices (splices acc x) f))
+splices acc (e_quoted x) = splices acc x
+splices acc other = acc
+
+abbrev pub eval_args : List Expr → Bool
+eval_args [] = false
+eval_args (m ∷ xs) = elim (macro_name_of m) [
+  | some t ↦ same t (bytes "@eval") && (eqb (length xs) 1 || eqb (length xs) 2)
+  | none ↦ false
+]
+
+abbrev pub unquoted : List Expr → List Expr
+unquoted (m ∷ x ∷ []) = m ∷ splices [] x
+unquoted (m ∷ y ∷ x ∷ []) = m ∷ y ∷ splices [] x
+unquoted args = args
+
+-- The call, refused when it is reached, over the arguments that the caller evaluates.
+abbrev pub eval_of : (Expr → Core) → Head → List Expr → Core
+eval_of d h args = capply (residual h args) (map d (unquoted args))
+
 abbrev pub checked_macro : (Expr → Core) → Head → List Expr → Core
-checked_macro d h args = cond (label_args args) unexpanded
-  (check_macro_body d args (cond (inert_meta_of args) (lit l_nothing) (macrocall_of d h args)))
+checked_macro d h args = cond (label_args args) unexpanded (cond (eval_args args) (eval_of d h args)
+  (check_macro_body d args (cond (inert_meta_of args) (lit l_nothing) (macrocall_of d h args))))
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, `const x = v` (#1867), implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
@@ -3860,8 +3908,9 @@ by_head d h sp args =
         (cond (same_head h (HeadToken KwWhile)) (while_of d args)
           (cond (same_head h (HeadToken KwFor)) (for_of d args)
             (cond (same_head h (HeadToken KwLet)) (let_of d args)
-              (cond (same_head h Juxtapose) (capply (app (head Call) (ref (bytes "*"))) (map d args))
               (cond (same_head h (HeadToken Subtype)) (capply (app (head Call) (ref (bytes "<:"))) (map d args))
+              (cond (same_head h (HeadToken Supertype))
+                (cond (eqb (length args) 2) (capply (app (head Call) (ref (bytes ">:"))) (map d args)) (generic d h args))
               (cond (same_head h (HeadToken ColonColon)) (typeassert_of d h args)
               (cond (same_head h (HeadToken KwQuote)) (quote_of args)
               (cond (same_head h (HeadToken Dot)) (dot_of d args)
