@@ -3,8 +3,9 @@
 > **Second version. The maintainer said yes on 2026-12-30,** with three changes that are in the text now: the evaluators
 > that run syntax trees are under the same law, a failed allocation is no limit, and the check on replies stays whatever
 > is known of a binding (decision 3). A later answer of that day settles decision 5: #664 is fuel through calls, not the
-> host's budget. Written against `main` at `e287c9f27`, with the trees and memory as of `4d69d33fc`. It replaces
-> [the first][v1]. How limits are set is in RFC 12 (#3534). Tracking issue: #1454.
+> host's budget. Written against `main` at `e287c9f27`, with the trees and memory as of `4d69d33fc`, passes and the
+> binary's session as of `d80328e311`. It replaces [the first][v1]. How limits are set is in RFC 12
+> (#3534). Tracking issue: #1454.
 
 *Julia means 1.14.0-rc2. **Proved**: accepted by AnTT without holes. **Ran**: seen on some programs. **Read**: from
 the source. AnTT is the proof checker; IR is the intermediate code that Verne lowers a program to.*
@@ -51,7 +52,7 @@ or the foreign function, or says just "not supported by verne yet".
 | Claim | Status | What it doesn't say |
 |---|---|---|
 | Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on [#3551][limits] for the same replies in both runs, also when a write fails | anything about source text, or about two runs that the system answers differently |
-| The evaluators that run syntax trees end as the machine does, with the same output, under every binding that keeps the laws for bindings | proved on `main` (#3844), for [`reval`][trees] and for [`eval`][evalagrees]. So what the row above says of the machine's ending goes for theirs. `eval` has [a fuel lemma of its own][evalmono] too | anything about a tree that runs out of its own fuel, which counts nesting, or about what lowering's theorem leaves out, calls into method bodies among it (RFC 04) |
+| If the machine's run of a covered statement ends, under any binding that keeps the laws for bindings, then there are two lists of replies, to writes and to requests, with which the evaluators that run syntax trees end the same way, with the same output | proved on `main` (#3844), for [`reval`][trees] and for [`eval`][evalagrees]. `eval` has [a fuel lemma of its own][evalmono] too | in which order a tree makes a write and a request, since the lists are separate: a binding that remembers the write could answer the request differently (#3852 lets the trees ask the binding itself). Nor anything about a tree that runs out of its own fuel, which counts nesting, or about what lowering's theorem leaves out, calls into method bodies among it (RFC 04) |
 | A settled parse stays the same at greater depth | proved [on `main`][parse] | |
 | A host's budget, counted in turns of the machine (a turn runs one IR statement or serves one request): the cut run printed a beginning of the full run's output | proved, for one run and for a whole file, on [`napes/664/budget`][budget]. It has to be moved to today's `main` | that the cut falls on exactly turn `N`; anything about time or memory |
 | A host that stops before a move stops in a state the run visits | proved on [#2247's machine][host] | needs a port to today's turns and requests |
@@ -64,7 +65,9 @@ replies.
 **Output** here is what the program tried to write, without the final error report. What arrived is another matter. A
 [law for the bytes that stdout accepted][accepted] is proved on #3551 too, if the host's log [keeps exactly those
 bytes][records]. When a write fails, the binary [counts none of its bytes][writes], because it doesn't know how many
-got out. That the binary's whole session follows the replies is read from the code, not proved (#3686).
+got out. That [each step of the binary's session][step] follows the replies is proved on `main` (#3686) under two
+conditions. One is that a request is made while no event is waiting to be told. The other, that a run leaves the
+binding's file as it was, is still read from the code (#3941).
 
 ### Two things that don't follow
 
@@ -91,9 +94,11 @@ allocation is a reply like a failed write, and no limit in the sense of the rule
 **What stays open.** Most programs never probe, and still they behave differently with less memory: they end in an error
 where they would have given an answer. Point 2 doesn't exclude that, since the two runs got different replies. It
 matters for transformations too. One that drops an allocation also drops its possible failure, so the new program may
-go on where the old one threw. A proof that a pass keeps a program's meaning therefore needs a condition: every
-allocation is granted. `main` has it as [`alloc_succeeds`][succeeds]. What such a pass promises when memory does run out
-is not settled here (#3687).
+go on where the old one threw. That every allocation is granted ([`alloc_succeeds`][succeeds]) isn't enough as a
+condition: the dropped request is still missing from the exchanges, and later objects get other numbers. `main` now says
+what a pass owes ([`Passes`][passes], #3908): if the input's run ends, and not at a limit or by a refusal, the output
+ends the same way, with the same exchanges except for dropped allocations that had been granted. What it owes where one
+of these is denied has to be said when a denied allocation throws (#3601).
 
 ## Where Julia stands
 
@@ -124,8 +129,9 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
    boundary][taken], `catches_kind` turns a foreign throw that no handler may see into a refusal that names the foreign
    function. With some bindings such throws really happen, so the code has to handle them. The check isn't built yet.
    - **What may be known of a binding is a regime, and no law that every binding must keep.** A *regime* is a condition
-     on a binding's replies. #3647's says that no reply claims a limit. Under it the refusal of the check provably never
-     happens, so a proof across a foreign call may leave that outcome out. Regimes are one family, planned in
+     on a binding's replies. The one for this check says that a foreign call throws only what a program can catch: no
+     limit (#3647's law), and no refusal either, since the check stops both. Under it the check provably never
+     refuses, so a proof across a foreign call may leave that outcome out. Regimes are one family, planned in
      [#3687][regimes].
    - **For a real binding outside Verne, a regime may be trusted instead of proved.** Whoever embeds Verne states it, as
      part of the environment they build, for instance for Verne in WebAssembly. A Julia program can neither state nor
@@ -174,6 +180,8 @@ the depth of types, whatever the host chose (#1727, RFC 12). And the memory of w
 [ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
 [grant]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1376-L1385
 [succeeds]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Foreign.antt#L305-L311
+[passes]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/eval/specs/PassRelation.antt#L408-L412
+[step]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/cli/src/session.rt#L915-L933
 [handled]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Reval.antt#L639-L646
 [trees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/TreesAgree.antt#L105-L126
 [evalagrees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/EvalAgrees.antt#L76-L82
