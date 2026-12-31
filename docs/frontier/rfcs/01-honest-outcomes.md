@@ -3,9 +3,9 @@
 > **Second version. The maintainer said yes on 2026-12-30,** with three changes that are in the text now: the evaluators
 > that run syntax trees are under the same law, a failed allocation is no limit, and the check on replies stays whatever
 > is known of a binding (decision 3). A later answer of that day settles decision 5: #664 is fuel through calls, not the
-> host's budget. Written against `main` at `e287c9f27`, with the trees and memory as of `4d69d33fc`, passes and the
-> binary's session as of `d80328e311`. It replaces [the first][v1]. How limits are set is in RFC 12
-> (#3534). Tracking issue: #1454.
+> host's budget. Written against `main` at `e287c9f27`, with memory as of `4d69d33fc`, passes and the binary's session
+> as of `d80328e311`, and the law for whole runs and the trees as of `4e9264474`. It replaces [the first][v1]. How
+> limits are set is in RFC 12 (#3534). Tracking issue: #1454.
 
 *Julia means 1.14.0-rc2. **Proved**: accepted by AnTT without holes. **Ran**: seen on some programs. **Read**: from
 the source. AnTT is the proof checker; IR is the intermediate code that Verne lowers a program to.*
@@ -51,20 +51,19 @@ or the foreign function, or says just "not supported by verne yet".
 
 | Claim | Status | What it doesn't say |
 |---|---|---|
-| Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on [#3551][limits] for the same replies in both runs, also when a write fails | anything about source text, or about two runs that the system answers differently |
-| If the machine's run of a covered statement ends, under any binding that keeps the laws for bindings, then there are two lists of replies, to writes and to requests, with which the evaluators that run syntax trees end the same way, with the same output | proved on `main` (#3844), for [`reval`][trees] and for [`eval`][evalagrees]. `eval` has [a fuel lemma of its own][evalmono] too | in which order a tree makes a write and a request, since the lists are separate: a binding that remembers the write could answer the request differently (#3852 lets the trees ask the binding itself). Nor anything about a tree that runs out of its own fuel, which counts nesting, or about what lowering's theorem leaves out, calls into method bodies among it (RFC 04) |
+| Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on `main` for the same replies in both runs, also when a write fails: [`eval.machine-limits`][machinelimits] and [`eval.limits`][limits] | anything about source text, or about two runs that the system answers differently |
+| If the machine's run of a covered statement ends, under any binding, then the evaluators that run syntax trees end the same way under that binding, from the same state of it. The output is the same, and they leave the binding in the same state | proved on `main`, for [`reval`][trees] (`lower.trees-agree`) and for [`eval`][evalagrees] (`lower.eval-agrees`) | anything about a tree that runs out of its own fuel, which counts nesting (the next row has that), or about what lowering's theorem leaves out, calls into method bodies among it (RFC 04) |
+| Points 2 and 3 on the trees, for their own fuel: with more of it, a run goes on from what the cut run told and asked, under any binding. A run that didn't run out stays the same | proved on `main`, for `reval` ([`reval-cut`][revalcut] and `reval-mono`, `lower.trees-cut`) and for `eval` ([`eval-cut`][evalcut] and `eval-mono`, `lower.eval-cut`) | which requests the longer run adds, only that some exchanges lead from the one state of the binding to the other |
 | A settled parse stays the same at greater depth | proved [on `main`][parse] | |
 | A host's budget, counted in turns of the machine (a turn runs one IR statement or serves one request): the cut run printed a beginning of the full run's output | proved, for one run and for a whole file, on [`napes/664/budget`][budget]. It has to be moved to today's `main` | that the cut falls on exactly turn `N`; anything about time or memory |
 | A host that stops before a move stops in a state the run visits | proved on [#2247's machine][host] | needs a port to today's turns and requests |
 
-`main` has [the fuel lemma without method bodies][mono]. #3551 has the one with method bodies. It's checked against
-`main` at `4d69d33fc` and handed off. The [entry points that the binary uses][told] describe a run by the replies it got
-([`Relayed`][relay]). They say that some replies explain the run. To compare two such runs, both have to get the same
-replies.
+The [entry points that the binary uses][told] describe a run by the replies it got ([`Relayed`][relay]). They say that
+some replies explain the run. To compare two such runs, both have to get the same replies.
 
 **Output** here is what the program tried to write, without the final error report. What arrived is another matter. A
-[law for the bytes that stdout accepted][accepted] is proved on #3551 too, if the host's log [keeps exactly those
-bytes][records]. When a write fails, the binary [counts none of its bytes][writes], because it doesn't know how many
+[law for the bytes that stdout accepted][accepted] is proved on `main` too (`eval.accepted-prefix`), if the host's log
+[keeps exactly those bytes][records]. When a write fails, the binary [counts none of its bytes][writes], because it doesn't know how many
 got out. That [each step of the binary's session][step] follows the replies is proved on `main` (#3686) under two
 conditions. One is that a request is made while no event is waiting to be told. The other, that a run leaves the
 binding's file as it was, is still read from the code (#3941).
@@ -156,13 +155,13 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
 
 | Step | What it is | When |
 |---|---|---|
-| **1. The law for whole runs** | #3551: proofs only | now; #3379 is done |
-| **2. The check on replies** (decision 3) | one case where a reply is taken, in the specification and in the code, so that a reply can't pass for a limit; then #3647's regime, under which the case is dead | after step 1 |
+| **1. The law for whole runs** | #3551: proofs only | on `main` |
+| **2. The check on replies** (decision 3) | one case where a reply is taken, in the specification and in the code, so that a reply can't pass for a limit; then #3647's regime, under which the case is dead | next |
 | **3. Fuel through calls** | every evaluator's specification hands on the fuel that a call left, with the law of step 1 for it | #664 |
 | **The host's budget** | the branch, moved to today's session, in which a write can fail. It counts turns across calls and included files | on its own; it can also be folded into step 3 |
-| **4. `docs/SPEC.md`** | [line 287][spec] still counts the depth limit among Julia's errors | with step 1 |
+| **4. `docs/SPEC.md`** | [line 282][spec] still counts the depth limit among Julia's errors | open |
 | **5. From source to output** | a law for lowering's type depth, then all of them in one statement | after 1; how much work it is, isn't known |
-| **6. The trees under every binding** | both tree evaluators take any binding, also a live one, and keep all its laws, with none left out for them | #3852 |
+| **6. The trees under every binding** | both tree evaluators take any binding, also a live one, and keep all its laws, with none left out for them | on `main`, also with the bindings of the binary's session. #3852 is open for two clean-ups in the binding with recorded replies: a function that nobody calls, and its count of objects (with #4384) |
 | **7. `OutOfMemoryError`** | a refused allocation throws it, in place of R4832 | #3601 |
 
 Two gaps are left. The evaluator's usual entry points take the depth of calls from the binary's profile, and lowering
@@ -183,28 +182,29 @@ the depth of types, whatever the host chose (#1727, RFC 12). And the memory of w
 [passes]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/eval/specs/PassRelation.antt#L408-L412
 [step]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/cli/src/session.rt#L915-L933
 [handled]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Reval.antt#L639-L646
-[trees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/TreesAgree.antt#L105-L126
-[evalagrees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/EvalAgrees.antt#L76-L82
-[evalmono]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/EvalFuel.antt#L298-L299
+[trees]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/TreesAgree.antt#L102-L107
+[evalagrees]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/EvalAgrees.antt#L80-L86
+[evalcut]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/EvalFuel.antt#L402-L410
+[revalcut]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/RevalFuel.antt#L777-L786
 [catch]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L189-L200
 [kinds]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/base/specs/Lib.antt#L390-L396
-[limits]: https://github.com/crutcher/verne/blob/bd9bfd6d2/crates/verne/eval/lemmas/Limits.antt#L461-L475
-[accepted]: https://github.com/crutcher/verne/blob/bd9bfd6d2/crates/verne/eval/lemmas/Output.antt#L109-L113
+[limits]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Limits.antt#L463-L464
+[machinelimits]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Limits.antt#L358-L361
+[accepted]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Output.antt#L127-L129
 [host]: https://github.com/crutcher/verne/blob/d05494d3a/crates/verne/eval/lemmas/Hosts.antt#L49
 [told]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4705-L4714
-[records]: https://github.com/crutcher/verne/blob/bd9bfd6d2/crates/verne/eval/lemmas/Output.antt#L21-L39
+[records]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Output.antt#L25-L40
 [report]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/lib.rt#L1356-L1427
 [relay]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Binding.antt#L231-L242
 [writes]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L653-L725
 [parse]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/syntax/lemmas/Depth.antt#L91
 [budget]: https://github.com/crutcher/verne/blob/50b393bdf/crates/verne/eval/lemmas/Budget.antt#L19
-[mono]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/lemmas/Walk.antt#L155-L157
 [curly]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Desugar.antt#L515-L516
 [reply]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L78-L83
 [taken]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L548-L558
 [regimes]: https://github.com/crutcher/verne/issues/3687#issuecomment-8235260027
 [nothrow]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/base/expr.jl#L717-L719
 [sem]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/semantics/README.md?plain=1#L15
-[spec]: https://github.com/crutcher/verne/blob/e287c9f27/docs/SPEC.md?plain=1#L287
+[spec]: https://github.com/crutcher/verne/blob/4e9264474/docs/SPEC.md?plain=1#L282-L283
 [gave]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/dispatch/PROOFS.md?plain=1#L11
 [value]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/base/specs/Lib.antt#L359
