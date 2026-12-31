@@ -45,7 +45,7 @@ pub greater : (w : ℕ) → w < i64.W
 | `eval` of the statement, for any `w` | `eval-is`, by `refl`: the result is `bool (i64.less w (i64.add w 1))`, and the state is unchanged | `eval/specs/Eval.antt`, the tree evaluator |
 | the closed form | `succ-less`, one `grind`: signed `w < w + 1` holds unless `w = 2^63 - 1` | `base/specs/Int64.antt` |
 | the statement is in M4, and its code is small | `m4` as a term; `count-is` (7 statements), `labels-is` and `slots-is` (0), all by `refl` | `Front.antt`'s `M4` and `StmtOk` |
-| `eval`'s run is the binary's step | `stmt-runs` (`Programs.antt`) | `m4-lowers` (`:1935`), which composes `corr` (`:1716`, `eval` against `reval`) with `lower-refines` (`Refine.antt:5182`, `reval` against `eval_ir`) |
+| `eval`'s run is the binary's step | `stmt-runs` (`Programs.antt`) | `m4-lowers` (`Programs.antt`), by `m4-hears` (`Front.antt`), which composes `corr` (`eval` against `reval`) with `lower-hears` (`Refine.antt`, `reval` against `eval_ir`) |
 
 The module is about 120 lines; the proof proper is under 30. The only work specific to this program
 is `eval-is` (a computation), one `grind` on Int64, and the M4 term, which follows the tree's shape.

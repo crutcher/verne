@@ -498,7 +498,7 @@ The refinement theorem relates the code to `reval`. These proofs relate `reval` 
   - Premises: each statement is M4 (`StmtOk`, within `lower-refines`' size bounds), and an inner `toplevel` is not empty (`NestOk`).
 - **`prog-runs`:** the statements run in turn, against `evalS`, `eval` per statement, as Julia's `include` runs them.
 - **`m4-lowers`:** one statement. It is `m4-hears`, which holds under any binding and composes `lower-hears` with `corr` through `resolve-flat` (an M4 statement resolves with every name a global, and with no error or warning), at the streams with no reply left, which answer as the refusing binding does (eval's `no-replies`, `SameAnswers.antt`).
-- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output). `eval`'s side is its state beside the binding's at the stream instance (`State × e.Streams`, #3852): reval's replies past the trace's events, and its asks with the heap's length.
+- **`corr`:** the induction on fuel over `M4`. `eval` of an expression corresponds to `reval` of its translation (`glob (dsg m x)`, `2 * n ≤ m`) at the same fuel: the same outcome (`OutRel`), and states that stay matched (`Matches`: the same globals, each assigned, and the same output). `eval`'s side is its state beside the binding's (`State × S`, #3852), and the two runs leave the binding in one state, whichever binding it is.
 
 **The forms' correspondences (`StepRel`).**
 
