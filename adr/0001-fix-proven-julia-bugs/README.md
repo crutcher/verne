@@ -1,6 +1,6 @@
 # 0001: Verne may fix a proven bug in Julia instead of copying it
 
-- **Status:** Accepted, 2026-12-18
+- **Status:** Accepted, 2026-12-18. Condition 5 added by the maintainer on 2026-12-30 (#3976, from #1601)
 - **Decided by:** the maintainer
 
 ## Context
@@ -32,6 +32,31 @@ A case qualifies only when all of these hold:
    documentation says. Where the correct behaviour is open to argument, Verne copies Julia.
 4. **It is written down here.** A file records the case, in [variants/](../../variants/README.md)
    (this folder until 2026-12-24).
+5. **A test of Julia's that expects the bug doesn't make it intended.** If there is one, the bug is
+   shown without it. A patch in the maintainer's fork of Julia may then correct that test, together
+   with the code.
+
+### How a corrected test is recorded
+
+- **The patch** changes the test in the same commit as the code. It says which expectation changed
+  and why.
+- **[variants/](../../variants/README.md)** says it in the patch's row, and in the write-up if Verne
+  has a case for the bug.
+- **The report to Julia,** prepared on #245, names the corrected tests.
+
+**The example is #944.** On Julia 1.14.0-rc2 a method can run with parameters that break its own
+`where` clause:
+
+```julia
+g(x::S) where {T, S<:T} = (S, T)
+g(Int)      # (DataType, Core.TypeEgal{Int64}), and DataType <: Core.TypeEgal{Int64} is false
+```
+
+The clause itself shows the bug, and Julia 1.13.5 gives `(DataType, DataType)`. Two tests in the
+upstream change that the fork's patches start from (upstream 64829) expect such parameters, so they
+can't pass together with the fix. The fork's patch `d9405b1fca` corrects them. It changes two more,
+whose old answers were allowed but are not what 1.10 to 1.13 give. This condition doesn't cover
+those: they are a choice, and the patch says so.
 
 ## Consequences
 
