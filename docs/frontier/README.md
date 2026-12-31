@@ -91,6 +91,7 @@ Next is a gap that is already open:
 | [11](rfcs/11-proofs-about-programs.md) | Proofs about Julia programs: now a section of 04 | with 04 | – | – |
 | [13](rfcs/13-tail-calls.md) | Tail calls and what a backtrace means: a space property of the machine, behind `Semantics.tail` (written 2026-12-24, decided 2026-12-25 on #1635; on `main` 2026-12-30; probes in [research/probes/tco/](research/probes/tco/README.md)) | decided; built as epic #1690 | the passes crate and `tail_at`, the `tail_call` node, tail moves on the machine | M10's backtraces defined without saying which list they show |
 | [12](rfcs/12-limits-and-profiles.md) | What a host chooses before a run: limits, profiles and switches (second version) | on `main`; the rest with #1727 and #664 | a text | bounds that each host sets its own way |
+| [15](rfcs/15-two-runs.md) | When two runs are the same, and how we prove it: one relation for passes, one walk, and a table of who can tell two runs apart (written 2026-12-30, for comment; #4035). Its [research map](reviews/15/README.md) has all other uses | before the first pass that drops a cell or a type (#3917) | text, and one small pass | each pass brings its own relation and its own walk through `eval` |
 
 ### Order
 
