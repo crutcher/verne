@@ -35,6 +35,8 @@
 --   kept, the handlers anchored if they were) is a preorder; a `frame_only` statement's step is steady
 --   (`steady-s_step`, from `FrameRun.antt`'s `stable-s_step` and `Plain.antt`'s `same-s_step`), and so are its
 --   telling, a callee's run (its caller's frame is given back) and an answer delivered in the frame (`LocalIn`).
+--   A `frame_only` statement's controls all go to the frame (`local-s_step`, by `Yields`), so `has-world-frame`
+--   asks only that each statement be `frame_only`.
 --
 -- Not here: `effect_free`, the next layer of #3911; and each statement's step for `footprint`.
 from Prim.Native.Nat use ℕ, suc, zero
@@ -78,6 +80,13 @@ from Rattle.eval.specs.Lemmas.FrameRun use Stable, stable-s_step, stable-deliver
 from Rattle.eval.specs.Lemmas.Plain use Same, same-s_step, same-deliver, same-replied
 from Rattle.eval.specs.Lemmas.Laws use catch-parts, catch-leaves
 from Rattle.eval.specs.EvalIr use catch_in, took, grant, heap_end, with_process, replied
+from Rattle.eval.specs.EvalIr use on_called, own_or_ask, s_foreign, new_m, s_call_with, s_rhs_with, read_m, local_step, plain_m, Called, ready, to_ssa, to_place
+from Rattle.eval.specs.Monad use bind, traverse
+from Rattle.facts.specs.Lemmas.State use map_step
+from Rattle.eval.specs.Foreign use Request, call_request
+from Rattle.eval.specs.Store use defs_of, heap_of
+from Rattle.ir.specs use Foreign
+use Rattle.eval.specs.PointerCells as ptrs
 
 -- ---- nothrow
 
@@ -701,3 +710,75 @@ has-world {S = S} fa bs B steps =
       let g : Steady t.0 x.1.0 = step_with-steady fa r bs b i st t (steps b i st t h.0 e).0 (steps b i st t h.0 e).1 in
       let c = caught-steady x (g.1 h.2) in
       after-world fa bs B b s i (caught x) h.0 (c.0 ∙ g.0 ∙ h.1) c.1)
+
+-- ---- A `frame_only` statement's controls go to the frame
+
+-- A step's value, when it has one, in `X`.
+abbrev pub Gives : {A : Type 0} → (A → Type 0) → Step A → Type 0
+Gives X (done a) = X a
+Gives X (stop y) = Unit {0}
+
+-- Every value an action gives is in `X`.
+abbrev pub Yields : {A : Type 0} → (A → Type 0) → MS Machine A → Type 0
+Yields X k = (m : Machine) → Gives X (k m).0
+
+gives-step : {A B : Type 0} (X : B → Type 0) (x : Step A × Machine) (h : A → MS Machine B)
+    → ((a : A) (t : Machine) → Gives X (h a t).0) → Gives X (bind_step x h).0
+gives-step X (done a, t) h hh = hh a t
+gives-step X (stop y, t) h hh = tt
+
+pub yields-bind : {A B : Type 0} (X : B → Type 0) (k : MS Machine A) (h : A → MS Machine B) → ((a : A) → Yields X (h a)) → Yields X (bind k h)
+yields-bind X k h hh m = gives-step X (k m) h hh
+
+gives-plain : (x : Step Control) → Gives LocalIn (map_step plain x)
+gives-plain (done c) = tt
+gives-plain (stop y) = tt
+
+-- A local step's control is plain.
+pub yields-plain : (k : MS Machine Control) → Yields LocalIn (plain_m k)
+yields-plain k m = gives-plain (k m).0
+
+local-on_called : (d : Dest) (c : Called) → local_dest d ≡ true → Yields LocalIn (on_called d c)
+local-on_called d (ready v) l = yields-plain (deliver d v)
+local-on_called d (enter k fr) l = λ m. l
+local-on_called d (Rattle.eval.specs.EvalIr.asked q) l = λ m. l
+
+local-own_or_ask : (d : Dest) (o : Option Outcome) (q : Request) → local_dest d ≡ true → Yields LocalIn (own_or_ask d o q)
+local-own_or_ask d (some o) q l = yields-plain (replied d o)
+local-own_or_ask d none q l = λ m. l
+
+local-s_foreign : (f : Foreign) (d : Dest) (vs : List Value) → local_dest d ≡ true → Yields LocalIn (s_foreign f d vs)
+local-s_foreign f d vs l m = local-own_or_ask d (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+  (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) l m
+
+local-new : (j : ℕ) (vs : List Value) → Yields LocalIn (new_m j vs)
+local-new j vs m = grind
+
+-- **A `frame_only` statement's step** sends its controls to the frame: a statement's value, or a slot.
+pub local-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → frame_only st ≡ true → Yields LocalIn (s_step bs ci j st)
+local-s_step bs ci j (julia (ir.call xs)) fo = yields-bind LocalIn (s_call_with bs ci xs) _ (λ c. local-on_called (to_ssa j) c refl)
+local-s_step bs ci j (julia (ir.assign x r)) fo = yields-bind LocalIn (s_rhs_with bs ci r) _ (λ c. local-on_called (to_place x) c fo)
+local-s_step bs ci j (julia (ir.foreign_call f xs)) fo = yields-bind LocalIn (traverse (read_m ci) xs) _ (λ vs. local-s_foreign f (to_ssa j) vs refl)
+local-s_step bs ci j (julia (ir.foreign_global e x)) fo = yields-bind LocalIn (read_m ci x) _ (λ v m. refl)
+local-s_step bs ci j (julia (ir.new_struct xs)) fo = yields-bind LocalIn (traverse (read_m ci) xs) _ (λ vs. local-new j vs)
+local-s_step bs ci j (julia other) fo = yields-plain (local_step bs ci j other)
+
+-- A step's telling gives the step's value, or a write's failure.
+pub told_m-gives : {S A : Type 0} (X : A → Type 0) (fa : Answers S) (k : MS Machine A) (ms : Machine × S) → Yields X k → Gives X (told_m fa k ms).0
+unfolding told_m
+told_m-gives X fa k ms h =
+  elim (failure (bd.tell_all fa.1 ms.1 (trace_m (k (quiet_m ms.0)).1)).0)
+    as (λ o. failure (bd.tell_all fa.1 ms.1 (trace_m (k (quiet_m ms.0)).1)).0 ≡ o → Gives X (told_m fa k ms).0) [
+    | none ↦ λ e. rw (e) (h (quiet_m ms.0))
+    | some y ↦ λ e. rw (e) tt
+  ] refl
+
+-- **`world_stable` from `frame_only` alone:** bodies `B` each of whose statements keeps to its frame keep the
+-- frame's version from any anchored start (`has-world`, its controls' destinations by `local-s_step`).
+pub has-world-frame : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (B : Code → Type 0)
+    → ((b : Code) (i : ℕ) (st : XStmt) → B b → stmt_at b i ≡ some st → frame_only st ≡ true)
+    → Has fa bs (λ b s. B b × Anchored s.0) WorldStable
+has-world-frame fa bs B fo =
+  has-world fa bs B (λ b i st t p e.
+    (fo b i st p e,
+     λ c d. subst (Gives LocalIn) d (told_m-gives LocalIn fa (s_step bs b i st) t (local-s_step bs b i st (fo b i st p e)))))
