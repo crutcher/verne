@@ -212,17 +212,18 @@ simulation was by `plain_walk`; since #3710 it is by `Catching.antt`'s `around`.
 
 ## Exported lemmas (`lemmas/Replies.antt`, `lemmas/Catching.antt`, `lemmas/Listing.antt`, #3710, #3844)
 
-Code run under two streams of replies. One is to its writes (`Binding.stream`), event `k` of the trace answered by
-reply `k`. The other is to its asks of the foreign binding (`Foreign.feed`): an ask leaves no event, so that stream
-is consumed, and a `Heard` is a machine with the replies still left of it. Past its end `Refusing` answers.
+Code run under any binding (`fa : Answers S`, #3852): what it answers to the writes, and to the asks of the foreign
+binding, each from its state `S`. A `Heard S` is a machine beside that state. Two streams of replies are one such
+binding (`Eval.streams`): `Binding.stream` to the writes and `Foreign.feed` to the asks, past whose ends every write is
+written and `Refusing` answers.
 
 | Name | Says |
 |---|---|
-| `heard_step ws ci i st m` | One statement's step: a write of its own that the stream fails throws from it (`Binding.fails_since`), and an ask of its own takes the next reply. `step_with-heard`: the recursion's driver through both streams runs it so. `heard-refusing`: with no reply left, it is the step under `Refusing`. |
+| `heard_step fa ci i st m` | One statement's step: a write of its own that the binding fails throws from it (`EvalIr.told_since`: what the trace gained, told), and an ask of its own takes the binding's reply. `step_with-heard`: the recursion's driver through `fa` runs it so. `told_m-since`: the machine's telling is `told_since`. |
 | `Foreign.feed-fits`, `feed-pointer`, `feed-keeps`, `feed-blind`, `feed-replay` (`specs/Foreign.antt`) | A stream of replies keeps the laws of a foreign binding. The stream's answer to a version ask doesn't depend on the version asked with; a run's answers, given again as a stream, are given again, whatever versions it asks with. |
-| `above ws d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
-| `around ws ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
-| `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, with the replies past its trace left, and the same replies to asks. |
+| `above fa d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
+| `around fa ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
+| `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, the binding left in the same state. |
 | `run-more` | A run that ended, its result not `out_of_fuel`, ends the same with more fuel. |
 | `run-listed` (`lemmas/Listing.antt`) | A root's run under any lawful bindings is its run under the lists of the replies that they gave, whatever replies follow in them. |
 
@@ -498,6 +499,16 @@ asks): `Rattle.eval.specs.Lemmas.TreeStreams`.
 |---|---|
 | `told-streams`, `told-streams-nil` | A print told to the streams, the replies past event `k` left: the failure `Binding.fails` gives by position, the trace with the write, and the replies past it. Under no replies, none fails. |
 | `feed-world-n`, `feed-resolve-n`, `feed-address-n` | An ask that isn't an allocation keeps the count the binding answers an allocation from. |
+
+## Exported lemmas (`lemmas/SameAnswers.antt`, #3852)
+
+One run through two bindings that answer alike: `Rattle.eval.specs.Lemmas.SameAnswers`. Its parameters are `fa : Answers S`,
+`fb : Answers T` and `h : S → T`, such that `fb` from `h s` replies as `fa` from `s` and goes on from `h`'s next state.
+
+| Name | Says |
+|---|---|
+| `tell_all-same`, `answered-same`, `control-same`, `heard_step-same`, `run_from-same`, `eval_ir_under-same` | A code's run through `fb` from `h s` is its run through `fa` from `s`: the same result and process, `h` of the state left. |
+| `bare`, `no-replies` | The streams with no reply left (`Eval.streams` from `bare n`) are the refusing binding from the count `n`. So a program's run (`eval_ir`) is a run under the streams. |
 
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
 
