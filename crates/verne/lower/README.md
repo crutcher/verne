@@ -711,7 +711,21 @@ without a warning.
 `run::lower_in` borrows the bindings of the module that a statement runs in. Scope resolution
 looks for a name in them only for a possible soft-scope warning (`scopes::Known`). Closure
 naming sees all the bindings. Each lookup can still scan the whole slice. Callers with two
-lists of names can use `run::lower_stmt_warns`, which shares the same lowering code.
+lists of names can use `run::lower_stmt_warns`, which shares the same lowering code. Both give a
+`run::Lowered` (`code`, `bodies`, `warns`, `defines`, `naming`).
+
+**The front phases as types (#4054, layer 2; ADR 0013; `specs/Phases.antt`).** Each phase and pass is a
+unit type with one `run`, whose contract is one spec function:
+- `ExpanderPhase::run(e)` (`ph.expander`) is the source step (`source`); `to_expr` calls it. Its result is
+  an `Expanded`, which only it makes outside this crate. The module step, `in_module`, is still applied
+  per statement by the drivers that run a module's source, and the statement runner still takes `Expr`:
+  `lower_in` and `lower_stmt_warns` wrap a statement of an expanded program with the crate's own
+  `Expanded::within`.
+- `run::LowererPhase::run(known, others, g, k, e)` (`ph.lowerer`) calls `DesugarLowererPass::run`
+  (`ds.desugar`), `ScopeLowererPass::run` (`sc.resolve`), `ClosureLowererPass::run` (`cl.named`, only when
+  the statement defines something) and `LinearizeLowererPass::run` (`lw.lower_at`, `lw.defs_at`), then
+  numbers the code. `ph.lowerer` is `Run`'s functions gathered (`rn.lower_stmt`, `rn.stmt_bodies`,
+  `rn.stmt_warns`, `rn.stmt_gen`), so `lower-refines` is stated once, over their composition.
 
 **Base's own source (#2065, `specs/BaseSource.antt`).** `base_source::run_base` runs a file of Julia source
 as Base's, from a new process: the small prelude's methods, which a program then runs after
