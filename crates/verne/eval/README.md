@@ -263,6 +263,17 @@ A call through a global that holds a function no builtin runs (E4 layer 3b): the
 | `apply-fn`, `probe-types`, `s_fn-fn`, `user-call-fn`, `call-fn` | Dispatch's call of a function (`s_apply`, `s_fn`), and a call of Main's global that reads one whose declaration no builtin has (`op_decl` false), end so. |
 | `bound_reading`, `bound_readings`, `reads-defined`, `reads-typesonly` | Readings of bindings alone (no lookup) find the same in processes with the same `defined`, so a call that only interns types, grows the heap or tells keeps a mark's readings. |
 
+## Exported lemmas (`lemmas/Dispatching.antt`, #3914)
+
+A call that dispatch runs one method for (E4 layer 4, option A of the note on #3914): a mark's `calls_entry` reading (`Marks`' `calls_one`) that holds pins a call of a Main global on literal arguments. The call's type is interned already, dispatch at the frame's world runs the entry, and the entry has a Stage A signature (no static parameters). So the call enters a body in its first frame or stops with a refusal, and leaves the machine as it was. It never ends in a `MethodError`.
+
+| Lemma | What it says |
+|---|---|
+| `OneFacts`, `calls-facts`, `calls-type`, `calls-store`, `stage-statics`, `runs_entry-runs` | What a `calls_one` that holds says, in `s_apply`'s terms: the call's type `ct` with the store as it was, the store's guards, `Runs j`, and static parameters that intern nothing. |
+| `EntryAt`, `OneEnd`, `oneend-of` | A pinned call's result: a body entered (`body_at` gives it; it takes the values, `args_for`; its first frame, at the caller's world, no handler open), or a stop no handler catches; the machine as it was either way. |
+| `one-apply`, `one-probe`, `one-fn` | `s_apply`, `probe` and `s_fn` of a pinned call. |
+| `literals`, `traverse-literals`, `entry_of-fn`, `one-call` | A call statement whose arguments are all literals: `one-call` gives the function the global holds and the pinned call's `OneEnd`. |
+
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
 What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.
