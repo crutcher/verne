@@ -24,7 +24,7 @@ pass's), or for the labelled linear form, which is `ir::linear`'s.
 | `XCode` | The stage's code (`specs.XCode`): `code: Vec<XStmt>`, `CodeInfo`'s other fields as they are (`slotnames`, `nargs`, `isva`, `site`), and `facts: Facts` (#4054). |
 | `Facts` | The analyses' results on one code (`specs.Facts`, #4054, layer 3; docs/design/phase-reification.md, 3.4): one `Option` an analysis of semantics' `phases::Analysis`, `None` when it wasn't computed or a transform dropped it: `effects` (the marks, #3912) and `tail_position` (the places of the calls in tail position). `Facts::none()` has none. |
 | `Mark` | What is proved of a body (`specs.Mark`, #3912, layer E3 of #3687): its `effects`, why (`basis`), the regime it holds under (`rely`), the `world` its proof read at, and what the proof read there (`reads`). A body's marks are its `facts.effects`. |
-| `Effect`, `Rely`, `Basis` | A mark's parts, by name: an effect of eval's effect record (`Nothrow`, `Quiet`, `EffectFree`, `HeapKept`, `Footprint`, `WorldStable`, `HandlersKept`); a regime (`Lawful`, `AllWrote`); a basis (`Proved`; #3913 adds claimed notes). What each says of a run is eval's. |
+| `Effect`, `Rely`, `Basis` | A mark's parts, by name: an effect of eval's effect record (`Nothrow`, `Quiet`, `EffectFree`, `HeapKept`, `Footprint`, `WorldStable`, `HandlersKept`); a regime (`Lawful`, `AllWrote`); a basis (`Proved`; what a program only claims is a `Note`, [below](#notes-a-bodys-annotations-as-claims-srcnotesrt-3913)). What each says of a run is eval's. |
 | `Reading` | One thing a mark's proof read, with what it found, to be found again at a frame's world: `LookedUp(ct, entries)`, a method lookup (the call's type, a Stage A handle, as `dispatch` takes it) and the method table's entries it found, by index (none: a failed lookup; more than one: an ambiguity; an entry is never rewritten, so its index names one body for good); `ReadGlobal(module, name, first)`, a global and the first world of the partition found (none: a failed read). A mark keyed by a world alone would survive a callee's redefinition (#3707). |
 | `embed(ci)` | `CodeInfo` into the stage's IR, equal to `specs.embed`: each statement as `Julia`, the other fields moved. Linear, and copies no statement. |
 | `embed_all(cs)` | A program's method bodies into the stage's IR, equal to `specs.embed_all`: each embedded, in order. |
@@ -58,8 +58,12 @@ they claim is kept beside it, unproved:
 | `codes_of(xs)` | The code alone, as a run takes it. |
 
 The notes are beside `XCode` and not in it. An evaluator takes `XCode`, so that no run reads a note holds by type,
-and a proof about a run needs no case for one. What is proved of a body (#3912) can be put into `XCode` or beside
-it; a note doesn't change for it.
+and a proof about a run needs no case for one.
+
+Nor are they among `XCode`'s `facts` (#4054). A fact is an analysis's result: true of the code (`SoundFacts`),
+dropped by a transform that doesn't keep it (`keep_only`), and computed again when it is asked for. A claim comes
+from the source: it may be false, and once dropped no analysis finds it again. The two meet in a verdict (#3920): a
+claim is proved by a mark in `facts.effects`, and the note stays as it was.
 
 `lemmas/Notes.antt`: `erase_noted-noted` and `erase_noted_all-noted_all` (dropping the notes gives lowering's
 code back), `codes_of-noted_all` (the code beside them is `embed_all`'s), `noted_all-at` (body `b`),
