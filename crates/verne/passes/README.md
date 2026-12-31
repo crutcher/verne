@@ -27,11 +27,13 @@ every transform here is to prove, so passes chain.
 | `tail_at(x, p)` | Whether statement `p` (from 1) of `x` is a call in tail position, equal to `specs.tail_at`: a call whose value goes to `%p`, after which the walk from `p + 1`, bounded by the body's length, meets only moves of a carrier of the value (`%q = x`), `goto`s, and then a `return` of a carrier. Anything else (a call, a store to a slot or a global, `GotoIfNot`, `enter`, `leave`, `new`) ends the walk: not tail. Linear in the body. |
 | `tail_sites(x)` | Every statement of `x` that `tail_at` finds, in order, equal to `specs.tail_sites`: the result the tail-position analysis is to store (layer 7). |
 | `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its rows, each under any lawful reply, at `w`, reading nothing: `world_stable` when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned); `quiet` and `effect_free` when every statement acts on the frame alone (`pure_frame`: a move, a branch, a `return`, a slot's write, or a call of the builtin table's, `===`, `!==` and `tuple`, by Core's or Base's name). Each mark is sound (`infer-sound`). |
+| `defined_slots(x)` | Definite assignment (`DefinedSlotsAnalyzerPass`, `specs/Defined.antt`): before each statement of `x`, in order, the slots (each from 0) defined on every way there. A must-analysis: the arguments' slots at entry, a store to a slot defines it, a `newvar` clears it, a join keeps what every way in defines, a `try`'s catch block nothing; sweeps in statement order until one shrinks nothing, at most one more than the body has statements. The result is kept only if `check` passes it, else it is empty, so it is a certificate whatever the search does (`defined-check`). Effect inference `needs` it. |
+| `check(x, r)` | Whether `r` is a certificate for `x` (`df.check`): the entry's set within the arguments' slots, and every edge's target set within what its source's set and statement give. Linear in the edges. |
 | `prepare(s, p, w, c)` | `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code under `s`'s options, in process `p` at world `w` (`mg.prepare`). Every fact of its result is sound (`prepare-sound`, no premise); with no transform on, its statements are `embed`'s (`prepare-code`). |
-| `require(s, p, w, a, x)` | Analysis `a`'s result on `x` (`mg.require`): the cached one, or a run in context `(p, w)` cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
+| `require(s, p, w, a, x)` | Analysis `a`'s result on `x` (`mg.require`): first the analyses `a` needs (semantics' `needs`, each if planned), then the cached one, or a run in context `(p, w)` cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
 | `AnalyzerPhase::run(s, p, w, x)` | `require` for each analysis homed in `AnalyzerPhase` (`mg.analyze`). |
 | `OptimizerPhase::run(s, p, w, x)` | Each transform that is on (none exists yet), then `require` for each analysis in `at_exit`, so the evaluator finds every fact it requires (`optimize-exit`). |
-| `apply(t, x)` | A transform's step (`mg.apply`): its rewrite, then `keep_only` of what it `preserves` (`apply-drops`). No transform exists yet. |
+| `apply(t, x)` | A transform's step (`mg.apply`): its rewrite, then `keep_only` of what it keeps (`mg.kept`: what it `preserves` whose needs it preserves too, `kept-needs`; `apply-drops`). No transform exists yet. |
 | `Carrier` | Where the call's value is known to be (`specs.Carrier`): an SSA value. Not yet a local slot: a frame too short for a slot loses its write, and the read after it throws `UndefVarError` where a tail call would have returned the value, so slots wait for a proved frame shape (#1697). |
 
 The specs (`specs/Lib.antt`) give the walk as RFC 13's table: `walk_step` for one statement, `tail_walk`
@@ -72,7 +74,8 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 | `prepare-sound` | `SoundFacts Sound (prepare s cx c)` for every `s`, `cx` and `c`: the premise an evaluator feature needs (`SoundProgram`). Built from `embed-sound`, `require-sound`, `apply-sound` and the phases' `-sound` lemmas. |
 | `optimize-exit` | Every analysis in `at_exit s` has its result in `optimize s x`. |
 | `optimize-none`, `prepare-code` | With no transform on, the optimizer and `prepare` change no statement. |
-| `apply-drops` | A fact a transform doesn't preserve is gone after its step. |
+| `apply-drops`, `kept-needs` | A fact a transform doesn't preserve is gone after its step; a fact it keeps rests only on facts it preserves. |
+| `check-nil`, `defined-check` (`lemmas/Defined.antt`) | The empty result is a certificate, so the defined slots' result always is. |
 | `require-has`, `require-keeps`, `code-require` | `require` leaves a planned analysis's result, keeps every other known one, and changes no statement. |
 
 ## What is proved, and what is open
