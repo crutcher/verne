@@ -799,7 +799,7 @@ fn only_assigned_globals_are_known() -> u8
         globals.push(global_of(b"a".to_vec(), untyped(Some(Value::Int(1)))));
         globals.push(global_of(b"d".to_vec(), BindingKind::Declared));
         globals.push(global_of(b"c".to_vec(), BindingKind::Constant(Value::Int(1))));
-        globals.push(global_of(b"p".to_vec(), BindingKind::Imported(1, b"p".to_vec(), true)));
+        globals.push(global_of(b"p".to_vec(), BindingKind::Imported(1, b"p".to_vec(), true, Some(b"Base".to_vec()))));
         globals.push(global_of(b"b".to_vec(), untyped(Some(Value::Nothing))));
         let mut want: Vec<Vec<u8>> = Vec::new();
         want.push(b"a".to_vec());
@@ -2625,14 +2625,14 @@ fn file_named<'a>(files: &[(&[u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> 
 
 /// A program begun to load (#2355), run by evaluator `root` `n` moves at a time, each `include("path")`
 /// it stops before served from `files`: the file run as a program of its own in the process, then the
-/// includer resumed with its last value. The ending and every event, in order; `None` for a file not
-/// among `files`, or a source that doesn't parse.
+/// includer resumed with its last value. Record each file request before looking for its text.
+/// Return the ending and every event, or `None` for a missing file or a source that fails to parse.
 #[partial]
-fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files: &[(&[u8], &[u8])]) -> Option<(lower::run::Ended, Vec<Event>)> {
+fn run_loading(base: &Process, root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files: &[(&[u8], &[u8])], requests: &mut Vec<Vec<u8>>) -> Option<(lower::run::Ended, Vec<Event>)> {
     use lower::run::{advance, begin_program_loading, resume, take_trace, Ended, Going};
     let mut events: Vec<Event> = Vec::new();
     let mut outer: Vec<lower::run::Running> = Vec::new();
-    let mut now = begin_program_loading(root, fuel, parse_top(main)?, eval::process::start());
+    let mut now = begin_program_loading(root, fuel, parse_top(main)?, base.clone());
     loop {
         let mut taken = take_trace(&mut now);
         events.append(&mut taken);
@@ -2640,6 +2640,7 @@ fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files:
             Going::More(r) => now = r,
             Going::Needs(lower::run::Load::Package(_), _, _, _) => return None,
             Going::Needs(lower::run::Load::File(path), _, r, p) => {
+                requests.push(path.clone());
                 let top = parse_top(file_named(files, &path)?)?;
                 outer.push(r);
                 now = begin_program_loading(root, fuel, top, p);
@@ -2664,12 +2665,13 @@ fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files:
 /// Whether a program whose `include`s are served from `files` does what `inlined` does, the files' text
 /// in place of each `include` (#2355): the same ending and the same events, in order.
 #[partial]
-fn loads_as_inlined(root: eval::eval_ir::Root, n: u64, main: &[u8], files: &[(&[u8], &[u8])], inlined: &[u8]) -> bool {
+fn loads_as_inlined(base: &Process, root: eval::eval_ir::Root, n: u64, main: &[u8], files: &[(&[u8], &[u8])], inlined: &[u8]) -> bool {
     let Some(whole) = parse_top(inlined) else {
         return false
     };
-    let (ended, p, _) = lower::run::run_program_at(500, whole);
-    match run_loading(root, 500, n, main, files) {
+    let (ended, p, _) = lower::run::run_program_from_by(root, 1000000, whole, base.clone());
+    let mut requests = Vec::new();
+    match run_loading(base, root, 1000000, n, main, files, &mut requests) {
         Some((x, events)) => (x == ended) & (events == p.trace),
         None => false,
     }
@@ -2684,6 +2686,7 @@ fn includes_run_as_inlined() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    let base = lower::base_source::base_process();
     Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
         let files: [(&[u8], &[u8]); 4] = [
             (b"a.jl", b"y = 2\nprintln(\"in a\")\n"),
@@ -2703,9 +2706,65 @@ fn includes_run_as_inlined() -> u8
         for (main, inlined) in &cases {
             for root in &roots {
                 for n in &[1u64, 7, 1000000] {
-                    if !expect_that_pure!(log, loads_as_inlined(*root, *n, main, &files, inlined), eq(true)) {
+                    if !expect_that_pure!(log, loads_as_inlined(&base, *root, *n, main, &files, inlined), eq(true)) {
                         log.note(b"program", &quoted(main));
                     }
+                }
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
+/// Only a call of this module's own loader asks for a file (#3029). Start with Base so that Main
+/// and an ordinary module really have that value. Record requests even if the run later fails.
+#[test]
+#[partial]
+fn include_requests_follow_the_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    use lower::run::Ended;
+    let base = lower::base_source::base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let files: [(&[u8], &[u8]); 1] = [(b"x.jl", b"x = 5\n")];
+        // Source, number of requests, stdout, refusal code (zero for success).
+        let cases: [(&[u8], usize, &[u8], u32); 12] = [
+            (b"module A\nend\nbaremodule B\nusing Base\nimport ..A: include\ninclude(\"x.jl\")\nend\n", 0, b"", 5),
+            (b"baremodule B\nusing Base\ninclude(path) = println(\"mine\")\ninclude(\"x.jl\")\nend\n", 0, b"mine\n", 0),
+            (b"baremodule B\nusing Base\ninclude(\"x.jl\")\nend\n", 0, b"", 2500),
+            (b"f(path) = println(\"mine\")\nconst include = f\ninclude(\"x.jl\")\n", 0, b"mine\n", 0),
+            (b"module B\ninclude(\"x.jl\")\nend\nprintln(B.x)\n", 1, b"5\n", 0),
+            (b"module A\nend\nbaremodule B\nusing Base\nusing ..A: include\ninclude(\"x.jl\")\nend\n", 0, b"", 5),
+            (b"module A\nend\nmodule B\nconst include = Main.A.include\ninclude(\"x.jl\")\nend\n", 0, b"", 5),
+            (b"include(\"x.jl\")\nf(path) = println(x)\nconst include = f\ninclude(\"x.jl\")\n", 1, b"5\n", 0),
+            (b"module A\nf(path) = println(\"mine\")\nconst include = f\nend\nbaremodule B\nusing Base\nimport ..A: include\ninclude(\"x.jl\")\nend\n", 0, b"mine\n", 0),
+            (b"module B\nf(path) = println(\"mine\")\nconst include = f\ninclude(\"x.jl\")\nconst include = Base.IncludeInto(B)\ninclude(\"x.jl\")\nend\nprintln(B.x)\n", 1, b"mine\n5\n", 0),
+            (b"Base.include(Main, \"x.jl\")\n", 0, b"", 4011),
+            (b"f() = include(\"x.jl\")\nf()\n", 0, b"", 5),
+        ];
+        for root in &[eval::eval_ir::Root::Machine, eval::eval_ir::Root::Recursion] {
+            for (main, count, out, code) in &cases {
+                let mut requests: Vec<Vec<u8>> = Vec::new();
+                let got = run_loading(&base, *root, 1000000, 7, main, &files, &mut requests);
+                let mut ok = expect_that_pure!(log, requests.len(), eq(*count));
+                for path in &requests {
+                    ok = ok & expect_that_pure!(log, path.clone(), eq(b"x.jl".to_vec()));
+                }
+                ok = ok & expect_that_pure!(log, got.is_some(), eq(true));
+                if let Some((end, events)) = got {
+                    let mut wrote = Vec::new();
+                    eval::process::stdout_of(&events, &mut wrote);
+                    ok = ok & expect_that_pure!(log, wrote, eq(out.to_vec()));
+                    let refusal = match end {
+                        Ended::Ran(Outcome::Ok(_)) => Some(0u32),
+                        Ended::Ran(Outcome::Thrown(Exception::Refused(n))) => Some(n),
+                        _ => None,
+                    };
+                    ok = ok & expect_that_pure!(log, refusal, eq(Some(*code)));
+                }
+                if !ok {
+                    log.note(b"program", &quoted(main));
                 }
             }
         }
@@ -2789,7 +2848,8 @@ fn stops_before_using_a_package() -> u8
                     log.note(b"program", &quoted(main));
                 }
             }
-            expect_that_pure!(log, first_load(root, b"include(\"a.jl\")\n") == Some(Load::File(b"a.jl".to_vec())), eq(true));
+            // Without the prelude even Main has no `include`.
+            expect_that_pure!(log, first_load(root, b"include(\"a.jl\")\n") == None, eq(true));
             expect_that_pure!(log, first_load(root, b"using Core, Base\nmodule M\nend\nusing .M\n") == None, eq(true));
             expect_that_pure!(log, first_load(root, b"import Base: +, Core.Int64\nmodule M\nend\nimport .M: x\n") == None, eq(true));
         }
