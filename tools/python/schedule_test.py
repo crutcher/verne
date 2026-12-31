@@ -834,8 +834,9 @@ class ScheduleTest(unittest.TestCase):
         return schedule.parse_comment(body, "crutcher", id, at)
 
     def claimed(self, ref):
-        return schedule.claimed_comment(f"crutcher/{ref}", schedule.datetime.datetime(
-            2026, 12, 30, tzinfo=schedule.datetime.timezone.utc))
+        # The lease runs 30 days past now: a fixed date (it was 2026-12-30) let the hand-offs that
+        # tests place a day or so before now fall after it, once the clock passed it.
+        return schedule.claimed_comment(f"crutcher/{ref}", schedule.utcnow() + schedule.datetime.timedelta(days=30))
 
     def test_actuals_sum_each_claim_to_its_last_hand_off(self):
         a, b = self.claimed("aaaaaa"), self.claimed("bbbbbb")
