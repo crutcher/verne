@@ -6,6 +6,8 @@ const SETTINGS = [
   "consistent", "effect_free", "nothrow", "terminates_globally", "terminates_locally", "notaskstate",
   "inaccessiblememonly", "noub", "noub_if_noinbounds", "consistent_overlay", "nortcall",
 ];
+// The functions that a program adds a method to.
+const ADDED = ["getproperty", "convert", "indexed_iterate", "isequal", "BigFloat", "rem", "Int", "getindex", "rationalize"];
 const root = `${import.meta.dir}/../../..`;
 const [names = "", ...lines] = readFileSync(`${root}/tests/effects/marks-1.14.0-rc2.tsv`, "utf8").trimEnd().split("\n");
 const rows = lines.map((l) => {
@@ -34,7 +36,7 @@ test("each row is a place, its claims in order, and a verdict", () => {
     expect(reach, at).toContain(r.reach);
     for (const f of r.failed) {
       expect(r.claims, at).toContain(f.setting);
-      expect(["alone", "convert", "getproperty", "indexed_iterate"], at).toContain(f.needs);
+      expect(["alone", ...ADDED], at).toContain(f.needs);
     }
   }
   expect(new Set(rows.map((r) => [r.file, r.line, r.fn, r.types, r.on].join("\t"))).size).toBe(rows.length);
@@ -43,8 +45,8 @@ test("each row is a place, its claims in order, and a verdict", () => {
 test("the counts are the README's", () => {
   const n = (f: (r: (typeof rows)[number]) => boolean) => rows.filter(f).length;
   const only = (x: string) => n((r) => r.failed.length > 0 && r.failed.every((f) => f.needs === x));
-  expect(["proved", "refuted", "open"].map((s) => n((r) => r.state === s))).toEqual([5, 68, 125]);
-  expect(n((r) => r.reach === "C")).toBe(23);
-  expect(n((r) => r.failed.some((f) => f.needs === "alone"))).toBe(16);
-  expect(["getproperty", "convert", "indexed_iterate"].map(only)).toEqual([49, 2, 1]);
+  expect(["proved", "refuted", "open"].map((s) => n((r) => r.state === s))).toEqual([5, 85, 108]);
+  expect(n((r) => r.reach === "C")).toBe(19);
+  expect(n((r) => r.failed.some((f) => f.needs === "alone"))).toBe(24);
+  expect(ADDED.map(only)).toEqual([49, 5, 1, 1, 1, 1, 1, 1, 1]);
 });
