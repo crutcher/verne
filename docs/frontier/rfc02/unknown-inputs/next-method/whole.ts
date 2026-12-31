@@ -21,7 +21,7 @@ export function complete(source: string, mod: string) {
   const type = part(source, /^abbrev pub plain : .+ → Option (\w+)$/m);
   const output = part(source, /^pub measured .+\n +→ plain f .+ ≡ some z → (.+)$/m)
     .replace("moves f ", "moves 0 ").replace(") z (moved", ") (answer " + variables + ") (moved");
-  const imports = source.split("\n").filter(l => l.startsWith("from ") && !l.startsWith("from std.Bool "));
+  const imports = source.split("\n").filter(l => l === "use julia.State as S" || l.startsWith("from ") && !l.startsWith("from std.Bool "));
   imports.push("from std.Bool use Bool, cond, true, false");
   imports.push("from unknown." + mod + " use plain, moves, measured, Post" +
     (type === "Answer" ? ", Answer, " + [...source.matchAll(/^  (\w+) : .*→ Answer$/gm)].map(m => m[1]).join(", ") : ""));

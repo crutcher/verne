@@ -78,9 +78,14 @@ if (existsSync(join(here, "VERDICTS.tsv"))) {
     for (const c of cells(await Bun.file(join(here, "VERDICTS.tsv")).text()).slice(1))
         verdicts.set(key(c[0], c[1], c[2], c[3], +c[4]), { hash: c[5], state: c[6], predicted: c[7], by: c[8], note: c[9] ?? "" });
 }
+// For which arguments a promise holds, and what that rests on. Like a verdict, only for the text it was found for.
+interface Holds { hash: string; when: string; by: string }
+const holds = new Map<string, Holds>();
+for (const c of cells(await Bun.file(join(here, "HOLDS.tsv")).text()).slice(1))
+    holds.set(key(c[0], c[1], c[2], c[3], +c[4]), { hash: c[5], when: c[7], by: [c[8], c[9]].filter(Boolean).join(": ") });
 const nth = new Map<string, number>();
 const used = new Set<string>();
-const header = ["file", "line", "function", "types", "on", "promise", "takes", "C", "methods", "state", "by", "note", "predicted", "text", "marks"];
+const header = ["file", "line", "function", "types", "on", "promise", "takes", "C", "methods", "state", "by", "note", "predicted", "text", "marks", "holds when", "rests on"];
 const rows = texts.map(t => {
     const k0 = key(t.file, t.name, t.types, t.kind, 0); const n = (nth.get(k0) ?? 0) + 1; nth.set(k0, n);
     const k = key(t.file, t.name, t.types, t.kind, n); const v = verdicts.get(k); used.add(k);
@@ -89,8 +94,9 @@ const rows = texts.map(t => {
     const stale = v !== undefined && v.hash !== t.hash;
     const state = v && !stale ? v.state : t.c === "only" ? "C" : "open";
     const note = stale ? `the text changed; before: ${v!.state}` : v?.note ?? "";
+    const h = holds.get(k); const fresh = h?.hash === t.hash;
     return [t.file, t.lines.join(","), t.name, t.types, t.kind, words(t.bits), takes, t.c, own.length, state, v && !stale ? v.by : "", note,
-        v?.predicted ?? "", t.hash, t.marks];
+        v?.predicted ?? "", t.hash, t.marks, fresh ? h!.when : "", fresh ? h!.by : ""];
 });
 mkdirSync(out, { recursive: true });
 await Bun.write(join(out, "TABLE.tsv"), [header, ...rows].map(r => r.join("\t")).join("\n") + "\n");
@@ -107,6 +113,7 @@ console.log(`on: ${count(r => String(r[4]))}`);
 console.log(`takes: ${count(r => String(r[6]))}`);
 console.log(`C: ${count(r => String(r[7]))}`);
 console.log(`state: ${count(r => String(r[9]))}`);
+console.log(`holds when: ${rows.filter(r => r[15] !== "").length} rows have a condition`);
 console.log(`promise never to throw: ${nothrow.length}, of these with an argument Any or Type: ${nothrow.filter(r => r[6] === "Any" || r[6] === "Type").length}`);
 console.log(`\nThe other way: ${images.length} promises in the image, ${images.length - lost.length} belong to a row`);
 lost.forEach(i => console.log(`  in the image only: ${i.file}:${i.line} ${i.kind} ${i.name} ${promise(i.bits)} ${i.sig}`));
@@ -114,6 +121,7 @@ texts.filter(t => found.get(t)!.length === 0).forEach(t => console.log(`  in the
 texts.filter(t => t.kind === "method" && found.get(t)!.length > 1)
     .forEach(t => console.log(`  ${found.get(t)!.length} methods from one mark: ${t.file}:${t.lines} ${t.name}${t.types}`));
 [...verdicts.keys()].filter(k => !used.has(k)).forEach(k => console.log(`  a verdict without a row: ${k}`));
+[...holds.keys()].filter(k => !used.has(k)).forEach(k => console.log(`  a condition without a row: ${k}`));
 
 // The marks by letters: a line of code, no comment and no string, that names a form.
 let letters = 0; const odd: string[] = [];

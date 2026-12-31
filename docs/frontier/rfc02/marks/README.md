@@ -31,6 +31,41 @@ for: when the text changes, the row says so and is open again. The proof cited f
 `table_unpack` is in [table-return](../table-return). The other files with `.antt` in the evidence aren't in
 this repository.
 
+## For which arguments does a promise hold?
+
+A row that is `open` may still be settled for the arguments that matter. `HOLDS.tsv` says so for the 46
+rows whose arguments have fixed types, and `table.ts` puts it into the last two columns: *holds when*, and
+*rests on*, which starts with the strongest kind and
+then says what that covers, and what the rest is from.
+
+| Kind | What it is |
+|---|---|
+| `proved` | a theorem on this folder's definition of Julia: for every argument of the named size the call ends, returns, leaves memory as it was, and its answer is a function of its arguments |
+| `ran` | the definition without its mark, on rc2, for the arguments that are named |
+| `read` | from the text of the definition |
+
+```
+julia --startup-file=no when/select.jl > selected.tsv   # the 46 rows
+EVAL_WORK=DIR bun when/run.ts 29 30                     # the theorem for these rows, and AnTT's check of it
+julia --startup-file=no when/unmarked.jl selected.tsv   # what the compiler finds without the mark
+julia --startup-file=no when/strings.jl selected.tsv    # the rows on strings
+julia --startup-file=no when/floats.jl selected.tsv 22  # 8, 14, 22 or 42: on every argument
+julia --startup-file=no when/edges.jl                   # hostile arguments; the same with --compile=min
+```
+
+The theorems are for one size of strings, tuples and symbols each, given in `when/probes.tsv`. A path that
+the script can't follow is left open: the proof then covers the others, and `-- Left open:` in it names the
+tests that lead there. What it can't follow, by the number of rows that it stops:
+
+| Rows | What stops it |
+|---|---|
+| 9 | a new object beside an argument that is itself an object: `cmd_gen`, `merge_names`, `diff_names`, `string`, both `repeat`, both `textwidth`, `category_abbrev` |
+| 9 | the checker's time or step limit for one normal form, mostly where bits of a word are tested: `rem_internal`, `paynehanek`, `in`, `codeunit`, `Symbol`, `moduleroot`, `category_abbrev`, `category_string`, `length` with two indices |
+| 4 | a way that ends in an error: it needs the rivals of the methods that build the error, and a theorem that says "throws" |
+| 2 | a result that is a match on a list or on a module's number: `cmp` on symbols, `fullname` |
+| 2 | order of floats: that a sum of two squares isn't below 0 (`_hypot`) |
+| 1 each | the checker rejects the script's own proof (`_checked_mul_dims`), `SimpleVector` as an argument, a constructor by its type (`Rational{T}`), the thread's random state (`rand_ptls`), memory for the check itself (`_gcd`) |
+
 ## Is it complete?
 
 The text and the running Julia are counted separately. `text.jl` parses all of `base/`; `image.jl`
@@ -56,7 +91,7 @@ didn't look inside marked functions that the body calls; the second does, and `R
 
 ## Issues
 
-- crutcher/verne#3130: a program's own `getproperty` on a type; it refutes 49 of the 68 rows that are false
+- crutcher/verne#3130: a program's own `getproperty` on a type; it refutes 49 of the 74 rows that are false
 - crutcher/verne#2889, crutcher/verne#2890, crutcher/verne#2891, crutcher/verne#3108: the others, with `fieldoffset`,
   `init_hamt` and `__unsafe_string!` in comments there
 

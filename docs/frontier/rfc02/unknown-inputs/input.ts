@@ -4,9 +4,19 @@ import { parseArgs } from "node:util";
 import { jobs, type Job } from "./catalog";
 import { fail, parse, type T, shape } from "./terms";
 
+// Types apart, by the commas outside of braces.
+export const commas = (s: string) => {
+  let depth = 0;
+  return [...s].reduce((parts, c) => {
+    depth += +(c === "{") - +(c === "}");
+    if (c === "," && !depth) parts.push(""); else parts[parts.length - 1] += c;
+    return parts;
+  }, [""]);
+};
+
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
-  options: { "float-terms": { type: "boolean" }, dispatch: { type: "boolean" }, "batch-tests": { type: "boolean" }, image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, bind: { type: "string" }, "loop-only": { type: "boolean" } },
+  options: { shapes: { type: "boolean" }, "float-terms": { type: "boolean" }, dispatch: { type: "boolean" }, "batch-tests": { type: "boolean" }, image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, bind: { type: "string" }, "loop-only": { type: "boolean" } },
 });
 export const replay = values.replay;
 export const bindings = values.bind;
@@ -15,13 +25,16 @@ export const batchTests = values["batch-tests"];
 export const floatTerms = !!values["float-terms"];
 if (floatTerms && !batchTests) fail("--float-terms requires --batch-tests");
 export const dispatch = values.dispatch;
+export const shaped = values.shapes;
+if (shaped && (!dispatch || !batchTests || replay || values.loop || values.window))
+  fail("--shapes requires --batch-tests --dispatch on a whole call");
 if (dispatch && (!values.types || !values.image || values.loop || replay || values["loop-only"]))
   fail("--dispatch needs --types and --image on a whole call");
 export const loopOnly = values["loop-only"];
 export const windowed = values.window;
 export const fun = positionals[0]!;
 export const job: Job = Object.hasOwn(jobs, fun) && !values.image && !values.source && !values.loop && !values.types
-  ? jobs[fun]! : { module: positionals[1]!, types: values.types?.split(",") };
+  ? jobs[fun]! : { module: positionals[1]!, types: values.types === undefined ? undefined : commas(values.types) };
 export const mod = positionals[1] ?? job.module;
 if (!fun || positionals.length > 2 || !mod || !/^[A-Z]\w*$/.test(mod))
   fail("use bun flatten.ts FUNCTION [Module] [--image ImageModule] [--source FILE.jl] [--line N] [--loop FUNCTION:LINE] [--window] [--types TYPE,...]");
@@ -55,7 +68,9 @@ function receiver(body: string, name: string) {
   const qualified = /\(typ typeof⟨([^⟩]+)⟩\)/.exec(body.split(";")[0]!)?.[1];
   return id(qualified ?? name);
 }
-export const number = receiver(entry, fun);
+const simpleType = shaped && /sig = named Tuple′ \(more \(typ Type⟨(\w+)⟩\)/.exec(entry)?.[1];
+export const number = simpleType ? Number(image.match(new RegExp("^" + simpleType + " = named (\\d+)", "m"))?.[1]) : receiver(entry, fun);
+export const callee = simpleType ? `typ (named ${number} empty)` : `fn ${number}`;
 export const loopNumber = loop ? receiver(text, loop[1]!) : number;
 const events = new Map([...image.matchAll(/^  adds (\S+?),? +-- (\d+)$/gm)].map(m => [m[1]!, Number(m[2])]));
 export const event = events.get(text.split(" ")[0]!)!;
@@ -66,7 +81,7 @@ export function specialize(body: string): string {
   if (imageName !== "BaseImage" && (job.cuts || job.calls))
     return body.replace(/\b(launch|delivered|Callee|Returns|through|resumed)\b/g, "$1_in image");
   return imageName === "ProgramsImage" ? body :
-    body.replace(/\b(calls|got_back|state_at|body_of|Back|start)\b/g, "$1_in image");
+    body.replace(/(?<!\.)\b(calls|got_back|state_at|body_of|Back|start)\b/g, "$1_in image");
 }
 
 // The exported method signature, never the spelling of a slot or a function,
@@ -116,7 +131,10 @@ function unbind(t: T): T { return t.op === "every" ? unbind(t.args[1]!) : t; }
 export const args: Argument[] = [];
 // A concrete signature can be checked by the definition's own dispatch
 // even when the exported method pattern has no convenient spelling.
-if (dispatch) {
+if (shaped) {
+  // The pattern can supply several parameters per argument. shapes.ts
+  // takes them apart after the image's type numbers are known.
+} else if (dispatch) {
   const kinds = { Int: "word", UInt64: "uint", "Vector{Int}": "vec", Bool: "bool", Char: "char" } as const;
   for (const [index, type] of job.types!.entries()) {
     if (!Object.hasOwn(kinds, type)) fail("unknown argument type " + type);

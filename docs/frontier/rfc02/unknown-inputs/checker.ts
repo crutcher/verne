@@ -1,5 +1,5 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { args, fun, imageName, job, mod, specialize, windowed } from "./input";
+import { args, fun, imageName, job, mod, shaped, specialize, windowed } from "./input";
 import { compact, compactCounts, fail, operators, parse, type T } from "./terms";
 
 const here = import.meta.dir, src = here + "/src/", file = src + mod + ".antt";
@@ -15,13 +15,13 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
     ["Prim.Native.Nat", ["bit_and", "bit_or", "bit_xor", "log2", "min", "suc", "zero", "ℕ"]], ["Prim.Native.Nat", ["◌%◌", "◌*◌", "◌+◌", "◌-◌", "◌/◌", "◌^◌"]], ["native.Bool", ["eqb", "leb", "ltb"]], ["std.Bool", ["Bool", "cond", "false", "true"]],
     ["julia.Bits", job.compact ? [] : ["low_zeros", "high_zeros"]],
     ["std.List", ["List", "[]", "◌∷◌", "reverse"]], ["std.Option", ["Option", "none", "some"]], ["std.Path", ["ap", "refl", "sym", "◌∙◌", "◌≡◌"]], ["julia.Bits", ["lifted"]],
-    ["julia.Calls", ["Next"]], ["julia.State", ["Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "start", "start_in", "together", ...(job.compact ? [] : ["sub"])]],
+    ["julia.Calls", ["Next"]], ["julia.State", ["made", "def", "Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "start", "start_in", "together", ...(job.compact ? [] : ["sub"])]],
     [`unknown.${imageName}`, ["image", "without_method", "exclusions"]], ["unknown.Flat", ["Back_in", "Back"]], ["unknown.Local", ["method_at", "specialized", "body_of_in", "calls_in", "got_back_in", "state_at_in", "task_of", "with_heap", "Cells", "Rest", "body_of", "calls", "cells", "got_back", "rest_of", "state_at", "vals_of"]],
     ["unknown.Scan", ["Mark", "scan", "assume_name"]],
-    ["unknown.BranchScan", ["Batch", "branches_with"]],
+    ["unknown.BranchScan", ["Batch", "branches_layout", "branches_with"]],
     ["unknown.FloatTerms", ["fp_word", "fp_test"]],
     ["julia.Names", [...new Set([...body.matchAll(/\b(?:fp_word image\.defs|fp_test) (\w+) /g)].map(m => m[1]!))]],
-    ["julia.Known", ["UInt64"]], ["julia.Rivals", ["checked"]], ["julia.Rows", ["runs"]],
+    ["julia.Known", ["UInt64", "UInt8", "String"]], ["julia.Rivals", ["checked"]], ["julia.Rows", ["runs"]],
     ["julia.Lists", ["each"]], ["julia.Types", ["looked_up"]], ["unknown.Local", ["now_in"]],
     ["unknown.LotRecorded", ["field", "recorded", "InstalledAt"]],
     ["julia.Run", ["lasts"]], ["julia.Choice", ["ours"]], ["unknown.BaseErrors", ["M", "call", "checked_abs", "both"]],
@@ -41,7 +41,7 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
 
 function source(body: string) {
   const b = specialize(body);
-  return uses(b) + (b.includes("R.Tracks") ? "\nuse unknown.Return as R" : "") + "\n\n" + b;
+  return uses(b) + (b.includes("S.") ? "\nuse julia.State as S" : "") + (b.includes("R.Tracks") ? "\nuse unknown.Return as R" : "") + "\n\n" + b;
 }
 
 const lib = src + "Lib.antt";
@@ -53,7 +53,9 @@ if (previous && !previous.startsWith(banner)) fail("the output module is handwri
 
 export class ScanLimit extends Error {}
 function run(...command: string[]): string {
-  const p = Bun.spawnSync(["nice", "-n", "19", antt, ...command], { cwd: here });
+  const asking = command[0] === "nf", limit = Number(process.env.QUERY_SECONDS ?? 0);
+  const p = Bun.spawnSync(["nice", "-n", "19", antt, ...command], { cwd: here, ...(asking && limit ? { timeout: 1000 * limit } : {}) });
+  if (asking && limit && p.exitCode === null) throw new ScanLimit("AnTT time limit during scan");
   if (p.exitCode !== 0 && process.env.TRACE && process.env.EVAL_WORK) writeFileSync(process.env.EVAL_WORK + "/" + mod + ".antt", readFileSync(file));
   if (p.exitCode !== 0) {
     if (process.env.TRACE) console.error(command.join(" "), p.stderr.toString(), p.stdout.toString().slice(0, 6000));
@@ -110,7 +112,7 @@ export function generate(build: () => string, raw = false) {
   if (add) writeFileSync(lib, before + `pub mod ${mod}\n`);
   try {
     if (job.compact) compact(ask);
-    else if (args.some(a => a.kind === "char")) compactCounts(ask, 32);
+    else if (args.some(a => a.kind === "char") || shaped && job.types!.includes("Char")) compactCounts(ask, 32);
     const body = build().replace(/(?<=\S) {2,}/g, " ");
     const note = banner + " from the lowered code of `" + fun + "` and the definition's own runs.\n";
     const hand = !raw && job.invariant ? "\n-- The invariant supplied with the probes.\n" + job.invariant + "\n" : "";
