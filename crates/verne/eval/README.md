@@ -48,8 +48,9 @@ and what the binding can see (#4037).
 - [`PointerCells`](specs/PointerCells.antt) carries the handle in the pointer from `jl_value_ptr`
   and makes a cast request. [`Reflect.cast_asked`](specs/Reflect.antt) routes it to the binding.
   The recursive path uses `Reflect.cast_out`, and the machine uses `EvalIr.of_cast` and
-  `EvalIr.answered`. [`Foreign.digits`](specs/Foreign.antt) returns `(h + 1) * 2^32` for handles
-  below `2^32 - 1` and zero otherwise. `default`, `counted`, `refuse`, `poke`, and `shift` use it. `move` shifts the digits when the sum is below
+  `EvalIr.answered`. [`Foreign.digits`](specs/Foreign.antt) takes the place of the cell's region ([`Regions`](specs/Regions.antt)),
+  not the handle, and returns `(i + 1) * 2^32` for places `i` below `2^32 - 1` and zero otherwise. `counted` uses it.
+  `default`, `refuse`, `poke`, and `shift` answer 0, which is no address. `move` shifts the digits when the sum is below
   `LAST_HANDLE`, then falls back to the stock digits. `feed` may supply its own reply, and
   `ranking` forwards the request. `Foreign.addressed` adds the offset modulo 2^64 and returns an
   `Int` or `UInt`. Casting a number back uses the separate resolve request.
