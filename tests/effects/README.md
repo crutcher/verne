@@ -22,8 +22,8 @@ A line a place, tab-separated, after a line of names:
 | | Rows |
 |---|---|
 | proved | 5 |
-| refuted | 68: 16 alone, 52 only when a program adds a method (49 `getproperty` on a type, #3130; 2 `convert`; 1 `indexed_iterate`) |
-| open | 125, of which 23 rest on C |
+| refuted | 85: 24 alone, 61 only when a program adds a method (49 `getproperty` on a type, #3130; 5 `convert`; 1 each of `indexed_iterate`, `isequal`, `BigFloat`, `rem`, `Int`, `getindex`, `rationalize`) |
+| open | 108, of which 19 rest on C |
 
 `refuted` is a counterexample that ran. A setting that isn't in `fails` is open, not true. `open` is no answer: more of
 these can be false. The five proofs were made over rc1's compiled code, for the same text; they aren't in this
@@ -33,10 +33,12 @@ repository, so a verdict of Verne's has to prove them anew.
 
 `julia --startup-file=no --compile=min tests/effects/refuted.jl`, with rc2, runs a counterexample for every refuted
 row and prints file, line of the method, function, setting and need. Nothing is compiled, so no claim is used, and
-a body does what it says. The table's `fails` is this output.
+a body does what it says. The table's `fails` is this output. Two calls run in a Julia of their own: `codeunit`'s,
+which is seen only compiled, and `_gcd`'s, which doesn't end and is stopped after 20 seconds.
 
 ## How it is checked
 
 - `tools/typescript/src/effect_marks.test.ts` reads the table: its form, that only what is claimed fails, and the counts
   above.
-- By hand on 2026-12-30, on rc2: `refuted.jl` shows all 68, three runs alike.
+- By hand on 2026-12-30, on rc2: `refuted.jl` showed the 68 of that day, three runs alike. On
+  2026-12-31 it showed all 85, one run.
