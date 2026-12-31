@@ -3,7 +3,9 @@
 //! #1697), a `leave`, a `GotoIfNot`, a global store, a cycle of `goto`s (not tail).
 
 use super::defined::check;
-use super::{defined_slots, free_check, free_mark, free_reads, infer, prepare, require, tail_at, tail_sites};
+use super::{accepts, defined_slots, free_check, free_mark, free_reads, infer, link, nothrow_check, pinned_mark, pinned_reads, prepare, require, tail_at, tail_sites, valid_at};
+use eval::eval_ir::run_program;
+use eval::store;
 use eval::process::start;
 use base::values::Value;
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
@@ -374,6 +376,115 @@ fn free_check_takes_calls_its_readings_name() -> u8
         expect_that_pure!(log, free_reads(&p, 7, &bodies).len(), eq(0));
         let m = free_mark(7, names_f);
         expect_that_pure!(log, (m.effects.len(), m.world, m.reads.len()), eq((2, 7, 1)));
+        Ok(())
+    }).finish()
+}
+
+fn pins(n: u8, v: Value) -> Vec<Reading> {
+    let mut vs = Vec::new();
+    vs.push(v);
+    let mut rs = Vec::new();
+    rs.push(Reading::CallsEntry(Module::Main, name(n), vs, 0));
+    rs
+}
+
+/// `nothrow_check` (#3914, E4 layer 4c) takes a call of Main's global on literal arguments that a `calls_entry`
+/// reading names with the same literals, its value to the statement or to a slot, and refuses other values, another
+/// callee, a non-literal argument, a `read_function` reading alone, and no reading; `pinned_reads` finds none where
+/// the process binds no such global.
+#[test]
+#[partial]
+fn nothrow_check_takes_pinned_calls() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let body = code(vec![Stmt::Call(f_of(Operand::Literal(Value::Int(1)))), Stmt::Ret(Operand::Ssa(1))]);
+        let to_slot = code(vec![
+            Stmt::Assign(Target::ToSlot(2), Rhs::Call(f_of(Operand::Literal(Value::Bool(true))))),
+            Stmt::Ret(Operand::Ssa(1)),
+        ]);
+        let by_slot = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::Ret(Operand::Ssa(1))]);
+        let fn_only = vec![Reading::ReadFunction(Module::Main, name(b'f'), 0)];
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(1)), &vec![body.clone()]), eq(true));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(2)), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'g', Value::Int(1)), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Bool(true)), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&fn_only, &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&Vec::new(), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Bool(true)), &vec![to_slot.clone()]), eq(true));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(1)), &vec![body.clone(), to_slot]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(1)), &vec![by_slot]), eq(false));
+        expect_that_pure!(log, pinned_reads(&p, 7, &vec![body]).len(), eq(0));
+        let m = pinned_mark(7, pins(b'f', Value::Int(1)));
+        expect_that_pure!(log, (m.effects.len(), m.world, m.reads.len()), eq((1, 7, 1)));
+        Ok(())
+    }).finish()
+}
+
+/// Link time (#3914, E4 layer 5). In a process where `f(x::Int) = 1` is defined, the search finds the reading that
+/// pins `f(1)` to its method (#4433 tried only a process with no methods), and `link` gives every body of the table
+/// marks that the table accepts and that may be used at the world. A table grown by a body that prints accepts
+/// them no longer, so they aren't used with it; nor with no table.
+#[test]
+#[partial]
+fn link_marks_a_table_its_check_accepts() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut slots = Vec::new();
+        slots.push(b"#self#".to_vec());
+        slots.push(b"x".to_vec());
+        let one = XCode { code: vec![XStmt::Julia(Stmt::Ret(Operand::Literal(Value::Int(1))))], slotnames: slots, nargs: 2, isva: false,
+            site: Some(0), facts: Facts::none() };
+        let mut ts = Vec::new();
+        ts.push(Operand::Global(Module::Main, b"Int".to_vec()));
+        let defs = code(vec![
+            Stmt::DeclareFunction(name(b'f')),
+            Stmt::LatestWorld,
+            Stmt::DefineMethod(name(b'f'), ts, Vec::new(), 0),
+            Stmt::LatestWorld,
+            Stmt::Ret(Operand::Literal(Value::Nothing)),
+        ]);
+        let (_, p) = run_program(1000, &defs, vec![one.clone()]);
+        let w = store::newest(&p);
+        let caller = code(vec![Stmt::Call(f_of(Operand::Literal(Value::Int(1)))), Stmt::Ret(Operand::Ssa(1))]);
+        let table = vec![one, caller];
+        let rp = pinned_reads(&p, w, &table);
+        expect_that_pure!(log, rp.len(), eq(1));
+        expect_that_pure!(log, nothrow_check(&rp, &table), eq(true));
+        let linked = link(&p, w, table);
+        let bs = Some(linked.clone());
+        let mut marks: usize = 0;
+        let mut usable: usize = 0;
+        let mut refused: usize = 0;
+        let printer = code(vec![
+            Stmt::Call(vec![Operand::Global(Module::Base, b"println".to_vec()), Operand::Slot(2)]),
+            Stmt::Ret(Operand::Ssa(1)),
+        ]);
+        let mut grown = linked.clone();
+        grown.push(printer);
+        let more = Some(grown);
+        for x in &linked {
+            if let Some(ms) = &x.facts.effects {
+                for m in ms {
+                    marks = marks.saturating_add(1);
+                    if accepts(&bs, x, m) && valid_at(&p, w, &bs, x, m) {
+                        usable = usable.saturating_add(1);
+                    }
+                    if !accepts(&more, x, m) && !valid_at(&p, w, &more, x, m) && !valid_at(&p, w, &None, x, m) {
+                        refused = refused.saturating_add(1);
+                    }
+                }
+            }
+        }
+        expect_that_pure!(log, marks > 1, eq(true));
+        expect_that_pure!(log, usable, eq(marks));
+        expect_that_pure!(log, refused, eq(marks));
         Ok(())
     }).finish()
 }

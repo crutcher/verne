@@ -28,6 +28,8 @@ every transform here is to prove, so passes chain.
 | `tail_sites(x)` | Every statement of `x` that `tail_at` finds, in order, equal to `specs.tail_sites`: the result the tail-position analysis is to store (layer 7). |
 | `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its rows, each under any lawful reply, at `w`, reading nothing: `world_stable` when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned); `quiet` and `effect_free` when every statement acts on the frame alone (`pure_frame`: a move, a branch, a `return`, a slot's write, or a call of the builtin table's, `===`, `!==` and `tuple`, by Core's or Base's name); `nothrow` when every statement is calm (`calm`: a move, a `return` or a slot's store of a slot defined there, a statement's value or a literal; a `goto`; a `newvar` or `isdefined`; a call of `===` or `!==` on two such operands, `egal_call`; a branch on a literal `Bool` or on the value of an `isdefined` or such a call, `bool_at`) under the defined slots cached in `x`'s facts, which it checks again (`calm_body`). Each mark is sound (`infer-sound`). |
 | `free_check(rs, bodies)`, `free_reads(p, w, bodies)`, `free_mark(w, rs)` | The table check through calls (#3914, E4 IPO layer 3c, `calls.rt`, `fx.free_check`): readings of bindings alone, and every body's statements act on their frame or call a function of Main's that a `read_function` reading of `rs` names. When it holds, every body has `free_mark(w, rs)` (`effect_free` and `quiet`, lawful, reading `rs`) with `bodies` as the program's table (`lemmas/Calls.antt`, `free-sound`). `free_reads` is the search for `rs`, unproved: a reading for each call of Main's global that `p` binds at `w` to a function no builtin runs. The check decides what it finds. The marks hold for this table only, so a table that gains a body has to be checked again (#3920). |
+| `nothrow_check(rs, bodies)`, `pinned_reads(p, w, bodies)`, `pinned_mark(w, rs)` | The `nothrow` table check through pinned calls (#3914, E4 layer 4c, `pinned.rt`, `fx.nothrow_check`): every body's statements are calm, or a call of Main's global on literal arguments that a `calls_entry` reading of `rs` names with the same literals (`Int64`, `Bool`, `nothing`), under the body's cached defined slots. When it holds, every body has `pinned_mark(w, rs)` (`nothrow`, lawful, reading `rs`) with `bodies` as the program's table (`lemmas/Pinned.antt`, `pinned-sound`). `pinned_reads` is the search, unproved: for each such call, a `calls_entry` reading of the first entry of the table that holds at `w`. The check decides what it finds. |
+| `link(p, w, bodies)`, `link_with(w, rf, rp, bodies)`, `accepts(bs, x, m)`, `valid_at(p, w, bs, x, m)` | Link time (#3914, E4 layer 5, `link.rt`, `specs/Link.antt`). The table checks' marks have basis `linked`: each holds with every table that accepts it (`accepts`, `lemmas/Link.antt`'s `linked-sound`), not with any table. `link` runs the searches once over the assembled table, then the checks (`link_with`), and replaces each body's linked marks with the ones they accept (`link-accepted`, `link-sound`). `valid_at` is the one check a mark's user makes where a frame enters the body: readings at the world, and a linked mark accepted by the run's table (`valid-sound`). After a method is added, a mark that fails it isn't used; nothing is rewritten (the entry check #4418 proposes). |
 | `defined_slots(x)` | Definite assignment (`DefinedSlotsAnalyzerPass`, `specs/Defined.antt`): before each statement of `x`, in order, the slots (each from 0) defined on every way there. A must-analysis: the arguments' slots at entry, a store to a slot defines it, a `newvar` clears it, a join keeps what every way in defines, a `try`'s catch block nothing; sweeps in statement order until one shrinks nothing, at most one more than the body has statements. The result is kept only if `check` passes it, else it is empty, so it is a certificate whatever the search does (`defined-check`). Effect inference `needs` it. |
 | `check(x, r)` | Whether `r` is a certificate for `x` (`df.check`): the entry's set within the arguments' slots, and every edge's target set within what its source's set and statement give. Linear in the edges. |
 | `prepare(s, p, w, c)` | `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code under `s`'s options, in process `p` at world `w` (`mg.prepare`). Every fact of its result is sound (`prepare-sound`, no premise); with no transform on, its statements are `embed`'s (`prepare-code`). |
@@ -62,6 +64,10 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 - **An analysis:** its id in semantics' `phases::Analysis`, its result type in xir's `R` and `Facts`, its
   `run` (which may read the `Context`), `Sound` (in `Type 1`: a `Type 0` claim goes in `Up`) and `Fewer` cases here, its case in `fill`, and its `run-sound` and `Sound-weaken`
   cases. Every transform drops it until that transform proves otherwise.
+- **A transform that keeps the number of statements:** its whole-program theorem is
+  [`in-place-passes`](lemmas/InPlace.antt) once each place is left alone or has one silent statement put for
+  another whose value nobody reads. `unused-passes` is an example, and its last section shows what such a
+  rewrite has to refuse.
 - **A transform:** its id in `phases::OptimizerPass` (the first one turns `rewrite`, `preserves` and
   `on` into real cases), its rewrite, and its own `t-passes` and, for what it preserves, `t-keeps`
   (the design, 4). `apply-sound` then stops holding by `keep_only` alone.
@@ -80,8 +86,53 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 | `apply-drops`, `kept-needs` | A fact a transform doesn't preserve is gone after its step; a fact it keeps rests only on facts it preserves. |
 | `call-free-row`, `call-free-table`, `quiet-of-free` (`lemmas/Calls.antt`, #3914) | The `effect_free` row of a body whose statements act on their frame or call a function Main's global holds (`fn_stmt`: the mark's `read_function` reading names it, and no builtin runs it), when each body a call may enter is an `effect_free` row reading the same (`CoveredAt`). The readings hold where the frame may run (`RunsAt`, `HoldsAt` in `Starts`: its world and each open handler's, as a catch moves it there, `runs-caught`); a step keeps them (`runs-kept`: what the process defines but types is kept, eval's `reads-defined`). A call's step is eval's `call-fn` (`fn-s_step`). `quiet` for such a row comes from its `effect_free` (`quiet-of-free`), since a `quiet` callee may redefine the global. |
 | `free-table`, `free-sound` (`lemmas/Calls.antt`, #3914) | A table `free_check` accepts is sound for `effect_free` with its own bodies (`free-table`, from `call-free-row`, each body covered by its own row). Each of its bodies is `MarkSoundIn (some bs)` for `free_mark w rs` (`free-sound`). |
+| `pinned-row`, `pinned-table`, `pinned-sound` (`lemmas/Pinned.antt`, #3914, E4 layer 4b) | `nothrow` through calls that dispatch runs one method for (option A of the note on #3914). A statement is `calm_in`: calm, or a pinned call (`pinned_stmt`): Main's global on literal arguments, which a `calls_entry` reading of the mark names (`entry_read`, `lits_eq` on `Int64`, `Bool` and `nothing`; `lits_eq-eq`). The row's facts (`PinAt`) are `NoThrowAt`, the process as the run started, and the readings at the frame's world. Its end (`KeepsNoThrow`) is no catchable throw with the process kept, weakened to `nothrow` for the mark. A pinned call's step is eval's `one-call` on the quiet machine (`pin-s_step`, `calls-quiet`, `told-same`): a body entered in its first frame, which meets `nothrow`'s start (`entry-entered`, with `args_for-length` and `mem-upto`), or a stop no handler catches. The callee's row gives its end (`pin-return`, `Delivers`). A table that `nothrow_check` accepts is sound with its own bodies (`pinned-table`), and each body is `MarkSoundIn (some bs)` for `pinned_mark w rs` (`pinned-sound`). |
+| `linked-sound`, `link-accepted`, `valid-sound` (`lemmas/Link.antt`, #3914, E4 layer 5) | `Sound Effects` is by basis (`MarkSoundBy`): a proved mark holds with any table, a linked one with each table that accepts it. `free-sound-over` and `pinned-sound-over` take a summary over bodies that hold the table's, so a body is checked with the table (`x ∷ l`) even when it isn't one of its bodies. `effect-cast` moves an effect between marks with the same regime and readings. `accepts-map` (via `Alike`): the checks read a body's statements and defined slots, never its marks, so marking a table doesn't change what it accepts. |
 | `check-nil`, `defined-check` (`lemmas/Defined.antt`) | The empty result is a certificate, so the defined slots' result always is. |
 | `require-has`, `require-keeps`, `code-require` | `require` leaves a planned analysis's result, keeps every other known one, and changes no statement. |
+
+### A first rewrite, proved and not in the plan (`specs/Unused.antt`, #4036)
+
+`drop_unused x` puts `nothing` for each statement that only gives a value which no statement of `x` reads:
+`Base.+` of two literal integers, a literal, `isdefined` of a slot. It has no Rattle function and no
+`OptimizerPass` yet. It is here so that the first transform finds its theorem.
+
+| Lemma | Says |
+|---|---|
+| `unused-passes` (`lemmas/Unused.antt`) | `Passes` (eval's) holds of a program and the same program with `keep_only ks (drop_unused c)` for its main code and each method body `c`: for every process, host, depth and number of steps, and any `ks`. That is the shape of `apply`. |
+| `in-place-passes` (`lemmas/InPlace.antt`) | The same for any edit in place: at each place the statement stays and reads no blanked place, or one silent statement stands for another whose value nobody reads. The number of statements and what a handler covers stay; the facts may be anything. |
+| `in-place-passes-along` (`lemmas/InPlace.antt`) | The same where a statement is silent only in the states where a property `I` holds. The pass brings `I`, with a proof that the start has it and that each step keeps it (`Keeps`). `Keeps_from H I` lets a step count on more than the part it keeps. |
+| `blind-step_with` (`lemmas/Wiped.antt`) | A statement that reads none of a frame's places `d` does the same whatever they hold. |
+
+What it doesn't do:
+
+- **Lowered sums stay,** also `Base.:+(1, 2)`: lowering reads the `+` in a statement of its own and calls
+  `%1(1, 2)`, which is silent only where `%1` holds Base's `+`. A user's `x + 1` reads `Main.+`, as in Julia,
+  which a program may bind, and `x`, which may hold anything. The next section has all three.
+- **Chains stay:** a sum that only a dropped sum reads goes in a second round. The theorem holds for each round.
+- **Nothing is deleted.** Then places move, and `goto`s and the exceptions' paths with them.
+
+### The same for places that hold an `Int64` (`specs/Ints.antt`, #4036)
+
+`drop_unused_ints g x` also drops `x + 1` where `x` holds an `Int64`, as it is lowered: `Main.+`, `_2`, then
+`%1(%2, 1)`. A table (`known_ints`) gives each statement what is known before it: the slots and the statements'
+values that hold an `Int64`, and the values that are Base's `+`. It is a search and then a check of its result,
+and only the check is in the proof. A place is known after a literal, a known place, or `+` of such. A catch
+block starts with nothing known. The call goes first; what it read is unused then, and goes in a second round.
+
+`g` is what the body takes for granted (`Given`), and nothing here finds it out: the places that hold an
+`Int64` when the body is entered (an argument declared `Int64`), and whether Main's `+` is Base's.
+
+| Lemma | Says |
+|---|---|
+| `unused-local-ints-passes` (`lemmas/UnusedInts.antt`) | With nothing taken for granted, `Passes` holds for every program. `y = 3` and then an unused `Base.:+(y, 1)`: it goes, also in a loop. |
+| `calm-passes` | With Main's `+`, `Passes` holds for a program whose main code only acts on its frame, but for `+` of known `Int64`s, if nothing binds Main's `+` at the start (`Unbound`; `unbound-begins`: a run starts so). `let; y = 3; y + 1; y; end` is one, with no premise left: `calm-example`. |
+| `unused-ints-passes` | With any `g`, for a property `J` that every step keeps and that makes `g` true: Main's `+` reads as Base's (`Reads`), and each call gives an `Int64` in the places that the body names (`Fills`). |
+| `ints-kept` (`lemmas/Ints.antt`) | Every step keeps the table's property (`Here`), whatever it calls. |
+
+**Open: `f(x::Int64)` with no premise.** `Fills` for it has to go from "dispatch chose this method" to "the
+slot holds an `Int64`", and `Reads` needs a program in which no step binds Main's `+`. #4036 names what is
+missing for each.
 
 ## What is proved, and what is open
 
