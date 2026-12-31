@@ -20,10 +20,12 @@ import { byCodePoint, ROOT, SPACE, splitLines } from "./toolkit.ts";
 
 export const BUILD = join(ROOT, "build/inventory");
 export const COVERAGE = join(ROOT, "docs/design/inventory-coverage.json");
-export const ROOTS = ["base", "stdlib"] as const;
+/** The roots: Base, the stdlib, and the corpus's packages outside Julia's tree (#4082, pinned by
+ * tests/conformance/corpus/packages.tsv). */
+export const ROOTS = ["base", "stdlib", "packages"] as const;
 export type Root = (typeof ROOTS)[number];
 /** The module word `ir` lowers a root's statements in (#2449); none is `Main`. */
-export const MODULE: Record<Root, string | null> = { base: "base", stdlib: null };
+export const MODULE: Record<Root, string | null> = { base: "base", stdlib: null, packages: null };
 
 export const ANNOT = new Set([
   "@inline", "@noinline", "@inbounds", "@boundscheck", "@propagate_inbounds", "@nospecialize", "@specialize",
@@ -225,10 +227,10 @@ export function classify(toks: string[], out: string): Verdict {
   return { ok, gaps, raw };
 }
 
-/** The group a measured file belongs to: a stdlib package's name, or a Base folder (`base/` for the files at its top). */
+/** The group a measured file belongs to: a package's name (stdlib's or the corpus's), or a Base folder (`base/` for the files at its top). */
 export function packageOf(f: string): string {
   const parts = f.split("/");
-  if (parts[0] === "stdlib") return parts[1] ?? "";
+  if (parts[0] === "stdlib" || parts[0] === "packages") return parts[1] ?? "";
   return parts.length > 2 ? `${parts.slice(0, 2).join("/")}/` : `${parts[0]}/`;
 }
 
@@ -448,14 +450,33 @@ export const pct = (n: number, d: number) => (d ? `${pyFixed((100 * n) / d)}%` :
 /** A root's meta's `sources`. */
 export interface Sources {
   julia_ref?: string;
+  /** Each package's kind: `in-tree` or `external` (the stdlib's), `registry` (the corpus's packages). */
   packages?: Record<string, string>;
   external?: Record<string, Pin>;
+  /** The corpus's packages: each one's pin, from the lock (#4082). */
+  pins?: Record<string, PackagePin>;
+  /** The corpus's packages: the sets each is in (#4082). */
+  sets?: Record<string, string[]>;
   not_measured?: Record<string, string>;
 }
 
-/** A stdlib package's source, for its row: `in-tree`, or its pinned commit linked. */
+/** A corpus package's pin, as the export carries it: its release, repository, folder in it, tree and commit. */
+export interface PackagePin {
+  version: string;
+  repo: string;
+  subdir?: string;
+  tree: string;
+  commit: string;
+}
+
+/** A package's source, for its row: `in-tree`, or its pinned commit linked (a corpus package's with its version). */
 export function sourceOf(p: string, sources: Sources): string {
   const kind = sources.packages?.[p] ?? "in-tree";
+  const pinned = sources.pins?.[p];
+  if (kind === "registry" && pinned !== undefined) {
+    const url = pinned.repo.endsWith(".git") ? pinned.repo.slice(0, -4) : pinned.repo;
+    return `${pinned.version}, [\`${pinned.commit.slice(0, 10)}\`](${url}/tree/${pinned.commit}${pinned.subdir ? `/${pinned.subdir}` : ""})`;
+  }
   if (kind !== "external") return kind;
   const pin = sources.external?.[p];
   if (!pin?.sha || pin.url === undefined) throw new Error(`${p}: external, with no pin`);
@@ -559,15 +580,17 @@ export interface Meta {
 
 /** A gap of the export: [name, issue], or [name, issue, refusal code]. */
 export type CoverageGap = string[];
-/** A file of the export: root, group, path, statements, statements that lower, and [gap index, statements it stops]. */
-export type CoverageFile = [string, string, string, number, number, [number, number][]];
+/** A file of the export: root, group, path, statements, statements that lower, and [gap index, statements it
+ * stops]; then, for a file that doesn't parse clean, its parse errors (-1: the driver gave no answer). */
+export type CoverageFile = [string, string, string, number, number, [number, number][]] | [string, string, string, number, number, [number, number][], number];
 
 export interface Coverage {
   measured: string;
   verne: string;
   julia: string;
   julia_commit: string;
-  roots: Record<string, { module: string | null; packages: Record<string, string> | null; not_measured: Record<string, string> }>;
+  roots: Record<string, { module: string | null; packages: Record<string, string> | null; not_measured: Record<string, string>;
+    sets?: Record<string, string[]>; pins?: Record<string, PackagePin> }>;
   gaps: CoverageGap[];
   files: CoverageFile[];
 }
@@ -581,7 +604,8 @@ const uniqueSorted = (xs: string[]) => [...new Set(xs)].sort(byCodePoint);
  * each file's root, group (`packageOf`), statements and statements that lower, and every gap that stops
  * its statements, as an index into `gaps` and the statements it stops there, most first; with what was
  * measured, by which Verne and Julia, and when. A gap is [name, issue], or [name, issue, refusal code]
- * when `codes` has one.
+ * when `codes` has one. A file that doesn't parse clean also has its parse errors (the console's
+ * ladder, parsed > lowered > tests agree, counts it as not parsed); a clean file's row is unchanged.
  */
 export function coverage(roots: readonly string[], build = BUILD, codes: Record<string, string> = CODES): Coverage {
   const index = new Map<string, number>();
@@ -603,10 +627,12 @@ export function coverage(roots: readonly string[], build = BUILD, codes: Record<
           if (!index.has(g)) index.set(g, index.size);
           return [index.get(g) ?? 0, n];
         });
-      files.push([root, packageOf(f), f, rs.length, a.lower(rs), gaps]);
+      const errs = a.parse.get(f)[0];
+      files.push(errs === 0 ? [root, packageOf(f), f, rs.length, a.lower(rs), gaps] : [root, packageOf(f), f, rs.length, a.lower(rs), gaps, errs]);
     }
     const src = meta.sources ?? {};
-    outRoots[root] = { module: meta.module ?? null, packages: src.packages ?? null, not_measured: nonEmpty(src.not_measured) ?? {} };
+    outRoots[root] = { module: meta.module ?? null, packages: src.packages ?? null, not_measured: nonEmpty(src.not_measured) ?? {},
+      ...(src.sets ? { sets: src.sets } : {}), ...(src.pins ? { pins: src.pins } : {}) };
   }
   const one = (k: "verne" | "julia") => uniqueSorted(metas.map((m) => pyStr(m[k]))).join(" / ");
   const measured = metas.map((m) => m.measured ?? "").reduce((x, y) => (byCodePoint(y, x) > 0 ? y : x));

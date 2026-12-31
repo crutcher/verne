@@ -14,12 +14,75 @@ the conformance run (#292) will use it.
 is written to be read. No caches, fast paths, specializations or clever data structures in it;
 speed belongs in `eval_ir`, the machine or later JIT work.
 
+## Who can tell two runs apart?
+
+When a rewrite changes which cells or types are created, compare surviving values by a map of their
+handles. For the IR machine and recursive evaluator, equal code, start, fuel and synchronous binding
+give the same exchanges and ending. A pass that drops a cell must say which exchanges it may omit
+and what the binding can see (#4037).
+
+| Observer | What distinguishes the runs, or what rules it out |
+|---|---|
+| Address as an integer | With an extra `C(1)` before `r = C(2)`, `Core.bitcast(UInt, ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), r))` gives 8589934592 under the stock binding. Without it the answer is 4294967296. [Binding regression](../../../tests/conformance/run_check/src/pointers.rt). Julia's raw addresses vary. #4000 proposes assigning digits in first-request order. |
+| Integer made a pointer | Cast 4294967296 to `Ptr{Int}` before and after the first allocation. The two pointers compare unequal under the stock binding and equal without the allocation. Julia rc2 compares them equal either way. The binding regression uses `Core.Intrinsics.bitcast` and compares the pointers without loading through them. #4000 proposes reserving guessed digits. |
+| Identity, `===` | [`egal-cn`](lemmas/Identity.antt) preserves the builtin's result under an injective map of cell handles, with type handles fixed. [The paired tests](../../../tests/conformance/run/observer_identity_before.jl) distinguish an alias from a different cell with equal fields. |
+| Null plus an address | Null has no cell, so `Core.Intrinsics.add_ptr` of null and a cell's address gives a pointer that isn't `===` to the cell's pointer. Julia rc2 says that they are the same. No theorem or test before #4017 is repaired. |
+| Room for cells | [`answered`](specs/EvalIr.antt) stops at a heap length of 2^32 before asking the binding. [`unsupported-never`](lemmas/Laws.antt) says a catch cannot take that stop. If the longer heap has room for a cell, so does the shorter one. The host can still see different endings at the limit. No general two-run room theorem yet. |
+| Binding denies an allocation | [`grant`](specs/EvalIr.antt) turns `out_of_memory` into R4832 today. [`refused-never`](lemmas/Laws.antt) makes it uncatchable. A pass whose argument needs allocation to succeed must assume successful grants. [With no memory left](../../../tests/conformance/run_check/src/observers.rt), an unused `C(1)` ends the run and the program without it prints. A catchable exception is pending #3601. |
+| Fuel | The host can observe `OutOfFuel`. [`run_of-agrees`](specs/Interaction.antt) compares the engines at equal fuel. A rewrite that changes how many steps are needed requires its own argument about cut runs (RFC 15, [#4113](https://github.com/crutcher/verne/pull/4113), decision 3). With the least fuel that `f(x) = 2` needs, [`f(x) = (x + 1; 2)` runs out](tests/src/eval_ir_tests.rt). |
+| Call depth | The host can distinguish a depth stop from a return. [`a_semantics_sets_the_call_depth`](tests/src/eval_ir_tests.rt) runs the same recursion at limits 2 and 3 on both evaluators. [`overflow-never`](lemmas/Laws.antt) rules out catching the stop. With a depth of 1, [`f(x) = g(x)` stops and `f` with `g`'s body returns](tests/src/eval_ir_tests.rt). A pass that changes depth needs its own argument. |
+| Backtrace | [`backtrace`](specs/EvalIr.antt) exposes suspended callers at a machine stop. The [evaluator tests](tests/src/eval_ir_tests.rt) check the stopping trace for both roots. A pass that changes callers must account for host-visible frames. No pass theorem yet (#3825). |
+| An exception's path | [`Machine.flight`](specs/EvalIr.antt) lists the activations that an exception has left, and `Raised` keeps the statement where it was caught and the callees it had left (#3825). [Dropping an unused `x + 1` changes the path, and so does inlining a call](tests/src/eval_ir_tests.rt), with the same ending in both evaluators. A host that holds the machine sees it. A program can't until `catch_backtrace` works: in Julia rc2 [this one](../../../tests/conformance/unsupported/observer_path.jl) prints `true false`. That no step reads a path is the next layer of #3825. So a pass that moves statements or calls has to say that it changes the paths, and a relation between two machines needs a map of statements for them. |
+| Reflection | `code_lowered` can expose a rewrite of the body it inspects: in Julia rc2 [this program](../../../tests/conformance/unsupported/observer_code_lowered.jl) sees an unused `x + 1`. Verne refuses it, and is meant to show lowering's own output (#1690). No general theorem yet (#1711). |
+| Not supported yet | `objectid`, `hash` and `IdDict` of a mutable, `pointer_from_objref`, `Base.summarysize`, finalizers, `WeakRef`, `stacktrace`, `gensym`, `time_ns` and `@allocated` are refused, so no program sees a difference through them. Programs that see one in Julia rc2: [`objectid`](../../../tests/conformance/unsupported/observer_objectid.jl), [`hash`](../../../tests/conformance/unsupported/observer_hash.jl), [`IdDict`](../../../tests/conformance/unsupported/observer_iddict.jl), [`pointer_from_objref`](../../../tests/conformance/unsupported/observer_objref.jl), [`gensym`](../../../tests/conformance/unsupported/observer_gensym.jl). The change that adds one gives it a row of its own. With `hash` of a mutable, that row includes the order of a `Dict`. |
+| Type creation order | The [paired tuple tests](../../../tests/conformance/run/observer_type_before.jl) print the same type with and without a prior tuple type construction. Type handles also need a map. No general theorem for the type table here yet (#4008). |
+| World numbers | An echoing binding makes `Base.get_world_counter()` show the raw version, so [a method that nobody calls changes the number](../../../tests/conformance/run_check/src/observers.rt), in Julia too. The [world-age tests](../../../tests/conformance/run_check/src/worlds.rt) check a binding that answers with ranks. [`ranked-alike`](lemmas/WorldAgeEquivalent.antt) relates recorded runs under that binding, given its hypotheses on the renaming, start, room and wrapped binding. |
+| Binding requests and replies | The binding can see allocations and raw handles in address and foreign requests. [`run_of-agrees`](specs/Interaction.antt) preserves the exchanges and ending for both engines with the same synchronous binding. A pass that omits an allocation needs a weaker exchange comparison. No theorem here for when each engine is ready for a reply (RFC 15, entry 99). |
+| Part of a failed write | A file can hold some of the bytes of a write that failed. The program gets the same error either way, and the binary's record says that nothing got out. A host that compares files sees the difference. No test before #4102. |
+| Addresses across `include` | A file and what it includes share one numbering of cells, so an allocation in one moves the addresses that the other prints. #4000 numbers them in the order in which they are first asked for. No test yet. |
+| Inputs recorded by turn | Dropping a silent turn can move the turn at which an input is seen. No theorem or Verne test yet (#4051 and RFC 14). |
+| File or interactive display | [`C(1)` alone](../../../tests/conformance/run/observer_bare_value.jl) writes nothing in a file. An interactive Julia prompt displays `C(1)`. The [file driver](../cli) has no interactive prompt. A rewrite for a prompt must also preserve the value selected for display. |
+
+### Where a cell handle becomes a plain number
+
+- [`PointerCells`](specs/PointerCells.antt) carries the handle in the pointer from `jl_value_ptr`
+  and makes a cast request. [`Reflect.cast_asked`](specs/Reflect.antt) routes it to the binding.
+  The recursive path uses `Reflect.cast_out`, and the machine uses `EvalIr.of_cast` and
+  `EvalIr.answered`. [`Foreign.digits`](specs/Foreign.antt) returns `(h + 1) * 2^32` for handles
+  below `2^32 - 1` and zero otherwise. `default`, `counted`, `refuse`, `poke`, and `shift` use it. `move` shifts the digits when the sum is below
+  `LAST_HANDLE`, then falls back to the stock digits. `feed` may supply its own reply, and
+  `ranking` forwards the request. `Foreign.addressed` adds the offset modulo 2^64 and returns an
+  `Int` or `UInt`. Casting a number back uses the separate resolve request.
+  A [round-trip test](../../../tests/conformance/run/observer_pointer_roundtrip.jl)
+  checks the pointer and its load.
+- `Foreign.cell_buffer` copies the handle to `Buffer.place`. `buffers_of` and `call_request`
+  pass it to the host, along with tagged values in the operands. An address request also carries
+  the raw handle. An embedder can observe these fields directly. The field byte codec refuses to
+  serialize a reference or a pointer into a cell.
+- [`ValueHash.ptr_oid`](../types/specs/ValueHash.antt) hashes a `Ref` value's handle.
+  `value_oid` and `value_hash` can propagate that number. There is no `objectid` path to it in eval. The
+  [`handle_code`](../base/specs/Lib.antt) number serves internal pointer equality. Verne's
+  [pointer printer](specs/Builtins.antt) formats the offset. Julia can print the actual address.
+
+The inventory started from the `ref` and `ptr` cases in the four crates' specs. Follow their callers
+to an outcome, output, or binding request. Run these searches from the repository root.
+
+```sh
+rg -n -g '*.antt' '\b(ref|ptr|cell|handle_code|address|objectid)\b|hash' \
+    crates/verne/{eval,types,base,lower}/specs
+rg -n -g '*.antt' -g '*.rt' -g '*.jl' '\b(ptr_oid|value_oid|value_hash1?|objectid|handle_code)\b' \
+    crates/verne
+```
+
+A search gives candidates. A proof by cases that there are no other conversions remains RFC 15,
+entry 102.
+
 ## Modules
 
 | Module | What it holds |
 |---|---|
 | `eval` | `run(fuel, expr, out)`: a program's outcome, from no globals, with what it prints appended to `out`. `eval(fuel, expr, state)` evaluates in a `State` (the globals, as `Binding`s in the order they were first set, and the trace: the same `Event`s as `eval_ir`'s process, `emit` writing to stdout and `raised` recording an uncaught exception, #367); `run` gives the output as `Process.stdout_of` of the trace. A node is an application spine, and its arguments are read by walking down to its head and back up: `seq` (statements), `values` (a call's arguments), and `chain` with `first` and `link` (comparisons). `assign`, `short` (`&&` and `\|\|`) and `node` (dispatch on the head) complete it. They call each other, measured by the expression's `size`; `fuel` bounds the nesting, and running out of it is a `StackOverflowError`. |
-| `marks` | Whether a body's mark (`xir::Mark`, #3912) holds at a world (`specs/Marks.antt`): `holds_at(p, w, m)`, every reading alike (`reads_alike`); `found(defs, w, ct)`, what a lookup of call type `ct` finds in world `w`, as entries; `module_first(p, k, w, n)`, the partition a read of module `k`'s `n` finds, by its first world. A mark keyed by its readings is lost when a method its proof read is replaced (`eval_ir_tests`' `a_mark_holds_until_a_method_it_read_is_replaced`, napes's trial on #3707). |
+| `marks` | Whether a body's mark (`xir::Mark`, #3912) holds at a world (`specs/Marks.antt`): `holds_at(p, w, m)`, every reading alike (`reads_alike`); `found(defs, w, ct)`, what a lookup of call type `ct` finds in world `w`, as entries; `module_first(p, k, w, n)`, the partition a read of module `k`'s `n` finds, by its first world. A `ReadFunction(g, n, d)` reading holds while the read of `g`'s `n` (`eval_ir::read_in`, as `read` reads the operand) finds a function of declaration `d` (`a_function_read_holds_while_the_global_holds_it`, #3914). A mark keyed by its readings is lost when a method its proof read is replaced (`eval_ir_tests`' `a_mark_holds_until_a_method_it_read_is_replaced`, napes's trial on #3707). |
 | `params` | Parametric types in a process (#1236, layer 2; `specs/Params.antt`): `Defs` holds the open store `g`, the `TypeVar`s made (`tvars`: name and bounds by identity), the declared type names and their wrappers. `type_var` is `Core.TypeVar(:T)`, `Core.TypeVar(:T, ub)` and `Core.TypeVar(:T, lb, ub)`, a `TyG` value of a `Free` node, printed as Julia's `show` of a `TypeVar` writes it (`T<:Integer`, `Int64<:T<:Real`, `T>:Int64`, #2585). `union_all_v` is `Core.UnionAll(tv, body)` (Julia's `jl_type_unionall`, `gstore::union_all`: `T where T<:S` is `S`, a body without the variable is the body); `eval_ir` calls `where_op` for a `Core.TypeVar` or `Core.UnionAll` callee (`is_where_op`), and so does a call of the builtin types' values, `TypeVar(:T)` and `UnionAll(T, body)` as a program writes them (#2585: operations `TypeVar` and `UnionAll` of `builtins.tsv`, which `builtins::value_op` gives those values, `reflect::call_defs` runs). `apply_open` is `Core.apply_type` of `Tuple`, `Union` or `Type` over a parameter with a variable in it (`reflect::apply_type_d`'s branch for parameters that aren't all Stage A types): `apply_tuple_g`, which normalizes each parameter as `jl_apply_type` does (so `Tuple{Tuple{T} where T<:Integer}` is `Tuple{Tuple{Integer}}`), `union_g`, and `Type{T}` of a variable (`Type{X}` of any other open `X` isn't supported yet). Each such value is `open_value`'s: a closed type is a Stage A value, so a type has one value whichever store made it, and an open one is printed by `gshow::show_open`, as rc1 prints it (`Tuple{T, Int64} where T<:Integer`, `Type{>:Int64}`). `declare_params` declares a struct with parameters, `declare_struct`'s last operands (`types::structs::declare_name`), and `eval_ir` binds the name to the wrapper, a `TyG` value printed `P`, when the name is free (`name_free`: a redefinition isn't supported yet). `apply_param` is `Core.apply_type(P, X…)` (`reflect::apply_type_d`'s open branch): the instance `instantiate_struct` finds or makes, printed `P{Int64}`, or Julia's `TypeError: in P, in T, expected T<:B, got Type{X}`; partial application and builtin wrappers aren't supported yet (no `builtin_supers` is passed). `NamedTuple` is bound in Base and Core (`base_type`, which `eval::base_value` and `eval_ir::core_value` read) to `named_head`, a `TyG` value at `NAMED_HEAD`, its wrapper's handle in the open store a process starts with (`process::start_g`, #2044), so it is an open type like a declared wrapper (a `TypeVar`'s bound, for one). `apply_param` sends that head to `apply_named`, `NamedTuple{names, T}` by `types::named::instantiate_named`, printed `@NamedTuple{a::Int64}`, with Julia 1.14's errors in rc1's order (`T` outside `T<:Tuple`, then each name in turn, then the lengths and a union `T`); the partial `NamedTuple{names}`, `T<:NamedTuple` and values aren't supported yet. `typeof_open` is `typeof` of an open type, by the kind its value carries (`types::gnodes::open_ref`, which every `TyG` value is made by, so `base`'s `type_of`, which messages use, agrees, #2518): `UnionAll` for a binder, `Union` for a union, `DataType` for a tuple or an applied type, `TypeEq` for a `Type{T}` with a free variable, `TypeVar` for a variable (the builtin declaration `TypeVar`, #2585); `isa` of an open type asks its kind (`types`' `typeof_in`, #2585); `isa` against one, `<:` and `fieldtype` of one aren't supported yet. `define_open` defines a method whose argument types have a variable in them (`eval_ir`'s `define_vals`, when `define::type_handles` finds one that isn't a Stage A type): its signature `Tuple{typeof(f), ts…}` made as `jl_method_def` makes it, by `apply_tuple_g`, so a bound that normalizes away leaves a closed signature (`f(x::Tuple{<:Integer})` is `Tuple{typeof(f), Tuple{Integer}}`, a Stage A entry) and one that doesn't stays open (`g(::Type{>:Int})`, an entry of `g`); dispatch asks an open entry in `Defs`' open store, and `Defs`' cache invariant covers that store, so every change to it empties the cache. `closest::open_reached` says whether the table holds an open entry that a call may reach (its signature's callee not closed, or above the call's; #2065): `MethodError`'s candidates and `MethodAmbiguity`'s list leave one out, so then both are refused (#2537). Dispatch gives up on a type argument against `Type{T}` (#1503), so such a method can't be called yet. A method with static parameters (#1236, layer 4: `eval_ir`'s `define_where`, `define_method f ts vs b` with the `TypeVar`s `vs`) is `define_open` with them: the signature wrapped in a `UnionAll` for each (`wrap_vars`), the first outermost, as `jl_method_def` wraps it (`where {T, S}` is `(… where S) where T`); a variable the signature doesn't use is refused, as `union_all` would drop its binder where Julia binds the parameter undefined. Base's builtin type names (#2355): `AbstractArray`, `AbstractVector`, `AbstractMatrix`, `AbstractRange`, `OrdinalRange`, `AbstractUnitRange` and `UnitRange` are their wrappers' `TyG` values (`head_value`, read by `base_type`), each a node of the open store a process starts with (`process::push_heads`, after `NamedTuple`'s), and `apply_param` of one is `apply_builtin`: `types::templates::instantiate` with `process::head_supers`' supertype templates, or over an open parameter (`AbstractVector{T}` of a method's static parameter) `open_builtin`, `types::gsettle::apply_g`'s open type; Core's array types (#2058, layer 2) are more of them: `DenseArray`, `Array` and the aliases `DenseVector`, `DenseMatrix`, `Vector` and `Matrix` (`process::push_arrays`), Core's abstract `Ref` (layer 3a, `MemoryRef`'s supertype; `Ref(x)` and `Ref{T}(x)`, which rc1 answers with a `RefValue`, are refused, R1591 and R1590, #3206: `eval_ir`'s `open_refusal` and `ctor_refusal`; so are a declared parametric struct's `P(x)` and `P{T}(x)`, whose default constructors lowering doesn't make yet, R1593 and R1592, #1703, and an open type argument a method over open types may take, `f(P)`, R1594, #1503), and Core's memory types (layer 3d-3, `process::push_memory`): `GenericMemory` and `GenericMemoryRef` and the aliases `Memory`, `AtomicMemory`, `MemoryRef` and `AtomicMemoryRef`, each of which fixes `isatomic` before its free `T` and `Core.CPU` after it (`head_wrapper`'s fixed parameters before and after, `with_fix`, `gfix`), so `Memory{Int}` is `GenericMemory{:not_atomic, Int64, Core.CPU}`, printed `Memory{Int64}`, a subtype of `DenseVector{Int64}`; so `Vector{Int}` is `Array{Int64, 1}`, printed `Vector{Int64}`, a subtype of `AbstractVector{Int64}`; Base's `Val` (#2607, `VAL_HEAD`, after the memory aliases), whose instance `types` makes with no fields, as rc1's `struct Val{x} end`; and Core's `Ptr` (#3380, `PTR_HEAD`, the last wrapper), whose instance `types` makes as a primitive of 8 bytes under `Ref{T}`, as rc2's `primitive type Ptr{T} <: Ref{T} 64 end` (no `Ptr` value yet); their parameters may be an `Int64` that isn't negative (`builtin_param`: `Array{Int, 3}`), a `Bool`, a `Symbol` or a `Char` (`Val{true}`, `Val{:a}`, `Val{'d'}`, a `Char` as `Bits(CHAR, …)`), and any other value, an `Int8`, a tuple or a negative `Int`, is refused (R3050). A `Val` instance's type called with no arguments is its instance (`eval_ir::construct`, `Construct.val_new`, rc1's `Val{x}() = new()`), and `Val(x)`, a call of the open callee `Val`, is `Val{x}` applied then constructed (`eval_ir::val_call`, as `NamedTuple{names}(args)` is `partial_new`): both are the host's, since the prelude can't hold an inner constructor outside its struct or a method of an open type yet. There are no array values yet (#2059, #2060). A parameter that is no type, one out of bounds, and a concrete instance that doesn't exist yet are refused (R3050–R3054). `core_type` is `base_type` without Base's own names (`Core.AbstractRange` is refused; `Core.Array`, `Core.DenseArray`, `Core.Ref` and the memory types are Core's). |
 | `modules` | Modules as values (#2352; `specs/Modules.antt`): a module's globals read by name (`module_get`, the newest binding, and `module_get_at`, the binding at a version through the partition that covers it, #2877, which `eval_ir::read_user` is; both by `module_from`. Main's from its bindings by `main_read`, which `eval_ir::read_global` is on a process's at a version; Base's by `base_name`, then Base's own bindings, and Core's by `core_get`, a name of theirs Verne holds no value for refused rather than called undefined), and the builtins that reflect on a module, on Main's bindings (`module_call`, which `reflect::run_builtin` and the tree evaluator's `named_call` run before any other process operation when `is_module_call`; the tree evaluator's bindings as a process holds them, `eval::state_globals`): `getproperty(M, :x)` (`M.x`), `getglobal(M, :x)`, `isdefined(M, :x)` and `isdefinedglobal(M, :x)` (a declared global holds no value; Base's names Main sees are defined), `isconst(M, :x)` (a constant, or a name of Base's that Main sees: every one Verne holds is a constant), `parentmodule`, `nameof` and `fullname` of `Main`, `Base` and `Core`; and Main's globals assigned through it, `setglobal!(M, :x, v)` with no order or `:monotonic` (`set_args`), which `M.x = v` reaches through rc1's `setproperty!(x::Module, …)` from the prelude after converting to `Core.get_binding_type(M, :x)` (#2975: `get_binding_type_m`, `Any` for an untyped global, a typed one's type by `rf.binding_type_p`, Base's and Core's refused) (`module_store`, which the state's bindings take: an untyped global that exists, assigned or only declared; 1.14's error for a constant; for a name Main has no binding for, or imports from Base, 1.14's import error when Base gives it (`Base.x`, for Core's names too), else that it doesn't exist (`unbound_blocks`, #2525), and refused for a name Base has that Verne doesn't hold; a typed global stored through the definitions, `typed_target`: `setglobal!` takes only a value of it, else 1.14's `TypeError` "in setglobal! of global binding `Main.x`", `rf.typed_store_p`; Base's and Core's globals refused), with Julia 1.14's `TypeError`s (`in getglobal, expected Module`, `expected Symbol`; `isdefinedglobal`'s under `isdefined`'s name) and `ArgumentError`s for a wrong count. `isdefined` of an instance goes to `reflect::call_process` (`named_tuples::isdefined_of`, #1851). An order argument, `isdefined` of a value that is neither a module nor an instance, and these functions' other methods are refused, each with its code (R4011–R4031, `tests/refusals/registry.tsv`). Modules the program makes (#2353): module `k ≥ 3` is the store's `modules`' record `k - 3` (`user_at`). Its globals are read as Main's (`user_read`: Base's names by its implicit `using Base`, and an `UndefVarError` naming the module, `VarScope::Module`), `isdefined` and `isconst` answer on its bindings, `parentmodule`, `nameof` and `fullname` come from its record (`about_user`), and it is assigned through with 1.14's errors, which name it by `nameof` (`binding_blocks`: `Global M.z does not exist…`, `…imported variable Base.sin from module M`, `invalid assignment to constant M.M.…`). `module_store` gives the module's index, and `Process.module_assign` takes it. Base's submodules (#2845) are such records too: `sys_modules`, which lower's `base_process` runs once Base's source has run, makes those of `src/sys_names.rt` (26, generated from rc1 by `tools/julia/sys_names.jl`) as `module n … end` makes them under Base or each other (`Base.Iterators`, `Base.Libc.Libdl`), with their exports and public names, the names each shares with Base bound to Base's values where Verne holds one (`Base.Iterators.first === first`), and another of them bound under a name (`Base.BinaryPlatforms.Libdl`); any other name of one is refused (`sys_lacks`, R4119), but a name Core exports, and in a submodule made by `module` one Base exports that every such submodule of rc1's binds to Base's value (`is_sub_shared`: `*`, which `Sys.WORD_SIZE` reads, #3152), reads as Main reads it, and so is an assignment through one (R4120). An import of a name rc1's module binds and Verne holds no value for binds, as rc1's does (#3152: `sys_holds`, the held names of `sys_names.rt`, `Base.Libc.Libdl.dlopen`, `Base.Filesystem.JL_O_CREAT`), so a package's `import Base.Libc.Libdl: dlopen, …` lets its body go on; a read of it is refused (R4119, `import_read`). `using` and `import` reach them as any module (`using Base.Iterators`, `import Base.Iterators: first`); a name both Base and a used submodule bind to Base's value is one binding, as rc1's `eq_bindings` sees it (`offers_base`: `using Base.GMP` and `BigInt`). An index that names no module is refused. Base's own bindings (#2065, `Store.base_globals`): what Base's source binds while it runs in Base (module 1, `module_bindings 1`), which a program never writes but for a function Base exports that a program's method makes Base's (#3247, `eval_ir::make_base_fn`). A read of Base's global (`base_read`) takes Verne's static name first and Base's own binding where the static table has none; Main and a user module see Base's own binding only for a name Base exports (`base_seen`), so a helper of Base's stays its own. Assignment through a module still answers by the static table alone. `Core._eval_using` and `Core._eval_import`, which lowering calls for a `using` or `import` inside a top-level statement (#3255), are refused (R4121, `bring_op`) until eval runs them as rc1's JuliaLowering `eval_using` and `eval_import` do. |
 | `named_tuples` | NamedTuple values (#2044; `specs/NamedTuples.antt`): an instance of a declaration whose wrapper is `TYPENAME_NAMEDTUPLE` (`is_named`), its fields a tuple. Made by `NamedTuple{names, T}(t)` (`named_new`, through `eval_ir`'s constructor fallback, `Construct.convert_one`): `t`'s values converted to `T`'s (`reflect::convert_h`), Julia's `ArgumentError` for another length; another argument count, or one that isn't a tuple, refused (R4603, R4604). `call`, by which `reflect::run_builtin` and the tree evaluator's `named_call` run every builtin that is no process operation: on a NamedTuple first, Base's methods (`named_op`): `getindex` by index (`BoundsError` on its type) or by name (`FieldError` naming `NamedTuple`, `field_x`), `length`, `first` (`ArgumentError` when empty), `last`, `firstindex`, `lastindex`, `iterate`, `indexed_iterate`, `keys` (its names as symbols, `syms`) and `values` (its fields as a tuple; `builtins.tsv` rows of their own, whose `keys` of any other value is refused, R1014, and `values` gives the value, Base's `values(itr) = itr`); `isempty` (no fields; with `Base.diff_names`, a `builtins.tsv` row of a keyword sorter's, #1851, whose `isempty` of a tuple is rc1's and of anything else refused, R1470); `isdefined(nt, :k)` (whether `k` names a field, `isdefined_of`, R4610 for any other instance); `==` and `!=` (`compared`, `named_eq`, #2044 V2b): the fields compared as tuples by the builtin `==` for the same names (`types::instances::same_sym_lists`), `false` for other names or a value that is no NamedTuple; `print`, `println`, `string` and `repr` of one value (`printing`, `shown_call`) see their arguments through a view (`view`, `views`, #2044 V2): each NamedTuple inside them, its fields first, replaced by a type value printed as rc1's `show` writes it (`named_text`: `(a = 1, b = 2.0)`, `(a = 1,)`, `NamedTuple()`, and with a field type that isn't concrete `@NamedTuple{a, b::Real}((1, 2))`; a name in `var"…"` when it isn't valid, `sym_shown`, and refused, R4607, when it may be an operator), as `reflect::circular` makes one; and a guard (`named_call`, `passes`): a NamedTuple anywhere else in the arguments, or given to any other builtin (which would read it as a plain instance: `isequal`, `<`), is refused (R4600, R4601), but for `===`, `!==` and `tuple` (`keeps`), which take any value. `reflect` names its type `NamedTuple` in `FieldError` and `setfield!`'s error (`label_of`, `type_label`). All of these stand in for rc1's `namedtuple.jl`, and retire as Base's source loads (#2065). |
@@ -131,8 +194,9 @@ speed belongs in `eval_ir`, the machine or later JIT work.
 | [`Keywords.antt`](specs/Keywords.antt) | A keyword call of a builtin (#2046): `kw_call` (`string`'s keyword method by `string_kw`: `one_int`, `base_pad` over the NamedTuple's names, `string_with` and `written` over numtext's `write_int`; else its `kw_error`), which `EvalIr`'s `kw_m` and lowering's `reval` share. |
 | [`Code.antt`](specs/Code.antt) | The code a run holds, `Code`, and an accessor for each of its fields: `statements`, `slotnames`, `nargs`, `isva` and `site`. Every read goes through them (#2412). |
 | [`EvalIr.antt`](specs/EvalIr.antt) | `eval_ir` (#336): `Frame`, `Machine`, `entry`, `read` (a slot, an `SSAValue`, a global of Main with Base's names behind it, a global of Core with a value here (`core_value`, read by `core_name`: a type Core names, #655, a type only its path names, #1650, or an intrinsic's value, #1607), a literal), `callee_m`, `invoke`, `is_apply_type`, `apply_type_m`, `is_kwcall`, `kwcall_m` (its call `kw_m`, `Keywords.kw_call`), `is_apply_iterate`, `splat_v`, `splats` (a splatted call, #2084), `Control`, `decide`, `store`, `step`, `Result`, `run_from`, `eval_ir`, `ending` and `run_ir`, written with `Monad.antt`'s `MS`. Calls into code (#654): `call_type`, `apply` (`s_apply`'s dispatch, then `run_called`: the body found by `body_at`, run), `run_control` (a push run so: one step, two drivers, #921), `define_typed` (a `define_method` with no name: the first operand's value the callee's type, a closure's, #1578, or `Type{P}`, a method of the type `P`, #1700: `typed_callee`), `define_wtyped` (the same with static parameters, #2915), `call_entry`, `returned_from`, `runner` (a body run one level down; opaque to the tactic), the evaluator `…_with` a runner and the bodies, `out_of_calls` and `run_program`. The machine (#921, [the design](../../../docs/design/machine.md)), which runs calls with the callers as data: `Called`, `entry_frame`, `s_apply` (dispatch, then the body's entry, not run), `s_user_call`, `s_value_call` and `s_splat_m`, `s_call_with`, `s_rhs_with`, `Dest`, `deliver`, `SControl`, `s_step` (one statement, frame-local), `Suspended`, `State` (each activation with its own fuel), `move` (a step, a push or a pop), `cost`, `waiting` and `weight` (the measure every move that goes on lowers), `s_go`, `s_run` (the run to its end, its limits the recursion's: `depth` callers, each activation's fuel), `heard`, `s_listen` (up to `n` moves, to the first event, #921) and `quiet` (the state with its events taken out), `trace_m` and `quiet_m` (a machine's events, and the machine without them), `TraceEntry`, `caller_entry` and `backtrace` (a state's waiting calls, #2899), and the machine's roots `s_eval_ir`, `s_eval_ir_in` and `s_run_program`. |
+| [`Terminates.antt`](specs/Terminates.antt) | When a body terminates (#3931): `at_limit` (a run that ended at one of the two limits, fuel and call depth), `run_body`, and `Terminates fa bs P b`: from every start in `P` there are a depth and a fuel at which `b` ends, and not at a limit. At larger limits it is the same run (`larger`), and the run has one answer (`Answer`, `answer`, `answer-one`). |
 | [`Monad.antt`](specs/Monad.antt) | The evaluator's effects as a monad (#347): `MS S A`, a step over a state `S` that gives an `A` or stops with an exception, keeping the state either way (`ExceptT Exception (State S)`)`). Since #838 it is facts' `State` (`St S Exception`; `Step`'s constructors `done` and `stop`): `pure`, `bind`, `throw` and `traverse` are aliases of `ret`, `bind`, `throw` and `each` that eval_ir's spec and the Rattle code's models use. Base's `Outcome` is `Step Exception Value` (#864), so the tree evaluator's steps are the same monad, and a builtin's outcome is a step as it is; the laws are facts' (`step-cases`, `right-id`, `assoc`, `mapM-snoc`). |
-| [`Marks.antt`](specs/Marks.antt) | Whether a body's mark (`xir`'s `Mark`, #3912) holds at a world (`holds_at`): every reading of its proof finds there what it found (`reads_alike`). A method lookup is dispatched again (`found`: dispatch's answer as the entries it found, `found_of`; none for a give-up or a store that isn't addressable and well formed); a global is read again (`first_at`: the first world of the partition covering the world, as `pr.find_at` finds the binding). The readings as a proof makes them (`lookup_reading`, `global_reading`) hold at their own world (`reads-lookup_reading`, `reads-global_reading`). `src/marks.rt` computes each, equal to its spec. What each effect a mark names says of a run is E2's (#3911). |
+| [`Marks.antt`](specs/Marks.antt) | Whether a body's mark (`xir`'s `Mark`, #3912) holds at a world (`holds_at`): every reading of its proof finds there what it found (`reads_alike`). A method lookup is dispatched again (`found`: dispatch's answer as the entries it found, `found_of`; none for a give-up or a store that isn't addressable and well formed); a global is read again (`first_at`: the first world of the partition covering the world, as `pr.find_at` finds the binding). A global's function is read again (`function_of`: the read, `EvalIr.read_in`, finds a function of the same declaration; `function_of-ok` says what one that holds found, #3914). The readings as a proof makes them (`lookup_reading`, `global_reading`, `function_reading`) hold at their own world (`reads-lookup_reading`, `reads-global_reading`, `reads-function_reading`). `src/marks.rt` computes each, equal to its spec. What each effect a mark names says of a run is E2's (#3911). |
 | [`Lib.antt`](specs/Lib.antt) | The crate's spec modules. |
 
 ## Exported lemmas (`lemmas/Walk.antt`, #336)
@@ -166,7 +230,8 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `loggrew-closed`, `loggrew-mono`, `loggrew-same`, `lift-logged` | `LogGrew X` is a preorder, widens with `X`, holds of an unchanged log; through calls as `lift-kept`. |
 | `told_m-recorded`, `told_m-silent` | A step's telling adds told events alone (`Unasked`), and none when the step wrote none (any binding). |
 | `ask_of`, `answered-logged`, `run_control-logged`, `step_with-logged` | A question adds its one ask (`ask_of`); a step adds its telling's, then its callee's or its ask (`AsksIn X`). |
-| `has-logged`, `has-quiet`, `has-noforeign`, `has-asksnew`, `CallsIn`, `RunsLogged`, `after-with` | **A body set says only `X`**: the bodies `B`, which every call stays in (`CallsIn`), when each of their steps' telling and asks do; the three effects from each step's events or asks alone. |
+| `has-logged-at`, `EntersIn`, `calls-enters`, `has-logged`, `has-quiet`, `has-noforeign`, `has-asksnew`, `CallsIn`, `RunsLogged`, `after-with` | **A body set says only `X`**: the bodies `B`, when each of their steps' telling and asks do and each body a step enters is in `B` (`EntersIn`; for bodies every call stays in, `CallsIn`); the three effects from each step's events or asks alone. |
+
 | `InRegime`, `Within`, `Under` | A binding's replies in a regime; one regime within another; **an effect under a regime** (every binding in it). |
 | `RegimeBasis`, `may_drop` | A binding's regime is `regime_proved` (with its proof) or `regime_trusted` (an embedder's statement at the environment level, never the user API); a check may be dropped only under a proved one. |
 | `within-refl`, `within-trans`, `within-lawful`, `in-within` | `Within` is a preorder, with the default regime on top. |
@@ -174,7 +239,29 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `SilentIn`, `AlikeOn`, `told_m-env`, `run_called-env`, `run_control-env`, `step_with-env`, `on-env`, `run_from_with-env` | A step that writes no event runs alike through any two environment bindings beside one foreign binding; so does a body of a set whose calls stay in it. |
 | `quiet-env-free`, `quiet-every-env` | **A quiet run doesn't hear the environment binding**: bodies whose steps write no event run alike under any environment binding, so what holds under one holds under every regime. |
 | `WorldStable`, `lift-world` | `world_stable`: no `latestworld`, the frame's version as at the start (`KeptBy frame_at`); through calls by `lift-kept`. |
+| `Anchored`, `anchored-none`, `Steady`, `steady-closed`, `steady-of`, `steady-s_step` | Every open handler's world is the frame's version (`Anchored`; so with none open). `Steady`: the version kept and the handlers anchored if they were, a preorder; a `frame_only` statement's step is steady (`enter` opens a handler at the running world). |
+| `told_m-steady`, `returned_from-steady`, `run_called-steady`, `answered-steady`, `run_control-steady`, `step_with-steady`, `LocalIn` | A step's telling, a callee's run (the caller's frame given back) and an answer delivered in the frame (`LocalIn`) are steady. |
+| `catch-steady`, `caught-steady`, `WorldAt`, `has-world` | **`world_stable` from each step**: a catch from anchored handlers goes back to the frame's version; so bodies whose statements are `frame_only`, their controls' destinations in the frame, keep the version from an anchored start. Nothing is asked of the bodies called. |
+| `AllocOnly`, `HeapGrew`, `definitions`, `defined`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (`defined`: the store but the heap and the type store, and the current module) but the types a call interns (the maintainer's choice on #3914), the type store only grown (`types_of`, `TypesGrew`: the old store a prefix of the new, #4389), so a pass that drops such a call renames types at most (#4297). |
+| `alloconly-untold`, `alloconly-newonly`, `effectfree-quiet`, `effectfree-asksnew` | `effect_free` is `quiet` and `AsksNew`. |
+| `heapgrew-closed`, `freefrom-closed`, `closed-then`, `lift-rel`, `lift-effectfree` | `HeapGrew` and `FreeFrom` are preorders; `lift-rel` lifts any preorder on states through calls (`lift-kept`, `lift-logged`, `lift-footprint` have its shape). |
+| `MachFree`, `told_m-free`, `run_control-free`, `answered-free`, `catch-process`, `step_with-free`, `RunsFree`, `has-effectfree-at`, `has-effectfree` | **`effect_free` from each step**: the bodies `B`, which every call stays in, when each step writes no event, on the machine only grows the heap and defines nothing (`MachFree`), and asks for nothing but a new cell delivered in the frame. A catch moves the frame alone (`catch-process`). |
+| `told_m-free-at`, `RunsFreeAt`, `EntersAt`, `run_control-free-at`, `step_with-free-at` | The same, step by step, with each callee's start known (#3914, E4 layer 3b): a step `MachFree` on the quiet machine it starts from (a call's callee is read there), and each body a control enters starting, in its first frame, in `B`. |
+| `Gives`, `Yields`, `yields-bind`, `yields-plain`, `local-s_step`, `told_m-gives`, `has-world-frame` | An action's values in `X`, through a sequence; a `frame_only` statement's controls go to the frame (`LocalIn`), so **`world_stable` from `frame_only` alone**. |
+| `Somes`, `every-take`, `every-get` | `Every` of a prefix, and of an element got. |
 | `cell_at`, `grant_of`, `Ungrants`, `WroteOnly`, `Footprint`, `wroteonly-closed`, `every-split`, `lift-footprint` | `footprint`: every cell not granted in the call's exchanges is as it was, a preorder; through calls as `lift-logged`. |
+
+## Exported lemmas (`lemmas/Calling.antt`, #3914)
+
+A call through a global that holds a function no builtin runs (E4 layer 3b): the step changes only the type store, which only grows (#4389), and enters at the caller's world, in a frame with no handler open.
+
+| Lemma | What it says |
+|---|---|
+| `untyped`, `TypesOnly`, `typesonly-refl`, `typesonly-eq`, `typesonly-store`, `typesonly-trans`, `typesonly-world` | The machine with its type store emptied; from `m` to `n` only the type store changed, and only grew (`TypesGrew`), as putting a grown store in place does; it keeps the frame's world. |
+| `prefixb`, `prefixb-prefix`, `prefix-prefixb`, `dispatch_type-prefix`, `statics_at-prefix`, `meet_all-prefix`, `ambiguity-prefix`, `apply_a`, `apply-grew` | What `s_apply` interns on a function's call keeps every handle (#4389): the call type, its entry's static parameters (types' `Lemmas/Growing`, dispatch's `static_slots-prefix`), an ambiguity's intersection. `prefixb` decides `Prefix`, so `grind` carries it through `s_apply`'s cases. |
+| `CalledAt`, `CallEnd`, `callend-of`, `callend-shift`, `callend-cond`, `callend-bind` | A call's result from `m`: `TypesOnly`, nothing asked, a body entered at `m`'s world; built from its forms, through a branch, after reads. |
+| `apply-fn`, `probe-types`, `s_fn-fn`, `user-call-fn`, `call-fn` | Dispatch's call of a function (`s_apply`, `s_fn`), and a call of Main's global that reads one whose declaration no builtin has (`op_decl` false), end so. |
+| `bound_reading`, `bound_readings`, `reads-defined`, `reads-typesonly` | Readings of bindings alone (no lookup) find the same in processes with the same `defined`, so a call that only interns types, grows the heap or tells keeps a mark's readings. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
@@ -182,7 +269,7 @@ What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`.
 
 | Name | Says |
 |---|---|
-| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
+| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps`, `FrameRun`'s `Stable` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
 | `Kept N`, `kept-closed`; `Implies J`, `implies-closed` | A measure of the state unchanged, of any type; a fact of the state kept. |
 | `After I E i x`, `after-everywhere` | Where a step leaves the run: a place with its fact, or an end in `E`; a fact kept everywhere. |
 | `run-ok` | One body, by facts at its places, at every fuel. |
@@ -202,17 +289,18 @@ simulation was by `plain_walk`; since #3710 it is by `Catching.antt`'s `around`.
 
 ## Exported lemmas (`lemmas/Replies.antt`, `lemmas/Catching.antt`, `lemmas/Listing.antt`, #3710, #3844)
 
-Code run under two streams of replies. One is to its writes (`Binding.stream`), event `k` of the trace answered by
-reply `k`. The other is to its asks of the foreign binding (`Foreign.feed`): an ask leaves no event, so that stream
-is consumed, and a `Heard` is a machine with the replies still left of it. Past its end `Refusing` answers.
+Code run under any binding (`fa : Answers S`, #3852): what it answers to the writes, and to the asks of the foreign
+binding, each from its state `S`. A `Heard S` is a machine beside that state. Two streams of replies are one such
+binding (`Eval.streams`): `Binding.stream` to the writes and `Foreign.feed` to the asks, past whose ends every write is
+written and `Refusing` answers.
 
 | Name | Says |
 |---|---|
-| `heard_step ws ci i st m` | One statement's step: a write of its own that the stream fails throws from it (`Binding.fails_since`), and an ask of its own takes the next reply. `step_with-heard`: the recursion's driver through both streams runs it so. `heard-refusing`: with no reply left, it is the step under `Refusing`. |
+| `heard_step fa ci i st m` | One statement's step: a write of its own that the binding fails throws from it (`EvalIr.told_since`: what the trace gained, told), and an ask of its own takes the binding's reply. `step_with-heard`: the recursion's driver through `fa` runs it so. `told_m-since`: the machine's telling is `told_since`. |
 | `Foreign.feed-fits`, `feed-pointer`, `feed-keeps`, `feed-blind`, `feed-replay` (`specs/Foreign.antt`) | A stream of replies keeps the laws of a foreign binding. The stream's answer to a version ask doesn't depend on the version asked with; a run's answers, given again as a stream, are given again, whatever versions it asks with. |
-| `above ws d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
-| `around ws ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
-| `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, with the replies past its trace left, and the same replies to asks. |
+| `above fa d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
+| `around fa ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
+| `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, the binding left in the same state. |
 | `run-more` | A run that ended, its result not `out_of_fuel`, ends the same with more fuel. |
 | `run-listed` (`lemmas/Listing.antt`) | A root's run under any lawful bindings is its run under the lists of the replies that they gave, whatever replies follow in them. |
 
@@ -259,6 +347,59 @@ The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.
 | `occ-ok`, `occ-thrown`, `occ-same`, `deliver-next` | What the recursion's results say: `out_of_calls` keeps an `ok` and makes no other, and a throw is the machine's or its end out of fuel; a delivered value goes on to the next statement or throws. |
 | `go_on`, `Reach`, `raise-reach` | A throw does the same on both (RFC 02, after napes's): caught in the activation, both go on at the catch block; else both end with what leaves. |
 
+## Exported lemmas (`lemmas/Limits.antt`, #1454)
+
+Build with `bazel build //crates/verne/eval`. Import `Rattle.eval.specs.Lemmas.Limits`.
+Keep the same code, bodies, process, binding model and initial binding state. A failed
+write can be caught. The event trace records the attempted write even then.
+
+| Name | Says |
+|---|---|
+| `machine-until`, `machine-limits` | Give the machine more room for callers and each activation up to `d` more steps. The whole answer stays equal, or the small run ends at a raised limit. Then the larger run reaches its process and binding state, so the small trace is a prefix. Requests may be pending. |
+| `recursion-limits`, `eval_ir_in_under-limits` | The same equality or prefix for the recursive evaluator with bodies. Compare the result after `out_of_calls`, the process and the binding state, not the flight. |
+| `eval_ir_in-mono`, `run_program-mono` | More fuel at the built-in depth keeps every answer except `out_of_fuel`, including an overflow. |
+| `eval_ir_in_under-mono`, `program-mono` | Raise both bounds and exclude both limit results to get equality. `program depth` is `run_program`. |
+| `program-prefix`, `run_program-prefix` | Even at a limit, all stdout bytes remain a prefix. Finalization can add an uncaught exception that disappears with more depth. |
+| `escapes`, `reply-overflow` | No handler catches a limit or refusal. An overflow can come from a foreign reply, so its tag alone cannot identify a depth check. |
+
+## Exported lemmas (`lemmas/Fuel.antt`, #1454)
+
+`Rattle.eval.specs.Lemmas.Fuel` compares `run_from_with` from any statement.
+`run_more_under` raises both bounds and `run_more` raises fuel alone.
+Apply `out_of_calls` to the premise because a callee's fuel failure comes back
+as `exhausted`. The equality keeps the raw result and the entire final frame,
+even when a call failed. `loaded_more` specializes this to `run_alone`.
+
+## Exported lemmas (`lemmas/Terminates.antt`, `lemmas/AnyBinding.antt`, `lemmas/TerminatesExamples.antt`, #3931)
+
+That a body terminates, and what a pass may take from it: `Rattle.eval.specs.Lemmas.Terminates`. Each lemma speaks of one
+binding `fa` and one program's method bodies `bs`, both arbitrary; a start holds the binding's state. `AnyBinding` compares
+runs through two bindings.
+
+| Name | Says |
+|---|---|
+| `lift-terminates`, `ends` | The measure rule. `P`, `Q` and `I` are `Lift`'s; `m` is a number for each start and `v` one for each place. If each call goes to a start in `P` with a smaller `m`, or to a body already known to end (`Covered`), and each step inside a body makes `v` smaller, then every body terminates from `P` and ends in `Q`. An order on pairs is written as one number (`count`'s `v`). |
+| `never`, `never-terminates` | The rule that refutes it: places that no step leaves, given calls that end at a limit, so every run ends at one. |
+| `callee`, `step-one` | The one body that a step runs, and its start; runners that agree there make the same step. |
+| `cut-off`, `cut-after` | A step whose call ended at a limit ends there: no `catch` takes a limit. |
+| `computed-ahead` | For a call computed ahead (#3919): if the call's body once ran to an end, then at any other limits the statement does what that answer does, or a limit ends the program there. The run ahead has the same binding, the same state of it, and the call's own frame, process and flight. |
+| `any-binding` (`AnyBinding`) | A run that asks its binding nothing and tells it nothing is the same run through every binding, from any state of it: the same ending and machine, and the state left as it was. The evidence is one run, recorded (`Interaction.recorded`), whose log stayed empty. |
+| `folded-anywhere` (`AnyBinding`) | `computed-ahead` with that run, for a fold at compile time (#3919): the run ahead may have had another binding. It still starts from the call's own frame, process and flight; for another process the call has to be `:consistent` (#3918). |
+| `not-held-up` | For a statement removed (#3917): if its call's body terminates, then from some limits on the statement does what the one answer does; below them it does the same, or a limit ends the program there. |
+
+`TerminatesExamples` has the first programs: `pred-ends` (no call), `down-ends` (`down`, and `ev` and `od`, which call each
+other), `count-ends` (a `while` loop), `down-anywhere` (`down(3)` through every binding), and the refutations `r-refuted`
+(`r() = r()`) and `spin-refuted` (`while true end`).
+
+## Exported lemmas (`lemmas/Output.antt`, #3370)
+
+For a binding that can fail, use `Rattle.eval.specs.Lemmas.Output`.
+`Records fa out` says foreign replies leave `out` alone and events append
+the stdout bytes reported written. A failed write contributes its accepted
+part. `recording fa` adds this log to any model. `machine-output` and
+`eval_ir_in_under-output` give the prefix law for that log, including across
+a caught write failure. What the operating system did is outside the model.
+
 ## Exported lemmas (`lemmas/Trace.antt`, #921)
 
 A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported from #1165).
@@ -272,6 +413,7 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 | `blind-took` | Taking a foreign reply (`took`, #3378) reads the definitions and the heap and writes the heap: blind to the trace. |
 | `blind-catch`, `blind-caught`, `under-after`, `unwind-after`, `raise-after` | A catch, and a throw's way down the callers, don't see the trace (RFC 02). |
 | `BlindRunner`, `blind-run_called`, `blind-run_control`, `blind-step_with`, `blind-run_from_with`, `blind-runner` | The recursion is blind to `after t` too: a step with any blind runner, a run whose runners all are, and its own runner at every depth and fuel. |
+| `run_from_with-after`, `eval_ir_under-after`, `eval_ir_in_under-after`, `run_alone-after`, `eval_ir-after`, `eval_ir_in-after` | So are the recursion's roots, through any binding and with or without bodies: from a process with events `t` before its own, the same result and binding's state, and `t` before the process left. Lower's statements are blind through these, with no agreement with the machine. |
 | `after_m-after_m`, `quiet_m-after`, `quiet_m-quiet`, `run_from_with-quiet`, `step_with-quiet` | A machine is its events before its quiet self (`quiet_m`), so the recursion from it is the recursion from the quiet machine with those events in front: why it can hand each step's events to a binding and go on. |
 
 ## Exported lemmas (`lemmas/Telling.antt`, `lemmas/Hearing.antt`, #3370)
@@ -349,8 +491,8 @@ with it.
 | `statics_at-rn`, `too_new-rn`, `scored_entry-rn`, `scored-rn`, `closest-rn`, `inst_error-rn`, `open_any-rn`, `open_by_any-rn`, `open_reached-rn`, `dispatch_type-rn`, `probe-rn` | Layer A2b: what a call step reads of the table at the frame's version, at `σ w` over the renamed table, is the read at `w` (with dispatch's `dispatch-rn`): the static parameters, the `MethodError`'s candidates and their "too new" note (`mono-ltb`); the open-type tests read signatures only. |
 | `rn_od`, `with_store-rn`, `convert_h-rn`, `convert_of-rn`, `convert_only-rn`, `named_new-rn`, `convert_one-rn`, `partial_then-rn`, `named_with-rn`, `partial_typed-rn`, `partial_new-rn`, `no_method_ctor-rn`, `bare_ctor-rn` | A type called with no method bodies (`bare_ctor`) at `σ w` over the renamed definitions gives what it gives at `w`, the definitions after it renamed (`rn_od`); the conversions it falls back on carry the table untouched. |
 | `rn_l`, `rn_out`, `md_too_new-rn`, `fresh_or-rn`, `main_from-rn`, `base_from-rn`, `user_from-rn`, `module_from-rn`, `module_get_at-rn`, `md_global_at-rn`, `getglobal_m-rn`; `read_global-rn`, `read_base-rn`, `read_user-rn`, `unheld_base-fix`, `read-rn` | Layer A2c: a partition read at `σ v` of the renamed bindings, Main's, Base's, Core's or a user module's (and `getglobal`), is the read at `v`, its outcome renamed (`rn_out`): only a "may be too new" `UndefVarError` carries the read's version. So is an operand's read on the renamed machine (`read-rn`, for layer A3). |
-| `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offer-rn`, `offers_go-rn`, `offers-rn`, `offered-rn`, `const_is_base-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
-| `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
+| `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offer-rn`, `offer_source-rn`, `source_const-rn`, `source_count-rn`, `merge_offer-rn`, `offer_step-rn`, `offers_go-rn`, `follow-rn`, `offers-rn`, `offered-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `from_main-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
+| `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `from_main-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
 | `map-fixed`, `rn_last-id`, `rn_range-id`, `rn_entry-id`, `rn_table-id`, `rn_part-id`, `rn_global-id`, `rn_globals-id`, `rn_module-id`, `rn_defs-id`, `rn_seals-id`, `rn_store-id`, `rn-id`, `rn_scope-id`, `rn_exc-id`, `rn_out-id` | **The identity renames nothing** (#3540 B4, the trees, part 2): a law of a renamed run, at `λ x. x`, is a law of the run itself. |
 | `win_ids-rn`, `own_at-rn`, `all_own-rn`, `win_own-rn`, `am_beaten-rn`, `unbeaten-rn`, `candidate-rn`, `candidates-rn`, `sigs_of-rn`, `ambiguity-rn` | A call's other reads of the renamed table and seals (`Unheld`'s, `Ambiguity`'s, for layer A3) are the same. |
 
@@ -462,19 +604,41 @@ the tail shift at the start, and room at the original run's last machine.
 ## Exported lemmas (`lemmas/EquivariantTree.antt`, #3540, layer A4d)
 
 The tree evaluator's run commutes with renaming its versions, over the world asks' replies it took:
-`Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `σ 0 ≡ 0`, `TailShift` at the
-start's version, and room at the run's last version. `σ 0 ≡ 0` is needed by the trees only: `Eval.state_globals`
-puts `Process.module_globals`, live from version 0, into the tree's view unrenamed. Lowering's reval uses the
+`Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `TailShift` at the
+start's version, and room at the run's last version: every renaming the machine's law covers (#3871). The law is
+said at the stream instance (`Eval.streams`, #3852): a state is the tree's (`rn_t` renames it) with its binding's
+replies, the asks' replaced (`rn_tstate`). The tree's view puts Main's module constants live from the state's ghost
+`origin` (`Eval.state_globals`), which `rn_t` renames as `rn` renames the process's. Lowering's reval uses the
 same kit (`lower`'s `lemmas/EquivariantReval.antt`).
 
 | Name | Says |
 |---|---|
 | `Hyp`, `Over`, `TOver` | **The law's shape:** a run's growth (its version no older), the replies it took (`taken`), and, for every `σ` with `Hyp` and room, the renamed run from the state renamed with `taken ++ rest` ends as the run, renamed, with `rest` left. |
 | `over-leaf`, `over-pure`, `over-cond`, `over-at`, `over-bind`, `over-then`, `over-map`, `over-pre`, `ro`, `ro-out`, `le-self`, `le-tr` | The kit: an action that takes no reply, a branch, a bind (the replies taken in order), a state changed first. |
-| `world_outcome-fix`, `fails-fix` | A version's number and a builtin's failure carry no version. |
+| `world_outcome-fix`, `fails-fix`, `failure-fix` | A version's number and a builtin's failure carry no version, nor does a failed write the binding said. |
 | `declare_t-rn`, `store_var-over`, `assign-over`, `node-over` | A global declared and stored, an assignment, a node by its head. |
-| `hyp-id`, `room-id`, `rn_tstate-id`, `eval-retake` | **At the identity** (#3540 B4, the trees, part 2): `Hyp` holds of `λ x. x`, room for `σ` is room for it, and so a run under the replies it took, then any, ends as it did (`eval-retake`): one list of replies runs a tree and its renamed copy. |
+| `hyp-id`, `room-id`, `rn_t-id`, `rn_tstate-id`, `eval-retake` | **At the identity** (#3540 B4, the trees, part 2): `Hyp` holds of `λ x. x`, room for `σ` is room for it, and so a run under the replies it took, then any, ends as it did (`eval-retake`): one list of replies runs a tree and its renamed copy. |
 | `eval-over`, `eval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `tv.eval f e (rn_tstate σ (taken ++ rest) s) ≡ (rn_out σ o, rn_tstate σ rest s')`. |
+
+## Exported lemmas (`lemmas/TreeStreams.antt`, #3852)
+
+The tree evaluator at its stream instance (`Eval.streams`: `Binding.stream` for the writes, `Foreign.feed` for the
+asks): `Rattle.eval.specs.Lemmas.TreeStreams`.
+
+| Name | Says |
+|---|---|
+| `told-streams`, `told-streams-nil` | A print told to the streams, the replies past event `k` left: the failure `Binding.fails` gives by position, the trace with the write, and the replies past it. Under no replies, none fails. |
+| `feed-world-n`, `feed-resolve-n`, `feed-address-n` | An ask that isn't an allocation keeps the count the binding answers an allocation from. |
+
+## Exported lemmas (`lemmas/SameAnswers.antt`, #3852)
+
+One run through two bindings that answer alike: `Rattle.eval.specs.Lemmas.SameAnswers`. Its parameters are `fa : Answers S`,
+`fb : Answers T` and `h : S → T`, such that `fb` from `h s` replies as `fa` from `s` and goes on from `h`'s next state.
+
+| Name | Says |
+|---|---|
+| `tell_all-same`, `answered-same`, `control-same`, `heard_step-same`, `run_from-same`, `eval_ir_under-same` | A code's run through `fb` from `h s` is its run through `fa` from `s`: the same result and process, `h` of the state left. |
+| `bare`, `no-replies` | The streams with no reply left (`Eval.streams` from `bare n`) are the refusing binding from the count `n`. So a program's run (`eval_ir`) is a run under the streams. |
 
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
 
@@ -528,6 +692,18 @@ monoid action (`cn_value-id`, `cn_value-then`).
 | `egal-identical`, `egal-cn` | A call of the builtin `===` on two values answers by `identical`, refusing none, so it answers alike on the two renamed. |
 | `injective-of` | The converse: a map that keeps every answer of `===` is injective. |
 
+## Exported lemmas (`lemmas/Ranges.antt`, #4068)
+
+What a range's slices and ends hold, counted in the integers: `Rattle.eval.specs.Lemmas.Ranges`. `length` of a range is a
+word that wraps, so no spec may use it as a count; `b.range_count` is the count.
+
+| Lemma | Says |
+|---|---|
+| `range_count-signed` | The count of a range that isn't empty is `last - first + 1` of its signed ends. |
+| `cut-count` | A range that `first(r, m)` or `last(r, m)` answers has `min(m, count of r)` elements. |
+| `slice-count`, `empty-slice` | `r[c:d]` has `d - c + 1` elements if the length of `r` is an `Int64`, and none for an empty `c:d`. |
+| `first-starts`, `last-ends` | A slice from position 1 starts where `r` does, and one to the last position ends where `r` does. |
+
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
 World age's run invariant: `Rattle.eval.specs.Lemmas.Aged` and `.AgedRun`. `aged` of a store: every range
@@ -563,6 +739,28 @@ The heap's length, kept by every statement: `Rattle.eval.specs.Lemmas.HeapRun` (
 | `module_assign-heap`, `module_declare-heap`, `module_define_const-heap`, `module_set_kind-heap`, `cur_declare_const-heap`, `cur_define_const-heap`, `type_const-heap`, `typed_store_p-heap`, `printed-heap`, `bump-heap` | The process's writers that leave the heap as it was. |
 | `keeps-bind`, `keeps-each`, `keeps-cond`, `keeps-step`, `keeps-ready`, `keeps-plain` | A sequence keeps it when its parts do. |
 
+## Exported lemmas (`lemmas/FrameRun.antt`, #3911)
+
+The frame's version (`frame_at`), kept by a statement's step: `Rattle.eval.specs.Lemmas.FrameRun`, the step lemmas for E2's `world_stable`. A step moves it in two places only: `latestworld`, and an assignment to a global that makes a binding (`after_bind`, #2876). The walk is `Plain.antt`'s, statement by statement, and it is about the version, the slots and the statements' values together (`Still`, #4036).
+
+| Lemma | Says |
+|---|---|
+| `still-s_rhs` | The right side of an assignment keeps the version, every slot and every value. |
+| `apart-s_step`, `apart-put` | The step of statement `j`, when it is no assignment, `newvar` or `latestworld` (`leaves_slots`), keeps the version, every slot and every value but its own (`Apart j`). |
+| `stable-s_step` | The step of a statement that is `frame_only` keeps the frame's version (`Stable`, of `frame_at`). Such a statement is no `latestworld` and assigns no global; `enter` and `leave` are included. |
+| `stable-deliver`, `stable-replied` | A value delivered to a destination in the frame (`local_dest`: a statement's value or a slot, `local_target`) keeps it. |
+| `stable-bind`, `stable-each`, `stable-cond`, `stable-step`, `stable-ready`, `stable-plain` | A sequence keeps it when its parts do. |
+
+## Exported lemmas (`lemmas/Entered.antt`, `lemmas/Straight.antt`, #4036)
+
+What a body can be entered with, and where a step goes on: `Rattle.eval.specs.Lemmas.Entered` and `Lemmas.Straight`.
+
+| Lemma | Says |
+|---|---|
+| `entered-s_step` | What holds of every frame that `s_apply` makes, holds of every frame that a statement's call enters: no other step makes one. |
+| `fresh-s_step` | A callee starts with no handler of its own. |
+| `straight-s_step`, `straight-step_with` | A statement but `goto`, `gotoifnot` and `return` (`goes_on`) goes on to the next or throws, also after its call or request. |
+
 ## Exported lemmas (`lemmas/Counting.antt`, `lemmas/CounterRun.antt`, #2881)
 
 Allocation by counting: `Rattle.eval.specs.Lemmas.Counting` and `…CounterRun`. The refusing binding's counter tracks the heap's length: the roots start it there (`alone`, `heap_end`), `grant` takes a handle only at the heap's end, and so a granted cell moves both by one.
@@ -589,8 +787,31 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
 | `write-laid` | Fields at offsets that `types`' `lays` holds of are written: none begins before the last has ended. |
 | `le-le_bytes`, `length-le_bytes` | Bytes written little-endian (`hs.le_bytes`) read back (`hs.le`) as the word, at any offset. |
 
+## Exported lemmas (`lemmas/PassRelation.antt`, #3908)
+
+What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, from one top-level statement and its start to
+what the pass makes of them: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The output sees and tells the
+same as the input, with fewer cells, and leaves the same process behind, all up to a map of cells' and types' numbers
+(`specs/ProcessShift.antt`). It may take more steps. It nests no deeper where the input ends, and up to what the input told;
+where the input runs on and tells nothing more, that isn't said yet (#4012). The relation speaks only of runs in which every
+allocation was granted: a program may catch a failed one once it throws (#3601), and a pass that drops the cell drops the
+error too.
+
+| Name | Says |
+|---|---|
+| `dead-cell`, `dead-call`, `dead-try` | `C(1); 7` to `7`; `f(); 7` to `7`; `try f() catch end; 7` to `f(); 7`: each is a pass, at every depth and fuel and under every binding of `Host`. |
+| `swapped-types` | So is a dropped `typeof((1,))`, after which two types are made in the other order. |
+| `call-kept`, `print-kept`, `print-before-loop`, `no-new-cell`, `no-deeper` | Refused in what the outside sees: a foreign call or a print dropped, also before a loop that never ends; a cell added; a call added, which overflows at the last depth. |
+| `global-kept`, `field-kept` | Refused in what is left behind: a global's write dropped, another field in a new cell. |
+| `old-cell`, `held-cell`, `two-cells` | Refused in the numbers: one old cell for another, a cell dropped that the program ends with, two cells made one. |
+| `first_asked`, `address-same`, `address-moves` | A binding of `Host` that numbers addresses in the order in which they're asked: an address after a dead cell is the same without that cell. Under the refusing binding, which makes it from the cell's number, it isn't. |
+| `refused-kept`, `held-needed` | A refused cell isn't a dropped one; without `Held` no pass could drop a cell. |
+| `Quick`, `quick-passes`, `passes-quick` | `Passes` between two programs from one start, from runs that compute and back. |
+
 ## How it is checked
 
+- **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
+  alone; `bazel test //crates/verne/eval/tests:eval_tests_test`.
 - **Proofs:** every function is proved equal to its spec.
   - `builtins`: `apply`'s fold is proved in `proofs/Builtins.antt`, and the rest by the tactic.
   - The builtins' table (#350): `proofs/TableSound.antt`'s `table-sound`, generated from
@@ -598,7 +819,8 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
     gives its operation (no earlier entry shadows it), it prints nothing unless
     marked, and `tuple`, `print` and `println` never throw. Three planted bugs were refused (`print`
     marked as printing nothing, `length` as never throwing, an alias given another operation).
-    `first(r, n)` and `last(r, n)` of a range are ranges, and `v[]` and `v[i, j, ...]` take
+    `first(r, n)` and `last(r, n)` of a range are ranges, or an `OverflowError` where the length of `r` is no
+    `Int64` (#4068: `length_overflow`, `range_slice`), and `v[]` and `v[i, j, ...]` take
     trailing `1` indices as Julia's arrays do (#405: `end_two`, `cut`, `index_many`, `all_int`,
     `all_one`, `all_integer`); five planted bugs were refused, and 35 hand-picked programs agree with
     Julia 1.14.
@@ -632,11 +854,11 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
     bugs were refused (a branch's sense, a statement's value one place off, a call's print dropped,
     a step skipping a statement, Base's names read as Main's, assignment to any global, and a
     one-byte print dropped).
-- **Tests of user modules** (#2353): `src/modules_tests.rt` checks the table and the builtins on it against
+- **Tests of user modules** (#2353): `tests/src/modules_tests.rt` checks the table and the builtins on it against
   rc1's answers for `module M; module N; end; end`: reads, `isdefined`, `isconst`, `parentmodule`, `nameof`,
   `fullname`, and assignment through a module with its errors.
 - **Tests of `eval_ir`** (with `expect`: `Run`, `Event`, `Stream` and `BindingKind` have `PartialEq` and
-  `Show`): `src/eval_ir_tests.rt` embeds and runs hand-built `CodeInfo` shaped as Julia lowers
+  `Show`): `tests/src/eval_ir_tests.rt` embeds and runs hand-built `CodeInfo` shaped as Julia lowers
   M5's forms: a global set and printed, a loop over slots, an undefined slot and an unbound global
   (`UndefVarError`), a non-`Bool` condition (`TypeError`), a print before an exception (both
   events, in order), and an endless loop (out of fuel). `eval_ir ∘ embed ∘ lower` against the
@@ -663,7 +885,7 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
   hangs only on what it printed), and `call`'s own answers say `unfolding`. Six planted bugs were
   refused (the last element out of range, `length(nothing)` as 0, tuples of different lengths
   `==`, a number's index past 1 throwing `TypeError`, `tuple` dropping arguments, and a false lemma
-  on two-element lists). `src/builtins_tests.rt` checks each against Julia 1.14's answers.
+  on two-element lists). `tests/src/builtins_tests.rt` checks each against Julia 1.14's answers.
 - **`Core` callees** (#378): `eval_ir` takes a global of `Core` as a builtin's name too, as it does
   `Base`'s, so lowering's `Core.tuple` is the `tuple` builtin.
 - **Ranges and `iterate`** (#338): `a:b` (an empty range's last made `a - 1`; two `Bool`s, a float
@@ -672,7 +894,7 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
   range equal), printing (`1:3`), and `iterate` of a range (the state ends it only at its last, as
   Julia's), a tuple (by position) and a number (once). `indexed_iterate` of anything but a tuple goes
   through `iterate`, its end a `BoundsError`. Proved equal to the spec; seven planted bugs refused;
-  29 hand-picked programs agree with Julia, and `src/builtins_tests.rt` checks each case.
+  29 hand-picked programs agree with Julia, and `tests/src/builtins_tests.rt` checks each case.
 - **Values that are no numbers** (#2057): a number indexes and iterates as its own one element, and a
   struct's instance, a symbol, a type and a function did too: `for x in N()` ran once, and `Int[]`
   was `Int`. `call_full` now gives those Julia's `MethodError` before the operation runs
@@ -684,14 +906,14 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
   (`field_of`, `iterate_at`, `iterate_of`); `element`'s `found` clause bounds the next position, so
   `k + 1` can't overflow. Four planted bugs were refused (the position not advanced, a number's pair
   reversed, a non-`Int` field position as `BoundsError`, a state taken as the first call), and
-  `src/builtins_tests.rt` checks each case against Julia 1.14.
+  `tests/src/builtins_tests.rt` checks each case against Julia 1.14.
 - **Printing instances** (#740): `print_value` writes a struct's instance as Julia does, its name then
   its fields as a tuple, `Q(1, 2.0)`, `E()`, but one field without the tuple's comma, `P(1)`;
   `==` on instances is `===`, Julia's default. Tests: `instances_print_and_compare_as_julia_does`.
 - **Printing tuples** (#378): `print_value` writes a tuple as Julia does, `()`, `(1,)` or
   `(1, 2.0)`, recursing on its elements by `base`'s `size` (`proofs/Tuples.antt`: `elems-next`, one
   more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two
-  elements, `,` without its space, and `close` without the comma in the spec). `src/builtins_tests.rt`
+  elements, `,` without its space, and `close` without the comma in the spec). `tests/src/builtins_tests.rt`
   checks `print` and `println` of tuples, nested and empty, against what Julia 1.14 prints.
 - **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type (numbers of every width, `nothing`, and since #2057 a symbol, a type, a tuple, a range, a struct's instance and a function), Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)), including what they print. 80,000 cases on four seeds agree, and every call of one or two of those kinds with each builtin (39,000 calls, and 88,000 of three), with the regressions in [`tests/difftest/eval`](../../../tests/difftest/eval).
 - **Float literals:** `tools/typescript/src/difftest.ts eval`'s `floatlit` runs `floatlit`'s literals against Julia's
@@ -795,6 +1017,8 @@ one table since #1766):
   `INTRINSIC_DECL` (`Core.IntrinsicFunction`, the last seeded), never a literal (spill 023).
 - **What it reaches for free:** Base's names (`base_name` reads `op_of`), the function value and how it
   prints (`fn_of_op`, `shown`), and calls through values (`value_op`).
+- **Observations:** update [the observer table](#who-can-tell-two-runs-apart) if a builtin or an eval-owned
+  foreign call can distinguish runs that the existing rows treat alike. Give the new row a theorem, a test, or an open gap.
 - **Checks:** a conformance program for the value and its calls, and the difftest operation that
   generates its calls (`difftest.ts eval call` for a pure builtin, `lower types` for a process one).
 

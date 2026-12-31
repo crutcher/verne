@@ -1,0 +1,232 @@
+-- **Only `goto`, `gotoifnot` and `return` choose where control goes** (#4036): after any other statement it goes on
+-- to the next (`straight-s_step`), or the statement throws, or its call or request does as `straight-control` says:
+-- what a callee returns or a binding answers is delivered to the statement, and control goes on.
+--
+-- So a fact for each place of a body (which slots hold an `Int64`, which are defined) can be checked along
+-- the body's own edges: a statement's next one, the label of a `goto` or `gotoifnot`, and a handler's catch block.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from Rattle.base.specs use Value, Exception, Outcome, thrown, unsupported, ok, refused
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop, bind_step, map_step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Target, Rhs, Foreign
+use Rattle.ir.specs as i
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.types.types use Nominal, Node, Decl
+from Rattle.eval.specs.Monad use Step, MS, traverse, bind
+from Rattle.eval.specs.Foreign use Request, call_request
+from Rattle.eval.specs.Store use defs_of, heap_of
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, Answers, Asked, Control, next, jump, returned, read_m, isva_at, static_at, declare_m, define_vals, define_wvals,
+    define_where, define_typed, define_wtyped, define_m, define_import, new_type, declared_type, declare_type_v, declare_const_v,
+    declare_global_v, declare_struct_v, declare_param_v, reserve_struct_v, fill_struct_v, new_m, local_step, step_with, told_m, asked,
+    Called, ready, enter, s_call_with, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, s_ask, plain_m, store, deliver,
+    on_called, s_step, run_called, run_control, replied, answered, own_or_ask, s_foreign, on_m, ask_new, ask_call, ask_world, ask_resolve,
+    ask_address
+
+-- The step goes on to the next statement, or throws.
+abbrev pub straight : Step Control → Bool
+straight (done next) = true
+straight (done (jump l)) = false
+straight (done (returned v)) = false
+straight (stop y) = true
+
+abbrev pub Straight : {S : Type 0} → MS S Control → Type 0
+Straight k = (m : _) → straight (k m).0 ≡ true
+
+-- The same of a statement's control: it goes on itself, or calls or asks.
+abbrev pub goes : Step SControl → Bool
+goes (done (plain c)) = straight (done c)
+goes (done (s_call k fr d)) = true
+goes (done (s_ask q d)) = true
+goes (stop y) = true
+
+abbrev pub Goes : MS Machine SControl → Type 0
+Goes k = (m : Machine) → goes (k m).0 ≡ true
+
+straight-bind : {S A : Type 0} (k : MS S A) (h : A → MS S Control) → ((a : A) → Straight (h a)) → Straight (bind k h)
+straight-bind k h hh m = elim (k m).0 as (λ r. straight (bind_step (r, (k m).1) h).0 ≡ true) [ | done a ↦ hh a (k m).1 | stop y ↦ refl ]
+
+straight-cond : {S : Type 0} (c : Bool) (k h : MS S Control) → Straight k → Straight h → Straight (cond c k h)
+straight-cond true k h a b = a
+straight-cond false k h a b = b
+
+goes-bind : {A : Type 0} (k : MS Machine A) (h : A → MS Machine SControl) → ((a : A) → Goes (h a)) → Goes (bind k h)
+goes-bind k h hh m = elim (k m).0 as (λ r. goes (bind_step (r, (k m).1) h).0 ≡ true) [ | done a ↦ hh a (k m).1 | stop y ↦ refl ]
+
+goes-step : (r : Step Control) → straight r ≡ true → goes (map_step plain r) ≡ true
+goes-step (done next) h = refl
+goes-step (done (jump l)) h = h
+goes-step (done (returned v)) h = h
+goes-step (stop y) h = refl
+
+goes-plain : (k : MS Machine Control) → Straight k → Goes (plain_m k)
+goes-plain k h m = goes-step (k m).0 (h m)
+
+-- ---- A value delivered
+
+straight-store : (x : Target) (v : Value) → Straight (store x v)
+straight-store (i.to_slot s) v m = refl
+straight-store (i.to_global i.main n) v m = grind
+straight-store (i.to_global (i.user k) n) v m = grind
+straight-store (i.to_global i.base n) v m = refl
+straight-store (i.to_global i.core n) v m = refl
+
+pub straight-deliver : (d : Dest) (v : Value) → Straight (deliver d v)
+straight-deliver (to_ssa j) v m = refl
+straight-deliver (to_place x) v m = straight-store x v m
+
+straight-replied : (d : Dest) (o : Outcome) → Straight (replied d o)
+straight-replied d (ok v) m = straight-deliver d v m
+straight-replied d (thrown y) m = refl
+
+goes-on_called : (d : Dest) (c : Called) → Goes (on_called d c)
+goes-on_called d (ready v) = goes-plain (deliver d v) (straight-deliver d v)
+goes-on_called d (enter k fr) = λ m. refl
+goes-on_called d (asked q) = λ m. refl
+
+goes-own_or_ask : (d : Dest) (o : Option Outcome) (q : Request) → Goes (own_or_ask d o q)
+goes-own_or_ask d (some o) q = goes-plain (replied d o) (straight-replied d o)
+goes-own_or_ask d none q = λ m. refl
+
+goes-s_foreign : (f : Foreign) (d : Dest) (vs : List Value) → Goes (s_foreign f d vs)
+goes-s_foreign f d vs m = goes-own_or_ask d (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+  (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m
+
+-- ---- Definitions
+
+straight-define_vals : (e : Exception) (dl : Node) (vs : List Value) (k : ℕ) (va : Bool) → Straight (define_vals e dl vs k va)
+straight-define_vals e dl vs k va m = grind
+
+straight-define_import : (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Straight (define_import ci f ts k va)
+straight-define_import ci f ts k va m =
+  grind (λ (dl : ℕ). straight-bind (traverse (read_m ci) ts) (λ vs. define_vals (refused 1570) (Nominal dl) vs k va)
+    (λ vs. straight-define_vals (refused 1570) (Nominal dl) vs k va) m)
+
+straight-define_typed : (vs : List Value) (k : ℕ) (va : Bool) → Straight (define_typed vs k va)
+straight-define_typed vs k va m = grind
+
+straight-define : (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Straight (define_m ci f ts k va)
+straight-define ci f ts k va m =
+  elim (eqb (length f) 0) as (λ c. eqb (length f) 0 ≡ c → straight (define_m ci f ts k va m).0 ≡ true) [
+    | true ↦ λ e. grind (e, straight-bind (traverse (read_m ci) ts) (λ vs. define_typed vs k va) (λ vs. straight-define_typed vs k va) m)
+    | false ↦ λ e. grind only (e, λ (c : Node). straight-bind (traverse (read_m ci) ts) (λ vs. define_vals unsupported c vs k va) (λ vs. straight-define_vals unsupported c vs k va) m,
+        straight-define_import ci f ts k va m)
+  ] refl
+
+straight-define_wvals : (dl : Node) (vs ws : List Value) (k : ℕ) (va : Bool) → Straight (define_wvals dl vs ws k va)
+straight-define_wvals dl vs ws k va m = grind
+
+straight-define_wtyped : (vs ws : List Value) (k : ℕ) (va : Bool) → Straight (define_wtyped vs ws k va)
+straight-define_wtyped vs ws k va m = grind
+
+straight-define_where : (ci : Code) (f : List ℕ) (ts vs : List Operand) (k : ℕ) (va : Bool) → Straight (define_where ci f ts vs k va)
+straight-define_where ci f ts vs k va m =
+  elim (eqb (length f) 0) as (λ c. eqb (length f) 0 ≡ c → straight (define_where ci f ts vs k va m).0 ≡ true) [
+    | true ↦ λ e. grind (e,
+        straight-bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws k va))
+          (λ xs. straight-bind (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws k va)
+            (λ ws. straight-define_wtyped xs ws k va)) m)
+    | false ↦ λ e. grind (e, λ (c : Node).
+        straight-bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws k va))
+          (λ xs. straight-bind (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws k va)
+            (λ ws. straight-define_wvals c xs ws k va)) m)
+  ] refl
+
+straight-new_type : (n : List ℕ) (dc : Decl) → Straight (new_type n dc)
+straight-new_type n dc m = grind
+
+straight-declared_type : (n : List ℕ) (dc : Decl) → Straight (declared_type n dc)
+straight-declared_type n dc m = grind (straight-new_type n dc m)
+
+straight-declare_type : (n : List ℕ) (v : Value) → Straight (declare_type_v n v)
+straight-declare_type n v m = grind (λ (dc : Decl). straight-declared_type n dc m)
+
+straight-declare_struct : (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value) (ninit : ℕ) → Straight (declare_struct_v n mu fs v vs ninit)
+straight-declare_struct n mu fs v vs ninit m = grind (λ (dc : Decl). straight-declared_type n dc m)
+
+straight-declare_param : (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs ps : List Value) → Straight (declare_param_v n mu fs v vs ps)
+straight-declare_param n mu fs v vs ps m = grind
+
+goes-new : (j : ℕ) (vs : List Value) → Goes (new_m j vs)
+goes-new j vs m = grind
+
+-- ---- A statement
+
+-- Whether a statement's own step leaves control to go on: each but a jump and a return.
+abbrev pub goes_on : XStmt → Bool
+goes_on (julia (i.goto l)) = false
+goes_on (julia (i.gotoifnot x l)) = false
+goes_on (julia (i.ret x)) = false
+goes_on other = true
+
+-- **A statement but a jump and a return** goes on to the next, throws, calls or asks.
+pub straight-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → goes_on st ≡ true → Goes (s_step bs ci j st)
+straight-s_step bs ci j (julia (i.call xs)) g = goes-bind (s_call_with bs ci xs) _ (goes-on_called (to_ssa j))
+straight-s_step bs ci j (julia (i.assign x r)) g = goes-bind (s_rhs_with bs ci r) _ (goes-on_called (to_place x))
+straight-s_step bs ci j (julia (i.atom x)) g = goes-plain (local_step bs ci j (i.atom x)) (straight-bind (read_m ci x) _ (λ v m. refl))
+straight-s_step bs ci j (julia (i.goto l)) g = absurd (cc (g))
+straight-s_step bs ci j (julia (i.gotoifnot c l)) g = absurd (cc (g))
+straight-s_step bs ci j (julia (i.ret x)) g = absurd (cc (g))
+straight-s_step bs ci j (julia i.unreachable) g = λ m. refl
+straight-s_step bs ci j (julia (i.foreign_call f xs)) g = goes-bind (traverse (read_m ci) xs) _ (goes-s_foreign f (to_ssa j))
+straight-s_step bs ci j (julia (i.foreign_global e x)) g = goes-bind (read_m ci x) _ (λ v m. refl)
+straight-s_step bs ci j (julia (i.newvar s)) g = λ m. refl
+straight-s_step bs ci j (julia (i.isdefined s)) g = λ m. refl
+straight-s_step bs ci j (julia (i.declare_function f)) g = goes-plain (local_step bs ci j (i.declare_function f)) (λ m. grind)
+straight-s_step bs ci j (julia (i.define_method f ts [] k)) g = goes-plain (local_step bs ci j (i.define_method f ts [] k)) (straight-define ci f ts k (isva_at bs k))
+straight-s_step bs ci j (julia (i.define_method f ts (v ∷ vs) k)) g =
+  goes-plain (local_step bs ci j (i.define_method f ts (v ∷ vs) k)) (straight-define_where ci f ts (v ∷ vs) k (isva_at bs k))
+straight-s_step bs ci j (julia (i.static_param k)) g = goes-plain (local_step bs ci j (i.static_param k)) (λ m. grind)
+straight-s_step bs ci j (julia (i.enter l)) g = goes-plain (local_step bs ci j (i.enter l)) (λ m. grind)
+straight-s_step bs ci j (julia (i.leave hs)) g = λ m. refl
+straight-s_step bs ci j (julia (i.pop_exception h)) g = goes-plain (local_step bs ci j (i.pop_exception h)) (straight-bind (read_m ci h) _ (λ v m. grind))
+straight-s_step bs ci j (julia i.the_exception) g = goes-plain (local_step bs ci j i.the_exception) (λ m. grind)
+straight-s_step bs ci j (julia (i.declare_type n x)) g = goes-plain (local_step bs ci j (i.declare_type n x)) (straight-bind (read_m ci x) _ (λ v. straight-declare_type n v))
+straight-s_step bs ci j (julia (i.new_struct xs)) g = goes-bind (traverse (read_m ci) xs) _ (goes-new j)
+straight-s_step bs ci j (julia (i.declare_struct n x mu fs ts ps ninit)) g = goes-plain (local_step bs ci j (i.declare_struct n x mu fs ts ps ninit))
+  (straight-bind (read_m ci x) _ (λ v. straight-bind (traverse (read_m ci) ts) _ (λ vs. straight-bind (traverse (read_m ci) ps) _ (λ pvs.
+    straight-cond (eqb (length pvs) 0) (declare_struct_v n mu fs v vs ninit) (declare_param_v n mu fs v vs pvs)
+      (straight-declare_struct n mu fs v vs ninit) (straight-declare_param n mu fs v vs pvs)))))
+straight-s_step bs ci j (julia (i.declare_const n x)) g = goes-plain (local_step bs ci j (i.declare_const n x)) (straight-bind (read_m ci x) _ (λ v m. grind))
+straight-s_step bs ci j (julia (i.reserve_struct n x mu fs ninit)) g = goes-plain (local_step bs ci j (i.reserve_struct n x mu fs ninit)) (straight-bind (read_m ci x) _ (λ v m. grind))
+straight-s_step bs ci j (julia (i.fill_struct x ts)) g = goes-plain (local_step bs ci j (i.fill_struct x ts))
+  (straight-bind (read_m ci x) _ (λ v. straight-bind (traverse (read_m ci) ts) _ (λ vs m. grind)))
+straight-s_step bs ci j (julia (i.declare_global n x)) g = goes-plain (local_step bs ci j (i.declare_global n x)) (straight-bind (read_m ci x) _ (λ v m. grind))
+straight-s_step bs ci j (julia i.latestworld) g = λ m. refl
+
+-- ---- What the step's call or request does
+
+straight-answered : {S : Type 0} (fa : Answers S) (q : Asked) (d : Dest) → Straight (answered fa q d)
+straight-answered fa (ask_new c) d ms = grind (λ (v : Value) (m : Machine). straight-deliver d v m)
+straight-answered fa (ask_call q) d ms = straight-replied d _ _
+straight-answered fa (ask_world v) d ms = straight-replied d _ _
+straight-answered fa (ask_resolve k dn) d ms = straight-replied d _ _
+straight-answered fa (ask_address sg c o) d ms = straight-replied d _ _
+
+straight-control : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : SControl)
+    → goes (done c) ≡ true → Straight (run_control fa r bs c)
+straight-control fa r bs (plain c) h = λ ms. h
+straight-control fa r bs (s_call k fr d) h = straight-bind (run_called r bs (enter k fr)) (λ v. on_m (deliver d v)) (λ v ms. straight-deliver d v ms.0)
+straight-control fa r bs (s_ask q d) h = straight-answered fa q d
+
+-- A step told gives its control, or a failed write's throw.
+told-goes : {S : Type 0} (fa : Answers S) (k : MS Machine SControl) → Goes k → (ms : Machine × S) → goes (told_m fa k ms).0 ≡ true
+unfolding told_m
+told-goes fa k g ms = grind (g (Rattle.eval.specs.EvalIr.quiet_m ms.0))
+
+-- **The whole step of such a statement**, its call run and its request answered: control goes on to the next, or it throws.
+pub straight-step_with : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+    (ci : Code) (j : ℕ) (st : XStmt) → goes_on st ≡ true → Straight (step_with fa r bs ci j st)
+straight-step_with fa r bs ci j st g ms =
+  elim (told_m fa (s_step bs ci j st) ms).0 as (λ x. goes x ≡ true → straight (bind_step (x, (told_m fa (s_step bs ci j st) ms).1) (run_control fa r bs)).0 ≡ true) [
+    | done c ↦ λ h. straight-control fa r bs c h (told_m fa (s_step bs ci j st) ms).1
+    | stop y ↦ λ h. refl
+  ] (told-goes fa (s_step bs ci j st) (straight-s_step bs ci j st g) ms)

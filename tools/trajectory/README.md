@@ -87,30 +87,59 @@ The **Plan** tab draws the two-pass planner's reasons (#3382; [docs/PLANNING.md]
 
 ## Base and stdlib coverage
 
-The **coverage map** (#2541) shows how much of Julia's own code lowers through Verne: one treemap for
-`base/`, grouped by folder (`base/` for the files at its top), and one for the `stdlib/` packages,
-grouped by package. Each tile is a file; its area is its top-level statements and its colour the share
-of them that lower, from dark (none) to bright cyan (all). Nothing runs Base yet, so this counts what
-lowers, not what runs. Tiles show Base overall, stdlib overall and both together; each group's
-label shows its share. Hovering over a tile, or tapping it, shows the file's numbers and the three gaps
-that stop the most of its statements, each linked to its issue. A group's label shows the same for the
-group, its five largest gaps summed over its files. A gap with no detector is *unclassified*. A gap that has a refusal code (#2544's `not supported by verne yet [RN]`) shows it beside its name; the inventory's `CODES` table gives gaps their codes, and it is empty until lowering's refusals get codes. Below
-the maps is a sortable table, by package and folder or by file, with a filter: the map's fallback on a
-narrow screen or for a screen reader. The header says when the numbers were measured, at which Verne
-commit, and against which Julia.
+The **coverage map** (#2541, #2862) is a roll-up treemap of the corpus's **libraries** (Base, each
+stdlib package, and the corpus's packages outside Julia's tree with their dependencies, #4082), their
+folders and their files. A library is in one or more **sets** (`base`, `stdlib`, and the packages' own:
+`algebraicjulia`, `aj-core`, `aj-light`, `picked`, `deps`): the maintainer, 2026-12-30, "treat
+`stdlib` as a set-selector operation over libraries that we may add more to". So the top level is
+every library side by side, with no `stdlib` box; each library's box carries a tag for each set it is
+in, said in its label too. A row of toggles above the map, one per set, all on at first, chooses the
+libraries shown, and the tiles and the legend count over them. Inside a library: its files and its
+folders by their last name (`strings`), the files at the top of `base/` in Base itself; files by their
+short name. Paths (`base/`, `stdlib/X/src/`) are in the detail only. The breadcrumb reads
+*Libraries*, then the library, then its folder. It shows one level at a time, each box sized by its
+top-level statements, with its insides drawn in it down to the files; a box's name, its set tags and
+its two shares (statements that lower · tests that agree) are written inside it where they fit, and
+there are no other headings. Clicking a box, or pressing Enter on it, opens it: the next level grows out of it (a
+zoom, unless the reader's system asks for less motion). The breadcrumb above the map, Escape or
+Backspace go back up, and focus returns to the box come out of. The arrow keys move between a level's
+boxes, largest first; Enter or Space on a file pins its detail. Nothing runs Base yet, so lowering
+counts what lowers, not what runs.
 
-**Julia's own tests** (#2862) sit beside the statements that lower, when the build was given
-`--tests`: how each area's tests from Julia's own test files (the julia_tests corpus, #2551; each
-`@test` run as a program on Julia and on Verne) fare on Verne. The table gets a *Julia's tests* column,
-a bar per row of its extracted programs by verdict (agree, known differences, differ, refused, and
-those whose own Julia run errs) with how many agree, sortable by that share; a legend under the colour
-ramp names the verdicts and when the tests were measured. Each root gets a tile of the share that
-agrees, as does the whole corpus. A group's or a file's detail shows its verdicts, how many tests
-weren't extracted and how many are in the expected-pass set, and for a group the refusal blockers that
-stop the most of its tests, each linked to its issues. Which area a test file tests is
-`tests/conformance/julia_tests/areas.tsv` (`test/strings/basic.jl` is `base/strings/`, mostly of
-`base/strings/basic.jl`; `stdlib/X/test/…` is the package X). Areas the map has no group for, and test
-files no row of the table holds, are named under the table.
+The colour is one code, the **conformance ladder** (the maintainer, 2026-12-30: "parsable > lowerable
+> equivalent execution of unittests"; `trajectory.ts`'s `LADDER`): *not parsed*, *parsed, none lowers*,
+*lowers 1–49%*, *50–74%*, *75–99%* (of its top-level statements), *lowers in full*, *tests run, none
+agree*, *tests partly agree*, *tests all agree*, on one ramp from deep teal to volt (one ordinal ramp
+of neighbouring hues: lightness rises at every step, the darkest is 2:1 on the page). Every box's
+colour is split: its left half is how far it loads, its right half how far Julia's own tests of it
+agree (the julia_tests corpus, #2551: each `@test` run as a program on Julia and on Verne); dark
+purple is no tests, hatching no data. The two are kept apart because the data has them apart: tests
+agree on files that don't lower in full, since they run on Verne's own builtins, so one rung a box
+would hide one or the other. A library's or a folder's colour rolls up its files: the left half is the
+share of all their statements that lower (a large file weighs more), the right half the share of all
+its tests' programs that agree (a stdlib library's or a folder's: every test file of its area, some of
+no one file; Base's: the tests' export's totals for it). The legend counts the files on each rung. The tiles above it are
+the selected libraries' totals (statements that lower, files that lower in full, tests that agree,
+files with tests run, libraries that load); each library's own are in its box.
+
+Hovering over a box, frame or file, focusing it, or tapping it shows its detail beside the map (below
+it, as a sheet, on a narrow screen): its two rungs, how a roll-up is computed, its numbers, the three
+gaps that stop the most of its statements, each linked to its issue (a group or a root: five, summed
+over its files; `base/`'s own test area's numbers and blockers are within Base's totals, as it has no box),
+for a library its sets and the module it is lowered as, and its tests by verdict (agree, known differences, differ, refused, Julia's run
+errs, not extracted, in the expected-pass set) with its test files linked at the tests' Julia commit,
+or for a group the refusal blockers that stop the most of its tests, linked to their issues. A file
+links to its source at the map's Julia commit, except in a stdlib package fetched from outside Julia's
+tree (the export's `packages`, `external`), and in a corpus package, whose files link into its
+repository at its pinned commit, and whose detail names its version and commit (`pin`). A gap with no detector is *unclassified*; a gap that has a
+refusal code (#2544's `not supported by verne yet [RN]`) shows it beside its name. A finder dims the
+boxes that neither match nor hold or sit in a match. There is no list of the test runs (the maintainer,
+2026-12-30): the detail holds them. The header says when each was measured, at which Verne commit,
+and against which Julia; packages the inventory didn't measure are named under the map.
+
+Which area a test file tests is `tests/conformance/julia_tests/areas.tsv` (`test/strings/basic.jl` is
+`base/strings/`, mostly of `base/strings/basic.jl`; `stdlib/X/test/…` is the package X). Areas the map
+has no group for, and test files no area holds, are named under the map.
 
 When the tests' export has `stdlib_reach` (the full presubmit measures it with
 `tools/typescript/src/stdlib_reach.ts`, #3210, #3236), each stdlib package's detail also says how far
@@ -119,8 +148,17 @@ refusal code or exception, the place and its statement). A tile counts the packa
 
 The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/design/base-inventory.md),
 [docs/design/stdlib-inventory.md](../../docs/design/stdlib-inventory.md)), exported per file by
-`bun tools/typescript/src/inventory.ts coverage base stdlib` into `docs/design/inventory-coverage.json`, which
-`trajectory.ts --coverage` reads into `trajectory.json`'s `coverage`. Without `--coverage` the section
+`bun tools/typescript/src/inventory.ts coverage base stdlib packages` into `docs/design/inventory-coverage.json`, which
+`trajectory.ts --coverage` reads into `trajectory.json`'s `coverage` (`libraryView`): `sets` (each its
+`id`, `name`, the `module` its libraries are lowered as, its `libraries` count and what it didn't
+measure) and `libraries`, a flat list, each with its `sets`, `module`, statements and those that
+lower, `ladder` (its load rung, and its tests' rung or null; a library's and a folder's roll up their
+files), `tests`, a stdlib package's `reach` and `external`, a corpus package's `pin`, its `folders` (each `name`, `path`, the same
+counts and its `files`) and its own `files`. An export root with `packages` (the stdlib) gives a
+library per package; any other (Base) is one library. A root whose packages name their own sets (the
+export's `sets`, from tests/conformance/corpus/packages.tsv) gives those sets in place of its id. The corpus's own export (#4010's `corpus.json`,
+#4026) is to have the same libraries and sets. A file that doesn't parse clean carries its parse errors in the export (a seventh item;
+-1 when the parser gave no answer), and is *not parsed* on the ladder; today every file parses. Without `--coverage` the section
 is hidden. Measuring again takes an hour or more and is done when the inventory pages are
 regenerated, not at every plan step. So the export can lag a change of the reference Julia, which
 Julia's tests' map (a presubmit artifact) follows at once: then the map is kept, and marked stale
