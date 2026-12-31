@@ -180,6 +180,8 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   came from. A short-form definition `f(x) = body` (#656, `is_short_fn`: `function` with the short-form
   flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
   `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
+  `to_expr_at(src, nodes, start)` uses the same conversion with an offset on green node spans
+  (#4030). It reads each leaf's bytes from `src` and adds `start` to its position in the result.
 - **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `ast` runs
   [`driver`](driver) on programs (`astprog`), a seventh each: heads with rows (`argsprog`, #296: calls,
   `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), the
