@@ -1,0 +1,234 @@
+-- **Places known to hold an `Int64`** (#4036), before each statement of a body, and the rewrite that this
+-- allows: an unused `x + 1` goes where `x` holds one (`drop_unused_ints`).
+--
+-- - A table gives each statement what is known before it runs (`Known`): the slots and the statements' values
+--   that hold an `Int64`, and the values that are Base's `+`. Lowering needs all three: `y + 1` is `Main.+`,
+--   then `_1`, then `%3(%4, 1)`. Slot `s` is place `s - 1`, and `%j` is place `j - 1` among the values.
+-- - `check` accepts a table: at the start only what the caller of the body gives (`Given.entry`), and along
+--   each edge only what the statement before leaves. So any analysis may make it. `known_ints` is one: sweeps
+--   that shrink the table until it stays, dropped for the empty table if the check refuses it.
+-- - A right side gives an `Int64` when it is a literal one, a known place, or `+` of two such. Any other makes
+--   the slot unknown, as `newvar` does. A catch block starts with nothing known, since any statement of its
+--   `try` may lead there.
+-- - `Given.entry` is what holds in every call of the body: the arguments declared `Int64`. `Given.plus` says
+--   that Main's `+`, which is what lowering writes for a program's `+`, is Base's wherever this body runs.
+--   Nothing here finds out either; `lemmas/UnusedInts.antt` says what each has to mean.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.base.specs use Value, int
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.ir.specs use
+    Operand, Rhs, assign, atom, base, call, enter, global, goto, gotoifnot, literal, main, newvar, ret,
+    rhs_atom, rhs_call, slot, ssa, to_slot
+from Rattle.passes.specs.Unused use blank, dropped_by, silent
+from Rattle.xir.specs use XCode, XStmt, julia
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from text.TextBytes use bytes
+
+-- ---- Sets of places
+
+abbrev pub mem : ℕ → List ℕ → Bool
+mem k [] = false
+mem k (e ∷ d) = eqb k e || mem k d
+
+abbrev pub sub : List ℕ → List ℕ → Bool
+sub [] b = true
+sub (k ∷ a) b = mem k b && sub a b
+
+abbrev pub inter : List ℕ → List ℕ → List ℕ
+inter [] b = []
+inter (k ∷ a) b = cond (mem k b) (k ∷ inter a b) (inter a b)
+
+abbrev pub drop_place : ℕ → List ℕ → List ℕ
+drop_place k [] = []
+drop_place k (e ∷ d) = cond (eqb k e) (drop_place k d) (e ∷ drop_place k d)
+
+abbrev pub upto : ℕ → List ℕ
+upto zero = []
+upto (suc n) = upto n ++ [ n ]
+
+-- ---- One statement
+
+-- What a body may take for granted: the places that hold an `Int64` when it is entered, and whether Main's
+-- `+` is Base's while it runs.
+pub record Given : Type 0 where
+  pub entry : List ℕ
+  pub plus : Bool
+
+-- The one that takes nothing for granted.
+abbrev pub nothing_given : Given
+nothing_given = record { entry = []; plus = false }
+
+-- What is known before a statement: the slots and the values that hold an `Int64`, and the values that are
+-- Base's `+`.
+pub record Known : Type 0 where
+  pub slots : List ℕ
+  pub values : List ℕ
+  pub adders : List ℕ
+
+abbrev pub nothing_known : Known
+nothing_known = record { slots = []; values = []; adders = [] }
+
+-- Whether all that `a` knows, `b` knows.
+abbrev pub within : Known → Known → Bool
+within a b =
+    sub (Known.slots a) (Known.slots b)
+    && (sub (Known.values a) (Known.values b) && sub (Known.adders a) (Known.adders b))
+
+abbrev pub both : Known → Known → Known
+both a b = record {
+  slots = inter (Known.slots a) (Known.slots b);
+  values = inter (Known.values a) (Known.values b);
+  adders = inter (Known.adders a) (Known.adders b);
+}
+
+-- An operand that is an `Int64`.
+abbrev pub int_operand : Known → Operand → Bool
+int_operand d (slot s) = mem (s - 1) (Known.slots d)
+int_operand d (ssa j) = mem (j - 1) (Known.values d)
+int_operand d (literal (int n)) = true
+int_operand d other = false
+
+-- Base's `+`: by its own name, by Main's when `main_is` says that it is the same, or read before.
+abbrev pub adds : Bool → Known → Operand → Bool
+adds main_is d (global base n) = same_bytes n (bytes "+")
+adds main_is d (global main n) = main_is && same_bytes n (bytes "+")
+adds main_is d (ssa j) = mem (j - 1) (Known.adders d)
+adds main_is d other = false
+
+abbrev pub int_sum : Bool → Known → List Operand → Bool
+int_sum main_is d [ f, x, y ] = adds main_is d f && (int_operand d x && int_operand d y)
+int_sum main_is d other = false
+
+abbrev pub int_rhs : Bool → Known → Rhs → Bool
+int_rhs main_is d (rhs_call xs) = int_sum main_is d xs
+int_rhs main_is d (rhs_atom x) = int_operand d x
+
+-- What is left when slot place `k` is set to anything, or value `k`.
+abbrev pub lose_slot : ℕ → Known → Known
+lose_slot k d = record { slots = drop_place k (Known.slots d); values = Known.values d; adders = Known.adders d }
+
+abbrev pub lose_value : ℕ → Known → Known
+lose_value k d = record { slots = Known.slots d; values = drop_place k (Known.values d); adders = drop_place k (Known.adders d) }
+
+abbrev pub add_slot : ℕ → Known → Known
+add_slot k d = record { slots = k ∷ Known.slots d; values = Known.values d; adders = Known.adders d }
+
+abbrev pub add_value : ℕ → Known → Known
+add_value k d = record { slots = Known.slots d; values = k ∷ Known.values d; adders = drop_place k (Known.adders d) }
+
+abbrev pub add_adder : ℕ → Known → Known
+add_adder k d = record { slots = Known.slots d; values = drop_place k (Known.values d); adders = k ∷ Known.adders d }
+
+-- What statement `i`, `st`, leaves known of `d`, in a body with `n` slots and `k` statements. It gives its own
+-- value, so what was known of that is gone.
+abbrev pub transfer : Bool → ℕ → ℕ → ℕ → XStmt → Known → Known
+transfer main_is n k i (julia (assign (to_slot s) r)) d =
+    cond (int_rhs main_is d r && ltb (s - 1) n)
+      (add_slot (s - 1) (lose_value (i - 1) d))
+      (lose_slot (s - 1) (lose_value (i - 1) d))
+transfer main_is n k i (julia (newvar s)) d = lose_slot (s - 1) (lose_value (i - 1) d)
+transfer main_is n k i (julia (call xs)) d =
+    cond (int_sum main_is d xs && ltb (i - 1) k) (add_value (i - 1) d) (lose_value (i - 1) d)
+transfer main_is n k i (julia (atom x)) d =
+    cond (int_operand d x && ltb (i - 1) k)
+      (add_value (i - 1) d)
+      (cond (adds main_is d x && ltb (i - 1) k) (add_adder (i - 1) d) (lose_value (i - 1) d))
+transfer main_is n k i other d = lose_value (i - 1) d
+
+-- ---- The table
+
+-- What is known at index `k`; nothing past the end.
+abbrev pub at : List Known → ℕ → Known
+at r k = elim (get_elem? r k) [ none ↦ nothing_known | some d ↦ d ]
+
+-- What is known before statement `i` (from 1). There is no statement 0.
+abbrev pub before : List Known → ℕ → Known
+before r i = cond (eqb i 0) nothing_known (at r (i - 1))
+
+-- Statement `i`'s edges: what is known at each target is within what this one leaves.
+abbrev pub stmt_ok : Bool → ℕ → ℕ → List Known → ℕ → XStmt → Bool
+stmt_ok main_is n k r i (julia (goto l)) = within (before r l) (before r i)
+stmt_ok main_is n k r i (julia (gotoifnot c l)) =
+    within (before r (suc i)) (before r i) && within (before r l) (before r i)
+stmt_ok main_is n k r i (julia (ret y)) = true
+stmt_ok main_is n k r i (julia (enter l)) =
+    within (before r (suc i)) (lose_value (i - 1) (before r i)) && within (before r l) nothing_known
+stmt_ok main_is n k r i other = within (before r (suc i)) (transfer main_is n k i other (before r i))
+
+abbrev pub all_ok : Bool → ℕ → ℕ → List Known → ℕ → List XStmt → Bool
+all_ok main_is n k r i [] = true
+all_ok main_is n k r i (s ∷ ss) = stmt_ok main_is n k r i s && all_ok main_is n k r (suc i) ss
+
+abbrev pub entering_with : Given → Known
+entering_with g = record { slots = Given.entry g; values = []; adders = [] }
+
+-- **`r` is a table of `x`,** given `g`.
+abbrev pub check : Given → XCode → List Known → Bool
+check g x r =
+    within (before r 1) (entering_with g)
+    && all_ok (Given.plus g) (length (XCode.slotnames x)) (length (XCode.code x)) r 1 (XCode.code x)
+
+-- ---- The search
+
+-- What is known at index `k` shrinks to what `t` knows.
+abbrev pub meet_at : List Known → ℕ → Known → List Known
+meet_at r k t = set r k (both (at r k) t)
+
+abbrev pub meet : List Known → ℕ → Known → List Known
+meet r l t = cond (eqb l 0) r (meet_at r (l - 1) t)
+
+abbrev pub flow : Bool → ℕ → ℕ → ℕ → XStmt → List Known → List Known
+flow main_is n k i (julia (goto l)) r = meet r l (before r i)
+flow main_is n k i (julia (gotoifnot c l)) r = meet (meet_at r i (before r i)) l (before r i)
+flow main_is n k i (julia (ret y)) r = r
+flow main_is n k i (julia (enter l)) r = meet (meet_at r i (lose_value (i - 1) (before r i))) l nothing_known
+flow main_is n k i other r = meet_at r i (transfer main_is n k i other (before r i))
+
+abbrev pub sweep : Bool → ℕ → ℕ → ℕ → List XStmt → List Known → List Known
+sweep main_is n k i [] r = r
+sweep main_is n k i (s ∷ ss) r = sweep main_is n k (suc i) ss (flow main_is n k i s r)
+
+-- Sweeps until the check accepts, `j` at most; then the empty table, which knows nothing.
+abbrev pub settle : ℕ → Given → XCode → List Known → List Known
+settle zero g x r = cond (check g x r) r []
+settle (suc j) g x r =
+    cond (check g x r) r
+      (settle j g x (sweep (Given.plus g) (length (XCode.slotnames x)) (length (XCode.code x)) 1 (XCode.code x) r))
+
+-- The search's start: what is given before statement 1, every place before each other.
+abbrev pub tops : ℕ → Known → List Known
+tops zero t = []
+tops (suc k) t = t ∷ tops k t
+
+abbrev pub all_known : XCode → Known
+all_known x = record {
+  slots = upto (length (XCode.slotnames x));
+  values = upto (length (XCode.code x));
+  adders = upto (length (XCode.code x));
+}
+
+abbrev pub known_ints : Given → XCode → List Known
+known_ints g x =
+    settle (length (XCode.code x) + 1) g x (entering_with g ∷ tops (length (XCode.code x) - 1) (all_known x))
+
+-- ---- The rewrite
+
+-- Whether a statement only gives a value, where `d` is known.
+abbrev pub silent_with : Bool → Known → XStmt → Bool
+silent_with main_is d (julia (call xs)) = int_sum main_is d xs
+silent_with main_is d (julia (atom x)) = int_operand d x || (adds main_is d x || silent (julia (atom x)))
+silent_with main_is d other = silent other
+
+abbrev pub silent_in : Given → XCode → ℕ → XStmt → Bool
+silent_in g x k s = silent_with (Given.plus g) (before (known_ints g x) (suc k)) s
+
+-- `drop_unused`, with what is known of its places.
+abbrev pub without_unused_ints : Given → XCode → List XStmt
+without_unused_ints g x = blank (dropped_by (silent_in g x) (XCode.code x)) (XCode.code x)
+
+abbrev pub drop_unused_ints : Given → XCode → XCode
+drop_unused_ints g x = record x { code = without_unused_ints g x }
