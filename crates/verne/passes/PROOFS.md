@@ -8,6 +8,11 @@ What `passes` claims, and how each claim stands (#369; the format is `tools/type
 | `passes.tail_sites` | `tail_sites` is `specs.tail_sites`: the statements where `tail_at` holds, in order | proved: `tail_sites` | `passes.tail_at` |
 | `passes.tail_at-shapes` | on RFC 13's `lowered.out` shapes, `tail_at` finds the adjacent pair and a join (tail), and refuses a value through a slot, a call's value used by a call, a `leave`, a `GotoIfNot`, a global store and a cycle of `goto`s | checked: `shapes_of_lowered_out` | `passes.tail_at` |
 | `passes.tail_at-sound` | RFC 13's `trivial-suffix`: if `tail_at x p`, the caller resumed at `p + 1` with a carrier holding `v` reaches `returned v` within `length x` moves, each going on with no throw, changing only its own frame, with no process change and no event | open: #4063 | `passes.tail_at` |
+| `passes.defined_slots` | `defined_slots` is `df.defined_slots` and every function of `defined.rt` its spec: the search, then the check | proved: `defined_slots` | |
+| `passes.check` | `check` is `df.check`: the entry's set within the arguments' slots, and every edge kept | proved: `check` | |
+| `passes.defined-check` | the defined slots' result is always a certificate (`df.check`): the search's when it passes, else the empty one | proved: `defined-check` | `passes.defined_slots` |
+| `passes.defined-shapes` | on a store, a join, a `newvar`, a `try` and a loop, `defined_slots` finds the sets Julia's definite assignment does; a set claiming more than the arguments at entry fails the check | checked: `defined_slots_must_analysis` | `passes.defined_slots` |
+| `passes.kept-needs` | a fact a transform keeps rests only on facts it preserves | proved: `kept-needs` | |
 | `passes.require` | `require` is `mg.require`: the cached result, a run cached in the facts, or refused when not planned | proved: `require` | `passes.tail_sites`, `passes.infer` |
 | `passes.manager` | `apply`, `AnalyzerPhase::run`, `OptimizerPhase::run` and `prepare` are their specs (`mg.apply`, `mg.analyze`, `mg.optimize`, `mg.prepare`) | proved: `prepare` | `passes.require` |
 | `passes.infer` | `infer` is `fx.infer`: a `world_stable` mark when every statement keeps to its frame, then a `quiet` and `effect_free` one when every statement acts on its frame alone, each at the world given, reading nothing | proved: `infer` | |
@@ -20,5 +25,10 @@ What `passes` claims, and how each claim stands (#369; the format is `tools/type
 | `passes.optimize-exit` | every analysis the evaluator must find (`at_exit`) has its result after the optimizer | proved: `optimize-exit` | `passes.manager` |
 | `passes.optimize-none` | with no transform on, the optimizer and `prepare` change no statement (`optimize-none`, then `prepare-code`) | proved: `prepare-code` | `passes.manager` |
 | `passes.apply-drops` | a fact a transform doesn't preserve is gone after its step | proved: `apply-drops` | `passes.manager` |
+| `passes.free-check` | `calls::free_check` is `specs/Effects.antt`'s `free_check` (#3914): the table check | proved: `free_check` | |
+| `passes.free-reads` | `calls::free_reads` is `specs/Effects.antt`'s `free_reads` (#3914): the search for the check's readings | proved: `free_reads` | |
+| `passes.free-mark` | `calls::free_mark` is `specs/Summary.antt`'s `free_mark` (#3914): the mark a checked table gives its bodies | proved: `free_mark` | |
+| `passes.free-sound` | each body of a table `free_check` accepts has `free_mark`'s `effect_free` and `quiet` with that table (`MarkSoundIn`) | proved: `free-sound` | `passes.free-check` |
+| `passes.free-check-cases` | `free_check` takes calls of Main's global that a `read_function` reading names, and refuses a missing reading, one of another module, a method lookup among the readings, and a global assigned | checked: `free_check_takes_calls_its_readings_name` | `passes.free-check` |
 | `passes.prepare-planned` | `prepare` computes nothing under the reference profile and only the tail positions with tail calls on | checked: `prepare_runs_only_what_is_planned` | `passes.manager` |
 | `passes.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a test); a caller's proof uses both | proved: `marks` | |

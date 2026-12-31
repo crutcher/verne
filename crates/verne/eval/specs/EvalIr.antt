@@ -27,7 +27,7 @@ from Rattle.xir.specs use XStmt, julia
 use Rattle.xir.specs as xir
 from Rattle.eval.specs.Code use Code
 use Rattle.eval.specs.Code as co
-from Rattle.ir.specs use user,
+from Rattle.ir.specs use user, Module,
     Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, static_param, enter, leave, pop_exception, the_exception, latestworld, declare_type, declare_struct, new_struct, reserve_struct, fill_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Store use base_globals_of, bodies_of, seals_of, defs_of, globals_of, heap_of, modules_of, with_bodies, with_defs, with_globals, with_heap,
@@ -326,6 +326,14 @@ read ci (global base n) m = elim (read_base (frame_at m) n (Machine.process m)) 
 read ci (global core n) m = core_name n
 read ci (global (user k) n) m = read_user (frame_at m) k n (Machine.process m)
 read ci (literal v) m = ok v
+
+-- A global of module `g` read at version `v`, as `read` reads the operand `global g n` in a frame of version `v`
+-- (`read-global_in`; #3914, a mark's `read_function` reads it again).
+abbrev pub read_in : Module → Version → List ℕ → Process → Outcome
+read_in main v n p = read_global v n p
+read_in base v n p = elim (read_base v n p) [ | ok w ↦ ok w | thrown e ↦ thrown (unheld_base e) ]
+read_in core v n p = core_name n
+read_in (user k) v n p = read_user v k n p
 
 abbrev pub read_m : Code → Operand → MS Machine Value
 read_m ci x m = ((read ci x m), m)
@@ -1042,7 +1050,7 @@ owned_sig st ds (v ∷ vs) = program_type st ds v && all_typed st ds vs
 -- value for it (R2500) and rc1's Base binds one of its own generic functions there (`is_func_export`):
 -- `import Base: f` of one. A program's first method of it makes Base's function (`make_base_fn`).
 abbrev pub lacking : BindingKind → Exception → Option (List ℕ)
-lacking (imported j f x) (refused c) = cond (eqb j 1 && x && eqb c 2500 && is_func_export f) (some f) none
+lacking (imported j f x via) (refused c) = cond (eqb j 1 && x && eqb c 2500 && is_func_export f) (some f) none
 lacking k e = none
 
 -- Base's function `f`, made for a program's first method of it: a new declaration, its type written bare as
@@ -1482,6 +1490,12 @@ unfoldable pub failure : List bd.Said → Option Exception
 failure [] = none
 failure (x ∷ h) = elim x.1 [ | wrote ↦ failure h | failed acc c ↦ some (write_failed c) ]
 
+-- The events that a trace `t` gained to become `u`, told to the environment binding `fa.1` from its state `b`: what
+-- the first failed write among them throws, and the binding's state after. A tree tells a builtin's events so
+-- (`Reval.run_r`), and the machine's step its own (`told_m`, by `Replies.told_m-since`).
+abbrev pub told_since : {S : Type 0} → Answers S → S → List Event → List Event → Option Exception × S
+told_since fa b t u = (failure (bd.tell_all fa.1 b (drop (length t) u)).0, (bd.tell_all fa.1 b (drop (length t) u)).1)
+
 -- An action on the machine alone, its events told to the environment binding `fa.1` as it ends: each in
 -- turn, from the binding's state in `S` (`bd.tell_all`). The action runs on the machine quieted, so what is
 -- told is its own events alone, and the trace keeps them after the machine's. A write the binding failed
@@ -1789,15 +1803,15 @@ declare_param_v t mu fs v vs ps m =
       | thrown e ↦ (stop e, with_process (with_defs (pm.declare_params t mu fs v vs ps (defs_of p)).1 p) m) ])
     (stop unsupported, m))
 
--- `declare_struct t s mu fs ts`, given the values of `s` and `ts` (#740): the struct `t` under `s`,
--- its fields' types the values of `ts`. A field type that isn't a type is Julia's `TypeError` (#768).
-abbrev pub declare_struct_v : List ℕ → Bool → List (List ℕ) → Value → List Value → MS Machine Control
-declare_struct_v t mu fs v vs m =
+-- Declare the struct `t` given its supertype, its field types, and the minimum initialized field count.
+-- A field type that isn't a type is Julia's `TypeError` (#768).
+abbrev pub declare_struct_v : List ℕ → Bool → List (List ℕ) → Value → List Value → ℕ → MS Machine Control
+declare_struct_v t mu fs v vs ninit m =
   let defs = defs_of (Machine.process m) in
   elim (d.super_of (pr.Defs.store defs) (pr.Defs.decls defs) v) [
     | some sup ↦ elim (d.type_handles vs []) [
         | some hs ↦ declared_type t (d.struct_decl t sup (struct_flags (pr.Defs.store defs) (pr.Defs.decls defs) mu hs).0
-            (struct_flags (pr.Defs.store defs) (pr.Defs.decls defs) mu hs).1 fs hs (decl_qual t (Machine.process m))) m
+            (struct_flags (pr.Defs.store defs) (pr.Defs.decls defs) mu hs).1 fs hs (decl_qual t (Machine.process m)) ninit) m
         | none ↦ elim (d.non_type vs) [
             | some x ↦ (stop (type_error_in t (bytes "type definition") (bytes "Type") x), m)
             | none ↦ (stop unsupported, m)
@@ -1837,15 +1851,15 @@ reserved_type i t dc0 m =
           (pr.Defs.decls defs ++ (dc ∷ [])) defs) p) m))
     (stop unsupported, m)
 
--- `reserve_struct t s mu fs`, given the value of `s`, kept as statement `i`'s: the struct `t` under it,
--- mutable if `mu`, its fields named `fs`. A struct with no fields has none to name it, so it isn't
+-- Reserve the struct `t` under `s` as statement `i`'s value, with mutability `mu`, fields named `fs`
+-- and minimum initialized field count `ninit`. A struct with no fields has none to name it, so it isn't
 -- reserved (nor is a name that isn't valid).
-abbrev pub reserve_struct_v : ℕ → List ℕ → Bool → List (List ℕ) → Value → MS Machine Control
-reserve_struct_v i t mu fs v m =
+abbrev pub reserve_struct_v : ℕ → List ℕ → Bool → List (List ℕ) → Value → ℕ → MS Machine Control
+reserve_struct_v i t mu fs v ninit m =
   let defs = defs_of (Machine.process m) in
   elim (d.super_of (pr.Defs.store defs) (pr.Defs.decls defs) v) [
     | some sup ↦ cond (valid_name t && not (eqb (length fs) 0))
-        (reserved_type i t (d.struct_decl t sup (cond mu 4 0) 0 fs [] (decl_qual t (Machine.process m))) m) (stop unsupported, m)
+        (reserved_type i t (d.struct_decl t sup (cond mu 4 0) 0 fs [] (decl_qual t (Machine.process m)) ninit) m) (stop unsupported, m)
     | none ↦ (stop (d.super_error (pr.Defs.store defs) (pr.Defs.decls defs) (pr.Defs.g defs) v t), m)
   ]
 
@@ -1868,7 +1882,7 @@ reserved_of nodes ds v = none
 abbrev pub with_ftypes : Decl → List ℕ → ℕ × ℕ → Decl
 with_ftypes dc hs fz = record { name = Decl.name dc; sup = Decl.sup dc; flags = fz.0; size = fz.1;
   fields = Decl.fields dc; ftypes = hs; wrapper = Decl.wrapper dc; params = Decl.params dc;
-  name_module = Decl.name_module dc; name_init = Decl.name_init dc; qual = Decl.qual dc }
+  name_module = Decl.name_module dc; name_init = Decl.name_init dc; ninit = Decl.ninit dc; qual = Decl.qual dc }
 
 -- The declaration at index `k` filled with the field types `hs` (and its flags and size from them, as
 -- `struct_flags` gives them, #3260), and its name bound to `x`, its type, as a
@@ -1960,8 +1974,8 @@ new_m i vs m =
 abbrev pub rebinds : Stmt → Bool
 rebinds (declare_const t x) = true
 rebinds (declare_type t x) = true
-rebinds (declare_struct t x mu fs ts ps) = true
-rebinds (reserve_struct t x mu fs) = true
+rebinds (declare_struct t x mu fs ts ps ninit) = true
+rebinds (reserve_struct t x mu fs ninit) = true
 rebinds (fill_struct x ts) = true
 rebinds (declare_global t x) = true
 rebinds other = false
@@ -2046,10 +2060,10 @@ local_step bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const
 local_step bs ci i (declare_global x v) = bind (read_m ci v) (λ w. declare_global_v x w)
 local_step bs ci i (foreign_call f xs) = throw unsupported
 local_step bs ci i (foreign_global e x) = throw unsupported
-local_step bs ci i (declare_struct t s mu fs ts ps) =
+local_step bs ci i (declare_struct t s mu fs ts ps ninit) =
   bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. bind (traverse (read_m ci) ps) (λ pvs.
-    cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs) (declare_param_v t mu fs v vs pvs))))
-local_step bs ci i (reserve_struct t s mu fs) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v)
+    cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs ninit) (declare_param_v t mu fs v vs pvs))))
+local_step bs ci i (reserve_struct t s mu fs ninit) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v ninit)
 local_step bs ci i (fill_struct x ts) = bind (read_m ci x) (λ v. bind (traverse (read_m ci) ts) (λ vs. fill_struct_v v vs))
 local_step bs ci i latestworld = λ m. (done next, with_world (newest (Machine.process m)) m)
 
