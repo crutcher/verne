@@ -59,7 +59,7 @@ add("survey: ∃∀, a one-value bound", "parametric.md §1", Vector{Vector{T} w
 add("survey: diagonal", "parametric.md §1", Tuple{Int,String}, Tuple{T,T} where T, false;
     verne = :unposed, why = "$NO_DECL `String`; posed with `Float64` below")
 add("survey: diagonal, Float64", "parametric.md §1, with Float64 for String", Tuple{Int,F}, Tuple{T,T} where T, false;
-    verne = :gave_up, driver = "subenv 0100000222ff505022", why = "`sub_env` never says no yet")
+    verne = :agree, driver = "subenv 0100000222ff505022")
 add("survey: diagonal, an invariant occurrence", "parametric.md §1", Tuple{Integer,Vector{Integer}}, Tuple{T,Vector{T}} where T, true;
     verne = :unposed, why = "$NO_DECL `Array`; Verne's closed instances are `UnitRange{Int64}` only")
 add("survey: an invariant occurrence, UnitRange", "parametric.md §1, with AbstractVector and UnitRange{Int64}",
@@ -97,7 +97,7 @@ add("rfc: diagonal depends on bounds", "RFC 05, evidence", Tuple{Number,Number},
 add("rfc: diagonal depends on bounds, Integer", "RFC 05, evidence, with Integer for Number", Tuple{Integer,Integer}, Tuple{T,T} where T>:Integer, true;
     verne = :gave_up, driver = "subenv 0102060622ff505022", why = "the driver needs a determined read and this lower bound can widen a covariant contribution")
 add("rfc: diagonal without the bound", "RFC 05, evidence", Tuple{Number,Number}, Tuple{T,T} where T, false;
-    verne = :gave_up, driver = "subenv 01000a0a22ff505022", why = "`sub_env` never says no yet")
+    verne = :agree, driver = "subenv 01000a0a22ff505022")
 add("rfc: static parameter left unbound", "RFC 05, evidence, `g(x::Union{Int,T}) where T` at 1", Int, Union{Int,T} where T, true;
     verne = :gave_up, driver = "subenv 010000ff005012", why = "the Int arm leaves T undefined (#1485)")
 add("rfc: identity, the same object", "RFC 05, evidence (#1141; two objects are held out below)", Ref{Ref{Ref{W}} where IS<:W<:IS}, Ref{Ref{S}} where S, true;
