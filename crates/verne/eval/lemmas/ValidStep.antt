@@ -1,0 +1,227 @@
+-- Every statement keeps the machine valid (#4391): its frame, its raised exceptions and its process hold no value
+-- that carries the declaration of a type with a form of its own (`Valid`'s `fits`).
+--
+-- - `ValidM m`: the machine is valid. `Sound f k`: from a valid machine, `k` gives a valid one, and an answer that
+--   meets `f`, or an exception that is valid. It holds of a sequence when it holds of its parts (`sound-bind`,
+--   `sound-each`, `sound-cond`), and the walk below is `HeapRun`'s, statement by statement.
+-- - `sound-s_step`: every statement's step keeps it, given that the statement's literals are valid (`fits_st`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌/◌, ◌%◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or, set, replicate, take, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use map, List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Values, Outcome, Exception, ok, thrown, nothing, int, bool, symbol, typ, ty_a, ty_g, tuple, instance, function, ref, module_v, to_list, of_list, refused, unsupported,
+  undef_var_error, method_error, not_callable
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, each, map_step
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind, pure
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Target, Rhs, Foreign, Stmt
+use Rattle.ir.specs as i
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Defs, Cell, Global, BindingKind, Process, Seal, find_at
+from Rattle.eval.specs.Store use newest, globals_of, modules_of, base_globals_of, defs_of, heap_of, seals_of, with_defs
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Reflect as rf
+from Rattle.eval.specs.EvalIr use Machine, Frame, Raised, frame_at, put_slot, put_value, with_process, with_world, with_handling, with_flight, top, rest, excs, handlers, read, read_m, read_base, base_known, unheld_base,
+  callee_m, invoke, kw_m, kwcall_m, Handler
+from Rattle.eval.specs.Lemmas.Valid use own, fits, fits_l, fits_vs, fits_o, fits_x, fits_ox, fits_oo, fits_ov, both0, both1, at-fit, to_list-fit, of_list-fit, append-fit, cond-fit1
+from Rattle.eval.specs.Lemmas.ValidTable use Rows, Good
+from Rattle.eval.specs.Lemmas.ValidProcess use fits_h, fits_c
+from Rattle.eval.specs.Lemmas.ValidCalls use kw_call-fit
+from Rattle.eval.specs.Lemmas.ValidStore use fits_k, fits_ok, fits_gs, ValidP, GoodP, kind_in-fit, main_from-fit, module_from-fit, core_name-fit, base_found-fit, intrinsic_of-fit, ok_or-fit
+from Rattle.eval.specs.Lemmas.ValidModules use run_builtin-valid
+
+-- ---- The frame
+
+abbrev pub fits_vo : List (Option Value) → Bool
+fits_vo [] = true
+fits_vo (v ∷ vs) = fits_ov v && fits_vo vs
+
+abbrev pub fits_rs : List Raised → Bool
+fits_rs [] = true
+fits_rs (r ∷ rs) = fits_x (Raised.exc r) && fits_rs rs
+
+abbrev pub fits_f : Frame → Bool
+fits_f f = fits_vo (Frame.slots f) && (fits_vo (Frame.values f) && (fits_vo (Frame.statics f) && fits_rs (Frame.excs f)))
+
+-- **A valid machine.**
+abbrev pub ValidM : Machine → Type 0
+ValidM m = (fits_f (Machine.frame m) ≡ true) × ValidP (Machine.process m)
+
+pub vo-at : (vs : List (Option Value)) (k : ℕ) → fits_vo vs ≡ true → fits_ov (get_or vs k none) ≡ true
+vo-at [] k h = refl
+vo-at (v ∷ vs) zero h = both0 h
+vo-at (v ∷ vs) (suc k) h = vo-at vs k (both1 h)
+
+pub vo-set : (vs : List (Option Value)) (k : ℕ) (x : Option Value) → fits_vo vs ≡ true → fits_ov x ≡ true → fits_vo (set vs k x) ≡ true
+vo-set [] k x h hx = refl
+vo-set (v ∷ vs) zero x h hx = grind (h, hx)
+vo-set (v ∷ vs) (suc k) x h hx = grind (h, vo-set vs k x (both1 h) hx)
+
+pub vo-none : (n : ℕ) → fits_vo (replicate n none) ≡ true
+unfolding native.List.replicate
+vo-none zero = refl
+vo-none (suc n) = vo-none n
+
+pub vo-some : (vs : List Value) (ws : List (Option Value)) → fits_l vs ≡ true → fits_vo ws ≡ true → fits_vo (map some vs ++ ws) ≡ true
+vo-some [] ws h hw = hw
+vo-some (v ∷ vs) ws h hw = grind (h, vo-some vs ws (both1 h) hw)
+
+pub rs-append : (rs : List Raised) (r : Raised) → fits_rs rs ≡ true → fits_x (Raised.exc r) ≡ true → fits_rs (rs ++ (r ∷ [])) ≡ true
+rs-append [] r h hr = grind (hr)
+rs-append (x ∷ rs) r h hr = grind (h, rs-append rs r (both1 h) hr)
+
+pub rs-take : (n : ℕ) (rs : List Raised) → fits_rs rs ≡ true → fits_rs (take n rs) ≡ true
+rs-take zero rs h = refl
+rs-take (suc n) [] h = refl
+rs-take (suc n) (r ∷ rs) h = grind (h, rs-take n rs (both1 h))
+
+pub rs-at : (rs : List Raised) (k : ℕ) (r : Raised) → fits_rs rs ≡ true → get_elem? rs k ≡ some r → fits_x (Raised.exc r) ≡ true
+rs-at [] k r h e = absurd (grind (e))
+rs-at (x ∷ rs) zero r h e = grind (h, e)
+rs-at (x ∷ rs) (suc k) r h e = rs-at rs k r (both1 h) e
+
+pub put_slot-valid : (s : ℕ) (x : Option Value) (m : Machine) → fits_ov x ≡ true → ValidM m → ValidM (put_slot s x m)
+put_slot-valid s x m hx h = (grind (h.0, vo-set (Frame.slots (Machine.frame m)) (s - 1) x (both0 h.0) hx), h.1)
+
+pub put_value-valid : (j : ℕ) (v : Value) (m : Machine) → fits v ≡ true → ValidM m → ValidM (put_value j v m)
+put_value-valid j v m hv h = (grind (h.0, vo-set (Frame.values (Machine.frame m)) (j - 1) (some v) (both0 (both1 h.0)) hv), h.1)
+
+pub with_handling-valid : (hs : List Handler) (rs : List Raised) (m : Machine) → fits_rs rs ≡ true → ValidM m → ValidM (with_handling hs rs m)
+with_handling-valid hs rs m hr h = (grind (h.0, hr), h.1)
+
+pub excs-fit : (m : Machine) → ValidM m → fits_rs (excs m) ≡ true
+excs-fit m h = grind (h.0)
+
+-- ---- Actions that keep the machine valid
+
+abbrev pub fits_s : {A : Type 0} → (A → Bool) → Step A → Bool
+fits_s f (done a) = f a
+fits_s f (stop e) = fits_x e
+
+abbrev pub any : {A : Type 0} → A → Bool
+any a = true
+
+abbrev pub OkM : {A : Type 0} → (A → Bool) → Step A × Machine → Type 0
+OkM f r = (fits_s f r.0 ≡ true) × ValidM r.1
+
+-- **From a valid machine, `k` gives a valid machine and an answer that meets `f`.**
+abbrev pub Sound : {A : Type 0} → (A → Bool) → MS Machine A → Type 0
+Sound f k = (m : Machine) → ValidM m → OkM f (k m)
+
+pub sound-step : {A B : Type 0} (f : A → Bool) (g : B → Bool) (r : Step A × Machine) (k : A → MS Machine B) → OkM f r
+    → ((a : A) → f a ≡ true → Sound g (k a)) → OkM g (bind_step r k)
+sound-step f g (done a, m) k h hk = hk a h.0 m h.1
+sound-step f g (stop e, m) k h hk = h
+
+pub sound-bind : {A B : Type 0} (f : A → Bool) (g : B → Bool) (m : MS Machine A) (k : A → MS Machine B) → Sound f m
+    → ((a : A) → f a ≡ true → Sound g (k a)) → Sound g (bind m k)
+sound-bind f g m k hm hk s h = sound-step f g (m s) k (hm s h) hk
+
+pub sound-cond : {A : Type 0} (f : A → Bool) (c : Bool) (k l : MS Machine A) → Sound f k → Sound f l → Sound f (cond c k l)
+sound-cond f true k l hk hl = hk
+sound-cond f false k l hk hl = hl
+
+pub okm-cond : {A : Type 0} (f : A → Bool) (c : Bool) (x y : Step A × Machine) → OkM f x → OkM f y → OkM f (cond c x y)
+okm-cond f true x y hx hy = hx
+okm-cond f false x y hx hy = hy
+
+pub sound-throw : {A : Type 0} (f : A → Bool) (e : Exception) → fits_x e ≡ true → Sound f (throw e)
+sound-throw f e he m h = (he, h)
+
+
+pub sound-map : {A B : Type 0} (f : A → Bool) (g : B → Bool) (t : A → B) (k : MS Machine A) → ((a : A) → f a ≡ true → g (t a) ≡ true) → Sound f k
+    → (m : Machine) → ValidM m → OkM g (map_step t (k m).0, (k m).1)
+sound-map f g t k ht hk m h = mapped (k m) (hk m h)
+  where
+    mapped : (r : Step _ × Machine) → OkM f r → OkM g (map_step t r.0, r.1)
+    mapped (done a, n) hr = (ht a hr.0, hr.1)
+    mapped (stop e, n) hr = hr
+
+-- An outcome is a step that gives a value.
+pub of_o : (o : Outcome) → fits_o o ≡ true → fits_s fits o ≡ true
+of_o (ok v) h = h
+of_o (thrown e) h = h
+
+-- An option's cases, the machine's step in each.
+pub okm-opt : {X A : Type 0} (f : A → Bool) (o : Option X) (s : X → Step A × Machine) (n : Step A × Machine) → ((x : X) → o ≡ some x → OkM f (s x)) → OkM f n
+    → OkM f (elim o [ | some x ↦ s x | none ↦ n ])
+okm-opt f (some x) s n hs hn = hs x refl
+okm-opt f none s n hs hn = hn
+
+-- ---- The code's literals
+
+abbrev pub fits_op : Operand → Bool
+fits_op (i.literal v) = fits v
+fits_op other = true
+
+abbrev pub fits_ops : List Operand → Bool
+fits_ops [] = true
+fits_ops (x ∷ xs) = fits_op x && fits_ops xs
+
+abbrev pub fits_rhs : Rhs → Bool
+fits_rhs (i.rhs_call xs) = fits_ops xs
+fits_rhs (i.rhs_atom x) = fits_op x
+
+-- **A statement whose literals are valid.**
+abbrev pub fits_st : Stmt → Bool
+fits_st (i.call xs) = fits_ops xs
+fits_st (i.atom x) = fits_op x
+fits_st (i.assign t r) = fits_rhs r
+fits_st (i.gotoifnot c l) = fits_op c
+fits_st (i.ret x) = fits_op x
+fits_st (i.define_method f ts vs b) = fits_ops ts && fits_ops vs
+fits_st (i.pop_exception h) = fits_op h
+fits_st (i.declare_type t s) = fits_op s
+fits_st (i.new_struct xs) = fits_ops xs
+fits_st (i.declare_const x v) = fits_op v
+fits_st (i.declare_global x v) = fits_op v
+fits_st (i.foreign_call f xs) = fits_ops xs
+fits_st (i.foreign_global e x) = fits_op x
+fits_st (i.declare_struct t s mu fs ts ps) = fits_op s && (fits_ops ts && fits_ops ps)
+fits_st (i.reserve_struct t s mu fs) = fits_op s
+fits_st (i.fill_struct x ts) = fits_op x && fits_ops ts
+fits_st other = true
+
+-- ---- Reading an operand
+
+base_known-fit : (o : Outcome) → fits_o o ≡ true → fits_o (base_known o) ≡ true
+base_known-fit (ok v) h = h
+base_known-fit (thrown e) h = grind (h)
+
+unheld-fit : (e : Exception) → fits_x e ≡ true → fits_x (unheld_base e) ≡ true
+unheld-fit e h = grind (h)
+
+pub find_at-fit : (v : ℕ) (n : List ℕ) (gs : List Global) → fits_gs gs ≡ true → fits_ok (find_at v n gs) ≡ true
+find_at-fit v n [] h = refl
+find_at-fit v n (g ∷ gs) h = grind (kind_in-fit v (Global.cell g) (pr.chain g) (both1 (both0 h)) (both0 (both0 h)), find_at-fit v n gs (both1 h))
+
+pub read_base-fit : (v : _) (n : List ℕ) (p : Process) → ValidP p → fits_o (read_base v n p) ≡ true
+read_base-fit v n p h = ok_or-fit (b.intrinsic_of n) (base_known (md.base_found n (find_at v n (base_globals_of p)))) (intrinsic_of-fit n)
+  (base_known-fit (md.base_found n (find_at v n (base_globals_of p))) (base_found-fit n (find_at v n (base_globals_of p)) (find_at-fit v n (base_globals_of p) h.1.0)))
+
+pub read-fit : (ci : Code) (x : Operand) (m : Machine) → fits_op x ≡ true → ValidM m → fits_o (read ci x m) ≡ true
+read-fit ci (i.slot s) m hx h = ok_or-fit (get_or (Frame.slots (Machine.frame m)) (s - 1) none) (thrown (undef_var_error _ _)) (vo-at (Frame.slots (Machine.frame m)) (s - 1) (both0 h.0)) refl
+read-fit ci (i.ssa j) m hx h = ok_or-fit (get_or (Frame.values (Machine.frame m)) (j - 1) none) (thrown unsupported) (vo-at (Frame.values (Machine.frame m)) (j - 1) (both0 (both1 h.0))) refl
+read-fit ci (i.global i.main n) m hx h = main_from-fit (some (frame_at m, newest (Machine.process m))) n (globals_of (Machine.process m)) (modules_of (Machine.process m)) (base_globals_of (Machine.process m)) h.1.0 h.1.1.1.0 h.1.1.0
+read-fit ci (i.global i.base n) m hx h = got (read_base (frame_at m) n (Machine.process m)) (read_base-fit (frame_at m) n (Machine.process m) h.1)
+  where
+    got : (o : Outcome) → fits_o o ≡ true → fits_o (elim o [ | ok v ↦ ok v | thrown e ↦ thrown (unheld_base e) ]) ≡ true
+    got (ok v) k = k
+    got (thrown e) k = unheld-fit e k
+read-fit ci (i.global i.core n) m hx h = core_name-fit n
+read-fit ci (i.global (i.user k) n) m hx h = module_from-fit (some (frame_at m, newest (Machine.process m))) k n (globals_of (Machine.process m)) (modules_of (Machine.process m)) (base_globals_of (Machine.process m)) h.1.0 h.1.1.1.0 h.1.1.0
+read-fit ci (i.literal v) m hx h = hx
+
+pub sound-read : (ci : Code) (x : Operand) → fits_op x ≡ true → Sound fits (read_m ci x)
+sound-read ci x hx m h = (of_o (read ci x m) (read-fit ci x m hx h), h)
+
+pub sound-reads : (ci : Code) (xs : List Operand) → fits_ops xs ≡ true → Sound fits_l (traverse (read_m ci) xs)
+sound-reads ci [] hx m h = (refl, h)
+sound-reads ci (x ∷ xs) hx m h = sound-step fits fits_l (read_m ci x m) _ (sound-read ci x (both0 hx) m h)
+  (λ v hv. sound-bind fits_l fits_l (traverse (read_m ci) xs) _ (sound-reads ci xs (both1 hx)) (λ vs hvs m2 h2. (grind (hv, hvs), h2)))

@@ -1,0 +1,501 @@
+-- A call keeps the machine valid (#4391), up to the body that it enters: a builtin, a constructor, a function's
+-- dispatch and a keyword call, from the callee and the arguments to what `Called` says.
+--
+-- - `fits_called c`: a value that is valid, a frame to enter whose slots and static parameters are, or an ask.
+-- - `sound-apply`: dispatch's answer, whatever it is. `sound-call_with`: every call statement.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, get_or, replicate, take, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use map, List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Values, Outcome, Exception, ok, thrown, nothing, function, tuple, typ, to_list, of_list, refused, unsupported, method_error, not_callable
+from Rattle.types.types use Node, Decl, gstore-GNode
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind, pure
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.eval.specs.Code use Code
+from Rattle.ir.specs use Operand
+use Rattle.ir.specs as i
+use Rattle.eval.specs.Code as co
+use Rattle.dispatch.specs as dp
+use Rattle.base.specs as bs0
+use Rattle.eval.specs.Keywords as kw
+use Rattle.eval.specs.Params as pm
+use Rattle.eval.specs.Ambiguity as am
+use Rattle.types.specs.Sets as ss
+use Rattle.eval.specs.Unheld as uh
+use Rattle.eval.specs.Closest as cl
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Defs, Cell, Process
+from Rattle.eval.specs.Store use globals_of, modules_of, base_globals_of, heap_of, seals_of, defs_of, with_defs
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Construct as cs
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.PointerCells as pc
+use Rattle.types.specs.Show as sh
+from Rattle.eval.specs.EvalIr use Machine, Frame, with_process
+use Rattle.eval.specs.EvalIr as ev
+from Rattle.eval.specs.Lemmas.Valid use own, fits, fits_l, fits_vs, fits_o, fits_x, fits_ox, fits_oo, fits_ov, both0, both1, to_list-fit, of_list-fit, append-fit
+from Rattle.eval.specs.Lemmas.ValidTable use Rows, Good, where_op-good
+from Rattle.eval.specs.Lemmas.ValidProcess use fits_h, fits_c
+from Rattle.eval.specs.Lemmas.ValidCalls use kw_call-fit, apply_type_d-good, bare_ctor-good, fits_cast, cast_asked-fit, partial_new-good, val_call-good, convert_one-good
+from Rattle.eval.specs.Lemmas.ValidStore use ValidP, GoodP, module_declare-valid, module_define_const-valid, fn_of_op-fit
+from Rattle.eval.specs.Lemmas.ValidModules use with_table, run_builtin-valid, fits_set
+from Rattle.eval.specs.Lemmas.ValidStep use fits_vo, fits_f, fits_s, ValidM, OkM, Sound, any, of_o, sound-step, sound-bind, sound-cond, sound-throw, sound-map, okm-cond, okm-opt, vo-some, vo-none,
+  fits_op, fits_ops, sound-read, sound-reads, read_base-fit, excs-fit, rs-at
+
+-- ---- What a call gives
+
+abbrev pub fits_asked : ev.Asked → Bool
+fits_asked (ev.ask_new c) = fits_c c
+fits_asked (ev.ask_resolve k dn) = not (own dn.0)
+fits_asked other = true
+
+abbrev pub fits_called : ev.Called → Bool
+fits_called (ev.ready v) = fits v
+fits_called (ev.enter k fr) = fits_f fr
+fits_called (ev.asked q) = fits_asked q
+
+pub sound-ready : (k : MS Machine Value) → Sound fits k → Sound fits_called (ev.ready_m k)
+sound-ready k hk = sound-map fits fits_called ev.ready k (λ v h. h) hk
+
+-- A step on the process alone, zoomed into.
+pub valid-process : (p : Process) (m : Machine) → ValidP p → ValidM m → ValidM (with_process p m)
+valid-process p m hp h = (h.0, hp)
+
+pub sound-goodp : (f : Machine → Outcome × Process) → ((m : Machine) → ValidP (Machine.process m) → GoodP (f m)) → (m : Machine) → ValidM m → OkM fits ((f m).0, with_process (f m).1 m)
+sound-goodp f hf m h = (of_o (f m).0 (hf m h.1).0, (h.0, (hf m h.1).1))
+
+-- A step on the definitions alone.
+pub good-machine : (r : Outcome × Defs) (m : Machine) → Good r → ValidM m → OkM fits (r.0, with_process (with_defs r.1 (Machine.process m)) m)
+good-machine r m hr h = (of_o r.0 hr.0, (h.0, with_table (Machine.process m) r.1 hr.1 h.1))
+
+pub rows-of : (m : Machine) → ValidM m → Rows (Defs.decls (defs_of (Machine.process m)))
+rows-of m h = h.1.1.1.1.1
+
+-- The definitions with a longer type store: their declarations are the same.
+pub valid-store : (s : List Node) (m : Machine) → ValidM m → ValidM (with_process (with_defs (d.with_store s (defs_of (Machine.process m))) (Machine.process m)) m)
+valid-store s m h = (h.0, with_table (Machine.process m) (d.with_store s (defs_of (Machine.process m))) (rows-of m h) h.1)
+
+pub sound-invoke : (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits (ev.invoke n vs)
+sound-invoke n vs hv m h = sound-goodp (λ x. rf.run_builtin (ev.frame_at m) n vs (Machine.process x)) (λ x hx. run_builtin-valid (ev.frame_at m) n vs (Machine.process x) hv hx) m h
+
+-- An operation on the definitions, as a step of the machine.
+abbrev pub on_defs : (Defs → Outcome × Defs) → MS Machine Value
+on_defs g = zoom ev.machine_process (λ p. ((g (defs_of p)).0, with_defs (g (defs_of p)).1 p))
+
+pub sound-defs : (g : Defs → Outcome × Defs) → ((ds : Defs) → Rows (Defs.decls ds) → Good (g ds)) → Sound fits (on_defs g)
+sound-defs g hg m h = good-machine (g (defs_of (Machine.process m))) m (hg (defs_of (Machine.process m)) (rows-of m h)) h
+
+-- ---- The constructors
+
+sound-ctor : (fv : Value) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.ctor_convert fv vs)
+sound-ctor fv vs hv m h = sound-ready (on_defs (cs.convert_one fv vs)) (sound-defs (cs.convert_one fv vs) (λ ds hd. convert_one-good fv vs ds hv hd)) m h
+
+sound-partial : (ns : List (List ℕ)) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.partial_m ns vs)
+sound-partial ns vs hv m h = sound-ready (on_defs (cs.partial_new ns vs)) (sound-defs (cs.partial_new ns vs) (λ ds hd. partial_new-good ns vs ds hv hd)) m h
+
+sound-val : (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.val_m vs)
+sound-val vs hv m h = sound-ready (on_defs (cs.val_call vs)) (sound-defs (cs.val_call vs) (λ ds hd. val_call-good vs ds hv hd)) m h
+
+-- ---- The frame that a call enters
+
+abbrev pub fits_lo : Option (List Value) → Bool
+fits_lo (some vs) = fits_l vs
+fits_lo none = true
+
+take-fit : (n : ℕ) (vs : List Value) → fits_l vs ≡ true → fits_l (take n vs) ≡ true
+take-fit zero vs h = refl
+take-fit (suc n) [] h = refl
+take-fit (suc n) (v ∷ vs) h = grind (h, take-fit n vs (both1 h))
+
+drop-fit : (n : ℕ) (vs : List Value) → fits_l vs ≡ true → fits_l (drop n vs) ≡ true
+drop-fit zero vs h = h
+drop-fit (suc n) [] h = refl
+drop-fit (suc n) (v ∷ vs) h = drop-fit n vs (both1 h)
+
+pub args_for-fit : (body : Code) (vs : List Value) → fits_l vs ≡ true → fits_lo (ev.args_for body vs) ≡ true
+args_for-fit body vs h =
+  let n = co.nargs body - 2 in
+  let l : fits_vs (of_list (drop n vs)) ≡ true = of_list-fit (drop n vs) ∙ drop-fit n vs h in
+  grind (h, append-fit (take n vs) (tuple (of_list (drop n vs)) ∷ []) (take-fit n vs h) (grind (l)))
+
+slot_value-fit : (s : List Node) (ds : List Decl) (xs : List (Option ℕ)) → fits_vo (map (ev.slot_value s ds) xs) ≡ true
+slot_value-fit s ds [] = refl
+slot_value-fit s ds (none ∷ xs) = slot_value-fit s ds xs
+slot_value-fit s ds (some h ∷ xs) = slot_value-fit s ds xs
+
+pub statics_at-fit : (ds : Defs) (w ct k : ℕ) → fits_vo (ev.statics_at ds w ct k).1 ≡ true
+statics_at-fit ds w ct k = got (get_elem? (Defs.table ds) k)
+  where
+    got : (o : Option Entry) → fits_vo (elim o as (λ x. List Node × List (Option Value)) [ | some e ↦ ev.statics_in (Defs.store ds) (Defs.decls ds) (Defs.g ds) w ct e | none ↦ (Defs.store ds, []) ]).1 ≡ true
+    got (some e) = let r = dp.static_slots (Defs.store ds) (Defs.decls ds) (Defs.g ds) w ct e in slot_value-fit r.0 (Defs.decls ds) r.1
+    got none = refl
+
+pub entry-fit : (sp : List (Option Value)) (k : ℕ) (body : Code) (vs : List Value) (w : _) → fits_vo sp ≡ true → fits_l vs ≡ true → fits_f (ev.with_statics sp (ev.entry_frame k body vs w)) ≡ true
+entry-fit sp k body vs w hs hv = grind (hs, vo-some vs (replicate (length (co.slotnames body) - length vs) none) hv (vo-none (length (co.slotnames body) - length vs)), vo-none (length (co.statements body)))
+
+-- ---- Dispatch
+
+okm-disp : {A : Type 0} (f : A → Bool) (r : Dispatched) (s : ℕ → Step A × Machine) (n : Step A × Machine) (a : List ℕ → Step A × Machine) (g : Step A × Machine)
+    → ((k : ℕ) → OkM f (s k)) → OkM f n → ((l : List ℕ) → OkM f (a l)) → OkM f g
+    → OkM f (elim r [ | Runs k ↦ s k | NoMethod ↦ n | Ambiguous l ↦ a l | GaveUp ↦ g ])
+okm-disp f (Runs k) s n a g hs hn ha hg = hs k
+okm-disp f NoMethod s n a g hs hn ha hg = hn
+okm-disp f (Ambiguous l) s n a g hs hn ha hg = ha l
+okm-disp f GaveUp s n a g hs hn ha hg = hg
+
+inst_error-fit : (store : List Node) (ds : List Decl) (table : List Entry) (bodies : List Code) (w ct : ℕ) (fv : Value) (vs : List Value) → fits fv ≡ true → fits_l vs ≡ true
+    → fits_x (ev.inst_error store ds table bodies w ct fv vs) ≡ true
+inst_error-fit store ds table bodies w ct fv vs hf hv = grind (hf, hv)
+
+open_refusal-fit : (fv : Value) → fits_x (cs.open_refusal fv) ≡ true
+open_refusal-fit fv = grind
+
+ctor_refusal-fit : (st : List Node) (ds : List Decl) (h : ℕ) → fits_x (cs.ctor_refusal st ds h) ≡ true
+ctor_refusal-fit st ds h = grind
+
+-- **A function's call, by whatever dispatch answers.**
+pub sound-apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → fits fv ≡ true → fits_l vs ≡ true → Sound fits_called (ev.s_apply bs dl fv vs)
+sound-apply bs dl fv vs hf hv m h =
+  let p = Machine.process m in
+  let defs = defs_of p in
+  let ty = cs.dispatch_type (Defs.decls defs) (Defs.g defs) (Defs.table defs) (Defs.store defs) fv vs in
+  let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+  let h2 : ValidM m2 = valid-store ty.0 m h in
+  okm-opt fits_called ty.1 _ _
+    (λ ct e. okm-cond fits_called (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0) _ _
+      (okm-cond fits_called (uh.unheld ty.0 (Defs.decls defs) (ev.fn_name fv) ct (uh.win_ids ty.0 (Defs.decls defs) (Defs.table defs) (dp.dispatch ty.0 (Defs.decls defs) (Defs.g defs) (Defs.table defs) (ev.frame_at m) ct)) (uh.win_own (seals_of p) (d.with_store ty.0 defs) (dp.dispatch ty.0 (Defs.decls defs) (Defs.g defs) (Defs.table defs) (ev.frame_at m) ct))) _ _ (refl, h2)
+        (okm-disp fits_called (dp.dispatch ty.0 (Defs.decls defs) (Defs.g defs) (Defs.table defs) (ev.frame_at m) ct) _ _ _ _
+          (λ k. okm-opt fits_called (get_elem? (Defs.table defs) k) _ _
+            (λ en ee. okm-opt fits_called (get_elem? (ev.prog_bodies bs) (Entry.method en)) _ _
+              (λ body eb. okm-opt fits_called (ev.args_for body vs) _ _
+                (λ xs ex.
+                  let sp = ev.statics_at (d.with_store ty.0 defs) (ev.frame_at m) ct k in
+                  (entry-fit sp.1 (suc (Entry.method en)) body (fv ∷ xs) (ev.frame_at m) (statics_at-fit (d.with_store ty.0 defs) (ev.frame_at m) ct k)
+                    (grind (hf, ap fits_lo ex, args_for-fit body vs hv)), valid-store sp.0 m h))
+                (refl, h2))
+              (refl, h2))
+            (refl, h2))
+          (okm-cond fits_called (cl.open_reached ty.0 (Defs.decls defs) (Defs.g defs) (Defs.table defs) ct) _ _ (refl, h2) (okm-cond fits_called (ev.sys_own fv) _ _ (refl, h2) (okm-cond fits_called (ev.is_inst fv) _ _
+            (inst_error-fit ty.0 (Defs.decls defs) (Defs.table defs) (ev.prog_bodies bs) (ev.frame_at m) ct fv vs hf hv, h2)
+            (okm-cond fits_called (ev.is_typ fv && cs.lacks_ctors ty.0 (Defs.decls defs) dl (eqb (length (cl.closest ty.0 (Defs.decls defs) (Defs.table defs) (ev.prog_bodies bs) (ev.fn_shown fv) (ev.frame_at m) ct)) 0)) _ _
+              (okm-cond fits_called (cs.num_ctor ty.0 (Defs.decls defs) dl) _ _ (sound-ctor fv vs hv m2 h2) (ctor_refusal-fit ty.0 (Defs.decls defs) dl, h2))
+              (hv, h2)))))
+          (λ a. okm-cond fits_called (ev.is_inst fv || cl.open_reached ty.0 (Defs.decls defs) (Defs.g defs) (Defs.table defs) ct) _ _ (refl, h2)
+            (okm-cond fits_called (ev.is_typ fv && bs0.fn_qualified (ev.fn_name fv)) _ _ (refl, h2)
+              (hv, valid-store (am.ambiguity ty.0 (Defs.decls defs) (Defs.table defs) (ev.prog_bodies bs) (ev.fn_shown fv) a).0 m h)))
+          (refl, h2)))
+      (refl, h2))
+    (okm-opt fits_called (cs.partial_of (Defs.g defs) fv) _ _ (λ ns e. sound-partial ns vs hv m2 h2)
+      (okm-cond fits_called _ _ _ (sound-val vs hv m2 h2) (open_refusal-fit fv, h2)))
+
+-- ---- The operators with a step of their own
+
+const_fields-good : (vs : List Value) (ds : Defs) → Rows (Defs.decls ds) → Good (d.const_fields vs ds)
+const_fields-good [] ds h = (refl, h)
+const_fields-good (nothing ∷ vs) ds h = marked (d.immutable_attr vs)
+  where
+    marked : (o : Option (List ℕ)) → Good (elim o [ | some m ↦ (thrown (bs0.error_exception m), ds) | none ↦ (thrown (refused 4801), ds) ])
+    marked (some m) = (refl, h)
+    marked none = (refl, h)
+const_fields-good (x ∷ vs) ds h = (grind (h), grind (h))
+
+const_target-fit : (vs : List Value) (gs : _) (us : _) → fits_l vs ≡ true → fits_set (md.const_target vs gs us) ≡ true
+const_target-fit vs gs us h = grind (h)
+
+sound-where : (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits (ev.where_m n vs)
+sound-where n vs hv m h = sound-defs (pm.where_op n vs) (λ ds hd. where_op-good n vs ds hd) m h
+
+sound-apply_type : (vs : List Value) → fits_l vs ≡ true → Sound fits (ev.apply_type_m vs)
+sound-apply_type vs hv m h = sound-defs (rf.apply_type_d vs) (λ ds hd. apply_type_d-good vs ds hv hd) m h
+
+sound-constfields : (vs : List Value) → Sound fits (ev.constfields_m vs)
+sound-constfields vs m h = sound-defs (d.const_fields vs) (λ ds hd. const_fields-good vs ds hd) m h
+
+sound-declare_global : (vs : List Value) → Sound fits (ev.declare_global_m vs)
+sound-declare_global vs m h = okm-opt fits (ev.declare_args vs) _ _
+  (λ a e. (refl, (h.0, module_declare-valid a.0 a.1 a.2 (Machine.process m) h.1)))
+  (okm-cond fits (ev.base_declare vs (Machine.process m)) _ _ (refl, h) (refl, h))
+
+sound-declare_const : (vs : List Value) → fits_l vs ≡ true → Sound fits (ev.declare_const_call vs)
+sound-declare_const vs hv m h =
+  let gs = globals_of (Machine.process m) in
+  let us = modules_of (Machine.process m) in
+  okm-opt fits (md.const_target vs gs us) _ _
+    (λ a e. let ha : fits a.2 ≡ true = ap fits_set (sym e) ∙ const_target-fit vs gs us hv in (ha, (h.0, module_define_const-valid a.0 a.1 a.2 (Machine.process m) ha h.1)))
+    (sound-invoke (bytes "declare_const") vs hv m h)
+
+sound-decl_op : (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits (ev.decl_op_m n vs)
+sound-decl_op n vs hv = sound-cond fits (same n (bytes "#constfields")) (ev.constfields_m vs) _ (sound-constfields vs)
+  (sound-cond fits (same n (bytes "declare_const")) (ev.declare_const_call vs) (ev.declare_global_m vs) (sound-declare_const vs hv) (sound-declare_global vs))
+
+sound-kw : (fv t : Value) (vs : List Value) → fits fv ≡ true → Sound fits (ev.kw_m fv t vs)
+sound-kw fv t vs hf m h = (of_o (kw.kw_call (Defs.decls (defs_of (Machine.process m))) fv t vs) (kw_call-fit (Defs.decls (defs_of (Machine.process m))) fv t vs hf), h)
+
+sound-bare : (fv : Value) (vs : List Value) → fits fv ≡ true → fits_l vs ≡ true → Sound fits (ev.bare_m fv vs)
+sound-bare fv vs hf hv m h = okm-cond fits (ev.is_typ fv) _ _
+  (sound-defs (cs.bare_ctor fv vs (ev.frame_at m)) (λ ds hd. bare_ctor-good fv vs (ev.frame_at m) ds hv hd) m h) (grind (hf, hv), h)
+
+-- ---- A builtin's call
+
+sound-ptr : (n : List ℕ) (vs : List Value) (k : MS Machine ev.Called) → Sound fits_called k → Sound fits_called (ev.ptr_or n vs k)
+sound-ptr n vs k hk m h = okm-opt fits_called (ev.ptr_called (defs_of (Machine.process m)) n vs) _ _
+  (λ c e. (called (rf.cast_asked (defs_of (Machine.process m)) n vs) c (cast_asked-fit (defs_of (Machine.process m)) n vs (rows-of m h)) e, h)) (hk m h)
+  where
+    called : (o : Option pc.Cast) (c : ev.Called) → fits_cast o ≡ true → elim o [ | some a ↦ some (ev.of_cast a) | none ↦ none ] ≡ some c → fits_called c ≡ true
+    called (some (pc.cast_value v)) c hc e = grind (hc, e)
+    called (some (pc.cast_resolve k dn)) c hc e = grind (hc, e)
+    called (some (pc.cast_address sg x o)) c hc e = grind (e)
+    called none c hc e = absurd (grind (e))
+
+pub sound-invoked : (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.invoked n vs)
+sound-invoked n vs hv = sound-cond fits_called (rf.world_ask n vs) ev.world_m _ (λ m h. (refl, h))
+  (sound-ptr n vs (ev.ready_m (ev.invoke n vs)) (sound-ready (ev.invoke n vs) (sound-invoke n vs hv)))
+
+probe-valid : (fv : Value) (vs : List Value) (m : Machine) → ValidM m → ValidM (ev.probe fv vs m).1
+probe-valid fv vs m h = got ty.1
+  where
+    defs : Defs
+    defs = defs_of (Machine.process m)
+    ty : List Node × Option ℕ
+    ty = cs.dispatch_type (Defs.decls defs) (Defs.g defs) (Defs.table defs) (Defs.store defs) fv vs
+    m2 : Machine
+    m2 = with_process (with_defs (d.with_store ty.0 defs) (Machine.process m)) m
+    got : (o : Option ℕ) → ValidM (elim o as (λ x. Option Dispatched × Machine) [
+      | some ct ↦ (cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
+          (some (dp.dispatch ty.0 (Defs.decls defs) (Defs.g defs) (Defs.table defs) (ev.frame_at m) ct)) none, m2)
+      | none ↦ (none, m2) ]).1
+    got (some ct) = valid-store ty.0 m h
+    got none = valid-store ty.0 m h
+
+abbrev stopped : Exception → Machine → Step ev.Called × Machine
+stopped e m = (stop e, m)
+
+sound-hidden : (n : List ℕ) (e : Exception) → fits_x e ≡ true → Sound fits_called (ev.hidden n e)
+sound-hidden n e he m h = by_case e he
+  where
+    met-fit : (ds : List Decl) (xs : List Value) → fits_x (ev.met ds xs) ≡ true
+    met-fit ds [] = refl
+    met-fit ds (x ∷ xs) = grind
+    unmatched-fit : (g : List ℕ) (xs : List Value) (ds : List Decl) → fits_l xs ≡ true → fits_x (ev.unmatched n g xs ds) ≡ true
+    unmatched-fit g xs ds hx = grind (hx)
+    ds : List Decl
+    ds = Defs.decls (defs_of (Machine.process m))
+    probed : (g : List ℕ) (xs : List Value) (o : Option Dispatched) (m2 : Machine) → fits_l xs ≡ true → ValidM m2 → OkM fits_called (elim o as (λ x. Step ev.Called × Machine) [
+        | some NoMethod ↦ (stop (ev.unmatched n g xs ds), m2)
+        | some other ↦ (stop (ev.met ds xs), m2)
+        | none ↦ (stop (ev.unmatched n g xs ds), m2) ])
+    probed g xs (some NoMethod) m2 hx h2 = (unmatched-fit g xs ds hx, h2)
+    probed g xs (some (Runs k)) m2 hx h2 = (met-fit ds xs, h2)
+    probed g xs (some (Ambiguous a)) m2 hx h2 = (met-fit ds xs, h2)
+    probed g xs (some GaveUp) m2 hx h2 = (met-fit ds xs, h2)
+    probed g xs none m2 hx h2 = (unmatched-fit g xs ds hx, h2)
+    by_case : (e : Exception) → fits_x e ≡ true → OkM fits_called (ev.hidden n e m)
+    by_case (method_error g xs) he = okm-cond fits_called (ev.any_base (seals_of (Machine.process m)) xs) _ _ (refl, h) (okm-cond fits_called (ev.may_take g xs) _ _
+      (okm-opt fits_called (b.fn_of_op (b.op_of g)) _ _ (λ fv e. probed g xs (ev.probe fv xs m).0 (ev.probe fv xs m).1 he (probe-valid fv xs m h)) (he, h)) (he, h))
+    by_case e he = (he, h)
+
+fn-fit : (k : ℕ) (fv : Value) → b.fn_of_op k ≡ some fv → fits fv ≡ true
+fn-fit k fv e = ap fits_ov (sym e) ∙ fn_of_op-fit k
+
+sound-deferred_found : (bs : Option (List Code)) (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched) → fits fv ≡ true → fits_l vs ≡ true → fits_x x ≡ true
+    → Sound fits_called (ev.deferred_found bs fv vs x o)
+sound-deferred_found bs fv vs x (some NoMethod) hf hv hx = sound-throw fits_called x hx
+sound-deferred_found bs fv vs x (some (Runs k)) hf hv hx = sound-apply bs (ev.decl_of fv) fv vs hf hv
+sound-deferred_found bs fv vs x (some (Ambiguous a)) hf hv hx = sound-apply bs (ev.decl_of fv) fv vs hf hv
+sound-deferred_found bs fv vs x (some GaveUp) hf hv hx = sound-throw fits_called x hx
+sound-deferred_found bs fv vs x none hf hv hx = sound-throw fits_called x hx
+
+sound-deferred : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (x : Exception) → fits_l vs ≡ true → fits_x x ≡ true → Sound fits_called (ev.deferred bs n vs x)
+sound-deferred bs n vs x hv hx m h = okm-opt fits_called (b.fn_of_op (b.op_of n)) _ _
+  (λ fv e. okm-cond fits_called (ev.prelude_fits n vs m) _ _
+    (sound-deferred_found bs fv vs x (ev.probe fv vs m).0 (fn-fit (b.op_of n) fv e) hv hx (ev.probe fv vs m).1 (probe-valid fv vs m h)) (hx, h)) (hx, h)
+
+settled-ok : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (r : Step ev.Called × Machine) → fits_l vs ≡ true → OkM fits_called r → OkM fits_called (ev.settled bs n vs r)
+settled-ok bs n vs (done c, m) hv h = h
+settled-ok bs n vs (stop x, m) hv h = okm-cond fits_called (ev.defers x) _ _ (sound-deferred bs n vs x hv h.0 m h.1) h
+
+sound-invoke_settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.invoke_settled bs n vs)
+sound-invoke_settled bs n vs hv m h = got (ev.invoke n vs m) (sound-invoke n vs hv m h)
+  where
+    got : (r : Step Value × Machine) → OkM fits r → OkM fits_called (elim r.0 as (λ x. Step ev.Called × Machine) [
+      | done v ↦ (done (ev.ready v), r.1) | stop e ↦ ev.settled bs n vs (ev.hidden n e r.1) ])
+    got (done v, m2) hr = hr
+    got (stop e, m2) hr = settled-ok bs n vs (ev.hidden n e m2) hv (sound-hidden n e hr.0 m2 hr.1)
+
+sound-builtin_run : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.builtin_run bs n vs)
+sound-builtin_run bs n vs hv m h = okm-cond fits_called (rf.world_ask n vs) _ _ (refl, h) (sound-ptr n vs (ev.invoke_settled bs n vs) (sound-invoke_settled bs n vs hv) m h)
+
+sound-guarded : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.guarded bs n vs)
+sound-guarded bs n vs hv m h =
+  okm-cond fits_called (ev.eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs) _ _ (refl, h)
+  (okm-cond fits_called (ev.closed n && ev.all_owned (Defs.decls (defs_of (Machine.process m))) vs && not (ev.any_base (seals_of (Machine.process m)) vs)) _ _ (hv, h)
+  (okm-cond fits_called (ev.made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) n vs) _ _ (refl, h)
+    (sound-builtin_run bs n vs hv m h)))
+
+sound-s_fn : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → fits fv ≡ true → fits_l vs ≡ true → Sound fits_called (ev.s_fn bs dl fv vs)
+sound-s_fn bs dl fv vs hf hv m h = okm-cond fits_called (ev.made_value (seals_of (Machine.process m)) fv) _ _
+  (found (ev.probe fv vs m).0 (ev.probe fv vs m).1 (probe-valid fv vs m h)) (sound-apply bs dl fv vs hf hv m h)
+  where
+    found : (o : Option Dispatched) → Sound fits_called (ev.made_found bs dl fv vs o)
+    found (some (Runs k)) m h = okm-cond fits_called (ev.owned_entry (defs_of (Machine.process m)) k) _ _ (sound-apply bs dl fv vs hf hv m h) (refl, h)
+    found (some NoMethod) m h = (refl, h)
+    found (some (Ambiguous a)) m h = (refl, h)
+    found (some GaveUp) m h = (refl, h)
+    found none m h = (refl, h)
+
+sound-s_found : (bs : Option (List Code)) (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → fits fv ≡ true → fits_l vs ≡ true
+    → Sound fits_called (ev.s_found bs n fv vs o)
+sound-s_found bs n fv vs (some NoMethod) hf hv = sound-guarded bs n vs hv
+sound-s_found bs n fv vs (some (Runs k)) hf hv = λ m h. okm-cond fits_called (ev.base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (ev.prelude_fits n vs m)) _ _
+  (sound-guarded bs n vs hv m h) (sound-apply bs (ev.decl_of fv) fv vs hf hv m h)
+sound-s_found bs n fv vs (some (Ambiguous a)) hf hv = sound-apply bs (ev.decl_of fv) fv vs hf hv
+sound-s_found bs n fv vs (some GaveUp) hf hv = λ m h. (refl, h)
+sound-s_found bs n fv vs none hf hv = sound-guarded bs n vs hv
+
+sound-s_base : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.s_base bs n vs)
+sound-s_base bs n vs hv m h = got (ev.read_base (ev.frame_at m) n (Machine.process m)) (read_base-fit (ev.frame_at m) n (Machine.process m) h.1)
+  where
+    got : (o : Outcome) → fits_o o ≡ true → OkM fits_called (elim o as (λ x. Step ev.Called × Machine) [ | ok fv ↦ ev.s_fn bs (ev.decl_of fv) fv vs m | thrown e ↦ ev.guarded bs n vs m ])
+    got (ok fv) hf = sound-s_fn bs (ev.decl_of fv) fv vs hf hv m h
+    got (thrown e) hf = sound-guarded bs n vs hv m h
+
+-- ---- A keyword call
+
+sound-kw_values : (vs : List Value) → fits_l vs ≡ true → Sound fits (ev.kw_values vs)
+sound-kw_values (t ∷ fv ∷ vs) hv = sound-kw fv t vs (both0 (both1 hv))
+sound-kw_values (t ∷ []) hv = sound-invoke (bytes "kwcall") (t ∷ []) hv
+sound-kw_values [] hv = sound-invoke (bytes "kwcall") [] hv
+
+sound-s_kw_found : (bs : Option (List Code)) (kf : Value) (vs : List Value) (o : Option Dispatched) → fits kf ≡ true → fits_l vs ≡ true → Sound fits_called (ev.s_kw_found bs kf vs o)
+sound-s_kw_found bs kf vs (some (Runs k)) hf hv = sound-apply bs (ev.decl_of kf) kf vs hf hv
+sound-s_kw_found bs kf vs (some (Ambiguous a)) hf hv = sound-apply bs (ev.decl_of kf) kf vs hf hv
+sound-s_kw_found bs kf vs (some NoMethod) hf hv = sound-ready (ev.kw_values vs) (sound-kw_values vs hv)
+sound-s_kw_found bs kf vs (some GaveUp) hf hv = sound-ready (ev.kw_values vs) (sound-kw_values vs hv)
+sound-s_kw_found bs kf vs none hf hv = sound-ready (ev.kw_values vs) (sound-kw_values vs hv)
+
+sound-s_kw : (bs : Option (List Code)) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.s_kw bs vs)
+sound-s_kw bs vs hv m h = okm-opt fits_called (b.fn_of_op (b.op_of (bytes "kwcall"))) _ _
+  (λ kf e. sound-s_kw_found bs kf vs (ev.probe kf vs m).0 (fn-fit (b.op_of (bytes "kwcall")) kf e) hv (ev.probe kf vs m).1 (probe-valid kf vs m h))
+  (sound-ready (ev.kw_values vs) (sound-kw_values vs hv) m h)
+
+pub sound-s_builtin : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → fits_l vs ≡ true → Sound fits_called (ev.s_builtin bs n vs)
+sound-s_builtin bs n vs hv m h = okm-cond fits_called (same n (bytes "kwcall")) _ _ (sound-s_kw bs vs hv m h)
+  (okm-cond fits_called (eqb (b.op_of n) 0) _ _ (sound-s_base bs n vs hv m h)
+  (okm-cond fits_called (ev.may_take n vs || ev.meets_base n vs m) _ _
+    (okm-opt fits_called (b.fn_of_op (b.op_of n)) _ _
+      (λ fv e. sound-s_found bs n fv vs (ev.probe fv vs m).0 (fn-fit (b.op_of n) fv e) hv (ev.probe fv vs m).1 (probe-valid fv vs m h))
+      (sound-guarded bs n vs hv m h))
+    (sound-guarded bs n vs hv m h)))
+
+-- ---- A call statement
+
+sound-callee : (ci : Code) (f : Operand) → fits_op f ≡ true → Sound (any {A = List ℕ}) (ev.callee_m ci f)
+sound-callee ci (i.global i.main n) hf m h = (refl, h)
+sound-callee ci (i.global i.base n) hf m h = (refl, h)
+sound-callee ci (i.global i.core n) hf m h = (refl, h)
+sound-callee ci (i.global (i.user k) n) hf m h = (refl, h)
+sound-callee ci (i.slot s) hf m h = sound-bind {B = List ℕ} fits any (ev.read_m ci (i.slot s)) (λ v. throw unsupported) (sound-read ci (i.slot s) hf) (λ v hv m2 h2. (refl, h2)) m h
+sound-callee ci (i.ssa j) hf m h = sound-bind {B = List ℕ} fits any (ev.read_m ci (i.ssa j)) (λ v. throw unsupported) (sound-read ci (i.ssa j) hf) (λ v hv m2 h2. (refl, h2)) m h
+sound-callee ci (i.literal v) hf m h = sound-bind {B = List ℕ} fits any (ev.read_m ci (i.literal v)) (λ v. throw unsupported) (sound-read ci (i.literal v) hf) (λ v hv m2 h2. (refl, h2)) m h
+
+-- The arguments read, then a step on their values.
+pub sound-args : {A : Type 0} (g : A → Bool) (ci : Code) (args : List Operand) (k : List Value → MS Machine A) → fits_ops args ≡ true
+    → ((vs : List Value) → fits_l vs ≡ true → Sound g (k vs)) → Sound g (bind (traverse (ev.read_m ci) args) k)
+sound-args g ci args k ha hk = sound-bind fits_l g (traverse (ev.read_m ci) args) k (sound-reads ci args ha) hk
+
+sound-builtin_call : (ci : Code) (f : Operand) (args : List Operand) → fits_op f ≡ true → fits_ops args ≡ true → Sound fits (ev.builtin_call ci f args)
+sound-builtin_call ci f args hf ha = sound-bind any fits (ev.callee_m ci f) _ (sound-callee ci f hf) (λ n hn. sound-args fits ci args _ ha (λ vs hv.
+  sound-cond fits (ev.is_apply_type f) (ev.apply_type_m vs) _ (sound-apply_type vs hv)
+    (sound-cond fits (ev.is_where_op f) (ev.where_m n vs) _ (sound-where n vs hv)
+      (sound-cond fits (ev.is_declare_op f) (ev.decl_op_m n vs) (ev.invoke n vs) (sound-decl_op n vs hv) (sound-invoke n vs hv)))))
+
+sound-builtin_called : (ci : Code) (f : Operand) (args : List Operand) → fits_op f ≡ true → fits_ops args ≡ true → Sound fits_called (ev.builtin_called ci f args)
+sound-builtin_called ci f args hf ha = sound-cond fits_called (ev.own_op f) (ev.ready_m (ev.builtin_call ci f args)) _
+  (sound-ready (ev.builtin_call ci f args) (sound-builtin_call ci f args hf ha))
+  (sound-bind any fits_called (ev.callee_m ci f) _ (sound-callee ci f hf) (λ n hn. sound-args fits_called ci args _ ha (λ vs hv. sound-invoked n vs hv)))
+
+sound-s_named : (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) → fits_op f ≡ true → fits_ops args ≡ true → Sound fits_called (ev.s_named bs ci f args)
+sound-s_named bs ci f args hf ha = sound-bind any fits_called (ev.callee_m ci f) _ (sound-callee ci f hf) (λ n hn. sound-args fits_called ci args _ ha (λ vs hv.
+  sound-cond fits_called (ev.is_apply_type f) (ev.ready_m (ev.apply_type_m vs)) _ (sound-ready (ev.apply_type_m vs) (sound-apply_type vs hv))
+    (sound-cond fits_called (ev.is_where_op f) (ev.ready_m (ev.where_m n vs)) _ (sound-ready (ev.where_m n vs) (sound-where n vs hv))
+      (sound-cond fits_called (ev.is_declare_op f) (ev.ready_m (ev.decl_op_m n vs)) (ev.s_builtin bs n vs) (sound-ready (ev.decl_op_m n vs) (sound-decl_op n vs hv)) (sound-s_builtin bs n vs hv)))))
+
+sound-s_user_call : (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) → fits_op f ≡ true → fits_ops args ≡ true → Sound fits_called (ev.s_user_call bs ci f args)
+sound-s_user_call bs ci f args hf ha = sound-bind fits fits_called (ev.read_m ci f) _ (sound-read ci f hf) (λ fv hfv. by_name fv hfv (b.builtin_of fv))
+  where
+    by_name : (fv : Value) → fits fv ≡ true → (o : Option (List ℕ)) → Sound fits_called (elim o as (λ x. MS Machine ev.Called) [
+      | some n ↦ cond (ev.has_bodies bs) (bind (traverse (ev.read_m ci) args) (λ vs. ev.s_builtin bs n vs)) (bind (traverse (ev.read_m ci) args) (λ vs. ev.invoked n vs))
+      | none ↦ bind (traverse (ev.read_m ci) args) (λ vs. cond (ev.has_bodies bs) (ev.s_fn bs (ev.decl_of fv) fv vs) (ev.ready_m (ev.bare_m fv vs))) ])
+    by_name fv hfv (some n) = sound-cond fits_called (ev.has_bodies bs) _ _ (sound-args fits_called ci args _ ha (λ vs hv. sound-s_builtin bs n vs hv))
+      (sound-args fits_called ci args _ ha (λ vs hv. sound-invoked n vs hv))
+    by_name fv hfv none = sound-args fits_called ci args _ ha (λ vs hv. sound-cond fits_called (ev.has_bodies bs) _ _ (sound-s_fn bs (ev.decl_of fv) fv vs hfv hv)
+      (sound-ready (ev.bare_m fv vs) (sound-bare fv vs hfv hv)))
+
+sound-s_value_call : (bs : Option (List Code)) (fv : Value) (vs : List Value) → fits fv ≡ true → fits_l vs ≡ true → Sound fits_called (ev.s_value_call bs fv vs)
+sound-s_value_call bs fv vs hf hv = by_name (b.builtin_of fv)
+  where
+    by_name : (o : Option (List ℕ)) → Sound fits_called (elim o as (λ x. MS Machine ev.Called) [
+      | some n ↦ cond (ev.has_bodies bs) (ev.s_builtin bs n vs) (ev.invoked n vs)
+      | none ↦ cond (ev.has_bodies bs) (ev.s_fn bs (ev.decl_of fv) fv vs) (throw (not_callable fv vs)) ])
+    by_name (some n) = sound-cond fits_called (ev.has_bodies bs) _ _ (sound-s_builtin bs n vs hv) (sound-invoked n vs hv)
+    by_name none = sound-cond fits_called (ev.has_bodies bs) _ _ (sound-s_fn bs (ev.decl_of fv) fv vs hf hv) (sound-throw fits_called (not_callable fv vs) (grind (hf, hv)))
+
+splat_v-fit : (v : Value) → fits v ≡ true → fits_s fits_l (ev.splat_v v) ≡ true
+splat_v-fit (tuple xs) h = to_list-fit xs ∙ h
+splat_v-fit v h = grind (h)
+
+splats-fit : (cs : List Value) → fits_l cs ≡ true → fits_s fits_l (ev.splats cs) ≡ true
+splats-fit [] h = refl
+splats-fit (c ∷ cs) h = joined (ev.splat_v c) (ev.splats cs) (splat_v-fit c (both0 h)) (splats-fit cs (both1 h))
+  where
+    joined : (r s : Step (List Value)) → fits_s fits_l r ≡ true → fits_s fits_l s ≡ true
+      → fits_s fits_l (elim r as (λ x. Step (List Value)) [ | done xs ↦ map_step (λ ys. xs ++ ys) s | stop y ↦ stop y ]) ≡ true
+    joined (done xs) (done ys) hr hs = append-fit xs ys hr hs
+    joined (done xs) (stop y) hr hs = hs
+    joined (stop y) s hr hs = hr
+
+sound-s_splat : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → fits_ops xs ≡ true → Sound fits_called (ev.s_splat_m bs ci xs)
+sound-s_splat bs ci [] h = sound-throw fits_called unsupported refl
+sound-s_splat bs ci (x ∷ []) h = sound-throw fits_called unsupported refl
+sound-s_splat bs ci (it ∷ f ∷ args) h = sound-bind fits fits_called (ev.read_m ci it) _ (sound-read ci it (both0 h)) (λ iv hi.
+  sound-bind fits fits_called (ev.read_m ci f) _ (sound-read ci f (both0 (both1 h))) (λ fv hf.
+    sound-args fits_called ci args _ (both1 (both1 h)) (λ vs hv. spread fv hf (ev.splats vs) (splats-fit vs hv))))
+  where
+    spread : (fv : Value) → fits fv ≡ true → (r : Step (List Value)) → fits_s fits_l r ≡ true → Sound fits_called (ev.s_splat_then bs fv r)
+    spread fv hf (done vs) hr = sound-s_value_call bs fv vs hf hr
+    spread fv hf (stop y) hr = sound-throw fits_called y hr
+
+sound-kwcall : (ci : Code) (xs : List Operand) → fits_ops xs ≡ true → Sound fits (ev.kwcall_m ci xs)
+sound-kwcall ci [] h = sound-throw fits unsupported refl
+sound-kwcall ci (x ∷ []) h = sound-throw fits unsupported refl
+sound-kwcall ci (nt ∷ f ∷ args) h = sound-bind fits fits (ev.read_m ci nt) _ (sound-read ci nt (both0 h)) (λ t ht.
+  sound-bind fits fits (ev.read_m ci f) _ (sound-read ci f (both0 (both1 h))) (λ fv hf. sound-args fits ci args _ (both1 (both1 h)) (λ vs hv. sound-kw fv t vs hf)))
+
+-- The exception on top of the stack.
+pub top-fit : (m : Machine) (r : ev.Raised) → ValidM m → ev.top (ev.excs m) ≡ some r → fits_x (ev.Raised.exc r) ≡ true
+top-fit m r h e = rs-at (ev.excs m) (length (ev.excs m) - 1) r (excs-fit m h) e
+
+sound-rethrow : Sound fits_called ev.rethrow_m
+sound-rethrow m h = okm-opt fits_called (ev.top (ev.excs m)) _ _ (λ r e. (top-fit m r h e, h)) (refl, h)
+
+-- **Every call statement.**
+pub sound-call_with : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → fits_ops xs ≡ true → Sound fits_called (ev.s_call_with bs ci xs)
+sound-call_with bs ci [] h = sound-throw fits_called unsupported refl
+sound-call_with bs ci (f ∷ args) h =
+  sound-cond fits_called (ev.is_kwcall f) _ _
+    (sound-cond fits_called (ev.has_bodies bs) (ev.s_kwcall_m bs ci args) (ev.ready_m (ev.kwcall_m ci args))
+      (sound-args fits_called ci args _ (both1 h) (λ vs hv. sound-s_kw bs vs hv)) (sound-ready (ev.kwcall_m ci args) (sound-kwcall ci args (both1 h))))
+  (sound-cond fits_called (ev.is_rethrow f args) _ _ sound-rethrow
+  (sound-cond fits_called (ev.is_apply_iterate f) _ _ (sound-s_splat bs ci args (both1 h))
+  (sound-cond fits_called (ev.by_name f) _ _
+    (sound-cond fits_called (ev.has_bodies bs) _ _ (sound-s_named bs ci f args (both0 h) (both1 h)) (sound-builtin_called ci f args (both0 h) (both1 h)))
+    (sound-s_user_call bs ci f args (both0 h) (both1 h)))))
