@@ -196,10 +196,11 @@ class FakeProject:
         if "search(" in query:
             return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
                                "nodes": [{"number": n} for n in sorted(self.thread)]}}
-        if "pullRequest(number" in query:
+        if re.search(r"\bp\d+: issueOrPullRequest", query):
             return {"repository": {f"p{n}": {"commits": {"nodes": [
                 {"commit": {"authoredDate": d}} for d in self.pr_commits.get(int(n), [])]}}
-                for n in re.findall(r"\bp(\d+): pullRequest", query)}}
+                if int(n) in self.pr_commits else {}
+                for n in re.findall(r"\bp(\d+): issueOrPullRequest", query)}}
         if "issueOrPullRequest" in query:
             return {"repository": {f"i{n}": self.node(int(n)) for n in re.findall(r"\bi(\d+): issueOrPullRequest", query)}}
         if "label(name" in query:
