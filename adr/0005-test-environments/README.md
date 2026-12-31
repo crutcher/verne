@@ -39,7 +39,7 @@ the code's contracts allow, turns the test into a theorem.
 - `tools/typescript/src/check_names.ts`, in presubmit, keeps a bare check name out of docs and sources.
 - The tightening review records the count of checks by rung, per crate.
 - Test helpers that `assert!` become `Result`-returning helpers, shared per crate (as `types`'
-  `src/testing.rt`).
+  testing subcrate, `crates/verne/types/testing`).
 - Not adopted: a `ProvedBody` trait (a struct and impl per proved test); `prove_*!` gives the same
   guarantee per check. Rattle can't yet ask a generic's closure to be total (#959), so a body says
   `total_if { ⊤ }` itself.
