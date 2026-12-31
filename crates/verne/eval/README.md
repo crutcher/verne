@@ -168,6 +168,10 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `SilentIn`, `AlikeOn`, `told_m-env`, `run_called-env`, `run_control-env`, `step_with-env`, `on-env`, `run_from_with-env` | A step that writes no event runs alike through any two environment bindings beside one foreign binding; so does a body of a set whose calls stay in it. |
 | `quiet-env-free`, `quiet-every-env` | **A quiet run doesn't hear the environment binding**: bodies whose steps write no event run alike under any environment binding, so what holds under one holds under every regime. |
 | `WorldStable`, `lift-world` | `world_stable`: no `latestworld`, the frame's version as at the start (`KeptBy frame_at`); through calls by `lift-kept`. |
+| `Anchored`, `anchored-none`, `Steady`, `steady-closed`, `steady-of`, `steady-s_step` | Every open handler's world is the frame's version (`Anchored`; so with none open). `Steady`: the version kept and the handlers anchored if they were, a preorder; a `frame_only` statement's step is steady (`enter` opens a handler at the running world). |
+| `told_m-steady`, `returned_from-steady`, `run_called-steady`, `answered-steady`, `run_control-steady`, `step_with-steady`, `LocalIn` | A step's telling, a callee's run (the caller's frame given back) and an answer delivered in the frame (`LocalIn`) are steady. |
+| `catch-steady`, `caught-steady`, `WorldAt`, `has-world` | **`world_stable` from each step**: a catch from anchored handlers goes back to the frame's version; so bodies whose statements are `frame_only`, their controls' destinations in the frame, keep the version from an anchored start. Nothing is asked of the bodies called. |
+| `Somes`, `every-take`, `every-get` | `Every` of a prefix, and of an element got. |
 | `cell_at`, `grant_of`, `Ungrants`, `WroteOnly`, `Footprint`, `wroteonly-closed`, `every-split`, `lift-footprint` | `footprint`: every cell not granted in the call's exchanges is as it was, a preorder; through calls as `lift-logged`. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
