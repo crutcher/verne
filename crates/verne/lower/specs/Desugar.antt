@@ -1509,12 +1509,6 @@ abbrev pub is_getter : Core → Bool
 is_getter (app (app (head h) a) (quoted x)) = same_head h (HeadToken Dot)
 is_getter other = false
 
--- `a.x = v`: the `.` node's parts and `v`, one `.` node over three, which lowering makes
--- `Base.setproperty!(a, :x, v)` with `v`'s value (#740, #826).
-abbrev pub setter : Core → Core → Core
-setter (app (app (head h) a) (quoted x)) v = capply (head h) (a ∷ quoted x ∷ v ∷ [])
-setter other v = bad
-
 -- ---- Keyword names (#397)
 
 -- A `parameters` entry's keyword name: a keyword's, or a bare name's own.
@@ -3589,6 +3583,15 @@ stays (top_ref x) = true
 stays (ssa_ref x) = true
 stays other = false
 
+-- JuliaLowering's expand_assignment saves a computed receiver before the right side.
+-- A name is read by the call itself, after any computation on the right. Bind that
+-- computation once so the three-operand dot also returns its value (#740, #826).
+abbrev pub setter : Core → Core → Core
+setter (app (app (head h) a) (quoted x)) v = cond (stays a && not (stays v))
+  (ssa_let set_rhs v (capply (head h) (a ∷ quoted x ∷ ssa_ref set_rhs ∷ [])))
+  (capply (head h) (a ∷ quoted x ∷ v ∷ []))
+setter other v = bad
+
 -- The name the `k`-th part is bound to: `#u0` for the indexed value, then `#u1`, … for the indices.
 abbrev pub upd_name : ℕ → List ℕ
 upd_name k = bytes "#u" ++ decimal k
@@ -3741,7 +3744,10 @@ chain_read other = ssa_ref chain_name
 -- One left side assigned `c`.
 abbrev pub chain_one : (Expr → Core) → Expr → Span → Core → Core
 chain_one d (e_sym x xsp) sp c = assign x sp c
-chain_one d l sp c = cond (doc_root Ref l) (set_of d (spine l).1 c) bad
+chain_one d l sp c = cond (doc_root Ref l) (set_of d (spine l).1 c)
+  (cond (doc_root (HeadToken Dot) l) (setter (d l) c)
+  (cond (is_typed_name l) (typed_assign d sp l c)
+    (cond (pat (d l)) (destructure (d l) sp c) bad)))
 
 -- The left sides, the innermost first, each assigned the read of `r`; then that read, the value.
 abbrev pub chain_sets : (Expr → Core) → List (Expr × Span) → Expr → Core
@@ -3756,7 +3762,7 @@ chain_of d sp l v = cond (is_sym (chain_rest v).1)
 
 -- Whether `v` assigns to an index, `a[…] = w` (#2603).
 abbrev pub set_eq : Expr → Bool
-set_eq (e_app (e_app (e_head h sp) l) w) = same_head h (HeadToken Eq) && doc_root Ref l
+set_eq (e_app (e_app (e_head h sp) l) w) = same_head h (HeadToken Eq) && (doc_root Ref l || doc_root (HeadToken Dot) l)
 set_eq other = false
 
 -- `x = v`, or a chain `x = a[…] = w` (`chain_of`); `(; a, b) = v`, property destructuring (`props_of`, #3126);
@@ -3768,8 +3774,9 @@ eq_of d h sp (l ∷ v ∷ []) = cond (is_props l) (props_of d sp l (d v))
   (cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
   (cond (is_where l) (def_where d (Span.start sp) l v)
   (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) (chain_of d sp l v) (set_of d (spine l).1 (d v)))
+  (cond (doc_root (HeadToken Dot) l && doc_root (HeadToken Eq) v) (chain_of d sp l v)
   (cond (is_getter (d l)) (setter (d l) (d v))
-    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))))))))
+    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))))))
 eq_of d h sp args = generic d h args
 
 -- A `global` statement (`decls`), or `global const` (`global_const`, #2373).
@@ -3817,11 +3824,11 @@ abbrev pub name_getter : Core → Option (List ℕ × List ℕ)
 name_getter (app (app (head h) (ref a)) (quoted x)) = cond (same_head h (HeadToken Dot)) (some (a, x)) none
 name_getter other = none
 
--- `a.x op= v` (#740): `a.x = a.x op v`, the `.` nodes over the name `a`, which Julia reads once; a name
--- read twice before `v` reads the same value.
+-- `a.x op= v` (#740): `a.x = a.x op v`, the `.` nodes over the name `a`, which Julia reads twice. The
+-- first read gets the old field. The second selects the receiver after the update call.
 abbrev pub field_update : List ℕ → List ℕ → List ℕ → Expr → Core → Core
-field_update t a x r v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
-  ∷ op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v ∷ [])
+field_update t a x r v = setter (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ []))
+  (op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v)
 
 -- The bindings needed by source shortcuts, in statement order (#3030). An explicit binding
 -- records the original Base name, or an empty name when that origin is unknown.
