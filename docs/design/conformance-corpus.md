@@ -1,7 +1,9 @@
-# The conformance corpus: units, a ladder, a fan-out map, rebuilt incrementally
+# The conformance corpus: units, a ladder, a fan-out map, refreshed nightly
 
-The issue is #4010. This page is a design: nothing in it is built yet. Its layers are #4010's
-sub-issues, and its open decisions are on #4010 under the `decision` label (D1 to D6 below).
+The issue is #4010. This page is a design, and little of it is built yet: the packages' lock and
+their measurement as a third root of the inventory (#4082). Its layers are #4010's sub-issues. Its
+decisions, D1 to D6 below, were settled by the maintainer on 2026-12-31 (#4010, issuecomment-8247160632
+and issuecomment-8247271144), and this page follows them.
 
 > "We want to design a conformance corpus. Right now, that includes Base and stdlib, but we'll want to
 > add additional libs (and their transitive deps). The analysis of 'parsable > lowerable > equivalent
@@ -11,10 +13,15 @@ sub-issues, and its open decisions are on #4010 under the `decision` label (D1 t
 
 **The design in one paragraph.** The corpus is a locked list of *units* (libraries, their source
 files, their test files), each with a source identity and its dependencies. Each unit climbs a
-*ladder* of rungs (parse, lower, load, tests), and each rung's verdict is stored under a key made of
-every input the measurement read. One tool, `corpus.ts`, measures only the keys the store lacks,
-writes one data file for the console and one ranking for the planner, and replaces the inventory and
-julia_tests commands that do these jobs separately today.
+*ladder* of rungs (parse, lower, load, tests). A rung is reached when Verne accepts the unit (D1). It
+is stored as measured, and a `grounded` flag is derived from the rungs below and the dependencies (D2).
+Once a night, one command measures every unit at every rung, with nothing reused (D4, D6). It writes
+one data file for the console and one ranking for the planner. One tool, `corpus.ts`, replaces the
+inventory and julia_tests commands that do these jobs separately today.
+
+**The maintainer on D4 and D6 (2026-12-31):** "if we're doing this nightly, better to target accuracy
+over trying to balance cache with correctness". The quote above asked to rebuild the map
+incrementally. That premise was dropped once the refresh became nightly.
 
 ## What exists, measured
 
@@ -79,12 +86,15 @@ A library's tree comes from one of three places, and the id's prefix says which:
 |---|---|---|
 | `base:` and in-tree `stdlib:` | a path of the Julia tree | the reference Julia's commit (`tests/conformance/julia_tests/files.txt`, `tools/reference_julia`) |
 | external `stdlib:` | a git URL | the SHA in Julia's `stdlib/NAME.version` |
-| `pkg:` (later, #3829) | a registry package | name, UUID, version and the registry's `git-tree-sha1` |
+| `pkg:` (#4082) | a registry package | name, UUID, version, the registry's `git-tree-sha1` and the commit it is fetched at (`tests/conformance/corpus/packages.tsv`) |
 
-**The lock.** `tests/conformance/corpus/roots.tsv` names the roots (today: `base`, `stdlib`).
-`corpus.ts units` resolves them into `build/corpus/units.json`: every unit, its hash and its
+**The lock.** `tests/conformance/corpus/roots.tsv` names the roots: `base`, `stdlib` and `packages`.
+The packages' part is already locked: `package_roots.tsv` names their roots and sets, and
+`corpus_packages.ts lock` writes `packages.tsv` with every package the roots need (#4082).
+`corpus.ts units` resolves the roots into `build/corpus/units.json`: every unit, its hash and its
 dependencies. It is the corpus's `Manifest.toml`. Nothing else in the tool reads a source tree
-directly, so a new kind of root changes only the resolver.
+directly, so a new kind of root changes only the resolver. A hash is the unit's identity, recorded
+with each verdict to say what was measured. It is not a cache key (D6).
 
 The console's shape stays: a root holds groups (a Base folder, a package) and a group holds files.
 Groups are a display roll-up over `file` units, and a `library` unit is the group for a package.
@@ -99,8 +109,9 @@ A rung is a measurement of a unit by one stage of Verne. Each stored verdict has
 | `items` | `[reached, total]`, with the rung's own counts beside it |
 | `evidence` | what the driver said, cut to what a reader needs: the first parse error; per statement, its outcome; per program, its verdict and detail |
 | `blockers` | what stops the items that don't reach the rung, each with the items it stops: a refusal code (`tests/refusals/registry.tsv`), a gap of the inventory's detectors, a name Verne lacks, or a dependency's unit id |
-| `build` | the Verne commit and the stage's identity it was measured on, and the date |
-| `key` | the cache key (below), so `corpus.ts why UNIT` can say which part changed |
+| `build` | the Verne commit and the digests of the binaries that measured it, and the date |
+| `agrees` | whether Verne's result agrees with rc2's on the unit: empty until a comparator covers the unit and rung (D1) |
+| `grounded` | derived, not measured: the unit passes the rungs below, and its dependencies are grounded at this rung (D2) |
 
 | Rung | Unit | Measured by | Passes when | Blockers come from |
 |---|---|---|---|---|
@@ -110,22 +121,28 @@ A rung is a measurement of a unit by one stage of Verne. Each stored verdict has
 | **tests** | `test` | each extracted program on Verne by both evaluators, against rc2's answer from the store | every extracted program agrees | the refusal code, the name Verne lacks, `load:P`; a known difference's issue |
 
 **The reference is rc2 on every rung.** The splits are rc2's parser's, the expected output is rc2's,
-and a rung's key holds which Julia gave them.
+and each run's `build` records which Julia gave them.
 
-**Two things the data forces, which are decisions:**
-- **Accepting is weaker than agreeing (D1).** The parse rung today means "no error token", and the
-  lower rung "no refusal". Neither says Verne's tree or lowered code is rc2's. The comparators exist
-  for small programs (difftest's `syntax` and `lower` drivers) and have not been run on whole files.
-  The design stores a second verdict per rung, `agrees`, empty until a comparator covers the unit.
+**Two things the data forced, settled as D1 and D2:**
+- **A rung means Verne accepts the unit (D1).** The parse rung means "no error token", and the lower
+  rung "no refusal". Neither says Verne's tree or lowered code is rc2's. Each verdict has an `agrees`
+  field beside it, empty until a comparator covers the unit. The comparator is a design of its own,
+  settled before `agrees` is required on any rung. It can't be byte equality. The maintainer: Julia
+  "isn't required to build the same tree for the same syntax as itself, version to version (lacking a
+  formal spec, some tree choices are incidental construction choices, or grammar engineering
+  artifacts)". It might be a normalizing relation, a projection onto the parts Julia's semantics
+  reads, or agreement on what runs. The comparators that exist (difftest's `syntax` and `lower`
+  drivers) are for small programs and have not been run on whole files.
 - **The ladder is not monotone today (D2).** 43 test files have programs that agree, while 6 of
   Base's 200 files lower in full: the tests run on Verne's own builtins, not on Base's lowered
   source. So each rung is stored as measured, and a second flag is derived: a rung is **grounded**
-  when the unit passes the rungs below it and its dependencies are grounded at this rung. The
-  measured rungs colour the console. The grounded ones are the induction.
+  when the unit passes the rungs below it and its dependencies are grounded at this rung. The console
+  colours by the measured rungs and marks the ungrounded ones. The planner's weights count only
+  grounded rungs: they are the induction.
 
-**Load is a rung of its own (D3).** The maintainer's ladder has three rungs and #3829's has load,
-lower and tests. `stdlib_reach.ts` already measures load, and it is what gates a package's tests, so
-the data keeps it as a rung on `library` units, between lower and tests.
+**Load is a rung of its own (D3).** The ladder has four rungs: parse, lower, load and tests, with load
+measured on `library` units. `stdlib_reach.ts` already measures load, and it gates a package's tests:
+a package that doesn't load has its tests marked `blocked`, not run.
 
 ## The dependency graph and fan-out
 
@@ -156,127 +173,88 @@ itself included, along the edges a rung follows. It is stored per unit as `{unit
 | `potential` | every item `b` stops, plus the fan-out of every unit it stops: the upper bound |
 | `step`, `frees` | its place in the greedy order that lifts, at each step, the blocker with the most `unblocks` given the ones lifted before it, ties by `potential` |
 
-This is #2551's `rank` with units for programs and all four rungs as sources of blockers. Blockers
+This is #2551's `rank` with units for programs and all four rungs as sources of blockers. The items
+counted are those of grounded rungs only (D2). Blockers
 join into issues by `tests/refusals/registry.tsv` and `tests/conformance/julia_tests/blockers.tsv`,
 as now. A blocker with no issue is listed for the feature-order review to file.
 
 **What the weight cannot know.** A run stops at its first refusal, so `alone` on the tests rung means
 "alone among the blockers seen". Lifting a blocker often shows the next one. The tool therefore
 records what each closed issue did free (`corpus.ts diff` of the maps before and after), and the
-ratio of freed to predicted is the planner's discount. It starts as a guess.
+ratio of freed to predicted is the planner's discount. It starts as a guess. The two maps compared are
+consecutive nights', so an issue's frees show the day after it lands.
 
 **Feeding the planner.** `docs/PLANNING.md`'s pass 1 is unchanged: a blocker is not a hard
-dependency of anything. Pass 2 gains one weak edge, the **corpus pull** (D5): an issue is pulled
+dependency of anything. Pass 2 gains one weak edge, the **corpus pull** (D5, adopted): an issue is pulled
 forward by `hours_per_doubling × log2(unblocks × realization / floor_items)`, capped, with the
 weights in `docs/weak_edges.json` under `"corpus"`. A blocker already inherits its dependents' pull,
 so an issue that a high-weight issue is blocked by moves with it. `plan.ts` reads the ranking file.
 The feature-order review keeps its part: it files issues for unowned blockers and checks the order
 the edge produced.
 
-## Incremental rebuild
+## The nightly refresh
 
-**The rule is `lib/reuse.ts`'s:** a key names every input the measurement read, built from bytes, and
-a verdict is stored under its key. The store differs from today's in one way: it keeps every
-verdict, not only passes, since a refusal is a result here.
+**Once a night, every unit at every rung (D4, D6).** Nothing is measured again per batch, and nothing
+is reused: there is no store of Verne's verdicts, no stage key and no lowered-code digest. The map can
+be up to a day old, and the console shows each verdict's `build` and date. Presubmit's conformance
+checks are unchanged: the full presubmit still runs `julia_tests.ts check`'s ratchet (`passing.txt`,
+`known_differences.txt`), which is the regression gate. D4 decides only the corpus map.
 
-### The stages of a Verne build
+**What is still reused is Julia's, not Verne's.** rc2's answer for each program and the call graph
+stay in `lib/reuse.ts`'s store (`julia-tests/`, `julia-tests-calls/`), keyed by the program's bytes
+and the Julia that gave them. They are the reference, not verdicts, and rerunning rc2 nightly would
+cost its 166,356 runs for no accuracy. Fetched package trees stay in `build/inventory/cache/` and are
+checked against the lock's tree hash each run.
 
-A rung depends on a *stage*: the binary that measures it. The stages' crate closures were read from
-the `BUILD.bazel` files (run-time `deps`, not `test_deps`):
+**One command:** `bun tools/typescript/src/corpus_nightly.ts`. In a worktree of its own at `origin/main`
+(`build/corpus-nightly/wt`), it builds the drivers and `verne`, measures every rung over every root,
+writes the exports with `grounded`, and opens a PR with them. The merge coordinator lands it as any
+other PR. Until `corpus.ts` exists the command runs today's tools (`inventory.ts all` per root, then
+`coverage`). Each later layer swaps in its rung. It replaces `inventory_refresh.ts`, which measured
+again only when the reference Julia changed.
 
-| Stage | Binary | Closure | Commits that change it |
-|---|---|---|--:|
-| parse | `syntax_driver_unproved` | 9 crates: `lexer`, `syntax`, `semantics`, `unicode`, `utf8`, `nat`, `facts`, `show` and the driver | 5 of 400 |
-| lower | `lower_driver_unproved` | 23 crates, `eval` and `cli` among them | 246 of 400 |
-| run | `verne` | the same 22 crates, with the `verne` binary's crate in place of the driver | 246 of 400 |
+**What a night costs,** measured on 2026-12-31 at `076575fb5` in one worktree, one driver at a time:
 
-The counts are main's last 400 commits (2026-12-27 to 2026-12-30), counting a commit when it edits
-a closure crate's `src/` (not its tests) or `BUILD.bazel`. 154 commits (39%) change no stage: they
-edit proofs, specs, docs, tools or tests.
+| Rung | Root | Time |
+|---|---|--:|
+| parse and lower (`inventory.ts all`: sources, split, measure) | Base (14,341 statements) | 97 s |
+| | the stdlib (17,465) | 156 s |
+| | the packages (107; 29,702) | 177 s |
+| load and tests (`julia_tests.ts check --all`, `stdlib_reach.ts`) | Base and the stdlib | 286 s (the full presubmit's step) |
 
-**A stage has two identities:**
-- its **fingerprint**: the git tree ids of `src/` and `BUILD.bazel` over the closure, with the Rattle
-  pin and the build mode. It is known before any build. If no stage's fingerprint is new, nothing is
-  built and nothing is measured.
-- its **digest**: the SHA-256 of the built binary, as `inventory.ts` takes it now. This is the key's
-  part. The store remembers fingerprint → digest, so a second worktree at the same sources reuses
-  the first one's verdicts without building.
+**Scheduling is the maintainer's.** The command is written for a cron on the maintainer's machine, at
+an hour when no feature build needs the Bazel slots, for example
+`0 3 * * * cd ~/git/jattle && bun tools/typescript/src/corpus_nightly.ts >> build/corpus-nightly/cron.log 2>&1`.
+No cron is installed by the tool.
 
-### The key of each rung
+**Why not incremental.** The design before D6 keyed each verdict on every input it read, with a
+stage's fingerprint and the binary's digest. The data showed the saving was small: 61% of main's
+commits change the lower and run stages together, because the lower driver's closure holds `eval` and
+`cli`. Only the parse rung was isolated by stage. A missed key part would show a stale verdict as
+fresh. A full nightly run is exact by construction.
 
-| Rung | Key parts |
-|---|---|
-| parse | the file's hash; the parse stage's digest |
-| lower | the file's hash; the splitter (`tools/julia/` script hash and the Julia commit); the module it lowers in; the lower stage's digest |
-| load | the library's tree hash; each required library's load verdict; the run stage's digest |
-| tests, per program | the program's hash; the evaluator; the run stage's digest; the load verdict of each library its `using` lines name |
-| extraction, per test file | the file's hash; its helper files' hashes; the extractor's tree hash (`lib/julia_tests*.ts`); the exports' key |
-| rc2's answer, the call graph | the program's hash; which Julia (kept as built: `julia-tests/`, `julia-tests-calls/`) |
-| fan-out and ranking | the lock's hash; the hash of every verdict read |
-
-**A dependency's verdict is a key part, not its source.** A package's tests are re-measured when a
-library they load changes its load verdict, not when that library's code changes without effect.
-While a required library doesn't load, its dependents' tests are `blocked` with that unit as the
-blocker and are not run: 2,955 stdlib programs are run today to learn that their package doesn't
-load.
-
-### Invalidation
-
-| What changed | What is measured again |
-|---|---|
-| a proof, a spec, a doc, a tool outside the extractor (39% of commits) | nothing, and no binary is needed |
-| the parser's closure | parse, for every file; lower and tests too, since the other stages contain it |
-| lowering or eval (61% of commits) | lower, load and tests go **stale** for every unit (see below) |
-| the extractor | extraction for every test file; then only programs whose bytes changed |
-| one test file or one source file | that unit, then its dependents only if its verdict changed |
-| the reference Julia | everything: every hash and every expected answer has Julia in its key |
-| the lock (a unit added) | the new units; fan-out and ranking |
-
-**Stale is not gone.** When a stage's digest changes, the verdicts under the old digest stay in the
-map, each with the build it was measured on and `stale: true`. A refresh then measures stale units
-in this order, inside a time budget:
-1. units whose source changed;
-2. the expected-pass set and the known differences (`julia_tests.ts check`'s ratchet, which is a
-   gate and is never skipped);
-3. the rest, by fan-out weight, oldest measurement first among equals.
-
-What the budget doesn't reach stays stale and is first in line next time. The console shows a
-unit's age from `build`.
-
-**What this design cannot save, and the premise to recheck (D6).** #4010 asks that "a lowering-only
-change doesn't rerun every unit's tests". By keys that name every input, it must rerun them: a test
-program runs through the lowerer, and the lower driver's closure is the binary's own (it holds `eval` and `cli`), so the lower and run
-stages change together in every one of the 246 commits. Only the parse rung is isolated by stage.
-Three ways forward are in D6. The one this page recommends: after #1693 makes lowering a pass with
-its own output, key a program's run on the digest of its lowered code, so that a lowering change
-which leaves a program's code alone reuses its verdict. Until then the tool records that digest as
-evidence where a driver prints it, so the reuse rate is known before anything depends on it.
-
-**Which rungs get a budget (D4).** The tests rung costs 286 s today and is a regression gate (a
-refusal that turns into a wrong answer), so it stays complete on each batch the merge queue tests.
-The lower rung costs about 40 minutes, so it gets the budget. The parse rung needs neither.
-
-### Where the cache lives
+## Where the data lives
 
 | Path | Holds | Shared |
 |---|---|---|
-| `build/reuse/corpus/` (the reuse store, beside the clone's `.git`; git-ignored) | the verdicts by key, and fingerprint → digest, in one SQLite file (`bun:sqlite`) | by every worktree |
-| `build/corpus/` (git-ignored) | the lock, fetched sources, the assembled map and ranking, logs | one worktree |
-| `docs/design/corpus.json`, `docs/design/corpus-rank.tsv` | the two outputs, committed by the merge queue with each batch, as the tests' export is now | main |
+| `build/corpus-nightly/` (git-ignored) | the nightly's worktree, its log and the measured roots | one clone |
+| `build/inventory/` and `build/corpus/` in that worktree (git-ignored) | fetched sources, the splits, the measurements | dropped with the worktree |
+| `docs/design/corpus.json`, `docs/design/corpus-rank.tsv` | the two outputs, committed by the nightly's PR | main |
 
-One file, not a file per entry: `julia-tests/` spends 2.6 GB on 166,356 small answers.
+Until L6 the console's inputs are today's two exports: `inventory-coverage.json`, written by the
+nightly, and `julia-tests-coverage.json`, still written by the full presubmit.
 
-**A full rebuild is by hand:** `corpus.ts measure --full` ignores the store's verdicts (never Julia's
-answers) and measures every unit. It is also the audit: any verdict it changes for a unit the store
-called fresh is a key that missed an input, printed as a defect. `PRESUBMIT_FRESH=1` implies it.
+## Packages (#4082)
 
-## Packages, later (#3829)
-
-Base and the stdlibs are the corpus's first roots, and nothing above is particular to them. A package
-joins by a line in `roots.tsv`: its name and version. The resolver then:
+Base and the stdlibs were the corpus's first roots, and nothing above is particular to them. The
+packages root holds 107 packages since #4082: 16 AlgebraicJulia roots and three picked ones
+(DataStructures, OrderedCollections, LogExpFunctions), each with its closure, pinned from General.
+The full AlgebraicJulia closure (412 packages, about 1.01M lines) is parked (#4098), and the general
+sweep stays deferred (#3829). A package joins by a line in `package_roots.tsv`. The resolver then:
 - reads the registry at a pinned commit for the package's tree hash and its `[deps]`, and adds every
   transitive dependency as a `library` unit, so the lock holds the closure;
-- fetches each tree into `build/corpus/src/` by its hash, once. A measurement never uses the network;
+- fetches each tree at its pinned commit into `build/inventory/cache/`, once, and checks its tree hash.
+  A measurement never uses the network;
 - makes `file` and `test` units as for a stdlib package (`src/`, `test/runtests.jl` and what it
   includes).
 
@@ -293,20 +271,22 @@ or a `ccall` is a unit whose load is `blocked` on its environment binding's issu
 ```json
 {"schema": 1, "julia": "1.14.0-rc2", "julia_commit": "ca0c5c99…",
  "ladder": ["parse", "lower", "load", "tests"],
- "stages": {"parse": {"verne": "512e0a1c5", "digest": "…"}, "lower": {}, "run": {}},
+ "build": {"verne": "512e0a1c5", "measured": "2026-12-30",
+           "digests": {"syntax_driver_unproved": "…", "lower_driver_unproved": "…", "verne": "…"}},
  "blockers": [{"id": "R2500", "name": "eval.eval.base_value.export", "issues": [101, 30, 2748]}],
  "roots": [{"id": "base", "name": "Base", "module": "Base", "weight": 1}],
  "units": [{"id": "base:base/int.jl", "kind": "file", "root": "base", "group": "base/",
    "hash": "…", "deps": ["base:base/boot.jl"], "fanout": {"units": 212, "items": 9120},
    "rungs": {
-     "parse": {"verdict": "pass", "items": [1, 1], "build": "512e0a1c5", "measured": "2026-12-30"},
-     "lower": {"verdict": "partial", "items": [139, 180], "blockers": [[0, 23]], "build": "e469089d0",
-               "stale": true, "grounded": false},
-     "tests": {"verdict": "partial", "items": [41, 97], "of": ["base:test/int.jl"],
-               "counts": {"agree": 41, "refused": 55, "known": 1}}}}]}
+     "parse": {"verdict": "pass", "items": [1, 1], "agrees": null, "grounded": true},
+     "lower": {"verdict": "partial", "items": [139, 180], "blockers": [[0, 23]], "agrees": null,
+               "grounded": false},
+     "tests": {"verdict": "partial", "items": [41, 97], "of": ["base:test/int.jl"], "agrees": null,
+               "counts": {"agree": 41, "refused": 55, "known": 1}, "grounded": false}}}]}
 ```
 
-It is generic over units: a row has a kind, a root, a group and its rungs, and nothing names Base.
+It is generic over units: a row has a kind, a root, a group and its rungs, and nothing names Base. One
+run measures every unit, so `build` is the file's, not each verdict's.
 The redesigned console's `ladder: [load rung, tests rung]` is computed from a unit's `parse`, `lower`
 and `tests` items, which are the numbers it reads from the two exports today. During the migration
 `corpus.ts map --legacy` also writes the two old exports, byte for byte, so the console's reader and
@@ -319,57 +299,62 @@ the stand-ins' rows, which move here from `standins.tsv`.
 
 ## Migration: one tool
 
-`bun tools/typescript/src/corpus.ts`, with `units`, `measure [--rung R] [--budget S] [--full]
-[UNIT...]`, `check`, `map`, `rank`, `diff A B` and `why UNIT`.
+`bun tools/typescript/src/corpus.ts`, with `units`, `measure [--rung R] [UNIT...]`, `map`, `rank` and
+`diff A B`; `corpus_nightly.ts` runs them in order.
 
 | Today | Becomes |
 |---|---|
-| `lib/inventory.ts` (the split, the detectors, the gaps), `lib/julia_tests.ts` (extraction), `lib/julia_calls.ts` (the call graph), `lib/julia_tests_narrow.ts`, `lib/reuse.ts`, `lib/verne_dev.ts` | **kept** as libraries the tool calls |
+| `lib/inventory.ts` (the split, the detectors, the gaps), `lib/julia_tests.ts` (extraction), `lib/julia_calls.ts` (the call graph), `lib/julia_tests_narrow.ts`, `lib/reuse.ts` (Julia's answers only), `lib/verne_dev.ts` | **kept** as libraries the tool calls |
 | `passing.txt`, `known_differences.txt`, `files.txt`, `areas.tsv`, `blockers.tsv`, `tests/refusals/registry.tsv` | **kept**; `files.txt` becomes the lock's list of test units |
-| `inventory.ts sources`, `split`, `measure`, `all`; `julia_tests.ts run`, `check`, `extract`, `survey`; `stdlib_reach.ts` | **unified** into `corpus.ts units` and `measure`, on the store |
+| `inventory.ts sources`, `split`, `measure`, `all`; `julia_tests.ts run`, `extract`, `survey`; `stdlib_reach.ts` | **unified** into `corpus.ts units` and `measure` |
+| `julia_tests.ts check` | **kept** as presubmit's ratchet (D4) |
 | `inventory.ts coverage`, `julia_tests.ts coverage`, the two exports | **unified** into `corpus.ts map` and `corpus.json`; the exports are retired after the console reads it |
 | `julia_tests.ts rank`, `rank.tsv`, `rank_issues.tsv`, `order.tsv`, the inventory pages' gap tables | **unified** into `corpus.ts rank` and `corpus-rank.tsv` |
 | `julia_tests.ts diff` | **unified** into `corpus.ts diff`, over any rung |
-| `inventory_refresh.ts` | **retired**: a change of reference is an ordinary invalidation |
+| `inventory_refresh.ts` | **replaced** by `corpus_nightly.ts`, which measures every night, not only on a change of reference |
 | `inventory.ts analyze`, and the tables in `base-inventory.md` and `stdlib-inventory.md` | **retired** as hand-kept tables. The pages keep what the numbers mean and link to the console |
 | `check_coverage.ts` | **untouched**: another subject |
 
 The old commands stay as thin calls into the new tool until the last layer removes them, so
 presubmit, `layer_check.sh` and `judge.ts julia_tests` keep working through the stack.
 
-**The layers** (sub-issues of #4010, 36 hours in 15 layers, on the schedule's estimate scale):
+**The layers** (sub-issues of #4010, reshaped on 2026-12-31 to D4 and D6: 28 hours in 11 layers, on the
+schedule's estimate scale). The nightly comes first, over today's commands, so the map is fresh from
+the start. Each later layer swaps its rung into it.
 
 | | Issue | Layer | Hours | Layers | After |
 |---|---|---|--:|--:|---|
+| L8 | #4028 | The nightly refresh: `corpus_nightly.ts`, over today's commands; it replaces `inventory_refresh.ts` | 3 | 1 | |
 | L1 | #4020 | The lock: `roots.tsv`, `corpus.ts units`, unit ids, hashes, the `requires` and `includes` edges | 4 | 1 | |
-| L2 | #4021 | The verdict store and the stages: keys, fingerprint and digest, `why` | 4 | 2 | L1 |
-| L3 | #4022 | The parse and lower rungs on the store, with the budget and its order | 4 | 2 | L2 |
-| L4 | #4023 | The load and tests rungs on the store: extraction keyed by file, the ratchet, blocking by a dependency's verdict | 8 | 4 | L2 |
-| L5 | #4024 | The graph, fan-out and the unified ranking; `diff` and the realized-frees record | 4 | 2 | L3, L4 |
-| L6 | #4026 | `corpus.json`, the legacy exports, and the console's reader | 4 | 1 | L4 |
-| L7 | #4027 | The planner's corpus pull: `plan.ts`, `weak_edges.json`, PLANNING and META_CYCLE (after D5) | 2 | 1 | L5 |
-| L8 | #4028 | Presubmit and the merge queue run `corpus.ts`; `--full` as the audit | 4 | 1 | L6 |
-| L9 | #4029 | The old commands, exports and tables retired; `tools/README.md` | 2 | 1 | L8 |
+| L3 | #4022 | The parse and lower rungs as verdicts per `file` unit, every unit each run | 3 | 1 | L1 |
+| L4 | #4023 | The load and tests rungs: a library's load, its tests `blocked` behind it, each run in full | 6 | 3 | L1 |
+| L5 | #4024 | The graph, fan-out, `grounded` and the unified ranking; `diff` of two nights and the realized-frees record | 4 | 2 | L3, L4 |
+| L6 | #4026 | `corpus.json`, the legacy exports, and the console's reader | 4 | 1 | L5 |
+| L7 | #4027 | The planner's corpus pull: `plan.ts`, `weak_edges.json`, PLANNING and META_CYCLE | 2 | 1 | L5 |
+| L9 | #4029 | The old commands, exports and tables retired; `tools/README.md` | 2 | 1 | L6 |
+
+L2 (#4021: the verdict store, the stages' fingerprints and digests, `why`) was closed as void by D6.
+L8 no longer changes presubmit or the merge queue (D4).
 
 ## Decisions
 
-Each is on #4010 with its options. The recommendation is first.
+Each is on #4010 with its options. All six are settled.
 
-| | Question | Recommended |
+| | Question | Settled |
 |---|---|---|
-| D1 | Does a rung mean Verne accepts the unit, or agrees with rc2 on it? | Accepts, with `agrees` stored beside it and required later, rung by rung |
-| D2 | Is the ladder strict? | Store each rung as measured, derive `grounded`, and rank by grounded |
-| D3 | Is load a rung? | Yes, on libraries, between lower and tests |
-| D4 | What is measured again on each batch? | Tests in full, lower inside a budget by weight, parse on change |
+| D1 | Does a rung mean Verne accepts the unit, or agrees with rc2 on it? | Accepts, with `agrees` beside it, empty until a comparator exists; the comparator needs a design of its own |
+| D2 | Is the ladder strict? | Each rung stored as measured, `grounded` derived; the console marks ungrounded rungs; the planner counts grounded ones |
+| D3 | Is load a rung? | Yes: four rungs, load on libraries; a package that doesn't load has its tests `blocked` |
+| D4 | What is measured again on each batch? | Nothing: a full refresh nightly; presubmit's checks unchanged |
 | D5 | Does the ranking move the plan by itself? | Yes, as a capped weak edge of pass 2, with the review checking it |
-| D6 | "A lowering-only change doesn't rerun every unit's tests" cannot hold by exact keys today. Which way? | Record lowered-code digests now, and key runs on them once #1693 separates the pass |
+| D6 | "A lowering-only change doesn't rerun every unit's tests" cannot hold by exact keys. Which way? | The premise is dropped: no stage keys, no digests as keys, no verdict reuse |
 
 ## Risks
 
-- **The saving is smaller than "incremental" suggests.** 61% of commits change the lower and run
-  stages together, and for those the cost is bounded by the budget, not avoided. The sure savings are
-  the 39% that change no stage, the keyed extraction and splits, and the tests not run behind a
-  library that doesn't load.
+- **The nightly holds Bazel slots and memory** for its whole run (the table above). It runs one driver
+  at a time under `tools/shell/probe.sh`'s cap, and should be scheduled when feature work is idle.
+- **The map lags main by up to a day.** A regression is still caught by presubmit's ratchet, not by the
+  map.
 - **`alone` overstates** on the tests rung, as above. The realized-frees record is what corrects it,
   and it needs several closed issues before it means anything.
 - **The `calls` edges are from inference in rc2**, per program. Mapping functions to files is new
