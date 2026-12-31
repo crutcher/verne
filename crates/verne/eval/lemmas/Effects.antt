@@ -30,8 +30,15 @@
 -- - **`world_stable` and `footprint`**: `WorldStable` is `lift-kept`'s case for `frame_at`; `WroteOnly` is a
 --   preorder (`wroteonly-closed`, by `every-split`), so `lift-footprint` lifts it as `lift-logged` does.
 --
--- Not here: `effect_free`, the next layer of #3911, and each statement's step for `world_stable` and
--- `footprint`.
+-- - **`world_stable` from each step** (`has-world`): a catch goes back to its `try`'s world (`handling`), so the
+--   facts at each place add that every open handler's world is the frame's (`Anchored`). `Steady` (the version
+--   kept, the handlers anchored if they were) is a preorder; a `frame_only` statement's step is steady
+--   (`steady-s_step`, from `FrameRun.antt`'s `stable-s_step` and `Plain.antt`'s `same-s_step`), and so are its
+--   telling, a callee's run (its caller's frame is given back) and an answer delivered in the frame (`LocalIn`).
+--   A `frame_only` statement's controls all go to the frame (`local-s_step`, by `Yields`), so `has-world-frame`
+--   asks only that each statement be `frame_only`.
+--
+-- Not here: `effect_free`, the next layer of #3911; and each statement's step for `footprint`.
 from Prim.Native.Nat use ℕ, suc, zero
 from std.Bool use Bool, cond, true, false
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
@@ -62,6 +69,24 @@ from Rattle.eval.specs.EvalIr use Answers, Machine, Result, Handler, finished, o
 from Rattle.eval.specs.Effects use Post, Has, NoThrow, KeptBy
 from Rattle.eval.specs.Lemmas.Lift use After, Meets, lift, on
 from Rattle.eval.specs.Lemmas.HeapRun use heap_len
+from native.List use length, take, get_elem?
+from Prim.Native.Nat use ◌-◌
+from Rattle.base.specs use Value, Exception, Outcome
+from Rattle.xir.specs use julia
+use Rattle.ir.specs as ir
+use Rattle.eval.specs.Process as pr
+from Rattle.facts.specs.Lemmas.State use Keeps
+from Rattle.eval.specs.Lemmas.FrameRun use Stable, stable-s_step, stable-deliver, stable-replied, local_dest, frame_only
+from Rattle.eval.specs.Lemmas.Plain use Same, same-s_step, same-deliver, same-replied
+from Rattle.eval.specs.Lemmas.Laws use catch-parts, catch-leaves
+from Rattle.eval.specs.EvalIr use catch_in, took, grant, heap_end, with_process, replied
+from Rattle.eval.specs.EvalIr use on_called, own_or_ask, s_foreign, new_m, s_call_with, s_rhs_with, read_m, local_step, plain_m, Called, ready, to_ssa, to_place
+from Rattle.eval.specs.Monad use bind, traverse
+from Rattle.facts.specs.Lemmas.State use map_step
+from Rattle.eval.specs.Foreign use Request, call_request
+from Rattle.eval.specs.Store use defs_of, heap_of
+from Rattle.ir.specs use Foreign
+use Rattle.eval.specs.PointerCells as ptrs
 
 -- ---- nothrow
 
@@ -509,3 +534,251 @@ pub lift-footprint : {S : Type 0} (fa : Answers (S × List Exchange)) (bs : Opti
     → Has fa bs P Footprint
 lift-footprint fa bs P I wrote start step d f =
   lift fa bs P Footprint I start (λ b s p. wroteonly-closed.0 s) (λ b s i t h. wrote b s i t h) (λ b s i t e h. wrote b s i t h) step d f
+
+-- ---- `world_stable` from each step
+
+-- Each element of an option in `X`: none, or the one there.
+abbrev pub Somes : {A : Type 0} → (A → Type 0) → Option A → Type 0
+Somes X none = Unit {0}
+Somes X (some a) = X a
+
+pub every-take : {A : Type 0} (X : A → Type 0) (n : ℕ) (xs : List A) → Every X xs → Every X (take n xs)
+every-take X zero xs h = tt
+every-take X (suc n) [] h = tt
+every-take X (suc n) (x ∷ xs) h = (h.0, every-take X n xs h.1)
+
+pub every-get : {A : Type 0} (X : A → Type 0) (xs : List A) (k : ℕ) → Every X xs → Somes X (get_elem? xs k)
+every-get X [] k h = tt
+every-get X (x ∷ xs) zero h = h.0
+every-get X (x ∷ xs) (suc k) h = every-get X xs k h.1
+
+-- Every open handler's world is the frame's version. A catch goes back to its handler's world (`handling`),
+-- so then a catch keeps the version.
+abbrev pub Anchored : Machine → Type 0
+Anchored m = Every (λ h. Handler.world h ≡ frame_at m) (handlers m)
+
+-- With no handler open, the handlers are anchored.
+pub anchored-none : (m : Machine) → handlers m ≡ [] → Anchored m
+anchored-none m e = subst (λ hs. Every (λ h. Handler.world h ≡ frame_at m) hs) (sym e) tt
+
+-- The frame's version kept, and the handlers anchored if they were. A preorder.
+abbrev pub Steady : Machine → Machine → Type 0
+Steady m n = (frame_at n ≡ frame_at m) × (Anchored m → Anchored n)
+
+pub steady-closed : Closed Steady
+steady-closed = (λ m. (refl, λ a. a), λ a b c ab bc. (bc.0 ∙ ab.0, λ h. bc.1 (ab.1 h)))
+
+-- An action that keeps the version (`Stable`) and the handlers (`Same`) is steady.
+pub steady-of : {X : Type 0} (k : MS Machine X) → Stable k → Same k → Keeps Steady k
+steady-of k st sa m =
+  (st m, λ a. subst (λ hs. Every (λ h. Handler.world h ≡ frame_at (k m).1) hs) (sym (sa m))
+    (subst (λ v. Every (λ h. Handler.world h ≡ v) (handlers m)) (sym (st m)) a))
+
+pub steady-deliver : (d : Dest) (v : Value) → local_dest d ≡ true → Keeps Steady (deliver d v)
+steady-deliver d v l = steady-of (deliver d v) (stable-deliver d v l) (same-deliver d v)
+
+pub steady-replied : (d : Dest) (o : Outcome) → local_dest d ≡ true → Keeps Steady (replied d o)
+steady-replied d o l = steady-of (replied d o) (stable-replied d o l) (same-replied d o)
+
+-- **A `frame_only` statement's step is steady:** `enter` opens a handler at the running world, `leave` closes
+-- the innermost ones, and every other step keeps both (`stable-s_step`, `same-s_step`).
+pub steady-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → frame_only st ≡ true → Keeps Steady (s_step bs ci j st)
+steady-s_step bs ci j (julia (ir.enter l)) fo m = (refl, λ a. every-append (λ h. Handler.world h ≡ frame_at m) (handlers m) _ a (refl, tt))
+steady-s_step bs ci j (julia (ir.leave hs)) fo m = (refl, λ a. every-take (λ h. Handler.world h ≡ frame_at m) (length (handlers m) - length hs) (handlers m) a)
+steady-s_step bs ci j (julia other) fo m = steady-of (s_step bs ci j (julia other)) (stable-s_step bs ci j (julia other) fo) (same-s_step bs ci j (julia other) refl refl) m
+
+-- A step's telling acts on the process alone.
+pub told_m-steady : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (ms : Machine × S) → Keeps Steady k → Steady ms.0 (told_m fa k ms).1.0
+unfolding told_m
+told_m-steady fa k ms h = h (quiet_m ms.0)
+
+-- A sequence is steady when its first part is and, after each value, the rest is.
+pub steady-then : {S A B : Type 0} (x : Step A × (Machine × S)) (k : A → MS (Machine × S) B)
+    → ((a : A) → x.0 ≡ done a → Steady x.1.0 (k a x.1).1.0) → Steady x.1.0 (bind_step x k).1.0
+steady-then (done a, t) k h = h a refl
+steady-then (stop y, t) k h = steady-closed.0 t.0
+
+-- A callee's end, taken back by its caller: the caller's frame, as it was.
+pub returned_from-steady : {S : Type 0} (x : Result × (Machine × S)) (ms : Machine × S) → Steady ms.0 (returned_from x ms).1.0
+returned_from-steady (finished o, y) ms = steady-closed.0 ms.0
+returned_from-steady (out_of_fuel, y) ms = steady-closed.0 ms.0
+
+pub run_called-steady : {S : Type 0} (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (k : ℕ) (fr : Frame)
+    (ms : Machine × S) → Steady ms.0 (run_called r bs (enter k fr) ms).1.0
+run_called-steady r bs k fr ms =
+  elim (body_at bs k) as (λ o. body_at bs k ≡ o → Steady ms.0 (run_called r bs (enter k fr) ms).1.0) [
+    | some body ↦ λ e. rw (e) (returned_from-steady (r body (with_frame fr ms.0, ms.1)) ms)
+    | none ↦ λ e. rw (e) (steady-closed.0 ms.0)
+  ] refl
+
+-- A new cell's reply: the cell pushed (the process alone), and a reference delivered.
+grant-steady : (c : pr.Cell) (d : Dest) (w : Reply) (m : Machine) → local_dest d ≡ true → Steady m (grant c d w m).1
+grant-steady c d (fx.granted h) m l =
+  cond-either {A = Step Control × Machine} (λ x. Steady m x.1) _ _ _
+    (steady-deliver d _ l (with_process (pr.alloc c (Machine.process m)) m)) (steady-closed.0 m)
+grant-steady c d (fx.returned v ws) m l = steady-closed.0 m
+grant-steady c d (fx.threw y) m l = steady-closed.0 m
+grant-steady c d (fx.refused z) m l = steady-closed.0 m
+grant-steady c d fx.out_of_memory m l = steady-closed.0 m
+grant-steady c d (fx.number n) m l = steady-closed.0 m
+grant-steady c d (fx.pointed p q) m l = steady-closed.0 m
+grant-steady c d fx.unmapped m l = steady-closed.0 m
+
+-- **A question answered** to a destination in the frame: the reply taken (the process alone), then delivered.
+pub answered-steady : {S : Type 0} (fa : Answers S) (q : Asked) (d : Dest) (ms : Machine × S) → local_dest d ≡ true
+    → Steady ms.0 (answered fa q d ms).1.0
+answered-steady fa (ask_call q) d ms l = steady-replied d (took q (fa.0 ms.1 (call q)).0 ms.0).0 l (took q (fa.0 ms.1 (call q)).0 ms.0).1
+answered-steady {S = S} fa (ask_new c) d ms l =
+  cond-either {A = Step Control × (Machine × S)} (λ x. Steady ms.0 x.1.0) _ _ _
+    (grant-steady c d (fa.0 ms.1 (alloc (alloc_of c))).0 ms.0 l) (steady-closed.0 ms.0)
+answered-steady fa (ask_world v) d ms l = steady-replied d (fx.world_outcome (fa.0 ms.1 (world v)).0) l ms.0
+answered-steady fa (ask_resolve k dn) d ms l = steady-replied d (fx.resolved (heap_end ms.0) k dn (fa.0 ms.1 (resolve k)).0) l ms.0
+answered-steady fa (ask_address sg c o) d ms l = steady-replied d (fx.addressed sg o (fa.0 ms.1 (address c)).0) l ms.0
+
+-- A control's destination is in the frame.
+abbrev pub LocalIn : SControl → Type 0
+LocalIn (plain c) = Unit {0}
+LocalIn (s_call k fr d) = local_dest d ≡ true
+LocalIn (s_ask q d) = local_dest d ≡ true
+
+-- **A step's control** to a destination in the frame: a callee's run gives back the caller's frame.
+pub run_control-steady : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+    (c : SControl) (ms : Machine × S) → LocalIn c → Steady ms.0 (run_control fa r bs c ms).1.0
+run_control-steady fa r bs (plain c) ms l = steady-closed.0 ms.0
+run_control-steady fa r bs (s_call k fr d) ms l =
+  steady-closed.1 ms.0 (run_called r bs (enter k fr) ms).1.0 (bind_step (run_called r bs (enter k fr) ms) (λ v. on_m (deliver d v))).1.0
+    (run_called-steady r bs k fr ms)
+    (steady-then (run_called r bs (enter k fr) ms) (λ v. on_m (deliver d v))
+      (λ v e. steady-deliver d v l (run_called r bs (enter k fr) ms).1.0))
+run_control-steady fa r bs (s_ask q d) ms l = answered-steady fa q d ms l
+
+-- **A statement's step** that keeps to its frame, its control's destination in the frame.
+pub step_with-steady : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+    (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S) → frame_only st ≡ true
+    → ((c : SControl) → (told_m fa (s_step bs ci i st) ms).0 ≡ done c → LocalIn c)
+    → Steady ms.0 (step_with fa r bs ci i st ms).1.0
+step_with-steady fa r bs ci i st ms fo hl =
+  steady-closed.1 ms.0 (told_m fa (s_step bs ci i st) ms).1.0 (bind_step (told_m fa (s_step bs ci i st) ms) (run_control fa r bs)).1.0
+    (told_m-steady fa (s_step bs ci i st) ms (steady-s_step bs ci i st fo))
+    (steady-then (told_m fa (s_step bs ci i st) ms) (run_control fa r bs)
+      (λ c e. run_control-steady fa r bs c (told_m fa (s_step bs ci i st) ms).1 (hl c e)))
+
+-- **A catch from anchored handlers** goes back to the frame's version, and leaves the rest anchored.
+pub catch-steady : (y : Exception) (m : Machine) → Anchored m → (frame_at (catch_in y m).1 ≡ frame_at m) × Anchored (catch_in y m).1
+catch-steady y m a =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → (frame_at (catch_in y m).1 ≡ frame_at m) × Anchored (catch_in y m).1) [
+    | done l ↦ λ d.
+        let c = catch-parts y m l d in
+        let wh : Handler.world c.0 ≡ frame_at m =
+          subst (Somes (λ h. Handler.world h ≡ frame_at m)) c.1 (every-get (λ h. Handler.world h ≡ frame_at m) (handlers m) (length (handlers m) - 1) a) in
+        (c.2 ∙ wh,
+         subst (λ fr. Every (λ h. Handler.world h ≡ Frame.at fr) (Frame.handlers fr)) (sym c.4)
+           (every-mono (λ h. Handler.world h ≡ frame_at m) (λ h. Handler.world h ≡ Handler.world c.0) (λ h p. p ∙ sym wh)
+             (take (length (handlers m) - 1) (handlers m)) (every-take (λ h. Handler.world h ≡ frame_at m) (length (handlers m) - 1) (handlers m) a)))
+    | stop z ↦ λ d. subst (λ n. (frame_at n ≡ frame_at m) × Anchored n) (sym (catch-leaves y z m d).1) (refl, a)
+  ] refl
+
+pub caught-steady : {S : Type 0} (x : Step Control × (Machine × S)) → Anchored x.1.0
+    → (frame_at (caught x).1.0 ≡ frame_at x.1.0) × Anchored (caught x).1.0
+caught-steady (done c, ms) a = (refl, a)
+caught-steady (stop y, ms) a = catch-steady y ms.0 a
+
+-- The facts at a body's places: the body in `B`, the frame's version as at the start, the handlers anchored.
+abbrev pub WorldAt : {S : Type 0} → (Code → Type 0) → Code → Machine × S → ℕ → Machine × S → Type 0
+WorldAt B b s i t = B b × (frame_at t.0 ≡ frame_at s.0) × Anchored t.0
+
+after-world : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (B : Code → Type 0) (b : Code) (s : Machine × S) (i : ℕ)
+    (x : Step Control × (Machine × S)) → B b → frame_at x.1.0 ≡ frame_at s.0 → Anchored x.1.0
+    → After fa bs (WorldAt B b s) (WorldStable b s) i x
+after-world fa bs B b s i (done next, t) k e a = (k, e, a)
+after-world fa bs B b s i (done (jump l), t) k e a = (k, e, a)
+after-world fa bs B b s i (done (returned v), t) k e a = e
+after-world fa bs B b s i (stop y, t) k e a = e
+
+-- **`world_stable`:** bodies `B` each of whose statements keeps to its frame (`frame_only`), each step's control
+-- to a destination in the frame (`LocalIn`), keep the frame's version from any start whose open handlers are
+-- anchored (a call's first frame opens none: `anchored-none`). A callee's frame is its own, and its caller's is
+-- given back, so this asks nothing of the bodies called.
+pub has-world : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (B : Code → Type 0)
+    → ((b : Code) (i : ℕ) (st : XStmt) (t : Machine × S) → B b → stmt_at b i ≡ some st
+        → (frame_only st ≡ true) × ((c : SControl) → (told_m fa (s_step bs b i st) t).0 ≡ done c → LocalIn c))
+    → Has fa bs (λ b s. B b × Anchored s.0) WorldStable
+has-world {S = S} fa bs B steps =
+  lift-world fa bs (λ b s. B b × Anchored s.0) (WorldAt B) (λ b s i t h. h.1) (λ b s p. (p.0, refl, p.1))
+    (λ r m b s i st t e h.
+      let x : Step Control × (Machine × S) = step_with fa r bs b i st t in
+      let g : Steady t.0 x.1.0 = step_with-steady fa r bs b i st t (steps b i st t h.0 e).0 (steps b i st t h.0 e).1 in
+      let c = caught-steady x (g.1 h.2) in
+      after-world fa bs B b s i (caught x) h.0 (c.0 ∙ g.0 ∙ h.1) c.1)
+
+-- ---- A `frame_only` statement's controls go to the frame
+
+-- A step's value, when it has one, in `X`.
+abbrev pub Gives : {A : Type 0} → (A → Type 0) → Step A → Type 0
+Gives X (done a) = X a
+Gives X (stop y) = Unit {0}
+
+-- Every value an action gives is in `X`.
+abbrev pub Yields : {A : Type 0} → (A → Type 0) → MS Machine A → Type 0
+Yields X k = (m : Machine) → Gives X (k m).0
+
+gives-step : {A B : Type 0} (X : B → Type 0) (x : Step A × Machine) (h : A → MS Machine B)
+    → ((a : A) (t : Machine) → Gives X (h a t).0) → Gives X (bind_step x h).0
+gives-step X (done a, t) h hh = hh a t
+gives-step X (stop y, t) h hh = tt
+
+pub yields-bind : {A B : Type 0} (X : B → Type 0) (k : MS Machine A) (h : A → MS Machine B) → ((a : A) → Yields X (h a)) → Yields X (bind k h)
+yields-bind X k h hh m = gives-step X (k m) h hh
+
+gives-plain : (x : Step Control) → Gives LocalIn (map_step plain x)
+gives-plain (done c) = tt
+gives-plain (stop y) = tt
+
+-- A local step's control is plain.
+pub yields-plain : (k : MS Machine Control) → Yields LocalIn (plain_m k)
+yields-plain k m = gives-plain (k m).0
+
+local-on_called : (d : Dest) (c : Called) → local_dest d ≡ true → Yields LocalIn (on_called d c)
+local-on_called d (ready v) l = yields-plain (deliver d v)
+local-on_called d (enter k fr) l = λ m. l
+local-on_called d (Rattle.eval.specs.EvalIr.asked q) l = λ m. l
+
+local-own_or_ask : (d : Dest) (o : Option Outcome) (q : Request) → local_dest d ≡ true → Yields LocalIn (own_or_ask d o q)
+local-own_or_ask d (some o) q l = yields-plain (replied d o)
+local-own_or_ask d none q l = λ m. l
+
+local-s_foreign : (f : Foreign) (d : Dest) (vs : List Value) → local_dest d ≡ true → Yields LocalIn (s_foreign f d vs)
+local-s_foreign f d vs l m = local-own_or_ask d (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+  (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) l m
+
+local-new : (j : ℕ) (vs : List Value) → Yields LocalIn (new_m j vs)
+local-new j vs m = grind
+
+-- **A `frame_only` statement's step** sends its controls to the frame: a statement's value, or a slot.
+pub local-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → frame_only st ≡ true → Yields LocalIn (s_step bs ci j st)
+local-s_step bs ci j (julia (ir.call xs)) fo = yields-bind LocalIn (s_call_with bs ci xs) _ (λ c. local-on_called (to_ssa j) c refl)
+local-s_step bs ci j (julia (ir.assign x r)) fo = yields-bind LocalIn (s_rhs_with bs ci r) _ (λ c. local-on_called (to_place x) c fo)
+local-s_step bs ci j (julia (ir.foreign_call f xs)) fo = yields-bind LocalIn (traverse (read_m ci) xs) _ (λ vs. local-s_foreign f (to_ssa j) vs refl)
+local-s_step bs ci j (julia (ir.foreign_global e x)) fo = yields-bind LocalIn (read_m ci x) _ (λ v m. refl)
+local-s_step bs ci j (julia (ir.new_struct xs)) fo = yields-bind LocalIn (traverse (read_m ci) xs) _ (λ vs. local-new j vs)
+local-s_step bs ci j (julia other) fo = yields-plain (local_step bs ci j other)
+
+-- A step's telling gives the step's value, or a write's failure.
+pub told_m-gives : {S A : Type 0} (X : A → Type 0) (fa : Answers S) (k : MS Machine A) (ms : Machine × S) → Yields X k → Gives X (told_m fa k ms).0
+unfolding told_m
+told_m-gives X fa k ms h =
+  elim (failure (bd.tell_all fa.1 ms.1 (trace_m (k (quiet_m ms.0)).1)).0)
+    as (λ o. failure (bd.tell_all fa.1 ms.1 (trace_m (k (quiet_m ms.0)).1)).0 ≡ o → Gives X (told_m fa k ms).0) [
+    | none ↦ λ e. rw (e) (h (quiet_m ms.0))
+    | some y ↦ λ e. rw (e) tt
+  ] refl
+
+-- **`world_stable` from `frame_only` alone:** bodies `B` each of whose statements keeps to its frame keep the
+-- frame's version from any anchored start (`has-world`, its controls' destinations by `local-s_step`).
+pub has-world-frame : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (B : Code → Type 0)
+    → ((b : Code) (i : ℕ) (st : XStmt) → B b → stmt_at b i ≡ some st → frame_only st ≡ true)
+    → Has fa bs (λ b s. B b × Anchored s.0) WorldStable
+has-world-frame fa bs B fo =
+  has-world fa bs B (λ b i st t p e.
+    (fo b i st p e,
+     λ c d. subst (Gives LocalIn) d (told_m-gives LocalIn fa (s_step bs b i st) t (local-s_step bs b i st (fo b i st p e)))))

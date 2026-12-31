@@ -174,6 +174,11 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `SilentIn`, `AlikeOn`, `told_m-env`, `run_called-env`, `run_control-env`, `step_with-env`, `on-env`, `run_from_with-env` | A step that writes no event runs alike through any two environment bindings beside one foreign binding; so does a body of a set whose calls stay in it. |
 | `quiet-env-free`, `quiet-every-env` | **A quiet run doesn't hear the environment binding**: bodies whose steps write no event run alike under any environment binding, so what holds under one holds under every regime. |
 | `WorldStable`, `lift-world` | `world_stable`: no `latestworld`, the frame's version as at the start (`KeptBy frame_at`); through calls by `lift-kept`. |
+| `Anchored`, `anchored-none`, `Steady`, `steady-closed`, `steady-of`, `steady-s_step` | Every open handler's world is the frame's version (`Anchored`; so with none open). `Steady`: the version kept and the handlers anchored if they were, a preorder; a `frame_only` statement's step is steady (`enter` opens a handler at the running world). |
+| `told_m-steady`, `returned_from-steady`, `run_called-steady`, `answered-steady`, `run_control-steady`, `step_with-steady`, `LocalIn` | A step's telling, a callee's run (the caller's frame given back) and an answer delivered in the frame (`LocalIn`) are steady. |
+| `catch-steady`, `caught-steady`, `WorldAt`, `has-world` | **`world_stable` from each step**: a catch from anchored handlers goes back to the frame's version; so bodies whose statements are `frame_only`, their controls' destinations in the frame, keep the version from an anchored start. Nothing is asked of the bodies called. |
+| `Gives`, `Yields`, `yields-bind`, `yields-plain`, `local-s_step`, `told_m-gives`, `has-world-frame` | An action's values in `X`, through a sequence; a `frame_only` statement's controls go to the frame (`LocalIn`), so **`world_stable` from `frame_only` alone**. |
+| `Somes`, `every-take`, `every-get` | `Every` of a prefix, and of an element got. |
 | `cell_at`, `grant_of`, `Ungrants`, `WroteOnly`, `Footprint`, `wroteonly-closed`, `every-split`, `lift-footprint` | `footprint`: every cell not granted in the call's exchanges is as it was, a preorder; through calls as `lift-logged`. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
@@ -182,7 +187,7 @@ What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`.
 
 | Name | Says |
 |---|---|
-| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
+| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps`, `FrameRun`'s `Stable` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
 | `Kept N`, `kept-closed`; `Implies J`, `implies-closed` | A measure of the state unchanged, of any type; a fact of the state kept. |
 | `After I E i x`, `after-everywhere` | Where a step leaves the run: a place with its fact, or an end in `E`; a fact kept everywhere. |
 | `run-ok` | One body, by facts at its places, at every fuel. |
@@ -272,6 +277,7 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 | `blind-took` | Taking a foreign reply (`took`, #3378) reads the definitions and the heap and writes the heap: blind to the trace. |
 | `blind-catch`, `blind-caught`, `under-after`, `unwind-after`, `raise-after` | A catch, and a throw's way down the callers, don't see the trace (RFC 02). |
 | `BlindRunner`, `blind-run_called`, `blind-run_control`, `blind-step_with`, `blind-run_from_with`, `blind-runner` | The recursion is blind to `after t` too: a step with any blind runner, a run whose runners all are, and its own runner at every depth and fuel. |
+| `run_from_with-after`, `eval_ir_under-after`, `eval_ir_in_under-after`, `run_alone-after`, `eval_ir-after`, `eval_ir_in-after` | So are the recursion's roots, through any binding and with or without bodies: from a process with events `t` before its own, the same result and binding's state, and `t` before the process left. Lower's statements are blind through these, with no agreement with the machine. |
 | `after_m-after_m`, `quiet_m-after`, `quiet_m-quiet`, `run_from_with-quiet`, `step_with-quiet` | A machine is its events before its quiet self (`quiet_m`), so the recursion from it is the recursion from the quiet machine with those events in front: why it can hand each step's events to a binding and go on. |
 
 ## Exported lemmas (`lemmas/Telling.antt`, `lemmas/Hearing.antt`, #3370)
@@ -462,9 +468,10 @@ the tail shift at the start, and room at the original run's last machine.
 ## Exported lemmas (`lemmas/EquivariantTree.antt`, #3540, layer A4d)
 
 The tree evaluator's run commutes with renaming its versions, over the world asks' replies it took:
-`Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `σ 0 ≡ 0`, `TailShift` at the
-start's version, and room at the run's last version. `σ 0 ≡ 0` is needed by the trees only: `Eval.state_globals`
-puts `Process.module_globals`, live from version 0, into the tree's view unrenamed. Lowering's reval uses the
+`Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `TailShift` at the
+start's version, and room at the run's last version: every renaming the machine's law covers (#3871). The tree's
+view puts Main's module constants live from the state's ghost `origin` (`Eval.state_globals`), which `rn_tstate`
+renames as `rn` renames the process's. Lowering's reval uses the
 same kit (`lower`'s `lemmas/EquivariantReval.antt`).
 
 | Name | Says |
@@ -562,6 +569,16 @@ The heap's length, kept by every statement: `Rattle.eval.specs.Lemmas.HeapRun` (
 | `run_builtin-heap`, `call_process-heap` | A builtin keeps it: a module's change keeps the heap (`PHeap`), and a write into a cell keeps its length (`setfield-heap`, `swapfield-heap`, `replacefield-heap`, `pointerset-heap`). |
 | `module_assign-heap`, `module_declare-heap`, `module_define_const-heap`, `module_set_kind-heap`, `cur_declare_const-heap`, `cur_define_const-heap`, `type_const-heap`, `typed_store_p-heap`, `printed-heap`, `bump-heap` | The process's writers that leave the heap as it was. |
 | `keeps-bind`, `keeps-each`, `keeps-cond`, `keeps-step`, `keeps-ready`, `keeps-plain` | A sequence keeps it when its parts do. |
+
+## Exported lemmas (`lemmas/FrameRun.antt`, #3911)
+
+The frame's version (`frame_at`), kept by a statement's step: `Rattle.eval.specs.Lemmas.FrameRun`, the step lemmas for E2's `world_stable`. A step moves it in two places only: `latestworld`, and an assignment to a global that makes a binding (`after_bind`, #2876). The walk is `Plain.antt`'s, statement by statement.
+
+| Lemma | Says |
+|---|---|
+| `stable-s_step` | The step of a statement that is `frame_only` keeps the frame's version (`Stable`, of `frame_at`). Such a statement is no `latestworld` and assigns no global; `enter` and `leave` are included. |
+| `stable-deliver`, `stable-replied` | A value delivered to a destination in the frame (`local_dest`: a statement's value or a slot, `local_target`) keeps it. |
+| `stable-bind`, `stable-each`, `stable-cond`, `stable-step`, `stable-ready`, `stable-plain` | A sequence keeps it when its parts do. |
 
 ## Exported lemmas (`lemmas/Counting.antt`, `lemmas/CounterRun.antt`, #2881)
 

@@ -637,7 +637,7 @@ kernel's `chk_top`, so the measurement's mirror stays checked against the real o
 
 `reval`'s run commutes with renaming its versions, over the world asks' replies it took:
 `Rattle.lower.specs.Lemmas.EquivariantReval`, with eval's kit (`EquivariantTree`'s `Hyp`, `Over`). Hypotheses:
-eval's `Hyp` (`StrictMono σ`, `σ 0 ≡ 0`, `TailShift`), room at the run's last version, and an aged store at the
+eval's `Hyp` (`StrictMono σ`, `TailShift`), room at the run's last version, and an aged store at the
 start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keeps`).
 
 | Name | Says |
