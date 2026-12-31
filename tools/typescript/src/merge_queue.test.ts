@@ -45,6 +45,8 @@ test("definitions in Rattle and AnTT, and the ones a diff removes for good", () 
   expect(definedName("macro_rules! ziv {", "a.rt")).toBe("ziv");
   expect(removedDefinitions("+++ b/t.rt\n-fn ziv(n: &Nat) -> BigFloat {\n+macro_rules! ziv {\n")).toEqual([]);
   expect(definedName("abbrev pub closed_of : List GNode → ℕ → Option ℕ", "a.antt")).toBe("closed_of");
+  expect(definedName("pub unfolding running = (", "a.antt")).toBe("running");
+  expect(definedName("unfolding running", "a.antt")).toBe(null);
   expect(definedName("pub found-of : (m : St) → ⊤", "a.antt")).toBe("found-of");
   expect(definedName("unfoldable pub IsOk : Outcome → Type 0", "a.antt")).toBe("IsOk");
   expect(definedName("pattern abbrev pub zero-of : ℕ", "a.antt")).toBe("zero-of");
