@@ -324,7 +324,8 @@ an undefined `h` throws before any argument. 1.14 reads it there too when an arg
 it may be undefined; when neither can be, it names the slot in the call itself (`(h)(y)`), which behaves
 the same (#368). A method that fills defaults calls its own function through a private
 name for slot 1 (id 0, `self_call`), even when an argument has the function's name (`f(f, y = 2) = f + y`).
-Generated names for this slot, the keyword tuple and its helpers start with byte 255 (#3712).
+Generated names for this slot, the keyword tuple and its helpers start with byte 255 (#3712), as do a keyword
+body's mark, a constructor's `#ctor-self#` and the global that holds a struct while its fields' types are read.
 In a top-level definition, a default reads the surrounding binding of `var"#self#"`.
 A body sees the original function, passed as an argument to a keyword body. Inside another
 method, a local function also sees itself in a positional default (`self_binds`).
@@ -811,7 +812,7 @@ desugared as one (#1850; eval defines it as one of `t`'s), its `new(a…)` calls
 typed field's, and `convert(Any, x)` is `x`), then `new_struct` (`new_ops`); another count, unsupported.
 `reval` has no program types, so `Refine`'s `Supp` leaves `Core.#new` out. A struct whose fields' types name it (#1008,
 `any_names`) is declared in two steps around them (`struct_def`): `reserve_struct`, its value the new type,
-kept in the global `#T` (`self_name`, a name no program can write, as a closure's `#1#2`); the fields'
+kept in the global `#T` after the byte 255 (`self_name`, which no program can write, #3712); the fields'
 types read with `#T` for `T` (`ren_types`); then `fill_struct`, which sets them and binds `T`. The struct's
 declaration is the binder its field types refer to, as 1.14's `resolve_typegroup` resolves its
 placeholder. The callees are qualified, so a
