@@ -86,8 +86,12 @@ The **Plan** tab draws the two-pass planner's reasons (#3382; [docs/PLANNING.md]
 ## Base and stdlib coverage
 
 The **coverage map** (#2541, #2862) is a roll-up treemap of the corpus: its roots (Base, the stdlib;
-later, packages), their groups (a `base/` folder, `base/` for the files at its top; a stdlib package)
-and their units, the files of Julia's code. It shows one level at a time, each box sized by its
+later, packages), their groups and their units, the files of Julia's code. Names are as the maintainer
+reads them (2026-12-30): the top level is `Base` and `stdlib`; inside `stdlib`, a box per library by its
+package name (`Dates`, `LinearAlgebra`); inside `Base`, its files and its subfolders (`strings`,
+`special`), the files at the top of `base/` sitting in `Base` itself; files by their short name. Paths
+(`base/`, `stdlib/X/src/`) are in the detail only, and the breadcrumb uses the same names. It shows one
+level at a time, each box sized by its
 top-level statements, with its insides drawn in it down to the files; a box's name and its two shares
 (statements that lower · tests that agree) are written inside it where they fit, and there are no
 other headings. Clicking a box, or pressing Enter on it, opens it: the next level grows out of it (a
@@ -115,7 +119,7 @@ tests run, stdlib packages that load); each root's own are in its box, so they h
 Hovering over a box, frame or file, focusing it, or tapping it shows its detail beside the map (below
 it, as a sheet, on a narrow screen): its two rungs, how a roll-up is computed, its numbers, the three
 gaps that stop the most of its statements, each linked to its issue (a group or a root: five, summed
-over its files), and its tests by verdict (agree, known differences, differ, refused, Julia's run
+over its files; `base/`'s own test area's numbers and blockers are within Base's totals, as it has no box), and its tests by verdict (agree, known differences, differ, refused, Julia's run
 errs, not extracted, in the expected-pass set) with its test files linked at the tests' Julia commit,
 or for a group the refusal blockers that stop the most of its tests, linked to their issues. A file
 links to its source at the map's Julia commit, except in a stdlib package fetched from outside Julia's
