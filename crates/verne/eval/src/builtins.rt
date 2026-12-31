@@ -3455,16 +3455,6 @@ fn range_indices(xs: &[Value]) -> Vec<Value>
     out
 }
 
-/// A range's position out of range, reported with every index (`b.rebound`).
-fn rebound(c: Value, ks: Vec<Value>, o: Outcome) -> Outcome
-    ensures { result ≡ b.rebound c ks o }
-{
-    match o {
-        Outcome::Thrown(_) => Outcome::Thrown(Exception::BoundsError(c, ks)),
-        other => other,
-    }
-}
-
 /// Check a range's converted indices (`b.range_many`).
 fn range_many(a: u64, z: u64, is: &[Value]) -> Outcome
     ensures { result ≡ b.range_many a z is.now }
@@ -3480,8 +3470,8 @@ fn range_many(a: u64, z: u64, is: &[Value]) -> Outcome
         Value::Int(w) => {
             if !all_int(rest) {
                 not_index_in(rest)
-            } else if all_one(rest) {
-                rebound(Value::Range(a, z), is.to_vec(), range_at(a, z, *w))
+            } else if all_one(rest) & in_range(a, z, *w) {
+                Outcome::Ok(Value::Int(int64::add(a, int64::sub(*w, 1))))
             } else {
                 Outcome::Thrown(Exception::BoundsError(Value::Range(a, z), is.to_vec()))
             }
@@ -3606,6 +3596,33 @@ fn first_past(n: u64, c: u64) -> u64
     if int64::less(n, c) { c } else { n + 1 }
 }
 
+/// The empty range from `s` (`b.empty_from`).
+fn empty_from(s: u64) -> Outcome
+    ensures { result ≡ b.empty_from s }
+{
+    if s == 9223372036854775808 {
+        return Outcome::Thrown(Exception::OverflowError(b"cannot represent an empty range starting at -9223372036854775808".to_vec()));
+    }
+    Outcome::Ok(Value::Range(s, int64::sub(s, 1)))
+}
+
+/// `r[c:d]` of the range `a:z` (`b.range_slice`, #2631).
+fn range_slice(a: u64, z: u64, c: u64, d: u64) -> Outcome
+    ensures { result ≡ b.range_slice a z c d }
+{
+    let s = int64::add(a, int64::sub(c, 1));
+    if int64::less(d, c) {
+        return empty_from(s);
+    }
+    if in_range(a, z, c) & in_range(a, z, d) {
+        let e = int64::add(a, int64::sub(d, 1));
+        return Outcome::Ok(Value::Range(s, if int64::less(e, s) { int64::sub(s, 1) } else { e }));
+    }
+    let mut at: Vec<Value> = Vec::new();
+    at.push(Value::Range(c, d));
+    Outcome::Thrown(Exception::BoundsError(Value::Range(a, z), at))
+}
+
 /// `v[c:d]` (`b.slice`, #425).
 fn slice(name: &[u8], v: &Value, c: u64, d: u64) -> Outcome
     ensures { result ≡ b.slice name.now v.now c d }
@@ -3625,18 +3642,7 @@ fn slice(name: &[u8], v: &Value, c: u64, d: u64) -> Outcome
             let upto = xs.split_at(d as usize).0;
             Outcome::Ok(Value::Tuple(upto.split_at((c - 1) as usize).1.to_vec()))
         }
-        Value::Range(a, z) => {
-            if int64::less(d, c) & (int64::add(*a, int64::sub(c, 1)) == 9223372036854775808) {
-                return Outcome::Thrown(Exception::Refused(1013));
-            }
-            if int64::less(d, c) | !(int64::less(c, 1) | int64::less(range_length(*a, *z), d)) {
-                Outcome::Ok(Value::Range(int64::add(*a, int64::sub(c, 1)), int64::add(*a, int64::sub(d, 1))))
-            } else {
-                let mut at: Vec<Value> = Vec::new();
-                at.push(Value::Range(c, d));
-                Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), at))
-            }
-        }
+        Value::Range(a, z) => range_slice(*a, *z, c, d),
         _ => method_error(name),
     }
 }
@@ -3657,6 +3663,35 @@ pub fn range_length(a: u64, z: u64) -> u64
     ensures { result ≡ b.range_length a z }
 {
     int64::add(int64::sub(z, a), 1)
+}
+
+/// Why `checked_length` throws for `a:z`, or none if its length is an `Int64` (`b.length_overflow`, #4068).
+fn length_overflow(a: u64, z: u64) -> Option<Vec<u8>>
+    ensures { result ≡ b.length_overflow a z }
+{
+    if int64::less(z, a) {
+        return None;
+    }
+    let d = int64::sub(z, a);
+    if int64::less(d, 0) {
+        let mut m: Vec<u8> = Vec::new();
+        print::print_int(&mut m, z);
+        print::append(&mut m, b" - ");
+        print::print_int(&mut m, a);
+        print::append(&mut m, b" overflowed for type Int64");
+        return Some(m);
+    }
+    if d == 9223372036854775807 {
+        return Some(b"9223372036854775807 + 1 overflowed for type Int64".to_vec());
+    }
+    None
+}
+
+/// Whether `k` is a position of `a:z` (`b.in_range`).
+fn in_range(a: u64, z: u64, k: u64) -> bool
+    ensures { result ≡ b.in_range a z k }
+{
+    int64::sub(k, 1) < range_length(a, z)
 }
 
 /// A range's element at position `k` (`b.range_at`).
@@ -3795,17 +3830,19 @@ fn colon(name: &[u8], vs: &[Value]) -> Outcome
     }
 }
 
-/// `first` or (`at_last`) `last` (`b.end_of`).
-/// A range's first (or last) `m` elements, at most all of them (`b.cut`).
-fn cut(at_last: bool, a: u64, z: u64, m: u64) -> Value
+/// A range's first (or last) `m` elements, at most all of them (`b.cut`, #4068).
+fn cut(at_last: bool, a: u64, z: u64, m: u64) -> Outcome
     ensures { result ≡ b.cut at_last a z m }
 {
-    let len = range_length(a, z);
+    if let Some(t) = length_overflow(a, z) {
+        return Outcome::Thrown(Exception::OverflowError(t));
+    }
+    let len = if int64::less(z, a) { 0 } else { range_length(a, z) };
     let k = if int64::less(len, m) { len } else { m };
     if at_last {
-        Value::Range(int64::add(int64::sub(z, k), 1), z)
+        range_slice(a, z, int64::add(int64::sub(len, k), 1), len)
     } else {
-        Value::Range(a, int64::sub(int64::add(a, k), 1))
+        range_slice(a, z, 1, k)
     }
 }
 
@@ -3829,7 +3866,7 @@ fn end_two(at_last: bool, name: &[u8], v: &Value, n: &Value) -> Outcome
                 if int64::less(m, 0) {
                     take_negative(v, m)
                 } else {
-                    Outcome::Ok(cut(at_last, *a, *z, m))
+                    cut(at_last, *a, *z, m)
                 }
             }
             None => method_error(name),
@@ -3863,6 +3900,7 @@ fn take_negative(v: &Value, m: u64) -> Outcome
     Outcome::Thrown(Exception::ArgumentError(t))
 }
 
+/// `first` or (`at_last`) `last` (`b.end_of`).
 fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.end_of at_last name.now vs.now }
 {

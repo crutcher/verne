@@ -550,6 +550,18 @@ monoid action (`cn_value-id`, `cn_value-then`).
 | `egal-identical`, `egal-cn` | A call of the builtin `===` on two values answers by `identical`, refusing none, so it answers alike on the two renamed. |
 | `injective-of` | The converse: a map that keeps every answer of `===` is injective. |
 
+## Exported lemmas (`lemmas/Ranges.antt`, #4068)
+
+What a range's slices and ends hold, counted in the integers: `Rattle.eval.specs.Lemmas.Ranges`. `length` of a range is a
+word that wraps, so no spec may use it as a count; `b.range_count` is the count.
+
+| Lemma | Says |
+|---|---|
+| `range_count-signed` | The count of a range that isn't empty is `last - first + 1` of its signed ends. |
+| `cut-count` | A range that `first(r, m)` or `last(r, m)` answers has `min(m, count of r)` elements. |
+| `slice-count`, `empty-slice` | `r[c:d]` has `d - c + 1` elements if the length of `r` is an `Int64`, and none for an empty `c:d`. |
+| `first-starts`, `last-ends` | A slice from position 1 starts where `r` does, and one to the last position ends where `r` does. |
+
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
 World age's run invariant: `Rattle.eval.specs.Lemmas.Aged` and `.AgedRun`. `aged` of a store: every range
@@ -632,7 +644,8 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
     gives its operation (no earlier entry shadows it), it prints nothing unless
     marked, and `tuple`, `print` and `println` never throw. Three planted bugs were refused (`print`
     marked as printing nothing, `length` as never throwing, an alias given another operation).
-    `first(r, n)` and `last(r, n)` of a range are ranges, and `v[]` and `v[i, j, ...]` take
+    `first(r, n)` and `last(r, n)` of a range are ranges, or an `OverflowError` where the length of `r` is no
+    `Int64` (#4068: `length_overflow`, `range_slice`), and `v[]` and `v[i, j, ...]` take
     trailing `1` indices as Julia's arrays do (#405: `end_two`, `cut`, `index_many`, `all_int`,
     `all_one`, `all_integer`); five planted bugs were refused, and 35 hand-picked programs agree with
     Julia 1.14.
