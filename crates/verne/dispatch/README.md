@@ -118,10 +118,32 @@ read (`types`' `shape_out`).
 
 - **A cache holds for one store, one list of declarations and one table.** Its owner keeps that
   (`CacheOk`), and empties it (`new_cache`) when any of them changes: a grown store can change
-  `is_sub`'s answers on old handles in the model, since the store's length sets its fuel, so no
-  answer is known to survive a change yet (the store frame, RFC 11's `SameBelow`). The key's world
+  `is_sub`'s answers on old handles in the model, since the store's length sets its fuel. Use the
+  conditions for closed subtyping below to transport an individual test. The key's world
   is exact: an answer found in world 3 isn't used in world 4.
 
 - **`Ambiguous` gives every applicable entry, not Julia's candidate list.** Julia's message lists
   only the entries that aren't dominated: `p(1)` lists `a` and `c`, not `b`. `MethodError`'s
   messages (#642) choose them.
+
+## Calls in a larger program
+
+A definition can add types, declarations, signatures and methods. The growth lemmas (#3782) say when a call keeps its
+pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them.
+
+| entry | lemma | what it asks |
+|---|---|---|
+| old, with a closed signature | `Lift.keep-closed` | nothing beyond `Grown` |
+| old, missed by the call | `Lift.keep-missed` | `missed` is `true` in the old program |
+| old, `f(x::T) where {L <: T <: U}`, and it applies | `Positive.keep` | nominal callee and argument, closed bounds, the argument strictly above `L` |
+| new, missed by the call | `Lift.add-missed` | `missed` is `true` in the new program |
+
+- `missed` is `misses` of `Frame`: the call has another function or another number of arguments. It is computed, and
+  no bound is read. `Miss.misses-more` carries it from the old program to every larger one, whatever the bounds are.
+- `Pick.single` takes a call with one applicable method, and `Pick.frame` one with several. `frame` also needs that the
+  applicable methods compare as before.
+- `Examples.kept` and `Examples.open-kept` use all of it: a call of `f` keeps its method after
+  `k(x::T) where {T <: B}`, whose bound is itself a `where` type.
+
+**Open:** a new method of the same function with the same number of arguments, and an old open method that applies and
+isn't of the form above.
