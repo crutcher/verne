@@ -561,15 +561,16 @@ the definitions and the heap, answer and store valid values given valid ones.
 
 Every run keeps the values valid: through each statement, call and answer of a binding, at every depth and fuel,
 with `catch`. The premises are that the literals of the code are valid, and that what the binding replies to a
-call is.
+call is. lower's `program-valid` meets the first for every lowered program, from `base_process`.
 
 | Name | Says |
 |---|---|
 | `valid-program` (`ValidRun`) | **A program**, `run_program f ci bs`: its result, its globals and its heap are valid at the end. |
 | `valid-top`, `valid-from` | The same for a statement at top level from a valid process, and for a body from its first statement, through any binding. |
 | `valid-runner` | Every call of a body, at every depth and fuel (`Lift`'s `lift`). |
-| `BindingFits`, `refusing-fits` | The premise on the binding; the stock binding that refuses meets it. |
-| `CodeFits`, `BodiesFit`, `fits_code`, `code-fits` | The premise on the literals, and a test that computes it. |
+| `BindingFits fa G`, `counted-valid`, `both-fits` | The premise on the binding: its replies to calls are valid from the states in `G`, which its answers stay in. A counted binding meets it if its replies do; beside an environment binding it still does. |
+| `refusing-fits` | The stock binding that refuses, from any state. platform's `reference-valid` and cli's `hosted-valid` are the others. |
+| `CodeFits`, `BodiesFit`, `fits_code`, `code-fits`, `fits_sts` | The premise on the literals, and a test that computes it. |
 | `sound-s_step` (`ValidStmt`) | **Every statement:** from a valid machine, a valid one, and a value, frame, ask or exception that is valid. |
 | `sound-call_with`, `sound-apply`, `sound-invoke` (`ValidApply`) | A call statement, dispatch's answer, and a builtin. |
 | `ValidM`, `Sound`, `sound-bind`, `fits_st` (`ValidStep`) | A valid machine; an action that keeps it so, and a sequence of them; a statement whose literals are valid. |
