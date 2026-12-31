@@ -60,6 +60,10 @@ belongs to.
   and `sure_ids` failed with "goals that its tactic doesn't prove" and no false goal. Put the lookup
   behind a plain `pub` (opaque outside its file, `uh.head_at`) with a `refl` lemma under `unfolding`, and
   give the code a wrapper whose one goal cites it.
+- **A goal about `match-st.value` covers all branches that join there.** The last branch in the
+  listing can be a distraction. In eval's `s_step_julia` (#2787) the listing ended in `LatestWorld`.
+  An explicit `return` on the assignment arm isolated `returns-in-Assign`, where the proof needs
+  just the right side's result, its state and the destination.
 - **A fact every function must carry: an opaque conjunct of `fits`, kept by an implication on the
   primitives.** syntax's `follows` (the leaves follow the tokens, #634) as a transparent conjunct left 133
   goals; as an `unfoldable` atom, with `ensures follows { follows old → follows new }` on the 24
