@@ -1,0 +1,209 @@
+-- A call reads the process and the version that its statement runs at, and nothing else of the frame that makes it
+-- (#2813): so lowering's trees, which have no frame, can ask the evaluator's own dispatch what a call gives.
+--
+-- - `caller w p`: a machine that is a process and a version, with nothing in its frame and no exception in flight.
+-- - `Local h`: from any machine, `h` gives what it gives from that caller (`blank`), and changes the process alone
+--   (`restore`). A call of a function (`local-s_fn`), of a builtin that a program may have methods for (`local-s_builtin`),
+--   by keywords (`local-s_kw`) and of any value (`local-choose`) are local, with or without method bodies.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step
+from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Store use defs_of, base_globals_of, seals_of
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Calls use caller, chosen, choose
+from Rattle.eval.specs.EvalIr use
+    Machine, with_process, frame_at, invoke, decl_of, has_bodies, bare_m, Called, ready, made_value, defers, ready_m, s_apply, s_fn, made_found, invoked, world_ask, ptr_or,
+    ptr_called, invoke_settled, builtin_run, made_reach, eq_inside, closed, all_owned, any_base, base_entry, prelude_fits, may_take, meets_base, read_base,
+    s_builtin, s_kw_found, s_kw, kw_values, s_base, s_found, guarded, hidden, settled, deferred, deferred_found, probe
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Process as pr
+
+abbrev pub blank : Machine → Machine
+blank m = caller (frame_at m) (Machine.process m)
+
+-- What an action gave, its process put into `m`.
+abbrev pub restore : {X : Type 0} → Machine → X × Machine → X × Machine
+restore m r = (r.0, with_process (Machine.process r.1) m)
+
+abbrev pub Local : {X : Type 0} → (Machine → X × Machine) → Type 0
+Local h = (m : Machine) → h m ≡ restore m (h (blank m))
+
+-- ---- Parts
+
+-- An action, then one that reads what it gave.
+pub local-next : {X Y : Type 0} (h : Machine → X × Machine) (k : X → Machine → Y × Machine)
+    → Local h → ((x : X) → Local (k x)) → Local (λ m. k (h m).0 (h m).1)
+local-next h k lh lk m =
+  let r = h (blank m) in
+  let p : blank (restore m r).1 ≡ r.1 = ap (λ z. z.1) (sym (lh (blank m))) in
+  ap (λ z. k z.0 z.1) (lh m) ∙ lk r.0 (restore m r).1 ∙ ap (λ u. restore m (k r.0 u)) p
+
+-- A branch on what the process and the version decide.
+local-if : {X : Type 0} (m : Machine) (c : Bool) {a b x y : X × Machine} → a ≡ restore m x → b ≡ restore m y → cond c a b ≡ restore m (cond c x y)
+local-if m true p q = p
+local-if m false p q = q
+
+local-pick : {X : Type 0} (c : Bool) (h k : MS Machine X) → Local h → Local k → Local (cond c h k)
+local-pick true h k p q = p
+local-pick false h k p q = q
+
+-- ---- Dispatch
+
+local-s_apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Local (s_apply bs dl fv vs)
+local-s_apply bs dl fv vs m = grind
+
+local-probe : (fv : Value) (xs : List Value) → Local (probe fv xs)
+local-probe fv xs m = grind
+
+local-made_found : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Local (made_found bs dl fv vs o)
+local-made_found bs dl fv vs (some (Runs k)) m = grind (local-s_apply bs dl fv vs m)
+local-made_found bs dl fv vs (some NoMethod) m = refl
+local-made_found bs dl fv vs (some (Ambiguous a)) m = refl
+local-made_found bs dl fv vs (some GaveUp) m = refl
+local-made_found bs dl fv vs none m = refl
+
+pub local-s_fn : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Local (s_fn bs dl fv vs)
+local-s_fn bs dl fv vs m =
+  local-if m (made_value (seals_of (Machine.process m)) fv)
+    (local-next (probe fv vs) (made_found bs dl fv vs) (local-probe fv vs) (local-made_found bs dl fv vs) m)
+    (local-s_apply bs dl fv vs m)
+
+-- ---- A builtin
+
+local-hidden : (n : List ℕ) (e : Exception) → Local (hidden n e)
+local-hidden n e m = grind (λ (fv : Value) (xs : List Value). local-probe fv xs m)
+
+local-deferred_found : (bs : Option (List Code)) (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched) → Local (deferred_found bs fv vs x o)
+local-deferred_found bs fv vs x (some NoMethod) m = refl
+local-deferred_found bs fv vs x (some (Runs k)) m = local-s_apply bs (decl_of fv) fv vs m
+local-deferred_found bs fv vs x (some (Ambiguous a)) m = local-s_apply bs (decl_of fv) fv vs m
+local-deferred_found bs fv vs x (some GaveUp) m = refl
+local-deferred_found bs fv vs x none m = refl
+
+local-deferred : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (x : Exception) → Local (deferred bs n vs x)
+local-deferred bs n vs x m =
+  elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → deferred bs n vs x m ≡ restore m (deferred bs n vs x (blank m))) [
+    | none ↦ λ h. rw (h) refl
+    | some fv ↦ λ h. rw (h)
+        (local-if m (prelude_fits n vs m) (local-next (probe fv vs) (deferred_found bs fv vs x) (local-probe fv vs) (local-deferred_found bs fv vs x) m) refl)
+  ] refl
+
+local-settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (x : Step Called) → Local (λ m. settled bs n vs (x, m))
+local-settled bs n vs (done c) m = refl
+local-settled bs n vs (stop x) m = local-if m (defers x) (local-deferred bs n vs x m) refl
+
+pub local-invoke : (n : List ℕ) (vs : List Value) → Local (invoke n vs)
+local-invoke n vs m = refl
+
+local-ready : (k : MS Machine Value) → Local k → Local (ready_m k)
+local-ready k h m = ap (λ r. (map_step ready r.0, r.1)) (h m)
+
+local-invoke_settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Local (invoke_settled bs n vs)
+local-invoke_settled bs n vs m =
+  named (invoke n vs m) ∙ local-next (invoke n vs) after (local-invoke n vs) after-local m ∙ ap (restore m) (sym (named (invoke n vs (blank m))))
+  where
+    after : Step Value → Machine → Step Called × Machine
+    after (done v) u = (done (ready v), u)
+    after (stop e) u = settled bs n vs (hidden n e u)
+    after-local : (x : Step Value) → Local (after x)
+    after-local (done v) m = refl
+    after-local (stop e) m = local-next (hidden n e) (λ x u. settled bs n vs (x, u)) (local-hidden n e) (local-settled bs n vs) m
+    named : (r : Step Value × Machine) → (elim r.0 [ | done v ↦ (done (ready v), r.1) | stop e ↦ settled bs n vs (hidden n e r.1) ]) ≡ after r.0 r.1
+    named (done v, q) = refl
+    named (stop e, q) = refl
+
+pub local-ptr_or : (n : List ℕ) (vs : List Value) (k : MS Machine Called) → Local k → Local (ptr_or n vs k)
+local-ptr_or n vs k hk m =
+  elim (ptr_called (defs_of (Machine.process m)) n vs) as (λ o. ptr_called (defs_of (Machine.process m)) n vs ≡ o → ptr_or n vs k m ≡ restore m (ptr_or n vs k (blank m))) [
+    | some c ↦ λ p. rw (p) refl
+    | none ↦ λ p. rw (p) (hk m)
+  ] refl
+
+pub local-invoked : (n : List ℕ) (vs : List Value) → Local (invoked n vs)
+local-invoked n vs m =
+  elim (world_ask n vs) as (λ c. world_ask n vs ≡ c → invoked n vs m ≡ restore m (invoked n vs (blank m))) [
+    | true ↦ λ w. rw (w) refl
+    | false ↦ λ w. rw (w) (local-ptr_or n vs (ready_m (invoke n vs)) (local-ready (invoke n vs) (local-invoke n vs)) m)
+  ] refl
+
+local-builtin_run : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Local (builtin_run bs n vs)
+local-builtin_run bs n vs m = local-if m (world_ask n vs) refl (local-ptr_or n vs (invoke_settled bs n vs) (local-invoke_settled bs n vs) m)
+
+local-guarded : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Local (guarded bs n vs)
+local-guarded bs n vs m =
+  let d = defs_of (Machine.process m) in
+  let z = seals_of (Machine.process m) in
+  local-if m (eq_inside z d n vs) refl
+    (local-if m (closed n && all_owned (pr.Defs.decls d) vs && not (any_base z vs)) refl
+      (local-if m (made_reach z d (base_globals_of (Machine.process m)) n vs) refl (local-builtin_run bs n vs m)))
+
+local-s_found : (bs : Option (List Code)) (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Local (s_found bs n fv vs o)
+local-s_found bs n fv vs (some NoMethod) m = local-guarded bs n vs m
+local-s_found bs n fv vs (some (Runs k)) m =
+  local-if m (base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits n vs m)) (local-guarded bs n vs m) (local-s_apply bs (decl_of fv) fv vs m)
+local-s_found bs n fv vs (some (Ambiguous a)) m = local-s_apply bs (decl_of fv) fv vs m
+local-s_found bs n fv vs (some GaveUp) m = refl
+local-s_found bs n fv vs none m = local-guarded bs n vs m
+
+local-s_base : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Local (s_base bs n vs)
+local-s_base bs n vs m =
+  elim (read_base (frame_at m) n (Machine.process m)) as (λ r. read_base (frame_at m) n (Machine.process m) ≡ r → s_base bs n vs m ≡ restore m (s_base bs n vs (blank m))) [
+    | ok fv ↦ λ h. rw (h) (local-s_fn bs (decl_of fv) fv vs m)
+    | thrown e ↦ λ h. rw (h) (local-guarded bs n vs m)
+  ] refl
+
+-- ---- A call by keywords
+
+pub local-kw_values : (vs : List Value) → Local (kw_values vs)
+local-kw_values (a ∷ fv ∷ vs) m = refl
+local-kw_values (a ∷ []) m = refl
+local-kw_values [] m = refl
+
+local-s_kw_found : (bs : Option (List Code)) (kf : Value) (vs : List Value) (o : Option Dispatched) → Local (s_kw_found bs kf vs o)
+local-s_kw_found bs kf vs (some NoMethod) = local-ready (kw_values vs) (local-kw_values vs)
+local-s_kw_found bs kf vs (some (Runs k)) = local-s_apply bs (decl_of kf) kf vs
+local-s_kw_found bs kf vs (some (Ambiguous a)) = local-s_apply bs (decl_of kf) kf vs
+local-s_kw_found bs kf vs (some GaveUp) = local-ready (kw_values vs) (local-kw_values vs)
+local-s_kw_found bs kf vs none = local-ready (kw_values vs) (local-kw_values vs)
+
+pub local-s_kw : (bs : Option (List Code)) (vs : List Value) → Local (s_kw bs vs)
+local-s_kw bs vs m =
+  elim (b.fn_of_op (b.op_of (bytes "kwcall"))) as (λ o. b.fn_of_op (b.op_of (bytes "kwcall")) ≡ o → s_kw bs vs m ≡ restore m (s_kw bs vs (blank m))) [
+    | none ↦ λ h. rw (h) (local-ready (kw_values vs) (local-kw_values vs) m)
+    | some kf ↦ λ h. rw (h) (local-next (probe kf vs) (s_kw_found bs kf vs) (local-probe kf vs) (local-s_kw_found bs kf vs) m)
+  ] refl
+
+-- ---- A call of a builtin's name, and of a value
+
+pub local-s_builtin : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Local (s_builtin bs n vs)
+local-s_builtin bs n vs m =
+  local-if m (same n (bytes "kwcall")) (local-s_kw bs vs m)
+    (local-if m (eqb (b.op_of n) 0) (local-s_base bs n vs m)
+      (local-if m (may_take n vs || meets_base n vs m) (met (b.fn_of_op (b.op_of n))) (local-guarded bs n vs m)))
+  where
+    met : (o : Option Value)
+      → elim o [ | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1 | none ↦ guarded bs n vs m ]
+        ≡ restore m (elim o [ | some fv ↦ s_found bs n fv vs (probe fv vs (blank m)).0 (probe fv vs (blank m)).1 | none ↦ guarded bs n vs (blank m) ])
+    met none = local-guarded bs n vs m
+    met (some fv) = local-next (probe fv vs) (s_found bs n fv vs) (local-probe fv vs) (local-s_found bs n fv vs) m
+
+local-bare : (fv : Value) (vs : List Value) → Local (ready_m (bare_m fv vs))
+local-bare fv vs m = grind
+
+local-chosen : (bs : Option (List Code)) (fv : Value) (vs : List Value) (o : Option (List ℕ)) → Local (chosen bs fv vs o)
+local-chosen bs fv vs (some n) = local-pick (has_bodies bs) (s_builtin bs n vs) (invoked n vs) (local-s_builtin bs n vs) (local-invoked n vs)
+local-chosen bs fv vs none =
+  local-pick (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)) (local-s_fn bs (decl_of fv) fv vs) (local-bare fv vs)
+
+pub local-choose : (bs : Option (List Code)) (fv : Value) (vs : List Value) → Local (choose bs fv vs)
+local-choose bs fv vs = local-chosen bs fv vs (b.builtin_of fv)
