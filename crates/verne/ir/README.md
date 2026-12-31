@@ -149,7 +149,7 @@ M10.
   types have `PartialEq` and a `Show` in `CodeInfo`'s style, `_1`, `%3`, `Base.+(_1, 1)`): a labelled
   branch with its temporaries out of order is numbered as written by hand, and is well formed. The
   other tests' move to `expect` is #375.
-- **Not checked:** against Julia. The lowering difftest (#335) will be the first to compare shapes.
+- **Not checked:** against Julia. Nothing compares ir's shapes with Julia's yet: #335 proved lowering equal to `specs.lower`, not to JuliaLowering, and no difftest of IR shape exists (the corpus plan, #4010, asks whether one should).
 
 ## Pitfalls
 

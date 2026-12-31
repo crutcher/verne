@@ -196,10 +196,11 @@ class FakeProject:
         if "search(" in query:
             return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
                                "nodes": [{"number": n} for n in sorted(self.thread)]}}
-        if "pullRequest(number" in query:
+        if re.search(r"\bp\d+: issueOrPullRequest", query):
             return {"repository": {f"p{n}": {"commits": {"nodes": [
                 {"commit": {"authoredDate": d}} for d in self.pr_commits.get(int(n), [])]}}
-                for n in re.findall(r"\bp(\d+): pullRequest", query)}}
+                if int(n) in self.pr_commits else {}
+                for n in re.findall(r"\bp(\d+): issueOrPullRequest", query)}}
         if "issueOrPullRequest" in query:
             return {"repository": {f"i{n}": self.node(int(n)) for n in re.findall(r"\bi(\d+): issueOrPullRequest", query)}}
         if "label(name" in query:
@@ -1127,8 +1128,9 @@ class ScheduleTest(unittest.TestCase):
         fake, proj = self.use([(1, 10, "OPEN", {"type": "Upstream report", "labels": ["upstream-julia"]}),
                                (2, 20, "OPEN", {"labels": ["upstream-rattle"]}),
                                (3, 30, "OPEN", {"type": "Log"}),
-                               (4, 40, "OPEN", {"type": "Task"})])
-        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 4)
+                               (4, 40, "OPEN", {"labels": ["patched-julia", "repair:ready"]}),
+                               (5, 50, "OPEN", {"type": "Bug", "labels": ["upstream-julia", "claim:any"]})])
+        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 5)
 
     # ---- The work queue
 
