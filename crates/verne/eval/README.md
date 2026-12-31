@@ -747,13 +747,25 @@ The heap's length, kept by every statement: `Rattle.eval.specs.Lemmas.HeapRun` (
 
 ## Exported lemmas (`lemmas/FrameRun.antt`, #3911)
 
-The frame's version (`frame_at`), kept by a statement's step: `Rattle.eval.specs.Lemmas.FrameRun`, the step lemmas for E2's `world_stable`. A step moves it in two places only: `latestworld`, and an assignment to a global that makes a binding (`after_bind`, #2876). The walk is `Plain.antt`'s, statement by statement.
+The frame's version (`frame_at`), kept by a statement's step: `Rattle.eval.specs.Lemmas.FrameRun`, the step lemmas for E2's `world_stable`. A step moves it in two places only: `latestworld`, and an assignment to a global that makes a binding (`after_bind`, #2876). The walk is `Plain.antt`'s, statement by statement, and it is about the version, the slots and the statements' values together (`Still`, #4036).
 
 | Lemma | Says |
 |---|---|
+| `still-s_rhs` | The right side of an assignment keeps the version, every slot and every value. |
+| `apart-s_step`, `apart-put` | The step of statement `j`, when it is no assignment, `newvar` or `latestworld` (`leaves_slots`), keeps the version, every slot and every value but its own (`Apart j`). |
 | `stable-s_step` | The step of a statement that is `frame_only` keeps the frame's version (`Stable`, of `frame_at`). Such a statement is no `latestworld` and assigns no global; `enter` and `leave` are included. |
 | `stable-deliver`, `stable-replied` | A value delivered to a destination in the frame (`local_dest`: a statement's value or a slot, `local_target`) keeps it. |
 | `stable-bind`, `stable-each`, `stable-cond`, `stable-step`, `stable-ready`, `stable-plain` | A sequence keeps it when its parts do. |
+
+## Exported lemmas (`lemmas/Entered.antt`, `lemmas/Straight.antt`, #4036)
+
+What a body can be entered with, and where a step goes on: `Rattle.eval.specs.Lemmas.Entered` and `Lemmas.Straight`.
+
+| Lemma | Says |
+|---|---|
+| `entered-s_step` | What holds of every frame that `s_apply` makes, holds of every frame that a statement's call enters: no other step makes one. |
+| `fresh-s_step` | A callee starts with no handler of its own. |
+| `straight-s_step`, `straight-step_with` | A statement but `goto`, `gotoifnot` and `return` (`goes_on`) goes on to the next or throws, also after its call or request. |
 
 ## Exported lemmas (`lemmas/Counting.antt`, `lemmas/CounterRun.antt`, #2881)
 

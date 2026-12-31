@@ -1,0 +1,358 @@
+-- **Every frame that a statement's call enters was made by `s_apply`** (#4036): `entered-s_step`. A call
+-- reaches a method in some ten ways (an operator, a keyword call, a splat, `Base`'s own name, a deferred error,
+-- ...), and only `s_apply` builds a frame. So what holds of `s_apply`'s frames, holds of every callee's.
+--
+-- - `P k fr` says it of the body's number (from 1) and the frame. `Enters P k`: every call that `k` gives has it.
+-- - The hypothesis is about `s_apply` with the program's bodies `bs`, from any machine.
+-- - `fresh-s_step` is the first instance: a callee starts with no handler of its own.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from Rattle.base.specs use Value, Exception, Outcome, thrown, ok, not_callable
+use Rattle.base.specs as ba
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop, bind_step, map_step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Rhs, Foreign
+use Rattle.ir.specs as i
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind
+from Rattle.eval.specs.Foreign use Request, call_request
+from Rattle.eval.specs.Store use defs_of, seals_of, base_globals_of, heap_of
+from Rattle.eval.specs.Lemmas.AgedRun use ptr_shaped, ptr_called-shaped
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, handlers, read_m, callee_m, invoke, asked, world_ask, world_m, own_op, builtin_called, invoked,
+    kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_where_op, where_m, is_declare_op, decl_op_m, builtin_call, decl_of,
+    has_bodies, bare_m, local_step, new_m,
+    Called, ready, enter, ready_m, s_apply, s_fn, made_found, builtin_run, made_reach, eq_inside, closed, all_owned, any_base, s_user_call,
+    s_builtin, s_kw_found, s_kw, kw_values, s_kwcall_m, s_base, read_base, frame_at, base_entry, prelude_fits, s_found, guarded, s_named,
+    may_take, meets_base, probe, deferred, deferred_found, settled, hidden, defers, s_call_with, is_rethrow, rethrow_m, excs, top,
+    is_apply_iterate, s_value_call, s_splat_args, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, s_ask,
+    plain_m, deliver, on_called, s_step, replied, own_or_ask, s_foreign, ptr_called, ptr_or, invoke_settled, Control
+use Rattle.eval.specs.Builtins as b
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+use Rattle.eval.specs.Process as pr
+
+abbrev pub entering : (ℕ → Frame → Bool) → Step Called → Bool
+entering P (done (ready v)) = true
+entering P (done (enter k fr)) = P k fr
+entering P (done (asked q)) = true
+entering P (stop y) = true
+
+abbrev pub Enters : (ℕ → Frame → Bool) → MS Machine Called → Type 0
+Enters P k = (m : Machine) → entering P (k m).0 ≡ true
+
+abbrev pub calling : (ℕ → Frame → Bool) → Step SControl → Bool
+calling P (done (plain c)) = true
+calling P (done (s_call k fr d)) = P k fr
+calling P (done (s_ask q d)) = true
+calling P (stop y) = true
+
+abbrev pub Calls : (ℕ → Frame → Bool) → MS Machine SControl → Type 0
+Calls P k = (m : Machine) → calling P (k m).0 ≡ true
+
+entered-ready : (P : ℕ → Frame → Bool) (k : MS Machine Value) → Enters P (ready_m k)
+entered-ready P k m = elim (k m).0 as (λ r. entering P (map_step ready r) ≡ true) [ | done v ↦ refl | stop y ↦ refl ]
+
+entered-bind : {A : Type 0} (P : ℕ → Frame → Bool) (k : MS Machine A) (h : A → MS Machine Called) → ((a : A) → Enters P (h a)) → Enters P (bind k h)
+entered-bind P k h hh m = elim (k m).0 as (λ r. entering P (bind_step (r, (k m).1) h).0 ≡ true) [ | done a ↦ hh a (k m).1 | stop y ↦ refl ]
+
+entered-cond : (P : ℕ → Frame → Bool) (c : Bool) (k h : MS Machine Called) → Enters P k → Enters P h → Enters P (cond c k h)
+entered-cond P true k h a b = a
+entered-cond P false k h a b = b
+
+mod _ (P : ℕ → Frame → Bool) where
+  shaped : (c : Called) → ptr_shaped c ≡ true → entering P (done c) ≡ true
+  shaped (ready v) h = refl
+  shaped (asked q) h = refl
+  shaped (enter k fr) h = absurd (cc h)
+
+plain-calls : (P : ℕ → Frame → Bool) (k : MS Machine Control) → Calls P (plain_m k)
+plain-calls P k m = elim (k m).0 as (λ r. calling P (map_step plain r) ≡ true) [ | done v ↦ refl | stop y ↦ refl ]
+
+calls-bind : {A : Type 0} (P : ℕ → Frame → Bool) (k : MS Machine A) (h : A → MS Machine SControl) → ((a : A) → Calls P (h a)) → Calls P (bind k h)
+calls-bind P k h hh m = elim (k m).0 as (λ r. calling P (bind_step (r, (k m).1) h).0 ≡ true) [ | done a ↦ hh a (k m).1 | stop y ↦ refl ]
+
+calls-called : (P : ℕ → Frame → Bool) (k : MS Machine Called) (d : Dest) → Enters P k
+    → ((c : Called) → entering P (done c) ≡ true → Calls P (on_called d c)) → Calls P (bind k (on_called d))
+calls-called P k d e h m = elim (k m).0 as (λ r. entering P r ≡ true → calling P (bind_step (r, (k m).1) (on_called d)).0 ≡ true) [
+    | done c ↦ λ g. h c g (k m).1
+    | stop y ↦ λ g. refl
+  ] (e m)
+
+calls-ask : (P : ℕ → Frame → Bool) (d : Dest) (o : Option Outcome) (q : Request) → Calls P (own_or_ask d o q)
+calls-ask P d (some o) q = plain-calls P (replied d o)
+calls-ask P d none q = λ m. refl
+
+calls-foreign : (P : ℕ → Frame → Bool) (f : Foreign) (d : Dest) (vs : List Value) → Calls P (s_foreign f d vs)
+calls-foreign P f d vs m = calls-ask P d (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+  (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m
+
+calls-new : (P : ℕ → Frame → Bool) (j : ℕ) (vs : List Value) → Calls P (new_m j vs)
+calls-new P j vs m = grind
+
+mod _ (P : ℕ → Frame → Bool) (bs : Option (List Code)) (made : (dl : ℕ) (fv : Value) (vs : List Value) → Enters P (s_apply bs dl fv vs)) where
+  entered-made_found : (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Enters P (made_found bs dl fv vs o)
+  entered-made_found dl fv vs (some (Runs k)) = λ m. grind (made dl fv vs m)
+  entered-made_found dl fv vs (some NoMethod) = λ m. refl
+  entered-made_found dl fv vs (some (Ambiguous a)) = λ m. refl
+  entered-made_found dl fv vs (some GaveUp) = λ m. refl
+  entered-made_found dl fv vs none = λ m. refl
+
+  entered-s_fn : (dl : ℕ) (fv : Value) (vs : List Value) → Enters P (s_fn bs dl fv vs)
+  entered-s_fn dl fv vs m =
+    let bf = entered-made_found dl fv vs (probe fv vs m).0 (probe fv vs m).1 in
+    grind (bf, made dl fv vs m)
+
+  entered-world_m : Enters P world_m
+  entered-world_m m = refl
+
+  -- A pointer cast's value or ask, or `k`'s call.
+  entered-ptr_or : (n : List ℕ) (vs : List Value) (k : MS Machine Called) → Enters P k → Enters P (ptr_or n vs k)
+  entered-ptr_or n vs k hk m =
+    elim (ptr_called (defs_of (Machine.process m)) n vs) as (λ o. ptr_called (defs_of (Machine.process m)) n vs ≡ o → entering P (ptr_or n vs k m).0 ≡ true) [
+      | some c ↦ λ p. rw (p) (shaped P c (ptr_called-shaped (defs_of (Machine.process m)) n vs c p))
+      | none ↦ λ p. rw (p) (hk m)
+    ] refl
+
+  entered-invoked : (n : List ℕ) (vs : List Value) → Enters P (invoked n vs)
+  entered-invoked n vs = entered-cond P (world_ask n vs) world_m (ptr_or n vs (ready_m (invoke n vs))) entered-world_m
+    (entered-ptr_or n vs (ready_m (invoke n vs)) (entered-ready P (invoke n vs)))
+
+  entered-builtin : (ci : Code) (n : List ℕ) (args : List Operand) → Enters P (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+  entered-builtin ci n args = entered-bind P (traverse (read_m ci) args) (λ vs. invoked n vs) (λ vs. entered-invoked n vs)
+
+  entered-builtin_called : (ci : Code) (f : Operand) (args : List Operand) → Enters P (builtin_called ci f args)
+  entered-builtin_called ci f args = entered-cond P (own_op f) (ready_m (builtin_call ci f args)) (bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoked n vs)))
+    (entered-ready P (builtin_call ci f args)) (entered-bind P (callee_m ci f) _ (λ n. entered-builtin ci n args))
+
+  entered-bare : (fv : Value) (vs : List Value) → Enters P (ready_m (bare_m fv vs))
+  entered-bare fv vs m = grind
+
+  entered-method : (ci : Code) (fv : Value) (args : List Operand)
+      → Enters P (bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs))))
+  entered-method ci fv args =
+    entered-bind P (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+      (λ vs. entered-cond P (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)) (entered-s_fn (decl_of fv) fv vs) (entered-bare fv vs))
+
+  entered-hidden : (n : List ℕ) (e : Exception) → Enters P (hidden n e)
+  entered-hidden n e m = grind
+
+  entered-deferred_found : (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched) → Enters P (deferred_found bs fv vs x o)
+  entered-deferred_found fv vs x (some NoMethod) = λ m. refl
+  entered-deferred_found fv vs x (some (Runs k)) = made (decl_of fv) fv vs
+  entered-deferred_found fv vs x (some (Ambiguous a)) = made (decl_of fv) fv vs
+  entered-deferred_found fv vs x (some GaveUp) = λ m. refl
+  entered-deferred_found fv vs x none = λ m. refl
+
+  entered-deferred : (n : List ℕ) (vs : List Value) (x : Exception) → Enters P (deferred bs n vs x)
+  entered-deferred n vs x m =
+    elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → entering P (deferred bs n vs x m).0 ≡ true) [
+      | none ↦ λ h2. grind only (h2)
+      | some fv ↦ λ h2.
+          let bf = entered-deferred_found fv vs x (probe fv vs m).0 (probe fv vs m).1 in
+          grind only (h2, bf)
+    ] refl
+
+  entered-settled : (n : List ℕ) (vs : List Value) (r : Step Called × Machine) → entering P r.0 ≡ true → entering P (settled bs n vs r).0 ≡ true
+  entered-settled n vs (done c, m) = λ g. g
+  entered-settled n vs (stop x, m) = λ g.
+    elim (defers x) as (λ c. defers x ≡ c → entering P (settled bs n vs (stop x, m)).0 ≡ true) [
+      | false ↦ λ h. grind only (h)
+      | true ↦ λ h. grind only (h, entered-deferred n vs x m)
+    ] refl
+
+  entered-invoke_settled : (n : List ℕ) (vs : List Value) → Enters P (invoke_settled bs n vs)
+  entered-invoke_settled n vs m =
+    let bh = λ (e : Exception). entered-hidden n e (invoke n vs m).1 in
+    let bs2 = λ (e : Exception). entered-settled n vs (hidden n e (invoke n vs m).1) in
+    grind (bh, bs2)
+
+  entered-builtin_run : (n : List ℕ) (vs : List Value) → Enters P (builtin_run bs n vs)
+  entered-builtin_run n vs m =
+    elim (world_ask n vs) as (λ c. world_ask n vs ≡ c → entering P (builtin_run bs n vs m).0 ≡ true) [
+      | true ↦ λ w. grind (w)
+      | false ↦ λ w. rw (w) (entered-ptr_or n vs (invoke_settled bs n vs) (entered-invoke_settled n vs) m)
+    ] refl
+
+  entered-guarded : (n : List ℕ) (vs : List Value) → Enters P (guarded bs n vs)
+  entered-guarded n vs m =
+    let ds = pr.Defs.decls (defs_of (Machine.process m)) in
+    let R = made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) n vs in
+    elim (eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs) as (λ c. eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs ≡ c → entering P (guarded bs n vs m).0 ≡ true) [
+      | true ↦ λ h. grind only (h)
+      | false ↦ λ h. elim (closed n && all_owned ds vs && not (any_base (seals_of (Machine.process m)) vs)) as (λ c. closed n && all_owned ds vs && not (any_base (seals_of (Machine.process m)) vs) ≡ c → entering P (guarded bs n vs m).0 ≡ true) [
+          | true ↦ λ h2. grind only (h, h2)
+          | false ↦ λ h2. elim R as (λ c. R ≡ c → entering P (guarded bs n vs m).0 ≡ true) [
+              | true ↦ λ h3. grind only (h, h2, h3)
+              | false ↦ λ h3. grind only (h, h2, h3, entered-builtin_run n vs m)
+            ] refl
+        ] refl
+    ] refl
+
+  entered-s_found : (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Enters P (s_found bs n fv vs o)
+  entered-s_found n fv vs (some NoMethod) = entered-guarded n vs
+  entered-s_found n fv vs (some (Runs k)) = λ m.
+    elim (base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits n vs m)) as (λ c. base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits n vs m) ≡ c → entering P (s_found bs n fv vs (some (Runs k)) m).0 ≡ true) [
+      | true ↦ λ h. grind only (h, entered-guarded n vs m)
+      | false ↦ λ h. grind only (h, made (decl_of fv) fv vs m)
+    ] refl
+  entered-s_found n fv vs (some (Ambiguous a)) = made (decl_of fv) fv vs
+  entered-s_found n fv vs (some GaveUp) = λ m. refl
+  entered-s_found n fv vs none = entered-guarded n vs
+
+  entered-s_base : (n : List ℕ) (vs : List Value) → Enters P (s_base bs n vs)
+  entered-s_base n vs m =
+    elim (read_base (frame_at m) n (Machine.process m)) as (λ r. read_base (frame_at m) n (Machine.process m) ≡ r → entering P (s_base bs n vs m).0 ≡ true) [
+      | ok fv ↦ λ h. grind only (h, entered-s_fn (decl_of fv) fv vs m)
+      | thrown e ↦ λ h. grind only (h, entered-guarded n vs m)
+    ] refl
+
+  -- The builtin's own call, past `s_base` (#2730): what `entered-s_builtin` needs where the op is not 0.
+  entered-s_builtin_op : (n : List ℕ) (vs : List Value) (m : Machine) → entering P (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [
+      | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+      | none ↦ guarded bs n vs m
+    ]) (guarded bs n vs m)).0 ≡ true
+  entered-s_builtin_op n vs m =
+    elim (may_take n vs || meets_base n vs m) as (λ c. (may_take n vs || meets_base n vs m) ≡ c → entering P (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [ | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1 | none ↦ guarded bs n vs m ]) (guarded bs n vs m)).0 ≡ true) [
+      | false ↦ λ h. grind only (h, entered-guarded n vs m)
+      | true ↦ λ h. elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → entering P (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [ | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1 | none ↦ guarded bs n vs m ]) (guarded bs n vs m)).0 ≡ true) [
+          | none ↦ λ h2. grind only (h, h2, entered-guarded n vs m)
+          | some fv ↦ λ h2.
+              let bf = entered-s_found n fv vs (probe fv vs m).0 (probe fv vs m).1 in
+              grind only (h, h2, bf)
+        ] refl
+    ] refl
+
+  entered-s_kw_found : (kf : Value) (vs : List Value) (o : Option Dispatched) → Enters P (s_kw_found bs kf vs o)
+  entered-s_kw_found kf vs (some NoMethod) = entered-ready P (kw_values vs)
+  entered-s_kw_found kf vs (some (Runs k)) = made (decl_of kf) kf vs
+  entered-s_kw_found kf vs (some (Ambiguous a)) = made (decl_of kf) kf vs
+  entered-s_kw_found kf vs (some GaveUp) = entered-ready P (kw_values vs)
+  entered-s_kw_found kf vs none = entered-ready P (kw_values vs)
+
+  entered-s_kw : (vs : List Value) → Enters P (s_kw bs vs)
+  entered-s_kw vs m =
+    elim (b.fn_of_op (b.op_of (bytes "kwcall"))) as (λ o. b.fn_of_op (b.op_of (bytes "kwcall")) ≡ o → entering P (s_kw bs vs m).0 ≡ true) [
+      | none ↦ λ h. grind only (h, entered-ready P (kw_values vs) m)
+      | some kf ↦ λ h.
+          let bf = entered-s_kw_found kf vs (probe kf vs m).0 (probe kf vs m).1 in
+          grind only (h, bf)
+    ] refl
+
+  entered-s_builtin : (n : List ℕ) (vs : List Value) → Enters P (s_builtin bs n vs)
+  entered-s_builtin n vs m =
+    elim (same n (bytes "kwcall")) as (λ c. same n (bytes "kwcall") ≡ c → entering P (s_builtin bs n vs m).0 ≡ true) [
+      | true ↦ λ hk. grind only (hk, entered-s_kw vs m)
+      | false ↦ λ hk.
+        elim (eqb (b.op_of n) 0) as (λ c. eqb (b.op_of n) 0 ≡ c → entering P (s_builtin bs n vs m).0 ≡ true) [
+          | true ↦ λ h. grind only (hk, h, entered-s_base n vs m)
+          | false ↦ λ h. grind only (hk, h, entered-s_builtin_op n vs m)
+        ] refl
+    ] refl
+
+  entered-s_named : (ci : Code) (f : Operand) (args : List Operand) → Enters P (s_named bs ci f args)
+  entered-s_named ci f args =
+    entered-bind P (callee_m ci f) _ (λ n.
+      entered-bind P (traverse (read_m ci) args) _ (λ vs.
+        entered-cond P (is_apply_type f) (ready_m (apply_type_m vs)) (cond (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)))
+          (entered-ready P (apply_type_m vs))
+          (entered-cond P (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)) (entered-ready P (where_m n vs))
+            (entered-cond P (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs) (entered-ready P (decl_op_m n vs)) (entered-s_builtin n vs)))))
+
+  entered-opened : (ci : Code) (n : List ℕ) (args : List Operand)
+      → Enters P (cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs)) (bind (traverse (read_m ci) args) (λ vs. invoked n vs)))
+  entered-opened ci n args =
+    entered-cond P (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs)) (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+      (entered-bind P (traverse (read_m ci) args) (λ vs. s_builtin bs n vs) (λ vs. entered-s_builtin n vs))
+      (entered-builtin ci n args)
+
+  entered-s_user_call : (ci : Code) (f : Operand) (args : List Operand) → Enters P (s_user_call bs ci f args)
+  entered-s_user_call ci f args = entered-bind P (read_m ci f) _ (λ fv.
+    elim (b.builtin_of fv) as (λ o. Enters P (elim o [
+        | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs))
+            (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+        | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+      ])) [
+      | some n ↦ entered-opened ci n args
+      | none ↦ entered-method ci fv args
+    ])
+
+  entered-s_value_call : (fv : Value) (vs : List Value) → Enters P (s_value_call bs fv vs)
+  entered-s_value_call fv vs m =
+    elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → entering P (s_value_call bs fv vs m).0 ≡ true) [
+      | some n ↦ λ h. grind (h, entered-cond P (has_bodies bs) (s_builtin bs n vs) (invoked n vs)
+          (entered-s_builtin n vs) (entered-invoked n vs) m)
+      | none ↦ λ h. grind (h, entered-cond P (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (throw (not_callable fv vs))
+          (entered-s_fn (decl_of fv) fv vs) (λ m2. refl) m)
+    ] refl
+
+  entered-s_splat : (ci : Code) (xs : List Operand) → Enters P (s_splat_m bs ci xs)
+  entered-s_splat ci [] m = refl
+  entered-s_splat ci (x ∷ []) m = refl
+  entered-s_splat ci (it ∷ f ∷ args) m =
+    let a = s_splat_args ci args in
+    entered-bind P (read_m ci it) _ (λ iv.
+      entered-cond P (is_apply_type f) (bind a (λ vs. ready_m (apply_type_m vs))) (bind (read_m ci f) (λ fv. bind a (s_value_call bs fv)))
+        (entered-bind P a _ (λ vs. entered-ready P (apply_type_m vs)))
+        (entered-bind P (read_m ci f) _ (λ fv. entered-bind P a _ (entered-s_value_call fv)))) m
+
+  entered-s_kwcall : (ci : Code) (xs : List Operand) → Enters P (s_kwcall_m bs ci xs)
+  entered-s_kwcall ci xs = entered-bind P (traverse (read_m ci) xs) _ (λ vs. entered-s_kw vs)
+
+  entered-rethrow : Enters P rethrow_m
+  entered-rethrow m = elim (top (excs m)) as (λ o. top (excs m) ≡ o → entering P (rethrow_m m).0 ≡ true) [
+      | some y ↦ λ e. grind (e)
+      | none ↦ λ e. grind (e)
+    ] refl
+
+  entered-s_call : (ci : Code) (xs : List Operand) → Enters P (s_call_with bs ci xs)
+  entered-s_call ci [] m = refl
+  entered-s_call ci (f ∷ args) m =
+    let U = s_user_call bs ci f args in
+    let N = cond (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args) in
+    let B = cond (by_name f) N U in
+    let A = cond (is_apply_iterate f) (s_splat_m bs ci args) B in
+    let R = cond (is_rethrow f args) rethrow_m A in
+    let K = cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) in
+    entered-cond P (is_kwcall f) K R
+      (entered-cond P (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) (entered-s_kwcall ci args) (entered-ready P (kwcall_m ci args)))
+      (entered-cond P (is_rethrow f args) rethrow_m A entered-rethrow
+      (entered-cond P (is_apply_iterate f) (s_splat_m bs ci args) B (entered-s_splat ci args)
+        (entered-cond P (by_name f) N U
+          (entered-cond P (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args) (entered-s_named ci f args) (entered-builtin_called ci f args))
+          (entered-s_user_call ci f args)))) m
+
+  entered-s_rhs : (ci : Code) (x : Rhs) → Enters P (s_rhs_with bs ci x)
+  entered-s_rhs ci (i.rhs_call xs) = entered-s_call ci xs
+  entered-s_rhs ci (i.rhs_atom x) = entered-ready P (read_m ci x)
+
+  entered-on_called : (d : Dest) (c : Called) → entering P (done c) ≡ true → Calls P (on_called d c)
+  entered-on_called d (ready v) h = plain-calls P (deliver d v)
+  entered-on_called d (enter k fr) h = λ m. h
+  entered-on_called d (asked q) h = λ m. refl
+
+  -- **A statement's step:** a frame it calls into is one that `s_apply` made.
+  pub entered-s_step : (ci : Code) (j : ℕ) (st : XStmt) → Calls P (s_step bs ci j st)
+  entered-s_step ci j (julia (i.call xs)) = calls-called P (s_call_with bs ci xs) (to_ssa j) (entered-s_call ci xs) (entered-on_called (to_ssa j))
+  entered-s_step ci j (julia (i.assign x r)) = calls-called P (s_rhs_with bs ci r) (to_place x) (entered-s_rhs ci r) (entered-on_called (to_place x))
+  entered-s_step ci j (julia (i.foreign_call f xs)) = calls-bind P (traverse (read_m ci) xs) _ (λ vs. calls-foreign P f (to_ssa j) vs)
+  entered-s_step ci j (julia (i.foreign_global e x)) = calls-bind P (read_m ci x) _ (λ v m. refl)
+  entered-s_step ci j (julia (i.new_struct xs)) = calls-bind P (traverse (read_m ci) xs) _ (λ vs. calls-new P j vs)
+  entered-s_step ci j (julia other) = plain-calls P (local_step bs ci j other)
+
+-- ---- A callee's frame starts with no open handler
+
+abbrev pub fresh : ℕ → Frame → Bool
+fresh k fr = elim (Frame.handlers fr) [ | [] ↦ true | h ∷ hs ↦ false ]
+
+fresh-s_apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Enters fresh (s_apply bs dl fv vs)
+fresh-s_apply bs dl fv vs m = grind
+
+pub fresh-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → Calls fresh (s_step bs ci j st)
+fresh-s_step bs = entered-s_step fresh bs (fresh-s_apply bs)
