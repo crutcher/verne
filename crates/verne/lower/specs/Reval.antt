@@ -34,7 +34,7 @@ from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
 from Rattle.eval.specs.Process use Process, find_at, assignable, printed, assign_error
 from Rattle.eval.specs.Store use defs_of, seals_of, with_defs, globals_of, with_globals, Version, newest, heap_of
-from Rattle.eval.specs.EvalIr use read_global, core_name, core_value, catchable, fresh_main, declare_args, base_declare
+from Rattle.eval.specs.EvalIr use Answers, told_since, read_global, core_name, core_value, catchable, fresh_main, declare_args, base_declare
 use Rattle.eval.specs.Keywords as kw
 use Rattle.eval.specs.Process as pr
 from Rattle.lower.specs.Scopes use
@@ -43,7 +43,6 @@ from Rattle.lower.specs.Lower use chained, block_head, rspine, classify, has_kw,
     tuple_lit, is_empty, target_of, core_callable, core_callee, where_name
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref
 use Rattle.eval.specs.Eval as e
-use Rattle.eval.specs.Binding as bd
 use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Reflect as rf
@@ -91,21 +90,19 @@ Flow = FlowP Value
 
 -- The locals, by binding id (none where undefined), the process, and the store's version it runs at: its
 -- version handle (#2878), as the machine's frame's `at`. `reval` defines nothing, so it keeps the handle.
+-- `reval` runs on `RState × S` (#3852): its state beside its bindings' own, as the tree evaluator runs on
+-- `State × S` (`Eval.antt`) and the machine's drivers on `Machine × S`, the bindings' models `fa : Answers S`
+-- answering what it tells (`run_r`) and asks (`ask_r`). The steps that do neither are generic over `S` and leave
+-- it as it was. No binding's state holds a cell or a local.
 pub record RState : Type 0 where
   pub locals : List (Option Value)
   pub process : Process
   pub at : Version
-  -- The replies its run's events get, a stream from the start (#3710), which no step changes: event `k` of the
-  -- process's trace gets reply `k`, and past the stream's end every write is written (`Binding.fails`).
-  pub replies : List bd.Wrote
-  -- The replies left for what it asks its binding (#3844), as the tree evaluator's (`Eval.State.asks`): each ask
-  -- takes the next one, and past the stream's end the refusing binding answers (`Foreign.feed`).
-  pub asks : List fx.Reply
 
 -- ---- reval's step is a monad (#838 spike): `RStep A`, a step giving an `A`
 
-abbrev pub RStep : Type 0 → Type 0
-RStep A = RState → FlowP A × RState
+abbrev pub RStep : Type 0 → Type 0 → Type 0
+RStep S A = RState × S → FlowP A × (RState × S)
 
 -- A value goes on; anything else ends the step, carried over to the next result type.
 abbrev pub flow_split : {A B : Type 0} → FlowP A → A ⊎ FlowP B
@@ -127,7 +124,7 @@ vals_flow (value vs) = value nothing
 vals_flow (stop s) = stop s
 
 -- reval's step is facts' `State` monad over `Stop` (#864).
-abbrev pub flow-core : MonadCore RStep
+abbrev pub flow-core : {S : Type 0} → MonadCore (RStep S)
 flow-core = st-core
 
 -- The bindings' names (an undefined local's `UndefVarError` names it); whether a loop encloses the
@@ -161,75 +158,84 @@ with_ssa_r c x w = record { names = RCtx.names c; in_loop = RCtx.in_loop c; targ
 abbrev pub local_ix : ℕ → Affine (List (Option Value)) (Option Value)
 local_ix k = Indexed.ix list-indexed k
 
-abbrev pub with_locals : List (Option Value) → RState → RState
-with_locals ls s = record { locals = ls; process = RState.process s; at = RState.at s; replies = RState.replies s; asks = RState.asks s }
+abbrev pub with_locals : {S : Type 0} → List (Option Value) → RState × S → RState × S
+with_locals ls s = (record s.0 { locals = ls }, s.1)
 
-abbrev pub with_process : Process → RState → RState
-with_process p s = record { locals = RState.locals s; process = p; at = RState.at s; replies = RState.replies s; asks = RState.asks s }
+abbrev pub with_process : {S : Type 0} → Process → RState × S → RState × S
+with_process p s = (record s.0 { process = p }, s.1)
 
 -- The state at the newest version (#2876).
-abbrev pub at_newest : RState → RState
-at_newest s = record { locals = RState.locals s; process = RState.process s; at = newest (RState.process s); replies = RState.replies s; asks = RState.asks s }
+abbrev pub at_newest : {S : Type 0} → RState × S → RState × S
+at_newest s = (record s.0 { at = newest (RState.process s.0) }, s.1)
 
 abbrev pub flow_of : Outcome → Flow
 flow_of (ok v) = value v
 flow_of (thrown y) = threw y
 
--- The state with other replies left for its asks.
-abbrev pub with_asks : List fx.Reply → RState → RState
-with_asks fs s = record { locals = RState.locals s; process = RState.process s; at = RState.at s; replies = RState.replies s; asks = fs }
-
--- What the state asks its binding (#3844): the next reply, and the state with those left; its process and
--- locals stay as they were.
-abbrev pub ask_r : fx.Ask → RState → fx.Reply × RState
-ask_r q s = ((rf.ask_left (RState.asks s) (length (heap_of (RState.process s))) q).0,
-  with_asks (rf.ask_left (RState.asks s) (length (heap_of (RState.process s))) q).1 s)
+-- What `reval` asks its binding (#3844): the foreign binding's reply `fa.0`, from its state, and its state after.
+-- The binding's state is all that changes, as in the tree evaluator's `ask_t`.
+abbrev pub ask_r : {S : Type 0} → Answers S → fx.Ask → RState × S → fx.Reply × (RState × S)
+ask_r fa q s = ((fa.0 s.1 q).0, (s.0, (fa.0 s.1 q).1))
 
 -- `Base.get_world_counter()`: the number of the newest version, asked, as the machine asks it
 -- (`EvalIr.world_m`, `answered`).
-abbrev pub world_r : RState → Flow × RState
-world_r s = (flow_of (fx.world_outcome (ask_r (fx.world (newest (RState.process s))) s).0), (ask_r (fx.world (newest (RState.process s))) s).1)
+abbrev pub world_r : {S : Type 0} → Answers S → RState × S → Flow × (RState × S)
+world_r fa s = (flow_of (fx.world_outcome (ask_r fa (fx.world (newest (RState.process s.0))) s).0), (ask_r fa (fx.world (newest (RState.process s.0))) s).1)
 
 -- A pointer cast (`rf.cast_asked`, #3380 K2), as the machine's `ptr_called`: its value, or the binding asked
 -- (`ask_r`) at the heap's end, its reply delivered as the machine's `answered` delivers it (`rf.cast_out`).
-abbrev pub cast_r : ptrs.Cast → RState → Flow × RState
-cast_r a s = (flow_of (rf.cast_out ask_r (length (heap_of (RState.process s))) a s).0, (rf.cast_out ask_r (length (heap_of (RState.process s))) a s).1)
+abbrev pub cast_r : {S : Type 0} → Answers S → ptrs.Cast → RState × S → Flow × (RState × S)
+cast_r fa a s = (flow_of (rf.cast_out (ask_r fa) (length (heap_of (RState.process s.0))) a s).0, (rf.cast_out (ask_r fa) (length (heap_of (RState.process s.0))) a s).1)
 
 -- A builtin applied, as `eval_ir`'s `invoke`: by `Reflect.run_builtin`, its flow and the process after
 -- (what it prints, as a write, whether or not it throws; a process operation's definitions, #740), at the
 -- state's version, as the machine's at its frame's (#3812).
 -- The process, as a part of reval's state (#838): a builtin acts on it alone (`zoom`).
-abbrev pub process_lens : Lens RState Process
+abbrev pub process_lens : {S : Type 0} → Lens (RState × S) Process
 process_lens = record {
-  get = λ s. RState.process s;
+  get = λ s. RState.process s.0;
   set = λ p s. with_process p s;
   get-set = λ p s. refl;
   set-get = λ s. refl;
   set-set = λ p q s. refl;
 }
 
--- What the builtin printed is answered by the replies (#3710): a failed write throws its `IOError`, whatever
--- the builtin gave, and the process keeps all it did, its trace the whole write, as the machine's step
--- (`told_m`). `Base.get_world_counter()` is an ask (`world_r`), caught first, and then a pointer cast (`cast_r`),
--- as the machine's `invoked` does.
-abbrev pub invoke_r : List ℕ → List Value → RState → Flow × RState
-invoke_r n vs s = cond (rf.world_ask n vs) (world_r s) (elim (rf.cast_asked (defs_of (RState.process s)) n vs) [
-    | some a ↦ cast_r a s
-    | none ↦ zoom process_lens (λ p.
-        (flow_of (rf.thrown_or (bd.fails_since (RState.replies s) (Process.trace p) (Process.trace (rf.run_builtin (RState.at s) n vs p).1)) (rf.run_builtin (RState.at s) n vs p).0),
-         (rf.run_builtin (RState.at s) n vs p).1)) s
+-- The process and the bindings' state: what a builtin acts on with its events told (`run_r`).
+abbrev pub told_lens : {S : Type 0} → Lens (RState × S) (Process × S)
+told_lens = record {
+  get = λ s. (RState.process s.0, s.1);
+  set = λ ps s. (record s.0 { process = ps.0 }, ps.1);
+  get-set = λ ps s. refl;
+  set-get = λ s. refl;
+  set-set = λ a b s. refl;
+}
+
+-- A builtin run at version `a`, and what it printed told to the environment binding (#3710, `ir.told_since`): a
+-- failed write throws its `IOError`, whatever the builtin gave, and the process keeps all it did, its trace the
+-- whole write, as the machine's step (`told_m`).
+abbrev pub run_r : {S : Type 0} → Answers S → Version → List ℕ → List Value → Process × S → Flow × (Process × S)
+run_r fa a n vs ps =
+  (flow_of (rf.thrown_or (told_since fa ps.1 (Process.trace ps.0) (Process.trace (rf.run_builtin a n vs ps.0).1)).0 (rf.run_builtin a n vs ps.0).0),
+   ((rf.run_builtin a n vs ps.0).1, (told_since fa ps.1 (Process.trace ps.0) (Process.trace (rf.run_builtin a n vs ps.0).1)).1))
+
+-- A builtin applied: `Base.get_world_counter()` is an ask (`world_r`), caught first, then a pointer cast
+-- (`cast_r`), as the machine's `invoked` does; any other is run (`run_r`).
+abbrev pub invoke_r : {S : Type 0} → Answers S → List ℕ → List Value → RState × S → Flow × (RState × S)
+invoke_r fa n vs s = cond (rf.world_ask n vs) (world_r fa s) (elim (rf.cast_asked (defs_of (RState.process s.0)) n vs) [
+    | some a ↦ cast_r fa a s
+    | none ↦ zoom told_lens (run_r fa (RState.at s.0) n vs) s
   ])
 
 -- `!` of a value, as `iter_r` calls it on `===`'s answer. Shut, so that `iter_r`'s proof doesn't unfold the
 -- call, whose tests of a string's candidates are stuck on a value the proof doesn't know (#1735); a proof
 -- that follows the call names it on its `unfolding` line.
-unfoldable pub not_r : Value → RState → Flow × RState
-not_r d s = invoke_r (bytes "!") (d ∷ []) s
+unfoldable pub not_r : {S : Type 0} → Answers S → Value → RState × S → Flow × (RState × S)
+not_r fa d s = invoke_r fa (bytes "!") (d ∷ []) s
 
 -- `getfield(p, k)` of a value, shut in the spec for `iter_r`'s sake (#2731): `getfield` reads the process's
 -- definitions (a field by its name), so its call no longer stays small when unfolded.
-unfoldable pub field_r : Value → ℕ → RState → Flow × RState
-field_r p k s = invoke_r (bytes "getfield") (p ∷ int k ∷ []) s
+unfoldable pub field_r : {S : Type 0} → Answers S → Value → ℕ → RState × S → Flow × (RState × S)
+field_r fa p k s = invoke_r fa (bytes "getfield") (p ∷ int k ∷ []) s
 
 -- ---- The forms, given `go`, which runs a part
 
@@ -246,7 +252,7 @@ flow_value other = none
 -- ---- reval as facts' `State` monad (#838): binds through views (`flow_value`) and splits (`vals_split`)
 
 -- After a part: its value goes on to `k`; anything else ends the node.
-abbrev pub then_r : Flow × RState → (Value → RState → Flow × RState) → Flow × RState
+abbrev pub then_r : {S : Type 0} → Flow × (RState × S) → (Value → RState × S → Flow × (RState × S)) → Flow × (RState × S)
 then_r r k = bind_view flow_value r k
 
 abbrev pub cons_vals : Value → Vals → Vals
@@ -254,14 +260,14 @@ cons_vals v x = flow_map (λ vs. v ∷ vs) x
 
 -- An element's flow, then the rest's values (#463): the element's value before them, or the flow that
 -- stop it. `indices_r` and `args_r` are each a fold of it; `values_r` is `Control`'s `mapM` over `flow-core`.
-abbrev pub cons_r : Flow × RState → (RState → Vals × RState) → Vals × RState
+abbrev pub cons_r : {S : Type 0} → Flow × (RState × S) → (RState × S → Vals × (RState × S)) → Vals × (RState × S)
 cons_r r rest = bind_split flow_split r (λ v s1. ((cons_vals v (rest s1).0), (rest s1).1))
 
-abbrev pub values_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Vals × RState
+abbrev pub values_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Vals × (RState × S)
 values_r go c args s = mapM flow-core (go c) args s
 
 -- Statements in order: the last one's value, `nothing` for none.
-abbrev pub seq_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub seq_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 seq_r go c [] s = (value nothing, s)
 seq_r go c (x ∷ []) s = go c x s
 seq_r go c (x ∷ y ∷ zs) s = then_r (go c x s) (λ v s1. seq_r go c (y ∷ zs) s1)
@@ -272,32 +278,32 @@ seq_r go c (x ∷ y ∷ zs) s = then_r (go c x s) (λ v s1. seq_r go c (y ∷ zs
 abbrev pub vals_split : Vals → List Value ⊎ Flow
 vals_split v = flow_split v
 
-abbrev pub then_vals : Vals × RState → (List Value → RState → Flow × RState) → Flow × RState
+abbrev pub then_vals : {S : Type 0} → Vals × (RState × S) → (List Value → RState × S → Flow × (RState × S)) → Flow × (RState × S)
 then_vals r k = bind_split vals_split r k
 
-abbrev pub call_vals : List ℕ → Vals × RState → Flow × RState
-call_vals n r = then_vals r (λ vs s. invoke_r n vs s)
+abbrev pub call_vals : {S : Type 0} → Answers S → List ℕ → Vals × (RState × S) → Flow × (RState × S)
+call_vals fa n r = then_vals r (λ vs s. invoke_r fa n vs s)
 
 -- A type called with no method bodies (#2435), as `eval_ir`'s `bare_m`: `cs.bare_ctor` on the process's
 -- definitions, at the state's version (`RState.at`, #2878), as the machine's at its frame's.
-abbrev pub bare_r : Value → List Value → RState → Flow × RState
+abbrev pub bare_r : {S : Type 0} → Value → List Value → RState × S → Flow × (RState × S)
 bare_r v vs s = zoom process_lens
-  (λ p. (flow_of (cs.bare_ctor v vs (RState.at s) (defs_of p)).0, with_defs (cs.bare_ctor v vs (RState.at s) (defs_of p)).1 p)) s
+  (λ p. (flow_of (cs.bare_ctor v vs (RState.at s.0) (defs_of p)).0, with_defs (cs.bare_ctor v vs (RState.at s.0) (defs_of p)).1 p)) s
 
 -- A call of a global of Main on the values (#656), as `eval_ir`'s `user_call` with no method bodies: the
 -- name's value (Base's if Main doesn't bind it or imports it), called (667c-1); a type constructed (`bare_r`, #2435).
-abbrev pub value_call_r : Value → List Value → RState → Flow × RState
-value_call_r v vs s = elim (b.builtin_of v) [
-    | some n ↦ invoke_r n vs s
+abbrev pub value_call_r : {S : Type 0} → Answers S → Value → List Value → RState × S → Flow × (RState × S)
+value_call_r fa v vs s = elim (b.builtin_of v) [
+    | some n ↦ invoke_r fa n vs s
     | none ↦ cond (cs.is_typ v) (bare_r v vs s) (threw (not_callable v vs), s)
   ]
 
-abbrev pub value_vals : Value → Vals × RState → Flow × RState
-value_vals v r = then_vals r (λ vs s. value_call_r v vs s)
+abbrev pub value_vals : {S : Type 0} → Answers S → Value → Vals × (RState × S) → Flow × (RState × S)
+value_vals fa v r = then_vals r (λ vs s. value_call_r fa v vs s)
 
 -- A local's value; undefined, its `UndefVarError`, by its binding's name.
-abbrev pub local_r : RCtx → ℕ → RState → Outcome
-local_r c k s = elim (get_or (RState.locals s) k none) [
+abbrev pub local_r : {S : Type 0} → RCtx → ℕ → RState × S → Outcome
+local_r c k s = elim (get_or (RState.locals s.0) k none) [
   | some v ↦ ok v
   | none ↦ thrown (undef_var_error (get_or (RCtx.names c) k []) local_scope)
 ]
@@ -305,8 +311,8 @@ local_r c k s = elim (get_or (RState.locals s) k none) [
 -- What a call calls: a global of Main's value (Base's if Main doesn't bind the name or imports it), a
 -- local's (#745), or the value bound to a name (#1659). Any other callee isn't supported yet (`call_r`
 -- doesn't read one).
-abbrev pub callee_r : RCtx → Res → RState → Outcome
-callee_r c (global f) s = read_global (RState.at s) f (RState.process s)
+abbrev pub callee_r : {S : Type 0} → RCtx → Res → RState × S → Outcome
+callee_r c (global f) s = read_global (RState.at s.0) f (RState.process s.0)
 callee_r c (slot k) s = local_r c k s
 callee_r c (r_ssa_ref x) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ ok w | none ↦ thrown unsupported ]
 callee_r c other s = thrown unsupported
@@ -340,15 +346,15 @@ kw_add x p = flow_map (λ kp. (x ∷ kp.0, kp.1)) p
 abbrev pub pos_add : RArg → Prep → Prep
 pos_add x p = flow_map (λ kp. (kp.0, x ∷ kp.1)) p
 
-abbrev pub add_kw_r : RArg → Prep × RState → Prep × RState
+abbrev pub add_kw_r : {S : Type 0} → RArg → Prep × (RState × S) → Prep × (RState × S)
 add_kw_r x q = (kw_add x q.0, q.1)
 
-abbrev pub add_pos_r : RArg → Prep × RState → Prep × RState
+abbrev pub add_pos_r : {S : Type 0} → RArg → Prep × (RState × S) → Prep × (RState × S)
 add_pos_r x q = (pos_add x q.0, q.1)
 
 -- Julia's first pass: each argument that isn't simple, positional or an inline keyword's value,
 -- evaluated in order.
-abbrev pub prep_r : (RCtx → Res → RState → Flow × RState) → RCtx → List CallArg → RState → Prep × RState
+abbrev pub prep_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List CallArg → RState × S → Prep × (RState × S)
 prep_r go c [] s = (value ([], []), s)
 prep_r go c (i_kw v ∷ xs) s = cond (is_simple v) (add_kw_r (rlater v) (prep_r go c xs s))
   (cons_view flow_value (λ w p. kw_add (rnow w) p) (λ f. stop_prep f) (go c v s) (prep_r go c xs))
@@ -357,7 +363,7 @@ prep_r go c (i_pos a ∷ xs) s = cond (is_simple a) (add_pos_r (rlater a) (prep_
 prep_r go c (i_blk es ∷ xs) s = prep_r go c xs s
 
 -- The arguments' values, those left for later read now, in order.
-abbrev pub args_r : (RCtx → Res → RState → Flow × RState) → RCtx → List RArg → RState → Vals × RState
+abbrev pub args_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List RArg → RState × S → Vals × (RState × S)
 args_r go c [] s = (value [], s)
 args_r go c (rnow v ∷ xs) s = let rs = args_r go c xs s in (cons_vals v rs.0, rs.1)
 args_r go c (rlater a ∷ xs) s = cons_r (go c a s) (args_r go c xs)
@@ -369,13 +375,13 @@ nt_core = elim (core_value (bytes "NamedTuple")) [ | some v ↦ v | none ↦ not
 
 -- A call of `Core.apply_type` on the values (#740), as `eval_ir`'s `apply_type_m`: `Reflect.apply_type_d`
 -- on the process's definitions.
-abbrev pub apply_vals : Vals × RState → Flow × RState
+abbrev pub apply_vals : {S : Type 0} → Vals × (RState × S) → Flow × (RState × S)
 apply_vals r = then_vals r (λ vs s. zoom process_lens
   (λ p. (flow_of (rf.apply_type_d vs (defs_of p)).0, with_defs (rf.apply_type_d vs (defs_of p)).1 p)) s)
 
 -- A call of `Core.TypeVar` or `Core.UnionAll` named `n` on the values (#3012), as `eval_ir`'s `where_m`:
 -- `Params.where_op` on the process's definitions.
-abbrev pub where_vals : List ℕ → Vals × RState → Flow × RState
+abbrev pub where_vals : {S : Type 0} → List ℕ → Vals × (RState × S) → Flow × (RState × S)
 where_vals n r = then_vals r (λ vs s. zoom process_lens
   (λ p. (flow_of (pm.where_op n vs (defs_of p)).0, with_defs (pm.where_op n vs (defs_of p)).1 p)) s)
 
@@ -385,14 +391,14 @@ syms ns = map symbol ns
 
 -- The keywords' `NamedTuple` type (`lower`'s `kw_type`, #2046): their names' tuple, then
 -- `Core.apply_type(Core.NamedTuple, names)`.
-abbrev pub kw_type_r : List (List ℕ) → RState → Flow × RState
-kw_type_r ns s = then_r (invoke_r (bytes "tuple") (syms ns) s) (λ t s1. apply_vals (value (nt_core ∷ t ∷ []), s1))
+abbrev pub kw_type_r : {S : Type 0} → Answers S → List (List ℕ) → RState × S → Flow × (RState × S)
+kw_type_r fa ns s = then_r (invoke_r fa (bytes "tuple") (syms ns) s) (λ t s1. apply_vals (value (nt_core ∷ t ∷ []), s1))
 
 -- `Core.kwcall`'s call after the callee's read `o` (#2046), as `eval_ir`'s `kw_m`: `Keywords.kw_call` on
 -- the process's declarations, with the NamedTuple `nv` and the positional values `pv`; or the read's
 -- exception. The state is unchanged.
-abbrev pub kw_res : Outcome → Value → List Value → RState → Flow × RState
-kw_res (ok fv) nv pv s = (flow_of (kw.kw_call (pr.Defs.decls (defs_of (RState.process s))) fv nv pv), s)
+abbrev pub kw_res : {S : Type 0} → Outcome → Value → List Value → RState × S → Flow × (RState × S)
+kw_res (ok fv) nv pv s = (flow_of (kw.kw_call (pr.Defs.decls (defs_of (RState.process s.0))) fv nv pv), s)
 kw_res (thrown y) nv pv s = (threw y, s)
 
 -- `f(args...; kws...)`, in stages that each take the last one's result (#707): the first pass
@@ -400,63 +406,63 @@ kw_res (thrown y) nv pv s = (threw y, s)
 -- (`kw_key`) then the blocks' `bs` (`kw_blk`), and their tuple; the type called on it (`kw_nt`); the
 -- positional arguments (`kw_tup`); then `Core.kwcall`, which reads the callee last and calls it with the
 -- NamedTuple `nv` (`kw_fin`, `kw_res`). A stage given a flow that isn't a value passes it on.
-abbrev pub kw_fin : RCtx → Res → Value → Vals → RState → Flow × RState
+abbrev pub kw_fin : {S : Type 0} → RCtx → Res → Value → Vals → RState × S → Flow × (RState × S)
 kw_fin c f nv vv s = then_vals (vv, s) (λ pv s1. kw_res (callee_r c f s1) nv pv s1)
 
-abbrev pub kw_tup : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → Flow → RState → Flow × RState
+abbrev pub kw_tup : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List RArg → Flow → RState × S → Flow × (RState × S)
 kw_tup go c f ps fl s = then_r (fl, s) (λ t s1. let rp = args_r go c ps s1 in kw_fin c f t rp.0 rp.1)
 
-abbrev pub kw_nt : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → Value → Flow → RState → Flow × RState
-kw_nt go c f ps ty fl s = then_r (fl, s) (λ t s1. let nt = value_call_r ty (t ∷ []) s1 in kw_tup go c f ps nt.0 nt.1)
+abbrev pub kw_nt : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List RArg → Value → Flow → RState × S → Flow × (RState × S)
+kw_nt fa go c f ps ty fl s = then_r (fl, s) (λ t s1. let nt = value_call_r fa ty (t ∷ []) s1 in kw_tup go c f ps nt.0 nt.1)
 
-abbrev pub kw_blk : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → Value → List Value → Vals → RState → Flow × RState
-kw_blk go c f ps ty kv vv s = then_vals (vv, s) (λ bv s1. let vt = invoke_r (bytes "tuple") (kv ++ bv) s1 in kw_nt go c f ps ty vt.0 vt.1)
+abbrev pub kw_blk : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List RArg → Value → List Value → Vals → RState × S → Flow × (RState × S)
+kw_blk fa go c f ps ty kv vv s = then_vals (vv, s) (λ bv s1. let vt = invoke_r fa (bytes "tuple") (kv ++ bv) s1 in kw_nt fa go c f ps ty vt.0 vt.1)
 
-abbrev pub kw_key : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List Res → List RArg → Value → Vals → RState → Flow × RState
-kw_key go c f bs ps ty vv s = then_vals (vv, s) (λ kv s1. let kb = values_r go c bs s1 in kw_blk go c f ps ty kv kb.0 kb.1)
+abbrev pub kw_key : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List Res → List RArg → Value → Vals → RState × S → Flow × (RState × S)
+kw_key fa go c f bs ps ty vv s = then_vals (vv, s) (λ kv s1. let kb = values_r go c bs s1 in kw_blk fa go c f ps ty kv kb.0 kb.1)
 
-abbrev pub kw_typed : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List Res → List RArg × List RArg → Flow → RState → Flow × RState
-kw_typed go c f bs kp fl s = then_r (fl, s) (λ ty s1. let ki = args_r go c kp.0 s1 in kw_key go c f bs kp.1 ty ki.0 ki.1)
+abbrev pub kw_typed : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List Res → List RArg × List RArg → Flow → RState × S → Flow × (RState × S)
+kw_typed fa go c f bs kp fl s = then_r (fl, s) (λ ty s1. let ki = args_r go c kp.0 s1 in kw_key fa go c f bs kp.1 ty ki.0 ki.1)
 
-abbrev pub kw_prep : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → List (List ℕ) → Prep → RState → Flow × RState
-kw_prep go c f items ns q s = bind_split flow_split (q, s) (λ kp s1. let t = kw_type_r ns s1 in kw_typed go c f (blocks_of items) kp t.0 t.1)
+abbrev pub kw_prep : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List CallArg → List (List ℕ) → Prep → RState × S → Flow × (RState × S)
+kw_prep fa go c f items ns q s = bind_split flow_split (q, s) (λ kp s1. let t = kw_type_r fa ns s1 in kw_typed fa go c f (blocks_of items) kp t.0 t.1)
 
-abbrev pub kw_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → List (List ℕ) → RState → Flow × RState
-kw_r go c f items ns s = let p = prep_r go c items s in kw_prep go c f items ns p.0 p.1
+abbrev pub kw_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List CallArg → List (List ℕ) → RState × S → Flow × (RState × S)
+kw_r fa go c f items ns s = let p = prep_r go c items s in kw_prep fa go c f items ns p.0 p.1
 
 -- `f(args...)`, in `call_read`'s order: the callee's value (`callee_r`), then the arguments', then the
 -- value called; with keyword values, `kw_r`.
-abbrev pub read_call_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List Res → RState → Flow × RState
-read_call_r go c f args s = cond (has_kw (classify args)) (kw_r go c f (classify args) (kw_names args) s)
+abbrev pub read_call_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → List Res → RState × S → Flow × (RState × S)
+read_call_r fa go c f args s = cond (has_kw (classify args)) (kw_r fa go c f (classify args) (kw_names args) s)
   (elim (callee_r c f s) [
-    | ok v ↦ value_vals v (values_r go c (pos_of (classify args)) s)
+    | ok v ↦ value_vals fa v (values_r go c (pos_of (classify args)) s)
     | thrown y ↦ (threw y, s)
   ])
 
 -- `Core.g(args…)` (#1235): the builtin's call on the arguments' values, as `lower`'s `core_call`. `reval`
 -- runs a top-level statement, so an intrinsic is called by its path (`core_callee`, #1648). `TypeVar` and
 -- `UnionAll` (#3012) run as `eval_ir` runs them by their callee (`where_vals`).
-abbrev pub core_call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List Res → RState → Flow × RState
-core_call_r go c g args s = cond (core_callable g)
-  (cond (where_name g) (where_vals g (values_r go c args s)) (call_vals (core_callee true g) (values_r go c args s))) (threw unsupported, s)
+abbrev pub core_call_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List ℕ → List Res → RState × S → Flow × (RState × S)
+core_call_r fa go c g args s = cond (core_callable g)
+  (cond (where_name g) (where_vals g (values_r go c args s)) (call_vals fa (core_callee true g) (values_r go c args s))) (threw unsupported, s)
 
 -- A call of a global of Main, or of a local (#745), or of a global of Core (#1235), or of a value bound to a
 -- name (#1659), which `desugar` binds a callee that is any other expression to.
-abbrev pub call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-call_r go c (global f ∷ args) s = read_call_r go c (global f) args s
-call_r go c (slot k ∷ args) s = read_call_r go c (slot k) args s
-call_r go c (r_core g ∷ args) s = core_call_r go c g args s
-call_r go c (r_ssa_ref x ∷ args) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ read_call_r go c (r_ssa_ref x) args s | none ↦ (threw unsupported, s) ]
-call_r go c other s = (threw unsupported, s)
+abbrev pub call_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
+call_r fa go c (global f ∷ args) s = read_call_r fa go c (global f) args s
+call_r fa go c (slot k ∷ args) s = read_call_r fa go c (slot k) args s
+call_r fa go c (r_core g ∷ args) s = core_call_r fa go c g args s
+call_r fa go c (r_ssa_ref x ∷ args) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ read_call_r fa go c (r_ssa_ref x) args s | none ↦ (threw unsupported, s) ]
+call_r fa go c other s = (threw unsupported, s)
 
 -- `(a, b, ...)`: `Core.tuple` of the values; with an assignment among them, unsupported.
-abbrev pub tuple_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-tuple_r go c args s = cond (has_assign args) (threw unsupported, s) (call_vals (bytes "tuple") (values_r go c args s))
+abbrev pub tuple_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
+tuple_r fa go c args s = cond (has_assign args) (threw unsupported, s) (call_vals fa (bytes "tuple") (values_r go c args s))
 
 -- `[a, b, ...]` (#2060): `Base.vect` of the values. With an assignment among them lowering refuses (Julia's
 -- lowering error), and `Refine` doesn't cover it.
-abbrev pub vect_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-vect_r go c args s = call_vals (bytes "vect") (values_r go c args s)
+abbrev pub vect_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
+vect_r fa go c args s = call_vals fa (bytes "vect") (values_r go c args s)
 
 -- The third value, if there is one.
 abbrev pub third_v : List Value → Value
@@ -464,23 +470,23 @@ third_v (a ∷ b ∷ v ∷ rest) = v
 third_v other = nothing
 
 -- A flow whose value, if it has one, is `v` instead.
-abbrev pub with_value : Value → Flow × RState → Flow × RState
+abbrev pub with_value : {S : Type 0} → Value → Flow × (RState × S) → Flow × (RState × S)
 with_value v r = bind_view flow_value r (λ w s. (value v, s))
 
 -- `Base.setproperty!` of the values (#826): the call's state, and the third value as its value.
-abbrev pub set_vals : Vals × RState → Flow × RState
-set_vals r = then_vals r (λ vs s. with_value (third_v vs) (invoke_r (bytes "setproperty!") vs s))
+abbrev pub set_vals : {S : Type 0} → Answers S → Vals × (RState × S) → Flow × (RState × S)
+set_vals fa r = then_vals r (λ vs s. with_value (third_v vs) (invoke_r fa (bytes "setproperty!") vs s))
 
 -- `a.x` (#826): `Base.getproperty(a, :x)` of the values; `a.x = v`, `Base.setproperty!`'s, `v`'s value.
-abbrev pub dot_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-dot_r go c args s = cond (eqb (length args) 3) (set_vals (values_r go c args s)) (call_vals (bytes "getproperty") (values_r go c args s))
+abbrev pub dot_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
+dot_r fa go c args s = cond (eqb (length args) 3) (set_vals fa (values_r go c args s)) (call_vals fa (bytes "getproperty") (values_r go c args s))
 
 -- A string with interpolations (#744): `Base.string` of its parts' values.
-abbrev pub string_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-string_r go c args s = call_vals (bytes "string") (values_r go c args s)
+abbrev pub string_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
+string_r fa go c args s = call_vals fa (bytes "string") (values_r go c args s)
 
 -- `H{T…}` (#740): `Core.apply_type(H, T…)` of the values.
-abbrev pub curly_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub curly_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 curly_r go c args s = cond (has_assign args) (threw unsupported, s) (apply_vals (values_r go c args s))
 
 -- The context of index `k` of `m` into the value `t`.
@@ -488,30 +494,30 @@ abbrev pub at_index_r : RCtx → Value → ℕ → ℕ → RCtx
 at_index_r c t k m = record { names = RCtx.names c; in_loop = RCtx.in_loop c; target = some t; pos = k; count = m; elem = RCtx.elem c; ssa = RCtx.ssa c;
   caught = RCtx.caught c }
 
-abbrev pub indices_r : (RCtx → Res → RState → Flow × RState) → RCtx → Value → ℕ → ℕ → List Res → RState → Vals × RState
+abbrev pub indices_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Value → ℕ → ℕ → List Res → RState × S → Vals × (RState × S)
 indices_r go c t k m [] s = (value [], s)
 indices_r go c t k m (i ∷ is) s = cons_r (go (at_index_r c t k m) i s) (indices_r go c t (sat_add k 1) m is)
 
 -- `x[i, ...]`: `x` once, then the indices, then `getindex`.
-abbrev pub ref_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-ref_r go c [] s = invoke_r (bytes "getindex") [] s
-ref_r go c (x ∷ is) s = then_r (go c x s) (λ t s1.
-  call_vals (bytes "getindex") (cons_vals t (indices_r go c t 1 (length is) is s1).0, (indices_r go c t 1 (length is) is s1).1))
+abbrev pub ref_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
+ref_r fa go c [] s = invoke_r fa (bytes "getindex") [] s
+ref_r fa go c (x ∷ is) s = then_r (go c x s) (λ t s1.
+  call_vals fa (bytes "getindex") (cons_vals t (indices_r go c t 1 (length is) is s1).0, (indices_r go c t 1 (length is) is s1).1))
 
 -- `end` (`lastindex`) or `begin` (`firstindex`) of `t`: alone for one index, in its dimension for several.
-abbrev pub index_end_r : List ℕ → Value → RCtx → RState → Flow × RState
-index_end_r f t c s = cond (eqb (RCtx.count c) 1) (invoke_r f (t ∷ []) s) (invoke_r f (t ∷ int (RCtx.pos c) ∷ []) s)
+abbrev pub index_end_r : {S : Type 0} → Answers S → List ℕ → Value → RCtx → RState × S → Flow × (RState × S)
+index_end_r fa f t c s = cond (eqb (RCtx.count c) 1) (invoke_r fa f (t ∷ []) s) (invoke_r fa f (t ∷ int (RCtx.pos c) ∷ []) s)
 
 -- A global's value; `end` and `begin` inside an index are the indexed value's ends.
-abbrev pub global_r : List ℕ → RCtx → RState → Flow × RState
-global_r x c s = elim (RCtx.target c) [
-  | some t ↦ cond (same x (bytes "end")) (index_end_r (bytes "lastindex") t c s)
-      (cond (same x (bytes "begin")) (index_end_r (bytes "firstindex") t c s) (flow_of (read_global (RState.at s) x (RState.process s)), s))
-  | none ↦ (flow_of (read_global (RState.at s) x (RState.process s)), s)
+abbrev pub global_r : {S : Type 0} → Answers S → List ℕ → RCtx → RState × S → Flow × (RState × S)
+global_r fa x c s = elim (RCtx.target c) [
+  | some t ↦ cond (same x (bytes "end")) (index_end_r fa (bytes "lastindex") t c s)
+      (cond (same x (bytes "begin")) (index_end_r fa (bytes "firstindex") t c s) (flow_of (read_global (RState.at s.0) x (RState.process s.0)), s))
+  | none ↦ (flow_of (read_global (RState.at s.0) x (RState.process s.0)), s)
 ]
 
 -- A branch on a value: a `Bool` decides; any other is a `TypeError`.
-abbrev pub decide_r : Value → (RState → Flow × RState) → (RState → Flow × RState) → RState → Flow × RState
+abbrev pub decide_r : {S : Type 0} → Value → (RState × S → Flow × (RState × S)) → (RState × S → Flow × (RState × S)) → RState × S → Flow × (RState × S)
 decide_r (bool t) on_true on_false s = cond t (on_true s) (on_false s)
 decide_r other on_true on_false s = (threw (type_error other), s)
 
@@ -521,53 +527,53 @@ truth (bool t) = some t
 truth other = none
 
 -- `x && y`, and `x || y`.
-abbrev pub and_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub and_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 and_r go c (x ∷ y ∷ []) s = then_r (go c x s) (λ v. decide_r v (go c y) (λ s2. (value (bool false), s2)))
 and_r go c other s = (threw unsupported, s)
 
-abbrev pub or_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub or_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 or_r go c (x ∷ y ∷ []) s = then_r (go c x s) (λ v. decide_r v (λ s2. (value (bool true), s2)) (go c y))
 or_r go c other s = (threw unsupported, s)
 
 -- `x op y`, where `op` is a builtin's name.
-abbrev pub op_r : Res → Value → Value → RState → Flow × RState
-op_r (global f) x y s = invoke_r f (x ∷ y ∷ []) s
-op_r other x y s = (threw unsupported, s)
+abbrev pub op_r : {S : Type 0} → Answers S → Res → Value → Value → RState × S → Flow × (RState × S)
+op_r fa (global f) x y s = invoke_r fa f (x ∷ y ∷ []) s
+op_r fa other x y s = (threw unsupported, s)
 
 -- A chain's later links, after the comparison `t` of a link whose right operand was `prev`: while each
 -- holds, the next operand and comparison; the last comparison's value.
-abbrev pub links_r : (RCtx → Res → RState → Flow × RState) → RCtx → Value → Value → List Res → RState → Flow × RState
-links_r go c prev t [] s = (value t, s)
-links_r go c prev t (op ∷ z ∷ rest) s =
-  decide_r t (λ s1. then_r (go c z s1) (λ w s2. then_r (op_r op prev w s2) (λ t2 s3. links_r go c w t2 rest s3)))
+abbrev pub links_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Value → Value → List Res → RState × S → Flow × (RState × S)
+links_r fa go c prev t [] s = (value t, s)
+links_r fa go c prev t (op ∷ z ∷ rest) s =
+  decide_r t (λ s1. then_r (go c z s1) (λ w s2. then_r (op_r fa op prev w s2) (λ t2 s3. links_r fa go c w t2 rest s3)))
     (λ s1. (value (bool false), s1)) s
-links_r go c prev t other s = decide_r t (λ s1. (threw unsupported, s1)) (λ s1. (value (bool false), s1)) s
+links_r fa go c prev t other s = decide_r t (λ s1. (threw unsupported, s1)) (λ s1. (value (bool false), s1)) s
 
 -- `a < b <= c`: the operands left to right, each comparison after its right operand.
 -- julia>=1.14: JuliaLowering's order; flisp lowering (1.13 and before) ran a compound second operand
 -- first (docs/julia-versions.md, 1.12.6 → 1.14.0-rc1).
-abbrev pub chain_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
-chain_r go c (a ∷ op ∷ y ∷ rest) s =
-  then_r (go c a s) (λ x s1. then_r (go c y s1) (λ w s2. then_r (op_r op x w s2) (λ t s3. links_r go c w t rest s3)))
-chain_r go c other s = (threw unsupported, s)
+abbrev pub chain_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
+chain_r fa go c (a ∷ op ∷ y ∷ rest) s =
+  then_r (go c a s) (λ x s1. then_r (go c y s1) (λ w s2. then_r (op_r fa op x w s2) (λ t s3. links_r fa go c w t rest s3)))
+chain_r fa go c other s = (threw unsupported, s)
 
 -- `if` (and `elseif`): the branch's value, or `nothing` with no `else`.
-abbrev pub if_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub if_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 if_r go c (k ∷ t ∷ []) s = then_r (go c k s) (λ v. decide_r v (go c t) (λ s2. (value nothing, s2)))
 if_r go c (k ∷ t ∷ x ∷ rest) s = then_r (go c k s) (λ v. decide_r v (go c t) (go c x))
 if_r go c other s = (threw unsupported, s)
 
 -- `break` and `continue`, outside a loop unsupported; `return x`.
-abbrev pub jump_r : Flow → RCtx → RState → Flow × RState
+abbrev pub jump_r : {S : Type 0} → Flow → RCtx → RState × S → Flow × (RState × S)
 jump_r j c s = cond (RCtx.in_loop c) (j, s) (threw unsupported, s)
 
 -- `break` (#962): outside a loop unsupported, as `jump_r`; in one, its value (`break _ v`), then the
 -- loop's exit with it; with no value, `nothing`.
-abbrev pub break_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub break_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 break_r go c [] s = jump_r (broke nothing) c s
 break_r go c (x ∷ xs) s = cond (RCtx.in_loop c) (then_r (go c x s) (λ v s1. (broke v, s1))) (threw unsupported, s)
 
-abbrev pub return_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub return_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 return_r go c [] s = (returned nothing, s)
 return_r go c (x ∷ xs) s = then_r (go c x s) (λ v s1. (returned v, s1))
 
@@ -590,11 +596,11 @@ loop_view continued = some again
 loop_view (broke v) = some (leave v)
 loop_view other = none
 
-abbrev pub loop_next : LoopNext → (RState → Flow × RState) → (Value → RState → Flow × RState) → RState → Flow × RState
+abbrev pub loop_next : {S : Type 0} → LoopNext → (RState × S → Flow × (RState × S)) → (Value → RState × S → Flow × (RState × S)) → RState × S → Flow × (RState × S)
 loop_next again a l s = a s
 loop_next (leave v) a l s = l v s
 
-abbrev pub while_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Res → Res → RState → Flow × RState
+abbrev pub while_r : {S : Type 0} → ℕ → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → Res → RState × S → Flow × (RState × S)
 while_r zero go c k body s = (starved, s)
 while_r (suc f) go c k body s = then_r (go c k s) (λ v. decide_r v
   (λ s1. bind_view loop_view (go (in_loop_r c) body s1)
@@ -612,22 +618,22 @@ for_ctx_r c ev = record { names = RCtx.names c; in_loop = true; target = RCtx.ta
 -- state (`getfield` 1 and 2), the body, then `iterate` of the iterable and the state. The body's
 -- `break` ends the loop with its value; in a `for` with several specs, a later spec's loop's `break`
 -- ends the outer ones too (`later`).
-abbrev pub iter_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Bool → Value → Res → Value → RState → Flow × RState
-iter_r zero go c later iv body n s = (starved, s)
-iter_r (suc f) go c later iv body n s =
-  then_r (invoke_r (bytes "===") (n ∷ nothing ∷ []) s) (λ d s1.
-  then_r (not_r d s1) (λ g s2. decide_r g
-    (λ s3. then_r (field_r n 1 s3) (λ ev s4.
-      then_r (field_r n 2 s4) (λ sv s5.
+abbrev pub iter_r : {S : Type 0} → Answers S → ℕ → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Bool → Value → Res → Value → RState × S → Flow × (RState × S)
+iter_r fa zero go c later iv body n s = (starved, s)
+iter_r fa (suc f) go c later iv body n s =
+  then_r (invoke_r fa (bytes "===") (n ∷ nothing ∷ []) s) (λ d s1.
+  then_r (not_r fa d s1) (λ g s2. decide_r g
+    (λ s3. then_r (field_r fa n 1 s3) (λ ev s4.
+      then_r (field_r fa n 2 s4) (λ sv s5.
         bind_view loop_view (go (for_ctx_r c ev) body s5) (λ nx. loop_next nx
-          (λ s6. then_r (invoke_r (bytes "iterate") (iv ∷ sv ∷ []) s6) (λ n2 s7. iter_r f go c later iv body n2 s7))
+          (λ s6. then_r (invoke_r fa (bytes "iterate") (iv ∷ sv ∷ []) s6) (λ n2 s7. iter_r fa f go c later iv body n2 s7))
           (λ w s6. (cond later (broke w) (value w), s6))))))
     (λ s3. (value nothing, s3)) s2))
 
 -- `for`: the iterable, `iterate` of it, then the iterations.
-abbrev pub for_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Bool → Res → Res → RState → Flow × RState
-for_r f go c later it body s =
-  then_r (go c it s) (λ iv s1. then_r (invoke_r (bytes "iterate") (iv ∷ []) s1) (λ n s2. iter_r f go c later iv body n s2))
+abbrev pub for_r : {S : Type 0} → Answers S → ℕ → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Bool → Res → Res → RState × S → Flow × (RState × S)
+for_r fa f go c later it body s =
+  then_r (go c it s) (λ iv s1. then_r (invoke_r fa (bytes "iterate") (iv ∷ []) s1) (λ n s2. iter_r fa f go c later iv body n s2))
 
 -- ---- `try` (#1637, #2091), plainly (ADR 0011): what each way out of a `try` part does
 
@@ -640,18 +646,18 @@ caught_r c y = record { names = RCtx.names c; in_loop = RCtx.in_loop c; target =
 -- program may catch goes to the catch block `h`; anything else leaves the `try` as it came: a throw no
 -- program may catch (a refusal, running out of fuel, the depth limit, #2240), a `break`, `continue` or
 -- `return`, or running out of reval's fuel.
-abbrev pub handled : Flow → RState → (Exception → RState → Flow × RState) → (Value → RState → Flow × RState) → Flow × RState
+abbrev pub handled : {S : Type 0} → Flow → RState × S → (Exception → RState × S → Flow × (RState × S)) → (Value → RState × S → Flow × (RState × S)) → Flow × (RState × S)
 handled (value v) s h k = k v s
 handled (threw y) s h k = cond (catchable y) (h y s) (threw y, s)
 handled other s h k = (other, s)
 
 -- After a body that gave `v`: the `else`'s value, if there is one, or `v`.
-abbrev pub else_r : (RCtx → Res → RState → Flow × RState) → RCtx → Value → List Res → RState → Flow × RState
+abbrev pub else_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Value → List Res → RState × S → Flow × (RState × S)
 else_r go c v [] s = (value v, s)
 else_r go c v (x ∷ xs) s = go c x s
 
 -- `try`'s body, its `catch` block and its `else`, if any (the head `KwCatch`).
-abbrev pub catch_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub catch_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 catch_r go c (body ∷ arm ∷ rest) s =
   let r = go c body s in
   handled r.0 r.1 (λ y s1. go (caught_r c y) arm s1) (λ v s1. else_r go c v rest s1)
@@ -661,33 +667,33 @@ catch_r go c other s = (threw unsupported, s)
 -- again, unless the block itself ends otherwise (its throw, `break`, `continue` or `return` wins). After a
 -- throw a program may catch, the block runs handling it, and `Base.rethrow()` throws it again; a throw no
 -- program may catch, or running out of fuel, leaves at once, as no handler sees it.
-abbrev pub after_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → Flow → RState → Flow × RState
+abbrev pub after_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → Flow → RState × S → Flow × (RState × S)
 after_r go c blk (threw y) s = cond (catchable y) (then_r (go (caught_r c y) blk s) (λ w s1. (threw y, s1))) (threw y, s)
 after_r go c blk starved s = (starved, s)
 after_r go c blk other s = then_r (go c blk s) (λ w s1. (other, s1))
 
 -- `try` with a `finally` (the head `KwFinally`): the `try` part, whose value is the whole's, then the block.
-abbrev pub finally_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+abbrev pub finally_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 finally_r go c (inner ∷ blk ∷ []) s = let r = go c inner s in after_r go c blk r.0 r.1
 finally_r go c other s = (threw unsupported, s)
 
 -- `the_exception` (the bare head `KwTry`): the value a catch block sees for the exception it handles, as eval's
 -- `the_exception_m` gives it (`rf.exception_value`, #2898), refused as it refuses: with no exception being
 -- handled (R1561, which lowering never makes), or one that has no value yet (R1563).
-abbrev pub the_exc_r : RCtx → RState → Flow × RState
+abbrev pub the_exc_r : {S : Type 0} → RCtx → RState × S → Flow × (RState × S)
 the_exc_r c s = elim (RCtx.caught c) [
-  | some y ↦ elim (rf.exception_value (seals_of (RState.process s)) y (defs_of (RState.process s))) [ | some v ↦ (value v, s) | none ↦ (threw (refused 1563), s) ]
+  | some y ↦ elim (rf.exception_value (seals_of (RState.process s.0)) y (defs_of (RState.process s.0))) [ | some v ↦ (value v, s) | none ↦ (threw (refused 1563), s) ]
   | none ↦ (threw (refused 1561), s)
 ]
 
 -- An inner node, by its head; `while` takes the fuel left.
-abbrev pub node_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCtx → Head → List Res → RState → Flow × RState
-node_r f go c h args s =
-  cond (same_head h Call) (call_r go c args s) (
+abbrev pub node_r : {S : Type 0} → Answers S → ℕ → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Head → List Res → RState × S → Flow × (RState × S)
+node_r fa f go c h args s =
+  cond (same_head h Call) (call_r fa go c args s) (
   cond (same_head h Block || same_head h Toplevel) (seq_r go c args s) (
   cond (same_head h (HeadToken AmpAmp)) (and_r go c args s) (
   cond (same_head h (HeadToken BarBar)) (or_r go c args s) (
-  cond (same_head h Comparison) (chain_r go c args s) (
+  cond (same_head h Comparison) (chain_r fa go c args s) (
   cond (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) (if_r go c args s) (
   cond (same_head h (HeadToken KwWhile)) (elim args [
       | [] ↦ (threw unsupported, s)
@@ -697,23 +703,23 @@ node_r f go c h args s =
   cond (same_head h (HeadToken KwBreak)) (break_r go c args s) (
   cond (same_head h (HeadToken KwContinue)) (jump_r continued c s) (
   cond (same_head h (HeadToken KwReturn)) (return_r go c args s) (
-  cond (same_head h Tuple) (tuple_r go c args s) (
-  cond (same_head h Ref) (ref_r go c args s) (
+  cond (same_head h Tuple) (tuple_r fa go c args s) (
+  cond (same_head h Ref) (ref_r fa go c args s) (
   cond (same_head h Curly) (curly_r go c args s) (
-  cond (same_head h (HeadToken Dot)) (dot_r go c args s) (
-  cond (same_head h StringLit) (string_r go c args s) (
+  cond (same_head h (HeadToken Dot)) (dot_r fa go c args s) (
+  cond (same_head h StringLit) (string_r fa go c args s) (
   cond (same_head h (HeadToken KwCatch)) (catch_r go c args s) (
   cond (same_head h (HeadToken KwTry)) (the_exc_r c s) (
   cond (same_head h (HeadToken KwFinally)) (finally_r go c args s) (
-  cond (same_head h Vect) (vect_r go c args s) (threw unsupported, s)))))))))))))))))))
+  cond (same_head h Vect) (vect_r fa go c args s) (threw unsupported, s)))))))))))))))))))
 
 -- Locals made undefined, as a block is entered.
-abbrev pub undefine : List ℕ → RState → RState
+abbrev pub undefine : {S : Type 0} → List ℕ → RState × S → RState × S
 undefine [] s = s
-undefine (k ∷ ks) s = undefine ks (with_locals (Affine.set (local_ix k) none (RState.locals s)) s)
+undefine (k ∷ ks) s = undefine ks (with_locals (Affine.set (local_ix k) none (RState.locals s.0)) s)
 
-abbrev pub set_local : ℕ → Value → RState → RState
-set_local k v s = with_locals (Affine.set (local_ix k) (some v) (RState.locals s)) s
+abbrev pub set_local : {S : Type 0} → ℕ → Value → RState × S → RState × S
+set_local k v s = with_locals (Affine.set (local_ix k) (some v) (RState.locals s.0)) s
 
 -- A typed global's assignment as a flow (#2351): the value assigned, not the converted one it holds, as
 -- Julia's `x = (y = 2.0)` with `global y::Int` gives `x` 2.0; or the conversion's exception.
@@ -722,40 +728,40 @@ typed_flow v (ok w) = value v
 typed_flow v (thrown e) = threw e
 
 -- A step's state at the newest version if `c` (a binding made, #2876).
-abbrev pub bind_moved : Bool → Flow × RState → Flow × RState
+abbrev pub bind_moved : {S : Type 0} → Bool → Flow × (RState × S) → Flow × (RState × S)
 bind_moved c r = (r.0, cond c (at_newest r.1) r.1)
 
 -- A global assigned, if its kind allows it; a typed one, its value converted (`rf.store_typed`, #2351). A new
 -- binding moves the state to the newest version, as the machine's frame (`ir.after_bind`, #2876).
-abbrev pub store_global : List ℕ → Value → RState → Flow × RState
-store_global x v s = bind_moved (fresh_main (RState.at s) x v (RState.process s)) (zoom process_lens (λ p. cond (assignable (find_at (RState.at s) x (globals_of p)))
+abbrev pub store_global : {S : Type 0} → List ℕ → Value → RState × S → Flow × (RState × S)
+store_global x v s = bind_moved (fresh_main (RState.at s.0) x v (RState.process s.0)) (zoom process_lens (λ p. cond (assignable (find_at (RState.at s.0) x (globals_of p)))
   (value v, pr.module_assign 0 x v p)
   (typed_flow v (rf.store_typed x v p).0, (rf.store_typed x v p).1)) s)
 
 -- `Core.declare_global` on `vs` (#3538), as the machine's `declare_global_m`: `nothing`, the module's binding
 -- declared (`Process.module_declare`); in Base while its source runs, nothing to do; any other call refused.
-abbrev pub declare_vals : List Value → RState → Flow × RState
+abbrev pub declare_vals : {S : Type 0} → List Value → RState × S → Flow × (RState × S)
 declare_vals vs s = elim (declare_args vs) [
-  | some a ↦ (value nothing, with_process (pr.module_declare a.0 a.1 a.2 (RState.process s)) s)
-  | none ↦ cond (base_declare vs (RState.process s)) (value nothing, s) (threw (refused 1503), s)
+  | some a ↦ (value nothing, with_process (pr.module_declare a.0 a.1 a.2 (RState.process s.0)) s)
+  | none ↦ cond (base_declare vs (RState.process s.0)) (value nothing, s) (threw (refused 1503), s)
 ]
 
 -- A top-level assignment's declaration (#3538), as lowering's `decl_emit` runs: `Main` read (`global_r`),
 -- `Core.declare_global(Main, :x, true)`, then `latestworld`, the state at the newest version. It takes no
 -- fuel, as the tree evaluator's (`Eval.declare_t`), so that both run the right side at the same fuel.
-abbrev pub declare_r : List ℕ → RCtx → RState → Flow × RState
-declare_r x c s = then_r (global_r (bytes "Main") c s) (λ m s1.
+abbrev pub declare_r : {S : Type 0} → Answers S → List ℕ → RCtx → RState × S → Flow × (RState × S)
+declare_r fa x c s = then_r (global_r fa (bytes "Main") c s) (λ m s1.
   then_r (declare_vals (m ∷ symbol x ∷ bool true ∷ []) s1) (λ u s2. (value nothing, at_newest s2)))
 
 -- Statements in order, their values dropped (#3538, layer 5, `Lower.stmts_l`).
-abbrev pub stmts_r : (Res → RState → Flow × RState) → List Res → RState → Flow × RState
+abbrev pub stmts_r : {S : Type 0} → (Res → RState × S → Flow × (RState × S)) → List Res → RState × S → Flow × (RState × S)
 stmts_r go [] s = (value nothing, s)
 stmts_r go (x ∷ xs) s = then_r (go x s) (λ v s1. stmts_r go xs s1)
 
 -- `v`'s value when it isn't a chain, with the declaration `d` where rc2 makes it (`Lower.place_tail_l`): a
 -- block's statements before its last, then its last the same way; a `let`'s first value, then `d`, then
 -- the binding and the body, as `reval` runs them; else `d`, then `v`.
-abbrev pub place_tail_r : (Res → RState → Flow × RState) → (RState → Flow × RState) → Res → RState → Flow × RState
+abbrev pub place_tail_r : {S : Type 0} → (Res → RState × S → Flow × (RState × S)) → (RState × S → Flow × (RState × S)) → Res → RState × S → Flow × (RState × S)
 place_tail_r go d (r_app f a) s = cond (block_head f) (then_r (stmts_r go (rspine f).1 s) (λ u s1. place_tail_r go d a s1))
   (then_r (d s) (λ u s1. go (r_app f a) s1))
 place_tail_r go d (init k v (block ids body)) s =
@@ -764,7 +770,7 @@ place_tail_r go d other s = then_r (d s) (λ u s1. go other s1)
 
 -- `v`'s value, with the declaration `d` where rc2 makes it (`Lower.place_l`): after a chain, which keeps
 -- its value; otherwise `place_tail_r`.
-abbrev pub place_r : (Res → RState → Flow × RState) → (RState → Flow × RState) → Res → RState → Flow × RState
+abbrev pub place_r : {S : Type 0} → (Res → RState × S → Flow × (RState × S)) → (RState × S → Flow × (RState × S)) → Res → RState × S → Flow × (RState × S)
 place_r go d r s = cond (chained r) (then_r (go r s) (λ w s1. then_r (d s1) (λ u s2. (value w, s2)))) (place_tail_r go d r s)
 
 -- ---- Destructuring (#436), in `destructure_node`'s order
@@ -777,76 +783,76 @@ state_vals (some v) = v ∷ []
 -- The patterns `qs` take the elements of `x` from position `i` on: `indexed_iterate` of it (with the
 -- state, after the first), the element its pair's `getfield` 1, and, when another pattern follows, the
 -- state its `getfield` 2. `unp` takes an element into its pattern.
-abbrev pub unpack_args_r : (Res → Value → RState → Flow × RState) → List Res → Value → ℕ → Option Value → RState → Flow × RState
-unpack_args_r unp [] x i st s = (value nothing, s)
-unpack_args_r unp (q ∷ qs) x i st s =
-  then_r (invoke_r (bytes "indexed_iterate") (x ∷ int i ∷ state_vals st) s) (λ p s1.
-  then_r (invoke_r (bytes "getfield") (p ∷ int 1 ∷ []) s1) (λ e s2.
+abbrev pub unpack_args_r : {S : Type 0} → Answers S → (Res → Value → RState × S → Flow × (RState × S)) → List Res → Value → ℕ → Option Value → RState × S → Flow × (RState × S)
+unpack_args_r fa unp [] x i st s = (value nothing, s)
+unpack_args_r fa unp (q ∷ qs) x i st s =
+  then_r (invoke_r fa (bytes "indexed_iterate") (x ∷ int i ∷ state_vals st) s) (λ p s1.
+  then_r (invoke_r fa (bytes "getfield") (p ∷ int 1 ∷ []) s1) (λ e s2.
   then_r (unp q e s2) (λ u s3. cond (is_empty qs) (value nothing, s3)
-    (then_r (invoke_r (bytes "getfield") (p ∷ int 2 ∷ []) s3) (λ sv s4. unpack_args_r unp qs x (sat_add i 1) (some sv) s4)))))
+    (then_r (invoke_r fa (bytes "getfield") (p ∷ int 2 ∷ []) s3) (λ sv s4. unpack_args_r fa unp qs x (sat_add i 1) (some sv) s4)))))
 
 -- A value assigned to a pattern's target, as `lower` finds it (`target_of`): a local, whose slot is
 -- one past its index, or a global.
-abbrev pub assign_target_r : LTarget → Value → RState → Flow × RState
+abbrev pub assign_target_r : {S : Type 0} → LTarget → Value → RState × S → Flow × (RState × S)
 assign_target_r (l_to_slot j) v s = (value nothing, set_local (j - 1) v s)
 assign_target_r (l_to_global md x) v s = then_r (store_global x v s) (λ w s1. (value nothing, s1))
 
 -- A pattern takes a value, with fuel for its depth: a local or a global (its target) is assigned it;
 -- any other pattern's parts (a tuple's) take its elements.
-abbrev pub unpack_r : ℕ → Res → Value → RState → Flow × RState
-unpack_r zero p v s = (starved, s)
-unpack_r (suc n) p v s = elim (target_of p) [
+abbrev pub unpack_r : {S : Type 0} → Answers S → ℕ → Res → Value → RState × S → Flow × (RState × S)
+unpack_r fa zero p v s = (starved, s)
+unpack_r fa (suc n) p v s = elim (target_of p) [
   | some t ↦ assign_target_r t v s
-  | none ↦ unpack_args_r (unpack_r n) (rspine p).1 v 1 none s
+  | none ↦ unpack_args_r fa (unpack_r fa n) (rspine p).1 v 1 none s
 ]
 
 -- Each pattern takes its value, in order.
-abbrev pub assign_each_r : (Res → Value → RState → Flow × RState) → List Res → List Value → RState → Flow × RState
+abbrev pub assign_each_r : {S : Type 0} → (Res → Value → RState × S → Flow × (RState × S)) → List Res → List Value → RState × S → Flow × (RState × S)
 assign_each_r unp (q ∷ qs) (w ∷ ws) s = then_r (unp q w s) (λ u s1. assign_each_r unp qs ws s1)
 assign_each_r unp qs ws s = (value nothing, s)
 
 -- The value evaluated once, and the patterns taking its elements in turn; the value its own.
-abbrev pub whole_r : (RCtx → Res → RState → Flow × RState) → (Res → Value → RState → Flow × RState) → RCtx → List Res → Res → RState → Flow × RState
-whole_r go unp c ps v s = then_r (go c v s) (λ x s1. then_r (unpack_args_r unp ps x 1 none s1) (λ u s2. (value x, s2)))
+abbrev pub whole_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → (Res → Value → RState × S → Flow × (RState × S)) → RCtx → List Res → Res → RState × S → Flow × (RState × S)
+whole_r fa go unp c ps v s = then_r (go c v s) (λ x s1. then_r (unpack_args_r fa unp ps x 1 none s1) (λ u s2. (value x, s2)))
 
 -- `p = v`: from a tuple literal of as many elements (and no assignment among them), its elements'
 -- values, then each pattern assigned, the value `Core.tuple` of them; otherwise `whole_r`.
-abbrev pub destructure_r : (RCtx → Res → RState → Flow × RState) → (Res → Value → RState → Flow × RState) → RCtx → Res → Res → RState → Flow × RState
-destructure_r go unp c p v s =
+abbrev pub destructure_r : {S : Type 0} → Answers S → (RCtx → Res → RState × S → Flow × (RState × S)) → (Res → Value → RState × S → Flow × (RState × S)) → RCtx → Res → Res → RState × S → Flow × (RState × S)
+destructure_r fa go unp c p v s =
   let ps = (rspine p).1 in
   elim (tuple_lit v) [
     | some vs ↦ cond (eqb (length vs) (length ps) && not (has_assign vs))
-        (then_vals (values_r go c vs s) (λ ws s1. then_r (assign_each_r unp ps ws s1) (λ u s2. invoke_r (bytes "tuple") ws s2)))
-        (whole_r go unp c ps v s)
-    | none ↦ whole_r go unp c ps v s
+        (then_vals (values_r go c vs s) (λ ws s1. then_r (assign_each_r unp ps ws s1) (λ u s2. invoke_r fa (bytes "tuple") ws s2)))
+        (whole_r fa go unp c ps v s)
+    | none ↦ whole_r fa go unp c ps v s
   ]
 
 -- ---- reval
 
-abbrev pub reval : ℕ → RCtx → Res → RState → Flow × RState
-reval zero c r s = (starved, s)
-reval (suc f) c (r_lit l) s = (elim (e.lit_value l) [ | ok v ↦ value v | thrown y ↦ threw unsupported ], s)
-reval (suc f) c (r_quoted x) s = (value (symbol x), s)
-reval (suc f) c (r_core x) s = (flow_of (core_name x), s)
-reval (suc f) c (slot k) s = (flow_of (local_r c k s), s)
-reval (suc f) c (global x) s = global_r x c s
-reval (suc f) c (set_slot k v) s = then_r (reval f c v s) (λ w s1. (value w, set_local k w s1))
-reval (suc f) c (set_global x v) s = then_r (place_r (reval f c) (declare_r x c) v s) (λ w s1. store_global x w s1)
-reval (suc f) c (block ids body) s = reval f c body (undefine ids s)
-reval (suc f) c (init k v (block ids body)) s = then_r (reval f c v s) (λ w s1. reval f c body (set_local k w (undefine ids s1)))
-reval (suc f) c (init k v body) s = then_r (reval f c v s) (λ w s1. reval f c body (set_local k w s1))
-reval (suc f) c (r_seq x y) s = then_r (reval f c x s) (λ w s1. reval f c y s1)
-reval (suc f) c (r_ssa_let x v body) s = then_r (reval f c v s) (λ w s1. reval f (with_ssa_r c x w) body s1)
-reval (suc f) c (r_ssa_ref x) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ (value w, s) | none ↦ (threw unsupported, s) ]
-reval (suc f) c void s = (value nothing, s)
-reval (suc f) c (loop later it body) s = for_r f (reval f) c later it body s
-reval (suc f) c (r_destructure p v) s = destructure_r (reval f) (unpack_r f) c p v s
-reval (suc f) c (take_slot k) s = (value nothing, set_local k (RCtx.elem c) s)
-reval (suc f) c (take_global x) s = then_r (store_global x (RCtx.elem c) s) (λ w s1. (value nothing, s1))
-reval (suc f) c r_elem s = (value (RCtx.elem c), s)
-reval (suc f) c (r_head h) s = node_r f (reval f) c h [] s
-reval (suc f) c (r_app g a) s = elim (rspine (r_app g a)).0 [
-    | r_head h ↦ node_r f (reval f) c h (rspine (r_app g a)).1 s
+abbrev pub reval : {S : Type 0} → Answers S → ℕ → RCtx → Res → RState × S → Flow × (RState × S)
+reval fa zero c r s = (starved, s)
+reval fa (suc f) c (r_lit l) s = (elim (e.lit_value l) [ | ok v ↦ value v | thrown y ↦ threw unsupported ], s)
+reval fa (suc f) c (r_quoted x) s = (value (symbol x), s)
+reval fa (suc f) c (r_core x) s = (flow_of (core_name x), s)
+reval fa (suc f) c (slot k) s = (flow_of (local_r c k s), s)
+reval fa (suc f) c (global x) s = global_r fa x c s
+reval fa (suc f) c (set_slot k v) s = then_r (reval fa f c v s) (λ w s1. (value w, set_local k w s1))
+reval fa (suc f) c (set_global x v) s = then_r (place_r (reval fa f c) (declare_r fa x c) v s) (λ w s1. store_global x w s1)
+reval fa (suc f) c (block ids body) s = reval fa f c body (undefine ids s)
+reval fa (suc f) c (init k v (block ids body)) s = then_r (reval fa f c v s) (λ w s1. reval fa f c body (set_local k w (undefine ids s1)))
+reval fa (suc f) c (init k v body) s = then_r (reval fa f c v s) (λ w s1. reval fa f c body (set_local k w s1))
+reval fa (suc f) c (r_seq x y) s = then_r (reval fa f c x s) (λ w s1. reval fa f c y s1)
+reval fa (suc f) c (r_ssa_let x v body) s = then_r (reval fa f c v s) (λ w s1. reval fa f (with_ssa_r c x w) body s1)
+reval fa (suc f) c (r_ssa_ref x) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ (value w, s) | none ↦ (threw unsupported, s) ]
+reval fa (suc f) c void s = (value nothing, s)
+reval fa (suc f) c (loop later it body) s = for_r fa f (reval fa f) c later it body s
+reval fa (suc f) c (r_destructure p v) s = destructure_r fa (reval fa f) (unpack_r fa f) c p v s
+reval fa (suc f) c (take_slot k) s = (value nothing, set_local k (RCtx.elem c) s)
+reval fa (suc f) c (take_global x) s = then_r (store_global x (RCtx.elem c) s) (λ w s1. (value nothing, s1))
+reval fa (suc f) c r_elem s = (value (RCtx.elem c), s)
+reval fa (suc f) c (r_head h) s = node_r fa f (reval fa f) c h [] s
+reval fa (suc f) c (r_app g a) s = elim (rspine (r_app g a)).0 [
+    | r_head h ↦ node_r fa f (reval fa f) c h (rspine (r_app g a)).1 s
     | other ↦ (threw unsupported, s)
   ]
-reval (suc f) c other s = (threw unsupported, s)
+reval fa (suc f) c other s = (threw unsupported, s)
