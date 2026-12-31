@@ -10,7 +10,9 @@ A test sees only `types`' public items. Three functions were private and are `pu
 with their contracts unchanged: `gsearch::next_at`, `gspecific::ms_run` and `show::push_bits`.
 
 The helpers that build types in a store (`put`, `tup`, `union`, `gput`, …) are
-[`types_testing`](../testing/README.md)'s.
+[`types_testing`](../testing/README.md)'s. A test that needs an empty store beside the builtin declarations
+opens both with its `check_types` (#1214). One that declares types of its own calls `builtins()`, and so
+does one whose proof needs to know that the store starts empty: `check_types` doesn't promise that.
 
 ## What it checks
 
