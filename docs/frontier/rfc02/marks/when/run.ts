@@ -1,5 +1,5 @@
 // Export each signature into its own scratch project, then try the path generator.
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, rmSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const dir = import.meta.dir, u = resolve(dir, "../../unknown-inputs");
@@ -55,6 +55,7 @@ async function test(i:number) {
     for (const s of readdirSync(u)) if (s.endsWith(".ts") || s==="src" || s==="base") cpSync(u+"/"+s,stage+"/"+s,{recursive:true});
     cpSync(root+"/project/antt-project.json",stage+"/antt-project.json");
     cpSync(shared+"/src/ProbeImage.antt",stage+"/src/ProbeImage.antt");
+    for (const m of ["Candidate", "Whole"]) rmSync(stage+"/src/"+m+".antt",{force:true});
     const lib = stage+"/src/Lib.antt";
     writeFileSync(lib,read(lib)+"pub mod ProbeImage\n");
     why = await run("flatten",["bun","flatten.ts","--image","ProbeImage","--dispatch","--shapes","--batch-tests","--float-terms","--source",file,"--line",line,"--types",process.env.TYPES ?? (shape || types!),"--",name,"Candidate"]);

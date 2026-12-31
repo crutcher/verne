@@ -43,6 +43,8 @@ export function nice(t: T): T {
   t = { op: t.op, args: t.args.map(nice) };
   const [a, b] = t.args;
   if (t.op === "apply" && a!.op === "elim" && /^false\(λ (\S+) (\S+)\(\2\)\)\|true\(λ (\S+) (\S+)\(\3\)\)$/.test(a!.args.slice(1).map(shape).join("|"))) return { op: "cond", args: [a!.args[0]!, ...t.args.slice(1)] };
+  // a test with two plain answers, such as not
+  if (t.op === "elim" && t.args.length === 3 && b!.op === "false" && t.args[2]!.op === "true" && b!.args.length === 1 && t.args[2]!.args.length === 1 && !b!.args[0]!.op.startsWith("λ")) return { op: "cond", args: [a!, t.args[2]!.args[0]!, b!.args[0]!] };
   if (t.op === "elim" && a!.op === "compare") {
     const [x, y] = a!.args as [T, T];
     const by = t.args.slice(1).map(shape).join(" ");

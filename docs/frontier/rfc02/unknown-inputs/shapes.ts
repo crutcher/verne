@@ -32,7 +32,9 @@ function patterns(types: string[]) {
       return [ty, `bits ${ty} ${value ?? variable(key)}`];
     }
     if (t === "Module") return [named(t), `def ${named(t)} ${value ?? variable(key)}`];
-    if (t === "Symbol") return [named(t), "S.sym " + variable(key, "List ℕ")];
+    if (t === "Symbol") // a suffix is its length in bytes
+      return [named(t), "S.sym " + (value === undefined ? variable(key, "List ℕ")
+        : "[ " + Array.from({length:Number(value)}, (_, i) => variable(key + "_" + i)).join(", ") + " ]")];
     const fn = /^typeof\((\w+)\)$/.exec(t);
     if (fn || t === "Colon") {
       const ty = named(fn ? "typeof⟨" + fn[1] + "⟩" : t);
