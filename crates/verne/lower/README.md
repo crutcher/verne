@@ -973,7 +973,8 @@ proving them doesn't prove the crate again (#3266).
   and `env`'s state as that leaves it (`proofs/Answered.antt`).
 - **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
   top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
-  `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives
+  `include` on one string literal) when the name still holds the current module's own
+  `Base.IncludeInto` (#3029). `advance` gives
   `Going::Needs(Load::File(path), statement, r, p)`, and the host runs the file in process `p`, then goes on
   with `resume(r, w, q)`, `w` the file's last value and `q` the process it left. It also stops before each
   top-level `using` or `import` that names a package not loaded (layer 6b; #3208 for `using P: x`, `import P`,
@@ -982,11 +983,13 @@ proving them doesn't prove the crate again (#3266).
   loads the package, and `after_load(&l, statement, r)` puts the statement back to run again and find it (`rn.again`;
   `lemmas/Pause.antt`'s `reverse-again_kids` relates the code's order to the spec's). Each step keeps what
   `whole_in` (`specs/Run.antt`) says is left, an `Until`: the program's end, or the next `include` and what
-  follows it (`proofs/Loading.antt`), and `whole_of`, with the `include` run as any other statement, as
+  follows it (`proofs/Advance.antt`), and `whole_of`, with the `include` run as any other statement, as
   before. `put_back` hands a host that doesn't load the statement back. The test `includes_run_as_inlined`
   serves six programs' files from memory on both roots, 1, 7 and 10^6 moves at a time: in Main, in a
   module's body, nested, a file that throws, two on a line, and none in a `baremodule`; each does what the
-  program with the files' text in place of its `include`s does. Through a binding, `advance_to` hands on what it heard of what
+  program with the files' text in place of its `include`s does. `include_requests_follow_the_binding`
+  starts with Base and logs each request, including after a change of binding. Other values, and
+  missing names, go to ordinary evaluation. Through a binding, `advance_to` hands on what it heard of what
   `whole_in` says is left (`TakenIn`, `lemmas/Pause.antt`: `whole_in` doesn't depend on the trace), as
   `Taken` does of `whole_of`; `take_trace` likewise. `resume_at(fuel, r, w, q)` is `resume` with the fuel
   given (`rn.resumed`'s `running_l`), for a host that keeps only the `Running`, and `child(&r)` the top-level
