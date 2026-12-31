@@ -61,13 +61,13 @@ R1507, and eval then runs the method dispatch finds for Base's function on those
 (`deferred`): the prelude's rc1 method, when it has one. A call the host can answer never reaches it.
 A stand-in builtin also refuses with R1507 where rc1's method for its arguments is one the prelude gives
 (`builtins::prelude_call`: `findfirst`/`findlast(f, ::Tuple)`, `reverse(::Tuple)`); any other refusal
-stands. A name Base's source binds that Base exports (`isnothing`) is seen from Main, so the prelude binds
-such a name only with every one of rc1's methods for it: a missing method would be a `MethodError` where
-rc1 answers.
+stands. For an export with missing methods the generated table in
+`eval/src/prelude_methods.rt` keeps calls that may need them refused (#3031).
+Regenerate that table with the prelude after changing its pins.
 
 **Adding a method.** Copy rc1's lines with their pin into the file named after rc1's, rerun the generator,
-and add a conformance program that reaches it. A block that can't be rc1's text verbatim doesn't go here
-until Verne runs that text.
+and add a conformance program that reaches it. The Float64 specialization
+below also checks its kernel inputs against their pins (#1541).
 
 | Block | rc1 | Reached by |
 |---|---|---|
@@ -95,3 +95,42 @@ until Verne runs that text.
 | `checked_abs` … `mul_with_overflow` and `checked_pow` of a `BigInt` | `base/gmp.jl:854-866`, `:869-871` | rc1's methods for `BigInt`, so that a `BigInt` never meets `checked.jl`'s generic fallbacks, which would answer otherwise |
 | `struct IOError <: Exception` (its message, a `String`, and its `code::Int32`; Base doesn't export it) | `base/libuv.jl:86-90` | `Base.IOError(msg, code)` (#2416), the exception a failed write raises. `throw` of Base's instance is base's `Exception::IOError` (`reflect::base_exception`), a catch sees Base's instance again (`reflect::io_instance`), and the cli writes it uncaught as rc2's `showerror` does (`base/libuv.jl:92-98`: `IOError: ` and the message, and for `UV_ENOENT` with a `~` in the message the hint about shells). Conformance `run/base_ioerror.jl`, `reports/ioerror_uncaught.jl`, `ioerror_tilde_hint.jl`, `ioerror_tilde_other_code.jl` |
 | `Base.Sys`: `const ARCH` (`base/sysinfo.jl:92`, by the reference binding's `jl_get_ARCH`); `const WORD_SIZE = Core.sizeof(Int) * 8` (`base/sysinfo.jl:107`, eval's `Core.sizeof`: 64); `export KERNEL, …`, `const KERNEL`, `isunix(os::Symbol)`, `islinux`, `isbsd`, `isfreebsd`, `isopenbsd`, `isnetbsd`, `isdragonfly`, `iswindows`, `isapple`, `isjsvm` of a `Symbol`; and each predicate of no arguments, expanded | `base/osinfo.jl:4-15`, `:22`, `:29-43`, `:51`, `:64`, `:78`, `:92`, `:106`, `:120`, `:128`, `:136`, `:147`; `:171` expanded | `Sys.iswindows()`, `Sys.isapple()`, `Sys.KERNEL`, … (#3152): the jll packages' first statements, R4119 before. `KERNEL` by the reference binding's `jl_get_UNAME`. A call of one no method applies to is refused (R1583): rc1's has BinaryPlatforms' methods too. `detectwsl` (it reads files) isn't here. Conformance `run/base_sys_predicates.jl`, `unsupported/base_sys_no_method.jl`; `WORD_SIZE` in `run/core_sizeof.jl` |
+
+## Float64 sine and cosine (#4031)
+
+`base/trig.jl` pins the public methods and coefficients of v1.14.0-rc2,
+ca0c5c992f. `trig_kernels.jl` pins the four kernel bodies and the
+two-constant reducer. Only the public methods bind names. For these two
+methods `prelude_trig.ts` specializes the Float64 branches by hand, folds
+the tiny cutoffs and inlines the pinned kernel expressions. It expands
+each Horner call from the last coefficient using the map below (#1541).
+The other numeric methods stay unheld. Replace this step when Math and
+generated tuple evalpoly run. The pins check the input text. The sweep
+checks the resulting arithmetic on samples.
+
+Below Float64(pi)/4 the scalar kernels run. High words 0x3fe921fc through
+0x3ff921fa of the magnitude take the two-constant reduction with n = ±1.
+Outside these intervals NaNs pass through and the remaining calls reach
+the missing Math binding. This excludes equality at the first cutoff.
+
+Run from the root with a fresh directory D and the reference Julia.
+```sh
+p=crates/verne/lower/prelude
+bun tools/typescript/src/prelude_trig.ts < "$p/base/trig.jl" > "$D/impl.jl"
+tools/shell/probe.sh --mem 1G tools/shell/julia_probe.sh --threads=1 "$p/sweep.jl" "$D/impl.jl"
+```
+
+The map gives mismatch counts after changing one fused Horner step to two
+roundings in a million samples of its range on x86-64 with FMA at -O1.
+Zero means either in this sample. Sites run in emitted order. Each label
+names the addend from special/trig.jl.
+
+| Call | Line | Fused sites and mismatches |
+|---|---|---|
+| sine | 78 | DS3 0, DS5 0, DS2 1 |
+| sine after reduction | 137 | DC2 0, DC5 0, DC1 39, DC4 0 |
+| cosine | 145 | DC2 0, DC5 0, DC1 39, DC4 0 |
+| cosine after reduction | 71 | DS3 1, DS5 0, DS2 4 |
+
+At special/rem_pio2.jl:52–54 each multiplier is ±1. The products are exact,
+so all three sites use subtraction and either rounding gives the same bits.
