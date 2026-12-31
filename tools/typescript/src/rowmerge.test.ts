@@ -142,6 +142,47 @@ test("both sides add one section: its further rows join the table; other prose t
   expect(added(lines(), lines("", "theirs says")).left).toBe(1);
 });
 
+/** `rows` under the table's header, merged by git and then settled. */
+function threeTables(base: string[], ours: string[], theirs: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), "rowmerge-move-"));
+  try {
+    for (const [name, rows] of [["base", base], ["ours", ours], ["theirs", theirs]] as const) {
+      writeFileSync(join(dir, name), [...rows, ""].join("\n"));
+    }
+    return mergeThree(join(dir, "base"), join(dir, "ours"), join(dir, "theirs"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a move of which git took half leaves the conflict: no row doubled, no removal undone (#4444)", () => {
+  const rows = (...r: string[]) => table(...r.map((x) => row(x[0]!, x.slice(1))));
+  for (const [base, ours, theirs] of [
+    [["a1", "b1", "c1", "d1"], ["b2", "c1", "a1", "d1"], ["b1", "c1", "d1", "a1"]],
+    [["a1", "b1", "c1", "d1"], ["b2", "c1", "a3", "d1"], ["b1", "c1", "d1", "a4"]],
+    [["a1", "b1", "c1"], ["b2", "c1", "a1"], ["b1", "c1"]],
+  ]) {
+    expect(threeTables(rows(...base!), rows(...ours!), rows(...theirs!)).left).toBe(1);
+  }
+});
+
+test("a row that one side removed and the other moved and changed stays a conflict (#4444)", () => {
+  const rows = (...r: string[]) => table(...r);
+  const got = threeTables(rows(row("a"), row("b")), rows(row("b"), row("o")), rows(row("b"), row("a", "theirs")));
+  expect(got).toMatchObject({ left: 1, resolved: 0 });
+});
+
+test("a row that ours has in another section doesn't go missing from the one theirs adds it to (#4444)", () => {
+  const under = (name: string, ...rows: string[]) => ["", `## ${name}`, "", ...table(...rows.map((r) => row(r)))];
+  const text = [...markers([...under("B", "x"), ...under("A", "a")], [], under("A", "a", "x")), ""].join("\n");
+  expect(resolveMarkers(text).left).toBe(1);
+});
+
+test("a row doesn't land in a second table of the same header (#4444)", () => {
+  const text = [...table(row("a")), ...markers([row("o"), "", ...table(row("p"))], [], [row("t")]), ""].join("\n");
+  expect(resolveMarkers(text).left).toBe(1);
+});
+
 describe("a list of modules (#4444)", () => {
   const merged = (ours: string[], theirs: string[], above: string[] = [], below = "") =>
     resolveMarkers([...above, ...markers(ours, [], theirs), below].join("\n"));
@@ -170,6 +211,12 @@ describe("a list of modules (#4444)", () => {
     const got = merged(["pub mod A", "-- ours."], ["pub mod B", "-- theirs."], [], "pub mod C");
     expect(got.text).toBe("pub mod A\npub mod B\n-- ours.\npub mod C");
     expect(got.notes).toEqual(["two comments above the same lines; kept ours, dropped theirs: -- theirs."]);
+  });
+
+  test("a blank line doesn't part a comment from its module", () => {
+    const got = merged(["-- ours.", "pub mod A"], ["-- theirs.", "", "pub mod A"]);
+    expect(got.text).toBe(lines("-- ours.", "pub mod A"));
+    expect(got.notes).toHaveLength(1);
   });
 
   test("a module that would be listed twice leaves the conflict", () => {
@@ -202,6 +249,15 @@ function side(rand: () => number, base: string[], says: string, pool = "n"): str
     else if (r < 0.8) out.push(row(name, rand() < 0.3 ? "same" : says));
   }
   add();
+  return out;
+}
+
+/** `rows` with one of them put elsewhere, now and then. */
+function moved(rand: () => number, rows: string[]): string[] {
+  if (rows.length < 2 || rand() > 0.4) return rows;
+  const out = [...rows];
+  const [one] = out.splice(Math.floor(rand() * out.length), 1);
+  out.splice(Math.floor(rand() * (out.length + 1)), 0, one!);
   return out;
 }
 
@@ -252,18 +308,18 @@ test("made-up tables: no row is lost or doubled, and what both sides changed sta
   }
   expect(settled).toBeGreaterThan(5000);
   expect(left).toBeGreaterThan(5000);
-});
+}, 120_000);
 
 test("made-up tables through git: a merge without a conflict left holds each row once, as three-way merge says (#4444)", () => {
   const dir = mkdtempSync(join(tmpdir(), "rowmerge-rows-"));
   let settled = 0;
   try {
-    for (let seed = 0; seed < 300; seed++) {
+    for (let seed = 0; seed < 1500; seed++) {
       const rand = random(seed);
       const base = Array.from({ length: 2 + Math.floor(rand() * 8) }, (_, i) => row(`b${i}`));
       // New names differ by side: git itself takes two rows of one name that stand at different places.
-      const ours = side(rand, base, "ours", "o");
-      const theirs = side(rand, base, "theirs", "t");
+      const ours = moved(rand, side(rand, base, "ours", "o"));
+      const theirs = moved(rand, side(rand, base, "theirs", "t"));
       const want = expected(base, ours, theirs);
       for (const [name, rows] of [["base", base], ["ours", ours], ["theirs", theirs]] as const) {
         writeFileSync(join(dir, name), [...table(...rows), ""].join("\n"));
@@ -278,8 +334,8 @@ test("made-up tables through git: a merge without a conflict left holds each row
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  expect(settled).toBeGreaterThan(20);
-});
+  expect(settled).toBeGreaterThan(100);
+}, 120_000);
 
 function git(cwd: string, ...args: string[]): { status: number; out: string } {
   const run = spawnSync("git", args, { cwd, encoding: "utf8" });

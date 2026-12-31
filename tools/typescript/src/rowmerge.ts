@@ -18,8 +18,14 @@
 //   once. A row that both changed differently, or one removed and the other changed, is a conflict, as
 //   are rows that a side put in another order.
 //
-// Anything else is left as git wrote it, for a person, and so is a conflict whose resolution would put
-// a row twice into one table or under another heading or header than its side had it. A row file whose rows must stay in key order (`ORDERED`: the refusal
+// Anything else is left as git wrote it, for a person. So is a conflict whose resolution, seen in the
+// whole file, would leave a row or a module twice, bring a side's row into another table than that side
+// had it in, or drop a row whose first cell some table still has. Git can take one half of a move by
+// itself, so the driver also compares the three files: where a row that the base names once was changed
+// by both sides, or removed by one and changed by the other, or the result doesn't hold the three-way
+// merge of that row, every conflict stays (`--resolve` and `restack.ts`, which have only the markers,
+// can't check this). Lines that git merges without a conflict are
+// git's: it can list one first cell twice. A row file whose rows must stay in key order (`ORDERED`: the refusal
 // registry, by code) is sorted after a clean merge, since keeping both sides puts theirs after ours.
 //
 // `.gitattributes` gives the row files `merge=rows`. A clone runs this for them once `--install` has
@@ -149,7 +155,7 @@ export function bothAdded(c: Conflict, dedupe = true): string[] | null {
     return added === null ? null : [...prefix, ...follow(ours, added), ...suffix];
 }
 
-/** A comment and the modules below it; `gap` is the blank lines above. Either part may be empty. */
+/** A comment and the modules below it, blank lines between them included; `gap` is the blank lines above. */
 interface Group {
     gap: string[];
     comment: string[];
@@ -165,8 +171,8 @@ function groups(lines: string[]): Group[] {
     };
     for (const line of lines) {
         if (line.trim() === "") {
-            if (now.comment.length + now.mods.length > 0) next();
-            now.gap.push(line);
+            if (now.mods.length > 0) next();
+            (now.comment.length > 0 ? now.comment : now.gap).push(line);
         } else if (COMMENT.test(line)) {
             if (now.mods.length > 0) next();
             now.comment.push(line);
@@ -191,9 +197,10 @@ function moduleList(c: Conflict, before: string[], next: string, notes: string[]
     if (base.length !== 0 || ![...ours, ...theirs].every(listed) || ![...ours, ...theirs].some((l) => MODULE.test(l))) {
         return null;
     }
+    const words = (g: Group) => g.comment.filter((line) => line.trim() !== "").join("\n");
     const comments = new Map<string, string>();
     for (const g of groups([...before, ...prefix, ...ours])) {
-        for (const m of g.mods) comments.set(m, g.comment.join("\n"));
+        for (const m of g.mods) comments.set(m, words(g));
     }
     const have = new Set(ours.filter((line) => MODULE.test(line)));
     // A comment at ours' end with a module below the conflict heads that module, so it stays next to it.
@@ -205,13 +212,13 @@ function moduleList(c: Conflict, before: string[], next: string, notes: string[]
     const added: string[] = [];
     const yours = groups(theirs);
     yours.forEach((g, i) => {
-        const said = g.comment.join("\n");
+        const said = words(g);
         if (g.mods.length === 0) {
             if (tail.length > 0 && i === yours.length - 1) {
-                if (said !== last!.comment.join("\n")) {
+                if (said !== words(last!)) {
                     notes.push(`two comments above the same lines; kept ours, dropped theirs: ${g.comment.join(" ")}`);
                 }
-            } else if (said === "" || !mine.some((m) => m.comment.join("\n") === said)) {
+            } else if (said === "" || !mine.some((m) => words(m) === said)) {
                 added.push(...g.gap, ...g.comment);
             }
             return;
@@ -375,72 +382,100 @@ function blocks(lines: string[]): (string | Block)[] {
     return out;
 }
 
-/** For each table row of a file: the heading above it and its table's header, and whether its table has its first cell again. */
-function places(lines: string[]): ({ place: string; twice: boolean } | undefined)[] {
-    const out: ({ place: string; twice: boolean } | undefined)[] = new Array(lines.length);
+interface Place {
+    /** The heading above, the table's header, and how many such tables came before. */
+    table: string;
+    /** Another row of the table has the same first cell. */
+    twice: boolean;
+}
+
+/** Where each table row of a file stands. */
+function places(lines: string[]): (Place | undefined)[] {
+    const out: (Place | undefined)[] = new Array(lines.length);
+    const tables = new Map<string, number>();
     let heading = "";
     for (let i = 0; i < lines.length; i++) {
         if (HEADING.test(lines[i]!)) heading = lines[i]!;
         if (!lines[i]!.startsWith("|")) continue;
         let end = i;
         while (end < lines.length && lines[end]!.startsWith("|")) end++;
-        const header = DIVIDER.test(lines[i + 1] ?? "") ? lines[i]! : "";
+        const kind = `${heading}\n${DIVIDER.test(lines[i + 1] ?? "") ? lines[i]! : ""}`;
+        const nth = tables.get(kind) ?? 0;
+        tables.set(kind, nth + 1);
         const seen = new Map<string, number>();
         for (let j = i; j < end; j++) seen.set(firstCell(lines[j]!), (seen.get(firstCell(lines[j]!)) ?? 0) + 1);
         for (let j = i; j < end; j++) {
+            if (DIVIDER.test(lines[j]!)) continue;
             const key = firstCell(lines[j]!);
-            out[j] = { place: `${heading}\n${header}`, twice: key !== "" && !DIVIDER.test(lines[j]!) && seen.get(key)! > 1 };
+            out[j] = { table: `${kind}\n${nth}`, twice: key !== "" && seen.get(key)! > 1 };
         }
         i = end - 1;
     }
     return out;
 }
 
+/** A file as lines, with each block's range in it, and each table row's place. */
+function laid(parts: (string | Block)[], of: (block: Block, k: number) => string[]) {
+    const lines: string[] = [];
+    const range = new Map<number, [number, number]>();
+    parts.forEach((part, k) => {
+        if (typeof part === "string") {
+            lines.push(part);
+            return;
+        }
+        const from = lines.length;
+        lines.push(...of(part, k));
+        range.set(k, [from, lines.length]);
+    });
+    const at = places(lines);
+    const rows = new Map<string, Set<string>>();
+    at.forEach((p, i) => {
+        if (p) (rows.get(lines[i]!) ?? rows.set(lines[i]!, new Set()).get(lines[i]!)!).add(p.table);
+    });
+    return { lines, range, at, rows };
+}
+
 /**
- * The conflicts whose resolution would double a row or a module, or move a row to another table: each row
- * that a resolution brings must stand once in its table, under the heading and header that its side had it
- * under. `file(k)` is the file with block `k`'s lines replaced by `of(k)`.
+ * The resolutions not to take, by what the whole file would be with them. A row that a resolution has
+ * must be alone under its first cell in its table, and a new one in a table where its side had it. A row
+ * that it drops must leave no row of its first cell anywhere: a side may have moved it. Where both sides
+ * only added, every row of each side must still be in its table. A module that it brings is listed once.
  */
 function unsound(parts: (string | Block)[], done: Map<number, string[]>): number[] {
-    const file = (of: (block: Block, k: number) => string[]) => parts.flatMap((p, k) => (typeof p === "string" ? [p] : of(p, k)));
-    const result = file((b, k) => done.get(k) ?? b.sides?.ours ?? b.raw);
-    const at = places(result);
-    const had = new Map<string, Set<string>>();
-    for (const side of ["ours", "theirs"] as const) {
-        const lines = file((b) => b.sides?.[side] ?? b.raw);
-        places(lines).forEach((p, i) => {
-            if (p) (had.get(lines[i]!) ?? had.set(lines[i]!, new Set()).get(lines[i]!)!).add(p.place);
-        });
-    }
+    const result = laid(parts, (b, k) => done.get(k) ?? b.sides?.ours ?? b.raw);
+    const sides = (["ours", "theirs"] as const).map((side) => laid(parts, (b) => b.sides?.[side] ?? b.raw));
+    const names = new Set(result.lines.filter((_, i) => result.at[i]).map(firstCell));
     const times = new Map<string, number>();
-    for (const line of result) {
+    for (const line of result.lines) {
         const m = MODULE.exec(line)?.[0];
         if (m) times.set(m, (times.get(m) ?? 0) + 1);
     }
-    const bad: number[] = [];
-    let start = 0;
-    parts.forEach((part, k) => {
-        if (typeof part === "string") {
-            start++;
-            return;
-        }
-        const length = (done.get(k) ?? part.sides?.ours ?? part.raw).length;
-        if (done.has(k)) {
-            const old = new Set(part.sides!.base);
-            for (let i = start; i < start + length; i++) {
-                const line = result[i]!;
-                if (old.has(line)) continue;
-                const m = MODULE.exec(line)?.[0];
-                const row = at[i];
-                if ((m && times.get(m)! > 1) || (row && !DIVIDER.test(line) && (row.twice || !had.get(line)?.has(row.place)))) {
-                    bad.push(k);
-                    break;
-                }
+    const sound = (k: number, block: Block): boolean => {
+        const [from, to] = result.range.get(k)!;
+        const old = new Set(block.sides!.base);
+        const here = new Set<string>();
+        for (let i = from; i < to; i++) {
+            const line = result.lines[i]!;
+            const row = result.at[i];
+            if (row) {
+                here.add(firstCell(line));
+                if (row.twice || (!old.has(line) && !sides.some((s) => s.rows.get(line)?.has(row.table)))) return false;
             }
+            const m = MODULE.exec(line)?.[0];
+            if (m && !old.has(line) && times.get(m)! > 1) return false;
         }
-        start += length;
-    });
-    return bad;
+        const dropped = (line: string) => ROW.test(line) && !DIVIDER.test(line) && !here.has(firstCell(line));
+        if (block.sides!.base.some((line) => dropped(line) && names.has(firstCell(line)))) return false;
+        if (bothAdded(block.sides!) === null) return true;
+        return sides.every((side) => {
+            const [a, b] = side.range.get(k)!;
+            return side.lines.slice(a, b).every((line, i) => {
+                const row = side.at[a + i];
+                return !row || result.rows.get(line)?.has(row.table) === true;
+            });
+        });
+    };
+    return [...done.keys()].filter((k) => !sound(k, parts[k] as Block));
 }
 
 /**
@@ -475,6 +510,33 @@ export function resolveMarkers(text: string): { text: string; resolved: number; 
     return { text: out.join("\n"), resolved: done.size, left: all - done.size, notes: [...said.values()].flat() };
 }
 
+/** A text's table rows by first cell; `null` where several rows have it. */
+function named(text: string): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    for (const line of text.split("\n")) {
+        if (!ROW.test(line) || DIVIDER.test(line)) continue;
+        const key = firstCell(line);
+        out.set(key, out.has(key) ? null : line);
+    }
+    return out;
+}
+
+/**
+ * Whether a row that the base names once (and each side at most once) rules out the merged text: the two
+ * sides changed it differently, removing included, or `merged` (given once no conflict is left in it)
+ * doesn't hold what the three-way merge of that one row gives.
+ */
+function contested(base: string, ours: string, theirs: string, merged: string | null): boolean {
+    const [b, o, t] = [named(base), named(ours), named(theirs)];
+    const got = merged === null ? null : named(merged);
+    return [...b].some(([key, was]) => {
+        const [mine, yours] = [o.get(key), t.get(key)];
+        if (was === null || key === "" || mine === null || yours === null) return false;
+        if (mine !== was && yours !== was && mine !== yours) return true;
+        return got !== null && got.get(key) !== (mine === was ? yours : mine);
+    });
+}
+
 /** Three versions of a file merged: git's own merge, then each conflict settled that can be. */
 export function mergeThree(
     base: string,
@@ -491,7 +553,12 @@ export function mergeThree(
     if (run.status === 0) {
         return { text: run.stdout, resolved: 0, left: 0, notes: [] };
     }
-    return resolveMarkers(run.stdout);
+    const merged = resolveMarkers(run.stdout);
+    const read = (path: string) => readFileSync(path, "utf8");
+    if (merged.resolved > 0 && contested(read(base), read(ours), read(theirs), merged.left === 0 ? merged.text : null)) {
+        return { text: run.stdout, resolved: 0, left: merged.left + merged.resolved, notes: [] };
+    }
+    return merged;
 }
 
 // A commit from before this tool has no file to run, so the driver falls back to git's own merge
