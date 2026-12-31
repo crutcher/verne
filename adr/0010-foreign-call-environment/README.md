@@ -229,5 +229,6 @@ The four options of #2473:
 | [0006](0006-halt-or-run.md) | A foreign call halts or runs; the recursion calls the binding in place, the machine through a request record | 1; case 0002 |
 | [0007](0007-pointer-model.md) | A `Ptr` is a store handle, a byte offset and its type, given an address only on an integer cast; a ccall's pointer operand is a buffer in the request | 2; cases 0004, 0005 |
 | [0008](0008-world-age-renaming.md) | World ages are kept up to a strictly increasing renaming: where the version advances and in what order, not by how much | cases 0001, 0005 |
+| [0009](0009-own-entries.md) | An entry eval answers itself gives no number of its own that depends on handles or versions: such a number is the binding's answer, in every evaluator | 1; case 0007 |
 
 Still to come, each a case here: the I/O treatment, and the form of `Reenter`.
