@@ -1,7 +1,7 @@
 # RFC 15: When two runs are the same, and how we prove it
 
 > **Verdict: open, for comment.** Text only; no running work waits for it. Tracking issue: #4035. It builds on #3908, #3915,
-> #3963 and RFC 10 (#2922). **Everything else that we want to look at is in the [research map](../reviews/15/README.md)**, each
+> #3963 and RFC 10 (#2922). **Everything else that we want to look at is in the [research map](../reviews/15/README.md)** (its short version: [what we do with it](../reviews/15/USES.md)), each
 > with a first experiment.
 
 *31 December 2026, against `main` at `0ec2cc4796`. "Julia" is 1.14.0-rc2. **Proved**: AnTT accepted it, no holes. **Ran**: seen

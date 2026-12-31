@@ -4,6 +4,8 @@
 few things and starts small. This page keeps the whole field, so that nothing gets lost while we start small. It decides
 nothing. The epic #4035 has a box for each entry, and says what would make us take it up.*
 
+**Start with [what we do with it](USES.md):** the uses in order, what the first trials showed, and what to build next.
+
 ## How to read it
 
 Two runs are **related** if they hold the same, up to a map from the output's numbers to the input's. A **pass** rewrites a
