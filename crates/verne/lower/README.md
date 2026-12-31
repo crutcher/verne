@@ -711,7 +711,21 @@ without a warning.
 `run::lower_in` borrows the bindings of the module that a statement runs in. Scope resolution
 looks for a name in them only for a possible soft-scope warning (`scopes::Known`). Closure
 naming sees all the bindings. Each lookup can still scan the whole slice. Callers with two
-lists of names can use `run::lower_stmt_warns`, which shares the same lowering code.
+lists of names can use `run::lower_stmt_warns`, which shares the same lowering code. Both give a
+`run::Lowered` (`code`, `bodies`, `warns`, `defines`, `naming`).
+
+**The front phases as types (#4054, layer 2; ADR 0013; `specs/Phases.antt`).** Each phase and pass is a
+unit type with one `run`, whose contract is one spec function:
+- `ExpanderPhase::run(e)` (`ph.expander`) is the source step (`source`); `to_expr` calls it. Its result is
+  an `Expanded`, which only it makes outside this crate. The module step, `in_module`, is still applied
+  per statement by the drivers that run a module's source, and the statement runner still takes `Expr`:
+  `lower_in` and `lower_stmt_warns` wrap a statement of an expanded program with the crate's own
+  `Expanded::within`.
+- `run::LowererPhase::run(known, others, g, k, e)` (`ph.lowerer`) calls `DesugarLowererPass::run`
+  (`ds.desugar`), `ScopeLowererPass::run` (`sc.resolve`), `ClosureLowererPass::run` (`cl.named`, only when
+  the statement defines something) and `LinearizeLowererPass::run` (`lw.lower_at`, `lw.defs_at`), then
+  numbers the code. `ph.lowerer` is `Run`'s functions gathered (`rn.lower_stmt`, `rn.stmt_bodies`,
+  `rn.stmt_warns`, `rn.stmt_gen`), so `lower-refines` is stated once, over their composition.
 
 **Base's own source (#2065, `specs/BaseSource.antt`).** `base_source::run_base` runs a file of Julia source
 as Base's, from a new process: the small prelude's methods, which a program then runs after
@@ -813,6 +827,20 @@ first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`
 dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
+## Exported lemmas (`lemmas/ValidRun.antt`, `ValidBase.antt`, #4391)
+
+What a program computes is valid (eval's `ValidP`): no value in it carries a primitive builtin type's declaration
+(`own` in eval's `Valid.antt`: `Bool`, the integers, the floats, `Char`) without that type's form.
+
+| Name | Says |
+|---|---|
+| `base-sound` (`ValidBase`) | **`base_process`, where every program starts, is `Sound`:** its globals, heap and declarations are valid, and so are the literals of its method bodies. |
+| `program-valid` (`ValidBase`) | **A program from there**, through a host whose replies are valid, up to its end or the first file it loads. |
+| `run_one-valid`, `run-valid`, `until-valid` (`ValidRun`) | One statement, a whole program, and one up to a load, from any `Sound` process. |
+| `HostFits`, `kept-fits`, `bound-fits` | The premise on the host; one of a foreign binding alone, and one beside an environment binding, meet it if the foreign binding does. |
+| `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
+| `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
+
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
 ADR 0008 makes closure names Exact: `f = x -> x; println(f)` prints `#1` on rc1, as a file and under
@@ -1167,7 +1195,8 @@ proving them doesn't prove the crate again (#3266).
   1.14 reads it, and `ir`'s `well_formed` accepts the code. `proofs/Args.antt` proves the operands are
   arguments (`type_ops-args`, `sup_operand-arg`, `new_fields-args`, and `all_args-is_arg`: renumbering
   keeps it). `proofs/Operands.antt` proves it of every statement, over every tree (#2035: `lower-args`,
-  `body-args`, by induction on the fuel in `cmp-args`). `proofs/Slots.antt` proves every slot is in range
+  `body-args`, by induction on the fuel in `cmp-args`), and that every literal is a valid value (#4391:
+  `lower-literals`, `body-literals`). `proofs/Slots.antt` proves every slot is in range
   (`lower-slots`, `body-slots`; by induction in `cmp-slots`), given the resolved tree's slots below its
   bindings' (`slots_in`), which `resolve` gives but no proof states yet. `proofs/Ends.antt` proves the code ends with a
   terminator (`lower-ends`, `body-ends`): the `return` `lower_build` ends it with. `proofs/Labels.antt` proves every
