@@ -2,7 +2,7 @@
 
 M4's interpreter (#286, under #23): its builtins, called by name, and `eval` over [`ast`](../ast)'s
 `Expr`. Each is written as a spec in `specs/` and proved equal to it. The command line (#291) and
-the conformance run (#292) will use it.
+the conformance run (#292) use it.
 
 **Use it when** you need to run an M4 program (`eval::run`), run lowered code (`eval_ir::run_ir`,
 #336), or call one of Julia's builtins as M4 has them, by name, on [`base`](../base)'s values.
