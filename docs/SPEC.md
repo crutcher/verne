@@ -168,7 +168,7 @@ against semantics of their own; the rest of its claims are structural, or checke
 
 - `lower(tree)` returns exactly `specs.lower tree`, and scope resolution exactly `specs.resolve`, a
   statement of Julia's scope rules. Total.
-- **`lower-refines`** (`lower/proofs/Refine.antt`): a top-level statement, after desugaring and scope
+- **`lower-refines`** (`lower/proofs/RefineRun.antt`): a top-level statement, after desugaring and scope
   resolution, lowered, renumbered, embedded as `XCode` and run by `eval_ir` from a fresh frame, does what
   `reval`, an evaluator of the resolved tree, does from the state with every local undefined (`Refines`). Its
   premises: the resolved tree is in `Supp`, and the code's statements, labels and slots are fewer
@@ -176,7 +176,7 @@ against semantics of their own; the rest of its claims are structural, or checke
   out the six definition forms (`function f end`, a type, a struct, `new`, a method, a closure), since
   `reval` has no methods, and a call reaches only Base's and Core's builtins (`Callable`). In a
   program, that is the statements before its first definition.
-- **`program-lowers`** (`lower/proofs/Front.antt`): an M4 program, each top-level statement in M4
+- **`program-lowers`** (`lower/proofs/Programs.antt`): an M4 program, each top-level statement in M4
   within `lower-refines`' bounds (`StmtOk`), lowered and run statement by statement (`run_program`),
   ends as the tree evaluator `eval` runs the source, with the same trace of events, unless `eval`
   runs out of nesting.
