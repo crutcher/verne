@@ -129,6 +129,24 @@ An exponent written as an integer goes to \`Base.literal_pow\`, which can be spe
 show the difference.`,
         refused: { liftedBy: [2082, 2358] },
       },
+      {
+        slug: "default_saves_argument",
+        rule: "Assigning to an argument in a default can't change the value already passed.",
+        verdict: "a bug",
+        issue: 3034,
+        variant: "0012",
+        class: "Exact",
+        program: `
+f(x, y=(x=2), z=0) = x
+println(f(1))`,
+        answer: "1",
+        rc1: "2",
+        rc2: "2",
+        text: `
+The method for one argument forwards it to the method for three
+([optional arguments](julia:doc/src/manual/methods.md#L885)). In \`f(x, (x=2), 0)\` the first argument
+is already 1 when the assignment runs. Both release candidates read \`x\` again. 1.10 and 1.13 print 1.`,
+      },
     ],
   },
   {
@@ -310,6 +328,94 @@ The docstring describes an update as \`A[:] = broadcast(f, A, B)\`
 reads what the first one stored. Julia's authors have left this open since 2019 (\`JuliaLang/julia#31392\`). Every
 version since 1.10 prints this.`,
         refused: { code: "R1017", liftedBy: [2061, 2093] },
+      },
+      {
+        slug: "weak_global",
+        rule: "An untyped global can't take a narrower type after its first assignment.",
+        verdict: "a bug",
+        issue: 3331,
+        class: "Exact",
+        program: `
+module A
+    global x
+    setglobal!(A, :x, "ok")
+    try
+        global x::AbstractString
+        println("accepted")
+    catch e
+        println(typeof(e))
+    end
+end`,
+        answer: "ErrorException",
+        rc1: "accepted",
+        rc2: "accepted",
+        text: `
+The write fixes the binding type at \`Any\`. A later declaration can't narrow it
+([typed globals](julia:doc/src/manual/variables-and-scoping.md#L803)). The string fits
+\`AbstractString\`, but a writer could still store an integer. 1.10 rejects the declaration. 1.13 accepts it.`,
+        refused: { code: "R1508", liftedBy: [2798] },
+      },
+      {
+        slug: "import_after_global",
+        rule: "An explicit import can take the place of a bare `global` declaration.",
+        verdict: "a bug",
+        issue: 3042,
+        class: "Exact",
+        program: `
+module A
+    x = 1
+end
+global b
+import .A: x as b
+println(isdefined(Main, :b))`,
+        answer: "true",
+        rc1: "false",
+        rc2: "false",
+        text: `
+The manual ranks \`global b\` below an explicit import
+([precedence](julia:doc/src/manual/modules.md#L339)). No one has given \`b\` a value or a type.
+Julia warns of a conflict, ignores the import and leaves \`b\` without a value.`,
+        refused: { code: "R4111", liftedBy: [2354] },
+      },
+      {
+        slug: "property_and_field",
+        rule: "Giving a property the name of a field doesn't change what `getfield` reads.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+struct Box
+    n::Int
+end
+Base.getproperty(b::Box, s::Symbol) = 2
+b = Box(1)
+println((b.n, getfield(b, :n)))`,
+        answer: "(2, 1)",
+        text: `
+\`b.n\` calls [\`getproperty\`](julia:base/docs/basedocs.jl#L3885). Our method answers 2 for every
+name. [\`getfield\`](julia:base/docs/basedocs.jl#L2612) reads the stored value directly. Code that
+inspects the representation of a value can rely on that difference.`,
+      },
+      {
+        slug: "unused_conversion",
+        rule: "Building a typed array still calls the conversion when nobody uses the array.",
+        verdict: "a bug",
+        issue: 2890,
+        class: "Exact",
+        program: `
+struct C end
+const n = Ref(0)
+Base.convert(::Type{Float64}, ::C) = (n[] += 1; 1.0)
+f(x) = (Float64[x]; nothing)
+f(C())
+println(n[])`,
+        answer: "1",
+        rc1: "0",
+        rc2: "0",
+        text: `
+Storing an element calls \`convert\` for the array's element type
+([conversion](julia:doc/src/manual/conversion-and-promotion.md#L105)). The [array literal](julia:base/array.jl#L445)
+promises the compiler it has no side effects. The counter shows why that promise is too strong.`,
+        refused: { code: "R1591", liftedBy: [3206] },
       },
     ],
   },
@@ -502,6 +608,57 @@ println((false * Inf, false * -Inf, 0 * Inf))`,
 ([\`Bool\`](julia:base/docs/basedocs.jl#L2403)). The zero keeps the sign of the other factor. All this is true
 although \`false == 0\`.`,
       },
+      {
+        slug: "mixed_zero_order",
+        rule: "A negative floating zero comes before a rational zero, even though they compare equal with `==`.",
+        verdict: "a bug",
+        issue: 1477,
+        class: "Exact",
+        program: `
+x, y = -0.0, 0//1
+println((x == y, isless(x, y), cmp(x, y)))`,
+        answer: "(true, true, -1)",
+        rc1: "(true, true, 0)",
+        rc2: "(true, true, 0)",
+        text: `
+[\`cmp\`](julia:base/operators.jl#L493) uses the order of \`isless\`. Once \`isless(x, y)\` holds,
+there can't be a tie. Julia returns 0 for this pair, as if both zeros had the same sign.`,
+        refused: { code: "R2500", liftedBy: [2606] },
+      },
+      {
+        slug: "unsigned_divisor",
+        rule: "An exact multiple has zero remainder even when the divisor is unsigned and the quotient rounds up.",
+        verdict: "a bug",
+        issue: 2851,
+        class: "Exact",
+        program: `
+println(Int(rem(10, 0x05, RoundUp)))`,
+        answer: "0",
+        rc1: "10",
+        rc2: "10",
+        text: `
+\`0x05\` is five as a \`UInt8\`. The quotient is exactly two, so rounding it changes nothing.
+With a positive divisor the remainder must be
+between −5 and 0, excluding −5 ([rounding up](julia:base/div.jl#L99)).`,
+        refused: { code: "R2500", liftedBy: [101] },
+      },
+      {
+        slug: "power_below_limit",
+        rule: "The largest power of 8 that fits in an integer stays positive, even if the next power overflows.",
+        verdict: "a bug",
+        issue: 3166,
+        class: "Exact",
+        program: `
+println(prevpow(8, typemax(Int)))`,
+        answer: "1152921504606846976",
+        rc1: "-9223372036854775808",
+        rc2: "-9223372036854775808",
+        text: `
+On a 64-bit machine, \`8^20\` fits and \`8^21\` is one too large. The next power wraps to the most
+negative integer. That number passes the upper bound but fails the other half of the
+[definition](julia:base/intfuncs.jl#L672).`,
+        refused: { code: "R2500", liftedBy: [101] },
+      },
     ],
   },
   {
@@ -593,6 +750,290 @@ The arguments are put in one after the other, each for the outermost parameter
 ([application](julia:doc/src/manual/types.md#L1126)). \`NTuple{0,T}\` is \`Tuple{}\`, so Julia drops \`T\` as unused.
 \`Int\` then lands in \`U\`, and \`String\` is lost without an error. Every version since 1.10 does that.`,
         refused: { liftedBy: [2474] },
+      },
+      {
+        slug: "split_tuple_lengths",
+        rule: "A union can cover a tuple type by taking the empty tuple in one arm and the rest in another.",
+        verdict: "a bug",
+        issue: 579,
+        class: "Exact",
+        program: `
+A = Tuple{Vararg{Int}}
+B = Tuple{Int,Vararg{Integer}}
+println(A <: Union{Tuple{},B})`,
+        answer: "true",
+        rc1: "false",
+        rc2: "false",
+        text: `
+[\`Vararg{Int}\`](julia:doc/src/manual/types.md#L1032) admits any number of integers of type \`Int\`.
+If there's a first one, \`B\` takes it and admits every remaining element. That covers [every tuple](julia:doc/src/devdocs/types.md#L22) in \`A\`.`,
+        refused: { code: "R2500", liftedBy: [2611] },
+      },
+      {
+        slug: "intersection_witness",
+        rule: "A value that belongs to two types also belongs to their intersection.",
+        verdict: "a bug",
+        issue: 2885,
+        class: "Exact",
+        program: `
+A = Tuple{Real,Vararg{Union{String,T}}} where T<:Real
+B = Tuple{S,Vararg{Union{String,S}}} where S
+X = Tuple{Int,Int,String}
+println((X <: A, X <: B, X <: typeintersect(A, Union{Nothing,B})))`,
+        answer: "(true, true, true)",
+        rc1: "(true, true, false)",
+        rc2: "(true, true, false)",
+        text: `
+Choose \`Int\` for both parameters. The second element uses that choice and the third uses
+\`String\`. Adding \`Nothing\` to one side cannot remove this common tuple
+([even an approximate intersection must contain it](julia:base/runtime_internals.jl#L1225)).`,
+        refused: { code: "R2500", liftedBy: [2611] },
+      },
+    ],
+  },
+  {
+    file: "parsing.md",
+    title: "Parsing and strings",
+    entries: [
+      {
+        slug: "closing_indent",
+        rule: "The line that closes a triple-quoted string counts towards its indentation.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+s = """
+    a
+    b
+  """
+println(s == "  a\\n  b\\n")`,
+        answer: "true",
+        text: `
+The letters start after four spaces, the closing quotes after two. Only two spaces come off each line.
+Other lines of just spaces or tabs don't get a vote
+([triple quotes](julia:doc/src/manual/strings.md#L625)).`,
+      },
+      {
+        slug: "whole_number",
+        rule: "The imaginary unit must end the number, even when there's no real part.",
+        verdict: "a bug",
+        issue: 2855,
+        class: "Exact",
+        program: `
+println(tryparse(Complex{Int}, "3ixyz"))`,
+        answer: "nothing",
+        rc1: "0 + 3im",
+        rc2: "0 + 3im",
+        text: `
+The [grammar](julia:base/parse.jl#L8) allows \`3i\`, \`3j\` and \`3im\`. None of those spellings
+takes another letter after the unit. Julia accepts just the prefix and discards \`xyz\`.`,
+        refused: { code: "R2500", liftedBy: [2612] },
+      },
+      {
+        slug: "whole_character",
+        rule: "A string search can't end halfway through a character.",
+        verdict: "a bug",
+        issue: 2854,
+        variant: "0013",
+        class: "Exact",
+        program: `
+println(findnext("a\\xce", "aα", 1))`,
+        answer: "nothing",
+        rc1: "1:2",
+        rc2: "1:2",
+        text: `
+The [slice at the match](julia:base/strings/search.jl#L492) must equal the pattern.
+The byte \`0xce\` begins the two-byte letter α. A slice ending at index 2 includes the whole
+letter. The pattern has only its first byte.`,
+      },
+      {
+        slug: "filename_view",
+        rule: "A view of a string can serve as the filename of code read from memory.",
+        verdict: "a bug",
+        issue: 3406,
+        class: "Exact",
+        program: `
+name = SubString("abc", 2)
+try
+    println(include_string(Main, "1", name))
+catch e
+    println(typeof(e))
+end`,
+        answer: "1",
+        rc1: "TypeError",
+        rc2: "TypeError",
+        text: `
+[\`include_string\`](julia:base/loading.jl#L3662) takes an \`AbstractString\` for both the source and
+the filename. A [view](julia:base/strings/substring.jl#L50) meets that contract. Copying it to
+a \`String\` should make no difference. 1.10 and 1.13 print 1.`,
+        refused: { code: "R2500", liftedBy: [2355] },
+      },
+      {
+        slug: "command_words",
+        rule: "An array inside a command word makes one word per element, each with the same prefix.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+xs = ["one", "two"]
+println(\`echo pre$xs\`[3])`,
+        answer: "pretwo",
+        text: `
+The [interpolation](julia:doc/src/manual/running-external-programs.md#L154) makes three words,
+\`echo\`, \`preone\` and \`pretwo\`. The program reads the third one without running the command.
+Even a space inside an element stays in its word.`,
+        refused: { code: "R1017", liftedBy: [2060] },
+      },
+    ],
+  },
+  {
+    file: "collections.md",
+    title: "Collections and reductions",
+    entries: [
+      {
+        slug: "empty_endpoints",
+        rule: "An empty range can have a first and a last endpoint.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+r = 3:1
+println((length(r), first(r), last(r)))`,
+        answer: "(0, 3, 2)",
+        text: `
+A range with step 1 stops just before the first value when it's empty
+([integer ranges](julia:base/range.jl#L448)). [\`last\`](julia:base/abstractarray.jl#L513)
+gives that endpoint. Getting 2 doesn't mean a loop over \`r\` will ever visit 2.`,
+      },
+      {
+        slug: "zip_keeps_next",
+        rule: "An empty input to `zip` leaves a stateful input untouched, even inside `enumerate`.",
+        verdict: "a bug",
+        issue: 3614,
+        class: "Exact",
+        program: `
+a = Iterators.Stateful(1:3)
+b = Iterators.filter(isodd, 2:2)
+println((length(collect(zip(enumerate(a), b))), popfirst!(a)))`,
+        answer: "(0, 1)",
+        rc1: "(0, 2)",
+        rc2: "(0, 2)",
+        text: `
+The filter has no odd number to offer. [\`zip\`](julia:base/iterators.jl#L347) promises to spare
+the stateful input when the other one runs out. Here \`enumerate\` fails to pass on
+[\`isdone\`](julia:doc/src/manual/interfaces.md#L27). Counting pairs alone misses the lost 1.`,
+        refused: { code: "R4119", liftedBy: [3152] },
+      },
+      {
+        slug: "cartesian_bounds",
+        rule: "An index outside the array can't have a value assigned to it.",
+        verdict: "a bug",
+        issue: 3046,
+        class: "Exact",
+        program: `
+a = trues(2, 2, 2)
+println(isassigned(a, CartesianIndex(1, 3)))`,
+        answer: "false",
+        rc1: "true",
+        rc2: "true",
+        text: `
+The second coordinate is 3 in a dimension of length 2. [\`isassigned\`](julia:base/essentials.jl#L1124)
+must return \`false\` outside the bounds. A check of the linear position alone can miss
+the error because the next plane still has storage.`,
+        refused: { code: "R2500", liftedBy: [2061] },
+      },
+      {
+        slug: "constructor_map",
+        rule: "Mapping a type over a collection keeps whatever its calls return.",
+        verdict: "a bug",
+        issue: 3332,
+        class: "Exact",
+        program: `
+struct A end
+A(x::Int) = x
+try
+    println(map(A, [1, 2]))
+catch e
+    println(typeof(e))
+end`,
+        answer: "[1, 2]",
+        rc1: "TypeError",
+        rc2: "TypeError",
+        text: `
+[\`map\`](julia:base/abstractarray.jl#L3490) applies its first argument to each element.
+A [constructor](julia:doc/src/manual/conversion-and-promotion.md#L148) can return an integer here.
+Julia builds an integer array and then [insists](julia:base/array.jl#L865) that it hold instances of \`A\`.`,
+        refused: { code: "R2500", liftedBy: [101] },
+      },
+      {
+        slug: "sum_real_inputs",
+        rule: "Summing a function over a row or column doesn't give it an extra zero.",
+        verdict: "a bug",
+        issue: 3587,
+        class: "Exact",
+        program: `
+f(x) = iszero(x) ? missing : x
+println(only(sum(f, [1;;]; dims=1)))`,
+        answer: "1",
+        rc1: "missing",
+        rc2: "missing",
+        text: `
+The [sum](julia:base/reducedim.jl#L489) is over the values of \`f\` at the elements of the array.
+There's only a 1. Julia tries \`f(0)\` to start the sum and the result becomes \`missing\`.
+A neutral element for addition needn't even be a legal input to \`f\`.`,
+        refused: { code: "R2500", liftedBy: [101] },
+      },
+      {
+        slug: "membership_equality",
+        rule: "Looking for all members of a vector uses `==`, even for the two floating zeros.",
+        verdict: "a bug",
+        issue: 2852,
+        class: "Exact",
+        program: `
+println(findall(in([0.0]), [-0.0]))`,
+        answer: "[1]",
+        rc1: "Int64[]",
+        rc2: "Int64[]",
+        text: `
+[\`in\`](julia:base/operators.jl#L1489) on a vector compares elements with \`==\`, which treats the zeros
+as equal. Both vectors are sorted. Julia [compares](julia:base/array.jl#L2950) their elements with
+\`isless\` and steps past \`-0.0\` because it comes before \`0.0\`.`,
+        refused: { code: "R2500", liftedBy: [2061] },
+      },
+      {
+        slug: "rounded_range_search",
+        rule: "A search must find every tie, even when rounding makes neighbours in a range equal.",
+        verdict: "a bug",
+        issue: 3428,
+        class: "Exact",
+        program: `
+r = LinRange(1.0, nextfloat(1.0), 9)
+println(searchsorted(r, 1.0) == searchsorted(collect(r), 1.0))`,
+        answer: "true",
+        rc1: "false",
+        rc2: "false",
+        text: `
+The range asks for nine values between consecutive floating-point numbers.
+[\`searchsorted\`](julia:base/sort.jl#L314) owes us the indices of all values equivalent to 1.0.
+Computing one position from the endpoints can miss the others.`,
+        refused: { code: "R2500", liftedBy: [101] },
+      },
+      {
+        slug: "symmetric_copy",
+        rule: "Broadcast assignment must copy the off-diagonal entries even when the two matrices store opposite triangles.",
+        verdict: "a bug",
+        issue: 3488,
+        class: "Exact",
+        program: `
+using LinearAlgebra
+a = Symmetric(zeros(2, 2), :L)
+a .= Symmetric([1 2; 2 3], :U)
+println(a[2, 1])`,
+        answer: "2.0",
+        rc1: "0.0",
+        rc2: "0.0",
+        text: `
+The source represents 2 at both off-diagonal positions. The destination stores one of
+them. Skipping both leaves a zero where [elementwise assignment](julia:doc/src/manual/functions.md#L1142)
+requires a 2. 1.10 and 1.13 copy it.`,
+        refused: { code: "R4101", liftedBy: [2355] },
       },
     ],
   },
