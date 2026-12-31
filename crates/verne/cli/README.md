@@ -47,6 +47,9 @@ gives.
 
 ## How it is checked
 
+The crate's tests are a package of their own, [`tests/`](tests/). They see the crate's contracts only, so
+proving them doesn't prove the crate again (#4282).
+
 - **Proofs:** `interpret` is proved equal to `specs.interpret`, its ending and its output, through
   the layer equations in `proofs/Run.antt`. Four planted bugs were refused: a warning taken for an
   error, a size bound off by one, no `Expr` taken for too large, and another parser depth. Four more
@@ -59,7 +62,7 @@ gives.
 - **A statement's line** (#360): `lines` and `interpret_line` are proved equal to the spec
   (`proofs/Lines.antt`, `proofs/Run.antt`), the latter with lower's exported `run_program_at-run`.
   Five planted bugs were refused (a newline counted twice, an inner node's bytes counted, the
-  statements off by one twice, the stopping statement off by one). `src/tests.rt` checks five
+  statements off by one twice, the stopping statement off by one). `tests/src/tests.rt` checks five
   programs' lines, which `verne` prints as Julia 1.14 does. A syntax error's line (`err_line`): the
   statement holding the first error node, unless a statement before it stopped the run; three more
   planted bugs were refused (the search from the root, the error's line preferred, a byte too many),
@@ -78,7 +81,7 @@ gives.
   frame's text in spec, code and proof together, which the proofs allow, failed all nine there then
   (the tenth, `parameters_first`, came with #569). `tools/typescript/src/difftest.ts
   cli --only stderr`: 15,000 programs (seeds 1 to 5) agree, those verne refuses before the error aside.
-  `src/tests.rt`'s `a_syntax_error_reports_as_julias` checks one report.
+  `tests/src/tests.rt`'s `a_syntax_error_reports_as_julias` checks one report.
 - **The lifted error, in Julia's tree** (#569): `first_err` walks a node's kept children (`kids`) in
   `order`, as `_reorder_parameters!` leaves them; `proofs/Lift.antt` answers the steps. Planted bugs
   refused: the callee after the parameters, and false conclusions in three of its lemmas. Calls that
