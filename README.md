@@ -498,6 +498,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/keywords.md](docs/design/keywords.md) | Keyword methods: the body method, plain methods and keyword sorters rc1 lowers a definition to, and the layers for #1851 |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
+| [docs/design/effects-interprocedural.md](docs/design/effects-interprocedural.md) | Effect marks through calls: the options for the soundness statement, how Julia invalidates, and the recommendation for E4 (#3914) |
 | [docs/design/modules.md](docs/design/modules.md) | Modules, bindings, `using`/`import`, `const` and `include`: Julia 1.14 surveyed, and the layers for M11 |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
 | [docs/design/phase-reification.md](docs/design/phase-reification.md) | ADR 0013's phases and passes as types, one driver, options keyed by phase and pass, analyses run on demand, and what that means for tail calls (a design, #4054) |
