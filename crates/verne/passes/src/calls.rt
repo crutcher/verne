@@ -1,0 +1,165 @@
+//! The effect check of a program's bodies through calls of its functions (#3914, E4 IPO layer 3c;
+//! `specs/Effects.antt`'s table check): `free_check` accepts readings `rs` and bodies each of whose statements acts
+//! on its frame alone or calls a function Main's global holds, as one of `rs` says; every body then has
+//! `free_mark`'s `effect_free` and `quiet` with that table (`lemmas/Calls.antt`, `free-sound`). `free_reads` is the
+//! search for `rs`, unproved: whatever it finds, the check decides.
+
+use eval::process::Process;
+use eval::eval_ir::read_in;
+use eval::builtins::op_decl;
+use base::values::{same_bytes, Outcome, Value};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::{Basis, Effect, Mark, Reading, Rely, XCode, XStmt};
+use crate::effects::pure_frame;
+
+ghost { use Rattle.passes.specs.Effects as fx };
+ghost { use Rattle.passes.specs.Summary as su };
+ghost { use Rattle.eval.specs.Lemmas.Calling as cl };
+
+/// Whether reading `r` says Main's `n` holds a function no builtin runs (`fx.fn_read`).
+fn fn_read(n: &[u8], r: &Reading) -> bool
+    ensures { result ≡ fx.fn_read n.now r.now }
+{
+    match r {
+        Reading::ReadFunction(Module::Main, k, d) => same_bytes(n, k) & !op_decl(*d),
+        _ => false,
+    }
+}
+
+/// Whether one of readings `rs` says so (`fx.reads_fn`).
+fn reads_fn(rs: &[Reading], n: &[u8]) -> bool
+    ensures { result ≡ fx.reads_fn rs.now n.now }
+{
+    for r in rs {
+        if fn_read(n, r) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a call (callee, then arguments) is of Main's global that `rs` says holds such a function (`fx.fn_call`).
+fn fn_call(rs: &[Reading], xs: &[Operand]) -> bool
+    ensures { result ≡ fx.fn_call rs.now xs.now }
+{
+    match xs.split_first() {
+        Some((Operand::Global(Module::Main, n), _)) => reads_fn(rs, n),
+        _ => false,
+    }
+}
+
+/// Whether `st` makes such a call (`fx.fn_stmt`).
+fn fn_stmt(rs: &[Reading], st: &XStmt) -> bool
+    ensures { result ≡ fx.fn_stmt rs.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => fn_call(rs, xs),
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs))) => fn_call(rs, xs),
+        _ => false,
+    }
+}
+
+/// Whether every statement of `code` acts on its frame alone or makes such a call (`fx.all_call_frame`).
+fn all_call_frame(rs: &[Reading], code: &[XStmt]) -> bool
+    ensures { result ≡ fx.all_call_frame rs.now code.now }
+{
+    for st in code {
+        if !(pure_frame(st) | fn_stmt(rs, st)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every reading reads bindings alone, not a method lookup (eval's `bound_readings`).
+fn bound_readings(rs: &[Reading]) -> bool
+    ensures { result ≡ cl.bound_readings rs.now }
+{
+    for r in rs {
+        if let Reading::LookedUp(_, _) = r {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every body's statements act on their frame or call what `rs` names (`fx.all_free`).
+fn all_free(rs: &[Reading], bodies: &[XCode]) -> bool
+    ensures { result ≡ fx.all_free rs.now bodies.now }
+{
+    for x in bodies {
+        if !all_call_frame(rs, &x.code) {
+            return false;
+        }
+    }
+    true
+}
+
+/// **The check** (`fx.free_check`): readings of bindings alone, and every body's statements act on their frame
+/// or call what `rs` names. When it holds, every body of `bodies` has `free_mark(w, rs)` with that table.
+pub fn free_check(rs: &[Reading], bodies: &[XCode]) -> bool
+    ensures { result ≡ fx.free_check rs.now bodies.now }
+{
+    bound_readings(rs) & all_free(rs, bodies)
+}
+
+/// The mark a checked table gives each of its bodies (`su.free_mark`).
+pub fn free_mark(w: u64, rs: Vec<Reading>) -> Mark
+    ensures { result ≡ su.free_mark w rs }
+{
+    Mark { basis: Basis::Proved, effects: vec![Effect::EffectFree, Effect::Quiet], rely: Rely::Lawful, world: w, reads: rs }
+}
+
+/// The callee's name of a statement that calls Main's global (`fx.main_callee`).
+fn main_callee(st: &XStmt) -> Option<Vec<u8>>
+    ensures { result ≡ fx.main_callee st.now }
+{
+    let xs = match st {
+        XStmt::Julia(Stmt::Call(xs)) => xs,
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs))) => xs,
+        _ => return None,
+    };
+    match xs.split_first() {
+        Some((Operand::Global(Module::Main, n), _)) => Some(n.to_vec()),
+        _ => None,
+    }
+}
+
+/// The reading a statement's call of Main's global asks, if `p` binds it at `w` to a function no builtin runs
+/// (`fx.stmt_reads`), appended to `out`.
+fn stmt_reads(p: &Process, w: u64, st: &XStmt, out: &mut Vec<Reading>)
+    ensures { out.new ≡ out.old ++ fx.stmt_reads p.now w st.now }
+{
+    if let Some(n) = main_callee(st) {
+        if let Outcome::Ok(Value::Function(d, _)) = read_in(Module::Main, w, &n, p) {
+            if !op_decl(d) {
+                out.push(Reading::ReadFunction(Module::Main, n, d));
+            }
+        }
+    }
+}
+
+/// The readings for each statement of `code` (`fx.stmts_reads`), appended.
+fn stmts_reads(p: &Process, w: u64, code: &[XStmt], out: &mut Vec<Reading>)
+    ensures { out.new ≡ out.old ++ fx.stmts_reads p.now w code.now }
+{
+    match code.split_first() {
+        None => {}
+        Some((st, rest)) => {
+            stmt_reads(p, w, st, out);
+            stmts_reads(p, w, rest, out);
+        }
+    }
+}
+
+/// **The search** (`fx.free_reads`): a reading for each call of Main's global in `bodies` that `p` binds at world
+/// `w` to a function no builtin runs. Nothing about it is proved: `free_check` decides what it finds.
+pub fn free_reads(p: &Process, w: u64, bodies: &[XCode]) -> Vec<Reading>
+    ensures { result ≡ fx.free_reads p.now w bodies.now }
+{
+    let mut out = Vec::new();
+    for x in bodies {
+        stmts_reads(p, w, &x.code, &mut out);
+    }
+    out
+}
