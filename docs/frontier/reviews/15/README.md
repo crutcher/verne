@@ -206,17 +206,21 @@ f(n) = n == 0 ? 0 : f(n - 1)
   log and not the first one's.
 - **Two ways.** The step proof carries along "new cells go beyond all that the input had", as #3963 does inside one loop
   (*read*). Or the joined map is found afterwards from the finite log: keep what's used, and move the rest up.
-- **Result: both ways are proved** over the evaluator (on a branch where the crate's tests haven't run yet; #4044). The rule
-  needs one inequality: the output's next cell goes at least to where the input's next cell will be. A step proof that has it at
-  hand gives it directly; for #3963's loop that's 25 to 45 lines, by our guess. To find it in the log takes 54 lines, once for
-  all passes, and for each pass a proof about what its log names. If a log may name cells that don't exist, two logs can each
-  fit a map and have no common one.
-- **Two whole commands are proved with it,** the pair of #4040, part 2: the first drops an unused cell and answers 7, the second
-  prints 8 once and then 7 for ever. The cut may fall anywhere, and a lost 8 is noticed. A write that fails and a first command
-  that throws are proved, too.
+- **Result: both ways are proved** over the evaluator (#4044). The rule needs one inequality: the output's next cell goes at
+  least to where the input's next cell will be. A step proof that has it at hand gives it directly; for #3963's loop that's 25
+  to 45 lines, by our guess. To find it in the log takes 54 to 83 lines, once for all passes. If a log may name cells that don't
+  exist, two logs can each fit a map and have no common one.
+- **What the log has to give for that.** Until the output makes its first new cell, it names only cells that exist. If it makes
+  one, the input's new cells are really new. That the logs of real runs have both isn't proved (a follow-up of #4044).
+- **Two whole commands, proved in two ways.** The first drops an unused cell and answers 7, the second prints 8 once and then 7
+  for ever (#4040, part 2). The cut may fall anywhere. To compute both logs and join them takes 242 lines. By a rule for any two
+  commands it's 315, and about 430 once for the rule. So single pairs get direct proofs for now, and the rule is tried again
+  with a third example.
+- **The rule covers more,** all of it proved: a lost 8 is noticed, a write may fail, a first command may throw.
 - **The way back needs the way there.** "The output ended, so the input ended" gives no related states. So one takes the input's
-  end, goes forward from it, and plays both first commands again with the larger limits. That they do the same again is a
-  premise, proved for this example only. The second command's proof has to allow the depth that the first one needed.
+  end, goes forward from it, and plays both first commands again with the larger limits. That they do the same again is true of
+  every program under every binding, by #3963's lemma on more depth and more steps (proved outside the build). The second
+  command's proof has to allow the depth that the first one needed.
 - **To check a join, one number for each dropped cell is enough** (*toy*): the place i with f(i−1) < h < f(i). Then no number of
   the output goes to h, now or later. That's two looks at the map instead of a proof about all numbers.
 - **Also.** A map made from a finished record is good for that record. It mustn't be used to go on with the run.
@@ -235,7 +239,8 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **What has to be carried along.** Everything already known to be related: values, exceptions, the record, the binding's state.
   Also a cell in a tuple in a cell. One lemma for each.
 - **And a premise.** The state names only cells that exist. Else a field may hold cell 5 while there are 5 cells, 0 to 4:
-  harmless today, and with the next new cell it's a reference to a stranger.
+  harmless today, and with the next new cell it's a reference to a stranger. That a run keeps it so is open:
+  `eval.heap-map-extra` leaves it out (*read*), and entry 9 needs it, too.
 - **For the binding.** Ask for a relation that holds under every later map, from the start, and show it for the stock binding.
 - **Not known.** A binding that remembers numbers of cells that are long dead. Then "every number that the process has" isn't
   enough; it has to be "or that the binding was told".
@@ -275,6 +280,13 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **With a map that grows it's proved** for `define_defs` (outside the build). The two tables match and hold no type twice, the
   arguments match, and each side has room for two more types. Then the tables match afterwards, both sides agree on whether it
   worked, and no old pair is lost.
+- **What the map has to keep,** besides sending different numbers to different ones:
+  - no table holds a type twice (13);
+  - `Nothing` keeps its number. `convert` to `Union{Nothing, T}` compares with it, and with two numbers exchanged it goes to `T`
+    in one process and stays at the union in the other. `Passes` has this already: its first map changes nothing that the
+    program's start holds, and each later one agrees with it there (*proved*, outside the build);
+  - plain concrete declarations keep their order, since `<:` goes through them to answer no (that it's needed is *proved*, see
+    #4008; that a pass keeps it isn't).
 - **Three ways.** Allow only calls that make no new type. Or make the dropped types anyway. Or carry a map.
 - **Not known.** Whether a run keeps these premises from its start through many definitions, and what a call finds in the two
   new tables. How often the first way would do in real programs. What the walk through subtyping costs. Whether a longer table
@@ -398,6 +410,12 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **For an endless run it may be the only way:** there's a program for which every cut has a map and all cuts together have none
   (7).
 - **There is.** *Toy*: one relation of pairs covers a deleted statement, a kept one, and two `new`s that change places.
+- **Each side with a map of its own** (*toy*, for lists of questions). One run asks about the cells 1 and 3, another about 2 and
+  3. No map that keeps the order leads from one to the other, and yet both lead to 2 and 4. "Both can be brought to one list" is
+  an equivalence, the smallest that contains those maps. It's for two programs where neither is the input (97), and it still
+  gives equations.
+- **Two `new`s that change places** need pairs, or another map: today's map of cells keeps the order (`Shift` on #3915's branch;
+  *read*).
 - **Not known.** The price in the walk. A map gives an equation, `value of the output, renamed = value of the input`, and
   `grind` lives on those. With pairs each lemma is a relation. `apart` changes its meaning too: a later number needn't be
   larger.
@@ -812,9 +830,12 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Gives.** A choice for each pass. A proved specializer is right for every program, and hard to change. A checked result costs
   a check each time, and what made it may be anything.
 - **Example.** The residual program of 38: check it beside the general one, or prove the function that produced it.
-- **There is.** *Toy*: a proved checker for deletions that somebody else marks (`accepted`).
+- **There is.** Both, each for one small kind of rewrite, proved over the evaluator outside the build. #4036's pass takes 209
+  lines of its own and 363 that a next one can use. #4043's checker takes 188 and its proof 384. The checker covers branches,
+  handlers and loops, the pass covers calls and method bodies. So for one pass a checker isn't the smaller way.
 - **Also.** A check of one finished run says something about this run. A compiler needs the answer before the program runs.
-- **Smallest experiment.** #4036's pass in both ways. Count proof lines, and the time of a check.
+- **Smallest experiment.** The same rewrite in both ways: a branch on a known `Bool` becomes a jump. Count proof lines, and the
+  time of a check.
 - **Depends on.** #4036, #4043.
 
 ### 40. A small checker with a proof, for rewrites that anybody proposes — *first steps*
@@ -833,13 +854,18 @@ compared by whole runs; no run changes its engine on the way (#3768).
   both tables stay (*toy*).
 - **What it relies on, the checker can list itself,** also a call behind a step that was skipped, and one that has *no* method
   yet (*toy*).
+- **Result: a first one is proved over the evaluator** (#4043, outside the build), for bodies without calls. A deleted statement
+  becomes a jump to the next. The reasons say for each place up to which result the two runs may differ. Of all 111,151
+  proposals for bodies of up to four statements it accepts none that changes the run (*ran*).
+- **Equal runs are enough for such rewrites.** Two bodies that do the same at every limit are a pass, whatever `Passes` asks:
+  one lemma of 36 lines, for this checker and for #4036's pass (*proved*, outside the build).
 - **Later uses of the same form.** "The rest never asks for an address", "at most k cells more": tables that a search finds and
   a checker reads (29).
-- **Not known.** Whether a checker for *our* passes is much smaller than the passes themselves. It gets useful with the third or
-  fourth pass.
+- **Not known.** From how many passes on a checker is the smaller way. The first one isn't (39).
 - **Also.** The pair of runs and the reasons exist in the proof only. The program that runs carries neither. Not all pairs of
   places: the equal ones first, then a map between places, then a few chosen pairs.
-- **Smallest experiment.** #4043: deletions in one body, with branches and handlers.
+- **Smallest experiment.** It's done (#4043). Next: a branch on a known `Bool`, and then calls, with #4036's part for unchanged
+  code.
 - **Depends on.** #4036, #3914, #3952.
 
 ### 41. Proposals from a search or from a model — *to evaluate*
@@ -848,6 +874,9 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Example.** All bodies of three statements that give the same as a body of five on a thousand inputs. Then the checker.
 - **Not known.** Whether a model's *reasons* are any use, or only its program. And how many proposals fail for want of a rule
   rather than because they're wrong. That's the list of rules to add next.
+- **For deletions we know it** (*ran*, #4043): 14,317 proposals accepted (4,681 with nothing deleted), 44,045 wrong ones refused,
+  and 52,789 right ones refused. The rules that are missing most: a jump or branch that goes (23,515), a call that stays
+  (9,833), a `try` that goes (9,399).
 - **Smallest experiment.** Twenty proposals for ten small bodies from `Base`. Sort the refusals: wrong, or no rule for it.
 - **Depends on.** #4043.
 
@@ -856,7 +885,9 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Gives.** A list of rewrites such as `x + 0 → x` on `Int64`, each with one lemma, used by one proved engine.
 - **Where it can go wrong.** `x + 0.0` isn't `x` for `-0.0`. `x * 0` isn't 0 if evaluating `x` throws. And `+` has to be the `+`
   that's meant (47).
-- **Not known.** Whether "one statement changed, all else unchanged" (#3915) is already that engine.
+- **Is "one statement changed, all else unchanged" (#3915) already that engine?** For statements of the program it is; within a
+  body it says nothing. It wants the proof from any two related starts. Where the old and the new code run alike from *every*
+  start, that follows if the old code is related to itself (*proved*, outside the build).
 - **Smallest experiment.** Two rules through #3915's theorem, the second one without a new lemma about programs.
 - **Depends on.** #4036, #3915.
 
@@ -890,9 +921,11 @@ compared by whole runs; no run changes its engine on the way (#3768).
   the difference. It's an error message for whoever wrote the pass, and a test case.
 - **For a kept statement** the reason is a path: from the value that's written to the first use that counts (*ran*, in a small
   checker). Dropping the statement needs that no such path exists.
+- **There is.** #4043's checker names the place and the missing fact at each refusal (*proved* for twelve examples, one for each
+  case).
 - **Not known.** Whether the first gap is the useful one.
-- **Smallest experiment.** For #4043's checker: on each refusal the pair of places and the missing fact. Try it on the five
-  planted mistakes of our toy.
+- **Smallest experiment.** Write down why each of the 1,351 refusals "a result that may differ is read" (41) happens, and
+  whether the named place helps to change the proposal.
 - **Depends on.** #4043.
 
 ### 104. One rewrite that makes room for the next — *to evaluate*
@@ -1043,6 +1076,9 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Example.** Add `g(::String) = 1` to a program that calls `g(1)`. Then add `g(::Int) = 2`.
 - **There is.** #3782 for one case: a method with `where` that can't take a call still can't. #1553 wants the same for the cache
   of dispatch: an answer stays when the table of types grew.
+- **In Verne it isn't true today** (*ran*). `f(x::Int64) = 1` answers `f(1)`. Then `k(x::T) where {T<:Vector} = 2` comes in, a
+  method of *another* function, and the next `f(1)` is refused (R1580; #2462). The search can't decide that the new entry
+  doesn't fit. So the statement has to ask that the search says no, not only that nothing is found.
 - **Not known.** A method that fits and loses, and one that makes a call ambiguous. Types that the new method's signature
   brings.
 - **Smallest experiment.** #4048.
@@ -1216,6 +1252,8 @@ compared by whole runs; no run changes its engine on the way (#3768).
   other binding's *own* state. If it gives the recorded reply to each question in turn, its run has the same record, ending and
   machine, and it's left where those replies lead it. The other way round as well: runs with the same record had the same
   replies. Limits and failed writes are in. What the two would say to questions that nobody asks doesn't matter. → #4103.
+- **A relation between two bindings' states needs a first pair.** "Each question keeps it" is also true of a relation that holds
+  for no two states. So a theorem that rests on one names two states that are related (*read*, for `same-run`).
 - **Not known.** The same for two runs whose cells have different numbers: then the questions match only up to a map.
 - **Smallest experiment.** A program that prints only in one branch, under a binding that prints and under one that refuses.
 - **Depends on.** #3963.
@@ -1505,6 +1543,9 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 - **A first try with types** (*ran*, on the first 40 lemmas of the walk for versions): 37 came out by the script, five of which
   move nothing, two by hand, and one is false for a map that's fixed beforehand (12). 35 came out with the same recipe for
   versions and for types, 15 of them with the same proof to the letter. Eleven helper laws were written by hand first.
+- **A second sample, sorted by what a function does** (*ran*): of 12 that only read the tables of types 11 came out, of 7 that
+  may add a type none. So the walk for types is one proof by hand over a map that grows, and the script drafts the readers
+  (#4008).
 - **Not known.** How much is really common. Going through the statements is. Three operations differ each time: `typeof`, `===`
   and `new`.
 - **Smallest experiment.** These three for versions and for types, from one statement of the lemma. If they come out, go on; if
@@ -1530,9 +1571,16 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 - **How to choose.** Sort by the difference in steps, and take proofs from the cheap end as long as the sum isn't above the old
   one. That keeps 305, 291 of them with the script's own statement, at 13.5 million steps. A function that only passes on its
   arguments uses the earlier lemma directly.
+- **A second script,** written separately (*ran*, #4038): 256 of the 388, each with its own statement. The first one's 333 contain
+  them all.
+- **What's dear to check is also the first to break** (*ran*). The same files against `main` some hours later, with other
+  definitions in `eval` and the same lemmas: the proofs by hand hold, and so do the 305. Of all 333 and of all 256 the same one
+  stops, `s_kw_found-rn`, since `grind` reaches its limit. It's among the 28 that were too dear.
+- **So its output is a first draft.** Keep a proof as a file in the tree if it's cheap to check. Where a definition changes and
+  the proof stops, write that one by hand.
 - **What stays by hand.** The law for one step, the induction over a run, and the table that says which argument is a version.
   That table was made with the existing walk in view.
-- **Smallest experiment.** #4038.
+- **Smallest experiment.** It's done (#4038). Next: its drafts for the readers of the type tables (#4008).
 
 ### 81. The rule for "then" and "catch" alone — *to evaluate*
 

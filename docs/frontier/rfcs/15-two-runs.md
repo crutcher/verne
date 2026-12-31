@@ -209,7 +209,7 @@ The numbers are names. **The order follows the maintainer's** (#3687):
 
 1. **The smallest pass, for whole programs:** drop an unused builtin on plain bits (#4036).
 2. **The table of who looks,** in `eval`'s README, a theorem or a refuting program for each row (#4037).
-3. **The script as a tool,** on all four files where the answer is known (#4038).
+3. **The script as a tool** (#4038). Done: its proofs are first drafts.
 4. **The walk for types** (#4008).
 5. **Across two commands:** a saved field, and a second command that never ends (#4040).
 6. **The walk for cells,** which is the run law of #3915, after #4000 and #3669. It opens the dead cell (#4006).
@@ -221,6 +221,6 @@ Later, once two passes share lemmas: **a proved checker** for rewrites that nobo
 | Step | What we measure | Then |
 |---|---|---|
 | 1 | does a pass without new cells or types need decision 1? | a trial says no: replaced in place, its runs are equal at each step (*proved*, #4036). Decision 1 is for cells and types, and for deleting |
-| 3 | how many lemmas does the script get? | four fifths for versions, so types go this way. The rest is written by hand, with the map as a parameter |
+| 3 | how many lemmas does the script get? | four fifths for versions; for types only functions that read (11 of 12). That walk is by hand, with drafts for those |
 | 4, 6 | do types, cells and `consistent` share one walk? | if not, only the way through the statements, with laws of their own for `typeof`, `===` and `new` |
-| 5 | is a rule for two commands shorter than a direct proof? | yes: it's the way to whole sessions. No: the rule waits for a third example |
+| 5 | is a rule for two commands shorter than a direct proof? | not yet: 315 lines against 242. Direct proofs, and the rule again with a third example |
