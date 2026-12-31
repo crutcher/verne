@@ -500,6 +500,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
 | [docs/design/modules.md](docs/design/modules.md) | Modules, bindings, `using`/`import`, `const` and `include`: Julia 1.14 surveyed, and the layers for M11 |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
+| [docs/design/phase-reification.md](docs/design/phase-reification.md) | ADR 0013's phases and passes as types, one driver, options keyed by phase and pass, analyses run on demand, and what that means for tail calls (a design, #4054) |
 | [docs/design/exceptions.md](docs/design/exceptions.md) | `try`, `catch`, `else` and `finally`: what Julia lowers them to, what a throw does, and what is never caught |
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
 | [docs/design/speed.md](docs/design/speed.md) | How fast `verne` is, where its time goes, and how to measure both again |
