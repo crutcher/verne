@@ -15,6 +15,9 @@ use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
 use crate::mangle::Bindings;
 use crate::scopes::Known;
+use crate::{Core, Expanded};
+use crate::scopes::Res;
+use crate::linearize::Def;
 use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, eval_ir_in_told_by, eval_ir_in_with, eval_ir_told_by, eval_ir_with, room, s_eval_ir_in_with, s_eval_ir_with, s_listen_with, s_run_to, start_state, take_events, Root, Run, State};
 use eval::foreign::{Foreign, Refusing};
 use eval::process::{start, BindingKind, Event, Gen, Global, Log, Process};
@@ -32,6 +35,10 @@ ghost { from native.List use length };
 ghost { from Prim.Native.Nat use ℕ, ◌^◌ };
 ghost { from std.Option use none };
 ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.lower.specs.Phases as ph };
+ghost { use Rattle.lower.specs.Scopes as sc };
+ghost { use Rattle.lower.specs.Closures as cl };
+ghost { use Rattle.lower.specs.Lower as lw };
 ghost { use Rattle.ast.specs as a };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.eval.specs.Process as pr };
@@ -116,62 +123,119 @@ fn copy_gen(g: &Gen) -> Gen
 pub fn lower_stmt(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr) -> Result<CodeInfo, crate::scopes::Error>
     ensures { result ≡ rn.lower_stmt known.now others.now g.now k e }
 {
-    let (r, _, _, _, _) = lower_stmt_warns(known, others, g, k, e);
-    r
+    let Lowered { code, bodies, warns, defines, naming } = lower_stmt_warns(known, others, g, k, e);
+    code
 }
 
 /// A statement lowered, with its method bodies (#656), its warnings and Main's naming state after
-/// (`rn.lower_stmt`, `rn.stmt_bodies`, `rn.stmt_warns`, `rn.stmt_gen`): one resolution for all.
-pub fn lower_stmt_warns(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
-    ensures { result.0 ≡ rn.lower_stmt known.now others.now g.now k e }
-    ensures bodies { result.1 ≡ rn.stmt_bodies known.now others.now g.now k e }
-    ensures warns { result.2 ≡ rn.stmt_warns known.now e }
-    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
-    ensures naming { result.4 ≡ rn.stmt_gen known.now others.now g.now e }
+/// (`ph.lowerer`): one resolution for all. `e` is a statement of a program `to_expr` expanded.
+pub fn lower_stmt_warns(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr) -> Lowered
+    ensures { result ≡ ph.lowerer known.now others.now g.now k e }
 {
-    lower_with(&Known::Listed(known), &Bindings::Listed(others), g, k, e)
+    LowererPhase::run(&Known::Listed(known), &Bindings::Listed(others), g, k, Expanded::within(e))
 }
 
-/// Lower a statement using the current bindings for both scope and closure names
-/// (`rn.lower_stmt`, `rn.stmt_bodies`, `rn.stmt_warns`, `rn.stmt_gen`).
-pub fn lower_in(globals: &[Global], g: &Gen, k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
-    ensures { result.0 ≡ rn.lower_stmt (rn.names globals.now) (rn.all_names globals.now) g.now k e }
-    ensures bodies { result.1 ≡ rn.stmt_bodies (rn.names globals.now) (rn.all_names globals.now) g.now k e }
-    ensures warns { result.2 ≡ rn.stmt_warns (rn.names globals.now) e }
-    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
-    ensures naming { result.4 ≡ rn.stmt_gen (rn.names globals.now) (rn.all_names globals.now) g.now e }
+/// Lower a statement using the current bindings for both scope and closure names (`ph.lowerer`). `e` is a
+/// statement of a program `to_expr` expanded.
+pub fn lower_in(globals: &[Global], g: &Gen, k: usize, e: Expr) -> Lowered
+    ensures { result ≡ ph.lowerer (rn.names globals.now) (rn.all_names globals.now) g.now k e }
 {
-    lower_with(&Known::Globals(globals), &Bindings::Globals(globals), g, k, e)
+    LowererPhase::run(&Known::Globals(globals), &Bindings::Globals(globals), g, k, Expanded::within(e))
 }
 
-/// The same five results with the module bindings borrowed (`rn.lower_stmt`).
-fn lower_with(known: &Known<'_>, others: &Bindings<'_>, g: &Gen, k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
-    ensures { result.0 ≡ rn.lower_stmt known.now others.now g.now k e }
-    ensures bodies { result.1 ≡ rn.stmt_bodies known.now others.now g.now k e }
-    ensures warns { result.2 ≡ rn.stmt_warns known.now e }
-    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
-    ensures naming { result.4 ≡ rn.stmt_gen known.now others.now g.now e }
-{
-    let c = crate::desugar(e);
-    let defines = crate::has_def(&c);
-    let (r, st) = crate::scopes::resolve_in(known, c);
-    let crate::scopes::State { names, warns, err } = st;
-    let base = if defines { k } else { 0 };
-    let mut g1 = copy_gen(g);
-    let r1 = if defines { crate::closures::named_in(others, &mut g1, r) } else { r };
-    let (lin, defs) = crate::linearize::lower_at(&names, base, r1);
-    let bodies = if defines { bodies_code(defs) } else { Vec::new() };
-    match err {
-        Some(x) => (Err(x), bodies, warns, defines, g1),
-        None => (Ok(ir::linear::renumber(&lin)), bodies, warns, defines, g1),
+/// What `LowererPhase::run` gives a statement (`ph.Lowered`, #4054): its code or the lowering error, its
+/// method bodies (#656), its warnings (#360), whether it defines anything, and Main's naming state after
+/// (#1578).
+#[derive(Drop)]
+pub struct Lowered {
+    pub code: Result<CodeInfo, crate::scopes::Error>,
+    pub bodies: Vec<CodeInfo>,
+    pub warns: Vec<(Vec<u8>, Option<Span>)>,
+    pub defines: bool,
+    pub naming: Gen,
+}
+
+impl Model for Lowered {
+    ghost Value = { ph.Lowered };
+    ghost Lowered = { λ code bodies warns defines naming. record { code = code; bodies = bodies; warns = warns; defines = defines; naming = naming } };
+}
+
+/// ADR 0013's `DesugarLowererPass`: an expanded tree desugared to the core (`ds.desugar`).
+pub struct DesugarLowererPass;
+
+impl DesugarLowererPass {
+    pub fn run(e: Expanded) -> Core
+        ensures { result ≡ ds.desugar e }
+    {
+        crate::desugar(e.into_expr())
+    }
+}
+
+/// ADR 0013's `ScopeLowererPass`: the core's names resolved, with `known` the globals that exist
+/// (`sc.resolve`, #334).
+pub struct ScopeLowererPass;
+
+impl ScopeLowererPass {
+    pub fn run(known: &Known<'_>, c: Core) -> (Res, crate::scopes::State)
+        ensures { result ≡ sc.resolve known.now c }
+    {
+        crate::scopes::resolve_in(known, c)
+    }
+}
+
+/// ADR 0013's `ClosureLowererPass`: closures named from the naming state `g`, `others` the module's bindings
+/// (`cl.named`, #1578).
+pub struct ClosureLowererPass;
+
+impl ClosureLowererPass {
+    pub fn run(others: &Bindings<'_>, g: &mut Gen, r: Res) -> Res
+        ensures { result ≡ (cl.named others.now g.old r).0 }
+        ensures { g.new ≡ (cl.named others.now g.old r).1 }
+    {
+        crate::closures::named_in(others, g, r)
+    }
+}
+
+/// ADR 0013's `LinearizeLowererPass`: a resolved tree linearized after `k` method bodies, and the methods
+/// it defines (`lw.lower_at`, `lw.defs_at`, #335).
+pub struct LinearizeLowererPass;
+
+impl LinearizeLowererPass {
+    pub fn run(names: &[Vec<u8>], k: usize, r: Res) -> (ir::linear::Linear, Vec<Def>)
+        ensures { result.0 ≡ lw.lower_at names.now k r }
+        ensures { result.1 ≡ lw.defs_at names.now k r }
+    {
+        crate::linearize::lower_at(names, k, r)
+    }
+}
+
+/// ADR 0013's `LowererPhase` (`ph.lowerer`): its four passes in order, then the numbering to `CodeInfo`.
+/// Closures are named only when the statement defines something.
+pub struct LowererPhase;
+
+impl LowererPhase {
+    pub fn run(known: &Known<'_>, others: &Bindings<'_>, g: &Gen, k: usize, e: Expanded) -> Lowered
+        ensures { result ≡ ph.lowerer known.now others.now g.now k e }
+    {
+        let c = DesugarLowererPass::run(e);
+        let defines = crate::has_def(&c);
+        let (r, st) = ScopeLowererPass::run(known, c);
+        let crate::scopes::State { names, warns, err } = st;
+        let base = if defines { k } else { 0 };
+        let mut g1 = copy_gen(g);
+        let r1 = if defines { ClosureLowererPass::run(others, &mut g1, r) } else { r };
+        let (lin, defs) = LinearizeLowererPass::run(&names, base, r1);
+        let bodies = if defines { bodies_code(defs) } else { Vec::new() };
+        let code = match err {
+            Some(x) => Err(x),
+            None => Ok(ir::linear::renumber(&lin)),
+        };
+        Lowered { code, bodies, warns, defines, naming: g1 }
     }
 }
 
 /// Method bodies lowered and numbered (`rn.bodies_code`).
-fn bodies_code(defs: Vec<crate::linearize::Def>) -> Vec<CodeInfo>
+fn bodies_code(defs: Vec<Def>) -> Vec<CodeInfo>
     ensures { result ≡ rn.bodies_code defs }
 {
     let mut out: Vec<CodeInfo> = Vec::new();
@@ -330,7 +394,7 @@ pub(crate) fn begin_plain(e: Expr, p: Process) -> Begun
         Some(b) => b.len(),
         None => 0,
     };
-    let (res, fresh0, warns, defines, g1) = lower_in(globals, store::naming_of(&p), k, e);
+    let Lowered { code: res, bodies: fresh0, warns, defines, naming: g1 } = lower_in(globals, store::naming_of(&p), k, e);
     let ci = match res {
         Ok(ci) => home(&p, ci),
         Err(x) => return Begun::Stops(Ended::LoweringError(x), p),
