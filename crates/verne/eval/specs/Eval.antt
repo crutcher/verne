@@ -37,15 +37,16 @@ from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.syntax.types use tree-Head as Head, Toplevel, Block, Call, Comparison, Token as HeadToken
 from Rattle.lexer.types use Eq, AmpAmp, BarBar
-from Rattle.syntax.specs.Classes use same_head
-from Rattle.lexer.specs.Lex use same
+from Rattle.syntax.specs.Classes use same_head, is_operator
+from Rattle.syntax.specs.Parse use is_word_operator
+from Rattle.lexer.specs.Lex use same, first as first_token
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Intrinsics as n
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Seal, start_seals, START_VERSION, Cell, assign_error, constant, Global, typed_p, module_globals
-from Rattle.eval.specs.Process use untyped, any_handle
+from Rattle.eval.specs.Process use untyped, any_handle, BindingKind, split
 from Rattle.eval.specs.Store use Version
 from Rattle.dispatch.specs use since
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin_at
@@ -95,6 +96,10 @@ pub record State : Type 0 where
   -- stream's end the refusing binding answers (`Foreign.feed`). An ask adds no event, so the trace's length
   -- doesn't count them; how many are left is the stream's position. A builtin that isn't an ask takes none.
   pub asks : List fx.Reply
+  -- And the version Main's module constants are live from (#3871): 0 at every start, as a process's are; a
+  -- renaming of the versions moves it, as it moves the process's (ADR 0010 case 0008). A ghost: no step reads
+  -- or changes it but the store's view (`state_globals`).
+  pub origin : ℕ
 
 -- The value `n` holds: none if it has no binding, or one declared with no value (`fresh` tells them apart).
 abbrev pub lookup : List ℕ → List Binding → Option Value
@@ -124,10 +129,20 @@ abbrev pub globals_of : List Binding → List Global
 globals_of [] = []
 globals_of (g ∷ gs) = record { name = Binding.name g; part = record { live = since (Binding.opened g); kind = typed_p any_handle }; older = []; cell = Binding.value g } ∷ globals_of gs
 
--- Main's bindings as a process holds them (#2352): its module constants first (`module_globals`), then
--- the state's globals, which the tree evaluator keeps apart, as no program of its can assign them.
+-- A binding that is `k` at every version from `o` on: `Process.global_of`, live from `o` instead of 0.
+abbrev pub global_from : ℕ → List ℕ → BindingKind → Global
+global_from o n k = record { name = n; part = record { live = since o; kind = (split k).0 }; older = []; cell = (split k).1 }
+
+-- Main's module constants (`Process.module_globals`), live from `o` (#3871): from 0, they are the process's
+-- (`module_globals_from 0 ≡ module_globals` by `refl`); renamed, they are live from the origin renamed.
+abbrev pub module_globals_from : ℕ → List Global
+module_globals_from o = global_from o (bytes "Core") (constant core_module) ∷ global_from o (bytes "Base") (constant base_module)
+  ∷ global_from o (bytes "Main") (constant main_module) ∷ []
+
+-- Main's bindings as a process holds them (#2352): its module constants first, live from the state's origin
+-- (#3871), then the state's globals, which the tree evaluator keeps apart, as no program of its can assign them.
 abbrev pub state_globals : State → List Global
-state_globals s = module_globals ++ globals_of (State.globals s)
+state_globals s = module_globals_from (State.origin s) ++ globals_of (State.globals s)
 
 -- Whether a version is left below 2^64 (`Process.room`).
 abbrev pub t_room : State → Bool
@@ -144,8 +159,8 @@ t_bumped n s = cond (fresh n (State.globals s) && t_room s) (suc (State.version 
 -- A global set (#2876): a new one advances the version, as `Process.module_assign` does, and moves the state
 -- to it, as the machine's frame (`EvalIr.after_bind`).
 abbrev pub set_global : List ℕ → Value → State → State
-set_global n v s = record { globals = bind (t_stamp s) n v (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s;
-  at = cond (fresh n (State.globals s)) (t_bumped n s) (State.at s); version = t_bumped n s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+set_global n v s = record s { globals = bind (t_stamp s) n v (State.globals s);
+  at = cond (fresh n (State.globals s)) (t_bumped n s) (State.at s); version = t_bumped n s }
 
 
 -- What a builtin printed: a write to stdout, none for nothing printed (`Process.printed`).
@@ -153,18 +168,18 @@ set_global n v s = record { globals = bind (t_stamp s) n v (State.globals s); tr
 abbrev pub state_trace : Lens State (List Event)
 state_trace = record {
   get = λ s. State.trace s;
-  set = λ t s. record { globals = State.globals s; trace = t; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s };
+  set = λ t s. record s { trace = t };
   get-set = λ t s. refl;
   set-get = λ s. refl;
   set-set = λ a b s. refl;
 }
 
 abbrev pub emit : State → List ℕ → State
-emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+emit s bs = record s { trace = State.trace s ++ wrote bs }
 
 -- The state with other replies left for its asks.
 abbrev pub with_asks : List fx.Reply → State → State
-with_asks fs s = record { globals = State.globals s; trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = fs }
+with_asks fs s = record s { asks = fs }
 
 -- What a builtin printed, told (#3710): written to the trace, whole, as the machine's `told_m` keeps it, also
 -- when the write fails; the replies say whether it does, and a failed one throws its `IOError`.
@@ -178,7 +193,7 @@ emit-tell s bs = path_sym (tell_at-list state_trace (wrote bs) s)
 
 -- The definitions and the heap after a process operation (#740).
 abbrev pub with_dh : Defs × List Cell → State → State
-with_dh dh s = record { globals = State.globals s; trace = State.trace s; defs = dh.0; heap = dh.1; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+with_dh dh s = record s { defs = dh.0; heap = dh.1 }
 
 -- The definitions and heap, as a part of the state (#838): a process operation acts on them alone.
 abbrev pub state_dh : Lens State (Defs × List Cell)
@@ -192,7 +207,7 @@ state_dh = record {
 
 -- An exception that reached the top, recorded as a process records it.
 abbrev pub raised : Exception → State → State
-raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+raised y s = record s { trace = State.trace s ++ (uncaught y ∷ []) }
 
 pub raised-tell : (y : Exception) (s : State) → raised y s ≡ tell_at state_trace list-semigroup (uncaught y ∷ []) s
 raised-tell y s = path_sym (tell_at-list state_trace (uncaught y ∷ []) s)
@@ -294,6 +309,17 @@ callee (app (head h sp) (sym n _)) = some n
 callee (app (app f c) a) = callee (app f c)
 callee other = none
 
+-- JuliaLowering's compat.jl:2–6. A dot followed by one operator makes a broadcast
+-- callee (#2706). The operator `..` and a name like `.foo` are ordinary names.
+abbrev pub broadcast_name : List ℕ → Bool
+broadcast_name (x ∷ y ∷ ys) =
+  let t = first_token none y ys in
+  eqb x 46 && not (eqb y 46) && eqb t.length (suc (length ys)) && is_operator t.kind && not (is_word_operator t.kind)
+broadcast_name _ = false
+
+abbrev pub broadcast_call : Expr → Bool
+broadcast_call e = elim (callee e) [ | some n ↦ broadcast_name n | none ↦ false ]
+
 -- ---- eval's step is facts' `State` monad (#838, #864): an outcome is facts' `Step Exception`, its value
 -- going on and its exception ending the node.
 
@@ -303,7 +329,7 @@ then_o r k = bind_step r k
 -- The state a top-level statement starts in (#2876): at the store's newest version, as 1.14 runs each
 -- top-level statement in the latest world (`docs/design/world-age.md`).
 abbrev pub latest : State → State
-latest s = record { globals = State.globals s; trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.version s; version = State.version s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+latest s = record s { at = State.version s }
 
 -- What a statement after another starts from: a top-level one (`top`) from the newest version (`latest`),
 -- one in a block from where the one before left.
@@ -580,8 +606,7 @@ store_var n v s = elim (named_module n) [
 abbrev pub declare_t : List ℕ → State → State
 declare_t n s = elim (named_module n) [
   | some m ↦ latest s
-  | none ↦ record { globals = declb (t_stamp s) n (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s;
-      at = t_bumped n s; version = t_bumped n s; seals = State.seals s; replies = State.replies s; asks = State.asks s }
+  | none ↦ record s { globals = declb (t_stamp s) n (State.globals s); at = t_bumped n s; version = t_bumped n s }
 ]
 
 -- Where `x = v` declares `x` (#3538, layers 4 and 5), as rc2 does where lowering reaches `v`'s value: after
@@ -627,7 +652,7 @@ short is_and ev other s = (thrown (refused 2509), s)
 abbrev pub node : (Expr → State → Outcome × State) → Head → Expr → State → Outcome × State
 node ev h e s =
   cond (same_head h Toplevel || same_head h Block) (seq (same_head h Toplevel) ev e s) (
-  cond (same_head h Call) (cond (literal_power e) (lit_call ev e s) (call ev e s)) (
+  cond (same_head h Call) (cond (literal_power e) (lit_call ev e s) (cond (broadcast_call e) (thrown unsupported, s) (call ev e s))) (
   cond (same_head h Comparison) (let r = chain ev e s in (finish r.0, r.1)) (
   cond (same_head h (HeadToken Eq)) (assign ev e s) (
   cond (same_head h (HeadToken AmpAmp)) (short true ev e s) (
@@ -649,8 +674,8 @@ eval (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s)
 -- A program under a stream of replies to its writes (#3710) and one to its asks (#3844): its outcome and its
 -- output, from no globals and the builtin definitions.
 abbrev pub run_on : List bd.Wrote → List fx.Reply → ℕ → Expr → Outcome × List ℕ
-run_on ws fs fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = ws; asks = fs }) in (r.0, out_of r.1)
+run_on ws fs fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = ws; asks = fs; origin = 0 }) in (r.0, out_of r.1)
 
 -- A program, each of its writes written and its asks answered as the refusing binding answers them.
 abbrev pub run : ℕ → Expr → Outcome × List ℕ
-run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = []; asks = [] }) in (r.0, out_of r.1)
+run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = []; asks = []; origin = 0 }) in (r.0, out_of r.1)
