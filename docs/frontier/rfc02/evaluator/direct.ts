@@ -2,7 +2,7 @@
 // for the script's streams and process status. Keep both checks.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { Judged, Said } from "./answer";
+import { worldless, type Judged, type Said } from "./answer";
 
 export type Verdict = { verdict: string; reason: string };
 
@@ -49,7 +49,7 @@ export function compareDirect(image: Judged, s: Said, file?: string): Verdict {
   // An unfinished run can only promise a prefix. Both streams must
   // belong to the same direct run.
   if (s.end.startsWith("some (stops ") || s.code === 3) {
-    if ([a, b].some(r => r.out.subarray(0, s.out.length).equals(s.out) && r.err.subarray(0, s.err.length).equals(s.err))) return image;
+    if ([a, b].some(r => worldless(r.out).startsWith(worldless(s.out)) && worldless(r.err).startsWith(worldless(s.err)))) return image;
     return { verdict: "differs", reason: "different stream prefix from rc1, " + image.reason };
   }
   if (s.code === 0) return image;
@@ -70,7 +70,7 @@ export function compareDirect(image: Judged, s: Said, file?: string): Verdict {
   }
   if (a.status === b.status && a.status !== status) why.push("status " + status + ", rc1 " + a.status);
   for (const [name, got, expected] of [["stdout", s.out, a.out], ["stderr", s.err, err]] as const) {
-    if (got.equals(expected) || (name === "stdout" ? !a.out.equals(b.out) : !a.err.equals(b.err))) continue;
+    if (got.equals(expected) || worldless(got) === worldless(expected) || (name === "stdout" ? !a.out.equals(b.out) : !a.err.equals(b.err))) continue;
     let k = 0;
     while (k < got.length && got[k] === expected[k]) k++;
     const near = (x: Buffer) => JSON.stringify(x.subarray(k, k + 60).toString());

@@ -836,6 +836,9 @@ shown(@nospecialize(x)) = replace(repr(x), '\n' => ' ')
 
 const DEFINERS = (:jl_eval_thunk, :jl_method_def, :define_method, :declare_const, :declare_global)
 
+"What was written, without the numbers in `@world(T, 44590:44593)`: they count what Julia had defined before the program, so each host has its own."
+worldless(said) = replace(said, r"@world\((.*?), \d+:\d+\)" => s"@world(\1, _)")
+
 "Runs a program on the toy and in rc1, and looks whether all that it needs can be written."
 function try_out!(p::Program, start = starting_state(); isolated = false)
     says((threw, x)) = string(threw ? "throws " : "answers ", shown(x))
@@ -1668,7 +1671,7 @@ function batch(file, outdir, mode = "")
             p.why == "" || continue         # it's left out already, and may have written nothing at all
             said, wrote = get(endings, string(nameof(p.f)), ("doesn't end", (UInt8[], UInt8[])))
             # Where the toy stopped early, there is no end to compare. But what it wrote until then has to be how rc1 begins
-            agrees = p.stops_at == "" ? said == ending(p.ended, p.wrote) : all(map(startswith_bytes, wrote, p.wrote))
+            agrees = p.stops_at == "" ? worldless(said) == worldless(ending(p.ended, p.wrote)) : all(map(startswith_bytes, wrote, p.wrote))
             # the toy may be the one that's wrong. Then rc1's end counts, and the row keeps the note
             doubtful(p) && !agrees && (p.why = string("not judged: ", p.note, ", and another rc1 ", said))
             p.defines && p.why == "" && !agrees && begin

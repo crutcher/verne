@@ -102,12 +102,12 @@ give it, both with the same constant. rc2 then says "cannot assign a value to im
 (`update_implicit_resolution` in `src/module.c`). The definition named the first of them. It now says what rc2 says
 ([Globals.antt](../definition/src/Globals.antt), `had_from`).
 
-**A third, found by a proof: a route of more than 18 relays.** The definition looks at no more than 20 places for one name. A read that needs more
+**A third, found by a proof: a route of more than 18 relays.** The definition looked at no more than 20 places for one name. A read that needs more
 stopped and said so. But the comparison of the old source with the new one, in an import, took "not found within 20" for "another thing", ignored
-the import, and a later read could give another value than rc2. Now an import stops too, with the same words, if one of the searches that decide
-it ran out (`import_unsure` in [Globals.antt](../definition/src/Globals.antt)). [long.ts](long.ts) has 720 programs with 12 to 23 relays and no
-read before the end. Up to 18 relays the rule never stops; with 19 or more it does in 299 of 300 programs, and all that comes before the stop is
-as in rc2. Before the repair, 19 of these programs were wrong, each with 19 relays. A search without a limit is still to be made.
+the import, and a later read could give another value than rc2. Now it looks at as many places as there are events, and two more, and
+[SearchLaws.antt](../definition/src/SearchLaws.antt) proves that this is always enough. [long.ts](long.ts) has 720 programs with 12 to 23 relays
+and no read before the end. None stops and none is wrong; 135 differ as listed here (132 number 3, 3 number 9). Before the repair, 19 of these
+programs were wrong, each with 19 relays.
 
 **Number 9: the warning about a circle also comes when the name was never imported by name before.** A module has a name by a plain `using`, or its
 own `global x` was replaced (number 6), and imports it by name from a module that has it from there by a plain `using`. rc2 takes the import,

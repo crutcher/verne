@@ -104,6 +104,9 @@ export function read(text: string): Said {
 }
 const readable = (end: string) => end.replace(/\((?:\d+ ∷ )+\[\]\)|(?<=[\s(])\[\]/g, x => JSON.stringify(bytesIn(x).toString()));
 
+/** What was written, without the numbers in `@world(T, 44590:44593)`. They count what Julia had defined before, so each host has its own. */
+export const worldless = (x: Buffer) => x.toString("latin1").replace(/@world\((.*?), \d+:\d+\)/g, "@world($1, _)");
+
 /** What the program should write, and how many moves it may take: read off the image and its runner. */
 export type Wanted = { budget: number; out: Buffer; err: Buffer; note: string };
 export function wanted(run: string, image: string, term: string): Wanted {
@@ -141,13 +144,14 @@ export function judge(s: Said, want: Wanted): Judged {
   if ((s.code === 1 && !equal) || (s.code === 4 && equal)) throw Error("The definition says " + s.code + ", and the bytes say otherwise");
   const stop = end.match(/^some \(stops \((\w+) (".*")\)\)$/s);
   if (stop) {     // what it had written has to be a beginning of what it should write
-    const prefix = want.out.subarray(0, s.out.length).equals(s.out);
+    const prefix = worldless(want.out).startsWith(worldless(s.out));
     return say(prefix ? "stops" : "differs", stop[1] + ": " + stop[2] + (prefix ? "" : " (different stdout prefix)"));
   }
   if (s.code === 0) return say("missing", "the image has no such program");
   if (s.code === 1) return say("right");
   if (s.code === 2) return say("differs", (s.out.equals(want.out) ? "writes the same, and ends otherwise: " : "ends otherwise: ") + end.slice(0, 200));
   if (s.code === 3) return say("too long", "not over after " + want.budget + " moves");
+  if (worldless(s.out) === worldless(want.out) && worldless(s.err) === worldless(want.err)) return say("right", "but for the numbers of worlds");
   const [which, a, b] = s.out.equals(want.out) ? ["2", s.err, want.err] : ["1", s.out, want.out];
   let k = 0;
   while (k < a.length && k < b.length && a[k] === b[k]) k++;
