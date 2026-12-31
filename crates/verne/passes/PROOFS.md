@@ -25,6 +25,11 @@ What `passes` claims, and how each claim stands (#369; the format is `tools/type
 | `passes.optimize-exit` | every analysis the evaluator must find (`at_exit`) has its result after the optimizer | proved: `optimize-exit` | `passes.manager` |
 | `passes.optimize-none` | with no transform on, the optimizer and `prepare` change no statement (`optimize-none`, then `prepare-code`) | proved: `prepare-code` | `passes.manager` |
 | `passes.apply-drops` | a fact a transform doesn't preserve is gone after its step | proved: `apply-drops` | `passes.manager` |
+| `passes.free-check` | `calls::free_check` is `specs/Effects.antt`'s `free_check` (#3914): the table check | proved: `free_check` | |
+| `passes.free-reads` | `calls::free_reads` is `specs/Effects.antt`'s `free_reads` (#3914): the search for the check's readings | proved: `free_reads` | |
+| `passes.free-mark` | `calls::free_mark` is `specs/Summary.antt`'s `free_mark` (#3914): the mark a checked table gives its bodies | proved: `free_mark` | |
+| `passes.free-sound` | each body of a table `free_check` accepts has `free_mark`'s `effect_free` and `quiet` with that table (`MarkSoundIn`) | proved: `free-sound` | `passes.free-check` |
+| `passes.free-check-cases` | `free_check` takes calls of Main's global that a `read_function` reading names, and refuses a missing reading, one of another module, a method lookup among the readings, and a global assigned | checked: `free_check_takes_calls_its_readings_name` | `passes.free-check` |
 | `passes.prepare-planned` | `prepare` computes nothing under the reference profile and only the tail positions with tail calls on | checked: `prepare_runs_only_what_is_planned` | `passes.manager` |
 | `passes.unused` | `drop_unused`, on the main code and every method body, and then any facts kept, keeps what a program does: eval's `Passes`, for every process, host, depth and fuel | proved: `unused-passes` | `passes.in-place` |
 | `passes.in-place` | any edit that keeps the number of statements, and at each place leaves a statement that reads no blanked place or puts one silent statement for another whose value nobody reads, keeps what a program does | proved: `in-place-passes` | `passes.wiped` |
