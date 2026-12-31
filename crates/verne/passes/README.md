@@ -26,7 +26,7 @@ every transform here is to prove, so passes chain.
 |---|---|
 | `tail_at(x, p)` | Whether statement `p` (from 1) of `x` is a call in tail position, equal to `specs.tail_at`: a call whose value goes to `%p`, after which the walk from `p + 1`, bounded by the body's length, meets only moves of a carrier of the value (`%q = x`), `goto`s, and then a `return` of a carrier. Anything else (a call, a store to a slot or a global, `GotoIfNot`, `enter`, `leave`, `new`) ends the walk: not tail. Linear in the body. |
 | `tail_sites(x)` | Every statement of `x` that `tail_at` finds, in order, equal to `specs.tail_sites`: the result the tail-position analysis is to store (layer 7). |
-| `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its rows, each under any lawful reply, at `w`, reading nothing: `world_stable` when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned); `quiet` and `effect_free` when every statement acts on the frame alone (`pure_frame`: a move, a branch, a `return`, a slot's write). Each mark is sound (`infer-sound`). |
+| `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its rows, each under any lawful reply, at `w`, reading nothing: `world_stable` when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned); `quiet` and `effect_free` when every statement acts on the frame alone (`pure_frame`: a move, a branch, a `return`, a slot's write, or a call of the builtin table's, `===`, `!==` and `tuple`, by Core's or Base's name). Each mark is sound (`infer-sound`). |
 | `prepare(s, p, w, c)` | `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code under `s`'s options, in process `p` at world `w` (`mg.prepare`). Every fact of its result is sound (`prepare-sound`, no premise); with no transform on, its statements are `embed`'s (`prepare-code`). |
 | `require(s, p, w, a, x)` | Analysis `a`'s result on `x` (`mg.require`): the cached one, or a run in context `(p, w)` cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
 | `AnalyzerPhase::run(s, p, w, x)` | `require` for each analysis homed in `AnalyzerPhase` (`mg.analyze`). |
@@ -45,8 +45,12 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
   `holds_at`), through every binding whose replies are in `m`'s regime (`regime_of`), with any table of
   bodies, at every depth and fuel (eval's `Has`). `quiet`, `effect_free` and `footprint` are stated through
   the recording binding; `world_stable` starts from anchored handlers, as a call's first frame is.
-- **`infer cx x`:** the rows so far (#3914's plan: the builtin table, the meet over dispatch's candidates
-  and the fixpoint over a call graph are next).
+- **`infer cx x`:** the rows so far (#3914's plan: the meet over dispatch's candidates and the fixpoint over
+  a call graph are next).
+- **`builtin_row n`:** the builtin table: a function whose call by name gives a value or an exception and
+  keeps the process, with or without the program's methods. No program's method can take it (eval's `opens`
+  and `fresh` don't name it, #2064), so no lookup is read: its mark needs no reading. A row is added with its
+  `Row` proof in `lemmas/Builtins.antt` (most by `refl` and `grind`) and a case of `row-of`.
 
 ### Adding an analysis or a transform
 
@@ -64,7 +68,7 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 | Lemma | Says |
 |---|---|
 | `run-sound`, `Sound-weaken` | Each analysis's run is sound; a result that claims less than a sound one is sound. |
-| `infer-sound` (`lemmas/Effects.antt`) | Every mark `infer` gives is `MarkSound`. `stable-holds` is its `world_stable` row, eval's `has-world-frame` at the body; `quiet-holds` and `free-holds` its second row, eval's `has-logged-at` and `has-effectfree-at` with `pure-s_step` (a `pure_frame` statement's step gives a plain control and keeps the process). |
+| `infer-sound` (`lemmas/Effects.antt`) | Every mark `infer` gives is `MarkSound`. `stable-holds` is its `world_stable` row, eval's `has-world-frame` at the body; `quiet-holds` and `free-holds` its second row, eval's `has-logged-at` and `has-effectfree-at` with `pure-s_step` (a `pure_frame` statement's step gives a plain control and keeps the process). A call of the builtin table's is `call-ready` (`lemmas/Builtins.antt`): from each row's `Row` facts, its step through `s_named`, `s_builtin`, `guarded` and `invoke_settled`, or `invoked` with no bodies, gives a value or an exception and keeps the process. |
 | `prepare-sound` | `SoundFacts Sound (prepare s cx c)` for every `s`, `cx` and `c`: the premise an evaluator feature needs (`SoundProgram`). Built from `embed-sound`, `require-sound`, `apply-sound` and the phases' `-sound` lemmas. |
 | `optimize-exit` | Every analysis in `at_exit s` has its result in `optimize s x`. |
 | `optimize-none`, `prepare-code` | With no transform on, the optimizer and `prepare` change no statement. |
