@@ -70,8 +70,11 @@ old foundation in the meantime is migration work later.
   is handed off;
 - its progress is reported on #1340.
 
-The current one is #3687's effects and regimes plan (the E-plan, with #3686 and #3669). The
-state/effect/binding rework before it ([ADR 0010](../adr/0010-foreign-call-environment/README.md):
+The current one is #3687's effects and regimes plan (the E-plan, with #3686 and #3669). **It covers
+the E-plan's foundation only** (the maintainer's answer to #3687's option 1, 2026-12-30): through
+E4's inference (#3914), #3669 and #3852. The E-plan's optimizers (E5, E6c, dead cells, folding with
+cells, inlining) are feature work, ranked by corpus impact under [coverage before JIT mechanics](#coverage-before-jit-mechanics).
+The state/effect/binding rework before it ([ADR 0010](../adr/0010-foreign-call-environment/README.md):
 #2479, #2191, #2868, #2486) closed with barrier #3379 on 2026-12-30.
 
 **The serial period (2026-12-29 to 2026-12-30; #3379, #3696).** While barrier #3379 was open, the
@@ -83,6 +86,78 @@ rebase bounces cost more than the parallelism gained. Its measurements, pick→l
 reruns, conflicts and layers per landing, are summarised in the comments on
 [#39](https://github.com/crutcher/verne/issues/39). The planning economics review
 ([META_CYCLE.md](META_CYCLE.md)) weighs whether the barrier paid for itself.
+
+### Coverage before JIT mechanics
+
+> "Extending parsing/lowering/test equivalence coverage over this surface is a higher goal than the
+> JIT mechanics, *because* until we've covered this, we have unmodelled semantics which may force
+> redesigns. We don't want to remove the "recursive eval proofs hold space for JIT code" as a thing;
+> but the general support goal outside of framework refinement and semantics should be impact ordered
+> over this surface" (the maintainer, 2026-12-30; #1340)
+
+"This surface" is the conformance corpus (#4010): Base, the stdlib, and the libraries added to it
+(#4082: the AlgebraicJulia packages, DataStructures, OrderedCollections, LogExpFunctions, and their
+dependencies).
+
+**Why:** a part of the surface that Verne doesn't parse, lower or run yet may hold semantics the
+evaluators don't model. Found late, such semantics can force a redesign of whatever was built on the
+old model, and an optimizer is built on all of it. Coverage turns that unknown into known work
+first.
+
+**What "JIT mechanics" means** (the maintainer, 2026-12-30):
+
+> "Optimizer transforms are not JIT transforms; a JIT here is a potential future mechanic where an
+> evaluator may replace portions of an xcode tree with generated machine code (for some machine or
+> virtual machine or bytecode); in a way similar to the incremental way that v8 and Java does. they
+> are related"
+
+A JIT is an evaluator feature: it replaces parts of a body's XCode with generated code, piece by
+piece while the program runs. Optimizer transforms rewrite XCode into XCode. They are related
+because a JIT would consume what the optimizers do: the analyses and the facts kept beside a body
+(`XCode.facts`, #4054), and the relation a pass preserves. No JIT work is filed today.
+
+**The tiers.** Feature work is ranked in three tiers, in this order:
+
+1. **Framework refinement and semantics.** The directed foundational change (the E-plan's
+   foundation), the phases and passes made real in the code (#4054's layers), `Semantics` and its
+   environment (#1688, #1693), and the proofs that hold space for JIT code: the recursion against
+   the machine (tail-sim, #1697), the relation a pass preserves (#3908), and sound marks. A fix to
+   what a construct means, such as a wrong answer or a world-age rule, is semantics.
+2. **General support, ranked by impact over the corpus.** Everything else: what widens the surface
+   Verne parses, lowers and runs equivalently, by the corpus's ladder (parse, then lower, then load,
+   then equivalent tests), weighted by the refusals a blocker accounts for and the fan-out it
+   unblocks (the corpus ranking, #4024, and the [corpus pull](#two-passes)). **Optimizer
+   transforms are in this tier** (the E-plan's E5 and E6c, dead cells, folding, reordering,
+   inlining; #3687, option 1). No rule puts them last: each is ranked by its measured impact on the
+   corpus, such as the share of bodies it fires on or the tests it frees, and one with little
+   measured impact ranks low on that evidence. That measure is the value side of
+   [optimizers follow semantics](#optimizers-follow-semantics), whose couplings still apply.
+3. **JIT mechanics,** as defined above: generating code for parts of XCode, and its tuning. An item
+   here is pulled up only on corpus evidence, cited on the item and in the plan step's #1340
+   comment.
+
+**The corpus's tooling is ranked with tier 1,** as meta work (#4020 to #4029, #4082), because tier
+2's order is read from it. Until its ranking exists, tier 2 is ordered by the measures the
+[feature-order review](#feature-order) reads by hand.
+
+**How it combines with the other rules:**
+- **[Directed foundational changes first](#directed-foundational-changes-first)** is tier 1's head,
+  and holds the feature slots as before. It covers the E-plan's foundation only (#3687, option 1),
+  so a slot that the foundation frees goes to tier 2 by impact.
+- **Pass 1 of the [two passes](#two-passes) is unchanged.** A tier never orders an item before its
+  blockers, and a blocker inherits its dependents' place: a lower-tier item that blocks tier-1 work
+  is ranked with tier 1.
+- **Pass 2 ranks inside a tier.** The weak edges (blast radius, lowering → eval, the corpus pull,
+  payback, collisions) move an item among its tier's items. The tiers are kept in the project's
+  Rank, which the planner's pass 2 starts from.
+- **Proofs that hold space are tier 1; proving a particular transform is tier 2,** ranked with the
+  transform.
+- **Tail-call optimization is downstream of coverage** (the maintainer, 2026-12-30: "tail call optim
+  is downstream of coverage of julia features; we work it in where we can"). The tail move on the
+  machine and its option (#1697 to #1699, and #4054's tail layers) are tier 2, taken where they
+  fit beside coverage work and never ahead of it by rule. What tier 1 keeps is the proof that holds
+  the space: the recursion against the machine (tail-sim).
+- Wrong-answer fixes for code already on `main` still outrank all three tiers.
 
 ### Two passes
 
@@ -102,8 +177,15 @@ blocked-by links.
      ([below](#blast-radius-and-sequence-points));
    - the **soft dependency from lowering to eval**, scaled by its uncertainty
      ([below](#lowering-leans-on-eval));
+   - the **coupling of optimizers to XCode**, in both directions, each weighed as a blast radius
+     ([below](#optimizers-follow-semantics));
    - **meta payback**: an item that pays back within 4 days moves forward
      ([META_CYCLE.md](META_CYCLE.md), "Meta work is an investment in velocity");
+   - the **corpus pull** (the maintainer, 2026-12-30; #4010's D5): an issue is pulled forward by hours
+     that grow with the log of the corpus items it unblocks, under a cap, so the largest blocker can't
+     outrank everything. The weights are in `docs/weak_edges.json`; the planner applies them once
+     the corpus ranking exists (#4024, then #4027), and until then the feature-order review reads
+     the measures by hand;
    - the **expected collision spillage** of items that edit the same hot files: groups entered by
      hand, and the spill log's `cross-conflict` entries that name the colliding issues, each pushed by
      the minutes it lost, halved every 3 days of its age (`spill_half_life_days` in
@@ -117,8 +199,10 @@ blocked-by links.
 **The tool** (#3382; [tools/README.md](../tools/README.md)) is `bun tools/typescript/src/schedule.ts plan`.
 - **Its policy** is [`docs/weak_edges.json`](weak_edges.json): the radii (each with its barrier, the
   change's issues and the `area:*` labels' shares of its migration hours), the lowering pulls by
-  `eval-impact:high` and `eval-impact:low` label (with neither, unknown), the payback horizon, and
-  collision groups entered by hand. With `--spills scratch/spill` it adds the `cross-conflict` spills
+  `eval-impact:high` and `eval-impact:low` label (with neither, unknown), the payback horizon,
+  collision groups entered by hand, the couplings (directed groups, `from` the issues that may
+  change XCode's shapes, `to` the items that lean on them), and the corpus pull's weights (a
+  `//corpus` entry, a comment to the tool until #4027 reads it). With `--spills scratch/spill` it adds the `cross-conflict` spills
   that carry an `issues:` line.
 - **Every edge is in agent-hours.** It moves an item along the queue's time axis, the summed estimates
   of the items before it. The report gives each moved item's place by pass 1 alone and by both
@@ -175,6 +259,56 @@ still cheap.
   evaluators handle. That settles high or low cheaply, and a high one moves forward before more eval
   work is built on the old semantics.
 - It ranks feature work, and the lanes' order for PRs outside the rework. It doesn't override
+  [directed foundational changes first](#directed-foundational-changes-first) while one runs.
+
+### Optimizers follow semantics
+
+> "we want *some* optimizations to be built; but we have a coupling risk, lowering or eval feature
+> work may change XCode, which requires the optimizers to be rebuilt, and optimizer research may also
+> change xcode; so we want the optimizer work to be impact sorted, and some core semantic work may
+> end up disabling an optimizer transform which will then need to be reworked afterwards." (the
+> maintainer, 2026-12-30;
+> [#3687](https://github.com/crutcher/verne/issues/3687#issuecomment-8236153631), question 6)
+
+**Why:** a transform is proved against XCode's shapes as they are. Lowering and eval features still
+move those shapes, and so does research on the optimizers. A transform built on a shape that then
+moves is built twice.
+
+- **Optimizer work is impact-sorted.** Each transform is ranked by its value against its coupling.
+  - Value is what it unlocks or speeds up, with evidence.
+  - Coupling is the XCode shapes it reads or rewrites, and the open issues that may change them.
+  - The transforms that pay most and lean least on moving shapes go first. The sort is redone when a
+    transform is filed, and when an issue that moves a shape opens or closes. The first one is on
+    [#3687](https://github.com/crutcher/verne/issues/3687#issuecomment-8236384444).
+- **The coupling is a weak edge, in both directions,** weighed as a blast radius: the chance that the
+  change reaches the item's shapes, times the item's rework. They are the `couplings` of
+  `docs/weak_edges.json`.
+  - *Semantics → optimizer:* while a lowering or eval issue that may change a shape is open, the
+    transforms on that shape are pushed back.
+  - *Optimizer research → XCode's consumers:* while research that may change XCode is open (a new
+    statement kind, a new relation for passes), the stage's own consumers of it are pushed back.
+  - An edge pushes only its `to` side. A collision group can't say this: it keeps whichever item
+    ranks first.
+- **Core semantic work never waits for an optimizer,** in rank or in review. No edge pushes a
+  lowering or eval feature behind a transform. Optimizer research that changes XCode migrates
+  XCode's consumers in the layer that makes the change, and that cost is in its own estimate.
+- **A semantic change may disable a transform.** When it breaks a transform's proof or what the
+  transform assumes, the change lands with the transform switched off. It isn't held until the
+  transform is repaired, and it doesn't repair the transform itself unless that is a few lines.
+- **Every transform has a switch of its own, from its first layer:**
+  - the pipeline leaves it out when it is off, and the others still run and still chain;
+  - its code and proofs are in a module of their own that no other transform, and nothing outside
+    the passes crate, imports, so its target can be parked without breaking a build;
+  - its proof is its own statement about its own output, so the pipeline's proof is the chain of
+    those that are on.
+- **A disabled transform gets a rework issue,** filed by the change that disabled it. The issue
+  cites that change, says which shape or assumption moved, and takes a `couplings` entry if the
+  shape is still moving. It is ranked by the same sort, not ahead of semantic work.
+- **E6c (#3915, the congruence of the pass relation) gates only the passes whose proofs need it:**
+  those that drop, add or reorder cells inside a body, or replace code that allocates. Blocked-by
+  links to it go on those alone. A pass whose input and output keep the same heap and the same
+  exchanges proves its simulation directly and doesn't wait.
+- It ranks optimizer work among itself and against features. It doesn't override
   [directed foundational changes first](#directed-foundational-changes-first) while one runs.
 
 ### Planning is a spillage surface
@@ -446,6 +580,9 @@ the rules it ranks by, and the order as last reviewed.
   theorem check, and every layer in flight there is a merge repair
   ([TOOLCHAIN.md](TOOLCHAIN.md#what-a-pool-day-costs)). When to hold a window is the maintainer's
   to confirm, as a `decision` on the split's issue.
+- **Coverage before JIT mechanics** ([above](#coverage-before-jit-mechanics)): the review keeps the
+  three tiers and orders tier 2, optimizer transforms included, by impact over the corpus. It
+  cites the measurement behind each optimizer's place, and behind any JIT item it pulled up.
 - **A milestone's number is not its rank.** An issue with no milestone that accounts for refused
   programs can rank ahead of a later milestone's work, and of the current one's refinements.
 
@@ -478,7 +615,8 @@ A step:
 1. runs `tools/python/schedule.py audit` and fixes what it lists, and triages the Handoff items
    that `schedule.py handoff` lists ([FLOW.md](../FLOW.md#handoff));
 2. re-ranks by the [two passes](#two-passes): the blocked-by graph, then the weak edges, with
-   [directed foundational changes first](#directed-foundational-changes-first). It moves Backlog items
+   [directed foundational changes first](#directed-foundational-changes-first) and
+   [coverage before JIT mechanics](#coverage-before-jit-mechanics). It moves Backlog items
    that meet the bar to Ready, and sets the Claimable of each item it makes Ready (a `claim:*` label;
    `any` when its scope and checks are self-contained, [above](#claiming));
 3. runs `tools/python/schedule.py sync --weak-edges --apply`: the iterations, packed in the two

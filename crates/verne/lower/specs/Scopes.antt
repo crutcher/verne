@@ -13,7 +13,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from native.Bool use eqb, ltb
 from RattleGenerated.Prelude use min
-from Rattle.syntax.types use Tuple, Call, Curly, Token, Generator
+from Rattle.syntax.types use Tuple, Call, Curly, Token, Generator, Macrocall
 from Rattle.lexer.types use KwExport, KwPublic, KwUsing, KwImport
 from Rattle.syntax.specs.Classes use same_head
 from native.List use length
@@ -28,7 +28,7 @@ from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
 from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, latest, label_jump, jump, header_jump, label_body, syntax_err, unexpanded, TNode, tn_name
 from Rattle.lower.specs.Desugar use tname, tcurly, tva, tcore, tfn, tn_slot, tn_top, tn_sym, tn_call
-from Rattle.lexer.types use KwWhile, KwContinue
+from Rattle.lexer.types use KwIf, KwWhile, KwContinue
 from Rattle.syntax.types use Token as HeadToken
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa, placeholder
 from Rattle.lower.specs.Desugar use tuple_count, short, is_kwd_mark, tcurly, tn_name
@@ -142,7 +142,7 @@ pub data Res : Type 0 where
   r_type_decl : List ℕ → Option (List ℕ) → Res
   -- `struct t <: s … end` (#740), at the top level: its name, supertype, mutability, fields' names and
   -- types.
-  r_struct_decl : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → Res
+  r_struct_decl : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → ℕ → Res
   -- A struct's default constructor's body (#740): `new(t, x…)` of its parameters, the fields named,
   -- each flagged one converted to its field's type first (the converting constructor's).
   r_new : List ℕ → List (List ℕ) → List Bool → Res
@@ -631,29 +631,61 @@ placeholder_gen f a = false
 -- of `(_ for _ in it)` (`placeholder_gen`, #3219); in a
 -- function's body (`in_fn`), a `const`, or a form only the top level allows (a `module`, `struct` or
 -- `abstract type`). Validation runs before desugaring, so these come before `jl_first`'s.
+-- A single-argument @label and a @goto need one target in this method.
+-- Count through applications, never through another method or closure.
+abbrev pub macro_prefix_is : Core → List ℕ → Bool
+macro_prefix_is (c_app (c_head h) (ref t)) name = same_head h Macrocall && same t name
+macro_prefix_is other name = false
+
+abbrev pub target_count : Core → List ℕ → ℕ
+target_count (c_app f (ref y)) x = cond (macro_prefix_is f (bytes "@label") && same x y) 1 (target_count f x)
+target_count (c_app f a) x = min (target_count f x + target_count a x) 18446744073709551615
+target_count other x = 0
+
+abbrev pub extra_jump : Core → Bool
+extra_jump (c_app f a) = macro_prefix_is f (bytes "@label") || macro_prefix_is f (bytes "@goto")
+extra_jump other = false
+
+abbrev pub paired : Core → Core → Core → Bool
+paired body f (ref x) = not (same x (bytes "_")) && (macro_prefix_is f (bytes "@label") || macro_prefix_is f (bytes "@goto"))
+  && eqb (target_count body x) 1
+paired body f a = false
+
+-- The zero-argument @generated marker is legal as the condition of an if.
+abbrev pub generated_condition : Core → Core → Bool
+generated_condition (c_head h) a = same_head h (Token KwIf) && macro_prefix_is a (bytes "@generated")
+generated_condition other a = false
+
+abbrev pub valid_in : Bool → Core → Core → Option Error
+valid_in in_fn body (c_app f a) = cond (in_fn && generated_condition f a) none
+  (cond (in_fn && extra_jump f) (some expansion_gap)
+  (cond (placeholder_gen f a || (in_fn && paired body f a)) (valid_in in_fn body a) (or_else (valid_in in_fn body f) (valid_in in_fn body a))))
+valid_in in_fn body (assign x sp v) = valid_in in_fn body v
+valid_in in_fn body (typed_decl x t) = valid_in in_fn body t
+valid_in in_fn body (scope k b) = valid_in in_fn body b
+valid_in in_fn body (let_in k x v b) = or_else (valid_in in_fn body v) (valid_in in_fn body b)
+valid_in in_fn body (loop_for l it b) = or_else (valid_in in_fn body it) (valid_in in_fn body b)
+valid_in in_fn body (c_seq a b) = or_else (valid_in in_fn body a) (valid_in in_fn body b)
+valid_in in_fn body (c_ssa_let x a b) = or_else (valid_in in_fn body a) (valid_in in_fn body b)
+valid_in in_fn body (c_where x a b) = or_else (valid_in in_fn body a) (valid_in in_fn body b)
+valid_in in_fn body (destructure p sp v) = valid_in in_fn body v
+valid_in in_fn body (method f at ps b) = valid_in true b b
+valid_in in_fn body (lambda self at ps b) = valid_in true b b
+valid_in in_fn body (ref x) = cond (placeholder x) (some under_read) none
+valid_in in_fn body (label_jump q x) = cond (placeholder x) (some under_read) none
+valid_in in_fn body invalid = some invalid_syntax
+valid_in in_fn body (const_decl x) = cond in_fn (some const_function) none
+valid_in in_fn body module_block = cond in_fn (some (top_only true)) none
+valid_in in_fn body latest = cond in_fn (some (top_only true)) none
+valid_in in_fn body (struct_decl at t s m ns ts dc _) = cond in_fn (some (top_only true)) none
+valid_in in_fn body (type_decl t s) = cond in_fn (some (top_only true)) none
+-- A macro call still present in a method needs expansion before installation (#3064).
+valid_in in_fn body (c_head g) = cond (in_fn && same_head g Macrocall) (some expansion_gap)
+  (cond (in_fn && top_form g) (some (top_only true)) none)
+valid_in in_fn body other = none
+
 abbrev pub valid_first : Bool → Core → Option Error
-valid_first in_fn (c_app f a) = cond (placeholder_gen f a) (valid_first in_fn a) (or_else (valid_first in_fn f) (valid_first in_fn a))
-valid_first in_fn (assign x sp v) = valid_first in_fn v
-valid_first in_fn (typed_decl x t) = valid_first in_fn t
-valid_first in_fn (scope k b) = valid_first in_fn b
-valid_first in_fn (let_in k x v b) = or_else (valid_first in_fn v) (valid_first in_fn b)
-valid_first in_fn (loop_for l it b) = or_else (valid_first in_fn it) (valid_first in_fn b)
-valid_first in_fn (c_seq a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
-valid_first in_fn (c_ssa_let x a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
-valid_first in_fn (c_where x a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
-valid_first in_fn (destructure p sp v) = valid_first in_fn v
-valid_first in_fn (method f at ps b) = valid_first true b
-valid_first in_fn (lambda self at ps b) = valid_first true b
-valid_first in_fn (ref x) = cond (placeholder x) (some under_read) none
-valid_first in_fn (label_jump q x) = cond (placeholder x) (some under_read) none
-valid_first in_fn invalid = some invalid_syntax
-valid_first in_fn (const_decl x) = cond in_fn (some const_function) none
-valid_first in_fn module_block = cond in_fn (some (top_only true)) none
-valid_first in_fn latest = cond in_fn (some (top_only true)) none
-valid_first in_fn (struct_decl at t s m ns ts dc) = cond in_fn (some (top_only true)) none
-valid_first in_fn (type_decl t s) = cond in_fn (some (top_only true)) none
-valid_first in_fn (c_head g) = cond (in_fn && top_form g) (some (top_only true)) none
-valid_first in_fn other = none
+valid_first in_fn c = valid_in in_fn c_bad c
 
 -- Whether an application's function is a `while`'s head and condition, so that its argument is the
 -- body.
@@ -718,7 +750,7 @@ top_module other = false
 -- The statement's first syntax error: none for a `module` block at top level; its validation's (#405,
 -- #1867, #2353); else desugaring's, `jl_first`'s; else a named jump's (#962, `label_first`).
 abbrev pub first_err : Core → Option Error
-first_err c = cond (top_module c) none (or_else (valid_first false c) (or_else (jl_first c) (label_first false c)))
+first_err c = cond (top_module c) none (or_else (valid_in false c_bad c) (or_else (jl_first c) (label_first false c)))
 
 -- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
 -- ---- Definitions (#656)
@@ -1123,6 +1155,12 @@ decl_seq (x ∷ xs) s r = r_seq (decl_call x s) (decl_seq xs s r)
 abbrev pub hoist : List Frame → List (List ℕ) → Res × State → Res × State
 hoist env ds r = cond (in_method env) r (decl_seq ds false (decl_seq (gsets r.0) true r.0), r.1)
 
+-- A discarded field is an empty pattern. indexed_iterate still extracts it.
+abbrev pub discard_pattern : Res → Res
+discard_pattern (global x) = cond (placeholder x) (r_head Tuple) (global x)
+discard_pattern (r_app f a) = r_app (discard_pattern f) (discard_pattern a)
+discard_pattern other = other
+
 abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
 res known env h (c_lit l) st = (r_lit l, st)
 res known env h (ref x) st = (read env x, st)
@@ -1182,7 +1220,7 @@ res known env h (destructure p sp v) st =
   let rv = res known env h v st in
   let rp = res known env h p rv.1 in
   -- A typed local among the names (#2080) would take its element unconverted: refused.
-  (cond (any_typed env (pnames p)) r_bad (r_destructure rp.0 rv.0), rp.1)
+  (cond (any_typed env (pnames p)) r_bad (r_destructure (discard_pattern rp.0) rv.0), rp.1)
 res known env h (next_outer x) st = elim (lookup (outside env) x) [
   | some b ↦ elim b [ | local k ↦ (cond (is_typed (outside env) x) r_bad (take_slot k), st) | declared ↦ (take_global x, fail st outer_missing) | implicit ↦ (take_global x, fail st outer_missing) | static k ↦ (r_bad, st) ]
   | none ↦ (take_global x, fail st outer_missing)
@@ -1213,8 +1251,8 @@ res known env h (typed_decl x t) st = cond (is_local env x)
   (cond (typed_here env x) (void, st) (r_bad, st))
   (cond (in_method env) (r_bad, fail st global_type_fn)
     (let rt = res known env h t st in (r_ssa_let gtype_ssa rt.0 (r_gtype x), rt.1)))
-res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env && not (captures_signature env (s ∷ ts)))
-  (r_struct_decl at t s m ns ts dc, st) (r_bad, st)
+res known env h (struct_decl at t s m ns ts dc ninit) st = cond (at_top env && not (captures_signature env (s ∷ ts)))
+  (r_struct_decl at t s m ns ts dc ninit, st) (r_bad, st)
 res known env h (param x t) st = (r_bad, st)
 res known env h (method f at ps body) st = cond (global_method env f) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [
   | some mo ↦

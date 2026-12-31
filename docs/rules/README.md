@@ -19,15 +19,17 @@ since 1.10" for 1.10.11, 1.11.9, 1.12.6, 1.13.5 and both release candidates. Aft
 
 | Topic | promised | free | a bug | open | Verne answers |
 |---|---|---|---|---|---|
-| [Calls and methods](calls.md) | 2 | 0 | 1 | 2 | 3 of 5 |
+| [Calls and methods](calls.md) | 2 | 0 | 2 | 2 | 4 of 6 |
 | [Order of evaluation](order.md) | 3 | 1 | 0 | 1 | 3 of 5 |
-| [Assignment](assignment.md) | 2 | 0 | 1 | 2 | 2 of 5 |
+| [Assignment](assignment.md) | 3 | 0 | 4 | 2 | 3 of 9 |
 | [Loops, closures and cleanup](control.md) | 2 | 0 | 2 | 1 | 3 of 5 |
-| [Numbers](numbers.md) | 3 | 1 | 1 | 0 | 3 of 5 |
-| [Types and dispatch](types.md) | 2 | 1 | 2 | 0 | 1 of 5 |
-| All | 14 | 3 | 7 | 6 | 15 of 30 |
+| [Numbers](numbers.md) | 3 | 1 | 4 | 0 | 3 of 8 |
+| [Types and dispatch](types.md) | 2 | 1 | 4 | 0 | 1 of 7 |
+| [Parsing and strings](parsing.md) | 2 | 0 | 3 | 0 | 2 of 5 |
+| [Collections and reductions](collections.md) | 1 | 0 | 7 | 0 | 1 of 8 |
+| All | 18 | 3 | 26 | 6 | 20 of 53 |
 
-Verne answers 15 of the 30 programs, and refuses the other 15: it stops with "not supported by verne
+Verne answers 20 of the 53 programs, and refuses the other 33: it stops with "not supported by verne
 yet" and gives no answer. Each program is a conformance test
 ([answered](../../tests/conformance/run), [refused](../../tests/conformance/unsupported), named `rule_*`).
 
