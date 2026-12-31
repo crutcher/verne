@@ -19,6 +19,10 @@ test("a doubled definition in an AnTT file (#4454)", () => {
   expect(problems("a.antt", "pub mod Heads\npub mod Heads\n")).toEqual(["a.antt:1,2: `mod Heads` is defined 2 times"]);
   // The colon on the next line, and a `mutual` block's member.
   expect(problems("a.antt", "pub long-name {𝓁}\n  : ℕ\nlong-name = 0\npub long-name : ℕ\n").length).toBe(1);
+  // Implicit binders on the lines below, and with braces inside.
+  expect(problems("a.antt", "bar {a}\n  {b} : ℕ\nbar {a}\n  {b} : ℕ\n").length).toBe(1);
+  expect(problems("a.antt", "foo {A} {f : {x : A} → A} : ℕ\nfoo {A} {f : {x : A} → A} : ℕ\n").length).toBe(1);
+  expect(problems("a.antt", "{- a {- nested -}\nfoo : ℕ\n-}\nfoo : ℕ\n")).toEqual([]);
   expect(problems("a.antt", "abbrev mutual\n  even : ℕ → Bool\n  even n = true\neven : ℕ → Bool\n")).toEqual(["a.antt:2,4: `even` is defined 2 times"]);
 });
 
@@ -63,7 +67,18 @@ g : ℕ
 test("a doubled item in an `.rt` file, and what isn't one", () => {
   expect(problems("lib.rt", "pub fn va_call(n: u64) -> u64 { n }\nfn va_call(m: u64) -> u64 { m }\n")).toEqual(["lib.rt:1,2: `va_call` is defined 2 times"]);
   expect(problems("lib.rt", "pub struct S;\nenum S {}\n").length).toBe(1);
-  const fine = `pub mod report;
+  expect(problems("lib.rt", "unsafe fn z() {}\n#[test] fn z() {}\nstatic mut N: u64 = 0;\nstatic N: u64 = 0;\n").length).toBe(2);
+  const fine = `const_assert!(A);
+const_assert!(B);
+pub const fn a() {}
+pub const fn b() {}
+static mut C: u64 = 0;
+static mut D: u64 = 0;
+#[cfg(test)]
+fn h() {}
+#[cfg(not(test))]
+fn h() {}
+pub mod report;
 pub fn report() {}
 macro_rules! check { () => {} }
 fn check() {}

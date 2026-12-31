@@ -424,24 +424,25 @@ export function definedName(line: string, file: string): string | null {
 
 /** A top-level head in AnTT: a signature (`name :`, implicit binders allowed), a `data` or `record`, a named
  * `unfolding` or `ruleset` list, or a `mod`. A clause (`name x = …`) is none. */
-const ANTT_HEAD = /^(?:(?:pub|abbrev|unfoldable|pattern|instance)\s+)*(?:(?:data|record)\s+([^\s(){}:;]+)(?=[\s:({]|$)|(?:unfolding|ruleset)\s+([^\s(){}:;=]+)\s*=|mod\s+([^\s;]+)|([^\s(){};"]+)\s*(?:\{[^}]*\}\s*)*:(?=\s|$))/;
+const ANTT_HEAD = /^(?:(?:pub|abbrev|unfoldable|pattern|instance)\s+)*(?:(?:data|record)\s+([^\s(){}:;]+)(?=[\s:({]|$)|(?:unfolding|ruleset)\s+([^\s(){}:;=]+)\s*=|mod\s+([^\s;]+)|([^\s(){};"]+)\s*(?:\{(?:[^{}]|\{[^{}]*\})*\}\s*)*:(?=\s|$))/;
 const ANTT_MUTUAL = /^(?:(?:pub|abbrev|unfoldable)\s+)*mutual\s*(?:--.*)?$/;
-const RT_HEAD = /^(?:pub(?:\([^)]*\))?\s+)?(fn|const|static|struct|enum|trait|type|mod|macro_rules!)\s*([A-Za-z_]\w*)/;
+const RT_HEAD = /^(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|unsafe|async)\s+(?=(?:(?:unsafe|async)\s+)?fn\b))*(?:unsafe\s+(?=fn\b|trait\b))?(macro_rules!(?=\s*\w)|(?:fn|const|struct|enum|trait|type|mod)(?=\s)|static(?=\s)(?:\s+mut(?=\s))?)\s*([A-Za-z_]\w*)/;
 
-/** A file's lines with those of its block comments emptied; a comment counts where it starts a line. */
+/** A file's lines with those of its block comments emptied. A comment counts where it starts a line; comments
+ * nest. */
 function uncommented(text: string, open: string, close: string): string[] {
-  let inside = false;
+  let depth = 0;
   return text.split("\n").map(line => {
-    const starts = !inside && line.trimStart().startsWith(open);
-    if (!inside && !starts) return line;
-    inside = !line.includes(close);
+    if (depth === 0 && !line.trimStart().startsWith(open)) return line;
+    depth += line.split(open).length - line.split(close).length;
+    depth = Math.max(depth, 0);
     return "";
   });
 }
 
 /**
  * The top-level names that a `.rt` or `.antt` file defines, each with the lines that define it. In `.rt`
- * these are the items at the left margin; in `.antt` the heads at the left margin and those of a `mutual`
+ * these are the items at the left margin, those under `#[cfg(…)]` left out; in `.antt` the heads at the left margin and those of a `mutual`
  * block's members. What a `mod`, `impl` or `where` block holds is indented and left out. A module is kept
  * as `mod NAME` and a macro as `NAME!`: each may share its name with an item.
  */
@@ -449,9 +450,15 @@ export function declarations(text: string, file: string): Map<string, number[]> 
   const out = new Map<string, number[]>();
   const add = (name: string, i: number) => { if (name !== "_" && name !== "mod _") out.set(name, [...(out.get(name) ?? []), i + 1]); };
   if (file.endsWith(".rt")) {
+    let cfg = false; // the item to come is under a `#[cfg(…)]`, which may have a twin under another
     uncommented(text, "/*", "*/").forEach((line, i) => {
-      const m = line.match(RT_HEAD);
-      if (m) add(m[1] === "mod" ? `mod ${m[2]}` : m[1] === "macro_rules!" ? `${m[2]}!` : m[2]!, i);
+      const attributes = line.match(/^(?:#\[[^\]]*\]\s*)*/)![0];
+      cfg ||= attributes.includes("#[cfg");
+      const item = line.slice(attributes.length);
+      if (item === "" || item.startsWith("//")) return;
+      const m = item.match(RT_HEAD);
+      if (m && !cfg) add(m[1] === "mod" ? `mod ${m[2]}` : m[1] === "macro_rules!" ? `${m[2]}!` : m[2]!, i);
+      cfg = false;
     });
     return out;
   }
@@ -463,9 +470,15 @@ export function declarations(text: string, file: string): Map<string, number[]> 
     if (indent === 0) member = ANTT_MUTUAL.test(line) ? 0 : null;
     else if (member === 0) member = indent;
     if (indent !== (member ?? 0)) return;
-    // A signature's colon may open the next line.
-    const next = lines.slice(i + 1).find(l => l !== "")?.trimStart() ?? "";
-    const m = (/^:(\s|$)/.test(next) ? `${line.trim()} ${next}` : line.trim()).match(ANTT_HEAD);
+    // A signature's implicit binders and its colon may open the lines below it.
+    let head = line.trim();
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j]!.trimStart();
+      if (next === "") continue;
+      if (lines[j]!.length - next.length <= indent || !/^(\{|:(\s|$))/.test(next)) break;
+      head += ` ${next}`;
+    }
+    const m = head.match(ANTT_HEAD);
     if (m) add(m[3] !== undefined ? `mod ${m[3]}` : (m[1] ?? m[2] ?? m[4])!, i);
   });
   return out;

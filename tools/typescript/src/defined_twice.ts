@@ -2,8 +2,9 @@
 /**
  * No `.antt` or `.rt` file defines one top-level name twice (#4454). Git can merge two copies of a
  * definition without a conflict (31 December: three records of `lower/proofs/Invariants.antt`), and only
- * the build says so, much later. `declarations` (lib/merge_queue.ts) reads the names; `merge_queue.ts
- * precheck` reports the ones a batch added. All files are read, tracked or new, which takes under 2 s.
+ * the build says so, much later. `declarations` (lib/merge_queue.ts) reads the names, also for
+ * `merge_queue.ts precheck`, which looks only at the names that a batch's added lines define at the left
+ * margin. All files are read, tracked or new, which takes a few seconds.
  *
  *     bun tools/typescript/src/defined_twice.ts [FILE...]
  */
