@@ -172,5 +172,6 @@ Each is small, and none needs an RFC decision. Each has an issue draft, with its
 | Proofs about programs, published semantics | [programs.md](research/programs.md) | 01, 04, 11 |
 | Performance and a JIT path | [perf.md](research/perf.md) | 02, 03, 10 |
 | Proof engineering at scale | [proofeng.md](research/proofeng.md) | 02, 03, 04 |
+| Julia's annotations: claim, meaning or hint (#3949) | [annotations.md](research/annotations.md) | 12 |
 
 Probe scripts are in [research/probes/](research/probes/), by stream. [research/SOURCES.md](research/SOURCES.md) lists the papers the agents read and how to regenerate the outputs left out.
