@@ -432,6 +432,18 @@ with the binding, in the same order, and ends the same way. Nothing in the evalu
 
 They say nothing about speed, or about a host that interrupts inside a shortcut.
 
+## Exported lemmas (`lemmas/Stands.antt`, `lemmas/Melted.antt`, `lemmas/Written.antt`, #2907)
+
+Research on faster ways to make a run (RFC 10, RFC 15). Nothing in the evaluator uses these.
+
+| Name | Says |
+|---|---|
+| `Fast`, `fast-run`, `fast-pause` | An engine with states of its own, and which state of the machine each stands for. If each of its turns stands for some of the machine's, its whole run ends the same way, or the machine's is cut at a limit; and wherever it pauses, the machine gets to a state that it stands for. |
+| `Lanes`, `lanes-run`, `lanes-pause` | Code that keeps values in registers is such an engine, with equality for the relation. |
+| `melted-version` | Such code may be made of a body that a pass has changed: the pass's own relation carries over. |
+| `total-run` | A loop that adds, on machine words, entered at the loop's head. Its guard is a parameter, `reads`. |
+| `written-run`, `written`, `add-run` | A call written in place: the loop with the callee's body in it ends as the loop that calls, given room for one activation more and twice the fuel. `add-run` has no other premise, in a process that the machine itself makes. |
+
 ## Exported lemmas (`lemmas/Telling.antt`, `lemmas/Hearing.antt`, #3370)
 
 Both drivers tell each step's events to the environment binding (`told_m`; the machine's, `move_told`): `Rattle.eval.specs.Lemmas.Telling` and `Rattle.eval.specs.Lemmas.Hearing`.
