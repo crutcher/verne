@@ -15,10 +15,11 @@ use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, pu
 use crate::gsets::leaf_lb;
 use crate::premises::sup_abstract;
 use crate::flags::decl_abstract;
-use crate::gsearch::{is_top, lrun, search, search_open, tuple_at};
+use crate::gsearch::{is_top, search, search_open, tuple_at};
+use crate::gbound::{split_run, var_at};
 use crate::gnodes::closed_id;
 use crate::gstore::scoped;
-use crate::gmatch::ancestor_of;
+use crate::gmatch::{ancestor_of, peel};
 use crate::gstore::GNode;
 use crate::subtype::is_subtype;
 use crate::kinds::member_kinds;
@@ -192,7 +193,7 @@ fn kind_pick(ds: &[Decl], ks: &[u32]) -> Option<u32>
 }
 
 /// A type object we know the node contains. Return the type it names.
-fn object_of(store: &[Node], ds: &[Decl], n: &Node) -> Option<u32>
+pub fn object_of(store: &[Node], ds: &[Decl], n: &Node) -> Option<u32>
     ensures { result ≡ sr.object_of store.now ds.now n.now }
 {
     match n {
@@ -284,7 +285,7 @@ fn ty_out(store: &[Node], ds: &[Decl], g: &[GNode], tau: &[u32], c: u32, a: u32)
 }
 
 /// Whether each handle of `ys` passes `inh` in `f` steps (`every` of `sr.inh`).
-fn inh_list(f: usize, store: &[Node], ds: &[Decl], ys: &[u32]) -> bool
+pub fn inh_list(f: usize, store: &[Node], ds: &[Decl], ys: &[u32]) -> bool
     ensures { result ≡ every (λ k. sr.inh f store.now ds.now k) ys.now }
 {
     let mut acc = true;
@@ -651,8 +652,21 @@ fn diag_out(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, l: u32, b: u32) ->
     diag_part(g.len(), store, ds, g, c, b) && leaf_lb(store, ds, g, l) && diagonal(g, b)
 }
 
-/// `h`'s run of binders under `tau`, refuted for the closed `c` (`sr.out_run`): each upper bound covariant,
-/// closed by `Find` under the bounds before it; then `out_part` at the body.
+/// What stands for the bound `u` above a binder's values (`sr.above`): `u` closed under `tau` where it is
+/// covariant, else `Any`.
+fn above(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32], u: u32) -> Option<u32>
+    ensures { result ≡ sr.above f ds.now g.now tau.now u store.old }
+    ensures { store.new ≡ store.old }
+{
+    if cov_ok(f, g, u) {
+        found_at(f, store, ds, g, tau, u)
+    } else {
+        put_a(&Put::Find, store, Node::Any)
+    }
+}
+
+/// `h`'s run of binders under `tau`, refuted for the closed `c` (`sr.out_run`), each with what stands above
+/// it (`above`); then `out_part` at the body.
 pub fn out_run(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32], c: u32, h: u32) -> bool
     ensures { result ≡ sr.out_run f store.old ds.now g.now tau.now c h }
     ensures { store.new ≡ store.old }
@@ -670,10 +684,7 @@ pub fn out_run(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &
             if diag_out(store, ds, g, c, *l, *b) {
                 return true;
             }
-            if !cov_ok(k, g, *u) {
-                return false;
-            }
-            match found_at(k, store, ds, g, tau, *u) {
+            match above(k, store, ds, g, tau, *u) {
                 Some(cu) => {
                     let mut inner: Vec<u32> = Vec::new();
                     inner.push(cu);
@@ -725,25 +736,62 @@ pub fn run_ok(f: usize, g: &[GNode], h: u32) -> bool
     }
     let k = f - 1;
     match &g[i] {
-        GNode::All(_, _, u, b) => cov_ok(k, g, *u) & run_ok(k, g, *b),
+        GNode::All(_, _, _, b) => run_ok(k, g, *b),
         _ => part_ok(f, g, h),
     }
 }
 
-/// What `out_run` reads of `b`, interned (`sr.prep_b`): its run's upper bounds, then its closings.
-/// `false` where a bound doesn't close.
+/// What stands above a binder's values, interned (`sr.prep_node`'s first step): its bound `u` closed under
+/// `sigma` where it is covariant, else `Any`.
+fn above_put(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], u: u32) -> Option<u32>
+    ensures {
+        (sgst.as_step result, store.new)
+          ≡ cond (sr.cov_ok f g.now u) (sg.close_at types.Intern f ds.now g.now sigma.now u) (sg.put_a types.Intern types.Any) store.old
+    }
+{
+    if cov_ok(f, g, u) {
+        close_at(&Put::Intern, f, store, ds, g, sigma, u)
+    } else {
+        put_a(&Put::Intern, store, Node::Any)
+    }
+}
+
+/// What `out_run` reads of `h`, interned (`sr.prep_run`): what stands above each binder of its run, then the
+/// body's closing under those. `false` where a bound doesn't close.
+fn prep_run(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> bool
+    ensures { (result, store.new) ≡ sr.prep_run f ds.now g.now sigma.now h store.old }
+{
+    if f == 0 {
+        return true;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return true;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::All(_, _, u, b) => match above_put(k, store, ds, g, sigma, *u) {
+            Some(t) => {
+                let mut inner: Vec<u32> = Vec::new();
+                inner.push(t);
+                inner.extend_from_slice(sigma);
+                prep_run(k, store, ds, g, &inner, *b)
+            }
+            None => false,
+        },
+        _ => {
+            close_at(&Put::Intern, f, store, ds, g, sigma, h);
+            true
+        }
+    }
+}
+
+/// What `out_run` reads of `b`, interned (`sr.prep_b`).
 fn prep_b(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32) -> bool
     ensures { (result, store.new) ≡ sr.prep_b store.old ds.now g.now b }
 {
-    let f = g.len();
     let none: Vec<u32> = Vec::new();
-    match upper_env(f, store, ds, g, &none, b) {
-        Some(env) => {
-            intern_pass(f, store, ds, g, &none, &env, b);
-            true
-        }
-        None => false,
-    }
+    prep_run(g.len(), store, ds, g, &none, b)
 }
 
 /// The refutation of one instance, given its values (`sr.refute_step`): what it looks up interned, then
@@ -1007,7 +1055,7 @@ fn open_pairs(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], body: u32) -
     }
 }
 
-/// Whether the open `a`, a run of binders with closed bounds over a tuple, is below the closed tuple `b`
+/// Whether the open `a`, a run of binders with any bounds over a tuple, is below the closed tuple `b`
 /// pair by pair (`sr.split_open`): each value of `a` is a tuple of the elements' values under some
 /// values of the binders, so `Any`, or a closed element below, is enough for each pair. Only a yes.
 fn split_open(store: &[Node], ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool
@@ -1021,11 +1069,9 @@ fn split_open(store: &[Node], ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool
         Some(bs) => bs,
         None => return false,
     };
-    let none: Vec<(u32, u32, bool)> = Vec::new();
-    match lrun(g.len(), store, ds, g, none, a) {
-        Some(r) => open_pairs(store, ds, g, &bs, r.1),
-        None => false,
-    }
+    let mut ls: Vec<u32> = Vec::new();
+    let body = peel(g.len(), g, a, &mut ls);
+    open_pairs(store, ds, g, &bs, body)
 }
 
 // ---- A closed left side (#1487)
@@ -1052,7 +1098,7 @@ pub fn refute_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b:
 
 /// `c <: b` taken whole (`sr.sub_whole`): `gsearch::search`'s verdict, and where it gives up,
 /// `refute_closed`'s.
-fn sub_whole(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+pub fn sub_whole(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.sub_whole store.old ds.now g.now c b }
 {
     match search(store, ds, g, c, b) {
@@ -1062,42 +1108,6 @@ fn sub_whole(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) ->
 }
 
 // ---- A tuple split by its elements (#3006)
-
-/// The first element pair whose right side isn't closed: its position and the pair (`sr.first_open`).
-fn first_open(g: &[GNode], cs: &[u32], xs: &[u32]) -> Option<(usize, u32, u32)>
-    requires { length cs.now ≡ length xs.now }
-    ensures { result ≡ sr.first_open g.now 0 cs.now xs.now }
-{
-    let mut acc: Option<(usize, u32, u32)> = None;
-    let mut i = cs.len();
-    while i > 0 {
-        i -= 1;
-        acc = match closed_id(g, xs[i]) {
-            Some(_) => acc,
-            None => Some((i, cs[i], xs[i])),
-        };
-    }
-    acc
-}
-
-/// Whether each element pair but the one at `at` is closed on the right and above by `is_subtype`
-/// (`sr.rest_sub`).
-fn rest_sub(store: &[Node], ds: &[Decl], g: &[GNode], at: usize, cs: &[u32], xs: &[u32]) -> bool
-    requires { length cs.now ≡ length xs.now }
-    ensures { result ≡ sr.rest_sub store.now ds.now g.now at 0 cs.now xs.now }
-{
-    let mut acc = true;
-    let mut i = cs.len();
-    while i > 0 {
-        i -= 1;
-        let below = match closed_id(g, xs[i]) {
-            Some(d) => is_subtype(store, ds, cs[i], d),
-            None => false,
-        };
-        acc = ((i == at) | below) & acc;
-    }
-    acc
-}
 
 /// Whether some element pair is closed on the right and not above by `is_subtype` (`sr.closed_out`).
 fn closed_out(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32]) -> bool
@@ -1132,7 +1142,7 @@ fn tuple_in(store: &[Node], c: u32) -> Option<Vec<u32>>
 }
 
 /// Whether `c` is the tuple of `cs` (`sr.same_tuple`).
-fn same_tuple(store: &[Node], c: u32, cs: &[u32]) -> bool
+pub fn same_tuple(store: &[Node], c: u32, cs: &[u32]) -> bool
     ensures { result ≡ sr.same_tuple store.now c cs.now }
 {
     match tuple_in(store, c) {
@@ -1141,9 +1151,9 @@ fn same_tuple(store: &[Node], c: u32, cs: &[u32]) -> bool
     }
 }
 
-/// `Tuple{c…} <: Tuple{b…}` element by element, where element `i` of `b` isn't closed
-/// (`sr.split_tuple`): a tuple of another length, or a closed pair not above, is a no at once; else element `i` taken whole, and every
-/// other closed and above by `is_subtype` for a yes. A no needs every `cⱼ` to have a value. Its verdict keeps its promise (`lgsp.split_tuple-ok`).
+/// `Tuple{c…} <: b` element by element (`sr.split_tuple`): where `b` is a tuple of another length, or has a closed
+/// element not above, a no at once, if every `cⱼ` has a value. Else its open elements, and where it has binders
+/// their open bounds, are asked (`split_run`). Its verdict keeps its promise (`lgsp.split_tuple-ok`).
 fn split_tuple(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.split_tuple store.old ds.now g.now c b }
 {
@@ -1153,7 +1163,7 @@ fn split_tuple(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) 
     };
     let xs = match tuple_at(g, b) {
         Some(xs) => xs,
-        None => return Verdict::GaveUp,
+        None => return split_run(store, ds, g, c, b, &cs),
     };
     if cs.len() != xs.len() {
         if inh_list(store.len(), store, ds, &cs) {
@@ -1170,35 +1180,128 @@ fn split_tuple(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) 
     if closed_out(store, ds, g, &cs, &xs) & inh_list(store.len(), store, ds, &cs) {
         return Verdict::No;
     }
-    match first_open(g, &cs, &xs) {
-        Some((i, cj, xj)) => match sub_whole(store, ds, g, cj, xj) {
-            Verdict::Yes(_) => {
-                if same_tuple(store, c, &cs) & rest_sub(store, ds, g, i, &cs, &xs) {
-                    Verdict::Yes(Vec::new())
-                } else {
-                    Verdict::GaveUp
-                }
-            }
-            Verdict::No => {
-                if same_tuple(store, c, &cs) & inh_list(store.len(), store, ds, &cs) {
-                    Verdict::No
-                } else {
-                    Verdict::GaveUp
-                }
-            }
-            Verdict::GaveUp => Verdict::GaveUp,
-        },
-        None => Verdict::GaveUp,
+    split_run(store, ds, g, c, b, &cs)
+}
+
+// ---- Another function's method, or one of another arity
+
+/// Element `x` under binders with the upper bounds `bs`, the innermost first: a variable counts as its bound
+/// (`sr.capped`).
+fn capped(g: &[GNode], bs: &[u32], x: u32) -> u32
+    ensures { result ≡ sr.capped g.now bs.now x }
+{
+    match var_at(g, x) {
+        Some(i) => {
+            let j = i as usize;
+            if j < bs.len() { bs[j] } else { x }
+        }
+        None => x,
     }
 }
 
+/// Each of `xs` so (`sr.cap_all`).
+fn cap_all(g: &[GNode], bs: &[u32], xs: &[u32], out: &mut Vec<u32>)
+    ensures { out.new ≡ out.old ++ sr.cap_all g.now bs.now xs.now }
+{
+    if let Some((x, more)) = xs.split_first() {
+        out.push(capped(g, bs, *x));
+        cap_all(g, bs, more, out);
+    }
+}
+
+/// What `b`'s run of binders is around, as the element patterns for `n` elements, `bs` the upper bounds of the
+/// binders above `b` (`sr.run_slots`).
+fn run_slots(f: usize, g: &[GNode], bs: &[u32], n: usize, b: u32) -> Option<Vec<u32>>
+    ensures { result ≡ sr.run_slots f g.now bs.now n b }
+{
+    let i = b as usize;
+    if f == 0 || i >= g.len() {
+        return None;
+    }
+    if let GNode::All(_, _, u, body) = &g[i] {
+        let mut inner: Vec<u32> = Vec::new();
+        inner.push(*u);
+        inner.extend_from_slice(bs);
+        return run_slots(f - 1, g, &inner, n, *body);
+    }
+    match diag_slots(g, b, n) {
+        Some(xs) => {
+            let mut out: Vec<u32> = Vec::new();
+            cap_all(g, bs, &xs, &mut out);
+            Some(out)
+        }
+        None => None,
+    }
+}
+
+/// The type name that `h` applies under its own binders (`sr.head_name`).
+fn head_name(f: usize, g: &[GNode], h: u32) -> Option<u32>
+    ensures { result ≡ sr.head_name f g.now h }
+{
+    let i = h as usize;
+    if f == 0 || i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => head_name(f - 1, g, *b),
+        GNode::App(w, _) => Some(*w),
+        _ => None,
+    }
+}
+
+/// Whether some element is of another type name than its pattern (`sr.named_out`).
+fn named_out(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sr.named_out store.now ds.now g.now cs.now xs.now }
+{
+    if let Some((c, more)) = cs.split_first() {
+        if let Some((x, rest)) = xs.split_first() {
+            if let Some(w) = head_name(g.len(), g, *x) {
+                if app_out(store, ds, w, *c) {
+                    return true;
+                }
+            }
+            return named_out(store, ds, g, more, rest);
+        }
+    }
+    false
+}
+
+/// Whether the closed tuple `c` misses `b` by its length, by one of `b`'s elements that is closed or applies a
+/// type name, or by a variable's upper bound of those two forms, whatever `b`'s binders stand for
+/// (`sr.shape_out`). A signature's first element is its
+/// function's type, which is closed, so this rules out every method of another function, even one with a bound
+/// that nothing else here can read.
+fn shape_out(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, b: u32) -> bool
+    ensures { result ≡ sr.shape_out store.now ds.now g.now c b }
+{
+    let cs = match tuple_in(store, c) {
+        Some(cs) => cs,
+        None => return false,
+    };
+    let none: Vec<u32> = Vec::new();
+    let xs = match run_slots(g.len(), g, &none, cs.len(), b) {
+        Some(xs) => xs,
+        None => return false,
+    };
+    if cs.len() == xs.len() {
+        if !closed_out(store, ds, g, &cs, &xs) && !named_out(store, ds, g, &cs, &xs) {
+            return false;
+        }
+    }
+    inh_list(store.len(), store, ds, &cs)
+}
+
 /// `c <: b` for a closed `c` and an open `b`, as dispatch asks it of a call's type and a `where`
-/// signature (`sr.sub_closed`): `gsearch::search`'s verdict, where it gives up `refute_closed`'s, and
-/// where that gives up, the tuple split by its elements (`split_tuple`). Its verdict keeps its promise
-/// (`lgsp.sub_closed-ok`, `lemmas/GSplit.antt`).
+/// signature (`sr.sub_closed`): no at once where `c` misses `b` by its shape (`shape_out`); else
+/// `gsearch::search`'s verdict, where it gives up `refute_closed`'s, and where that gives up, the tuple
+/// split by its elements (`split_tuple`). Its verdict keeps its promise (`lgsp.sub_closed-ok`,
+/// `lemmas/GSplit.antt`).
 pub fn sub_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.sub_closed store.old ds.now g.now c b }
 {
+    if shape_out(store, ds, g, c, b) {
+        return Verdict::No;
+    }
     match sub_whole(store, ds, g, c, b) {
         Verdict::GaveUp => split_tuple(store, ds, g, c, b),
         v => v,

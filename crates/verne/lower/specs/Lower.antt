@@ -49,7 +49,7 @@ from Rattle.lower.specs.Scopes use
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new, r_where, r_static
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_more, r_bad, r_const, r_top, r_gtype, r_foreign, r_latest
 from Rattle.lower.specs.Scopes use r_closure_new, r_types, cap_names
-from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa, FCallee, f_call, f_global
+from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa, ret_ssa, FCallee, f_call, f_global
 from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.EvalIr use core_value
@@ -748,10 +748,25 @@ leave_loop q c b = elim (Ctx.loops c) [
 abbrev pub exit_all : Ctx → Build → Build
 exit_all c b = pop_to (outer_catch (Ctx.tries c)) (leave_all (handlers_of (Ctx.tries c)) b)
 
--- A `return` of `v` (`linear_ir.jl:257`): through the innermost `finally`, if any; else out of every `try`
--- block, and the return.
+-- `v` converted to the declared return type `t`, and asserted to be one (`ds.rt_conv`).
+abbrev pub ret_conv : LOperand → LOperand → Build → LOperand × Build
+ret_conv t v b =
+  let r = call_of (l_global base (bytes "convert")) (t ∷ v ∷ []) b in
+  call_of (l_global core (bytes "typeassert")) (r.0 ∷ t ∷ []) r.1
+
+-- The return of `v` itself, given the declared return type's operand, if any (`_actually_return`,
+-- `linear_ir.jl:248`): out of every `try` block. A declared type's conversion comes after the `leave`, so no
+-- handler of the method catches its error, and before the `pop_exception`, so the error keeps its cause.
+abbrev pub ret_out : Ctx → Option LOperand → LOperand → Build → Build
+ret_out c none v b = emit_ (l_ret v) (exit_all c b)
+ret_out c (some t) v b =
+  let r = ret_conv t v (leave_all (handlers_of (Ctx.tries c)) b) in
+  emit_ (l_ret r.0) (pop_to (outer_catch (Ctx.tries c)) r.1)
+
+-- A `return` of `v` (`linear_ir.jl:257`): through the innermost `finally`, if any, with `v` as it is; else the
+-- return itself (`ret_out`), by the return type the method binds to `#rt` (`ds.rt_body`).
 abbrev pub ret_in : Ctx → List (ℕ × ℕ) → LOperand → Build → Build
-ret_in c [] v b = emit_ (l_ret v) (exit_all c b)
+ret_in c [] v b = ret_out c (ssa_op ret_ssa (Ctx.ssa c)) v b
 ret_in c (f ∷ fs) v b = enter_finally c f none v b
 
 abbrev pub ret_via : Ctx → LOperand → Build → Build
@@ -1409,23 +1424,23 @@ any_names t (x ∷ xs) = names_it t x || any_names t xs
 
 -- The struct `t` under the operand `s`, declared: when a field's type names it, reserved, kept as `#t`,
 -- its field types read with `#t` for `t`, and filled; else declared at once (`declare_struct`).
-abbrev pub struct_def : List ℕ → LOperand → Bool → List (List ℕ) → List (Option PType) → Build → Build
-struct_def t s m ns ts b = cond (any_names t ts)
-  (let r = emit (l_reserve_struct t s m ns) b in
+abbrev pub struct_def : List ℕ → LOperand → Bool → List (List ℕ) → List (Option PType) → ℕ → Build → Build
+struct_def t s m ns ts ninit b = cond (any_names t ts)
+  (let r = emit (l_reserve_struct t s m ns ninit) b in
    let a = emit_ (l_assign (l_to_global main (self_name t)) (l_rhs_atom r.0)) r.1 in
    let to = type_ops 0 (ren_types t ts) a in
    emit_ (l_fill_struct r.0 to.0) to.1)
-  (let to = type_ops 0 ts b in emit_ (l_declare_struct t s m ns to.0 []) to.1)
+  (let to = type_ops 0 ts b in emit_ (l_declare_struct t s m ns to.0 [] ninit) to.1)
 
 -- `struct t <: s … end` (#740): its fields' types as a method's parameters' (`type_ops`), then the
 -- struct declared, as `resolve_typegroup` and `declare_const` do (`struct_def`), the world advanced; then, unless its body
 -- has a constructor (`dc` false, #1700), its default constructors (`default_ctors`), each typed field of
 -- the converting one `convert`ed to its `fieldtype` (Julia's tests `isa` first, but `convert` gives a value
 -- of its type unchanged); the value `nothing`.
-abbrev pub struct_decl_node : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → Build → LOperand × Build
-struct_decl_node at t s m ns ts dc b =
+abbrev pub struct_decl_node : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → ℕ → Build → LOperand × Build
+struct_decl_node at t s m ns ts dc ninit b =
   let so = type_op 0 s b in
-  let b1 = emit_ l_latestworld (struct_def t so.0 m ns ts so.1) in
+  let b1 = emit_ l_latestworld (struct_def t so.0 m ns ts ninit so.1) in
   (nothing_op, cond dc (default_ctors at t ns ts b1) b1)
 
 -- ---- Closures (#1578)
@@ -1533,7 +1548,7 @@ cap_tvars ((x, i, k) ∷ cs) b =
 abbrev pub closure_type : List ℕ → List (List ℕ × ℕ × ℕ) → Build → Build
 closure_type t cs b =
   let tv = cap_tvars cs b in
-  emit_ l_latestworld (emit_ (l_declare_struct t (l_global core (bytes "Function")) false (cap_names cs) tv.0 tv.0) tv.1)
+  emit_ l_latestworld (emit_ (l_declare_struct t (l_global core (bytes "Function")) false (cap_names cs) tv.0 tv.0 (length (cap_names cs))) tv.1)
 
 -- The types of the closures in a tree, in the order lowering names them, before the rest of the statement
 -- (`r_types`), as 1.14 makes them (#1851: a keyword body's method takes its function's closure type, named
@@ -1658,18 +1673,18 @@ part_names (p ∷ ps) = p.0 ∷ part_names ps
 -- world advanced; the value `nothing`. A field type that names the struct itself isn't supported yet, nor
 -- its default constructors (#1703): they are left to the next layer.
 abbrev pub param_struct_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × Res) → List ℕ → Option PType → Bool
-  → List (List ℕ) → List (Option PType) → Build → LOperand × Build
-param_struct_node go c ps t s m ns ts b = cond (any_names t (s ∷ ts)) (unsupported b)
+  → List (List ℕ) → List (Option PType) → ℕ → Build → LOperand × Build
+param_struct_node go c ps t s m ns ts ninit b = cond (any_names t (s ∷ ts)) (unsupported b)
   (let e = tvars go c [] ps b in
    let so = sig_op e.0 s e.1 in
    let to = sig_ops e.0 ts so.1 in
-   (nothing_op, emit_ l_latestworld (emit_ (l_declare_struct t so.0 m ns to.0 (env_ops e.0)) to.1)))
+   (nothing_op, emit_ l_latestworld (emit_ (l_declare_struct t so.0 m ns to.0 (env_ops e.0) ninit) to.1)))
 
 -- A method with static parameters, or a parametric struct (#1702); around anything else, or with a name
 -- twice (1.14's `function static parameter name not unique`), not supported yet.
 abbrev pub where_method : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × Res) → Res → Build → LOperand × Build
 where_method go c ps (r_method f at ns ts body) b = cond (distinct (part_names ps)) (method_node go c ps f at ns ts body b) (unsupported b)
-where_method go c ps (r_struct_decl at t s m ns ts dc) b = cond (distinct (part_names ps)) (param_struct_node go c ps t s m ns ts b) (unsupported b)
+where_method go c ps (r_struct_decl at t s m ns ts dc ninit) b = cond (distinct (part_names ps)) (param_struct_node go c ps t s m ns ts ninit b) (unsupported b)
 where_method go c ps other b = unsupported b
 
 -- A global of Core as a value (#1235): one that has a value here (eval's `core_value`: a type it names, a
@@ -1711,7 +1726,7 @@ cmp (suc n) c (r_type_decl t s) b = type_decl_node t s b
 cmp (suc n) c (r_const x) b = const_node c x b
 cmp (suc n) c (r_gtype x) b = gtype_node c x b
 cmp (suc n) c r_latest b = (nothing_op, emit_ l_latestworld b)
-cmp (suc n) c (r_struct_decl at t s m ns ts dc) b = struct_decl_node at t s m ns ts dc b
+cmp (suc n) c (r_struct_decl at t s m ns ts dc ninit) b = struct_decl_node at t s m ns ts dc ninit b
 cmp (suc n) c (r_new t ns cs) b = let tr = main_read t b in let fs = new_fields t 1 2 ns cs tr.1 in emit (l_new_struct (tr.0 ∷ fs.0)) fs.1
 cmp (suc n) c (r_method f at ns ts body) b = method_node (cmp n) c [] f at ns ts body b
 cmp (suc n) c (r_where x tv m) b = where_method (cmp n) c ((x, tv) ∷ (where_parts m).0) (where_parts m).1 b
