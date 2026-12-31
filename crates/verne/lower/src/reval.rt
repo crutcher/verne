@@ -1,16 +1,17 @@
 //! `reval` (#336, #434): resolved code run as a tree, in code, proved equal to `specs/Reval.antt`. It
 //! is the spec's executable twin: lower's tests check that it agrees with `eval_ir` of the lowered code
 //! on generated programs, before the refinement proofs rely on the spec.
-//! It runs under a binding of its own (`Listed`, #3844), which its state holds: a builtin's prints are told to it
-//! as the builtin ends, a failed write throwing its `IOError` there (#3710), and `Base.get_world_counter()` asks it.
+//! It runs under a host's bindings, whichever they are (#3844, #3852), which its state holds: a builtin's prints are told
+//! to the environment's as the builtin ends, a failed write throwing its `IOError` there (#3710), and
+//! `Base.get_world_counter()` asks the foreign one. `reval_under` is the entry.
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use crate::{copy_ptype, PType};
 use core::marker::Model;
-use eval::binding::Binding;
+use eval::binding::{Binding as Told, Wrote};
 use eval::foreign::Foreign;
-use eval::listed::{tell_each, thrown_or, Listed};
-use eval::process::{self, BindingKind, Event, Process};
+use eval::listed::thrown_or;
+use eval::process::{self, Event, Process};
 use eval::store::{defs_of, globals_of};
 use eval::store;
 use lexer::token::Kind as TokenKind;
@@ -23,10 +24,12 @@ use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌, ◌++◌ };
 ghost { from native.List use length, drop };
+ghost { from std.Option use Option };
 ghost { use Rattle.lower.specs.Reval as rv };
 ghost { use Rattle.eval.specs.Eval as e };
 ghost { from Rattle.eval.specs.Process use Process };
-ghost { use Rattle.eval.specs.Listed as ls };
+ghost { use Rattle.eval.specs.Process as prs };
+ghost { use Rattle.eval.specs.Binding as bd };
 ghost { use Rattle.eval.specs.EvalIr as ei };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
 ghost { from Rattle.base.specs use int, unsupported };
@@ -66,26 +69,26 @@ impl Model for Stop {
     ghost Starved = { rv.s_starved };
 }
 
-/// The locals, the process, the store's version it runs at, and the binding it runs under (`rv.RState`). As in a
-/// run of the machine through its host's binding, the events told are the binding's, and the process's own trace
-/// holds those since: the spec's process has both, in order. The model is `reval`'s state beside the bindings' own
-/// (#3852), the streams that `Listed` answers from (`e.Streams`): the replies its writes have yet to take, all
-/// events so far past, and those left for its asks with the next handle.
+/// The locals, the process, the store's version it runs at, and the bindings it runs under (`rv.RState`, #3852),
+/// whichever they are. The process's trace is the spec's: every event, those told as well.
 #[derive(Drop)]
-pub struct RState {
+pub struct RState<O, F> {
     pub locals: Vec<Option<Value>>,
     pub process: Process,
     /// The version handle (#2878): what a call reads, as the machine's frame's `at`.
     pub at: u64,
-    pub binding: Listed,
+    /// The replies that the events told got so far, in order.
+    pub given: Vec<Wrote>,
+    /// The environment binding, which the events are told to, and the foreign one, which it asks.
+    pub binding: O,
+    pub foreign: F,
 }
 
-impl Model for RState {
-    ghost Value = { rv.RState × e.Streams };
+/// Its model is the evaluator's state beside the replies given and the bindings (`rv.Held`).
+impl<O, F> Model for RState<O, F> {
+    ghost Value = { rv.Held O F };
     ghost RState = {
-        λ locals process at binding.
-            (record { locals = locals; process = ei.after (ls.Listed.events binding) process; at = at },
-             (drop (length (ls.Listed.events binding ++ Process.trace process)) (ls.Listed.replies binding), (ls.Listed.asks binding, ls.Listed.next binding)))
+        λ locals process at given binding foreign. (record { locals = locals; process = process; at = at }, (given, (binding, foreign)))
     };
 }
 
@@ -189,7 +192,7 @@ pub fn dup_res(r: &Res) -> Res
         Res::Void => Res::Void,
         Res::FnDecl(f) => Res::FnDecl(copy(f)),
         Res::TypeDecl(t, s) => Res::TypeDecl(copy(t), match s { Some(x) => Some(copy(x)), None => None }),
-        Res::StructDecl(at, t, s, m, ns, ts, dc) => Res::StructDecl(*at, copy(t), copy_ptype(s), *m, ir::copy_names(ns), copy_types(ts), *dc),
+        Res::StructDecl(at, t, s, m, ns, ts, dc, ninit) => Res::StructDecl(*at, copy(t), copy_ptype(s), *m, ir::copy_names(ns), copy_types(ts), *dc, *ninit),
         Res::New(t, ns, cs) => Res::New(copy(t), ir::copy_names(ns), crate::linearize::copy_flags(cs)),
         Res::Method(f, at, ns, ts, b) => Res::Method(copy(f), *at, copy_names(ns), copy_types(ts), Box::new(dup_res(b))),
         Res::Closure(f, at, ns, ts, cs, b) => Res::Closure(copy(f), *at, copy_names(ns), copy_types(ts), copy_caps(cs), Box::new(dup_res(b))),
@@ -239,45 +242,85 @@ fn flow_of(o: Outcome) -> Flow<Value>
 
 /// A pointer cast (`rv.cast_r`, #3380 K2): its value, or the binding asked from the state it is in, its reply
 /// delivered as the machine's `answered` delivers it (`foreign::resolved`, `foreign::addressed`).
-fn cast_r(a: eval::pointers::Cast, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.cast_r e.streams a s.old).0 }
-    ensures state { s.new ≡ (rv.cast_r e.streams a s.old).1 }
+fn cast_r<O: Told, F: Foreign>(a: eval::pointers::Cast, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.cast_r (e.hosted O-Binding.keep F-Foreign.answer) a) s.old result s.new }
 {
     match a {
         eval::pointers::Cast::Ready(v) => Flow::Val(v),
         eval::pointers::Cast::Resolve(k, (d, n)) => {
-            let r = s.binding.resolve(k);
+            let r = s.foreign.resolve(k);
             flow_of(eval::foreign::resolved(eval::store::heap_of(&s.process).len(), k, d, n, r))
         }
         eval::pointers::Cast::Address(sg, c, o) => {
-            let r = s.binding.address(c as u64);
+            let r = s.foreign.address(c as u64);
             flow_of(eval::foreign::addressed(sg, o, r))
         }
     }
 }
 
+/// The events of a trace past its first `n`.
+fn events_past(t: &[Event], n: usize) -> Vec<Event>
+    ensures { result ≡ drop n t.now }
+{
+    let mut out: Vec<Event> = Vec::new();
+    let mut i = n;
+    while i < t.len() {
+        out.push(copy_event(&t[i]));
+        i += 1;
+    }
+    out
+}
+
+fn copy_event(e: &Event) -> Event
+    ensures { result ≡ e.now }
+{
+    match e {
+        Event::Write(st, bs) => Event::Write(*st, copy(bs)),
+        Event::Uncaught(y) => Event::Uncaught(y.clone()),
+        Event::Log(process::Log::SoftScope(n, at)) => Event::Log(process::Log::SoftScope(copy(n), *at)),
+    }
+}
+
+/// Events told to the binding, in order, every one, their replies put after those given: what the first failed write
+/// throws (`rv.told_by`), in any run whose replies begin with these (`e.Runs` says so of a step).
+fn tell_all<O: Told>(b: &mut O, es: Vec<Event>, given: &mut Vec<Wrote>) -> Option<Exception>
+    ensures {
+        (ws : List bd.Wrote) → e.Begins given.new ws
+          → e.Begins given.old ws × (rv.told_by O-Binding.keep es (drop (length given.old) ws, O-Binding.state b.old) ≡ (result, (drop (length given.new) ws, O-Binding.state b.new)))
+    }
+{
+    let mut failed: Option<Exception> = None;
+    for e in es {
+        let w = b.tell(e);
+        if failed.is_none() {
+            failed = match &w {
+                Wrote::Wrote => None,
+                Wrote::Failed(_, c) => Some(eval::eval_ir::write_failed(*c)),
+            };
+        }
+        given.push(w);
+    }
+    failed
+}
+
 /// A builtin applied, what it prints written (`rv.invoke_r`).
-fn invoke_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.invoke_r e.streams n.now vs s.old).0 }
-    ensures state { s.new ≡ (rv.invoke_r e.streams n.now vs s.old).1 }
+fn invoke_r<O: Told, F: Foreign>(n: &[u8], vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.invoke_r (e.hosted O-Binding.keep F-Foreign.answer) n.now vs) s.old result s.new }
 {
     // `Base.get_world_counter()` is an ask (`rv.world_r`, #3844).
     if eval::reflect::world_ask(n, &vs) {
-        return flow_of(eval::foreign::world_outcome(s.binding.world(eval::store::newest(&s.process))));
+        return flow_of(eval::foreign::world_outcome(s.foreign.world(eval::store::newest(&s.process))));
     }
     // A pointer cast (`rv.cast_r`, #3380 K2): its value, or the binding's ask, as the machine's `invoked`.
     if let Some(a) = eval::reflect::cast_asked(defs_of(&s.process), n, &vs) {
         return cast_r(a, s);
     }
-    // The events before are the binding's already or are heard now; then it answers the builtin's own, as the
-    // machine's driver tells it a step's (`spec.told_m`).
-    let mut before: Vec<Event> = Vec::new();
-    core::mem::swap(&mut before, &mut s.process.trace);
-    s.binding.hear(before);
+    // The binding answers the builtin's own events, those past what the trace had, as the machine's driver tells it a
+    // step's (`ei.told_since`).
+    let had = s.process.trace.len();
     let o = eval::reflect::run_builtin(s.at, n, &vs, &mut s.process);
-    let mut own: Vec<Event> = Vec::new();
-    core::mem::swap(&mut own, &mut s.process.trace);
-    let y = tell_each(&mut s.binding, own);
+    let own = events_past(&s.process.trace, had);
+    let y = tell_all(&mut s.binding, own, &mut s.given);
     flow_of(thrown_or(y, o))
 }
 
@@ -299,9 +342,8 @@ fn cons_vals(v: Value, rest: Flow<Vec<Value>>) -> Flow<Vec<Value>>
 }
 
 /// Each in order (`rv.values_r`), the list the latest first.
-fn values_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Vec<Value>>
-    ensures { result ≡ (rv.values_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.values_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn values_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Vec<Value>>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.values_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -317,9 +359,8 @@ fn values_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Vec<Value>>
 }
 
 /// Statements in order (`rv.seq_r`).
-fn seq_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.seq_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.seq_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn seq_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.seq_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -337,9 +378,8 @@ fn seq_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// A builtin of the values, once they all have one (`rv.call_vals`).
-fn call_vals(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.call_vals e.streams n.now (vals, s.old)).0 }
-    ensures state { s.new ≡ (rv.call_vals e.streams n.now (vals, s.old)).1 }
+fn call_vals<O: Told, F: Foreign>(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.call_vals (e.hosted O-Binding.keep F-Foreign.answer) n.now (vals, z)) s.old result s.new }
 {
     match vals {
         Flow::Val(vs) => invoke_r(n, vs, s),
@@ -350,9 +390,8 @@ fn call_vals(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
 /// A call of what a binding of Main holds (`rv.value_call_r`): a builtin's function is that builtin, by
 /// its name (#667); a type is constructed as `eval_ir` constructs it with no method bodies (#2435); any
 /// other value isn't callable here (`not_callable`, #1801).
-fn value_call_r(v: Value, vs: Vec<Value>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.value_call_r e.streams v vs s.old).0 }
-    ensures state { s.new ≡ (rv.value_call_r e.streams v vs s.old).1 }
+fn value_call_r<O: Told, F: Foreign>(v: Value, vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.value_call_r (e.hosted O-Binding.keep F-Foreign.answer) v vs) s.old result s.new }
 {
     match eval::builtins::builtin_of(&v) {
         Some(n) => invoke_r(&n, vs, s),
@@ -364,9 +403,8 @@ fn value_call_r(v: Value, vs: Vec<Value>, s: &mut RState) -> Flow<Value>
 }
 
 /// The value's call on the arguments' values, or how they stopped (`rv.value_vals`).
-fn value_vals(v: Value, vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.value_vals e.streams v (vals, s.old)).0 }
-    ensures state { s.new ≡ (rv.value_vals e.streams v (vals, s.old)).1 }
+fn value_vals<O: Told, F: Foreign>(v: Value, vals: Flow<Vec<Value>>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.value_vals (e.hosted O-Binding.keep F-Foreign.answer) v (vals, z)) s.old result s.new }
 {
     match vals {
         Flow::Val(vs) => value_call_r(v, vs, s),
@@ -375,7 +413,7 @@ fn value_vals(v: Value, vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
 }
 
 /// A local's value, or its `UndefVarError` (`rv.local_r`).
-fn local_r(c: &RCtx, k: usize, s: &RState) -> Outcome
+fn local_r<O: Told, F: Foreign>(c: &RCtx, k: usize, s: &RState<O, F>) -> Outcome
     ensures { result ≡ rv.local_r c.now k s.now }
 {
     let held = if k < s.locals.len() { s.locals[k].clone() } else { None };
@@ -386,7 +424,7 @@ fn local_r(c: &RCtx, k: usize, s: &RState) -> Outcome
 }
 
 /// What a call calls (`rv.callee_r`): a global of Main's value, or a local's (#745).
-fn callee_r(c: &RCtx, g: &Res, s: &RState) -> Outcome
+fn callee_r<O: Told, F: Foreign>(c: &RCtx, g: &Res, s: &RState<O, F>) -> Outcome
     ensures { result ≡ rv.callee_r c.now g.now s.now }
 {
     match g {
@@ -402,9 +440,8 @@ fn callee_r(c: &RCtx, g: &Res, s: &RState) -> Outcome
 
 /// A call, its arguments the latest first (`rv.read_call_r`): the callee's value first, then the
 /// arguments, then the value called; with keyword values, `kw_r`.
-fn read_call_r(f: u64, c: &RCtx, g: &Res, rest: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.read_call_r e.streams (rv.reval e.streams f) c.now g.now (reverse rest) s.old).0 }
-    ensures state { s.new ≡ (rv.read_call_r e.streams (rv.reval e.streams f) c.now g.now (reverse rest) s.old).1 }
+fn read_call_r<O: Told, F: Foreign>(f: u64, c: &RCtx, g: &Res, rest: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.read_call_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now g.now (reverse rest)) s.old result s.new }
 {
     let mut items: Vec<CallArg> = Vec::new();
     let mut ik: Vec<Vec<u8>> = Vec::new();
@@ -427,9 +464,8 @@ fn read_call_r(f: u64, c: &RCtx, g: &Res, rest: Vec<Res>, s: &mut RState) -> Flo
 }
 
 /// A call of a global of Main, or of a local (`rv.call_r`, #745), or of a value bound to a name (#1659).
-fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.call_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.call_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn call_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.call_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -447,9 +483,8 @@ fn call_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 
 /// `Core.g(args…)` (`rv.core_call_r`, #1235): the builtin's call on the arguments' values, an intrinsic by
 /// its path, as at top level (#1648).
-fn core_call_r(f: u64, c: &RCtx, g: Vec<u8>, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.core_call_r e.streams (rv.reval e.streams f) c.now g (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.core_call_r e.streams (rv.reval e.streams f) c.now g (reverse rev) s.old).1 }
+fn core_call_r<O: Told, F: Foreign>(f: u64, c: &RCtx, g: Vec<u8>, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.core_call_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now g (reverse rev)) s.old result s.new }
 {
     if !core_callable(&g) {
         return Flow::Stop(Stop::Threw(Exception::Unsupported));
@@ -500,7 +535,7 @@ impl Model for Prep {
 
 /// A keyword value's argument, before the rest (`rv.add_kw_r`).
 fn add_kw(x: RArg, p: Prep) -> Prep
-    ensures { (t : rv.RState × e.Streams) → rv.add_kw_r x (p, t) ≡ (result, t) }
+    ensures { result ≡ rv.kw_add x p }
 {
     match p {
         Prep::Prepped(ks, ps) => {
@@ -514,7 +549,7 @@ fn add_kw(x: RArg, p: Prep) -> Prep
 
 /// A positional argument, before the rest (`rv.add_pos_r`).
 fn add_pos(x: RArg, p: Prep) -> Prep
-    ensures { (t : rv.RState × e.Streams) → rv.add_pos_r x (p, t) ≡ (result, t) }
+    ensures { result ≡ rv.pos_add x p }
 {
     match p {
         Prep::Prepped(ks, ps) => {
@@ -544,9 +579,8 @@ fn blocks(rev: Vec<CallArg>, out: &mut Vec<Res>)
 }
 
 /// Julia's first pass (`rv.prep_r`), in order; the blocks' values collected the latest first.
-fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Res>) -> Prep
-    ensures { result ≡ (rv.prep_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.prep_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn prep_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState<O, F>, blks: &mut Vec<Res>) -> Prep
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.prep_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
     ensures blocks { blks.new ≡ blks.old ++ reverse (lw.blocks_of (reverse rev)) }
 {
     let mut rest = rev;
@@ -596,9 +630,8 @@ fn prep_r(f: u64, c: &RCtx, rev: Vec<CallArg>, s: &mut RState, blks: &mut Vec<Re
 }
 
 /// The arguments' values, those left for later read now, in order (`rv.args_r`).
-fn args_r(f: u64, c: &RCtx, rev: Vec<RArg>, s: &mut RState) -> Flow<Vec<Value>>
-    ensures { result ≡ (rv.args_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.args_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn args_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<RArg>, s: &mut RState<O, F>) -> Flow<Vec<Value>>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.args_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -651,9 +684,8 @@ fn symbols(ns: Vec<Vec<u8>>) -> Vec<Value>
 
 /// The keywords' `NamedTuple` type (`rv.kw_type_r`, #2046): their names' tuple, then
 /// `Core.apply_type(Core.NamedTuple, names)`.
-fn kw_type_r(ns: Vec<Vec<u8>>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.kw_type_r e.streams ns s.old).0 }
-    ensures state { s.new ≡ (rv.kw_type_r e.streams ns s.old).1 }
+fn kw_type_r<O: Told, F: Foreign>(ns: Vec<Vec<u8>>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.kw_type_r (e.hosted O-Binding.keep F-Foreign.answer) ns) s.old result s.new }
 {
     match invoke_r(b"tuple", symbols(ns), s) {
         Flow::Val(t) => {
@@ -668,7 +700,7 @@ fn kw_type_r(ns: Vec<Vec<u8>>, s: &mut RState) -> Flow<Value>
 
 /// `Core.kwcall`'s call after the callee's read `o` (`rv.kw_res`, #2046): `keywords::kw_call` on the
 /// process's declarations, with the NamedTuple `nv` and the positional values `pv`; or the read's exception.
-fn kw_res(o: Outcome, nv: &Value, pv: &[Value], s: &RState) -> Flow<Value>
+fn kw_res<O: Told, F: Foreign>(o: Outcome, nv: &Value, pv: &[Value], s: &RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.kw_res o nv.now pv.now s.now).0 }
 {
     match o {
@@ -679,9 +711,8 @@ fn kw_res(o: Outcome, nv: &Value, pv: &[Value], s: &RState) -> Flow<Value>
 
 /// A keyword call after its first pass and its `NamedTuple` type `ty` (`rv.kw_typed`): the keyword values
 /// and their tuple, the type called on it, the positional arguments, then `Core.kwcall`'s call (`kw_res`).
-fn kw_rest(f: u64, c: &RCtx, g: &Res, ty: Value, ks: Vec<RArg>, ps: Vec<RArg>, blks: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.kw_typed e.streams (rv.reval e.streams f) c.now g.now (reverse blks) (reverse ks, reverse ps) (rv.value ty) s.old).0 }
-    ensures state { s.new ≡ (rv.kw_typed e.streams (rv.reval e.streams f) c.now g.now (reverse blks) (reverse ks, reverse ps) (rv.value ty) s.old).1 }
+fn kw_rest<O: Told, F: Foreign>(f: u64, c: &RCtx, g: &Res, ty: Value, ks: Vec<RArg>, ps: Vec<RArg>, blks: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.kw_typed (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now g.now (reverse blks) (reverse ks, reverse ps) (rv.value ty)) s.old result s.new }
 {
     match args_r(f, c, ks, s) {
         Flow::Val(kv) => match values_r(f, c, blks, s) {
@@ -707,9 +738,8 @@ fn kw_rest(f: u64, c: &RCtx, g: &Res, ty: Value, ks: Vec<RArg>, ps: Vec<RArg>, b
 
 /// A call with keyword values named `ns` (`rv.kw_r`): the first pass, the `NamedTuple` type, then the rest
 /// (`kw_rest`).
-fn kw_r(f: u64, c: &RCtx, g: &Res, rev: Vec<CallArg>, ns: Vec<Vec<u8>>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.kw_r e.streams (rv.reval e.streams f) c.now g.now (reverse rev) ns s.old).0 }
-    ensures state { s.new ≡ (rv.kw_r e.streams (rv.reval e.streams f) c.now g.now (reverse rev) ns s.old).1 }
+fn kw_r<O: Told, F: Foreign>(f: u64, c: &RCtx, g: &Res, rev: Vec<CallArg>, ns: Vec<Vec<u8>>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.kw_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now g.now (reverse rev) ns) s.old result s.new }
 {
     let mut blks: Vec<Res> = Vec::new();
     match prep_r(f, c, rev, s, &mut blks) {
@@ -722,9 +752,8 @@ fn kw_r(f: u64, c: &RCtx, g: &Res, rev: Vec<CallArg>, ns: Vec<Vec<u8>>, s: &mut 
 }
 
 /// `(a, b, ...)` (`rv.tuple_r`).
-fn tuple_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.tuple_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.tuple_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn tuple_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.tuple_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     if has_assign(&rev) {
         return Flow::Stop(Stop::Threw(Exception::Unsupported));
@@ -734,16 +763,15 @@ fn tuple_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `[a, b, ...]` (`rv.vect_r`, #2060): `Base.vect` of the values.
-fn vect_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.vect_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.vect_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn vect_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.vect_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let vals = values_r(f, c, rev, s);
     call_vals(b"vect", vals, s)
 }
 
 /// A call of `Core.apply_type` on the values (`rv.apply_vals`, #740): on the process's definitions.
-fn apply_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
+fn apply_vals<O: Told, F: Foreign>(vals: Flow<Vec<Value>>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.apply_vals (vals, s.old)).0 }
     ensures state { s.new ≡ (rv.apply_vals (vals, s.old)).1 }
 {
@@ -754,7 +782,7 @@ fn apply_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
 }
 
 /// `Core.TypeVar` or `Core.UnionAll` named `n` on the values (`rv.where_vals`, #3012), as `eval_ir` runs them.
-fn where_vals(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
+fn where_vals<O: Told, F: Foreign>(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.where_vals n.now (vals, s.old)).0 }
     ensures state { s.new ≡ (rv.where_vals n.now (vals, s.old)).1 }
 {
@@ -775,9 +803,8 @@ fn third_v(vs: &[Value]) -> Value
 }
 
 /// `Base.setproperty!` of the values (`rv.set_vals`, #826): the call's state, the third value its value.
-fn set_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.set_vals e.streams (vals, s.old)).0 }
-    ensures state { s.new ≡ (rv.set_vals e.streams (vals, s.old)).1 }
+fn set_vals<O: Told, F: Foreign>(vals: Flow<Vec<Value>>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.set_vals (e.hosted O-Binding.keep F-Foreign.answer) (vals, z)) s.old result s.new }
 {
     match vals {
         Flow::Val(vs) => {
@@ -793,9 +820,8 @@ fn set_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
 
 /// `a.x` (`rv.dot_r`, #826): `Base.getproperty(a, :x)` of the values; `a.x = v`, `Base.setproperty!`'s,
 /// with `v`'s value.
-fn dot_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.dot_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.dot_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn dot_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.dot_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     if rev.len() == 3 {
         let vals = values_r(f, c, rev, s);
@@ -806,18 +832,16 @@ fn dot_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// A string with interpolations (`rv.string_r`, #744): `Base.string` of its parts' values.
-fn string_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.string_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.string_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn string_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.string_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let vals = values_r(f, c, rev, s);
     call_vals(b"string", vals, s)
 }
 
 /// `H{T…}` (`rv.curly_r`, #740): `Core.apply_type(H, T…)` of the values.
-fn curly_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.curly_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.curly_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn curly_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.curly_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     if has_assign(&rev) {
         return Flow::Stop(Stop::Threw(Exception::Unsupported));
@@ -827,9 +851,8 @@ fn curly_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// The indices, index `k` on of `m`, into `t` (`rv.indices_r`).
-fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut RState) -> Flow<Vec<Value>>
-    ensures { result ≡ (rv.indices_r (rv.reval e.streams f) c.now t.now k m (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.indices_r (rv.reval e.streams f) c.now t.now k m (reverse rev) s.old).1 }
+fn indices_r<O: Told, F: Foreign>(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Vec<Value>>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.indices_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now t.now k m (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -862,9 +885,8 @@ pub(crate) fn copy_names(names: &[Vec<u8>]) -> Vec<Vec<u8>>
 }
 
 /// `x[i, ...]` (`rv.ref_r`).
-fn ref_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.ref_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.ref_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn ref_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.ref_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -881,9 +903,8 @@ fn ref_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `end` or `begin` of `t` (`rv.index_end_r`).
-fn index_end_r(n: &[u8], t: &Value, c: &RCtx, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.index_end_r e.streams n.now t.now c.now s.old).0 }
-    ensures state { s.new ≡ (rv.index_end_r e.streams n.now t.now c.now s.old).1 }
+fn index_end_r<O: Told, F: Foreign>(n: &[u8], t: &Value, c: &RCtx, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.index_end_r (e.hosted O-Binding.keep F-Foreign.answer) n.now t.now c.now) s.old result s.new }
 {
     let mut vs: Vec<Value> = Vec::new();
     vs.push(t.clone());
@@ -894,9 +915,8 @@ fn index_end_r(n: &[u8], t: &Value, c: &RCtx, s: &mut RState) -> Flow<Value>
 }
 
 /// A global's value, `end` and `begin` in an index the indexed value's ends (`rv.global_r`).
-fn global_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.global_r e.streams x.now c.now s.old).0 }
-    ensures state { s.new ≡ (rv.global_r e.streams x.now c.now s.old).1 }
+fn global_r<O: Told, F: Foreign>(x: &[u8], c: &RCtx, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.global_r (e.hosted O-Binding.keep F-Foreign.answer) x.now c.now) s.old result s.new }
 {
     if let Some(t) = &c.target {
         if lexer::scan::same(x, b"end") {
@@ -910,7 +930,7 @@ fn global_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
 }
 
 /// Locals made undefined (`rv.undefine`).
-fn undefine(ids: &[usize], s: &mut RState)
+fn undefine<O: Told, F: Foreign>(ids: &[usize], s: &mut RState<O, F>)
     ensures { s.new ≡ rv.undefine ids.now s.old }
 {
     for k in ids {
@@ -921,7 +941,7 @@ fn undefine(ids: &[usize], s: &mut RState)
 }
 
 /// A local set (`rv.set_local`).
-fn set_local(k: usize, v: Value, s: &mut RState)
+fn set_local<O: Told, F: Foreign>(k: usize, v: Value, s: &mut RState<O, F>)
     ensures { s.new ≡ rv.set_local k v s.old }
 {
     if k < s.locals.len() {
@@ -930,7 +950,7 @@ fn set_local(k: usize, v: Value, s: &mut RState)
 }
 
 /// A global assigned, if its kind allows it (`rv.store_global`).
-fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow<Value>
+fn store_global<O: Told, F: Foreign>(x: &[u8], v: Value, s: &mut RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.store_global x.now v s.old).0 }
     ensures state { s.new ≡ (rv.store_global x.now v s.old).1 }
 {
@@ -950,7 +970,7 @@ fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow<Value>
 
 /// `Core.declare_global` on `vs` (`rv.declare_vals`, #3538), as the machine's `declare_global_m`: the module's
 /// binding declared; in Base while its source runs, nothing to do; any other call refused.
-fn declare_vals(vs: &[Value], s: &mut RState) -> Flow<Value>
+fn declare_vals<O: Told, F: Foreign>(vs: &[Value], s: &mut RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.declare_vals vs.now s.old).0 }
     ensures state { s.new ≡ (rv.declare_vals vs.now s.old).1 }
 {
@@ -974,9 +994,8 @@ fn declare_vals(vs: &[Value], s: &mut RState) -> Flow<Value>
 
 /// A top-level assignment's declaration (`rv.declare_r`, #3538): `Main` read, `Core.declare_global(Main, :x,
 /// true)`, then the state at the newest version (`latestworld`). No fuel.
-fn declare_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.declare_r e.streams x.now c.now s.old).0 }
-    ensures state { s.new ≡ (rv.declare_r e.streams x.now c.now s.old).1 }
+fn declare_r<O: Told, F: Foreign>(x: &[u8], c: &RCtx, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.declare_r (e.hosted O-Binding.keep F-Foreign.answer) x.now c.now) s.old result s.new }
 {
     match global_r(b"Main", c, s) {
         Flow::Val(m) => {
@@ -997,9 +1016,8 @@ fn declare_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
 }
 
 /// `x && y` (`rv.and_r`).
-fn and_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.and_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.and_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn and_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.and_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     if rest.len() != 2 {
@@ -1016,9 +1034,8 @@ fn and_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `x || y` (`rv.or_r`).
-fn or_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.or_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.or_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn or_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.or_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     if rest.len() != 2 {
@@ -1035,9 +1052,8 @@ fn or_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `x op y`, `op` a builtin's name (`rv.op_r`).
-fn op_r(op: Res, x: Value, y: Value, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.op_r e.streams op x y s.old).0 }
-    ensures state { s.new ≡ (rv.op_r e.streams op x y s.old).1 }
+fn op_r<O: Told, F: Foreign>(op: Res, x: Value, y: Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.op_r (e.hosted O-Binding.keep F-Foreign.answer) op x y) s.old result s.new }
 {
     match op {
         Res::Global(g) => {
@@ -1051,9 +1067,8 @@ fn op_r(op: Res, x: Value, y: Value, s: &mut RState) -> Flow<Value>
 }
 
 /// A chain's later links (`rv.links_r`).
-fn links_r(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.links_r e.streams (rv.reval e.streams f) c.now prev t (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.links_r e.streams (rv.reval e.streams f) c.now prev t (reverse rev) s.old).1 }
+fn links_r<O: Told, F: Foreign>(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.links_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now prev t (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     if rest.len() == 0 {
@@ -1081,9 +1096,8 @@ fn links_r(f: u64, c: &RCtx, prev: Value, t: Value, rev: Vec<Res>, s: &mut RStat
 }
 
 /// `a < b <= c` (`rv.chain_r`).
-fn chain_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.chain_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.chain_r e.streams (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn chain_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.chain_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     if rest.len() < 3 {
@@ -1105,9 +1119,8 @@ fn chain_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `if` (`rv.if_r`).
-fn if_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.if_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.if_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn if_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.if_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     if rest.len() < 2 {
@@ -1128,16 +1141,15 @@ fn if_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `break` and `continue` (`rv.jump_r`).
-fn jump_r(j: Flow<Value>, c: &RCtx, s: &RState) -> Flow<Value>
+fn jump_r<O: Told, F: Foreign>(j: Flow<Value>, c: &RCtx, s: &RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.jump_r j c.now s.now).0 }
 {
     if c.in_loop { j } else { Flow::Stop(Stop::Threw(Exception::Unsupported)) }
 }
 
 /// `break` (`rv.break_r`, #962): in a loop, its value, then the loop's exit with it.
-fn break_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.break_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.break_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn break_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.break_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -1156,9 +1168,8 @@ fn break_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `return x` (`rv.return_r`).
-fn return_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.return_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.return_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn return_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.return_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -1171,9 +1182,8 @@ fn return_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `while`, with fuel for its iterations (`rv.while_r`).
-fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.while_r fuel (rv.reval e.streams f) c.now k.now body.now s.old).0 }
-    ensures state { s.new ≡ (rv.while_r fuel (rv.reval e.streams f) c.now k.now body.now s.old).1 }
+fn while_r<O: Told, F: Foreign>(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.while_r fuel (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now k.now body.now) s.old result s.new }
 {
     if fuel == 0 {
         return Flow::Stop(Stop::Starved);
@@ -1198,7 +1208,7 @@ fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> 
 }
 
 /// A value assigned to a pattern's target (`rv.assign_target_r`).
-fn assign_target_r(t: LTarget, v: Value, s: &mut RState) -> Flow<Value>
+fn assign_target_r<O: Told, F: Foreign>(t: LTarget, v: Value, s: &mut RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.assign_target_r t v s.old).0 }
     ensures state { s.new ≡ (rv.assign_target_r t v s.old).1 }
 {
@@ -1233,9 +1243,8 @@ fn iterate_args(x: &Value, i: u64, st: Option<Value>) -> Vec<Value>
 }
 
 /// The patterns, the latest first, take `x`'s elements from position `i` on (`rv.unpack_args_r`).
-fn unpack_args_r(n: u64, rev: Vec<Res>, x: &Value, i: u64, st: Option<Value>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.unpack_args_r e.streams (rv.unpack_r e.streams n) (reverse rev) x.now i st s.old).0 }
-    ensures state { s.new ≡ (rv.unpack_args_r e.streams (rv.unpack_r e.streams n) (reverse rev) x.now i st s.old).1 }
+fn unpack_args_r<O: Told, F: Foreign>(n: u64, rev: Vec<Res>, x: &Value, i: u64, st: Option<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.unpack_args_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.unpack_r (e.hosted O-Binding.keep F-Foreign.answer) n) (reverse rev) x.now i st) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -1271,9 +1280,8 @@ fn unpack_args_r(n: u64, rev: Vec<Res>, x: &Value, i: u64, st: Option<Value>, s:
 }
 
 /// A pattern takes a value (`rv.unpack_r`), with fuel for its depth.
-fn unpack_r(n: u64, p: Res, v: Value, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.unpack_r e.streams n p v s.old).0 }
-    ensures state { s.new ≡ (rv.unpack_r e.streams n p v s.old).1 }
+fn unpack_r<O: Told, F: Foreign>(n: u64, p: Res, v: Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.unpack_r (e.hosted O-Binding.keep F-Foreign.answer) n p v) s.old result s.new }
 {
     if n == 0 {
         return Flow::Stop(Stop::Starved);
@@ -1288,9 +1296,8 @@ fn unpack_r(n: u64, p: Res, v: Value, s: &mut RState) -> Flow<Value>
 }
 
 /// Each pattern, the latest first, takes its value from `ws` at `j` on (`rv.assign_each_r`).
-fn assign_each_r(n: u64, rev: Vec<Res>, ws: &[Value], j: usize, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.assign_each_r (rv.unpack_r e.streams n) (reverse rev) (drop j ws.now) s.old).0 }
-    ensures state { s.new ≡ (rv.assign_each_r (rv.unpack_r e.streams n) (reverse rev) (drop j ws.now) s.old).1 }
+fn assign_each_r<O: Told, F: Foreign>(n: u64, rev: Vec<Res>, ws: &[Value], j: usize, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.assign_each_r (rv.unpack_r (e.hosted O-Binding.keep F-Foreign.answer) n) (reverse rev) (drop j ws.now)) s.old result s.new }
 {
     let mut rest = rev;
     if let Some(q) = rest.pop() {
@@ -1305,9 +1312,8 @@ fn assign_each_r(n: u64, rev: Vec<Res>, ws: &[Value], j: usize, s: &mut RState) 
 }
 
 /// The value evaluated once, and the patterns, the latest first, taking its elements (`rv.whole_r`).
-fn whole_r(f: u64, c: &RCtx, prev: Vec<Res>, v: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.whole_r e.streams (rv.reval e.streams f) (rv.unpack_r e.streams f) c.now (reverse prev) v s.old).0 }
-    ensures state { s.new ≡ (rv.whole_r e.streams (rv.reval e.streams f) (rv.unpack_r e.streams f) c.now (reverse prev) v s.old).1 }
+fn whole_r<O: Told, F: Foreign>(f: u64, c: &RCtx, prev: Vec<Res>, v: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.whole_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) (rv.unpack_r (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse prev) v) s.old result s.new }
 {
     match reval(f, c, v, s) {
         Flow::Val(x) => match unpack_args_r(f, prev, &x, 1, None, s) {
@@ -1319,9 +1325,8 @@ fn whole_r(f: u64, c: &RCtx, prev: Vec<Res>, v: Res, s: &mut RState) -> Flow<Val
 }
 
 /// `p = v` (`rv.destructure_r`).
-fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.destructure_r e.streams (rv.reval e.streams f) (rv.unpack_r e.streams f) c.now p v s.old).0 }
-    ensures state { s.new ≡ (rv.destructure_r e.streams (rv.reval e.streams f) (rv.unpack_r e.streams f) c.now p v s.old).1 }
+fn destructure_r<O: Told, F: Foreign>(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.destructure_r (e.hosted O-Binding.keep F-Foreign.answer) (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) (rv.unpack_r (e.hosted O-Binding.keep F-Foreign.answer) f) c.now p v) s.old result s.new }
 {
     let (_, prev) = rspine_go(p, Vec::new());
     let (bottom, vrev) = rspine_go(dup_res(&v), Vec::new());
@@ -1340,9 +1345,8 @@ fn destructure_r(f: u64, c: &RCtx, p: Res, v: Res, s: &mut RState) -> Flow<Value
 }
 
 /// `iterate` of the iterable and the state, then the iterations left (`rv.iter_r`'s next step).
-fn next_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, sv: Value, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.then_r (rv.invoke_r e.streams (bytes "iterate") (iv.now ∷ sv ∷ []) s.old) (λ n2 s6. rv.iter_r e.streams fuel (rv.reval e.streams f) c.now later iv.now body.now n2 s6)).0 }
-    ensures state { s.new ≡ (rv.then_r (rv.invoke_r e.streams (bytes "iterate") (iv.now ∷ sv ∷ []) s.old) (λ n2 s6. rv.iter_r e.streams fuel (rv.reval e.streams f) c.now later iv.now body.now n2 s6)).1 }
+fn next_r<O: Told, F: Foreign>(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, sv: Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.then_r (rv.invoke_r (e.hosted O-Binding.keep F-Foreign.answer) (bytes "iterate") (iv.now ∷ sv ∷ []) z) (λ n2 s6. rv.iter_r (e.hosted O-Binding.keep F-Foreign.answer) fuel (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now later iv.now body.now n2 s6)) s.old result s.new }
 {
     let mut a: Vec<Value> = Vec::new();
     a.push(iv.clone());
@@ -1364,9 +1368,8 @@ fn truth(v: &Value) -> Option<bool>
 }
 
 /// `!` of a value (`rv.not_r`, #1735).
-fn not_r(d: Value, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.not_r e.streams d s.old).0 }
-    ensures state { s.new ≡ (rv.not_r e.streams d s.old).1 }
+fn not_r<O: Told, F: Foreign>(d: Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.not_r (e.hosted O-Binding.keep F-Foreign.answer) d) s.old result s.new }
 {
     let mut b1: Vec<Value> = Vec::new();
     b1.push(d);
@@ -1374,9 +1377,8 @@ fn not_r(d: Value, s: &mut RState) -> Flow<Value>
 }
 
 /// `getfield(p, k)` of a value (`rv.field_r`, #2731).
-fn field_r(p: Value, k: u64, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.field_r e.streams p k s.old).0 }
-    ensures state { s.new ≡ (rv.field_r e.streams p k s.old).1 }
+fn field_r<O: Told, F: Foreign>(p: Value, k: u64, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.field_r (e.hosted O-Binding.keep F-Foreign.answer) p k) s.old result s.new }
 {
     let mut b1: Vec<Value> = Vec::new();
     b1.push(p);
@@ -1385,9 +1387,8 @@ fn field_r(p: Value, k: u64, s: &mut RState) -> Flow<Value>
 }
 
 /// A `for`'s iterations (`rv.iter_r`), with fuel for them.
-fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: Value, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.iter_r e.streams fuel (rv.reval e.streams f) c.now later iv.now body.now n s.old).0 }
-    ensures state { s.new ≡ (rv.iter_r e.streams fuel (rv.reval e.streams f) c.now later iv.now body.now n s.old).1 }
+fn iter_r<O: Told, F: Foreign>(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.iter_r (e.hosted O-Binding.keep F-Foreign.answer) fuel (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now later iv.now body.now n) s.old result s.new }
 {
     if fuel == 0 {
         return Flow::Stop(Stop::Starved);
@@ -1440,9 +1441,8 @@ fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: V
 }
 
 /// `for` (`rv.for_r`): the iterable, `iterate` of it, then the iterations.
-fn for_r(f: u64, c: &RCtx, later: bool, it: &Res, body: &Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.for_r e.streams f (rv.reval e.streams f) c.now later it.now body.now s.old).0 }
-    ensures state { s.new ≡ (rv.for_r e.streams f (rv.reval e.streams f) c.now later it.now body.now s.old).1 }
+fn for_r<O: Told, F: Foreign>(f: u64, c: &RCtx, later: bool, it: &Res, body: &Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.for_r (e.hosted O-Binding.keep F-Foreign.answer) f (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now later it.now body.now) s.old result s.new }
 {
     match reval(f, c, dup_res(it), s) {
         Flow::Val(iv) => {
@@ -1468,9 +1468,8 @@ fn caught_r(c: &RCtx, y: Exception) -> RCtx
 }
 
 /// After a `try`'s body gave `v`: the `else`'s value, if there is one, or `v` (`rv.else_r`).
-fn else_r(f: u64, c: &RCtx, v: Value, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.else_r (rv.reval e.streams f) c.now v (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.else_r (rv.reval e.streams f) c.now v (reverse rev) s.old).1 }
+fn else_r<O: Told, F: Foreign>(f: u64, c: &RCtx, v: Value, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.else_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now v (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -1482,9 +1481,8 @@ fn else_r(f: u64, c: &RCtx, v: Value, rev: Vec<Res>, s: &mut RState) -> Flow<Val
 /// `try`'s body, its `catch` block and its `else`, if any (`rv.catch_r`, #1637): the body's value goes on to
 /// the `else`; a throw a program may catch (`eval_ir::catchable`, #2240) goes to the catch block, which
 /// handles it; anything else leaves as it came.
-fn catch_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.catch_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.catch_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn catch_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.catch_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -1494,9 +1492,8 @@ fn catch_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `catch_r` after its body was taken from the arguments, the rest reversed in `rev`.
-fn catch_body(f: u64, c: &RCtx, body: Res, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.catch_r (rv.reval e.streams f) c.now (body ∷ reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.catch_r (rv.reval e.streams f) c.now (body ∷ reverse rev) s.old).1 }
+fn catch_body<O: Told, F: Foreign>(f: u64, c: &RCtx, body: Res, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.catch_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (body ∷ reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     let Some(arm) = rest.pop() else { return unreachable_r() };
@@ -1520,9 +1517,8 @@ fn catch_body(f: u64, c: &RCtx, body: Res, rev: Vec<Res>, s: &mut RState) -> Flo
 /// `try` with a `finally` (`rv.finally_r`, #2091): the `try` part, then the block, then the way the `try`
 /// part ended, unless the block ends otherwise. After a throw a program may catch, the block runs handling
 /// it, and it is thrown again; a throw no program may catch, or running out of fuel, leaves at once.
-fn finally_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.finally_r (rv.reval e.streams f) c.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.finally_r (rv.reval e.streams f) c.now (reverse rev) s.old).1 }
+fn finally_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.finally_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
     if rev.len() != 2 {
         return unreachable_r();
@@ -1552,7 +1548,7 @@ fn finally_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 
 /// `the_exception` (`rv.the_exc_r`): the value a catch block sees for the exception it handles, as eval's
 /// `the_exception` gives it (`eval::reflect::exception_value`, #2898).
-fn the_exc_r(c: &RCtx, s: &RState) -> Flow<Value>
+fn the_exc_r<O: Told, F: Foreign>(c: &RCtx, s: &RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.the_exc_r c.now s.now).0 }
 {
     match &c.caught {
@@ -1572,9 +1568,8 @@ fn unreachable_r() -> Flow<Value>
 }
 
 /// An inner node, by its head (`rv.node_r`).
-fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.node_r e.streams f (rv.reval e.streams f) c.now h (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.node_r e.streams f (rv.reval e.streams f) c.now h (reverse rev) s.old).1 }
+fn node_r<O: Told, F: Foreign>(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.node_r (e.hosted O-Binding.keep F-Foreign.answer) f (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f) c.now h (reverse rev)) s.old result s.new }
 {
     if same_head(h, Head::Call) {
         call_r(f, c, rev, s)
@@ -1638,9 +1633,8 @@ fn chained(r: &Res) -> bool
 }
 
 /// Statements in order, their values dropped (`rv.stmts_r`, #3538, layer 5).
-fn stmts_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.stmts_r (rv.reval e.streams f c.now) (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.stmts_r (rv.reval e.streams f c.now) (reverse rev) s.old).1 }
+fn stmts_r<O: Told, F: Foreign>(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.stmts_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f c.now) (reverse rev)) s.old result s.new }
 {
     let mut rest = rev;
     match rest.pop() {
@@ -1653,9 +1647,8 @@ fn stmts_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
 }
 
 /// `x` declared first, then `v` (`rv.place_tail_r`'s last case).
-fn first_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.then_r (rv.declare_r e.streams x.now c.now s.old) (λ u s1. rv.reval e.streams f c.now v s1)).0 }
-    ensures state { s.new ≡ (rv.then_r (rv.declare_r e.streams x.now c.now s.old) (λ u s1. rv.reval e.streams f c.now v s1)).1 }
+fn first_r<O: Told, F: Foreign>(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.then_r (rv.declare_r (e.hosted O-Binding.keep F-Foreign.answer) x.now c.now z) (λ u s1. rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f c.now v s1)) s.old result s.new }
 {
     match declare_r(x, c, s) {
         Flow::Val(_) => reval(f, c, v, s),
@@ -1666,9 +1659,8 @@ fn first_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
 /// `x = v`'s value when `v` isn't a chain (`rv.place_tail_r`, #3538, layer 5): each block's statements
 /// before its last, while the last is a block; then a `let`'s first value, `x` declared, and the rest of
 /// the `let`; or `x` declared, then the rest.
-fn place_tail_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.place_tail_r (rv.reval e.streams f c.now) (rv.declare_r e.streams x.now c.now) v s.old).0 }
-    ensures state { s.new ≡ (rv.place_tail_r (rv.reval e.streams f c.now) (rv.declare_r e.streams x.now c.now) v s.old).1 }
+fn place_tail_r<O: Told, F: Foreign>(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.place_tail_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f c.now) (rv.declare_r (e.hosted O-Binding.keep F-Foreign.answer) x.now c.now) v) s.old result s.new }
 {
     let mut cur = v;
     while block_app_l(&cur) {
@@ -1714,9 +1706,8 @@ fn place_tail_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Valu
 
 /// `x = v`'s value, `x` declared where rc2 declares it (`rv.place_r`, #3538, layers 4 and 5): after a chain,
 /// which keeps its value; otherwise `place_tail_r`.
-fn place_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.place_r (rv.reval e.streams f c.now) (rv.declare_r e.streams x.now c.now) v s.old).0 }
-    ensures state { s.new ≡ (rv.place_r (rv.reval e.streams f c.now) (rv.declare_r e.streams x.now c.now) v s.old).1 }
+fn place_r<O: Told, F: Foreign>(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.place_r (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f c.now) (rv.declare_r (e.hosted O-Binding.keep F-Foreign.answer) x.now c.now) v) s.old result s.new }
 {
     if chained(&v) {
         match reval(f, c, v, s) {
@@ -1732,9 +1723,8 @@ fn place_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
 }
 
 /// Resolved code run as a tree, with fuel (`rv.reval`).
-pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.reval e.streams f c.now r s.old).0 }
-    ensures state { s.new ≡ (rv.reval e.streams f c.now r s.old).1 }
+pub fn reval<O: Told, F: Foreign>(f: u64, c: &RCtx, r: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.reval (e.hosted O-Binding.keep F-Foreign.answer) f c.now r) s.old result s.new }
 {
     if f == 0 {
         return Flow::Stop(Stop::Starved);
@@ -1827,4 +1817,30 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
         }
         _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
+}
+
+/// A resolved statement run from the process `p`, its locals unset, under a host's bindings (`rv.reval_under`, #3852):
+/// `binding` first hears the events that the process holds, as the machine's does (`eval_ir_under`), then each event is
+/// told to it as it happens, and `foreign` answers what the program asks. Its flow, the process with every event in its
+/// trace, and the two bindings, as the run leaves them.
+pub fn reval_under<O: Told, F: Foreign>(f: u64, names: Vec<Vec<u8>>, r: Res, p: Process, binding: O, foreign: F) -> (Flow<Value>, Process, O, F)
+    ensures relayed {
+        bd.Relayed (λ b. rv.reval_under (e.hosted O-Binding.keep F-Foreign.answer) f names r p (prs.hear_all (bd.heard_by (bd.relay_heard O-Binding.keep)) b (prs.Process.trace p), F-Foreign.state foreign))
+          (O-Binding.state binding) ((result.0, result.1), F-Foreign.state result.3) (O-Binding.state result.2)
+    }
+{
+    let mut locals: Vec<Option<Value>> = Vec::new();
+    let mut k = 0;
+    while k < names.len() {
+        locals.push(None);
+        k += 1;
+    }
+    let c = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
+    let at = store::newest(&p);
+    let mut binding = binding;
+    binding.hear(events_past(&p.trace, 0));
+    let mut st = RState { locals, process: p, at, given: Vec::new(), binding, foreign };
+    let o = reval(f, &c, r, &mut st);
+    let RState { process, binding, foreign, .. } = st;
+    (o, process, binding, foreign)
 }

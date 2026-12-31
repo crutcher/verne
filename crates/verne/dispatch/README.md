@@ -25,6 +25,10 @@ A leaf cache of its answers (#352), keyed by the call's type and world, gives a 
 The world frame (#2111): an entry born after world `w`, appended as `define` appends it, changes no
 dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` survives later definitions.
 
+The function frame (#3782): an entry that a call misses by its function, its number of arguments, or an
+argument outside its type or its variable's upper bound changes no dispatch of that call, in any
+world. Such a type or bound is closed or a type name's, like `Ptr`. The other bounds of its `where` can't change that (`types`' `shape_out`).
+
 - **Done:** the spec, the code proved equal to it, and the three claims (#640, layer 3a); the
   difftest against Julia's method tables (layer 3b).
 - **Done:** the leaf cache, its spec as a `PSt`, and the claim that a call through it gets the search's
@@ -62,8 +66,9 @@ dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` surv
 | [`Lib.antt`](specs/Lib.antt) | `covers`, `since` and `first_of` (a `Range`, #2874), `live`, `sig_verdict`, `verdict`, `applicable`, `static_params`, `static_slots`, `sig_node` (a Stage A signature's node, for messages); `sub3`, `g_of`, `open_beats`, `sig_beats`, `beats3`, `beats`; by index, `verdict_at`, `applicable_at`, `beats3_at`, `beats_at`; `applicables` (the applicable entries' indices), `any_gave_up`, `settled` (no comparison of two applicable entries gave up), `wins` (beats every other of a list), `first_winner`, `decide`, `dispatch`. |
 | [`Lib.antt`](specs/Lib.antt), the cache | `hit`, `slot_of`, `empty_cache`, `answer`, `probe`, `remember`, `learn`; `through`, a call through the cache as a `PSt Cache (Option Dispatched)` (facts' `PlainState`); `CacheOk`, the cache holding for a store, declarations and table (opaque: its laws are below). |
 | [`Lemmas/Cache`](lemmas/Cache.antt) | The cache's claims: `through-search` (a call through a cache that holds gets `dispatch`'s answer), `keeps-through` (the cache holds after, in facts' `Keeps` form), `through-ok` (both); `empty-ok`, `probe-hit` (a hit is the search's answer, in a well-formed store), `remember-ok`, `learn-ok`. |
-| [`Lemmas/Dispatch`](lemmas/Dispatch.antt) | The claims: `dispatch-runs` (the entry run is applicable, and beats every other applicable entry), `dispatch-none` (none applicable), `dispatch-ambiguous` (the entries given are the applicable ones, at least one, none beating every other), each where no verdict and no comparison gave up; `dispatch-gave-up` (an entry's verdict gave up, or two applicable entries' comparison did); `closed-decided` (a table of Stage A signatures never gives up: dispatch decides it as before); `static_params-env` (the static parameters are the verdict's). With `app-below`, `app-at` (an index is among `applicables` exactly when its entry is applicable), `fw-some`, `fw-none`, `wins-at`, `decide-runs`, `decide-none`, `decide-amb`. |
-| [`Lemmas/Frame`](lemmas/Frame.antt) | The world frame (#2111, Juliette's Lemma 4.4): `world-frame` (an entry whose first world is after `w`, appended, changes no dispatch in `w`), `world-frame-all` (any number of them). With `late-not-applicable`, `late-no`, `gave-snoc`, `settled-snoc`, `apps-snoc`, `apps-below`, `beats-snoc`, `wins-snoc`, `fw-snoc`, `decide-snoc`, `get-snoc`. |
+| [`Lemmas/Chosen`](lemmas/Chosen.antt) | What a chosen entry says about the call (#4391): `runs-applicable`, `runs-live`, `runs-yes`; `runs-below` (its signature is a closed type `h`, so `is_sub` puts the call's type below `h`), `runs-open` (a signature with binders: `subG`, as `sub_closed-ok` has it); `call-of-decl` (at a column whose declared type has no subtypes, types' `Leaf`, the argument is of that declaration), `call-slot` (so `typeof_in` gives that type, unless it is a kind). |
+| [`Lemmas/Dispatch`](lemmas/Dispatch.antt) | The claims: `dispatch-runs` (the entry run is applicable, and beats every other applicable entry), `dispatch-none` (none applicable), `dispatch-ambiguous` (the entries given are the applicable ones, at least one, none beating every other), each where no verdict and no comparison gave up; `dispatch-gave-up` (an entry's verdict gave up, or two applicable entries' comparison did); `closed-decided` (a table of Stage A signatures never gives up: dispatch decides it as before); `static_params-env` (the static parameters are the verdict's). With `app-below`, `app-at` (an index is among `applicables` exactly when its entry is applicable), `fw-some`, `fw-none`, `wins-at`, `decide-runs`, `decide-none`, `decide-amb`. `sig_slots-prefix`, `static_slots-prefix`: an entry's static parameters keep every handle of the store (#4389). |
+| [`Lemmas/Frame`](lemmas/Frame.antt) | The world frame (#2111, Juliette's Lemma 4.4): `world-frame` (an entry whose first world is after `w`, appended, changes no dispatch in `w`), `world-frame-all` (any number of them). `function-frame` and `function-frame-all`: the same in every world for entries that the call misses by function or number of arguments (`misses`, `misses-no`), by `no-frame`. With `late-not-applicable`, `late-no`, `gave-snoc`, `settled-snoc`, `apps-snoc`, `apps-below`, `beats-snoc`, `wins-snoc`, `fw-snoc`, `decide-snoc`, `get-snoc`. |
 | [`Lemmas/Renaming`](lemmas/Renaming.antt) | Worlds renamed by a strictly increasing map (#3540, layer A1; facts' `Mono`): `rn_last`, `rn_range`, `rn_entry`, `rn_table` (each `live` range's worlds renamed, by `map`), `rn_table-++`; reads commute: `covers-rn` (`covers (rn_range σ r) (σ w) ≡ covers r w`), `live-rn`, `first_of-rn`, `since-rn`; the identity renames nothing (`rn_range-id`, `rn_table-id`). Dispatch under a renaming (layer A2b): `dispatch-rn` (`dispatch … (rn_table σ t) (σ w) ct ≡ dispatch … t w ct`: what a call runs holds indices, which a renaming keeps), by `verdict-rn`, `applicable-rn`, `applicables-rn`, `any_gave_up-rn`, `beats3-rn` (the later of two type-equal signatures by `mono-ltb`), `beats-rn`, `beats3_at-rn`, `beats3_at-rn-fn`, `beats_at-rn`, `settled_from-rn`, `settled-rn`, `wins-rn`, `first_winner-rn`, `decide-rn`; and `static_params-rn`, `static_slots-rn`. |
 
 ## How it is checked
@@ -114,10 +119,39 @@ dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` surv
 
 - **A cache holds for one store, one list of declarations and one table.** Its owner keeps that
   (`CacheOk`), and empties it (`new_cache`) when any of them changes: a grown store can change
-  `is_sub`'s answers on old handles in the model, since the store's length sets its fuel, so no
-  answer is known to survive a change yet (the store frame, RFC 11's `SameBelow`). The key's world
+  `is_sub`'s answers on old handles in the model, since the store's length sets its fuel. Use the
+  conditions for closed subtyping below to transport an individual test. The key's world
   is exact: an answer found in world 3 isn't used in world 4.
 
 - **`Ambiguous` gives every applicable entry, not Julia's candidate list.** Julia's message lists
   only the entries that aren't dominated: `p(1)` lists `a` and `c`, not `b`. `MethodError`'s
   messages (#642) choose them.
+
+## Calls in a larger program
+
+A definition can add types, declarations, signatures and methods. The growth lemmas (#3782) say when a call keeps its
+pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them.
+
+| entry | lemma | what it asks |
+|---|---|---|
+| old, with a closed signature | `Lift.keep-closed` | nothing beyond `Grown` |
+| old, missed by the call | `Lift.keep-missed` | `missed` is `true` in the old program |
+| old, `f(x::T) where {L <: T <: U}`, and it applies | `Positive.keep` | nominal callee, a firm argument (`firm`: no union in it, so a tuple counts), closed bounds, the argument strictly above `L` |
+| new, missed by the call | `Lift.add-missed` | `missed` is `true` in the new program |
+
+- `missed` is `misses` of `Frame`: the call has another function, another number of arguments, or an argument outside
+  its type or its variable's upper bound, where that is closed or a type name's, like `Ptr`. A type as argument at
+  `::Type{T}` counts too. It is computed.
+  `Miss.misses-more` carries it from the old program to every larger one, whatever the other bounds are.
+- `Pick.single` takes a call with one applicable method, and `Compare.several` one with several, if each two of them
+  are closed and one is below the other (`chain`, computed once). `Pick.frame` is the general form: it needs that the
+  applicable methods compare as before.
+- `Examples.kept` and `Examples.open-kept` use all of it: a call of `f` keeps its method after
+  `k(x::T) where {T <: B}`, whose bound is itself a `where` type.
+- `Overloads.kept` and `Overloads.open-kept` do it for one function: `f((q,))` keeps its method, the first of
+  `f(x::Tuple{Q})` and `f(x)`, after `f(x::T) where {T <: Q}` and `f(x::T) where {T <: P}`, `P` a type name; and
+  `f(x::T) where T` does after the first of them.
+
+**Open:** a new method that misses the call only by the parameters of a type, as `Vector{T}` where both are vectors;
+two applicable methods of which neither is below the other, or one is open; and an old open method that applies and
+isn't of the form above.

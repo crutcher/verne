@@ -40,6 +40,8 @@ The maintainer's fork of Julia ([`napes/julia`](https://github.com/napes/julia),
 `verne/base-1.14.0-rc1`. A patch fixes Julia; a case fixes Verne. Where Verne has no case, it follows
 1.14.0-rc1, bug included, until a case is written. Refresh this table when the branch changes
 (`git -C ~/git/julia log --oneline origin/verne/base-1.14.0-rc1..origin/verne/1.14-patches`).
+When a patch may correct one of Julia's own tests, and how that is recorded, is condition 5 of
+[ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md).
 
 | Patch | What it fixes | Issue | Verne |
 |---|---|---|---|
@@ -65,5 +67,5 @@ The maintainer's fork of Julia ([`napes/julia`](https://github.com/napes/julia),
 | `ef3cc2b812` | lowering: Keep the box of a captured variable that a loop reassigns | #936 | follows the reference |
 | `bac4e4eed9` | lowering: Don't count an assignment that a labeled break skipped | #937 | follows the reference |
 | `4002651753` | JuliaLowering: Let a macro assign to a global it declares | #939 | follows the reference |
-| `d9405b1fca` | subtype: Keep static parameters within each other's bounds | #944 | follows the reference |
+| `d9405b1fca` | subtype: Keep static parameters within each other's bounds (corrects two tests that expect the bug) | #944 | follows the reference |
 | `7d19032611` | lowering: Visit the value of a labeled break | #951 | follows the reference |
