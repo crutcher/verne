@@ -141,6 +141,18 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
 | `run_from-mono` | A run with no method bodies that ended (its result isn't `out_of_fuel`) ends the same, in the same machine, with more fuel (#346). |
 | `eval_ir-mono` | So `eval_ir g` is `eval_ir f`, result and process, for any `g ≥ f`, wherever `eval_ir f` didn't run out. |
 
+## Exported lemmas (`lemmas/Lift.antt`, #3907)
+
+What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.
+
+| Name | Says |
+|---|---|
+| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
+| `Kept N`, `kept-closed`; `Implies J`, `implies-closed` | A measure of the state unchanged, of any type; a fact of the state kept. |
+| `After I E i x`, `after-everywhere` | Where a step leaves the run: a place with its fact, or an end in `E`; a fact kept everywhere. |
+| `run-ok` | One body, by facts at its places, at every fuel. |
+| `lift`, `Meets` | `P b` before body `b`, `Q b s` after it at every end (a value, a throw, no fuel), `I b s` at its places: if each statement keeps to them, given calls that do, and `Q` allows the ends at the limits, every call that starts in `P` ends in `Q`, at every depth and fuel, through any binding. `CounterRun`'s `track-runner` is its case with `Tracks` everywhere. Not from it: `terminates`, and `Trace`'s `Blind`, which relates two runs. |
+
 ## Exported lemmas (`lemmas/Plain.antt`, #1637)
 
 Code walked from no open handler (RFC 02, after napes's): `Rattle.eval.specs.Lemmas.Plain`. Lowering's
