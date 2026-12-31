@@ -27,6 +27,10 @@ the first edit.
 - For one step, use a plain branch. For more than one, use a stack of small layers on one line of
   branches (`gh stack init NAME`, then `gh stack add NAME` for each next layer). Each layer builds,
   proves and passes on its own.
+- Advice, not a rule (#3679): put a stack's changes to the public specs of low crates (`types`,
+  `eval`) together into its lowest layer. Each such change proves every crate above it again, even
+  an unused definition (at least 68 proofs and tests for one in `types`), while a layer with only
+  private changes proves its own crate. Where that makes a layer hard to review, clarity goes first.
 - Check that `gh stack init` and `add` succeeded, and that the branch name is new. A failed `init`
   leaves you on `main`.
 - If a commit lands on `main` anyway: branch it (`git branch NAME`), switch to that branch, and point
@@ -57,7 +61,7 @@ Every claim is checked by the build, and the tests that apply.
 | After each edit | `bazel run //crates/GROUP/NAME:NAME.dev` (open goals; no verdict) |
 | For the verdict | `bazel build //crates/GROUP/NAME`, then `bazel test` on its tests |
 | Before each commit | `tools/shell/presubmit.sh --static` (about ten seconds) |
-| Between stack layers | `tools/shell/presubmit.sh --smoke BASE` |
+| Each layer below a stack's top | `tools/shell/presubmit.sh --static` only (#3680) |
 | Before merging | the full presubmit on the top commit (below) |
 
 There is no CI (#6), so the full presubmit is the gate, and the gate is at the merge: pushing a branch or
@@ -72,7 +76,11 @@ PATH=$HOME/.julia/juliaup/julia-1.14.0-rc2+0.x64.linux.gnu/bin:$PATH \
 
 It checks `REV` in a sibling worktree, so your tree stays free to edit while it runs (a few
 minutes): run it in the background and keep building the next layers. In a stack it runs on the top
-layer only; each layer below gets its own crates' builds and tests and `--static` (or `--smoke BASE`).
+layer only, and each layer below gets `--static` and no builds or tests of its own (#3680). If the
+top fails, find the first layer that fails by halving, running only the targets that failed: the fix
+belongs in that layer. The cost: a layer broken and then repaired by a later one goes unnoticed, so
+where one layer lands before the rest, it is the top of what lands and gets the full run.
+`tools/shell/layer_check.sh` stays, for work on one layer.
 `tools/shell/presubmit.sh --install-hook` makes `git push` refuse to update `main` with a commit that hasn't
 passed, or that no passed one stands on. Every other branch goes through.
 

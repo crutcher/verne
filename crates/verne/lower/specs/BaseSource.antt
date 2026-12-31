@@ -22,7 +22,8 @@
 -- separated by `;` (a `toplevel` within the file's) isn't renamed; the prelude has none.
 from Prim.Native.Nat use ℕ, suc, zero
 from native.Bool use eqb, ltb
-from native.List use length
+from native.List use length, length-eq-zero_iff
+from std.Path use ◌≡◌, ◌∙◌, refl
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, map
@@ -39,7 +40,7 @@ from Rattle.ir.specs use global, slot, ssa, literal, to_slot, to_global, rhs_cal
 from Rattle.ir.specs use call, atom, assign, goto, gotoifnot, ret, unreachable, newvar, isdefined, declare_function,
     define_method, latestworld, declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct,
     declare_global, foreign_call, foreign_global, static_param
-from Rattle.eval.specs.Process use Process, Gen, open_base, seal_base, start, set_current
+from Rattle.eval.specs.Process use Process, Gen, open_base, seal_base, start, set_current, module_put_initial
 from Rattle.eval.specs.Store use globals_of, naming_of, defs_of, bodies_of, with_defs, heap_of
 from Rattle.eval.specs.EvalIr use prog_bodies
 use Rattle.eval.specs.Modules as md
@@ -258,11 +259,68 @@ prelude_fuel = Limits.fuel lim.cli
 unfoldable pub prelude_parse : List ℕ → List Node × List Diagnostic
 prelude_parse src = vd.validate (ps.parse_all prelude_depth src (lx.lex src))
 
+-- The process a run of Base's source left, if it ran to its end (so Base `kept` Main, after `seal`); else a
+-- new process, as for a prelude that doesn't parse (#3937).
+abbrev pub ran_or_start : Ended × Process → Process
+ran_or_start r = elim r.0 [
+  | ran o ↦ elim o [ | ok v ↦ r.1 | thrown y ↦ start ]
+  | lowering_error x ↦ start
+  | ran_out ↦ start
+]
+
 -- The process every run of a program starts from: the small prelude (`pt.prelude`, Base's methods as rc1's
 -- Julia source, `crates/verne/lower/prelude`) run as Base's, `Base.Sys`'s files (from `SYS_FROM` on) in
--- `Base.Sys` (`run_prelude`, #3152), then Base sealed; a new process
--- if it doesn't parse. Its methods are program code that eval runs, under no new assumption.
+-- `Base.Sys` (`run_prelude`, #3152), then Base sealed, if it ran to its end (`ran_or_start`, #3937); a new
+-- process if it doesn't parse or didn't. Its methods are program code that eval runs, under no new assumption.
 unfoldable pub base_process : Process
 base_process = cond (leb 1152921504606846976 (length pt.prelude)) start
   (cond (vd.has_error (prelude_parse pt.prelude).1) start
-    (elim (a.to_expr pt.prelude (prelude_parse pt.prelude).0) [ | none ↦ start | some x ↦ (run_prelude prelude_fuel prelude_text-SYS_FROM x).1 ]))
+    (elim (a.to_expr pt.prelude (prelude_parse pt.prelude).0) [ | none ↦ start | some x ↦ ran_or_start (run_prelude prelude_fuel prelude_text-SYS_FROM x) ]))
+
+-- ---- Its trace is empty (#3937)
+
+-- `shut` keeps the trace: Base's seal and Main's standard imports are the store's.
+put-trace : (q : Process) (o : Option Value)
+    → Process.trace (elim o [ | some v ↦ module_put_initial 0 (bytes "include") v q | none ↦ q ]) ≡ Process.trace q
+put-trace q (some v) = refl
+put-trace q none = refl
+
+pub shut-trace : (p : Process) → Process.trace (shut p) ≡ Process.trace p
+shut-trace p = put-trace (set_current 0 (seal_base p)) (md.include_into (set_current 0 (seal_base p)))
+
+-- A run that `kept` Main left nothing in the trace.
+pub kept-quiet : (p : Process) → kept p ≡ true → Process.trace p ≡ []
+kept-quiet p h = (length-eq-zero_iff (Process.trace p)).0 (grind (h))
+
+kept_or-quiet : (v : Value) (p : Process) (b : Bool) → kept p ≡ b
+    → Process.trace (ran_or_start (cond b (ran (ok v), shut p) (ran (thrown (refused 10000)), shut p))) ≡ []
+kept_or-quiet v p true h = shut-trace p ∙ kept-quiet p h
+kept_or-quiet v p false h = refl
+
+seal-quiet : (e : Ended) (p : Process) → Process.trace (ran_or_start (seal (e, p))) ≡ []
+seal-quiet (ran (ok v)) p = kept_or-quiet v p (kept p) refl
+seal-quiet (ran (thrown y)) p = refl
+seal-quiet (lowering_error x) p = refl
+seal-quiet ran_out p = refl
+
+-- What a sealed run of Base's source leaves, or a new process, has nothing in its trace.
+pub ran_or_start-seal : (r : Ended × Process) → Process.trace (ran_or_start (seal r)) ≡ []
+ran_or_start-seal r = seal-quiet r.0 r.1
+
+cond-quiet : (b : Bool) (x y : Process) → Process.trace x ≡ [] → Process.trace y ≡ [] → Process.trace (cond b x y) ≡ []
+cond-quiet true x y hx hy = hx
+cond-quiet false x y hx hy = hy
+
+parsed-quiet : (o : Option Expr)
+    → Process.trace (elim o [ | none ↦ start | some x ↦ ran_or_start (run_prelude prelude_fuel prelude_text-SYS_FROM x) ]) ≡ []
+parsed-quiet none = refl
+parsed-quiet (some x) = ran_or_start-seal (in_sys prelude_fuel (split_sys prelude_text-SYS_FROM x).1
+  (rnw.run_at_w pf.answer prelude_fuel nothing 1 (a.spine (base_top (split_sys prelude_text-SYS_FROM x).0)).1 opened 0).0.0
+  (rnw.run_at_w pf.answer prelude_fuel nothing 1 (a.spine (base_top (split_sys prelude_text-SYS_FROM x).0)).1 opened 0).0.1)
+
+-- **The process a program starts from has nothing in its trace** (#3937): a prelude that wrote anything
+-- wouldn't have `kept` Main, so it isn't used. A host that hears its trace (`ss.Hears`) hears nothing.
+pub base_process-quiet : Process.trace base_process ≡ []
+unfolding base_process
+base_process-quiet = cond-quiet (leb 1152921504606846976 (length pt.prelude)) start _ refl
+  (cond-quiet (vd.has_error (prelude_parse pt.prelude).1) start _ refl (parsed-quiet (a.to_expr pt.prelude (prelude_parse pt.prelude).0)))

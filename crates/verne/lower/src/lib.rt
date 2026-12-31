@@ -729,7 +729,7 @@ fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
                     let get = app(app(dot, Core::Ref(a.clone())), Core::Quoted(x.clone()));
                     let call = op_call(n, t, get, r);
                     let dot2 = Core::Head(Head::Token(TokenKind::Dot));
-                    app(app(app(dot2, Core::Ref(a)), Core::Quoted(x)), call)
+                    setter(app(app(dot2, Core::Ref(a)), Core::Quoted(x)), call)
                 }
                 None => Core::Bad,
             } },
@@ -789,6 +789,9 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                         let w = dsg(n, v);
                         let (_, parts) = spine(l);
                         return set_of(n, parts, w);
+                    }
+                    if doc_root(Head::Token(TokenKind::Dot), &l) & doc_root(Head::Token(TokenKind::Eq), &v) {
+                        return chain_of(n, sp, l, v);
                     }
                     let p = dsg(n, l);
                     let value = dsg(n, v);
@@ -1331,14 +1334,15 @@ fn splat_update(n: u64, t: Vec<u8>, a: Expr, rev: Vec<Expr>, r: Expr) -> Core
     }
 }
 
-/// Whether an expression assigns to an index, `a[…] = w` (`ds.set_eq`, #2603).
+/// Whether an expression assigns to a field or an index (`ds.set_eq`, #2603).
 fn set_eq(v: &Expr) -> bool
     ensures { result ≡ ds.set_eq v.now }
 {
     match v {
         Expr::App(p) => match &p.0 {
             Expr::App(q) => match &q.0 {
-                Expr::Head(h, _) => same_head(*h, Head::Token(TokenKind::Eq)) & doc_root(Head::Ref, &q.1),
+                Expr::Head(h, _) => same_head(*h, Head::Token(TokenKind::Eq))
+                    & (doc_root(Head::Ref, &q.1) | doc_root(Head::Token(TokenKind::Dot), &q.1)),
                 _ => false,
             },
             _ => false,
@@ -1388,7 +1392,7 @@ fn chain_read(r: &Expr) -> Core
     }
 }
 
-/// One left side of a chain assigned `c` (`ds.chain_one`): a name, or an index.
+/// One left side of a chain assigned `c` (`ds.chain_one`): a name, field, index or pattern.
 fn chain_one(n: u64, l: Expr, sp: Span, c: Core) -> Core
     ensures { result ≡ ds.chain_one (ds.dsg n) l sp c }
 {
@@ -1398,8 +1402,13 @@ fn chain_one(n: u64, l: Expr, sp: Span, c: Core) -> Core
             if doc_root(Head::Ref, &other) {
                 let (_, parts) = spine(other);
                 set_of(n, parts, c)
+            } else if doc_root(Head::Token(TokenKind::Dot), &other) {
+                setter(dsg(n, other), c)
+            } else if is_typed_name(&other) {
+                typed_assign(n, sp, other, c)
             } else {
-                Core::Bad
+                let p = dsg(n, other);
+                if pat(&p) { Core::Destructure(Box::new((p, c)), sp) } else { Core::Bad }
             }
         }
     }
@@ -1466,7 +1475,7 @@ fn is_getter(c: &Core) -> bool
     false
 }
 
-/// `a.x`'s parts and a value, one `.` node over the three (`ds.setter`, #740, #826).
+/// Read a named receiver after computing the right side, a computed receiver before it (`ds.setter`).
 fn setter(c: Core, v: Core) -> Core
     ensures { result ≡ ds.setter c v }
 {
@@ -1477,7 +1486,14 @@ fn setter(c: Core, v: Core) -> Core
                 (Core::App(p2), Core::Quoted(x)) => {
                     let (f2, a) = *p2;
                     match f2 {
-                        Core::Head(h) => app(app(app(Core::Head(h), a), Core::Quoted(x)), v),
+                        Core::Head(h) => {
+                            if stays(&a) & !stays(&v) {
+                                let dot = app(app(app(Core::Head(h), a), Core::Quoted(x)), Core::SsaRef(b"#rhs".to_vec()));
+                                Core::SsaLet(b"#rhs".to_vec(), Box::new((v, dot)))
+                            } else {
+                                app(app(app(Core::Head(h), a), Core::Quoted(x)), v)
+                            }
+                        }
                         _ => Core::Bad,
                     }
                 }
@@ -1599,6 +1615,7 @@ fn typed_assign(n: u64, sp: Span, l: Expr, w: Core) -> Core
                     let (h, lhs) = *q;
                     match (h, lhs) {
                         (Expr::Head(_, _), Expr::Sym(x, _)) => {
+                            if placeholder(&x) { return w; }
                             let ty = dsg(n, t);
                             Core::Seq(Box::new((Core::TypedDecl(x.clone(), Box::new(ty)), Core::Assign(x, sp, Box::new(w)))))
                         }
@@ -1616,6 +1633,7 @@ fn typed_assign(n: u64, sp: Span, l: Expr, w: Core) -> Core
 fn decl(global: bool, x: Vec<u8>) -> Core
     ensures { result ≡ ds.mk global x }
 {
+    if placeholder(&x) { return Core::Lit(Lit::Nothing); }
     if global { Core::DeclGlobal(x) } else { Core::DeclLocal(x) }
 }
 
@@ -1635,8 +1653,10 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                             Expr::Sym(x, _) => {
                                 if same_head(hd, Head::Token(TokenKind::Eq)) {
                                     let value = dsg(n, v);
+                                    if placeholder(&x) { return value; }
                                     Core::Seq(Box::new((decl(global, x.clone()), Core::Assign(x, sp, Box::new(value)))))
                                 } else if same_head(hd, Head::Token(TokenKind::ColonColon)) {
+                                    if placeholder(&x) { return Core::Lit(Lit::Nothing); }
                                     // `global x::T`: typed, then declared, as 1.14 lowers it (#2876);
                                     // `local x::T` (#2351, #2080): declared, then typed.
                                     let t = dsg(n, v);
@@ -5929,13 +5949,17 @@ fn const_lhs(n: u64, sp: Span, l: Expr, v: Expr) -> Core
     ensures { result ≡ ds.const_lhs (ds.dsg n) sp l v }
 {
     match l {
-        Expr::Sym(x, _) => Core::SsaLet(b"#const".to_vec(), Box::new((dsg(n, v), Core::ConstDecl(x)))),
+        Expr::Sym(x, _) => {
+            if placeholder(&x) { return dsg(n, v); }
+            Core::SsaLet(b"#const".to_vec(), Box::new((dsg(n, v), Core::ConstDecl(x))))
+        }
         other => {
             if let Some((a, bs)) = alias_lhs(n, ast::copy_expr(&other)) {
                 return Core::SsaLet(b"#const".to_vec(), Box::new((wrap_where(bs, dsg(n, v)), Core::ConstDecl(a))));
             }
             if is_typed_name(&other) {
                 let x = typed_var(&other);
+                if placeholder(&x) { return dsg(n, v); }
                 let t = dsg(n, typed_type(other));
                 let call = capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"convert".to_vec()), t, dsg(n, v)]);
                 Core::SsaLet(b"#const".to_vec(), Box::new((call, Core::ConstDecl(x))))
@@ -7253,8 +7277,9 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
             if kind == 4 {
                 return Core::Lit(Lit::Bool(true));
             }
+            let head = if macros::deferrable(&m, &rest) { Core::Bad } else { Core::Head(hd) };
             rest.push(m);
-            generic_from(n, Core::Head(hd), rest)
+            generic_from(n, head, rest)
         }
         None => generic_from(n, Core::Head(hd), rest),
     }
@@ -7490,6 +7515,11 @@ fn atomics_of(n: u64, hd: Head, k: u64, m: Expr, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.atomics_of (ds.dsg n) hd k (m ∷ reverse rev) (reverse rev) }
 {
     if k == 6 {
+        if macros::atomic_later(&rev) {
+            let mut rest = rev;
+            rest.push(m);
+            return generic_from(n, Core::Bad, rest);
+        }
         atomic_of(n, hd, m, rev)
     } else if k == 7 {
         swap_of(n, hd, m, rev)
@@ -7674,12 +7704,6 @@ fn label_tail(n: u64, is_named: bool, rev: Vec<Expr>) -> Core
 fn macrocall_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.macrocall_of (ds.dsg n) hd (reverse rev) }
 {
-    if label_args(&rev) {
-        return Core::Unexpanded;
-    }
-    if inert_meta_args(&rev) {
-        return Core::Lit(Lit::Nothing);
-    }
     if latest_args(&rev) {
         return Core::Latest;
     }
@@ -8541,7 +8565,10 @@ fn checked_macro(n: u64, hd: Head, rev: Vec<Expr>) -> Core
 {
     if label_args(&rev) { return Core::Unexpanded; }
     let k = jump_context(&rev);
-    if k == 0 { return macrocall_of(n, hd, rev); }
+    if k == 0 {
+        if inert_meta_args(&rev) { return Core::Lit(Lit::Nothing); }
+        return macrocall_of(n, hd, rev);
+    }
     if k == 1 { return Core::Bad; }
     last_body(n, k == 3, rev)
 }

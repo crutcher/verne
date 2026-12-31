@@ -4,7 +4,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkExists, ledgerDirs, load, missing, parseArgs, pyRepr, Repo, summary, testLibraries, theoremExists, transitive } from "./proof_ledger.ts";
+import { checkExists, ledgerDirs, load, missing, parseArgs, Repo, summary, testLibraries, theoremExists, transitive } from "./proof_ledger.ts";
+import { pyRepr } from "../lib/pyrepr.ts";
 
 const LEDGER_HEAD = "| Id | Claim | Status | Rests on |\n|---|---|---|---|\n";
 let root = "";

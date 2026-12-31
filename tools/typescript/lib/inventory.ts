@@ -559,8 +559,9 @@ export interface Meta {
 
 /** A gap of the export: [name, issue], or [name, issue, refusal code]. */
 export type CoverageGap = string[];
-/** A file of the export: root, group, path, statements, statements that lower, and [gap index, statements it stops]. */
-export type CoverageFile = [string, string, string, number, number, [number, number][]];
+/** A file of the export: root, group, path, statements, statements that lower, and [gap index, statements it
+ * stops]; then, for a file that doesn't parse clean, its parse errors (-1: the driver gave no answer). */
+export type CoverageFile = [string, string, string, number, number, [number, number][]] | [string, string, string, number, number, [number, number][], number];
 
 export interface Coverage {
   measured: string;
@@ -581,7 +582,8 @@ const uniqueSorted = (xs: string[]) => [...new Set(xs)].sort(byCodePoint);
  * each file's root, group (`packageOf`), statements and statements that lower, and every gap that stops
  * its statements, as an index into `gaps` and the statements it stops there, most first; with what was
  * measured, by which Verne and Julia, and when. A gap is [name, issue], or [name, issue, refusal code]
- * when `codes` has one.
+ * when `codes` has one. A file that doesn't parse clean also has its parse errors (the console's
+ * ladder, parsed > lowered > tests agree, counts it as not parsed); a clean file's row is unchanged.
  */
 export function coverage(roots: readonly string[], build = BUILD, codes: Record<string, string> = CODES): Coverage {
   const index = new Map<string, number>();
@@ -603,7 +605,8 @@ export function coverage(roots: readonly string[], build = BUILD, codes: Record<
           if (!index.has(g)) index.set(g, index.size);
           return [index.get(g) ?? 0, n];
         });
-      files.push([root, packageOf(f), f, rs.length, a.lower(rs), gaps]);
+      const errs = a.parse.get(f)[0];
+      files.push(errs === 0 ? [root, packageOf(f), f, rs.length, a.lower(rs), gaps] : [root, packageOf(f), f, rs.length, a.lower(rs), gaps, errs]);
     }
     const src = meta.sources ?? {};
     outRoots[root] = { module: meta.module ?? null, packages: src.packages ?? null, not_measured: nonEmpty(src.not_measured) ?? {} };

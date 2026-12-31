@@ -39,6 +39,7 @@ import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { Leaf, Node, oneLine, PrintError, source, type Tree, write } from "../lib/jtree.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
+import { pyRepr } from "../lib/pyrepr.ts";
 import { JULIA, juliaCommand, juliaVersion, pyStrip, referenceJulia, ROOT, splitLines } from "../lib/toolkit.ts";
 
 const NAMES = ["a", "b", "x", "y", "z"];
@@ -341,24 +342,6 @@ export class Gen {
     const form = pick(WILD, this.draw(WILD.length - 1));
     return fill(form, () => this.wild(depth - 1));
   }
-}
-
-/** Python's `repr` of a string, as the report shows a source. */
-export function pyRepr(s: string): string {
-  const quote = s.includes("'") && !s.includes('"') ? '"' : "'";
-  let out = quote;
-  for (const ch of s) {
-    const c = ch.codePointAt(0) ?? 0;
-    if (ch === "\\" || ch === quote) out += `\\${ch}`;
-    else if (ch === "\n") out += "\\n";
-    else if (ch === "\r") out += "\\r";
-    else if (ch === "\t") out += "\\t";
-    else if (c < 0x20 || c === 0x7f) out += `\\x${c.toString(16).padStart(2, "0")}`;
-    else if (!/^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) && ch !== " ") {
-      out += c < 0x100 ? `\\x${c.toString(16).padStart(2, "0")}` : c < 0x10000 ? `\\u${c.toString(16).padStart(4, "0")}` : `\\U${c.toString(16).padStart(8, "0")}`;
-    } else out += ch;
-  }
-  return out + quote;
 }
 
 const hex = (s: string) => Buffer.from(s, "utf8").toString("hex");
