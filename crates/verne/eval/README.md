@@ -633,6 +633,27 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
 | `write-laid` | Fields at offsets that `types`' `lays` holds of are written: none begins before the last has ended. |
 | `le-le_bytes`, `length-le_bytes` | Bytes written little-endian (`hs.le_bytes`) read back (`hs.le`) as the word, at any offset. |
 
+## Exported lemmas (`lemmas/PassRelation.antt`, #3908)
+
+What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, from one top-level statement and its start to
+what the pass makes of them: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The output sees and tells the
+same as the input, with fewer cells, and leaves the same process behind, all up to a map of cells' and types' numbers
+(`specs/ProcessShift.antt`). It may take more steps. It nests no deeper where the input ends, and up to what the input told;
+where the input runs on and tells nothing more, that isn't said yet (#4012). The relation speaks only of runs in which every
+allocation was granted: a program may catch a failed one once it throws (#3601), and a pass that drops the cell drops the
+error too.
+
+| Name | Says |
+|---|---|
+| `dead-cell`, `dead-call`, `dead-try` | `C(1); 7` to `7`; `f(); 7` to `7`; `try f() catch end; 7` to `f(); 7`: each is a pass, at every depth and fuel and under every binding of `Host`. |
+| `swapped-types` | So is a dropped `typeof((1,))`, after which two types are made in the other order. |
+| `call-kept`, `print-kept`, `print-before-loop`, `no-new-cell`, `no-deeper` | Refused in what the outside sees: a foreign call or a print dropped, also before a loop that never ends; a cell added; a call added, which overflows at the last depth. |
+| `global-kept`, `field-kept` | Refused in what is left behind: a global's write dropped, another field in a new cell. |
+| `old-cell`, `held-cell`, `two-cells` | Refused in the numbers: one old cell for another, a cell dropped that the program ends with, two cells made one. |
+| `first_asked`, `address-same`, `address-moves` | A binding of `Host` that numbers addresses in the order in which they're asked: an address after a dead cell is the same without that cell. Under the refusing binding, which makes it from the cell's number, it isn't. |
+| `refused-kept`, `held-needed` | A refused cell isn't a dropped one; without `Held` no pass could drop a cell. |
+| `Quick`, `quick-passes`, `passes-quick` | `Passes` between two programs from one start, from runs that compute and back. |
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
