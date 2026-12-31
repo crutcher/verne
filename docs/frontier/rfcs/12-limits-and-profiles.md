@@ -46,7 +46,8 @@ binding that hears events and one that answers foreign calls (#2415). [Entries t
 separately. The [binary][session] passes the bindings separately too. A binding that only collects the output accepts
 every write. The binary's writes at once and reports a failure, which the program can catch. So another binding can
 give another answer, and that is no matter of limits. **Nor is the evaluator an option of the model** (#1688). `root` is
-still a field, but it changes no answer. The machine is to be the default (#2882), and nothing takes over during a run.
+still a field, but it changes no answer. [`cli` runs the machine][climachine] since #2882, the other three profiles the
+recursion, and nothing takes over during a run.
 
 ## What became of the draft
 
@@ -82,11 +83,14 @@ still a field, but it changes no answer. The machine is to be the default (#2882
 
 **The first two are about memory.** On rc2 a string one byte longer and a shift by 2^24 bits work. With 2^50 bytes and
 2^45 bits, rc2 throws an `OutOfMemoryError`, which the program can catch (ran). So Julia has no number there: the system
-answers. Verne refuses before anyone is asked, because on `main` only a new mutable object [asks the
-binding][ask] for its memory (#2881). [ADR 0010, case 0004][alloc] has the place for it. The request carries a size, and
+answers. (Only a size that doesn't fit its integers [makes `repeat` throw the same error][size] without asking.)
+Verne refuses before anyone is asked, because on `main` only a new mutable object [asks the binding][ask] for its
+memory (#2881). [ADR 0010, case 0004][alloc] has the place for it. The request carries a size, and
 "out of memory" is a reply, which will throw `OutOfMemoryError` (#3601, RFC 01). Once strings and big integers ask for
 their memory too, both constants and both refusals go. What the binding hands back for a value that has no cell in
-Verne's heap is settled with the layer that builds this.
+Verne's heap is settled with the layer that builds this. One thing is fixed: it must not use up a cell's number. The
+binding counts its grants, and until handles are mapped to places (#3669) the evaluator [takes a grant for a new cell
+only at the end of the heap][grant]. A number spent on a string would stop the next new object with R4831.
 
 **The last two are limits.** To include a file is a request to the host, but this bound isn't the host's answer: the
 session counts, so that it ends even when a file includes itself. The dots are counted as the program is read, before
@@ -139,6 +143,9 @@ generators use.
 [files]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/cli/src/session.rt#L146-L147
 [dots]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/src/run.rt#L506
 [ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
+[size]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/base/strings/substring.jl#L289-L297
+[grant]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/eval/specs/EvalIr.antt#L1376-L1385
+[climachine]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/semantics/src/profile.rt#L49-L60
 [alloc]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0004-allocation.md
 [fits]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/semantics/src/lib.rt#L42-L78
 [under]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4464-L4476
