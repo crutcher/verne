@@ -3,9 +3,9 @@
 > **Second version, revised after the maintainer's answer of 2026-12-30:** no run moves from one evaluator
 > to another, the machine becomes the default, and the recursion stays as a reference. Replaces the [first
 > version][old] (#921). [Verne][drivers] at `e287c9f27`; what it says of replies, of globals, of renaming
-> and of how the evaluators agree is as of `4d69d33fc`. [Research][research] at `c7c9077ca`. *Proved* means
-> accepted by the proof checker AnTT or by Rattle, the language that Verne is written in. *Ran* reports
-> examples. *Planned* marks work ahead.
+> and of how the evaluators agree is as of `4d69d33fc`, and of the default as of `d80328e311`.
+> [Research][research] at `c7c9077ca`. *Proved* means accepted by the proof checker AnTT or by Rattle,
+> the language that Verne is written in. *Ran* reports examples. *Planned* marks work ahead.
 
 ## What this decides
 
@@ -20,8 +20,9 @@ gives 3. A newline alone gives 0. So the state of a waiting run must hold **both
 
 **A run stays on the engine that it started on.** No other engine has to be able to take over in the
 middle, so an engine may keep its state in its own form. What two engines owe each other is about whole
-runs: if they get the same replies, they make the same exchanges in the same order and end in the same
-way. RFC 10 asks the same of fast code. Where a run pauses is the host's matter and no part of this.
+runs: if they start alike, with the same binding in the same state, they make the same exchanges in the
+same order and end in the same way. RFC 10 asks the same of fast code. Where a run pauses is the
+host's matter and no part of this.
 
 [Verne][interaction] compares two runs by their exchanges and then by the full result, a refusal
 included. *Proved.* The recursion and the machine [agree on whole runs](#keep-both-call-drivers) under
@@ -69,9 +70,9 @@ stack. The **recursion** has them on the native stack. *Proved.* The two agree o
 program state and the state of the binding][agree] for every depth, every fuel and every model of a
 binding. This is about Verne, not about the research definition.
 
-- **The machine becomes the default** (#2847), because its waiting callers don't need the native stack and a
-  host can pause it. On `main` at `4d69d33fc` the [recursion still is][default], and `--machine` chooses the
-  machine. #2882 turns that around.
+- **The machine is the default** (#2847, #2882), because its waiting callers don't need the native stack and a
+  host can pause it. [`verne FILE` runs on it][default], and `--recursion` chooses the recursion. The profiles for
+  tests still use the recursion.
 - **The recursion and its proofs stay, as a reference.** A later JIT or transpiler may build a
   traditional native stack. The recursion already has that shape, so such an engine can be proved against
   it. Its removal isn't planned.
@@ -93,12 +94,16 @@ The reply to a write is part of the run, because a write can fail. In Verne each
 something records one write in the [trace][print], a list of events. The [evaluators of the
 intermediate code][tell], which the binary uses, tell the binding all events of a step in order. The
 syntax-tree evaluators take their replies [from a list][listed] given beforehand, so a failed write
-throws from them too. *Proved.* Under every lawful binding [they end as the machine does][trees], if it
-ends, for the statements that lowering's theorem covers and up to the trees' own limit on nesting
-(#3844). They are to keep every law of the binding that the other evaluators keep, also under a live
-binding (#3852). The [`verne` binary][binary] acts on the replies: a write that fails raises `IOError` where it
-was made. The [listener][listen], which runs the machine up to the next event or for a number of turns,
-assumes that writes succeed.
+throws from them too. *Proved.* If the machine's run ends under a lawful binding, there are two lists of
+replies, one for the writes and one for the requests, with which [they end as it did][trees], for the
+statements that lowering's theorem covers and up to the trees' own limit on nesting (#3844). Separate
+lists don't say which came first, a write or a request, and a binding may remember that. *Planned.* The
+trees ask the binding themselves, in the machine's order, and keep every law of the binding that the
+other evaluators keep (#3852).
+
+The [`verne` binary][binary] acts on the replies: a write that fails raises `IOError` where it was made.
+The [listener][listen], which runs the machine up to the next event or for a number of turns, assumes
+that writes succeed.
 
 *Proved.* For [recursion and machine][relay] the result is stated in terms of the replies that
 events got. A binding's [`keep`][keep] says which replies it may give and how its own state changes
@@ -154,7 +159,7 @@ through each return.
 ### Keep everything the next move can reach
 
 *Proved.* In the research definition, removing [objects that nothing leads to][gc] changes nothing
-that can be seen from outside, if the program was never given their address. The [proof][roots]
+that can be seen from outside, if they were never assigned an address. The [proof][roots]
 assumes ordered storage. The retained set must cover future inputs and everything reachable from
 retained objects.
 
@@ -225,7 +230,7 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [compare]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/register/claims.md#L27
 [sample]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/README.md#L17-L26
 [agree]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/lemmas/Agree.antt#L454-L471
-[default]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/semantics/src/profile.rt#L51-L60
+[default]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/semantics/src/profile.rt#L49-L60
 [ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
 [frame]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L95-L111
 [call]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2253-L2278
