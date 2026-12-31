@@ -33,18 +33,21 @@ is the reference's, recorded, not written by hand. Such a block goes away when V
 
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
-  `share/julia/base/` (a static presubmit step, where the reference Julia is installed).
+  `share/julia/base/`. It also checks that parsing each file gives the same statements and byte
+  positions as parsing the joined source. Static presubmit runs it where Julia is installed.
 - `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, a constant for each file and
-  `prelude()`, their concatenation; its spec `../specs/PreludeText.antt`; and the pins as a table in
-  `cli/src/prelude_pins.rt`, each naming its file by its index (`file_name`, the rc1 file its pins name).
+  its offset in `prelude()`, their concatenation. It writes the spec in `../specs/PreludeText.antt`
+  and the proof in `../proofs/PreludeText.antt`. The table in `cli/src/prelude_pins.rt` records each
+  pin's file by index (`file_name` gives the rc1 file).
   A constant that a spec names may not exceed 10,000 bytes (#2988), so the generator refuses a file past
   that: split it into pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one
   file's pins must name one rc1 file;
   `generated.ts --check` fails while it is stale.
 
-**How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_prelude` (Base's files by `run_base`, then `Sys/`'s, above): each
-statement expanded as Base's, a definition of Base's function renamed `Base.f`, run in Base so its code's
-globals are Base's and a name it binds is Base's own, Base sealed after it (lower's README, "Base's own
+**How it runs.** `lower::base_source::base_process` (#2748) parses the files one by one, with positions
+relative to the joined source. It assembles the statements and runs them with `lower::base_source::run_prelude`
+(Base's files first, then `Sys/`'s). A definition of Base's function is renamed `Base.f` and run
+in Base so its globals and bindings are Base's. Base is sealed afterward (lower's README, "Base's own
 source"). It is program code that eval runs: no
 axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. Its statements may add
 methods to functions Base already binds, and bind Base's own helpers (`_findfirst_rec`), which Main sees

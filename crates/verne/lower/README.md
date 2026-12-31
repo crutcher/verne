@@ -690,11 +690,13 @@ Base is open (`homes::base_sited`), and their foreign calls go to the reference 
 is `:Linux`. `run_base` is `run_prelude` with no statements of `Sys`'s.
 
 `base_source::base_process` (`BaseSource.base_process`, #2748) is the process every run of a program
-starts from: the small prelude (`prelude/`, its README; `prelude_text::prelude()`, the concatenation of a
-constant for each of its files, generated with its spec `specs/PreludeText.antt` by
-`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel,
+starts from: the small prelude (`prelude/`, its README; a constant for each of its files, generated with
+their spec `specs/PreludeText.antt` by `tools/typescript/src/prelude.ts`, #2988) parsed file by file
+(`parse_files`, #4030: the parser's spec takes steps that grow with the square of a text's length, so a proof
+can compute the parse of each file but not of their concatenation; an expression's place still counts from the
+start of the joined text, `prelude_text::prelude()`) and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel,
 kept only if that run ended with Base sealed and Main `kept` (`ran_or_start`, #3937; else a new process, as
-for a prelude that doesn't parse). So its trace is empty (`BaseSource.base_process-quiet`), and a host that
+for a file that doesn't parse). So its trace is empty (`BaseSource.base_process-quiet`), and a host that
 hears a program's events hears none of the prelude's. It
 lives here, below the command line, the drivers and the tests, so that each of them can start from it:
 the lower driver's `run` does (#2748), and `runs_from_the_prelude` checks that a program run from it

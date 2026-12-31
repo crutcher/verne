@@ -304,9 +304,9 @@ step "The conformance profiles, and each profile's own expectations (#1536)"
 bun tools/typescript/src/profiles.ts check || fail "a conformance profile or an X@PROFILE expectation is out of step: tests/conformance/profiles/README.md"
 bun tools/typescript/src/profiles.ts list
 
-step "The small prelude is the reference Julia's text, each block as its pin says (#2065)"
+step "The small prelude's source pins and file boundaries agree with Julia (#2065, #4030)"
 if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
-  bun tools/typescript/src/prelude.ts --check || fail "a block of the small prelude (cli's prelude/) differs from the lines its pin names"
+  bun tools/typescript/src/prelude.ts --check || fail "a small prelude source pin or file boundary differs from the reference"
 else
   echo "skipped: the reference Julia isn't installed"
 fi

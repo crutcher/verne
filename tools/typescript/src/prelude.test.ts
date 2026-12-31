@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { blocks, constantOf, differs, expansions, expansionScript, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sourceFiles, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
+import { blocks, constantOf, differs, expansions, expansionScript, fileLayout, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sourceFiles, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -48,6 +48,8 @@ test("the generated files hold a constant for each file, their concatenation and
   expect(proof).toContain("  let s0 : known.borrow-append.new ≡ ([] ++ prelude_text-A_JL) = known.append.ensures.value ∙ ap (λ o. o ++ prelude_text-A_JL) known.new-out.ensures.value in");
   expect(proof).toContain("  let s1 : known.borrow-append-2.new ≡ (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL) = known.append-2.ensures.value ∙ ap (λ o. o ++ prelude_text-B_2_JL) s0 in");
   expect(proof).toContain("  unfold prelude in s1");
+  expect(proof).toContain("elim known.if-i-eq0.branch [");
+  expect(proof).toContain("elim way0.if-i-eq1.branch [");
   expect(pinsFile([]).endsWith("pub const PINS: [u64; 0] = [];\n")).toBe(true);
 });
 
@@ -58,6 +60,19 @@ test("a pin's places are those of its bytes, its file named by index (#2911, #29
   const pins = pinsOf([{ bytes: a }, { bytes: b }]);
   expect(pins.map((p) => [String.fromCharCode(all[p.start]!), p.file, p.line])).toEqual([["f", 0, 2], ["a", 1, 10]]);
   expect(pinsFile([{ bytes: a }, { bytes: b }])).toContain(`pub const PINS: [u64; 2] = [${22n * 2n ** 24n + 2n}, ${(24n + 23n) * 2n ** 24n + 65536n + 10n}];`);
+});
+
+test("each generated file's start counts bytes in the joined text (#4030)", () => {
+  const parts = [part(`${SOURCE_DIR}/a.jl`, "a.jl", "α\n"), part(`${SYS_DIR}/b.jl`, "b.jl", "b\n")];
+  expect(fileLayout(parts)).toEqual({ starts: [0, 3], length: 5 });
+  const out = rattleFile(parts);
+  expect(out).toContain("pub const FILE_COUNT: u64 = 2;");
+  expect(out).toContain("pub const PRELUDE_LEN: usize = 5;");
+  expect(out).toContain('    } else if i == 1 {\n        &SYS_B_JL\n    } else {\n        b""\n    }');
+  expect(out).toContain("    } else if i == 1 {\n        3\n    } else {\n        0\n    }");
+  const spec = specFile(parts);
+  expect(spec).toContain("file_text i = cond (eqb i 0) (prelude_text-A_JL) (cond (eqb i 1) (prelude_text-SYS_B_JL) ([]))");
+  expect(spec).toContain("file_start i = cond (eqb i 0) (0) (cond (eqb i 1) (3) (0))");
 });
 
 test("a file over the limit, or whose pins name two rc1 files, is refused", () => {
@@ -79,6 +94,9 @@ test("the prelude's own pins are its blocks', and each file is under the limit",
   const { parts, problems } = partsOf();
   expect(problems).toEqual([]);
   const bytes = Buffer.from(preludeBytes());
+  const { starts, length } = fileLayout(parts);
+  expect(length).toBe(bytes.length);
+  expect(starts.map((start, i) => bytes.subarray(start, starts[i + 1]))).toEqual(parts.map((p) => Buffer.from(p.bytes)));
   const got = pinsOf(parts).map((p) => [
     `base/${parts[p.file]!.rc1}`,
     p.line,
