@@ -664,6 +664,12 @@ runs as Base's, and a call starts in the process that leaves, so a law speaks of
 | `PreludeFiles.after_prelude`, `HashPrelude.hash-after-prelude` | The process after the whole small prelude and one more text of Base's, and `hash` there: the same law, its call dispatched among all the prelude's methods (#3905). |
 | `MidpointSource.midpoint-from-source` | `midpoint` of two `Int64`s (rc2's `array.jl:2309`) returns the word of `lo + (hi - lo) ÷ 2`, the difference taken as an unsigned word. |
 | `DecimallengthSource.decimallength-from-source` | Ryu's `decimallength` of a `UInt32` (`ryu/utils.jl:113`) returns the number of decimal digits, `digits v`: eight branches, by `through`. |
+| `Loop.answer`, `Loop.loop` | A test, a turn and an exit define the result by recursion on a bound. A decreasing measure below the bound and the two branch proofs give that result for the evaluator. |
+| `LoopCall.state`, `LoopCall.terminates` | At a test, set the live slots and the test result, carrying the old SSA entries separately. Each `Returns` law gives eval's `Terminates` for the caller. |
+| `TwoWords.law` | Entry, exit, arithmetic and a turn checked against the source give `Returns` for a loop over two words. |
+| `NegativeBase.smaller` | Signed ceiling division by a base below −1 decreases a measure of at most 65 on nonzero Int64 inputs. |
+| `NdigitsSource.ndigits-from-source` | For two Int64 words with base below −1, rc2’s `ndigits0znb` returns `digits x b` from call depth 2 and fuel 1016 on. |
+| `GcdSource.gcd-from-source` | For UInt64 words the generic Integer method of `gcd`, loaded alone with its helpers, returns `euclid x b` from call depth 2 and fuel 2081 on. The more specific BitInteger method is outside this law. |
 
 `after_prelude` parses each file as a text of its own, as Julia's `include` does. `base_process` parses them joined, which the
 checker can't compute: its steps grow with the square of the text's length, since the parser's spec appends each node at the end
@@ -674,7 +680,24 @@ A next function without a branch on its arguments needs its text, its `Exact` la
 (`MidpointSource`). If the `refl` is refused, the message names a definition that `unfolding` lacks, or the word isn't the
 evaluator's: that one wraps each operator's result to 64 bits. With branches, run the body up to the statement before each
 one (`cut`) and go on from there with a Bool variable for its value (`with_bool`), as `DecimallengthSource` does. A loop
-needs an induction, which none of these has yet.
+uses `Loop.loop` at one such place. Prove the exit there, then one turn back to the same place with smaller measure.
+The input to `Loop.answer` counts turns. Give the evaluator enough statement fuel for each turn and the exit.
+
+For a loop that returns the first word of a pair when the second reaches zero, start with
+[`GcdSource.antt`](lemmas/GcdSource.antt). Put the rc2 text and its helpers in `src`. Write the next pair
+and the invariant, then fill in [`TwoWords.Plan`](lemmas/TwoWords.antt). It records which slots are live,
+where to find the comparison, the arithmetic call and the jump, and how the arithmetic call updates
+the second word. Give the initial rank an upper bound. `Steps` checks the entry, exit and both parts of a turn by running the evaluator with
+variables. A cut only suggests a frame. The equalities concern the original, uncut program.
+
+The division proof rules out an error. The measure proof must work even at the endpoints of a word.
+For the negative base, the magnitude can stay the same when −1 becomes 1. [`NegativeBase`](lemmas/NegativeBase.antt)
+uses three times the magnitude, less one for a negative word or two for a positive one, and zero at zero.
+This at least halves at each turn. Its bit width bounds the turns. For `gcd`, the sum of the widths of
+the divisor and the first remainder drops because the second remainder is at most half the divisor.
+
+Check the laws with `bazel build //crates/verne/lower`. Each module’s `text-runs` checks that loading succeeds.
+The laws apply in the process left by their own text. They say nothing about a program that adds methods.
 
 ## Running programs
 
