@@ -182,7 +182,7 @@ What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`.
 
 | Name | Says |
 |---|---|
-| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
+| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps`, `FrameRun`'s `Stable` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
 | `Kept N`, `kept-closed`; `Implies J`, `implies-closed` | A measure of the state unchanged, of any type; a fact of the state kept. |
 | `After I E i x`, `after-everywhere` | Where a step leaves the run: a place with its fact, or an end in `E`; a fact kept everywhere. |
 | `run-ok` | One body, by facts at its places, at every fuel. |
@@ -563,6 +563,16 @@ The heap's length, kept by every statement: `Rattle.eval.specs.Lemmas.HeapRun` (
 | `run_builtin-heap`, `call_process-heap` | A builtin keeps it: a module's change keeps the heap (`PHeap`), and a write into a cell keeps its length (`setfield-heap`, `swapfield-heap`, `replacefield-heap`, `pointerset-heap`). |
 | `module_assign-heap`, `module_declare-heap`, `module_define_const-heap`, `module_set_kind-heap`, `cur_declare_const-heap`, `cur_define_const-heap`, `type_const-heap`, `typed_store_p-heap`, `printed-heap`, `bump-heap` | The process's writers that leave the heap as it was. |
 | `keeps-bind`, `keeps-each`, `keeps-cond`, `keeps-step`, `keeps-ready`, `keeps-plain` | A sequence keeps it when its parts do. |
+
+## Exported lemmas (`lemmas/FrameRun.antt`, #3911)
+
+The frame's version (`frame_at`), kept by a statement's step: `Rattle.eval.specs.Lemmas.FrameRun`, the step lemmas for E2's `world_stable`. A step moves it in two places only: `latestworld`, and an assignment to a global that makes a binding (`after_bind`, #2876). The walk is `Plain.antt`'s, statement by statement.
+
+| Lemma | Says |
+|---|---|
+| `stable-s_step` | The step of a statement that is `frame_only` keeps the frame's version (`Stable`, of `frame_at`). Such a statement is no `latestworld` and assigns no global; `enter` and `leave` are included. |
+| `stable-deliver`, `stable-replied` | A value delivered to a destination in the frame (`local_dest`: a statement's value or a slot, `local_target`) keeps it. |
+| `stable-bind`, `stable-each`, `stable-cond`, `stable-step`, `stable-ready`, `stable-plain` | A sequence keeps it when its parts do. |
 
 ## Exported lemmas (`lemmas/Counting.antt`, `lemmas/CounterRun.antt`, #2881)
 
