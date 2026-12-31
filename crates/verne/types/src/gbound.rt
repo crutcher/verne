@@ -1,17 +1,19 @@
-//! A bound asked of the value that the call gives its variable (#4268, `specs/GRefute.antt`'s `split_run`).
+//! The questions that a call puts to a signature: its open bounds and elements (#4268, `specs/GRefute.antt`'s
+//! `split_run`).
 //!
 //! `k(x::T) where {T<:Ptr}`: the search takes values for a method's variables and closes each bound under
 //! them, but `Ptr` is `Ptr{S} where S`, a type with a binder of its own, which has no closed copy. Here each
 //! variable takes its value from an argument: the type named at `::Type{T}`, else the type of the first argument
-//! at `x::T` (`arg_value`). One bound may be open; the value is asked against it as a closed type against an open
-//! one (`grefute::sub_whole`, the question that `k(x::Ptr)` asks). A no is one for the call. A yes needs the
-//! rest to hold under the values (`run_fits`).
+//! at `x::T` (`arg_value`). Each open bound is then asked of its variable's value, and each open element
+//! (`r::AbstractRange`) of its argument, as a closed type against an open one (`grefute::sub_whole`, the question
+//! that `k(x::Ptr)` asks), one after another. One no is enough for the call. A yes needs every answer to hold in
+//! the last store (`sure`) and the rest to hold under the values (`run_fits`).
 
 use crate::gmatch::peel;
 use crate::gnodes::closed_id;
 use crate::grefute::{inh_list, object_of, same_tuple, sub_whole};
 use crate::gsearch::tuple_at;
-use crate::gsets::{diag_ok, Verdict};
+use crate::gsets::{check_find, diag_ok, reads_ok, Verdict};
 use crate::gstore::{scoped, GNode};
 use crate::kinds::member_kinds;
 use crate::subtype::{has, is_subtype};
@@ -139,26 +141,63 @@ fn arg_values(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], 
     }
 }
 
-/// The first upper bound down the run at `h` that isn't closed: its variable, that one's value, and the bound
-/// (`sr.open_bound`).
-fn open_bound(f: usize, g: &[GNode], env: &[u32], h: u32) -> Option<(usize, u32, u32)>
-    ensures { result ≡ sr.open_bound f g.now env.now h }
+/// The open upper bounds down the run at `h`, each a question: its variable, that one's value, and the bound
+/// (`sr.bound_asks`).
+fn bound_asks(f: usize, g: &[GNode], env: &[u32], h: u32, out: &mut Vec<(Option<usize>, u32, u32)>)
+    ensures { out.new ≡ out.old ++ sr.bound_asks f g.now env.now h }
 {
     if f == 0 {
-        return None;
+        return;
     }
     let i = h as usize;
     if i >= g.len() {
-        return None;
+        return;
     }
-    match env.split_first() {
-        None => None,
-        Some((t, rest)) => match &g[i] {
-            GNode::All(_, _, u, b) => match closed_id(g, *u) {
-                Some(_) => open_bound(f - 1, g, rest, *b),
-                None => Some((rest.len(), *t, *u)),
-            },
-            _ => None,
+    if let Some((t, rest)) = env.split_first() {
+        if let GNode::All(_, _, u, b) = &g[i] {
+            if closed_id(g, *u).is_none() {
+                out.push((Some(rest.len()), *t, *u));
+            }
+            bound_asks(f - 1, g, rest, *b, out);
+        }
+    }
+}
+
+/// Whether element `x` is a question: open, and naming no variable (`sr.open_elem`).
+fn open_elem(g: &[GNode], x: u32) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sr.open_elem g.now x }
+{
+    match closed_id(g, x) {
+        Some(_) => false,
+        None => scoped(g, x, 0),
+    }
+}
+
+/// The open elements, each a question of its argument (`sr.elem_asks`).
+fn elem_asks(g: &[GNode], cs: &[u32], xs: &[u32], out: &mut Vec<(Option<usize>, u32, u32)>)
+    requires { length g.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ sr.elem_asks g.now cs.now xs.now }
+{
+    if let Some((c, rest)) = cs.split_first() {
+        if let Some((x, more)) = xs.split_first() {
+            if open_elem(g, *x) {
+                out.push((None, *c, *x));
+            }
+            elem_asks(g, rest, more, out);
+        }
+    }
+}
+
+/// Whether `t` is the argument at some element `u` (`sr.pair_in`).
+fn pair_in(cs: &[u32], xs: &[u32], t: u32, u: u32) -> bool
+    ensures { result ≡ sr.pair_in cs.now xs.now t u }
+{
+    match cs.split_first() {
+        None => false,
+        Some((c, rest)) => match xs.split_first() {
+            None => false,
+            Some((x, more)) => (*c == t && *x == u) || pair_in(rest, more, t, u),
         },
     }
 }
@@ -199,9 +238,20 @@ fn names(store: &[Node], t: u32, c: u32) -> bool
     }
 }
 
-/// The closed `c` against element `x`, the variables' values `sigma` (`sr.elem_fits`).
-fn elem_fits(store: &[Node], ds: &[Decl], g: &[GNode], sigma: &[u32], c: u32, x: u32) -> bool
-    ensures { result ≡ sr.elem_fits store.now ds.now g.now sigma.now c x }
+/// Whether the value `t` and the open type `u` are among the pairs `qs` (`sr.asked`).
+fn asked(qs: &[(u32, u32)], t: u32, u: u32) -> bool
+    ensures { result ≡ sr.asked qs.now t u }
+{
+    match qs.split_first() {
+        None => false,
+        Some((q, rest)) => (q.0 == t && q.1 == u) || asked(rest, t, u),
+    }
+}
+
+/// The closed `c` against element `x`, the variables' values `sigma`, `qs` the questions whose answer was yes
+/// (`sr.elem_fits`).
+fn elem_fits(store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], c: u32, x: u32) -> bool
+    ensures { result ≡ sr.elem_fits store.now ds.now g.now qs.now sigma.now c x }
 {
     if let Some(d) = closed_id(g, x) {
         return is_subtype(store, ds, c, d);
@@ -220,25 +270,25 @@ fn elem_fits(store: &[Node], ds: &[Decl], g: &[GNode], sigma: &[u32], c: u32, x:
         }
         return names(store, sigma[j], c);
     }
-    false
+    asked(qs, c, x)
 }
 
 /// Each of `cs` against its element (`sr.elems_fit`).
-fn elems_fit(store: &[Node], ds: &[Decl], g: &[GNode], sigma: &[u32], cs: &[u32], xs: &[u32]) -> bool
-    ensures { result ≡ sr.elems_fit store.now ds.now g.now sigma.now cs.now xs.now }
+fn elems_fit(store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sr.elems_fit store.now ds.now g.now qs.now sigma.now cs.now xs.now }
 {
     match cs.split_first() {
         None => xs.is_empty(),
         Some((c, rest)) => match xs.split_first() {
             None => false,
-            Some((x, more)) => elem_fits(store, ds, g, sigma, *c, *x) && elems_fit(store, ds, g, sigma, rest, more),
+            Some((x, more)) => elem_fits(store, ds, g, qs, sigma, *c, *x) && elems_fit(store, ds, g, qs, sigma, rest, more),
         },
     }
 }
 
-/// `t` between its bounds, `asked` the value and the bound that were asked (`sr.bounds_fit`).
-fn bounds_fit(store: &[Node], ds: &[Decl], g: &[GNode], asked: (u32, u32), l: u32, u: u32, t: u32) -> bool
-    ensures { result ≡ sr.bounds_fit store.now ds.now g.now asked l u t }
+/// `t` between its bounds, `qs` the questions whose answer was yes (`sr.bounds_fit`).
+fn bounds_fit(store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], l: u32, u: u32, t: u32) -> bool
+    ensures { result ≡ sr.bounds_fit store.now ds.now g.now qs.now l u t }
 {
     let low = match closed_id(g, l) {
         Some(d) => is_subtype(store, ds, d, t),
@@ -249,14 +299,14 @@ fn bounds_fit(store: &[Node], ds: &[Decl], g: &[GNode], asked: (u32, u32), l: u3
     }
     match closed_id(g, u) {
         Some(d) => is_subtype(store, ds, t, d),
-        None => t == asked.0 && u == asked.1,
+        None => asked(qs, t, u),
     }
 }
 
 /// The closed tuple of `cs` against `h`'s run of binders under `sigma`, with `env` as their values, outermost
 /// first (`sr.run_fits`).
-fn run_fits(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], asked: (u32, u32), sigma: &[u32], env: &[u32], cs: &[u32], h: u32) -> bool
-    ensures { result ≡ sr.run_fits f store.now ds.now g.now asked sigma.now env.now cs.now h }
+fn run_fits(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], env: &[u32], cs: &[u32], h: u32) -> bool
+    ensures { result ≡ sr.run_fits f store.now ds.now g.now qs.now sigma.now env.now cs.now h }
 {
     if f == 0 {
         return false;
@@ -267,14 +317,14 @@ fn run_fits(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], asked: (u32, u32
     }
     let k = f - 1;
     match &g[i] {
-        GNode::GTuple(xs) => env.is_empty() && elems_fit(store, ds, g, sigma, cs, xs),
+        GNode::GTuple(xs) => env.is_empty() && elems_fit(store, ds, g, qs, sigma, cs, xs),
         GNode::All(_, l, u, b) => match env.split_first() {
             None => false,
             Some((t, rest)) => {
                 if (*t as usize) >= store.len() {
                     return false;
                 }
-                if !bounds_fit(store, ds, g, asked, *l, *u, *t) {
+                if !bounds_fit(store, ds, g, qs, *l, *u, *t) {
                     return false;
                 }
                 if !diag_ok(store, ds, g, *b, *l, *t) {
@@ -283,15 +333,110 @@ fn run_fits(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], asked: (u32, u32
                 let mut inner: Vec<u32> = Vec::new();
                 inner.push(*t);
                 inner.extend_from_slice(sigma);
-                run_fits(k, store, ds, g, asked, &inner, rest, cs, *b)
+                run_fits(k, store, ds, g, qs, &inner, rest, cs, *b)
             }
         },
         _ => false,
     }
 }
 
-/// `Tuple{cs…} <: b`, `b` a run of binders around a tuple, by the values that `cs` gives the variables and one
-/// question about a bound (`sr.split_run`). Its verdict keeps its promise (`lemmas/GBound.antt`'s `split_run-ok`).
+/// Whether a no to the question `q` is one for the tuple (`sr.ask_no`).
+fn ask_no(store: &[Node], ds: &[Decl], g: &[GNode], b: u32, cs: &[u32], xs: &[u32], q: (Option<usize>, u32, u32)) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sr.ask_no store.now ds.now g.now b cs.now xs.now q }
+{
+    if !scoped(g, q.2, 0) {
+        return false;
+    }
+    match q.0 {
+        Some(k) => match arg_value(store, ds, g, cs, xs, k) {
+            Some(t) => t == q.1 && has_bound(g.len(), g, k, q.2, b),
+            None => false,
+        },
+        None => pair_in(cs, xs, q.1, q.2),
+    }
+}
+
+/// Whether the values `e` still show `t <: u` in this store (`sr.sure`).
+fn sure(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], t: u32, u: u32, e: &[u32]) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sr.sure store.old ds.now g.now (t, u, e.now) }
+    ensures { store.new ≡ store.old }
+{
+    if !scoped(g, u, 0) {
+        return false;
+    }
+    if !reads_ok(g.len(), g, e, u) {
+        return false;
+    }
+    let none: Vec<u32> = Vec::new();
+    check_find(g.len(), store, ds, g, &none, e, t, u)
+}
+
+/// The questions of `ks` whose yes holds in this store (`sr.all_sure`).
+fn all_sure(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ks: &[(u32, u32, Vec<u32>)], out: &mut Vec<(u32, u32)>)
+    requires { length g.now < 2 ^ 32 }
+    ensures { out.new ≡ out.old ++ sr.all_sure store.old ds.now g.now ks.now }
+    ensures { store.new ≡ store.old }
+{
+    if let Some((q, rest)) = ks.split_first() {
+        if sure(store, ds, g, q.0, q.1, &q.2) {
+            out.push((q.0, q.1));
+        }
+        all_sure(store, ds, g, rest, out);
+    }
+}
+
+/// The questions `qs` one after another, `ks` those that were answered yes, then the whole tuple under the values
+/// `env` (`sr.ask_all`).
+fn ask_all(
+    store: &mut Vec<Node>,
+    ds: &[Decl],
+    g: &[GNode],
+    c: u32,
+    b: u32,
+    cs: &[u32],
+    xs: &[u32],
+    env: &[u32],
+    qs: &[(Option<usize>, u32, u32)],
+    mut ks: Vec<(u32, u32, Vec<u32>)>,
+) -> Verdict
+    requires { length g.now < 2 ^ 32 }
+    ensures { (result, store.new) ≡ sr.ask_all ds.now g.now c b cs.now xs.now env.now qs.now ks store.old }
+{
+    match qs.split_first() {
+        None => {
+            if !same_tuple(store, c, cs) {
+                return Verdict::GaveUp;
+            }
+            let mut yes: Vec<(u32, u32)> = Vec::new();
+            all_sure(store, ds, g, &ks, &mut yes);
+            let none: Vec<u32> = Vec::new();
+            if run_fits(g.len(), store, ds, g, &yes, &none, env, cs, b) {
+                Verdict::Yes(Vec::new())
+            } else {
+                Verdict::GaveUp
+            }
+        }
+        Some((q, rest)) => match sub_whole(store, ds, g, q.1, q.2) {
+            Verdict::Yes(e) => {
+                ks.push((q.1, q.2, e));
+                ask_all(store, ds, g, c, b, cs, xs, env, rest, ks)
+            }
+            Verdict::No => {
+                if same_tuple(store, c, cs) && inh_list(store.len(), store, ds, cs) && ask_no(store, ds, g, b, cs, xs, *q) {
+                    return Verdict::No;
+                }
+                ask_all(store, ds, g, c, b, cs, xs, env, rest, ks)
+            }
+            Verdict::GaveUp => ask_all(store, ds, g, c, b, cs, xs, env, rest, ks),
+        },
+    }
+}
+
+/// `Tuple{cs…} <: b`, `b` a run of binders around a tuple, or a tuple, by the values that `cs` gives the variables and
+/// the answers for the open bounds and elements (`sr.split_run`). Its verdict keeps its promise
+/// (`lemmas/GBound.antt`'s `split_run-ok`).
 pub fn split_run(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32, cs: &[u32]) -> Verdict
     ensures { (result, store.new) ≡ sr.split_run store.old ds.now g.now c b cs.now }
 {
@@ -312,45 +457,12 @@ pub fn split_run(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32
     }
     let env = match arg_values(store, ds, g, cs, &xs, ls.len()) {
         Some(env) => env,
-        None => return Verdict::GaveUp,
+        None => Vec::new(),
     };
-    let (k, t, u) = match open_bound(g.len(), g, &env, b) {
-        Some(q) => q,
-        None => return Verdict::GaveUp,
-    };
-    if !scoped(g, u, 0) {
-        return Verdict::GaveUp;
-    }
-    match sub_whole(store, ds, g, t, u) {
-        Verdict::Yes(_) => {
-            if !same_tuple(store, c, cs) {
-                return Verdict::GaveUp;
-            }
-            let none: Vec<u32> = Vec::new();
-            if run_fits(g.len(), store, ds, g, (t, u), &none, &env, cs, b) {
-                Verdict::Yes(Vec::new())
-            } else {
-                Verdict::GaveUp
-            }
-        }
-        Verdict::No => {
-            if !same_tuple(store, c, cs) {
-                return Verdict::GaveUp;
-            }
-            if !inh_list(store.len(), store, ds, cs) {
-                return Verdict::GaveUp;
-            }
-            match arg_value(store, ds, g, cs, &xs, k) {
-                Some(t2) => {
-                    if t2 == t && has_bound(g.len(), g, k, u, b) {
-                        Verdict::No
-                    } else {
-                        Verdict::GaveUp
-                    }
-                }
-                None => Verdict::GaveUp,
-            }
-        }
-        Verdict::GaveUp => Verdict::GaveUp,
-    }
+    let mut qs: Vec<(Option<usize>, u32, u32)> = Vec::new();
+    elem_asks(g, cs, &xs, &mut qs);
+    bound_asks(g.len(), g, &env, b, &mut qs);
+    ask_all(store, ds, g, c, b, cs, &xs, &env, &qs, Vec::new())
 }
+
+
