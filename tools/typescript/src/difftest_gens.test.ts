@@ -53,9 +53,10 @@ describe("tables", () => {
 });
 
 describe("draws", () => {
-  test("each ported crate's cases are the ones Python made at seed 1", () => {
+  test("each crate reproduces its pinned cases at seed 1", () => {
     // The first 100 cases of `difftest_cases.py CRATE`'s `fuzz 100 1`, before CRATE.py went (and with
     // it, #1995, the case server). `types`' are from after `subenv` got unions of two binders (#1485).
+    // Lowering was repinned when its type comparisons gained supertype tests (#2521).
     for (const [crate, spec] of Object.entries(CRATES)) {
       const want = read(`tools/typescript/src/difftest_gens_testdata/${crate}_seed1.txt`).trimEnd().split("\n");
       const ops = Object.keys(spec.ops).sort();
