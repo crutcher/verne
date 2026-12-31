@@ -33,6 +33,7 @@ Add a case there first, then its write-up here.
 | [0014](0014-blank-indentation.md) | Blank lines change the indentation of a triple-quoted string | #3040 |
 | [0015](0015-keyword-order.md) | A keyword call reads earlier names too late | #3596 |
 | [0016](0016-update-operands.md) | An update reads its receiver too late | #3668 |
+| [0018](0018-unsigned-range-index.md) | An unsigned index can't reach a range's negative element | #4451 |
 
 ## Fixes in the fork's Julia
 

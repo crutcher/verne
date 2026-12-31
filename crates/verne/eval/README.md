@@ -163,7 +163,8 @@ entry 102.
     range; `x % T`; `!f`; an index, a count or a state of another width than
     `Int64`'s except when indexing a number or a range. A number accepts any integers equal to one.
     A range rejects `Bool`. Several indices convert to `Int64` and each after the first must be one.
-    A single index keeps its type in a bounds error (#3605). A stepped range needs a different
+    A single index keeps its type in a bounds error (#3605), and one of any type reaches every element, a
+    negative one too (#4451, ADR 0001 case 0018). A stepped range needs a different
     representation and stops at the three-argument colon (R1474).
 
 ## Specs
@@ -817,6 +818,8 @@ word that wraps, so no spec may use it as a count; `b.range_count` is the count.
 | `cut-count` | A range that `first(r, m)` or `last(r, m)` answers has `min(m, count of r)` elements. |
 | `slice-count`, `empty-slice` | `r[c:d]` has `d - c + 1` elements if the length of `r` is an `Int64`, and none for an empty `c:d`. |
 | `first-starts`, `last-ends` | A slice from position 1 starts where `r` does, and one to the last position ends where `r` does. |
+| `element-at`, `element-at-int` | `r[k]` for `k` from 1 to the count is `ok` of one word, whatever integer type `k` has but `Bool` (#4451). |
+| `element-signed` | That word stands for `first + k - 1` in the integers. |
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 

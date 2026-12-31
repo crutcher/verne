@@ -154,6 +154,13 @@ export function cases(): Case[] {
         "tools/julia/difftest/lower.jl", "tests/difftest/lower/regressions.txt",
       ],
     },
+    {
+      n: "0018",
+      file: "0018-unsigned-range-index.md",
+      issue: 4451,
+      what: "An unsigned index can't reach a range's negative element",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/eval/specs/Builtins.antt"],
+    },
   ];
 }
 
