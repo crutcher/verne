@@ -37,6 +37,7 @@ needs a step for each branch: `CheckedAddBase`.
 | `ParsedPrelude`, written by the build | `P`, the process every program starts from, and `base-is : base_process ≡ P`; `tree`, what Base's files parse to together, and `parsed`, that they do; `with_text-is`, for one more text. |
 | `ParsedFiles`, written by the build | `fileI` and `parsesI`: what each file parses to, and that it does. |
 | `PreludeRuns`, written by the build | `processJ`, the process after each group of files, and `runsJ`, that the group's statements run to it from the one before. A group ends with the first file that brings it to a hundred statements. |
+| [`Start`](lemmas/Start.antt) | The same facts, stated in a checked-in file: `tree-is`, `tree` is what Base's files parse to; `base-ran`, their run comes to its end, so `P` isn't the empty process that `base_process` falls back to; `base-is`. |
 | [`Joined`](lemmas/Joined.antt) | The steps that join those proofs, for any files and any statements; `with_text tree s`, how Base's source ends with the text `s` as one more file. |
 | [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
 | [`CheckedAddBase`](lemmas/CheckedAddBase.antt) | `checked_add-base`: `checked_add` of two `Int64`s whose sum fits. |
@@ -49,11 +50,19 @@ needs a step for each branch: `CheckedAddBase`.
 A proof can't keep a value that it has computed, so the values have to stand in a file. `BUILD.bazel` has
 [`print`](print/README.md) write them from `lower`'s own compiled source at each build. Nothing is checked in, so nothing can
 be out of date: a new file or method of Base needs no change here. The program isn't trusted either. A wrong value makes the
-proof beside it fail, `parsesI`, `runsJ` or `finishes`.
+proof beside it fail, `parsesI`, `runsJ` or `finishes`, and `Start` states what they are together.
 
-What grows with Base are those proofs, one for each file and each group, and each has a bound that Base's size doesn't move:
-a file's parse takes steps that grow with the square of that file's length, and a group's run with its statements. A law's
-own run grows only by the search among the methods of the functions that it calls.
+What grows with Base:
+
+- **A proof for each file and for each group.** A file's parse takes steps that grow with the square of that file's length, and
+  a group's run mostly with its statements. So more files give more of these proofs, and hardly larger ones.
+- **Three proofs that read all of Base:** `finishes` (`Base.Sys` and the seal), `splits`, and `BaseMethods`' `names-no-main`.
+  The largest is `finishes`: 4.2 of the 50 million steps a declaration may take with 19 files, 4.4 with 29. Measure it again
+  when Base has grown much.
+- **The text.** Each group's process is printed whole, so the files grow with the square of the number of groups: 1.2 MB with 19
+  files, 2.1 MB with 29.
+
+A law's own run grows only by the search among the methods of the functions that it calls.
 
 To read them: `bazel build //crates/verne/prelude_laws:parsedprelude`, then `bazel-bin/crates/verne/prelude_laws/lemmas/`.
 
