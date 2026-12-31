@@ -3,8 +3,8 @@
 > **Adopted by the maintainer on 2026-12-27.** From now on fast code may replace a stretch of a run only by its proved
 > result, and host code comes back only as a proved row behind `Base`'s source. Third version, against `main` at
 > `e287c9f27`, revised after the maintainer's answer of 2026-12-30: the contract, where fast code enters, what a row
-> can't skip and the second route are as of `4d69d33fc`. It replaces [the second][v2] and [the first][v1]. Tracking
-> issue: #2907.
+> can't skip and the second route are as of `4d69d33fc`, the lemma, the binary's evaluator and the state of the passes
+> as of `4e9264474`. It replaces [the second][v2] and [the first][v1]. Tracking issue: #2907.
 
 *Julia in the trials means 1.14.0-rc1. The reference today is rc2. **Proved**: accepted by AnTT (the proof checker) or
 Rattle (the language that Verne is written in), without holes. **Ran**: compared or measured. The **machine** is the
@@ -38,14 +38,15 @@ A fast version is a *row* in a table. Asked in a state, it does one of two thing
 [The lemma for #2917][lemma] is about [`s_listen_with`][listen], the *listener*. It takes up to `n` turns, and stops
 early when the run ends or after the first turn that leaves an event in the trace. With such rows it gives the same
 pause or result, the same state of the binding and the same backtrace as without. That is proved for every starting
-state, every number of turns and every binding, also when a write fails.
+state, every number of turns and every binding, also when a write fails (row `eval.shortcut-listener`).
 
 **This gives the contract for each stretch that the listener runs.** The binding may be any, so take one that
 [writes down every exchange][recorded]. The lemma says that its state is the same at the end, and so are the exchanges
-and their order. It says more than the contract asks, namely that the pauses are the same too. For a whole run, which is
-what the binary makes, the statement is still to be written (see *Reach*). The lemma is on a [separate branch][port].
-#3379, the rework of the evaluator that it waited for, is done, so it can now be moved to `main` and proved there again.
-One trap: the [listener in Rattle][pause] also counts events that were already waiting when it was entered. A single one
+and their order. It says more than the contract asks, namely that the pauses are the same too.
+
+**For a whole run, which is what the binary makes, the contract itself is proved:** [`same-interaction`][whole] (row
+`eval.shortcut-run`), under any binding. What is still open is the code that asks for a row, step 2.
+One trap there: the [listener in Rattle][pause] also counts events that were already waiting when it was entered. A single one
 makes it pause after the first turn.
 
 ### What a fast version owes to the call that it replaces
@@ -92,7 +93,7 @@ What a row leaves to the interpreter:
 
 | Piece | Status | Limits |
 |---|---|---|
-| The lemma for #2917, including a catch | [proved][lemma] on `1c173d8de`, to be proved again on today's `main` | for the listener, not yet for a whole run. It doesn't say that a row ever hits |
+| The lemma for #2917, including a catch | proved on `main`, for [the listener][lemma] and for [a whole run][whole] | it doesn't say that a row ever hits, and no code asks for one yet |
 | A hook in the listener and two rows by hand, `x + 1` and a sum loop | [proved][hook], on a branch | guards on `Main` only; one way to write the loop |
 | A table filled at run time. On first use, a method's statements become simple instructions, which one *follower* runs | [proved][table], on a branch | [the decoder][decoder] accepts operator reads, binary calls, slot operations, branches and jumps up to the first `return`. The follower handles `Int64` arithmetic |
 | Rows from the definition itself (*melting*): a script runs `move` on a method ahead of time and leaves a graph of blocks; a proved checker accepts or refuses it | [proved][main] for `EvalIr` at `df4811234`: with an accepted graph, the listener's answer is the same | three small graphs fit states of real runs (ran). The guard is a definition in AnTT, not a program. That the checker saw the theorem's graph is trusted |
@@ -115,7 +116,7 @@ Each step is its own pull request. Steps 4 and 5 are two ways to fill one table.
 
 | Step | What you'd read | Check |
 |---|---|---|
-| **1. The lemma,** #2917 | [`Shortcut.antt`][lemma], and the same for a whole run; no executable change | same exchanges, ending and backtrace, also for a run that catches |
+| **1. The lemma,** #2917, on `main` | [`Shortcut.antt`][lemma], and [`ShortcutRun.antt`][whole] for a whole run; no executable change | same exchanges, ending and backtrace, also for a run that catches |
 | **2. The hook, with an empty table** | in the trial [some 20 lines][hookrt] in `eval_ir.rt`, and their proof, for the listener; now also for `s_run_to` | the contracts of `s_run_to` and `s_listen_with` stay word for word, and the cost of asking is shown |
 | **3. Two rows by hand,** with the guard on the value | in the trial [211 lines of Rattle][rows], 97 of specs, 296 of proof | they decline after a `using` that changes `+`, and each has a test that fails when the table is empty |
 | **4. The table filled at run time** | in [the trial][table] 1,199 lines across `decode`, `registers`, `rows` and their specs and proofs including `Paths` | a second person has read it, and it passes step 3's tests |
@@ -124,12 +125,12 @@ Each step is its own pull request. Steps 4 and 5 are two ways to fill one table.
 - **Reach.** The machine has two loops that take turns. The binary goes [through][root] [`s_run_to`][run-to], which acts
   on the reply to each write, runs a top-level statement to its end and counts no turns. A host that wants to stop in
   between uses the [listener][pause]. Both take each turn by [the same function][turn]. So a row is asked in both loops,
-  before an ordinary turn. Today the binary runs the machine with [`--machine`][session], and
-  without it once the machine is the default (#2847, carried by #2882). The recursion takes no turns, so it has no rows.
-- **The lemma for `s_run_to`.** Its contract speaks of `s_run_with`, the run to the end. What is missing says that this
-  run is the same from the state before a hit and from the state after it. It should follow turn by turn: the lemma's
-  file has that a silent turn leaves the binding as it was, and `main` has that [a run is the same from its next
-  turn][going]. It isn't written yet, and belongs to step 1.
+  before an ordinary turn. The binary runs [the machine by default][session], and
+  the recursion with `--recursion`. The recursion takes no turns, so it has no rows.
+- **The lemma for `s_run_to`.** Its contract speaks of `s_run_with`, the run to the end. [`run_by-agrees`][runby] says
+  that this run ends with the same result, machine and state of the binding if it takes rows (row
+  `eval.shortcut-run-state`), and `run_trace_by-agrees` that the backtrace is the same. For step 2 it is left to show
+  that the loop in Rattle takes rows as these lemmas say.
 - **Upkeep.** Recheck rows when `State` or `move` changes. [`Code` already uses `XCode`][xcode] (#2413). Since #3538
   `main` declares a global [ahead of its store][place] (RFC 07), and a guard on a global moves with it.
 
@@ -139,7 +140,7 @@ Verne's code itself can be rewritten, in `XCode`, the form that the evaluators r
 this in steps: facts about the code are proved, such as "never throws", they travel through calls, and a pass that needs
 a fact may use it. The first passes drop a `try` around code that can't throw (#3916), drop dead statements (#3917) and
 work out constant calls (#3919). `main` has the first facts, such as "never throws" and "writes to nothing old", proved also
-through calls (#3911), and a place in `XCode` that keeps them (#4274). No pass is built yet.
+through calls (#3911), and a place in `XCode` that keeps them (#4274). No pass that changes code is built yet.
 
 | | Rows | Rewrites in `XCode` |
 |---|---|---|
@@ -160,7 +161,8 @@ loops is silent, and how many calls get a proved fact.
 
 ## Decisions
 
-1. **#2917's lemma belongs in `eval`, as step 1.** It is the contract that every fast version must meet.
+1. **#2917's lemma belongs in `eval`, as step 1.** It is the contract that every fast version must meet. It is
+   on `main`, so the hook is next.
 2. **Steps 2 and 3 wait in float until the language features are complete.** That is ADR 0011's working rule, and
    nothing else waits for them.
 3. **Fast code enters after dispatch, in place of turns of the machine: in `s_run_to`, which the binary runs, and in the
@@ -177,13 +179,11 @@ loops is silent, and how many calls get a proved fact.
 [read]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L233-L234
 [store]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L495-L516
 [seen]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Modules.antt#L289-L315
-[port]: https://github.com/crutcher/verne/pull/2917#issuecomment-8199926468
-[caught]: https://github.com/crutcher/verne/blob/1c173d8de/crates/verne/eval/lemmas/Shortcut.antt#L225-L241
-[session]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/cli/src/session.rt#L1035-L1047
+[caught]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Shortcut.antt#L226-L246
+[session]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/cli/src/session.rt#L1108-L1120
 [root]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/src/run.rt#L1892-L1912
 [run-to]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/eval_ir.rt#L4354-L4376
 [turn]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/eval_ir.rt#L4332-L4350
-[going]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/lemmas/Machine.antt#L458-L459
 [recorded]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Interaction.antt#L84-L99
 [alike]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Interaction.antt#L16-L20
 [rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md
@@ -194,7 +194,9 @@ loops is silent, and how many calls get a proved fact.
 [passrel]: https://github.com/crutcher/verne/issues/3908
 [xcode]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Code.antt#L9
 [speed]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/design/speed.md?plain=1#L70
-[lemma]: https://github.com/crutcher/verne/blob/1c173d8de/crates/verne/eval/lemmas/Shortcut.antt#L84-L195
+[lemma]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Shortcut.antt#L80-L203
+[whole]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/ShortcutRun.antt#L112-L120
+[runby]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/ShortcutRun.antt#L100-L110
 [guard]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/specs/Rows.antt#L63-L76
 [hook]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/proofs/Paths.antt#L231
 [hookrt]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/src/eval_ir.rt#L2594
