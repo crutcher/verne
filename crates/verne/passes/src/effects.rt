@@ -2,10 +2,14 @@
 //! spec. Its first row is `world_stable` of a body each of whose statements keeps to its frame (no
 //! `latestworld`, no global assigned); its second, `quiet` and `effect_free` of a body each of whose
 //! statements acts on its frame alone (a move, a branch, a `return`, a slot's write, or a call of the builtin
-//! table's: `===`, `!==`, `tuple`). Every mark it gives is sound (`lemmas/Effects.antt`, `infer-sound`).
+//! table's: `===`, `!==`, `tuple`); its fourth, `nothrow` of a body each of whose statements is calm under the
+//! definite-assignment certificate cached in its facts, checked again here (a slot read only where it is defined, a
+//! statement's value or a literal read, a branch on a literal `Bool`). Every mark it gives is sound
+//! (`lemmas/Infer.antt`, `infer-sound`).
 
 use eval::process::Process;
-use base::values::same_bytes;
+use base::values::{same_bytes, Value};
+use crate::defined::{before, check, index, mem};
 use ir::{Module, Operand, Rhs, Stmt, Target};
 use xir::{Basis, Effect, Mark, Rely, XCode, XStmt};
 
@@ -102,9 +106,71 @@ fn all_pure(code: &[XStmt]) -> bool
     true
 }
 
+/// Whether reading `y` throws nothing a handler catches when the slots `d` hold values (`fx.safe`): a slot of
+/// `d`, a statement's value or a literal.
+fn safe(d: &[usize], y: &Operand) -> bool
+    ensures { result ≡ fx.safe d.now y.now }
+{
+    match y {
+        Operand::Slot(n) => mem(index(*n), d),
+        Operand::Ssa(_) => true,
+        Operand::Literal(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `st` throws nothing a handler catches when the slots `d` hold values (`fx.calm`): a move, a `return`
+/// or a slot's store of a safe operand, a `goto`, a slot cleared or tested, a branch on a literal `Bool`.
+fn calm(d: &[usize], st: &XStmt) -> bool
+    ensures { result ≡ fx.calm d.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Atom(y)) => safe(d, y),
+        XStmt::Julia(Stmt::Ret(y)) => safe(d, y),
+        XStmt::Julia(Stmt::Assign(t, r)) => match t {
+            Target::ToSlot(_) => match r {
+                Rhs::Atom(y) => safe(d, y),
+                Rhs::Call(_) => false,
+            },
+            Target::ToGlobal(_, _) => false,
+        },
+        XStmt::Julia(Stmt::Goto(_)) => true,
+        XStmt::Julia(Stmt::Newvar(_)) => true,
+        XStmt::Julia(Stmt::Isdefined(_)) => true,
+        XStmt::Julia(Stmt::GotoIfNot(c, _)) => match c {
+            Operand::Literal(Value::Bool(_)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether every statement of `code` is calm with the slots `r` calls defined before it (`fx.all_calm`, from
+/// statement 1).
+fn all_calm(r: &[Vec<usize>], code: &[XStmt]) -> bool
+    ensures { result ≡ fx.all_calm r.now code.now 1 }
+{
+    let mut k: usize = 0;
+    while k < code.len() {
+        if !calm(&before(r, k + 1), &code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether `r` is a certificate for `x` under which every statement is calm (`fx.calm_body`).
+fn calm_body(x: &XCode, r: &[Vec<usize>]) -> bool
+    ensures { result ≡ fx.calm_body x.now r.now }
+{
+    check(x, r) && all_calm(r, &x.code)
+}
+
 /// The marks inferred of `x` in process `_p` at world `w` (`fx.infer`), each proved under any lawful reply,
 /// at `w`, reading nothing: `world_stable` when every statement keeps to its frame, then `quiet` and
-/// `effect_free` when every statement acts on the frame alone. The process is the context later rows read
+/// `effect_free` when every statement acts on the frame alone, then `nothrow` when every statement is calm under the
+/// defined slots cached in `x`'s facts (none claimed when there are none). The process is the context later rows read
 /// (the method table, for the meet over dispatch's candidates).
 pub fn infer(_p: &Process, w: u64, x: &XCode) -> Vec<Mark>
     ensures { result ≡ fx.infer (fx.context _p.now w) x.now }
@@ -119,6 +185,16 @@ pub fn infer(_p: &Process, w: u64, x: &XCode) -> Vec<Mark>
         let mut effects: Vec<Effect> = Vec::new();
         effects.push(Effect::Quiet);
         effects.push(Effect::EffectFree);
+        out.push(Mark { basis: Basis::Proved, effects, rely: Rely::Lawful, world: w, reads: Vec::new() });
+    }
+    let none: Vec<Vec<usize>> = Vec::new();
+    let calm = match &x.facts.defined_slots {
+        Some(r) => calm_body(x, r),
+        None => calm_body(x, &none),
+    };
+    if calm {
+        let mut effects: Vec<Effect> = Vec::new();
+        effects.push(Effect::Nothrow);
         out.push(Mark { basis: Basis::Proved, effects, rely: Rely::Lawful, world: w, reads: Vec::new() });
     }
     out
