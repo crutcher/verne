@@ -122,9 +122,9 @@ function unsupported_round(f, args)
     false
 end
 
-# `Char` of anything but one `Int64`, `Bool` or `Float64` (#1643): Verne refuses it, since Julia's
+# `Char` of anything but one integer or `Float64` (#1643): Verne refuses it, since Julia's
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
-unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64})
+unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64, OTHER_WIDTH})
 
 # `Float64`, `Int64` or `Bool` that Verne refuses (#1649, #1682): eval's `Candidates` lists every call of
 # values of the kinds its tables know, but not one with a struct's instance (whose type may be under
@@ -286,6 +286,7 @@ const INT_INTRINSICS = [
     (a, b) -> Core.Intrinsics.checked_udiv_int(a, b),
     (a, b) -> Core.Intrinsics.checked_srem_int(a, b),
     (a, b) -> Core.Intrinsics.checked_urem_int(a, b),
+    (a, b) -> Core.Intrinsics.flipsign_int(a, b),
 ]
 const INT_OPERAND = Union{Bool, Int64, OTHER_WIDTH}
 function int_refused(k, a, b)
@@ -295,7 +296,7 @@ function int_refused(k, a, b)
     # The shifts take a count of any integer type; a `Bool` to shift is refused.
     18 <= k <= 20 && return a isa Bool
     typeof(a) === typeof(b) || return false
-    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14 || k >= 18
+    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14 || 18 <= k <= 30
     6 <= k <= 9 || return false
     # `sdiv_int` and `srem_int` read any type's bits as signed.
     iszero(b) || ((k == 6 || k == 8) && signed(a) == typemin(signed(typeof(a))) && signed(b) == -1)
