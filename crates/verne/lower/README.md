@@ -515,7 +515,9 @@ Calls with keywords (#2046, option B): `eval` builds and interns the keywords' N
 
 **Supporting results.**
 - **`supp-m4`:** every translation meets `lower-refines`' premise.
-- **`eval-mono` (`EvalFuel.antt`):** wherever `eval f` doesn't run out of fuel, `eval g` with `g ≥ f` is the same, over any binding (`fa : Answers S`, #3852). Each combinator passes an exception out.
+- **`eval-mono` (`EvalFuel.antt`), `reval-mono` (`RevalFuel.antt`):** a run that doesn't run out of fuel is the same with any more, over any binding (`fa : Answers S`, #3852).
+- **`eval-cut`, `reval-cut` (the same files):** a run with more fuel goes on from where a run cut short stopped (RFC 01's limit law, on the trees). The cut run's trace is a beginning of the longer one's, and the longer run leaves the binding in the state that further exchanges, told or asked, lead to from where the cut run left it. Running out leaves every form at once, so both evaluators share one rule for a step on (`Ahead.antt`).
+- **`eval-unread`, `reval-unread` (`Unread.antt`):** where the binding is two lists of replies, a run leaves the replies to writes past its trace, whether it finished or ran out.
 
 **Found by these proofs:** `eval` required a chain's last comparison to give a `Bool`. Julia returns it as it is (#499).
 
