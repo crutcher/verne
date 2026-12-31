@@ -148,8 +148,8 @@ from the measured peak for review. Failed actions, cache hits and missing
 measurements cannot supply a new size. Leave the cache in place. Look again
 on the next edit, after growth or a compiler change.
 
-Use the largest recent peak of the crate and both test theorems to set
-`proof_megabytes` on the library. Recheck the query and the next run. The
+Use the largest recent peak of the crate and both test theorems, and a tenth
+more for growth, to set `proof_megabytes` on the library. Recheck the query and the next run. The
 setting is a floor. Rattle applies it to all proof steps on an ordinary
 crate. For a large crate, the contracts and typing steps have their own
 sizes and the theorem uses four threads instead of twelve. Compare peaks
@@ -157,6 +157,10 @@ at the same thread count.
 
 These reservations apply within one Bazel invocation. They do not cap a
 process or coordinate separate builds. The machine's build slots still matter.
+Unless told otherwise, each build hands out two thirds of the machine's memory,
+so two builds may plan for more than there is. Where two run side by side, put
+`build --local_resources=memory=HOST_RAM*.4` in `~/.bazelrc`. On 32 GB that
+still leaves room for the largest reservation, 10,000 MB.
 
 ## What a pool day costs
 
