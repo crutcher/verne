@@ -28,6 +28,8 @@ test("types: an upstream report's label says which; a log by type, or by number 
   expect(upstreamOf({ type: "Upstream report" }, [])).toBe("julia");
   expect(upstreamOf({ type: "Task" }, ["upstream-julia"])).toBeNull();
   expect(upstreamOf({ type: null }, ["upstream-julia"])).toBe("julia");
+  expect(upstreamOf({ type: null }, ["patched-julia", "repair:ready"])).toBe("julia");
+  expect(upstreamOf({ type: "Bug" }, ["upstream-julia", "claim:any"])).toBeNull();
   expect(upstreamOf({ type: null }, ["bug"])).toBeNull();
   expect(isLog({ number: 1500, type: "Log" })).toBe(true);
   expect(isLog({ number: 246, type: "Task" })).toBe(false);
