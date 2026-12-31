@@ -11,7 +11,7 @@ without the first's, and `NAME.main` what `main` held once both had merged (by h
 | `ledger` | `crates/verne/eval/PROOFS.md` | `596a696c` (#1539 layer 3, PR #1593) | `015aeb83` (#744 layer 1, PR #1540) |
 | `edited` | `crates/verne/eval/PROOFS.md` | `283db550` (#940, PR #1059) | `a3af8dad` (#836, PR #1062) |
 
-`edited` is the case to leave alone: the second layer changed a row the first sat beside, so the
-conflict stays for a person. Of 51 such pairs in the row files that day, git conflicted on all, and `rowmerge` resolved 48: 43 byte
+In `edited` the second layer changed a row the first sat beside: an edit by one side only, which the
+merge row by row takes (#4444). Of 51 such pairs in the row files that day, git conflicted on all, and `rowmerge` resolved 48: 43 byte
 for byte as `main` has them, 4 with the same rows in another order, and one that differs by a blank
-line. It left 3, each an edit (#1742).
+line. It left 3, each an edit (#1742), before rows were merged against the base.

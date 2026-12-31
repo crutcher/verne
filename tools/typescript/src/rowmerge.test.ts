@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bothAdded, DRIVER, GENERATED_DRIVER, mergeThree, ordered, resolveMarkers, sortRows } from "./rowmerge.ts";
+import { bothAdded, DRIVER, GENERATED_DRIVER, mergeThree, ordered, resolveMarkers, rowByRow, sortRows } from "./rowmerge.ts";
 
 const DATA = join(import.meta.dir, "rowmerge_testdata");
 const data = (name: string) => join(DATA, name);
@@ -71,7 +71,7 @@ test("markers: a both-added block is resolved, an edit is left, the rest is unto
 
 test("markers without a base section are left: an edit can't be told from an addition", () => {
   const text = "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n";
-  expect(resolveMarkers(text)).toEqual({ text, resolved: 0, left: 1 });
+  expect(resolveMarkers(text)).toEqual({ text, resolved: 0, left: 1, notes: [] });
 });
 
 test("a table's divider line among rows is not mistaken for a marker", () => {
@@ -79,7 +79,7 @@ test("a table's divider line among rows is not mistaken for a marker", () => {
   expect(resolveMarkers(text).text).toBe(text);
 });
 
-for (const name of ["regressions", "ledger"]) {
+for (const name of ["regressions", "ledger", "edited"]) {
   test(`replay ${name}: git conflicts, rowmerge gives what main has`, () => {
     const plain = spawnSync("git", ["merge-file", "-p", data(`${name}.ours`), data(`${name}.base`), data(`${name}.theirs`)]);
     expect(plain.status).toBeGreaterThan(0);
@@ -90,10 +90,195 @@ for (const name of ["regressions", "ledger"]) {
   });
 }
 
-test("replay edited: a layer that changed a neighbouring row keeps its conflict", () => {
-  const got = mergeThree(data("edited.base"), data("edited.ours"), data("edited.theirs"));
-  expect(got.left).toBe(1);
-  expect(got.text).toContain("<<<<<<<");
+const row = (key: string, says = "says") => `| ${key} | ${says} |`;
+
+test("rows against the base: each side's change, addition and removal; the same change once (#4444)", () => {
+  const base = [row("a"), row("b"), row("c"), row("d")];
+  const ours = [row("a", "ours"), row("b"), row("c", "both"), row("o")];
+  const theirs = [row("a"), row("t"), row("b", "theirs"), row("c", "both"), row("d")];
+  expect(rowByRow({ ours, base, theirs })).toEqual([row("a", "ours"), row("t"), row("b", "theirs"), row("c", "both"), row("o")]);
+});
+
+test("rows that take a person are left (#4444)", () => {
+  const base = [row("a"), row("b")];
+  const left = (ours: string[], theirs: string[], b = base) => expect(rowByRow({ ours, base: b, theirs })).toBeNull();
+  left([row("a", "1"), row("b")], [row("a", "2"), row("b")]); // changed differently
+  left([row("b")], [row("a", "2"), row("b")]); // removed and changed
+  left([row("a"), row("b"), row("c", "1")], [row("a"), row("b"), row("c", "2")]); // added differently
+  left([row("x", "1"), row("b")], [row("y", "2"), row("b")]); // one row renamed two ways
+  left([row("b"), row("a")], [row("a"), row("b", "2")]); // moved
+  left([row("a"), row("b"), row("c")], ["| a | says | more |", "| b | says | more |"]); // a column added
+  left([row("a"), row("a", "2"), row("b")], [row("a", "3"), row("b")]); // two rows under one name
+  left([row("a", "1"), "prose"], [row("a"), "prose", row("c")], [row("a"), "prose"]); // not only rows
+  left([row("a")], [row("b")], []); // no base to compare with
+  left(["| A(x) => 1"], ["| A(x) => 2", "| B => 3"], ["| A(x) => 1"]); // code, not a table
+});
+
+const table = (...rows: string[]) => ["| Name | Says |", "|---|---|", ...rows];
+const markers = (ours: string[], base: string[], theirs: string[]) => ["<<<<<<< ours", ...ours, "||||||| base", ...base, "=======", ...theirs, ">>>>>>> theirs"];
+
+test("both sides add one name with different rows: the conflict stays (#4444)", () => {
+  const text = [...table(row("a")), ...markers([row("c", "1")], [], [row("c", "2")]), ""].join("\n");
+  expect(resolveMarkers(text)).toEqual({ text, resolved: 0, left: 1, notes: [] });
+});
+
+test("a row isn't added beside one of its name elsewhere in the table (#4444)", () => {
+  const text = [...table(row("c", "1")), row("a"), ...markers([row("o")], [], [row("c", "2")]), ""].join("\n");
+  expect(resolveMarkers(text).left).toBe(1);
+});
+
+test("a row doesn't move into the other side's table (#4444)", () => {
+  const theirs = [row("t"), "", "## T", "", ...table(row("u"))];
+  const ours = [row("o"), "", "## O", "", ...table(row("p"))];
+  const text = [...table(row("a")), ...markers(ours, [], theirs), ""].join("\n");
+  expect(resolveMarkers(text).left).toBe(1);
+});
+
+test("both sides add one section: its further rows join the table; other prose there is left (#4444)", () => {
+  const lines = (...more: string[]) => ["", "## A", "", ...table(row("a")), ...more];
+  const added = (ours: string[], theirs: string[]) => resolveMarkers([...markers(ours, [], theirs), ""].join("\n"));
+  expect(added(lines(), lines(row("b"))).text).toBe([...lines(row("b")), ""].join("\n"));
+  expect(added(lines("", "ours says"), lines(row("b"))).left).toBe(1);
+  expect(added(lines(), lines("", "theirs says")).left).toBe(1);
+});
+
+describe("a list of modules (#4444)", () => {
+  const merged = (ours: string[], theirs: string[], above: string[] = [], below = "") =>
+    resolveMarkers([...above, ...markers(ours, [], theirs), below].join("\n"));
+  const lines = (...l: string[]) => [...l, ""].join("\n");
+
+  test("a repeated module takes its comment with it", () => {
+    const got = merged(["-- A.", "pub mod A", "pub mod B"], ["-- A.", "pub mod A", "-- C.", "pub mod C"]);
+    expect(got.text).toBe(lines("-- A.", "pub mod A", "pub mod B", "-- C.", "pub mod C"));
+    expect(got.notes).toEqual([]);
+  });
+
+  test("a comment stays with the modules below it that are new", () => {
+    const got = merged(["pub mod A"], ["-- Both.", "pub mod A", "pub mod B"]);
+    expect(got.text).toBe(lines("pub mod A", "-- Both.", "pub mod B"));
+  });
+
+  test("two comments on one module: ours stays, and the output says so", () => {
+    for (const [ours, above] of [[["-- ours.", "pub mod A"], []], [["pub mod A"], ["-- ours."]]] as const) {
+      const got = merged([...ours], ["-- theirs.", "pub mod A", "pub mod B"].slice(0, 2), [...above]);
+      expect(got.text).toBe(lines(...above, ...ours));
+      expect(got.notes).toEqual(["theirs' comment on pub mod A isn't ours'; ours stays, theirs was: -- theirs."]);
+    }
+  });
+
+  test("comments whose module is below the conflict: ours stays next to it", () => {
+    const got = merged(["pub mod A", "-- ours."], ["pub mod B", "-- theirs."], [], "pub mod C");
+    expect(got.text).toBe("pub mod A\npub mod B\n-- ours.\npub mod C");
+    expect(got.notes).toEqual(["two comments above the same lines; kept ours, dropped theirs: -- theirs."]);
+  });
+
+  test("a module that would be listed twice leaves the conflict", () => {
+    expect(merged(["pub mod B"], ["pub mod A"], ["pub mod A"]).left).toBe(1);
+  });
+});
+
+/** A small seeded generator (mulberry32), so a failure names its case. */
+function random(seed: number): () => number {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** `base`'s rows with some changed, removed, and new ones put in; names of new rows come from a small pool, so sides collide. */
+function side(rand: () => number, base: string[], says: string, pool = "n"): string[] {
+  const out: string[] = [];
+  const add = () => {
+    const name = `${pool}${Math.floor(rand() * 6)}`;
+    if (rand() < 0.2 && !out.some((r) => r.startsWith(`| ${name} |`))) out.push(row(name, rand() < 0.3 ? "same" : says));
+  };
+  for (const line of base) {
+    add();
+    const r = rand();
+    const name = line.split("|")[1]!.trim();
+    if (r < 0.6) out.push(line);
+    else if (r < 0.8) out.push(row(name, rand() < 0.3 ? "same" : says));
+  }
+  add();
+  return out;
+}
+
+/** What a three-way merge of named rows must give, over whole tables: every name's row, or `null` for a conflict. */
+function expected(base: string[], ours: string[], theirs: string[]): Map<string, string> | null {
+  const named = (rows: string[]) => new Map(rows.map((r) => [r.split("|")[1]!.trim(), r]));
+  const [b, o, t] = [named(base), named(ours), named(theirs)];
+  const out = new Map<string, string>();
+  for (const k of new Set([...b.keys(), ...o.keys(), ...t.keys()])) {
+    const [was, mine, yours] = [b.get(k), o.get(k), t.get(k)];
+    if (mine !== yours && mine !== was && yours !== was) return null;
+    const now = mine === was ? yours : mine;
+    if (now !== undefined) out.set(k, now);
+  }
+  return out;
+}
+
+test("made-up tables: no row is lost or doubled, and what both sides changed stays a conflict (#4444)", () => {
+  let settled = 0;
+  let left = 0;
+  for (let seed = 0; seed < 20000; seed++) {
+    const rand = random(seed);
+    const base = Array.from({ length: Math.floor(rand() * 6) }, (_, i) => row(`b${i}`));
+    const ours = side(rand, base, "ours");
+    const theirs = side(rand, base, "theirs");
+    const got = resolveMarkers([...table(row("top")), ...markers(ours, base, theirs), row("end"), ""].join("\n"));
+    const want = expected(base, ours, theirs);
+    const about = `seed ${seed}:\n${got.text}`;
+    if (got.left > 0) {
+      left++;
+      // Left as it was; and only where it must be, or where a name that both removed may have come back as another.
+      expect(got.text, about).toContain("<<<<<<<");
+      if (want !== null) {
+        const has = (rows: string[], line: string) => rows.some((r) => r.split("|")[1] === line.split("|")[1]);
+        expect(base.some((r) => !has(ours, r) && !has(theirs, r)), about).toBe(true);
+      }
+      continue;
+    }
+    settled++;
+    expect(want, about).not.toBeNull();
+    const rows = got.text.split("\n").slice(3, -2);
+    expect([...rows].sort(), about).toEqual([...want!.values()].sort());
+    // Each side's rows that are in the result keep its order; a row that both added stands where ours has it.
+    for (const one of [ours, theirs.filter((r) => base.includes(r) || !ours.includes(r))]) {
+      const kept = one.filter((r) => rows.includes(r));
+      expect(rows.filter((r) => kept.includes(r)), about).toEqual(kept);
+    }
+  }
+  expect(settled).toBeGreaterThan(5000);
+  expect(left).toBeGreaterThan(5000);
+});
+
+test("made-up tables through git: a merge without a conflict left holds each row once, as three-way merge says (#4444)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rowmerge-rows-"));
+  let settled = 0;
+  try {
+    for (let seed = 0; seed < 300; seed++) {
+      const rand = random(seed);
+      const base = Array.from({ length: 2 + Math.floor(rand() * 8) }, (_, i) => row(`b${i}`));
+      // New names differ by side: git itself takes two rows of one name that stand at different places.
+      const ours = side(rand, base, "ours", "o");
+      const theirs = side(rand, base, "theirs", "t");
+      const want = expected(base, ours, theirs);
+      for (const [name, rows] of [["base", base], ["ours", ours], ["theirs", theirs]] as const) {
+        writeFileSync(join(dir, name), [...table(...rows), ""].join("\n"));
+      }
+      const got = mergeThree(join(dir, "base"), join(dir, "ours"), join(dir, "theirs"));
+      if (got.left > 0 || got.resolved === 0) continue;
+      settled++;
+      const about = `seed ${seed}:\n${got.text}`;
+      expect(want, about).not.toBeNull();
+      expect(got.text.split("\n").slice(2, -1).sort(), about).toEqual([...want!.values()].sort());
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  expect(settled).toBeGreaterThan(20);
 });
 
 function git(cwd: string, ...args: string[]): { status: number; out: string } {
