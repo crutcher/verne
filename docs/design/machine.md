@@ -176,8 +176,10 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   program (`advance_to`, whose contract `Taken` says what the binding heard, then what is left, is what was
   left), and the cli to the host's binding (`step_to`, a `Teller`; the binary's writes each effect as it
   comes).
-- `whole_of` doesn't say which root runs it: the two agree exactly (`run_code-closed`, from
-  `s_eval_ir-flat` and `s_eval_ir_in-agrees`). Fuel is counted the same on both, so nothing here needs
+- `whole_of` doesn't say which root runs it: the two agree exactly (`PauseWith`'s `run_code_w-closed`,
+  from `s_eval_ir_with-flat` and `s_eval_ir_in_with-agrees`). That a statement's run doesn't see the
+  trace before it needs no agreement: it is the recursion's own (eval's `eval_ir_in-after`,
+  `eval_ir_in_under-after`, from `blind-runner`). Fuel is counted the same on both, so nothing here needs
   agreement "up to fuel".
 
 ## Choices, and what would change them
@@ -190,6 +192,8 @@ A `State` is a value, so a run can stop after any number of moves and go on late
 | Frames | copied into `Suspended` whole | M8 needs them in one place; `State` already is one |
 
 ## What it is for next
+
+*Task list frozen at 2026-12-28; the plan is [#921](https://github.com/crutcher/verne/issues/921)'s sub-issues.*
 
 - **M8, the collector:** the roots are a function of the `State`: the running frame, each caller's
   frame, and the globals.

@@ -15,6 +15,9 @@ use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
 use crate::mangle::Bindings;
 use crate::scopes::Known;
+use crate::{Core, Expanded};
+use crate::scopes::Res;
+use crate::linearize::Def;
 use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, eval_ir_in_told_by, eval_ir_in_with, eval_ir_told_by, eval_ir_with, room, s_eval_ir_in_with, s_eval_ir_with, s_listen_with, s_run_to, start_state, take_events, Root, Run, State};
 use eval::foreign::{Foreign, Refusing};
 use eval::process::{start, BindingKind, Event, Gen, Global, Log, Process};
@@ -32,9 +35,14 @@ ghost { from native.List use length };
 ghost { from Prim.Native.Nat use ℕ, ◌^◌ };
 ghost { from std.Option use none };
 ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.lower.specs.Phases as ph };
+ghost { use Rattle.lower.specs.Scopes as sc };
+ghost { use Rattle.lower.specs.Closures as cl };
+ghost { use Rattle.lower.specs.Lower as lw };
 ghost { use Rattle.ast.specs as a };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.eval.specs.Process as pr };
+ghost { use Rattle.eval.specs.Modules as md };
 ghost { use Rattle.eval.specs.Binding as bd };
 ghost { from Rattle.base.specs use nothing };
 ghost { from Rattle.lower.specs.Lemmas.Pause use Taken, TakenIn };
@@ -65,7 +73,7 @@ impl Model for Ended {
 pub(crate) fn counts(kind: &BindingKind) -> bool
     ensures {
         result ≡ elim kind.now [
-          | pr.typed h ov ↦ true | pr.constant v ↦ false | pr.declared ↦ false | pr.imported j m x ↦ false
+          | pr.typed h ov ↦ true | pr.constant v ↦ false | pr.declared ↦ false | pr.imported j m x via ↦ false
         ]
     }
 {
@@ -115,62 +123,119 @@ fn copy_gen(g: &Gen) -> Gen
 pub fn lower_stmt(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr) -> Result<CodeInfo, crate::scopes::Error>
     ensures { result ≡ rn.lower_stmt known.now others.now g.now k e }
 {
-    let (r, _, _, _, _) = lower_stmt_warns(known, others, g, k, e);
-    r
+    let Lowered { code, bodies, warns, defines, naming } = lower_stmt_warns(known, others, g, k, e);
+    code
 }
 
 /// A statement lowered, with its method bodies (#656), its warnings and Main's naming state after
-/// (`rn.lower_stmt`, `rn.stmt_bodies`, `rn.stmt_warns`, `rn.stmt_gen`): one resolution for all.
-pub fn lower_stmt_warns(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
-    ensures { result.0 ≡ rn.lower_stmt known.now others.now g.now k e }
-    ensures bodies { result.1 ≡ rn.stmt_bodies known.now others.now g.now k e }
-    ensures warns { result.2 ≡ rn.stmt_warns known.now e }
-    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
-    ensures naming { result.4 ≡ rn.stmt_gen known.now others.now g.now e }
+/// (`ph.lowerer`): one resolution for all. `e` is a statement of a program `to_expr` expanded.
+pub fn lower_stmt_warns(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize, e: Expr) -> Lowered
+    ensures { result ≡ ph.lowerer known.now others.now g.now k e }
 {
-    lower_with(&Known::Listed(known), &Bindings::Listed(others), g, k, e)
+    LowererPhase::run(&Known::Listed(known), &Bindings::Listed(others), g, k, Expanded::within(e))
 }
 
-/// Lower a statement using the current bindings for both scope and closure names
-/// (`rn.lower_stmt`, `rn.stmt_bodies`, `rn.stmt_warns`, `rn.stmt_gen`).
-pub fn lower_in(globals: &[Global], g: &Gen, k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
-    ensures { result.0 ≡ rn.lower_stmt (rn.names globals.now) (rn.all_names globals.now) g.now k e }
-    ensures bodies { result.1 ≡ rn.stmt_bodies (rn.names globals.now) (rn.all_names globals.now) g.now k e }
-    ensures warns { result.2 ≡ rn.stmt_warns (rn.names globals.now) e }
-    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
-    ensures naming { result.4 ≡ rn.stmt_gen (rn.names globals.now) (rn.all_names globals.now) g.now e }
+/// Lower a statement using the current bindings for both scope and closure names (`ph.lowerer`). `e` is a
+/// statement of a program `to_expr` expanded.
+pub fn lower_in(globals: &[Global], g: &Gen, k: usize, e: Expr) -> Lowered
+    ensures { result ≡ ph.lowerer (rn.names globals.now) (rn.all_names globals.now) g.now k e }
 {
-    lower_with(&Known::Globals(globals), &Bindings::Globals(globals), g, k, e)
+    LowererPhase::run(&Known::Globals(globals), &Bindings::Globals(globals), g, k, Expanded::within(e))
 }
 
-/// The same five results with the module bindings borrowed (`rn.lower_stmt`).
-fn lower_with(known: &Known<'_>, others: &Bindings<'_>, g: &Gen, k: usize, e: Expr)
-    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
-    ensures { result.0 ≡ rn.lower_stmt known.now others.now g.now k e }
-    ensures bodies { result.1 ≡ rn.stmt_bodies known.now others.now g.now k e }
-    ensures warns { result.2 ≡ rn.stmt_warns known.now e }
-    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
-    ensures naming { result.4 ≡ rn.stmt_gen known.now others.now g.now e }
-{
-    let c = crate::desugar(e);
-    let defines = crate::has_def(&c);
-    let (r, st) = crate::scopes::resolve_in(known, c);
-    let crate::scopes::State { names, warns, err } = st;
-    let base = if defines { k } else { 0 };
-    let mut g1 = copy_gen(g);
-    let r1 = if defines { crate::closures::named_in(others, &mut g1, r) } else { r };
-    let (lin, defs) = crate::linearize::lower_at(&names, base, r1);
-    let bodies = if defines { bodies_code(defs) } else { Vec::new() };
-    match err {
-        Some(x) => (Err(x), bodies, warns, defines, g1),
-        None => (Ok(ir::linear::renumber(&lin)), bodies, warns, defines, g1),
+/// What `LowererPhase::run` gives a statement (`ph.Lowered`, #4054): its code or the lowering error, its
+/// method bodies (#656), its warnings (#360), whether it defines anything, and Main's naming state after
+/// (#1578).
+#[derive(Drop)]
+pub struct Lowered {
+    pub code: Result<CodeInfo, crate::scopes::Error>,
+    pub bodies: Vec<CodeInfo>,
+    pub warns: Vec<(Vec<u8>, Option<Span>)>,
+    pub defines: bool,
+    pub naming: Gen,
+}
+
+impl Model for Lowered {
+    ghost Value = { ph.Lowered };
+    ghost Lowered = { λ code bodies warns defines naming. record { code = code; bodies = bodies; warns = warns; defines = defines; naming = naming } };
+}
+
+/// ADR 0013's `DesugarLowererPass`: an expanded tree desugared to the core (`ds.desugar`).
+pub struct DesugarLowererPass;
+
+impl DesugarLowererPass {
+    pub fn run(e: Expanded) -> Core
+        ensures { result ≡ ds.desugar e }
+    {
+        crate::desugar(e.into_expr())
+    }
+}
+
+/// ADR 0013's `ScopeLowererPass`: the core's names resolved, with `known` the globals that exist
+/// (`sc.resolve`, #334).
+pub struct ScopeLowererPass;
+
+impl ScopeLowererPass {
+    pub fn run(known: &Known<'_>, c: Core) -> (Res, crate::scopes::State)
+        ensures { result ≡ sc.resolve known.now c }
+    {
+        crate::scopes::resolve_in(known, c)
+    }
+}
+
+/// ADR 0013's `ClosureLowererPass`: closures named from the naming state `g`, `others` the module's bindings
+/// (`cl.named`, #1578).
+pub struct ClosureLowererPass;
+
+impl ClosureLowererPass {
+    pub fn run(others: &Bindings<'_>, g: &mut Gen, r: Res) -> Res
+        ensures { result ≡ (cl.named others.now g.old r).0 }
+        ensures { g.new ≡ (cl.named others.now g.old r).1 }
+    {
+        crate::closures::named_in(others, g, r)
+    }
+}
+
+/// ADR 0013's `LinearizeLowererPass`: a resolved tree linearized after `k` method bodies, and the methods
+/// it defines (`lw.lower_at`, `lw.defs_at`, #335).
+pub struct LinearizeLowererPass;
+
+impl LinearizeLowererPass {
+    pub fn run(names: &[Vec<u8>], k: usize, r: Res) -> (ir::linear::Linear, Vec<Def>)
+        ensures { result.0 ≡ lw.lower_at names.now k r }
+        ensures { result.1 ≡ lw.defs_at names.now k r }
+    {
+        crate::linearize::lower_at(names, k, r)
+    }
+}
+
+/// ADR 0013's `LowererPhase` (`ph.lowerer`): its four passes in order, then the numbering to `CodeInfo`.
+/// Closures are named only when the statement defines something.
+pub struct LowererPhase;
+
+impl LowererPhase {
+    pub fn run(known: &Known<'_>, others: &Bindings<'_>, g: &Gen, k: usize, e: Expanded) -> Lowered
+        ensures { result ≡ ph.lowerer known.now others.now g.now k e }
+    {
+        let c = DesugarLowererPass::run(e);
+        let defines = crate::has_def(&c);
+        let (r, st) = ScopeLowererPass::run(known, c);
+        let crate::scopes::State { names, warns, err } = st;
+        let base = if defines { k } else { 0 };
+        let mut g1 = copy_gen(g);
+        let r1 = if defines { ClosureLowererPass::run(others, &mut g1, r) } else { r };
+        let (lin, defs) = LinearizeLowererPass::run(&names, base, r1);
+        let bodies = if defines { bodies_code(defs) } else { Vec::new() };
+        let code = match err {
+            Some(x) => Err(x),
+            None => Ok(ir::linear::renumber(&lin)),
+        };
+        Lowered { code, bodies, warns, defines, naming: g1 }
     }
 }
 
 /// Method bodies lowered and numbered (`rn.bodies_code`).
-fn bodies_code(defs: Vec<crate::linearize::Def>) -> Vec<CodeInfo>
+fn bodies_code(defs: Vec<Def>) -> Vec<CodeInfo>
     ensures { result ≡ rn.bodies_code defs }
 {
     let mut out: Vec<CodeInfo> = Vec::new();
@@ -329,7 +394,7 @@ fn begin_plain(e: Expr, p: Process) -> Begun
         Some(b) => b.len(),
         None => 0,
     };
-    let (res, fresh0, warns, defines, g1) = lower_in(globals, store::naming_of(&p), k, e);
+    let Lowered { code: res, bodies: fresh0, warns, defines, naming: g1 } = lower_in(globals, store::naming_of(&p), k, e);
     let ci = match res {
         Ok(ci) => home(&p, ci),
         Err(x) => return Begun::Stops(Ended::LoweringError(x), p),
@@ -1144,7 +1209,7 @@ pub struct Running {
     kids: Vec<Expr>,
     rest: Vec<Expr>,
     now: Now,
-    /// Whether it stops before each `include("path")` for its host to load (#2355, `rn.whole_in`).
+    /// Whether it stops before a standard `include("path")` for its host to load (#2355, `rn.whole_in`).
     loads: bool,
     /// The number of each child still to come fits `k`.
     ghost fits: { k + length rest < 2 ^ 64 },
@@ -1205,7 +1270,7 @@ pub fn begin_program_from(root: Root, fuel: u64, top: Expr, p: Process) -> Runni
 }
 
 /// `begin_program_from`, for a host that loads each `include` and package (#2355): the program stops before
-/// each top-level `include("path")`, and each `using` of a package not loaded (`Going::Needs`), and goes on
+/// each standard top-level `include("path")`, and each `using` of a package not loaded (`Going::Needs`), and goes on
 /// once the host has loaded it (`after_load`, `resume`).
 pub fn begin_program_loading(root: Root, fuel: u64, top: Expr, p: Process) -> Running
     ensures { rn.whole_of result ≡ rn.run_program_at_from fuel top p }
@@ -1354,30 +1419,33 @@ fn needs_package(e: &Expr, p: &Process) -> Option<Vec<u8>>
     }
 }
 
-/// The path of a statement `include("path")` the program stops before (`rn.include_here`): when it loads,
-/// and the module the statements run in has `include`.
+/// The standard value for this module (`md.include_into`). Use the same constructor and contract
+/// as `eval::modules` uses to install it. Its constructor helper is private to that crate.
+fn standard_include(p: &Process) -> Option<Value>
+    ensures { result ≡ md.include_into p.now }
+{
+    let Some(k) = eval::process::find(store::base_globals_of(p), b"IncludeInto") else { return None };
+    let Some(t) = eval::process::held(k) else { return None };
+    let c = p.current;
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(t);
+    vs.push(Value::Module(c, Box::new(eval::process::module_shown(p, c))));
+    let defs = store::defs_of(p);
+    eval::define::new_of(&defs.store, &defs.decls, &vs)
+}
+
+/// The file the host may load here (`rn.include_here`, #3029). Look up the name only for a literal
+/// call. A different value or a failed read leaves the statement to ordinary evaluation.
 fn include_here(loads: bool, e: &Expr, p: &Process) -> Option<Vec<u8>>
     ensures { result ≡ rn.include_here loads e.now p.now }
 {
-    if !loads | bare_here(p) {
+    if !loads {
         return None;
     }
-    include_of(e)
-}
-
-/// Whether the module the statements run in is a `baremodule` (`rn.bare_here`).
-fn bare_here(p: &Process) -> bool
-    ensures { result ≡ rn.bare_here p.now }
-{
-    let k = p.current;
-    if k >= 3 {
-        let j = (k - 3) as usize;
-        let ms = store::modules_of(p);
-        if j < ms.len() {
-            return ms[j].bare;
-        }
-    }
-    false
+    let Some(s) = include_of(e) else { return None };
+    let Outcome::Ok(v) = eval::eval_ir::read_user(store::newest(p), p.current, b"include", p) else { return None };
+    let Some(own) = standard_include(p) else { return None };
+    if base::values::same(&v, &own) { Some(s) } else { None }
 }
 
 /// The path of `include("path")`, a call of `include` on one string literal (`rn.include_of`).
@@ -1844,6 +1912,7 @@ fn run_one_told<O: Binding, F: Foreign>(root: Root, fuel: u64, e: Expr, p: Proce
         bd.Relayed (λ b. rnw.relayed_w (rnw.run_one_h (rnw.relaying heed O-Binding.keep F-Foreign.answer) fuel e p (b, F-Foreign.state env.old)))
           (O-Binding.state obs.old) (result.0, result.1, F-Foreign.state env.new) (O-Binding.state obs.new)
     }
+    ensures quiet { pr.Process.trace result.1 ≡ [] }
 {
     match begin_one(e, p, env) {
         Begun::Stops(x, q) => {
@@ -1862,6 +1931,8 @@ fn run_one_told<O: Binding, F: Foreign>(root: Root, fuel: u64, e: Expr, p: Proce
 /// evaluator `root` and told as it happens, a load asked for, or the next top-level child opened.
 fn next_told<O: Binding, F: Foreign>(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, loads: bool, obs: &mut O, env: &mut F, heed: bool) -> Going
     requires { k + length rest < 2 ^ 64 }
+    requires quiet { pr.Process.trace p ≡ [] }
+    ensures quiet { rnw.quiet_going result }
     ensures relayed {
         bd.RelayedLeft (λ v. rnw.left_h (rnw.relaying heed O-Binding.keep F-Foreign.answer) result ((v, O-Binding.state obs.new), F-Foreign.state env.new))
           (λ v. rnw.whole_of_h (rnw.relaying heed O-Binding.keep F-Foreign.answer) (rn.running_l fuel last k kids rest (rn.between p) loads) ((v, O-Binding.state obs.old), F-Foreign.state env.old))
@@ -1894,6 +1965,7 @@ fn next_told<O: Binding, F: Foreign>(root: Root, fuel: u64, last: Value, k: u64,
 fn finish_told<O: Binding, F: Foreign>(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, i: Inside, loads: bool, obs: &mut O, env: &mut F, heed: bool) -> Going
     requires { k + length rest < 2 ^ 64 }
     requires quiet { rnw.now_trace (rn.inside i) ≡ [] }
+    ensures quiet { rnw.quiet_going result }
     ensures relayed {
         bd.RelayedLeft (λ v. rnw.left_h (rnw.relaying heed O-Binding.keep F-Foreign.answer) result ((v, O-Binding.state obs.new), F-Foreign.state env.new))
           (λ v. rnw.whole_of_h (rnw.relaying heed O-Binding.keep F-Foreign.answer) (rn.running_l fuel last k kids rest (rn.inside i) loads) ((v, O-Binding.state obs.old), F-Foreign.state env.old))
@@ -1927,6 +1999,7 @@ pub fn advance_told<O: Binding, F: Foreign>(r: Running, obs: &mut O, env: &mut F
         bd.RelayedLeft (λ v. rnw.left_in_h (rnw.relaying heed O-Binding.keep F-Foreign.answer) result ((v, O-Binding.state obs.new), F-Foreign.state env.new))
           (λ v. rnw.whole_in_h (rnw.relaying heed O-Binding.keep F-Foreign.answer) (rnw.quieted r) (pr.hear_all (bd.heard_by (bd.relay_heard O-Binding.keep)) (v, O-Binding.state obs.old) (rnw.trace_of r), F-Foreign.state env.old))
     }
+    ensures quiet { rnw.quiet_going result }
 {
     let mut r = r;
     let done = take_trace(&mut r);

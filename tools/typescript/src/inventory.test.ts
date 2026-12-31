@@ -254,8 +254,9 @@ describe("coverage", () => {
       ["base", "base/x/", "base/x/b.jl", 1, 0, [[0, 1], [1, 1]]],
       ["stdlib", "P", "stdlib/P/src/p.jl", 1, 0, [[1, 1]]],
     ]);
-    expect(c.roots.stdlib).toEqual({ module: "Main", packages: { P: "in-tree" }, not_measured: { Q: "no src/ at the pin" } });
-    expect(c.roots.base).toEqual({ module: "Base", packages: null, not_measured: {} });
+    // the statements that lower in files that parse clean (#4010's D2)
+    expect(c.roots.stdlib).toEqual({ module: "Main", packages: { P: "in-tree" }, not_measured: { Q: "no src/ at the pin" }, grounded: { lower: 0 } });
+    expect(c.roots.base).toEqual({ module: "Base", packages: null, not_measured: {}, grounded: { lower: 1 } });
   });
 
   test("the dump is a line a file, and reads back", () => {
@@ -264,8 +265,28 @@ describe("coverage", () => {
     expect(JSON.parse(text)).toEqual(c);
     expect(text.split("\n").length - 1).toBe(1 + c.gaps.length + c.files.length);
     expect(text.split("\n")[0]).toBe(
-      '{"measured": "2026-12-26", "verne": "abc", "julia": "1.14.0-rc1", "julia_commit": "31c5", "roots": {"base": {"module": "Base", "packages": null, "not_measured": {}}, "stdlib": {"module": "Main", "packages": {"P": "in-tree"}, "not_measured": {"Q": "no src/ at the pin"}}},',
+      '{"measured": "2026-12-26", "verne": "abc", "julia": "1.14.0-rc1", "julia_commit": "31c5", "roots": {"base": {"module": "Base", "packages": null, "not_measured": {}, "grounded": {"lower": 1}}, "stdlib": {"module": "Main", "packages": {"P": "in-tree"}, "not_measured": {"Q": "no src/ at the pin"}, "grounded": {"lower": 0}}},',
     );
+  });
+
+  test("a file that doesn't parse clean carries its parse errors", () => {
+    for (const [root, stmts, out, meta] of ROOTS) {
+      const d = join(tmp, root);
+      mkdirSync(d);
+      writeRoot(d, stmts, out);
+      writeFileSync(join(d, "meta.json"), JSON.stringify(meta));
+    }
+    writeFileSync(join(tmp, "base", "parse.tsv"), "base/x/b.jl\t2\tline 1: it's bad\nbase/a.jl\t0\t-\n");
+    writeFileSync(join(tmp, "stdlib", "parse.tsv"), "stdlib/P/src/p.jl\t-1\ttimeout\n");
+    const c = coverage(["base", "stdlib"], tmp, {});
+    expect(c.files.map((f) => [f[2], f[6]])).toEqual([["base/a.jl", undefined], ["base/x/b.jl", 2], ["stdlib/P/src/p.jl", -1]]);
+    expect(c.files[0]).toHaveLength(6);
+    expect(c.roots.base?.grounded).toEqual({ lower: 1 });
+    // a file that lowers a statement but doesn't parse clean keeps its measured count, ungrounded
+    writeFileSync(join(tmp, "base", "parse.tsv"), "base/x/b.jl\t0\t-\nbase/a.jl\t1\tline 2: no\n");
+    const d = coverage(["base"], tmp, {});
+    expect(d.files[0]?.[4]).toBe(1);
+    expect(d.roots.base?.grounded).toEqual({ lower: 0 });
   });
 
   test("a gap with a refusal code carries it", () => {

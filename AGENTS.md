@@ -103,7 +103,8 @@ only the steps that failed.
 - **Changed an error enum, a value variant, or any type a driver matches on** (`IntError`, `Value`,
   `Exception`, ...): also build `//tests/drivers/...`. The difftest drivers match those types, and
   a missing arm otherwise fails the full presubmit late (B89, #2902's `NotBig`).
-- **Touched the cli, lowering's loading, or refusals:** build `//crates/verne/cli`, then run
+- **Touched the cli, lowering's loading, or refusals:** build `//crates/verne/cli/verne` (the binary;
+  `//crates/verne/cli` is only the library), then run
   `bun tools/typescript/src/binary_check.ts`. Neither the static presubmit nor the Bazel tests run it,
   and a coded refusal must print its `verne dev: exception:` line under `VERNE_DEV=1` (b99a, 2026-12-27).
 - **A refused program turning into a wrong answer is a regression.** `julia_tests.ts check` replays
@@ -209,6 +210,9 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   to report upstream later. Verne copies Julia's behaviour by default. It may fix a proven bug
   instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file in
   [variants/](variants/README.md).
+- We also keep a repaired build of Julia, which isn't published. An issue about that build (a mistake
+  in a repair, a decision, a release) is labelled `patched-julia`, never `upstream-julia` as well.
+  [PLANNING.md](docs/PLANNING.md#reports-against-julia) has these labels and the `repair:*` ones.
 
 ## Machine-only text
 

@@ -10,8 +10,8 @@ import { join } from "node:path";
 import { capturing } from "../lib/output.ts";
 import type { Row } from "../lib/schedule.ts";
 import {
-  bandsByDay, budgetForecast, coverage, coverageView, decisionsOf, domainMap, domains, type Env, handoffView, type Issue, isLog, lead,
-  LEAD_CHARS, main, milestoneEtas, placeQueue, planSteps, prRefs, pyInt, queueOf, scaled, shortName, spreadOf, stateOf, testsView, upstreamOf,
+  bandsByDay, budgetForecast, coverage, coverageView, decisionsOf, domainMap, domains, type Env, handoffView, type Issue, isLog, LADDER, lead, libraryView,
+  LEAD_CHARS, loadRung, main, milestoneEtas, placeQueue, planSteps, prRefs, pyInt, queueOf, scaled, shortName, spreadOf, stateOf, testRung, testsView, upstreamOf,
 } from "./trajectory.ts";
 
 let tmp = "";
@@ -28,6 +28,8 @@ test("types: an upstream report's label says which; a log by type, or by number 
   expect(upstreamOf({ type: "Upstream report" }, [])).toBe("julia");
   expect(upstreamOf({ type: "Task" }, ["upstream-julia"])).toBeNull();
   expect(upstreamOf({ type: null }, ["upstream-julia"])).toBe("julia");
+  expect(upstreamOf({ type: null }, ["patched-julia", "repair:ready"])).toBe("julia");
+  expect(upstreamOf({ type: "Bug" }, ["upstream-julia", "claim:any"])).toBeNull();
   expect(upstreamOf({ type: null }, ["bug"])).toBeNull();
   expect(isLog({ number: 1500, type: "Log" })).toBe(true);
   expect(isLog({ number: 246, type: "Task" })).toBe(false);
@@ -276,10 +278,11 @@ test("domains: logs, upstream reports, epics and the not planned are not chunks"
 
 const covFile = (): any => ({
   measured: "2026-12-26", verne: "cef8551ab", julia: "1.14.0-rc1", julia_commit: "31c5bbd047",
-  roots: { base: { module: "Base" }, stdlib: { module: "Main", not_measured: { X: "no src/" } } },
+  roots: { base: { module: "Base" }, stdlib: { module: "Main", packages: { Dates: "in-tree", Pkg: "external" }, not_measured: { X: "no src/" } } },
   gaps: [["docstrings", "#2076", "R7"], ["modules", "#1998 (survey)"], ["unclassified", "—"]],
   files: [["base", "base/", "base/array.jl", 10, 4, [[0, 5], [2, 1]]], ["base", "base/compiler/", "base/compiler/ir.jl", 30, 30, []],
-    ["base", "base/", "base/tuple.jl", 20, 10, [[1, 2]]], ["stdlib", "Dates", "stdlib/Dates/src/types.jl", 8, 2, [[0, 6]]]],
+    ["base", "base/", "base/tuple.jl", 20, 10, [[1, 2]]], ["stdlib", "Dates", "stdlib/Dates/src/types.jl", 8, 2, [[0, 6]]],
+    ["stdlib", "Pkg", "stdlib/Pkg/src/Pkg.jl", 1, 1, []]],
 });
 
 test("the coverage map: roots, groups and files with totals, and the gaps' issues", () => {
@@ -291,9 +294,32 @@ test("the coverage map: roots, groups and files with totals, and the gaps' issue
   expect(base.groups.map((g: any) => [g.name, g.statements, g.lower])).toEqual([["base/", 30, 14], ["base/compiler/", 30, 30]]);
   expect(base.groups[0].files.map((f: any) => f.name)).toEqual(["tuple.jl", "array.jl"]);
   expect(base.groups[0].files[1].gaps).toEqual([[0, 5], [2, 1]]);
-  expect([std.name, std.module, std.lower, std.not_measured]).toEqual(["stdlib", "Main", 2, { X: "no src/" }]);
+  expect([std.name, std.module, std.lower, std.not_measured]).toEqual(["stdlib", "Main", 3, { X: "no src/" }]);
+  // A package fetched from outside Julia's tree is marked, so the console links no source for it.
+  expect(std.groups.map((g: any) => [g.name, g.external ?? false])).toEqual([["Dates", false], ["Pkg", true]]);
   expect(v.gaps).toEqual([{ name: "docstrings", issue: 2076, survey: false, code: "R7" }, { name: "modules", issue: 1998, survey: true, code: null },
     { name: "unclassified", issue: null, survey: false, code: null }]);
+});
+
+test("the ladder: a unit's load rung by parse and the share that lowers, its tests' rung by those that agree", () => {
+  expect(LADDER).toHaveLength(9);
+  expect([loadRung(4, 1, false), loadRung(4, 0), loadRung(4, 1), loadRung(4, 2), loadRung(4, 3), loadRung(4, 4), loadRung(0, 0)])
+    .toEqual([0, 1, 2, 3, 4, 5, 5]);
+  expect([testRung(undefined), testRung({ extracted: 0, agree: 0 }), testRung({ extracted: 3, agree: 0 }), testRung({ extracted: 3, agree: 1 }),
+    testRung({ extracted: 3, agree: 3 })]).toEqual([null, null, 6, 7, 8]);
+  const c = covFile();
+  c.files.push(["base", "base/compiler/", "base/compiler/bad.jl", 2, 0, [], -1]);
+  const v = coverageView(c, "2026-12-28");
+  expect(v.ladder).toEqual(LADDER);
+  const [base] = v.roots;
+  const file = (p: string) => base.groups.flatMap((g: any) => g.files).find((f: any) => f.path === p);
+  expect([file("base/array.jl").ladder, file("base/compiler/ir.jl").ladder]).toEqual([[2, null], [5, null]]);
+  expect([file("base/compiler/bad.jl").parse, file("base/compiler/bad.jl").ladder]).toEqual([-1, [0, null]]);
+  expect(file("base/array.jl")).not.toHaveProperty("parse");
+  // A group is not parsed only when none of its files is: base/compiler/ lowers 30 of 32.
+  expect(base.groups.map((g: any) => [g.name, g.ladder])).toEqual([["base/compiler/", [4, null]], ["base/", [2, null]]]);
+  // A root rolls up its files: Base lowers 44 of 62.
+  expect([base.statements, base.lower, base.ladder]).toEqual([62, 44, [3, null]]);
 });
 
 test("a bad coverage file is refused", () => {
@@ -345,16 +371,34 @@ test("Julia's tests: groups, files and roots get theirs", () => {
   const array = group["base/"].files.find((f: any) => f.path === "base/array.jl");
   expect([array.tests.agree, array.tests.refused, array.tests.of]).toEqual([3, 2, ["test/arrayops.jl"]]);
   expect(group["base/"].files.find((f: any) => f.path === "base/tuple.jl")).not.toHaveProperty("tests");
+  // The tests' rung: 3 of 5 of array.jl's agree; 4 of base/'s 7; none tested of tuple.jl or base/compiler/.
+  expect([array.ladder, group["base/"].ladder, group["base/compiler/"].ladder]).toEqual([[2, 7], [2, 7], [5, null]]);
+  expect(group["base/"].files.find((f: any) => f.path === "base/tuple.jl").ladder).toEqual([3, null]);
+  expect([base.ladder[1], std.ladder[1]]).toEqual([7, 7]);
   expect(std.groups[0].tests.julia_error).toBe(1);
   expect([base.tests.agree, std.tests.extracted]).toEqual([5, 3]);
 });
 
 test("Julia's tests: the measurement, the orphans and the unmapped", () => {
   const t = view().tests;
-  expect([t.measured, t.age_days, t.verne, t.totals.agree]).toEqual(["2026-12-25", 1, "abc1234567", 6]);
+  expect([t.measured, t.age_days, t.verne, t.julia_commit, t.totals.agree]).toEqual(["2026-12-25", 1, "abc1234567", "31c5bbd047", 6]);
   // base/strings/ has tests, but covFile's map has no such group.
   expect(t.orphans).toEqual(["base:base/strings/"]);
   expect(t.unmapped).toEqual(["test/compiler/x.jl"]);
+});
+
+test("libraries and sets: Base is one library of folders, each stdlib package a library", () => {
+  const v = libraryView(view());
+  expect(v).not.toHaveProperty("roots");
+  expect(v.sets).toEqual([{ id: "base", name: "base", module: "Base", libraries: 1, not_measured: {} },
+    { id: "stdlib", name: "stdlib", module: "Main", libraries: 2, not_measured: { X: "no src/" } }]);
+  expect(v.libraries.map((l: any) => [l.name, l.sets, l.statements, l.ladder])).toEqual([["Base", ["base"], 60, [3, 7]], ["Dates", ["stdlib"], 8, [2, 7]],
+    ["Pkg", ["stdlib"], 1, [5, null]]]);
+  const [base, dates, pkg] = v.libraries;
+  // base/'s files are Base's own; base/compiler/ is its folder `compiler`.
+  expect(base.files.map((f: any) => f.path)).toEqual(["base/tuple.jl", "base/array.jl"]);
+  expect(base.folders.map((f: any) => [f.name, f.path, f.files.length])).toEqual([["compiler", "base/compiler/", 1]]);
+  expect([base.tests.agree, dates.tests.extracted, dates.folders, pkg.external, dates.external ?? false]).toEqual([5, 3, [], true, false]);
 });
 
 test("two test files of one file are summed", () => {
@@ -525,10 +569,11 @@ test("--coverage and --tests add the map, read before GitHub; --tests alone is r
   const run = capturing(() => main([out, "--tests", tests, "--coverage", cov], fakeEnv()));
   expect(run.result).toBe(0);
   const data = JSON.parse(readFileSync(out, "utf8"));
-  expect(data.coverage.roots.map((r: any) => r.id)).toEqual(["base", "stdlib"]);
+  expect(data.coverage.sets.map((r: any) => r.id)).toEqual(["base", "stdlib"]);
+  expect(data.coverage).not.toHaveProperty("roots");
   expect(data.coverage.tests.totals.agree).toBe(6);
   expect(run.out.toString().split("\n").slice(1)).toEqual([
-    "coverage: Base 44/60 statements lower; stdlib 2/8 statements lower, measured 2026-12-26 at cef8551ab",
+    "coverage: Base 44/60 statements lower; stdlib 3/9 statements lower, measured 2026-12-26 at cef8551ab",
     "coverage: stale, measured on Julia 1.14.0-rc1 (31c5bbd047); the reference is 1.14.0-rc2 (ca0c5c992f): regenerate it with tools/typescript/src/inventory.ts (#3292)",
     "julia tests: 6 of 12 programs agree (5 in the expected-pass set), 4 refused, measured 2026-12-25 at abc1234567", ""]);
   const refused = capturing(() => main([out, "--tests", tests], fakeEnv()));
@@ -551,4 +596,19 @@ test("stdlib reach: each stdlib package gets how far `using PKG` gets; the tests
   expect(() => view({ ...testsFile(), stdlib_reach: [{ pkg: "Dates", ran: 5, total: 4 }] })).toThrow("isn't {pkg, ran, total}");
   expect(() => view({ ...testsFile(), stdlib_reach: {} })).toThrow("stdlib_reach isn't a list");
   expect(view().tests.reach).toBeUndefined();
+});
+
+test("libraries and sets: the corpus's packages name their own sets, a library in several; each set its unmeasured", () => {
+  const pin = { version: "0.17.7", repo: "https://github.com/AlgebraicJulia/Catlab.jl.git", tree: "1".repeat(40), commit: "2".repeat(40) };
+  const cov = {
+    measured: "2026-12-30", verne: "v", julia: "j", julia_commit: "c", gaps: [],
+    roots: { packages: { module: "Main", packages: { Catlab: "registry", Tables: "registry" }, not_measured: { Gone: "no src/ at the pin" },
+      sets: { Catlab: ["algebraicjulia", "aj-core"], Tables: ["deps"], Gone: ["deps"] }, pins: { Catlab: pin } } },
+    files: [["packages", "Catlab", "packages/Catlab/src/Catlab.jl", 4, 3, []], ["packages", "Tables", "packages/Tables/src/Tables.jl", 2, 2, []]],
+  };
+  const v = libraryView(coverageView(cov, "2026-12-31"));
+  expect(v.sets.map((x: any) => [x.id, x.libraries, x.not_measured])).toEqual([
+    ["algebraicjulia", 1, {}], ["aj-core", 1, {}], ["deps", 1, { Gone: "no src/ at the pin" }]]);
+  expect(v.libraries.map((l: any) => [l.name, l.sets, l.module, l.pin ?? null])).toEqual([
+    ["Catlab", ["algebraicjulia", "aj-core"], "Main", pin], ["Tables", ["deps"], "Main", null]]);
 });

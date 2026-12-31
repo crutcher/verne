@@ -1,0 +1,988 @@
+-- **A place known to hold an `Int64` holds one along every run** (#4036): `ints-kept`. `Here` is that property,
+-- one of those that `in-place-passes-along` takes: before statement `i` of a code, each place that the code's
+-- table names there holds an `Int64`, or Base's `+`. The table is any that `check` accepts (`specs/Ints.antt`).
+--
+-- - **What a step changes of the frame's places:** the slot it assigns or makes undefined, and its own value
+--   (`beside-step`). So the rest stay as they are, whatever is called. A callee has a frame of its own.
+-- - **Where control goes:** along the edges that `check` follows (`straight-step_with`), or to the catch block of
+--   an open handler, where the table names nothing (`Fits`' last part).
+-- - **What it takes from outside** is the property `J`, which `Here` joins: every step keeps `J`, and where `J`
+--   holds, a call gives an `Int64` in each place that the body's `Given.entry` names, and Main's `+` reads as
+--   Base's where `Given.plus` says so (`Fills`, `Reads`). With `nothing_given` everywhere, `always` does.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.base.specs use Exception, Outcome, Value, bool, int, ok, thrown, unsupported
+use Rattle.base.specs.Int64 as word
+use Rattle.eval.specs.Builtins as b
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use
+    Answers, Asked, Called, Control, Dest, Frame, Handler, Machine, Result, SControl, answered, ask_address,
+    ask_call, ask_new, ask_resolve, ask_world, asked, caught, catch_in, excs, deliver, enter, entry, handlers,
+    body_at, branch, decide, finished, jump, local_step, new_m, next, out_of_fuel, own_or_ask, s_foreign, on_called, on_m, plain, plain_m, put_slot, put_value, quiet_m, s_builtin, read_m, ready,
+    replied, returned, returned_from, run_called, run_control, runner, s_apply, s_ask, s_call, s_call_with, s_rhs_with, s_step,
+    step_with, stmt_at, store, to_place, to_ssa, told_m, top, with_frame
+from Rattle.eval.specs.Foreign use Request, call_request
+from Rattle.eval.specs.Lemmas.Effects use Gives, Yields, told_m-gives, yields-bind
+from Rattle.eval.specs.Lemmas.Entered use calling, entered-s_step, entering, fresh
+from Rattle.eval.specs.Lemmas.FrameRun use apart-put, apart-s_step, beyond, others, set-other, still-s_rhs
+from Rattle.eval.specs.Lemmas.Laws use catch-is
+from Rattle.eval.specs.Lemmas.Lift use Kept, closed-bind, kept-closed
+from Rattle.eval.specs.Lemmas.Plain use is_enter, is_leave, same-handlers, same-deliver, same-s_rhs, same-s_step
+from Rattle.eval.specs.Lemmas.Straight use goes_on, straight, straight-step_with
+from Rattle.eval.specs.Monad use MS, Step, bind, throw, traverse
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use defs_of, heap_of
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes, same_bytes-same
+from Rattle.facts.specs.Lemmas.State use bind_step, done, map_step, stop
+use Rattle.facts.specs.Lemmas.State as fs
+use Rattle.ir.specs as ir
+from Rattle.ir.specs use Operand, Rhs, global, literal, main, slot, ssa, to_global, to_slot
+from Rattle.passes.specs.Ints use
+    Given, Known, add_adder, add_slot, add_value, entering_with, lose_slot, lose_value, nothing_known, within, adds, all_ok, before, check, drop_place, int_operand, int_rhs, int_sum, known_ints, mem, nothing_given, settle, sweep,
+    silent_with, stmt_ok, sub
+from Rattle.passes.specs.Lemmas.InPlace use After, Along, Keeps, Keeps_from
+from Rattle.passes.specs.Lemmas.Unused use args, at-pc, plus-built, silent-step
+from Rattle.xir.specs use XCode, XStmt, julia
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length, length-append, length-map, length-replicate, length-set, replicate, set, take
+from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Places that hold an `Int64`
+
+abbrev pub is_int : Option Value → Bool
+is_int (some (int n)) = true
+is_int other = false
+
+-- Whether Base's `+`, as a value.
+abbrev pub is_adder : Option Value → Bool
+is_adder (some v) = elim (b.builtin_of v) [ | some n ↦ same_bytes n (bytes "+") | none ↦ false ]
+is_adder none = false
+
+abbrev pub all_are : (Option Value → Bool) → List ℕ → List (Option Value) → Bool
+all_are P [] xs = true
+all_are P (k ∷ d) xs = P (get_or xs k none) && all_are P d xs
+
+-- **What `d` says, the frame has.**
+abbrev pub knows : Known → Frame → Bool
+knows d fr =
+    all_are is_int (Known.slots d) (Frame.slots fr)
+    && (all_are is_int (Known.values d) (Frame.values fr) && all_are is_adder (Known.adders d) (Frame.values fr))
+
+int-of : (o : Option Value) → is_int o ≡ true → (n : ℕ) × (o ≡ some (int n))
+int-of (some (int n)) h = (n, refl)
+int-of none h = absurd cc
+int-of (some v) h = absurd cc
+
+adder-of : (o : Option Value) → is_adder o ≡ true → (v : Value) × (o ≡ some v) × (b.builtin_of v ≡ some (bytes "+"))
+adder-of none h = absurd cc
+adder-of (some v) h = elim (b.builtin_of v)
+    as (λ q. b.builtin_of v ≡ q → (w : Value) × (some v ≡ some w) × (b.builtin_of w ≡ some (bytes "+"))) [
+  | none ↦ λ e. absurd (grind_qf (e, h))
+  | some n ↦ λ e. let g : same_bytes n (bytes "+") ≡ true = grind_qf (e, h) in (v, refl, e ∙ ap some (same_bytes-same n (bytes "+") g))
+] refl
+
+are-mem : (P : Option Value → Bool) (d : List ℕ) (xs : List (Option Value)) (k : ℕ)
+    → all_are P d xs ≡ true
+    → mem k d ≡ true
+    → P (get_or xs k none) ≡ true
+are-mem P [] xs k h m = absurd cc
+are-mem P (e ∷ d) xs k h m = elim (eqb k e) as (λ c. eqb k e ≡ c → P (get_or xs k none) ≡ true) [
+  | true ↦ λ q. let p : k ≡ e = grind (q) in rw p (grind_qf h)
+  | false ↦ λ q. are-mem P d xs k (grind_qf h) (grind_qf (m, q))
+] refl
+
+are-all : (P : Option Value → Bool) (d : List ℕ) (xs : List (Option Value))
+    → ((k : ℕ) → mem k d ≡ true → P (get_or xs k none) ≡ true)
+    → all_are P d xs ≡ true
+are-all P [] xs e = refl
+are-all P (k ∷ d) xs e = grind_qf (e k (grind), are-all P d xs (λ j m. e j (grind_qf m)))
+
+sub-mem : (a d : List ℕ) (k : ℕ) → sub a d ≡ true → mem k a ≡ true → mem k d ≡ true
+sub-mem [] d k s m = absurd cc
+sub-mem (e ∷ a) d k s m = elim (eqb k e) as (λ c. eqb k e ≡ c → mem k d ≡ true) [
+  | true ↦ λ q. let p : k ≡ e = grind (q) in rw p (grind_qf s)
+  | false ↦ λ q. sub-mem a d k (grind_qf s) (grind_qf (m, q))
+] refl
+
+mem-drop : (j : ℕ) (d : List ℕ) (k : ℕ) → mem k (drop_place j d) ≡ true → (eqb k j ≡ false) × (mem k d ≡ true)
+mem-drop j [] k m = absurd cc
+mem-drop j (e ∷ d) k m = elim (eqb j e)
+    as (λ c. eqb j e ≡ c → mem k (cond c (drop_place j d) (e ∷ drop_place j d)) ≡ true → (eqb k j ≡ false) × (mem k (e ∷ d) ≡ true)) [
+  | true ↦ λ q m2. let r = mem-drop j d k m2 in (r.0, grind_qf r.1)
+  | false ↦ λ q m2. elim (eqb k e) as (λ c. eqb k e ≡ c → (eqb k j ≡ false) × ((c || mem k d) ≡ true)) [
+      | true ↦ λ p. (grind (p, q), refl)
+      | false ↦ λ p. let r = mem-drop j d k (grind_qf (p, m2)) in r
+    ] refl
+] refl m
+
+are-sub : (P : Option Value → Bool) (a d : List ℕ) (xs : List (Option Value))
+    → sub a d ≡ true
+    → all_are P d xs ≡ true
+    → all_are P a xs ≡ true
+are-sub P a d xs s h = are-all P a xs (λ k m. are-mem P d xs k h (sub-mem a d k s m))
+
+knows-sub : (a d : Known) (fr : Frame) → within a d ≡ true → knows d fr ≡ true → knows a fr ≡ true
+knows-sub a d fr s h =
+    let one = are-sub is_int (Known.slots a) (Known.slots d) (Frame.slots fr) (grind_qf s) (grind_qf h) in
+    let two = are-sub is_int (Known.values a) (Known.values d) (Frame.values fr) (grind_qf s) (grind_qf h) in
+    let three = are-sub is_adder (Known.adders a) (Known.adders d) (Frame.values fr) (grind_qf s) (grind_qf h) in
+    grind_qf (one, two, three)
+
+knows-none : (a : Known) (fr : Frame) → within a nothing_known ≡ true → knows a fr ≡ true
+knows-none a fr s = knows-sub a nothing_known fr s refl
+
+-- ---- A place set
+
+set-same : (xs : List (Option Value)) (k : ℕ) (x : Option Value)
+    → ltb k (length xs) ≡ true
+    → get_or (set xs k x) k none ≡ x
+set-same [] k x h = absurd (grind (h))
+set-same (y ∷ ys) zero x h = refl
+set-same (y ∷ ys) (suc k) x h = set-same ys k x (grind (h))
+
+-- A place that is no longer named may hold anything.
+are-lost : (P : Option Value → Bool) (a d : List ℕ) (k : ℕ) (xs ys : List (Option Value))
+    → sub a (drop_place k d) ≡ true
+    → ((j : ℕ) → eqb j k ≡ false → get_or ys j none ≡ get_or xs j none)
+    → all_are P d xs ≡ true
+    → all_are P a ys ≡ true
+are-lost P a d k xs ys s e h = are-all P a ys λ j m.
+    let w = mem-drop k d j (sub-mem a (drop_place k d) j s m) in
+    ap P (e j w.0) ∙ are-mem P d xs j h w.1
+
+-- One that is newly named holds what it was set to.
+are-put : (P : Option Value → Bool) (a d : List ℕ) (k : ℕ) (xs : List (Option Value)) (x : Option Value)
+    → sub a (k ∷ d) ≡ true
+    → ltb k (length xs) ≡ true
+    → P x ≡ true
+    → all_are P d xs ≡ true
+    → all_are P a (set xs k x) ≡ true
+are-put P a d k xs x s l p h = are-all P a (set xs k x) λ j m.
+    let w = sub-mem a (k ∷ d) j s m in
+    elim (eqb j k) as (λ c. eqb j k ≡ c → P (get_or (set xs k x) j none) ≡ true) [
+      | true ↦ λ e. let q : j ≡ k = grind (e) in rw (q, set-same xs k x l) p
+      | false ↦ λ e. rw (set-other xs k x j e) (are-mem P d xs j h (grind_qf (w, e)))
+    ] refl
+
+-- ---- What a step leaves of the frame
+
+abbrev slots : Machine → List (Option Value)
+slots m = Frame.slots (Machine.frame m)
+
+abbrev vals : Machine → List (Option Value)
+vals m = Frame.values (Machine.frame m)
+
+abbrev hits : Option ℕ → ℕ → Bool
+hits none j = false
+hits (some k) j = eqb j k
+
+-- The slots but for the place `d`, how many there are, and the open handlers; the values but for statement
+-- `i`'s, and how many.
+abbrev Rest : Type 0
+Rest = (ℕ → Option Value) × ℕ × List Handler × (ℕ → Option Value) × ℕ
+
+abbrev outside : Option ℕ → ℕ → Machine → Rest
+outside d i m =
+    (λ j. cond (hits d j) none (get_or (slots m) j none), length (slots m), handlers m, others (i - 1) (vals m), length (vals m))
+
+abbrev Beside : Option ℕ → ℕ → {X : Type 0} → MS Machine X → Type 0
+Beside d i k = fs.Keeps (Kept (outside d i)) k
+
+-- What `Apart` says, and the handlers: nothing but statement `i`'s value.
+beside-apart : (d : Option ℕ) (i : ℕ) (m n : Machine) → beyond i n ≡ beyond i m → handlers n ≡ handlers m → outside d i n ≡ outside d i m
+beside-apart d i m n e h =
+    ap (λ (q : (ℕ × List (Option Value) × (ℕ → Option Value) × ℕ) × List Handler).
+        (λ j. cond (hits d j) none (get_or q.0.1 j none), length q.0.1, q.1, q.0.2, q.0.3)) (pairs e h)
+  where
+    pairs : beyond i n ≡ beyond i m → handlers n ≡ handlers m
+        → ◌≡◌ {A = (ℕ × List (Option Value) × (ℕ → Option Value) × ℕ) × List Handler} (beyond i n, handlers n) (beyond i m, handlers m)
+    pairs p q = rw (p, q) refl
+
+beside-same : (d : Option ℕ) (i : ℕ) (m n : Machine)
+    → slots n ≡ slots m
+    → vals n ≡ vals m
+    → handlers n ≡ handlers m
+    → outside d i n ≡ outside d i m
+beside-same d i m n e v h =
+    ap (λ (q : List (Option Value) × List (Option Value) × List Handler).
+        (λ j. cond (hits d j) none (get_or q.0 j none), length q.0, q.2, others (i - 1) q.1, length q.1)) (pairs e v h)
+  where
+    pairs : slots n ≡ slots m → vals n ≡ vals m → handlers n ≡ handlers m
+        → ◌≡◌ {A = List (Option Value) × List (Option Value) × List Handler} (slots n, vals n, handlers n) (slots m, vals m, handlers m)
+    pairs p q r = rw (p, q, r) refl
+
+beside-get : (d : Option ℕ) (i : ℕ) (m n : Machine) (j : ℕ)
+    → outside d i n ≡ outside d i m
+    → hits d j ≡ false
+    → get_or (slots n) j none ≡ get_or (slots m) j none
+beside-get d i m n j e h =
+    let p : cond (hits d j) none (get_or (slots n) j none) ≡ cond (hits d j) none (get_or (slots m) j none) =
+      ap (λ q. q.0 j) e in
+    grind_qf (p, h)
+
+beside-value : (d : Option ℕ) (i : ℕ) (m n : Machine) (j : ℕ)
+    → outside d i n ≡ outside d i m
+    → eqb j (i - 1) ≡ false
+    → get_or (vals n) j none ≡ get_or (vals m) j none
+beside-value d i m n j e h =
+    let p : cond (eqb j (i - 1)) none (get_or (vals n) j none) ≡ cond (eqb j (i - 1)) none (get_or (vals m) j none) =
+      ap (λ q. q.3 j) e in
+    grind_qf (p, h)
+
+-- Where a value goes in the frame: a slot, or none of them.
+abbrev dest_place : Dest → Option ℕ
+dest_place (to_place (to_slot s)) = some (s - 1)
+dest_place other = none
+
+-- A value for a statement is for statement `i`.
+abbrev own_value : ℕ → Dest → Type 0
+own_value i (to_ssa j) = j ≡ i
+own_value i (to_place x) = Unit {0}
+
+put-beside : (s i : ℕ) (x : Option Value) (m : Machine) → outside (some (s - 1)) i (put_slot s x m) ≡ outside (some (s - 1)) i m
+put-beside s i x m =
+    let one : (j : ℕ) → cond (eqb j (s - 1)) none (get_or (set (slots m) (s - 1) x) j none)
+        ≡ cond (eqb j (s - 1)) none (get_or (slots m) j none) =
+      λ j. elim (eqb j (s - 1)) as (λ c. eqb j (s - 1) ≡ c
+          → cond c none (get_or (set (slots m) (s - 1) x) j none) ≡ cond c none (get_or (slots m) j none)) [
+        | true ↦ λ e. refl
+        | false ↦ λ e. set-other (slots m) (s - 1) x j e
+      ] refl in
+    rw (length-set (slots m) (s - 1) x)
+      (ap (λ (f : ℕ → Option Value). (f, length (slots m), handlers m, others (i - 1) (vals m), length (vals m))) (fun_ext one))
+
+store-slots : (g : ir.Module) (n : List ℕ) (v : Value) (m : Machine) → slots (store (to_global g n) v m).1 ≡ slots m
+store-slots main n v m = grind
+store-slots (ir.user k) n v m = grind
+store-slots ir.base n v m = refl
+store-slots ir.core n v m = refl
+
+store-values : (g : ir.Module) (n : List ℕ) (v : Value) (m : Machine) → vals (store (to_global g n) v m).1 ≡ vals m
+store-values main n v m = grind
+store-values (ir.user k) n v m = grind
+store-values ir.base n v m = refl
+store-values ir.core n v m = refl
+
+deliver-beside : (i : ℕ) (d : Dest) (v : Value) → own_value i d → Beside (dest_place d) i (deliver d v)
+deliver-beside i (to_ssa j) v o m =
+    subst (λ j. outside none i (put_value j v m) ≡ outside none i m) (sym o) (beside-apart none i m (put_value i v m) (apart-put i v m) refl)
+deliver-beside i (to_place (to_slot s)) v o m = put-beside s i (some v) m
+deliver-beside i (to_place (to_global g n)) v o m =
+    beside-same none i m (store (to_global g n) v m).1 (store-slots g n v m) (store-values g n v m) (same-handlers (deliver (to_place (to_global g n)) v) (same-deliver (to_place (to_global g n)) v) m)
+
+replied-beside : (i : ℕ) (d : Dest) (o : Outcome) → own_value i d → Beside (dest_place d) i (replied d o)
+replied-beside i d (ok v) w = deliver-beside i d v w
+replied-beside i d (thrown y) w = λ m. refl
+
+on_called-beside : (i : ℕ) (d : Dest) (c : Called) → own_value i d → Beside (dest_place d) i (on_called d c)
+on_called-beside i d (ready v) w = deliver-beside i d v w
+on_called-beside i d (enter k fr) w = λ m. refl
+on_called-beside i d (asked q) w = λ m. refl
+
+-- ---- What a statement's own step leaves of the frame, but for the slot it writes
+
+-- The place that a statement writes, if it is a slot.
+abbrev touched : XStmt → Option ℕ
+touched (julia (ir.assign x r)) = dest_place (to_place x)
+touched (julia (ir.newvar s)) = some (s - 1)
+touched other = none
+
+beside-s_step : (bs : Option (List Code)) (c : Code) (i : ℕ) (st : XStmt)
+    → is_enter st ≡ false
+    → is_leave st ≡ false
+    → Beside (touched st) i (s_step bs c i st)
+beside-s_step bs c i (julia (ir.assign x r)) e l =
+    let t = touched (julia (ir.assign x r)) in
+    closed-bind (Kept (outside t i)) (kept-closed (outside t i))
+      (s_rhs_with bs c r) (on_called (to_place x))
+      (λ m. beside-same (dest_place (to_place x)) i m (s_rhs_with bs c r m).1
+        (ap (λ q. q.1) (still-s_rhs bs c r m)) (ap (λ q. q.2) (still-s_rhs bs c r m)) (same-handlers (s_rhs_with bs c r) (same-s_rhs bs c r) m))
+      (λ v. on_called-beside i (to_place x) v tt)
+beside-s_step bs c i (julia (ir.newvar s)) e l = put-beside s i none
+beside-s_step bs c i (julia ir.latestworld) e l = λ m. refl
+beside-s_step bs c i other e l =
+    λ m. beside-apart none i m (s_step bs c i other m).1 (apart-s_step bs c i other refl m) (same-handlers (s_step bs c i other) (same-s_step bs c i other e l) m)
+
+-- A call or a request gives its value to the statement that made it.
+abbrev Aims : Option ℕ → ℕ → SControl → Type 0
+Aims t i (plain c) = Unit {0}
+Aims t i (s_call k fr d) = (dest_place d ≡ t) × own_value i d
+Aims t i (s_ask q d) = (dest_place d ≡ t) × own_value i d
+
+aims-plain : (t : Option ℕ) (i : ℕ) (k : MS Machine Control) → Yields (Aims t i) (plain_m k)
+aims-plain t i k m = elim (k m).0 as (λ r. Gives (Aims t i) (map_step plain r)) [ | done c ↦ tt | stop y ↦ tt ]
+
+aims-on_called : (i : ℕ) (d : Dest) (c : Called) → own_value i d → Yields (Aims (dest_place d) i) (on_called d c)
+aims-on_called i d (ready v) w = aims-plain (dest_place d) i (deliver d v)
+aims-on_called i d (enter k fr) w = λ m. (refl, w)
+aims-on_called i d (asked q) w = λ m. (refl, w)
+
+aims-own_or_ask : (i : ℕ) (d : Dest) (o : Option Outcome) (q : Request) → own_value i d → Yields (Aims (dest_place d) i) (own_or_ask d o q)
+aims-own_or_ask i d (some o) q w = aims-plain (dest_place d) i (replied d o)
+aims-own_or_ask i d none q w = λ m. (refl, w)
+
+aims-s_step : (bs : Option (List Code)) (c : Code) (i : ℕ) (st : XStmt) → Yields (Aims (touched st) i) (s_step bs c i st)
+aims-s_step bs c i (julia (ir.call xs)) =
+    yields-bind (Aims none i) (s_call_with bs c xs) (on_called (to_ssa i)) (λ v. aims-on_called i (to_ssa i) v refl)
+aims-s_step bs c i (julia (ir.assign x r)) =
+    yields-bind (Aims (dest_place (to_place x)) i) (s_rhs_with bs c r) (on_called (to_place x)) (λ v. aims-on_called i (to_place x) v tt)
+aims-s_step bs c i (julia (ir.new_struct xs)) = yields-bind (Aims none i) (traverse (read_m c) xs) (new_m i) (λ vs m. grind)
+aims-s_step bs c i (julia (ir.foreign_call f xs)) =
+    yields-bind (Aims none i) (traverse (read_m c) xs) (s_foreign f (to_ssa i)) (λ vs m.
+      aims-own_or_ask i (to_ssa i) (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+        (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) refl m)
+aims-s_step bs c i (julia (ir.foreign_global e x)) = yields-bind (Aims none i) (read_m c x) _ (λ v m. (refl, refl))
+aims-s_step bs c i (julia st) = aims-plain (touched (julia st)) i (local_step bs c i st)
+
+-- ---- The whole step
+
+mod _ {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (i : ℕ) where
+  abbrev Kept_out : Option ℕ → {X : Type 0} → MS (Machine × S) X → Type 0
+  Kept_out t k = fs.Keeps (Kept (λ (ms : Machine × S). outside t i ms.0)) k
+
+  abbrev run_body : Frame → Option Code → MS (Machine × S) Value
+  run_body fr (some body) ms = returned_from (r body (with_frame fr ms.0, ms.1)) ms
+  run_body fr none ms = throw unsupported ms
+
+  called-beside : (t : Option ℕ) (k : ℕ) (fr : Frame) → Kept_out t (run_called r bs (enter k fr))
+  called-beside t zero fr ms = refl
+  called-beside t (suc k) fr ms = elim (body_at bs (suc k))
+      as (λ o. outside t i (run_body fr o ms).1.0 ≡ outside t i ms.0) [
+    | none ↦ refl
+    | some body ↦ elim (r body (with_frame fr ms.0, ms.1)).0
+        as (λ x. outside t i (returned_from (x, (r body (with_frame fr ms.0, ms.1)).1) ms).1.0 ≡ outside t i ms.0) [
+        | finished o ↦ refl
+        | out_of_fuel ↦ refl
+      ]
+  ]
+
+  answered-beside : (q : Asked) (d : Dest) → own_value i d → Kept_out (dest_place d) (answered fa q d)
+  answered-beside (ask_new c) d w ms = grind (λ (v : Value) (m : Machine). deliver-beside i d v w m)
+  answered-beside (ask_call q) d w ms = replied-beside i d _ w _
+  answered-beside (ask_world v) d w ms = replied-beside i d _ w _
+  answered-beside (ask_resolve k dn) d w ms = replied-beside i d _ w _
+  answered-beside (ask_address sg c o) d w ms = replied-beside i d _ w _
+
+  control-beside : (t : Option ℕ) (c : SControl) → Aims t i c → Kept_out t (run_control fa r bs c)
+  control-beside t (plain c) h = λ ms. refl
+  control-beside t (s_call k fr d) h = subst (λ t. Kept_out t (run_control fa r bs (s_call k fr d))) h.0
+    (closed-bind (Kept (λ (ms : Machine × S). outside (dest_place d) i ms.0)) (kept-closed (λ (ms : Machine × S). outside (dest_place d) i ms.0))
+      (run_called r bs (enter k fr)) (λ v. on_m (deliver d v)) (called-beside (dest_place d) k fr) (λ v ms. deliver-beside i d v h.1 ms.0))
+  control-beside t (s_ask q d) h = subst (λ t. Kept_out t (run_control fa r bs (s_ask q d))) h.0 (answered-beside q d h.1)
+
+  told-outside : (t : Option ℕ) (k : MS Machine SControl) (ms : Machine × S)
+      → outside t i (told_m fa k ms).1.0 ≡ outside t i (k (quiet_m ms.0)).1
+  unfolding told_m
+  told-outside t k ms = refl
+
+  -- **Every slot but the one that the statement writes, every value but its own, and the handlers, are as
+  -- before,** whatever it calls.
+  beside-step : (c : Code) (st : XStmt)
+      → is_enter st ≡ false
+      → is_leave st ≡ false
+      → Kept_out (touched st) (step_with fa r bs c i st)
+  beside-step c st e l ms =
+      let k = s_step bs c i st in
+      let t = touched st in
+      let first : outside t i (told_m fa k ms).1.0 ≡ outside t i ms.0 =
+        told-outside t k ms ∙ beside-s_step bs c i st e l (quiet_m ms.0) in
+      elim (told_m fa k ms).0
+          as (λ x. Gives (Aims t i) x
+            → outside t i (bind_step (x, (told_m fa k ms).1) (run_control fa r bs)).1.0 ≡ outside t i ms.0) [
+        | done c ↦ λ h. control-beside t c h (told_m fa k ms).1 ∙ first
+        | stop y ↦ λ h. first
+      ] (told_m-gives (Aims t i) fa k ms (aims-s_step bs c i st))
+
+-- ---- What gives an `Int64`
+
+int-read : (d : Known) (c : Code) (x : Operand) (m : Machine)
+    → int_operand d x ≡ true
+    → knows d (Machine.frame m) ≡ true
+    → (n : ℕ) × (read_m c x m ≡ (done (int n), m))
+int-read d c (slot s) m h e =
+    let w = int-of (get_or (slots m) (s - 1) none) (are-mem is_int (Known.slots d) (slots m) (s - 1) (grind_qf e) h) in
+    (w.0, rw (w.1) refl)
+int-read d c (ssa j) m h e =
+    let w = int-of (get_or (vals m) (j - 1) none) (are-mem is_int (Known.values d) (vals m) (j - 1) (grind_qf e) h) in
+    (w.0, rw (w.1) refl)
+int-read d c (literal (int n)) m h e = (n, refl)
+int-read d c other m h e = absurd cc
+
+-- **Main's `+` reads as Base's.** What a body whose `Given.plus` is `true` needs of every machine it runs from.
+abbrev pub Reads_plus : Code → Machine → Type 0
+Reads_plus c m = (fv : Value) × (read_m c (global main (bytes "+")) m ≡ (done fv, m)) × (b.builtin_of fv ≡ some (bytes "+"))
+
+-- Base's own name for it is in Verne's table, whatever the process.
+base-reads : (c : Code) (m : Machine)
+    → (fv : Value) × (read_m c (global ir.base (bytes "+")) m ≡ (done fv, m)) × (b.builtin_of fv ≡ some (bytes "+"))
+unfolding Rattle.eval.specs.Ops.op_of b.intrinsic_of
+base-reads c m = (_, refl, refl)
+
+adder-read : (p : Bool) (d : Known) (c : Code) (f : Operand) (m : Machine)
+    → adds p d f ≡ true
+    → (p ≡ true → Reads_plus c m)
+    → knows d (Machine.frame m) ≡ true
+    → (fv : Value) × (read_m c f m ≡ (done fv, m)) × (b.builtin_of fv ≡ some (bytes "+"))
+adder-read p d c (global ir.base n) m h r e = rw (same_bytes-same n (bytes "+") h) (base-reads c m)
+adder-read p d c (global main n) m h r e =
+    let e : same_bytes n (bytes "+") ≡ true = grind_qf h in
+    rw (same_bytes-same n (bytes "+") e) (r (grind_qf h))
+adder-read p d c (ssa j) m h r e =
+    let w = adder-of (get_or (vals m) (j - 1) none) (are-mem is_adder (Known.adders d) (vals m) (j - 1) (grind_qf e) h) in
+    (w.0, rw (w.1) refl, w.2)
+adder-read p d c other m h r e = absurd cc
+
+both-read : (c : Code) (x y : Operand) (a z : ℕ) (m : Machine)
+    → read_m c x m ≡ (done (int a), m)
+    → read_m c y m ≡ (done (int z), m)
+    → traverse (read_m c) [ x, y ] m ≡ (done (args a z), m)
+both-read c x y a z m p q = rw (p, q) refl
+
+sum-called : (bs : List Code) (p : Bool) (d : Known) (c : Code) (f x y : Operand) (a z : ℕ) (m : Machine)
+    → adds p d f ≡ true
+    → (p ≡ true → Reads_plus c m)
+    → knows d (Machine.frame m) ≡ true
+    → read_m c x m ≡ (done (int a), m)
+    → read_m c y m ≡ (done (int z), m)
+    → s_call_with (some bs) c [ f, x, y ] m ≡ (done (ready (int (word.add a z))), m)
+sum-called bs p d c (global ir.base n) x y a z m h r e ex ey =
+    rw (same_bytes-same n (bytes "+") h)
+      (ap (λ t. bind_step t (λ vs. s_builtin (some bs) (bytes "+") vs)) (both-read c x y a z m ex ey) ∙ plus-built bs a z m)
+sum-called bs p d c (global main n) x y a z m h r e ex ey =
+    let w = r (grind_qf h) in
+    let e : same_bytes n (bytes "+") ≡ true = grind_qf h in
+    rw (same_bytes-same n (bytes "+") e, w.1, w.2)
+      (ap (λ t. bind_step t (λ vs. s_builtin (some bs) (bytes "+") vs)) (both-read c x y a z m ex ey) ∙ plus-built bs a z m)
+sum-called bs p d c (ssa j) x y a z m h r e ex ey =
+    let w = adder-read p d c (ssa j) m h r e in
+    rw (w.1, w.2)
+      (ap (λ t. bind_step t (λ vs. s_builtin (some bs) (bytes "+") vs)) (both-read c x y a z m ex ey) ∙ plus-built bs a z m)
+sum-called bs p d c other x y a z m h r e ex ey = absurd cc
+
+int-sum-called : (bs : List Code) (p : Bool) (d : Known) (c : Code) (xs : List Operand) (m : Machine)
+    → int_sum p d xs ≡ true
+    → (p ≡ true → Reads_plus c m)
+    → knows d (Machine.frame m) ≡ true
+    → (n : ℕ) × (s_call_with (some bs) c xs m ≡ (done (ready (int n)), m))
+int-sum-called bs p d c [ f, x, y ] m h r e =
+    let a = int-read d c x m (grind_qf h) e in
+    let z = int-read d c y m (grind_qf h) e in
+    (word.add a.0 z.0, sum-called bs p d c f x y a.0 z.0 m (grind_qf h) r e a.1 z.1)
+int-sum-called bs p d c other m h r e = absurd cc
+
+-- The right side of an assignment that `int_rhs` accepts.
+pub int-assigned : (bs : List Code) (p : Bool) (d : Known) (c : Code) (i s : ℕ) (x : Rhs) (m : Machine)
+    → int_rhs p d x ≡ true
+    → (p ≡ true → Reads_plus c m)
+    → knows d (Machine.frame m) ≡ true
+    → (n : ℕ) × (s_step (some bs) c i (julia (ir.assign (to_slot s) x)) m ≡ (done (plain next), put_slot s (some (int n)) m))
+int-assigned bs p d c i s (ir.rhs_call xs) m h r e =
+    let w = int-sum-called bs p d c xs m h r e in
+    (w.0, ap (λ t. bind_step t (on_called (to_place (to_slot s)))) w.1)
+int-assigned bs p d c i s (ir.rhs_atom x) m h r e =
+    let w = int-read d c x m h e in
+    (w.0, ap (λ t. bind_step (map_step ready t.0, t.1) (on_called (to_place (to_slot s)))) w.1)
+
+int-called : (bs : List Code) (p : Bool) (d : Known) (c : Code) (i : ℕ) (xs : List Operand) (m : Machine)
+    → int_sum p d xs ≡ true
+    → (p ≡ true → Reads_plus c m)
+    → knows d (Machine.frame m) ≡ true
+    → (n : ℕ) × (s_step (some bs) c i (julia (ir.call xs)) m ≡ (done (plain next), put_value i (int n) m))
+int-called bs p d c i xs m h r e =
+    let w = int-sum-called bs p d c xs m h r e in
+    (w.0, ap (λ t. bind_step t (on_called (to_ssa i))) w.1)
+
+int-given : (bs : List Code) (d : Known) (c : Code) (i : ℕ) (x : Operand) (m : Machine)
+    → int_operand d x ≡ true
+    → knows d (Machine.frame m) ≡ true
+    → (n : ℕ) × (s_step (some bs) c i (julia (ir.atom x)) m ≡ (done (plain next), put_value i (int n) m))
+int-given bs d c i x m h e = let w = int-read d c x m h e in (w.0, rw (w.1) refl)
+
+adder-given : (bs : List Code) (p : Bool) (d : Known) (c : Code) (i : ℕ) (x : Operand) (m : Machine)
+    → adds p d x ≡ true
+    → (p ≡ true → Reads_plus c m)
+    → knows d (Machine.frame m) ≡ true
+    → (v : Value) × (s_step (some bs) c i (julia (ir.atom x)) m ≡ (done (plain next), put_value i v m)) × (is_adder (some v) ≡ true)
+adder-given bs p d c i x m h r e = let w = adder-read p d c x m h r e in (w.0, rw (w.1) refl, rw (w.2) refl)
+
+-- **A statement that `silent_with` accepts is silent** where `d` is known.
+pub silent-here : (bs : List Code) (p : Bool) (d : Known) (c : Code) (i : ℕ) (st : XStmt) (m : Machine)
+    → silent_with p d st ≡ true
+    → (p ≡ true → Reads_plus c m)
+    → knows d (Machine.frame m) ≡ true
+    → (v : Value) × (s_step (some bs) c i st m ≡ (done (plain next), put_value i v m))
+silent-here bs p d c i (julia (ir.call xs)) m h r e = let w = int-called bs p d c i xs m h r e in (int w.0, w.1)
+silent-here bs p d c i (julia (ir.atom x)) m h r e = elim (int_operand d x)
+    as (λ o. int_operand d x ≡ o → (v : Value) × (s_step (some bs) c i (julia (ir.atom x)) m ≡ (done (plain next), put_value i v m))) [
+  | true ↦ λ q. let w = int-given bs d c i x m q e in (int w.0, w.1)
+  | false ↦ λ q. elim (adds p d x)
+      as (λ o. adds p d x ≡ o → (v : Value) × (s_step (some bs) c i (julia (ir.atom x)) m ≡ (done (plain next), put_value i v m))) [
+    | true ↦ λ a. let w = adder-given bs p d c i x m a r e in (w.0, w.1)
+    | false ↦ λ a. silent-step bs c i (julia (ir.atom x)) (grind_qf (q, a, h)) m
+  ] refl
+] refl
+silent-here bs p d c i other m h r e = silent-step bs c i other h m
+
+-- ---- The table
+
+-- The rows that the open handlers' catch blocks start with name nothing.
+abbrev open_ok : List Known → List Handler → Bool
+open_ok r [] = true
+open_ok r (h ∷ hs) = within (before r (Handler.target h)) nothing_known && open_ok r hs
+
+open-take : (r : List Known) (hs : List Handler) (n : ℕ) → open_ok r hs ≡ true → open_ok r (take n hs) ≡ true
+open-take r hs zero h = refl
+open-take r [] (suc n) h = refl
+open-take r (x ∷ hs) (suc n) h = grind_qf (h, open-take r hs n (grind_qf h))
+
+open-snoc : (r : List Known) (hs : List Handler) (x : Handler)
+    → open_ok r hs ≡ true
+    → within (before r (Handler.target x)) nothing_known ≡ true
+    → open_ok r (hs ++ [ x ]) ≡ true
+open-snoc r [] x h t = grind_qf t
+open-snoc r (y ∷ hs) x h t = grind_qf (h, open-snoc r hs x (grind_qf h) t)
+
+open-at : (r : List Known) (hs : List Handler) (n : ℕ) (x : Handler)
+    → open_ok r hs ≡ true
+    → get_elem? hs n ≡ some x
+    → within (before r (Handler.target x)) nothing_known ≡ true
+open-at r [] n x h g = absurd cc
+open-at r (y ∷ hs) zero x h g = let e : y ≡ x = cc g in subst (λ y. within (before r (Handler.target y)) nothing_known ≡ true) e (grind_qf h)
+open-at r (y ∷ hs) (suc n) x h g = open-at r hs n x (grind_qf h) g
+
+ok-at : (p : Bool) (n v : ℕ) (r : List Known) (j : ℕ) (ss : List XStmt) (k : ℕ) (s : XStmt)
+    → all_ok p n v r j ss ≡ true
+    → get_elem? ss k ≡ some s
+    → stmt_ok p n v r (k + j) s ≡ true
+ok-at p n v r j [] k s h g = absurd cc
+ok-at p n v r j (t ∷ ss) zero s h g =
+    let e : t ≡ s = cc g in
+    let z : 0 + j ≡ j = omega in
+    rw z (subst (λ t. stmt_ok p n v r j t ≡ true) e (grind_qf h))
+ok-at p n v r j (t ∷ ss) (suc k) s h g =
+    let z : suc k + j ≡ k + suc j = omega in
+    rw z (ok-at p n v r (suc j) ss k s (grind_qf h) g)
+
+-- What the check says of the statement at `i`.
+ok-stmt : (g : Given) (c : Code) (r : List Known) (i : ℕ) (st : XStmt)
+    → check g c r ≡ true
+    → stmt_at c i ≡ some st
+    → stmt_ok (Given.plus g) (length (XCode.slotnames c)) (length (XCode.code c)) r i st ≡ true
+ok-stmt g c r zero st h a = absurd cc
+ok-stmt g c r (suc i) st h a =
+    let z : i + 1 ≡ suc i = omega in
+    subst (λ j. stmt_ok (Given.plus g) (length (XCode.slotnames c)) (length (XCode.code c)) r j st ≡ true) z
+      (ok-at (Given.plus g) (length (XCode.slotnames c)) (length (XCode.code c)) r 1 (XCode.code c) i st (grind_qf h) (sym (at-pc c i) ∙ a))
+
+-- ---- Where a step leaves the frame
+
+-- What has to hold of a step's end, `r` being the table, `n` the number of slots and `v` of values: the frame
+-- has what the next statement's row says; the places are all there; the handlers' rows say nothing.
+abbrev Onto : List Known → ℕ → Step Control → Frame → Type 0
+Onto r i (done next) fr = knows (before r (suc i)) fr ≡ true
+Onto r i (done (jump l)) fr = knows (before r l) fr ≡ true
+Onto r i (done (returned v)) fr = Unit {0}
+Onto r i (stop y) fr = Unit {0}
+
+abbrev Roomy : ℕ → ℕ → Machine → Type 0
+Roomy n v m = (leb n (length (slots m)) ≡ true) × (leb v (length (vals m)) ≡ true)
+
+abbrev Lands : List Known → ℕ → ℕ → ℕ → Step Control → Machine → Type 0
+Lands r n v i x m = Onto r i x (Machine.frame m) × Roomy n v m × (open_ok r (handlers m) ≡ true)
+
+abbrev Fits : List Known → ℕ → ℕ → ℕ → Machine → Type 0
+Fits r n v i m = (knows (before r i) (Machine.frame m) ≡ true) × Roomy n v m × (open_ok r (handlers m) ≡ true)
+
+mod _ {S : Type 0} (fa : Answers S) where
+  -- A throw is caught at a handler's target, where nothing has to be known.
+  caught-fits : (r : List Known) (n v i : ℕ) (x : Step Control) (m : Machine × S)
+      → Lands r n v i x m.0
+      → After fa (Fits r n v) i (caught i (x, m))
+  caught-fits r n v i (done next) m h = h
+  caught-fits r n v i (done (jump l)) m h = h
+  caught-fits r n v i (done (returned y)) m h = tt
+  caught-fits r n v i (stop y) m h = elim (catch_in y i m.0).0
+      as (λ q. (catch_in y i m.0).0 ≡ q → After fa (Fits r n v) i (map_step jump q, ((catch_in y i m.0).1, m.1))) [
+    | stop z ↦ λ e. tt
+    | done l ↦ λ e.
+        let c = catch-is y i m.0 l e in
+        rw (c.4) (rw (c.3) (knows-none (before r (Handler.target c.0)) (Machine.frame m.0)
+            (open-at r (handlers m.0) (length (handlers m.0) - 1) c.0 h.2 c.2)),
+          h.1, open-take r (handlers m.0) (length (handlers m.0) - 1) h.2)
+  ] refl
+
+  -- A failed write makes the told step throw; else its control is the step's own.
+  pub told-either : (k : MS Machine SControl) (ms : Machine × S)
+      → ((told_m fa k ms).0 ≡ (k (quiet_m ms.0)).0) ⊎ ((y : Exception) × ((told_m fa k ms).0 ≡ stop y))
+  unfolding told_m
+  told-either k ms = grind
+
+  mod _ (r : Code → Machine × S → Result × (Machine × S)) (bs : List Code) (t : List Known) (n v i : ℕ) where
+    plain-lands : (x : Step Control) (y : Step SControl) (m : Machine × S)
+        → (y ≡ map_step plain x) ⊎ ((z : Exception) × (y ≡ stop z))
+        → Lands t n v i x m.0
+        → Lands t n v i (bind_step (y, m) (run_control fa r (some bs))).0 (bind_step (y, m) (run_control fa r (some bs))).1.0
+    plain-lands (done c) y m (inl e) l = rw e l
+    plain-lands (stop z) y m (inl e) l = rw e l
+    plain-lands x y m (inr (z, e)) l = rw e (tt, l.1, l.2)
+
+    -- A step whose control is its own, neither call nor request.
+    told-lands : (k : MS Machine SControl) (ms : Machine × S) (x : Step Control × Machine)
+        → k (quiet_m ms.0) ≡ (map_step plain x.0, x.1)
+        → Lands t n v i x.0 x.1
+        → Lands t n v i (bind (told_m fa k) (run_control fa r (some bs)) ms).0 (bind (told_m fa k) (run_control fa r (some bs)) ms).1.0
+    unfolding told_m
+    told-lands k ms x e l =
+        plain-lands x.0 (told_m fa k ms).0 (told_m fa k ms).1
+          (elim (told-either k ms) [ | inl p ↦ inl (p ∙ ap (λ q. q.0) e) | inr w ↦ inr w ])
+          (subst (λ (q : Machine). Lands t n v i x.0 q) (sym (ap (λ q. q.1) e)) l)
+
+    -- A statement that goes on to the next, where nothing new is known.
+    moved : (c : Code) (st : XStmt) (ms : Machine × S)
+        → goes_on st ≡ true
+        → is_enter st ≡ false
+        → is_leave st ≡ false
+        → ((k : ℕ) → mem k (Known.slots (before t (suc i))) ≡ true
+          → (hits (touched st) k ≡ false) × (mem k (Known.slots (before t i)) ≡ true))
+        → sub (Known.values (before t (suc i))) (drop_place (i - 1) (Known.values (before t i))) ≡ true
+        → sub (Known.adders (before t (suc i))) (drop_place (i - 1) (Known.adders (before t i))) ≡ true
+        → Fits t n v i ms.0
+        → Lands t n v i (step_with fa r (some bs) c i st ms).0 (step_with fa r (some bs) c i st ms).1.0
+    moved c st ms g e l stays sv sa h =
+        let x = step_with fa r (some bs) c i st ms in
+        let a = beside-step fa r (some bs) i c st e l ms in
+        let j = before t (suc i) in
+        let d = before t i in
+        let one : all_are is_int (Known.slots j) (slots x.1.0) ≡ true =
+          are-all is_int (Known.slots j) (slots x.1.0) λ k m.
+            let w = stays k m in
+            ap is_int (beside-get (touched st) i ms.0 x.1.0 k a w.0) ∙ are-mem is_int (Known.slots d) (slots ms.0) k (grind_qf h.0) w.1 in
+        let two : all_are is_int (Known.values j) (vals x.1.0) ≡ true =
+          are-lost is_int (Known.values j) (Known.values d) (i - 1) (vals ms.0) (vals x.1.0) sv
+            (λ k e. beside-value (touched st) i ms.0 x.1.0 k a e) (grind_qf h.0) in
+        let three : all_are is_adder (Known.adders j) (vals x.1.0) ≡ true =
+          are-lost is_adder (Known.adders j) (Known.adders d) (i - 1) (vals ms.0) (vals x.1.0) sa
+            (λ k e. beside-value (touched st) i ms.0 x.1.0 k a e) (grind_qf h.0) in
+        let on : knows j (Machine.frame x.1.0) ≡ true = grind_qf (one, two, three) in
+        (elim x.0 as (λ y. straight y ≡ true → Onto t i y (Machine.frame x.1.0)) [
+            | done next ↦ λ s. on
+            | done (jump l) ↦ λ s. absurd (cc s)
+            | done (returned v) ↦ λ s. tt
+            | stop y ↦ λ s. tt
+          ] (straight-step_with fa r (some bs) c i st g ms),
+          (ap (λ q. leb n q.1) a ∙ h.1.0, ap (λ q. leb v q.4) a ∙ h.1.1),
+          ap (λ q. open_ok t q.2) a ∙ h.2)
+
+    -- One that only gives a value: nothing is lost but what was known of the last.
+    gave : (c : Code) (st : XStmt) (ms : Machine × S)
+        → goes_on st ≡ true
+        → is_enter st ≡ false
+        → is_leave st ≡ false
+        → touched st ≡ none
+        → within (before t (suc i)) (lose_value (i - 1) (before t i)) ≡ true
+        → Fits t n v i ms.0
+        → Lands t n v i (step_with fa r (some bs) c i st ms).0 (step_with fa r (some bs) c i st ms).1.0
+    gave c st ms g e l u w h =
+        moved c st ms g e l
+          (λ k m. (ap (λ x. hits x k) u, sub-mem (Known.slots (before t (suc i))) (Known.slots (before t i)) k (grind_qf w) m))
+          (grind_qf w) (grind_qf w) h
+
+    decide-onto : (y : Value) (l : ℕ) (fr : Frame)
+        → knows (before t (suc i)) fr ≡ true
+        → knows (before t l) fr ≡ true
+        → Onto t i (decide y l) fr
+    decide-onto (bool true) l fr a z = a
+    decide-onto (bool false) l fr a z = z
+    decide-onto other l fr a z = tt
+
+    -- An `Int64` assigned: the slot is one that is there, and holds it.
+    assigned-lands : (s z : ℕ) (m : Machine)
+        → within (before t (suc i)) (add_slot (s - 1) (lose_value (i - 1) (before t i))) ≡ true
+        → ltb (s - 1) n ≡ true
+        → Fits t n v i m
+        → Lands t n v i (done next) (put_slot s (some (int z)) m)
+    assigned-lands s z m a b h =
+        let j = before t (suc i) in
+        let d = before t i in
+        let here : ltb (s - 1) (length (slots m)) ≡ true = grind (b, h.1.0) in
+        let one = are-put is_int (Known.slots j) (Known.slots d) (s - 1) (slots m) (some (int z)) (grind_qf a) here refl (grind_qf h.0) in
+        let two = are-lost is_int (Known.values j) (Known.values d) (i - 1) (vals m) (vals m) (grind_qf a) (λ k e. refl) (grind_qf h.0) in
+        let three = are-lost is_adder (Known.adders j) (Known.adders d) (i - 1) (vals m) (vals m) (grind_qf a) (λ k e. refl) (grind_qf h.0) in
+        (grind_qf (one, two, three), (rw (length-set (slots m) (s - 1) (some (int z))) h.1.0, h.1.1), h.2)
+
+    -- An `Int64` given as statement `i`'s value.
+    int-lands : (z : ℕ) (m : Machine)
+        → within (before t (suc i)) (add_value (i - 1) (before t i)) ≡ true
+        → ltb (i - 1) v ≡ true
+        → Fits t n v i m
+        → Lands t n v i (done next) (put_value i (int z) m)
+    int-lands z m a b h =
+        let j = before t (suc i) in
+        let d = before t i in
+        let here : ltb (i - 1) (length (vals m)) ≡ true = grind (b, h.1.1) in
+        let one = are-sub is_int (Known.slots j) (Known.slots d) (slots m) (grind_qf a) (grind_qf h.0) in
+        let two = are-put is_int (Known.values j) (Known.values d) (i - 1) (vals m) (some (int z)) (grind_qf a) here refl (grind_qf h.0) in
+        let three = are-lost is_adder (Known.adders j) (Known.adders d) (i - 1) (vals m) (set (vals m) (i - 1) (some (int z))) (grind_qf a)
+          (λ k e. set-other (vals m) (i - 1) (some (int z)) k e) (grind_qf h.0) in
+        (grind_qf (one, two, three), (h.1.0, rw (length-set (vals m) (i - 1) (some (int z))) h.1.1), h.2)
+
+    -- Base's `+` given so.
+    adder-lands : (y : Value) (m : Machine)
+        → is_adder (some y) ≡ true
+        → within (before t (suc i)) (add_adder (i - 1) (before t i)) ≡ true
+        → ltb (i - 1) v ≡ true
+        → Fits t n v i m
+        → Lands t n v i (done next) (put_value i y m)
+    adder-lands y m w a b h =
+        let j = before t (suc i) in
+        let d = before t i in
+        let here : ltb (i - 1) (length (vals m)) ≡ true = grind (b, h.1.1) in
+        let one = are-sub is_int (Known.slots j) (Known.slots d) (slots m) (grind_qf a) (grind_qf h.0) in
+        let two = are-lost is_int (Known.values j) (Known.values d) (i - 1) (vals m) (set (vals m) (i - 1) (some y)) (grind_qf a)
+          (λ k e. set-other (vals m) (i - 1) (some y) k e) (grind_qf h.0) in
+        let three = are-put is_adder (Known.adders j) (Known.adders d) (i - 1) (vals m) (some y) (grind_qf a) here w (grind_qf h.0) in
+        (grind_qf (one, two, three), (h.1.0, rw (length-set (vals m) (i - 1) (some y)) h.1.1), h.2)
+
+    -- **A statement leaves the frame as the table says,** whatever it calls.
+    fits-step : (p : Bool) (c : Code) (st : XStmt) (ms : Machine × S)
+        → stmt_ok p n v t i st ≡ true
+        → (p ≡ true → Reads_plus c (quiet_m ms.0))
+        → Fits t n v i ms.0
+        → Lands t n v i (step_with fa r (some bs) c i st ms).0 (step_with fa r (some bs) c i st ms).1.0
+    fits-step p c (julia (ir.goto l)) ms okay rd h =
+        told-lands (s_step (some bs) c i (julia (ir.goto l))) ms (done (jump l), quiet_m ms.0) refl
+          (knows-sub (before t l) (before t i) (Machine.frame ms.0) okay h.0, h.1, h.2)
+    fits-step p c (julia (ir.gotoifnot y l)) ms okay rd h =
+        told-lands (s_step (some bs) c i (julia (ir.gotoifnot y l))) ms (local_step (some bs) c i (ir.gotoifnot y l) (quiet_m ms.0)) refl
+          (elim (read_m c y (quiet_m ms.0)).0
+             as (λ x. Lands t n v i (bind_step (x, quiet_m ms.0) (λ v. branch v l)).0 (bind_step (x, quiet_m ms.0) (λ v. branch v l)).1) [
+             | done y ↦ (decide-onto y l (Machine.frame ms.0) (knows-sub (before t (suc i)) (before t i) (Machine.frame ms.0) (grind_qf okay) h.0)
+                 (knows-sub (before t l) (before t i) (Machine.frame ms.0) (grind_qf okay) h.0), h.1, h.2)
+             | stop z ↦ (tt, h.1, h.2)
+           ])
+    fits-step p c (julia (ir.ret y)) ms okay rd h =
+        told-lands (s_step (some bs) c i (julia (ir.ret y))) ms (local_step (some bs) c i (ir.ret y) (quiet_m ms.0)) refl
+          (elim (read_m c y (quiet_m ms.0)).0
+             as (λ x. Lands t n v i (bind_step {B = Control} (x, quiet_m ms.0) (λ v m. (done (returned v), m))).0
+                   (bind_step {B = Control} (x, quiet_m ms.0) (λ v m. (done (returned v), m))).1) [
+             | done y ↦ (tt, h.1, h.2)
+             | stop z ↦ (tt, h.1, h.2)
+           ])
+    fits-step p c (julia (ir.enter l)) ms okay rd h =
+        let j = before t (suc i) in
+        let d = before t i in
+        let x = some (int (length (excs ms.0))) in
+        let one = are-sub is_int (Known.slots j) (Known.slots d) (slots ms.0) (grind_qf okay) (grind_qf h.0) in
+        let two = are-lost is_int (Known.values j) (Known.values d) (i - 1) (vals ms.0) (set (vals ms.0) (i - 1) x) (grind_qf okay)
+          (λ k e. set-other (vals ms.0) (i - 1) x k e) (grind_qf h.0) in
+        let three = are-lost is_adder (Known.adders j) (Known.adders d) (i - 1) (vals ms.0) (set (vals ms.0) (i - 1) x) (grind_qf okay)
+          (λ k e. set-other (vals ms.0) (i - 1) x k e) (grind_qf h.0) in
+        told-lands (s_step (some bs) c i (julia (ir.enter l))) ms (local_step (some bs) c i (ir.enter l) (quiet_m ms.0)) refl
+          (grind_qf (one, two, three), (h.1.0, rw (length-set (vals ms.0) (i - 1) x) h.1.1),
+            open-snoc t (handlers ms.0) _ h.2 (grind_qf okay))
+    fits-step p c (julia (ir.leave hs)) ms okay rd h =
+        let j = before t (suc i) in
+        let d = before t i in
+        let one = are-sub is_int (Known.slots j) (Known.slots d) (slots ms.0) (grind_qf okay) (grind_qf h.0) in
+        let two = are-lost is_int (Known.values j) (Known.values d) (i - 1) (vals ms.0) (vals ms.0) (grind_qf okay) (λ k e. refl) (grind_qf h.0) in
+        let three = are-lost is_adder (Known.adders j) (Known.adders d) (i - 1) (vals ms.0) (vals ms.0) (grind_qf okay) (λ k e. refl) (grind_qf h.0) in
+        told-lands (s_step (some bs) c i (julia (ir.leave hs))) ms (local_step (some bs) c i (ir.leave hs) (quiet_m ms.0)) refl
+          (grind_qf (one, two, three), h.1, open-take t (handlers ms.0) (length (handlers ms.0) - length hs) h.2)
+    fits-step p c (julia (ir.newvar s)) ms okay rd h =
+        let d = Known.slots (before t i) in
+        moved c (julia (ir.newvar s)) ms refl refl refl
+          (λ k m. mem-drop (s - 1) d k (sub-mem (Known.slots (before t (suc i))) (drop_place (s - 1) d) k (grind_qf okay) m))
+          (grind_qf okay) (grind_qf okay) h
+    fits-step p c (julia (ir.assign (to_slot s) x)) ms okay rd h =
+        let st = julia (ir.assign (to_slot s) x) in
+        let d = before t i in
+        let e = lose_value (i - 1) d in
+        elim (int_rhs p d x && ltb (s - 1) n)
+            as (λ q. (int_rhs p d x && ltb (s - 1) n) ≡ q
+              → within (before t (suc i)) (cond q (add_slot (s - 1) e) (lose_slot (s - 1) e)) ≡ true
+              → Lands t n v i (step_with fa r (some bs) c i st ms).0 (step_with fa r (some bs) c i st ms).1.0) [
+          | true ↦ λ e a.
+              let w = int-assigned bs p d c i s x (quiet_m ms.0) (grind_qf e) rd h.0 in
+              told-lands (s_step (some bs) c i st) ms (done next, put_slot s (some (int w.0)) (quiet_m ms.0)) w.1
+                (assigned-lands s w.0 (quiet_m ms.0) a (grind_qf e) h)
+          | false ↦ λ e a. moved c st ms refl refl refl
+              (λ k m. mem-drop (s - 1) (Known.slots d) k
+                (sub-mem (Known.slots (before t (suc i))) (drop_place (s - 1) (Known.slots d)) k (grind_qf a) m))
+              (grind_qf a) (grind_qf a) h
+        ] refl okay
+    fits-step p c (julia (ir.call xs)) ms okay rd h =
+        let st = julia (ir.call xs) in
+        let d = before t i in
+        elim (int_sum p d xs && ltb (i - 1) v)
+            as (λ q. (int_sum p d xs && ltb (i - 1) v) ≡ q
+              → within (before t (suc i)) (cond q (add_value (i - 1) d) (lose_value (i - 1) d)) ≡ true
+              → Lands t n v i (step_with fa r (some bs) c i st ms).0 (step_with fa r (some bs) c i st ms).1.0) [
+          | true ↦ λ e a.
+              let w = int-called bs p d c i xs (quiet_m ms.0) (grind_qf e) rd h.0 in
+              told-lands (s_step (some bs) c i st) ms (done next, put_value i (int w.0) (quiet_m ms.0)) w.1
+                (int-lands w.0 (quiet_m ms.0) a (grind_qf e) h)
+          | false ↦ λ e a. gave c st ms refl refl refl refl a h
+        ] refl okay
+    fits-step p c (julia (ir.atom x)) ms okay rd h =
+        let st = julia (ir.atom x) in
+        let d = before t i in
+        let j = before t (suc i) in
+        elim (int_operand d x && ltb (i - 1) v)
+            as (λ q. (int_operand d x && ltb (i - 1) v) ≡ q
+              → within j (cond q (add_value (i - 1) d)
+                  (cond (adds p d x && ltb (i - 1) v) (add_adder (i - 1) d) (lose_value (i - 1) d))) ≡ true
+              → Lands t n v i (step_with fa r (some bs) c i st ms).0 (step_with fa r (some bs) c i st ms).1.0) [
+          | true ↦ λ e a.
+              let w = int-given bs d c i x (quiet_m ms.0) (grind_qf e) h.0 in
+              told-lands (s_step (some bs) c i st) ms (done next, put_value i (int w.0) (quiet_m ms.0)) w.1
+                (int-lands w.0 (quiet_m ms.0) a (grind_qf e) h)
+          | false ↦ λ e. elim (adds p d x && ltb (i - 1) v)
+              as (λ q. (adds p d x && ltb (i - 1) v) ≡ q
+                → within j (cond q (add_adder (i - 1) d) (lose_value (i - 1) d)) ≡ true
+                → Lands t n v i (step_with fa r (some bs) c i st ms).0 (step_with fa r (some bs) c i st ms).1.0) [
+            | true ↦ λ e a.
+                let w = adder-given bs p d c i x (quiet_m ms.0) (grind_qf e) rd h.0 in
+                told-lands (s_step (some bs) c i st) ms (done next, put_value i w.0 (quiet_m ms.0)) w.1
+                  (adder-lands w.0 (quiet_m ms.0) w.2 a (grind_qf e) h)
+            | false ↦ λ e a. gave c st ms refl refl refl refl a h
+          ] refl
+        ] refl okay
+    fits-step p c (julia (ir.assign (to_global g y) x)) ms okay rd h =
+        gave c (julia (ir.assign (to_global g y) x)) ms refl refl refl refl okay h
+    fits-step p c (julia st) ms okay rd h = gave c (julia st) ms refl refl refl refl okay h
+
+-- ---- A body entered
+
+room : (vals : List Value) (n : ℕ)
+    → leb n (length (map some vals ++ replicate {A = Option Value} (n - length vals) none)) ≡ true
+room vals n =
+    let gap : Option Value = none in
+    let wrap : Value → Option Value = some in
+    grind (length-append (map some vals) (replicate {A = Option Value} (n - length vals) none),
+      length-map vals wrap, length-replicate (n - length vals) gap)
+
+-- A callee's frame has a slot for each name of its body, a value for each statement, and no handler.
+abbrev roomy : List Code → ℕ → Frame → Bool
+roomy bs zero fr = true
+roomy bs (suc j) fr = elim (get_elem? bs j) [
+  | none ↦ true
+  | some b ↦ leb (length (XCode.slotnames b)) (length (Frame.slots fr))
+      && (leb (length (XCode.code b)) (length (Frame.values fr)) && fresh (suc j) fr)
+]
+
+roomy-s_apply : (bs : List Code) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine)
+    → entering (roomy bs) (s_apply (some bs) dl fv vs m).0 ≡ true
+roomy-s_apply bs dl fv vs m =
+    let gap : Option Value = none in
+    grind (room, λ (n : ℕ). length-replicate n gap)
+
+roomy-s_step : (bs : List Code) (c : Code) (i : ℕ) (st : XStmt) (m : Machine)
+    → calling (roomy bs) (s_step (some bs) c i st m).0 ≡ true
+roomy-s_step bs = entered-s_step (roomy bs) (some bs) (roomy-s_apply bs)
+
+gives-calls : (P : ℕ → Frame → Bool) (r : Step SControl)
+    → calling P r ≡ true
+    → Gives (λ x. calling P (done x) ≡ true) r
+gives-calls P (done x) h = h
+gives-calls P (stop y) h = tt
+
+-- ---- The property
+
+-- What the bodies may take for granted, a table for each, and a property from outside.
+mod _ (G : Code → Given) (table : Code → List Known) (J : Along) where
+  -- **`J`, and the frame as the table says:** the known places hold an `Int64` or `+`, every place is there, and an
+  -- open handler leads to where nothing is known.
+  abbrev pub Here : Along
+  Here bs c i m = J bs c i m × Fits (table c) (length (XCode.slotnames c)) (length (XCode.code c)) i m
+
+  -- Main's `+` reads as Base's where a body takes that for granted.
+  abbrev pub Reads : Type 0
+  Reads = (bs : List Code) (c : Code) (i : ℕ) (m : Machine)
+      → J bs c i m
+      → Given.plus (G c) ≡ true
+      → Reads_plus c m
+
+  -- A call gives an `Int64` in each place that the body takes for granted.
+  abbrev pub Fills : {S : Type 0} → Answers S → List Code → Type 0
+  Fills {S} fa bs = (c : Code) (i : ℕ) (st : XStmt) (m : Machine × S)
+      → stmt_at c i ≡ some st
+      → Here bs c i m.0
+      → (j : ℕ) (fr : Frame) (dst : Dest) (n : Machine × S) (b : Code)
+      → told_m fa (s_step (some bs) c i st) m ≡ (done (s_call (suc j) fr dst), n)
+      → get_elem? bs j ≡ some b
+      → all_are is_int (Given.entry (G b)) (Frame.slots fr) ≡ true
+
+  both-after : {S : Type 0} (fa : Answers S) (I H : ℕ → Machine → Type 0) (i : ℕ) (x : Step Control × (Machine × S))
+      → After fa I i x
+      → After fa H i x
+      → After fa (λ i m. I i m × H i m) i x
+  both-after fa I H i (done next, m) a z = (a, z)
+  both-after fa I H i (done (jump l), m) a z = (a, z)
+  both-after fa I H i (done (returned v), m) a z = tt
+  both-after fa I H i (stop y, m) a z = tt
+
+  -- **Every step keeps it.**
+  pub ints-kept : (checked : (c : Code) → check (G c) c (table c) ≡ true) (reads : Reads) (bs : List Code) (S : Type 0) (fa : Answers S)
+      → Keeps_from fa Here J bs
+      → Fills fa bs
+      → Keeps fa Here bs
+  ints-kept checked reads bs S fa K fills = record {
+    quiet = λ c i m h. (K.quiet c i m h, h.1);
+    onward = λ k f c i st m a h.
+      let r = runner fa (some bs) k f in
+      let x = step_with fa r (some bs) c i st m in
+      let n = length (XCode.slotnames c) in
+      let v = length (XCode.code c) in
+      both-after fa (J bs c) (Fits (table c) n v) i (caught i x) (K.onward k f c i st m a h)
+        (caught-fits fa (table c) n v i x.0 x.1
+          (fits-step fa r bs (table c) n v i (Given.plus (G c)) c st m (ok-stmt (G c) c (table c) i st (checked c) a)
+            (reads bs c i (quiet_m m.0) (K.quiet c i m.0 h)) h.1));
+    enters = λ c i st m a h j fr dst n b e g.
+      let q = told_m-gives (λ x. calling (roomy bs) (done x) ≡ true) fa (s_step (some bs) c i st) m
+        (λ u. gives-calls (roomy bs) (s_step (some bs) c i st u).0 (roomy-s_step bs c i st u)) in
+      let w : roomy bs (suc j) fr ≡ true = subst (λ x. Gives (λ x. calling (roomy bs) (done x) ≡ true) x) (ap (λ x. x.0) e) q in
+      (K.enters c i st m a h j fr dst n b e g,
+        (knows-sub (before (table b) 1) (entering_with (G b)) fr (grind_qf (checked b)) (grind_qf (fills c i st m a h j fr dst n b e g)),
+          (grind_qf (w, g), grind_qf (w, g)), no-handlers (table b) fr j (grind_qf (w, g))));
+  }
+    where
+      no-handlers : (t : List Known) (fr : Frame) (j : ℕ) → fresh (suc j) fr ≡ true → open_ok t (Frame.handlers fr) ≡ true
+      no-handlers t fr j h = grind_qf (h)
+
+  -- The start of the run: nothing given, so nothing known.
+  pub ints-begin : (checked : (c : Code) → check (G c) c (table c) ≡ true) (bs : List Code) (top : Code) (p : Process)
+      → J bs top 1 (entry top p)
+      → Given.entry (G top) ≡ []
+      → Here bs top 1 (entry top p)
+  ints-begin checked bs top p h e =
+      let n = length (XCode.slotnames top) in
+      let v = length (XCode.code top) in
+      let gap : Option Value = none in
+      (h, (knows-none (before (table top) 1) (Machine.frame (entry top p))
+          (subst (λ d. within (before (table top) 1) (record { slots = d; values = []; adders = [] }) ≡ true) e (grind_qf (checked top))),
+        (grind (length-replicate n gap), grind (length-replicate v gap)), refl))
+
+-- The search's table passes the check, whatever it finds.
+none-ok : (p : Bool) (n v i : ℕ) (ss : List XStmt) → all_ok p n v [] i ss ≡ true
+none-ok p n v i [] = refl
+none-ok p n v i (s ∷ ss) = grind_qf (one s, none-ok p n v (suc i) ss)
+  where
+    one : (s : XStmt) → stmt_ok p n v [] i s ≡ true
+    one (julia (ir.goto l)) = grind
+    one (julia (ir.gotoifnot c l)) = grind
+    one (julia (ir.ret y)) = refl
+    one (julia (ir.enter l)) = grind
+    one other = grind
+
+settled-ok : (k : ℕ) (g : Given) (x : XCode) (r : List Known) → check g x (settle k g x r) ≡ true
+settled-ok zero g x r = grind_qf (none-ok (Given.plus g) (length (XCode.slotnames x)) (length (XCode.code x)) 1 (XCode.code x))
+settled-ok (suc k) g x r =
+    grind_qf (settled-ok k g x (sweep (Given.plus g) (length (XCode.slotnames x)) (length (XCode.code x)) 1 (XCode.code x) r))
+
+pub known-checked : (g : Given) (x : XCode) → check g x (known_ints g x) ≡ true
+known-checked g x = settled-ok _ g x _

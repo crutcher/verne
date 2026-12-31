@@ -5,7 +5,10 @@
 #
 # It copies them into a standalone AnTT project under build/specdev, with a stand-in for the types
 # that Rattle generates from each crate (`Rattle.lexer.types`, `Rattle.syntax.types`): a data type for
-# each `pub enum`, a record for each `pub struct`, and the constant tables of each file. The Bazel build is the verdict, and this is only a faster loop.
+# each `pub enum`, a record for each `pub struct`, and the constant tables of each file. The part of Rattle's
+# core library that their lemmas use (`Lemmas.Unsafe.Elements`) is copied from the Rattle checkout, with
+# the two definitions it imports extracted from the checkout's own sources. The Bazel build is the
+# verdict, and this is only a faster loop.
 
 set -euo pipefail
 . "$(dirname "$0")/caller_root.sh"
@@ -19,7 +22,48 @@ mkdir -p "$project/src/unicode" "$project/src/utf8" "$project/src/lexer" "$proje
 cat > "$project/antt-project.json" <<JSON
 {"name": "Rattle", "mounts": {"std": "$rattle/antt/lib", "native": "$rattle/antt/lib/native", "text": "$rattle/antt/lib/native-text"}, "native-extensions": ["nat", "char", "string"]}
 JSON
-printf 'pub mod facts\npub mod unicode\npub mod utf8\npub mod lexer\npub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
+printf 'pub mod core\npub mod facts\npub mod unicode\npub mod utf8\npub mod lexer\npub mod syntax\npub mod Try\n' > "$project/src/Lib.antt"
+
+# `Rattle.core`, as much of it as the crates' lemmas use (#235, #591, #761): `Lemmas.Unsafe.Elements`,
+# copied from the Rattle checkout, and the two definitions it imports, `Each` and `Steps`, extracted from
+# the checkout's sources. So a move of the Rattle pin brings them along, and if Rattle moves or renames
+# them, this fails and says where to look. (The core library itself needs Rattle's logic, which AnTT
+# alone doesn't load.) `Traits.Cmp` is empty: the lexer's impls import it and use nothing from it, and a
+# name used from it would fail the check; a lemma that imports it is left out, below.
+core=$project/src/core/specs
+mkdir -p "$core/Lemmas/Unsafe" "$core/Sequences" "$core/Traits"
+echo 'pub mod specs' > "$project/src/core.antt"
+printf 'pub mod Lemmas\npub mod Sequences\npub mod Traits\n' > "$core.antt"
+echo 'pub mod Unsafe' > "$core/Lemmas.antt"
+echo 'pub mod Elements' > "$core/Lemmas/Unsafe.antt"
+echo 'pub mod Array' > "$core/Sequences.antt"
+echo 'pub mod Cmp' > "$core/Traits.antt"
+echo '-- Made by tools/shell/spec_check.sh: the lexer'"'"'s impls import this module, and use nothing from it.' > "$core/Traits/Cmp.antt"
+cp "$rattle/rattle/library/core/specs/Lemmas/Unsafe/Elements.antt" "$core/Lemmas/Unsafe/Elements.antt"
+python3 - "$rattle/rattle" "$core/Sequences/Array.antt" <<'PY'
+import pathlib, sys
+rattle, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+
+def block(path, start):
+    """The lines of the definition that starts with `start`, to the next blank line."""
+    lines = (rattle / path).read_text().split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith(start):
+            j = i
+            while j < len(lines) and lines[j].strip():
+                j += 1
+            return lines, i, lines[i:j]
+    sys.exit(f"spec_check.sh: `{start.strip()}` isn't in {rattle / path} any more: Rattle moved it, so this needs updating")
+
+_, _, each = block("logic/generated/src/Logic/Shown.antt", "abbrev pub Each ")
+lines, at, steps = block("library/core/specs/Sequences/Array.antt", "  abbrev pub Steps ")
+header = next((l for l in reversed(lines[:at]) if l.startswith("mod _")), None)
+if header is None:
+    sys.exit("spec_check.sh: `Steps`' parameters (`mod _ …`) aren't in Rattle's Array.antt any more")
+out.write_text("-- Made by tools/shell/spec_check.sh: `Each` and `Steps`, extracted from the Rattle checkout.\n"
+               "from std.List use List, [], ◌∷◌\nfrom std.Logic use Lift\n\n"
+               + "\n".join(each) + "\n\n" + header + "\n" + "\n".join(steps) + "\n")
+PY
 [ -f "$project/Try.antt" ] && cp "$project/Try.antt" "$project/src/Try.antt" || echo '-- Texts to evaluate go here.' > "$project/src/Try.antt"
 # Each crate's types, the lexer's first: the parser's may name them.
 python3 - "$root" "$project/src" <<'PY'
@@ -96,14 +140,51 @@ for crate in ("unicode", "utf8", "lexer", "syntax"):
             print(f"abbrev pub {file.stem}-{name} : List ℕ")
             print(f"{file.stem}-{name} = [ {numbers} ]")
 PY
-# Lemmas left out so far, across the crates: a later crate's lemma that imports one goes too (#778).
+# A lemma that leans on a part of Rattle's own library (`Rattle.core`, `RattleGenerated`) that isn't set
+# up above can't be checked by AnTT alone: `leave_out LEMMAS LABEL` leaves it out of the directory LEMMAS
+# (and its index LEMMAS.antt), and says so when LABEL is given. The specs, which the spec tools evaluate,
+# don't need the lemmas; Bazel checks them. So is a lemma that uses one left out, in this crate or one
+# before it (`gone`, #778), until none is left to leave out.
 gone=""
+# The parts of `Rattle.core` set up above: a lemma that imports only these stays.
+provided='^(from|use) Rattle\.core\.specs\.(Lemmas\.Unsafe\.Elements|Sequences\.Array) '
+leave_out() {
+  local lemmas=$1 label=${2:-} pattern lemma name left
+  while true; do
+    pattern='^(from|use) (Rattle\.core\.|RattleGenerated)'
+    [ -n "$gone" ] && pattern="$pattern|Lemmas\.(${gone#|})( |$)"
+    left=""
+    for lemma in "$lemmas"/*.antt; do
+      [ -e "$lemma" ] || continue
+      if [ -n "$(grep -E "$pattern" "$lemma" | grep -vE "$provided")" ]; then
+        name=$(basename "$lemma" .antt)
+        rm "$lemma"
+        sed -i "/^pub mod $name\$/d" "$lemmas.antt"
+        [ -z "$label" ] || echo "note: $label's lemmas/$name.antt is left out: it uses Rattle's core library, or a lemma that does (Bazel checks it)"
+        left="$left|$name"
+        gone="$gone|$name"
+      fi
+    done
+    [ -z "$left" ] && break
+  done
+}
+
+# The facts crate's lemmas, first: the others import them (`Rattle.facts.specs.Lemmas`).
+mkdir -p "$project/src/facts/specs"
+printf 'pub mod specs\n' > "$project/src/facts.antt"
+printf 'pub mod Lemmas\n' > "$project/src/facts/specs.antt"
+facts="$root/$(bun "$root/tools/typescript/src/crate_dirs.ts" facts)"
+cp -r "$facts/lemmas" "$project/src/facts/specs/Lemmas"
+cp "$facts/specs/Lemmas.antt" "$project/src/facts/specs/Lemmas.antt"
+leave_out "$project/src/facts/specs/Lemmas"
+
 for crate in unicode utf8 lexer syntax; do
   printf 'pub mod types\npub mod specs\n' > "$project/src/$crate.antt"
   cp -r "$root/$(bun "$root/tools/typescript/src/crate_dirs.ts" "$crate")/specs" "$project/src/$crate/specs"
   mv "$project/src/$crate/specs/Lib.antt" "$project/src/$crate/specs.antt"
-  # `Impls.antt` holds a crate's trait impls' specs, which Rattle loads beside the module tree, not in it.
-  rm -f "$project/src/$crate/specs/Impls.antt"
+  # `Impls.antt` holds a crate's trait impls' specs. Rattle finds it by its name, so no `mod` line lists
+  # it; AnTT alone needs one (#591).
+  [ ! -f "$project/src/$crate/specs/Impls.antt" ] || echo 'pub mod Impls' >> "$project/src/$crate/specs.antt"
   # `Allows.antt` is the crate's limits (#950), in Rattle's own vocabulary (`RattleDescriptions`), which
   # only the Rattle compiler has: the spec tools leave it out.
   rm -f "$project/src/$crate/specs/Allows.antt"
@@ -111,43 +192,7 @@ for crate in unicode utf8 lexer syntax; do
   # A crate without lemmas (`unicode`) has no `lemmas/` to copy.
   lemmas="$root/$(bun "$root/tools/typescript/src/crate_dirs.ts" "$crate")/lemmas"
   [ -d "$lemmas" ] && cp -r "$lemmas" "$project/src/$crate/specs/Lemmas"
-  # A lemma that leans on Rattle's own library (`Rattle.core`) can't be checked by AnTT alone: leave it
-  # out, and say so. The specs, which the spec tools evaluate, don't need the lemmas; Bazel checks them.
-  # So is a lemma that uses one left out, until none is left to leave out.
-  pattern='^from Rattle\.core\.'
-  [ -n "$gone" ] && pattern="^from Rattle\.core\.|Lemmas\.(${gone#|})( |$)"
-  while true; do
-    left=""
-    for lemma in "$project/src/$crate/specs/Lemmas"/*.antt; do
-      [ -e "$lemma" ] || continue
-      if grep -qE "$pattern" "$lemma"; then
-        name=$(basename "$lemma" .antt)
-        rm "$lemma"
-        sed -i "/^pub mod $name\$/d" "$project/src/$crate/specs/Lemmas.antt"
-        echo "note: $crate's lemmas/$name.antt is left out: it uses Rattle's core library, or a lemma that does (Bazel checks it)"
-        left="$left|$name"
-        gone="$gone|$name"
-      fi
-    done
-    [ -z "$left" ] && break
-    pattern="^from Rattle\.core\.|Lemmas\.(${gone#|})( |$)"
-  done
-done
-
-# The facts crate's lemmas, which the others import (`Rattle.facts.specs.Lemmas`): only the ones that
-# AnTT alone can check, as for the crates above.
-mkdir -p "$project/src/facts/specs"
-printf 'pub mod specs\n' > "$project/src/facts.antt"
-printf 'pub mod Lemmas\n' > "$project/src/facts/specs.antt"
-facts="$root/$(bun "$root/tools/typescript/src/crate_dirs.ts" facts)"
-cp -r "$facts/lemmas" "$project/src/facts/specs/Lemmas"
-cp "$facts/specs/Lemmas.antt" "$project/src/facts/specs/Lemmas.antt"
-for lemma in "$project/src/facts/specs/Lemmas"/*.antt; do
-  if grep -qE '^from (Rattle\.core\.|RattleGenerated)' "$lemma"; then
-    name=$(basename "$lemma" .antt)
-    rm "$lemma"
-    sed -i "/^pub mod $name\$/d" "$project/src/facts/specs/Lemmas.antt"
-  fi
+  leave_out "$project/src/$crate/specs/Lemmas" "$crate"
 done
 
 cd "$project"

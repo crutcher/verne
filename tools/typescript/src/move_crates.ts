@@ -14,6 +14,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
+import { pySuffix as suffix } from "../lib/pyrepr.ts";
 import { isDir, ROOT, SPACE, WORD } from "../lib/toolkit.ts";
 import { tracked } from "../lib/repo.ts";
 
@@ -75,12 +76,6 @@ export function rename(text: string, names: string[], group: string): string {
     "gu",
   );
   return text.replace(pattern, (_all: string, slashes: string | undefined, name: string) => `${slashes ?? ""}crates/${group}/${name}`);
-}
-
-/** Python's `Path.suffix`: from the name's last dot, unless the name starts or ends there. */
-function suffix(name: string): string {
-  const i = name.lastIndexOf(".");
-  return i > 0 && i < name.length - 1 ? name.slice(i) : "";
 }
 
 /** Whether a tracked file is one the move rewrites: a text kind, and not a Python tool's test (data). */

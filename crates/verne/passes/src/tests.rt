@@ -1,0 +1,490 @@
+//! `tail_at` on the shapes of RFC 13's `lowered.out`, as Verne lowers them: the adjacent pair, a join then
+//! moves through SSA values (tail); a call then another call, a value through a slot (not yet a carrier,
+//! #1697), a `leave`, a `GotoIfNot`, a global store, a cycle of `goto`s (not tail).
+
+use super::defined::check;
+use super::{accepts, defined_slots, free_check, free_mark, free_reads, infer, link, nothrow_check, pinned_mark, pinned_reads, prepare, require, tail_at, tail_sites, valid_at};
+use eval::eval_ir::run_program;
+use eval::store;
+use eval::process::start;
+use base::values::Value;
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+use semantics::phases::Analysis;
+use semantics::profile::reference;
+use xir::{embed, Effect, Facts, Reading, XCode, XStmt};
+
+fn name(b: u8) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.push(b);
+    v
+}
+
+fn code(stmts: Vec<Stmt>) -> XCode {
+    let mut out = Vec::new();
+    for s in stmts {
+        out.push(XStmt::Julia(s));
+    }
+    XCode { code: out, slotnames: Vec::new(), nargs: 1, isva: false, site: None, facts: Facts::none() }
+}
+
+/// `f(x)`'s operands: the callee `f`, then slot 2.
+fn f_of(x: Operand) -> Vec<Operand> {
+    let mut v = Vec::new();
+    v.push(Operand::Global(Module::Main, name(b'f')));
+    v.push(x);
+    v
+}
+
+#[test]
+#[partial]
+fn shapes_of_lowered_out() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // `f(n) = n == 0 ? 0 : f(n - 1)`: `%1 = f(_2); return %1`, the adjacent pair.
+        let adjacent = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::Ret(Operand::Ssa(1))]);
+        expect_that_pure!(log, tail_sites(&adjacent), eq(vec![1]));
+        // `k(n) = (x = k2(n); x)`: `x = f(_2); %2 = x; return %2`, a slot, then a read: a slot is not yet a
+        // carrier (a frame too short for it would lose its write, #1697), so not tail.
+        let slot = code(vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(f_of(Operand::Slot(2)))),
+            Stmt::Atom(Operand::Slot(3)),
+            Stmt::Ret(Operand::Ssa(2)),
+        ]);
+        expect_that_pure!(log, tail_sites(&slot), eq(Vec::new()));
+        // A join: `goto 3` on one side, then moves through SSA values to the return.
+        let join = code(vec![
+            Stmt::Call(f_of(Operand::Slot(2))),
+            Stmt::Goto(3),
+            Stmt::Atom(Operand::Ssa(1)),
+            Stmt::Atom(Operand::Ssa(3)),
+            Stmt::Ret(Operand::Ssa(4)),
+        ]);
+        expect_that_pure!(log, tail_sites(&join), eq(vec![1]));
+        // `1 + f(n - 1)`: the call's value is used by another call: not tail; the `+` is.
+        let mut plus = Vec::new();
+        plus.push(Operand::Global(Module::Base, name(b'+')));
+        plus.push(Operand::Literal(Value::Int(1)));
+        plus.push(Operand::Ssa(1));
+        let nontail = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::Call(plus), Stmt::Ret(Operand::Ssa(2))]);
+        expect_that_pure!(log, tail_sites(&nontail), eq(vec![2]));
+        // A `leave` between the call and its return (inside a `try`): not tail.
+        let tried = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::Leave(vec![Operand::Ssa(1)]), Stmt::Ret(Operand::Ssa(1))]);
+        expect_that_pure!(log, tail_sites(&tried), eq(Vec::new()));
+        // A return of something else, and a `GotoIfNot`: not tail.
+        let other = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, tail_sites(&other), eq(Vec::new()));
+        let branch = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::GotoIfNot(Operand::Ssa(1), 3), Stmt::Ret(Operand::Ssa(1))]);
+        expect_that_pure!(log, tail_sites(&branch), eq(Vec::new()));
+        // A global store of the value: not tail.
+        let global = code(vec![
+            Stmt::Call(f_of(Operand::Slot(2))),
+            Stmt::Assign(Target::ToGlobal(Module::Main, name(b'g')), Rhs::Atom(Operand::Ssa(1))),
+            Stmt::Ret(Operand::Ssa(1)),
+        ]);
+        expect_that_pure!(log, tail_sites(&global), eq(Vec::new()));
+        // A cycle of `goto`s after the call: the bounded walk ends, not tail.
+        let cycle = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::Goto(3), Stmt::Goto(2)]);
+        expect_that_pure!(log, tail_sites(&cycle), eq(Vec::new()));
+        // Out of range.
+        expect_that_pure!(log, (tail_at(&adjacent, 0), tail_at(&adjacent, 3)), eq((false, false)));
+        Ok(())
+    }).finish()
+}
+
+/// `prepare` (#4062): under the reference profile (tail calls off) nothing is planned, so it is `embed`, with
+/// no fact; with tail calls on, the tail positions are computed and nothing else, the statements as `embed`
+/// made them. `require` refuses an analysis the plan doesn't allow.
+#[test]
+#[partial]
+fn prepare_runs_only_what_is_planned() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut plus = Vec::new();
+        plus.push(Operand::Global(Module::Base, name(b'+')));
+        plus.push(Operand::Literal(Value::Int(1)));
+        plus.push(Operand::Ssa(1));
+        let stmts = vec![
+            Stmt::Call(f_of(Operand::Slot(2))),
+            Stmt::Call(plus),
+            Stmt::Call(f_of(Operand::Ssa(2))),
+            Stmt::Atom(Operand::Ssa(3)),
+            Stmt::Ret(Operand::Ssa(4)),
+        ];
+        let ci = CodeInfo { code: stmts.clone(), slotnames: Vec::new(), nargs: 1, isva: false, site: None };
+        let off = reference();
+        let p = start();
+        let x = prepare(&off, &p, 0, ci.clone());
+        expect_that_pure!(log, x.code.clone(), eq(embed(ci.clone()).code));
+        expect_that_pure!(log, (x.facts.tail_position.clone(), x.facts.effects.is_none()), eq((None, true)));
+        let refused = require(&off, &p, 0, Analysis::TailPosition, embed(ci.clone()));
+        expect_that_pure!(log, refused.facts.tail_position, eq(None));
+        let mut on = reference();
+        on.tail.on = true;
+        let y = prepare(&on, &p, 0, ci.clone());
+        expect_that_pure!(log, y.code.clone(), eq(embed(ci).code));
+        expect_that_pure!(log, (y.facts.tail_position.clone(), y.facts.effects.is_none()), eq((Some(vec![3]), true)));
+        Ok(())
+    }).finish()
+}
+
+/// Effect inference's rows (#3914): a body that keeps to its frame (calls, moves, a slot's store, a `return`)
+/// gets one mark, `world_stable`, proved under any lawful reply, at the world given, reading nothing; one that
+/// acts on its frame alone (no call but the builtin table's, `===`, `!==`, `tuple`) gets a second, `quiet` and
+/// `effect_free`; a call of `+`, which a program's method may take, doesn't; a `latestworld` or a global's store
+/// leaves none.
+#[test]
+#[partial]
+fn infer_marks_frame_only_bodies() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let local = code(vec![
+            Stmt::Call(f_of(Operand::Slot(2))),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Ssa(1))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        let ms = infer(&p, 7, &local);
+        let mut named: Vec<(usize, bool)> = Vec::new();
+        let mut at: Vec<(u64, usize)> = Vec::new();
+        for m in &ms {
+            let stable = match m.effects.first() {
+                Some(e) => *e == Effect::WorldStable,
+                None => false,
+            };
+            named.push((m.effects.len(), stable));
+            at.push((m.world, m.reads.len()));
+        }
+        expect_that_pure!(log, named, eq(vec![(1, true)]));
+        expect_that_pure!(log, at, eq(vec![(7, 0)]));
+        let pure = code(vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::GotoIfNot(Operand::Slot(3), 4),
+            Stmt::Ret(Operand::Slot(3)),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        let mut kinds: Vec<(bool, bool)> = Vec::new();
+        for m in &infer(&p, 7, &pure) {
+            let quiet = match m.effects.first() {
+                Some(e) => *e == Effect::Quiet,
+                None => false,
+            };
+            let free = match m.effects.last() {
+                Some(e) => *e == Effect::EffectFree,
+                None => false,
+            };
+            kinds.push((quiet, free));
+        }
+        expect_that_pure!(log, kinds, eq(vec![(false, false), (true, true)]));
+        let table = code(vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Slot(2)]),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(vec![Operand::Global(Module::Base, vec![b'!', b'=', b'=']), Operand::Slot(2), Operand::Ssa(1)])),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(vec![Operand::Global(Module::Core, vec![b't', b'u', b'p', b'l', b'e']), Operand::Slot(3)])),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &table).len(), eq(2));
+        let plus = code(vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(vec![Operand::Global(Module::Base, vec![b'+']), Operand::Slot(2), Operand::Slot(2)])),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &plus).len(), eq(1));
+        let newer = code(vec![Stmt::LatestWorld, Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, infer(&p, 7, &newer).len(), eq(0));
+        let global = code(vec![
+            Stmt::Assign(Target::ToGlobal(Module::Main, name(b'g')), Rhs::Atom(Operand::Slot(2))),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &global).len(), eq(0));
+        Ok(())
+    }).finish()
+}
+
+/// A body of `nargs` arguments and four slots.
+fn slotted(nargs: usize, stmts: Vec<Stmt>) -> XCode {
+    let mut x = code(stmts);
+    x.nargs = nargs;
+    x.slotnames = vec![name(b'a'), name(b'b'), name(b'c'), name(b'd')];
+    x
+}
+
+/// Definite assignment (#3914): the arguments' slots at entry; a store defines its slot; at a join only what both
+/// ways define; a `newvar` clears its slot; a `try`'s catch block has nothing; a set that claims more than the
+/// arguments at entry isn't a certificate.
+#[test]
+#[partial]
+fn defined_slots_must_analysis() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let straight = slotted(2, vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, defined_slots(&straight), eq(vec![vec![0, 1], vec![0, 1, 2]]));
+        let join = slotted(2, vec![
+            Stmt::GotoIfNot(Operand::Slot(2), 4),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Literal(Value::Int(1)))),
+            Stmt::Goto(5),
+            Stmt::Assign(Target::ToSlot(4), Rhs::Atom(Operand::Literal(Value::Int(1)))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, defined_slots(&join), eq(vec![vec![0, 1], vec![0, 1], vec![0, 1, 2], vec![0, 1], vec![0, 1]]));
+        let cleared = slotted(3, vec![Stmt::Newvar(3), Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, defined_slots(&cleared), eq(vec![vec![0, 1, 2], vec![0, 1]]));
+        let caught = slotted(2, vec![Stmt::Enter(3), Stmt::Ret(Operand::Slot(2)), Stmt::Ret(Operand::Slot(2))]);
+        expect_that_pure!(log, defined_slots(&caught), eq(vec![vec![0, 1], vec![0, 1], Vec::new()]));
+        let looped = slotted(2, vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::GotoIfNot(Operand::Slot(3), 5),
+            Stmt::Newvar(3),
+            Stmt::Goto(1),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        expect_that_pure!(log, defined_slots(&looped), eq(vec![vec![0, 1], vec![0, 1, 2], vec![0, 1, 2], vec![0, 1], vec![0, 1, 2]]));
+        expect_that_pure!(log, (check(&straight, &vec![vec![0, 1, 2]]), check(&straight, &Vec::new())), eq((false, true)));
+        Ok(())
+    }).finish()
+}
+
+/// Effect inference's `nothrow` row (#3914): a body whose reads are of slots definite assignment calls defined, of
+/// statement values or of literals, and whose branch is on a literal `Bool`, gets `nothrow` once its defined slots
+/// are cached, and so does one whose branch is on an `isdefined`'s value; without them, or with a read of a slot that
+/// may be undefined, or a branch on a slot or on a value not known to be a `Bool`, it doesn't.
+#[test]
+#[partial]
+fn infer_marks_calm_bodies_nothrow() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let mut calm = slotted(2, vec![
+            Stmt::Assign(Target::ToSlot(3), Rhs::Atom(Operand::Slot(2))),
+            Stmt::GotoIfNot(Operand::Literal(Value::Bool(true)), 4),
+            Stmt::Ret(Operand::Slot(3)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        expect_that_pure!(log, infer(&p, 7, &calm).len(), eq(2));
+        calm.facts.defined_slots = Some(defined_slots(&calm));
+        let ms = infer(&p, 7, &calm);
+        let last = match ms.last() {
+            Some(m) => match m.effects.first() {
+                Some(e) => *e == Effect::Nothrow,
+                None => false,
+            },
+            None => false,
+        };
+        expect_that_pure!(log, (ms.len(), last), eq((3, true)));
+        let mut unset = slotted(2, vec![Stmt::Ret(Operand::Slot(4))]);
+        unset.facts.defined_slots = Some(defined_slots(&unset));
+        expect_that_pure!(log, infer(&p, 7, &unset).len(), eq(2));
+        let mut branch = slotted(2, vec![
+            Stmt::GotoIfNot(Operand::Slot(2), 3),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Slot(1)),
+        ]);
+        branch.facts.defined_slots = Some(defined_slots(&branch));
+        expect_that_pure!(log, infer(&p, 7, &branch).len(), eq(2));
+        let mut tested = slotted(2, vec![
+            Stmt::Isdefined(3),
+            Stmt::GotoIfNot(Operand::Ssa(1), 4),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        tested.facts.defined_slots = Some(defined_slots(&tested));
+        expect_that_pure!(log, infer(&p, 7, &tested).len(), eq(3));
+        let mut moved = slotted(2, vec![
+            Stmt::Atom(Operand::Slot(2)),
+            Stmt::GotoIfNot(Operand::Ssa(1), 4),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        moved.facts.defined_slots = Some(defined_slots(&moved));
+        expect_that_pure!(log, infer(&p, 7, &moved).len(), eq(2));
+        let mut compared = slotted(2, vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Literal(Value::Int(1))]),
+            Stmt::Call(vec![Operand::Global(Module::Base, vec![b'!', b'=', b'=']), Operand::Slot(1), Operand::Ssa(1)]),
+            Stmt::GotoIfNot(Operand::Ssa(2), 5),
+            Stmt::Ret(Operand::Slot(2)),
+            Stmt::Ret(Operand::Literal(Value::Int(1))),
+        ]);
+        compared.facts.defined_slots = Some(defined_slots(&compared));
+        expect_that_pure!(log, infer(&p, 7, &compared).len(), eq(3));
+        let mut three = slotted(2, vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Slot(2), Operand::Slot(2)]),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        three.facts.defined_slots = Some(defined_slots(&three));
+        expect_that_pure!(log, infer(&p, 7, &three).len(), eq(2));
+        let mut unset_arg = slotted(2, vec![
+            Stmt::Call(vec![Operand::Global(Module::Core, vec![b'=', b'=', b'=']), Operand::Slot(2), Operand::Slot(4)]),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        unset_arg.facts.defined_slots = Some(defined_slots(&unset_arg));
+        expect_that_pure!(log, infer(&p, 7, &unset_arg).len(), eq(2));
+        Ok(())
+    }).finish()
+}
+
+
+/// The table check (#3914, E4 IPO layer 3c): bodies that act on their frame or call `f`, accepted only with a
+/// reading that names `f` as a function no builtin runs and no method lookup among the readings; the search
+/// finds no reading for a global the process doesn't bind.
+#[test]
+#[partial]
+fn free_check_takes_calls_its_readings_name() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let calls = code(vec![
+            Stmt::Call(f_of(Operand::Slot(2))),
+            Stmt::Assign(Target::ToSlot(3), Rhs::Call(f_of(Operand::Ssa(1)))),
+            Stmt::Ret(Operand::Slot(3)),
+        ]);
+        let pure = code(vec![Stmt::Ret(Operand::Slot(2))]);
+        let names_f = vec![Reading::ReadFunction(Module::Main, name(b'f'), 0)];
+        let names_g = vec![Reading::ReadFunction(Module::Main, name(b'g'), 0)];
+        let in_base = vec![Reading::ReadFunction(Module::Base, name(b'f'), 0)];
+        let lookup = vec![Reading::ReadFunction(Module::Main, name(b'f'), 0), Reading::LookedUp(0, Vec::new())];
+        let bodies = vec![calls.clone(), pure.clone()];
+        expect_that_pure!(log, free_check(&names_f, &bodies), eq(true));
+        expect_that_pure!(log, free_check(&Vec::new(), &vec![pure.clone()]), eq(true));
+        expect_that_pure!(log, free_check(&Vec::new(), &bodies), eq(false));
+        expect_that_pure!(log, free_check(&names_g, &bodies), eq(false));
+        expect_that_pure!(log, free_check(&in_base, &bodies), eq(false));
+        expect_that_pure!(log, free_check(&lookup, &bodies), eq(false));
+        let global = code(vec![
+            Stmt::Assign(Target::ToGlobal(Module::Main, name(b'g')), Rhs::Atom(Operand::Slot(2))),
+            Stmt::Ret(Operand::Slot(2)),
+        ]);
+        expect_that_pure!(log, free_check(&names_f, &vec![calls.clone(), global]), eq(false));
+        expect_that_pure!(log, free_reads(&p, 7, &bodies).len(), eq(0));
+        let m = free_mark(7, names_f);
+        expect_that_pure!(log, (m.effects.len(), m.world, m.reads.len()), eq((2, 7, 1)));
+        Ok(())
+    }).finish()
+}
+
+fn pins(n: u8, v: Value) -> Vec<Reading> {
+    let mut vs = Vec::new();
+    vs.push(v);
+    let mut rs = Vec::new();
+    rs.push(Reading::CallsEntry(Module::Main, name(n), vs, 0));
+    rs
+}
+
+/// `nothrow_check` (#3914, E4 layer 4c) takes a call of Main's global on literal arguments that a `calls_entry`
+/// reading names with the same literals, its value to the statement or to a slot, and refuses other values, another
+/// callee, a non-literal argument, a `read_function` reading alone, and no reading; `pinned_reads` finds none where
+/// the process binds no such global.
+#[test]
+#[partial]
+fn nothrow_check_takes_pinned_calls() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let p = start();
+        let body = code(vec![Stmt::Call(f_of(Operand::Literal(Value::Int(1)))), Stmt::Ret(Operand::Ssa(1))]);
+        let to_slot = code(vec![
+            Stmt::Assign(Target::ToSlot(2), Rhs::Call(f_of(Operand::Literal(Value::Bool(true))))),
+            Stmt::Ret(Operand::Ssa(1)),
+        ]);
+        let by_slot = code(vec![Stmt::Call(f_of(Operand::Slot(2))), Stmt::Ret(Operand::Ssa(1))]);
+        let fn_only = vec![Reading::ReadFunction(Module::Main, name(b'f'), 0)];
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(1)), &vec![body.clone()]), eq(true));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(2)), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'g', Value::Int(1)), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Bool(true)), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&fn_only, &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&Vec::new(), &vec![body.clone()]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Bool(true)), &vec![to_slot.clone()]), eq(true));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(1)), &vec![body.clone(), to_slot]), eq(false));
+        expect_that_pure!(log, nothrow_check(&pins(b'f', Value::Int(1)), &vec![by_slot]), eq(false));
+        expect_that_pure!(log, pinned_reads(&p, 7, &vec![body]).len(), eq(0));
+        let m = pinned_mark(7, pins(b'f', Value::Int(1)));
+        expect_that_pure!(log, (m.effects.len(), m.world, m.reads.len()), eq((1, 7, 1)));
+        Ok(())
+    }).finish()
+}
+
+/// Link time (#3914, E4 layer 5). In a process where `f(x::Int) = 1` is defined, the search finds the reading that
+/// pins `f(1)` to its method (#4433 tried only a process with no methods), and `link` gives every body of the table
+/// marks that the table accepts and that may be used at the world. A table grown by a body that prints accepts
+/// them no longer, so they aren't used with it; nor with no table.
+#[test]
+#[partial]
+fn link_marks_a_table_its_check_accepts() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut slots = Vec::new();
+        slots.push(b"#self#".to_vec());
+        slots.push(b"x".to_vec());
+        let one = XCode { code: vec![XStmt::Julia(Stmt::Ret(Operand::Literal(Value::Int(1))))], slotnames: slots, nargs: 2, isva: false,
+            site: Some(0), facts: Facts::none() };
+        let mut ts = Vec::new();
+        ts.push(Operand::Global(Module::Main, b"Int".to_vec()));
+        let defs = code(vec![
+            Stmt::DeclareFunction(name(b'f')),
+            Stmt::LatestWorld,
+            Stmt::DefineMethod(name(b'f'), ts, Vec::new(), 0),
+            Stmt::LatestWorld,
+            Stmt::Ret(Operand::Literal(Value::Nothing)),
+        ]);
+        let (_, p) = run_program(1000, &defs, vec![one.clone()]);
+        let w = store::newest(&p);
+        let caller = code(vec![Stmt::Call(f_of(Operand::Literal(Value::Int(1)))), Stmt::Ret(Operand::Ssa(1))]);
+        let table = vec![one, caller];
+        let rp = pinned_reads(&p, w, &table);
+        expect_that_pure!(log, rp.len(), eq(1));
+        expect_that_pure!(log, nothrow_check(&rp, &table), eq(true));
+        let linked = link(&p, w, table);
+        let bs = Some(linked.clone());
+        let mut marks: usize = 0;
+        let mut usable: usize = 0;
+        let mut refused: usize = 0;
+        let printer = code(vec![
+            Stmt::Call(vec![Operand::Global(Module::Base, b"println".to_vec()), Operand::Slot(2)]),
+            Stmt::Ret(Operand::Ssa(1)),
+        ]);
+        let mut grown = linked.clone();
+        grown.push(printer);
+        let more = Some(grown);
+        for x in &linked {
+            if let Some(ms) = &x.facts.effects {
+                for m in ms {
+                    marks = marks.saturating_add(1);
+                    if accepts(&bs, x, m) && valid_at(&p, w, &bs, x, m) {
+                        usable = usable.saturating_add(1);
+                    }
+                    if !accepts(&more, x, m) && !valid_at(&p, w, &more, x, m) && !valid_at(&p, w, &None, x, m) {
+                        refused = refused.saturating_add(1);
+                    }
+                }
+            }
+        }
+        expect_that_pure!(log, marks > 1, eq(true));
+        expect_that_pure!(log, usable, eq(marks));
+        expect_that_pure!(log, refused, eq(marks));
+        Ok(())
+    }).finish()
+}

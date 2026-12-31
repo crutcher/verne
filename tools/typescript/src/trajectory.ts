@@ -59,7 +59,8 @@ export const PLAN_LOG = 1340;
  * fallback for an issue whose type isn't set. */
 export const LOG_TYPE = "Log", UPSTREAM_TYPE = "Upstream report";
 export const LOGS = new Set([39, 246, PLAN_LOG]);
-export const UPSTREAM: Record<string, string> = { "upstream-julia": "julia", "upstream-rattle": "rattle" };
+/** Our own repaired build of Julia (`patched-julia`) is listed with Julia. */
+export const UPSTREAM: Record<string, string> = { "upstream-julia": "julia", "patched-julia": "julia", "upstream-rattle": "rattle" };
 export const SHOWN_LABELS = ["decision", "epic", "bug", "parsimony", "proof-debt", "findability"];
 
 /** What the tool reads from outside: `gh` with arguments and its JSON answer, the schedule's GitHub
@@ -148,7 +149,7 @@ export function isLog(issue: { number: number; issueType?: { name?: string | nul
 }
 
 /** Which upstream an issue reports against ("julia" or "rattle"), or null if it isn't an upstream
- * report: type Upstream report, or with no type, an `upstream-*` label. The label says which; a report
+ * report: type Upstream report, or with no type, a label of `UPSTREAM`. The label says which; a report
  * with no such label counts as Julia's. */
 export function upstreamOf(issue: { issueType?: { name?: string | null } | null; type?: string | null }, labels: string[]): string | null {
   const which = labels.filter(l => l in UPSTREAM).map(l => UPSTREAM[l]!);
@@ -784,15 +785,41 @@ export function issueRef(text: string | null | undefined): [number | null, boole
   return [m ? pyInt(m[1]!) : null, (text || "").includes("survey")];
 }
 
+/**
+ * The conformance ladder (the maintainer, 2026-12-30: "parsable > lowerable > equivalent execution of
+ * unittests"): the rungs a corpus unit (a file of Julia's code) climbs, lowest first, which the console
+ * colours by one ordinal ramp. A unit has two places on it: how far it loads (`loadRung`: parse, then the
+ * share of its top-level statements that lower), and, when Julia's tests of it ran, how far they agree
+ * (`testRung`). They are kept apart because the data has them apart: tests of a unit can agree while it
+ * doesn't lower in full (they run on Verne's own builtins), so one rung a unit would hide one or the other.
+ * No data (a unit not measured, or one no test is of) is null.
+ */
+export const LADDER = ["not parsed", "parsed, none lowers", "lowers 1–49%", "lowers 50–74%", "lowers 75–99%", "lowers in full",
+  "tests run, none agree", "tests partly agree", "tests all agree"];
+export function loadRung(statements: number, lower: number, parsed = true): number {
+  if (!parsed) return 0;
+  if (lower === statements) return 5;
+  if (lower === 0) return 1;
+  return lower / statements < 0.5 ? 2 : lower / statements < 0.75 ? 3 : 4;
+}
+export function testRung(t: { extracted: number; agree: number } | undefined): number | null {
+  if (t === undefined || t.extracted === 0) return null;
+  return t.agree === 0 ? 6 : t.agree < t.extracted ? 7 : 8;
+}
+
 /** The coverage map's data from the inventory's export: each root (Base, stdlib), its groups (a Base
  * folder, a stdlib package) and their files, each with its statements and the statements that lower,
- * the files' top gaps as indices into `gaps`, and the age of the measurement in days. */
+ * the files' top gaps as indices into `gaps`, and the age of the measurement in days. A stdlib package
+ * the export's `packages` calls external (its source is fetched, not in Julia's tree) is `external`. Each
+ * file, group and root has its `ladder`: [its load rung, its tests' rung or null], `testsView` setting the second
+ * (a group's and a root's roll up their files: the share of all their statements that lower, of all their tests that agree);
+ * `ladder` names the rungs. A root is any part of the corpus (Base, the stdlib; later, packages). */
 export function coverageView(cov: any, today: string): any {
   for (const k of ["measured", "verne", "julia", "roots", "gaps", "files"]) {
     if (!(k in cov)) throw new Error(`coverage: no ${pyRepr(k)}`);
   }
   const roots = new Map<string, Map<string, any[]>>();
-  for (const [root, group, path, n, low, gaps] of cov.files) {
+  for (const [root, group, path, n, low, gaps, parse] of cov.files) {
     if (!(root in cov.roots)) throw new Error(`coverage: ${path}'s root ${pyRepr(root)} isn't in roots`);
     if (!(0 <= low && low <= n) || gaps.some(([g]: number[]) => !(0 <= g! && g! < cov.gaps.length))) {
       throw new Error(`coverage: ${path}'s counts or gaps are out of range`);
@@ -800,7 +827,10 @@ export function coverageView(cov: any, today: string): any {
     if (!roots.has(root)) roots.set(root, new Map());
     const groups = roots.get(root)!;
     if (!groups.has(group)) groups.set(group, []);
-    groups.get(group)!.push({ path, name: path.slice(path.lastIndexOf("/") + 1), statements: n, lower: low, gaps: gaps.map((g: any[]) => [...g]) });
+    // A file that doesn't parse clean has its parse errors (-1: no answer); a clean one has none.
+    const unparsed = typeof parse === "number" && parse !== 0;
+    groups.get(group)!.push({ path, name: path.slice(path.lastIndexOf("/") + 1), statements: n, lower: low, gaps: gaps.map((g: any[]) => [...g]),
+      ...(unparsed ? { parse } : {}), ladder: [loadRung(n, low, !unparsed), null] });
   }
   const total = (xs: { statements: number; lower: number }[]) =>
     [xs.reduce((s, x) => s + x.statements, 0), xs.reduce((s, x) => s + x.lower, 0)] as const;
@@ -811,12 +841,18 @@ export function coverageView(cov: any, today: string): any {
     for (const [name, files] of named) {
       files.sort((a: any, b: any) => b.statements - a.statements || byCodePoint(a.path, b.path));
       const [n, low] = total(files);
-      groups.push({ name, statements: n, lower: low, files });
+      // A stdlib package outside Julia's tree (`packages`' "external") has no source at Julia's commit.
+      const parsed = files.some((f: any) => !("parse" in f));
+      // A corpus package (#4082) has its pin: its release, repository and commit.
+      groups.push({ name, statements: n, lower: low, files, ...(meta.packages?.[name] === "external" ? { external: true } : {}),
+        ...(meta.pins?.[name] ? { pin: meta.pins[name] } : {}), ladder: [loadRung(n, low, parsed), null] });
     }
     groups.sort((a, b) => b.statements - a.statements || byCodePoint(a.name, b.name));
     const [n, low] = total(groups);
-    outRoots.push({ id: root, name: ROOT_NAMES[root] ?? root, module: meta.module ?? null, statements: n, lower: low, groups,
-      not_measured: meta.not_measured || {} });
+    // A root with `packages` holds a library per group (the stdlib); one without is one library (Base).
+    // A root whose packages name their own sets (#4082) has `library_sets`: each package's, measured or not.
+    outRoots.push({ id: root, name: ROOT_NAMES[root] ?? root, module: meta.module ?? null, packaged: meta.packages != null, statements: n, lower: low, groups,
+      not_measured: meta.not_measured || {}, ...(meta.sets ? { library_sets: meta.sets } : {}), ladder: [loadRung(n, low, groups.length === 0 || groups.some(g => g.ladder[0] !== 0)), null] });
   }
   // A third item is the gap's refusal code (#2544), when it has one.
   const gaps = (cov.gaps as any[]).map(([name, issue, ...code]) => {
@@ -824,7 +860,7 @@ export function coverageView(cov: any, today: string): any {
     return { name, issue: number, survey, code: code.length ? code[0] : null };
   });
   return { measured: cov.measured, age_days: daysBetween(today, cov.measured), verne: cov.verne, julia: cov.julia,
-    julia_commit: cov.julia_commit ?? null, gaps, roots: outRoots, issues_url: `https://github.com/${OWNER}/${REPO}/issues/` };
+    julia_commit: cov.julia_commit ?? null, ladder: LADDER, gaps, roots: outRoots, issues_url: `https://github.com/${OWNER}/${REPO}/issues/` };
 }
 
 /** The verdicts of a program julia_tests.ts extracted: they sum to `extracted`, which with `skipped` is `tests`. */
@@ -835,8 +871,8 @@ const TEST_KEYS = ["measured", "verne", "julia", "julia_commit", "counts", "tota
 /** Julia's own tests on the coverage map (#2862): `cov` is `coverageView`'s result, changed in place;
  * `tests` is `julia_tests.ts coverage --json`'s export. Each group a test area names gets `tests`, its
  * counts with its top blockers (`[blocker, programs, issues]`) and how many test files; each file of
- * Julia's code that test files are of, their counts summed; each root, its totals. The measurement goes
- * in `cov.tests`, with the areas that name no group of the map (`orphans`) and the test files no area
+ * Julia's code that test files are of, their counts summed; each root, its totals. The measurement (with
+ * its Julia commit, which the console links test files at) goes in `cov.tests`, with the areas that name no group of the map (`orphans`) and the test files no area
  * holds (`unmapped`).
  *
  * The tests' map is presubmit's, so it is on the reference Julia; the inventory's export is measured by
@@ -874,6 +910,7 @@ export function testsView(cov: any, tests: any, today: string): any {
       continue;
     }
     g.tests = { ...c, files: a.files, blockers: a.blockers.map((b: any) => [b.blocker, b.programs, b.issues]) };
+    g.ladder[1] = testRung(g.tests);
   }
   for (const t of tests.files) {
     const c = counts(t.counts, t.test);
@@ -882,10 +919,15 @@ export function testsView(cov: any, tests: any, today: string): any {
     if (!("tests" in f)) f.tests = { ...Object.fromEntries(keys.map(k => [k, 0])), of: [] };
     for (const k of keys) f.tests[k] += c[k];
     f.tests.of.push(t.test);
+    f.ladder[1] = testRung(f.tests);
   }
-  for (const r of cov.roots) if (r.id in tests.roots) r.tests = counts(tests.roots[r.id], r.id);
+  for (const r of cov.roots) {
+    if (!(r.id in tests.roots)) continue;
+    r.tests = counts(tests.roots[r.id], r.id);
+    r.ladder[1] = testRung(r.tests);
+  }
   cov.tests = { measured: tests.measured, age_days: daysBetween(today, tests.measured), verne: tests.verne,
-    julia: tests.julia, totals: counts(tests.totals, "the totals"), orphans: orphans.sort(byCodePoint), unmapped: [...tests.unmapped] };
+    julia: tests.julia, julia_commit: tests.julia_commit, totals: counts(tests.totals, "the totals"), orphans: orphans.sort(byCodePoint), unmapped: [...tests.unmapped] };
   if (tests.stdlib_reach !== undefined) reachView(cov, tests.stdlib_reach);
   return cov;
 }
@@ -913,6 +955,53 @@ export function reachView(cov: any, rows: any): void {
     else g.reach = reach;
   }
   cov.tests.reach = { packages: rows.length, loads, missing: missing.sort(byCodePoint) };
+}
+
+/**
+ * The console's coverage as libraries and sets (the maintainer, 2026-12-30: "treat `stdlib` as a
+ * set-selector operation over libraries that we may add more to"): `cov` (`coverageView`'s, with
+ * `testsView`'s) becomes a flat list of libraries, each naming the sets it is in, and the sets. A root
+ * whose export has `packages` (the stdlib) gives a library per package, with its files; any other root
+ * (Base) is one library, its own folder's files its files and its other folders its `folders`, each by
+ * its last name with its `path`. A library has its statements and those that lower, its `ladder`, its
+ * tests (a package's area's; Base's root totals), and a package its `reach`, `external` and `pin`. A set has
+ * its name, the module its libraries are lowered as, its libraries' count, and what wasn't measured.
+ * A root is a set, its id, unless its packages name their own sets (`library_sets`: the corpus's
+ * packages, #4082): then each of those is a set, in the order the packages first name them, `deps` last,
+ * and a library may be in several. Nothing here names Base.
+ */
+export function libraryView(cov: any): any {
+  const { roots, ...rest } = cov;
+  const libraries: any[] = [];
+  const sets: any[] = [];
+  const counts = (x: any) => ({ statements: x.statements, lower: x.lower, ladder: x.ladder, ...(x.tests ? { tests: x.tests } : {}) });
+  for (const r of roots) {
+    const before = libraries.length;
+    const own: Record<string, string[]> | undefined = r.library_sets;
+    if (r.packaged) {
+      for (const g of r.groups) {
+        libraries.push({ name: g.name, sets: own?.[g.name] ?? [r.id], module: r.module, ...counts(g), ...(g.reach ? { reach: g.reach } : {}),
+          ...(g.external ? { external: true } : {}), ...(g.pin ? { pin: g.pin } : {}), folders: [], files: g.files });
+      }
+    } else {
+      const own = r.groups.find((g: any) => g.name === `${r.id}/`);
+      const folders = r.groups.filter((g: any) => g !== own).map((g: any) => ({
+        name: g.name.replace(new RegExp(`^${r.id}/`), "").replace(/\/$/, "") || g.name, path: g.name, ...counts(g), files: g.files }));
+      libraries.push({ name: r.name, sets: [r.id], module: r.module, ...counts(r), folders, files: own ? own.files : [] });
+    }
+    if (own === undefined) {
+      sets.push({ id: r.id, name: r.id, module: r.module, libraries: libraries.length - before, not_measured: r.not_measured });
+      continue;
+    }
+    const named = [...new Set(Object.values(own).flat())];
+    const order = [...named.filter((x) => x !== "deps"), ...named.filter((x) => x === "deps")];
+    const mine = libraries.slice(before);
+    for (const id of order) {
+      const unmeasured = Object.entries<string>(r.not_measured).filter(([p]) => own[p]?.includes(id));
+      sets.push({ id, name: id, module: r.module, libraries: mine.filter((l) => l.sets.includes(id)).length, not_measured: Object.fromEntries(unmeasured) });
+    }
+  }
+  return { ...rest, sets, libraries };
 }
 
 // ---- The command
@@ -945,7 +1034,7 @@ export function main(argv: string[], env: Env = realEnv): number {
   // Read first too: a bad weak edges' file stops the build before its GitHub calls.
   const edges = edgesPath === null ? null : loadEdges(edgesPath, spillsPath);
   const data = build(env, env.today(), edges);
-  if (cov !== null) data.coverage = cov;
+  if (cov !== null) data.coverage = libraryView(cov);
   writeFileSync(path, pyDumps(data, { separators: [",", ":"], ensureAscii: true }));
   const e = data.estimate;
   const room = e.budget ? `${pyG(e.budget[0])} agent-hours and ${pyG(e.budget[1])} layers a day` : `${e.per_iteration} tasks a day`;
