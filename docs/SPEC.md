@@ -263,7 +263,7 @@ other applicable one. Julia's specificity isn't transitive, so the claims don't 
 
 *Planned; superseded in part by #2881 (allocation is a binding's ask,
 [ADR 0010 case 0004](../adr/0010-foreign-call-environment/0004-allocation.md)): no collector exists,
-here, in M8's row or in "Ownership, not a collector". The rewrite comes with #3687's docs layer.*
+here or in "Ownership, not a collector"; M8 is "Heap and arrays" (#27). The rewrite comes with #3687's docs layer.*
 
 Values live in an object store that the interpreter owns, and refer to each other by handle. The
 model of the store is a finite map from handles to objects.
@@ -321,7 +321,7 @@ thin `main` performs, accepted by inspection and checked byte for byte ([ADR 000
 | M5 Lowering and control flow | Variables, scopes, `if`, `while`, `for` over ranges, `&&`, short functions, `let`, `begin` |
 | M6 Types | `abstract type`, `struct`, `mutable struct`, tuples, unions, `isa`, `<:`, `typeof` |
 | M7 Functions and dispatch | Generic functions, methods, multiple dispatch, closures, varargs, keyword arguments |
-| M8 Heap and arrays | The collector, `Vector`, `String`, `Symbol`, `Char`, indexing, iteration protocol |
+| M8 Heap and arrays | Allocation through the binding and its `OutOfMemoryError`, `Vector`, `String`, `Symbol`, `Char`, indexing, iteration protocol |
 | M9 Parametric types | `struct P{T}`, `where`, `UnionAll`, parametric methods, `Vector{T}`, `Dict{K,V}` |
 | M10 Exceptions and text | `try`, `catch`, `finally`, `throw`, `error`, string interpolation, `show` and `print` |
 | M11 Modules and the CLI | `module`, `import`, `using`, `const`, `global`, the prelude in Julia, a REPL |

@@ -19,6 +19,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { crateDirs } from "../lib/crate_dirs.ts";
+import { pySuffix as suffix } from "../lib/pyrepr.ts";
 import { comparePaths, ROOT, SPACE, splitLines, WORD } from "../lib/toolkit.ts";
 
 export const GROUPS = ["rattle", "math", "util", "verne"];
@@ -119,12 +120,6 @@ export function orderBreaks(deps: Map<string, Set<string>>, groupOf: Map<string,
     for (const b of bs) if (groupOf.has(a) && groupOf.has(b) && rank(groupOf.get(b)) > rank(groupOf.get(a))) out.push([a, b]);
   }
   return out.sort(comparePairs);
-}
-
-/** Python's `Path.suffix`: from the name's last dot, unless the name starts or ends there. */
-function suffix(name: string): string {
-  const i = name.lastIndexOf(".");
-  return i > 0 && i < name.length - 1 ? name.slice(i) : "";
 }
 
 /** Each generic crate's files that mention Julia or Verne: (crate, path within it). */
