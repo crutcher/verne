@@ -85,7 +85,7 @@ export function cases(): Case[] {
       file: "0008-bigint-second-sign.md",
       issue: 189,
       what: "`parse(BigInt, …)` accepts a second sign and inner spaces that every other integer type rejects",
-      places: ["README.md"],
+      places: ["README.md", "tests/difftest/bigint/README.md"],
     },
     {
       n: "0009",
