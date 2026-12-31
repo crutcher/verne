@@ -261,6 +261,10 @@ other applicable one. Julia's specificity isn't transitive, so the claims don't 
 
 ### Heap and garbage collection
 
+*Planned; superseded in part by #2881 (allocation is a binding's ask,
+[ADR 0010 case 0004](../adr/0010-foreign-call-environment/0004-allocation.md)): no collector exists,
+here, in M8's row or in "Ownership, not a collector". The rewrite comes with #3687's docs layer.*
+
 Values live in an object store that the interpreter owns, and refer to each other by handle. The
 model of the store is a finite map from handles to objects.
 
@@ -323,7 +327,7 @@ thin `main` performs, accepted by inspection and checked byte for byte ([ADR 000
 | M11 Modules and the CLI | `module`, `import`, `using`, `const`, `global`, the prelude in Julia, a REPL |
 | M12 Metaprogramming | `quote`, `Expr`, `eval`, `macro`, hygiene, printing an `Expr` as source |
 
-Each milestone is one stack of pull requests. Its issues say what is proved and what is tested.
+Each milestone's issues say what is proved and what is tested.
 
 ## Conformance
 

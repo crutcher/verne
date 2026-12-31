@@ -175,6 +175,10 @@ belongs to.
 
 ## Rattle code and contracts
 
+- **"is for whatever some types hide, so a definition that cites it has to take those too"**, with the
+  `⦃…-Hidden {𝓁}⦄` arguments already there, means their level is wrong: a function that calls a `level l`
+  function (`ended`, `serve`) takes them at `{1 ⊔ 𝓁}`, though `.dev`'s suggested text prints `{𝓁}`. Copy the
+  level from a proof of a caller of the same functions (#3686, layer 3b; one cycle).
 - **A `ghost { from … use }` takes a constructor only under its declared name.** AnTT files accept
   `pub from M use done as ok` and import `ok` from there; a Rattle ghost import of that `ok` is refused
   ("a constructor can be imported only under its declared name"). Import `done` itself, or name it
@@ -377,10 +381,6 @@ belongs to.
   worktree, write `user.bazelrc` with `common --override_module=rattle=$HOME/git/rattle/rattle` (the
   full path) before building. `tools/shell/worktree.sh PATH [REV]` makes a sibling worktree with the
   checkout's `user.bazelrc` and the reference Julia's override (#794).
-- **A Python file restored after a plant can run as the plant.** Python's bytecode cache checks a source's
-  size and its modification time to the second. Restoring a planted `tools/*.py` from a copy of the same
-  size within the same second keeps the planted bytecode, and the tests fail on correct code (#515).
-  After restoring, delete `tools/__pycache__`, or plant with a change of size.
 - **A background presubmit's "exit code 0" is its wrapper's.** Run as `tools/shell/presubmit.sh > out;
   echo "presubmit-exit $?" >> out`, the task reports the `echo`'s status. Read the `presubmit-exit`
   line, and gate the push on it (`grep -q 'presubmit-exit 0' out && git push …`): #680 was pushed
