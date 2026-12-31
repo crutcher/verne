@@ -1,189 +1,281 @@
-# RFC 02: The machine: frames, roots, handlers and effects as data, before M8
+# RFC 02: What a running program must remember
 
-> **Verdict: pending review.** Brief: [../reviews/02-the-machine.md](../reviews/02-the-machine.md).
+> **Second version, revised after the maintainer's answer of 2026-12-30:** no run moves from one evaluator
+> to another, the machine becomes the default, and the recursion stays as a reference. Replaces the [first
+> version][old] (#921). [Verne][drivers] at `e287c9f27`; what it says of replies, of globals, of renaming
+> and of how the evaluators agree is as of `4d69d33fc`, and of the default as of `d80328e311`.
+> [Research][research] at `c7c9077ca`. *Proved* means accepted by the proof checker AnTT or by Rattle,
+> the language that Verne is written in. *Ran* reports examples. *Planned* marks work ahead.
 
-*Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
-`crates/verne/`; line numbers are at `7f00e9a`. Research behind it, in `docs/frontier/research/`: heap
-(R1, P2), control (R3–R7, P1, P3), foreign (R1, RFC A), perf (R2, R6, P1), proofeng (R3, R5, P2). Five of
-the nine streams reached this independently.*
+## What this decides
 
-## Context
+A **host** is a program that runs Julia code, such as the `verne` binary. An **engine** is what it
+runs the code with: an interpreter or compiled code. A **binding** is the host's code that takes
+what the program writes and answers its foreign calls. This RFC decides what the state of a run must
+hold: enough for the run itself to go on, and enough for each exchange with the binding. An
+*exchange* is a request, or an event such as a write, together with its reply.
 
-Verne is Julia 1.14's core, written in Rattle (a verified language) with specs and proofs in AnTT. A
-program is lowered to IR and run by `eval_ir`, whose spec is `eval/specs/EvalIr.antt` and whose code is
-`eval/src/eval_ir.rt`. A `Machine` holds one frame (slots and SSA values), the `Process` (globals,
-definitions, the type store, the output trace) and the world age. `step` runs one statement; `run_from`
-loops over statements. Lowering's theorem `lower-refines` (`lower/proofs/Refine.antt:5038`) ties `eval_ir`
-to `reval`, the resolved-tree evaluator.
+*Proved.* After the host accepts `ready>`, a [program][line] waits for one byte. From there, `abc` followed by a newline
+gives 3. A newline alone gives 0. So the state of a waiting run must hold **both futures**.
 
-Milestones involved (`docs/SPEC.md:244-256`): **M7** functions and dispatch (landing now, #740), **M8**
-heap and arrays (the collector, `Vector`, `String`), **M10** exceptions and text (`try`/`catch`, stack
-traces, `show`), **M11** modules and the CLI (a REPL), **M12** metaprogramming (macros that run during
-lowering).
+**A run stays on the engine that it started on.** No other engine has to be able to take over in the
+middle, so an engine may keep its state in its own form. What two engines owe each other is about whole
+runs: if they start alike, with the same binding in the same state, they make the same exchanges in the
+same order and end in the same way. RFC 10 asks the same of fast code. Where a run pauses is the
+host's matter and no part of this.
 
-## Problem
+[Verne][interaction] compares two runs by their exchanges and then by the full result, a refusal
+included. *Proved.* The recursion and the machine [agree on whole runs](#keep-both-call-drivers) under
+every binding. The evaluators that run syntax trees [agree with the machine](#keep-each-print-and-its-reply)
+for the statements that lowering's theorem covers (#3844).
 
-`eval_ir` keeps the caller's state on Rattle's native stack. A user call runs the callee in a fresh
-`Machine` one level down, through `runner`, recursively, on a 1 GiB thread, up to 100,000 calls deep.
-Seven things on the roadmap need that state as data, and each will otherwise thread through the
-recursion separately:
+## What counts as an answer
 
-| Need | Why the native stack fails it |
+Beside Verne we have a *research definition* of Julia in AnTT, which doesn't ship. [It
+takes][architecture] the program and Julia's library `Base` as instructions, and has fixed rules for
+types and methods. One [move][move] takes a [state][state], a thread and an [input][input] to a new
+state. A log keeps the thread and the input of each move, also when nothing arrives.
+
+- **Finished.** The [host sees][sight] a return without its value,
+  an exit status or the type name of an uncaught exception.
+- **Stopped.** The [definition][stop] lacks a rule, cannot settle a
+  type question, encounters undefined behaviour or detects an impossible state.
+- **Refused.** The [engine][words] cannot proceed. It cannot declare
+  that the definition stopped. Neither case gives a Julia answer.
+
+**Limits.** The [host][architecture] may pause or abandon a run, and the definition has no limit on
+steps. A host of the definition could [throw a limit into the program][input] as an exception. Verne
+doesn't do that. There a limit ends the run and no program sees it (RFC 01): [no handler
+catches][limits] exhausted fuel, the limit on the depth of calls, or a refusal. *Fuel* is the number
+of instructions that may run. A refusal isn't a limit, since there is no number to raise.
+
+*Proved.* [Splitting the log][split] preserves state. An [engine][engine] maps its state to one of
+the definition's and shows the same requests or ending. Each of its moves is one move of the
+definition with the same input, and perhaps some more without input. With one thread and a [host
+that only answers][host], its request–reply pairs [form a prefix][agreehost] of the definition's. If
+the definition ends, enough steps give the same visible ending.
+
+*Ran.* On an earlier definition an unproved evaluator [matched the checker][compare]
+on 1,163 programs. Of [400 sampled Julia tests][sample], 224 matched Julia
+1.14.0-rc1 on output and ending. One differed by design, 58 stopped,
+three exhausted the test budget and 114 lacked a complete translation.
+[Translation is trusted][research]. Agreement with Julia remains unproved.
+
+## Decisions
+
+### Keep both call drivers
+
+Verne can run calls in [two ways][drivers]. The **machine** keeps waiting callers as data in an explicit
+stack. The **recursion** has them on the native stack. *Proved.* The two agree on [the result, the shared
+program state and the state of the binding][agree] for every depth, every fuel and every model of a
+binding. This is about Verne, not about the research definition.
+
+- **The machine is the default** (#2847, #2882), because its waiting callers don't need the native stack and a
+  host can pause it. [`verne FILE` runs on it][default], and `--recursion` chooses the recursion. The profiles for
+  tests still use the recursion.
+- **The recursion and its proofs stay, as a reference.** A later JIT or transpiler may build a
+  traditional native stack. The recursion already has that shape, so such an engine can be proved against
+  it. Its removal isn't planned.
+- **A host may choose one of the two before a run** (RFC 12's `root`), and not during it.
+
+The machine [saves][saved] each caller's next instruction, result destination, fuel and [frame][frame]
+(local values and the version of definitions it sees). A [call][call] starts with the fuel that its
+caller has left. The [caller resumes][resume] with its own frame, and with the fuel it had when it
+called, whatever the call spent. The shared state is the one that the call left.
+
+[Recursion][rec] answers outside requests immediately. A [turn][turn] of the machine runs one
+instruction for one unit of fuel, or serves a saved request for free. Bounding a statement together
+with all its calls means passing fuel through calls in every evaluator's specification (#664, not built); a host's count
+of turns is a tool beside that (RFC 01). A binding's [refusal][halt] ends the run permanently.
+
+### Keep each print and its reply
+
+The reply to a write is part of the run, because a write can fail. In Verne each builtin that prints
+something records one write in the [trace][print], a list of events. The [evaluators of the
+intermediate code][tell], which the binary uses, tell the binding all events of a step in order. The
+syntax-tree evaluators take their replies [from a list][listed] given beforehand, so a failed write
+throws from them too. *Proved.* If the machine's run ends under a lawful binding, there are two lists of
+replies, one for the writes and one for the requests, with which [they end as it did][trees], for the
+statements that lowering's theorem covers and up to the trees' own limit on nesting (#3844). Separate
+lists don't say which came first, a write or a request, and a binding may remember that. *Planned.* The
+trees ask the binding themselves, in the machine's order, and keep every law of the binding that the
+other evaluators keep (#3852).
+
+The [`verne` binary][binary] acts on the replies: a write that fails raises `IOError` where it was made.
+The [listener][listen], which runs the machine up to the next event or for a number of turns, assumes
+that writes succeed.
+
+*Proved.* For [recursion and machine][relay] the result is stated in terms of the replies that
+events got. A binding's [`keep`][keep] says which replies it may give and how its own state changes
+with each. [`Relayed`][relayed] says that the run is explained by some list of replies, whatever
+would have come after them. What a run asks of the foreign binding, such as a call, a new cell or a
+version's number, has a list of its own, and [the tree evaluators take the replies][feed] from it. For
+a run through a binding, [`main` records][interaction] each ask with its reply (#3540).
+
+### Keep handlers in frames and caught exceptions in the task
+
+*Ran.* On Julia 1.14.0-rc1 and rc2,
+`julia -O1 --startup-file=no --threads=1 case.jl` prints 1 then 2.
+
+```julia
+unchanged() = nothing
+function change()
+    try
+        rethrow(2)
+    catch
+        return nothing
+    end
+end
+
+function cleanup(f)
+    try
+        try
+            throw(1)
+        finally
+            f()
+        end
+    catch x
+        return x
+    end
+end
+
+println(cleanup(unchanged))
+println(cleanup(change))
+```
+
+Both helpers return `nothing`. Only the second changes what escapes `finally`.
+`rethrow(2)` [replaces][again] the top exception, keeping its trace.
+Leaving the helper's catch restores the [stack height][height].
+The replacement survives.
+
+*Proved.* In a [small model][replacement] the value that a call returns isn't enough to tell this
+change. [Verne][frame] keeps handlers and caught exceptions in each frame, and so far [accepts only
+`rethrow()`][zero], without an argument.
+
+*Planned.* Keep [ordinary instructions][finally] for `finally`. Share [caught exceptions][caught]
+across calls in a task (a computation that can wait and resume). This avoids passing replacements
+through each return.
+
+### Keep everything the next move can reach
+
+*Proved.* In the research definition, removing [objects that nothing leads to][gc] changes nothing
+that can be seen from outside, if they were never assigned an address. The [proof][roots]
+assumes ordered storage. The retained set must cover future inputs and everything reachable from
+retained objects.
+
+*Planned.* Between turns, follow references from code, globals, live tasks, pending requests and
+outside values. Give [arrays and memory][array] separate identities. Growth can replace memory. What
+`docs/SPEC.md` promises about the heap and a collection is rewritten with the plan for effects (#3687), and
+this section follows it. Two things on `main` bind a collector already. A new mutable object [asks the
+binding][ask] for its cell (#2881), so a collection must not change which requests a run makes. And the
+binding's handle has to be [the end of the heap][grant], so a collection can't shorten the storage until
+handles are mapped to places in it (#3669).
+
+### Account for skipped moves
+
+Compiled code skips moves of the interpreter. **The run must still make the same exchanges with the
+binding, in the same order, and end in the same way.** That is RFC 10's contract, and where the run
+could have paused in between doesn't count. If the machine itself goes on after a skipped stretch, it
+needs the state that the skipped moves would have left. That is one engine with a shortcut, and no
+change of engine.
+
+*Proved.* For earlier versions of Verne, [compiled loops][loop] leave that state wherever the budget of turns ends, if
+the conditions at their entry hold. Locals and fuel aren't enough: in [`toggle`][lap], replaying only the last lap loses
+a saved result although both agree. A [compiled sum][reuse] stays valid when an unrelated method is defined. It must not
+be used once the program makes `>` on integers always false, which changes the sum at 1 to 0.
+
+*Ran.* With and without shortcuts the research interpreter matched on
+state, count, requests and bytes at [25,382 pauses][pauses] across three programs. That is more than
+the contract asks.
+
+*Planned.* Check [method choices and effects][choices] at the caller's version. Follow the host's
+choice of threads. Stop before a move that takes input or asks the binding, as a new mutable object does.
+
+## Milestones
+
+M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions and text, modules and the command line.
+
+| Step | Done when |
 |---|---|
-| **GC roots (M8, #27)** | `run_callee` builds a new `Machine`, swaps only the process in, and recurses. The caller's frame and the evaluated callee and arguments sit in Rust locals. No collector given today's `Machine` can see them. #27 lists "interpreter frames" as roots, and nothing in the spec holds them. |
-| **Handlers (M10)** | `try` across calls must unwind frames. With recursion, every frame level re-implements the unwinding. Julia's interpreter does it with `setjmp`, which Rattle doesn't have. |
-| **Fuel through calls (#664)** | A callee starts with the caller's remaining fuel and doesn't hand back what it spent, so total work is unbounded while any single loop is capped. With one `run` loop, one budget is true by construction. |
-| **Streaming IO, stdin, a REPL (M10, M11)** | The CLI's `session` returns all output after the run, under a total evaluator that can't read. Nothing appears until the program ends, `readline` has no answer, and an abort loses all output. A resumable `run` that returns `Blocked(request, machine)` fixes all three. |
-| **Stack traces (M10)** | A trace is a `map` over the stack, captured at `throw`. |
-| **Tasks (a non-goal, but)** | Base's `print` takes the stream's lock and can wait behind the write. With frames as data, a task is a saved stack and `yieldto` swaps two lists. |
-| **A second engine (#353), portability (#101)** | Tiering, caches and compiled code need frames to enter and leave. A 1 GiB thread isn't available on wasm or embedded targets. |
+| *Proved* #3694 | [Each nonempty print][print] gets [one reply][listed]. |
+| *Proved* #3517 | [Reads][codec] respect padding. [Decoding][padding] reverses successful encoding for fields that fit. |
+| *Proved* #3538, layers 1–2, and #3728 | There is [one kind of global][global]: a type, `Any` unless one is declared, and a value, which may be missing. |
+| *Proved* #3538, layers 3–5 | At top level, `x = (g(); f())` [declares the global][layers] after `g()` and before `f()`, also inside a `let` or a nested block. *Ran:* rc2 has [the same order][place]. |
+| *Proved* #3540, [versions][rename] | A program's run and its copy, with versions renamed by a strictly increasing map, have [the same interaction][alike] up to that map, if the binding sees only their order. |
+| *Planned* #3669, [allocation handles][handles] | The same for the numbers of cells: `1,1,2` may become `4,4,9`. |
+| *Planned* replies | Pause after a partial write. Resume with the error and no repeated bytes. |
+| *Planned* M8, collection | Grow a vector holding 42 beyond capacity. Collect. Write 7 through the old reference. Read 7 there, 42 in the vector. |
+| *Planned* M10, exceptions | Replace 2 above with a box holding 42. Collect after the helper returns. Read 42 and retain the [throw location][trace]. |
+| *Planned* M11, input | Run the [two replies][line] through `readline`. In the research definition [`readline` still stops][readline] after the prompt. |
+| *Planned* host calls | Repeat the [proved file load][load] in Verne. The caller catches 13 and sees new names only after [`latestworld`][latest]. |
+| *Planned* tasks #3022–#3024 | A waiting task keeps its request and [caught box][tasks]. Reproduce the [single owner][owners] in the [two-thread test][tasks]. |
+| *Planned* compiled code, RFC 10 | Run the sum with and without it, before and after changing `>`. Same exchanges, same ending. |
 
-#344's spike recommended exactly this (§5.6, "a stack of frames inside the machine state, not Rattle
-recursion"). #336 adopted the frame and `step`, but not the stack or the handlers.
-
-## Evidence
-
-- **Calls recurse in the spec.** `runner` (`eval/specs/EvalIr.antt:499-501`) runs a method body
-  `run_from_with (runner bs k) …` one level down, and returns `thrown stack_overflow` at depth zero.
-  `depth = 100000` (`EvalIr.antt:494-495`), "which a 1 GiB stack (the binary's session thread) allows
-  with margin, at about 3 KB a level". *Rechecked.*
-- **And in the code.** `run_callee` (`eval/src/eval_ir.rt:602-627`) builds
-  `Machine { frame: …, process: empty_process(), world: m.world }`, swaps the process in, calls
-  `run_from(body, fuel, 1, &mut callee, depth - 1, bodies)` and swaps it back. The caller's frame stays
-  in the caller's Rust locals. *Rechecked.*
-- **The 1 GiB thread.** `cli/src/lib.rt:344` (`interpret_deep`) and `cli/verne/src/main.rt:97` run the
-  session under `thread::join_with_stack(1 << 30, …)`. *Rechecked.*
-- **Fuel.** `run_from` passes each step `f - 1` (`eval_ir.rt:929`), and `run_callee` runs the body with
-  that budget; the caller's count doesn't go down by what the callee used. The CLI gives each top-level
-  statement `FUEL = 1000000` (`cli/src/lib.rt:35`). A 100,000-iteration loop in one function runs out of
-  fuel today (`verne` binary built from `main` on 2026-12-23). *Rechecked.*
-- **Output is collected, then emitted.** `ran` (`cli/src/session.rt:41-55`) runs the program into a
-  buffer and pushes `Effect::Write(1, printed)`, then `Effect::Write(2, err)`, then `Effect::Exit`. With
-  `2>&1` on a pipe, Julia prints `1`, a soft-scope warning, `2`; `verne` prints `1`, `2`, the warning
-  (`docs/frontier/quick-fixes/11-stream-interleaving.md`). *Rechecked.*
-- **Size of what changes now.** `EvalIr.antt` is 547 lines, `eval_ir.rt` 1,022, `eval/proofs/Calls.antt`
-  196, `eval/lemmas/Walk.antt` 75. *Rechecked.*
-- **Throw conclusions in the refinement proof.** `Sim … (rv.threw y)` (`lower/proofs/Refine.antt:149`)
-  says the IR run *ends* with `thrown y`; `Refine.antt` (5,078 lines) has 22 explicit
-  `ended (finished (thrown …` conclusions. *Rechecked.*
-- **The refinement doesn't cover calls yet.** `Supp` is `⊥` for all five definition forms
-  (`Refine.antt:4711-4716`), so user calls aren't in `lower-refines`. Proving calls once, over the final
-  machine, costs less than proving them over `runner` and then again. *Rechecked.*
-- **Julia.** `print(io::IO, x)` takes `lock(io)` (`base/strings/io.jl:32-37` at `v1.14.0-rc1`); Julia's
-  interpreter catches with `jl_setjmp` (`src/interpreter.c:701`). *Rechecked.* On 1.14 a `println`
-  switches tasks when stdout is a pipe or pty but not when it is a file. *From the control report §2.3,
-  unchecked.*
-
-## Proposal
-
-```
-Activation = { code, pc, frame, world, result_stmt, handlers : List Handler }
-Handler    = { catch_pc, exc_depth }
-Task       = { stack : List Activation, excs : List (Value × Trace) }
-Machine    = { task : Task, process : Process }
-Control    = next | jump l | returned v | call body args | enter l | leave n | pop_exception k
-step       : Machine → Step                                  -- frame-local, as `step_with` is now
-run        : ℕ → Machine → Done (Outcome × Process) | Blocked (Request × Machine)
-```
-
-1. **The stack is in the spec,** not only in the code. The collector's claim quantifies over roots, and
-   handlers and tasks are semantic, so a code-only stack proved equal to a recursive spec would push the
-   invariant into every later proof.
-2. **`step` stays frame-local** and returns `Control`. Only `run` pushes and pops activations. Most
-   builtin-only statement proofs, and most of `Refine.antt`, should then survive. That is unverified, and
-   it is what the experiment measures.
-3. **Throw:** take the innermost handler of the top activation; if there is none, pop and repeat. Pops
-   cost no fuel. An abort (RFC 01) skips handlers.
-4. **`StackOverflowError`:** `call` when `length stack = depth`. That is a number in the state, not a
-   property of the host.
-5. **One fuel budget per run (#664),** charged per step, or only at back-edges and calls so later engines
-   can compile straight-line code freely (RFC 10). The CLI passes a practically unbounded budget; tests
-   pass small ones.
-6. **Effects are requests.** `write` and `read` leave the machine as `Blocked(request, machine)`.
-   `resume(machine, reply)` continues. A run's meaning is a function of the program and its replies. The
-   binary is a small partial loop: step, perform, resume. #313's contract becomes "the calls it makes are
-   the requests, in order". Writes may be batched for speed, with a proof that each stream's
-   concatenation is unchanged.
-7. **Rules that keep it open:**
-   - **Builtins are leaves.** A Rattle builtin never calls back into Julia (no native recursion into
-     `show`, `==`, `iterate` or `convert`). A callback is prelude Julia or a `Control.call` request.
-     `run_builtin` is the single seam today (#740).
-   - **Live values have a home.** At any point that can re-enter `run`, every live `Value` is in a slot,
-     an SSA value, an activation or the exception stack. Collect only at safe points, the head of `run`'s
-     loop, where this holds (RFC 03).
-   - **Events carry bytes.** `uncaught` currently carries `Value`s that the CLI renders later. Once values
-     are handles, a REPL or a logged `catch` would report mutated contents. Render when the event is
-     emitted.
-   - **Per-task state lives in `Task`**: frames, handlers, the exception stack, world age, and later
-     `ScopedValue` scope and the RNG. Then adding tasks doesn't split records in every proof.
-8. **Name the throw conclusion in `Refine.antt`.** Define `Unwinds` now to mean "ends with `y`", and make
-   node lemmas propagate it. At M10 only its definition and a few lemmas change.
-
-## Alternatives
-
-- **Keep recursion; return `thrown` through `runner` and handle `try` per frame.** The smallest change
-  for M10 exceptions. It gives no roots, no traces without a shadow stack, no streaming and no tasks, and
-  depth stays tied to the host.
-- **Recursion with a root set passed down, plus a frame lemma** ("a run never changes objects reachable
-  only from the extra roots"). A smaller diff with a subtler invariant, and it doesn't help resumption.
-- **The stack only in the code, the spec recursive** (the perf report's P1), proved equal by an invariant
-  relating the stack to pending recursive calls. Cheaper now, but the GC and handler claims want the stack
-  in the spec, so it would be redone at M8.
-- **A full CEK machine over `Expr`.** Rejected: IR is already the form Julia and a future JIT use.
-- **Interaction trees or effect handlers in the spec.** That needs coinduction, which AnTT doesn't have
-  (it has W-types instead), for little gain over requests and resume.
-
-## Experiment
-
-One session, in a scratch copy:
-
-1. Restate `walk` and `run_from-walk` (`eval/lemmas/Walk.antt`) over a `Machine` with a stack, with
-   `Control.call` and `returned` added and no handlers. Re-check the builtin-only simulation lemmas of
-   `Refine.antt` against it.
-2. **Measure:** the lines of `Refine.antt`, `Calls.antt` and `Walk.antt` that fail; the check time before
-   and after; `fib(25)` speed; and the deepest recursion reached without a 1 GiB thread.
-
-A second, independent session for the IO half: a toy machine (print, read line, call, return) with
-explicit frames, a `#![total]` `step` and a partial driver over `StdinSession`/`StdoutSession`. Check that
-"the writes are the requests in order" proves, and whether `Kept` accepts it with stderr (#556).
-
-**Supports the proposal:** most builtin-only lemmas survive unchanged (the forecast is that the failures
-are confined to call and return), `fib(25)` is within about 20% of today, and depth no longer needs the
-1 GiB thread. **Refutes or reshapes it:** a large share of `Refine.antt` fails because `step` can't stay
-frame-local, or the checker slows sharply; then the code-only stack with a recursive spec (the third
-alternative) is the better trade until M8.
-
-## Decide by
-
-**Before M8's first layer.** Today the change is `EvalIr.antt` and `eval_ir.rt` in part, `Calls.antt`
-rewritten, `Walk.antt` and `Invariants.antt` restated, the CLI session, and whatever `Refine.antt` needs
-(unknown until the experiment). Later, the same work comes after M8's roots, M10's handlers, M11's REPL and
-M12's macro-during-lowering calls have each threaded through the recursion, plus a refinement proof for
-calls done twice. Three research streams estimate the late cost at several times the early one; none of
-them measured it.
-
-## Open questions
-
-- Is depth 100,000 still the stated limit?
-- Should the tree evaluator `eval` stay recursive? (Suggested: yes; it is an M4 reference, see RFC 04.)
-- Is an interactive REPL a real M11 goal? It decides how much of item 6 lands at once.
-- Must Verne match Julia's output order when stdout is a *file*? Julia buffers there, so `2>&1` orders
-  differently than on a pipe (quick fix 11 proposes: match the pipe, state the file case).
-- Are tasks ever in scope? If yes, which switch points (`yield`, `wait`, channel ops, stream writes)?
-
-## Related proposals
-
-- **RFC 01, honest outcomes:** separates aborts (fuel, unsupported) from Julia exceptions; an abort is
-  what skips this machine's handlers.
-- **RFC 03, heap and state interfaces:** a spec heap that never collects, with roots as a spec function
-  of this machine and collection only at `run`'s loop head.
-- **RFC 04, reference semantics and coverage:** wants calls in `lower-refines`; doing that once, over
-  this machine, is the saving claimed here.
-- **RFC 08, fidelity charter:** what "the same output as Julia" means, including stream order.
-- **RFC 10, performance runway:** charging fuel only at back-edges and calls, and a second engine that
-  enters and leaves frames.
-
-## Would become
-
-A design note `docs/design/machine.md` and an epic-level issue placed before M8's first layer, closing or
-absorbing #664, with M10's handler work and #313 depending on it.
+[old]: https://github.com/crutcher/verne/blob/e287c9f27/docs/frontier/rfcs/02-the-machine.md#L1-L40
+[drivers]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L981-L991
+[research]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/README.md#L6-L17
+[interaction]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Interaction.antt#L44-L99
+[architecture]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/ARCHITECTURE.md#L20-L29
+[move]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Step.antt#L340-L349
+[state]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/State.antt#L336-L346
+[input]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/State.antt#L277-L282
+[sight]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Meaning.antt#L44-L74
+[stop]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/State.antt#L305-L316
+[words]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/README.md#L28-L31
+[limits]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L189-L206
+[split]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Meaning.antt#L17-L33
+[engine]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Meaning.antt#L120-L148
+[host]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Driven.antt#L25-L32
+[agreehost]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Driven.antt#L267-L294
+[compare]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/register/claims.md#L27
+[sample]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/README.md#L17-L26
+[agree]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/lemmas/Agree.antt#L454-L471
+[default]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/semantics/src/profile.rt#L49-L60
+[ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
+[frame]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L95-L111
+[call]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2253-L2278
+[resume]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2216-L2252
+[turn]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2297-L2334
+[print]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/process.rt#L1175-L1190
+[listed]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Listed.antt#L19-L31
+[trees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/PROOFS.md?plain=1#L99-L101
+[feed]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Foreign.antt#L415-L428
+[alike]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/PROOFS.md?plain=1#L254
+[tell]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L2527-L2555
+[binary]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L842-L847
+[listen]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4291-L4317
+[relay]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4689-L4716
+[keep]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/binding.rt#L40-L52
+[relayed]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Binding.antt#L232-L236
+[replacement]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/returning-call/README.md#L26-L41
+[again]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Step.antt#L288-L314
+[zero]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L3596-L3615
+[finally]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/src/linearize.rt#L1791-L1811
+[caught]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/State.antt#L293-L301
+[gc]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/register/claims.md#L39
+[roots]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/same-state/README.md#L20-L36
+[grant]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1372-L1385
+[array]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/arrays.md#L24-L40
+[loop]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/loop-compiler/README.md#L151-L159
+[lap]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/loop-compiler/README.md#L10-L15
+[reuse]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/world-reuse/ROUND2.md#L65-L82
+[pauses]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/melt-run/README.md#L24
+[padding]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/lemmas/Codec.antt#L324-L333
+[codec]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L379-L386
+[global]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Process.antt#L57-L68
+[rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md#L13-L21
+[load]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/names/src/Caught.antt#L88-L124
+[latest]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L1948
+[tasks]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/tasks/README.md#L9-L19
+[owners]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Ownership.antt#L75-L86
+[layers]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Lower.antt#L1279-L1291
+[place]: https://github.com/crutcher/verne/blob/4d69d33fc/tests/conformance/run/declare_block_let.jl
+[saved]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2185-L2210
+[rec]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2028-L2032
+[halt]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0010-foreign-call-environment/0006-halt-or-run.md#L9-L21
+[line]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/needs/proofs/Line.antt#L17-L59
+[readline]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/needs/README.md?plain=1#L30
+[height]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Step.antt#L161-L165
+[choices]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/world-reuse/README.md#L6-L9
+[handles]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0010-foreign-call-environment/0004-allocation.md#L10-L21
+[trace]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/needs/proofs/Runs.antt#L30-L42

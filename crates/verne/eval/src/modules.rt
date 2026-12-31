@@ -15,6 +15,7 @@ use crate::define::new_of;
 use lexer::scan::same;
 
 ghost { use Rattle.eval.specs.Modules as md };
+ghost { use Rattle.eval.specs.Process as pr };
 ghost { from std.List use map };
 ghost { from Rattle.base.specs use symbol, of_list };
 
@@ -154,7 +155,7 @@ pub fn main_found(n: &[u8], f: Option<BindingKind>, bg: &[Global]) -> Outcome
 {
     match f {
         // An explicit import's value is its module's binding's (#2354), here with no user modules.
-        Some(BindingKind::Imported(j, m, _)) => import_read(None, j, &m, &[], bg),
+        Some(BindingKind::Imported(j, m, _, _)) => import_read(None, j, &m, &[], bg),
         // A declared global with no value, typed (#2351) or not (#2525): Julia's "This global was declared
         // but not assigned.", with Base's hint, refused, when Base has the name.
         Some(BindingKind::Typed(_, None)) | Some(BindingKind::Declared) => {
@@ -220,51 +221,168 @@ fn in_module(s: &[u8], o: Outcome) -> Outcome
 // ---- What a module sees through `using` (#2354, layer 2)
 
 /// What user module `m` offers module `c` for `n` (`md.offer`): 0 nothing, 1 its own binding, 2 an export it
-/// binds nothing for.
+/// binds nothing for, 3 an import from Main whose binding the search cannot compare.
 fn offer(n: &[u8], c: u32, m: &UserModule) -> u8
     ensures { result ≡ md.offer n.now c m.now }
 {
     if has_index(c, &m.space.users) && public_flag(n, &m.space.publics) == 2 {
-        if find(&m.globals, n).is_some() { 1 } else { 2 }
+        match find(&m.globals, n) {
+            Some(BindingKind::Imported(j, _, _, _)) => if j == 0 { 3 } else { 1 },
+            Some(_) => 1,
+            None => 2,
+        }
     } else {
         0
     }
 }
 
-/// What the user modules `us` offer module `c` for `n` (`md.offers`): the place of the first that offers its
-/// binding, how many do (2 for two or more), and whether any exports `n` binding nothing.
-pub fn offers(n: &[u8], c: u32, us: &[UserModule]) -> (usize, u8, bool)
-    ensures { result ≡ md.offers n.now c us.now }
+/// The module and name an import's binding reads, if it is one (`md.import_target`).
+fn import_target(k: &BindingKind) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ md.import_target k.now }
 {
-    let mut first: usize = 0;
-    let mut count: u8 = 0;
-    let mut odd = false;
+    match k {
+        BindingKind::Imported(j, m, _, _) => Some((*j, copy(m))),
+        _ => None,
+    }
+}
+
+/// The source of the binding a module offers. An explicit import already points to its source.
+fn offer_source(n: &[u8], us: &[UserModule], j: usize) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ md.offer_source n.now us.now j }
+{
+    if j < (crate::process::TOPLEVEL as usize) - 3 && j < us.len() {
+        if let Some(k) = find(&us[j].globals, n) {
+            return match import_target(&k) {
+                Some(t) => Some(t),
+                None => Some(((j + 3) as u32, copy(n))),
+            };
+        }
+    }
+    None
+}
+
+/// A constant at the source. A mutable global never qualifies.
+fn source_const(k: u32, n: &[u8], us: &[UserModule], bg: &[Global]) -> Option<Value>
+    ensures { result ≡ md.source_const k n.now us.now bg.now }
+{
+    if k == 1 || k == 2 {
+        return match import_read(None, k, n, us, bg) {
+            Outcome::Ok(v) => Some(v),
+            Outcome::Thrown(_) => None,
+        };
+    }
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            if let Some(BindingKind::Constant(v)) = find(&us[j].globals, n) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Two paths to one source count once. Compare distinct constants by identity,
+/// except when a big number's identity is missing, even inside a tuple or instance.
+fn source_count(us: &[UserModule], bg: &[Global], a: Option<(u32, Vec<u8>)>, d: Option<(u32, Vec<u8>)>) -> u8
+    ensures { result ≡ md.source_count us.now bg.now a d }
+{
+    if let Some(a) = a {
+        if let Some(d) = d {
+            if a.0 == d.0 && same(&a.1, &d.1) {
+                return 1;
+            }
+            if let Some(v) = source_const(a.0, &a.1, us, bg) {
+                if let Some(w) = source_const(d.0, &d.1, us, bg) {
+                    if builtins::big_hold(&v) != 0 || builtins::big_hold(&w) != 0 {
+                        return 3;
+                    }
+                    return if base::values::same(&v, &w) { 1 } else { 2 };
+                }
+            }
+        }
+    }
+    2
+}
+
+fn merge_offer(n: &[u8], us: &[UserModule], i: usize, j: usize, count: u8) -> u8
+    ensures { result ≡ md.merge_offer n.now us.now i j count }
+{
+    if count == 1 {
+        source_count(us, &[], offer_source(n, us, i), offer_source(n, us, j))
+    } else {
+        count
+    }
+}
+
+/// Queue a forwarding module once. An unmodelled export still calls for a refusal.
+fn forward(n: &[u8], a: (usize, u8, bool), todo: &mut Vec<u32>, j: usize, m: &UserModule) -> (usize, u8, bool)
+    ensures { result ≡ (md.forward n.now (a, todo.old) j m.now).0 }
+    ensures queue { todo.new ≡ (md.forward n.now (a, todo.old) j m.now).1 }
+{
+    if is_sys(m) || sees_too(m.bare, n) || j >= (crate::process::TOPLEVEL as usize) - 3 {
+        return (a.0, a.1, true);
+    }
+    let k = (j + 3) as u32;
+    if !has_index(k, todo) {
+        todo.push(k);
+    }
+    a
+}
+
+/// Merge the exports visible to one module into the search.
+fn scan_offers(n: &[u8], c: u32, us: &[UserModule], a: (usize, u8, bool), todo: &mut Vec<u32>) -> (usize, u8, bool)
+    ensures { result ≡ (md.offers_go n.now c us.now (a, todo.old) 0 us.now).0 }
+    ensures queue { todo.new ≡ (md.offers_go n.now c us.now (a, todo.old) 0 us.now).1 }
+{
+    let mut found = a;
     let mut j: usize = 0;
     for m in us {
         let o = offer(n, c, m);
         if o == 1 {
-            if count == 0 {
-                first = j;
-                count = 1;
+            if found.1 == 0 {
+                found = (j, 1, found.2);
             } else {
-                count = 2;
+                found = (found.0, merge_offer(n, us, found.0, j, found.1), found.2);
             }
         } else if o == 2 {
-            odd = true;
+            found = forward(n, found, todo, j, m);
+        } else if o == 3 {
+            found = (found.0, found.1, true);
         }
         j += 1;
     }
-    (first, count, odd)
+    found
+}
+
+/// Find the binding behind the exports of n visible to c. Each forwarding module
+/// adds at most one step, even if two modules use each other.
+pub fn offers(n: &[u8], c: u32, us: &[UserModule]) -> (usize, u8, bool)
+    ensures { result ≡ md.offers n.now c us.now }
+{
+    let mut todo: Vec<u32> = Vec::new();
+    let mut found = scan_offers(n, c, us, (0, 0, false), &mut todo);
+    let mut i: usize = 0;
+    for m in us {
+        if i >= todo.len() {
+            return found;
+        }
+        let k = todo[i];
+        found = scan_offers(n, k, us, found, &mut todo);
+        i += 1;
+    }
+    found
 }
 
 /// The own binding of `n` of the user module at place `j`, read at version `l` in a module printed as `s`
 /// (`md.offered`).
-fn offered(l: Option<(u64, u64)>, n: &[u8], us: &[UserModule], j: usize, s: &[u8]) -> Outcome
-    ensures { result ≡ md.offered l n.now us.now j s.now }
+fn offered(l: Option<(u64, u64)>, n: &[u8], us: &[UserModule], j: usize, s: &[u8], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.offered l n.now us.now j s.now bg.now }
 {
     if j < us.len() {
         let f = look_of(l, n, &us[j].globals);
         match seen_kind(&f) {
+            Some(BindingKind::Imported(o, m, _, _)) => import_read(l, o, &m, us, bg),
             Some(k) => match held(k) {
                 Some(v) => Outcome::Ok(v),
                 None => Outcome::Thrown(Exception::UndefVarError(n.to_vec(), VarScope::Implicit(Box::new(s.to_vec()), 0))),
@@ -284,30 +402,11 @@ pub fn sees_too(bare: bool, n: &[u8]) -> bool
     if bare { is_core_export(n) } else { is_base_export(n) }
 }
 
-/// Whether binding `k` of `n` is a constant that is Base's own value of `n` (`md.const_is_base`).
-fn const_is_base(k: BindingKind, n: &[u8], bg: &[Global]) -> bool
-    ensures { result ≡ md.const_is_base k n.now bg.now }
-{
-    match k {
-        BindingKind::Constant(v) => match base_read(bg, n) {
-            Outcome::Ok(w) => base::values::same(&v, &w),
-            Outcome::Thrown(_) => false,
-        },
-        _ => false,
-    }
-}
-
-/// Whether the user module at place `j` binds `n` as a constant that is Base's own value of `n`
-/// (`md.offers_base`): rc1's `eq_bindings` then sees one binding (#2845).
+/// Compare the unique offer with Base by the same rule, including an explicit import.
 fn offers_base(n: &[u8], us: &[UserModule], j: usize, bg: &[Global]) -> bool
     ensures { result ≡ md.offers_base n.now us.now j bg.now }
 {
-    if j < us.len() {
-        if let Some(k) = find(&us[j].globals, n) {
-            return const_is_base(k, n, bg);
-        }
-    }
-    false
+    source_count(us, bg, offer_source(n, us, j), Some((1, copy(n)))) == 1
 }
 
 /// A name two modules give different bindings for, read in a module printed as `s` (`md.ambiguous`).
@@ -329,6 +428,9 @@ fn used_read(l: Option<(u64, u64)>, n: &[u8], c: u32, us: &[UserModule], bg: &[G
     ensures { result ≡ md.used_read l n.now c us.now bg.now bare s.now fb }
 {
     let (j, count, odd) = offers(n, c, us);
+    if count == 3 {
+        return Outcome::Thrown(Exception::Refused(4122));
+    }
     if odd {
         return Outcome::Thrown(Exception::Refused(4105));
     }
@@ -336,7 +438,7 @@ fn used_read(l: Option<(u64, u64)>, n: &[u8], c: u32, us: &[UserModule], bg: &[G
         return fb;
     }
     if count == 1 && (!sees_too(bare, n) || (!bare && offers_base(n, us, j, bg))) {
-        offered(l, n, us, j, s)
+        offered(l, n, us, j, s, bg)
     } else {
         ambiguous(bare, n, s, bg)
     }
@@ -356,7 +458,7 @@ pub fn seen_found(l: Option<(u64, u64)>, n: &[u8], f: Option<BindingKind>, c: u3
     ensures { result ≡ md.seen_found l n.now f c us.now bg.now s.now }
 {
     match f {
-        Some(BindingKind::Imported(j, m, _)) => import_read(l, j, &m, us, bg),
+        Some(BindingKind::Imported(j, m, _, _)) => import_read(l, j, &m, us, bg),
         Some(k) => main_found(n, Some(k), bg),
         None => used_read(l, n, c, us, bg, false, s, main_found(n, None, bg)),
     }
@@ -375,7 +477,7 @@ fn bare_seen_found(l: Option<(u64, u64)>, n: &[u8], f: Option<BindingKind>, c: u
     ensures { result ≡ md.bare_seen_found l n.now f c us.now s.now }
 {
     match f {
-        Some(BindingKind::Imported(j, m, _)) => import_read(l, j, &m, us, &[]),
+        Some(BindingKind::Imported(j, m, _, _)) => import_read(l, j, &m, us, &[]),
         Some(k) => bare_found(n, Some(k)),
         None => used_read(l, n, c, us, &[], true, s, bare_found(n, None)),
     }
@@ -397,7 +499,7 @@ fn types_kind(k: &BindingKind, us: &[UserModule], bg: &[Global]) -> bool
 {
     match k {
         BindingKind::Constant(Value::Type(_, _)) => true,
-        BindingKind::Imported(j, m, _) => reads_type(&import_read(None, *j, m, us, bg)),
+        BindingKind::Imported(j, m, _, _) => reads_type(&import_read(None, *j, m, us, bg)),
         _ => false,
     }
 }
@@ -432,7 +534,7 @@ fn passes_on(n: &[u8], c: u32, m: &UserModule) -> bool
         return false;
     }
     match find(&m.globals, n) {
-        Some(BindingKind::Imported(_, _, _)) => true,
+        Some(BindingKind::Imported(_, _, _, _)) => true,
         Some(_) => false,
         None => true,
     }
@@ -578,20 +680,38 @@ fn sys_holds(j: u32, m: &[u8], us: &[UserModule]) -> bool
     sys_held(&e)
 }
 
+/// Read an import from Main in its own globals at version `l` (`md.from_main`).
+fn from_main(l: Option<(u64, u64)>, b: &Option<BindingKind>, gs: &[Global]) -> Option<Outcome>
+    ensures { result ≡ md.from_main l b.now gs.now }
+{
+    if let Some(BindingKind::Imported(j, m, _, _)) = b {
+        if *j == 0 {
+            return Some(match seen_kind(&look_of(l, m, gs)) {
+                Some(BindingKind::Constant(v)) => Outcome::Ok(v),
+                _ => Outcome::Thrown(Exception::Refused(4109)),
+            });
+        }
+    }
+    None
+}
+
 /// User module `k`'s global `n`, read as Main's are (`md.user_read`, #2353, #2354); refused where one of
 /// Base's submodules lacks it (#2845).
-fn user_read(k: u32, m: &UserModule, n: &[u8], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.user_read k m.now n.now us.now bg.now }
+fn user_read(k: u32, m: &UserModule, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.user_read k m.now n.now gs.now us.now bg.now }
 {
-    user_found(None, k, m, n, find(&m.globals, n), us, bg)
+    user_found(None, k, m, n, find(&m.globals, n), gs, us, bg)
 }
 
 /// As `user_read`, `m`'s binding being `f`, as found at version `l` (`md.user_found`, #2877).
-fn user_found(l: Option<(u64, u64)>, k: u32, m: &UserModule, n: &[u8], f: Option<BindingKind>, us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.user_found l k m.now n.now f us.now bg.now }
+fn user_found(l: Option<(u64, u64)>, k: u32, m: &UserModule, n: &[u8], f: Option<BindingKind>, gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.user_found l k m.now n.now f gs.now us.now bg.now }
 {
     if sys_found(m, n, &f) {
         return Outcome::Thrown(Exception::Refused(4119));
+    }
+    if let Some(v) = from_main(l, &f, gs) {
+        return v;
     }
     if m.bare {
         in_module(&m.shown, bare_seen_found(l, n, f, k, us, &m.shown))
@@ -637,7 +757,7 @@ fn bare_found(n: &[u8], f: Option<BindingKind>) -> Outcome
     ensures { result ≡ md.bare_found n.now f }
 {
     match f {
-        Some(BindingKind::Imported(j, m, _)) => import_read(None, j, &m, &[], &[]),
+        Some(BindingKind::Imported(j, m, _, _)) => import_read(None, j, &m, &[], &[]),
         Some(BindingKind::Typed(_, None)) | Some(BindingKind::Declared) => {
             if base_lacks(&[], n) {
                 Outcome::Thrown(Exception::UndefVarError(n.to_vec(), VarScope::Declared))
@@ -749,7 +869,7 @@ fn module_from(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[Use
         if j < us.len() {
             let m = &us[j];
             let s = look_of(l, n, &m.globals);
-            fresh_or(l, &s, user_found(l, k, m, n, seen_kind(&s), us, bg))
+            fresh_or(l, &s, user_found(l, k, m, n, seen_kind(&s), gs, us, bg))
         } else {
             Outcome::Thrown(Exception::Refused(4004))
         }
@@ -798,7 +918,7 @@ fn main_defined(l: Option<(u64, u64)>, n: &[u8], gs: &[Global], bg: &[Global]) -
         return backdated_is(true, &s);
     }
     match seen_kind(&s) {
-        Some(BindingKind::Imported(j, m, _)) => defined_of(import_read(None, j, &m, &[], bg)),
+        Some(BindingKind::Imported(j, m, _, _)) => defined_of(import_read(None, j, &m, &[], bg)),
         Some(k) => match held(k) {
             Some(_) => Outcome::Ok(Value::Bool(true)),
             None => Outcome::Ok(Value::Bool(false)),
@@ -816,7 +936,7 @@ fn bare_defined(l: Option<(u64, u64)>, n: &[u8], gs: &[Global]) -> Outcome
         return backdated_is(true, &s);
     }
     match seen_kind(&s) {
-        Some(BindingKind::Imported(j, m, _)) => defined_of(import_read(None, j, &m, &[], &[])),
+        Some(BindingKind::Imported(j, m, _, _)) => defined_of(import_read(None, j, &m, &[], &[])),
         Some(k) => match held(k) {
             Some(_) => Outcome::Ok(Value::Bool(true)),
             None => Outcome::Ok(Value::Bool(false)),
@@ -825,13 +945,26 @@ fn bare_defined(l: Option<(u64, u64)>, n: &[u8], gs: &[Global]) -> Outcome
     }
 }
 
+/// An unambiguous exported constant is both defined and constant, including a module's self-name.
+fn used_constant(n: &[u8], c: u32, us: &[UserModule], bare: bool) -> Outcome
+    ensures { result ≡ md.used_constant n.now c us.now bare }
+{
+    let (j, count, odd) = offers(n, c, us);
+    if count == 1 && !odd && !sees_too(bare, n) && j < us.len() {
+        if let Some(BindingKind::Constant(_)) = find(&us[j].globals, n) {
+            return Outcome::Ok(Value::Bool(true));
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4107))
+}
+
 /// `isdefined(M, :n)` for module `k` at version `l` (`md.module_defined`, #3812).
 fn module_defined(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
     ensures { result ≡ md.module_defined l k n.now gs.now us.now bg.now }
 {
     if k == 0 {
         if via_using(n, 0, gs, us) {
-            return Outcome::Thrown(Exception::Refused(4107));
+            return used_constant(n, 0, us, false);
         }
         return main_defined(l, n, gs, bg);
     }
@@ -842,7 +975,7 @@ fn module_defined(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[
                 return Outcome::Thrown(Exception::Refused(4119));
             }
             if via_using(n, k, &us[j].globals, us) {
-                return Outcome::Thrown(Exception::Refused(4107));
+                return used_constant(n, k, us, us[j].bare);
             }
             if us[j].bare {
                 return bare_defined(l, n, &us[j].globals);
@@ -863,7 +996,7 @@ fn main_const(l: Option<(u64, u64)>, n: &[u8], gs: &[Global], bg: &[Global]) -> 
     }
     match seen_kind(&s) {
         Some(BindingKind::Constant(_)) => Outcome::Ok(Value::Bool(true)),
-        Some(BindingKind::Imported(j, m, _)) => sure(import_read(None, j, &m, &[], bg)),
+        Some(BindingKind::Imported(j, m, _, _)) => sure(import_read(None, j, &m, &[], bg)),
         Some(_) => Outcome::Ok(Value::Bool(false)),
         None => defined_of(base_seen(bg, n)),
     }
@@ -879,7 +1012,7 @@ fn bare_const(l: Option<(u64, u64)>, n: &[u8], gs: &[Global]) -> Outcome
     }
     match seen_kind(&s) {
         Some(BindingKind::Constant(_)) => Outcome::Ok(Value::Bool(true)),
-        Some(BindingKind::Imported(j, m, _)) => sure(import_read(None, j, &m, &[], &[])),
+        Some(BindingKind::Imported(j, m, _, _)) => sure(import_read(None, j, &m, &[], &[])),
         Some(_) => Outcome::Ok(Value::Bool(false)),
         None => defined_of(bare_seen(n)),
     }
@@ -891,7 +1024,7 @@ fn module_const(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[Us
 {
     if k == 0 {
         if via_using(n, 0, gs, us) {
-            return Outcome::Thrown(Exception::Refused(4107));
+            return used_constant(n, 0, us, false);
         }
         return main_const(l, n, gs, bg);
     }
@@ -902,7 +1035,7 @@ fn module_const(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[Us
                 return Outcome::Thrown(Exception::Refused(4119));
             }
             if via_using(n, k, &us[j].globals, us) {
-                return Outcome::Thrown(Exception::Refused(4107));
+                return used_constant(n, k, us, us[j].bare);
             }
             if us[j].bare {
                 return bare_const(l, n, &us[j].globals);
@@ -1136,12 +1269,7 @@ fn about(which: u8, vs: &[Value], us: &[UserModule]) -> Outcome
 fn import_error(nm: &[u8], n: &[u8]) -> Exception
     ensures { result ≡ md.import_error nm.now n.now }
 {
-    let mut m: Vec<u8> = Vec::new();
-    base::print::append(&mut m, b"cannot assign a value to imported variable Base.");
-    base::print::append(&mut m, n);
-    base::print::append(&mut m, b" from module ");
-    base::print::append(&mut m, nm);
-    Exception::ErrorException(m)
+    crate::process::import_assign(nm, n, &Some(b"Base".to_vec()))
 }
 
 /// `absent_error`'s first line (`md.absent_head`).
@@ -1215,14 +1343,6 @@ fn unbound_blocks(nm: &[u8], n: &[u8]) -> Exception
     }
 }
 
-/// An explicit import's error, assigned through module `nm` (`md.kind_blocks`'s, #2354): an import of
-/// Base's `m` names it; another's is refused.
-fn imported_blocks(nm: &[u8], j: u32, m: &[u8]) -> Exception
-    ensures { result ≡ md.imported_blocks nm.now j m.now }
-{
-    if j == 1 { import_error(nm, m) } else { Exception::Refused(4114) }
-}
-
 /// Why binding `k` of `n` in module `nm` can't take a value, if it can't (`md.kind_blocks`, #3728): a
 /// constant's or an import's error, or a type to check other than `Any`.
 fn kind_blocks(nm: &[u8], n: &[u8], k: BindingKind) -> Option<Exception>
@@ -1231,7 +1351,7 @@ fn kind_blocks(nm: &[u8], n: &[u8], k: BindingKind) -> Option<Exception>
     match k {
         BindingKind::Declared => None,
         BindingKind::Constant(_) => Some(const_assign(nm, n)),
-        BindingKind::Imported(o, m, _) => Some(imported_blocks(nm, o, &m)),
+        BindingKind::Imported(_, _, _, via) => Some(crate::process::import_assign(nm, n, &via)),
         BindingKind::Typed(h, _) => if h == crate::process::ANY_HANDLE { None } else { Some(Exception::Refused(4025)) },
     }
 }
@@ -1351,11 +1471,49 @@ fn const_out(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Outcome
     }
 }
 
+/// The two-argument builtin can answer for an existing local constant, global or import.
+fn const_without_value_at(m: &[u8], n: &[u8], binding: &Option<BindingKind>) -> Outcome
+    ensures { result ≡ md.const_without_value_at m.now n.now binding.now }
+{
+    match binding {
+        Some(BindingKind::Constant(_)) => Outcome::Ok(Value::Nothing),
+        Some(BindingKind::Typed(_, _)) => Outcome::Thrown(const_error_in(m, n, binding)),
+        Some(BindingKind::Imported(_, _, _, _)) => {
+            let mut msg: Vec<u8> = Vec::new();
+            base::print::append(&mut msg, b"cannot declare ");
+            base::print::append(&mut msg, m);
+            msg.push(46);
+            base::print::append(&mut msg, n);
+            base::print::append(&mut msg, b" constant; it was already declared as an import");
+            Outcome::Thrown(Exception::ErrorException(msg))
+        }
+        _ => Outcome::Thrown(Exception::Refused(4125)),
+    }
+}
+
+/// Declaring a constant without supplying a value, in Main or a held user module.
+fn const_without_value(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.const_without_value k n.now gs.now us.now }
+{
+    if k == 0 {
+        return const_without_value_at(b"Main", n, &find(gs, n));
+    }
+    if k >= 3 {
+        if let Some(m) = us.get((k - 3) as usize) {
+            if !is_sys(m) {
+                return const_without_value_at(&m.name, n, &find(&m.globals, n));
+            }
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4125))
+}
+
 /// `Core.declare_const(M, :x, v)` as a builtin (`md.declare_const_m`, #2877): rc2's `TypeError`s
 /// (`global_at`), its `ArgumentError` for fewer than two arguments or more than three, and `const`'s errors
 /// (`const_out`). The machine declares the constant itself (`eval_ir::declare_const_call`, by
 /// `const_target`), so the builtin refuses a declaration it would make, as the tree evaluators hold only
-/// plain globals. `Core.declare_const(M, :x)`, an undefined constant, is refused (R4125).
+/// plain globals. `Core.declare_const(M, :x)` checks existing bindings and refuses a new undefined
+/// constant (R4125).
 fn declare_const_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
     ensures { result ≡ md.declare_const_m vs.now gs.now us.now }
 {
@@ -1369,7 +1527,7 @@ fn declare_const_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
         Value::Module(k, _) => match &vs[1] {
             Value::Symbol(x) => {
                 if vs.len() == 2 {
-                    Outcome::Thrown(Exception::Refused(4125))
+                    const_without_value(*k, x, gs, us)
                 } else {
                     const_out(*k, x, gs, us)
                 }
@@ -1619,12 +1777,20 @@ fn up(d: usize, k: u32, us: &[UserModule]) -> u32
     at
 }
 
-/// `invalid using path: "n" does not name a module` (`md.not_module`).
-fn not_module(n: &[u8]) -> Exception
-    ensures { result ≡ md.not_module n.now }
+/// The statement names its keyword in path and rename errors (`md.import_word`).
+fn import_word(x: bool) -> Vec<u8>
+    ensures { result ≡ md.import_word x }
 {
-    let mut m: Vec<u8> = Vec::new();
-    base::print::append(&mut m, b"invalid using path: \"");
+    if x { b"import".to_vec() } else { b"using".to_vec() }
+}
+
+/// A non-module in the path (`md.not_module`).
+fn not_module(x: bool, n: &[u8]) -> Exception
+    ensures { result ≡ md.not_module x n.now }
+{
+    let mut m = b"invalid ".to_vec();
+    base::print::append(&mut m, &import_word(x));
+    base::print::append(&mut m, b" path: \"");
     base::print::append(&mut m, n);
     base::print::append(&mut m, b"\" does not name a module");
     Exception::ErrorException(m)
@@ -1653,12 +1819,12 @@ fn root_of(n: &[u8], p: &Process) -> Result<u32, Exception>
 }
 
 /// A path's step from module `k` to its global `n`, which must be a module (`md.step_of`).
-fn step_of(k: u32, n: &[u8], p: &Process) -> Result<u32, Exception>
-    ensures { result ≡ md.step_of k n.now p.now }
+fn step_of(x: bool, k: u32, n: &[u8], p: &Process) -> Result<u32, Exception>
+    ensures { result ≡ md.step_of x k n.now p.now }
 {
     match module_get(k, n, store::globals_of(p), store::modules_of(p), store::base_globals_of(p)) {
         Outcome::Ok(Value::Module(j, _)) => Ok(j),
-        Outcome::Ok(_) => Err(not_module(n)),
+        Outcome::Ok(_) => Err(not_module(x, n)),
         Outcome::Thrown(e) => {
             if k == 1 || k == 2 { Err(Exception::Refused(4102)) } else { Err(e) }
         }
@@ -1666,12 +1832,12 @@ fn step_of(k: u32, n: &[u8], p: &Process) -> Result<u32, Exception>
 }
 
 /// The module names `ns` reach from module `k`, a step each (`md.walk`).
-fn walk(k: u32, ns: &[Vec<u8>], p: &Process) -> Result<u32, Exception>
-    ensures { result ≡ md.walk k ns.now p.now }
+fn walk(x: bool, k: u32, ns: &[Vec<u8>], p: &Process) -> Result<u32, Exception>
+    ensures { result ≡ md.walk x k ns.now p.now }
 {
     let mut at = k;
     for n in ns {
-        match step_of(at, n, p) {
+        match step_of(x, at, n, p) {
             Ok(j) => at = j,
             Err(e) => return Err(e),
         }
@@ -1680,31 +1846,31 @@ fn walk(k: u32, ns: &[Vec<u8>], p: &Process) -> Result<u32, Exception>
 }
 
 /// The module a path of `d` dots and then names `ns` reaches (`md.path_module`).
-fn path_module(d: usize, ns: &[Vec<u8>], p: &Process) -> Result<u32, Exception>
-    ensures { result ≡ md.path_module d ns.now p.now }
+fn path_module(x: bool, d: usize, ns: &[Vec<u8>], p: &Process) -> Result<u32, Exception>
+    ensures { result ≡ md.path_module x d ns.now p.now }
 {
     if d == 0 {
         if ns.len() == 0 {
             return Err(Exception::Refused(4101));
         }
         return match root_of(&ns[0], p) {
-            Ok(k) => walk(k, &ns[1..], p),
+            Ok(k) => walk(x, k, &ns[1..], p),
             Err(e) => Err(e),
         };
     }
-    walk(up(d - 1, p.current, store::modules_of(p)), ns, p)
+    walk(x, up(d - 1, p.current, store::modules_of(p)), ns, p)
 }
 
 /// `using` of module `k` in the current module (`md.use_module`): refused for Main from a user module.
-fn use_module(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
-    ensures { result ≡ (md.use_module k ns.now p.old).0 }
-    ensures process { p.new ≡ (md.use_module k ns.now p.old).1 }
+fn use_module(k: u32, d: usize, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.use_module k d ns.now p.old).0 }
+    ensures process { p.new ≡ (md.use_module k d ns.now p.old).1 }
 {
     if k == 0 && p.current != 0 {
         return Some(Exception::Refused(4103));
     }
     let v = crate::store::newest(p);
-    if let Some(e) = bind_used(k, ns, p) {
+    if let Some(e) = bind_used(k, d, ns, p) {
         return Some(e);
     }
     let fresh = crate::store::newest(p) == v;
@@ -1712,16 +1878,15 @@ fn use_module(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
     None
 }
 
-/// `using` binds the module's own name, the path's last, in the current module (`md.bind_used`): a user
-/// module's, where the name is unbound; another binding of it is refused.
-fn bind_used(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
-    ensures { result ≡ (md.bind_used k (md.last_name ns.now) p.old).0 }
-    ensures process { p.new ≡ (md.bind_used k (md.last_name ns.now) p.old).1 }
+/// Only Main binds a package root explicitly (`md.bind_used`). Other paths see its exports.
+fn bind_used(k: u32, d: usize, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.bind_used k (md.package_name (pr.Process.current p.old) d ns.now) p.old).0 }
+    ensures process { p.new ≡ (md.bind_used k (md.package_name (pr.Process.current p.old) d ns.now) p.old).1 }
 {
-    if ns.len() == 0 || k < 3 {
+    if p.current != 0 || d != 0 || ns.len() != 1 || k < 3 {
         return None;
     }
-    let n = &ns[ns.len() - 1];
+    let n = &ns[0];
     match crate::process::cur_find(p, n) {
         None => {
             let s = crate::process::module_shown(p, k);
@@ -1741,9 +1906,9 @@ pub fn use_paths(p: &mut Process, qs: &[(usize, Vec<Vec<u8>>)]) -> Option<Except
     ensures process { p.new ≡ (md.use_paths qs.now p.old).1 }
 {
     for q in qs {
-        match path_module(q.0, &q.1, p) {
+        match path_module(false, q.0, &q.1, p) {
             Ok(k) => {
-                if let Some(e) = use_module(k, &q.1, p) {
+                if let Some(e) = use_module(k, q.0, &q.1, p) {
                     return Some(e);
                 }
             }
@@ -1755,30 +1920,33 @@ pub fn use_paths(p: &mut Process, qs: &[(usize, Vec<Vec<u8>>)]) -> Option<Except
 
 // ---- `import` and `using M: x` run (#2354, layer 3)
 
-/// The module and name an import's binding reads, if it is one (`md.import_target`).
-fn import_target(k: &BindingKind) -> Option<(u32, Vec<u8>)>
-    ensures { result ≡ md.import_target k.now }
-{
-    match k {
-        BindingKind::Imported(j, m, _) => Some((*j, copy(m))),
-        _ => None,
-    }
-}
-
 /// Whether a binding is `import`'s (`md.import_flag`).
 fn import_flag(k: &BindingKind) -> bool
     ensures { result ≡ md.import_flag k.now }
 {
     match k {
-        BindingKind::Imported(_, _, x) => *x,
+        BindingKind::Imported(_, _, x, _) => *x,
         _ => false,
     }
 }
 
-/// Where an import of `m` from module `j` reads (`md.import_source`).
-fn import_source(j: u32, m: &[u8], us: &[UserModule]) -> Result<(u32, Vec<u8>), Exception>
-    ensures { result ≡ md.import_source j m.now us.now }
+/// A module constant in Main is imported by name, so a redefinition stays visible.
+fn main_source(n: &[u8], gs: &[Global]) -> Result<(u32, Vec<u8>), Exception>
+    ensures { result ≡ md.main_source n.now gs.now }
 {
+    if let Some(BindingKind::Constant(Value::Module(_, _))) = find(gs, n) {
+        return Ok((0, copy(n)));
+    }
+    Err(Exception::Refused(4109))
+}
+
+/// Where an import of `m` from module `j` reads (`md.import_source`).
+fn import_source(j: u32, m: &[u8], gs: &[Global], us: &[UserModule]) -> Result<(u32, Vec<u8>), Exception>
+    ensures { result ≡ md.import_source j m.now gs.now us.now }
+{
+    if j == 0 {
+        return main_source(m, gs);
+    }
     if j == 1 || j == 2 {
         return Ok((j, copy(m)));
     }
@@ -1806,20 +1974,20 @@ fn import_source(j: u32, m: &[u8], us: &[UserModule]) -> Result<(u32, Vec<u8>), 
 }
 
 /// The binding an import of `m` from module `j` as `a` makes in the current module (`md.bind_import`).
-fn bind_import(x: bool, j: u32, m: &[u8], a: &[u8], p: &mut Process) -> Option<Exception>
-    ensures { result ≡ (md.bind_import x j m.now a.now p.old).0 }
-    ensures process { p.new ≡ (md.bind_import x j m.now a.now p.old).1 }
+fn bind_import(x: bool, j: u32, m: &[u8], a: &[u8], via: Option<Vec<u8>>, p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.bind_import x j m.now a.now via p.old).0 }
+    ensures process { p.new ≡ (md.bind_import x j m.now a.now via p.old).1 }
 {
     match crate::process::cur_find(p, a) {
         None => {
-            crate::process::cur_set_kind(p, a, BindingKind::Imported(j, copy(m), x));
+            crate::process::cur_set_kind(p, a, BindingKind::Imported(j, copy(m), x, via));
             None
         }
         Some(k) => match import_target(&k) {
             Some(t) => {
                 if t.0 == j && same(&t.1, m) {
                     let y = x || import_flag(&k);
-                    crate::process::cur_set_kind(p, a, BindingKind::Imported(j, copy(m), y));
+                    crate::process::cur_set_kind(p, a, BindingKind::Imported(j, copy(m), y, via));
                     None
                 } else {
                     Some(Exception::Refused(4111))
@@ -1830,13 +1998,68 @@ fn bind_import(x: bool, j: u32, m: &[u8], a: &[u8], p: &mut Process) -> Option<E
     }
 }
 
+/// The module in the statement, before following re-exports.
+fn imported_via(k: u32, us: &[UserModule]) -> Vec<u8>
+    ensures { result ≡ md.imported_via k us.now }
+{
+    if k == 1 {
+        return b"Base".to_vec();
+    }
+    if k == 2 {
+        return b"Core".to_vec();
+    }
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return copy(&us[j].name);
+        }
+    }
+    b"Main".to_vec()
+}
+
+/// A macro name starts with @ (`md.macro_name`).
+fn macro_name(n: &[u8]) -> bool
+    ensures { result ≡ md.macro_name n.now }
+{
+    n.len() != 0 && n[0] == 64
+}
+
+/// How Julia describes either name in a rename error (`md.rename_part`).
+fn rename_part(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ md.rename_part n.now }
+{
+    let mut m = if macro_name(n) { b"macro \"".to_vec() } else { b"non-macro \"".to_vec() };
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b"\"");
+    m
+}
+
+fn rename_error(x: bool, m: &[u8], a: &[u8]) -> Exception
+    ensures { result ≡ md.rename_error x m.now a.now }
+{
+    let mut msg = b"cannot rename ".to_vec();
+    base::print::append(&mut msg, &rename_part(m));
+    base::print::append(&mut msg, b" to ");
+    base::print::append(&mut msg, &rename_part(a));
+    base::print::append(&mut msg, b" in \"");
+    base::print::append(&mut msg, &import_word(x));
+    base::print::append(&mut msg, b"\"");
+    Exception::ErrorException(msg)
+}
+
 /// An import of `m` from module `j` as `a` (`md.import_from`).
 fn import_from(x: bool, j: u32, m: &[u8], a: &[u8], p: &mut Process) -> Option<Exception>
     ensures { result ≡ (md.import_from x j m.now a.now p.old).0 }
     ensures process { p.new ≡ (md.import_from x j m.now a.now p.old).1 }
 {
-    match import_source(j, m, store::modules_of(p)) {
-        Ok(t) => bind_import(x, t.0, &t.1, a, p),
+    if macro_name(m) != macro_name(a) {
+        return Some(rename_error(x, m, a));
+    }
+    match import_source(j, m, store::globals_of(p), store::modules_of(p)) {
+        Ok(t) => {
+            let via = if j == p.current { None } else { Some(imported_via(j, store::modules_of(p))) };
+            bind_import(x, t.0, &t.1, a, via, p)
+        }
         Err(e) => Some(e),
     }
 }
@@ -1896,7 +2119,7 @@ fn import_one(i: &(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>), p: &mut Process) -> O
     if i.0 == 0 && i.1.len() == 0 {
         return import_root(&i.2, &i.3, p);
     }
-    match path_module(i.0, &i.1, p) {
+    match path_module(true, i.0, &i.1, p) {
         Ok(j) => import_from(true, j, &i.2, &i.3, p),
         Err(e) => Some(e),
     }
@@ -1933,7 +2156,7 @@ pub fn import_names(x: bool, d: usize, ns: &[Vec<u8>], ms: &[(Vec<u8>, Vec<u8>)]
     ensures { result ≡ (md.import_names x d ns.now ms.now p.old).0 }
     ensures process { p.new ≡ (md.import_names x d ns.now ms.now p.old).1 }
 {
-    match path_module(d, ns, p) {
+    match path_module(x, d, ns, p) {
         Ok(j) => import_each(x, j, ms, p),
         Err(e) => Some(e),
     }
@@ -1946,7 +2169,7 @@ pub fn imp_value(l: Option<(u64, u64)>, k: &BindingKind, us: &[UserModule], bg: 
     ensures { result ≡ md.imp_value l k.now us.now bg.now }
 {
     match k {
-        BindingKind::Imported(j, m, _) => import_read(l, *j, m, us, bg),
+        BindingKind::Imported(j, m, _, _) => import_read(l, *j, m, us, bg),
         _ => Outcome::Thrown(Exception::Refused(4117)),
     }
 }
@@ -1981,7 +2204,7 @@ pub fn extend_error(k: &BindingKind, cur: &[u8], us: &[UserModule], bg: &[Global
     ensures { result ≡ md.extend_error k.now cur.now us.now bg.now }
 {
     match k {
-        BindingKind::Imported(j, m, x) => match import_read(None, *j, m, us, bg) {
+        BindingKind::Imported(j, m, x, _) => match import_read(None, *j, m, us, bg) {
             Outcome::Ok(Value::Function(_, _)) => {
                 if *x {
                     None

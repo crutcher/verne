@@ -49,10 +49,23 @@ drivers and their shared `driver` have one; a package without the file is not re
 ## Tests
 
 Every crate has tests (#1189): libraries, binaries and drivers alike. A crate's tests are its own
-`#[test]`s, run by a `rattle_test` target, or a package dedicated to them: `NAME/tests` (when the tests
-need a library that is built on the crate), `NAME/laws` (property tests), or a home that
-`crate_tests.ts` names (`syntax_matchers` for `syntax`). A test package is tests itself. A crate with
-no code (`facts`: lemmas only) is checked by its proofs, and by the proofs that use them. Difftests and
+`#[test]`s, run by a `rattle_test` target, or a package dedicated to them: `NAME/tests`, `NAME/laws`
+(property tests), or a home that `crate_tests.ts` names (`syntax_matchers` for `syntax`). A test
+package is tests itself.
+
+A `NAME/tests` package suits two cases:
+
+- **The tests need a library built on the crate** (`check`'s tests use `expect`, whose tests use
+  `check`), so inside the crate they would be a build cycle.
+- **The crate is large** (`eval`, #3266). A crate's own `#[test]`s make `NAME.tests` prove the whole
+  crate again with them, twice for `bazel test` (a theorem, and a linked one for the harness). A
+  package of tests proves only itself, on the crate's contracts.
+
+A package's tests see only the crate's public items. Where a test needs an internal item, make that
+one item `pub`, keeping its contract, or test it through a public function's contract. Never weaken
+a contract for a test.
+
+A crate with no code (`facts`: lemmas only) is checked by its proofs, and by the proofs that use them. Difftests and
 conformance runs check a crate further, but are not its tests: a driver's tests cover its pure parts,
 such as reading a line into an operation and writing an answer.
 
@@ -132,7 +145,8 @@ between the summary and **How it is checked**.
   ([PACKAGING.md](PACKAGING.md)). A test checks it.
 - **Listed:** a library has a row in its group's README (`crates/GROUP/README.md`, which
   `crate_docs.ts` checks), and a lemma library one in its crate's row; a tool, in
-  [tools/README.md](../tools/README.md).
+  [tools/README.md](../tools/README.md). A crate's test package (`<crate>/tests`, split out so that its proofs
+  don't re-prove the library) is listed by that crate's README, not by the group table.
 
 ## No roll-up docs
 

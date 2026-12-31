@@ -1,0 +1,134 @@
+-- The analysis manager (#4054, layer 6, #4062; docs/design/phase-reification.md, 3 and 4): what each
+-- analysis computes and what its result says (`run`, `Sound`), the one way an analysis runs (`require`,
+-- which refuses what isn't planned and caches in the code's own facts), a transform's step (`apply`,
+-- which drops every fact it doesn't preserve), and ADR 0013's three phases after lowering:
+-- `analyze` (`AnalyzerPhase`), `optimize` (`OptimizerPhase`) and `prepare`, which is `embed` then both. Each
+-- takes the `Context` an analysis reads besides the code (the design, 3.1).
+-- The plan (`ph.planned`, `ph.at_exit`) is semantics'; the facts' table (`fact`, `with_fact`,
+-- `keep_only`) is xir's.
+from Prim.Native.Nat use ℕ
+from native.List use length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.ir.specs use CodeInfo
+from Rattle.semantics.types use phases-Analysis, TailPosition, DefinedSlots, Effects, phases-OptimizerPass, phases-Phase, Analyzer,
+    profile-Semantics
+use Rattle.semantics.specs.Phases as ph
+from Rattle.xir.specs use XCode, Mark, R, fact, with_fact, keep_only, embed
+from Rattle.passes.specs use In, Up, tail_at, tail_sites
+from Rattle.passes.specs.Effects use Context, infer
+from Rattle.passes.specs.Defined use defined_slots, check
+from Rattle.passes.specs.Link use MarkSoundBy
+
+-- Whether an option holds a value.
+abbrev pub known : {A : Type 0} → Option A → Bool
+known none = false
+known (some y) = true
+
+-- ---- An analysis (3.1)
+
+-- What analysis `a` computes on `x` in context `cx` (what it reads besides the code). The tail positions are
+-- `tail_sites`, which read no context; the defined slots are `Defined`'s `defined_slots`, which read none either; the
+-- effects are E4's inference (`Effects`' `infer`).
+abbrev pub run : (a : phases-Analysis) → Context → XCode → R a
+run TailPosition cx x = tail_sites x
+run DefinedSlots cx x = defined_slots x
+run Effects cx x = infer cx x
+
+-- What a result says of the code. A tail position is a place where `tail_at` holds (RFC 13's
+-- `SoundTails`, over the fact). The defined slots are a certificate (`Defined`'s `check`), which `Lemmas.Defined`
+-- proves sound against eval. A mark says what its basis says (`Link`'s `MarkSoundBy`): a proved mark, that each
+-- effect it names holds of every run from where the mark holds (`Effects`' `MarkSound`, by E1's lift); a linked
+-- one, the same with each table of bodies that accepts it. In `Type 1`, as a mark's soundness speaks of every
+-- binding's state type.
+abbrev pub Sound : (a : phases-Analysis) → XCode → R a → Type 1
+Sound TailPosition x r = Up ((p : ℕ) → In p r → tail_at x p ≡ true)
+Sound DefinedSlots x r = Up (check x r ≡ true)
+Sound Effects x r = (m : Mark) → In m r → MarkSoundBy (Mark.basis m) x m
+
+-- `r′` claims no more than `r`: each of its entries is one of `r`'s; for the defined slots, it is `r` or claims nothing.
+abbrev pub Fewer : (a : phases-Analysis) → R a → R a → Type 0
+Fewer TailPosition r′ r = (p : ℕ) → In p r′ → In p r
+Fewer DefinedSlots r′ r = (r′ ≡ r) ⊎ (r′ ≡ [])
+Fewer Effects r′ r = (m : Mark) → In m r′ → In m r
+
+-- ---- Running an analysis (3.3)
+
+-- `a`'s result on `x` cached in `x`: the one already there, or a run in context `cx`.
+abbrev pub fill : phases-Analysis → Context → XCode → XCode
+fill a cx x = elim (fact a x) [ | some r ↦ x | none ↦ with_fact a (run a cx x) x ]
+
+-- The analyses `bs` that `a` needs, each filled first if it is planned. One level deep, as `ph.needs` is: no analysis
+-- that is needed needs another yet.
+abbrev pub needs_all : profile-Semantics → Context → List phases-Analysis → XCode → XCode
+needs_all s cx [] x = x
+needs_all s cx (b ∷ bs) x = needs_all s cx bs (cond (ph.planned s b) (fill b cx x) x)
+
+-- The one way an analysis runs: under `s`, the analyses it needs, then `fill`, if `a` is planned; refused (`x` as it
+-- is) if not.
+abbrev pub require : profile-Semantics → Context → phases-Analysis → XCode → XCode
+require s cx a x = cond (ph.planned s a) (fill a cx (needs_all s cx (ph.needs a) x)) x
+
+-- `require` for each of `bs`, in order.
+abbrev pub require_all : profile-Semantics → Context → List phases-Analysis → XCode → XCode
+require_all s cx [] x = x
+require_all s cx (a ∷ bs) x = require_all s cx bs (require s cx a x)
+
+-- ---- A transform (3.3)
+
+-- Transform `t`'s rewrite. No transform exists yet (E5's are the first). A clause sees one value of an
+-- enum with no variants, so these can't be split by cases until one does (semantics' README).
+abbrev pub rewrite : phases-OptimizerPass → XCode → XCode
+rewrite t x = x
+
+-- The analyses whose results `t` says it carries across.
+abbrev pub preserves : phases-OptimizerPass → List phases-Analysis
+preserves t = []
+
+-- Whether each of `bs` is one of `ks`.
+abbrev pub all_in : List phases-Analysis → List phases-Analysis → Bool
+all_in [] ks = true
+all_in (b ∷ bs) ks = ph.has b ks && all_in bs ks
+
+-- What `t` carries across: what it preserves whose needs it preserves too, so a fact kept never rests on one
+-- dropped (`kept-needs`). Closed under `needs` while needs are one level deep (`ph.needs`); a deeper chain
+-- repeats the filter.
+abbrev pub kept : phases-OptimizerPass → List phases-Analysis
+kept t = ph.keep (λ a. all_in (ph.needs a) (preserves t)) (preserves t)
+
+-- One step of the optimizer: the rewrite, then every fact `t` doesn't keep is dropped.
+abbrev pub apply : phases-OptimizerPass → XCode → XCode
+apply t x = keep_only (kept t) (rewrite t x)
+
+-- The transforms of `ts` that are on under `s`, in order.
+abbrev pub transform_all : profile-Semantics → List phases-OptimizerPass → XCode → XCode
+transform_all s [] x = x
+transform_all s (t ∷ ts) x = transform_all s ts (cond (ph.on (profile-Semantics.optimizer s) t) (apply t x) x)
+
+-- ---- The phases after lowering (2.2)
+
+-- Whether a phase is `AnalyzerPhase`.
+abbrev pub is_analyzer : phases-Phase → Bool
+is_analyzer Analyzer = true
+is_analyzer other = false
+
+-- `AnalyzerPhase`: `require` for each analysis homed there; each runs only if it is planned.
+abbrev pub analyze : profile-Semantics → Context → XCode → XCode
+analyze s cx x = require_all s cx (ph.keep (λ a. is_analyzer (ph.home a)) ph.analyses) x
+
+-- The optimizer's exit: `require` for each of `bs` that the evaluator must find.
+abbrev pub exit_from : profile-Semantics → Context → List phases-Analysis → XCode → XCode
+exit_from s cx [] x = x
+exit_from s cx (a ∷ bs) x = exit_from s cx bs (cond (ph.at_exit_has s a) (require s cx a x) x)
+
+-- `OptimizerPhase`: each transform that is on, then the exit, which recomputes a fact the evaluator
+-- needs if a transform dropped it.
+abbrev pub optimize : profile-Semantics → Context → XCode → XCode
+optimize s cx x = exit_from s cx ph.analyses (transform_all s ph.passes x)
+
+-- `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code, under `s`'s options, in context `cx`.
+abbrev pub prepare : profile-Semantics → Context → CodeInfo → XCode
+prepare s cx c = optimize s cx (analyze s cx (embed c))

@@ -80,3 +80,73 @@ println((P()^n, P()^2))
 An exponent written as an integer goes to `Base.literal_pow`, which can be specialized for that exponent
 ([docstring of `^`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/promotion.jl#L472)). Without a method there, it calls `^`, so most types never
 show the difference.
+
+**Assigning to an argument in a default can't change the value already passed.**
+*a bug* · [#3034](https://github.com/crutcher/verne/issues/3034) · Exact · Verne is right ([case 0012](../../variants/0012-default-argument.md))
+
+```julia
+f(x, y=(x=2), z=0) = x
+println(f(1))
+# 1; 1.14.0-rc1 and rc2: 2
+```
+
+The method for one argument forwards it to the method for three
+([optional arguments](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/methods.md#L885)). In `f(x, (x=2), 0)` the first argument
+is already 1 when the assignment runs. Both release candidates read `x` again. 1.10 and 1.13 print 1.
+
+**`a[i]` calls `Base.getindex`, whatever `getindex` means around it.**
+*promised* · Exact · Verne agrees
+
+```julia
+getindex(x::Int, i) = 0
+println((1[1], getindex(1, 1)))
+# (1, 0)
+```
+
+The manual says that bracket indexing is equivalent to a call of `getindex`
+([indexing](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/arrays.md#L628)). It's `Base`'s function that is meant. The `getindex`
+defined here is a new one, of this module, and only a call that is written out reaches it.
+
+**A method that names two arguments wins over one that takes any number.**
+*promised* · Exact · Verne agrees
+
+```julia
+f(x, y) = "two"
+f(x...) = "any number"
+println((f(1, 2), f(1)))
+# ("two", "any number")
+```
+
+Both methods take two values of any type, and there is no ambiguity. The one with a fixed number of arguments
+is the more specific one. The manual says so of a catch-all
+([methods](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/methods.md#L241)).
+
+**`f(x) = v` defines a method. It never stores `v` in what `f(x)` gives.**
+*promised* · Exact · Verne agrees
+
+```julia
+mutable struct Box
+    x::Int
+end
+b = Box(0)
+content(a) = a.x
+content(b) = 7
+println((b.x, content(b)))
+# (0, 7)
+```
+
+The last line but one looks like a write into `b.x`. It defines `content` again, with an argument that happens
+to be named `b`, and `b.x` keeps its 0. The manual says that a call can't be assigned to
+([differences from R](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/noteworthy-differences.md#L150)).
+
+**How deep a recursion can go isn't promised.**
+*free* · Profile · Verne agrees
+
+```julia
+f(n) = n == 0 ? 0 : 1 + f(n - 1)
+println(f(8192))
+# 8192
+```
+
+The same Julia with `--compile=min` throws a `StackOverflowError` here, with a warning. The limit is the size
+of the stack, and each way of running the code uses its own amount of it for a call.

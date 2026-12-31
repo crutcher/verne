@@ -1,0 +1,155 @@
+-- Preserve even the final frame of the recursive evaluator. Its agreement
+-- with the machine only compares the process when a call fails. Here we
+-- follow the recursion directly, from any statement and through any binding.
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌<◌, ◌-◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from Rattle.base.specs use exhausted, stack_overflow
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use heap_end, Machine, Control, next, jump, returned, SControl, plain, s_call, s_ask,
+    Result, out_of_fuel, out_of_calls, body_at, with_frame, s_step, run_control, told_m, caught,
+    step_with, runner, run_from_with, stmt_at, depth, run_alone, Answers, refusing
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.Lemmas.Limits use Cut
+from Rattle.facts.specs.Lemmas.State use done, stop
+
+abbrev pub Bodies : Type 0
+Bodies = Option (List Code)
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) where
+  abbrev Run : Type 0
+  Run = Result × (Machine × S)
+
+  abbrev One : Type 0
+  One = Step Control × (Machine × S)
+
+  abbrev Stable : ℕ → ℕ → ℕ → Run → Run → Type 0
+  Stable d k j x y = Cut d k j (out_of_calls x.0) ⊎ (x ≡ y)
+
+  -- At a call the two spellings of fuel failure both become stop exhausted.
+  abbrev Steady : ℕ → ℕ → ℕ → One → One → Type 0
+  Steady d k j x y = ((0 < d) × (x.0 ≡ stop exhausted)) ⊎ ((k < j) × (x.0 ≡ stop stack_overflow)) ⊎ (x ≡ y)
+
+  abbrev run : ℕ → ℕ → Code → ℕ → Machine × S → Run
+  run f k ci = run_from_with fa (runner fa bs k) bs ci f
+
+  abbrev More : ℕ → ℕ → Type 0
+  More f g = (k j : ℕ) → k ≤ j → (ci : Code) (i : ℕ) (ms : Machine × S) →
+    Stable (g - f) k j (run f k ci i ms) (run g j ci i ms)
+
+  deeper : (f g : ℕ) → More f g → (k j : ℕ) → k ≤ j → (ci : Code) (ms : Machine × S) →
+    Stable (g - f) k j (runner fa bs k f ci ms) (runner fa bs j g ci ms)
+  unfolding runner
+  deeper f g ih zero zero le ci ms = inr refl
+  deeper f g ih zero (suc j) le ci ms = inl (inr (omega, refl))
+  deeper f g ih (suc k) zero le ci ms = absurd omega
+  deeper f g ih (suc k) (suc j) le ci ms = elim (ih k j omega ci 1 ms) [
+    | inl cut ↦ inl (elim cut [ | inl dry ↦ inl dry | inr full ↦ inr (omega full.0, full.1) ])
+    | inr eq ↦ inr eq
+  ]
+
+  control : (f g : ℕ) → More f g → (k j : ℕ) → k ≤ j → (c : SControl) (ms : Machine × S) →
+    Steady (g - f) k j (run_control fa (runner fa bs k f) bs c ms) (run_control fa (runner fa bs j g) bs c ms)
+  control f g ih k j le (plain c) ms = inr (inr refl)
+  control f g ih k j le (s_ask q dst) ms = inr (inr refl)
+  control f g ih k j le (s_call n fr dst) ms =
+    let a = run_control fa (runner fa bs k f) bs (s_call n fr dst) ms in
+    let b = run_control fa (runner fa bs j g) bs (s_call n fr dst) ms in
+    elim (body_at bs n) as (λ o. body_at bs n ≡ o → Steady (g - f) k j a b) [
+      | none ↦ λ e. inr (inr (grind (e)))
+      | some body ↦ λ e.
+          let t : Machine × S = (with_frame fr ms.0, ms.1) in
+          elim (deeper f g ih k j le body t) [
+            | inr eq ↦ inr (inr (grind (e, eq)))
+            | inl cut ↦ elim cut [
+                | inl dry ↦ inl (dry.0, grind (e, dry.1))
+                | inr full ↦ inr (inl (full.0, grind (e, full.1)))
+              ]
+          ]
+    ] refl
+
+  -- Both steps tell exactly the same events. Keep the post-write state,
+  -- even on failure. Ordinary catches are part of the shared step.
+  one : (f g : ℕ) → More f g → (k j : ℕ) → k ≤ j → (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S) →
+    Steady (g - f) k j (caught i (step_with fa (runner fa bs k f) bs ci i st ms))
+                       (caught i (step_with fa (runner fa bs j g) bs ci i st ms))
+  one f g ih k j le ci i st ms =
+    let x = told_m fa (s_step bs ci i st) ms in
+    let a = caught i (step_with fa (runner fa bs k f) bs ci i st ms) in
+    let b = caught i (step_with fa (runner fa bs j g) bs ci i st ms) in
+    elim x.0 as (λ z. x.0 ≡ z → Steady (g - f) k j a b) [
+      | stop y ↦ λ e. inr (inr (rw e refl))
+      | done c ↦ λ e. elim (control f g ih k j le c x.1) [
+          | inl dry ↦ inl (dry.0, rw (e, dry.1) refl)
+          | inr rest ↦ inr (elim rest [
+              | inl full ↦ inl (full.0, rw (e, full.1) refl)
+              | inr eq ↦ inr (rw (e, eq) refl)
+            ])
+        ]
+    ] refl
+
+  carry : {d k j : ℕ} (a b x y : Run) → a ≡ x → b ≡ y → Stable d k j x y → Stable d k j a b
+  carry a b x y p q (inl cut) = inl (rw p cut)
+  carry a b x y p q (inr eq) = inr (cc (p, q, eq))
+
+  more : (f g : ℕ) → f ≤ g → More f g
+  more zero zero fg k j le ci i ms = inr refl
+  more zero (suc g) fg k j le ci i ms = inl (inl (omega, refl))
+  more (suc f) zero fg k j le ci i ms = absurd omega
+  more (suc f) (suc g) fg k j le ci i ms =
+    let ih : More f g = more f g omega in
+    let a = run (suc f) k ci i ms in
+    let b = run (suc g) j ci i ms in
+    let goal = Stable (g - f) k j a b in
+    let diff : suc g - suc f ≡ g - f = omega in
+    rw diff (elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → goal) [
+      | none ↦ λ e. inr (rw e refl)
+      | some st ↦ λ e. elim (one f g ih k j le ci i st ms) [
+          | inl dry ↦ inl (inl (dry.0, rw (e, dry.1) refl))
+          | inr rest ↦ elim rest [
+              | inl full ↦ inl (inr (full.0, rw (e, full.1) refl))
+              | inr eq ↦
+                  let t = caught i (step_with fa (runner fa bs k f) bs ci i st ms) in
+                  elim t.0 as (λ z. t.0 ≡ z → goal) [
+                    | stop y ↦ λ d. inr (grind (e, eq, d))
+                    | done c ↦ λ d. elim c as (λ z. c ≡ z → goal) [
+                        | returned v ↦ λ h. inr (grind (e, eq, d, h))
+                        | next ↦ λ h. carry a b (run f k ci (suc i) t.1) (run g j ci (suc i) t.1)
+                            (grind (e, d, h)) (grind (e, eq, d, h)) (ih k j le ci (suc i) t.1)
+                        | jump n ↦ λ h. carry a b (run f k ci n t.1) (run g j ci n t.1)
+                            (grind (e, d, h)) (grind (e, eq, d, h)) (ih k j le ci n t.1)
+                      ] refl
+                  ] refl
+            ]
+        ]
+    ] refl)
+
+  -- The premise of run_more below rules out only a fuel cut. At fixed
+  -- depth even a stack overflow must reproduce the entire answer.
+  pub run_more_under : (f g : ℕ) → f ≤ g → (k j : ℕ) → k ≤ j → (ci : Code) (i : ℕ) (ms : Machine × S) →
+    Cut (g - f) k j (out_of_calls (run_from_with fa (runner fa bs k) bs ci f i ms).0) ⊎
+    (run_from_with fa (runner fa bs k) bs ci f i ms ≡ run_from_with fa (runner fa bs j) bs ci g i ms)
+  run_more_under = more
+
+  -- A step's control at more fuel for what it calls: the same, unless the callee ran out (#2813).
+  pub control_more : (f g : ℕ) → f ≤ g → (k : ℕ) (c : SControl) (ms : Machine × S) →
+    ((run_control fa (runner fa bs k f) bs c ms).0 ≡ stop exhausted)
+      ⊎ (run_control fa (runner fa bs k f) bs c ms ≡ run_control fa (runner fa bs k g) bs c ms)
+  control_more f g le k c ms = elim (control f g (more f g le) k k omega c ms) [
+    | inl dry ↦ inl dry.1
+    | inr rest ↦ elim rest [ | inl full ↦ absurd (omega full.0) | inr eq ↦ inr eq ] ]
+
+  pub run_more : (f g : ℕ) → f ≤ g → (k : ℕ) (ci : Code) (i : ℕ) (ms : Machine × S) →
+    out_of_calls (run_from_with fa (runner fa bs k) bs ci f i ms).0 ≢ out_of_fuel →
+    run_from_with fa (runner fa bs k) bs ci f i ms ≡ run_from_with fa (runner fa bs k) bs ci g i ms
+  run_more f g le k ci i ms h = elim (more f g le k k omega ci i ms) [
+    | inl cut ↦ elim cut [ | inl dry ↦ absurd (h dry.1) | inr full ↦ absurd (omega full.0) ]
+    | inr eq ↦ eq ]
+
+pub loaded_more : (bs : Bodies) (f g : ℕ) → f ≤ g → (ci : Code) (i : ℕ) (m : Machine) →
+  out_of_calls (run_alone bs depth ci f i m).0 ≢ out_of_fuel →
+  run_alone bs depth ci f i m ≡ run_alone bs depth ci g i m
+loaded_more bs f g le ci i m h = ap (λ r. (r.0, r.1.0)) (run_more refusing bs f g le depth ci i (m, heap_end m) h)

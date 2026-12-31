@@ -55,21 +55,21 @@ export function cases(): Case[] {
       file: "0004-unsound-tuples-of-unions.md",
       issue: 540,
       what: "`<:` is unsound on tuples of unions",
-      places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`, "tests/conformance/run/known_differences.txt", "docs/rules/types.md"],
+      places: [`${types}/tests/src/subtype_tests.rt`, `${types}/PROOFS.md`, "tests/conformance/run/known_differences.txt", "docs/rules/types.md"],
     },
     {
       n: "0005",
       file: "0005-no-vararg-length-split.md",
       issue: 579,
       what: "`<:` doesn't split a `Vararg` on the left by length",
-      places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`],
+      places: [`${types}/tests/src/subtype_tests.rt`, `${types}/PROOFS.md`],
     },
     {
       n: "0006",
       file: "0006-kind-cover-over-tuples.md",
       issue: 598,
       what: "`<:` isn't transitive through `Type{T}`'s kind cover over tuples",
-      places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`],
+      places: [`${types}/tests/src/subtype_tests.rt`, `${types}/PROOFS.md`],
     },
     // 0007 and 0008 (#2012): their other places (the CLI's README, the syntax-errors folder, bigint's
     // README and spec, the difftest's generators) gain their citations under #963.
@@ -85,14 +85,14 @@ export function cases(): Case[] {
       file: "0008-bigint-second-sign.md",
       issue: 189,
       what: "`parse(BigInt, …)` accepts a second sign and inner spaces that every other integer type rejects",
-      places: ["README.md"],
+      places: ["README.md", "tests/difftest/bigint/README.md"],
     },
     {
       n: "0009",
       file: "0009-bottom-bound-specificity.md",
       issue: 2393,
       what: "Two types can each be more specific than the other, through a variable bounded by `Union{}`",
-      places: [`${types}/src/gspecific/tests.rt`, `${types}/specs/GSpecific.antt`, "README.md"],
+      places: [`${types}/tests/src/gspecific_tests.rt`, `${types}/specs/GSpecific.antt`, "README.md"],
     },
     {
       n: "0010",
@@ -107,7 +107,7 @@ export function cases(): Case[] {
       issue: 3053,
       what: "Whether a static parameter has a value can depend on how the `where` is written",
       places: [
-        `${types}/specs/GSearch.antt`, `${types}/src/gsearch/tests.rt`,
+        `${types}/specs/GSearch.antt`, `${types}/tests/src/gsearch_tests.rt`,
         `${cratePath("eval")}/specs/EvalIr.antt`, "tests/conformance/run_check/src/lib.rt",
         "tests/conformance/run/method_static_order.jl", "tests/conformance/run/method_static_relation.jl",
         "tests/conformance/run/method_static_bound_pin.jl", "tests/conformance/run/method_static_bound_outer.jl",
