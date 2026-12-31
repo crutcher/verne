@@ -71,8 +71,8 @@ So an annotation *allows* the compiler something, and a flag for the run may tak
 
 ## Are the claims in Base true?
 
-rc2's Base makes 198 of them outside `@inbounds`. The table in #3933 has 68 as false. **17 more are false**, so that 85
-are, 5 are proved, and 108 are open.
+rc2's Base makes 198 of them outside `@inbounds`. The table of #3933 had 68 as false. **17 more are false**, so that 85
+are, 5 are proved, and 108 are open. [`tests/effects`](../../../tests/effects/README.md) has all of them.
 
 ```
 bun probes/annotations/run.ts JULIA      # all of it: 5 minutes on 4 cores; the output is in out/
