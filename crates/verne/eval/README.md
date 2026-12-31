@@ -708,12 +708,9 @@ relation between processes, and `Rattle.eval.specs.Lemmas.LaterRun` its uses.
 | `look`, `Rule R A` | What a relation `R` needs: it is a preorder, it holds where the version, the bindings and the running module stay, and where only the version moves, and it holds of the four writers a statement uses (`module_assign`, `module_declare`, `module_define_const`, `module_set_kind`), for the names that `A` allows in a module. |
 | `StmtOk`, `CallOk`, `Names`, `FunctionOk`, `AnyHere` | What a statement can bind from a machine, allowed by `A`: the name in its text, a call's module and symbol, the function of Base's that a method declared for an import makes first, and for a struct filled any name of the running module. |
 | `rule-s_step`, `rule-step` | A statement's step is in `R`; and with its telling, the callee it enters or the question it asks, its value's delivery and a throw caught. |
-| `BodyOk`, `BodiesOk`, `rule-run` | **So is a run**, from any statement, at every end. |
-| `run-later`, `run-past`, `start-dated`, `start-opened` | A run ends in a `Later` process, and a `Past` one, whatever its code; a new process is one to start from. |
+| `BodyOk`, `BodiesOk`, `rule-run` | **So is a run**, from any statement, at every end. `BodyOk` asks `StmtOk` at every machine whose running module is the body's, not only at those that the run reaches: a call of a callee from an `ssa` value needs an `A` that allows every name, as `run-later` has. |
+| `run-later`, `run-past`, `start-dated`, `start-opened` | A run ends in a `Later` process, and a `Past` one, whatever its code; a new process (`pr.start`) is one to start from. |
 | `run-equal` | `EqualReadings`'s `EqualAt` for the two sides of a run. |
-| `OffBase`, `run-quiet`, `run-settled` | A run whose statements bind nothing in Base is `Quiet`, so a reading made before it stays right after it (`settled`). |
-| `touches`, `Spares`, `run-leaves` | A run whose statements can't bind `x` in a module leaves that `binding`: its partitions and its value (`binding-parts`, `binding-find`, `binding-look`). |
-| `text_spares`, `text-ok`, `text-leaves`, `text-offers` | The same from the text, for Main and every user module, and for what the modules in use give of `x`. A step that takes its name from a value counts as one that can bind it. |
 
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
