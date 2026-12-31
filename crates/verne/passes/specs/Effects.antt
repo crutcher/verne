@@ -39,7 +39,16 @@ from Rattle.xir.specs use julia, XCode, XStmt, Mark, Effect, nothrow, quiet, eff
     handlers_kept, Rely, lawful_rely, all_wrote_rely, proved, bare
 from Rattle.eval.specs.Code use Code
 from Rattle.eval.specs.Process use Process, any_handle
-from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, frame_at
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, frame_at, Handler, handlers
+from Rattle.facts.specs.Lemmas.Triple use Every
+from Rattle.xir.specs use Reading, read_function
+from Rattle.ir.specs use main
+from std.Bool use not
+use Rattle.eval.specs.Builtins as b
+from Rattle.base.specs use Outcome, ok, function
+from Rattle.eval.specs.EvalIr use read_in
+from Rattle.eval.specs.Lemmas.Calling use bound_readings
+from std.List use ◌++◌
 from Rattle.eval.specs.Interaction use Exchange, recorded
 use Rattle.eval.specs.Binding as bd
 from Rattle.eval.specs.Effects use Post, Has, NoThrow, Quiet, EffectFree, Footprint, WorldStable, InRegime
@@ -64,10 +73,16 @@ context p w = record { process = p; world = w }
 
 -- ---- What a mark says
 
+-- Mark `m` holds where a frame may run: at its world, and at each open handler's world, where a catch takes
+-- the frame (#3914). A call's first frame opens none.
+abbrev pub HoldsAt : Mark → Machine → Type 0
+HoldsAt m n = (holds_at (Machine.process n) (frame_at n) m ≡ true)
+  × Every (λ h. holds_at (Machine.process n) (Handler.world h) m ≡ true) (handlers n)
+
 -- A run of body `b` from `s` that starts where mark `m` of `x` holds: `b` is `x` but for its facts, every
--- reading of `m`'s proof finds at the frame's world what it found, and the start meets `J`.
+-- reading of `m`'s proof finds what it found wherever the frame may run (`HoldsAt`), and the start meets `J`.
 abbrev pub Starts : {S : Type 0} → XCode → Mark → (Machine → Type 0) → Code → Machine × S → Type 0
-Starts x m J b s = (bare b ≡ bare x) × (holds_at (Machine.process s.0) (frame_at s.0) m ≡ true) × J s.0
+Starts x m J b s = (bare b ≡ bare x) × HoldsAt m s.0 × J s.0
 
 -- The replies a mark relies on, by its name: any lawful reply, or every write written.
 abbrev pub regime_of : {S : Type 0} → Rely → bd.Regime S
@@ -211,6 +226,79 @@ pure_frame other = false
 abbrev pub all_pure : List XStmt → Bool
 all_pure [] = true
 all_pure (st ∷ rest) = pure_frame st && all_pure rest
+
+-- ---- Calls of the program's functions (E4 layer 3b, #3914)
+
+-- Whether reading `r` says Main's `n` holds a function no builtin runs (`Marks`' `read_function`).
+abbrev pub fn_read : List ℕ → Reading → Bool
+fn_read n (read_function main k dc) = same_bytes n k && not (b.op_decl dc)
+fn_read n other = false
+
+-- Whether one of readings `rs` says so.
+abbrev pub reads_fn : List Reading → List ℕ → Bool
+reads_fn [] n = false
+reads_fn (r ∷ rs) n = fn_read n r || reads_fn rs n
+
+-- A call (callee, then arguments) of Main's global that readings `rs` say holds such a function.
+abbrev pub fn_call : List Reading → List Operand → Bool
+fn_call rs (global main n ∷ args) = reads_fn rs n
+fn_call rs other = false
+
+-- A statement that makes such a call, its value to its place or to a slot.
+abbrev pub fn_stmt : List Reading → XStmt → Bool
+fn_stmt rs (julia (call xs)) = fn_call rs xs
+fn_stmt rs (julia (assign (to_slot n) (rhs_call xs))) = fn_call rs xs
+fn_stmt rs other = false
+
+-- A statement that acts on its frame alone, or makes such a call.
+abbrev pub call_frame : List Reading → XStmt → Bool
+call_frame rs st = pure_frame st || fn_stmt rs st
+
+abbrev pub all_call_frame : List Reading → List XStmt → Bool
+all_call_frame rs [] = true
+all_call_frame rs (st ∷ rest) = call_frame rs st && all_call_frame rs rest
+
+-- ---- The table check (E4 IPO layer 3c, #3914): a program's bodies, each marked `effect_free` and `quiet` with
+-- readings `rs` (`Summary`'s `free_mark`), checked; and the search for `rs`, whose result the check decides.
+
+-- Whether every body's statements act on their frame or call what `rs` names.
+abbrev pub all_free : List Reading → List XCode → Bool
+all_free rs [] = true
+all_free rs (x ∷ xs) = all_call_frame rs (XCode.code x) && all_free rs xs
+
+-- **The check:** readings of bindings alone (no method lookup), and every body as `all_free` says.
+abbrev pub free_check : List Reading → List XCode → Bool
+free_check rs bs = bound_readings rs && all_free rs bs
+
+-- The callee's name of a statement that calls Main's global.
+abbrev pub main_callee : XStmt → Option (List ℕ)
+main_callee (julia (call (global main n ∷ xs))) = some n
+main_callee (julia (assign (to_slot s) (rhs_call (global main n ∷ xs)))) = some n
+main_callee other = none
+
+-- The declaration of a function a read found.
+abbrev pub fn_decl : Outcome → Option ℕ
+fn_decl (ok (function d k)) = some d
+fn_decl other = none
+
+-- The reading a statement's call of Main's global asks, when `p` binds it at `w` to a function no builtin runs.
+abbrev pub stmt_reads : Process → ℕ → XStmt → List Reading
+stmt_reads p w st = elim (main_callee st) [
+  | some n ↦ elim (fn_decl (read_in main w n p)) [
+      | some d ↦ cond (b.op_decl d) [] (read_function main n d ∷ [])
+      | none ↦ []
+    ]
+  | none ↦ []
+  ]
+
+abbrev pub stmts_reads : Process → ℕ → List XStmt → List Reading
+stmts_reads p w [] = []
+stmts_reads p w (st ∷ rest) = stmt_reads p w st ++ stmts_reads p w rest
+
+-- **The search**, unproved: the readings for every body's calls of Main's globals.
+abbrev pub free_reads : Process → ℕ → List XCode → List Reading
+free_reads p w [] = []
+free_reads p w (x ∷ xs) = stmts_reads p w (XCode.code x) ++ free_reads p w xs
 
 -- ---- `nothrow` from definite assignment
 
