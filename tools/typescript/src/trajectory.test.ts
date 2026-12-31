@@ -10,8 +10,8 @@ import { join } from "node:path";
 import { capturing } from "../lib/output.ts";
 import type { Row } from "../lib/schedule.ts";
 import {
-  bandsByDay, budgetForecast, coverage, coverageView, decisionsOf, domainMap, domains, type Env, handoffView, type Issue, isLog, lead,
-  LEAD_CHARS, main, milestoneEtas, placeQueue, planSteps, prRefs, pyInt, queueOf, scaled, shortName, spreadOf, stateOf, testsView, upstreamOf,
+  bandsByDay, budgetForecast, coverage, coverageView, decisionsOf, domainMap, domains, type Env, handoffView, type Issue, isLog, LADDER, lead,
+  LEAD_CHARS, loadRung, main, milestoneEtas, placeQueue, planSteps, prRefs, pyInt, queueOf, scaled, shortName, spreadOf, stateOf, testRung, testsView, upstreamOf,
 } from "./trajectory.ts";
 
 let tmp = "";
@@ -276,10 +276,11 @@ test("domains: logs, upstream reports, epics and the not planned are not chunks"
 
 const covFile = (): any => ({
   measured: "2026-12-26", verne: "cef8551ab", julia: "1.14.0-rc1", julia_commit: "31c5bbd047",
-  roots: { base: { module: "Base" }, stdlib: { module: "Main", not_measured: { X: "no src/" } } },
+  roots: { base: { module: "Base" }, stdlib: { module: "Main", packages: { Dates: "in-tree", Pkg: "external" }, not_measured: { X: "no src/" } } },
   gaps: [["docstrings", "#2076", "R7"], ["modules", "#1998 (survey)"], ["unclassified", "—"]],
   files: [["base", "base/", "base/array.jl", 10, 4, [[0, 5], [2, 1]]], ["base", "base/compiler/", "base/compiler/ir.jl", 30, 30, []],
-    ["base", "base/", "base/tuple.jl", 20, 10, [[1, 2]]], ["stdlib", "Dates", "stdlib/Dates/src/types.jl", 8, 2, [[0, 6]]]],
+    ["base", "base/", "base/tuple.jl", 20, 10, [[1, 2]]], ["stdlib", "Dates", "stdlib/Dates/src/types.jl", 8, 2, [[0, 6]]],
+    ["stdlib", "Pkg", "stdlib/Pkg/src/Pkg.jl", 1, 1, []]],
 });
 
 test("the coverage map: roots, groups and files with totals, and the gaps' issues", () => {
@@ -291,9 +292,30 @@ test("the coverage map: roots, groups and files with totals, and the gaps' issue
   expect(base.groups.map((g: any) => [g.name, g.statements, g.lower])).toEqual([["base/", 30, 14], ["base/compiler/", 30, 30]]);
   expect(base.groups[0].files.map((f: any) => f.name)).toEqual(["tuple.jl", "array.jl"]);
   expect(base.groups[0].files[1].gaps).toEqual([[0, 5], [2, 1]]);
-  expect([std.name, std.module, std.lower, std.not_measured]).toEqual(["stdlib", "Main", 2, { X: "no src/" }]);
+  expect([std.name, std.module, std.lower, std.not_measured]).toEqual(["stdlib", "Main", 3, { X: "no src/" }]);
+  // A package fetched from outside Julia's tree is marked, so the console links no source for it.
+  expect(std.groups.map((g: any) => [g.name, g.external ?? false])).toEqual([["Dates", false], ["Pkg", true]]);
   expect(v.gaps).toEqual([{ name: "docstrings", issue: 2076, survey: false, code: "R7" }, { name: "modules", issue: 1998, survey: true, code: null },
     { name: "unclassified", issue: null, survey: false, code: null }]);
+});
+
+test("the ladder: a unit's load rung by parse and the share that lowers, its tests' rung by those that agree", () => {
+  expect(LADDER).toHaveLength(9);
+  expect([loadRung(4, 1, false), loadRung(4, 0), loadRung(4, 1), loadRung(4, 2), loadRung(4, 3), loadRung(4, 4), loadRung(0, 0)])
+    .toEqual([0, 1, 2, 3, 4, 5, 5]);
+  expect([testRung(undefined), testRung({ extracted: 0, agree: 0 }), testRung({ extracted: 3, agree: 0 }), testRung({ extracted: 3, agree: 1 }),
+    testRung({ extracted: 3, agree: 3 })]).toEqual([null, null, 6, 7, 8]);
+  const c = covFile();
+  c.files.push(["base", "base/compiler/", "base/compiler/bad.jl", 2, 0, [], -1]);
+  const v = coverageView(c, "2026-12-28");
+  expect(v.ladder).toEqual(LADDER);
+  const [base] = v.roots;
+  const file = (p: string) => base.groups.flatMap((g: any) => g.files).find((f: any) => f.path === p);
+  expect([file("base/array.jl").ladder, file("base/compiler/ir.jl").ladder]).toEqual([[2, null], [5, null]]);
+  expect([file("base/compiler/bad.jl").parse, file("base/compiler/bad.jl").ladder]).toEqual([-1, [0, null]]);
+  expect(file("base/array.jl")).not.toHaveProperty("parse");
+  // A group is not parsed only when none of its files is: base/compiler/ lowers 30 of 32.
+  expect(base.groups.map((g: any) => [g.name, g.ladder])).toEqual([["base/compiler/", [4, null]], ["base/", [2, null]]]);
 });
 
 test("a bad coverage file is refused", () => {
@@ -345,13 +367,16 @@ test("Julia's tests: groups, files and roots get theirs", () => {
   const array = group["base/"].files.find((f: any) => f.path === "base/array.jl");
   expect([array.tests.agree, array.tests.refused, array.tests.of]).toEqual([3, 2, ["test/arrayops.jl"]]);
   expect(group["base/"].files.find((f: any) => f.path === "base/tuple.jl")).not.toHaveProperty("tests");
+  // The tests' rung: 3 of 5 of array.jl's agree; 4 of base/'s 7; none tested of tuple.jl or base/compiler/.
+  expect([array.ladder, group["base/"].ladder, group["base/compiler/"].ladder]).toEqual([[2, 7], [2, 7], [5, null]]);
+  expect(group["base/"].files.find((f: any) => f.path === "base/tuple.jl").ladder).toEqual([3, null]);
   expect(std.groups[0].tests.julia_error).toBe(1);
   expect([base.tests.agree, std.tests.extracted]).toEqual([5, 3]);
 });
 
 test("Julia's tests: the measurement, the orphans and the unmapped", () => {
   const t = view().tests;
-  expect([t.measured, t.age_days, t.verne, t.totals.agree]).toEqual(["2026-12-25", 1, "abc1234567", 6]);
+  expect([t.measured, t.age_days, t.verne, t.julia_commit, t.totals.agree]).toEqual(["2026-12-25", 1, "abc1234567", "31c5bbd047", 6]);
   // base/strings/ has tests, but covFile's map has no such group.
   expect(t.orphans).toEqual(["base:base/strings/"]);
   expect(t.unmapped).toEqual(["test/compiler/x.jl"]);
@@ -528,7 +553,7 @@ test("--coverage and --tests add the map, read before GitHub; --tests alone is r
   expect(data.coverage.roots.map((r: any) => r.id)).toEqual(["base", "stdlib"]);
   expect(data.coverage.tests.totals.agree).toBe(6);
   expect(run.out.toString().split("\n").slice(1)).toEqual([
-    "coverage: Base 44/60 statements lower; stdlib 2/8 statements lower, measured 2026-12-26 at cef8551ab",
+    "coverage: Base 44/60 statements lower; stdlib 3/9 statements lower, measured 2026-12-26 at cef8551ab",
     "coverage: stale, measured on Julia 1.14.0-rc1 (31c5bbd047); the reference is 1.14.0-rc2 (ca0c5c992f): regenerate it with tools/typescript/src/inventory.ts (#3292)",
     "julia tests: 6 of 12 programs agree (5 in the expected-pass set), 4 refused, measured 2026-12-25 at abc1234567", ""]);
   const refused = capturing(() => main([out, "--tests", tests], fakeEnv()));

@@ -784,15 +784,40 @@ export function issueRef(text: string | null | undefined): [number | null, boole
   return [m ? pyInt(m[1]!) : null, (text || "").includes("survey")];
 }
 
+/**
+ * The conformance ladder (the maintainer, 2026-12-30: "parsable > lowerable > equivalent execution of
+ * unittests"): the rungs a corpus unit (a file of Julia's code) climbs, lowest first, which the console
+ * colours by one ordinal ramp. A unit has two places on it: how far it loads (`loadRung`: parse, then the
+ * share of its top-level statements that lower), and, when Julia's tests of it ran, how far they agree
+ * (`testRung`). They are kept apart because the data has them apart: tests of a unit can agree while it
+ * doesn't lower in full (they run on Verne's own builtins), so one rung a unit would hide one or the other.
+ * No data (a unit not measured, or one no test is of) is null.
+ */
+export const LADDER = ["not parsed", "parsed, none lowers", "lowers 1–49%", "lowers 50–74%", "lowers 75–99%", "lowers in full",
+  "tests run, none agree", "tests partly agree", "tests all agree"];
+export function loadRung(statements: number, lower: number, parsed = true): number {
+  if (!parsed) return 0;
+  if (lower === statements) return 5;
+  if (lower === 0) return 1;
+  return lower / statements < 0.5 ? 2 : lower / statements < 0.75 ? 3 : 4;
+}
+export function testRung(t: { extracted: number; agree: number } | undefined): number | null {
+  if (t === undefined || t.extracted === 0) return null;
+  return t.agree === 0 ? 6 : t.agree < t.extracted ? 7 : 8;
+}
+
 /** The coverage map's data from the inventory's export: each root (Base, stdlib), its groups (a Base
  * folder, a stdlib package) and their files, each with its statements and the statements that lower,
- * the files' top gaps as indices into `gaps`, and the age of the measurement in days. */
+ * the files' top gaps as indices into `gaps`, and the age of the measurement in days. A stdlib package
+ * the export's `packages` calls external (its source is fetched, not in Julia's tree) is `external`. Each
+ * file and group has its `ladder`: [its load rung, its tests' rung or null], `testsView` setting the second;
+ * `ladder` names the rungs. A root is any part of the corpus (Base, the stdlib; later, packages). */
 export function coverageView(cov: any, today: string): any {
   for (const k of ["measured", "verne", "julia", "roots", "gaps", "files"]) {
     if (!(k in cov)) throw new Error(`coverage: no ${pyRepr(k)}`);
   }
   const roots = new Map<string, Map<string, any[]>>();
-  for (const [root, group, path, n, low, gaps] of cov.files) {
+  for (const [root, group, path, n, low, gaps, parse] of cov.files) {
     if (!(root in cov.roots)) throw new Error(`coverage: ${path}'s root ${pyRepr(root)} isn't in roots`);
     if (!(0 <= low && low <= n) || gaps.some(([g]: number[]) => !(0 <= g! && g! < cov.gaps.length))) {
       throw new Error(`coverage: ${path}'s counts or gaps are out of range`);
@@ -800,7 +825,10 @@ export function coverageView(cov: any, today: string): any {
     if (!roots.has(root)) roots.set(root, new Map());
     const groups = roots.get(root)!;
     if (!groups.has(group)) groups.set(group, []);
-    groups.get(group)!.push({ path, name: path.slice(path.lastIndexOf("/") + 1), statements: n, lower: low, gaps: gaps.map((g: any[]) => [...g]) });
+    // A file that doesn't parse clean has its parse errors (-1: no answer); a clean one has none.
+    const unparsed = typeof parse === "number" && parse !== 0;
+    groups.get(group)!.push({ path, name: path.slice(path.lastIndexOf("/") + 1), statements: n, lower: low, gaps: gaps.map((g: any[]) => [...g]),
+      ...(unparsed ? { parse } : {}), ladder: [loadRung(n, low, !unparsed), null] });
   }
   const total = (xs: { statements: number; lower: number }[]) =>
     [xs.reduce((s, x) => s + x.statements, 0), xs.reduce((s, x) => s + x.lower, 0)] as const;
@@ -811,7 +839,10 @@ export function coverageView(cov: any, today: string): any {
     for (const [name, files] of named) {
       files.sort((a: any, b: any) => b.statements - a.statements || byCodePoint(a.path, b.path));
       const [n, low] = total(files);
-      groups.push({ name, statements: n, lower: low, files });
+      // A stdlib package outside Julia's tree (`packages`' "external") has no source at Julia's commit.
+      const parsed = files.some((f: any) => !("parse" in f));
+      groups.push({ name, statements: n, lower: low, files, ...(meta.packages?.[name] === "external" ? { external: true } : {}),
+        ladder: [loadRung(n, low, parsed), null] });
     }
     groups.sort((a, b) => b.statements - a.statements || byCodePoint(a.name, b.name));
     const [n, low] = total(groups);
@@ -824,7 +855,7 @@ export function coverageView(cov: any, today: string): any {
     return { name, issue: number, survey, code: code.length ? code[0] : null };
   });
   return { measured: cov.measured, age_days: daysBetween(today, cov.measured), verne: cov.verne, julia: cov.julia,
-    julia_commit: cov.julia_commit ?? null, gaps, roots: outRoots, issues_url: `https://github.com/${OWNER}/${REPO}/issues/` };
+    julia_commit: cov.julia_commit ?? null, ladder: LADDER, gaps, roots: outRoots, issues_url: `https://github.com/${OWNER}/${REPO}/issues/` };
 }
 
 /** The verdicts of a program julia_tests.ts extracted: they sum to `extracted`, which with `skipped` is `tests`. */
@@ -835,8 +866,8 @@ const TEST_KEYS = ["measured", "verne", "julia", "julia_commit", "counts", "tota
 /** Julia's own tests on the coverage map (#2862): `cov` is `coverageView`'s result, changed in place;
  * `tests` is `julia_tests.ts coverage --json`'s export. Each group a test area names gets `tests`, its
  * counts with its top blockers (`[blocker, programs, issues]`) and how many test files; each file of
- * Julia's code that test files are of, their counts summed; each root, its totals. The measurement goes
- * in `cov.tests`, with the areas that name no group of the map (`orphans`) and the test files no area
+ * Julia's code that test files are of, their counts summed; each root, its totals. The measurement (with
+ * its Julia commit, which the console links test files at) goes in `cov.tests`, with the areas that name no group of the map (`orphans`) and the test files no area
  * holds (`unmapped`).
  *
  * The tests' map is presubmit's, so it is on the reference Julia; the inventory's export is measured by
@@ -874,6 +905,7 @@ export function testsView(cov: any, tests: any, today: string): any {
       continue;
     }
     g.tests = { ...c, files: a.files, blockers: a.blockers.map((b: any) => [b.blocker, b.programs, b.issues]) };
+    g.ladder[1] = testRung(g.tests);
   }
   for (const t of tests.files) {
     const c = counts(t.counts, t.test);
@@ -882,10 +914,11 @@ export function testsView(cov: any, tests: any, today: string): any {
     if (!("tests" in f)) f.tests = { ...Object.fromEntries(keys.map(k => [k, 0])), of: [] };
     for (const k of keys) f.tests[k] += c[k];
     f.tests.of.push(t.test);
+    f.ladder[1] = testRung(f.tests);
   }
   for (const r of cov.roots) if (r.id in tests.roots) r.tests = counts(tests.roots[r.id], r.id);
   cov.tests = { measured: tests.measured, age_days: daysBetween(today, tests.measured), verne: tests.verne,
-    julia: tests.julia, totals: counts(tests.totals, "the totals"), orphans: orphans.sort(byCodePoint), unmapped: [...tests.unmapped] };
+    julia: tests.julia, julia_commit: tests.julia_commit, totals: counts(tests.totals, "the totals"), orphans: orphans.sort(byCodePoint), unmapped: [...tests.unmapped] };
   if (tests.stdlib_reach !== undefined) reachView(cov, tests.stdlib_reach);
   return cov;
 }

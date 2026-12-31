@@ -268,6 +268,20 @@ describe("coverage", () => {
     );
   });
 
+  test("a file that doesn't parse clean carries its parse errors", () => {
+    for (const [root, stmts, out, meta] of ROOTS) {
+      const d = join(tmp, root);
+      mkdirSync(d);
+      writeRoot(d, stmts, out);
+      writeFileSync(join(d, "meta.json"), JSON.stringify(meta));
+    }
+    writeFileSync(join(tmp, "base", "parse.tsv"), "base/x/b.jl\t2\tline 1: it's bad\nbase/a.jl\t0\t-\n");
+    writeFileSync(join(tmp, "stdlib", "parse.tsv"), "stdlib/P/src/p.jl\t-1\ttimeout\n");
+    const c = coverage(["base", "stdlib"], tmp, {});
+    expect(c.files.map((f) => [f[2], f[6]])).toEqual([["base/a.jl", undefined], ["base/x/b.jl", 2], ["stdlib/P/src/p.jl", -1]]);
+    expect(c.files[0]).toHaveLength(6);
+  });
+
   test("a gap with a refusal code carries it", () => {
     expect(exported({ docstrings: "R7" }).gaps).toEqual([
       ["docstrings", "#2076", "R7"],
