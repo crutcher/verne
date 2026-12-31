@@ -15,6 +15,8 @@ use core::marker::Model;
 use crate::process::{Cell, Defs};
 
 ghost { use Rattle.eval.specs.Foreign as fx };
+ghost { use Rattle.eval.specs.Regions as rg };
+ghost { from native.List use get_or };
 ghost { use Rattle.base.specs.Hashing as hsh };
 
 /// Why a binding refused a request (`fx.Refusal`): no entry of that name, a computed pointer, or a bound
@@ -129,9 +131,9 @@ impl Model for Reply {
 /// out of memory (#2881), a version and a handle's digits with a number (#3540 B1, #3380 K2), an integer's
 /// place with a cell or none. Its regime (#3687 R1, `fx.Regime`) is the replies its model gives
 /// (`regime_holds`), so each reply of `call`, `alloc`, `world`, `resolve` and `address` is one of them
-/// (`fx.reply-fixed`); the default is every lawful reply (`fx.lawful_regime`). Its digits are its own: the
-/// laws it is meant to keep are `fx.SameDigits`, `fx.Aligned`, `fx.ResolveAddress` and `fx.Disjoint`, which
-/// the stock digits keep (`digits`, `resolve_by`; `Lemmas.Digits`).
+/// (`fx.reply-fixed`); the default is every lawful reply (`fx.lawful_regime`). Its addresses are its own: the
+/// laws it is meant to keep are `fx.Aligned` and, within a run, those of `specs/AddressLaws.antt` (#4000), which
+/// `resolve_in` and `address_in` keep (`Lemmas.Regions`).
 pub trait Foreign {
     ghost S: { Type 0 };
 
@@ -403,13 +405,16 @@ pub fn resolved(e: usize, k: u64, d: u32, n: Vec<u8>, r: Reply) -> Outcome
 }
 
 /// A handle's digits as `bitcast(Int, p)`'s (`signed`) or `bitcast(UInt, p)`'s outcome (`fx.addressed`, #3380
-/// K2), for a pointer at offset `o`: the digits plus the offset, a machine word; any other reply refused
-/// (R4834).
+/// K2), for a pointer at offset `o`: the digits plus the offset, a machine word. The digits 0 are no address
+/// (#4000): refused (R4834), as any other reply is.
 pub fn addressed(signed: bool, o: u64, r: Reply) -> Outcome
     ensures { result ≡ fx.addressed signed o r }
 {
     match r {
         Reply::Number(x) => {
+            if x == 0 {
+                return Outcome::Thrown(Exception::Refused(4834));
+            }
             let w = ((x as u128 + o as u128) % 18446744073709551616) as u64;
             if signed { Outcome::Ok(Value::Int(w)) } else { Outcome::Ok(Value::UInt64(w)) }
         }
@@ -417,26 +422,124 @@ pub fn addressed(signed: bool, o: u64, r: Reply) -> Outcome
     }
 }
 
-/// Handle `h`'s stock digits (`fx.digits`, #3380 K2): `(h + 1) · 2^32`, a region of 2^32 bytes of its own; 0
-/// for a handle past the regions a machine word holds.
-pub fn digits(h: u64) -> u64
-    ensures { result ≡ fx.digits h }
+/// The digits of the region at place `i` (`fx.digits`): its first byte's address, `(i + 1) · 2^32`; 0 past the
+/// regions that a machine word holds.
+pub fn digits(i: u64) -> u64
+    ensures { result ≡ fx.digits i }
 {
-    if h < 4294967295 { (h + 1) * 4294967296 } else { 0 }
+    if i < 4294967295 { (i + 1) * 4294967296 } else { 0 }
 }
 
-/// The place integer `k` names among the handles below `c`, by the stock digits (`fx.resolve_by`, #3380 K2):
-/// the handle whose region holds it and the offset into that region; none if it lies in no such handle's
-/// region.
-pub fn resolve_by(c: usize, k: u64) -> Reply
-    ensures { result ≡ fx.resolve_by c k }
+/// A region that a run's addresses name (`rg.Region`, #4000): its place, and the cell that has it; none, if an
+/// integer in it was made a pointer first.
+pub type Region = (u64, Option<u64>);
+
+/// Whether place `i` is taken (`rg.taken`).
+fn is_taken(es: &[Region], i: u64) -> bool
+    ensures { result ≡ rg.taken i es.now }
+{
+    for e in es {
+        if e.0 == i {
+            return true;
+        }
+    }
+    false
+}
+
+/// The cell that has place `i` (`rg.cell_at`).
+fn cell_at(es: &[Region], i: u64) -> Option<u64>
+    ensures { result ≡ rg.cell_at i es.now }
+{
+    for e in es {
+        if e.0 == i {
+            return e.1;
+        }
+    }
+    None
+}
+
+/// Cell `h`'s place (`rg.place_of`).
+fn place_of(es: &[Region], h: u64) -> Option<u64>
+    ensures { result ≡ rg.place_of h es.now }
+{
+    for e in es {
+        if let Some(g) = e.1 {
+            if g == h {
+                return Some(e.0);
+            }
+        }
+    }
+    None
+}
+
+/// Which of the first `n` places are taken.
+fn taken_below(es: &[Region], n: usize) -> Vec<bool>
+    ensures { length result ≡ n }
+    ensures marks { (i : ℕ) → i < n → get_or result i false ≡ rg.taken i es.now }
+{
+    let mut marks: Vec<bool> = Vec::new();
+    while marks.len() < n {
+        marks.push(false);
+    }
+    for e in es {
+        if e.0 < n as u64 {
+            marks[e.0 as usize] = true;
+        }
+    }
+    marks
+}
+
+/// The first free place (`rg.free_place`).
+fn free_place(es: &[Region]) -> u64
+    ensures { result ≡ rg.free_place es.now }
+{
+    let marks = taken_below(es, es.len());
+    let mut i: usize = 0;
+    while i < marks.len() {
+        if !marks[i] {
+            return i as u64;
+        }
+        i += 1;
+    }
+    i as u64
+}
+
+/// Integer `k` made a pointer, among the regions `es` (`fx.resolve_in`, #4000): the cell whose region holds it and
+/// the offset, or none. A region without a cell is kept so for the rest of the run.
+pub fn resolve_in(es: &mut Vec<Region>, k: u64) -> Reply
+    ensures { (result, es.new) ≡ fx.resolve_in k es.old }
 {
     let j = k / 4294967296;
-    if 1 <= j && (j as usize) <= c && j < 4294967296 {
-        Reply::Pointed(j - 1, k % 4294967296)
-    } else {
-        Reply::Unmapped
+    if j == 0 {
+        return Reply::Unmapped;
     }
+    let c = cell_at(es, j - 1);
+    if !is_taken(es, j - 1) {
+        es.push((j - 1, None));
+    }
+    match c {
+        Some(h) => Reply::Pointed(h, k % 4294967296),
+        None => Reply::Unmapped,
+    }
+}
+
+/// Cell `h`'s place, a new region's if it has none (`rg.give`).
+fn give(es: &mut Vec<Region>, h: u64) -> u64
+    ensures { (result, es.new) ≡ rg.give h es.old }
+{
+    if let Some(i) = place_of(es, h) {
+        return i;
+    }
+    let i = free_place(es);
+    es.push((i, Some(h)));
+    i
+}
+
+/// Cell `h`'s address (`fx.address_in`, #4000): its region's digits, a new region's if it has none.
+pub fn address_in(es: &mut Vec<Region>, h: u64) -> Reply
+    ensures { (result, es.new) ≡ fx.address_in h es.old }
+{
+    Reply::Number(digits(give(es, h)))
 }
 
 /// A reply's number, if it is one (`fx.number_of`): what a host that shows a version takes.
@@ -737,7 +840,8 @@ pub fn count(next: &mut usize) -> Reply
 /// The refusing binding (`fx.refuse`): it binds no name, so it refuses every call and changes nothing; it
 /// allocates by counting from `next` (#2881: the maintainer, issuecomment-8167023179), so a program with a
 /// mutable struct runs under it. A root given no foreign binding runs with it, from the heap's length, the
-/// handle `grant` takes next. It echoes a version's number (#3540 B1).
+/// handle `grant` takes next. It echoes a version's number (#3540 B1). It gives no addresses (#4000): each is 0,
+/// which eval refuses, and every integer points nowhere.
 #[derive(Drop)]
 pub struct Refusing {
     pub next: usize,
@@ -767,11 +871,11 @@ impl Foreign for Refusing {
     }
 
     fn resolve(&mut self, k: u64) -> Reply {
-        resolve_by(self.next, k)
+        Reply::Unmapped
     }
 
     fn address(&mut self, h: u64) -> Reply {
-        Reply::Number(digits(h))
+        Reply::Number(0)
     }
 }
 
@@ -811,11 +915,11 @@ impl Foreign for Poking {
     }
 
     fn resolve(&mut self, k: u64) -> Reply {
-        resolve_by(self.next, k)
+        Reply::Unmapped
     }
 
     fn address(&mut self, h: u64) -> Reply {
-        Reply::Number(digits(h))
+        Reply::Number(0)
     }
 }
 
@@ -857,28 +961,29 @@ impl Foreign for Shifting {
     }
 
     fn resolve(&mut self, k: u64) -> Reply {
-        resolve_by(self.next, k)
+        Reply::Unmapped
     }
 
     fn address(&mut self, h: u64) -> Reply {
-        Reply::Number(digits(h))
+        Reply::Number(0)
     }
 }
 
 /// The moving binding (`fx.move`, #3380 K2): the tests' other digits. It refuses every call, as `Refusing`
-/// does, allocates by counting from `next`, echoes a version's number, and gives a cell's digits moved up by
-/// `by` (the stock ones plus `by`, below the last machine word; at it, the stock ones), resolving an integer by
-/// moving it back down, so a test sees that a pointer's integer is the binding's answer.
+/// does, allocates by counting from `next`, echoes a version's number, and numbers addresses in the order in which
+/// they are first asked (`address_in`), each moved up by `by`, below the last machine word (at it, not moved). It
+/// resolves an integer by moving it back down, so a test sees that a pointer's integer is the binding's answer.
 #[derive(Drop)]
 pub struct Moving {
     pub next: usize,
+    pub regions: Vec<Region>,
     pub by: u64,
 }
 
 impl Foreign for Moving {
-    ghost S = { ℕ × ℕ };
+    ghost S = { ℕ × List rg.Region × ℕ };
 
-    ghost state = { λ it. (it.next, it.by) };
+    ghost state = { λ it. (it.next, it.regions, it.by) };
 
     ghost answer = { fx.move };
 
@@ -899,11 +1004,11 @@ impl Foreign for Moving {
     }
 
     fn resolve(&mut self, k: u64) -> Reply {
-        if self.by <= k { resolve_by(self.next, k - self.by) } else { Reply::Unmapped }
+        if self.by <= k { resolve_in(&mut self.regions, k - self.by) } else { Reply::Unmapped }
     }
 
     fn address(&mut self, h: u64) -> Reply {
-        let d = digits(h);
+        let d = digits(give(&mut self.regions, h));
         if d < u64::MAX - self.by { Reply::Number(d + self.by) } else { Reply::Number(d) }
     }
 }
@@ -946,11 +1051,11 @@ impl Foreign for Ranking {
     }
 
     fn resolve(&mut self, k: u64) -> Reply {
-        resolve_by(self.next, k)
+        Reply::Unmapped
     }
 
     fn address(&mut self, h: u64) -> Reply {
-        Reply::Number(digits(h))
+        Reply::Number(0)
     }
 }
 
