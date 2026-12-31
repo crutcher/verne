@@ -52,7 +52,7 @@ world. Such a type or bound is closed or a type name's, like `Ptr`. The other bo
 | `Dispatched` | `Runs(k)`, an index into the table; `NoMethod`; `Ambiguous(app)`, the applicable entries' indices, in order; `GaveUp`. |
 | `dispatch(store, decls, g, table, w, ct)` | What a call of type `ct` in world `w` runs (`specs.dispatch`), as above; `g` is the open store the `TyG` signatures are in. Requires a well-formed store (`types::well_formed`) of at most 2^32 nodes. Each open question works on a copy of the store, so the answer is a function of the stores as they are. |
 | `covers(r, w)`, `live(w, e)`, `verdict(store, decls, g, w, ct, e, bd)`, `applicable(…)` | Covers world `w`; live in world `w`, its range covering it; the call's verdict for the entry (`specs.verdict`: `No` where it isn't live, else `<:` for a Stage A signature and `sub_closed` for an open one); applicable, its verdict `Yes` (`specs.applicable`). `bd` is the store's `types::subtype::bound` (required: `bd ≡ sa.bound store`), which `dispatch` computes once per call, since it reads every node. |
-| `static_slots(&mut store, decls, g, w, ct, e)` | One optional type per outer binder, outermost first (#1485). See [the search](../types/specs/GSearch.antt). A membership witness may fill a hole with bottom. Only a determined bottom, such as the payload of `Type{Union{}}`, is readable. A closed signature has no slots. |
+| `static_slots(&mut store, decls, g, w, ct, e)` | One optional type per outer binder, outermost first (#1485). They are the values that the call was accepted with (`static_slots` in [`GRefute.antt`](../types/specs/GRefute.antt), #4268). A membership witness may fill a hole with bottom. Only a determined bottom, such as the payload of `Type{Union{}}`, is readable. A closed signature has no slots. |
 | `Cache`, `new_cache()`, `SLOTS` | A leaf cache (#352): `SLOTS` (64) slots, each an `Option<Hit>`; a call's type picks its slot (`ct % SLOTS`). `new_cache` is empty (`specs.empty_cache`), and holds for any store, declarations and table (`empty-ok`). |
 | `Hit` | A cached answer: `ct`, the call's type; `world`; `entry`, the index of the entry it runs. |
 | `dispatch_cached(store, decls, g, table, w, ct, &mut cache)` | What a call runs, through the cache (`specs.through`): its hit, or else `dispatch`'s answer, which it then holds if it runs a method; `None` if the store isn't well formed. While the cache holds (`specs.CacheOk`), that is `dispatch`'s answer after the store's check (`through-search`), and the cache still holds after (`keeps-through`). Requires a store of at most 2^32 nodes. |
@@ -140,7 +140,8 @@ pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them
 | new, missed by the call | `Lift.add-missed` | `missed` is `true` in the new program |
 
 - `missed` is `misses` of `Frame`: the call has another function, another number of arguments, or an argument outside
-  its type or its variable's upper bound, where that is closed or a type name's, like `Ptr`. It is computed.
+  its type or its variable's upper bound, where that is closed or a type name's, like `Ptr`. A type as argument at
+  `::Type{T}` counts too. It is computed.
   `Miss.misses-more` carries it from the old program to every larger one, whatever the other bounds are.
 - `Pick.single` takes a call with one applicable method, and `Compare.several` one with several, if each two of them
   are closed and one is below the other (`chain`, computed once). `Pick.frame` is the general form: it needs that the
@@ -151,6 +152,6 @@ pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them
   `f(x::Tuple{Q})` and `f(x)`, after `f(x::T) where {T <: Q}` and `f(x::T) where {T <: P}`, `P` a type name; and
   `f(x::T) where T` does after the first of them.
 
-**Open:** a new method that misses the call only by the parameters of a type, as `Vector{T}` where both are vectors,
-or at `::Type{T}`; two applicable methods of which neither is below the other, or one is open; and an old open method that applies and
+**Open:** a new method that misses the call only by the parameters of a type, as `Vector{T}` where both are vectors;
+two applicable methods of which neither is below the other, or one is open; and an old open method that applies and
 isn't of the form above.
