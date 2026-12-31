@@ -1,15 +1,19 @@
-//! Whether a body's mark holds at a world (#3912, layer E3b of #3687; `specs/Marks.antt`): when every
-//! reading of its proof (`xir::Reading`) finds there what it found. A method lookup is dispatched again
-//! (`found`), a global read again (`module_first`); `holds_at` checks a whole mark, at a frame's world.
+//! Whether a body's mark holds at a world, and which calls may use it (#3912, layer E3b of #3687, #3952;
+//! `specs/Marks.antt`): a mark holds when every reading of its proof (`xir::Reading`) finds there what it
+//! found. A method lookup is dispatched again (`found`), a global read again (`reach`); `holds_at` checks a
+//! whole mark at a frame's world, and `usable` for a call of a type.
 
 use dispatch::{covers, dispatch, Dispatched};
 use lexer::scan::same;
-use xir::{Mark, Reading};
-use crate::process::{Defs, Global, Process};
+use xir::{Mark, Reach, Reading};
+use crate::base_names::is_base_export;
+use crate::modules::{offers, offers_base, sees_too, sys_found};
+use crate::process::{backdated, look_at, seen_kind, Defs, Global, PartKind, Partition, Process, UserModule};
 use crate::store;
 
 ghost { use Rattle.eval.specs.Marks as mk };
 ghost { use Rattle.eval.specs.Process as pr };
+ghost { use Rattle.dispatch.types as dt };
 
 // ---- A lookup found again
 
@@ -31,7 +35,8 @@ fn found_of(d: Dispatched) -> Option<Vec<usize>>
 }
 
 /// What a lookup of call type `ct` finds in world `w` (`mk.found`): dispatch's answer as entries, where
-/// the store is addressable and well formed, as a call dispatches.
+/// the store is addressable and well formed, as a call dispatches; `None` for a type that isn't concrete, as
+/// a later method for some of its calls can leave the answer for all of them as it was.
 pub fn found(d: &Defs, w: u64, ct: u32) -> Option<Vec<usize>>
     ensures { result ≡ mk.found d.now w ct }
 {
@@ -41,53 +46,194 @@ pub fn found(d: &Defs, w: u64, ct: u32) -> Option<Vec<usize>>
     if !types::well_formed(&d.store) {
         return None;
     }
+    if !types::flags::is_dispatch_tuple(&d.store, &d.decls, ct) {
+        return None;
+    }
     found_of(dispatch(&d.store, &d.decls, &d.g, &d.table, w, ct))
 }
 
 // ---- A global read again
 
-/// The first world of the partition of `g` that covers `v` (`mk.first_in` of its chain).
-fn first_in(v: u64, g: &Global) -> Option<u64>
-    ensures { result ≡ mk.first_in v (pr.chain g.now) }
+/// The partition `q` as a read finds it (`mk.stop_in`'s): its first world, and an import's target.
+fn stop(q: &Partition) -> (u64, Option<(u32, Vec<u8>)>)
+    ensures { result ≡ (dt.Range.first (pr.Partition.live q.now), mk.leads (pr.Partition.kind q.now)) }
+{
+    let to = match &q.kind {
+        PartKind::Imported(j, m, _) => Some((*j, m.clone())),
+        _ => None,
+    };
+    (q.live.first, to)
+}
+
+/// The partition of `g` that covers `v` (`mk.stop_in` of its chain).
+fn stop_in(v: u64, g: &Global) -> Option<(u64, Option<(u32, Vec<u8>)>)>
+    ensures { result ≡ mk.stop_in v (pr.chain g.now) }
 {
     if covers(&g.part.live, v) {
-        return Some(g.part.live.first);
+        return Some(stop(&g.part));
     }
     for q in &g.older {
         if covers(&q.live, v) {
-            return Some(q.live.first);
+            return Some(stop(q));
         }
     }
     None
 }
 
-/// The partition a read of `n` at `v` finds among `globals`, by its first world (`mk.first_at`).
-fn first_at(v: u64, globals: &[Global], n: &[u8]) -> Option<u64>
-    ensures { result ≡ mk.first_at v n.now globals.now }
+/// The partition a read of `n` at `v` finds among `globals` (`mk.stop_at`).
+fn stop_at(v: u64, globals: &[Global], n: &[u8]) -> Option<(u64, Option<(u32, Vec<u8>)>)>
+    ensures { result ≡ mk.stop_at v n.now globals.now }
 {
     for g in globals {
         if same(&g.name, n) {
-            return first_in(v, g);
+            return stop_in(v, g);
         }
     }
     None
 }
 
-/// Module `k`'s binding of `n` read at `v`, by its partition's first world (`mk.first_at` of
-/// `pr.module_bindings`): Base's own for 1, a user module's for its index, Main's for any other.
-pub fn module_first(p: &Process, k: u32, v: u64, n: &[u8]) -> Option<u64>
-    ensures { result ≡ mk.first_at v n.now (pr.module_bindings k p.now) }
+/// The first world of a partition that ends the read (`mk.ended`): none for an import's.
+fn ended(s: Option<(u64, Option<(u32, Vec<u8>)>)>) -> Option<u64>
+    ensures { result ≡ mk.ended s }
 {
-    if k == 1 {
-        return first_at(v, &p.store.base_globals, n);
+    match s {
+        Some((w, None)) => Some(w),
+        _ => None,
     }
-    if k >= 3 {
-        let j = (k - 3) as usize;
-        if j < p.store.modules.len() {
-            return first_at(v, &p.store.modules[j].globals, n);
+}
+
+/// The first world of the newest partition of `n` (`mk.newest_first`).
+fn newest_first(n: &[u8], globals: &[Global]) -> Option<u64>
+    ensures { result ≡ mk.newest_first n.now globals.now }
+{
+    for g in globals {
+        if same(&g.name, n) {
+            return Some(g.part.live.first);
         }
     }
-    first_at(v, &p.store.globals, n)
+    None
+}
+
+/// Where an import of module `j`'s `m` ends, read at `v` (`mk.target`).
+fn target(v: u64, j: u32, m: Vec<u8>, us: &[UserModule], bg: &[Global]) -> Option<Reach>
+    ensures { result ≡ mk.target v j m us.now bg.now }
+{
+    if j == 1 {
+        let w = newest_first(&m, bg);
+        return Some(Reach::ImportOf(1, m, w));
+    }
+    if j == 2 {
+        return Some(Reach::ImportOf(2, m, None));
+    }
+    if j >= 3 {
+        let i = (j - 3) as usize;
+        if i < us.len() {
+            return match ended(stop_at(v, &us[i].globals, &m)) {
+                Some(w) => Some(Reach::ImportOf(j, m, Some(w))),
+                None => None,
+            };
+        }
+    }
+    None
+}
+
+/// The binding of `n` that the user module at place `j` offers, read at `v` (`mk.taken`).
+fn taken(v: u64, n: &[u8], us: &[UserModule], j: usize) -> Option<Reach>
+    ensures { result ≡ mk.taken v n.now us.now j }
+{
+    if j < 4294967293 {
+        if j < us.len() {
+            return match ended(stop_at(v, &us[j].globals, n)) {
+                Some(w) => Some(Reach::Used(j as u32 + 3, w)),
+                None => None,
+            };
+        }
+    }
+    None
+}
+
+/// Where a read of a name module `c` binds nothing for ends, through the modules it uses (`mk.used_reach`).
+fn used_reach(v: u64, n: &[u8], c: u32, us: &[UserModule], bg: &[Global], bare: bool) -> Option<Reach>
+    ensures { result ≡ mk.used_reach v n.now c us.now bg.now bare }
+{
+    let (j, count, odd) = offers(n, c, us);
+    if odd {
+        return None;
+    }
+    if count == 0 {
+        let w = if is_base_export(n) { newest_first(n, bg) } else { None };
+        return Some(Reach::Implicit(w));
+    }
+    if count == 1 && (!sees_too(bare, n) || (!bare && offers_base(n, us, j, bg))) {
+        return taken(v, n, us, j);
+    }
+    if bare { None } else { Some(Reach::Ambiguous) }
+}
+
+/// Where a read of module `c`'s global `n` at `v` ends, its bindings being `gs` (`mk.seen_reach`).
+fn seen_reach(v: u64, n: &[u8], c: u32, gs: &[Global], us: &[UserModule], bg: &[Global], bare: bool) -> Option<Reach>
+    ensures { result ≡ mk.seen_reach v n.now c gs.now us.now bg.now bare }
+{
+    match stop_at(v, gs, n) {
+        Some((_, Some((j, m)))) => target(v, j, m, us, bg),
+        Some((w, None)) => Some(Reach::Own(w)),
+        None => {
+            if backdated(&look_at(v, gs, n)) {
+                None
+            } else {
+                used_reach(v, n, c, us, bg, bare)
+            }
+        }
+    }
+}
+
+/// Where a read of Base's global `n` by Base's own code at `v` ends (`mk.base_reach`).
+fn base_reach(v: u64, n: &[u8], bg: &[Global]) -> Option<Reach>
+    ensures { result ≡ mk.base_reach v n.now bg.now }
+{
+    match stop_at(v, bg, n) {
+        Some((_, Some(_))) => None,
+        Some((w, None)) => Some(Reach::Own(w)),
+        None => if backdated(&look_at(v, bg, n)) { None } else { Some(Reach::Implicit(None)) },
+    }
+}
+
+/// Where a read of user module `k`'s global `n` at `v` ends, its record being `u` (`mk.user_reach`).
+fn user_reach(v: u64, k: u32, n: &[u8], u: &UserModule, us: &[UserModule], bg: &[Global]) -> Option<Reach>
+    ensures { result ≡ mk.user_reach v k n.now u.now us.now bg.now }
+{
+    if sys_found(u, n, &seen_kind(&look_at(v, &u.globals, n))) {
+        return None;
+    }
+    if u.bare {
+        seen_reach(v, n, k, &u.globals, us, &[], true)
+    } else {
+        seen_reach(v, n, k, &u.globals, us, bg, false)
+    }
+}
+
+/// Where a read of module `k`'s `n` at world `w` ends (`mk.reach`): Main's for 0, Base's own for 1, Core's
+/// for 2, a user module's for its index; `None` for a read it doesn't follow. One that it follows may still
+/// be refused, as `Core.Base` is.
+pub fn reach(p: &Process, w: u64, k: u32, n: &[u8]) -> Option<Reach>
+    ensures { result ≡ mk.reach p.now w k n.now }
+{
+    let us = store::modules_of(p);
+    let bg = store::base_globals_of(p);
+    if k == 0 {
+        return seen_reach(w, n, 0, store::globals_of(p), us, bg, false);
+    }
+    if k == 1 {
+        return base_reach(w, n, bg);
+    }
+    if k == 2 {
+        return Some(Reach::Implicit(None));
+    }
+    let j = (k - 3) as usize;
+    if j < us.len() {
+        return user_reach(w, k, n, &us[j], us, bg);
+    }
+    None
 }
 
 /// Whether two reads found the same partition, or both none (`mk.same_first`).
@@ -97,6 +243,20 @@ fn same_first(a: Option<u64>, b: Option<u64>) -> bool
     match (a, b) {
         (Some(x), Some(y)) => x == y,
         (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether two reads ended alike (`mk.same_reach`): the name found the same way, at the same partition.
+fn same_reach(a: &Reach, b: &Reach) -> bool
+    ensures { result ≡ mk.same_reach a.now b.now }
+{
+    match (a, b) {
+        (Reach::Own(x), Reach::Own(y)) => *x == *y,
+        (Reach::ImportOf(j, m, x), Reach::ImportOf(k, n, y)) => *j == *k && same(m, n) && same_first(*x, *y),
+        (Reach::Used(j, x), Reach::Used(k, y)) => *j == *k && *x == *y,
+        (Reach::Implicit(x), Reach::Implicit(y)) => same_first(*x, *y),
+        (Reach::Ambiguous, Reach::Ambiguous) => true,
         _ => false,
     }
 }
@@ -112,7 +272,10 @@ pub fn reads_alike(p: &Process, w: u64, r: &Reading) -> bool
             Some(js) => js == *ks,
             None => false,
         },
-        Reading::ReadGlobal(k, n, f) => same_first(module_first(p, *k, w, n), *f),
+        Reading::ReadGlobal(k, n, r) => match reach(p, w, *k, n) {
+            Some(q) => same_reach(&q, r),
+            None => false,
+        },
     }
 }
 
@@ -126,4 +289,28 @@ pub fn holds_at(p: &Process, w: u64, m: &Mark) -> bool
         }
     }
     true
+}
+
+// ---- Which calls may use a mark (#3952)
+
+/// Whether a call of type `ct` is one that mark `m` was proved for (`mk.admits`): a subtype of its `entry`,
+/// where the store is addressable and well formed.
+pub fn admits(d: &Defs, ct: u32, m: &Mark) -> bool
+    ensures { result ≡ mk.admits d.now ct m.now }
+{
+    if d.store.len() > 4294967296 {
+        return false;
+    }
+    if !types::well_formed(&d.store) {
+        return false;
+    }
+    types::subtype::is_subtype(&d.store, &d.decls, ct, m.entry)
+}
+
+/// Whether a call of type `ct` at world `w` of `p` may use mark `m` (`mk.usable`): it is one the mark was
+/// proved for, and the mark holds there.
+pub fn usable(p: &Process, w: u64, ct: u32, m: &Mark) -> bool
+    ensures { result ≡ mk.usable p.now w ct m.now }
+{
+    admits(store::defs_of(p), ct, m) && holds_at(p, w, m)
 }
