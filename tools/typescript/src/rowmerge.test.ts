@@ -17,6 +17,23 @@ test("a row both sides added is kept once; blank lines aren't rows", () => {
   expect(bothAdded({ ours: ["x", "", "y"], base: [], theirs: ["x", "", "z"] })).toEqual(["x", "", "y", "", "z"]);
 });
 
+const section = (name: string, ...rows: string[]) => ["", `## ${name}`, "", "| Name | Says |", "|---|---|", ...rows];
+
+test("each side adds a section with a table: both tables keep their header", () => {
+  const [ours, theirs] = [section("A", "| a |", "| same |"), section("B", "| b |", "| same |")];
+  expect(bothAdded({ ours, base: [], theirs })).toEqual([...ours, ...theirs]);
+});
+
+test("both sides add one section with different rows: one header, all rows", () => {
+  const got = bothAdded({ ours: section("A", "| a |"), base: [], theirs: section("A", "| a |", "| b |") });
+  expect(got!.filter((line) => line.trim() !== "")).toEqual(["## A", "| Name | Says |", "|---|---|", "| a |", "| b |"]);
+});
+
+test("theirs adds a row that ours has, then a section: the row once, the section whole", () => {
+  const ours = ["| a |", ...section("A", "| x |")];
+  expect(bothAdded({ ours, base: [], theirs: ["| a |", ...section("B", "| y |")] })).toEqual([...ours, ...section("B", "| y |")]);
+});
+
 test("lines the three sides share at the start and the end are set aside", () => {
   expect(bothAdded({ ours: ["h", "a", "t"], base: ["h", "t"], theirs: ["h", "b", "t"] })).toEqual(["h", "a", "b", "t"]);
 });
