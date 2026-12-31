@@ -15,7 +15,7 @@ checks that every path an ADR names exists.
 
 | Number | Decision | Status |
 |---|---|---|
-| [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted |
+| [0001](0001-fix-proven-julia-bugs/README.md) | Verne may fix a proven bug in Julia instead of copying it | Accepted; condition 5 added 2026-12-30 (#3976) |
 | [0002](0002-prove-to-a-proxy-at-the-boundary/README.md) | Prove to a proxy at every boundary with the outside world; one thin host per real system | Accepted |
 | [0003](0003-build-our-own-surface/README.md) | Where Rattle's surface is thin, build our own clean library over its machinery | Accepted |
 | [0004](0004-strongest-marks/README.md) | Our own code carries the strongest marks it can prove | Accepted |

@@ -1,0 +1,371 @@
+-- The type store only grows (#4389): every handle a store had, it keeps, naming the same node (facts'
+-- `Prefix`). Interning keeps it (`intern-prefix`), and so does every operation built from interning:
+--
+-- - `union_of-prefix`: a union, through `merge` and `assemble`.
+-- - `meet-prefix`, `intersect-prefix`: an intersection, over any recursive meet that keeps it.
+-- - `search_at-prefix`, `static_slots-prefix`: the open search for a call's static parameters
+--   (`GSearch`): its left choices (`lchoose`), its guesses (`values`, `resolve`) and its checks
+--   (`intern_pass`).
+--
+-- A call that interns only so leaves every type that was there where it was, so dropping it renames
+-- types at most (#4297), and `effect_free` can state the growth (eval's `TypesGrew`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, inl, inr
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, replicate, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from Rattle.facts.specs.Lemmas.Interning use Prefix, prefix-refl, prefix-trans, prefix-pre
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each, Keeps, Pre, keeps-ret-pre, keeps-bind-pre, keeps-each-pre
+from Rattle.facts.specs.Lemmas.Lists use some_by
+from Rattle.types.types use Node, Decl, Param, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, Intern, Ty, gstore-GNode, gsets-Verdict, Yes,
+    gsearch-Trial, Candidate, Miss, Blocked
+from Rattle.types.specs use intern, nominal_le
+from Rattle.types.specs.Fast use fast_sub
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.Nodes use as_union
+from Rattle.types.specs.Order use union_cmp
+from Rattle.types.specs.Normal use union_of, tuple_of, flatten, subsume, isort, opt, merge, merge_down, merge_at, merge_node, merged,
+    merge_scan, all_eq, finish, assemble, somes, all_small
+from Rattle.types.specs.Meet use bottom, or_bottom, meets, zip, pad, union_meet, tuple_meet, vararg_meet, type_kind_meet, meet_struct,
+    meet_xy, meet_nodes, meet, intersect
+from Rattle.types.specs.GSets use put_a, intern_pass, try_env
+from Rattle.types.specs.GMatch use values
+from Rattle.types.specs.Lemmas.Interning use intern-prefix, cond-prefix, eq-prefix, tuple_of-prefix
+from Rattle.types.specs.Lemmas.GIntern use keeps-put-intern, keeps-values
+from Rattle.types.specs.Lemmas.GPass use keeps-pass
+use Rattle.types.specs.GSearch as sse
+use Rattle.types.specs.GMatch as sm
+
+-- Either way of a branch keeps the prefix, for a pair with the store second.
+pub cond-prefix-r : {X : Type 0} (s : List Node) (b : Bool) (x y : X × List Node) → Prefix s x.1 → Prefix s y.1 → Prefix s (cond b x y).1
+cond-prefix-r s true x y px py = px
+cond-prefix-r s false x y px py = py
+
+-- ---- A union
+
+merged-prefix : (store : List Node) (i r n : ℕ) (tm : List (Option ℕ) × ℕ) → Prefix store (merged store i r n tm).0
+merged-prefix store i r n tm =
+  cond-prefix store (eqb tm.1 n) (store, tm.0)
+    ((intern store (Vararg (replicate tm.1 r) r)).0, set tm.0 i (some (intern store (Vararg (replicate tm.1 r) r)).1))
+    (prefix-refl store) (intern-prefix store (Vararg (replicate tm.1 r) r))
+
+merge_node-prefix : (store : List Node) (temp : List (Option ℕ)) (i : ℕ) (n : Node) → Prefix store (merge_node store temp i n).0
+merge_node-prefix store temp i (Vararg xs r) =
+  cond-prefix store (ltb 0 (length xs) && all_eq xs r) (merged store i r (length xs) (merge_scan store r temp i (length xs))) (store, temp)
+    (merged-prefix store i r (length xs) (merge_scan store r temp i (length xs))) (prefix-refl store)
+merge_node-prefix store temp i other = prefix-refl store
+
+merge_at-prefix : (store : List Node) (temp : List (Option ℕ)) (i : ℕ) → Prefix store (merge_at store temp i).0
+merge_at-prefix store temp i = elim (dec_opt (opt (get_elem? temp i))) [
+  | inl y ↦ elim (dec_opt (get_elem? store y.0)) [
+      | inl z ↦ eq-prefix store (merge_node store temp i z.0).0 (merge_at store temp i).0 (grind (y.1, z.1)) (merge_node-prefix store temp i z.0)
+      | inr n ↦ eq-prefix store store (merge_at store temp i).0 (grind (y.1, n)) (prefix-refl store)
+    ]
+  | inr n ↦ eq-prefix store store (merge_at store temp i).0 (grind (n)) (prefix-refl store)
+]
+
+merge_down-prefix : (store : List Node) (temp : List (Option ℕ)) (k : ℕ) → Prefix store (merge_down store temp k).0
+merge_down-prefix store temp zero = prefix-refl store
+merge_down-prefix store temp (suc k) =
+  prefix-trans store (merge_at store temp (suc k)).0 (merge_down store temp (suc k)).0 (merge_at-prefix store temp (suc k))
+    (merge_down-prefix (merge_at store temp (suc k)).0 (merge_at store temp (suc k)).1 k)
+
+pub merge-prefix : (store : List Node) (ts : List ℕ) → Prefix store (merge store ts).0
+merge-prefix store ts = merge_down-prefix store (map some ts) (length ts - 1)
+
+assemble-prefix : (store : List Node) (xs : List ℕ) → Prefix store (assemble store xs).0
+assemble-prefix store [] = intern-prefix store Bottom
+assemble-prefix store (x ∷ []) = prefix-refl store
+assemble-prefix store (x ∷ y ∷ zs) =
+  cond-prefix store (all_small (x ∷ y ∷ zs)) ((intern store (Union (x ∷ y ∷ zs))).0, some (intern store (Union (x ∷ y ∷ zs))).1) (store, none)
+    (intern-prefix store (Union (x ∷ y ∷ zs))) (prefix-refl store)
+
+-- **A union keeps every handle.**
+pub union_of-prefix : (store : List Node) (ds : List Decl) (hs : List ℕ) → Prefix store (union_of store ds hs).0
+union_of-prefix store ds [] = intern-prefix store Bottom
+union_of-prefix store ds (h ∷ []) = prefix-refl store
+union_of-prefix store ds (h ∷ k ∷ hs) =
+  let l = isort (union_cmp store ds) (subsume store ds (flatten store (h ∷ k ∷ hs))) in
+  let mg = merge store l in
+  prefix-trans store mg.0 (finish mg).0 (merge-prefix store l) (assemble-prefix mg.0 (somes mg.1))
+
+-- ---- An intersection
+
+-- A meet, as `meet`'s recursive call is given to its parts, that keeps every handle.
+abbrev pub MeetGrows : (List Node → ℕ → ℕ → List Node × Option ℕ) → Type 0
+MeetGrows m = (s : List Node) (x y : ℕ) → Prefix s (m s x y).0
+
+bottom-prefix : (s : List Node) → Prefix s (bottom s).0
+bottom-prefix s = intern-prefix s Bottom
+
+or_bottom-prefix : (s : List Node) (r : List Node × Option ℕ) → Prefix s r.0 → Prefix s (or_bottom r).0
+or_bottom-prefix s (t, some h) p = p
+or_bottom-prefix s (t, none) p = prefix-trans s t (intern t Bottom).0 p (intern-prefix t Bottom)
+
+meets-prefix : (m : List Node → ℕ → ℕ → List Node × Option ℕ) → MeetGrows m → (s : List Node) (ps : List (ℕ × ℕ)) (acc : List ℕ)
+    → Prefix s (meets m s ps acc).0
+meets-prefix m hm s [] acc = prefix-refl s
+meets-prefix m hm s (p ∷ ps) acc =
+  let q = m s p.0 p.1 in
+  elim (dec_opt q.1) [
+    | inl y ↦ elim (dec (ltb y.0 (2 ^ 32))) [
+        | inl small ↦ eq-prefix s (meets m q.0 ps (acc ++ (y.0 ∷ []))).0 (meets m s (p ∷ ps) acc).0 (grind (y.1, small))
+            (prefix-trans s q.0 (meets m q.0 ps (acc ++ (y.0 ∷ []))).0 (hm s p.0 p.1) (meets-prefix m hm q.0 ps (acc ++ (y.0 ∷ []))))
+        | inr big ↦ eq-prefix s q.0 (meets m s (p ∷ ps) acc).0 (grind (y.1, big)) (hm s p.0 p.1)
+      ]
+    | inr n ↦ eq-prefix s q.0 (meets m s (p ∷ ps) acc).0 (grind (n)) (hm s p.0 p.1)
+  ]
+
+union_meet-prefix : (m : List Node → ℕ → ℕ → List Node × Option ℕ) → MeetGrows m → (s : List Node) (ds : List Decl) (ps : List (ℕ × ℕ))
+    → Prefix s (union_meet m s ds ps).0
+union_meet-prefix m hm s ds ps =
+  let q = meets m s ps [] in
+  elim (dec_opt q.1) [
+    | inl y ↦ eq-prefix s (union_of q.0 ds y.0).0 (union_meet m s ds ps).0 (grind (y.1))
+        (prefix-trans s q.0 (union_of q.0 ds y.0).0 (meets-prefix m hm s ps []) (union_of-prefix q.0 ds y.0))
+    | inr n ↦ eq-prefix s q.0 (union_meet m s ds ps).0 (grind (n)) (meets-prefix m hm s ps [])
+  ]
+
+tuple_meet-prefix : (m : List Node → ℕ → ℕ → List Node × Option ℕ) → MeetGrows m → (s : List Node) (ps : List (ℕ × ℕ)) (r : Option ℕ)
+    → Prefix s (tuple_meet m s ps r).0
+tuple_meet-prefix m hm s ps r =
+  let q = meets m s ps [] in
+  elim (dec_opt q.1) [
+    | inl y ↦ eq-prefix s (or_bottom (tuple_of q.0 y.0 r)).0 (tuple_meet m s ps r).0 (grind (y.1))
+        (or_bottom-prefix s (tuple_of q.0 y.0 r)
+          (prefix-trans s q.0 (tuple_of q.0 y.0 r).0 (meets-prefix m hm s ps []) (tuple_of-prefix q.0 y.0 r)))
+    | inr n ↦ eq-prefix s q.0 (tuple_meet m s ps r).0 (grind (n)) (meets-prefix m hm s ps [])
+  ]
+
+vararg_meet-prefix : (m : List Node → ℕ → ℕ → List Node × Option ℕ) → MeetGrows m → (s : List Node) (xs : List ℕ) (r : ℕ) (ys : List ℕ) (u : ℕ)
+    → Prefix s (vararg_meet m s xs r ys u).0
+vararg_meet-prefix m hm s xs r ys u =
+  let n = cond (leb (length xs) (length ys)) (length ys) (length xs) in
+  let q = m s r u in
+  elim (dec_opt q.1) [
+    | inl y ↦ elim (dec (ltb y.0 (2 ^ 32))) [
+        | inl small ↦ eq-prefix s (tuple_meet m q.0 (zip (pad xs r n) (pad ys u n)) (some y.0)).0 (vararg_meet m s xs r ys u).0 (grind (y.1, small))
+            (prefix-trans s q.0 (tuple_meet m q.0 (zip (pad xs r n) (pad ys u n)) (some y.0)).0 (hm s r u)
+              (tuple_meet-prefix m hm q.0 (zip (pad xs r n) (pad ys u n)) (some y.0)))
+        | inr big ↦ eq-prefix s q.0 (vararg_meet m s xs r ys u).0 (grind (y.1, big)) (hm s r u)
+      ]
+    | inr nn ↦ eq-prefix s q.0 (vararg_meet m s xs r ys u).0 (grind (nn)) (hm s r u)
+  ]
+
+type_kind_meet-prefix : (s : List Node) (ds : List Decl) (h t d : ℕ) → Prefix s (type_kind_meet s ds h t d).0
+type_kind_meet-prefix s ds h t d =
+  cond-prefix s (some_by (λ k. nominal_le ds k d) (member_kinds s t)) (s, some h) (bottom s) (prefix-refl s) (bottom-prefix s)
+
+meet_struct-prefix : (m : List Node → ℕ → ℕ → List Node × Option ℕ) → MeetGrows m → (s : List Node) (ds : List Decl) (a b : ℕ) (x y : Node)
+    → Prefix s (meet_struct m s ds a b x y).0
+meet_struct-prefix m hm s ds a b (Tuple xs) (Tuple ys) =
+  cond-prefix s (eqb (length xs) (length ys)) (tuple_meet m s (zip xs ys) none) (bottom s) (tuple_meet-prefix m hm s (zip xs ys) none) (bottom-prefix s)
+meet_struct-prefix m hm s ds a b (Tuple xs) (Vararg ys u) =
+  cond-prefix s (leb (length ys) (length xs)) (tuple_meet m s (zip xs (pad ys u (length xs))) none) (bottom s)
+    (tuple_meet-prefix m hm s (zip xs (pad ys u (length xs))) none) (bottom-prefix s)
+meet_struct-prefix m hm s ds a b (Vararg xs r) (Tuple ys) =
+  cond-prefix s (leb (length xs) (length ys)) (tuple_meet m s (zip (pad xs r (length ys)) ys) none) (bottom s)
+    (tuple_meet-prefix m hm s (zip (pad xs r (length ys)) ys) none) (bottom-prefix s)
+meet_struct-prefix m hm s ds a b (Vararg xs r) (Vararg ys u) = vararg_meet-prefix m hm s xs r ys u
+meet_struct-prefix m hm s ds a b (TypeOf t) (Nominal d) = type_kind_meet-prefix s ds a t d
+meet_struct-prefix m hm s ds a b (Nominal d) (TypeOf t) = type_kind_meet-prefix s ds b t d
+meet_struct-prefix m hm s ds a b x y = bottom-prefix s
+
+meet_xy-prefix : (m : List Node → ℕ → ℕ → List Node × Option ℕ) → MeetGrows m → (s : List Node) (ds : List Decl) (a b : ℕ) (x y : Node)
+    → Prefix s (meet_xy m s ds a b x y).0
+meet_xy-prefix m hm s ds a b x y = elim (dec_opt (as_union x)) [
+  | inl xs ↦ eq-prefix s (union_meet m s ds (map (λ x'. (x', b)) xs.0)).0 (meet_xy m s ds a b x y).0 (grind (xs.1))
+      (union_meet-prefix m hm s ds (map (λ x'. (x', b)) xs.0))
+  | inr nx ↦ elim (dec_opt (as_union y)) [
+      | inl ys ↦ eq-prefix s (union_meet m s ds (map (λ y'. (a, y')) ys.0)).0 (meet_xy m s ds a b x y).0 (grind (nx, ys.1))
+          (union_meet-prefix m hm s ds (map (λ y'. (a, y')) ys.0))
+      | inr ny ↦ eq-prefix s (meet_struct m s ds a b x y).0 (meet_xy m s ds a b x y).0 (grind (nx, ny)) (meet_struct-prefix m hm s ds a b x y)
+    ]
+]
+
+meet_nodes-prefix : (m : List Node → ℕ → ℕ → List Node × Option ℕ) → MeetGrows m → (s : List Node) (ds : List Decl) (a b : ℕ) (x y : Option Node)
+    → Prefix s (meet_nodes m s ds a b x y).0
+meet_nodes-prefix m hm s ds a b (some x) (some y) = meet_xy-prefix m hm s ds a b x y
+meet_nodes-prefix m hm s ds a b none y = bottom-prefix s
+meet_nodes-prefix m hm s ds a b (some x) none = bottom-prefix s
+
+-- **An intersection keeps every handle**, at any fuel.
+pub meet-prefix : (f : ℕ) (s : List Node) (ds : List Decl) (a b : ℕ) → Prefix s (meet f s ds a b).0
+meet-prefix zero s ds a b = prefix-refl s
+meet-prefix (suc f) s ds a b =
+  let mm : List Node → ℕ → ℕ → List Node × Option ℕ = λ s' x y. meet f s' ds x y in
+  let rest = meet_nodes mm s ds a b (get_elem? s a) (get_elem? s b) in
+  cond-prefix s (fast_sub (length s) s ds a b) (s, some a) (cond (fast_sub (length s) s ds b a) (s, some b) rest) (prefix-refl s)
+    (cond-prefix s (fast_sub (length s) s ds b a) (s, some b) rest (prefix-refl s)
+      (meet_nodes-prefix mm (λ s' x y. meet-prefix f s' ds x y) s ds a b (get_elem? s a) (get_elem? s b)))
+
+pub intersect-prefix : (s : List Node) (ds : List Decl) (a b : ℕ) → Prefix s (intersect s ds a b).0
+intersect-prefix s ds a b = meet-prefix (suc (length s)) s ds a b
+
+-- ---- The open search (`GSearch`)
+
+-- The left choices' state keeps the prefix of its store.
+abbrev pub LGrew : sse.LSt → sse.LSt → Type 0
+LGrew x y = Prefix x.1 y.1
+
+lgrew-pre : Pre LGrew
+lgrew-pre = (λ s. prefix-refl s.1, λ a b c ab bc. prefix-trans a.1 b.1 c.1 ab bc)
+
+keeps-lput : (n : Node) → Keeps LGrew (sse.lput n)
+keeps-lput n s = keeps-put-intern n s.1
+
+keeps-pick_member : (cs xs : List ℕ) → Keeps LGrew (sse.pick_member {X = List Node} cs xs)
+keeps-pick_member cs xs s = elim (dec_opt (get_elem? xs (sse.choice_at cs (length s.0)))) [
+  | inl y ↦ eq-prefix s.1 s.1 (sse.pick_member {X = List Node} cs xs s).1.1 (grind (y.1)) (prefix-refl s.1)
+  | inr n ↦ eq-prefix s.1 s.1 (sse.pick_member {X = List Node} cs xs s).1.1 (grind (n)) (prefix-refl s.1)
+]
+
+keeps-lchoose_node : (R : ℕ → St sse.LSt ⊤ ℕ) → ((k : ℕ) → Keeps LGrew (R k)) → (cs : List ℕ) (h : ℕ) (n : Node)
+    → Keeps LGrew (sse.lchoose_node R cs h n)
+keeps-lchoose_node R hr cs h (Tuple xs) =
+  keeps-bind-pre LGrew lgrew-pre (each R xs) (λ ys. sse.lput (Tuple ys)) (keeps-each-pre LGrew lgrew-pre R hr xs) (λ ys. keeps-lput (Tuple ys))
+keeps-lchoose_node R hr cs h (Vararg xs t) =
+  keeps-bind-pre LGrew lgrew-pre (each R xs) (λ ys. bind (R t) (λ t2. sse.lput (Vararg ys t2))) (keeps-each-pre LGrew lgrew-pre R hr xs)
+    (λ ys. keeps-bind-pre LGrew lgrew-pre (R t) (λ t2. sse.lput (Vararg ys t2)) (hr t) (λ t2. keeps-lput (Vararg ys t2)))
+keeps-lchoose_node R hr cs h (Union xs) =
+  keeps-bind-pre LGrew lgrew-pre (sse.pick_member {X = List Node} cs xs) (λ m. R m) (keeps-pick_member cs xs) (λ m. hr m)
+keeps-lchoose_node R hr cs h n = keeps-ret-pre {E = ⊤} LGrew lgrew-pre h
+
+keeps-lchoose : (f : ℕ) (cs : List ℕ) (h : ℕ) → Keeps LGrew (sse.lchoose f cs h)
+keeps-lchoose zero cs h s = prefix-refl s.1
+keeps-lchoose (suc f) cs h s = elim (dec_opt (get_elem? s.1 h)) [
+  | inl y ↦ eq-prefix s.1 (sse.lchoose_node (λ k. sse.lchoose f cs k) cs h y.0 s).1.1 (sse.lchoose (suc f) cs h s).1.1 (grind (y.1))
+      (keeps-lchoose_node (λ k. sse.lchoose f cs k) (λ k. keeps-lchoose f cs k) cs h y.0 s)
+  | inr n ↦ eq-prefix s.1 s.1 (sse.lchoose (suc f) cs h s).1.1 (grind (n)) (prefix-refl s.1)
+]
+
+-- The left side's choices keep it.
+pub left_at-prefix : (k : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (body a : ℕ) (lcs : List ℕ) (c : sm.Cons)
+    → Prefix st (sse.left_at k st ds g body a lcs c).0.1
+left_at-prefix zero st ds g body a lcs c = prefix-refl st
+left_at-prefix (suc k) st ds g body a lcs c =
+  let l = sse.lchoose (length st) lcs a ([], st) in
+  let r = elim l.0 as (λ u. Step ⊤ ⊤ × sm.Cons) [ | done a2 ↦ sm.match_at (length g) l.1.1 ds g false (Ty a2) body c | stop e ↦ (stop tt, c) ] in
+  let c2 = sse.keep r c in
+  let pl : Prefix st l.1.1 = keeps-lchoose (length st) lcs a ([], st) in
+  elim (dec_opt (sse.next_at lcs l.1.0)) [
+    | inl y ↦ eq-prefix st (sse.left_at k l.1.1 ds g body a y.0 c2).0.1 (sse.left_at (suc k) st ds g body a lcs c).0.1 (grind (y.1))
+        (prefix-trans st l.1.1 (sse.left_at k l.1.1 ds g body a y.0 c2).0.1 pl (left_at-prefix k l.1.1 ds g body a y.0 c2))
+    | inr n ↦ eq-prefix st l.1.1 (sse.left_at (suc k) st ds g body a lcs c).0.1 (grind (n)) pl
+  ]
+
+-- A guess keeps it.
+pub guess_in-prefix : (lb : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ls : List ℕ) (body a : ℕ)
+    → Prefix st (sse.guess_in lb st ds g ls body a).0.1
+guess_in-prefix lb st ds g ls body a =
+  let n = length ls in
+  let m = sse.left_at lb st ds g body a [] (replicate n none, replicate n []) in
+  prefix-trans st m.0.1 (sse.guess_in lb st ds g ls body a).0.1 (left_at-prefix lb st ds g body a [] (replicate n none, replicate n []))
+    (keeps-values (length g) ds g m.0.0 ls [] [] m.0.1)
+
+keeps-resolve_one : (ds : List Decl) (g : List gstore-GNode) (b v : ℕ) (o : Option Param) (xs : List ℕ) → Keeps Prefix (sse.resolve_one ds g b v o xs)
+keeps-resolve_one ds g b v (some p) xs st = prefix-refl st
+keeps-resolve_one ds g b v none [] st = prefix-refl st
+keeps-resolve_one ds g b v none (x ∷ xs) st = elim (dec_opt (sse.common_kind st g b (x ∷ xs))) [
+  | inl y ↦ eq-prefix st (put_a Intern (Nominal y.0) st).1 (sse.resolve_one ds g b v none (x ∷ xs) st).1 (grind (y.1)) (keeps-put-intern (Nominal y.0) st)
+  | inr n ↦ eq-prefix st (union_of st ds (x ∷ xs)).0 (sse.resolve_one ds g b v none (x ∷ xs) st).1 (grind (n)) (union_of-prefix st ds (x ∷ xs))
+]
+
+keeps-resolve_more : (ds : List Decl) (g : List gstore-GNode) (b : ℕ) (c : sm.Cons) (σ : List ℕ) (v k : ℕ) (rest : List ℕ) (parts : List (List ℕ))
+    → Keeps Prefix (sse.resolve_more ds g b c σ v k rest parts)
+keeps-resolve_more ds g b c σ v k rest parts st =
+  let xs = sse.contributions st ds g b c.0 k σ rest (sm.covs_of c.1 k) in
+  keeps-bind-pre Prefix prefix-pre (sse.resolve_one ds g b v (sm.pin_of c.0 k) xs) (λ t. ret (t ∷ rest, parts ++ (xs ∷ [])))
+    (keeps-resolve_one ds g b v (sm.pin_of c.0 k) xs) (λ t. keeps-ret-pre {E = ⊤} {A = List ℕ × List (List ℕ)} Prefix prefix-pre (t ∷ rest, parts ++ (xs ∷ []))) st
+
+keeps-resolve : (ds : List Decl) (g : List gstore-GNode) (b : ℕ) (c : sm.Cons) (σ vs : List ℕ) → Keeps Prefix (sse.resolve ds g b c σ vs)
+keeps-resolve ds g b c σ [] = keeps-ret-pre {E = ⊤} {A = List ℕ × List (List ℕ)} Prefix prefix-pre ([], [])
+keeps-resolve ds g b c σ (v ∷ vs) =
+  keeps-bind-pre Prefix prefix-pre (sse.resolve ds g (sse.under g b) c (v ∷ σ) vs) (λ p. sse.resolve_more ds g b c σ v (length vs) p.0 p.1)
+    (keeps-resolve ds g (sse.under g b) c (v ∷ σ) vs) (λ p. keeps-resolve_more ds g b c σ v (length vs) p.0 p.1)
+
+-- Refining a guess keeps it.
+pub refine-prefix : (ds : List Decl) (g : List gstore-GNode) (b : ℕ) (guess : (Step ⊤ (List ℕ) × List Node) × Bool × sm.Cons)
+    → Prefix guess.0.1 (sse.refine ds g b guess).0.1
+refine-prefix ds g b ((done env, st), false, c) =
+  let r = sse.resolve ds g b c [] env st in
+  let e : (sse.refine ds g b ((done env, st), false, c)).0.1 ≡ r.1 =
+    elim r.0 as (λ x. r.0 ≡ x → (sse.refine ds g b ((done env, st), false, c)).0.1 ≡ r.1) [
+      | done p ↦ λ h. grind (h)
+      | stop y ↦ λ h. grind (h)
+    ] refl in
+  eq-prefix st r.1 (sse.refine ds g b ((done env, st), false, c)).0.1 e (keeps-resolve ds g b c [] env st)
+refine-prefix ds g b guess = prefix-refl guess.0.1
+
+-- A choice tested keeps it.
+pub test_choice-prefix : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (a o b : ℕ) (env : List ℕ) (c : sm.Cons)
+    → Prefix st (sse.test_choice st ds g a o b env c).1
+test_choice-prefix st ds g a o b env c = keeps-pass ds g (length g) [] env b st
+
+pub check_guess-prefix : (ds : List Decl) (g : List gstore-GNode) (a orig b body : ℕ) (ar : List ℕ)
+    (guess : (Step ⊤ (List ℕ) × List Node) × Bool × sm.Cons) → Prefix guess.0.1 (sse.check_guess ds g a orig b body ar guess).1
+check_guess-prefix ds g a orig b body ar ((stop e, st), split, c) = prefix-refl st
+check_guess-prefix ds g a orig b body ar ((done env, st), split, c) =
+  let inner = cond (ltb (length env) 2 && sse.single_use g orig && sse.settled st ds g b env true) (Candidate env [] [], st) (Miss false, st) in
+  let third = cond split inner (sse.test_choice st ds g a orig b env c) in
+  let second = cond (eqb (length ar) 0) (Candidate env (cond split [] c.0) (cond split [] c.1), st) third in
+  cond-prefix-r st (not (sse.body_ok st ds g b body env)) (Blocked, st) second (prefix-refl st)
+    (cond-prefix-r st (eqb (length ar) 0) (Candidate env (cond split [] c.0) (cond split [] c.1), st) third (prefix-refl st)
+      (cond-prefix-r st split inner (sse.test_choice st ds g a orig b env c)
+        (cond-prefix-r st (ltb (length env) 2 && sse.single_use g orig && sse.settled st ds g b env true) (Candidate env [] [], st) (Miss false, st)
+          (prefix-refl st) (prefix-refl st))
+        (test_choice-prefix st ds g a orig b env c)))
+
+-- One try keeps it.
+pub try_choice-prefix : (lb : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (a b : ℕ) (cs : List ℕ)
+    → Prefix st (sse.try_choice lb st ds g a b cs).1
+try_choice-prefix lb st ds g a b cs =
+  let c = sse.choose (length g) cs (sse.width st a) b ([], g) in
+  elim c.0 as (λ x. c.0 ≡ x → Prefix st (sse.try_choice lb st ds g a b cs).1) [
+    | done chosen ↦ λ h.
+        let g2 = c.1.1 in
+        let pb = sm.peel (length g2) g2 chosen in
+        let gs = sse.guess_in lb st ds g2 pb.0 pb.1 a in
+        let rg = sse.refine ds g2 b gs in
+        let cg = sse.check_guess ds g2 a b chosen pb.1 c.1.0 rg in
+        let r = cond (not (eqb (length c.1.0) 0) && sse.clash (length g2) st ds g2 a pb.1) (Miss true, st) cg in
+        let p : Prefix st cg.1 = prefix-trans st gs.0.1 cg.1 (guess_in-prefix lb st ds g2 pb.0 pb.1 a)
+          (prefix-trans gs.0.1 rg.0.1 cg.1 (refine-prefix ds g2 b gs) (check_guess-prefix ds g2 a b chosen pb.1 c.1.0 rg)) in
+        let q : Prefix st r.1 = cond-prefix-r st (not (eqb (length c.1.0) 0) && sse.clash (length g2) st ds g2 a pb.1) (Miss true, st) cg (prefix-refl st) p in
+        eq-prefix st r.1 (sse.try_choice lb st ds g a b cs).1 (grind (h)) q
+    | stop y ↦ λ h. eq-prefix st st (sse.try_choice lb st ds g a b cs).1 (grind (h)) (prefix-refl st)
+  ] refl
+
+finish_choice-prefix : (ds : List Decl) (g : List gstore-GNode) (a b : ℕ) (v : gsearch-Trial) (st : List Node) (k : List Node → sse.Answer)
+    → ((s2 : List Node) → Prefix s2 (k s2).0.1) → Prefix st (sse.finish_choice ds g a b v st k).0.1
+finish_choice-prefix ds g a b (Candidate env ps cs) st k hk = keeps-pass ds g (length g) [] env b st
+finish_choice-prefix ds g a b (Miss true) st k hk = hk st
+finish_choice-prefix ds g a b (Miss false) st k hk = hk st
+finish_choice-prefix ds g a b Blocked st k hk = prefix-refl st
+
+-- **The search keeps every handle.**
+pub search_at-prefix : (lb n : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (a b : ℕ) (cs : List ℕ)
+    → Prefix st (sse.search_at lb n st ds g a b cs).0.1
+search_at-prefix lb zero st ds g a b cs = prefix-refl st
+search_at-prefix lb (suc n) st ds g a b cs =
+  let t = sse.try_choice lb st ds g a b cs in
+  prefix-trans st t.1 (sse.search_at lb (suc n) st ds g a b cs).0.1 (try_choice-prefix lb st ds g a b cs)
+    (finish_choice-prefix ds g a b t.0 t.1 (λ s2. elim (sse.next_at cs t.2) [ | some cs2 ↦ sse.search_at lb n s2 ds g a b cs2 | none ↦ sse.blocked s2 ])
+      (λ s2. elim (sse.next_at cs t.2) as (λ o. Prefix s2 (elim o as (λ u. sse.Answer) [ | some cs2 ↦ sse.search_at lb n s2 ds g a b cs2 | none ↦ sse.blocked s2 ]).0.1) [
+        | some cs2 ↦ search_at-prefix lb n s2 ds g a b cs2
+        | none ↦ prefix-refl s2
+      ]))
+
+expose-prefix : (s : List Node) (ds : List Decl) (g : List gstore-GNode) (b : ℕ) (r : sse.Answer) → Prefix s r.0.1 → Prefix s (sse.expose ds g b r).0
+expose-prefix s ds g b ((Yes env, st), c) p = p
+expose-prefix s ds g b ((v, st), c) p = p
+
+-- **A call's static parameters, found by the search, keep every handle.**
+pub static_slots-prefix : (budget : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (a b : ℕ)
+    → Prefix st (sse.static_slots budget st ds g a b).0
+static_slots-prefix budget st ds g a b =
+  expose-prefix st ds g b (sse.search_at budget budget st ds g a b []) (search_at-prefix budget budget st ds g a b [])
