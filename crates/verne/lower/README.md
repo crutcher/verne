@@ -650,6 +650,50 @@ start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keep
 | `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
 | `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
 
+## Exported lemmas (`lemmas/FromSource.antt` and the functions read with it, #3906)
+
+What a function of Base does, read from its text. The text is a constant that `BaseSource.run_base` parses, lowers and
+runs as Base's, and a call starts in the process that leaves, so a law speaks of the text and not of lowered code.
+
+| Name | Says |
+|---|---|
+| `booted`, `of_text`, `after`, `run_call` | How a text ends, and the process it leaves; a process with any trace and heap; a run there of `g(a, …) = f(a, …)` for Base's `f`. |
+| `Returns p f d e vs v` | In the process `p` (`of_text src`, `base_process`, or that with one more text), `f` on `vs` ends with `v` at the call depth `d` and the fuel `e` and at any larger ones, through any binding. The binding's state, the trace, the heap, Main's names and the caller's variables stay; the store of types may grow. |
+| `Exact`, `returns` | One run at the limits `d` and `e` with an empty trace, which the checker computes with the words as variables, gives `Returns` (by eval's `larger`, #3931, and `run_from_with-quiet`). |
+| `shr-word`, `xor-word`, `mul-word`, `sub-word` | The number that the evaluator's `>>`, `⊻`, `*%` and `-%` give on two `UInt64`s. |
+| `through`, `either` | For a callee whose branches depend on its arguments: its end, shown apart, brought back to the caller; and an end for each value of a branch's Bool. |
+| `HashSource.hash-from-source` | `hash(x::UInt64, h::UInt)` from rc2's `hashing.jl:55` to 75 returns `base`'s `hash_uint64 x h`, for every `x` and `h`; `hash_mix_linear-from-source` and `hash_finalizer-from-source` are the same for its two parts. |
+| `MidpointSource.midpoint-from-source` | `midpoint` of two `Int64`s (rc2's `array.jl:2309`) returns the word of `lo + (hi - lo) ÷ 2`, the difference taken as an unsigned word. |
+| `DecimallengthSource.decimallength-from-source` | Ryu's `decimallength` of a `UInt32` (`ryu/utils.jl:113`) returns the number of decimal digits, `digits v`: eight branches, by `through`. |
+| `Loop.loop`, `TwoWords.law` | A loop whose measure falls on every turn gives the result of its recursion; the same for a loop over two words, from a plan of its slots, test and call. `NdigitsSource` and `GcdSource` use them: `ndigits0znb` for a base below -1, and the generic `gcd` of two `UInt64`s. |
+
+**A method that Verne's prelude has.** Its law speaks of `base_process`, and is stated in
+[`prelude_laws`](../prelude_laws/README.md), where `P` is that process as a value and `base-is : base_process ≡ P`:
+
+```antt
+from Rattle.lower.specs.Lemmas.Opened use running
+use Rattle.lower.specs.Lemmas.FromSource as fs
+use Rattle.prelude_laws.specs.Lemmas.ParsedPrelude as pp
+
+isnothing-exact : (x : ℕ) → fs.Exact pp.P (bytes "isnothing") 6 30 (int x ∷ []) (bool false)
+unfolding running
+isnothing-exact x S fa σ hp = (refl, refl, refl, refl, refl, refl)
+
+pub isnothing-base : (x : ℕ) → fs.Returns base_process (bytes "isnothing") 6 30 (int x ∷ []) (bool false)
+isnothing-base x = rw pp.base-is (fs.returns pp.P (bytes "isnothing") 6 30 (int x ∷ []) (bool false) (isnothing-exact x))
+```
+
+The checker runs that one call and none of Base's source, so the law costs what its method costs (#4420). A law that names
+`base_process` alone and computes runs Base's whole text, for about 42 of the 50 million steps a declaration may take.
+
+**A method that it doesn't have yet** is a text here (`of_text`), as the ones above.
+
+A next function without a branch on its arguments needs its text, its `Exact` law by `refl`, and the numbers its words are
+(`MidpointSource`). If the `refl` is refused, the message names a definition that `Opened`'s lists lack, or the word isn't the
+evaluator's: that one wraps each operator's result to 64 bits. With branches, run the body up to the statement before each
+one (`cut`) and go on from there with a Bool variable for its value (`with_bool`), as `DecimallengthSource` does. A loop
+needs a measure that falls (`Loop`, `TwoWords`).
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
