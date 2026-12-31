@@ -1,0 +1,226 @@
+//! Whether a process holds no module where a value could reach one, and whether a code reads none
+//! (#4386, `specs/ModuleFree.antt`): what `lemmas/OneName.antt` asks of the start of a run, as a check.
+
+use base::values::{same_bytes, Value};
+use core::marker::Model;
+use crate::process::{Cell, Global, PartKind, Partition, Process, UserModule};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::{XCode, XStmt};
+
+ghost { use Rattle.eval.specs.ModuleFree as mf };
+
+/// Whether `n` is one of the names (`mf.one_of`).
+fn one_of(ls: &[Vec<u8>], n: &[u8]) -> bool
+    ensures { result ≡ mf.one_of ls.now n.now }
+{
+    for x in ls {
+        if same_bytes(x, n) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- A process
+
+/// Whether a value is no module and holds none (`mf.value_free`).
+fn value_free(v: &Value) -> bool
+    ensures { result ≡ mf.value_free v.now }
+{
+    match v {
+        Value::Tuple(xs) => all_free(xs),
+        Value::Instance(_, _, t) => value_free(t),
+        Value::Module(_, _) => false,
+        _ => true,
+    }
+}
+
+/// The same of each value (`mf.all_free`).
+fn all_free(vs: &[Value]) -> bool
+    ensures { result ≡ mf.all_free vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if !value_free(&vs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn held_free(o: &Option<Value>) -> bool
+    ensures { result ≡ mf.held_free o.now }
+{
+    match o {
+        Some(v) => value_free(v),
+        None => true,
+    }
+}
+
+fn part_free(ls: &[Vec<u8>], k: &PartKind) -> bool
+    ensures { result ≡ mf.part_free ls.now k.now }
+{
+    match k {
+        PartKind::Constant(v) => value_free(v),
+        PartKind::Imported(_, m, _) => !one_of(ls, m),
+        _ => true,
+    }
+}
+
+fn parts_free(ls: &[Vec<u8>], qs: &[Partition]) -> bool
+    ensures { result ≡ mf.parts_free ls.now qs.now }
+{
+    for q in qs {
+        if !part_free(ls, &q.kind) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a binding holds no module, or has a name that may (`mf.global_free`).
+fn global_free(ls: &[Vec<u8>], g: &Global) -> bool
+    ensures { result ≡ mf.global_free ls.now g.now }
+{
+    one_of(ls, &g.name) | (part_free(ls, &g.part.kind) & parts_free(ls, &g.older) & held_free(&g.cell))
+}
+
+fn globals_free(ls: &[Vec<u8>], gs: &[Global]) -> bool
+    ensures { result ≡ mf.globals_free ls.now gs.now }
+{
+    for g in gs {
+        if !global_free(ls, g) {
+            return false;
+        }
+    }
+    true
+}
+
+fn modules_free(ls: &[Vec<u8>], ms: &[UserModule]) -> bool
+    ensures { result ≡ mf.modules_free ls.now ms.now }
+{
+    for m in ms {
+        if !(((m.parent != 2) | one_of(ls, &m.name)) & globals_free(ls, &m.globals)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn heap_free(cs: &[Cell]) -> bool
+    ensures { result ≡ mf.heap_free cs.now }
+{
+    for c in cs {
+        if !all_free(&c.fields) {
+            return false;
+        }
+    }
+    true
+}
+
+/// **Whether a process holds no module but under the names `ls`** (`mf.process_free`).
+pub fn process_free(ls: &[Vec<u8>], p: &Process) -> bool
+    ensures { result ≡ mf.process_free ls.now p.now }
+{
+    globals_free(ls, &p.store.globals) & globals_free(ls, &p.store.base_globals) & modules_free(ls, &p.store.modules) & heap_free(&p.store.heap)
+}
+
+// ---- A code
+
+fn operand_free(ls: &[Vec<u8>], x: &Operand) -> bool
+    ensures { result ≡ mf.operand_free ls.now x.now }
+{
+    match x {
+        Operand::Literal(v) => value_free(v),
+        Operand::Global(_, n) => !one_of(ls, n),
+        _ => true,
+    }
+}
+
+fn operands_free(ls: &[Vec<u8>], xs: &[Operand]) -> bool
+    ensures { result ≡ mf.operands_free ls.now xs.now }
+{
+    for x in xs {
+        if !operand_free(ls, x) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rhs_free(ls: &[Vec<u8>], r: &Rhs) -> bool
+    ensures { result ≡ mf.rhs_free ls.now r.now }
+{
+    match r {
+        Rhs::Call(xs) => operands_free(ls, xs),
+        Rhs::Atom(x) => operand_free(ls, x),
+    }
+}
+
+/// Whether a statement has no literal module and no name of `ls` (`mf.stmt_free`).
+fn stmt_free(ls: &[Vec<u8>], s: &Stmt) -> bool
+    ensures { result ≡ mf.stmt_free ls.now s.now }
+{
+    match s {
+        Stmt::Call(xs) => operands_free(ls, xs),
+        Stmt::Atom(x) => operand_free(ls, x),
+        Stmt::Assign(_, r) => rhs_free(ls, r),
+        Stmt::GotoIfNot(c, _) => operand_free(ls, c),
+        Stmt::Ret(x) => operand_free(ls, x),
+        Stmt::PopException(x) => operand_free(ls, x),
+        Stmt::DeclareFunction(f) => !one_of(ls, f),
+        Stmt::DefineMethod(f, ts, vs, _) => !one_of(ls, f) & operands_free(ls, ts) & operands_free(ls, vs),
+        Stmt::DeclareType(_, x) => operand_free(ls, x),
+        Stmt::NewStruct(xs) => operands_free(ls, xs),
+        Stmt::DeclareConst(_, x) => operand_free(ls, x),
+        Stmt::DeclareGlobal(_, x) => operand_free(ls, x),
+        Stmt::ForeignCall(_, xs) => operands_free(ls, xs),
+        Stmt::ForeignGlobal(_, x) => operand_free(ls, x),
+        Stmt::DeclareStruct(_, x, _, _, ts, ps, _) => operand_free(ls, x) & operands_free(ls, ts) & operands_free(ls, ps),
+        Stmt::ReserveStruct(_, x, _, _, _) => operand_free(ls, x),
+        Stmt::FillStruct(x, ts) => operand_free(ls, x) & operands_free(ls, ts),
+        _ => true,
+    }
+}
+
+// ---- One name
+
+fn target_spares(x: &[u8], t: &Target) -> bool
+    ensures { result ≡ mf.target_spares x.now t.now }
+{
+    match t {
+        Target::ToGlobal(Module::Main, n) => !same_bytes(n, x),
+        Target::ToGlobal(Module::User(_), n) => !same_bytes(n, x),
+        _ => true,
+    }
+}
+
+/// Whether a statement doesn't write the name `x` itself (`mf.own_spares`).
+fn own_spares(x: &[u8], st: &XStmt) -> bool
+    ensures { result ≡ mf.own_spares x.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Assign(t, _)) => target_spares(x, t),
+        XStmt::Julia(Stmt::DeclareFunction(n)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareType(n, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareStruct(n, _, _, _, _, _, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareConst(n, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareGlobal(n, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::FillStruct(_, _)) => false,
+        _ => true,
+    }
+}
+
+/// **Whether a body can't bind `x`** in a run that holds no module (`mf.clean`).
+pub fn clean(ls: &[Vec<u8>], x: &[u8], b: &XCode) -> bool
+    ensures { result ≡ mf.clean ls.now x.now b.now }
+{
+    for st in &b.code {
+        let free = match st { XStmt::Julia(s) => stmt_free(ls, s) };
+        if !(free & own_spares(x, st)) {
+            return false;
+        }
+    }
+    true
+}
