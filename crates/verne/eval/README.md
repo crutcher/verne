@@ -188,7 +188,7 @@ entry 102.
 | [`Define.antt`](specs/Define.antt) | Defining functions (#654): `type_handles` (the argument types, read as values: each a type, #655), `sig_of` (`Tuple{typeof(f), T…}` of their handles), `declare_defs`, `define_defs`, `with_store`, `binding_case`, `fn_decl`; a supertype Julia refuses, by rc1's words (`super_error`, `super_word`, `a_word`, `decl_word`, `g_word`, `peel`, `body_word`, `all_word`, `body_shown`, #3249). |
 | [`Ambiguity.antt`](specs/Ambiguity.antt) | An ambiguous call's report (#642), as Julia 1.14's `showerror_ambiguous` prints it: the candidates (`unbeaten`: the applicable entries no other applicable one beats, the latest defined first), each its signature with its parameters' names (`param_names`, `params_text`; an `Any` left unwritten) and its definition's site; and, when the intersection of their signatures (`meet_all`, types' `intersect`) is a tuple more specific than each, "Possible fix, define" and the call (`fix_tail`), else Julia's advice. `ambiguity` gives them, with the store the intersection was interned into. |
 | [`Seen.antt`](specs/Seen.antt) | What Main sees by name (#2844): the pairs (`user_named`, `pair_of`, `const_pair`, `held_pair`, `own_pairs`, `one_offer`, `implicit_pair`, `export_pairs`, `used_pairs`, `main_pairs`), a text rewritten name by name (`word_byte`, `subst`, `step`, `rewrite`, a `foldl`), a value (`seen`/`seens`), and an uncaught exception (`seen_cands`, `seen_exc`, `report_view`). `Reflect.print_view` applies them to a print's arguments, and is the arguments themselves when Main sees nothing by name, so the tree evaluator's call is unchanged. |
-| [`NamedTuples.antt`](specs/NamedTuples.antt) | NamedTuple values (#2044): `is_named`, `label_of`, `type_label`, `has_named`/`any_named`/`named_in` (a NamedTuple anywhere in values), `find_field`, `fields_of`, `fields_in`, Base's methods on one (`bounds_at`, `field_k`, `field_x`, `index_by`, `indexed_k`, `iterate_k`, `iterate_by`, `indexed_by`, `first_of`, `named_op`), the guard (`keeps`, `passes`, `named_held`, `named_call`), `==` (`named_of`, `inner`, `named_eq`, `not_outcome`, `equality`, `compared`), `syms`, printing (`named_t`, `sym_shown`, `pairs_text`, `named_text`, `shown_as`, `view`/`views`/`views_l`, `printing`, `shown_call`), the call every evaluator makes of a builtin (`call_full`, `printed`, on the store and the declarations, shut so that a proof about a call on unknown values meets one unknown, as it met `Builtins.call_full`), and the type a constructor call names (`named_at`, `named_type`). |
+| [`NamedTuples.antt`](specs/NamedTuples.antt) | NamedTuple values (#2044): `is_named`, `label_of`, `type_label`, `has_named`/`any_named`/`named_in` (a NamedTuple anywhere in values), `find_field`, `fields_of`, `fields_in`, Base's methods on one (`bounds_at`, `field_k`, `field_x`, `index_by`, `indexed_k`, `iterate_k`, `iterate_by`, `indexed_by`, `first_of`, `named_op`), the guard (`keeps`, `passes`, `named_held`, `named_call`), `==` (`named_of`, `inner`, `named_eq`, `not_outcome`, `equality`, `compared`), `syms`, printing (`named_t`, `sym_shown`, `pairs_text`, `named_text`, `shown_as`, `view`/`views`/`views_l`, `printing`, `shown_call`), `==` of types (`has_type`, `type_in`, `align`, `aligned`, #4069), the call every evaluator makes of a builtin (`plain_call`, and with `==`'s arguments aligned `call_full` and `printed`, on the store and the declarations, shut so that a proof about a call on unknown values meets one unknown, as it met `Builtins.call_full`), and the type a constructor call names (`named_at`, `named_type`). |
 | [`Reflect.antt`](specs/Reflect.antt) | `call_process` (a process operation on `Defs`: outcome and definitions after) and `run_builtin` (the one function every evaluator runs a builtin by, so that lowering's refinement theorem and Front split on it once, #740). And `Core.apply_type` on `Defs` (`apply_type_d`: `Type{T}`, `Union{…}`, `Tuple{…}`; `made`, `shown_type`), which `EvalIr.antt`'s `apply_type_m` runs on the process's definitions, and a curly value will (#740, layer 4). `print`'s arguments as Julia's `print(io, f::Function)` takes them (`heap_args`, `print_args`, #1578): from the heap, then each by `fn_view`, a closure's instance as a function named by its type name's `singletonname` (`demangle`, Julia's `jl_demangle_typename`: `#1#2` is `#1`, `#outer##0#outer##1` is `#outer##0`, `#sq#sq##0` is `sq`; `hash_in`, `hash_from`, `demangle_end`, `demangle_len`, `canonical`, `is_digit`), with `fn_views` and `after`. |
 | [`Construct.antt`](specs/Construct.antt) | A type called as a constructor where no method body runs (#2435): `lacks_node`, `lacks_ctors`, `tuple_node`, `num_ctor`, `call_type`, `dispatch_type` (`call_type`, or none for a call whose callee is an open type, or that has an open type argument while the table holds a method over open types, which could tell it from its kind: `open_call`, #2585) and `is_typ` (moved from `EvalIr.antt`, which passes them on), and `bare_ctor`, a type called in a run with no method bodies: `s_apply`'s `NoMethod` arm with no bodies for the candidates, in the newest world (`convert(T, x)` for a type under `Number` or a tuple type, rc1's `MethodError`, or unsupported). `eval_ir` (`bare_m`), the tree evaluator (`value_call`) and lowering's `reval` (`bare_r`) all call it; the code is `eval_ir::bare_ctor`. |
 | [`Keywords.antt`](specs/Keywords.antt) | A keyword call of a builtin (#2046): `kw_call` (`string`'s keyword method by `string_kw`: `one_int`, `base_pad` over the NamedTuple's names, `string_with` and `written` over numtext's `write_int`; else its `kw_error`), which `EvalIr`'s `kw_m` and lowering's `reval` share. |
@@ -231,7 +231,6 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `told_m-recorded`, `told_m-silent` | A step's telling adds told events alone (`Unasked`), and none when the step wrote none (any binding). |
 | `ask_of`, `answered-logged`, `run_control-logged`, `step_with-logged` | A question adds its one ask (`ask_of`); a step adds its telling's, then its callee's or its ask (`AsksIn X`). |
 | `has-logged-at`, `EntersIn`, `calls-enters`, `has-logged`, `has-quiet`, `has-noforeign`, `has-asksnew`, `CallsIn`, `RunsLogged`, `after-with` | **A body set says only `X`**: the bodies `B`, when each of their steps' telling and asks do and each body a step enters is in `B` (`EntersIn`; for bodies every call stays in, `CallsIn`); the three effects from each step's events or asks alone. |
-
 | `InRegime`, `Within`, `Under` | A binding's replies in a regime; one regime within another; **an effect under a regime** (every binding in it). |
 | `RegimeBasis`, `may_drop` | A binding's regime is `regime_proved` (with its proof) or `regime_trusted` (an embedder's statement at the environment level, never the user API); a check may be dropped only under a proved one. |
 | `within-refl`, `within-trans`, `within-lawful`, `in-within` | `Within` is a preorder, with the default regime on top. |
@@ -242,7 +241,7 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `Anchored`, `anchored-none`, `Steady`, `steady-closed`, `steady-of`, `steady-s_step` | Every open handler's world is the frame's version (`Anchored`; so with none open). `Steady`: the version kept and the handlers anchored if they were, a preorder; a `frame_only` statement's step is steady (`enter` opens a handler at the running world). |
 | `told_m-steady`, `returned_from-steady`, `run_called-steady`, `answered-steady`, `run_control-steady`, `step_with-steady`, `LocalIn` | A step's telling, a callee's run (the caller's frame given back) and an answer delivered in the frame (`LocalIn`) are steady. |
 | `catch-steady`, `caught-steady`, `WorldAt`, `has-world` | **`world_stable` from each step**: a catch from anchored handlers goes back to the frame's version; so bodies whose statements are `frame_only`, their controls' destinations in the frame, keep the version from an anchored start. Nothing is asked of the bodies called. |
-| `AllocOnly`, `HeapGrew`, `definitions`, `defined`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (`defined`: the store but the heap and the type store, and the current module) but the types a call interns (the maintainer's choice on #3914; that the type store only grows isn't proved yet). |
+| `AllocOnly`, `HeapGrew`, `definitions`, `defined`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (`defined`: the store but the heap and the type store, and the current module) but the types a call interns (the maintainer's choice on #3914), the type store only grown (`types_of`, `TypesGrew`: the old store a prefix of the new, #4389), so a pass that drops such a call renames types at most (#4297). |
 | `alloconly-untold`, `alloconly-newonly`, `effectfree-quiet`, `effectfree-asksnew` | `effect_free` is `quiet` and `AsksNew`. |
 | `heapgrew-closed`, `freefrom-closed`, `closed-then`, `lift-rel`, `lift-effectfree` | `HeapGrew` and `FreeFrom` are preorders; `lift-rel` lifts any preorder on states through calls (`lift-kept`, `lift-logged`, `lift-footprint` have its shape). |
 | `MachFree`, `told_m-free`, `run_control-free`, `answered-free`, `catch-process`, `step_with-free`, `RunsFree`, `has-effectfree-at`, `has-effectfree` | **`effect_free` from each step**: the bodies `B`, which every call stays in, when each step writes no event, on the machine only grows the heap and defines nothing (`MachFree`), and asks for nothing but a new cell delivered in the frame. A catch moves the frame alone (`catch-process`). |
@@ -253,14 +252,26 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 
 ## Exported lemmas (`lemmas/Calling.antt`, #3914)
 
-A call through a global that holds a function no builtin runs (E4 layer 3b): the step changes only the type store and enters at the caller's world, in a frame with no handler open.
+A call through a global that holds a function no builtin runs (E4 layer 3b): the step changes only the type store, which only grows (#4389), and enters at the caller's world, in a frame with no handler open.
 
 | Lemma | What it says |
 |---|---|
-| `untyped`, `TypesOnly`, `typesonly-store`, `typesonly-trans`, `typesonly-world` | The machine with its type store emptied; from `m` to `n` only the type store changed, as putting an interned store in place does; it keeps the frame's world. |
+| `untyped`, `TypesOnly`, `typesonly-refl`, `typesonly-eq`, `typesonly-store`, `typesonly-trans`, `typesonly-world` | The machine with its type store emptied; from `m` to `n` only the type store changed, and only grew (`TypesGrew`), as putting a grown store in place does; it keeps the frame's world. |
+| `prefixb`, `prefixb-prefix`, `prefix-prefixb`, `dispatch_type-prefix`, `statics_at-prefix`, `meet_all-prefix`, `ambiguity-prefix`, `apply_a`, `apply-grew` | What `s_apply` interns on a function's call keeps every handle (#4389): the call type, its entry's static parameters (types' `Lemmas/Growing`, dispatch's `static_slots-prefix`), an ambiguity's intersection. `prefixb` decides `Prefix`, so `grind` carries it through `s_apply`'s cases. |
 | `CalledAt`, `CallEnd`, `callend-of`, `callend-shift`, `callend-cond`, `callend-bind` | A call's result from `m`: `TypesOnly`, nothing asked, a body entered at `m`'s world; built from its forms, through a branch, after reads. |
 | `apply-fn`, `probe-types`, `s_fn-fn`, `user-call-fn`, `call-fn` | Dispatch's call of a function (`s_apply`, `s_fn`), and a call of Main's global that reads one whose declaration no builtin has (`op_decl` false), end so. |
 | `bound_reading`, `bound_readings`, `reads-defined`, `reads-typesonly` | Readings of bindings alone (no lookup) find the same in processes with the same `defined`, so a call that only interns types, grows the heap or tells keeps a mark's readings. |
+
+## Exported lemmas (`lemmas/Dispatching.antt`, #3914)
+
+A call that dispatch runs one method for (E4 layer 4, option A of the note on #3914): a mark's `calls_entry` reading (`Marks`' `calls_one`) that holds pins a call of a Main global on literal arguments. The call's type is interned already, dispatch at the frame's world runs the entry, and the entry has a Stage A signature (no static parameters). So the call enters a body in its first frame or stops with a refusal, and leaves the machine as it was. It never ends in a `MethodError`.
+
+| Lemma | What it says |
+|---|---|
+| `OneFacts`, `calls-facts`, `calls-type`, `calls-store`, `stage-statics`, `runs_entry-runs` | What a `calls_one` that holds says, in `s_apply`'s terms: the call's type `ct` with the store as it was, the store's guards, `Runs j`, and static parameters that intern nothing. |
+| `EntryAt`, `OneEnd`, `oneend-of` | A pinned call's result: a body entered (`body_at` gives it; it takes the values, `args_for`; its first frame, at the caller's world, no handler open), or a stop no handler catches; the machine as it was either way. |
+| `one-apply`, `one-probe`, `one-fn` | `s_apply`, `probe` and `s_fn` of a pinned call. |
+| `literals`, `traverse-literals`, `entry_of-fn`, `one-call` | A call statement whose arguments are all literals: `one-call` gives the function the global holds and the pinned call's `OneEnd`. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
@@ -490,8 +501,8 @@ with it.
 | `statics_at-rn`, `too_new-rn`, `scored_entry-rn`, `scored-rn`, `closest-rn`, `inst_error-rn`, `open_any-rn`, `open_by_any-rn`, `open_reached-rn`, `dispatch_type-rn`, `probe-rn` | Layer A2b: what a call step reads of the table at the frame's version, at `σ w` over the renamed table, is the read at `w` (with dispatch's `dispatch-rn`): the static parameters, the `MethodError`'s candidates and their "too new" note (`mono-ltb`); the open-type tests read signatures only. |
 | `rn_od`, `with_store-rn`, `convert_h-rn`, `convert_of-rn`, `convert_only-rn`, `named_new-rn`, `convert_one-rn`, `partial_then-rn`, `named_with-rn`, `partial_typed-rn`, `partial_new-rn`, `no_method_ctor-rn`, `bare_ctor-rn` | A type called with no method bodies (`bare_ctor`) at `σ w` over the renamed definitions gives what it gives at `w`, the definitions after it renamed (`rn_od`); the conversions it falls back on carry the table untouched. |
 | `rn_l`, `rn_out`, `md_too_new-rn`, `fresh_or-rn`, `main_from-rn`, `base_from-rn`, `user_from-rn`, `module_from-rn`, `module_get_at-rn`, `md_global_at-rn`, `getglobal_m-rn`; `read_global-rn`, `read_base-rn`, `read_user-rn`, `unheld_base-fix`, `read-rn` | Layer A2c: a partition read at `σ v` of the renamed bindings, Main's, Base's, Core's or a user module's (and `getglobal`), is the read at `v`, its outcome renamed (`rn_out`): only a "may be too new" `UndefVarError` carries the read's version. So is an operand's read on the renamed machine (`read-rn`, for layer A3). |
-| `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offer-rn`, `offers_go-rn`, `offers-rn`, `offered-rn`, `const_is_base-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
-| `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
+| `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offer-rn`, `offer_source-rn`, `source_const-rn`, `source_count-rn`, `merge_offer-rn`, `offer_step-rn`, `offers_go-rn`, `follow-rn`, `offers-rn`, `offered-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `from_main-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
+| `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `from_main-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
 | `map-fixed`, `rn_last-id`, `rn_range-id`, `rn_entry-id`, `rn_table-id`, `rn_part-id`, `rn_global-id`, `rn_globals-id`, `rn_module-id`, `rn_defs-id`, `rn_seals-id`, `rn_store-id`, `rn-id`, `rn_scope-id`, `rn_exc-id`, `rn_out-id` | **The identity renames nothing** (#3540 B4, the trees, part 2): a law of a renamed run, at `λ x. x`, is a law of the run itself. |
 | `win_ids-rn`, `own_at-rn`, `all_own-rn`, `win_own-rn`, `am_beaten-rn`, `unbeaten-rn`, `candidate-rn`, `candidates-rn`, `sigs_of-rn`, `ambiguity-rn` | A call's other reads of the renamed table and seals (`Unheld`'s, `Ambiguity`'s, for layer A3) are the same. |
 
@@ -555,6 +566,18 @@ out with `cond-unv1`, past `grind`'s depth.
 | `call_full-unv` | **The builtins on values:** `unv (b.call_full n vs) ≡ true`, for every name and arguments. |
 | `call_plain-unv`, `call-unv`, `sub_index-unv` (and `sub_one-unv` … `sub_three-unv`, `relabel-unv`) | Its parts: a call past the refusals (`fill-unv`), `call`'s dispatch, a `SubString`'s index operations. |
 | `apply-unv`, `fold-unv`, `unary-unv`, `binary-unv`, `less-unv`, `text_call-unv`, `unesc_go-unv`, `substring_call-unv`, `strip_call-unv`, `index_of-unv`, `not_index_in-unv`, `parse_call-unv`, `intrinsic_named-unv`, and the other `-unv` lemmas of `call`'s branches | Each branch's outcome carries no version; the recursive helpers by induction (`fold`, `less`/`less_all`, `unesc_go`, `not_index_in`). |
+
+## Exported lemmas (`lemmas/TypeEquality.antt`, #4069)
+
+`==` of two types is 1.14's `jl_types_equal`: `Rattle.eval.specs.Lemmas.TypeEquality`. `Builtins.equal` compares two
+types' handles and has no store to ask for more, so `NamedTuples.call_full` first writes `==`'s second argument with
+the first one's types where the two are equal (`align`).
+
+| Lemma | Says |
+|---|---|
+| `types-equal` | In a `Good` store, `==` of two closed types that it holds is whether each is a subtype of the other. |
+| `aligned-tuple` | Two tuples are aligned element by element, so their `==` compares the types in them the same way. |
+| `align-typeless` | Arguments of which the first holds no type are what they were. |
 
 ## Exported lemmas (`lemmas/EquivariantCalls.antt`, #3540, layer A4b)
 
@@ -706,6 +729,18 @@ monoid action (`cn_value-id`, `cn_value-then`).
 | `egal-identical`, `egal-cn` | A call of the builtin `===` on two values answers by `identical`, refusing none, so it answers alike on the two renamed. |
 | `injective-of` | The converse: a map that keeps every answer of `===` is injective. |
 
+## Exported lemmas (`lemmas/Ranges.antt`, #4068)
+
+What a range's slices and ends hold, counted in the integers: `Rattle.eval.specs.Lemmas.Ranges`. `length` of a range is a
+word that wraps, so no spec may use it as a count; `b.range_count` is the count.
+
+| Lemma | Says |
+|---|---|
+| `range_count-signed` | The count of a range that isn't empty is `last - first + 1` of its signed ends. |
+| `cut-count` | A range that `first(r, m)` or `last(r, m)` answers has `min(m, count of r)` elements. |
+| `slice-count`, `empty-slice` | `r[c:d]` has `d - c + 1` elements if the length of `r` is an `Int64`, and none for an empty `c:d`. |
+| `first-starts`, `last-ends` | A slice from position 1 starts where `r` does, and one to the last position ends where `r` does. |
+
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
 World age's run invariant: `Rattle.eval.specs.Lemmas.Aged` and `.AgedRun`. `aged` of a store: every range
@@ -724,6 +759,8 @@ frame's handle (and open handlers' worlds) at most `newest`; `sok` of a state ad
 
 A foreign call's write-back (ADR 0010, cases 0004 and 0007): `Rattle.eval.specs.Lemmas.WriteBack`. Every lemma holds for any codec.
 
+| Name | Says |
+|---|---|
 | `taken-frame`, `write_back-frame` | The frame rule: a reply taken, of any kind, changes no heap cell its request's buffers don't name (`fx.named`). |
 | `taken-length`, `write_back-length` | A reply taken keeps the heap's length: a write-back allocates nothing. |
 | `frame-cell`, `frame-decoded`, `length-cell`, `length-decoded`, `unnamed-head`, `unnamed-tail`, `ne-of-eqb`, `wrote-heap` | The steps: one buffer, given the rule for the rest. |
@@ -743,13 +780,25 @@ The heap's length, kept by every statement: `Rattle.eval.specs.Lemmas.HeapRun` (
 
 ## Exported lemmas (`lemmas/FrameRun.antt`, #3911)
 
-The frame's version (`frame_at`), kept by a statement's step: `Rattle.eval.specs.Lemmas.FrameRun`, the step lemmas for E2's `world_stable`. A step moves it in two places only: `latestworld`, and an assignment to a global that makes a binding (`after_bind`, #2876). The walk is `Plain.antt`'s, statement by statement.
+The frame's version (`frame_at`), kept by a statement's step: `Rattle.eval.specs.Lemmas.FrameRun`, the step lemmas for E2's `world_stable`. A step moves it in two places only: `latestworld`, and an assignment to a global that makes a binding (`after_bind`, #2876). The walk is `Plain.antt`'s, statement by statement, and it is about the version, the slots and the statements' values together (`Still`, #4036).
 
 | Lemma | Says |
 |---|---|
+| `still-s_rhs` | The right side of an assignment keeps the version, every slot and every value. |
+| `apart-s_step`, `apart-put` | The step of statement `j`, when it is no assignment, `newvar` or `latestworld` (`leaves_slots`), keeps the version, every slot and every value but its own (`Apart j`). |
 | `stable-s_step` | The step of a statement that is `frame_only` keeps the frame's version (`Stable`, of `frame_at`). Such a statement is no `latestworld` and assigns no global; `enter` and `leave` are included. |
 | `stable-deliver`, `stable-replied` | A value delivered to a destination in the frame (`local_dest`: a statement's value or a slot, `local_target`) keeps it. |
 | `stable-bind`, `stable-each`, `stable-cond`, `stable-step`, `stable-ready`, `stable-plain` | A sequence keeps it when its parts do. |
+
+## Exported lemmas (`lemmas/Entered.antt`, `lemmas/Straight.antt`, #4036)
+
+What a body can be entered with, and where a step goes on: `Rattle.eval.specs.Lemmas.Entered` and `Lemmas.Straight`.
+
+| Lemma | Says |
+|---|---|
+| `entered-s_step` | What holds of every frame that `s_apply` makes, holds of every frame that a statement's call enters: no other step makes one. |
+| `fresh-s_step` | A callee starts with no handler of its own. |
+| `straight-s_step`, `straight-step_with` | A statement but `goto`, `gotoifnot` and `return` (`goes_on`) goes on to the next or throws, also after its call or request. |
 
 ## Exported lemmas (`lemmas/Counting.antt`, `lemmas/CounterRun.antt`, #2881)
 
@@ -809,7 +858,8 @@ error too.
     gives its operation (no earlier entry shadows it), it prints nothing unless
     marked, and `tuple`, `print` and `println` never throw. Three planted bugs were refused (`print`
     marked as printing nothing, `length` as never throwing, an alias given another operation).
-    `first(r, n)` and `last(r, n)` of a range are ranges, and `v[]` and `v[i, j, ...]` take
+    `first(r, n)` and `last(r, n)` of a range are ranges, or an `OverflowError` where the length of `r` is no
+    `Int64` (#4068: `length_overflow`, `range_slice`), and `v[]` and `v[i, j, ...]` take
     trailing `1` indices as Julia's arrays do (#405: `end_two`, `cut`, `index_many`, `all_int`,
     `all_one`, `all_integer`); five planted bugs were refused, and 35 hand-picked programs agree with
     Julia 1.14.
