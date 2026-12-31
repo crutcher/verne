@@ -29,7 +29,7 @@ no single member covers it.
 ## What Verne does
 
 A left `Vararg` splits into a fixed tuple for each length below a bound beyond every list in the
-store, and one long piece (`var_atoms`), so the answer is true. `crates/verne/types/src/subtype/tests.rt`
+store, and one long piece (`var_atoms`), so the answer is true. `crates/verne/types/tests/src/subtype_tests.rt`
 holds the case.
 
 ## Specificity inherits it
