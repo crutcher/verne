@@ -62,7 +62,8 @@ pub data BindingKind : Type 0 where
   -- An explicit import (#2354; 1.14's `PARTITION_KIND_IMPORTED`, `import M: x`, when the flag is `true`, and
   -- `PARTITION_KIND_EXPLICIT`, `using M: x`, when it is `false`): the module the binding is read from, by its
   -- index, and the name there. Its value is that binding's (`Modules.import_read`).
-  imported : ℕ → List ℕ → Bool → BindingKind
+  -- The last field names the immediate source for assignment errors, even on a re-export.
+  imported : ℕ → List ℕ → Bool → Option (List ℕ) → BindingKind
   -- A global (#2351, #3728; 1.14's `PARTITION_KIND_GLOBAL`, its restriction a type): its type's handle,
   -- `Any`'s unless one was declared (`untyped`), and its value if it has one.
   typed : ℕ → Option Value → BindingKind
@@ -86,7 +87,7 @@ pub data BindingKind : Type 0 where
 pub data PartKind : Type 0 where
   declared_p : PartKind
   constant_p : Value → PartKind
-  imported_p : ℕ → List ℕ → Bool → PartKind
+  imported_p : ℕ → List ℕ → Bool → Option (List ℕ) → PartKind
   typed_p : ℕ → PartKind
 
 -- A partition: the versions it covers, and its kind there.
@@ -109,7 +110,7 @@ whole = since 0
 abbrev pub split : BindingKind → PartKind × Option Value
 split declared = (declared_p, none)
 split (constant v) = (constant_p v, none)
-split (imported j m x) = (imported_p j m x, none)
+split (imported j m x via) = (imported_p j m x via, none)
 split (typed h ov) = (typed_p h, ov)
 
 -- `Any`'s handle in every store: types' `seeded` puts it after the builtins' nominal nodes.
@@ -129,7 +130,7 @@ abbrev pub join : PartKind → Option Value → BindingKind
 join declared_p (some v) = untyped (some v)
 join declared_p none = declared
 join (constant_p v) c = constant v
-join (imported_p j m x) c = imported j m x
+join (imported_p j m x via) c = imported j m x via
 join (typed_p h) c = typed h c
 
 -- The binding named `n` that is `k` at every version: one partition.
@@ -184,7 +185,7 @@ abbrev pub backdated : Seen → Bool
 backdated (covered k) = false
 backdated (before declared_p d) = false
 backdated (before (constant_p v) d) = true
-backdated (before (imported_p j m x) d) = true
+backdated (before (imported_p j m x via) d) = true
 backdated (before (typed_p h) d) = false
 backdated no_binding = false
 
@@ -342,9 +343,13 @@ pub record Space : Type 0 where
   pub publics : List (List ℕ × Bool)
   pub users : List ℕ
 
--- A new module's: nothing declared, no user.
+-- Empty placeholder for an unused process.
 abbrev pub space0 : Space
 space0 = record { publics = []; users = [] }
+
+-- A module exports the constant it binds to itself before its body runs.
+abbrev pub module_space : List ℕ → Space
+module_space n = record { publics = (n, true) ∷ []; users = [] }
 
 -- A module the program made (#2353; 1.14's `jl_module_t`, `module.c`): its name, its parent's index (0 for
 -- Main), its full name from the root (`fullname`), its name as `print` writes it (`Main.M`), and its
@@ -553,7 +558,7 @@ abbrev pub own_method : List Seal → Defs → ℕ → Bool
 own_method ss d dl = elim (base_mark ss) [ | some m ↦ own_in m.0 (Defs.store d) (Defs.g d) dl (Defs.table d) | none ↦ false ]
 
 abbrev pub start : Process
-start = record { store = record { globals = module_globals; base_globals = []; modules = []; defs = start_defs; version = START_VERSION; seals = start_seals; bodies = none; heap = []; naming = gen0; space = space0 }; trace = []; current = 0 }
+start = record { store = record { globals = module_globals; base_globals = []; modules = []; defs = start_defs; version = START_VERSION; seals = start_seals; bodies = none; heap = []; naming = gen0; space = module_space (bytes "Main") }; trace = []; current = 0 }
 
 abbrev pub find : List ℕ → List Global → Option BindingKind
 find n [] = none
@@ -569,7 +574,7 @@ find_at v n (g ∷ rest) = cond (same (Global.name g) n) (kind_at v g) (find_at 
 abbrev pub held : BindingKind → Option Value
 held (constant v) = some v
 held declared = none
-held (imported j m x) = none
+held (imported j m x via) = none
 held (typed h ov) = ov
 
 -- Whether `g` holds a value now, in its newest partition (rc2's `isdefinedglobal`).
@@ -590,14 +595,24 @@ look_at v n (g ∷ rest) = cond (same (Global.name g) n) (seen_at v g) (look_at 
 
 -- Whether a binding is an explicit import (#2354): its value is another module's binding's.
 abbrev pub is_imported : BindingKind → Bool
-is_imported (imported j m x) = true
+is_imported (imported j m x via) = true
 is_imported other = false
 
--- Why a global can't be assigned (#656): a constant's is Julia's error; an import isn't supported yet.
+-- An assignment error uses the spelling in the importing module, even after a rename.
+abbrev pub import_variable : List ℕ → List ℕ → List ℕ
+import_variable nm n = ((bytes "cannot assign a value to imported variable " ++ nm) ++ bytes ".") ++ n
+
+-- A self-import has no "from module" suffix. Compare module indices when the import
+-- is made, since distinct modules can have the same name.
+abbrev pub import_assign : List ℕ → List ℕ → Option (List ℕ) → Exception
+import_assign nm n none = error_exception (import_variable nm n)
+import_assign nm n (some via) = error_exception ((import_variable via n ++ bytes " from module ") ++ nm)
+
+-- Why a global in Main cannot be assigned (#656, #3054).
 abbrev pub assign_error : List ℕ → Option BindingKind → Exception
 assign_error n (some (constant v)) = error_exception (bytes "invalid assignment to constant Main." ++ n ++ bytes ". This redefinition may be permitted using the `const` keyword.")
 assign_error n (some declared) = refused 3501
-assign_error n (some (imported j m x)) = refused 3502
+assign_error n (some (imported j m x via)) = import_assign (bytes "Main") n via
 assign_error n (some (typed h ov)) = refused 3503
 assign_error n none = refused 3504
 
@@ -607,7 +622,7 @@ abbrev pub assignable : Option BindingKind → Bool
 assignable none = true
 assignable (some declared) = true
 assignable (some (constant v)) = false
-assignable (some (imported j m x)) = false
+assignable (some (imported j m x via)) = false
 -- A global of type `Any` takes any value as it is (1.14's `convert(Any, v)` is `v`); one of another type is
 -- assigned by `Reflect.store_typed`, which converts the value (#2351).
 assignable (some (typed h ov)) = eqb h any_handle
@@ -619,7 +634,7 @@ abbrev pub constable : Option BindingKind → Bool
 constable none = true
 constable (some declared) = true
 constable (some (constant v)) = true
-constable (some (imported j m x)) = false
+constable (some (imported j m x via)) = false
 constable (some (typed h ov)) = false
 
 -- Why a global can't be declared constant (#1867): one that is a global already is Julia's error; an import
@@ -627,7 +642,7 @@ constable (some (typed h ov)) = false
 abbrev pub const_error : List ℕ → Option BindingKind → Exception
 const_error n (some (constant v)) = refused 3505
 const_error n (some declared) = refused 3506
-const_error n (some (imported j m x)) = refused 3507
+const_error n (some (imported j m x via)) = refused 3507
 const_error n (some (typed h ov)) = error_exception (bytes "cannot declare Main." ++ n ++ bytes " constant; it was already declared global")
 const_error n none = refused 3508
 
@@ -645,11 +660,12 @@ const_error_in m n other = const_error n other
 -- writers (`module_assign` and the rest, below) pass `stamp` and then `bump` the version by `moves`.
 
 -- Whether two partition kinds are one partition: the same kind and restriction, a constant's value `===`
--- the other (`identical`), the same import, the same type of a global.
+-- the other (`identical`), the same import (whichever module it came by: that only names it in an error), the same
+-- type of a global.
 abbrev pub same_part : PartKind → PartKind → Bool
 same_part declared_p declared_p = true
 same_part (constant_p a) (constant_p b) = identical a b
-same_part (imported_p j m x) (imported_p k n y) = eqb j k && same m n && ((x && y) || (not x && not y))
+same_part (imported_p j m x s) (imported_p k n y t) = eqb j k && same m n && ((x && y) || (not x && not y))
 same_part (typed_p h) (typed_p k) = eqb h k
 same_part a b = false
 
@@ -700,12 +716,12 @@ type_case same none = 0
 type_case same (some declared) = 0
 type_case same (some (typed h ov)) = cond same 1 2
 type_case same (some (constant v)) = 2
-type_case same (some (imported j m x)) = 2
+type_case same (some (imported j m x via)) = 2
 
 -- Julia's error for a type `global n::T` can't set (#2351).
 abbrev pub type_error_of : List ℕ → Option BindingKind → Exception
 type_error_of n (some (constant v)) = error_exception (bytes "cannot set type for constant Main." ++ n ++ bytes ".")
-type_error_of n (some (imported j m x)) = error_exception (bytes "cannot set type for imported binding Main." ++ n ++ bytes ".")
+type_error_of n (some (imported j m x via)) = error_exception (bytes "cannot set type for imported binding Main." ++ n ++ bytes ".")
 type_error_of n other = error_exception (bytes "cannot set type for global Main." ++ n ++ bytes ". It already has a value or is already set to a different type.")
 
 -- Reading a binding that holds no value (#2351): `UndefVarError`, a declared global's (#2525), typed or
@@ -733,7 +749,7 @@ checked_type other = none
 -- import, #2354) stays as it is.
 abbrev pub declared_kind : Bool → Option BindingKind → Option BindingKind
 declared_kind s none = some (cond s (untyped none) declared)
-declared_kind s (some (imported j m x)) = none
+declared_kind s (some (imported j m x via)) = none
 declared_kind s (some declared) = cond s (some (untyped none)) none
 declared_kind s (some (constant v)) = none
 declared_kind s (some (typed h ov)) = none
@@ -861,7 +877,7 @@ child_shown ps n = (ps ++ (46 ∷ [])) ++ n
 -- `isconst(M, :M)`); `bare` for a `baremodule`.
 abbrev pub fresh_module : List ℕ → ℕ → List (List ℕ) × List ℕ → ℕ → Bool → UserModule
 fresh_module n par ps k bare = record { name = n; parent = par; full = ps.0 ++ (n ∷ []); shown = child_shown ps.1 n;
-  globals = global_of n (constant (module_v k (child_shown ps.1 n))) ∷ []; bare = bare; space = space0 }
+  globals = global_of n (constant (module_v k (child_shown ps.1 n))) ∷ []; bare = bare; space = module_space n }
 
 -- 1.14's `Base.__toplevel__` (#2355, layer 6b): the module `require` runs a package's file in, where a
 -- `module` makes a root module (`enter_root`). As the current module it is this index, which no module
@@ -1046,7 +1062,7 @@ add_using v k p = cond (eqb k (Process.current p) || eqb k 0 || eqb k 2) p
 -- just `n`, and its name a constant of itself, as every module's is.
 abbrev pub root_fresh : List ℕ → ℕ → UserModule
 root_fresh n k = record { name = n; parent = k; full = n ∷ []; shown = n;
-  globals = global_of n (constant (module_v k n)) ∷ []; bare = false; space = space0 }
+  globals = global_of n (constant (module_v k n)) ∷ []; bare = false; space = module_space n }
 
 -- A root module named `n` made at the table's end: its index, and the process holding it; none, and the
 -- process as it was, from `toplevel` on (a module value holds an index below 2^32).
