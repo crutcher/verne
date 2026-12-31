@@ -1,0 +1,140 @@
+-- Definite assignment (E4 #3914, the `nothrow` row's analysis): the slots definitely defined before each statement
+-- of a body, a must-analysis over its control flow. At entry the arguments' slots are defined; a store to a slot
+-- defines it; a `newvar` clears it; at a join only what every way in defines is defined; a loop is iterated until
+-- nothing changes. A set is a list of slots, each from 0 (one less than its number, as the frame holds it).
+--
+-- The search (`found`: sweeps in statement order, each shrinking the sets along every edge) is not what is proved:
+-- its result is checked (`check`, one pass over the edges: the entry's set is the arguments', and each edge's
+-- target set is within what its source's set and statement give), and a result that fails the check is dropped for
+-- the empty one, which claims nothing (`defined_slots`, "prove a checker, not the search"). A `try`'s catch block
+-- may be reached from any statement in it, so its set is empty.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌+◌
+from native.Bool use eqb, ltb
+from native.List use length, set, get_elem?
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some, none
+from Rattle.ir.specs use enter, goto, gotoifnot, ret, newvar, assign, to_slot
+from Rattle.xir.specs use XCode, XStmt, julia
+
+-- ---- Sets of slots
+
+-- Whether slot `k` is in `d`.
+abbrev pub mem : ℕ → List ℕ → Bool
+mem k [] = false
+mem k (e ∷ d) = eqb k e || mem k d
+
+-- The slots of `a` that are in `b`, in `a`'s order.
+abbrev pub inter : List ℕ → List ℕ → List ℕ
+inter [] b = []
+inter (k ∷ a) b = cond (mem k b) (k ∷ inter a b) (inter a b)
+
+-- Whether every slot of `a` is in `b`.
+abbrev pub sub : List ℕ → List ℕ → Bool
+sub [] b = true
+sub (k ∷ a) b = mem k b && sub a b
+
+-- `d` without slot `k`.
+abbrev pub drop_slot : ℕ → List ℕ → List ℕ
+drop_slot k [] = []
+drop_slot k (e ∷ d) = cond (eqb k e) (drop_slot k d) (e ∷ drop_slot k d)
+
+-- The slots `0 .. n - 1`.
+abbrev pub upto : ℕ → List ℕ
+upto zero = []
+upto (suc n) = upto n ++ (n ∷ [])
+
+-- ---- One statement
+
+-- The set at index `k` (from 0); none past the result's end.
+abbrev pub at : List (List ℕ) → ℕ → List ℕ
+at r k = elim (get_elem? r k) [ | some d ↦ d | none ↦ [] ]
+
+-- The set before statement `i` (from 1), at index `i - 1`: the next statement's is `at r i`.
+abbrev pub before : List (List ℕ) → ℕ → List ℕ
+before r i = at r (i - 1)
+
+-- What statement `st` makes of the set `d` it starts with, in a body of `nslots` slots: a store to slot `n` (in the
+-- frame) defines it, a `newvar` clears it, any other statement leaves `d`.
+abbrev pub transfer : ℕ → XStmt → List ℕ → List ℕ
+transfer nslots (julia (assign (to_slot n) y)) d = cond (ltb (n - 1) nslots) (d ++ ((n - 1) ∷ [])) d
+transfer nslots (julia (newvar n)) d = drop_slot (n - 1) d
+transfer nslots other d = d
+
+-- The search's step along one edge, to the set at index `k` with the set `t`: it shrinks to what is also in `t`, and
+-- whether some set has shrunk is kept.
+abbrev pub bump_at : List (List ℕ) × Bool → ℕ → List ℕ → List (List ℕ) × Bool
+bump_at rc k t =
+  (set rc.0 k (inter (at rc.0 k) t), cond (eqb (length (inter (at rc.0 k) t)) (length (at rc.0 k))) rc.1 true)
+
+-- The same along an edge to statement `j`, a label. No statement 0.
+abbrev pub bump : List (List ℕ) × Bool → ℕ → List ℕ → List (List ℕ) × Bool
+bump rc j t = cond (eqb j 0) rc (bump_at rc (j - 1) t)
+
+-- Statement `i`'s edges, each with the set it carries: a `goto` to its label; a `GotoIfNot` to the next statement
+-- and its label; a `return` none; an `enter` to the next statement, and its catch block with the empty set; any
+-- other statement to the next, with its `transfer`.
+abbrev pub flow : ℕ → ℕ → XStmt → List (List ℕ) × Bool → List (List ℕ) × Bool
+flow nslots i (julia (goto l)) rc = bump rc l (before rc.0 i)
+flow nslots i (julia (gotoifnot c l)) rc = bump (bump_at rc i (before rc.0 i)) l (before rc.0 i)
+flow nslots i (julia (ret y)) rc = rc
+flow nslots i (julia (enter l)) rc = bump (bump_at rc i (before rc.0 i)) l []
+flow nslots i other rc = bump_at rc i (transfer nslots other (before rc.0 i))
+
+-- ---- The search
+
+-- One sweep: each statement's edges, in order, from statement `i`.
+abbrev pub sweep : ℕ → List XStmt → ℕ → List (List ℕ) × Bool → List (List ℕ) × Bool
+sweep nslots [] i rc = rc
+sweep nslots (st ∷ rest) i rc = sweep nslots rest (suc i) (flow nslots i st rc)
+
+-- Sweeps until one shrinks nothing, `k + 1` at most.
+abbrev pub settle : ℕ → List XStmt → ℕ → List (List ℕ) → List (List ℕ)
+settle nslots code zero r = (sweep nslots code 1 (r, false)).0
+settle nslots code (suc k) r =
+  cond (sweep nslots code 1 (r, false)).1 (settle nslots code k (sweep nslots code 1 (r, false)).0) (sweep nslots code 1 (r, false)).0
+
+-- `k` copies of `t`.
+abbrev pub tops : ℕ → List ℕ → List (List ℕ)
+tops zero t = []
+tops (suc k) t = tops k t ++ (t ∷ [])
+
+-- The search's start: the arguments' slots before statement 1, every slot before each other.
+abbrev pub start : XCode → List (List ℕ)
+start x = upto (XCode.nargs x) ∷ tops (length (XCode.code x) - 1) (upto (length (XCode.slotnames x)))
+
+-- What the search finds: sweeps from the start, as many more as the body has statements at most. A program's
+-- loops settle in a few; one that doesn't is dropped by the check.
+abbrev pub found : XCode → List (List ℕ)
+found x = settle (length (XCode.slotnames x)) (XCode.code x) (length (XCode.code x)) (start x)
+
+-- ---- The check
+
+-- An edge to the set at index `k` carrying `t` is kept: that set is within `t`.
+abbrev pub edge_at : List (List ℕ) → ℕ → List ℕ → Bool
+edge_at r k t = sub (at r k) t
+
+-- The same to statement `j`, a label. Statement 0 isn't one.
+abbrev pub edge_ok : List (List ℕ) → ℕ → List ℕ → Bool
+edge_ok r j t = sub (before r j) t || eqb j 0
+
+-- Statement `i`'s edges, as `flow` takes them, are kept.
+abbrev pub stmt_ok : ℕ → List (List ℕ) → ℕ → XStmt → Bool
+stmt_ok nslots r i (julia (goto l)) = edge_ok r l (before r i)
+stmt_ok nslots r i (julia (gotoifnot c l)) = edge_at r i (before r i) && edge_ok r l (before r i)
+stmt_ok nslots r i (julia (ret y)) = true
+stmt_ok nslots r i (julia (enter l)) = edge_at r i (before r i) && edge_ok r l []
+stmt_ok nslots r i other = edge_at r i (transfer nslots other (before r i))
+
+-- Every statement's edges, from statement `i`, are kept.
+abbrev pub all_ok : ℕ → List (List ℕ) → List XStmt → ℕ → Bool
+all_ok nslots r [] i = true
+all_ok nslots r (st ∷ rest) i = stmt_ok nslots r i st && all_ok nslots r rest (suc i)
+
+-- **`r` is a certificate for `x`**: the set before statement 1 is within the arguments' slots, and every edge is kept.
+abbrev pub check : XCode → List (List ℕ) → Bool
+check x r = sub (before r 1) (upto (XCode.nargs x)) && all_ok (length (XCode.slotnames x)) r (XCode.code x) 1
+
+-- **The analysis**: what the search finds, if it is a certificate; else nothing.
+abbrev pub defined_slots : XCode → List (List ℕ)
+defined_slots x = cond (check x (found x)) (found x) []
