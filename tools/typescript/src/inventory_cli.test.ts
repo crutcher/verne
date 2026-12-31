@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { type Pinned, writeLock } from "../lib/julia_registry.ts";
 import { type Env, main, measure, parseArgs, sources, UsageError } from "./inventory.ts";
 
 let tmp = "";
@@ -63,7 +64,7 @@ describe("the command line", () => {
     expect(() => parseArgs([])).toThrow(new UsageError("the following arguments are required: command, roots"));
     expect(() => parseArgs(["analyze"])).toThrow(new UsageError("the following arguments are required: roots"));
     expect(() => parseArgs(["lower", "base"])).toThrow(/invalid choice: 'lower'/);
-    expect(() => parseArgs(["analyze", "core"])).toThrow(/argument roots: invalid choice: 'core' \(choose from 'base', 'stdlib'\)/);
+    expect(() => parseArgs(["analyze", "core"])).toThrow(/argument roots: invalid choice: 'core' \(choose from 'base', 'stdlib', 'packages'\)/);
     expect(() => parseArgs(["analyze", "base", "--out"])).toThrow(new UsageError("argument --out: expected one argument"));
     expect(() => parseArgs(["analyze", "base", "--rev", "x"])).toThrow(new UsageError("unrecognized arguments: --rev"));
   });
@@ -218,6 +219,36 @@ describe("sources", () => {
     expect(existsSync(join(d, "Pinned/src/sub/more.jl"))).toBe(true);
     expect(existsSync(join(build, "stdlib/tmp"))).toBe(false);
     expect(existsSync(join(build, `cache/Pinned-${sha.slice(0, 12)}/.git`))).toBe(true);
+  });
+
+  test("packages: each the lock pins, fetched at its commit, its tree checked; its sets and pin in the meta", () => {
+    const repo = join(tmp, "Lib.jl");
+    write(join(repo, "Lib/src/Lib.jl"), "module Lib end\n");
+    write(join(repo, "Lib/README.md"), "not code\n");
+    write(join(repo, "NoSrc/x.jl"), "x = 1\n");
+    git(repo, "init", "-q");
+    git(repo, "config", "uploadpack.allowAnySHA1InWant", "true");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "lib");
+    const commit = git(repo, "rev-parse", "HEAD");
+    const tree = (p: string) => git(repo, "rev-parse", `HEAD:${p}`);
+    const pinned: Pinned = { name: "Lib", uuid: "u", version: "1.2.0", repo, subdir: "Lib", tree: tree("Lib"), commit, found: "tag v1.2.0", sets: ["s", "t"], requires: [] };
+    const lock = join(tmp, "packages.tsv");
+    write(lock, writeLock({ registry: { url: "r", commit }, julia: { version: "1.14.0-rc2", commit } }, [
+      pinned,
+      { ...pinned, name: "NoSrc", subdir: "NoSrc", tree: tree("NoSrc"), sets: ["deps"] },
+      { ...pinned, name: "Moved", tree: "9".repeat(40), sets: ["deps"] },
+    ]));
+    const build = join(tmp, "build");
+    const env = { ...standIn(build, () => null), packagesLock: lock };
+    const got = sources(env, "packages", "unused", "REF");
+    expect(got.packages).toEqual({ Lib: "registry" });
+    expect(got.pins).toEqual({ Lib: { version: "1.2.0", repo, subdir: "Lib", tree: tree("Lib"), commit } });
+    expect(got.sets).toEqual({ Lib: ["s", "t"], NoSrc: ["deps"], Moved: ["deps"] });
+    expect(got.not_measured?.NoSrc).toBe("no src/ at the pin");
+    expect(got.not_measured?.Moved).toMatch(/^not fetched: .*the lock says 9{40}$/);
+    expect(existsSync(join(build, "packages/packages/Lib/src/Lib.jl"))).toBe(true);
+    expect(existsSync(join(build, "packages/packages/Lib/README.md"))).toBe(false);
   });
 
   test("sources through main writes the meta afresh", async () => {
