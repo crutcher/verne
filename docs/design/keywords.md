@@ -66,6 +66,8 @@ plain method `need(x::Int64)` as the frame.
 
 ## Verne's plan
 
+*Task list frozen at 2026-12-27; the plan is [#26](https://github.com/crutcher/verne/issues/26)'s sub-issues.*
+
 ADR 0011: the tree evaluators stay plain, so the keyword methods are made by lowering, as rc1 makes them,
 and evaluation sees ordinary methods. The names follow rc1's, so that printing and `methods` agree.
 

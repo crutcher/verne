@@ -9,6 +9,7 @@ pub mod base_source;
 pub mod closures;
 pub mod homes;
 pub mod linearize;
+mod macros;
 pub mod mangle;
 pub mod prelude_text;
 pub mod reval;
@@ -29,6 +30,7 @@ ghost { from std.List use reverse, map };
 ghost { from native.List use length };
 ghost { use Rattle.eval.specs.Listed as ls };
 ghost { use Rattle.ast.specs as a };
+ghost { use Rattle.syntax.specs.Validate as vd };
 ghost { use Rattle.lower.specs.Desugar as ds };
 
 /// A scope block's kind (`specs.Kind`).
@@ -48,12 +50,16 @@ impl Model for Kind {
 /// one value.
 #[derive(Drop)]
 pub enum TNode {
-    /// A global of Main, read.
+    /// A name, read in the definition's scope.
     Name(Vec<u8>),
+    /// A local read in the defining frame, after scope resolution (#3351).
+    Slot(usize),
     /// A literal: `NTuple{2, Int}`'s `2`.
     Lit(Lit),
     /// A quoted symbol: `Val{:a}`'s.
     Sym(Vec<u8>),
+    /// A binding of Base inserted by lowering, such as getproperty.
+    TopRef(Vec<u8>),
     /// `Core.apply_type` of the last `k + 1` values: a curly's head's and its `k` parameters'.
     Apply(usize),
     /// A call of the last `k + 1` values: the callee's and its `k` arguments' (`typeof(g)`).
@@ -70,8 +76,10 @@ pub enum TNode {
 impl Model for TNode {
     ghost Value = { ds.TNode };
     ghost Name = { ds.tn_name };
+    ghost Slot = { ds.tn_slot };
     ghost Lit = { ds.tn_lit };
     ghost Sym = { ds.tn_sym };
+    ghost TopRef = { ds.tn_top };
     ghost Apply = { ds.tn_apply };
     ghost Call = { ds.tn_call };
     ghost TVar = { ds.tn_tvar };
@@ -89,7 +97,8 @@ pub enum PType {
     /// The last parameter takes the rest of a call's arguments (#739): `ys...`, `Vararg{Any}`.
     VaAny,
     /// `ys::T...`, `Vararg{T}`, with `T` a name or computed type.
-    Va(Vec<TNode>),
+    /// The flag records whether the source used the name Vararg.
+    Va(bool, Vec<TNode>),
     /// A type only Core's path names, `x::Core.Builtin` (#1650).
     CoreType(Vec<u8>),
     /// The type of Base's function `f`, `typeof(Base.f)` (#2064): a method's callee by Base's path.
@@ -119,12 +128,14 @@ fn copy_node(n: &TNode) -> TNode
             base::print::append(&mut c, x);
             TNode::Name(c)
         }
+        TNode::Slot(k) => TNode::Slot(*k),
         TNode::Lit(l) => TNode::Lit(ast::copy_lit(l)),
         TNode::Sym(x) => {
             let mut c: Vec<u8> = Vec::new();
             base::print::append(&mut c, x);
             TNode::Sym(c)
         }
+        TNode::TopRef(x) => TNode::TopRef(x.clone()),
         TNode::Apply(k) => TNode::Apply(*k),
         TNode::Call(k) => TNode::Call(*k),
         TNode::TVar(x, lo) => {
@@ -160,7 +171,7 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
         }
         Some(PType::Curly(ns)) => Some(PType::Curly(copy_nodes(ns))),
         Some(PType::VaAny) => Some(PType::VaAny),
-        Some(PType::Va(ns)) => Some(PType::Va(copy_nodes(ns))),
+        Some(PType::Va(explicit, ns)) => Some(PType::Va(*explicit, copy_nodes(ns))),
         Some(PType::CoreType(x)) => {
             let mut out: Vec<u8> = Vec::new();
             base::print::append(&mut out, x);
@@ -280,9 +291,16 @@ pub enum Core {
     Latest,
     /// `break name` or `continue name` (`true`), the name not `_` (#962, `ds.label_jump`): 1.14's syntax error.
     LabelJump(bool, Vec<u8>),
+    /// An unnamed jump. An explicit underscore changes the diagnostic outside a loop (#1057).
+    Jump(Head, bool),
+    /// A loop with a jump somewhere in its header. Check both parts before refusing execution.
+    HeaderJump(bool, Box<(Core, Core)>),
+    LabelBody(bool, Box<Core>),
     /// A syntax error JuliaLowering's desugaring finds, by its code (#2044, `ds.syntax_err`): a named tuple's
     /// repeated field name (0), invalid element (1) or invalid field name (2).
     SyntaxErr(u8),
+    /// A macro whose expansion is still missing (#3068). Its arguments are opaque.
+    Unexpanded,
     Bad,
 }
 
@@ -328,7 +346,11 @@ impl Model for Core {
     ghost ModuleBlock = { ds.module_block };
     ghost Latest = { ds.latest };
     ghost LabelJump = { ds.label_jump };
+    ghost Jump = { ds.jump };
+    ghost HeaderJump = { λ w pair. ds.header_jump w pair.0 pair.1 };
+    ghost LabelBody = { ds.label_body };
     ghost SyntaxErr = { ds.syntax_err };
+    ghost Unexpanded = { ds.unexpanded };
     ghost Bad = { ds.bad };
 }
 
@@ -391,7 +413,9 @@ fn op_call(n: u64, t: Vec<u8>, l: Core, r: Expr) -> Core
     let mut op = t;
     op.pop();
     let dr = dsg(n, r);
-    if lit {
+    if eval::eval::broadcast_name(&op) {
+        Core::Bad
+    } else if lit {
         let call = app(app(Core::Head(Head::Call), Core::CoreRef(b"literal_pow".to_vec())), Core::Ref(op));
         app(app(call, l), dr)
     } else {
@@ -417,6 +441,208 @@ fn generic_from(n: u64, f: Core, rev: Vec<Expr>) -> Core
     g
 }
 
+/// Source comparisons use the program's operators (#2265). Give them a private head before
+/// lowering. The tree evaluator's Comparison still denotes fixed builtins. Leave quotes alone.
+pub fn source(e: Expr) -> Expr
+    ensures { result ≡ ds.source e }
+{
+    macros::prepare(e)
+}
+
+/// The parser's tree prepared for source lowering, also for a prefix before a parse error.
+pub fn to_expr(src: &[u8], nodes: &[syntax::tree::Node]) -> Option<Expr>
+    requires { (length src.now < 2 ^ 60) × (vd.leaf_span nodes.now ≤ length src.now) }
+    ensures { result ≡ ds.to_expr src.now nodes.now }
+{
+    match ast::to_expr(src, nodes) {
+        Some(e) => Some(source(e)),
+        None => None,
+    }
+}
+
+/// A scalar run and the links after it. A compound operand shared with the next
+/// broadcast must run before the scalar run, even if that run short-circuits.
+#[derive(Drop)]
+enum Links {
+    Scalar(u64, Core, Option<(Vec<u8>, Core)>, Box<Links>),
+    Dot(u64, Vec<u8>, Core, Core, Box<Links>),
+    Done,
+    Bad,
+}
+
+impl Model for Links {
+    ghost Value = { ds.Links };
+    ghost Scalar = { ds.scalar_run };
+    ghost Dot = { ds.dot_link };
+    ghost Done = { ds.no_links };
+    ghost Bad = { ds.bad_links };
+}
+
+fn link_call(f: Core, l: Core, r: Core) -> Core
+    ensures { result ≡ ds.link_call f l r }
+{
+    app(app(app(Core::Head(Head::Call), f), l), r)
+}
+
+fn both(a: Core, b: Core) -> Core
+    ensures { result ≡ ds.both a b }
+{
+    app(app(Core::Head(Head::Token(TokenKind::AmpAmp)), a), b)
+}
+
+/// A dotted chain can have several operands live at once. Use each operator's source position.
+fn link_name(x: &[u8], k: u64) -> Vec<u8>
+    ensures { result ≡ ds.link_name x.now k }
+{
+    let mut out = x.to_vec();
+    push_decimal(&mut out, k);
+    out
+}
+
+fn right_name(k: u64) -> Vec<u8>
+    ensures { result ≡ ds.right_name k }
+{
+    link_name(b"#right", k)
+}
+
+/// Read a variable again in the next link. Save a compound value once. Within a scalar
+/// run, save the callee and left operand first, in that order.
+fn join_link(k: u64, op: Core, l: Core, r: Core, simple: bool, tail: Links) -> Links
+    ensures { result ≡ ds.join_link k op l r simple tail }
+{
+    match tail {
+        Links::Scalar(_, t, early, rest) => {
+            if simple {
+                return Links::Scalar(k, both(link_call(op, l, r), t), early, rest);
+            }
+            let call = link_call(Core::SsaRef(b"#op".to_vec()), Core::SsaRef(b"#left".to_vec()), Core::SsaRef(right_name(k)));
+            let mid = Core::SsaLet(right_name(k), Box::new((r, both(call, t))));
+            let left = Core::SsaLet(b"#left".to_vec(), Box::new((l, mid)));
+            Links::Scalar(k, Core::SsaLet(b"#op".to_vec(), Box::new((op, left))), early, rest)
+        }
+        Links::Done => Links::Scalar(k, link_call(op, l, r), None, Box::new(Links::Done)),
+        rest => {
+            if simple {
+                return Links::Scalar(k, link_call(op, l, r), None, Box::new(rest));
+            }
+            let call = link_call(op, l, Core::SsaRef(right_name(k)));
+            Links::Scalar(k, call, Some((right_name(k), r)), Box::new(rest))
+        }
+    }
+}
+
+fn dot_op(op: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ ds.dot_op op.now }
+{
+    if let Some((c, f)) = op.split_first() {
+        if *c == 46 { return Some(f.to_vec()); }
+    }
+    None
+}
+
+/// Desugar the links following l, given last first.
+fn links(n: u64, l: Core, rev: Vec<Expr>) -> Links
+    ensures { result ≡ ds.links (ds.dsg n) l (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(o) = rest.pop() else { return Links::Done };
+    let Expr::Sym(op, sp) = o else { return Links::Bad };
+    let Some(y) = rest.pop() else { return Links::Bad };
+    let k = sp.start as u64;
+    let simple = atom_arg(&y);
+    let next = if simple { dsg(n, ast::copy_expr(&y)) } else { Core::SsaRef(right_name(k)) };
+    let tail = links(n, next, rest);
+    match dot_op(&op) {
+        Some(f) => Links::Dot(k, f, l, dsg(n, y), Box::new(tail)),
+        None => join_link(k, Core::Ref(op), l, dsg(n, y), simple, tail),
+    }
+}
+
+fn either_test(a: Core, b: Core) -> Core
+    ensures { result ≡ ds.either_test a b }
+{
+    app(app(Core::Head(Head::Token(TokenKind::BarBar)), a), b)
+}
+
+fn scalar_is(x: &[u8], t: &[u8]) -> Core
+    ensures { result ≡ ds.scalar_is x.now t.now }
+{
+    link_call(Core::CoreRef(b"isa".to_vec()), Core::SsaRef(x.to_vec()), Core::TopRef(t.to_vec()))
+}
+
+/// Only values known to broadcast as scalars. Arrays need Base's broadcast machinery.
+fn scalar_test(x: &[u8]) -> Core
+    ensures { result ≡ ds.scalar_test x.now }
+{
+    either_test(scalar_is(x, b"Number"), either_test(scalar_is(x, b"String"),
+        either_test(scalar_is(x, b"Symbol"), either_test(scalar_is(x, b"Nothing"), scalar_is(x, b"Char")))))
+}
+
+fn when_scalar(p: Core, c: Core) -> Core
+    ensures { result ≡ ds.when_scalar p c }
+{
+    app(app(app(Core::Head(Head::Token(TokenKind::KwIf)), p), c), Core::Bad)
+}
+
+fn combine_link(acc: Option<Core>, c: Core) -> Option<Core>
+    ensures { result ≡ ds.combine_link acc c }
+{
+    match acc {
+        None => Some(c),
+        Some(p) => Some(link_call(Core::TopRef(b"&".to_vec()), p, c)),
+    }
+}
+
+/// Prepare the arguments and scalar runs in source order. Only then call the dotted
+/// operators and combine all the results with Base.&.
+fn finish_links(acc: Option<Core>, parts: Links) -> Core
+    ensures { result ≡ ds.finish_links acc parts }
+{
+    match parts {
+        Links::Scalar(k, c, early, rest) => {
+            let v = link_name(b"#run", k);
+            let read = when_scalar(scalar_test(&v), Core::SsaRef(v.clone()));
+            let b = Core::SsaLet(v, Box::new((c, finish_links(combine_link(acc, read), *rest))));
+            match early {
+                None => b,
+                Some((x, e)) => Core::SsaLet(x, Box::new((e, b))),
+            }
+        }
+        Links::Dot(k, op, l, r, rest) => {
+            let f = link_name(b"#dot", k);
+            let x = link_name(b"#x", k);
+            let y = right_name(k);
+            let call = link_call(Core::SsaRef(f.clone()), Core::SsaRef(x.clone()), Core::SsaRef(y.clone()));
+            let c = when_scalar(both(scalar_test(&x), scalar_test(&y)), call);
+            let b = Core::SsaLet(y, Box::new((r, finish_links(combine_link(acc, c), *rest))));
+            let a = Core::SsaLet(x, Box::new((l, b)));
+            Core::SsaLet(f, Box::new((Core::Ref(op), a)))
+        }
+        Links::Done => match acc { Some(c) => c, None => Core::Bad },
+        Links::Bad => Core::Bad,
+    }
+}
+
+fn materialize_links(parts: Links) -> Core
+    ensures { result ≡ ds.materialize_links parts }
+{
+    match parts {
+        Links::Scalar(k, c, None, rest) => match *rest {
+            Links::Done => c,
+            t => finish_links(None, Links::Scalar(k, c, None, Box::new(t))),
+        }
+        other => finish_links(None, other),
+    }
+}
+
+fn comparison(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.comparison (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(x) = rest.pop() else { return Core::Bad };
+    materialize_links(links(n, dsg(n, x), rest))
+}
+
 /// A node from its spine (`ds.shape`).
 fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.shape (ds.dsg n) h (reverse rev) }
@@ -437,7 +663,11 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
             }
             _ => Core::Bad,
         },
-        Expr::GlobalRef(_, _, _) => Core::Bad,
+        Expr::GlobalRef(m, t, _) => {
+            if same(&m, b"Core") & same(&t, b"#comparison") { comparison(n, rev) }
+            else if same(&m, b"Core") & same(&t, b"#unexpanded") { Core::Unexpanded }
+            else { Core::Bad }
+        }
         Expr::App(_) => Core::Bad,
     }
 }
@@ -1772,9 +2002,8 @@ fn while_of(n: u64, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(c) => match rest.pop() {
             Some(body) => {
-                // A jump in the condition belongs to this loop in Julia (#962): not yet.
                 if has_jump(&c) {
-                    return Core::Bad;
+                    return Core::HeaderJump(true, Box::new((dsg(n, c), dsg(n, body))));
                 }
                 let cond = dsg(n, c);
                 let block = Core::Scope(Kind::Neutral, Box::new(dsg(n, body)));
@@ -1816,9 +2045,9 @@ fn jump_rest(n: u64, h: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.jump_rest (ds.dsg n) h (reverse rev) }
 {
     if rev.len() == 0 {
-        generic_from(n, Core::Head(h), rev)
+        generic_from(n, Core::Jump(h, true), rev)
     } else if (rev.len() == 1) & same_head(h, Head::Token(TokenKind::KwBreak)) {
-        generic_from(n, Core::Head(h), rev)
+        generic_from(n, Core::Jump(h, true), rev)
     } else {
         Core::Bad
     }
@@ -1950,9 +2179,8 @@ fn for_of(n: u64, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(sps) => match rest.pop() {
             Some(body) => {
-                // A jump in an iterator belongs to this loop in Julia (#962): not yet.
                 if has_jump(&sps) {
-                    return Core::Bad;
+                    return Core::HeaderJump(false, Box::new((dsg(n, sps), dsg(n, body))));
                 }
                 let b = dsg(n, body);
                 fors(n, false, parts(sps), Vec::new(), b)
@@ -2226,9 +2454,9 @@ fn splat_type(x: Vec<u8>, t: Expr) -> Core
         Some(PType::Name(n)) => {
             let mut ns = Vec::new();
             ns.push(TNode::Name(n));
-            Core::Param(x, Some(PType::Va(ns)))
+            Core::Param(x, Some(PType::Va(false, ns)))
         }
-        Some(PType::Curly(ns)) => Core::Param(x, Some(PType::Va(ns))),
+        Some(PType::Curly(ns)) => Core::Param(x, Some(PType::Va(false, ns))),
         _ => Core::Bad,
     }
 }
@@ -2517,7 +2745,7 @@ fn vtype_of(e: Expr) -> Option<PType>
         Some(u) => {
             let mut ns = Vec::new();
             ns.push(TNode::Name(u));
-            Some(PType::Va(ns))
+            Some(PType::Va(true, ns))
         }
         None => ptype_of(e),
     }
@@ -2563,20 +2791,20 @@ fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
     }
 }
 
-/// An unnamed parameter's name, by where its `::` starts (`ds.unused_name`, #2078): `#unused#12`.
+/// An unnamed parameter's name, by where its `::` starts (`ds.unused_name`, #2078). Byte 255 tags a generated name.
 fn unused_name(sp: Span) -> Vec<u8>
     ensures { result ≡ ds.unused_name sp }
 {
-    let mut out = b"#unused#".to_vec();
+    let mut out = b"\xff#unused#".to_vec();
     push_decimal(&mut out, sp.start as u64);
     out
 }
 
-/// A destructured parameter's name, by where its tuple starts (`ds.destruct_name`, #2079): `#destruct#12`.
+/// A destructured parameter's name, by where its tuple starts (`ds.destruct_name`, #2079). It carries the same tag.
 fn destruct_name(sp: Span) -> Vec<u8>
     ensures { result ≡ ds.destruct_name sp }
 {
-    let mut out = b"#destruct#".to_vec();
+    let mut out = b"\xff#destruct#".to_vec();
     push_decimal(&mut out, sp.start as u64);
     out
 }
@@ -3710,6 +3938,16 @@ fn call_args_from(n: u64, f: Core, rev: Vec<Expr>) -> Core
     g
 }
 
+/// An operator that requires broadcast lowering (`ds.broadcast_callee`, #2706).
+fn broadcast_callee(g: &Expr) -> bool
+    ensures { result ≡ ds.broadcast_callee g.now }
+{
+    match g {
+        Expr::Sym(n, _) => eval::eval::broadcast_name(n),
+        _ => false,
+    }
+}
+
 /// A call, its callee and arguments given the latest first (`ds.call_of`, #1659): `ccall` and `cglobal`
 /// as forms (#2083); a name called, as its spine; any other callee evaluated first and bound to `#callee`,
 /// which the call reads.
@@ -3720,6 +3958,10 @@ fn call_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     let Some(g) = rest.pop() else {
         return Core::Head(hd)
     };
+    // Refuse the dotcall before any lookup, even if a variable has the same name.
+    if broadcast_callee(&g) {
+        return Core::Bad;
+    }
     // A foreign call or global (#2083): forms, whatever binds `ccall` and `cglobal`.
     if named_form(b"ccall", &g) {
         return ccall_of(n, rest);
@@ -4385,7 +4627,7 @@ fn va_type(t: &Option<PType>) -> bool
 {
     match t {
         Some(PType::VaAny) => true,
-        Some(PType::Va(_)) => true,
+        Some(PType::Va(_, _)) => true,
         _ => false,
     }
 }
@@ -5302,12 +5544,24 @@ fn tv_shape(n: u64, h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Vec<Core>)>
     }
 }
 
+/// In a type variable bound, `L <: T <: U` names the bounds, not calls.
+fn bound_head(h: Expr) -> Expr
+    ensures { result ≡ ds.bound_head h }
+{
+    if let Expr::GlobalRef(m, t, sp) = &h {
+        if same(m, b"Core") & same(t, b"#comparison") {
+            return Expr::Head(Head::Comparison, *sp);
+        }
+    }
+    h
+}
+
 /// A `where` bound (`ds.tv_of`, #1235).
 fn tv_of(n: u64, e: Expr) -> Option<(Vec<u8>, Vec<Core>)>
     ensures { result ≡ ds.tv_of (ds.dsg n) e }
 {
     let (h, rev) = spine(e);
-    tv_shape(n, h, rev)
+    tv_shape(n, bound_head(h), rev)
 }
 
 /// A `where`'s bounds, given the latest first (`ds.tv_bounds`, #1235): ast splices braces.
@@ -7324,12 +7578,105 @@ pub fn in_module(m: ir::Module, e: Expr) -> Expr
     }
 }
 
+/// A jump to a named label, excluding the innermost loop's `_`.
+fn names_label(f: &Expr, a: &Expr) -> bool
+    ensures { result ≡ ds.names_label f.now a.now }
+{
+    match (f, a) {
+        (Expr::Head(h, _), Expr::Sym(x, _)) => jump_head(*h) & !same(x, b"_"),
+        _ => false,
+    }
+}
+
+fn named_jump(e: &Expr) -> bool
+    ensures { result ≡ ds.named_jump e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if head_is(Head::Token(TokenKind::KwQuote), &p.0) {
+                return false;
+            }
+            names_label(&p.0, &p.1) || named_jump(&p.0) || named_jump(&p.1)
+        }
+        _ => false,
+    }
+}
+
+/// Refuse only blocks with named jumps. A definition containing an unused
+/// label can still be installed (`ds.label_args`, #3068).
+fn label_args(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.label_args (reverse rev.now) }
+{
+    match rev.split_last() {
+        Some((m, init)) => match init.split_last() {
+            Some((_, args)) => match args.split_last() {
+                Some((b, rest)) => if rest.len() == 0 {
+                    match macro_name_of(m) {
+                        Some(t) => same(&t, b"@label") && named_jump(b),
+                        None => false,
+                    }
+                } else {
+                    false
+                },
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+/// Syntax that stays quoted (1), an anonymous label (2) or a named label (3).
+fn jump_context(rev: &[Expr]) -> u8
+    ensures { result ≡ ds.jump_context (reverse rev.now) }
+{
+    let Some((m, rest)) = rev.split_last() else { return 0 };
+    let Some((x, bs)) = rest.split_last() else { return 0 };
+    if bs.len() == 0 {
+        if has_jump(x) {
+            if let Some(t) = macro_name_of(m) {
+                if same(&t, b"@label") { return 2; }
+                if same(&t, b"@macroexpand") | same(&t, b"@macroexpand1") | same(&t, b"@eval") { return 1; }
+            }
+        }
+    } else if let Some((b, empty)) = bs.split_last() {
+        if empty.len() == 0 && has_jump(b) {
+            if let Some(t) = macro_name_of(m) {
+                if same(&t, b"@label") { return 3; }
+            }
+        }
+    }
+    0
+}
+
+fn last_body(n: u64, is_named: bool, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.last_body (ds.dsg n) is_named (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(_) = rest.pop() else { return Core::Bad };
+    label_tail(n, is_named, rest)
+}
+
+fn label_tail(n: u64, is_named: bool, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.label_tail (ds.dsg n) is_named (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(x) = rest.pop() else { return Core::Bad };
+    if let Some(y) = rest.pop() {
+        return Core::LabelBody(is_named, Box::new(dsg(n, y)));
+    }
+    Core::LabelBody(is_named, Box::new(dsg(n, x)))
+}
+
+
 /// A macro call (`ds.macrocall_of`, #2076): a docstring that lowering supports is its expression, kept
 /// (a definition) or `nothing` (a name or a signature), its text dropped and its interpolated parts run
 /// (`doc_of`, #2133); any other, the head over its arguments.
 fn macrocall_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.macrocall_of (ds.dsg n) hd (reverse rev) }
 {
+    if label_args(&rev) {
+        return Core::Unexpanded;
+    }
     if inert_meta_args(&rev) {
         return Core::Lit(Lit::Nothing);
     }
@@ -7454,14 +7801,17 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         return try_of(n, rev);
     }
     if same_head(hd, Head::Macrocall) {
-        return macrocall_of(n, hd, rev);
+        return checked_macro(n, hd, rev);
     }
     // A tuple, splatted when an element is (#2084).
     if same_head(hd, Head::Tuple) {
         return tuple_of(n, hd, rev);
     }
-    // A labelled jump, or one with a value (#962, `ds.other_of`).
-    if jump_head(hd) & (rev.len() > 0) {
+    // Keep plain jumps distinct until the scope check (#1057, `ds.other_of`).
+    if jump_head(hd) {
+        if rev.len() == 0 {
+            return Core::Jump(hd, false);
+        }
         return jump_of(n, hd, rev);
     }
     generic_from(n, Core::Head(hd), rev)
@@ -8048,7 +8398,7 @@ fn has_dup(xs: &[Vec<u8>]) -> bool
 /// The first statement of a program, desugared: for tests and the drivers. `bad` if the source
 /// doesn't parse to a statement (as from 2^60 bytes on, #1209).
 pub fn desugar_first(src: &[u8]) -> Core {
-    match ast::from_source(src) {
+    match parse_top(src) {
         Some(top) => {
             let (_, mut rev) = spine(top);
             match rev.pop() {
@@ -8062,7 +8412,10 @@ pub fn desugar_first(src: &[u8]) -> Core {
 
 /// A program's top-level expression, parsed: for tests and drivers. None if it doesn't parse to one.
 pub fn parse_top(src: &[u8]) -> Option<Expr> {
-    ast::from_source(src)
+    match ast::from_source(src) {
+        Some(e) => Some(source(e)),
+        None => None,
+    }
 }
 
 /// A program's first statement, desugared, resolved with no globals known, lowered and numbered:
@@ -8181,3 +8534,14 @@ mod mangle_tests;
 
 #[cfg(test)]
 mod closures_tests;
+
+/// Keep a labelled jump unopened. For a plain jump, check the body with its own target.
+fn checked_macro(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.checked_macro (ds.dsg n) hd (reverse rev) }
+{
+    if label_args(&rev) { return Core::Unexpanded; }
+    let k = jump_context(&rev);
+    if k == 0 { return macrocall_of(n, hd, rev); }
+    if k == 1 { return Core::Bad; }
+    last_body(n, k == 3, rev)
+}
