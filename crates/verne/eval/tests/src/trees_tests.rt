@@ -1,0 +1,73 @@
+//! The tree evaluator under a host's bindings (#3852, L3): `run_under` with bindings other than the listed one, and
+//! `run_on` with the listed one on the same program.
+
+use ast::{Expr, Lit, Span};
+use base::values::{Exception, Outcome, Value};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use syntax::tree::Head;
+
+use eval::binding::{Failing, Wrote};
+use eval::eval::{run_on, run_under};
+use eval::foreign::Refusing;
+use eval::listed::Listed;
+use eval::process::{Event, Stream};
+
+const NO_SPAN: Span = Span { start: 0, stop: 0 };
+
+/// The word of libuv's `EPIPE` (-32), a write's code when the pipe's reader has closed.
+const EPIPE: u32 = 4294967264;
+
+fn app(f: Expr, a: Expr) -> Expr {
+    Expr::App(Box::new((f, a)))
+}
+
+/// `println(TEXT)`
+fn say(text: &[u8]) -> Expr {
+    app(app(Expr::Head(Head::Call, NO_SPAN), Expr::Sym(b"println".to_vec(), NO_SPAN)), Expr::Lit(Lit::Str(text.to_vec()), NO_SPAN))
+}
+
+/// `println("a")`, `println("b")`, then `true`, at the top.
+fn program() -> Expr {
+    app(app(app(Expr::Head(Head::Toplevel, NO_SPAN), say(b"a")), say(b"b")), Expr::Lit(Lit::Bool(true), NO_SPAN))
+}
+
+fn wrote(text: &[u8]) -> Event {
+    Event::Write(Stream::Stdout, text.to_vec())
+}
+
+fn broken_pipe() -> Outcome {
+    Outcome::Thrown(Exception::IOError(b"write: broken pipe (EPIPE)".to_vec(), EPIPE))
+}
+
+/// Each write goes to the binding as it happens, and its reply is heeded there and then: under a binding that writes
+/// everything both lines are told, and under one whose stdout fails the first line's failure ends the program, so the
+/// second is never told. The output has the failed write whole, as the trace does.
+#[test]
+#[partial]
+fn a_program_runs_under_any_binding() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let x = program();
+        let (o, out, heard, foreign) = run_under(100, &x, Vec::new(), Refusing { next: 7 });
+        expect_that_pure!(log, o, eq(Outcome::Ok(Value::Bool(true))));
+        expect_that_pure!(log, out, eq(b"a\nb\n".to_vec()));
+        expect_that_pure!(log, heard, eq(vec![wrote(b"a\n"), wrote(b"b\n")]));
+        expect_that_pure!(log, foreign.next, eq(7));
+
+        let (o, out, failing, _) = run_under(100, &x, Failing::new(Stream::Stdout, EPIPE), Refusing { next: 0 });
+        expect_that_pure!(log, o, eq(broken_pipe()));
+        expect_that_pure!(log, out, eq(b"a\n".to_vec()));
+        expect_that_pure!(log, failing.events, eq(vec![wrote(b"a\n")]));
+
+        // Replies given beforehand: the first write is written, the second fails.
+        let mut out = Vec::new();
+        let replies = vec![Wrote::Wrote, Wrote::Failed(Vec::new(), EPIPE)];
+        let o = run_on(100, &x, Listed::new(replies, Vec::new()), &mut out);
+        expect_that_pure!(log, o, eq(broken_pipe()));
+        expect_that_pure!(log, out, eq(b"a\nb\n".to_vec()));
+        Ok(())
+    }).finish()
+}
