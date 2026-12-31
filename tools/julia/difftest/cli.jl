@@ -1,5 +1,7 @@
 # Operations of cli's driver, for oracle.jl: a syntax error's report, as JuliaSyntax renders it (#533).
 
+include(joinpath(@__DIR__, "programs.jl"))
+
 const JS = Base.JuliaSyntax
 
 
@@ -43,6 +45,8 @@ function abspath_of(c, p)
 end
 
 const OPS = Dict(
+    # A statement under a live connection that fails some writes (#3852).
+    "live" => piped,
     # A file's path, as Julia resolves it against the working directory.
     "abspath" => abspath_of,
     # The whole stderr of a run that ends in a syntax error (#533).
