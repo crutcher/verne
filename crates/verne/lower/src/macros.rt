@@ -1,0 +1,187 @@
+//! The Base bindings needed before file macros and annotation shortcuts run (#3030).
+//! Walk a single source tree in order. This does not expand user macros or follow includes.
+
+use ast::{Expr, Lit};
+use core::marker::Model;
+use lexer::scan::same;
+use lexer::token::Kind;
+use syntax::tree::Head;
+use crate::{atomic_kind, exported_name, head_is, macro_name_of};
+
+ghost { use Rattle.lower.specs.Desugar as ds };
+ghost { from std.List use reverse };
+
+#[derive(Drop)]
+struct Scope {
+    has_base: bool,
+    uses_base: bool,
+    renamed: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Model for Scope {
+    ghost Value = { ds.MacroScope };
+    ghost Scope = { λ has_base uses_base renamed. record { has_base = has_base; uses_base = uses_base; renamed = renamed } };
+}
+
+fn standard(std: bool) -> Scope
+    ensures { result ≡ ds.standard_scope std }
+{
+    Scope { has_base: std, uses_base: std, renamed: Vec::new() }
+}
+
+fn module_scope(f: &Expr) -> Option<bool>
+    ensures { result ≡ ds.module_scope f.now }
+{
+    if let Expr::App(p) = f {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Lit(Lit::Bool(b), _) = &q.1 {
+                if head_is(Head::Token(Kind::KwModule), &q.0) {
+                    return Some(*b);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn base_import(e: &Expr) -> bool
+    ensures { result ≡ ds.base_import e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::Sym(x, _) = &p.1 {
+            return head_is(Head::Token(Kind::Dot), &p.0) & same(x, b"Base");
+        }
+    }
+    false
+}
+
+/// The list an item extends. A colon names its source without importing the module itself.
+fn import_list(f: &Expr) -> u8
+    ensures { result ≡ ds.import_list f.now }
+{
+    if let Expr::App(p) = f {
+        if head_is(Head::Token(Kind::Colon), &p.0) {
+            return if base_import(&p.1) { 3 } else { 4 };
+        }
+        return import_list(&p.0);
+    }
+    if head_is(Head::Toplevel, f) { return 5; }
+    if head_is(Head::Token(Kind::KwUsing), f) { 1 } else if head_is(Head::Token(Kind::KwImport), f) { 2 } else { 0 }
+}
+
+/// Direct Base path, original name and local name, including an optional alias.
+fn macro_item(e: &Expr) -> Option<(bool, Vec<u8>, Vec<u8>)>
+    ensures { result ≡ ds.macro_item e.now }
+{
+    let Expr::App(p) = e else { return None };
+    let Expr::Sym(x, _) = &p.1 else { return None };
+    if let Expr::App(q) = &p.0 {
+        if let Expr::App(r) = &q.1 {
+            if let Expr::Sym(t, _) = &r.1 {
+                if head_is(Head::Token(Kind::KwAs), &q.0) {
+                    return Some((base_import(&r.0), t.clone(), x.clone()));
+                }
+                return None;
+            }
+        }
+    }
+    if head_is(Head::Token(Kind::Dot), &p.0) | base_import(&p.0) {
+        return Some((base_import(&p.0), x.clone(), x.clone()));
+    }
+    None
+}
+
+fn shortcut(x: &[u8]) -> bool
+    ensures { result ≡ ds.shortcut x.now }
+{
+    exported_name(x) | same(x, b"@ccall") | (atomic_kind(x) != 0)
+        | same(x, b"@__FILE__") | same(x, b"@__DIR__") | same(x, b"@__LINE__")
+}
+
+fn bind(s: &mut Scope, k: u8, direct: bool, t: Vec<u8>, x: Vec<u8>)
+    ensures { s.new ≡ ds.bind_macro s.old k direct t x }
+{
+    if (k == 0) | (k == 5) { return; }
+    if same(&x, b"Base") {
+        s.has_base = same(&t, &x);
+        s.uses_base = s.uses_base | ((k == 1) & same(&t, &x));
+    } else if shortcut(&x) {
+        let origin = if (direct | (k == 3)) & shortcut(&t) { t } else { Vec::new() };
+        s.renamed.push((x, origin));
+    }
+}
+
+fn note(s: &mut Scope, f: &Expr, a: &Expr)
+    ensures { s.new ≡ ds.note_macro s.old f.now a.now }
+{
+    if let Some((direct, t, x)) = macro_item(a) {
+        bind(s, import_list(f), direct, t, x);
+    }
+}
+
+fn binding(rs: &[(Vec<u8>, Vec<u8>)], x: &[u8], std: bool) -> Vec<u8>
+    ensures { result ≡ ds.macro_binding (reverse rs.now) x.now std }
+{
+    match rs.split_last() {
+        Some((item, rest)) => if same(x, &item.0) { item.1.clone() } else { binding(rest, x, std) },
+        None => if std { x.to_vec() } else { Vec::new() },
+    }
+}
+
+/// A missing or unknown binding stops expansion before a file macro can become a literal.
+fn prefix(s: &Scope, h: Expr, x: Expr) -> Expr
+    ensures { result ≡ ds.macro_prefix s.now h x }
+{
+    if let Expr::Sym(t, sp) = &x {
+        if shortcut(t) {
+            let m = binding(&s.renamed, t, s.uses_base);
+            if m.len() == 0 {
+                return Expr::GlobalRef(b"Core".to_vec(), b"#unexpanded".to_vec(), *sp);
+            }
+            return Expr::App(Box::new((h, Expr::Sym(m, *sp))));
+        }
+    } else if let Expr::Head(_, sp) = &h {
+        if let Some(t) = macro_name_of(&x) {
+            if !s.has_base & shortcut(&t) {
+                return Expr::GlobalRef(b"Core".to_vec(), b"#unexpanded".to_vec(), *sp);
+            }
+        }
+    }
+    Expr::App(Box::new((h, x)))
+}
+
+/// Only top-level statements and direct module children install imports. In a branch or a
+/// call an import cannot take effect (R4121 if reached). Still visit its macro calls.
+fn source_in(s: &mut Scope, active: bool, e: Expr) -> Expr
+    ensures { result ≡ (ds.source_in s.old active e).0 }
+    ensures after { s.new ≡ (ds.source_in s.old active e).1 }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            if head_is(Head::Token(Kind::KwQuote), &f) {
+                return Expr::App(Box::new((f, a)));
+            }
+            if head_is(Head::Macrocall, &f) {
+                return prefix(s, f, a);
+            }
+            if let Some(std) = module_scope(&f) {
+                let mut child = standard(std);
+                return Expr::App(Box::new((f, source_in(&mut child, true, a))));
+            }
+            let g = source_in(s, active, f);
+            if active { note(s, &g, &a); }
+            let next = active && (import_list(&a) != 0);
+            Expr::App(Box::new((g, source_in(s, next, a))))
+        }
+        Expr::Head(Head::Comparison, sp) => Expr::GlobalRef(b"Core".to_vec(), b"#comparison".to_vec(), sp),
+        other => other,
+    }
+}
+
+pub(crate) fn prepare(e: Expr) -> Expr
+    ensures { result ≡ ds.source e }
+{
+    let mut s = standard(true);
+    source_in(&mut s, true, e)
+}
