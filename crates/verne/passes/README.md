@@ -62,6 +62,10 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 - **An analysis:** its id in semantics' `phases::Analysis`, its result type in xir's `R` and `Facts`, its
   `run` (which may read the `Context`), `Sound` (in `Type 1`: a `Type 0` claim goes in `Up`) and `Fewer` cases here, its case in `fill`, and its `run-sound` and `Sound-weaken`
   cases. Every transform drops it until that transform proves otherwise.
+- **A transform that keeps the number of statements:** its whole-program theorem is
+  [`in-place-passes`](lemmas/InPlace.antt) once each place is left alone or has one silent statement put for
+  another whose value nobody reads. `unused-passes` is an example, and its last section shows what such a
+  rewrite has to refuse.
 - **A transform:** its id in `phases::OptimizerPass` (the first one turns `rewrite`, `preserves` and
   `on` into real cases), its rewrite, and its own `t-passes` and, for what it preserves, `t-keeps`
   (the design, 4). `apply-sound` then stops holding by `keep_only` alone.
@@ -82,6 +86,49 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 | `free-table`, `free-sound` (`lemmas/Calls.antt`, #3914) | A table `free_check` accepts is sound for `effect_free` with its own bodies (`free-table`, from `call-free-row`, each body covered by its own row). Each of its bodies is `MarkSoundIn (some bs)` for `free_mark w rs` (`free-sound`). |
 | `check-nil`, `defined-check` (`lemmas/Defined.antt`) | The empty result is a certificate, so the defined slots' result always is. |
 | `require-has`, `require-keeps`, `code-require` | `require` leaves a planned analysis's result, keeps every other known one, and changes no statement. |
+
+### A first rewrite, proved and not in the plan (`specs/Unused.antt`, #4036)
+
+`drop_unused x` puts `nothing` for each statement that only gives a value which no statement of `x` reads:
+`Base.+` of two literal integers, a literal, `isdefined` of a slot. It has no Rattle function and no
+`OptimizerPass` yet. It is here so that the first transform finds its theorem.
+
+| Lemma | Says |
+|---|---|
+| `unused-passes` (`lemmas/Unused.antt`) | `Passes` (eval's) holds of a program and the same program with `keep_only ks (drop_unused c)` for its main code and each method body `c`: for every process, host, depth and number of steps, and any `ks`. That is the shape of `apply`. |
+| `in-place-passes` (`lemmas/InPlace.antt`) | The same for any edit in place: at each place the statement stays and reads no blanked place, or one silent statement stands for another whose value nobody reads. The number of statements and what a handler covers stay; the facts may be anything. |
+| `in-place-passes-along` (`lemmas/InPlace.antt`) | The same where a statement is silent only in the states where a property `I` holds. The pass brings `I`, with a proof that the start has it and that each step keeps it (`Keeps`). `Keeps_from H I` lets a step count on more than the part it keeps. |
+| `blind-step_with` (`lemmas/Wiped.antt`) | A statement that reads none of a frame's places `d` does the same whatever they hold. |
+
+What it doesn't do:
+
+- **Lowered sums stay,** also `Base.:+(1, 2)`: lowering reads the `+` in a statement of its own and calls
+  `%1(1, 2)`, which is silent only where `%1` holds Base's `+`. A user's `x + 1` reads `Main.+`, as in Julia,
+  which a program may bind, and `x`, which may hold anything. The next section has all three.
+- **Chains stay:** a sum that only a dropped sum reads goes in a second round. The theorem holds for each round.
+- **Nothing is deleted.** Then places move, and `goto`s and the exceptions' paths with them.
+
+### The same for places that hold an `Int64` (`specs/Ints.antt`, #4036)
+
+`drop_unused_ints g x` also drops `x + 1` where `x` holds an `Int64`, as it is lowered: `Main.+`, `_2`, then
+`%1(%2, 1)`. A table (`known_ints`) gives each statement what is known before it: the slots and the statements'
+values that hold an `Int64`, and the values that are Base's `+`. It is a search and then a check of its result,
+and only the check is in the proof. A place is known after a literal, a known place, or `+` of such. A catch
+block starts with nothing known. The call goes first; what it read is unused then, and goes in a second round.
+
+`g` is what the body takes for granted (`Given`), and nothing here finds it out: the places that hold an
+`Int64` when the body is entered (an argument declared `Int64`), and whether Main's `+` is Base's.
+
+| Lemma | Says |
+|---|---|
+| `unused-local-ints-passes` (`lemmas/UnusedInts.antt`) | With nothing taken for granted, `Passes` holds for every program. `y = 3` and then an unused `Base.:+(y, 1)`: it goes, also in a loop. |
+| `calm-passes` | With Main's `+`, `Passes` holds for a program whose main code only acts on its frame, but for `+` of known `Int64`s, if nothing binds Main's `+` at the start (`Unbound`; `unbound-begins`: a run starts so). `let; y = 3; y + 1; y; end` is one, with no premise left: `calm-example`. |
+| `unused-ints-passes` | With any `g`, for a property `J` that every step keeps and that makes `g` true: Main's `+` reads as Base's (`Reads`), and each call gives an `Int64` in the places that the body names (`Fills`). |
+| `ints-kept` (`lemmas/Ints.antt`) | Every step keeps the table's property (`Here`), whatever it calls. |
+
+**Open: `f(x::Int64)` with no premise.** `Fills` for it has to go from "dispatch chose this method" to "the
+slot holds an `Int64`", and `Reads` needs a program in which no step binds Main's `+`. #4036 names what is
+missing for each.
 
 ## What is proved, and what is open
 
