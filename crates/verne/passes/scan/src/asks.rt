@@ -1,0 +1,372 @@
+//! What `asks` (`passes`' `asks.rt`, #4425) answers of a program's top-level statements: which of them may
+//! run with the pass that drops unused sums of `Int64`s, how many sums go there, and each reason for a no. The guess is
+//! here too: which slots hold an `Int64` (from the methods' signatures) and which names are read as functions (from the
+//! code, through the bodies that its calls can reach).
+//!
+//! Two parts of `asks` are left out, since a theorem has them of every process that a program leaves: that its values are
+//! valid, and a code's literals (`lower`'s `ValidRun`).
+
+use base::values::{same_bytes, Outcome, TyRef, Value};
+use dispatch::Entry;
+use eval::builtins::op_decl;
+use eval::eval_ir::read_in;
+use eval::process::{Defs, Process};
+use eval::store::{bodies_of, defs_of, newest};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use passes::asks::{asks, falls, given_of, int_param, sig_apart, Granted};
+use passes::effects::pure_frame;
+use passes::ints::{adds, before, int_operand, int_sum, known_ints, Known};
+use xir::{Reading, XCode, XStmt};
+
+fn mem(k: usize, d: &[usize]) -> bool {
+    for e in d {
+        if k == *e {
+            return true;
+        }
+    }
+    false
+}
+
+fn inter(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for k in a {
+        if mem(*k, b) {
+            out.push(*k);
+        }
+    }
+    out
+}
+
+fn index(n: usize) -> usize {
+    if n == 0 { 0 } else { n - 1 }
+}
+
+// ---- What a statement reads
+
+fn reads_place(k: usize, xs: &[Operand]) -> bool {
+    for x in xs {
+        if let Operand::Ssa(j) = x {
+            if index(*j) == k {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn one(k: usize, x: &Operand) -> bool {
+    match x {
+        Operand::Ssa(j) => index(*j) == k,
+        _ => false,
+    }
+}
+
+fn stmt_reads(k: usize, st: &XStmt) -> bool {
+    match st {
+        XStmt::Julia(s) => match s {
+            Stmt::Call(xs) | Stmt::NewStruct(xs) | Stmt::ForeignCall(_, xs) | Stmt::Assign(_, Rhs::Call(xs)) => reads_place(k, xs),
+            Stmt::Atom(x) | Stmt::Assign(_, Rhs::Atom(x)) | Stmt::GotoIfNot(x, _) | Stmt::Ret(x) | Stmt::DeclareType(_, x) => one(k, x),
+            Stmt::DeclareConst(_, x) | Stmt::ReserveStruct(_, x, _, _, _) | Stmt::DeclareGlobal(_, x) => one(k, x),
+            Stmt::ForeignGlobal(_, x) | Stmt::PopException(x) => one(k, x),
+            Stmt::DefineMethod(_, ts, vs, _) => reads_place(k, ts) | reads_place(k, vs),
+            Stmt::DeclareStruct(_, x, _, _, ts, ps, _) => one(k, x) | reads_place(k, ts) | reads_place(k, ps),
+            Stmt::FillStruct(x, ts) => one(k, x) | reads_place(k, ts),
+            _ => false,
+        },
+    }
+}
+
+fn is_read(k: usize, code: &[XStmt]) -> bool {
+    for s in code {
+        if stmt_reads(k, s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the pass does to a code: its sums of known `Int64`s, how many of them go, and how many other statements go.
+fn drops(r: &[Known], plus: bool, x: &XCode) -> (usize, usize, usize) {
+    let (mut sums, mut gone, mut other) = (0usize, 0usize, 0usize);
+    let mut k: usize = 0;
+    while k < x.code.len() {
+        let d = before(r, k + 1);
+        match &x.code[k] {
+            XStmt::Julia(Stmt::Call(xs)) => {
+                if int_sum(plus, &d, xs) {
+                    sums += 1;
+                    if !is_read(k, &x.code) {
+                        gone += 1;
+                    }
+                }
+            }
+            XStmt::Julia(Stmt::Assign(_, Rhs::Call(xs))) => {
+                if int_sum(plus, &d, xs) {
+                    sums += 1;
+                }
+            }
+            XStmt::Julia(Stmt::Atom(o)) => {
+                let quiet = match o {
+                    Operand::Literal(Value::Nothing) => false,
+                    Operand::Literal(_) => true,
+                    _ => int_operand(&d, o) | adds(plus, &d, o),
+                };
+                if quiet && !is_read(k, &x.code) {
+                    other += 1;
+                }
+            }
+            XStmt::Julia(Stmt::Isdefined(_)) => {
+                if !is_read(k, &x.code) {
+                    other += 1;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    (sums, gone, other)
+}
+
+// ---- Functions read by name
+
+/// The function that Main's `n` holds, if no builtin runs it.
+fn function_named(p: &Process, n: &[u8]) -> Option<u32> {
+    match read_in(Module::Main, newest(p), n, p) {
+        Outcome::Ok(Value::Function(d, _)) => if op_decl(d) { None } else { Some(d) },
+        _ => None,
+    }
+}
+
+/// The global that a callee is, by its name or through the place that the name was read to.
+fn named(x: &XCode, f: &Operand) -> Option<(Module, Vec<u8>)> {
+    crate::query::global_of(&x.code, f)
+}
+
+fn call_of(st: &XStmt) -> Option<&Vec<Operand>> {
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => Some(xs),
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs))) => Some(xs),
+        _ => None,
+    }
+}
+
+/// The functions that a code calls by a name of Main's, added to `fs`.
+fn called(p: &Process, x: &XCode, fs: &mut Vec<(Vec<u8>, u32)>) {
+    for st in &x.code {
+        if let Some(xs) = call_of(st) {
+            if xs.len() > 0 {
+                if let Some((Module::Main, n)) = named(x, &xs[0]) {
+                    if let Some(d) = function_named(p, &n) {
+                        let mut there = false;
+                        for (m, _) in fs.iter() {
+                            if same_bytes(m, &n) {
+                                there = true;
+                            }
+                        }
+                        if !there {
+                            fs.push((n, d));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- The methods' signatures
+
+/// The slots (from 0) that a signature declares `Int64`: none of an open one.
+fn declared(e: &Defs, t: &TyRef, nargs: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < nargs {
+        if int_param(&e.store, t, i) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
+// ---- The question
+
+/// A reason for a no: its kind, a name, and whether it is in a body that the statement calls.
+#[derive(Drop)]
+pub struct Reason {
+    pub kind: Vec<u8>,
+    pub name: Vec<u8>,
+    pub inside: bool,
+}
+
+#[derive(Drop)]
+pub struct Asked {
+    pub yes: bool,
+    pub reasons: Vec<Reason>,
+    /// The bodies that its calls can reach.
+    pub bodies: usize,
+    pub sums: usize,
+    pub gone: usize,
+    pub other: usize,
+}
+
+fn note(rs: &mut Vec<Reason>, kind: &[u8], name: &[u8], inside: bool) {
+    for r in rs.iter() {
+        if same_bytes(&r.kind, kind) && same_bytes(&r.name, name) && (r.inside == inside) {
+            return;
+        }
+    }
+    rs.push(Reason { kind: kind.to_vec(), name: name.to_vec(), inside });
+}
+
+fn stmt_kind(s: &Stmt) -> Vec<u8> {
+    match s {
+        Stmt::Assign(_, _) => b"assigns-global".to_vec(),
+        Stmt::Unreachable => b"unreachable".to_vec(),
+        Stmt::DeclareFunction(_) => b"declares-function".to_vec(),
+        Stmt::DefineMethod(_, _, _, _) => b"defines-method".to_vec(),
+        Stmt::LatestWorld => b"latestworld".to_vec(),
+        Stmt::DeclareType(_, _) | Stmt::DeclareStruct(_, _, _, _, _, _, _) | Stmt::ReserveStruct(_, _, _, _, _) | Stmt::FillStruct(_, _) => b"declares-type".to_vec(),
+        Stmt::NewStruct(_) => b"new".to_vec(),
+        Stmt::DeclareConst(_, _) => b"declares-const".to_vec(),
+        Stmt::DeclareGlobal(_, _) => b"declares-global".to_vec(),
+        Stmt::ForeignCall(_, _) | Stmt::ForeignGlobal(_, _) => b"foreign".to_vec(),
+        Stmt::StaticParam(_) => b"static-param".to_vec(),
+        Stmt::Enter(_) | Stmt::Leave(_) | Stmt::PopException(_) | Stmt::TheException => b"try".to_vec(),
+        _ => b"other".to_vec(),
+    }
+}
+
+/// Why `st`, before which `d` is known, isn't `simple`; nothing if it is.
+fn why(p: &Process, plus: bool, fs: &[(Vec<u8>, u32)], x: &XCode, d: &Known, st: &XStmt, inside: bool, rs: &mut Vec<Reason>) {
+    if pure_frame(st) {
+        return;
+    }
+    let Some(xs) = call_of(st) else {
+        let XStmt::Julia(s) = st;
+        note(rs, &stmt_kind(s), b"", inside);
+        return
+    };
+    if int_sum(plus, d, xs) || (xs.len() == 0) {
+        return;
+    }
+    let mut ints = true;
+    let mut i: usize = 1;
+    while i < xs.len() {
+        ints = ints & int_operand(d, &xs[i]);
+        i += 1;
+    }
+    match named(x, &xs[0]) {
+        None => note(rs, b"calls-value", b"", inside),
+        Some((Module::Main, n)) => {
+            let mut own = false;
+            for (m, _) in fs {
+                if same_bytes(m, &n) {
+                    own = true;
+                }
+            }
+            if own {
+                if !ints {
+                    note(rs, b"argument-not-int", b"", inside);
+                }
+                return;
+            }
+            match read_in(Module::Main, newest(p), &n, p) {
+                Outcome::Ok(Value::Function(_, _)) => note(rs, if ints { b"calls-builtin-ints" } else { b"calls-builtin" }, &n, inside),
+                Outcome::Ok(_) => note(rs, b"calls-no-function", &n, inside),
+                _ => note(rs, b"calls-unbound", &n, inside),
+            }
+        }
+        Some((_, n)) => note(rs, if ints { b"calls-builtin-ints" } else { b"calls-builtin" }, &n, inside),
+    }
+}
+
+/// Each statement's reason in the code `x`, and what the pass does to it.
+fn code_asked(p: &Process, g: &Granted, fs: &[(Vec<u8>, u32)], x: &XCode, inside: bool, a: &mut Asked) {
+    let r = known_ints(&given_of(g, x), x);
+    let mut k: usize = 0;
+    while k < x.code.len() {
+        why(p, g.plus, fs, x, &before(&r, k + 1), &x.code[k], inside, &mut a.reasons);
+        k += 1;
+    }
+    let (s, u, o) = drops(&r, g.plus, x);
+    a.sums += s;
+    a.gone += u;
+    a.other += o;
+}
+
+fn reached(e: &Defs, fs: &[(Vec<u8>, u32)], t: &Entry) -> bool {
+    for (_, d) in fs {
+        if !sig_apart(e, *d, &t.sig) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The guess and the question, of the code `top` run from `p`.
+pub fn asked(p: &Process, top: &XCode) -> Asked {
+    let e = defs_of(p);
+    let none: Vec<XCode> = Vec::new();
+    let bs: &Vec<XCode> = match bodies_of(p) {
+        Some(b) => b,
+        None => &none,
+    };
+    let mut fs: Vec<(Vec<u8>, u32)> = Vec::new();
+    called(p, top, &mut fs);
+    // The bodies that the calls can reach, until no name is new.
+    let mut mine: Vec<usize> = Vec::new();
+    loop {
+        let had = fs.len();
+        mine = Vec::new();
+        for t in &e.table {
+            let m = t.method as usize;
+            if (m < bs.len()) && !mem(m, &mine) && reached(e, &fs, t) {
+                mine.push(m);
+            }
+        }
+        for m in &mine {
+            called(p, &bs[*m], &mut fs);
+        }
+        if fs.len() == had {
+            break;
+        }
+    }
+    let mut by: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    for m in &mine {
+        let site = bs[*m].site;
+        let mut all: Option<Vec<usize>> = None;
+        for t in &e.table {
+            let k = t.method as usize;
+            if (k < bs.len()) && (bs[k].site == site) {
+                let here = if bs[k].isva { Vec::new() } else { declared(e, &t.sig, bs[k].nargs) };
+                all = Some(match all {
+                    None => here,
+                    Some(v) => inter(&v, &here),
+                });
+            }
+        }
+        if let Some(v) = all {
+            by.push((site, v));
+        }
+    }
+    let g = Granted { entries: by, plus: true };
+    let mut rs: Vec<Reading> = Vec::new();
+    for (n, d) in &fs {
+        rs.push(Reading::ReadFunction(Module::Main, n.clone(), *d));
+    }
+    let mut a = Asked { yes: asks(&g, &rs, bs, top, p), reasons: Vec::new(), bodies: mine.len(), sums: 0, gone: 0, other: 0 };
+    if !falls(newest(p), b"+", p) {
+        note(&mut a.reasons, b"plus-is-not-base", b"", false);
+    }
+    code_asked(p, &g, &fs, top, false, &mut a);
+    for m in &mine {
+        code_asked(p, &g, &fs, &bs[*m], true, &mut a);
+    }
+    if !a.yes && (a.reasons.len() == 0) {
+        note(&mut a.reasons, b"another-check", b"", false);
+    }
+    if a.yes && (a.reasons.len() > 0) {
+        note(&mut a.reasons, b"yes-with-a-reason", b"", false);
+    }
+    a
+}

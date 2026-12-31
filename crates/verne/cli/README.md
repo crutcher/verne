@@ -59,6 +59,8 @@ proving them doesn't prove the crate again (#4282).
   at top level `asks` (`passes`' `lemmas/Asks.antt`) decides on its code, the bodies and the process; with a yes it runs with
   `unused-ints`, with a no as written. `every-program`: the binary's session, with the files and packages that it loads, is
   the same, for all arguments and files read, whatever is told its effects. No premise is left and no program is computed.
+  `program-checked` is the same of the check that is compiled (`passes`' `asks.rt`), which doesn't ask that the values are
+  valid: for a program up to its end or the first file that it loads, from any process that a program leaves.
   `lemmas/SessionBy.antt` is the session with its statements run by a given function.
   [`session_laws`](../session_laws/README.md) has a program where the answer is yes and a sum goes.
 - **Proofs:** `interpret` is proved equal to `specs.interpret`, its ending and its output, through

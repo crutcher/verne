@@ -39,5 +39,8 @@ What `passes` claims, and how each claim stands (#369; the format is `tools/type
 | `passes.unused-local-ints` | with nothing taken for granted it does so for every program | proved: `unused-local-ints-passes` | `passes.unused-ints` |
 | `passes.calm` | with Main's `+` it does so for a main code that only acts on its frame, but for `+` of known `Int64`s, if nothing binds Main's `+` at the start | proved: `calm-passes` | `passes.unused-ints` |
 | `passes.int-args` | with `Int64` parameters it does so for a program of such statements that calls its own functions, where every method of a body declares `Int64` at the places that the body takes for granted, and no call enters another kind of body | proved: `int-args-passes` | `passes.unused-ints` |
+| `passes.known-ints` | `ints::known_ints` is `specs/Ints.antt`'s `known_ints` (#4425): a table that its `check` accepts | proved: `known_ints` | |
+| `passes.asks` | `asks::asks` is `lemmas/Asks.antt`'s `asks_shape` (#4425) | proved: `asks` | `passes.known-ints` |
+| `passes.asks-ready` | a yes of it, in a process whose values are valid and with valid literals, is all that `int-args-exact` asks for | proved: `shape-ready` | `passes.asks` |
 | `passes.wiped` | a statement that reads none of the frame's places `d` does the same whatever they hold | proved: `blind-step_with` | |
 | `passes.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a test); a caller's proof uses both | proved: `marks` | |

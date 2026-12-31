@@ -1,0 +1,411 @@
+//! The slots and values that hold an `Int64` (#4036, `specs/Ints.antt`), each function equal to its spec: what is known
+//! before each statement of a body, a must-analysis as `defined`'s, whose result is kept only if it passes the check
+//! (`check`). The pass that drops an unused sum of two of them asks it.
+
+use core::marker::Model;
+use base::values::{same_bytes, Value};
+use crate::defined::{copy, index};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::{XCode, XStmt};
+
+ghost { from native.List use length };
+ghost { use Rattle.passes.specs.Ints as it };
+
+/// What a body may take for granted (`it.Given`): the slots that hold an `Int64` when it is entered, and whether Main's `+`
+/// is Base's while it runs.
+#[derive(Drop)]
+pub struct Given {
+    pub entry: Vec<usize>,
+    pub plus: bool,
+}
+
+impl Model for Given {
+    ghost Value = { it.Given };
+    ghost Given = { λ entry plus. record { entry = entry; plus = plus } };
+}
+
+/// What is known before a statement (`it.Known`): the slots and the values that hold an `Int64`, and the values that are
+/// Base's `+`.
+#[derive(Drop)]
+pub struct Known {
+    pub slots: Vec<usize>,
+    pub values: Vec<usize>,
+    pub adders: Vec<usize>,
+}
+
+impl Model for Known {
+    ghost Value = { it.Known };
+    ghost Known = { λ slots values adders. record { slots = slots; values = values; adders = adders } };
+}
+
+/// Whether place `k` is in `d` (`it.mem`).
+fn mem(k: usize, d: &[usize]) -> bool
+    ensures { result ≡ it.mem k d.now }
+{
+    for e in d {
+        if k == *e {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether every place of `a` is in `b` (`it.sub`).
+fn sub(a: &[usize], b: &[usize]) -> bool
+    ensures { result ≡ it.sub a.now b.now }
+{
+    for k in a {
+        if !mem(*k, b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The places of `a` that are in `b` (`it.inter`).
+fn inter(a: &[usize], b: &[usize]) -> Vec<usize>
+    ensures { result ≡ it.inter a.now b.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    for k in a {
+        if mem(*k, b) {
+            out.push(*k);
+        }
+    }
+    out
+}
+
+/// `d` without place `k` (`it.drop_place`).
+fn drop_place(k: usize, d: &[usize]) -> Vec<usize>
+    ensures { result ≡ it.drop_place k d.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    for e in d {
+        if k != *e {
+            out.push(*e);
+        }
+    }
+    out
+}
+
+/// `k`, then `d`.
+fn front(k: usize, d: &[usize]) -> Vec<usize>
+    ensures { result ≡ k ∷ d.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    out.push(k);
+    for e in d {
+        out.push(*e);
+    }
+    out
+}
+
+/// The places `0 .. n - 1` (`it.upto`).
+fn upto(n: usize) -> Vec<usize>
+    ensures { result ≡ it.upto n }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        out.push(k);
+        k += 1;
+    }
+    out
+}
+
+/// Nothing (`it.nothing_known`).
+fn nothing_known() -> Known
+    ensures { result ≡ it.nothing_known }
+{
+    Known { slots: Vec::new(), values: Vec::new(), adders: Vec::new() }
+}
+
+/// A copy of `d`.
+fn copied(d: &Known) -> Known
+    ensures { result ≡ d.now }
+{
+    Known { slots: copy(&d.slots), values: copy(&d.values), adders: copy(&d.adders) }
+}
+
+/// Whether all that `a` knows, `b` knows (`it.within`).
+fn within(a: &Known, b: &Known) -> bool
+    ensures { result ≡ it.within a.now b.now }
+{
+    sub(&a.slots, &b.slots) & sub(&a.values, &b.values) & sub(&a.adders, &b.adders)
+}
+
+/// What both know (`it.both`).
+fn both(a: &Known, b: &Known) -> Known
+    ensures { result ≡ it.both a.now b.now }
+{
+    Known { slots: inter(&a.slots, &b.slots), values: inter(&a.values, &b.values), adders: inter(&a.adders, &b.adders) }
+}
+
+/// Whether an operand is an `Int64` (`it.int_operand`).
+pub fn int_operand(d: &Known, x: &Operand) -> bool
+    ensures { result ≡ it.int_operand d.now x.now }
+{
+    match x {
+        Operand::Slot(s) => mem(index(*s), &d.slots),
+        Operand::Ssa(j) => mem(index(*j), &d.values),
+        Operand::Literal(v) => match v {
+            Value::Int(_) => true,
+            _ => false,
+        },
+        Operand::Global(_, _) => false,
+    }
+}
+
+/// Whether an operand is Base's `+` (`it.adds`).
+pub fn adds(main_is: bool, d: &Known, x: &Operand) -> bool
+    ensures { result ≡ it.adds main_is d.now x.now }
+{
+    match x {
+        Operand::Global(m, n) => match m {
+            Module::Base => same_bytes(n, b"+"),
+            Module::Main => main_is & same_bytes(n, b"+"),
+            _ => false,
+        },
+        Operand::Ssa(j) => mem(index(*j), &d.adders),
+        _ => false,
+    }
+}
+
+/// Whether a call (its callee, then its arguments) is a sum of two `Int64`s (`it.int_sum`).
+pub fn int_sum(main_is: bool, d: &Known, xs: &[Operand]) -> bool
+    ensures { result ≡ it.int_sum main_is d.now xs.now }
+{
+    if xs.len() != 3 {
+        return false;
+    }
+    adds(main_is, d, &xs[0]) & int_operand(d, &xs[1]) & int_operand(d, &xs[2])
+}
+
+/// Whether a right-hand side is an `Int64` (`it.int_rhs`).
+pub fn int_rhs(main_is: bool, d: &Known, r: &Rhs) -> bool
+    ensures { result ≡ it.int_rhs main_is d.now r.now }
+{
+    match r {
+        Rhs::Call(xs) => int_sum(main_is, d, xs),
+        Rhs::Atom(x) => int_operand(d, x),
+    }
+}
+
+/// `it.lose_slot`.
+fn lose_slot(k: usize, d: &Known) -> Known
+    ensures { result ≡ it.lose_slot k d.now }
+{
+    Known { slots: drop_place(k, &d.slots), values: copy(&d.values), adders: copy(&d.adders) }
+}
+
+/// `it.lose_value`.
+fn lose_value(k: usize, d: &Known) -> Known
+    ensures { result ≡ it.lose_value k d.now }
+{
+    Known { slots: copy(&d.slots), values: drop_place(k, &d.values), adders: drop_place(k, &d.adders) }
+}
+
+/// `it.add_slot`.
+fn add_slot(k: usize, d: &Known) -> Known
+    ensures { result ≡ it.add_slot k d.now }
+{
+    Known { slots: front(k, &d.slots), values: copy(&d.values), adders: copy(&d.adders) }
+}
+
+/// `it.add_value`.
+fn add_value(k: usize, d: &Known) -> Known
+    ensures { result ≡ it.add_value k d.now }
+{
+    Known { slots: copy(&d.slots), values: front(k, &d.values), adders: drop_place(k, &d.adders) }
+}
+
+/// `it.add_adder`.
+fn add_adder(k: usize, d: &Known) -> Known
+    ensures { result ≡ it.add_adder k d.now }
+{
+    Known { slots: copy(&d.slots), values: drop_place(k, &d.values), adders: front(k, &d.adders) }
+}
+
+/// What statement `i`, `st`, leaves known of `d`, in a body with `n` slots and `k` statements (`it.transfer`).
+fn transfer(main_is: bool, n: usize, k: usize, i: usize, st: &XStmt, d: &Known) -> Known
+    ensures { result ≡ it.transfer main_is n k i st.now d.now }
+{
+    let at = index(i);
+    match st {
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(s), r)) => {
+            let to = index(*s);
+            let rest = lose_value(at, d);
+            if int_rhs(main_is, d, r) & (to < n) {
+                add_slot(to, &rest)
+            } else {
+                lose_slot(to, &rest)
+            }
+        }
+        XStmt::Julia(Stmt::Newvar(s)) => lose_slot(index(*s), &lose_value(at, d)),
+        XStmt::Julia(Stmt::Call(xs)) => {
+            if int_sum(main_is, d, xs) & (at < k) {
+                add_value(at, d)
+            } else {
+                lose_value(at, d)
+            }
+        }
+        XStmt::Julia(Stmt::Atom(x)) => {
+            if int_operand(d, x) & (at < k) {
+                add_value(at, d)
+            } else if adds(main_is, d, x) & (at < k) {
+                add_adder(at, d)
+            } else {
+                lose_value(at, d)
+            }
+        }
+        _ => lose_value(at, d),
+    }
+}
+
+/// What is known at index `k` (`it.at`).
+fn at(r: &[Known], k: usize) -> Known
+    ensures { result ≡ it.at r.now k }
+{
+    if k < r.len() {
+        copied(&r[k])
+    } else {
+        nothing_known()
+    }
+}
+
+/// What is known before statement `i` (`it.before`).
+pub fn before(r: &[Known], i: usize) -> Known
+    ensures { result ≡ it.before r.now i }
+{
+    if i == 0 {
+        nothing_known()
+    } else {
+        at(r, i - 1)
+    }
+}
+
+/// Statement `i`'s edges (`it.stmt_ok`).
+fn stmt_ok(main_is: bool, n: usize, k: usize, r: &[Known], i: usize, st: &XStmt) -> bool
+    ensures { result ≡ it.stmt_ok main_is n k r.now i st.now }
+{
+    let d = before(r, i);
+    match st {
+        XStmt::Julia(Stmt::Goto(l)) => within(&before(r, *l), &d),
+        XStmt::Julia(Stmt::GotoIfNot(_, l)) => within(&at(r, i), &d) & within(&before(r, *l), &d),
+        XStmt::Julia(Stmt::Ret(_)) => true,
+        XStmt::Julia(Stmt::Enter(l)) => within(&at(r, i), &lose_value(index(i), &d)) & within(&before(r, *l), &nothing_known()),
+        _ => within(&at(r, i), &transfer(main_is, n, k, i, st, &d)),
+    }
+}
+
+/// What is known when a body with `g` is entered (`it.entering_with`).
+fn entering_with(g: &Given) -> Known
+    ensures { result ≡ it.entering_with g.now }
+{
+    Known { slots: copy(&g.entry), values: Vec::new(), adders: Vec::new() }
+}
+
+/// Whether `r` is a table of `x`, given `g` (`it.check`).
+pub fn check(g: &Given, x: &XCode, r: &[Known]) -> bool
+    ensures { result ≡ it.check g.now x.now r.now }
+{
+    if !within(&before(r, 1), &entering_with(g)) {
+        return false;
+    }
+    let n = x.slotnames.len();
+    let mut k: usize = 0;
+    while k < x.code.len() {
+        if !stmt_ok(g.plus, n, x.code.len(), r, k + 1, &x.code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// `it.meet_at`.
+fn meet_at(r: &mut Vec<Known>, k: usize, t: &Known)
+    ensures { r.new ≡ it.meet_at r.old k t.now }
+{
+    if k < r.len() {
+        let d = both(&r[k], t);
+        r[k] = d;
+    }
+}
+
+/// `it.meet`.
+fn meet(r: &mut Vec<Known>, l: usize, t: &Known)
+    ensures { r.new ≡ it.meet r.old l t.now }
+{
+    if l > 0 {
+        meet_at(r, l - 1, t);
+    }
+}
+
+/// `it.flow`.
+fn flow(main_is: bool, n: usize, k: usize, i: usize, st: &XStmt, r: &mut Vec<Known>)
+    ensures { r.new ≡ it.flow main_is n k i st.now r.old }
+{
+    let d = before(r, i);
+    match st {
+        XStmt::Julia(Stmt::Goto(l)) => meet(r, *l, &d),
+        XStmt::Julia(Stmt::GotoIfNot(_, l)) => {
+            meet_at(r, i, &d);
+            meet(r, *l, &d);
+        }
+        XStmt::Julia(Stmt::Ret(_)) => {}
+        XStmt::Julia(Stmt::Enter(l)) => {
+            meet_at(r, i, &lose_value(index(i), &d));
+            meet(r, *l, &nothing_known());
+        }
+        _ => meet_at(r, i, &transfer(main_is, n, k, i, st, &d)),
+    }
+}
+
+/// `it.sweep` from statement 1.
+fn sweep(main_is: bool, n: usize, code: &[XStmt], r: Vec<Known>) -> Vec<Known>
+    ensures { result ≡ it.sweep main_is n (length code.now) 1 code.now r }
+{
+    let mut r = r;
+    let mut j: usize = 0;
+    while j < code.len() {
+        flow(main_is, n, code.len(), j + 1, &code[j], &mut r);
+        j += 1;
+    }
+    r
+}
+
+/// Sweeps until the check accepts, `j` at most; then nothing (`it.settle`).
+fn settle(j: usize, g: &Given, x: &XCode, r: Vec<Known>) -> Vec<Known>
+    ensures { result ≡ it.settle j g.now x.now r }
+{
+    let mut r = r;
+    let mut j = j;
+    while j > 0 {
+        if check(g, x, &r) {
+            return r;
+        }
+        r = sweep(g.plus, x.slotnames.len(), &x.code, r);
+        j -= 1;
+    }
+    if check(g, x, &r) {
+        r
+    } else {
+        Vec::new()
+    }
+}
+
+/// What is known before each statement of `x`, given `g` (`it.known_ints`).
+pub fn known_ints(g: &Given, x: &XCode) -> Vec<Known>
+    ensures { result ≡ it.known_ints g.now x.now }
+{
+    let n = x.code.len();
+    let mut r: Vec<Known> = Vec::new();
+    r.push(entering_with(g));
+    let mut k: usize = 0;
+    while k + 1 < n {
+        r.push(Known { slots: upto(x.slotnames.len()), values: upto(n), adders: upto(n) });
+        k += 1;
+    }
+    settle(n + 1, g, x, r)
+}

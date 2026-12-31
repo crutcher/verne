@@ -6,6 +6,7 @@
 use ast::{copy_expr, fold, spine, Expr};
 use driver::{hex_text, lines, put_hex_bytes, put_number, read_all, words, write_all};
 use eval::eval_ir::Root;
+use eval::process::Process;
 use eval::store::{bodies_of, globals_of, naming_of};
 use ir::{CodeInfo, Module};
 use lower::in_module;
@@ -17,6 +18,7 @@ use syntax::tree::Head;
 use syntax::validate::{has_error, parse_validated};
 use xir::embed;
 
+mod asks;
 mod query;
 
 use query::{callee_at, callees, defines, queries, query_name, run, unreachables};
@@ -48,6 +50,7 @@ fn drive() -> u8 {
 /// that doesn't convert. `queries` names the queries, in the order of their fields.
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
+    let mut base: Option<Process> = None;
     for (start, end) in lines(src) {
         let line = &src[start..end];
         let w = words(line);
@@ -76,6 +79,24 @@ fn respond(src: &[u8]) -> Vec<u8> {
                         let mut t: Vec<u8> = Vec::new();
                         put_scan(m, x, &mut t);
                         put_hex_bytes(&mut out, &t);
+                    }
+                    None => out.extend_from_slice(b"none"),
+                }
+            }
+        } else if (op == b"asks") & (w.len() >= 2) {
+            let text = hex_text(&line[w[1].0..w[1].1]);
+            let (all, found) = parse_validated(semantics::profile::reference().limits.parse_depth, &text);
+            if has_error(&found) {
+                out.extend_from_slice(b"error");
+            } else {
+                match ast::to_expr(&text, &all) {
+                    Some(x) => {
+                        let q = match base {
+                            Some(q) => q,
+                            None => lower::base_source::base_process(),
+                        };
+                        put_asks(x, &q, &mut out);
+                        base = Some(q);
                     }
                     None => out.extend_from_slice(b"none"),
                 }
@@ -240,6 +261,53 @@ fn put_scan(m: Module, top: Expr, t: &mut Vec<u8>) {
         match run_one_with(Root::Recursion, semantics::profile::reference().limits.fuel, e, p, env) {
             Step::GoOn(_, q) => p = q,
             Step::Stop(_, _) => return,
+        }
+    }
+}
+
+/// What `asks` answers before each statement of a program at top level (#4425), a word a statement:
+/// `BODIES,SUMS,GONE,OTHER`, then `,KIND:NAME:IN` for each reason for a no (the name in hex, `IN` 1 for a body that the
+/// statement calls). `!` ends a program that stops at its last statement, and `?` one whose next statement doesn't lower.
+fn put_asks(top: Expr, base: &Process, out: &mut Vec<u8>) {
+    let mut p = base.clone();
+    let env = &mut binding();
+    for s in top_stmts(top) {
+        let e = in_module(Module::Main, s);
+        let k = match bodies_of(&p) {
+            Some(b) => b.len(),
+            None => 0,
+        };
+        let (res, _, _, _, _) = lower_in(globals_of(&p), naming_of(&p), k, copy_expr(&e));
+        match res {
+            Ok(ci) => {
+                let a = asks::asked(&p, &embed(ci));
+                put_number(out, a.bodies);
+                out.push(b',');
+                put_number(out, a.sums);
+                out.push(b',');
+                put_number(out, a.gone);
+                out.push(b',');
+                put_number(out, a.other);
+                for r in &a.reasons {
+                    out.push(b',');
+                    out.extend_from_slice(&r.kind);
+                    out.push(b':');
+                    put_name(out, &r.name);
+                    out.extend_from_slice(if r.inside { b":1" } else { b":0" });
+                }
+                out.push(b' ');
+            }
+            Err(_) => {
+                out.push(b'?');
+                return;
+            }
+        }
+        match run_one_with(Root::Recursion, semantics::profile::cli().limits.fuel, e, p, env) {
+            Step::GoOn(_, q) => p = q,
+            Step::Stop(_, _) => {
+                out.push(b'!');
+                return;
+            }
         }
     }
 }

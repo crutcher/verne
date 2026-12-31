@@ -1,0 +1,422 @@
+//! **Whether the pass that drops unused sums of `Int64`s may change a statement's run, asked before it runs** (#4425):
+//! one answer from the statement's code, the bodies and the process, equal to `lemmas/Asks.antt`'s `asks_shape`. With a yes
+//! the statement does the same with the pass (cli's `program-checked`, for the process without its bodies). It doesn't ask
+//! that the process's values are valid: every program leaves them so (`lower`'s `ValidRun`).
+//!
+//! What the bodies take for granted (`Granted`) and the names read as functions may come from any guess, since `asks`
+//! decides. A guess is in `scan/src/asks.rt`.
+
+use core::marker::Model;
+use base::values::{same_bytes, TyRef};
+use crate::calls::{bound_readings, reads_fn};
+use crate::defined::copy;
+use crate::effects::pure_frame;
+use crate::ints::{adds, before, int_operand, int_rhs, int_sum, known_ints, Given, Known};
+use dispatch::covers;
+use eval::marks::reads_alike;
+use eval::modules::offers;
+use eval::process::{backdated, look_at, Defs, Global, Process};
+use eval::store::{defs_of, globals_of, modules_of, newest};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use types::builtins::{INT64, TYPEOFBOTTOM};
+use types::flags::decl_abstract;
+use types::gnodes::closed_id;
+use types::premises::sup_abstract;
+use types::gstore::GNode;
+use types::{nominal_le, Decl, Node};
+use xir::{Reading, XCode, XStmt};
+
+ghost { from std.Bool use not };
+ghost { use Rattle.passes.specs.Granted as gr };
+ghost { use Rattle.passes.specs.Lemmas.Asks as ak };
+ghost { use Rattle.passes.specs.Lemmas.IntArgs as ia };
+ghost { use Rattle.passes.specs.Lemmas.UnusedInts as ui };
+ghost { use Rattle.passes.specs.Ints as it };
+ghost { use Rattle.eval.specs.Lemmas.CallsLand as cl };
+ghost { use Rattle.eval.specs.Lemmas.IntColumns as ic };
+ghost { use Rattle.eval.specs.Lemmas.ReadAtVersion as rv };
+ghost { use Rattle.eval.specs.Lemmas.ValidNames as vn };
+ghost { use Rattle.eval.specs.Marks as mk };
+ghost { use Rattle.xir.specs as xir };
+ghost { use Rattle.eval.specs.Process as pr };
+ghost { from native.List use get_elem? };
+ghost { use Rattle.types.specs.GRefute as sr };
+ghost { use Rattle.types.specs.Lemmas.Apart as ap };
+ghost { use Rattle.types.specs.Lemmas.Leaf as lf };
+
+/// What the bodies take for granted (`gr.Granted`): of a body, named by its place in the source, the slots that hold an
+/// `Int64` when it is entered; and whether Main's `+` is Base's.
+#[derive(Drop)]
+pub struct Granted {
+    pub entries: Vec<(Option<usize>, Vec<usize>)>,
+    pub plus: bool,
+}
+
+impl Model for Granted {
+    ghost Value = { gr.Granted };
+    ghost Granted = { λ entries plus. record { entries = entries; plus = plus } };
+}
+
+fn same_site(a: &Option<usize>, b: &Option<usize>) -> bool
+    ensures { result ≡ gr.same_site a.now b.now }
+{
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => *x == *y,
+        _ => false,
+    }
+}
+
+/// The slots of a body (`gr.slots_of`).
+fn slots_of(es: &[(Option<usize>, Vec<usize>)], s: &Option<usize>) -> Vec<usize>
+    ensures { result ≡ gr.slots_of es.now s.now }
+{
+    for e in es {
+        if same_site(&e.0, s) {
+            return copy(&e.1);
+        }
+    }
+    Vec::new()
+}
+
+/// What `x` may take for granted (`gr.given_of`).
+pub fn given_of(g: &Granted, x: &XCode) -> Given
+    ensures { result ≡ gr.given_of g.now x.now }
+{
+    Given { entry: slots_of(&g.entries, &x.site), plus: g.plus }
+}
+
+// ---- The statements
+
+/// Whether statement `i` (from 1) reads a function's name (`ia.fn_named`).
+fn fn_named(rs: &[Reading], x: &XCode, i: usize) -> bool
+    ensures { result ≡ ia.fn_named ⦃w = vn.anything⦄ rs.now (xir.stmt_at x.now i) }
+{
+    if (i == 0) | (i > x.code.len()) {
+        return false;
+    }
+    match &x.code[i - 1] {
+        XStmt::Julia(Stmt::Atom(Operand::Global(Module::Main, n))) => reads_fn(rs, n),
+        _ => false,
+    }
+}
+
+/// Whether a callee is one of the functions that `rs` name (`ia.fn_callee`).
+fn fn_callee(rs: &[Reading], x: &XCode, f: &Operand) -> bool
+    ensures { result ≡ ia.fn_callee ⦃w = vn.anything⦄ rs.now x.now f.now }
+{
+    match f {
+        Operand::Global(Module::Main, n) => reads_fn(rs, n),
+        Operand::Ssa(j) => fn_named(rs, x, *j),
+        _ => false,
+    }
+}
+
+/// Whether each argument is an `Int64` (`ia.int_operands`).
+fn int_operands(d: &Known, xs: &[Operand]) -> bool
+    ensures { result ≡ ia.int_operands ⦃w = vn.anything⦄ d.now xs.now }
+{
+    for x in xs {
+        if !int_operand(d, x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a call is of such a function, with `Int64`s (`ia.user_call`).
+fn user_call(rs: &[Reading], x: &XCode, d: &Known, xs: &[Operand]) -> bool
+    ensures { result ≡ ia.user_call ⦃w = vn.anything⦄ rs.now x.now d.now xs.now }
+{
+    match xs.split_first() {
+        Some((f, args)) => fn_callee(rs, x, f) & int_operands(d, args),
+        None => false,
+    }
+}
+
+/// Whether a statement makes such a call (`ia.calls_fn`).
+fn calls_fn(rs: &[Reading], x: &XCode, d: &Known, st: &XStmt) -> bool
+    ensures { result ≡ ia.calls_fn ⦃w = vn.anything⦄ rs.now x.now d.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => user_call(rs, x, d, xs),
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs))) => user_call(rs, x, d, xs),
+        _ => false,
+    }
+}
+
+/// Whether a statement acts on its frame alone, `d` being known (`ui.calm`).
+fn calm(d: &Known, st: &XStmt) -> bool
+    ensures { result ≡ ui.calm d.now st.now }
+{
+    let more = match st {
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), r)) => int_rhs(true, d, r),
+        XStmt::Julia(Stmt::Call(xs)) => int_sum(true, d, xs),
+        XStmt::Julia(Stmt::Atom(x)) => {
+            let literal = match x {
+                Operand::Literal(_) => true,
+                _ => false,
+            };
+            int_operand(d, x) | adds(true, d, x) | literal
+        }
+        XStmt::Julia(Stmt::Isdefined(_)) => true,
+        _ => false,
+    };
+    more | pure_frame(st)
+}
+
+/// Whether the pass's theorem speaks of a statement (`ia.simple`).
+pub fn simple(rs: &[Reading], x: &XCode, d: &Known, st: &XStmt) -> bool
+    ensures { result ≡ ia.simple ⦃w = vn.anything⦄ rs.now x.now d.now st.now }
+{
+    calm(d, st) | calls_fn(rs, x, d, st)
+}
+
+/// Whether it speaks of each statement of a code (`ak.shaped`).
+fn shaped(g: &Granted, rs: &[Reading], x: &XCode) -> bool
+    ensures { result ≡ ak.shaped ⦃w = vn.anything⦄ (gr.given_of g.now) rs.now x.now }
+{
+    let r = known_ints(&given_of(g, x), x);
+    let mut k: usize = 0;
+    while k < x.code.len() {
+        if !simple(rs, x, &before(&r, k + 1), &x.code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+// ---- The methods' signatures
+
+/// The type a signature's node asks of position `i` (`lf.column`).
+fn column(n: &Node, i: usize) -> Option<u32>
+    ensures { result ≡ lf.column n.now i }
+{
+    match n {
+        Node::Tuple(cs) => if i < cs.len() { Some(cs[i]) } else { None },
+        Node::Vararg(cs, _) => if i < cs.len() { Some(cs[i]) } else { None },
+        _ => None,
+    }
+}
+
+/// The first type of an open signature, under its binders (`ap.open_head`).
+fn open_head(left: usize, g: &[GNode], b: u32) -> Option<u32>
+    ensures { result ≡ ap.open_head left g.now b }
+{
+    if (left == 0) | (b as usize >= g.len()) {
+        return None;
+    }
+    match &g[b as usize] {
+        GNode::All(_, _, _, c) => open_head(left - 1, g, *c),
+        GNode::GTuple(xs) => if xs.len() > 0 { closed_id(g, xs[0]) } else { None },
+        GNode::GVararg(xs, _) => if xs.len() > 0 { closed_id(g, xs[0]) } else { None },
+        _ => None,
+    }
+}
+
+/// Whether the type at `h` holds no value of declaration `d` (`ap.head_apart`).
+fn head_apart(ds: &[Decl], d: u32, s: &[Node], h: u32) -> bool
+    ensures { result ≡ ap.head_apart ds.now d (get_elem? s.now h) }
+{
+    if h as usize >= s.len() {
+        return false;
+    }
+    match &s[h as usize] {
+        Node::Nominal(e) => (*e != d) & !decl_abstract(ds, *e),
+        Node::TypeEgal(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether a signature is for another function than `d`'s (`cl.sig_apart`).
+pub fn sig_apart(e: &Defs, d: u32, t: &TyRef) -> bool
+    ensures { result ≡ cl.sig_apart ⦃w = vn.anything⦄ (pr.Defs.store e.now) (pr.Defs.decls e.now) (pr.Defs.g e.now) d t.now }
+{
+    let head = match t {
+        TyRef::TyA(h) => if (*h as usize) < e.store.len() { column(&e.store[*h as usize], 0) } else { None },
+        TyRef::TyG(h, _, _) => open_head(e.g.len(), &e.g, *h),
+    };
+    match head {
+        Some(c) => head_apart(&e.decls, d, &e.store, c),
+        None => false,
+    }
+}
+
+/// Whether it is for none of the functions that `rs` name (`cl.all_apart`).
+fn all_apart(e: &Defs, rs: &[Reading], t: &TyRef) -> bool
+    ensures { result ≡ cl.all_apart ⦃w = vn.anything⦄ (pr.Defs.store e.now) (pr.Defs.decls e.now) (pr.Defs.g e.now) (ia.fns ⦃w = vn.anything⦄ rs.now) t.now }
+{
+    for r in rs {
+        if let Reading::ReadFunction(Module::Main, _, d) = r {
+            if !sig_apart(e, *d, t) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether each method that a call of those functions can enter has a body of the shape asked (`cl.table_lands`).
+fn table_lands(g: &Granted, rs: &[Reading], bs: &[XCode], e: &Defs) -> bool
+    ensures {
+        result ≡ cl.table_lands ⦃w = vn.anything⦄ (ak.shaped ⦃w = vn.anything⦄ (gr.given_of g.now) rs.now) bs.now (ia.fns ⦃w = vn.anything⦄ rs.now)
+          (pr.Defs.store e.now) (pr.Defs.decls e.now) (pr.Defs.g e.now) (pr.Defs.table e.now)
+    }
+{
+    for t in &e.table {
+        let m = t.method as usize;
+        if m < bs.len() {
+            if !all_apart(e, rs, &t.sig) {
+                if !shaped(g, rs, &bs[m]) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether `d` is declared, and not `Union{}` or its kind (`sr.kind_ok`).
+fn kind_ok(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ sr.kind_ok ds.now d }
+{
+    ((d as usize) < ds.len()) & !nominal_le(ds, d, TYPEOFBOTTOM)
+}
+
+/// Whether the functions' declarations are plain (`cl.plain_decls`).
+fn plain_decls(ds: &[Decl], rs: &[Reading]) -> bool
+    ensures { result ≡ cl.plain_decls ⦃w = vn.anything⦄ ds.now (ia.fns ⦃w = vn.anything⦄ rs.now) }
+{
+    for r in rs {
+        if let Reading::ReadFunction(Module::Main, _, d) = r {
+            if !(kind_ok(ds, *d) & (*d != TYPEOFBOTTOM)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `cl.calls_land`, of bodies of the shape asked.
+fn calls_land(g: &Granted, rs: &[Reading], bs: &[XCode], p: &Process) -> bool
+    ensures { result ≡ cl.calls_land ⦃w = vn.anything⦄ (ak.shaped ⦃w = vn.anything⦄ (gr.given_of g.now) rs.now) bs.now (ia.fns ⦃w = vn.anything⦄ rs.now) p.now }
+{
+    let e = defs_of(p);
+    sup_abstract(&e.decls) && kind_ok(&e.decls, INT64) && plain_decls(&e.decls, rs) && table_lands(g, rs, bs, e)
+}
+
+/// Whether a signature declares `Int64` itself at place `i` (`ic.int_param`).
+pub fn int_param(s: &[Node], t: &TyRef, i: usize) -> bool
+    ensures { result ≡ ic.int_param ⦃w = vn.anything⦄ s.now t.now i }
+{
+    let c = match t {
+        TyRef::TyA(h) => if (*h as usize) < s.len() { column(&s[*h as usize], i) } else { None },
+        _ => None,
+    };
+    match c {
+        Some(k) => {
+            if k as usize >= s.len() {
+                return false;
+            }
+            match &s[k as usize] {
+                Node::Nominal(d) => *d == INT64,
+                _ => false,
+            }
+        }
+        None => false,
+    }
+}
+
+/// Whether it does at each place of `is` (`ic.int_params`).
+fn int_params(s: &[Node], t: &TyRef, is: &[usize]) -> bool
+    ensures { result ≡ ic.int_params ⦃w = vn.anything⦄ s.now t.now is.now }
+{
+    for i in is {
+        if !int_param(s, t, *i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each method declares the slots that its body takes for granted (`ic.ints_declared`).
+fn ints_declared(g: &Granted, bs: &[XCode], p: &Process) -> bool
+    ensures { result ≡ ic.ints_declared ⦃w = vn.anything⦄ (ak.places_of ⦃w = vn.anything⦄ (gr.given_of g.now)) bs.now p.now }
+{
+    let e = defs_of(p);
+    for t in &e.table {
+        let m = t.method as usize;
+        if m < bs.len() {
+            let is = slots_of(&g.entries, &bs[m].site);
+            if is.len() > 0 {
+                if bs[m].isva | !int_params(&e.store, &t.sig, &is) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---- The question
+
+/// Whether each reading finds in `p`, at version `w`, what it says (`mk.reads_all`).
+fn reads_all(p: &Process, w: u64, rs: &[Reading]) -> bool
+    ensures { result ≡ mk.reads_all p.now w rs.now }
+{
+    for r in rs {
+        if !reads_alike(p, w, r) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a partition of `g` covers `v`.
+fn stops(v: u64, g: &Global) -> bool
+    ensures { result ≡ not (rv.unbound (mk.stop_in v (pr.chain g.now))) }
+{
+    if covers(&g.part.live, v) {
+        return true;
+    }
+    for q in &g.older {
+        if covers(&q.live, v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether nothing binds `n` at `v` among `gs`.
+fn unbound(v: u64, gs: &[Global], n: &[u8]) -> bool
+    ensures { result ≡ rv.unbound (mk.stop_at v n.now gs.now) }
+{
+    for g in gs {
+        if same_bytes(&g.name, n) {
+            return !stops(v, g);
+        }
+    }
+    true
+}
+
+/// Whether a read of `n` of Main's falls to Base (`rv.falls`).
+pub fn falls(v: u64, n: &[u8], p: &Process) -> bool
+    ensures { result ≡ rv.falls v n.now p.now }
+{
+    if !unbound(v, globals_of(p), n) | backdated(&look_at(v, globals_of(p), n)) {
+        return false;
+    }
+    let o = offers(Some((v, v)), n, 0, modules_of(p));
+    (o.1 == 0) & !o.2
+}
+
+/// **Whether the statement `top` may run with the pass**, in `p` with the bodies `bs` (`ak.asks_shape`). A yes is
+/// `ak.asks`'s where the values are valid, as they are after any program (`ak.shape-asks`).
+pub fn asks(g: &Granted, rs: &[Reading], bs: &[XCode], top: &XCode, p: &Process) -> bool
+    ensures { result ≡ ak.asks_shape ⦃w = vn.anything⦄ (gr.given_of g.now) rs.now bs.now top.now p.now }
+{
+    let v = newest(p);
+    shaped(g, rs, top) && (slots_of(&g.entries, &top.site).len() == 0) && bound_readings(rs) && reads_all(p, v, rs) && falls(v, b"+", p)
+        && ints_declared(g, bs, p) && calls_land(g, rs, bs, p)
+}

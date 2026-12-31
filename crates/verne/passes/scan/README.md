@@ -43,6 +43,11 @@ than a query. They become the `Context` that an interprocedural analysis reads.
 
   A statement that doesn't lower ends the answer with an `error` line. The answer is `error` for a
   syntax error and `none` for a program that doesn't convert.
+- `asks T`: before each statement of the program `T` at top level, what [`passes`](../README.md)' `asks` answers (#4425): may
+  the statement run with the pass that drops unused sums of `Int64`s? A word a statement: `BODIES,SUMS,GONE,OTHER`, the bodies
+  that its calls can reach, their sums of known `Int64`s, how many of those go, and the other statements that go; then
+  `,KIND:NAME:IN` for each reason for a no, with the name in hex and `IN` 1 for a reason in such a body. `!` ends a program
+  that stops, and `?` one with a statement that doesn't lower.
 - `queries`: the queries' names, in the order of their fields.
 
 Most runs go through `scan.ts`:
@@ -55,6 +60,12 @@ bun tools/typescript/src/scan.ts report tail --json build/scan/tail.json --tsv b
 
 It is unproved because it only reads, lowers and writes, like the lower driver. The queries it runs are
 proved where `passes` proves them.
+
+`asks.ts` runs `asks` over the conformance programs and ranks the reasons:
+
+```
+bun tools/typescript/src/asks.ts --json build/asks.json
+```
 
 ## How it is checked
 
