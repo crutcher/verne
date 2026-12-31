@@ -3,8 +3,10 @@
 
 use crate::mangle::{name_all_in, Bindings, Gen, Naming};
 use crate::scopes::Res;
-use crate::PType;
+use crate::{PType, TNode};
 use lexer::scan::same;
+use syntax::parser::same_head;
+use syntax::tree::Head;
 
 ghost { use Rattle.lower.specs.Closures as cl };
 ghost { from std.Option use some, none };
@@ -45,34 +47,37 @@ fn both<T: Drop>(a: Vec<T>, b: Vec<T>) -> Vec<T>
     out
 }
 
-/// Where each closure starts and its own name, in naming order (`cl.site_ats`); a local keyword sorter
-/// (no name, #1851) takes none.
-fn site_ats(o: &Option<Vec<u8>>, r: &Res) -> Vec<(usize, Vec<u8>)>
-    ensures { result ≡ cl.site_ats o.now r.now }
+/// Named sites in order, or sites with unsupported captures (cl.site_ats).
+fn site_ats(captures_only: bool, r: &Res) -> Vec<(usize, Vec<u8>)>
+    ensures { result ≡ cl.site_ats captures_only r.now }
 {
     match r {
-        Res::Closure(f, at, _, _, _, body) => {
-            if f.len() == 0 {
-                return site_ats(o, body);
+        Res::Closure(f, at, _, _, cs, body) => {
+            let mut rest = site_ats(captures_only, body);
+            let omit = if captures_only { crate::linearize::caps_held(cs) } else { f.len() == 0 };
+            if !omit {
+                rest.insert(0, (*at, copy(f)));
             }
-            let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
-            out.push((*at, copy(f)));
-            let inner = Some(outer_of(o, f));
-            let mut more = site_ats(&inner, body);
-            out.append(&mut more);
-            out
+            rest
         }
-        Res::More(f, _, _, _, _, p) => site_ats(&Some(outer_of(o, f)), &p.1),
-        Res::Method(f, _, _, _, body) => site_ats(&Some(copy(f)), body),
-        Res::App(p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
-        Res::SetSlot(_, v) => site_ats(o, v),
-        Res::SetGlobal(_, v) => site_ats(o, v),
-        Res::Block(_, body) => site_ats(o, body),
-        Res::Init(_, p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
-        Res::Loop(_, p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
-        Res::Seq(p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
-        Res::SsaLet(_, p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
-        Res::Destructure(p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
+        Res::More(f, at, _, _, cs, p) => {
+            let mut rest = site_ats(captures_only, &p.1);
+            if captures_only & (cs.len() != 0) {
+                rest.insert(0, (*at, copy(f)));
+                rest.insert(0, (p.0, copy(f)));
+            }
+            rest
+        }
+        Res::Method(_, _, _, _, body) => site_ats(captures_only, body),
+        Res::App(p) => both(site_ats(captures_only, &p.0), site_ats(captures_only, &p.1)),
+        Res::SetSlot(_, v) => site_ats(captures_only, v),
+        Res::SetGlobal(_, v) => site_ats(captures_only, v),
+        Res::Block(_, body) => site_ats(captures_only, body),
+        Res::Init(_, p) => both(site_ats(captures_only, &p.0), site_ats(captures_only, &p.1)),
+        Res::Loop(_, p) => both(site_ats(captures_only, &p.0), site_ats(captures_only, &p.1)),
+        Res::Seq(p) => both(site_ats(captures_only, &p.0), site_ats(captures_only, &p.1)),
+        Res::SsaLet(_, p) => both(site_ats(captures_only, &p.0), site_ats(captures_only, &p.1)),
+        Res::Destructure(p) => both(site_ats(captures_only, &p.0), site_ats(captures_only, &p.1)),
         _ => Vec::new(),
     }
 }
@@ -251,48 +256,128 @@ fn copy_sites(ats: &[(usize, Vec<u8>)]) -> Vec<(usize, Vec<u8>)>
     out
 }
 
-/// A tree with each closure's type name (`cl.renamed`).
-fn renamed(ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>], r: Res) -> Res
-    ensures { result ≡ cl.renamed ats.now xs.now r }
+/// Put a loop's local method definitions before the loop, in order (cl.before_loop).
+fn before_loop(assigned: &[Vec<u8>], r: Res, tail: Res) -> Res
+    ensures { result ≡ cl.before_loop assigned.now r tail }
 {
     match r {
-        Res::Closure(f, at, ns, ts, cs, body) => {
-            let t = name_at(ats, xs, at, f);
-            let ts1 = kw_typed(ats, xs, at, &ts);
-            Res::Closure(t, at, ns, ts1, cs, Box::new(renamed(ats, xs, *body)))
-        }
-        Res::More(f, at, ns, ts, cs, p) => {
-            let (a, body) = *p;
-            let t = name_at(ats, xs, a, f);
-            Res::More(t, at, ns, ts, cs, Box::new((a, renamed(ats, xs, body))))
-        }
-        Res::Method(f, at, ns, ts, body) => Res::Method(f, at, ns, ts, Box::new(renamed(ats, xs, *body))),
+        Res::Method(f, _, _, _, _) => if crate::mem(&f, assigned) { Res::Bad } else { tail },
+        Res::Closure(f, at, ns, ts, cs, body) => Res::Seq(Box::new((Res::Closure(f, at, ns, ts, cs, body), tail))),
+        Res::More(f, at, ns, ts, cs, p) => Res::Seq(Box::new((Res::More(f, at, ns, ts, cs, p), tail))),
         Res::App(p) => {
             let (a, b) = *p;
-            Res::App(Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+            before_loop(assigned, a, before_loop(assigned, b, tail))
         }
-        Res::SetSlot(k, v) => Res::SetSlot(k, Box::new(renamed(ats, xs, *v))),
-        Res::SetGlobal(x, v) => Res::SetGlobal(x, Box::new(renamed(ats, xs, *v))),
-        Res::Block(ids, body) => Res::Block(ids, Box::new(renamed(ats, xs, *body))),
-        Res::Init(k, p) => {
+        Res::SetSlot(_, v) => before_loop(assigned, *v, tail),
+        Res::SetGlobal(_, v) => before_loop(assigned, *v, tail),
+        Res::Block(_, body) => before_loop(assigned, *body, tail),
+        Res::Init(_, p) => {
             let (a, b) = *p;
-            Res::Init(k, Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+            before_loop(assigned, a, before_loop(assigned, b, tail))
         }
-        Res::Loop(l, p) => {
+        Res::Loop(_, p) => {
             let (a, b) = *p;
-            Res::Loop(l, Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+            before_loop(assigned, a, before_loop(assigned, b, tail))
         }
         Res::Seq(p) => {
             let (a, b) = *p;
-            Res::Seq(Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+            before_loop(assigned, a, before_loop(assigned, b, tail))
         }
-        Res::SsaLet(x, p) => {
+        Res::SsaLet(_, p) => {
             let (a, b) = *p;
-            Res::SsaLet(x, Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+            before_loop(assigned, a, before_loop(assigned, b, tail))
         }
         Res::Destructure(p) => {
             let (a, b) = *p;
-            Res::Destructure(Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+            before_loop(assigned, a, before_loop(assigned, b, tail))
+        }
+        _ => tail,
+    }
+}
+
+/// A while head applied to its condition (cl.while_head).
+fn while_head(f: &Res) -> bool
+    ensures { result ≡ cl.while_head f.now }
+{
+    match f {
+        Res::App(p) => match &p.0 {
+            Res::Head(h) => same_head(*h, Head::Token(lexer::token::Kind::KwWhile)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Install the local methods once, before even the first condition (cl.loop_app).
+fn loop_app(f: Res, a: Res) -> Res
+    ensures { result ≡ cl.loop_app f a }
+{
+    let lift = while_head(&f);
+    let r = Res::App(Box::new((f, a)));
+    if lift {
+        let tail = crate::linearize::strip(&r);
+        let mut assigned: Vec<Vec<u8>> = Vec::new();
+        crate::scopes::gsets(&r, &mut assigned);
+        before_loop(&assigned, r, tail)
+    } else {
+        r
+    }
+}
+
+/// Does this site need a capture that lowering cannot provide?
+fn captures_at(at: usize, sites: &[(usize, Vec<u8>)]) -> bool
+    ensures { result ≡ cl.captures_at at sites.now }
+{
+    match sites.split_first() {
+        None => false,
+        Some((a, rest)) => (a.0 == at) | captures_at(at, rest),
+    }
+}
+
+/// Name the closures. Skip a whole function if any method needs unsupported fields (#3385).
+fn renamed(blocked: &[(usize, Vec<u8>)], ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>], r: Res) -> Res
+    ensures { result ≡ cl.renamed blocked.now ats.now xs.now r }
+{
+    match r {
+        Res::Closure(f, at, ns, ts, cs, body) => {
+            if captures_at(at, blocked) { return Res::Bad; }
+            let t = name_at(ats, xs, at, f);
+            let ts1 = kw_typed(ats, xs, at, &ts);
+            Res::Closure(t, at, ns, ts1, cs, Box::new(renamed(blocked, ats, xs, *body)))
+        }
+        Res::More(f, at, ns, ts, cs, p) => {
+            let (a, body) = *p;
+            if captures_at(a, blocked) { return Res::Bad; }
+            let t = name_at(ats, xs, a, f);
+            Res::More(t, at, ns, ts, cs, Box::new((a, renamed(blocked, ats, xs, body))))
+        }
+        Res::Method(f, at, ns, ts, body) => Res::Method(f, at, ns, ts, Box::new(renamed(blocked, ats, xs, *body))),
+        Res::App(p) => {
+            let (a, b) = *p;
+            loop_app(renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))
+        }
+        Res::SetSlot(k, v) => Res::SetSlot(k, Box::new(renamed(blocked, ats, xs, *v))),
+        Res::SetGlobal(x, v) => Res::SetGlobal(x, Box::new(renamed(blocked, ats, xs, *v))),
+        Res::Block(ids, body) => Res::Block(ids, Box::new(renamed(blocked, ats, xs, *body))),
+        Res::Init(k, p) => {
+            let (a, b) = *p;
+            Res::Init(k, Box::new((renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))))
+        }
+        Res::Loop(l, p) => {
+            let (a, b) = *p;
+            Res::Loop(l, Box::new((renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))))
+        }
+        Res::Seq(p) => {
+            let (a, b) = *p;
+            Res::Seq(Box::new((renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))))
+        }
+        Res::SsaLet(x, p) => {
+            let (a, b) = *p;
+            Res::SsaLet(x, Box::new((renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))))
+        }
+        Res::Destructure(p) => {
+            let (a, b) = *p;
+            Res::Destructure(Box::new((renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))))
         }
         other => other,
     }
@@ -467,34 +552,86 @@ fn first_at(k: usize, s: &[(usize, usize)]) -> Option<usize>
     }
 }
 
+/// A local function must not extend one of the enclosing method's arguments.
+fn on_argument(call: bool, n: usize, sites: &[(usize, usize)]) -> bool
+    ensures { result ≡ cl.on_argument call n sites.now }
+{
+    match sites.split_first() {
+        None => false,
+        Some((p, rest)) => (p.0 < n) | (!call & (p.0 == n)) | on_argument(call, n, rest),
+    }
+}
+
+/// The slot behind the conversion in a typed assignment (cl.typed_target).
+fn typed_target(n: &[u8], tail: &Res) -> Option<usize>
+    ensures { result ≡ cl.typed_target n.now tail.now }
+{
+    if let Res::SsaLet(m, p) = tail {
+        if let Res::Seq(q) = &p.1 {
+            if let Res::SetSlot(k, _) = &q.0 {
+                if same(n, b"#val") & same(m, b"#type") {
+                    return Some(*k);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A plain slot write or its typed conversion (cl.assign_value).
+fn assign_value(k: usize, wrap: Option<(Vec<u8>, Res)>, v: Res) -> Res
+    ensures { result ≡ cl.assign_value k wrap v }
+{
+    match wrap {
+        None => Res::SetSlot(k, Box::new(v)),
+        Some((n, tail)) => Res::SsaLet(n, Box::new((v, tail))),
+    }
+}
+
+/// Only named definitions extend a function, whether its slot is typed or plain.
+fn method_set(s: &mut Vec<(usize, usize)>, k: usize, wrap: Option<(Vec<u8>, Res)>, v: Res) -> Res
+    ensures { result ≡ (cl.method_set s.old k wrap v).0 }
+    ensures { s.new ≡ (cl.method_set s.old k wrap v).1 }
+{
+    match v {
+        Res::Closure(f, at, ns, ts, cs, body) => {
+            if !crate::mangle::is_anon(&f) {
+                match first_at(k, s) {
+                    Some(a) => {
+                        let more = Res::More(f, at, ns, ts, cs, Box::new((a, *body)));
+                        return Res::Seq(Box::new((more, Res::Slot(k))));
+                    }
+                    None => s.insert(0, (k, at)),
+                }
+            }
+            assign_value(k, wrap, Res::Closure(f, at, ns, ts, cs, body))
+        }
+        other => assign_value(k, wrap, other),
+    }
+}
+
 /// A tree with each local function's later methods marked (`cl.merged`, #1732): `s` holds the slots
-/// assigned a closure so far, each with where its closure starts, and is left holding those after it.
+/// assigned a named function so far, each with where its closure starts, and is left holding those after it.
 fn merged(s: &mut Vec<(usize, usize)>, r: Res) -> Res
     ensures { result ≡ (cl.merged s.old r).0 }
     ensures { s.new ≡ (cl.merged s.old r).1 }
 {
     match r {
-        Res::SetSlot(k, v) => match *v {
-            Res::Closure(f, at, ns, ts, cs, body) => {
-                let mut fresh: Vec<(usize, usize)> = Vec::new();
-                let inner = merged(&mut fresh, *body);
-                match first_at(k, s) {
-                    Some(a) => Res::SetSlot(k, Box::new(Res::More(f, at, ns, ts, cs, Box::new((a, inner))))),
-                    None => {
-                        s.insert(0, (k, at));
-                        Res::SetSlot(k, Box::new(Res::Closure(f, at, ns, ts, cs, Box::new(inner))))
-                    }
-                }
-            }
-            other => Res::SetSlot(k, Box::new(merged(s, other))),
-        },
+        Res::SetSlot(k, v) => {
+            let x = merged(s, *v);
+            method_set(s, k, None, x)
+        }
         Res::Closure(f, at, ns, ts, cs, body) => {
             let mut fresh: Vec<(usize, usize)> = Vec::new();
-            Res::Closure(f, at, ns, ts, cs, Box::new(merged(&mut fresh, *body)))
+            let inner = merged(&mut fresh, *body);
+            if on_argument(f.len() == 0, ts.len(), &fresh) { return Res::Bad; }
+            Res::Closure(f, at, ns, ts, cs, Box::new(inner))
         }
         Res::Method(f, at, ns, ts, body) => {
             let mut fresh: Vec<(usize, usize)> = Vec::new();
-            Res::Method(f, at, ns, ts, Box::new(merged(&mut fresh, *body)))
+            let inner = merged(&mut fresh, *body);
+            if on_argument(f.len() == 0, ts.len(), &fresh) { return Res::Bad; }
+            Res::Method(f, at, ns, ts, Box::new(inner))
         }
         Res::App(p) => {
             let (a, b) = *p;
@@ -526,7 +663,10 @@ fn merged(s: &mut Vec<(usize, usize)>, r: Res) -> Res
             let (a, b) = *p;
             let x = merged(s, a);
             let y = merged(s, b);
-            Res::SsaLet(n, Box::new((x, y)))
+            match typed_target(&n, &y) {
+                Some(k) => method_set(s, k, Some((n, y)), x),
+                None => Res::SsaLet(n, Box::new((x, y))),
+            }
         }
         Res::Destructure(p) => {
             let (a, b) = *p;
@@ -535,6 +675,53 @@ fn merged(s: &mut Vec<(usize, usize)>, r: Res) -> Res
             Res::Destructure(Box::new((x, y)))
         }
         other => other,
+    }
+}
+
+/// Whether the computed type reads a local variable (cl.reads_slot).
+fn reads_slot(ns: &[TNode]) -> bool
+    ensures { result ≡ cl.reads_slot ns.now }
+{
+    match ns.split_first() {
+        None => false,
+        Some((TNode::Slot(_), _)) => true,
+        Some((_, rest)) => reads_slot(rest),
+    }
+}
+
+/// A binding that will be unavailable at definition time (cl.missing_type).
+fn missing_type(hidden: bool, lifted: bool, ts: &[Option<PType>]) -> bool
+    ensures { result ≡ cl.missing_type hidden lifted ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((Some(PType::Va(explicit, ns)), rest)) => {
+            (hidden & *explicit) | (lifted & reads_slot(ns)) | missing_type(hidden, lifted, rest)
+        }
+        Some((Some(PType::Curly(ns)), rest)) => (lifted & reads_slot(ns)) | missing_type(hidden, lifted, rest),
+        Some((_, rest)) => missing_type(hidden, lifted, rest),
+    }
+}
+
+/// Check signatures even where the body will never run (cl.missing).
+fn missing(hidden: bool, lifted: bool, r: &Res) -> bool
+    ensures { result ≡ cl.missing hidden lifted r.now }
+{
+    match r {
+        Res::Method(_, _, _, ts, body) => missing_type(hidden, lifted, ts) | missing(hidden, true, body),
+        Res::Closure(_, _, _, ts, _, body) => missing_type(hidden, lifted, ts) | missing(hidden, true, body),
+        Res::More(_, _, _, ts, _, p) => missing_type(hidden, lifted, ts) | missing(hidden, true, &p.1),
+        Res::Where(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::App(p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::SetSlot(_, v) => missing(hidden, lifted, v),
+        Res::SetGlobal(_, v) => missing(hidden, lifted, v),
+        Res::Block(_, body) => missing(hidden, lifted, body),
+        Res::Init(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::Loop(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::Seq(p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::SsaLet(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::Destructure(p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        _ => false,
     }
 }
 
@@ -552,18 +739,22 @@ pub(crate) fn named_in(others: &Bindings<'_>, g: &mut Gen, r0: Res) -> Res
     ensures { result ≡ (cl.named others.now g.old r0).0 }
     ensures { g.new ≡ (cl.named others.now g.old r0).1 }
 {
+    if missing(crate::mangle::bound(others, b"Vararg"), false, &r0) {
+        return Res::Bad;
+    }
     let mut seen: Vec<(usize, usize)> = Vec::new();
     let r = merged(&mut seen, r0);
     let ms = kw_sites(&r);
     let ks = name_all_in(others, &kw_namings(&ms), g);
     let r1 = kw_renamed(&ms, &ks, r);
     let ns = site_names(&None, &r1);
-    let ats = site_ats(&None, &r1);
+    let ats = site_ats(false, &r1);
+    let blocked = site_ats(true, &r1);
     let xs = name_all_in(others, &ns, g);
     let none = ats.len() == 0;
     let ms2 = more_ats(&r1);
     let (ats2, xs2) = aliased(&ats, &xs, &ms2);
-    let r2 = renamed(&ats2, &xs2, r1);
+    let r2 = renamed(&blocked, &ats2, &xs2, r1);
     // With closures, their types declared first.
     if none { r2 } else { Res::Types(Box::new(r2)) }
 }
