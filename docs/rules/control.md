@@ -97,3 +97,90 @@ println(f(-1))
 `NTuple{-1,Int}` is an error. The compiler takes the expression for one that can't fail, and removes it because
 nothing uses it. Without that step (`--compile=min`), Julia prints `caught`. It's wrong in every version since
 1.10.
+
+**A `return` in `finally` replaces the value that `try` was returning.**
+*promised* · Exact · Verne agrees
+
+```julia
+function f()
+    try
+        return 1
+    finally
+        return 2
+    end
+end
+println(f())
+# 2
+```
+
+`finally` runs however the block is left, a `return` included
+([finally](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/control-flow.md#L903)). Its own `return` happens then, and the first one never
+finishes.
+
+**An `if` that takes no branch gives `nothing`, but a failed `&&` gives `false`.**
+*promised* · Exact · Verne agrees
+
+```julia
+println(if false
+    1
+end)
+println(false && 1)
+# nothing, then false
+```
+
+The manual offers `cond && statement` in place of a short `if`
+([short-circuit evaluation](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/control-flow.md#L333)). The two do the same, but their values
+differ: `&&` gives the value of the last part that it evaluated.
+
+**`break` in a loop over two ranges leaves both.**
+*promised* · Exact · Verne agrees
+
+```julia
+for i in 1:2, j in 1:2
+    println((i, j))
+    break
+end
+# (1, 1)
+```
+
+`for i in 1:2, j in 1:2` reads like two nested loops, where `break` would end the inner one and print
+(2, 1) next. The manual says that it ends the whole nest
+([loops](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/control-flow.md#L563)).
+
+**The `else` of a `try` doesn't run when the `try` block returns.**
+*promised* · Exact · Verne agrees
+
+```julia
+function f()
+    try
+        return 1
+    catch
+        return 2
+    else
+        print("else ran ")
+    end
+end
+println(f())
+# 1
+```
+
+`else` is for a block that reaches its end without an error
+([else](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/control-flow.md#L866)). A `return` leaves before that, although nothing was
+thrown.
+
+**`for` keeps the value that it started to iterate, also when the loop gives its name a new one.**
+*promised* · Exact · Verne agrees
+
+```julia
+let iter = (1, 2)
+    for x in iter
+        println(x)
+        iter = ()
+    end
+end
+# 1, then 2
+```
+
+The manual writes the loop out as calls of `iterate(iter)` and `iterate(iter, state)`
+([iteration](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/interfaces.md#L45)). Read with a name for `iter`, the second call would get the
+empty tuple. It gets the value from the start of the loop.

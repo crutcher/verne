@@ -72,3 +72,118 @@ println(`echo pre$xs`[3])
 The [interpolation](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/running-external-programs.md#L154) makes three words,
 `echo`, `preone` and `pretwo`. The program reads the third one without running the command.
 Even a space inside an element stays in its word.
+
+**A line of only spaces doesn't change the indentation of a triple-quoted string.**
+*a bug* · [#3040](https://github.com/crutcher/verne/issues/3040) · Exact · Verne is right ([case 0014](../../variants/0014-blank-indentation.md))
+
+```julia
+s = """
+    x
+ 
+    y"""
+println(repr(s))
+# "x\n \ny"; 1.14.0-rc1 and rc2: "   x\n\n   y"
+```
+
+The line between has one space. The manual leaves such lines out when it takes the common indentation
+([strings](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/strings.md#L626)), so four spaces go, and that line, which doesn't start with
+them, stays. Every version since 1.10 takes one.
+
+**A string is indexed by bytes, and not every byte starts a character.**
+*promised* · Exact · Verne agrees
+
+```julia
+s = "αx"
+println(codeunit(s, 2))
+try
+    println(s[2])
+catch
+    println("s[2] throws")
+end
+# 177, then s[2] throws
+```
+
+`α` takes two bytes. `codeunit` reads any byte. `s[2]` asks for the character that starts at byte 2, and
+none does, so it throws a `StringIndexError` rather than give a part of `α`
+([strings](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/strings.md#L18)).
+
+**A `Char` converts to a number exactly when it has a code point.**
+*promised* · Exact · Verne agrees
+
+```julia
+println(Int('\ud800'))
+try
+    println(Int('\xff'))
+catch
+    println("Int('\\xff') throws")
+end
+# 55296, then Int('\xff') throws
+```
+
+`'\ud800'` is a surrogate, which stands for no character, but it has a code point. `'\xff'` holds a byte
+that no UTF-8 text has. It's still a `Char`, and it has no number
+([characters](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/strings.md#L48)).
+
+**Interpolation calls `Base.string`, whatever `string` means around it.**
+*promised* · Exact · Verne agrees
+
+```julia
+let string = x -> "local", x = 2
+    println(("$x", string(x)))
+end
+# ("2", "local")
+```
+
+The manual says that a literal with `$` is rewritten to a call of `string`
+([interpolation](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/strings.md#L548)). It's `Base`'s function: only the call that is written
+out reaches the local one.
+
+**`string(x)` has the text of `x`, but needn't be `x`.**
+*promised* · Exact · Verne agrees
+
+```julia
+s = SubString("abc", 2)
+println((string('α') === 'α', string(s) == s, string(s) === s))
+# (false, true, false)
+```
+
+The manual calls `string` the identity for strings and characters
+([interpolation](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/strings.md#L589)). It means the text. A `Char` or a `SubString` comes
+back as a new `String`.
+
+**`firstindex` of an empty string is 1, an index that the string doesn't have.**
+*promised* · Exact · Verne agrees
+
+```julia
+println((firstindex(""), isvalid("", 1), lastindex("")))
+# (1, false, 0)
+```
+
+The manual says that `firstindex` is always 1 for strings
+([functions](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/strings.md#L767)). An empty string has nothing there, and `lastindex` gives
+0.
+
+**`iterate` from a byte inside a character may give a piece of it.**
+*free* · Profile · Verne agrees
+
+```julia
+println(iterate("αβ", 2))
+# ('\xb1', 3)
+```
+
+Byte 2 is the second byte of `α`. Indexing there throws, but `iterate` returns a `Char` made of that byte.
+Its docstring lets it assume that the index starts a character
+([`iterate`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/strings/basic.jl#L152)).
+
+**A keyword can be a variable's name when it's written `var"else"`.**
+*promised* · Exact · Verne agrees
+
+```julia
+var"else" = 1
+println(var"else" + 1)
+# 2
+```
+
+The manual says that the keywords are the only names that are disallowed
+([variable names](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/variables.md#L139)). `var"…"` makes a name of any text, a keyword
+too.
