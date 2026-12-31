@@ -1,16 +1,16 @@
-// Tests of tools/typescript/src/inventory_refresh.ts (#3292, layer 2): reading the export's Julia, the
-// command line, and the decision (current, or measure again) on a scratch repository, in a dry run.
+// Tests of tools/typescript/src/corpus_nightly.ts (#4028; it was inventory_refresh.ts, #3292): the
+// command line, the commit message, a dry run on a scratch repository, and the merge queue's trigger.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { changesReference, spawnRunner } from "../lib/merge_queue.ts";
-import { exportJulia, headline, main, parseArgs } from "./inventory_refresh.ts";
+import { BRANCH, headline, main, message, parseArgs } from "./corpus_nightly.ts";
 
 let tmp = "";
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), "inventory-refresh-test-"));
+  tmp = mkdtempSync(join(tmpdir(), "corpus-nightly-test-"));
 });
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -32,21 +32,24 @@ function repo(ref: string, have: string): string {
   return git("rev-parse", "HEAD");
 }
 
-test("the export's Julia, from its head line", () => {
-  expect(exportJulia('{"measured": "2026-12-28", "verne": "e469089d0", "julia": "1.14.0-rc2", "julia_commit": "ca0c"},\n"gaps": []')).toBe("1.14.0-rc2");
-  expect(exportJulia("{}")).toBeNull();
+test("the headline of an analyze page, and the message", () => {
+  expect(headline("# base\n- files 1\n")).toBe("(no statements line)");
   expect(headline("# base\n- files 200\n- statements 14,341, lower 10,647 (74%), stopped 3,694\n")).toBe("- statements 14,341, lower 10,647 (74%), stopped 3,694");
+  const m = message("076575fb5", "1.14.0-rc2", [{ root: "base", headline: "- statements 2, lower 1 (50%), stopped 1", seconds: 95 }]);
+  expect(m.subject).toBe("docs: the corpus map measured again at 076575fb5, under Julia 1.14.0-rc2 (#4028)");
+  expect(m.body).toContain("\n- base: statements 2, lower 1 (50%), stopped 1 (95 s)\n");
 });
 
 test("the command line", () => {
-  expect(parseArgs([])).toEqual({ base: "origin/main", branch: null, force: false, dryRun: false });
-  expect(parseArgs(["--base", "HEAD", "--branch", "b", "--force", "--dry-run"])).toEqual({ base: "HEAD", branch: "b", force: true, dryRun: true });
+  expect(parseArgs([])).toEqual({ base: "origin/main", branch: BRANCH, dryRun: false });
+  expect(parseArgs(["--base", "HEAD", "--branch", "b", "--dry-run"])).toEqual({ base: "HEAD", branch: "b", dryRun: true });
+  expect(() => parseArgs(["--force"])).toThrow("unknown argument: --force");
   expect(() => parseArgs(["--base"])).toThrow("--base needs a value");
   expect(() => parseArgs(["--nope"])).toThrow("unknown argument: --nope");
   expect(main(["--nope"], tmp)).toBe(2);
 });
 
-test("an export on the reference is current; one behind it is measured again (a dry run changes nothing)", () => {
+test("every night measures, whatever the export's Julia; a dry run changes nothing", () => {
   const same = repo("1.14.0-rc2", "1.14.0-rc2");
   expect(main(["--base", same, "--dry-run"], tmp)).toBe(0);
   const behind = repo("1.14.0-rc3", "1.14.0-rc2");

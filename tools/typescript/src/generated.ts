@@ -205,7 +205,7 @@ export function generators(): Generator[] {
       gen: "tools/typescript/src/inventory.ts",
       command: null,
       outputs: ["docs/design/inventory-coverage.json"],
-      needs: "a measurement: the Julia checkout, the built drivers and an hour or more of lowering (`inventory.ts all base stdlib`, then `coverage base stdlib`)",
+      needs: "a measurement: the Julia checkout, the built drivers and about 7 minutes of lowering (`inventory.ts all base`, `all stdlib`, `all packages`, then `coverage base stdlib packages`; `corpus_nightly.ts` runs it nightly)",
     },
   ];
 }

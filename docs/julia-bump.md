@@ -65,9 +65,9 @@ bump, most rows are already there.
 
    Then run the full presubmit. The inventory's export (`docs/design/inventory-coverage.json`) isn't a
    presubmit artifact: when the batch lands, `merge_queue.ts land` sees the pin changed and starts
-   `tools/typescript/src/inventory_refresh.ts`, which measures it again and opens a PR (#3292). Its pages'
-   prose (`docs/design/base-inventory.md`, `stdlib-inventory.md`) is then redone from the tables it
-   writes; until that lands the console shows the old export as stale.
+   `tools/typescript/src/corpus_nightly.ts` at once, which measures it again and opens a PR (#4028; it
+   also runs nightly). Its pages' prose (`docs/design/base-inventory.md`, `stdlib-inventory.md`) is then
+   redone from the tables it writes; until that lands the console shows the old export as stale.
 8. **Update the version tags.** A spec definition whose behaviour is specific to a version says so in
    its comment, `julia>=1.14`, with the reason (`bun tools/typescript/src/version_tags.ts` lists them,
    and fails on a malformed tag or one newer than the reference). Each definition the bump changed

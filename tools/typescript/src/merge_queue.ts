@@ -71,8 +71,8 @@
  *   `MERGE OK` when `origin/main`'s tree equals TESTED, and appends the landed commits' subjects to the
  *   ledger. It takes the `in-batch` label off each PR it merged; its own force-pushes set
  *   `MERGE_QUEUE_PUSH=1`, which the pre-push hook's check (`push.ts --hook`) lets through.
- *   A batch that changes `tools/reference_julia` also starts `inventory_refresh.ts` in the background
- *   once it has landed, to measure the inventory's export again and open it as a PR (#3292).
+ *   A batch that changes `tools/reference_julia` also starts `corpus_nightly.ts` in the background
+ *   once it has landed, to measure the corpus map again without waiting for the night (#4028).
  * - **unhold** takes the `in-batch` label off PRs that leave a batch unmerged (a bounce, a split).
  *   Another author's branch (outside `crutcher/a469d9/`) is never rewritten: its PR lands alone, as it
  *   stands, its batch fixups pushed onto its head as a fast-forward, the squash pinned to that head, and
@@ -442,11 +442,11 @@ function main(argv: string[]): number {
     }, git(run, ROOT, "rev-parse", tested!), plan);
     if (ok) for (const [, shas] of plan) for (const c of shas) appendFileSync(LEDGER, git(run, ROOT, "log", "-1", "--format=%s", c) + "\n");
     if (ok && newReference) {
-      const log = join(ROOT, "build/inventory-refresh.out");
+      const log = join(ROOT, "build/corpus-nightly.out");
       mkdirSync(dirname(log), { recursive: true });
       const fd = openSync(log, "a");
-      spawn("bun", [join(ROOT, "tools/typescript/src/inventory_refresh.ts")], { cwd: ROOT, detached: true, stdio: ["ignore", fd, fd] }).unref();
-      out(`the reference Julia changed: the inventory's export is measured again in the background, and opened as a PR (#3292; log ${log})`);
+      spawn("bun", [join(ROOT, "tools/typescript/src/corpus_nightly.ts")], { cwd: ROOT, detached: true, stdio: ["ignore", fd, fd] }).unref();
+      out(`the reference Julia changed: the corpus map is measured again in the background, and opened as a PR (#4028; log ${log})`);
     }
     // Each merged PR's hold ends; one left open stays held until the lane says otherwise (`unhold`).
     for (const [n] of plan) if (hub.pr(n).merged) { const e = hold(run, ROOT, REPO, n, false); if (e !== null) out(`  ${e}`); }
