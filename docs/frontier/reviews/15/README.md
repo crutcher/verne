@@ -37,14 +37,14 @@ f(n) = n == 0 ? 0 : f(n - 1)
 |---|---|
 | [A. The claim](#a-the-claim) | 1–9 |
 | [B. Cells, types, versions, addresses](#b-cells-types-versions-addresses) | 10–21, 102, 103 |
-| [C. Passes](#c-passes) | 22–29, 106 |
+| [C. Passes](#c-passes) | 22–29, 106, 109 |
 | [D. The machine and other engines](#d-the-machine-and-other-engines) | 30–37, 99 |
 | [E. Fast code, known inputs, and proposals that nobody has to trust](#e-fast-code-known-inputs-and-proposals-that-nobody-has-to-trust) | 38–45, 104 |
 | [F. Methods, `Base`, and functions we don't know](#f-methods-base-and-functions-we-dont-know) | 46–52 |
-| [G. Reuse after a change](#g-reuse-after-a-change) | 53–56 |
+| [G. Reuse after a change](#g-reuse-after-a-change) | 53–56, 107 |
 | [H. A laboratory for differences](#h-a-laboratory-for-differences) | 57–61, 101 |
 | [I. Bindings](#i-bindings) | 62–67 |
-| [J. Numbers](#j-numbers) | 68–71 |
+| [J. Numbers](#j-numbers) | 68–71, 108 |
 | [K. Tasks](#k-tasks) | 72–78, 100 |
 | [L. The walk and the tools](#l-the-walk-and-the-tools) | 79–84, 105 |
 | [M. Theory that we may need](#m-theory-that-we-may-need) | 85–93 |
@@ -88,7 +88,7 @@ f(n) = n == 0 ? 0 : f(n - 1)
   doesn't hold.
 - **Depends on.** #3908, #3915.
 
-### 3. What an observer can see, in order — *to evaluate*
+### 3. What an observer can see, in order — *first steps*
 
 - **Gives.** A pass names what the rest of the program may look at, and one table says which passes are then right. The table of
   the RFC's decision 4 is its first column.
@@ -96,10 +96,16 @@ f(n) = n == 0 ? 0 : f(n - 1)
   Some of these can't be compared: a program may look at addresses and never use `===`.
 - **Relation.** One for each level; a higher level has fewer related pairs.
 - **Not known.** Whether the levels stay few. If each pass needs a level of its own, a list of conditions is simpler.
+- **A file after a failed write.** With room for four bytes, `println("abcdefgh")` throws. The file holds `abcd`, and our record
+  says that nothing was written (*ran*; #4102).
 - **Proposed.** One rule that keeps the table short: a number in an answer that depends on a cell or on a version is always the
   binding's (#3972).
 - **Smallest experiment.** Give three levels to the statements of a body without calls, and let a function say which level the
   rest of the body needs. Compare what it allows with entry 29's answer.
+- **Result** (*toy*, 268 declarations, and 4,736 states tried). The levels aren't a line. Reading fields and `===` can't be
+  compared; reading and *writing* fields gives `===`: with `y.n = 0; x.n = 1; y.n` one tells whether `x` and `y` are one cell. A
+  question for an address gives `===`, and more once a number can be made a pointer. A foreign answer, room, depth, a backtrace
+  and a global each stand alone. So it's a set of things that one can look at, and not a level.
 - **Depends on.** #4037.
 
 ### 4. What may stand around a replaced part — *first steps*
@@ -144,7 +150,8 @@ f(n) = n == 0 ? 0 : f(n - 1)
   second part's claim has to hold for any rest. The second part also starts from the binding as the first one left it, never
   from a fresh one. And with a higher limit the first command has to end at the same place as before.
 - **Not known.** Whether a user who sets a limit wants the same output at the same limit. Then it's another claim: the output
-  uses no more steps *and* tells the same at each limit. Also: what a run that Verne refuses may have told before.
+  uses no more steps *and* tells the same at each limit. And a refused input: today any output passes for it (*proved* for a
+  refusal at the first statement, about #3908's branch; #4053).
 - **Smallest experiment.** State the stricter claim, and see which of our passes already meet it.
 - **Depends on.** #3118, #3908.
 
@@ -161,8 +168,10 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **There is.** When a body ends (#3942). That output appears only if the input gets there (the third part of the claim). For a
   program that prints for ever: silent steps may be added or left out between two prints, if they are finitely many, and no
   silent loop can stand for it (*toy*).
-- **Not known.** Whether #3908 refuses this example: its rule speaks of what is told, and an ending tells nothing. Also whether
-  the maps found for longer and longer cuts are one map in the end, which a claim about the endless run needs.
+- **Not known.** Whether #3908 refuses this example: its rule speaks of what is told, and an ending tells nothing.
+- **Result: there may be no one map for the endless run** (*toy*). The input makes a cell and prints in each round; the output
+  only prints. After n rounds "k goes to k + n" fits. Any fixed map sends the output's first number to some cell of the input,
+  and that one then can't be dropped any more. With pairs (20) there's one for all: the empty set.
 - **Smallest experiment.** The example, against #3908's definition. If it passes, write down the missing half: "the output ends
   only if the input does".
 - **Depends on.** #3908, #3942.
@@ -187,8 +196,15 @@ f(n) = n == 0 ? 0 : f(n - 1)
   log and not the first one's.
 - **Two ways.** The step proof carries along "new cells go beyond all that the input had", as #3963 does inside one loop
   (*read*). Or the joined map is found afterwards from the finite log: keep what's used, and move the rest up.
-- **There is.** *Toy*: the second way works if the log names only cells that exist. If it may name others, two logs can each fit
-  a map and have no common one.
+- **Result: both ways are proved** over the evaluator (on a branch whose tests still wait for their turn; #4044). The rule needs
+  one inequality: the output's next cell goes at least to where the input's next cell will be. To carry it along takes about 30
+  lines for a pass that has it at hand; to find it in the log takes 54 and a proof about what the log names. If a log may name
+  cells that don't exist, two logs can each fit a map and have no common one.
+- **The way back needs the way there.** "The output ended, so the input ended" gives no related states. So one takes the input's
+  end, goes forward from it, and plays both first commands again with the larger limits. The second command's proof has to allow
+  the depth that the first one needed.
+- **To check a join, one number for each dropped cell is enough** (*toy*): the place i with f(i−1) < h < f(i). Then no number of
+  the output goes to h, now or later. That's two looks at the map instead of a proof about all numbers.
 - **Also.** A map made from a finished record is good for that record. It mustn't be used to go on with the run.
 - **Smallest experiment.** #4044 for the lemma, #4040 for two fixed commands.
 - **Depends on.** #3915, #3963.
@@ -238,6 +254,10 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **Gives.** A pass may drop a call that made the first `Tuple{Int}`.
 - **Example.** The input makes `A`, then `B`, then finds `A` again. The output makes `B` first and then `A`. The map swaps them,
   so it doesn't keep any order.
+- **No map that's fixed beforehand will do** (*proved* over the evaluator's `define_defs`, outside the build). The output's
+  table holds the signature of `f()` already, the input's doesn't. If the program now defines `f()`, its signature has number 1
+  on both sides; if it defines `f(x)`, 1 in the input and 2 in the output. So the map can only be chosen once the call is known:
+  it grows (decision 7).
 - **Three ways.** Allow only calls that make no new type. Or make the dropped types anyway. Or carry a map.
 - **Not known.** How often the first way would do in real programs. What the walk through subtyping costs. Whether a longer
   table can make a search give up that succeeded before. A map of types says nothing about size: a number may fit into its
@@ -310,10 +330,16 @@ f(n) = n == 0 ? 0 : f(n - 1)
   that runs as a whole (37). Or say that a pass may *change* addresses, since two runs of Julia differ there too: then the claim
   becomes "for each binding of the output there is one for the input", questions can be dropped, and a test can't compare the
   printed bytes any more. Holes are entry 18.
+- **One list for a file and all that it includes,** there and back: `include` changes the file, and the addresses go on.
 - **Two more ways.** A regime in which no program makes a pointer from a number. Then a cell whose address nobody has can't be
   found. Julia allows it, so this would be a mode and not the language.
 - **Until #4000, a finer check** for one given number `k`. It means the same on both sides if its region lies before the dropped
   cell's, or past the last cell of the input. The second half is good only until the next cell is made.
+- **Comparing two lists of addresses** (*toy*). Asking for each pair of cells, from the start each time, isn't enough once a
+  guessed number keeps a place: after a guess of 3 × 2^32, three cells get places 1, 2, 4 and not 1, 2, 3, and each pair still
+  agrees. One question for each cell, in one sweep, decides all later questions, if both lists already know the same cells.
+  Where it isn't known which names mean one cell: each name alone from the start and one sweep told as many starts apart as all
+  orders together, for all 12,672 that were tried (*ran*, not proved).
 - **Smallest experiment.** #4000's own.
 
 ### 18. Holes in the numbering — *first steps*
@@ -346,6 +372,8 @@ f(n) = n == 0 ? 0 : f(n - 1)
 
 - **Gives.** Freedom in how cells are numbered: a binding may grant any new number (#3669), and a pass may exchange two `new`s.
 - **Relation.** A set of matched pairs, each number at most once on each side. New pairs are added when both runs make a cell.
+- **For an endless run it may be the only way:** there's a program for which every cut has a map and all cuts together have none
+  (7).
 - **There is.** *Toy*: one relation of pairs covers a deleted statement, a kept one, and two `new`s that change places.
 - **Not known.** The price in the walk. A map gives an equation, `value of the output, renamed = value of the input`, and
   `grind` lives on those. With pairs each lemma is a relation. `apart` changes its meaning too: a later number needn't be
@@ -355,15 +383,24 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **Smallest experiment.** The script's ten hardest lemmas, once with a map and once with pairs. Count what AnTT accepts.
 - **Depends on.** #4038. It's #4045, and it has to be answered before the walk for cells, which comes after #3669.
 
-### 21. Finding every root; moving and collecting cells — *to evaluate*
+### 21. Finding every root; moving and collecting cells — *first steps*
 
 - **Gives.** A collector, or a heap that moves its cells, proved invisible.
 - **Statement.** Whatever a run can still read hangs on a finite list of roots: slots, results, waiting callers, globals,
   exceptions being handled, a question that hasn't been answered, values that the binding holds.
 - **Relation.** Moving changes only the place behind a number, and the number stays. Collecting removes cells that no root
   reaches. That differs from a pass: no question to the binding goes away.
-- **There is.** RFC 03 (#945) keeps the collector out of the meaning. #1638 asks for the roots of both evaluators. RFC 02's
-  second version lists what a next move can reach (#3768).
+- **Result** (*toy*, 276 declarations). Moving and dropping are one relation on the cells that can be reached; they differ only
+  when the next cell is made. The list of roots is exact, and each reachable cell is loaded by some program, so no smaller list
+  would do for all programs.
+- **The binding is a root, too.** Under #3915's laws any cell whose address was once given out can be named again later, by a
+  number. So the binding has to say which old cells it can still return. A guessed number that hit nothing holds no cell, and
+  yet it has to be kept: it moves the next address.
+- **Two lengths.** How many numbers were given out, and how many cells are stored. Today one length does both jobs: it gives the
+  next number, the limit, and the check of a number that came back. With the second in place of the first a good pointer is
+  refused.
+- **There is.** RFC 03 (#945) keeps the collector out of the meaning, and since #2881 it belongs behind the binding. #1638 asks
+  for the roots of both evaluators. RFC 02's second version lists what a next move can reach (#3768).
 - **Not known.** Whether a pointer made from a number reaches a cell that no root does. If a program can guess its way to a
   cell, "unreachable" isn't enough. And a collector makes room, so a program that ran out of memory may now succeed.
 - **Smallest experiment.** A function that lists the roots of a state, and a proof that a run gives the same if every cell
@@ -401,6 +438,13 @@ f(n) = n == 0 ? 0 : f(n - 1)
 
 - **Gives.** The first pass proved for every program, from parts that exist one by one.
 - **Example.** `x + 1` on two `Int64`, with nobody reading it.
+- **Result** (*proved* for every program, process and list of method bodies, on #3963's branch and outside the build). An unused
+  `+` on two literal `Int64` just before a literal return is replaced by a statement that stores `nothing`. The two runs are
+  *equal* at each depth and number of steps, cut or not, up to the bodies. So `Passes` follows with the map that changes
+  nothing, and decision 1 wasn't needed.
+- **What it leaves out.** Really deleting the statement: then steps and places move, and jumps and handlers with them. Operands
+  that aren't literals. A use further away, on one branch only.
+- **Refuted on the way:** dropping `div(1, 0)`, and dropping `41 + 1` before a branch where one arm reads it.
 - **Smallest experiment.** #4036.
 
 ### 23. A handler around code that can't throw — *to evaluate*
@@ -428,6 +472,13 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **Three claims, and none gives another.** The state grew in the way that the stored run says. The stored answer matches the
   one that the call would give. The answer may stand at this place in this program.
 - **There is.** `computed-ahead` for the same start (#3942). `consistent` as a plan (#3918).
+- **What a stored answer may have read** (*ran*: 20 small programs, on both builds). The arguments; a field, also through
+  another name; a global; the layout of a type (two types with one name have sizes 1 and 8); which method, two calls down; that
+  there was *no* method; the own version and the newest one; what the host said; the limits. Neither a field nor a global moves
+  the version when it changes.
+- **A trace that nobody looks for.** The first look at a new tuple type puts it into the table. Without that call the next type
+  gets another number. A guess from reading the code: a foreign call may be shown that number, so such a call isn't "without a
+  trace". It's a test for #3919.
 - **Not known.** What counts as "reads": methods found, globals, fields, types made on the way. For each there's a change that
   has to make the stored answer invalid (53).
 - **Smallest experiment.** One call, two real starts that differ in a global that it doesn't read and in the number of cells,
@@ -442,15 +493,17 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **Counterexamples to keep.** A function that counts its calls. One that throws only the second time. A loop with no round at
   all: moved out, the call happens where it didn't.
 - **Not known.** Whether "effect-free and consistent" (#3911, #3918) gives it directly. It should.
-- **Smallest experiment.** From these two marks, a proof that the second call can go. Then the loop, which needs "at least one
+- **Smallest experiment.** From these two facts, a proof that the second call can go. Then the loop, which needs "at least one
   round", or a call that can't throw and ends.
 - **Depends on.** #3911, #3918.
 
-### 26. Inlining — *to evaluate*
+### 26. Inlining — *first steps*
 
 - **Gives.** #1711: the body in the place of the call.
 - **Relation.** One run has a waiting caller more, over exactly this stretch. Cells and exchanges are the same, if the body is
   copied as it is.
+- **Two callers in one frame** need two records of dropped callers. With room for one place each, a call dropped inside the
+  inlined body and one dropped outside need one each; one shared record loses the older (*toy*).
 - **Not known.** What a backtrace shows, which version the body sees, what a type parameter of the method becomes, how the depth
   counts. A return in the body becomes a jump, and a handler in it has to be closed there.
 - **Smallest experiment.** A body without calls and with one `return` put into one caller: the same end state, with the caller's
@@ -480,7 +533,7 @@ f(n) = n == 0 ? 0 : f(n - 1)
   three.
 - **Depends on.** 11 for the proof, #4043 for the pass.
 
-### 29. What the rest of the program still needs — *to evaluate*
+### 29. What the rest of the program still needs — *first steps*
 
 - **Gives.** The condition of a pass, computed before the run. Walking backward from the end, each place says what may still be
   asked for: this result, this field, an address, how many more cells.
@@ -498,7 +551,35 @@ f(n) = n == 0 ? 0 : f(n - 1)
   is "everything". What's left then? First-asked addresses take away the most common reason (17).
 - **Smallest experiment.** A body without calls. A proposed table of needs, a checker that looks at each place and its next
   places, and a proof: what the checker accepts is enough for the claim. Then try all small bodies against a direct search.
+- **Result for local variables** (*toy*). Going backward, keep every exchange with what it needs, take both arms of a branch,
+  and drop a silent assignment that nobody needs. If two starts agree on what's needed at entry, the exchanges are the same, and
+  so is all that was asked for at the end. For the two cells above one fact is needed at entry: whether they're one.
+- **Where a use hides** (*ran*): `@isdefined x`, a handler that reads the old value, and a conversion in `x::Int = Source()`
+  that prints although its result is dropped.
 - **Depends on.** #4043 for the checker, #3914 for its forward half, and #3706, a table of what can be true at each place.
+
+### 109. What's known about a body after a pass — *first steps*
+
+- **Gives.** Facts such as "doesn't throw", computed once, that a pass doesn't throw away. #4054's design asks for it by the
+  name `Sound-passes`: without it, a rewritten body costs all its callers their facts.
+- **Example.** `f() = (1 + 2; 7)` and `g() = f()`. `g` doesn't throw. A pass rewrites `f`. Is that still known?
+- **Three cases.**
+
+| The pass | Which facts stay |
+|---|---|
+| Its runs are **equal** at each depth and number of steps, up to the bodies | all that speak of runs, by one lemma |
+| Its runs are **related** (decision 1) | those that a finite run breaks by its ending or by an exchange: "doesn't throw", "tells nothing". "It ends" by the first part of the claim. Not "keeps the heap" or "same answer again" |
+| Any | none that name a place in the code, such as tail calls: these need the map of places, and a proof about the code |
+
+- **Result** (*proved*, on #3963's branch and outside the build). For the pass of entry 22: if no body throws, at any depth and
+  number of steps, then no rewritten one does. The lemma holds for each fact that reads only the result, the process and the
+  binding's state. The second row is an argument and not yet a proof.
+- **Counterexample to keep.** With `Passes` as it is, the second row is false. If Verne refuses the input, any output passes
+  (#4053), and a refusal isn't a throw. So the input "doesn't throw", and the output may.
+- **Where it can go wrong.** `Passes` speaks of one start, and a fact of every start. A fact about `g` also depends on the
+  bodies that it calls, so it can't be stated of `g`'s code alone.
+- **Smallest experiment.** #4105.
+- **Depends on.** #4054, #4053, #3963.
 
 ### 106. A whole call that only the input makes — *to evaluate*
 
@@ -527,6 +608,11 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Not known.** Whether it also carries a claim about the state that a pass leaves behind, for the run that the binary makes.
 - **Next to it.** The evaluators for trees, which are to make the same exchanges as the machine (#4001).
 - **Also.** Count the lines: a proof carried over from the recursion against one on the machine itself.
+- **Result** (*proved*). The theorem of entry 22 speaks of the machine's run, and its proof goes by the recursion: #3963's
+  `run-rooted` brings it over in one place, and no statement is looked at twice. The dead cell of #3908's branch comes over in
+  two lines.
+- **What doesn't come over:** the last frame, the waiting callers, the state at a cut, the backtrace, and whether it was the
+  steps or the depth that ran out inside a call.
 - **Smallest experiment.** #4036's theorem, moved to the machine, without a second look at any statement.
 - **Depends on.** #4036.
 
@@ -538,6 +624,10 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Where it can go wrong.** A cut between a question and its answer. A cut after a failed write, before the handler. A cut
   while an exception looks for its handler. Serving an answer costs no statement, so turns and steps count differently.
 - **There is.** The listener, and `turn` on `main`. That RFC 02's answers don't depend on where a run pauses is decided.
+- **Result** (*proved* for the evaluator's own listener, for all `a` and `b`, outside the build). Go on after `a` only from a
+  quiet pause. Going on from an event runs past it, and with `a = 0` the second part has to start as if nothing had been looked
+  at. A cut between a question and its answer keeps the question. A caught failure of a write still pauses. An exception finds
+  its handler within one turn, so there's no cut in between. For #3024.
 - **Not known.** Whether a host may change its own state in the pause. Then it's another claim. What the host may do next in a
   pause is entry 99.
 - **Smallest experiment.** The statement for all `a` and `b`, with the four cuts above as programs.
@@ -548,6 +638,11 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Gives.** The frame of RFC 10: a stretch of a run replaced by its result.
 - **Relation.** The same state at both ends of the stretch, with the k steps counted. In between, one run is ahead.
 - **There is.** Proved on #2917's branch for the listener and for whole runs, if each jump is right (*read*).
+- **Result: checking by running** (*proved*, over #3908's and #2917's branches, outside the build). A table of stretches is
+  right exactly if, for each entry of length k, the listener with it and the one without agree after k and after k + 1 turns,
+  under a binding that refuses everything and marks that it was asked. That includes a call inside a `try`, and an entry that no
+  longer fits into the limit. → #4108.
+- **An entry depends on the room for callers.** The same call returns 7 with one place left and overflows with none.
 - **Counterexample to keep.** A stretch in which a write fails and the failure is caught. The end state looks as if nothing had
   happened, and the binding saw a write. So "silent" is said of the exchanges and not of the end state.
 - **Not known.** A stretch that makes a type, or a cell. A large step inside another. A loop as one large step, with k known
@@ -556,10 +651,12 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Smallest experiment.** One row at limits k − 1, k and k + 1, inside a caller that catches.
 - **Depends on.** #2917, #2922.
 
-### 33. Fast code that has to ask something in the middle — *to evaluate*
+### 33. Fast code that has to ask something in the middle — *first steps*
 
 - **Gives.** Fast code for functions that print, make cells or call C.
 - **Relation.** Not one stretch but a chain: silent up to the question, *the same question*, the real answer, silent again.
+- **The first half is there** (*proved*, outside the build): a stretch may end with the question put and not yet answered. The
+  listeners needn't change. → #4108.
 - **Not known.** What the fast code holds while it waits. If the answer is a refusal, the slow run throws from a certain place,
   and the fast one has to throw from the same.
 - **Smallest experiment.** A stretch with one `println` in it, answered once with yes and once with no.
@@ -573,6 +670,15 @@ compared by whole runs; no run changes its engine on the way (#3768).
   ones a record of the last few is kept, for the backtrace. The input may take several returns where the output takes one.
 - **Where it can go wrong.** A handler that waits in the caller. Work after the call. An exception that's being handled. A type
   parameter that's still needed. One run reaches the depth limit and the other doesn't.
+- **A value handed over in a local variable** isn't safe yet: if the frame has fewer places than the body says, the write is
+  lost and the read throws, where a tail call would have given the value (#1695; *read*). What helps: the code is well formed,
+  and the frame has at least as many places as it says. Then every marked end hands the value on (*toy*, over the walk's own
+  definition). #4004 leaves local variables out until that's proved.
+- **Result for runs that are cut** (*toy*, 318 declarations). No pair of limits need give the same record: with a budget of four
+  steps for each call, the short stack writes three times, and the long one writes no times or four, whatever its budget. So the
+  records are covered and not equal. What does hold: the long one at depth d + t and t + C steps covers the short one at depth d
+  and t steps, with one C for all silent ends of bodies. For runs that end, value or throw, exchanges and the binding's state
+  are equal.
 - **There is.** RFC 13, decided, and the plan of #1697, with a simulation and a claim about the printed trace. `tail_at` decides
   which calls qualify (#1695), and that nothing but the value is left to do after such a call is in work (#4005).
 - **Smallest experiment.** #4041: the same relation of callers for a tail call and for an inlined body.
@@ -623,6 +729,8 @@ compared by whole runs; no run changes its engine on the way (#3768).
   go only because the file is known to its end.
 - **At the prompt more is seen.** Each command's answer is shown there, and a file shows only what it prints. `C(1)` alone on a
   line is dead in a file and visible at the prompt. So #4037's table needs both.
+- **Lowering reads the state, too:** which names are defined, and as what. So the next statement, lowered from two related
+  states, has to give related code. #3908 leaves that out (*read*).
 - **Bodies belong to the state.** A later command may call any method, and some of them were rewritten. So two related states
   also have tables of methods in which each rewritten body belongs to its old one.
 - **Smallest experiment.** #4040. Then a file with three commands, where the second one defines a method.
@@ -660,6 +768,11 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Where it can go wrong.** What is computed beforehand would have thrown, or printed, at another time. A method that was found
   beforehand isn't the one that's found now. The check itself changes the state (it finds methods, and that can make types). The
   check comes too late. Once something was told, there's no way back to the general program.
+- **When the check runs.** Once, after the arguments are evaluated. In `f(r[], advance(r))` a miss keeps what `advance` did, and
+  the ordinary call gets the first value as it was then (*toy*; *ran*).
+- **The same method isn't the same call.** While an argument is evaluated, a new method for something inside `f` can appear.
+  `invokelatest(f, …)` sees it, the ordinary `f(1)` after it doesn't, and `f`'s own method is the same each time (*ran*). So the
+  special code belongs to a method *in a version*.
 - **Not known.** How much is left after #3919 and RFC 10. Perhaps this is only both of them in turn.
 - **Far.** The same statement about `eval` itself: its first input is the program. `eval` made special for one program is that
   program, compiled.
@@ -684,6 +797,14 @@ compared by whole runs; no run changes its engine on the way (#3768).
   it; for a stretch where only one side moves, a number that falls.
 - **It has to refuse.** A step to a handler that was left out. A fact about a method that has changed since. Two reasons that
   rest on each other. A stretch where one side waits for ever. Code that isn't the code that runs.
+- **What a row owes.** The checker looks at the two instructions itself. Every answer that they can get has to lead to a checked
+  row, or both runs end alike. And between two uses of a row *both* sides must have moved; else a silent loop would explain a
+  `return` (*toy*).
+- **Two tables in turn.** Their rows can be joined over the middle program: 9 and 7 rows became 7. On a loop that prints, the
+  join lost two steps that were needed, though the second table changed nothing. So a join is checked again, and if it fails,
+  both tables stay (*toy*).
+- **What it relies on, the checker can list itself,** also a call behind a step that was skipped, and one that has *no* method
+  yet (*toy*).
 - **Later uses of the same form.** "The rest never asks for an address", "at most k cells more": tables that a search finds and
   a checker reads (29).
 - **Not known.** Whether a checker for *our* passes is much smaller than the passes themselves. It gets useful with the third or
@@ -719,7 +840,7 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Smallest experiment.** Integer expressions from one body, five rules, the chain given to the checker.
 - **Depends on.** 40, 42.
 
-### 44. Which steps belong together — *to evaluate*
+### 44. Which steps belong together — *first steps*
 
 - **Gives.** Loops with another number of rounds, a loop that's unrolled, two loops made one.
 - **Example.** `for i in 1:4; s += i; end` against two rounds that add two numbers each.
@@ -728,14 +849,19 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **There is.** One body against one body, with statements dropped (#3963). In a small machine: both move together, or either
   one alone and silently, as long as a number of its own falls; then every cut of one run has a partner in the other (*toy*). A
   bound on how many steps the partner needs isn't part of it, and #3908 wants one.
+- **An output that needs more steps in each round** falls out of #3963's rule, which asks for a step of the input's for each of
+  the output's. It doesn't have to (*toy*): compare the two only at chosen numbers of steps, as long as there's always a later
+  one. The rest follows if records only grow and an ending stays. → #4106.
 - **Not known.** Who chooses the pairing. A person at first, then the reasons in 40.
 - **Smallest experiment.** The unrolled loop, with a claim at the start of each second round.
 - **Depends on.** #3963.
 
-### 45. A checker that says what it couldn't show — *to evaluate*
+### 45. A checker that says what it couldn't show — *first steps*
 
 - **Gives.** Instead of "no": the first place where the two part, what would be needed there, and a small program that may show
   the difference. It's an error message for whoever wrote the pass, and a test case.
+- **For a kept statement** the reason is a path: from the value that's written to the first use that counts (*ran*, in a small
+  checker). Dropping the statement needs that no such path exists.
 - **Not known.** Whether the first gap is the useful one.
 - **Smallest experiment.** For #4043's checker: on each refusal the pair of places and the missing fact. Try it on the five
   planted mistakes of our toy.
@@ -797,6 +923,9 @@ compared by whole runs; no run changes its engine on the way (#3768).
 | a fast copy of a wrong method | yes | no |
 | a corrected method | no, at the places that were wrong | yes |
 
+- **An example where the two part each time.** Search for `"a\xce"`, a broken string, in `"aα"`. rc2 finds it, in the middle of
+  the `α`. Our repaired build doesn't (case 0013). A search byte by byte agrees with rc2 on all 32 texts tried, and one by whole
+  characters on two (*ran*).
 - **There is.** #3905 has the stages for proofs about `Base`'s source. ADR 1: a proved Julia bug is corrected in Verne.
 - **Not known.** How to write down what a correction changes, so that the third claim, "nothing else", can be proved.
 - **Smallest experiment.** One corrected method with three theorems: right everywhere; the same outside a named set; different
@@ -818,6 +947,8 @@ compared by whole runs; no run changes its engine on the way (#3768).
   and yet it's another function.
 - **Relation.** Both call `p` with related arguments, in the same order, from related states. Then, and only then, `p` gives
   related answers and leaves related states. `p` itself is unchanged code, so this is the walk (79).
+- **When the eager search is the same after all:** exactly if no element gets a yes before another one is asked (*toy*). And an
+  equal end isn't enough: what differed on the way may have been overwritten. So the two are compared after each element.
 - **Three claims that differ.** Some match is found. The same search is done. A repeated question may be left out.
 - **Not known.** A `p` that is itself changed by a pass, or that comes from the outside. One whose answer isn't a `Bool`, or
   that has no method for the second element: then both searches have to fail in the same place. A `p` whose answer depends on
@@ -830,7 +961,16 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Gives.** Proofs about a chain of calls that don't fall apart into cases that can't happen.
 - **Example.** A search stops at 1 or at 2, and each time leaves other types behind. Two separate facts, "1 or 2" and "one of
   these two states", allow four combinations. Two of them never happen.
-- **There is.** #3704 met this with real methods of `Base`.
+- **Another.** `p` holds a ticket. It may answer yes and spend it, or answer no and keep it; asked without a ticket, it throws.
+  From "yes or no" and "spent or kept" by themselves, "no, and spent" can't be ruled out, and then the next question would
+  throw.
+- **How to say it.** One promise about four things: the element, the state before, the answer, the state after. After a yes the
+  caller gets the place and that state. After a no the search goes on from that state. After a throw the handler gets it.
+  Nothing is lost that way, if `p` may count its calls, and nothing has to be known about elements after a sure yes (*toy*).
+- **The same promise isn't the same search.** Three methods for `p` keep it and stop at 1, 2 and 2 (*ran*). To replace one by
+  another, more has to be equal: here, the answer to the first question.
+- **There is.** #3704 met this with real methods of `Base`. In #3963's rule for a call the caller has to go on from *any* two
+  results that fit together, and isn't told which runs they came from (`calls-follow`; *read*). #4100 hands it those runs.
 - **Not known.** How many states two searches in turn have. Combining alone doesn't keep the number small.
 - **Smallest experiment.** Two searches in turn: "it stopped at i, and then this state". Count the cases with and without.
 - **Depends on.** #3704.
@@ -855,12 +995,14 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **What an edge says.** Not "depends on `g`" but *which promise of `g`* was used. If `g` promised "1" and now only promises "an
   integer", a caller that needed an integer can stay.
 - **Who may say what.** A tool without a proof may write a report, or guess what is worth proving. Only a proved fact may take a
-  check away. And a stored answer is data that the program uses, while a mark is gone when it runs. So the two are kept apart.
-- **There is.** On `main`: a mark for each body (#3929), which holds in a version if every reading of its proof finds there what
-  it found (#3938). Planned: marks for given argument types, and readings that notice *every* change (#3952).
+  check away. And a stored answer is data that the program uses, while a fact is gone when it runs. So the two are kept apart.
+- **There is.** On `main`: facts for each body ("marks", #3929), which hold in a version if every reading of the proof finds
+  there what it found (#3938). Planned: facts for given argument types, and readings that notice *every* change (#3952).
 - **Where it can go wrong.** A change two calls away. A new `using` that makes a name mean two things. A global that had no
   value and now has one. A field that changed in place, with no new version. Facts that rely on each other in a circle: each
   looks fine, and none is proved.
+- **A constant that names a cell** never gets a new value, and what's in the cell changes all the same, also through another
+  name (*ran*). So a proof may use *which* cell it is. What's in it needs evidence of its own.
 - **Not known.** What looking costs against computing again.
 - **Smallest experiment.** Three functions in a chain, one promise on each edge, the five changes above.
 - **Depends on.** #3952, #3914.
@@ -896,6 +1038,43 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Smallest experiment.** For a session with a hundred definitions: how many facts each of the three forgets.
 - **Depends on.** 53.
 
+### 107. Another method wins, and the caller's proof stays — *first steps*
+
+- **Gives.** After `k` got a new body, `g` isn't proved again. Only what `g`'s proof needs from `k` is.
+- **Example.**
+
+  ```julia
+  k(x::Int) = 1
+  f(x::Int) = k(x)
+  g(x::Int) = f(x)
+  gate(x::Int) = g(x) == 1 ? 1 : error("gate")
+  k(x::Int) = x
+  gate(0)               # was 1, and now it throws
+  ```
+
+  With the new `k`, `g` still gives an `Int` and still doesn't throw, in rc2's own inference too (*ran*). `gate`'s proof had
+  used that the answer is 1.
+- **The rule.** The caller's proof is made once, for *every* callee that keeps a list of promises. If it goes through, the list
+  is complete. After a change, two things are looked at: the same body of the caller is found, and the new callee keeps the
+  promises (*toy*).
+- **What inference forgets today.** Its stored answers for `f` and `g`, in rc2 (*ran*):
+
+  | A new method `k` | an `Int`? | 1? | doesn't throw? | forgotten |
+  |---|---|---|---|---|
+  | for `String`, or for `Any` | yes | yes | yes | none |
+  | gives back `x` | yes | no | yes | both |
+  | throws at 0, else 1 | yes | yes | no | both |
+
+- **In a circle.** `a(x) = b(x)`, and `b(x) = iszero(x) ? 1 : a(0)`. Put a throw in place of the 1. "`a` is safe if `b` is" and
+  "`b` is safe if `a` is" both hold, and both functions throw (*ran*). So a group is proved together, step by step: a call may
+  use the claim only for fewer steps (*toy*).
+- **How to test it.** Ask for each stored fact itself, at every depth. A test of what `gate` gives never asks for the fact about
+  `g`; one with three nested calls misses a throw in the fourth (*toy*).
+- **Not known.** Whether the promises are cheaper to prove than the caller. Methods that are ambiguous, cells that are read,
+  answers of a binding.
+- **Smallest experiment.** #4101.
+- **Depends on.** 53, #3952, #3914.
+
 ## H. A laboratory for differences
 
 ### 57. Two Julias, with a record of the places that were reached — *first steps*
@@ -905,23 +1084,42 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Relation.** None is needed up to the first such place. The runs are one run.
 - **There is.** A direct comparison of the two builds, which found eight lost answers that no test had seen (#3969). The lemma
   (*toy*), and the programs of decision 8 and entry 49 as examples that do change (*ran*).
+- **Result** (*ran*). 25 changed methods from our repaired build, loaded into plain rc2 beside the old ones, and 184 small
+  programs. 46 got a note. The output of 40 changed, and all 40 were among the 46. For that the record had to look through
+  functions that only hand a call on: `mod2pi(-1f-10)` changes one step further down, and without that step it was missed.
+- **When a clean record lies.** `nextpow(1.1, 17.449402268886452)`: the copy of the new `nextpow` still called the old `^`, and
+  nothing differed. The repaired build gives 19.194342495775096 (*ran*). So what a copy calls has to be the new one, too, or the
+  place counts as *not covered*.
+- **It finds the first difference and no later one.** In
+
+  ```julia
+  r = rem(UInt8(nextpow(2, 3)), 0x03, RoundUp)
+  r < 0 ? nextpow(2, Int8(65)) : 0
+  ```
+
+  only the repaired build makes the last call, and that one throws (*ran*).
 - **A second condition, on the old run alone.** If every repaired method that the old run calls was right there, the caller
   keeps its state and all it told (*toy*, for methods without effects of their own). It says which calls to look at, and a
   caller that hides the difference can't hide it from a comparison of calls.
 - **Not known.** What a "place" is when the repair is in lowering or in C and not in a method. For methods with effects: the
   record of a call has to hold the version, the body, the arguments and who else holds them, what it changed, what it asked, and
   whether it returned or threw.
+- **Each repair alone, too.** With only the `^` inside `round` repaired, 1,104 right answers were lost and 1,715 won. With both
+  repaired none was lost (*ran* by the reading; #3956).
 - **Also.** With several repairs, every combination is compared with the original.
 - **Smallest experiment.** #4042: one repaired method, and a build that notes when its answer differs.
 - **Depends on.** Nothing in `eval`.
 
-### 58. The first place where two runs part — *to evaluate*
+### 58. The first place where two runs part — *first steps*
 
 - **Gives.** Not "these two outputs differ" but "here, in this call, the first exchange differed, and these two states led to
   it".
 - **How.** Both runs record what they ask and are told. Walk along both until they part; then make the program smaller while
   they still part in the same place.
 - **There is.** Runs as plain data: a failure opened elsewhere and walked backward (#2705). Verne records its exchanges.
+- **Also for a right pass:** the smallest budget at which the two records differ. For a dead cell that's 3 turns: the input has
+  asked for its cell and is cut, the output has returned 7 (*proved*). A good first case for a test that names the clause of
+  `Passes` it's about.
 - **Not known.** Whether the first difference is the cause. After a dropped cell all numbers differ, so the record is read
   through the map.
 - **Also.** For a proof that got stuck, a table of both runs: place, limits, depth, record, handlers, map, and why this step was
@@ -971,6 +1169,8 @@ compared by whole runs; no run changes its engine on the way (#3768).
   that only asks "is it a number, and not zero?" sees 18 of these.
 - **How.** For each place where two builds are known to differ, the generator has to reach it, and the answer is compared before
   a caller sees it. As a check from outside: a right answer by a third way, such as the grammar.
+- **One part of an answer.** For `cis(complex(Int16(0), typemin(Int16)))` plain rc2 has 0 in the real part and infinity is
+  right. A test that looks only at the imaginary part passes on both (*ran*).
 - **A test can hide it as well,** if it expects our own answer where plain Julia is right (#3955).
 - **Smallest experiment.** #4052: the 70 texts, both builds and Verne.
 - **Depends on.** Nothing. Verne's own answer waits for #3667.
@@ -983,8 +1183,12 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Statement.** If two bindings agree on each question that the first run asks, the runs are the same.
 - **There is.** A run that asks nothing is the same under every binding (#3942). A program that asks for no pointer's number is
   the same under both ways of numbering addresses (`same-run`, #3963; both *read*).
-- **Not known.** Bindings with other states inside. Then "agree" has to hold after each answer too, and a failed write counts as
-  an answer.
+- **Result** (*proved*, 250 declarations, on the evaluator's equations for control as #3942's branch has them, with the
+  machine's operations as parameters; not yet over the crate's own files). Go through the first run's record, starting from the
+  other binding's *own* state. If it gives the recorded reply to each question in turn, its run has the same record, ending and
+  machine, and it's left where those replies lead it. The other way round as well: runs with the same record had the same
+  replies. Limits and failed writes are in. What the two would say to questions that nobody asks doesn't matter. → #4103.
+- **Not known.** The same for two runs whose cells have different numbers: then the questions match only up to a map.
 - **Smallest experiment.** A program that prints only in one branch, under a binding that prints and under one that refuses.
 - **Depends on.** #3963.
 
@@ -1008,6 +1212,8 @@ compared by whole runs; no run changes its engine on the way (#3768).
 - **Gives.** What was computed while compiling, with a host that only listens, holds in the real run.
 - **Relation.** 62 and 24 together: another binding *and* another start.
 - **There is.** `folded-anywhere` for runs that asked nothing, from the same start (#3942; *read*).
+- **For a run that asked** the rule in 62 says it. But a reply that matches lets one *play back* an exchange and never leave it
+  out. Two reads from a stream give 7 and 8. With 7 written in place of the first, the second gives 7 (*ran*).
 - **Not known.** A run that made cells: the real binding has to grant them, and in the same order.
 - **Smallest experiment.** `folded-anywhere` with one cell made and read.
 - **Depends on.** 24, 62.
@@ -1019,6 +1225,9 @@ compared by whole runs; no run changes its engine on the way (#3768).
   the same, step by step, and use up the record.
 - **Example.** The first print fails and the program catches it, the second one works. A replay that only knows the text printed
   gets this wrong.
+- **Result** (*proved*, as in 62). A tape is a binding like any other. And if a reply differs, no stored place to go on from is
+  needed: start the call again, read back the replies that came so far, and then ask the live binding. That's the same as
+  running directly, also with the caller around it. Nothing is written twice, if every effect goes through the binding.
 - **There is.** #2705.
 - **Not known.** A record can also say *when* something came in from outside. Then it needs a clock: entry 100.
 - **Smallest experiment.** The statement for the example, then for all runs by the lift.
@@ -1032,6 +1241,10 @@ compared by whole runs; no run changes its engine on the way (#3768).
   third doesn't.
 - **Where it can go wrong.** The input's choices may be picked to fit the output's. But then the two hosts have to be the *same*
   host, step by step, and not one chosen afterwards.
+- **One yes for each step isn't one for the run** (*ran*). A host that may answer 0 or 1 to each of two questions gives 00, 01,
+  10 and 11. One that chooses once gives 00 and 11: each bit is possible each time, and two runs are lost. So what has to be
+  compared is the whole record (*proved*: "every record of the output is one of the input's" is the same as "its runs are among
+  the input's", for a fixed body).
 - **There is.** Regimes: which answers are allowed (#3687, #3910).
 - **Smallest experiment.** Two binary choices, a pass that keeps both, one that loses one, and the four claims for each.
 - **Depends on.** #3910.
@@ -1058,6 +1271,13 @@ third where the first is asked.
 - **What counts.** The order of operations, one rounding or two (`muladd`), `-0.0`, which `NaN`.
 - **There is.** Proofs for one function at a time, such as `^` with an integer power (RFC 08's review). Our repaired Julia fixes
   one order for `sum` of floats (#3884, #3890).
+- **Result** (*ran* over all 2^32 `Float32`). The addition `x + 0.0` changes `-0.0` and the 8,388,606 signalling NaNs, and
+  nothing else.
+- **And Julia's compiler makes this rewrite itself** (*ran*). Where it sees that x isn't `-0.0`, it leaves the addition out, and
+  a signalling NaN stays one. So one number has two answers in one session: `7fc00001` where x can be anything, and `7f800001`
+  where the last bit was just set, though it was set before. A loop over all numbers counted 1,048,575 changes instead of
+  8,388,607. `x - 0.0` and `x * 1.0` always lose their operation (#4104). So "bit for bit" has to say *up to which NaN*, or code
+  that we compile the same way isn't the same as itself.
 - **Smallest experiment.** `x + 0.0 → x`: the rule, and the one input that refutes it.
 
 ### 69. Within a bound, and what many steps make of it — *to evaluate*
@@ -1069,6 +1289,9 @@ third where the first is asked.
   after enough passes, relate everything to everything.
 - **Where it can go wrong.** The bound holds in a region. Both runs have to stay in it, and that is a claim of its own. A branch
   on `x < 0` can send two close values two ways.
+- **Result** (*toy*, over exact numbers). If *both* runs stay in the region for all N steps, a start within d gives
+  `error ≤ L^N·d + ε·(1 + L + … + L^(N-1))`. For a sum as a tree of height h, where each addition is right up to 1 part in 2^p:
+  each result is within `h·M / (2^p - h)` of the exact sum, M being the sum of the sizes. Two trees: add the two bounds.
 - **Smallest experiment.** #4049: one update rule, a bound for one step, and the bound for k steps by induction, over exact
   numbers.
 
@@ -1079,6 +1302,8 @@ third where the first is asked.
   other side of the sun.
 - **What it shows.** Such a property says something about each run, and nothing about the two together. For many uses that's
   enough, and then no proof about two runs is needed (1).
+- **Result** (*ran*). Two turning points, one with a slightly wrong angle. Over 63,148 steps both keep the energy to 12 digits,
+  and then they stand on opposite sides.
 - **Smallest experiment.** Same as 69, with the quantity that the update keeps exactly, and a program that shows two runs with
   the same quantity at different places.
 - **Depends on.** #4049.
@@ -1089,11 +1314,39 @@ third where the first is asked.
 - **For integers** the order doesn't matter (`Int64` wraps, and that's associative), so bit for bit holds. **For floats** it
   does: `(0.1 + 0.2) + 0.3` isn't `0.1 + (0.2 + 0.3)`.
 - **There is.** Julia itself reorders `reduce(+, A)` at `-O2` (#3393). Research on Julia fragments as GPU kernels (#2335).
+- **Result.** For integers two trees with the same leaves have the same sum (*toy*). For floats the order hangs on where the
+  numbers lie. The same 1,024 `Float64` in our repaired build: in a `Vector` the sum is 1.0000000000001217, read out of bytes
+  1.0000000000002272, and exact is 1.0000000000001137 (*ran*). The first order is at most 76 additions deep, the second 1,023.
+  So a bound names the kind of array (#3890).
 - **Not known.** What else a kernel needs: copies to the device and back, memory that several workers write, a failure in one of
   them.
 - **Smallest experiment.** A sum as a tree: every tree gives the same for `Int64`, by proof; for `Float64` a bound that depends
   on the tree's depth.
 - **Depends on.** 69, #2335.
+
+### 108. An inexact answer that settles a question exactly — *first steps*
+
+- **Gives.** A fast sum in another order may stand in `sum(v) < t`, and the program does exactly the same.
+- **Example.** Two orders, and two answers:
+
+  ```julia
+  b = nextfloat(0x1p-53)
+  ((1.0 + b) - 1.0 < eps(), (1.0 - 1.0) + b < eps())    # (false, true)
+  ```
+
+- **Statement.** Let x be the fast sum, y the ordinary one, and r a proved bound with `|x - y| ≤ r`. If `x + r < t`, the answer
+  is yes. If `t + r ≤ x`, it's no. Between them the ordinary sum is computed. This gives the answer of `y < t` each time
+  (*toy*).
+- **How often it helps** (*ran* by the reading). On 3,073 thresholds for 1,024 numbers, using the fast sum as it is changed 475
+  answers. With the bound 1,974 were settled, all as they should be, and the others took the ordinary way.
+- **The other way round.** A tiny error can turn an answer over. A quotient of complex numbers was off by less than 2^-55, and
+  `sqrt(-z)` of it by more than two thirds, on the wrong side of the cut (*ran*; #3901).
+- **Where it can go wrong.** `x` gets out by another way. `x + r` is itself rounded. A NaN. Another kind of array, or a new
+  method, has another order and so another r (53, 71).
+- **Not known.** Whether r is cheap to know. If it costs as much as the ordinary sum, the theorem stays and the use doesn't pay.
+- **Smallest experiment.** One method that prints nothing, changes nothing and answers yes or no. Both ends of the interval, a
+  NaN, a method that changed. Count what is settled, and the time.
+- **Depends on.** 69, 71, #3890.
 
 ## K. Tasks
 
@@ -1103,6 +1356,23 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 
 - **Gives.** The claim that a pass has to meet once a program has several tasks.
 - **Statement.** For each order that the output can run in, the input has an order in which it does the same.
+- **Result.** `A` reads `x`, lets others run, and reads it again. `B` writes 1. A pass keeps the first read:
+
+  | Order | Reads twice | Keeps the first |
+  |---|---|---|
+  | A A B | 0, 0 | 0, 0 |
+  | A B A | 0, 1 | 0, 0 |
+  | B A A | 1, 1 | 1, 1 |
+
+  The new program gives nothing that the old one couldn't give. And yet in the order A B A it answers differently (*ran*).
+- **So there are two claims.** *No new result*, for a tool that tries orders. *The same in each order*, for one that plays back
+  a record. If "no new result" holds for every scheduler, however it chooses, the second holds too (*toy*).
+- **The next statement can tell.** Let A ask for `a`'s address in its last turn, and B for `b`'s, and nobody looks at the
+  answers. Later somebody asks for `a`'s again. In A A B it's the first region, in A B A the second. So the new 0, 0 from A B A
+  has no old run that fits, unless one of the two was known before (*toy*). Results alone aren't enough: the state belongs to
+  it.
+- **One more place to switch** brings it back: if B may also run between A's second read and its question, an old run fits again
+  (*toy*).
 - **Not known.** Whether the input's order may depend on what comes later in the output's run. A real scheduler can't look
   ahead, so a claim that lets it isn't worth much.
 - **Smallest experiment.** Two tasks with two steps each, all six orders, and the set of results before and after a pass.
@@ -1117,6 +1387,8 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
   of a listener must not become such a moment.
 - **There is.** RFC 02 keeps handlers in frames and the caught exception in the task (#3768). A trial of two tasks on `main`'s
   machine, where a waiting task is a state without its heap (#3024).
+- **A task that waits keeps the program it came from.** A caller in the list may say "body 0", the statement that runs now. If
+  the next statement has begun meanwhile, 0 is another body. Bodies added at the end do no harm (*toy*; for #3024).
 - **Also.** A wait may be invisible in one task's run and still open new orders for the others.
 - **Smallest experiment.** #3024's.
 
@@ -1128,6 +1400,10 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
   with one read kept `(29, 29)`, and no order of the input gives that (*ran* in Julia).
 - **When it may be kept.** If nobody else can write there: the cell never left the task, or a lock is held all the time, or the
   field is constant. Comparing a version number before and after doesn't do if the number can come round again.
+- **Which statement is a wait** isn't written in the code. `put!` into a `Channel` without room lets the other task run, and
+  gives `(0, 1)`. With room for one value it doesn't, and gives `(0, 0)` (*ran*).
+- **What nobody else sees may change.** If a task's stretch from one wait to the next does the same outside from all related
+  states, no order tells the difference, also when the run is cut (*toy*).
 - **Smallest experiment.** #4046.
 
 ### 75. Which steps may change places — *first steps*
@@ -1137,6 +1413,13 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
   14; *proved* there). Two writers reach the same state in six orders with two different outputs, so equal states aren't enough.
 - **Not known.** New cells: whoever makes one takes the next number, so two tasks that share nothing touch the same counter.
   With pairs (20) that's harmless, with maps it isn't.
+- **Result** (*ran*). Three tasks with two turns each: 90 orders. Six are enough and give the same six results. If each turn
+  also prints, all 90 are needed.
+- **A trap.** A's and B's first steps may change places, so it seems enough to begin with A. But B's *second* step writes what
+  A's first one reads, and the result `1, 1` is lost (*ran*).
+- **When do two questions to the binding depend on each other?** (*toy*) Asking for a cell's address, and making a pointer from
+  a number: exactly if the cell is new to the list and the number names the next free place. All other pairs can change places,
+  as far as answers and later addresses go. The record still shows their order.
 - **Smallest experiment.** Go through all orders of small programs once in full, once with the rule, and compare the results.
 - **Depends on.** 73, 20.
 
@@ -1147,6 +1430,9 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
   mistake in them.
 - **Not known.** What Julia promises. RFC 14 promises no fairness. And whether "all tasks wait for each other" is an ending that
   the host sees.
+- **Result** (*toy*; *ran*). `while x == 0; yield(); end`, and another task sets `x`. It ends under each scheduler that forgets
+  nobody. If a pass keeps the first read, it never ends in the order A B A A …, though that one is fair. The results that can
+  come out are the same, so "no new result" doesn't see it.
 - **Smallest experiment.** Two tasks and a scheduler that forgets one: write down the weakest claim that refuses it.
 - **Depends on.** 7, 72.
 
@@ -1188,6 +1474,9 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 
 - **Gives.** Versions, types, cells and "agree on what is read" (#3918) go through `eval` once and not four times.
 - **Relation.** A parameter: what has to hold at a number of each kind.
+- **A first try with types** (*ran*, on the first 40 lemmas of the walk for versions): 36 came out by the script, five of which
+  move nothing, three by hand, and one is false for a map that's fixed beforehand (12). 34 came out with the same recipe for
+  versions and for types.
 - **Not known.** How much is really common. Going through the statements is. Three operations differ each time: `typeof`, `===`
   and `new`.
 - **Smallest experiment.** These three for versions and for types, from one statement of the lemma. If they come out, go on; if
@@ -1197,7 +1486,20 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 ### 80. The script that writes it — *first steps*
 
 - **Gives.** A new function in `eval` doesn't cost a morning in the walk.
-- **There is.** 188 of 232 lemmas, 934 of 1,206 lines (*ran*, outside the build).
+- **Result** (*ran*, outside the build, each lemma by itself; the check with all of them put in together is still open):
+
+| File of the walk for versions | Lemmas | Accepted | With the script's own statement |
+|---|---|---|---|
+| `Renaming` | 145 | 139 | 135 |
+| `EquivariantWrites` | 87 | 75 | 74 |
+| `EquivariantCalls` | 126 | 104 | 93 |
+| `EquivariantRun` | 30 | 15 | 15 |
+
+- **What helped.** Not splitting cases: 209 attempts, no lemma more. Deeper hints gave 24, and names with their module 19.
+- **What it costs.** The 313 proofs found first took 198 seconds, the same ones by hand 81. One went from 12 ms to 40 seconds.
+  So a proof by hand stays where it's cheaper, and a function that only passes on its arguments uses the earlier lemma directly.
+- **What stays by hand.** The law for one step, the induction over a run, and the table that says which argument is a version.
+  That table was made with the existing walk in view.
 - **Smallest experiment.** #4038.
 
 ### 81. The rule for "then" and "catch" alone — *to evaluate*
@@ -1214,27 +1516,40 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 
 - **Gives.** A person who writes a pass sees one goal: this statement, from two related states.
 - **There is.** #3963's lift, with a passed parameter for each round of a loop.
+- **Result.** The pass in 22 was written by somebody who didn't write the lift. The rule and its proof took 209 lines, its
+  refutations 105, and the parts that a second pass can use 363: 199 for "an unchanged instruction does the same" and 164 for
+  calls and `Passes`. The largest part was what unchanged code looks at: the size of the frame, ranges of handlers, places named
+  in an ambiguity error.
+- **Missing in the lift:** a place without a statement. Even an empty main program, changed in nothing, can't go through it
+  (*proved*). → #4106.
 - **Not known.** What the goals look like for somebody who didn't write the lift.
 - **Also.** The lemma for one statement shouldn't mention the whole list of statements around it.
-- **Smallest experiment.** #4036, written by somebody else. Note each question.
+- **Smallest experiment.** #4036 with a second pass that folds `1 + 2` to 3 and uses the same 363 lines.
 
-### 83. A proof that says what it cost — *to evaluate*
+### 83. A proof that says what it cost — *first steps*
 
 - **Gives.** Numbers instead of a feeling: did the common part save anything?
 - **How.** Lines that are shared, lines for each use, time to check, lines that change when a statement kind is added. A shared
   part of size F pays after k uses if `F + k·m < k·b`, with m lines for each use and b without it.
 - **Is it used?** Four counts for each pass, over the conformance programs and `Base`: places where it could fire, where the
   proof holds, that a program reaches, and how often they run. For the lost ones, why.
+- **A first count** (*ran*): in 650 conformance programs as rc2 lowers them, 8,312 results of 87,484 instructions are unused. 31
+  of these are literals or copies, and 8,266 are calls, 5,591 of them definitions of methods. So a pass on dead results has work
+  only after other passes, and with an analysis that knows silent calls.
+- **First numbers** (*ran*): the pass of entry 22 has 677 lines of proof, and checking them from nothing against `eval` as it is
+  took about 90 seconds.
 - **What else the time could buy.** Next to a stronger theorem stands an analysis that shows "doesn't throw" for more bodies
   (#3914). The counts say which one brings more.
 - **Before a pass is switched on.** The program goes through it in the binary that we ship; misses are counted; the time is
   known; and when in doubt the old code runs.
 - **Also.** A goal to aim at: the second pass of a kind costs a fifth of the first.
-- **Smallest experiment.** The table for #4036, the walk for versions, and #3963. One fast method of #2922, proved in three ways:
-  by running through all shapes that the state can have, by two facts about one run each, and by a pair of runs. Then the same
-  three programs, a dead builtin, a dead cell and a search with an unknown `p`, by each way that the map names: running it, one
-  fact that all bodies keep, the first run as a fixed value (1), a pair program (93), step by step (#3963), and a relation that
-  counts steps (85). A search that finds no counterexample goes into the table as a test and not as a proof.
+- **Smallest experiment.** The table for #4036, the walk for versions, and #3963, each time with the time for a check from
+  nothing. Before the walk for cells: how many places in the conformance programs have a cell that could go. One fast method of
+  #2922, proved in three ways: by running through all shapes that the state can have, by two facts about one run each, and by a
+  pair of runs. Then the same three programs, a dead builtin, a dead cell and a search with an unknown `p`, by each way that the
+  map names: running it, one fact that all bodies keep, the first run as a fixed value (1), a pair program (93), step by step
+  (#3963), and a relation that counts steps (85). A search that finds no counterexample goes into the table as a test and not as
+  a proof.
 - **Depends on.** #4036.
 
 ### 84. Planted mistakes for relations — *to evaluate*
@@ -1436,20 +1751,35 @@ entry is closed by it.
 
 ## What others have done
 
-One line for each: what we'd look for there. We name them as places to look. None was read again for this page, so nobody should
-build on such a line without reading the work.
+One line for each: what we'd look for there. A theorem's number means that it was looked up for this page; those marked with a
+star were checked twice. A line without a number is a place to look. Nobody should build on a line without reading the work.
+
+**What we take from them, and where each one stops for us**
+
+| Our question | The closest result | Where it stops |
+|---|---|---|
+| A dropped cell (10, 11) | CompCert's `Memory`: maps of memory go along when only one side gets a block | it hides no exchange, and we tell the binding of each new cell |
+| Runs that are cut or endless (6, 7, 44) | Tan and others: an endless run is the limit of what longer and longer cuts have told | tells an endless silent loop from an ending only by a separate proof |
+| A second command (5, 37) | CompCertO, Cor. 3.9: parts put together under conventions that fit | the state between two commands, and a second one that never ends |
+| An unknown function (50, 85) | Dreyer, Ahmed, Birkedal: related arguments in every state that may come later | the counted steps are a device of the proof and not the machine's |
+| Two versions of a method (14, 47, 54) | Belyakova and others, Th. 4.10*: optimizing under a fixed table keeps the result | a core language without effects such as ours |
+| Two orders of questions (17, 75) | Flanagan, Godefroid, Th. 1: fewer orders where steps are independent | two first questions for an address aren't |
+| Which bindings can change what we see (62–67) | Zakowski and others 2021, Th. 5.9*: one interpreter stands among those that the meaning allows | says nothing about each answer it could give |
 
 **Two programs at once**
 
 - Benton, *Simple relational correctness proofs for static analyses and program transformations* (2004): passes proved from what
-  an analysis knows; the closest to decision 1.
-- Barthe, Crespo, Kunz, *Relational verification using product programs* (2011): entry 93, and one side moving alone (44).
+  an analysis knows; the closest to decision 1. Its rule for a dead assignment needs only that nobody asks for the target; ours
+  also has to rule out a throw and an exchange (22, 29).
+- Barthe, Crespo, Kunz, *Relational verification using product programs* (2011): entry 93, and one side moving alone (44). Prop.
+  5 is for pairs that end.
 - Nagasamudram, Naumann, *Alignment completeness for relational Hoare logics* (2021), and Nagasamudram, Banerjee, Naumann,
-  *Alignment complete relational Hoare logics for some and all* (2023): what pairings can't express; "for all" against "there
-  is" (66).
+  *Alignment complete relational Hoare logics for some and all* (2023; in full 2025): what pairings can't express; "for all"
+  against "there is" (66). Th. 13* of the first lets one side go round alone.
 - Maillard, Hriţcu, Rivas, Van Muylder, *The next 700 relational program logics* (2020): rules for "then" with state, throwing
-  and logs (81).
-- Grimm and others, *A monadic framework for relational verification* (2018): two runs as plain values inside a proof (93).
+  and logs (81). Th. 1* wants the effects of both sides to change places, which a shared binding breaks.
+- Grimm and others, *A monadic framework for relational verification* (2018): two runs as plain values inside a proof (93), with
+  a limit of steps in §3.3*.
 - Clarkson, Schneider, *Hyperproperties* (2010): which claims are about sets of runs (66, 72).
 
 **Compilers**
@@ -1458,17 +1788,21 @@ build on such a line without reading the work.
   grow, with dropped blocks (10, 11).
 - Song and others, *CompCertM* (2020), and Koenig, Shao, *CompCertO* (2021): parts with open calls to each other (4, 50, 52).
 - Mullen, Zuniga, Tatlock, Grossman, *Verified peephole optimizations for CompCert* (2016): small rules and one engine (42).
-- Tristan, Leroy, *Formal verification of translation validators* (2008): the proved checker (39, 40).
+  Only rules that keep the length, without calls and returns.
+- Tristan, Leroy, *Formal verification of translation validators* (2008): the proved checker (39, 40), for runs that end.
 - Rideau, Leroy, *Validating register allocation and spilling* (2010): a proposal nobody trusts and a small checker (39, 40).
 - Leroy, Blazy, *Formal verification of a C-like memory model* (2008): which laws of memory a map of blocks needs (10, 11, 17).
-- Lopes, Lee, Hur, Liu, Regehr, *Alive2* (2021): how a refusal is told apart from "don't know" (41, 45).
+- Lopes, Lee, Hur, Liu, Regehr, *Alive2* (2021): how a refusal is told apart from "don't know" (41, 45). Loops up to a bound.
 - Kumar, Myreen, Norrish, Owens, *CakeML* (2014): a whole session, limits, and runs that never end (6, 7, 37).
+- Tan and others, *The verified CakeML compiler backend* (2019): an endless run by its cuts (7, 44).
 
 **State and unknown code**
 
 - Atkey, Ghani, Johann, *A relationally parametric model of dependent type theory* (2014): relations as a meaning of types (92).
 - Ahmed, Dreyer, Rossberg, *State-dependent representation independence* (2009): rules for states over time (86).
-- Reynolds, *Separation logic* (2002), and Yang, *Relational separation logic* (2007): one cell without the rest (87).
+- Reynolds, *Separation logic* (2002), and Yang, *Relational separation logic* (2007): one cell without the rest (87). Th. 9 of
+  the second: also where the host chooses the number.
+- Dreyer, Ahmed, Birkedal, *Logical step-indexed logical relations* (2011): unknown functions (50, 85).
 - Appel, McAllester, *An indexed model of recursive types* (2001): why counting steps breaks the circle (85).
 - Frumin, Krebbers, Birkedal, *ReLoC* (2018, 2021): the same for tasks and shared cells (77, 85).
 
@@ -1487,10 +1821,14 @@ build on such a line without reading the work.
 
 - Belyakova and others, *World age in Julia* (2020): what a call may see after a new method (14, 54).
 - Pelenitsyn and others, *Type stability in Julia* (2021): why a known result type says nothing about the calls inside (24, 53).
+  Th. 4.16*: compiling ahead keeps the final state.
 - Julia's developer notes on functions and method tables: what a stored choice of a method contains, and that it says nothing
   about effects (47, 53).
 - Julia's manual on `Base.@assume_effects`, world age and multi-threading: what Julia itself promises (24, 25, 78).
 - Cousot, Cousot, *Abstract interpretation* (1977): forward facts and backward needs (29, 91).
+- Delmas, Miné, *Analysis of software patches using numerical abstract interpretation* (2019): how far two versions of a program
+  can differ (58, 69).
+- von Oheimb, *Information flow control revisited* (2004): leaving exchanges out twice is the same as once (3, 9).
 - Hammer, Phang, Hicks, Foster, *Adapton* (2014): what has to be computed again after a change (53, 55).
 - Futamura, *Partial evaluation of computation process* (1971): programs with known inputs (38).
 - Willsey and others, *egg* (2021): many equal programs at once (43).
