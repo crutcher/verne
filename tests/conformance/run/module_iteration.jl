@@ -1,0 +1,15 @@
+# Modules have none of the scalar methods for numbers.
+println(try first(Base) catch; :caught end)
+println(try last(Base) catch; :caught end)
+println(try length(Base) catch; 0 end)
+println(try firstindex(Base) catch; :caught end)
+println(try lastindex(Base) catch; :caught end)
+println(try Base[1] catch; :caught end)
+println(try iterate(Base) catch; :caught end)
+println(try x, = Base; x catch; :caught end)
+module M end
+println(try iterate(M, nothing) catch; :caught end)
+println(try Core[1, 1] catch; :caught end)
+println(first((Base,)))
+println(length(7))
+println(try Base[0x1] catch; :caught end)

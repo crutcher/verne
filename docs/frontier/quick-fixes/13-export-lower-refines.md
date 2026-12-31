@@ -26,4 +26,5 @@ fact proved about `reval` transfers to `eval_ir` with one `subst`, as RFC 11's d
 
 ## Done when
 
-Another crate can import `lower-refines`, and `tools/python/lemmas.py` finds it.
+Another crate can import `lower-refines`, and `bun tools/typescript/src/lemmas.ts --name lower-refines`
+finds it (`lemmas.py` was retired in #1436).

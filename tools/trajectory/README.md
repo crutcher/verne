@@ -1,7 +1,8 @@
 # The trajectory console
 
 The page of the trajectory console (#1327): https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA. It has
-four tabs, the one shown named in the URL's hash (`#timeline`, `#plan`, `#coverage`, `#decisions`), so a link
+four tabs, and a fifth, optional one (Review, below), the one shown named in the URL's hash (`#timeline`,
+`#review`, `#plan`, `#coverage`, `#decisions`), so a link
 or a reload keeps it; the tab bar stays at the top and is sized for a phone. It has no prose beyond one
 folded note on the forecast: other explanations are in hover titles. Time is in days: every ETA is days
 from the build, with its date in the hover title.
@@ -10,6 +11,7 @@ from the build, with its date in the hover title.
   tiles (when the queue clears, ranked items, estimate coverage, in progress, waiting on you, blocked,
   parked upstream reports, and Handoff and Float, counted apart: Handoff is mergeable by the agent
   once triaged, Float is never merged; [FLOW.md](../../FLOW.md#handoff)), and the domain bars.
+- **Review**, shown only while a review pass runs: its burndown, open questions and surfaced items (below).
 - **Plan**: the two passes' reasons for each ranked item, from `--edges` (below).
 - **Coverage**: the Base and stdlib coverage map (below).
 - **Decisions**, its tab showing how many wait: the open `decision` issues (below).
@@ -77,7 +79,7 @@ The **Plan** tab draws the two-pass planner's reasons (#3382; [docs/PLANNING.md]
   radii in force, each with its barrier issue.
 - **One row per item**, in the order both passes give: its place by blockers alone (pass 1, struck
   grey) and by both passes, the move (volt when pulled earlier, red when pushed later), and a track of
-  the move over every open task. Then each weak edge of its own: its kind (blast radius, collision,
+  the move over every open task. Then each weak edge of its own: its kind (blast radius, collision, coupling,
   lowering, payback), its signed agent-hours and why, with the net when there are several. Last, the
   blockers that hold it: its edges would put it before them, so it waits.
 - **Filters**: *Edges* (the default: items with edges of their own), *Moved* (also those displaced by
@@ -135,6 +137,38 @@ own body) whose first line asks: "**Decision for the maintainer: …**", "**Deci
 first line is "**Decision (maintainer, DATE): …**" or "**Maintainer's answer …**". An issue with no
 question found still counts as waiting, as its label says. The tab's count is the waiting ones, as is
 the Timeline's *Waiting on you* tile.
+
+## Review
+
+The **Review** tab follows a review pass over the open issues and PRs, such as the post–Big Dig
+congruence pass (#3950). It is optional: the page fetches a `congruence.json` beside it, and shows
+the tab (after Timeline) only when that file loads; without it, the tab and its keys are absent.
+The agent running the pass writes the file and republishes it alone, so a console rebuild, which
+republishes `index.html` and `trajectory.json`, keeps it. The tab's label is the file's `label`
+("Review" by default), its count the open questions.
+
+- **Burndown**: tiles (items, reviewed, left, fixes made, open questions, chunks done), a chart of
+  items left, reviewed and fixes over the recorded updates (`history`), and the chunks in flight and
+  still to do.
+- **Open questions needing a resolution**: one card per question, linked to its issue, with its
+  options, the recommendation and its status; answered and done ones fold away.
+- **Chunks**: one row per chunk: what it covers, items, reviewed, fixes (by kind in the hover),
+  status, and a link to the chunk's results comment.
+- **Surfaced issues**: one row per finding (orphan, out of model, superseded, stale…), filterable by
+  kind, with the action taken or proposed.
+
+| Field of `congruence.json` | What it holds |
+|---|---|
+| `label`, `title`, `note`, `tracking` | The tab's label; the pass's title, a note, and its tracking issue `{number, url}` |
+| `updated` | When the file was written (ISO time) |
+| `chunks` | `[{id, title, covers, items, reviewed, fixes: {closed, relinked, relabelled, commented}, status: todo / flight / done, comment}]` |
+| `history` | `[{at, items, reviewed, fixes}]`: one point per update, for the chart |
+| `questions` | `[{issue, url?, title?, question, options[], recommendation, status: open / answered / done, answer?, asked?}]` |
+| `surfaced` | `[{number, url?, title, kind, finding, action, status: taken / proposed, chunk?}]` |
+
+Text fields are Markdown in the page's subset: `code` spans only.
+
+## Building the data
 
 It reads a `trajectory.json` beside it. `tools/typescript/src/trajectory.ts` builds that file from the issues
 and the schedule project. Nothing in it is stored in the repository ([docs/PLANNING.md](../../docs/PLANNING.md)).

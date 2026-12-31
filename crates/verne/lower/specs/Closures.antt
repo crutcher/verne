@@ -7,20 +7,24 @@
 -- What a closure's name derives from (`closure_type_name`'s `name_stack`): the outermost named function
 -- it is nested in (`outer`), or, outside any, the outermost closure's own name; and its own name (`#->#`
 -- for `x -> …`, `#anon#` for `function (x) … end`, `g` for a local `function g`). A closure is found by
--- where it starts, which no two closures of a statement share.
+-- where it starts and its own name, since a keyword body and its function share a start.
 from Prim.Native.Nat use ℕ
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use length
 from std.Option use Option
-from Rattle.lower.specs.Desugar use PType, tname
+from Rattle.lower.specs.Desugar use PType, tname, TNode, tcurly, tn_slot, tva, mem
 from text.TextBytes use bytes
-from std.Bool use cond, ◌&&◌
+from std.Bool use cond, Bool, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.lower.specs.Scopes use
-    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
-    global, r_where, self_fn, r_types
-from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all
+    Res, r_app, slot, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
+    global, r_where, self_fn, r_types, r_bad, val_ssa, type_ssa, r_head, gsets
+from Rattle.lower.specs.Lower use strip, caps_held
+from Rattle.lexer.types use KwWhile
+from Rattle.syntax.types use Token as HeadToken
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all, is_anon
 from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use is_kwd_mark
 from Rattle.eval.specs.Process use Gen
@@ -30,25 +34,28 @@ abbrev pub outer_of : Option (List ℕ) → List ℕ → List ℕ
 outer_of (some x) self = x
 outer_of none self = self
 
--- Where each closure of a tree starts and its own name, in naming order, `o` the enclosing function's name if
--- any. A keyword body's closure starts where its function's does (#1851), so the name tells them apart. A
--- local keyword sorter, a closure with no name (`Scopes.antt`'s `sorter_case`), takes none.
-abbrev pub site_ats : Option (List ℕ) → Res → List (ℕ × List ℕ)
-site_ats o (r_closure self at ns ts cs body) = cond (eqb (length self) 0) (site_ats o body)
-  ((at, self) ∷ site_ats (some (outer_of o self)) body)
--- A local function's later method (#1732) takes no name of its own; its body's closures do.
-site_ats o (r_more self a at ns ts cs body) = site_ats (some (outer_of o self)) body
-site_ats o (r_method f at ns ts body) = site_ats (some f) body
-site_ats o (r_app f a) = site_ats o f ++ site_ats o a
-site_ats o (set_slot k v) = site_ats o v
-site_ats o (set_global x v) = site_ats o v
-site_ats o (block ids body) = site_ats o body
-site_ats o (init k v body) = site_ats o v ++ site_ats o body
-site_ats o (loop l it body) = site_ats o it ++ site_ats o body
-site_ats o (r_seq x y) = site_ats o x ++ site_ats o y
-site_ats o (r_ssa_let x v body) = site_ats o v ++ site_ats o body
-site_ats o (r_destructure pt v) = site_ats o pt ++ site_ats o v
-site_ats o other = []
+-- The sites in naming order. Sorters take no name. With captures_only,
+-- collect sites that need unsupported fields. A first method can hold
+-- its keyword body (#1851). A later one cannot add fields, so block both
+-- the first site and the later site's keyword body and sorter (#3347).
+abbrev pub site_ats : Bool → Res → List (ℕ × List ℕ)
+site_ats captures_only (r_closure self at ns ts cs body) =
+  let rest = site_ats captures_only body in
+  cond (cond captures_only (caps_held cs) (eqb (length self) 0)) rest ((at, self) ∷ rest)
+site_ats captures_only (r_more self a at ns ts cs body) =
+  let rest = site_ats captures_only body in
+  cond (captures_only && not (eqb (length cs) 0)) ((a, self) ∷ (at, self) ∷ rest) rest
+site_ats captures_only (r_method f at ns ts body) = site_ats captures_only body
+site_ats captures_only (r_app f a) = site_ats captures_only f ++ site_ats captures_only a
+site_ats captures_only (set_slot k v) = site_ats captures_only v
+site_ats captures_only (set_global x v) = site_ats captures_only v
+site_ats captures_only (block ids body) = site_ats captures_only body
+site_ats captures_only (init k v body) = site_ats captures_only v ++ site_ats captures_only body
+site_ats captures_only (loop l it body) = site_ats captures_only it ++ site_ats captures_only body
+site_ats captures_only (r_seq x y) = site_ats captures_only x ++ site_ats captures_only y
+site_ats captures_only (r_ssa_let x v body) = site_ats captures_only v ++ site_ats captures_only body
+site_ats captures_only (r_destructure pt v) = site_ats captures_only pt ++ site_ats captures_only v
+site_ats captures_only other = []
 
 -- Each local function's later method (#1732, #3347): its own start, its name and its first definition's start.
 abbrev pub more_ats : Res → List (ℕ × List ℕ × ℕ)
@@ -121,22 +128,57 @@ kw_typed ps xs at t = elim (self_fn t) [
   | none ↦ t
 ]
 
--- A tree with each closure's type name.
-abbrev pub renamed : List (ℕ × List ℕ) → List (List ℕ) → Res → Res
-renamed ps xs (r_closure self at ns ts cs body) = r_closure (name_at ps xs at self) at ns (map (kw_typed ps xs at) ts) cs (renamed ps xs body)
+-- In a while loop Julia installs the local methods once, before the first
+-- condition (#3351). Visit both condition and body, stopping at function
+-- boundaries. An ordinary global definition stays where it was. As in a
+-- method body, strip leaves the instances and assignments in place.
+abbrev pub before_loop : List (List ℕ) → Res → Res → Res
+-- A global assignment conflicts with a method even on an untaken path.
+before_loop assigned (r_method f at ns ts body) z = cond (mem f assigned) r_bad z
+before_loop assigned (r_closure f at ns ts cs body) z = r_seq (r_closure f at ns ts cs body) z
+before_loop assigned (r_more f a at ns ts cs body) z = r_seq (r_more f a at ns ts cs body) z
+before_loop assigned (r_app f a) z = before_loop assigned f (before_loop assigned a z)
+before_loop assigned (set_slot k v) z = before_loop assigned v z
+before_loop assigned (set_global x v) z = before_loop assigned v z
+before_loop assigned (block ids body) z = before_loop assigned body z
+before_loop assigned (init k v body) z = before_loop assigned v (before_loop assigned body z)
+before_loop assigned (loop l it body) z = before_loop assigned it (before_loop assigned body z)
+before_loop assigned (r_seq x y) z = before_loop assigned x (before_loop assigned y z)
+before_loop assigned (r_ssa_let x v body) z = before_loop assigned v (before_loop assigned body z)
+before_loop assigned (r_destructure pt v) z = before_loop assigned pt (before_loop assigned v z)
+before_loop assigned other z = z
+
+abbrev pub while_head : Res → Bool
+while_head (r_app (r_head h) k) = same_head h (HeadToken KwWhile)
+while_head other = false
+
+abbrev pub loop_app : Res → Res → Res
+loop_app f a = let r = r_app f a in cond (while_head f) (before_loop (gsets r) r (strip r)) r
+
+abbrev pub captures_at : ℕ → List (ℕ × List ℕ) → Bool
+captures_at at [] = false
+captures_at at (a ∷ rest) = eqb a.0 at || captures_at at rest
+
+-- All methods share one layout (#3385). If a method needs unsupported
+-- fields, refuse the group at the definition sites. An uncalled enclosing
+-- function can still be defined.
+abbrev pub renamed : List (ℕ × List ℕ) → List (ℕ × List ℕ) → List (List ℕ) → Res → Res
+renamed blocked ps xs (r_closure self at ns ts cs body) =
+  cond (captures_at at blocked) r_bad (r_closure (name_at ps xs at self) at ns (map (kw_typed ps xs at) ts) cs (renamed blocked ps xs body))
 -- A local function's later method: the name of its first definition's closure, which starts at `a`.
-renamed ps xs (r_more self a at ns ts cs body) = r_more (name_at ps xs a self) a at ns ts cs (renamed ps xs body)
-renamed ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed ps xs body)
-renamed ps xs (r_app f a) = r_app (renamed ps xs f) (renamed ps xs a)
-renamed ps xs (set_slot k v) = set_slot k (renamed ps xs v)
-renamed ps xs (set_global x v) = set_global x (renamed ps xs v)
-renamed ps xs (block ids body) = block ids (renamed ps xs body)
-renamed ps xs (init k v body) = init k (renamed ps xs v) (renamed ps xs body)
-renamed ps xs (loop l it body) = loop l (renamed ps xs it) (renamed ps xs body)
-renamed ps xs (r_seq x y) = r_seq (renamed ps xs x) (renamed ps xs y)
-renamed ps xs (r_ssa_let x v body) = r_ssa_let x (renamed ps xs v) (renamed ps xs body)
-renamed ps xs (r_destructure pt v) = r_destructure (renamed ps xs pt) (renamed ps xs v)
-renamed ps xs other = other
+renamed blocked ps xs (r_more self a at ns ts cs body) =
+  cond (captures_at a blocked) r_bad (r_more (name_at ps xs a self) a at ns ts cs (renamed blocked ps xs body))
+renamed blocked ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed blocked ps xs body)
+renamed blocked ps xs (r_app f a) = loop_app (renamed blocked ps xs f) (renamed blocked ps xs a)
+renamed blocked ps xs (set_slot k v) = set_slot k (renamed blocked ps xs v)
+renamed blocked ps xs (set_global x v) = set_global x (renamed blocked ps xs v)
+renamed blocked ps xs (block ids body) = block ids (renamed blocked ps xs body)
+renamed blocked ps xs (init k v body) = init k (renamed blocked ps xs v) (renamed blocked ps xs body)
+renamed blocked ps xs (loop l it body) = loop l (renamed blocked ps xs it) (renamed blocked ps xs body)
+renamed blocked ps xs (r_seq x y) = r_seq (renamed blocked ps xs x) (renamed blocked ps xs y)
+renamed blocked ps xs (r_ssa_let x v body) = r_ssa_let x (renamed blocked ps xs v) (renamed blocked ps xs body)
+renamed blocked ps xs (r_destructure pt v) = r_destructure (renamed blocked ps xs pt) (renamed blocked ps xs v)
+renamed blocked ps xs other = other
 
 -- ---- Keyword bodies' names (#1851, docs/design/keywords.md)
 --
@@ -208,47 +250,112 @@ kw_renamed ms xs other = other
 -- Each definition of a local function `f` resolves to a closure assigned to `f`'s slot. JuliaLowering
 -- keys a local function's closure by its binding: the first definition (in conversion order, the tree's)
 -- declares and names the type and assigns the instance; each later one adds a method to that type
--- (`convert_local_function_decl` returns nothing when the binding's closure is known). So a closure
--- assigned to a slot that a closure was assigned to before, in the same body, is a later method
--- (`r_more`), of the type of the closure that starts where the first did. Slots are numbered per body,
--- so a method's or closure's body starts with none seen.
+-- (`convert_local_function_decl` returns nothing when the binding's closure is known). A later
+-- definition reads the binding as it stands, even if reassigned. Assigning an anonymous function
+-- never adds a method. Slots are numbered per body, so each body starts with none seen.
 
--- Where the first closure assigned to slot `k` starts, if one was.
+-- Where the first named function assigned to slot `k` starts, if one was.
 abbrev pub first_at : ℕ → List (ℕ × ℕ) → Option ℕ
 first_at k [] = none
 first_at k (p ∷ ps) = cond (eqb p.0 k) (some p.1) (first_at k ps)
 
--- A tree with each local function's later methods marked, given the slots assigned a closure so far
+-- Julia disallows adding a method to an argument. A definition in a
+-- loop condition can have the argument's slot. A call method counts
+-- the callee in its signature, other methods start after self at slot 0.
+abbrev pub on_argument : Bool → ℕ → List (ℕ × ℕ) → Bool
+on_argument call n [] = false
+on_argument call n ((k, at) ∷ rest) =
+  ltb k n || (not call && eqb k n) || on_argument call n rest
+
+-- The destination of a typed assignment (Scopes.typed_set). Only the
+-- first method assigns and converts the value. Later methods leave it alone.
+abbrev pub typed_target : List ℕ → Res → Option ℕ
+typed_target n (r_ssa_let m t (r_seq (set_slot k v) b)) =
+  cond (same n val_ssa && same m type_ssa) (some k) none
+typed_target n other = none
+
+-- A plain slot write or the typed conversion around it. Either gives
+-- the first method its value. Only a named definition can extend it.
+abbrev pub assign_value : ℕ → Option (List ℕ × Res) → Res → Res
+assign_value k none v = set_slot k v
+assign_value k (some p) v = r_ssa_let p.0 v p.1
+
+abbrev pub method_set : List (ℕ × ℕ) → ℕ → Option (List ℕ × Res) → Res → Res × List (ℕ × ℕ)
+method_set s k wrap (r_closure self at ns ts cs body) =
+  let assign = assign_value k wrap (r_closure self at ns ts cs body) in
+  cond (is_anon self) (assign, s) (elim (first_at k s) [
+    | some a ↦ (r_seq (r_more self a at ns ts cs body) (slot k), s)
+    | none ↦ (assign, (k, at) ∷ s)
+  ])
+method_set s k wrap other = (assign_value k wrap other, s)
+
+-- A tree with each local function's later methods marked, given the slots assigned a named function so far
 -- (each with where its closure starts); and those after it.
 abbrev pub merged : List (ℕ × ℕ) → Res → Res × List (ℕ × ℕ)
-merged s (set_slot k (r_closure self at ns ts cs body)) = elim (first_at k s) [
-  | some a ↦ (set_slot k (r_more self a at ns ts cs (merged [] body).0), s)
-  | none ↦ (set_slot k (r_closure self at ns ts cs (merged [] body).0), (k, at) ∷ s)
-]
-merged s (r_closure self at ns ts cs body) = (r_closure self at ns ts cs (merged [] body).0, s)
-merged s (r_method f at ns ts body) = (r_method f at ns ts (merged [] body).0, s)
+merged s (r_closure self at ns ts cs body) =
+  let b = merged [] body in
+  (cond (on_argument (eqb (length self) 0) (length ts) b.1) r_bad (r_closure self at ns ts cs b.0), s)
+merged s (r_method f at ns ts body) =
+  let b = merged [] body in
+  (cond (on_argument (eqb (length f) 0) (length ts) b.1) r_bad (r_method f at ns ts b.0), s)
 merged s (r_app f a) = let x = merged s f in let y = merged x.1 a in (r_app x.0 y.0, y.1)
-merged s (set_slot k v) = let x = merged s v in (set_slot k x.0, x.1)
+merged s (set_slot k v) = let x = merged s v in method_set x.1 k none x.0
 merged s (set_global g v) = let x = merged s v in (set_global g x.0, x.1)
 merged s (block ids body) = let x = merged s body in (block ids x.0, x.1)
 merged s (init k v body) = let x = merged s v in let y = merged x.1 body in (init k x.0 y.0, y.1)
 merged s (loop l it body) = let x = merged s it in let y = merged x.1 body in (loop l x.0 y.0, y.1)
 merged s (r_seq a b) = let x = merged s a in let y = merged x.1 b in (r_seq x.0 y.0, y.1)
-merged s (r_ssa_let n v body) = let x = merged s v in let y = merged x.1 body in (r_ssa_let n x.0 y.0, y.1)
+merged s (r_ssa_let n v body) =
+  let x = merged s v in let y = merged x.1 body in elim (typed_target n y.0) [
+    | some k ↦ method_set y.1 k (some (n, y.0)) x.0
+    | none ↦ (r_ssa_let n x.0 y.0, y.1)
+  ]
 merged s (r_destructure pt v) = let x = merged s pt in let y = merged x.1 v in (r_destructure x.0 y.0, y.1)
 merged s other = (other, s)
+
+-- Only a signature evaluated in its enclosing frame can read that frame's
+-- slots. Explicit Vararg{T} also needs the usual module binding, which a
+-- constant or an import can hide. Check before lifting, even for dead code.
+abbrev pub reads_slot : List TNode → Bool
+reads_slot [] = false
+reads_slot (tn_slot k ∷ rest) = true
+reads_slot (t ∷ rest) = reads_slot rest
+
+abbrev pub missing_type : Bool → Bool → List (Option PType) → Bool
+missing_type hidden lifted [] = false
+missing_type hidden lifted (some (tva explicit ns) ∷ ts) =
+  (hidden && explicit) || (lifted && reads_slot ns) || missing_type hidden lifted ts
+missing_type hidden lifted (some (tcurly ns) ∷ ts) = (lifted && reads_slot ns) || missing_type hidden lifted ts
+missing_type hidden lifted (t ∷ ts) = missing_type hidden lifted ts
+
+abbrev pub missing : Bool → Bool → Res → Bool
+missing hidden lifted (r_method f at ns ts body) = missing_type hidden lifted ts || missing hidden true body
+missing hidden lifted (r_closure f at ns ts cs body) = missing_type hidden lifted ts || missing hidden true body
+missing hidden lifted (r_more f a at ns ts cs body) = missing_type hidden lifted ts || missing hidden true body
+missing hidden lifted (r_where x tv m) = missing hidden lifted tv || missing hidden lifted m
+missing hidden lifted (r_app f a) = missing hidden lifted f || missing hidden lifted a
+missing hidden lifted (set_slot k v) = missing hidden lifted v
+missing hidden lifted (set_global x v) = missing hidden lifted v
+missing hidden lifted (block ids body) = missing hidden lifted body
+missing hidden lifted (init k v body) = missing hidden lifted v || missing hidden lifted body
+missing hidden lifted (loop l it body) = missing hidden lifted it || missing hidden lifted body
+missing hidden lifted (r_seq x y) = missing hidden lifted x || missing hidden lifted y
+missing hidden lifted (r_ssa_let x v body) = missing hidden lifted v || missing hidden lifted body
+missing hidden lifted (r_destructure p v) = missing hidden lifted p || missing hidden lifted v
+missing hidden lifted other = false
 
 -- A statement's closures named from the module's state `g`, `others` its bindings: the tree with each
 -- local function's later methods marked (`merged`), its keyword bodies named first (#1851), then its
 -- closures (a local body's after its name, `#g#kw_body#N`), and the state after.
 abbrev pub named : List (List ℕ) → Gen → Res → Res × Gen
 named others g r0 =
+  cond (missing (mem (bytes "Vararg") others) false r0) (r_bad, g) (
   let r = (merged [] r0).0 in
   let ms = kw_sites r in
   let km = name_all others (map kw_naming ms) g in
   let r1 = kw_renamed ms km.0 r in
   let nm = name_all others (site_names none r1) km.1 in
-  let al = aliased (site_ats none r1) nm.0 (more_ats r1) in
-  let r2 = renamed al.0 al.1 r1 in
+  let al = aliased (site_ats false r1) nm.0 (more_ats r1) in
+  let r2 = renamed (site_ats true r1) al.0 al.1 r1 in
   -- With closures, their types declared first (`r_types`).
-  (cond (eqb (length (site_ats none r1)) 0) r2 (r_types r2), nm.1)
+  (cond (eqb (length (site_ats false r1)) 0) r2 (r_types r2), nm.1))
