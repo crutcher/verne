@@ -11,16 +11,17 @@
 
 use crate::gmatch::peel;
 use crate::gnodes::closed_id;
-use crate::grefute::{inh_list, object_of, same_tuple, sub_whole};
+use crate::grefute::{inh_list, object_of, same_tuple, sub_whole, tuple_in};
 use crate::gsearch::tuple_at;
 use crate::gsets::{check_find, diag_ok, reads_ok, Verdict};
 use crate::gstore::{scoped, GNode};
 use crate::kinds::member_kinds;
 use crate::subtype::{has, is_subtype};
-use crate::{Decl, Node};
+use crate::{Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GRefute as sr };
 ghost { from native.List use length };
+ghost { from Rattle.facts.specs.Lemmas.Lists use every };
 
 /// The variable that the element at `x` is (`sr.var_at`).
 pub(crate) fn var_at(g: &[GNode], x: u32) -> Option<u32>
@@ -37,7 +38,7 @@ pub(crate) fn var_at(g: &[GNode], x: u32) -> Option<u32>
 }
 
 /// The variable `T` where the element at `x` is `Type{T}` (`sr.type_var_at`).
-fn type_var_at(g: &[GNode], x: u32) -> Option<u32>
+pub(crate) fn type_var_at(g: &[GNode], x: u32) -> Option<u32>
     ensures { result ≡ sr.type_var_at g.now x }
 {
     let i = x as usize;
@@ -61,7 +62,7 @@ fn is_var(k: usize, v: Option<u32>) -> bool
 }
 
 /// The type that a type object of the closed `c` names (`sr.object_in`).
-fn object_in(store: &[Node], ds: &[Decl], c: u32) -> Option<u32>
+pub(crate) fn object_in(store: &[Node], ds: &[Decl], c: u32) -> Option<u32>
     ensures { result ≡ sr.object_in store.now ds.now c }
 {
     let i = c as usize;
@@ -413,7 +414,7 @@ fn ask_all(
             all_sure(store, ds, g, &ks, &mut yes);
             let none: Vec<u32> = Vec::new();
             if run_fits(g.len(), store, ds, g, &yes, &none, env, cs, b) {
-                Verdict::Yes(Vec::new())
+                Verdict::Yes(env.to_vec())
             } else {
                 Verdict::GaveUp
             }
@@ -465,4 +466,88 @@ pub fn split_run(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32
     ask_all(store, ds, g, c, b, cs, &xs, &env, &qs, Vec::new())
 }
 
+// ---- The evidence for the values (#1485)
 
+/// Whether the type at `c` is none of a union (`sr.one_type`).
+fn one_type(store: &[Node], c: u32) -> bool
+    ensures { result ≡ sr.one_type store.now c }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Union(_) => false,
+        _ => true,
+    }
+}
+
+fn all_one(store: &[Node], cs: &[u32]) -> bool
+    ensures { result ≡ every (sr.one_type store.now) cs.now }
+{
+    match cs.split_first() {
+        None => true,
+        Some((c, rest)) => one_type(store, *c) && all_one(store, rest),
+    }
+}
+
+/// The type named for each of the `n` variables from `k` on (`sr.pins_from`).
+fn pins_from(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], n: usize, k: usize, out: &mut Vec<Option<Param>>)
+    requires { n + k < 2 ^ 64 }
+    ensures { out.new ≡ out.old ++ sr.pins_from store.now ds.now g.now cs.now xs.now n k }
+{
+    if n > 0 {
+        out.push(match named_value(store, ds, g, k, cs, xs) {
+            Some(t) => Some(Param::Ty(t)),
+            None => None,
+        });
+        pins_from(store, ds, g, cs, xs, n - 1, k + 1, out);
+    }
+}
+
+/// The arguments at the elements that are variable `k` (`sr.direct_all`).
+fn direct_all(g: &[GNode], k: usize, cs: &[u32], xs: &[u32], out: &mut Vec<u32>)
+    ensures { out.new ≡ out.old ++ sr.direct_all g.now k cs.now xs.now }
+{
+    if let Some((c, rest)) = cs.split_first() {
+        if let Some((x, more)) = xs.split_first() {
+            if is_var(k, var_at(g, *x)) {
+                out.push(*c);
+            }
+            direct_all(g, k, rest, more, out);
+        }
+    }
+}
+
+/// Those of each of the `n` variables from `k` on (`sr.covs_from`).
+fn covs_from(g: &[GNode], cs: &[u32], xs: &[u32], n: usize, k: usize, out: &mut Vec<Vec<u32>>)
+    requires { n + k < 2 ^ 64 }
+    ensures { out.new ≡ out.old ++ sr.covs_from g.now cs.now xs.now n k }
+{
+    if n > 0 {
+        let mut one: Vec<u32> = Vec::new();
+        direct_all(g, k, cs, xs, &mut one);
+        out.push(one);
+        covs_from(g, cs, xs, n - 1, k + 1, out);
+    }
+}
+
+/// What the closed tuple `c` says of the variables of `b`'s run (`sr.evidence`): the types named at `Type{T}`, and
+/// the arguments at `x::T`.
+pub(crate) fn evidence(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, b: u32) -> (Vec<Option<Param>>, Vec<Vec<u32>>)
+    ensures { (result.0, result.1) ≡ sr.evidence store.now ds.now g.now c b }
+{
+    let mut pins: Vec<Option<Param>> = Vec::new();
+    let mut covs: Vec<Vec<u32>> = Vec::new();
+    if let Some(cs) = tuple_in(store, c) {
+        let mut ls: Vec<u32> = Vec::new();
+        let body = peel(g.len(), g, b, &mut ls);
+        if let Some(xs) = tuple_at(g, body) {
+            if all_one(store, &cs) {
+                pins_from(store, ds, g, &cs, &xs, ls.len(), 0, &mut pins);
+                covs_from(g, &cs, &xs, ls.len(), 0, &mut covs);
+            }
+        }
+    }
+    (pins, covs)
+}

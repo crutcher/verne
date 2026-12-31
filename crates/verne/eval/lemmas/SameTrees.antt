@@ -1,0 +1,331 @@
+-- Two bindings that answer alike, under the tree evaluator (#3852, L3), as `SameAnswers.antt` has it of the machine: `h`
+-- takes the state of one to the state of the other, and from states so matched each gives one reply, to an event and to
+-- an ask, and is left in states so matched. Then the evaluator through either gives the same outcome in the same tree's
+-- state, their bindings' matched (`eval-same`).
+--
+-- By the forms, each by its parts' runs (`Parts`), as `lower/proofs/EvalFuel.antt` goes through them, and by the fuel.
+-- `listed-run`: the listed binding, relaying its replies and answering the asks, runs as the streams it holds do, so
+-- `eval.rt`'s `run_on` is `run_under` with it.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌
+from native.List use length, drop, get_or, length-append
+from std.Bool use Bool, cond, true, false, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.facts.specs.Lemmas.State use bind_step, bind_split
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.base.specs use Value, Outcome, OutcomeP, ok, thrown, unsupported, refused, bool, type_error, not_callable
+use Rattle.ast.specs as a
+from Rattle.ast.specs use Expr
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Toplevel, Block, Call, Comparison
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.types use Eq, AmpAmp, BarBar
+use Rattle.eval.specs.Eval as e
+from Rattle.eval.specs.Eval use State
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Listed as ls
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.PointerCells use cast_value, cast_resolve, cast_address
+use Rattle.eval.specs.Construct as cs
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Modules as md
+from Rattle.eval.specs.Modules use named_module
+use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Keywords as kw
+use Rattle.eval.specs.NamedTuples as nt
+from Rattle.eval.specs.Process use Event, Defs, Global, wrote, assign_error, constant
+from Rattle.eval.specs.EvalIr use Answers, failure
+from Rattle.eval.specs.Lemmas.SameAnswers use tell_all-same
+
+mod _ {S T : Type 0} (fa : Answers S) (fb : Answers T) (h : S → T)
+    (asks : (s : S) (q : fx.Ask) → fb.0 (h s) q ≡ ((fa.0 s q).0, h (fa.0 s q).1))
+    (tells : (s : S) (v : Event) → fb.1 (h s) v ≡ ((fa.1 s v).0, h (fa.1 s v).1)) where
+
+  abbrev pub Run : Type 0 → Type 0 → Type 0
+  Run U R = State × U → R × (State × U)
+
+  -- A state with its bindings' taken over by `h`, and a step's end so.
+  abbrev pub up : State × S → State × T
+  up s = (s.0, h s.1)
+
+  -- `y` is where `x` ends, its bindings' state taken over.
+  abbrev pub Same : {R : Type 0} → R × (State × T) → R × (State × S) → Type 0
+  Same y x = y ≡ (x.0, up x.1)
+
+  same-bind : {A B : Type 0} (y : OutcomeP A × (State × T)) (x : OutcomeP A × (State × S)) (k2 : A → Run T (OutcomeP B)) (k : A → Run S (OutcomeP B))
+      → Same y x → ((v : A) (u : State × S) → Same (k2 v (up u)) (k v u)) → Same (bind_step y k2) (bind_step x k)
+  same-bind {A} {B} y x k2 k p q = ap (λ z. bind_step z k2) p ∙ go x.0 x.1
+    where
+      go : (o : OutcomeP A) (u : State × S) → Same (bind_step (o, up u) k2) (bind_step (o, u) k)
+      go (ok v) u = q v u
+      go (thrown y) u = refl
+
+  same-cond : {R : Type 0} (c : Bool) (y y2 : R × (State × T)) (x x2 : R × (State × S)) → Same y x → Same y2 x2 → Same (cond c y y2) (cond c x x2)
+  same-cond true y y2 x x2 p q = p
+  same-cond false y y2 x x2 p q = q
+
+  -- ---- What is told and asked
+
+  told-same : (bs : List ℕ) (s : State × S) → Same (e.told fb bs (up s)) (e.told fa bs s)
+  told-same bs s = ap (λ (x : List bd.Said × T). (failure x.0, (e.emit s.0 bs, x.1))) (tell_all-same fa fb h asks tells s.1 (wrote bs))
+
+  plain-same : (n : List ℕ) (vs : List Value) (s : State × S) → Same (rf.plain_at (e.state_view fb) n vs (up s)) (rf.plain_at (e.state_view fa) n vs s)
+  plain-same n vs s =
+    let ds = State.defs s.0 in
+    let P : List Value → List ℕ = λ ws. nt.printed (Defs.store ds) (Defs.decls ds) n (rf.print_view [] (b.op_of n) ws) in
+    let C : List Value → Outcome = λ ws. nt.call_full (Defs.store ds) (Defs.decls ds) n (rf.print_view [] (b.op_of n) ws) in
+    let G : (U : Type 0) → Answers U → State × U → Option (List Value) → Outcome × (State × U) = λ U fc u o. elim o [
+      | some ws ↦ (rf.thrown_or (e.told fc (P ws) u).0 (C ws), (e.told fc (P ws) u).1)
+      | none ↦ (thrown unsupported, u)
+    ] in
+    elim (rf.heap_args (Defs.decls ds) (State.heap s.0) n vs) as (λ o. Same (G T fb (up s) o) (G S fa s o)) [
+      | some ws ↦ ap (λ r. (rf.thrown_or r.0 (C ws), r.1)) (told-same (P ws) s)
+      | none ↦ refl
+    ]
+
+  proc-same : (n : List ℕ) (vs : List Value) (s : State × S)
+      → Same (rf.proc_at (e.state_view fb) (State.at s.0) n vs (up s)) (rf.proc_at (e.state_view fa) (State.at s.0) n vs s)
+  proc-same n vs s =
+    same-cond (ops.is_get_world_counter (b.op_of n)) _ _ _ _ refl (same-cond (md.is_module_call (b.op_of n) vs) _ _ _ _ typed refl)
+    where
+      gs : List Global
+      gs = e.state_globals s.0
+      typed : Same (elim (md.typed_target (b.op_of n) vs gs) as (λ o. Outcome × (State × T)) [
+            | some x ↦ (thrown (refused 2515), up s)
+            | none ↦ (md.module_call (some (State.at s.0, State.version s.0)) (b.op_of n) vs gs [] [],
+                elim (md.module_store (b.op_of n) vs gs []) as (λ o. State × T) [ | some x ↦ (e.set_global x.1 x.2 s.0, h s.1) | none ↦ up s ])
+          ])
+          (elim (md.typed_target (b.op_of n) vs gs) as (λ o. Outcome × (State × S)) [
+            | some x ↦ (thrown (refused 2515), s)
+            | none ↦ (md.module_call (some (State.at s.0, State.version s.0)) (b.op_of n) vs gs [] [],
+                elim (md.module_store (b.op_of n) vs gs []) as (λ o. State × S) [ | some x ↦ (e.set_global x.1 x.2 s.0, s.1) | none ↦ s ])
+          ])
+      typed = grind
+
+  named-same : (n : List ℕ) (vs : List Value) (s : State × S) → Same (e.named_call fb n vs (up s)) (e.named_call fa n vs s)
+  named-same n vs s =
+    let G : (U : Type 0) → Answers U → State × U → Option ptrs.Cast → Outcome × (State × U) = λ U fc u o. elim o [
+      | some x ↦ e.cast_t fc x u
+      | none ↦ rf.run_builtin_at (e.state_view fc) (State.at u.0) n vs u
+    ] in
+    same-cond (rf.world_ask n vs) _ _ _ _
+      (ap (λ (r : fx.Reply × T). (fx.world_outcome r.0, (s.0, r.1))) (asks s.1 (fx.world (State.version s.0))))
+      (elim (rf.cast_asked (State.defs s.0) n vs) as (λ o. Same (G T fb (up s) o) (G S fa s o)) [
+        | some x ↦ cast x
+        | none ↦ same-cond (b.proc_op (b.op_of n)) _ _ _ _ (proc-same n vs s) (plain-same n vs s)
+      ])
+    where
+      cast : (x : ptrs.Cast) → Same (e.cast_t fb x (up s)) (e.cast_t fa x s)
+      cast (cast_value v) = refl
+      cast (cast_resolve k dn) = ap (λ (r : fx.Reply × T). (fx.resolved (length (State.heap s.0)) k dn r.0, (s.0, r.1))) (asks s.1 (fx.resolve k))
+      cast (cast_address sg c o) = ap (λ (r : fx.Reply × T). (fx.addressed sg o r.0, (s.0, r.1))) (asks s.1 (fx.address c))
+
+  value-same : (v : Value) (vs : List Value) (s : State × S) → Same (e.value_call fb v vs (up s)) (e.value_call fa v vs s)
+  value-same v vs s =
+    let G : (U : Type 0) → Answers U → State × U → Option (List ℕ) → Outcome × (State × U) = λ U fc u o. elim o [
+      | some n ↦ e.named_call fc n vs u
+      | none ↦ cond (cs.is_typ v) (zoom e.on_dh (λ q. ((cs.bare_ctor v vs (State.at u.0) q.0).0, ((cs.bare_ctor v vs (State.at u.0) q.0).1, q.1))) u) (thrown (not_callable v vs), u)
+    ] in
+    elim (b.builtin_of v) as (λ o. Same (G T fb (up s) o) (G S fa s o)) [
+      | some n ↦ named-same n vs s
+      | none ↦ same-cond (cs.is_typ v) _ _ _ _ refl refl
+    ]
+
+  store-same : (n : List ℕ) (v : Value) (s : State × S) → Same (e.store_var n v (up s)) (e.store_var n v s)
+  store-same n v s =
+    let G : (U : Type 0) → State × U → Option Value → Outcome × (State × U) = λ U u o. elim o [
+      | some m ↦ (thrown (assign_error n (some (constant m))), u)
+      | none ↦ (ok v, (e.set_global n v u.0, u.1))
+    ] in
+    elim (named_module n) as (λ o. Same (G T (up s) o) (G S s o)) [ | some m ↦ refl | none ↦ refl ]
+
+  -- ---- The forms, by their parts' runs
+
+  abbrev pub Parts : (Expr → Run T Outcome) → (Expr → Run S Outcome) → Type 0
+  Parts ev2 ev = (x : Expr) (s : State × S) → Same (ev2 x (up s)) (ev x s)
+
+  mod _ (ev2 : Expr → Run T Outcome) (ev : Expr → Run S Outcome) (H : Parts ev2 ev) where
+
+    seq-same : (top : Bool) (x : Expr) (s : State × S) → Same (e.seq top ev2 x (up s)) (e.seq top ev x s)
+    seq-same top (a.app f y) s = same-bind _ _ _ _ (seq-same top f s) (λ v u. H y (e.next_of top u.0, u.1))
+    seq-same top other s = refl
+
+    values-same : (x : Expr) (s : State × S) → Same (e.values ev2 x (up s)) (e.values ev x s)
+    values-same (a.app (a.head h0 sp) c) s = refl
+    values-same (a.app (a.app f c) y) s = same-bind _ _ _ _ (values-same (a.app f c) s) (λ vs u. same-bind _ _ _ _ (H y u) (λ v u2. refl))
+    values-same other s = refl
+
+    prep-same : (x : Expr) (s : State × S) → Same (e.prep_e ev2 x (up s)) (e.prep_e ev x s)
+    prep-same (a.app (a.head h0 sp) c) s = refl
+    prep-same (a.app (a.app f c) y) s =
+      same-bind _ _ _ _ (prep-same (a.app f c) s) (λ kp u. same-cond (e.is_atom (e.arg_of y)) _ _ _ _ refl (same-bind _ _ _ _ (H (e.arg_of y) u) (λ v u2. refl)))
+    prep-same other s = refl
+
+    atom-same : (x : Expr) (s : State × S) → Same (e.atom_e ev2 x (up s)) (e.atom_e ev x s)
+    atom-same (a.lit l sp) s = H (a.lit l sp) s
+    atom-same (a.sym n sp) s = H (a.sym n sp) s
+    atom-same other s = refl
+
+    args-same : (xs : List e.EArg) (s : State × S) → Same (e.args_e ev2 xs (up s)) (e.args_e ev xs s)
+    args-same [] s = refl
+    args-same (e.enow v ∷ xs) s = ap (λ r. (e.cons_got v r.0, r.1)) (args-same xs s)
+    args-same (e.elater y ∷ xs) s = same-bind _ _ _ _ (atom-same y s) (λ v u. ap (λ r. (e.cons_got v r.0, r.1)) (args-same xs u))
+
+    kw_type-same : (ns : List (List ℕ)) (s : State × S) → Same (e.kw_type_e fb ns (up s)) (e.kw_type_e fa ns s)
+    kw_type-same ns s = same-bind _ _ _ _ (named-same (bytes "tuple") (nt.syms ns) s) (λ t u. refl)
+
+    rest-same : (n : List ℕ) (ns : List (List ℕ)) (kp : List e.EArg × List e.EArg) (s : State × S)
+        → Same (e.kw_rest fb ev2 n ns kp (up s)) (e.kw_rest fa ev n ns kp s)
+    rest-same n ns kp s =
+      same-bind _ _ _ _ (kw_type-same ns s) (λ ty u2.
+      same-bind _ _ _ _ (args-same kp.0 u2) (λ kv u3.
+      same-bind _ _ _ _ (named-same (bytes "tuple") kv u3) (λ t u4.
+      same-bind _ _ _ _ (value-same ty (t ∷ []) u4) (λ nv u5.
+      same-bind _ _ _ _ (args-same kp.1 u5) (λ pv u6.
+      same-bind (e.read_var n u6.0, up u6) (e.read_var n u6.0, u6) _ _ refl (λ fv u7. refl))))))
+
+    kwcall-same : (n : List ℕ) (x : Expr) (s : State × S) → Same (e.kwcall fb ev2 n x (up s)) (e.kwcall fa ev n x s)
+    kwcall-same n x s =
+      let G : (U : Type 0) → Answers U → (Expr → Run U Outcome) → State × U → Option (List (List ℕ)) → Outcome × (State × U) = λ U fc r w o. elim o [
+        | some ns ↦ bind_step (e.prep_e r x w) (λ kp u. e.kw_rest fc r n ns kp u)
+        | none ↦ (thrown (refused 2517), w)
+      ] in
+      elim (e.kw_names_e x) as (λ o. Same (G T fb ev2 (up s) o) (G S fa ev s o)) [
+        | some ns ↦ same-bind _ _ _ _ (prep-same x s) (λ kp u. rest-same n ns kp u)
+        | none ↦ refl
+      ]
+
+    call-same : (x : Expr) (s : State × S) → Same (e.call fb ev2 x (up s)) (e.call fa ev x s)
+    call-same x s =
+      let G : (U : Type 0) → Answers U → (Expr → Run U Outcome) → State × U → Option (List ℕ) → Outcome × (State × U) = λ U fc r w o. elim o [
+        | none ↦ (thrown (refused 2502), w)
+        | some n ↦ cond (e.has_kw x) (e.kwcall fc r n x w)
+            (bind_step (e.read_var n w.0, w) (λ v u. bind_step (e.values r x u) (λ vs u2. e.value_call fc v vs u2)))
+      ] in
+      elim (e.callee x) as (λ o. Same (G T fb ev2 (up s) o) (G S fa ev s o)) [
+        | none ↦ refl
+        | some n ↦ same-cond (e.has_kw x) _ _ _ _ (kwcall-same n x s)
+            (same-bind (e.read_var n s.0, up s) (e.read_var n s.0, s) _ _ refl (λ v u. same-bind _ _ _ _ (values-same x u) (λ vs u2. value-same v vs u2)))
+      ]
+
+    lit_call-same : (x : Expr) (s : State × S) → Same (e.lit_call fb ev2 x (up s)) (e.lit_call fa ev x s)
+    lit_call-same (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) s =
+      same-bind _ _ _ _ (H (a.sym f fsp) s) (λ v u.
+        same-bind _ _ _ _ (values-same (a.app (a.app (a.app (a.head h0 sp) (a.sym f fsp)) y) r) u) (λ vs u2. named-same (bytes "literal_pow") (v ∷ vs) u2))
+    lit_call-same other s = refl
+
+    -- ---- Comparison chains
+
+    split-same : (y : Outcome × (State × T)) (x : Outcome × (State × S)) (k2 : Value → Run T e.Chain) (k : Value → Run S e.Chain)
+        → Same y x → ((v : Value) (u : State × S) → Same (k2 v (up u)) (k v u)) → Same (bind_split e.outcome_chain y k2) (bind_split e.outcome_chain x k)
+    split-same y x k2 k p q = ap (λ z. bind_split e.outcome_chain z k2) p ∙ go x.0 x.1
+      where
+        go : (o : Outcome) (u : State × S) → Same (bind_split e.outcome_chain (o, up u) k2) (bind_split e.outcome_chain (o, u) k)
+        go (ok v) u = q v u
+        go (thrown z) u = refl
+
+    test-same : (v : Value) (op : List ℕ) (w : Value) (s : State × S) → Same (e.test fb v op w (up s)) (e.test fa v op w s)
+    test-same v op w s = ap (λ r. (e.compared w r.0, r.1)) (named-same op (v ∷ w ∷ []) s)
+
+    first-same : (g y : Expr) (s : State × S) → Same (e.first fb ev2 g y (up s)) (e.first fa ev g y s)
+    first-same (a.app (a.app (a.head h0 sp) x) (a.sym op osp)) y s = split-same _ _ _ _ (H x s) (λ v u. split-same _ _ _ _ (H y u) (λ w u2. test-same v op w u2))
+    first-same other y s = refl
+
+    link-same : (c : e.Chain) (y : Expr) (s : State × S) → Same (e.link fb ev2 c y (up s)) (e.link fa ev c y s)
+    link-same (e.left v t) (a.sym op osp) s = refl
+    link-same (e.left v t) other s = refl
+    link-same (e.pending v op) y s = split-same _ _ _ _ (H y s) (λ w u. test-same v op w u)
+    link-same (e.stopped o) y s = refl
+
+    chain-same : (x : Expr) (s : State × S) → Same (e.chain fb ev2 x (up s)) (e.chain fa ev x s)
+    chain-same (a.app g y) s =
+      same-cond (e.opens g) _ _ _ _ (first-same g y s)
+        (ap (λ r. e.link fb ev2 r.0 y r.1) (chain-same g s) ∙ link-same (e.chain fa ev g s).0 y (e.chain fa ev g s).1)
+    chain-same other s = refl
+
+    -- ---- Assignments and conditions
+
+    place_tail-same : (n : List ℕ) (x : Expr) (s : State × S) → Same (e.place_tail_t ev2 n x (up s)) (e.place_tail_t ev n x s)
+    place_tail-same n (a.app g y) s =
+      same-cond (e.block_t (a.app g y)) _ _ _ _ (same-bind _ _ _ _ (seq-same false g s) (λ v u. place_tail-same n y u)) (H (a.app g y) (e.declare_t n s.0, s.1))
+    place_tail-same n other s = H other (e.declare_t n s.0, s.1)
+
+    place-same : (n : List ℕ) (x : Expr) (s : State × S) → Same (e.place_t ev2 n x (up s)) (e.place_t ev n x s)
+    place-same n x s = same-cond (e.chained_t x) _ _ _ _ (same-bind _ _ _ _ (H x s) (λ w u. refl)) (place_tail-same n x s)
+
+    assign-same : (x : Expr) (s : State × S) → Same (e.assign ev2 x (up s)) (e.assign ev x s)
+    assign-same (a.app (a.app (a.head h0 sp) (a.sym n nsp)) x) s = same-bind _ _ _ _ (place-same n x s) (λ v u. store-same n v u)
+    assign-same other s = refl
+
+    short-same : (c : Bool) (x : Expr) (s : State × S) → Same (e.short c ev2 x (up s)) (e.short c ev x s)
+    short-same c (a.app (a.app (a.head h0 sp) x) y) s =
+      same-bind _ _ _ _ (H x s) (λ v u.
+        let G : (U : Type 0) → (Expr → Run U Outcome) → State × U → Value → Outcome × (State × U) = λ U r z w. elim w [
+          | bool t ↦ cond t (cond c (r y z) (ok (bool true), z)) (cond c (ok (bool false), z) (r y z))
+          | other ↦ (thrown (type_error other), z)
+        ] in
+        elim v as (λ w. Same (G T ev2 (up u) w) (G S ev u w)) [
+          | bool t ↦ same-cond t _ _ _ _ (same-cond c _ _ _ _ (H y u) refl) (same-cond c _ _ _ _ refl (H y u))
+          | other ↦ refl
+        ])
+    short-same c other s = refl
+
+    -- ---- A node
+
+    pub node-same : (h0 : Head) (x : Expr) (s : State × S) → Same (e.node fb ev2 h0 x (up s)) (e.node fa ev h0 x s)
+    node-same h0 x s =
+      same-cond (same_head h0 Toplevel || same_head h0 Block) _ _ _ _ (seq-same (same_head h0 Toplevel) x s) (
+      same-cond (same_head h0 Call) _ _ _ _
+        (same-cond (a.literal_power x) _ _ _ _ (lit_call-same x s) (same-cond (e.broadcast_call x) _ _ _ _ refl (call-same x s))) (
+      same-cond (same_head h0 Comparison) _ _ _ _ (ap (λ r. (e.finish r.0, r.1)) (chain-same x s)) (
+      same-cond (same_head h0 (HeadToken Eq)) _ _ _ _ (assign-same x s) (
+      same-cond (same_head h0 (HeadToken AmpAmp)) _ _ _ _ (short-same true x s) (
+      same-cond (same_head h0 (HeadToken BarBar)) _ _ _ _ (short-same false x s) refl)))))
+
+  -- **The evaluator through either binding**, at any fuel.
+  pub eval-same : (f : ℕ) (x : Expr) (s : State × S) → Same (e.eval fb f x (up s)) (e.eval fa f x s)
+  eval-same zero x s = refl
+  eval-same (suc f) (a.head h0 sp) s = node-same (e.eval fb f) (e.eval fa f) (eval-same f) h0 (a.head h0 sp) s
+  eval-same (suc f) (a.app g y) s =
+    let G : (U : Type 0) → Answers U → State × U → Option Head → Outcome × (State × U) = λ U fc u o. elim o [
+      | none ↦ (thrown unsupported, u) | some h0 ↦ e.node fc (e.eval fc f) h0 (a.app g y) u ] in
+    elim (e.head_of g) as (λ o. Same (G T fb (up s) o) (G S fa s o)) [
+      | none ↦ refl
+      | some h0 ↦ node-same (e.eval fb f) (e.eval fa f) (eval-same f) h0 (a.app g y) s
+    ]
+  eval-same (suc f) other s = refl
+
+-- ---- The listed binding
+
+-- The streams that a listed binding holds, one for the writes told to `b.0.1` and one for what `b.1` is asked: the
+-- replies past the events heard, and those left with the next handle. What is relayed to it (`b.0.0`) doesn't count: its
+-- regime gives each write the reply listed for it.
+abbrev pub held : (List bd.Wrote × ls.Listed) × ls.Listed → e.Streams
+held b = (drop (length (ls.Listed.events b.0.1)) (ls.Listed.replies b.0.1), (ls.Listed.asks b.1, ls.Listed.next b.1))
+
+next-at : (ws : List bd.Wrote) (k : ℕ) → bd.next_reply (drop k ws) ≡ (get_or ws k bd.wrote, drop (k + 1) ws)
+unfolding bd.next_reply
+next-at [] k = grind
+next-at (w ∷ ws) zero = grind
+next-at (w ∷ ws) (suc k) = next-at ws k ∙ grind
+
+pub listed-tells : (b : (List bd.Wrote × ls.Listed) × ls.Listed) (v : Event)
+    → e.streams.1 (held b) v ≡ (((e.hosted ls.keep ls.answered).1 b v).0, held ((e.hosted ls.keep ls.answered).1 b v).1)
+listed-tells b v =
+  let L = b.0.1 in
+  let k = length (ls.Listed.events L) in
+  ap (λ (x : bd.Wrote × List bd.Wrote). (bd.lawful v x.0, (x.1, (ls.Listed.asks b.1, ls.Listed.next b.1)))) (next-at (ls.Listed.replies L) k)
+    ∙ ap (λ j. (ls.given L v, (drop j (ls.Listed.replies L), (ls.Listed.asks b.1, ls.Listed.next b.1)))) (sym (length-append (ls.Listed.events L) (v ∷ [])))
+
+-- **A program under the listed binding**, that heard nothing yet and counts its handles from 0, whatever is relayed: its
+-- outcome and output are the program's under the replies listed (`Eval.run_on`).
+pub listed-run : (f : ℕ) (x : Expr) (ws : List bd.Wrote) (b g : ls.Listed) → ls.Listed.events b ≡ [] → ls.Listed.next g ≡ 0
+    → (e.run_under (e.hosted ls.keep ls.answered) f x ((ws, b), g)).0.0 ≡ e.run_on (ls.Listed.replies b) (ls.Listed.asks g) f x
+listed-run f x ws b g none_yet from0 =
+  sym (ap (λ r. (r.0, e.out_of r.1.0)) (
+    ap (λ n. e.eval e.streams f x (e.start, (ls.Listed.replies b, (ls.Listed.asks g, n)))) (sym from0)
+      ∙ ap (λ es. e.eval e.streams f x (e.start, (drop (length es) (ls.Listed.replies b), (ls.Listed.asks g, ls.Listed.next g)))) (sym none_yet)
+      ∙ eval-same (e.hosted ls.keep ls.answered) e.streams held (λ s q. refl) listed-tells f x (e.start, ((ws, b), g))))
