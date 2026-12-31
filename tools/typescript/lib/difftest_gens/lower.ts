@@ -31,9 +31,9 @@ export function cyclicPrints(c: Choices): string[] {
 
 /**
  * Programs that ask about types (#740, layer 3b): up to three abstract types and two structs, each under a
- * builtin abstract type or one defined before it; then `typeof(v)`, `isa(v, T)`, `v isa T`, `S <: T` and
- * `R <: S <: T` printed, over values (integers, floats, `Bool`s, `nothing`, tuples, the structs' instances,
- * built with an integer or a float the converting constructor converts, functions, symbols, tuples that
+ * builtin abstract type or one defined before it; then `typeof(v)`, `isa(v, T)`, `v isa T`, `S <: T`,
+ * `S >: T` and chains of type comparisons printed, over values (integers, floats, `Bool`s, `nothing`, tuples,
+ * the structs' instances, built with an integer or a float the converting constructor converts, functions, symbols, tuples that
  * hold types, #1004) and types (builtin, concrete and abstract, `Function`, `Symbol`, curly ones
  * (`Union{…}`, `Tuple{…}`, `Type{Int}`, nested), and the defined ones). A type's own type (`typeof(Int)`,
  * its kind). A struct's field by its name (`S0(3).x`), and its type (`fieldtype(S0, 1)`,
@@ -42,7 +42,7 @@ export function cyclicPrints(c: Choices): string[] {
  * one is an `InexactError`). Type assertions that hold, `v::T` and `typeassert(v, T)` (#2080). A quarter of
  * them also print mutable structs whose fields hold one another, bare, in tuples and in structs
  * (`cyclicPrints`, #836). Now and then a type is called (#1052). Now and then it ends with a `TypeError`
- * (`isa`, `<:` or a type assertion given a value that isn't a type, or a type assertion that fails), a
+ * (`isa`, a type comparison or a type assertion given a value that isn't a type, or a type assertion that fails), a
  * `FieldError`, or a local's type declared twice. Now and then a curly is called,
  * `Tuple{Int, Real}((2.0, 1))` (#2089). Typed locals in a function (#2080): `local x::T = v`, `x::T = v`,
  * or the declaration after the assignment, assigned again now and then, with `convert`'s types and values.
@@ -74,6 +74,7 @@ export function genTypeRunProgram(c: Choices): bigint {
     structs.push(name);
   }
   const ty = () => ix(types, c.draw(types.length - 1));
+  const typeComparison = () => ix(["<:", ">:"], c.draw(1));
   const val = () => ix(values, c.draw(values.length - 1));
   const convTypes = ["Int", "Int64", "Float64", "Bool", "Real", "Number", "Any", "Integer", "Signed"];
   convTypes.push("AbstractFloat", "Union{Nothing, Int}", "Union{Nothing, Float64}", "Union{Bool, Nothing}");
@@ -84,7 +85,7 @@ export function genTypeRunProgram(c: Choices): bigint {
     if (k === 0n) stmts.push(`println(typeof(${c.draw(2) !== 0n ? val() : ty()}))`);
     else if (k === 1n) stmts.push(`println(isa(${val()}, ${ty()}))`);
     else if (k === 2n) stmts.push(`println(${val()} isa ${ty()})`);
-    else if (k === 3n) stmts.push(`println(${ty()} <: ${ty()})`);
+    else if (k === 3n) stmts.push(`println(${ty()} ${typeComparison()} ${ty()})`);
     else if (k === 4n && structs.length) stmts.push(`println(${ix(structs, c.draw(structs.length - 1))}(${c.draw(9)}).x)`);
     else if (k === 5n) stmts.push(`println(convert(${ix(convTypes, c.draw(convTypes.length - 1))}, ${ix(convValues, c.draw(convValues.length - 1))}))`);
     else if (k === 6n && structs.length) {
@@ -134,7 +135,7 @@ export function genTypeRunProgram(c: Choices): bigint {
       else body.push("y = x");
       body.push("(x, typeof(x), y)");
       stmts.push(`function ${name}()\n    ${body.join("\n    ")}\nend\nprintln(${name}())`);
-    } else stmts.push(`println(${ty()} <: ${ty()} <: ${ty()})`);
+    } else stmts.push(`println(${ty()} ${typeComparison()} ${ty()} ${typeComparison()} ${ty()})`);
   }
   if (c.draw(4) === 0n) {
     // A type called, by its name or as a parameter's value (#1052), but no struct: one under a number type
@@ -160,13 +161,14 @@ export function genTypeRunProgram(c: Choices): bigint {
   }
   if (c.draw(3) === 0n) stmts.push(...cyclicPrints(c));
   if (c.draw(7) === 0n) {
-    const errors = ["isa(1, 3)", "Int <: 2", "2 <: Int", "isa(nothing, 1.5)", "(1, 2).x", "nothing.y", structs.length ? "(S0(1)).y" : "true.z"];
+    const errors = ["isa(1, 3)", "Int <: 2", "2 <: Int", "Int >: 2", "2 >: Int",
+      "isa(nothing, 1.5)", "(1, 2).x", "nothing.y", structs.length ? "(S0(1)).y" : "true.z"];
     errors.push("fieldtype(Tuple{Int, Bool}, 3)", "fieldtype(Int, 1)", structs.length ? "fieldtype(S0, 2)" : "fieldtype(Bool, 0)", "fieldtype(3, 1)");
     errors.push("fieldtype(Type{Int}, 1)", "fieldtype(Union{Int, Tuple{Bool}}, :x)", "fieldtype(Real, 1)", "fieldtype(Tuple, -1)", "fieldtype(Tuple{}, 1.5)");
     errors.push("fieldtype(Union{Type{Int}, Type{Bool}}, :x)", "fieldtype(Union{Type{Int}, Tuple{Bool}}, 2)", "fieldtype(Union{Type{Int}, Bool}, 1.0)");
     errors.push("fieldtype(Union{Type{Int}, Bool}, :x)", `(${val()})::Union{}`, `(${val()})::Tuple{}`, "1::2", "typeassert(nothing, 1.5)");
     errors.push(`function tw()\n    local x::Int = 1\n    local x::${ix(["Int", "Float64"], c.draw(1))} = 2\n    x\nend`);
-    stmts.push(ix(errors, c.draw(24)));
+    stmts.push(ix(errors, c.draw(errors.length - 1)));
   }
   return textInt(stmts.join("\n"));
 }
