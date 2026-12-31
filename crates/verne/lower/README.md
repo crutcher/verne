@@ -13,7 +13,8 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
   that compare the two (`tree_run_on` and `reval_run_on` run it and `reval` under a binding that gives listed
-  replies, #3844). These entries take a source of any length (#1209): past 2^60 bytes it
+  replies, #3844; `reval::reval_under` runs `reval` under a host's own bindings, which hear the process's events first, as the
+  machine's do, #3852). These entries take a source of any length (#1209): past 2^60 bytes it
   doesn't parse, as `ast::from_source` says;
 - `run::run_program_by(root, fuel, top)` and `run_program_at_by` run it by either evaluator (`eval`'s
   `Root`, #921): `Recursion`, which `run_program` and `run_program_at` use, or `Machine`, the callers as
