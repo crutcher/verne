@@ -1,0 +1,294 @@
+//! Definite assignment (E4 #3914, `specs/Defined.antt`): the slots definitely defined before each statement, a
+//! must-analysis over the body's control flow, each function equal to its spec. The search sweeps the
+//! statements in order, shrinking each edge's target set to what its source's set and statement give, until a
+//! sweep shrinks nothing; its result is kept only if it passes the check (`check`), so the analysis is sound
+//! whatever the search does (`DefinedSlotsAnalyzerPass`). Slots are from 0, as the frame holds them.
+
+use ir::{Stmt, Target};
+use xir::{XCode, XStmt};
+
+ghost { use Rattle.passes.specs.Defined as df };
+
+/// Whether slot `k` is in `d` (`df.mem`).
+fn mem(k: usize, d: &[usize]) -> bool
+    ensures { result ≡ df.mem k d.now }
+{
+    for e in d {
+        if k == *e {
+            return true;
+        }
+    }
+    false
+}
+
+/// The slots of `a` that are in `b` (`df.inter`).
+fn inter(a: &[usize], b: &[usize]) -> Vec<usize>
+    ensures { result ≡ df.inter a.now b.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    for k in a {
+        if mem(*k, b) {
+            out.push(*k);
+        }
+    }
+    out
+}
+
+/// Whether every slot of `a` is in `b` (`df.sub`).
+fn sub(a: &[usize], b: &[usize]) -> bool
+    ensures { result ≡ df.sub a.now b.now }
+{
+    for k in a {
+        if !mem(*k, b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `d` without slot `k` (`df.drop_slot`).
+fn drop_slot(k: usize, d: &[usize]) -> Vec<usize>
+    ensures { result ≡ df.drop_slot k d.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    for e in d {
+        if k != *e {
+            out.push(*e);
+        }
+    }
+    out
+}
+
+/// A copy of `d`.
+fn copy(d: &[usize]) -> Vec<usize>
+    ensures { result ≡ d.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    for e in d {
+        out.push(*e);
+    }
+    out
+}
+
+/// The slots `0 .. n - 1` (`df.upto`).
+fn upto(n: usize) -> Vec<usize>
+    ensures { result ≡ df.upto n }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        out.push(k);
+        k += 1;
+    }
+    out
+}
+
+/// The slot index of slot `n` (from 1): `n - 1`, and 0 for 0, as the frame reads it.
+fn index(n: usize) -> usize
+    ensures { result ≡ n - 1 }
+{
+    if n == 0 {
+        0
+    } else {
+        n - 1
+    }
+}
+
+/// The set at index `k` (`df.at`).
+fn at(r: &[Vec<usize>], k: usize) -> Vec<usize>
+    ensures { result ≡ df.at r.now k }
+{
+    if k < r.len() {
+        copy(&r[k])
+    } else {
+        Vec::new()
+    }
+}
+
+/// The set before statement `i` (`df.before`).
+fn before(r: &[Vec<usize>], i: usize) -> Vec<usize>
+    ensures { result ≡ df.before r.now i }
+{
+    at(r, index(i))
+}
+
+/// What `st` makes of `d` in a body of `nslots` slots (`df.transfer`).
+fn transfer(nslots: usize, st: &XStmt, d: Vec<usize>) -> Vec<usize>
+    ensures { result ≡ df.transfer nslots st.now d }
+{
+    match st {
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(n), _)) => {
+            let k = index(*n);
+            let mut d = d;
+            if k < nslots {
+                d.push(k);
+            }
+            d
+        }
+        XStmt::Julia(Stmt::Newvar(n)) => drop_slot(index(*n), &d),
+        _ => d,
+    }
+}
+
+/// The search's step along an edge to the set at index `k` carrying `t` (`df.bump_at`), with `c` whether a set has
+/// shrunk.
+fn bump_at(r: &mut Vec<Vec<usize>>, c: bool, k: usize, t: &[usize]) -> bool
+    ensures { r.new ≡ (df.bump_at (r.old, c) k t.now).0 }
+    ensures { result ≡ (df.bump_at (r.old, c) k t.now).1 }
+{
+    let d = at(r, k);
+    let d2 = inter(&d, t);
+    let c2 = if d2.len() == d.len() { c } else { true };
+    if k < r.len() {
+        r[k] = d2;
+    }
+    c2
+}
+
+/// The same along an edge to statement `j`, a label (`df.bump`).
+fn bump(r: &mut Vec<Vec<usize>>, c: bool, j: usize, t: &[usize]) -> bool
+    ensures { r.new ≡ (df.bump (r.old, c) j t.now).0 }
+    ensures { result ≡ (df.bump (r.old, c) j t.now).1 }
+{
+    if j == 0 {
+        return c;
+    }
+    bump_at(r, c, j - 1, t)
+}
+
+/// Statement `i`'s edges (`df.flow`).
+fn flow(nslots: usize, i: usize, st: &XStmt, r: &mut Vec<Vec<usize>>, c: bool) -> bool
+    ensures { r.new ≡ (df.flow nslots i st.now (r.old, c)).0 }
+    ensures { result ≡ (df.flow nslots i st.now (r.old, c)).1 }
+{
+    let d = before(r, i);
+    match st {
+        XStmt::Julia(Stmt::Goto(l)) => bump(r, c, *l, &d),
+        XStmt::Julia(Stmt::GotoIfNot(_, l)) => {
+            let c1 = bump_at(r, c, i, &d);
+            bump(r, c1, *l, &d)
+        }
+        XStmt::Julia(Stmt::Ret(_)) => c,
+        XStmt::Julia(Stmt::Enter(l)) => {
+            let c1 = bump_at(r, c, i, &d);
+            let none: Vec<usize> = Vec::new();
+            bump(r, c1, *l, &none)
+        }
+        _ => {
+            let t = transfer(nslots, st, d);
+            bump_at(r, c, i, &t)
+        }
+    }
+}
+
+/// One sweep over every statement's edges (`df.sweep` from statement 1).
+fn sweep(nslots: usize, code: &[XStmt], r: Vec<Vec<usize>>) -> (Vec<Vec<usize>>, bool)
+    ensures { result ≡ df.sweep nslots code.now 1 (r, false) }
+{
+    let mut r = r;
+    let mut c = false;
+    let mut k: usize = 0;
+    while k < code.len() {
+        c = flow(nslots, k + 1, &code[k], &mut r, c);
+        k += 1;
+    }
+    (r, c)
+}
+
+/// Sweeps until one shrinks nothing, `k + 1` at most (`df.settle`).
+fn settle(nslots: usize, code: &[XStmt], k: usize, r: Vec<Vec<usize>>) -> Vec<Vec<usize>>
+    ensures { result ≡ df.settle nslots code.now k r }
+{
+    let mut r = r;
+    let mut k = k;
+    while k > 0 {
+        let (r2, c) = sweep(nslots, code, r);
+        if !c {
+            return r2;
+        }
+        r = r2;
+        k -= 1;
+    }
+    let (r2, _c) = sweep(nslots, code, r);
+    r2
+}
+
+/// The search's start (`df.start`): the arguments' slots before statement 1, every slot before each other.
+fn start(x: &XCode) -> Vec<Vec<usize>>
+    ensures { result ≡ df.start x.now }
+{
+    let mut r: Vec<Vec<usize>> = Vec::new();
+    r.push(upto(x.nargs));
+    let n = x.code.len();
+    let mut k: usize = 0;
+    while k + 1 < n {
+        r.push(upto(x.slotnames.len()));
+        k += 1;
+    }
+    r
+}
+
+/// Whether an edge to statement `j` carrying `t` is kept (`df.edge_ok`).
+fn edge_ok(r: &[Vec<usize>], j: usize, t: &[usize]) -> bool
+    ensures { result ≡ df.edge_ok r.now j t.now }
+{
+    sub(&before(r, j), t) | (j == 0)
+}
+
+/// Whether an edge to the set at index `k` carrying `t` is kept (`df.edge_at`).
+fn edge_at(r: &[Vec<usize>], k: usize, t: &[usize]) -> bool
+    ensures { result ≡ df.edge_at r.now k t.now }
+{
+    sub(&at(r, k), t)
+}
+
+/// Whether statement `i`'s edges are kept (`df.stmt_ok`).
+fn stmt_ok(nslots: usize, r: &[Vec<usize>], i: usize, st: &XStmt) -> bool
+    ensures { result ≡ df.stmt_ok nslots r.now i st.now }
+{
+    let d = before(r, i);
+    match st {
+        XStmt::Julia(Stmt::Goto(l)) => edge_ok(r, *l, &d),
+        XStmt::Julia(Stmt::GotoIfNot(_, l)) => edge_at(r, i, &d) & edge_ok(r, *l, &d),
+        XStmt::Julia(Stmt::Ret(_)) => true,
+        XStmt::Julia(Stmt::Enter(l)) => {
+            let none: Vec<usize> = Vec::new();
+            edge_at(r, i, &d) & edge_ok(r, *l, &none)
+        }
+        _ => {
+            let t = transfer(nslots, st, d);
+            edge_at(r, i, &t)
+        }
+    }
+}
+
+/// Whether `r` is a certificate for `x` (`df.check`): the entry's set within the arguments', every edge kept.
+pub fn check(x: &XCode, r: &[Vec<usize>]) -> bool
+    ensures { result ≡ df.check x.now r.now }
+{
+    if !sub(&before(r, 1), &upto(x.nargs)) {
+        return false;
+    }
+    let nslots = x.slotnames.len();
+    let mut k: usize = 0;
+    while k < x.code.len() {
+        if !stmt_ok(nslots, r, k + 1, &x.code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The slots definitely defined before each statement of `x` (`df.defined_slots`): what the search finds if it
+/// is a certificate, else nothing. `DefinedSlotsAnalyzerPass`'s run.
+pub fn defined_slots(x: &XCode) -> Vec<Vec<usize>>
+    ensures { result ≡ df.defined_slots x.now }
+{
+    let r = settle(x.slotnames.len(), &x.code, x.code.len(), start(x));
+    if check(x, &r) {
+        r
+    } else {
+        Vec::new()
+    }
+}
