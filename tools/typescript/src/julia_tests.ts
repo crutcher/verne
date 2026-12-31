@@ -63,9 +63,10 @@
  * reads (#2924). Every Julia this tool starts runs inside a 1 GB cap (`capped`:
  * `tools/shell/probe.sh --mem 1G`), the reader 20 files at a time. Verne is the built binary: `bazel build
  * //crates/verne/cli/verne` first.
- * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
- * default evaluator (the recursion) and with `--machine`; it agrees only if both agree with Julia, and a
- * verdict that only the machine gives says `[--machine]`. Verne runs in its development mode (`VERNE_DEV=1`,
+ * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): with
+ * `--recursion` and with `--machine` (the default since #2847), each named, so neither depends on the
+ * default; it agrees only if both agree with Julia, and a verdict that only the machine gives says
+ * `[--machine]`. Verne runs in its development mode (`VERNE_DEV=1`,
  * #2879; `lib/verne_dev.ts`), whose lines after a failed run's report name a refusal that has no code yet
  * (#2544): the report keeps `(unnamed) | at:STATEMENT` (or `exception:SHOW`), and the tally, `rank` and
  * `coverage` count it as that blocker. Where the development mode places such a refusal only in the
@@ -656,7 +657,7 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
       if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
     }
     const lacks = (n: string) => n.startsWith("@") || (x.globals ?? []).includes(n);
-    const verne = await runOne([verneBinary()], path, 60, true);
+    const verne = await runOne([verneBinary(), "--recursion"], path, 60, true);
     let recursion = judge(x.kind, expected, verne, path, lacks, x.test);
     // An error Julia's run was kept with before its stack trace's lines were (2026-12-26): when it would
     // agree, Julia runs it again for them, so that an error from setup is told from the test's.

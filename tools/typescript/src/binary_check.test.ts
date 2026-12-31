@@ -61,17 +61,17 @@ test("multi-file programs: a folder each with a main.jl, sorted; their folder's 
   expect(inDir(latin1("in /w/é/sub/a.jl:2\n   @ /w/é/main.jl:3:1\n/w/éx\n"), "/w/é")).toBe(latin1("in DIR/sub/a.jl:2\n   @ DIR/main.jl:3:1\n/w/éx\n"));
 });
 
-test("both passes: the default evaluator and the machine", () => {
+test("both passes: the default evaluator (the machine, #2847) and the recursion", () => {
   expect(PASSES).toEqual([
     [[], ""],
-    [["--machine"], " [--machine]"],
+    [["--recursion"], " [--recursion]"],
   ]);
 });
 
 test("programs that never end are checked by both evaluators, each for the lines it prints first (#921)", () => {
   expect(ENDLESS.map(([name, , lines, ways]) => [name, lines, ways])).toEqual([
-    ["a loop after a print", 1, [[], ["--machine"]]],
-    ["a loop that prints", 40000, [[], ["--machine"]]],
+    ["a loop after a print", 1, [[], ["--recursion"]]],
+    ["a loop that prints", 40000, [[], ["--recursion"]]],
   ]);
   for (const [, text] of ENDLESS) expect(text).toContain("while true");
 });

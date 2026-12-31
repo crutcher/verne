@@ -34,8 +34,8 @@ what that build prints.
 4. **Running** (`crates/verne/eval`): the lowered code is interpreted, with Julia's types
    (`crates/verne/types`), its method tables and multiple dispatch (`crates/verne/dispatch`), and its
    builtins. It can run in two ways, proved to give exactly the same results: one runs a call by
-   calling itself, and the other (`verne --machine`) keeps the waiting callers as data, so deep
-   recursion doesn't depend on the host's stack. Output is written as it happens, not when the
+   calling itself (`verne --recursion`), and the other, the machine, which `verne` runs by default
+   (#2847), keeps the waiting callers as data, so deep recursion doesn't depend on the host's stack. Output is written as it happens, not when the
    program ends.
 
 **What a program asks of the world.** A running program never reaches outside itself directly.
