@@ -762,8 +762,8 @@ a module is refused, as nine of the prelude's 171 are. A run that never enters o
 asks that the run with those bodies shut doesn't end in `unsupported`. A statement at top level may declare other names
 (`y = 1`, whose code reads `Main` for `Core.declare_global(Main, :y, true)`), if nothing else reads the module's place.
 
-Not answered: `m = Main`, `const y = 1` and a struct with `const` fields, which read `Main` otherwise; a program that
-itself ends in `unsupported`.
+Not answered: `m = Main`, which hands the module on; a struct that names itself (`fill_struct`); a program that itself
+ends in `unsupported`.
 
 | Name | Says |
 |---|---|
