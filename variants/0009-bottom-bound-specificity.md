@@ -40,5 +40,5 @@ So `jl_type_morespecific_no_subtype(Type{T} where T<:Union{}, Type{Union{}})` is
 ## What Verne does
 
 `tv_a` answers `none` where Julia's rule answers `true`: an opened variable whose upper bound is
-`Union{}`, compared invariantly. `crates/verne/types/src/gspecific/tests.rt` holds the case
+`Union{}`, compared invariantly. `crates/verne/types/tests/src/gspecific_tests.rt` holds the case
 (`open_ms_types_agree_with_julia`).
