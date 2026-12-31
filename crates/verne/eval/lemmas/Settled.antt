@@ -1,0 +1,819 @@
+-- A reading of a global stays right while the process grows (#4337, after #3824; `specs/Marks.antt`'s `reach`):
+-- where a read of module `k`'s `n` at version `v` ends at `r` in `p`, it ends there in every later `q`, or `n` has a
+-- partition made since that rc2 backdates to `v`, and then the read is refused (R4126) (`settled`).
+--
+-- - **`Past p q`**: at each version that `p` had, a name of Main or of a module that `p` had is in `q` where it was
+--   (`ListPast`): the partition that covers the version has the same first world and the same kind up to
+--   `same_part`. Each change that opens a partition opens it past `p`'s newest version, so it makes such a `q`:
+--   `Forward`, a preorder, holds of each writer below. It doesn't of `pr.put_initial`, which binds a name at every
+--   version: only a module just made gets one (`include`).
+-- - **`Quiet p q`**: no `using`, no `export` and no change of Base's own bindings between them: those have no
+--   versions in Verne, and a read takes the newest.
+--
+-- As in `Lemmas.Later`, `q` has a version left (`room`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, and-l, and-r
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, identical, module_v, ok, thrown
+from Rattle.base.specs.Lemmas.Identical use identical-symm, identical-trans
+from Rattle.dispatch.types use Range
+from text.TextBytes use bytes
+use Rattle.dispatch.specs as dp
+from Rattle.xir.specs use Reach, own, import_of, used, implicit, ambiguous
+from Rattle.eval.specs.BaseNames use is_base_export
+from Rattle.eval.specs.Process use Process, Store, Space, Global, Partition, PartKind, UserModule, chain, BindingKind, Seen,
+    covered, before, no_binding, declared_p, constant_p, imported_p, typed_p, same_part, set_kind, user_at, room, stamp, bump, join,
+    seen_kind, backdated, look_at, seen_at, kind_at, kind_in, oldest
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Modules as md
+from Rattle.eval.specs.Store use newest, append
+from Rattle.eval.specs.Marks use leads, stop_in, stop_at, ended, newest_first, target, taken, used_reach, seen_reach, base_reach,
+    user_reach, reach
+from Rattle.eval.specs.Lemmas.Later use parts, first_of, held_at, same_part-refl, same_part-trans, room-back, user_at-some
+
+-- ---- One name's chain
+
+-- The partition of a chain that a read at version `v` finds.
+abbrev pub cover : ℕ → List Partition → Option Partition
+cover v [] = none
+cover v (q ∷ qs) = cond (dp.covers (Partition.live q) v) (some q) (cover v qs)
+
+-- Two reads found the same: no partition, or one with the same first world and kind.
+abbrev pub Alike : Option Partition → Option Partition → Type 0
+Alike none none = zero ≡ zero
+Alike (some a) (some b) = (first_of a ≡ first_of b) × (same_part (Partition.kind a) (Partition.kind b) ≡ true)
+Alike none (some b) = ⊥
+Alike (some a) none = ⊥
+
+alike-refl : (a : Option Partition) → Alike a a
+alike-refl none = refl
+alike-refl (some a) = (refl, same_part-refl (Partition.kind a))
+
+alike-trans : (a b c : Option Partition) → Alike a b → Alike b c → Alike a c
+alike-trans none none none h k = refl
+alike-trans (some a) (some b) (some c) h k = (h.0 ∙ k.0, same_part-trans (Partition.kind a) (Partition.kind b) (Partition.kind c) h.1 k.1)
+alike-trans none none (some c) h k = absurd k
+alike-trans none (some b) c h k = absurd h
+alike-trans (some a) none c h k = absurd h
+alike-trans (some a) (some b) none h k = absurd k
+
+-- Whether rc2 backdates a partition of this kind (`pr.backdated`).
+abbrev pub backs : PartKind → Bool
+backs declared_p = false
+backs (constant_p v) = true
+backs (imported_p j m x) = true
+backs (typed_p h) = false
+
+backs-before : (a : PartKind) (d : Bool) → backdated (before a d) ≡ backs a
+backs-before declared_p d = refl
+backs-before (constant_p v) d = refl
+backs-before (imported_p j m x) d = refl
+backs-before (typed_p h) d = refl
+
+backs-same : (a b : PartKind) → same_part a b ≡ true → backs a ≡ backs b
+backs-same declared_p declared_p h = refl
+backs-same (constant_p u) (constant_p v) h = refl
+backs-same (imported_p i l x) (imported_p j m y) h = refl
+backs-same (typed_p a) (typed_p b) h = refl
+backs-same a b h = absurd cc
+
+-- `hs` finds each name at each version up to `w` as `gs` does, and backdates what `gs` does.
+abbrev pub PastAt : ℕ → List ℕ → List Global → List Global → Type 0
+PastAt v x gs hs = Alike (cover v (parts x gs)) (cover v (parts x hs)) × (backdated (look_at v x gs) ≡ true → backdated (look_at v x hs) ≡ true)
+
+abbrev pub ListPast : ℕ → List Global → List Global → Type 0
+ListPast w gs hs = (v : ℕ) → leb v w ≡ true → (x : List ℕ) → PastAt v x gs hs
+
+-- Each name's newest partition is open: it has no last world.
+abbrev pub open_head : List Partition → Type 0
+open_head [] = zero ≡ zero
+open_head (q ∷ qs) = Range.last (Partition.live q) ≡ none
+
+
+past-refl : (w : ℕ) (gs : List Global) → ListPast w gs gs
+past-refl w gs v l x = (alike-refl (cover v (parts x gs)), λ h. h)
+
+past-trans : (w u : ℕ) (gs hs is : List Global) → leb w u ≡ true → ListPast w gs hs → ListPast u hs is → ListPast w gs is
+past-trans w u gs hs is l a b v m x =
+  let s = a v m x in
+  let t = b v (grind (l, m)) x in
+  (alike-trans (cover v (parts x gs)) (cover v (parts x hs)) (cover v (parts x is)) s.0 t.0, λ h. t.1 (s.1 h))
+
+-- ---- What a read finds, by the partition that covers its version
+
+kind_in-cover : (v : ℕ) (c : Option Value) (qs : List Partition) (o : Option Partition) → cover v qs ≡ o
+    → kind_in v c qs ≡ elim o [ | some q ↦ some (join (Partition.kind q) c) | none ↦ none ]
+kind_in-cover v c [] none e = refl
+kind_in-cover v c [] (some q) e = absurd (cc (e))
+kind_in-cover v c (q ∷ qs) o e = elim (dec (dp.covers (Partition.live q) v)) [
+  | inl a ↦
+      let i : some q ≡ o = grind_qf (a, e) in
+      rw (a) (subst (λ y. some (join (Partition.kind q) c) ≡ elim y [ | some q ↦ some (join (Partition.kind q) c) | none ↦ none ]) i refl)
+  | inr a ↦ rw (a) (kind_in-cover v c qs o (grind_qf (a, e)))
+]
+
+-- What a read finds is the covering partition's kind with a cell, or no kind.
+found-some : (v : ℕ) (x : List ℕ) (gs : List Global) (q : Partition) → cover v (parts x gs) ≡ some q
+    → (c : Option Value) × (seen_kind (look_at v x gs) ≡ some (join (Partition.kind q) c))
+found-some v x [] q e = absurd (cc (e))
+found-some v x (g ∷ rest) q e = elim (dec (same (Global.name g) x)) [
+  | inl a ↦
+      let k = kind_in-cover v (Global.cell g) (chain g) (some q) (grind_qf (a, e)) in
+      (Global.cell g, rw (a, k) refl)
+  | inr a ↦
+      let r = found-some v x rest q (grind_qf (a, e)) in
+      (r.0, rw (a) r.1)
+]
+
+found-none : (v : ℕ) (x : List ℕ) (gs : List Global) → cover v (parts x gs) ≡ none → seen_kind (look_at v x gs) ≡ none
+found-none v x [] e = refl
+found-none v x (g ∷ rest) e = elim (dec (same (Global.name g) x)) [
+  | inl a ↦
+      let k = kind_in-cover v (Global.cell g) (chain g) none (grind_qf (a, e)) in
+      rw (a, k) refl
+  | inr a ↦ rw (a) (found-none v x rest (grind_qf (a, e)))
+]
+
+same-refl : (a : List ℕ) → same a a ≡ true
+same-refl [] = refl
+same-refl (x ∷ xs) = grind (same-refl xs)
+
+same-eq : (a b : List ℕ) → same a b ≡ true → a ≡ b
+same-eq [] [] h = refl
+same-eq [] (y ∷ ys) h = absurd (cc (h))
+same-eq (x ∷ xs) [] h = absurd (cc (h))
+same-eq (x ∷ xs) (y ∷ ys) h =
+  let e : x ≡ y = grind (and-l (eqb x y) (same xs ys) h) in
+  let r = same-eq xs ys (and-r (eqb x y) (same xs ys) h) in
+  cc (e, r)
+
+leads-same : (a b : PartKind) → same_part a b ≡ true → leads a ≡ leads b
+leads-same declared_p declared_p h = refl
+leads-same (constant_p u) (constant_p v) h = refl
+leads-same (imported_p i l x) (imported_p j m y) h =
+  let e : i ≡ j = grind (h) in
+  let f = same-eq l m (grind (h)) in
+  cc (e, f)
+leads-same (typed_p a) (typed_p b) h = refl
+leads-same a b h = absurd cc
+
+-- Where a read that finds partition `o` stops (`stop_in`).
+abbrev pub stop_of : Option Partition → Option (ℕ × Option (ℕ × List ℕ))
+stop_of none = none
+stop_of (some q) = some (first_of q, leads (Partition.kind q))
+
+stop-cover : (v : ℕ) (x : List ℕ) (gs : List Global) → stop_at v x gs ≡ stop_of (cover v (parts x gs))
+stop-cover v x [] = refl
+stop-cover v x (g ∷ rest) = elim (dec (same (Global.name g) x)) [
+  | inl a ↦ rw (a) (go (chain g))
+  | inr a ↦ rw (a) (stop-cover v x rest)
+]
+  where
+    go : (qs : List Partition) → stop_in v qs ≡ stop_of (cover v qs)
+    go [] = refl
+    go (q ∷ qs) = elim (dec (dp.covers (Partition.live q) v)) [ | inl c ↦ rw (c) refl | inr c ↦ rw (c) (go qs) ]
+
+-- So the read of a name's own chain ends where it did.
+stop-kept : (v : ℕ) (x : List ℕ) (gs hs : List Global) → PastAt v x gs hs → stop_at v x hs ≡ stop_at v x gs
+stop-kept v x gs hs h = stop-cover v x hs ∙ go (cover v (parts x gs)) (cover v (parts x hs)) h.0 ∙ sym (stop-cover v x gs)
+  where
+    go : (a b : Option Partition) → Alike a b → stop_of b ≡ stop_of a
+    go none none h = refl
+    go (some a) (some b) h =
+      let l = leads-same (Partition.kind a) (Partition.kind b) h.1 in
+      cc (l, h.0)
+    go none (some b) h = absurd h
+    go (some a) none h = absurd h
+
+-- ---- A list of bindings rewritten
+
+-- `hs` is what a change made at version `w` left of `gs`.
+abbrev pub ListFwd : ℕ → List Global → List Global → Type 0
+ListFwd w gs hs = (x : List ℕ) → open_head (parts x gs) → open_head (parts x hs) × ((v : ℕ) → leb v w ≡ true → PastAt v x gs hs)
+
+pub fwd-refl : (w : ℕ) (gs : List Global) → ListFwd w gs gs
+fwd-refl w gs x o = (o, λ v l. past-refl w gs v l x)
+
+last-step : (z q : Partition) (qs : List Partition)
+    → get_elem? (z ∷ q ∷ qs) (length (z ∷ q ∷ qs) - 1) ≡ get_elem? (q ∷ qs) (length (q ∷ qs) - 1)
+last-step z q qs =
+  let e : length (z ∷ q ∷ qs) - 1 ≡ suc (length (q ∷ qs) - 1) = grind in
+  ap (get_elem? (z ∷ q ∷ qs)) e
+
+last-some : (q : Partition) (qs : List Partition) → (z : Partition) × (get_elem? (q ∷ qs) (length (q ∷ qs) - 1) ≡ some z)
+last-some q [] = (q, refl)
+last-some q (r ∷ rs) = let i = last-some r rs in (i.0, last-step q r rs ∙ i.1)
+
+oldest-same : (w : ℕ) (k : BindingKind) (g : Global) → backs (oldest (pr.rebind_at w k g)) ≡ backs (oldest g)
+oldest-same w k g = elim (dec (pr.kind_moves k g)) [
+  | inl m ↦ go (Global.older g) refl m
+  | inr m ↦ still (Global.older g) refl m
+]
+  where
+    go : (qs : List Partition) → Global.older g ≡ qs → pr.kind_moves k g ≡ true → backs (oldest (pr.rebind_at w k g)) ≡ backs (oldest g)
+    go [] e m = rw (m, e) refl
+    go (q ∷ qs) e m = rw (m, e, last-step (pr.close_at w (Global.part g)) q qs, (last-some q qs).1) refl
+    still : (qs : List Partition) → Global.older g ≡ qs → pr.kind_moves k g ≡ false → backs (oldest (pr.rebind_at w k g)) ≡ backs (oldest g)
+    still [] e m = rw (m, e) (sym (backs-same (Partition.kind (Global.part g)) (pr.split k).0 (grind (m))))
+    still (q ∷ qs) e m = grind (m, e)
+
+-- A read that finds only a later partition, and backdates it.
+backs-seen : (v : ℕ) (g : Global) → backdated (seen_at v g) ≡ true → (cover v (chain g) ≡ none) × (backs (oldest g) ≡ true)
+backs-seen v g h = elim (dec_opt (cover v (chain g))) [
+  | inl qp ↦ let k = kind_in-cover v (Global.cell g) (chain g) (some qp.0) qp.1 in absurd (cc (sym (subst (λ s. backdated (elim s [ | some x ↦ covered x | none ↦ before (oldest g) (pr.defined_now g) ]) ≡ true) k h)))
+  | inr e ↦
+      let k = kind_in-cover v (Global.cell g) (chain g) none e in
+      let b = subst (λ s. backdated (elim s [ | some x ↦ covered x | none ↦ before (oldest g) (pr.defined_now g) ]) ≡ true) k h in
+      (e, sym (backs-before (oldest g) (pr.defined_now g)) ∙ b)
+]
+
+seen-backs : (v : ℕ) (g : Global) → cover v (chain g) ≡ none → backs (oldest g) ≡ true → backdated (seen_at v g) ≡ true
+seen-backs v g e b =
+  let k = kind_in-cover v (Global.cell g) (chain g) none e in
+  subst (λ s. backdated (elim s [ | some x ↦ covered x | none ↦ before (oldest g) (pr.defined_now g) ]) ≡ true) (sym k)
+    (backs-before (oldest g) (pr.defined_now g) ∙ b)
+
+alike-none : (a b : Option Partition) → Alike a b → a ≡ none → b ≡ none
+alike-none none none h e = refl
+alike-none none (some b) h e = absurd h
+alike-none (some a) b h e = absurd (cc (e))
+
+-- A binding made `k` by a change that closes at `w`: a read at a version up to `w` finds what it did.
+rebind-cover : (w v : ℕ) (k : BindingKind) (g : Global) → leb v w ≡ true → Range.last (Partition.live (Global.part g)) ≡ none
+    → Alike (cover v (chain g)) (cover v (chain (pr.rebind_at w k g)))
+rebind-cover w v k g l o = elim (dec (pr.kind_moves k g)) [
+  | inl m ↦
+      let new : dp.covers (dp.since (suc w)) v ≡ false = grind (l) in
+      let old : dp.covers (Partition.live (pr.close_at w (Global.part g))) v ≡ dp.covers (Partition.live (Global.part g)) v = grind_qf (o, l) in
+      elim (dec (dp.covers (Partition.live (Global.part g)) v)) [
+        | inl c ↦ rw (m, new, old ∙ c, c) (refl, same_part-refl (Partition.kind (Global.part g)))
+        | inr c ↦ rw (m, new, old ∙ c, c) (alike-refl (cover v (Global.older g)))
+      ]
+  | inr m ↦ elim (dec (dp.covers (Partition.live (Global.part g)) v)) [
+    | inl c ↦ rw (m, c) (refl, grind (m))
+    | inr c ↦ rw (m, c) (alike-refl (cover v (Global.older g)))
+  ]
+]
+
+rebind-name : (w : ℕ) (k : BindingKind) (g : Global) → Global.name (pr.rebind_at w k g) ≡ Global.name g
+rebind-name w k g = elim (dec (pr.kind_moves k g)) [ | inl m ↦ rw (m) refl | inr m ↦ rw (m) refl ]
+
+rebind-open : (w : ℕ) (k : BindingKind) (g : Global) → Range.last (Partition.live (Global.part g)) ≡ none
+    → Range.last (Partition.live (Global.part (pr.rebind_at w k g))) ≡ none
+rebind-open w k g o = elim (dec (pr.kind_moves k g)) [ | inl m ↦ rw (m) refl | inr m ↦ rw (m) o ]
+
+-- **A binding made something else** (`set_kind`, every writer's core).
+pub set_kind-fwd : (w : ℕ) (n : List ℕ) (k : BindingKind) (gs : List Global) → ListFwd w gs (set_kind w n k gs)
+set_kind-fwd w n k [] x o = elim (dec (same n x)) [
+  | inl s ↦ rw (s) (refl, λ v l.
+      let new : dp.covers (dp.since (suc w)) v ≡ false = grind (l) in
+      rw (new) (refl, λ h. absurd (cc (h))))
+  | inr s ↦ rw (s) (refl, λ v l. (refl, λ h. h))
+]
+set_kind-fwd w n k (g ∷ rest) x o = elim (dec (same (Global.name g) n)) [
+  | inl s ↦
+      let r = pr.rebind_at w k g in
+      let i : set_kind w n k (g ∷ rest) ≡ r ∷ rest = rw (s) refl in
+      subst (λ hs. open_head (parts x hs) × ((v : ℕ) → leb v w ≡ true → PastAt v x (g ∷ rest) hs)) (sym i)
+        (elim (dec (same (Global.name g) x)) [
+          | inl t ↦
+              let u : same (Global.name r) x ≡ true = ap (λ y. same y x) (rebind-name w k g) ∙ t in
+              let oh : Range.last (Partition.live (Global.part g)) ≡ none = subst (λ b. open_head (cond b (chain g) (parts x rest))) t o in
+              rw (u, t) (rebind-open w k g oh, λ v l.
+                let c = rebind-cover w v k g l oh in
+                (c, λ h.
+                  let b = backs-seen v g h in
+                  seen-backs v r (alike-none (cover v (chain g)) (cover v (chain r)) c b.0) (oldest-same w k g ∙ b.1)))
+          | inr t ↦
+              let u : same (Global.name r) x ≡ false = ap (λ y. same y x) (rebind-name w k g) ∙ t in
+              rw (u, t) (fwd-refl w rest x (subst (λ b. open_head (cond b (chain g) (parts x rest))) t o))
+        ])
+  | inr s ↦
+      let i : set_kind w n k (g ∷ rest) ≡ g ∷ set_kind w n k rest = rw (s) refl in
+      subst (λ hs. open_head (parts x hs) × ((v : ℕ) → leb v w ≡ true → PastAt v x (g ∷ rest) hs)) (sym i)
+        (elim (dec (same (Global.name g) x)) [
+          | inl t ↦ rw (t) (subst (λ b. open_head (cond b (chain g) (parts x rest))) t o, λ v l. (alike-refl (cover v (chain g)), λ h. h))
+          | inr t ↦ rw (t) (set_kind-fwd w n k rest x (subst (λ b. open_head (cond b (chain g) (parts x rest))) t o))
+        ])
+]
+
+pub declare-fwd : (w : ℕ) (n : List ℕ) (s : Bool) (gs : List Global) → ListFwd w gs (pr.declare w n s gs)
+declare-fwd w n s gs = elim (dec_opt (pr.declared_kind s (pr.find n gs))) [
+  | inl kp ↦ let i : pr.declare w n s gs ≡ set_kind w n kp.0 gs = rw (kp.1) refl in subst (ListFwd w gs) (sym i) (set_kind-fwd w n kp.0 gs)
+  | inr e ↦ let i : pr.declare w n s gs ≡ gs = rw (e) refl in subst (ListFwd w gs) (sym i) (fwd-refl w gs)
+]
+
+-- ---- The user modules
+
+-- Module by module: every newest partition stays open, and a module there was keeps its past.
+abbrev pub ModsFwd : ℕ → List UserModule → List UserModule → Type 0
+ModsFwd w us vs = (i : ℕ) (x : List ℕ) → open_head (parts x (held_at i us))
+    → open_head (parts x (held_at i vs)) × (ltb i (length us) ≡ true → (v : ℕ) → leb v w ≡ true → PastAt v x (held_at i us) (held_at i vs))
+
+pub mods-refl : (w : ℕ) (us : List UserModule) → ModsFwd w us us
+mods-refl w us i x o = let r = fwd-refl w (held_at i us) x o in (r.0, λ b. r.1)
+
+pub set-fwd : (w : ℕ) (us : List UserModule) (j : ℕ) (m m2 : UserModule) → get_elem? us j ≡ some m
+    → ListFwd w (UserModule.globals m) (UserModule.globals m2) → ModsFwd w us (set us j m2)
+set-fwd w [] j m m2 e s i x o = absurd (grind (e))
+set-fwd w (y ∷ ys) zero m m2 e s zero x o =
+  let q : y ≡ m = grind (e) in
+  let r = subst (λ z. ListFwd w (UserModule.globals z) (UserModule.globals m2)) (sym q) s x o in
+  (r.0, λ b. r.1)
+set-fwd w (y ∷ ys) zero m m2 e s (suc i) x o = let r = fwd-refl w (held_at i ys) x o in (r.0, λ b. r.1)
+set-fwd w (y ∷ ys) (suc j) m m2 e s zero x o = let r = fwd-refl w (UserModule.globals y) x o in (r.0, λ b. r.1)
+set-fwd w (y ∷ ys) (suc j) m m2 e s (suc i) x o =
+  let r = set-fwd w ys j m m2 e s i x o in
+  (r.0, λ b. r.1 (grind (b)))
+
+pub made-fwd : (w : ℕ) (us : List UserModule) (m : UserModule) (n : List ℕ) (v : Value)
+    → UserModule.globals m ≡ pr.global_of n (pr.constant v) ∷ [] → ModsFwd w us (us ++ (m ∷ []))
+made-fwd w [] m n v e zero x o =
+  (rw (e) (elim (dec (same n x)) [ | inl s ↦ rw (s) refl | inr s ↦ rw (s) refl ]), λ b. absurd (grind (b)))
+made-fwd w [] m n v e (suc i) x o = (refl, λ b. absurd (grind (b)))
+made-fwd w (y ∷ ys) m n v e zero x o = let r = fwd-refl w (UserModule.globals y) x o in (r.0, λ b. r.1)
+made-fwd w (y ∷ ys) m n v e (suc i) x o =
+  let r = made-fwd w ys m n v e i x o in
+  (r.0, λ b. r.1 (grind (b)))
+
+-- ---- Processes
+
+abbrev pub mains : Process → List Global
+mains p = Store.globals (Process.store p)
+
+abbrev pub mods : Process → List UserModule
+mods p = Store.modules (Process.store p)
+
+-- Every newest partition of Main's and the user modules' names is open.
+abbrev pub Opened : Process → Type 0
+Opened p = ((x : List ℕ) → open_head (parts x (mains p))) × ((i : ℕ) (x : List ℕ) → open_head (parts x (held_at i (mods p))))
+
+-- `q` is later than `p` in one run: at `p`'s versions, a name of Main or of a module `p` has is where it was.
+abbrev pub Past : Process → Process → Type 0
+Past p q = (leb (newest p) (newest q) ≡ true) × (leb (length (mods p)) (length (mods q)) ≡ true)
+    × (room q ≡ true → ListPast (newest p) (mains p) (mains q)
+        × ((i : ℕ) → ltb i (length (mods p)) ≡ true → ListPast (newest p) (held_at i (mods p)) (held_at i (mods q))))
+
+-- What each change of a run does.
+abbrev pub Forward : Process → Process → Type 0
+Forward p q = Opened p → Opened q × Past p q
+
+pub forward-refl : (p : Process) → Forward p p
+forward-refl p o = (o, (grind, grind, λ r. (past-refl (newest p) (mains p), λ i b. past-refl (newest p) (held_at i (mods p)))))
+
+pub past-over : (p q r : Process) → Past p q → Past q r → Past p r
+past-over p q r a b = (grind (a.0, b.0), grind (a.1, b.1), λ m.
+  let n = room-back q r b.0 m in
+  (past-trans (newest p) (newest q) (mains p) (mains q) (mains r) a.0 (a.2 n).0 (b.2 m).0, λ i l.
+    past-trans (newest p) (newest q) (held_at i (mods p)) (held_at i (mods q)) (held_at i (mods r)) a.0 ((a.2 n).1 i l)
+      ((b.2 m).1 i (grind (l, a.1)))))
+
+pub forward-trans : (p q r : Process) → Forward p q → Forward q r → Forward p r
+forward-trans p q r a b o =
+  let x = a o in
+  let y = b x.0 in
+  (y.0, past-over p q r x.1 y.1)
+
+bump-newest : (c : Bool) (q : Process) → leb (newest q) (newest (bump c q)) ≡ true
+bump-newest c q = elim (dec (c && room q)) [ | inl t ↦ grind (t) | inr f ↦ grind (f) ]
+
+bump-mains : (c : Bool) (q : Process) → mains (bump c q) ≡ mains q
+bump-mains c q = elim (dec (c && room q)) [ | inl t ↦ rw (t) refl | inr f ↦ rw (f) refl ]
+
+bump-mods : (c : Bool) (q : Process) → mods (bump c q) ≡ mods q
+bump-mods c q = elim (dec (c && room q)) [ | inl t ↦ rw (t) refl | inr f ↦ rw (f) refl ]
+
+-- **A writer goes forward** where it rewrites `p`'s bindings at `p`'s stamp (`q`), and may move the version on.
+pub write-fwd : (c : Bool) (p q : Process) → newest q ≡ newest p → leb (length (mods p)) (length (mods q)) ≡ true
+    → ListFwd (stamp p) (mains p) (mains q) → ModsFwd (stamp p) (mods p) (mods q) → Forward p (bump c q)
+write-fwd c p q e l g m o =
+  let r = bump c q in
+  let up : leb (newest p) (newest r) ≡ true = grind (e, bump-newest c q) in
+  let a = λ (x : List ℕ). g x (o.0 x) in
+  let b = λ (i : ℕ) (x : List ℕ). m i x (o.1 i x) in
+  rw (bump-mains c q, bump-mods c q) ((λ x. (a x).0, λ i x. (b i x).0), (up, l, λ k.
+    let t : stamp p ≡ newest p = rw (room-back p r up k) refl in
+    (λ v h x. (a x).1 v (subst (λ w. leb v w ≡ true) (sym t) h), λ i j v h x. (b i x).1 j v (subst (λ w. leb v w ≡ true) (sym t) h))))
+
+main-fwd : (c : Bool) (p : Process) (gs : List Global) → ListFwd (stamp p) (mains p) gs → Forward p (bump c (pr.set_globals gs p))
+main-fwd c p gs h = write-fwd c p (pr.set_globals gs p) refl grind h (mods-refl (stamp p) (mods p))
+
+base-fwd : (c : Bool) (p : Process) (gs : List Global) → Forward p (bump c (pr.set_base_globals gs p))
+base-fwd c p gs = write-fwd c p (pr.set_base_globals gs p) refl grind (fwd-refl (stamp p) (mains p)) (mods-refl (stamp p) (mods p))
+
+user-fwd : (c : Bool) (p : Process) (j : ℕ) (m m2 : UserModule) → get_elem? (mods p) j ≡ some m
+    → ListFwd (stamp p) (UserModule.globals m) (UserModule.globals m2) → Forward p (bump c (pr.set_modules (set (mods p) j m2) p))
+user-fwd c p j m m2 e h = write-fwd c p (pr.set_modules (set (mods p) j m2) p) refl (grind (set-length (mods p) j m2)) (fwd-refl (stamp p) (mains p))
+  (set-fwd (stamp p) (mods p) j m m2 e h)
+  where
+    set-length : (us : List UserModule) (j : ℕ) (m : UserModule) → length (set us j m) ≡ length us
+    set-length [] j m = grind
+    set-length (u ∷ us) zero m = grind
+    set-length (u ∷ us) (suc j) m = grind (set-length us j m)
+
+-- ---- The writers
+
+pub module_set_kind-fwd : (i : ℕ) (n : List ℕ) (k : BindingKind) (p : Process) → Forward p (pr.module_set_kind i n k p)
+module_set_kind-fwd i n k p =
+  let gs = mains p in
+  let bs = Store.base_globals (Process.store p) in
+  elim (dec (eqb i 1)) [
+    | inl a ↦ rw (a) (base-fwd (pr.moves n k bs) p (set_kind (stamp p) n k bs))
+    | inr a ↦ elim (dec_opt (user_at i (mods p))) [
+      | inl mp ↦
+          rw (a, mp.1, user_at-some i (mods p) mp.0 mp.1) (user-fwd (pr.moves n k (UserModule.globals mp.0)) p (i - 3) mp.0
+            (pr.with_user_globals (set_kind (stamp p) n k (UserModule.globals mp.0)) mp.0) (user_at-some i (mods p) mp.0 mp.1)
+            (set_kind-fwd (stamp p) n k (UserModule.globals mp.0)))
+      | inr b ↦ rw (a, b) (main-fwd (pr.moves n k gs) p (set_kind (stamp p) n k gs) (set_kind-fwd (stamp p) n k gs))
+    ]
+  ]
+
+pub module_define_const-fwd : (i : ℕ) (n : List ℕ) (v : Value) (p : Process) → Forward p (pr.module_define_const i n v p)
+module_define_const-fwd i n v p = module_set_kind-fwd i n (pr.constant v) p
+
+same-fwd : (p : Process) → Forward p (bump false (pr.set_modules (mods p) p))
+same-fwd p = write-fwd false p (pr.set_modules (mods p) p) refl grind (fwd-refl (stamp p) (mains p)) (mods-refl (stamp p) (mods p))
+
+pub module_declare-fwd : (k : ℕ) (n : List ℕ) (s : Bool) (p : Process) → Forward p (pr.module_declare k n s p)
+module_declare-fwd k n s p =
+  let gs = mains p in
+  elim (dec (eqb k 0)) [
+    | inl a ↦ rw (a) (main-fwd (pr.declare_moves n s gs) p (pr.declare (stamp p) n s gs) (declare-fwd (stamp p) n s gs))
+    | inr a ↦ elim (dec (ltb k 3)) [
+      | inl b ↦ rw (a, b) (forward-refl p)
+      | inr b ↦ elim (dec_opt (get_elem? (mods p) (k - 3))) [
+        | inl mp ↦ rw (a, b, mp.1) (user-fwd (pr.declare_moves n s (UserModule.globals mp.0)) p (k - 3) mp.0
+            (pr.with_user_globals (pr.declare (stamp p) n s (UserModule.globals mp.0)) mp.0) mp.1 (declare-fwd (stamp p) n s (UserModule.globals mp.0)))
+        | inr e ↦ rw (a, b, e) (same-fwd p)
+      ]
+    ]
+  ]
+
+pub module_assign-fwd : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → Forward p (pr.module_assign k n v p)
+module_assign-fwd k n v p =
+  let gs = mains p in
+  let y = pr.untyped (some v) in
+  elim (dec (eqb k 0)) [
+    | inl a ↦ rw (a) (main-fwd (pr.moves n y gs) p (set_kind (stamp p) n y gs) (set_kind-fwd (stamp p) n y gs))
+    | inr a ↦ elim (dec (ltb k 3)) [
+      | inl b ↦ rw (a, b) (forward-refl p)
+      | inr b ↦ elim (dec_opt (get_elem? (mods p) (k - 3))) [
+        | inl mp ↦ rw (a, b, mp.1) (user-fwd (pr.moves n y (UserModule.globals mp.0)) p (k - 3) mp.0
+            (pr.with_user_globals (set_kind (stamp p) n y (UserModule.globals mp.0)) mp.0) mp.1 (set_kind-fwd (stamp p) n y (UserModule.globals mp.0)))
+        | inr e ↦ rw (a, b, e) (same-fwd p)
+      ]
+    ]
+  ]
+
+pub append-fwd : (p : Process) → Forward p (append p)
+append-fwd p o = (o, (grind, grind, λ r. (past-refl (newest p) (mains p), λ i b. past-refl (newest p) (held_at i (mods p)))))
+
+-- A module made: the ones there were keep theirs.
+grown-fwd : (p : Process) (m : UserModule) (n : List ℕ) (v : Value) → UserModule.globals m ≡ pr.global_of n (pr.constant v) ∷ []
+    → Forward p (pr.set_modules (mods p ++ (m ∷ [])) p)
+grown-fwd p m n v e = write-fwd false p (pr.set_modules (mods p ++ (m ∷ [])) p) refl (grind (longer (mods p))) (fwd-refl (stamp p) (mains p)) (made-fwd (stamp p) (mods p) m n v e)
+  where
+    longer : (us : List UserModule) → length (us ++ (m ∷ [])) ≡ suc (length us)
+    longer [] = refl
+    longer (u ∷ us) = grind (longer us)
+
+pub new_module-fwd : (n : List ℕ) (par : ℕ) (bare : Bool) (p : Process) → Forward p (pr.new_module n par bare p).1
+new_module-fwd n par bare p =
+  let k = length (mods p) + 3 in
+  elim (dec_opt (pr.parent_names par (mods p))) [
+    | inr e ↦ rw (e) (forward-refl p)
+    | inl sp ↦ elim (dec (ltb k pr.toplevel)) [
+      | inr b ↦ rw (sp.1, b) (forward-refl p)
+      | inl b ↦ rw (sp.1, b) (grown-fwd p (pr.fresh_module n par sp.0 k bare) n (module_v k (pr.child_shown sp.0.1 n)) refl)
+    ]
+  ]
+
+pub new_root-fwd : (n : List ℕ) (p : Process) → Forward p (pr.new_root n p).1
+new_root-fwd n p =
+  let k = length (mods p) + 3 in
+  elim (dec (ltb k pr.toplevel)) [
+    | inr b ↦ rw (b) (forward-refl p)
+    | inl b ↦ rw (b) (grown-fwd p (pr.root_fresh n k) n (module_v k n) refl)
+  ]
+
+-- ---- What a read decides from the modules that are used
+
+-- A module's record is what it was, but for its bindings.
+abbrev pub SameRec : UserModule → UserModule → Type 0
+SameRec m k = (UserModule.space k ≡ UserModule.space m) × (UserModule.bare k ≡ UserModule.bare m) × (UserModule.full k ≡ UserModule.full m)
+
+-- The modules `us` a while later, for a read at version `v`: each has its record and its past, and no module uses a new one.
+abbrev pub Kept : ℕ → List UserModule → List UserModule → Type 0
+Kept v [] [] = zero ≡ zero
+Kept v [] (m ∷ ms) = (Space.users (UserModule.space m) ≡ []) × Kept v [] ms
+Kept v (m ∷ ms) [] = ⊥
+Kept v (m ∷ ms) (k ∷ ks) = SameRec m k × ((x : List ℕ) → PastAt v x (UserModule.globals m) (UserModule.globals k)) × Kept v ms ks
+
+-- What `Kept` says of one module.
+abbrev pub KeptAt : ℕ → UserModule → Option UserModule → Type 0
+KeptAt v m o = (k : UserModule) × ((o ≡ some k) × (SameRec m k × ((x : List ℕ) → PastAt v x (UserModule.globals m) (UserModule.globals k))))
+
+kept-at : (v : ℕ) (us vs : List UserModule) (j : ℕ) (m : UserModule) → Kept v us vs → get_elem? us j ≡ some m → KeptAt v m (get_elem? vs j)
+kept-at v [] vs j m h e = absurd (grind (e))
+kept-at v (y ∷ ys) [] j m h e = absurd h
+kept-at v (y ∷ ys) (k ∷ ks) zero m h e =
+  let q : y ≡ m = grind (e) in
+  subst (λ z. KeptAt v z (get_elem? (k ∷ ks) zero)) q (k, (refl, (h.0, h.1)))
+kept-at v (y ∷ ys) (k ∷ ks) (suc j) m h e = kept-at v ys ks j m h.2 e
+
+kept-user : (v : ℕ) (us vs : List UserModule) (j : ℕ) (m : UserModule) → Kept v us vs → user_at j us ≡ some m → KeptAt v m (user_at j vs)
+kept-user v us vs j m h e = elim (dec (ltb j 3)) [
+  | inl t ↦ absurd (grind (t, e))
+  | inr t ↦ rw (t) (kept-at v us vs (j - 3) m h (grind (t, e)))
+]
+
+-- What one module offers: it stays, unless the module exported the name and bound nothing.
+offer-kept : (v : ℕ) (n : List ℕ) (c : ℕ) (m k : UserModule) → SameRec m k → PastAt v n (UserModule.globals m) (UserModule.globals k)
+    → eqb (md.offer (some (v, v)) n c m) 2 ≡ false → md.offer (some (v, v)) n c k ≡ md.offer (some (v, v)) n c m
+offer-kept v n c m k s h e =
+  let fm = pr.has_index c (Space.users (UserModule.space m)) && eqb (pr.public_flag n (Space.publics (UserModule.space m))) 2 in
+  let fk : (pr.has_index c (Space.users (UserModule.space k)) && eqb (pr.public_flag n (Space.publics (UserModule.space k))) 2) ≡ fm
+         = ap (λ z. pr.has_index c (Space.users z) && eqb (pr.public_flag n (Space.publics z)) 2) s.0 in
+  elim (dec fm) [
+    | inr a ↦ rw (fk, a) refl
+    | inl a ↦ elim (dec_opt (cover v (parts n (UserModule.globals m)))) [
+      | inl qp ↦ elim (dec_opt (cover v (parts n (UserModule.globals k)))) [
+        | inl rp ↦
+            let x = found-some v n (UserModule.globals m) qp.0 qp.1 in
+            let y = found-some v n (UserModule.globals k) rp.0 rp.1 in
+            rw (fk, a, x.1, y.1) refl
+        | inr f ↦ absurd (subst (λ z. Alike z none) qp.1 (subst (λ z. Alike (cover v (parts n (UserModule.globals m))) z) f h.0))
+      ]
+      | inr f ↦
+          let x = found-none v n (UserModule.globals m) f in
+          let y = found-none v n (UserModule.globals k) (alike-none (cover v (parts n (UserModule.globals m))) (cover v (parts n (UserModule.globals k))) h.0 f) in
+          elim (dec (backdated (look_at v n (UserModule.globals m)))) [
+            | inl b ↦ rw (fk, a, x, y, b, h.1 b) refl
+            | inr b ↦ absurd (grind_qf (a, x, b, e))
+          ]
+    ]
+  ]
+
+go-odd : (l : Option (ℕ × ℕ)) (n : List ℕ) (c : ℕ) (a : ℕ × ℕ × Bool) (j : ℕ) (us : List UserModule) → a.2 ≡ true
+    → (md.offers_go l n c a j us).2 ≡ true
+go-odd l n c a j [] e = e
+go-odd l n c a j (u ∷ us) e =
+  go-odd l n c (md.offer_step l n c a j u) (suc j) us (elim (dec (eqb (md.offer l n c u) 1)) [
+    | inl x ↦ elim (dec (eqb a.1 0)) [ | inl y ↦ rw (x, y) e | inr y ↦ rw (x, y) e ]
+    | inr x ↦ elim (dec (eqb (md.offer l n c u) 2)) [ | inl y ↦ rw (x, y) refl | inr y ↦ rw (x, y) e ]
+  ])
+
+offers_go-kept : (v : ℕ) (n : List ℕ) (c : ℕ) (a : ℕ × ℕ × Bool) (j : ℕ) (us vs : List UserModule) → Kept v us vs
+    → (md.offers_go (some (v, v)) n c a j us).2 ≡ false → md.offers_go (some (v, v)) n c a j vs ≡ md.offers_go (some (v, v)) n c a j us
+offers_go-kept v n c a j [] [] h e = refl
+offers_go-kept v n c a j [] (m ∷ ms) h e =
+  let z : md.offer (some (v, v)) n c m ≡ 0 = rw (h.0) refl in
+  let s : md.offer_step (some (v, v)) n c a j m ≡ a = rw (z) refl in
+  ap (λ b. md.offers_go (some (v, v)) n c b (suc j) ms) s ∙ offers_go-kept v n c a (suc j) [] ms h.1 e
+offers_go-kept v n c a j (m ∷ ms) [] h e = absurd h
+offers_go-kept v n c a j (m ∷ ms) (k ∷ ks) h e =
+  let l = some (v, v) in
+  let two : eqb (md.offer l n c m) 2 ≡ false = elim (dec (eqb (md.offer l n c m) 2)) [
+    | inr x ↦ x
+    | inl x ↦
+        let one : eqb (md.offer l n c m) 1 ≡ false = grind (x) in
+        let t = go-odd l n c (md.offer_step l n c a j m) (suc j) ms (rw (one, x) refl) in
+        absurd (cc (t, e))
+  ] in
+  let o = offer-kept v n c m k h.0 (h.1 n) two in
+  let s : md.offer_step l n c a j k ≡ md.offer_step l n c a j m
+        = ap (λ b. cond (eqb b 1) (cond (eqb a.1 0) (j, 1, a.2) (a.0, 2, a.2)) (a.0, a.1, cond (eqb b 2) true a.2)) o in
+  ap (λ b. md.offers_go l n c b (suc j) ks) s ∙ offers_go-kept v n c (md.offer_step l n c a j m) (suc j) ms ks h.2 e
+
+-- Where any module offers a binding, the place given is a module's.
+offers_go-place : (l : Option (ℕ × ℕ)) (n : List ℕ) (c : ℕ) (a : ℕ × ℕ × Bool) (j : ℕ) (us : List UserModule)
+    → eqb (md.offers_go l n c a j us).1 0 ≡ false
+    → ((eqb a.1 0 ≡ false) × ((md.offers_go l n c a j us).0 ≡ a.0)) ⊎ ((leb j (md.offers_go l n c a j us).0 ≡ true) × (ltb (md.offers_go l n c a j us).0 (j + length us) ≡ true))
+offers_go-place l n c a j [] e = inl (e, refl)
+offers_go-place l n c a j (u ∷ us) e =
+  let b = md.offer_step l n c a j u in
+  let r = md.offers_go l n c b (suc j) us in
+  elim (offers_go-place l n c b (suc j) us e) [
+    | inr x ↦ inr (grind (x.0), grind (x.1))
+    | inl x ↦ elim (dec (eqb (md.offer l n c u) 1)) [
+      | inl y ↦ elim (dec (eqb a.1 0)) [
+        | inl z ↦
+            let i : b.0 ≡ j = rw (y, z) refl in
+            let k : r.0 ≡ j = x.1 ∙ i in
+            inr (grind (k), grind (k))
+        | inr z ↦ let i : b.0 ≡ a.0 = rw (y, z) refl in inl (z, x.1 ∙ i)
+      ]
+      | inr y ↦
+          let i : b.0 ≡ a.0 = rw (y) refl in
+          let k : b.1 ≡ a.1 = rw (y) refl in
+          inl (subst (λ z. eqb z 0 ≡ false) k x.0, x.1 ∙ i)
+    ]
+  ]
+
+placed : (us : List UserModule) (j : ℕ) → ltb j (length us) ≡ true → (m : UserModule) × (get_elem? us j ≡ some m)
+placed [] j h = absurd (grind (h))
+placed (u ∷ us) zero h = (u, refl)
+placed (u ∷ us) (suc j) h = placed us j (grind (h))
+
+-- Whether a partition's kind is Base's own value of `n`.
+abbrev is_base_part : PartKind → List ℕ → List Global → Bool
+is_base_part (constant_p v) n bg = md.const_is_base (pr.constant v) n bg
+is_base_part other n bg = false
+
+base_part-join : (a : PartKind) (c : Option Value) (n : List ℕ) (bg : List Global) → md.const_is_base (join a c) n bg ≡ is_base_part a n bg
+base_part-join declared_p none n bg = refl
+base_part-join declared_p (some v) n bg = refl
+base_part-join (constant_p v) c n bg = refl
+base_part-join (imported_p j m x) c n bg = refl
+base_part-join (typed_p h) c n bg = refl
+
+identical-with : (u v w : Value) → identical u v ≡ true → identical v w ≡ identical u w
+identical-with u v w h = elim (dec (identical v w)) [
+  | inl a ↦ a ∙ sym (identical-trans u v w h a)
+  | inr a ↦ elim (dec (identical u w)) [
+    | inl b ↦ absurd (cc (identical-trans v u w (sym (identical-symm u v) ∙ h) b, a))
+    | inr b ↦ a ∙ sym b
+  ]
+]
+
+base_part-same : (a b : PartKind) (n : List ℕ) (bg : List Global) → same_part a b ≡ true → is_base_part b n bg ≡ is_base_part a n bg
+base_part-same declared_p declared_p n bg h = refl
+base_part-same (constant_p u) (constant_p v) n bg h = elim (md.base_read bg n)
+  as (λ o. elim o [ | ok w ↦ identical v w | thrown e ↦ false ] ≡ elim o [ | ok w ↦ identical u w | thrown e ↦ false ]) [
+    | ok w ↦ identical-with u v w h
+    | thrown e ↦ refl
+  ]
+base_part-same (imported_p i l x) (imported_p j m y) n bg h = refl
+base_part-same (typed_p a) (typed_p b) n bg h = refl
+base_part-same a b n bg h = absurd cc
+
+offers_base-kept : (v : ℕ) (n : List ℕ) (us vs : List UserModule) (j : ℕ) (bg : List Global) (m : UserModule) → Kept v us vs → get_elem? us j ≡ some m
+    → md.offers_base (some (v, v)) n vs j bg ≡ md.offers_base (some (v, v)) n us j bg
+offers_base-kept v n us vs j bg m h e =
+  let k = kept-at v us vs j m h e in
+  let past = k.1.1.1 n in
+  rw (e, k.1.0) (elim (dec_opt (cover v (parts n (UserModule.globals m)))) [
+    | inl qp ↦ elim (dec_opt (cover v (parts n (UserModule.globals k.0)))) [
+      | inl rp ↦
+          let x = found-some v n (UserModule.globals m) qp.0 qp.1 in
+          let y = found-some v n (UserModule.globals k.0) rp.0 rp.1 in
+          let s = subst (λ z. Alike z (some rp.0)) qp.1 (subst (λ z. Alike (cover v (parts n (UserModule.globals m))) z) rp.1 past.0) in
+          rw (x.1, y.1) (base_part-join (Partition.kind rp.0) y.0 n bg ∙ base_part-same (Partition.kind qp.0) (Partition.kind rp.0) n bg s.1 ∙ sym (base_part-join (Partition.kind qp.0) x.0 n bg))
+      | inr f ↦ absurd (subst (λ z. Alike z none) qp.1 (subst (λ z. Alike (cover v (parts n (UserModule.globals m))) z) f past.0))
+    ]
+    | inr f ↦
+        let x = found-none v n (UserModule.globals m) f in
+        let y = found-none v n (UserModule.globals k.0) (alike-none (cover v (parts n (UserModule.globals m))) (cover v (parts n (UserModule.globals k.0))) past.0 f) in
+        rw (x, y) refl
+  ])
+
+taken-kept : (v : ℕ) (n : List ℕ) (us vs : List UserModule) (j : ℕ) (m : UserModule) → Kept v us vs → get_elem? us j ≡ some m
+    → taken v n vs j ≡ taken v n us j
+taken-kept v n us vs j m h e =
+  let k = kept-at v us vs j m h e in
+  let s = stop-kept v n (UserModule.globals m) (UserModule.globals k.0) (k.1.1.1 n) in
+  rw (e, k.1.0, s) refl
+
+-- ---- The read
+
+used_reach-kept : (v : ℕ) (n : List ℕ) (c : ℕ) (us vs : List UserModule) (bg : List Global) (bare : Bool) (r : Reach) → Kept v us vs
+    → used_reach v n c us bg bare ≡ some r → used_reach v n c vs bg bare ≡ some r
+used_reach-kept v n c us vs bg bare r h e =
+  let l = some (v, v) in
+  let o = md.offers l n c us in
+  elim (dec o.2) [
+    | inl a ↦ absurd (grind_qf (a, e))
+    | inr a ↦
+        let oe : md.offers l n c vs ≡ o = offers_go-kept v n c (0, 0, false) 0 us vs h a in
+        elim (dec (eqb o.1 0)) [
+          | inl b ↦ subst (λ z. cond z.2 none (cond (eqb z.1 0) (some (implicit (cond (is_base_export n) (newest_first n bg) none)))
+                (cond (eqb z.1 1 && (not (md.sees_too bare n) || (not bare && md.offers_base l n vs z.0 bg))) (taken v n vs z.0) (cond bare none (some ambiguous)))) ≡ some r)
+              (sym oe) (rw (a, b) (subst (λ z. z ≡ some r) (rw (a, b) refl) e))
+          | inr b ↦ elim (offers_go-place l n c (0, 0, false) 0 us b) [
+            | inl x ↦ absurd (cc (x.0))
+            | inr x ↦
+                let m = placed us o.0 (grind (x.1)) in
+                let ob = offers_base-kept v n us vs o.0 bg m.0 h m.1 in
+                let tk = taken-kept v n us vs o.0 m.0 h m.1 in
+                subst (λ z. cond z.2 none (cond (eqb z.1 0) (some (implicit (cond (is_base_export n) (newest_first n bg) none)))
+                  (cond (eqb z.1 1 && (not (md.sees_too bare n) || (not bare && md.offers_base l n vs z.0 bg))) (taken v n vs z.0) (cond bare none (some ambiguous)))) ≡ some r)
+                  (sym oe) (rw (ob, tk) e)
+          ]
+        ]
+  ]
+
+target-kept : (v j : ℕ) (x : List ℕ) (us vs : List UserModule) (bg : List Global) (r : Reach) → Kept v us vs
+    → target v j x us bg ≡ some r → target v j x vs bg ≡ some r
+target-kept v j x us vs bg r h e = elim (dec (eqb j 1)) [
+  | inl a ↦ grind_qf (a, e)
+  | inr a ↦ elim (dec (eqb j 2)) [
+    | inl b ↦ grind_qf (a, b, e)
+    | inr b ↦ elim (dec_opt (user_at j us)) [
+      | inr f ↦ absurd (grind_qf (a, b, f, e))
+      | inl mp ↦
+          let k = kept-user v us vs j mp.0 h mp.1 in
+          let s = stop-kept v x (UserModule.globals mp.0) (UserModule.globals k.0) (k.1.1.1 x) in
+          let i : target v j x vs bg ≡ target v j x us bg = rw (a, b, mp.1, k.1.0, s) refl in
+          i ∙ e
+    ]
+  ]
+]
+
+seen_reach-kept : (v : ℕ) (n : List ℕ) (c : ℕ) (gs hs : List Global) (us vs : List UserModule) (bg : List Global) (bare : Bool) (r : Reach)
+    → PastAt v n gs hs → Kept v us vs → seen_reach v n c gs us bg bare ≡ some r
+    → (seen_reach v n c hs vs bg bare ≡ some r) ⊎ (backdated (look_at v n hs) ≡ true)
+seen_reach-kept v n c gs hs us vs bg bare r p h e =
+  let s = stop-kept v n gs hs p in
+  elim (dec_opt (stop_at v n gs)) [
+    | inl sp ↦ elim (dec_opt sp.0.1) [
+      | inl tp ↦ inl (rw (s, sp.1, tp.1) (target-kept v tp.0.0 tp.0.1 us vs bg r h (grind_qf (sp.1, tp.1, e))))
+      | inr t ↦ inl (rw (s, sp.1, t) (grind_qf (sp.1, t, e)))
+    ]
+    | inr f ↦ elim (dec (backdated (look_at v n hs))) [
+      | inl b ↦ inr b
+      | inr b ↦ elim (dec (backdated (look_at v n gs))) [
+        | inl d ↦ absurd (grind_qf (f, d, e))
+        | inr d ↦ inl (rw (s, f, b) (used_reach-kept v n c us vs bg bare r h (grind_qf (f, d, e))))
+      ]
+    ]
+  ]
+
+sys_found-kept : (v : ℕ) (n : List ℕ) (m k : UserModule) → SameRec m k → PastAt v n (UserModule.globals m) (UserModule.globals k)
+    → md.sys_found k n (seen_kind (look_at v n (UserModule.globals k))) ≡ md.sys_found m n (seen_kind (look_at v n (UserModule.globals m)))
+sys_found-kept v n m k s h =
+  let y : md.is_sys k ≡ md.is_sys m = ap (λ z. elim z [ | [] ↦ false | (r ∷ rs) ↦ same r (bytes "Base") || same r (bytes "Core") ]) s.2 in
+  elim (dec_opt (cover v (parts n (UserModule.globals m)))) [
+    | inl qp ↦ elim (dec_opt (cover v (parts n (UserModule.globals k)))) [
+      | inl rp ↦ rw ((found-some v n (UserModule.globals m) qp.0 qp.1).1, (found-some v n (UserModule.globals k) rp.0 rp.1).1, y) refl
+      | inr f ↦ absurd (subst (λ z. Alike z none) qp.1 (subst (λ z. Alike (cover v (parts n (UserModule.globals m))) z) f h.0))
+    ]
+    | inr f ↦ rw (found-none v n (UserModule.globals m) f,
+        found-none v n (UserModule.globals k) (alike-none (cover v (parts n (UserModule.globals m))) (cover v (parts n (UserModule.globals k))) h.0 f), y, s.1) refl
+  ]
+
+-- ---- The theorem
+
+-- No `using`, no `export` and no change of Base's own bindings from `p` to `q`: every module keeps its record but for
+-- its bindings, and none uses a module made since.
+abbrev pub Quiet : Process → Process → Type 0
+Quiet p q = (Store.base_globals (Process.store q) ≡ Store.base_globals (Process.store p))
+    × ((i : ℕ) (m : UserModule) → get_elem? (mods p) i ≡ some m → (k : UserModule) × ((get_elem? (mods q) i ≡ some k) × SameRec m k))
+    × ((i : ℕ) (k : UserModule) → get_elem? (mods p) i ≡ none → get_elem? (mods q) i ≡ some k → Space.users (UserModule.space k) ≡ [])
+
+keep : (v : ℕ) (us vs : List UserModule)
+    → ((i : ℕ) (m : UserModule) → get_elem? us i ≡ some m → (k : UserModule) × ((get_elem? vs i ≡ some k) × SameRec m k))
+    → ((i : ℕ) (k : UserModule) → get_elem? us i ≡ none → get_elem? vs i ≡ some k → Space.users (UserModule.space k) ≡ [])
+    → ((i : ℕ) → ltb i (length us) ≡ true → (x : List ℕ) → PastAt v x (held_at i us) (held_at i vs)) → Kept v us vs
+keep v [] [] a b c = refl
+keep v [] (k ∷ ks) a b c = (b 0 k refl refl, keep v [] ks (λ i m e. absurd (grind (e))) (λ i m e f. b (suc i) m refl f) (λ i l. absurd (grind (l))))
+keep v (m ∷ ms) [] a b c = let k = a 0 m refl in absurd (cc (k.1.0))
+keep v (m ∷ ms) (k ∷ ks) a b c =
+  let h = a 0 m refl in
+  let i : h.0 ≡ k = cc (h.1.0) in
+  (subst (λ z. SameRec m z) i h.1.1, c 0 (grind), keep v ms ks (λ j x e. a (suc j) x e) (λ j x e f. b (suc j) x e f) (λ j l. c (suc j) (grind (l))))
+
+-- The own bindings of module `k`, where a read of its `n` starts.
+abbrev pub own_of : ℕ → Process → List Global
+own_of k p = cond (eqb k 0) (mains p) (elim (user_at k (mods p)) [ | some m ↦ UserModule.globals m | none ↦ [] ])
+
+-- **A reading stays right while the process grows**: the read made again at `v`, in a later process, ends where it
+-- did, or the name has a partition made since that rc2 backdates.
+pub settled : (p q : Process) (v k : ℕ) (n : List ℕ) (r : Reach) → Past p q → Quiet p q → room q ≡ true → leb v (newest p) ≡ true
+    → reach p v k n ≡ some r → (reach q v k n ≡ some r) ⊎ (backdated (look_at v n (own_of k q)) ≡ true)
+settled p q v k n r a u m l e =
+  let b = a.2 m in
+  let h = keep v (mods p) (mods q) u.1 u.2 (λ i j. b.1 i j v l) in
+  let bg = Store.base_globals (Process.store p) in
+  let f = λ (z : List Global). seen_reach v n 0 (mains q) (mods q) z false in
+  elim (dec (eqb k 0)) [
+    | inl x ↦ rw (x, u.0) (seen_reach-kept v n 0 (mains p) (mains q) (mods p) (mods q) bg false r (b.0 v l n) h (grind_qf (x, e)))
+    | inr x ↦ elim (dec (eqb k 1)) [
+      | inl y ↦ inl (rw (x, y, u.0) (grind_qf (x, y, e)))
+      | inr y ↦ elim (dec (eqb k 2)) [
+        | inl z ↦ inl (rw (x, y, z) (grind_qf (x, y, z, e)))
+        | inr z ↦ elim (dec_opt (user_at k (mods p))) [
+          | inr w ↦ absurd (grind_qf (x, y, z, w, e))
+          | inl mp ↦
+              let t = kept-user v (mods p) (mods q) k mp.0 h mp.1 in
+              let e2 : user_reach v k n mp.0 (mods p) bg ≡ some r = grind_qf (x, y, z, mp.1, e) in
+              let past = t.1.1.1 n in
+              let s = sys_found-kept v n mp.0 t.0 t.1.1.0 past in
+              elim (dec (md.sys_found mp.0 n (seen_kind (look_at v n (UserModule.globals mp.0))))) [
+                | inl c ↦ absurd (grind_qf (c, e2))
+                | inr c ↦
+                    let e3 : seen_reach v n k (UserModule.globals mp.0) (mods p) (cond (UserModule.bare mp.0) [] bg) (UserModule.bare mp.0) ≡ some r = grind_qf (c, e2) in
+                    rw (x, y, z, t.1.0, s, c, u.0, t.1.1.0.1)
+                      (seen_reach-kept v n k (UserModule.globals mp.0) (UserModule.globals t.0) (mods p) (mods q)
+                        (cond (UserModule.bare mp.0) [] bg) (UserModule.bare mp.0) r past h e3)
+              ]
+        ]
+      ]
+    ]
+  ]
