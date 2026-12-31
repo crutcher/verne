@@ -16,8 +16,8 @@ bazel build //crates/verne/prelude_laws/print:prelude_print_unproved
 echo runs | bazel-bin/crates/verne/prelude_laws/print/prelude_print_unproved
 ```
 
-The build runs it by itself (`../BUILD.bazel`). It ends with 1 and a line that says why if Base's source doesn't parse or run, or
-if it meets a constructor that `src/printed.rt` has no line for.
+The build runs it by itself (`../BUILD.bazel`). If it can't, it ends with 1 and a line that says why: which file doesn't parse,
+throws (and what), has a statement that doesn't lower or runs out of fuel, or which type `src/printed.rt` has no line for.
 
 **When a type of `ast`, `ir`, `types` or `eval`'s process changes,** `src/printed.rt` changes with it. A new variant of an
 enum either stops this build or gives the message above; a new field is a proof that no longer checks.
