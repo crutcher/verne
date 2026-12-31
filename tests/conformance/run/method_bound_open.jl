@@ -18,3 +18,13 @@ println(made(UnitRange{Int64}, 1), " ", made(Int64, 1), " ", made(UnitRange{Int6
 two(x::T, y::S) where {T <: Ptr, S <: Integer} = "pointer, integer"
 two(x, y) = "other"
 println(two(C_NULL, 1), " ", two(C_NULL, 1.0), " ", two(1, 1))
+# Two such bounds, and a bound beside an argument whose type has a parameter of its own.
+turn(::Type{T}, r::AbstractRange) where {T <: AbstractRange} = "to a range"
+turn(T, r) = "other"
+println(turn(UnitRange{Int64}, 1:2), " ", turn(Int64, 1:2), " ", turn(UnitRange{Int64}, 1))
+both(x::T, y::S) where {T <: Ptr, S <: AbstractRange} = "pointer, range"
+both(x, y) = "other"
+println(both(C_NULL, 1:2), " ", both(C_NULL, 1), " ", both(1:2, 1:2))
+beside(p::Ptr, r::AbstractRange) = "pointer, range"
+beside(p, r) = "other"
+println(beside(C_NULL, 1:2), " ", beside(C_NULL, 1), " ", beside(1:2, 1:2))
