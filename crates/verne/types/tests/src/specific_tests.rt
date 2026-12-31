@@ -1,0 +1,176 @@
+//! `more_specific` on the cases the survey picked out (docs/design/dispatch.md), each as Julia
+//! 1.14.0-rc1's `Base.morespecific` answers it, both ways.
+
+use types::specific::more_specific;
+use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL};
+use types::fast::is_subtype_fast;
+use types::normal::{tuple_of, union_of};
+use types::{intern, same_node, well_formed, Decl, Node};
+use expect::{prove_true, verify_true_pure};
+use types_testing::{check_types, put, tup, union};
+use testkit::{Env, Failure, Log, Rng};
+
+/// `a` more specific than `b`, and `b` than `a`.
+fn both(s: &[Node], ds: &[Decl], a: u32, b: u32) -> Result<(bool, bool), Failure> {
+    verify_true_pure!(s.len() <= 4294967296)?;
+    verify_true_pure!(well_formed(s))?;
+    Ok((more_specific(s, ds, a, b), more_specific(s, ds, b, a)))
+}
+
+#[test]
+#[partial]
+fn orders_as_julia() -> u8
+    always io { ⊤ }
+{
+    check_types(Env::new(), |_log: &mut Log, _rng: &mut Rng, s: &mut Vec<Node>, ds: &[Decl]| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let any = put(s, Node::Any)?;
+        let bottom = put(s, Node::Bottom)?;
+        let int = put(s, Node::Nominal(INT64))?;
+        let float = put(s, Node::Nominal(FLOAT64))?;
+        let integer = put(s, Node::Nominal(INTEGER))?;
+        let real = put(s, Node::Nominal(REAL))?;
+        let datatype = put(s, Node::Nominal(DATATYPE))?;
+        let type_int = put(s, Node::TypeOf(int))?;
+        let type_bottom = put(s, Node::TypeOf(bottom))?;
+        let t_int = tup(s, &[int], None)?;
+        let t_any = tup(s, &[any], None)?;
+        let t_empty = tup(s, &[], None)?;
+        let t_any_int = tup(s, &[any, int], None)?;
+        let t_any_any = tup(s, &[any, any], None)?;
+        let t_tb_any = tup(s, &[type_bottom, any], None)?;
+        let v_integer = tup(s, &[], Some(integer))?;
+        let v_int = tup(s, &[], Some(int))?;
+        let v_any_int = tup(s, &[any], Some(int))?;
+        let float_int = union(s, ds, &[float, int])?;
+
+        // A declaration and its supertype.
+        verify_true_pure!(both(s, ds, int, real)? == (true, false))?;
+        // `Type{Int}` beats a kind it isn't under (`Type{Int} <: DataType` is false in 1.14).
+        verify_true_pure!(both(s, ds, type_int, datatype)? == (true, false))?;
+        // The shorter tuple wins when it ends unbeaten, though the two are disjoint.
+        verify_true_pure!(both(s, ds, t_int, t_any_int)? == (true, false))?;
+        // The bottom-first rule.
+        verify_true_pure!(both(s, ds, t_tb_any, t_any_int)? == (true, false))?;
+        // A `Vararg` beats a fixed tuple it isn't under.
+        verify_true_pure!(both(s, ds, v_int, t_any_any)? == (true, false))?;
+        // Not transitive: each step is ordered, the ends aren't.
+        verify_true_pure!(both(s, ds, v_integer, t_any)? == (true, false))?;
+        verify_true_pure!(both(s, ds, t_any, v_any_int)? == (true, false))?;
+        verify_true_pure!(both(s, ds, v_integer, v_any_int)? == (false, false))?;
+        // Again through a union: `Float64` ≻ `Union{Float64, Int64}` ≻ `Integer`, and `Float64`, `Integer`
+        // are unordered.
+        verify_true_pure!(both(s, ds, float, float_int)? == (true, false))?;
+        verify_true_pure!(both(s, ds, float_int, integer)? == (true, false))?;
+        verify_true_pure!(both(s, ds, float, integer)? == (false, false))?;
+        // `Union{}` beats only `Any`.
+        verify_true_pure!(both(s, ds, bottom, int)? == (false, false))?;
+        verify_true_pure!(both(s, ds, bottom, any)? == (true, false))?;
+        // Two distinct concrete types are unordered.
+        verify_true_pure!(both(s, ds, t_empty, t_int)? == (false, false))?;
+        Ok(())
+    }).finish()
+}
+
+/// Whether `h` is a tuple type.
+fn is_tuple(s: &[Node], h: u32) -> bool {
+    let i = h as usize;
+    if i >= s.len() {
+        return false;
+    }
+    match &s[i] {
+        Node::Tuple(_) => true,
+        Node::Vararg(_, _) => true,
+        _ => false,
+    }
+}
+
+/// The laws #639 asks for, on every pair of a universe of Stage A types: irreflexive, asymmetric,
+/// and, for tuples, `a <: b` and not `b <: a` give `a` more specific. (Proved: irreflexive,
+/// `more_specific-irrefl`; asymmetric, `more_specific-asym`, whose premises are checked here.)
+/// Transitivity is false, and `orders_as_julia` pins two triples.
+#[test]
+#[partial]
+fn laws_hold_on_a_universe() -> u8
+    always io { ⊤ }
+{
+    check_types(Env::new(), |_log: &mut Log, _rng: &mut Rng, s: &mut Vec<Node>, ds: &[Decl]| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut all: Vec<u32> = Vec::new();
+        all.push(put(s, Node::Any)?);
+        all.push(put(s, Node::Bottom)?);
+        let decls = [INT64, INT8, FLOAT64, BOOL, NOTHING, REAL, INTEGER, SIGNED, NUMBER, DATATYPE, UNION, UNIONALL, TYPEEQ, TYPEOFBOTTOM];
+        for &d in decls.iter() {
+            all.push(put(s, Node::Nominal(d))?);
+        }
+        // The working set: the numeric tower's ends, `Any`, a kind, `TypeofBottom`, `Type{Int64}`, a union.
+        let any = put(s, Node::Any)?;
+        let int = put(s, Node::Nominal(INT64))?;
+        let integer = put(s, Node::Nominal(INTEGER))?;
+        let real = put(s, Node::Nominal(REAL))?;
+        let datatype = put(s, Node::Nominal(DATATYPE))?;
+        let tb = put(s, Node::Nominal(TYPEOFBOTTOM))?;
+        let type_int = put(s, Node::TypeOf(int))?;
+        let float = put(s, Node::Nominal(FLOAT64))?;
+        let float_int = union(s, ds, &[float, int])?;
+        let w = [any, int, integer, real, datatype, tb, type_int, float_int];
+        for &x in w.iter() {
+            all.push(put(s, Node::TypeOf(x))?);
+            all.push(tup(s, &[x], None)?);
+            all.push(tup(s, &[], Some(x))?);
+            for &y in w.iter() {
+                all.push(union(s, ds, &[x, y])?);
+                all.push(tup(s, &[x, y], None)?);
+                all.push(tup(s, &[x], Some(y))?);
+                // Unions of tuples of different lengths, which the shorter-tuple rule orders against
+                // `Tuple{}` and each other.
+                let t_x = tup(s, &[x], None)?;
+                let t_xy = tup(s, &[x, y], None)?;
+                all.push(union(s, ds, &[t_x, t_xy])?);
+                all.push(union(s, ds, &[t_xy, y])?);
+            }
+        }
+        all.push(tup(s, &[], None)?);
+        verify_true_pure!(s.len() <= 4294967296)?;
+        verify_true_pure!(well_formed(s))?;
+        // `more_specific-asym`'s premises hold of this store (#646): its nodes are interned, a union has no
+        // more members than the store has handles (`Narrow`), and there is no `TypeEgal` of `Union{}`.
+        for i in 0..s.len() {
+            match &s[i] {
+                Node::Union(xs) => verify_true_pure!(xs.len() <= s.len())?,
+                Node::TypeEgal(_, _) => verify_true_pure!(false)?,
+                _ => {}
+            }
+            for j in 0..s.len() {
+                if i != j {
+                    verify_true_pure!(!same_node(&s[i], &s[j]))?;
+                }
+            }
+        }
+        let mut ordered: usize = 0;
+        let mut strict: usize = 0;
+        for &a in all.iter() {
+            prove_true!(!more_specific(s, ds, a, a));
+            for &b in all.iter() {
+                let ab = more_specific(s, ds, a, b);
+                if ab {
+                    verify_true_pure!(!more_specific(s, ds, b, a))?;
+                    verify_true_pure!(ordered < 4294967296)?;
+                    ordered += 1;
+                }
+                if is_tuple(s, a) && is_subtype_fast(s, ds, a, b) && !is_subtype_fast(s, ds, b, a) {
+                    verify_true_pure!(ab)?;
+                    verify_true_pure!(strict < 4294967296)?;
+                    strict += 1;
+                }
+            }
+        }
+        // Not vacuous: more than 32,000 of the pairs are ordered (fewer than 48,000), and the subtype law
+        // applies to more than 5,000 (fewer than 7,000).
+        verify_true_pure!(ordered > 32000)?;
+        verify_true_pure!(strict > 5000)?;
+            Ok(())
+    }).finish()
+}
