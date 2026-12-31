@@ -23,11 +23,13 @@ import {
   MODULE,
   outcome,
   parseVersion,
+  type PackagePin,
   type Pin,
   type Root,
   ROOTS,
   type Sources,
 } from "../lib/inventory.ts";
+import { fetchPinned, PACKAGES, readLock, realGit } from "../lib/julia_registry.ts";
 import { writeErr, writeOut } from "../lib/output.ts";
 import { pyText } from "../lib/pipes.ts";
 import { pyDumps, pyRepr, pyValue } from "../lib/pyrepr.ts";
@@ -51,8 +53,11 @@ docs/design/base-inventory.md and docs/design/stdlib-inventory.md, which say wha
                                                            the per-file export for the trajectory console's
                                                            coverage map (default docs/design/inventory-coverage.json)
 
-ROOT is \`base\` or \`stdlib\`. Everything is written under build/inventory/ROOT/ (git-ignored): the code
-in \`base/\` or \`stdlib/NAME/src/\`, \`stmts.tsv\` (the split), \`results.tsv\` and \`parse.tsv\` (the
+ROOT is \`base\`, \`stdlib\` or \`packages\`: the corpus's packages outside Julia's tree (#4082), each
+fetched at the commit tests/conformance/corpus/packages.tsv pins (\`corpus_packages.ts\` writes it), its
+tree checked, into build/inventory/cache/ (never run), with its sets and pin in meta.json; lowered as
+\`Main\`'s, as the stdlib is. Everything is written under build/inventory/ROOT/ (git-ignored): the code
+in \`base/\`, \`stdlib/NAME/src/\` or \`packages/NAME/src/\`, \`stmts.tsv\` (the split), \`results.tsv\` and \`parse.tsv\` (the
 measurement) and \`meta.json\` (what was measured, by which Verne and Julia, when). The external
 stdlib packages are shallow clones in build/inventory/cache/, kept between runs and never edited.
 
@@ -64,11 +69,11 @@ tools/shell/probe.sh's memory cap.`;
 
 export const USAGE =
   "usage: inventory.ts [-h] [--julia-src JULIA_SRC] [--ref REF] [--drivers DRIVERS] [--verne VERNE] [--reuse] [--out OUT]\n" +
-  "                    {sources,split,measure,analyze,all,coverage} {base,stdlib} [{base,stdlib} ...]";
+  "                    {sources,split,measure,analyze,all,coverage} {base,stdlib,packages} [{base,stdlib,packages} ...]";
 
 const OPTIONS = `positional arguments:
   {sources,split,measure,analyze,all,coverage}
-  {base,stdlib}
+  {base,stdlib,packages}
 
 options:
   -h, --help            show this help message and exit
@@ -109,6 +114,8 @@ export interface Env {
   /** bazel-bin's drivers, copied to DIR. */
   copyDrivers(dir: string): void;
   err(text: string): void;
+  /** The corpus's lock, which the `packages` root measures (default tests/conformance/corpus/packages.tsv). */
+  packagesLock?: string;
 }
 
 /** Python's CalledProcessError's text, for a meta's `not_measured`. */
@@ -236,6 +243,7 @@ export function sources(env: Env, root: Root, src: string, ref: string): Sources
     archive(src, ref, "base", d);
     return { julia_ref: ref };
   }
+  if (root === "packages") return packageSources(env, d, ref);
   const tmp = join(d, "tmp");
   rmSync(tmp, { recursive: true, force: true });
   archive(src, ref, "stdlib", tmp);
@@ -268,6 +276,38 @@ export function sources(env: Env, root: Root, src: string, ref: string): Sources
   }
   rmSync(tmp, { recursive: true, force: true });
   return { julia_ref: ref, packages, external, not_measured: skipped };
+}
+
+/**
+ * The corpus's packages (#4082): each package the lock pins, shallow-cloned at its commit into the cache
+ * (its tree checked; kept between runs, never run), its `src/` copied to `packages/NAME/src/`. The meta
+ * records each one's pin and sets; one that can't be fetched, or has no `src/`, is not measured.
+ */
+function packageSources(env: Env, d: string, ref: string): Sources {
+  const lock = env.packagesLock ?? join(ROOT, PACKAGES);
+  const { rows } = readLock(readFileSync(lock, "utf8"), lock);
+  const packages: Record<string, string> = {};
+  const pins: Record<string, PackagePin> = {};
+  const sets: Record<string, string[]> = {};
+  const skipped: Record<string, string> = {};
+  for (const r of rows) {
+    sets[r.name] = r.sets;
+    let folder: string;
+    try {
+      folder = fetchPinned(realGit, join(env.build, "cache", `pkg-${r.name}-${r.tree.slice(0, 12)}`), r);
+    } catch (e) {
+      skipped[r.name] = `not fetched: ${e instanceof Error ? e.message : String(e)}`;
+      continue;
+    }
+    if (!isDir(join(folder, "src"))) {
+      skipped[r.name] = "no src/ at the pin";
+      continue;
+    }
+    copyJl(join(folder, "src"), join(d, "packages", r.name, "src"));
+    packages[r.name] = "registry";
+    pins[r.name] = { version: r.version, repo: r.repo, ...(r.subdir ? { subdir: r.subdir } : {}), tree: r.tree, commit: r.commit };
+  }
+  return { julia_ref: ref, packages, pins, sets, not_measured: skipped };
 }
 
 export function split(env: Env, root: Root): void {

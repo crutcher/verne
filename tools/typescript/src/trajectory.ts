@@ -842,14 +842,16 @@ export function coverageView(cov: any, today: string): any {
       const [n, low] = total(files);
       // A stdlib package outside Julia's tree (`packages`' "external") has no source at Julia's commit.
       const parsed = files.some((f: any) => !("parse" in f));
+      // A corpus package (#4082) has its pin: its release, repository and commit.
       groups.push({ name, statements: n, lower: low, files, ...(meta.packages?.[name] === "external" ? { external: true } : {}),
-        ladder: [loadRung(n, low, parsed), null] });
+        ...(meta.pins?.[name] ? { pin: meta.pins[name] } : {}), ladder: [loadRung(n, low, parsed), null] });
     }
     groups.sort((a, b) => b.statements - a.statements || byCodePoint(a.name, b.name));
     const [n, low] = total(groups);
     // A root with `packages` holds a library per group (the stdlib); one without is one library (Base).
+    // A root whose packages name their own sets (#4082) has `library_sets`: each package's, measured or not.
     outRoots.push({ id: root, name: ROOT_NAMES[root] ?? root, module: meta.module ?? null, packaged: meta.packages != null, statements: n, lower: low, groups,
-      not_measured: meta.not_measured || {}, ladder: [loadRung(n, low, groups.length === 0 || groups.some(g => g.ladder[0] !== 0)), null] });
+      not_measured: meta.not_measured || {}, ...(meta.sets ? { library_sets: meta.sets } : {}), ladder: [loadRung(n, low, groups.length === 0 || groups.some(g => g.ladder[0] !== 0)), null] });
   }
   // A third item is the gap's refusal code (#2544), when it has one.
   const gaps = (cov.gaps as any[]).map(([name, issue, ...code]) => {
@@ -961,9 +963,11 @@ export function reachView(cov: any, rows: any): void {
  * whose export has `packages` (the stdlib) gives a library per package, with its files; any other root
  * (Base) is one library, its own folder's files its files and its other folders its `folders`, each by
  * its last name with its `path`. A library has its statements and those that lower, its `ladder`, its
- * tests (a package's area's; Base's root totals), and a package its `reach` and `external`. A set has
+ * tests (a package's area's; Base's root totals), and a package its `reach`, `external` and `pin`. A set has
  * its name, the module its libraries are lowered as, its libraries' count, and what wasn't measured.
- * Packages later (#3829, #4010) are more libraries, with more sets; nothing here names Base.
+ * A root is a set, its id, unless its packages name their own sets (`library_sets`: the corpus's
+ * packages, #4082): then each of those is a set, in the order the packages first name them, `deps` last,
+ * and a library may be in several. Nothing here names Base.
  */
 export function libraryView(cov: any): any {
   const { roots, ...rest } = cov;
@@ -972,10 +976,11 @@ export function libraryView(cov: any): any {
   const counts = (x: any) => ({ statements: x.statements, lower: x.lower, ladder: x.ladder, ...(x.tests ? { tests: x.tests } : {}) });
   for (const r of roots) {
     const before = libraries.length;
+    const own: Record<string, string[]> | undefined = r.library_sets;
     if (r.packaged) {
       for (const g of r.groups) {
-        libraries.push({ name: g.name, sets: [r.id], module: r.module, ...counts(g), ...(g.reach ? { reach: g.reach } : {}),
-          ...(g.external ? { external: true } : {}), folders: [], files: g.files });
+        libraries.push({ name: g.name, sets: own?.[g.name] ?? [r.id], module: r.module, ...counts(g), ...(g.reach ? { reach: g.reach } : {}),
+          ...(g.external ? { external: true } : {}), ...(g.pin ? { pin: g.pin } : {}), folders: [], files: g.files });
       }
     } else {
       const own = r.groups.find((g: any) => g.name === `${r.id}/`);
@@ -983,7 +988,17 @@ export function libraryView(cov: any): any {
         name: g.name.replace(new RegExp(`^${r.id}/`), "").replace(/\/$/, "") || g.name, path: g.name, ...counts(g), files: g.files }));
       libraries.push({ name: r.name, sets: [r.id], module: r.module, ...counts(r), folders, files: own ? own.files : [] });
     }
-    sets.push({ id: r.id, name: r.id, module: r.module, libraries: libraries.length - before, not_measured: r.not_measured });
+    if (own === undefined) {
+      sets.push({ id: r.id, name: r.id, module: r.module, libraries: libraries.length - before, not_measured: r.not_measured });
+      continue;
+    }
+    const named = [...new Set(Object.values(own).flat())];
+    const order = [...named.filter((x) => x !== "deps"), ...named.filter((x) => x === "deps")];
+    const mine = libraries.slice(before);
+    for (const id of order) {
+      const unmeasured = Object.entries<string>(r.not_measured).filter(([p]) => own[p]?.includes(id));
+      sets.push({ id, name: id, module: r.module, libraries: mine.filter((l) => l.sets.includes(id)).length, not_measured: Object.fromEntries(unmeasured) });
+    }
   }
   return { ...rest, sets, libraries };
 }
