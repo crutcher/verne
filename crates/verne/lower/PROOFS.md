@@ -8,6 +8,8 @@ What `lower` claims, and how each claim stands (#369; the format is `tools/types
 | `lower.source-macros` | `prepare` tracks Base and explicit macro aliases per source module before shortcuts run (#3030) | proved: `macros::prepare` | |
 | `lower.source-tree` | `to_expr` prepares each parsed expression for source lowering before validation, including a prefix before a parse error. | proved: `to_expr` | |
 | `lower.resolve` | `resolve` is `specs.resolve`, Julia's scope rules | proved: `resolve` | |
+| `lower.discard` | A write to an all-underscore name has only its value (#3625). | proved: `macros::source_app` | |
+| `lower.discard-pattern` | A discarded field consumes a position without binding a global (#3625). | proved: `scopes::discard_pattern` | |
 | `lower.deferral` | `deferrable` checks a resolved macro and its arguments (#3064) | proved: `macros::deferrable` | |
 | `lower.method-expansion` | `valid_first` stops installation on residual calls except paired jumps (#3064) | proved: `scopes::valid_first` | |
 | `lower.jump-scope` | `label_first` checks jumps in tree order as `Scopes.check_jumps`, including uncalled bodies and loop headers (#1057) | proved: `scopes::label_first` | |
