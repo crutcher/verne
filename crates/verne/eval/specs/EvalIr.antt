@@ -16,7 +16,8 @@ from std.Option use Option, some, none
 from Rattle.base.specs use fn_bare, fn_qualified, fn_in_base, TyRef
 from Rattle.eval.specs.BaseNames use is_base_export, is_func_export
 from Rattle.base.specs use Value, Values, vnil, vcons, ref, bool, symbol, module_v, function, typ, ty_a, ty_g, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, bigfloat, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
-from Rattle.base.specs use exception_kind
+from Rattle.base.specs use exception_kind, ptr, u64k
+from Rattle.types.types use builtins-INT64, builtins-UINT64
 from Rattle.base.types use values-ExceptionKind as ExceptionKind, Unsupported, Exhausted, StackOverflowError
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
@@ -31,8 +32,10 @@ from Rattle.ir.specs use user,
     unreachable, newvar, isdefined, declare_function, define_method, static_param, enter, leave, pop_exception, the_exception, latestworld, declare_type, declare_struct, new_struct, reserve_struct, fill_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Store use base_globals_of, bodies_of, seals_of, defs_of, globals_of, heap_of, modules_of, with_bodies, with_defs, with_globals, with_heap,
     newest, append, Version
-from Rattle.eval.specs.Process use Process, Event, quiet_p, find, find_at, held, is_imported, assignable, declare, emit, printed, start, uncaught, BindingKind, Global, kind_of, imported, declared, assigned, constant
+from Rattle.eval.specs.Process use Process, Event, quiet_p, find, find_at, held, is_imported, assignable, declare, emit, printed, start, uncaught, BindingKind, Global, kind_of, imported, declared, constant
 from Rattle.types.specs.Typeof use type_value
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.PointerCells use cast_value, cast_resolve, cast_address
 from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
 from Rattle.facts.specs.Lemmas.State use done, stop, map_step, bind_split
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
@@ -43,11 +46,15 @@ use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Keywords as kw
 -- Core's names (#2352), held below `Reflect.antt`.
 pub from Rattle.eval.specs.Modules use core_value, core_name
+-- What a failed write throws (#3410), stated beside the replies: the tree evaluators throw the same (#3710).
+unfoldable pub from Rattle.eval.specs.Binding use uv_text
+pub from Rattle.eval.specs.Binding use write_failed
 from Rattle.eval.specs.Modules use main_read, seen_read, seen_found, bare_into
 use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Ops as ops
 use Rattle.eval.specs.Define as d
 use Rattle.eval.specs.Params as pm
 use Rattle.types.specs.Typeof as t
@@ -65,12 +72,15 @@ use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
 from Rattle.types.specs use intern, nominal_le
 from Rattle.types.specs.Order use struct_flags
-from Rattle.ir.specs use declare_global, foreign_call, foreign_global
+from Rattle.ir.specs use declare_global, foreign_call, foreign_global, Foreign
 from Rattle.eval.specs.Foreign use Request, Reply, Answer, call_request, global_request, refuse, outcome_of, taken, decode, entry_name
+use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.Binding as bd
 from Rattle.eval.specs.Binding use wrote, failed
 from Rattle.base.specs use io_error
 -- A type's constructor outside dispatch, shared with the tree evaluator and `reval` (#2435).
+-- `Base.get_world_counter()`'s ask, which every evaluator catches first (#3844).
+pub from Rattle.eval.specs.Reflect use world_ask
 pub from Rattle.eval.specs.Construct use lacks_node, lacks_ctors, ctor_refusal, open_refusal, tuple_node, num_ctor, call_type, dispatch_type, open_call, open_v, any_open, is_typ, convert_one
 use Rattle.eval.specs.Construct as cs
 use Rattle.eval.specs.Unheld as uh
@@ -227,9 +237,10 @@ catch_in y m = cond (catchable y)
 -- A global of Main: its binding's value, `UndefVarError` if it holds none, and where it has no binding what
 -- the modules it uses export (#2354), else Base's names as Main sees them (`Modules.seen_read` of the
 -- process's bindings, and Base's own, #2065). Main's binding is read at version `v`, through the partition
--- that covers it (`find_at`, #2877); the machine reads at its frame's version, `reval` at its state's.
+-- that covers it (`Modules.main_from`, #2877), a constant made after `v` refused (R4126); the machine reads at
+-- its frame's version, `reval` at its state's.
 abbrev pub read_global : Version → List ℕ → Process → Outcome
-read_global v n p = seen_found n (find_at v n (globals_of p)) 0 (modules_of p) (base_globals_of p) (bytes "Main")
+read_global v n p = md.main_from (some (v, newest p)) n (globals_of p) (modules_of p) (base_globals_of p)
 
 -- What Base's own source reads where Verne lacks the name (#2065): rc1's Base source reads only names rc1's
 -- Base has (`no_op_err`), so it is refused (R4011), never `UndefVarError`; any other outcome as it was.
@@ -247,7 +258,7 @@ read_base v n p = elim (b.intrinsic_of n) [ | some w ↦ ok w | none ↦ base_kn
 -- A global of user module `k` (#2353): `Modules.module_get_at` on the process's bindings, the module's own
 -- binding read at version `v` (#2877).
 abbrev pub read_user : Version → ℕ → List ℕ → Process → Outcome
-read_user v k n p = md.module_get_at v k n (globals_of p) (modules_of p) (base_globals_of p)
+read_user v k n p = md.module_get_at v (newest p) k n (globals_of p) (modules_of p) (base_globals_of p)
 
 -- A read of Base's global that failed (#3259): its refusal as it is; `UndefVarError`, of a name Verne's
 -- Base binds nothing for, refused (R1586), since rc1's Base has each name lowering reads of it, and a
@@ -291,9 +302,9 @@ callee_m ci (global (user k) n) = pure n
 callee_m ci f = bind (read_m ci f) (λ v. throw unsupported)
 
 -- A builtin applied, and what it prints, as a write; a process operation on the definitions
--- (`Reflect.run_builtin`, #740).
+-- (`Reflect.run_builtin`, #740), a call on a module reading at the frame's version (#3812).
 abbrev pub invoke : List ℕ → List Value → MS Machine Value
-invoke n vs m = zoom machine_process (λ p. ((rf.run_builtin n vs p).0, (rf.run_builtin n vs p).1)) m
+invoke n vs m = zoom machine_process (λ p. ((rf.run_builtin (frame_at m) n vs p).0, (rf.run_builtin (frame_at m) n vs p).1)) m
 
 -- Values before a traverse's: what a loop over the arguments has read so far.
 abbrev pub prepend : List Value → Step (List Value) → Step (List Value)
@@ -417,14 +428,58 @@ args_for body vs = cond (co.isva body)
 
 -- ---- Dispatch, shared by both evaluators: a call gives a value, or a body to enter
 
--- What a call gives its statement: a value now, or a method's body to enter, with its code (`b + 1` for
--- the program's body `b`, as `code_at` counts) and the callee's first frame.
+-- What a step asks the foreign binding (#2881): a foreign call's request, a new cell, whose handle the
+-- binding picks (ADR 0010, case 0004), the number of a version (#3540 B1: `Base.get_world_counter()`'s, of
+-- the newest), or for a pointer (#3380 K2): the place a nonzero integer names, with the declaration and name
+-- of the `Ptr{T}` it is cast to (`ask_resolve`), or a cell's digits, with whether the integer is signed and
+-- the pointer's offset (`ask_address`). It is what the recursion answers in place and what the machine's
+-- request record holds; it is not `fx.Ask`, which carries what the binding sees (the cell's declaration and
+-- size, not its fields; an integer or a handle alone).
+pub data Asked : Type 0 where
+  ask_call : Request → Asked
+  ask_new : pr.Cell → Asked
+  ask_world : ℕ → Asked
+  ask_resolve : ℕ → ℕ × List ℕ → Asked
+  ask_address : Bool → ℕ → ℕ → Asked
+
+-- What a call gives its statement: a value now, a method's body to enter, with its code (`b + 1` for the
+-- program's body `b`, as `code_at` counts) and the callee's first frame, or a question for the binding, whose
+-- answer is the call's value (#3540 B1).
 pub data Called : Type 0 where
   ready : Value → Called
   enter : ℕ → Frame → Called
+  asked : Asked → Called
 
 abbrev pub ready_m : MS Machine Value → MS Machine Called
 ready_m k m = (map_step ready (k m).0, (k m).1)
+
+-- The world ask of the newest version, as 1.14's `jl_get_world_counter` reads it: the binding answers it
+-- (`answered`), and the machine is left as it was.
+abbrev pub world_m : MS Machine Called
+world_m m = (done (asked (ask_world (newest (Machine.process m)))), m)
+
+-- A pointer cast (`ptrs.Cast`, #3380 K2) as a call's: its value, or the binding's question (`ask_resolve`,
+-- `ask_address`).
+abbrev pub of_cast : ptrs.Cast → Called
+of_cast (cast_value v) = ready v
+of_cast (cast_resolve k dn) = asked (ask_resolve k dn)
+of_cast (cast_address sg c o) = asked (ask_address sg c o)
+
+-- Builtin `n` on `vs`, when it is a pointer cast (`rf.cast_asked`, every evaluator's): the machine's value or
+-- the binding's question.
+abbrev pub ptr_called : pr.Defs → List ℕ → List Value → Option Called
+ptr_called ds n vs = elim (rf.cast_asked ds n vs) [
+    | some a ↦ some (of_cast a)
+    | none ↦ none
+  ]
+
+-- Builtin `n` on `vs` as a pointer cast (`ptr_called`) on the machine's definitions, its value or its ask, the
+-- machine as it was; any other call `k`'s (#3380 K2a).
+abbrev pub ptr_or : List ℕ → List Value → MS Machine Called → MS Machine Called
+ptr_or n vs k m = elim (ptr_called (defs_of (Machine.process m)) n vs) [
+    | some c ↦ (done c, m)
+    | none ↦ k m
+  ]
 
 -- The callee's first frame: slot 1 the function, then the arguments, the rest undefined; no statement
 -- run; at version `w`, its caller's.
@@ -551,13 +606,14 @@ body_at bs (suc b) = get_elem? (prog_bodies bs) b
 
 -- A call's result, run by `r` (the recursion): a value as it is; a body entered, run to its end in the
 -- callee's first frame, in the caller's world, with the process and the binding's state, and what it gives
--- back (`returned_from`).
+-- back (`returned_from`). A question for the binding is no call's to run here: `on_called` asks it.
 abbrev pub run_called : {S : Type 0} → (Code → Machine × S → Result × (Machine × S)) → Option (List Code) → Called → MS (Machine × S) Value
 run_called r bs (ready v) = pure v
 run_called r bs (enter k fr) = elim (body_at bs k) [
   | some body ↦ λ ms. returned_from (r body (with_frame fr ms.0, ms.1)) ms
   | none ↦ throw unsupported
 ]
+run_called r bs (asked q) = throw unsupported
 
 -- Whether a callee is Base's or Core's builtin, called by its name; any other callee is read as a value.
 abbrev pub by_name : Operand → Bool
@@ -582,9 +638,10 @@ where_m n vs m = zoom machine_process
   (λ p. ((pm.where_op n vs (defs_of p)).0, with_defs (pm.where_op n vs (defs_of p)).1 p)) m
 
 -- Whether a name is one of Core's declarations that lowering calls (#2525, #3211): `declare_global`, which
--- declares a global, and `#constfields`, which marks a mutable struct's `const` fields.
+-- declares a global, and `#constfields`, which marks a mutable struct's `const` fields; or `declare_const`,
+-- which a program calls to bind a constant (#2877).
 abbrev pub is_decl_name : List ℕ → Bool
-is_decl_name n = same n (bytes "declare_global") || same n (bytes "#constfields")
+is_decl_name n = same n (bytes "declare_global") || same n (bytes "#constfields") || same n (bytes "declare_const")
 
 -- Whether a callee is such a declaration.
 abbrev pub is_declare_op : Operand → Bool
@@ -621,9 +678,18 @@ abbrev pub constfields_m : List Value → MS Machine Value
 constfields_m vs m = zoom machine_process
   (λ p. ((d.const_fields vs (defs_of p)).0, with_defs (d.const_fields vs (defs_of p)).1 p)) m
 
+-- `Core.declare_const(M, :x, v)` (#2877): `v`, module `M`'s `x` bound as a constant to it, the version
+-- advanced when its newest partition changes (`Process.module_define_const`, #2876); any other call is the
+-- builtin's, with rc2's errors (`Modules.declare_const_m`).
+abbrev pub declare_const_call : List Value → MS Machine Value
+declare_const_call vs m = elim (md.const_target vs (globals_of (Machine.process m)) (modules_of (Machine.process m))) [
+  | some a ↦ zoom machine_process (λ p. (done a.2, pr.module_define_const a.0 a.1 a.2 p)) m
+  | none ↦ invoke (bytes "declare_const") vs m
+]
+
 -- A declaration lowering calls, by its name `n` (`is_declare_op`).
 abbrev pub decl_op_m : List ℕ → List Value → MS Machine Value
-decl_op_m n vs = cond (same n (bytes "#constfields")) (constfields_m vs) (declare_global_m vs)
+decl_op_m n vs = cond (same n (bytes "#constfields")) (constfields_m vs) (cond (same n (bytes "declare_const")) (declare_const_call vs) (declare_global_m vs))
 
 -- `Core.apply_type(H, T…)` (#655, #739): `Reflect.apply_type_d` on the process's definitions.
 abbrev pub apply_type_m : List Value → MS Machine Value
@@ -634,6 +700,23 @@ apply_type_m vs m = zoom machine_process
 -- `Core.declare_global` declares a global (#2525), `Core.#constfields` marks `const` fields (#3211).
 abbrev pub builtin_call : Code → Operand → List Operand → MS Machine Value
 builtin_call ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. cond (is_apply_type f) (apply_type_m vs) (cond (is_where_op f) (where_m n vs) (cond (is_declare_op f) (decl_op_m n vs) (invoke n vs)))))
+
+-- Whether a callee is one of `builtin_call`'s own calls: `Core.apply_type`, `TypeVar`, `UnionAll` or a
+-- declaration.
+abbrev pub own_op : Operand → Bool
+own_op f = is_apply_type f || is_where_op f || is_declare_op f
+
+-- A builtin's call on values in a run with no method bodies: `get_world_counter()` the world ask (#3540 B1),
+-- a pointer cast's value or ask (`ptr_or`, #3380 K2), any other `invoke`d.
+abbrev pub invoked : List ℕ → List Value → MS Machine Called
+invoked n vs = cond (world_ask n vs) world_m (ptr_or n vs (ready_m (invoke n vs)))
+
+-- `builtin_call` in a run with no method bodies: its own calls (`own_op`) as there; any other the callee's
+-- name and the arguments' values read, then `invoked`, as a call of a value is (`s_user_call`), so a call by
+-- name asks what a call of the value asks (#3380 K2a; `get_world_counter()`'s world ask, #3540 B1).
+abbrev pub builtin_called : Code → Operand → List Operand → MS Machine Called
+builtin_called ci f args = cond (own_op f) (ready_m (builtin_call ci f args))
+  (bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoked n vs)))
 
 -- Whether a run has the program's definitions (#656, `some`, even with no bodies): else (`eval_ir`, as
 -- lowering's theorem has it) no call of a function is supported.
@@ -924,7 +1007,7 @@ lacking k e = none
 -- printed `copy!` (`b.show_pick`). It holds none of rc1's methods: `made_found` keeps that from showing.
 abbrev pub make_base_fn : List ℕ → Process → Process
 make_base_fn f p = pr.module_define_const 1 f (function (length (pr.Defs.decls (defs_of p))) (bytes "Base." ++ f))
-  (append (with_defs (d.declare_defs (defs_of p) f []) p))
+  (with_defs (d.declare_defs (defs_of p) f []) p)
 
 -- Whether `fv` is a function `make_base_fn` made: Base's by its printed name, declared after Base's source.
 abbrev pub made_value : List pr.Seal → Value → Bool
@@ -1001,13 +1084,18 @@ core_prim n = same n (bytes "getfield") || same n (bytes "setfield!") || same n 
 abbrev pub made_reach : List pr.Seal → pr.Defs → List Global → List ℕ → List Value → Bool
 made_reach ss defs gs n vs = (nt.progs_in (pr.Defs.decls defs) vs || b.refs_in vs) && not (core_prim n) && made_any ss gs
 
--- The builtin's own call: its value, or its error unless `hidden` refuses it, or, where it defers, Base's
--- source's method (#2065).
-abbrev pub builtin_run : Option (List Code) → List ℕ → List Value → MS Machine Called
-builtin_run bs n vs m = elim (invoke n vs m).0 [
+-- The builtin applied (`invoke`): its value, or its error unless `hidden` refuses it, or, where it defers,
+-- Base's source's method (`settled`, #2065).
+abbrev pub invoke_settled : Option (List Code) → List ℕ → List Value → MS Machine Called
+invoke_settled bs n vs m = elim (invoke n vs m).0 [
     | done v ↦ (done (ready v), (invoke n vs m).1)
     | stop e ↦ settled bs n vs (hidden n e (invoke n vs m).1)
   ]
+
+-- The builtin's own call: `invoke_settled`; `Base.get_world_counter()` the binding's world ask (#3540 B1), and a pointer
+-- cast the machine's own or the binding's (`ptr_called`, #3380 K2).
+abbrev pub builtin_run : Option (List Code) → List ℕ → List Value → MS Machine Called
+builtin_run bs n vs m = cond (world_ask n vs) (world_m m) (ptr_or n vs (invoke_settled bs n vs) m)
 
 -- A builtin's call on values with the program's methods in mind (#2064): its value, or its error unless
 -- `hidden` refuses it, or, where it defers, Base's source's method (#2065). A `closed` function on values
@@ -1176,21 +1264,40 @@ abbrev pub go_on : Outcome → Step Control
 go_on (ok w) = done next
 go_on (thrown e) = stop e
 
--- An assignment's target takes the value. A global of Main is assigned if its kind allows it; one with a
+-- Whether assigning Main's `n` the value `v` changes its newest partition (#2876): a new binding, or a
+-- declared one given its first value, assignable at the version `w` it is assigned in (#2877).
+abbrev pub fresh_main : Version → List ℕ → Value → Process → Bool
+fresh_main w n v p = assignable (find_at w n (globals_of p)) && pr.moves n (pr.untyped (some v)) (globals_of p)
+
+-- Whether assigning user module `k`'s `n` the value `v` changes its newest partition (#2876), as
+-- `fresh_main` for Main: never when `md.user_store_blocks` refuses the store.
+abbrev pub fresh_user : ℕ → List ℕ → Value → Process → Bool
+fresh_user k n v p = elim (md.user_store_blocks k n (modules_of p)) [
+  | some e ↦ false
+  | none ↦ pr.module_assign_moves k n v p
+]
+
+-- After a step that made a binding (`c`), the frame at the newest version, as 1.14's `declare_global` and
+-- `latestworld` before the assignment leave it (#2876), so the statement reads what it bound.
+abbrev pub after_bind : Bool → Step Control × Machine → Step Control × Machine
+after_bind c r = (r.0, cond c (with_world (newest (Machine.process r.1)) r.1) r.1)
+
+-- An assignment's target takes the value. A global of Main is assigned if its kind at the frame's version allows
+-- it (`find_at`, #2877); one with a
 -- declared type takes the value converted (`rf.store_typed`, #2351), and any other is its error. A user
--- module's is assigned unless `md.user_store_blocks` gives its error (#2353). Base's and Core's aren't
--- supported.
+-- module's is assigned unless `md.user_store_blocks` gives its error (#2353). Either one, made a new binding,
+-- moves the frame to the newest version (`after_bind`, #2876). Base's and Core's aren't supported.
 abbrev pub store : Target → Value → MS Machine Control
 store (to_slot s) v m = (done next, put_slot s (some v) m)
-store (to_global main n) v m = zoom machine_process (λ p.
-  cond (assignable (find n (globals_of p)))
-    (done next, with_globals (pr.assign n v (globals_of p)) p)
-    (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)) m
-store (to_global (user k) n) v m = zoom machine_process (λ p.
+store (to_global main n) v m = after_bind (fresh_main (frame_at m) n v (Machine.process m)) (zoom machine_process (λ p.
+  cond (assignable (find_at (frame_at m) n (globals_of p)))
+    (done next, pr.module_assign 0 n v p)
+    (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)) m)
+store (to_global (user k) n) v m = after_bind (fresh_user k n v (Machine.process m)) (zoom machine_process (λ p.
   elim (md.user_store_blocks k n (modules_of p)) [
     | some e ↦ (stop e, p)
     | none ↦ (done next, pr.module_assign k n v p)
-  ]) m
+  ]) m)
 store (to_global other n) v m = (stop unsupported, m)
 
 -- Where a callee's value goes in its caller: statement `i`'s value (`%i = f(x)`), or an assignment's
@@ -1214,7 +1321,7 @@ deliver (to_place t) v = store t v
 -- The bindings' models `fa` (`Answers S`: the foreign binding's and the environment binding's) and their own
 -- state `S` ride on the drivers alone (case 0003): the drivers' state is the machine and `S`, and a
 -- statement's step sees only the machine; its events are told as it ends (`told_m`, #3370). The collecting
--- roots run with the refusing binding, which writes every event, its state `tt` (`alone`).
+-- roots run with the refusing binding, which writes every event, its counter from the heap's length (`alone`).
 
 -- An outcome delivered where it goes: a value stored, or an exception thrown.
 abbrev pub replied : Dest → Outcome → MS Machine Control
@@ -1247,7 +1354,7 @@ abbrev pub calls : {S : Type 0} → Answer S → Answers S
 calls fa = (fa, bd.writes_all (λ s e. s))
 
 -- The refusing binding, beside one that writes every event: what the collecting roots run.
-abbrev pub refusing : {S : Type 0} → Answers S
+abbrev pub refusing : Answers ℕ
 refusing = calls refuse
 
 -- Request `q`'s reply `r` taken by the machine (`fx.taken`, #3378): its outcome, and the heap with what it
@@ -1257,17 +1364,57 @@ took q r = zoom machine_process (λ p.
   ((taken (decode (defs_of p)) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) r (heap_of p)).0,
    with_heap (taken (decode (defs_of p)) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) r (heap_of p)).1 p))
 
--- A request answered by the foreign binding's model `fa.0`, from its state, its reply taken (`took`), and the reply's
--- value delivered to `dst`; a refusal halts, naming the entry. The answer is a `State S` action on the pair's
--- second part, and the taking and the delivery actions on its first.
-abbrev pub answered : {S : Type 0} → Answers S → Request → Dest → MS (Machine × S) Control
-answered fa q dst ms =
-  ((replied dst (took q (fa.0 ms.1 q).0 ms.0).0 (took q (fa.0 ms.1 q).0 ms.0).1).0,
-   ((replied dst (took q (fa.0 ms.1 q).0 ms.0).0 (took q (fa.0 ms.1 q).0 ms.0).1).1, (fa.0 ms.1 q).1))
+-- An allocation as the binding sees it: the cell's declaration, and its size, 0 since `types`' layout gives a
+-- mutable declaration none.
+abbrev pub alloc_of : pr.Cell → fx.Alloc
+alloc_of c = record { decl = pr.Cell.decl c; size = 0 }
 
--- An action on the drivers' state, run with the refusing binding, whose state is `tt`: on the machine alone.
-abbrev pub alone : {X : Type 0} → (Machine × Unit {0} → X × (Machine × Unit {0})) → Machine → X × Machine
-alone k m = ((k (m, tt)).0, (k (m, tt)).1.0)
+-- The heap's end: the handle a counting binding grants next, as `grant` checks (#2881).
+abbrev pub heap_end : Machine → ℕ
+heap_end m = length (heap_of (Machine.process m))
+
+-- A new cell's reply taken (#2881): the handle at the heap's end granted, the cell pushed there and a `Ref` to
+-- it delivered to `dst`; any other handle, until handles map to slots, and a call's reply refused (R4831); out
+-- of memory refused for now (R4832; Julia's `OutOfMemoryError` is a follow-up). So eval checks the handle
+-- rather than relies on the binding's laws.
+abbrev pub grant : pr.Cell → Dest → Reply → MS Machine Control
+grant c dst (fx.granted h) m = cond (eqb h (heap_end m))
+  (deliver dst (ref (pr.Cell.decl c) h (pr.Cell.name c)) (with_process (pr.alloc c (Machine.process m)) m))
+  (stop (refused 4831), m)
+grant c dst fx.out_of_memory m = (stop (refused 4832), m)
+grant c dst other m = (stop (refused 4831), m)
+
+-- What a step asked, answered by the foreign binding's model `fa.0` from its state: a call's reply taken
+-- (`took`) and its value delivered to `dst`, a refusal halting, naming the entry; a new cell's reply taken by
+-- `grant`; a version's number delivered as a `UInt64`, any other reply refused (`fx.world_outcome`, R4833);
+-- an integer's place delivered as a pointer into a cell of the heap, or into none (`fx.resolved`), a cell's
+-- digits plus the pointer's offset as its integer (`fx.addressed`), any other reply refused (R4834). Neither
+-- pointer ask changes the heap. A heap past 32-bit handles holds no more cells, which isn't supported: then the binding isn't asked. The
+-- answer is a `State S` action on the pair's second part, and the taking and the delivery actions on its
+-- first.
+abbrev pub answered : {S : Type 0} → Answers S → Asked → Dest → MS (Machine × S) Control
+answered fa (ask_new c) dst ms = cond (ltb (heap_end ms.0) (2 ^ 32))
+  ((grant c dst (fa.0 ms.1 (fx.alloc (alloc_of c))).0 ms.0).0,
+   ((grant c dst (fa.0 ms.1 (fx.alloc (alloc_of c))).0 ms.0).1, (fa.0 ms.1 (fx.alloc (alloc_of c))).1))
+  (stop unsupported, ms)
+answered fa (ask_call q) dst ms =
+  ((replied dst (took q (fa.0 ms.1 (fx.call q)).0 ms.0).0 (took q (fa.0 ms.1 (fx.call q)).0 ms.0).1).0,
+   ((replied dst (took q (fa.0 ms.1 (fx.call q)).0 ms.0).0 (took q (fa.0 ms.1 (fx.call q)).0 ms.0).1).1, (fa.0 ms.1 (fx.call q)).1))
+answered fa (ask_world v) dst ms =
+  ((replied dst (fx.world_outcome (fa.0 ms.1 (fx.world v)).0) ms.0).0,
+   ((replied dst (fx.world_outcome (fa.0 ms.1 (fx.world v)).0) ms.0).1, (fa.0 ms.1 (fx.world v)).1))
+answered fa (ask_resolve k dn) dst ms =
+  ((replied dst (fx.resolved (heap_end ms.0) k dn (fa.0 ms.1 (fx.resolve k)).0) ms.0).0,
+   ((replied dst (fx.resolved (heap_end ms.0) k dn (fa.0 ms.1 (fx.resolve k)).0) ms.0).1, (fa.0 ms.1 (fx.resolve k)).1))
+answered fa (ask_address sg c o) dst ms =
+  ((replied dst (fx.addressed sg o (fa.0 ms.1 (fx.address c)).0) ms.0).0,
+   ((replied dst (fx.addressed sg o (fa.0 ms.1 (fx.address c)).0) ms.0).1, (fa.0 ms.1 (fx.address c)).1))
+
+-- An action on the drivers' state, run with the refusing binding, its counter from the heap's length (#2881:
+-- the refusing binding allocates by counting, so its state is the next handle, which `grant` checks is the
+-- heap's end): on the machine alone.
+abbrev pub alone : {X : Type 0} → (Machine × ℕ → X × (Machine × ℕ)) → Machine → X × Machine
+alone k m = ((k (m, heap_end m)).0, (k (m, heap_end m)).1.0)
 
 -- ---- A step's events, told to the environment binding as the step ends (#3370)
 
@@ -1286,23 +1433,6 @@ after t p = record p { trace = t ++ Process.trace p }
 -- Events `t` before a machine's own.
 abbrev pub after_m : List Event → Machine → Machine
 after_m t m = with_process (after t (Machine.process m)) m
-
--- libuv's text for an error, and its name (rc2's `base/libuv.jl`, `struverror` and `uverrorname`), by the
--- word of its code: the errors a write gives on Linux, and libuv's `UNKNOWN` for any other.
-unfoldable pub uv_text : ℕ → List ℕ
-uv_text c = cond (eqb c 4294967264) (bytes "broken pipe (EPIPE)")
-  (cond (eqb c 4294967287) (bytes "bad file descriptor (EBADF)")
-  (cond (eqb c 4294967268) (bytes "no space left on device (ENOSPC)")
-  (cond (eqb c 4294967291) (bytes "i/o error (EIO)")
-  (cond (eqb c 4294967285) (bytes "resource temporarily unavailable (EAGAIN)")
-  (cond (eqb c 4294967292) (bytes "interrupted system call (EINTR)")
-  (cond (eqb c 4294967269) (bytes "file too large (EFBIG)")
-  (cond (eqb c 4294967274) (bytes "invalid argument (EINVAL)")
-  (bytes "unknown error (UNKNOWN)"))))))))
-
--- What a failed write throws: Base's `IOError`, as rc2's `uv_write` raises it (`_UVError("write", c)`).
-abbrev pub write_failed : ℕ → Exception
-write_failed c = io_error (bytes "write: " ++ uv_text c) c
 
 -- The first failed write in what a binding said, as the exception it throws.
 unfoldable pub failure : List bd.Said → Option Exception
@@ -1327,10 +1457,25 @@ told_m fa k ms =
 abbrev pub heeded : {B : Type 0} → Bool → bd.Answer B → bd.Answer B
 heeded heed ba = cond heed ba (bd.writes_all (bd.heard_by ba))
 
+-- The relaying binding heeded, or only heard (#3370 item 4): heeded, it gives the replies of its stream;
+-- heard, it takes none and keeps each event as written (`bd.relay_heard`).
+abbrev pub relay_heeded : {B : Type 0} → Bool → bd.Keep B → bd.Answer (List bd.Wrote × B)
+relay_heeded heed k = cond heed (bd.relay k) (bd.relay_heard k)
+
 -- Where the recursion's drivers start (#3370): the machine, and the environment binding's state with the
 -- machine's events so far heard first (`bd.heard_by`, never failed), beside the foreign binding's state.
 abbrev pub heard_first : {B F : Type 0} → bd.Answer B → Machine → B → F → Machine × (B × F)
 heard_first ba m b s = (m, (pr.hear_all (bd.heard_by ba) b (trace_m m), s))
+
+-- What a run through the drivers gives, as a run relayed (`bd.Relayed`, #3370 item 4) states it: its result,
+-- its machine quieted and the foreign binding's state, beside the environment binding's state.
+abbrev pub relayed_out : {B F X : Type 0} → X × (Machine × (B × F)) → (X × Machine × F) × B
+relayed_out x = ((x.0, quiet_m x.1.0, x.1.1.1), x.1.1.0)
+
+-- A root's run through the drivers, as a run relayed states it: how it ends, its process quieted and the
+-- foreign binding's state, beside the environment binding's state.
+abbrev pub relayed_p : {B F : Type 0} → Result × Process × (B × F) → (Result × Process × F) × B
+relayed_p x = ((x.0, pr.quiet_p x.1, x.2.1), x.2.0)
 
 -- Whether slot `s` holds a value.
 abbrev pub defined : ℕ → Machine → Bool
@@ -1375,8 +1520,8 @@ declare_m f m = zoom machine_process (λ p.
   cond (ltb (length (pr.Defs.decls (defs_of p))) (2 ^ 32) && ltb (suc (newest p)) (2 ^ 64))
     (elim (d.binding_case (pr.cur_find f p)) [
       | zero ↦ cond (sees_type f p) (stop (refused 1513), p) (cond (not (eqb (length (decl_qual f p)) 0) && not (valid_name f || eqb (get_or f 0 0) 35)) (stop (refused 1510), p)
-          (done next, append (with_defs (d.declare_defs (defs_of p) f (decl_qual f p))
-            (pr.cur_define_const f (function (length (pr.Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p))))
+          (done next, with_defs (d.declare_defs (defs_of p) f (decl_qual f p))
+            (pr.cur_define_const f (function (length (pr.Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p)))
       | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (declare_imported f p))
     ])
     (stop unsupported, p)) m
@@ -1498,7 +1643,7 @@ define_wtyped vs ws k va m = elim (typed_callee vs (defs_of (Machine.process m))
 -- `Base.f(x) = …` defines it (`define_vals`), and refused (#2082) where that refuses.
 abbrev pub define_import : Code → List ℕ → List Operand → ℕ → Bool → MS Machine Control
 define_import ci f ts b va m = elim (pr.cur_find f (Machine.process m)) [
-  | some k ↦ elim (md.fn_of (md.imp_value k (modules_of (Machine.process m)) (base_globals_of (Machine.process m)))) [
+  | some k ↦ elim (md.fn_of (md.imp_value none k (modules_of (Machine.process m)) (base_globals_of (Machine.process m)))) [
       | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals (refused 1570) (Nominal dl) vs b va) m
       | none ↦ (stop (refused 1572), m)
     ]
@@ -1527,6 +1672,12 @@ define_where ci f ts vs b va m = cond (eqb (length f) 0)
     | none ↦ (stop (refused 1504), m)
   ])
 
+-- A type's name `t` bound to it, `x` (#2876): a closure's (`#…`) at once, as JuliaLowering's
+-- `eval_closure_type` binds it; any other declared weakly first, as 1.14 lowers `struct` and `abstract
+-- type` (`pr.cur_declare_const`), so a new name takes two versions.
+abbrev pub type_const : List ℕ → Value → Process → Process
+type_const t x p = cond (eqb (get_or t 0 0) 35) (pr.cur_define_const t x p) (pr.cur_declare_const t x p)
+
 -- A new type `t` (#740), declared by `dc`: its declaration added, its node interned, and the name bound
 -- to it as a constant in the current module (#2353), the type shown as Julia shows its name (`var"#1#2"` for a closure's, #1578). Past
 -- a 32-bit declaration index nothing changes; past a 32-bit handle the name isn't bound. Either isn't
@@ -1541,7 +1692,7 @@ new_type t dc m = cond (valid_name t || eqb (get_or t 0 0) 35) (zoom machine_pro
        table = pr.Defs.table defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
        names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; consts = pr.Defs.consts defs } in
      cond (ltb st.1 (2 ^ 32))
-       (done next, pr.cur_define_const t (typ (ty_a st.1) (Decl.qual dc ++ decl_name_shown t)) (with_defs defs2 p))
+       (done next, type_const t (typ (ty_a st.1) (Decl.qual dc ++ decl_name_shown t)) (with_defs defs2 p))
        (stop unsupported, with_defs defs2 p))
     (stop unsupported, p)) m) (stop unsupported, m)
 
@@ -1567,7 +1718,7 @@ declare_const_v x v m = zoom machine_process (λ p.
     (stop (pr.cur_const_error x (pr.cur_find x p) p), p)) m
 
 -- `declare_global x t` (#2351), given the value of `t`: `rf.declare_global_t`. In a user module (#2353),
--- refused: its typed globals aren't stored yet (R4009).
+-- refused (R1508): its typed globals aren't stored yet (R4025).
 abbrev pub declare_global_v : List ℕ → Value → MS Machine Control
 declare_global_v x v m = zoom machine_process (λ p. cond (eqb (Process.current p) 0)
   (go_on (rf.declare_global_t x v p).0, (rf.declare_global_t x v p).1) (stop (refused 1508), p)) m
@@ -1581,8 +1732,8 @@ declare_type_v t v m =
     | none ↦ (stop (d.super_error (pr.Defs.store defs) (pr.Defs.decls defs) (pr.Defs.g defs) v t), m)
   ]
 
--- `declare_struct` of a struct with parameters (#1236), given the values of its operands: its name bound
--- to its wrapper (`Params.declare_params`). One in a module other than `Main` (R1596), and a name that
+-- `declare_struct` of a struct with parameters (#1236), given the values of its operands: its name declared
+-- weakly, then bound to its wrapper (`Params.declare_params`; `pr.cur_declare_const`, #2876). One in a module other than `Main` (R1596), and a name that
 -- holds a value, aren't supported yet.
 abbrev pub declare_param_v : List ℕ → Bool → List (List ℕ) → Value → List Value → List Value → MS Machine Control
 declare_param_v t mu fs v vs ps m =
@@ -1590,7 +1741,7 @@ declare_param_v t mu fs v vs ps m =
   cond (not (eqb (length (pr.cur_qual p)) 0)) (stop (refused 1596), m)
   (cond (pm.name_free (pr.cur_find t p))
     (elim (pm.declare_params t mu fs v vs ps (defs_of p)).0 [
-      | ok w ↦ (done next, with_process (pr.cur_define_const t w
+      | ok w ↦ (done next, with_process (pr.cur_declare_const t w
           (with_defs (pm.declare_params t mu fs v vs ps (defs_of p)).1 p)) m)
       | thrown e ↦ (stop e, with_process (with_defs (pm.declare_params t mu fs v vs ps (defs_of p)).1 p) m) ])
     (stop unsupported, m))
@@ -1720,15 +1871,18 @@ fill_struct_v x vs m =
     | none ↦ (stop unsupported, m)
   ]
 
--- A mutable instance (#740): a new cell at the heap's end holding the fields `fs`, its value a `ref` to
--- it, kept as statement `i`'s; past 32-bit cells, not supported.
-abbrev pub new_cell : ℕ → ℕ × List ℕ → List Value → MS Machine Control
-new_cell i dn fs m =
-  let h = length (heap_of (Machine.process m)) in
-  cond (ltb h (2 ^ 32))
-    (stored i (ref dn.0 h dn.1)
-      (with_process (pr.alloc (record { decl = dn.0; name = dn.1; fields = fs }) (Machine.process m)) m))
-    (stop unsupported, m)
+-- Where control goes after a statement: today's `Control`; into a method's body (its code and first
+-- frame), the value to go to `Dest`; or to the binding, with a request whose reply's value goes to `Dest`
+-- (a foreign call's run, ADR 0010 case 0006).
+pub data SControl : Type 0 where
+  plain : Control → SControl
+  s_call : ℕ → Frame → Dest → SControl
+  s_ask : Asked → Dest → SControl
+
+-- A mutable instance (#740): a new cell holding the fields `fs`, asked of the binding (#2881, ADR 0010 case
+-- 0004), its `ref` statement `i`'s (`grant`).
+abbrev pub new_cell : ℕ → ℕ × List ℕ → List Value → MS Machine SControl
+new_cell i dn fs = pure (s_ask (ask_new (record { decl = dn.0; name = dn.1; fields = fs })) (to_ssa i))
 
 -- Whether `v` is an instance of a type the program declared that `print` would take for Base's `missing`
 -- (#3194): one named `Missing` that Base's source didn't declare. `print` writes `missing` by its type's
@@ -1737,16 +1891,19 @@ abbrev pub own_missing : List pr.Seal → Value → Bool
 own_missing ss (instance k n x) = same n (bytes "Missing") && not (pr.bases_decl ss k)
 own_missing ss other = false
 
+abbrev pub plain_m : MS Machine Control → MS Machine SControl
+plain_m k m = (map_step plain (k m).0, (k m).1)
+
 -- `new(T, args…)`'s value (#740), kept as statement `i`'s: an immutable struct's instance, or a mutable
 -- one's cell, with fewer values than fields the rest unset (#3214), refused where one left unset isn't
 -- boxed (`d.short_new`, R1595). `Base.IncludeInto(m)` of a `baremodule` is refused (`bare_into`, #2355), and an instance of
 -- a program's own type named `Missing` (`own_missing`, R1519, #3194).
-abbrev pub new_m : ℕ → List Value → MS Machine Control
+abbrev pub new_m : ℕ → List Value → MS Machine SControl
 new_m i vs m =
   let defs = defs_of (Machine.process m) in
   elim (d.new_of (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
     | some v ↦ cond (bare_into (Machine.process m) v) (stop (refused 1520), m)
-        (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (stored i v m))
+        (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored i v) m))
     | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
         | some dn ↦ new_cell i dn (d.cell_fields (pr.Defs.decls defs) dn.0 (drop 1 vs)) m
         | none ↦ (stop (cond (d.short_new (pr.Defs.store defs) (pr.Defs.decls defs) vs) (refused 1595) unsupported), m)
@@ -1841,7 +1998,7 @@ local_step bs ci i (leave hs) = leave_m (length hs)
 local_step bs ci i (pop_exception h) = bind (read_m ci h) pop_to
 local_step bs ci i the_exception = the_exception_m i
 local_step bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
-local_step bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
+local_step bs ci i (new_struct xs) = throw unsupported
 local_step bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
 local_step bs ci i (declare_global x v) = bind (read_m ci v) (λ w. declare_global_v x w)
 local_step bs ci i (foreign_call f xs) = throw unsupported
@@ -1870,7 +2027,7 @@ local_step bs ci i latestworld = λ m. (done next, with_world (newest (Machine.p
 abbrev pub s_user_call : Option (List Code) → Code → Operand → List Operand → MS Machine Called
 s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
     | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs))
-        (ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs)))
+        (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
     | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
   ])
 
@@ -1878,7 +2035,7 @@ s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
 -- any other value's method by dispatch (with no bodies, `not_callable`).
 abbrev pub s_value_call : Option (List Code) → Value → List Value → MS Machine Called
 s_value_call bs fv vs = elim (b.builtin_of fv) [
-    | some n ↦ cond (has_bodies bs) (s_builtin bs n vs) (ready_m (invoke n vs))
+    | some n ↦ cond (has_bodies bs) (s_builtin bs n vs) (invoked n vs)
     | none ↦ cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (throw (not_callable fv vs))
   ]
 
@@ -1919,26 +2076,16 @@ s_call_with bs ci [] = throw unsupported
 s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)))
   (cond (is_rethrow f args) rethrow_m
   (cond (is_apply_iterate f) (s_splat_m bs ci args)
-  (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (ready_m (builtin_call ci f args))) (s_user_call bs ci f args))))
+  (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args)) (s_user_call bs ci f args))))
 
 abbrev pub s_rhs_with : Option (List Code) → Code → Rhs → MS Machine Called
 s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
 s_rhs_with bs ci (rhs_atom x) = ready_m (read_m ci x)
 
--- Where control goes after a statement: today's `Control`; into a method's body (its code and first
--- frame), the value to go to `Dest`; or to the binding, with a request whose reply's value goes to `Dest`
--- (a foreign call's run, ADR 0010 case 0006).
-pub data SControl : Type 0 where
-  plain : Control → SControl
-  s_call : ℕ → Frame → Dest → SControl
-  s_ask : Request → Dest → SControl
-
-abbrev pub plain_m : MS Machine Control → MS Machine SControl
-plain_m k m = (map_step plain (k m).0, (k m).1)
-
 abbrev pub on_called : Dest → Called → MS Machine SControl
 on_called dst (ready v) = plain_m (deliver dst v)
 on_called dst (enter k fr) = pure (s_call k fr dst)
+on_called dst (asked q) = pure (s_ask q dst)
 
 -- A step's control, run by `r` (the recursion) through the binding's model `fa`: control as it is; a body
 -- entered, run to its end, and its value delivered where it goes; a request answered in place. The
@@ -1948,13 +2095,25 @@ run_control fa r bs (plain c) = pure c
 run_control fa r bs (s_call k fr dst) = bind (run_called r bs (enter k fr)) (λ v. on_m (deliver dst v))
 run_control fa r bs (s_ask q dst) = answered fa q dst
 
+-- A foreign call's operands `vs` taken, for `dst` (ADR 0010 case 0007): an entry eval answers itself
+-- (`Pointers.own_entry`, as Julia's codegen answers `jl_value_ptr`) answered in place, its outcome delivered;
+-- any other a request to the binding, with its pointers' buffers read from the heap.
+abbrev pub own_or_ask : Dest → Option Outcome → Request → MS Machine SControl
+own_or_ask dst (some o) q = plain_m (replied dst o)
+own_or_ask dst none q = pure (s_ask (ask_call q) dst)
+
+abbrev pub s_foreign : Foreign → Dest → List Value → MS Machine SControl
+s_foreign f dst vs m = own_or_ask dst (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+  (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m
+
 -- Statement `i`, run in the running activation only: a call into a body is `s_call`, and a foreign call's
 -- request is `s_ask`. Other statements are `local_step`'s, as none of them leaves the activation.
 abbrev pub s_step_julia : Option (List Code) → Code → ℕ → Stmt → MS Machine SControl
 s_step_julia bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
 s_step_julia bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
-s_step_julia bs ci i (foreign_call f xs) = bind (traverse (read_m ci) xs) (λ vs. pure (s_ask (call_request f vs) (to_ssa i)))
-s_step_julia bs ci i (foreign_global e x) = bind (read_m ci x) (λ v. pure (s_ask (global_request e v) (to_ssa i)))
+s_step_julia bs ci i (foreign_call f xs) = bind (traverse (read_m ci) xs) (s_foreign f (to_ssa i))
+s_step_julia bs ci i (foreign_global e x) = bind (read_m ci x) (λ v. pure (s_ask (ask_call (global_request e v)) (to_ssa i)))
+s_step_julia bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (new_m i)
 s_step_julia bs ci i st = plain_m (local_step bs ci i st)
 
 -- Statement `i` of the evaluator's code. Each is one of Julia's so far.
@@ -2096,11 +2255,11 @@ pub record Suspended : Type 0 where
   pub frame : Frame
   pub dest : Dest
 
--- A request record (ADR 0010, case 0006): a foreign call's request, waiting on top of the stack for the
--- binding, and where its reply's value goes in the activation below. It holds all a server needs, so a
+-- A request record (ADR 0010, case 0006): what a step asked (`Asked`: a foreign call's request, a new cell,
+-- #2881, or a version's number, #3540 B1), waiting on top of the stack for the binding, and where its reply's value goes in the activation below. It holds all a server needs, so a
 -- scheduler can serve the records of many threads' states (none is built yet).
 pub record Pending : Type 0 where
-  pub request : Request
+  pub request : Asked
   pub dest : Dest
 
 -- The running activation (its code, its statement, its fuel left, and the machine), the callers waiting for
@@ -2276,9 +2435,9 @@ s_go fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
 abbrev pub s_run_with : {S : Type 0} → Answers S → ℕ → Code → Option (List Code) → State → S → Result × (Machine × S)
 s_run_with fa lim ci bs st s = s_go fa (weight lim st) lim ci bs st s
 
--- The run to its end with the refusing binding.
+-- The run to its end with the refusing binding, its counter from the heap's length.
 abbrev pub s_run : ℕ → Code → Option (List Code) → State → Result × Machine
-s_run lim ci bs st = ((s_run_with refusing lim ci bs st tt).0, (s_run_with refusing lim ci bs st tt).1.0)
+s_run lim ci bs st = ((s_run_with refusing lim ci bs st (heap_end (State.m st))).0, (s_run_with refusing lim ci bs st (heap_end (State.m st))).1.0)
 
 -- ---- A run part-way, its events taken as they happen (#921)
 
@@ -2299,7 +2458,7 @@ s_listen_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
 
 -- Up to `n` turns with the refusing binding.
 abbrev pub s_listen : ℕ → ℕ → Code → Option (List Code) → State → Moved
-s_listen n lim ci bs st = (s_listen_with refusing n lim ci bs st tt).0
+s_listen n lim ci bs st = (s_listen_with refusing n lim ci bs st (heap_end (State.m st))).0
 
 -- ---- Through a binding (#921)
 
@@ -2313,6 +2472,11 @@ quiet s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; ca
 abbrev pub hushed : Moved → Moved
 hushed (going s) = going (quiet s)
 hushed (stopped r m) = stopped r (quiet_m m)
+
+-- A turn of the drivers, as a run relayed (`bd.Relayed`, #3370 item 4) states it: the turn hushed and the
+-- foreign binding's state, beside the environment binding's state.
+abbrev pub relayed_turn : {B F : Type 0} → Moved × (B × F) → (Moved × F) × B
+relayed_turn x = ((hushed x.0, x.1.1), x.1.0)
 
 -- ---- The backtrace (#2899): which calls wait, as data shared with the tail-call record (#1697)
 
@@ -2451,7 +2615,7 @@ s_trace_with fa lim ci bs st s = s_go_trace fa (weight lim st) lim ci bs st s
 
 -- The trace where the run stops with the refusing binding (`s_run`).
 abbrev pub s_trace : ℕ → Code → Option (List Code) → State → List TraceEntry
-s_trace lim ci bs st = s_trace_with refusing lim ci bs st tt
+s_trace lim ci bs st = s_trace_with refusing lim ci bs st (heap_end (State.m st))
 
 -- The trace where `s_listen_with` stops the run (none of it is read while the run goes on).
 abbrev pub s_listen_trace_with : {S : Type 0} → Answers S → ℕ → ℕ → Code → Option (List Code) → State → S → List TraceEntry
@@ -2463,7 +2627,7 @@ s_listen_trace_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 
 
 -- The trace where `s_listen` stops the run, with the refusing binding.
 abbrev pub s_listen_trace : ℕ → ℕ → Code → Option (List Code) → State → List TraceEntry
-s_listen_trace n lim ci bs st = s_listen_trace_with refusing n lim ci bs st tt
+s_listen_trace n lim ci bs st = s_listen_trace_with refusing n lim ci bs st (heap_end (State.m st))
 
 -- A trace, kept only where a move's result says the run stopped: the drivers' clauses on the state they
 -- leave (none says anything while the run goes on).

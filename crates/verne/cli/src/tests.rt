@@ -1,7 +1,7 @@
 //! The line of the statement that stopped a run (#360), as `julia FILE` reports it.
 
-use super::{base_process, exit_code, interpret_line, interpret_line_by, interpret_trace_by, interpret_trace_from, Prelude, render_logs, render_uncaught, report, stderr_report, Ending, Root, ScopeError};
-use super::session::{asked_file, file_reply, open, step, step_to, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
+use super::{report_body, base_process, exit_code, interpret_line, interpret_line_by, interpret_trace_by, interpret_trace_from, Prelude, render_logs, render_uncaught, report, stderr_report, Ending, Root, ScopeError};
+use super::session::{asked_file, file_reply, open, stage_heap, step, step_heeded, step_to, wanted_file, world_shown, Effect, Hosted, Stage, Supplied, Teller};
 use platform::Reference;
 use base::values::{Exception, Outcome, VarScope};
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
@@ -30,7 +30,7 @@ fn prelude_state() -> (bool, u64, bool) {
 /// (#2065), 157 with `ConcurrencyViolationError`'s type and `Base_compiler.jl`'s six `getproperty` and
 /// `setproperty!` methods that take a memory order (#3307), 158 with `IOError`'s inner constructor (#2416), 163 with
 /// `swapproperty!`'s two and `replaceproperty!`'s three (#3307), 166 with `essentials.jl`'s `cconvert` and
-/// `unsafe_convert` blocks (#2479), count every block it ran: one it stopped before is
+/// `unsafe_convert` blocks (#2479), 168 with `pointer.jl`'s `unsafe_load`, two methods (#3380), count every block it ran: one it stopped before is
 /// missing. A program runs after it as
 /// before.
 #[test]
@@ -42,7 +42,7 @@ fn the_prelude_runs_clean() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, prelude_state(), eq((true, 166, true)));
+        expect_that_pure!(log, prelude_state(), eq((true, 168, true)));
         expect_that_pure!(log, line_of_run(b"println(first((4, 5)))\n"), eq(None));
         expect_that_pure!(log, line_of_run(b"a, b = (4, 5)\nprintln(a + b)\n"), eq(None));
         Ok(())
@@ -84,6 +84,12 @@ fn the_stopping_statements_line() -> u8
     }).finish()
 }
 
+fn body_of(e: Exception) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    report_body(b"f.jl", b"", &Ending::Ran(Outcome::Thrown(e)), &mut out);
+    out
+}
+
 fn rendered(e: Exception) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     render_uncaught(&e, &mut out);
@@ -103,6 +109,12 @@ fn the_uncaught_errors_text() -> u8
         expect_that_pure!(log, rendered(Exception::UndefVarError(b"y".to_vec(), VarScope::Main)), eq(b"UndefVarError: `y` not defined in `Main`".to_vec()));
         expect_that_pure!(log, rendered(Exception::UndefVarError(b"s".to_vec(), VarScope::Local)), eq(b"UndefVarError: `s` not defined in local scope".to_vec()));
         expect_that_pure!(log, rendered(Exception::UndefVarError(b"q".to_vec(), VarScope::Module(Box::new(b"Main.N.O".to_vec()), false))), eq(b"UndefVarError: `q` not defined in `Main.N.O`".to_vec()));
+        expect_that_pure!(log, rendered(Exception::UndefVarError(b"g".to_vec(), VarScope::TooNew(Box::new(b"Main".to_vec()), 4))), eq(b"UndefVarError: `g` not defined in `Main`".to_vec()));
+        expect_that_pure!(log, rendered(Exception::UndefVarError(b"g".to_vec(), VarScope::TooNewShown(Box::new(b"Main".to_vec()), 4, 6))), eq(b"UndefVarError: `g` not defined in `Main`".to_vec()));
+        // rc2's hint for a name read in a world before its binding's (#2877, `errorshow.jl`), as it is shown;
+        // not yet shown, it has no current world to name.
+        expect_that_pure!(log, body_of(Exception::UndefVarError(b"g".to_vec(), VarScope::TooNewShown(Box::new(b"Main".to_vec()), 4, 6))), eq(b"The binding may be too new: running in world age 4, while current world is 6.\n".to_vec()));
+        expect_that_pure!(log, body_of(Exception::UndefVarError(b"g".to_vec(), VarScope::TooNew(Box::new(b"Main".to_vec()), 4))), eq(Vec::new()));
         expect_that_pure!(log, rendered(Exception::DivideError), eq(b"DivideError: integer division error".to_vec()));
         expect_that_pure!(log, rendered(Exception::StackOverflowError), eq(b"StackOverflowError:".to_vec()));
         // A thrown value is shown (#2732): a symbol with its colon.
@@ -193,6 +205,8 @@ fn the_lowering_errors_text() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
+        let gap = super::ending_at(false, lower::run::Ended::LoweringError(ScopeError::ExpansionGap));
+        expect_that_pure!(log, match gap { Ending::Ran(Outcome::Thrown(Exception::Refused(k))) => k, _ => 0 }, eq(102));
         // Julia 1.14's `syntax:` texts, one for each kind (#418); a conflict names its variable and which
         // declaration came later.
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Conflict(true, b"x".to_vec()))),
@@ -517,9 +531,9 @@ fn reply_for(stage: &Stage, files: &[(Vec<u8>, Vec<u8>)]) -> Supplied {
     match asked_file(stage) {
         Some(path) => {
             let read = file_in(files, &path);
-            Supplied { reply: Some(file_reply(&path, read, 2)) }
+            Supplied { reply: Some(file_reply(&path, read, 2)), next: stage_heap(stage) }
         }
-        None => Supplied { reply: None },
+        None => Supplied { reply: None, next: stage_heap(stage) },
     }
 }
 
@@ -706,12 +720,14 @@ fn using_loads_a_package() -> u8
 }
 
 /// A binding that keeps how many effects each telling brought (#921), to show when they come, and each
-/// exception a file's run ended in, as it heard them (#2879).
+/// exception a file's run ended in, as it heard them (#2879). If `fails`, it fails each write of a run's to
+/// stdout as a pipe whose reader has closed does (EPIPE, #3370 item 4), keeping it all the same.
 #[derive(Drop)]
 struct Tellings {
     sizes: Vec<usize>,
     all: Vec<Effect>,
     thrown: Vec<Exception>,
+    fails: bool,
 }
 
 impl Teller for Tellings {
@@ -727,6 +743,17 @@ impl Teller for Tellings {
             self.sizes.push(effects.len());
         }
         self.all.append(&mut effects);
+    }
+
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32> {
+        let mut to_stdout = false;
+        for effect in &effects {
+            if let Effect::Write(1, _) = effect {
+                to_stdout = true;
+            }
+        }
+        self.tell(effects);
+        if self.fails && to_stdout { Some(4294967264) } else { None }
     }
 
     fn ended(&mut self, ending: &Ending) {
@@ -746,10 +773,10 @@ fn tellings_in(args: &[&[u8]], src: &[u8]) -> Tellings {
     let read: Option<Vec<u8>> = Some(src.to_vec());
     let cwd: Option<Vec<u8>> = Some(b"/w".to_vec());
     let tags: Vec<Vec<u8>> = Vec::new();
-    let mut by = Tellings { sizes: Vec::new(), all: Vec::new(), thrown: Vec::new() };
+    let mut by = Tellings { sizes: Vec::new(), all: Vec::new(), thrown: Vec::new(), fails: false };
     let mut next = Some(open(b"/stdlib", &all, &cwd, &tags, &read));
     while let Some(stage) = next {
-        let mut host = Supplied { reply: None };
+        let mut host = Supplied { reply: None, next: 0 };
         let (b, rest) = step_to(65536, stage, by, &mut host);
         by = b;
         next = rest;
@@ -757,11 +784,54 @@ fn tellings_in(args: &[&[u8]], src: &[u8]) -> Tellings {
     by
 }
 
+/// The binding `Tellings` after `verne` on `src` is stepped through it heeding its replies, as the binary
+/// steps it (`step_heeded`, #3370 item 4); its writes to stdout fail if `fails`.
+#[partial]
+fn heeded_in(args: &[&[u8]], src: &[u8], fails: bool) -> Tellings {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    for a in args {
+        all.push(a.to_vec());
+    }
+    let read: Option<Vec<u8>> = Some(src.to_vec());
+    let cwd: Option<Vec<u8>> = Some(b"/w".to_vec());
+    let tags: Vec<Vec<u8>> = Vec::new();
+    let mut by = Tellings { sizes: Vec::new(), all: Vec::new(), thrown: Vec::new(), fails };
+    let mut next = Some(open(b"/stdlib", &all, &cwd, &tags, &read));
+    while let Some(stage) = next {
+        let mut host = Supplied { reply: None, next: 0 };
+        let (b, rest) = step_heeded(stage, by, &mut host);
+        by = b;
+        next = rest;
+    }
+    by
+}
+
+/// Heeding its binding's replies (#3370 item 4), a run whose writes to stdout fail throws rc2's `IOError`
+/// at the write, on either evaluator, and can catch it; with every write written, a heeded run gives
+/// the effects that `step_to` gives.
+#[test]
+#[partial]
+fn a_heeded_failed_write_throws_io_error() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let src: &[u8] = b"f() = println(\"lost\")\nf()\n";
+        let caught: &[u8] = b"n = 0\ntry\n    println(1)\ncatch e\n    global n = e.code\nend\nerror(string(n))\n";
+        let epipe = Exception::IOError(b"write: broken pipe (EPIPE)".to_vec(), 4294967264);
+        expect_that_pure!(log, heeded_in(&[b"verne", b"a.jl"], src, true).thrown, eq(vec![epipe.clone()]));
+        expect_that_pure!(log, heeded_in(&[b"verne", b"--machine", b"a.jl"], src, true).thrown, eq(vec![epipe]));
+        expect_that_pure!(log, heeded_in(&[b"verne", b"--machine", b"a.jl"], caught, true).thrown, eq(vec![Exception::ErrorException(b"-32".to_vec())]));
+        expect_that_pure!(log, effects_text(heeded_in(&[b"verne", b"a.jl"], src, false).all), eq(effects_text(tellings_in(&[b"verne", b"a.jl"], src).all)));
+        Ok(())
+    }).finish()
+}
+
 /// `verne` on `src` stepped through a binding, as the binary steps it: the sizes of the tellings, and
 /// every effect as text.
 #[partial]
 fn told_in(args: &[&[u8]], src: &[u8]) -> (Vec<usize>, Vec<u8>) {
-    let Tellings { sizes, all, thrown: _ } = tellings_in(args, src);
+    let Tellings { sizes, all, thrown: _, fails: _ } = tellings_in(args, src);
     (sizes, effects_text(all))
 }
 
@@ -816,7 +886,7 @@ fn hosted_in(args: &[&[u8]], src: &[u8]) -> Vec<u8> {
     let mut out: Vec<Effect> = Vec::new();
     let mut next = Some(open(b"/stdlib", &all, &cwd, &tags, &read));
     while let Some(stage) = next {
-        let mut host = Hosted { files: Supplied { reply: None }, platform: Reference {} };
+        let mut host = Hosted { files: Supplied { reply: None, next: 0 }, platform: Reference { next: 0 } };
         let (o, rest) = step_to(65536, stage, out, &mut host);
         out = o;
         next = rest;
@@ -960,6 +1030,42 @@ fn interpret_deep_with_prelude_is_interpret_deep() -> u8
         for src in programs {
             expect_that_pure!(log, (src.to_vec(), same_from_prelude(&prelude, src)), eq((src.to_vec(), true)));
         }
+        Ok(())
+    }).finish()
+}
+
+/// A "may be too new" error, `g` in `Main` read at version 4.
+fn too_new_g() -> Ending {
+    Ending::Ran(Outcome::Thrown(Exception::UndefVarError(b"g".to_vec(), VarScope::TooNew(Box::new(b"Main".to_vec()), 4))))
+}
+
+/// An ending's report body.
+fn ending_body(e: &Ending) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    report_body(b"f.jl", b"", e, &mut out);
+    out
+}
+
+/// A "may be too new" error's versions are the binding's numbers as it is shown at the current version, 6
+/// here (#3540 B1): the reference binding echoes both, the tests' shifting one renumbers both, and any other
+/// ending is as it was.
+#[test]
+#[partial]
+fn too_new_versions_are_the_bindings_numbers() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut env = Reference { next: 0 };
+        let e = world_shown(too_new_g(), 6, &mut env);
+        expect_that_pure!(log, ending_body(&e), eq(b"The binding may be too new: running in world age 4, while current world is 6.\n".to_vec()));
+        let mut env = eval::foreign::Shifting { next: 0, by: 1000 };
+        let e = world_shown(too_new_g(), 6, &mut env);
+        expect_that_pure!(log, ending_body(&e), eq(b"The binding may be too new: running in world age 1004, while current world is 1006.\n".to_vec()));
+        let e = world_shown(Ending::Ran(Outcome::Thrown(Exception::Refused(4815))), 6, &mut env);
+        expect_that_pure!(log, ending_body(&e), eq(ending_body(&Ending::Ran(Outcome::Thrown(Exception::Refused(4815))))));
         Ok(())
     }).finish()
 }

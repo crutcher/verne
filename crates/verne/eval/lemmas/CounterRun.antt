@@ -1,0 +1,304 @@
+-- The refusing binding's counter tracks the heap's length (#2881, option A: the maintainer,
+-- issuecomment-8177061528). The refusing binding allocates by counting (`fx.refuse`, its state the next
+-- handle), and `grant` takes a handle only at the heap's end. So a run through it from the heap's length
+-- (`alone`) keeps its counter at the heap's length: a granted cell moves both by one; a heap past 32-bit
+-- handles asks nothing and moves neither; every statement's step and every other answer keeps the heap's
+-- length (`Lemmas.HeapRun`) and the counter. Lowering's chain carries the counter from one statement to the
+-- next, and this is why that is each statement's run from the heap's length (lower's `RunWith`).
+--
+-- - `Tracks ms`: the counter is the heap's length. `Holds k`: `k` keeps `Tracks`. `TrackRunner r`: so does
+--   every body `r` runs.
+-- - `hold-answered`: what a step asks, answered by the refusing binding, keeps it.
+-- - `track-runner`, `run_from_with-tracks`, `eval_ir_under-tracks`, `eval_ir_in_under-tracks`: the recursion
+--   keeps it, at every depth and fuel.
+-- - `turn-tracks`, `s_listen_with-tracks`, `s_run_with-tracks`: so do the machine's turns, its turns up to a
+--   pause, and its run to its end (the heap kept by a move: `move_plain-heap`, through `raise-heap`,
+--   `moved-heap`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use length, take, length-append
+from std.Option use Option, some, none
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, cond
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use ok, thrown, unsupported, stack_overflow, refused, ref, Value, Exception
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Monad use Step, MS, bind
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Foreign use refuse, LAST_HANDLE
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.EvalIr use
+    Machine, Result, finished, out_of_fuel, Control, next, jump, returned, Called, ready, enter, SControl, plain, s_call, s_ask,
+    run_called, run_control, step_with, caught, run_from_with, runner, on_m, deliver, s_step, body_at, with_frame, stmt_at,
+    refusing, eval_ir_under, eval_ir_in_under, entry, out_of_calls, State, turn, s_listen_with, going, stopped, heard,
+    Asked, ask_new, ask_call, ask_world, ask_resolve, ask_address, asked, answered, grant, alloc_of, heap_end, Dest, with_process, catch_in, Suspended, Pending,
+    Moved, under, unwind, raise, returned_to, moved, resumed, serve, move, move_plain, code_at, s_go, s_run_with, weight
+from Rattle.eval.specs.Store use bodies_of, with_bodies, heap_of
+from Rattle.eval.specs.Lemmas.Trace use step-factor-calls, move-calls
+from Rattle.eval.specs.Lemmas.Hearing use moved_m
+from Rattle.eval.specs.Lemmas.Lift use Implies, implies-closed, closed-step, closed-bind, run-ok, lift, after-everywhere
+use Rattle.facts.specs.Lemmas.State as fs
+from Rattle.eval.specs.Lemmas.HeapRun use heap_len, Keeps, keeps-s_step, keeps-deliver, keeps-answered, keeps-answered-world, keeps-answered-resolve, keeps-answered-address
+
+-- ---- The invariant
+
+-- The refusing binding's counter is the heap's length.
+abbrev pub Tracks : Machine × ℕ → Type 0
+Tracks ms = ms.1 ≡ heap_len ms.0
+
+-- An action on the drivers' state that keeps it.
+abbrev pub Holds : {R : Type 0} → (Machine × ℕ → R × (Machine × ℕ)) → Type 0
+Holds k = fs.Keeps (Implies Tracks) k
+
+-- A runner whose every body keeps it.
+abbrev pub TrackRunner : (Code → Machine × ℕ → Result × (Machine × ℕ)) → Type 0
+TrackRunner r = (body : Code) (ms : Machine × ℕ) → Tracks ms → Tracks (r body ms).1
+
+pub hold-step : {A B : Type 0} (r : Step A × (Machine × ℕ)) (k : A → MS (Machine × ℕ) B) → ((a : A) → Holds (k a))
+    → Tracks r.1 → Tracks (bind_step r k).1
+hold-step r k h = closed-step (Implies Tracks) (implies-closed Tracks) r k h
+
+pub hold-bind : {A B : Type 0} (k : MS (Machine × ℕ) A) (h : A → MS (Machine × ℕ) B) → Holds k → ((a : A) → Holds (h a))
+    → Holds (bind k h)
+hold-bind k h sk sh = closed-bind (Implies Tracks) (implies-closed Tracks) k h sk sh
+
+-- An action on the machine alone that keeps the heap's length keeps it.
+pub hold-on_m : {X : Type 0} (k : MS Machine X) → Keeps k → Holds (on_m {S = ℕ} k)
+hold-on_m k h ms t = t ∙ sym (h ms.0)
+
+-- ---- What a step asks, answered by the refusing binding
+
+-- A cell granted at the heap's end makes the heap one longer.
+pub grant-heap : (c : pr.Cell) (dst : Dest) (n : ℕ) (m : Machine) → eqb n (heap_end m) ≡ true
+    → n + 1 ≡ heap_len (grant c dst (fx.granted n) m).1
+grant-heap c dst n m e =
+  let M = with_process (pr.alloc c (Machine.process m)) m in
+  let V = ref (pr.Cell.decl c) n (pr.Cell.name c) in
+  let g : grant c dst (fx.granted n) m ≡ deliver dst V M = ap (λ z. cond z (deliver dst V M) (stop (refused 4831), m)) e in
+  grind (e, length-append (heap_of (Machine.process m)) (c ∷ []), keeps-deliver dst V M, g)
+
+-- **What a step asks, answered by the refusing binding, keeps the counter at the heap's length**: a call's
+-- answer moves neither (`keeps-answered`); a new cell, the heap below 32-bit handles, is granted at the
+-- counter, the heap's end, and both move by one; past them, the binding isn't asked.
+pub hold-answered : (q : Asked) (dst : Dest) → Holds (answered refusing q dst)
+hold-answered (ask_call q) dst ms t = t ∙ sym (keeps-answered refusing q dst ms.0 ms.1)
+hold-answered (ask_world v) dst ms t = t ∙ sym (keeps-answered-world refusing v dst ms.0 ms.1)
+hold-answered (ask_resolve k dn) dst ms t = t ∙ sym (keeps-answered-resolve refusing k dn dst ms.0 ms.1)
+hold-answered (ask_address sg c o) dst ms t = t ∙ sym (keeps-answered-address refusing sg c o dst ms.0 ms.1)
+hold-answered (ask_new c) dst ms t =
+  elim (ltb (heap_end ms.0) (2 ^ 32)) as (λ o. ltb (heap_end ms.0) (2 ^ 32) ≡ o → Tracks (answered refusing (ask_new c) dst ms).1) [
+    | false ↦ λ e. rw (e) t
+    | true ↦ λ e.
+        let l : ltb ms.1 LAST_HANDLE ≡ true = grind (e, t) in
+        let q : eqb ms.1 (heap_end ms.0) ≡ true = grind (t) in
+        rw (e, l) (grant-heap c dst ms.1 ms.0 q)
+  ] refl
+
+-- ---- The recursion
+
+-- A call's body run by a runner that keeps it, its machine's process given back.
+pub hold-run_called : (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (bs : Option (List Code)) (c : Called)
+    → TrackRunner r → Holds (run_called r bs c)
+hold-run_called r bs (ready v) h ms t = t
+hold-run_called r bs (asked q) h ms t = t
+hold-run_called r bs (enter k fr) h ms t =
+  elim (body_at bs k) as (λ o. body_at bs k ≡ o → Tracks (run_called r bs (enter k fr) ms).1) [
+    | some body ↦ λ e.
+        let hb = h body (with_frame fr ms.0, ms.1) t in
+        elim (r body (with_frame fr ms.0, ms.1)).0 as (λ x. (r body (with_frame fr ms.0, ms.1)).0 ≡ x
+            → Tracks (run_called r bs (enter k fr) ms).1) [
+          | finished o ↦ λ w. grind (e, hb, w)
+          | out_of_fuel ↦ λ w. grind (e, hb, w)
+        ] refl
+    | none ↦ λ e. grind (e, t)
+  ] refl
+
+pub hold-run_control : (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (bs : Option (List Code)) (c : SControl)
+    → TrackRunner r → Holds (run_control refusing r bs c)
+hold-run_control r bs (plain c) h ms t = t
+hold-run_control r bs (s_call k fr dst) h ms t =
+  hold-bind (run_called r bs (enter k fr)) (λ v. on_m (deliver dst v)) (hold-run_called r bs (enter k fr) h)
+    (λ v. hold-on_m (deliver dst v) (keeps-deliver dst v)) ms t
+hold-run_control r bs (s_ask q dst) h ms t = hold-answered q dst ms t
+
+-- **A statement run by the recursion** through the refusing binding: its step is the machine's alone
+-- (`step-factor-calls`), which keeps the heap's length, then its control.
+pub hold-step_with : (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt)
+    → TrackRunner r → Holds (step_with refusing r bs ci i st)
+hold-step_with r bs ci i st h ms t =
+  subst (λ x. Tracks x.1) (sym (step-factor-calls refuse r bs ci i st ms))
+    (hold-bind (on_m (s_step bs ci i st)) (run_control refusing r bs) (hold-on_m (s_step bs ci i st) (keeps-s_step bs ci i st))
+      (λ c. hold-run_control r bs c h) ms t)
+
+-- A catch keeps the heap.
+pub catch-heap : (y : Exception) (m : Machine) → heap_len (catch_in y m).1 ≡ heap_len m
+unfolding Rattle.eval.specs.EvalIr.stale
+catch-heap y m = grind
+
+pub hold-caught : (x : Step Control × (Machine × ℕ)) → Tracks x.1 → Tracks (caught x).1
+hold-caught (done c, ms) t = t
+hold-caught (stop y, ms) t = t ∙ sym (catch-heap y ms.0)
+
+-- From statement `i` with `f` steps, by runners that keep it.
+pub hold-run_from_with : (r : ℕ → Code → Machine × ℕ → Result × (Machine × ℕ)) → ((f : ℕ) → TrackRunner (r f))
+    → (bs : Option (List Code)) (ci : Code) (f i : ℕ) → Holds (run_from_with refusing r bs ci f i)
+hold-run_from_with r h bs ci f i =
+  run-ok refusing bs r (λ j t. Tracks t) (λ x t. Tracks t) ci (λ j t th. th) (λ j t e th. th)
+    (λ g j st t e th. after-everywhere refusing bs Tracks j (caught (step_with refusing (r g) bs ci j st t))
+      (hold-caught (step_with refusing (r g) bs ci j st t) (hold-step_with (r g) bs ci j st (h g) t th))) f i
+
+-- **The recursion's runner keeps it,** at every depth and fuel.
+pub track-runner : (bs : Option (List Code)) (k f : ℕ) → TrackRunner (runner refusing bs k f)
+track-runner bs = lift refusing bs (λ b s. Tracks s) (λ b s r t. Tracks t) (λ b s i t. Tracks t)
+  (λ b s p. p) (λ b s p. p) (λ b s i t th. th) (λ b s i t e th. th)
+  (λ r m b s i st t e th. after-everywhere refusing bs Tracks i (caught (step_with refusing r bs b i st t))
+    (hold-caught (step_with refusing r bs b i st t) (hold-step_with r bs b i st m t th)))
+
+-- **A run through the refusing binding from the heap's length** ends with its counter at the heap's length.
+pub run_from_with-tracks : (bs : Option (List Code)) (d : ℕ) (ci : Code) (f i : ℕ) (m : Machine)
+    → Tracks (run_from_with refusing (runner refusing bs d) bs ci f i (m, heap_len m)).1
+run_from_with-tracks bs d ci f i m = hold-run_from_with (runner refusing bs d) (track-runner bs d) bs ci f i (m, heap_len m) refl
+
+-- The roots through the refusing binding, from the process's heap length: the counter ends at the length of
+-- the heap of the process they give back.
+pub eval_ir_under-tracks : (d fuel : ℕ) (ci : Code) (p : Process)
+    → (eval_ir_under d refusing fuel ci p (length (heap_of p))).2 ≡ length (heap_of (eval_ir_under d refusing fuel ci p (length (heap_of p))).1)
+eval_ir_under-tracks d fuel ci p = run_from_with-tracks none d ci fuel 1 (entry ci p)
+
+pub eval_ir_in_under-tracks : (d fuel : ℕ) (ci : Code) (p : Process)
+    → (eval_ir_in_under d refusing fuel ci p (length (heap_of p))).2 ≡ length (heap_of (eval_ir_in_under d refusing fuel ci p (length (heap_of p))).1)
+eval_ir_in_under-tracks d fuel ci p = grind (run_from_with-tracks (bodies_of p) d ci fuel 1 (entry ci (with_bodies none p)))
+
+-- ---- The machine: a move keeps the heap's length
+
+pub under-heap : (c : Suspended) (x : Moved) → heap_len (moved_m (under c x)) ≡ heap_len (moved_m x)
+under-heap c (going s) = refl
+under-heap c (stopped (finished (thrown y)) m) =
+  let k = catch-heap y (resumed c m) in
+  elim (catch_in y (resumed c m)).0 as (λ x. (catch_in y (resumed c m)).0 ≡ x
+      → heap_len (moved_m (under c (stopped (finished (thrown y)) m))) ≡ heap_len (moved_m (stopped (finished (thrown y)) m))) [
+    | done l ↦ λ e. rw (e) k
+    | stop z ↦ λ e. rw (e) k
+  ] refl
+under-heap c (stopped (finished (ok v)) m) = refl
+under-heap c (stopped out_of_fuel m) = refl
+
+pub unwind-heap : (y : Exception) (cs : List Suspended) (m : Machine) → heap_len (moved_m (unwind y cs m)) ≡ heap_len m
+unwind-heap y [] m = refl
+unwind-heap y (c ∷ cs) m = under-heap c (unwind y cs m) ∙ unwind-heap y cs m
+
+pub raise-heap : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) → heap_len (moved_m (raise k f cs y m)) ≡ heap_len m
+raise-heap k f cs y m =
+  let h = catch-heap y m in
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → heap_len (moved_m (raise k f cs y m)) ≡ heap_len m) [
+    | done l ↦ λ e. rw (e) h
+    | stop z ↦ λ e. rw (e) (unwind-heap z cs (catch_in y m).1 ∙ h)
+  ] refl
+
+pub returned_to-heap : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) → heap_len (moved_m (returned_to c cs v m)) ≡ heap_len m
+returned_to-heap c cs v m =
+  let h = keeps-deliver (Suspended.dest c) v (resumed c m) in
+  elim (deliver (Suspended.dest c) v (resumed c m)).0
+    as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x → heap_len (moved_m (returned_to c cs v m)) ≡ heap_len m) [
+      | done k ↦ λ e. rw (e) h
+      | stop y ↦ λ e. rw (e) (raise-heap (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1 ∙ h)
+    ] refl
+
+pub moved-heap : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k j f : ℕ) (cs : List Suspended) (c : SControl) (m : Machine)
+    → heap_len (moved_m (moved lim ci bs k j f cs c m)) ≡ heap_len m
+moved-heap lim ci bs k j f cs (plain next) m = refl
+moved-heap lim ci bs k j f cs (plain (jump l)) m = refl
+moved-heap lim ci bs k j f cs (plain (returned v)) m =
+  grind (λ (c : Suspended). returned_to-heap c (take (length cs - 1) cs) v m)
+moved-heap lim ci bs k j f cs (s_call l fr dst) m =
+  elim (body_at bs l) as (λ o. body_at bs l ≡ o → heap_len (moved_m (moved lim ci bs k j f cs (s_call l fr dst) m)) ≡ heap_len m) [
+    | none ↦ λ e. rw (e) (raise-heap k f cs unsupported m)
+    | some body ↦ λ e. elim (ltb (length cs) lim) as (λ o. ltb (length cs) lim ≡ o → heap_len (moved_m (moved lim ci bs k j f cs (s_call l fr dst) m)) ≡ heap_len m) [
+        | true ↦ λ h. rw (e, h) refl
+        | false ↦ λ h. rw (e, h) (raise-heap k f cs stack_overflow m)
+      ] refl
+  ] refl
+moved-heap lim ci bs k j f cs (s_ask q dst) m = refl
+
+-- A move with the machine's step alone keeps the heap's length (`keeps-s_step`).
+pub move_plain-heap : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s : State)
+    → heap_len (moved_m (move_plain lim ci bs s)) ≡ heap_len (State.m s)
+move_plain-heap lim ci bs s =
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → heap_len (moved_m (move_plain lim ci bs s)) ≡ heap_len (State.m s)) [
+    | zero ↦ λ e. rw (e) refl
+    | suc f ↦ λ e. elim (code_at ci bs (State.code s)) as (λ o. code_at ci bs (State.code s) ≡ o
+          → heap_len (moved_m (move_plain lim ci bs s)) ≡ heap_len (State.m s)) [
+        | none ↦ λ e1. rw (e, e1) (raise-heap (State.code s) f (State.callers s) unsupported (State.m s))
+        | some c ↦ λ e1. elim (stmt_at c (State.pc s)) as (λ o. stmt_at c (State.pc s) ≡ o
+              → heap_len (moved_m (move_plain lim ci bs s)) ≡ heap_len (State.m s)) [
+            | none ↦ λ e2. rw (e, e1, e2) (raise-heap (State.code s) f (State.callers s) unsupported (State.m s))
+            | some st ↦ λ e2.
+                let R = s_step bs c (State.pc s) st (State.m s) in
+                let ks = keeps-s_step bs c (State.pc s) st (State.m s) in
+                elim R.0 as (λ x. R.0 ≡ x → heap_len (moved_m (move_plain lim ci bs s)) ≡ heap_len (State.m s)) [
+                  | done sc ↦ λ e3. rw (e, e1, e2, e3) (moved-heap lim ci bs (State.code s) (State.pc s) f (State.callers s) sc R.1 ∙ ks)
+                  | stop y ↦ λ e3. rw (e, e1, e2, e3) (raise-heap (State.code s) f (State.callers s) y R.1 ∙ ks)
+                ] refl
+          ] refl
+      ] refl
+  ] refl
+
+-- ---- The machine's turns through the refusing binding
+
+-- The serving of a request record: what it asked, answered (`hold-answered`), then on or a throw.
+pub serve-tracks : (p : Pending) (st : State) (n : ℕ) → n ≡ heap_len (State.m st)
+    → (serve refusing p st n).1 ≡ heap_len (moved_m (serve refusing p st n).0)
+serve-tracks p st n t =
+  let A = answered refusing (Pending.request p) (Pending.dest p) (State.m st, n) in
+  let h = hold-answered (Pending.request p) (Pending.dest p) (State.m st, n) t in
+  elim A.0 as (λ x. A.0 ≡ x → (serve refusing p st n).1 ≡ heap_len (moved_m (serve refusing p st n).0)) [
+    | done c ↦ λ e. rw (e) h
+    | stop y ↦ λ e. rw (e) (h ∙ sym (raise-heap (State.code st) (State.fuel st) (State.callers st) y A.1.0))
+  ] refl
+
+-- **A turn through the refusing binding keeps the counter at the heap's length**: a move is the machine's
+-- alone (`move-calls`), which keeps both.
+pub turn-tracks : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (n : ℕ) → n ≡ heap_len (State.m st)
+    → (turn refusing lim ci bs st n).1 ≡ heap_len (moved_m (turn refusing lim ci bs st n).0)
+turn-tracks lim ci bs st n t =
+  elim (State.pending st) as (λ o. State.pending st ≡ o → (turn refusing lim ci bs st n).1 ≡ heap_len (moved_m (turn refusing lim ci bs st n).0)) [
+    | some p ↦ λ e. rw (e) (serve-tracks p st n t)
+    | none ↦ λ e. rw (e, move-calls refuse lim ci bs st n) (t ∙ sym (move_plain-heap lim ci bs st))
+  ] refl
+
+-- Turns up to a pause, or to the run's end, keep it too.
+pub s_listen_with-tracks : (k lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (n : ℕ) → n ≡ heap_len (State.m st)
+    → (s_listen_with refusing k lim ci bs st n).1 ≡ heap_len (moved_m (s_listen_with refusing k lim ci bs st n).0)
+s_listen_with-tracks zero lim ci bs st n t = t
+s_listen_with-tracks (suc k) lim ci bs st n t =
+  let T = turn refusing lim ci bs st n in
+  let tt = turn-tracks lim ci bs st n t in
+  elim T.0 as (λ x. T.0 ≡ x → (s_listen_with refusing (suc k) lim ci bs st n).1 ≡ heap_len (moved_m (s_listen_with refusing (suc k) lim ci bs st n).0)) [
+    | going st2 ↦ λ e.
+        let t2 : T.1 ≡ heap_len (State.m st2) = tt ∙ ap (λ x. heap_len (moved_m x)) e in
+        elim (heard st2) as (λ b. heard st2 ≡ b → (s_listen_with refusing (suc k) lim ci bs st n).1 ≡ heap_len (moved_m (s_listen_with refusing (suc k) lim ci bs st n).0)) [
+          | true ↦ λ h. rw (e, h) t2
+          | false ↦ λ h. rw (e, h) (s_listen_with-tracks k lim ci bs st2 T.1 t2)
+        ] refl
+    | stopped r m ↦ λ e. rw (e) (tt ∙ ap (λ x. heap_len (moved_m x)) e)
+  ] refl
+
+-- **A run to its end through the refusing binding keeps the counter at the heap's length**, turn by turn
+-- (`turn-tracks`): what lowering's `inside_end` runs a paused statement by.
+pub s_go-tracks : (k lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (n : ℕ) → n ≡ heap_len (State.m st)
+    → (s_go refusing k lim ci bs st n).1.1 ≡ heap_len (s_go refusing k lim ci bs st n).1.0
+s_go-tracks zero lim ci bs st n t = t
+s_go-tracks (suc k) lim ci bs st n t =
+  let T = turn refusing lim ci bs st n in
+  let tt = turn-tracks lim ci bs st n t in
+  elim T.0 as (λ x. T.0 ≡ x → (s_go refusing (suc k) lim ci bs st n).1.1 ≡ heap_len (s_go refusing (suc k) lim ci bs st n).1.0) [
+    | going st2 ↦ λ e. rw (e) (s_go-tracks k lim ci bs st2 T.1 (tt ∙ ap (λ x. heap_len (moved_m x)) e))
+    | stopped r m ↦ λ e. rw (e) (tt ∙ ap (λ x. heap_len (moved_m x)) e)
+  ] refl
+
+pub s_run_with-tracks : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (n : ℕ) → n ≡ heap_len (State.m st)
+    → (s_run_with refusing lim ci bs st n).1.1 ≡ heap_len (s_run_with refusing lim ci bs st n).1.0
+s_run_with-tracks lim ci bs st n t = s_go-tracks (weight lim st) lim ci bs st n t

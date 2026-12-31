@@ -78,6 +78,9 @@ function big_step_refused(f, x, y)
     (x isa Float64 || y isa Float64) && return !any(g -> f === g, (<, <=, >, >=, +, -, *, /))
     true
 end
+# Eval's `width_handled` (#3605): a number or a range takes an index of any integer type.
+width_handled(f, args) = f === getindex && length(args) >= 2 && args[1] isa Union{Real, UnitRange} && !(args[1] isa Union{BigInt, BigFloat})
+
 function unsupported_big(f, args)
     if f === big || f === BigInt || f === BigFloat
         length(args) == 1 || return true
@@ -86,7 +89,7 @@ function unsupported_big(f, args)
     end
     any(a -> a isa BigInt, args) || return false
     any(g -> f === g, BIG_READS) && return false
-    any(g -> f === g, SCALAR) && return true
+    any(g -> f === g, SCALAR) && return !width_handled(f, args)
     any(g -> f === g, BIG_ARITH) || return true
     length(args) == 1 && return any(g -> f === g, (<, <=, >, >=))
     length(args) == 2 && return big_step_refused(f, args...)
@@ -158,15 +161,15 @@ function unsupported_index(f, args)
 end
 
 # Calls Julia has a method for (or an error of its own) that Verne refuses, as eval's `kind_refusing` and
-# `unary` say (#2057): an index, count or state of another width; `T[…]`;
-# `!f`; `rem(x, T)` and `mod(x, T)`; `-`, `/` and `mod` with a range, `+` and `*` with one among their arguments; two symbols ordered.
+# `unary` say (#2057): an index, count or state of another width, unless `width_handled`; `T[…]`;
+# `!f`; `rem(x, T)` and `mod(x, T)`; `-`, `/` and `mod` with a range, `+` and `*` with one among their arguments.
 arg_kind(x) = x isa UnitRange ? 1 : x isa Type ? 3 : x isa Function ? 2 : x isa Symbol ? 4 : x isa OTHER_WIDTH ? 5 : 0
 function unsupported_kinds(f, args)
     a, b, c = (i <= length(args) ? arg_kind(args[i]) : 9 for i in 1:3)
     is(fs...) = any(g -> f === g, fs)
-    (is(SCALAR...) && (b == 5 || c == 5)) || (f === getindex && a == 3) ||
+    (is(SCALAR...) && !width_handled(f, args) && (b == 5 || c == 5)) || (f === getindex && a == 3) ||
         (f === (!) && length(args) == 1 && a == 2) || (is(rem, mod) && b == 3) ||
-        (is(-, mod, /) && (a == 1 || b == 1)) || (is(+, *) && any(x -> x isa UnitRange, args)) || (is(<, <=, >, >=) && a == 4 && b == 4)
+        (is(-, mod, /) && (a == 1 || b == 1)) || (is(+, *) && any(x -> x isa UnitRange, args))
 end
 
 # The functions of a `seq` line (#2057), as the driver's `seq_name` lists them: what a collection answers.
@@ -410,4 +413,6 @@ const OPS = Dict(
     "str" => str,
     "floatlit" => floatlit,
     "run" => run,
+    # Under a broken pipe (#3844).
+    "piped" => piped,
 )

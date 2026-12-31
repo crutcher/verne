@@ -3,16 +3,18 @@
 
 use driver_outcome::{put_outcome, put_printed};
 use driver::{hex_text, hex_word, lines, put_hex_bytes, read_all, words, write_all};
-use base::values::Outcome;
+use base::values::{Exception, Outcome};
+use eval::binding::{Env as Host, Wrote};
+use eval::listed::Listed;
 use eval::process::{Event, Process, Stream};
 use platform::Reference;
 use semantics::profile::Platform;
 use eval::store::{bodies_of, defs_of, globals_of, naming_of};
-use lower::run::{run_program_from_with, Ended};
-use eval::eval_ir::Root;
+use lower::run::{advance_told, begin_program_from, run_program_from_with, Ended, Going};
+use eval::eval_ir::{s_eval_ir_under, Root, Run};
 use syntax::validate::{has_error, parse_validated};
 use lower::scopes::{resolve, Error};
-use lower::{desugar_first, Core};
+use lower::{desugar_first, lower_first, reval_run_on, tree_run_on, Core};
 use lower::run::{lower_in, run_one_with, Step};
 use ast::{copy_expr, fold, spine, Expr};
 use ir::{well_formed, CodeInfo, Module};
@@ -26,7 +28,7 @@ use syntax::tree::Head;
 /// binary answer a program's foreign calls.
 fn binding() -> Reference {
     match semantics::profile::reference().platform {
-        Platform::Reference => Reference {},
+        Platform::Reference => Reference { next: 0 },
     }
 }
 
@@ -76,11 +78,146 @@ fn put_sorted(out: &mut Vec<u8>, names: &[Vec<u8>]) {
     }
 }
 
+/// libuv's `EPIPE` (-32), as the word a write's failure carries.
+const EPIPE: u32 = 4294967264;
+
+/// The binding whose write `k` fails where bit `k` of `mask` is set, none of its bytes out.
+fn pipe(mask: u64) -> Listed {
+    let mut replies: Vec<Wrote> = Vec::new();
+    let mut k: u32 = 0;
+    while k < 64 {
+        replies.push(if (mask >> k) & 1 == 1 { Wrote::Failed(Vec::new(), EPIPE) } else { Wrote::Wrote });
+        k += 1;
+    }
+    Listed::new(replies, Vec::new())
+}
+
+/// How a run ended and what it printed, as the oracle writes them.
+fn shown(o: Option<Outcome>, printed: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    match o {
+        Some(o) => put_outcome(&mut out, o),
+        None => out.extend_from_slice(b"outoffuel"),
+    }
+    put_printed(&mut out, printed);
+    out
+}
+
+/// What the events wrote to stdout.
+fn printed_of(es: &Vec<Event>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    eval::process::stdout_of(es, &mut out);
+    out
+}
+
+/// Whether a run ended at something that isn't supported yet.
+fn refuses(o: &Option<Outcome>) -> bool {
+    match o {
+        Some(Outcome::Thrown(Exception::Refused(_))) => true,
+        _ => false,
+    }
+}
+
+/// The program `x` run by the machine as a host runs one (`advance_told`, its writes' replies heeded), from
+/// Base's process: its answer as `run` gives it, each write whole.
+fn told(x: Expr, mask: u64, base: Process) -> Vec<u8> {
+    let mut writes = pipe(mask);
+    let mut asks = pipe(0);
+    let mut now = begin_program_from(Root::Machine, semantics::profile::reference().limits.fuel, x, base);
+    loop {
+        match advance_told(now, &mut writes, &mut asks, true) {
+            Going::More(r) => now = r,
+            Going::Needs(_, _, _, _) => return b"load -".to_vec(),
+            Going::Over(ended, _, _) => {
+                let printed = printed_of(&writes.events);
+                return match ended {
+                    Ended::Ran(o) => shown(Some(o), &printed),
+                    Ended::RanOut => shown(None, &printed),
+                    Ended::LoweringError(_) => {
+                        let mut out = b"error".to_vec();
+                        put_printed(&mut out, &printed);
+                        out
+                    }
+                };
+            }
+        }
+    }
+}
+
+/// A program's first statement, which is its only one, under a broken pipe: `told`'s answer, or `differs` and
+/// every answer. Three more runs must agree with it wherever they support the program, each under a `Listed` with
+/// the same replies: the machine on the statement's code alone, `reval` on its resolved tree, and the tree
+/// evaluator (M4's forms, so no `try`). The code alone has no bodies of methods, so what calls one of Base's is
+/// refused there and in the trees.
+fn piped(out: &mut Vec<u8>, mask: u64, src: &[u8], base: Process) {
+    let (nodes, found) = parse_validated(semantics::profile::reference().limits.parse_depth, src);
+    let top = if has_error(&found) { None } else { ast::to_expr(src, &nodes) };
+    let Some(x) = top else {
+        out.extend_from_slice(b"error -");
+        return;
+    };
+    let answer = told(x, mask, base.clone());
+    let machine = match lower_first(src) {
+        Some(ci) => {
+            let mut host = Host { semantics: semantics::profile::reference(), binding: pipe(mask), foreign: pipe(mask) };
+            let (run, _) = s_eval_ir_under(semantics::profile::reference().limits.fuel, &xir::embed(ci), base.clone(), &mut host);
+            let o = match run {
+                Run::Finished(o) => Some(o),
+                Run::OutOfFuel => None,
+            };
+            if refuses(&o) { None } else { Some(shown(o, &printed_of(&host.binding.events))) }
+        }
+        None => Some(b"error -".to_vec()),
+    };
+    let resolved = match reval_run_on(src, base, pipe(mask)) {
+        Some((o, es)) => if refuses(&o) { None } else { Some(shown(o, &printed_of(&es))) },
+        None => Some(b"error -".to_vec()),
+    };
+    let tree = match tree_run_on(src, pipe(mask)) {
+        Some((o, printed)) => {
+            let o = Some(o);
+            if refuses(&o) { None } else { Some(shown(o, &printed)) }
+        }
+        None => Some(b"error -".to_vec()),
+    };
+    // The machine on the code alone and `reval` support the same programs of those that `lower-hears` covers
+    // (`Refine`'s `Supp`), which the generator keeps to; for one that names `Base.f`, `reval` is unsupported.
+    let mut agree = machine.is_none() == resolved.is_none();
+    for other in [&machine, &resolved, &tree] {
+        if let Some(a) = other {
+            agree = agree & (*a == answer);
+        }
+    }
+    if !agree {
+        out.extend_from_slice(b"differs ");
+    }
+    out.extend_from_slice(&answer);
+    if !agree {
+        for other in [&machine, &resolved, &tree] {
+            out.extend_from_slice(b" / ");
+            match other {
+                Some(a) => out.extend_from_slice(a),
+                None => out.extend_from_slice(b"refused"),
+            }
+        }
+    }
+}
+
 /// The cases, run on a stack of 1 GiB, as the binary runs a program (#663): a generated program can
 /// recurse through a redefinition, and its calls nest up to 100,000 deep before `StackOverflowError`.
 fn main() -> u8 {
     let (r, _) = std::thread::join_with_stack(1 << 30, move || drive(), || ());
     r
+}
+
+/// A copy of Base's process, which is made at the first call and kept in `base`.
+fn from_base(base: &mut Option<Process>) -> Process {
+    if let Some(b) = &*base {
+        return b.clone();
+    }
+    let b = lower::base_source::base_process();
+    *base = Some(b.clone());
+    b
 }
 
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
@@ -110,19 +247,12 @@ fn respond(src: &[u8]) -> Vec<u8> {
             let nodes = if errors { cli::before_error(&all) } else { Some(all) };
             match nodes {
                 None => out.extend_from_slice(b"error -"),
-                Some(nodes) => match ast::to_expr(&text, &nodes) {
+                Some(nodes) => match lower::to_expr(&text, &nodes) {
                     Some(x) => {
                         // From Base's process (#2748; a copy of `base`): the small prelude run as Base's, as the `verne`
                         // binary starts a program, so a call the builtin defers reaches rc1's method. Its
                         // foreign calls are answered by the reference platform's binding (#2481).
-                        let start = match &base {
-                            Some(b) => b.clone(),
-                            None => {
-                                let b = lower::base_source::base_process();
-                                base = Some(b.clone());
-                                b
-                            }
-                        };
+                        let start = from_base(&mut base);
                         let (ended, p, _) = run_program_from_with(root, semantics::profile::reference().limits.fuel, x, start, &mut binding());
                         match ended {
                             Ended::Ran(Outcome::Ok(v)) => {
@@ -148,6 +278,15 @@ fn respond(src: &[u8]) -> Vec<u8> {
                     None => out.extend_from_slice(b"none -"),
                 },
             }
+        } else if op == b"piped" {
+            // `piped M t`: the program `t` (in hex), one top-level statement, run under a broken pipe that fails
+            // write `k` where bit `k` of the word `M` is set (#3844): its outcome and what it printed, whole
+            // writes, failed ones too.
+            if w.len() < 3 {
+                continue;
+            }
+            let mask = hex_word(&line[w[1].0..w[1].1]);
+            piped(&mut out, mask, &hex_text(&line[w[2].0..w[2].1]), from_base(&mut base));
         } else if op == b"ir" {
             // `ir t`: the program `t` (in hex), each top-level statement's lowered code before it runs,
             // as `run` lowers and runs it, for `tools/typescript/src/ir_parity.ts` (#368); in hex.
@@ -160,7 +299,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
             if errors {
                 out.extend_from_slice(b"error");
             } else {
-                match ast::to_expr(&text, &all) {
+                match lower::to_expr(&text, &all) {
                     Some(x) => {
                         let mut t = Text::new();
                         put_ir(m, x, &mut t);
@@ -175,7 +314,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
             // names of the checks that fail.
             let text = hex_text(&line[w[1].0..w[1].1]);
             let (all, _) = parse_validated(semantics::profile::reference().limits.parse_depth, &text);
-            match ast::to_expr(&text, &all) {
+            match lower::to_expr(&text, &all) {
                 Some(x) => {
                     let (_, p, _) = run_program_from_with(Root::Recursion, semantics::profile::reference().limits.fuel, x, eval::process::start(), &mut binding());
                     let st = &defs_of(&p).store;
@@ -256,6 +395,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
                         }
                         Some(Error::TopOnly(in_fn)) => out.extend_from_slice(if *in_fn { b"top_only" } else { b"module_only" }),
                         Some(Error::BadLabel(_, in_loop, _)) => out.extend_from_slice(if *in_loop { b"label_in_loop" } else { b"label_outside" }),
+                        Some(Error::ExpansionGap) => out.extend_from_slice(b"unexpanded"),
                         Some(Error::Syntax(k)) => {
                             out.extend_from_slice(b"syntax:");
                             out.push(b'0' + *k % 10);

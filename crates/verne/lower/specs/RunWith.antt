@@ -1,22 +1,34 @@
--- A paused program through any foreign binding (#2479, #2481; ADR 0010): `Run`'s paused-program spec
--- (`whole_of`, `whole_in`) with each statement's code run by eval's `_with` roots over a binding's model
--- `fa : Answer S`, the binding's state threaded beside the process. `Run`'s own definitions are these at
--- the refusing binding (`refuse`, from `tt`): `lemmas/RunWith.antt` proves each bridge.
+-- A paused program through a host (#2479, #2481, #3370; ADR 0010): `Run`'s paused-program spec (`whole_of`,
+-- `whole_in`) with each statement's code run by eval's `_with` roots over the drivers' bindings, the host's
+-- state threaded beside the process. A host (`Host S`) is the drivers' answers (`Answers S`: the foreign
+-- binding's replies, and the environment binding's answers to the events a run tells it) and what it does
+-- where lowering hands a process's events on: before a statement's code runs (its warnings, and what came
+-- before), and as a statement ends (its uncaught exception). Two hosts matter:
 --
--- A step here is a flat triple: how the statement ended (or its value), the process, and the binding's
--- state. What a program has left is `Run`'s, paired with the binding's state after.
+-- - `kept fa`: a foreign binding alone. It hears nothing, and every event stays in the trace, for whoever
+--   takes it out at a pause (`lemmas/PauseWith.antt`'s `TakenW`). The `_w` names are the chain at `kept`,
+--   and `Run`'s own definitions are these at the refusing binding (`refuse`, from any counter):
+--   `lemmas/RunWith.antt` proves each bridge.
+-- - `bound heed ba fa`: an environment binding beside it, told each event as it is made (#3370). It
+--   hears what lowering hands on, which leaves the process quiet, and its answers to a run's writes are
+--   heeded if `heed` (`EvalIr.heeded`). Lowering's telling entry, `run.rt`'s `advance_told`, is stated
+--   over it.
+--
+-- A step here is a flat triple: how the statement ended (or its value), the process, and the host's
+-- state. What a program has left is `Run`'s, paused with the host's state after.
 from Prim.Native.Nat use ℕ, ◌+◌
 from std.Bool use Bool
 from std.List use List, [], ◌∷◌, ◌++◌, reverse, map
 from std.Option use Option, some, none
+from std.Path use ◌≡◌
 from Rattle.base.specs use Value, Exception, ok, thrown
 from Rattle.lower.specs.Scopes use Error
 from Rattle.ir.specs use CodeInfo
 from Rattle.xir.specs use XCode, embed
-from Rattle.eval.specs.Process use Process, Event, emit, uncaught, emit_all, quiet_p
-from Rattle.eval.specs.EvalIr use calls
-from Rattle.eval.specs.Store use bodies_of, naming_of, with_naming, with_bodies
-from Rattle.eval.specs.EvalIr use start_at, entry, eval_ir_with, eval_ir_in_with, s_run_with, depth, Result as RunResult, Machine, prog_bodies, quiet, State as MState
+from Rattle.eval.specs.Process use Process, Event, emit, uncaught, emit_all, quiet_p, hear_all
+from Rattle.eval.specs.EvalIr use calls, both, heeded, relay_heeded, Answers, finished, out_of_fuel
+from Rattle.eval.specs.Store use bodies_of, naming_of, with_naming, with_bodies, heap_of
+from Rattle.eval.specs.EvalIr use start_at, entry, eval_ir_with, eval_ir_in_with, s_run_with, depth, Result as RunResult, Machine, prog_bodies, quiet, State as MState, heap_end, s_listen_with, Moved, going, stopped
 from Rattle.eval.specs.Foreign use Answer
 from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop as halt
 from RattleGenerated.Prelude use Result, Ok, Err
@@ -24,27 +36,85 @@ from native.List use length
 from Rattle.lower.specs.Desugar use desugar, has_def
 use Rattle.ast.specs as a
 use Rattle.lower.specs.Run as rn
+use Rattle.eval.specs.Seen as sn
+use Rattle.eval.specs.Binding as bd
 
--- ---- One statement
+-- ---- Hosts
 
 -- A statement's step through the binding: its ending or value, the process, the binding's state.
 abbrev pub StepW : Type 0 → Type 0
 StepW S = SStep rn.Ended Value × Process × S
 
--- `rn.run_code` through the binding.
-abbrev pub run_code_w : {S : Type 0} → Answer S → ℕ → CodeInfo → Option (List XCode) → Process → S → RunResult × Process × S
-run_code_w fa fuel ci none p s = let r = eval_ir_with (calls fa) fuel (embed ci) p s in (r.0, with_bodies none r.1, r.2)
-run_code_w fa fuel ci (some bs) p s = eval_ir_in_with (calls fa) fuel (embed ci) (with_bodies (some bs) p) s
+-- A host: the drivers' answers, and what it does where lowering hands a process's events on (before a
+-- statement's code runs, and as a statement ends): from its state, the events to hear and the process they
+-- are in, its state and the process after.
+abbrev pub Host : Type 0 → Type 0
+Host S = Answers S × (S → List Event → Process → S × Process)
+
+-- A foreign binding alone: it hears nothing, and every event stays in the trace.
+abbrev pub kept : {S : Type 0} → Answer S → Host S
+kept fa = (calls fa, λ s t p. (s, p))
+
+-- An environment binding `ba` told each event as it is made, beside the foreign binding `fa`: its answers
+-- to a run's writes heeded if `heed`; where lowering hands events on, it hears them and the process is
+-- left quiet, so no event is heard twice.
+abbrev pub bound_by : {B F : Type 0} → bd.Answer B → bd.Answer B → Answer F → Host (B × F)
+bound_by ta ha fa = (both ta fa, λ s t p. ((hear_all (bd.heard_by ha) s.0 t, s.1), quiet_p p))
+
+
+-- The environment binding relayed (#3370 item 4): told each event, it gives the replies of a stream if
+-- `heed`; it hears what lowering hands on, and every event if not `heed`, taking no reply
+-- (`bd.relay_heard`). A told path's run is the run under the replies it was given (`bd.Relayed`).
+abbrev pub relaying : {B F : Type 0} → Bool → bd.Keep B → Answer F → Host ((List bd.Wrote × B) × F)
+relaying heed k fa = bound_by (relay_heeded heed k) (bd.relay_heard k) fa
+
+-- A run through a bound host packed for `bd.Relayed` (#3370 item 4): what it gives and the foreign
+-- binding's state, then the environment binding's (with its stream, under `bd.relay`). A statement's code
+-- comes back quiet (`relayed_code`); a statement's step already is (`relayed_w`).
+abbrev pub relayed_code : {B F : Type 0} → RunResult × Process × (B × F) → (RunResult × Process × F) × B
+relayed_code x = ((x.0, quiet_p x.1, x.2.1), x.2.0)
+
+abbrev pub relayed_w : {B F : Type 0} → StepW (B × F) → (SStep rn.Ended Value × Process × F) × B
+relayed_w x = ((x.0, x.1, x.2.1), x.2.0)
+
+-- A step handed on: its trace heard.
+abbrev pub handed : {S : Type 0} → Host S → SStep rn.Ended Value → Process → S → StepW S
+handed hs a p s = (a, (hs.1 s (Process.trace p) p).1, (hs.1 s (Process.trace p) p).0)
+
+-- ---- One statement
+
+-- `rn.run_code` through the host: the events in its process handed on first.
+abbrev pub run_code_h : {S : Type 0} → Host S → ℕ → CodeInfo → Option (List XCode) → Process → S → RunResult × Process × S
+run_code_h hs fuel ci none p s =
+  let h = hs.1 s (Process.trace p) p in let r = eval_ir_with hs.0 fuel (embed ci) h.1 h.0 in (r.0, with_bodies none r.1, r.2)
+run_code_h hs fuel ci (some bs) p s =
+  let h = hs.1 s (Process.trace (with_bodies (some bs) p)) (with_bodies (some bs) p) in eval_ir_in_with hs.0 fuel (embed ci) h.1 h.0
 
 -- `rn.ended_of`, the binding's state carried.
 abbrev pub ended_of_w : {S : Type 0} → RunResult × Process × S → StepW S
 ended_of_w r = ((rn.ended_of (r.0, r.1)).0, (rn.ended_of (r.0, r.1)).1, r.2)
 
+-- The events `rn.ended_of` makes: the uncaught exception a run threw, as Main sees it.
+abbrev pub ended_events : RunResult × Process → List Event
+ended_events r = elim r.0 [
+  | out_of_fuel ↦ []
+  | finished o ↦ elim o [
+      | thrown y ↦ uncaught (sn.report_view (sn.main_pairs r.1) y) ∷ []
+      | ok w ↦ []
+    ]
+]
+
+-- `rn.ended_of` through the host: its uncaught exception handed on (the run told the rest as it went).
+abbrev pub ended_of_h : {S : Type 0} → Host S → RunResult × Process × S → StepW S
+ended_of_h hs r =
+  ((rn.ended_of (r.0, r.1)).0, (hs.1 r.2 (ended_events (r.0, r.1)) (rn.ended_of (r.0, r.1)).1).1,
+    (hs.1 r.2 (ended_events (r.0, r.1)) (rn.ended_of (r.0, r.1)).1).0)
+
 -- `rn.after_lower` through the binding.
-abbrev pub after_lower_w : {S : Type 0} → Answer S → ℕ → a.Expr → Process → S → Result CodeInfo Error → StepW S
-after_lower_w fa fuel e p s lo = elim lo [
-  | Err x ↦ (halt (rn.lowering_error x), p, s)
-  | Ok ci ↦ ended_of_w (run_code_w fa fuel (rn.home p ci)
+abbrev pub after_lower_h : {S : Type 0} → Host S → ℕ → a.Expr → Process → S → Result CodeInfo Error → StepW S
+after_lower_h hs fuel e p s lo = elim lo [
+  | Err x ↦ handed hs (halt (rn.lowering_error x)) p s
+  | Ok ci ↦ ended_of_h hs (run_code_h hs fuel (rn.home p ci)
       (rn.next_bodies (bodies_of p) (has_def (desugar e))
         (map (rn.home p) (rn.stmt_bodies (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)))
       (emit_all (rn.logs_of (rn.stmt_warns (rn.names (rn.here p)) e))
@@ -52,28 +122,57 @@ after_lower_w fa fuel e p s lo = elim lo [
 ]
 
 -- `rn.run_plain` through the binding.
-abbrev pub run_plain_w : {S : Type 0} → Answer S → ℕ → a.Expr → Process → S → StepW S
-run_plain_w fa fuel e p s = after_lower_w fa fuel e p s
+abbrev pub run_plain_h : {S : Type 0} → Host S → ℕ → a.Expr → Process → S → StepW S
+run_plain_h hs fuel e p s = after_lower_h hs fuel e p s
   (rn.lower_stmt (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)
 
 -- `rn.after_mark` through the binding.
-abbrev pub after_mark_w : {S : Type 0} → Answer S → ℕ → Option Exception × Process → S → StepW S
-after_mark_w fa fuel (none, q) s = run_plain_w fa fuel rn.nothing_stmt q s
-after_mark_w fa fuel (some y, q) s = (halt (rn.ran (thrown y)), emit (uncaught y) q, s)
+abbrev pub after_mark_h : {S : Type 0} → Host S → ℕ → Option Exception × Process → S → StepW S
+after_mark_h hs fuel (none, q) s = run_plain_h hs fuel rn.nothing_stmt q s
+after_mark_h hs fuel (some y, q) s = handed hs (halt (rn.ran (thrown y))) (emit (uncaught y) q) s
 
 -- `rn.run_by` through the binding.
-abbrev pub run_by_w : {S : Type 0} → Answer S → ℕ → a.Expr → Option rn.Marker → Process → S → StepW S
-run_by_w fa fuel e none p s = run_plain_w fa fuel e p s
-run_by_w fa fuel e (some mk) p s = after_mark_w fa fuel (rn.marked mk p) s
+abbrev pub run_by_h : {S : Type 0} → Host S → ℕ → a.Expr → Option rn.Marker → Process → S → StepW S
+run_by_h hs fuel e none p s = run_plain_h hs fuel e p s
+run_by_h hs fuel e (some mk) p s = after_mark_h hs fuel (rn.marked mk p) s
 
 -- `rn.run_one` through the binding.
-abbrev pub run_one_w : {S : Type 0} → Answer S → ℕ → a.Expr → Process → S → StepW S
-run_one_w fa fuel e p s = run_by_w fa fuel e (rn.marker_of e) p s
+abbrev pub run_one_h : {S : Type 0} → Host S → ℕ → a.Expr → Process → S → StepW S
+run_one_h hs fuel e p s = run_by_h hs fuel e (rn.marker_of e) p s
 
--- `rn.begun_end` through the binding: a begun statement run to its end, its foreign calls answered by `fa`.
-abbrev pub begun_end_w : {S : Type 0} → Answer S → ℕ → rn.Begun → S → StepW S
-begun_end_w fa fuel (rn.runs ci bs q) s = ended_of_w (run_code_w fa fuel ci bs q s)
-begun_end_w fa fuel (rn.stops x q) s = (halt x, q, s)
+-- `rn.begun_end` through the binding: a begun statement run to its end, its foreign calls answered by `hs`.
+abbrev pub begun_end_h : {S : Type 0} → Host S → ℕ → rn.Begun → S → StepW S
+begun_end_h hs fuel (rn.runs ci bs q) s = ended_of_h hs (run_code_h hs fuel ci bs q s)
+begun_end_h hs fuel (rn.stops x q) s = handed hs (halt x) q s
+
+-- A statement lowered, its warnings logged and its bodies made, ready to run (`run.rt`'s `begin_plain`): its
+-- code, the bodies it runs with and its process without them; or a lowering error.
+abbrev pub lowered_begun : a.Expr → Process → Result CodeInfo Error → rn.Begun
+lowered_begun e p (Err x) = rn.stops (rn.lowering_error x) p
+lowered_begun e p (Ok ci) = rn.runs (rn.home p ci)
+  (rn.next_bodies (bodies_of p) (has_def (desugar e))
+    (map (rn.home p) (rn.stmt_bodies (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)))
+  (with_bodies none (emit_all (rn.logs_of (rn.stmt_warns (rn.names (rn.here p)) e))
+    (with_naming (rn.stmt_gen (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) e) p)))
+
+-- `lowered_begun` of the statement's lowering.
+abbrev pub plain_begun : a.Expr → Process → rn.Begun
+plain_begun e p = lowered_begun e p
+  (rn.lower_stmt (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)
+
+-- A marker done: `nothing` begun after it, or what it threw recorded as uncaught.
+abbrev pub marked_begun : Option Exception × Process → rn.Begun
+marked_begun (none, q) = plain_begun rn.nothing_stmt q
+marked_begun (some y, q) = rn.stops (rn.ran (thrown y)) (emit (uncaught y) q)
+
+-- Statement `e` begun in process `p` (`run.rt`'s `begin_one`), by its marker, with no binding yet: what every
+-- host runs to the statement's end as `run_one_h` (`Lemmas.PauseWith`'s `begun_of-end`).
+abbrev pub by_begun : a.Expr → Option rn.Marker → Process → rn.Begun
+by_begun e none p = plain_begun e p
+by_begun e (some mk) p = marked_begun (rn.marked mk p)
+
+abbrev pub begun_of : a.Expr → Process → rn.Begun
+begun_of e p = by_begun e (rn.marker_of e) p
 
 -- ---- A statement begun
 
@@ -88,46 +187,65 @@ abbrev pub bind_w : {S : Type 0} → StepW S → (Value → Process → S → St
 bind_w x k = elim x.0 [ | done w ↦ k w x.1 x.2 | halt y ↦ (halt y, x.1, x.2) ]
 
 -- `rn.steps` through the binding.
-abbrev pub steps_w : {S : Type 0} → Answer S → ℕ → Value → List a.Expr → Process → S → StepW S
-steps_w fa fuel v [] p s = (done v, p, s)
-steps_w fa fuel v (e ∷ es) p s = bind_w (run_one_w fa fuel e p s) (λ w q t. steps_w fa fuel w es q t)
+abbrev pub steps_h : {S : Type 0} → Host S → ℕ → Value → List a.Expr → Process → S → StepW S
+steps_h hs fuel v [] p s = (done v, p, s)
+steps_h hs fuel v (e ∷ es) p s = bind_w (run_one_h hs fuel e p s) (λ w q t. steps_h hs fuel w es q t)
 
 -- What a program has left through the binding: `rn`'s, and the binding's state after.
 abbrev pub Left : Type 0 → Type 0
 Left S = (rn.Ended × Process × ℕ) × S
 
 -- `rn.run_at` through the binding.
-abbrev pub run_at_w : {S : Type 0} → Answer S → ℕ → Value → ℕ → List a.Expr → Process → S → Left S
-run_at_w fa fuel v k [] p s = ((rn.ran (ok v), p, 0), s)
-run_at_w fa fuel v k (e ∷ es) p s = elim (steps_w fa fuel v (rn.parts e) p s).0 [
-  | done w ↦ run_at_w fa fuel w (k + 1) es (steps_w fa fuel v (rn.parts e) p s).1 (steps_w fa fuel v (rn.parts e) p s).2
-  | halt x ↦ ((x, (steps_w fa fuel v (rn.parts e) p s).1, k), (steps_w fa fuel v (rn.parts e) p s).2)
+abbrev pub run_at_h : {S : Type 0} → Host S → ℕ → Value → ℕ → List a.Expr → Process → S → Left S
+run_at_h hs fuel v k [] p s = ((rn.ran (ok v), p, 0), s)
+run_at_h hs fuel v k (e ∷ es) p s = elim (steps_h hs fuel v (rn.parts e) p s).0 [
+  | done w ↦ run_at_h hs fuel w (k + 1) es (steps_h hs fuel v (rn.parts e) p s).1 (steps_h hs fuel v (rn.parts e) p s).2
+  | halt x ↦ ((x, (steps_h hs fuel v (rn.parts e) p s).1, k), (steps_h hs fuel v (rn.parts e) p s).2)
 ]
 
 -- `rn.cont` through the binding.
-abbrev pub cont_w : {S : Type 0} → Answer S → ℕ → ℕ → List a.Expr → StepW S → Left S
-cont_w fa fuel k es x = elim x.0 [ | done w ↦ run_at_w fa fuel w (k + 1) es x.1 x.2 | halt y ↦ ((y, x.1, k), x.2) ]
+abbrev pub cont_h : {S : Type 0} → Host S → ℕ → ℕ → List a.Expr → StepW S → Left S
+cont_h hs fuel k es x = elim x.0 [ | done w ↦ run_at_h hs fuel w (k + 1) es x.1 x.2 | halt y ↦ ((y, x.1, k), x.2) ]
+
+-- ---- The refusing binding's counter (#2881)
+--
+-- The refusing binding allocates by counting, and eval grants a cell only at the heap's end, so `Run` starts
+-- each statement's run with the counter at the heap's length. Through `refuse`, the chain here carries one
+-- counter from statement to statement, and it agrees with `Run` while that counter is the heap's length where
+-- the program goes on (`lemmas/RunWith.antt`).
+
+-- Where a paused program is, the heap's length: its process's between statements, its machine's inside one.
+abbrev pub now_heap : rn.Now → ℕ
+now_heap (rn.between p) = length (heap_of p)
+now_heap (rn.inside i) = heap_end (MState.m (rn.Inside.state i))
+
+-- A counter that is the heap's length where a program part-way goes on: where it is paused, or the process
+-- it loads into. Once over, nothing is left to run, so any counter will do.
+abbrev pub going_tracks : ℕ → rn.Going → Type 0
+going_tracks c (rn.more r) = c ≡ now_heap (rn.Running.now r)
+going_tracks c (rn.over x p k) = c ≡ c
+going_tracks c (rn.needs l e r p) = c ≡ length (heap_of p)
 
 -- ---- A program part-way
 
--- `rn.inside_end` through the binding: the machine's run to its end serves its requests by `fa`.
-abbrev pub inside_end_w : {S : Type 0} → Answer S → rn.Inside → S → StepW S
-inside_end_w fa i s =
-  let r = s_run_with (calls fa) depth (rn.Inside.ci i) (rn.Inside.bodies i) (rn.Inside.state i) s in
-  ((rn.ended_in (rn.Inside.bodies i) r.0 (Machine.process r.1.0)).0, (rn.ended_in (rn.Inside.bodies i) r.0 (Machine.process r.1.0)).1, r.1.1)
+-- `rn.inside_end` through the binding: the machine's run to its end serves its requests by `hs`.
+abbrev pub inside_end_h : {S : Type 0} → Host S → rn.Inside → S → StepW S
+inside_end_h hs i s =
+  let r = s_run_with hs.0 depth (rn.Inside.ci i) (rn.Inside.bodies i) (rn.Inside.state i) s in
+  ended_of_h hs (rn.settled (rn.Inside.bodies i) r.0, with_bodies (rn.Inside.bodies i) (Machine.process r.1.0), r.1.1)
 
 -- `rn.whole_of` through the binding, from its state `s`.
-abbrev pub whole_of_w : {S : Type 0} → Answer S → rn.Running → S → Left S
-whole_of_w fa r s = cont_w fa (rn.Running.fuel r) (rn.Running.k r) (reverse (rn.Running.rest r)) (elim (rn.Running.now r) [
-  | rn.between p ↦ steps_w fa (rn.Running.fuel r) (rn.Running.last r) (reverse (rn.Running.kids r)) p s
-  | rn.inside i ↦ bind_w (inside_end_w fa i s) (λ w q t. steps_w fa (rn.Running.fuel r) w (reverse (rn.Running.kids r)) q t)
+abbrev pub whole_of_h : {S : Type 0} → Host S → rn.Running → S → Left S
+whole_of_h hs r s = cont_h hs (rn.Running.fuel r) (rn.Running.k r) (reverse (rn.Running.rest r)) (elim (rn.Running.now r) [
+  | rn.between p ↦ steps_h hs (rn.Running.fuel r) (rn.Running.last r) (reverse (rn.Running.kids r)) p s
+  | rn.inside i ↦ bind_w (inside_end_h hs i s) (λ w q t. steps_h hs (rn.Running.fuel r) w (reverse (rn.Running.kids r)) q t)
 ])
 
 -- `rn.left` through the binding.
-abbrev pub left_w : {S : Type 0} → Answer S → rn.Going → S → Left S
-left_w fa (rn.more r) s = whole_of_w fa r s
-left_w fa (rn.over x p k) s = ((x, p, k), s)
-left_w fa (rn.needs l e r p) s = whole_of_w fa (rn.running_l (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (rn.Running.kids r ++ (e ∷ [])) (rn.Running.rest r) (rn.between p) (rn.Running.loads r)) s
+abbrev pub left_h : {S : Type 0} → Host S → rn.Going → S → Left S
+left_h hs (rn.more r) s = whole_of_h hs r s
+left_h hs (rn.over x p k) s = ((x, p, k), s)
+left_h hs (rn.needs l e r p) s = whole_of_h hs (rn.running_l (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (rn.Running.kids r ++ (e ∷ [])) (rn.Running.rest r) (rn.between p) (rn.Running.loads r)) s
 
 -- ---- Its trace taken out
 
@@ -148,6 +266,12 @@ trace_of r = now_trace (rn.Running.now r)
 abbrev pub quieted : rn.Running → rn.Running
 quieted r = rn.running_l (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (rn.Running.kids r) (rn.Running.rest r) (now_quiet (rn.Running.now r)) (rn.Running.loads r)
 
+-- A paused program with nothing in its trace: every event it made was told as it was made (#3370).
+abbrev pub quiet_going : rn.Going → Type 0
+quiet_going (rn.more r) = trace_of r ≡ []
+quiet_going (rn.over x p k) = Process.trace p ≡ []
+quiet_going (rn.needs l e r p) = Process.trace p ≡ []
+
 -- ---- A program whose `include`s and packages its host loads
 
 -- What a loading program has left through the binding: `rn`'s, and the binding's state after.
@@ -155,37 +279,110 @@ abbrev pub UntilW : Type 0 → Type 0
 UntilW S = rn.Until × S
 
 -- `rn.kids_then` through the binding.
-abbrev pub kids_then_w : {S : Type 0} → Answer S → Bool → ℕ → ℕ → List a.Expr → (Value → Process → S → UntilW S) → Value → List a.Expr → Process → S → UntilW S
-kids_then_w fa ld fuel k rest kont v [] p s = kont v p s
-kids_then_w fa ld fuel k rest kont v (e ∷ es) p s = elim (rn.load_here ld e p) [
+abbrev pub kids_then_h : {S : Type 0} → Host S → Bool → ℕ → ℕ → List a.Expr → (Value → Process → S → UntilW S) → Value → List a.Expr → Process → S → UntilW S
+kids_then_h hs ld fuel k rest kont v [] p s = kont v p s
+kids_then_h hs ld fuel k rest kont v (e ∷ es) p s = elim (rn.load_here ld e p) [
   | some l ↦ (rn.asks l v k (rn.again l e es) rest p, s)
-  | none ↦ elim (run_one_w fa fuel e p s).0 [
-      | done w ↦ kids_then_w fa ld fuel k rest kont w es (run_one_w fa fuel e p s).1 (run_one_w fa fuel e p s).2
-      | halt x ↦ (rn.ran_to x (run_one_w fa fuel e p s).1 k, (run_one_w fa fuel e p s).2)
+  | none ↦ elim (run_one_h hs fuel e p s).0 [
+      | done w ↦ kids_then_h hs ld fuel k rest kont w es (run_one_h hs fuel e p s).1 (run_one_h hs fuel e p s).2
+      | halt x ↦ (rn.ran_to x (run_one_h hs fuel e p s).1 k, (run_one_h hs fuel e p s).2)
     ]
 ]
 
 -- `rn.go_rest` through the binding.
-abbrev pub go_rest_w : {S : Type 0} → Answer S → Bool → ℕ → Value → ℕ → List a.Expr → Process → S → UntilW S
-go_rest_w fa ld fuel v k [] p s = (rn.ran_to (rn.ran (ok v)) p 0, s)
-go_rest_w fa ld fuel v k (c ∷ cs) p s = kids_then_w fa ld fuel (k + 1) cs (λ w q t. go_rest_w fa ld fuel w (k + 1) cs q t) v (rn.parts c) p s
+abbrev pub go_rest_h : {S : Type 0} → Host S → Bool → ℕ → Value → ℕ → List a.Expr → Process → S → UntilW S
+go_rest_h hs ld fuel v k [] p s = (rn.ran_to (rn.ran (ok v)) p 0, s)
+go_rest_h hs ld fuel v k (c ∷ cs) p s = kids_then_h hs ld fuel (k + 1) cs (λ w q t. go_rest_h hs ld fuel w (k + 1) cs q t) v (rn.parts c) p s
 
 -- `rn.go` through the binding.
-abbrev pub go_w : {S : Type 0} → Answer S → Bool → ℕ → Value → ℕ → List a.Expr → List a.Expr → Process → S → UntilW S
-go_w fa ld fuel v k es rest p s = kids_then_w fa ld fuel k rest (λ w q t. go_rest_w fa ld fuel w k rest q t) v es p s
+abbrev pub go_h : {S : Type 0} → Host S → Bool → ℕ → Value → ℕ → List a.Expr → List a.Expr → Process → S → UntilW S
+go_h hs ld fuel v k es rest p s = kids_then_h hs ld fuel k rest (λ w q t. go_rest_h hs ld fuel w k rest q t) v es p s
 
 -- `rn.whole_in` through the binding, from its state `s`.
-abbrev pub whole_in_w : {S : Type 0} → Answer S → rn.Running → S → UntilW S
-whole_in_w fa r s = elim (rn.Running.now r) [
-  | rn.between p ↦ go_w fa (rn.Running.loads r) (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (reverse (rn.Running.kids r)) (reverse (rn.Running.rest r)) p s
-  | rn.inside i ↦ elim (inside_end_w fa i s).0 [
-      | done w ↦ go_w fa (rn.Running.loads r) (rn.Running.fuel r) w (rn.Running.k r) (reverse (rn.Running.kids r)) (reverse (rn.Running.rest r)) (inside_end_w fa i s).1 (inside_end_w fa i s).2
-      | halt x ↦ (rn.ran_to x (inside_end_w fa i s).1 (rn.Running.k r), (inside_end_w fa i s).2)
+abbrev pub whole_in_h : {S : Type 0} → Host S → rn.Running → S → UntilW S
+whole_in_h hs r s = elim (rn.Running.now r) [
+  | rn.between p ↦ go_h hs (rn.Running.loads r) (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (reverse (rn.Running.kids r)) (reverse (rn.Running.rest r)) p s
+  | rn.inside i ↦ elim (inside_end_h hs i s).0 [
+      | done w ↦ go_h hs (rn.Running.loads r) (rn.Running.fuel r) w (rn.Running.k r) (reverse (rn.Running.kids r)) (reverse (rn.Running.rest r)) (inside_end_h hs i s).1 (inside_end_h hs i s).2
+      | halt x ↦ (rn.ran_to x (inside_end_h hs i s).1 (rn.Running.k r), (inside_end_h hs i s).2)
     ]
 ]
 
 -- `rn.left_in` through the binding.
+abbrev pub left_in_h : {S : Type 0} → Host S → rn.Going → S → UntilW S
+left_in_h hs (rn.more r) s = whole_in_h hs r s
+left_in_h hs (rn.over x p k) s = (rn.ran_to x p k, s)
+left_in_h hs (rn.needs l e r p) s = (rn.asks l (rn.Running.last r) (rn.Running.k r) (rn.again l e (reverse (rn.Running.kids r))) (reverse (rn.Running.rest r)) p, s)
+
+-- ---- At a foreign binding alone (`kept`): the chain as it was before hosts
+
+abbrev pub run_code_w : {S : Type 0} → Answer S → ℕ → CodeInfo → Option (List XCode) → Process → S → RunResult × Process × S
+run_code_w fa = run_code_h (kept fa)
+
+abbrev pub after_lower_w : {S : Type 0} → Answer S → ℕ → a.Expr → Process → S → Result CodeInfo Error → StepW S
+after_lower_w fa = after_lower_h (kept fa)
+
+abbrev pub run_plain_w : {S : Type 0} → Answer S → ℕ → a.Expr → Process → S → StepW S
+run_plain_w fa = run_plain_h (kept fa)
+
+abbrev pub after_mark_w : {S : Type 0} → Answer S → ℕ → Option Exception × Process → S → StepW S
+after_mark_w fa = after_mark_h (kept fa)
+
+abbrev pub run_by_w : {S : Type 0} → Answer S → ℕ → a.Expr → Option rn.Marker → Process → S → StepW S
+run_by_w fa = run_by_h (kept fa)
+
+abbrev pub run_one_w : {S : Type 0} → Answer S → ℕ → a.Expr → Process → S → StepW S
+run_one_w fa = run_one_h (kept fa)
+
+abbrev pub begun_end_w : {S : Type 0} → Answer S → ℕ → rn.Begun → S → StepW S
+begun_end_w fa = begun_end_h (kept fa)
+
+abbrev pub steps_w : {S : Type 0} → Answer S → ℕ → Value → List a.Expr → Process → S → StepW S
+steps_w fa = steps_h (kept fa)
+
+abbrev pub run_at_w : {S : Type 0} → Answer S → ℕ → Value → ℕ → List a.Expr → Process → S → Left S
+run_at_w fa = run_at_h (kept fa)
+
+abbrev pub cont_w : {S : Type 0} → Answer S → ℕ → ℕ → List a.Expr → StepW S → Left S
+cont_w fa = cont_h (kept fa)
+
+abbrev pub inside_end_w : {S : Type 0} → Answer S → rn.Inside → S → StepW S
+inside_end_w fa = inside_end_h (kept fa)
+
+abbrev pub whole_of_w : {S : Type 0} → Answer S → rn.Running → S → Left S
+whole_of_w fa = whole_of_h (kept fa)
+
+abbrev pub left_w : {S : Type 0} → Answer S → rn.Going → S → Left S
+left_w fa = left_h (kept fa)
+
+abbrev pub kids_then_w : {S : Type 0} → Answer S → Bool → ℕ → ℕ → List a.Expr → (Value → Process → S → UntilW S) → Value → List a.Expr → Process → S → UntilW S
+kids_then_w fa = kids_then_h (kept fa)
+
+abbrev pub go_rest_w : {S : Type 0} → Answer S → Bool → ℕ → Value → ℕ → List a.Expr → Process → S → UntilW S
+go_rest_w fa = go_rest_h (kept fa)
+
+abbrev pub go_w : {S : Type 0} → Answer S → Bool → ℕ → Value → ℕ → List a.Expr → List a.Expr → Process → S → UntilW S
+go_w fa = go_h (kept fa)
+
+abbrev pub whole_in_w : {S : Type 0} → Answer S → rn.Running → S → UntilW S
+whole_in_w fa = whole_in_h (kept fa)
+
 abbrev pub left_in_w : {S : Type 0} → Answer S → rn.Going → S → UntilW S
-left_in_w fa (rn.more r) s = whole_in_w fa r s
-left_in_w fa (rn.over x p k) s = (rn.ran_to x p k, s)
-left_in_w fa (rn.needs l e r p) s = (rn.asks l (rn.Running.last r) (rn.Running.k r) (rn.again l e (reverse (rn.Running.kids r))) (reverse (rn.Running.rest r)) p, s)
+left_in_w fa = left_in_h (kept fa)
+
+-- ---- A binding that counts (#2881)
+
+-- Where the machine is after its turns up to a pause, or at the run's end.
+abbrev pub moved_machine : Moved → Machine
+moved_machine (going st) = MState.m st
+moved_machine (stopped r m) = m
+
+-- A binding whose counter `cnt` is the heap's length after a statement's step, and after the machine's turns
+-- up to a pause, when it was the heap's length before: so it stays so where a program goes on
+-- (`going_tracks`). The refusing binding's counter is its state (`lemmas/RunWith.antt`'s `refuse-counts`).
+abbrev pub Counts : {S : Type 0} → Answer S → (S → ℕ) → Type 0
+Counts {S} fa cnt =
+  ((fuel : ℕ) (e : a.Expr) (p : Process) (s : S) → cnt s ≡ length (heap_of p)
+    → cnt (run_one_w fa fuel e p s).2 ≡ length (heap_of (run_one_w fa fuel e p s).1))
+  × ((k lim : ℕ) (ci : XCode) (bs : Option (List XCode)) (st : MState) (s : S) → cnt s ≡ heap_end (MState.m st)
+    → cnt (s_listen_with (calls fa) k lim ci bs st s).1 ≡ heap_end (moved_machine (s_listen_with (calls fa) k lim ci bs st s).0))

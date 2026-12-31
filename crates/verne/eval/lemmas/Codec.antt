@@ -1,36 +1,41 @@
--- The codec's round trip (ADR 0010, case 0007; #3378, layer b2): a cell whose fields are primitive bits
--- values of their declared types (`fits_all`), imaged as `types`' ValueHash images it (`encode`, which is
--- `img` of the cell's fields as an instance's: `encode-img`), is read back by `decode` as itself
--- (`decode-encode`). The image is what a request's buffer holds (#3380), so a binding that writes nothing
--- into a buffer leaves its cell as it was.
+-- The codec's round trip (ADR 0010, case 0007; #3378, layer b2; #3517): a cell whose fields are primitive
+-- bits values of their declared types (`fits_all`), written at its layout (`encode`: each field at its
+-- offset, the padding 0), is read back by `decode` as itself (`decode-encode`), padded or not. The bytes are
+-- what a request's buffer holds (#3380), so a binding that writes nothing into a buffer leaves its cell as
+-- it was. The padding is no part of the claim: `decode` doesn't read it.
 --
 -- - `le-le_bytes`: bytes written little-endian (`le_bytes`) read back (`le`) as the word, at any offset.
 -- - `fits-facts`: a field value of its declared bits type: its image, its word read back, its bounds.
--- - `place-prefix`, `read-place`: the image's fields, placed, read back one by one.
+-- - `write-prefix`, `write-length`, `read-write`: the fields written at their offsets read back one by one.
+-- - `encode-some`: such a cell has bytes when it has a layout and each field's layout has the size the codec
+--   reads (`Sized`), as the builtin declarations' have; so the round trip isn't about nothing.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, ltb, leb
-from native.List use length, get_elem?, get_or, length-append, get_or-append_right
+from native.List use length, get_elem?, get_or, length-append, get_or-append_right, replicate, lengths, drop
 from native.Nat use mod-eq_of_lt, pow-add
 from std.Bool use Bool, true, false, cond, ◌&&◌
-from std.List use List, [], ◌∷◌, ◌++◌, map, append-nil, append_assoc
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
 from std.Option use Option, some, none, some-injective, none-ne-some
 from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some
 from Rattle.base.specs use Value, int, float, bool, nothing, tuple, range, function, typ, instance, symbol, ref, str, chr, fixed,
-    substr, module_v, bigint, bigfloat, undef, of_list, to_list, IntKind, kind_bits, u8k, i8k, u16k, i16k, u32k, i32k, u64k,
+    substr, module_v, bigint, bigfloat, undef, ptr, IntKind, kind_bits, u8k, i8k, u16k, i16k, u32k, i32k, u64k,
     i128k, u128k
 use Rattle.base.specs.Hashing as hsh
-from Rattle.base.specs.Lemmas.Elements use to_list-of_list
 from Rattle.core.specs.Numbers.F64 use to_bits, from_bits
 from RattleIeee.Float use Float, binary64
 from RattleSep.Proofs.Ieee.Class use fits as ieee_fits
 from RattleTriples.Tests use T
 from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits, to_bits-lt
-from Rattle.types.types use Node, Decl, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-CHAR
+from Rattle.types.types use Node, Nominal, Decl, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-CHAR
 from Rattle.types.specs.Typeof use kind_type
+use Rattle.types.specs.Layout as sl
+from Rattle.types.specs.Lemmas.Layout use Fields, lays, lay_end, place-laid, layout-aligned
 use Rattle.types.specs.ValueHash as vh
 from Rattle.eval.specs.Process use Cell, Defs
-from Rattle.eval.specs.Foreign use field_decl, bits_size, bits_value, read_fields, decode, encode, with_fields
+from Rattle.eval.specs.Foreign use field_decl, nominal_decl, bits_size, bits_value, read_fields, decode, decode_at, encode, encode_at, with_fields,
+    field_bytes, sized, padded, write_fields
 
 -- ---- What a field must hold
 
@@ -56,6 +61,7 @@ fits_decl d (module_v k n) = false
 fits_decl d (bigint z) = false
 fits_decl d (bigfloat m) = false
 fits_decl d undef = false
+fits_decl d (ptr e c o n) = false
 
 -- A field of type `h` holding `x`; each of the fields `xs` of types `ts`, as many of each.
 abbrev pub fits : List Node → ℕ → Value → Bool
@@ -175,6 +181,7 @@ fits-facts f st ds d (module_v k n) h = absurd (grind (h))
 fits-facts f st ds d (bigint z) h = absurd (grind (h))
 fits-facts f st ds d (bigfloat m) h = absurd (grind (h))
 fits-facts f st ds d undef h = absurd (grind (h))
+fits-facts f st ds d (ptr e c o n) h = absurd (grind (h))
 
 -- A field that fits names a declaration its value fits.
 pub fits-of : (o : Option ℕ) (x : Value) → elim o [ | some d ↦ fits_decl d x | none ↦ false ] ≡ true
@@ -182,137 +189,195 @@ pub fits-of : (o : Option ℕ) (x : Value) → elim o [ | some d ↦ fits_decl d
 fits-of (some d) x h = (d, refl, h)
 fits-of none x h = absurd (grind (h))
 
--- ---- Placing and reading
+-- ---- Writing and reading
 
 pub cond-some : {A : Type 0} (c : Bool) (x : Option A) (y : A) → cond c x none ≡ some y → (c ≡ true) × (x ≡ some y)
 cond-some true x y h = (refl, h)
 cond-some false x y h = absurd (none-ne-some y h)
 
-pub cond-cases : {A : Type 0} (c : Bool) (x : Option A) → (cond c x none ≡ none) ⊎ (cond c x none ≡ x)
-cond-cases true x = inr refl
-cond-cases false x = inl refl
+pub length-replicate : (n x : ℕ) → length (replicate n x) ≡ n
+length-replicate n x = grind (lengths)
 
--- A field's image is none or its value's.
-pub field_img-cases : (q : Value → Option (List ℕ × ℕ)) (st : List Node) (k : ℕ) (x : Value)
-    → (vh.field_img q st k x ≡ none) ⊎ (vh.field_img q st k x ≡ q x)
-field_img-cases q st k x = elim (cond-cases (eqb k 0) (vh.elem_img q st x)) [
-  | inl n ↦ inl n
-  | inr e ↦ elim (cond-cases (vh.inline st x) (q x)) [
-      | inl n2 ↦ inl (e ∙ n2)
-      | inr e2 ↦ inr (e ∙ e2) ] ]
+-- Padding ends where it is to end, from bytes that don't go past it.
+pub length-padded : (acc : List ℕ) (n : ℕ) → length acc ≤ n → length (padded acc n) ≡ n
+length-padded acc n le = omega (length-append acc (replicate (n - length acc) 0), length-replicate (n - length acc) 0, le)
 
--- The first part placed: it has an image, at its alignment, and the rest are placed after it.
-pub place-cons : (o : Option (List ℕ × ℕ)) (r : List (Option (List ℕ × ℕ))) (acc out : List ℕ) (al al2 : ℕ)
-    → vh.place (o ∷ r) acc al ≡ some (out, al2)
-    → (p : List ℕ × ℕ) × (o ≡ some p) × (ltb 0 p.1 && eqb (length acc % p.1) 0 ≡ true)
-      × (vh.place r (acc ++ p.0) (cond (ltb al p.1) p.1 al) ≡ some (out, al2))
-place-cons none r acc out al al2 h = absurd (none-ne-some (out, al2) h)
-place-cons (some p) r acc out al al2 h =
-  let c = cond-some (ltb 0 p.1 && eqb (length acc % p.1) 0) (vh.place r (acc ++ p.0) (cond (ltb al p.1) p.1 al)) (out, al2) h in
-  (p, refl, c.0, c.1)
+-- A field that fits is written as its word's bytes, at its declaration's size.
+pub field_bytes-fits : (st : List Node) (ds : List Decl) (h d : ℕ) (x : Value) → field_decl st h ≡ some d → fits_decl d x ≡ true
+    → field_bytes st ds h x ≡ some (hsh.le_bytes (word x) (bits_size d))
+field_bytes-fits st ds h d x fd fx =
+  let fs = fits-facts zero st ds d x fx in
+  let sz : eqb (length (hsh.le_bytes (word x) (bits_size d))) (bits_size d) ≡ true = grind (length-le_bytes (word x) (bits_size d)) in
+  let both : ltb 0 (bits_size d) && eqb (length (hsh.le_bytes (word x) (bits_size d))) (bits_size d) ≡ true = grind (sz, fs.3) in
+  elim-some fd ∙ ap (sized (bits_size d)) fs.0
+    ∙ ap (λ b. cond b (some (hsh.le_bytes (word x) (bits_size d))) none) both
 
--- What is placed begins with what was there.
-pub place-prefix : (ps : List (Option (List ℕ × ℕ))) (acc out : List ℕ) (al al2 : ℕ) → vh.place ps acc al ≡ some (out, al2)
-    → (r : List ℕ) × (out ≡ acc ++ r)
-place-prefix [] acc out al al2 h =
-  let c = cond-some (ltb 0 al && eqb (length acc % al) 0) (some (acc, al)) (out, al2) h in
-  let e : acc ≡ out = ap (λ p. p.0) (some-injective (acc, al) (out, al2) c.1) in
-  ([], sym e ∙ sym (append-nil acc))
-place-prefix (o ∷ ps) acc out al al2 h =
-  let c = place-cons o ps acc out al al2 h in
-  let ih = place-prefix ps (acc ++ c.0.0) out (cond (ltb al c.0.1) c.0.1 al) al2 c.3 in
-  (c.0.0 ++ ih.0, ih.1 ∙ append_assoc acc c.0.0 ih.0)
+-- The first field written: no sooner than the bytes so far end, and the rest after it.
+pub write-cons : (st : List Node) (ds : List Decl) (h : ℕ) (ts : List ℕ) (x : Value) (xs : List Value) (o : ℕ) (os : List ℕ) (n : ℕ)
+    (acc out : List ℕ)
+    → write_fields st ds (h ∷ ts) (x ∷ xs) (o ∷ os) n acc ≡ some out
+    → (b : List ℕ) × (leb (length acc) o ≡ true) × (field_bytes st ds h x ≡ some b)
+      × (write_fields st ds ts xs os n (padded acc o ++ b) ≡ some out)
+write-cons st ds h ts x xs o os n acc out e = go (field_bytes st ds h x) refl
+  where
+    go : (f : Option (List ℕ)) → field_bytes st ds h x ≡ f
+        → (b : List ℕ) × (leb (length acc) o ≡ true) × (field_bytes st ds h x ≡ some b)
+          × (write_fields st ds ts xs os n (padded acc o ++ b) ≡ some out)
+    go (some b) p =
+      let e1 : cond (leb (length acc) o) (write_fields st ds ts xs os n (padded acc o ++ b)) none ≡ some out =
+        sym (ap (λ q. cond (leb (length acc) o) (elim q [ | some b2 ↦ write_fields st ds ts xs os n (padded acc o ++ b2) | none ↦ none ]) none) p) ∙ e in
+      let c = cond-some (leb (length acc) o) (write_fields st ds ts xs os n (padded acc o ++ b)) out e1 in
+      (b, c.0, p, c.1)
+    go none p =
+      let e1 : cond (leb (length acc) o) none none ≡ some out =
+        sym (ap (λ q. cond (leb (length acc) o) (elim q [ | some b2 ↦ write_fields st ds ts xs os n (padded acc o ++ b2) | none ↦ none ]) none) p) ∙ e in
+      absurd (none-ne-some out ((cond-some (leb (length acc) o) none out e1).1))
 
--- One field read: by its declaration, at an offset it may take, as the value its word gives.
-pub read-cons : (st : List Node) (h : ℕ) (ts : List ℕ) (ys : List ℕ) (o : ℕ) (vs : List Value) (d : ℕ) (v : Value)
+-- What is written begins with what was there, and is `n` bytes long.
+pub write-prefix : (st : List Node) (ds : List Decl) (ts : List ℕ) (xs : List Value) (os : List ℕ) (n : ℕ) (acc out : List ℕ)
+    → write_fields st ds ts xs os n acc ≡ some out → (r : List ℕ) × (out ≡ acc ++ r)
+write-prefix st ds [] [] [] n acc out e =
+  let c = cond-some (leb (length acc) n) (some (padded acc n)) out e in
+  (replicate (n - length acc) 0, sym (some-injective (padded acc n) out c.1))
+write-prefix st ds [] [] (o ∷ os) n acc out e = absurd (none-ne-some out e)
+write-prefix st ds [] (x ∷ xs) os n acc out e = absurd (none-ne-some out e)
+write-prefix st ds (h ∷ ts) [] os n acc out e = absurd (none-ne-some out e)
+write-prefix st ds (h ∷ ts) (x ∷ xs) [] n acc out e = absurd (none-ne-some out e)
+write-prefix st ds (h ∷ ts) (x ∷ xs) (o ∷ os) n acc out e =
+  let c = write-cons st ds h ts x xs o os n acc out e in
+  let ih = write-prefix st ds ts xs os n (padded acc o ++ c.0) out c.3 in
+  let Z : List ℕ = replicate (o - length acc) 0 in
+  (Z ++ (c.0 ++ ih.0), ih.1 ∙ append_assoc (acc ++ Z) c.0 ih.0 ∙ append_assoc acc Z (c.0 ++ ih.0))
+
+pub write-length : (st : List Node) (ds : List Decl) (ts : List ℕ) (xs : List Value) (os : List ℕ) (n : ℕ) (acc out : List ℕ)
+    → write_fields st ds ts xs os n acc ≡ some out → length out ≡ n
+write-length st ds [] [] [] n acc out e =
+  let c = cond-some (leb (length acc) n) (some (padded acc n)) out e in
+  let le : length acc ≤ n = grind (c.0) in
+  sym (ap length (some-injective (padded acc n) out c.1)) ∙ length-padded acc n le
+write-length st ds [] [] (o ∷ os) n acc out e = absurd (none-ne-some out e)
+write-length st ds [] (x ∷ xs) os n acc out e = absurd (none-ne-some out e)
+write-length st ds (h ∷ ts) [] os n acc out e = absurd (none-ne-some out e)
+write-length st ds (h ∷ ts) (x ∷ xs) [] n acc out e = absurd (none-ne-some out e)
+write-length st ds (h ∷ ts) (x ∷ xs) (o ∷ os) n acc out e =
+  let c = write-cons st ds h ts x xs o os n acc out e in
+  write-length st ds ts xs os n (padded acc o ++ c.0) out c.3
+
+-- One field read: by its declaration, at its offset, as the value its word gives.
+pub read-cons : (st : List Node) (h : ℕ) (ts : List ℕ) (o : ℕ) (os ys : List ℕ) (vs : List Value) (d : ℕ) (v : Value)
     → field_decl st h ≡ some d
-    → ltb 0 (bits_size d) && eqb (o % bits_size d) 0 && leb (o + bits_size d) (length ys) ≡ true
+    → ltb 0 (bits_size d) && leb (o + bits_size d) (length ys) ≡ true
     → bits_value d (hsh.le ys o (bits_size d)) ≡ some v
-    → read_fields st (h ∷ ts) ys o vs ≡ read_fields st ts ys (o + bits_size d) (vs ++ v ∷ [])
-read-cons st h ts ys o vs d v fd ok bv = rw (fd, ok, bv) refl
+    → read_fields st (h ∷ ts) (o ∷ os) ys vs ≡ read_fields st ts os ys (vs ++ v ∷ [])
+read-cons st h ts o os ys vs d v fd ok bv = rw (fd, ok, bv) refl
 
--- A field's placed image, when its value fits declaration `d`: its word's bytes, at its size, and what
--- `fits-facts` says.
-pub image-facts : (f : ℕ) (st : List Node) (ds : List Decl) (k d : ℕ) (x : Value) (p : List ℕ × ℕ)
-    → fits_decl d x ≡ true → vh.field_img (vh.img f st ds) st k x ≡ some p
-    → (p.0 ≡ hsh.le_bytes (word x) (bits_size d)) × (p.1 ≡ bits_size d) × (bits_value d (word x) ≡ some x)
-      × (word x < 2 ^ (8 * bits_size d)) × (ltb 0 (bits_size d) ≡ true)
-image-facts zero st ds k d x p fx ep =
-  elim (field_img-cases (vh.img zero st ds) st k x) [
-    | inl n ↦ absurd (none-ne-some p (sym n ∙ ep))
-    | inr e ↦ absurd (none-ne-some p (sym e ∙ ep)) ]
-image-facts (suc g) st ds k d x p fx ep =
-  let fs = fits-facts g st ds d x fx in
-  elim (field_img-cases (vh.img (suc g) st ds) st k x) [
-    | inl n ↦ absurd (none-ne-some p (sym n ∙ ep))
-    | inr e ↦
-        let pe : (hsh.le_bytes (word x) (bits_size d), bits_size d) ≡ p =
-          some-injective (hsh.le_bytes (word x) (bits_size d), bits_size d) p (sym fs.0 ∙ sym e ∙ ep) in
-        (sym (ap (λ q. q.0) pe), sym (ap (λ q. q.1) pe), fs.1, fs.2, fs.3) ]
-
--- Placed images of fields that fit, read back from where they were placed, give the fields.
-pub read-place : (f : ℕ) (st : List Node) (ds : List Decl) (ts : List ℕ) (xs : List Value) (acc out : List ℕ) (al al2 : ℕ)
+-- Fields that fit, written at their offsets, read back from there give the fields.
+pub read-write : (st : List Node) (ds : List Decl) (ts : List ℕ) (xs : List Value) (os : List ℕ) (n : ℕ) (acc out : List ℕ)
     (vs : List Value)
-    → fits_all st ts xs ≡ true
-    → vh.place (vh.field_imgs (vh.img f st ds) st (map (vh.field_kind st ds) ts) xs) acc al ≡ some (out, al2)
-    → read_fields st ts out (length acc) vs ≡ some (vs ++ xs)
-read-place f st ds [] [] acc out al al2 vs fa hp =
-  let c = cond-some (ltb 0 al && eqb (length acc % al) 0) (some (acc, al)) (out, al2) hp in
-  let e : acc ≡ out = ap (λ p. p.0) (some-injective (acc, al) (out, al2) c.1) in
-  let base : read_fields st [] acc (length acc) vs ≡ some (vs ++ []) = grind (append-nil vs) in
-  subst (λ l. read_fields st [] l (length acc) vs ≡ some (vs ++ [])) e base
-read-place f st ds [] (x ∷ xs) acc out al al2 vs fa hp = absurd (grind (fa))
-read-place f st ds (h ∷ ts) [] acc out al al2 vs fa hp = absurd (grind (fa))
-read-place f st ds (h ∷ ts) (x ∷ xs) acc out al al2 vs fa hp =
+    → fits_all st ts xs ≡ true → write_fields st ds ts xs os n acc ≡ some out
+    → read_fields st ts os out vs ≡ some (vs ++ xs)
+read-write st ds [] [] [] n acc out vs fa e = ap some (sym (append-nil vs))
+read-write st ds [] [] (o ∷ os) n acc out vs fa e = absurd (none-ne-some out e)
+read-write st ds [] (x ∷ xs) os n acc out vs fa e = absurd (none-ne-some out e)
+read-write st ds (h ∷ ts) [] os n acc out vs fa e = absurd (none-ne-some out e)
+read-write st ds (h ∷ ts) (x ∷ xs) [] n acc out vs fa e = absurd (none-ne-some out e)
+read-write st ds (h ∷ ts) (x ∷ xs) (o ∷ os) n acc out vs fa e =
   let fh : fits st h x ≡ true = grind (fa) in
   let ft : fits_all st ts xs ≡ true = grind (fa) in
   let fo = fits-of (field_decl st h) x fh in
-  let c = place-cons (vh.field_img (vh.img f st ds) st (vh.field_kind st ds h) x)
-    (vh.field_imgs (vh.img f st ds) st (map (vh.field_kind st ds) ts) xs) acc out al al2 hp in
-  let im = image-facts f st ds (vh.field_kind st ds h) fo.0 x c.0 fo.2 c.1 in
+  let fs = fits-facts zero st ds fo.0 x fo.2 in
+  let c = write-cons st ds h ts x xs o os n acc out e in
+  let le : length acc ≤ o = grind (c.1) in
   let B : List ℕ = hsh.le_bytes (word x) (bits_size fo.0) in
-  let al1 : ℕ = cond (ltb al c.0.1) c.0.1 al in
-  let rest2 : vh.place (vh.field_imgs (vh.img f st ds) st (map (vh.field_kind st ds) ts) xs) (acc ++ B) al1 ≡ some (out, al2) =
-    subst (λ l. vh.place (vh.field_imgs (vh.img f st ds) st (map (vh.field_kind st ds) ts) xs) (acc ++ l) al1 ≡ some (out, al2))
-      im.0 c.3 in
-  let at2 : ltb 0 (bits_size fo.0) && eqb (length acc % bits_size fo.0) 0 ≡ true =
-    subst (λ s. ltb 0 s && eqb (length acc % s) 0 ≡ true) im.1 c.2 in
-  let pr = place-prefix (vh.field_imgs (vh.img f st ds) st (map (vh.field_kind st ds) ts) xs) (acc ++ B) out al1 al2 rest2 in
+  let eb : B ≡ c.0 = some-injective B c.0 (sym (field_bytes-fits st ds h fo.0 x fo.1 fo.2) ∙ c.2) in
+  let P : List ℕ = padded acc o in
+  let lp : length P ≡ o = length-padded acc o le in
+  let pr = write-prefix st ds ts xs os n (P ++ c.0) out c.3 in
+  let eo : out ≡ P ++ (B ++ pr.0) = pr.1 ∙ append_assoc P c.0 pr.0 ∙ ap (λ b. P ++ (b ++ pr.0)) (sym eb) in
   let lb : length B ≡ bits_size fo.0 = length-le_bytes (word x) (bits_size fo.0) in
-  let eo : out ≡ acc ++ (B ++ pr.0) = pr.1 ∙ append_assoc acc B pr.0 in
-  let lo : length out ≡ length acc + bits_size fo.0 + length pr.0 =
-    ap length eo ∙ omega (length-append acc (B ++ pr.0), length-append B pr.0, lb) in
-  let ok : ltb 0 (bits_size fo.0) && eqb (length acc % bits_size fo.0) 0 && leb (length acc + bits_size fo.0) (length out) ≡ true =
-    grind (at2, lo) in
-  let word-at : hsh.le out (length acc) (bits_size fo.0) ≡ word x =
-    ap (λ l. hsh.le l (length acc) (bits_size fo.0)) eo ∙ le-le_bytes (bits_size fo.0) (word x) acc pr.0 im.3 in
-  let bv : bits_value fo.0 (hsh.le out (length acc) (bits_size fo.0)) ≡ some x =
-    ap (bits_value fo.0) word-at ∙ im.2 in
-  let ih = read-place f st ds ts xs (acc ++ B) out al1 al2 (vs ++ x ∷ []) ft rest2 in
-  let la : length (acc ++ B) ≡ length acc + bits_size fo.0 = length-append acc B ∙ ap (λ n. length acc + n) lb in
-  read-cons st h ts out (length acc) vs fo.0 x fo.1 ok bv
-    ∙ subst (λ n. read_fields st ts out n (vs ++ x ∷ []) ≡ some ((vs ++ x ∷ []) ++ xs)) la ih
+  let lo : length out ≡ o + (bits_size fo.0 + length pr.0) =
+    ap length eo ∙ omega (length-append P (B ++ pr.0), length-append B pr.0, lb, lp) in
+  let ok : ltb 0 (bits_size fo.0) && leb (o + bits_size fo.0) (length out) ≡ true = grind (fs.3, lo) in
+  let at-p : hsh.le (P ++ (B ++ pr.0)) (length P) (bits_size fo.0) ≡ word x = le-le_bytes (bits_size fo.0) (word x) P pr.0 fs.2 in
+  let word-at : hsh.le out o (bits_size fo.0) ≡ word x =
+    ap (λ l. hsh.le l o (bits_size fo.0)) eo ∙ subst (λ i. hsh.le (P ++ (B ++ pr.0)) i (bits_size fo.0) ≡ word x) lp at-p in
+  let bv : bits_value fo.0 (hsh.le out o (bits_size fo.0)) ≡ some x = ap (bits_value fo.0) word-at ∙ fs.1 in
+  read-cons st h ts o os out vs fo.0 x fo.1 ok bv
+    ∙ read-write st ds ts xs os n (P ++ c.0) out (vs ++ x ∷ []) ft c.3
     ∙ ap some (append_assoc vs (x ∷ []) xs)
 
 -- ---- The cell
 
--- `encode` is ValueHash's image of the cell's fields as an immutable instance's.
-pub encode-img : (f : ℕ) (ds : Defs) (c : Cell)
-    → encode f ds c ≡ vh.img (suc f) (Defs.store ds) (Defs.decls ds) (instance (Cell.decl c) (Cell.name c) (tuple (of_list (Cell.fields c))))
-encode-img f ds c =
-  ap (λ l. vh.place (vh.field_imgs (vh.img f (Defs.store ds) (Defs.decls ds)) (Defs.store ds)
-    (vh.kinds_of (Defs.store ds) (Defs.decls ds) (Cell.decl c)) l) [] 1) (sym (to_list-of_list (Cell.fields c)))
+-- A cell written at a layout is read back at that layout.
+pub decode_at-encode_at : (ds : Defs) (c : Cell) (ts ys : List ℕ) (o : Option sl.Lay)
+    → fits_all (Defs.store ds) ts (Cell.fields c) ≡ true → encode_at ds c ts o ≡ some ys → decode_at ds c ts ys o ≡ some c
+decode_at-encode_at ds c ts ys none fa e = absurd (none-ne-some ys e)
+decode_at-encode_at ds c ts ys (some l) fa e =
+  let len : length ys ≡ sl.Lay.size l =
+    write-length (Defs.store ds) (Defs.decls ds) ts (Cell.fields c) (sl.Lay.offs l) (sl.Lay.size l) [] ys e in
+  let rf : read_fields (Defs.store ds) ts (sl.Lay.offs l) ys [] ≡ some (Cell.fields c) =
+    read-write (Defs.store ds) (Defs.decls ds) ts (Cell.fields c) (sl.Lay.offs l) (sl.Lay.size l) [] ys [] fa e in
+  let same : eqb (length ys) (sl.Lay.size l) ≡ true = grind (len) in
+  rw (same, rf) refl
 
--- A cell whose fields fit their declared types is read back from its image as itself.
-pub decode-encode : (f : ℕ) (ds : Defs) (c : Cell) (x : Decl) (ys : List ℕ) (al : ℕ)
+-- A cell whose fields fit their declared types is read back from its bytes as itself, padded or not.
+pub decode-encode : (ds : Defs) (c : Cell) (x : Decl) (ys : List ℕ)
     → get_elem? (Defs.decls ds) (Cell.decl c) ≡ some x
     → fits_all (Defs.store ds) (Decl.ftypes x) (Cell.fields c) ≡ true
-    → encode f ds c ≡ some (ys, al)
+    → encode ds c ≡ some ys
     → decode ds c ys ≡ some c
-decode-encode f ds c x ys al hx fa he =
-  let he2 : vh.place (vh.field_imgs (vh.img f (Defs.store ds) (Defs.decls ds)) (Defs.store ds)
-      (map (vh.field_kind (Defs.store ds) (Defs.decls ds)) (Decl.ftypes x)) (Cell.fields c)) [] 1 ≡ some (ys, al) =
-    rw hx at he in
-  let rf : read_fields (Defs.store ds) (Decl.ftypes x) ys 0 [] ≡ some (Cell.fields c) =
-    read-place f (Defs.store ds) (Defs.decls ds) (Decl.ftypes x) (Cell.fields c) [] ys 1 al [] fa he2 in
-  rw (hx, rf) refl
+decode-encode ds c x ys hx fa he =
+  let L : Option sl.Lay = sl.fields_layout (Defs.store ds) (Defs.decls ds) (Decl.ftypes x) in
+  let e : encode_at ds c (Decl.ftypes x) L ≡ some ys = sym (elim-some hx) ∙ he in
+  elim-some hx ∙ decode_at-encode_at ds c (Decl.ftypes x) ys L fa e
+
+-- ---- A cell that fits has bytes
+
+-- The layouts `l` gives a type the codec reads have the size the codec reads.
+abbrev pub Sized : (ℕ → Option sl.Lay) → List Node → List Decl → Type 0
+Sized l st ds = (h d : ℕ) (f : sl.Lay) → field_decl st h ≡ some d → 0 < bits_size d → sl.field l st ds h ≡ some f → sl.Lay.size f ≡ bits_size d
+
+-- Fields that fit, at offsets a layout gives (`lays`: each no sooner than the last ends, the last within
+-- the size), are written.
+pub write-laid : (l : ℕ → Option sl.Lay) (st : List Node) (ds : List Decl) → Sized l st ds
+    → (ts : List ℕ) (xs : List Value) (os : List ℕ) (fs : List sl.Lay) (n : ℕ) (acc : List ℕ)
+    → Fields l st ds ts fs → fits_all st ts xs ≡ true → lays (length acc) os fs ≡ true → lay_end (length acc) os fs ≤ n
+    → (out : List ℕ) × (write_fields st ds ts xs os n acc ≡ some out)
+write-laid l st ds sz [] [] [] [] n acc fl fa la le =
+  let ok : leb (length acc) n ≡ true = grind (le) in
+  (padded acc n, ap (λ b. cond b (some (padded acc n)) none) ok)
+write-laid l st ds sz [] [] (o ∷ os) [] n acc fl fa la le = absurd (grind (la))
+write-laid l st ds sz [] (x ∷ xs) os [] n acc fl fa la le = absurd (grind (fa))
+write-laid l st ds sz [] xs os (f ∷ fs) n acc fl fa la le = absurd fl
+write-laid l st ds sz (h ∷ ts) xs os [] n acc fl fa la le = absurd fl
+write-laid l st ds sz (h ∷ ts) [] os (f ∷ fs) n acc fl fa la le = absurd (grind (fa))
+write-laid l st ds sz (h ∷ ts) (x ∷ xs) [] (f ∷ fs) n acc fl fa la le = absurd (grind (la))
+write-laid l st ds sz (h ∷ ts) (x ∷ xs) (o ∷ os) (f ∷ fs) n acc fl fa la le =
+  let fh : fits st h x ≡ true = grind (fa) in
+  let ft : fits_all st ts xs ≡ true = grind (fa) in
+  let fo = fits-of (field_decl st h) x fh in
+  let t = fits-facts zero st ds fo.0 x fo.2 in
+  let size : sl.Lay.size f ≡ bits_size fo.0 = sz h fo.0 f fo.1 (grind (t.3)) fl.0 in
+  let B : List ℕ = hsh.le_bytes (word x) (bits_size fo.0) in
+  let before : leb (length acc) o ≡ true = grind (la) in
+  let acc2 : List ℕ = padded acc o ++ B in
+  let len : length acc2 ≡ o + sl.Lay.size f =
+    omega (length-append (padded acc o) B, length-padded acc o (grind (before)), length-le_bytes (word x) (bits_size fo.0), size) in
+  let rest : lays (o + sl.Lay.size f) os fs ≡ true = grind (la) in
+  let ih = write-laid l st ds sz ts xs os fs n acc2 fl.1 ft (rw len rest) (rw len le) in
+  (ih.0, rw (before, field_bytes-fits st ds h fo.0 x fo.1 fo.2) ih.1)
+
+-- A cell whose fields fit their declared types, with a layout, has bytes.
+pub encode-some : (ds : Defs) (c : Cell) (x : Decl) (l : sl.Lay)
+    → Sized (λ k. sl.layout_of (Defs.store ds) (Defs.decls ds) k) (Defs.store ds) (Defs.decls ds)
+    → get_elem? (Defs.decls ds) (Cell.decl c) ≡ some x
+    → fits_all (Defs.store ds) (Decl.ftypes x) (Cell.fields c) ≡ true
+    → sl.fields_layout (Defs.store ds) (Defs.decls ds) (Decl.ftypes x) ≡ some l
+    → (ys : List ℕ) × (encode ds c ≡ some ys)
+encode-some ds c x l sz hx fa hl =
+  let st = Defs.store ds in
+  let dl = Defs.decls ds in
+  let L : ℕ → Option sl.Lay = λ k. sl.layout_of st dl k in
+  let p = place-laid L st dl (layout-aligned (length st) st dl) 0 1 0 [] (Decl.ftypes x) l (omega) hl in
+  let w = write-laid L st dl sz (Decl.ftypes x) (Cell.fields c) (sl.Lay.offs l) p.0 (sl.Lay.size l) [] p.1 fa p.2.1 p.2.2 in
+  (w.0, elim-some hx ∙ ap (encode_at ds c (Decl.ftypes x)) hl ∙ w.1)

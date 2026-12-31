@@ -70,7 +70,8 @@ Juliette idealizes 1.14 in three ways:
   (`const`, a function, a type, a module, an import, a name resolved by `using`), whose restriction is
   its value; a global, assigned or declared with a type, whose restriction is the declared type; one
   declared by a bare `global x`, a guard, an ambiguous `using` and a constant with no value, which
-  read as undefined; an import of another binding; and a backdated constant. So only the kind, a
+  read as undefined (but a declared one reads the cell once a value is assigned, as rc2 does: `module
+  A; global z; end; begin; A.z = 8; println(A.z); end` prints 8, #3812); an import of another binding; and a backdated constant. So only the kind, a
   constant's value and a global's declared type have a world range. **A plain global's value has
   none:** a read gives the one cell, in any world (`src/module.c`). Redefining a `const` closes the
   old partition and opens a new one, so code running in an older world keeps the old value. A gap in
@@ -178,7 +179,9 @@ outside top-level code. A call to `eval`, `Core.eval` or `include_string` gets n
 - **A function binding made by `eval` and read from an older world** succeeds with a `WARNING:
   Detected access to binding … in a world prior to its definition world.` (a backdated const).
   Upstream says this will become an error.
-- **The const-redefinition block** prints `1 2 2 3`. Its statements are:
+- **The const-redefinition block** prints `1 2 2 3` inside one top-level statement (a `begin` block;
+  at the top level, where each statement starts in the newest world, it prints `1 2 3 3`). Verne holds it
+  to rc2 in `tests/conformance/run/const_redefinition_world.jl` (#2877). Its statements are:
   - `const c5 = 1`, then print;
   - `const c5 = 2`, then print;
   - `Core.declare_const(Main, :c5, 3)`, then print;
@@ -198,12 +201,31 @@ partitions need the ranges, and the messages print world numbers.
     made;
   - binding partitions per name, `[min, max] ↦ kind and restriction` (a constant's value, a global's
     declared type), and each global's one value cell, which has no range (the shape is in since
-    #2875: `Process.antt`'s `Global`, one partition per binding until #2876);
+    #2875: `Process.antt`'s `Global`). Since #2876 a change of the newest partition (a new binding,
+    another kind, a constant's value that isn't `egal`, another declared type) closes it at the
+    stamp `w` and opens a new one at `w+1` (`rebind_at`), and the process's writers advance `W`
+    by exactly that (`Process.bump`); a write to the cell alone advances nothing. A global with
+    no declared type is one of type `Any`, as in 1.14 (#3728). `Base.get_world_counter()`
+    reads `W` (`Reflect.world_call`). A type's declaration declares a new name weakly first, as 1.14
+    lowers it (`Process.cur_declare_const`, but a closure's type); a module's standard names are bound
+    from world 0 on (`Process.module_put_initial`, as `jl_set_initial_const`); an `export` that declares
+    a name advances `W` once for the statement, `public` not at all; a new `using` entry advances it,
+    one world for the statement with the name it binds. `tests/conformance/run/world_count_*.jl` hold
+    the table's rows to rc2, but a parametric struct's (its constructors aren't methods in Verne's
+    table, so it counts 2, not 4) and `primitive type`'s (not supported yet). An assignment that makes a new binding also moves the frame's
+    `cw` to the new `W` (`EvalIr.after_bind`, `Reval.bind_moved`, the tree's `set_global`): 1.14's
+    lowering declares the global and emits `latestworld` before such an assignment, so the code after
+    it reads the binding. A declaration (`declare_global`, `const`, a type) moves nothing: lowered code
+    reads what it made only after `latestworld`, as 1.14's does. Known difference: 1.14 declares the
+    global before it evaluates the right-hand side, Verne after;
   - each frame's current world `cw`: `Frame.at`, a version handle, at most `W` (#2878). The tree
     evaluator's `State.at` and lowering's `reval`'s `RState.at` are the same handle.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
   lowered code, which defines nothing, needn't emit it. M7's lowering emits it where
-  JuliaLowering does.
+  JuliaLowering does, and for `Core.@latestworld` (#2877; in a function, 1.14's "only allowed at top
+  level" error). `Core.declare_const(M, :x, v)` binds a constant as `const` does but emits no
+  `latestworld`: the machine runs it as a declaration (`EvalIr.declare_const_call`), and the tree
+  evaluators refuse it (R4124).
 - **A top-level statement** starts with `cw := W`. A call keeps its caller's `cw`. A top-level `try`
   saves `cw`, and an exception it catches restores it.
 - **`invokelatest`** runs at `W`, and **`invoke_in_world(w)`** at `min(w, W)`. Both restore `cw`
@@ -216,7 +238,9 @@ partitions need the ranges, and the messages print world numbers.
 - **A global read in `w`** uses the partition that covers `w`. A guard raises `UndefVarError` with
   `w`. Verne reads Main's globals so (`find_at`, #2877): the machine at its frame's version, `reval`
   at its state's, through `EvalIr.read_global`; the machine reads Base's own bindings and a module's
-  so too (`read_base`, `read_user`, #3373). The tree evaluator `eval` holds only plain globals,
+  so too (`read_base`, `read_user`, #3373), and an assignment checks the binding's kind at the same
+  version (`assignable`, the machine's `store` and `reval`'s `store_global`, #3373). The tree
+  evaluator `eval` holds only plain globals,
   one cell in every version.
 - **The laws, as laws of the store** (#2880): eval's `lemmas/WorldAge.antt` proves that versions only
   grow (`newest-grows`, `put_defined-made`), that a definition fixes the past (no dispatch and no
@@ -228,7 +252,7 @@ partitions need the ranges, and the messages print world numbers.
   only on the order. The raw number is the environment binding's answer to `get_world_counter` and
   `tls_world_age` (both `ccall`s), so #2876's counts are one valid numbering, conformance compares
   world numbers only by their order, and a new definition form needs no count audit against rc2.
-  (`plain-cell`). Over every run of the machine (#3375), a run invariant (`lemmas/Aged.antt`, kept by
+  (`global-cell`). Over every run of the machine (#3375), a run invariant (`lemmas/Aged.antt`, kept by
   every step in `AgedRun.antt`) gives the rest at the run's end: no range is ahead of the store
   (`run-ranges`, `run-globals`), a frame's handle is at most `W` (`run-handle`), and the later `min`
   wins between type-equal signatures (`run-newest-wins`, `run-older-loses`). `reval` keeps the same

@@ -1,18 +1,55 @@
 -- Equivalence of runs, defined once (ADR 0010, case 0005; the maintainer's decision on #2479): two runs are
--- equivalent when, under every binding, they have the same interaction across the effect boundary (the
--- requests and the replies, the outputs, the ending), up to renaming allocation handles. Definitions only:
--- the laws come as features settle, and laws for particular rewrites with optimization.
-from std.List use List
-from std.Path use ◌≡◌
-from Rattle.eval.specs.Process use Event
-from Rattle.eval.specs.Foreign use Request, Reply
-from Rattle.eval.specs.EvalIr use Result
+-- equivalent when, under every binding, they have the same interaction across the effect boundary (the asks
+-- and the replies, the events told and the environment binding's answers, the ending), up to a renaming of
+-- versions (#3540, layer B2; ADR 0010 case 0008: world ages are kept up to a strictly increasing renaming).
+--
+-- - **An interaction** (`Exchange`, `Interaction`): every ask (a call, an allocation, a version's number) and
+--   its reply, every event told and its answer, in order; and how the run ended.
+-- - **A binding** (`Binding`): both channels' models (`EvalIr.Answers`), over one state, and its start.
+-- - **A run's interaction** (`recorded`, `run_of`): the binding's exchanges kept in a log beside its state,
+--   facts' Writer over State (`tell_at` on the log's lens, `recording`); the run is the machine's root
+--   through the recording binding (`s_eval_ir_in_with`), and the recursion's root is the same run, through
+--   `Agree.antt` (`run_of-agrees`, `agree-under`).
+-- - **Renaming** (`Renaming`, `rename`, `Alike`, `Equivalent`): a strictly increasing renaming of versions,
+--   applied to a world ask's version (`rn_ask`) and the ending's exception (`rn_result`); replies are not
+--   renamed, since a binding that sees only the order of versions answers both runs alike. Handles are kept:
+--   every binding allocates by counting (#2881), so the identity is the only renaming of handles.
+--   `rename-keep` and `rename-then`: renaming is a monoid action, so `Alike` is reflexive and transitive.
+--
+-- - **The order-only binding** (`with_worlds`, `ranked`; #3540 B3): a binding's answers with each version
+--   numbered by its rank among those asked so far (`fx.ranking`). `Lemmas.Worlds`: it is blind to a strictly
+--   increasing renaming.
+--
+-- The law that a run with its versions renamed is `Alike` its original under the order-only binding is
+-- `Lemmas.WorldAgeEquivalent`'s (#3540 B4). Not here: that a recorded run projects to the plain one. The tree
+-- evaluator and reval have no `run_of`: they run under lists of replies (#3844); reval's law under the order-only
+-- binding is `lower`'s `trees-ranked-alike`, and the tree evaluator's `eval-ranked-alike`.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Mono use StrictMono, id-mono, comp-mono
+from Rattle.facts.specs.Lemmas.Lens use Lens
+from Rattle.facts.specs.Lemmas.Writer use tell_at, tell_at-get
+from Rattle.facts.specs.Lemmas.Zoo use list-semigroup, list-<>
+from Rattle.base.specs use Exception, VarScope, undef_var_error, too_new_scope, Outcome, ok, thrown
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.Foreign use Ask, Reply
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.EvalIr use Result, finished, out_of_fuel, Answers, s_eval_ir_in_with, s_eval_ir_in_under, eval_ir_in_with,
+    eval_ir_in_under
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Lemmas.Renaming use rn_exc, rn_scope, rn_out
+from Rattle.eval.specs.Lemmas.EquivariantRun use rn_ask, rn_result
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees, s_eval_ir_in_with-agrees
 
--- One exchange across the boundary, in the order it happened: a request and the reply it got (a refusal
--- among them), or an event eval told (a write, an uncaught exception, a log).
+-- One exchange across the boundary, in the order it happened: an ask (a foreign call, an allocation, or a
+-- version's number, `fx.Ask`) and the reply it got (a refusal among them), or an event eval told (a write, an
+-- uncaught exception, a log) and the environment binding's answer (`bd.Wrote`: written, or the write failed
+-- with the bytes that got out; #3370).
 pub data Exchange : Type 0 where
-  asked : Request → Reply → Exchange
-  told : Event → Exchange
+  asked : Ask → Reply → Exchange
+  told : Event → bd.Wrote → Exchange
 
 -- What a run shows the outside world: its exchanges, and how it ended (its outcome, so its exit status, and
 -- any refusal of eval's own; or out of fuel).
@@ -20,31 +57,185 @@ pub record Interaction : Type 0 where
   pub exchanges : List Exchange
   pub ending : Result
 
--- A binding, as a model (case 0003): its own state's type, its answer (for each request a `State S` action
--- of `crates/rattle/facts`), and the state it starts in. Eval never looks inside `S`.
+-- A binding, as a model (case 0003): its own state's type, its answers on both channels (`Answers`: the
+-- foreign binding's to an ask and the environment binding's to an event, each a `State S` action of
+-- `crates/rattle/facts`), and the state it starts in. Eval never looks inside `S`.
 pub record Binding : Type 1 where
   pub S : Type 0
-  pub answer : S → Request → Reply × S
+  pub answer : Answers S
   pub start : S
 
 -- A run, as the far side sees it: its interaction under each binding.
 abbrev pub Run : Type 1
 Run = Binding → Interaction
 
--- A renaming of allocation handles. A handle is a value only the far side makes (`Alloc`, case 0004), and no
--- request makes one yet, so the identity is the only renaming. The layer that adds `Alloc` adds the
--- renamings of handles here, and `Equivalent` stays as it is.
-pub data Renaming : Type 0 where
-  keep : Renaming
+-- ---- A run's interaction: the binding's exchanges, recorded
 
--- A renaming applied to an interaction: to every value in its requests, replies, events and ending.
+-- The log beside a binding's state: the pair's second part.
+abbrev pub on_log : {S : Type 0} → Lens (S × List Exchange) (List Exchange)
+on_log = record { get = λ x. x.1; set = λ w x. (x.0, w); get-set = λ w x. refl; set-get = λ x. refl; set-set = λ v w x. refl }
+
+-- One channel's answer `a`, recorded (facts' Writer over State): the reply and the state after are `a`'s, and
+-- the exchange (`x`: the ask or event, and its reply) is appended to the log (`tell_at`).
+abbrev pub recording : {S Q R : Type 0} → (Q → R → Exchange) → (S → Q → R × S) → S × List Exchange → Q → R × (S × List Exchange)
+recording x a st q = ((a st.0 q).0, tell_at on_log list-semigroup (x q (a st.0 q).0 ∷ []) ((a st.0 q).1, st.1))
+
+-- A binding's answers, both channels recorded in one log, in the order the run asked and told.
+abbrev pub recorded : {S : Type 0} → Answers S → Answers (S × List Exchange)
+recorded fa = (recording asked fa.0, recording told fa.1)
+
+-- What a root through the recording binding gives, as an interaction: the log, and the ending.
+abbrev pub interaction_of : {S X : Type 0} → Result × X × (S × List Exchange) → Interaction
+interaction_of r = record { exchanges = r.2.1; ending = r.0 }
+
+-- A program's run (code `ci` from process `p`, with the process's method bodies, at the `cli` profile's
+-- depth): the machine's root through each binding, recorded from an empty log.
+abbrev pub run_of : ℕ → Code → Process → Run
+run_of fuel ci p = λ k. interaction_of (s_eval_ir_in_with (recorded (Binding.answer k)) fuel ci p (Binding.start k, []))
+
+-- The recording binding replies as the binding does, and its own state after is the binding's.
+pub recording-reply : {S Q R : Type 0} (x : Q → R → Exchange) (a : S → Q → R × S) (st : S × List Exchange) (q : Q)
+    → ((recording x a st q).0 ≡ (a st.0 q).0) × ((recording x a st q).1.0 ≡ (a st.0 q).1)
+recording-reply x a st q = (refl, refl)
+
+-- Its log grows by the one exchange (`tell_at-get`).
+pub recording-log : {S Q R : Type 0} (x : Q → R → Exchange) (a : S → Q → R × S) (st : S × List Exchange) (q : Q)
+    → (recording x a st q).1.1 ≡ st.1 ++ (x q (a st.0 q).0 ∷ [])
+recording-log x a st q =
+  tell_at-get on_log list-semigroup (x q (a st.0 q).0 ∷ []) ((a st.0 q).1, st.1) ∙ list-<> st.1 (x q (a st.0 q).0 ∷ [])
+
+-- **Under every binding** (from the state it starts in) and at every call depth, the two evaluators end alike,
+-- with the same process and the same binding's state after (`Agree.antt`).
+pub agree-under : (d : ℕ) (k : Binding) (fuel : ℕ) (ci : Code) (p : Process)
+    → s_eval_ir_in_under d (Binding.answer k) fuel ci p (Binding.start k) ≡ eval_ir_in_under d (Binding.answer k) fuel ci p (Binding.start k)
+agree-under d k fuel ci p = s_eval_ir_in_under-agrees d (Binding.answer k) fuel ci p (Binding.start k)
+
+-- A run's interaction is the recursion's too: the same exchanges and the same ending.
+pub run_of-agrees : (fuel : ℕ) (ci : Code) (p : Process) (k : Binding)
+    → run_of fuel ci p k ≡ interaction_of (eval_ir_in_with (recorded (Binding.answer k)) fuel ci p (Binding.start k, []))
+run_of-agrees fuel ci p k = ap interaction_of (s_eval_ir_in_with-agrees (recorded (Binding.answer k)) fuel ci p (Binding.start k, []))
+
+-- ---- The order-only binding (#3540, layer B3)
+
+-- A binding's answers with its versions numbered by their order alone (`fx.ranking`): a version's ask is
+-- answered by its rank among the versions asked so far, kept beside the binding's state; every other ask, and
+-- every event, goes to the binding, its state the second part.
+abbrev pub with_worlds : {T : Type 0} → Answers T → Answers (List ℕ × T)
+with_worlds {T} fa = (fx.ranking fa.0, λ s e. ((fa.1 s.1 e).0, (s.0, (fa.1 s.1 e).1)))
+
+-- A binding, its versions numbered by their order alone, from no version asked.
+abbrev pub ranked : Binding → Binding
+ranked k = record { S = List ℕ × Binding.S k; answer = with_worlds (Binding.answer k); start = ([], Binding.start k) }
+
+-- ---- Renaming versions
+
+-- A renaming of versions (ADR 0010 case 0008, #3696): strictly increasing, so it keeps their order. Handles
+-- are kept: every binding allocates by counting (#2881), so the identity is their only renaming.
+pub record Renaming : Type 0 where
+  pub worlds : ℕ → ℕ
+  pub mono : StrictMono worlds
+
+-- The identity, and one renaming then another.
+abbrev pub keep : Renaming
+keep = record { worlds = λ v. v; mono = id-mono }
+
+abbrev pub then : Renaming → Renaming → Renaming
+then ρ τ = record { worlds = λ v. Renaming.worlds τ (Renaming.worlds ρ v); mono = comp-mono (Renaming.worlds ρ) (Renaming.worlds τ) (Renaming.mono ρ) (Renaming.mono τ) }
+
+-- An exchange renamed: a world ask's version (`rn_ask`). Replies are not renamed: a binding that sees only
+-- the order of versions answers the renamed run as it answers the run; events carry no version.
+abbrev pub rename_exchange : Renaming → Exchange → Exchange
+rename_exchange ρ (asked q r) = asked (rn_ask (Renaming.worlds ρ) q) r
+rename_exchange ρ (told e w) = told e w
+
+-- An interaction renamed: its exchanges, and its ending's exception (`rn_result`, `rn_exc`).
 abbrev pub rename : Renaming → Interaction → Interaction
-rename keep i = i
+rename ρ i = record { exchanges = map (rename_exchange ρ) (Interaction.exchanges i); ending = rn_result (Renaming.worlds ρ) (Interaction.ending i) }
 
--- The same interaction, up to renaming handles.
+-- The same interaction, up to renaming versions.
 abbrev pub Alike : Interaction → Interaction → Type 0
 Alike i j = (ρ : Renaming) × (rename ρ i ≡ j)
 
--- Two runs are equivalent: under every binding, the same interaction up to handles.
+-- Two runs are equivalent: under every binding, the same interaction up to versions.
 abbrev pub Equivalent : Run → Run → Type 1
 Equivalent a b = (k : Binding) → Alike (a k) (b k)
+
+-- ---- Renaming is a monoid action
+
+pub rn_scope-id : (s : VarScope) → rn_scope (λ v. v) s ≡ s
+rn_scope-id (too_new_scope m v) = refl
+rn_scope-id s = refl
+
+pub rn_exc-id : (e : Exception) → rn_exc (λ v. v) e ≡ e
+rn_exc-id (undef_var_error n s) = ap (undef_var_error n) (rn_scope-id s)
+rn_exc-id e = refl
+
+pub rn_scope-then : (σ τ : ℕ → ℕ) (s : VarScope) → rn_scope τ (rn_scope σ s) ≡ rn_scope (λ v. τ (σ v)) s
+rn_scope-then σ τ (too_new_scope m v) = refl
+rn_scope-then σ τ s = refl
+
+pub rn_exc-then : (σ τ : ℕ → ℕ) (e : Exception) → rn_exc τ (rn_exc σ e) ≡ rn_exc (λ v. τ (σ v)) e
+rn_exc-then σ τ (undef_var_error n s) = ap (undef_var_error n) (rn_scope-then σ τ s)
+rn_exc-then σ τ e = refl
+
+pub rn_result-id : (x : Result) → rn_result (λ v. v) x ≡ x
+rn_result-id (finished (ok v)) = refl
+rn_result-id (finished (thrown e)) = ap (λ y. finished (thrown y)) (rn_exc-id e)
+rn_result-id out_of_fuel = refl
+
+pub rn_result-then : (σ τ : ℕ → ℕ) (x : Result) → rn_result τ (rn_result σ x) ≡ rn_result (λ v. τ (σ v)) x
+rn_result-then σ τ (finished (ok v)) = refl
+rn_result-then σ τ (finished (thrown e)) = ap (λ y. finished (thrown y)) (rn_exc-then σ τ e)
+rn_result-then σ τ out_of_fuel = refl
+
+pub rn_ask-id : (q : Ask) → rn_ask (λ v. v) q ≡ q
+rn_ask-id (fx.world v) = refl
+rn_ask-id q = refl
+
+pub rn_ask-then : (σ τ : ℕ → ℕ) (q : Ask) → rn_ask τ (rn_ask σ q) ≡ rn_ask (λ v. τ (σ v)) q
+rn_ask-then σ τ (fx.world v) = refl
+rn_ask-then σ τ q = refl
+
+pub rename_exchange-keep : (x : Exchange) → rename_exchange keep x ≡ x
+rename_exchange-keep (asked q r) = ap (λ y. asked y r) (rn_ask-id q)
+rename_exchange-keep (told e w) = refl
+
+pub rename_exchange-then : (ρ τ : Renaming) (x : Exchange) → rename_exchange τ (rename_exchange ρ x) ≡ rename_exchange (then ρ τ) x
+rename_exchange-then ρ τ (asked q r) = ap (λ y. asked y r) (rn_ask-then (Renaming.worlds ρ) (Renaming.worlds τ) q)
+rename_exchange-then ρ τ (told e w) = refl
+
+map-keep : (xs : List Exchange) → map (rename_exchange keep) xs ≡ xs
+map-keep [] = refl
+map-keep (x ∷ xs) = ap (λ y. y ∷ map (rename_exchange keep) xs) (rename_exchange-keep x) ∙ ap (λ t. x ∷ t) (map-keep xs)
+
+map-then : (ρ τ : Renaming) (xs : List Exchange) → map (rename_exchange τ) (map (rename_exchange ρ) xs) ≡ map (rename_exchange (then ρ τ)) xs
+map-then ρ τ [] = refl
+map-then ρ τ (x ∷ xs) =
+  ap (λ y. y ∷ map (rename_exchange τ) (map (rename_exchange ρ) xs)) (rename_exchange-then ρ τ x)
+  ∙ ap (λ t. rename_exchange (then ρ τ) x ∷ t) (map-then ρ τ xs)
+
+-- The identity renames nothing.
+pub rename-keep : (i : Interaction) → rename keep i ≡ i
+rename-keep i = ap (λ t. record { exchanges = t; ending = rn_result (λ v. v) (Interaction.ending i) }) (map-keep (Interaction.exchanges i))
+  ∙ ap (λ y. record { exchanges = Interaction.exchanges i; ending = y }) (rn_result-id (Interaction.ending i))
+
+-- Renaming by `ρ` then by `τ` is renaming by `then ρ τ`.
+pub rename-then : (ρ τ : Renaming) (i : Interaction) → rename τ (rename ρ i) ≡ rename (then ρ τ) i
+rename-then ρ τ i =
+  ap (λ t. record { exchanges = t; ending = rn_result (Renaming.worlds τ) (rn_result (Renaming.worlds ρ) (Interaction.ending i)) })
+    (map-then ρ τ (Interaction.exchanges i))
+  ∙ ap (λ y. record { exchanges = map (rename_exchange (then ρ τ)) (Interaction.exchanges i); ending = y })
+    (rn_result-then (Renaming.worlds ρ) (Renaming.worlds τ) (Interaction.ending i))
+
+-- So `Alike` is reflexive and transitive, and so is `Equivalent`.
+pub alike-refl : (i : Interaction) → Alike i i
+alike-refl i = (keep, rename-keep i)
+
+pub alike-trans : (i j l : Interaction) → Alike i j → Alike j l → Alike i l
+alike-trans i j l a b = (then a.0 b.0, sym (rename-then a.0 b.0 i) ∙ ap (rename b.0) a.1 ∙ b.1)
+
+pub equivalent-refl : (a : Run) → Equivalent a a
+equivalent-refl a k = alike-refl (a k)
+
+pub equivalent-trans : (a b c : Run) → Equivalent a b → Equivalent b c → Equivalent a c
+equivalent-trans a b c x y k = alike-trans (a k) (b k) (c k) (x k) (y k)

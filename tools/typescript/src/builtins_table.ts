@@ -24,6 +24,7 @@
  *   Julia: a keyword call of it is refused, not a `MethodError`, #2559), `num` (Base's methods of it on a
  *   `Number` go through promotion or `Number`'s generic fallbacks: an instance of a program's own number
  *   given to it is refused, #1070), and `fuzz` (eval's difftest driver calls it by name, in table order).
+ *   An intrinsic row takes only `proc`: one that reads or writes the heap (`pointerref`, `pointerset`, #3380).
  *
  * Each intrinsic is also called by the name its value shows, `Core.Intrinsics.NAME`; those rows are
  * derived, not written.
@@ -118,7 +119,7 @@ function number(rows: Row[]): void {
     if (r.kind === "op") r.op = ++ops;
     if (r.kind === "intrinsic") {
       r.op = INTRINSIC_BASE + intrinsics++;
-      if (r.flags.size > 0) throw new Error(`${TABLE}:${r.line}: an intrinsic row takes no flags`);
+      for (const x of r.flags) if (x !== "proc") throw new Error(`${TABLE}:${r.line}: an intrinsic row takes only the flag proc`);
     }
   }
   if (ops >= INTRINSIC_BASE) throw new Error(`${TABLE}: ${ops} operations reach the intrinsics' numbers (${INTRINSIC_BASE})`);
@@ -190,7 +191,7 @@ function notMember(ns: number[]): { code: string; spec: string } {
   };
 }
 
-const flagged = (rows: Row[], f: string) => opRows(rows).filter((r) => r.flags.has(f)).map((r) => r.op);
+const flagged = (rows: Row[], f: string) => [...opRows(rows), ...intrinsicRows(rows)].filter((r) => r.flags.has(f)).map((r) => r.op);
 
 export function code(rows: Row[]): string {
   const ops = opRows(rows);

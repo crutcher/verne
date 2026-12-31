@@ -32,19 +32,22 @@ from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Compariso
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, KwFinally, Dot
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
-from Rattle.eval.specs.Process use Process, find, assignable, assign, printed, assign_error
-from Rattle.eval.specs.Store use defs_of, seals_of, with_defs, globals_of, with_globals, Version
-from Rattle.eval.specs.EvalIr use read_global, core_name, core_value, catchable
+from Rattle.eval.specs.Process use Process, find_at, assignable, printed, assign_error
+from Rattle.eval.specs.Store use defs_of, seals_of, with_defs, globals_of, with_globals, Version, newest, heap_of
+from Rattle.eval.specs.EvalIr use read_global, core_name, core_value, catchable, fresh_main, declare_args, base_declare
 use Rattle.eval.specs.Keywords as kw
 use Rattle.eval.specs.Process as pr
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void, loop, take_slot, take_global, r_elem, r_destructure
-from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, kw_names, i_kw, i_pos, i_blk,
+from Rattle.lower.specs.Lower use chained, block_head, rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, kw_names, i_kw, i_pos, i_blk,
     tuple_lit, is_empty, target_of, core_callable, core_callee, where_name
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref
 use Rattle.eval.specs.Eval as e
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.PointerCells as ptrs
 use Rattle.eval.specs.Params as pm
 use Rattle.eval.specs.Construct as cs
 
@@ -92,6 +95,12 @@ pub record RState : Type 0 where
   pub locals : List (Option Value)
   pub process : Process
   pub at : Version
+  -- The replies its run's events get, a stream from the start (#3710), which no step changes: event `k` of the
+  -- process's trace gets reply `k`, and past the stream's end every write is written (`Binding.fails`).
+  pub replies : List bd.Wrote
+  -- The replies left for what it asks its binding (#3844), as the tree evaluator's (`Eval.State.asks`): each ask
+  -- takes the next one, and past the stream's end the refusing binding answers (`Foreign.feed`).
+  pub asks : List fx.Reply
 
 -- ---- reval's step is a monad (#838 spike): `RStep A`, a step giving an `A`
 
@@ -153,17 +162,42 @@ abbrev pub local_ix : ℕ → Affine (List (Option Value)) (Option Value)
 local_ix k = Indexed.ix list-indexed k
 
 abbrev pub with_locals : List (Option Value) → RState → RState
-with_locals ls s = record { locals = ls; process = RState.process s; at = RState.at s }
+with_locals ls s = record { locals = ls; process = RState.process s; at = RState.at s; replies = RState.replies s; asks = RState.asks s }
 
 abbrev pub with_process : Process → RState → RState
-with_process p s = record { locals = RState.locals s; process = p; at = RState.at s }
+with_process p s = record { locals = RState.locals s; process = p; at = RState.at s; replies = RState.replies s; asks = RState.asks s }
+
+-- The state at the newest version (#2876).
+abbrev pub at_newest : RState → RState
+at_newest s = record { locals = RState.locals s; process = RState.process s; at = newest (RState.process s); replies = RState.replies s; asks = RState.asks s }
 
 abbrev pub flow_of : Outcome → Flow
 flow_of (ok v) = value v
 flow_of (thrown y) = threw y
 
+-- The state with other replies left for its asks.
+abbrev pub with_asks : List fx.Reply → RState → RState
+with_asks fs s = record { locals = RState.locals s; process = RState.process s; at = RState.at s; replies = RState.replies s; asks = fs }
+
+-- What the state asks its binding (#3844): the next reply, and the state with those left; its process and
+-- locals stay as they were.
+abbrev pub ask_r : fx.Ask → RState → fx.Reply × RState
+ask_r q s = ((rf.ask_left (RState.asks s) (length (heap_of (RState.process s))) q).0,
+  with_asks (rf.ask_left (RState.asks s) (length (heap_of (RState.process s))) q).1 s)
+
+-- `Base.get_world_counter()`: the number of the newest version, asked, as the machine asks it
+-- (`EvalIr.world_m`, `answered`).
+abbrev pub world_r : RState → Flow × RState
+world_r s = (flow_of (fx.world_outcome (ask_r (fx.world (newest (RState.process s))) s).0), (ask_r (fx.world (newest (RState.process s))) s).1)
+
+-- A pointer cast (`rf.cast_asked`, #3380 K2), as the machine's `ptr_called`: its value, or the binding asked
+-- (`ask_r`) at the heap's end, its reply delivered as the machine's `answered` delivers it (`rf.cast_out`).
+abbrev pub cast_r : ptrs.Cast → RState → Flow × RState
+cast_r a s = (flow_of (rf.cast_out ask_r (length (heap_of (RState.process s))) a s).0, (rf.cast_out ask_r (length (heap_of (RState.process s))) a s).1)
+
 -- A builtin applied, as `eval_ir`'s `invoke`: by `Reflect.run_builtin`, its flow and the process after
--- (what it prints, as a write, whether or not it throws; a process operation's definitions, #740).
+-- (what it prints, as a write, whether or not it throws; a process operation's definitions, #740), at the
+-- state's version, as the machine's at its frame's (#3812).
 -- The process, as a part of reval's state (#838): a builtin acts on it alone (`zoom`).
 abbrev pub process_lens : Lens RState Process
 process_lens = record {
@@ -174,8 +208,17 @@ process_lens = record {
   set-set = λ p q s. refl;
 }
 
+-- What the builtin printed is answered by the replies (#3710): a failed write throws its `IOError`, whatever
+-- the builtin gave, and the process keeps all it did, its trace the whole write, as the machine's step
+-- (`told_m`). `Base.get_world_counter()` is an ask (`world_r`), caught first, and then a pointer cast (`cast_r`),
+-- as the machine's `invoked` does.
 abbrev pub invoke_r : List ℕ → List Value → RState → Flow × RState
-invoke_r n vs s = zoom process_lens (λ p. (flow_of (rf.run_builtin n vs p).0, (rf.run_builtin n vs p).1)) s
+invoke_r n vs s = cond (rf.world_ask n vs) (world_r s) (elim (rf.cast_asked (defs_of (RState.process s)) n vs) [
+    | some a ↦ cast_r a s
+    | none ↦ zoom process_lens (λ p.
+        (flow_of (rf.thrown_or (bd.fails_since (RState.replies s) (Process.trace p) (Process.trace (rf.run_builtin (RState.at s) n vs p).1)) (rf.run_builtin (RState.at s) n vs p).0),
+         (rf.run_builtin (RState.at s) n vs p).1)) s
+  ])
 
 -- `!` of a value, as `iter_r` calls it on `===`'s answer. Shut, so that `iter_r`'s proof doesn't unfold the
 -- call, whose tests of a string's candidates are stuck on a value the proof doesn't know (#1735); a proof
@@ -678,11 +721,51 @@ abbrev pub typed_flow : Value → Outcome → Flow
 typed_flow v (ok w) = value v
 typed_flow v (thrown e) = threw e
 
--- A global assigned, if its kind allows it; a typed one, its value converted (`rf.store_typed`, #2351).
+-- A step's state at the newest version if `c` (a binding made, #2876).
+abbrev pub bind_moved : Bool → Flow × RState → Flow × RState
+bind_moved c r = (r.0, cond c (at_newest r.1) r.1)
+
+-- A global assigned, if its kind allows it; a typed one, its value converted (`rf.store_typed`, #2351). A new
+-- binding moves the state to the newest version, as the machine's frame (`ir.after_bind`, #2876).
 abbrev pub store_global : List ℕ → Value → RState → Flow × RState
-store_global x v s = zoom process_lens (λ p. cond (assignable (find x (globals_of p)))
-  (value v, with_globals (assign x v (globals_of p)) p)
-  (typed_flow v (rf.store_typed x v p).0, (rf.store_typed x v p).1)) s
+store_global x v s = bind_moved (fresh_main (RState.at s) x v (RState.process s)) (zoom process_lens (λ p. cond (assignable (find_at (RState.at s) x (globals_of p)))
+  (value v, pr.module_assign 0 x v p)
+  (typed_flow v (rf.store_typed x v p).0, (rf.store_typed x v p).1)) s)
+
+-- `Core.declare_global` on `vs` (#3538), as the machine's `declare_global_m`: `nothing`, the module's binding
+-- declared (`Process.module_declare`); in Base while its source runs, nothing to do; any other call refused.
+abbrev pub declare_vals : List Value → RState → Flow × RState
+declare_vals vs s = elim (declare_args vs) [
+  | some a ↦ (value nothing, with_process (pr.module_declare a.0 a.1 a.2 (RState.process s)) s)
+  | none ↦ cond (base_declare vs (RState.process s)) (value nothing, s) (threw (refused 1503), s)
+]
+
+-- A top-level assignment's declaration (#3538), as lowering's `decl_emit` runs: `Main` read (`global_r`),
+-- `Core.declare_global(Main, :x, true)`, then `latestworld`, the state at the newest version. It takes no
+-- fuel, as the tree evaluator's (`Eval.declare_t`), so that both run the right side at the same fuel.
+abbrev pub declare_r : List ℕ → RCtx → RState → Flow × RState
+declare_r x c s = then_r (global_r (bytes "Main") c s) (λ m s1.
+  then_r (declare_vals (m ∷ symbol x ∷ bool true ∷ []) s1) (λ u s2. (value nothing, at_newest s2)))
+
+-- Statements in order, their values dropped (#3538, layer 5, `Lower.stmts_l`).
+abbrev pub stmts_r : (Res → RState → Flow × RState) → List Res → RState → Flow × RState
+stmts_r go [] s = (value nothing, s)
+stmts_r go (x ∷ xs) s = then_r (go x s) (λ v s1. stmts_r go xs s1)
+
+-- `v`'s value when it isn't a chain, with the declaration `d` where rc2 makes it (`Lower.place_tail_l`): a
+-- block's statements before its last, then its last the same way; a `let`'s first value, then `d`, then
+-- the binding and the body, as `reval` runs them; else `d`, then `v`.
+abbrev pub place_tail_r : (Res → RState → Flow × RState) → (RState → Flow × RState) → Res → RState → Flow × RState
+place_tail_r go d (r_app f a) s = cond (block_head f) (then_r (stmts_r go (rspine f).1 s) (λ u s1. place_tail_r go d a s1))
+  (then_r (d s) (λ u s1. go (r_app f a) s1))
+place_tail_r go d (init k v (block ids body)) s =
+  then_r (then_r (go v s) (λ w s1. then_r (d s1) (λ u s2. (value w, s2)))) (λ w s1. go body (set_local k w (undefine ids s1)))
+place_tail_r go d other s = then_r (d s) (λ u s1. go other s1)
+
+-- `v`'s value, with the declaration `d` where rc2 makes it (`Lower.place_l`): after a chain, which keeps
+-- its value; otherwise `place_tail_r`.
+abbrev pub place_r : (Res → RState → Flow × RState) → (RState → Flow × RState) → Res → RState → Flow × RState
+place_r go d r s = cond (chained r) (then_r (go r s) (λ w s1. then_r (d s1) (λ u s2. (value w, s2)))) (place_tail_r go d r s)
 
 -- ---- Destructuring (#436), in `destructure_node`'s order
 
@@ -748,7 +831,7 @@ reval (suc f) c (r_core x) s = (flow_of (core_name x), s)
 reval (suc f) c (slot k) s = (flow_of (local_r c k s), s)
 reval (suc f) c (global x) s = global_r x c s
 reval (suc f) c (set_slot k v) s = then_r (reval f c v s) (λ w s1. (value w, set_local k w s1))
-reval (suc f) c (set_global x v) s = then_r (reval f c v s) (λ w s1. store_global x w s1)
+reval (suc f) c (set_global x v) s = then_r (place_r (reval f c) (declare_r x c) v s) (λ w s1. store_global x w s1)
 reval (suc f) c (block ids body) s = reval f c body (undefine ids s)
 reval (suc f) c (init k v (block ids body)) s = then_r (reval f c v s) (λ w s1. reval f c body (set_local k w (undefine ids s1)))
 reval (suc f) c (init k v body) s = then_r (reval f c v s) (λ w s1. reval f c body (set_local k w s1))

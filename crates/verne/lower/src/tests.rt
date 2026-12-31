@@ -113,6 +113,11 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
             todo.push(Work::Byte(b' '));
             todo.push(Work::Tree(&p.0));
         }
+        Core::Jump(h, _) => {
+            out.push_byte(b'(');
+            head_text(*h, out);
+            out.push_byte(b')');
+        }
         Core::Head(h) => {
             out.push_byte(b'(');
             head_text(*h, out);
@@ -138,6 +143,7 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
             }
             match at {
                 Core::Head(h) => todo.push(Work::Head(*h)),
+                Core::Jump(h, _) => todo.push(Work::Head(*h)),
                 other => todo.push(Work::Tree(other)),
             }
         }
@@ -284,7 +290,7 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
                     out.push(n);
                 }
                 Some(crate::PType::VaAny) => out.push(b"..."),
-                Some(crate::PType::Va(n)) => {
+                Some(crate::PType::Va(_, n)) => {
                     out.push(b"::");
                     out.push(&curly_text(n));
                     out.push(b"...");
@@ -311,10 +317,14 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
             }
         }
         Core::ModuleBlock => out.push(b"module"),
+        Core::Latest => out.push(b"latestworld"),
+        Core::HeaderJump(_, _) => out.push(b"bad"),
+        Core::LabelBody(_, _) => out.push(b"bad"),
         Core::LabelJump(q, x) => {
             out.push(if *q { b"continue:" } else { b"break:" });
             out.push(x);
         }
+        Core::Unexpanded => out.push(b"unexpanded"),
         Core::SyntaxErr(k) => {
             out.push(b"syntaxerr:");
             (*k as u64).show(out);
@@ -393,12 +403,13 @@ fn a_typed_name_is_declared_then_assigned() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        // `x::T = v` declares `x`'s type, its expression unevaluated, then assigns (#2351, #2080); `global`
-        // and `local` declare the name first. A bare `x::T` stays an expression.
+        // `x::T = v` declares `x`'s type, its expression unevaluated, then assigns (#2351, #2080); `local`
+        // declares the name first, and `global x::T` last, as 1.14 lowers it (#2876). A bare `x::T` stays
+        // an expression.
         expect_that_pure!(log, core_of(b"x::Int = 1"), eq(text("(seq (typed x Int) (= x 1))")));
-        expect_that_pure!(log, core_of(b"global x::Int"), eq(text("(seq (global x) (typed x Int))")));
+        expect_that_pure!(log, core_of(b"global x::Int"), eq(text("(seq (typed x Int) (global x))")));
         expect_that_pure!(log, core_of(b"local x::Int = 1"), eq(text("(seq (local x) (seq (typed x Int) (= x 1)))")));
-        expect_that_pure!(log, core_of(b"global x::Int, y"), eq(text("(seq (seq (global x) (typed x Int)) (global y))")));
+        expect_that_pure!(log, core_of(b"global x::Int, y"), eq(text("(seq (seq (typed x Int) (global x)) (global y))")));
             Ok(())
     }).finish()
 }
@@ -528,7 +539,7 @@ fn where_is_typevars_and_unionalls() -> u8
         expect_that_pure!(log, core_of(b"function error(s::Vararg{Any,N}) where {N}\ns\nend"), eq(text("(method error (tuple s::Any...) (block s))")));
         expect_that_pure!(log, core_of(b"f(x::T, ys::Vararg{Int,N}) where {T, N} = x"),
             eq(text("(where T (call Core.TypeVar :T) (method f (tuple x::T ys::Int...) (block x)))")));
-        expect_that_pure!(log, core_of(b"f(::Vararg{Int,N}) where N = 1"), eq(text("(method f (tuple #unused#2::Int...) (block 1))")));
+        expect_that_pure!(log, core_of(b"f(::Vararg{Int,N}) where N = 1"), eq(text("(method f (tuple \u{ff}#unused#2::Int...) (block 1))")));
         expect_that_pure!(log, core_of(b"f(ys::Vararg{Int,N}) where N = N"),
             eq(text("(where N (call Core.TypeVar :N) (method f (tuple bad) (block N)))")));
         expect_that_pure!(log, core_of(b"f(x::NTuple{N,Int}, ys::Vararg{Int,N}) where N = x"),
@@ -906,12 +917,25 @@ pub(crate) fn curly_text(ns: &[crate::TNode]) -> Vec<u8> {
                 st.push(x.clone());
                 continue;
             }
+            crate::TNode::Slot(k) => {
+                let mut t = Text::new();
+                t.push(b"slot ");
+                t.push_decimal(*k as u64);
+                st.push(t.bytes().to_vec());
+                continue;
+            }
             crate::TNode::Lit(l) => {
                 st.push(lit_text(l));
                 continue;
             }
             crate::TNode::Sym(x) => {
                 let mut t = b":".to_vec();
+                t.extend_from_slice(x);
+                st.push(t);
+                continue;
+            }
+            crate::TNode::TopRef(x) => {
+                let mut t = b"Base.".to_vec();
                 t.extend_from_slice(x);
                 st.push(t);
                 continue;
@@ -1038,7 +1062,8 @@ fn intrinsic_paths_are_their_names() -> u8
         expect_that_pure!(log, core_of(b"f = Base.muladd_float"), eq(text("(= f Core.muladd_float)")));
         // An intrinsic eval doesn't run, another module, a name that isn't one, and `Core.x` itself.
         // A callee that is such a path is evaluated first, bound to `#callee` (#1659), and still refused.
-        expect_that_pure!(log, core_of(b"Core.Intrinsics.pointerref(a, b)"), eq(text("(ssa #callee (Dot (Dot Core :Intrinsics) :pointerref) (call #callee a b))")));
+        expect_that_pure!(log, core_of(b"Core.Intrinsics.atomic_pointerref(a, b)"), eq(text("(ssa #callee (Dot (Dot Core :Intrinsics) :atomic_pointerref) (call #callee a b))")));
+        expect_that_pure!(log, core_of(b"Core.Intrinsics.pointerref(a, b)"), eq(text("(call Core.pointerref a b)")));
         expect_that_pure!(log, core_of(b"Core.Intrinsics.add_int(a, b)"), eq(text("(call Core.add_int a b)")));
         expect_that_pure!(log, core_of(b"Main.add_float"), eq(text("(Dot Main :add_float)")));
         expect_that_pure!(log, core_of(b"Core.add_float"), eq(text("(Dot Core :add_float)")));
