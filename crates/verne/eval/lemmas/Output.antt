@@ -1,0 +1,131 @@
+-- The trace contains the whole write even if only some bytes got out.
+-- Follow the binding state to compare the bytes it reports accepting.
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌-◌, ◌^◌
+from std.List use List, [], ◌∷◌, ◌++◌, IsPrefix, append-nil
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Interning use Prefix, prefix-refl, prefix-trans
+from Rattle.facts.specs.Lemmas.State use done, stop, Step
+from Rattle.eval.specs.Binding use Wrote, wrote, failed, tell_all
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Event, Process, write, stdout
+from Rattle.eval.specs.Foreign use Ask, call, alloc, world, resolve, address
+from std.Bool use Bool, true, false, cond
+from native.Bool use ltb
+from Rattle.base.specs use Exception, unsupported
+from Rattle.eval.specs.Store use bodies_of, with_bodies
+from Rattle.eval.specs.EvalIr use
+    Answers, State, Pending, Machine, Suspended, going, stopped, code_at, stmt_at, s_step,
+    Control, Asked, ask_new, ask_call, ask_world, ask_resolve, ask_address, grant, alloc_of, heap_end, Dest,
+    told_m, trace_m, quiet_m, answered, turn, s_go, s_run_with, weight, entry, eval_ir_in_under
+from Rattle.eval.specs.Lemmas.Agree use walk-run, s_eval_ir_in_under-agrees
+from Rattle.eval.specs.Lemmas.Limits use Fuel, Callers, empty, active, machine-until
+
+abbrev pub accepted : Event → Wrote → List ℕ
+accepted (write stdout bs) wrote = bs
+accepted (write stdout bs) (failed part c) = part
+accepted e w = []
+
+-- Read stdout from the binding. Foreign requests leave it alone and
+-- each event appends just what the binding reports, even on failure.
+abbrev pub Records : {S : Type 0} → Answers S → (S → List ℕ) → Type 0
+Records {S} fa out = ((s : S) (q : Ask) → out (fa.0 s q).1 ≡ out s) ×
+  ((s : S) (e : Event) → out (fa.1 s e).1 ≡ out s ++ accepted e (fa.1 s e).0)
+
+-- Any model can keep this log alongside its own state. Neither answer
+-- function reads the log.
+abbrev pub recording : {S : Type 0} → Answers S → Answers (S × List ℕ)
+recording fa = (λ s q. ((fa.0 s.0 q).0, ((fa.0 s.0 q).1, s.1)),
+  λ s e. let a = fa.1 s.0 e in (a.0, (a.1, s.1 ++ accepted e a.0)))
+
+pub records : {S : Type 0} (fa : Answers S) → Records (recording fa) (λ s. s.1)
+records fa = (λ s q. refl, λ s e. refl)
+
+mod _ {S : Type 0} (fa : Answers S) (out : S → List ℕ) (keeps : Records fa out) where
+  tells : (s : S) (es : List Event) → Prefix (out s) (out (tell_all fa.1 s es).1)
+  unfolding tell_all
+  tells s [] = prefix-refl (out s)
+  tells s (e ∷ es) =
+    let a = fa.1 s e in
+    prefix-trans (out s) (out a.1) (out (tell_all fa.1 a.1 es).1)
+      (accepted e a.0, keeps.1 s e) (tells a.1 es)
+
+  -- What a step asks leaves the bytes alone, whichever ask it is; an allocation past 32-bit handles asks nothing.
+  asks : (q : Asked) (d : Dest) (ms : Machine × S) → out (answered fa q d ms).1.1 ≡ out ms.1
+  asks (ask_new c) d ms = elim (ltb (heap_end ms.0) (2 ^ 32)) as (λ b. out (cond {A = Step Exception Control × (Machine × S)} b
+      ((grant c d (fa.0 ms.1 (alloc (alloc_of c))).0 ms.0).0,
+        ((grant c d (fa.0 ms.1 (alloc (alloc_of c))).0 ms.0).1, (fa.0 ms.1 (alloc (alloc_of c))).1))
+      (stop unsupported, ms)).1.1 ≡ out ms.1) [
+    | true ↦ keeps.0 ms.1 (alloc (alloc_of c))
+    | false ↦ refl
+  ]
+  asks (ask_call q) d ms = keeps.0 ms.1 (call q)
+  asks (ask_world v) d ms = keeps.0 ms.1 (world v)
+  asks (ask_resolve k n) d ms = keeps.0 ms.1 (resolve k)
+  asks (ask_address b c o) d ms = keeps.0 ms.1 (address c)
+
+  one : (l : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S) →
+    Prefix (out s) (out (turn fa l ci bs st s).1)
+  unfolding told_m
+  one l ci bs st s =
+    let goal = Prefix (out s) (out (turn fa l ci bs st s).1) in
+    let m = State.m st in
+    let i = State.pc st in
+    let same = prefix-refl (out s) in
+    elim (State.pending st) as (λ o. State.pending st ≡ o → goal) [
+      | some p ↦ λ ep.
+          let q = Pending.request p in
+          let r = answered fa q (Pending.dest p) (m, s) in
+          elim r.0 as (λ z. r.0 ≡ z → goal) [
+            | done c ↦ λ e. rw (ep, e, asks q (Pending.dest p) (m, s)) same
+            | stop y ↦ λ e. rw (ep, e, asks q (Pending.dest p) (m, s)) same
+          ] refl
+      | none ↦ λ ep. elim (State.fuel st) as (λ n. State.fuel st ≡ n → goal) [
+          | zero ↦ λ ef. rw (ep, ef) same
+          | suc f ↦ λ ef. elim (code_at ci bs (State.code st)) as (λ o. code_at ci bs (State.code st) ≡ o → goal) [
+              | none ↦ λ ec. rw (ep, ef, ec) same
+              | some c ↦ λ ec. elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → goal) [
+                  | none ↦ λ ei. rw (ep, ef, ec, ei) same
+                  | some a ↦ λ ei. rw (ep, ef, ec, ei) (tells s (trace_m (s_step bs c i a (quiet_m m)).1))
+                ] refl
+            ] refl
+        ] refl
+    ] refl
+
+  grows : (n l : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S) →
+    Prefix (out s) (out (s_go fa n l ci bs st s).1.1)
+  grows zero l ci bs st s = prefix-refl (out s)
+  grows (suc n) l ci bs st s =
+    let t = turn fa l ci bs st s in
+    let first = one l ci bs st s in
+    elim t.0 as (λ z. t.0 ≡ z → Prefix (out s) (out (s_go fa (suc n) l ci bs st s).1.1)) [
+      | stopped r m ↦ λ e. rw e first
+      | going u ↦ λ e. rw e (prefix-trans (out s) (out t.1) (out (s_go fa n l ci bs u t.1).1.1)
+          first (grows n l ci bs u t.1))
+    ] refl
+
+  -- At a limit the larger run passes through the smaller binding state.
+  -- All turns after that point can only append to its stdout.
+  pub machine-output : (d l h : ℕ) (ci : Code) (bs : Option (List Code)) (cs ds : List Suspended)
+      (k i f g : ℕ) (m : Machine) (p : Option Pending) (s : S) → l ≤ h → Fuel d f g → Callers d cs ds →
+      IsPrefix (out (s_run_with fa l ci bs (active k i f m cs p) s).1.1)
+               (out (s_run_with fa h ci bs (active k i g m ds p) s).1.1)
+  machine-output d l h ci bs cs ds k i f g m p s le fuel t =
+    let a = active k i f m cs p in
+    let b = active k i g m ds p in
+    let r = (s_run_with fa l ci bs a s).1.1 in
+    elim (machine-until fa d l h ci bs cs ds k i f g m p s le fuel t) [
+      | inl eq ↦ ([], append-nil (out r) ∙ ap (λ z. out z.1.1) eq)
+      | inr cut ↦
+          let w = cut.1 in
+          let tail = grows (weight h w.1) h ci bs w.1 r in
+          let split = walk-run fa w.0 h ci bs b w.1 s r w.2 in
+          (tail.0, sym (ap (λ z. out z.1.1) split ∙ tail.1))
+    ]
+
+  pub eval_ir_in_under-output : (l h f g : ℕ) (ci : Code) (p : Process) (s : S) → l ≤ h → f ≤ g →
+      IsPrefix (out (eval_ir_in_under l fa f ci p s).2) (out (eval_ir_in_under h fa g ci p s).2)
+  eval_ir_in_under-output l h f g ci p s le fg =
+    rw (← s_eval_ir_in_under-agrees l fa f ci p s, ← s_eval_ir_in_under-agrees h fa g ci p s)
+      (machine-output (g - f) l h ci (bodies_of p) [] [] 0 1 f g (entry ci (with_bodies none p)) none s le (fg, omega) empty)
