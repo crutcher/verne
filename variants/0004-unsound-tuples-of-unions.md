@@ -31,4 +31,4 @@ enumeration of the left's union choices stops early once a variable is seen more
 
 `is_sub` distributes the unions through the tuple into atoms and asks that each be covered, so it
 answers false. It is proved sound and complete for set inclusion (`lemmas/Atoms.antt`).
-`crates/verne/types/src/subtype/tests.rt` holds the case.
+`crates/verne/types/tests/src/subtype_tests.rt` holds the case.
