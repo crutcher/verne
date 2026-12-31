@@ -860,6 +860,12 @@ What a program computes is valid (eval's `ValidP`): no value in it carries a pri
 | `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
 | `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
 
+## A program run with a pass (`lemmas/WithPass.antt`, #4391)
+
+`rest_by (one_by T hs fuel)` is `go_rest_h hs` with the code of each statement and of each method body changed by `T`
+before it runs; later statements are lowered with the bodies as they were. It is a definition for theorems. `rest-same`:
+where `T` changes nothing, it is `go_rest_h`.
+
 ## Whether a program never binds a name (`never_binds.rt`, #4386)
 
 `never_binds(x, fuel, top, p, env)` runs the program `top` once from process `p`, its output dropped, and says `true` only if

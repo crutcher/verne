@@ -297,6 +297,18 @@ The same for all that a process may call, as a check of its table that calls kee
 | `declared-kept` | A step that adds types and defines nothing else keeps it. |
 | `call-ints` | **A call of a function that isn't a builtin's, from a valid machine whose methods pass, gives an `int` in each such slot** of the body that it enters (`Ints`). |
 
+## Exported lemmas (`lemmas/CallsLand.antt`, `ReadAtVersion.antt`, #4391)
+
+Two more facts about a whole process, each a check that computes and that a step keeps which only adds types.
+
+| Name | Says |
+|---|---|
+| `calls_land F bs fs p` | The check: each method in `p`'s table whose body `F` refuses has a signature that no call of a function declared at one of `fs` with `Int64` arguments meets (types' `head_apart`). |
+| `call-lands` | **A call of such a function with `Int64` arguments enters a body that `F` accepts**, whatever else the table has (`LandsIn`). |
+| `land-kept` | A step that adds types and defines nothing else keeps the check. |
+| `falls w n p` | The check: at version `w`, Main's name `n` has no binding of its own and reads as Base's. |
+| `falls-kept`, `falls-reads`, `base-seen` | It is kept, and what the name then reads. |
+
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
 What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.

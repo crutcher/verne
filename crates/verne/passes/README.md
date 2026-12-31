@@ -124,13 +124,14 @@ block starts with nothing known. The call goes first; what it read is unused the
 | `unused-local-ints-passes` (`lemmas/UnusedInts.antt`) | With nothing taken for granted, `Passes` holds for every program. `y = 3` and then an unused `Base.:+(y, 1)`: it goes, also in a loop. |
 | `calm-passes` | With Main's `+`, `Passes` holds for a program whose main code only acts on its frame, but for `+` of known `Int64`s, if nothing binds Main's `+` at the start (`Unbound`; `unbound-begins`: a run starts so). `let; y = 3; y + 1; y; end` is one, with no premise left: `calm-example`. |
 | `unused-ints-passes` | With any `g`, for a property `J` that every step keeps and that makes `g` true: Main's `+` reads as Base's (`Reads`), and each call gives an `Int64` in the places that the body names (`Fills`). |
-| `int-args-passes` (`lemmas/IntArgs.antt`) | **With `Int64` parameters**, `Passes` holds for a program that acts on its frame, adds known `Int64`s and calls its own functions, where each method of a body declares `Int64` at the places that the body takes for granted (`ints_declared`, a check). Asked of the start: a valid process (`ValidP`), nothing that binds Main's `+`, and the readings that say which globals are functions; of the calls, that each enters such a body (`Lands`). |
-| `f-passes` (`lemmas/IntArgsExample.antt`) | `f(x::Int64) = (x + 1; x)`, then `f(1)`, on any host, with no premise left: `f` is defined by eval's own steps from `start`. |
+| `int-args-passes` (`lemmas/IntArgs.antt`) | **With `Int64` parameters**, `Passes` holds for a program that acts on its frame, adds known `Int64`s and calls its own functions, where each method of a body declares `Int64` at the places that the body takes for granted (`ints_declared`, a check). Asked of the start (`Ready`): a valid process (`ValidP`), and four checks that compute: which globals are functions (`reads_all`), that Main's `+` falls to Base's (`falls`), `ints_declared`, and that a method with any other body is for another function (`calls_land`). The process may have Base's source files. |
+| `int-args-exact` | The same of one run through any answers at all: how it ends, the process and the answers' state after it are equal. |
+| `f-passes` (`lemmas/IntArgsExample.antt`) | `f(x::Int64) = (x + 1; x)`, then `f(1)`, on any host, with no premise left: `f` is defined by eval's own steps from `start`. cli's `same-run` (`lemmas/UnusedSum.antt`) is the same program as the binary runs it, from its source text and with the prelude. |
 | `ints-kept` (`lemmas/Ints.antt`) | Every step keeps the table's property (`Here`), whatever it calls. |
 
-**Open:** `Lands` for a process that has Base's source files: a call of `f` never enters a method whose callee is
-another function's type. And statements beyond `simple`: for these, that every step only adds types, and that no
-step binds Main's `+` (#4036).
+**Open:** statements beyond `simple`: for these, that every step only adds types, and that no step binds Main's `+`
+(#4036). And calls with other arguments than `Int64`s: a method whose signature has type variables is ruled out by its
+first column for those alone (types' `call-nodes`).
 
 ## What is proved, and what is open
 

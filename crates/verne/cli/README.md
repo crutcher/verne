@@ -55,6 +55,11 @@ proving them doesn't prove the crate again (#4282).
   values are valid (`hosted-program`, #4391); and a program leaves a name that it doesn't write as Base's
   process has it, if `never_binds` says yes (`means-leaves`, #4386). `tests/` asks it of `+` and
   `y = 1; f(x::Int64) = (x + 1; x); println(f(y))`, and of programs that it refuses.
+- **A program does the same without its unused sum** (`lemmas/UnusedSum.antt`, #4391): `f(x::Int64) = (x + 1; x)`, then
+  `f(1)`, from its source text, as the binary runs it. With `passes`' `unused-ints` between lowering and the evaluator
+  `f`'s body has no `x + 1` (`sum-goes`), and the session's effects, its report and its status are the same (`same-run`),
+  whatever is told them; no premise is left. The binary runs no such pass yet: `ran_by` is a definition, and
+  `lower`'s `rest-same` says that it is the binary's run where the pass changes nothing.
 - **Proofs:** `interpret` is proved equal to `specs.interpret`, its ending and its output, through
   the layer equations in `proofs/Run.antt`. Four planted bugs were refused: a warning taken for an
   error, a size bound off by one, no `Expr` taken for too large, and another parser depth. Four more
