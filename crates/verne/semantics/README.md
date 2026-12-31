@@ -1,14 +1,16 @@
 # semantics: one structure specifying a run's semantics, with Verne's own resource limits, set per target
 
 Verne is total, so wherever Julia nests or recurses until its native stack runs out, or loops without
-end, Verne needs a bound. `Limits` holds every such bound (RFC 12, #1248): the parser's depth, a type's
-nesting, the call depth, a run's fuel, and the stack the host gives the program. A profile gives their
+end, Verne needs a bound. `Limits` holds the main ones ([RFC 12](../../../docs/frontier/rfcs/12-limits-and-profiles.md), #1248; it lists the others): the parser's depth, a type's
+nesting, the call depth, a run's fuel, and the stack the host gives the program. Memory isn't one of them: "out of
+memory" is the binding's reply to an allocation (ADR 0010, case 0004). A profile gives their
 values for one target: `cli()` for the `verne` binary, `difftest()` for the differential drivers, and
-`testing()` for the test runners. Its consumers take their bounds from a profile (#1251, #1252).
+`testing()` for the test runners. Its consumers take their bounds from a profile (#1251, #1252), with two exceptions
+(see Pitfalls).
 
 `Semantics` (#1688, in module `profile` and at the crate's root) is one structure specifying runtime semantics: `Limits` as its resource part,
 and the switches a host chooses before a run: the evaluator root (`Root`, recursion or machine, #921),
-RFC 13's tail calls (`Tail`: on or off, and how many dropped calls a frame records), and the platform a run answers as (`Platform`,
+RFC 13's tail calls (`Tail`: on or off, and how many dropped calls a frame records; nothing reads it yet, #1697), and the platform a run answers as (`Platform`,
 ADR 0010: whose binding answers a program's foreign calls; only the reference platform for now). Each profile is a `Semantics` too, with ADR 0008's
 reference profile, `profile::reference()`, pinning the values that must match Julia.
 
@@ -32,10 +34,10 @@ for test generators' bounds (`MAX_LIMBS`, `TUPLE_DEPTH`).
 | `profile::cli()`, `difftest()`, `testing()`, `reference()` | The profiles as `Semantics` values. Each proves its bounds are its namesake's `Limits` profile, unchanged, that tail calls are off, and that it answers as the reference platform; each runs the recursion. What a host does with a run's effects is the binding it gives the run (eval's `Env`, #2415), not a profile's switch. `reference` is ADR 0008's reference profile: the drivers' bounds, tail calls off; its root is free, as the roots agree |
 | `profile::TAIL_KEEP` | RFC 13's K, the dropped calls a frame records: 5, as MIT Scheme keeps 5 reductions a subproblem |
 | `CALL_FRAME_BYTES`, `PARSE_LEVEL_BYTES` | The stack a waiting call takes, at most, 4 KB (measured at about 2.3 KB), and a level of the parser's recursion, 512 bytes (measured at 230) (#1254) |
-| (values) | `cli` covers Julia 1.14.0-rc1's working range on its 1 GiB stack (#1254): 400,000 parser levels (about 14,800 levels of nesting, where Julia's parser overflows near 9,675 on 8 MiB) and 200,000 calls (Julia runs past 150,000). Its fuel is 2^62 steps a statement, which no run spends (RFC 02, #921): a program that never ends runs until it is stopped, as in Julia, and `verne` writes what it does as it runs, each write before the program's next step, on either evaluator (#921). A deep recursion now meets `call_depth` (`StackOverflowError`) where it used to run out of fuel near 100,000 calls. `difftest` and `testing` keep 2,000 and 100,000: their programs run on 1 GiB stacks too, and don't nest deeper. |
+| (values) | `cli` was sized from trials with Julia 1.14.0-rc1, on its 1 GiB stack (#1254): 400,000 parser levels (about 14,800 levels of nesting, where Julia's parser overflows near 9,675 on 8 MiB) and 200,000 calls (rc1 runs past 150,000; rc2 finishes 250,000, so `cli` doesn't cover all that Julia runs, RFC 12). Its fuel is 2^62 steps a statement, which no run spends (RFC 02, #921): a program that never ends runs until it is stopped, as in Julia, and `verne` writes what it does as it runs, each write before the program's next step, on either evaluator (#921). A deep recursion now meets `call_depth` (`StackOverflowError`) where it used to run out of fuel near 100,000 calls. `difftest` and `testing` keep 2,000 and 100,000: their programs run on 1 GiB stacks too, and don't nest deeper. |
 
-The values started as the constants they gathered; #1254 set `cli`'s to cover Julia 1.14.0-rc1's working
-range on its target.
+The values started as the constants they gathered; #1254 set `cli`'s from trials with Julia 1.14.0-rc1 on its
+target.
 
 ## How it is checked
 
@@ -46,4 +48,9 @@ range on its target.
 
 ## Pitfalls
 
-None recorded yet.
+- **Two bounds are `cli`'s, whatever profile the host runs** (#1727): the nesting of types in `lower`, and the call
+  depth of the evaluator's entries without `_under`.
+- **Changing `stack_bytes` doesn't change the stack.** Its size is written out as `1 << 30` where the threads start: in
+  the `verne` binary, twice in `cli`, and in `lower`'s driver. `fits` speaks about the field.
+- **`fits` rests on two measured sizes,** 512 bytes for a parser level and 4,096 for a call, not on a proof about native
+  frames (#1254).
