@@ -51,6 +51,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { crateDirs } from "../lib/crate_dirs.ts";
 import { type Crate, crates as packages } from "../lib/crate_size.ts";
+import { pyRepr, pySuffix as suffix } from "../lib/pyrepr.ts";
 import { comparePaths, pyStrip, ROOT, SPACE, splitLines, walk, WORD } from "../lib/toolkit.ts";
 
 /** The order of strength, strongest first. */
@@ -76,29 +77,7 @@ const universal = (text: string) => text.replace(/\r\n?/g, "\n");
 /** A file's text as Python's `read_text(errors="replace")` gives it. */
 const readText = (path: string) => universal(readFileSync(path, "utf8"));
 
-/** `Path.suffix`: from the name's last dot, unless the dot starts or ends it. */
-function suffix(name: string): string {
-  const i = name.lastIndexOf(".");
-  return i > 0 && i < name.length - 1 ? name.slice(i) : "";
-}
-
 const isFile = (path: string) => statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
-
-/** Python's `repr` of a string: what the column check's message shows. */
-export function pyRepr(s: string): string {
-  const quote = s.includes("'") && !s.includes('"') ? '"' : "'";
-  let out = quote;
-  for (const ch of s) {
-    const c = ch.codePointAt(0) ?? 0;
-    if (ch === "\\" || ch === quote) out += `\\${ch}`;
-    else if (ch === "\n") out += "\\n";
-    else if (ch === "\r") out += "\\r";
-    else if (ch === "\t") out += "\\t";
-    else if (c < 0x20 || (c >= 0x7f && c < 0xa0)) out += `\\x${c.toString(16).padStart(2, "0")}`;
-    else out += ch;
-  }
-  return out + quote;
-}
 
 export interface Claim {
   id: string;
