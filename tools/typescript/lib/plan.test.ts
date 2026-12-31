@@ -16,7 +16,8 @@ const edges = (more: Partial<WeakEdges> = {}): WeakEdges => ({
 
 test("the repository's weak edges file parses", () => {
   const e = parseEdges(readFileSync(new URL("../../../docs/weak_edges.json", import.meta.url), "utf8"));
-  expect(e.radii[0]!.barrier).toBe(3379);
+  for (const r of e.radii) expect(Object.keys(r.areas).length).toBeGreaterThan(0);  // which barrier is plan data: it changes with the directed change
+  for (const c of e.collisions) expect(c.issues.length).toBeGreaterThan(1);
   expect(e.payback.horizon_days).toBe(4);
   expect(e.spill_half_life_days).toBe(3);
   expect(e.couplings.length).toBeGreaterThan(0);
