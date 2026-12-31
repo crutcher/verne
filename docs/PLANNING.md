@@ -152,6 +152,11 @@ because a JIT would consume what the optimizers do: the analyses and the facts k
   Rank, which the planner's pass 2 starts from.
 - **Proofs that hold space are tier 1; proving a particular transform is tier 2,** ranked with the
   transform.
+- **Tail-call optimization is downstream of coverage** (the maintainer, 2026-12-30: "tail call optim
+  is downstream of coverage of julia features; we work it in where we can"). The tail move on the
+  machine and its option (#1697 to #1699, and #4054's tail layers) are tier 2, taken where they
+  fit beside coverage work and never ahead of it by rule. What tier 1 keeps is the proof that holds
+  the space: the recursion against the machine (tail-sim).
 - Wrong-answer fixes for code already on `main` still outrank all three tiers.
 
 ### Two passes
