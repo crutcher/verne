@@ -1,5 +1,5 @@
 -- The pseudo-main (#313): everything `verne FILE` does, as a list of effects at the OS boundary,
--- from its arguments and what reading the file gave: `session`. The code gives them a little at a time, so
+-- from its arguments and what reading the file gave: `session_h`, through a host (#3686). The code gives them a little at a time, so
 -- that they are performed as the program runs (#921): `open` is a stage with all of them left to do, and
 -- `step_to` tells the next few to the host's binding and gives the stage that has the rest (`Gave`). Neither does IO, so these effects are all that
 -- it does; the binary's `main` only reads the arguments and the file, and performs the effects in order.
@@ -36,11 +36,14 @@ use Rattle.lower.specs.Run as rn
 use Rattle.lower.specs.RunWith as rnw
 from Rattle.platform.specs use reply as reference_reply, binds as reference_binds
 use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Binding as bd
 use Rattle.eval.specs.Process as pr
 use Rattle.ast.specs as a
 use Rattle.cli.specs.Lines as ln
-from Rattle.base.specs use Value, Exception, nothing, str, str_of, refused, ok, thrown, error_exception
+from Rattle.base.specs use Value, Exception, nothing, str, str_of, refused, ok, thrown, error_exception, undef_var_error, too_new_scope, too_new_shown
+use Rattle.eval.specs.Store as st
 from native.Bool use leb
+from Rattle.eval.specs.EvalIr use Machine, State as MState
 
 -- verne's own error line, and status 1.
 abbrev pub fail : List ℕ → List Effect
@@ -185,6 +188,27 @@ back_in fa go s w ws v q = elim (Waiting.pkg w) [
     ]
 ]
 
+-- ---- A version's number, as the error that names it is shown (#3540 B1)
+
+-- Version `v`'s number, asked of the binding `fa` from state `s`: its `number` reply, else none.
+abbrev pub numbered : {S : Type 0} → fx.Answer S → S → ℕ → Option ℕ × S
+numbered fa s v = (fx.number_of (fa s (fx.world v)).0, (fa s (fx.world v)).1)
+
+-- A "may be too new" error of name `n` in module `m`, shown at the two numbers the binding gave; a reply that
+-- is no number refused (R4833), as eval refuses one to `Base.get_world_counter()`.
+abbrev pub too_new_ending : List ℕ → List ℕ → Option ℕ → Option ℕ → Ending
+too_new_ending n m (some a) (some b) = finished (thrown (undef_var_error n (too_new_shown m a b)))
+too_new_ending n m x y = finished (thrown (refused fx.NOT_A_NUMBER))
+
+-- How a file's run ended, as it is shown at current version `c`: a "may be too new" error's version, the
+-- read's (rc2's `ex.world`), then `c`, asked of the binding in that order (rc2's `UndefVarError_hint` reads
+-- the current world as it prints; the versions are Verne's, and the binding numbers them, #3696). Any other
+-- ending as it is.
+abbrev pub world_shown : {S : Type 0} → fx.Answer S → S → ℕ → Ending → Ending × S
+world_shown fa s c (finished (thrown (undef_var_error n (too_new_scope m v)))) =
+  (too_new_ending n m (numbered fa s v).0 (numbered fa (numbered fa s v).1 c).0, (numbered fa (numbered fa s v).1 c).1)
+world_shown fa s c e = (e, s)
+
 -- File `f`, at child `k`, ended with `e` in process `q`: with no file waiting, its report; else a value
 -- goes on in the file that loaded it (`back_in`), and any other ending is reported, chained.
 abbrev pub ended : {S : Type 0} → fx.Answer S → Next S → S → File → List Waiting → Ending → Process → ℕ → List Effect
@@ -193,6 +217,10 @@ ended fa go s f (w ∷ ws) e q k = elim (value_of e) [
   | some v ↦ back_in fa go s w ws v q
   | none ↦ report_in f (w ∷ ws) e k
 ]
+
+-- `ended`, the ending as it is shown at the newest version of the process it ended in (`world_shown`).
+abbrev pub ended_shown : {S : Type 0} → fx.Answer S → Next S → S → File → List Waiting → Ending → Process → ℕ → List Effect
+ended_shown fa go s f ws e q k = ended fa go (world_shown fa s (st.newest q) e).1 f ws (world_shown fa s (st.newest q) e).0 q k
 
 -- ---- `@__FILE__`, `@__DIR__` and `@__LINE__` (#2355, layers 4a and 4b)
 
@@ -278,7 +306,7 @@ served fa go s w ws full p =
 -- next include, then the end, or the include served.
 abbrev pub on_until : {S : Type 0} → fx.Answer S → Next S → S → File → List Waiting → rn.Until → List Effect
 on_until fa go s f ws (rn.ran_to x q k) =
-  effects_of (File.sh f) (File.src f) (Process.trace q) ++ ended fa go s f ws (ending_at (File.broken f) x) (pr.quiet_p q) k
+  effects_of (File.sh f) (File.src f) (Process.trace q) ++ ended_shown fa go s f ws (ending_at (File.broken f) x) (pr.quiet_p q) k
 on_until fa go s f ws (rn.asks l v k es rest p) =
   effects_of (File.sh f) (File.src f) (Process.trace p)
     ++ served fa go s (waiting_for f l k es rest p) ws (load_path f l) (load_process l (pr.quiet_p p))
@@ -292,19 +320,6 @@ loaded fa (suc b) s f ws u = on_until fa (λ s2 f2 ws2 u2. loaded fa b s2 f2 ws2
 abbrev pub next : {S : Type 0} → fx.Answer S → ℕ → Next S
 next fa zero = λ s2 f2 ws2 u2. too_many
 next fa (suc b) = λ s2 f2 ws2 u2. loaded fa b s2 f2 ws2 u2
-
--- A file run, from the binding's state `s`: what it did, in order, then the ending's report, then the
--- status; each `include` served through the binding on the way. The file is `full` where Julia writes its
--- whole path, and `sh` where it writes the home directory as `~` (the warning's location and the stack
--- frame, #487). Its `using`s load packages from the stdlib directory `lib` (#2355, layer 6b).
-abbrev pub ran : {S : Type 0} → fx.Answer S → S → List ℕ → List ℕ → List ℕ → List ℕ → List Effect
-ran fa s lib full sh src =
-  cond (leb 1152921504606846976 (length src)) (report_at full sh src [] too_large none)
-    (elim (Prepared.program (prepared src)) [
-      | none ↦ report_at full sh src [] syntax_error (Prepared.error (prepared src))
-      | some x ↦ on_w (loaded fa budget) (record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
-          error = Prepared.error (prepared src); lib = lib }) [] (rnw.go_rest_w fa true fuel nothing 0 (a.spine (with_file full src x)).1 base_process s)
-    ])
 
 -- Whether an argument chooses the evaluator (#1566): `--machine`, or `--recursion` (the default).
 abbrev pub is_root_option : List ℕ → Bool
@@ -344,27 +359,6 @@ wanted_at k args cwd = cond (ltb k (length args)) (cond (valid_text (get_or args
 -- The file the arguments name: the first after the program's and its option, if any.
 abbrev pub wanted_file : List (List ℕ) → Option (List ℕ) → Option (List ℕ)
 wanted_file args cwd = wanted_at (file_at args) args cwd
-
--- A run of the resolved file: what reading it gave, and the file named by its resolved path.
-abbrev pub ran_read : {S : Type 0} → fx.Answer S → S → List ℕ → List ℕ → List ℕ → Option (List ℕ) → List Effect
-ran_read fa s lib full sh read = elim read [ | none ↦ fail (bytes "can't read the file") | some src ↦ ran fa s lib full sh src ]
-
--- The run of the file that argument `k` names. `tags` is what the binary found walking the resolved
--- path's prefixes (`Paths.shown`): which, if any, is the home directory.
-abbrev pub session_at : {S : Type 0} → fx.Answer S → S → List ℕ → ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → List Effect
-session_at fa s lib k args cwd tags read =
-    cond (not (ltb k (length args))) (fail usage)
-      (cond (not (valid_text (get_or args k []))) (fail (bytes "the path isn't UTF-8"))
-        (elim (resolve cwd (get_or args k [])) [
-          | none ↦ fail (bytes "can't find the working directory")
-          | some full ↦ ran_read fa s lib full (shown tags full) read
-        ]))
-
-abbrev pub session : {S : Type 0} → fx.Answer S → S → List ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → List Effect
-session fa s lib args cwd tags read =
-    cond (ltb (length args) 1) (Exit 2 ∷ [])
-      (cond (is_help (get_or args 1 [])) (Write 1 help ∷ Exit 0 ∷ [])
-        (session_at fa s lib (file_at args) args cwd tags read))
 
 -- ---- The binding of a host that reads files itself (#2355)
 
@@ -452,3 +446,260 @@ left fa s (some st) = left_of fa s st
 -- had from `h0` to `h`, and what was left to do, `l`, is `t`, then what is left, `l2`.
 abbrev pub Gave : {H : Type 0} → (H → Effect → H) → H → H → List Effect → List Effect → Type 0
 Gave f h0 h l l2 = (t : List Effect) × (h ≡ foldl f h0 t) × (l ≡ t ++ l2)
+
+-- ---- Through a host (#3686, option B of #3370)
+--
+-- The session above runs each program through a foreign binding alone (`rnw.whole_in_w`, lowering's `kept`
+-- host), every event left in the trace and listed. Here it runs through any of lowering's hosts (`rnw.Host`),
+-- one told each event as it is made included, and gives the host's state at its end with what it lists
+-- (`Out`): a told effect lives in the host's state, not in the list. At a foreign binding alone (`alone`)
+-- it is the session above, with the same list (`proofs/Alone.antt`).
+
+-- A session's host: lowering's host (its foreign binding's replies, and what it hears where lowering hands
+-- events on), how its state is pointed at the file a program runs in (a told binding renders a run's events
+-- against the file's names), and what it does with the effects the session itself makes (its end's report,
+-- and events left in a trace): the ones it lists, and its state after.
+pub record Host (S : Type 0) : Type 0 where
+  pub lower : rnw.Host S
+  pub at : File → S → S
+  pub emit : List Effect → S → List Effect × S
+
+-- What a session does through a host: the effects it lists, and the host's state at its end.
+abbrev pub Out : Type 0 → Type 0
+Out S = List Effect × S
+
+-- Effects `es` listed before what a session through a host gives: what the code has written out, then
+-- what the stage it gives has left.
+abbrev pub ahead : {S : Type 0} → List Effect → Out S → Out S
+ahead es o = (es ++ o.0, o.1)
+
+-- A foreign binding alone (lowering's `kept`): it hears nothing, needs no file, and every effect is listed.
+abbrev pub alone : {S : Type 0} → fx.Answer S → Host S
+alone fa = record { lower = rnw.kept fa; at = λ f s. s; emit = λ es s. (es, s) }
+
+-- Its foreign binding's replies.
+abbrev pub answer_h : {S : Type 0} → Host S → fx.Answer S
+answer_h H = (Host.lower H).0.0
+
+-- Effects `es` given to the host from state `s`, then what follows from its state after.
+abbrev pub then_h : {S : Type 0} → Host S → List Effect → S → (S → Out S) → Out S
+then_h H es s k = ((Host.emit H es s).0 ++ (k (Host.emit H es s).1).0, (k (Host.emit H es s).1).1)
+
+-- Effects `es` given to the host from state `s`, the session's end.
+abbrev pub end_h : {S : Type 0} → Host S → List Effect → S → Out S
+end_h H es s = Host.emit H es s
+
+-- What follows a file's run through a host: from the host's state after it, the file, the files waiting,
+-- and what the run left.
+abbrev pub AfterH : Type 0 → Type 0
+AfterH S = S → File → List Waiting → rn.Until → Out S
+
+-- `Next` through a host: what follows once a file's program may run, from the host's state, the file, the
+-- files waiting, and the run as a function of the state it starts from. The budget is checked before the
+-- run, as the code checks it: when it is spent, the program is never run, so a host isn't told of it.
+abbrev pub NextH : Type 0 → Type 0
+NextH S = S → File → List Waiting → (S → rnw.UntilW S) → Out S
+
+-- `on_w` through a host.
+abbrev pub on_h : {S : Type 0} → AfterH S → File → List Waiting → rnw.UntilW S → Out S
+on_h go f ws u = go u.1 f ws u.0
+
+-- `back_in` through a host: the program goes on with the host pointed at the file waiting.
+abbrev pub back_in_h : {S : Type 0} → Host S → NextH S → S → Waiting → List Waiting → Value → Process → Out S
+back_in_h H go s w ws v q = elim (Waiting.pkg w) [
+  | none ↦ go s (Waiting.file w) ws (λ t. rnw.go_h (Host.lower H) true fuel v (Waiting.k w) (Waiting.es w) (Waiting.rest w) q (Host.at H (Waiting.file w) t))
+  | some n ↦ elim (pr.package_module q n) [
+      | some j ↦ go s (Waiting.file w) ws
+          (λ t. rnw.go_h (Host.lower H) true fuel v (Waiting.k w) (Waiting.es w) (Waiting.rest w) (pr.set_current (Waiting.cur w) q) (Host.at H (Waiting.file w) t))
+      | none ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (error_exception (not_defined n)))) (Waiting.k w)) s
+    ]
+]
+
+-- `ended` through a host.
+abbrev pub ended_h : {S : Type 0} → Host S → NextH S → S → File → List Waiting → Ending → Process → ℕ → Out S
+ended_h H go s f [] e q k = end_h H (report_in f [] e k) s
+ended_h H go s f (w ∷ ws) e q k = elim (value_of e) [
+  | some v ↦ back_in_h H go s w ws v q
+  | none ↦ end_h H (report_in f (w ∷ ws) e k) s
+]
+
+-- `ended_shown` through a host: the ending shown by its foreign binding's numbers (`world_shown`).
+abbrev pub ended_shown_h : {S : Type 0} → Host S → NextH S → S → File → List Waiting → Ending → Process → ℕ → Out S
+ended_shown_h H go s f ws e q k =
+  ended_h H go (world_shown (answer_h H) s (st.newest q) e).1 f ws (world_shown (answer_h H) s (st.newest q) e).0 q k
+
+-- `entered` through a host: the file's program begun with the host pointed at it.
+abbrev pub entered_h : {S : Type 0} → Host S → NextH S → S → List ℕ → List ℕ → List ℕ → List Waiting → Process → Out S
+entered_h H go s lib full src ws p =
+  cond (leb 1152921504606846976 (length src)) (end_h H (report_at full full src ws too_large none) s)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ end_h H (report_at full full src ws syntax_error (Prepared.error (prepared src))) s
+      | some x ↦
+          let g : File = record { full = full; sh = full; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+            error = Prepared.error (prepared src); lib = lib } in
+          go s g ws (λ t. rnw.go_rest_h (Host.lower H) true fuel nothing 0 (a.spine (with_file full src x)).1 p (Host.at H g t))
+    ])
+
+-- `served` through a host: the request asked of its foreign binding.
+abbrev pub served_h : {S : Type 0} → Host S → NextH S → S → Waiting → List Waiting → List ℕ → Process → Out S
+served_h H go s w ws full p =
+  let r = answer_h H s (fx.call (read_request full)) in
+  elim (fx.outcome_of (read_request full) r.0) [
+    | thrown x ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (unread (Waiting.pkg w) x))) (Waiting.k w)) r.1
+    | ok v ↦ elim (str_of v) [
+        | none ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (refused 100))) (Waiting.k w)) r.1
+        | some src ↦ entered_h H go r.1 (File.lib (Waiting.file w)) full src (w ∷ ws) p
+      ]
+  ]
+
+-- `on_until` through a host: what is left in the process's trace given to it first.
+abbrev pub on_until_h : {S : Type 0} → Host S → NextH S → S → File → List Waiting → rn.Until → Out S
+on_until_h H go s f ws (rn.ran_to x q k) =
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace q)) s (λ t. ended_shown_h H go t f ws (ending_at (File.broken f) x) (pr.quiet_p q) k)
+on_until_h H go s f ws (rn.asks l v k es rest p) =
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace p)) s
+    (λ t. served_h H go t (waiting_for f l k es rest p) ws (load_path f l) (load_process l (pr.quiet_p p)))
+
+-- `loaded` through a host.
+abbrev pub loaded_h : {S : Type 0} → Host S → ℕ → S → File → List Waiting → rn.Until → Out S
+loaded_h H zero s f ws u = on_until_h H (λ s2 f2 ws2 run. end_h H too_many s2) s f ws u
+loaded_h H (suc b) s f ws u = on_until_h H (λ s2 f2 ws2 run. loaded_h H b (run s2).1 f2 ws2 (run s2).0) s f ws u
+
+-- `next` through a host.
+abbrev pub next_h : {S : Type 0} → Host S → ℕ → NextH S
+next_h H zero = λ s2 f2 ws2 run. end_h H too_many s2
+next_h H (suc b) = λ s2 f2 ws2 run. loaded_h H b (run s2).1 f2 ws2 (run s2).0
+
+-- A file run through host `H`, from its state `s`: what it did, in order, then the ending's report, then the
+-- status; each `include` served through the host's foreign binding on the way. The file is `full` where
+-- Julia writes its whole path, and `sh` where it writes the home directory as `~` (the warning's location and
+-- the stack frame, #487). Its `using`s load packages from the stdlib directory `lib` (#2355, layer 6b).
+abbrev pub ran_h : {S : Type 0} → Host S → S → List ℕ → List ℕ → List ℕ → List ℕ → Out S
+ran_h H s lib full sh src =
+  cond (leb 1152921504606846976 (length src)) (end_h H (report_at full sh src [] too_large none) s)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ end_h H (report_at full sh src [] syntax_error (Prepared.error (prepared src))) s
+      | some x ↦
+          let g : File = record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+            error = Prepared.error (prepared src); lib = lib } in
+          on_h (loaded_h H budget) g [] (rnw.go_rest_h (Host.lower H) true fuel nothing 0 (a.spine (with_file full src x)).1 base_process (Host.at H g s))
+    ])
+
+-- A run of the resolved file through a host: what reading it gave, and the file named by its resolved path.
+abbrev pub ran_read_h : {S : Type 0} → Host S → S → List ℕ → List ℕ → List ℕ → Option (List ℕ) → Out S
+ran_read_h H s lib full sh read = elim read [ | none ↦ end_h H (fail (bytes "can't read the file")) s | some src ↦ ran_h H s lib full sh src ]
+
+-- The run of the file that argument `k` names, through a host. `tags` is what the binary found walking the
+-- resolved path's prefixes (`Paths.shown`): which, if any, is the home directory.
+abbrev pub session_at_h : {S : Type 0} → Host S → S → List ℕ → ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → Out S
+session_at_h H s lib k args cwd tags read =
+    cond (not (ltb k (length args))) (end_h H (fail usage) s)
+      (cond (not (valid_text (get_or args k []))) (end_h H (fail (bytes "the path isn't UTF-8")) s)
+        (elim (resolve cwd (get_or args k [])) [
+          | none ↦ end_h H (fail (bytes "can't find the working directory")) s
+          | some full ↦ ran_read_h H s lib full (shown tags full) read
+        ]))
+
+-- The session through a host: `verne [OPTION] FILE`, from its arguments, the working directory, the path's
+-- tags and what reading the file gave.
+abbrev pub session_h : {S : Type 0} → Host S → S → List ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → Out S
+session_h H s lib args cwd tags read =
+    cond (ltb (length args) 1) (end_h H (Exit 2 ∷ []) s)
+      (cond (is_help (get_or args 1 [])) (end_h H (Write 1 help ∷ Exit 0 ∷ []) s)
+        (session_at_h H s lib (file_at args) args cwd tags read))
+
+-- The process a paused program is in: its own between statements, its machine's inside one.
+abbrev pub now_process : rn.Now → Process
+now_process (rn.between p) = p
+now_process (rn.inside i) = Machine.process (MState.m (rn.Inside.state i))
+
+-- A paused program in file `f`, from the host's state `s`: what is in its trace handed on to the host, as
+-- lowering's telling entry does before it goes on (`run.rt`'s `advance_told`), what the host left there
+-- given to it, then what the program has left, quiet, through the host.
+abbrev pub resumed_h : {S : Type 0} → Host S → AfterH S → File → List Waiting → rn.Running → S → Out S
+resumed_h H go f ws r s =
+  let h = (Host.lower H).1 s (rnw.trace_of r) (now_process (rn.Running.now r)) in
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace h.1)) h.0 (λ t. on_h go f ws (rnw.whole_in_h (Host.lower H) (rnw.quieted r) t))
+
+-- `left_of` through a host: a running program's from the host pointed at its file.
+abbrev pub left_of_h : {S : Type 0} → Host S → S → Stage → Out S
+left_of_h H s (live l) = resumed_h H (loaded_h H (Live.budget l)) (Live.file l) (Live.outer l) (Live.running l) (Host.at H (Live.file l) s)
+left_of_h H s (asking q) = served_h H (next_h H (Asking.budget q)) s (Asking.here q) (Asking.outer q) (Asking.full q) (Asking.process q)
+left_of_h H s (last es) = end_h H es s
+
+abbrev pub left_h : {S : Type 0} → Host S → S → Option Stage → Out S
+left_h H s none = ([], s)
+left_h H s (some x) = left_of_h H s x
+
+-- ---- What the code's contracts ask of a host (#3686, layer 3)
+--
+-- The code's steps are stated through any host that does these, so that one proof serves a foreign binding
+-- alone (`ss.alone`, which does them all for every process) and a host that hears (where they hold of a
+-- quiet process).
+
+-- A running program `r` through host `H` goes on as lowering runs it: what the host hears of its trace
+-- before it goes on (`resumed_h`) is what its run does, whatever follows.
+abbrev pub Resumes : {S : Type 0} → Host S → rn.Running → Type 0
+Resumes {S} H r = (b : ℕ) (f : File) (ws : List Waiting) (s : S)
+  → resumed_h H (loaded_h H b) f ws r s ≡ on_h (loaded_h H b) f ws (rnw.whole_in_h (Host.lower H) r s)
+
+-- What the code's steps ask of a host where a program's process has trace `t`: given no effects, it does
+-- nothing; and a program in such a process, between statements and loading files, as the code begins or
+-- resumes one (`run.rt`'s `begin_program_loading`, `resume_at`), goes on as lowering runs it.
+abbrev pub Hears : {S : Type 0} → Host S → List Event → Type 0
+Hears {S} H t = ((s : S) → Host.emit H [] s ≡ ([], s))
+  × ((q : Process) → Process.trace q ≡ t → (fl : ℕ) (v : Value) (k : ℕ) (kids rest : List a.Expr)
+      → Resumes H (rn.running_l fl v k kids rest (rn.between q) true))
+
+-- Host `H`'s foreign binding is `fa` on a part of its state: `view` reads that part, `put` sets it.
+abbrev pub AnswersBy : {S F : Type 0} → Host S → fx.Answer F → (S → F) → (S → F → S) → Type 0
+AnswersBy {S} H fa view put = (s : S) (q : fx.Ask) → answer_h H s q ≡ ((fa (view s) q).0, put s (fa (view s) q).1)
+
+-- Code that wrote `es` to its list and gave stage `x`, through host `H` from state `s`: the host given `es`,
+-- then what `x` has left.
+abbrev pub wrote_h : {S : Type 0} → Host S → List Effect → S → Option Stage → Out S
+wrote_h H es s x = then_h H es s (λ t. left_h H t x)
+
+-- ---- The told session (#3686, layer 3b)
+--
+-- The binary's session: each event a run makes is told to the host's binding as it is made, through lowering's
+-- relaying host at the lawful regime (#3910's R3), its replies heeded; `session.rt`'s `Telling` is that binding.
+
+-- `Telling`'s keep: an event's effects, rendered against the file the binding is pointed at, told by `f`, made
+-- lawful.
+abbrev pub telling : {T : Type 0} → (T → Effect → T) → bd.Keep (File × T)
+telling f = bd.lawfully (λ h e w. (h.0, foldl f h.1 (effect_of (File.sh h.0) (File.src h.0) e)))
+
+-- The told host's state: the stream of replies and the binding's own (its file, what it was told), beside the
+-- foreign binding's.
+abbrev pub Told : Type 0 → Type 0 → Type 0
+Told T F = (List bd.Wrote × (File × T)) × F
+
+-- The session through the told binding: lowering's relaying host, heeded, over `telling f`, beside `fa`. It is
+-- pointed at a file by setting its binding's, and the effects the session makes are told by `f`, none listed.
+abbrev pub told : {T F : Type 0} → (T → Effect → T) → fx.Answer F → Host (Told T F)
+told f fa = record { lower = rnw.relaying true (telling f) fa; at = λ g s. ((s.0.0, (g, s.0.1.1)), s.1);
+  emit = λ es s. ([], ((s.0.0, (s.0.1.0, foldl f s.0.1.1 es)), s.1)) }
+
+-- The told host's state pointed at file `g`.
+abbrev pub refile : {T F : Type 0} → File → Told T F → Told T F
+refile g s = ((s.0.0, (g, s.0.1.1)), s.1)
+
+-- What the told session gives, its binding's file forgotten: what it lists, the stream of replies left, what
+-- the binding was told, and the foreign binding's state. The file is where the binding renders the events of
+-- the program it runs, and each stage points it at its own before it runs one (`at`).
+abbrev pub told_out : {T F : Type 0} → Out (Told T F) → List Effect × ((List bd.Wrote × T) × F)
+told_out o = (o.0, ((o.1.0.0, o.1.0.1.1), o.1.1))
+
+-- **The told binding's file is kept through a paused program's run** (#3941): what lowering's chain ends
+-- with, through the told host, has the binding pointed at the file it started at. Its binding only renders
+-- against the file (`telling`'s keep gives back `h.0`), so this holds; the code's steps are proved given it
+-- until #3941 proves it (through #3907's lift, as `CounterRun`'s `Tracks`).
+abbrev pub FileKept : {T F : Type 0} → (T → Effect → T) → fx.Answer F → Type 0
+FileKept {T} {F} f fa = (r : rn.Running) (s : Told T F) → (rnw.whole_in_h (Host.lower (told f fa)) r s).1.0.1.0 ≡ s.0.1.0
+
+-- A stage whose request, if it is one, is made from a process with nothing in its trace, as the told session
+-- makes one (`session.rt`'s `live_heeded`: lowering's telling entry leaves its program quiet). The told
+-- session resumes a quiet program as lowering runs it (`proofs/Telling.antt`'s `told-hears`), and only such.
+abbrev pub asks_quiet : Stage → Type 0
+asks_quiet x = (q : Asking) → x ≡ asking q → Process.trace (Asking.process q) ≡ []
