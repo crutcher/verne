@@ -286,6 +286,7 @@ const INT_INTRINSICS = [
     (a, b) -> Core.Intrinsics.checked_udiv_int(a, b),
     (a, b) -> Core.Intrinsics.checked_srem_int(a, b),
     (a, b) -> Core.Intrinsics.checked_urem_int(a, b),
+    (a, b) -> Core.Intrinsics.flipsign_int(a, b),
 ]
 const INT_OPERAND = Union{Bool, Int64, OTHER_WIDTH}
 function int_refused(k, a, b)
@@ -295,7 +296,7 @@ function int_refused(k, a, b)
     # The shifts take a count of any integer type; a `Bool` to shift is refused.
     18 <= k <= 20 && return a isa Bool
     typeof(a) === typeof(b) || return false
-    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14 || k >= 18
+    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14 || 18 <= k <= 30
     6 <= k <= 9 || return false
     # `sdiv_int` and `srem_int` read any type's bits as signed.
     iszero(b) || ((k == 6 || k == 8) && signed(a) == typemin(signed(typeof(a))) && signed(b) == -1)

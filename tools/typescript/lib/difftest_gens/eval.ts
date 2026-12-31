@@ -43,7 +43,7 @@ export const genBuiltin: Generator = (c) => c.draw(countEvalNames() - 1);
 export const genIntrinsic: Generator = (c) => c.draw(22);
 
 /** An integer intrinsic of eval's driver (#2733), by its index in tools/julia/difftest/eval.jl's INT_INTRINSICS. */
-export const genIntIntrinsic: Generator = (c) => c.draw(30);
+export const genIntIntrinsic: Generator = (c) => c.draw(31);
 
 /** The integer types an integer intrinsic is called on: `Int64` (0), `Bool` (1) and the others (4 to 12). */
 const INT_TAGS = [0n, 1n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n];
