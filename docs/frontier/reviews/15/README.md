@@ -1,6 +1,6 @@
 # RFC 15's research map: every use of a proof about two runs that we want to look at
 
-*31 December 2026, against `main` at `80b2dae79a`. This page belongs to [RFC 15](../../rfcs/15-two-runs.md). The RFC decides a
+*31 December 2026, against `main` at `0ec2cc4796`. This page belongs to [RFC 15](../../rfcs/15-two-runs.md). The RFC decides a
 few things and starts small. This page keeps the whole field, so that nothing gets lost while we start small. It decides
 nothing. The epic #4035 has a box for each entry, and says what would make us take it up.*
 
@@ -480,18 +480,26 @@ f(n) = n == 0 ? 0 : f(n - 1)
 
 ## C. Passes
 
-### 22. An unused builtin on plain bits — *to evaluate, first*
+### 22. An unused builtin on plain bits — *first steps*
 
 - **Gives.** The first pass proved for every program, from parts that exist one by one.
 - **Example.** `x + 1` on two `Int64`, with nobody reading it.
-- **Result** (*proved* for every program, process and list of method bodies, on #3963's branch and outside the build). An unused
-  `+` on two literal `Int64` just before a literal return is replaced by a statement that stores `nothing`. The two runs are
-  *equal* at each depth and number of steps, cut or not, up to the bodies. So `Passes` follows with the map that changes
-  nothing, and decision 1 wasn't needed.
-- **What it leaves out.** Really deleting the statement: then steps and places move, and jumps and handlers with them. Operands
-  that aren't literals. A use further away, on one branch only.
-- **Refuted on the way:** dropping `div(1, 0)`, and dropping `41 + 1` before a branch where one arm reads it.
-- **Smallest experiment.** #4036.
+- **Result** (*proved* for every program, process, list of method bodies and host, #4358). In the main code and every body, each
+  `Base.+` on two literal `Int64`, literal and `isdefined` whose value no statement of the body reads becomes `nothing`,
+  wherever it stands. The two runs take the same steps, and differ only in what the frames hold at places that nobody reads. So
+  `Passes` follows with the map that changes nothing, and neither decision 1 nor #3963's lift was needed.
+- **For the next such pass:** `in-place-passes` takes any edit that keeps the number of statements. It fits the manager's
+  `apply`, which may drop any facts, and it gives the program from the rewritten bodies, which `docs/design/phase-reification.md`
+  leaves to "a direct simulation per transform or E6c".
+- **What it leaves out.**
+  - **A user's `x + 1`.** Lowering writes `Main.+`, and a program may bind that to a function that prints (*ran*). And a slot may
+    hold anything. So the statement is silent only from the states that a run reaches. The theorem needs a premise that every
+    step keeps, and an analysis that supplies it. The effect marks on `main` speak of whole bodies, not of one statement.
+  - **Really deleting the statement:** then steps and places move, and jumps, handlers and the paths of exceptions with them.
+  - **Chains:** a sum that only a dropped sum reads goes in a second round.
+- **Refuted on the way:** dropping `div(1, 0)`, and dropping `41 + 1` before a branch where one arm reads it. The rewrite keeps
+  both, and the proof fails if it doesn't.
+- **Smallest experiment.** The premise along a run, for a slot that only ever gets an `Int64` (#4036).
 
 ### 23. A handler around code that can't throw — *to evaluate*
 
@@ -550,6 +558,7 @@ f(n) = n == 0 ? 0 : f(n - 1)
   copied as it is.
 - **Two callers in one frame** need two records of dropped callers. With room for one place each, a call dropped inside the
   inlined body and one dropped outside need one each; one shared record loses the older (*toy*).
+- **Known:** the inlined callee is missing from the path that a caught exception leaves in the machine (*ran*, #4357).
 - **Not known.** What a backtrace shows, which version the body sees, what a type parameter of the method becomes, how the depth
   counts. A return in the body becomes a jump, and a handler in it has to be closed there.
 - **Smallest experiment.** A body without calls and with one `return` put into one caller: the same end state, with the caller's
@@ -608,6 +617,8 @@ f(n) = n == 0 ? 0 : f(n - 1)
 
 - **Gives.** Facts such as "doesn't throw", computed once, that a pass doesn't throw away. #4054's design asks for it by the
   name `Sound-passes`: without it, a rewritten body costs all its callers their facts.
+- **On `main`** the manager drops every fact that a transform doesn't declare preserved (`apply`, `apply-drops`). To keep one, the
+  transform proves it for that analysis (`t-keeps` in the design). A lemma here would do that once for all transforms.
 - **Example.** `f() = (1 + 2; 7)` and `g() = f()`. `g` doesn't throw. A pass rewrites `f`. Is that still known?
 - **Three cases.**
 
@@ -1057,8 +1068,10 @@ compared by whole runs; no run changes its engine on the way (#3768).
   integer", a caller that needed an integer can stay.
 - **Who may say what.** A tool without a proof may write a report, or guess what is worth proving. Only a proved fact may take a
   check away. And a stored answer is data that the program uses, while a fact is gone when it runs. So the two are kept apart.
-- **There is.** On `main`: facts for each body ("marks", #3929), which hold in a version if every reading of the proof finds
-  there what it found (#3938). Planned: facts for given argument types, and readings that notice *every* change (#3952).
+- **There is.** On `main`: one table of facts for each code (`XCode.facts`, #4274), filled by the analyses that the `passes`
+  crate runs on demand. Among them are the effect marks (#3929), which hold in a version if every reading of the proof finds
+  there what it found (#3938); the first kind is inferred and proved (#4339). Planned: facts for given argument types, and
+  readings that notice *every* change (#3952).
 - **Where it can go wrong.** A change two calls away. A new `using` that makes a name mean two things. A global that had no
   value and now has one. A field that changed in place, with no new version. Facts that rely on each other in a circle: each
   looks fine, and none is proved.

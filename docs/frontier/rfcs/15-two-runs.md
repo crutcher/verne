@@ -4,7 +4,7 @@
 > #3963 and RFC 10 (#2922). **Everything else that we want to look at is in the [research map](../reviews/15/README.md)**, each
 > with a first experiment.
 
-*31 December 2026, against `main` at `80b2dae79a`. "Julia" is 1.14.0-rc2. **Proved**: AnTT accepted it, no holes. **Ran**: seen
+*31 December 2026, against `main` at `0ec2cc4796`. "Julia" is 1.14.0-rc2. **Proved**: AnTT accepted it, no holes. **Ran**: seen
 on a program. **Read**: from the source, on `main` or the branch of the issue named. **Toy**: proved for a small language or
 machine, not for Verne's own. Paths are under `crates/verne/`.*
 
@@ -75,9 +75,16 @@ that follows #3928). From any two, a changed statement can stand anywhere among 
 | **Calls and loops:** related statements give related calls, at every depth and number of steps | once: the lift for two runs | #3963 |
 | **The next statement** is lowered from related states to related code, up to the run that the binary makes | once | #4036, #4040 |
 
-**And the facts on a body after a pass** (`Sound-passes`, #4054)? If its runs are equal at every depth and number of steps, all
-facts about runs stay, by one lemma (*proved* for a first pass, outside the build). If they're only related, some stay, such as
-"doesn't throw", once decision 3's gap is closed (#4105).
+**A pass that keeps every statement at its place needs none of the four.** Its two runs take the same steps, so one theorem
+gives `Passes` for the whole program, every method body included (`in-place-passes`, #4358, *proved*). What handlers cover has
+to stay, and each place is left alone, or has one silent statement for another whose value nobody reads. The four are for passes
+that drop cells or types, or that delete statements.
+
+**And the facts on a body after a pass?** On `main` the `passes` crate stores them in one table for each code (`XCode.facts`,
+#4274), and its manager drops each one that the transform doesn't declare preserved (`apply`). A transform that wants to keep one
+proves it for that analysis. Two lemmas would spare it that. If the runs are equal at every depth and number of steps, all facts
+about runs stay (*proved* for a first pass, outside the build). If they're only related, some stay, such as "doesn't throw", once
+decision 3's gap is closed (#4105).
 
 ### 3. A run that is cut or never ends counts too
 
@@ -95,7 +102,9 @@ likely shorter.
 
 ### 4. One table says who can tell two runs apart
 
-Numbers of cells are invisible until somebody looks. **A change that lets programs see something new adds its row.**
+Numbers of cells are invisible until somebody looks. **A change that lets programs see something new adds its row.** The table
+in `eval`'s README is the one to keep (#4292), with a program for each row that shows the difference, or a word that there's
+none (#4357). Here are the rows that decide something:
 
 | Who looks | A program | What we do |
 |---|---|---|
@@ -105,7 +114,8 @@ Numbers of cells are invisible until somebody looks. **A change that lets progra
 | Room for cells, 2^32 of them | a very large program | the input is full first, and no `catch` takes that; then the output is excused (#4053) |
 | A binding that answers "out of memory", once #3601 lets a `catch` take it | `try`, allocate, `catch` | the claim speaks of runs in which every cell was granted |
 | Depth of calls | endless recursion | no `catch` takes it, but the host sees another ending: a pass that changes the depth says so (#4012) |
-| Backtraces, reflection | `stacktrace()`, `code_lowered` | the pass says so (#3825, #1711) |
+| The path of an exception | a dropped `x + 1` moves the statement that threw; an inlined call is missing from the path (*ran*) | since #4273 and #4308 the machine keeps it. `Passes` leaves it out, and no program can read it yet. The pass says so, and a relation between two *machines* needs a map of places (#3825, #4041) |
+| Reflection | `code_lowered` | nothing: it is meant to show lowering's own output (#1690, #1711) |
 | Which types exist, in which order | a dropped call that made the first `Tuple{Int}` | the map covers types too |
 | A host that answers turn by turn | one engine waits for a `println`'s answer, another still prepares the text | passes: nothing, bindings answer at once. Engines: entry 99 of the map |
 | A record of keys by turn | a pass drops a silent turn before the program looks | no promise until RFC 14 says whose turns count (#4051) |
@@ -204,11 +214,13 @@ The numbers are names. **The order follows the maintainer's** (#3687):
   relation has to keep.
 - **Forward, because it helps to load `Base`:** the same answers at the calls made give the same run (#4039); two ways to write a
   search (#4047); a method that a run never finds changes nothing (#4048).
-- **In their turn,** ranked beside the chain that loads `Base`, and after phases and passes have types (#4054): step 1 and all
-  others. Trials can run at any time.
+- **In their turn,** ranked beside the chain that loads `Base`: step 1 and all others. The `passes` crate that they wait for is on
+  `main` with its manager (#4054), and has no transform yet. Trials can run at any time.
 
-1. **The smallest pass, for whole programs:** drop an unused builtin on plain bits (#4036).
-2. **The table of who looks,** in `eval`'s README, a theorem or a refuting program for each row (#4037).
+1. **The smallest pass, for whole programs:** drop an unused builtin on plain bits (#4036). Proved for `Base.+` on two literals
+   (#4358). `x + 1` in a user's program is next. It needs what holds *along a run*: that `x` is an `Int64`, and that Main's `+`
+   is still Base's.
+2. **The table of who looks,** in `eval`'s README, a theorem or a refuting program for each row (#4037). Handed off (#4292, #4357).
 3. **The script as a tool** (#4038). Done: its proofs are first drafts.
 4. **The walk for types** (#4008).
 5. **Across two commands:** a saved field, and a second command that never ends (#4040).
@@ -220,7 +232,7 @@ Later, once two passes share lemmas: **a proved checker** for rewrites that nobo
 
 | Step | What we measure | Then |
 |---|---|---|
-| 1 | does a pass without new cells or types need decision 1? | a trial says no: replaced in place, its runs are equal at each step (*proved*, #4036). Decision 1 is for cells and types, and for deleting |
+| 1 | does a pass without new cells or types need decision 1? | no: replaced in place, its runs take the same steps (*proved*, #4358). Decision 1 is for cells and types, and for deleting |
 | 3 | how many lemmas does the script get? | four fifths for versions; for types only functions that read (11 of 12). That walk is by hand, with drafts for those |
 | 4, 6 | do types, cells and `consistent` share one walk? | if not, only the way through the statements, with laws of their own for `typeof`, `===` and `new` |
 | 5 | is a rule for two commands shorter than a direct proof? | not yet: 315 lines against 242. Direct proofs, and the rule again with a third example |
