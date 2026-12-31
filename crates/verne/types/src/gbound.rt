@@ -1,0 +1,356 @@
+//! A bound asked of the value that the call gives its variable (#4268, `specs/GRefute.antt`'s `split_run`).
+//!
+//! `k(x::T) where {T<:Ptr}`: the search takes values for a method's variables and closes each bound under
+//! them, but `Ptr` is `Ptr{S} where S`, a type with a binder of its own, which has no closed copy. Here each
+//! variable takes its value from an argument: the type named at `::Type{T}`, else the type of the first argument
+//! at `x::T` (`arg_value`). One bound may be open; the value is asked against it as a closed type against an open
+//! one (`grefute::sub_whole`, the question that `k(x::Ptr)` asks). A no is one for the call. A yes needs the
+//! rest to hold under the values (`run_fits`).
+
+use crate::gmatch::peel;
+use crate::gnodes::closed_id;
+use crate::grefute::{inh_list, object_of, same_tuple, sub_whole};
+use crate::gsearch::tuple_at;
+use crate::gsets::{diag_ok, Verdict};
+use crate::gstore::{scoped, GNode};
+use crate::kinds::member_kinds;
+use crate::subtype::{has, is_subtype};
+use crate::{Decl, Node};
+
+ghost { use Rattle.types.specs.GRefute as sr };
+ghost { from native.List use length };
+
+/// The variable that the element at `x` is (`sr.var_at`).
+fn var_at(g: &[GNode], x: u32) -> Option<u32>
+    ensures { result ≡ sr.var_at g.now x }
+{
+    let i = x as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::BVar(k) => Some(*k),
+        _ => None,
+    }
+}
+
+/// The variable `T` where the element at `x` is `Type{T}` (`sr.type_var_at`).
+fn type_var_at(g: &[GNode], x: u32) -> Option<u32>
+    ensures { result ≡ sr.type_var_at g.now x }
+{
+    let i = x as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::GTypeOf(a) => var_at(g, *a),
+        _ => None,
+    }
+}
+
+/// Whether `v` is variable `k` (`sr.is_var`).
+fn is_var(k: usize, v: Option<u32>) -> bool
+    ensures { result ≡ sr.is_var k v }
+{
+    match v {
+        Some(i) => (i as usize) == k,
+        None => false,
+    }
+}
+
+/// The type that a type object of the closed `c` names (`sr.object_in`).
+fn object_in(store: &[Node], ds: &[Decl], c: u32) -> Option<u32>
+    ensures { result ≡ sr.object_in store.now ds.now c }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return None;
+    }
+    object_of(store, ds, &store[i])
+}
+
+/// The type named at the first `Type{T}`, `T` variable `k` (`sr.named_value`).
+fn named_value(store: &[Node], ds: &[Decl], g: &[GNode], k: usize, cs: &[u32], xs: &[u32]) -> Option<u32>
+    ensures { result ≡ sr.named_value store.now ds.now g.now k cs.now xs.now }
+{
+    match cs.split_first() {
+        None => None,
+        Some((c, rest)) => match xs.split_first() {
+            None => None,
+            Some((x, more)) => {
+                if is_var(k, type_var_at(g, *x)) {
+                    object_in(store, ds, *c)
+                } else {
+                    named_value(store, ds, g, k, rest, more)
+                }
+            }
+        },
+    }
+}
+
+/// The argument at the first element that is variable `k` (`sr.direct_value`).
+fn direct_value(g: &[GNode], k: usize, cs: &[u32], xs: &[u32]) -> Option<u32>
+    ensures { result ≡ sr.direct_value g.now k cs.now xs.now }
+{
+    match cs.split_first() {
+        None => None,
+        Some((c, rest)) => match xs.split_first() {
+            None => None,
+            Some((x, more)) => {
+                if is_var(k, var_at(g, *x)) {
+                    Some(*c)
+                } else {
+                    direct_value(g, k, rest, more)
+                }
+            }
+        },
+    }
+}
+
+/// The value that the arguments `cs` give variable `k` of the elements `xs` (`sr.arg_value`).
+fn arg_value(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], k: usize) -> Option<u32>
+    ensures { result ≡ sr.arg_value store.now ds.now g.now cs.now xs.now k }
+{
+    match named_value(store, ds, g, k, cs, xs) {
+        Some(t) => Some(t),
+        None => direct_value(g, k, cs, xs),
+    }
+}
+
+/// The values of the `n` innermost variables, outermost first (`sr.arg_values`).
+fn arg_values(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], n: usize) -> Option<Vec<u32>>
+    ensures { result ≡ sr.arg_values store.now ds.now g.now cs.now xs.now n }
+{
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let k = n - 1;
+    match arg_value(store, ds, g, cs, xs, k) {
+        None => None,
+        Some(t) => match arg_values(store, ds, g, cs, xs, k) {
+            None => None,
+            Some(rest) => {
+                let mut env: Vec<u32> = Vec::new();
+                env.push(t);
+                env.extend_from_slice(&rest);
+                Some(env)
+            }
+        },
+    }
+}
+
+/// The first upper bound down the run at `h` that isn't closed: its variable, that one's value, and the bound
+/// (`sr.open_bound`).
+fn open_bound(f: usize, g: &[GNode], env: &[u32], h: u32) -> Option<(usize, u32, u32)>
+    ensures { result ≡ sr.open_bound f g.now env.now h }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match env.split_first() {
+        None => None,
+        Some((t, rest)) => match &g[i] {
+            GNode::All(_, _, u, b) => match closed_id(g, *u) {
+                Some(_) => open_bound(f - 1, g, rest, *b),
+                None => Some((rest.len(), *t, *u)),
+            },
+            _ => None,
+        },
+    }
+}
+
+/// Whether variable `k` of the run at `h` has the upper bound `u` (`sr.has_bound`).
+fn has_bound(f: usize, g: &[GNode], k: usize, u: u32, h: u32) -> bool
+    ensures { result ≡ sr.has_bound f g.now k u h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, u2, b) => {
+            let mut ls: Vec<u32> = Vec::new();
+            peel(f - 1, g, *b, &mut ls);
+            if ls.len() == k { *u2 == u } else { has_bound(f - 1, g, k, u, *b) }
+        }
+        _ => false,
+    }
+}
+
+/// Whether the closed `c` holds only type objects of the type `t` (`sr.names`).
+fn names(store: &[Node], t: u32, c: u32) -> bool
+    ensures { result ≡ sr.names store.now t c }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::TypeEgal(k, x) => *x == t && has(&member_kinds(store, *x), *k),
+        Node::TypeOf(x) => *x == t,
+        _ => false,
+    }
+}
+
+/// The closed `c` against element `x`, the variables' values `sigma` (`sr.elem_fits`).
+fn elem_fits(store: &[Node], ds: &[Decl], g: &[GNode], sigma: &[u32], c: u32, x: u32) -> bool
+    ensures { result ≡ sr.elem_fits store.now ds.now g.now sigma.now c x }
+{
+    if let Some(d) = closed_id(g, x) {
+        return is_subtype(store, ds, c, d);
+    }
+    if let Some(i) = var_at(g, x) {
+        let j = i as usize;
+        if j >= sigma.len() {
+            return false;
+        }
+        return is_subtype(store, ds, c, sigma[j]);
+    }
+    if let Some(i) = type_var_at(g, x) {
+        let j = i as usize;
+        if j >= sigma.len() {
+            return false;
+        }
+        return names(store, sigma[j], c);
+    }
+    false
+}
+
+/// Each of `cs` against its element (`sr.elems_fit`).
+fn elems_fit(store: &[Node], ds: &[Decl], g: &[GNode], sigma: &[u32], cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sr.elems_fit store.now ds.now g.now sigma.now cs.now xs.now }
+{
+    match cs.split_first() {
+        None => xs.is_empty(),
+        Some((c, rest)) => match xs.split_first() {
+            None => false,
+            Some((x, more)) => elem_fits(store, ds, g, sigma, *c, *x) && elems_fit(store, ds, g, sigma, rest, more),
+        },
+    }
+}
+
+/// `t` between its bounds, `asked` the value and the bound that were asked (`sr.bounds_fit`).
+fn bounds_fit(store: &[Node], ds: &[Decl], g: &[GNode], asked: (u32, u32), l: u32, u: u32, t: u32) -> bool
+    ensures { result ≡ sr.bounds_fit store.now ds.now g.now asked l u t }
+{
+    let low = match closed_id(g, l) {
+        Some(d) => is_subtype(store, ds, d, t),
+        None => false,
+    };
+    if !low {
+        return false;
+    }
+    match closed_id(g, u) {
+        Some(d) => is_subtype(store, ds, t, d),
+        None => t == asked.0 && u == asked.1,
+    }
+}
+
+/// The closed tuple of `cs` against `h`'s run of binders under `sigma`, with `env` as their values, outermost
+/// first (`sr.run_fits`).
+fn run_fits(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], asked: (u32, u32), sigma: &[u32], env: &[u32], cs: &[u32], h: u32) -> bool
+    ensures { result ≡ sr.run_fits f store.now ds.now g.now asked sigma.now env.now cs.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::GTuple(xs) => env.is_empty() && elems_fit(store, ds, g, sigma, cs, xs),
+        GNode::All(_, l, u, b) => match env.split_first() {
+            None => false,
+            Some((t, rest)) => {
+                if (*t as usize) >= store.len() {
+                    return false;
+                }
+                if !bounds_fit(store, ds, g, asked, *l, *u, *t) {
+                    return false;
+                }
+                if !diag_ok(store, ds, g, *b, *l, *t) {
+                    return false;
+                }
+                let mut inner: Vec<u32> = Vec::new();
+                inner.push(*t);
+                inner.extend_from_slice(sigma);
+                run_fits(k, store, ds, g, asked, &inner, rest, cs, *b)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// `Tuple{cs…} <: b`, `b` a run of binders around a tuple, by the values that `cs` gives the variables and one
+/// question about a bound (`sr.split_run`). Its verdict keeps its promise (`lemmas/GBound.antt`'s `split_run-ok`).
+pub fn split_run(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32, cs: &[u32]) -> Verdict
+    ensures { (result, store.new) ≡ sr.split_run store.old ds.now g.now c b cs.now }
+{
+    let mut ls: Vec<u32> = Vec::new();
+    let body = peel(g.len(), g, b, &mut ls);
+    let xs = match tuple_at(g, body) {
+        Some(xs) => xs,
+        None => return Verdict::GaveUp,
+    };
+    if cs.len() != xs.len() {
+        return Verdict::GaveUp;
+    }
+    if g.len() >= 4294967296 {
+        return Verdict::GaveUp;
+    }
+    if !scoped(g, b, 0) {
+        return Verdict::GaveUp;
+    }
+    let env = match arg_values(store, ds, g, cs, &xs, ls.len()) {
+        Some(env) => env,
+        None => return Verdict::GaveUp,
+    };
+    let (k, t, u) = match open_bound(g.len(), g, &env, b) {
+        Some(q) => q,
+        None => return Verdict::GaveUp,
+    };
+    if !scoped(g, u, 0) {
+        return Verdict::GaveUp;
+    }
+    match sub_whole(store, ds, g, t, u) {
+        Verdict::Yes(_) => {
+            if !same_tuple(store, c, cs) {
+                return Verdict::GaveUp;
+            }
+            let none: Vec<u32> = Vec::new();
+            if run_fits(g.len(), store, ds, g, (t, u), &none, &env, cs, b) {
+                Verdict::Yes(Vec::new())
+            } else {
+                Verdict::GaveUp
+            }
+        }
+        Verdict::No => {
+            if !same_tuple(store, c, cs) {
+                return Verdict::GaveUp;
+            }
+            if !inh_list(store.len(), store, ds, cs) {
+                return Verdict::GaveUp;
+            }
+            match arg_value(store, ds, g, cs, &xs, k) {
+                Some(t2) => {
+                    if t2 == t && has_bound(g.len(), g, k, u, b) {
+                        Verdict::No
+                    } else {
+                        Verdict::GaveUp
+                    }
+                }
+                None => Verdict::GaveUp,
+            }
+        }
+        Verdict::GaveUp => Verdict::GaveUp,
+    }
+}
