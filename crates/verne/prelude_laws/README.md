@@ -41,6 +41,8 @@ needs a step for each branch: `CheckedAddBase`.
 | [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
 | [`CheckedAddBase`](lemmas/CheckedAddBase.antt) | `checked_add-base`: `checked_add` of two `Int64`s whose sum fits. |
 | [`HashPrelude`](lemmas/HashPrelude.antt), [`GcdPrelude`](lemmas/GcdPrelude.antt) | `hash-after-prelude` and `gcd-after-prelude`: `hash` of two words and `gcd` of two `UInt64`s, whose texts run as one more file after all the prelude's. |
+| [`Program`](lemmas/Program.antt) | `Gives p f d e vs v`: a function of a program, called on `vs` in the process `p`, returns `v`, prints nothing and leaves the heap and the globals alone, at any larger depth and fuel. `by_script` proves it from a script of `lower`'s `Drive`, and `from-base` brings it from `P` to the process that the binary starts from. |
+| [`Clamp`](lemmas/Clamp.antt), [`Sort3`](lemmas/Sort3.antt) | `clamp-program` and `clamp-is`; `sort3-program` and `sort3-is`: two small programs, with what they return for every three `Int64`s (#4423). |
 
 ## The files that the build writes
 
