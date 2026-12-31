@@ -102,6 +102,8 @@ blocked-by links.
      ([below](#blast-radius-and-sequence-points));
    - the **soft dependency from lowering to eval**, scaled by its uncertainty
      ([below](#lowering-leans-on-eval));
+   - the **coupling of optimizers to XCode**, in both directions, each weighed as a blast radius
+     ([below](#optimizers-follow-semantics));
    - **meta payback**: an item that pays back within 4 days moves forward
      ([META_CYCLE.md](META_CYCLE.md), "Meta work is an investment in velocity");
    - the **expected collision spillage** of items that edit the same hot files: groups entered by
@@ -117,8 +119,9 @@ blocked-by links.
 **The tool** (#3382; [tools/README.md](../tools/README.md)) is `bun tools/typescript/src/schedule.ts plan`.
 - **Its policy** is [`docs/weak_edges.json`](weak_edges.json): the radii (each with its barrier, the
   change's issues and the `area:*` labels' shares of its migration hours), the lowering pulls by
-  `eval-impact:high` and `eval-impact:low` label (with neither, unknown), the payback horizon, and
-  collision groups entered by hand. With `--spills scratch/spill` it adds the `cross-conflict` spills
+  `eval-impact:high` and `eval-impact:low` label (with neither, unknown), the payback horizon,
+  collision groups entered by hand, and the couplings: directed groups, `from` the issues that may
+  change XCode's shapes, `to` the items that lean on them. With `--spills scratch/spill` it adds the `cross-conflict` spills
   that carry an `issues:` line.
 - **Every edge is in agent-hours.** It moves an item along the queue's time axis, the summed estimates
   of the items before it. The report gives each moved item's place by pass 1 alone and by both
@@ -175,6 +178,56 @@ still cheap.
   evaluators handle. That settles high or low cheaply, and a high one moves forward before more eval
   work is built on the old semantics.
 - It ranks feature work, and the lanes' order for PRs outside the rework. It doesn't override
+  [directed foundational changes first](#directed-foundational-changes-first) while one runs.
+
+### Optimizers follow semantics
+
+> "we want *some* optimizations to be built; but we have a coupling risk, lowering or eval feature
+> work may change XCode, which requires the optimizers to be rebuilt, and optimizer research may also
+> change xcode; so we want the optimizer work to be impact sorted, and some core semantic work may
+> end up disabling an optimizer transform which will then need to be reworked afterwards." (the
+> maintainer, 2026-12-30;
+> [#3687](https://github.com/crutcher/verne/issues/3687#issuecomment-8236153631), question 6)
+
+**Why:** a transform is proved against XCode's shapes as they are. Lowering and eval features still
+move those shapes, and so does research on the optimizers. A transform built on a shape that then
+moves is built twice.
+
+- **Optimizer work is impact-sorted.** Each transform is ranked by its value against its coupling.
+  - Value is what it unlocks or speeds up, with evidence.
+  - Coupling is the XCode shapes it reads or rewrites, and the open issues that may change them.
+  - The transforms that pay most and lean least on moving shapes go first. The sort is redone when a
+    transform is filed, and when an issue that moves a shape opens or closes. The first one is on
+    [#3687](https://github.com/crutcher/verne/issues/3687#issuecomment-8236384444).
+- **The coupling is a weak edge, in both directions,** weighed as a blast radius: the chance that the
+  change reaches the item's shapes, times the item's rework. They are the `couplings` of
+  `docs/weak_edges.json`.
+  - *Semantics → optimizer:* while a lowering or eval issue that may change a shape is open, the
+    transforms on that shape are pushed back.
+  - *Optimizer research → XCode's consumers:* while research that may change XCode is open (a new
+    statement kind, a new relation for passes), the stage's own consumers of it are pushed back.
+  - An edge pushes only its `to` side. A collision group can't say this: it keeps whichever item
+    ranks first.
+- **Core semantic work never waits for an optimizer,** in rank or in review. No edge pushes a
+  lowering or eval feature behind a transform. Optimizer research that changes XCode migrates
+  XCode's consumers in the layer that makes the change, and that cost is in its own estimate.
+- **A semantic change may disable a transform.** When it breaks a transform's proof or what the
+  transform assumes, the change lands with the transform switched off. It isn't held until the
+  transform is repaired, and it doesn't repair the transform itself unless that is a few lines.
+- **Every transform has a switch of its own, from its first layer:**
+  - the pipeline leaves it out when it is off, and the others still run and still chain;
+  - its code and proofs are in a module of their own that no other transform, and nothing outside
+    the passes crate, imports, so its target can be parked without breaking a build;
+  - its proof is its own statement about its own output, so the pipeline's proof is the chain of
+    those that are on.
+- **A disabled transform gets a rework issue,** filed by the change that disabled it. The issue
+  cites that change, says which shape or assumption moved, and takes a `couplings` entry if the
+  shape is still moving. It is ranked by the same sort, not ahead of semantic work.
+- **E6c (#3915, the congruence of the pass relation) gates only the passes whose proofs need it:**
+  those that drop, add or reorder cells inside a body, or replace code that allocates. Blocked-by
+  links to it go on those alone. A pass whose input and output keep the same heap and the same
+  exchanges proves its simulation directly and doesn't wait.
+- It ranks optimizer work among itself and against features. It doesn't override
   [directed foundational changes first](#directed-foundational-changes-first) while one runs.
 
 ### Planning is a spillage surface
