@@ -25,7 +25,11 @@ printf 'showerror %s\n' $(printf 'x = (1 +' | xxd -p) | bazel-bin/crates/verne/c
     the binary steps it (`step_heeded`), and by lowering's `reval` and eval's tree evaluator in the machine's place,
     under the binding the session itself tells (`session::Telling`) and the binary's foreign one (`Hosted`). The
     answer is the session's outcome and what it printed, as lower's `piped`; `differs` and all three if a tree that
-    supports the statement ended otherwise or sent other writes.
+    ran the statement ended otherwise or sent other writes. Then a bar and what each tree did,
+    ` | reval ran eval refused`, which the difftest takes off and counts: eval's tree has M4's forms alone, no `let`,
+    `if`, loop or `try`, so it refuses most of the generated statements, and `reval` refuses one that calls a method
+    of Base's (lower's `piped` holds it to the machine on the same code). An `IOError`'s code and
+    message aren't compared, nor what is left in the foreign binding.
 - **Output:** the text in hex, or `ok` when no diagnostic is an error.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
