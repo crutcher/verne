@@ -59,6 +59,8 @@ The entries bound:
    refusal for a wrong signature. A constant of the reference platform is Profile class (ADR 0008).
 6. **Add a row** to the table above, and, once a program reaches it, a conformance program under
    `tests/conformance/run/`.
+7. **Observations:** update [eval's observer table](../eval/README.md#who-can-tell-two-runs-apart) with a
+   theorem, a test, or an open gap if the entry exposes a new difference between runs.
 
 ## How it is checked
 
