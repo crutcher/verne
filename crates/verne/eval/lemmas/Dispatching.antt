@@ -1,0 +1,242 @@
+-- A call that dispatch runs one method for (#3914, E4 layer 4, option A of the note on #3914): a mark's
+-- `calls_entry` reading that holds pins the call. A call of a Main global on literal arguments whose reading holds
+-- either enters the body of a method, in that body's first frame, the machine as it was, or stops with an
+-- exception no handler catches (a refusal), the machine as it was. It never ends in a `MethodError`: the reading
+-- says dispatch runs one entry.
+--
+-- - `calls-facts`: what a `calls_one` that holds says, in `s_apply`'s own terms; `apply-store`, `apply-statics`:
+--   the store a call interns in is the machine's own.
+-- - `OneEnd`, `one-apply`, `one-fn`: a call's result, of `s_apply` and of `s_fn`.
+-- - `literals`, `one-call`: a call statement's callee and literal arguments.
+from Prim.Native.Nat use ℕ, suc, ◌^◌, ◌-◌, ◌+◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, take, drop, replicate
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Outcome, ok, function, tuple, of_list, refused, unsupported
+from Rattle.ir.specs use Operand, global, main, literal
+from Rattle.types.types use Node, Decl, gstore-GNode
+from Rattle.base.specs use TyRef, ty_a
+from Rattle.dispatch.types use Entry
+from Rattle.types.specs.Lemmas.Interning use lookup_tuple-prefix
+from Rattle.types.specs.Sets use wf_from
+from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+use Rattle.dispatch.specs as dp
+from Rattle.xir.specs use XCode, no_facts, calls_entry
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Monad use Step, MS, traverse
+from Rattle.eval.specs.Store use defs_of, with_defs, seals_of
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Process as pr
+from Rattle.facts.specs.Lemmas.Interning use Prefix, prefix-same
+from Rattle.eval.specs.Marks use reads_alike, calls_one, calls_ct, calls_entry_of, runs_entry, stage_a, stage_a_entry
+from Rattle.eval.specs.EvalIr use Machine, Frame, frame_at, Called, ready, enter, asked, with_process, s_apply, probe, made_found,
+    s_fn, s_user_call, s_call_with, read_m, read_in, made_value, owned_entry, statics_at, body_at, args_for, entry_frame, catchable
+from Rattle.eval.specs.Construct use call_type, dispatch_type
+from Rattle.eval.specs.Lemmas.Entering use apply_type_of
+
+-- ---- What a holding reading says
+
+pub runs_entry-runs : (r : Dispatched) (j : ℕ) → runs_entry r j ≡ true → r ≡ Runs j
+runs_entry-runs (Runs k) j h = grind (h)
+runs_entry-runs NoMethod j h = absurd (cc (h))
+runs_entry-runs (Ambiguous a) j h = absurd (cc (h))
+runs_entry-runs GaveUp j h = absurd (cc (h))
+
+-- The definitions of the machine's process.
+abbrev pub mdefs : Machine → pr.Defs
+mdefs m = defs_of (Machine.process m)
+
+-- **A `calls_one` that holds**, in `s_apply`'s terms: the call's type `ct`, interned already, the store's guards,
+-- entry `j` dispatched, and its static parameters, which intern nothing.
+abbrev pub OneFacts : Value → List Value → ℕ → ℕ → Machine → Type 0
+OneFacts fv vs j ct m =
+  ((apply_type_of fv vs m).1 ≡ some ct)
+  × ((apply_type_of fv vs m).0 ≡ pr.Defs.store (mdefs m))
+  × (ltb ct (2 ^ 32) ≡ true)
+  × (leb (length (pr.Defs.store (mdefs m))) (2 ^ 32) ≡ true)
+  × (wf_from (pr.Defs.store (mdefs m)) 0 ≡ true)
+  × (dp.dispatch (pr.Defs.store (mdefs m)) (pr.Defs.decls (mdefs m)) (pr.Defs.g (mdefs m)) (pr.Defs.table (mdefs m)) (frame_at m) ct ≡ Runs j)
+  × ((statics_at (mdefs m) (frame_at m) ct j).0 ≡ pr.Defs.store (mdefs m))
+
+-- A Stage A signature's static parameters intern nothing.
+sig-statics : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ct : ℕ) (s : TyRef) → stage_a s ≡ true → (dp.sig_slots st ds g ct s).0 ≡ st
+sig-statics st ds g ct (ty_a h) e = refl
+sig-statics st ds g ct other e = let f : false ≡ true = grind (e) in absurd (cc f)
+
+pub stage-statics : (D : pr.Defs) (w ct j : ℕ) → stage_a_entry D j ≡ true → (statics_at D w ct j).0 ≡ pr.Defs.store D
+stage-statics D w ct j h = elim (get_elem? (pr.Defs.table D) j) as (λ o. get_elem? (pr.Defs.table D) j ≡ o → (statics_at D w ct j).0 ≡ pr.Defs.store D) [
+    | some en ↦ λ q. grind (q, sig-statics (pr.Defs.store D) (pr.Defs.decls D) (pr.Defs.g D) ct (Entry.sig en) (grind (q, h)))
+    | none ↦ λ q. let f : false ≡ true = grind (q, h) in absurd (cc f)
+  ] refl
+
+-- A call of an open callee isn't one `calls_one` holds of: the call's type is `call_type`'s.
+pub calls-type : (fv : Value) (vs : List Value) (j : ℕ) (m : Machine) → calls_one (Machine.process m) (frame_at m) fv vs j ≡ true
+    → apply_type_of fv vs m ≡ call_type (pr.Defs.store (mdefs m)) fv vs
+unfolding dispatch_type
+calls-type fv vs j m h = grind (h)
+
+-- The store a lookup grew to its own length is the store.
+pub calls-store : (s : List Node) (fv : Value) (vs : List Value) → eqb (length (call_type s fv vs).0) (length s) ≡ true → (call_type s fv vs).0 ≡ s
+unfolding call_type
+calls-store s fv vs h = prefix-same s (call_type s fv vs).0 (lookup_tuple-prefix s (of_list (fv ∷ vs))) (grind (h))
+
+pub calls-facts : (fv : Value) (vs : List Value) (j : ℕ) (m : Machine) → calls_one (Machine.process m) (frame_at m) fv vs j ≡ true
+    → (ct : ℕ) × OneFacts fv vs j ct m
+calls-facts fv vs j m h =
+  let D = mdefs m in
+  let C = call_type (pr.Defs.store D) fv vs in
+  let T : apply_type_of fv vs m ≡ C = calls-type fv vs j m h in
+  elim C.1 as (λ o. C.1 ≡ o → (ct : ℕ) × OneFacts fv vs j ct m) [
+    | some ct ↦ λ e.
+        let b : calls_ct D (frame_at m) (length C.0) (some ct) j ≡ true = grind (h, e) in
+        let st : C.0 ≡ pr.Defs.store D = calls-store (pr.Defs.store D) fv vs (grind (b)) in
+        (ct, (grind (T, e), grind (T, st), grind (b), grind (b), grind (b), runs_entry-runs _ j (grind (b)), stage-statics D (frame_at m) ct j (grind (b))))
+    | none ↦ λ e. let f : false ≡ true = grind (h, e) in absurd (cc f)
+  ] refl
+
+-- ---- What the call ends in
+
+-- A body to enter: the one `body_at` gives, else none at all.
+abbrev pub no_code : Code
+no_code = record { code = []; slotnames = []; nargs = 0; isva = false; site = none; facts = no_facts }
+
+abbrev pub the_body : Option (List Code) → ℕ → Code
+the_body bs k = elim (body_at bs k) [ | some c ↦ c | none ↦ no_code ]
+
+abbrev pub the_args : Option (List Code) → ℕ → List Value → List Value
+the_args bs k vs = elim (args_for (the_body bs k) vs) [ | some xs ↦ xs | none ↦ [] ]
+
+-- **Body `k` entered in frame `fr`**, by a call of `fv` on `vs` from `m`: `k` is a body, which takes the values, and
+-- `fr` is its first frame, at the caller's world, with no handler open.
+abbrev pub EntryAt : Option (List Code) → Value → List Value → ℕ → Frame → Machine → Type 0
+EntryAt bs fv vs k fr m =
+  (body_at bs k ≡ some (the_body bs k))
+  × (args_for (the_body bs k) vs ≡ some (the_args bs k vs))
+  × (Frame.slots fr ≡ Frame.slots (entry_frame k (the_body bs k) (fv ∷ the_args bs k vs) (frame_at m)))
+  × (Frame.values fr ≡ Frame.values (entry_frame k (the_body bs k) (fv ∷ the_args bs k vs) (frame_at m)))
+  × (Frame.handlers fr ≡ [])
+  × (Frame.at fr ≡ frame_at m)
+
+-- **A call's result that the reading pins**: a body entered (`EntryAt`), or a stop no handler catches; the machine
+-- as it was either way. Never a value, nor a question.
+abbrev pub OneEnd : Option (List Code) → Value → List Value → Machine → Step Called × Machine → Type 0
+OneEnd bs fv vs m (done (enter k fr), n) = (n ≡ m) × EntryAt bs fv vs k fr m
+OneEnd bs fv vs m (done (ready v), n) = ⊥
+OneEnd bs fv vs m (done (asked q), n) = ⊥
+OneEnd bs fv vs m (stop y, n) = (n ≡ m) × (catchable y ≡ false)
+
+pub oneend-of : (bs : Option (List Code)) (fv : Value) (vs : List Value) (m : Machine) (r : Step Called × Machine)
+    → ((k : ℕ) (fr : Frame) (n : Machine) → r ≡ (done (enter k fr), n) → (n ≡ m) × EntryAt bs fv vs k fr m)
+    → ((v : Value) (n : Machine) → r ≡ (done (ready v), n) → ⊥)
+    → ((q : _) (n : Machine) → r ≡ (done (asked q), n) → ⊥)
+    → ((y : _) (n : Machine) → r ≡ (stop y, n) → (n ≡ m) × (catchable y ≡ false))
+    → OneEnd bs fv vs m r
+oneend-of bs fv vs m (done (enter k fr), n) he hr hq hs = he k fr n refl
+oneend-of bs fv vs m (done (ready v), n) he hr hq hs = hr v n refl
+oneend-of bs fv vs m (done (asked q), n) he hr hq hs = hq q n refl
+oneend-of bs fv vs m (stop y, n) he hr hq hs = hs y n refl
+
+-- The machine with its own definitions back is the machine.
+pub with-self : (m : Machine) → with_process (with_defs (d.with_store (pr.Defs.store (mdefs m)) (mdefs m)) (Machine.process m)) m ≡ m
+with-self m = refl
+
+pub store-self : (D : pr.Defs) → d.with_store (pr.Defs.store D) D ≡ D
+store-self D = refl
+
+-- **A method's call that the reading pins** enters a body or stops uncaught, the machine as it was.
+pub one-apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (j ct : ℕ) (m : Machine)
+    → OneFacts fv vs j ct m → OneEnd bs fv vs m (s_apply bs dl fv vs m)
+one-apply bs dl fv vs j ct m F =
+  let w = with-self m in
+  let z = store-self (mdefs m) in
+  oneend-of bs fv vs m (s_apply bs dl fv vs m)
+    (λ k fr n e. (grind (e, F.0, F.1, F.2, F.3, F.4, F.5, F.6, w, z), (grind (e, F.0, F.2, F.3, F.4, F.5), grind (e, F.0, F.2, F.3, F.4, F.5),
+      grind (e, F.0, F.2, F.3, F.4, F.5), grind (e, F.0, F.2, F.3, F.4, F.5), grind (e, F.0, F.2, F.3, F.4, F.5), grind (e, F.0, F.2, F.3, F.4, F.5))))
+    (λ v n e. let f : false ≡ true = grind (e, F.0, F.2, F.3, F.4, F.5) in absurd (cc f))
+    (λ q n e. let f : false ≡ true = grind (e, F.0, F.2, F.3, F.4, F.5) in absurd (cc f))
+    (λ y n e. (grind (e, F.0, F.1, F.2, F.3, F.4, F.5, F.6, w, z), grind (e, F.0, F.2, F.3, F.4, F.5)))
+
+-- A look that the reading pins finds entry `j`, the machine as it was.
+pub one-probe : (fv : Value) (vs : List Value) (j ct : ℕ) (m : Machine) → OneFacts fv vs j ct m → probe fv vs m ≡ (some (Runs j), m)
+one-probe fv vs j ct m F = let w = with-self m in grind (F.0, F.1, F.2, F.3, F.4, F.5, w, store-self (mdefs m))
+
+-- Whether the call's callee is a function `make_base_fn` made, and whether entry `j` takes the program's own types alone.
+abbrev pub made_value_of : Machine → Value → Bool
+made_value_of m fv = made_value (seals_of (Machine.process m)) fv
+
+abbrev pub owned_at : Machine → ℕ → Bool
+owned_at m j = owned_entry (defs_of (Machine.process m)) j
+
+-- So does a call by `s_fn`, which may look first.
+pub one-fn : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (j ct : ℕ) (m : Machine)
+    → OneFacts fv vs j ct m → OneEnd bs fv vs m (s_fn bs dl fv vs m)
+one-fn bs dl fv vs j ct m F =
+  let P : probe fv vs m ≡ (some (Runs j), m) = one-probe fv vs j ct m F in
+  let A = one-apply bs dl fv vs j ct m F in
+  elim (made_value_of m fv) as (λ c. made_value_of m fv ≡ c → OneEnd bs fv vs m (s_fn bs dl fv vs m)) [
+    | true ↦ λ c.
+        let E : s_fn bs dl fv vs m ≡ cond (owned_at m j) (s_apply bs dl fv vs m) (stop (refused 1573), m) = grind (c, P) in
+        subst (λ r. OneEnd bs fv vs m r) (sym E)
+          (elim (owned_at m j) as (λ o. OneEnd bs fv vs m (cond o (s_apply bs dl fv vs m) (stop (refused 1573), m))) [
+            | true ↦ A
+            | false ↦ (refl, grind)
+          ])
+    | false ↦ λ c.
+        let E : s_fn bs dl fv vs m ≡ s_apply bs dl fv vs m = grind (c) in
+        subst (λ r. OneEnd bs fv vs m r) (sym E) A
+  ] refl
+
+-- ---- A call statement's callee and arguments
+
+-- The values of operands that are all literals; none where one isn't.
+abbrev pub literals : List Operand → Option (List Value)
+literals [] = some []
+literals (literal v ∷ rest) = elim (literals rest) [ | some vs ↦ some (v ∷ vs) | none ↦ none ]
+literals (other ∷ rest) = none
+
+-- Literal arguments read as their values, the machine as it was.
+pub traverse-literals : (ci : Code) (args : List Operand) (vs : List Value) (m : Machine) → literals args ≡ some vs
+    → traverse (read_m ci) args m ≡ (done vs, m)
+traverse-literals ci [] vs m h = grind (h)
+traverse-literals ci (literal v ∷ rest) vs m h =
+  elim (literals rest) as (λ o. literals rest ≡ o → traverse (read_m ci) (literal v ∷ rest) m ≡ (done vs, m)) [
+    | some ws ↦ λ e. grind (h, e, traverse-literals ci rest ws m e)
+    | none ↦ λ e. let f : false ≡ true = grind (h, e) in absurd (cc f)
+  ] refl
+traverse-literals ci (other ∷ rest) vs m h = let f : false ≡ true = grind (h) in absurd (cc f)
+
+-- A read's declaration and name, where it found a function.
+abbrev pub out_decl : Outcome → ℕ
+out_decl (ok (function e k)) = e
+out_decl other = 0
+
+abbrev pub out_name : Outcome → List ℕ
+out_name (ok (function e k)) = k
+out_name other = []
+
+pub entry_of-fn : (o : Outcome) (p : pr.Process) (w : ℕ) (vs : List Value) (j : ℕ) → calls_entry_of o p w vs j ≡ true
+    → (o ≡ ok (function (out_decl o) (out_name o))) × (b.op_decl (out_decl o) ≡ false) × (calls_one p w (function (out_decl o) (out_name o)) vs j ≡ true)
+entry_of-fn (ok (function e k)) p w vs j h = (refl, grind (h), grind (h))
+entry_of-fn other p w vs j h = let f : false ≡ true = grind (h) in absurd (cc f)
+
+-- **A call of Main's global `n` on literal arguments, whose `calls_entry` reading holds**: the global holds a function
+-- no builtin runs, and the call enters a body or stops uncaught, the machine as it was.
+pub one-call : (l : List Code) (ci : Code) (n : List ℕ) (args : List Operand) (vs : List Value) (j : ℕ) (m : Machine)
+    → literals args ≡ some vs → reads_alike (Machine.process m) (frame_at m) (calls_entry main n vs j) ≡ true
+    → (de : ℕ) × (k : List ℕ) × (read_in main (frame_at m) n (Machine.process m) ≡ ok (function de k))
+      × OneEnd (some l) (function de k) vs m (s_call_with (some l) ci (global main n ∷ args) m)
+one-call l ci n args vs j m L h =
+  let o = read_in main (frame_at m) n (Machine.process m) in
+  let E = entry_of-fn o (Machine.process m) (frame_at m) vs j h in
+  let T : traverse (read_m ci) args m ≡ (done vs, m) = traverse-literals ci args vs m L in
+  let R : s_call_with (some l) ci (global main n ∷ args) m ≡ s_fn (some l) (out_decl o) (function (out_decl o) (out_name o)) vs m = grind (E.0, E.1, T) in
+  (out_decl o, out_name o, E.0,
+    subst (λ r. OneEnd (some l) (function (out_decl o) (out_name o)) vs m r) (sym R)
+      (let K = calls-facts (function (out_decl o) (out_name o)) vs j m E.2 in
+       one-fn (some l) (out_decl o) (function (out_decl o) (out_name o)) vs j K.0 m K.1))

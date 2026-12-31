@@ -1,0 +1,13 @@
+# prelude_laws: proof ledger
+
+What `prelude_laws` claims, and how each claim stands (#369; the format is `tools/typescript/src/proof_ledger.ts`'s).
+
+| Id | Claim | Status | Rests on |
+|---|---|---|---|
+| `prelude_laws.base-is` | `BaseSource.base_process`, the process every program starts from, is the value `P` that the build prints (#4420): each file's parse, each group's run and the end with `Base.Sys` and the seal are computed by the checker, and `Joined` joins them | proved: `joined` | `lower.prelude-files`, `lower.base-source-sys` |
+| `prelude_laws.with-text` | Base's source with one more text of Base's as its last file ends as the run of that text's statements from what the prelude's own files leave (#4420) | proved: `with_text-runs` | `prelude_laws.base-is` |
+| `prelude_laws.base-methods` | in `base_process`, `isnothing` of an `Int64` returns `false` and `>` of two returns their comparison, for every word and at any larger depth and fuel, and no body of Base's names a global of Main's (#3905) | proved: `greater-base` | `prelude_laws.base-is`, `lower.from-source` |
+| `prelude_laws.checked-add` | in `base_process`, `checked_add` of two `Int64`s whose sum fits returns it (#3905) | proved: `checked_add-base` | `prelude_laws.base-is`, `lower.from-source` |
+| `prelude_laws.hash-after-prelude` | after the whole prelude and `HashSource`'s text as one more file, `hash(x::UInt64, h::UInt)` returns `base`'s `hash_uint64`, for every word (#3905) | proved: `hash-after-prelude` | `prelude_laws.with-text`, `lower.hash-from-source` |
+| `prelude_laws.gcd-after-prelude` | after the whole prelude and `gcd`'s text as one more file, the generic `gcd` of two `UInt64`s returns `euclid a b`, the recursion that replaces `(a, b)` by `(b, a % b)` until `b` is zero, for every two words (#3905); that this is the greatest common divisor is not claimed | proved: `gcd-after-prelude` | `prelude_laws.with-text` |
+| `prelude_laws.marks` | every function ends and never panics: the crate has none | proved: `marks` | |

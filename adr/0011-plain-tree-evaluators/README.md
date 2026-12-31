@@ -1,6 +1,6 @@
 # 0011: The tree evaluators are plain reference implementations, and never optimize
 
-- **Status:** Accepted, 2026-12-26
+- **Status:** Accepted, 2026-12-26; its last consequence amended 2026-12-31 (#3852)
 - **Decided by:** the maintainer, 2026-12-26: "The eval tree evaluator should not optimize code; it
   exists to define explicable reference implementations. The goal is inspectability of reading the
   implementation." Asked whether the same holds for lowering's `reval`, the maintainer answered "Both
@@ -62,6 +62,11 @@ plain.
 - A layer that makes a tree evaluator faster, for a test that takes too long, makes the test smaller
   or moves it to `eval_ir` instead.
 - The tree evaluators speak to the outside by the binding's own operations (`tell`, `hear`, `world`), and
-  the binding they run under is eval's `Listed`: replies recorded beforehand, one list for the writes and
-  one for the asks (#3710, #3844). It serves a reference evaluator and no live world: a tree evaluator
-  opens no file and calls no library, and a program that needs one runs on `eval_ir`.
+  run under any two bindings, one for effects and one for foreign calls, as the machine does (`run_under`,
+  `reval_under`). They know nothing of what stands behind a binding, so their steps read the same whether it
+  is eval's `Listed`, with replies recorded beforehand (#3710, #3844), or a live world. A tree evaluator
+  still opens no file and calls no library by itself.
+  - *Amended 2026-12-31 (#3852).* Until then this said that they run under `Listed` only and serve no live
+    world. A tree under recorded replies can only be compared with a run that is already over; under the
+    host's own bindings it can stand in for the machine in the same session, and is judged there. Decision 1
+    is untouched: a binding is a parameter, no optimization.
