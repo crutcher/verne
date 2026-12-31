@@ -49,4 +49,5 @@ The state is in [src/State.antt](src/State.antt), 300 lines; the moves are in [s
 - `Stop.impossible`, apart from `undefined`: the program isn't blamed for a mistake of ours.
 - `ELSEWHERE`: an image that is only a part of `Base` says so. A name that it lacks, or a method that stands there without its code, ends the run as unsupported; before, it counted as something that doesn't exist.
 - `NOWHERE`: an image says of a name that code mentions and that means nothing in `Main` that it's imported from there. Any other name that isn't found in a module that uses `Base` ends the run as unsupported.
+- `UNSEEN`: the same for a module of the program's own that isn't here whole, for instance because it has an `include` of its own. All that it exports is in the image. What such a module gets by `using` stands beside a `NOWHERE` of its own, which says that the module itself hasn't that name.
 - `Engine` has a view of its own, `shows`, and a proof `seen` that this is what the host would see of the state that it stands for. A task's object has a fourth cell that no program sees: whether it runs a generator.

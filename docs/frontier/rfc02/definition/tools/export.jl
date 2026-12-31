@@ -618,6 +618,7 @@ function type_names(f, @nospecialize(T), seen = nothing)
     seen
 end
 const OWN_MODULES = Module[]     # those that the programs' file has made, without `Main`
+const USINGS = Pair{Module,Vector{Module}}[]     # which modules `Main` and those used then: rc1's list has no worlds, and a program's own `using` adds to it
 const VARIABLES = Dict{Tuple{Module,Symbol},Any}()       # their global variables with the values they had then, or UNSET
 is_ours(m::Module) = m === Main || parentmodule(m) !== m && is_ours(parentmodule(m))
 "`Main` and what the programs' file made in it: not `Base`, whose parent is `Main` too, nor the tools."
@@ -652,6 +653,7 @@ function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
     m === Main && (VARIABLES[(Core, :_toplevel_eval)] = Core._toplevel_eval)
     push!(seen, m)
     m !== Main && of_programs(m) && push!(OWN_MODULES, m)
+    of_programs(m) && push!(USINGS, m => usings_now(m))
     for n in names(m; all = true)
         there = isdefinedglobal(m, n)
         is_declared(m, n) && (VARIABLES[(m, n)] = there ? getglobal(m, n) : K.UNSET)
@@ -1160,7 +1162,7 @@ are their own, which nobody can tell apart as long as no program defines a name 
 """
 function giver(m::Module, n::Symbol)
     of_programs(m) && binding_kind(m, n) in (Base.PARTITION_KIND_IMPLICIT_CONST, Base.PARTITION_KIND_IMPLICIT_GLOBAL) || return nothing
-    for used in ccall(:jl_module_usings, Any, (Any,), m)
+    for used in get(Dict(USINGS), m, usings_now(m))
         Base.isexported(used, n) && has_value(used, n) && return used
     end
     no_place("the module that gives ", m, " the name ", n)
@@ -1175,14 +1177,8 @@ function brought_in(m::Module, n::Symbol)
     there.mod, there.name, Base.binding_kind(p) == Base.PARTITION_KIND_IMPORTED
 end
 
-"""
-Which modules does each of the program's own use? All that rc1 lists count, also those that give no name: two of them may export one name, and then nobody
-has it. `Main` counts from the moment that it uses one of the program's modules. Until then it has what every `Main` has.
-"""
-function all_usings()
-    usings(m) = Module[k for k in ccall(:jl_module_usings, Any, (Any,), m)]
-    Pair{Module,Vector{Module}}[m => usings(m) for m in (Main, OWN_MODULES...) if m !== Main || any(of_programs, usings(m))]
-end
+"The modules that this one uses by now. All that rc1 lists count, also those that give no name: two of them may export one name, and then nobody has it."
+usings_now(m::Module) = Module[k for k in ccall(:jl_module_usings, Any, (Any,), m)]
 
 "What the names mean, and which have no place."
 function meanings(names)
@@ -1195,12 +1191,12 @@ function meanings(names)
     if (Core, :_toplevel_eval) in names && K.FRONTEND isa Function && nameof(K.FRONTEND) === :__script_exit_eval
         push!(known, (app("frontend", val(K.FRONTEND)), "installed top-level lowerer"))
     end
-    usings = all_usings()
+    usings, later = USINGS, [m => usings_now(m) for m in (Main, OWN_MODULES...)]
     # what the program's own modules get by a `using` that they ran themselves: only now is it known which modules they use
     late = unique((k, n) for (m, n) in names if of_programs(m) && giver(m, n) === nothing && !has_value(m, n)
         for k in ccall(:jl_module_usings, Any, (Any,), m) if Base.invokelatest(Base.isexported, k, n) && has_value(k, n))
     # what two of them export: the program may ask for it by a name that it makes
-    for (m, ks) in usings, k in ks, n in (of_programs(k) ? Base.names(k) : Symbol[]), j in ks
+    for (m, ks) in later, k in ks, n in (of_programs(k) ? Base.names(k) : Symbol[]), j in ks
         j !== k && all(k -> has_value(k, n) && Base.invokelatest(Base.isexported, k, n), (j, k)) && append!(late, ((j, n), (k, n)))
     end
     unique!(late)
@@ -1209,10 +1205,15 @@ function meanings(names)
         x = pop!(todo)
         x in names && continue
         push!(names, x)
-        from = brought_in(x...)
+        from, by_using = brought_in(x...), giver(x...)
         from === nothing || push!(todo, (from[1], from[2]))
+        by_using === nothing || push!(todo, (by_using, x[2]))
     end
     given = Dict((m, n) => giver(m, n) for (m, n) in names if giver(m, n) !== nothing)
+    # A name that a module hasn't itself may come from each module that it uses. Of the others' names, too, the image has to say whether they're exported
+    for (m, n) in collect(names), k in get(Dict(later), m, Module[])
+        of_programs(k) || !haskey(given, (m, n)) && (has_value(m, n) || is_declared(m, n)) || push!(names, (k, n))
+    end
     for (k, n) in sort!(late; by = p -> (home(p[1]), String(p[2])))
         any(p -> p.second === k && p.first[2] === n, given) || push!(known, (app("exports", home(k), text(n)), string(plainly(k), " exports ", n)))
     end
@@ -1235,6 +1236,12 @@ function meanings(names)
             push!(known, (app("means", home(m), text(n), meaning(m, n)), said))
         end
     end
+    # and whether such a name is exported, where not all of the module's names are here
+    said_so = Set((app.args[1], app.args[2]) for (app, _) in known if app.head == "exports")
+    for (m, n) in sort!(collect(names); by = p -> (home(p[1]), String(p[2])))
+        of_programs(m) || !at_first(Base.isexported, m, n) || (home(m), text(n)) in said_so ||
+            push!(known, (app("exports", home(m), text(n)), string(plainly(m), " exports ", n)))
+    end
     # all that the program's own modules export, since a program may begin to use one
     for m in (Main, OWN_MODULES...), n in sort!(Base.names(m))
         Base.isexported(m, n) && n !== nameof(m) && !any(p -> p.second === m && p.first[2] === n, given) &&
@@ -1251,9 +1258,18 @@ function meanings(names)
     for m in sort!(unique(m for (m, _) in names); by = home)
         of_programs(m) || push!(known, (app("uses", home(m), ELSEWHERE), string("not all names of ", plainly(m), " are here")))
     end
+    # Nor has it all of the program's own: not `include`, nor what the shapes have no place for. Then it says of what comes by `using` that the module
+    # itself hasn't it
+    for m in (Main, OWN_MODULES...)
+        any(n -> !((m, n) in names) && has_value(m, n), Base.names(m; all = true)) || continue
+        push!(known, (app("uses", home(m), UNSEEN), string("not all names of ", plainly(m), " are here, but all that it exports")))
+        for (k, n) in sort!([p for p in keys(given) if p[1] === m]; by = p -> String(p[2]))
+            push!(known, (app("means", home(m), text(n), app("imported", NOWHERE, text(n), "false")), string(plainly(m), " has no ", n, " of its own")))
+        end
+    end
     known, left_out
 end
-const ELSEWHERE, NOWHERE = 1_000_000, 1_000_001      # the numbers of no modules
+const ELSEWHERE, NOWHERE, UNSEEN = 1_000_000, 1_000_001, 1_000_002      # the numbers of no modules
 
 "The names of all objects and variables in these terms, and in the objects that they lead to."
 function starts(xs)

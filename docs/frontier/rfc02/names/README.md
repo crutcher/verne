@@ -8,7 +8,7 @@ first and saves it. Then Julia is asked, with `--depwarn=error`.
 |---|---|
 | `bun graphs.ts PHASE names 0 15000`, the phases being `predict`, `compare`, `settle` and `summary`, in turn | graphs of modules |
 | the same with `circles 0 4000` | graphs with explicit circles, in both editions |
-| the same with `long 0 720` | routes of imports through 12 to 23 relays, longer than the 20 places that the definition looks at |
+| the same with `long 0 720` | routes of imports through 12 to 23 relays; before, the definition looked at 20 places only |
 | `bun ages-run.ts predict`, then `compare` | 1,445 about world ages |
 | `bun loading.ts predict loading`, then `compare loading` | 3,700 sets of files, with both lowerers |
 | `PADDED=1 bun loading.ts compare loading`, before the plain `compare` | the test for number 8 of the departures |

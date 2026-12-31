@@ -192,7 +192,7 @@ const rightUntil = (a: Answer, b: Asked, g: Graph) => {
   const k = a.rows.indexOf(9000), ours = parts(a, g), theirs = parts(b, g);
   if (k >= g.events.length) // it only stops at a read: all else is there to be compared
     return a.said === b.said && a.rows.every((x, i) => x === 9000 || x === b.rows[i]);
-  return ours[k] === "a name passed on through too many modules" && a.rows.slice(0, k).every((x, i) => x === b.rows[i] && ours[i] === theirs[i]);
+  return ours[k] === "a name from a module that isn't here whole" && a.rows.slice(0, k).every((x, i) => x === b.rows[i] && ours[i] === theirs[i]);
 };
 
 async function compare() {
