@@ -12,6 +12,13 @@ RFC 13's tail calls (`Tail`: on or off, and how many dropped calls a frame recor
 ADR 0010: whose binding answers a program's foreign calls; only the reference platform for now). Each profile is a `Semantics` too, with ADR 0008's
 reference profile, `profile::reference()`, pinning the values that must match Julia.
 
+The pipeline's phases and passes have names here too (module `phases`; ADR 0013, #4054,
+docs/design/phase-reification.md): the ids of the phases, the analyses, the optimizer's transforms and
+the evaluator's features, and one record of options for each phase in `Semantics` (`lowerer`,
+`analyzer`, `optimizer`). As `xir`'s marks do, an id only names a thing, and the crate that owns it gives
+it meaning. The plan says which analyses may run, from `Semantics` alone: one that is always-on, or one
+that an enabled consumer (a transform or an evaluator feature) requires.
+
 `Limits` and `Semantics` are no Julia values. No Julia binding reads or sets it; a program learns of a limit only by
 reaching it, and only a host (ADR 0002) chooses the profile.
 
@@ -30,6 +37,11 @@ for test generators' bounds (`MAX_LIMBS`, `TUPLE_DEPTH`).
 | `cli()`, `difftest()`, `testing()` | The profiles. Each proves `fits` (its parser's levels and its calls' frames fit its stack together: `parse_depth · PARSE_LEVEL_BYTES + call_depth · CALL_FRAME_BYTES ≤ stack_bytes`) and `layered` (no layer bounds below the one before it: `parse_depth ≤ type_depth`, so what parses also lowers) |
 | `Semantics`, `Root`, `Tail`, `Platform` (`profile`, re-exported at the root) | One structure specifying runtime semantics (#1688): `limits`, `root` (`Recursion` or `Machine`; the two agree, so it decides how a run goes, never what it gives), `tail` (`on`, `keep`: RFC 13's switch and K), `platform` (`Reference` only, ADR 0010, #2481: the platform whose foreign-call binding answers the run, `platform::Reference` for ADR 0008's Linux x86-64; a host picks the binding by it, with its own host part: the binary the OS's, the drivers and tests an in-memory one). eval re-exports `Root` as `eval::eval_ir::Root` |
 | `profile::cli()`, `difftest()`, `testing()`, `reference()` | The profiles as `Semantics` values. Each proves its bounds are its namesake's `Limits` profile, unchanged, that tail calls are off, and that it answers as the reference platform; each runs the recursion. What a host does with a run's effects is the binding it gives the run (eval's `Env`, #2415), not a profile's switch. `reference` is ADR 0008's reference profile: the drivers' bounds, tail calls off; its root is free, as the roots agree |
+| `phases::Phase`, `Analysis`, `OptimizerPass`, `EvaluatorFeature`, `Consumer` | The ids (#4057): ADR 0013's eight phases; the analyses (`TailPosition`, `Effects`); the transforms (none yet, E5's are the first); the evaluator's features (`TailMove`); and a consumer, a transform or a feature |
+| `phases::LowererOptions`, `AnalyzerOptions`, `OptimizerOptions` | `Semantics`' records for those phases (`lowerer`, `analyzer`, `optimizer`): language features, one off switch for each always-on analysis, one switch for each transform (#3687, Q6). All empty for now; every profile proves no transform is on (`no_transform`) |
+| `phases::enabled`, `planned`, `at_exit` | The plan, each equal to its spec (`specs/Phases.antt`): whether a consumer is on (the tail move by `tail.on`), whether an analysis may run, and whether the evaluator must find its result when the optimizer is done |
+| `specs/Phases.antt`: `requires`, `needs`, `reaches`, `home`, `always_on`, `planned`, `at_exit` | What each consumer reads, what each analysis reads, and the plan built from them |
+| `lemmas/Phases.antt`: `planned-only`, `at_exit-planned`, `analyses-all`, `no_transform-off` | A planned analysis is always-on or reached by an enabled consumer; what the evaluator must find is planned; the analyses' list names each one; with no transform on, each is off |
 | `profile::TAIL_KEEP` | RFC 13's K, the dropped calls a frame records: 5, as MIT Scheme keeps 5 reductions a subproblem |
 | `CALL_FRAME_BYTES`, `PARSE_LEVEL_BYTES` | The stack a waiting call takes, at most, 4 KB (measured at about 2.3 KB), and a level of the parser's recursion, 512 bytes (measured at 230) (#1254) |
 | (values) | `cli` covers Julia 1.14.0-rc1's working range on its 1 GiB stack (#1254): 400,000 parser levels (about 14,800 levels of nesting, where Julia's parser overflows near 9,675 on 8 MiB) and 200,000 calls (Julia runs past 150,000). Its fuel is 2^62 steps a statement, which no run spends (RFC 02, #921): a program that never ends runs until it is stopped, as in Julia, and `verne` writes what it does as it runs, each write before the program's next step, on either evaluator (#921). A deep recursion now meets `call_depth` (`StackOverflowError`) where it used to run out of fuel near 100,000 calls. `difftest` and `testing` keep 2,000 and 100,000: their programs run on 1 GiB stacks too, and don't nest deeper. |
@@ -40,10 +52,12 @@ range on its target.
 ## How it is checked
 
 - **Proofs:** the crate is `#![total]` and `#![never_panics]`, and limited to `no_more` (`specs/Allows.antt`);
-  each profile's `fits` and `layered` are proved in its contract.
+  each profile's `fits` and `layered` are proved in its contract, and so is `no_transform`; the plan's laws in
+  `lemmas/Phases.antt`.
 - **Tests** (`src/tests.rt`): each profile's values, and the fit as numbers; each `Semantics` profile's
-  switches and platform.
+  switches and platform; the plan in every profile, and with the tail move on.
 
 ## Pitfalls
 
-None recorded yet.
+- **A clause sees one value of an enum with no variants** (Rattle's threat model), so a spec can't
+  `elim` an `OptimizerPass` while it has none: `on` and `requires` give `false` and `[]` for every one.
