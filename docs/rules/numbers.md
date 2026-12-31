@@ -65,3 +65,39 @@ println((false * Inf, false * -Inf, 0 * Inf))
 `false` is a strong zero: its product with infinity or `NaN` is zero
 ([`Bool`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/docs/basedocs.jl#L2403)). The zero keeps the sign of the other factor. All this is true
 although `false == 0`.
+
+**A negative floating zero comes before a rational zero, even though they compare equal with `==`.**
+*a bug* · [#1477](https://github.com/crutcher/verne/issues/1477) · Exact · Verne refuses it so far ([#2606](https://github.com/crutcher/verne/issues/2606))
+
+```julia
+x, y = -0.0, 0//1
+println((x == y, isless(x, y), cmp(x, y)))
+# (true, true, -1); 1.14.0-rc1 and rc2: (true, true, 0)
+```
+
+[`cmp`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/operators.jl#L493) uses the order of `isless`. Once `isless(x, y)` holds,
+there can't be a tie. Julia returns 0 for this pair, as if both zeros had the same sign.
+
+**An exact multiple has zero remainder even when the divisor is unsigned and the quotient rounds up.**
+*a bug* · [#2851](https://github.com/crutcher/verne/issues/2851) · Exact · Verne refuses it so far ([#101](https://github.com/crutcher/verne/issues/101))
+
+```julia
+println(Int(rem(10, 0x05, RoundUp)))
+# 0; 1.14.0-rc1 and rc2: 10
+```
+
+`0x05` is five as a `UInt8`. The quotient is exactly two, so rounding it changes nothing.
+With a positive divisor the remainder must be
+between −5 and 0, excluding −5 ([rounding up](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/div.jl#L99)).
+
+**The largest power of 8 that fits in an integer stays positive, even if the next power overflows.**
+*a bug* · [#3166](https://github.com/crutcher/verne/issues/3166) · Exact · Verne refuses it so far ([#101](https://github.com/crutcher/verne/issues/101))
+
+```julia
+println(prevpow(8, typemax(Int)))
+# 1152921504606846976; 1.14.0-rc1 and rc2: -9223372036854775808
+```
+
+On a 64-bit machine, `8^20` fits and `8^21` is one too large. The next power wraps to the most
+negative integer. That number passes the upper bound but fails the other half of the
+[definition](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/intfuncs.jl#L672).

@@ -1,0 +1,406 @@
+-- Rows through calls of the program's functions (E4 IPO layer 3b-3, #3914): `effect_free` of a body each of whose
+-- statements acts on its frame alone (`pure_frame`) or calls a function Main's global holds (`fn_stmt`), where the
+-- mark's readings say that the global holds a function no builtin runs (`read_function`), and every body a call may
+-- enter is a row of the summary that claims `effect_free` and reads the same (`CoveredAt`).
+--
+-- - **Where the readings hold** (`RunsAt`): at the frame's world and at each open handler's (`HoldsAt`), as a catch
+--   takes the frame to its handler's world (`runs-caught`). A step keeps them: it changes what a process defines only
+--   by interned types (`FreeFrom`), and keeps the frame's world and handlers (`FrameKept`); a callee's run is
+--   `effect_free` by its own row.
+-- - **A call's step** (`fn-s_step`): the callee read where the readings hold is a function no builtin runs, so the
+--   step only interns (eval's `call-fn`) and enters, if it does, at the caller's world with no handler open, where
+--   the callee's row holds (`ctl-facts`).
+-- - `call-free-row`, `call-free-table`: the row's proof, and the summary's `effect_free` table.
+-- - `quiet-of-free`: such a row's `quiet` follows from its `effect_free`. A `quiet` row's own proof can't carry the
+--   readings past a call, since a `quiet` callee may redefine the global it read.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from native.Bool use eqb
+from native.List use get_elem?, take, length
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Option use Option, some, none, some-injective
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr
+from Rattle.base.specs use Value, Exception, ok, function
+from Rattle.ir.specs use Operand, global, main, call, assign, to_slot, to_global, rhs_call
+use Rattle.ir.specs as i
+from Rattle.xir.specs use XCode, XStmt, Mark, Effect, Reading, looked_up, read_global, read_function, effect_free, quiet, bare, julia
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.facts.specs.Lemmas.Triple use Every
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes, same_bytes-same
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use heap_of
+from Rattle.eval.specs.Interaction use Exchange, recorded
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, frame_at, Handler, handlers, SControl, plain, s_call, s_ask, Control, next, jump,
+    returned, Called, ready, enter, asked, on_called, on_m, deliver, s_call_with, s_step, step_with, told_m, quiet_m, trace_m, caught,
+    catch_in, stmt_at, run_called, run_control, returned_from, Result, finished, out_of_fuel, body_at, Dest, to_ssa, to_place, read_in, runner
+from Rattle.eval.specs.Effects use FreeFrom, EffectFree, defined, AllocOnly, Quiet
+from Rattle.eval.specs.Lemmas.Effects use MachFree, LocalIn, AsksIn, CallsIn, EntersAt, step_with-free-at, freefrom-closed, caught-free,
+    every-mono, every-get, every-take, Somes, effectfree-quiet
+from Rattle.eval.specs.Lemmas.Lift use After
+from Rattle.eval.specs.Lemmas.Laws use catch-parts, catch-leaves
+from Rattle.eval.specs.Lemmas.Plain use same-s_step, same-deliver, is_enter, is_leave
+from Rattle.eval.specs.Lemmas.FrameRun use stable-s_step, stable-deliver, frame_only, local_dest
+from Rattle.eval.specs.Lemmas.Calling use TypesOnly, CallEnd, call-fn, bound_readings, reads-defined
+from Rattle.eval.specs.Marks use reads_all, reads_alike, holds_at, function_of-ok
+use Rattle.eval.specs.Builtins as b
+from Rattle.passes.specs use In
+from Rattle.passes.specs.Effects use pure_frame, fn_read, reads_fn, fn_call, fn_stmt, call_frame, all_call_frame
+from Rattle.passes.specs.Summary use Summary, RowStart, RowProof, in_regime, TableFor, EffectHoldsIn, MarkSoundIn, free_mark, free_summary
+from Rattle.passes.specs.Effects use all_free, free_check
+from Rattle.passes.specs.Lemmas.Summary use row-throughlog
+from Rattle.passes.specs.Lemmas.Effects use and-true, machfree-kept, pure-s_step, pure-silent, told-plain, IsPlain
+from Rattle.passes.specs.Lemmas.Builtins use or-true
+from Rattle.passes.specs.Lemmas.Nothrow use told_m-quiet
+from Rattle.eval.specs.EvalIr use with_frame
+from Rattle.xir.specs use Rely
+
+-- ---- Where a frame may run
+
+-- Readings `rs` hold at the frame's world and at each open handler's.
+abbrev pub RunsAt : List Reading → Machine → Type 0
+RunsAt rs n = (reads_all (Machine.process n) (frame_at n) rs ≡ true)
+  × Every (λ h. reads_all (Machine.process n) (Handler.world h) rs ≡ true) (handlers n)
+
+-- The frame's world and handlers kept.
+abbrev pub FrameKept : Machine → Machine → Type 0
+FrameKept m n = (frame_at n ≡ frame_at m) × (handlers n ≡ handlers m)
+
+-- **Readings of bindings are kept** where what the process defines, the frame's world and its handlers are.
+pub runs-kept : (rs : List Reading) (m n : Machine) → bound_readings rs ≡ true
+    → defined (Machine.process n) ≡ defined (Machine.process m) → frame_at n ≡ frame_at m → handlers n ≡ handlers m
+    → RunsAt rs m → RunsAt rs n
+runs-kept rs m n bd ed ew eh r =
+  (reads-defined (Machine.process m) (Machine.process n) (frame_at n) rs bd ed
+     ∙ subst (λ w. reads_all (Machine.process m) w rs ≡ true) (sym ew) r.0,
+   subst (λ hs. Every (λ h. reads_all (Machine.process n) (Handler.world h) rs ≡ true) hs) (sym eh)
+     (every-mono (λ h. reads_all (Machine.process m) (Handler.world h) rs ≡ true) (λ h. reads_all (Machine.process n) (Handler.world h) rs ≡ true)
+       (λ h q. reads-defined (Machine.process m) (Machine.process n) (Handler.world h) rs bd ed ∙ q) (handlers m) r.1))
+
+-- A catch takes the frame to its innermost handler's world, and closes that handler.
+runs-catch : (rs : List Reading) (y : Exception) (j : ℕ) (m : Machine) → RunsAt rs m → RunsAt rs (catch_in y j m).1
+runs-catch rs y j m r =
+  elim (catch_in y j m).0 as (λ o. (catch_in y j m).0 ≡ o → RunsAt rs (catch_in y j m).1) [
+    | done l ↦ λ d.
+        let c = catch-parts y j m l d in
+        let top-ok : reads_all (Machine.process m) (Handler.world c.0) rs ≡ true =
+          subst (Somes (λ h. reads_all (Machine.process m) (Handler.world h) rs ≡ true)) c.1
+            (every-get (λ h. reads_all (Machine.process m) (Handler.world h) rs ≡ true) (handlers m) (length (handlers m) - 1) r.1) in
+        let rest-ok : Every (λ h. reads_all (Machine.process m) (Handler.world h) rs ≡ true) (take (length (handlers m) - 1) (handlers m)) =
+          every-take (λ h. reads_all (Machine.process m) (Handler.world h) rs ≡ true) (length (handlers m) - 1) (handlers m) r.1 in
+        rw (c.3, c.2, ap (λ f. Frame.handlers f) c.4) (top-ok, rest-ok)
+    | stop z ↦ λ d. subst (RunsAt rs) (sym (catch-leaves y z j m d).1) r
+  ] refl
+
+-- **A step's end, caught or not,** keeps them.
+pub runs-caught : {S : Type 0} (rs : List Reading) (j : ℕ) (x : Step Control × (Machine × S)) → RunsAt rs x.1.0 → RunsAt rs (caught j x).1.0
+runs-caught rs j (done c, ms) r = r
+runs-caught rs j (stop y, ms) r = runs-catch rs y j ms.0 r
+
+-- ---- A call's step
+
+-- What a statement's control may be: plain, or a body entered at `q`'s world with no handler open, its value
+-- to the frame.
+abbrev pub CtlOk : SControl → Machine → Type 0
+CtlOk (plain c) q = Unit {0}
+CtlOk (s_call k fr d) q = (Frame.at fr ≡ frame_at q) × (Frame.handlers fr ≡ []) × (local_dest d ≡ true)
+CtlOk (s_ask a d) q = ⊥
+
+-- A call statement's step from `q`.
+abbrev pub FnStep : Machine → Step SControl × Machine → Type 0
+FnStep q (done c, n) = MachFree q n × (trace_m n ≡ trace_m q) × CtlOk c q
+FnStep q (stop y, n) = MachFree q n × (trace_m n ≡ trace_m q)
+
+typesonly-free : (q n : Machine) → TypesOnly q n → MachFree q n
+typesonly-free q n e =
+  (([], ap (λ x. heap_of (Machine.process x)) e.0 ∙ sym (append-nil (heap_of (Machine.process q)))), ap (λ x. defined (Machine.process x)) e.0, e.1)
+
+fn-on_called : (q : Machine) (r : Step Called × Machine) (dst : Dest) → local_dest dst ≡ true → CallEnd q r
+    → FnStep q (bind_step r (on_called dst))
+fn-on_called q (stop y, n) dst l e = (typesonly-free q n e, ap trace_m e.0)
+fn-on_called q (done (enter k fr), n) dst l e = (typesonly-free q n e.0, ap trace_m e.0.0, (e.1.0, e.1.1, l))
+fn-on_called q (done (ready v), n) (to_ssa j) l e = (typesonly-free q n e.0, ap trace_m e.0.0, tt)
+fn-on_called q (done (ready v), n) (to_place (to_slot s)) l e = (typesonly-free q n e.0, ap trace_m e.0.0, tt)
+fn-on_called q (done (ready v), n) (to_place (to_global g s)) l e = absurd (cc (l))
+fn-on_called q (done (asked a), n) dst l e = absurd e.1
+
+not-true : (c : Bool) → not c ≡ true → c ≡ false
+not-true true h = absurd (cc (h))
+not-true false h = refl
+
+-- A reading that says Main's `n` holds a function no builtin runs, and holds: the read finds one.
+fn_read-ok : (p : Process) (w : ℕ) (n : List ℕ) (r : Reading) → fn_read n r ≡ true → reads_alike p w r ≡ true
+    → (dc : ℕ) × (k : List ℕ) × (read_in main w n p ≡ ok (function dc k)) × (b.op_decl dc ≡ false)
+fn_read-ok p w n (read_function main k dc) h a =
+  let e : n ≡ k = same_bytes-same n k (and-true (same_bytes n k) (not (b.op_decl dc)) h).0 in
+  let o = function_of-ok (read_in main w k p) dc a in
+  (dc, o.0, subst (λ z. read_in main w z p ≡ ok (function dc o.0)) (sym e) o.1, not-true (b.op_decl dc) (and-true (same_bytes n k) (not (b.op_decl dc)) h).1)
+fn_read-ok p w n other h a = absurd (cc (h))
+
+reads_fn-ok : (p : Process) (w : ℕ) (n : List ℕ) (rs : List Reading) → reads_fn rs n ≡ true → reads_all p w rs ≡ true
+    → (dc : ℕ) × (k : List ℕ) × (read_in main w n p ≡ ok (function dc k)) × (b.op_decl dc ≡ false)
+reads_fn-ok p w n [] h a = absurd (cc (h))
+reads_fn-ok p w n (r ∷ rs) h a = elim (or-true (fn_read n r) (reads_fn rs n) h) [
+  | inl q ↦ fn_read-ok p w n r q (and-true (reads_alike p w r) (reads_all p w rs) a).0
+  | inr q ↦ reads_fn-ok p w n rs q (and-true (reads_alike p w r) (reads_all p w rs) a).1
+  ]
+
+fn-call : (bs : Option (List Code)) (ci : Code) (rs : List Reading) (xs : List Operand) (dst : Dest) (q : Machine)
+    → local_dest dst ≡ true → fn_call rs xs ≡ true → reads_all (Machine.process q) (frame_at q) rs ≡ true
+    → FnStep q (bind_step (s_call_with bs ci xs q) (on_called dst))
+fn-call bs ci rs (global main n ∷ args) dst q l h a =
+  let o = reads_fn-ok (Machine.process q) (frame_at q) n rs h a in
+  fn-on_called q (s_call_with bs ci (global main n ∷ args) q) dst l (call-fn bs ci n args o.0 o.1 q o.2 o.3)
+fn-call bs ci rs other dst q l h a = absurd (cc (h))
+
+-- **A call statement's step**, where its readings hold: only types interned, nothing told, and a plain control or
+-- a body entered at the caller's world.
+pub fn-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) (rs : List Reading) (q : Machine)
+    → fn_stmt rs st ≡ true → reads_all (Machine.process q) (frame_at q) rs ≡ true → FnStep q (s_step bs ci j st q)
+fn-s_step bs ci j (julia (call xs)) rs q h a = fn-call bs ci rs xs (to_ssa j) q refl h a
+fn-s_step bs ci j (julia (assign (to_slot s) (rhs_call xs))) rs q h a = fn-call bs ci rs xs (to_place (to_slot s)) q refl h a
+fn-s_step bs ci j other rs q h a = absurd (cc (h))
+
+fnstep-free : (q : Machine) (r : Step SControl × Machine) → FnStep q r → MachFree q r.1
+fnstep-free q (done c, n) f = f.0
+fnstep-free q (stop y, n) f = f.0
+
+fnstep-trace : (q : Machine) (r : Step SControl × Machine) → FnStep q r → trace_m r.1 ≡ trace_m q
+fnstep-trace q (done c, n) f = f.1
+fnstep-trace q (stop y, n) f = f.1
+
+fnstep-ctl : (q : Machine) (r : Step SControl × Machine) (c : SControl) → FnStep q r → r.0 ≡ done c → CtlOk c q
+fnstep-ctl q (done c0, n) c f e = subst (λ x. CtlOk x q) (ap (λ s. elim s [ | done a ↦ a | stop z ↦ c0 ]) e) f.2
+fnstep-ctl q (stop y, n) c f e = absurd (cc (e))
+
+ctl-quiet : (c : SControl) (q : Machine) → CtlOk c (quiet_m q) → CtlOk c q
+ctl-quiet (plain c) q k = tt
+ctl-quiet (s_call j fr d) q k = k
+ctl-quiet (s_ask a d) q k = absurd k
+
+plain-ok : (c : SControl) (q : Machine) → IsPlain c → CtlOk c q
+plain-ok (plain c) q h = tt
+plain-ok (s_call k fr d) q h = absurd h
+plain-ok (s_ask a d) q h = absurd h
+
+-- ---- Such a statement's step through the binding
+
+call-frame_only : (rs : List Reading) (st : XStmt) → call_frame rs st ≡ true → frame_only st ≡ true
+call-frame_only rs (julia (assign (to_global g n) r)) h = absurd (cc (h))
+call-frame_only rs (julia i.latestworld) h = absurd (cc (h))
+call-frame_only rs (julia (assign (to_slot n) r)) h = refl
+call-frame_only rs other h = refl
+
+call-not_enter : (rs : List Reading) (st : XStmt) → call_frame rs st ≡ true → is_enter st ≡ false
+call-not_enter rs (julia (i.enter l)) h = absurd (cc (h))
+call-not_enter rs other h = refl
+
+call-not_leave : (rs : List Reading) (st : XStmt) → call_frame rs st ≡ true → is_leave st ≡ false
+call-not_leave rs (julia (i.leave hs)) h = absurd (cc (h))
+call-not_leave rs other h = refl
+
+-- **The step on the quiet machine**, of a statement that acts on its frame alone or calls such a function.
+pub call-told : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) (rs : List Reading)
+    (t : Machine × S) → call_frame rs st ≡ true → bound_readings rs ≡ true → reads_all (Machine.process t.0) (frame_at t.0) rs ≡ true
+    → MachFree (quiet_m t.0) (s_step bs ci j st (quiet_m t.0)).1 × (trace_m (s_step bs ci j st (quiet_m t.0)).1 ≡ [])
+      × ((c : SControl) → (told_m fa (s_step bs ci j st) t).0 ≡ done c → CtlOk c t.0)
+call-told fa bs ci j st rs t h bd a = elim (or-true (pure_frame st) (fn_stmt rs st) h) [
+  | inl p ↦ (machfree-kept (quiet_m t.0) (s_step bs ci j st (quiet_m t.0)).1 (pure-s_step bs ci j st p (quiet_m t.0)).1,
+             pure-silent bs ci j st t.0 p,
+             λ c e. plain-ok c t.0 (told-plain fa bs ci j st t p c e))
+  | inr f ↦
+      let aq : reads_all (Machine.process (quiet_m t.0)) (frame_at t.0) rs ≡ true =
+        reads-defined (Machine.process t.0) (Machine.process (quiet_m t.0)) (frame_at t.0) rs bd refl ∙ a in
+      let g : FnStep (quiet_m t.0) (s_step bs ci j st (quiet_m t.0)) = fn-s_step bs ci j st rs (quiet_m t.0) f aq in
+      let tr : trace_m (s_step bs ci j st (quiet_m t.0)).1 ≡ [] = fnstep-trace (quiet_m t.0) (s_step bs ci j st (quiet_m t.0)) g in
+      (fnstep-free (quiet_m t.0) (s_step bs ci j st (quiet_m t.0)) g, tr,
+       λ c e. ctl-quiet c t.0 (fnstep-ctl (quiet_m t.0) (s_step bs ci j st (quiet_m t.0)) c g (sym (told_m-quiet fa (s_step bs ci j st) t tr).0 ∙ e)))
+  ]
+
+-- Its telling keeps the frame's world and handlers.
+told-frame : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) (rs : List Reading) (t : Machine × S)
+    → call_frame rs st ≡ true → trace_m (s_step bs ci j st (quiet_m t.0)).1 ≡ [] → FrameKept t.0 (told_m fa (s_step bs ci j st) t).1.0
+told-frame fa bs ci j st rs t h tr =
+  let ef : Machine.frame (told_m fa (s_step bs ci j st) t).1.0 ≡ Machine.frame (s_step bs ci j st (quiet_m t.0)).1 =
+    (told_m-quiet fa (s_step bs ci j st) t tr).1 in
+  (ap (λ f. Frame.at f) ef ∙ stable-s_step bs ci j st (call-frame_only rs st h) (quiet_m t.0),
+   ap (λ f. Frame.handlers f) ef ∙ same-s_step bs ci j st (call-not_enter rs st h) (call-not_leave rs st h) (quiet_m t.0))
+
+-- And what the process defines but types is the step's.
+told-defined : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (ms : Machine × S)
+    → defined (Machine.process (told_m fa k ms).1.0) ≡ defined (Machine.process (k (quiet_m ms.0)).1)
+unfolding told_m
+told-defined fa k ms = refl
+
+returned_from-frame : {S : Type 0} (x : Result × (Machine × S)) (ms : Machine × S) → Machine.frame (returned_from x ms).1.0 ≡ Machine.frame ms.0
+returned_from-frame (finished o, y) ms = refl
+returned_from-frame (out_of_fuel, y) ms = refl
+
+run_called-frame : {S : Type 0} (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (k : ℕ) (fr : Frame) (ms : Machine × S)
+    → Machine.frame (run_called r bs (enter k fr) ms).1.0 ≡ Machine.frame ms.0
+run_called-frame r bs k fr ms =
+  elim (body_at bs k) as (λ o. body_at bs k ≡ o → Machine.frame (run_called r bs (enter k fr) ms).1.0 ≡ Machine.frame ms.0) [
+    | some body ↦ λ e. rw (e) (returned_from-frame (r body (with_frame fr ms.0, ms.1)) ms)
+    | none ↦ λ e. rw (e) refl
+  ] refl
+
+frame-then : {S : Type 0} (x : Step Value × (Machine × S)) (d : Dest) (m : Machine) → Machine.frame x.1.0 ≡ Machine.frame m
+    → local_dest d ≡ true → FrameKept m (bind_step x (λ v. on_m (deliver d v))).1.0
+frame-then (done v, ms) d m e l = (stable-deliver d v l ms.0 ∙ ap (λ f. Frame.at f) e, same-deliver d v ms.0 ∙ ap (λ f. Frame.handlers f) e)
+frame-then (stop y, ms) d m e l = (ap (λ f. Frame.at f) e, ap (λ f. Frame.handlers f) e)
+
+run_control-frame : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+    (c : SControl) (ms : Machine × S) (q : Machine) → CtlOk c q → FrameKept ms.0 (run_control fa r bs c ms).1.0
+run_control-frame fa r bs (plain c) ms q k = (refl, refl)
+run_control-frame fa r bs (s_call j fr d) ms q k = frame-then (run_called r bs (enter j fr) ms) d ms.0 (run_called-frame r bs j fr ms) k.2
+run_control-frame fa r bs (s_ask a d) ms q k = absurd k
+
+frame-step : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+    (x : Step SControl × (Machine × S)) (m : Machine) → FrameKept m x.1.0 → ((c : SControl) → x.0 ≡ done c → CtlOk c m)
+    → FrameKept m (bind_step x (run_control fa r bs)).1.0
+frame-step fa r bs (done c, ms) m k h =
+  let rc : FrameKept ms.0 (run_control fa r bs c ms).1.0 = run_control-frame fa r bs c ms m (h c refl) in
+  (rc.0 ∙ k.0, rc.1 ∙ k.1)
+frame-step fa r bs (stop y, ms) m k h = k
+
+-- ---- The row
+
+-- Body `b` is, but for its facts, the body of a row of `sm` that claims `e` in its regime and reads `rs`.
+abbrev pub CoveredAt : (Rely → Type 0) → Summary → Effect → List Reading → Code → Type 0
+CoveredAt R sm e rs b = (x : XCode) × (m : Mark) × In (x, m) sm × In e (Mark.effects m) × R (Mark.rely m) × (bare b ≡ bare x)
+  × (Mark.reads m ≡ rs)
+
+-- A control's asks, destination, and the start of the body it enters, which a covering row holds at.
+ctl-facts : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (sm : Summary) (rs : List Reading) (q : Machine) (c : SControl)
+    (ms : Machine × (S × List Exchange)) → CallsIn bs (CoveredAt (in_regime fa) sm effect_free rs) → CtlOk c q
+    → reads_all (Machine.process ms.0) (frame_at q) rs ≡ true
+    → AsksIn AllocOnly c × LocalIn c × EntersAt bs (RowStart (in_regime fa) sm effect_free) c ms
+ctl-facts fa bs sm rs q (plain c) ms hb k a = (tt, tt, tt)
+ctl-facts fa bs sm rs q (s_call j fr d) ms hb k a = (tt, k.2, λ body e.
+  let cv = hb j body e in
+  (cv.0, cv.1, cv.2, cv.3, cv.4,
+    (cv.5,
+     (subst (λ l. reads_all (Machine.process ms.0) (Frame.at fr) l ≡ true) (sym cv.6)
+        (subst (λ w. reads_all (Machine.process ms.0) w rs ≡ true) (sym k.0) a),
+      subst (λ hs. Every (λ h. holds_at (Machine.process ms.0) (Handler.world h) cv.1 ≡ true) hs) (sym k.1) tt),
+     tt)))
+ctl-facts fa bs sm rs q (s_ask a0 d) ms hb k a = absurd k
+
+all_call-get : (rs : List Reading) (l : List XStmt) (k : ℕ) (st : XStmt) → all_call_frame rs l ≡ true → get_elem? l k ≡ some st
+    → call_frame rs st ≡ true
+all_call-get rs [] k st h e = absurd (cc (e))
+all_call-get rs (s0 ∷ rest) zero st h e =
+  subst (λ t. call_frame rs t ≡ true) (some-injective s0 st e) (and-true (call_frame rs s0) (all_call_frame rs rest) h).0
+all_call-get rs (s0 ∷ rest) (suc k) st h e = all_call-get rs rest k st (and-true (call_frame rs s0) (all_call_frame rs rest) h).1 e
+
+stmt_at-call : (rs : List Reading) (x : XCode) (b : Code) (j : ℕ) (st : XStmt) → all_call_frame rs (XCode.code x) ≡ true
+    → bare b ≡ bare x → stmt_at b j ≡ some st → call_frame rs st ≡ true
+stmt_at-call rs x b j st h eb e =
+  let hb : all_call_frame rs (XCode.code b) ≡ true = subst (λ c. all_call_frame rs c ≡ true) (sym (ap XCode.code eb)) h in
+  elim (eqb j 0) as (λ c. cond c none (get_elem? (XCode.code b) (j - 1)) ≡ some st → call_frame rs st ≡ true) [
+  | true ↦ λ g. absurd (cc (g))
+  | false ↦ λ g. all_call-get rs (XCode.code b) (j - 1) st hb g
+  ] e
+
+-- A fact `K` of the body beside facts `J1`, `J2` of the state at every place; `J1` alone at every end.
+after3 : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (K : Type 0) (J1 J2 : Machine × S → Type 0) (j : ℕ)
+    (x : Step Control × (Machine × S)) → K → J1 x.1 → J2 x.1 → After fa bs (λ l t. K × J1 t × J2 t) (λ r t. J1 t) j x
+after3 fa bs K J1 J2 j (done next, t) k a c = (k, a, c)
+after3 fa bs K J1 J2 j (done (jump l), t) k a c = (k, a, c)
+after3 fa bs K J1 J2 j (done (returned v), t) k a c = a
+after3 fa bs K J1 J2 j (stop y, t) k a c = a
+
+-- **The row of a body that acts on its frame alone or calls functions its readings name** has its proof for
+-- `effect_free`, when every body a call may enter is a row that claims `effect_free` and reads the same.
+pub call-free-row : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (sm : Summary) (rs : List Reading) (x : XCode) (m : Mark)
+    → Mark.reads m ≡ rs → bound_readings rs ≡ true → all_call_frame rs (XCode.code x) ≡ true
+    → CallsIn bs (CoveredAt (in_regime fa) sm effect_free rs)
+    → RowProof (recorded fa) bs (in_regime fa) sm effect_free EffectFree x m
+call-free-row {S} fa bs sm rs x m er bd hx hb =
+  (λ b s j t. (bare b ≡ bare x) × FreeFrom s t × RunsAt rs t.0,
+   ((λ b s p. (p.0, freefrom-closed.0 s, subst (λ l. RunsAt l s.0) er p.1)),
+    (λ b s p. freefrom-closed.0 s),
+    (λ b s j t h. h.1),
+    (λ b s j t e0 h. h.1),
+    (λ r mr b s j st t e0 h.
+       let cf : call_frame rs st ≡ true = stmt_at-call rs x b j st hx h.0 e0 in
+       let tf = call-told (recorded fa) bs b j st rs t cf bd h.2.0 in
+       let y : Step Control × (Machine × (S × List Exchange)) = step_with (recorded fa) r bs b j st t in
+       let fk : FrameKept t.0 (told_m (recorded fa) (s_step bs b j st) t).1.0 = told-frame (recorded fa) bs b j st rs t cf tf.1 in
+       let dq : defined (Machine.process (told_m (recorded fa) (s_step bs b j st) t).1.0) ≡ defined (Machine.process t.0) =
+         told-defined (recorded fa) (s_step bs b j st) t ∙ tf.0.1 in
+       let at : reads_all (Machine.process (told_m (recorded fa) (s_step bs b j st) t).1.0) (frame_at t.0) rs ≡ true =
+         reads-defined (Machine.process t.0) (Machine.process (told_m (recorded fa) (s_step bs b j st) t).1.0) (frame_at t.0) rs bd dq ∙ h.2.0 in
+       let g : FreeFrom t y.1 = step_with-free-at fa (RowStart (in_regime fa) sm effect_free) r bs b j st t (λ b1 s1 p1. mr b1 s1 p1)
+           (tf.0, tf.1, λ c e. ctl-facts fa bs sm rs t.0 c (told_m (recorded fa) (s_step bs b j st) t).1 hb (tf.2 c e) at) in
+       let fy : FrameKept t.0 y.1.0 = frame-step (recorded fa) r bs (told_m (recorded fa) (s_step bs b j st) t) t.0 fk tf.2 in
+       let w : RunsAt rs y.1.0 = runs-kept rs t.0 y.1.0 bd g.2 fy.0 fy.1 h.2 in
+       after3 (recorded fa) bs (bare b ≡ bare x) (λ u. FreeFrom s u) (λ u. RunsAt rs u.0) j (caught j y) h.0
+         (freefrom-closed.1 s t (caught j y).1 h.1 (freefrom-closed.1 t y.1 (caught j y).1 g (caught-free j y)))
+         (runs-caught rs j y w))))
+
+-- **A summary whose `effect_free` rows all read `rs` and act on their frame or call what `rs` names**, every body
+-- of the table covered by one, has its `effect_free` table.
+pub call-free-table : (sm : Summary) (bs : Option (List Code)) (rs : List Reading) → bound_readings rs ≡ true
+    → ((x : XCode) (m : Mark) → In (x, m) sm → In effect_free (Mark.effects m) → (Mark.reads m ≡ rs) × (all_call_frame rs (XCode.code x) ≡ true))
+    → ((S : Type 0) (fa : Answers S) → CallsIn bs (CoveredAt (in_regime fa) sm effect_free rs))
+    → TableFor sm bs effect_free
+call-free-table sm bs rs bd hr hc S fa x m hin he hreg = call-free-row fa bs sm rs x m (hr x m hin he).0 bd (hr x m hin he).1 (hc S fa)
+
+-- **`quiet` from `effect_free`**, with the same bodies.
+pub quiet-of-free : (bs : Option (List Code)) (x : XCode) (m : Mark) → EffectHoldsIn bs x m effect_free → EffectHoldsIn bs x m quiet
+quiet-of-free bs x m h S fa reg d f b s p =
+  effectfree-quiet b s (runner (recorded fa) bs d f b s).0 (runner (recorded fa) bs d f b s).1 (h S fa reg d f b s p)
+
+-- ---- The table check
+
+-- A row of the checked table is its body's, with the table's mark.
+in-free : (w : ℕ) (rs : List Reading) (bs : List XCode) (x : XCode) (m : Mark) → In (x, m) (free_summary w rs bs)
+    → (m ≡ free_mark w rs) × In x bs
+in-free w rs [] x m h = absurd h
+in-free w rs (y ∷ ys) x m (inl e) = (ap (λ q. q.1) e, inl (ap (λ q. q.0) e))
+in-free w rs (y ∷ ys) x m (inr h) = let r = in-free w rs ys x m h in (r.0, inr r.1)
+
+free-of : (w : ℕ) (rs : List Reading) (bs : List XCode) (x : XCode) → In x bs → In (x, free_mark w rs) (free_summary w rs bs)
+free-of w rs [] x h = absurd h
+free-of w rs (y ∷ ys) x (inl e) = inl (ap (λ z. (z, free_mark w rs)) e)
+free-of w rs (y ∷ ys) x (inr h) = inr (free-of w rs ys x h)
+
+all_free-in : (rs : List Reading) (bs : List XCode) (x : XCode) → all_free rs bs ≡ true → In x bs → all_call_frame rs (XCode.code x) ≡ true
+all_free-in rs [] x h i = absurd i
+all_free-in rs (y ∷ ys) x h (inl e) = subst (λ z. all_call_frame rs (XCode.code z) ≡ true) (sym e) (and-true (all_call_frame rs (XCode.code y)) (all_free rs ys) h).0
+all_free-in rs (y ∷ ys) x h (inr i) = all_free-in rs ys x (and-true (all_call_frame rs (XCode.code y)) (all_free rs ys) h).1 i
+
+get-in : (bs : List XCode) (k : ℕ) (x : XCode) → get_elem? bs k ≡ some x → In x bs
+get-in [] k x e = absurd (cc (e))
+get-in (y ∷ ys) zero x e = inl (sym (some-injective y x e))
+get-in (y ∷ ys) (suc k) x e = inr (get-in ys k x e)
+
+body-in : (bs : List XCode) (k : ℕ) (x : XCode) → body_at (some bs) k ≡ some x → In x bs
+body-in bs zero x e = absurd (cc (e))
+body-in bs (suc k) x e = get-in bs k x e
+
+-- **A table the check accepts is sound for `effect_free`** with its own bodies.
+pub free-table : (w : ℕ) (rs : List Reading) (bs : List XCode) → free_check rs bs ≡ true
+    → TableFor (free_summary w rs bs) (some bs) effect_free
+free-table w rs bs h S fa x m hin he hr =
+  let fm = in-free w rs bs x m hin in
+  let c = and-true (bound_readings rs) (all_free rs bs) h in
+  call-free-row fa (some bs) (free_summary w rs bs) rs x m (ap Mark.reads fm.0) c.0 (all_free-in rs bs x c.1 fm.1)
+    (λ k body e. (body, free_mark w rs, free-of w rs bs body (body-in bs k body e), inl refl,
+       subst (λ q. in_regime fa (Mark.rely q)) fm.0 hr, refl, refl))
+
+-- **Each body of a table the check accepts has the table's mark**: `effect_free` and `quiet`, with that table.
+pub free-sound : (w : ℕ) (rs : List Reading) (bs : List XCode) → free_check rs bs ≡ true → (x : XCode) → In x bs
+    → MarkSoundIn (some bs) x (free_mark w rs)
+free-sound w rs bs h x i e he =
+  let ef : EffectHoldsIn (some bs) x (free_mark w rs) effect_free =
+    row-throughlog (free_summary w rs bs) (some bs) effect_free (λ S. EffectFree {S = S}) (free-table w rs bs h) x (free_mark w rs)
+      (free-of w rs bs x i) (inl refl) in
+  elim he as (λ _. EffectHoldsIn (some bs) x (free_mark w rs) e) [
+    | inl p ↦ subst (λ q. EffectHoldsIn (some bs) x (free_mark w rs) q) (sym p) ef
+    | inr (inl p) ↦ subst (λ q. EffectHoldsIn (some bs) x (free_mark w rs) q) (sym p) (quiet-of-free (some bs) x (free_mark w rs) ef)
+    | inr (inr z) ↦ absurd z
+  ]
