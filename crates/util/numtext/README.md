@@ -6,18 +6,18 @@
 digits are prettified are Julia's rules, so they live in util. `to_text` reads a value through
 `BigFloat::parts()`, whose contract ties the parts to the value.
 
-And `ints::read_int` and `ints::read_bool` read an integer of 8 to 128 bits, or a `Bool`, from run-time
-text as Julia's `parse` and `tryparse` do (#2002), giving the error `parse` throws as data (`IntError`);
-`ints::read_big` reads a `BigInt` of any size as rc1's GMP reading does (#1450);
-`floats::read_f64` reads a `Float64`, correctly rounded, as `parse(Float64, s)` does; and
-`ints::write_int` writes an integer as `string(n; base, pad)` does (#2002).
+`ints::read_int` and `ints::read_bool` read fixed-width integers and `Bool` from text as Julia's
+`parse` and `tryparse` do (#2002). They return the error `parse` throws as data (`IntError`).
+`ints::read_big` follows [case 0008](../../../variants/0008-bigint-second-sign.md).
+`floats::read_f64` reads a correctly rounded `Float64`. `ints::write_int` writes an integer as
+`string(n; base, pad)` does (#2002).
 
 **Use it when** you need a BigFloat from Julia source text, or Julia's text of one; or an integer, a
 `Bool` or a `Float64` from text as `parse(T, s; base)` reads it; or an integer's text in a base, with a
 pad.
 
 **Not for** the arithmetic (that is `bigfloat`), integer literals in source (the lexer's rules:
-underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's convention).
+underscores, juxtaposition), or formatting a BigInt (see [bigint](../../math/bigint/README.md)).
 
 | Item | What it is |
 |---|---|
@@ -26,7 +26,7 @@ underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's c
 | `to_text(x)` | `specs.text_of`, or `specs.text_exact` past a binary exponent of 2^17: Julia's `string(x)`, which is MPFR's `%Re` (`sig_digits p = 1 + ceil(p·log₁₀2)` digits, to nearest, ties to even) through Julia's `_prettify_bigfloat` (trailing zeros stripped; plain for decimal exponents from -4 to 5, `d.ddde±X` otherwise). `NaN`, `Inf`, `-Inf`, `0.0`, `-0.0`. Past a binary exponent of 2^17 the digits come from `sci_far` (Ziv's strategy, #253, `SCI_FUEL` rounds): the exact digits (`scientific_exact`), or `None` when its rounds don't decide, never a wrong digit. Past a precision of 2^16 (#1572), `text_exact` up to 2^20 bits and `None` past it: the digits are computed exactly (`sci_exact`) within a binary exponent of twice the precision, where they may end in zeros or a tie, which Ziv's bounds never decide, and by `sci_far` past it, where neither arises. `sci` gives the digits and exponent alone. |
 | `text_within(x)`, `within_limits(x)` | `specs.text_of` exactly, `None` past its limits (a precision of 2^16, a binary exponent of 2^17), where `to_text` goes on to `text_exact`; and whether `x` is inside them (`specs.within_limits`), without computing a digit (#1450). For a caller whose text must be a function of the value, such as verne's `print`, which keeps its BigFloats inside the limits. |
 | `ints::read_int(text, signed, bits, base)` | `specs.Ints.read_int`: Julia 1.14.0-rc1's `parse(T, text; base)` for the integer type of `bits` bits (1 to 128), signed or not, `base` 0 for none (`Base.parseint_utf8` and `Base.throw_parseint_error`, over `Base.Parsers.parseint`): `Ok((negative, magnitude))`, or the error Julia throws, where `tryparse` gives `nothing`. Julia's `isspace` before and after the number and after a sign, one sign for a signed type only, a `0x`/`0o`/`0b` prefix only when no base is given, bases 2 to 62 by `Parsers.digitvalue` (lower case is 36 to 61 past base 36), and overflow by the width's bounds. |
-| `ints::read_big(text)` | `specs.Ints.read_big`: Julia 1.14.0-rc1's `parse(BigInt, text)` with no base (`tryparse_internal(::Type{BigInt}, …)` in base/gmp.jl, #1450): `parseint_preamble` (Julia's spaces, a sign, a `0x`/`0o`/`0b` prefix; `Empty`, `Premature`), then GMP's `mpz_set_str` on the rest (`set_str`, `gmp_first`, `gmp_digits`): C's spaces skipped, one `-` of its own (which flips the sign, so `"--5"` is 5), a digit, then digits with C's spaces anywhere among them (`"1 2"` is 12). Any other byte, a NUL among them, is `NotBig` (`invalid BigInt`). `Ok((negative, magnitude))`, the magnitude a `Nat`. |
+| `ints::read_big(text)` | `specs.Ints.read_big` reads as `parse(BigInt, text)` does under case 0008. It allows Julia whitespace around the number and after its optional sign. After an optional `0x`, `0o` or `0b` prefix, it reads a nonempty sequence of digits in that base (decimal by default). It returns the sign and `Nat` magnitude, or `Empty`, `Premature` or `NotBig` for the caller to report. |
 | `ints::read_bool(text, base)` | `specs.Ints.read_bool`: `parse(Bool, text; base)`: a lone `0` or `1`, text that begins with a digit read as `UInt8` if it is 0 or 1, or `true`/`false` with spaces around it. |
 | `floats::read_f64(text)` | `specs.Floats.read_f64`: Julia 1.14.0-rc1's `parse(Float64, text)` (`tryparse_internal(::Type{Float64}, …)` over `Base.Parsers.parsefloat`): ASCII spaces stripped from both ends, a sign, then `inf`, `infinity`, `nan` or `nan(chars)` in any case (the payload as rc1 reads it, glibc's way), a hex float after `0x`, or a decimal with an optional point and exponent; no underscores. A number is its exact value rounded by RattleIeee's `round` (nat's `ratio_to_f64_bits`): the correctly rounded `Float64`, subnormals included. Past the largest float it is `FloatOverflow`, and a nonzero value that rounds to zero is `FloatUnderflow`, where Julia's `tryparse` gives `nothing`; exponents past those every value overflows or underflows at are answered without computing their powers. |
 | `ints::write_int(neg, mag, base, pad)` | `specs.Ints.write_int`: Julia 1.14.0-rc1's `string(n; base, pad)` (`base/intfuncs.jl`'s `bin`, `oct`, `dec`, `hex` and `_base`) for `n` of sign `neg` and magnitude `mag` (up to 128 bits): a positive base writes `-` for a negative `n`, then `pad - ndigits` zeros, then the digits of `|n|`; a negative base writes `n`'s own digits (`mod(x, -b)`, `cld(x, b)`), with no sign. Digits are `0-9a-z` up to a base of 36 and `0-9A-Za-z` past it. `ndigits(0)` is 0, so `string(0, pad = 0)` is the empty text. Errors as data (`WriteError`). A caller holding an unsigned value past its signed type's range throws `InexactError` for a base of 0 or below first, as `convert(Signed, n)` does. |
