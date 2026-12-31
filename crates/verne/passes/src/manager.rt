@@ -1,0 +1,116 @@
+//! The analysis manager (#4054, layer 6, #4062; docs/design/phase-reification.md, 3): an analysis runs
+//! only through `require`, which refuses one the plan doesn't allow and caches its result in the code's
+//! own facts; a transform's step (`apply`) drops every fact it doesn't preserve; and ADR 0013's three
+//! phases after lowering, `AnalyzerPhase`, `OptimizerPhase` and `prepare`, each equal to its spec
+//! (`specs/Manager.antt`). Every step keeps every fact sound (`lemmas/Manager.antt`, `prepare-sound`).
+
+use crate::effects::infer;
+use crate::tail_sites;
+use eval::process::Process;
+use ir::CodeInfo;
+use semantics::phases::{at_exit, planned, Analysis, OptimizerPass};
+use semantics::Semantics;
+use xir::{embed, Facts, XCode};
+
+ghost { use Rattle.passes.specs.Manager as mg };
+ghost { use Rattle.passes.specs.Effects as fx };
+
+/// `a`'s result cached in `x` (`mg.fill`): the one already there, or a run of the analysis in process `p` at
+/// world `w` (its context, `fx.context`).
+fn fill(a: Analysis, p: &Process, w: u64, x: XCode) -> XCode
+    ensures { result ≡ mg.fill a (fx.context p.now w) x }
+{
+    match a {
+        Analysis::TailPosition => {
+            let have = match &x.facts.tail_position {
+                Some(_) => true,
+                None => false,
+            };
+            if have {
+                return x;
+            }
+            let r = tail_sites(&x);
+            let XCode { code, slotnames, nargs, isva, site, facts } = x;
+            let Facts { effects, tail_position: _none } = facts;
+            XCode { code, slotnames, nargs, isva, site, facts: Facts { effects, tail_position: Some(r) } }
+        }
+        Analysis::Effects => {
+            let have = match &x.facts.effects {
+                Some(_) => true,
+                None => false,
+            };
+            if have {
+                return x;
+            }
+            let r = infer(p, w, &x);
+            let XCode { code, slotnames, nargs, isva, site, facts } = x;
+            let Facts { effects: _none, tail_position } = facts;
+            XCode { code, slotnames, nargs, isva, site, facts: Facts { effects: Some(r), tail_position } }
+        }
+    }
+}
+
+/// Analysis `a`'s result on `x`, under `s` (`mg.require`): the cached one, or a run in process `p` at world
+/// `w` cached in `x`'s facts; refused, with `x` as it is, when `s`'s plan doesn't allow `a` (`planned`). Read
+/// the result from the returned code's facts.
+pub fn require(s: &Semantics, p: &Process, w: u64, a: Analysis, x: XCode) -> XCode
+    ensures { result ≡ mg.require s.now (fx.context p.now w) a x }
+{
+    if planned(s, a) {
+        fill(a, p, w, x)
+    } else {
+        x
+    }
+}
+
+/// Transform `t`'s step (`mg.apply`): its rewrite, then every fact it doesn't preserve dropped. No
+/// transform exists yet.
+pub fn apply(t: OptimizerPass, x: XCode) -> XCode
+    ensures { result ≡ mg.apply t x }
+{
+    match t {}
+}
+
+/// ADR 0013's `AnalyzerPhase`.
+pub struct AnalyzerPhase;
+
+impl AnalyzerPhase {
+    /// `require` for each analysis homed in this phase (`mg.analyze`): each runs only if it is planned.
+    pub fn run(s: &Semantics, p: &Process, w: u64, x: XCode) -> XCode
+        ensures { result ≡ mg.analyze s.now (fx.context p.now w) x }
+    {
+        let x = require(s, p, w, Analysis::TailPosition, x);
+        require(s, p, w, Analysis::Effects, x)
+    }
+}
+
+/// ADR 0013's `OptimizerPhase`.
+pub struct OptimizerPhase;
+
+impl OptimizerPhase {
+    /// Each transform that is on (none exists yet), then `require` for each analysis the evaluator must
+    /// find (`at_exit`), which recomputes a fact a transform dropped (`mg.optimize`).
+    pub fn run(s: &Semantics, p: &Process, w: u64, x: XCode) -> XCode
+        ensures { result ≡ mg.optimize s.now (fx.context p.now w) x }
+    {
+        let x = if at_exit(s, Analysis::TailPosition) {
+            require(s, p, w, Analysis::TailPosition, x)
+        } else {
+            x
+        };
+        if at_exit(s, Analysis::Effects) {
+            require(s, p, w, Analysis::Effects, x)
+        } else {
+            x
+        }
+    }
+}
+
+/// Lowered code made ready for an evaluator under `s` (`mg.prepare`), in process `p` at world `w`:
+/// `EmbedderPhase` (`embed`), then `AnalyzerPhase` and `OptimizerPhase` under `s`'s options. Every fact of
+/// its result is sound (`prepare-sound`).
+pub fn prepare(s: &Semantics, p: &Process, w: u64, c: CodeInfo) -> XCode
+    ensures { result ≡ mg.prepare s.now (fx.context p.now w) c }
+{
+    OptimizerPhase::run(s, p, w, AnalyzerPhase::run(s, p, w, embed(c)))
+}
