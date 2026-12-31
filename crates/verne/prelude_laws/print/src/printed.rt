@@ -1,0 +1,523 @@
+//! What a compiled value is as AnTT text: the value its `Model` gives it, written with the constructors its `Model` names.
+//! A constructor that has no line here is `missing`, and the program that asked for it writes nothing but its name.
+
+use ast::{Expr, Lit, Span};
+use base::values::{OpenKind, TyRef, Value};
+use dispatch::{Entry, Range};
+use eval::process::{Cell, Defs, Gen, Global, Image, PartKind, Partition, Process, Seal, Space, Store, UserModule};
+use ir::{Foreign, Module, Operand, Rhs, Stmt, Target};
+use lexer::token::Kind;
+use nat::Nat;
+use syntax::literal::{IntLiteral, Scaled};
+use syntax::tree::Head;
+use types::gstore::{GArg, GNode};
+use types::structs::TypeName;
+use types::{Decl, Node, Param};
+use xir::{Facts, XCode, XStmt};
+
+/// The text so far, and the first constructor that couldn't be printed.
+#[derive(Drop)]
+pub struct Out {
+    pub text: Vec<u8>,
+    pub missing: Option<&'static str>,
+}
+
+impl Out {
+    pub fn new() -> Out {
+        Out { text: Vec::new(), missing: None }
+    }
+
+    pub fn put(&mut self, s: &[u8]) {
+        for c in s {
+            self.text.push(*c);
+        }
+    }
+
+    pub fn number(&mut self, n: u64) {
+        self.put(&Nat::from_u64(n).to_text(10));
+    }
+
+    /// `name` has no line in this file.
+    fn miss(&mut self, name: &'static str) {
+        if self.missing.is_none() {
+            self.missing = Some(name);
+        }
+    }
+}
+
+/// A value that prints as an AnTT term, which can stand as an argument.
+pub trait Printed {
+    fn print(&self, o: &mut Out);
+}
+
+/// `(NAME x y …)`: a constructor and its arguments.
+macro_rules! term {
+    ($o:ident, $name:literal) => { $o.put($name) };
+    ($o:ident, $name:literal, $($x:expr),+) => {{
+        $o.put(b"(");
+        $o.put($name);
+        $( $o.put(b" "); $x.print($o); )+
+        $o.put(b")");
+    }};
+}
+
+/// A struct as `record { field = value; … }`, its fields named as the spec's record names them.
+macro_rules! records {
+    ($($ty:ident { $first:ident $(, $field:ident)* })*) => {$(
+        impl Printed for $ty {
+            fn print(&self, o: &mut Out) {
+                o.put(b"record {");
+                o.put(stringify!($first).as_bytes());
+                o.put(b" = ");
+                self.$first.print(o);
+                $( o.put(b"; "); o.put(stringify!($field).as_bytes()); o.put(b" = "); self.$field.print(o); )*
+                o.put(b"}");
+            }
+        }
+    )*};
+}
+
+macro_rules! words {
+    ($($ty:ident)*) => {$(
+        impl Printed for $ty {
+            fn print(&self, o: &mut Out) {
+                o.number(*self as u64);
+            }
+        }
+    )*};
+}
+
+words! { u8 u16 u32 u64 usize }
+
+records! {
+    Span { start, stop }
+    IntLiteral { value, base, digits }
+    Scaled { m, base, negative, e, digits }
+    Range { first, last }
+    Entry { sig, method, live }
+    Decl { name, sup, flags, size, fields, ftypes, wrapper, params, name_module, name_init, ninit, qual }
+    TypeName { name, vars, bounds, sup, mutable, fields, ftypes }
+    Partition { live, kind }
+    Global { name, part, older, cell }
+    Defs { store, decls, table, g, tvars, names, wrappers, consts }
+    Cell { decl, name, fields }
+    Gen { counter, reserved }
+    Space { publics, users }
+    UserModule { name, parent, full, shown, globals, bare, space }
+    Seal { name, version, decls }
+    Store { globals, base_globals, modules, defs, version, seals, bodies, heap, naming, space }
+    XCode { code, slotnames, nargs, isva, site, facts }
+    Foreign { entry, conv, effects, gc_safe, nreq, nargs }
+}
+
+impl Printed for Process {
+    fn print(&self, o: &mut Out) {
+        o.put(b"record {store = ");
+        self.store.print(o);
+        o.put(b"; trace = []; current = ");
+        self.current.print(o);
+        o.put(b"}");
+        if self.trace.len() > 0 {
+            o.miss("eval::process::Event");
+        }
+    }
+}
+
+impl Printed for Facts {
+    fn print(&self, o: &mut Out) {
+        o.put(b"no_facts");
+        if self.effects.is_some() | self.tail_position.is_some() | self.defined_slots.is_some() {
+            o.miss("xir::Facts with a fact");
+        }
+    }
+}
+
+impl Printed for bool {
+    fn print(&self, o: &mut Out) {
+        o.put(if *self { b"true" } else { b"false" });
+    }
+}
+
+impl Printed for Nat {
+    fn print(&self, o: &mut Out) {
+        o.put(&self.to_text(10));
+    }
+}
+
+impl<T: Printed> Printed for Box<T> {
+    fn print(&self, o: &mut Out) {
+        (**self).print(o);
+    }
+}
+
+impl<T: Printed> Printed for Option<T> {
+    fn print(&self, o: &mut Out) {
+        match self {
+            None => o.put(b"none"),
+            Some(x) => term!(o, b"some", x),
+        }
+    }
+}
+
+impl<T: Printed> Printed for Vec<T> {
+    fn print(&self, o: &mut Out) {
+        if self.len() == 0 {
+            o.put(b"[]");
+            return;
+        }
+        o.put(b"(");
+        for x in self {
+            x.print(o);
+            o.put(b" \xe2\x88\xb7 ");
+        }
+        o.put(b"[])");
+    }
+}
+
+impl<A: Printed, B: Printed> Printed for (A, B) {
+    fn print(&self, o: &mut Out) {
+        o.put(b"(");
+        self.0.print(o);
+        o.put(b", ");
+        self.1.print(o);
+        o.put(b")");
+    }
+}
+
+impl<A: Printed, B: Printed, C: Printed> Printed for (A, B, C) {
+    fn print(&self, o: &mut Out) {
+        o.put(b"(");
+        self.0.print(o);
+        o.put(b", ");
+        self.1.print(o);
+        o.put(b", ");
+        self.2.print(o);
+        o.put(b")");
+    }
+}
+
+/// A binary64 as `RattleIeee.Float` has it: an odd mantissa and its exponent, or zero.
+impl Printed for f64 {
+    fn print(&self, o: &mut Out) {
+        let w = self.to_bits();
+        let negative = (w >> 63) == 1;
+        let biased = (w >> 52) & 2047;
+        let low = w & ((1 << 52) - 1);
+        if biased == 2047 {
+            if low == 0 { term!(o, b"fl.inf", negative) } else { o.miss("a NaN") }
+            return;
+        }
+        // The value is `m * 2 ^ (e - 1075)`.
+        let mut m = if biased == 0 { low } else { low + (1 << 52) };
+        let mut e = if biased == 0 { 1 } else { biased };
+        if m == 0 {
+            e = 1075;
+        }
+        while (m > 0) & (m % 2 == 0) {
+            m = m / 2;
+            e = e + 1;
+        }
+        o.put(b"(fl.fin ");
+        negative.print(o);
+        o.put(b" ");
+        o.number(m);
+        if e >= 1075 {
+            o.put(b" (z.pos ");
+            o.number(e - 1075);
+        } else {
+            o.put(b" (z.negsuc ");
+            o.number(1074 - e);
+        }
+        o.put(b"))");
+    }
+}
+
+// ---- The syntax tree
+
+impl Printed for Kind {
+    fn print(&self, o: &mut Out) {
+        match lexer::names::names(*self) {
+            Some((name, _)) => {
+                o.put(b"lt.");
+                o.put(name.as_bytes());
+            }
+            None => o.miss("lexer::token::Kind: an operator outside ASCII"),
+        }
+    }
+}
+
+/// Every head but a token's by its own name, which the spec's type has too. A tree that Base's files parse to holds no error's.
+macro_rules! heads {
+    ($($head:ident)*) => {
+        impl Printed for Head {
+            fn print(&self, o: &mut Out) {
+                match self {
+                    Head::Token(k) => term!(o, b"st.Token", k),
+                    $( Head::$head => {
+                        o.put(b"st.");
+                        o.put(stringify!($head).as_bytes());
+                    } )*
+                    _ => o.miss("syntax::tree::Head"),
+                }
+            }
+        }
+    };
+}
+
+heads! {
+    Block Call Dotcall Comparison Curly Juxtapose StringLit Cmdstring CharLit Macrocall Parameters Toplevel Tuple Ref Vect Parens
+    Importpath Braces Bracescat Hcat Vcat Ncat TypedHcat TypedVcat TypedNcat Row Nrow Generator Filter Iteration Comprehension
+    TypedComprehension MacroName Wrapper DotEq DotOpEq DotAndAnd DotOrOr DotPrime StrMacroName CmdMacroName Placeholder OpEq DotsIdentifier Splat
+}
+
+impl Printed for Lit {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Lit::Int(negative, n) => term!(o, b"a.int", negative, n),
+            Lit::Float(single, negative, x) => term!(o, b"a.float", single, negative, x),
+            Lit::Bool(b) => term!(o, b"a.bool", b),
+            Lit::Str(s) => term!(o, b"a.str", s),
+            Lit::Char(c) => term!(o, b"a.char", c),
+            Lit::Nothing => o.put(b"a.nothing"),
+        }
+    }
+}
+
+impl Printed for Expr {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Expr::Lit(l, sp) => term!(o, b"a.lit", l, sp),
+            Expr::Sym(n, sp) => term!(o, b"a.sym", n, sp),
+            Expr::Head(h, sp) => term!(o, b"a.head", h, sp),
+            Expr::Kw => o.put(b"a.kw"),
+            Expr::App(p) => term!(o, b"a.app", p.0, p.1),
+            Expr::Named(n, sp) => term!(o, b"a.named", n, sp),
+            Expr::Quoted(e) => term!(o, b"a.quoted", e),
+            Expr::GlobalRef(m, n, sp) => term!(o, b"a.global_ref", m, n, sp),
+        }
+    }
+}
+
+// ---- Values and types
+
+impl Printed for OpenKind {
+    fn print(&self, o: &mut Out) {
+        match self {
+            OpenKind::Var => o.put(b"b.var_k"),
+            OpenKind::Data => o.put(b"b.data_k"),
+            OpenKind::Union => o.put(b"b.union_k"),
+            OpenKind::TypeEq => o.put(b"b.typeeq_k"),
+            OpenKind::All => o.put(b"b.all_k"),
+        }
+    }
+}
+
+impl Printed for TyRef {
+    fn print(&self, o: &mut Out) {
+        match self {
+            TyRef::TyA(h) => term!(o, b"b.ty_a", h),
+            TyRef::TyG(h, k, c) => term!(o, b"b.ty_g", h, k, c),
+        }
+    }
+}
+
+impl Printed for Value {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Value::Int(n) => term!(o, b"b.int", n),
+            Value::Float(x) => term!(o, b"b.float", x),
+            Value::Bool(x) => term!(o, b"b.bool", x),
+            Value::Nothing => o.put(b"b.nothing"),
+            Value::Tuple(xs) => {
+                o.put(b"(b.tuple ");
+                for x in xs {
+                    o.put(b"(b.vcons ");
+                    x.print(o);
+                    o.put(b" ");
+                }
+                o.put(b"b.vnil");
+                for _x in xs {
+                    o.put(b")");
+                }
+                o.put(b")");
+            }
+            Value::Range(x, y) => term!(o, b"b.range", x, y),
+            Value::Function(h, n) => term!(o, b"b.function", h, n),
+            Value::Type(t, n) => term!(o, b"b.typ", t, n),
+            Value::Instance(d, n, x) => term!(o, b"b.instance", d, n, x),
+            Value::Symbol(n) => term!(o, b"b.symbol", n),
+            Value::Ref(c, d, n) => term!(o, b"b.ref", c, d, n),
+            Value::Str(s) => term!(o, b"b.str", s),
+            Value::Char(c) => term!(o, b"b.chr", c),
+            Value::UInt8(n) => term!(o, b"b.fixed b.u8k", n),
+            Value::Int8(n) => term!(o, b"b.fixed b.i8k", n),
+            Value::UInt16(n) => term!(o, b"b.fixed b.u16k", n),
+            Value::Int16(n) => term!(o, b"b.fixed b.i16k", n),
+            Value::UInt32(n) => term!(o, b"b.fixed b.u32k", n),
+            Value::Int32(n) => term!(o, b"b.fixed b.i32k", n),
+            Value::UInt64(n) => term!(o, b"b.fixed b.u64k", n),
+            Value::Module(k, n) => term!(o, b"b.module_v", k, n),
+            Value::Undef => o.put(b"b.undef"),
+            Value::Ptr(d, at, p) => term!(o, b"b.ptr", d, p.0, at, p.1),
+            _ => o.miss("base::values::Value"),
+        }
+    }
+}
+
+impl Printed for Node {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Node::Any => o.put(b"t.Any"),
+            Node::Bottom => o.put(b"t.Bottom"),
+            Node::Nominal(d) => term!(o, b"t.Nominal", d),
+            Node::Union(xs) => term!(o, b"t.Union", xs),
+            Node::Tuple(xs) => term!(o, b"t.Tuple", xs),
+            Node::Vararg(xs, x) => term!(o, b"t.Vararg", xs, x),
+            Node::TypeOf(x) => term!(o, b"t.TypeOf", x),
+            Node::TypeEgal(x, k) => term!(o, b"t.TypeEgal", x, k),
+        }
+    }
+}
+
+impl Printed for Param {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Param::Declared(d) => term!(o, b"t.Declared", d),
+            Param::Ty(h) => term!(o, b"t.Ty", h),
+            Param::IntValue(n) => term!(o, b"t.IntValue", n),
+            Param::BoolValue(x) => term!(o, b"t.BoolValue", x),
+            Param::SymValue(n) => term!(o, b"t.SymValue", n),
+            Param::Syms(ns) => term!(o, b"t.Syms", ns),
+            Param::Bits(d, bs) => term!(o, b"t.Bits", d, bs),
+            Param::ModuleValue(h, n) => term!(o, b"t.ModuleValue", h, n),
+        }
+    }
+}
+
+impl Printed for GArg {
+    fn print(&self, o: &mut Out) {
+        match self {
+            GArg::GTy(h) => term!(o, b"t.GTy", h),
+            GArg::GInt(n) => term!(o, b"t.GInt", n),
+            GArg::GBool(x) => term!(o, b"t.GBool", x),
+            GArg::GSym(n) => term!(o, b"t.GSym", n),
+            GArg::GSyms(ns) => term!(o, b"t.GSyms", ns),
+            GArg::GBits(d, bs) => term!(o, b"t.GBits", d, bs),
+            GArg::GModule(h, n) => term!(o, b"t.GModule", h, n),
+        }
+    }
+}
+
+impl Printed for GNode {
+    fn print(&self, o: &mut Out) {
+        match self {
+            GNode::Closed(h) => term!(o, b"t.Closed", h),
+            GNode::App(w, xs) => term!(o, b"t.App", w, xs),
+            GNode::BVar(i) => term!(o, b"t.BVar", i),
+            GNode::Free(i) => term!(o, b"t.Free", i),
+            GNode::All(n, lo, hi, x) => term!(o, b"t.All", n, lo, hi, x),
+            GNode::GUnion(xs) => term!(o, b"t.GUnion", xs),
+            GNode::GTuple(xs) => term!(o, b"t.GTuple", xs),
+            GNode::GVararg(xs, x) => term!(o, b"t.GVararg", xs, x),
+            GNode::GTypeOf(x) => term!(o, b"t.GTypeOf", x),
+        }
+    }
+}
+
+// ---- Code
+
+impl Printed for Module {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Module::Main => o.put(b"i.main"),
+            Module::Base => o.put(b"i.base"),
+            Module::Core => o.put(b"i.core"),
+            Module::User(k) => term!(o, b"i.user", k),
+        }
+    }
+}
+
+impl Printed for Operand {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Operand::Slot(k) => term!(o, b"i.slot", k),
+            Operand::Ssa(k) => term!(o, b"i.ssa", k),
+            Operand::Global(m, n) => term!(o, b"i.global", m, n),
+            Operand::Literal(v) => term!(o, b"i.literal", v),
+        }
+    }
+}
+
+impl Printed for Target {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Target::ToSlot(k) => term!(o, b"i.to_slot", k),
+            Target::ToGlobal(m, n) => term!(o, b"i.to_global", m, n),
+        }
+    }
+}
+
+impl Printed for Rhs {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Rhs::Call(xs) => term!(o, b"i.rhs_call", xs),
+            Rhs::Atom(x) => term!(o, b"i.rhs_atom", x),
+        }
+    }
+}
+
+impl Printed for Stmt {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Stmt::Call(xs) => term!(o, b"i.call", xs),
+            Stmt::Atom(x) => term!(o, b"i.atom", x),
+            Stmt::Assign(t, r) => term!(o, b"i.assign", t, r),
+            Stmt::Goto(k) => term!(o, b"i.goto", k),
+            Stmt::GotoIfNot(x, k) => term!(o, b"i.gotoifnot", x, k),
+            Stmt::Ret(x) => term!(o, b"i.ret", x),
+            Stmt::Unreachable => o.put(b"i.unreachable"),
+            Stmt::Newvar(k) => term!(o, b"i.newvar", k),
+            Stmt::Isdefined(k) => term!(o, b"i.isdefined", k),
+            Stmt::DefineMethod(n, ts, ds, k) => term!(o, b"i.define_method", n, ts, ds, k),
+            Stmt::LatestWorld => o.put(b"i.latestworld"),
+            Stmt::NewStruct(xs) => term!(o, b"i.new_struct", xs),
+            Stmt::ForeignCall(f, xs) => term!(o, b"i.foreign_call", f, xs),
+            Stmt::ForeignGlobal(l, x) => term!(o, b"i.foreign_global", l, x),
+            Stmt::StaticParam(k) => term!(o, b"i.static_param", k),
+            Stmt::Enter(k) => term!(o, b"i.enter", k),
+            Stmt::Leave(xs) => term!(o, b"i.leave", xs),
+            Stmt::PopException(x) => term!(o, b"i.pop_exception", x),
+            Stmt::TheException => o.put(b"i.the_exception"),
+            _ => o.miss("ir::Stmt"),
+        }
+    }
+}
+
+impl Printed for XStmt {
+    fn print(&self, o: &mut Out) {
+        match self {
+            XStmt::Julia(s) => term!(o, b"x.julia", s),
+        }
+    }
+}
+
+// ---- The process
+
+impl Printed for PartKind {
+    fn print(&self, o: &mut Out) {
+        match self {
+            PartKind::Declared => o.put(b"pr.declared_p"),
+            PartKind::Constant(v) => term!(o, b"pr.constant_p", v),
+            PartKind::Imported(k, n, f, m) => term!(o, b"pr.imported_p", k, n, f, m),
+            PartKind::Typed(h) => term!(o, b"pr.typed_p", h),
+        }
+    }
+}
+
+impl Printed for Image {
+    fn print(&self, o: &mut Out) {
+        match self {
+            Image::Base => o.put(b"pr.base_image"),
+        }
+    }
+}

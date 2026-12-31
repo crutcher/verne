@@ -1,0 +1,68 @@
+# prelude_laws: laws about Base's methods, in the process every program starts from
+
+Every run of a program starts from `BaseSource.base_process`, what Base's own source leaves
+([`lower/prelude`](../lower/prelude/README.md), #2748). This crate has that process as a value, `P`, with the proof that it
+is `base_process`, and laws about Base's methods that compute from it. So a law runs its own call and none of Base's
+source, and costs what its method costs, however many files Base gets (#4420). The crate has no code: its lemmas are served
+as `Rattle.prelude_laws.specs.Lemmas.*`.
+
+**Use it when** a law speaks of a method that the prelude has, or of the process that programs start from.
+
+**Not for** a method that the prelude doesn't have yet: `lower`'s `FromSource.of_text` takes its text alone, as `HashSource` does.
+To have such a text run after the prelude's, among all its methods, use `with_text` below.
+
+## Stating a law
+
+```antt
+from Rattle.lower.specs.Lemmas.Opened use running
+use Rattle.lower.specs.Lemmas.FromSource as fs
+use Rattle.prelude_laws.specs.Lemmas.ParsedPrelude as pp
+
+isnothing-exact : (x : ℕ) → fs.Exact pp.P (bytes "isnothing") 6 30 (int x ∷ []) (bool false)
+unfolding running
+isnothing-exact x S fa σ hp = (refl, refl, refl, refl, refl, refl)
+
+pub isnothing-base : (x : ℕ) → fs.Returns base_process (bytes "isnothing") 6 30 (int x ∷ []) (bool false)
+isnothing-base x = rw pp.base-is (fs.returns pp.P (bytes "isnothing") 6 30 (int x ∷ []) (bool false) (isnothing-exact x))
+```
+
+`Exact` is one run with the arguments as variables, which the checker computes; `returns` gives every larger depth and fuel,
+any binding, trace and heap; `base-is` brings the law from `P` to `base_process`. A method that branches on its arguments
+needs a step for each branch: `CheckedAddBase`.
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `ParsedPrelude`, written by the build | `P`, the process every program starts from, and `base-is : base_process ≡ P`; `tree`, what Base's files parse to together, and `parsed`, that they do; `with_text-is`, for one more text. |
+| `ParsedFiles`, written by the build | `fileI` and `parsesI`: what each file parses to, and that it does. |
+| `PreludeRuns`, written by the build | `processJ`, the process after each group of files, and `runsJ`, that the group's statements run to it from the one before. A group ends with the first file that brings it to a hundred statements. |
+| [`Joined`](lemmas/Joined.antt) | The steps that join those proofs, for any files and any statements; `with_text tree s`, how Base's source ends with the text `s` as one more file. |
+| [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
+| [`CheckedAddBase`](lemmas/CheckedAddBase.antt) | `checked_add-base`: `checked_add` of two `Int64`s whose sum fits. |
+| [`HashPrelude`](lemmas/HashPrelude.antt), [`GcdPrelude`](lemmas/GcdPrelude.antt) | `hash-after-prelude` and `gcd-after-prelude`: `hash` of two words and `gcd` of two `UInt64`s, whose texts run as one more file after all the prelude's. |
+
+## The files that the build writes
+
+A proof can't keep a value that it has computed, so the values have to stand in a file. `BUILD.bazel` has
+[`print`](print/README.md) write them from `lower`'s own compiled source at each build. Nothing is checked in, so nothing can
+be out of date: a new file or method of Base needs no change here. The program isn't trusted either. A wrong value makes the
+proof beside it fail, `parsesI`, `runsJ` or `finishes`.
+
+What grows with Base are those proofs, one for each file and each group, and each has a bound that Base's size doesn't move:
+a file's parse takes steps that grow with the square of that file's length, and a group's run with its statements. A law's
+own run grows only by the search among the methods of the functions that it calls.
+
+To read them: `bazel build //crates/verne/prelude_laws:parsedprelude`, then `bazel-bin/crates/verne/prelude_laws/lemmas/`.
+
+## Pitfalls
+
+- **Write `unfolding running`, not `unfolding parsing running`,** in a law that computes from `P`: nothing is parsed there.
+- **Name `P` in what computes, `base_process` in what is stated.** A `refl` about `base_process` runs all of Base.
+- **`P` is large.** Leave it a name: a goal that shows it unfolded is thousands of lines.
+
+## How it is checked
+
+Everything here is proved. The program that writes the three files is unproved and checked by them; its own tests are in
+[`print`](print/README.md). That `P` is what the binary starts from is `lower`'s `base_process` contract; that Base's text is
+Julia's is checked by the pins of `lower/prelude`. The two texts in `HashPrelude` and `GcdPrelude` aren't the prelude's own.

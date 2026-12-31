@@ -15,8 +15,8 @@ use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, pu
 use crate::gsets::leaf_lb;
 use crate::premises::sup_abstract;
 use crate::flags::decl_abstract;
-use crate::gsearch::{is_top, search, search_open, tuple_at};
-use crate::gbound::{split_run, var_at};
+use crate::gsearch::{is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
+use crate::gbound::{evidence, object_in, split_run, type_var_at, var_at};
 use crate::gnodes::closed_id;
 use crate::gstore::scoped;
 use crate::gmatch::{ancestor_of, peel};
@@ -1128,7 +1128,7 @@ fn closed_out(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32]) 
 }
 
 /// The elements of the closed tuple at `c` (`sr.tuple_in`).
-fn tuple_in(store: &[Node], c: u32) -> Option<Vec<u32>>
+pub(crate) fn tuple_in(store: &[Node], c: u32) -> Option<Vec<u32>>
     ensures { result ≡ sr.tuple_in store.now c }
 {
     let i = c as usize;
@@ -1266,9 +1266,107 @@ fn named_out(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32]) -
     false
 }
 
+/// What the run of binders at `b` is around, with their upper bounds, the innermost first (`sr.run_end`).
+fn run_end(f: usize, g: &[GNode], bs: &[u32], b: u32) -> Option<(Vec<u32>, u32)>
+    ensures { result ≡ sr.run_end f g.now bs.now b }
+{
+    let i = b as usize;
+    if f == 0 || i >= g.len() {
+        return None;
+    }
+    if let GNode::All(_, _, u, body) = &g[i] {
+        let mut inner: Vec<u32> = Vec::new();
+        inner.push(*u);
+        inner.extend_from_slice(bs);
+        return run_end(f - 1, g, &inner, *body);
+    }
+    Some((bs.to_vec(), b))
+}
+
+/// Whether the closed type `t` misses the bound `u`, where that is closed or applies a type name
+/// (`sr.bound_miss`).
+fn bound_miss(store: &[Node], ds: &[Decl], g: &[GNode], t: u32, u: u32) -> bool
+    ensures { result ≡ sr.bound_miss store.now ds.now g.now t u }
+{
+    match closed_id(g, u) {
+        Some(d) => !is_subtype(store, ds, t, d),
+        None => match head_name(g.len(), g, u) {
+            Some(w) => app_out(store, ds, w, t),
+            None => false,
+        },
+    }
+}
+
+/// Whether the argument `c` at the element `x`, a `Type{T}`, names a type that misses `T`'s upper bound
+/// (`sr.object_miss`).
+fn object_miss(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], c: u32, x: u32) -> bool
+    ensures { result ≡ sr.object_miss store.now ds.now g.now bs.now c x }
+{
+    match type_var_at(g, x) {
+        Some(i) => {
+            let j = i as usize;
+            if j >= bs.len() {
+                return false;
+            }
+            match object_in(store, ds, c) {
+                Some(t) => bound_miss(store, ds, g, t, bs[j]),
+                None => false,
+            }
+        }
+        None => false,
+    }
+}
+
+/// Whether some argument does so (`sr.objects_out`).
+fn objects_out(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sr.objects_out store.now ds.now g.now bs.now cs.now xs.now }
+{
+    if let Some((c, more)) = cs.split_first() {
+        if let Some((x, rest)) = xs.split_first() {
+            if object_miss(store, ds, g, bs, *c, *x) {
+                return true;
+            }
+            return objects_out(store, ds, g, bs, more, rest);
+        }
+    }
+    false
+}
+
+/// Whether one of the closed tuple's elements `cs` does so in the signature `b` (`sr.named_shape`).
+fn named_shape(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], b: u32) -> bool
+    ensures { result ≡ sr.named_shape store.now ds.now g.now cs.now b }
+{
+    let none: Vec<u32> = Vec::new();
+    match run_end(g.len(), g, &none, b) {
+        Some((bs, h)) => match diag_slots(g, h, cs.len()) {
+            Some(xs) => objects_out(store, ds, g, &bs, cs, &xs),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The part of `shape_out` that reads the elements as patterns: the length, and an element or a variable's
+/// upper bound that is closed or applies a type name (`sr.shape_out_lists` of `sr.run_slots`).
+fn slots_out(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], b: u32) -> bool
+    ensures { result ≡ sr.shape_out_lists store.now ds.now g.now cs.now (sr.run_slots (length g.now) g.now [] (length cs.now) b) }
+{
+    let none: Vec<u32> = Vec::new();
+    let xs = match run_slots(g.len(), g, &none, cs.len(), b) {
+        Some(xs) => xs,
+        None => return false,
+    };
+    if cs.len() == xs.len() {
+        if !closed_out(store, ds, g, cs, &xs) && !named_out(store, ds, g, cs, &xs) {
+            return false;
+        }
+    }
+    inh_list(store.len(), store, ds, cs)
+}
+
 /// Whether the closed tuple `c` misses `b` by its length, by one of `b`'s elements that is closed or applies a
-/// type name, or by a variable's upper bound of those two forms, whatever `b`'s binders stand for
-/// (`sr.shape_out`). A signature's first element is its
+/// type name, or by a variable's upper bound of those two forms, at `x::T` or at `::Type{T}`, whatever `b`'s
+/// binders stand for (`sr.shape_out`). A signature's first element is its
 /// function's type, which is closed, so this rules out every method of another function, even one with a bound
 /// that nothing else here can read.
 fn shape_out(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, b: u32) -> bool
@@ -1278,17 +1376,7 @@ fn shape_out(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, b: u32) -> bool
         Some(cs) => cs,
         None => return false,
     };
-    let none: Vec<u32> = Vec::new();
-    let xs = match run_slots(g.len(), g, &none, cs.len(), b) {
-        Some(xs) => xs,
-        None => return false,
-    };
-    if cs.len() == xs.len() {
-        if !closed_out(store, ds, g, &cs, &xs) && !named_out(store, ds, g, &cs, &xs) {
-            return false;
-        }
-    }
-    inh_list(store.len(), store, ds, &cs)
+    slots_out(store, ds, g, &cs, b) || (named_shape(store, ds, g, &cs, b) && inh_list(store.len(), store, ds, &cs))
 }
 
 /// `c <: b` for a closed `c` and an open `b`, as dispatch asks it of a call's type and a `where`
@@ -1306,4 +1394,36 @@ pub fn sub_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u3
         Verdict::GaveUp => split_tuple(store, ds, g, c, b),
         v => v,
     }
+}
+
+/// The values that the body of the method with signature `b` can read when it is called at `c`, in binder order
+/// (`sr.static_slots`, #1485): `sub_closed`'s own (`lgsl.static_slots-same`, `lemmas/GSlots.antt`), each with evidence of
+/// where it comes from. A missing value is a refusal at use. It says nothing about whether the method applies.
+pub fn static_slots(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Vec<Option<u32>>
+    ensures { (store.new, result) ≡ sr.static_slots store.old ds.now g.now c b }
+{
+    let mut out: Vec<Option<u32>> = Vec::new();
+    if shape_out(store, ds, g, c, b) {
+        return out;
+    }
+    let none: Vec<usize> = Vec::new();
+    let (v, pins, covs) = search_at(SEARCH_BUDGET, SEARCH_BUDGET, store, ds, g, c, b, &none);
+    match v {
+        Verdict::Yes(env) => slots(store, ds, g, b, &pins, &covs, &env, &mut out),
+        Verdict::No => {}
+        Verdict::GaveUp => match refute_closed(store, ds, g, c, b) {
+            Verdict::Yes(env) => {
+                let (ps, cs) = (Vec::new(), Vec::new());
+                slots(store, ds, g, b, &ps, &cs, &env, &mut out);
+            }
+            Verdict::No => {}
+            Verdict::GaveUp => {
+                if let Verdict::Yes(env) = split_tuple(store, ds, g, c, b) {
+                    let (ps, cs) = evidence(store, ds, g, c, b);
+                    slots(store, ds, g, b, &ps, &cs, &env, &mut out);
+                }
+            }
+        },
+    }
+    out
 }

@@ -19,6 +19,7 @@ import {
   runDriver,
   showRefusals,
   showSubopen,
+  showParts,
   showTally,
   shrink,
   slow,
@@ -91,6 +92,20 @@ describe("refusals", () => {
   test("other operations may not", () => {
     expect(one("run 1", "Unsupported 41", "Int64 4142")).not.toBeNull();
     expect(one("run 1", "refused", "Int64 4142")).toBeNull();
+  });
+
+  test("an evaluator behind an answer that refused is counted, and not compared (#3852)", () => {
+    counted.parts = [];
+    try {
+      const got = ["i3 31 | reval ran eval refused", "i4 - | reval ran eval ran", "differs i1 - / refused / i1 - | reval refused eval ran"];
+      expect(verdicts(["live 0 61", "live 0 62", "live 0 63"], got, ["i3 31", "i5 -", "i1 -"])).toEqual([
+        null, ["i4 -", "i5 -"], ["differs i1 - / refused / i1 -", "i1 -"],
+      ]);
+      expect(showParts(counted.parts)).toBe("; live: reval refused 1 of 3, eval refused 1 of 3");
+    } finally {
+      counted.parts = [];
+    }
+    expect(showParts([])).toBe("");
   });
 
   test("Julia's open agrees with any answer", () => {

@@ -1,0 +1,29 @@
+# prelude_print_unproved: prints Base's parses and processes for `prelude_laws`
+
+Writes the three lemma files of [`prelude_laws`](../README.md) that the build makes (#4420). It parses and runs Base's own source
+with `lower`'s compiled code, as `base_source::base_process` does, and prints the values as AnTT text, each with the proof by
+which the checker computes it again.
+
+- `src/main.rt` writes the modules: `files`, `runs` and `prelude`.
+- `src/printed.rt` prints a value: an expression, a type, lowered code, a process. Each type has one line for each constructor.
+
+## Running it
+
+A module's name on standard input, the module on standard output:
+
+```sh
+bazel build //crates/verne/prelude_laws/print:prelude_print_unproved
+echo runs | bazel-bin/crates/verne/prelude_laws/print/prelude_print_unproved
+```
+
+The build runs it by itself (`../BUILD.bazel`). It ends with 1 and a line that says why if Base's source doesn't parse or run, or
+if it meets a constructor that `src/printed.rt` has no line for.
+
+**When a type of `ast`, `ir`, `types` or `eval`'s process changes,** `src/printed.rt` changes with it. A new variant of an
+enum either stops this build or gives the message above; a new field is a proof that no longer checks.
+
+## How it is checked
+
+`src/tests.rt` checks what `respond` answers to each name and to an unknown one. The values are checked by the proofs that are
+printed with them, in `prelude_laws`. The program is unproved, since nothing rests on it: a wrong text is refused, and one that
+is accepted says what it proves.
