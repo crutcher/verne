@@ -184,6 +184,8 @@ belongs to.
   (`Candidates.listed`, for the constructors) names it on its `unfolding` line.
   Where the name is in the mask and the value is unknown (`iter_r`'s `!` of `===`'s answer), shut the call in
   the caller's spec instead (`Reval.not_r`, #1735): `grind` hits its 600 case splits on the stuck tests.
+- **A `refl` about `base_process` runs all of Base's source** (#4420): about 42 of the 50 million steps, so the next file
+  of Base puts it over the limit. Compute from `prelude_laws`' `P`, and state the law of `base_process` by `base-is`.
 
 ## Rattle code and contracts
 

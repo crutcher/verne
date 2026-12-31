@@ -60,11 +60,7 @@ proving them doesn't prove the crate again (#4282).
   `unused-ints`, with a no as written. `every-program`: the binary's session, with the files and packages that it loads, is
   the same, for all arguments and files read, whatever is told its effects. No premise is left and no program is computed.
   `lemmas/SessionBy.antt` is the session with its statements run by a given function.
-- **A program does the same without its unused sum** (`lemmas/UnusedSum.antt`, #4391): `f(x::Int64) = (x + 1; x)`, then
-  `f(1)`, from its source text, as the binary runs it. With `passes`' `unused-ints` between lowering and the evaluator
-  `f`'s body has no `x + 1` (`sum-goes`), and the session's effects, its report and its status are the same (`same-run`),
-  whatever is told them; no premise is left. The binary runs no such pass yet: `ran_by` is a definition, and
-  `lower`'s `rest-same` says that it is the binary's run where the pass changes nothing.
+  [`session_laws`](../session_laws/README.md) has a program where the answer is yes and a sum goes.
 - **Proofs:** `interpret` is proved equal to `specs.interpret`, its ending and its output, through
   the layer equations in `proofs/Run.antt`. Four planted bugs were refused: a warning taken for an
   error, a size bound off by one, no `Expr` taken for too large, and another parser depth. Four more
