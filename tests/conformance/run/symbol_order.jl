@@ -1,0 +1,10 @@
+# Julia compares the bytes of symbol names, whether alone or inside tuples.
+println((:a,) < (:b,))
+println((:a,) <= (:a,))
+println((:a, :ab) > (:a, :a))
+println((1, (:z,)) < (1, (:α,)))
+println(isless(:α, :β))
+println(:a < :b)
+println(Symbol("a b") <= Symbol("a b"))
+println(:(==) < :(=>))
+println(try (:a,) < (:b,) catch; 0 end)

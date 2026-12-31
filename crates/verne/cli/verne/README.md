@@ -85,8 +85,8 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   A write of the session's own (the report) that fails ends the process with status 1 at once
   (`exit_group`). That effects are performed as they are told is the binary's choice of binding
   (#2415): `Writes`, where the drivers and tests give the collecting one; that its replies are the
-  OS's, and what the session does under them, is accepted by inspection (the session's spec has no
-  replies yet, #3686). That `main` does so is by reading it and by `tools/typescript/src/binary_check.ts`, which runs
+  OS's is accepted by inspection; what the session does under them is `session::step_heeded`'s
+  contract (#3686), proved given `ss.FileKept` (#3941). That `main` does so is by reading it and by `tools/typescript/src/binary_check.ts`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is
