@@ -141,6 +141,21 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
 | `run_from-mono` | A run with no method bodies that ended (its result isn't `out_of_fuel`) ends the same, in the same machine, with more fuel (#346). |
 | `eval_ir-mono` | So `eval_ir g` is `eval_ir f`, result and process, for any `g ≥ f`, wherever `eval_ir f` didn't run out. |
 
+## Exported lemmas (`lemmas/Effects.antt`, `specs/Effects.antt`, #3911)
+
+E2's effects, each a condition on how a call ends from how it started (`Post`, the after-condition of Lift's
+`lift`), that a set of bodies meets through a binding at every depth and fuel (`Has`):
+`Rattle.eval.specs.Effects` and `Rattle.eval.specs.Lemmas.Effects`. xir's `Effect` names them (#3912).
+
+| Name | Says |
+|---|---|
+| `Post`, `Has` | An after-condition; a body set has it when every call from `P` ends in it. |
+| `NoThrow`, `throws_catchable` | `nothrow`: no catchable throw (a limit, a refusal, no fuel are allowed). |
+| `nothrow-overflow`, `nothrow-fuel`, `nothrow-unsupported` | The limits' ends throw nothing catchable. |
+| `lift-nothrow` | **`nothrow` through calls**: from each statement's step alone, given calls that throw nothing catchable. |
+| `KeptBy`, `lift-kept` | A measure of the machine as at the start; through calls, from facts at the places that keep it and each step. |
+| `HeapKept`, `HandlersKept` | `heap_kept` (the heap's length) and `handlers_kept` (the open handlers): `KeptBy` cases. |
+
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
 What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.
