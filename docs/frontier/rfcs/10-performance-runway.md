@@ -46,7 +46,8 @@ and their order. It says more than the contract asks, namely that the pauses are
 
 **For a whole run, which is what the binary makes, the contract itself is proved:** [`same-interaction`][whole] (row
 `eval.shortcut-run`), under any binding. What is still open is the code that asks for a row, step 2.
-One trap there: the [listener in Rattle][pause] also counts events that were already waiting when it was entered. A single one
+
+One trap: the [listener in Rattle][pause] also counts events that were already waiting when it was entered. A single one
 makes it pause after the first turn.
 
 ### What a fast version owes to the call that it replaces
@@ -125,8 +126,8 @@ Each step is its own pull request. Steps 4 and 5 are two ways to fill one table.
 - **Reach.** The machine has two loops that take turns. The binary goes [through][root] [`s_run_to`][run-to], which acts
   on the reply to each write, runs a top-level statement to its end and counts no turns. A host that wants to stop in
   between uses the [listener][pause]. Both take each turn by [the same function][turn]. So a row is asked in both loops,
-  before an ordinary turn. The binary runs [the machine by default][session], and
-  the recursion with `--recursion`. The recursion takes no turns, so it has no rows.
+  before an ordinary turn. The binary runs [the machine by default][session], and the recursion with `--recursion`. The
+  recursion takes no turns, so it has no rows.
 - **The lemma for `s_run_to`.** Its contract speaks of `s_run_with`, the run to the end. [`run_by-agrees`][runby] says
   that this run ends with the same result, machine and state of the binding if it takes rows (row
   `eval.shortcut-run-state`), and `run_trace_by-agrees` that the backtrace is the same. For step 2 it is left to show
@@ -194,7 +195,7 @@ loops is silent, and how many calls get a proved fact.
 [passrel]: https://github.com/crutcher/verne/issues/3908
 [xcode]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Code.antt#L9
 [speed]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/design/speed.md?plain=1#L70
-[lemma]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Shortcut.antt#L80-L203
+[lemma]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Shortcut.antt#L81-L196
 [whole]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/ShortcutRun.antt#L112-L120
 [runby]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/ShortcutRun.antt#L100-L110
 [guard]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/specs/Rows.antt#L63-L76
