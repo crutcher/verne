@@ -1,0 +1,699 @@
+-- **A pass that edits in place** (#4036): `in-place-passes`. It keeps the number of statements of each body,
+-- and at each place it either leaves the statement, or puts one statement that only gives a value for
+-- another, where nobody reads that value (`Place`). Then `Passes` holds of the program and the edited one,
+-- main and every method body, for every process, host, depth and number of steps, cut off or not.
+--
+-- - **How.** The two runs take the same steps. They differ only in what the frame holds at the places that
+--   nobody reads, and in the program's own bodies. `Wiped` says that no other statement sees the first, and
+--   `unchanged` that none sees the second. A callee's frame is gone when it returns, so the callers' own
+--   frames are as far as a difference reaches.
+-- - **What an edit may be:** any function of the code, and any new facts, which no run reads. So a transform's
+--   `apply`, which drops facts, is one.
+-- - **What makes a statement silent** may be a property that holds along a run (`Along`), as `x + 1` is where `x`
+--   holds an `Int64`. The pass brings the property, with a proof that the start has it and that each step keeps
+--   it (`Keeps`): `in-place-passes-along`. `lemmas/Ints.antt` is one.
+-- - **What it doesn't cover:** a pass that moves places (it deletes or inserts a statement), and one that drops
+--   a cell or a type (then numbers move, which needs the relation of two runs, #3963).
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.base.specs use Value, ok, thrown, unsupported
+use Rattle.dispatch.specs as dp
+from Rattle.dispatch.types use Ambiguous, Dispatched, Entry, GaveUp, NoMethod, Runs
+use Rattle.eval.specs.Ambiguity as am
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Closest as cl
+from Rattle.eval.specs.Code use Code, statements
+use Rattle.eval.specs.EvalIr as ev
+from Rattle.eval.specs.EvalIr use
+    Answers, Control, Dest, Frame, Machine, Result, SControl, TraceEntry, catch_in, caught, covered,
+    deliver, dispatch_type, enter, failure, finished, flown, frame_at, jump, next, on_m, out_of_calls, out_of_fuel,
+    plain, put_value, quiet_m, rebinds_any, returned, returned_from, run_called, run_control,
+    run_from_with, runner, s_ask, s_call, s_step, step_result, step_with, stmt_at, told_m, trace_m,
+    with_frame
+from Rattle.eval.specs.Interaction use Exchange, recorded
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees
+from Rattle.eval.specs.Lemmas.Trace use left_after, quiet_m-after
+from Rattle.eval.specs.Monad use MS, Step
+from Rattle.eval.specs.PassRelation use
+    Covers, Does, Host, Passes, Ran, Side, answers, covers-refl, fewer-refl, ran_of, run
+from Rattle.eval.specs.Process use Defs, Process
+from Rattle.eval.specs.ProcessShift use
+    Same, agree-refl, apart, same-refl, sh_process-still, sh_result-still, still
+from Rattle.eval.specs.Store use defs_of, heap_of, with_bodies
+from Rattle.facts.specs.Lemmas.Lists use get_elem?-map
+from Rattle.facts.specs.Lemmas.State use bind_split, bind_step, done, map_step, stop
+use Rattle.ir.specs as ir
+from Rattle.ir.specs use Operand, base, core, global, literal, main, slot, ssa, user
+from Rattle.passes.specs.Lemmas.Wiped use Clears, blind-catch, blind-step_with, over, wipe, wipes
+from Rattle.passes.specs.Unused use operands
+from Rattle.types.types use Decl, Node
+from Rattle.xir.specs use Facts, XStmt
+from native.List use get_elem?, length, replicate
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The edit
+
+-- `c` with the statements `g c` and the facts `fc c`.
+abbrev pub edited : (Code → List XStmt) → (Code → Facts) → Code → Code
+edited g fc c = record c { code = g c; facts = fc c }
+
+-- Statement `st` at `i` gives a value and does nothing else, in every run with bodies `bs`.
+abbrev pub Silent : List Code → Code → ℕ → XStmt → Type 0
+Silent bs c i st =
+    (m : Machine) → (v : Value) × (s_step (some bs) c i st m ≡ (done (plain next), put_value i v m))
+
+-- A property along a run: with the bodies `bs`, the machine before statement `i` of a code is such.
+abbrev pub Along : Type 1
+Along = List Code → Code → ℕ → Machine → Type 0
+
+-- The one that says nothing.
+abbrev pub always : Along
+always bs c i m = Unit {0}
+
+-- `Silent`, only from the machines that `I` has there.
+abbrev pub Silent_along : Along → List Code → Code → ℕ → XStmt → Type 0
+Silent_along I bs c i st = (m : Machine) → I bs c i m
+    → (v : Value) × (s_step (some bs) c i st m ≡ (done (plain next), put_value i v m))
+
+-- One silent statement for another at `i`, whose value nobody reads: `d` has its place. What goes needs to
+-- be silent only where `I` holds; what comes has to be so everywhere.
+pub record Blanked (I : Along) (d : ℕ → Bool) (c z : Code) (i : ℕ) : Type 0 where
+  pub unread : d (i - 1) ≡ true
+  pub was : XStmt
+  pub is : XStmt
+  pub at-was : stmt_at c i ≡ some was
+  pub at-is : stmt_at z i ≡ some is
+  pub was-silent : (bs : List Code) → Silent_along I bs c i was
+  pub is-silent : (bs : List Code) → Silent bs z i is
+
+-- What an edit does at `i`: nothing, to a statement that reads no place of `d` and gives its value to none;
+-- or `Blanked`.
+abbrev pub Place : Along → (ℕ → Bool) → Code → Code → ℕ → Type 0
+Place I d c z i =
+    ((stmt_at c i ≡ stmt_at z i)
+      × ((st : XStmt) → stmt_at z i ≡ some st → (d (i - 1) ≡ false) × Clears d (operands st)))
+    ⊎ Blanked I d c z i
+
+-- ---- What a statement sees of the edited bodies
+
+pub split : {A B : Type 0} (o : Option A) → (o ≡ none → B) → ((x : A) → o ≡ some x → B) → B
+split none n s = n refl
+split (some x) n s = s x refl
+
+dispatch : {B : Type 0} (o : Dispatched)
+    → ((k : ℕ) → o ≡ Runs k → B)
+    → (o ≡ NoMethod → B)
+    → ((a : List ℕ) → o ≡ Ambiguous a → B)
+    → (o ≡ GaveUp → B)
+    → B
+dispatch (Runs k) r n a g = r k refl
+dispatch NoMethod r n a g = n refl
+dispatch (Ambiguous xs) r n a g = a xs refl
+dispatch GaveUp r n a g = g refl
+
+mod _ (g : Code → List XStmt) (fc : Code → Facts)
+    (size : (c : Code) → length (g c) ≡ length (statements c)) (bs : List Code) where
+  abbrev ns : List Code
+  ns = map (edited g fc) bs
+
+  abbrev A : Option (List Code)
+  A = some ns
+
+  abbrev B : Option (List Code)
+  B = some bs
+
+  -- The name, source site, arity and calling convention stay put.
+  site : (e : Entry) → cl.site_at ns e ≡ cl.site_at bs e
+  site e =
+      let k = Entry.method e in
+      rw (get_elem?-map (edited g fc) bs k)
+        (split (get_elem? bs k) (λ q. rw q refl) λ c q. rw q refl)
+
+  va : (k : ℕ) → ev.isva_at A k ≡ ev.isva_at B k
+  va k =
+      rw (get_elem?-map (edited g fc) bs k)
+        (split (get_elem? bs k) (λ q. rw q refl) λ c q. rw q refl)
+
+  mod _ (st : List Node) (ds : List Decl) (tb : List Entry) where
+    score : cl.scored_entry st ds ns ≡ cl.scored_entry st ds bs
+    score =
+        let sites : cl.site_at ns ≡ cl.site_at bs = fun_ext site in rw (sites, cl.scored_entry) refl
+
+    scores : (f : List ℕ) (w c : ℕ) (ts : List ℕ) (es : List Entry)
+        → cl.scored st ds ns f w c ts es ≡ cl.scored st ds bs f w c ts es
+    scores f w c ts [] = refl
+    scores f w c ts (e ∷ es) = rw (ap (λ h. h f w c ts e) score, scores f w c ts es) refl
+
+    closest : cl.closest st ds tb ns ≡ cl.closest st ds tb bs
+    closest =
+        let q : cl.scored st ds ns ≡ cl.scored st ds bs =
+          fun_ext λ f. fun_ext λ w. fun_ext λ c. fun_ext λ ts. fun_ext (scores f w c ts) in
+        rw (q, cl.closest) refl
+
+    inst : ev.inst_error st ds tb ns ≡ ev.inst_error st ds tb bs
+    inst = rw (closest, ev.inst_error) refl
+
+    candidate : (f : List ℕ) (i : ℕ) → am.candidate st ds tb ns f i ≡ am.candidate st ds tb bs f i
+    candidate f i =
+        split (get_elem? tb i) (λ q. rw q refl)
+          λ e q.
+            let k = Entry.method e in
+            rw (q, get_elem?-map (edited g fc) bs k)
+              (split (get_elem? bs k) (λ p. rw p refl) λ c p. rw p refl)
+
+    candidates : (f is : List ℕ) → am.candidates st ds tb ns f is ≡ am.candidates st ds tb bs f is
+    candidates f [] = refl
+    candidates f (i ∷ is) = rw (candidate f i, candidates f is) refl
+
+    ambiguity : am.ambiguity st ds tb ns ≡ am.ambiguity st ds tb bs
+    ambiguity =
+        let q : am.candidates st ds tb ns ≡ am.candidates st ds tb bs =
+          fun_ext λ f. fun_ext (candidates f) in
+        rw (q, am.ambiguity) refl
+
+  -- Calls into the program enter the same numbered frame. Even the two
+  -- diagnostics that consult the list of bodies have the same candidates.
+  apply-at : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine)
+      → ev.s_apply A dl fv vs m ≡ ev.s_apply B dl fv vs m
+  apply-at dl fv vs m =
+      let d = defs_of (Machine.process m) in
+      let ds = Defs.decls d in
+      let tb = Defs.table d in
+      let ty = dispatch_type ds (Defs.g d) tb (Defs.store d) fv vs in
+      split ty.1 (λ q. rw q refl)
+        λ ct q. rw q (
+          dispatch (dp.dispatch ty.0 ds (Defs.g d) tb (frame_at m) ct)
+            (λ k r. rw r (
+              split (get_elem? tb k) (λ e. rw e refl)
+                λ a e.
+                  let j = Entry.method a in
+                  rw (e, get_elem?-map (edited g fc) bs j)
+                    (split (get_elem? bs j) (λ u. rw u refl)
+                      λ c u. rw (u, size c, ev.entry_frame) refl)))
+            (λ r. rw (r, inst ty.0 ds tb, closest ty.0 ds tb) refl)
+            (λ a r. rw (r, ambiguity ty.0 ds tb) refl) λ r. rw r refl)
+
+  apply : ev.s_apply A ≡ ev.s_apply B
+  apply = fun_ext λ dl. fun_ext λ fv. fun_ext λ vs. fun_ext (apply-at dl fv vs)
+
+  -- Carry that equality through the evaluator's forms of call.
+  deferred-found : ev.deferred_found A ≡ ev.deferred_found B
+  deferred-found = rw (apply, ev.deferred_found) refl
+
+  deferred : ev.deferred A ≡ ev.deferred B
+  deferred = rw (deferred-found, ev.deferred) refl
+
+  settled : ev.settled A ≡ ev.settled B
+  settled = rw (deferred, ev.settled) refl
+
+  invoke : ev.invoke_settled A ≡ ev.invoke_settled B
+  invoke = rw (settled, ev.invoke_settled) refl
+
+  made : ev.made_found A ≡ ev.made_found B
+  made = rw (apply, ev.made_found) refl
+
+  fn : ev.s_fn A ≡ ev.s_fn B
+  fn = rw (made, apply, ev.s_fn) refl
+
+  found : ev.s_found A ≡ ev.s_found B
+  found = rw (apply, invoke, ev.s_found, ev.guarded, ev.builtin_run) refl
+
+  base-call : ev.s_base A ≡ ev.s_base B
+  base-call = rw (made, apply, invoke, ev.s_base, ev.s_fn, ev.guarded, ev.builtin_run) refl
+
+  kw-found : ev.s_kw_found A ≡ ev.s_kw_found B
+  kw-found = rw (apply, ev.s_kw_found) refl
+
+  kw : ev.s_kw A ≡ ev.s_kw B
+  kw = rw (kw-found, ev.s_kw) refl
+
+  builtin : ev.s_builtin A ≡ ev.s_builtin B
+  builtin = rw (kw, base-call, found, invoke, invoke, ev.s_builtin, ev.guarded, ev.builtin_run) refl
+
+  value : ev.s_value_call A ≡ ev.s_value_call B
+  value = rw (builtin, fn, ev.s_value_call) refl
+
+  splat : ev.s_splat_then A ≡ ev.s_splat_then B
+  splat = rw (value, ev.s_splat_then) refl
+
+  -- The running code is edited too.
+  mod _ (c : Code)
+      (same : (i l : ℕ)
+        → rebinds_any (covered (g c) i l) ≡ rebinds_any (covered (statements c) i l)) where
+    abbrev z : Code
+    z = edited g fc c
+
+    read-at : (o : Operand) → ev.read_m z o ≡ ev.read_m c o
+    read-at (slot s) = refl
+    read-at (ssa k) = refl
+    read-at (literal v) = refl
+    read-at (global main n) = refl
+    read-at (global core n) = refl
+    read-at (global base n) = refl
+    read-at (global (user k) n) = refl
+
+    read : ev.read_m z ≡ ev.read_m c
+    read = fun_ext read-at
+
+    callee : ev.callee_m z ≡ ev.callee_m c
+    callee = rw (read, ev.callee_m) refl
+
+    named : ev.s_named A z ≡ ev.s_named B c
+    named = rw (callee, read, builtin, ev.s_named) refl
+
+    user-call : ev.s_user_call A z ≡ ev.s_user_call B c
+    user-call = rw (read, fn, builtin, ev.s_user_call) refl
+
+    splat-m : ev.s_splat_m A z ≡ ev.s_splat_m B c
+    splat-m = rw (read, splat, ev.s_splat_m) refl
+
+    kw-call : ev.s_kwcall_m A z ≡ ev.s_kwcall_m B c
+    kw-call = rw (read, kw, ev.s_kwcall_m) refl
+
+    call-at : (xs : List Operand) → ev.s_call_with A z xs ≡ ev.s_call_with B c xs
+    call-at [] = refl
+    call-at (f ∷ args) =
+        rw (ap (λ k. k args) kw-call, ap (λ k. k args) splat-m, ap (λ k. k f args) named,
+            ap (λ k. k f args) user-call)
+          refl
+
+    call : ev.s_call_with A z ≡ ev.s_call_with B c
+    call = fun_ext call-at
+
+    rhs : ev.s_rhs_with A z ≡ ev.s_rhs_with B c
+    rhs = rw (call, read, ev.s_rhs_with) refl
+
+    imported : ev.define_import z ≡ ev.define_import c
+    imported = rw (read, ev.define_import) refl
+
+    define : ev.define_m z ≡ ev.define_m c
+    define = rw (imported, read, ev.define_m) refl
+
+    define-w : ev.define_where z ≡ ev.define_where c
+    define-w = rw (read, ev.define_where) refl
+
+    entered : ev.enter_m z ≡ ev.enter_m c
+    entered = fun_ext λ i. fun_ext λ l. rw (same i l, ev.enter_m) refl
+
+    local : ev.local_step A z ≡ ev.local_step B c
+    local =
+        let v : ev.isva_at A ≡ ev.isva_at B = fun_ext va in
+        rw (define, define-w, entered, v, read, ev.local_step) refl
+
+    -- Five instructions have their own way of calling out. The rest
+    -- use local_step, including installation of methods and handlers.
+    via : (i : ℕ) (s : ir.Stmt)
+        → ev.plain_m (ev.local_step A z i s) ≡ ev.plain_m (ev.local_step B c i s)
+    via i s = ap (λ k. ev.plain_m (k i s)) local
+
+    at : (i : ℕ) (s : ir.Stmt) → ev.s_step_julia A z i s ≡ ev.s_step_julia B c i s
+    at i (ir.call xs) = rw (ap (λ k. k xs) call) refl
+    at i (ir.assign t x) = rw (ap (λ k. k x) rhs) refl
+    at i (ir.foreign_call f xs) = rw read refl
+    at i (ir.foreign_global e x) = rw (read-at x) refl
+    at i (ir.new_struct xs) = rw read refl
+    at i (ir.atom x) = via i (ir.atom x)
+    at i (ir.goto j) = refl
+    at i (ir.gotoifnot x j) = via i (ir.gotoifnot x j)
+    at i (ir.ret x) = via i (ir.ret x)
+    at i ir.unreachable = refl
+    at i (ir.newvar s) = refl
+    at i (ir.isdefined s) = refl
+    at i (ir.declare_function n) = refl
+    at i (ir.define_method n ts vs b) = via i (ir.define_method n ts vs b)
+    at i ir.latestworld = refl
+    at i (ir.declare_type n x) = via i (ir.declare_type n x)
+    at i (ir.declare_struct n x mu fs ts ps ninit) = via i (ir.declare_struct n x mu fs ts ps ninit)
+    at i (ir.declare_const n v) = via i (ir.declare_const n v)
+    at i (ir.reserve_struct n x mu fs ninit) = via i (ir.reserve_struct n x mu fs ninit)
+    at i (ir.fill_struct x ts) = via i (ir.fill_struct x ts)
+    at i (ir.declare_global n v) = via i (ir.declare_global n v)
+    at i (ir.static_param k) = refl
+    at i (ir.enter l) = via i (ir.enter l)
+    at i (ir.leave hs) = refl
+    at i (ir.pop_exception x) = via i (ir.pop_exception x)
+    at i ir.the_exception = refl
+
+    julia-step : ev.s_step_julia A z ≡ ev.s_step_julia B c
+    julia-step = fun_ext λ i. fun_ext (at i)
+
+    pub unchanged : ev.s_step A z ≡ ev.s_step B c
+    unchanged = rw (julia-step, ev.s_step) refl
+
+-- ---- Two runs in step
+
+-- What a callee's run gives its caller: all but its frame.
+abbrev pub see : {S : Type 0} → Result × (Machine × S) → Result × Process × List TraceEntry × S
+see q = (q.0, Machine.process q.1.0, Machine.flight q.1.0, q.1.1)
+
+mod _ {S : Type 0} (fa : Answers S) where
+  abbrev M : Type 0
+  M = Machine × S
+
+  abbrev Run : Type 0
+  Run = Result × M
+
+  abbrev RunAt : Type 0
+  RunAt = ℕ → Code → M → Run
+
+  -- Alike up to the places of `d`.
+  abbrev Alike : (ℕ → Bool) → Run → Run → Type 0
+  Alike d a b = left_after (wipes d) a ≡ left_after (wipes d) b
+
+  back : (a b : Run) (m : M) → see a ≡ see b → returned_from a m ≡ returned_from b m
+  back a b m e =
+      ap (λ q. returned_from (q.0, (record m.0 { process = q.1; flight = q.2 }, q.3)) m) e
+
+  abbrev go : (ℕ → M → Run) → ℕ → Step Control × M → Run
+  go more i x = bind_split step_result x λ c ms. elim c [
+    | next ↦ more (suc i) ms
+    | jump l ↦ more l ms
+    | returned v ↦ (finished (ok v), ms)
+  ]
+
+  -- What a step leaves is such as `I` says where control goes next.
+  abbrev pub After : (ℕ → Machine → Type 0) → ℕ → Step Control × M → Type 0
+  After I i (done next, m) = I (suc i) m.0
+  After I i (done (jump l), m) = I l m.0
+  After I i (done (returned v), m) = Unit {0}
+  After I i (stop y, m) = Unit {0}
+
+  abbrev Both : (ℕ → Machine → Type 0) → (ℕ → Bool) → (ℕ → M → Run) → (ℕ → M → Run) → Type 0
+  Both I d a b = (i : ℕ) (m n : M) → I i m.0 → wipes d m ≡ wipes d n → Alike d (a i m) (b i n)
+
+  onward : (I : ℕ → Machine → Type 0) (d : ℕ → Bool) (a b : ℕ → M → Run)
+      → Both I d a b
+      → (i : ℕ) (x : Step Control) (m n : M) → After I i (x, m) → wipes d m ≡ wipes d n
+      → Alike d (go a i (x, m)) (go b i (x, n))
+  onward I d a b ih i (done next) m n h e = ih (suc i) m n h e
+  onward I d a b ih i (done (jump l)) m n h e = ih l m n h e
+  onward I d a b ih i (done (returned v)) m n h e = ap (λ u. (finished (ok v), u)) e
+  onward I d a b ih i (stop y) m n h e = ap (λ u. (finished (thrown y), u)) e
+
+  onward-both : (I : ℕ → Machine → Type 0) (d : ℕ → Bool) (a b : ℕ → M → Run)
+      → Both I d a b
+      → (i : ℕ) (x y : Step Control × M) → After I i x → left_after (wipes d) x ≡ left_after (wipes d) y
+      → Alike d (go a i x) (go b i y)
+  onward-both I d a b ih i x y h e =
+      subst (λ s. Alike d (go a i x) (go b i (s, y.1))) (ap (λ r. r.0) e)
+        (onward I d a b ih i x.0 x.1 y.1 h (ap (λ r. r.1) e))
+
+  caught-wipes : (d : ℕ → Bool) (i : ℕ) (x : Step Control) (m : M)
+      → caught i (x, wipes d m) ≡ left_after (wipes d) (caught i (x, m))
+  caught-wipes d i (done c) m = refl
+  caught-wipes d i (stop y) m = ap (λ r. (map_step jump r.0, (r.1, m.1))) (blind-catch d y i m.0)
+
+  -- A silent step, told: nothing is written, and the value is put.
+  told-silent : (k : MS Machine SControl) (i : ℕ) (v : Value) (m : M)
+      → k (quiet_m m.0) ≡ (done (plain next), put_value i v (quiet_m m.0))
+      → told_m fa k m ≡ (done (plain next), (put_value i v m.0, m.1))
+  unfolding told_m failure bd.tell_all
+  told-silent k i v m e =
+      rw e (ap (λ u. (done (plain next), (put_value i v u, m.1))) (quiet_m-after m.0))
+
+  silent-step : (r : Code → M → Run) (bs : List Code) (c : Code) (i : ℕ) (st : XStmt) (m : M)
+      → ((v : Value)
+        × (s_step (some bs) c i st (quiet_m m.0) ≡ (done (plain next), put_value i v (quiet_m m.0))))
+      → (v : Value) × (step_with fa r (some bs) c i st m ≡ (done next, (put_value i v m.0, m.1)))
+  silent-step r bs c i st m q =
+      (q.0,
+        ap (λ x. bind_step x (run_control fa r (some bs)))
+          (told-silent (s_step (some bs) c i st) i q.0 m q.1))
+
+  -- **Every step keeps `I`,** in a run of the program: it stays when the events so far are taken out, it
+  -- holds where control goes after a step, also where a catch block begins, and a call gives it to the body
+  -- that it enters, in that body's first frame. `H` is what holds before the step: `I` itself (`Keeps`), or
+  -- more, where `I` is one part of what is kept.
+  pub record Keeps_from (H I : Along) (bs : List Code) : Type 0 where
+    pub quiet : (c : Code) (i : ℕ) (m : Machine) → H bs c i m → I bs c i (quiet_m m)
+    pub onward : (k f : ℕ) (c : Code) (i : ℕ) (st : XStmt) (m : M)
+        → stmt_at c i ≡ some st
+        → H bs c i m.0
+        → After (I bs c) i
+            (caught i (step_with fa (runner fa (some bs) k f) (some bs) c i st m))
+    pub enters : (c : Code) (i : ℕ) (st : XStmt) (m : M)
+        → stmt_at c i ≡ some st
+        → H bs c i m.0
+        → (j : ℕ) (fr : Frame) (dst : Dest) (n : M) (b : Code)
+        → told_m fa (s_step (some bs) c i st) m ≡ (done (s_call (suc j) fr dst), n)
+        → get_elem? bs j ≡ some b
+        → I bs b 1 (with_frame fr n.0)
+
+  abbrev pub Keeps : Along → List Code → Type 0
+  Keeps I = Keeps_from I I
+
+  mod _ (I : Along) (g : Code → List XStmt) (fc : Code → Facts)
+      (size : (c : Code) → length (g c) ≡ length (statements c)) (bs : List Code) where
+    abbrev os : List Code
+    os = map (edited g fc) bs
+
+    abbrev Calls : RunAt → RunAt → Type 0
+    Calls r t = (f : ℕ) (c : Code) (m : M) → I bs c 1 m.0 → see (r f c m) ≡ see (t f (edited g fc c) m)
+
+    mod _ (r t : RunAt) (ih : Calls r t) (f : ℕ) where
+      body : (j : ℕ) (fr : Frame) (n : M)
+          → ((b : Code) → get_elem? bs j ≡ some b → I bs b 1 (with_frame fr n.0))
+          → run_called (r f) (some bs) (enter (suc j) fr) n
+            ≡ run_called (t f) (some os) (enter (suc j) fr) n
+      body j fr n h = rw (get_elem?-map (edited g fc) bs j) (
+          split (get_elem? bs j) (λ e. rw e refl)
+            λ c e. rw e (
+              let u : M = (with_frame fr n.0, n.1) in
+              back (r f c u) (t f (edited g fc c) u) n (ih f c u (h c e))))
+
+      -- What `x`, a step told, goes on with.
+      control : (x : Step SControl) (n : M)
+          → ((j : ℕ) (fr : Frame) (dst : Dest) (b : Code)
+            → x ≡ done (s_call (suc j) fr dst)
+            → get_elem? bs j ≡ some b
+            → I bs b 1 (with_frame fr n.0))
+          → bind_step (x, n) (run_control fa (r f) (some bs))
+            ≡ bind_step (x, n) (run_control fa (t f) (some os))
+      control (stop y) n h = refl
+      control (done (plain c)) n h = refl
+      control (done (s_ask q dst)) n h = refl
+      control (done (s_call zero fr dst)) n h = refl
+      control (done (s_call (suc j) fr dst)) n h =
+          ap (λ x. bind_step x (λ v. on_m (deliver dst v)))
+            (body j fr n λ b e. h j fr dst b refl e)
+
+      step : (K : Keeps I bs) (c z : Code)
+          → s_step (some os) z ≡ s_step (some bs) c
+          → (i : ℕ) (st : XStmt) (m : M)
+          → stmt_at c i ≡ some st
+          → I bs c i m.0
+          → step_with fa (r f) (some bs) c i st m ≡ step_with fa (t f) (some os) z i st m
+      step K c z eq i st m a h =
+          let w = told_m fa (s_step (some bs) c i st) m in
+          rw eq
+            (control w.0 w.1 λ j fr dst b e.
+              Keeps_from.enters K c i st m a h j fr dst w.1 b (ap (λ q. (q, w.1)) e))
+
+    mod _ (K : Keeps I bs) (d : ℕ → Bool) (k : ℕ) (t : RunAt)
+        (ih : Calls (runner fa (some bs) k) t) (c z : Code)
+        (eq : s_step (some os) z ≡ s_step (some bs) c) (at : (i : ℕ) → Place I d c z i) where
+      abbrev r : RunAt
+      r = runner fa (some bs) k
+
+      from-pc :
+          (f : ℕ) → Both (I bs c) d (run_from_with fa r (some bs) c f) (run_from_with fa t (some os) z f)
+      from-pc zero i m n h e = ap (λ u. (out_of_fuel, u)) e
+      from-pc (suc f) i m n h e = elim (at i) [
+        | inl p ↦ rw p.0 (
+            split (stmt_at z i)
+              (λ a. rw a (ap (λ (u : M). (finished (thrown unsupported), (flown i u.0, u.1))) e))
+              λ st a.
+                let q = p.1 st a in
+                let X = step_with fa (r f) (some bs) c i st in
+                let Z = step_with fa (t f) (some os) z i st in
+                let b = blind-step_with d fa (t f) (some os) z i q.0 st q.1 in
+                let x : left_after (wipes d) (X m) ≡ left_after (wipes d) (Z n) =
+                  ap (left_after (wipes d)) (step r t ih f K c z eq i st m (p.0 ∙ a) h)
+                  ∙ sym (b m)
+                  ∙ ap Z e
+                  ∙ b n in
+                let y : left_after (wipes d) (caught i (X m))
+                    ≡ left_after (wipes d) (caught i (Z n)) =
+                  sym (caught-wipes d i (X m).0 (X m).1)
+                  ∙ ap (caught i) x
+                  ∙ caught-wipes d i (Z n).0 (Z n).1 in
+                rw a
+                  (onward-both (I bs c) d (run_from_with fa r (some bs) c f)
+                    (run_from_with fa t (some os) z f) (from-pc f) i (caught i (X m))
+                    (caught i (Z n)) (Keeps_from.onward K k f c i st m (p.0 ∙ a) h) y))
+        | inr p ↦
+            let a = silent-step (r f) bs c i (Blanked.was p) m
+              (Blanked.was-silent p bs (quiet_m m.0) (Keeps_from.quiet K c i m.0 h)) in
+            let b = silent-step (t f) os z i (Blanked.is p) n (Blanked.is-silent p os (quiet_m n.0)) in
+            let h2 : I bs c (suc i) (put_value i a.0 m.0) =
+              subst (λ x. After (I bs c) i (caught i x)) a.1
+                (Keeps_from.onward K k f c i (Blanked.was p) m (Blanked.at-was p) h) in
+            rw (Blanked.at-was p, Blanked.at-is p, a.1, b.1)
+              (from-pc f (suc i) (put_value i a.0 m.0, m.1) (put_value i b.0 n.0, n.1) h2
+                (ap (λ u. (u, m.1)) (over d i a.0 m.0 (Blanked.unread p))
+                  ∙ e
+                  ∙ sym (ap (λ u. (u, n.1)) (over d i b.0 n.0 (Blanked.unread p)))))
+      ]
+
+    mod _
+        (handlers : (c : Code) (i l : ℕ)
+          → rebinds_any (covered (g c) i l) ≡ rebinds_any (covered (statements c) i l))
+        (d : Code → ℕ → Bool) (at : (c : Code) (i : ℕ) → Place I (d c) c (edited g fc c) i)
+        (K : Keeps I bs) where
+      unfolding Rattle.eval.specs.EvalIr.runner
+
+      nested : (k : ℕ) → Calls (runner fa (some bs) k) (runner fa (some os) k)
+      nested zero f c m h = refl
+      nested (suc k) f c m h = ap see (
+          from-pc K (d c) k (runner fa (some os) k) (nested k) c (edited g fc c)
+            (unchanged g fc size bs c (handlers c)) (at c) f 1 m m h refl)
+
+      -- The edited program's run from the same machine: all but the frame is the same.
+      pub exact : (k f : ℕ) (c : Code) (m : M)
+          → I bs c 1 m.0
+          → see (run_from_with fa (runner fa (some bs) k) (some bs) c f 1 m)
+            ≡ see (run_from_with fa (runner fa (some os) k) (some os) (edited g fc c) f 1 m)
+      exact k f c m h = ap see (
+          from-pc K (d c) k (runner fa (some os) k) (nested k) c (edited g fc c)
+            (unchanged g fc size bs c (handlers c)) (at c) f 1 m m h refl)
+
+-- ---- The three parts of `Passes`
+
+-- The program `top` from process `p`, with the method bodies `bs`.
+abbrev pub program : Process → Code → List Code → Side
+program p top bs = record { code = top; start = with_bodies (some bs) p }
+
+same-bodies : (p : Process) (bs os : List Code)
+    → Same still (with_bodies (some os) p) (with_bodies (some bs) p)
+same-bodies p bs os =
+    let a = with_bodies (some bs) p in
+    let b = with_bodies (some os) p in
+    record {
+      rest = ap (apart a) (sym (sh_process-still b));
+      heaps = Same.heaps (same-refl b);
+      types = Same.types (same-refl b);
+    }
+
+-- A run of a side is the recursion's with the binding recorded (#3963 has the same two lines for its own lift).
+abbrev State : {p : Process} (h : Host p) → Type 0
+State h = (Host.T h × ℕ) × List Exchange
+
+abbrev root_of : {p : Process} (h : Host p) → Side → Host.T h → Machine × State h
+root_of h A t = (ev.entry (Side.code A) (with_bodies none (Side.start A)),
+    ((t, length (heap_of (Side.start A))), []))
+
+mod _ (I : Along) (g : Code → List XStmt) (fc : Code → Facts)
+    (size : (c : Code) → length (g c) ≡ length (statements c))
+    (handlers : (c : Code) (i l : ℕ)
+      → rebinds_any (covered (g c) i l) ≡ rebinds_any (covered (statements c) i l))
+    (d : Code → ℕ → Bool) (at : (c : Code) (i : ℕ) → Place I (d c) c (edited g fc c) i) where
+  mod _ (p : Process) (top : Code) (bs : List Code)
+      (K : (S : Type 0) (fa : Answers S) → Keeps fa I bs)
+      (begins : I bs top 1 (ev.entry top (with_bodies none (with_bodies (some bs) p)))) where
+    abbrev As : Side
+    As = program p top bs
+
+    abbrev Bs : Side
+    Bs = program p (edited g fc top) (map (edited g fc) bs)
+
+    mod _ (h : Host (with_bodies (some bs) p)) where
+      abbrev Aligned : Ran (Host.T h) → Ran (Host.T h) → Type 0
+      Aligned a b = Does h still Bs a b × (Ran.log a ≡ Ran.log b) × Covers still Bs a b
+
+      -- A run's end, read off what `see` keeps.
+      abbrev pack : List Code → Result × Process × List TraceEntry × State h → Ran (Host.T h)
+      pack ls q = ran_of (out_of_calls q.0, with_bodies (some ls) q.1, q.3)
+
+      paired : (q : Result × Process × List TraceEntry × State h)
+          → Aligned (pack bs q) (pack (map (edited g fc) bs) q)
+      paired q =
+          let a = pack bs q in
+          (record {
+            shift = still;
+            extends = agree-refl (Side.start Bs) still;
+            began = agree-refl (Side.start As) still;
+            fewer = fewer-refl (Ran.log a);
+            ending = sh_result-still (Ran.ending a);
+            state = sym (Host.act-still h (Ran.state a));
+            after = same-bodies q.1 bs (map (edited g fc) bs);
+          },
+            refl, covers-refl Bs a)
+
+      entries : (t : Host.T h) → root_of h Bs t ≡ root_of h As t
+      entries t = rw (size top) refl
+
+      both : (t : Host.T h) (k f : ℕ) → Aligned (run h k f As (Host.act h still t)) (run h k f Bs t)
+      both t k f =
+          let fa = recorded (answers h) in
+          let m = root_of h As t in
+          let q = see (run_from_with fa (runner fa (some bs) k) (some bs) top f 1 m) in
+          let eq : run h k f As (Host.act h still t) ≡ pack bs q =
+            ap (run h k f As) (Host.act-still h t)
+            ∙ ap ran_of (s_eval_ir_in_under-agrees k fa f top (Side.start As) m.1) in
+          let eq2 : run h k f Bs t ≡ pack (map (edited g fc) bs) q =
+            ap ran_of (s_eval_ir_in_under-agrees k fa f (edited g fc top) (Side.start Bs) m.1)
+            ∙ ap
+                (λ u. pack (map (edited g fc) bs) (
+                  see (
+                    run_from_with fa (runner fa (some (map (edited g fc) bs)) k)
+                      (some (map (edited g fc) bs)) (edited g fc top) f 1 u)))
+                (entries t)
+            ∙ ap (pack (map (edited g fc) bs))
+                (sym (exact fa I g fc size bs handlers d at (K (State h) fa) k f top m begins)) in
+          subst (λ a. Aligned a (run h k f Bs t)) (sym eq)
+            (subst (Aligned (pack bs q)) (sym eq2) (paired q))
+
+  -- **The program and the edited one:** `Passes`, with no number moved, where every step of the program
+  -- keeps `I` and its start has it.
+  pub in-place-passes-along : (p : Process) (top : Code) (bs : List Code)
+      → ((S : Type 0) (fa : Answers S) → Keeps fa I bs)
+      → I bs top 1 (ev.entry top (with_bodies none (with_bodies (some bs) p)))
+      → Passes
+          (with_bodies (some bs) p)
+          still
+          (program p top bs)
+          (program p (edited g fc top) (map (edited g fc) bs))
+  in-place-passes-along p top bs K b = record {
+    begins = same-bodies p bs (map (edited g fc) bs);
+    began = agree-refl (Side.start (program p top bs)) still;
+    does = λ h t held k f e granted. (f, omega, (both p top bs K b h t k f).0);
+    ahead = λ h t held k f xs more l granted. (f, omega, (still,
+        agree-refl (Side.start (program p (edited g fc top) (map (edited g fc) bs))) still, xs,
+        more, sym (both p top bs K b h t k f).1 ∙ l, fewer-refl xs));
+    behind = λ h t held k f. (k, f, omega, omega, inr (both p top bs K b h t k f).2);
+  }
+
+-- Nothing to keep: `always`.
+pub always-kept : (H : Along) (bs : List Code) (S : Type 0) (fa : Answers S)
+    → Keeps_from fa H always bs
+always-kept H bs S fa = record {
+  quiet = λ c i m h. tt;
+  onward = λ k f c i st m a h.
+    anywhere fa i (caught i (step_with fa (runner fa (some bs) k f) (some bs) c i st m));
+  enters = λ c i st m a h j fr dst n b e g. tt;
+}
+  where
+    anywhere : {S : Type 0} (fa : Answers S) (i : ℕ) (x : Step Control × (Machine × S))
+        → After fa (λ i m. Unit {0}) i x
+    anywhere fa i (done next, m) = tt
+    anywhere fa i (done (jump l), m) = tt
+    anywhere fa i (done (returned v), m) = tt
+    anywhere fa i (stop y, m) = tt
+
+-- The case with no premise: what goes is silent from every machine.
+pub in-place-passes : (g : Code → List XStmt) (fc : Code → Facts)
+    (size : (c : Code) → length (g c) ≡ length (statements c))
+    (handlers : (c : Code) (i l : ℕ)
+      → rebinds_any (covered (g c) i l) ≡ rebinds_any (covered (statements c) i l))
+    (d : Code → ℕ → Bool) (at : (c : Code) (i : ℕ) → Place always (d c) c (edited g fc c) i)
+    (p : Process) (top : Code) (bs : List Code)
+    → Passes
+        (with_bodies (some bs) p)
+        still
+        (program p top bs)
+        (program p (edited g fc top) (map (edited g fc) bs))
+in-place-passes g fc size handlers d at p top bs =
+    in-place-passes-along always g fc size handlers d at p top bs (always-kept always bs) tt

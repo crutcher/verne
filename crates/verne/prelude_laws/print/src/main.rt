@@ -1,0 +1,372 @@
+//! Prints what Base's own source (`lower::base_source`) comes to, as the AnTT modules of `prelude_laws` that the build makes
+//! (#4420): standard input names the module. See README.md.
+
+use ast::{fold, spine, Expr, Span};
+use base::values::{Outcome, Value};
+use driver::{read_all, write_all};
+use eval::eval_ir::Root;
+use eval::process::Process;
+use lower::base_source::{base_process, base_top, opened, parse_file};
+use lower::prelude_text::{file_start, file_text, FILE_COUNT, PRELUDE_LEN, SYS_FROM};
+use lower::run::{run_program_from_with, Ended};
+use platform::Reference;
+use syntax::tree::Head;
+
+mod printed;
+
+use printed::{Out, Printed};
+
+/// A group of files runs in one proof. It ends with the first file that brings it to this many statements, so that a proof's
+/// cost has a bound however long Base gets.
+const GROUP: usize = 100;
+
+fn main() -> u8 {
+    let (r, _) = std::thread::join_with_stack(1 << 30, move || drive(), || ());
+    r
+}
+
+fn drive() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    let (text, ok) = respond(&src);
+    if write_all(&text) & ok {
+        return 0;
+    }
+    1
+}
+
+/// The module that `src` names, `files`, `runs` or `prelude`, and whether all of it could be printed. If not, the text says why.
+fn respond(src: &[u8]) -> (Vec<u8>, bool) {
+    let mut o = Out::new();
+    o.put(b"-- Written by the build: `prelude_print_unproved` (../print) prints it from Base's own source, and the checker proves it.\n");
+    let ok = if src == b"files\n" {
+        files(&mut o)
+    } else if src == b"runs\n" {
+        runs(&mut o)
+    } else if src == b"prelude\n" {
+        prelude(&mut o)
+    } else {
+        false
+    };
+    if let Some(name) = o.missing {
+        let mut why = b"prelude_print: src/printed.rt has no line for this constructor of ".to_vec();
+        why.extend_from_slice(name.as_bytes());
+        why.push(10);
+        return (why, false);
+    }
+    if !ok {
+        return (b"prelude_print: no such module, or Base's source doesn't parse or run\n".to_vec(), false);
+    }
+    (o.text, true)
+}
+
+/// `NAMEk`.
+fn named(o: &mut Out, name: &[u8], k: u64) {
+    o.put(name);
+    o.number(k);
+}
+
+// ---- `ParsedFiles`
+
+/// For each file: what it parses to, and that it does.
+fn files(o: &mut Out) -> bool {
+    o.put(b"-- What each file of Base's own source parses to, and that it does (#4420).
+from std.List use [], \xe2\x97\x8c\xe2\x88\xb7\xe2\x97\x8c
+from std.Bool use true, false
+from std.Option use some, none
+from std.Path use refl, \xe2\x97\x8c\xe2\x89\xa1\xe2\x97\x8c
+use Rattle.ast.specs as a
+use Rattle.syntax.types as st
+use Rattle.lexer.types as lt
+from Rattle.lower.specs.BaseSource use parse_file
+from Rattle.lower.specs.PreludeText use file_start, file_text
+from Rattle.lower.specs.Lemmas.Opened use parsing
+");
+    let mut i: u64 = 0;
+    while i < FILE_COUNT {
+        let Some(e) = parse_file(file_start(i), file_text(i)) else {
+            return false
+        };
+        named(o, b"\nabbrev pub file", i);
+        o.put(b" : a.Expr\n");
+        named(o, b"file", i);
+        o.put(b" = ");
+        e.print(o);
+        named(o, b"\n\npub parses", i);
+        named(o, b" : parse_file (file_start ", i);
+        named(o, b") (file_text ", i);
+        named(o, b") \xe2\x89\xa1 some file", i);
+        o.put(b"\nunfolding parsing\n");
+        named(o, b"parses", i);
+        o.put(b" = refl\n");
+        i += 1;
+    }
+    true
+}
+
+// ---- `PreludeRuns`
+
+/// A group of consecutive files: the first, the one after the last, and their statements, last first.
+#[derive(Drop)]
+struct Group {
+    from: u64,
+    to: u64,
+    rev: Vec<Expr>,
+}
+
+/// The files of Base's own module in groups; `Base.Sys`'s come after them (`SYS_FROM`).
+fn groups() -> Option<Vec<Group>> {
+    let mut out: Vec<Group> = Vec::new();
+    let mut from: u64 = 0;
+    let mut sofar: Vec<Expr> = Vec::new();
+    let mut i: u64 = 0;
+    while (i < FILE_COUNT) & (file_start(i) < SYS_FROM) {
+        let e = parse_file(file_start(i), file_text(i))?;
+        let (_, rev) = spine(e);
+        let mut back = rev;
+        let mut inorder: Vec<Expr> = Vec::new();
+        while let Some(x) = back.pop() {
+            inorder.push(x);
+        }
+        for x in inorder {
+            sofar.push(x);
+        }
+        i += 1;
+        if sofar.len() >= GROUP {
+            out.push(Group { from, to: i, rev: sofar });
+            sofar = Vec::new();
+            from = i;
+        }
+    }
+    if i > from {
+        out.push(Group { from, to: i, rev: sofar });
+    }
+    Some(out)
+}
+
+/// For each group: its statements, the process after it, and that they run to it from the one before.
+fn runs(o: &mut Out) -> bool {
+    let Some(gs) = groups() else {
+        return false
+    };
+    o.put(b"-- Base's process after each group of its files, and that the group's statements run to it from the one before (#4420).
+from Prim.Native.Nat use \xe2\x84\x95
+from std.List use List, [], \xe2\x97\x8c\xe2\x88\xb7\xe2\x97\x8c, \xe2\x97\x8c++\xe2\x97\x8c
+from std.Bool use true, false
+from std.Option use some, none
+from std.Path use refl, \xe2\x97\x8c\xe2\x89\xa1\xe2\x97\x8c
+use RattleIeee.Float as fl
+use RattleIntegers.Integer as z
+use Rattle.ast.specs as a
+use Rattle.base.specs as b
+use Rattle.types.types as t
+use Rattle.ir.specs as i
+use Rattle.xir.specs as x
+from Rattle.xir.specs use no_facts
+use Rattle.eval.specs.Process as pr
+from Rattle.lower.specs.BaseSource use opened
+from Rattle.lower.specs.Lemmas.Opened use running
+from Rattle.prelude_laws.specs.Lemmas.Joined use statements, code, run_on
+use Rattle.prelude_laws.specs.Lemmas.ParsedFiles as pf
+
+abbrev pub process0 : pr.Process
+process0 = opened
+");
+    let mut p = opened();
+    let mut env = Reference { next: 0 };
+    let mut last = Value::Nothing;
+    let mut k: u64 = 1;
+    let mut heap: u64 = 0;
+    let mut j: u64 = 0;
+    for g in gs {
+        let count = g.rev.len() as u64;
+        named(o, b"\nabbrev pub group", j);
+        o.put(b" : List a.Expr\n");
+        named(o, b"group", j);
+        o.put(b" = ");
+        let mut i = g.from;
+        while i < g.to {
+            named(o, b"statements pf.file", i);
+            i += 1;
+            if i < g.to {
+                o.put(b" ++ (");
+            }
+        }
+        while i > g.from + 1 {
+            o.put(b")");
+            i -= 1;
+        }
+        let top = fold(Expr::Head(Head::Toplevel, Span { start: 0, stop: PRELUDE_LEN }), reversed(g.rev));
+        let (ended, q, _) = run_program_from_with(Root::Recursion, semantics::profile::cli().limits.fuel, base_top(top), p, &mut env);
+        let Ended::Ran(Outcome::Ok(v)) = ended else {
+            return false
+        };
+        named(o, b"\n\nabbrev pub process", j + 1);
+        o.put(b" : pr.Process\n");
+        named(o, b"process", j + 1);
+        o.put(b" = ");
+        q.print(o);
+        named(o, b"\n\npub runs", j);
+        o.put(b" : (rest : List a.Expr) \xe2\x86\x92 run_on ");
+        last.print(o);
+        named(o, b" ", k);
+        named(o, b" (code group", j);
+        named(o, b" ++ rest) process", j);
+        named(o, b" ", heap);
+        o.put(b" \xe2\x89\xa1 run_on ");
+        v.print(o);
+        named(o, b" ", k + count);
+        named(o, b" rest process", j + 1);
+        named(o, b" ", env.next as u64);
+        o.put(b"\nunfolding running code");
+        named(o, b"\nruns", j);
+        o.put(b" rest = refl\n");
+        last = v;
+        k = k + count;
+        heap = env.next as u64;
+        p = q;
+        j += 1;
+    }
+    true
+}
+
+fn reversed(xs: Vec<Expr>) -> Vec<Expr> {
+    let mut back = xs;
+    let mut out: Vec<Expr> = Vec::new();
+    while let Some(x) = back.pop() {
+        out.push(x);
+    }
+    out
+}
+
+// ---- `ParsedPrelude`
+
+/// What the files parse to together, and `base_process` as a value. The proofs are `Joined`'s steps, one for each file and each
+/// group.
+fn prelude(o: &mut Out) -> bool {
+    let Some(gs) = groups() else {
+        return false
+    };
+    let n = gs.len() as u64;
+    o.put(b"-- What Base's files parse to, together, and the process every program starts from, as values (#4420). A law about a
+-- method of Base computes from `P`; `base-is` brings it to `base_process`. See ../README.md.
+from Prim.Native.Nat use \xe2\x84\x95
+from std.List use List, [], \xe2\x97\x8c\xe2\x88\xb7\xe2\x97\x8c, \xe2\x97\x8c++\xe2\x97\x8c
+from std.Bool use true, false
+from std.Option use some, none
+from std.Path use refl, ap, \xe2\x97\x8c\xe2\x89\xa1\xe2\x97\x8c, \xe2\x97\x8c\xe2\x88\x99\xe2\x97\x8c
+use RattleIeee.Float as fl
+use RattleIntegers.Integer as z
+use Rattle.ast.specs as a
+use Rattle.base.specs as b
+use Rattle.types.types as t
+use Rattle.ir.specs as i
+use Rattle.xir.specs as x
+from Rattle.xir.specs use no_facts
+use Rattle.eval.specs.Process as pr
+from Rattle.lower.types use prelude_text-FILE_COUNT
+from Rattle.lower.specs.BaseSource use append_file, base_process, opened, parse_files
+from Rattle.lower.specs.Run use Ended
+use Rattle.lower.specs.RunWith as rnw
+from Rattle.lower.specs.Lemmas.Opened use parsing, running
+from Rattle.prelude_laws.specs.Lemmas.Joined use code, finish, joined, next, no_files, own, run_on, sealed, text_code, with_text,
+  with_text-runs
+use Rattle.prelude_laws.specs.Lemmas.ParsedFiles as pf
+use Rattle.prelude_laws.specs.Lemmas.PreludeRuns as ps
+
+abbrev pub tree0 : a.Expr
+tree0 = no_files
+
+parsed0 : parse_files 0 \xe2\x89\xa1 some tree0
+unfolding parsing
+parsed0 = refl
+");
+    let mut i: u64 = 0;
+    while i < FILE_COUNT {
+        named(o, b"\nabbrev pub tree", i + 1);
+        o.put(b" : a.Expr\n");
+        named(o, b"tree", i + 1);
+        named(o, b" = append_file tree", i);
+        named(o, b" pf.file", i);
+        named(o, b"\n\nparsed", i + 1);
+        named(o, b" : parse_files ", i + 1);
+        named(o, b" \xe2\x89\xa1 some tree", i + 1);
+        named(o, b"\nparsed", i + 1);
+        named(o, b" = next ", i);
+        named(o, b" parsed", i);
+        named(o, b" pf.parses", i);
+        o.put(b"\n");
+        i += 1;
+    }
+    o.put(b"\n-- What Base's files parse to.\nabbrev pub tree : a.Expr\n");
+    named(o, b"tree = tree", FILE_COUNT);
+    o.put(b"\n\npub parsed : parse_files prelude_text-FILE_COUNT \xe2\x89\xa1 some tree\n");
+    named(o, b"parsed = parsed", FILE_COUNT);
+    // The statements of all groups, and those of a text after them.
+    o.put(b"\n\nabbrev all : List a.Expr \xe2\x86\x92 List a.Expr\nall more = ");
+    from_group(o, 0, n);
+    o.put(b"\n\nsplits : (more : List a.Expr) \xe2\x86\x92 own tree ++ more \xe2\x89\xa1 all more\nunfolding code\nsplits more = refl\n");
+    let (last, k, heap) = match ends() {
+        Some(x) => x,
+        None => return false,
+    };
+    o.put(b"\n-- The run of `more` from the process that the files' own statements leave.\nabbrev pub then_run : List a.Expr \xe2\x86\x92 rnw.Left \xe2\x84\x95\nthen_run more = run_on ");
+    last.print(o);
+    named(o, b" ", k);
+    named(o, b" more ps.process", n);
+    named(o, b" ", heap);
+    o.put(b"\n\nran : (more : List a.Expr) \xe2\x86\x92 run_on b.nothing 1 (own tree ++ more) opened 0 \xe2\x89\xa1 then_run more\nran more = ap (\xce\xbb es. run_on b.nothing 1 es opened 0) (splits more)");
+    let mut j: u64 = 0;
+    while j < n {
+        named(o, b" \xe2\x88\x99 ps.runs", j);
+        o.put(b" (");
+        from_group(o, j + 1, n);
+        o.put(b")");
+        j += 1;
+    }
+    o.put(b"\n\n-- The process every program starts from.\nabbrev pub P : pr.Process\nP = ");
+    base_process().print(o);
+    o.put(b"\n\nfinishes : finish tree (then_run []) \xe2\x89\xa1 P\nunfolding running\nfinishes = refl\n\npub base-is : base_process \xe2\x89\xa1 P\n");
+    o.put(b"base-is = joined parsed (ran []) finishes\n");
+    o.put(b"\n-- Base's source with the text `s` as one more file (`Joined.with_text`), from what its own files leave.\nabbrev pub after_text : List \xe2\x84\x95 \xe2\x86\x92 Ended \xc3\x97 pr.Process\nafter_text s = sealed tree (then_run (text_code s))\n");
+    o.put(b"\npub with_text-is : (s : List \xe2\x84\x95) \xe2\x86\x92 with_text tree s \xe2\x89\xa1 after_text s\nwith_text-is s = with_text-runs tree s (then_run (text_code s)) (ran (text_code s))\n");
+    true
+}
+
+/// `code ps.groupJ ++ (… ++ (more))`: the statements from group `j` on, and `more` after them.
+fn from_group(o: &mut Out, j: u64, n: u64) {
+    let mut m = j;
+    while m < n {
+        named(o, b"code ps.group", m);
+        o.put(b" ++ (");
+        m += 1;
+    }
+    o.put(b"more");
+    while m > j {
+        o.put(b")");
+        m -= 1;
+    }
+}
+
+/// How the last group ends: its last value, the next statement's number, and the platform's next place.
+fn ends() -> Option<(Value, u64, u64)> {
+    let mut p = opened();
+    let mut env = Reference { next: 0 };
+    let mut last = Value::Nothing;
+    let mut k: u64 = 1;
+    for g in groups()? {
+        k += g.rev.len() as u64;
+        let top = fold(Expr::Head(Head::Toplevel, Span { start: 0, stop: PRELUDE_LEN }), reversed(g.rev));
+        let (ended, q, _) = run_program_from_with(Root::Recursion, semantics::profile::cli().limits.fuel, base_top(top), p, &mut env);
+        let Ended::Ran(Outcome::Ok(v)) = ended else {
+            return None
+        };
+        last = v;
+        p = q;
+    }
+    Some((last, k, env.next as u64))
+}
+
+#[cfg(test)]
+mod tests;
