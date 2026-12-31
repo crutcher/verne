@@ -668,6 +668,34 @@ start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keep
 | `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
 | `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
 
+## Exported lemmas (`lemmas/FromSource.antt` and the functions read with it, #3906)
+
+What a function of Base does, read from its text. The text is a constant that `BaseSource.run_base` parses, lowers and
+runs as Base's, and a call starts in the process that leaves, so a law speaks of the text and not of lowered code.
+
+| Name | Says |
+|---|---|
+| `booted`, `of_text`, `after`, `run_call` | How a text ends, and the process it leaves; a process with any trace and heap; a run there of `g(a, …) = f(a, …)` for Base's `f`. |
+| `Returns p f d e vs v` | In the process `p` (`of_text src`, or `after_prelude src`), `f` on `vs` ends with `v` at the call depth `d` and the fuel `e` and at any larger ones, through any binding. The binding's state, the trace, the heap, Main's names and the caller's variables stay; the store of types may grow. |
+| `Exact`, `returns` | One run at the limits `d` and `e` with an empty trace, which the checker computes with the words as variables, gives `Returns` (by eval's `larger`, #3931, and `run_from_with-quiet`). |
+| `shr-word`, `xor-word`, `mul-word`, `sub-word` | The number that the evaluator's `>>`, `⊻`, `*%` and `-%` give on two `UInt64`s. |
+| `through`, `either` | For a callee whose branches depend on its arguments: its end, shown apart, brought back to the caller; and an end for each value of a branch's Bool. |
+| `HashSource.hash-from-source` | `hash(x::UInt64, h::UInt)` from rc2's `hashing.jl:55` to 75 returns `base`'s `hash_uint64 x h`, for every `x` and `h`; `hash_mix_linear-from-source` and `hash_finalizer-from-source` are the same for its two parts. |
+| `PreludeFiles.after_prelude`, `HashPrelude.hash-after-prelude` | The process after the whole small prelude and one more text of Base's, and `hash` there: the same law, its call dispatched among all the prelude's methods (#3905). |
+| `MidpointSource.midpoint-from-source` | `midpoint` of two `Int64`s (rc2's `array.jl:2309`) returns the word of `lo + (hi - lo) ÷ 2`, the difference taken as an unsigned word. |
+| `DecimallengthSource.decimallength-from-source` | Ryu's `decimallength` of a `UInt32` (`ryu/utils.jl:113`) returns the number of decimal digits, `digits v`: eight branches, by `through`. |
+
+`after_prelude` parses each file as a text of its own, as Julia's `include` does. `base_process` parses them joined, which the
+checker can't compute: its steps grow with the square of the text's length, since the parser's spec appends each node at the end
+of its output and `to_expr` cuts each name out by its distance from the text's start. No proof compares the two processes.
+By the code they differ only in the methods' sites and in hidden names, which count from the start of the parsed text.
+
+A next function without a branch on its arguments needs its text, its `Exact` law by `refl`, and the numbers its words are
+(`MidpointSource`). If the `refl` is refused, the message names a definition that `unfolding` lacks, or the word isn't the
+evaluator's: that one wraps each operator's result to 64 bits. With branches, run the body up to the statement before each
+one (`cut`) and go on from there with a Bool variable for its value (`with_bool`), as `DecimallengthSource` does. A loop
+needs an induction, which none of these has yet.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
