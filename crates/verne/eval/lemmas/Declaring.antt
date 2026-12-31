@@ -1,0 +1,208 @@
+-- **A statement at top level that declares a name** (#4386). Lowering makes `Main.Main` and
+-- `Core.declare_global(%1, :y, true)` of `y = 1`, so a frame at top level does hold a module, and `ModuleFree.antt`'s walk
+-- doesn't apply. But the module stays in one place of the frame, which only the declaration reads.
+--
+-- - `hidden`: the places that may hold a module so. A run's machine with them wiped (`Wiped.antt`) is valid where no
+--   value may be a module, at every statement.
+-- - A statement that reads none of them does the same from the wiped machine, so `step-free` and `valid-step` speak of it.
+-- - `keeps`: one that reads such a name leaves the wiped machine as it was, or throws what holds no value (`ReadThrows.antt`).
+-- - `declared`: the declaration binds the name in its text, and no other, in whichever module its operand gives.
+-- - **`top-free`**: a run of a top-level code of these three keeps to a rule's relation. Bodies are as they were.
+from Rattle.eval.specs.Lemmas.ValidNames use Allowed
+mod Declaring ⦃w : Allowed⦄ where
+from Prim.Native.Nat use ℕ, ◌-◌
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, symbol, bool, nothing, unsupported
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step
+from Rattle.eval.specs.Monad use Step, MS, bind
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Module
+use Rattle.ir.specs as i
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.EvalIr use Machine, Answers, Result, finished, out_of_fuel, Control, next, jump, returned, SControl, plain, s_call, s_ask, runner, run_from_with, run_control, caught, step_with, stmt_at,
+    s_step, told_m, quiet_m, trace_m, after_m, failure, read, read_m, flown, declare_global_m, stored, plain_m, put_value, ready, on_called, to_ssa
+use Rattle.eval.specs.Lemmas.Lift as li
+from Rattle.eval.specs.Lemmas.GlobalRun use Rule, Along, along-closed, rule-step, StmtOk, Takes, Names
+from Rattle.eval.specs.Lemmas.Trace use Blind, blind-bind
+from Rattle.eval.specs.Lemmas.Valid use fits, fits_x
+from Rattle.eval.specs.Lemmas.ValidStep use ValidM, Sound, sound-bind
+from Rattle.eval.specs.Lemmas.ValidApply use sound-declare_global
+from Rattle.eval.specs.Lemmas.ValidStmt use fits_xst, fits_sc, fits_ctl, sound-stored, sound-plain
+from Rattle.eval.specs.Lemmas.ValidRun use BindingFits, fits_r, ValidMS, OkMS, told-ok, caught-ok
+from Rattle.eval.specs.Lemmas.ModuleFree use OwnOk, AllFine, Runs, free-runner, step-free, valid-step
+from Rattle.eval.specs.Lemmas.ReadThrows use read-light, light
+from Rattle.eval.specs.Lemmas.Wiped use wipe, wipes, Clears, over, blind-step_with, blind-catch, blind-stored, blind-plain, blind-declare_global_m
+from Rattle.eval.specs.Reads use operands
+
+-- A step that neither enters a body nor asks.
+abbrev Flat : Step SControl → Type 0
+Flat (done (plain c)) = Unit {0}
+Flat (done (s_call k fr dst)) = ⊥
+Flat (done (s_ask q dst)) = ⊥
+Flat (stop y) = Unit {0}
+
+abbrev pub declaration : Operand → List ℕ → Bool → XStmt
+declaration x y b = julia (i.call (i.global i.core (bytes "declare_global") ∷ x ∷ i.literal (symbol y) ∷ i.literal (bool b) ∷ []))
+
+mod _ {S : Type 0} (fa : Answers S) (G : S → Type 0) (hb : BindingFits fa G) (d : ℕ → Bool) where
+  -- What a step gives, with the places taken out of the machine that it leaves.
+  abbrev out : {A : Type 0} → Step A × (Machine × S) → Step A × (Machine × S)
+  out x = (x.0, wipes d x.1)
+
+  -- **A step seen without those places**: where `k` does at `t` what `h` does, up to them, and `h` doesn't read them.
+  told-out : (k h : MS Machine SControl) (t : Machine × S) → (k (quiet_m t.0)).0 ≡ (h (quiet_m t.0)).0 → wipe d (k (quiet_m t.0)).1 ≡ wipe d (h (quiet_m t.0)).1
+      → Blind (wipe d) h → out (told_m fa k t) ≡ told_m fa h (wipes d t)
+  unfolding told_m
+  told-out k h t e0 e1 b = ap end (rw (e0, e1) refl ∙ sym (b (quiet_m t.0)))
+    where
+      end : Step SControl × Machine → Step SControl × (Machine × S)
+      end x = (elim (failure (bd.tell_all fa.1 t.1 (trace_m x.1)).0) [ | none ↦ x.0 | some y ↦ stop y ],
+        (after_m (trace_m t.0) x.1, (bd.tell_all fa.1 t.1 (trace_m x.1)).1))
+
+  -- The same of an end that a handler may catch.
+  caught-out : (j : ℕ) (x : Step Control × (Machine × S)) → out (caught j x) ≡ caught j (out x)
+  caught-out j (done c, t) = refl
+  caught-out j (stop y, t) = ap (λ z. (map_step jump z.0, (z.1, t.1))) (sym (blind-catch d y j t.0))
+
+  -- A step that ends here, and the handler that takes its throw.
+  flat-ok : (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (j : ℕ) (x : Step SControl × (Machine × S)) → Flat x.0 → OkMS G fits_sc (out x)
+      → OkMS G fits_ctl (out (caught j (bind_step x (run_control fa r bs))))
+  flat-ok r bs j (done (plain c), t) f h = h
+  flat-ok r bs j (done (s_call k fr dst), t) f h = absurd f
+  flat-ok r bs j (done (s_ask q dst), t) f h = absurd f
+  flat-ok r bs j (stop y, t) f h = subst (OkMS G fits_ctl) (sym (caught-out j (stop y, t))) (caught-ok G j (stop y, wipes d t) h)
+
+  told-flat : (k : MS Machine SControl) (t : Machine × S) → Flat (k (quiet_m t.0)).0 → Flat (told_m fa k t).0
+  unfolding told_m
+  told-flat k t f = elim (failure (bd.tell_all fa.1 t.1 (trace_m (k (quiet_m t.0)).1)).0) as (λ o. Flat (elim o [ | none ↦ (k (quiet_m t.0)).0 | some y ↦ stop y ])) [ | none ↦ f | some y ↦ tt ]
+
+  -- **A statement whose step is `h`'s but for those places**, with `h` as the wiped machine asks for it.
+  swapped : (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) (h : MS Machine SControl) (t : Machine × S)
+      → (s_step bs ci j st (quiet_m t.0)).0 ≡ (h (quiet_m t.0)).0 → wipe d (s_step bs ci j st (quiet_m t.0)).1 ≡ wipe d (h (quiet_m t.0)).1
+      → Blind (wipe d) h → Sound fits_sc h → Flat (h (quiet_m t.0)).0 → ValidMS G (wipes d t)
+      → Flat (told_m fa (s_step bs ci j st) t).0 × OkMS G fits_ctl (out (caught j (step_with fa r bs ci j st t)))
+  swapped r bs ci j st h t e0 e1 b s f v =
+    let fl = told-flat (s_step bs ci j st) t (subst Flat (sym e0) f) in
+    (fl, flat-ok r bs j (told_m fa (s_step bs ci j st) t) fl (subst (OkMS G fits_sc) (sym (told-out (s_step bs ci j st) h t e0 e1 b)) (told-ok fa G hb fits_sc h s (wipes d t) v)))
+
+  -- What a read that finds nothing throws, as a step.
+  abbrev gone : Exception → MS Machine SControl
+  gone y m = (stop y, m)
+
+  -- **A statement that keeps what a name holds**, in one of those places.
+  keeps : (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (ci : Code) (j : ℕ) (x : Operand) (t : Machine × S) → d (j - 1) ≡ true → ValidMS G (wipes d t)
+      → Flat (told_m fa (s_step bs ci j (julia (i.atom x))) t).0 × OkMS G fits_ctl (out (caught j (step_with fa r bs ci j (julia (i.atom x)) t)))
+  keeps r bs ci j x t k v = by (read ci x (quiet_m t.0)) refl
+    where
+      by : (o : Outcome) → read ci x (quiet_m t.0) ≡ o → Flat (told_m fa (s_step bs ci j (julia (i.atom x))) t).0 × OkMS G fits_ctl (out (caught j (step_with fa r bs ci j (julia (i.atom x)) t)))
+      by (ok u) e = swapped r bs ci j (julia (i.atom x)) (λ m. (done (plain next), m)) t (rw e refl) (rw e (over d j u (quiet_m t.0) k)) (λ m. refl) (λ m h. (refl, h)) tt v
+      by (thrown y) e = swapped r bs ci j (julia (i.atom x)) (gone y) t (rw e refl) (rw e refl) (λ m. refl) (λ m h. (sym (ap light e) ∙ read-light ci x (quiet_m t.0), h)) tt v
+
+  -- The declaration given the module's value.
+  abbrev declaring : ℕ → List Value → MS Machine SControl
+  declaring j vs = bind (declare_global_m vs) (λ u. plain_m (stored j u))
+
+  declaring-flat : (j : ℕ) (vs : List Value) (m : Machine) → Flat (declaring j vs m).0
+  declaring-flat j vs m = by (declare_global_m vs m)
+    where
+      by : (x : Step Value × Machine) → Flat (bind_step x (λ u. plain_m (stored j u))).0
+      by (done u, m) = tt
+      by (stop y, m) = tt
+
+  -- **The declaration**, whose own place is none of those.
+  declared : (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (ci : Code) (j : ℕ) (x : Operand) (y : List ℕ) (b : Bool) (t : Machine × S) → d (j - 1) ≡ false
+      → ValidMS G (wipes d t) → Flat (told_m fa (s_step bs ci j (declaration x y b)) t).0 × OkMS G fits_ctl (out (caught j (step_with fa r bs ci j (declaration x y b) t)))
+  declared r bs ci j x y b t k v = by bs (read ci x (quiet_m t.0)) refl
+    where
+      answered : (x : Step Value × Machine) → bind_step (map_step ready x.0, x.1) (on_called (to_ssa j)) ≡ bind_step x (λ u. plain_m (stored j u))
+      answered (done u, m) = refl
+      answered (stop y, m) = refl
+      stepped : (bs : Option (List Code)) (u : Value) → read ci x (quiet_m t.0) ≡ ok u → s_step bs ci j (declaration x y b) (quiet_m t.0) ≡ declaring j (u ∷ symbol y ∷ bool b ∷ []) (quiet_m t.0)
+      stepped none u e = rw e (answered (declare_global_m (u ∷ symbol y ∷ bool b ∷ []) (quiet_m t.0)))
+      stepped (some bodies) u e = rw e (answered (declare_global_m (u ∷ symbol y ∷ bool b ∷ []) (quiet_m t.0)))
+      done_by : (bs : Option (List Code)) (u : Value) → read ci x (quiet_m t.0) ≡ ok u
+          → Flat (told_m fa (s_step bs ci j (declaration x y b)) t).0 × OkMS G fits_ctl (out (caught j (step_with fa r bs ci j (declaration x y b) t)))
+      done_by bs u e =
+        let vs = u ∷ symbol y ∷ bool b ∷ [] in
+        swapped r bs ci j (declaration x y b) (declaring j vs) t (ap (λ z. z.0) (stepped bs u e)) (ap (λ z. wipe d z.1) (stepped bs u e))
+          (blind-bind (wipe d) (declare_global_m vs) _ (blind-declare_global_m d vs) (λ u. blind-plain d (stored j u) (blind-stored d j k u)))
+          (sound-bind fits fits_sc (declare_global_m vs) _ (sound-declare_global vs) (λ u hu. sound-plain (stored j u) (sound-stored j u hu)))
+          (declaring-flat j vs (quiet_m t.0)) v
+      by : (bs : Option (List Code)) (o : Outcome) → read ci x (quiet_m t.0) ≡ o
+          → Flat (told_m fa (s_step bs ci j (declaration x y b)) t).0 × OkMS G fits_ctl (out (caught j (step_with fa r bs ci j (declaration x y b) t)))
+      by none (ok u) e = done_by none u e
+      by (some bodies) (ok u) e = done_by (some bodies) u e
+      by none (thrown z) e = swapped r none ci j (declaration x y b) (gone z) t (rw e refl) (rw e refl) (λ m. refl) (λ m h. (sym (ap light e) ∙ read-light ci x (quiet_m t.0), h)) tt v
+      by (some bodies) (thrown z) e = swapped r (some bodies) ci j (declaration x y b) (gone z) t (rw e refl) (rw e refl) (λ m. refl) (λ m h. (sym (ap light e) ∙ read-light ci x (quiet_m t.0), h)) tt v
+
+-- ---- A run
+
+-- Three kinds of statement of a top-level code, the one at `j`: it keeps what a name holds, in a place of `d`; it
+-- declares a name that `A` allows in any module; or it is as one of a body may be, and reads no place of `d`.
+abbrev pub Kind : (ℕ → List ℕ → Type 0) → (XStmt → Bool) → (ℕ → Bool) → ℕ → XStmt → Type 0
+Kind A text d j st = ((d (j - 1) ≡ true) × (x : Operand) × (st ≡ julia (i.atom x)))
+  ⊎ ((d (j - 1) ≡ false) × (((x : Operand) × (y : List ℕ) × (b : Bool) × (st ≡ declaration x y b) × ((k : ℕ) → A k y)) ⊎ ((fits_xst st ≡ true) × (text st ≡ true) × Clears d (operands st))))
+
+mod _ {S : Type 0} {R : Process → Process → Type 0} {A : ℕ → List ℕ → Type 0} (ru : Rule R A) (z : Allowed.modules w ≡ false) (text : XStmt → Bool)
+    (own : (st : XStmt) → text st ≡ true → (m : Machine) → OwnOk A st m) (fa : Answers S) (G : S → Type 0) (hb : BindingFits fa G) (bs : Option (List Code)) (hc : AllFine text bs) (d : ℕ → Bool) where
+  abbrev Runner : (Code → Machine × S → Result × (Machine × S)) → Type 0
+  Runner r = Runs ru z text own fa G hb bs hc r
+
+  -- A step that ends here keeps to `R`, as no body is entered.
+  flat-along : (r : Code → Machine × S → Result × (Machine × S)) (ci : Code) (j : ℕ) (st : XStmt) (t : Machine × S) → Flat (told_m fa (s_step bs ci j st) t).0 → StmtOk A ci st (quiet_m t.0)
+      → Along ru t (caught j (step_with fa r bs ci j st t)).1
+  flat-along r ci j st t f al = rule-step ru (λ b s. ⊥) fa r bs ci j st t al (λ k fr dst body u e. absurd (subst Flat u f)) (λ b s p. absurd p)
+
+  names-one : (x : Operand) (y : List ℕ) (b : Bool) (ci : Code) (m : Machine) → ((k : ℕ) → A k y) → Takes ci (x ∷ i.literal (symbol y) ∷ i.literal (bool b) ∷ []) m (Names A)
+  names-one x y b ci m h vs e = by (read ci x m) refl
+    where
+      by : (o : Outcome) → read ci x m ≡ o → Names A vs
+      by (thrown u) q = absurd (grind (e, q))
+      by (ok u) q = let p : u ∷ symbol y ∷ bool b ∷ [] ≡ vs = grind (e, q) in subst (Names A) p (one u)
+        where
+          one : (u : Value) → Names A (u ∷ symbol y ∷ bool b ∷ [])
+          one u k n e2 = subst (A k) (grind (e2)) (h k)
+
+  call-one : (x : Operand) (y : List ℕ) (b : Bool) (ci : Code) (m : Machine) → ((k : ℕ) → A k y) → StmtOk A ci (declaration x y b) m
+  call-one x y b ci m h = let n = names-one x y b ci m h in (λ e. n, λ f e q vs u o. n vs u, λ fv f e q o vs u l. n vs u, λ e. absurd (grind (e)))
+
+  -- **A statement of one of the three kinds**, from any machine whose wiped one is valid.
+  top-step : (r : Code → Machine × S → Result × (Machine × S)) → Runner r → (ci : Code) (j : ℕ) (st : XStmt) (t : Machine × S) → Kind A text d j st → ValidMS G (wipes d t)
+      → OkMS G fits_ctl (out fa G hb d (caught j (step_with fa r bs ci j st t))) × Along ru t (caught j (step_with fa r bs ci j st t)).1
+  top-step r hr ci j st t (inl (k, x, e)) v = subst (λ st. OkMS G fits_ctl (out fa G hb d (caught j (step_with fa r bs ci j st t))) × Along ru t (caught j (step_with fa r bs ci j st t)).1) (sym e)
+    (let q = keeps fa G hb d r bs ci j x t k v in (q.1, flat-along r ci j (julia (i.atom x)) t q.0 tt))
+  top-step r hr ci j st t (inr (k, inl (x, y, b, e, h))) v = subst (λ st. OkMS G fits_ctl (out fa G hb d (caught j (step_with fa r bs ci j st t))) × Along ru t (caught j (step_with fa r bs ci j st t)).1) (sym e)
+    (let q = declared fa G hb d r bs ci j x y b t k v in (q.1, flat-along r ci j (declaration x y b) t q.0 (call-one x y b ci (quiet_m t.0) h)))
+  top-step r hr ci j st t (inr (k, inr (hf, ht, hd))) v =
+    let same_step : caught j (step_with fa r bs ci j st (wipes d t)) ≡ out fa G hb d (caught j (step_with fa r bs ci j st t))
+          = ap (caught j) (blind-step_with d fa r bs ci j k st hd t) ∙ sym (caught-out fa G hb d j (step_with fa r bs ci j st t)) in
+    (subst (OkMS G fits_ctl) same_step (valid-step ru z text own fa G hb bs hc r hr ci j st hf (wipes d t) v),
+      subst (λ x. R (Machine.process t.0) (Machine.process x.1.0)) same_step (step-free ru z text own fa G hb bs hc r hr ci j st hf ht (wipes d t) v))
+
+  -- **A run of a top-level code keeps to `R`**, and holds no module but in those places, which nobody reads after it.
+  pub top-free : (dp f k : ℕ) (ci : Code) (s : Machine × S) → ((j : ℕ) (st : XStmt) → stmt_at ci j ≡ some st → Kind A text d j st) → ValidMS G (wipes d s)
+      → (fits_r (run_from_with fa (runner fa bs dp) bs ci f k s).0 ≡ true) × ValidMS G (wipes d (run_from_with fa (runner fa bs dp) bs ci f k s).1)
+        × R (Machine.process s.0) (Machine.process (run_from_with fa (runner fa bs dp) bs ci f k s).1.0)
+  top-free dp f k ci s hk hs = li.run-ok fa bs (runner fa bs dp) Here Ends ci (λ j t p. (refl, p.0, p.1)) (λ j t e p. (refl, p.0, gone_on j t p.1))
+      (λ g j st t e p. led j (caught j (step_with fa (runner fa bs dp g) bs ci j st t)) t p.1 (top-step (runner fa bs dp g) (free-runner ru z text own fa G hb bs hc dp g) ci j st t (hk j st e) p.0))
+      f k s (hs, (along-closed ru).0 s)
+    where
+      Here : ℕ → Machine × S → Type 0
+      Here j t = ValidMS G (wipes d t) × Along ru s t
+      Ends : Result → Machine × S → Type 0
+      Ends r t = (fits_r r ≡ true) × ValidMS G (wipes d t) × Along ru s t
+      gone_on : (j : ℕ) (t : Machine × S) → Along ru s t → Along ru s (flown j t.0, t.1)
+      gone_on j t h = (along-closed ru).1 s t (flown j t.0, t.1) h (ru.still (Machine.process t.0) (Machine.process (flown j t.0)) refl)
+      led : (j : ℕ) (x : Step Control × (Machine × S)) (t : Machine × S) → Along ru s t → OkMS G fits_ctl (out fa G hb d x) × Along ru t x.1 → li.After fa bs Here Ends j x
+      led j (done next, u) t a q = (q.0.1, (along-closed ru).1 s t u a q.1)
+      led j (done (jump l), u) t a q = (q.0.1, (along-closed ru).1 s t u a q.1)
+      led j (done (returned v), u) t a q = (q.0.0, q.0.1, (along-closed ru).1 s t u a q.1)
+      led j (stop y, u) t a q = (q.0.0, q.0.1, (along-closed ru).1 s t u a q.1)

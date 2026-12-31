@@ -1,0 +1,509 @@
+-- What a run keeps of its bindings' partitions (#4337): in a later process each partition is still there.
+--
+-- - **`Dated p`**: the first worlds in each name's chain strictly descend, from at most the newest version. So a
+--   version opens at most one partition of a name.
+-- - **`Later p q`**: each partition of a name in `p` is one in `q`, with the same first world and a kind that
+--   `same_part` can't tell from it (`Carried`): an `identical` constant, the same import, a global of the same type.
+-- - **`Step p q`**, a preorder (`step-refl`, `step-trans`): if `p` is dated, `q` is too, and `q` is later than `p`.
+--   Every writer of a binding makes one (`module_assign-step`, `module_define_const-step`, ...), and so does a
+--   change that leaves the bindings and the version alone (`same-step`).
+--
+-- Both speak only of a process with a version left (`room`): at the last one, 2^64 - 1, every change opens
+-- its partition at that same version (`stamp`), and a version opens more than one.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, and-l, and-r
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, identical, module_v
+from Rattle.base.specs.Lemmas.Identical use identical-refl, identical-trans
+from Rattle.dispatch.types use Range
+use Rattle.dispatch.specs as dp
+from Rattle.eval.specs.Process use Process, Store, Space, Global, Partition, PartKind, UserModule, chain, BindingKind,
+    declared_p, constant_p, imported_p, typed_p, same_part, set_kind, user_at, room, stamp, bump
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Store use newest, append
+
+-- ---- Chains
+
+-- The partitions of a module's `n`, its bindings being `gs`, newest first; none if it has no such binding.
+abbrev pub parts : List ℕ → List Global → List Partition
+parts n [] = []
+parts n (g ∷ rest) = cond (same (Global.name g) n) (chain g) (parts n rest)
+
+abbrev pub first_of : Partition → ℕ
+first_of q = Range.first (Partition.live q)
+
+-- Whether the first worlds of a chain strictly descend, from below `u`.
+abbrev pub below : ℕ → List Partition → Bool
+below u [] = true
+below u (q ∷ qs) = ltb (first_of q) u && below (first_of q) qs
+
+-- The kind of a chain's partition with the first world `f`.
+abbrev pub kind_from : ℕ → List Partition → Option PartKind
+kind_from f [] = none
+kind_from f (q ∷ qs) = cond (eqb (first_of q) f) (some (Partition.kind q)) (kind_from f qs)
+
+-- Each partition of chain `qs` is one of `rs`, with the same first world and a kind that is the same one.
+abbrev pub Carried : List Partition → List Partition → Type 0
+Carried qs rs = (f : ℕ) (a : PartKind) → kind_from f qs ≡ some a → (b : PartKind) × ((kind_from f rs ≡ some b) × (same_part a b ≡ true))
+
+same-refl : (a : List ℕ) → same a a ≡ true
+same-refl [] = refl
+same-refl (x ∷ xs) = grind (same-refl xs)
+
+same-eq : (a b : List ℕ) → same a b ≡ true → a ≡ b
+same-eq [] [] h = refl
+same-eq [] (y ∷ ys) h = absurd (cc (h))
+same-eq (x ∷ xs) [] h = absurd (cc (h))
+same-eq (x ∷ xs) (y ∷ ys) h =
+  let e : x ≡ y = grind (and-l (eqb x y) (same xs ys) h) in
+  let r = same-eq xs ys (and-r (eqb x y) (same xs ys) h) in
+  cc (e, r)
+
+pub same_part-refl : (a : PartKind) → same_part a a ≡ true
+same_part-refl declared_p = refl
+same_part-refl (constant_p v) = identical-refl v
+same_part-refl (imported_p j m true via) = grind (same-refl m)
+same_part-refl (imported_p j m false via) = grind (same-refl m)
+same_part-refl (typed_p h) = grind
+
+pub same_part-trans : (a b c : PartKind) → same_part a b ≡ true → same_part b c ≡ true → same_part a c ≡ true
+same_part-trans declared_p declared_p declared_p h k = refl
+same_part-trans (constant_p u) (constant_p v) (constant_p w) h k = identical-trans u v w h k
+same_part-trans (imported_p i l x s1) (imported_p j m y s2) (imported_p k n z s3) h g =
+  let a = same-eq l m (grind (h)) in
+  let b = same-eq m n (grind (g)) in
+  let s = same-refl n in
+  let t : same l n ≡ true = subst (λ q. same q n ≡ true) (sym (a ∙ b)) s in
+  grind_qf (h, g, t)
+same_part-trans (typed_p a) (typed_p b) (typed_p c) h k = grind (h, k)
+same_part-trans a b c h k = absurd cc
+
+carried-refl : (qs : List Partition) → Carried qs qs
+carried-refl qs f a h = (a, (h, same_part-refl a))
+
+carried-trans : (qs rs ss : List Partition) → Carried qs rs → Carried rs ss → Carried qs ss
+carried-trans qs rs ss h k f a e =
+  let x = h f a e in
+  let y = k f x.0 x.1.0 in
+  (y.0, (y.1.0, same_part-trans a x.0 y.0 x.1.1 y.1.1))
+
+below-up : (u v : ℕ) (qs : List Partition) → leb u v ≡ true → below u qs ≡ true → below v qs ≡ true
+below-up u v [] l h = refl
+below-up u v (q ∷ qs) l h = grind (l, h)
+
+-- A chain's first worlds are all below its bound.
+pub from-below : (u f : ℕ) (a : PartKind) (qs : List Partition) → below u qs ≡ true → kind_from f qs ≡ some a → ltb f u ≡ true
+from-below u f a [] h e = absurd (cc (e))
+from-below u f a (q ∷ qs) h e = elim (dec (eqb (first_of q) f)) [
+  | inl s ↦ grind (h, s)
+  | inr s ↦
+      let r = from-below (first_of q) f a qs (and-r _ _ h) (grind (e, s)) in
+      grind (h, r)
+]
+
+-- ---- A list of bindings rewritten
+
+-- `hs` is `gs` a step on: a name's chain that descended from version `w` in `gs` does from `u` in `hs`, and holds
+-- what it held.
+abbrev pub ListStep : ℕ → ℕ → List Global → List Global → Type 0
+ListStep w u gs hs = (x : List ℕ) → below (suc w) (parts x gs) ≡ true → (below (suc u) (parts x hs) ≡ true) × Carried (parts x gs) (parts x hs)
+
+pub list-refl : (w u : ℕ) (gs : List Global) → leb w u ≡ true → ListStep w u gs gs
+list-refl w u gs l x h = (below-up (suc w) (suc u) (parts x gs) (grind (l)) h, carried-refl (parts x gs))
+
+-- A binding made `k` by a change that closes at `w`, read at `u`: a changed one is read past `w`.
+rebind-step : (w u : ℕ) (k : BindingKind) (g : Global) → leb w u ≡ true → (pr.kind_moves k g ≡ true → leb (suc w) u ≡ true)
+    → below (suc w) (chain g) ≡ true → (below (suc u) (chain (pr.rebind_at w k g)) ≡ true) × Carried (chain g) (chain (pr.rebind_at w k g))
+rebind-step w u k g l c h = elim (dec (pr.kind_moves k g)) [
+  | inl m ↦
+      let d = c m in
+      (grind (m, d, h), λ f a e.
+        let b = from-below (suc w) f a (chain g) h e in
+        let s : eqb (suc w) f ≡ false = grind (b) in
+        let r : kind_from f (chain (pr.rebind_at w k g)) ≡ kind_from f (chain g) = grind_qf (m, s) in
+        (a, (r ∙ e, same_part-refl a)))
+  | inr m ↦ (grind (m, l, h), λ f a e. elim (dec (eqb (first_of (Global.part g)) f)) [
+      | inl s ↦
+          let i : Partition.kind (Global.part g) ≡ a = grind_qf (s, e) in
+          let t : same_part (Partition.kind (Global.part g)) (pr.split k).0 ≡ true = grind (m) in
+          ((pr.split k).0, (grind_qf (m, s), subst (λ y. same_part y (pr.split k).0 ≡ true) i t))
+      | inr s ↦
+          let r : kind_from f (chain (pr.rebind_at w k g)) ≡ kind_from f (chain g) = grind_qf (m, s) in
+          (a, (r ∙ e, same_part-refl a))
+    ])
+]
+
+-- **A binding made something else** (`set_kind`, every writer's core): the other names stay as they were.
+pub set_kind-step : (w u : ℕ) (n : List ℕ) (k : BindingKind) (gs : List Global) → leb w u ≡ true
+    → (pr.moves n k gs ≡ true → leb (suc w) u ≡ true) → ListStep w u gs (set_kind w n k gs)
+set_kind-step w u n k [] l c x h = elim (dec (same n x)) [
+  | inl s ↦ let d = c refl in (grind (s, d), λ f a e. absurd (cc (e)))
+  | inr s ↦ (grind (s), λ f a e. absurd (cc (e)))
+]
+set_kind-step w u n k (g ∷ rest) l c x h = elim (dec (same (Global.name g) n)) [
+  | inl s ↦ elim (dec (same (Global.name g) x)) [
+    | inl t ↦
+        let r = rebind-step w u k g l (λ m. c (grind (s, m))) (grind (t, h)) in
+        let e : parts x (g ∷ rest) ≡ chain g = grind_qf (t) in
+        let o : same (Global.name (pr.rebind_at w k g)) x ≡ true = elim (dec (pr.kind_moves k g)) [ | inl m ↦ grind (m, t) | inr m ↦ grind (m, t) ] in
+        let i : parts x (set_kind w n k (g ∷ rest)) ≡ chain (pr.rebind_at w k g) = rw (s, o) refl in
+        (rw (i) r.0, rw (e, i) r.1)
+    | inr t ↦
+        let o : same (Global.name (pr.rebind_at w k g)) x ≡ false = elim (dec (pr.kind_moves k g)) [ | inl m ↦ grind (m, t) | inr m ↦ grind (m, t) ] in
+        let i : parts x (set_kind w n k (g ∷ rest)) ≡ parts x (g ∷ rest) = rw (s, o, t) refl in
+        let r = list-refl w u (g ∷ rest) l x h in
+        rw (i) r
+    ]
+  | inr s ↦ elim (dec (same (Global.name g) x)) [
+    | inl t ↦
+        let i : parts x (set_kind w n k (g ∷ rest)) ≡ parts x (g ∷ rest) = rw (s, t) refl in
+        let r = list-refl w u (g ∷ rest) l x h in
+        rw (i) r
+    | inr t ↦
+        let r = set_kind-step w u n k rest l (λ m. c (grind (s, m))) x (grind (t, h)) in
+        let e : parts x (g ∷ rest) ≡ parts x rest = rw (t) refl in
+        let i : parts x (set_kind w n k (g ∷ rest)) ≡ parts x (set_kind w n k rest) = rw (s, t) refl in
+        rw (e, i) r
+    ]
+]
+
+-- A name declared (`global x`), where it changes the binding.
+pub declare-step : (w u : ℕ) (n : List ℕ) (s : Bool) (gs : List Global) → leb w u ≡ true
+    → (pr.declare_moves n s gs ≡ true → leb (suc w) u ≡ true) → ListStep w u gs (pr.declare w n s gs)
+declare-step w u n s gs l c = elim (dec_opt (pr.declared_kind s (pr.find n gs))) [
+  | inl kp ↦
+      let i : pr.declare w n s gs ≡ set_kind w n kp.0 gs = rw (kp.1) refl in
+      let j : pr.declare_moves n s gs ≡ pr.moves n kp.0 gs = rw (kp.1) refl in
+      subst (λ hs. ListStep w u gs hs) (sym i) (set_kind-step w u n kp.0 gs l (λ m. c (j ∙ m)))
+  | inr e ↦
+      let i : pr.declare w n s gs ≡ gs = rw (e) refl in
+      subst (λ hs. ListStep w u gs hs) (sym i) (list-refl w u gs l)
+]
+
+-- A binding of a name that has none, put last: at every version (`put_initial`).
+snoc-step : (w u : ℕ) (n : List ℕ) (v : Value) (gs : List Global) → leb w u ≡ true → pr.find n gs ≡ none
+    → ListStep w u gs (gs ++ (pr.global_of n (pr.constant v) ∷ []))
+snoc-step w u n v [] l e x h = (elim (dec (same n x)) [ | inl s ↦ grind (s) | inr s ↦ grind (s) ], λ f a q. absurd (cc (q)))
+snoc-step w u n v (g ∷ rest) l e x h =
+  let ne : same (Global.name g) n ≡ false = elim (dec (same (Global.name g) n)) [ | inl s ↦ absurd (grind_qf (s, e)) | inr s ↦ s ] in
+  let e2 : pr.find n rest ≡ none = grind_qf (ne, e) in
+  elim (dec (same (Global.name g) x)) [
+    | inl t ↦
+        let i : parts x ((g ∷ rest) ++ (pr.global_of n (pr.constant v) ∷ [])) ≡ parts x (g ∷ rest) = rw (t) refl in
+        rw (i) (list-refl w u (g ∷ rest) l x h)
+    | inr t ↦
+        let r = snoc-step w u n v rest l e2 x (grind (t, h)) in
+        let j : parts x (g ∷ rest) ≡ parts x rest = rw (t) refl in
+        let i : parts x ((g ∷ rest) ++ (pr.global_of n (pr.constant v) ∷ [])) ≡ parts x (rest ++ (pr.global_of n (pr.constant v) ∷ [])) = rw (t) refl in
+        rw (j, i) r
+  ]
+
+pub put_initial-step : (w u : ℕ) (n : List ℕ) (v : Value) (gs : List Global) → leb w u ≡ true → ListStep w u gs (pr.put_initial n v gs)
+put_initial-step w u n v gs l = elim (dec_opt (pr.find n gs)) [
+  | inl kp ↦
+      let i : pr.put_initial n v gs ≡ gs = rw (kp.1) refl in
+      subst (λ hs. ListStep w u gs hs) (sym i) (list-refl w u gs l)
+  | inr e ↦
+      let i : pr.put_initial n v gs ≡ gs ++ (pr.global_of n (pr.constant v) ∷ []) = rw (e) refl in
+      subst (λ hs. ListStep w u gs hs) (sym i) (snoc-step w u n v gs l e)
+]
+
+-- ---- The user modules
+
+-- The bindings of the user module at place `j`; none where there is no such module.
+abbrev pub held_at : ℕ → List UserModule → List Global
+held_at j ms = elim (get_elem? ms j) [ | some m ↦ UserModule.globals m | none ↦ [] ]
+
+pub set-step : (w u : ℕ) (ms : List UserModule) (j : ℕ) (m m2 : UserModule) → leb w u ≡ true → get_elem? ms j ≡ some m
+    → ListStep w u (UserModule.globals m) (UserModule.globals m2) → (i : ℕ) → ListStep w u (held_at i ms) (held_at i (set ms j m2))
+set-step w u [] j m m2 l e s i = absurd (grind (e))
+set-step w u (y ∷ ys) zero m m2 l e s zero =
+  let q : y ≡ m = grind (e) in
+  subst (λ z. ListStep w u (UserModule.globals z) (UserModule.globals m2)) (sym q) s
+set-step w u (y ∷ ys) zero m m2 l e s (suc i) = list-refl w u (held_at i ys) l
+set-step w u (y ∷ ys) (suc j) m m2 l e s zero = list-refl w u (UserModule.globals y) l
+set-step w u (y ∷ ys) (suc j) m m2 l e s (suc i) = set-step w u ys j m m2 l e s i
+
+-- A module made: its own name is its one binding, at every version.
+pub made-step : (w u : ℕ) (ms : List UserModule) (m : UserModule) (n : List ℕ) (v : Value) → leb w u ≡ true
+    → UserModule.globals m ≡ pr.global_of n (pr.constant v) ∷ [] → (i : ℕ) → ListStep w u (held_at i ms) (held_at i (ms ++ (m ∷ [])))
+made-step w u [] m n v l e zero = λ x h.
+  (rw (e) (elim (dec (same n x)) [ | inl s ↦ grind (s) | inr s ↦ grind (s) ]), λ f a q. absurd (cc (q)))
+made-step w u [] m n v l e (suc i) = list-refl w u [] l
+made-step w u (y ∷ ys) m n v l e zero = list-refl w u (UserModule.globals y) l
+made-step w u (y ∷ ys) m n v l e (suc i) = made-step w u ys m n v l e i
+
+-- ---- Processes
+
+-- Module `k`'s own bindings: Main's for 0, Base's for 1, a user module's for its index; none for Core, 2.
+abbrev pub bound : ℕ → Process → List Global
+bound k p = cond (eqb k 0) (Store.globals (Process.store p)) (cond (eqb k 1) (Store.base_globals (Process.store p))
+  (elim (user_at k (Store.modules (Process.store p))) [ | some m ↦ UserModule.globals m | none ↦ [] ]))
+
+-- Where a version is left, each version opens at most one partition of a name: first worlds strictly descend.
+abbrev pub Dated : Process → Type 0
+Dated p = room p ≡ true → (k : ℕ) (x : List ℕ) → below (suc (newest p)) (parts x (bound k p)) ≡ true
+
+-- `q` is later than `p`, in one run: its version is no older, and where it has one left, each of `p`'s partitions
+-- is one of `q`'s, with the same first world and the same kind.
+abbrev pub Later : Process → Process → Type 0
+Later p q = (leb (newest p) (newest q) ≡ true) × (room q ≡ true → (k : ℕ) (x : List ℕ) → Carried (parts x (bound k p)) (parts x (bound k q)))
+
+-- What each change of a run does.
+abbrev pub Step : Process → Process → Type 0
+Step p q = Dated p → Dated q × Later p q
+
+pub step-refl : (p : Process) → Step p p
+step-refl p d = (d, (grind, λ r k x. carried-refl (parts x (bound k p))))
+
+pub room-back : (p q : Process) → leb (newest p) (newest q) ≡ true → room q ≡ true → room p ≡ true
+room-back p q l r = grind (l, r)
+
+pub later-trans : (p q r : Process) → Later p q → Later q r → Later p r
+later-trans p q r a b = (grind (a.0, b.0), λ m k x.
+  carried-trans (parts x (bound k p)) (parts x (bound k q)) (parts x (bound k r)) (a.1 (room-back q r b.0 m) k x) (b.1 m k x))
+
+pub step-trans : (p q r : Process) → Step p q → Step q r → Step p r
+step-trans p q r a b d =
+  let x = a d in
+  let y = b x.0 in
+  (y.0, later-trans p q r x.1 y.1)
+
+-- A change that leaves every module's bindings as they were, at a version no older.
+pub up-step : (p q : Process) → leb (newest p) (newest q) ≡ true → ((k : ℕ) → bound k q ≡ bound k p) → Step p q
+up-step p q l s d =
+  (λ r k x. rw (s k) (below-up (suc (newest p)) (suc (newest q)) (parts x (bound k p)) (grind (l)) (d (room-back p q l r) k x)),
+    (l, λ r k x. rw (s k) (carried-refl (parts x (bound k p)))))
+
+pub same-step : (p q : Process) → newest q ≡ newest p → ((k : ℕ) → bound k q ≡ bound k p) → Step p q
+same-step p q e s = up-step p q (grind (e)) s
+
+bump-newest : (c : Bool) (q : Process) → leb (newest q) (newest (bump c q)) ≡ true
+bump-newest c q = elim (dec (c && room q)) [ | inl t ↦ grind (t) | inr f ↦ grind (f) ]
+
+bump-bound : (c : Bool) (q : Process) (k : ℕ) → bound k (bump c q) ≡ bound k q
+bump-bound c q k = elim (dec (c && room q)) [ | inl t ↦ rw (t) refl | inr f ↦ rw (f) refl ]
+
+-- **A writer makes a step** where it rewrites `p`'s bindings at `p`'s stamp (`q`) and then moves the version on if
+-- a newest partition moved (`c`).
+pub write-step : (c : Bool) (p q : Process) → newest q ≡ newest p
+    → ((u : ℕ) → stamp p ≡ newest p → leb (newest p) u ≡ true → (c ≡ true → leb (suc (newest p)) u ≡ true)
+        → (k : ℕ) → ListStep (newest p) u (bound k p) (bound k q))
+    → Step p (bump c q)
+write-step c p q e s d =
+  let r = bump c q in
+  let l : leb (newest p) (newest r) ≡ true = grind (e, bump-newest c q) in
+  let all : room r ≡ true → (k : ℕ) → ListStep (newest p) (newest r) (bound k p) (bound k r)
+      = λ m k.
+        let mp = room-back p r l m in
+        let mq : room q ≡ true = grind (mp, e) in
+        let t : stamp p ≡ newest p = rw (mp) refl in
+        rw (bump-bound c q k) (s (newest r) t l (λ y. grind (y, mq, e)) k) in
+  (λ m k x. (all m k x (d (room-back p r l m) k x)).0, (l, λ m k x. (all m k x (d (room-back p r l m) k x)).1))
+
+-- One module's bindings rewritten: Main's, Base's own, and a user module's.
+main-at : (w u : ℕ) (p : Process) (gs : List Global) → leb w u ≡ true → ListStep w u (Store.globals (Process.store p)) gs
+    → (k : ℕ) → ListStep w u (bound k p) (bound k (pr.set_globals gs p))
+main-at w u p gs l s k = elim (dec (eqb k 0)) [
+  | inl a ↦ rw (a) s
+  | inr a ↦
+      let i : bound k (pr.set_globals gs p) ≡ bound k p = rw (a) refl in
+      rw (i) (list-refl w u (bound k p) l)
+]
+
+base-at : (w u : ℕ) (p : Process) (gs : List Global) → leb w u ≡ true → ListStep w u (Store.base_globals (Process.store p)) gs
+    → (k : ℕ) → ListStep w u (bound k p) (bound k (pr.set_base_globals gs p))
+base-at w u p gs l s k = elim (dec (eqb k 0)) [
+  | inl a ↦
+      let i : bound k (pr.set_base_globals gs p) ≡ bound k p = rw (a) refl in
+      rw (i) (list-refl w u (bound k p) l)
+  | inr a ↦ elim (dec (eqb k 1)) [
+    | inl b ↦ rw (a, b) s
+    | inr b ↦
+        let i : bound k (pr.set_base_globals gs p) ≡ bound k p = rw (a, b) refl in
+        rw (i) (list-refl w u (bound k p) l)
+  ]
+]
+
+mods-at : (w u : ℕ) (p : Process) (us : List UserModule) → leb w u ≡ true
+    → ((i : ℕ) → ListStep w u (held_at i (Store.modules (Process.store p))) (held_at i us))
+    → (k : ℕ) → ListStep w u (bound k p) (bound k (pr.set_modules us p))
+mods-at w u p us l s k = elim (dec (ltb k 3)) [
+  | inl t ↦
+      let i : bound k (pr.set_modules us p) ≡ bound k p = rw (t) refl in
+      rw (i) (list-refl w u (bound k p) l)
+  | inr t ↦
+      let a : eqb k 0 ≡ false = grind (t) in
+      let b : eqb k 1 ≡ false = grind (t) in
+      rw (a, b, t) (s (k - 3))
+]
+
+-- A user module's bindings rewritten in place.
+user-at : (w u : ℕ) (p : Process) (j : ℕ) (m m2 : UserModule) → leb w u ≡ true → get_elem? (Store.modules (Process.store p)) j ≡ some m
+    → ListStep w u (UserModule.globals m) (UserModule.globals m2)
+    → (k : ℕ) → ListStep w u (bound k p) (bound k (pr.set_modules (set (Store.modules (Process.store p)) j m2) p))
+user-at w u p j m m2 l e s = mods-at w u p (set (Store.modules (Process.store p)) j m2) l (set-step w u (Store.modules (Process.store p)) j m m2 l e s)
+
+pub user_at-some : (k : ℕ) (us : List UserModule) (m : UserModule) → user_at k us ≡ some m → get_elem? us (k - 3) ≡ some m
+user_at-some k us m e = elim (dec (ltb k 3)) [ | inl t ↦ absurd (grind (t, e)) | inr t ↦ grind (t, e) ]
+
+-- ---- The writers
+
+pub module_set_kind-step : (i : ℕ) (n : List ℕ) (k : BindingKind) (p : Process) → Step p (pr.module_set_kind i n k p)
+module_set_kind-step i n k p =
+  let gs = Store.globals (Process.store p) in
+  let bs = Store.base_globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
+  elim (dec (eqb i 1)) [
+    | inl a ↦ rw (a) (write-step (pr.moves n k bs) p (pr.set_base_globals (set_kind (stamp p) n k bs) p) refl
+        (λ u t l c. base-at (newest p) u p (set_kind (stamp p) n k bs) l (rw (t) (set_kind-step (newest p) u n k bs l c))))
+    | inr a ↦ elim (dec_opt (user_at i us)) [
+      | inl mp ↦
+          let e = user_at-some i us mp.0 mp.1 in
+          rw (a, mp.1, e) (write-step (pr.moves n k (UserModule.globals mp.0)) p
+            (pr.set_modules (set us (i - 3) (pr.with_user_globals (set_kind (stamp p) n k (UserModule.globals mp.0)) mp.0)) p) refl
+            (λ u t l c. user-at (newest p) u p (i - 3) mp.0 (pr.with_user_globals (set_kind (stamp p) n k (UserModule.globals mp.0)) mp.0) l e
+              (rw (t) (set_kind-step (newest p) u n k (UserModule.globals mp.0) l c))))
+      | inr b ↦ rw (a, b) (write-step (pr.moves n k gs) p (pr.set_globals (set_kind (stamp p) n k gs) p) refl
+        (λ u t l c. main-at (newest p) u p (set_kind (stamp p) n k gs) l (rw (t) (set_kind-step (newest p) u n k gs l c))))
+    ]
+  ]
+
+pub module_define_const-step : (i : ℕ) (n : List ℕ) (v : Value) (p : Process) → Step p (pr.module_define_const i n v p)
+module_define_const-step i n v p = module_set_kind-step i n (pr.constant v) p
+
+pub module_declare-step : (k : ℕ) (n : List ℕ) (s : Bool) (p : Process) → Step p (pr.module_declare k n s p)
+module_declare-step k n s p =
+  let gs = Store.globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
+  elim (dec (eqb k 0)) [
+    | inl a ↦ rw (a) (write-step (pr.declare_moves n s gs) p (pr.set_globals (pr.declare (stamp p) n s gs) p) refl
+        (λ u t l c. main-at (newest p) u p (pr.declare (stamp p) n s gs) l (rw (t) (declare-step (newest p) u n s gs l c))))
+    | inr a ↦ elim (dec (ltb k 3)) [
+      | inl b ↦ rw (a, b) (step-refl p)
+      | inr b ↦ elim (dec_opt (get_elem? us (k - 3))) [
+        | inl mp ↦ rw (a, b, mp.1) (write-step (pr.declare_moves n s (UserModule.globals mp.0)) p
+            (pr.set_modules (set us (k - 3) (pr.with_user_globals (pr.declare (stamp p) n s (UserModule.globals mp.0)) mp.0)) p) refl
+            (λ u t l c. user-at (newest p) u p (k - 3) mp.0 (pr.with_user_globals (pr.declare (stamp p) n s (UserModule.globals mp.0)) mp.0) l mp.1
+              (rw (t) (declare-step (newest p) u n s (UserModule.globals mp.0) l c))))
+        | inr e ↦ rw (a, b, e) (same-step p (bump false (pr.set_modules us p)) refl (λ i. refl))
+      ]
+    ]
+  ]
+
+pub module_assign-step : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → Step p (pr.module_assign k n v p)
+module_assign-step k n v p =
+  let gs = Store.globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
+  let y = pr.untyped (some v) in
+  elim (dec (eqb k 0)) [
+    | inl a ↦ rw (a) (write-step (pr.moves n y gs) p (pr.set_globals (set_kind (stamp p) n y gs) p) refl
+        (λ u t l c. main-at (newest p) u p (set_kind (stamp p) n y gs) l (rw (t) (set_kind-step (newest p) u n y gs l c))))
+    | inr a ↦ elim (dec (ltb k 3)) [
+      | inl b ↦ rw (a, b) (step-refl p)
+      | inr b ↦ elim (dec_opt (get_elem? us (k - 3))) [
+        | inl mp ↦ rw (a, b, mp.1) (write-step (pr.moves n y (UserModule.globals mp.0)) p
+            (pr.set_modules (set us (k - 3) (pr.with_user_globals (set_kind (stamp p) n y (UserModule.globals mp.0)) mp.0)) p) refl
+            (λ u t l c. user-at (newest p) u p (k - 3) mp.0 (pr.with_user_globals (set_kind (stamp p) n y (UserModule.globals mp.0)) mp.0) l mp.1
+              (rw (t) (set_kind-step (newest p) u n y (UserModule.globals mp.0) l c))))
+        | inr e ↦ rw (a, b, e) (same-step p (bump false (pr.set_modules us p)) refl (λ i. refl))
+      ]
+    ]
+  ]
+
+-- Rewriting at the same version: `write-step` with nothing moved.
+still-step : (p q : Process) → newest q ≡ newest p
+    → ((u : ℕ) → leb (newest p) u ≡ true → (k : ℕ) → ListStep (newest p) u (bound k p) (bound k q)) → Step p q
+still-step p q e s = write-step false p q e (λ u t l c. s u l)
+
+pub module_put_initial-step : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → Step p (pr.module_put_initial k n v p)
+module_put_initial-step k n v p =
+  let gs = Store.globals (Process.store p) in
+  let bs = Store.base_globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
+  elim (dec (eqb k 1)) [
+    | inl a ↦ rw (a) (still-step p (pr.set_base_globals (pr.put_initial n v bs) p) refl
+        (λ u l. base-at (newest p) u p (pr.put_initial n v bs) l (put_initial-step (newest p) u n v bs l)))
+    | inr a ↦ elim (dec_opt (user_at k us)) [
+      | inl mp ↦
+          let e = user_at-some k us mp.0 mp.1 in
+          let m2 = pr.with_user_globals (pr.put_initial n v (UserModule.globals mp.0)) mp.0 in
+          rw (a, mp.1) (still-step p (pr.set_modules (set us (k - 3) m2) p) refl
+            (λ u l. user-at (newest p) u p (k - 3) mp.0 m2 l e (put_initial-step (newest p) u n v (UserModule.globals mp.0) l)))
+      | inr b ↦ rw (a, b) (still-step p (pr.set_globals (pr.put_initial n v gs) p) refl
+        (λ u l. main-at (newest p) u p (pr.put_initial n v gs) l (put_initial-step (newest p) u n v gs l)))
+    ]
+  ]
+
+-- A module made, by `module` and as a root.
+pub new_module-step : (n : List ℕ) (par : ℕ) (bare : Bool) (p : Process) → Step p (pr.new_module n par bare p).1
+new_module-step n par bare p =
+  let us = Store.modules (Process.store p) in
+  let k = length us + 3 in
+  elim (dec_opt (pr.parent_names par us)) [
+    | inr e ↦ rw (e) (step-refl p)
+    | inl sp ↦ elim (dec (ltb k pr.toplevel)) [
+      | inr b ↦ rw (sp.1, b) (step-refl p)
+      | inl b ↦
+          let m = pr.fresh_module n par sp.0 k bare in
+          rw (sp.1, b) (still-step p (pr.set_modules (us ++ (m ∷ [])) p) refl
+            (λ u l. mods-at (newest p) u p (us ++ (m ∷ [])) l
+              (made-step (newest p) u us m n (module_v k (pr.child_shown sp.0.1 n)) l refl)))
+    ]
+  ]
+
+pub new_root-step : (n : List ℕ) (p : Process) → Step p (pr.new_root n p).1
+new_root-step n p =
+  let us = Store.modules (Process.store p) in
+  let k = length us + 3 in
+  elim (dec (ltb k pr.toplevel)) [
+    | inr b ↦ rw (b) (step-refl p)
+    | inl b ↦ rw (b) (still-step p (pr.set_modules (us ++ (pr.root_fresh n k ∷ [])) p) refl
+        (λ u l. mods-at (newest p) u p (us ++ (pr.root_fresh n k ∷ [])) l
+          (made-step (newest p) u us (pr.root_fresh n k) n (module_v k n) l refl)))
+  ]
+
+-- A user module's record changed but for its bindings (`export`, `using`): no partition of any name.
+pub kept-step : (c : Bool) (p : Process) (j : ℕ) (m m2 : UserModule) → get_elem? (Store.modules (Process.store p)) j ≡ some m
+    → UserModule.globals m2 ≡ UserModule.globals m → Step p (bump c (pr.set_modules (set (Store.modules (Process.store p)) j m2) p))
+kept-step c p j m m2 e g =
+  write-step c p (pr.set_modules (set (Store.modules (Process.store p)) j m2) p) refl
+    (λ u t l d. user-at (newest p) u p j m m2 l e (rw (g) (list-refl (newest p) u (UserModule.globals m) l)))
+
+pub append-step : (p : Process) → Step p (append p)
+append-step p = up-step p (append p) (grind) (λ k. refl)
+
+pub cur_set_publics-step : (ps : List (List ℕ × Bool)) (p : Process) → Step p (pr.cur_set_publics ps p)
+cur_set_publics-step ps p = elim (dec_opt (user_at (Process.current p) (Store.modules (Process.store p)))) [
+  | inr e ↦ rw (e) (same-step p (pr.set_space (record { publics = ps; users = Space.users (Store.space (Process.store p)) }) p) refl (λ k. refl))
+  | inl mp ↦ rw (mp.1) (kept-step false p (Process.current p - 3) mp.0 (pr.with_user_space (record { publics = ps; users = Space.users (UserModule.space mp.0) }) mp.0)
+      (user_at-some (Process.current p) (Store.modules (Process.store p)) mp.0 mp.1) refl)
+]
+
+pub add_using-step : (v : Bool) (k : ℕ) (p : Process) → Step p (pr.add_using v k p)
+add_using-step v k p =
+  let us = Store.modules (Process.store p) in
+  let c = Process.current p in
+  elim (dec (eqb k c || eqb k 0 || eqb k 2)) [
+    | inl a ↦ rw (a) (step-refl p)
+    | inr a ↦ elim (dec (eqb k 1)) [
+      | inl b ↦ elim (dec_opt (user_at c us)) [
+        | inl mp ↦ rw (a, b, mp.1) (kept-step (v && UserModule.bare mp.0) p (c - 3) mp.0 (pr.unbared mp.0) (user_at-some c us mp.0 mp.1) refl)
+        | inr e ↦ rw (a, b, e) (up-step p (bump (v && false) p) (bump-newest (v && false) p) (bump-bound (v && false) p))
+      ]
+      | inr b ↦ elim (dec_opt (user_at k us)) [
+        | inr e ↦ rw (a, b, e) (step-refl p)
+        | inl mp ↦ elim (dec (pr.has_index c (Space.users (UserModule.space mp.0)))) [
+          | inl d ↦ rw (a, b, mp.1, d) (step-refl p)
+          | inr d ↦ rw (a, b, mp.1, d) (kept-step v p (k - 3) mp.0 (pr.add_user c mp.0) (user_at-some k us mp.0 mp.1) refl)
+        ]
+      ]
+    ]
+  ]

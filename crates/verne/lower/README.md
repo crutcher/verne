@@ -13,7 +13,8 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
   that compare the two (`tree_run_on` and `reval_run_on` run it and `reval` under a binding that gives listed
-  replies, #3844). These entries take a source of any length (#1209): past 2^60 bytes it
+  replies, #3844; `reval::reval_under` runs `reval` under a host's own bindings, which hear the process's events first, as the
+  machine's do, #3852). These entries take a source of any length (#1209): past 2^60 bytes it
   doesn't parse, as `ast::from_source` says;
 - `run::run_program_by(root, fuel, top)` and `run_program_at_by` run it by either evaluator (`eval`'s
   `Root`, #921): `Recursion`, which `run_program` and `run_program_at` use, or `Machine`, the callers as
@@ -84,7 +85,7 @@ An alias for another known shortcut uses that shortcut. An unknown origin stops 
 with R102. Only imports that the statement runner can install count. This pass skips quotes. It does not follow includes or expand user macros.
 
 Base's annotation macros (#2077, `annot_of`) add no form either. They only hint to the compiler, so
-desugaring drops them:
+desugaring drops them (what four of them say is [kept beside the code](#notes-3913)):
 - `@inline` and `@noinline` keep the expression they annotate (a definition, any other expression, or
   `function f end`), as 1.14's JuliaLowering `annotate_meta` does.
 - `@inbounds x` is `x`: Verne always checks bounds, so it differs only where Julia's answer is
@@ -105,6 +106,39 @@ Some cases stay the macro call and are refused:
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
 - in `Main`, a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which
   `Main` doesn't see.
+
+### Notes (#3913)
+
+`@assume_effects`, `@inbounds`, `@boundscheck` and `@propagate_inbounds` say what a proof about a body has to show.
+`notes_of(e)` (`src/notes.rt`) reads these claims from an expanded statement as `xir`'s `Note`s, unproved, and
+`lower_noted` is `lower` with them beside the code: with the notes dropped it is `lower` (`erase-lower_noted`,
+`erase-noted_bodies`), and the code beside them is what a run gets (`codes-noted_bodies`). No run reads one.
+
+- **Whose code.** Of the methods made from one definition, a note is on those that run the code it stands in:
+
+  | Where the annotation is | Which methods have its note |
+  |---|---|
+  | around the definition, or a hint that is a statement of its body | all |
+  | deeper in the body, or in the declared return type | the one with the body as written: the keyword body, or without keywords the one with every argument |
+  | a positional argument's default value | those that lack the argument |
+  | a keyword's default value | the method and the sorter with every positional argument |
+  | a parameter's type, `where`'s bounds, a generator's iterators | none: the code around them |
+  | a generator's or comprehension's body, or its condition | none: each is a closure of its own |
+
+  A typed comprehension `T[body for x in xs]` with no condition is a loop, so its body is the code around it. Lowering
+  makes no closure for a generator yet, so no body has the notes that name one.
+- **Whole or part.** An annotated definition, or a hint alone, speaks of the whole body. Around an expression it is a
+  part, given by its bytes. A part never covers a definition or a closure inside it, which is a method of its own.
+- **Settings, not names.** `:total`, `:foldable` and `:removable` are read as the settings they set; `!` negates
+  one, in the call's order, and a setting that ends unset claims nothing. Base's hints are read by what they set:
+  `@_foldable_meta` sets `:notaskstate` and `:inaccessiblememonly` beside `:foldable`'s. In `Main` they are
+  `false` and give no note.
+- **No note** for `@inline`, `@noinline`, `@constprop`, `@nospecialize`, `@specialize` and `@nospecializeinfer`:
+  they ask for a way to compile and claim nothing that could be false, so the notes are exactly what is to be proved.
+- **Not read:** what is quoted, but for what `$` puts in it, a macro's definition, or a macro that lowering doesn't expand (`@eval`).
+  A module's statements are lowered, and noted, one by one.
+
+A part is a span of the source: `CodeInfo` doesn't say which statements came from it.
 
 `@atomic` on a field (#3307, `atomic_of`) is rc2's `make_atomic(order, ex)` (expr.jl:1456-1490):
 `@atomic a.x` is `getproperty(a, :x, :sequentially_consistent)`, `@atomic a.x = v` is
@@ -436,6 +470,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
 - **Under any binding, `lower-hears` (#3710, #3844, #3852):** the file's parameter `fa : Answers S` is a binding, answering the asks of the foreign binding and the writes from a state of its own; `reval` runs over the same (`rv.reval fa`, its state `RState × S`). From one state of the binding both end alike and leave it in one state, a failed write throwing its `IOError` in both. Nothing is asked of the binding. `lower-refines` (`proofs/RefineRun.antt`) is that for the refusing binding, where every write succeeds, which is what `s_eval_ir` runs under.
 - **From the machine's side, `trees-agree` (`proofs/TreesAgree.antt`, #3844, #3852):** when the machine's run of a covered statement under any binding ends, with any fuel, `reval` under that binding, from the same state of it, ends alike and leaves it in the same state. This is the corollary to cite for a real host. `trees-listed` says it for the replies that a lawful binding gave in that run (eval's `run-listed`), taken as lists: its premises say what lawful means, for writes (`LawfulReplies`) and for asks (`Fits`, `RefusesPointer`).
+- **Renamed, under every binding blind to the renaming, `trees-blind-alike` (`proofs/TreesRenaming.antt`, #3852):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed and the bindings' states related, whenever the machine's runs do (`EquivariantRun.Blind`). `eval-blind-alike` (`proofs/EvalAgrees.antt`) says it for the tree evaluator. The binary's binding isn't such a one: it answers a version ask with the version itself (`fx.counted`). Cite these for a new binding; the order-only one is the case below.
 - **Renamed, under the order-only binding, `trees-ranked-alike` (`proofs/TreesRenaming.antt`, #3540 B4):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed, under the order-only binding (`fx.ranking` on the asks): each runs under the binding itself (`trees-agree`, with A4c's machine law, `s_eval_ir_under-rn`, `both-ranked-blind`). Hypotheses: `trees-agree`'s, B3's `Unversioned`, A4d's `Hyp`, an aged store, room at the machine's last process. **`trees-ranked-replay`:** when the binding is lawful, both run under the replies the original took (`tree_taken`): the renamed one ends renamed (`tree-replay`, A4d's `reval-rn`) and the original ends as it did (`tree-retake`, the same law at the identity), where the original settled (`Settled`). So one list of replies runs both trees to their machines' ends.
 - **The tree evaluator under every binding, `eval-agrees` (`proofs/EvalAgrees.antt`, #3540 B4, #3852):** `eval`'s run of an M4 statement (`Front`'s `m4-hears`) under the binding ends as the machine's run of its lowered code under it ends, from any state that matches the run's process: the same outcome, in a state that matches its last process, the binding left in the same state; `eval` out of nesting fuel claims nothing. `eval-listed` says it for the replies that a lawful binding gave. Renamed, `eval-ranked-alike` is `trees-ranked-alike` for `eval`, and `eval-ranked-replay` is `trees-ranked-replay`: under the replies the original `eval` took, it ends as before (`eval-retake`), and from its state renamed, which matches the renamed process (`matches-rn`), it ends with the outcome renamed in a state that matches the renamed machine's (`eval-rn`, `matches_gt-rn`; `eval-replay`).
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
@@ -666,6 +701,50 @@ start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keep
 | `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
 | `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
 
+## Exported lemmas (`lemmas/FromSource.antt` and the functions read with it, #3906)
+
+What a function of Base does, read from its text. The text is a constant that `BaseSource.run_base` parses, lowers and
+runs as Base's, and a call starts in the process that leaves, so a law speaks of the text and not of lowered code.
+
+| Name | Says |
+|---|---|
+| `booted`, `of_text`, `after`, `run_call` | How a text ends, and the process it leaves; a process with any trace and heap; a run there of `g(a, …) = f(a, …)` for Base's `f`. |
+| `Returns p f d e vs v` | In the process `p` (`of_text src`, `base_process`, or that with one more text), `f` on `vs` ends with `v` at the call depth `d` and the fuel `e` and at any larger ones, through any binding. The binding's state, the trace, the heap, Main's names and the caller's variables stay; the store of types may grow. |
+| `Exact`, `returns` | One run at the limits `d` and `e` with an empty trace, which the checker computes with the words as variables, gives `Returns` (by eval's `larger`, #3931, and `run_from_with-quiet`). |
+| `shr-word`, `xor-word`, `mul-word`, `sub-word` | The number that the evaluator's `>>`, `⊻`, `*%` and `-%` give on two `UInt64`s. |
+| `through`, `either` | For a callee whose branches depend on its arguments: its end, shown apart, brought back to the caller; and an end for each value of a branch's Bool. |
+| `HashSource.hash-from-source` | `hash(x::UInt64, h::UInt)` from rc2's `hashing.jl:55` to 75 returns `base`'s `hash_uint64 x h`, for every `x` and `h`; `hash_mix_linear-from-source` and `hash_finalizer-from-source` are the same for its two parts. |
+| `MidpointSource.midpoint-from-source` | `midpoint` of two `Int64`s (rc2's `array.jl:2309`) returns the word of `lo + (hi - lo) ÷ 2`, the difference taken as an unsigned word. |
+| `DecimallengthSource.decimallength-from-source` | Ryu's `decimallength` of a `UInt32` (`ryu/utils.jl:113`) returns the number of decimal digits, `digits v`: eight branches, by `through`. |
+| `Loop.loop`, `TwoWords.law` | A loop whose measure falls on every turn gives the result of its recursion; the same for a loop over two words, from a plan of its slots, test and call. `NdigitsSource` and `GcdSource` use them: `ndigits0znb` for a base below -1, and the generic `gcd` of two `UInt64`s. |
+
+**A method that Verne's prelude has.** Its law speaks of `base_process`, and is stated in
+[`prelude_laws`](../prelude_laws/README.md), where `P` is that process as a value and `base-is : base_process ≡ P`:
+
+```antt
+from Rattle.lower.specs.Lemmas.Opened use running
+use Rattle.lower.specs.Lemmas.FromSource as fs
+use Rattle.prelude_laws.specs.Lemmas.ParsedPrelude as pp
+
+isnothing-exact : (x : ℕ) → fs.Exact pp.P (bytes "isnothing") 6 30 (int x ∷ []) (bool false)
+unfolding running
+isnothing-exact x S fa σ hp = (refl, refl, refl, refl, refl, refl)
+
+pub isnothing-base : (x : ℕ) → fs.Returns base_process (bytes "isnothing") 6 30 (int x ∷ []) (bool false)
+isnothing-base x = rw pp.base-is (fs.returns pp.P (bytes "isnothing") 6 30 (int x ∷ []) (bool false) (isnothing-exact x))
+```
+
+The checker runs that one call and none of Base's source, so the law costs what its method costs (#4420). A law that names
+`base_process` alone and computes runs Base's whole text, for about 42 of the 50 million steps a declaration may take.
+
+**A method that it doesn't have yet** is a text here (`of_text`), as the ones above.
+
+A next function without a branch on its arguments needs its text, its `Exact` law by `refl`, and the numbers its words are
+(`MidpointSource`). If the `refl` is refused, the message names a definition that `Opened`'s lists lack, or the word isn't the
+evaluator's: that one wraps each operator's result to 64 bits. With branches, run the body up to the statement before each
+one (`cut`) and go on from there with a Bool variable for its value (`with_bool`), as `DecimallengthSource` does. A loop
+needs a measure that falls (`Loop`, `TwoWords`).
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
@@ -681,7 +760,21 @@ without a warning.
 `run::lower_in` borrows the bindings of the module that a statement runs in. Scope resolution
 looks for a name in them only for a possible soft-scope warning (`scopes::Known`). Closure
 naming sees all the bindings. Each lookup can still scan the whole slice. Callers with two
-lists of names can use `run::lower_stmt_warns`, which shares the same lowering code.
+lists of names can use `run::lower_stmt_warns`, which shares the same lowering code. Both give a
+`run::Lowered` (`code`, `bodies`, `warns`, `defines`, `naming`).
+
+**The front phases as types (#4054, layer 2; ADR 0013; `specs/Phases.antt`).** Each phase and pass is a
+unit type with one `run`, whose contract is one spec function:
+- `ExpanderPhase::run(e)` (`ph.expander`) is the source step (`source`); `to_expr` calls it. Its result is
+  an `Expanded`, which only it makes outside this crate. The module step, `in_module`, is still applied
+  per statement by the drivers that run a module's source, and the statement runner still takes `Expr`:
+  `lower_in` and `lower_stmt_warns` wrap a statement of an expanded program with the crate's own
+  `Expanded::within`.
+- `run::LowererPhase::run(known, others, g, k, e)` (`ph.lowerer`) calls `DesugarLowererPass::run`
+  (`ds.desugar`), `ScopeLowererPass::run` (`sc.resolve`), `ClosureLowererPass::run` (`cl.named`, only when
+  the statement defines something) and `LinearizeLowererPass::run` (`lw.lower_at`, `lw.defs_at`), then
+  numbers the code. `ph.lowerer` is `Run`'s functions gathered (`rn.lower_stmt`, `rn.stmt_bodies`,
+  `rn.stmt_warns`, `rn.stmt_gen`), so `lower-refines` is stated once, over their composition.
 
 **Base's own source (#2065, `specs/BaseSource.antt`).** `base_source::run_base` runs a file of Julia source
 as Base's, from a new process: the small prelude's methods, which a program then runs after
@@ -783,6 +876,36 @@ first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`
 dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
+## Exported lemmas (`lemmas/ValidRun.antt`, `ValidBase.antt`, #4391)
+
+What a program computes is valid (eval's `ValidP`): no value in it carries a primitive builtin type's declaration
+(`own` in eval's `Valid.antt`: `Bool`, the integers, the floats, `Char`) without that type's form.
+
+| Name | Says |
+|---|---|
+| `base-sound` (`ValidBase`) | **`base_process`, where every program starts, is `Sound`:** its globals, heap and declarations are valid, and so are the literals of its method bodies. |
+| `program-valid` (`ValidBase`) | **A program from there**, through a host whose replies are valid, up to its end or the first file it loads. |
+| `run_one-valid`, `run-valid`, `until-valid` (`ValidRun`) | One statement, a whole program, and one up to a load, from any `Sound` process. |
+| `HostFits`, `kept-fits`, `bound-fits` | The premise on the host; one of a foreign binding alone, and one beside an environment binding, meet it if the foreign binding does. |
+| `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
+| `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
+
+## Whether a program never binds a name (`never_binds.rt`, #4386)
+
+`never_binds(x, fuel, top, p, env)` runs the program `top` once from process `p`, its output dropped, and says `true` only if
+no module lies about in `p` (eval's `process_free`), each statement's code passes `top_clean`, and no statement ends in
+`unsupported` with the bodies shut that eval's `clean` refuses. It says `false` of a program with `module`, `using`, `import` or
+`export`, and of one that loads a file. `specs/NeverBinds.antt` is what it computes, `lemmas/NeverBinds.antt` what a yes
+means; its clause `means` states it.
+
+| Name | Says |
+|---|---|
+| `Means`, `means` | **A yes is a theorem about the program's run**, beside any environment binding that is told each event and lets every write succeed (`RunWith.relaying`, as the binary's is): it ends without asking for a file, and leaves `x` in `Main` and each user module as `p` has it. Nothing is said of Base's own binding. Asked is that `p` and the foreign binding's replies are valid. |
+| `never-binds-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
+| `told-as-dropped` | The check's answer is the same beside a binding that is told the events as with the events dropped, so one run stands for all of them. |
+
+cli's `never_binds` is this from Base's process, through the binary's foreign binding.
+
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
 ADR 0008 makes closure names Exact: `f = x -> x; println(f)` prints `#1` on rc1, as a file and under
@@ -888,7 +1011,7 @@ says:
 
 | Julia emits | Verne emits | Why | Decided |
 |---|---|---|---|
-| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
+| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)); what the effects' and bounds' macros claim is a note beside the code ([Notes](#notes-3913)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
 | `@boundscheck blk` as a block the compiler may skip when it inlines under a caller's `@inbounds` | `blk`, always run; `Base.@_boundscheck` is `true` | no fixed reading matches Julia's inlining choices. Running the check is always safe: it can only turn undefined behaviour into a `BoundsError` | the maintainer's answer B, #2077 |
 | a docstring's `Docs.docm` call, when `Docs` is loaded | the documented expression, its text dropped, as Core's `ignoredoc` does before `Docs` loads | Verne stores no docs. Only a program that uses the docstring's value, a `Docs.Binding`, sees it | #2076 |
 
@@ -1137,7 +1260,8 @@ proving them doesn't prove the crate again (#3266).
   1.14 reads it, and `ir`'s `well_formed` accepts the code. `proofs/Args.antt` proves the operands are
   arguments (`type_ops-args`, `sup_operand-arg`, `new_fields-args`, and `all_args-is_arg`: renumbering
   keeps it). `proofs/Operands.antt` proves it of every statement, over every tree (#2035: `lower-args`,
-  `body-args`, by induction on the fuel in `cmp-args`). `proofs/Slots.antt` proves every slot is in range
+  `body-args`, by induction on the fuel in `cmp-args`), and that every literal is a valid value (#4391:
+  `lower-literals`, `body-literals`). `proofs/Slots.antt` proves every slot is in range
   (`lower-slots`, `body-slots`; by induction in `cmp-slots`), given the resolved tree's slots below its
   bindings' (`slots_in`), which `resolve` gives but no proof states yet. `proofs/Ends.antt` proves the code ends with a
   terminator (`lower-ends`, `body-ends`): the `return` `lower_build` ends it with. `proofs/Labels.antt` proves every

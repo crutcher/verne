@@ -17,10 +17,29 @@ says when.
 | Dates | Day iterations, refit from the estimates and the measured room at each plan step: a forecast, never a gate ([below](#day-iterations-are-a-forecast)) |
 | The history of the plan | One comment per plan step on the planning log, #1340 |
 | Questions for the maintainer | Issues labelled `decision`, or asked directly |
-| Reports against Julia or Rattle | Issues labelled `upstream-julia` or `upstream-rattle`: in the project, but in their own view, never in the ranked queue or the trajectory |
+| Reports against Julia or Rattle, or our repaired build of Julia | Issues labelled `upstream-julia`, `upstream-rattle` or `patched-julia`, type Upstream report ([below](#reports-against-julia)): in the project, but in their own view, never in the ranked queue or the trajectory |
 
 No plan data goes in git-tracked files or only in the dashboard's datasets. The dashboard is derived
 from issues and the project, and can be rebuilt from them at any time.
+
+### Reports against Julia
+
+| Label | Means | Ends |
+|---|---|---|
+| `upstream-julia` | A bug in Julia itself | When Julia's own release has the repair; a repair in our build doesn't close it |
+| `patched-julia` | Our repaired build of Julia: a mistake in a repair, a decision, a release. Never together with `upstream-julia` | When a release of our build has it |
+| `repair:ready` | With either one: the repair is written and waits for our build's next release | At that release |
+| `repair:released` | With `upstream-julia`: our build repairs it. A line in the issue says since which release | It stays |
+| `repair:parked` | With either one: looked at, and not repaired for now. The issue says why | When somebody repairs it |
+| `repair:needs-full` | With `upstream-julia`: small repairs kept losing right answers, so it stays out of our build until a full repair holds. The issue says why | When a full repair holds |
+
+No `repair:*` label means that nobody has repaired it, or not all of it. The `repair:*` labels and the
+line between the `repair state` markers are written by a tool from the repairs themselves, for the issues of
+the contributor who keeps that build, so don't set them by hand.
+
+Both kinds have type Upstream report, which keeps them out of the queue. **The exception is an issue
+with `claim:any`:** it holds work for Verne that anybody may take, so it keeps the type Bug or Task,
+and with it a place in the queue. An issue that tracks a release of our build is a Task.
 
 ### Day iterations are a forecast
 
@@ -552,7 +571,8 @@ domain, issues are grouped by their `area:*` label.
   `{"id", "name", "group", "expected", "summary", "basis"}`. `id` is a slug (`[a-z0-9-]+`), `group` is
   `julia` or `tooling`, `expected` is an integer, and `basis` says how it was estimated.
 - **One domain per issue.** Every issue, open or closed, carries exactly one `domain:<id>` label,
-  and an `area:*` label. Logs and upstream reports (`upstream-julia`, `upstream-rattle`) carry none.
+  and an `area:*` label. Logs and upstream reports (`upstream-julia`, `upstream-rattle`,
+  `patched-julia`) carry none, unless their type says that they are work.
 - **Expected size** is a domain's whole size in layers (merged stacked PRs), done and to come:
   merged work, open issues at the domain's observed layers per issue, and the surface not yet filed.
   It is re-estimated at plan steps, and the step's #1340 comment names what changed.

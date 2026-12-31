@@ -1268,14 +1268,16 @@ def stated_hours(thread):
 def pr_first_commits(numbers, batch=20):
     """Each pull request's earliest authored commit (a datetime), by number: its own commits, those
     not in its base, so a rebase or a merge of main brings in none of main's; the authored date
-    survives a rebase. Batched, `READ_PAUSE` apart; a PR with no commits read is left out."""
+    survives a rebase. Batched, `READ_PAUSE` apart; a PR with no commits read is left out, and so is a
+    number that names an issue (a comment that hands off "#N" may cite one), which `issueOrPullRequest`
+    answers without the error `pullRequest` would raise for the whole batch."""
     out = {}
     numbers = sorted(set(numbers))
     for k in range(0, len(numbers), batch):
         if k:
             time.sleep(READ_PAUSE)
         part = numbers[k:k + batch]
-        fields = " ".join(f"p{n}: pullRequest(number: {n}) {{ commits(first: 100) {{ nodes {{ commit {{ authoredDate }} }} }} }}"
+        fields = " ".join(f"p{n}: issueOrPullRequest(number: {n}) {{ ... on PullRequest {{ commits(first: 100) {{ nodes {{ commit {{ authoredDate }} }} }} }} }}"
                           for n in part)
         data = graphql("query($o: String!, $r: String!) { repository(owner: $o, name: $r) { %s } }" % fields,
                        o=OWNER, r=REPO)["repository"]
@@ -1656,10 +1658,11 @@ def claim_state(row):
     return None
 
 
-# Issue types that are never queue work (docs/PLANNING.md): reports against Julia or Rattle, kept in
-# their own view, and standing logs. With no type set, the upstream labels say the same.
+# Issue types that are never queue work (docs/PLANNING.md): reports against Julia, Rattle or our
+# repaired build of Julia, kept in their own view, and standing logs. With no type set, the labels say
+# the same.
 NOT_WORK_TYPES = ("Upstream report", "Log")
-UPSTREAM_LABELS = ("upstream-julia", "upstream-rattle")
+UPSTREAM_LABELS = ("upstream-julia", "upstream-rattle", "patched-julia")
 
 
 def not_work(row):

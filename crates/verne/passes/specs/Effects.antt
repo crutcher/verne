@@ -38,7 +38,7 @@ from Rattle.passes.specs.Defined use mem, upto, before, check
 from Rattle.xir.specs use julia, XCode, XStmt, Mark, Effect, nothrow, quiet, effect_free, heap_kept, footprint, world_stable,
     handlers_kept, Rely, lawful_rely, all_wrote_rely, proved, bare
 from Rattle.eval.specs.Code use Code
-from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Process use Process, any_handle
 from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, frame_at, Handler, handlers
 from Rattle.facts.specs.Lemmas.Triple use Every
 from Rattle.xir.specs use Reading, read_function
@@ -57,6 +57,9 @@ from Rattle.eval.specs.Lemmas.FrameRun use frame_only
 from Rattle.eval.specs.Marks use holds_at
 from Rattle.passes.specs use In
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.base.specs use int, nothing
+from Rattle.xir.specs use calls_entry
+from Rattle.eval.specs.Lemmas.Dispatching use literals
 from text.TextBytes use bytes
 
 -- ---- What an analysis reads
@@ -347,17 +350,17 @@ abbrev pub calm_body : XCode → List (List ℕ) → Bool
 calm_body x r = check x r && all_calm r (XCode.code x) (XCode.code x) 1
 
 -- The mark of a body that keeps to its frame: `world_stable`, proved, under any lawful reply, at the context's
--- world, reading nothing.
+-- world, for calls of any type and with no claim on what the body returns (`Any` for both), reading nothing.
 abbrev pub stable_mark : Context → Mark
-stable_mark cx = record { basis = proved; effects = world_stable ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
+stable_mark cx = record { basis = proved; entry = any_handle; result = any_handle; effects = world_stable ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
 
 -- The mark of a body that acts on its frame alone: `quiet` and `effect_free`, the same way.
 abbrev pub free_mark : Context → Mark
-free_mark cx = record { basis = proved; effects = quiet ∷ effect_free ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
+free_mark cx = record { basis = proved; entry = any_handle; result = any_handle; effects = quiet ∷ effect_free ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
 
 -- The mark of a body that throws nothing a handler can catch: `nothrow`, the same way.
 abbrev pub nothrow_mark : Context → Mark
-nothrow_mark cx = record { basis = proved; effects = nothrow ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
+nothrow_mark cx = record { basis = proved; entry = any_handle; result = any_handle; effects = nothrow ∷ []; rely = lawful_rely; world = Context.world cx; reads = [] }
 
 -- The marks of the fourth row: `nothrow_mark` when the cached defined slots are a certificate under which every
 -- statement is calm.
@@ -373,3 +376,65 @@ infer_free cx x = cond (all_pure (XCode.code x)) (free_mark cx ∷ infer_nothrow
 -- under the cached defined slots.
 abbrev pub infer : Context → XCode → List Mark
 infer cx x = cond (all_frame_only (XCode.code x)) (stable_mark cx ∷ infer_free cx x) (infer_free cx x)
+
+-- ---- Pinned calls (#3914, E4 layer 4b, option A of the note on #3914)
+
+-- Whether two values are the same literal: two `Int64`s, two `Bool`s or `nothing`, alike; false for any other.
+abbrev pub lit_eq : Value → Value → Bool
+lit_eq (int a) (int c) = eqb a c
+lit_eq (bool true) (bool true) = true
+lit_eq (bool false) (bool false) = true
+lit_eq nothing nothing = true
+lit_eq a c = false
+
+-- Whether two lists of values are the same literals, in order.
+abbrev pub lits_eq : List Value → List Value → Bool
+lits_eq [] [] = true
+lits_eq (a ∷ vs) (c ∷ ws) = lit_eq a c && lits_eq vs ws
+lits_eq vs ws = false
+
+-- Whether reading `r` says that a call of Main's `n` on the values `vs` runs one entry (`calls_entry`).
+abbrev pub entry_read : List ℕ → List Value → Reading → Bool
+entry_read n vs (calls_entry main k ws j) = same_bytes n k && lits_eq vs ws
+entry_read n vs other = false
+
+-- Whether some reading of `rs` does.
+abbrev pub reads_entry : List Reading → List ℕ → List Value → Bool
+reads_entry [] n vs = false
+reads_entry (r ∷ rs) n vs = entry_read n vs r || reads_entry rs n vs
+
+-- Whether the readings pin a call of Main's `n` on arguments whose literal values are `o` (none: one isn't a literal).
+abbrev pub pinned_vals : List Reading → List ℕ → Option (List Value) → Bool
+pinned_vals rs n (some vs) = reads_entry rs n vs
+pinned_vals rs n none = false
+
+-- **A pinned call** (callee, then arguments): of Main's global on literal arguments, which a `calls_entry` reading
+-- of `rs` names. Where the readings hold, dispatch runs one method for it, so it throws no `MethodError`.
+abbrev pub pinned : List Reading → List Operand → Bool
+pinned rs (global main n ∷ args) = pinned_vals rs n (literals args)
+pinned rs other = false
+
+-- A statement that is a pinned call: its value to the statement, or to a slot.
+abbrev pub pinned_stmt : List Reading → XStmt → Bool
+pinned_stmt rs (julia (call xs)) = pinned rs xs
+pinned_stmt rs (julia (assign (to_slot n) (rhs_call xs))) = pinned rs xs
+pinned_stmt rs other = false
+
+-- **A statement that throws nothing a handler catches**, where the readings `rs` hold: calm, or a pinned call.
+abbrev pub calm_in : List Reading → List XStmt → List ℕ → XStmt → Bool
+calm_in rs code d st = calm code d st || pinned_stmt rs st
+
+-- Whether each statement of `l`, from statement `i` of `code`, is so, with the slots `r` calls defined before it.
+abbrev pub all_calm_in : List Reading → List (List ℕ) → List XStmt → List XStmt → ℕ → Bool
+all_calm_in rs r code [] i = true
+all_calm_in rs r code (st ∷ rest) i = calm_in rs code (before r i) st && all_calm_in rs r code rest (suc i)
+
+-- Whether `r` is a certificate for `x` under which every statement is so.
+abbrev pub calm_body_in : List Reading → XCode → List (List ℕ) → Bool
+calm_body_in rs x r = check x r && all_calm_in rs r (XCode.code x) (XCode.code x) 1
+
+-- **The table check for `nothrow`**: every body is so under its cached defined slots. Then each has `nothrow`,
+-- reading `rs`, with that table (`Pinned`'s `pinned-sound`).
+abbrev pub nothrow_check : List Reading → List XCode → Bool
+nothrow_check rs [] = true
+nothrow_check rs (x ∷ xs) = calm_body_in rs x (cached_slots x) && nothrow_check rs xs

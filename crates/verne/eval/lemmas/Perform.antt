@@ -1,0 +1,175 @@
+-- A call statement in a walk is the call performed by a caller with no frame (#2813): `Calls.perform`, which is what
+-- lowering's trees do there. So one definition of a call serves both.
+--
+-- - `answered-value`: an ask answered and delivered is its value, delivered.
+-- - `heard-call`: a statement that chooses its call by a local action (`Local`) steps as the call performed at its version
+--   and process: a value is stored as the statement's, a throw is the statement's (`settled_as`). What else the machine then
+--   holds is said as far as anything reads it: the flight `t` is the callee's (#3825), and where a write that failed
+--   throws, a value that the call gave at once is stored all the same (`o`).
+-- - `walked-call`: so a walk (`Catching.around`) of that one statement goes on with the value, or ends with the throw.
+-- - `blind-choose`: which call `choose` picks doesn't depend on what was printed before, as `told_m` needs.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.List use List, []
+from native.Bool use eqb, leb
+from std.Bool use true, cond
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, unsupported, ok, thrown
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.Monad use Step, MS, bind
+from Rattle.eval.specs.Calls use Calls, callee_run, answer_value, run_call, perform, chosen, choose
+from Rattle.eval.specs.EvalIr use
+    Answers, Machine, TraceEntry, Frame, Result, finished, out_of_fuel, Control, SControl, next, plain, s_call, s_ask, Asked, ask_call, ask_new, ask_world, ask_resolve,
+    ask_address, Dest, to_ssa, Called, ready, enter, asked, answered, deliver, took, put_value, decl_of, has_bodies, s_builtin, s_fn, invoked, bare_m, ready_m, stmt_at, frame_at, with_process, with_flight, with_frame, body_at,
+    returned_from, run_called, run_control, on_called, on_m, s_step, told_since, trace_m, after_m
+from Rattle.eval.specs.Lemmas.Local use Local, blank, restore
+from Rattle.eval.specs.Lemmas.Replies use Heard, heard_step, heeding, told_step, told_m-since
+from Rattle.eval.specs.Lemmas.Trace use Blind, blind-s_builtin, blind-invoked, blind-s_fn, blind-bare, blind-cond, left_after
+from Rattle.eval.specs.Lemmas.Catching use Walked, at, ended, around, closed, opened, after, above-step, caught_above
+use Rattle.eval.specs.Builtins as b
+
+-- **An ask, answered and delivered,** is its value, delivered.
+pub answered-value : {S : Type 0} (fa : Answers S) (q : Asked) (d : Dest) (ms : Machine × S)
+    → answered fa q d ms ≡ bind_step (answer_value fa q ms) (λ v. on_m (deliver d v))
+answered-value fa (ask_new c) d ms = grind
+answered-value fa (ask_call q) d ms = grind
+answered-value fa (ask_world v) d ms = grind
+answered-value fa (ask_resolve k dn) d ms = grind
+answered-value fa (ask_address sg c o) d ms = grind
+
+-- An ask reads the heap and the bindings' state, and nothing of a frame.
+local-answer : {S : Type 0} (fa : Answers S) (q : Asked) (m : Machine) (p : Process) (n : Machine) (s : S) → Machine.process n ≡ p
+    → answer_value fa q (with_process p m, s)
+      ≡ ((answer_value fa q (n, s)).0, (with_process (Machine.process (answer_value fa q (n, s)).1.0) m, (answer_value fa q (n, s)).1.1))
+local-answer fa (ask_new c) m p n s e = rw (sym e) grind
+local-answer fa (ask_call q) m p n s e = rw (sym e) refl
+local-answer fa (ask_world v) m p n s e = rw (sym e) refl
+local-answer fa (ask_resolve k dn) m p n s e = rw (sym e) refl
+local-answer fa (ask_address sg c o) m p n s e = rw (sym e) refl
+
+-- The machine `m` after a call made from it: the process it left, the flight it came back with, and a value that it gave.
+abbrev pub left_by : ℕ → Option Value → List TraceEntry → Process → Machine → Machine
+left_by i o t p m = elim o [ | none ↦ with_flight t (with_process p m) | some v ↦ put_value i v (with_flight t (with_process p m)) ]
+
+-- Statement `i` where the call it made ended so.
+abbrev pub settled_as : {S : Type 0} → ℕ → Option Value → List TraceEntry → Machine → Step Value × (Machine × S) → Step Control × (Machine × S)
+settled_as i o t m r = elim r.0 [
+  | done v ↦ (done next, (left_by i (some v) t (Machine.process r.1.0) m, r.1.1))
+  | stop y ↦ (stop y, (left_by i o t (Machine.process r.1.0) m, r.1.1))
+]
+
+-- What `heard-call` says of a step and the call performed.
+abbrev pub AsCalled : {S : Type 0} → ℕ → Machine → Step Control × (Machine × S) → Step Value × (Machine × S) → Type 0
+AsCalled i m x r = (o : Option Value) × (t : List TraceEntry) × (x ≡ settled_as i o t m r)
+
+mod _ {S : Type 0} (ca : Calls S) (i : ℕ) where
+
+  abbrev fa : Answers S
+  fa = Calls.answers ca
+  abbrev bs : Option (List Code)
+  bs = Calls.bodies ca
+
+  -- A callee's end, taken back by a caller with a frame and by one without.
+  returned-called : (x : Result × (Machine × S)) (m : Machine) (n : Machine) (s : S)
+      → AsCalled i m (bind_step (returned_from x (with_process (Machine.process n) m, s)) (λ v. on_m (deliver (to_ssa i) v))) (returned_from x (n, s))
+  returned-called (finished (done v), y) m n s = (none, Machine.flight y.0, refl)
+  returned-called (finished (stop z), y) m n s = (none, Machine.flight y.0, refl)
+  returned-called (out_of_fuel, y) m n s = (none, Machine.flight y.0, refl)
+
+  -- A call's control, after its events were told.
+  control-called : (c : Called) (m n : Machine) (s : S)
+      → AsCalled i m (elim (on_called (to_ssa i) c (with_process (Machine.process n) m)).0 [
+            | done k ↦ run_control fa (callee_run ca) bs k ((on_called (to_ssa i) c (with_process (Machine.process n) m)).1, s)
+            | stop y ↦ (stop y, ((on_called (to_ssa i) c (with_process (Machine.process n) m)).1, s))
+          ]) (run_call ca c (n, s))
+  control-called (ready v) m n s = (none, Machine.flight m, refl)
+  control-called (asked q) m n s =
+    let M = with_process (Machine.process n) m in
+    let V = answer_value fa q (n, s) in
+    let e : answered fa q (to_ssa i) (M, s) ≡ bind_step (V.0, (with_process (Machine.process V.1.0) m, V.1.1)) (λ v. on_m (deliver (to_ssa i) v)) =
+      answered-value fa q (to_ssa i) (M, s) ∙ ap (λ x. bind_step x (λ v. on_m (deliver (to_ssa i) v))) (local-answer fa q m (Machine.process n) n s refl) in
+    (none, Machine.flight m, e ∙ ends V)
+    where
+      ends : (V : Step Value × (Machine × S))
+        → bind_step (V.0, (with_process (Machine.process V.1.0) m, V.1.1)) (λ v. on_m (deliver (to_ssa i) v)) ≡ settled_as i none (Machine.flight m) m V
+      ends (done v, x) = refl
+      ends (stop y, x) = refl
+  control-called (enter k fr) m n s =
+    elim (body_at bs k) as (λ o. body_at bs k ≡ o
+        → AsCalled i m (run_control fa (callee_run ca) bs (s_call k fr (to_ssa i)) (with_process (Machine.process n) m, s)) (run_called (callee_run ca) bs (enter k fr) (n, s))) [
+      | none ↦ λ b. rw (b) (none, Machine.flight m, refl)
+      | some body ↦ λ b. rw (b) (returned-called (callee_run ca body (with_frame fr n, s)) m n s)
+    ] refl
+
+  -- The step from its parts: what the action chose, `x`, and what the bindings made of its events, `T`.
+  told-called : (T : Option Exception × S) (x : Step Called) (m n : Machine)
+      → AsCalled i m (heeding ca T.0 (bind_step (x, with_process (Machine.process n) m) (on_called (to_ssa i))).0
+            ((bind_step (x, with_process (Machine.process n) m) (on_called (to_ssa i))).1, T.1))
+          (bind_step (told_step T.0 x, (n, T.1)) (run_call ca))
+  told-called (none, s) (done c) m n = control-called c m n s
+  told-called (none, s) (stop y) m n = (none, Machine.flight m, refl)
+  told-called (some z, s) (stop y) m n = (none, Machine.flight m, refl)
+  told-called (some z, s) (done (ready v)) m n = (some v, Machine.flight m, refl)
+  told-called (some z, s) (done (enter k fr)) m n = (none, Machine.flight m, refl)
+  told-called (some z, s) (done (asked q)) m n = (none, Machine.flight m, refl)
+
+  -- **A call statement's step is the call performed** at the statement's version and process, by a caller with no frame.
+  pub heard-call : (a : MS Machine Called) → Local a → ((t : List Event) → Blind (after_m t) a) → (ci : Code) (st : XStmt) (m : Heard S)
+      → s_step bs ci i st m.0 ≡ bind a (on_called (to_ssa i)) m.0
+      → AsCalled i m.0 (heard_step ca ci i st m) (perform ca a (frame_at m.0) (Machine.process m.0) m.1)
+  heard-call a la ba ci st m e =
+    let N = a (blank m.0) in
+    let T = told_since fa m.1 (trace_m m.0) (trace_m N.1) in
+    let H : Step SControl × Machine → Step Control × Heard S = λ K. heeding ca (told_since fa m.1 (trace_m m.0) (trace_m K.1)).0 K.0
+      (K.1, (told_since fa m.1 (trace_m m.0) (trace_m K.1)).1) in
+    let J = bind_step (N.0, with_process (Machine.process N.1) m.0) (on_called (to_ssa i)) in
+    let e1 : heard_step ca ci i st m ≡ H J = ap H (e ∙ ap (λ r. bind_step r (on_called (to_ssa i))) (la m.0)) in
+    let e2 : H J ≡ heeding ca T.0 J.0 (J.1, T.1) =
+      ap (λ t. heeding ca (told_since fa m.1 (trace_m m.0) t).0 J.0 (J.1, (told_since fa m.1 (trace_m m.0) t).1)) (quiet-on N.0 (with_process (Machine.process N.1) m.0)) in
+    let e3 : perform ca a (frame_at m.0) (Machine.process m.0) m.1 ≡ bind_step (told_step T.0 N.0, (N.1, T.1)) (run_call ca) =
+      ap (λ x. bind_step x (run_call ca)) (told_m-since fa a ba (blank m.0, m.1)) in
+    let r = told-called T N.0 m.0 N.1 in
+    (r.0, r.1, e1 ∙ e2 ∙ r.2 ∙ ap (settled_as i r.0 r.1 m.0) (sym e3))
+    where
+      -- Storing a value tells nothing.
+      quiet-on : (x : Step Called) (n : Machine) → trace_m (bind_step (x, n) (on_called (to_ssa i))).1 ≡ trace_m n
+      quiet-on (stop y) n = refl
+      quiet-on (done (ready v)) n = refl
+      quiet-on (done (enter k fr)) n = refl
+      quiet-on (done (asked q)) n = refl
+
+-- Where a walk of that one statement leaves the run.
+abbrev pub walked_as : {S : Type 0} → ℕ → Option Value → List TraceEntry → Machine → Step Value × (Machine × S) → Walked S
+walked_as i o t m r = elim r.0 [
+  | done v ↦ at (suc i) (left_by i (some v) t (Machine.process r.1.0) m, r.1.1)
+  | stop y ↦ ended (finished (thrown y)) (left_by i o t (Machine.process r.1.0) m, r.1.1)
+]
+
+pub walked-call : {S : Type 0} (ca : Calls S) (ci : Code) (i : ℕ) (st : XStmt) (m : Heard S) (o : Option Value) (t : List TraceEntry) (r : Step Value × (Machine × S))
+    → stmt_at ci i ≡ some st → heard_step ca ci i st m ≡ settled_as i o t m.0 r → around ca ci 1 i m ≡ walked_as i o t m.0 r
+walked-call {S = S} ca ci i st m o t r f e =
+  ap (closed (opened m)) (above-step ca ci (opened m) 0 i st m f) ∙ ap to e ∙ ends o r
+  where
+    to : Step Control × Heard S → Walked S
+    to X = closed (opened m) (after ca ci (opened m) 0 i (caught_above (opened m) i X.0 X.1))
+    same-count : eqb (opened m) (opened m) ≡ true
+    same-count = grind
+    no-more : leb (opened m) (opened m) ≡ true
+    no-more = grind
+    ends : (o : Option Value) (r : Step Value × (Machine × S)) → to (settled_as i o t m.0 r) ≡ walked_as i o t m.0 r
+    ends o (done v, y) = rw (same-count) refl
+    ends none (stop z, y) = rw (no-more) refl
+    ends (some v) (stop z, y) = rw (no-more) refl
+
+blind-chosen : (t : List Event) (bs : Option (List Code)) (fv : Value) (vs : List Value) (o : Option (List ℕ)) → Blind (after_m t) (chosen bs fv vs o)
+blind-chosen t bs fv vs (some n) =
+  blind-cond (after_m t) (has_bodies bs) (s_builtin bs n vs) (invoked n vs) (blind-s_builtin t bs n vs) (blind-invoked t n vs)
+blind-chosen t bs fv vs none =
+  blind-cond (after_m t) (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)) (blind-s_fn t bs (decl_of fv) fv vs) (blind-bare t fv vs)
+
+pub blind-choose : (t : List Event) (bs : Option (List Code)) (fv : Value) (vs : List Value) → Blind (after_m t) (choose bs fv vs)
+blind-choose t bs fv vs = blind-chosen t bs fv vs (b.builtin_of fv)

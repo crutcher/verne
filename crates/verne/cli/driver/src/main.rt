@@ -1,13 +1,220 @@
-//! Runs cli's syntax error report, and its path resolution, on lines of standard input, for tools/typescript/src/difftest.ts `cli`. See
-//! README.md.
+//! Runs cli's syntax error report, its path resolution, and the tree evaluators under the session's own bindings, on
+//! lines of standard input, for tools/typescript/src/difftest.ts `cli`. See README.md.
 
-use driver::{hex_text, lines, put_hex_bytes, read_all, words, write_all};
+use driver_outcome::{put_outcome, put_printed};
+use driver::{hex_text, hex_word, lines, put_hex_bytes, read_all, words, write_all};
+use base::values::{Exception, Outcome};
 use cli::{interpret_line, stderr_report, Ending};
+use cli::session::{open, stage_heap, step_heeded, telling, told_teller, Effect, Hosted, Stage, Supplied, Teller};
+use eval::foreign::Region;
+use eval::process::Process;
+use lower::reval::{reval_under, Flow, Stop};
+use platform::Reference;
 use syntax::validate::{has_error, parse_validated};
+
+/// The path of a program's file here.
+const FILE: &[u8] = b"/FILE";
+
+/// libuv's `EPIPE` (-32), as the word a write's failure carries.
+const EPIPE: u32 = 4294967264;
+
+/// The host's end of a connection: it takes each effect as the run makes it, and only then knows its reply. Write `k`
+/// fails where bit `k` of `mask` is set. It keeps every write asked of it, and how a session's run ended.
+#[derive(Drop)]
+struct Line {
+    mask: u64,
+    k: u32,
+    sent: Vec<(u32, Vec<u8>)>,
+    ended: Vec<u8>,
+}
+
+impl Teller for Line {
+    ghost Told = { ⊤ };
+
+    ghost told = { λ _. tt };
+
+    ghost tell_one = { λ _ _. tt };
+
+    /// The session's own effects: a run's report and its exit status, which no tree has.
+    fn tell(&mut self, _effects: Vec<Effect>) {}
+
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32> {
+        let mut answer = None;
+        for effect in effects {
+            if let Effect::Write(file, bytes) = effect {
+                if self.k < 64 {
+                    if (self.mask >> self.k) & 1 == 1 {
+                        answer = Some(EPIPE);
+                    }
+                    self.k += 1;
+                }
+                self.sent.push((file, bytes));
+            }
+        }
+        answer
+    }
+
+    fn ended(&mut self, ending: &Ending) {
+        let mut out: Vec<u8> = Vec::new();
+        match ending {
+            Ending::Ran(Outcome::Ok(v)) => put_outcome(&mut out, Outcome::Ok(v.clone())),
+            Ending::Ran(Outcome::Thrown(x)) => put_outcome(&mut out, Outcome::Thrown(x.clone())),
+            Ending::RanOut => out.extend_from_slice(b"outoffuel"),
+            _ => out.extend_from_slice(b"error"),
+        }
+        self.ended = out;
+    }
+}
+
+/// A connection not used yet.
+fn line(mask: u64) -> Line {
+    Line { mask, k: 0, sent: Vec::new(), ended: Vec::new() }
+}
+
+/// The binary's foreign binding, with no file to serve. It allocates by counting from `next`, and
+/// numbers addresses from `regions` (#4000).
+fn hosted(next: usize, regions: Vec<Region>) -> Hosted {
+    Hosted { files: Supplied { reply: None, next, regions }, platform: Reference { next: 0, regions: Vec::new() } }
+}
+
+/// How a run ended and what it wrote to stdout, as the oracle writes them.
+fn shown(ended: &[u8], sent: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(ended);
+    let mut printed: Vec<u8> = Vec::new();
+    for (file, bytes) in sent {
+        if *file == 1 {
+            printed.extend_from_slice(bytes);
+        }
+    }
+    put_printed(&mut out, &printed);
+    out
+}
+
+/// The program `src` run as the binary runs it (`perform`): the session on the machine, stepped to its end with every
+/// reply heeded.
+fn by_session(src: Vec<u8>, mask: u64) -> Line {
+    let args: Vec<Vec<u8>> = vec![b"verne".to_vec(), b"--machine".to_vec(), FILE.to_vec()];
+    let first = open(b"", &args, &Some(b"/".to_vec()), &[], &Some(src));
+    let mut to = line(mask);
+    let mut next: Option<Stage> = Some(first);
+    let mut regions: Vec<Region> = Vec::new();
+    while let Some(stage) = next {
+        let mut host = hosted(stage_heap(&stage), std::mem::take(&mut regions));
+        let (t, rest) = step_heeded(stage, to, &mut host);
+        to = t;
+        regions = std::mem::take(&mut host.files.regions);
+        next = rest;
+    }
+    to
+}
+
+/// How a tree's run ended, or none if it met what it doesn't support.
+fn tree_ended(o: Option<Outcome>) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    match o {
+        Some(Outcome::Thrown(Exception::Refused(_))) => return None,
+        Some(o) => put_outcome(&mut out, o),
+        None => out.extend_from_slice(b"outoffuel"),
+    }
+    Some(out)
+}
+
+/// `src`'s one statement by lowering's `reval` under the session's bindings, from the process a session starts from.
+/// None if `reval` doesn't support it.
+fn by_reval(src: &[u8], mask: u64, base: Process) -> Option<Line> {
+    let mut to = line(mask);
+    let Some((names, res)) = lower::resolve_first(src) else {
+        to.ended = b"error".to_vec();
+        return Some(to);
+    };
+    let fuel = semantics::profile::cli().limits.fuel;
+    let next = eval::store::heap_of(&base).len();
+    let (flow, _, by, _) = reval_under(fuel, names, res, base, telling(FILE, src, to), hosted(next, Vec::new()));
+    let mut to = told_teller(by);
+    let o = match flow {
+        Flow::Val(v) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
+        _ => None,
+    };
+    to.ended = tree_ended(o)?;
+    Some(to)
+}
+
+/// The same by eval's tree evaluator, which has M4's forms and no process to start from.
+fn by_eval(src: &[u8], mask: u64) -> Option<Line> {
+    let mut to = line(mask);
+    let Some(x) = ast::from_source(src) else {
+        to.ended = b"error".to_vec();
+        return Some(to);
+    };
+    let fuel = semantics::profile::cli().limits.fuel;
+    let (o, _, by, _) = eval::eval::run_under(fuel, &x, telling(FILE, src, to), hosted(0, Vec::new()));
+    let mut to = told_teller(by);
+    to.ended = tree_ended(Some(o))?;
+    Some(to)
+}
+
+/// Whether two runs ended alike and asked the same writes of their hosts, each to the same file.
+fn alike(a: &Line, b: &Line) -> bool {
+    if (a.ended != b.ended) | (a.sent.len() != b.sent.len()) {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.sent.len() {
+        if (a.sent[i].0 != b.sent[i].0) | (a.sent[i].1 != b.sent[i].1) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A statement under a live connection: the session's answer, or `differs` and all three; then, after a bar, whether
+/// each tree ran it or refused it, which the difftest counts. The trees run in the machine's place, under the binding
+/// the session itself tells (`Telling`) and the binary's foreign one (`Hosted`). `reval` refuses
+/// what calls one of Base's methods, whose bodies it doesn't have (lower's `piped` holds it to the machine there), and
+/// eval's tree has M4's forms alone.
+fn live(out: &mut Vec<u8>, mask: u64, src: Vec<u8>, base: Process) {
+    let resolved = by_reval(&src, mask, base);
+    let tree = by_eval(&src, mask);
+    let session = by_session(src, mask);
+    let mut agree = true;
+    for other in [&resolved, &tree] {
+        if let Some(t) = other {
+            agree = agree & alike(t, &session);
+        }
+    }
+    if !agree {
+        out.extend_from_slice(b"differs ");
+    }
+    out.extend_from_slice(&shown(&session.ended, &session.sent));
+    if !agree {
+        for other in [&resolved, &tree] {
+            out.extend_from_slice(b" / ");
+            match other {
+                Some(t) => out.extend_from_slice(&shown(&t.ended, &t.sent)),
+                None => out.extend_from_slice(b"refused"),
+            }
+        }
+    }
+    out.extend_from_slice(b" |");
+    for (name, ran) in [(&b" reval "[..], resolved.is_some()), (&b" eval "[..], tree.is_some())] {
+        out.extend_from_slice(name);
+        if ran {
+            out.extend_from_slice(b"ran");
+        } else {
+            out.extend_from_slice(b"refused");
+        }
+    }
+}
 
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
+    // The process a session starts from, made at the first `live` and copied for each.
+    let mut base: Option<Process> = None;
     for (start, end) in lines(src) {
         let line = &src[start..end];
         let w = words(line);
@@ -60,6 +267,18 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 Some(full) => put_hex_bytes(&mut out, &full),
                 None => out.extend_from_slice(b"none"),
             }
+        } else if op == b"live" && w.len() >= 3 {
+            // live M t: the program t, one top-level statement, run by both tree evaluators and by the session on the
+            // machine, each under the session's own bindings, over a connection that fails write `k` where bit `k` of
+            // the word M is set (#3852): its outcome and what it printed, whole writes, failed ones too.
+            let start = match &base {
+                Some(b) => b.clone(),
+                None => cli::base_process(),
+            };
+            if base.is_none() {
+                base = Some(start.clone());
+            }
+            live(&mut out, hex_word(&line[w[1].0..w[1].1]), hex_text(&line[w[2].0..w[2].1]), start);
         } else {
             out.extend_from_slice(b"unknown");
         }
@@ -68,7 +287,13 @@ fn respond(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The cases, on a stack of 1 GiB, as the binary runs a program (#663).
 fn main() -> u8 {
+    let (r, _) = std::thread::join_with_stack(1 << 30, move || drive(), || ());
+    r
+}
+
+fn drive() -> u8 {
     let Some(src) = read_all() else {
         return 1
     };

@@ -11,6 +11,8 @@ pub mod homes;
 pub mod linearize;
 mod macros;
 pub mod mangle;
+pub mod never_binds;
+pub mod notes;
 pub mod prelude_text;
 pub mod reval;
 pub mod run;
@@ -32,6 +34,7 @@ ghost { use Rattle.eval.specs.Listed as ls };
 ghost { use Rattle.ast.specs as a };
 ghost { use Rattle.syntax.specs.Validate as vd };
 ghost { use Rattle.lower.specs.Desugar as ds };
+ghost { use Rattle.lower.specs.Phases as ph };
 
 /// A scope block's kind (`specs.Kind`).
 #[derive(Clone, Copy)]
@@ -454,14 +457,59 @@ pub fn source(e: Expr) -> Expr
     macros::prepare(e)
 }
 
-/// The parser's tree prepared for source lowering, also for a prefix before a parse error.
+/// The parser's tree prepared for source lowering (`ExpanderPhase::run`), also for a prefix before a parse
+/// error.
 pub fn to_expr(src: &[u8], nodes: &[syntax::tree::Node]) -> Option<Expr>
     requires { (length src.now < 2 ^ 60) × (vd.leaf_span nodes.now ≤ length src.now) }
     ensures { result ≡ ds.to_expr src.now nodes.now }
 {
     match ast::to_expr(src, nodes) {
-        Some(e) => Some(source(e)),
+        Some(e) => Some(ExpanderPhase::run(e).into_expr()),
         None => None,
+    }
+}
+
+/// A tree that `ExpanderPhase::run` made (`ph.Expanded`, which is `Expr`): what `LowererPhase::run` takes
+/// (#4054, layer 2). Outside this crate only `ExpanderPhase::run` makes one. Inside it, `within` also
+/// does, for a statement taken from a program the parse boundary already expanded (`to_expr`), until the
+/// runner carries `Expanded` itself.
+#[derive(Drop)]
+pub struct Expanded {
+    expr: Expr,
+}
+
+impl Model for Expanded {
+    ghost Value = { ph.Expanded };
+    ghost Expanded = { λ expr. expr };
+}
+
+impl Expanded {
+    /// A statement of a program `to_expr` expanded, as the expanded tree it is.
+    pub(crate) fn within(e: Expr) -> Expanded
+        ensures { result ≡ e }
+    {
+        Expanded { expr: e }
+    }
+
+    /// The tree.
+    pub fn into_expr(self) -> Expr
+        ensures { result ≡ self }
+    {
+        let Expanded { expr } = self;
+        expr
+    }
+}
+
+/// ADR 0013's `ExpanderPhase` (`ph.expander`): the source step (`source`, #2265). The module step,
+/// `in_module`, is still applied per statement by the drivers that run a module's source.
+pub struct ExpanderPhase;
+
+impl ExpanderPhase {
+    /// A parsed tree expanded.
+    pub fn run(e: Expr) -> Expanded
+        ensures { result ≡ ph.expander e }
+    {
+        Expanded { expr: source(e) }
     }
 }
 
@@ -8661,29 +8709,25 @@ pub fn tree_run_on(src: &[u8], b: eval::listed::Listed) -> Option<(base::values:
     }
 }
 
-/// `reval`'s run of a program's first statement under a binding, from the process `p`, for tests
-/// and drivers that compare it with lowering's: its outcome (none out of fuel) and the events it told. None
-/// if resolution reports an error.
-pub fn reval_run_on(src: &[u8], p: eval::process::Process, b: eval::listed::Listed) -> Option<(Option<base::values::Outcome>, Vec<eval::process::Event>)> {
+/// `reval`'s run of a program's first statement under a binding that heard nothing yet, from the process `p`, for tests
+/// and drivers that compare it with lowering's: its outcome (none out of fuel) and the process's events. The binding
+/// hears those that `p` holds first, so they take the first replies, as under the machine. None if resolution reports
+/// an error.
+pub fn reval_run_on(src: &[u8], p: eval::process::Process, b: eval::listed::Listed) -> Option<(Option<base::values::Outcome>, Vec<eval::process::Event>)>
+    requires { ls.Listed.events b ≡ [] }
+{
     let Some((names, res)) = resolve_first(src) else { return None };
-    let mut locals = Vec::new();
-    for _ in &names {
-        locals.push(None);
-    }
-    let ctx = reval::RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: base::values::Value::Nothing, ssa: Vec::new(), caught: None };
-    let at = eval::store::newest(&p);
-    let mut st = reval::RState { locals, process: p, at, binding: b };
-    let o = match reval::reval(semantics::testing().fuel, &ctx, res, &mut st) {
+    let eval::listed::Listed { replies, asks, .. } = b;
+    let binding = eval::listed::Listed::new(replies, Vec::new());
+    let foreign = eval::listed::Listed::new(Vec::new(), asks);
+    let (flow, process, _, _) = reval::reval_under(semantics::testing().fuel, names, res, p, binding, foreign);
+    let o = match flow {
         reval::Flow::Val(v) => Some(base::values::Outcome::Ok(v)),
         reval::Flow::Stop(reval::Stop::Returned(v)) => Some(base::values::Outcome::Ok(v)),
         reval::Flow::Stop(reval::Stop::Threw(y)) => Some(base::values::Outcome::Thrown(y)),
         _ => None,
     };
-    let reval::RState { process, binding, .. } = st;
-    let mut es = binding.events;
-    let mut since = process.trace;
-    es.append(&mut since);
-    Some((o, es))
+    Some((o, process.trace))
 }
 
 /// The expressions that `$` splices into a quoted one, the latest first, after `out` (`ds.splices`, #4016).
