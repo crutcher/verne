@@ -8,17 +8,17 @@ use check::{check_kept_pure, Choices, Config, Property};
 use lower_testing::{definition, program, statement};
 use eval::eval_ir::{eval_ir, run_ir, s_eval_ir_under, Run};
 use eval::process::{global_of, start, untyped, BindingKind, Event, Global, Process, Stream};
-use eval::binding::{Binding, Env as Host, Wrote};
-use eval::foreign::Reply;
+use eval::binding::{Binding, Env as Host, Failing, Wrote};
+use eval::foreign::{Refusing, Reply};
 use eval::listed::Listed;
 
 ghost { use Rattle.eval.specs.Binding as bd };
 ghost { use Rattle.eval.specs.Listed as ls };
-use eval::store::{bodies_of, defs_of, globals_of, newest};
+use eval::store::{bodies_of, defs_of, globals_of};
 use expect::{elements_are, eq, is_empty, note, quoted, Show, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
-use lower::reval::{reval, Flow, RCtx, RState, Stop};
+use lower::reval::{reval_under, Flow, Stop};
 use lower::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, reval_run_on, tree_run, tree_run_on};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
@@ -1233,8 +1233,23 @@ fn piped(mask: u64) -> Listed
     Listed::new(replies, vec![Reply::Number(71), Reply::Number(69)])
 }
 
+/// How a run of `reval` ended; none if it ran out of fuel, or left a loop that isn't there.
+fn ended(flow: Flow<Value>) -> Option<Outcome> {
+    match flow {
+        Flow::Val(v) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
+        _ => None,
+    }
+}
+
 /// The same under one binding, `piped(mask)`, for `reval` and for the machine.
 fn reval_agrees_under(src: &[u8], mask: u64, why: &mut Text) -> bool {
+    reval_agrees_from(src, start(), mask, why)
+}
+
+/// The same from the process `p`, whose events both bindings hear first, so that they take the first replies (#3852).
+fn reval_agrees_from(src: &[u8], p: Process, mask: u64, why: &mut Text) -> bool {
     // A splat (#2084) lowers to `Core._apply_iterate`, which `reval` doesn't run: `Refine`'s `Supp` leaves
     // it out, as it does `Core.#new` (#2451 would add it).
     if has_splat(src) {
@@ -1243,42 +1258,20 @@ fn reval_agrees_under(src: &[u8], mask: u64, why: &mut Text) -> bool {
     let Some(ci) = lower_first(src) else { return true };
     let Some((names, res)) = resolve_first(src) else { return true };
     let mut host = Host { semantics: semantics::profile::testing(), binding: piped(mask), foreign: piped(mask) };
-    let (run, lowered) = s_eval_ir_under(10000, &xir::embed(ci), start(), &mut host);
-    let mut locals = Vec::new();
-    for _ in names.iter() {
-        locals.push(None);
-    }
-    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let p = start();
-    let at = newest(&p);
-    let mut st = RState { locals, process: p, at, binding: piped(mask) };
-    let flow = reval(10000, &ctx, res, &mut st);
-    let tree: Option<Outcome> = match flow {
-        Flow::Val(v) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
-        _ => None,
-    };
+    let (run, lowered) = s_eval_ir_under(10000, &xir::embed(ci), p.clone(), &mut host);
+    let (flow, process, binding, _) = reval_under(10000, names, res, p, piped(mask), piped(mask));
+    let tree = ended(flow);
     let code: Option<Outcome> = match run {
         Run::Finished(o) => Some(o),
         Run::OutOfFuel => None,
     };
     match (code, tree) {
         (Some(a), Some(b)) => {
-            let globals = same_globals(&lowered, &st.process);
-            verify_that_why!(why, a, eq(b)) && verify_that_why!(why, globals, eq(true)) && verify_that_why!(why, host.binding.events, eq(events_of(st)))
+            let globals = same_globals(&lowered, &process);
+            verify_that_why!(why, a, eq(b)) && verify_that_why!(why, globals, eq(true)) && verify_that_why!(why, host.binding.events, eq(binding.events)) && verify_that_why!(why, host.binding.events, eq(process.trace))
         }
         _ => true,
     }
-}
-
-/// The events of a run of `reval`: those its binding was told, and any since (declarations tell none).
-fn events_of(st: RState) -> Vec<Event> {
-    let RState { process, binding, .. } = st;
-    let mut es = binding.events;
-    let mut last = process.trace;
-    es.append(&mut last);
-    es
 }
 
 struct RevalAgrees;
@@ -1303,20 +1296,8 @@ impl Property for RevalAgrees {
 /// process without Base's source; from Base's process the lowered code runs rc1's methods.
 fn reval_outcome(src: &[u8]) -> Option<Outcome> {
     let Some((names, res)) = resolve_first(src) else { return None };
-    let mut locals = Vec::new();
-    for _ in names.iter() {
-        locals.push(None);
-    }
-    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let p = start();
-    let at = newest(&p);
-    let mut st = RState { locals, process: p, at, binding: Listed::new(Vec::new(), Vec::new()) };
-    match reval(10000, &ctx, res, &mut st) {
-        Flow::Val(v) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
-        _ => None,
-    }
+    let (flow, _, _, _) = reval_under(10000, names, res, start(), Vec::new(), Refusing { next: 0 });
+    ended(flow)
 }
 
 #[test]
@@ -1435,24 +1416,83 @@ fn the_trees_run_under_a_broken_pipe() -> u8
 /// `reval` of a program's first statement: how it ended (none if out of fuel) and what it printed.
 fn reval_first(src: &[u8]) -> Option<(Option<Outcome>, Vec<u8>)> {
     let Some((names, res)) = resolve_first(src) else { return None };
-    let mut locals = Vec::new();
-    for _ in names.iter() {
-        locals.push(None);
-    }
-    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let p = start();
-    let at = newest(&p);
-    let mut st = RState { locals, process: p, at, binding: Listed::new(Vec::new(), Vec::new()) };
-    let flow = reval(10000, &ctx, res, &mut st);
-    let ended: Option<Outcome> = match flow {
-        Flow::Val(v) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
-        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
-        _ => None,
-    };
-    st.process.trace = Vec::new();
-    core::mem::swap(&mut st.process.trace, &mut st.binding.events);
-    Some((ended, stdout(&st.process)))
+    let (flow, process, _, _) = reval_under(10000, names, res, start(), Vec::new(), Refusing { next: 0 });
+    Some((ended(flow), stdout(&process)))
+}
+
+/// `reval` under bindings of a host (#3852): each write goes to the binding as it happens, and its reply is heeded there
+/// and then. Under one that writes everything both are told; under one whose stdout fails the first ends the program, so
+/// the second is never told. The process's trace is what the binding was told.
+#[test]
+#[partial]
+fn reval_runs_under_any_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let src = b"begin\nprint(1)\nprint(2)\ntrue\nend\n";
+        let one = Event::Write(Stream::Stdout, b"1".to_vec());
+        let two = Event::Write(Stream::Stdout, b"2".to_vec());
+        let Some((names, res)) = resolve_first(src) else { expect_that_pure!(log, false, eq(true)); return Ok(()) };
+        let (flow, p, heard, foreign) = reval_under(100, names, res, start(), Vec::new(), Refusing { next: 7 });
+        expect_that_pure!(log, ended(flow), eq(Some(Outcome::Ok(Value::Bool(true)))));
+        expect_that_pure!(log, p.trace, eq(vec![one.clone(), two.clone()]));
+        expect_that_pure!(log, heard, eq(vec![one.clone(), two]));
+        expect_that_pure!(log, foreign.next, eq(7));
+
+        let Some((names, res)) = resolve_first(src) else { expect_that_pure!(log, false, eq(true)); return Ok(()) };
+        let (flow, p, failing, _) = reval_under(100, names, res, start(), Failing::new(Stream::Stdout, 4294967264), Refusing { next: 0 });
+        expect_that_pure!(log, ended(flow), eq(Some(broken())));
+        expect_that_pure!(log, p.trace, eq(vec![one.clone()]));
+        expect_that_pure!(log, failing.events, eq(vec![one]));
+        Ok(())
+    }).finish()
+}
+
+/// A process that has written "a" and "b" to stdout.
+fn printed_ab() -> Process {
+    let mut p = start();
+    p.trace.push(Event::Write(Stream::Stdout, b"a".to_vec()));
+    p.trace.push(Event::Write(Stream::Stdout, b"b".to_vec()));
+    p
+}
+
+/// A process that holds events already (#3852): the binding hears them before the run, so they take the first replies and
+/// the program's first write the one after them, for `reval` as for the machine.
+#[test]
+#[partial]
+fn reval_hears_the_process_first() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let src: &[u8] = b"begin\nprint(1)\nprint(2)\n3\nend\n";
+        // The process's two events, then the program's: the third reply is its first write's.
+        for (mask, ends, out) in [
+            (0u64, Outcome::Ok(Value::Int(3)), b"ab12".to_vec()),
+            (3, Outcome::Ok(Value::Int(3)), b"ab12".to_vec()),
+            (4, broken(), b"ab1".to_vec()),
+            (8, broken(), b"ab12".to_vec()),
+        ] {
+            let mut why = Text::new();
+            let agrees = reval_agrees_from(src, printed_ab(), mask, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+            let ran = match reval_run_on(src, printed_ab(), piped(mask)) {
+                Some((o, es)) => {
+                    let mut printed = Vec::new();
+                    eval::process::stdout_of(&es, &mut printed);
+                    Some((o, printed))
+                }
+                None => None,
+            };
+            expect_that_pure!(log, ran, eq(Some((Some(ends), out))));
+        }
+        Ok(())
+    }).finish()
 }
 
 /// `try` (#1637, #2091): `reval`'s handlers print what rc1 prints: a catch block runs on a throw a program
