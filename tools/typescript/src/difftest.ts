@@ -346,8 +346,44 @@ export interface Counts {
 
 export type Tally = Map<string, Counts>;
 
-/** What a run has counted: refusals for the summary, and the tally while it is on. */
-export const counted = { refused: 0, tally: null as Tally | null };
+/** How many of an operation's cases one of the evaluators behind its answer ran, and how many it refused. */
+export interface Part {
+  op: string;
+  name: string;
+  ran: number;
+  refused: number;
+}
+
+/** What a run has counted: refusals for the summary, those of each evaluator behind an answer, and the tally while it is on. */
+export const counted = { refused: 0, parts: [] as Part[], tally: null as Tally | null };
+
+/**
+ * A driver's answer without its bar. An answer that several evaluators had to agree on may end in ` | NAME ran` or
+ * ` | NAME refused`, a pair for each: one that refuses is out of the comparison, so it is counted (#3852).
+ */
+export function withoutParts(op: string, answer: string): string {
+  const m = /^(.*) \|((?: [a-z]+ (?:ran|refused))+)$/.exec(answer);
+  if (m === null) return answer;
+  const words = (m[2] as string).trim().split(" ");
+  for (let i = 0; i < words.length; i += 2) {
+    const name = words[i] as string;
+    let part = counted.parts.find((p) => p.op === op && p.name === name);
+    if (part === undefined) {
+      part = { op, name, ran: 0, refused: 0 };
+      counted.parts.push(part);
+    }
+    if (words[i + 1] === "ran") part.ran++;
+    else part.refused++;
+  }
+  return m[1] as string;
+}
+
+/** What the summary says of them: `; live: reval refused 0 of 20, eval refused 15 of 20`, or nothing. */
+export function showParts(parts: Part[]): string {
+  return [...new Set(parts.map((p) => p.op))]
+    .map((op) => `; ${op}: ` + parts.filter((p) => p.op === op).map((p) => `${p.name} refused ${p.refused} of ${p.ran + p.refused}`).join(", "))
+    .join("");
+}
 
 /**
  * For each case, its verdict from the two sides' answers. A driver's `refused` agrees with any answer:
@@ -355,7 +391,8 @@ export const counted = { refused: 0, tally: null as Tally | null };
  * in `MAY_REFUSE` that stops at `Unsupported`, if what it printed first is what Julia did. Julia's `open`
  * agrees with any answer too: it marks a question Julia leaves undetermined (#1230).
  */
-export function verdicts(lines: string[], got: string[], want: string[]): Verdict[] {
+export function verdicts(lines: string[], answers: string[], want: string[]): Verdict[] {
+  const got = answers.map((answer, i) => withoutParts(opOf(lines[i] ?? ""), answer));
   if (got.length !== lines.length || want.length !== lines.length) {
     fail(`error: ${lines.length} cases gave ${got.length} answers from the driver and ${want.length} from Julia`);
   }
@@ -844,7 +881,8 @@ export async function main(argv: string[]): Promise<number> {
       `${args.crate}: ${old.length} regressions and ${fresh.length} generated cases (seed ${args.seed}): ` +
         `${total - badOld.length - badNew.length - slowCases.length} agree, ${badOld.length + badNew.length} differ` +
         (slowCases.length ? `, ${slowCases.length} too slow (over ${formatG(args.caseTimeout)} s)` : "") +
-        (counted.refused ? ` (${counted.refused} of those agreeing refused)` : "");
+        (counted.refused ? ` (${counted.refused} of those agreeing refused)` : "") +
+        showParts(counted.parts);
     print(summary);
     if (key !== null && badOld.length + badNew.length + slowCases.length === 0) record(`difftest-${args.crate}`, key, headCommit(), summary);
     if (tally !== null) {
