@@ -25,9 +25,9 @@ A leaf cache of its answers (#352), keyed by the call's type and world, gives a 
 The world frame (#2111): an entry born after world `w`, appended as `define` appends it, changes no
 dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` survives later definitions.
 
-The function frame (#3782): an entry that a call misses by its function or its number of arguments
-changes no dispatch of that call, in any world. A bound of its `where` can't change that, as no bound is
-read (`types`' `shape_out`).
+The function frame (#3782): an entry that a call misses by its function, its number of arguments, or an
+argument outside its type or its variable's upper bound changes no dispatch of that call, in any
+world. Such a type or bound is closed or a type name's, like `Ptr`. The other bounds of its `where` can't change that (`types`' `shape_out`).
 
 - **Done:** the spec, the code proved equal to it, and the three claims (#640, layer 3a); the
   difftest against Julia's method tables (layer 3b).
@@ -135,15 +135,21 @@ pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them
 |---|---|---|
 | old, with a closed signature | `Lift.keep-closed` | nothing beyond `Grown` |
 | old, missed by the call | `Lift.keep-missed` | `missed` is `true` in the old program |
-| old, `f(x::T) where {L <: T <: U}`, and it applies | `Positive.keep` | nominal callee and argument, closed bounds, the argument strictly above `L` |
+| old, `f(x::T) where {L <: T <: U}`, and it applies | `Positive.keep` | nominal callee, a firm argument (`firm`: no union in it, so a tuple counts), closed bounds, the argument strictly above `L` |
 | new, missed by the call | `Lift.add-missed` | `missed` is `true` in the new program |
 
-- `missed` is `misses` of `Frame`: the call has another function or another number of arguments. It is computed, and
-  no bound is read. `Miss.misses-more` carries it from the old program to every larger one, whatever the bounds are.
-- `Pick.single` takes a call with one applicable method, and `Pick.frame` one with several. `frame` also needs that the
+- `missed` is `misses` of `Frame`: the call has another function, another number of arguments, or an argument outside
+  its type or its variable's upper bound, where that is closed or a type name's, like `Ptr`. It is computed.
+  `Miss.misses-more` carries it from the old program to every larger one, whatever the other bounds are.
+- `Pick.single` takes a call with one applicable method, and `Compare.several` one with several, if each two of them
+  are closed and one is below the other (`chain`, computed once). `Pick.frame` is the general form: it needs that the
   applicable methods compare as before.
 - `Examples.kept` and `Examples.open-kept` use all of it: a call of `f` keeps its method after
   `k(x::T) where {T <: B}`, whose bound is itself a `where` type.
+- `Overloads.kept` and `Overloads.open-kept` do it for one function: `f((q,))` keeps its method, the first of
+  `f(x::Tuple{Q})` and `f(x)`, after `f(x::T) where {T <: Q}` and `f(x::T) where {T <: P}`, `P` a type name; and
+  `f(x::T) where T` does after the first of them.
 
-**Open:** a new method of the same function with the same number of arguments, and an old open method that applies and
+**Open:** a new method that misses the call only by the parameters of a type, as `Vector{T}` where both are vectors,
+or at `::Type{T}`; two applicable methods of which neither is below the other, or one is open; and an old open method that applies and
 isn't of the form above.
