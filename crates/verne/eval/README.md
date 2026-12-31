@@ -568,6 +568,24 @@ A reading of a global stays right while the process grows, for a process with a 
 | `Quiet`, `Kept`, `SameRec` | No `using`, no `export` and no change of Base's own bindings between the two. |
 | `settled` | Where a read ends at `r` at a version of the first process, it ends there in the second, or the name has a partition made since that rc2 backdates to that version, and the read is refused (R4126). |
 
+## Exported lemmas (`lemmas/GlobalRun.antt`, `lemmas/LaterRun.antt`, #4386)
+
+What a run does to the bindings of Main, Base and the user modules, through any binding, at every call depth and
+fuel, with throws caught on the way: `Rattle.eval.specs.Lemmas.GlobalRun` is the walk over the statements, for any
+relation between processes, and `Rattle.eval.specs.Lemmas.LaterRun` its uses.
+
+| Name | Says |
+|---|---|
+| `look`, `Rule R A` | What a relation `R` needs: it is a preorder, it holds where the version, the bindings and the running module stay, and where only the version moves, and it holds of the four writers a statement uses (`module_assign`, `module_declare`, `module_define_const`, `module_set_kind`), for the names that `A` allows in a module. |
+| `StmtOk`, `CallOk`, `Names`, `FunctionOk`, `AnyHere` | What a statement can bind from a machine, allowed by `A`: the name in its text, a call's module and symbol, the function of Base's that a method declared for an import makes first, and for a struct filled any name of the running module. |
+| `rule-s_step`, `rule-step` | A statement's step is in `R`; and with its telling, the callee it enters or the question it asks, its value's delivery and a throw caught. |
+| `BodyOk`, `BodiesOk`, `rule-run` | **So is a run**, from any statement, at every end. |
+| `run-later`, `run-past`, `start-dated`, `start-opened` | A run ends in a `Later` process, and a `Past` one, whatever its code; a new process is one to start from. |
+| `run-equal` | `EqualReadings`'s `EqualAt` for the two sides of a run. |
+| `OffBase`, `run-quiet`, `run-settled` | A run whose statements bind nothing in Base is `Quiet`, so a reading made before it stays right after it (`settled`). |
+| `touches`, `Spares`, `run-leaves` | A run whose statements can't bind `x` in a module leaves that `binding`: its partitions and its value (`binding-parts`, `binding-find`, `binding-look`). |
+| `text_spares`, `text-ok`, `text-leaves`, `text-offers` | The same from the text, for Main and every user module, and for what the modules in use give of `x`. A step that takes its name from a value counts as one that can bind it. |
+
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
 The order-only binding can't tell a run's versions from the run's versions renamed:
