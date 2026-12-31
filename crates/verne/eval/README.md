@@ -258,6 +258,7 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 | `blind-took` | Taking a foreign reply (`took`, #3378) reads the definitions and the heap and writes the heap: blind to the trace. |
 | `blind-catch`, `blind-caught`, `under-after`, `unwind-after`, `raise-after` | A catch, and a throw's way down the callers, don't see the trace (RFC 02). |
 | `BlindRunner`, `blind-run_called`, `blind-run_control`, `blind-step_with`, `blind-run_from_with`, `blind-runner` | The recursion is blind to `after t` too: a step with any blind runner, a run whose runners all are, and its own runner at every depth and fuel. |
+| `run_from_with-after`, `eval_ir_under-after`, `eval_ir_in_under-after`, `run_alone-after`, `eval_ir-after`, `eval_ir_in-after` | So are the recursion's roots, through any binding and with or without bodies: from a process with events `t` before its own, the same result and binding's state, and `t` before the process left. Lower's statements are blind through these, with no agreement with the machine. |
 | `after_m-after_m`, `quiet_m-after`, `quiet_m-quiet`, `run_from_with-quiet`, `step_with-quiet` | A machine is its events before its quiet self (`quiet_m`), so the recursion from it is the recursion from the quiet machine with those events in front: why it can hand each step's events to a binding and go on. |
 
 ## Exported lemmas (`lemmas/Telling.antt`, `lemmas/Hearing.antt`, #3370)
