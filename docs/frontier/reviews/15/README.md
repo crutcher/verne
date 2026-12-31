@@ -196,13 +196,17 @@ f(n) = n == 0 ? 0 : f(n - 1)
   log and not the first one's.
 - **Two ways.** The step proof carries along "new cells go beyond all that the input had", as #3963 does inside one loop
   (*read*). Or the joined map is found afterwards from the finite log: keep what's used, and move the rest up.
-- **Result: both ways are proved** over the evaluator (on a branch whose tests still wait for their turn; #4044). The rule needs
-  one inequality: the output's next cell goes at least to where the input's next cell will be. To carry it along takes about 30
-  lines for a pass that has it at hand; to find it in the log takes 54 and a proof about what the log names. If a log may name
-  cells that don't exist, two logs can each fit a map and have no common one.
+- **Result: both ways are proved** over the evaluator (on a branch where the crate's tests haven't run yet; #4044). The rule
+  needs one inequality: the output's next cell goes at least to where the input's next cell will be. A step proof that has it at
+  hand gives it directly; for #3963's loop that's 25 to 45 lines, by our guess. To find it in the log takes 54 lines, once for
+  all passes, and for each pass a proof about what its log names. If a log may name cells that don't exist, two logs can each
+  fit a map and have no common one.
+- **Two whole commands are proved with it,** the pair of #4040, part 2: the first drops an unused cell and answers 7, the second
+  prints 8 once and then 7 for ever. The cut may fall anywhere, and a lost 8 is noticed. A write that fails and a first command
+  that throws are proved, too.
 - **The way back needs the way there.** "The output ended, so the input ended" gives no related states. So one takes the input's
-  end, goes forward from it, and plays both first commands again with the larger limits. The second command's proof has to allow
-  the depth that the first one needed.
+  end, goes forward from it, and plays both first commands again with the larger limits. That they do the same again is a
+  premise, proved for this example only. The second command's proof has to allow the depth that the first one needed.
 - **To check a join, one number for each dropped cell is enough** (*toy*): the place i with f(i−1) < h < f(i). Then no number of
   the output goes to h, now or later. That's two looks at the map instead of a proof about all numbers.
 - **Also.** A map made from a finished record is good for that record. It mustn't be used to go on with the run.
@@ -258,10 +262,14 @@ f(n) = n == 0 ? 0 : f(n - 1)
   table holds the signature of `f()` already, the input's doesn't. If the program now defines `f()`, its signature has number 1
   on both sides; if it defines `f(x)`, 1 in the input and 2 in the output. So the map can only be chosen once the call is known:
   it grows (decision 7).
+- **With a map that grows it's proved** for `define_defs` (outside the build). The two tables match and hold no type twice, the
+  arguments match, and each side has room for two more types. Then the tables match afterwards, both sides agree on whether it
+  worked, and no old pair is lost.
 - **Three ways.** Allow only calls that make no new type. Or make the dropped types anyway. Or carry a map.
-- **Not known.** How often the first way would do in real programs. What the walk through subtyping costs. Whether a longer
-  table can make a search give up that succeeded before. A map of types says nothing about size: a number may fit into its
-  machine word in one run and not in the other, and a longer table is searched longer. One test at the limit of the word.
+- **Not known.** Whether a run keeps these premises from its start through many definitions, and what a call finds in the two
+  new tables. How often the first way would do in real programs. What the walk through subtyping costs. Whether a longer table
+  can make a search give up that succeeded before. A map of types says nothing about size: a number may fit into its machine
+  word in one run and not in the other, and a longer table is searched longer. One test at the limit of the word.
 - **Smallest experiment.** Count, over the conformance programs, how many calls that could be folded make a type that wasn't
   there.
 - **Depends on.** #4008, which is this entry.
@@ -1474,9 +1482,9 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 
 - **Gives.** Versions, types, cells and "agree on what is read" (#3918) go through `eval` once and not four times.
 - **Relation.** A parameter: what has to hold at a number of each kind.
-- **A first try with types** (*ran*, on the first 40 lemmas of the walk for versions): 36 came out by the script, five of which
-  move nothing, three by hand, and one is false for a map that's fixed beforehand (12). 34 came out with the same recipe for
-  versions and for types.
+- **A first try with types** (*ran*, on the first 40 lemmas of the walk for versions): 37 came out by the script, five of which
+  move nothing, two by hand, and one is false for a map that's fixed beforehand (12). 35 came out with the same recipe for
+  versions and for types, 15 of them with the same proof to the letter. Eleven helper laws were written by hand first.
 - **Not known.** How much is really common. Going through the statements is. Three operations differ each time: `typeof`, `===`
   and `new`.
 - **Smallest experiment.** These three for versions and for types, from one statement of the lemma. If they come out, go on; if
@@ -1486,7 +1494,8 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 ### 80. The script that writes it — *first steps*
 
 - **Gives.** A new function in `eval` doesn't cost a morning in the walk.
-- **Result** (*ran*, outside the build, each lemma by itself; the check with all of them put in together is still open):
+- **Result** (*ran*, outside the build). AnTT accepts each lemma by itself, and also all four files with the 333 proofs put in
+  and the rest by hand:
 
 | File of the walk for versions | Lemmas | Accepted | With the script's own statement |
 |---|---|---|---|
@@ -1496,8 +1505,11 @@ Verne has no tasks yet. RFC 14 (#3022) has the stages. Here is what proofs about
 | `EquivariantRun` | 30 | 15 | 15 |
 
 - **What helped.** Not splitting cases: 209 attempts, no lemma more. Deeper hints gave 24, and names with their module 19.
-- **What it costs.** The 313 proofs found first took 198 seconds, the same ones by hand 81. One went from 12 ms to 40 seconds.
-  So a proof by hand stays where it's cheaper, and a function that only passes on its arguments uses the earlier lemma directly.
+- **What it costs.** With all 333, the lemmas of the four files take 2.6 times the checker's steps (35.0 million, by hand 13.6).
+  One went from 1,580 steps to 5.4 million. Only 75 cost no more than by hand.
+- **How to choose.** Sort by the difference in steps, and take proofs from the cheap end as long as the sum isn't above the old
+  one. That keeps 305, 291 of them with the script's own statement, at 13.5 million steps. A function that only passes on its
+  arguments uses the earlier lemma directly.
 - **What stays by hand.** The law for one step, the induction over a run, and the table that says which argument is a version.
   That table was made with the existing walk in view.
 - **Smallest experiment.** #4038.
