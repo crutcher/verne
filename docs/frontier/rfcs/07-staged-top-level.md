@@ -1,8 +1,9 @@
 # RFC 07: Which definitions each step of a file sees
 
 > **Adopted by the maintainer on 2026-12-27.** Decision 1 departs from Julia 1.14 as [case 0017][case] of ADR 0001.
-> Third version, against `main` at `e287c9f27`; what it says of globals and world numbers is as of `4d69d33fc`. It
-> replaces [the first][v1] and [the second][v2]. Tracking issue: #948.
+> Third version, against `main` at `e287c9f27`; what it says of globals and world numbers is as of `4d69d33fc`, and
+> what `main` has of `include` and of annotation macros as of `4e9264474`. It replaces [the first][v1] and
+> [the second][v2]. Tracking issue: #948.
 
 *Julia means 1.14.0-rc2; the examples give the same on rc1. **Proved**: accepted by AnTT, without holes, about our
 model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of definitions. It
@@ -106,19 +107,24 @@ and how `Base` itself starts.
   statement is still part of #2355.
 - **The top level is staged.** [`run_one`][runone] takes one statement, or the start or end of a module, and runs it
   in the process that the earlier ones left. A program's own `macro` definitions wait for #1448.
-- **[The loader goes by spelling][here].** A statement that is just `include("path")`, outside a `baremodule`, makes
-  the binary read the file (#2355). An alias, or a call inside a block, is an ordinary call: a user's method can run
-  there, but no file is read. And at top level the file is read even if the program gave the name another meaning
-  (#3029):
+- **[The loader checks the value of `include`][here]** (#3029). A statement that is just `include("path")` makes the
+  binary read the file (#2355) only if the name still holds the current module's own loader (`include_here`). If the
+  program gave the name another meaning, the statement is an ordinary call:
 
   ```julia
   const include = path -> println("mine: ", path)
   include("v2.jl")      # Julia prints  mine: v2.jl
   ```
 
-  Verne read the file on a build of 27 December. [The fix][fix] is built on a branch, and isn't on `main` yet.
-- **Annotation macros go by their spelling as well** (#3030), and a macro that fails in a method that nobody calls goes
-  unnoticed (#3064).
+  The conformance test [`multi/include_binding`][binding] has two such programs. Three things are still open in #2355.
+  An `include` that was imported from another module is refused, and so is a missing one. An alias, or a call inside a
+  block, is an ordinary call: a user's method can run there, but no file is read.
+- **Annotation macros go by what their name means** (row `lower.source-macros`, #3030). `@inbounds` is dropped only if
+  the name is `Base`'s in that module, and a name of unknown origin is refused. What an included file imports isn't
+  followed yet.
+- **A definition is refused if one of its macros can't be expanded,** also if nobody calls the method (row
+  `lower.method-expansion`, #3064). A macro that `Base` has and Verne can't expand yet stops the program only when it is
+  reached. The check doesn't foresee every error of an expansion.
 - **A new global** moves the running code to the newest world. In `x = (g(); f())` that happens after
   `g()` and before `f()`, in rc2 and [on `main`][place] (#3538). `main` has [one kind of global][kinds], as rc2
   does: a type, which is `Any` if none is given, and perhaps a value (#3728).
@@ -131,7 +137,7 @@ and how `Base` itself starts.
 ## Decisions
 
 1. **Every top-level statement is expanded in the newest world,** wherever it stands, also as a part of a returned
-   `toplevel`. This departs from 1.14, whose behaviour is a proven bug: #3060. It meets ADR 0001's four conditions in
+   `toplevel`. This departs from 1.14, whose behaviour is a proven bug: #3060. It meets ADR 0001's conditions 1 to 4 in
    [case 0017][case], and the repair is what the manual says. It is simpler too. #1448 builds it, with a test that holds
    rc2's answer beside ours.
 2. **Within one statement all macros share one world,** as in 1.14, also those in the code that a macro returns, because
@@ -158,7 +164,7 @@ global. Where Verne no longer has a name's old entry, it can refuse (code R1565,
 
 | Step | Done when |
 |---|---|
-| **1. Check the value of `include`**, #3029, in `lower/src/run.rt` | the example above prints `mine: v2.jl`, or is refused before any read |
+| **1. Check the value of `include`**, #3029, in `lower/src/run.rt` | on `main`: a file is read only for the module's own loader |
 | **2. `include` inside a statement,** #2355 | both spellings give their own answer in the block |
 | **3. `eval` of an `Expr`,** #2581 | a nested `eval` starts in the newest world, and the caller's world comes back |
 | **4. Macros,** #1448 | the first example prints `2 2` in the module and in the file, and `1 2` in the block |
@@ -184,9 +190,9 @@ Two of the ten hold rc2's answer to that row, and become the test of case 0017 w
 [modules]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/modules.md#the-layers
 [world]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/world-age.md?plain=1#L163
 [runone]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Run.antt#L375-L386
-[here]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Run.antt#L622-L646
+[here]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/specs/Run.antt#L640-L648
+[binding]: https://github.com/crutcher/verne/blob/4e9264474/tests/conformance/multi/include_binding/main.jl
 [joined]: https://github.com/crutcher/verne/issues/3087#issuecomment-8132833020
-[fix]: https://github.com/crutcher/verne/issues/3029#issuecomment-8171587802
 [place]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Lower.antt#L1279-L1291
 [rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md
 [catch]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L203-L224

@@ -1,0 +1,222 @@
+//! The `nothrow` table check through pinned calls (#3914, E4 layer 4c; `specs/Effects.antt`'s `nothrow_check`):
+//! `nothrow_check` accepts readings `rs` and bodies each of whose statements is calm, or a call of Main's global on
+//! literal arguments that a `calls_entry` reading of `rs` pins, under the body's cached defined slots. Every body
+//! then has `pinned_mark(w, rs)`'s `nothrow` with that table (`lemmas/Pinned.antt`, `pinned-sound`).
+//! `pinned_reads` is the search for `rs`, unproved: whatever it finds, the check decides.
+
+use eval::process::Process;
+use eval::store::defs_of;
+use eval::marks::reads_alike;
+use base::values::{same_bytes, Value};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::{Basis, Effect, Mark, Reading, Rely, XCode, XStmt};
+use crate::defined::{before, check};
+use crate::effects::calm;
+
+ghost { use Rattle.passes.specs.Effects as fx };
+ghost { use Rattle.passes.specs.Summary as su };
+ghost { use Rattle.eval.specs.Lemmas.Dispatching as dg };
+
+/// Whether two values are the same literal: `Int64`s, `Bool`s or `nothing`, alike (`fx.lit_eq`).
+fn lit_eq(a: &Value, c: &Value) -> bool
+    ensures { result ≡ fx.lit_eq a.now c.now }
+{
+    match a {
+        Value::Int(x) => match c {
+            Value::Int(y) => *x == *y,
+            _ => false,
+        },
+        Value::Bool(x) => match c {
+            Value::Bool(y) => *x == *y,
+            _ => false,
+        },
+        Value::Nothing => match c {
+            Value::Nothing => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether two lists of values are the same literals, in order (`fx.lits_eq`).
+fn lits_eq(vs: &[Value], ws: &[Value]) -> bool
+    ensures { result ≡ fx.lits_eq vs.now ws.now }
+{
+    match vs.split_first() {
+        None => match ws.split_first() {
+            None => true,
+            Some(_) => false,
+        },
+        Some((a, vr)) => match ws.split_first() {
+            None => false,
+            Some((c, wr)) => lit_eq(a, c) && lits_eq(vr, wr),
+        },
+    }
+}
+
+/// Whether reading `r` says that a call of Main's `n` on `vs` runs one entry (`fx.entry_read`).
+fn entry_read(n: &[u8], vs: &[Value], r: &Reading) -> bool
+    ensures { result ≡ fx.entry_read n.now vs.now r.now }
+{
+    match r {
+        Reading::CallsEntry(Module::Main, k, ws, _) => same_bytes(n, k) && lits_eq(vs, ws),
+        _ => false,
+    }
+}
+
+/// Whether one of readings `rs` does (`fx.reads_entry`).
+fn reads_entry(rs: &[Reading], n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ fx.reads_entry rs.now n.now vs.now }
+{
+    for r in rs {
+        if entry_read(n, vs, r) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The values of operands that are all literals; none where one isn't (eval's `literals`).
+fn literals(args: &[Operand]) -> Option<Vec<Value>>
+    ensures { result ≡ dg.literals args.now }
+{
+    match args.split_first() {
+        None => Some(Vec::new()),
+        Some((Operand::Literal(v), rest)) => match literals(rest) {
+            Some(vs) => {
+                let mut out = Vec::new();
+                out.push(v.clone());
+                out.extend_from_slice(&vs);
+                Some(out)
+            }
+            None => None,
+        },
+        Some(_) => None,
+    }
+}
+
+/// Whether a call (callee, then arguments) is pinned (`fx.pinned`): of Main's global on literal arguments that a
+/// `calls_entry` reading of `rs` names.
+fn pinned(rs: &[Reading], xs: &[Operand]) -> bool
+    ensures { result ≡ fx.pinned rs.now xs.now }
+{
+    match xs.split_first() {
+        Some((Operand::Global(Module::Main, n), args)) => match literals(args) {
+            Some(vs) => reads_entry(rs, n, &vs),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `st` is a pinned call, its value to the statement or to a slot (`fx.pinned_stmt`).
+fn pinned_stmt(rs: &[Reading], st: &XStmt) -> bool
+    ensures { result ≡ fx.pinned_stmt rs.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => pinned(rs, xs),
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs))) => pinned(rs, xs),
+        _ => false,
+    }
+}
+
+/// Whether `st` throws nothing a handler catches where `rs` holds: calm, or a pinned call (`fx.calm_in`).
+fn calm_in(rs: &[Reading], code: &[XStmt], d: &[usize], st: &XStmt) -> bool
+    ensures { result ≡ fx.calm_in rs.now code.now d.now st.now }
+{
+    calm(code, d, st) || pinned_stmt(rs, st)
+}
+
+/// Whether every statement of `code` is so with the slots `r` calls defined before it (`fx.all_calm_in`, from
+/// statement 1).
+fn all_calm_in(rs: &[Reading], r: &[Vec<usize>], code: &[XStmt]) -> bool
+    ensures { result ≡ fx.all_calm_in rs.now r.now code.now code.now 1 }
+{
+    let mut k: usize = 0;
+    while k < code.len() {
+        if !calm_in(rs, code, &before(r, k + 1), &code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether `r` is a certificate for `x` under which every statement is so (`fx.calm_body_in`).
+fn calm_body_in(rs: &[Reading], x: &XCode, r: &[Vec<usize>]) -> bool
+    ensures { result ≡ fx.calm_body_in rs.now x.now r.now }
+{
+    check(x, r) && all_calm_in(rs, r, &x.code)
+}
+
+/// Whether one body is so under its cached defined slots, none claimed when there are none.
+pub(crate) fn body_in(rs: &[Reading], x: &XCode) -> bool
+    ensures { result ≡ fx.calm_body_in rs.now x.now (fx.cached_slots x.now) }
+{
+    let none: Vec<Vec<usize>> = Vec::new();
+    match &x.facts.defined_slots {
+        Some(r) => calm_body_in(rs, x, r),
+        None => calm_body_in(rs, x, &none),
+    }
+}
+
+/// **The check** (`fx.nothrow_check`): every body's statements are calm or pinned calls under its cached defined
+/// slots. When it holds, every body of `bodies` has `pinned_mark(w, rs)` with that table.
+pub fn nothrow_check(rs: &[Reading], bodies: &[XCode]) -> bool
+    ensures { result ≡ fx.nothrow_check rs.now bodies.now }
+{
+    for x in bodies {
+        if !body_in(rs, x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The mark a checked table gives each of its bodies (`su.pinned_mark`).
+pub fn pinned_mark(w: u64, rs: Vec<Reading>) -> Mark
+    ensures { result ≡ su.pinned_mark w rs }
+{
+    Mark { basis: Basis::Linked, effects: vec![Effect::Nothrow], rely: Rely::Lawful, world: w, reads: rs }
+}
+
+/// The callee's name and the arguments' values of a statement that calls Main's global on literal arguments.
+fn pin_shape(st: &XStmt) -> Option<(Vec<u8>, Vec<Value>)> {
+    let xs = match st {
+        XStmt::Julia(Stmt::Call(xs)) => xs,
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs))) => xs,
+        _ => return None,
+    };
+    match xs.split_first() {
+        Some((Operand::Global(Module::Main, n), args)) => match literals(args) {
+            Some(vs) => Some((n.to_vec(), vs)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// **The search**: for each call of Main's global on literal arguments in `bodies`, a `calls_entry` reading of the
+/// first entry of `p`'s table that holds at world `w`, if one does. Nothing about it is proved: `nothrow_check`
+/// decides what it finds.
+pub fn pinned_reads(p: &Process, w: u64, bodies: &[XCode]) -> Vec<Reading> {
+    let entries = defs_of(p).table.len();
+    let mut out = Vec::new();
+    for x in bodies {
+        for st in &x.code {
+            if let Some((n, vs)) = pin_shape(st) {
+                let mut j: usize = 0;
+                while j < entries {
+                    let r = Reading::CallsEntry(Module::Main, n.clone(), vs.clone(), j);
+                    if reads_alike(p, w, &r) {
+                        out.push(r);
+                        j = entries;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}

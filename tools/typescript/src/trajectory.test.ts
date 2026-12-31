@@ -28,6 +28,8 @@ test("types: an upstream report's label says which; a log by type, or by number 
   expect(upstreamOf({ type: "Upstream report" }, [])).toBe("julia");
   expect(upstreamOf({ type: "Task" }, ["upstream-julia"])).toBeNull();
   expect(upstreamOf({ type: null }, ["upstream-julia"])).toBe("julia");
+  expect(upstreamOf({ type: null }, ["patched-julia", "repair:ready"])).toBe("julia");
+  expect(upstreamOf({ type: "Bug" }, ["upstream-julia", "claim:any"])).toBeNull();
   expect(upstreamOf({ type: null }, ["bug"])).toBeNull();
   expect(isLog({ number: 1500, type: "Log" })).toBe(true);
   expect(isLog({ number: 246, type: "Task" })).toBe(false);
@@ -594,4 +596,19 @@ test("stdlib reach: each stdlib package gets how far `using PKG` gets; the tests
   expect(() => view({ ...testsFile(), stdlib_reach: [{ pkg: "Dates", ran: 5, total: 4 }] })).toThrow("isn't {pkg, ran, total}");
   expect(() => view({ ...testsFile(), stdlib_reach: {} })).toThrow("stdlib_reach isn't a list");
   expect(view().tests.reach).toBeUndefined();
+});
+
+test("libraries and sets: the corpus's packages name their own sets, a library in several; each set its unmeasured", () => {
+  const pin = { version: "0.17.7", repo: "https://github.com/AlgebraicJulia/Catlab.jl.git", tree: "1".repeat(40), commit: "2".repeat(40) };
+  const cov = {
+    measured: "2026-12-30", verne: "v", julia: "j", julia_commit: "c", gaps: [],
+    roots: { packages: { module: "Main", packages: { Catlab: "registry", Tables: "registry" }, not_measured: { Gone: "no src/ at the pin" },
+      sets: { Catlab: ["algebraicjulia", "aj-core"], Tables: ["deps"], Gone: ["deps"] }, pins: { Catlab: pin } } },
+    files: [["packages", "Catlab", "packages/Catlab/src/Catlab.jl", 4, 3, []], ["packages", "Tables", "packages/Tables/src/Tables.jl", 2, 2, []]],
+  };
+  const v = libraryView(coverageView(cov, "2026-12-31"));
+  expect(v.sets.map((x: any) => [x.id, x.libraries, x.not_measured])).toEqual([
+    ["algebraicjulia", 1, {}], ["aj-core", 1, {}], ["deps", 1, { Gone: "no src/ at the pin" }]]);
+  expect(v.libraries.map((l: any) => [l.name, l.sets, l.module, l.pin ?? null])).toEqual([
+    ["Catlab", ["algebraicjulia", "aj-core"], "Main", pin], ["Tables", ["deps"], "Main", null]]);
 });

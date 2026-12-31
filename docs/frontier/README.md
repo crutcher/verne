@@ -84,7 +84,7 @@ Next is a gap that is already open:
 | [04](rfcs/04-reference-semantics-and-coverage.md) | One call semantics, so that the lowering theorem is about real runs (second version) | with #2813 | a lemma on fuel, then `reval`'s call step | a theorem about runs that nobody makes |
 | [05](rfcs/05-stage-b-types.md) | Stage B: the spec of `<:` is an algorithm; applied types before M8 | `Apply` before M8; spec shape before M9 | a SPEC amendment and a store node | a declarative development replaced at the first `sparams` failure |
 | [06](rfcs/06-inference-as-semantics.md) | Inference is part of the semantics: a specified partial function | before M8's `collect` | one interface plus refusal | M8/M9 collection specs with embedded rules, reopened later |
-| [07](rfcs/07-staged-top-level.md) | Which definitions each step of a file sees (third version) | `include` now (#3029); macros with #1448 | one check of a binding | a statement that means something else in a file than in a module |
+| [07](rfcs/07-staged-top-level.md) | Which definitions each step of a file sees (third version) | the check of `include` is on `main`; `include` inside a statement with #2355; macros with #1448 | one check of a binding, on `main` | a statement that means something else in a file than in a module |
 | [08](rfcs/08-fidelity-charter.md) | What "the same as Julia" means: fidelity contract, numerics as Julia source, version as data | before `sum` (M8); #793 now | a document, a harness flag, #793 rewritten | re-specifying reductions and math; an archaeology project per release |
 | [09](rfcs/09-foreign-surface-and-text.md) | The foreign surface: a ledger, Julia's `Char`, one Unicode crate, a regex subset | `Char` recorded in #744 now, binding at M8; the Unicode crate before #744's layer 3; the ledger when #101 starts | near zero | a `Value` change under every printer |
 | [10](rfcs/10-performance-runway.md) | When fast code may replace a stretch of a run (third version) | the lemma now; the rest after the language features | one file of proofs | a second description of Julia inside a compiler |
@@ -110,7 +110,7 @@ graph LR
 
 | When | What |
 |---|---|
-| **Now** (while #740 and M7 land) | RFC 04's fuel lemma, and its theorem with #2813; RFC 09's `Char` layout recorded in #744 and its Unicode crate (before #744's layer 3); RFC 08's #793 rewrite; RFC 07's first step (#3029); RFC 10's lemma (#2917) |
+| **Now** (while #740 and M7 land) | RFC 04's fuel lemma, and its theorem with #2813; RFC 09's `Char` layout recorded in #744 and its Unicode crate (before #744's layer 3); RFC 08's #793 rewrite; RFC 10's lemma (#2917) |
 | **Before M8's first layer** | RFC 01; RFC 02; RFC 03; RFC 05's `Apply`; RFC 06's refusal stage; RFC 08's profile (before `sum` exists) |
 | **Before M9/M10** | RFC 05's algorithmic spec and `Verdict` everywhere; RFC 08's drift harness |
 | **Before M11/M12** | RFC 07's staged top level; RFC 06 stage 1 |
@@ -172,5 +172,6 @@ Each is small, and none needs an RFC decision. Each has an issue draft, with its
 | Proofs about programs, published semantics | [programs.md](research/programs.md) | 01, 04, 11 |
 | Performance and a JIT path | [perf.md](research/perf.md) | 02, 03, 10 |
 | Proof engineering at scale | [proofeng.md](research/proofeng.md) | 02, 03, 04 |
+| Julia's annotations: claim, meaning or hint (#3949) | [annotations.md](research/annotations.md) | 12 |
 
 Probe scripts are in [research/probes/](research/probes/), by stream. [research/SOURCES.md](research/SOURCES.md) lists the papers the agents read and how to regenerate the outputs left out.

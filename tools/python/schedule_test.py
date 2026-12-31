@@ -196,10 +196,11 @@ class FakeProject:
         if "search(" in query:
             return {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None},
                                "nodes": [{"number": n} for n in sorted(self.thread)]}}
-        if "pullRequest(number" in query:
+        if re.search(r"\bp\d+: issueOrPullRequest", query):
             return {"repository": {f"p{n}": {"commits": {"nodes": [
                 {"commit": {"authoredDate": d}} for d in self.pr_commits.get(int(n), [])]}}
-                for n in re.findall(r"\bp(\d+): pullRequest", query)}}
+                if int(n) in self.pr_commits else {}
+                for n in re.findall(r"\bp(\d+): issueOrPullRequest", query)}}
         if "issueOrPullRequest" in query:
             return {"repository": {f"i{n}": self.node(int(n)) for n in re.findall(r"\bi(\d+): issueOrPullRequest", query)}}
         if "label(name" in query:
@@ -834,8 +835,9 @@ class ScheduleTest(unittest.TestCase):
         return schedule.parse_comment(body, "crutcher", id, at)
 
     def claimed(self, ref):
-        return schedule.claimed_comment(f"crutcher/{ref}", schedule.datetime.datetime(
-            2026, 12, 30, tzinfo=schedule.datetime.timezone.utc))
+        # The lease runs 30 days past now: a fixed date (it was 2026-12-30) let the hand-offs that
+        # tests place a day or so before now fall after it, once the clock passed it.
+        return schedule.claimed_comment(f"crutcher/{ref}", schedule.utcnow() + schedule.datetime.timedelta(days=30))
 
     def test_actuals_sum_each_claim_to_its_last_hand_off(self):
         a, b = self.claimed("aaaaaa"), self.claimed("bbbbbb")
@@ -1126,8 +1128,9 @@ class ScheduleTest(unittest.TestCase):
         fake, proj = self.use([(1, 10, "OPEN", {"type": "Upstream report", "labels": ["upstream-julia"]}),
                                (2, 20, "OPEN", {"labels": ["upstream-rattle"]}),
                                (3, 30, "OPEN", {"type": "Log"}),
-                               (4, 40, "OPEN", {"type": "Task"})])
-        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 4)
+                               (4, 40, "OPEN", {"labels": ["patched-julia", "repair:ready"]}),
+                               (5, 50, "OPEN", {"type": "Bug", "labels": ["upstream-julia", "claim:any"]})])
+        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 5)
 
     # ---- The work queue
 

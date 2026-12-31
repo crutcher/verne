@@ -1,0 +1,142 @@
+-- Marks against assumed callee summaries (E4 layer 2, #3914; option C of
+-- docs/design/effects-interprocedural.md). A summary is a list of rows, each a body and the mark claimed for
+-- it. A row's proof is relative to the summary: its facts at the body's places are kept by each statement,
+-- given that every call the body makes meets its own row (eval's `Meets`). A summary whose every row has
+-- such a proof is sound: each row's mark holds of its body, with no premise left (`summary-sound`). The
+-- induction on call depth is eval's `lift`, so recursion and mutual recursion need nothing extra.
+--
+-- - `RowStart`: the start of a run of a row's body that claims effect `e`, under a binding in the row's
+--   regime (`R`, the regime condition of the binding the effect is stated through).
+-- - `RowSteps`: a row's proof, by facts `I`: they hold at the start, every end they reach meets `Q` (no fuel,
+--   no statement), a call at depth 0 does, and each statement keeps them, given a runner that meets the rows.
+-- - `TableAt`: every row that claims `e` has its proof; `TableFor` states it through the binding each effect
+--   is stated through (eval's binding, or the recording one), and `SummarySound` for every effect, with the
+--   program's bodies `bs` fixed: a row that calls the program's methods holds only with the bodies it was
+--   checked against (`MarkSoundIn`).
+--
+-- Rows hold of cut runs, so no effect here says a run ends: `f(x) = f(x)` vouches for itself, which is
+-- sound for these effects, and no row for termination is stated until something counts down (napes,
+-- #3914). The checker that discharges a summary and the search that makes one are the next layer.
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.Path use ◌≡◌
+from std.Option use Option, some, none
+from Rattle.base.specs use thrown, stack_overflow, unsupported
+from Rattle.xir.specs use XCode, XStmt, Mark, Effect, Rely, nothrow, quiet, effect_free, heap_kept, footprint, world_stable, handlers_kept
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Answers, Machine, Result, finished, out_of_fuel, stmt_at, step_with, caught, flown
+from Rattle.eval.specs.Interaction use Exchange, recorded
+from Rattle.eval.specs.Effects use Post, InRegime, NoThrow, Quiet, EffectFree, Footprint, WorldStable
+from Rattle.eval.specs.Lemmas.Effects use HeapKept, HandlersKept, Anchored
+from Rattle.eval.specs.Lemmas.Lift use After, Meets
+from Rattle.passes.specs use In
+from Rattle.passes.specs.Effects use Starts, regime_of, Entered, anywhere
+from Rattle.eval.specs.Effects use Has
+from Rattle.xir.specs use Reading, linked, lawful_rely
+from std.List use [], ◌∷◌
+
+-- A summary: rows of a body and the mark claimed for it.
+abbrev pub Summary : Type 0
+Summary = List (XCode × Mark)
+
+-- Where a run of `x` starts for effect `e` (`EffectHolds`' condition).
+abbrev pub start_of : Effect → XCode → Machine → Type 0
+start_of nothrow x = Entered x
+start_of quiet x = anywhere
+start_of effect_free x = anywhere
+start_of heap_kept x = anywhere
+start_of footprint x = anywhere
+start_of world_stable x = Anchored
+start_of handlers_kept x = anywhere
+
+-- A start of a row of `sm` that claims `e`, its binding in the row's regime (`R`).
+abbrev pub RowStart : {S : Type 0} → (Rely → Type 0) → Summary → Effect → Code → Machine × S → Type 0
+RowStart R sm e b s = (x : XCode) × (m : Mark) × In (x, m) sm × In e (Mark.effects m) × R (Mark.rely m) × Starts x m (start_of e x) b s
+
+-- **A row's proof relative to the summary**, by facts `I` at its body's places.
+abbrev pub RowSteps : {S : Type 0} → Answers S → Option (List Code) → (Rely → Type 0) → Summary → Effect → Post S → XCode → Mark
+    → (Code → Machine × S → ℕ → Machine × S → Type 0) → Type 0
+RowSteps {S} fa bs R sm e Q x m I =
+  ((b : Code) (s : Machine × S) → Starts x m (start_of e x) b s → I b s 1 s)
+  × ((b : Code) (s : Machine × S) → Starts x m (start_of e x) b s → Q b s (finished (thrown stack_overflow)) s)
+  × ((b : Code) (s : Machine × S) (i : ℕ) (t : Machine × S) → I b s i t → Q b s out_of_fuel t)
+  × ((b : Code) (s : Machine × S) (i : ℕ) (t : Machine × S) → stmt_at b i ≡ none → I b s i t → Q b s (finished (thrown unsupported)) (flown i t.0, t.1))
+  × ((r : Code → Machine × S → Result × (Machine × S)) → Meets fa bs (RowStart R sm e) Q I r → (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S)
+      → stmt_at b i ≡ some st → I b s i t → After fa bs (I b s) (Q b s) i (caught i (step_with fa r bs b i st t)))
+
+-- A row's facts and its proof.
+abbrev pub RowProof : {S : Type 0} → Answers S → Option (List Code) → (Rely → Type 0) → Summary → Effect → Post S → XCode → Mark → Type 1
+RowProof {S} fa bs R sm e Q x m = (I : Code → Machine × S → ℕ → Machine × S → Type 0) × RowSteps fa bs R sm e Q x m I
+
+-- **Every row that claims `e`, in its regime, has its proof**, through `fa`, with the bodies `bs`.
+abbrev pub TableAt : {S : Type 0} → Answers S → Option (List Code) → (Rely → Type 0) → Summary → Effect → Post S → Type 1
+TableAt {S} fa bs R sm e Q = (x : XCode) (m : Mark) → In (x, m) sm → In e (Mark.effects m) → R (Mark.rely m) → RowProof fa bs R sm e Q x m
+
+-- The regime condition of binding `fa`'s replies.
+abbrev pub in_regime : {S : Type 0} → Answers S → Rely → Type 0
+in_regime fa rl = InRegime (regime_of rl) fa.1
+
+-- **A mark with the program's bodies `bs`**: `Through` and `ThroughLog` with the table fixed. A row whose body calls
+-- the program's methods holds only with the bodies its summary describes, so a sound summary's rows hold with
+-- the table it was checked against (`summary-sound`); a row that holds with every table is sound as `MarkSound`
+-- says (`sound-everywhere`).
+abbrev pub ThroughIn : Option (List Code) → XCode → Mark → (Machine → Type 0) → ((S : Type 0) → Post S) → Type 1
+ThroughIn bs x m J Q = (S : Type 0) (fa : Answers S) → InRegime (regime_of (Mark.rely m)) fa.1 → Has fa bs (Starts x m J) (Q S)
+
+abbrev pub ThroughLogIn : Option (List Code) → XCode → Mark → (Machine → Type 0) → ((S : Type 0) → Post (S × List Exchange)) → Type 1
+ThroughLogIn bs x m J Q = (S : Type 0) (fa : Answers S) → InRegime (regime_of (Mark.rely m)) fa.1 → Has (recorded fa) bs (Starts x m J) (Q S)
+
+abbrev pub EffectHoldsIn : Option (List Code) → XCode → Mark → Effect → Type 1
+EffectHoldsIn bs x m nothrow = ThroughIn bs x m (Entered x) (λ S. NoThrow {S = S})
+EffectHoldsIn bs x m quiet = ThroughLogIn bs x m anywhere (λ S. Quiet {S = S})
+EffectHoldsIn bs x m effect_free = ThroughLogIn bs x m anywhere (λ S. EffectFree {S = S})
+EffectHoldsIn bs x m heap_kept = ThroughIn bs x m anywhere (λ S. HeapKept {S = S})
+EffectHoldsIn bs x m footprint = ThroughLogIn bs x m anywhere (λ S. Footprint {S = S})
+EffectHoldsIn bs x m world_stable = ThroughIn bs x m Anchored (λ S. WorldStable {S = S})
+EffectHoldsIn bs x m handlers_kept = ThroughIn bs x m anywhere (λ S. HandlersKept {S = S})
+
+abbrev pub MarkSoundIn : Option (List Code) → XCode → Mark → Type 1
+MarkSoundIn bs x m = (e : Effect) → In e (Mark.effects m) → EffectHoldsIn bs x m e
+
+-- Every row's proof through every binding, or through the recording one, with the bodies `bs`.
+abbrev pub TableThrough : Summary → Option (List Code) → Effect → ((S : Type 0) → Post S) → Type 1
+TableThrough sm bs e Q = (S : Type 0) (fa : Answers S) → TableAt fa bs (in_regime fa) sm e (Q S)
+
+abbrev pub TableThroughLog : Summary → Option (List Code) → Effect → ((S : Type 0) → Post (S × List Exchange)) → Type 1
+TableThroughLog sm bs e Q = (S : Type 0) (fa : Answers S) → TableAt (recorded fa) bs (in_regime fa) sm e (Q S)
+
+-- Each effect through the binding `EffectHolds` states it through.
+abbrev pub TableFor : Summary → Option (List Code) → Effect → Type 1
+TableFor sm bs nothrow = TableThrough sm bs nothrow (λ S. NoThrow {S = S})
+TableFor sm bs quiet = TableThroughLog sm bs quiet (λ S. Quiet {S = S})
+TableFor sm bs effect_free = TableThroughLog sm bs effect_free (λ S. EffectFree {S = S})
+TableFor sm bs heap_kept = TableThrough sm bs heap_kept (λ S. HeapKept {S = S})
+TableFor sm bs footprint = TableThroughLog sm bs footprint (λ S. Footprint {S = S})
+TableFor sm bs world_stable = TableThrough sm bs world_stable (λ S. WorldStable {S = S})
+TableFor sm bs handlers_kept = TableThrough sm bs handlers_kept (λ S. HandlersKept {S = S})
+
+-- **A sound summary for the bodies `bs`**: every row has its proof, for every effect it claims.
+abbrev pub SummarySound : Summary → Option (List Code) → Type 1
+SummarySound sm bs = (e : Effect) → TableFor sm bs e
+
+-- ---- The table check's marks (E4 IPO layer 3c, #3914)
+
+-- The mark a checked table gives each body: `effect_free` and `quiet`, linked (checked with the table), lawful, reading `rs`, at world `w`.
+abbrev pub free_mark : ℕ → List Reading → Mark
+free_mark w rs = record { basis = linked; effects = effect_free ∷ quiet ∷ []; rely = lawful_rely; world = w; reads = rs }
+
+-- The bodies `bs`, each with that mark.
+abbrev pub free_summary : ℕ → List Reading → List XCode → Summary
+free_summary w rs [] = []
+free_summary w rs (x ∷ xs) = (x, free_mark w rs) ∷ free_summary w rs xs
+
+-- ---- The `nothrow` table check's marks (E4 layer 4b, #3914)
+
+-- The mark a table that `nothrow_check` accepts gives each body: `nothrow`, linked, lawful, reading `rs`, at world `w`.
+abbrev pub pinned_mark : ℕ → List Reading → Mark
+pinned_mark w rs = record { basis = linked; effects = nothrow ∷ []; rely = lawful_rely; world = w; reads = rs }
+
+-- The bodies `bs`, each with that mark.
+abbrev pub pinned_summary : ℕ → List Reading → List XCode → Summary
+pinned_summary w rs [] = []
+pinned_summary w rs (x ∷ xs) = (x, pinned_mark w rs) ∷ pinned_summary w rs xs

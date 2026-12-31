@@ -1,0 +1,317 @@
+-- **`drop_unused` keeps what a program does** (#4036): `unused-passes`, for every process, main code and list
+-- of method bodies, every host, depth and number of steps, cut off or not. It is `in-place-passes`, and here
+-- is what that asks: a statement that `silent` accepts gives a value and does nothing else, and a statement
+-- that stays reads no dropped place.
+--
+-- The last part is what the rewrite refuses, each with the reason why it has to.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.base.specs use Value, bool, int, nothing, ok
+use Rattle.base.specs.Int64 as word
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use
+    Answers, Called, Machine, covered, defined, entry, frame_at, hidden, invoke, invoke_settled, next, on_called,
+    plain, put_value, ready, rebinds_any, rebinds_x, s_builtin, s_step, settled, stmt_at, to_ssa, with_process
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.PassRelation use Passes
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.ProcessShift use still
+from Rattle.eval.specs.Reflect use View, print_view, process_view, run_builtin
+from Rattle.eval.specs.Seen use Pairs
+from Rattle.eval.specs.Store use with_bodies
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes-same
+from Rattle.facts.specs.Lemmas.State use bind, done, stop
+from Rattle.ir.specs use
+    Operand, atom, base, call, global, gotoifnot, isdefined, literal, main, ret, slot, ssa
+from Rattle.passes.specs.Lemmas.InPlace use
+    Along, Blanked, Keeps, Place, Silent, Silent_along, always, always-kept, edited,
+    in-place-passes-along, program
+from Rattle.passes.specs.Lemmas.Wiped use Clear, Clears
+from Rattle.passes.specs.Unused use
+    any_reads, blank, drop_unused, dropped_by, nop, operands, read_in, reads_place, silent,
+    without_unused
+from Rattle.semantics.types use phases-Analysis
+from Rattle.xir.specs use Facts, XCode, XStmt, julia, keep_only
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- What is silent
+
+-- `Base.+` on two `Int64` can't dispatch, ask, print or throw.
+mod _ where
+  unfolding Rattle.eval.specs.Ops.op_of Rattle.eval.specs.Builtins.call
+      Rattle.eval.specs.Builtins.printed_raw Rattle.eval.specs.NamedTuples.call_full
+      Rattle.eval.specs.NamedTuples.printed
+
+  abbrev pub args : ℕ → ℕ → List Value
+  args x y = [ int x, int y ]
+
+  unseen : (ps : Pairs) (x y : ℕ) → print_view ps 1 (args x y) ≡ args x y
+  unseen [] x y = refl
+  unseen (p ∷ ps) x y = refl
+
+  sum : (a x y : ℕ) (p : Process)
+      → run_builtin a (bytes "+") (args x y) p ≡ (ok (int (word.add x y)), p)
+  sum a x y p = rw (unseen (View.main_pairs process_view p) x y) refl
+
+  plus-result :
+      (x y : ℕ) (m : Machine) → invoke (bytes "+") (args x y) m ≡ (done (int (word.add x y)), m)
+  plus-result x y m = ap (λ r. (r.0, with_process r.1 m)) (sum (frame_at m) x y (Machine.process m))
+
+  abbrev finish : List Code → List ℕ → List Value → Step Value × Machine → Step Called × Machine
+  finish bs n vs r = elim r.0 [
+    | done v ↦ (done (ready v), r.1)
+    | stop e ↦ settled (some bs) n vs (hidden n e r.1)
+  ]
+
+  -- `Base.:+(x, y)` on two literals.
+  abbrev pub plus : ℕ → ℕ → XStmt
+  plus x y = julia (call [ global base (bytes "+"), literal (int x), literal (int y) ])
+
+  plus-called : (bs : List Code) (x y : ℕ) (m : Machine)
+      → invoke_settled (some bs) (bytes "+") (args x y) m
+        ≡ (done (ready (int (word.add x y))), m)
+  plus-called bs x y m = ap (finish bs (bytes "+") (args x y)) (plus-result x y m)
+
+  pub plus-built : (bs : List Code) (x y : ℕ) (m : Machine)
+      → s_builtin (some bs) (bytes "+") (args x y) m
+        ≡ (done (ready (int (word.add x y))), m)
+  plus-built bs x y m = plus-called bs x y m
+
+  plus-step : (bs : List Code) (c : Code) (i x y : ℕ)
+      → s_step (some bs) c i (plus x y) ≡ λ m.
+          (done (plain next), put_value i (int (word.add x y)) m)
+  plus-step bs c i x y =
+      let result : invoke_settled (some bs) (bytes "+") (args x y)
+          ≡ (λ m. (done (ready (int (word.add x y))), m)) =
+        fun_ext (plus-called bs x y) in
+      ap (λ k. bind k (on_called (to_ssa i))) result
+
+pub silent-step :
+    (bs : List Code) (c : Code) (i : ℕ) (st : XStmt) → silent st ≡ true → Silent bs c i st
+silent-step bs c i (julia (call [ global base n, literal (int x), literal (int y) ])) h m =
+    rw (same_bytes-same n (bytes "+") h) (int (word.add x y), ap (λ k. k m) (plus-step bs c i x y))
+silent-step bs c i (julia (atom (literal v))) h m = (v, refl)
+silent-step bs c i (julia (isdefined s)) h m = (bool (defined s m), refl)
+silent-step bs c i st h m = absurd cc
+
+-- ---- The rewrite, place by place
+
+pub blank-length : (d : ℕ → Bool) (ss : List XStmt) → length (blank d ss) ≡ length ss
+blank-length d [] = refl
+blank-length d (s ∷ ss) = ap suc (blank-length (λ k. d (suc k)) ss)
+
+blank-at : (d : ℕ → Bool) (ss : List XStmt) (k : ℕ)
+    → d k ≡ false
+    → get_elem? (blank d ss) k ≡ get_elem? ss k
+blank-at d [] k h = refl
+blank-at d (s ∷ ss) zero h = rw h refl
+blank-at d (s ∷ ss) (suc k) h = blank-at (λ k. d (suc k)) ss k h
+
+blank-nop : (d : ℕ → Bool) (ss : List XStmt) (k : ℕ) (s : XStmt)
+    → d k ≡ true
+    → get_elem? ss k ≡ some s
+    → get_elem? (blank d ss) k ≡ some nop
+blank-nop d [] k s h e = absurd cc
+blank-nop d (t ∷ ss) zero s h e = rw h refl
+blank-nop d (t ∷ ss) (suc k) s h e = blank-nop (λ k. d (suc k)) ss k s h e
+
+pub at-pc : (c : Code) (i : ℕ) → stmt_at c (suc i) ≡ get_elem? (XCode.code c) i
+at-pc c i =
+    let b : eqb (suc i) 0 ≡ false = grind_qf in let n : suc i - 1 ≡ i = omega in rw (b, n) refl
+
+or-true : (b : Bool) → b || true ≡ true
+or-true true = refl
+or-true false = refl
+
+-- A statement of the body reads what `read_in` says: so a place that it reads isn't dropped.
+read-by : (ss : List XStmt) (k j : ℕ) (s : XStmt)
+    → get_elem? ss k ≡ some s
+    → any_reads j (operands s) ≡ true
+    → read_in j ss ≡ true
+read-by [] k j s e h = absurd cc
+read-by (t ∷ ss) zero j s e h = grind_qf (e, h)
+read-by (t ∷ ss) (suc k) j s e h = rw (read-by ss k j s e h) (or-true (any_reads j (operands t)))
+
+kept-place : (quiet : ℕ → XStmt → Bool) (ss : List XStmt) (j : ℕ)
+    → read_in j ss ≡ true
+    → dropped_by quiet ss j ≡ false
+kept-place quiet ss j h = grind_qf h
+
+clears : (d : ℕ → Bool) (xs : List Operand)
+    → ((j : ℕ) → any_reads j xs ≡ true → d j ≡ false)
+    → Clears d xs
+clears d [] h = tt
+clears d (x ∷ xs) h = (one x λ j r. h j (grind_qf r), clears d xs λ j r. h j (grind_qf r))
+  where
+    one : (y : Operand) → ((j : ℕ) → reads_place j y ≡ true → d j ≡ false) → Clear d y
+    one (ssa j) k = k (j - 1) grind
+    one (slot s) k = tt
+    one (literal v) k = tt
+    one (global q n) k = tt
+
+-- What stood at a dropped place: a statement that `quiet` accepts there.
+dropped-was : (quiet : ℕ → XStmt → Bool) (ss : List XStmt) (k : ℕ)
+    → dropped_by quiet ss k ≡ true
+    → (s : XStmt) × (get_elem? ss k ≡ some s) × (quiet k s ≡ true)
+dropped-was quiet ss k h =
+    elim (get_elem? ss k)
+        as (λ o. get_elem? ss k ≡ o
+          → (s : XStmt) × (get_elem? ss k ≡ some s) × (quiet k s ≡ true)) [
+          | none ↦ λ e. absurd (cc (e, h))
+          | some s ↦ λ e. (s, e, grind_qf (e, h))
+        ]
+      refl
+
+-- ---- What a handler looks at
+
+pub nop-binds : (s : XStmt) → silent s ≡ true → rebinds_x s ≡ false
+nop-binds (julia (call xs)) h = refl
+nop-binds (julia (atom x)) h = refl
+nop-binds (julia (isdefined n)) h = refl
+nop-binds s h = absurd cc
+
+abbrev Quiet_at : (ℕ → Bool) → List XStmt → Type 0
+Quiet_at d ss = (k : ℕ) (s : XStmt) → get_elem? ss k ≡ some s → d k ≡ true → rebinds_x s ≡ false
+
+first-binds : (b : Bool) (s : XStmt)
+    → (b ≡ true → rebinds_x s ≡ false)
+    → rebinds_x (cond b nop s) ≡ rebinds_x s
+first-binds true s h = sym (h refl)
+first-binds false s h = refl
+
+prefix : (d : ℕ → Bool) (ss : List XStmt) (n : ℕ)
+    → Quiet_at d ss
+    → rebinds_any (take n (blank d ss)) ≡ rebinds_any (take n ss)
+prefix d ss zero q = refl
+prefix d [] (suc n) q = refl
+prefix d (s ∷ ss) (suc n) q =
+    rw (first-binds (d 0) s (q 0 s refl), prefix (λ k. d (suc k)) ss n λ k. q (suc k)) refl
+
+window : (d : ℕ → Bool) (ss : List XStmt) (i n : ℕ)
+    → Quiet_at d ss
+    → rebinds_any (take n (drop i (blank d ss))) ≡ rebinds_any (take n (drop i ss))
+window d ss zero n q = prefix d ss n q
+window d [] (suc i) n q = refl
+window d (s ∷ ss) (suc i) n q = window (λ k. d (suc k)) ss i n λ k. q (suc k)
+
+rest-length :
+    (d : ℕ → Bool) (ss : List XStmt) (i : ℕ) → length (drop i (blank d ss)) ≡ length (drop i ss)
+rest-length d ss zero = blank-length d ss
+rest-length d [] (suc i) = refl
+rest-length d (s ∷ ss) (suc i) = rest-length (λ k. d (suc k)) ss i
+
+-- ---- Every silent statement that nobody reads
+
+-- Statement `k + 1` of `c` is one to drop when `quiet c k` accepts it and nobody reads it. What `quiet` accepts
+-- has to be silent where `I` holds, and must not bind a name.
+mod _ (I : Along) (quiet : Code → ℕ → XStmt → Bool)
+    (hushed : (bs : List Code) (c : Code) (k : ℕ) (s : XStmt)
+      → quiet c k s ≡ true
+      → Silent_along I bs c (suc k) s)
+    (binds : (c : Code) (k : ℕ) (s : XStmt) → quiet c k s ≡ true → rebinds_x s ≡ false) where
+  abbrev gone : Code → ℕ → Bool
+  gone c = dropped_by (quiet c) (XCode.code c)
+
+  abbrev left : Code → List XStmt
+  left c = blank (gone c) (XCode.code c)
+
+  place : (f : Code → Facts) (c : Code) (i : ℕ) → Place I (gone c) c (edited left f c) i
+  place f c zero = inl (refl, λ st e. absurd cc)
+  place f c (suc i) =
+      let ss = XCode.code c in
+      let z = edited left f c in
+      let n : suc i - 1 ≡ i = omega in
+      elim (gone c i) as (λ b. gone c i ≡ b → Place I (gone c) c z (suc i)) [
+        | false ↦ λ e. inl (at-pc c i ∙ sym (blank-at (gone c) ss i e) ∙ sym (at-pc z i),
+            λ st h. (ap (gone c) n ∙ e,
+              clears (gone c) (operands st) λ j r.
+                kept-place (quiet c) ss j
+                  (read-by ss i j st (sym (blank-at (gone c) ss i e) ∙ sym (at-pc z i) ∙ h) r)))
+        | true ↦ λ e.
+            let w = dropped-was (quiet c) ss i e in
+            inr (record {
+              unread = ap (gone c) n ∙ e;
+              was = w.0;
+              is = nop;
+              at-was = at-pc c i ∙ w.1;
+              at-is = at-pc z i ∙ blank-nop (gone c) ss i w.0 e w.1;
+              was-silent = λ bs. hushed bs c i w.0 w.2;
+              is-silent = λ bs. silent-step bs z (suc i) nop refl;
+            })
+      ]
+        refl
+
+  handlers : (c : Code) (i l : ℕ)
+      → rebinds_any (covered (left c) i l) ≡ rebinds_any (covered (XCode.code c) i l)
+  handlers c i l =
+      let ss = XCode.code c in
+      let d = gone c in
+      let j = cond (leb i (length ss)) i (length ss) in
+      let n = length (drop j ss) in
+      rw (blank-length d ss, rest-length d ss j)
+        (window d ss j (cond (leb (l - suc i) n) (l - suc i) n)
+          λ k s e h. let w = dropped-was (quiet c) ss k h in binds c k s (grind_qf (e, w.1, w.2)))
+
+  -- `T` is the rewrite and then the facts `ks` kept, as the manager's `apply` is for a transform that preserves
+  -- `ks`. It holds for any `ks`, since no run reads a fact.
+  pub dropped-passes : (ks : List phases-Analysis) (p : Process) (top : Code) (bs : List Code)
+      → ((S : Type 0) (fa : Answers S) → Keeps fa I bs)
+      → I bs top 1 (entry top (with_bodies none (with_bodies (some bs) p)))
+      → let T : Code → Code = λ c. keep_only ks (record c { code = left c }) in
+        Passes (with_bodies (some bs) p) still (program p top bs) (program p (T top) (map T bs))
+  dropped-passes ks p top bs K begins =
+      let f : Code → Facts = λ c. XCode.facts (keep_only ks c) in
+      in-place-passes-along I left f (λ c. blank-length (gone c) (XCode.code c)) handlers gone (place f)
+        p top bs K begins
+
+-- **The pass keeps what every program does.**
+pub unused-passes : (ks : List phases-Analysis) (p : Process) (top : Code) (bs : List Code)
+    → let T : Code → Code = λ c. keep_only ks (drop_unused c) in
+      Passes (with_bodies (some bs) p) still (program p top bs) (program p (T top) (map T bs))
+unused-passes ks p top bs =
+    dropped-passes always (λ c k s. silent s) (λ bs c k s h m a. silent-step bs c (suc k) s h m)
+      (λ c k. nop-binds) ks p top bs (always-kept always bs) tt
+
+-- ---- What goes, and what has to stay
+
+abbrev give : Operand → XStmt
+give x = julia (ret x)
+
+abbrev div-zero : XStmt
+div-zero = julia (call [ global base (bytes "div"), literal (int 1), literal (int 0) ])
+
+abbrev mains-plus : XStmt
+mains-plus = julia (call [ global main (bytes "+"), literal (int 41), literal (int 1) ])
+
+-- A sum that nobody reads goes, from any distance.
+pub sum-goes :
+    without_unused [ plus 41 1, julia (atom (slot 2)), give (ssa 2) ]
+    ≡ nop ∷ julia (atom (slot 2)) ∷ give (ssa 2) ∷ []
+sum-goes = refl
+
+-- `div(1, 0)` throws, so it stays.
+pub div-stays :
+    without_unused [ div-zero, give (literal (int 7)) ] ≡ div-zero ∷ give (literal (int 7)) ∷ []
+div-stays = refl
+
+-- One arm of a branch reads it: it stays, also where the branch never takes that arm.
+pub arm-stays : (b : Bool)
+    → let ss = [ plus 41 1, julia (gotoifnot (literal (bool b)) 4), give (ssa 1),
+        give (literal (int 7)) ] in
+      without_unused ss ≡ ss
+arm-stays b = refl
+
+-- `%0` reads the place of `%1`.
+pub zeroth-stays : without_unused [ plus 41 1, give (ssa 0) ] ≡ plus 41 1 ∷ give (ssa 0) ∷ []
+zeroth-stays = refl
+
+-- A program may bind Main's `+` to a function that prints. Lowering writes a program's `+` like this.
+pub mains-stays :
+    without_unused [ mains-plus, give (literal (int 7)) ] ≡ mains-plus ∷ give (literal (int 7)) ∷ []
+mains-stays = refl

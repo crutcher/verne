@@ -22,6 +22,11 @@ The other process pages:
 | **Remote agents** (the maintainer's agents on other machines: cloud sessions, another workstation) | The same as agent sessions, started without the coordinator: they pick from the queue, claim, build under [TOOLCHAIN.md's portable profile](docs/TOOLCHAIN.md#portable-profile), hand off, and watch their issue for redirects | Ready items labelled `claim:any` or `claim:maintainer` (the default), never `claim:local`, and only those `tools/shell/doctor.sh` allows | Nothing |
 | **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, under the same claim and handoff rules. They edit the project's fields (Status, Agent, Claimable and the rest) as remote agents do: napes is a writer on the project (the maintainer, 2026-12-28: "We need to give napes agents access to editing the project") | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
 
+**Roles.** The coordinator and the merge queue are standing roles: one session holds each at a time,
+for the whole project. Each role's page is in [roles/](roles/README.md), and who holds it now is on
+the role-claims issue [#4467](https://github.com/crutcher/verne/issues/4467). Feature workers claim
+items, not roles ([roles/feature-worker.md](roles/feature-worker.md)).
+
 Who may claim an item is its **Claimable** value, a `claim:*` label mirrored by a project field
 ([PLANNING.md](docs/PLANNING.md#claiming)). An agent off this machine starts at
 [docs/AGENT_START.md](docs/AGENT_START.md).
@@ -202,6 +207,15 @@ coordinator agent should work to be more robust against this form of slippage"):
 - hardening its own tooling is part of the role: the merge queue, its resolvers, and cheap prechecks
   before the long presubmit. Why: batches kept slipping after a green presubmit, from resolver
   residue, stacks GitHub refused to merge, and table conflicts between parallel PRs.
+- speedups that keep what the build checks go first; a small, restorable churn is acceptable, with
+  the restore filed. A PR that speeds up the build or the tests goes to the head of the next batch
+  if no contract is weakened, no proof or test is dropped or made weaker, no coverage is lost, and
+  the same tests pass, compared by name; the lane checks its description for these before batching
+  it. Acceptable churn: other PRs rebased over moved tests, a conflict resolved in-batch, a test
+  reshaped, a small gap with an obvious way back, whose restore issue is ranked right behind it and
+  named in the landing post on #39. A large loss, or one with no clear way back, is held. Not at all
+  costs: we take process improvements, large ones above all, because they make all later work
+  cheaper (the maintainer, 2026-12-30, #4283).
  One branch of one's own ships
 with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or many of one's own.
 1. **Assemble** on a local branch from `origin/main`: `merge_queue.ts range --record PR...` gives

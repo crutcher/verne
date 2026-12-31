@@ -210,6 +210,9 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   to report upstream later. Verne copies Julia's behaviour by default. It may fix a proven bug
   instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file in
   [variants/](variants/README.md).
+- We also keep a repaired build of Julia, which isn't published. An issue about that build (a mistake
+  in a repair, a decision, a release) is labelled `patched-julia`, never `upstream-julia` as well.
+  [PLANNING.md](docs/PLANNING.md#reports-against-julia) has these labels and the `repair:*` ones.
 
 ## Machine-only text
 
@@ -246,6 +249,8 @@ GitHub issues are the plan. Each milestone has an epic issue with a task list, a
 issue. How a change lands (picking an issue, a branch never on `main`, stacks, presubmit, merging) is
 [CONTRIBUTING.md](CONTRIBUTING.md). Who may move work and how, including the PR labels and another
 author's PRs (Handoff and Float), is [FLOW.md](FLOW.md).
+The roles an agent can be given (coordinator, merge queue, feature worker) are in [roles/](roles/README.md);
+who holds each standing role now is on [#4467](https://github.com/crutcher/verne/issues/4467).
 
 - An agent hands off after two layers with a state comment on its issue, and a successor starts from
   it (#2818): `bun tools/typescript/src/state.ts N --post FILE` posts one, and `state.ts N` prints
