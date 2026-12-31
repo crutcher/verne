@@ -788,7 +788,7 @@ binding, even one without a value. Callers with an explicit list of names use th
 search. Both have the list as their model.
 
 `name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). `Gen` is `eval`'s: the process keeps
-Main's (`st.naming_of`, in its store) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
+Main's (`st.naming_of`, in its store) across statements (#1578). The tests in `tests/src/mangle_tests.rt` name rc1's
 programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
 counter is the process's (`src/symbol.c:129`), compared up to renaming (M12, #1448).
 
@@ -846,7 +846,7 @@ struct (`closure_method`), and a new instance where it stands (`closure_node`). 
 another closure, its type and method are defined first (`hoist`, before the enclosing method's
 `define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures an ordinary variable, or
 whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
-`user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `src/closures_tests.rt` run closures and
+`user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `tests/src/closures_tests.rt` run closures and
 compare their types' names with rc1's; `tools/typescript/lib/difftest_gens/lower.ts`'s `genClosureRunProgram` makes
 programs of them for `difftest lower run`.
 
@@ -887,6 +887,9 @@ decision, if it is kept, or else to the gaps, with its issue.
 
 ## How it is checked
 
+The crate's tests are a package of their own, [`tests/`](tests/). They see the crate's contracts only, so
+proving them doesn't prove the crate again (#3266).
+
 - **Proofs:** `desugar` and `scopes::resolve` are proved equal to their specs. Its functions recurse mutually, measured
   by (64 × level + rank) × 2^64 plus a list's length (`proofs/Invariants.antt`). The pops are proved
   in `proofs/Desugar.antt`, with `facts`' `pop-rev`. Eight planted bugs were refused: a hard `while`,
@@ -902,7 +905,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   `cmp`'s build split by the kind of expression, which the tactic stopped proving at once when
   `node` grew). Five planted bugs were refused (`Base.tuple` for `Core.tuple`, a global's assignment
   missed in a tuple, `getfield` for `getindex`, `Core` callees not resolved, and a false `cmp-head`).
-  `src/lower_tests.rt`'s `lowers_tuples_and_indexing` runs tuples, nesting, printing, `BoundsError`,
+  `tests/src/lower_tests.rt`'s `lowers_tuples_and_indexing` runs tuples, nesting, printing, `BoundsError`,
   `==` and a named tuple.
 - **Lowering destructuring** (#378): `unpack`, `unpack_args` (with `iterate_op` and `field_op`),
   `assign_each`, `refold` and `destructure_node` are proved equal to the spec (`proofs/Tuples.antt`:
@@ -1064,7 +1067,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   block taken for a keyword). 23 hand-picked programs agree with Julia 1.14, the order-sensitive ones
   among them (an undefined name read after a keyword value prints), and so do 60,042 generated
   cases; the tree evaluator's `kwcall` (#307) orders the arguments the same way, and the property
-  `lowering_agrees_with_the_tree_evaluator` now makes some keyword calls.
+  `lowers_as_evaluated` now makes some keyword calls.
 - **Calls through a local** (#745): `call_read`, `read_call_r`, `callee_r` and `local_r` are proved equal
   to the spec, and so are `fill`, and `#self#` in `self_call` and `open_method`. Thirteen planted bugs were
   refused (the callee read after the arguments, its slot off by one, a local not lowered or not read, an
@@ -1099,10 +1102,10 @@ decision, if it is kept, or else to the gaps, with its issue.
   a lowering error or as going on, the `uncaught` event replaced, the last value not updated, the
   lowering error's check inverted, the globals' names reversed, a statement's arguments dropped, a
   `block` flattened as a `toplevel`, and false conclusions in two lemmas.
-- **Lowering end to end** (`src/lower_tests.rt`, with `expect` and `check`): programs lowered,
+- **Lowering end to end** (`tests/src/lower_tests.rt`, with `expect` and `check`): programs lowered,
   well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
   `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
-  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ embed ∘ lower` gives the
+  property `lowers_as_evaluated`: on 2,000 generated M4 programs in four parts (#3269), `eval_ir ∘ embed ∘ lower` gives the
   tree evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
 - **Definitions' operands are arguments** (#1925): a `Main` global that a definition passes to
@@ -1125,7 +1128,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   reverse, the pattern and the value swapped, the names not assigned, `local` declared `global`,
   and a false `eq_of-other`). The scopes difftest's `scopetle` destructures (plain, nested, after
   `local` and `global`).
-- **Tests:** `src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
+- **Tests:** `tests/src/tests.rt` parses programs (through `desugar_first`, outside `#[cfg(test)]` so that
   its proof can be answered) and checks their cores, written as S-expressions and compared with
   `expect`: compound assignment (and `global x += 1`), `let`'s
   blocks (with and without values, and with none), `for`'s copies, declarations, `while`, and a
