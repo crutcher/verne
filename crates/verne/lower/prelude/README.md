@@ -33,18 +33,21 @@ is the reference's, recorded, not written by hand. Such a block goes away when V
 
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
-  `share/julia/base/` (a static presubmit step, where the reference Julia is installed).
+  `share/julia/base/`. It also checks that parsing each file gives the same statements and byte
+  positions as parsing the joined source. Static presubmit runs it where Julia is installed.
 - `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, a constant for each file and
-  `prelude()`, their concatenation; its spec `../specs/PreludeText.antt`; and the pins as a table in
-  `cli/src/prelude_pins.rt`, each naming its file by its index (`file_name`, the rc1 file its pins name).
+  its offset in `prelude()`, their concatenation. It writes the spec in `../specs/PreludeText.antt`
+  and the proof in `../proofs/PreludeText.antt`. The table in `cli/src/prelude_pins.rt` records each
+  pin's file by index (`file_name` gives the rc1 file).
   A constant that a spec names may not exceed 10,000 bytes (#2988), so the generator refuses a file past
   that: split it into pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one
   file's pins must name one rc1 file;
   `generated.ts --check` fails while it is stale.
 
-**How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_prelude` (Base's files by `run_base`, then `Sys/`'s, above): each
-statement expanded as Base's, a definition of Base's function renamed `Base.f`, run in Base so its code's
-globals are Base's and a name it binds is Base's own, Base sealed after it (lower's README, "Base's own
+**How it runs.** `lower::base_source::base_process` (#2748) parses the files one by one, with positions
+relative to the joined source. It assembles the statements and runs them with `lower::base_source::run_prelude`
+(Base's files first, then `Sys/`'s). A definition of Base's function is renamed `Base.f` and run
+in Base so its globals and bindings are Base's. Base is sealed afterward (lower's README, "Base's own
 source"). It is program code that eval runs: no
 axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. Its statements may add
 methods to functions Base already binds, and bind Base's own helpers (`_findfirst_rec`), which Main sees
@@ -82,6 +85,7 @@ until Verne runs that text.
 | `argtail`, `tail(x::Tuple)`, `tail(::Tuple{})` | `base/essentials.jl:523`, `:541-542` | Base's own helper, which `_findfirst_rec` calls, and `Base.tail` |
 | `cconvert` (its `function` line, `cconvert(::Type{T}, x) where {T}`, `cconvert(::Type{Union{}}, x...)`), `unsafe_convert(::Type{T}, x::T) where {T}` | `base/essentials.jl:737-740`, `:742` | What rc2's lowering of every `ccall` with an argument calls on each argument (#2479). A bits argument passes them to the binding: rc2's unheld `cconvert(::Type{<:Ptr}, x)` doesn't take `Int32`, since a `Type{X}` position is looked up by `X`'s names (#3455). Needed #3398: a call with a type among its arguments, or a type called, gave up (R1580) beside these open `::Type{T}` signatures. Not here: `cconvert(::Type{<:Ptr}, x)` (`:741`) and the `Ptr` methods (`:743-746`), since a `Ptr` value waits on #3380 (its type is Core's since #3380's first layer). Conformance `unsupported/foreign_call_bits.jl` (refused by the binding at `jl_gc_enable`, #2483) |
 | `Exception`, `ErrorException(msg)`, `DivideError()`, `DomainError(val, msg)`, `OverflowError(msg)`, `ArgumentError(msg)` (types, with their inner constructors) | `base/boot.jl:464-468`, `:477-479`, `:513-518`, `:539-542`, `:544-547` | Core's exception types as values (#2732): conformance `run/exception_values.jl`. `throw` of Base's own `ErrorException` or `ArgumentError` is base's exception, reported by its own `showerror` (`reflect::throw_p`; conformance `reports/throw_error_exception.jl`, `throw_argument_error.jl`); a program's own type of that name is thrown as it is (`throw_own_error_exception.jl`). `error(msg...)` is the row below |
+| `>:` | `base/boot.jl:1314` | Julia's binary supertype method (#2521), loaded in Base here. It calls `<:` with the arguments reversed. See `run/supertype_operator.jl`. |
 | `abstract type AbstractLock end` | `base/condition.jl:18` | `Base.AbstractLock`, and a program's lock declared under it (`import Base: AbstractLock`), the first of rc2's lock types (#2720). Base makes it public without exporting it, so it prints `Base.AbstractLock`, and Main doesn't see it bare (R2518, #3302). Conformance `run/base_abstract_lock.jl`. The rest of rc2's `lock.jl` waits: `struct Lockable{T, L <: AbstractLock}` is a parametric struct outside `Main` (R1596, #1236), and `OncePerProcess` also needs `@atomic` fields (#3307) and `ReentrantLock` (#3023). `lock`, `unlock` and `trylock` stay unbound until the prelude can hold all of rc2's methods for them |
 | `error(s::Vararg{Any,N}) where {N}` | `base/error.jl:47-57` | every `error(…)` (#2978): an export Verne didn't hold (R2500), now Base's own binding, rc1's only method. Its signature lowers as `s::Any...`: lowering drops a `Vararg`'s count that nothing else names (`ds.va_strip`), since `Tuple{…, Vararg{T,N}} where N` is `Tuple{…, Vararg{T}}`. It throws Base's `ErrorException` of `Main.Base.string(s...)`. Conformance `reports/error_call.jl`, `error_message_parts.jl`, `error_no_message.jl`; a `catch` waits for the try line (#1637) |
 | `!=(x, y)`, `const ≠ = !=`, `>(x, y)`, `>=(x, y)`, `const ≥ = >=`, and the curried `!=(x)`, `>=(x)`, `>(x)` | `base/operators.jl:323`, `:325`, `:428`, `:484`, `:486`, `:1268`, `:1281`, `:1307` | every `a != b`, `a > b`, `a >= b`, `≠`, `≥`: the first stand-ins retired (#2730, #2748 decision B), their builtin rows gone, so these are Base's own bindings, which Main sees. They call `!`, `==`, `<` and `<=`, which are still builtins. The curried methods call `Fix2`, which Verne doesn't hold: refused (R2500), as before. The tree evaluators (`e.run`, `reval`) run no method bodies, so there these names refuse (R2500). Conformance `run/base_derived_cmp.jl` |
