@@ -171,6 +171,8 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `RegimeBasis`, `may_drop` | A binding's regime is `regime_proved` (with its proof) or `regime_trusted` (an embedder's statement at the environment level, never the user API); a check may be dropped only under a proved one. |
 | `within-refl`, `within-trans`, `within-lawful`, `in-within` | `Within` is a preorder, with the default regime on top. |
 | `under-within`, `under-lawful`, `under-any`, `under-proved`, `may_drop-proved` | An effect holds under any regime within its own; a basis gives the effect only when proved. |
+| `SilentIn`, `AlikeOn`, `told_m-env`, `run_called-env`, `run_control-env`, `step_with-env`, `on-env`, `run_from_with-env` | A step that writes no event runs alike through any two environment bindings beside one foreign binding; so does a body of a set whose calls stay in it. |
+| `quiet-env-free`, `quiet-every-env` | **A quiet run doesn't hear the environment binding**: bodies whose steps write no event run alike under any environment binding, so what holds under one holds under every regime. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
