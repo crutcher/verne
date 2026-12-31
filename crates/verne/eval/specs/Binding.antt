@@ -12,6 +12,7 @@ from native.Bool use eqb
 from native.List use drop, get_or, length
 from std.Bool use Bool, cond, true, false
 from std.List use List, [], ◌∷◌, ◌++◌, foldl, foldl-append, map
+from std.List use append-nil, append_assoc
 from std.Option use Option, some, none
 from std.Path use refl, ap, sym, ◌∙◌, ◌≡◌
 from text.TextBytes use bytes
@@ -260,10 +261,6 @@ pub fails-none : (ws : List Wrote) (k : ℕ) → fails ws k [] ≡ none
 fails-none [] k = refl
 fails-none (w ∷ ws) k = refl
 
--- The first failed write among the events that a trace `t` gained to become `t'`.
-abbrev pub fails_since : List Wrote → List Event → List Event → Option Exception
-fails_since ws t t' = fails ws (length t) (drop (length t) t')
-
 -- A stream as a binding: each event takes the next reply.
 abbrev pub stream : Answer (List Wrote)
 stream ws e = (lawful e (next_reply ws).0, (next_reply ws).1)
@@ -466,3 +463,67 @@ relay-fixed k d v s (e ∷ es) =
   let IH = relay-fixed k d (next_reply v).1 (keeps k s e (reply_in k s e wrote)) es in
   (ap (λ x. (e, x) ∷ (tell_all (relay k) ((next_reply v).1, keeps k s e x) es).0) p ∙ ap (λ l. (e, reply_in k s e wrote) ∷ l) IH.0,
    ap (λ x. (tell_all (relay k) ((next_reply v).1, keeps k s e x) es).1.1) p ∙ IH.1)
+
+-- ---- The stock regimes' instances (#3910, #3687 R3)
+
+-- **The failing binding's keep** (#3371, `binding.rt`'s `Failing`): each write to its stream fails with its
+-- code (`fails_by`), and it keeps nothing, so every later write fails the same way.
+abbrev pub failing : Keep Fails
+failing = kept_by fails_by (λ s e w. s)
+
+-- **The collecting binding's keep** (`binding.rt`'s `Vec<Event>`): every event written (`all_wrote`), and
+-- kept in order.
+abbrev pub collecting : Keep (List Event)
+collecting = kept_by all_wrote (λ es e w. es ++ (e ∷ []))
+
+-- **A regime within another:** each reply `r` gives is one `r'` gives too (it is a fixed point of `r'`).
+-- Every regime is within the lawful one (`Regime.under`).
+abbrev pub Within : {S : Type 0} → Regime S → Regime S → Type 0
+Within {S} r r' = (s : S) (e : Event) (w : Wrote) → Regime.project r' s e (Regime.project r s e w) ≡ Regime.project r s e w
+
+pub fail_if-with_code : (b : Bool) (c : ℕ) (s : Stream) (bs : List ℕ) → with_code c (write s bs) (fail_if b c) ≡ fail_if b c
+unfolding fail_if with_code failed_for fit
+fail_if-with_code true c s bs = refl
+fail_if-with_code false c s bs = refl
+
+pub fail_on-with_code : (st : Stream) (c : ℕ) (e : Event) → with_code c e (fail_on st c e) ≡ fail_on st c e
+unfolding fail_on with_code
+fail_on-with_code st c (write s bs) = fail_if-with_code (same_stream st s) c s bs
+fail_on-with_code st c (uncaught x) = refl
+fail_on-with_code st c (log l) = refl
+
+-- **A pipe that fails each write fails only with its code:** `fails_on st c` is within `fails_only_with c`,
+-- and so is the failing binding's regime at its code.
+pub fails_on-within : {S : Type 0} (st : Stream) (c : ℕ) → Within (fails_on {S = S} st c) (fails_only_with c)
+fails_on-within st c s e w = fail_on-with_code st c e
+
+pub fails_by-within : (s : Fails) (e : Event) (w : Wrote) → with_code (Fails.code s) e (Regime.project fails_by s e w) ≡ Regime.project fails_by s e w
+fails_by-within s e w = fail_on-with_code (Fails.stream s) (Fails.code s) e
+
+-- **What the failing binding says:** each event's reply is `fail_on` at its stream and code, and its state
+-- stays as it was.
+pub predict-failing : (s : Fails) (es : List Event)
+    → tell_all (predict failing) s es ≡ (map (λ e. (e, fail_on (Fails.stream s) (Fails.code s) e)) es, s)
+unfolding tell_all
+predict-failing s [] = refl
+predict-failing s (e ∷ es) = ap (λ x. ((e, fail_on (Fails.stream s) (Fails.code s) e) ∷ x.0, x.1)) (predict-failing s es)
+
+-- **What the collecting binding says:** every event written, and the events kept after those it had.
+pub predict-collecting : (l : List Event) (es : List Event)
+    → tell_all (predict collecting) l es ≡ (map (λ e. (e, wrote)) es, l ++ es)
+unfolding tell_all
+predict-collecting l [] = ap (λ x. ([], x)) (sym (append-nil l))
+predict-collecting l (e ∷ es) =
+  ap (λ x. ((e, wrote) ∷ x.0, x.1)) (predict-collecting (l ++ (e ∷ [])) es)
+    ∙ ap (λ x. ((e, wrote) ∷ map (λ e. (e, wrote)) es, x)) (append_assoc l (e ∷ []) es)
+
+-- **A told run under a determined regime is the predicted one** (#3687 R3): when a run's result and the
+-- binding's state after are those of telling it `es` through the relaying binding (as eval's `tell_trace`
+-- ensures), whatever replies it was given, they are those the predicted binding gives.
+pub relayed-determined : {S R : Type 0} (k : Keep S) → Determined (Keep.regime k) → (f : List Said → R) (es : List Event) (s0 : S) (r : R) (s1 : S)
+    → Relayed (λ b. (f (tell_all (relay k) b es).0, (tell_all (relay k) b es).1)) s0 r s1
+    → (r ≡ f (tell_all (predict k) s0 es).0) × (s1 ≡ (tell_all (predict k) s0 es).1)
+relayed-determined k d f es s0 r s1 p =
+  let q = p.1 [] in
+  let e = relay-fixed k d (p.0 ++ []) s0 es in
+  (sym (ap (λ x. x.0) q) ∙ ap f e.0, sym (ap (λ x. x.1.1) q) ∙ e.1)

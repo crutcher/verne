@@ -34,8 +34,8 @@ what that build prints.
 4. **Running** (`crates/verne/eval`): the lowered code is interpreted, with Julia's types
    (`crates/verne/types`), its method tables and multiple dispatch (`crates/verne/dispatch`), and its
    builtins. It can run in two ways, proved to give exactly the same results: one runs a call by
-   calling itself, and the other (`verne --machine`) keeps the waiting callers as data, so deep
-   recursion doesn't depend on the host's stack. Output is written as it happens, not when the
+   calling itself (`verne --recursion`), and the other, the machine, which `verne` runs by default
+   (#2847), keeps the waiting callers as data, so deep recursion doesn't depend on the host's stack. Output is written as it happens, not when the
    program ends.
 
 **What a program asks of the world.** A running program never reaches outside itself directly.
@@ -498,8 +498,10 @@ from [crates/README.md](crates/README.md).
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/keywords.md](docs/design/keywords.md) | Keyword methods: the body method, plain methods and keyword sorters rc1 lowers a definition to, and the layers for #1851 |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
+| [docs/design/effects-interprocedural.md](docs/design/effects-interprocedural.md) | Effect marks through calls: the options for the soundness statement, how Julia invalidates, and the recommendation for E4 (#3914) |
 | [docs/design/modules.md](docs/design/modules.md) | Modules, bindings, `using`/`import`, `const` and `include`: Julia 1.14 surveyed, and the layers for M11 |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
+| [docs/design/phase-reification.md](docs/design/phase-reification.md) | ADR 0013's phases and passes as types, one driver, options keyed by phase and pass, analyses run on demand, and what that means for tail calls (a design, #4054) |
 | [docs/design/exceptions.md](docs/design/exceptions.md) | `try`, `catch`, `else` and `finally`: what Julia lowers them to, what a throw does, and what is never caught |
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
 | [docs/design/speed.md](docs/design/speed.md) | How fast `verne` is, where its time goes, and how to measure both again |
@@ -511,6 +513,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/proofs-about-programs.md](docs/design/proofs-about-programs.md) | A first claim from a program's bytes to the binary, proved; the Jules and Juliette calculi against Verne; first theorems for proofs about programs |
 | [docs/design/base-inventory.md](docs/design/base-inventory.md) | How far each file of Julia 1.14's `base/` gets through Verne, and the gaps that stop the most |
 | [docs/design/stdlib-inventory.md](docs/design/stdlib-inventory.md) | The same for each package of Julia 1.14's `stdlib/`, in-tree and pinned |
+| [docs/design/conformance-corpus.md](docs/design/conformance-corpus.md) | The conformance corpus as a design (#4010): units, the ladder (parse, lower, load, tests), the fan-out map that ranks blockers, and its incremental rebuild |
 | [adr/](adr/README.md) | The decisions that shape how Verne is built, one folder each |
 | [variants/](variants/README.md) | Where Verne fixes a Julia bug instead of copying it, and the fixes in the fork of Julia |
 | [docs/frontier/](docs/frontier/README.md) | The research frontier: the RFCs, their reviews and the research behind them, kept as the record the design pages cite |

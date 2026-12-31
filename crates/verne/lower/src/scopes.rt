@@ -431,7 +431,7 @@ fn has(list: &[Vec<u8>], x: &[u8]) -> bool
 /// The globals that can make an assignment ambiguous. In a running program
 /// the list in the contract is a view of the bindings at this statement.
 #[derive(Drop)]
-pub(crate) enum Known<'a> {
+pub enum Known<'a> {
     Listed(&'a [Vec<u8>]),
     Globals(&'a [Global]),
 }
@@ -1323,32 +1323,79 @@ fn placeholder_gen(f: &Core, a: &Core) -> bool
     }
 }
 
+/// An application of a macro head to a resolved name.
+fn macro_prefix_is(c: &Core, name: &[u8]) -> bool
+    ensures { result ≡ sc.macro_prefix_is c.now name.now }
+{
+    let Core::App(p) = c else { return false };
+    let (Core::Head(h), Core::Ref(t)) = (&p.0, &p.1) else { return false };
+    same_head(*h, Head::Macrocall) & same(t, name)
+}
+
+/// Look through applications in this body, never through a nested function.
+fn target_count(c: &Core, x: &[u8]) -> u64
+    ensures { result ≡ sc.target_count c.now x.now }
+{
+    let Core::App(p) = c else { return 0 };
+    if let Core::Ref(y) = &p.1 {
+        if macro_prefix_is(&p.0, b"@label") & same(x, y) { return 1; }
+        return target_count(&p.0, x);
+    }
+    target_count(&p.0, x).saturating_add(target_count(&p.1, x))
+}
+
+/// An application prefix alone cannot establish that this is a one-argument call.
+fn extra_jump(f: &Core) -> bool
+    ensures { result ≡ sc.extra_jump f.now }
+{
+    let Core::App(p) = f else { return false };
+    macro_prefix_is(&p.0, b"@label") | macro_prefix_is(&p.0, b"@goto")
+}
+
+fn paired(body: &Core, f: &Core, a: &Core) -> bool
+    ensures { result ≡ sc.paired body.now f.now a.now }
+{
+    let Core::Ref(x) = a else { return false };
+    !same(x, b"_") && (macro_prefix_is(f, b"@label") | macro_prefix_is(f, b"@goto")) && (target_count(body, x) == 1)
+}
+
+/// A zero-argument @generated is the marker in an if condition.
+fn generated_condition(f: &Core, a: &Core) -> bool
+    ensures { result ≡ sc.generated_condition f.now a.now }
+{
+    let Core::Head(h) = f else { return false };
+    same_head(*h, Head::Token(lexer::token::Kind::KwIf)) & macro_prefix_is(a, b"@generated")
+}
+
 /// The first of 1.14's validation errors in a tree, in tree order (`sc.valid_first`; #405, #1867, #2353):
 /// an `&` anywhere; a name of only underscores read, but `(_ for _ in it)`'s body (`placeholder_gen`, #3219); in
-/// a function's body (`in_fn`), a `const` or a form only the top level allows.
-fn valid_first(in_fn: bool, c: &Core) -> Option<Error>
-    ensures { result ≡ sc.valid_first in_fn c.now }
+/// a function's body (`in_fn`), a `const` or a form only the top level allows. A macro call still present in the body
+/// needs expansion before installation (#3064).
+fn valid_first(in_fn: bool, body: &Core, c: &Core) -> Option<Error>
+    ensures { result ≡ sc.valid_in in_fn body.now c.now }
 {
     match c {
         Core::App(p) => {
-            if placeholder_gen(&p.0, &p.1) {
-                valid_first(in_fn, &p.1)
+            if in_fn && generated_condition(&p.0, &p.1) { return None; }
+            if in_fn && extra_jump(&p.0) { return Some(Error::ExpansionGap); }
+            if placeholder_gen(&p.0, &p.1) || (in_fn && paired(body, &p.0, &p.1)) {
+                valid_first(in_fn, body, &p.1)
             } else {
-                valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1)
+                valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1)
             }
         }
-        Core::Assign(_, _, v) => valid_first(in_fn, v),
-        Core::TypedDecl(_, t) => valid_first(in_fn, t),
-        Core::Scope(_, b) => valid_first(in_fn, b),
-        Core::LetIn(_, _, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::LoopFor(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::Seq(p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::SsaLet(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
-        Core::Where(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::Assign(_, _, v) => valid_first(in_fn, body, v),
+        Core::TypedDecl(_, t) => valid_first(in_fn, body, t),
+        Core::Scope(_, b) => valid_first(in_fn, body, b),
+        Core::LetIn(_, _, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::LoopFor(_, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::Seq(p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::SsaLet(_, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
+        Core::Where(_, p) => valid_or_else(valid_first(in_fn, body, &p.0), in_fn, body, &p.1),
         // A destructuring's pattern assigns its names, which reads none of them (#2266).
-        Core::Destructure(p, _) => valid_first(in_fn, &p.1),
-        Core::Method(_, _, p) => valid_first(true, &p.1),
-        Core::Lambda(_, _, p) => valid_first(true, &p.1),
+        Core::Destructure(p, _) => valid_first(in_fn, body, &p.1),
+        Core::Method(_, _, p) => valid_first(true, &p.1, &p.1),
+        Core::Lambda(_, _, p) => valid_first(true, &p.1, &p.1),
         Core::Ref(x) => under_read(x),
         Core::LabelJump(_, x) => under_read(x),
         Core::Invalid => Some(Error::InvalidSyntax),
@@ -1357,7 +1404,10 @@ fn valid_first(in_fn: bool, c: &Core) -> Option<Error>
         Core::Latest => top_only_in(in_fn),
         Core::StructDecl(_, _, _, _, _, _, _) => top_only_in(in_fn),
         Core::TypeDecl(_, _) => top_only_in(in_fn),
-        Core::Head(g) => if top_form(*g) { top_only_in(in_fn) } else { None },
+        // The body must be expanded before installation, even for an uncalled method (#3064).
+        Core::Head(g) => if in_fn & same_head(*g, Head::Macrocall) {
+            Some(Error::ExpansionGap)
+        } else if top_form(*g) { top_only_in(in_fn) } else { None },
         _ => None,
     }
 }
@@ -1386,12 +1436,12 @@ fn top_only_in(in_fn: bool) -> Option<Error>
 }
 
 /// A first error found, or the next part's (`sc.or_else` of `sc.valid_first`).
-fn valid_or_else(a: Option<Error>, in_fn: bool, b: &Core) -> Option<Error>
-    ensures { result ≡ sc.or_else a (sc.valid_first in_fn b.now) }
+fn valid_or_else(a: Option<Error>, in_fn: bool, body: &Core, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.valid_in in_fn body.now b.now) }
 {
     match a {
         Some(e) => Some(e),
-        None => valid_first(in_fn, b),
+        None => valid_first(in_fn, body, b),
     }
 }
 
@@ -1403,7 +1453,8 @@ fn first_err(c: &Core) -> Option<Error>
     if let Core::ModuleBlock = c {
         return None;
     }
-    match valid_first(false, c) {
+    let outer = Core::Bad;
+    match valid_first(false, &outer, c) {
         Some(e) => Some(e),
         None => match jl_first(c) {
             Some(e) => Some(e),
@@ -1516,6 +1567,20 @@ fn label_or_else(a: Option<Error>, in_loop: bool, site: JumpSite, b: &Core) -> O
     match a {
         Some(e) => Some(e),
         None => label_first(in_loop, site, b),
+    }
+}
+
+/// An empty pattern consumes one field without writing a global (#3625).
+fn discard_pattern(p: Res) -> Res
+    ensures { result ≡ sc.discard_pattern p }
+{
+    match p {
+        Res::Global(x) => if crate::placeholder(&x) { Res::Head(Head::Tuple) } else { Res::Global(x) },
+        Res::App(q) => {
+            let (f, a) = *q;
+            Res::App(Box::new((discard_pattern(f), discard_pattern(a))))
+        }
+        other => other,
     }
 }
 
@@ -1643,7 +1708,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let typed = any_typed(env, &crate::pnames(&pt));
             let (rv, st1) = res(known, env, h, v, st);
             let (rp, st2) = res(known, env, h, pt, st1);
-            if typed { (Res::Bad, st2) } else { (Res::Destructure(Box::new((rp, rv))), st2) }
+            if typed { (Res::Bad, st2) } else { (Res::Destructure(Box::new((discard_pattern(rp), rv))), st2) }
         }
         Core::NextOuter(x) => {
             let found = if env.len() > 0 { lookup(&env[1..], &x) } else { None };
@@ -2355,7 +2420,7 @@ pub fn resolve(known: &[Vec<u8>], c: Core) -> (Res, State)
 }
 
 /// Resolve a statement with the current globals or an explicit list (`sc.resolve`).
-pub(crate) fn resolve_in(known: &Known<'_>, c: Core) -> (Res, State)
+pub fn resolve_in(known: &Known<'_>, c: Core) -> (Res, State)
     ensures { result ≡ sc.resolve known.now c }
 {
     let mut st = State { names: Vec::new(), warns: Vec::new(), err: None };
