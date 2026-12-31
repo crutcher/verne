@@ -541,6 +541,40 @@ the module writers, declarations, definitions, types and an assignment's store, 
 | `put_initial-rn`, `module_put_initial-rn`, `parent_names-rn`, `new_module-rn`, `new_root-rn` | Bindings and modules made mid-run, live from version 0: their own renaming given `σ 0 ≡ 0`, the only lemmas that take it. |
 | `cur_unbare-rn`, `cur_unbare-newest`, `add_using-rn`, `cur_set_publics-rn`, `cur_set_publics-newest`, `declare_public-rn` | `using` and `export`: users and names carry no version; the version advances as the writers' does. |
 
+## Exported lemmas (`lemmas/Valid.antt`, `ValidTable.antt`, `ValidProcess.antt`, #4391)
+
+A valid value claims a primitive builtin type only by having its form: no instance, mutable instance, function
+or pointer in it, at any depth, carries the declaration of `Int64`, `Bool`, `Char` or another primitive builtin
+type (`own`). So a valid value whose type is `Int64` is an `int`. The builtins on values, and a builtin's step on
+the definitions and the heap, answer and store valid values given valid ones.
+
+| Name | Says |
+|---|---|
+| `own`, `fits`, `fits_vs`, `fits_l`, `fits_x`, `fits_o` | A primitive builtin type's declaration; a valid value, field list, argument list, exception and outcome. |
+| `new_nothing`, `new_int` | Which types it is about, by two programs: the model's `new` does make an instance with `Nothing`'s declaration, and refuses `Int64`. |
+| `call_full-fit` | **The builtins on values:** `fits_o (b.call_full n vs) ≡ true` given `fits_l vs ≡ true`. |
+| `Rows`, `rows-start`, `rows-grow`, `not-own`, `own-new` (`ValidTable`) | The primitive builtins' rows in a table of declarations, which every table that grew from the first has (types' `Appends`): a declaration of another kind, and a new one, isn't `own`. |
+| `Good`, `apply_param-good`, `apply_open-good`, `named_with-good`, `where_op-good` (`ValidTable`) | An answer that is valid with a table that has the rows; the type operations give one. |
+| `fits_h`, `GoodH`, `call_process-good` (`ValidProcess`) | A heap of valid cells; **the builtins on the definitions and the heap** (`Reflect.call_process`: `new`, `getfield`, `setfield!`, `convert`, `throw` and the others) keep heap and table so, and answer validly. |
+
+## Exported lemmas (`lemmas/ValidRun.antt` and what it stands on, #4391)
+
+Every run keeps the values valid: through each statement, call and answer of a binding, at every depth and fuel,
+with `catch`. The premises are that the literals of the code are valid, and that what the binding replies to a
+call is.
+
+| Name | Says |
+|---|---|
+| `valid-program` (`ValidRun`) | **A program**, `run_program f ci bs`: its result, its globals and its heap are valid at the end. |
+| `valid-top`, `valid-from` | The same for a statement at top level from a valid process, and for a body from its first statement, through any binding. |
+| `valid-runner` | Every call of a body, at every depth and fuel (`Lift`'s `lift`). |
+| `BindingFits`, `refusing-fits` | The premise on the binding; the stock binding that refuses meets it. |
+| `CodeFits`, `BodiesFit`, `fits_code`, `code-fits` | The premise on the literals, and a test that computes it. |
+| `sound-s_step` (`ValidStmt`) | **Every statement:** from a valid machine, a valid one, and a value, frame, ask or exception that is valid. |
+| `sound-call_with`, `sound-apply`, `sound-invoke` (`ValidApply`) | A call statement, dispatch's answer, and a builtin. |
+| `ValidM`, `Sound`, `sound-bind`, `fits_st` (`ValidStep`) | A valid machine; an action that keeps it so, and a sequence of them; a statement whose literals are valid. |
+| `run_builtin-valid` (`ValidModules`), `ValidP`, `start-valid` (`ValidStore`) | Every builtin on the process; a valid process, which the first one is. |
+
 ## Exported lemmas (`lemmas/Unversioned.antt`, #3540, layer A4b2)
 
 No builtin on values gives a version: `Rattle.eval.specs.Lemmas.Unversioned`, that Core's and Base's builtins
