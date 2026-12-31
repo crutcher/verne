@@ -456,6 +456,22 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 | `run_from_with-after`, `eval_ir_under-after`, `eval_ir_in_under-after`, `run_alone-after`, `eval_ir-after`, `eval_ir_in-after` | So are the recursion's roots, through any binding and with or without bodies: from a process with events `t` before its own, the same result and binding's state, and `t` before the process left. Lower's statements are blind through these, with no agreement with the machine. |
 | `after_m-after_m`, `quiet_m-after`, `quiet_m-quiet`, `run_from_with-quiet`, `step_with-quiet` | A machine is its events before its quiet self (`quiet_m`), so the recursion from it is the recursion from the quiet machine with those events in front: why it can hand each step's events to a binding and go on. |
 
+## Exported lemmas (`lemmas/Shortcut.antt`, `lemmas/ShortcutRun.antt`, #2917)
+
+When a stretch of a machine run may be replaced by its result, the contract of RFC 10: the run makes the same exchanges
+with the binding, in the same order, and ends the same way. Nothing in the evaluator uses a shortcut yet.
+
+| Name | Says |
+|---|---|
+| `Silent k st t`, `Sound sc` | `k` moves by `move_plain` lead from `st` to exactly `t` (fuel, handlers and exceptions included). Each goes on, with no request before or after it and no event in the trace. A table of shortcuts is sound if each skips at least one turn, and only such turns. |
+| `move-silent` | Such a move is the same through every binding, and leaves the binding's state as it was. |
+| `run_by-agrees`, `run_trace_by-agrees` | The whole run, `s_run_with`, which `s_run_to` drives: with sound shortcuts it has the same result, machine, binding state and backtrace. `silent-run` and `silent-trace` say it for one stretch, and `silent-weight` that the stretch makes the measure smaller. |
+| `same-interaction` | So, with every exchange recorded, the same `Interaction`. |
+| `listen_by-agrees`, `trace_by-agrees` | The same for the listener, `s_listen_with`, which counts turns: a shortcut is taken only if it fits in what is left. |
+| `lap-sound`, `catch-silent` | Examples: a lap of two jumps, and a throw that is caught without an event. A caught write failure leaves an event, so no shortcut skips it. |
+
+They say nothing about speed, or about a host that interrupts inside a shortcut.
+
 ## Exported lemmas (`lemmas/Telling.antt`, `lemmas/Hearing.antt`, #3370)
 
 Both drivers tell each step's events to the environment binding (`told_m`; the machine's, `move_told`): `Rattle.eval.specs.Lemmas.Telling` and `Rattle.eval.specs.Lemmas.Hearing`.
