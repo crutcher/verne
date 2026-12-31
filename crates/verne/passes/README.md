@@ -77,6 +77,7 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 | `optimize-exit` | Every analysis in `at_exit s` has its result in `optimize s x`. |
 | `optimize-none`, `prepare-code` | With no transform on, the optimizer and `prepare` change no statement. |
 | `apply-drops`, `kept-needs` | A fact a transform doesn't preserve is gone after its step; a fact it keeps rests only on facts it preserves. |
+| `call-free-row`, `call-free-table`, `quiet-of-free` (`lemmas/Calls.antt`, #3914) | The `effect_free` row of a body whose statements act on their frame or call a function Main's global holds (`fn_stmt`: the mark's `read_function` reading names it, and no builtin runs it), when each body a call may enter is an `effect_free` row reading the same (`CoveredAt`). The readings hold where the frame may run (`RunsAt`, `HoldsAt` in `Starts`: its world and each open handler's, as a catch moves it there, `runs-caught`); a step keeps them (`runs-kept`: what the process defines but types is kept, eval's `reads-defined`). A call's step is eval's `call-fn` (`fn-s_step`). `quiet` for such a row comes from its `effect_free` (`quiet-of-free`), since a `quiet` callee may redefine the global. |
 | `check-nil`, `defined-check` (`lemmas/Defined.antt`) | The empty result is a certificate, so the defined slots' result always is. |
 | `require-has`, `require-keeps`, `code-require` | `require` leaves a planned analysis's result, keeps every other known one, and changes no statement. |
 
