@@ -252,7 +252,7 @@ belongs to.
   a slow test: a corpus by `corpus::run_part` (#3230). `--test_arg=600` raises it for one run.
 - **A test compares a generated table's length with its `COUNT`, never a literal** (spills 023
   and 052): `assert!(ds.len() == 35)` broke when a builtin was added, first in eval's tests and then,
-  after eval's fix, in types' (`types/src/tests.rt`). Read `types::builtins::COUNT` or `OPS`; eval's
+  after eval's fix, in types' (`types/tests/src/store_tests.rt`). Read `types::builtins::COUNT` or `OPS`; eval's
   README lists what else changes when the table grows.
 - **A test function's goals can't be answered in `proofs/`** (spill 028): `crate.needs` doesn't
   list test-only functions. A test helper whose goals need a hand proof (`desugar_first`,

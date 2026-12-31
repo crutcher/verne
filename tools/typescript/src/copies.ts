@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * Copies kept in step (#1114). A file that has to be a copy of another, as `types`' own tests keep a
- * copy of `types_testing`'s helpers (a crate's tests can't depend on a crate built on it), says so in
+ * Copies kept in step (#1114). A file that has to be a copy of another, as when a crate's own tests need
+ * the helpers of its testing subcrate (a crate's tests can't depend on a crate built on it), says so in
  * its header: `//! copy-of: PATH`. Past the header (the leading comment, blank and `use` lines, which
  * may differ: each file imports from where it stands), the copy has to match its source line for line.
  *
