@@ -13,8 +13,10 @@ verdict on such a claim is, and what of it depends on the modes. Everything abou
 - **One for each setting, not for each annotation.** `:foldable` claims five settings. `fieldoffset`'s claim of
   `:consistent` is false, and that says nothing about its `:noub`. An annotation is proved when all its settings are.
 - **`proved` is a mark of #3912**: the effects proved of the body, and what the proof read (the methods with the code
-  each call selects, the lookups that failed, the names). A claim is proved if its setting is among the mark's. The
-  claim adds nothing to the proof and the proof doesn't change the note.
+  each call selects, the lookups that failed, the names). A claim is proved if the mark has what its setting needs
+  ([below](#which-mark-proves-which-setting)) and was proved for every argument that the method's signature admits.
+  A mark made for some argument types only (#3952) proves nothing about the others: `f(x) = x + 1` doesn't throw for
+  an `Int64`, and `:nothrow` on it is false. The claim adds nothing to the proof and the proof doesn't change the note.
 - **`refuted` holds the counterexample**: a call that ran and broke the setting, and the methods it needs beside
   Base's own. None: false in every world that has this body and what the call ran. Some: false in the worlds that
   have them.
@@ -49,6 +51,20 @@ method. Checking `Base` once, before a program runs, would miss those 52.
   `@propagate_inbounds`. Which calls are inlined is the compiler's choice, so the claim has to hold for every direct
   call. Its proof is that the check's failing branch is dead. `@boundscheck` and `@propagate_inbounds` claim nothing
   alone: they say where that obligation starts and that it is the caller's.
+
+## Which mark proves which setting
+
+| Setting | What proves it |
+|---|---|
+| `:nothrow` | the mark `Nothrow` |
+| `:effect_free` | the mark `EffectFree`. It says more than Julia's setting: it also asks the binding for nothing but new cells. So a claim on a body with a `ccall` stays open; a missing mark never refutes one |
+| `:noub`, `:noub_if_noinbounds`, `:notaskstate` | no mark: they are to hold of every run of Verne's, by one statement each (#3911) |
+| `:inaccessiblememonly` | no mark yet. It doesn't hold of every run: a body that reads a global `Ref` breaks it, and `Footprint` is about writes only |
+| `:consistent`, `:terminates_globally`, `:terminates_locally` | no mark yet (#3687, question 2) |
+| `:consistent_overlay`, `:nortcall` | no mark: not looked at yet |
+
+A setting without a mark is open. The layer starts with notes on a whole body; one on a part stays open until a part
+is known as a range of statements.
 
 ## Modes
 
