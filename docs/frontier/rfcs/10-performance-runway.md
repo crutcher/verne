@@ -138,12 +138,13 @@ Each step is its own pull request. Steps 4 and 5 are two ways to fill one table.
 Verne's code itself can be rewritten, in `XCode`, the form that the evaluators run (#1695, #1711). [#3687][eplan] plans
 this in steps: facts about the code are proved, such as "never throws", they travel through calls, and a pass that needs
 a fact may use it. The first passes drop a `try` around code that can't throw (#3916), drop dead statements (#3917) and
-work out constant calls (#3919). None of it is built yet.
+work out constant calls (#3919). `main` has the first facts, such as "never throws" and "writes to nothing old", proved also
+through calls (#3911), and a place in `XCode` that keeps them (#4274). No pass is built yet.
 
 | | Rows | Rewrites in `XCode` |
 |---|---|---|
-| **What must be proved** | that the state after a hit is exactly the interpreter's. One lemma for each loop serves every row | the facts that a pass uses, and that the pass keeps what the outside sees. The [relation for passes][passrel] comes first (#3908) |
-| **An allocation** | stops every row | a dead one can go, once that relation allows it: `Equivalent` on `main` counts every allocation |
+| **What must be proved** | that the state after a hit is exactly the interpreter's. One lemma for each loop serves every row | the facts that a pass uses, and that the pass keeps what the outside sees. The [relation for passes][passrel] is on `main` (#3908) |
+| **An allocation** | stops every row | a dead one can go: that relation allows it, and one such program is proved. `Equivalent` still counts every allocation |
 | **What it saves** | the interpreter's work in a silent stretch | statements, calls and `try`s. The interpreter still runs what is left |
 | **Where it helps** | on the machine | on both evaluators of the IR |
 | **Definitions that change** | the guard looks at run time | a fact names what its proof read, and is dropped when that changes |
