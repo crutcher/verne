@@ -27,3 +27,4 @@ checks that every path an ADR names exists.
 | [0010](0010-foreign-call-environment/README.md) | Foreign calls resolve through eval's environment binding, each bound entry under a formal contract | Accepted; amended by its cases 0001–0008 |
 | [0011](0011-plain-tree-evaluators/README.md) | The tree evaluators (eval's and lowering's `reval`) are plain reference implementations, and never optimize | Accepted |
 | [0012](0012-external-specs-modeled-directly/README.md) | An external standard is modeled from the standard; Julia's library and its bindings are implementations of it that may diverge | Accepted |
+| [0013](0013-phase-names/README.md) | The pipeline's phases have identifier names, `{AgentNoun}Phase`, and a pass is named for its phase (`{Thing}{AgentNoun}Pass`); "compile" is kept for code generation | Accepted |
