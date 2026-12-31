@@ -18,6 +18,18 @@ of a package, or the engine that runs it all. Three things follow:
 **Where we stand.** 25 pull requests with 24,500 lines, a third of the lines merged, and no pass in the binary yet: `OptimizerPass` has no case. The
 reason is one wall, and the next section is the door in it.
 
+## What is RFC 15, and what only shares its idea
+
+Three pieces of work ask "who can tell?", and they are kept apart:
+
+| Piece | What it is | Where it lives |
+|---|---|---|
+| **Comparing two runs** | when two runs are the same, and the proofs | RFC 15, #4035 |
+| **The list:** which programs does a change touch, and which changed code does no program enter? | a tool for repairing and releasing our build of Julia. It needs no proof | #4042, in the process for repairs |
+| **A pass in the binary** | `verne` simplifies code before it runs it. RFC 15 gives the proof that this is safe | #4036, behind the check of #4418. No hurry: the language goes first, and the effects work looks at the check before it's built |
+
+The page covers all three, because each result here helps the others. What an update of a package changes for a user stays a later aim (#3084).
+
 ## The door: ask when a function's body starts
 
 Every theorem so far asks for something about the whole program: "nobody ever binds `+`". The binary can't know that. But a
@@ -30,7 +42,7 @@ running body doesn't care about ever. What it reads is fixed by its version (wor
   always says yes. In 1,192 statements that define something and then call, it has to sit at the call.
 - **The refusal can go:** Julia keeps the old meaning there (#4417).
 
-**One check can serve all users,** as readings that a body's mark records (#3952): "`+` ends at Base's" and "dispatch finds Base's method for
+**One check can serve all users** (#4418), as readings that a body's mark records (#3952): "`+` ends at Base's" and "dispatch finds Base's method for
 two `Int64`" (#4415). A pass asks for them, a claim about effects asks for argument types on top (#3687, #3914), special code for a value.
 The body as written stays beside the changed one: if the check says no, that one runs, and nothing has to be undone.
 
@@ -82,21 +94,21 @@ A pass needs facts about Base's own functions, and proving them has become cheap
 program starts from (*proved* for `isnothing`, `>` and `checked_add`; `gcd` with its loop after the whole prelude). Nobody uses yet what such a function *returns*, so
 we go on along a narrow front (#3905):
 
-1. **Keep the laws cheap.** A law about the starting process took 50 million checker steps, which is the limit. With the prelude parsed once it takes about 10.
+1. **Keep the laws cheap** (#4420). A law about the starting process took 50 million checker steps, which is the limit. With the prelude parsed once it takes about 10.
 2. **Facts about all 171 bodies at once.** First the one that use 2 asks for: a call of the program's `f` never enters one of them.
-3. **One repaired function, proved to agree with Julia wherever Julia is right:** `gcdx` (#4116), where our repair had lost right answers. If that works, proofs of repairs become a use of their own.
+3. **One repaired function, proved to agree with Julia wherever Julia is right:** `gcdx` (#4116), where our repair had lost right answers (#4422). If that works, proofs of repairs become a use of their own.
 
 ## What to build
 
 | Line | Steps | Go on when |
 |---|---|---|
-| **A. The list** | the programs that a repair reaches, run first; what no program enters; then comparison by value; then a package in two versions | each step: no changed answer off the list that comes from Julia source |
-| **B. The first pass that runs** | #4417 and #4053; the check at the start with one theorem; an unused sum goes in the binary; then folding and inlining with the same check | all conformance programs agree, with the pass on |
-| **C. One walk** | a run is a chain of a few kinds of change. A property of the process needs a lemma for each kind, and no walk of its own through the evaluator (15 walks and 11,844 lines on `main` today) | a new property costs less than 200 lines; if not, say which statement doesn't fit |
+| **A. The list** (#4042), with the process for repairs | the programs that a repair reaches, run first; what no program enters; then comparison by value | each step: no changed answer off the list that comes from Julia source |
+| **B. The first pass that runs** (#4036), once the check's design is agreed | #4417 and #4053; the check at the start with one theorem; an unused sum goes in the binary; then folding and inlining with the same check | all conformance programs agree, with the pass on |
+| **C. One walk** (#4419) | a run is a chain of a few kinds of change. A property of the process needs a lemma for each kind, and no walk of its own through the evaluator (15 walks and 11,844 lines on `main` today) | a new property costs less than 200 lines; if not, say which statement doesn't fit |
 | **D. Base** | the three steps above | as there |
 | **E. The checker** | after B's theorem: calls, with facts from marks | by the list of right changes that it refuses, most frequent reason first |
 
-A and C wait for nothing. B's check uses the marks that the work on effects uses, so its design goes there first.
+A and C wait for nothing, and D neither. B waits for the check, whose marks are those of the work on effects.
 **Left to others:** effects through calls (#3914), dispatch (#3782), tail calls.
 
 ## More ideas, each with a first try
