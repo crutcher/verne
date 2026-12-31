@@ -394,16 +394,29 @@ bigf_arith o x y = bigf_arith_of o (bf.precision_of x) (bf.value_of x) (bf.preci
 -- Two values, one a `BigFloat`: the other read exactly (`exact_mp`), but for `/` of a `BigInt` by a
 -- `BigFloat`, which has no `mpfr_z_div` and promotes the `BigInt` to 256 bits first. A value that is no
 -- number refused (1456: Julia's `MethodError` lists candidates Verne doesn't have).
-abbrev pub bigfs : ℕ → Value → Value → Outcome
-bigfs o (bigint n) b = elim (exact_mp b) [
+abbrev pub promoted_mp : ℕ → Value → Value → Outcome
+promoted_mp o (bigint n) b = elim (exact_mp b) [
   | some y ↦ cond (ops.is_divide o) (bigf_arith o (int_mp n) y)
       (elim (exact_mp (bigint n)) [ | some x ↦ bigf_arith o x y | none ↦ thrown (refused 1456) ])
   | none ↦ thrown (refused 1456)
 ]
-bigfs o a b = elim (exact_mp a) [
+promoted_mp o a b = elim (exact_mp a) [
   | some x ↦ elim (exact_mp b) [ | some y ↦ bigf_arith o x y | none ↦ thrown (refused 1456) ]
   | none ↦ thrown (refused 1456)
 ]
+
+-- Julia's Bool methods (base/bool.jl, #3602). Adding false and multiplying by true
+-- leave x alone. Multiplying by false copies the sign of x onto zero.
+abbrev pub bool_mp : ℕ → Bool → Mp → Outcome
+bool_mp o t x = cond (ops.is_times o && not t)
+  (ok (bigfloat (mp 256 (bf.big_zero (bf.negative_of (bf.value_of x)))))) (ok (bigfloat x))
+
+abbrev pub bigfs : ℕ → Value → Value → Outcome
+bigfs o (bool t) (bigfloat x) = cond (ops.is_times o || (ops.is_plus o && not t))
+  (bool_mp o t x) (promoted_mp o (bool t) (bigfloat x))
+bigfs o (bigfloat x) (bool t) = cond (ops.is_times o || (ops.is_plus o && not t))
+  (bool_mp o t x) (promoted_mp o (bigfloat x) (bool t))
+bigfs o a b = promoted_mp o a b
 
 -- One `BigFloat`: `+x` is itself; `-x` negated, at its precision (`mpfr_neg`); anything else refused (1456).
 abbrev pub bigf_unary : ℕ → Mp → Outcome
@@ -559,17 +572,49 @@ number_equal a b = cond (is_bigf a || is_bigf b) (bigf_equal a b) (cond (is_big 
     | none ↦ identical a b
   ]))))
 
--- `==`: tuples of as many elements, each `==`; ranges both empty, or of the same ends; anything else
--- as `number_equal`.
+-- An open type that isn't a variable (#3301): rc2's `==` on it is `jl_types_equal`, mutual subtyping, which
+-- egal decides only where it holds; a variable's `==` is egal.
+abbrev pub open_type : Value → Bool
+open_type (typ (ty_g h var_k f) n) = false
+open_type (typ (ty_g h k f) n) = true
+open_type v = false
+
+-- Equality can stop without a truth value. A tuple stops on the first such pair or
+-- mismatch, after checking its arity. This includes the field tuples of NamedTuples.
+pub data Equality : Type 0 where
+  agrees : Equality
+  differs : Equality
+  wide_pair : Equality
+  open_pair : Equality
+
+abbrev pub verdict : Bool → Equality
+verdict t = cond t agrees differs
+
+abbrev pub eq_answer : Equality → Outcome
+eq_answer agrees = ok (bool true)
+eq_answer differs = ok (bool false)
+eq_answer wide_pair = thrown (refused 1472)
+eq_answer open_pair = thrown (refused 1471)
+
+abbrev pub matched : Equality → Bool
+matched agrees = true
+matched other = false
+
+abbrev pub mismatch : Equality → Bool
+mismatch differs = true
+mismatch other = false
+
 abbrev mutual
-  pub equal : Value → Value → Bool
-  equal (tuple xs) (tuple ys) = equal_all xs ys
-  equal (range a b) (range c d) = (i.less b a && i.less d c) || (eqb a c && eqb b d)
-  equal a b = number_equal (flat a) (flat b)
-  pub equal_all : Values → Values → Bool
-  equal_all vnil vnil = true
-  equal_all (vcons x xs) (vcons y ys) = equal x y && equal_all xs ys
-  equal_all xs ys = false
+  pub equal : Value → Value → Equality
+  equal (tuple xs) (tuple ys) = cond (eqb (length (to_list xs)) (length (to_list ys))) (equal_all xs ys) differs
+  equal (range a b) (range c d) = verdict ((i.less b a && i.less d c) || (eqb a c && eqb b d))
+  equal a b = cond (wide_float a b) wide_pair (
+    cond ((open_type a || open_type b) && not (identical a b)) open_pair
+      (verdict (number_equal (flat a) (flat b))))
+  pub equal_all : Values → Values → Equality
+  equal_all vnil vnil = agrees
+  equal_all (vcons x xs) (vcons y ys) = cond (matched (equal x y)) (equal_all xs ys) (equal x y)
+  equal_all xs ys = differs
 
 -- A number as a Float64, as Julia promotes an Int64 or a Bool to meet one.
 abbrev pub as_float : Value → Option Float
@@ -774,7 +819,8 @@ abbrev mutual
   less_all vnil vnil = ok (bool false)
   less_all vnil (vcons y ys) = ok (bool true)
   less_all (vcons x xs) vnil = ok (bool false)
-  less_all (vcons x xs) (vcons y ys) = cond (equal x y) (less_all xs ys) (less x y)
+  less_all (vcons x xs) (vcons y ys) =
+    let e = equal x y in cond (matched e) (less_all xs ys) (cond (mismatch e) (less x y) (eq_answer e))
 
 -- Whether a value is a tuple or a range, which `<` orders as `less` does.
 -- A `UnitRange`: `+`, `-` and `*` of one and a number are Base's range arithmetic, whose results
@@ -791,7 +837,7 @@ is_seq other = false
 
 -- `<=` from `<`, as Julia's generic one: `(a < b) | (a == b)`.
 abbrev pub or_equal : Value → Value → Outcome → Outcome
-or_equal a b (ok (bool t)) = ok (bool (t || equal a b))
+or_equal a b (ok (bool t)) = cond t (ok (bool true)) (eq_answer (equal a b))
 or_equal a b o = o
 
 -- A comparison (17 `<`, 18 `<=`, 19 `>`, 20 `>=`) with a tuple or a range: by `less` (#419).
@@ -808,19 +854,10 @@ power name (int x) (bool y) = ok (int (cond y x 1))
 power name (int x) (int p) = ip.pow x p
 power name a b = cond (is_number a && is_number b) (thrown unsupported) (thrown (method_error name []))
 
--- An open type that isn't a variable (#3301): rc2's `==` on it is `jl_types_equal`, mutual subtyping, which
--- egal decides only where it holds; a variable's `==` is egal.
-abbrev pub open_type : Value → Bool
-open_type (typ (ty_g h var_k f) n) = false
-open_type (typ (ty_g h k f) n) = true
-open_type v = false
-
 abbrev pub binary : ℕ → List ℕ → Value → Value → Outcome
 binary o name a b =
   cond (ops.is_pow o) (power name a b) (
-  cond (ops.is_eq o && wide_float a b) (thrown unsupported) (
-  cond (ops.is_eq o && (open_type a || open_type b) && not (identical a b)) (thrown (refused 1471)) (
-  cond (ops.is_eq o) (ok (bool (equal a b))) (
+  cond (ops.is_eq o) (eq_answer (equal a b)) (
   cond (ops.is_egal o) (ok (bool (identical a b))) (
   cond (ops.is_not_egal o) (ok (bool (not (identical a b)))) (
   cond (is_bigf a || is_bigf b) (bigfs o a b) (
@@ -828,7 +865,7 @@ binary o name a b =
   cond ((ops.is_plus o || ops.is_minus o || ops.is_times o) && (is_range a || is_range b)) (thrown unsupported) (
   cond ((ops.is_lt o || ops.is_le o) && (is_seq a || is_seq b)) (ordered o a b)
     (cond (is_fixed a || is_fixed b) (fixeds o name a b)
-      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b))))))))))))
+      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b))))))))))
 
 -- A conversion of one value (28 `Float64`, 29 `Int64`, 30 `Bool`): exact, or `InexactError`; `nothing`
 -- is a `MethodError`.
