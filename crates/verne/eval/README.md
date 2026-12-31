@@ -521,6 +521,21 @@ The stock digits keep the pointer laws the specs state: `Rattle.eval.specs.Lemma
 | `Stock`, `stock-same`, `stock-aligned`, `stock-resolve_address`, `stock-disjoint`, `stock-laws` | A model whose digits are the stock ones and which resolves by them for a counter of its state keeps every pointer law, `Disjoint` at 2^32. |
 | `refuse-stock`, `poke-stock`, `shift-stock`, `counted-stock`, `ranking-stock` | The stock models are such (`counted`: platform's and cli's bindings), and so is the ranking binding around one. |
 
+## Exported lemmas (`lemmas/Regions.antt`, #4000)
+
+Addresses numbered in the order in which they are first asked (`Foreign`'s `numbered`, with the list of `specs/Regions.antt`) keep the laws
+of `specs/AddressLaws.antt`: `Rattle.eval.specs.Lemmas.Regions`. No binding that the evaluators run with numbers so yet.
+
+| Name | Says |
+|---|---|
+| `Good`, `good-start`, `good-later` | A cell's place leads back to the cell, and a place's cell to the place: so it is in the empty list, and after every ask. |
+| `same-number`, `round-trip`, `resolve-stays`, `address-back` | The four laws, from every state whose list is `Good`, whatever the binding does with calls. |
+| `commands`, `commands-go`, `across-number`, `across-trip`, `across-resolve`, `across-back` | The four laws from one command of a run to a later one, when only the regions go on and each command has its own reply and counter. |
+| `low`, `low-keeps`, `low-fails` | A binding under which `UInt(Ptr(8))` isn't 8 keeps the other laws, and not `AddressBack`. |
+| `numbered-aligned`, `numbered-pointer`, `numbered-unbound`, `numbered-keeps`, `numbered-fits` | The other laws of a binding, from every state. |
+| `cells-apart` | Under any binding that keeps `RoundTrip`, two cells' ranges don't overlap. |
+| `guess-first`, `guess-far`, `offset-past` | Three small runs, computed. |
+
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
 The order-only binding can't tell a run's versions from the run's versions renamed:
