@@ -781,6 +781,18 @@ type's form.
 | `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
 | `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
 
+## Exported lemmas (`lemmas/ProgramStays.antt`, #4386)
+
+A program leaves the name `x` as it was, from a process that holds no module but under the names given, through a host that
+is told each event (`RunWith.bound_by`, as the binary's is). A caller computes the premise of each statement, and what is
+asked of values and literals is proved.
+
+| Name | Says |
+|---|---|
+| `program-stays` | **A program, statement by statement**, up to its end or the first file it loads. cli's `base-stays` is this from Base's process, through the binary's host. |
+| `one-stays` | One statement, whether it ends with a value or an exception. |
+| `Passes`, `One` | What is asked of each: eval's `top_clean` passes its code, and its run with the bodies shut that `clean` refuses doesn't end in `unsupported`. `module`, `using`, `import` and `export` aren't covered. |
+
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
 ADR 0008 makes closure names Exact: `f = x -> x; println(f)` prints `#1` on rc1, as a file and under

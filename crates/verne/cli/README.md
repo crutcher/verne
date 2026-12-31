@@ -51,8 +51,9 @@ The crate's tests are a package of their own, [`tests/`](tests/). They see the c
 proving them doesn't prove the crate again (#4282).
 
 - **What programs compute** (`lemmas/`): the binary's binding replies with valid values (`hosted-valid`), so a program's
-  values are valid (`hosted-program`, #4391); and a program's statements leave a name that they don't write as Base's
-  process has it (`base-stays`, #4386), for code that eval's `module_free` check passes.
+  values are valid (`hosted-program`, #4391); and a program leaves a name that it doesn't write as Base's
+  process has it (`base-stays`, #4386), if each of its statements passes eval's `module_free` check. `tests/` computes
+  that for `+` and `y = 1; f(x::Int64) = (x + 1; x); println(f(y))`.
 - **Proofs:** `interpret` is proved equal to `specs.interpret`, its ending and its output, through
   the layer equations in `proofs/Run.antt`. Four planted bugs were refused: a warning taken for an
   error, a size bound off by one, no `Expr` taken for too large, and another parser depth. Four more

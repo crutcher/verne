@@ -1,5 +1,6 @@
 //! Whether a process holds no module where a value could reach one, and whether a code reads none
-//! (#4386, `specs/ModuleFree.antt`): what `lemmas/OneName.antt` asks of the start of a run, as a check.
+//! (#4386, `specs/ModuleFree.antt`): what `lemmas/Unread.antt` asks
+//! of a run, as a check: of its start, of each statement's code (`top_clean`), and the bodies to run it with (`tidy`).
 
 use base::values::{same_bytes, Value};
 use core::marker::Model;
@@ -8,6 +9,9 @@ use ir::{Module, Operand, Rhs, Stmt, Target};
 use xir::{XCode, XStmt};
 
 ghost { use Rattle.eval.specs.ModuleFree as mf };
+ghost { use Rattle.eval.specs.Shut as sh };
+ghost { use Rattle.eval.specs.Reads as rd };
+ghost { from Rattle.xir.specs use julia };
 
 fn owned(n: &[u8]) -> Vec<u8>
     ensures { result ≡ n.now }
@@ -241,6 +245,131 @@ pub fn clean(ls: &[Vec<u8>], x: &[u8], b: &XCode) -> bool
     for st in &b.code {
         let free = match st { XStmt::Julia(s) => stmt_free(ls, s) };
         if !(free & own_spares(x, st)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The body with each statement `unreachable`, as many as they were (`shut_all`).
+fn shut_all(ss: &[XStmt]) -> Vec<XStmt>
+    ensures { result ≡ sh.shut_all ss.now }
+{
+    let mut out: Vec<XStmt> = Vec::new();
+    for _s in ss {
+        out.push(XStmt::Julia(Stmt::Unreachable));
+    }
+    out
+}
+
+/// The body as it is if it can't bind `x`, else shut (`kept_or_shut`).
+fn kept_or_shut(ls: &[Vec<u8>], x: &[u8], b: XCode) -> XCode
+    ensures { result ≡ sh.kept_or_shut (mf.clean ls.now x.now) b }
+{
+    let mut b = b;
+    if !clean(ls, x, &b) {
+        b.code = shut_all(&b.code);
+    }
+    b
+}
+
+/// **The bodies, each one that could bind `x` shut** (`mf.tidy`): a run that doesn't end in `unsupported` with these is the
+/// run with the bodies given (`lemmas/NeverEntered.antt`).
+pub fn tidy(ls: &[Vec<u8>], x: &[u8], bs: Option<Vec<XCode>>) -> Option<Vec<XCode>>
+    ensures { result ≡ mf.tidy ls.now x.now bs }
+{
+    let given = bs?;
+    let mut out: Vec<XCode> = Vec::new();
+    for b in given {
+        out.push(kept_or_shut(ls, x, b));
+    }
+    Some(out)
+}
+
+// ---- A statement at top level
+
+/// Whether a statement only keeps what a name of `ls` holds (`mf.holds`).
+fn holds(ls: &[Vec<u8>], st: &XStmt) -> bool
+    ensures { result ≡ mf.holds ls.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Atom(Operand::Global(_, n))) => one_of(ls, n),
+        _ => false,
+    }
+}
+
+/// Whether an operand reads the place of such a statement (`mf.sees`).
+fn sees(ls: &[Vec<u8>], ss: &[XStmt], x: &Operand) -> bool
+    ensures { result ≡ mf.sees ls.now ss.now x.now }
+{
+    match x {
+        Operand::Ssa(j) => match ss.get(j.saturating_sub(1)) {
+            Some(st) => holds(ls, st),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn sees_any(ls: &[Vec<u8>], ss: &[XStmt], xs: &[Operand]) -> bool
+    ensures { result ≡ mf.sees_any ls.now ss.now xs.now }
+{
+    for x in xs {
+        if sees(ls, ss, x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a statement reads the place of one that keeps a module (`mf.sees_any` of its `operands`).
+fn stmt_sees(ls: &[Vec<u8>], ss: &[XStmt], s: &Stmt) -> bool
+    ensures { result ≡ mf.sees_any ls.now ss.now (rd.operands (julia s.now)) }
+{
+    match s {
+        Stmt::Call(xs) => sees_any(ls, ss, xs),
+        Stmt::Atom(x) => sees(ls, ss, x),
+        Stmt::Assign(_, Rhs::Call(xs)) => sees_any(ls, ss, xs),
+        Stmt::Assign(_, Rhs::Atom(x)) => sees(ls, ss, x),
+        Stmt::GotoIfNot(c, _) => sees(ls, ss, c),
+        Stmt::Ret(x) => sees(ls, ss, x),
+        Stmt::PopException(x) => sees(ls, ss, x),
+        Stmt::DefineMethod(_, ts, vs, _) => sees_any(ls, ss, ts) | sees_any(ls, ss, vs),
+        Stmt::DeclareType(_, x) => sees(ls, ss, x),
+        Stmt::NewStruct(xs) => sees_any(ls, ss, xs),
+        Stmt::DeclareConst(_, x) => sees(ls, ss, x),
+        Stmt::DeclareGlobal(_, x) => sees(ls, ss, x),
+        Stmt::ForeignCall(_, xs) => sees_any(ls, ss, xs),
+        Stmt::ForeignGlobal(_, x) => sees(ls, ss, x),
+        Stmt::DeclareStruct(_, x, _, _, ts, ps, _) => sees(ls, ss, x) | sees_any(ls, ss, ts) | sees_any(ls, ss, ps),
+        Stmt::ReserveStruct(_, x, _, _, _) => sees(ls, ss, x),
+        Stmt::FillStruct(x, ts) => sees(ls, ss, x) | sees_any(ls, ss, ts),
+        _ => false,
+    }
+}
+
+/// Whether a call is `Core.declare_global(m, :y, strong)` with another name than `x` (`mf.declares`).
+fn declares(x: &[u8], st: &XStmt) -> bool
+    ensures { result ≡ mf.declares x.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => match xs.as_slice() {
+            [Operand::Global(Module::Core, f), _, Operand::Literal(Value::Symbol(y)), Operand::Literal(Value::Bool(_))] =>
+                same_bytes(f, b"declare_global") & !same_bytes(y, x),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// **Whether a top-level code can't bind `x`** (`mf.top_clean`), from a process that holds no module but under the names
+/// `ls`: as `clean`, and it may declare other names in a module that it reads for that alone.
+pub fn top_clean(ls: &[Vec<u8>], x: &[u8], b: &XCode) -> bool
+    ensures { result ≡ mf.top_clean ls.now x.now b.now }
+{
+    for st in &b.code {
+        let plain = match st { XStmt::Julia(s) => stmt_free(ls, s) & own_spares(x, st) & !stmt_sees(ls, &b.code, s) };
+        if !(holds(ls, st) | declares(x, st) | plain) {
             return false;
         }
     }

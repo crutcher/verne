@@ -17,6 +17,9 @@ that they had.
 - **Sessions:** the evaluator option, `include`, `using`, what the host's binding is told and when, a write
   that fails, and foreign calls.
 
+`src/module_free_tests.rt` computes the premises of `lemmas/Programs.antt`'s `base-stays` (#4386) for `y = 1; f(x::Int64) =
+(x + 1; x); println(f(y))`, which so never binds Main's `+`, and what the check refuses.
+
 ## Running it
 
 ```
