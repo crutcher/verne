@@ -1,0 +1,453 @@
+-- The body a call enters is the one its lookup found (E4 layer 1, #3914, option C of
+-- docs/design/effects-interprocedural.md). A statement's step that enters a body (`s_call k fr dst`) got
+-- there through `s_apply` alone: dispatch, at the caller's world, on the call type, chose entry `j` of the
+-- method table, and `k` is that entry's body (`suc (Entry.method e)`). So a mark that relies on a callee's
+-- summary needs only the entry its reading names: a `looked_up ct ks` reading that holds names that entry
+-- (`entered-reading`).
+--
+-- - `EnteredAt k fr m`: the witness, read in the machine after the step: the entry `j` (`e`, in the table),
+--   `k` its body, and `found`, on the store the call type was interned in, giving exactly `j` at the callee
+--   frame's world (`Frame.at fr`, the caller's).
+-- - `Post Q r`, `Gives Q k`: a result accepted by `Q` in the machine after; a stop always is. `Gives` holds
+--   of a sequence when it holds of what comes last (`gives-bind`), so reads and interning need nothing.
+-- - `gives-s_step`: every statement's step gives `SEntered`; `gives-s_call` every call's result `Entered`.
+--
+-- Not here: which call type a call has (a typed column, E4 layer 4), and that the interned store is a
+-- prefix of the machine's after the step.
+from Prim.Native.Nat use ℕ, suc, ◌^◌
+from native.Bool use leb, ltb, eqb
+from native.List use get_elem?, length, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, unsupported, refused, not_callable, method_error
+from Rattle.types.types use Node
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.xir.specs use XStmt, julia, looked_up
+from Rattle.ir.specs use Operand, Rhs
+use Rattle.ir.specs as i
+from Rattle.eval.specs.Code use Code
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind, pure
+from Rattle.eval.specs.Marks use found, same_found, reads_alike
+from Rattle.eval.specs.Store use defs_of, seals_of, base_globals_of, heap_of, with_defs
+from Rattle.eval.specs.Foreign use Request, call_request
+use Rattle.eval.specs.PointerCells as ptrs
+use Rattle.eval.specs.Construct as cs
+use Rattle.types.specs.Sets as ss
+use Rattle.dispatch.specs as dp
+use Rattle.eval.specs.Unheld as uh
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Builtins as b
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, frame_at, Called, ready, enter, asked, ready_m, SControl, plain, s_call, s_ask, plain_m,
+    s_apply, probe, made_found, s_fn, world_m, world_ask, ptr_or, ptr_called, invoked, invoke, hidden, settled, defers,
+    deferred, deferred_found, invoke_settled, builtin_run, guarded, s_found, s_base, read_base, s_builtin, s_kw, s_kw_found,
+    kw_values, s_named, s_user_call, s_value_call, s_splat_then, s_splat_m, s_kwcall_m, rethrow_m, builtin_called, builtin_call,
+    s_call_with, s_rhs_with, on_called, deliver, own_or_ask, s_foreign, new_m, s_step, local_step, read_m, callee_m, kwcall_m,
+    is_kwcall, is_rethrow, is_apply_iterate, by_name, has_bodies, own_op, bare_m, decl_of, is_apply_type, apply_type_m,
+    is_where_op, where_m, is_declare_op, decl_op_m, splats, Dest, to_ssa, to_place, may_take, meets_base, prelude_fits, base_entry,
+    Control, dispatch_type, with_process, partial_m, val_m, open_refusal, fn_name, prog_bodies, args_for, statics_at, with_statics, entry_frame,
+    replied, own_missing, stored, new_cell, owned_entry, eq_inside, closed, all_owned, any_base, made_reach
+from Rattle.eval.specs.Modules use bare_into
+from Rattle.eval.specs.Lemmas.AgedRun use ptr_shaped, ptr_called-shaped
+
+-- ---- What a step entered
+
+-- Body `k`, entered in frame `fr`, is the body of the entry dispatch found, alone, at the frame's world.
+-- Body `k` is entry `j`'s.
+abbrev pub entry_body : List Entry → ℕ → ℕ → Bool
+entry_body tb j k = elim (get_elem? tb j) [ | some en ↦ eqb k (suc (Entry.method en)) | none ↦ false ]
+
+abbrev pub EnteredAt : ℕ → Frame → Machine → Type 0
+EnteredAt k fr m = (j : ℕ) × (st : List Node) × (ct : ℕ)
+  × (entry_body (pr.Defs.table (defs_of (Machine.process m))) j k ≡ true)
+  × (same_found (found (d.with_store st (defs_of (Machine.process m))) (Frame.at fr) ct) (j ∷ []) ≡ true)
+
+abbrev pub Entered : Called → Machine → Type 0
+Entered (ready v) m = Unit {0}
+Entered (enter k fr) m = EnteredAt k fr m
+Entered (asked q) m = Unit {0}
+
+abbrev pub SEntered : SControl → Machine → Type 0
+SEntered (plain c) m = Unit {0}
+SEntered (s_call k fr dst) m = EnteredAt k fr m
+SEntered (s_ask q dst) m = Unit {0}
+
+-- The entry: body `k` is its method's.
+pub entry_body-entry : (tb : List Entry) (j k : ℕ) → entry_body tb j k ≡ true → (en : Entry) × (get_elem? tb j ≡ some en) × (k ≡ suc (Entry.method en))
+entry_body-entry tb j k h = elim (get_elem? tb j) as (λ o. get_elem? tb j ≡ o → (en : Entry) × (get_elem? tb j ≡ some en) × (k ≡ suc (Entry.method en))) [
+  | some en ↦ λ e. (en, e, grind (e, h))
+  | none ↦ λ e. let f : false ≡ true = grind (e, h) in absurd (cc f)
+] refl
+
+one-list : (j : ℕ) (js : List ℕ) → same_found (some js) (j ∷ []) ≡ true → js ≡ j ∷ []
+one-list j [] h = let f : false ≡ true = grind (h) in absurd (cc f)
+one-list j (a ∷ []) h = grind (h)
+one-list j (a ∷ b ∷ r) h = let f : false ≡ true = grind (h) in absurd (cc f)
+
+-- **A reading of the call type that holds where the step found entry `j` alone names `j` alone.**
+pub entered-reading : (j : ℕ) (o : Option (List ℕ)) (ks : List ℕ) → same_found o (j ∷ []) ≡ true → same_found o ks ≡ true → ks ≡ j ∷ []
+entered-reading j (some js) ks h1 h2 = let e : js ≡ j ∷ [] = one-list j js h1 in grind (e, h2, one-list j ks (grind (e, h2)))
+entered-reading j none ks h1 h2 = absurd (cc h1)
+
+-- ---- Results accepted after a step
+
+abbrev pub Post : {X : Type 0} → (X → Machine → Type 0) → Step X × Machine → Type 0
+Post Q (done x, m) = Q x m
+Post Q (stop e, m) = Unit {0}
+
+abbrev pub Gives : {X : Type 0} → (X → Machine → Type 0) → MS Machine X → Type 0
+Gives Q k = (m : Machine) → Post Q (k m)
+
+pub post-then : {A X : Type 0} (Q : A → Machine → Type 0) (R : X → Machine → Type 0) (r : Step A × Machine) (h : A → MS Machine X)
+    → Post Q r → ((a : A) (m : Machine) → Q a m → Post R (h a m)) → Post R (bind_step r h)
+post-then Q R (done a, m) h pq hh = hh a m pq
+post-then Q R (stop y, m) h pq hh = tt
+
+pub post-bind_step : {A X : Type 0} (Q : X → Machine → Type 0) (r : Step A × Machine) (h : A → MS Machine X)
+    → ((a : A) → Gives Q (h a)) → Post Q (bind_step r h)
+post-bind_step Q (done a, m) h hh = hh a m
+post-bind_step Q (stop y, m) h hh = tt
+
+pub gives-bind : {A X : Type 0} (Q : X → Machine → Type 0) (k : MS Machine A) (h : A → MS Machine X) → ((a : A) → Gives Q (h a)) → Gives Q (bind k h)
+gives-bind Q k h hh m = post-bind_step Q (k m) h hh
+
+pub post-cond : {X : Type 0} (Q : X → Machine → Type 0) (c : Bool) (x y : Step X × Machine) → Post Q x → Post Q y → Post Q (cond c x y)
+post-cond Q true x y px py = px
+post-cond Q false x y px py = py
+
+pub gives-cond : {X : Type 0} (Q : X → Machine → Type 0) (c : Bool) (k h : MS Machine X) → Gives Q k → Gives Q h → Gives Q (cond c k h)
+gives-cond Q true k h gk gh = gk
+gives-cond Q false k h gk gh = gh
+
+abbrev pub stopped : {X : Type 0} → Step X × Machine → Bool
+stopped (done x, m) = false
+stopped (stop y, m) = true
+
+pub post-stopped : {X : Type 0} (Q : X → Machine → Type 0) (r : Step X × Machine) → stopped r ≡ true → Post Q r
+post-stopped Q (done x, m) h = absurd (cc h)
+post-stopped Q (stop y, m) h = tt
+
+post-ready : (a : Step Value) (m : Machine) → Post Entered (map_step ready a, m)
+post-ready (done v) m = tt
+post-ready (stop y) m = tt
+
+pub gives-ready : (k : MS Machine Value) → Gives Entered (ready_m k)
+gives-ready k m = post-ready (k m).0 (k m).1
+
+-- A result that enters only as `h` says.
+pub post-enter : (r : Step Called × Machine) → ((k : ℕ) (fr : Frame) (m : Machine) → r ≡ (done (enter k fr), m) → EnteredAt k fr m) → Post Entered r
+post-enter (done (enter k fr), m) h = h k fr m refl
+post-enter (done (ready v), m) h = tt
+post-enter (done (asked q), m) h = tt
+post-enter (stop y, m) h = tt
+
+post-plain : {C : Type 0} (pl : C → SControl) (a : Step C) (m : Machine) → ((c : C) (m1 : Machine) → SEntered (pl c) m1) → Post SEntered (map_step pl a, m)
+post-plain pl (done c) m h = h c m
+post-plain pl (stop y) m h = tt
+
+-- ---- The call that enters: `s_apply`
+
+-- What `s_apply` interned, the call type, and the entry dispatch found (0 where none).
+abbrev pub apply_type_of : Value → List Value → Machine → List Node × Option ℕ
+apply_type_of fv vs m =
+  let defs = defs_of (Machine.process m) in
+  dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs
+
+abbrev pub apply_ct : Value → List Value → Machine → ℕ
+apply_ct fv vs m = elim (apply_type_of fv vs m).1 [ | some ct ↦ ct | none ↦ 0 ]
+
+abbrev pub apply_j : Value → List Value → Machine → ℕ
+apply_j fv vs m =
+  let defs = defs_of (Machine.process m) in
+  elim (dp.dispatch (apply_type_of fv vs m).0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) (apply_ct fv vs m)) [
+    | Runs j ↦ j | NoMethod ↦ 0 | Ambiguous a ↦ 0 | GaveUp ↦ 0 ]
+
+apply-entry : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2) → entry_body (pr.Defs.table (defs_of (Machine.process m2))) (apply_j fv vs m) k ≡ true
+apply-entry bs dl fv vs m k fr m2 h = grind (h) steps 12800000
+
+apply-found : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2)
+    → same_found (found (d.with_store (apply_type_of fv vs m).0 (defs_of (Machine.process m2))) (Frame.at fr) (apply_ct fv vs m)) (apply_j fv vs m ∷ []) ≡ true
+apply-found bs dl fv vs m k fr m2 h = grind (h) steps 12800000
+
+pub gives-s_apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Gives Entered (s_apply bs dl fv vs)
+gives-s_apply bs dl fv vs m = post-enter (s_apply bs dl fv vs m) (λ k fr m2 h.
+  (apply_j fv vs m, (apply_type_of fv vs m).0, apply_ct fv vs m, apply-entry bs dl fv vs m k fr m2 h, apply-found bs dl fv vs m k fr m2 h))
+
+-- ---- Every call that may reach it
+
+pub gives-made_found : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Gives Entered (made_found bs dl fv vs o)
+gives-made_found bs dl fv vs (some (Runs k)) m = post-cond Entered (owned_entry (defs_of (Machine.process m)) k) (s_apply bs dl fv vs m) (stop (refused 1573), m) (gives-s_apply bs dl fv vs m) tt
+gives-made_found bs dl fv vs (some NoMethod) m = tt
+gives-made_found bs dl fv vs (some (Ambiguous a)) m = tt
+gives-made_found bs dl fv vs (some GaveUp) m = tt
+gives-made_found bs dl fv vs none m = tt
+
+pub gives-s_fn : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Gives Entered (s_fn bs dl fv vs)
+gives-s_fn bs dl fv vs m = post-cond Entered _ _ _ (gives-made_found bs dl fv vs (probe fv vs m).0 (probe fv vs m).1) (gives-s_apply bs dl fv vs m)
+
+entered-shaped : (c : Called) (m : Machine) → ptr_shaped c ≡ true → Entered c m
+entered-shaped (ready v) m h = tt
+entered-shaped (asked q) m h = tt
+entered-shaped (enter k fr) m h = absurd (cc h)
+
+pub gives-ptr_or : (n : List ℕ) (vs : List Value) (k : MS Machine Called) → Gives Entered k → Gives Entered (ptr_or n vs k)
+gives-ptr_or n vs k gk m =
+  elim (ptr_called (defs_of (Machine.process m)) n vs) as (λ o. ptr_called (defs_of (Machine.process m)) n vs ≡ o → Post Entered (ptr_or n vs k m)) [
+    | some c ↦ λ e. rw (e) (entered-shaped c m (ptr_called-shaped (defs_of (Machine.process m)) n vs c e))
+    | none ↦ λ e. rw (e) (gk m)
+  ] refl
+
+pub gives-invoked : (n : List ℕ) (vs : List Value) → Gives Entered (invoked n vs)
+gives-invoked n vs = gives-cond Entered (world_ask n vs) world_m (ptr_or n vs (ready_m (invoke n vs))) (λ m. tt)
+  (gives-ptr_or n vs (ready_m (invoke n vs)) (gives-ready (invoke n vs)))
+
+hidden-stopped : (n : List ℕ) (y : Exception) (m : Machine) → stopped (hidden n y m) ≡ true
+hidden-stopped n y m = grind
+
+pub gives-deferred_found : (bs : Option (List Code)) (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched) → Gives Entered (deferred_found bs fv vs x o)
+gives-deferred_found bs fv vs x (some NoMethod) m = tt
+gives-deferred_found bs fv vs x (some (Runs k)) m = gives-s_apply bs (decl_of fv) fv vs m
+gives-deferred_found bs fv vs x (some (Ambiguous a)) m = gives-s_apply bs (decl_of fv) fv vs m
+gives-deferred_found bs fv vs x (some GaveUp) m = tt
+gives-deferred_found bs fv vs x none m = tt
+
+pub gives-deferred : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (x : Exception) → Gives Entered (deferred bs n vs x)
+gives-deferred bs n vs x m =
+  elim (b.fn_of_op (b.op_of n)) as (λ o. Post Entered (elim o [
+      | some fv ↦ cond (prelude_fits n vs m) (deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1) (stop x, m)
+      | none ↦ (stop x, m) ])) [
+    | some fv ↦ post-cond Entered (prelude_fits n vs m) (deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1) (stop x, m) (gives-deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1) tt
+    | none ↦ tt
+  ]
+
+post-settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (r : Step Called × Machine) → stopped r ≡ true → Post Entered (settled bs n vs r)
+post-settled bs n vs (done c, m) h = absurd (cc h)
+post-settled bs n vs (stop x, m) h = post-cond Entered (defers x) (deferred bs n vs x m) (stop x, m) (gives-deferred bs n vs x m) tt
+
+pub gives-invoke_settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Gives Entered (invoke_settled bs n vs)
+gives-invoke_settled bs n vs m =
+  elim (invoke n vs m).0 as (λ o. Post Entered (elim o [
+      | done v ↦ (done (ready v), (invoke n vs m).1)
+      | stop y ↦ settled bs n vs (hidden n y (invoke n vs m).1) ])) [
+    | done v ↦ tt
+    | stop y ↦ post-settled bs n vs (hidden n y (invoke n vs m).1) (hidden-stopped n y (invoke n vs m).1)
+  ]
+
+pub gives-builtin_run : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Gives Entered (builtin_run bs n vs)
+gives-builtin_run bs n vs m = post-cond Entered (world_ask n vs) (world_m m) (ptr_or n vs (invoke_settled bs n vs) m) tt
+  (gives-ptr_or n vs (invoke_settled bs n vs) (gives-invoke_settled bs n vs) m)
+
+pub gives-guarded : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Gives Entered (guarded bs n vs)
+gives-guarded bs n vs m =
+  let p = Machine.process m in
+  let y3 = builtin_run bs n vs m in
+  let y2 = cond (made_reach (seals_of p) (defs_of p) (base_globals_of p) n vs) (stop (refused 1574), m) y3 in
+  let y1 = cond (closed n && all_owned (pr.Defs.decls (defs_of p)) vs && not (any_base (seals_of p) vs)) (stop (method_error n vs), m) y2 in
+  post-cond Entered (eq_inside (seals_of p) (defs_of p) n vs) (stop (refused 1517), m) y1 tt
+    (post-cond Entered (closed n && all_owned (pr.Defs.decls (defs_of p)) vs && not (any_base (seals_of p) vs)) (stop (method_error n vs), m) y2 tt
+      (post-cond Entered (made_reach (seals_of p) (defs_of p) (base_globals_of p) n vs) (stop (refused 1574), m) y3 tt (gives-builtin_run bs n vs m)))
+
+pub gives-s_found : (bs : Option (List Code)) (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Gives Entered (s_found bs n fv vs o)
+gives-s_found bs n fv vs (some NoMethod) = gives-guarded bs n vs
+gives-s_found bs n fv vs (some (Runs k)) = λ m. post-cond Entered _ _ _ (gives-guarded bs n vs m) (gives-s_apply bs (decl_of fv) fv vs m)
+gives-s_found bs n fv vs (some (Ambiguous a)) = gives-s_apply bs (decl_of fv) fv vs
+gives-s_found bs n fv vs (some GaveUp) = λ m. tt
+gives-s_found bs n fv vs none = gives-guarded bs n vs
+
+pub gives-s_base : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Gives Entered (s_base bs n vs)
+gives-s_base bs n vs m =
+  elim (read_base (frame_at m) n (Machine.process m)) as (λ o. Post Entered (elim o [
+      | ok fv ↦ s_fn bs (decl_of fv) fv vs m
+      | thrown y ↦ guarded bs n vs m ])) [
+    | ok fv ↦ gives-s_fn bs (decl_of fv) fv vs m
+    | thrown y ↦ gives-guarded bs n vs m
+  ]
+
+pub gives-s_kw_found : (bs : Option (List Code)) (kf : Value) (vs : List Value) (o : Option Dispatched) → Gives Entered (s_kw_found bs kf vs o)
+gives-s_kw_found bs kf vs (some NoMethod) = gives-ready (kw_values vs)
+gives-s_kw_found bs kf vs (some (Runs k)) = gives-s_apply bs (decl_of kf) kf vs
+gives-s_kw_found bs kf vs (some (Ambiguous a)) = gives-s_apply bs (decl_of kf) kf vs
+gives-s_kw_found bs kf vs (some GaveUp) = gives-ready (kw_values vs)
+gives-s_kw_found bs kf vs none = gives-ready (kw_values vs)
+
+pub gives-s_kw : (bs : Option (List Code)) (vs : List Value) → Gives Entered (s_kw bs vs)
+gives-s_kw bs vs m =
+  elim (b.fn_of_op (b.op_of (bytes "kwcall"))) as (λ o. Post Entered (elim o [
+      | some kf ↦ s_kw_found bs kf vs (probe kf vs m).0 (probe kf vs m).1
+      | none ↦ ready_m (kw_values vs) m ])) [
+    | some kf ↦ gives-s_kw_found bs kf vs (probe kf vs m).0 (probe kf vs m).1
+    | none ↦ gives-ready (kw_values vs) m
+  ]
+
+pub gives-s_builtin : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Gives Entered (s_builtin bs n vs)
+gives-s_builtin bs n vs m =
+  let E : Step Called × Machine = elim (b.fn_of_op (b.op_of n)) [
+      | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+      | none ↦ guarded bs n vs m ] in
+  let y2 = cond (may_take n vs || meets_base n vs m) E (guarded bs n vs m) in
+  let y1 = cond (eqb (b.op_of n) 0) (s_base bs n vs m) y2 in
+  post-cond Entered (same n (bytes "kwcall")) (s_kw bs vs m) y1 (gives-s_kw bs vs m)
+    (post-cond Entered (eqb (b.op_of n) 0) (s_base bs n vs m) y2 (gives-s_base bs n vs m)
+      (post-cond Entered (may_take n vs || meets_base n vs m) E (guarded bs n vs m)
+        (elim (b.fn_of_op (b.op_of n)) as (λ o. Post Entered (elim o [
+            | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+            | none ↦ guarded bs n vs m ])) [
+          | some fv ↦ gives-s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+          | none ↦ gives-guarded bs n vs m
+        ])
+        (gives-guarded bs n vs m)))
+
+-- A builtin's own operation gives a value.
+gives-readies : {A : Type 0} (k : MS Machine A) (h : A → MS Machine Value) → Gives Entered (ready_m (bind k h))
+gives-readies k h = gives-ready (bind k h)
+
+pub gives-s_named : (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) → Gives Entered (s_named bs ci f args)
+gives-s_named bs ci f args =
+  gives-bind Entered (callee_m ci f) _ (λ n.
+    gives-bind Entered (traverse (read_m ci) args) _ (λ vs.
+      gives-cond Entered (is_apply_type f) (ready_m (apply_type_m vs)) (cond (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)))
+        (gives-ready (apply_type_m vs))
+        (gives-cond Entered (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)) (gives-ready (where_m n vs))
+          (gives-cond Entered (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs) (gives-ready (decl_op_m n vs)) (gives-s_builtin bs n vs)))))
+
+pub gives-builtin_called : (ci : Code) (f : Operand) (args : List Operand) → Gives Entered (builtin_called ci f args)
+gives-builtin_called ci f args = gives-cond Entered (own_op f) (ready_m (builtin_call ci f args)) (bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoked n vs)))
+  (gives-ready (builtin_call ci f args))
+  (gives-bind Entered (callee_m ci f) _ (λ n. gives-bind Entered (traverse (read_m ci) args) _ (λ vs. gives-invoked n vs)))
+
+pub gives-s_value_call : (bs : Option (List Code)) (fv : Value) (vs : List Value) → Gives Entered (s_value_call bs fv vs)
+gives-s_value_call bs fv vs =
+  elim (b.builtin_of fv) as (λ o. Gives Entered (elim o [
+      | some n ↦ cond (has_bodies bs) (s_builtin bs n vs) (invoked n vs)
+      | none ↦ cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (throw (not_callable fv vs)) ])) [
+    | some n ↦ gives-cond Entered (has_bodies bs) (s_builtin bs n vs) (invoked n vs) (gives-s_builtin bs n vs) (gives-invoked n vs)
+    | none ↦ gives-cond Entered (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (throw (not_callable fv vs)) (gives-s_fn bs (decl_of fv) fv vs) (λ m. tt)
+  ]
+
+pub gives-s_user_call : (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) → Gives Entered (s_user_call bs ci f args)
+gives-s_user_call bs ci f args = gives-bind Entered (read_m ci f) _ (λ fv.
+  elim (b.builtin_of fv) as (λ o. Gives Entered (elim o [
+      | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs))
+          (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+      | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+    ])) [
+    | some n ↦ gives-cond Entered (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs)) (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
+        (gives-bind Entered (traverse (read_m ci) args) _ (λ vs. gives-s_builtin bs n vs))
+        (gives-bind Entered (traverse (read_m ci) args) _ (λ vs. gives-invoked n vs))
+    | none ↦ gives-bind Entered (traverse (read_m ci) args) _ (λ vs.
+        gives-cond Entered (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)) (gives-s_fn bs (decl_of fv) fv vs) (gives-ready (bare_m fv vs)))
+  ])
+
+pub gives-s_splat_then : (bs : Option (List Code)) (fv : Value) (r : Step (List Value)) → Gives Entered (s_splat_then bs fv r)
+gives-s_splat_then bs fv (done vs) = gives-s_value_call bs fv vs
+gives-s_splat_then bs fv (stop y) = λ m. tt
+
+pub gives-s_splat : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → Gives Entered (s_splat_m bs ci xs)
+gives-s_splat bs ci [] = λ m. tt
+gives-s_splat bs ci (x ∷ []) = λ m. tt
+gives-s_splat bs ci (it ∷ f ∷ args) =
+  gives-bind Entered (read_m ci it) _ (λ iv. gives-bind Entered (read_m ci f) _ (λ fv.
+    gives-bind Entered (traverse (read_m ci) args) _ (λ cs. gives-s_splat_then bs fv (splats cs))))
+
+pub gives-s_kwcall : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → Gives Entered (s_kwcall_m bs ci xs)
+gives-s_kwcall bs ci xs = gives-bind Entered (traverse (read_m ci) xs) _ (λ vs. gives-s_kw bs vs)
+
+rethrow-stopped : (m : Machine) → stopped (rethrow_m m) ≡ true
+rethrow-stopped m = grind
+
+pub gives-s_call : (bs : Option (List Code)) (ci : Code) (xs : List Operand) → Gives Entered (s_call_with bs ci xs)
+gives-s_call bs ci [] = λ m. tt
+gives-s_call bs ci (f ∷ args) =
+  let U = s_user_call bs ci f args in
+  let N = cond (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args) in
+  let B = cond (by_name f) N U in
+  let A = cond (is_apply_iterate f) (s_splat_m bs ci args) B in
+  let R = cond (is_rethrow f args) rethrow_m A in
+  let K = cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) in
+  gives-cond Entered (is_kwcall f) K R
+    (gives-cond Entered (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) (gives-s_kwcall bs ci args) (gives-ready (kwcall_m ci args)))
+    (gives-cond Entered (is_rethrow f args) rethrow_m A (λ m. post-stopped Entered (rethrow_m m) (rethrow-stopped m))
+    (gives-cond Entered (is_apply_iterate f) (s_splat_m bs ci args) B (gives-s_splat bs ci args)
+      (gives-cond Entered (by_name f) N U
+        (gives-cond Entered (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args) (gives-s_named bs ci f args) (gives-builtin_called ci f args))
+        (gives-s_user_call bs ci f args))))
+
+pub gives-s_rhs : (bs : Option (List Code)) (ci : Code) (x : Rhs) → Gives Entered (s_rhs_with bs ci x)
+gives-s_rhs bs ci (i.rhs_call xs) = gives-s_call bs ci xs
+gives-s_rhs bs ci (i.rhs_atom x) = gives-ready (read_m ci x)
+
+-- ---- A statement's step
+
+pub on_called-entered : (dst : Dest) (c : Called) (m : Machine) → Entered c m → Post SEntered (on_called dst c m)
+on_called-entered dst (ready v) m h = post-plain plain (deliver dst v m).0 (deliver dst v m).1 (λ c m1. tt)
+on_called-entered dst (enter k fr) m h = h
+on_called-entered dst (asked q) m h = tt
+
+gives-plain : (k : MS Machine Control) → Gives SEntered (plain_m k)
+gives-plain k m = post-plain plain (k m).0 (k m).1 (λ c m1. tt)
+
+gives-called : (k : MS Machine Called) (dst : Dest) → Gives Entered k → Gives SEntered (bind k (on_called dst))
+gives-called k dst gk m = post-then Entered SEntered (k m) (on_called dst) (gk m) (on_called-entered dst)
+
+gives-own_or_ask : (dst : Dest) (o : Option Outcome) (q : Request) → Gives SEntered (own_or_ask dst o q)
+gives-own_or_ask dst (some x) q = gives-plain (replied dst x)
+gives-own_or_ask dst none q = λ m. tt
+
+gives-new : (j : ℕ) (vs : List Value) → Gives SEntered (new_m j vs)
+gives-new j vs m =
+  let defs = defs_of (Machine.process m) in
+  elim (d.new_of (pr.Defs.store defs) (pr.Defs.decls defs) vs) as (λ o. Post SEntered (elim o [
+      | some v ↦ cond (bare_into (Machine.process m) v) (stop (refused 1520), m)
+          (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored j v) m))
+      | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
+          | some dn ↦ new_cell j dn (d.cell_fields (pr.Defs.decls defs) dn.0 (drop 1 vs)) m
+          | none ↦ (stop (cond (d.short_new (pr.Defs.store defs) (pr.Defs.decls defs) vs) (refused 1595) unsupported), m) ] ])) [
+    | some v ↦ post-cond SEntered (bare_into (Machine.process m) v) (stop (refused 1520), m)
+        (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored j v) m)) tt
+        (post-cond SEntered (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored j v) m) tt (gives-plain (stored j v) m))
+    | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) as (λ o. Post SEntered (elim o [
+          | some dn ↦ new_cell j dn (d.cell_fields (pr.Defs.decls defs) dn.0 (drop 1 vs)) m
+          | none ↦ (stop (cond (d.short_new (pr.Defs.store defs) (pr.Defs.decls defs) vs) (refused 1595) unsupported), m) ])) [
+        | some dn ↦ tt
+        | none ↦ tt ]
+  ]
+
+-- **Every statement's step that enters a body enters the one its lookup found** (`EnteredAt`).
+pub gives-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → Gives SEntered (s_step bs ci j st)
+gives-s_step bs ci j (julia (i.call xs)) = gives-called (s_call_with bs ci xs) (to_ssa j) (gives-s_call bs ci xs)
+gives-s_step bs ci j (julia (i.assign x r)) = gives-called (s_rhs_with bs ci r) (to_place x) (gives-s_rhs bs ci r)
+gives-s_step bs ci j (julia (i.foreign_call f xs)) = gives-bind SEntered (traverse (read_m ci) xs) _ (λ vs m.
+  gives-own_or_ask (to_ssa j) (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+    (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m)
+gives-s_step bs ci j (julia (i.foreign_global e x)) = gives-bind SEntered (read_m ci x) _ (λ v m. tt)
+gives-s_step bs ci j (julia (i.new_struct xs)) = gives-bind SEntered (traverse (read_m ci) xs) _ (λ vs. gives-new j vs)
+gives-s_step bs ci j (julia (i.atom x)) = gives-plain (local_step bs ci j (i.atom x))
+gives-s_step bs ci j (julia (i.goto l)) = gives-plain (local_step bs ci j (i.goto l))
+gives-s_step bs ci j (julia (i.gotoifnot c l)) = gives-plain (local_step bs ci j (i.gotoifnot c l))
+gives-s_step bs ci j (julia (i.ret x)) = gives-plain (local_step bs ci j (i.ret x))
+gives-s_step bs ci j (julia i.unreachable) = gives-plain (local_step bs ci j i.unreachable)
+gives-s_step bs ci j (julia (i.newvar s)) = gives-plain (local_step bs ci j (i.newvar s))
+gives-s_step bs ci j (julia (i.isdefined s)) = gives-plain (local_step bs ci j (i.isdefined s))
+gives-s_step bs ci j (julia (i.declare_function f)) = gives-plain (local_step bs ci j (i.declare_function f))
+gives-s_step bs ci j (julia (i.define_method f ts vs k)) = gives-plain (local_step bs ci j (i.define_method f ts vs k))
+gives-s_step bs ci j (julia (i.static_param k)) = gives-plain (local_step bs ci j (i.static_param k))
+gives-s_step bs ci j (julia (i.enter l)) = gives-plain (local_step bs ci j (i.enter l))
+gives-s_step bs ci j (julia (i.leave hs)) = gives-plain (local_step bs ci j (i.leave hs))
+gives-s_step bs ci j (julia (i.pop_exception h)) = gives-plain (local_step bs ci j (i.pop_exception h))
+gives-s_step bs ci j (julia i.the_exception) = gives-plain (local_step bs ci j i.the_exception)
+gives-s_step bs ci j (julia (i.declare_type t s)) = gives-plain (local_step bs ci j (i.declare_type t s))
+gives-s_step bs ci j (julia (i.declare_struct t s mu fs ts ps ni)) = gives-plain (local_step bs ci j (i.declare_struct t s mu fs ts ps ni))
+gives-s_step bs ci j (julia (i.declare_const x v)) = gives-plain (local_step bs ci j (i.declare_const x v))
+gives-s_step bs ci j (julia (i.reserve_struct t s mu fs ni)) = gives-plain (local_step bs ci j (i.reserve_struct t s mu fs ni))
+gives-s_step bs ci j (julia (i.fill_struct x ts)) = gives-plain (local_step bs ci j (i.fill_struct x ts))
+gives-s_step bs ci j (julia (i.declare_global x v)) = gives-plain (local_step bs ci j (i.declare_global x v))
+gives-s_step bs ci j (julia i.latestworld) = gives-plain (local_step bs ci j i.latestworld)

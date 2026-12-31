@@ -80,3 +80,16 @@ println((P()^n, P()^2))
 An exponent written as an integer goes to `Base.literal_pow`, which can be specialized for that exponent
 ([docstring of `^`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/promotion.jl#L472)). Without a method there, it calls `^`, so most types never
 show the difference.
+
+**Assigning to an argument in a default can't change the value already passed.**
+*a bug* · [#3034](https://github.com/crutcher/verne/issues/3034) · Exact · Verne is right ([case 0012](../../variants/0012-default-argument.md))
+
+```julia
+f(x, y=(x=2), z=0) = x
+println(f(1))
+# 1; 1.14.0-rc1 and rc2: 2
+```
+
+The method for one argument forwards it to the method for three
+([optional arguments](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/methods.md#L885)). In `f(x, (x=2), 0)` the first argument
+is already 1 when the assignment runs. Both release candidates read `x` again. 1.10 and 1.13 print 1.

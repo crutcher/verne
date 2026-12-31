@@ -31,5 +31,5 @@ no single member covers it. `<:` is then not transitive: `A <: B` and `B <: C`, 
 ## What Verne does
 
 `Type{t}` splits into one atom per kind of `t` (`atyp k t`), and tuples distribute over atoms as
-they do over unions, so `A <: C` is true. `crates/verne/types/src/subtype/tests.rt` holds the case
+they do over unions, so `A <: C` is true. `crates/verne/types/tests/src/subtype_tests.rt` holds the case
 (`type_of_as_julia`).

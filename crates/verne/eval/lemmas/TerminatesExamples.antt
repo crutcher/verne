@@ -1,0 +1,624 @@
+-- The measure rule on its first programs (#3931): what terminates, with depth and fuel, and what doesn't.
+--
+-- - `pred-ends`: a body without calls, `pred(n) = n - 1`, ends at the depth 0.
+-- - `down-ends`: `down(n) = n <= 0 ? 0 : down(n - 1)` ends with 0 for every `n`, and so do two functions that call
+--   each other, `ev` and `od`. The measure is the argument. The limits have to depend on the start: `down(3)` ends
+--   at the depth 3 and overflows at 2 (`three-deep`).
+-- - `count-ends`: `count(n)`'s `while` loop ends, with 0. One number is the measure, the argument first and the
+--   place in the loop second.
+-- - `r-never`, `spin-never`: `r() = r()` and `while true end` end at a limit at every depth and fuel, so neither
+--   terminates (`r-refuted`, `spin-refuted`).
+-- - `down-anywhere`: `down(3)` asks its binding nothing, so its run through one binding is its run through every one
+--   (`Lemmas.AnyBinding`).
+--
+-- Each of these is proved for an arbitrary binding `fa` and an arbitrary state of it. The bodies are written by hand in the evaluator's code, each after the
+-- function in its comment (with `0 < n`, as `>` is Base's source and no builtin). A program defines them (`top`), and
+-- each starts as that program's call starts it (`down-entered` and the others): with the call's frame, in the process
+-- that the call leaves. The first call with new argument types interns them, so `ev`'s first call, `first`, starts in
+-- another process than the calls after it. The arguments are all `Int64`s; one is its word, so -1 is `2^64 - 1`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌%◌, ◌+◌, ◌-◌
+from std.Bool use true, false, Bool, cond
+from std.List use List, [], ◌∷◌, map
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, none, Option
+from std.Path use refl, ap, subst, ◌≡◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, int, function, bool, nothing, ok, thrown, unsupported
+from Rattle.ir.specs use Operand, literal, ssa, slot, global, core, base, main, call, ret, goto, gotoifnot, assign, to_slot, rhs_call, declare_function, define_method, latestworld
+from Rattle.xir.specs use XStmt, julia, no_facts
+from Rattle.facts.specs.Lemmas.State use done
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, start as empty
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, Result, finished, Control, next, jump, returned, stmt_at, caught, step_with, frame_at, TraceEntry, with_flight,
+    run_alone, entry
+from Rattle.eval.specs.Terminates use Terminates, at_limit, run_body
+from Rattle.eval.specs.Interaction use recorded
+from Rattle.eval.specs.Lemmas.AnyBinding use any-binding
+from Rattle.eval.specs.Lemmas.Limits use overflow
+from Rattle.eval.specs.Lemmas.Lift use After
+from Rattle.eval.specs.Lemmas.Terminates use callee, Runner, Down, Ends, Ending, Covered, Stuck, ends, never, never-terminates, cut-off, cut-after
+use Rattle.eval.specs.Builtins as bi
+
+-- ---- The programs
+
+abbrev pub code_of : ℕ → List XStmt → Code
+code_of n xs = record { code = xs; slotnames = []; nargs = n; isva = false; site = none; facts = no_facts }
+
+-- `r() = r()`
+abbrev pub r_body : Code
+r_body = code_of 1 (julia (call (global main (bytes "r") ∷ [])) ∷ julia (ret (ssa 1)) ∷ [])
+
+-- `f(n) = n <= 0 ? 0 : g(n - 1)`
+abbrev pub down_to : List ℕ → Code
+down_to g = code_of 2 (julia (call (global base (bytes "<=") ∷ slot 2 ∷ literal (int 0) ∷ [])) ∷ julia (gotoifnot (ssa 1) 4) ∷ julia (ret (literal (int 0)))
+  ∷ julia (call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ [])) ∷ julia (call (global main g ∷ ssa 4 ∷ [])) ∷ julia (ret (ssa 5)) ∷ [])
+
+-- `function count(n) while 0 < n; n = n - 1; end; 0 end`
+abbrev pub count_body : Code
+count_body = code_of 2 (julia (call (global base (bytes "<") ∷ literal (int 0) ∷ slot 2 ∷ [])) ∷ julia (gotoifnot (ssa 1) 5)
+  ∷ julia (assign (to_slot 2) (rhs_call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ []))) ∷ julia (goto 1) ∷ julia (ret (literal (int 0))) ∷ [])
+
+-- `spin() = while true end`
+abbrev pub spin_body : Code
+spin_body = code_of 1 (julia (gotoifnot (literal (bool true)) 3) ∷ julia (goto 1) ∷ julia (ret (literal nothing)) ∷ [])
+
+-- `pred(n) = n - 1`
+abbrev pub pred_body : Code
+pred_body = code_of 2 (julia (call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ [])) ∷ julia (ret (ssa 1)) ∷ [])
+
+abbrev pub bodies : List Code
+bodies = r_body ∷ down_to (bytes "down") ∷ count_body ∷ spin_body ∷ down_to (bytes "od") ∷ down_to (bytes "ev") ∷ pred_body ∷ []
+
+-- `f`'s definition, with the argument types `ts` and the body `k`, then `xs`.
+abbrev pub def : List ℕ → List Operand → ℕ → List XStmt → List XStmt
+def f ts k xs = julia (declare_function f) ∷ julia latestworld ∷ julia (define_method f ts [] k) ∷ julia latestworld ∷ xs
+
+abbrev pub any : Operand
+any = global core (bytes "Any")
+
+-- The program that defines all seven, then `xs`.
+abbrev pub top : List XStmt → Code
+top xs = code_of 0 (def (bytes "r") [] 0 (def (bytes "down") (any ∷ []) 1 (def (bytes "count") (any ∷ []) 2 (def (bytes "spin") [] 3 (def (bytes "ev") (any ∷ []) 4 (def (bytes "od") (any ∷ []) 5 (def (bytes "pred") (any ∷ []) 6 xs)))))))
+
+abbrev pub ran : List XStmt → Result × Machine
+ran xs = run_alone (some bodies) 9 (top xs) 60 1 (entry (top xs) empty)
+
+-- The machine once all are defined.
+abbrev pub world : Machine
+world = (ran (julia (ret (literal nothing)) ∷ [])).1
+
+-- The machine in body `b` of `bodies`, from 0: its function and arguments `xs` in the slots, its statements' values
+-- `vs`, in the process `p`, with no exception in flight. The frame numbers its body `b + 1` (#3825).
+abbrev pub machine_of : ℕ → List Value → List (Option Value) → Process → Machine
+machine_of b xs vs p = record { frame = record { slots = map some xs; values = vs; statics = []; handlers = []; excs = []; at = frame_at world; code = suc b }; process = p; flight = [] }
+
+-- The process once the program has called `f(w)`.
+abbrev pub called : List ℕ → ℕ → Process
+called f w = Machine.process (ran (julia (call (global main f ∷ literal (int w) ∷ [])) ∷ julia (ret (literal nothing)) ∷ [])).1
+
+abbrev pub word : ℕ
+word = 18446744073709551616
+
+abbrev pub less : ℕ → ℕ
+less w = (w + 18446744073709551615) % word
+
+-- A start's argument, an `Int64`'s word.
+abbrev arg : Machine → ℕ
+arg t = elim (Frame.slots (Machine.frame t)) [ | f ∷ some (int w) ∷ xs ↦ w | xs ↦ 0 ]
+
+-- ---- The recursive functions
+
+-- `down(n)` calls itself; `ev(n)` calls `od`, and `od(n)` calls `ev`. `first` is `ev`, called for the first time.
+pub data Fun : Type 0 where
+  down : Fun
+  ev : Fun
+  od : Fun
+  first : Fun
+
+abbrev pub to : Fun → Fun
+to down = down
+to ev = od
+to od = ev
+to first = od
+
+abbrev pub name : Fun → List ℕ
+name down = bytes "down"
+name ev = bytes "ev"
+name od = bytes "od"
+name first = bytes "ev"
+
+abbrev pub self : Fun → Value
+self down = function 191 (bytes "down")
+self ev = function 194 (bytes "ev")
+self od = function 195 (bytes "od")
+self first = function 194 (bytes "ev")
+
+abbrev pub body_of : Fun → Code
+body_of k = down_to (name (to k))
+
+-- Where that body is in `bodies`.
+abbrev pub place_of : Fun → ℕ
+place_of down = 1
+place_of ev = 4
+place_of od = 5
+place_of first = 4
+
+-- The process that a call of `k` starts in.
+abbrev pub process_of : Fun → Process
+process_of down = called (bytes "down") 0
+process_of ev = called (bytes "ev") 1
+process_of od = called (bytes "ev") 1
+process_of first = called (bytes "ev") 0
+
+-- A machine in the body of `k`, called with `w`, its statements' values `vs`.
+abbrev pub inside : Fun → ℕ → List (Option Value) → Process → Machine
+inside k w vs p = machine_of (place_of k) (self k ∷ int w ∷ []) vs p
+
+abbrev pub down_start : Fun → ℕ → Machine
+down_start k w = inside k w (none ∷ none ∷ none ∷ none ∷ none ∷ none ∷ []) (process_of k)
+
+-- Verne's `n <= 0`, of the word `w`.
+abbrev leq : ℕ → Bool
+leq w = elim (bi.call (bytes "<=") (int w ∷ int 0 ∷ [])) [ | ok (bool q) ↦ q | o ↦ false ]
+
+-- The values of the body's statements: before the first, then after statements 1, 4 and 5.
+abbrev v0 : List (Option Value)
+v0 = none ∷ none ∷ none ∷ none ∷ none ∷ none ∷ []
+abbrev v1 : Bool → List (Option Value)
+v1 q = some (bool q) ∷ none ∷ none ∷ none ∷ none ∷ none ∷ []
+abbrev v4 : ℕ → List (Option Value)
+v4 z = some (bool false) ∷ none ∷ none ∷ some (int z) ∷ none ∷ none ∷ []
+abbrev v5 : ℕ → Value → List (Option Value)
+v5 z v = some (bool false) ∷ none ∷ none ∷ some (int z) ∷ some v ∷ none ∷ []
+
+-- ---- The others
+
+-- Verne's `0 < n`, of the word `w`.
+abbrev positive : ℕ → Bool
+positive w = elim (bi.call (bytes "<") (int 0 ∷ int w ∷ [])) [ | ok (bool q) ↦ q | o ↦ false ]
+
+abbrev pub pred_start : ℕ → Machine
+pred_start w = machine_of 6 (function 196 (bytes "pred") ∷ int w ∷ []) (none ∷ none ∷ []) (called (bytes "pred") 0)
+
+abbrev pub count_at : ℕ → Option Value → Machine
+count_at w o = machine_of 2 (function 192 (bytes "count") ∷ int w ∷ []) (o ∷ none ∷ none ∷ none ∷ none ∷ []) (called (bytes "count") 0)
+
+abbrev pub spin_start : Machine
+spin_start = machine_of 3 (function 193 (bytes "spin") ∷ []) (none ∷ none ∷ none ∷ []) (Machine.process world)
+
+abbrev pub r_start : Machine
+r_start = machine_of 0 (function 190 (bytes "r") ∷ []) (none ∷ none ∷ []) (Machine.process world)
+
+mod _ {S : Type 0} (fa : Answers S) where
+  -- One step of a body, its calls run by `r`.
+  abbrev one : Runner fa (some bodies) → Code → ℕ → XStmt → Machine → S → Step Control × (Machine × S)
+  one r b i st t σ = caught i (step_with fa r (some bodies) b i st (t, σ))
+
+  -- What each statement does, by computing it, for any argument, binding and runner: in `down`, `ev`
+  -- and `od`, `s1` to `s6` are the steps and `c1` to `c6` what each calls (`c5` the function, the others nothing). In the
+  -- loop, these are `l1` to `l5` and `n1` to `n5`; `p1` and `p2` are `spin`'s steps, and `r1` is `r`'s call.
+  mod _ where
+    unfolding Rattle.eval.specs.EvalIr.told_m Rattle.eval.specs.EvalIr.runner Rattle.eval.specs.EvalIr.failure
+      Rattle.eval.specs.Binding.tell_all Rattle.eval.specs.Ops.op_of Rattle.eval.specs.BaseNames.is_type_export
+      Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.eval.specs.NamedTuples.call_full
+      Rattle.eval.specs.NamedTuples.printed Rattle.eval.specs.Unheld.unheld Rattle.eval.specs.Unheld.win_own
+      Rattle.eval.specs.Construct.call_type Rattle.eval.specs.Construct.dispatch_type Rattle.base.specs.fn_in_base
+      native.List.replicate
+    leq-pos : (w : ℕ) → leq w ≡ false → 0 < w
+    leq-pos zero h = grind (h)
+    leq-pos (suc w) h = omega
+
+    s1 : (k : Fun) (w : ℕ) (r : Runner fa (some bodies)) (σ : S) → one r (body_of k) 1 (julia (call (global base (bytes "<=") ∷ slot 2 ∷ literal (int 0) ∷ []))) (inside k w v0 (process_of k)) σ
+        ≡ (done next, (inside k w (v1 (leq w)) (process_of k), σ))
+    s1 down w r σ = refl
+    s1 ev w r σ = refl
+    s1 od w r σ = refl
+    s1 first w r σ = refl
+
+    s2 : (k : Fun) (w : ℕ) (q : Bool) (r : Runner fa (some bodies)) (σ : S) → one r (body_of k) 2 (julia (gotoifnot (ssa 1) 4)) (inside k w (v1 q) (process_of k)) σ
+        ≡ (done (cond {A = Control} q next (jump 4)), (inside k w (v1 q) (process_of k), σ))
+    s2 down w true r σ = refl
+    s2 down w false r σ = refl
+    s2 ev w true r σ = refl
+    s2 ev w false r σ = refl
+    s2 od w true r σ = refl
+    s2 od w false r σ = refl
+    s2 first w true r σ = refl
+    s2 first w false r σ = refl
+
+    s3 : (k : Fun) (w : ℕ) (r : Runner fa (some bodies)) (σ : S) → (one r (body_of k) 3 (julia (ret (literal (int 0)))) (inside k w (v1 true) (process_of k)) σ).0 ≡ done (returned (int 0))
+    s3 down w r σ = refl
+    s3 ev w r σ = refl
+    s3 od w r σ = refl
+    s3 first w r σ = refl
+
+    s4 : (k : Fun) (w : ℕ) (r : Runner fa (some bodies)) (σ : S) → one r (body_of k) 4 (julia (call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ []))) (inside k w (v1 false) (process_of k)) σ
+        ≡ (done next, (inside k w (v4 (less w)) (process_of k), σ))
+    s4 down w r σ = refl
+    s4 ev w r σ = refl
+    s4 od w r σ = refl
+    s4 first w r σ = refl
+
+    c5 : (k : Fun) (w z : ℕ) (σ : S) → callee fa (some bodies) (body_of k) 5 (julia (call (global main (name (to k)) ∷ ssa 4 ∷ []))) (inside k w (v4 z) (process_of k), σ)
+        ≡ some (body_of (to k), (down_start (to k) z, σ))
+    c5 down w z σ = refl
+    c5 ev w z σ = refl
+    c5 od w z σ = refl
+    c5 first w z σ = refl
+
+    s5 : (k : Fun) (w z : ℕ) (r : Runner fa (some bodies)) (σ : S) (v : Value) (u : Machine × S) → r (body_of (to k)) (down_start (to k) z, σ) ≡ (finished (ok v), u)
+        → one r (body_of k) 5 (julia (call (global main (name (to k)) ∷ ssa 4 ∷ []))) (inside k w (v4 z) (process_of k)) σ ≡ (done next, (with_flight (Machine.flight u.0) (inside k w (v5 z v) (Machine.process u.0)), u.1))
+    s5 down w z r σ v u e = rw e refl
+    s5 ev w z r σ v u e = rw e refl
+    s5 od w z r σ v u e = rw e refl
+    s5 first w z r σ v u e = rw e refl
+
+    s6 : (k : Fun) (w z : ℕ) (v : Value) (p : Process) (fl : List TraceEntry) (r : Runner fa (some bodies)) (σ : S) → (one r (body_of k) 6 (julia (ret (ssa 5))) (with_flight fl (inside k w (v5 z v) p)) σ).0 ≡ done (returned v)
+    s6 down w z v p fl r σ = refl
+    s6 ev w z v p fl r σ = refl
+    s6 od w z v p fl r σ = refl
+    s6 first w z v p fl r σ = refl
+
+    c1 : (k : Fun) (w : ℕ) (σ : S) → callee fa (some bodies) (body_of k) 1 (julia (call (global base (bytes "<=") ∷ slot 2 ∷ literal (int 0) ∷ []))) (inside k w v0 (process_of k), σ) ≡ none
+    c1 down w σ = refl
+    c1 ev w σ = refl
+    c1 od w σ = refl
+    c1 first w σ = refl
+
+    c2 : (k : Fun) (w : ℕ) (q : Bool) (σ : S) → callee fa (some bodies) (body_of k) 2 (julia (gotoifnot (ssa 1) 4)) (inside k w (v1 q) (process_of k), σ) ≡ none
+    c2 down w true σ = refl
+    c2 down w false σ = refl
+    c2 ev w true σ = refl
+    c2 ev w false σ = refl
+    c2 od w true σ = refl
+    c2 od w false σ = refl
+    c2 first w true σ = refl
+    c2 first w false σ = refl
+
+    c3 : (k : Fun) (w : ℕ) (σ : S) → callee fa (some bodies) (body_of k) 3 (julia (ret (literal (int 0)))) (inside k w (v1 true) (process_of k), σ) ≡ none
+    c3 down w σ = refl
+    c3 ev w σ = refl
+    c3 od w σ = refl
+    c3 first w σ = refl
+
+    c4 : (k : Fun) (w : ℕ) (σ : S) → callee fa (some bodies) (body_of k) 4 (julia (call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ []))) (inside k w (v1 false) (process_of k), σ) ≡ none
+    c4 down w σ = refl
+    c4 ev w σ = refl
+    c4 od w σ = refl
+    c4 first w σ = refl
+
+    c6 : (k : Fun) (w z : ℕ) (v : Value) (p : Process) (fl : List TraceEntry) (σ : S) → callee fa (some bodies) (body_of k) 6 (julia (ret (ssa 5))) (with_flight fl (inside k w (v5 z v) p), σ) ≡ none
+    c6 down w z v p fl σ = refl
+    c6 ev w z v p fl σ = refl
+    c6 od w z v p fl σ = refl
+    c6 first w z v p fl σ = refl
+
+    -- The program's own calls start the bodies where the statements below do.
+    abbrev pub entered : List Operand → Machine × S → Option (Code × (Machine × S))
+    entered xs t = callee fa (some bodies) (top (julia (call xs) ∷ [])) 29 (julia (call xs)) t
+
+    pub down-entered : (w : ℕ) (σ : S) → entered (global main (bytes "down") ∷ literal (int w) ∷ []) (world, σ) ≡ some (body_of down, (down_start down w, σ))
+    down-entered w σ = refl
+    pub ev-entered : (w : ℕ) (σ : S) → entered (global main (bytes "ev") ∷ literal (int w) ∷ []) (world, σ) ≡ some (body_of first, (down_start first w, σ))
+    ev-entered w σ = refl
+    pub count-entered : (w : ℕ) (σ : S) → entered (global main (bytes "count") ∷ literal (int w) ∷ []) (world, σ) ≡ some (count_body, (count_at w none, σ))
+    count-entered w σ = refl
+    pub pred-entered : (w : ℕ) (σ : S) → entered (global main (bytes "pred") ∷ literal (int w) ∷ []) (world, σ) ≡ some (pred_body, (pred_start w, σ))
+    pred-entered w σ = refl
+    pub r-entered : (σ : S) → entered (global main (bytes "r") ∷ []) (world, σ) ≡ some (r_body, (r_start, σ))
+    r-entered σ = refl
+    pub spin-entered : (σ : S) → entered (global main (bytes "spin") ∷ []) (world, σ) ≡ some (spin_body, (spin_start, σ))
+    spin-entered σ = refl
+
+    pub three-deep : (σ : S) → ((run_body fa (some bodies) 2 60 (body_of down) (down_start down 3, σ)).0 ≡ overflow)
+        × ((run_body fa (some bodies) 3 60 (body_of down) (down_start down 3, σ)).0 ≡ finished (ok (int 0)))
+    three-deep σ = (refl, refl)
+
+    -- That run asks nothing and tells nothing, so it is the same through any other binding `fb`, from any state of it.
+    pub down-anywhere : {T : Type 0} (fb : Answers T) (σ : S) (τ : T)
+        → ((run_body (recorded fa) (some bodies) 3 60 (body_of down) (down_start down 3, (σ, []))).1.1.1 ≡ [])
+          × (run_body fb (some bodies) 3 60 (body_of down) (down_start down 3, τ)
+              ≡ ((run_body (recorded fa) (some bodies) 3 60 (body_of down) (down_start down 3, (σ, []))).0,
+                 ((run_body (recorded fa) (some bodies) 3 60 (body_of down) (down_start down 3, (σ, []))).1.0, τ)))
+    down-anywhere fb σ τ = (refl, any-binding fa fb (some bodies) 3 60 (body_of down) (down_start down 3) σ τ refl)
+    pub r-overflows : (σ : S) → (run_body fa (some bodies) 0 1 r_body (r_start, σ)).0 ≡ overflow
+    r-overflows σ = refl
+
+    -- A body without calls: it ends at the depth 0, with 3 steps of fuel.
+    pub pred-ends : (w : ℕ) (σ : S) → (run_body fa (some bodies) 0 3 pred_body (pred_start w, σ)).0 ≡ finished (ok (int (less w)))
+    pred-ends w σ = refl
+
+    positive-pos : (w : ℕ) → positive w ≡ true → 0 < w
+    positive-pos zero h = grind (h)
+    positive-pos (suc w) h = omega
+
+    l1 : (w : ℕ) (o : Option Value) (r : Runner fa (some bodies)) (σ : S) → one r count_body 1 (julia (call (global base (bytes "<") ∷ literal (int 0) ∷ slot 2 ∷ []))) (count_at w o) σ
+        ≡ (done next, (count_at w (some (bool (positive w))), σ))
+    l1 w o r σ = refl
+    l2 : (w : ℕ) (q : Bool) (r : Runner fa (some bodies)) (σ : S) → one r count_body 2 (julia (gotoifnot (ssa 1) 5)) (count_at w (some (bool q))) σ
+        ≡ (done (cond {A = Control} q next (jump 5)), (count_at w (some (bool q)), σ))
+    l2 w true r σ = refl
+    l2 w false r σ = refl
+    l3 : (w : ℕ) (o : Option Value) (r : Runner fa (some bodies)) (σ : S) → one r count_body 3 (julia (assign (to_slot 2) (rhs_call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ [])))) (count_at w o) σ
+        ≡ (done next, (count_at (less w) o, σ))
+    l3 w o r σ = refl
+    l4 : (w : ℕ) (o : Option Value) (r : Runner fa (some bodies)) (σ : S) → one r count_body 4 (julia (goto 1)) (count_at w o) σ ≡ (done (jump 1), (count_at w o, σ))
+    l4 w o r σ = refl
+    l5 : (w : ℕ) (o : Option Value) (r : Runner fa (some bodies)) (σ : S) → one r count_body 5 (julia (ret (literal (int 0)))) (count_at w o) σ ≡ (done (returned (int 0)), (count_at w o, σ))
+    l5 w o r σ = refl
+
+    n1 : (w : ℕ) (o : Option Value) (σ : S) → callee fa (some bodies) count_body 1 (julia (call (global base (bytes "<") ∷ literal (int 0) ∷ slot 2 ∷ []))) (count_at w o, σ) ≡ none
+    n1 w o σ = refl
+    n2 : (w : ℕ) (q : Bool) (σ : S) → callee fa (some bodies) count_body 2 (julia (gotoifnot (ssa 1) 5)) (count_at w (some (bool q)), σ) ≡ none
+    n2 w true σ = refl
+    n2 w false σ = refl
+    n3 : (w : ℕ) (o : Option Value) (σ : S) → callee fa (some bodies) count_body 3 (julia (assign (to_slot 2) (rhs_call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ [])))) (count_at w o, σ) ≡ none
+    n3 w o σ = refl
+    n4 : (w : ℕ) (o : Option Value) (σ : S) → callee fa (some bodies) count_body 4 (julia (goto 1)) (count_at w o, σ) ≡ none
+    n4 w o σ = refl
+    n5 : (w : ℕ) (o : Option Value) (σ : S) → callee fa (some bodies) count_body 5 (julia (ret (literal (int 0)))) (count_at w o, σ) ≡ none
+    n5 w o σ = refl
+
+    p1 : (r : Runner fa (some bodies)) (σ : S) → one r spin_body 1 (julia (gotoifnot (literal (bool true)) 3)) spin_start σ ≡ (done next, (spin_start, σ))
+    p1 r σ = refl
+    p2 : (r : Runner fa (some bodies)) (σ : S) → one r spin_body 2 (julia (goto 1)) spin_start σ ≡ (done (jump 1), (spin_start, σ))
+    p2 r σ = refl
+
+    r1 : (σ : S) → callee fa (some bodies) r_body 1 (julia (call (global main (bytes "r") ∷ []))) (r_start, σ) ≡ some (r_body, (r_start, σ))
+    r1 σ = refl
+
+  none-called : {A : Type 0} (o : Option A) (c : A) → o ≡ none → o ≡ some c → ⊥
+  none-called o c n q = grind (n, q)
+
+  -- ---- `down`, `ev`, `od`
+
+  abbrev DownBefore : Code → Machine × S → Type 0
+  DownBefore b s = (k : Fun) × (w : ℕ) × (w < word) × (b ≡ body_of k) × (s.0 ≡ down_start k w)
+
+  abbrev DownAfter : Code → Machine × S → Result → Machine × S → Type 0
+  DownAfter b s x t = x ≡ finished (ok (int 0))
+
+  abbrev DownSpot : Fun → ℕ → ℕ → Machine → Type 0
+  DownSpot k w zero t = ⊥
+  DownSpot k w (suc zero) t = t ≡ inside k w v0 (process_of k)
+  DownSpot k w (suc (suc zero)) t = t ≡ inside k w (v1 (leq w)) (process_of k)
+  DownSpot k w (suc (suc (suc zero))) t = t ≡ inside k w (v1 true) (process_of k)
+  DownSpot k w (suc (suc (suc (suc zero)))) t = (0 < w) × (t ≡ inside k w (v1 false) (process_of k))
+  DownSpot k w (suc (suc (suc (suc (suc zero))))) t = (0 < w) × (t ≡ inside k w (v4 (less w)) (process_of k))
+  DownSpot k w (suc (suc (suc (suc (suc (suc zero)))))) t = (p : Process) × (fl : List TraceEntry) × (t ≡ with_flight fl (inside k w (v5 (less w) (int 0)) p))
+  DownSpot k w (suc (suc (suc (suc (suc (suc (suc i))))))) t = ⊥
+
+  abbrev DownPlaces : Code → Machine × S → ℕ → Machine × S → Type 0
+  DownPlaces b s i t = (k : Fun) × (w : ℕ) × (w < word) × (b ≡ body_of k) × (s.0 ≡ down_start k w) × DownSpot k w i t.0
+
+  abbrev down-size : Code → Machine × S → ℕ
+  down-size b s = arg s.0
+
+  abbrev down-left : Code → Machine × S → ℕ → Machine × S → ℕ
+  down-left b s i t = 7 - i
+
+  abbrev DownGoal : Code → Machine × S → ℕ → Step Control × (Machine × S) → Type 0
+  DownGoal b s i x = Down fa (some bodies) (DownPlaces b s) (down-left b s) (DownAfter b s) (7 - i) i x
+
+  down-start : (b : Code) (s : Machine × S) → DownBefore b s → DownPlaces b s 1 s
+  down-start b s (k, w, h, eb, es) = (k, w, h, eb, es, es)
+
+  down-past : (b : Code) (s : Machine × S) (i : ℕ) (t : Machine × S) → stmt_at b i ≡ none → DownPlaces b s i t → DownAfter b s (finished (thrown unsupported)) t
+  down-past b s zero t e (k, w, h, eb, es, sp) = absurd sp
+  down-past b s (suc zero) t e (k, w, h, eb, es, sp) = grind (e, eb)
+  down-past b s (suc (suc zero)) t e (k, w, h, eb, es, sp) = grind (e, eb)
+  down-past b s (suc (suc (suc zero))) t e (k, w, h, eb, es, sp) = grind (e, eb)
+  down-past b s (suc (suc (suc (suc zero)))) t e (k, w, h, eb, es, sp) = grind (e, eb)
+  down-past b s (suc (suc (suc (suc (suc zero))))) t e (k, w, h, eb, es, sp) = grind (e, eb)
+  down-past b s (suc (suc (suc (suc (suc (suc zero)))))) t e (k, w, h, eb, es, sp) = grind (e, eb)
+  down-past b s (suc (suc (suc (suc (suc (suc (suc i))))))) t e (k, w, h, eb, es, sp) = absurd sp
+
+  down-calls : (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S) → stmt_at b i ≡ some st → DownPlaces b s i t
+      → (c : Code × (Machine × S)) → callee fa (some bodies) b i st t ≡ some c → Covered fa (some bodies) DownBefore DownAfter down-size (down-size b s) c
+  down-calls b s zero st (t, σ) e (k, w, h, eb, es, sp) c q = absurd sp
+  down-calls b s (suc zero) st (t, σ) e (k, w, h, eb, es, sp) c q =
+    let est : st ≡ julia (call (global base (bytes "<=") ∷ slot 2 ∷ literal (int 0) ∷ [])) = grind only (e, eb) in
+    absurd (none-called (callee fa (some bodies) b (suc zero) st (t, σ)) c (rw (est, sp, eb) (c1 k w σ)) q)
+  down-calls b s (suc (suc zero)) st (t, σ) e (k, w, h, eb, es, sp) c q =
+    let est : st ≡ julia (gotoifnot (ssa 1) 4) = grind only (e, eb) in
+    absurd (none-called (callee fa (some bodies) b (suc (suc zero)) st (t, σ)) c (rw (est, sp, eb) (c2 k w (leq w) σ)) q)
+  down-calls b s (suc (suc (suc zero))) st (t, σ) e (k, w, h, eb, es, sp) c q =
+    let est : st ≡ julia (ret (literal (int 0))) = grind only (e, eb) in
+    absurd (none-called (callee fa (some bodies) b (suc (suc (suc zero))) st (t, σ)) c (rw (est, sp, eb) (c3 k w σ)) q)
+  down-calls b s (suc (suc (suc (suc zero)))) st (t, σ) e (k, w, h, eb, es, sp) c q =
+    let est : st ≡ julia (call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ [])) = grind only (e, eb) in
+    absurd (none-called (callee fa (some bodies) b (suc (suc (suc (suc zero)))) st (t, σ)) c (rw (est, sp.1, eb) (c4 k w σ)) q)
+  down-calls b s (suc (suc (suc (suc (suc zero))))) st (t, σ) e (k, w, h, eb, es, (pos, sp)) c q =
+    let est : st ≡ julia (call (global main (name (to k)) ∷ ssa 4 ∷ [])) = grind only (e, eb) in
+    let n : callee fa (some bodies) b 5 st (t, σ) ≡ some (body_of (to k), (down_start (to k) (less w), σ)) = rw (est, sp, eb) (c5 k w (less w) σ) in
+    let o : (body_of (to k), (down_start (to k) (less w), σ)) ≡ c = grind only (n, q) in
+    subst (λ c. Covered fa (some bodies) DownBefore DownAfter down-size (down-size b s) c) o (inl ((to k, less w, omega, refl, refl), rw es omega))
+  down-calls b s (suc (suc (suc (suc (suc (suc zero)))))) st (t, σ) e (k, w, h, eb, es, (p, fl, sp)) c q =
+    let est : st ≡ julia (ret (ssa 5)) = grind only (e, eb) in
+    absurd (none-called (callee fa (some bodies) b (suc (suc (suc (suc (suc (suc zero)))))) st (t, σ)) c (rw (est, sp, eb) (c6 k w (less w) (int 0) p fl σ)) q)
+  down-calls b s (suc (suc (suc (suc (suc (suc (suc i))))))) st (t, σ) e (k, w, h, eb, es, sp) c q = absurd sp
+
+  -- A step that returns 0 is an end.
+  down-returns : (s : Machine × S) (i : ℕ) (v : Value) (x : Step Control × (Machine × S)) (b : Code) → x.0 ≡ done (returned v) → v ≡ int 0 → DownGoal b s i x
+  down-returns s i v (o, t) b h z = rw (h, z) refl
+
+  down-step : (r : Runner fa (some bodies)) (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S) → stmt_at b i ≡ some st → DownPlaces b s i t
+      → ((c : Code × (Machine × S)) → callee fa (some bodies) b i st t ≡ some c → Ends fa (some bodies) (DownAfter c.0 c.1) (r c.0 c.1))
+      → DownGoal b s i (caught i (step_with fa r (some bodies) b i st t))
+  down-step r b s zero st (t, σ) e (k, w, h, eb, es, sp) sv = absurd sp
+  down-step r b s (suc zero) st (t, σ) e (k, w, h, eb, es, sp) sv =
+    let est : st ≡ julia (call (global base (bytes "<=") ∷ slot 2 ∷ literal (int 0) ∷ [])) = grind (e, eb) in
+    rw (est, sp, eb, s1 k w r σ) ((k, w, h, refl, es, refl), omega)
+  down-step r b s (suc (suc zero)) st (t, σ) e (k, w, h, eb, es, sp) sv =
+    let est : st ≡ julia (gotoifnot (ssa 1) 4) = grind (e, eb) in
+    rw (est, sp, eb, s2 k w (leq w) r σ)
+      (elim (leq w) as (λ q. leq w ≡ q → DownGoal (body_of k) s 2 (done (cond {A = Control} q next (jump 4)), (inside k w (v1 q) (process_of k), σ))) [
+        | true ↦ λ d. ((k, w, h, refl, es, refl), omega)
+        | false ↦ λ d. ((k, w, h, refl, es, (leq-pos w d, refl)), omega)
+      ] refl)
+  down-step r b s (suc (suc (suc zero))) st (t, σ) e (k, w, h, eb, es, sp) sv =
+    let est : st ≡ julia (ret (literal (int 0))) = grind (e, eb) in
+    rw (est, sp, eb) (down-returns s 3 (int 0) (one r (body_of k) 3 (julia (ret (literal (int 0)))) (inside k w (v1 true) (process_of k)) σ) (body_of k) (s3 k w r σ) refl)
+  down-step r b s (suc (suc (suc (suc zero)))) st (t, σ) e (k, w, h, eb, es, (pos, sp)) sv =
+    let est : st ≡ julia (call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ [])) = grind (e, eb) in
+    rw (est, sp, eb, s4 k w r σ) ((k, w, h, refl, es, (pos, refl)), omega)
+  down-step r b s (suc (suc (suc (suc (suc zero))))) st (t, σ) e (k, w, h, eb, es, (pos, sp)) sv =
+    let est : st ≡ julia (call (global main (name (to k)) ∷ ssa 4 ∷ [])) = grind (e, eb) in
+    let x = r (body_of (to k)) (down_start (to k) (less w), σ) in
+    let a = sv (body_of (to k), (down_start (to k) (less w), σ)) (rw (est, sp, eb) (c5 k w (less w) σ)) in
+    let o : x ≡ (finished (ok (int 0)), x.1) = ap (λ z. (z, x.1)) a.1 in
+    rw (est, sp, eb, s5 k w (less w) r σ (int 0) x.1 o) ((k, w, h, refl, es, (Machine.process x.1.0, Machine.flight x.1.0, refl)), omega)
+  down-step r b s (suc (suc (suc (suc (suc (suc zero)))))) st (t, σ) e (k, w, h, eb, es, (p, fl, sp)) sv =
+    let est : st ≡ julia (ret (ssa 5)) = grind (e, eb) in
+    rw (est, sp, eb) (down-returns s 6 (int 0) (one r (body_of k) 6 (julia (ret (ssa 5))) (with_flight fl (inside k w (v5 (less w) (int 0)) p)) σ) (body_of k) (s6 k w (less w) (int 0) p fl r σ) refl)
+  down-step r b s (suc (suc (suc (suc (suc (suc (suc i))))))) st (t, σ) e (k, w, h, eb, es, sp) sv = absurd sp
+
+  -- **`down`, `ev` and `od` end with 0, for every argument.**
+  pub down-ends : (k : Fun) (w : ℕ) (σ : S) → w < word
+      → Ending fa (some bodies) (λ x t. x ≡ finished (ok (int 0))) (body_of k) (down_start k w, σ)
+  down-ends k w σ h = ends fa (some bodies) DownBefore DownAfter DownPlaces down-size down-left down-start down-past down-calls down-step (body_of k) (down_start k w, σ) (k, w, h, refl, refl)
+
+  -- ---- The loop
+
+  abbrev CountBefore : Code → Machine × S → Type 0
+  CountBefore b s = (w : ℕ) × (w < word) × (b ≡ count_body) × (s.0 ≡ count_at w none)
+
+  abbrev CountAfter : Code → Machine × S → Result → Machine × S → Type 0
+  CountAfter b s x t = x ≡ finished (ok (int 0))
+
+  abbrev CountSpot : ℕ → Option Value → ℕ → Type 0
+  CountSpot z o zero = ⊥
+  CountSpot z o (suc zero) = Unit {0}
+  CountSpot z o (suc (suc zero)) = o ≡ some (bool (positive z))
+  CountSpot z o (suc (suc (suc zero))) = 0 < z
+  CountSpot z o (suc (suc (suc (suc zero)))) = Unit {0}
+  CountSpot z o (suc (suc (suc (suc (suc zero))))) = Unit {0}
+  CountSpot z o (suc (suc (suc (suc (suc (suc i)))))) = ⊥
+
+  abbrev CountPlaces : Code → Machine × S → ℕ → Machine × S → Type 0
+  CountPlaces b s i t = (z : ℕ) × (o : Option Value) × (z < word) × (b ≡ count_body) × (t.0 ≡ count_at z o) × CountSpot z o i
+
+  -- Lexicographic in one number: the argument first, then the place, a turn's last place highest.
+  abbrev rank : ℕ → ℕ
+  rank zero = 0
+  rank (suc zero) = 3
+  rank (suc (suc zero)) = 2
+  rank (suc (suc (suc zero))) = 1
+  rank (suc (suc (suc (suc zero)))) = 4
+  rank other = 0
+
+  abbrev count-left : Code → Machine × S → ℕ → Machine × S → ℕ
+  count-left b s i t = arg t.0 + arg t.0 + arg t.0 + arg t.0 + rank i
+
+  count-start : (b : Code) (s : Machine × S) → CountBefore b s → CountPlaces b s 1 s
+  count-start b s (w, h, eb, es) = (w, none, h, eb, es, tt)
+
+  count-past : (b : Code) (s : Machine × S) (i : ℕ) (t : Machine × S) → stmt_at b i ≡ none → CountPlaces b s i t → CountAfter b s (finished (thrown unsupported)) t
+  count-past b s zero t e (z, o, h, eb, et, sp) = absurd sp
+  count-past b s (suc zero) t e (z, o, h, eb, et, sp) = grind only (e, eb)
+  count-past b s (suc (suc zero)) t e (z, o, h, eb, et, sp) = grind only (e, eb)
+  count-past b s (suc (suc (suc zero))) t e (z, o, h, eb, et, sp) = grind only (e, eb)
+  count-past b s (suc (suc (suc (suc zero)))) t e (z, o, h, eb, et, sp) = grind only (e, eb)
+  count-past b s (suc (suc (suc (suc (suc zero))))) t e (z, o, h, eb, et, sp) = grind only (e, eb)
+  count-past b s (suc (suc (suc (suc (suc (suc i)))))) t e (z, o, h, eb, et, sp) = absurd sp
+
+  count-calls-none : (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S) → stmt_at b i ≡ some st → CountPlaces b s i t → callee fa (some bodies) b i st t ≡ none
+  count-calls-none b s zero st (t, σ) e (z, o, h, eb, et, sp) = absurd sp
+  count-calls-none b s (suc zero) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (call (global base (bytes "<") ∷ literal (int 0) ∷ slot 2 ∷ [])) = grind only (e, eb) in rw (est, et, eb) (n1 z o σ)
+  count-calls-none b s (suc (suc zero)) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (gotoifnot (ssa 1) 5) = grind only (e, eb) in rw (est, et, eb, sp) (n2 z (positive z) σ)
+  count-calls-none b s (suc (suc (suc zero))) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (assign (to_slot 2) (rhs_call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ []))) = grind only (e, eb) in rw (est, et, eb) (n3 z o σ)
+  count-calls-none b s (suc (suc (suc (suc zero)))) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (goto 1) = grind only (e, eb) in rw (est, et, eb) (n4 z o σ)
+  count-calls-none b s (suc (suc (suc (suc (suc zero))))) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (ret (literal (int 0))) = grind only (e, eb) in rw (est, et, eb) (n5 z o σ)
+  count-calls-none b s (suc (suc (suc (suc (suc (suc i)))))) st (t, σ) e (z, o, h, eb, et, sp) = absurd sp
+
+  count-step : (r : Runner fa (some bodies)) (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S) → stmt_at b i ≡ some st → CountPlaces b s i t
+      → Down fa (some bodies) (CountPlaces b s) (count-left b s) (CountAfter b s) (count-left b s i t) i (caught i (step_with fa r (some bodies) b i st t))
+  count-step r b s zero st (t, σ) e (z, o, h, eb, et, sp) = absurd sp
+  count-step r b s (suc zero) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (call (global base (bytes "<") ∷ literal (int 0) ∷ slot 2 ∷ [])) = grind only (e, eb) in
+    rw (est, et, eb, l1 z o r σ) ((z, some (bool (positive z)), h, refl, refl, refl), omega)
+  count-step r b s (suc (suc zero)) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (gotoifnot (ssa 1) 5) = grind only (e, eb) in
+    rw (est, et, eb, sp, l2 z (positive z) r σ)
+      (elim (positive z) as (λ q. positive z ≡ q → Down fa (some bodies) (CountPlaces count_body s) (count-left count_body s) (CountAfter count_body s) (z + z + z + z + 2) 2
+          (done (cond {A = Control} q next (jump 5)), (count_at z (some (bool q)), σ))) [
+        | true ↦ λ d. ((z, some (bool true), h, refl, refl, positive-pos z d), omega)
+        | false ↦ λ d. ((z, some (bool false), h, refl, refl, tt), omega)
+      ] refl)
+  count-step r b s (suc (suc (suc zero))) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (assign (to_slot 2) (rhs_call (global base (bytes "-") ∷ slot 2 ∷ literal (int 1) ∷ []))) = grind only (e, eb) in
+    rw (est, et, eb, l3 z o r σ) ((less z, o, omega, refl, refl, tt), omega)
+  count-step r b s (suc (suc (suc (suc zero)))) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (goto 1) = grind only (e, eb) in
+    rw (est, et, eb, l4 z o r σ) ((z, o, h, refl, refl, tt), omega)
+  count-step r b s (suc (suc (suc (suc (suc zero))))) st (t, σ) e (z, o, h, eb, et, sp) =
+    let est : st ≡ julia (ret (literal (int 0))) = grind only (e, eb) in
+    rw (est, et, eb, l5 z o r σ) refl
+  count-step r b s (suc (suc (suc (suc (suc (suc i)))))) st (t, σ) e (z, o, h, eb, et, sp) = absurd sp
+
+  -- **`count` ends with 0, for every argument.**
+  pub count-ends : (w : ℕ) (σ : S) → w < word → Ending fa (some bodies) (λ x t. x ≡ finished (ok (int 0))) count_body (count_at w none, σ)
+  count-ends w σ h = ends fa (some bodies) CountBefore CountAfter CountPlaces (λ b s. 0) count-left count-start count-past
+    (λ b s i st t e p c q. absurd (none-called (callee fa (some bodies) b i st t) c (count-calls-none b s i st t e p) q)) (λ r b s i st t e p sv. count-step r b s i st t e p)
+    count_body (count_at w none, σ) (w, h, refl, refl)
+
+  -- ---- What never ends
+
+  abbrev SpinBefore : Code → Machine × S → Type 0
+  SpinBefore b s = (b ≡ spin_body) × (s.0 ≡ spin_start)
+
+  abbrev SpinPlaces : Code → Machine × S → ℕ → Machine × S → Type 0
+  SpinPlaces b s i t = ((i ≡ 1) ⊎ (i ≡ 2)) × (b ≡ spin_body) × (t.0 ≡ spin_start)
+
+  spin-step : (r : Runner fa (some bodies)) (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S) → stmt_at b i ≡ some st → SpinPlaces b s i t
+      → After fa (some bodies) (SpinPlaces b s) (λ x t. at_limit x ≡ true) i (caught i (step_with fa r (some bodies) b i st t))
+  spin-step r b s i st (t, σ) e (inl k, eb, et) =
+    let est : st ≡ julia (gotoifnot (literal (bool true)) 3) = grind only (e, eb, k) in
+    rw (est, et, eb, k, p1 r σ) (inr refl, refl, refl)
+  spin-step r b s i st (t, σ) e (inr k, eb, et) =
+    let est : st ≡ julia (goto 1) = grind only (e, eb, k) in
+    rw (est, et, eb, k, p2 r σ) (inl refl, refl, refl)
+
+  spin-past : (b : Code) (s : Machine × S) (i : ℕ) (t : Machine × S) → stmt_at b i ≡ none → SpinPlaces b s i t → ⊥
+  spin-past b s i t e (inl k, eb, et) = grind only (e, eb, k)
+  spin-past b s i t e (inr k, eb, et) = grind only (e, eb, k)
+
+  pub spin-never : (σ : S) (d f : ℕ) → at_limit (run_body fa (some bodies) d f spin_body (spin_start, σ)).0 ≡ true
+  spin-never σ d f = never fa (some bodies) SpinBefore SpinPlaces (λ b s p. (inl refl, p.0, p.1)) spin-past (λ r sk. spin-step r) spin_body (spin_start, σ) (refl, refl) d f
+
+  abbrev RBefore : Code → Machine × S → Type 0
+  RBefore b s = (b ≡ r_body) × (s.0 ≡ r_start)
+
+  abbrev RPlaces : Code → Machine × S → ℕ → Machine × S → Type 0
+  RPlaces b s i t = (i ≡ 1) × (b ≡ r_body) × (t.0 ≡ r_start)
+
+  r-step : (r : Runner fa (some bodies)) → Stuck fa (some bodies) RBefore r → (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S) → stmt_at b i ≡ some st
+      → RPlaces b s i t → After fa (some bodies) (RPlaces b s) (λ x t. at_limit x ≡ true) i (caught i (step_with fa r (some bodies) b i st t))
+  r-step r sk b s i st (t, σ) e (k, eb, et) =
+    let est : st ≡ julia (call (global main (bytes "r") ∷ [])) = grind only (e, eb, k) in
+    let c : callee fa (some bodies) b i st (t, σ) ≡ some (r_body, (r_start, σ)) = rw (est, et, eb, k) (r1 σ) in
+    cut-after fa (some bodies) (RPlaces b s) i (caught i (step_with fa r (some bodies) b i st (t, σ)))
+      (cut-off fa (some bodies) r b i st (t, σ) (r_body, (r_start, σ)) c (sk r_body (r_start, σ) (refl, refl)))
+
+  pub r-never : (σ : S) (d f : ℕ) → at_limit (run_body fa (some bodies) d f r_body (r_start, σ)).0 ≡ true
+  r-never σ d f = never fa (some bodies) RBefore RPlaces (λ b s p. (refl, p.0, p.1)) (λ b s i t e p. grind only (e, p.0, p.1)) r-step r_body (r_start, σ) (refl, refl) d f
+
+  -- ---- As `Terminates`, and refuted
+
+  pub down-terminates : (k : Fun) → Terminates fa (some bodies) (λ s. (w : ℕ) × (w < word) × (s.0 ≡ down_start k w)) (body_of k)
+  down-terminates k (m, σ) (w, h, e) = let y = down-ends k w σ h in (y.0, y.1, rw e y.2.0)
+
+  pub count-terminates : Terminates fa (some bodies) (λ s. (w : ℕ) × (w < word) × (s.0 ≡ count_at w none)) count_body
+  count-terminates (m, σ) (w, h, e) = let y = count-ends w σ h in (y.0, y.1, rw e y.2.0)
+
+  pub r-refuted : (P : Machine × S → Type 0) (σ : S) → P (r_start, σ) → ¬ (Terminates fa (some bodies) P r_body)
+  r-refuted P σ p = never-terminates fa (some bodies) P r_body (r_start, σ) p (r-never σ)
+
+  pub spin-refuted : (P : Machine × S → Type 0) (σ : S) → P (spin_start, σ) → ¬ (Terminates fa (some bodies) P spin_body)
+  spin-refuted P σ p = never-terminates fa (some bodies) P spin_body (spin_start, σ) p (spin-never σ)
