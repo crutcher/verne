@@ -7,6 +7,7 @@ use crate::builtins;
 use crate::ops;
 use crate::process::{self, Cell, Defs, Process, Seal};
 use crate::store;
+use crate::foreign::Foreign;
 use dispatch::new_cache;
 use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
 use base::float64::{feq, to_float, to_int};
@@ -1050,7 +1051,7 @@ fn isa_in(place: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
 }
 
 /// `isa_in` for `setglobal!` of Main's typed global `n` (`rf.isa_h`, #2352).
-fn isa_h(n: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
+pub fn isa_h(n: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.isa_h n.now h v.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.isa_h n.now h v.now ds.old).1 }
 {
@@ -1099,7 +1100,7 @@ pub fn store_typed(n: &[u8], v: &Value, p: &mut Process) -> Outcome
     ensures { p.new ≡ (rf.store_typed n.now v.now p.old).1 }
 {
     let k = process::find(store::globals_of(p), n);
-    match process::type_held(&k) {
+    match process::checked_type(&k) {
         Some(h) => typed_set(n, h, v, p),
         None => Outcome::Thrown(process::assign_error(n, &k)),
     }
@@ -1130,7 +1131,7 @@ pub fn declare_global_t(n: &[u8], t: &Value, p: &mut Process) -> Outcome
     match t {
         Value::Type(TyRef::TyA(h), _) => {
             let k = process::find(store::globals_of(p), n);
-            let c = process::type_case(has_type(store::defs_of(p), *h, process::type_held(&k)), is_any(&store::defs_of(p).store, *h), &k);
+            let c = process::type_case(has_type(store::defs_of(p), *h, process::type_held(&k)), &k);
             if c == 0 {
                 process::module_set_kind(p, 0, n, process::BindingKind::Typed(*h, None));
                 Outcome::Ok(Value::Nothing)
@@ -2392,30 +2393,46 @@ pub fn print_args(ds: &[Decl], h: &[Cell], vs: &[Value]) -> Option<Vec<Value>>
     fn_views(ds, ws)
 }
 
-/// `Base.get_world_counter()` at newest version `w` (`rf.world_call`, #2876): `w` as a `UInt64`; with
-/// arguments, no method matches.
-pub(crate) fn world_call(vs: &[Value], w: u64) -> Outcome
-    ensures { result ≡ rf.world_call vs.now w }
+/// Whether builtin `n` called on `vs` is `Base.get_world_counter()`, the binding's world ask
+/// (`rf.world_ask`, #3540 B1), which every evaluator catches before a builtin runs (#3844).
+pub fn world_ask(n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ rf.world_ask n.now vs.now }
 {
-    if vs.len() == 0 {
-        return Outcome::Ok(Value::UInt64(w));
+    vs.len() == 0 && ops::is_get_world_counter(builtins::op_of(n))
+}
+
+/// Builtin `n` on `vs` as a pointer cast (`rf.cast_asked`, #3380 K2), which every evaluator catches before a
+/// builtin runs.
+pub fn cast_asked(ds: &Defs, n: &[u8], vs: &[Value]) -> Option<crate::pointers::Cast>
+    ensures { result ≡ rf.cast_asked ds.now n.now vs.now }
+{
+    if vs.len() == 2 && ops::is_bitcast(builtins::op_of(n)) {
+        return crate::pointers::cast_of(ds, &vs[0], &vs[1]);
     }
+    None
+}
+
+/// `Base.get_world_counter` called with arguments (`rf.world_call`, #2876): no method matches. With none it is
+/// the binding's ask (`world_ask`), which its evaluator catches before a builtin runs.
+pub(crate) fn world_call() -> Outcome
+    ensures { result ≡ rf.world_call }
+{
     let mut m: Vec<u8> = Vec::new();
     print::append(&mut m, b"get_world_counter");
     Outcome::Thrown(Exception::MethodError(m, Vec::new()))
 }
 
-/// The builtin named `n` on `vs`, in process `p` (`rf.run_builtin`): a process operation on its
-/// definitions; any other on its values, with what it prints written (`print`'s arguments by
-/// `print_args`).
-pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
-    ensures { result ≡ (rf.run_builtin n.now vs.now p.old).0 }
-    ensures process { p.new ≡ (rf.run_builtin n.now vs.now p.old).1 }
+/// The builtin named `n` on `vs`, called at version `a`, in process `p` (`rf.run_builtin`): a process
+/// operation on its definitions, a call on a module reading at `a` (#3812); any other on its values, with
+/// what it prints written (`print`'s arguments by `print_args`).
+pub fn run_builtin(a: u64, n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
+    ensures { result ≡ (rf.run_builtin a n.now vs.now p.old).0 }
+    ensures process { p.new ≡ (rf.run_builtin a n.now vs.now p.old).1 }
 {
     if builtins::proc_op(builtins::op_of(n)) {
-        // The world counter, the store's newest version (#2876).
+        // The world counter with arguments; without, its evaluator asked the binding (#3844).
         if ops::is_get_world_counter(builtins::op_of(n)) {
-            return world_call(vs, store::newest(p));
+            return world_call();
         }
         // A call on a module (#2352), on Main's bindings and the user modules (#2353).
         if crate::modules::is_module_call(builtins::op_of(n), vs) {
@@ -2423,7 +2440,7 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
             if let Some(a) = crate::modules::typed_target(builtins::op_of(n), vs, store::globals_of(p)) {
                 return typed_store_p(a, p);
             }
-            let r = crate::modules::module_call(builtins::op_of(n), vs, store::globals_of(p), store::modules_of(p), store::base_globals_of(p));
+            let r = crate::modules::module_call(Some((a, store::newest(p))), builtins::op_of(n), vs, store::globals_of(p), store::modules_of(p), store::base_globals_of(p));
             // The global it assigns, if any, in Main or a user module (`pr.module_assign`, #2353).
             if let Some((k, x, v)) = crate::modules::module_store(builtins::op_of(n), vs, store::globals_of(p), store::modules_of(p)) {
                 process::module_assign(p, k, &x, v);

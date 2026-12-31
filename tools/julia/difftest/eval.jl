@@ -413,4 +413,6 @@ const OPS = Dict(
     "str" => str,
     "floatlit" => floatlit,
     "run" => run,
+    # Under a broken pipe (#3844).
+    "piped" => piped,
 )

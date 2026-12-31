@@ -9,14 +9,14 @@
 
 use crate::paths::{normal, resolve, shown};
 use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, starting_at, stderr_report, Ending, Prepared, Root};
-use base::values::{string, str_bytes, Exception, Outcome, Value};
+use base::values::{string, str_bytes, Exception, Outcome, Value, VarScope};
 use core::marker::Model;
-use eval::foreign::{count, outcome_of, Alloc, Foreign, Refusal, Reply, Request};
+use eval::foreign::{count, digits, number_of, outcome_of, resolve_by, Alloc, Foreign, Refusal, Reply, Request};
 use eval::process::{package_module, Event, Process, Stream, TOPLEVEL};
 use eval::binding::{Binding, Wrote};
 use lexer::scan::same;
 use platform::Reference;
-use lower::run::{advance_with, after_load, begin_program_loading, child, resume_at, running_heap, Going, Load, Running};
+use lower::run::{advance_told, advance_with, after_load, begin_program_loading, child, resume_at, running_heap, Going, Load, Running};
 use syntax::tree::{Head, Node};
 use syntax::parser::same_head;
 use lexer::token::Kind;
@@ -36,7 +36,7 @@ ghost { use Rattle.eval.specs.Foreign as fx };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { use Rattle.lower.specs.Run as rn };
 ghost { use Rattle.lower.specs.RunWith as rnw };
-ghost { from Rattle.cli.specs use fuel };
+ghost { from Rattle.cli.specs use fuel, base_process };
 
 /// An effect at the OS boundary: bytes written to a file descriptor, or the exit status.
 #[derive(Drop)]
@@ -151,7 +151,7 @@ fn fail<level l>(message: &[u8]) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.fail message.now }
+    ensures { (S : Type 0) (H : ss.Host S) (s : S) → ss.left_of_h H s result ≡ ss.end_h H (ss.fail message.now) s }
 {
     let mut line: Vec<u8> = Vec::new();
     line.extend_from_slice(b"ERROR: ");
@@ -379,12 +379,17 @@ pub fn file_reply(full: &[u8], read: Option<Vec<u8>>, errno: u32) -> Reply {
 }
 
 /// A loaded file's value `v`, in process `q`, going on in file `file`, whose program after the load is
-/// `running`: with `budget` files left to enter or leave, what `ss.next` says (none left: too many).
-fn go_on<F: Foreign>(root: Root, budget: u64, file: File, running: Running, outer: Vec<Waiting>, v: Value, q: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+/// `running`: with `budget` files left to enter or leave, what `ss.next_h` says (none left: too many, the program not run), through any host that resumes
+/// a program in `q` as lowering runs it (`ss.Hears`; #3686). What it wrote, `es`, is what the host is given first.
+fn go_on<level l, F: Foreign>(root: Root, budget: u64, file: File, running: Running, outer: Vec<Waiting>, v: Value, q: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
     ensures {
-        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.on_w (ss.next F-Foreign.answer budget) file (reverse outer)
-              (rnw.go_w F-Foreign.answer true fuel v (rn.Running.k running) (reverse (rn.Running.kids running)) (reverse (rn.Running.rest running)) q (F-Foreign.state env.now))
+        (es : List session_Effect) × (out.new ≡ out.old ++ es)
+          × ((S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace q) → (s : S)
+              → ss.wrote_h H es s result ≡ ss.next_h H budget s file (reverse outer)
+                  (λ t. rnw.go_h (ss.Host.lower H) true fuel v (rn.Running.k running) (reverse (rn.Running.kids running)) (reverse (rn.Running.rest running)) q (ss.Host.at H file t)))
     }
 {
     if budget == 0 {
@@ -394,13 +399,17 @@ fn go_on<F: Foreign>(root: Root, budget: u64, file: File, running: Running, oute
     Some(Stage::Live(Live { file, running: resume_at(fuel(), running, v, q), outer, budget: budget - 1, root }))
 }
 
-/// What follows a loaded file's value `v`, in process `q`, in the file `w` waiting on it (`ss.back_in`):
+/// What follows a loaded file's value `v`, in process `q`, in the file `w` waiting on it (`ss.back_in_h`):
 /// after an `include`, the statements after it; after a package, once its root module is there, the
 /// `using` again, back in the module it ran in (else rc1's error, reported at the `using`).
-fn back_in<F: Foreign>(root: Root, budget: u64, w: Waiting, outer: Vec<Waiting>, v: Value, q: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+fn back_in<level l, F: Foreign>(root: Root, budget: u64, w: Waiting, outer: Vec<Waiting>, v: Value, q: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
     ensures {
-        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.back_in F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) w (reverse outer) v q
+        (es : List session_Effect) × (out.new ≡ out.old ++ es)
+          × ((S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace q) → (s : S)
+              → ss.wrote_h H es s result ≡ ss.back_in_h H (ss.next_h H budget) s w (reverse outer) v q)
     }
 {
     let Waiting { file, running, cur, pkg } = w;
@@ -421,13 +430,47 @@ fn back_in<F: Foreign>(root: Root, budget: u64, w: Waiting, outer: Vec<Waiting>,
     }
 }
 
-/// File `file`, at child `k`, ended with `ending` in process `q` (`ss.ended`): with no file waiting, its
+/// A "may be too new" error of name `n` in module `m` at the numbers the binding gave
+/// (`ss.too_new_ending`, #3540 B1); a reply that is no number refused (R4833).
+fn too_new_ending(n: Vec<u8>, m: Box<Vec<u8>>, a: Option<u64>, b: Option<u64>) -> Ending
+    ensures { result ≡ ss.too_new_ending n m a b }
+{
+    match a {
+        Some(x) => match b {
+            Some(y) => Ending::Ran(Outcome::Thrown(Exception::UndefVarError(n, VarScope::TooNewShown(m, x, y)))),
+            None => Ending::Ran(Outcome::Thrown(Exception::Refused(4833))),
+        },
+        None => Ending::Ran(Outcome::Thrown(Exception::Refused(4833))),
+    }
+}
+
+/// How a file's run ended, as it is shown at current version `now` (`ss.world_shown`, #3540): a "may be
+/// too new" error's version, the read's, then `now`, asked of the binding in that order, as rc2's hint reads
+/// the current world as it prints; any other ending as it is.
+pub fn world_shown<F: Foreign>(ending: Ending, now: u64, env: &mut F) -> Ending
+    ensures { (result, F-Foreign.state env.new) ≡ ss.world_shown F-Foreign.answer (F-Foreign.state env.old) now ending }
+{
+    match ending {
+        Ending::Ran(Outcome::Thrown(Exception::UndefVarError(n, VarScope::TooNew(m, v)))) => {
+            let a = number_of(env.world(v));
+            let b = number_of(env.world(now));
+            too_new_ending(n, m, a, b)
+        }
+        other => other,
+    }
+}
+
+/// File `file`, at child `k`, ended with `ending` in process `q` (`ss.ended_h`): with no file waiting, its
 /// report; else a value goes on in the file that loaded it (`back_in`), and any other ending is reported,
 /// chained. `env` names the binding the rest is served through.
-fn ended<F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, ending: Ending, q: Process, k: u64, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+fn ended<level l, F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, ending: Ending, q: Process, k: u64, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
     ensures {
-        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.ended F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) file (reverse outer) ending q k
+        (es : List session_Effect) × (out.new ≡ out.old ++ es)
+          × ((S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace q) → (s : S)
+              → ss.wrote_h H es s result ≡ ss.ended_h H (ss.next_h H budget) s file (reverse outer) ending q k)
     }
 {
     let mut outer = outer;
@@ -542,12 +585,16 @@ fn with_file(full: &[u8], src: &[u8], x: Expr) -> Expr
     at_go(true, full, &dir, src, x)
 }
 
-/// A file entered, its bytes `src`, from process `p` (`ss.entered`): too large, a syntax error before any
+/// A file entered, its bytes `src`, from process `p` (`ss.entered_h`): too large, a syntax error before any
 /// statement, or its program begun, to stop before each `include` too.
-fn entered<F: Foreign>(root: Root, budget: u64, lib: Vec<u8>, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+fn entered<level l, F: Foreign>(root: Root, budget: u64, lib: Vec<u8>, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
     ensures {
-        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.entered F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) lib full src.now (reverse outer) p
+        (es : List session_Effect) × (out.new ≡ out.old ++ es)
+          × ((S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace p) → (s : S)
+              → ss.wrote_h H es s result ≡ ss.entered_h H (ss.next_h H budget) s lib full src.now (reverse outer) p)
     }
 {
     if src.len() >= 0x1000000000000000 {
@@ -572,13 +619,20 @@ fn entered<F: Foreign>(root: Root, budget: u64, lib: Vec<u8>, full: Vec<u8>, src
     }
 }
 
-/// A request served through the host's binding `env` (`ss.served`): the file's text entered, or the
+/// A request served through the host's binding `env` (`ss.served_h`, through any host whose foreign binding is `env`'s on
+/// a part of its state, `ss.AnswersBy`): the file's text entered, or the
 /// exception reported at the include. A value that isn't a `String` is refused (R100). A session that ends
 /// here tells `teller` how it ended first (`Teller::ended`), as `live_on` does, so the binary's development
 /// mode names the exception (R4101 for a package's file it couldn't read).
-fn serve<T: Teller, F: Foreign>(a: Asking, env: &mut F, teller: &mut T, out: &mut Vec<Effect>) -> Option<Stage>
+fn serve<level l, T: Teller, F: Foreign>(a: Asking, env: &mut F, teller: &mut T, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
     ensures {
-        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.new) result ≡ out.old ++ ss.left_of F-Foreign.answer (F-Foreign.state env.old) (ss.asking a)
+        (es : List session_Effect) × (out.new ≡ out.old ++ es)
+          × ((S : Type 0) (H : ss.Host S) (view : S → F-Foreign.S) (put : S → F-Foreign.S → S) → ss.AnswersBy H F-Foreign.answer view put
+              → ss.Hears H (pr.Process.trace (ss.Asking.process a)) → (s : S) → view s ≡ F-Foreign.state env.old
+              → ss.wrote_h H es (put s (F-Foreign.state env.new)) result ≡ ss.left_of_h H s (ss.asking a))
     }
     ensures { T-Teller.told teller.new ≡ T-Teller.told teller.old }
 {
@@ -609,13 +663,15 @@ fn serve<T: Teller, F: Foreign>(a: Asking, env: &mut F, teller: &mut T, out: &mu
     }
 }
 
-/// A file about to run by evaluator `root`, its `using`s loading packages from `lib`, all of `ss.ran` left
+/// A file about to run by evaluator `root`, its `using`s loading packages from `lib`, all of `ss.ran_h` left
 /// to do (whichever runs): its program, or the report of why there is none.
+/// Through a host that hears, it holds given that `base_process`'s trace is empty
+/// (`ss.Hears H (trace base_process)`, which #3937 proves); a foreign binding alone needs nothing (`hears-alone`).
 fn ran<level l>(root: Root, lib: &[u8], full: Vec<u8>, sh: Vec<u8>, src: &[u8]) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.ran fa s lib.now full sh src.now }
+    ensures { (S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace base_process) → (s : S) → ss.left_of_h H s result ≡ ss.ran_h H s lib.now full sh src.now }
 {
     let mut out: Vec<Effect> = Vec::new();
     let none: Vec<Waiting> = Vec::new();
@@ -650,6 +706,13 @@ pub trait Teller {
     fn tell(&mut self, effects: Vec<Effect>)
         ensures { told self.new ≡ foldl tell_one (told self.old) effects };
 
+    /// Tells the effects of one event a run makes as it makes it, and gives the host's reply (#3370 item 4):
+    /// none if they were done, else the code a write failed with (the word of a libuv error number, as
+    /// `IOError` holds it). What got out of a failed write isn't known, so none of its bytes count as out.
+    /// The binding's model doesn't predict the reply: a run is proved under the replies it was given.
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32>
+        ensures { told self.new ≡ foldl tell_one (told self.old) effects };
+
     /// Hears how a file's run ended, before the effects of its end are told (#2879): for a host that shows
     /// more than the effects, such as the binary's development mode, which names an uncaught exception. It
     /// changes nothing the binding is told.
@@ -670,11 +733,18 @@ impl Teller for Vec<Effect> {
         self.append(&mut effects);
     }
 
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32> {
+        let mut effects = effects;
+        self.append(&mut effects);
+        None
+    }
+
     fn ended(&mut self, _ending: &Ending) {}
 }
 
 /// A session's binding as eval's (`Binding`): a run's events told to the host's `Teller` as the session's
-/// effects (`ss.effect_of`), rendered against the file's names.
+/// effects (`ss.effect_of`), rendered against the file's names. Told one event, it gives the host's reply
+/// made lawful (#3370 item 4): only a write fails, with none of its bytes out.
 struct Telling<T> {
     file: File,
     teller: T,
@@ -685,11 +755,7 @@ impl<T: Teller> Binding for Telling<T> {
 
     ghost state = { λ it. (it.file, T-Teller.told it.teller) };
 
-    ghost answer = { bd.writes_all (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
-
-    ghost others_wrote = { bd.writes_all-others (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
-
-    ghost failed_prefix = { bd.writes_all-prefix (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
+    ghost keep = { ss.telling T-Teller.tell_one };
 
     fn hear(&mut self, events: Vec<Event>) {
         let mut out: Vec<Effect> = Vec::new();
@@ -698,22 +764,37 @@ impl<T: Teller> Binding for Telling<T> {
     }
 
     fn tell(&mut self, e: Event) -> Wrote {
+        let write = match &e {
+            Event::Write(_, _) => true,
+            _ => false,
+        };
         let mut events: Vec<Event> = Vec::new();
         events.push(e);
         let mut out: Vec<Effect> = Vec::new();
         effects_of(&self.file.sh, &self.file.src, &events, &mut out);
-        self.teller.tell(out);
-        Wrote::Wrote
+        match self.teller.reply(out) {
+            Some(code) => {
+                if write {
+                    Wrote::Failed(Vec::new(), code)
+                } else {
+                    Wrote::Wrote
+                }
+            }
+            None => Wrote::Wrote,
+        }
     }
 }
 
 /// A running program taken further through the host's binding `teller` (`step_to`'s live case): its events
 /// told as they happen and its foreign calls answered by `env` (#2481), then its end, or the request of its
 /// next include, made.
-fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T, Option<Stage>)
+fn live_on<level m, T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T, Option<Stage>)
+where
+    m >= 1,
+    logic m
     ensures {
         ss.Gave T-Teller.tell_one (T-Teller.told teller) (T-Teller.told result.0)
-          (ss.left_of F-Foreign.answer (F-Foreign.state env.old) (ss.live l)) (ss.left F-Foreign.answer (F-Foreign.state env.new) result.1)
+          (ss.left_of_h (ss.alone F-Foreign.answer) (F-Foreign.state env.old) (ss.live l)).0 (ss.left_h (ss.alone F-Foreign.answer) (F-Foreign.state env.new) result.1).0
     }
 {
     let Live { file, running, outer, budget, root } = l;
@@ -737,7 +818,7 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T
         Going::Over(x, p, k) => {
             let mut out: Vec<Effect> = Vec::new();
             effects_of(&file.sh, &file.src, &p.trace, &mut out);
-            let ending = ending_at(file.broken, x);
+            let ending = world_shown(ending_at(file.broken, x), eval::store::newest(&p), env);
             let mut teller = teller;
             teller.ended(&ending);
             let st = ended(root, budget, file, outer, ending, quiet(p), k, env, &mut out);
@@ -747,6 +828,55 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T
     }
 }
 
+/// `live_on` heeding the host's replies (#3370 item 4; the maintainer's decision A on C L3): the running
+/// program taken through lower's `advance_told` with heed, so a write the host fails throws `IOError` where
+/// the program made it, as rc2's does. It runs the next statement to its end (the rest of one it is
+/// inside), each event told to `teller` as it is made, through `Telling`, which gives back the host's
+/// reply. What the stage had left through the told session (`ss.told`: lowering's relaying host, heeded,
+/// over `Telling`'s keep, so at the lawful regime, `bd.lawfully`), under the replies the host gave, is what
+/// the binding was told and what the stage it gives has left (`bd.RelayedLeft`, #3686), its binding's file
+/// forgotten (`ss.told_out`), given that the told binding's file is kept through a run (`ss.FileKept`, which
+/// #3941 proves).
+fn live_heeded<T: Teller, F: Foreign>(l: Live, teller: T, env: &mut F) -> (T, Option<Stage>)
+    ensures relayed {
+        ss.FileKept T-Teller.tell_one F-Foreign.answer → (g : ss.File)
+          → bd.RelayedLeft
+              (λ v. ss.told_out (ss.left_h (ss.told T-Teller.tell_one F-Foreign.answer) ((v, (g, T-Teller.told result.0)), F-Foreign.state env.new) result.1))
+              (λ v. ss.told_out (ss.left_of_h (ss.told T-Teller.tell_one F-Foreign.answer) ((v, (g, T-Teller.told teller)), F-Foreign.state env.old) (ss.live l)))
+    }
+{
+    let Live { file, running, outer, budget, root } = l;
+    let mut by = Telling { file, teller };
+    let g = advance_told(running, &mut by, env, true);
+    let Telling { file, teller } = by;
+    match g {
+        Going::More(running) => (teller, Some(Stage::Live(Live { file, running, outer, budget, root }))),
+        Going::Needs(l, e, r, p) => {
+            let mut out: Vec<Effect> = Vec::new();
+            effects_of(&file.sh, &file.src, &p.trace, &mut out);
+            let full = load_path(&file, &l);
+            let cur = p.current;
+            let pkg = pkg_of(&l);
+            let process = load_process(&l, quiet(p));
+            let a = Asking { here: Waiting { file, running: after_load(&l, e, r), cur, pkg }, outer, budget, full, process, root };
+            let mut teller = teller;
+            teller.tell(out);
+            (teller, Some(Stage::Asking(a)))
+        }
+        Going::Over(x, p, k) => {
+            let mut out: Vec<Effect> = Vec::new();
+            effects_of(&file.sh, &file.src, &p.trace, &mut out);
+            let ending = world_shown(ending_at(file.broken, x), eval::store::newest(&p), env);
+            let mut teller = teller;
+            teller.ended(&ending);
+            let st = ended(root, budget, file, outer, ending, quiet(p), k, env, &mut out);
+            teller.tell(out);
+            (teller, st)
+        }
+    }
+}
+
+
 /// A session taken a little further through the host's bindings (#921, #2355): its effects told to `teller`
 /// as they happen, and the stage with the rest, or none after the end. A running program goes on by lower's
 /// `advance_with(n, …)`, its foreign calls answered by `env` (#2481): on the machine, up to `n` moves, to
@@ -754,11 +884,14 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T
 /// step's effects told as the step ends. A program that
 /// stops before an `include` makes the request for the file's bytes, which the next step serves through
 /// `env` (the request record of #2479's decision, served by a step). What a stage has left to do, through
-/// `env`'s model from its state, is what the binding was told, then what the next has left (`ss.Gave`).
-pub fn step_to<T: Teller, F: Foreign>(n: u64, stage: Stage, teller: T, env: &mut F) -> (T, Option<Stage>)
+/// `env`'s model from its state, is what the binding was told, then what the next has left (`ss.Gave`), through `env` alone (`ss.alone`, `ss.left_of_h`, #3686).
+pub fn step_to<level l, T: Teller, F: Foreign>(n: u64, stage: Stage, teller: T, env: &mut F) -> (T, Option<Stage>)
+where
+    l >= 1,
+    logic l
     ensures {
         ss.Gave T-Teller.tell_one (T-Teller.told teller) (T-Teller.told result.0)
-          (ss.left_of F-Foreign.answer (F-Foreign.state env.old) stage) (ss.left F-Foreign.answer (F-Foreign.state env.new) result.1)
+          (ss.left_of_h (ss.alone F-Foreign.answer) (F-Foreign.state env.old) stage).0 (ss.left_h (ss.alone F-Foreign.answer) (F-Foreign.state env.new) result.1).0
     }
 {
     match stage {
@@ -778,11 +911,47 @@ pub fn step_to<T: Teller, F: Foreign>(n: u64, stage: Stage, teller: T, env: &mut
     }
 }
 
+/// `step_to` heeding the host's replies (#3370 item 4; the maintainer's decision A on C L3): the binary's
+/// step. A running program goes on by `live_heeded`, through lower's `advance_told` with heed: each event is
+/// told to `teller` as it is made, and a write the host fails throws `IOError` where it was made. Every
+/// other stage goes on as in `step_to`. Its result is the session under the replies the host gave (#3686):
+/// what `stage` had left through the told session (`ss.told`, lowering's relaying host heeded over
+/// `Telling`'s keep, `ss.telling`: the lawful regime, `bd.lawfully`, which #3910's R3 names), from the
+/// stream of replies the host gave, is what `teller` was told, then what the stage it gives has left, from
+/// the stream past them (`bd.RelayedLeft`), the binding's file forgotten (`ss.told_out`). It is proved given
+/// `ss.FileKept` (#3941: the told binding's file is kept through a run), which until #3941 lands is the
+/// one part accepted by inspection, and of a request made from a quiet process (`ss.asks_quiet`), as
+/// `live_heeded` makes one.
+pub fn step_heeded<T: Teller, F: Foreign>(stage: Stage, teller: T, env: &mut F) -> (T, Option<Stage>)
+    ensures relayed {
+        ss.FileKept T-Teller.tell_one F-Foreign.answer → ss.asks_quiet stage → (g : ss.File)
+          → bd.RelayedLeft
+              (λ v. ss.told_out (ss.left_h (ss.told T-Teller.tell_one F-Foreign.answer) ((v, (g, T-Teller.told result.0)), F-Foreign.state env.new) result.1))
+              (λ v. ss.told_out (ss.left_of_h (ss.told T-Teller.tell_one F-Foreign.answer) ((v, (g, T-Teller.told teller)), F-Foreign.state env.old) stage))
+    }
+{
+    match stage {
+        Stage::Last(es) => {
+            let mut teller = teller;
+            teller.tell(es);
+            (teller, None)
+        }
+        Stage::Live(l) => live_heeded(l, teller, env),
+        Stage::Asking(a) => {
+            let mut out: Vec<Effect> = Vec::new();
+            let mut teller = teller;
+            let st = serve(a, env, &mut teller, &mut out);
+            teller.tell(out);
+            (teller, st)
+        }
+    }
+}
+
 /// A session taken a little further: the next effects, in order, and the stage with the rest, or none after
 /// the end: `step_to` through the collecting binding. What a stage has left to do is what it gives now, then
 /// what the next has left.
 pub fn step<F: Foreign>(n: u64, stage: Stage, env: &mut F) -> (Vec<Effect>, Option<Stage>)
-    ensures { ss.left_of F-Foreign.answer (F-Foreign.state env.old) stage ≡ result.0 ++ ss.left F-Foreign.answer (F-Foreign.state env.new) result.1 }
+    ensures { (ss.left_of_h (ss.alone F-Foreign.answer) (F-Foreign.state env.old) stage).0 ≡ result.0 ++ (ss.left_h (ss.alone F-Foreign.answer) (F-Foreign.state env.new) result.1).0 }
 {
     let out: Vec<Effect> = Vec::new();
     step_to(n, stage, out, env)
@@ -807,6 +976,8 @@ impl Foreign for Supplied {
 
     ghost binds = { ss.supplied_binds };
 
+    ghost regime = { fx.lawful_regime };
+
     fn call(&mut self, req: Request) -> Reply {
         let Some(n) = &req.entry else {
             return Reply::Refused(Refusal::Pointer)
@@ -830,6 +1001,18 @@ impl Foreign for Supplied {
     fn alloc(&mut self, a: Alloc) -> Reply {
         count(&mut self.next)
     }
+
+    fn world(&mut self, v: u64) -> Reply {
+        Reply::Number(v)
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        resolve_by(self.next, k)
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        Reply::Number(digits(h))
+    }
 }
 
 /// The binary's binding (#2481, ADR 0010; `ss.hosted`): a call of conv `verne` it answers itself, as
@@ -851,6 +1034,8 @@ impl Foreign for Hosted {
 
     ghost binds = { ss.hosted_binds };
 
+    ghost regime = { fx.lawful_regime };
+
     fn call(&mut self, req: Request) -> Reply {
         if same(&req.conv, b"verne") {
             self.files.call(req)
@@ -861,6 +1046,18 @@ impl Foreign for Hosted {
 
     fn alloc(&mut self, a: Alloc) -> Reply {
         self.files.alloc(a)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        self.files.world(v)
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        self.files.resolve(k)
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        self.files.address(h)
     }
 }
 
@@ -973,12 +1170,14 @@ pub fn wanted_file(args: &[Vec<u8>], cwd: &Option<Vec<u8>>) -> Option<Vec<u8>>
     wanted_at(file_at(args), args, cwd)
 }
 
-/// A run of the resolved file by evaluator `root`, all of `ss.ran_read` left to do.
+/// A run of the resolved file by evaluator `root`, all of `ss.ran_read_h` left to do.
+/// Through a host that hears, it holds given that `base_process`'s trace is empty
+/// (`ss.Hears H (trace base_process)`, which #3937 proves); a foreign binding alone needs nothing (`hears-alone`).
 fn ran_read<level l>(root: Root, lib: &[u8], full: Vec<u8>, sh: Vec<u8>, read: &Option<Vec<u8>>) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.ran_read fa s lib.now full sh read.now }
+    ensures { (S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace base_process) → (s : S) → ss.left_of_h H s result ≡ ss.ran_read_h H s lib.now full sh read.now }
 {
     match read {
         None => fail(b"can't read the file"),
@@ -986,12 +1185,14 @@ where
     }
 }
 
-/// The run of the file argument `k` names, by evaluator `root`, all of `ss.session_at` left to do.
+/// The run of the file argument `k` names, by evaluator `root`, all of `ss.session_at_h` left to do.
+/// Through a host that hears, it holds given that `base_process`'s trace is empty
+/// (`ss.Hears H (trace base_process)`, which #3937 proves); a foreign binding alone needs nothing (`hears-alone`).
 fn session_at<level l>(root: Root, lib: &[u8], k: usize, args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.session_at fa s lib.now k args.now cwd.now tags.now read.now }
+    ensures { (S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace base_process) → (s : S) → ss.left_of_h H s result ≡ ss.session_at_h H s lib.now k args.now cwd.now tags.now read.now }
 {
     if k >= args.len() {
         return fail(&usage());
@@ -1010,15 +1211,18 @@ where
 }
 
 /// The start of `verne [OPTION] FILE`, from its arguments, the working directory, and what reading the
-/// file gave: all of `ss.session` is left to do, and `step` gives it. The program's name is `args[0]`; an
-/// option may come before the file (`--machine`, `--recursion`, `--help`).
+/// file gave: all of `ss.session_h` is left to do, through a foreign binding alone (`ss.alone`, #3686), and
+/// `step` gives it. The program's name is `args[0]`; an option may come before the file (`--machine`,
+/// `--recursion`, `--help`).
 /// `tags` is what the binary found walking the resolved path's prefixes (`paths::shown`, #487). `lib` is the
 /// stdlib directory the program's `using`s load packages from (#2355, layer 6b): the host's, as it finds it.
+/// Through a host that hears, it holds given that `base_process`'s trace is empty
+/// (`ss.Hears H (trace base_process)`, which #3937 proves); a foreign binding alone needs nothing (`hears-alone`).
 pub fn open<level l>(lib: &[u8], args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.session fa s lib.now args.now cwd.now tags.now read.now }
+    ensures { (S : Type 0) (H : ss.Host S) → ss.Hears H (pr.Process.trace base_process) → (s : S) → ss.left_of_h H s result ≡ ss.session_h H s lib.now args.now cwd.now tags.now read.now }
 {
     if args.len() < 1 {
         let mut out: Vec<Effect> = Vec::new();
