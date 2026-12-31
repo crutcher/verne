@@ -1,5 +1,5 @@
 # A declared return type converts a `return` after its `try` handler is left, and before a `catch` ends.
-# Lifted by: #2091
+# Lifted by: #2953
 function from_body()::Int
     try
         return 2.5

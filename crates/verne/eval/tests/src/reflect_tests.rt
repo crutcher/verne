@@ -1,0 +1,257 @@
+//! What `print` writes of a closure (#1578): its type name's `singletonname`, as Julia 1.14.0-rc1's
+//! `jl_demangle_typename` derives it.
+
+use expect::{eq, quoted, expect_that_pure, verify_true_pure, Env, Failure, Log, Rng};
+
+use eval::reflect::{demangle, exception_value};
+use types::{Decl, NO_WRAPPER};
+use base::values::{Exception, Outcome, Value};
+
+/// `throw` of an instance named `n`, of declaration `d`, with the one field `f`, in a process that has
+/// only Core's and Base's builtin declarations.
+fn thrown_in_process(d: u32, n: &[u8], f: Value) -> Outcome {
+    let mut p = eval::process::start();
+    let v = Value::Instance(d, Box::new(n.to_vec()), Box::new(Value::Tuple(vec![f])));
+    eval::reflect::call_process(&p.store.seals, b"throw", &[v], &mut p.store.defs, &mut p.store.heap)
+}
+
+fn demangled(n: &[u8]) -> expect::Quoted {
+    quoted(&demangle(n))
+}
+
+/// Each name with what rc1 prints of a closure whose type has it (`print(f)`; `nameof(typeof(f))` for
+/// the last ones, which no lowering makes).
+#[test]
+#[partial]
+fn demangles_as_julia_does() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // An anonymous function's: the counter keeps its `#`.
+        expect_that_pure!(log, demangled(b"#1#2"), eq(quoted(b"#1")));
+        expect_that_pure!(log, demangled(b"#15#16"), eq(quoted(b"#15")));
+        // One inside a named function's, `#f##k#…`: canonicalized, so it keeps its `#` too.
+        expect_that_pure!(log, demangled(b"#outer##0#outer##1"), eq(quoted(b"#outer##0")));
+        // A local function's: its own name.
+        expect_that_pure!(log, demangled(b"#sq#sq##0"), eq(quoted(b"sq")));
+        expect_that_pure!(log, demangled(b"#a#b"), eq(quoted(b"a")));
+        // A name without a leading `#` is its own; `#` alone, or one `#` first, drops it.
+        expect_that_pure!(log, demangled(b"Point"), eq(quoted(b"Point")));
+        expect_that_pure!(log, demangled(b""), eq(quoted(b"")));
+        expect_that_pure!(log, demangled(b"#"), eq(quoted(b"")));
+        expect_that_pure!(log, demangled(b"#f"), eq(quoted(b"f")));
+        // `##…` (the second `#` right after the first) keeps all but the first.
+        expect_that_pure!(log, demangled(b"##x"), eq(quoted(b"#x")));
+        Ok(())
+    }).finish()
+}
+
+/// `throw` of Base's own `ErrorException` or `ArgumentError` is base's exception, which rc1 reports by its own
+/// `showerror` (#2732); a program's own type of the same name is thrown as it is.
+#[test]
+#[partial]
+fn throw_of_bases_exceptions_is_bases() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let x = Value::Str(Box::new(b"x".to_vec()));
+        // Declaration 0 is a builtin's, so Core's: one of Base's own.
+        expect_that_pure!(log, thrown_in_process(0, b"ErrorException", x.clone()), eq(Outcome::Thrown(Exception::ErrorException(b"x".to_vec()))));
+        expect_that_pure!(log, thrown_in_process(0, b"ArgumentError", x.clone()), eq(Outcome::Thrown(Exception::ArgumentError(b"x".to_vec()))));
+        // A `SubString` message is refused (R2002).
+        let sub = Value::Sub(Box::new(b"xy".to_vec()), 0, 1);
+        expect_that_pure!(log, thrown_in_process(0, b"ErrorException", sub), eq(Outcome::Thrown(Exception::Refused(2002))));
+        // A declaration past Base's is a program's: its instance is thrown as it is.
+        let own = Value::Instance(100000, Box::new(b"ErrorException".to_vec()), Box::new(Value::Tuple(vec![x.clone()])));
+        expect_that_pure!(log, thrown_in_process(100000, b"ErrorException", x.clone()), eq(Outcome::Thrown(Exception::Thrown(Box::new(own)))));
+        // Another of Base's types is thrown as it is.
+        let other = Value::Instance(0, Box::new(b"MyError".to_vec()), Box::new(Value::Tuple(vec![x.clone()])));
+        expect_that_pure!(log, thrown_in_process(0, b"MyError", x), eq(Outcome::Thrown(Exception::Thrown(Box::new(other)))));
+        Ok(())
+    }).finish()
+}
+
+/// A declaration named `n`, printed after `q`, with one field.
+fn exc_decl(n: &[u8], q: &[u8]) -> Decl {
+    let mut fields: Vec<Vec<u8>> = Vec::new();
+    fields.push(b"msg".to_vec());
+    Decl { name: n.to_vec(), sup: 0, flags: 0, size: 0, fields, ftypes: Vec::new(), wrapper: NO_WRAPPER, params: Vec::new(), name_module: 0, name_init: false, ninit: 0, qual: q.to_vec() }
+}
+
+/// An instance of declaration `d` named `n` with the message `m`.
+fn exc_instance(d: u32, n: &[u8], m: &[u8]) -> Value {
+    Value::Instance(d, Box::new(n.to_vec()), Box::new(Value::Tuple(vec![Value::Str(Box::new(m.to_vec()))])))
+}
+
+/// What a catch block sees (#2898): Base's instance for base's `ErrorException` and `ArgumentError`, of the
+/// declaration Base's source made, never a program's of the same name; a thrown value as thrown; none for
+/// a refusal, or when Base declared no such type.
+#[test]
+#[partial]
+fn exception_value_is_bases_instance() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let err = Exception::ErrorException(b"x".to_vec());
+        let arg = Exception::ArgumentError(b"y".to_vec());
+        let mut p = eval::process::start();
+        // Base's source declared neither yet: none.
+        expect_that_pure!(log, exception_value(&p.store.seals, &err, &p.store.defs), eq(None));
+        // A program's own `ErrorException`, after Base was sealed, isn't Base's.
+        eval::process::add_decl(&mut p.store.defs, exc_decl(b"ErrorException", b""));
+        expect_that_pure!(log, exception_value(&p.store.seals, &err, &p.store.defs), eq(None));
+        // Base's source declares both (a user module's first, which isn't taken), then seals.
+        let mut ds = eval::process::start_defs();
+        eval::process::add_decl(&mut ds, exc_decl(b"ErrorException", b"Main.M."));
+        let e = ds.decls.len();
+        verify_true_pure!(e < 4294967296)?;
+        eval::process::add_decl(&mut ds, exc_decl(b"ErrorException", b""));
+        let a = ds.decls.len();
+        verify_true_pure!(a < 4294967296)?;
+        eval::process::add_decl(&mut ds, exc_decl(b"ArgumentError", b""));
+        let dv = ds.decls.len();
+        verify_true_pure!(dv < 4294967296)?;
+        eval::process::add_decl(&mut ds, exc_decl(b"DivideError", b""));
+        // Sealed as a process seals its store, at its version (#2873).
+        let mut p = eval::process::start();
+        eval::process::open_base(&mut p);
+        eval::store::with_defs(&mut p, ds);
+        eval::process::seal_base(&mut p);
+        let ss = eval::store::seals_of(&p).to_vec();
+        let mut ds = eval::store::defs_of(&p).clone();
+        eval::process::add_decl(&mut ds, exc_decl(b"ErrorException", b""));
+        expect_that_pure!(log, exception_value(&ss, &err, &ds), eq(Some(exc_instance(e as u32, b"ErrorException", b"x"))));
+        expect_that_pure!(log, exception_value(&ss, &arg, &ds), eq(Some(exc_instance(a as u32, b"ArgumentError", b"y"))));
+        // A `DivideError` (#2953): Base's instance, with no fields.
+        let none: Vec<Value> = Vec::new();
+        let dvv = Value::Instance(dv as u32, Box::new(b"DivideError".to_vec()), Box::new(Value::Tuple(none)));
+        expect_that_pure!(log, exception_value(&ss, &Exception::DivideError, &ds), eq(Some(dvv)));
+        // A thrown value as thrown; a refusal never has one.
+        let v = Value::Int(3);
+        expect_that_pure!(log, exception_value(&ss, &Exception::Thrown(Box::new(v.clone())), &ds), eq(Some(v)));
+        expect_that_pure!(log, exception_value(&ss, &Exception::Refused(2002), &ds), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// `Core.sizeof` of `v` in a process that has only Core's and Base's builtin declarations.
+fn size_in_process(v: Value) -> Outcome {
+    let mut p = eval::process::start();
+    eval::reflect::call_process(&p.store.seals, b"sizeof", &[v], &mut p.store.defs, &mut p.store.heap)
+}
+
+/// A builtin type's value, as a program names it.
+fn builtin_type(h: u32, n: &[u8]) -> Value {
+    Value::Type(base::values::TyRef::TyA(h), Box::new(n.to_vec()))
+}
+
+/// `Core.sizeof` (#3152): rc1's `jl_f_sizeof` on a primitive type, a singleton, a value, a `String` and a
+/// `Symbol`; rc1's error for an abstract type and for `Any`; another argument count, its `ArgumentError`.
+#[test]
+#[partial]
+fn sizeof_is_rc1s() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, size_in_process(builtin_type(types::builtins::INT64, b"Int64")), eq(Outcome::Ok(Value::Int(8))));
+        expect_that_pure!(log, size_in_process(builtin_type(types::builtins::BOOL, b"Bool")), eq(Outcome::Ok(Value::Int(1))));
+        expect_that_pure!(log, size_in_process(builtin_type(types::builtins::NOTHING, b"Nothing")), eq(Outcome::Ok(Value::Int(0))));
+        expect_that_pure!(log, size_in_process(Value::Int(5)), eq(Outcome::Ok(Value::Int(8))));
+        expect_that_pure!(log, size_in_process(Value::Bool(true)), eq(Outcome::Ok(Value::Int(1))));
+        expect_that_pure!(log, size_in_process(Value::Symbol(Box::new(b"abcd".to_vec()))), eq(Outcome::Ok(Value::Int(4))));
+        expect_that_pure!(log, size_in_process(base::values::string(b"abc".to_vec())), eq(Outcome::Ok(Value::Int(3))));
+        let abstract_int = Exception::ErrorException(b"Abstract type Integer does not have a definite size.".to_vec());
+        expect_that_pure!(log, size_in_process(builtin_type(types::builtins::INTEGER, b"Integer")), eq(Outcome::Thrown(abstract_int)));
+        // A range's type is a struct, whose fields Verne doesn't lay out: refused.
+        expect_that_pure!(log, size_in_process(Value::Range(1, 3)), eq(Outcome::Thrown(Exception::Refused(2049))));
+        Ok(())
+    }).finish()
+}
+
+/// rc2's table of memory orders (`jl_get_atomic_order`, #3307), each symbol for a load, a store and both:
+/// as `tests/conformance/run/field_orders.jl` reaches them through `getfield`, `setfield!` and `isdefined`.
+#[test]
+#[partial]
+fn atomic_orders_are_rc2s() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        use eval::reflect::atomic_order;
+        // `:not_atomic` and `:sequentially_consistent` for any access.
+        expect_that_pure!(log, atomic_order(b"not_atomic", true, true), eq(Some(0)));
+        expect_that_pure!(log, atomic_order(b"sequentially_consistent", true, false), eq(Some(7)));
+        // `:unordered` for a load or a store, never both.
+        expect_that_pure!(log, atomic_order(b"unordered", true, false), eq(Some(1)));
+        expect_that_pure!(log, atomic_order(b"unordered", false, true), eq(Some(1)));
+        expect_that_pure!(log, atomic_order(b"unordered", true, true), eq(None));
+        expect_that_pure!(log, atomic_order(b"monotonic", false, true), eq(Some(2)));
+        // `:acquire` loads, `:release` stores, `:acquire_release` does both.
+        expect_that_pure!(log, atomic_order(b"acquire", true, false), eq(Some(4)));
+        expect_that_pure!(log, atomic_order(b"acquire", false, true), eq(None));
+        expect_that_pure!(log, atomic_order(b"release", false, true), eq(Some(5)));
+        expect_that_pure!(log, atomic_order(b"release", true, false), eq(None));
+        expect_that_pure!(log, atomic_order(b"acquire_release", true, true), eq(Some(6)));
+        expect_that_pure!(log, atomic_order(b"acquire_release", true, false), eq(None));
+        // Any other symbol names none.
+        expect_that_pure!(log, atomic_order(b"bogus", true, true), eq(None));
+        expect_that_pure!(log, atomic_order(b"consume", true, false), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// `getfield(v, i)` of the instance `v` (with the cell `c` in the heap, if any), in a process that has only
+/// Core's and Base's builtin declarations.
+fn field_in_process(v: Value, i: Value, c: Option<eval::process::Cell>) -> Outcome {
+    let mut p = eval::process::start();
+    if let Some(cl) = c {
+        p.store.heap.push(cl);
+    }
+    eval::reflect::call_process(&p.store.seals, b"getfield", &[v, i], &mut p.store.defs, &mut p.store.heap)
+}
+
+/// `getfield` by position (#3352): an immutable instance's field and a mutable one's from its cell; rc2's
+/// `BoundsError` holding the instance outside its fields, a negative position among them; Core's `TypeError`
+/// for a position that is neither an `Int64` nor a `Symbol`.
+#[test]
+#[partial]
+fn getfield_by_position_is_rc2s() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let q = || -> Value total_if { ⊤ } { eval::builtins::quote_node(Value::Int(7)) };
+        let r = || -> Value total_if { ⊤ } { Value::Ref(types::builtins::EXPR, 0, Box::new(b"Expr".to_vec())) };
+        let cell = || -> Option<eval::process::Cell> total_if { ⊤ } {
+            Some(eval::process::Cell { decl: types::builtins::EXPR, name: b"Expr".to_vec(), fields: vec![Value::Symbol(Box::new(b"call".to_vec())), Value::Tuple(Vec::new())] })
+        };
+        let type_error = |w: Value| -> Outcome total_if { ⊤ } {
+            Outcome::Thrown(Exception::TypeErrorIn(Box::new(b"getfield".to_vec()), Box::new(Vec::new()), Box::new(b"Union{Int64, Symbol}".to_vec()), Box::new(w)))
+        };
+        expect_that_pure!(log, field_in_process(q(), Value::Int(1), None), eq(Outcome::Ok(Value::Int(7))));
+        expect_that_pure!(log, field_in_process(q(), Value::Int(2), None), eq(Outcome::Thrown(Exception::BoundsError(q(), vec![Value::Int(2)]))));
+        expect_that_pure!(log, field_in_process(q(), Value::Int(0), None), eq(Outcome::Thrown(Exception::BoundsError(q(), vec![Value::Int(0)]))));
+        expect_that_pure!(log, field_in_process(q(), Value::Int(18446744073709551615), None), eq(Outcome::Thrown(Exception::BoundsError(q(), vec![Value::Int(18446744073709551615)]))));
+        expect_that_pure!(log, field_in_process(q(), Value::Bool(true), None), eq(type_error(Value::Bool(true))));
+        expect_that_pure!(log, field_in_process(r(), Value::Int(1), cell()), eq(Outcome::Ok(Value::Symbol(Box::new(b"call".to_vec())))));
+        expect_that_pure!(log, field_in_process(r(), Value::Int(3), cell()), eq(Outcome::Thrown(Exception::BoundsError(r(), vec![Value::Int(3)]))));
+        expect_that_pure!(log, field_in_process(r(), Value::Nothing, cell()), eq(type_error(Value::Nothing)));
+        Ok(())
+    }).finish()
+}
