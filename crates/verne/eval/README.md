@@ -626,7 +626,8 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
 What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, from one top-level statement and its start to
 what the pass makes of them: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The output sees and tells the
 same as the input, with fewer cells, and leaves the same process behind, all up to a map of cells' and types' numbers
-(`specs/ProcessShift.antt`). It may take more steps, but nests no deeper. The relation speaks only of runs in which every
+(`specs/ProcessShift.antt`). It may take more steps. It nests no deeper where the input ends, and up to what the input told;
+where the input runs on and tells nothing more, that isn't said yet (#4012). The relation speaks only of runs in which every
 allocation was granted: a program may catch a failed one once it throws (#3601), and a pass that drops the cell drops the
 error too.
 
