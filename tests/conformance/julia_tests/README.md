@@ -6,8 +6,8 @@ and prints `repr(ex)`, and each `@test_throws T ex` one that ends with `ex`'s er
 (`a == b`, `a ≈ b`, `a < b <= c`, `A <: B`, `isequal(a, b)`, under a `!` or not) evaluates each term
 once, as Test does, and prints the verdict and then each term's `repr`, a line each (#2557): a Verne
 that computes both sides wrong in the same way still differs. What a program should give is what the
-reference Julia gives when it runs it, never the test's own claim. Verne runs each program twice, by
-the recursion and with `--machine`, and agrees only if both do.
+reference Julia gives when it runs it, never the test's own claim. Verne runs each program twice, with
+`--recursion` and with `--machine`, and agrees only if both do.
 `tools/typescript/src/julia_tests.ts` extracts, runs and checks them; `tools/typescript/lib/julia_tests.ts`
 says how the setup is picked.
 
