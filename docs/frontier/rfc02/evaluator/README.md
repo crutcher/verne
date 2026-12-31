@@ -48,6 +48,8 @@ An image is a program with the part of `Base` that it reaches, as data on the sh
 the exporter, the old images no longer fit: AnTT refuses them, and the count says so for each. Export them anew then, with `programs`.
 `images DIR` takes any folder with `XImage.antt` and `RunX.antt`, so also the `project/src` of `compare.py` or `yardstick.py`.
 A program is run from a copy of the definition, so go on editing while it counts.
+Each answer is written to `rows.jsonl` in `--out DIR` as soon as it is known. If a count was stopped, the same command with `--resume` goes on: it keeps
+the answers of the same definition and the same images, those without an answer included.
 
 `--against` takes a `table.tsv` (the yardstick's, or one of an earlier count), a folder with the checker's answers (`ID.json`), or the folder of
 an earlier count. A table has only the verdicts and the moves. The other two have every byte and the whole ending, and all of it is compared.

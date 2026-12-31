@@ -764,6 +764,9 @@ const LOWERINGS = IdDict{Any,Vector{Any}}()   # what the lowerer was asked in th
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program; freeze = false)
     empty!(K.OPEN_QUESTIONS); empty!(K.LOWERED); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+    # The prelude keeps what a generator made. A run that finds it there from an earlier one doesn't call the generator, and so doesn't ask which
+    # methods that takes. The image begins with nothing kept.
+    K.P.GENERATED.first = nothing
     steps = Ref(0)  # A typed cell avoids boxing the counter at every statement.
     (p.steps, threw, value), wrote = captured() do
         try
@@ -1381,7 +1384,10 @@ function gather(programs, others)
         slots = [(text(n), string(n in INITIAL_NAMES)) for n in MAIN_ORDER]
         push!(known, (app("main_order", slots), "slots of Main and initial visibility"))
     end
-    (; methods = [named; methods], tree, inventory, without, meanings = known, left_out, declarations = declared, lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
+    # A world of the image is a number of these events. A generator runs in the world of its method, which sees what Julia had then: so the old methods
+    # stand in Julia's order. The prelude's are there from the start, as the toy has it.
+    age(r) = r.method.module in (K.P, K.Recorded) ? UInt(0) : r.method.primary_world
+    (; methods = sort([named; methods]; by = age), tree, inventory, without, meanings = known, left_out, declarations = declared, lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
 end
 
 function meaning(m::Module, n::Symbol)

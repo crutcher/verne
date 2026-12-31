@@ -285,6 +285,10 @@ scanner uses it before moving past a call.
   Two instances of the same family with different leading Int64
   parameters cannot agree either (`Fix{1}` and `Fix{2}`, for example).
   A bounded variable alone proves neither conflict.
+  A union conflicts if all its members do, a variable if its upper bound
+  does. In `R{T}` the actual parameter has to satisfy the bound of `T`, and
+  two declarations are never the same parameter. A type object is an
+  instance of its kind and of `Any`, and of no other declaration.
   For arguments the checker can also follow a parent chain to a
   required declaration. It can inspect the fixed prefix of a tuple
   and an invariant tuple parameter against its upper bound. A
@@ -308,8 +312,14 @@ scanner uses it before moving past a call.
   [These cases](tools/programs/union-order) read the members directly.
 * A missing branch supplies no evidence. A [complete inventory](tools/README.md#method-inventories)
   or a new ordinary callee without inherited methods can still suffice.
-  An exact negative lookup justifies a miss only. The world must lie
-  between the initial and current event counts. Otherwise the call stops.
+  An exact negative lookup justifies a miss only. For a miss the world must
+  lie between the initial and current event counts. Otherwise the call stops.
+* A generator runs in the world of its method, before the image's last old
+  event. The index names every method omitted from the initial world. Those
+  that can't match or lose strictly do so in any earlier world too, so it can
+  support a found method there. It can't support a miss, since a method may
+  have been there and be gone. For this the exporter writes the old
+  methods in Julia's order, the prelude's first.
 
 [The laws](src/RivalLaws.antt) show that one unsafe rival anywhere in
 a reached list, or one recorded match without a strict defeat, blocks

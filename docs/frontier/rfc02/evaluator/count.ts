@@ -15,10 +15,12 @@
                        In any case no more than one for each 2 GB of memory that the caller may still take
     --limit SECONDS    for one program, 300 if nothing is said
     --out DIR          where the table and the answers go
+    --resume           goes on with a count that was stopped in --out DIR: same definition and same images. Every answer is written to
+                       DIR/rows.jsonl as soon as it's known
     --keep             leaves the work folder there too
 
 It ends with 0; with 1 if --against shows something worse, or a program has no answer; with 2 if nothing could be run. README.md has the rest. */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, setPriority } from "node:os";
 import { dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -43,7 +45,7 @@ const clean = (s: string) => s.replace(/[\t\n\r]+/g, " ");
 const { positionals: [mode, ...paths], values: opt } = (() => {
   try {
     const text = { type: "string" } as const, flag = { type: "boolean" } as const;
-    return parseArgs({ allowPositionals: true, options: { rc1: text, definition: text, against: text, replace: text, only: text, cores: text, limit: text, out: text, keep: flag, help: flag } });
+    return parseArgs({ allowPositionals: true, options: { rc1: text, definition: text, against: text, replace: text, only: text, cores: text, limit: text, out: text, keep: flag, resume: flag, help: flag } });
   } catch (e) { return fail((e as Error).message); }
 })();
 const usage = readFileSync(import.meta.path, "utf8").match(/^\/\*\*([\s\S]*?)\*\//)![1]!.trim();
@@ -76,7 +78,10 @@ const [antt, bin] = (() => { try { return [find.antt(), find.evaluator()]; } cat
 const home = resolve(process.env.EVAL_WORK ?? (process.env.XDG_CACHE_HOME ?? homedir() + "/.cache") + "/verne-evaluator");
 const out = resolve(opt.out ?? home + "/counts/" + new Date().toISOString().replace(/\..*/, "").replace(/[:T]/g, "-") + "-" + process.pid);
 const work = out + "/work", project = work + "/project", cache = home + "/antt", answers = out + "/answers";
-if (existsSync(out) && readdirSync(out).length) fail(out + " isn't empty");
+const journal = out + "/rows.jsonl";
+if (opt.resume ? !existsSync(journal) : existsSync(out) && readdirSync(out).length) fail(opt.resume ? "There is no " + journal : out + " isn't empty");
+if (opt.resume && existsSync(out + "/table.tsv")) fail(out + " is finished");
+if (opt.resume) rmSync(work, { recursive: true, force: true });
 process.on("exit", () => {
   for (const pid of groups) try { process.kill(-pid, "SIGKILL"); } catch {}
   if (!opt.keep) rmSync(work, { recursive: true, force: true });
@@ -91,10 +96,15 @@ const begin = performance.now(), seconds = () => Math.round((performance.now() -
 const sum = copy(definition, project + "/julia/src"), at = commit(definition);
 say("definition " + sum + ", " + definition + (at && ", " + at));
 
+// Rows are kept only for the same definition, and each only for the same image
+const [title, ...kept] = opt.resume ? readFileSync(journal, "utf8").split("\n").slice(0, -1) : [];
+if (opt.resume && title !== sum) fail(journal + " belongs to definition " + title);
+writeFileSync(journal, [sum, ...kept].join("\n") + "\n");  // without a line that was cut off
+
 // ---- The programs
 type Line = { id: string; name: string; verdict: string; moves: string; reason: string };
 const lines = new Map<string, Line>(), names = new Map<string, string>(), programs: Program[] = [];
-const rc1 = new Map<string, string>(), sizes = new Map<string, number>();
+const rc1 = new Map<string, string>(), sizes = new Map<string, number>(), stamps = new Map<string, string>();
 const none = (id: string, verdict: string, reason: string) => lines.set(id, { id, name: names.get(id) ?? "", verdict, moves: "", reason });
 
 /** What each id is, from the names.json in a folder or beside it. The numbers are given in the order of collection, so only the name says which program it is. */
@@ -167,6 +177,7 @@ for (const set of made) {
       if (sizes.has(p.id)) fail("Two programs are called " + p.id);
       programs.push(p);
       sizes.set(p.id, statSync(from).size);
+      stamps.set(p.id, statSync(from).size + ":" + statSync(from).mtimeMs);
       const direct = reference(dirs, p.id);
       if (direct) rc1.set(p.id, direct);
     }
@@ -222,8 +233,15 @@ writeFileSync(project + "/src/Definition.antt", [...new Set(used)].map(m => "use
 // The longest first, and dealt like cards, so that no core is left with several of them at the end
 const cost = (p: Program) => Number(table.get(there.get(p.id) ?? "")?.moves || 0) || sizes.get(p.id)! / 10;
 programs.sort((a, b) => cost(b) - cost(a));
-const batches: Program[][] = Array.from({ length: Math.ceil(programs.length / Math.min(SIZE, Math.max(1, Math.ceil(programs.length / atOnce)))) }, () => []);
-programs.forEach((p, i) => batches[i % batches.length]!.push(p));
+const rows = new Map<string, Row>();
+for (const line of kept) {
+  const { image, ...row } = JSON.parse(line) as Row & { image: string };
+  if (stamps.get(row.id) === image) rows.set(row.id, row);
+}
+if (opt.resume) say(rows.size + " answers kept from before");
+const left = programs.filter(p => !rows.has(p.id));
+const batches: Program[][] = Array.from({ length: Math.ceil(left.length / Math.min(SIZE, Math.max(1, Math.ceil(left.length / atOnce)))) }, () => []);
+left.forEach((p, i) => batches[i % batches.length]!.push(p));
 writeFileSync(project + "/src/Lib.antt", ["Definition", ...modules, ...batches.map((_, i) => "Batch" + i)].map(m => "pub mod " + m + "\n").join(""));
 
 const checked = Bun.spawnSync([antt, "check", "-j", String(Math.min(8, atOnce)), "src/Definition.antt"], { cwd: project, env: { ...process.env, ANTT_CACHE_DIR: cache }, stdout: "pipe", stderr: "pipe" });
@@ -231,7 +249,6 @@ if (!checked.success) fail("The definition doesn't check, so nothing was run:\n"
 console.log(programs.length + " programs, " + atOnce + " at once (" + because + ")" + (opt.keep ? ", in " + work : ""));
 
 // ---- Run them
-const rows = new Map<string, Row>();
 let running = 0;
 async function batch(programs: Program[], i: number, core?: number) {
   const job: Job = { antt, bin, project, cache, limit, there: stored && Object.fromEntries(programs.flatMap(p => there.has(p.id) && there.get(p.id) ? [[p.id, stored + "/" + there.get(p.id) + ".json"]] : [])), batch: "Batch" + i, folder: work + "/batch" + i, programs };
@@ -243,7 +260,7 @@ async function batch(programs: Program[], i: number, core?: number) {
   for await (const chunk of p.stdout.pipeThrough(new TextDecoderStream())) {
     const parts = (rest + chunk).split("\n");
     rest = parts.pop()!;
-    for (const part of parts) { const row: Row = JSON.parse(part); rows.set(row.id, row); }
+    for (const part of parts) { const row: Row = JSON.parse(part); rows.set(row.id, row); appendFileSync(journal, JSON.stringify({ ...row, image: stamps.get(row.id) }) + "\n"); }
   }
   await p.exited;
   groups.delete(p.pid);
