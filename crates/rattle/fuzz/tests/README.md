@@ -25,6 +25,10 @@ use `check`, which `fuzz` is built on ([PITFALLS](../../../../docs/PITFALLS.md))
 - **Replaying one stream** (#2009): a find replays as it failed, with its report, the call that keeps it and
   status 1, whether from its file, its hex, or on disk through the real host; a property that holds is 0; a
   stream that isn't exactly a case is said to be; text with no stream, and a file that isn't there, are 2.
+- **Pruning a corpus** (#2009): of a duplicated stream exactly the duplicate goes, a stream that two others
+  cover goes, a find stays and covers, the shortest of equal reaches stays, the same corpus prunes the same
+  way; a stale stream and a file that isn't a stream are reported, and removed only with `--delete`; and the
+  real host removes exactly the duplicate on disk.
 - **Stream files:** what `write` gives, `read` reads back (`stream_laws`), and edge cases by hand.
 - **The command line:** `parse`, `read` (`--replay`'s target, from the command line or the corpus folder) and
   `decimal`, with what they refuse.
