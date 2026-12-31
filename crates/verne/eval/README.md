@@ -143,6 +143,33 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
 | `run_from-mono` | A run with no method bodies that ended (its result isn't `out_of_fuel`) ends the same, in the same machine, with more fuel (#346). |
 | `eval_ir-mono` | So `eval_ir g` is `eval_ir f`, result and process, for any `g ≥ f`, wherever `eval_ir f` didn't run out. |
 
+## Exported lemmas (`lemmas/Effects.antt`, `specs/Effects.antt`, #3911)
+
+E2's effects, each a condition on how a call ends from how it started (`Post`, the after-condition of Lift's
+`lift`), that a set of bodies meets through a binding at every depth and fuel (`Has`):
+`Rattle.eval.specs.Effects` and `Rattle.eval.specs.Lemmas.Effects`. xir's `Effect` names them (#3912).
+
+| Name | Says |
+|---|---|
+| `Post`, `Has` | An after-condition; a body set has it when every call from `P` ends in it. |
+| `NoThrow`, `throws_catchable` | `nothrow`: no catchable throw (a limit, a refusal, no fuel are allowed). |
+| `nothrow-overflow`, `nothrow-fuel`, `nothrow-unsupported` | The limits' ends throw nothing catchable. |
+| `lift-nothrow` | **`nothrow` through calls**: from each statement's step alone, given calls that throw nothing catchable. |
+| `KeptBy`, `lift-kept` | A measure of the machine as at the start; through calls, from facts at the places that keep it and each step. |
+| `HeapKept`, `HandlersKept` | `heap_kept` (the heap's length) and `handlers_kept` (the open handlers): `KeptBy` cases. |
+
+## Exported lemmas (`lemmas/Lift.antt`, #3907)
+
+What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.
+
+| Name | Says |
+|---|---|
+| `Closed R`, `closed-step`, `closed-bind`, `closed-each`, `closed-cond` | `R` is a preorder on states (facts' `Pre`), so facts' `Keeps R` holds of a sequence when it holds of its parts; a branch has any property both its arms have. `Plain`'s `Same`, `HeapRun`'s `Keeps` and `CounterRun`'s `Holds` are its instances, and `Trace`'s `blind-cond` is `closed-cond`. |
+| `Kept N`, `kept-closed`; `Implies J`, `implies-closed` | A measure of the state unchanged, of any type; a fact of the state kept. |
+| `After I E i x`, `after-everywhere` | Where a step leaves the run: a place with its fact, or an end in `E`; a fact kept everywhere. |
+| `run-ok` | One body, by facts at its places, at every fuel. |
+| `lift`, `Meets` | `P b` before body `b`, `Q b s` after it at every end (a value, a throw, no fuel), `I b s` at its places: if each statement keeps to them, given calls that do, and `Q` allows the ends at the limits, every call that starts in `P` ends in `Q`, at every depth and fuel, through any binding. `CounterRun`'s `track-runner` is its case with `Tracks` everywhere. Not from it: `terminates`, and `Trace`'s `Blind`, which relates two runs. |
+
 ## Exported lemmas (`lemmas/Plain.antt`, #1637)
 
 Code walked from no open handler (RFC 02, after napes's): `Rattle.eval.specs.Lemmas.Plain`. Lowering's
@@ -467,6 +494,21 @@ process) and B3's (the wrapped binding is `Unversioned`). Reval's law is `lower`
 | `Logged`, `ranking-unversioned`, `recorded-ask`, `recorded-tell`, `recorded-blind` | **Blind through the recording:** a binding `Blind σ` up to `R` whose replies are their own renaming is, recorded, `Blind σ` up to `Logged ρ R`: `R` on its state, and the renamed run's log the original's renamed (`rename_exchange`: a world ask's version, the same replies). |
 | `ranked-rename`, `ranked-alike` | **The law:** `rename ρ (run_of fuel ci p (ranked k)) ≡ run_of fuel ci (rn σ p) (ranked k)`, so the two are `Alike`. |
 | `refusing_from`, `ranked_refusing-alike` | With the refusing binding inside (the tests' `Ranking`), B3's premise holds. |
+
+## Exported lemmas (`lemmas/Identity.antt`, #3909, layer E6a of #3687)
+
+`===` can't tell two values from the two with their heap handles renamed by an injective map:
+`Rattle.eval.specs.Lemmas.Identity`. The map is any function on handles; its action on a value is
+`specs/HandleMap.antt`'s `cn_value` (a mutable instance's cell and a pointer's, inside tuples and instances too), a
+monoid action (`cn_value-id`, `cn_value-then`).
+
+| Name | Says |
+|---|---|
+| `Injective`, `mono-injective` | A map that sends no two handles to one; a strictly increasing map (facts' `StrictMono`) is one. |
+| `identical-cn`, `identical_all-cn` | **The law:** `identical (cn_value ρ a) (cn_value ρ b) ≡ identical a b`, for an injective `ρ` and any two values; the same for two lists of fields. |
+| `same-cn`, `same-cn-back` | So `===` holds of the two renamed exactly when it holds of the two. |
+| `egal-identical`, `egal-cn` | A call of the builtin `===` on two values answers by `identical`, refusing none, so it answers alike on the two renamed. |
+| `injective-of` | The converse: a map that keeps every answer of `===` is injective. |
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
