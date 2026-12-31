@@ -10,8 +10,9 @@ The first analysis is the tail-position analysis, `tail_at`. Its result is a fac
 evaluator's choice is a mark (the design, section 5). The analysis manager (layer 6, #4062) runs the
 analyses on demand: an analysis runs only through `require`, only when the plan (semantics'
 `planned`) allows it, and its result is cached in the code's facts. `TailPositionAnalyzerPass` and the
-trivial suffix are layer 7 (#4063). RFC 06's inference is to become an analysis here
-(E4, #3914).
+trivial suffix are layer 7 (#4063). The second analysis is effect inference (E4, #3914, `effects.rt`):
+marks (xir's `Mark`) proved of a body, each sound by eval's lift. RFC 06's inference is to become an
+analysis here too.
 
 **Use it when** you turn lowered code into what an evaluator runs (`prepare`), need an analysis's
 result on a code (`require`), or add an analysis or a transform.
@@ -25,22 +26,32 @@ every transform here is to prove, so passes chain.
 |---|---|
 | `tail_at(x, p)` | Whether statement `p` (from 1) of `x` is a call in tail position, equal to `specs.tail_at`: a call whose value goes to `%p`, after which the walk from `p + 1`, bounded by the body's length, meets only moves of a carrier of the value (`%q = x`), `goto`s, and then a `return` of a carrier. Anything else (a call, a store to a slot or a global, `GotoIfNot`, `enter`, `leave`, `new`) ends the walk: not tail. Linear in the body. |
 | `tail_sites(x)` | Every statement of `x` that `tail_at` finds, in order, equal to `specs.tail_sites`: the result the tail-position analysis is to store (layer 7). |
-| `prepare(s, c)` | `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code under `s`'s options (`mg.prepare`). Every fact of its result is sound (`prepare-sound`, no premise); with no transform on, its statements are `embed`'s (`prepare-code`). |
-| `require(s, a, x)` | Analysis `a`'s result on `x` (`mg.require`): the cached one, or a run cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
-| `AnalyzerPhase::run(s, x)` | `require` for each analysis homed in `AnalyzerPhase` (`mg.analyze`). |
-| `OptimizerPhase::run(s, x)` | Each transform that is on (none exists yet), then `require` for each analysis in `at_exit`, so the evaluator finds every fact it requires (`optimize-exit`). |
+| `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its first row: `world_stable`, under any lawful reply, at `w`, reading nothing, when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned). Each mark is sound (`infer-sound`). |
+| `prepare(s, p, w, c)` | `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code under `s`'s options, in process `p` at world `w` (`mg.prepare`). Every fact of its result is sound (`prepare-sound`, no premise); with no transform on, its statements are `embed`'s (`prepare-code`). |
+| `require(s, p, w, a, x)` | Analysis `a`'s result on `x` (`mg.require`): the cached one, or a run in context `(p, w)` cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
+| `AnalyzerPhase::run(s, p, w, x)` | `require` for each analysis homed in `AnalyzerPhase` (`mg.analyze`). |
+| `OptimizerPhase::run(s, p, w, x)` | Each transform that is on (none exists yet), then `require` for each analysis in `at_exit`, so the evaluator finds every fact it requires (`optimize-exit`). |
 | `apply(t, x)` | A transform's step (`mg.apply`): its rewrite, then `keep_only` of what it `preserves` (`apply-drops`). No transform exists yet. |
 | `Carrier` | Where the call's value is known to be (`specs.Carrier`): an SSA value. Not yet a local slot: a frame too short for a slot loses its write, and the read after it throws `UndefVarError` where a tail call would have returned the value, so slots wait for a proved frame shape (#1697). |
 
 The specs (`specs/Lib.antt`) give the walk as RFC 13's table: `walk_step` for one statement, `tail_walk`
 for the bounded walk, `call_carrier` for the call statement's own carrier. `specs/Manager.antt` gives
-each analysis's `run` and `Sound` (a tail position is a place where `tail_at` holds; no effect mark is
-sound until E4, #3914, gives marks their meaning, so `run Effects` is empty), `Fewer`, and the manager.
+each analysis's `run` (with the `Context` it reads: the process and the world) and `Sound` (a tail
+position is a place where `tail_at` holds; a mark is sound when it is `MarkSound`), `Fewer`, and the
+manager. `specs/Effects.antt` gives what a mark says and what is inferred:
+
+- **`MarkSound x m`:** each effect `m` names holds of every run of `x` (its facts aside) that starts where
+  `m` holds (`Starts`: every reading of its proof finds at the frame's world what it found, eval's
+  `holds_at`), through every binding whose replies are in `m`'s regime (`regime_of`), with any table of
+  bodies, at every depth and fuel (eval's `Has`). `quiet`, `effect_free` and `footprint` are stated through
+  the recording binding; `world_stable` starts from anchored handlers, as a call's first frame is.
+- **`infer cx x`:** the rows so far (#3914's plan: the builtin table, the meet over dispatch's candidates
+  and the fixpoint over a call graph are next).
 
 ### Adding an analysis or a transform
 
 - **An analysis:** its id in semantics' `phases::Analysis`, its result type in xir's `R` and `Facts`, its
-  `run`, `Sound` and `Fewer` cases here, its case in `fill`, and its `run-sound` and `Sound-weaken`
+  `run` (which may read the `Context`), `Sound` (in `Type 1`: a `Type 0` claim goes in `Up`) and `Fewer` cases here, its case in `fill`, and its `run-sound` and `Sound-weaken`
   cases. Every transform drops it until that transform proves otherwise.
 - **A transform:** its id in `phases::OptimizerPass` (the first one turns `rewrite`, `preserves` and
   `on` into real cases), its rewrite, and its own `t-passes` and, for what it preserves, `t-keeps`
@@ -53,7 +64,8 @@ sound until E4, #3914, gives marks their meaning, so `run Effects` is empty), `F
 | Lemma | Says |
 |---|---|
 | `run-sound`, `Sound-weaken` | Each analysis's run is sound; a result that claims less than a sound one is sound. |
-| `prepare-sound` | `SoundFacts Sound (prepare s c)` for every `s` and `c`: the premise an evaluator feature needs (`SoundProgram`). Built from `embed-sound`, `require-sound`, `apply-sound` and the phases' `-sound` lemmas. |
+| `infer-sound` (`lemmas/Effects.antt`) | Every mark `infer` gives is `MarkSound`; `stable-holds` is its `world_stable` row, eval's `has-world-frame` at the body. |
+| `prepare-sound` | `SoundFacts Sound (prepare s cx c)` for every `s`, `cx` and `c`: the premise an evaluator feature needs (`SoundProgram`). Built from `embed-sound`, `require-sound`, `apply-sound` and the phases' `-sound` lemmas. |
 | `optimize-exit` | Every analysis in `at_exit s` has its result in `optimize s x`. |
 | `optimize-none`, `prepare-code` | With no transform on, the optimizer and `prepare` change no statement. |
 | `apply-drops` | A fact a transform doesn't preserve is gone after its step. |
@@ -71,7 +83,8 @@ own frame), is open on #4063.
 
 - Every function is proved equal to its spec (`PROOFS.md`).
 - `passes_test`: `tail_at` on the shapes of RFC 13's `lowered.out`; `prepare` under the reference
-  profile (no fact) and with tail calls on (the tail positions, nothing else).
+  profile (no fact) and with tail calls on (the tail positions, nothing else); `infer` on a body that keeps
+  to its frame (one `world_stable` mark) and on one with a `latestworld` or a global's store (none).
 
 ```
 bazel test //crates/verne/passes/...
@@ -84,5 +97,7 @@ bazel test //crates/verne/passes/...
   not computed, which differs from an empty result.
 - **`OptimizerPass` has no variant yet**, and a spec's clause sees one value of an empty enum, so
   `rewrite`, `preserves` and `on` are constant clauses (semantics' README).
+- **`passes` reads eval's specs** (for what a mark says), so eval can't import `passes`: a lemma that needs
+  both, such as layer 7's trivial suffix on the code (#4063), goes in `passes/lemmas`.
 - **A slot is no carrier** (#1697): `x = f(n); return x` is not a tail call until a frame's shape is
   proved.
