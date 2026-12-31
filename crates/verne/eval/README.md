@@ -393,6 +393,15 @@ binding (`answers`), the program's method bodies or none (`bodies`), the room fo
 call (`fuel`). `callee_run ca` runs a body with them. A run counts fuel in each activation alone, and every call gets what
 its caller has left, so a walk of `k` statements whose calls need at most `F` is a run at `k + F` and any more.
 
+`perform ca pick w p s` makes one call, chosen by `pick`, for a caller that is a version and a process and has no frame. That
+is how lowering's trees make one. The machine makes one from a frame, and the two are the same call:
+
+| Name (`lemmas/Local.antt`, `lemmas/Perform.antt`) | Says |
+|---|---|
+| `Local k` | `k` reads and changes the process and the version alone: from a machine with an empty frame it does the same. `local-s_builtin`, `local-s_kw`, `local-choose`: every choice of a call is so. |
+| `heard-call` | A statement whose call is chosen so steps as `perform` at the statement's version and process: a value is stored as the statement's, a throw is the statement's. |
+| `walked-call` | A walk of that one statement goes on with the value, or ends with the throw. |
+
 ## Exported lemmas (`lemmas/Fuel.antt`, #1454)
 
 `Rattle.eval.specs.Lemmas.Fuel` compares `run_from_with` from any statement.
