@@ -658,6 +658,24 @@ don't end by themselves. Each statement of the output needs at least one step of
 | `loop-cell-passes` | `C(1)` goes from `while true; C(1); print(7); end`: the shift grows in each round. |
 | `call-passes` | A jump goes from the body of `f() = f()`. |
 
+## Exported lemmas (`lemmas/CallsMade.antt`, `lemmas/TupleFirst.antt`, #4039)
+
+When replacing methods, give three rules (`Valid`). Show which statements do the same work before entry,
+which calls return the same answer including effects, and which bodies are copied. Then prove the
+conditions (`Visits`) for the first run alone. It follows the actual jumps and catches. At a copied
+call it looks inside. At an answered call the rule for the whole call does that work.
+
+The root code stays the same. Eval can read a body's header even on failed dispatch. Setup includes
+the entry frame, so changes to the number of slots or statements can need a different rule.
+For example, correcting how `z = (x, y) = x` is lowered (#3035) can turn `z + 0` from a sum into an error.
+That changes the root and is outside this theorem.
+
+| Name | Says |
+|---|---|
+| `same-eval`, `same-machine` | At equal depth and fuel, the result, binding state and process agree. Only the restored bodies may differ. |
+| `same-interaction` | Through the recording binding, every exchange and the ending agree. |
+| `tuple-first` | Replace `t[1]` with the host's `first(t)` on pairs of Int64s before any user module exists, at every depth and fuel. |
+
 ## Exported lemmas (`lemmas/SameRun.antt`, #3963)
 
 `Passes` speaks of bindings to which a cell's number means nothing, and Verne's make a cell's address from it.

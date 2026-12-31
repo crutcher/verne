@@ -1,0 +1,147 @@
+-- Replacing method bodies (#4039). Give facts about the input alone. At a
+-- call either use a fact about its answer or follow the input into the body.
+-- Both that descent and the caller's next step have one less fuel.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.List use List, []
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.base.specs use Value, unsupported
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS, throw
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use with_bodies
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, Result, Control, next, jump, returned, SControl, plain, s_call, s_ask,
+    enter, s_step, told_m, run_control, run_called, body_at, with_frame, returned_from, on_m, deliver, caught, step_with,
+    stmt_at, runner, run_from_with, entry, depth, out_of_calls, eval_ir_in_under, s_eval_ir_in_under
+from Rattle.eval.specs.Lemmas.TwoRuns use Run, Growth, goes_on
+from Rattle.eval.specs.Lemmas.Lift use After
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees
+from Rattle.eval.specs.Interaction use Binding, Exchange, recorded, interaction_of, run_of
+
+abbrev pub Bodies : Type 0
+Bodies = Option (List Code)
+
+-- Each root puts its own bodies back. Reattach the output's list to
+-- the first process and everything, including the cells, is equal.
+abbrev pub replace : {S : Type 0} → Bodies → Result × Process × S → Result × Process × S
+replace cs z = (z.0, with_bodies cs z.1, z.2)
+
+-- Before a call eval can read a body's header, even to report a failed
+-- dispatch. Local covers that work. Answer sees the state after it, before
+-- the callee runs, and the depth and fuel available to that callee.
+pub record Tests (S : Type 0) : Type 1 where
+  pub Local : Code → ℕ → XStmt → Machine × S → Type 0
+  pub Answer : ℕ → ℕ → ℕ → Frame → Machine × S → Type 0
+  pub Copy : ℕ → Type 0
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (t : Tests S) where
+  abbrev pub X : Type 0
+  X = Machine × S
+  abbrev pub Places : Type 1
+  Places = ℕ → Code → ℕ → X → Type 0
+
+  abbrev pub Inside : Places → ℕ → Option Code → Frame → X → Type 0
+  Inside V (suc d) (some b) fr u = V d b 1 (with_frame fr u.0, u.1)
+  Inside V d body fr u = Unit {0}
+
+  abbrev pub Check : Places → ℕ → ℕ → Step SControl × X → Type 0
+  Check V d f (done (s_call k fr dst), u) =
+    Tests.Answer t d f k fr u ⊎ (Tests.Copy t k × Inside V d (body_at bs k) fr u)
+  Check V d f other = Unit {0}
+
+  -- Only the first program occurs here. The continuation follows the
+  -- actual branch, including a handler reached by a throw from a call.
+  abbrev pub Visits : ℕ → Places
+  Visits zero d c i x = Unit {0}
+  Visits (suc f) d c i x = (st : XStmt) → stmt_at c i ≡ some st →
+    Tests.Local t c i st x × Check (Visits f) d f (told_m fa (s_step bs c i st) x) ×
+    After fa bs (Visits f d c) (λ r u. Unit {0}) i (caught (step_with fa (runner fa bs d f) bs c i st x))
+
+  -- Discharge these three implications once for a replacement. Equality
+  -- at the return boundary forgets private slots but keeps every effect.
+  pub record Valid (cs : Bodies) : Type 0 where
+    pub setup : (c : Code) (i : ℕ) (st : XStmt) (x : X) → Tests.Local t c i st x →
+      told_m fa (s_step bs c i st) x ≡ told_m fa (s_step cs c i st) x
+    pub answer : (d f k : ℕ) (fr : Frame) (u : X) → Tests.Answer t d f k fr u →
+      run_called (runner fa bs d f) bs (enter k fr) u ≡ run_called (runner fa cs d f) cs (enter k fr) u
+    pub copy : (k : ℕ) → Tests.Copy t k → body_at bs k ≡ body_at cs k
+
+  mod _ (cs : Bodies) (v : Valid cs) where
+    abbrev pub run : Bodies → ℕ → ℕ → Code → ℕ → X → Run S
+    run a f d c = run_from_with fa (runner fa a d) a c f
+
+    abbrev pub Same : ℕ → Type 0
+    Same f = (d : ℕ) (c : Code) (i : ℕ) (x : X) → Visits f d c i x → run bs f d c i x ≡ run cs f d c i x
+
+    -- Expose just the lookup. The two lists need agree only here.
+    abbrev invoke : Bodies → ℕ → ℕ → Frame → Option Code → MS X Value
+    invoke a d f fr b = elim b [
+      | some body ↦ λ u. returned_from (runner fa a d f body (with_frame fr u.0, u.1)) u
+      | none ↦ throw unsupported ]
+
+    inside : (f : ℕ) → Same f → (d : ℕ) (fr : Frame) (u : X) (b : Option Code) → Inside (Visits f) d b fr u →
+      invoke bs d f fr b u ≡ invoke cs d f fr b u
+    unfolding runner
+    inside f ih d fr u none h = refl
+    inside f ih zero fr u (some b) h = refl
+    inside f ih (suc d) fr u (some b) h = ap (λ z. returned_from z u) (ih d b 1 (with_frame fr u.0, u.1) h)
+
+    control : (d f : ℕ) → Same f → (y : Step SControl × X) → Check (Visits f) d f y →
+      bind_step y (run_control fa (runner fa bs d f) bs) ≡ bind_step y (run_control fa (runner fa cs d f) cs)
+    control d f ih (stop e, u) h = refl
+    control d f ih (done (plain a), u) h = refl
+    control d f ih (done (s_ask q dst), u) h = refl
+    control d f ih (done (s_call k fr dst), u) h =
+      ap (λ z. bind_step z (λ w. on_m (deliver dst w))) (elim h [
+        | inl a ↦ Valid.answer v d f k fr u a
+        | inr p ↦ inside f ih d fr u (body_at bs k) p.1 ∙ ap (λ b. invoke cs d f fr b u) (Valid.copy v k p.0) ])
+
+    abbrev growth : Growth fa
+    growth = record { Grow = λ x y. Unit {0}; same = λ x. tt; on = λ x y z a b. tt;
+      ask = λ x q. tt; tell = λ x e. tt }
+
+    resume : (f : ℕ) → Same f → (d : ℕ) (c : Code) (i : ℕ) (y : Step Control × X) →
+      After fa bs (Visits f d c) (λ r u. Unit {0}) i y →
+      goes_on fa growth (run bs f d c) i y ≡ goes_on fa growth (run cs f d c) i y
+    resume f ih d c i (done next, u) h = ih d c (suc i) u h
+    resume f ih d c i (done (jump l), u) h = ih d c l u h
+    resume f ih d c i (done (returned w), u) h = refl
+    resume f ih d c i (stop e, u) h = refl
+
+    pub same-from : (f : ℕ) → Same f
+    same-from zero d c i x h = refl
+    same-from (suc f) d c i x h =
+      elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → run bs (suc f) d c i x ≡ run cs (suc f) d c i x) [
+        | none ↦ λ e. rw (e) refl
+        | some st ↦ λ e.
+          let a = h st e in
+          let b = control d f (same-from f) (told_m fa (s_step bs c i st) x) a.1
+                ∙ ap (λ y. bind_step y (run_control fa (runner fa cs d f) cs)) (Valid.setup v c i st x a.0) in
+          rw (e) (resume f (same-from f) d c i (caught (step_with fa (runner fa bs d f) bs c i st x)) a.2
+            ∙ ap (goes_on fa growth (run cs f d c) i) (ap caught b))
+      ] refl
+
+
+    pub same-eval : (d f : ℕ) (c : Code) (p : Process) (s : S) →
+      Visits f d c 1 (entry c (with_bodies none p), s) →
+      replace cs (eval_ir_in_under d fa f c (with_bodies bs p) s) ≡ eval_ir_in_under d fa f c (with_bodies cs p) s
+    same-eval d f c p s h = ap (λ z. (out_of_calls z.0, with_bodies cs (Machine.process z.1.0), z.1.1))
+      (same-from f d c 1 (entry c (with_bodies none p), s) h)
+
+    pub same-machine : (d f : ℕ) (c : Code) (p : Process) (s : S) →
+      Visits f d c 1 (entry c (with_bodies none p), s) →
+      replace cs (s_eval_ir_in_under d fa f c (with_bodies bs p) s) ≡ s_eval_ir_in_under d fa f c (with_bodies cs p) s
+    same-machine d f c p s h = ap (replace cs) (s_eval_ir_in_under-agrees d fa f c (with_bodies bs p) s)
+      ∙ same-eval d f c p s h ∙ sym (s_eval_ir_in_under-agrees d fa f c (with_bodies cs p) s)
+
+-- In particular the whole interaction, through any binding. The check
+-- includes its log so that an answer cannot silently drop an exchange.
+pub same-interaction : (k : Binding) (bs cs : Bodies) (t : Tests (Binding.S k × List Exchange)) →
+  Valid (recorded (Binding.answer k)) bs t cs → (f : ℕ) (c : Code) (p : Process) →
+  Visits (recorded (Binding.answer k)) bs t f depth c 1 (entry c (with_bodies none p), (Binding.start k, [])) →
+  run_of f c (with_bodies bs p) k ≡ run_of f c (with_bodies cs p) k
+same-interaction k bs cs t v f c p h =
+  ap interaction_of (same-machine (recorded (Binding.answer k)) bs t cs v depth f c p (Binding.start k, []) h)
