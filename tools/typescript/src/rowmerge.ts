@@ -38,10 +38,27 @@ export interface Conflict {
     theirs: string[];
 }
 
+const HEADING = /^#{1,6} /;
+const DIVIDER = /^\|[-:| ]+\|\s*$/;
+
+/**
+ * Theirs' lines less those that ours already has. A Markdown section that only theirs adds stays whole:
+ * its table's header and divider often equal those of a section that ours adds, and aren't repeats.
+ */
+function unrepeated(ours: string[], theirs: string[]): string[] {
+    const have = new Set(ours.filter((line) => line.trim() !== ""));
+    const tables = theirs.some((line) => DIVIDER.test(line));
+    let own = false;
+    return theirs.filter((line) => {
+        if (tables && HEADING.test(line)) own = !have.has(line);
+        return own || !have.has(line);
+    });
+}
+
 /**
  * The lines that resolve a conflict in which both sides only added, or `null` when a side changed
  * or removed a base line. Lines all three sides share at the start and at the end are set aside
- * first; what is left of the base must be empty. `dedupe` drops theirs' lines ours already has, right for
+ * first; what is left of the base must be empty. `dedupe` drops theirs' lines ours already has (`unrepeated`), right for
  * rows and wrong for code, where two added functions share lines like `}` or `return x`: the merge queue
  * (`lib/merge3.ts`) resolves code files too, and passes false.
  */
@@ -77,8 +94,7 @@ export function bothAdded(c: Conflict, dedupe = true): string[] | null {
     }
     ours = ours.slice(0, ours.length - tail);
     theirs = theirs.slice(0, theirs.length - tail);
-    const have = new Set(ours.filter((line) => line.trim() !== ""));
-    const added = dedupe ? theirs.filter((line) => !have.has(line)) : [...theirs];
+    const added = dedupe ? unrepeated(ours, theirs) : [...theirs];
     // A blank line that only separated theirs' rows from what came before isn't doubled.
     while (added.length > 0 && added[0]!.trim() === "" && (ours.length === 0 || ours[ours.length - 1]!.trim() === "")) {
         added.shift();

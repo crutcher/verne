@@ -31,7 +31,7 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   member is, before the diagonal rule counts occurrences (#1485); but the binders are indices by
   then, so no member is dropped for lying below another's bound, as the evaluator's `union_g` does.
   It prints `yes` and the readable values that
-  `gsearch::static_slots` finds, outermost first, each in hex; `no` where its
+  `grefute::static_slots` finds, outermost first, each in hex; `no` where its
   refutation shows `a <: b` false (#1487); `refused` where it gives up or any slot is missing. It prints `error` for a program it can't
   read. Julia's side gives the static parameters of a method with signature `b`
   called at `a` (`jl_type_intersection_with_env`), `no` where `a <: b` is false, and `open` where Julia
