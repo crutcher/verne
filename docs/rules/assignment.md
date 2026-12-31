@@ -82,3 +82,75 @@ The docstring describes an update as `A[:] = broadcast(f, A, B)`
 ([`broadcast!`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/broadcast.jl#L872)), which gives 2 in both cases. Through the view, the second addition
 reads what the first one stored. Julia's authors have left this open since 2019 (`JuliaLang/julia#31392`). Every
 version since 1.10 prints this.
+
+**An untyped global can't take a narrower type after its first assignment.**
+*a bug* · [#3331](https://github.com/crutcher/verne/issues/3331) · Exact · Verne refuses it so far ([#2798](https://github.com/crutcher/verne/issues/2798))
+
+```julia
+module A
+    global x
+    setglobal!(A, :x, "ok")
+    try
+        global x::AbstractString
+        println("accepted")
+    catch e
+        println(typeof(e))
+    end
+end
+# ErrorException; 1.14.0-rc1 and rc2: accepted
+```
+
+The write fixes the binding type at `Any`. A later declaration can't narrow it
+([typed globals](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/variables-and-scoping.md#L803)). The string fits
+`AbstractString`, but a writer could still store an integer. 1.10 rejects the declaration. 1.13 accepts it.
+
+**An explicit import can take the place of a bare `global` declaration.**
+*a bug* · [#3042](https://github.com/crutcher/verne/issues/3042) · Exact · Verne refuses it so far ([#2354](https://github.com/crutcher/verne/issues/2354))
+
+```julia
+module A
+    x = 1
+end
+global b
+import .A: x as b
+println(isdefined(Main, :b))
+# true; 1.14.0-rc1 and rc2: false
+```
+
+The manual ranks `global b` below an explicit import
+([precedence](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/modules.md#L339)). No one has given `b` a value or a type.
+Julia warns of a conflict, ignores the import and leaves `b` without a value.
+
+**Giving a property the name of a field doesn't change what `getfield` reads.**
+*promised* · Exact · Verne agrees
+
+```julia
+struct Box
+    n::Int
+end
+Base.getproperty(b::Box, s::Symbol) = 2
+b = Box(1)
+println((b.n, getfield(b, :n)))
+# (2, 1)
+```
+
+`b.n` calls [`getproperty`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/docs/basedocs.jl#L3885). Our method answers 2 for every
+name. [`getfield`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/docs/basedocs.jl#L2612) reads the stored value directly. Code that
+inspects the representation of a value can rely on that difference.
+
+**Building a typed array still calls the conversion when nobody uses the array.**
+*a bug* · [#2890](https://github.com/crutcher/verne/issues/2890) · Exact · Verne refuses it so far ([#3206](https://github.com/crutcher/verne/issues/3206))
+
+```julia
+struct C end
+const n = Ref(0)
+Base.convert(::Type{Float64}, ::C) = (n[] += 1; 1.0)
+f(x) = (Float64[x]; nothing)
+f(C())
+println(n[])
+# 1; 1.14.0-rc1 and rc2: 0
+```
+
+Storing an element calls `convert` for the array's element type
+([conversion](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/conversion-and-promotion.md#L105)). The [array literal](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/array.jl#L445)
+promises the compiler it has no side effects. The counter shows why that promise is too strong.
