@@ -1127,8 +1127,9 @@ class ScheduleTest(unittest.TestCase):
         fake, proj = self.use([(1, 10, "OPEN", {"type": "Upstream report", "labels": ["upstream-julia"]}),
                                (2, 20, "OPEN", {"labels": ["upstream-rattle"]}),
                                (3, 30, "OPEN", {"type": "Log"}),
-                               (4, 40, "OPEN", {"type": "Task"})])
-        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 4)
+                               (4, 40, "OPEN", {"labels": ["patched-julia", "repair:ready"]}),
+                               (5, 50, "OPEN", {"type": "Bug", "labels": ["upstream-julia", "claim:any"]})])
+        self.assertEqual(schedule.next_item(schedule.scheduled(proj))["number"], 5)
 
     # ---- The work queue
 
