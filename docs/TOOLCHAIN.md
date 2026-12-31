@@ -131,8 +131,8 @@ Use the same options for the build and the query. For example, run
 ```sh
 mkdir -p build
 bazel build --execution_log_json_file=build/actions.json --jobs=4 \
-  //crates/verne/eval //crates/verne/eval:eval_test
-bazel aquery 'mnemonic("RattleTheorem", //crates/verne/eval:all)' > build/actions.txt
+  //crates/verne/eval //crates/verne/eval/tests:eval_tests_test
+bazel aquery 'mnemonic("RattleTheorem", set(//crates/verne/eval:all //crates/verne/eval/tests:all))' > build/actions.txt
 bun tools/typescript/src/proof_memory.ts build/actions.json build/actions.txt
 ```
 

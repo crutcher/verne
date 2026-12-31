@@ -41,3 +41,6 @@ end
 
 #@ base/boot.jl:608-608
 const Cvoid = Nothing
+
+#@ base/boot.jl:1314-1314
+(>:)(@nospecialize(a), @nospecialize(b)) = (b <: a)
