@@ -1,0 +1,155 @@
+//! Whether a program never binds a name (#4386, `specs/NeverBinds.antt`): one answer from three checks. No module lies about
+//! in its process, but under the names that `holders` lists (`process_free`); the code of each top-level statement passes
+//! (`top_clean`); and no run ends in `unsupported` with the bodies shut that could bind the name or read a module (`tidy`).
+//! It runs the program once to find out, through the binding it is given.
+//!
+//! A yes is a theorem about the program's run (`lemmas/NeverBinds.antt`'s `Means`): `never_binds` states it. A no means that
+//! the check doesn't know.
+
+use ast::{spine, Expr};
+use base::values::{Exception, Outcome};
+use crate::run::{begin_plain, end_run, load_here, marker_of, opened, Begun, Ended, Step};
+use eval::eval_ir::{s_eval_ir_in_with, Run};
+use eval::foreign::Foreign;
+use eval::module_free::{holders, process_free, tidy, top_clean, unshut};
+use eval::process::Process;
+use eval::store;
+use ir::CodeInfo;
+use xir::{embed, XCode, XStmt};
+
+ghost { from std.List use reverse };
+ghost { from std.Bool use true };
+ghost { from std.Path use ◌≡◌ };
+ghost { use Rattle.ast.specs as a };
+ghost { use Rattle.eval.specs.ModuleFree as mf };
+ghost { use Rattle.eval.specs.Process as pr };
+ghost { use Rattle.eval.specs.Shut as sh };
+ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.lower.specs.NeverBinds as nb };
+ghost { use Rattle.lower.specs.Lemmas.NeverBinds as ln };
+
+/// Whether a run ended in `unsupported` (`sh.unsupported_end`), as one does that enters a shut body.
+fn unsupported_end(r: &Run) -> bool
+    ensures { result ≡ sh.unsupported_end r.now }
+{
+    match r {
+        Run::Finished(Outcome::Thrown(Exception::Unsupported)) => true,
+        _ => false,
+    }
+}
+
+/// A step, its events forgotten.
+fn quiet(s: Step) -> Step
+    ensures { result ≡ (s.0, pr.quiet_p s.1) }
+{
+    match s {
+        Step::GoOn(w, q) => {
+            let mut q = q;
+            q.trace = Vec::new();
+            Step::GoOn(w, q)
+        }
+        Step::Stop(x, q) => {
+            let mut q = q;
+            q.trace = Vec::new();
+            Step::Stop(x, q)
+        }
+    }
+}
+
+/// The process's bodies as they were before `tidy` (`nb.unshut_in`).
+fn unshut_in(p: &mut Process, held: Vec<Option<Vec<XStmt>>>)
+    ensures { p.new ≡ nb.unshut_in held p.old }
+{
+    let mut back: Option<Vec<XCode>> = None;
+    core::mem::swap(&mut back, &mut p.store.bodies);
+    let whole = match back {
+        Some(bs) => Some(unshut(bs, held)),
+        None => None,
+    };
+    store::with_bodies(p, whole);
+}
+
+/// A statement's code run with the bodies shut that could bind `x` (`nb.code_on`): its step as with the real bodies, or none
+/// if the check doesn't know.
+fn code_on<F: Foreign>(ls: &[Vec<u8>], x: &[u8], fuel: u64, ci: CodeInfo, bs: Vec<XCode>, p: Process, env: &mut F) -> Option<Step>
+    ensures { nb.Gives result (F-Foreign.state env.new) (nb.code_on (nb.dropping F-Foreign.answer) ls.now x.now fuel ci bs p (F-Foreign.state env.old)) }
+{
+    let code = embed(ci);
+    if !top_clean(ls, x, &code) {
+        return None;
+    }
+    let (shut, held) = tidy(ls, x, bs);
+    let mut q = p;
+    q.trace = Vec::new();
+    store::with_bodies(&mut q, Some(shut));
+    let (r, mut after) = s_eval_ir_in_with(fuel, &code, q, env);
+    if unsupported_end(&r) {
+        return None;
+    }
+    unshut_in(&mut after, held);
+    Some(quiet(end_run(r, after)))
+}
+
+/// One statement's step through `env`, if the check knows that it doesn't bind `x` (`nb.one_on`).
+fn one_on<F: Foreign>(ls: &[Vec<u8>], x: &[u8], fuel: u64, e: Expr, p: Process, env: &mut F) -> Option<Step>
+    ensures { nb.Gives result (F-Foreign.state env.new) (nb.one_on (nb.dropping F-Foreign.answer) ls.now x.now fuel e p (F-Foreign.state env.old)) }
+{
+    if let Some(_) = marker_of(&e) {
+        return None;
+    }
+    match begin_plain(e, p) {
+        Begun::Stops(y, q) => Some(quiet(Step::Stop(y, q))),
+        Begun::Runs(_, None, _) => None,
+        Begun::Runs(ci, Some(bs), q) => code_on(ls, x, fuel, ci, bs, q, env),
+    }
+}
+
+/// Whether the statements of `rev`, given the latest first, run in turn from process `p` and bind `x` nowhere, nor load a
+/// file (`nb.all_on`).
+fn all_on<F: Foreign>(ls: &[Vec<u8>], x: &[u8], fuel: u64, rev: Vec<Expr>, p: Process, env: &mut F) -> bool
+    ensures { result ≡ nb.all_on (nb.dropping F-Foreign.answer) ls.now x.now fuel (rn.flat (reverse rev)) p (F-Foreign.state env.old) }
+{
+    let mut rest = rev;
+    let mut now = p;
+    while rest.len() > 0 {
+        let Some(e) = rest.pop() else {
+            return true
+        };
+        let mut k = opened(e);
+        while k.len() > 0 {
+            let Some(c) = k.pop() else {
+                return true
+            };
+            if let Some(_) = load_here(true, &c, &now) {
+                return false;
+            }
+            match one_on(ls, x, fuel, c, now, env) {
+                None => return false,
+                Some(Step::Stop(_, _)) => return true,
+                Some(Step::GoOn(_, q)) => {
+                    now = q;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// **Whether the program `top`, run from process `p` with `fuel` steps for each statement, never binds `x`** in any module
+/// (`nb.never_binds`), nor loads a file. It runs the program through `env`, every write succeeding and its output dropped.
+///
+/// `means` is what a yes says of the program's run beside a binding that is told each event (`ln.Means`).
+pub fn never_binds<level l, F: Foreign>(x: &[u8], fuel: u64, top: Expr, p: Process, env: &mut F) -> bool
+where
+    l >= 1,
+    logic l
+    ensures { result ≡ nb.never_binds (nb.dropping F-Foreign.answer) mf.holders x.now fuel (a.spine top).1 p (F-Foreign.state env.old) }
+    ensures means { result ≡ true → ln.Means F-Foreign.answer fuel x.now (a.spine top).1 p (F-Foreign.state env.old) }
+{
+    let ls = holders();
+    if !process_free(&ls, &p) {
+        return false;
+    }
+    let (_, rest) = spine(top);
+    all_on(&ls, x, fuel, rest, p, env)
+}

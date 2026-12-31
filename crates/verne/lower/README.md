@@ -781,17 +781,21 @@ type's form.
 | `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
 | `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
 
-## Exported lemmas (`lemmas/ProgramStays.antt`, #4386)
+## Whether a program never binds a name (`never_binds.rt`, #4386)
 
-A program leaves the name `x` as it was, from a process that holds no module but under the names given, through a host that
-is told each event (`RunWith.bound_by`, as the binary's is). A caller computes the premise of each statement, and what is
-asked of values and literals is proved.
+`never_binds(x, fuel, top, p, env)` runs the program `top` once from process `p`, its output dropped, and says `true` only if
+no module lies about in `p` (eval's `process_free`), each statement's code passes `top_clean`, and no statement ends in
+`unsupported` with the bodies shut that eval's `clean` refuses. It says `false` of a program with `module`, `using`, `import` or
+`export`, and of one that loads a file. `specs/NeverBinds.antt` is what it computes, `lemmas/NeverBinds.antt` what a yes
+means; its clause `means` states it.
 
 | Name | Says |
 |---|---|
-| `program-stays` | **A program, statement by statement**, up to its end or the first file it loads. cli's `base-stays` is this from Base's process, through the binary's host. |
-| `one-stays` | One statement, whether it ends with a value or an exception. |
-| `Passes`, `One` | What is asked of each: eval's `top_clean` passes its code, and its run with the bodies shut that `clean` refuses doesn't end in `unsupported`. `module`, `using`, `import` and `export` aren't covered. |
+| `Means`, `means` | **A yes is a theorem about the program's run**, beside any environment binding that is told each event and lets every write succeed (`RunWith.relaying`, as the binary's is): it ends without asking for a file, and leaves `x` in every module as `p` has it. Asked is that `p` and the foreign binding's replies are valid. |
+| `never-binds-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
+| `told-as-dropped` | The check's answer is the same beside a binding that is told the events as with the events dropped, so one run stands for all of them. |
+
+cli's `never_binds` is this from Base's process, through the binary's foreign binding.
 
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
