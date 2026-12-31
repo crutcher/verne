@@ -306,11 +306,12 @@ written and `Refusing` answers.
 
 | Name | Says |
 |---|---|
-| `heard_step fa ci i st m` | One statement's step: a write of its own that the binding fails throws from it (`EvalIr.told_since`: what the trace gained, told), and an ask of its own takes the binding's reply. `step_with-heard`: the recursion's driver through `fa` runs it so. `told_m-since`: the machine's telling is `told_since`. |
+| `heard_step ca ci i st m` | One statement's step, by what the run is given for its calls (`Calls S`, below; `bodiless fa` with no method bodies): a write of its own that the binding fails throws from it (`EvalIr.told_since`: what the trace gained, told), and an ask of its own takes the binding's reply. `step_with-heard`: the recursion's driver through `fa` runs it so. `told_m-since`: the machine's telling is `told_since`. |
 | `Foreign.feed-fits`, `feed-pointer`, `feed-keeps`, `feed-blind`, `feed-replay` (`specs/Foreign.antt`) | A stream of replies keeps the laws of a foreign binding. The stream's answer to a version ask doesn't depend on the version asked with; a run's answers, given again as a stream, are given again, whatever versions it asks with. |
-| `above fa d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
-| `around fa ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
+| `above ca d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
+| `around ca ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
 | `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, the binding left in the same state. |
+| `run-above-calls` (`lemmas/Flight.antt`, #2813) | The same with method bodies: a run whose fuel has room for the walk's `k` statements and for one call's. Its premises: no exception is in flight where the run starts, and the walk's end isn't `exhausted`, which `not-exhausted` gives for every end that a run's root reports. |
 | `run-more` | A run that ended, its result not `out_of_fuel`, ends the same with more fuel. |
 | `run-listed` (`lemmas/Listing.antt`) | A root's run under any lawful bindings is its run under the lists of the replies that they gave, whatever replies follow in them. |
 
@@ -371,6 +372,13 @@ write can be caught. The event trace records the attempted write even then.
 | `eval_ir_in_under-mono`, `program-mono` | Raise both bounds and exclude both limit results to get equality. `program depth` is `run_program`. |
 | `program-prefix`, `run_program-prefix` | Even at a limit, all stdout bytes remain a prefix. Finalization can add an uncaught exception that disappears with more depth. |
 | `escapes`, `reply-overflow` | No handler catches a limit or refusal. An overflow can come from a foreign reply, so its tag alone cannot identify a depth check. |
+
+### What a run is given for its calls (`specs/Calls.antt`, #2813)
+
+A walk follows one activation's statements, so it runs a call to its end in one step. `Calls S` is what that takes: the
+binding (`answers`), the program's method bodies or none (`bodies`), the room for callers (`levels`) and the fuel of each
+call (`fuel`). `callee_run ca` runs a body with them. A run counts fuel in each activation alone, and every call gets what
+its caller has left, so a walk of `k` statements whose calls need at most `F` is a run at `k + F` and any more.
 
 ## Exported lemmas (`lemmas/Fuel.antt`, #1454)
 
