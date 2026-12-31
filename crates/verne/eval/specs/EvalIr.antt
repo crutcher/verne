@@ -27,7 +27,7 @@ from Rattle.xir.specs use XStmt, julia
 use Rattle.xir.specs as xir
 from Rattle.eval.specs.Code use Code
 use Rattle.eval.specs.Code as co
-from Rattle.ir.specs use user,
+from Rattle.ir.specs use user, Module,
     Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, static_param, enter, leave, pop_exception, the_exception, latestworld, declare_type, declare_struct, new_struct, reserve_struct, fill_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Store use base_globals_of, bodies_of, seals_of, defs_of, globals_of, heap_of, modules_of, with_bodies, with_defs, with_globals, with_heap,
@@ -51,7 +51,6 @@ unfoldable pub from Rattle.eval.specs.Binding use uv_text
 pub from Rattle.eval.specs.Binding use write_failed
 from Rattle.eval.specs.Modules use main_read, seen_read, seen_found, bare_into
 use Rattle.eval.specs.Modules as md
-use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.Ops as ops
@@ -97,26 +96,50 @@ pub record Handler : Type 0 where
   pub rebinds : Bool
   pub bindings : ℕ
 
+-- A waiting call, or the running activation's statement: its code (0 the run's own, `b + 1` the program's
+-- body `b`, as `code_at` reads it) and the statement it is at.
+pub record TraceEntry : Type 0 where
+  pub code : ℕ
+  pub stmt : ℕ
+
 -- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; the
 -- static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level; the
 -- handlers open in it, the innermost last (RFC 02); and the exceptions its catch blocks are handling, the
--- newest last (#1637). A callee starts with neither: a handler is its activation's own, and what a catch
+-- newest last (#1637), each with where it surfaced in the frame (`Raised`, #3825). A callee starts with neither: a handler is its activation's own, and what a catch
 -- block handles is only the frame's that caught it (`the_exception` reads the newest). Last, the frame's
 -- version handle (ADR 0010 case 0001, #2878): the version of the store it runs in, a world in Julia's words
 -- (#654). A run's first frame starts at the newest, a callee's at its caller's, and `latestworld` moves it
--- to the newest again; a frame holds no other part of the store.
+-- to the newest again; a frame holds no other part of the store. And its code, numbered as `TraceEntry`
+-- numbers it (#3825): 0 the run's own, `b + 1` a callee's of body `b`, set when the frame is made.
+-- An exception a catch block is handling, and its origin (#3825): the statement of the catching activation
+-- where it surfaced, its own throw or a callee's that came back to it; and the callees it left on the way, the
+-- innermost first (the machine's flight when it was caught, empty for its own throw). Julia's exception stack holds the same
+-- pairs (an exception and its backtrace, `jl_excstack_t`). No run's ending, event or exchange names it, so no
+-- interaction can tell two origins apart; `the_exception` and `rethrow` read the exception alone.
+pub record Raised : Type 0 where
+  pub exc : Exception
+  pub site : ℕ
+  pub callees : List TraceEntry
+
 pub record Frame : Type 0 where
   pub slots : List (Option Value)
   pub values : List (Option Value)
   pub statics : List (Option Value)
   pub handlers : List Handler
-  pub excs : List Exception
+  pub excs : List Raised
   pub at : Version
+  pub code : ℕ
 
--- The running frame and the process. The version the machine runs in is its frame's (`frame_at`).
+-- The running frame and the process. The version the machine runs in is its frame's (`frame_at`). Last, the
+-- flight (#3825): the entries of the activations an exception has left so far, the innermost first, each
+-- where the exception surfaced in it (`catch_in`). Empty while no exception is in flight; a catch takes it
+-- into the exception it handles (`handling`), and a run that ends with an uncaught exception ends with its
+-- whole path, what the development mode shows (#2899). It lives outside the frame, so a callee's return to
+-- its caller (`returned_from`, `resumed`) carries it.
 pub record Machine : Type 0 where
   pub frame : Frame
   pub process : Process
+  pub flight : List TraceEntry
 
 -- The version the running frame is at: what dispatch reads.
 abbrev pub frame_at : Machine → Version
@@ -127,27 +150,27 @@ abbrev pub entry : Code → Process → Machine
 entry ci p =
   record { frame = record { slots = replicate (length (co.slotnames ci)) none;
                             values = replicate (length (co.statements ci)) none; statics = []; handlers = []; excs = [];
-                            at = newest p };
-           process = p }
+                            at = newest p; code = 0 };
+           process = p; flight = [] }
 
 -- Slot `s` (from 1) set to `x` (none makes it undefined).
 abbrev pub put_slot : ℕ → Option Value → Machine → Machine
 put_slot s x m =
   record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m);
              statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m);
-             at = frame_at m };
-           process = Machine.process m }
+             at = frame_at m; code = Frame.code (Machine.frame m) };
+           process = Machine.process m; flight = Machine.flight m }
 
 -- Statement `i`'s value (from 1).
 abbrev pub put_value : ℕ → Value → Machine → Machine
 put_value i v m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v);
              statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m);
-             at = frame_at m };
-           process = Machine.process m }
+             at = frame_at m; code = Frame.code (Machine.frame m) };
+           process = Machine.process m; flight = Machine.flight m }
 
 abbrev pub with_process : Process → Machine → Machine
-with_process p m = record { frame = Machine.frame m; process = p }
+with_process p m = record { frame = Machine.frame m; process = p; flight = Machine.flight m }
 
 -- The process, as a part of the machine (#838): builtins and `apply_type` act on it alone (`zoom`).
 abbrev pub machine_process : Lens Machine Process
@@ -164,8 +187,8 @@ abbrev pub with_world : Version → Machine → Machine
 with_world w m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = Frame.values (Machine.frame m);
              statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m);
-             at = w };
-           process = Machine.process m }
+             at = w; code = Frame.code (Machine.frame m) };
+           process = Machine.process m; flight = Machine.flight m }
 
 -- ---- Catching (RFC 02, #1637): the one place that decides whether an activation catches, for both evaluators
 --
@@ -177,7 +200,7 @@ with_world w m =
 abbrev pub handlers : Machine → List Handler
 handlers m = Frame.handlers (Machine.frame m)
 
-abbrev pub excs : Machine → List Exception
+abbrev pub excs : Machine → List Raised
 excs m = Frame.excs (Machine.frame m)
 
 -- A list's last element, and the rest (napes's `top` and `rest`).
@@ -188,11 +211,11 @@ abbrev pub rest : {A : Type 0} → List A → List A
 rest l = take (length l - 1) l
 
 -- The frame with its handlers `hs` and the exceptions being handled `ys`.
-abbrev pub with_handling : List Handler → List Exception → Machine → Machine
+abbrev pub with_handling : List Handler → List Raised → Machine → Machine
 with_handling hs ys m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = Frame.values (Machine.frame m);
-             statics = Frame.statics (Machine.frame m); handlers = hs; excs = ys; at = frame_at m };
-           process = Machine.process m }
+             statics = Frame.statics (Machine.frame m); handlers = hs; excs = ys; at = frame_at m; code = Frame.code (Machine.frame m) };
+           process = Machine.process m; flight = Machine.flight m }
 
 -- Whether a program may catch an exception of kind `k`: never a refusal (a construct or foreign call Verne
 -- doesn't support, `Unsupported`), running out of fuel (`Exhausted`), or the call-depth limit
@@ -208,10 +231,25 @@ catches_kind other = true
 abbrev pub catchable : Exception → Bool
 catchable y = catches_kind (exception_kind y)
 
--- The machine at the catch block of handler `h`, the innermost, which is closed: `y` is the newest exception
--- being handled, and the world is the handler's.
-abbrev pub handling : Handler → Exception → Machine → Machine
-handling h y m = with_world (Handler.world h) (with_handling (rest (handlers m)) (excs m ++ (y ∷ [])) m)
+-- The machine with the flight `t`.
+abbrev pub with_flight : List TraceEntry → Machine → Machine
+with_flight t m = record { frame = Machine.frame m; process = Machine.process m; flight = t }
+
+-- The running activation's entry at its statement `j`: its frame's code, and `j`.
+abbrev pub here : ℕ → Machine → TraceEntry
+here j m = record { code = Frame.code (Machine.frame m); stmt = j }
+
+-- The machine after an exception left the running activation from its statement `j`: that entry added to the
+-- flight, innermost first; nothing else changes.
+abbrev pub flown : ℕ → Machine → Machine
+flown j m = with_flight (Machine.flight m ++ (here j m ∷ [])) m
+
+-- The machine at the catch block of handler `h`, the innermost, which is closed: `y`, from statement `j` and
+-- through the callees in the flight, is the newest exception being handled, the flight is empty again, and
+-- the world is the handler's.
+abbrev pub handling : Handler → Exception → ℕ → Machine → Machine
+handling h y j m = with_world (Handler.world h)
+  (with_handling (rest (handlers m)) (excs m ++ (record { exc = y; site = j; callees = Machine.flight m } ∷ [])) (with_flight [] m))
 
 -- Whether a catch by `h` would read globals that its world doesn't hold (#3140). A catch block runs in its
 -- `try`'s world (rc1's `jl_eh_restore_state`), where a binding the `try` made or changed isn't seen yet:
@@ -221,16 +259,24 @@ handling h y m = with_world (Handler.world h) (with_handling (rest (handlers m))
 unfoldable pub stale : Handler → Machine → Bool
 stale h m = Handler.rebinds h || not (eqb (Handler.bindings h) (pr.cur_count (Machine.process m)))
 
--- What the running activation does with `y`: goes on at its innermost handler's catch block (the statement
--- given), or leaves the activation with `y`, the machine as it was: when `y` may not be caught, or no handler
--- is open. A catch whose world's globals Verne doesn't hold (`stale`) is refused instead, the machine as it was.
-abbrev pub catch_in : Exception → MS Machine ℕ
-catch_in y m = cond (catchable y)
+-- What the running activation does with `y`, which surfaced at its statement `j`: goes on at its innermost
+-- handler's catch block (the statement given), `y` handled with its origin (`handling`), or leaves the
+-- activation with `y`, its entry added to the flight (`flown`), the machine otherwise as it was: when `y` may
+-- not be caught, or no handler is open. A catch whose world's globals Verne doesn't hold (`stale`) is refused
+-- instead, which leaves the activation the same way.
+abbrev pub catch_in : Exception → ℕ → MS Machine ℕ
+catch_in y j m = cond (catchable y)
   (elim (top (handlers m)) [
-    | none ↦ (stop y, m)
-    | some h ↦ cond (stale h m) (stop (refused 1565), m) (done (Handler.target h), handling h y m)
+    | none ↦ (stop y, flown j m)
+    | some h ↦ cond (stale h m) (stop (refused 1565), flown j m) (done (Handler.target h), handling h y j m)
   ])
-  (stop y, m)
+  (stop y, flown j m)
+
+-- The statement before `n`, a call's that its activation goes on past; none before the first. By cases, so that
+-- `before (suc i)` is `i` as it stands.
+abbrev pub before : ℕ → ℕ
+before zero = zero
+before (suc n) = n
 
 -- ---- Operands
 
@@ -280,6 +326,14 @@ read ci (global base n) m = elim (read_base (frame_at m) n (Machine.process m)) 
 read ci (global core n) m = core_name n
 read ci (global (user k) n) m = read_user (frame_at m) k n (Machine.process m)
 read ci (literal v) m = ok v
+
+-- A global of module `g` read at version `v`, as `read` reads the operand `global g n` in a frame of version `v`
+-- (`read-global_in`; #3914, a mark's `read_function` reads it again).
+abbrev pub read_in : Module → Version → List ℕ → Process → Outcome
+read_in main v n p = read_global v n p
+read_in base v n p = elim (read_base v n p) [ | ok w ↦ ok w | thrown e ↦ thrown (unheld_base e) ]
+read_in core v n p = core_name n
+read_in (user k) v n p = read_user v k n p
 
 abbrev pub read_m : Code → Operand → MS Machine Value
 read_m ci x m = ((read ci x m), m)
@@ -397,20 +451,17 @@ inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? st
   | none ↦ unsupported
 ]
 
--- The callee's frame: slot 1 the function, then the arguments, the rest undefined; at the caller's version.
-abbrev pub call_entry : Code → List Value → Machine → Machine
-call_entry body vals m = record {
-  frame = record { slots = map some vals ++ replicate (length (co.slotnames body) - length vals) none;
-                   values = replicate (length (co.statements body)) none; statics = []; handlers = []; excs = [];
-                   at = frame_at m };
-  process = Machine.process m }
+-- The caller's machine `m` again, after its callee's run left the machine `c`: the callee's process and flight
+-- (#3825), in the caller's frame.
+abbrev pub returning : Machine → Machine → Machine
+returning c m = record { frame = Machine.frame m; process = Machine.process c; flight = Machine.flight c }
 
--- What the callee's run gives the caller: its value or exception, its process, and the binding's state.
--- Running out of fuel inside a call is `exhausted`, which `eval_ir` makes the run's end.
+-- What the callee's run gives the caller: its value or exception, its process and flight, and the binding's
+-- state. Running out of fuel inside a call is `exhausted`, which `eval_ir` makes the run's end.
 abbrev pub returned_from : {S : Type 0} → Result × (Machine × S) → Machine × S → Step Value × (Machine × S)
 returned_from r ms = elim r.0 [
-  | finished o ↦ (o, (with_process (Machine.process r.1.0) ms.0, r.1.1))
-  | out_of_fuel ↦ (stop exhausted, (with_process (Machine.process r.1.0) ms.0, r.1.1))
+  | finished o ↦ (o, (returning r.1.0 ms.0, r.1.1))
+  | out_of_fuel ↦ (stop exhausted, (returning r.1.0 ms.0, r.1.1))
 ]
 
 -- A run's method bodies: none before the program defines anything.
@@ -481,18 +532,18 @@ ptr_or n vs k m = elim (ptr_called (defs_of (Machine.process m)) n vs) [
     | none ↦ k m
   ]
 
--- The callee's first frame: slot 1 the function, then the arguments, the rest undefined; no statement
--- run; at version `w`, its caller's.
-abbrev pub entry_frame : Code → List Value → Version → Frame
-entry_frame body vals w = record {
+-- The callee's first frame, of code `k`: slot 1 the function, then the arguments, the rest undefined; no
+-- statement run; at version `w`, its caller's.
+abbrev pub entry_frame : ℕ → Code → List Value → Version → Frame
+entry_frame k body vals w = record {
   slots = map some vals ++ replicate (length (co.slotnames body) - length vals) none;
   values = replicate (length (co.statements body)) none;
-  statics = []; handlers = []; excs = []; at = w }
+  statics = []; handlers = []; excs = []; at = w; code = k }
 
 -- A frame with the static parameters' values `vs` (#1236, layer 4b).
 abbrev pub with_statics : List (Option Value) → Frame → Frame
 with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs; handlers = Frame.handlers fr; excs = Frame.excs fr;
-  at = Frame.at fr }
+  at = Frame.at fr; code = Frame.code fr }
 
 -- Dispatch exposes a pin or the least supported type on the successful
 -- choice (GSearch.supplied, case 0011). Preserve every position. In
@@ -571,7 +622,7 @@ s_apply bs dl fv vs m =
                   | some body ↦ elim (args_for body vs) [
                       | some xs ↦
                           let sp = statics_at (d.with_store ty.0 defs) (frame_at m) ct k in
-                          (done (enter (suc (Entry.method e)) (with_statics sp.1 (entry_frame body (fv ∷ xs) (frame_at m)))),
+                          (done (enter (suc (Entry.method e)) (with_statics sp.1 (entry_frame (suc (Entry.method e)) body (fv ∷ xs) (frame_at m)))),
                             with_process (with_defs (d.with_store sp.0 defs) p) m)
                       | none ↦ (stop unsupported, m2)
                     ]
@@ -597,7 +648,7 @@ s_apply bs dl fv vs m =
 -- The machine with frame `fr`: a callee's first, in its caller's process (its version is its own, which
 -- `entry_frame` took from its caller).
 abbrev pub with_frame : Frame → Machine → Machine
-with_frame fr m = record { frame = fr; process = Machine.process m }
+with_frame fr m = record { frame = fr; process = Machine.process m; flight = Machine.flight m }
 
 -- Method body `b + 1`'s code (`code_at`'s numbering): a callee's code is always one of the program's.
 abbrev pub body_at : Option (List Code) → ℕ → Option Code
@@ -1439,6 +1490,12 @@ unfoldable pub failure : List bd.Said → Option Exception
 failure [] = none
 failure (x ∷ h) = elim x.1 [ | wrote ↦ failure h | failed acc c ↦ some (write_failed c) ]
 
+-- The events that a trace `t` gained to become `u`, told to the environment binding `fa.1` from its state `b`: what
+-- the first failed write among them throws, and the binding's state after. A tree tells a builtin's events so
+-- (`Reval.run_r`), and the machine's step its own (`told_m`, by `Replies.told_m-since`).
+abbrev pub told_since : {S : Type 0} → Answers S → S → List Event → List Event → Option Exception × S
+told_since fa b t u = (failure (bd.tell_all fa.1 b (drop (length t) u)).0, (bd.tell_all fa.1 b (drop (length t) u)).1)
+
 -- An action on the machine alone, its events told to the environment binding `fa.1` as it ends: each in
 -- turn, from the binding's state in `S` (`bd.tell_all`). The action runs on the machine quieted, so what is
 -- told is its own events alone, and the trace keeps them after the machine's. A write the binding failed
@@ -1746,15 +1803,15 @@ declare_param_v t mu fs v vs ps m =
       | thrown e ↦ (stop e, with_process (with_defs (pm.declare_params t mu fs v vs ps (defs_of p)).1 p) m) ])
     (stop unsupported, m))
 
--- `declare_struct t s mu fs ts`, given the values of `s` and `ts` (#740): the struct `t` under `s`,
--- its fields' types the values of `ts`. A field type that isn't a type is Julia's `TypeError` (#768).
-abbrev pub declare_struct_v : List ℕ → Bool → List (List ℕ) → Value → List Value → MS Machine Control
-declare_struct_v t mu fs v vs m =
+-- Declare the struct `t` given its supertype, its field types, and the minimum initialized field count.
+-- A field type that isn't a type is Julia's `TypeError` (#768).
+abbrev pub declare_struct_v : List ℕ → Bool → List (List ℕ) → Value → List Value → ℕ → MS Machine Control
+declare_struct_v t mu fs v vs ninit m =
   let defs = defs_of (Machine.process m) in
   elim (d.super_of (pr.Defs.store defs) (pr.Defs.decls defs) v) [
     | some sup ↦ elim (d.type_handles vs []) [
         | some hs ↦ declared_type t (d.struct_decl t sup (struct_flags (pr.Defs.store defs) (pr.Defs.decls defs) mu hs).0
-            (struct_flags (pr.Defs.store defs) (pr.Defs.decls defs) mu hs).1 fs hs (decl_qual t (Machine.process m))) m
+            (struct_flags (pr.Defs.store defs) (pr.Defs.decls defs) mu hs).1 fs hs (decl_qual t (Machine.process m)) ninit) m
         | none ↦ elim (d.non_type vs) [
             | some x ↦ (stop (type_error_in t (bytes "type definition") (bytes "Type") x), m)
             | none ↦ (stop unsupported, m)
@@ -1794,15 +1851,15 @@ reserved_type i t dc0 m =
           (pr.Defs.decls defs ++ (dc ∷ [])) defs) p) m))
     (stop unsupported, m)
 
--- `reserve_struct t s mu fs`, given the value of `s`, kept as statement `i`'s: the struct `t` under it,
--- mutable if `mu`, its fields named `fs`. A struct with no fields has none to name it, so it isn't
+-- Reserve the struct `t` under `s` as statement `i`'s value, with mutability `mu`, fields named `fs`
+-- and minimum initialized field count `ninit`. A struct with no fields has none to name it, so it isn't
 -- reserved (nor is a name that isn't valid).
-abbrev pub reserve_struct_v : ℕ → List ℕ → Bool → List (List ℕ) → Value → MS Machine Control
-reserve_struct_v i t mu fs v m =
+abbrev pub reserve_struct_v : ℕ → List ℕ → Bool → List (List ℕ) → Value → ℕ → MS Machine Control
+reserve_struct_v i t mu fs v ninit m =
   let defs = defs_of (Machine.process m) in
   elim (d.super_of (pr.Defs.store defs) (pr.Defs.decls defs) v) [
     | some sup ↦ cond (valid_name t && not (eqb (length fs) 0))
-        (reserved_type i t (d.struct_decl t sup (cond mu 4 0) 0 fs [] (decl_qual t (Machine.process m))) m) (stop unsupported, m)
+        (reserved_type i t (d.struct_decl t sup (cond mu 4 0) 0 fs [] (decl_qual t (Machine.process m)) ninit) m) (stop unsupported, m)
     | none ↦ (stop (d.super_error (pr.Defs.store defs) (pr.Defs.decls defs) (pr.Defs.g defs) v t), m)
   ]
 
@@ -1825,7 +1882,7 @@ reserved_of nodes ds v = none
 abbrev pub with_ftypes : Decl → List ℕ → ℕ × ℕ → Decl
 with_ftypes dc hs fz = record { name = Decl.name dc; sup = Decl.sup dc; flags = fz.0; size = fz.1;
   fields = Decl.fields dc; ftypes = hs; wrapper = Decl.wrapper dc; params = Decl.params dc;
-  name_module = Decl.name_module dc; name_init = Decl.name_init dc; qual = Decl.qual dc }
+  name_module = Decl.name_module dc; name_init = Decl.name_init dc; ninit = Decl.ninit dc; qual = Decl.qual dc }
 
 -- The declaration at index `k` filled with the field types `hs` (and its flags and size from them, as
 -- `struct_flags` gives them, #3260), and its name bound to `x`, its type, as a
@@ -1917,8 +1974,8 @@ new_m i vs m =
 abbrev pub rebinds : Stmt → Bool
 rebinds (declare_const t x) = true
 rebinds (declare_type t x) = true
-rebinds (declare_struct t x mu fs ts ps) = true
-rebinds (reserve_struct t x mu fs) = true
+rebinds (declare_struct t x mu fs ts ps ninit) = true
+rebinds (reserve_struct t x mu fs ninit) = true
 rebinds (fill_struct x ts) = true
 rebinds (declare_global t x) = true
 rebinds other = false
@@ -1963,7 +2020,7 @@ pop_to other m = (stop (refused 1561), m)
 -- yet (R1563, #2953). With none being handled, it is code that lowering never makes (R1561).
 abbrev pub the_exception_m : ℕ → MS Machine Control
 the_exception_m i m = elim (top (excs m)) [
-  | some y ↦ elim (rf.exception_value (seals_of (Machine.process m)) y (defs_of (Machine.process m))) [ | some v ↦ stored i v m | none ↦ (stop (refused 1563), m) ]
+  | some y ↦ elim (rf.exception_value (seals_of (Machine.process m)) (Raised.exc y) (defs_of (Machine.process m))) [ | some v ↦ stored i v m | none ↦ (stop (refused 1563), m) ]
   | none ↦ (stop (refused 1561), m)
 ]
 
@@ -2003,10 +2060,10 @@ local_step bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const
 local_step bs ci i (declare_global x v) = bind (read_m ci v) (λ w. declare_global_v x w)
 local_step bs ci i (foreign_call f xs) = throw unsupported
 local_step bs ci i (foreign_global e x) = throw unsupported
-local_step bs ci i (declare_struct t s mu fs ts ps) =
+local_step bs ci i (declare_struct t s mu fs ts ps ninit) =
   bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. bind (traverse (read_m ci) ps) (λ pvs.
-    cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs) (declare_param_v t mu fs v vs pvs))))
-local_step bs ci i (reserve_struct t s mu fs) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v)
+    cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs ninit) (declare_param_v t mu fs v vs pvs))))
+local_step bs ci i (reserve_struct t s mu fs ninit) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v ninit)
 local_step bs ci i (fill_struct x ts) = bind (read_m ci x) (λ v. bind (traverse (read_m ci) ts) (λ vs. fill_struct_v v vs))
 local_step bs ci i latestworld = λ m. (done next, with_world (newest (Machine.process m)) m)
 
@@ -2061,7 +2118,7 @@ is_rethrow other xs = false
 -- `Base.rethrow()`: the newest exception being handled, thrown again, the machine as it was. With none
 -- being handled, refused (R1564): code that lowering never makes.
 abbrev pub rethrow_m : MS Machine Called
-rethrow_m m = elim (top (excs m)) [ | some y ↦ (stop y, m) | none ↦ (stop (refused 1564), m) ]
+rethrow_m m = elim (top (excs m)) [ | some y ↦ (stop (Raised.exc y), m) | none ↦ (stop (refused 1564), m) ]
 
 -- `Core.kwcall(nt, f, args...)` in a run with the program's methods (#1851): the NamedTuple, the callee's
 -- value and the arguments read in order, as `kwcall_m` reads them, then `s_kw`.
@@ -2139,18 +2196,19 @@ step_result (stop y) = inr (finished (thrown y))
 -- A step's end, a throw of it caught by the running activation if it may be (`catch_in`, RFC 02): then control
 -- jumps to the catch block. It is a step's own throw, a callee's that came back to it, the depth limit's or a
 -- foreign call's answer's, all alike. So a catch costs the step that threw, and no more (napes's `caught`).
-abbrev pub caught : {S : Type 0} → Step Control × (Machine × S) → Step Control × (Machine × S)
-caught (done c, ms) = (done c, ms)
-caught (stop y, ms) = (map_step jump (catch_in y ms.0).0, ((catch_in y ms.0).1, ms.1))
+abbrev pub caught : {S : Type 0} → ℕ → Step Control × (Machine × S) → Step Control × (Machine × S)
+caught j (done c, ms) = (done c, ms)
+caught j (stop y, ms) = (map_step jump (catch_in y j ms.0).0, ((catch_in y j ms.0).1, ms.1))
 
 -- From statement `i`, with `f` steps left, through the binding's model `fa`; a step's calls run their
 -- methods with the steps left after it (`r f`, #664), and a throw may be caught (`caught`). Past the code
--- (which well-formed code never reaches) isn't supported.
+-- (which well-formed code never reaches) isn't supported, and leaves the activation from there, as the
+-- machine's `raise` does.
 abbrev pub run_from_with : {S : Type 0} → Answers S → (ℕ → Code → Machine × S → Result × (Machine × S)) → Option (List Code) → Code → ℕ → ℕ → Machine × S → Result × (Machine × S)
 run_from_with fa r bs ci zero i ms = (out_of_fuel, ms)
 run_from_with fa r bs ci (suc f) i ms = elim (stmt_at ci i) [
-  | none ↦ (finished (thrown unsupported), ms)
-  | some st ↦ bind_split step_result (caught (step_with fa (r f) bs ci i st ms)) (λ c ms1. elim c [
+  | none ↦ (finished (thrown unsupported), (flown i ms.0, ms.1))
+  | some st ↦ bind_split step_result (caught i (step_with fa (r f) bs ci i st ms)) (λ c ms1. elim c [
       | next ↦ run_from_with fa r bs ci f (suc i) ms1
       | jump l ↦ run_from_with fa r bs ci f l ms1
       | returned v ↦ (finished (ok v), ms1)
@@ -2278,18 +2336,18 @@ pub data Moved : Type 0 where
   going : State → Moved
   stopped : Result → Machine → Moved
 
--- The caller's frame again, so its version, with the process its callee left.
+-- The caller's frame again, so its version, with the process and flight its callee left.
 abbrev pub resumed : Suspended → Machine → Machine
-resumed c m = record { frame = Suspended.frame c; process = Machine.process m }
+resumed c m = record { frame = Suspended.frame c; process = Machine.process m; flight = Machine.flight m }
 
 -- What becomes of caller `c` once the callers above it have been tried (napes's `under`): if one of those
 -- caught, `c` still waits below it; if the exception left them all, `c` is asked (`catch_in`), with the fuel it
 -- had left, and catches it or is left too.
 abbrev pub under : Suspended → Moved → Moved
 under c (going s) = going (record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = c ∷ State.callers s; pending = State.pending s })
-under c (stopped (finished (thrown y)) m) = elim (catch_in y (resumed c m)).0 [
-  | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (resumed c m)).1; callers = []; pending = none })
-  | stop z ↦ stopped (finished (thrown z)) (catch_in y (resumed c m)).1
+under c (stopped (finished (thrown y)) m) = elim (catch_in y (before (Suspended.pc c)) (resumed c m)).0 [
+  | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (before (Suspended.pc c)) (resumed c m)).1; callers = []; pending = none })
+  | stop z ↦ stopped (finished (thrown z)) (catch_in y (before (Suspended.pc c)) (resumed c m)).1
 ]
 under c (stopped r m) = stopped r m
 
@@ -2301,10 +2359,10 @@ unwind y (c ∷ cs) m = under c (unwind y cs m)
 
 -- A throw in the running activation, code `k` with `f` fuel left and callers `cs`: it catches it, or its callers
 -- have it (napes's `raise`). Every exception goes this way, a limit's too, which `catch_in` never catches.
-abbrev pub raise : ℕ → ℕ → List Suspended → Exception → Machine → Moved
-raise k f cs y m = elim (catch_in y m).0 [
-  | done l ↦ going (record { code = k; pc = l; fuel = f; m = (catch_in y m).1; callers = cs; pending = none })
-  | stop z ↦ unwind z cs (catch_in y m).1
+abbrev pub raise : ℕ → ℕ → ℕ → List Suspended → Exception → Machine → Moved
+raise k j f cs y m = elim (catch_in y j m).0 [
+  | done l ↦ going (record { code = k; pc = l; fuel = f; m = (catch_in y j m).1; callers = cs; pending = none })
+  | stop z ↦ unwind z cs (catch_in y j m).1
 ]
 
 -- A callee returned `v` to caller `c`, with `cs` below it: the caller goes on with the fuel it had left.
@@ -2312,7 +2370,7 @@ abbrev pub returned_to : Suspended → List Suspended → Value → Machine → 
 returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
   | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c;
       m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs; pending = none })
-  | stop y ↦ raise (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1
+  | stop y ↦ raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1
 ]
 
 -- The caller, suspended at statement `i` of code `k` with `f` fuel left: it goes on after the statement.
@@ -2333,10 +2391,10 @@ moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs 
   | some c ↦ returned_to c (take (length cs - 1) cs) v m
 ]
 moved lim ci bs k i f cs (s_call b fr dst) m = elim (body_at bs b) [
-  | none ↦ raise k f cs unsupported m
+  | none ↦ raise k i f cs unsupported m
   | some c2 ↦ cond (ltb (length cs) lim)
       (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
-      (raise k f cs stack_overflow m)
+      (raise k i f cs stack_overflow m)
 ]
 moved lim ci bs k i f cs (s_ask q dst) m =
   going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = some (record { request = q; dest = dst }) })
@@ -2347,12 +2405,12 @@ abbrev pub move_plain : ℕ → Code → Option (List Code) → State → Moved
 move_plain lim ci bs s = elim (State.fuel s) [
   | zero ↦ stopped out_of_fuel (State.m s)
   | suc f ↦ elim (code_at ci bs (State.code s)) [
-      | none ↦ raise (State.code s) f (State.callers s) unsupported (State.m s)
+      | none ↦ raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s)
       | some c ↦ elim (stmt_at c (State.pc s)) [
-          | none ↦ raise (State.code s) f (State.callers s) unsupported (State.m s)
+          | none ↦ raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s)
           | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
               | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
-              | stop y ↦ raise (State.code s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1
+              | stop y ↦ raise (State.code s) (State.pc s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1
             ]
         ]
     ]
@@ -2366,12 +2424,12 @@ abbrev pub move : {S : Type 0} → Answers S → ℕ → Code → Option (List C
 move fa lim ci bs s sv = elim (State.fuel s) [
   | zero ↦ (stopped out_of_fuel (State.m s), sv)
   | suc f ↦ elim (code_at ci bs (State.code s)) [
-      | none ↦ (raise (State.code s) f (State.callers s) unsupported (State.m s), sv)
+      | none ↦ (raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s), sv)
       | some c ↦ elim (stmt_at c (State.pc s)) [
-          | none ↦ (raise (State.code s) f (State.callers s) unsupported (State.m s), sv)
+          | none ↦ (raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s), sv)
           | some st ↦ (elim (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0 [
               | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0
-              | stop y ↦ raise (State.code s) f (State.callers s) y (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0
+              | stop y ↦ raise (State.code s) (State.pc s) f (State.callers s) y (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0
             ], (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.1)
         ]
     ]
@@ -2386,7 +2444,7 @@ serve fa p st s = elim (answered fa (Pending.request p) (Pending.dest p) (State.
   | done c ↦ (going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st;
       m = (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0; callers = State.callers st; pending = none }),
       (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
-  | stop y ↦ (raise (State.code st) (State.fuel st) (State.callers st) y (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0,
+  | stop y ↦ (raise (State.code st) (before (State.pc st)) (State.fuel st) (State.callers st) y (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0,
       (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
 ]
 
@@ -2480,12 +2538,6 @@ relayed_turn x = ((hushed x.0, x.1.1), x.1.0)
 
 -- ---- The backtrace (#2899): which calls wait, as data shared with the tail-call record (#1697)
 
--- A waiting call, or the running activation's statement: its code (0 the run's own, `b + 1` the program's
--- body `b`, as `code_at` reads it) and the statement it is at.
-pub record TraceEntry : Type 0 where
-  pub code : ℕ
-  pub stmt : ℕ
-
 -- A caller's entry: its call is the statement before the one it goes on at (`suspend`).
 abbrev pub caller_entry : Suspended → TraceEntry
 caller_entry c = record { code = Suspended.code c; stmt = Suspended.pc c - 1 }
@@ -2560,15 +2612,15 @@ abbrev pub move_told : {B : Type 0} → bd.Answer B → ℕ → Code → Option 
 move_told ba lim ci bs s b = elim (State.fuel s) [
   | zero ↦ (stopped out_of_fuel (State.m s), b)
   | suc f ↦ elim (code_at ci bs (State.code s)) [
-      | none ↦ (raise (State.code s) f (State.callers s) unsupported (State.m s), b)
+      | none ↦ (raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s), b)
       | some c ↦ elim (stmt_at c (State.pc s)) [
-          | none ↦ (raise (State.code s) f (State.callers s) unsupported (State.m s), b)
+          | none ↦ (raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s), b)
           | some st ↦ (elim (failure (bd.tell_all ba b (trace_m (s_step bs c (State.pc s) st (State.m s)).1)).0) [
               | none ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
                   | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (quiet_m (s_step bs c (State.pc s) st (State.m s)).1)
-                  | stop y ↦ raise (State.code s) f (State.callers s) y (quiet_m (s_step bs c (State.pc s) st (State.m s)).1)
+                  | stop y ↦ raise (State.code s) (State.pc s) f (State.callers s) y (quiet_m (s_step bs c (State.pc s) st (State.m s)).1)
                 ]
-              | some y ↦ raise (State.code s) f (State.callers s) y (quiet_m (s_step bs c (State.pc s) st (State.m s)).1)
+              | some y ↦ raise (State.code s) (State.pc s) f (State.callers s) y (quiet_m (s_step bs c (State.pc s) st (State.m s)).1)
             ], (bd.tell_all ba b (trace_m (s_step bs c (State.pc s) st (State.m s)).1)).1)
         ]
     ]
@@ -2679,8 +2731,8 @@ rtrace_go fa r t bs ci kc zero i ms = []
 rtrace_go fa r t bs ci kc (suc f) i ms = elim (stmt_at ci i) [
   | none ↦ record { code = kc; stmt = i } ∷ []
   | some st ↦ elim (step_with fa (r f) bs ci i st ms).0 [
-      | stop y ↦ elim (catch_in y (step_with fa (r f) bs ci i st ms).1.0).0 [
-          | done l ↦ rtrace_go fa r t bs ci kc f l (quiet_m (catch_in y (step_with fa (r f) bs ci i st ms).1.0).1, (step_with fa (r f) bs ci i st ms).1.1)
+      | stop y ↦ elim (catch_in y i (step_with fa (r f) bs ci i st ms).1.0).0 [
+          | done l ↦ rtrace_go fa r t bs ci kc f l (quiet_m (catch_in y i (step_with fa (r f) bs ci i st ms).1.0).1, (step_with fa (r f) bs ci i st ms).1.1)
           | stop z ↦ step_trace fa (r f) (t f) bs ci i st ms ++ (record { code = kc; stmt = i } ∷ [])
         ]
       | done c ↦ elim c [

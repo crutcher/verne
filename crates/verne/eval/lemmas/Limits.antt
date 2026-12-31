@@ -1,0 +1,570 @@
+-- Whole runs with larger limits (#1454). The two machines take the same
+-- turns up to the first fuel test or call-depth test that differs.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use ltb
+from native.List use length, lengths
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, IsPrefix
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use
+    Machine, Result, finished, out_of_fuel, next, jump, returned, runner, depth,
+    run_from_with, stmt_at, entry, SControl, plain, s_call, s_ask, deliver,
+    s_step, code_at, body_at, Suspended, State, Pending, Moved, going, stopped,
+    returned_to, resumed, moved, move, start_at, suspend, with_frame, out_of_calls,
+    ending, run_program, eval_ir_in, eval_ir_in_with, answered, serve, turn, s_run_with,
+    catch_in, catchable, raise, under, unwind, before, flown, trace_m, quiet, weight
+from Rattle.eval.specs.Foreign use threw, Request
+from Rattle.eval.specs.EvalIr use Answers, refusing, calls, told_m, eval_ir_in_under, Dest, ask_call
+from Rattle.eval.specs.Store use bodies_of, with_bodies
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Lemmas.Machine use
+    last-snoc, init-snoc, s_walk, weight-pos, turn-weight, s_run_with-going, s_run_with-stopped
+from Rattle.eval.specs.Lemmas.Laws use catch-limit
+from Rattle.eval.specs.Lemmas.Agree use walk-run, sim, ends-run, at_code
+from Rattle.eval.specs.Lemmas.Trace use quiet-after, s_run_with-after
+from Rattle.eval.specs.Process use Process, Event, stdout, stderr, write, uncaught, log, stdout_of
+use Rattle.eval.specs.Process as pr
+
+-- Each activation can gain up to d units independently. At entry take
+-- d = g - f. In particular d = 0 means a change of depth alone.
+abbrev pub Fuel : ℕ → ℕ → ℕ → Type 0
+Fuel d f g = (f ≤ g) × (g ≤ f + d)
+
+abbrev pub refuel : Suspended → ℕ → Suspended
+refuel c g = record c { fuel = g }
+
+pub data Callers (d : ℕ) : List Suspended → List Suspended → Type 0 where
+  empty : Callers d [] []
+  wait : {cs ds : List Suspended} (c : Suspended) (g : ℕ) → Fuel d (Suspended.fuel c) g
+       → Callers d cs ds → Callers d (c ∷ cs) (refuel c g ∷ ds)
+
+same-length : {d : ℕ} {cs ds : List Suspended} → Callers d cs ds → length cs ≡ length ds
+same-length empty = refl
+same-length (wait c g a t) = grind (same-length t, lengths)
+
+push : {d : ℕ} {cs ds : List Suspended} → Callers d cs ds → (c : Suspended) (g : ℕ)
+    → Fuel d (Suspended.fuel c) g → Callers d (cs ++ (c ∷ [])) (ds ++ (refuel c g ∷ []))
+push empty c g a = wait c g a empty
+push (wait b f p t) c g a = wait b f p (push t c g a)
+
+-- Unwinding recurses on the tail before trying the head. A return
+-- needs the last pair of callers exposed directly.
+data Last (d : ℕ) : List Suspended → List Suspended → Type 0 where
+  bottom : Last d [] []
+  top : {cs ds : List Suspended} (c : Suspended) (g : ℕ) → Fuel d (Suspended.fuel c) g
+      → Callers d cs ds → Last d (cs ++ (c ∷ [])) (ds ++ (refuel c g ∷ []))
+
+prepend : {d : ℕ} {cs ds : List Suspended} (c : Suspended) (g : ℕ) → Fuel d (Suspended.fuel c) g
+    → Last d cs ds → Last d (c ∷ cs) (refuel c g ∷ ds)
+prepend c g a bottom = top c g a empty
+prepend c g a (top b f p t) = top b f p (wait c g a t)
+
+last : {d : ℕ} {cs ds : List Suspended} → Callers d cs ds → Last d cs ds
+last empty = bottom
+last (wait c g a t) = prepend c g a (last t)
+
+abbrev pub active : ℕ → ℕ → ℕ → Machine → List Suspended → Option Pending → State
+active k i f m cs p = record { code = k; pc = i; fuel = f; m = m; callers = cs; pending = p }
+
+-- Equal stops, or the same activation with more fuel here and below.
+data Pairing (d : ℕ) : Moved → Moved → Type 0 where
+  ends : (r : Result) (m : Machine) → Pairing d (stopped r m) (stopped r m)
+  runs : {f g : ℕ} {cs ds : List Suspended} (k i : ℕ) (m : Machine) (p : Option Pending)
+       → Fuel d f g → Callers d cs ds
+       → Pairing d (going (active k i f m cs p)) (going (active k i g m ds p))
+
+-- A handler sees the same exception and the same machine. If it takes
+-- the exception, it resumes with its own remaining fuel.
+under-pair : {d : ℕ} {x y : Moved} (c : Suspended) (g : ℕ) → Fuel d (Suspended.fuel c) g
+    → Pairing d x y → Pairing d (under c x) (under (refuel c g) y)
+under-pair c g a (runs k i m p b t) = runs k i m p b (wait c g a t)
+under-pair c g a (ends out_of_fuel m) = ends out_of_fuel m
+under-pair c g a (ends (finished (ok v)) m) = ends (finished (ok v)) m
+under-pair {d} c g a (ends (finished (thrown y)) m) =
+  let h = catch_in y (before (Suspended.pc c)) (resumed c m) in
+  elim h.0 as (λ x. h.0 ≡ x → Pairing d (under c (stopped (finished (thrown y)) m))
+      (under (refuel c g) (stopped (finished (thrown y)) m))) [
+    | done l ↦ λ e. rw e (runs (Suspended.code c) l h.1 none a empty)
+    | stop z ↦ λ e. rw e (ends (finished (thrown z)) h.1)
+  ] refl
+
+unwind-pair : {d : ℕ} {cs ds : List Suspended} (y : Exception) (m : Machine)
+    → Callers d cs ds → Pairing d (unwind y cs m) (unwind y ds m)
+unwind-pair y m empty = ends (finished (thrown y)) m
+unwind-pair y m (wait c g a t) = under-pair c g a (unwind-pair y m t)
+
+raise-pair : {d : ℕ} {cs ds : List Suspended} (k j f g : ℕ) (y : Exception) (m : Machine)
+    → Fuel d f g → Callers d cs ds → Pairing d (raise k j f cs y m) (raise k j g ds y m)
+raise-pair {d} {cs} {ds} k j f g y m a t =
+  let h = catch_in y j m in
+  elim h.0 as (λ x. h.0 ≡ x → Pairing d (raise k j f cs y m) (raise k j g ds y m)) [
+    | done l ↦ λ e. rw e (runs k l h.1 none a t)
+    | stop z ↦ λ e. rw e (unwind-pair z h.1 t)
+  ] refl
+
+deliver-pair : {d : ℕ} {cs ds : List Suspended} (c : Suspended) (g : ℕ) (v : Value) (m : Machine)
+    → Fuel d (Suspended.fuel c) g → Callers d cs ds
+    → Pairing d (returned_to c cs v m) (returned_to (refuel c g) ds v m)
+deliver-pair {d} {cs} {ds} c g v m a t =
+  let h = deliver (Suspended.dest c) v (resumed c m) in
+  elim h.0 as (λ x. h.0 ≡ x → Pairing d (returned_to c cs v m) (returned_to (refuel c g) ds v m)) [
+    | done l ↦ λ e. rw e (runs (Suspended.code c) (Suspended.pc c) h.1 none a t)
+    | stop z ↦ λ e. rw e (raise-pair (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) g z h.1 a t)
+  ] refl
+
+return-pair : {d : ℕ} {cs ds : List Suspended} (l h : ℕ) (ci : Code) (bs : Option (List Code))
+    (k i f g : ℕ) (v : Value) (m : Machine) → Last d cs ds
+    → Pairing d (moved l ci bs k i f cs (plain (returned v)) m) (moved h ci bs k i g ds (plain (returned v)) m)
+return-pair l h ci bs k i f g v m bottom = ends (finished (ok v)) m
+return-pair l h ci bs k i f g v m (top {cs} {ds} c u a t) =
+  rw (last-snoc cs c, last-snoc ds (refuel c u), init-snoc cs c, init-snoc ds (refuel c u))
+    (deliver-pair c u v m a t)
+
+-- No caller can intercept a limit or a refusal. Unwinding restores
+-- caller frames but keeps the process at the point of failure. Each
+-- caller adds its entry to the flight (#3825), at its call.
+abbrev restore : List Suspended → Machine → Machine
+restore [] m = m
+restore (c ∷ cs) m = flown (before (Suspended.pc c)) (resumed c (restore cs m))
+
+keeps-process : (cs : List Suspended) (m : Machine) → Machine.process (restore cs m) ≡ Machine.process m
+keeps-process [] m = refl
+keeps-process (c ∷ cs) m = keeps-process cs m
+
+unwind-limit : (cs : List Suspended) (y : Exception) (m : Machine) → catchable y ≡ false
+    → unwind y cs m ≡ stopped (finished (thrown y)) (restore cs m)
+unwind-limit [] y m nc = refl
+unwind-limit (c ∷ cs) y m nc =
+  rw (unwind-limit cs y m nc, catch-limit y (before (Suspended.pc c)) (resumed c (restore cs m)) nc) refl
+
+pub escapes : (k j f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) → catchable y ≡ false
+    → (n : Machine) × (raise k j f cs y m ≡ stopped (finished (thrown y)) n) × (Machine.process n ≡ Machine.process m)
+escapes k j f cs y m nc = (restore cs (flown j m), rw (catch-limit y j m nc) (unwind-limit cs y (flown j m) nc), keeps-process cs (flown j m))
+
+abbrev pub overflow : Result
+overflow = finished (thrown stack_overflow)
+
+-- Only these two tests can distinguish the limits. In the depth case
+-- the larger machine has already entered the callee. In the fuel case
+-- its turn has yet to run, so use the process from before the turn.
+data Compare (d l h : ℕ) : Moved → Moved → Type 0 where
+  alike : {x y : Moved} → Pairing d x y → Compare d l h x y
+  deeper : (m : Machine) (st : State) → l < h → Machine.process m ≡ Machine.process (State.m st)
+         → Compare d l h (stopped overflow m) (going st)
+
+-- A successful push gives both the callee and the saved caller the
+-- remaining fuel. At a full stack the small run ends without a handler.
+control : {d : ℕ} {cs ds : List Suspended} (l h : ℕ) (ci : Code) (bs : Option (List Code))
+    (k i f g : ℕ) (sc : SControl) (m : Machine) → l ≤ h → Fuel d f g → Callers d cs ds
+    → Compare d l h (moved l ci bs k i f cs sc m) (moved h ci bs k i g ds sc m)
+control l h ci bs k i f g (plain next) m le a t = alike (runs k (suc i) m none a t)
+control l h ci bs k i f g (plain (jump j)) m le a t = alike (runs k j m none a t)
+control l h ci bs k i f g (plain (returned v)) m le a t = alike (return-pair l h ci bs k i f g v m (last t))
+control l h ci bs k i f g (s_ask q dst) m le a t =
+  alike (runs k (suc i) m (some (record { request = q; dest = dst })) a t)
+control {d} {cs} {ds} l h ci bs k i f g (s_call b fr dst) m le a t =
+  let sc = s_call b fr dst in
+  let goal = Compare d l h (moved l ci bs k i f cs sc m) (moved h ci bs k i g ds sc m) in
+  let p = ltb (length cs) l in
+  let q = ltb (length ds) h in
+  let len = same-length t in
+  elim (body_at bs b) as (λ o. body_at bs b ≡ o → goal) [
+    | none ↦ λ e. rw e (alike (raise-pair k i f g unsupported m a t))
+    | some body ↦ λ e. elim p as (λ x. p ≡ x → goal) [
+        | true ↦ λ u.
+            let v : q ≡ true = grind (len, le, u) in
+            rw (e, u, v) (alike (runs b 1 (with_frame fr m) none a (push t (suspend k i f m dst) g a)))
+        | false ↦ λ u. elim q as (λ x. q ≡ x → goal) [
+            | false ↦ λ v. rw (e, u, v) (alike (raise-pair k i f g stack_overflow m a t))
+            | true ↦ λ v.
+                let cut = escapes k i f cs stack_overflow m refl in
+                let call = active b 1 g (with_frame fr m) (ds ++ (suspend k i g m dst ∷ [])) none in
+                rw (e, u, v, cut.1) (deeper cut.0 call (grind (len, u, v)) cut.2)
+          ] refl
+      ] refl
+  ] refl
+
+-- A pending request takes priority even at zero fuel. On shared turns
+-- the binding states agree. At a fuel cut compare with the state before
+-- the larger turn, since that turn may already have attempted a write.
+abbrev Together : {S : Type 0} → ℕ → ℕ → ℕ → State → S → Moved × S → Moved × S → Type 0
+Together d l h before s x y = (Compare d l h x.0 y.0 × (x.1 ≡ y.1))
+    ⊎ ((0 < d) × (x ≡ (stopped out_of_fuel (State.m before), s)))
+
+compare-turn : {S : Type 0} {d : ℕ} {cs ds : List Suspended} (fa : Answers S) (l h : ℕ)
+    (ci : Code) (bs : Option (List Code)) (k i f g : ℕ) (m : Machine) (p : Option Pending) (s : S)
+    → l ≤ h → Fuel d f g → Callers d cs ds
+    → Together d l h (active k i g m ds p) s (turn fa l ci bs (active k i f m cs p) s) (turn fa h ci bs (active k i g m ds p) s)
+compare-turn {S} {d} {cs} {ds} fa l h ci bs k i f g m (some p) s le a t =
+  let x = serve fa p (active k i f m cs (some p)) s in
+  let y = serve fa p (active k i g m ds (some p)) s in
+  let r = answered fa (Pending.request p) (Pending.dest p) (m, s) in
+  elim r.0 as (λ z. r.0 ≡ z → Together d l h (active k i g m ds (some p)) s x y) [
+    | done c ↦ λ e. rw e (inl (alike (runs k i r.1.0 none a t), refl))
+    | stop z ↦ λ e. rw e (inl (alike (raise-pair k (before i) f g z r.1.0 a t), refl))
+  ] refl
+compare-turn fa l h ci bs k i zero zero m none s le a t = inl (alike (ends out_of_fuel m), refl)
+compare-turn {S} {d} {cs} {ds} fa l h ci bs k i zero (suc g) m none s le a t =
+  inr (omega a.1, refl)
+compare-turn fa l h ci bs k i (suc f) zero m none s le a t = absurd (omega a.0)
+compare-turn {S} {d} {cs} {ds} fa l h ci bs k i (suc f) (suc g) m none s le a t =
+  let x = move fa l ci bs (active k i (suc f) m cs none) s in
+  let y = move fa h ci bs (active k i (suc g) m ds none) s in
+  let before = active k i (suc g) m ds none in
+  let goal = Together d l h before s x y in
+  let rem : Fuel d f g = (omega a.0, omega a.1) in
+  let miss = raise-pair k i f g unsupported m rem t in
+  elim (code_at ci bs k) as (λ o. code_at ci bs k ≡ o → goal) [
+    | none ↦ λ e. rw e (inl (alike miss, refl))
+    | some c ↦ λ e. elim (stmt_at c i) as (λ u. stmt_at c i ≡ u → goal) [
+        | none ↦ λ b. rw (e, b) (inl (alike miss, refl))
+        | some st ↦ λ b.
+            let r = told_m fa (s_step bs c i st) (m, s) in
+            elim r.0 as (λ z. r.0 ≡ z → goal) [
+              | done sc ↦ λ j. rw (e, b, j) (inl (control l h ci bs k i f g sc r.1.0 le rem t, refl))
+              | stop z ↦ λ j. rw (e, b, j) (inl (alike (raise-pair k i f g z r.1.0 rem t), refl))
+            ] refl
+      ] refl
+  ] refl
+
+-- At entry d is the exact gain g - f. For a suspended stack d bounds
+-- every gain. Use d = 0 when only depth changes. The implication runs
+-- one way. A matching exception tag need not identify its source.
+abbrev pub Cut : ℕ → ℕ → ℕ → Result → Type 0
+Cut d l h r = ((0 < d) × (r ≡ out_of_fuel)) ⊎ ((l < h) × (r ≡ overflow))
+
+-- The larger run reaches the whole process and binding left by the
+-- smaller run. Its frame may differ because a depth failure unwinds.
+abbrev pub Reaches : {S : Type 0} → Answers S → ℕ → Code → Option (List Code)
+    → State → S → Result × (Machine × S) → Type 0
+Reaches fa h ci bs b s x = (n : ℕ) × (st : State) × (s_walk fa n h ci bs b s ≡ (going st, x.1.1))
+    × (Machine.process x.1.0 ≡ Machine.process (State.m st))
+
+abbrev pub Until : {S : Type 0} → Answers S → ℕ → ℕ → ℕ → Code → Option (List Code)
+    → State → State → S → Type 0
+Until fa d l h ci bs a b s =
+  let x = s_run_with fa l ci bs a s in
+  (x ≡ s_run_with fa h ci bs b s) ⊎ (Cut d l h x.0 × Reaches fa h ci bs b s x)
+
+-- The induction bound belongs only to the smaller run. No comparison
+-- between the weights of the two stacks is needed.
+abbrev Bound : {S : Type 0} → Answers S → ℕ → ℕ → ℕ → Code → Option (List Code) → ℕ → Type 0
+Bound {S} fa d l h ci bs n =
+  (cs ds : List Suspended) (k i f g : ℕ) (m : Machine) (p : Option Pending) (s : S)
+    → Fuel d f g → Callers d cs ds → weight l (active k i f m cs p) ≤ n
+    → Until fa d l h ci bs (active k i f m cs p) (active k i g m ds p) s
+
+advance : {S : Type 0} (fa : Answers S) (d l h : ℕ) (ci : Code) (bs : Option (List Code))
+    (n : ℕ) → Bound fa d l h ci bs n → (a b : State) (s : S) → weight l a ≤ suc n
+    → {x y : Moved} → Compare d l h x y
+    → (turn fa l ci bs a s).0 ≡ x → (turn fa h ci bs b s).0 ≡ y
+    → (turn fa l ci bs a s).1 ≡ (turn fa h ci bs b s).1 → Until fa d l h ci bs a b s
+advance fa d l h ci bs n ih a b s w (alike (ends r m)) e u v =
+  inl (s_run_with-stopped fa l ci bs a s r m e ∙ ap (λ z. (r, (m, z))) v
+    ∙ sym (s_run_with-stopped fa h ci bs b s r m u))
+advance fa d l h ci bs n ih a b s w (alike (runs {f} {g} {cs} {ds} k i m p fuel t)) e u v =
+  let a2 = active k i f m cs p in
+  let b2 = active k i g m ds p in
+  let s2 = (turn fa l ci bs a s).1 in
+  let left = s_run_with-going fa l ci bs a a2 s e in
+  let right = s_run_with-going fa h ci bs b b2 s u ∙ ap (s_run_with fa h ci bs b2) (sym v) in
+  let rest = ih cs ds k i f g m p s2 fuel t (omega (w, turn-weight fa l ci bs a a2 s e)) in
+  elim rest [
+    | inl eq ↦ inl (left ∙ eq ∙ sym right)
+    | inr cut ↦
+        let r = cut.1 in
+        inr (subst (λ z. Cut d l h z.0 × Reaches fa h ci bs b s z) (sym left)
+          (cut.0, (suc r.0, r.1, rw (u, ← v) r.2, r.3)))
+  ]
+advance fa d l h ci bs n ih a b s w (deeper m st gt prc) e u v =
+  let left = s_run_with-stopped fa l ci bs a s overflow m e in
+  inr (subst (λ z. Cut d l h z.0 × Reaches fa h ci bs b s z) (sym left)
+    (inr (gt, refl), (1, st, rw (u, ← v) refl, prc)))
+
+bounded : {S : Type 0} (fa : Answers S) (d l h : ℕ) (ci : Code) (bs : Option (List Code))
+    → l ≤ h → (n : ℕ) → Bound fa d l h ci bs n
+bounded fa d l h ci bs le zero cs ds k i f g m p s fuel t w =
+  absurd (omega (w, weight-pos l (active k i f m cs p)))
+bounded fa d l h ci bs le (suc n) cs ds k i f g m p s fuel t w =
+  let a = active k i f m cs p in
+  let b = active k i g m ds p in
+  elim (compare-turn fa l h ci bs k i f g m p s le fuel t) [
+    | inl z ↦ advance fa d l h ci bs n (bounded fa d l h ci bs le n) a b s w z.0 refl refl z.1
+    | inr cut ↦
+        let left = s_run_with-stopped fa l ci bs a s out_of_fuel m (ap (λ z. z.0) cut.1) in
+        inr (subst (λ z. Cut d l h z.0 × Reaches fa h ci bs b s z) (sym left)
+          (inl (cut.0, refl), (0, b, ap (λ u. (going b, u)) (sym (ap (λ z. z.1) cut.1)), refl)))
+  ]
+
+pub machine-until : {S : Type 0} (fa : Answers S) (d l h : ℕ) (ci : Code) (bs : Option (List Code))
+    (cs ds : List Suspended) (k i f g : ℕ) (m : Machine) (p : Option Pending) (s : S)
+    → l ≤ h → Fuel d f g → Callers d cs ds
+    → Until fa d l h ci bs (active k i f m cs p) (active k i g m ds p) s
+machine-until fa d l h ci bs cs ds k i f g m p s le fuel t =
+  bounded fa d l h ci bs le (weight l (active k i f m cs p)) cs ds k i f g m p s fuel t omega
+
+-- Either equality of the entire answer, or a cut at a raised limit
+-- with output that starts the larger run's output.
+abbrev pub Stable : {X A : Type 0} → ℕ → ℕ → ℕ → (X → Result) → (X → List A) → X → X → Type 0
+Stable d l h result output x y = (x ≡ y) ⊎ (Cut d l h (result x) × IsPrefix (output x) (output y))
+
+pub prefix : {X A : Type 0} {d l h : ℕ} (result : X → Result) (output : X → List A) (x y : X)
+    → Stable d l h result output x y → IsPrefix (output x) (output y)
+prefix result output x y (inl same) = ([], append-nil (output x) ∙ ap output same)
+prefix result output x y (inr cut) = cut.1
+
+-- When both limits grow, rule out both possible cuts.
+pub unchanged : {X A : Type 0} {d l h : ℕ} (result : X → Result) (output : X → List A) (x y : X)
+    → Stable d l h result output x y → result x ≢ out_of_fuel → result x ≢ overflow → y ≡ x
+unchanged result output x y (inl same) nf nd = sym same
+unchanged result output x y (inr (inl a, p)) nf nd = absurd (nf a.1)
+unchanged result output x y (inr (inr a, p)) nf nd = absurd (nd a.1)
+
+-- Each one-limit law excludes only the corresponding ending. For
+-- instance, an overflow is stable under a change of fuel alone.
+pub fuel-only : {X A : Type 0} {d l : ℕ} (result : X → Result) (output : X → List A) (x y : X)
+    → Stable d l l result output x y → result x ≢ out_of_fuel → y ≡ x
+fuel-only result output x y (inl same) ne = sym same
+fuel-only result output x y (inr (inl a, p)) ne = absurd (ne a.1)
+fuel-only result output x y (inr (inr a, p)) ne = absurd (omega a.0)
+
+pub depth-only : {X A : Type 0} {l h : ℕ} (result : X → Result) (output : X → List A) (x y : X)
+    → Stable 0 l h result output x y → result x ≢ overflow → y ≡ x
+depth-only result output x y (inl same) ne = sym same
+depth-only result output x y (inr (inl a, p)) ne = absurd (omega a.0)
+depth-only result output x y (inr (inr a, p)) ne = absurd (ne a.1)
+
+-- Split at the witness of Reaches. The part yet to run can start
+-- with an empty trace since the code cannot inspect past output.
+reaches-prefix : {S : Type 0} (fa : Answers S) (h : ℕ) (ci : Code) (bs : Option (List Code))
+    (b : State) (s : S) (x : Result × (Machine × S)) → Reaches fa h ci bs b s x
+    → IsPrefix (trace_m x.1.0) (trace_m (s_run_with fa h ci bs b s).1.0)
+reaches-prefix fa h ci bs b s x (n, st, walk, proc) =
+  let t = trace_m (State.m st) in
+  let tail = trace_m (s_run_with fa h ci bs (quiet st) x.1.1).1.0 in
+  let split = walk-run fa n h ci bs b st s x.1.1 walk
+        ∙ ap (λ z. s_run_with fa h ci bs z x.1.1) (sym (quiet-after st))
+        ∙ s_run_with-after t fa h ci bs (quiet st) x.1.1 in
+  (tail, ap (λ z. Process.trace z ++ tail) proc ∙ sym (ap (λ z. trace_m z.1.0) split))
+
+abbrev pub MachineLaw : {S : Type 0} → ℕ → ℕ → ℕ → Result × (Machine × S) → Result × (Machine × S) → Type 0
+MachineLaw d l h = Stable d l h (λ x. x.0) (λ x. trace_m x.1.0)
+
+-- Any bodies, any stack, any handlers, any pending request.
+pub machine-limits : {S : Type 0} (fa : Answers S) (d l h : ℕ) (ci : Code) (bs : Option (List Code))
+    (cs ds : List Suspended) (k i f g : ℕ) (m : Machine) (p : Option Pending) (s : S)
+    → l ≤ h → Fuel d f g → Callers d cs ds
+    → MachineLaw d l h (s_run_with fa l ci bs (active k i f m cs p) s) (s_run_with fa h ci bs (active k i g m ds p) s)
+machine-limits fa d l h ci bs cs ds k i f g m p s le fuel t =
+  elim (machine-until fa d l h ci bs cs ds k i f g m p s le fuel t) [
+    | inl same ↦ inl same
+    | inr cut ↦ inr (cut.0, reaches-prefix fa h ci bs (active k i g m ds p) s
+        (s_run_with fa l ci bs (active k i f m cs p) s) cut.1)
+  ]
+
+-- The recursion communicates a callee's fuel failure as exhausted.
+-- Compare the public result (out_of_calls), process and binding. Agree
+-- makes no promise about the frame left after a failed call, and none
+-- about the flight (#3825) after a cut by fuel, so neither is compared.
+abbrev pub observe : {S : Type 0} → Result × (Machine × S) → Result × Process × S
+observe r = (out_of_calls r.0, Machine.process r.1.0, r.1.1)
+
+abbrev pub RunLaw : {S : Type 0} → ℕ → ℕ → ℕ → Result × Process × S → Result × Process × S → Type 0
+RunLaw d l h = Stable d l h (λ x. x.0) (λ x. Process.trace x.1)
+
+observed : {S : Type 0} {d l h : ℕ} (x y : Result × (Machine × S))
+    → MachineLaw d l h x y → RunLaw d l h (observe x) (observe y)
+observed x y (inl same) = inl (ap observe same)
+observed x y (inr (inl a, p)) = inr (inl (a.0, ap out_of_calls a.1), p)
+observed x y (inr (inr a, p)) = inr (inr (a.0, ap out_of_calls a.1), p)
+
+-- As in Agree.s_run_with-agrees, at any depth and statement.
+agree : {S : Type 0} (fa : Answers S) (l f : ℕ) (ci : Code) (bs : Option (List Code))
+    (i : ℕ) (m : Machine) (s : S)
+    → observe (s_run_with fa l ci bs (start_at i f m) s)
+      ≡ observe (run_from_with fa (runner fa bs l) bs ci f i (m, s))
+agree fa l f ci bs i m s =
+  let a = sim fa ci bs l f 0 ci i m s refl in
+  let run = ends-run fa l ci bs (at_code 0 i f m) s a.0 a.1 a.2 a.3 in
+  ap observe run ∙ rw (a.4.0, a.4.1, a.4.2) refl
+
+-- Both limits at once. The empty initial stack is just how the
+-- recursion starts. Bodies, handlers and the binding are unrestricted.
+pub recursion-limits : {S : Type 0} (fa : Answers S) (l h f g : ℕ) (ci : Code) (bs : Option (List Code))
+    (i : ℕ) (m : Machine) (s : S) → l ≤ h → f ≤ g
+    → RunLaw (g - f) l h (observe (run_from_with fa (runner fa bs l) bs ci f i (m, s)))
+                         (observe (run_from_with fa (runner fa bs h) bs ci g i (m, s)))
+recursion-limits fa l h f g ci bs i m s le fg =
+  let p = machine-limits fa (g - f) l h ci bs [] [] 0 i f g m none s le (fg, omega) empty in
+  let x = s_run_with fa l ci bs (start_at i f m) s in
+  let y = s_run_with fa h ci bs (start_at i g m) s in
+  subst (RunLaw (g - f) l h (observe (run_from_with fa (runner fa bs l) bs ci f i (m, s))))
+    (agree fa h g ci bs i m s)
+    (subst (λ z. RunLaw (g - f) l h z (observe y)) (agree fa l f ci bs i m s) (observed x y p))
+
+-- The two single-limit statements. On the machine one can start with
+-- a request pending or in the middle of any stack.
+same-callers : (cs : List Suspended) → Callers 0 cs cs
+same-callers [] = empty
+same-callers (c ∷ cs) = wait c (Suspended.fuel c) (omega, omega) (same-callers cs)
+
+pub machine-depth : {S : Type 0} (fa : Answers S) (l h : ℕ) (ci : Code) (bs : Option (List Code))
+    (st : State) (s : S) → l ≤ h → (s_run_with fa l ci bs st s).0 ≢ overflow
+    → s_run_with fa h ci bs st s ≡ s_run_with fa l ci bs st s
+machine-depth fa l h ci bs st s le =
+  let cs = State.callers st in
+  let f = State.fuel st in
+  let p = machine-limits fa 0 l h ci bs cs cs (State.code st) (State.pc st) f f (State.m st) (State.pending st)
+        s le (omega, omega) (same-callers cs) in
+  depth-only {l = l} {h = h} (λ x. x.0) (λ x. trace_m x.1.0)
+    (s_run_with fa l ci bs st s) (s_run_with fa h ci bs st s) p
+
+pub machine-fuel : {S : Type 0} (fa : Answers S) (d l : ℕ) (ci : Code) (bs : Option (List Code))
+    (cs ds : List Suspended) (k i f g : ℕ) (m : Machine) (p : Option Pending) (s : S)
+    → Fuel d f g → Callers d cs ds → (s_run_with fa l ci bs (active k i f m cs p) s).0 ≢ out_of_fuel
+    → s_run_with fa l ci bs (active k i g m ds p) s ≡ s_run_with fa l ci bs (active k i f m cs p) s
+machine-fuel fa d l ci bs cs ds k i f g m p s fuel t =
+  fuel-only {d = d} {l = l} (λ x. x.0) (λ x. trace_m x.1.0)
+    (s_run_with fa l ci bs (active k i f m cs p) s) (s_run_with fa l ci bs (active k i g m ds p) s)
+    (machine-limits fa d l l ci bs cs ds k i f g m p s omega fuel t)
+
+pub recursion-depth : {S : Type 0} (fa : Answers S) (l h f : ℕ) (ci : Code) (bs : Option (List Code))
+    (i : ℕ) (m : Machine) (s : S) → l ≤ h
+    → out_of_calls (run_from_with fa (runner fa bs l) bs ci f i (m, s)).0 ≢ overflow
+    → observe (run_from_with fa (runner fa bs h) bs ci f i (m, s))
+      ≡ observe (run_from_with fa (runner fa bs l) bs ci f i (m, s))
+recursion-depth fa l h f ci bs i m s le =
+  let diff : f - f ≡ 0 = omega in
+  let x = observe (run_from_with fa (runner fa bs l) bs ci f i (m, s)) in
+  let y = observe (run_from_with fa (runner fa bs h) bs ci f i (m, s)) in
+  depth-only {l = l} {h = h} (λ z. z.0) (λ z. Process.trace z.1) x y
+    (subst (λ d. RunLaw d l h x y) diff (recursion-limits fa l h f f ci bs i m s le omega))
+
+pub recursion-fuel : {S : Type 0} (fa : Answers S) (l f g : ℕ) (ci : Code) (bs : Option (List Code))
+    (i : ℕ) (m : Machine) (s : S) → f ≤ g
+    → out_of_calls (run_from_with fa (runner fa bs l) bs ci f i (m, s)).0 ≢ out_of_fuel
+    → observe (run_from_with fa (runner fa bs l) bs ci g i (m, s))
+      ≡ observe (run_from_with fa (runner fa bs l) bs ci f i (m, s))
+recursion-fuel fa l f g ci bs i m s le =
+  fuel-only {d = g - f} {l = l} (λ z. z.0) (λ z. Process.trace z.1)
+    (observe (run_from_with fa (runner fa bs l) bs ci f i (m, s)))
+    (observe (run_from_with fa (runner fa bs l) bs ci g i (m, s)))
+    (recursion-limits fa l l f g ci bs i m s omega le)
+
+-- eval_ir_in_under puts back the bodies after the run. This does not
+-- affect the trace. eval_ir_in forgets the refusing binding.
+abbrev put-back : {S : Type 0} → Process → Result × Process × S → Result × Process × S
+put-back p r = (r.0, with_bodies (bodies_of p) r.1, r.2)
+
+pub eval_ir_in_under-limits : {S : Type 0} (fa : Answers S) (l h f g : ℕ) (ci : Code) (p : Process) (s : S)
+    → l ≤ h → f ≤ g → RunLaw (g - f) l h (eval_ir_in_under l fa f ci p s) (eval_ir_in_under h fa g ci p s)
+eval_ir_in_under-limits fa l h f g ci p s le fg =
+  elim (recursion-limits fa l h f g ci (bodies_of p) 1 (entry ci (with_bodies none p)) s le fg) [
+    | inl same ↦ inl (ap (put-back p) same)
+    | inr cut ↦ inr cut
+  ]
+
+pub eval_ir_in_under-mono : {S : Type 0} (fa : Answers S) (l h f g : ℕ) (ci : Code) (p : Process) (s : S)
+    → l ≤ h → f ≤ g → (eval_ir_in_under l fa f ci p s).0 ≢ out_of_fuel
+    → (eval_ir_in_under l fa f ci p s).0 ≢ overflow → eval_ir_in_under h fa g ci p s ≡ eval_ir_in_under l fa f ci p s
+eval_ir_in_under-mono fa l h f g ci p s le fg =
+  unchanged {d = g - f} {l = l} {h = h} (λ x. x.0) (λ x. Process.trace x.1)
+    (eval_ir_in_under l fa f ci p s) (eval_ir_in_under h fa g ci p s)
+    (eval_ir_in_under-limits fa l h f g ci p s le fg)
+
+pub eval_ir_in_with-limits : {S : Type 0} (fa : Answers S) (f g : ℕ) (ci : Code) (p : Process) (s : S)
+    → f ≤ g → RunLaw (g - f) depth depth (eval_ir_in_with fa f ci p s) (eval_ir_in_with fa g ci p s)
+eval_ir_in_with-limits fa f g ci p s = eval_ir_in_under-limits fa depth depth f g ci p s omega
+
+pub eval_ir_in-mono : (f g : ℕ) (ci : Code) (p : Process) → f ≤ g
+    → (eval_ir_in f ci p).0 ≢ out_of_fuel → eval_ir_in g ci p ≡ eval_ir_in f ci p
+eval_ir_in-mono f g ci p le ne =
+  let n = length p.store.heap in
+  let same = fuel-only {d = g - f} {l = depth} (λ x. x.0) (λ x. Process.trace x.1)
+        (eval_ir_in_with refusing f ci p n) (eval_ir_in_with refusing g ci p n)
+        (eval_ir_in_with-limits refusing f g ci p n le) ne in
+  ap (λ x. (x.0, x.1)) same
+
+-- stdout_of keeps writes to stdout, ignoring the final uncaught event.
+stdout-append : (a b : List Event) → stdout_of a ++ stdout_of b ≡ stdout_of (a ++ b)
+stdout-append [] b = refl
+stdout-append (write stdout bs ∷ es) b =
+  append_assoc bs (stdout_of es) (stdout_of b) ∙ ap (λ t. bs ++ t) (stdout-append es b)
+stdout-append (write stderr bs ∷ es) b = stdout-append es b
+stdout-append (uncaught y ∷ es) b = stdout-append es b
+stdout-append (log l ∷ es) b = stdout-append es b
+
+pub stdout-prefix : (a b : List Event) → IsPrefix a b → IsPrefix (stdout_of a) (stdout_of b)
+stdout-prefix a b (t, e) = (stdout_of t, stdout-append a t ∙ ap stdout_of e)
+
+ending-stdout : (r : Result) (p : Process) → stdout_of (Process.trace (ending r p)) ≡ stdout_of (Process.trace p)
+ending-stdout out_of_fuel p = refl
+ending-stdout (finished (ok v)) p = refl
+ending-stdout (finished (thrown y)) p =
+  sym (stdout-append (Process.trace p) (uncaught y ∷ [])) ∙ append-nil (stdout_of (Process.trace p))
+
+abbrev pub printed : Result × Process → List ℕ
+printed x = stdout_of (Process.trace x.1)
+
+abbrev finish : {S : Type 0} → Result × Process × S → Result × Process
+finish x = (x.0, ending x.0 x.1)
+
+-- The result and full final process are identical unless a raised
+-- limit cut the run. Even then the stdout trace can only grow.
+finished-law : {S : Type 0} {d l h : ℕ} (x y : Result × Process × S) → RunLaw d l h x y
+    → Stable d l h (λ z. z.0) printed (finish x) (finish y)
+finished-law x y (inl same) = inl (ap finish same)
+finished-law x y (inr cut) =
+  let p = stdout-prefix (Process.trace x.1) (Process.trace y.1) cut.1 in
+  inr (cut.0, (p.0, ap (λ t. t ++ p.0) (ending-stdout x.0 x.1) ∙ p.1 ∙ sym (ending-stdout y.0 y.1)))
+
+-- run_program with an explicit depth, using exactly its finalization.
+abbrev pub program : ℕ → ℕ → Code → List Code → Result × Process
+program l f ci bs = finish (observe (run_from_with refusing (runner refusing (some bs) l) (some bs) ci f 1 (entry ci pr.start, 0)))
+
+pub program-limits : (l h f g : ℕ) (ci : Code) (bs : List Code) → l ≤ h → f ≤ g
+    → Stable (g - f) l h (λ z. z.0) printed (program l f ci bs) (program h g ci bs)
+program-limits l h f g ci bs le fg =
+  let run = λ (k n : ℕ). observe (run_from_with refusing (runner refusing (some bs) k) (some bs) ci n 1 (entry ci pr.start, 0)) in
+  finished-law {d = g - f} {l = l} {h = h} (run l f) (run h g)
+    (recursion-limits refusing l h f g ci (some bs) 1 (entry ci pr.start) 0 le fg)
+
+pub program-mono : (l h f g : ℕ) (ci : Code) (bs : List Code) → l ≤ h → f ≤ g
+    → (program l f ci bs).0 ≢ out_of_fuel → (program l f ci bs).0 ≢ overflow
+    → program h g ci bs ≡ program l f ci bs
+program-mono l h f g ci bs le fg =
+  unchanged {d = g - f} {l = l} {h = h} (λ z. z.0) printed (program l f ci bs) (program h g ci bs)
+    (program-limits l h f g ci bs le fg)
+
+pub run_program-mono : (f g : ℕ) (ci : Code) (bs : List Code) → f ≤ g
+    → (run_program f ci bs).0 ≢ out_of_fuel → run_program g ci bs ≡ run_program f ci bs
+run_program-mono f g ci bs fg =
+  fuel-only {d = g - f} {l = depth} (λ z. z.0) printed (run_program f ci bs) (run_program g ci bs)
+    (program-limits depth depth f g ci bs omega fg)
+
+pub run_program-prefix : (f g : ℕ) (ci : Code) (bs : List Code) → f ≤ g
+    → IsPrefix (printed (run_program f ci bs)) (printed (run_program g ci bs))
+run_program-prefix f g ci bs fg =
+  prefix {d = g - f} {l = depth} {h = depth} (λ z. z.0) printed (run_program f ci bs) (run_program g ci bs)
+    (program-limits depth depth f g ci bs omega fg)
+
+pub program-prefix : (l h f g : ℕ) (ci : Code) (bs : List Code) → l ≤ h → f ≤ g
+    → IsPrefix (printed (program l f ci bs)) (printed (program h g ci bs))
+program-prefix l h f g ci bs le fg =
+  prefix {d = g - f} {l = l} {h = h} (λ z. z.0) printed (program l f ci bs) (program h g ci bs)
+    (program-limits l h f g ci bs le fg)
+
+-- A concrete reason for the one-way statement. A foreign reply can
+-- give the very same ending at every depth. Serving it tests neither
+-- depth nor fuel, even if a handler is open.
+pub reply-overflow : (l : ℕ) (ci : Code) (bs : Option (List Code))
+    (k i f : ℕ) (m : Machine) (cs : List Suspended) (q : Request) (d : Dest)
+    → (s_run_with (calls (λ s q. (threw stack_overflow, s))) l ci bs (active k i f m cs (some (record { request = ask_call q; dest = d }))) tt).0 ≡ overflow
+reply-overflow l ci bs k i f m cs q d =
+  let fa : Answers (Unit {0}) = calls (λ s q. (threw stack_overflow, s)) in
+  let cut = escapes k (before i) f cs stack_overflow m refl in
+  ap (λ x. x.0) (s_run_with-stopped fa l ci bs (active k i f m cs (some (record { request = ask_call q; dest = d }))) tt overflow cut.0 cut.1)

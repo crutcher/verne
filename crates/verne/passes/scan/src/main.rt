@@ -1,0 +1,248 @@
+//! The corpus scan's driver (#4097): reads lines of standard input, and for each program lowers its
+//! top-level statements as the lower driver's `ir` does, embeds each code as `XCode`, and prints each
+//! code's summary: its queries' sites and its static callees. For tools/typescript/src/scan.ts. See
+//! README.md.
+
+use ast::{copy_expr, fold, spine, Expr};
+use driver::{hex_text, lines, put_hex_bytes, put_number, read_all, words, write_all};
+use eval::eval_ir::Root;
+use eval::store::{bodies_of, globals_of, naming_of};
+use ir::{CodeInfo, Module};
+use lower::in_module;
+use lower::run::{lower_in, run_one_with, Step};
+use platform::Reference;
+use semantics::profile::Platform;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+use syntax::validate::{has_error, parse_validated};
+use xir::embed;
+
+mod query;
+
+use query::{callee_at, callees, defines, queries, query_name, run, unreachables};
+
+/// The binding a run answers through: the reference profile's platform, as the lower driver's `ir` runs.
+fn binding() -> Reference {
+    match semantics::profile::reference().platform {
+        Platform::Reference => Reference { next: 0 },
+    }
+}
+
+fn main() -> u8 {
+    let (r, _) = std::thread::join_with_stack(1 << 30, move || drive(), || ());
+    r
+}
+
+fn drive() -> u8 {
+    let Some(src) = read_all() else {
+        return 1
+    };
+    if write_all(&respond(&src)) {
+        return 0;
+    }
+    1
+}
+
+/// The driver's answer to its whole input, a line a line: `scan T [base]` is the program `T` (in hex),
+/// its codes' summaries (`put_scan`) in hex, or `error` for a syntax error and `none` for a program
+/// that doesn't convert. `queries` names the queries, in the order of their fields.
+fn respond(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for (start, end) in lines(src) {
+        let line = &src[start..end];
+        let w = words(line);
+        if w.len() < 1 {
+            continue;
+        }
+        let op = &line[w[0].0..w[0].1];
+        if op == b"queries" {
+            let mut first = true;
+            for q in queries() {
+                if !first {
+                    out.push(b' ');
+                }
+                first = false;
+                out.extend_from_slice(&query_name(q));
+            }
+        } else if (op == b"scan") & (w.len() >= 2) {
+            let m = if (w.len() >= 3) && (&line[w[2].0..w[2].1] == b"base") { Module::Base } else { Module::Main };
+            let text = hex_text(&line[w[1].0..w[1].1]);
+            let (all, found) = parse_validated(semantics::profile::reference().limits.parse_depth, &text);
+            if has_error(&found) {
+                out.extend_from_slice(b"error");
+            } else {
+                match ast::to_expr(&text, &all) {
+                    Some(x) => {
+                        let mut t: Vec<u8> = Vec::new();
+                        put_scan(m, x, &mut t);
+                        put_hex_bytes(&mut out, &t);
+                    }
+                    None => out.extend_from_slice(b"none"),
+                }
+            }
+        } else {
+            out.extend_from_slice(b"unknown");
+        }
+        out.push(10);
+    }
+    out
+}
+
+/// A program's top-level statements, in order, a `toplevel`'s arguments each as one (the lower
+/// driver's `top_stmts`).
+fn top_stmts(top: Expr) -> Vec<Expr> {
+    let (_, mut rest) = spine(top);
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        let Some(e) = rest.pop() else { return out };
+        let (h, mut kids) = spine(e);
+        let is_top = match &h {
+            Expr::Head(hd, _) => same_head(*hd, Head::Toplevel),
+            _ => false,
+        };
+        if is_top {
+            while kids.len() > 0 {
+                let Some(c) = kids.pop() else { return out };
+                out.push(c);
+            }
+        } else {
+            out.push(fold(h, kids));
+        }
+    }
+    out
+}
+
+/// A name in hex, or `-` for none.
+fn put_name(t: &mut Vec<u8>, n: &[u8]) {
+    if n.len() == 0 {
+        t.push(b'-');
+    } else {
+        put_hex_bytes(t, n);
+    }
+}
+
+/// A module as a callee's prefix: `Main`, `Base`, `Core`, or `U` and a program-made module's index.
+fn put_module(t: &mut Vec<u8>, m: Module) {
+    match m {
+        Module::Main => t.extend_from_slice(b"Main"),
+        Module::Base => t.extend_from_slice(b"Base"),
+        Module::Core => t.extend_from_slice(b"Core"),
+        Module::User(k) => {
+            t.push(b'U');
+            put_number(t, k as usize);
+        }
+    }
+}
+
+/// One code's summary line: `KIND NAME STMTS DYNAMIC REFUSED QUERY=SITES… calls=CALLEES`. `KIND` is `top`
+/// or `body`; `NAME` the defined function's name in hex (`-` for a top-level code or a closure's method);
+/// `STMTS` its statement count; `DYNAMIC` its calls whose callee is known only at run time; `REFUSED` its
+/// `unreachable` statements (lowering's refusal stub, `query::unreachables`); each
+/// query's sites comma-separated (`-` for none), each with `@MODULE:NAME` when the statement is a call
+/// with a static callee; its static callees as `MODULE:NAME` (the name in hex).
+fn put_code(t: &mut Vec<u8>, kind: &[u8], name: &[u8], ci: CodeInfo) {
+    let x = embed(ci);
+    let (known, dynamic) = callees(&x);
+    t.extend_from_slice(kind);
+    t.push(b' ');
+    put_name(t, name);
+    t.push(b' ');
+    put_number(t, x.code.len());
+    t.push(b' ');
+    put_number(t, dynamic);
+    t.push(b' ');
+    put_number(t, unreachables(&x));
+    for q in queries() {
+        t.push(b' ');
+        t.extend_from_slice(&query_name(q));
+        t.push(b'=');
+        let sites = run(q, &x);
+        if sites.len() == 0 {
+            t.push(b'-');
+        }
+        let mut first = true;
+        for p in sites {
+            if !first {
+                t.push(b',');
+            }
+            first = false;
+            put_number(t, p);
+            if let Some((m, n)) = callee_at(&x, p) {
+                t.push(b'@');
+                put_module(t, m);
+                t.push(b':');
+                put_hex_bytes(t, &n);
+            }
+        }
+    }
+    t.extend_from_slice(b" calls=");
+    if known.len() == 0 {
+        t.push(b'-');
+    }
+    let mut first = true;
+    for (m, n) in known {
+        if !first {
+            t.push(b',');
+        }
+        first = false;
+        put_module(t, m);
+        t.push(b':');
+        put_hex_bytes(t, &n);
+    }
+    t.push(10);
+}
+
+/// The name `define_method` gives body `b` in `cs`'s codes, empty if none does.
+fn name_of(names: &[(usize, Vec<u8>)], b: usize) -> Vec<u8> {
+    for (k, n) in names {
+        if *k == b {
+            return n.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// Each top-level statement of a program lowered as the lower driver's `ir` lowers it (`put_ir`: in the
+/// module `m`, with the globals that exist when it is reached, then run), each of its codes summarized
+/// (`put_code`): the statement's `top`, then a `body` a method it defines. A lowering error is `error`,
+/// and the scan stops there, as `ir` does.
+fn put_scan(m: Module, top: Expr, t: &mut Vec<u8>) {
+    let mut p = eval::process::start();
+    let env = &mut binding();
+    for s in top_stmts(top) {
+        let e = in_module(m, s);
+        let k = match bodies_of(&p) {
+            Some(b) => b.len(),
+            None => 0,
+        };
+        let (res, fresh, _, _, _) = lower_in(globals_of(&p), naming_of(&p), k, copy_expr(&e));
+        match res {
+            Ok(ci) => {
+                let mut names: Vec<(usize, Vec<u8>)> = defines(&embed(ci.clone()));
+                for b in &fresh {
+                    for d in defines(&embed(b.clone())) {
+                        names.push(d);
+                    }
+                }
+                put_code(t, b"top", b"", ci);
+                let mut i: usize = 0;
+                for b in fresh {
+                    let n = name_of(&names, k.saturating_add(i));
+                    put_code(t, b"body", &n, b);
+                    i = i.saturating_add(1);
+                }
+            }
+            Err(_) => {
+                t.extend_from_slice(b"error\n");
+                return;
+            }
+        }
+        match run_one_with(Root::Recursion, semantics::profile::reference().limits.fuel, e, p, env) {
+            Step::GoOn(_, q) => p = q,
+            Step::Stop(_, _) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

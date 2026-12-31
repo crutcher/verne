@@ -10,6 +10,7 @@ One bug, planted in a copy of `laws`' `Distributes` (an addition that loses the 
 
 - `fuzz` finds it, and shrinks it to `a = 1` and two words whose sum is just `2^64`;
 - it saves that stream, and the next run replays it and fails before any new case;
+- `--replay` of the saved stream reproduces it: it fails with status 1, reported as a find is (#2009);
 - `check_kept_pure` fails on it as long as the bug is there, and passes once it is mended.
 
 ## Running it

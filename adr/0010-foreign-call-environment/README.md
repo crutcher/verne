@@ -126,8 +126,9 @@ session's `Teller` (`crates/verne/cli/src/session.rt`), and the binary's host pe
   - *The GC:* Verne's heap is the only heap. A foreign call's GC-root operands are evaluated and held by
     the frame, and mean nothing to a binding. The reference binding answers the `jl_gc_*` entries as
     one thread with no observable collection (`jl_gc_safepoint` and `jl_gc_collect` change nothing;
-    `jl_gc_enable` gives the previous state, kept in `World`). Finalizers stay unbound until the
-    collector (M8) decides when they run.
+    `jl_gc_enable` gives the previous state, kept in `World`). Collection is on the binding's far side
+    (allocation is the binding's ask, case 0004), so finalizers stay unbound: when one runs is a
+    binding's to answer (the maintainer, 2026-12-30, #27).
   - *Threads, tasks and signals:* the reference binding answers as thread 1 of 1; signals are unbound.
 
 ### 3. Who supplies a binding
@@ -228,5 +229,6 @@ The four options of #2473:
 | [0006](0006-halt-or-run.md) | A foreign call halts or runs; the recursion calls the binding in place, the machine through a request record | 1; case 0002 |
 | [0007](0007-pointer-model.md) | A `Ptr` is a store handle, a byte offset and its type, given an address only on an integer cast; a ccall's pointer operand is a buffer in the request | 2; cases 0004, 0005 |
 | [0008](0008-world-age-renaming.md) | World ages are kept up to a strictly increasing renaming: where the version advances and in what order, not by how much | cases 0001, 0005 |
+| [0009](0009-own-entries.md) | An entry eval answers itself gives no number of its own that depends on handles or versions: such a number is the binding's answer, in every evaluator | 1; case 0007 |
 
 Still to come, each a case here: the I/O treatment, and the form of `Reenter`.

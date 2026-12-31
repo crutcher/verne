@@ -1,0 +1,509 @@
+-- The numbers of types renamed (#3908), as `HandleMap` and `HeapMap` rename those of cells. A process keeps its types
+-- in four tables: the type store's nodes (`ty_a h`), the declarations (`function d`, an instance's, a cell's), the
+-- open store's nodes (`ty_g h`) and the `TypeVar`s. `Types` is a map on the numbers of each.
+--
+-- - **Injective, not increasing** (`Types.one-one`): a type is made once and shared, so its number says which statement
+--   asked for it first. A pass that drops that statement can swap the numbers of two types, as in
+--   `typeof((1,)); (typeof((1, 2)), typeof((1,)))` without its first statement (`Lemmas.PassRelation`'s `swapped-types`).
+--   No order of Verne's is one of these numbers: a union's members have Julia's (`Rattle.types.specs.Order`).
+-- - **The action** (`tn_*`): on a value, an exception, a request, an ask (the type of a new cell), a reply, an event, a
+--   result, and on each table's entries. A type's printed name stays: it's the same type.
+-- - **In a process** (`tn_process`): its globals, modules, heap and trace. Its tables aren't renamed in place, as their
+--   order changes: `PassRelation`'s `SameTypes` relates them.
+-- - **The laws**: `still` renames nothing (`*-still`), one renaming after another is their composite (`*-after`), and
+--   renaming types and renaming cells commute (`*-swap`).
+from Prim.Native.Nat use ℕ
+from std.List use List, map
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Values, TyRef, ty_a, ty_g, function, typ, instance, ref, ptr, tuple, vnil, vcons, Exception, ok, thrown
+from Rattle.types.types use Node, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, Param, Declared, Ty, Bits, gstore-GNode, gstore-GArg, Closed, App, Free, All,
+    GUnion, GTuple, GVararg, GTypeOf, GTy, GBits, structs-TypeName, builtins-NO_SUPER
+from Rattle.dispatch.types use Entry
+from Rattle.eval.specs.Process use Process, Store, Cell, PartKind, constant_p, typed_p, Partition, Global, UserModule, Event, uncaught
+from Rattle.eval.specs.Foreign use Ask, Reply, Request
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.EvalIr use Result, finished, out_of_fuel
+from Rattle.eval.specs.HandleMap use cn_value, cn_values, exc_by, exc_by-id, exc_by-then, cn_exc, cn_result, cn_request, cn_ask, cn_reply, cn_event, map-id, map-then,
+    opt-id, opt-then
+from Rattle.eval.specs.HeapMap use cn_cell, cn_kind, cn_part, cn_global, cn_module, cn_process
+
+-- ---- The maps
+
+abbrev pub Injective : (ℕ → ℕ) → Type 0
+Injective f = (x y : ℕ) → f x ≡ f y → x ≡ y
+
+pub record Types : Type 0 where
+  pub nodes : ℕ → ℕ
+  pub decls : ℕ → ℕ
+  pub opens : ℕ → ℕ
+  pub vars : ℕ → ℕ
+  pub one-one : Injective nodes × Injective decls × Injective opens × Injective vars
+  -- `Any`'s declaration has no supertype, written as a number that no declaration has.
+  pub no-super : decls builtins-NO_SUPER ≡ builtins-NO_SUPER
+
+abbrev pub still : Types
+still = record { nodes = λ x. x; decls = λ x. x; opens = λ x. x; vars = λ x. x;
+  one-one = (λ x y e. e, λ x y e. e, λ x y e. e, λ x y e. e); no-super = refl }
+
+-- One renaming, then another: `after t u` takes what `t` takes, first.
+abbrev pub after : Types → Types → Types
+after t u = record {
+  nodes = λ x. Types.nodes u (Types.nodes t x); decls = λ x. Types.decls u (Types.decls t x);
+  opens = λ x. Types.opens u (Types.opens t x); vars = λ x. Types.vars u (Types.vars t x);
+  one-one = (λ x y e. (Types.one-one t).0 x y ((Types.one-one u).0 _ _ e), λ x y e. (Types.one-one t).1 x y ((Types.one-one u).1 _ _ e),
+    λ x y e. (Types.one-one t).2 x y ((Types.one-one u).2 _ _ e), λ x y e. (Types.one-one t).3 x y ((Types.one-one u).3 _ _ e));
+  no-super = ap (Types.decls u) (Types.no-super t) ∙ Types.no-super u
+}
+
+-- ---- Values, and what a run exchanges
+
+abbrev pub tn_tyref : Types → TyRef → TyRef
+tn_tyref t (ty_a h) = ty_a (Types.nodes t h)
+tn_tyref t (ty_g h k b) = ty_g (Types.opens t h) k b
+
+abbrev mutual
+  pub tn_value : Types → Value → Value
+  tn_value t (tuple xs) = tuple (tn_values t xs)
+  tn_value t (function d n) = function (Types.decls t d) n
+  tn_value t (typ r n) = typ (tn_tyref t r) n
+  tn_value t (instance d n x) = instance (Types.decls t d) n (tn_value t x)
+  tn_value t (ref d c n) = ref (Types.decls t d) c n
+  tn_value t (ptr d c o n) = ptr (Types.decls t d) c o n
+  tn_value t v = v
+  pub tn_values : Types → Values → Values
+  tn_values t vnil = vnil
+  tn_values t (vcons x xs) = vcons (tn_value t x) (tn_values t xs)
+
+abbrev pub tn_all : Types → List Value → List Value
+tn_all t vs = map (tn_value t) vs
+
+abbrev pub tn_exc : Types → Exception → Exception
+tn_exc t e = exc_by (tn_value t) e
+
+abbrev pub tn_result : Types → Result → Result
+tn_result t (finished (ok v)) = finished (ok (tn_value t v))
+tn_result t (finished (thrown e)) = finished (thrown (tn_exc t e))
+tn_result t out_of_fuel = out_of_fuel
+
+abbrev pub tn_request : Types → Request → Request
+tn_request t q = record q { operands = tn_all t (Request.operands q) }
+
+-- An ask's: a call's request, and the declaration of the cell that is asked for.
+abbrev pub tn_ask : Types → Ask → Ask
+tn_ask t (fx.call q) = fx.call (tn_request t q)
+tn_ask t (fx.alloc x) = fx.alloc (record x { decl = Types.decls t (fx.Alloc.decl x) })
+tn_ask t q = q
+
+abbrev pub tn_reply : Types → Reply → Reply
+tn_reply t (fx.returned v ws) = fx.returned (tn_value t v) ws
+tn_reply t (fx.threw e) = fx.threw (tn_exc t e)
+tn_reply t r = r
+
+abbrev pub tn_event : Types → Event → Event
+tn_event t (uncaught e) = uncaught (tn_exc t e)
+tn_event t e = e
+
+-- ---- The tables' entries
+
+abbrev pub tn_param : Types → Param → Param
+tn_param t (Declared d) = Declared (Types.decls t d)
+tn_param t (Ty h) = Ty (Types.nodes t h)
+tn_param t (Bits d x) = Bits (Types.decls t d) x
+tn_param t p = p
+
+abbrev pub tn_node : Types → Node → Node
+tn_node t (Nominal d) = Nominal (Types.decls t d)
+tn_node t (Union hs) = Union (map (Types.nodes t) hs)
+tn_node t (Tuple hs) = Tuple (map (Types.nodes t) hs)
+tn_node t (Vararg hs h) = Vararg (map (Types.nodes t) hs) (Types.nodes t h)
+tn_node t (TypeOf h) = TypeOf (Types.nodes t h)
+tn_node t (TypeEgal d h) = TypeEgal (Types.decls t d) (Types.nodes t h)
+tn_node t n = n
+
+abbrev pub tn_decl : Types → Decl → Decl
+tn_decl t d = record d { sup = Types.decls t (Decl.sup d); ftypes = map (Types.nodes t) (Decl.ftypes d); params = map (tn_param t) (Decl.params d) }
+
+abbrev pub tn_garg : Types → gstore-GArg → gstore-GArg
+tn_garg t (GTy h) = GTy (Types.opens t h)
+tn_garg t (GBits d x) = GBits (Types.decls t d) x
+tn_garg t a = a
+
+abbrev pub tn_open : Types → gstore-GNode → gstore-GNode
+tn_open t (Closed h) = Closed (Types.nodes t h)
+tn_open t (App n xs) = App n (map (tn_garg t) xs)
+tn_open t (Free v) = Free (Types.vars t v)
+tn_open t (All n a b c) = All n (Types.opens t a) (Types.opens t b) (Types.opens t c)
+tn_open t (GUnion hs) = GUnion (map (Types.opens t) hs)
+tn_open t (GTuple hs) = GTuple (map (Types.opens t) hs)
+tn_open t (GVararg hs h) = GVararg (map (Types.opens t) hs) (Types.opens t h)
+tn_open t (GTypeOf h) = GTypeOf (Types.opens t h)
+tn_open t n = n
+
+-- A `TypeVar`: its name, and its bounds in the open store.
+abbrev pub tn_var : Types → List ℕ × ℕ × ℕ → List ℕ × ℕ × ℕ
+tn_var t (n, a, b) = (n, Types.opens t a, Types.opens t b)
+
+-- A declared type name: its bounds are closed types, its supertype and its fields open ones.
+abbrev pub tn_bound : Types → ℕ × ℕ → ℕ × ℕ
+tn_bound t (a, b) = (Types.nodes t a, Types.nodes t b)
+
+abbrev pub tn_name : Types → structs-TypeName → structs-TypeName
+tn_name t n = record n { bounds = map (tn_bound t) (structs-TypeName.bounds n); sup = Types.opens t (structs-TypeName.sup n);
+  ftypes = map (Types.opens t) (structs-TypeName.ftypes n) }
+
+abbrev pub tn_entry : Types → Entry → Entry
+tn_entry t e = record e { sig = tn_tyref t (Entry.sig e) }
+
+abbrev pub tn_const : Types → ℕ × List ℕ → ℕ × List ℕ
+tn_const t (d, ks) = (Types.decls t d, ks)
+
+-- ---- A process, but for its tables and its code
+
+abbrev pub tn_kind : Types → PartKind → PartKind
+tn_kind t (constant_p v) = constant_p (tn_value t v)
+tn_kind t (typed_p h) = typed_p (Types.nodes t h)
+tn_kind t k = k
+
+abbrev pub tn_part : Types → Partition → Partition
+tn_part t q = record q { kind = tn_kind t (Partition.kind q) }
+
+abbrev pub tn_global : Types → Global → Global
+tn_global t g = record g { part = tn_part t (Global.part g); older = map (tn_part t) (Global.older g); cell = opt_map (tn_value t) (Global.cell g) }
+
+abbrev pub tn_module : Types → UserModule → UserModule
+tn_module t u = record u { globals = map (tn_global t) (UserModule.globals u) }
+
+abbrev pub tn_cell : Types → Cell → Cell
+tn_cell t c = record c { decl = Types.decls t (Cell.decl c); fields = tn_all t (Cell.fields c) }
+
+abbrev pub tn_store : Types → Store → Store
+tn_store t s = record s { globals = map (tn_global t) (Store.globals s); base_globals = map (tn_global t) (Store.base_globals s);
+  modules = map (tn_module t) (Store.modules s); heap = map (tn_cell t) (Store.heap s) }
+
+abbrev pub tn_process : Types → Process → Process
+tn_process t p = record p { store = tn_store t (Process.store p); trace = map (tn_event t) (Process.trace p) }
+
+-- ---- `still` renames nothing
+
+abbrev mutual
+  pub tn_value-still : (v : Value) → tn_value still v ≡ v
+  tn_value-still (tuple xs) = ap (λ t. tuple t) (tn_values-still xs)
+  tn_value-still (typ (ty_a h) n) = refl
+  tn_value-still (typ (ty_g h k b) n) = refl
+  tn_value-still (instance d n x) = ap (instance d n) (tn_value-still x)
+  tn_value-still v = refl
+  pub tn_values-still : (vs : Values) → tn_values still vs ≡ vs
+  tn_values-still vnil = refl
+  tn_values-still (vcons x xs) = ap (λ y. vcons y (tn_values still xs)) (tn_value-still x) ∙ ap (vcons x) (tn_values-still xs)
+
+numbers-still : (hs : List ℕ) → map (λ x. x) hs ≡ hs
+numbers-still = map-id (λ x. x) (λ x. refl)
+
+pub tn_all-still : (vs : List Value) → tn_all still vs ≡ vs
+tn_all-still = map-id (tn_value still) tn_value-still
+
+pub tn_exc-still : (e : Exception) → tn_exc still e ≡ e
+tn_exc-still = exc_by-id (tn_value still) tn_value-still
+
+pub tn_result-still : (r : Result) → tn_result still r ≡ r
+tn_result-still (finished (ok v)) = ap (λ x. finished (ok x)) (tn_value-still v)
+tn_result-still (finished (thrown e)) = ap (λ x. finished (thrown x)) (tn_exc-still e)
+tn_result-still out_of_fuel = refl
+
+pub tn_request-still : (q : Request) → tn_request still q ≡ q
+tn_request-still q = ap (λ x. record q { operands = x }) (tn_all-still (Request.operands q))
+
+pub tn_ask-still : (q : Ask) → tn_ask still q ≡ q
+tn_ask-still (fx.call q) = ap (λ x. fx.call x) (tn_request-still q)
+tn_ask-still q = refl
+
+pub tn_reply-still : (r : Reply) → tn_reply still r ≡ r
+tn_reply-still (fx.returned v ws) = ap (λ x. fx.returned x ws) (tn_value-still v)
+tn_reply-still (fx.threw e) = ap (λ x. fx.threw x) (tn_exc-still e)
+tn_reply-still r = refl
+
+pub tn_event-still : (e : Event) → tn_event still e ≡ e
+tn_event-still (uncaught e) = ap (λ x. uncaught x) (tn_exc-still e)
+tn_event-still e = refl
+
+tn_param-still : (p : Param) → tn_param still p ≡ p
+tn_param-still (Declared d) = refl
+tn_param-still p = refl
+
+pub tn_node-still : (n : Node) → tn_node still n ≡ n
+tn_node-still (Union hs) = ap (λ x. Union x) (numbers-still hs)
+tn_node-still (Tuple hs) = ap (λ x. Tuple x) (numbers-still hs)
+tn_node-still (Vararg hs h) = ap (λ x. Vararg x h) (numbers-still hs)
+tn_node-still n = refl
+
+pub tn_decl-still : (d : Decl) → tn_decl still d ≡ d
+tn_decl-still d = ap (λ x. record d { ftypes = x; params = map (tn_param still) (Decl.params d) }) (numbers-still (Decl.ftypes d))
+  ∙ ap (λ x. record d { params = x }) (map-id (tn_param still) tn_param-still (Decl.params d))
+
+tn_garg-still : (a : gstore-GArg) → tn_garg still a ≡ a
+tn_garg-still (GTy h) = refl
+tn_garg-still a = refl
+
+pub tn_open-still : (n : gstore-GNode) → tn_open still n ≡ n
+tn_open-still (App n xs) = ap (App n) (map-id (tn_garg still) tn_garg-still xs)
+tn_open-still (GUnion hs) = ap (λ x. GUnion x) (numbers-still hs)
+tn_open-still (GTuple hs) = ap (λ x. GTuple x) (numbers-still hs)
+tn_open-still (GVararg hs h) = ap (λ x. GVararg x h) (numbers-still hs)
+tn_open-still n = refl
+
+pub tn_var-still : (v : List ℕ × ℕ × ℕ) → tn_var still v ≡ v
+tn_var-still v = refl
+
+pub tn_name-still : (n : structs-TypeName) → tn_name still n ≡ n
+tn_name-still n = ap (λ x. record n { bounds = x; ftypes = map (λ x. x) (structs-TypeName.ftypes n) }) (map-id (tn_bound still) (λ b. refl) (structs-TypeName.bounds n))
+  ∙ ap (λ x. record n { ftypes = x }) (numbers-still (structs-TypeName.ftypes n))
+
+tn_tyref-still : (r : TyRef) → tn_tyref still r ≡ r
+tn_tyref-still (ty_a h) = refl
+tn_tyref-still (ty_g h k b) = refl
+
+pub tn_entry-still : (e : Entry) → tn_entry still e ≡ e
+tn_entry-still e = ap (λ x. record e { sig = x }) (tn_tyref-still (Entry.sig e))
+
+pub tn_const-still : (c : ℕ × List ℕ) → tn_const still c ≡ c
+tn_const-still c = refl
+
+tn_kind-still : (k : PartKind) → tn_kind still k ≡ k
+tn_kind-still (constant_p v) = ap (λ x. constant_p x) (tn_value-still v)
+tn_kind-still k = refl
+
+tn_part-still : (q : Partition) → tn_part still q ≡ q
+tn_part-still q = ap (λ x. record q { kind = x }) (tn_kind-still (Partition.kind q))
+
+-- Three renamings at a global's three places, as one.
+global-same : (g : Global) (a a' : Partition) (b b' : List Partition) (c c' : Option Value) → a ≡ a' → b ≡ b' → c ≡ c'
+  → (record g { part = a; older = b; cell = c }) ≡ record g { part = a'; older = b'; cell = c' }
+global-same g a a' b b' c c' x y z = ap (λ u. record g { part = u; older = b; cell = c }) x ∙ ap (λ u. record g { part = a'; older = u; cell = c }) y
+  ∙ ap (λ u. record g { part = a'; older = b'; cell = u }) z
+
+tn_global-still : (g : Global) → tn_global still g ≡ g
+tn_global-still g = global-same g _ _ _ _ _ _ (tn_part-still (Global.part g)) (map-id (tn_part still) tn_part-still (Global.older g))
+  (opt-id (tn_value still) tn_value-still (Global.cell g))
+
+tn_globals-still : (gs : List Global) → map (tn_global still) gs ≡ gs
+tn_globals-still = map-id (tn_global still) tn_global-still
+
+tn_module-still : (u : UserModule) → tn_module still u ≡ u
+tn_module-still u = ap (λ x. record u { globals = x }) (tn_globals-still (UserModule.globals u))
+
+pub tn_cell-still : (c : Cell) → tn_cell still c ≡ c
+tn_cell-still c = ap (λ x. record c { fields = x }) (tn_all-still (Cell.fields c))
+
+-- Five renamings at a process's five places, as one.
+process-same : (p : Process) (a a' b b' : List Global) (c c' : List UserModule) (d d' : List Cell) (e e' : List Event) → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d' → e ≡ e'
+  → (record p { store = record (Process.store p) { globals = a; base_globals = b; modules = c; heap = d }; trace = e })
+    ≡ record p { store = record (Process.store p) { globals = a'; base_globals = b'; modules = c'; heap = d' }; trace = e' }
+process-same p a a' b b' c c' d d' e e' x y z u v =
+  let s = Process.store p in
+  ap (λ w. record p { store = record s { globals = w; base_globals = b; modules = c; heap = d }; trace = e }) x
+  ∙ ap (λ w. record p { store = record s { globals = a'; base_globals = w; modules = c; heap = d }; trace = e }) y
+  ∙ ap (λ w. record p { store = record s { globals = a'; base_globals = b'; modules = w; heap = d }; trace = e }) z
+  ∙ ap (λ w. record p { store = record s { globals = a'; base_globals = b'; modules = c'; heap = w }; trace = e }) u
+  ∙ ap (λ w. record p { store = record s { globals = a'; base_globals = b'; modules = c'; heap = d' }; trace = w }) v
+
+pub tn_process-still : (p : Process) → tn_process still p ≡ p
+tn_process-still p = let s = Process.store p in
+  process-same p _ _ _ _ _ _ _ _ _ _ (tn_globals-still (Store.globals s)) (tn_globals-still (Store.base_globals s))
+    (map-id (tn_module still) tn_module-still (Store.modules s)) (map-id (tn_cell still) tn_cell-still (Store.heap s))
+    (map-id (tn_event still) tn_event-still (Process.trace p))
+
+-- ---- One renaming after another is their composite
+
+abbrev mutual
+  pub tn_value-after : (t u : Types) (v : Value) → tn_value u (tn_value t v) ≡ tn_value (after t u) v
+  tn_value-after t u (tuple xs) = ap (λ y. tuple y) (tn_values-after t u xs)
+  tn_value-after t u (typ (ty_a h) n) = refl
+  tn_value-after t u (typ (ty_g h k b) n) = refl
+  tn_value-after t u (instance d n x) = ap (instance (Types.decls u (Types.decls t d)) n) (tn_value-after t u x)
+  tn_value-after t u v = refl
+  pub tn_values-after : (t u : Types) (vs : Values) → tn_values u (tn_values t vs) ≡ tn_values (after t u) vs
+  tn_values-after t u vnil = refl
+  tn_values-after t u (vcons x xs) = ap (λ y. vcons y (tn_values u (tn_values t xs))) (tn_value-after t u x) ∙ ap (vcons (tn_value (after t u) x)) (tn_values-after t u xs)
+
+numbers-after : (f g : ℕ → ℕ) (hs : List ℕ) → map g (map f hs) ≡ map (λ x. g (f x)) hs
+numbers-after f g = map-then f g (λ x. g (f x)) (λ x. refl)
+
+pub tn_all-after : (t u : Types) (vs : List Value) → tn_all u (tn_all t vs) ≡ tn_all (after t u) vs
+tn_all-after t u = map-then (tn_value t) (tn_value u) (tn_value (after t u)) (tn_value-after t u)
+
+pub tn_exc-after : (t u : Types) (e : Exception) → tn_exc u (tn_exc t e) ≡ tn_exc (after t u) e
+tn_exc-after t u = exc_by-then (tn_value t) (tn_value u) (tn_value (after t u)) (tn_value-after t u)
+
+pub tn_result-after : (t u : Types) (r : Result) → tn_result u (tn_result t r) ≡ tn_result (after t u) r
+tn_result-after t u (finished (ok v)) = ap (λ x. finished (ok x)) (tn_value-after t u v)
+tn_result-after t u (finished (thrown e)) = ap (λ x. finished (thrown x)) (tn_exc-after t u e)
+tn_result-after t u out_of_fuel = refl
+
+pub tn_request-after : (t u : Types) (q : Request) → tn_request u (tn_request t q) ≡ tn_request (after t u) q
+tn_request-after t u q = ap (λ x. record q { operands = x }) (tn_all-after t u (Request.operands q))
+
+pub tn_ask-after : (t u : Types) (q : Ask) → tn_ask u (tn_ask t q) ≡ tn_ask (after t u) q
+tn_ask-after t u (fx.call q) = ap (λ x. fx.call x) (tn_request-after t u q)
+tn_ask-after t u q = refl
+
+pub tn_reply-after : (t u : Types) (r : Reply) → tn_reply u (tn_reply t r) ≡ tn_reply (after t u) r
+tn_reply-after t u (fx.returned v ws) = ap (λ x. fx.returned x ws) (tn_value-after t u v)
+tn_reply-after t u (fx.threw e) = ap (λ x. fx.threw x) (tn_exc-after t u e)
+tn_reply-after t u r = refl
+
+pub tn_event-after : (t u : Types) (e : Event) → tn_event u (tn_event t e) ≡ tn_event (after t u) e
+tn_event-after t u (uncaught e) = ap (λ x. uncaught x) (tn_exc-after t u e)
+tn_event-after t u e = refl
+
+tn_param-after : (t u : Types) (p : Param) → tn_param u (tn_param t p) ≡ tn_param (after t u) p
+tn_param-after t u (Declared d) = refl
+tn_param-after t u p = refl
+
+pub tn_node-after : (t u : Types) (n : Node) → tn_node u (tn_node t n) ≡ tn_node (after t u) n
+tn_node-after t u (Union hs) = ap (λ x. Union x) (numbers-after (Types.nodes t) (Types.nodes u) hs)
+tn_node-after t u (Tuple hs) = ap (λ x. Tuple x) (numbers-after (Types.nodes t) (Types.nodes u) hs)
+tn_node-after t u (Vararg hs h) = ap (λ x. Vararg x (Types.nodes u (Types.nodes t h))) (numbers-after (Types.nodes t) (Types.nodes u) hs)
+tn_node-after t u n = refl
+
+pub tn_decl-after : (t u : Types) (d : Decl) → tn_decl u (tn_decl t d) ≡ tn_decl (after t u) d
+tn_decl-after t u d =
+  ap (λ x. record d { sup = Types.decls u (Types.decls t (Decl.sup d)); ftypes = x; params = map (tn_param u) (map (tn_param t) (Decl.params d)) })
+    (numbers-after (Types.nodes t) (Types.nodes u) (Decl.ftypes d))
+  ∙ ap (λ x. record d { sup = Types.decls u (Types.decls t (Decl.sup d)); ftypes = map (λ x. Types.nodes u (Types.nodes t x)) (Decl.ftypes d); params = x })
+    (map-then (tn_param t) (tn_param u) (tn_param (after t u)) (tn_param-after t u) (Decl.params d))
+
+tn_garg-after : (t u : Types) (a : gstore-GArg) → tn_garg u (tn_garg t a) ≡ tn_garg (after t u) a
+tn_garg-after t u (GTy h) = refl
+tn_garg-after t u a = refl
+
+pub tn_open-after : (t u : Types) (n : gstore-GNode) → tn_open u (tn_open t n) ≡ tn_open (after t u) n
+tn_open-after t u (App n xs) = ap (App n) (map-then (tn_garg t) (tn_garg u) (tn_garg (after t u)) (tn_garg-after t u) xs)
+tn_open-after t u (GUnion hs) = ap (λ x. GUnion x) (numbers-after (Types.opens t) (Types.opens u) hs)
+tn_open-after t u (GTuple hs) = ap (λ x. GTuple x) (numbers-after (Types.opens t) (Types.opens u) hs)
+tn_open-after t u (GVararg hs h) = ap (λ x. GVararg x (Types.opens u (Types.opens t h))) (numbers-after (Types.opens t) (Types.opens u) hs)
+tn_open-after t u n = refl
+
+pub tn_var-after : (t u : Types) (v : List ℕ × ℕ × ℕ) → tn_var u (tn_var t v) ≡ tn_var (after t u) v
+tn_var-after t u v = refl
+
+pub tn_name-after : (t u : Types) (n : structs-TypeName) → tn_name u (tn_name t n) ≡ tn_name (after t u) n
+tn_name-after t u n =
+  ap (λ x. record n { bounds = x; sup = Types.opens u (Types.opens t (structs-TypeName.sup n)); ftypes = map (Types.opens u) (map (Types.opens t) (structs-TypeName.ftypes n)) })
+    (map-then (tn_bound t) (tn_bound u) (tn_bound (after t u)) (λ b. refl) (structs-TypeName.bounds n))
+  ∙ ap (λ x. record n { bounds = map (tn_bound (after t u)) (structs-TypeName.bounds n); sup = Types.opens u (Types.opens t (structs-TypeName.sup n)); ftypes = x })
+    (numbers-after (Types.opens t) (Types.opens u) (structs-TypeName.ftypes n))
+
+tn_tyref-after : (t u : Types) (r : TyRef) → tn_tyref u (tn_tyref t r) ≡ tn_tyref (after t u) r
+tn_tyref-after t u (ty_a h) = refl
+tn_tyref-after t u (ty_g h k b) = refl
+
+pub tn_entry-after : (t u : Types) (e : Entry) → tn_entry u (tn_entry t e) ≡ tn_entry (after t u) e
+tn_entry-after t u e = ap (λ x. record e { sig = x }) (tn_tyref-after t u (Entry.sig e))
+
+pub tn_const-after : (t u : Types) (c : ℕ × List ℕ) → tn_const u (tn_const t c) ≡ tn_const (after t u) c
+tn_const-after t u c = refl
+
+tn_kind-after : (t u : Types) (k : PartKind) → tn_kind u (tn_kind t k) ≡ tn_kind (after t u) k
+tn_kind-after t u (constant_p v) = ap (λ x. constant_p x) (tn_value-after t u v)
+tn_kind-after t u k = refl
+
+tn_part-after : (t u : Types) (q : Partition) → tn_part u (tn_part t q) ≡ tn_part (after t u) q
+tn_part-after t u q = ap (λ x. record q { kind = x }) (tn_kind-after t u (Partition.kind q))
+
+tn_global-after : (t u : Types) (g : Global) → tn_global u (tn_global t g) ≡ tn_global (after t u) g
+tn_global-after t u g = global-same g _ _ _ _ _ _ (tn_part-after t u (Global.part g))
+  (map-then (tn_part t) (tn_part u) (tn_part (after t u)) (tn_part-after t u) (Global.older g))
+  (opt-then (tn_value t) (tn_value u) (tn_value (after t u)) (tn_value-after t u) (Global.cell g))
+
+tn_globals-after : (t u : Types) (gs : List Global) → map (tn_global u) (map (tn_global t) gs) ≡ map (tn_global (after t u)) gs
+tn_globals-after t u = map-then (tn_global t) (tn_global u) (tn_global (after t u)) (tn_global-after t u)
+
+tn_module-after : (t u : Types) (m : UserModule) → tn_module u (tn_module t m) ≡ tn_module (after t u) m
+tn_module-after t u m = ap (λ x. record m { globals = x }) (tn_globals-after t u (UserModule.globals m))
+
+pub tn_cell-after : (t u : Types) (c : Cell) → tn_cell u (tn_cell t c) ≡ tn_cell (after t u) c
+tn_cell-after t u c = ap (λ x. record c { decl = Types.decls u (Types.decls t (Cell.decl c)); fields = x }) (tn_all-after t u (Cell.fields c))
+
+pub tn_process-after : (t u : Types) (p : Process) → tn_process u (tn_process t p) ≡ tn_process (after t u) p
+tn_process-after t u p = let s = Process.store p in
+  process-same p _ _ _ _ _ _ _ _ _ _ (tn_globals-after t u (Store.globals s)) (tn_globals-after t u (Store.base_globals s))
+    (map-then (tn_module t) (tn_module u) (tn_module (after t u)) (tn_module-after t u) (Store.modules s))
+    (map-then (tn_cell t) (tn_cell u) (tn_cell (after t u)) (tn_cell-after t u) (Store.heap s))
+    (map-then (tn_event t) (tn_event u) (tn_event (after t u)) (tn_event-after t u) (Process.trace p))
+
+-- ---- Renaming types and renaming cells commute
+
+-- Over a list and an option, for two pairs of functions that give the same at its elements.
+map-swap : {A : Type 0} (h k h' k' : A → A) → ((x : A) → k (h x) ≡ h' (k' x)) → (xs : List A) → map k (map h xs) ≡ map h' (map k' xs)
+map-swap h k h' k' e xs = map-then h k (λ x. h' (k' x)) e xs ∙ sym (map-then k' h' (λ x. h' (k' x)) (λ x. refl) xs)
+opt-swap : {A : Type 0} (h k h' k' : A → A) → ((x : A) → k (h x) ≡ h' (k' x)) → (o : Option A) → opt_map k (opt_map h o) ≡ opt_map h' (opt_map k' o)
+opt-swap h k h' k' e o = opt-then h k (λ x. h' (k' x)) e o ∙ sym (opt-then k' h' (λ x. h' (k' x)) (λ x. refl) o)
+
+abbrev mutual
+  pub tn_value-swap : (t : Types) (f : ℕ → ℕ) (v : Value) → tn_value t (cn_value f v) ≡ cn_value f (tn_value t v)
+  tn_value-swap t f (tuple xs) = ap (λ y. tuple y) (tn_values-swap t f xs)
+  tn_value-swap t f (instance d n x) = ap (instance (Types.decls t d) n) (tn_value-swap t f x)
+  tn_value-swap t f (ptr d none o n) = refl
+  tn_value-swap t f (ptr d (some c) o n) = refl
+  tn_value-swap t f v = refl
+  pub tn_values-swap : (t : Types) (f : ℕ → ℕ) (vs : Values) → tn_values t (cn_values f vs) ≡ cn_values f (tn_values t vs)
+  tn_values-swap t f vnil = refl
+  tn_values-swap t f (vcons x xs) = ap (λ y. vcons y (tn_values t (cn_values f xs))) (tn_value-swap t f x) ∙ ap (vcons (cn_value f (tn_value t x))) (tn_values-swap t f xs)
+
+tn_all-swap : (t : Types) (f : ℕ → ℕ) (vs : List Value) → tn_all t (map (cn_value f) vs) ≡ map (cn_value f) (tn_all t vs)
+tn_all-swap t f = map-swap (cn_value f) (tn_value t) (cn_value f) (tn_value t) (tn_value-swap t f)
+
+pub tn_exc-swap : (t : Types) (f : ℕ → ℕ) (e : Exception) → tn_exc t (cn_exc f e) ≡ cn_exc f (tn_exc t e)
+tn_exc-swap t f e =
+  let both : Value → Value = λ v. cn_value f (tn_value t v) in
+  exc_by-then (cn_value f) (tn_value t) both (tn_value-swap t f) e ∙ sym (exc_by-then (tn_value t) (cn_value f) both (λ v. refl) e)
+
+pub tn_result-swap : (t : Types) (f : ℕ → ℕ) (r : Result) → tn_result t (cn_result f r) ≡ cn_result f (tn_result t r)
+tn_result-swap t f (finished (ok v)) = ap (λ x. finished (ok x)) (tn_value-swap t f v)
+tn_result-swap t f (finished (thrown e)) = ap (λ x. finished (thrown x)) (tn_exc-swap t f e)
+tn_result-swap t f out_of_fuel = refl
+
+pub tn_request-swap : (t : Types) (f : ℕ → ℕ) (q : Request) → tn_request t (cn_request f q) ≡ cn_request f (tn_request t q)
+tn_request-swap t f q = ap (λ x. record (cn_request f q) { operands = x }) (tn_all-swap t f (Request.operands q))
+
+pub tn_ask-swap : (t : Types) (f : ℕ → ℕ) (q : Ask) → tn_ask t (cn_ask f q) ≡ cn_ask f (tn_ask t q)
+tn_ask-swap t f (fx.call q) = ap (λ x. fx.call x) (tn_request-swap t f q)
+tn_ask-swap t f q = refl
+
+pub tn_reply-swap : (t : Types) (f : ℕ → ℕ) (r : Reply) → tn_reply t (cn_reply f r) ≡ cn_reply f (tn_reply t r)
+tn_reply-swap t f (fx.returned v ws) = ap (λ x. fx.returned x ws) (tn_value-swap t f v)
+tn_reply-swap t f (fx.threw e) = ap (λ x. fx.threw x) (tn_exc-swap t f e)
+tn_reply-swap t f r = refl
+
+pub tn_event-swap : (t : Types) (f : ℕ → ℕ) (e : Event) → tn_event t (cn_event f e) ≡ cn_event f (tn_event t e)
+tn_event-swap t f (uncaught e) = ap (λ x. uncaught x) (tn_exc-swap t f e)
+tn_event-swap t f e = refl
+
+tn_kind-swap : (t : Types) (f : ℕ → ℕ) (k : PartKind) → tn_kind t (cn_kind f k) ≡ cn_kind f (tn_kind t k)
+tn_kind-swap t f (constant_p v) = ap (λ x. constant_p x) (tn_value-swap t f v)
+tn_kind-swap t f k = refl
+
+tn_part-swap : (t : Types) (f : ℕ → ℕ) (q : Partition) → tn_part t (cn_part f q) ≡ cn_part f (tn_part t q)
+tn_part-swap t f q = ap (λ x. record q { kind = x }) (tn_kind-swap t f (Partition.kind q))
+
+tn_global-swap : (t : Types) (f : ℕ → ℕ) (g : Global) → tn_global t (cn_global f g) ≡ cn_global f (tn_global t g)
+tn_global-swap t f g = global-same g _ _ _ _ _ _ (tn_part-swap t f (Global.part g))
+  (map-swap (cn_part f) (tn_part t) (cn_part f) (tn_part t) (tn_part-swap t f) (Global.older g))
+  (opt-swap (cn_value f) (tn_value t) (cn_value f) (tn_value t) (tn_value-swap t f) (Global.cell g))
+
+tn_globals-swap : (t : Types) (f : ℕ → ℕ) (gs : List Global) → map (tn_global t) (map (cn_global f) gs) ≡ map (cn_global f) (map (tn_global t) gs)
+tn_globals-swap t f = map-swap (cn_global f) (tn_global t) (cn_global f) (tn_global t) (tn_global-swap t f)
+
+tn_module-swap : (t : Types) (f : ℕ → ℕ) (m : UserModule) → tn_module t (cn_module f m) ≡ cn_module f (tn_module t m)
+tn_module-swap t f m = ap (λ x. record m { globals = x }) (tn_globals-swap t f (UserModule.globals m))
+
+pub tn_cell-swap : (t : Types) (f : ℕ → ℕ) (c : Cell) → tn_cell t (cn_cell f c) ≡ cn_cell f (tn_cell t c)
+tn_cell-swap t f c = ap (λ x. record c { decl = Types.decls t (Cell.decl c); fields = x }) (tn_all-swap t f (Cell.fields c))
+
+-- `cn_process` leaves the heap to `HeapMap`, so on both sides its cells have their types renamed alone.
+pub tn_process-swap : (t : Types) (f : ℕ → ℕ) (p : Process) → tn_process t (cn_process f p) ≡ cn_process f (tn_process t p)
+tn_process-swap t f p = let s = Process.store p in
+  process-same (cn_process f p) _ _ _ _ _ _ _ _ _ _ (tn_globals-swap t f (Store.globals s)) (tn_globals-swap t f (Store.base_globals s))
+    (map-swap (cn_module f) (tn_module t) (cn_module f) (tn_module t) (tn_module-swap t f) (Store.modules s)) refl
+    (map-swap (cn_event f) (tn_event t) (cn_event f) (tn_event t) (tn_event-swap t f) (Process.trace p))

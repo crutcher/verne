@@ -123,6 +123,45 @@ and proved at once (`bazel build //...`, many GB per build), every crate's 5000-
 `probe.sh`'s caps, the conformance programs regenerated and compared with Julia, and the checks of the
 built `verne` binary (a long file, and the conformance programs run as `verne FILE`).
 
+## Memory for proofs
+
+When a large crate changes, keep an execution log of the build (#3451).
+Use the same options for the build and the query. For example, run
+
+```sh
+mkdir -p build
+bazel build --execution_log_json_file=build/actions.json --jobs=4 \
+  //crates/verne/eval //crates/verne/eval:eval_test
+bazel aquery 'mnemonic("RattleTheorem", //crates/verne/eval:all)' > build/actions.txt
+bun tools/typescript/src/proof_memory.ts build/actions.json build/actions.txt
+```
+
+The log can be large. It includes paths and environment values. Keep it local.
+Bazel's Linux process wrapper records the maximum resident set size. In
+`--execution_log_json_file` each local action has `metrics.measuredMemoryPeakBytes`.
+A build event or a timing profile alone does not give that number. The query
+gives `resources:memory`. Either file can name two actions with the same label,
+so the report matches their output paths. With just the log it prints peaks.
+
+The report rounds peaks up to MiB. It marks a reservation more than a fifth
+from the measured peak for review. Failed actions, cache hits and missing
+measurements cannot supply a new size. Leave the cache in place. Look again
+on the next edit, after growth or a compiler change.
+
+Use the largest recent peak of the crate and both test theorems, and a tenth
+more for growth, to set `proof_megabytes` on the library. Recheck the query and the next run. The
+setting is a floor. Rattle applies it to all proof steps on an ordinary
+crate. For a large crate, the contracts and typing steps have their own
+sizes and the theorem uses four threads instead of twelve. Compare peaks
+at the same thread count.
+
+These reservations apply within one Bazel invocation. They do not cap a
+process or coordinate separate builds. The machine's build slots still matter.
+Unless told otherwise, each build hands out two thirds of the machine's memory,
+so two builds may plan for more than there is. Where two run side by side, put
+`build --local_resources=memory=HOST_RAM*.4` in `~/.bazelrc`. On 32 GB that
+still leaves room for the largest reservation, 10,000 MB.
+
 ## What a pool day costs
 
 Measured over the first day run by a coordinator with a pool of agent worktrees, 2026-12-24 19:17Z
