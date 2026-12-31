@@ -34,8 +34,8 @@ Both verdicts are right, each in its world. So:
 - the two can't meet at one world. That is a statement to prove once both exist: a sound mark at `w` and a
   counterexample that runs at `w` contradict each other.
 
-This isn't a corner: of 198 claims in rc2's `Base`, 68 are false, and 52 of them only once a program adds a
-method. Checking `Base` once, before a program runs, would miss those 52.
+This isn't a corner: of 198 claims in rc2's `Base`, 85 are false, and 61 of them only once a program adds a
+method. Checking `Base` once, before a program runs, would miss those 61.
 
 ## What a setting has to say
 
@@ -86,6 +86,6 @@ more of them can be added, such as one that refuses only what is refuted. The ve
 
 ## Test data
 
-[`tests/effects`](../../tests/effects/README.md) has the 198 claims with a state each and, for the 68 false ones, the
+[`tests/effects`](../../tests/effects/README.md) has the 198 claims with a state each and, for the 85 false ones, the
 settings that fail and what a program must add. A verdict must never be `proved` for a setting listed under
 `fails` with `alone`, and never at a world with the needed method for the others.
