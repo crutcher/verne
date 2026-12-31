@@ -246,7 +246,7 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `Anchored`, `anchored-none`, `Steady`, `steady-closed`, `steady-of`, `steady-s_step` | Every open handler's world is the frame's version (`Anchored`; so with none open). `Steady`: the version kept and the handlers anchored if they were, a preorder; a `frame_only` statement's step is steady (`enter` opens a handler at the running world). |
 | `told_m-steady`, `returned_from-steady`, `run_called-steady`, `answered-steady`, `run_control-steady`, `step_with-steady`, `LocalIn` | A step's telling, a callee's run (the caller's frame given back) and an answer delivered in the frame (`LocalIn`) are steady. |
 | `catch-steady`, `caught-steady`, `WorldAt`, `has-world` | **`world_stable` from each step**: a catch from anchored handlers goes back to the frame's version; so bodies whose statements are `frame_only`, their controls' destinations in the frame, keep the version from an anchored start. Nothing is asked of the bodies called. |
-| `AllocOnly`, `HeapGrew`, `definitions`, `defined`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (`defined`: the store but the heap and the type store, and the current module) but the types a call interns (the maintainer's choice on #3914; that the type store only grows isn't proved yet). |
+| `AllocOnly`, `HeapGrew`, `definitions`, `defined`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (`defined`: the store but the heap and the type store, and the current module) but the types a call interns (the maintainer's choice on #3914), the type store only grown (`types_of`, `TypesGrew`: the old store a prefix of the new, #4389), so a pass that drops such a call renames types at most (#4297). |
 | `alloconly-untold`, `alloconly-newonly`, `effectfree-quiet`, `effectfree-asksnew` | `effect_free` is `quiet` and `AsksNew`. |
 | `heapgrew-closed`, `freefrom-closed`, `closed-then`, `lift-rel`, `lift-effectfree` | `HeapGrew` and `FreeFrom` are preorders; `lift-rel` lifts any preorder on states through calls (`lift-kept`, `lift-logged`, `lift-footprint` have its shape). |
 | `MachFree`, `told_m-free`, `run_control-free`, `answered-free`, `catch-process`, `step_with-free`, `RunsFree`, `has-effectfree-at`, `has-effectfree` | **`effect_free` from each step**: the bodies `B`, which every call stays in, when each step writes no event, on the machine only grows the heap and defines nothing (`MachFree`), and asks for nothing but a new cell delivered in the frame. A catch moves the frame alone (`catch-process`). |
@@ -257,11 +257,12 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 
 ## Exported lemmas (`lemmas/Calling.antt`, #3914)
 
-A call through a global that holds a function no builtin runs (E4 layer 3b): the step changes only the type store and enters at the caller's world, in a frame with no handler open.
+A call through a global that holds a function no builtin runs (E4 layer 3b): the step changes only the type store, which only grows (#4389), and enters at the caller's world, in a frame with no handler open.
 
 | Lemma | What it says |
 |---|---|
-| `untyped`, `TypesOnly`, `typesonly-store`, `typesonly-trans`, `typesonly-world` | The machine with its type store emptied; from `m` to `n` only the type store changed, as putting an interned store in place does; it keeps the frame's world. |
+| `untyped`, `TypesOnly`, `typesonly-refl`, `typesonly-eq`, `typesonly-store`, `typesonly-trans`, `typesonly-world` | The machine with its type store emptied; from `m` to `n` only the type store changed, and only grew (`TypesGrew`), as putting a grown store in place does; it keeps the frame's world. |
+| `prefixb`, `prefixb-prefix`, `prefix-prefixb`, `dispatch_type-prefix`, `statics_at-prefix`, `meet_all-prefix`, `ambiguity-prefix`, `apply_a`, `apply-grew` | What `s_apply` interns on a function's call keeps every handle (#4389): the call type, its entry's static parameters (types' `Lemmas/Growing`, dispatch's `static_slots-prefix`), an ambiguity's intersection. `prefixb` decides `Prefix`, so `grind` carries it through `s_apply`'s cases. |
 | `CalledAt`, `CallEnd`, `callend-of`, `callend-shift`, `callend-cond`, `callend-bind` | A call's result from `m`: `TypesOnly`, nothing asked, a body entered at `m`'s world; built from its forms, through a branch, after reads. |
 | `apply-fn`, `probe-types`, `s_fn-fn`, `user-call-fn`, `call-fn` | Dispatch's call of a function (`s_apply`, `s_fn`), and a call of Main's global that reads one whose declaration no builtin has (`op_decl` false), end so. |
 | `bound_reading`, `bound_readings`, `reads-defined`, `reads-typesonly` | Readings of bindings alone (no lookup) find the same in processes with the same `defined`, so a call that only interns types, grows the heap or tells keeps a mark's readings. |
@@ -494,8 +495,8 @@ with it.
 | `statics_at-rn`, `too_new-rn`, `scored_entry-rn`, `scored-rn`, `closest-rn`, `inst_error-rn`, `open_any-rn`, `open_by_any-rn`, `open_reached-rn`, `dispatch_type-rn`, `probe-rn` | Layer A2b: what a call step reads of the table at the frame's version, at `σ w` over the renamed table, is the read at `w` (with dispatch's `dispatch-rn`): the static parameters, the `MethodError`'s candidates and their "too new" note (`mono-ltb`); the open-type tests read signatures only. |
 | `rn_od`, `with_store-rn`, `convert_h-rn`, `convert_of-rn`, `convert_only-rn`, `named_new-rn`, `convert_one-rn`, `partial_then-rn`, `named_with-rn`, `partial_typed-rn`, `partial_new-rn`, `no_method_ctor-rn`, `bare_ctor-rn` | A type called with no method bodies (`bare_ctor`) at `σ w` over the renamed definitions gives what it gives at `w`, the definitions after it renamed (`rn_od`); the conversions it falls back on carry the table untouched. |
 | `rn_l`, `rn_out`, `md_too_new-rn`, `fresh_or-rn`, `main_from-rn`, `base_from-rn`, `user_from-rn`, `module_from-rn`, `module_get_at-rn`, `md_global_at-rn`, `getglobal_m-rn`; `read_global-rn`, `read_base-rn`, `read_user-rn`, `unheld_base-fix`, `read-rn` | Layer A2c: a partition read at `σ v` of the renamed bindings, Main's, Base's, Core's or a user module's (and `getglobal`), is the read at `v`, its outcome renamed (`rn_out`): only a "may be too new" `UndefVarError` carries the read's version. So is an operand's read on the renamed machine (`read-rn`, for layer A3). |
-| `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offer-rn`, `offers_go-rn`, `offers-rn`, `offered-rn`, `const_is_base-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
-| `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
+| `look_of-rn`, `user_at-rn`, `base_read-rn`, `base_seen-rn`, `base_lacks-rn`, `core_sub_from-rn`, `core_read-rn`, `import_read-rn`, `imp_value-rn`, `main_found-rn`, `offers-rn`, `offers_now-rn`, `offered-rn`, `offers_base-rn`, `ambiguous-rn`, `used_read-rn`, `seen_found-rn`, `bare_seen_found-rn`, `from_main-rn`, `user_found-rn`; #3812's `main_defined-rn`, `bare_defined-rn`, `kind_const-rn`, `main_const-rn`, `bare_const-rn`, `via_using-rn`, `sys_lacks-rn`, `sure-rn`, `module_defined-rn`, `module_const-rn`, `isdefined_m-rn`, `isdefinedglobal_m-rn`, `isconst_m-rn` | The reads below `too_new`, and `isdefined` and `isconst` at the caller's version, are the same on the renamed inputs. |
+| `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `from_main-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
 | `map-fixed`, `rn_last-id`, `rn_range-id`, `rn_entry-id`, `rn_table-id`, `rn_part-id`, `rn_global-id`, `rn_globals-id`, `rn_module-id`, `rn_defs-id`, `rn_seals-id`, `rn_store-id`, `rn-id`, `rn_scope-id`, `rn_exc-id`, `rn_out-id` | **The identity renames nothing** (#3540 B4, the trees, part 2): a law of a renamed run, at `λ x. x`, is a law of the run itself. |
 | `win_ids-rn`, `own_at-rn`, `all_own-rn`, `win_own-rn`, `am_beaten-rn`, `unbeaten-rn`, `candidate-rn`, `candidates-rn`, `sigs_of-rn`, `ambiguity-rn` | A call's other reads of the renamed table and seals (`Unheld`'s, `Ambiguity`'s, for layer A3) are the same. |
 
@@ -733,8 +734,9 @@ A reading of a global (`read_global`; an assignment can end a `read_function`) s
 | `PastAt`, `ListPast`, `cover`, `Alike` | At a version, a name's covering partition is the same in both lists: the same first world and a kind that `same_part` can't tell from it. |
 | `Past`, `Forward`, `forward-refl`, `forward-trans` | At each version that the first process had, a name of Main or of a module it had is in the second where it was; a change that makes such a process, a preorder. |
 | `write-fwd`, `module_set_kind-fwd`, `module_define_const-fwd`, `module_declare-fwd`, `module_assign-fwd`, `new_module-fwd`, `new_root-fwd`, `append-fwd` | Each writer of a binding is such a change, and so are a module made and an event told. |
-| `Quiet`, `Kept`, `SameRec` | No `using`, no `export` and no change of Base's own bindings between the two. |
-| `settled` | Where a read ends at `r` at a version of the first process, it ends there in the second, or the name has a partition made since that rc2 backdates to that version, and the read is refused (R4126). |
+| `Quiet`, `Kept`, `SameRec` | No `using`, no `export`, no change of Base's own bindings and no module made in Core between the two. |
+| `settled` | Where a read ends at `r` at a version of the first process, it ends there in the second, or it is refused (`Refuses`). |
+| `Refuses`, `refuses-main` | The name's own binding, or one that a used module offers or passes on, was made since and rc2 backdates it to that version; Main's read is then refused (R4126). |
 
 ## Exported lemmas (`lemmas/GlobalRun.antt`, `lemmas/LaterRun.antt`, #4386)
 
@@ -769,7 +771,7 @@ ends in `unsupported`.
 |---|---|
 | `program-stays`, `statement-stays` (`Unread`) | **A program's statements leave `x`**, through any binding whose replies hold no module, each statement with the bodies that lowering has made so far. cli's `base-stays` is this from Base's process, through the binary's binding. |
 | `process-fit`, `clean-fit`, `spares-holders` | From the check to the walk: a valid process and a valid code that pass it are valid with no module, and none of `holders` is a builtin's name. |
-| `Stays` (`OneName`) | What is left as it was: the binding of `x` in each module but Base, partitions and value, and what each module offers. |
+| `Stays` (`OneName`) | What is left as it was: the binding of `x` in each module but Base, partitions and value, and what the modules in use offer of it, unless one of them passes on another name as `x` (`import A: y as x`; `Sources` in `BindingRules`), which the run may set. |
 | `run-stays`, `name-stays` | A body's run, and a statement at top level, all clean. |
 | `never-entered` (`NeverEntered`) | **A run that never enters a body doesn't depend on it**: for any set of bodies, through any binding, a run with those bodies shut that doesn't end in `unsupported` is the run with the real ones, process and binding included. `never-entered-machine` is the same of the machine's run. |
 | `top-free` (`Declaring`), `top-stays` (`Unread`) | A statement at top level that may declare other names, over clean bodies: a relation that each kind of statement keeps holds of the run. Its places that hold a module are read by the declaration alone (`Wiped`: a run doesn't see a place that its code doesn't read). |
@@ -818,6 +820,18 @@ monoid action (`cn_value-id`, `cn_value-then`).
 | `same-cn`, `same-cn-back` | So `===` holds of the two renamed exactly when it holds of the two. |
 | `egal-identical`, `egal-cn` | A call of the builtin `===` on two values answers by `identical`, refusing none, so it answers alike on the two renamed. |
 | `injective-of` | The converse: a map that keeps every answer of `===` is injective. |
+
+## Exported lemmas (`lemmas/Ranges.antt`, #4068)
+
+What a range's slices and ends hold, counted in the integers: `Rattle.eval.specs.Lemmas.Ranges`. `length` of a range is a
+word that wraps, so no spec may use it as a count; `b.range_count` is the count.
+
+| Lemma | Says |
+|---|---|
+| `range_count-signed` | The count of a range that isn't empty is `last - first + 1` of its signed ends. |
+| `cut-count` | A range that `first(r, m)` or `last(r, m)` answers has `min(m, count of r)` elements. |
+| `slice-count`, `empty-slice` | `r[c:d]` has `d - c + 1` elements if the length of `r` is an `Int64`, and none for an empty `c:d`. |
+| `first-starts`, `last-ends` | A slice from position 1 starts where `r` does, and one to the last position ends where `r` does. |
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
@@ -922,7 +936,8 @@ error too.
     gives its operation (no earlier entry shadows it), it prints nothing unless
     marked, and `tuple`, `print` and `println` never throw. Three planted bugs were refused (`print`
     marked as printing nothing, `length` as never throwing, an alias given another operation).
-    `first(r, n)` and `last(r, n)` of a range are ranges, and `v[]` and `v[i, j, ...]` take
+    `first(r, n)` and `last(r, n)` of a range are ranges, or an `OverflowError` where the length of `r` is no
+    `Int64` (#4068: `length_overflow`, `range_slice`), and `v[]` and `v[i, j, ...]` take
     trailing `1` indices as Julia's arrays do (#405: `end_two`, `cut`, `index_many`, `all_int`,
     `all_one`, `all_integer`); five planted bugs were refused, and 35 hand-picked programs agree with
     Julia 1.14.
