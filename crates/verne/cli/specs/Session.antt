@@ -42,6 +42,7 @@ use Rattle.cli.specs.Lines as ln
 from Rattle.base.specs use Value, Exception, nothing, str, str_of, refused, ok, thrown, error_exception, undef_var_error, too_new_scope, too_new_shown
 use Rattle.eval.specs.Store as st
 from native.Bool use leb
+from Rattle.eval.specs.EvalIr use Machine, State as MState
 
 -- verne's own error line, and status 1.
 abbrev pub fail : List ℕ → List Effect
@@ -478,3 +479,170 @@ left fa s (some st) = left_of fa s st
 -- had from `h0` to `h`, and what was left to do, `l`, is `t`, then what is left, `l2`.
 abbrev pub Gave : {H : Type 0} → (H → Effect → H) → H → H → List Effect → List Effect → Type 0
 Gave f h0 h l l2 = (t : List Effect) × (h ≡ foldl f h0 t) × (l ≡ t ++ l2)
+
+-- ---- Through a host (#3686, option B of #3370)
+--
+-- The session above runs each program through a foreign binding alone (`rnw.whole_in_w`, lowering's `kept`
+-- host), every event left in the trace and listed. Here it runs through any of lowering's hosts (`rnw.Host`),
+-- one told each event as it is made included, and gives the host's state at its end with what it lists
+-- (`Out`): a told effect lives in the host's state, not in the list. At a foreign binding alone (`alone`)
+-- it is the session above, with the same list (`proofs/Alone.antt`).
+
+-- A session's host: lowering's host (its foreign binding's replies, and what it hears where lowering hands
+-- events on), how its state is pointed at the file a program runs in (a told binding renders a run's events
+-- against the file's names), and what it does with the effects the session itself makes (its end's report,
+-- and events left in a trace): the ones it lists, and its state after.
+pub record Host (S : Type 0) : Type 0 where
+  pub lower : rnw.Host S
+  pub at : File → S → S
+  pub emit : List Effect → S → List Effect × S
+
+-- What a session does through a host: the effects it lists, and the host's state at its end.
+abbrev pub Out : Type 0 → Type 0
+Out S = List Effect × S
+
+-- A foreign binding alone (lowering's `kept`): it hears nothing, needs no file, and every effect is listed.
+abbrev pub alone : {S : Type 0} → fx.Answer S → Host S
+alone fa = record { lower = rnw.kept fa; at = λ f s. s; emit = λ es s. (es, s) }
+
+-- Its foreign binding's replies.
+abbrev pub answer_h : {S : Type 0} → Host S → fx.Answer S
+answer_h H = (Host.lower H).0.0
+
+-- Effects `es` given to the host from state `s`, then what follows from its state after.
+abbrev pub then_h : {S : Type 0} → Host S → List Effect → S → (S → Out S) → Out S
+then_h H es s k = ((Host.emit H es s).0 ++ (k (Host.emit H es s).1).0, (k (Host.emit H es s).1).1)
+
+-- Effects `es` given to the host from state `s`, the session's end.
+abbrev pub end_h : {S : Type 0} → Host S → List Effect → S → Out S
+end_h H es s = Host.emit H es s
+
+-- `Next` through a host.
+abbrev pub NextH : Type 0 → Type 0
+NextH S = S → File → List Waiting → rn.Until → Out S
+
+-- `on_w` through a host.
+abbrev pub on_h : {S : Type 0} → NextH S → File → List Waiting → rnw.UntilW S → Out S
+on_h go f ws u = go u.1 f ws u.0
+
+-- `back_in` through a host: the program goes on with the host pointed at the file waiting.
+abbrev pub back_in_h : {S : Type 0} → Host S → NextH S → S → Waiting → List Waiting → Value → Process → Out S
+back_in_h H go s w ws v q = elim (Waiting.pkg w) [
+  | none ↦ on_h go (Waiting.file w) ws (rnw.go_h (Host.lower H) true fuel v (Waiting.k w) (Waiting.es w) (Waiting.rest w) q (Host.at H (Waiting.file w) s))
+  | some n ↦ elim (pr.package_module q n) [
+      | some j ↦ on_h go (Waiting.file w) ws
+          (rnw.go_h (Host.lower H) true fuel v (Waiting.k w) (Waiting.es w) (Waiting.rest w) (pr.set_current (Waiting.cur w) q) (Host.at H (Waiting.file w) s))
+      | none ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (error_exception (not_defined n)))) (Waiting.k w)) s
+    ]
+]
+
+-- `ended` through a host.
+abbrev pub ended_h : {S : Type 0} → Host S → NextH S → S → File → List Waiting → Ending → Process → ℕ → Out S
+ended_h H go s f [] e q k = end_h H (report_in f [] e k) s
+ended_h H go s f (w ∷ ws) e q k = elim (value_of e) [
+  | some v ↦ back_in_h H go s w ws v q
+  | none ↦ end_h H (report_in f (w ∷ ws) e k) s
+]
+
+-- `ended_shown` through a host: the ending shown by its foreign binding's numbers (`world_shown`).
+abbrev pub ended_shown_h : {S : Type 0} → Host S → NextH S → S → File → List Waiting → Ending → Process → ℕ → Out S
+ended_shown_h H go s f ws e q k =
+  ended_h H go (world_shown (answer_h H) s (st.newest q) e).1 f ws (world_shown (answer_h H) s (st.newest q) e).0 q k
+
+-- `entered` through a host: the file's program begun with the host pointed at it.
+abbrev pub entered_h : {S : Type 0} → Host S → NextH S → S → List ℕ → List ℕ → List ℕ → List Waiting → Process → Out S
+entered_h H go s lib full src ws p =
+  cond (leb 1152921504606846976 (length src)) (end_h H (report_at full full src ws too_large none) s)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ end_h H (report_at full full src ws syntax_error (Prepared.error (prepared src))) s
+      | some x ↦
+          let g : File = record { full = full; sh = full; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+            error = Prepared.error (prepared src); lib = lib } in
+          on_h go g ws (rnw.go_rest_h (Host.lower H) true fuel nothing 0 (a.spine (with_file full src x)).1 p (Host.at H g s))
+    ])
+
+-- `served` through a host: the request asked of its foreign binding.
+abbrev pub served_h : {S : Type 0} → Host S → NextH S → S → Waiting → List Waiting → List ℕ → Process → Out S
+served_h H go s w ws full p =
+  let r = answer_h H s (fx.call (read_request full)) in
+  elim (fx.outcome_of (read_request full) r.0) [
+    | thrown x ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (unread (Waiting.pkg w) x))) (Waiting.k w)) r.1
+    | ok v ↦ elim (str_of v) [
+        | none ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (refused 100))) (Waiting.k w)) r.1
+        | some src ↦ entered_h H go r.1 (File.lib (Waiting.file w)) full src (w ∷ ws) p
+      ]
+  ]
+
+-- `on_until` through a host: what is left in the process's trace given to it first.
+abbrev pub on_until_h : {S : Type 0} → Host S → NextH S → S → File → List Waiting → rn.Until → Out S
+on_until_h H go s f ws (rn.ran_to x q k) =
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace q)) s (λ t. ended_shown_h H go t f ws (ending_at (File.broken f) x) (pr.quiet_p q) k)
+on_until_h H go s f ws (rn.asks l v k es rest p) =
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace p)) s
+    (λ t. served_h H go t (waiting_for f l k es rest p) ws (load_path f l) (load_process l (pr.quiet_p p)))
+
+-- `loaded` through a host.
+abbrev pub loaded_h : {S : Type 0} → Host S → ℕ → S → File → List Waiting → rn.Until → Out S
+loaded_h H zero s f ws u = on_until_h H (λ s2 f2 ws2 u2. end_h H too_many s2) s f ws u
+loaded_h H (suc b) s f ws u = on_until_h H (λ s2 f2 ws2 u2. loaded_h H b s2 f2 ws2 u2) s f ws u
+
+-- `next` through a host.
+abbrev pub next_h : {S : Type 0} → Host S → ℕ → NextH S
+next_h H zero = λ s2 f2 ws2 u2. end_h H too_many s2
+next_h H (suc b) = λ s2 f2 ws2 u2. loaded_h H b s2 f2 ws2 u2
+
+-- `ran` through a host.
+abbrev pub ran_h : {S : Type 0} → Host S → S → List ℕ → List ℕ → List ℕ → List ℕ → Out S
+ran_h H s lib full sh src =
+  cond (leb 1152921504606846976 (length src)) (end_h H (report_at full sh src [] too_large none) s)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ end_h H (report_at full sh src [] syntax_error (Prepared.error (prepared src))) s
+      | some x ↦
+          let g : File = record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+            error = Prepared.error (prepared src); lib = lib } in
+          on_h (loaded_h H budget) g [] (rnw.go_rest_h (Host.lower H) true fuel nothing 0 (a.spine (with_file full src x)).1 base_process (Host.at H g s))
+    ])
+
+-- `ran_read` through a host.
+abbrev pub ran_read_h : {S : Type 0} → Host S → S → List ℕ → List ℕ → List ℕ → Option (List ℕ) → Out S
+ran_read_h H s lib full sh read = elim read [ | none ↦ end_h H (fail (bytes "can't read the file")) s | some src ↦ ran_h H s lib full sh src ]
+
+-- `session_at` through a host.
+abbrev pub session_at_h : {S : Type 0} → Host S → S → List ℕ → ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → Out S
+session_at_h H s lib k args cwd tags read =
+    cond (not (ltb k (length args))) (end_h H (fail usage) s)
+      (cond (not (valid_text (get_or args k []))) (end_h H (fail (bytes "the path isn't UTF-8")) s)
+        (elim (resolve cwd (get_or args k [])) [
+          | none ↦ end_h H (fail (bytes "can't find the working directory")) s
+          | some full ↦ ran_read_h H s lib full (shown tags full) read
+        ]))
+
+-- `session` through a host.
+abbrev pub session_h : {S : Type 0} → Host S → S → List ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → Out S
+session_h H s lib args cwd tags read =
+    cond (ltb (length args) 1) (end_h H (Exit 2 ∷ []) s)
+      (cond (is_help (get_or args 1 [])) (end_h H (Write 1 help ∷ Exit 0 ∷ []) s)
+        (session_at_h H s lib (file_at args) args cwd tags read))
+
+-- The process a paused program is in: its own between statements, its machine's inside one.
+abbrev pub now_process : rn.Now → Process
+now_process (rn.between p) = p
+now_process (rn.inside i) = Machine.process (MState.m (rn.Inside.state i))
+
+-- A paused program in file `f`, from the host's state `s`: what is in its trace handed on to the host, as
+-- lowering's telling entry does before it goes on (`run.rt`'s `advance_told`), what the host left there
+-- given to it, then what the program has left, quiet, through the host.
+abbrev pub resumed_h : {S : Type 0} → Host S → NextH S → File → List Waiting → rn.Running → S → Out S
+resumed_h H go f ws r s =
+  let h = (Host.lower H).1 s (rnw.trace_of r) (now_process (rn.Running.now r)) in
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace h.1)) h.0 (λ t. on_h go f ws (rnw.whole_in_h (Host.lower H) (rnw.quieted r) t))
+
+-- `left_of` through a host: a running program's from the host pointed at its file.
+abbrev pub left_of_h : {S : Type 0} → Host S → S → Stage → Out S
+left_of_h H s (live l) = resumed_h H (loaded_h H (Live.budget l)) (Live.file l) (Live.outer l) (Live.running l) (Host.at H (Live.file l) s)
+left_of_h H s (asking q) = served_h H (next_h H (Asking.budget q)) s (Asking.here q) (Asking.outer q) (Asking.full q) (Asking.process q)
+left_of_h H s (last es) = end_h H es s
+
+abbrev pub left_h : {S : Type 0} → Host S → S → Option Stage → Out S
+left_h H s none = ([], s)
+left_h H s (some x) = left_of_h H s x
