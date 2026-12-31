@@ -21,4 +21,7 @@ What `passes` claims, and how each claim stands (#369; the format is `tools/type
 | `passes.optimize-none` | with no transform on, the optimizer and `prepare` change no statement (`optimize-none`, then `prepare-code`) | proved: `prepare-code` | `passes.manager` |
 | `passes.apply-drops` | a fact a transform doesn't preserve is gone after its step | proved: `apply-drops` | `passes.manager` |
 | `passes.prepare-planned` | `prepare` computes nothing under the reference profile and only the tail positions with tail calls on | checked: `prepare_runs_only_what_is_planned` | `passes.manager` |
+| `passes.unused` | `drop_unused`, on the main code and every method body, and then any facts kept, keeps what a program does: eval's `Passes`, for every process, host, depth and fuel | proved: `unused-passes` | `passes.in-place` |
+| `passes.in-place` | any edit that keeps the number of statements, and at each place leaves a statement that reads no blanked place or puts one silent statement for another whose value nobody reads, keeps what a program does | proved: `in-place-passes` | `passes.wiped` |
+| `passes.wiped` | a statement that reads none of the frame's places `d` does the same whatever they hold | proved: `blind-step_with` | |
 | `passes.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a test); a caller's proof uses both | proved: `marks` | |
