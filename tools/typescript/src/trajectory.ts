@@ -59,7 +59,8 @@ export const PLAN_LOG = 1340;
  * fallback for an issue whose type isn't set. */
 export const LOG_TYPE = "Log", UPSTREAM_TYPE = "Upstream report";
 export const LOGS = new Set([39, 246, PLAN_LOG]);
-export const UPSTREAM: Record<string, string> = { "upstream-julia": "julia", "upstream-rattle": "rattle" };
+/** Our own repaired build of Julia (`patched-julia`) is listed with Julia. */
+export const UPSTREAM: Record<string, string> = { "upstream-julia": "julia", "patched-julia": "julia", "upstream-rattle": "rattle" };
 export const SHOWN_LABELS = ["decision", "epic", "bug", "parsimony", "proof-debt", "findability"];
 
 /** What the tool reads from outside: `gh` with arguments and its JSON answer, the schedule's GitHub
@@ -148,7 +149,7 @@ export function isLog(issue: { number: number; issueType?: { name?: string | nul
 }
 
 /** Which upstream an issue reports against ("julia" or "rattle"), or null if it isn't an upstream
- * report: type Upstream report, or with no type, an `upstream-*` label. The label says which; a report
+ * report: type Upstream report, or with no type, a label of `UPSTREAM`. The label says which; a report
  * with no such label counts as Julia's. */
 export function upstreamOf(issue: { issueType?: { name?: string | null } | null; type?: string | null }, labels: string[]): string | null {
   const which = labels.filter(l => l in UPSTREAM).map(l => UPSTREAM[l]!);

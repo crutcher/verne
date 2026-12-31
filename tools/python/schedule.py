@@ -1656,10 +1656,11 @@ def claim_state(row):
     return None
 
 
-# Issue types that are never queue work (docs/PLANNING.md): reports against Julia or Rattle, kept in
-# their own view, and standing logs. With no type set, the upstream labels say the same.
+# Issue types that are never queue work (docs/PLANNING.md): reports against Julia, Rattle or our
+# repaired build of Julia, kept in their own view, and standing logs. With no type set, the labels say
+# the same.
 NOT_WORK_TYPES = ("Upstream report", "Log")
-UPSTREAM_LABELS = ("upstream-julia", "upstream-rattle")
+UPSTREAM_LABELS = ("upstream-julia", "upstream-rattle", "patched-julia")
 
 
 def not_work(row):
