@@ -22,6 +22,7 @@ from Rattle.base.specs use Value, Values, vnil, vcons, Outcome, ok, thrown, refu
 from Rattle.types.types use Node, Nominal, Decl, Param, Ty, builtins-TYPENAME_NAMEDTUPLE
 from Rattle.types.types use builtins-NUMBER, builtins-INTEGER, builtins-ABSTRACTSTRING
 from Rattle.types.specs use nominal_le
+use Rattle.types.specs.Atoms as sa
 from Rattle.base.specs use ref
 use Rattle.types.specs.Show as tshow
 use Rattle.types.specs.Flags as fl
@@ -393,26 +394,81 @@ promoting ds o ws = (ops.num_op o && own_in ds builtins-NUMBER ws && not (same_k
   || (ops.is_string o && own_in ds builtins-INTEGER ws)
   || (not (ops.core_op o) && held_in ds builtins-ABSTRACTSTRING ws)
 
+-- ---- `==` of two types (#4069): 1.14's `jl_types_equal`, whether each is a subtype of the other
+
+-- Two closed types can be equal and have different handles: `Tuple{Union{Int,Bool}}` and
+-- `Union{Tuple{Int},Tuple{Bool}}`. `b.equal` compares handles, and has no store to ask for more. So `==` gets its
+-- second argument with each type written as its first writes it: one that equals the type at the same place there
+-- becomes that type (`sa.teq`, the type system's own equality). `Lemmas.TypeEquality` says what `==` then answers.
+
+-- Whether a value holds a type, itself or inside a tuple or an instance. Without one there is nothing to rewrite.
+abbrev mutual
+  pub has_type : Value → Bool
+  has_type (typ t n) = true
+  has_type (tuple xs) = any_type xs
+  has_type (instance d n t) = has_type t
+  has_type other = false
+  pub any_type : Values → Bool
+  any_type vnil = false
+  any_type (vcons x xs) = has_type x || any_type xs
+
+-- Whether any of the values holds one.
+abbrev pub type_in : List Value → Bool
+type_in [] = false
+type_in (v ∷ vs) = has_type v || type_in vs
+
+-- `y` with its closed types written as `x` writes them, at the same places: through tuples and NamedTuples, whose
+-- `==` compares their elements, and not into a program's struct, whose `==` is `===`.
+abbrev mutual
+  pub align : List Node → List Decl → Value → Value → Value
+  align st ds (typ (ty_a a) n) (typ (ty_a b) m) = cond (sa.teq st ds a b) (typ (ty_a a) n) (typ (ty_a b) m)
+  align st ds (tuple xs) (tuple ys) = tuple (aligns st ds xs ys)
+  align st ds (instance d n t) (instance e m u) = cond (is_named ds d && is_named ds e) (instance e m (align st ds t u)) (instance e m u)
+  align st ds x y = y
+  pub aligns : List Node → List Decl → Values → Values → Values
+  aligns st ds (vcons x xs) (vcons y ys) = vcons (align st ds x y) (aligns st ds xs ys)
+  aligns st ds xs ys = ys
+
+-- Each of a list's values by `align`.
+abbrev pub align_l : List Node → List Decl → List Value → List Value → List Value
+align_l st ds (x ∷ xs) (y ∷ ys) = align st ds x y ∷ align_l st ds xs ys
+align_l st ds xs ys = ys
+
+-- The arguments of builtin operation `o` as it is given them: `==`'s, aligned; any other's as they are.
+abbrev pub align_two : List Node → List Decl → List Value → List Value
+align_two st ds (x ∷ y ∷ []) = cond (has_type x) (x ∷ align st ds x y ∷ []) (x ∷ y ∷ [])
+align_two st ds other = other
+
+abbrev pub aligned : List Node → List Decl → ℕ → List Value → List Value
+aligned st ds o ws = cond (ops.is_eq o) (align_two st ds ws) ws
+
 -- Builtin `n` called on `ws` in store `st` and declarations `ds` (#2044), as every evaluator runs one
 -- that is no process operation (`rf.run_builtin_at`): one that prints, on the arguments' views
 -- (`shown_call`, a name refused R4607); else a NamedTuple's own operation, or the guard's refusal
--- (`named_call`), printing nothing; else `b.call_full`, printing `b.printed`. Shut, so that a proof about a
--- call on values it doesn't know (`reval`'s `iter_r`) meets one unknown, as it met `b.call_full`; a proof
--- that computes a call opens both (`Check.antt`'s rows).
+-- (`named_call`), printing nothing; else `b.call_full`, printing `b.printed`.
 -- A `bitcast` to a `Ptr{U}` that needs no binding, a pointer retyped or `C_NULL` (#3380 K3,
 -- `Pointers.cast_to`), is answered before Core's: Core's has no store to say which `Ptr{U}` a type is.
 abbrev pub ptr_cast : List Node → List Decl → ℕ → List Value → Option Outcome
 ptr_cast st ds o ws = cond (ops.is_bitcast o) (ptrs.cast_to st ds ws) none
 
-unfoldable pub call_full : List Node → List Decl → List ℕ → List Value → Outcome
-call_full st ds n ws = cond (promoting ds (b.op_of n) ws) (thrown (refused 4609)) (cond (shown_call ds (b.op_of n) ws)
+abbrev pub plain_call : List Node → List Decl → List ℕ → List Value → Outcome
+plain_call st ds n ws = cond (promoting ds (b.op_of n) ws) (thrown (refused 4609)) (cond (shown_call ds (b.op_of n) ws)
   (elim (views_l st ds ws) [ | some ys ↦ b.call_full n ys | none ↦ thrown (refused 4607) ])
   (elim (named_call ds (b.op_of n) ws) [ | some r ↦ r | none ↦ elim (ptr_cast st ds (b.op_of n) ws) [ | some r ↦ r | none ↦ b.call_full n ws ] ]))
 
-unfoldable pub printed : List Node → List Decl → List ℕ → List Value → List ℕ
-printed st ds n ws = cond (promoting ds (b.op_of n) ws) [] (cond (shown_call ds (b.op_of n) ws)
+-- Every call of a builtin, `==`'s with its arguments `aligned` (#4069). Shut, so that a proof about a call on values
+-- it doesn't know (`reval`'s `iter_r`) meets one unknown, as it met `b.call_full`; a proof that computes a call opens
+-- both (`Check.antt`'s rows).
+unfoldable pub call_full : List Node → List Decl → List ℕ → List Value → Outcome
+call_full st ds n ws = plain_call st ds n (aligned st ds (b.op_of n) ws)
+
+abbrev pub plain_printed : List Node → List Decl → List ℕ → List Value → List ℕ
+plain_printed st ds n ws = cond (promoting ds (b.op_of n) ws) [] (cond (shown_call ds (b.op_of n) ws)
   (elim (views_l st ds ws) [ | some ys ↦ b.printed n ys | none ↦ [] ])
   (elim (named_call ds (b.op_of n) ws) [ | some r ↦ [] | none ↦ elim (ptr_cast st ds (b.op_of n) ws) [ | some r ↦ [] | none ↦ b.printed n ws ] ]))
+
+unfoldable pub printed : List Node → List Decl → List ℕ → List Value → List ℕ
+printed st ds n ws = plain_printed st ds n (aligned st ds (b.op_of n) ws)
 
 -- Whether a type's node is a NamedTuple's.
 abbrev pub named_at : List Decl → Option Node → Bool
