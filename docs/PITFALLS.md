@@ -43,6 +43,10 @@ belongs to.
 - **The parser marks a tombstone trivia,** over a dotted operator's `.` (`a .== b`), with the
   operator under it. A walk over the green nodes that drops trivia first drops the operator too:
   check for a tombstone first, whose children stand in its place (`syntax_treeform`, #755).
+- **A call's `parameters` block comes first in `Expr`, not last.** `f(x; k = 1)` is
+  `(call f (parameters (kw k 1)) x)`: ast's `reorder` (JuliaSyntax's `_reorder_parameters!`) moves the
+  block next to the callee, unlike the green tree and JuliaLowering's `argl[end]`. A keyword-only test
+  such as `h(; k = 1)` can't tell the two apart (spill 093).
 
 ## Proofs and tactics
 
@@ -119,7 +123,11 @@ belongs to.
   clauses too.
 - **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
 - **A file left out of the build passes silently:** a new proofs file needs its `pub mod` in
-  `proofs/Lib.antt`.
+  `proofs/Lib.antt`. Its importer then reports it as an "import cycle". Proof modules import one
+  another as `Rattle.CRATE.crate.proofs.X`, and `unfolding Sound` from another module needs `Sound`
+  declared `unfoldable pub` (spills 065, 073).
+- **`as` is reserved in AnTT:** a spec variable named `as` fails with "no `=` before `as`", and every
+  module that imports the spec reports an error after it (spill 073).
 - **`grind` can't conclude that a product is zero only when a factor is.** Split on the factor and use
   `mul-pos`.
 - **`grind_qf` has a step limit.** On a bit pattern with large constants, spell out the fields:
@@ -222,6 +230,11 @@ belongs to.
   `#[unconfined]` and its only caller has one: `goal metadata-effects: DoesNoOther (… (is_dir-allows …))`
   is the sign (#2967, the verne binary's `is_dir`). Add `("NAME", unrestricted)` in the list's order,
   and name it in `limits.ts`' `HOSTS` too.
+- **A public function named like a module row takes that row's allowance.** A crate's
+  `specs/Allows.antt` keys its rows by path, so a root function named `tests` falls under the
+  `("tests", unrestricted)` row that is meant for the test module. Its callers then can't prove they do
+  nothing else (`goal tests-effects: DoesNoOther (tests-allows …)`). `semantics`' test-runner profile is
+  `testing()` for this reason (#1251). Don't name a public function after a module that has a row.
 
 ## Macros and tests
 
@@ -276,6 +289,12 @@ belongs to.
 - **Under `#![never_panics]`, a test's `assert!` is a goal:** give the test `panics_only_if { ⊤ }`, or
   check with `expect_that_io!`, which records and doesn't abort (or move the test to the runner, #943). A `Property::holds` can't take the clause
   (an impl can't add one), so what it calls mustn't panic.
+- **A `run/*.out` starts with Verne's status line, not with what Julia printed.** Each
+  `tests/conformance/run/X.out` is `ok` (or the error's line), then the warnings, then the output
+  (`run_check`'s `run_text`); an `unsupported/X.refused` is that line with its `[R…]` code. A file
+  written from `julia_probe.sh`'s stdout fails as "verne gives: ok …" beside text that looks the
+  same. Write expectations with `tests/conformance/regenerate.sh` (under `tools/shell/probe.sh`),
+  never by hand (eleven spills, 064 to 201).
 
 ## Crates and the build
 
@@ -313,6 +332,13 @@ belongs to.
   made lowering's `reval_agrees_with_lowered_code` fail as "ran out of room" (exit 133, a stack
   overflow; #642). Box a new variant's large payload (a `Box`'s model is its content, so the spec
   doesn't change; the derived equality's `NAME-fields` then has one field for it).
+- **`//crates/verne/cli` doesn't build the `verne` binary, and a driver package has no default
+  target.** The binary is `//crates/verne/cli/verne`; the drivers are
+  `//crates/verne/{eval,lower}/driver:{eval,lower}_driver_unproved`. Building the package leaves the
+  old binary in `bazel-bin`, which answers with retired codes, or shows up as difftest's "the
+  operation tables are out of step". `layer_check.sh` builds the binary (#3531); by hand, build the
+  target, check its time, and read `quiet.sh`'s last line, not a `| tail` of a background run
+  (spills 109, 137, 140, 165, 167, 176, 183, 196).
 
 ## Workflow
 
@@ -396,6 +422,9 @@ belongs to.
   rewrote their actuals, and the merge would have closed them all. Write "listed for closing:", or
   name the issues without the keyword. `handoff.sh` now stops on a closing reference that the title
   doesn't name, nor a parent of it (#2340); `--yes` goes on when each one is meant.
+- **A PR title names only the issues it works on.** `handoff.sh` posts a hand-off and records
+  actuals on every open issue the title names: "#2079's last edges wait on #2671" handed off #2671.
+  Name other issues in the body (spill 075).
 
 ## Many agents at once
 
@@ -489,6 +518,11 @@ a sibling layer, so the rule is what to do before handing off.
   change made to that file meanwhile is lost in the merge or has to be made twice.
   `gh pr list --search "FILENAME in:title,body"` before claiming; put the change after the port, as
   a follow-up issue that names it (#1930 did).
+- **A record or tuple that grows a component breaks siblings with no textual conflict.** Loops as
+  triples, `Matches`' ninth part and a leading `List Seal` argument each broke other layers' `.N`
+  indexes and call shapes after clean merges (spills 090, 101, 146, 159 to 163). Make a context that
+  layers extend a `record` with named fields. After rebasing over such a change, find the old
+  shape's users with `where.ts NAME`, and grep the batch's added lines before building.
 
 ## Shell
 
@@ -524,6 +558,11 @@ a sibling layer, so the rule is what to do before handing off.
   Since #1390 a hook, `tools/shell/guard_pkill.sh`, refuses such a Bash call and names `stop.sh`. It
   reads the command's text, so a heredoc or quoted string that spells a kill command after `;`, `|`
   or a backtick is refused too: write that text with a file tool and pass the file.
+- **`awk … > f.tmp && mv f.tmp f` drops the file's mode.** It cost `presubmit.sh` its `+x` (B101,
+  "Permission denied"). Write back with `cat f.tmp > f`, and check `git diff --summary` for "mode
+  change" (spill 116).
+- **Run scratch Python with `python3 -I`.** Another agent's `bisect.py` in a shared scratch folder
+  shadowed the standard library (spill 170).
 
 ## Julia oracles
 
@@ -617,10 +656,7 @@ a sibling layer, so the rule is what to do before handing off.
   and prove it equal to the library's once (`modify-is-ix`), then state its laws through that. The same
   contract broke again when syntax's `proofs/Lib.antt` dropped its own `leaf_span-append` (in its default
   ruleset) for `Leaves`' copy of the same statement: leave a ruleset's lemmas where they are.
-
-## A public function named like a module row takes that row's allowance
-
-A crate's `specs/Allows.antt` keys its rows by path, so a root function named `tests` falls under the
-`("tests", unrestricted)` row that is meant for the test module. Its callers then can't prove they do
-nothing else (`goal tests-effects: DoesNoOther (tests-allows …)`). `semantics`' test-runner profile is
-`testing()` for this reason (#1251). Don't name a public function after a module that has a row.
+- **In the reference Julia, `Type{T}` is a `Core.TypeEq`, not a `DataType`.** `Type{Int}.name.wrapper`
+  is `Core.AnyType`, so code that rebuilds a type through `t isa DataType` and `t.name.wrapper` gets it
+  silently wrong; test with `Base.isType(t)`. `repr` of a type with a free variable can print an alias
+  that drops it, so never `Meta.parse(repr(t))` (spill 069).
