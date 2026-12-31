@@ -449,19 +449,30 @@ the tail shift at the start, and room at the original run's last machine.
 
 The tree evaluator's run commutes with renaming its versions, over the world asks' replies it took:
 `Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `TailShift` at the
-start's version, and room at the run's last version: every renaming the machine's law covers (#3871). The tree's
-view puts Main's module constants live from the state's ghost `origin` (`Eval.state_globals`), which `rn_tstate`
-renames as `rn` renames the process's. Lowering's reval uses the
+start's version, and room at the run's last version: every renaming the machine's law covers (#3871). The law is
+said at the stream instance (`Eval.streams`, #3852): a state is the tree's (`rn_t` renames it) with its binding's
+replies, the asks' replaced (`rn_tstate`). The tree's view puts Main's module constants live from the state's ghost
+`origin` (`Eval.state_globals`), which `rn_t` renames as `rn` renames the process's. Lowering's reval uses the
 same kit (`lower`'s `lemmas/EquivariantReval.antt`).
 
 | Name | Says |
 |---|---|
 | `Hyp`, `Over`, `TOver` | **The law's shape:** a run's growth (its version no older), the replies it took (`taken`), and, for every `σ` with `Hyp` and room, the renamed run from the state renamed with `taken ++ rest` ends as the run, renamed, with `rest` left. |
 | `over-leaf`, `over-pure`, `over-cond`, `over-at`, `over-bind`, `over-then`, `over-map`, `over-pre`, `ro`, `ro-out`, `le-self`, `le-tr` | The kit: an action that takes no reply, a branch, a bind (the replies taken in order), a state changed first. |
-| `world_outcome-fix`, `fails-fix` | A version's number and a builtin's failure carry no version. |
+| `world_outcome-fix`, `fails-fix`, `failure-fix` | A version's number and a builtin's failure carry no version, nor does a failed write the binding said. |
 | `declare_t-rn`, `store_var-over`, `assign-over`, `node-over` | A global declared and stored, an assignment, a node by its head. |
-| `hyp-id`, `room-id`, `rn_tstate-id`, `eval-retake` | **At the identity** (#3540 B4, the trees, part 2): `Hyp` holds of `λ x. x`, room for `σ` is room for it, and so a run under the replies it took, then any, ends as it did (`eval-retake`): one list of replies runs a tree and its renamed copy. |
+| `hyp-id`, `room-id`, `rn_t-id`, `rn_tstate-id`, `eval-retake` | **At the identity** (#3540 B4, the trees, part 2): `Hyp` holds of `λ x. x`, room for `σ` is room for it, and so a run under the replies it took, then any, ends as it did (`eval-retake`): one list of replies runs a tree and its renamed copy. |
 | `eval-over`, `eval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `tv.eval f e (rn_tstate σ (taken ++ rest) s) ≡ (rn_out σ o, rn_tstate σ rest s')`. |
+
+## Exported lemmas (`lemmas/TreeStreams.antt`, #3852)
+
+The tree evaluator at its stream instance (`Eval.streams`: `Binding.stream` for the writes, `Foreign.feed` for the
+asks): `Rattle.eval.specs.Lemmas.TreeStreams`.
+
+| Name | Says |
+|---|---|
+| `told-streams`, `told-streams-nil` | A print told to the streams, the replies past event `k` left: the failure `Binding.fails` gives by position, the trace with the write, and the replies past it. Under no replies, none fails. |
+| `feed-world-n`, `feed-resolve-n`, `feed-address-n` | An ask that isn't an allocation keeps the count the binding answers an allocation from. |
 
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
 
