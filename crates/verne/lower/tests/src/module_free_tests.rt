@@ -1,0 +1,172 @@
+//! The premises of `eval/lemmas/OneName.antt` for a real run (#4386): Base's process with the prelude's bodies holds no
+//! module but under the names that `holders` lists, and neither does a small program's code, so a run of it binds
+//! Main's `+` nowhere. The check is `eval/specs/ModuleFree.antt`'s, by its contract, and `eval/lemmas/Unread.antt`
+//! leads from it to the theorems.
+
+use base::values::Outcome;
+use eval::eval_ir::Root;
+use eval::module_free::{clean, holders, process_free};
+use eval::process::{PartKind, Process};
+use eval::store::{bodies_of, globals_of, heap_of, modules_of, naming_of, newest, with_bodies};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use lower::parse_top;
+use lower::run::{lower_in, run_program_from_by, Ended};
+use xir::{embed, XCode};
+
+/// How many of `bs` could bind `x` or read a module.
+fn unclean(x: &[u8], bs: &Option<Vec<XCode>>) -> usize {
+    let ls = holders();
+    let mut out: Vec<bool> = Vec::new();
+    if let Some(bs) = bs {
+        for b in bs {
+            if !clean(&ls, x, b) {
+                out.push(true);
+            }
+        }
+    }
+    out.len()
+}
+
+/// How many partitions of `x` in the modules of `p` import another name of a module that code made: the modules that
+/// `Stays` leaves open what they offer as `x` (`BindingRules.antt`'s `Sources`).
+fn passed_on(x: &[u8], p: &Process) -> usize {
+    let mut out: Vec<bool> = Vec::new();
+    for u in modules_of(p) {
+        for g in &u.globals {
+            if g.name.as_slice() == x {
+                if let PartKind::Imported(j, m, _, _) = &g.part.kind {
+                    if *j >= 3 && m.as_slice() != x {
+                        out.push(true);
+                    }
+                }
+                for o in &g.older {
+                    if let PartKind::Imported(j, m, _, _) = &o.kind {
+                        if *j >= 3 && m.as_slice() != x {
+                            out.push(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.len()
+}
+
+/// The process with each body that isn't clean emptied (`ModuleFree.antt`'s `tidy`).
+fn tidied(x: &[u8], p: &Process) -> Process {
+    let ls = holders();
+    let mut q = p.clone();
+    if let Some(bs) = bodies_of(p) {
+        let mut out: Vec<XCode> = Vec::new();
+        for b in bs {
+            let mut c = b.clone();
+            if !clean(&ls, x, b) {
+                c.code = Vec::new();
+            }
+            out.push(c);
+        }
+        with_bodies(&mut q, Some(out));
+    }
+    q
+}
+
+/// Whether a statement's code and its bodies are clean for `x` in process `p`; none if it doesn't lower.
+fn clean_statement(p: &Process, x: &[u8], src: &[u8]) -> Option<bool> {
+    let ls = holders();
+    let e = parse_top(src)?;
+    let k = match bodies_of(p) { Some(b) => b.len(), None => 0 };
+    let (code, fresh, _, _, _) = lower_in(globals_of(p), naming_of(p), k, e);
+    let Ok(code) = code else { return None };
+    let mut ok = clean(&ls, x, &embed(code));
+    for b in fresh {
+        ok = ok & clean(&ls, x, &embed(b));
+    }
+    Some(ok)
+}
+
+/// A statement run: its value or exception, and the process after.
+fn ran(p: Process, src: &[u8]) -> Option<(Outcome, Process)> {
+    match run_program_from_by(Root::Recursion, 1000000, parse_top(src)?, p) {
+        (Ended::Ran(o), q, _) => Some((o, q)),
+        _ => None,
+    }
+}
+
+fn printed(p: &Process) -> Vec<u8> {
+    let mut out = Vec::new();
+    eval::process::stdout_of(&p.trace, &mut out);
+    out
+}
+
+/// Each statement of `f(a, b) = a + b; println(f(1, 2))` starts in a process that holds no module, is clean for `+`,
+/// and ends the same with the prelude's bodies that aren't clean emptied: the premises of `program-stays`, but for the
+/// last, where it compares the outcomes, the output, the version and the counts of the bindings and of the heap, and not
+/// the whole process. No module passes on another name as `+`, so `Stays` holds of what they offer too.
+#[test]
+#[partial]
+fn a_real_run_never_binds_plus() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = lower::base_source::base_process();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ls = holders();
+        // The bodies that read a module: `setproperty!` of a module, `swapproperty!`, `replaceproperty!`, `checked_neg`'s
+        // refusal, two of `checked_pow`'s, `error`, and `sin`'s and `cos`' reductions of a large argument.
+        expect_that_pure!(log, unclean(b"+", bodies_of(&base)), eq(9usize));
+        expect_that_pure!(log, passed_on(b"+", &base), eq(0usize));
+        let mut p = base.clone();
+        let mut q = tidied(b"+", &base);
+        for src in [b"f(a, b) = a + b".to_vec(), b"println(f(1, 2))".to_vec()] {
+            expect_that_pure!(log, process_free(&ls, &p), eq(true));
+            expect_that_pure!(log, clean_statement(&p, b"+", &src), eq(Some(true)));
+            match (ran(p, &src), ran(q, &src)) {
+                (Some((o, p1)), Some((o1, q1))) => {
+                    expect_that_pure!(log, o1, eq(o));
+                    p = p1;
+                    q = q1;
+                }
+                _ => {
+                    log.expect(false, b"a statement didn't run");
+                    return Ok(());
+                }
+            }
+        }
+        expect_that_pure!(log, process_free(&ls, &p), eq(true));
+        expect_that_pure!(log, newest(&q), eq(newest(&p)));
+        expect_that_pure!(log, globals_of(&q).len(), eq(globals_of(&p).len()));
+        expect_that_pure!(log, heap_of(&q).len(), eq(heap_of(&p).len()));
+        expect_that_pure!(log, printed(&p), eq(b"3\n".to_vec()));
+        expect_that_pure!(log, printed(&q), eq(b"3\n".to_vec()));
+        expect_that_pure!(log, unclean(b"+", bodies_of(&p)), eq(9usize));
+        expect_that_pure!(log, passed_on(b"+", &p), eq(0usize));
+        Ok(())
+    }).finish()
+}
+
+/// What the check refuses: a body that could bind `+` through a call, one that writes it, and a module in a binding.
+#[test]
+#[partial]
+fn a_writer_of_plus_is_not_clean() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = lower::base_source::base_process();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, clean_statement(&base, b"+", b"g() = setglobal!(Main, :+, -)"), eq(Some(false)));
+        expect_that_pure!(log, clean_statement(&base, b"+", b"function g(); global +; + = -; 1 end"), eq(Some(false)));
+        expect_that_pure!(log, clean_statement(&base, b"y", b"y = 1"), eq(Some(false)));
+        expect_that_pure!(log, clean_statement(&base, b"+", b"g(x) = x - 1"), eq(Some(true)));
+        // Not a writer of `+`, but lowered with `Core.declare_global(Main, :y, true)`, which reads the module.
+        expect_that_pure!(log, clean_statement(&base, b"+", b"y = 1"), eq(Some(false)));
+        match ran(base.clone(), b"m = Main") {
+            Some((_, p)) => { expect_that_pure!(log, process_free(&holders(), &p), eq(false)); }
+            None => { log.expect(false, b"a statement didn't run"); }
+        }
+        Ok(())
+    }).finish()
+}
