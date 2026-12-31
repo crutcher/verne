@@ -83,8 +83,9 @@ facts about runs stay, by one lemma (*proved* for a first pass, outside the buil
 
 A rule that speaks only of runs that end would let a pass silence `while true; println(1); end`. So the claim has three parts,
 as in #3908: where the input ends, the output ends the same way; where the input is cut, the output with enough steps has told
-at least as much; and the output never tells more than the input can. **One gap:** if Verne refuses the input, any output passes
-(#4053; *proved* for a refusal at the first statement). And an endless run may have a map for each cut and none for all (*toy*).
+at least as much; and the output never tells more than the input can. **One gap:** if Verne refuses the input, any output
+passes. The repair is *proved* outside the build, and chains (#4053). And an endless run may have a map for each cut and none for
+all (*toy*).
 
 **Two commands in turn need one thing more.** The rule for parts in turn (#3915) speaks of a second part that ended. If the
 second never ends, its map may send an unused number to a cell that the first command dropped. What is missing: **the second
@@ -101,7 +102,7 @@ Numbers of cells are invisible until somebody looks. **A change that lets progra
 | An address | `UInt(p)` of a pointer to a mutable | decision 5 |
 | An integer made a pointer | `Ptr{Int}(k)`, or null plus an address (#4017) | decision 5 |
 | `===` | `a === b` | nothing: it holds if different cells go to different cells (#3909) |
-| Room for cells, 2^32 of them | a very large program | nothing: the input has more cells, so it's full first, and no `catch` takes that |
+| Room for cells, 2^32 of them | a very large program | the input is full first, and no `catch` takes that; then the output is excused (#4053) |
 | A binding that answers "out of memory", once #3601 lets a `catch` take it | `try`, allocate, `catch` | the claim speaks of runs in which every cell was granted |
 | Depth of calls | endless recursion | no `catch` takes it, but the host sees another ending: a pass that changes the depth says so (#4012) |
 | Backtraces, reflection | `stacktrace()`, `code_lowered` | the pass says so (#3825, #1711) |

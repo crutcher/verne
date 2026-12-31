@@ -98,6 +98,10 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **Not known.** Whether the levels stay few. If each pass needs a level of its own, a list of conditions is simpler.
 - **A file after a failed write.** With room for four bytes, `println("abcdefgh")` throws. The file holds `abcd`, and our record
   says that nothing was written (*ran*; #4102).
+- **The table is written** for `eval`'s README, with a program as a test where there is one (#4037). It has a row that the RFC's
+  doesn't: a binding that repeats the version it's asked about shows version numbers. Under one that answers with ranks, related
+  runs stay alike, given its premises (*read*). Four rows have no argument yet: the order in which types are made, answers turn
+  by turn (99), reflection, and passes that change the depth or a backtrace.
 - **Proposed.** One rule that keeps the table short: a number in an answer that depends on a cell or on a version is always the
   binding's (#3972).
 - **Smallest experiment.** Give three levels to the statements of a body without calls, and let a function say which level the
@@ -149,9 +153,15 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **Limits of two parts in turn.** Count what each part really used. What is left over can differ on the two sides, so the
   second part's claim has to hold for any rest. The second part also starts from the binding as the first one left it, never
   from a fresh one. And with a higher limit the first command has to end at the same place as before.
+- **A refused input.** On #3908's branch any output passes for it. **A repair is proved** beside the branch's claim (outside the
+  build; #4053). A refused input has a refused output, and the two whole logs fit. Only a full heap excuses more. An output that
+  overflows the stack needs an input that gets to a limit at the same depth (19). It chains. It refuses the programs of #4053 and
+  the silent loop of #4012, and an unneeded call may still go. Calls, loops and parts in turn carry it, so far with the strict
+  rule for depth, and for parts only where the output's prefix has its match.
+- **A full heap can't be read off the ending,** and not off the number of cells either: another statement that Verne doesn't
+  support can stop there, too. The proof looks at the question that was waiting.
 - **Not known.** Whether a user who sets a limit wants the same output at the same limit. Then it's another claim: the output
-  uses no more steps *and* tells the same at each limit. And a refused input: today any output passes for it (*proved* for a
-  refusal at the first statement, about #3908's branch; #4053).
+  uses no more steps *and* tells the same at each limit.
 - **Smallest experiment.** State the stricter claim, and see which of our passes already meet it.
 - **Depends on.** #3118, #3908.
 
@@ -365,8 +375,13 @@ f(n) = n == 0 ? 0 : f(n - 1)
 - **Gives.** A claim that is also right for a program that fills the heap.
 - **Three limits.** At 2^32 cells the evaluator refuses, before the binding is asked. The last cell below that gets no usable
   address today. The stock binding's own count ends at 2^64 − 1 (*read*).
-- **The direction matters.** In a pass the input has more cells, so the input is full first and nothing is lost. From the
-  shorter run to the longer one, as `consistent` may need it, somebody has to show that there's still room.
+- **The direction matters.** In a pass the input has more cells, so the input is full first. What the output does from there on
+  is excused. From the shorter run to the longer one, as `consistent` may need it, somebody has to show that there's still room.
+- **Which limit comes first** (*proved*, outside the build). The heap is full. Next come an unused cell and a call, and no more
+  calls are allowed. The input stops for room; without the cell, the output overflows the stack. "Where the output overflows,
+  the input does" would refuse this harmless pass. **We take the weaker rule: the input overflows or is full, at the same
+  depth.** Where the input has room, the weaker rule gives the strict one. It chains, too, and still refuses the silent loop of
+  #4012.
 - **A record doesn't show room.** At the limit the evaluator refuses *before* it asks. A record in which each cell was granted
   says nothing about the next one. Whoever needs room says it in numbers: from `m` cells, `k` more fit if `m + k ≤ 2^32`.
 - **And `k` isn't the number of steps left.** Each callee gets a budget of its own, so the bound has to come from the code (29).
@@ -422,6 +437,11 @@ f(n) = n == 0 ? 0 : f(n - 1)
   on a short list, and each item of the list has its row.
 - **Where to look.** Printing and error messages, hashes, comparing by order, bytes in a buffer, reflection, a state written to
   a file (98), what a question to the binding contains.
+- **A first list** (*read*, by searching). The digits of an address. The bare number in a question for an address, and in a
+  buffer that goes to the host. The hash of a value that holds a cell, which no program gets to see today. A number that `eval`
+  uses only to compare pointers.
+- **Printing a pointer** shows no address yet: for a live cell `println(p)` gives `Ptr{Nothing}(0x0000000000000000)`, though `p`
+  isn't null (*ran*). Julia prints the address. Once Verne does, it's a question for an address like any other (#4000).
 - **Where it can go wrong.** A field that holds a natural number doesn't say whether it's a cell, a type, a version or a count.
   Searching the source finds candidates and never shows that there are no others. That takes a proof by cases, one for each kind
   of value and statement.
