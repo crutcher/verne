@@ -241,7 +241,6 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `told_m-recorded`, `told_m-silent` | A step's telling adds told events alone (`Unasked`), and none when the step wrote none (any binding). |
 | `ask_of`, `answered-logged`, `run_control-logged`, `step_with-logged` | A question adds its one ask (`ask_of`); a step adds its telling's, then its callee's or its ask (`AsksIn X`). |
 | `has-logged-at`, `EntersIn`, `calls-enters`, `has-logged`, `has-quiet`, `has-noforeign`, `has-asksnew`, `CallsIn`, `RunsLogged`, `after-with` | **A body set says only `X`**: the bodies `B`, when each of their steps' telling and asks do and each body a step enters is in `B` (`EntersIn`; for bodies every call stays in, `CallsIn`); the three effects from each step's events or asks alone. |
-
 | `InRegime`, `Within`, `Under` | A binding's replies in a regime; one regime within another; **an effect under a regime** (every binding in it). |
 | `RegimeBasis`, `may_drop` | A binding's regime is `regime_proved` (with its proof) or `regime_trusted` (an embedder's statement at the environment level, never the user API); a check may be dropped only under a proved one. |
 | `within-refl`, `within-trans`, `within-lawful`, `in-within` | `Within` is a preorder, with the default regime on top. |
@@ -858,6 +857,8 @@ frame's handle (and open handlers' worlds) at most `newest`; `sok` of a state ad
 
 A foreign call's write-back (ADR 0010, cases 0004 and 0007): `Rattle.eval.specs.Lemmas.WriteBack`. Every lemma holds for any codec.
 
+| Name | Says |
+|---|---|
 | `taken-frame`, `write_back-frame` | The frame rule: a reply taken, of any kind, changes no heap cell its request's buffers don't name (`fx.named`). |
 | `taken-length`, `write_back-length` | A reply taken keeps the heap's length: a write-back allocates nothing. |
 | `frame-cell`, `frame-decoded`, `length-cell`, `length-decoded`, `unnamed-head`, `unnamed-tail`, `ne-of-eqb`, `wrote-heap` | The steps: one buffer, given the rule for the rest. |
