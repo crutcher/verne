@@ -10,6 +10,12 @@
   Then, on the names' shape: "I need the names to be ident phase names; {Name/Gerund}Pass? /
   {Name}Phase?", and "if a ...Pass lives inside of something, we want to keep that info, so
   OptimizerPhase / {Thing}OptimizerPass ?". The table below is the plan the maintainer accepted.
+
+  Amended before it merged by the maintainer's six answers on #4054 (2026-12-30, all as recommended),
+  after "there might be additional analizer / marking passes inside the optimizer stage": marks are
+  analysis results kept in `XCode.facts`, analyses run on demand for the consumers that require them,
+  analyses inside the optimizer keep both names, and tail calls are a fact and an evaluator feature.
+  The design is `docs/design/phase-reification.md` (#4067, charter #4054).
 - **Renames:** #4013 renames the existing code, docs and issues to these names.
 
 ## Context
@@ -39,6 +45,11 @@ Every phase of the pipeline, from source text to a run, has an identifier name, 
   what it does, then `Phase`.
 - A **pass** is one step inside a phase. It may change the form, as linearization does. It keeps the
   name of the phase it lives in: `{Thing}{AgentNoun}Pass`, where `{AgentNoun}` is its phase's.
+- A pass whose kind differs from its phase's keeps both, kind first: `{Thing}{Kind}{AgentNoun}Pass`.
+  An analysis inside `OptimizerPhase` is `{Thing}AnalyzerOptimizerPass`
+  (`LivenessAnalyzerOptimizerPass`); a transform there stays `{Thing}OptimizerPass`.
+- A switchable behaviour of the evaluator that reads an analysis is a **feature**,
+  `{Thing}EvaluatorFeature` (`TailMoveEvaluatorFeature`).
 
 **The phases, in order.**
 
@@ -49,13 +60,28 @@ Every phase of the pipeline, from source text to a run, has an identifier name, 
 | `ExpanderPhase` | macro expansion, `Expr` → `Expr`; it runs code | `lower`, today inside desugaring: `macros::prepare` and the module step (`in_module`); user macros are not expanded yet | |
 | `LowererPhase` | `Expr` → `CodeInfo` | `lower`, `ir` | `DesugarLowererPass`, `ScopeLowererPass`, `ClosureLowererPass`, `LinearizeLowererPass` |
 | `EmbedderPhase` | `CodeInfo` → `XCode` | `xir`'s `embed` (and `erase`, its inverse) | |
-| `AnalyzerPhase` | proved facts and marks on `XCode`; never changes behaviour | #3687's E-plan, layers E2–E4; `xir`'s `Mark` | `EffectsAnalyzerPass`, … |
-| `OptimizerPhase` | `XCode` → `XCode` rewrites, each switchable (#3687, Q6) | `passes` (#3996; its `compile` today) | `MarkTailsOptimizerPass`, `DeadCellsOptimizerPass`, … |
+| `AnalyzerPhase` | proved facts and marks on `XCode`, kept in `XCode.facts`; never changes behaviour | #3687's E-plan, layers E2–E4; `xir`'s `Mark` (#3929), which `facts` generalizes | `TailPositionAnalyzerPass`, `EffectsAnalyzerPass`, … |
+| `OptimizerPhase` | `XCode` → `XCode` rewrites, each switchable (#3687, Q6), and the analyses they need | `passes` (#3996; its `compile` today) | transforms `DeadCellsOptimizerPass`, …; analyses `LivenessAnalyzerOptimizerPass`, … |
 | `EvaluatorPhase` | running `XCode`: the machine, which is the reference, and the recursion as a spine | `eval` (`eval_ir`'s roots) | |
 
 The tree evaluators, eval's `eval` and lowering's `reval` (ADR 0011), run `Expr` and resolved trees,
 not `XCode`. They are references beside the pipeline, for the proofs of its phases, and not phases of
 it.
+
+**Analyses and their consumers.** A mark is an analysis's result: the effects proved of a body, or the
+places of its tail calls. Results are kept in `XCode.facts`, a table inside each `XCode` beside its
+statements, one optional result an analysis; `embed` makes none and `erase` drops them, as #3929's
+`marks` field does today.
+
+- A **consumer** is an optimizer pass or an evaluator feature. It declares the analyses it
+  **requires**.
+- `AnalyzerPhase`'s passes are of two tiers: **always-on**, each with an off switch in `Semantics`,
+  and **on demand**, run only when an enabled consumer requires them. An analysis inside
+  `OptimizerPhase` runs lazily, when a transform that is on asks, and again after a transform
+  invalidates it.
+- The **plan** is what `Semantics` allows to run: the always-on analyses, and those an enabled
+  consumer reaches through `requires`. An analysis the plan doesn't hold never runs.
+- A transform declares what it **preserves**; every other result is dropped after it runs.
 
 **In prose,** the phases' work is named by the gerund or the action noun: lexing, parsing, expansion,
 lowering, embedding, analysis, optimization, evaluation. "The optimizer" is `OptimizerPhase`; "an
@@ -67,31 +93,39 @@ Julia's `Compiler/`, Julia's `--compile` flag, JuliaLowering's `compile` (its li
 Rattle's compiler keep their names: they are other projects' terms, and a sentence that uses one names
 whose it is.
 
-**Options are keyed by phase.** #1693's execution environment, in which lowering and the phases after
-it run with a host's chosen options, keys those options by phase: which passes of `OptimizerPhase` are
-on, which analyses of `AnalyzerPhase` run, how `EvaluatorPhase` runs. `Semantics` (#1688,
-[`crates/verne/semantics`](../../crates/verne/semantics/README.md)) hosts them.
+**Options are keyed by phase and by pass.** #1693's execution environment, in which lowering and the
+phases after it run with a host's chosen options, keys those options by phase and by pass. `Semantics`
+(#1688, [`crates/verne/semantics`](../../crates/verne/semantics/README.md)) hosts them: one record a
+phase (`lowerer`, `analyzer`, `optimizer`, beside the evaluator's `limits`, `root` and `tail`), with
+one switch for each always-on analysis and each optimizer pass.
 
-## Tail calls (pending)
+## Tail calls
 
-The maintainer is deciding where RFC 13's tail mechanics sit among the phases. Until then, the
-working mapping is:
+The maintainer's answer to #4054's first question (2026-12-30): tail calls are a fact and an
+evaluator feature, not a rewrite.
 
-- `TailPositionAnalyzerPass`: `tail_at`, RFC 13's tail-position analysis (#1695), in `AnalyzerPhase`;
-- `MarkTailsOptimizerPass`: `mark_tails` (#1696), in `OptimizerPhase`;
-- `TailCall`: the node in `XCode` that `MarkTailsOptimizerPass` writes, which `EmbedderPhase` never
-  makes;
-- the tail move: `EvaluatorPhase`'s, on the machine (#1697) and as the recursion's option (#1698).
-
-This section is replaced by the maintainer's mapping when it is given.
+- **Tail position is a fact.** `TailPositionAnalyzerPass` (`tail_at`, RFC 13's tail-position
+  analysis, #1695) writes the places of the calls in tail position into `XCode.facts`. It is on
+  demand: with no tail move on, it doesn't run.
+- **The tail move is `TailMoveEvaluatorFeature`,** an `EvaluatorPhase` feature on when
+  `Semantics.tail.on` is, which requires `TailPositionAnalyzerPass`. The machine (#1697) and the
+  recursion's option (#1698) take the move where the fact says.
+- **There is no `TailCall` form in `XCode` and no `MarkTailsOptimizerPass`.** A call in tail position
+  is the same statement as any other call; the fact beside it is what differs.
+- **What lowering and the pipeline promise about tail calls depends on `tail.on`,** the
+  environment's switch, not on the shape of the code.
 
 ## Consequences
 
 - New code, docs, issues and PRs use these names. A new phase or pass gets its identifier when it is
   first written, in this shape.
-- The existing names are renamed by #4013, which lists them: `passes::compile`, `xir`'s
-  "compiler stage" wording, the crate READMEs' rows, #1693's text, RFC 13's "compile" and "compiler
+- The existing names are renamed by #4013, which lists them: `passes::compile` (replaced by
+  `OptimizerPhase::run`, not renamed), `xir`'s "compiler stage" wording, the crate READMEs' rows, #1693's text, RFC 13's "compile" and "compiler
   stage", and the "compiler stage" issue titles. The renames wait for the open stacks in those files
   to land, so that they don't collide.
 - A phase need not be a crate, and a crate need not be a phase. A crate's README says which phases
   and passes it holds.
+- Each phase and pass identifier names a unit type with one entry, `run` (`LowererPhase::run`,
+  `DesugarLowererPass::run`), whose contract is the phase's spec function on its options and input.
+- The **driver** is not a phase. It enters the pipeline once for each top-level statement and for
+  each `@eval`, under one environment, so the options hold for the whole program.
