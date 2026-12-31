@@ -14,6 +14,69 @@ the conformance run (#292) will use it.
 is written to be read. No caches, fast paths, specializations or clever data structures in it;
 speed belongs in `eval_ir`, the machine or later JIT work.
 
+## Who can tell two runs apart?
+
+When a rewrite changes which cells or types are created, compare surviving values by a map of their
+handles. For the IR machine and recursive evaluator, equal code, start, fuel and synchronous binding
+give the same exchanges and ending. A pass that drops a cell must say which exchanges it may omit
+and what the binding can see (#4037).
+
+| Observer | What distinguishes the runs, or what rules it out |
+|---|---|
+| Address as an integer | With an extra `C(1)` before `r = C(2)`, `Core.bitcast(UInt, ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), r))` gives 8589934592 under the stock binding. Without it the answer is 4294967296. [Binding regression](../../../tests/conformance/run_check/src/pointers.rt). Julia's raw addresses vary. #4000 proposes assigning digits in first-request order. |
+| Integer made a pointer | Cast 4294967296 to `Ptr{Int}` before and after the first allocation. The two pointers compare unequal under the stock binding and equal without the allocation. Julia rc2 compares them equal either way. The binding regression uses `Core.Intrinsics.bitcast` and compares the pointers without loading through them. #4000 proposes reserving guessed digits. |
+| Identity, `===` | [`egal-cn`](lemmas/Identity.antt) preserves the builtin's result under an injective map of cell handles, with type handles fixed. [The paired tests](../../../tests/conformance/run/observer_identity_before.jl) distinguish an alias from a different cell with equal fields. |
+| Null plus an address | Null has no cell, so `Core.Intrinsics.add_ptr` of null and a cell's address gives a pointer that isn't `===` to the cell's pointer. Julia rc2 says that they are the same. No theorem or test before #4017 is repaired. |
+| Room for cells | [`answered`](specs/EvalIr.antt) stops at a heap length of 2^32 before asking the binding. [`unsupported-never`](lemmas/Laws.antt) says a catch cannot take that stop. If the longer heap has room for a cell, so does the shorter one. The host can still see different endings at the limit. No general two-run room theorem yet. |
+| Binding denies an allocation | [`grant`](specs/EvalIr.antt) turns `out_of_memory` into R4832 today. [`refused-never`](lemmas/Laws.antt) makes it uncatchable. A pass whose argument needs allocation to succeed must assume successful grants. [With no memory left](../../../tests/conformance/run_check/src/observers.rt), an unused `C(1)` ends the run and the program without it prints. A catchable exception is pending #3601. |
+| Fuel | The host can observe `OutOfFuel`. [`run_of-agrees`](specs/Interaction.antt) compares the engines at equal fuel. A rewrite that changes how many steps are needed requires its own argument about cut runs (RFC 15, [#4113](https://github.com/crutcher/verne/pull/4113), decision 3). With the least fuel that `f(x) = 2` needs, [`f(x) = (x + 1; 2)` runs out](tests/src/eval_ir_tests.rt). |
+| Call depth | The host can distinguish a depth stop from a return. [`a_semantics_sets_the_call_depth`](tests/src/eval_ir_tests.rt) runs the same recursion at limits 2 and 3 on both evaluators. [`overflow-never`](lemmas/Laws.antt) rules out catching the stop. With a depth of 1, [`f(x) = g(x)` stops and `f` with `g`'s body returns](tests/src/eval_ir_tests.rt). A pass that changes depth needs its own argument. |
+| Backtrace | [`backtrace`](specs/EvalIr.antt) exposes suspended callers at a machine stop. The [evaluator tests](tests/src/eval_ir_tests.rt) check the stopping trace for both roots. A pass that changes callers must account for host-visible frames. No pass theorem yet (#3825). |
+| An exception's path | [`Machine.flight`](specs/EvalIr.antt) lists the activations that an exception has left, and `Raised` keeps the statement where it was caught and the callees it had left (#3825). [Dropping an unused `x + 1` changes the path, and so does inlining a call](tests/src/eval_ir_tests.rt), with the same ending in both evaluators. A host that holds the machine sees it. A program can't until `catch_backtrace` works: in Julia rc2 [this one](../../../tests/conformance/unsupported/observer_path.jl) prints `true false`. That no step reads a path is the next layer of #3825. So a pass that moves statements or calls has to say that it changes the paths, and a relation between two machines needs a map of statements for them. |
+| Reflection | `code_lowered` can expose a rewrite of the body it inspects: in Julia rc2 [this program](../../../tests/conformance/unsupported/observer_code_lowered.jl) sees an unused `x + 1`. Verne refuses it, and is meant to show lowering's own output (#1690). No general theorem yet (#1711). |
+| Not supported yet | `objectid`, `hash` and `IdDict` of a mutable, `pointer_from_objref`, `Base.summarysize`, finalizers, `WeakRef`, `stacktrace`, `gensym`, `time_ns` and `@allocated` are refused, so no program sees a difference through them. Programs that see one in Julia rc2: [`objectid`](../../../tests/conformance/unsupported/observer_objectid.jl), [`hash`](../../../tests/conformance/unsupported/observer_hash.jl), [`IdDict`](../../../tests/conformance/unsupported/observer_iddict.jl), [`pointer_from_objref`](../../../tests/conformance/unsupported/observer_objref.jl), [`gensym`](../../../tests/conformance/unsupported/observer_gensym.jl). The change that adds one gives it a row of its own. With `hash` of a mutable, that row includes the order of a `Dict`. |
+| Type creation order | The [paired tuple tests](../../../tests/conformance/run/observer_type_before.jl) print the same type with and without a prior tuple type construction. Type handles also need a map. No general theorem for the type table here yet (#4008). |
+| World numbers | An echoing binding makes `Base.get_world_counter()` show the raw version, so [a method that nobody calls changes the number](../../../tests/conformance/run_check/src/observers.rt), in Julia too. The [world-age tests](../../../tests/conformance/run_check/src/worlds.rt) check a binding that answers with ranks. [`ranked-alike`](lemmas/WorldAgeEquivalent.antt) relates recorded runs under that binding, given its hypotheses on the renaming, start, room and wrapped binding. |
+| Binding requests and replies | The binding can see allocations and raw handles in address and foreign requests. [`run_of-agrees`](specs/Interaction.antt) preserves the exchanges and ending for both engines with the same synchronous binding. A pass that omits an allocation needs a weaker exchange comparison. No theorem here for when each engine is ready for a reply (RFC 15, entry 99). |
+| Part of a failed write | A file can hold some of the bytes of a write that failed. The program gets the same error either way, and the binary's record says that nothing got out. A host that compares files sees the difference. No test before #4102. |
+| Addresses across `include` | A file and what it includes share one numbering of cells, so an allocation in one moves the addresses that the other prints. #4000 numbers them in the order in which they are first asked for. No test yet. |
+| Inputs recorded by turn | Dropping a silent turn can move the turn at which an input is seen. No theorem or Verne test yet (#4051 and RFC 14). |
+| File or interactive display | [`C(1)` alone](../../../tests/conformance/run/observer_bare_value.jl) writes nothing in a file. An interactive Julia prompt displays `C(1)`. The [file driver](../cli) has no interactive prompt. A rewrite for a prompt must also preserve the value selected for display. |
+
+### Where a cell handle becomes a plain number
+
+- [`PointerCells`](specs/PointerCells.antt) carries the handle in the pointer from `jl_value_ptr`
+  and makes a cast request. [`Reflect.cast_asked`](specs/Reflect.antt) routes it to the binding.
+  The recursive path uses `Reflect.cast_out`, and the machine uses `EvalIr.of_cast` and
+  `EvalIr.answered`. [`Foreign.digits`](specs/Foreign.antt) returns `(h + 1) * 2^32` for handles
+  below `2^32 - 1` and zero otherwise. `default`, `counted`, `refuse`, `poke`, and `shift` use it. `move` shifts the digits when the sum is below
+  `LAST_HANDLE`, then falls back to the stock digits. `feed` may supply its own reply, and
+  `ranking` forwards the request. `Foreign.addressed` adds the offset modulo 2^64 and returns an
+  `Int` or `UInt`. Casting a number back uses the separate resolve request.
+  A [round-trip test](../../../tests/conformance/run/observer_pointer_roundtrip.jl)
+  checks the pointer and its load.
+- `Foreign.cell_buffer` copies the handle to `Buffer.place`. `buffers_of` and `call_request`
+  pass it to the host, along with tagged values in the operands. An address request also carries
+  the raw handle. An embedder can observe these fields directly. The field byte codec refuses to
+  serialize a reference or a pointer into a cell.
+- [`ValueHash.ptr_oid`](../types/specs/ValueHash.antt) hashes a `Ref` value's handle.
+  `value_oid` and `value_hash` can propagate that number. There is no `objectid` path to it in eval. The
+  [`handle_code`](../base/specs/Lib.antt) number serves internal pointer equality. Verne's
+  [pointer printer](specs/Builtins.antt) formats the offset. Julia can print the actual address.
+
+The inventory started from the `ref` and `ptr` cases in the four crates' specs. Follow their callers
+to an outcome, output, or binding request. Run these searches from the repository root.
+
+```sh
+rg -n -g '*.antt' '\b(ref|ptr|cell|handle_code|address|objectid)\b|hash' \
+    crates/verne/{eval,types,base,lower}/specs
+rg -n -g '*.antt' -g '*.rt' -g '*.jl' '\b(ptr_oid|value_oid|value_hash1?|objectid|handle_code)\b' \
+    crates/verne
+```
+
+A search gives candidates. A proof by cases that there are no other conversions remains RFC 15,
+entry 102.
+
 ## Modules
 
 | Module | What it holds |
@@ -862,6 +925,8 @@ one table since #1766):
   `INTRINSIC_DECL` (`Core.IntrinsicFunction`, the last seeded), never a literal (spill 023).
 - **What it reaches for free:** Base's names (`base_name` reads `op_of`), the function value and how it
   prints (`fn_of_op`, `shown`), and calls through values (`value_op`).
+- **Observations:** update [the observer table](#who-can-tell-two-runs-apart) if a builtin or an eval-owned
+  foreign call can distinguish runs that the existing rows treat alike. Give the new row a theorem, a test, or an open gap.
 - **Checks:** a conformance program for the value and its calls, and the difftest operation that
   generates its calls (`difftest.ts eval call` for a pure builtin, `lower types` for a process one).
 
