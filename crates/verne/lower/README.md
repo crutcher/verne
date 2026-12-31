@@ -990,6 +990,14 @@ decision, if it is kept, or else to the gaps, with its issue.
   false`, `jl_first`). Validation's errors (`valid_first`: an `&` anywhere, a `const` or such a form in a
   function) come first, in tree order, then desugaring's. The conformance programs `module_in_function.jl`,
   `module_in_block.jl`, `struct_in_function.jl` and `module_in_function_order.jl` agree with Julia 1.14.
+- **Macros in method bodies** (#3064). Resolve the binding before deciding whether an unexpanded
+  call can wait. For example, a method can run past an untaken `@warn` branch. Reaching the
+  call still stops it. A missing name or a form that needs expansion to check it stops the
+  definition with R102. Quotes are data. The check handles ordinary regex groups, escapes,
+  character classes and quantifiers. It leaves extended mode, counted repetitions and other
+  PCRE features to the compiler (#924). Byte strings use `unescape_string`. Command literals
+  check quotes and leave redirects and pipelines to the shell parser. These checks cannot
+  predict every expansion error, including errors in interpolated Julia expressions.
 - **Plain jumps** (#1057) keep their target syntax until `check_jumps` has checked the whole statement,
   including untaken branches and uncalled functions. A function cannot jump to an outer loop. A
   `while` condition can break, but a loop header has no continue target. A jump in a header can still

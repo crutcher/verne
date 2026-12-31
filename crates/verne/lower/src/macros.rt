@@ -10,6 +10,7 @@ use crate::{atomic_kind, exported_name, head_is, macro_name_of};
 
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { from std.List use reverse };
+ghost { from Rattle.ast.specs use app };
 
 #[derive(Drop)]
 struct Scope {
@@ -69,6 +70,18 @@ fn import_list(f: &Expr) -> u8
     if head_is(Head::Token(Kind::KwUsing), f) { 1 } else if head_is(Head::Token(Kind::KwImport), f) { 2 } else { 0 }
 }
 
+/// `import_list` of `g` applied to `b`, given `g`'s own: one step, not a walk down the spine. On a
+/// top-level spine of n statements, walking it at each statement took time quadratic in n.
+fn import_list_app(k: u8, g: &Expr, b: &Expr) -> u8
+    requires { k ≡ ds.import_list g.now }
+    ensures { result ≡ ds.import_list (app g.now b.now) }
+{
+    if head_is(Head::Token(Kind::Colon), g) {
+        return if base_import(b) { 3 } else { 4 };
+    }
+    k
+}
+
 /// Direct Base path, original name and local name, including an optional alias.
 fn macro_item(e: &Expr) -> Option<(bool, Vec<u8>, Vec<u8>)>
     ensures { result ≡ ds.macro_item e.now }
@@ -98,6 +111,29 @@ fn shortcut(x: &[u8]) -> bool
         | same(x, b"@__FILE__") | same(x, b"@__DIR__") | same(x, b"@__LINE__")
 }
 
+fn macro_id(x: &[u8]) -> bool
+    ensures { result ≡ ds.macro_id x.now }
+{
+    match x.split_first() { Some((b, _)) => *b == 64, None => false }
+}
+
+/// A module assignment may hide a macro or a module that supplies one.
+fn shadow(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.shadow e.now }
+{
+    let Expr::App(p) = e else { return None };
+    if head_is(Head::Token(Kind::KwConst), &p.0) { return shadow(&p.1); }
+    let Expr::App(q) = &p.0 else { return None };
+    let Expr::Sym(x, _) = &q.1 else { return None };
+    if head_is(Head::Token(Kind::Eq), &q.0) { Some(x.clone()) } else { None }
+}
+
+fn watched(x: &[u8]) -> bool
+    ensures { result ≡ ds.watched x.now }
+{
+    macro_id(x) | same(x, b"Sys") | same(x, b"GC") | same(x, b"Threads")
+}
+
 fn bind(s: &mut Scope, k: u8, direct: bool, t: Vec<u8>, x: Vec<u8>)
     ensures { s.new ≡ ds.bind_macro s.old k direct t x }
 {
@@ -105,17 +141,25 @@ fn bind(s: &mut Scope, k: u8, direct: bool, t: Vec<u8>, x: Vec<u8>)
     if same(&x, b"Base") {
         s.has_base = same(&t, &x);
         s.uses_base = s.uses_base | ((k == 1) & same(&t, &x));
-    } else if shortcut(&x) {
-        let origin = if (direct | (k == 3)) & shortcut(&t) { t } else { Vec::new() };
+    } else if watched(&x) {
+        let origin = if (direct | (k == 3)) & (!shortcut(&x) | shortcut(&t)) { t } else { Vec::new() };
         s.renamed.push((x, origin));
     }
 }
 
-fn note(s: &mut Scope, f: &Expr, a: &Expr)
+/// `k` is `f`'s import list, which the caller keeps as it goes (`import_list_app`).
+fn note(s: &mut Scope, k: u8, f: &Expr, a: &Expr)
+    requires { k ≡ ds.import_list f.now }
     ensures { s.new ≡ ds.note_macro s.old f.now a.now }
 {
+    if k == 5 {
+        if let Some(x) = shadow(a) {
+            if same(&x, b"Base") { s.has_base = false; } else if watched(&x) { s.renamed.push((x, Vec::new())); }
+        }
+        return;
+    }
     if let Some((direct, t, x)) = macro_item(a) {
-        bind(s, import_list(f), direct, t, x);
+        bind(s, k, direct, t, x);
     }
 }
 
@@ -128,54 +172,87 @@ fn binding(rs: &[(Vec<u8>, Vec<u8>)], x: &[u8], std: bool) -> Vec<u8>
     }
 }
 
+fn original(s: &Scope, x: &[u8]) -> bool
+    ensures { result ≡ ds.original s.now x.now }
+{
+    same(&binding(&s.renamed, x, s.uses_base), x)
+}
+
+fn blocked(s: &Scope, x: &Expr) -> bool
+    ensures { result ≡ ds.blocked s.now x.now }
+{
+    if (qualified(x, b"Threads", b"@spawn") | qualified(x, b"Threads", b"@threads")) & !original(s, b"Threads") {
+        return true;
+    }
+    if submodule(x, b"ScopedValues", b"@with") & !s.has_base { return true; }
+    if qualified(x, b"GC", b"@preserve") & !original(s, b"GC") { return true; }
+    match macro_name_of(x) {
+        Some(t) => (!s.has_base & macro_id(&t)) | (same(&t, b"@static") & !original(s, b"Sys")),
+        None => false,
+    }
+}
+
 /// A missing or unknown binding stops expansion before a file macro can become a literal.
 fn prefix(s: &Scope, h: Expr, x: Expr) -> Expr
     ensures { result ≡ ds.macro_prefix s.now h x }
 {
     if let Expr::Sym(t, sp) = &x {
-        if shortcut(t) {
-            let m = binding(&s.renamed, t, s.uses_base);
-            if m.len() == 0 {
+        if macro_id(t) {
+            let m = binding(&s.renamed, t, s.uses_base | eval::base_names::is_core_export(t));
+            if (m.len() == 0) | (same(&m, b"@static") & !original(s, b"Sys")) {
                 return Expr::GlobalRef(b"Core".to_vec(), b"#unexpanded".to_vec(), *sp);
             }
             return Expr::App(Box::new((h, Expr::Sym(m, *sp))));
         }
     } else if let Expr::Head(_, sp) = &h {
-        if let Some(t) = macro_name_of(&x) {
-            if !s.has_base & shortcut(&t) {
-                return Expr::GlobalRef(b"Core".to_vec(), b"#unexpanded".to_vec(), *sp);
-            }
+        if blocked(s, &x) {
+            return Expr::GlobalRef(b"Core".to_vec(), b"#unexpanded".to_vec(), *sp);
         }
     }
     Expr::App(Box::new((h, x)))
 }
 
+/// A prepared tree and its import list (`ds.import_list`), which a spine extends in one step.
+fn listed(r: Expr) -> (Expr, u8)
+    ensures { result.0 ≡ r }
+    ensures { result.1 ≡ ds.import_list r }
+{
+    let k = import_list(&r);
+    (r, k)
+}
+
 /// Only top-level statements and direct module children install imports. In a branch or a
-/// call an import cannot take effect (R4121 if reached). Still visit its macro calls.
-fn source_in(s: &mut Scope, active: bool, e: Expr) -> Expr
-    ensures { result ≡ (ds.source_in s.old active e).0 }
+/// call an import cannot take effect (R4121 if reached). Still visit its macro calls. The
+/// result's import list comes with it, so `note` never walks the spine: linear in the number of
+/// top-level statements (#310).
+fn source_in(s: &mut Scope, active: bool, e: Expr) -> (Expr, u8)
+    ensures { result.0 ≡ (ds.source_in s.old active e).0 }
+    ensures { result.1 ≡ ds.import_list (ds.source_in s.old active e).0 }
     ensures after { s.new ≡ (ds.source_in s.old active e).1 }
 {
     match e {
         Expr::App(p) => {
             let (f, a) = *p;
             if head_is(Head::Token(Kind::KwQuote), &f) {
-                return Expr::App(Box::new((f, a)));
+                return listed(Expr::App(Box::new((f, a))));
             }
             if head_is(Head::Macrocall, &f) {
-                return prefix(s, f, a);
+                return listed(prefix(s, f, a));
             }
             if let Some(std) = module_scope(&f) {
                 let mut child = standard(std);
-                return Expr::App(Box::new((f, source_in(&mut child, true, a))));
+                let body = source_in(&mut child, true, a).0;
+                return listed(Expr::App(Box::new((f, body))));
             }
-            let g = source_in(s, active, f);
-            if active { note(s, &g, &a); }
+            let (g, k) = source_in(s, active, f);
+            if active { note(s, k, &g, &a); }
             let next = active && (import_list(&a) != 0);
-            Expr::App(Box::new((g, source_in(s, next, a))))
+            let b = source_in(s, next, a).0;
+            let kb = import_list_app(k, &g, &b);
+            (Expr::App(Box::new((g, b))), kb)
         }
-        Expr::Head(Head::Comparison, sp) => Expr::GlobalRef(b"Core".to_vec(), b"#comparison".to_vec(), sp),
-        other => other,
+        Expr::Head(Head::Comparison, sp) => listed(Expr::GlobalRef(b"Core".to_vec(), b"#comparison".to_vec(), sp)),
+        other => listed(other),
     }
 }
 
@@ -183,5 +260,424 @@ pub(crate) fn prepare(e: Expr) -> Expr
     ensures { result ≡ ds.source e }
 {
     let mut s = standard(true);
-    source_in(&mut s, true, e)
+    source_in(&mut s, true, e).0
+}
+
+/// Bare names need an export. A qualified Base name can also be public.
+fn known_macro(m: &Expr, t: &[u8]) -> bool
+    ensures { result ≡ ds.known_macro m.now t.now }
+{
+    match m {
+        Expr::Sym(_, _) => eval::base_names::is_base_export(t),
+        _ => eval::base_names::is_base_export(t) | eval::base_names::is_base_public(t)
+            | same(t, b"@as_foreground_task") | same(t, b"@_lock_ios") | same(t, b"@handle_as"),
+    }
+}
+
+/// @static runs its condition at expansion. An arbitrary condition may print or throw.
+fn platform_atom(e: &Expr) -> bool
+    ensures { result ≡ ds.platform_atom e.now }
+{
+    if let Expr::Lit(Lit::Bool(_), _) = e { return true; }
+    let Expr::App(p) = e else { return false };
+    if let Expr::App(q) = &p.0 {
+        if let Expr::Sym(t, _) = &q.1 {
+            return head_is(Head::Macrocall, &q.0) & same(t, b"@isdefined") & crate::is_sym(&p.1);
+        }
+    }
+    let Expr::App(q) = &p.1 else { return false };
+    let (Expr::App(r), Expr::Quoted(t)) = (&q.0, &q.1) else { return false };
+    let (Expr::Head(h, _), Expr::Head(g, _), Expr::Sym(m, _), Expr::Sym(x, _)) = (&p.0, &r.0, &r.1, &**t) else { return false };
+    syntax::parser::same_head(*h, Head::Call) & syntax::parser::same_head(*g, Head::Token(Kind::Dot)) & same(m, b"Sys")
+        & (same(x, b"iswindows") | same(x, b"isunix") | same(x, b"islinux") | same(x, b"isapple") | same(x, b"isfreebsd"))
+}
+
+fn platform_eq(f: &Expr, x: &Expr, y: &Expr) -> bool
+    ensures { result ≡ ds.platform_eq f.now x.now y.now }
+{
+    let Expr::App(p) = f else { return false };
+    let Expr::Sym(t, _) = &p.1 else { return false };
+    head_is(Head::Call, &p.0) & (same(t, b"===") | same(t, b"=="))
+        & ((qualified(x, b"Sys", b"WORD_SIZE") & crate::small_int(y))
+            | ((qualified(x, b"Sys", b"ARCH") | qualified(x, b"Sys", b"KERNEL")) & crate::is_qsym(y)))
+}
+
+fn negation(f: &Expr, x: &Expr) -> bool
+    ensures { result ≡ ds.negation f.now x.now }
+{
+    let Expr::Sym(t, _) = x else { return false };
+    head_is(Head::Call, f) & same(t, b"!")
+}
+
+fn platform_test(e: &Expr) -> bool
+    ensures { result ≡ ds.platform_test e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if head_is(Head::Token(Kind::AmpAmp), &q.0) | head_is(Head::Token(Kind::BarBar), &q.0) {
+                return platform_test(&q.1) && platform_test(&p.1);
+            }
+            if negation(&q.0, &q.1) { return platform_test(&p.1); }
+            return platform_eq(&q.0, &q.1, &p.1) | platform_atom(e);
+        }
+    }
+    platform_atom(e)
+}
+
+fn static_test(e: &Expr) -> bool
+    ensures { result ≡ ds.static_test e.now }
+{
+    let Expr::App(p) = e else { return false };
+    let Expr::App(q) = &p.0 else { return false };
+    if let Expr::App(r) = &q.0 {
+        return head_is(Head::Token(Kind::KwIf), &r.0) & platform_test(&r.1);
+    }
+    (head_is(Head::Token(Kind::KwIf), &q.0) | head_is(Head::Token(Kind::AmpAmp), &q.0)
+        | head_is(Head::Token(Kind::BarBar), &q.0)) & platform_test(&q.1)
+}
+
+fn qualified(e: &Expr, owner: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ ds.qualified e.now owner.now name.now }
+{
+    let Expr::App(q) = e else { return false };
+    let (Expr::App(r), Expr::Quoted(t)) = (&q.0, &q.1) else { return false };
+    let (Expr::Head(h, _), Expr::Sym(m, _), Expr::Sym(x, _)) = (&r.0, &r.1, &**t) else { return false };
+    syntax::parser::same_head(*h, Head::Token(Kind::Dot)) & same(m, owner) & same(x, name)
+}
+
+/// GC.@preserve checks that each argument before the body is a symbol.
+fn preserve_args(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.preserve_args (reverse rev.now) }
+{
+    let Some((x, xs)) = rev.split_last() else { return false };
+    if xs.len() == 0 { return true; }
+    crate::is_sym(x) & preserve_args(xs)
+}
+
+/// A sufficient grammar for ordinary PCRE patterns. Anything outside it still
+/// needs the compiler (#924). Reject extended mode: whitespace and '#' change
+/// which bytes are significant. Never interpret an unrecognised escape.
+fn regex_flags(s: &[u8]) -> bool
+    ensures { result ≡ ds.regex_flags s.now }
+{
+    let Some((ch, bs)) = s.split_first() else { return true };
+    let b = *ch;
+    ((b == 97) | (b == 105) | (b == 109) | (b == 115)) && regex_flags(bs)
+}
+
+fn escape(b: u8) -> bool
+    ensures { result ≡ ds.escape b }
+{
+    ((b < 48) | ((57 < b) & (b < 65)) | ((90 < b) & (b < 97)) | ((122 < b) & (b < 128)))
+        | (b == 100) | (b == 68) | (b == 115) | (b == 83) | (b == 119) | (b == 87)
+        | (b == 110) | (b == 114) | (b == 116) | (b == 101) | (b == 48)
+}
+
+/// State after one byte. Outside a class, 0 means no atom, 1 a repeatable
+/// atom, 2 a quantifier, 3 '(' and 4 '(?'. Inside, 5 follows '[', 6 '[^',
+/// 7 a literal, 8 a backslash. A range holds its ASCII start (32..126).
+/// 9 follows a backslash outside a class. 10 and 11 quote with \Q...\E.
+/// 12 ends a range or escape, 255 stops.
+fn regex_step(k: u8, prev: u8, b: u8) -> u8
+    ensures { result ≡ ds.regex_step k prev b }
+{
+    if k == 4 { return if b == 58 { 0 } else { 255 }; }
+    if k == 8 { return if escape(b) { 12 } else { 255 }; }
+    if k == 9 { return if b == 81 { 10 } else if escape(b) { 1 } else { 255 }; }
+    if k == 10 { return if b == 92 { 11 } else { 10 }; }
+    if k == 11 { return if b == 69 { 0 } else if b == 92 { 11 } else { 10 }; }
+    if k >= 32 { return if b == 93 { 1 } else if (k <= b) & (b < 127) & (b != 92) & (b != 91) { 12 } else { 255 }; }
+    if k >= 5 {
+        if b == 93 { return if (k == 7) | (k == 12) { 1 } else { 255 }; }
+        if (k == 5) & (b == 94) { return 6; }
+        if b == 92 { return 8; }
+        if (b < 32) | (b >= 127) | (b == 91) { return 255; }
+        if b == 45 {
+            if k == 7 { return prev; }
+            if k == 12 { return 255; }
+        }
+        return 7;
+    }
+    if (k == 3) & (b == 63) { return 4; }
+    if (k == 2) & ((b == 63) | (b == 43)) { return 0; }
+    if (b == 42) | (b == 43) | (b == 63) { return if k == 1 { 2 } else { 255 }; }
+    if b == 123 { return 255; }
+    if b == 40 { return 3; }
+    if b == 91 { return 5; }
+    if b == 92 { return 9; }
+    if (b == 94) | (b == 36) | (b == 124) { 0 } else { 1 }
+}
+
+fn regex_text(k: u8, prev: u8, depth: u64, s: &[u8]) -> bool
+    ensures { result ≡ ds.regex_text k prev depth s.now }
+{
+    let Some((ch, bs)) = s.split_first() else {
+        return (depth == 0) & ((k < 3) | (k == 10) | (k == 11))
+    };
+    let b = *ch;
+    let next = regex_step(k, prev, b);
+    if next == 255 { return false; }
+    if next == 3 { return (depth < 100) && regex_text(next, b, depth.saturating_add(1), bs); }
+    if (k < 4) & (b == 41) { return (depth != 0) && regex_text(next, b, depth.saturating_sub(1), bs); }
+    regex_text(next, b, depth, bs)
+}
+
+fn regex_args(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.regex_args (reverse rev.now) }
+{
+    let Some((Expr::Lit(Lit::Str(s), _), xs)) = rev.split_last() else { return false };
+    if xs.len() == 0 { return (s.len() <= 1024) && regex_text(0, 0, 0, s); }
+    let Some((Expr::Lit(Lit::Str(f), _), ys)) = xs.split_last() else { return false };
+    (ys.len() == 0) && (s.len() <= 1024) && (f.len() <= 1024) && regex_flags(f) && regex_text(0, 0, 0, s)
+}
+/// A submodule explicitly reached through Base, e.g. Base.ScopedValues.
+fn submodule(e: &Expr, owner: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ ds.submodule e.now owner.now name.now }
+{
+    let Expr::App(q) = e else { return false };
+    let (Expr::App(r), Expr::Quoted(t)) = (&q.0, &q.1) else { return false };
+    let Expr::Sym(x, _) = &**t else { return false };
+    head_is(Head::Token(Kind::Dot), &r.0) & qualified(&r.1, b"Base", owner) & same(x, name)
+}
+
+/// Base.threadingconstructs requires a quoted schedule and a loop or comprehension.
+fn loop_body(body: &Expr) -> bool
+    ensures { result ≡ ds.loop_body body.now }
+{
+    crate::doc_root(Head::Token(Kind::KwFor), body)
+        | crate::doc_root(Head::Comprehension, body) | crate::doc_root(Head::TypedComprehension, body)
+}
+
+fn threaded(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.threaded (reverse rev.now) }
+{
+    let Some((x, rest)) = rev.split_last() else { return false };
+    let Some((body, xs)) = rest.split_last() else { return loop_body(x) };
+    let Expr::Quoted(q) = x else { return false };
+    let Expr::Sym(t, _) = &**q else { return false };
+    loop_body(body) & (xs.len() == 0) & (same(t, b"static") | same(t, b"dynamic") | same(t, b"greedy"))
+}
+
+/// A literal callback name has to exist now. A dollar splice waits for the call.
+fn callback(x: &Expr) -> bool
+    ensures { result ≡ ds.callback x.now }
+{
+    if let Expr::Sym(t, _) = x { return eval::base_names::is_base_export(t); }
+    crate::doc_root(Head::Token(Kind::Dollar), x) | crate::doc_root(Head::Token(Kind::Arrow), x)
+        | crate::doc_root(Head::Token(Kind::KwFunction), x)
+}
+
+fn cpu_args(xs: &[Expr]) -> bool
+    ensures { result ≡ ds.cpu_args (reverse xs.now) }
+{
+    let Some((x, rest)) = xs.split_last() else { return true };
+    let valid = match x { Expr::Lit(Lit::Str(_), _) => true, _ => crate::is_sym(x) };
+    valid && cpu_args(rest)
+}
+
+/// A subset of VersionNumber: up to three decimal components that fit in UInt32.
+fn version_digits(dots: u64, n: u64, s: &[u8]) -> bool
+    ensures { result ≡ ds.version_digits dots n s.now }
+{
+    let Some((ch, bs)) = s.split_first() else { return n != 0 };
+    if *ch == 46 { return (n != 0) && (dots < 2) && version_digits(dots.saturating_add(1), 0, bs); }
+    (*ch >= 48) && (*ch <= 57) && (n < 9) && version_digits(dots, n.saturating_add(1), bs)
+}
+
+fn version_arg(e: &Expr) -> bool
+    ensures { result ≡ ds.version_arg e.now }
+{
+    let Expr::Lit(Lit::Str(s), _) = e else { return false };
+    version_digits(0, 0, s)
+}
+
+/// Byte strings use the same escape parser as Base.unescape_string.
+fn byte_arg(e: &Expr) -> bool
+    ensures { result ≡ ds.byte_arg e.now }
+{
+    let Expr::Lit(Lit::Str(s), _) = e else { return false };
+    match eval::text::unescape(s) {
+        base::values::Outcome::Ok(_) => true,
+        base::values::Outcome::Thrown(_) => false,
+    }
+}
+
+/// Shell metacharacters outside quotes require the command parser.
+fn command_meta(b: u8) -> bool
+    ensures { result ≡ ds.command_meta b }
+{
+    (b == 35) | (b == 123) | (b == 125) | (b == 91) | (b == 93) | (b == 60) | (b == 62)
+        | (b == 124) | (b == 38) | (b == 42) | (b == 63) | (b == 59)
+}
+
+/// Track the opening quote and parentheses in dollar interpolations. A
+/// single-quoted word takes every byte literally until the next single quote.
+fn command_text(q: u8, d: u64, esc: bool, dollar: bool, s: &[u8]) -> bool
+    ensures { result ≡ ds.command_text q d esc dollar s.now }
+{
+    let Some((ch, bs)) = s.split_first() else { return (q == 0) & (d == 0) & !esc & !dollar };
+    let b = *ch;
+    if esc { return command_text(q, d, false, false, bs); }
+    if q == 39 { return command_text(if b == 39 { 0 } else { q }, d, false, false, bs); }
+    if b == 92 { return command_text(q, d, true, false, bs); }
+    if (b == 34) | ((q == 0) & (b == 39)) {
+        return command_text(if b == q { 0 } else { b }, d, false, false, bs);
+    }
+    if (b == 40) & (dollar | (0 < d)) { return command_text(q, d.saturating_add(1), false, false, bs); }
+    if (b == 41) & (0 < d) { return command_text(q, d.saturating_sub(1), false, false, bs); }
+    ((q != 0) | (d != 0) | !(command_meta(b) | (b == 40) | (b == 41)))
+        && !(dollar & (b <= 32)) && command_text(q, d, false, b == 36, bs)
+}
+
+fn command_args(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.command_args (reverse rev.now) }
+{
+    let Some((Expr::Lit(Lit::Str(s), _), xs)) = rev.split_last() else { return false };
+    (xs.len() == 0) && (s.len() <= 1024) && command_text(0, 0, false, false, s)
+}
+
+/// Base.destructure_callex also accepts a property or index assignment.
+fn invoke_write(e: &Expr) -> bool
+    ensures { result ≡ ds.invoke_write e.now }
+{
+    let Expr::App(p) = e else { return false };
+    let Expr::App(q) = &p.0 else { return false };
+    head_is(Head::Token(Kind::Eq), &q.0) & location(&q.1)
+}
+
+/// A callback names the signature when installed. Check the type or its
+/// constructor here. Only the method knows its static type parameters.
+fn callback_type(e: &Expr) -> bool
+    ensures { result ≡ ds.callback_type e.now }
+{
+    if let Expr::Sym(t, _) = e { return eval::base_names::is_base_export(t); }
+    let Expr::App(p) = e else { return false };
+    if head_is(Head::Curly, &p.0) {
+        let Expr::Sym(t, _) = &p.1 else { return false };
+        return eval::base_names::is_base_export(t);
+    }
+    callback_type(&p.0)
+}
+
+fn callback_tuple(e: &Expr) -> bool
+    ensures { result ≡ ds.callback_tuple e.now }
+{
+    if let Expr::App(p) = e { return callback_type(&p.1) && callback_tuple(&p.0); }
+    head_is(Head::Tuple, e)
+}
+
+/// The type list of @cfunction must be a literal tuple.
+fn callback_types(xs: &[Expr]) -> bool
+    ensures { result ≡ ds.callback_types (reverse xs.now) }
+{
+    let Some((rt, rest)) = xs.split_last() else { return false };
+    let Some((args, tail)) = rest.split_last() else { return false };
+    (tail.len() == 0) & callback_type(rt) & callback_tuple(args)
+}
+/// Only postpone calls whose arguments fit their expander. Most Base macros
+/// take one expression. Variable arity, syntax checks and literal parsers are
+/// separate cases. A missing macro inside an argument still fails validation.
+fn delayed_args(t: &[u8], rev: &[Expr]) -> bool
+    ensures { result ≡ ds.delayed_args t.now (reverse rev.now) }
+{
+    let Some((x, xs)) = rev.split_last() else {
+        return same(t, b"@show") | same(t, b"@__MODULE__")
+            | same(t, b"@__FUNCTION__") | same(t, b"@locals")
+    };
+    if same(t, b"@b_str") { return (xs.len() == 0) & byte_arg(x); }
+    if same(t, b"@v_str") { return (xs.len() == 0) & version_arg(x); }
+    if same(t, b"@isdefined") { return crate::is_sym(x) & (xs.len() == 0); }
+    if same(t, b"@static") { return static_test(x) & (xs.len() == 0); }
+    if same(t, b"@view") { return crate::doc_root(Head::Ref, x) & (xs.len() == 0); }
+    if same(t, b"@cpu_supports") { return crate::is_sym(x) & (xs.len() != 0) & cpu_args(xs); }
+    if same(t, b"@cfunction") { return callback(x) & callback_types(xs); }
+    if same(t, b"@invoke") | same(t, b"@invokelatest") {
+        return (xs.len() == 0) & (crate::doc_root(Head::Call, x) | location(x) | invoke_write(x));
+    }
+    if same(t, b"@threadcall") { return xs.len() >= 2; }
+    if same(t, b"@simd") {
+        let Some((body, rest)) = xs.split_last() else { return crate::doc_root(Head::Token(Kind::KwFor), x) & !crate::has_jump(x) };
+        let Expr::Sym(name, _) = x else { return false };
+        same(name, b"ivdep") & (rest.len() == 0)
+            & crate::doc_root(Head::Token(Kind::KwFor), body) & !crate::has_jump(body)
+    } else {
+        ordinary_args(t, xs)
+    }
+}
+
+fn ordinary_args(t: &[u8], xs: &[Expr]) -> bool
+    ensures { result ≡ ds.ordinary_args t.now (reverse xs.now) }
+{
+    if same(t, b"@lock") | same(t, b"@acquire") | same(t, b"@_lock_ios") | same(t, b"@handle_as") { return xs.len() == 1; }
+    if same(t, b"@time") | same(t, b"@timev") | same(t, b"@eval") { return xs.len() <= 1; }
+    if same(t, b"@show") | same(t, b"@assert") | same(t, b"@warn") | same(t, b"@debug")
+        | same(t, b"@error") | same(t, b"@info") | same(t, b"@something") | same(t, b"@coalesce") {
+        return true;
+    }
+    (xs.len() == 0) & !(same(t, b"@goto") | same(t, b"@label")
+        | same(t, b"@enum") | same(t, b"@deprecate") | same(t, b"@__FUNCTION__")
+        | same(t, b"@int128_str") | same(t, b"@uint128_str") | same(t, b"@generated")
+        | same(t, b"@inbounds") | same(t, b"@boundscheck") | same(t, b"@__MODULE__") | same(t, b"@locals"))
+}
+
+/// Desugaring can discard an unsupported subtree, such as a let with a
+/// destructured binding. Check macro names in the original argument first.
+fn nested_names(e: &Expr) -> bool
+    ensures { result ≡ ds.nested_names e.now }
+{
+    let Expr::App(p) = e else { return true };
+    if head_is(Head::Token(Kind::KwQuote), &p.0) { return true; }
+    if head_is(Head::Macrocall, &p.0) {
+        return match macro_name_of(&p.1) { Some(t) => known_macro(&p.1, &t), None => true };
+    }
+    nested_names(&p.0) && nested_names(&p.1)
+}
+
+fn argument_names(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.argument_names (reverse rev.now) }
+{
+    let Some((x, xs)) = rev.split_last() else { return true };
+    nested_names(x) && argument_names(xs)
+}
+
+/// Leave a call opaque until reached, visiting its arguments for nested failures.
+pub(crate) fn deferrable(m: &Expr, rev: &[Expr]) -> bool
+    ensures { result ≡ ds.deferrable m.now (reverse rev.now) }
+{
+    if !argument_names(rev) { return false; }
+    match macro_name_of(m) {
+        Some(t) => known_macro(m, &t) & (if same(&t, b"@r_str") { regex_args(rev) } else { delayed_args(&t, rev) }),
+        None => match m {
+            Expr::GlobalRef(owner, name, _) => same(owner, b"Core") & same(name, b"@cmd") & command_args(rev),
+            _ => (qualified(m, b"GC", b"@preserve") & preserve_args(rev))
+                | (qualified(m, b"Threads", b"@spawn") & ((rev.len() == 1) | (rev.len() == 2)))
+                | (qualified(m, b"Threads", b"@threads") & threaded(rev))
+                | (submodule(m, b"ScopedValues", b"@with") & (rev.len() >= 2)),
+        },
+    }
+}
+
+/// The remaining atomic writes need a field or index, never a local name.
+fn location(e: &Expr) -> bool
+    ensures { result ≡ ds.location e.now }
+{
+    crate::doc_root(Head::Ref, e) | crate::doc_root(Head::Token(Kind::Dot), e)
+}
+
+fn atomic_write(e: &Expr) -> bool
+    ensures { result ≡ ds.atomic_write e.now }
+{
+    let Expr::App(p) = e else { return false };
+    let Expr::App(q) = &p.0 else { return false };
+    if let Expr::Named(_, _) = &q.0 { return location(&q.1); }
+    head_is(Head::Token(Kind::Eq), &q.0) & crate::doc_root(Head::Ref, &q.1)
+}
+
+pub(crate) fn atomic_later(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.atomic_later (reverse rev.now) }
+{
+    let Some((x, xs)) = rev.split_last() else { return false };
+    let Some((y, ys)) = xs.split_last() else { return atomic_write(x) };
+    if ys.len() == 0 { return atomic_write(y); }
+    (ys.len() == 1) & location(x) & crate::is_sym(y)
 }
