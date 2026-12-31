@@ -215,7 +215,8 @@ an issue or one step of it. Its exits:
    presubmit).
 2. Run the presubmit, which is the only gate, since there is no CI:
    - the full `tools/shell/presubmit.sh` on a single PR, or on the top layer of a stack;
-   - `tools/shell/presubmit.sh --smoke BASE` between the layers of a stack.
+   - `tools/shell/presubmit.sh --static` alone on each layer below a stack's top; if the top fails,
+     halve to the first failing layer, with only the failing targets (#3680, CONTRIBUTING.md §4).
    It runs long, so run it in the background, and don't edit that tree while it runs.
 3. Push, and open the PR. The body says what changed and how it was checked.
 4. Wait until GitHub's mergeable state is known, then squash-merge, with `(#PR)` in the subject: `gh pr merge N --squash

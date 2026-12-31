@@ -361,8 +361,9 @@ belongs to.
   lines of others' work. Reset to `$(git merge-base HEAD origin/main)`, or to the layer below, and check
   `git show --stat HEAD` names only your files (#1484).
 - **A stack's layer gets its own fixes.** A bug found while building a higher layer, in something a
-  lower layer did, is fixed in that lower layer (amend it, `gh stack rebase`); then smoke-check every
-  layer below the top. Fixed above, the lower layer failed its own smoke check (#784, spill 050).
+  lower layer did, is fixed in that lower layer (amend it, `gh stack rebase`). Fixed above, the lower
+  layer doesn't hold by itself, and a later halving search through the history stops at it (#784,
+  spill 050; since #3680 the layers below the top get `--static` only, so nothing else catches it).
 - **Chain a commit on the static check with `&&`, not `;`** (spill 061): `presubmit.sh --static; git
   commit` commits whatever the check said. Write `presubmit.sh --static > LOG && git commit …`.
 - **A failed `gh stack init` leaves you on `main`,** and the commits that follow land there (2026-12-24:
