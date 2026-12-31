@@ -79,6 +79,79 @@ test("a table's divider line among rows is not mistaken for a marker", () => {
   expect(resolveMarkers(text).text).toBe(text);
 });
 
+test("one module added by both in two places, which git takes without a conflict (#4452)", () => {
+  const files = ["base", "ours", "theirs"].map((side) => data(`twins.${side}`)) as [string, string, string];
+  const plain = spawnSync("git", ["merge-file", "-p", files[1], files[0], files[2]], { encoding: "utf8" });
+  expect(plain.status).toBe(0);
+  expect(plain.stdout.match(/^pub mod Leaf$/gm)?.length).toBe(2);
+  const got = mergeThree(...files, "crates/verne/types/specs/Lemmas.antt");
+  expect(got.left).toBe(0);
+  expect(got.text).toBe(readFileSync(data("twins.main"), "utf8"));
+});
+
+/** The merge of three lists, given as lines. */
+const threeLists = (base: string[], ours: string[], theirs: string[], path = "Lemmas.antt") => {
+  const dir = mkdtempSync(join(tmpdir(), "rowmerge-twins-"));
+  try {
+    const files = [base, ours, theirs].map((lines, i) => {
+      writeFileSync(join(dir, `${i}`), [...lines, ""].join("\n"));
+      return join(dir, `${i}`);
+    }) as [string, string, string];
+    return mergeThree(...files, path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+test("twins and their comments (#4452)", () => {
+  const [a, b, c, d] = ["pub mod A", "pub mod B", "pub mod C", "pub mod D"] as const;
+  const x = "pub mod X";
+  const base = [a, b, c, d];
+  const text = (...lines: string[]) => [...lines, ""].join("\n");
+  const note = "-- About X.";
+  // The same comment, once, where ours has it; theirs' other module keeps its place.
+  expect(threeLists(base, [a, b, c, d, note, x], [a, note, x, b, c, "pub mod T", d])).toMatchObject({ left: 0, text: text(a, b, c, "pub mod T", d, note, x) });
+  // Only ours has a comment: nothing of theirs is lost.
+  expect(threeLists(base, [a, b, c, d, note, x], [a, x, b, c, d])).toMatchObject({ left: 0, text: text(a, b, c, d, note, x) });
+  // Theirs' comment also heads another module, so it stays with that one.
+  expect(threeLists(base, [a, b, c, d, x], [a, note, x, "pub mod Y", b, c, d])).toMatchObject({ left: 0, text: text(a, note, "pub mod Y", b, c, d, x) });
+  // A comment that both sides added to head one module, under which theirs put another: ours has both.
+  const shared = threeLists(base, ["pub mod Y", a, note, x, b, c, d], [a, note, x, "pub mod Y", b, c, d]);
+  expect(shared).toMatchObject({ left: 0, text: text("pub mod Y", a, note, x, b, c, d) });
+  // Two comments: a conflict around both copies, and `--resolve` doesn't settle it by itself.
+  const two = threeLists(base, [a, b, c, d, "-- Ours.", x], [a, "-- Theirs.", x, b, c, d]);
+  expect(two.left).toBe(1);
+  expect(two.text).toContain(text("<<<<<<< listed twice: keep one", "-- Theirs.", x, "||||||| base", "=======", ">>>>>>> rowmerge"));
+  expect(two.text).toContain(text("<<<<<<< listed twice: keep one", "-- Ours.", x, "||||||| base", "=======", ">>>>>>> rowmerge"));
+  expect(resolveMarkers(two.text)).toMatchObject({ resolved: 0, left: 2 });
+  // Twice for another cause, a module that both moved: marked too.
+  const long = [a, b, c, d, "pub mod E", "pub mod F", "pub mod G", x];
+  const to = (i: number) => [...long.slice(0, i), x, ...long.slice(i, -1)];
+  const moved = threeLists(long, to(1), to(4));
+  expect(moved.left).toBe(1);
+  expect(moved.text.match(/^<{7} listed twice/gm)?.length).toBe(2);
+});
+
+test("one row added by both in two places of a table, or of a `.tsv` (#4452)", () => {
+  const head = ["| Name | Says |", "|---|---|"];
+  const base = [...head, row("a"), row("b"), row("c"), row("d")];
+  const got = threeLists(base, [...base, row("x")], [...head, row("a"), row("x"), row("b"), row("c"), row("d")], "PROOFS.md");
+  expect(got).toMatchObject({ left: 0, text: [...base, row("x"), ""].join("\n") });
+  // With a conflict in the merge until theirs' copy is gone.
+  const near = threeLists(base, [...head, row("a"), row("x"), row("b"), row("c"), row("d")], [...head, row("a"), row("t"), row("b"), row("x"), row("c"), row("d")], "PROOFS.md");
+  expect(near.left).toBe(0);
+  expect(near.text.split("\n").slice(2, -1).sort()).toEqual(["a", "b", "c", "d", "t", "x"].map((k) => row(k)).sort());
+  // In another table it is another row.
+  const second = ["", "## Other", "", ...head, row("o")];
+  const both = threeLists([...base, ...second], [...base, row("x"), ...second], [...base, ...second, row("x")], "PROOFS.md");
+  expect(both.text.split("\n").filter((line) => line === row("x")).length).toBe(2);
+  const tsv = ["1\ta", "2\tb", "3\tc", "4\td"];
+  expect(threeLists(tsv, [...tsv, "9\tx"], ["1\ta", "9\tx", "2\tb", "3\tc", "4\td"], "registry.tsv").text).toBe([...tsv, "9\tx", ""].join("\n"));
+  // A list of programs repeats lines on purpose.
+  const programs = ["p 1", "p 2", "p 3", "p 4"];
+  expect(threeLists(programs, [...programs, "q"], ["p 1", "q", "p 2", "p 3", "p 4"], "regressions.txt").text).toBe(["p 1", "q", "p 2", "p 3", "p 4", "q", ""].join("\n"));
+});
+
 for (const name of ["regressions", "ledger", "edited"]) {
   test(`replay ${name}: git conflicts, rowmerge gives what main has`, () => {
     const plain = spawnSync("git", ["merge-file", "-p", data(`${name}.ours`), data(`${name}.base`), data(`${name}.theirs`)]);

@@ -24,8 +24,13 @@
 // itself, so the driver also compares the three files: where a row that the base names once was changed
 // by both sides, or removed by one and changed by the other, or the result doesn't hold the three-way
 // merge of that row, every conflict stays (`--resolve` and `restack.ts`, which have only the markers,
-// can't check this). Lines that git merges without a conflict are
-// git's: it can list one first cell twice. A row file whose rows must stay in key order (`ORDERED`: the refusal
+// can't check this).
+//
+// Git merges two additions in different places without a conflict. Where both sides added the same module
+// line, table row (in one table) or `.tsv` row, the driver keeps ours' and merges theirs again without its
+// copy, with that module's comment if ours has the same one (#4452); a list of modules never comes out
+// naming one twice without conflict markers. Other lines that git merges without a conflict are git's: it
+// can list one first cell twice. A row file whose rows must stay in key order (`ORDERED`: the refusal
 // registry, by code) is sorted after a clean merge, since keeping both sides puts theirs after ours.
 //
 // `.gitattributes` gives the row files `merge=rows`. A clone runs this for them once `--install` has
@@ -43,7 +48,9 @@
 // expects of a driver; 2 for a usage or git error.
 
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 /** One conflict's three sides, as lines without their newlines. */
 export interface Conflict {
@@ -537,13 +544,139 @@ function contested(base: string, ours: string, theirs: string, merged: string | 
     });
 }
 
-/** Three versions of a file merged: git's own merge, then each conflict settled that can be. */
-export function mergeThree(
-    base: string,
-    ours: string,
-    theirs: string,
-): { text: string; resolved: number; left: number; notes: string[] } {
-    const run = spawnSync("git", ["merge-file", "-p", "--diff3", ours, base, theirs], {
+// ---- A line that both sides added, in two places (#4452)
+
+type Merged = { text: string; resolved: number; left: number; notes: string[] };
+
+/** A list of modules (`specs/Lemmas.antt`): `pub mod` lines, comments and blank lines, nothing else. */
+const isList = (lines: string[]) =>
+    lines.some((l) => MODULE.test(l)) && lines.every((l) => l.trim() === "" || COMMENT.test(l) || MODULE.test(l));
+
+/**
+ * The lines of the comment that a side added with the module at `i`, nearest first: comment lines above it
+ * that the base doesn't have, past other new modules that stand under the same comment.
+ */
+function newComment(lines: string[], i: number, old: Set<string>): number[] {
+    const at: number[] = [];
+    let past = false;
+    for (let j = i - 1; j >= 0; j--) {
+        const line = lines[j]!;
+        if (line.trim() === "") {
+            if (at.length > 0 || past) break;
+            continue;
+        }
+        if (old.has(line)) break;
+        if (COMMENT.test(line)) at.push(j);
+        else if (MODULE.test(line) && at.length === 0) past = true;
+        else break;
+    }
+    return at;
+}
+
+/**
+ * The lines (modules, table rows, a `.tsv`'s rows) that both sides added and `merged` has twice: a row
+ * twice in one table, where it is a table row.
+ */
+function addedTwice(base: string[], ours: string[], theirs: string[], merged: string[], tsv: boolean): Set<string> {
+    const old = new Set(base);
+    const list = isList(ours) && isList(theirs);
+    const where = (lines: string[]) => {
+        const at = places(lines);
+        const out = new Map<string, number>();
+        lines.forEach((line, i) => {
+            const table = ROW.test(line) && !DIVIDER.test(line) && !DIVIDER.test(lines[i + 1] ?? "") ? at[i]?.table : undefined;
+            const row = tsv && line.includes("\t") && !line.startsWith("#");
+            if (table === undefined && !row && !(list && MODULE.test(line))) return;
+            const key = `${table ?? ""}\n${line}`;
+            out.set(key, (out.get(key) ?? 0) + 1);
+        });
+        return out;
+    };
+    // Without its marker lines, a table with a conflict left in it is one table.
+    const [mine, yours, got] = [where(ours), where(theirs), where(merged.filter((l) => !/^(<{7}|\|{7}|={7}$|>{7})( |$)/.test(l)))];
+    const out = new Set<string>();
+    for (const [key, times] of got) {
+        const line = key.slice(key.lastIndexOf("\n") + 1);
+        if (times > 1 && mine.has(key) && yours.has(key) && !old.has(line)) out.add(line);
+    }
+    return out;
+}
+
+/**
+ * Theirs without its copies of `twice`, so that ours' place is the one. A module's comment goes with it
+ * when no other module stands under it. Where that would lose what theirs says (another comment than ours
+ * has on the module, or one that ours lacks altogether), the copy stays, for a person.
+ */
+function withoutTwins(base: string[], ours: string[], theirs: string[], twice: Set<string>, notes: string[]): string[] {
+    const old = new Set(base);
+    const added = (line: string | undefined) => line !== undefined && MODULE.test(line) && !old.has(line);
+    const words = (lines: string[], at: number[]) => at.map((k) => lines[k]!).reverse().join("\n");
+    const has = new Set(ours);
+    let out = theirs;
+    for (let i = 0; i < out.length; i++) {
+        const line = out[i]!;
+        if (!twice.has(line)) continue;
+        let from = i;
+        if (MODULE.test(line)) {
+            const comment = newComment(out, i, old);
+            const others = comment.length > 0 && (added(out[i + 1]) || added(out[i - 1]));
+            if (comment.length > 0 && !others) {
+                const mine = words(ours, newComment(ours, ours.indexOf(line), old));
+                const lost = mine !== "" || comment.some((k) => !has.has(out[k]!));
+                if (words(out, comment) !== mine && lost) continue;
+                from = Math.min(...comment);
+            }
+        }
+        out = [...out.slice(0, from), ...out.slice(i + 1)];
+        notes.push(`both added \`${line}\` in different places; kept it in ours'`);
+        i = from - 1;
+    }
+    return out;
+}
+
+/** Conflict markers around every copy of a module that a list still names twice outside a conflict. */
+function markTwice(base: string[], merged: Merged): Merged {
+    const old = new Set(base);
+    const lines = merged.text.split("\n");
+    const at = new Map<string, number[]>();
+    let inside = false;
+    lines.forEach((line, i) => {
+        if (/^<{7}( |$)/.test(line)) inside = true;
+        else if (/^>{7}( |$)/.test(line)) inside = false;
+        const name = MODULE.exec(line)?.[0];
+        if (!inside && name) (at.get(name) ?? at.set(name, []).get(name)!).push(i);
+    });
+    const twice = [...at].filter(([, where]) => where.length > 1);
+    if (twice.length === 0) return merged;
+    const spans = new Map<number, number>();
+    for (const [, where] of twice) {
+        for (const i of where) {
+            // The comment goes into the block too, when this module alone stands under it.
+            const comment = newComment(lines, i, old);
+            const from = comment.length > 0 ? Math.min(...comment) : i;
+            const next = lines[i + 1] ?? "";
+            const alone = lines.slice(from, i).every((l) => !MODULE.test(l)) && !(MODULE.test(next) && !old.has(next));
+            spans.set(alone ? from : i, i);
+        }
+    }
+    const out: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+        const to = spans.get(i);
+        if (to === undefined) {
+            out.push(lines[i]!);
+            continue;
+        }
+        out.push("<<<<<<< listed twice: keep one", ...lines.slice(i, to + 1), "||||||| base", "=======", ">>>>>>> rowmerge");
+        i = to;
+    }
+    const notes = twice.map(([name]) => `\`${name}\` is listed twice: keep one`);
+    return { ...merged, text: out.join("\n"), left: merged.left + twice.length, notes: [...merged.notes, ...notes] };
+}
+
+/** git's own merge of three files, then each conflict settled that can be; `name` stands for theirs' file. */
+function threeWay(base: string, ours: string, theirs: string, name = theirs): Merged {
+    const labels = ["-L", ours, "-L", base, "-L", name];
+    const run = spawnSync("git", ["merge-file", "-p", "--diff3", ...labels, ours, base, theirs], {
         encoding: "utf8",
         maxBuffer: 1 << 28,
     });
@@ -559,6 +692,37 @@ export function mergeThree(
         return { text: run.stdout, resolved: 0, left: merged.left + merged.resolved, notes: [] };
     }
     return merged;
+}
+
+/**
+ * Three versions of a file merged (`threeWay`), and then no line that both added is there twice: git takes
+ * two additions in different places without a conflict (#4452), so theirs is merged again without its
+ * copy. A list that would still name a module twice, whatever the cause, gets conflict markers around the
+ * copies. `path` is the file's name in the tree.
+ */
+export function mergeThree(base: string, ours: string, theirs: string, path = ""): Merged {
+    let merged = threeWay(base, ours, theirs);
+    const [was, mine, yours] = [base, ours, theirs].map((file) => readFileSync(file, "utf8").split("\n")) as [
+        string[],
+        string[],
+        string[],
+    ];
+    const twice = addedTwice(was, mine, yours, merged.text.split("\n"), path.endsWith(".tsv"));
+    if (twice.size > 0) {
+        const notes: string[] = [];
+        const rest = withoutTwins(was, mine, yours, twice, notes);
+        if (rest.length < yours.length) {
+            const dir = mkdtempSync(join(tmpdir(), "rowmerge-"));
+            try {
+                writeFileSync(join(dir, "theirs"), rest.join("\n"));
+                const again = threeWay(base, ours, join(dir, "theirs"), theirs);
+                merged = { ...again, notes: [...again.notes, ...notes] };
+            } finally {
+                rmSync(dir, { recursive: true, force: true });
+            }
+        }
+    }
+    return isList(mine) && isList(yours) ? markTwice(was, merged) : merged;
 }
 
 // A commit from before this tool has no file to run, so the driver falls back to git's own merge
@@ -581,7 +745,7 @@ function main(argv: string[]): number {
     const [mode, ...rest] = argv;
     if (mode === "--driver" && rest.length >= 3) {
         const [base, ours, theirs] = rest as [string, string, string];
-        const merged = mergeThree(base, ours, theirs);
+        const merged = mergeThree(base, ours, theirs, rest[3]);
         writeFileSync(ours, merged.left === 0 && rest[3] ? ordered(rest[3], merged.text) : merged.text);
         if (merged.resolved > 0) {
             console.error(`rowmerge: ${rest[3] ?? ours}: settled ${merged.resolved} conflict(s)`);

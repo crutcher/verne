@@ -15,3 +15,6 @@ In `edited` the second layer changed a row the first sat beside: an edit by one 
 merge row by row takes (#4444). Of 51 such pairs in the row files that day, git conflicted on all, and `rowmerge` resolved 48: 43 byte
 for byte as `main` has them, 4 with the same rows in another order, and one that differs by a blank
 line. It left 3, each an edit (#1742), before rows were merged against the base.
+
+`twins` is made after #4452: `crates/verne/types/specs/Lemmas.antt`, both sides adding `pub mod Leaf`, one
+at the end and one near the top. git merges that without a conflict; `twins.main` has it once, at ours' place.
