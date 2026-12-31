@@ -272,8 +272,9 @@ pub enum Core {
     /// `abstract type t <: s end` (#740): the type's name, and its supertype's (none: `Any`).
     TypeDecl(Vec<u8>, Option<Vec<u8>>),
     /// `struct t <: s … end` (#740): where it starts, the type's name, its supertype's, whether it is
-    /// mutable, its fields' names and types.
-    StructDecl(usize, Vec<u8>, Option<PType>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool),
+    /// mutable, its fields' names and types, whether it has default constructors, and how many
+    /// fields its inner constructors always initialize.
+    StructDecl(usize, Vec<u8>, Option<PType>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool, usize),
     /// `const x = v` (#1867): `x` declared constant to the value bound to `#const`.
     ConstDecl(Vec<u8>),
     /// `x::T` declared (#2351, #2080): the name and its type's expression, unevaluated.
@@ -5062,7 +5063,7 @@ pub fn has_def(c: &Core) -> bool
         Core::Lambda(_, _, _) => true,
         Core::FnDecl(_) => true,
         Core::TypeDecl(_, _) => true,
-        Core::StructDecl(_, _, _, _, _, _, _) => true,
+        Core::StructDecl(_, _, _, _, _, _, _, _) => true,
         Core::App(p) => has_def(&p.0) | has_def(&p.1),
         Core::Assign(_, _, v) => has_def(v),
         Core::TypedDecl(_, t) => has_def(t),
@@ -6362,6 +6363,80 @@ fn struct_fields(t: &[u8], body: Expr) -> Option<(Vec<Vec<u8>>, Vec<Option<PType
     struct_body(t, h, items)
 }
 
+fn unqualified_new(e: &Expr) -> bool
+    ensures { result ≡ ds.unqualified_new e.now }
+{
+    match e {
+        Expr::Sym(x, _) => same(x, b"new"),
+        _ => false,
+    }
+}
+
+/// Whether a call's callee is the unqualified `new` or `new{…}`.
+fn init_new_callee(e: &Expr) -> bool
+    ensures { result ≡ ds.init_new_callee e.now }
+{
+    let mut callee = e;
+    'spine: loop {
+        match callee {
+            Expr::App(p) => match &p.0 {
+                Expr::App(_) => callee = &p.0,
+                Expr::Head(h, _) => return same_head(*h, Head::Curly) & unqualified_new(&p.1),
+                _ => return false,
+            },
+            _ => return unqualified_new(callee),
+        }
+    }
+}
+
+fn initialized_arg(k: usize, n: usize, e: &Expr) -> usize
+    ensures { result ≡ ds.initialized_arg k n e.now }
+{
+    if doc_root(Head::Splat, e) {
+        k
+    } else if k <= n {
+        n
+    } else {
+        n + 1
+    }
+}
+
+/// Scan the left-associated applications with a stack, so a long constructor body does not
+/// add call frames. Each pending expression carries the positional count from its outer spine.
+fn initialized_scan(k: usize, e: &Expr) -> usize
+    ensures { result ≡ ds.initialized_in k k 0 e.now }
+{
+    let mut lowest = k;
+    let mut pending: Vec<(&Expr, usize)> = vec![(e, 0)];
+    while pending.len() > 0 {
+        let Some((item, count)) = pending.pop() else {
+            return lowest;
+        };
+        if let Expr::App(p) = item {
+            if let Expr::Head(h, _) = &p.0 {
+                if same_head(*h, Head::Call) && init_new_callee(&p.1) {
+                    lowest = lowest.min(count);
+                    continue;
+                }
+            }
+            pending.push((&p.1, 0));
+            pending.push((&p.0, initialized_arg(k, count, &p.1)));
+        }
+    }
+    lowest
+}
+
+/// The smallest `new` arity in the constructor syntax, capped at the number of fields (#4015).
+fn min_initialized(k: usize, cs: &[Expr]) -> usize
+    ensures { result ≡ ds.min_initialized k cs.now }
+{
+    let mut lowest = k;
+    for c in cs {
+        lowest = initialized_scan(lowest, c);
+    }
+    lowest
+}
+
 /// `new`'s callee in a constructor of `k` fields (`ds.new_head`, #1700).
 fn new_head(k: usize) -> Core
     ensures { result ≡ ds.new_head k }
@@ -6561,10 +6636,12 @@ fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<PType>, V
                 if has_dup(&ns) {
                     Core::Bad
                 } else if cs.len() == 0 {
-                    wrap_static(bs, Core::StructDecl(at, t, s, m, ns, ts, true))
+                    let ninit = ns.len();
+                    wrap_static(bs, Core::StructDecl(at, t, s, m, ns, ts, true, ninit))
                 } else if bs.len() == 0 {
                     let k = ns.len();
-                    Core::Seq(Box::new((Core::StructDecl(at, t, s, m, ns, ts, false), ctors_core(n, k, cs))))
+                    let ninit = min_initialized(k, &cs);
+                    Core::Seq(Box::new((Core::StructDecl(at, t, s, m, ns, ts, false, ninit), ctors_core(n, k, cs))))
                 } else {
                     Core::Bad
                 }
