@@ -519,6 +519,30 @@ What a body's mark is good for: `Rattle.eval.specs.Lemmas.Marks`.
 | `answers`, `admits-verdict`, `admits-value`, `admits-narrower` | The guard is the relation dispatch puts a call under a signature with; each valid value of an admitted call's type is one of the entry; a narrower call is admitted too. |
 | `rn_body_mark`, `reach-rn`, `holds_at-rn`, `usable-rn` | A mark with its worlds renamed by a strictly increasing `σ` holds, and may be used, in the renamed process exactly when the mark does. |
 
+## Exported lemmas (`lemmas/Later.antt`, #4337)
+
+What a run keeps of its bindings' partitions, for a process with a version left (`room`):
+`Rattle.eval.specs.Lemmas.Later`.
+
+| Name | Says |
+|---|---|
+| `Dated` | The first worlds in each name's chain strictly descend, from at most the newest version: a version opens at most one partition of a name. |
+| `Later`, `Carried`, `later-trans` | Each partition of a name in the first process is one in the second, with the same first world and a kind that `same_part` can't tell from it. |
+| `Step`, `step-refl`, `step-trans`, `up-step`, `same-step` | A change that keeps `Dated` and makes a later process, a preorder; one that leaves the bindings alone is such. |
+| `write-step`, `module_set_kind-step`, `module_define_const-step`, `module_declare-step`, `module_assign-step`, `module_put_initial-step`, `new_module-step`, `new_root-step`, `cur_set_publics-step`, `add_using-step`, `append-step` | So is each writer of a binding, of a module's record or of the version. |
+
+## Exported lemmas (`lemmas/EqualReadings.antt`, #4337)
+
+What equal readings of a global say, for a process and a later one of the same run:
+`Rattle.eval.specs.Lemmas.EqualReadings`.
+
+| Name | Says |
+|---|---|
+| `spot`, `found_kind`, `reach-lands` | The partition that a reading names, by its first world alone, is the one the read finds. |
+| `same-partition`, `same-constant`, `same-type` | Two reads whose readings are equal and name a partition find one of the same kind: the same constant up to `identical`, or a global of the same declared type. |
+| `constant-read`, `equal-constants` | A read that ends at a constant gives it, so the machine's two reads give `identical` values. |
+| `nothing-read`, `equal-nothing` | Two reads whose equal readings name no partition have the same outcome, but for the words of an `UndefVarError`; for one of Core's names, where no module was made in Core between them (`SameCore`, `core-made`, `core-changed`). |
+
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
 The order-only binding can't tell a run's versions from the run's versions renamed:

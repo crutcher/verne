@@ -1,0 +1,890 @@
+-- Equal readings of a global find the same (#4337; `specs/Marks.antt`'s `reach`): for processes `p` and `q` of one
+-- run, `q` later than `p` (`Lemmas.Later`), where a read of module `k`'s `n` ends at `r` in `p` at world `v`, and at the
+-- same `r` in `q` at world `w`:
+--
+-- - **Where `r` names a partition** (`spot`), both reads end at a partition with that first world, and the two have
+--   the same kind (`same-partition`): the same constant up to `identical` (`same-constant`), or a global of the
+--   same declared type (`same-type`). The machine's two reads of a constant give `identical` values
+--   (`equal-constants`).
+-- - **Where `r` names none**, the machine's two reads have the same outcome, but for the words of an
+--   `UndefVarError` (`equal-nothing`); for a name of Core's, if no module was made in Core between them.
+--
+-- The machine's reads are `ev.read_user`'s, Main's among them, but not a `baremodule`'s. `q` has to have a version
+-- left (`room`): at the last one, two partitions of a name can share their first world (`Lemmas.Later`).
+-- Not here: that a reading made once stays right while the process grows. It doesn't, until #3824.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, and-l, and-r
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, identical, Outcome, ok, thrown, undef_var_error, main_scope, declared_scope, module_scope
+from Rattle.base.specs.Lemmas.Identical use identical-refl
+from text.TextBytes use bytes
+use Rattle.dispatch.specs as dp
+from Rattle.xir.specs use Reach, own, import_of, used, implicit, ambiguous
+from Rattle.eval.specs.BaseNames use is_base_export
+from Rattle.eval.specs.Process use Process, Store, Global, Partition, PartKind, UserModule, chain,
+    declared_p, constant_p, imported_p, typed_p, same_part, user_at, room
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.EvalIr as ev
+from Rattle.eval.specs.Store use newest
+from Rattle.eval.specs.Marks use leads, stop_in, stop_at, ended, newest_first, target, taken, used_reach, seen_reach, base_reach,
+    user_reach, reach
+from Rattle.eval.specs.Lemmas.Later use parts, first_of, below, kind_from, Carried, bound, Dated, Later, from-below, room-back, user_at-some
+from Rattle.eval.specs.Lemmas.Marks use went, look-find, seen-way, main-reach, user-reach, StopFinds, stop-finds
+
+-- ---- Where a read stops in a chain
+
+-- The kind of the first partition of a chain that covers version `v` (`stop_in`'s, `pr.kind_in`'s).
+abbrev pub stop_kind : ℕ → List Partition → Option PartKind
+stop_kind v [] = none
+stop_kind v (q ∷ qs) = cond (dp.covers (Partition.live q) v) (some (Partition.kind q)) (stop_kind v qs)
+
+-- The kind of a chain's newest partition.
+abbrev pub newest_kind : List Partition → Option PartKind
+newest_kind [] = none
+newest_kind (q ∷ qs) = some (Partition.kind q)
+
+stop_at-parts : (v : ℕ) (n : List ℕ) (gs : List Global) → stop_at v n gs ≡ stop_in v (parts n gs)
+stop_at-parts v n [] = refl
+stop_at-parts v n (g ∷ rest) = elim (dec (same (Global.name g) n)) [ | inl a ↦ rw (a) refl | inr a ↦ rw (a) (stop_at-parts v n rest) ]
+
+-- **A first world says which partition**: in a chain whose first worlds descend, the partition a read stops at is the
+-- one with that first world.
+stopped : (u v : ℕ) (qs : List Partition) (s : ℕ × Option (ℕ × List ℕ)) → below u qs ≡ true → stop_in v qs ≡ some s
+    → (a : PartKind) × ((stop_kind v qs ≡ some a) × (kind_from s.0 qs ≡ some a))
+stopped u v [] s h e = absurd (cc (e))
+stopped u v (q ∷ qs) s h e = elim (dec (dp.covers (Partition.live q) v)) [
+  | inl c ↦
+      let i : (first_of q, leads (Partition.kind q)) ≡ s = grind_qf (c, e) in
+      let f : first_of q ≡ s.0 = ap (λ x. x.0) i in
+      let t : eqb (first_of q) s.0 ≡ true = grind (f) in
+      (Partition.kind q, (rw (c) refl, rw (t) refl))
+  | inr c ↦
+      let r = stopped (first_of q) v qs s (and-r _ _ h) (grind_qf (c, e)) in
+      let b = from-below (first_of q) s.0 r.0 qs (and-r _ _ h) r.1.1 in
+      let t : eqb (first_of q) s.0 ≡ false = grind (b) in
+      (r.0, (rw (c) r.1.0, rw (t) r.1.1))
+]
+
+headed : (n : List ℕ) (gs : List Global) (f : ℕ) → newest_first n gs ≡ some f
+    → (a : PartKind) × ((newest_kind (parts n gs) ≡ some a) × (kind_from f (parts n gs) ≡ some a))
+headed n [] f e = absurd (cc (e))
+headed n (g ∷ rest) f e = elim (dec (same (Global.name g) n)) [
+  | inl c ↦
+      let i : first_of (Global.part g) ≡ f = grind_qf (c, e) in
+      let t : eqb (first_of (Global.part g)) f ≡ true = grind (i) in
+      (Partition.kind (Global.part g), (rw (c) refl, rw (c, t) refl))
+  | inr c ↦
+      let r = headed n rest f (grind_qf (c, e)) in
+      (r.0, (rw (c) r.1.0, rw (c) r.1.1))
+]
+
+-- ---- The partition that a reading names
+
+-- The partition named where a read of module `k`'s `n` ends at `r`: its module, its name there and its first world.
+-- None where the read found no partition.
+abbrev pub spot : ℕ → List ℕ → Reach → Option (ℕ × (List ℕ × ℕ))
+spot k n (own f) = some (k, (n, f))
+spot k n (import_of j m (some f)) = some (j, (m, f))
+spot k n (import_of j m none) = none
+spot k n (used j f) = some (j, (n, f))
+spot k n (implicit (some f)) = some (1, (n, f))
+spot k n (implicit none) = none
+spot k n ambiguous = none
+
+-- The kind of the partition that a read of user module `j`'s `n` finds at version `v`.
+abbrev pub offered_kind : Process → ℕ → ℕ → List ℕ → Option PartKind
+offered_kind p v j n = elim (user_at j (Store.modules (Process.store p))) [ | some u ↦ stop_kind v (parts n (UserModule.globals u)) | none ↦ none ]
+
+-- The kind of the partition that the read finds there, at version `v`; Base's own bindings, by an import and by
+-- the implicit `using Base`, at the newest.
+abbrev pub found_kind : Process → ℕ → ℕ → List ℕ → Reach → Option PartKind
+found_kind p v k n (own f) = stop_kind v (parts n (bound k p))
+found_kind p v k n (import_of j m (some f)) = cond (eqb j 1) (newest_kind (parts m (bound 1 p))) (offered_kind p v j m)
+found_kind p v k n (import_of j m none) = none
+found_kind p v k n (used j f) = offered_kind p v j n
+found_kind p v k n (implicit (some f)) = cond (is_base_export n) (newest_kind (parts n (bound 1 p))) none
+found_kind p v k n (implicit none) = none
+found_kind p v k n ambiguous = none
+
+-- The read finds the partition that `r` names, if it names one.
+abbrev pub LandsAt : Process → ℕ → ℕ → List ℕ → Reach → Option (ℕ × (List ℕ × ℕ)) → Type 0
+LandsAt p v k n r (some s) = (a : PartKind) × ((found_kind p v k n r ≡ some a) × (kind_from s.1.1 (parts s.1.0 (bound s.0 p)) ≡ some a))
+LandsAt p v k n r none = zero ≡ zero
+
+abbrev pub Lands : Process → ℕ → ℕ → List ℕ → Reach → Type 0
+Lands p v k n r = LandsAt p v k n r (spot k n r)
+
+-- What a partition that ends the read is, in module `j`'s bindings `gs`.
+ended-kind : (u v : ℕ) (m : List ℕ) (gs : List Global) (f : ℕ) → below u (parts m gs) ≡ true → ended (stop_at v m gs) ≡ some f
+    → (a : PartKind) × ((stop_kind v (parts m gs) ≡ some a) × (kind_from f (parts m gs) ≡ some a))
+ended-kind u v m gs f h e = elim (dec_opt (stop_at v m gs)) [
+  | inr n ↦ absurd (grind_qf (n, e))
+  | inl sp ↦ elim (dec_opt sp.0.1) [
+    | inl tp ↦ absurd (grind_qf (sp.1, tp.1, e))
+    | inr t ↦
+        let i : sp.0.0 ≡ f = grind_qf (sp.1, t, e) in
+        let r = stopped u v (parts m gs) sp.0 h (sym (stop_at-parts v m gs) ∙ sp.1) in
+        (r.0, (r.1.0, subst (λ x. kind_from x (parts m gs) ≡ some r.0) i r.1.1))
+  ]
+]
+
+user-bound : (p : Process) (j : ℕ) (m : UserModule) → user_at j (Store.modules (Process.store p)) ≡ some m
+    → (bound j p ≡ UserModule.globals m) × (eqb j 1 ≡ false)
+user-bound p j m e = elim (dec (ltb j 3)) [
+  | inl t ↦ absurd (grind (t, e))
+  | inr t ↦
+      let a : eqb j 0 ≡ false = grind (t) in
+      let b : eqb j 1 ≡ false = grind (t) in
+      (rw (a, b, e) refl, b)
+]
+
+place-user : (us : List UserModule) (j : ℕ) (m : UserModule) → get_elem? us j ≡ some m → user_at (j + 3) us ≡ some m
+place-user us j m e =
+  let a : ltb (j + 3) 3 ≡ false = grind in
+  let b : (j + 3) - 3 ≡ j = grind in
+  rw (a, b) e
+
+user-lands : (p : Process) (v j : ℕ) (m : List ℕ) (u : UserModule) (f : ℕ) → Dated p → room p ≡ true
+    → user_at j (Store.modules (Process.store p)) ≡ some u → ended (stop_at v m (UserModule.globals u)) ≡ some f
+    → (a : PartKind) × ((offered_kind p v j m ≡ some a) × (kind_from f (parts m (bound j p)) ≡ some a))
+user-lands p v j m u f d o e h =
+  let g = (user-bound p j u e).0 in
+  let t = ended-kind (suc (newest p)) v m (UserModule.globals u) f (subst (λ x. below (suc (newest p)) (parts m x) ≡ true) g (d o j m)) h in
+  (t.0, (rw (e) t.1.0, rw (g) t.1.1))
+
+-- The bindings of Base's that module `k` reads through an import or its implicit `using`: Base's own, or none for a
+-- `baremodule`.
+abbrev pub Based : Process → List Global → Type 0
+Based p bg = (bg ≡ bound 1 p) ⊎ (bg ≡ [])
+
+base-lands : (p : Process) (bg : List Global) (n : List ℕ) (f : ℕ) → Based p bg → newest_first n bg ≡ some f
+    → (a : PartKind) × ((newest_kind (parts n (bound 1 p)) ≡ some a) × (kind_from f (parts n (bound 1 p)) ≡ some a))
+base-lands p bg n f b e = elim b [
+  | inl i ↦ headed n (bound 1 p) f (subst (λ x. newest_first n x ≡ some f) i e)
+  | inr i ↦ let z : newest_first n [] ≡ some f = subst (λ x. newest_first n x ≡ some f) i e in absurd (cc (z))
+]
+
+target-lands : (p : Process) (v k : ℕ) (n : List ℕ) (j : ℕ) (m : List ℕ) (bg : List Global) (r : Reach) → Dated p → room p ≡ true → Based p bg
+    → target v j m (Store.modules (Process.store p)) bg ≡ some r → Lands p v k n r
+target-lands p v k n j m bg r d o b h = elim (dec (eqb j 1)) [
+  | inl a ↦
+      let i : import_of 1 m (newest_first m bg) ≡ r = grind_qf (a, h) in
+      subst (λ x. Lands p v k n x) i (elim (dec_opt (newest_first m bg)) [
+        | inl fp ↦ rw (fp.1) (base-lands p bg m fp.0 b fp.1)
+        | inr e ↦ rw (e) refl
+      ])
+  | inr a ↦ elim (dec (eqb j 2)) [
+    | inl c ↦
+        let i : import_of 2 m none ≡ r = grind_qf (a, c, h) in
+        subst (λ x. Lands p v k n x) i refl
+    | inr c ↦ elim (dec_opt (user_at j (Store.modules (Process.store p)))) [
+      | inr e ↦ absurd (grind_qf (a, c, e, h))
+      | inl up ↦ elim (dec_opt (ended (stop_at v m (UserModule.globals up.0)))) [
+        | inr e ↦ absurd (grind_qf (a, c, up.1, e, h))
+        | inl wp ↦
+            let i : import_of j m (some wp.0) ≡ r = grind_qf (a, c, up.1, wp.1, h) in
+            let t = user-lands p v j m up.0 wp.0 d o up.1 wp.1 in
+            let y : found_kind p v k n (import_of j m (some wp.0)) ≡ some t.0
+                  = subst (λ b. cond b (newest_kind (parts m (bound 1 p))) (offered_kind p v j m) ≡ some t.0) (sym a) t.1.0 in
+            subst (λ x. Lands p v k n x) i (t.0, (y, t.1.1))
+      ]
+    ]
+  ]
+]
+
+used-lands : (p : Process) (v k : ℕ) (n : List ℕ) (c : ℕ) (bg : List Global) (bare : Bool) (r : Reach) → Dated p → room p ≡ true → Based p bg
+    → used_reach v n c (Store.modules (Process.store p)) bg bare ≡ some r → Lands p v k n r
+used-lands p v k n c bg bare r d o b h =
+  let us = Store.modules (Process.store p) in
+  let f = md.offers n c us in
+  let one = eqb f.1 1 && (not (md.sees_too bare n) || (not bare && md.offers_base n us f.0 bg)) in
+  elim (dec f.2) [
+    | inl a ↦ absurd (grind_qf (a, h))
+    | inr a ↦ elim (dec (eqb f.1 0)) [
+      | inl z ↦ elim (dec (is_base_export n)) [
+        | inl x ↦
+            let i : implicit (newest_first n bg) ≡ r = grind_qf (a, z, x, h) in
+            subst (λ y. Lands p v k n y) i (elim (dec_opt (newest_first n bg)) [
+              | inl fp ↦
+                  let t = base-lands p bg n fp.0 b fp.1 in
+                  let j : found_kind p v k n (implicit (some fp.0)) ≡ some t.0
+                        = subst (λ c. cond c (newest_kind (parts n (bound 1 p))) none ≡ some t.0) (sym x) t.1.0 in
+                  subst (λ o. Lands p v k n (implicit o)) (sym fp.1) (t.0, (j, t.1.1))
+              | inr e ↦ rw (e) refl
+            ])
+        | inr x ↦
+            let i : implicit none ≡ r = grind_qf (a, z, x, h) in
+            subst (λ y. Lands p v k n y) i refl
+      ]
+      | inr z ↦ elim (dec one) [
+        | inr y ↦ elim (dec bare) [
+          | inl x ↦ absurd (grind_qf (a, z, y, x, h))
+          | inr x ↦
+              let i : ambiguous ≡ r = grind_qf (a, z, y, x, h) in
+              subst (λ t. Lands p v k n t) i refl
+        ]
+        | inl y ↦ elim (dec (ltb f.0 4294967293)) [
+          | inr x ↦ absurd (grind_qf (a, z, y, x, h))
+          | inl x ↦ elim (dec_opt (get_elem? us f.0)) [
+            | inr e ↦ absurd (grind_qf (a, z, y, x, e, h))
+            | inl up ↦ elim (dec_opt (ended (stop_at v n (UserModule.globals up.0)))) [
+              | inr e ↦ absurd (grind_qf (a, z, y, x, up.1, e, h))
+              | inl wp ↦
+                  let i : used (f.0 + 3) wp.0 ≡ r = grind_qf (a, z, y, x, up.1, wp.1, h) in
+                  subst (λ q. Lands p v k n q) i (user-lands p v (f.0 + 3) n up.0 wp.0 d o (place-user (Store.modules (Process.store p)) f.0 up.0 up.1) wp.1)
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+own-lands : (p : Process) (v k : ℕ) (n : List ℕ) (s : ℕ × Option (ℕ × List ℕ)) → Dated p → room p ≡ true
+    → stop_at v n (bound k p) ≡ some s → Lands p v k n (own s.0)
+own-lands p v k n s d o e = stopped (suc (newest p)) v (parts n (bound k p)) s (d o k n) (sym (stop_at-parts v n (bound k p)) ∙ e)
+
+seen-lands : (p : Process) (v k : ℕ) (n : List ℕ) (bg : List Global) (bare : Bool) (r : Reach) → Dated p → room p ≡ true → Based p bg
+    → seen_reach v n k (bound k p) (Store.modules (Process.store p)) bg bare ≡ some r → Lands p v k n r
+seen-lands p v k n bg bare r d o b h = elim (dec_opt (stop_at v n (bound k p))) [
+  | inr e ↦ elim (dec (pr.backdated (pr.look_at v n (bound k p)))) [
+    | inl x ↦ absurd (grind_qf (e, x, h))
+    | inr x ↦ used-lands p v k n k bg bare r d o b (grind_qf (e, x, h))
+  ]
+  | inl sp ↦ elim (dec_opt sp.0.1) [
+    | inl tp ↦ target-lands p v k n tp.0.0 tp.0.1 bg r d o b (grind_qf (sp.1, tp.1, h))
+    | inr t ↦
+        let i : own sp.0.0 ≡ r = grind_qf (sp.1, t, h) in
+        subst (λ x. Lands p v k n x) i (own-lands p v k n sp.0 d o sp.1)
+  ]
+]
+
+-- **A read lands where its reading says**: `r`'s partition, by its first world alone.
+pub reach-lands : (p : Process) (v k : ℕ) (n : List ℕ) (r : Reach) → Dated p → room p ≡ true → reach p v k n ≡ some r → Lands p v k n r
+reach-lands p v k n r d o h =
+  let us = Store.modules (Process.store p) in
+  let bg = Store.base_globals (Process.store p) in
+  elim (dec (eqb k 0)) [
+    | inl a ↦
+        let i : k ≡ 0 = grind (a) in
+        subst (λ j. reach p v j n ≡ some r → Lands p v j n r) (sym i) (λ g. seen-lands p v 0 n bg false r d o (inl refl) g) h
+    | inr a ↦ elim (dec (eqb k 1)) [
+      | inl b ↦
+          let i : k ≡ 1 = grind (b) in
+          subst (λ j. reach p v j n ≡ some r → Lands p v j n r) (sym i) (λ g. elim (dec_opt (stop_at v n bg)) [
+            | inr e ↦ elim (dec (pr.backdated (pr.look_at v n bg))) [
+              | inl x ↦ absurd (grind_qf (e, x, g))
+              | inr x ↦ let q : implicit none ≡ r = grind_qf (e, x, g) in subst (λ y. Lands p v 1 n y) q refl
+            ]
+            | inl sp ↦ elim (dec_opt sp.0.1) [
+              | inl tp ↦ absurd (grind_qf (sp.1, tp.1, g))
+              | inr t ↦
+                  let q : own sp.0.0 ≡ r = grind_qf (sp.1, t, g) in
+                  subst (λ x. Lands p v 1 n x) q (own-lands p v 1 n sp.0 d o sp.1)
+            ]
+          ]) h
+      | inr b ↦ elim (dec (eqb k 2)) [
+        | inl c ↦ let q : implicit none ≡ r = grind_qf (a, b, c, h) in subst (λ y. Lands p v k n y) q refl
+        | inr c ↦ elim (dec_opt (user_at k us)) [
+          | inr e ↦ absurd (grind_qf (a, b, c, e, h))
+          | inl up ↦ elim (dec (md.sys_found up.0 n (pr.seen_kind (pr.look_at v n (UserModule.globals up.0))))) [
+            | inl x ↦ absurd (grind_qf (a, b, c, up.1, x, h))
+            | inr x ↦
+                let g = (user-bound p k up.0 up.1).0 in
+                let y : seen_reach v n k (UserModule.globals up.0) us (cond (UserModule.bare up.0) [] bg) (UserModule.bare up.0) ≡ some r
+                      = grind_qf (a, b, c, up.1, x, h) in
+                let z : Based p (cond (UserModule.bare up.0) [] bg) = elim (dec (UserModule.bare up.0)) [ | inl t ↦ inr (rw (t) refl) | inr t ↦ inl (rw (t) refl) ] in
+                seen-lands p v k n (cond (UserModule.bare up.0) [] bg) (UserModule.bare up.0) r d o z (rw (g) y)
+          ]
+        ]
+      ]
+    ]
+  ]
+
+-- ---- Equal readings
+
+-- The two reads end at partitions of one kind.
+abbrev pub SameKind : Process → Process → ℕ → ℕ → ℕ → List ℕ → Reach → Type 0
+SameKind p q v w k n r = (a : PartKind) × ((b : PartKind) × ((found_kind p v k n r ≡ some a) × ((found_kind q w k n r ≡ some b) × (same_part a b ≡ true))))
+
+-- **Equal readings find the same partition**: where a reading names one.
+pub same-partition : (p q : Process) (v w k : ℕ) (n : List ℕ) (r : Reach) (s : ℕ × (List ℕ × ℕ)) → Dated p → Dated q → Later p q → room q ≡ true
+    → reach p v k n ≡ some r → reach q w k n ≡ some r → spot k n r ≡ some s → SameKind p q v w k n r
+same-partition p q v w k n r s dp2 dq l o h g e =
+  let a = subst (LandsAt p v k n r) e (reach-lands p v k n r dp2 (room-back p q l.0 o) h) in
+  let b = subst (LandsAt q w k n r) e (reach-lands q w k n r dq o g) in
+  let c = l.1 o s.0 s.1.0 s.1.1 a.0 a.1.1 in
+  let i : c.0 ≡ b.0 = cc (c.1.0, b.1.1) in
+  (a.0, (b.0, (a.1.0, (b.1.0, subst (λ x. same_part a.0 x ≡ true) i c.1.1))))
+
+constant-inv : (x : Value) (b : PartKind) → same_part (constant_p x) b ≡ true → (y : Value) × ((b ≡ constant_p y) × (identical x y ≡ true))
+constant-inv x (constant_p y) h = (y, (refl, h))
+constant-inv x declared_p h = absurd (cc (h))
+constant-inv x (imported_p j m z) h = absurd (cc (h))
+constant-inv x (typed_p t) h = absurd (cc (h))
+
+typed-inv : (t : ℕ) (b : PartKind) → same_part (typed_p t) b ≡ true → b ≡ typed_p t
+typed-inv t (constant_p y) h = absurd (cc (h))
+typed-inv t declared_p h = absurd (cc (h))
+typed-inv t (imported_p j m z) h = absurd (cc (h))
+typed-inv t (typed_p s) h = let e : s ≡ t = grind (h) in ap (λ x. typed_p x) e
+
+-- What the theorems below ask of two processes and a reading made in both: `q` later than `p`, with a version left,
+-- and the same `r` from each.
+pub record EqualAt (p q : Process) (v w k : ℕ) (n : List ℕ) (r : Reach) : Type 0 where
+  pub dated : Dated p
+  pub dated2 : Dated q
+  pub later : Later p q
+  pub left : room q ≡ true
+  pub here : reach p v k n ≡ some r
+  pub there : reach q w k n ≡ some r
+
+-- A reading that finds a partition names it.
+named : (p : Process) (v k : ℕ) (n : List ℕ) (r : Reach) (a : PartKind) → found_kind p v k n r ≡ some a
+    → (s : ℕ × (List ℕ × ℕ)) × (spot k n r ≡ some s)
+named p v k n (own f) a e = ((k, (n, f)), refl)
+named p v k n (import_of j m (some f)) a e = ((j, (m, f)), refl)
+named p v k n (import_of j m none) a e = absurd (cc (e))
+named p v k n (used j f) a e = ((j, (n, f)), refl)
+named p v k n (implicit (some f)) a e = ((1, (n, f)), refl)
+named p v k n (implicit none) a e = absurd (cc (e))
+named p v k n ambiguous a e = absurd (cc (e))
+
+-- **The same constant**, up to `identical`: `===`.
+pub same-constant : (p q : Process) (v w k : ℕ) (n : List ℕ) (r : Reach) (x : Value) → EqualAt p q v w k n r
+    → found_kind p v k n r ≡ some (constant_p x) → (y : Value) × ((found_kind q w k n r ≡ some (constant_p y)) × (identical x y ≡ true))
+same-constant p q v w k n r x h e =
+  let sp = named p v k n r (constant_p x) e in
+  let t = same-partition p q v w k n r sp.0 h.dated h.dated2 h.later h.left h.here h.there sp.1 in
+  let i : t.0 ≡ constant_p x = cc (t.1.1.0, e) in
+  let y = constant-inv x t.1.0 (subst (λ a. same_part a t.1.0 ≡ true) i t.1.1.1.1) in
+  (y.0, (t.1.1.1.0 ∙ ap (λ a. some a) y.1.0, y.1.1))
+
+-- **A global of the same declared type**.
+pub same-type : (p q : Process) (v w k : ℕ) (n : List ℕ) (r : Reach) (h : ℕ) → EqualAt p q v w k n r
+    → found_kind p v k n r ≡ some (typed_p h) → found_kind q w k n r ≡ some (typed_p h)
+same-type p q v w k n r h x e =
+  let sp = named p v k n r (typed_p h) e in
+  let t = same-partition p q v w k n r sp.0 x.dated x.dated2 x.later x.left x.here x.there sp.1 in
+  let i : t.0 ≡ typed_p h = cc (t.1.1.0, e) in
+  t.1.1.1.0 ∙ ap (λ a. some a) (typed-inv h t.1.0 (subst (λ a. same_part a t.1.0 ≡ true) i t.1.1.1.1))
+
+-- ---- What the machine's reads give
+
+-- The value cell of a module's `n`.
+cell_of : List ℕ → List Global → Option Value
+cell_of n [] = none
+cell_of n (g ∷ rest) = cond (same (Global.name g) n) (Global.cell g) (cell_of n rest)
+
+chain-constant : (v : ℕ) (c : Option Value) (x : Value) (qs : List Partition) → stop_kind v qs ≡ some (constant_p x)
+    → pr.kind_in v c qs ≡ some (pr.constant x)
+chain-constant v c x [] e = absurd (cc (e))
+chain-constant v c x (q ∷ qs) e = elim (dec (dp.covers (Partition.live q) v)) [
+  | inl a ↦
+      let i : Partition.kind q ≡ constant_p x = grind_qf (a, e) in
+      rw (a) (ap (λ y. some (pr.join y c)) i)
+  | inr a ↦ rw (a) (chain-constant v c x qs (grind_qf (a, e)))
+]
+
+find_at-constant : (v : ℕ) (n : List ℕ) (x : Value) (gs : List Global) → stop_kind v (parts n gs) ≡ some (constant_p x)
+    → pr.find_at v n gs ≡ some (pr.constant x)
+find_at-constant v n x [] e = absurd (cc (e))
+find_at-constant v n x (g ∷ rest) e = elim (dec (same (Global.name g) n)) [
+  | inl a ↦ rw (a) (chain-constant v (Global.cell g) x (chain g) (grind_qf (a, e)))
+  | inr a ↦ rw (a) (find_at-constant v n x rest (grind_qf (a, e)))
+]
+
+find-constant : (n : List ℕ) (x : Value) (gs : List Global) → newest_kind (parts n gs) ≡ some (constant_p x)
+    → pr.find n gs ≡ some (pr.constant x)
+find-constant n x [] e = absurd (cc (e))
+find-constant n x (g ∷ rest) e = elim (dec (same (Global.name g) n)) [
+  | inl a ↦
+      let i : Partition.kind (Global.part g) ≡ constant_p x = grind_qf (a, e) in
+      rw (a) (ap (λ y. some (pr.join y (Global.cell g))) i)
+  | inr a ↦ rw (a) (find-constant n x rest (grind_qf (a, e)))
+]
+
+-- Module `k`, if it is a user's, is no `baremodule`.
+abbrev pub Plain : ℕ → Process → Type 0
+Plain k p = (u : UserModule) → user_at k (Store.modules (Process.store p)) ≡ some u → UserModule.bare u ≡ false
+
+-- What a read of a constant `x` gives: `x`, but for a name of Base's that Verne's own table holds, which is that one's
+-- value (`Modules.base_found`).
+abbrev pub based : List ℕ → Value → Value
+based m x = elim (md.base_name m) [ | ok y ↦ y | thrown e ↦ x ]
+
+abbrev pub given : ℕ → List ℕ → Reach → Value → Value
+given k n (own f) x = cond (eqb k 1) (based n x) x
+given k n (import_of j m f) x = cond (eqb j 1) (based m x) x
+given k n (implicit f) x = based n x
+given k n other x = x
+
+base_found-constant : (m : List ℕ) (x : Value) → md.base_found m (some (pr.constant x)) ≡ ok (based m x)
+base_found-constant m x = elim (md.base_name m) as (λ o. elim o [
+    | ok v ↦ ok v
+    | thrown e ↦ elim (pr.held (pr.constant x)) [ | some v ↦ ok v | none ↦ thrown e ]
+  ] ≡ ok (elim o [ | ok y ↦ y | thrown e ↦ x ])) [ | ok v ↦ refl | thrown e ↦ refl ]
+
+-- What `Lemmas.Marks` says that a read gives (`went`), where it ends at a constant.
+went-constant : (p : Process) (v k : ℕ) (n : List ℕ) (s : List ℕ) (r : Reach) (x : Value) → eqb k 1 ≡ false
+    → reach p v k n ≡ some r → found_kind p v k n r ≡ some (constant_p x)
+    → went v (newest p) n (bound k p) (Store.modules (Process.store p)) (Store.base_globals (Process.store p)) s r ≡ ok (given k n r x)
+went-constant p v k n s (own f) x k1 h e = rw (find_at-constant v n x (bound k p) e, k1) refl
+went-constant p v k n s (import_of j m none) x k1 h e = absurd (cc (e))
+went-constant p v k n s (import_of j m (some f)) x k1 h e =
+  let us = Store.modules (Process.store p) in
+  let bg = Store.base_globals (Process.store p) in
+  elim (dec (eqb j 1)) [
+    | inl a ↦
+        let q = find-constant m x bg (grind_qf (a, e)) in
+        rw (a, q, base_found-constant m x) refl
+    | inr a ↦ elim (dec_opt (user_at j us)) [
+      | inr u ↦ absurd (grind_qf (a, u, e))
+      | inl up ↦
+          let b : eqb j 2 ≡ false = elim (dec (ltb j 3)) [ | inl t ↦ absurd (grind (t, up.1)) | inr t ↦ grind (t) ] in
+          let q = find_at-constant v m x (UserModule.globals up.0) (grind_qf (a, up.1, e)) in
+          let l = look-find v m (UserModule.globals up.0) ∙ q in
+          rw (a, b, up.1, l) refl
+    ]
+  ]
+went-constant p v k n s (used j f) x k1 h e =
+  let us = Store.modules (Process.store p) in
+  elim (dec_opt (user_at j us)) [
+    | inr u ↦ absurd (grind_qf (u, e))
+    | inl up ↦
+        let g = user_at-some j us up.0 up.1 in
+        let l = look-find v n (UserModule.globals up.0) ∙ find_at-constant v n x (UserModule.globals up.0) (grind_qf (up.1, e)) in
+        rw (g, l) refl
+  ]
+went-constant p v k n s (implicit none) x k1 h e = absurd (cc (e))
+went-constant p v k n s (implicit (some f)) x k1 h e =
+  let bg = Store.base_globals (Process.store p) in
+  elim (dec (is_base_export n)) [
+    | inr a ↦ absurd (grind_qf (a, e))
+    | inl a ↦
+        let q = find-constant n x bg (grind_qf (a, e)) in
+        ap (λ c. cond c (md.base_read bg n) (md.base_name n)) a ∙ ap (md.base_found n) q ∙ base_found-constant n x
+  ]
+went-constant p v k n s ambiguous x k1 h e = absurd (cc (e))
+
+-- A binding found is not `backdated`.
+found-fresh : (v : ℕ) (n : List ℕ) (gs : List Global) (k : pr.BindingKind) → pr.find_at v n gs ≡ some k → pr.backdated (pr.look_at v n gs) ≡ false
+found-fresh v n gs k e = go (pr.look_at v n gs) (look-find v n gs ∙ e) where
+  go : (s : pr.Seen) → pr.seen_kind s ≡ some k → pr.backdated s ≡ false
+  go (pr.covered a) e = refl
+  go (pr.before a d) e = absurd (cc (e))
+  go pr.no_binding e = refl
+
+-- Base's own read ends at its own binding, or at none.
+base-ends : (v : ℕ) (n : List ℕ) (bg : List Global) (r : Reach) → base_reach v n bg ≡ some r → ((f : ℕ) × (r ≡ own f)) ⊎ (r ≡ implicit none)
+base-ends v n bg r g = elim (dec_opt (stop_at v n bg)) [
+  | inr e ↦ elim (dec (pr.backdated (pr.look_at v n bg))) [
+    | inl x ↦ absurd (grind_qf (e, x, g))
+    | inr x ↦ inr (grind_qf (e, x, g))
+  ]
+  | inl sp ↦ elim (dec_opt sp.0.1) [
+    | inl tp ↦ absurd (grind_qf (sp.1, tp.1, g))
+    | inr t ↦ inl (sp.0.0, grind_qf (sp.1, t, g))
+  ]
+]
+
+-- Where a reading was made, no partition is `backdated`: `Modules.fresh_or` changes no value.
+seen-fresh : (v k : ℕ) (n : List ℕ) (gs : List Global) (us : List UserModule) (bg : List Global) (bare : Bool) (r : Reach)
+    → seen_reach v n k gs us bg bare ≡ some r → pr.backdated (pr.look_at v n gs) ≡ false
+seen-fresh v k n gs us bg bare r h = elim (dec (pr.backdated (pr.look_at v n gs))) [
+  | inr b ↦ b
+  | inl b ↦ elim (dec_opt (stop_at v n gs)) [
+    | inr e ↦ absurd (grind_qf (e, b, h))
+    | inl sp ↦
+        let t = stopped-finds v n gs sp.0 sp.1 in
+        found-fresh v n gs t.0 t.1
+  ]
+] where
+
+  stopped-finds : (v : ℕ) (n : List ℕ) (gs : List Global) (s : ℕ × Option (ℕ × List ℕ)) → stop_at v n gs ≡ some s
+      → (a : pr.BindingKind) × (pr.find_at v n gs ≡ some a)
+  stopped-finds v n gs s e =
+    let f = subst (λ x. StopFinds x (pr.find_at v n gs)) e (stop-finds v n gs) in
+    elim (dec_opt s.1) [
+      | inl tp ↦
+          let g = subst (λ y. elim y [ | some t ↦ (x : Bool) × (pr.find_at v n gs ≡ some (pr.imported t.0 t.1 x))
+              | none ↦ (k : pr.BindingKind) × ((pr.find_at v n gs ≡ some k) × (pr.is_imported k ≡ false)) ]) tp.1 f in
+          (pr.imported tp.0.0 tp.0.1 g.0, g.1)
+      | inr e ↦
+          let g = subst (λ y. elim y [ | some t ↦ (x : Bool) × (pr.find_at v n gs ≡ some (pr.imported t.0 t.1 x))
+              | none ↦ (k : pr.BindingKind) × ((pr.find_at v n gs ≡ some k) × (pr.is_imported k ≡ false)) ]) e f in
+          (g.0, g.1.0)
+    ]
+
+-- The read of module `k`'s `n` at version `v` in `p` (`ev.read_user`; Main's is `ev.read_global`).
+main-read : (p : Process) (v : ℕ) (n : List ℕ) → ev.read_user v 0 n p ≡ ev.read_global v n p
+main-read p v n = refl
+
+-- **A read that ends at a constant gives it**: by the machine, at the frame's version. Not for a `baremodule`'s.
+pub constant-read : (p : Process) (v k : ℕ) (n : List ℕ) (r : Reach) (x : Value) → Plain k p
+    → reach p v k n ≡ some r → found_kind p v k n r ≡ some (constant_p x) → ev.read_user v k n p ≡ ok (given k n r x)
+constant-read p v k n r x pl h e =
+  let us = Store.modules (Process.store p) in
+  let bg = Store.base_globals (Process.store p) in
+  let gs = Store.globals (Process.store p) in
+  elim (dec (eqb k 0)) [
+    | inl a ↦
+        let i : k ≡ 0 = grind (a) in
+        subst (λ j. reach p v j n ≡ some r → found_kind p v j n r ≡ some (constant_p x) → ev.read_user v j n p ≡ ok (given j n r x)) (sym i)
+          (λ h2 e2.
+            let b = seen-fresh v 0 n gs us bg false r h2 in
+            let w = went-constant p v 0 n (bytes "Main") r x refl h2 e2 in
+            main-reach p v n r h2 ∙ ap (md.fresh_or (some (v, newest p)) (pr.look_at v n gs)) w ∙ ok-fresh (some (v, newest p)) (pr.look_at v n gs) (given 0 n r x) b)
+          h e
+    | inr a ↦ elim (dec (eqb k 1)) [
+      | inl b ↦
+          let i : k ≡ 1 = grind (b) in
+          subst (λ j. reach p v j n ≡ some r → found_kind p v j n r ≡ some (constant_p x) → ev.read_user v j n p ≡ ok (given j n r x)) (sym i)
+            (λ h2 e2. base-constant r h2 e2) h e
+      | inr b ↦ elim (dec (eqb k 2)) [
+        | inl c ↦
+            let q : implicit none ≡ r = grind_qf (a, b, c, h) in
+            let z : found_kind p v k n (implicit none) ≡ some (constant_p x) = subst (λ y. found_kind p v k n y ≡ some (constant_p x)) (sym q) e in
+            absurd (cc (z))
+        | inr c ↦ elim (dec_opt (user_at k us)) [
+          | inr u ↦ absurd (grind_qf (a, b, c, u, h))
+          | inl up ↦
+              let u = up.0 in
+              let f = pl u up.1 in
+              let g = (user-bound p k u up.1).0 in
+              let h2 : user_reach v k n u us bg ≡ some r = grind_qf (a, b, c, up.1, h) in
+              elim (dec (md.sys_found u n (pr.seen_kind (pr.look_at v n (UserModule.globals u))))) [
+                | inl y ↦ absurd (grind_qf (y, h2))
+                | inr y ↦
+                    let h3 : seen_reach v n k (UserModule.globals u) us bg false ≡ some r = grind_qf (y, f, h2) in
+                    let fr = seen-fresh v k n (UserModule.globals u) us bg false r h3 in
+                    let w = subst (λ t. went v (newest p) n t us bg (UserModule.shown u) r ≡ ok (given k n r x)) g
+                      (went-constant p v k n (UserModule.shown u) r x b h e) in
+                    let m : ev.read_user v k n p ≡ md.fresh_or (some (v, newest p)) (pr.look_at v n (UserModule.globals u))
+                        (md.user_found (some (v, newest p)) k u n (pr.seen_kind (pr.look_at v n (UserModule.globals u))) us bg) = rw (a, b, c, up.1) refl in
+                    m ∙ ap (md.fresh_or (some (v, newest p)) (pr.look_at v n (UserModule.globals u)))
+                          (user-reach v (newest p) k n u us bg r f h2 ∙ ap (md.in_module (UserModule.shown u)) w)
+                      ∙ ok-fresh (some (v, newest p)) (pr.look_at v n (UserModule.globals u)) (given k n r x) fr
+              ]
+        ]
+      ]
+    ]
+  ] where
+  ok-new : (l : Option (ℕ × ℕ)) (s : pr.Seen) (y : Value) → md.too_new l s (ok y) ≡ ok y
+  ok-new none s y = refl
+  ok-new (some vw) (pr.covered k) y = refl
+  ok-new (some vw) (pr.before a true) y = refl
+  ok-new (some vw) (pr.before a false) y = refl
+  ok-new (some vw) pr.no_binding y = refl
+  ok-fresh : (l : Option (ℕ × ℕ)) (s : pr.Seen) (y : Value) → pr.backdated s ≡ false → md.fresh_or l s (ok y) ≡ ok y
+  ok-fresh l s y b = rw (b) (ok-new l s y)
+  base-constant : (r : Reach) → reach p v 1 n ≡ some r → found_kind p v 1 n r ≡ some (constant_p x) → ev.read_user v 1 n p ≡ ok (given 1 n r x)
+  base-constant r h e =
+    let bg = Store.base_globals (Process.store p) in
+    elim (base-ends v n bg r h) [
+      | inr i ↦
+          let z : found_kind p v 1 n (implicit none) ≡ some (constant_p x) = subst (λ y. found_kind p v 1 n y ≡ some (constant_p x)) i e in
+          absurd (cc (z))
+      | inl i ↦
+          let e2 : stop_kind v (parts n bg) ≡ some (constant_p x) = subst (λ y. found_kind p v 1 n y ≡ some (constant_p x)) i.1 e in
+          let f = look-find v n bg ∙ find_at-constant v n x bg e2 in
+          let b = found-fresh v n bg (pr.constant x) (find_at-constant v n x bg e2) in
+          let w : md.known (md.base_found n (pr.seen_kind (pr.look_at v n bg))) ≡ ok (based n x)
+                = ap (λ t. md.known (md.base_found n t)) f ∙ ap md.known (base_found-constant n x) in
+          subst (λ y. ev.read_user v 1 n p ≡ ok (given 1 n y x)) (sym i.1)
+            (ap (md.fresh_or (some (v, newest p)) (pr.look_at v n bg)) w ∙ ok-fresh (some (v, newest p)) (pr.look_at v n bg) (based n x) b)
+    ]
+
+-- **Equal readings of a constant give the same value**, up to `identical` (`===`): the theorem a pass uses that puts a
+-- constant in its read's place, at the check.
+pub equal-constants : (p q : Process) (v w k : ℕ) (n : List ℕ) (r : Reach) (x : Value) → EqualAt p q v w k n r → Plain k p → Plain k q
+    → found_kind p v k n r ≡ some (constant_p x)
+    → (a : Value) × ((b : Value) × ((ev.read_user v k n p ≡ ok a) × ((ev.read_user w k n q ≡ ok b) × (identical a b ≡ true))))
+equal-constants p q v w k n r x h pl ql e =
+  let y = same-constant p q v w k n r x h e in
+  (given k n r x, (given k n r y.0, (constant-read p v k n r x pl h.here e, (constant-read q w k n r y.0 ql h.there y.1.0, given-same k n r x y.0 y.1.1)))) where
+  based-same : (m : List ℕ) (x y : Value) → identical x y ≡ true → identical (based m x) (based m y) ≡ true
+  based-same m x y i = elim (md.base_name m) as (λ o. identical (elim o [ | ok a ↦ a | thrown e ↦ x ]) (elim o [ | ok a ↦ a | thrown e ↦ y ]) ≡ true) [
+    | ok a ↦ identical-refl a
+    | thrown e ↦ i
+  ]
+  given-same : (k : ℕ) (n : List ℕ) (r : Reach) (x y : Value) → identical x y ≡ true → identical (given k n r x) (given k n r y) ≡ true
+  given-same k n (own f) x y i = elim (dec (eqb k 1)) [ | inl a ↦ rw (a) (based-same n x y i) | inr a ↦ rw (a) i ]
+  given-same k n (import_of j m f) x y i = elim (dec (eqb j 1)) [ | inl a ↦ rw (a) (based-same m x y i) | inr a ↦ rw (a) i ]
+  given-same k n (used j f) x y i = i
+  given-same k n (implicit f) x y i = based-same n x y i
+  given-same k n ambiguous x y i = i
+
+-- ---- Where a reading names no partition
+
+-- An outcome but for the scope that an `UndefVarError` names, which only its message shows.
+abbrev pub but_words : Outcome → Outcome
+but_words (thrown (undef_var_error n s)) = thrown (undef_var_error n main_scope)
+but_words o = o
+
+-- What such a reading says of Base's own bindings `bg`: that they have none of the name.
+abbrev pub Unbound : List ℕ → List Global → Reach → Type 0
+Unbound n bg (import_of j m none) = ((eqb j 1 ≡ true) × (newest_first m bg ≡ none)) ⊎ ((eqb j 1 ≡ false) × (eqb j 2 ≡ true))
+Unbound n bg (implicit none) = is_base_export n ≡ true → newest_first n bg ≡ none
+Unbound n bg r = zero ≡ zero
+
+target-unbound : (v : ℕ) (n : List ℕ) (j : ℕ) (m : List ℕ) (us : List UserModule) (bg : List Global) (r : Reach)
+    → target v j m us bg ≡ some r → Unbound n bg r
+target-unbound v n j m us bg r h = elim (dec (eqb j 1)) [
+  | inl a ↦
+      let i : import_of 1 m (newest_first m bg) ≡ r = grind_qf (a, h) in
+      subst (λ x. Unbound n bg x) i (elim (dec_opt (newest_first m bg)) [
+        | inl fp ↦ rw (fp.1) refl
+        | inr e ↦ subst (λ o. Unbound n bg (import_of 1 m o)) (sym e) (inl (refl, e))
+      ])
+  | inr a ↦ elim (dec (eqb j 2)) [
+    | inl c ↦
+        let i : import_of 2 m none ≡ r = grind_qf (a, c, h) in
+        subst (λ x. Unbound n bg x) i (inr (refl, refl))
+    | inr c ↦ elim (dec_opt (user_at j us)) [
+      | inr e ↦ absurd (grind_qf (a, c, e, h))
+      | inl up ↦ elim (dec_opt (ended (stop_at v m (UserModule.globals up.0)))) [
+        | inr e ↦ absurd (grind_qf (a, c, up.1, e, h))
+        | inl wp ↦
+            let i : import_of j m (some wp.0) ≡ r = grind_qf (a, c, up.1, wp.1, h) in
+            subst (λ x. Unbound n bg x) i refl
+      ]
+    ]
+  ]
+]
+
+used-unbound : (v : ℕ) (n : List ℕ) (c : ℕ) (us : List UserModule) (bg : List Global) (r : Reach)
+    → used_reach v n c us bg false ≡ some r → Unbound n bg r
+used-unbound v n c us bg r h =
+  let f = md.offers n c us in
+  let one = eqb f.1 1 && (not (md.sees_too false n) || (not false && md.offers_base n us f.0 bg)) in
+  elim (dec f.2) [
+    | inl a ↦ absurd (grind_qf (a, h))
+    | inr a ↦ elim (dec (eqb f.1 0)) [
+      | inl z ↦ elim (dec (is_base_export n)) [
+        | inl x ↦
+            let i : implicit (newest_first n bg) ≡ r = grind_qf (a, z, x, h) in
+            subst (λ y. Unbound n bg y) i (elim (dec_opt (newest_first n bg)) [
+              | inl fp ↦ rw (fp.1) refl
+              | inr e ↦ subst (λ o. Unbound n bg (implicit o)) (sym e) (λ t. e)
+            ])
+        | inr x ↦
+            let i : implicit none ≡ r = grind_qf (a, z, x, h) in
+            subst (λ y. Unbound n bg y) i (λ t. absurd (cc (t, x)))
+      ]
+      | inr z ↦ elim (dec one) [
+        | inr y ↦ let i : ambiguous ≡ r = grind_qf (a, z, y, h) in subst (λ t. Unbound n bg t) i refl
+        | inl y ↦ elim (dec (ltb f.0 4294967293)) [
+          | inr x ↦ absurd (grind_qf (a, z, y, x, h))
+          | inl x ↦ elim (dec_opt (get_elem? us f.0)) [
+            | inr e ↦ absurd (grind_qf (a, z, y, x, e, h))
+            | inl up ↦ elim (dec_opt (ended (stop_at v n (UserModule.globals up.0)))) [
+              | inr e ↦ absurd (grind_qf (a, z, y, x, up.1, e, h))
+              | inl wp ↦
+                  let i : used (f.0 + 3) wp.0 ≡ r = grind_qf (a, z, y, x, up.1, wp.1, h) in
+                  subst (λ q. Unbound n bg q) i refl
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+seen-unbound : (v : ℕ) (n : List ℕ) (c : ℕ) (gs : List Global) (us : List UserModule) (bg : List Global) (r : Reach)
+    → seen_reach v n c gs us bg false ≡ some r → Unbound n bg r
+seen-unbound v n c gs us bg r h = elim (dec_opt (stop_at v n gs)) [
+  | inr e ↦ elim (dec (pr.backdated (pr.look_at v n gs))) [
+    | inl x ↦ absurd (grind_qf (e, x, h))
+    | inr x ↦ used-unbound v n c us bg r (grind_qf (e, x, h))
+  ]
+  | inl sp ↦ elim (dec_opt sp.0.1) [
+    | inl tp ↦ target-unbound v n tp.0.0 tp.0.1 us bg r (grind_qf (sp.1, tp.1, h))
+    | inr t ↦ let i : own sp.0.0 ≡ r = grind_qf (sp.1, t, h) in subst (λ x. Unbound n bg x) i refl
+  ]
+]
+
+none-find : (n : List ℕ) (gs : List Global) → newest_first n gs ≡ none → pr.find n gs ≡ none
+none-find n [] e = refl
+none-find n (g ∷ rest) e = elim (dec (same (Global.name g) n)) [
+  | inl a ↦ absurd (grind_qf (a, e))
+  | inr a ↦ rw (a) (none-find n rest (grind_qf (a, e)))
+]
+
+-- What a read gives where it finds no partition, but for the words of an `UndefVarError`: by the name alone, and for
+-- one of Core's by the modules made in Core.
+abbrev pub unfound : List ℕ → List UserModule → Reach → Outcome
+unfound n us (import_of j m f) = but_words (md.held_there (cond (eqb j 1) (md.base_found m none) (md.core_read m us)))
+unfound n us (implicit f) = but_words (md.base_seen [] n)
+unfound n us r = thrown (undef_var_error n main_scope)
+
+went-unfound : (v w k : ℕ) (n : List ℕ) (gs : List Global) (us : List UserModule) (bg : List Global) (s : List ℕ) (r : Reach)
+    → Unbound n bg r → spot k n r ≡ none → but_words (went v w n gs us bg s r) ≡ unfound n us r
+went-unfound v w k n gs us bg s (own f) u e = absurd (cc (e))
+went-unfound v w k n gs us bg s (import_of j m (some f)) u e = absurd (cc (e))
+went-unfound v w k n gs us bg s (import_of j m none) u e = elim u [
+  | inl x ↦
+      let i = none-find m bg x.1 in
+      let a : md.import_read (some (v, w)) j m us bg ≡ md.held_there (md.base_found m (pr.find m bg)) = rw (x.0) refl in
+      let b : cond (eqb j 1) (md.base_found m none) (md.core_read m us) ≡ md.base_found m none = rw (x.0) refl in
+      ap but_words (a ∙ ap (λ o. md.held_there (md.base_found m o)) i ∙ sym (ap md.held_there b))
+  | inr x ↦ rw (x.0, x.1) refl
+]
+went-unfound v w k n gs us bg s (used j f) u e = absurd (cc (e))
+went-unfound v w k n gs us bg s (implicit (some f)) u e = absurd (cc (e))
+went-unfound v w k n gs us bg s (implicit none) u e = elim (dec (is_base_export n)) [
+  | inl a ↦
+      let i = none-find n bg (u a) in
+      ap (λ c. but_words (cond c (md.base_read bg n) (md.base_name n))) a ∙ ap (λ o. but_words (md.base_found n o)) i
+        ∙ sym (ap (λ c. but_words (cond c (md.base_read [] n) (md.base_name n))) a)
+  | inr a ↦
+      ap (λ c. but_words (cond c (md.base_read bg n) (md.base_name n))) a
+        ∙ sym (ap (λ c. but_words (cond c (md.base_read [] n) (md.base_name n))) a)
+]
+went-unfound v w k n gs us bg s ambiguous u e = elim (dec (md.base_lacks bg n)) [ | inl a ↦ rw (a) refl | inr a ↦ rw (a) refl ]
+
+new-words : (l : Option (ℕ × ℕ)) (s : pr.Seen) (o : Outcome) → but_words (md.too_new l s o) ≡ but_words o
+new-words none s o = refl
+new-words (some vw) (pr.before a true) (thrown (undef_var_error n main_scope)) = refl
+new-words (some vw) (pr.before a true) (thrown (undef_var_error n (module_scope m false))) = refl
+new-words (some vw) s o = refl
+
+fresh-words : (l : Option (ℕ × ℕ)) (s : pr.Seen) (o : Outcome) → pr.backdated s ≡ false → but_words (md.fresh_or l s o) ≡ but_words o
+fresh-words l s o b = rw (b) (new-words l s o)
+
+module-words : (m : List ℕ) (o : Outcome) → but_words (md.in_module m o) ≡ but_words o
+module-words m (thrown (undef_var_error n main_scope)) = refl
+module-words m (thrown (undef_var_error n declared_scope)) = refl
+module-words m o = refl
+
+-- What a read of module `k`'s `n` gives where its reading names no partition, but for the words of an `UndefVarError`.
+abbrev pub nothing_there : ℕ → List ℕ → List UserModule → Reach → Outcome
+nothing_there k n us r = cond (eqb k 2) (but_words (md.core_read n us)) (cond (eqb k 1) (but_words (md.known (md.base_found n none))) (unfound n us r))
+
+-- **A read whose reading names no partition gives what the name alone says**, and for one of Core's names the
+-- modules made in Core, but for the words of an `UndefVarError`. Not for a `baremodule`'s.
+pub nothing-read : (p : Process) (v k : ℕ) (n : List ℕ) (r : Reach) → Plain k p → reach p v k n ≡ some r → spot k n r ≡ none
+    → but_words (ev.read_user v k n p) ≡ nothing_there k n (Store.modules (Process.store p)) r
+nothing-read p v k n r pl h e =
+  let us = Store.modules (Process.store p) in
+  let bg = Store.base_globals (Process.store p) in
+  let gs = Store.globals (Process.store p) in
+  let l = some (v, newest p) in
+  elim (dec (eqb k 0)) [
+    | inl a ↦
+        let i : k ≡ 0 = grind (a) in
+        subst (λ j. reach p v j n ≡ some r → spot j n r ≡ none → but_words (ev.read_user v j n p) ≡ nothing_there j n us r) (sym i)
+          (λ h2 e2.
+            let b = seen-fresh v 0 n gs us bg false r h2 in
+            ap but_words (main-reach p v n r h2) ∙ fresh-words l (pr.look_at v n gs) (went v (newest p) n gs us bg (bytes "Main") r) b
+              ∙ went-unfound v (newest p) 0 n gs us bg (bytes "Main") r (seen-unbound v n 0 gs us bg r h2) e2)
+          h e
+    | inr a ↦ elim (dec (eqb k 1)) [
+      | inl b ↦
+          let i : k ≡ 1 = grind (b) in
+          subst (λ j. reach p v j n ≡ some r → spot j n r ≡ none → but_words (ev.read_user v j n p) ≡ nothing_there j n us r) (sym i)
+            (λ h2 e2. elim (base-ends v n bg r h2) [
+              | inl f ↦ let z : spot 1 n (own f.0) ≡ none = subst (λ y. spot 1 n y ≡ none) f.1 e2 in absurd (cc (z))
+              | inr f ↦ elim (dec_opt (stop_at v n bg)) [
+                | inl sp ↦ elim (dec_opt sp.0.1) [
+                  | inl tp ↦ absurd (grind_qf (sp.1, tp.1, h2))
+                  | inr t ↦ absurd (grind_qf (sp.1, t, h2, f))
+                ]
+                | inr x ↦
+                    let y : pr.seen_kind (pr.look_at v n bg) ≡ none
+                          = look-find v n bg ∙ subst (λ o. StopFinds o (pr.find_at v n bg)) x (stop-finds v n bg) in
+                    let b2 : pr.backdated (pr.look_at v n bg) ≡ false
+                          = elim (dec (pr.backdated (pr.look_at v n bg))) [ | inr c ↦ c | inl c ↦ absurd (grind_qf (x, c, h2)) ] in
+                    fresh-words l (pr.look_at v n bg) (md.known (md.base_found n (pr.seen_kind (pr.look_at v n bg)))) b2
+                      ∙ ap (λ o. but_words (md.known (md.base_found n o))) y
+              ]
+            ]) h e
+      | inr b ↦ elim (dec (eqb k 2)) [
+        | inl c ↦ rw (a, b, c) refl
+        | inr c ↦ elim (dec_opt (user_at k us)) [
+          | inr u ↦ absurd (grind_qf (a, b, c, u, h))
+          | inl up ↦
+              let u = up.0 in
+              let f = pl u up.1 in
+              let h2 : user_reach v k n u us bg ≡ some r = grind_qf (a, b, c, up.1, h) in
+              elim (dec (md.sys_found u n (pr.seen_kind (pr.look_at v n (UserModule.globals u))))) [
+                | inl y ↦ absurd (grind_qf (y, h2))
+                | inr y ↦
+                    let h3 : seen_reach v n k (UserModule.globals u) us bg false ≡ some r = grind_qf (y, f, h2) in
+                    let fr = seen-fresh v k n (UserModule.globals u) us bg false r h3 in
+                    let s = pr.look_at v n (UserModule.globals u) in
+                    let o = went v (newest p) n (UserModule.globals u) us bg (UserModule.shown u) r in
+                    let m : ev.read_user v k n p ≡ md.fresh_or l s (md.user_found l k u n (pr.seen_kind s) us bg) = rw (a, b, c, up.1) refl in
+                    let g : nothing_there k n us r ≡ unfound n us r = rw (b, c) refl in
+                    ap but_words (m ∙ ap (md.fresh_or l s) (user-reach v (newest p) k n u us bg r f h2))
+                      ∙ fresh-words l s (md.in_module (UserModule.shown u) o) fr ∙ module-words (UserModule.shown u) o
+                      ∙ went-unfound v (newest p) k n (UserModule.globals u) us bg (UserModule.shown u) r (seen-unbound v n k (UserModule.globals u) us bg r h3) e
+                      ∙ sym g
+              ]
+        ]
+      ]
+    ]
+  ]
+
+-- Core's names are read alike in `p` and `q`: true where no module was made in Core between them, since one made
+-- elsewhere (`core-made`), and one changed but for its name and place (`core-changed`), leave them as they were.
+abbrev pub SameCore : Process → Process → Type 0
+SameCore p q = (m : List ℕ) → md.core_read m (Store.modules (Process.store p)) ≡ md.core_read m (Store.modules (Process.store q))
+
+-- **Equal readings that name no partition have the same outcome**, but for the words of an `UndefVarError`.
+pub equal-nothing : (p q : Process) (v w k : ℕ) (n : List ℕ) (r : Reach) → Plain k p → Plain k q → SameCore p q
+    → reach p v k n ≡ some r → reach q w k n ≡ some r → spot k n r ≡ none
+    → but_words (ev.read_user v k n p) ≡ but_words (ev.read_user w k n q)
+equal-nothing p q v w k n r pl ql c h g e =
+  nothing-read p v k n r pl h e ∙ same-there k n r ∙ sym (nothing-read q w k n r ql g e) where
+  us : List UserModule
+  us = Store.modules (Process.store p)
+  ws : List UserModule
+  ws = Store.modules (Process.store q)
+  same-unfound : (n : List ℕ) (r : Reach) → unfound n us r ≡ unfound n ws r
+  same-unfound n (own f) = refl
+  same-unfound n (import_of j m f) = ap (λ o. but_words (md.held_there (cond (eqb j 1) (md.base_found m none) o))) (c m)
+  same-unfound n (used j f) = refl
+  same-unfound n (implicit f) = refl
+  same-unfound n ambiguous = refl
+  same-there : (k : ℕ) (n : List ℕ) (r : Reach) → nothing_there k n us r ≡ nothing_there k n ws r
+  same-there k n r =
+    ap (λ o. cond (eqb k 2) (but_words o) (cond (eqb k 1) (but_words (md.known (md.base_found n none))) (unfound n us r))) (c n)
+      ∙ ap (λ o. cond (eqb k 2) (but_words (md.core_read n ws)) (cond (eqb k 1) (but_words (md.known (md.base_found n none))) o)) (same-unfound n r)
+
+sub-made : (i : ℕ) (n : List ℕ) (us : List UserModule) (u : UserModule) → eqb (UserModule.parent u) 2 ≡ false
+    → md.core_sub_from i n (us ++ (u ∷ [])) ≡ md.core_sub_from i n us
+sub-made i n [] u e = rw (e) refl
+sub-made i n (m ∷ ms) u e = elim (dec (eqb (UserModule.parent m) 2 && same (UserModule.name m) n && ltb i 4294967293)) [
+  | inl a ↦ rw (a) refl
+  | inr a ↦ rw (a) (sub-made (suc i) n ms u e)
+]
+
+-- A module made outside Core changes none of Core's names.
+pub core-made : (n : List ℕ) (us : List UserModule) (u : UserModule) → eqb (UserModule.parent u) 2 ≡ false
+    → md.core_read n (us ++ (u ∷ [])) ≡ md.core_read n us
+core-made n us u e = ap (λ o. elim o [ | some v ↦ ok v | none ↦ md.core_get n ]) (sub-made 0 n us u e)
+
+sub-changed : (i : ℕ) (n : List ℕ) (us : List UserModule) (j : ℕ) (u x : UserModule) → get_elem? us j ≡ some u
+    → UserModule.parent x ≡ UserModule.parent u → UserModule.name x ≡ UserModule.name u → UserModule.shown x ≡ UserModule.shown u
+    → md.core_sub_from i n (set us j x) ≡ md.core_sub_from i n us
+sub-changed i n [] j u x e a b c = absurd (grind (e))
+sub-changed i n (m ∷ ms) zero u x e a b c =
+  let q : m ≡ u = grind (e) in
+  rw (a, b, c, q) refl
+sub-changed i n (m ∷ ms) (suc j) u x e a b c = elim (dec (eqb (UserModule.parent m) 2 && same (UserModule.name m) n && ltb i 4294967293)) [
+  | inl t ↦ rw (t) refl
+  | inr t ↦ rw (t) (sub-changed (suc i) n ms j u x e a b c)
+]
+
+-- Nor does a module's change that keeps its parent, its name and how it prints, as each writer of a binding does.
+pub core-changed : (n : List ℕ) (us : List UserModule) (j : ℕ) (u x : UserModule) → get_elem? us j ≡ some u
+    → UserModule.parent x ≡ UserModule.parent u → UserModule.name x ≡ UserModule.name u → UserModule.shown x ≡ UserModule.shown u
+    → md.core_read n (set us j x) ≡ md.core_read n us
+core-changed n us j u x e a b c = ap (λ o. elim o [ | some v ↦ ok v | none ↦ md.core_get n ]) (sub-changed 0 n us j u x e a b c)
