@@ -8,6 +8,7 @@ What `lower` claims, and how each claim stands (#369; the format is `tools/types
 | `lower.source-macros` | `prepare` tracks Base and explicit macro aliases per source module before shortcuts run (#3030) | proved: `macros::prepare` | |
 | `lower.source-keywords` | `source_in` gives names in the callee, positional arguments and inline values their own reads in keyword calls (#3596, case 0015) | proved: `macros::source_in` | |
 | `lower.source-tree` | `to_expr` prepares each parsed expression for source lowering before validation, including a prefix before a parse error. | proved: `to_expr` | |
+| `lower.expanded` | An `Expanded` is the tree `ExpanderPhase::run` made (`ph.Expanded` is `Expr`), and `into_expr` gives it back unchanged, so `LowererPhase::run`'s contract (`ph.lowerer`, #4058) is over the expanded tree itself | proved: `into_expr` | `lower.source-tree` |
 | `lower.resolve` | `resolve` is `specs.resolve`, Julia's scope rules | proved: `resolve` | |
 | `lower.discard` | A write to an all-underscore name has only its value (#3625). | proved: `macros::source_app` | |
 | `lower.discard-pattern` | A discarded field consumes a position without binding a global (#3625). | proved: `scopes::discard_pattern` | |
