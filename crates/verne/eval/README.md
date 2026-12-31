@@ -472,6 +472,20 @@ with the binding, in the same order, and ends the same way. Nothing in the evalu
 
 They say nothing about speed, or about a host that interrupts inside a shortcut.
 
+## Exported lemmas (`lemmas/Stands.antt`, `lemmas/Written.antt`, #2907)
+
+What it takes for a changed body to be right (RFC 10, RFC 15), and one call written in place that is. Nothing in the
+evaluator uses these.
+
+| Name | Says |
+|---|---|
+| `Fast`, `fast-run` | An engine with states of its own, and which state of the machine each stands for. If each of its turns stands for some of the machine's, its whole run ends the same way, or the machine's is cut at a limit. |
+| `Promise`, `Follows`, `follows-run` | What is owed for a changed state: from it the machine ends as from the state it had (result, process, binding), or from that one it is cut at a limit. Both are runs of one machine over one table of bodies. There is one thing to prove: what a turn from the changed state comes to. |
+| `enter_version`, `row-right` | The promise for a call written in place: a loop with its callee's body in it, one more body of the same table. The check gives the version's state at the loop's head, or none. The version has more slots and twice the fuel; the limit is the end of fuel. |
+| `head-run` | The same with no premise left: the machine makes the process from `add(a, b) = a + b; add(1, 2)`, enters `total(3)` and gets to the loop's head, where the check says yes. |
+
+One method, changed by hand: no pass makes such a body yet. The process of `head-run` starts empty, not with Base's prelude.
+
 ## Exported lemmas (`lemmas/Telling.antt`, `lemmas/Hearing.antt`, #3370)
 
 Both drivers tell each step's events to the environment binding (`told_m`; the machine's, `move_told`): `Rattle.eval.specs.Lemmas.Telling` and `Rattle.eval.specs.Lemmas.Hearing`.
