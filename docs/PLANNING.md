@@ -70,25 +70,19 @@ old foundation in the meantime is migration work later.
   is handed off;
 - its progress is reported on #1340.
 
-The current one is the state/effect/binding rework ([ADR 0010](../adr/0010-foreign-call-environment/README.md)):
-#2479 (foreign calls through a binding), #2191's #2414, #2415 and #2416, #2868's layers #2869 to #2881,
-and the pointer model #2486 (B+C). It overrides the earlier "stdlib and Base loading first" for the
-feature slots.
+The current one is #3687's effects and regimes plan (the E-plan, with #3686 and #3669). The
+state/effect/binding rework before it ([ADR 0010](../adr/0010-foreign-call-environment/README.md):
+#2479, #2191, #2868, #2486) closed with barrier #3379 on 2026-12-30.
 
-**Serial, on one agent** (the maintainer, 2026-12-29; #3379
-[issuecomment-8170891849](https://github.com/crutcher/verne/issues/3379#issuecomment-8170891849)):
-- Since 2026-12-29 the state/effect/binding rework runs serially, on one agent (role `rework`). It
-  builds a layer, lands it on `main`, then builds the next.
-- **Why:** the parallel rework tracks cross-conflicted in shared core files, and the rebase bounces
-  cost more than the parallelism gained.
-- Until barrier #3379 closes, the other feature slots stay shut down, and there is one merge lane:
-  one agent (role `rework`) rebases, repairs and lands all work, tools and docs included, until
-  #3379 closes. Lane 2 retired on 2026-12-29 (the maintainer's correction).
-- Until #3379 closes, presubmits skip the mutant sample (`PRESUBMIT_MUTANTS=0`; the maintainer,
-  2026-12-29). A catch-up sample over the crates changed since runs when it closes.
-- The lane builds each issue group as one stack: it checks every layer (`layer_check` for its crates,
-  with `presubmit --static`), runs one full presubmit on the stack's top, and lands the whole stack in
-  one `land`.
+**The serial period (2026-12-29 to 2026-12-30; #3379, #3696).** While barrier #3379 was open, the
+rework ran on one agent (role `rework`): it built, rebased, repaired and landed every layer, tools
+and docs included, and the other feature slots were shut. Presubmits skipped the mutant sample
+(`PRESUBMIT_MUTANTS=0`), and each issue group landed as one stack, with one full presubmit on its
+top (#3594). **Why:** the parallel rework tracks had cross-conflicted in shared core files, and the
+rebase bounces cost more than the parallelism gained. Its measurements, pick→land time, agent hours,
+reruns, conflicts and layers per landing, are summarised in the comments on
+[#39](https://github.com/crutcher/verne/issues/39). The planning economics review
+([META_CYCLE.md](META_CYCLE.md)) weighs whether the barrier paid for itself.
 
 ### Two passes
 
@@ -151,7 +145,7 @@ blocked-by links.
   overlap as a cost, the migration it will need.
 - **When a directed foundational change starts, file a barrier issue:** a sequence point titled
   `barrier: …` that the change's layers block, and that blocks the features in its radius. The first
-  is #3379, for the rework. Its body names the radius: the files and components the change moves.
+  was #3379, for the rework. Its body names the radius: the files and components the change moves.
 - **A feature that only touches the radius lightly** may go ahead when its owner judges the migration
   small, and says so on the issue.
 - **Meta and meta-meta work** (tools, and tools that build tools) are weighed the same way: by the
@@ -338,9 +332,9 @@ adopted provisionally on 2026-12-25):
 2. **A crate takes two claims In Progress at once**; a third item in that crate waits. A file or
    directory outside `crates/` takes one.
 3. **A claim on a shared table holds its crate alone.** Label the issue `claim:exclusive` when its
-   work changes a table that every layer in the crate reads or adds to by hand: the builtins' op
-   numbers (`eval/src/builtins.rt`, `specs/Builtins.antt`, until #1766 makes them one definition),
-   or a driver's wire format. While it is In Progress nothing else starts in its crates, and it
+   work changes a table that every layer in the crate reads or adds to by hand, such as a driver's
+   wire format. (The builtins' op numbers were such a table until #1766 generated them from
+   one, `eval/builtins.tsv`.) While it is In Progress nothing else starts in its crates, and it
    doesn't start while anything else is In Progress there.
 
 `next` skips the Ready items the rule holds back, and `audit` lists them, with any claims In
