@@ -658,6 +658,21 @@ don't end by themselves. Each statement of the output needs at least one step of
 | `loop-cell-passes` | `C(1)` goes from `while true; C(1); print(7); end`: the shift grows in each round. |
 | `call-passes` | A jump goes from the body of `f() = f()`. |
 
+## Joining the logs of two commands at a cut (#4044)
+
+The first command finishes. The second can stop at any step. A map of cells goes from the output to the input.
+If the first command drops a cell, the common map must keep that cell out of its image.
+
+| File in `lemmas/` | How to use it |
+|---|---|
+| `JoinLogs.antt` | Get `First` from `Leaves` with `first-of`, or give just the facts about the first pair of logs. Call `join-told` or `join-covers` with the second prefix proof and `Apart`. This says that the next output number goes at least as high as the input heap's size. |
+| `Recover.antt` | If the map gives no such promise, use `told-from-log` or `covers-from-log`. On the matched prefixes, input grants must be fresh. If the matched output prefix lacks the next grant, moving cells beyond the old heap must leave that prefix alone. `recover` keeps all four maps of type numbers. |
+| `LogCuts.antt` | Try an empty prefix, a grant in the suffix and a matched grant. An address request for a missing cell shows how two separate witnesses can fail to join. |
+| `PrintCuts.antt` | Drop the unused cell in `C(1); 7`, then print 8 once and 7 forever. The same map works throughout the loop. A separate check fails the second command's first write. |
+
+The rules concern the recorded logs. The caller decides whether to start the second command and supplies the facts
+about the numbers in the two prefixes. Check the proofs with `bazel test --config=layer //crates/verne/eval/...`.
+
 ## Exported lemmas (`lemmas/CallsMade.antt`, `lemmas/TupleFirst.antt`, #4039)
 
 When replacing methods, give three rules (`Valid`). Show which statements do the same work before entry,
