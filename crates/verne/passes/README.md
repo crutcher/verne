@@ -128,11 +128,13 @@ block starts with nothing known. The call goes first; what it read is unused the
 | `unused-local-ints-passes` (`lemmas/UnusedInts.antt`) | With nothing taken for granted, `Passes` holds for every program. `y = 3` and then an unused `Base.:+(y, 1)`: it goes, also in a loop. |
 | `calm-passes` | With Main's `+`, `Passes` holds for a program whose main code only acts on its frame, but for `+` of known `Int64`s, if nothing binds Main's `+` at the start (`Unbound`; `unbound-begins`: a run starts so). `let; y = 3; y + 1; y; end` is one, with no premise left: `calm-example`. |
 | `unused-ints-passes` | With any `g`, for a property `J` that every step keeps and that makes `g` true: Main's `+` reads as Base's (`Reads`), and each call gives an `Int64` in the places that the body names (`Fills`). |
+| `int-args-passes` (`lemmas/IntArgs.antt`) | **With `Int64` parameters**, `Passes` holds for a program that acts on its frame, adds known `Int64`s and calls its own functions, where each method of a body declares `Int64` at the places that the body takes for granted (`ints_declared`, a check). Asked of the start: a valid process (`ValidP`), nothing that binds Main's `+`, and the readings that say which globals are functions; of the calls, that each enters such a body (`Lands`). |
+| `f-passes` (`lemmas/IntArgsExample.antt`) | `f(x::Int64) = (x + 1; x)`, then `f(1)`, on any host, with no premise left: `f` is defined by eval's own steps from `start`. |
 | `ints-kept` (`lemmas/Ints.antt`) | Every step keeps the table's property (`Here`), whatever it calls. |
 
-**Open: `f(x::Int64)` with no premise.** `Fills` for it has to go from "dispatch chose this method" to "the
-slot holds an `Int64`", and `Reads` needs a program in which no step binds Main's `+`. #4036 names what is
-missing for each.
+**Open:** `Lands` for a process that has Base's source files: a call of `f` never enters a method whose callee is
+another function's type. And statements beyond `simple`: for these, that every step only adds types, and that no
+step binds Main's `+` (#4036).
 
 ## What is proved, and what is open
 

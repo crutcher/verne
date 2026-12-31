@@ -282,9 +282,21 @@ vararg one.
 |---|---|
 | `entered-int` | **A call that enters a method whose parameter `i` is declared `Int64` has an `int` in that slot.** Premises: the callee and the arguments are valid (`Valid`'s `fits_l`), and `CallOk`, `IntColumn`. |
 | `CallOk`, `IntColumn` | The call's store is well formed and has the types among the arguments, and nothing is below `Int64`; the chosen entry's signature has `Int64` at place `i`. |
+| `entered-valid` (`ValidEnter`) | **The same from any valid machine** (`ValidM`, which every step of a program keeps), with no premise on the store or the table: `IntColumn` alone, for the entry that dispatch chose. |
+| `leaf-own` (`ValidEnter`) | Nothing is below a primitive builtin type in a table that has the rows (`Rows`), so along every run. |
 | `chosen-int`, `frame-int` | Its two halves: from dispatch's answer to the argument, and from there to the frame. |
 | `int-form`, `bool-form` | A valid value of declaration `Int64` is an `int`, one of `Bool` a `bool`. |
 | `start-leaf` | Nothing is below `Int64` in the table every process starts with. |
+
+## Exported lemmas (`lemmas/IntColumns.antt`, #4391)
+
+The same for all that a process may call, as a check of its table that calls keep.
+
+| Name | Says |
+|---|---|
+| `ints_declared A bs p` | The check: each method in `p`'s table whose body is `b` declares `Int64` at each place of `A b`, and isn't a vararg one. A body with two methods passes only if both declare it. |
+| `declared-kept` | A step that adds types and defines nothing else keeps it. |
+| `call-ints` | **A call of a function that isn't a builtin's, from a valid machine whose methods pass, gives an `int` in each such slot** of the body that it enters (`Ints`). |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
@@ -581,6 +593,25 @@ the definitions and the heap, answer and store valid values given valid ones.
 | `Rows`, `rows-start`, `rows-grow`, `not-own`, `own-new` (`ValidTable`) | The primitive builtins' rows in a table of declarations, which every table that grew from the first has (types' `Appends`): a declaration of another kind, and a new one, isn't `own`. |
 | `Good`, `apply_param-good`, `apply_open-good`, `named_with-good`, `where_op-good` (`ValidTable`) | An answer that is valid with a table that has the rows; the type operations give one. |
 | `fits_h`, `GoodH`, `call_process-good` (`ValidProcess`) | A heap of valid cells; **the builtins on the definitions and the heap** (`Reflect.call_process`: `new`, `getfield`, `setfield!`, `convert`, `throw` and the others) keep heap and table so, and answer validly. |
+
+## Exported lemmas (`lemmas/ValidRun.antt` and what it stands on, #4391)
+
+Every run keeps the values valid: through each statement, call and answer of a binding, at every depth and fuel,
+with `catch`. The premises are that the literals of the code are valid, and that what the binding replies to a
+call is. lower's `program-valid` meets the first for every lowered program, from `base_process`.
+
+| Name | Says |
+|---|---|
+| `valid-program` (`ValidRun`) | **A program**, `run_program f ci bs`: its result, its globals and its heap are valid at the end. |
+| `valid-top`, `valid-from` | The same for a statement at top level from a valid process, and for a body from its first statement, through any binding. |
+| `valid-runner` | Every call of a body, at every depth and fuel (`Lift`'s `lift`). |
+| `BindingFits fa G`, `counted-valid`, `both-fits` | The premise on the binding: its replies to calls are valid from the states in `G`, which its answers stay in. A counted binding meets it if its replies do; beside an environment binding it still does. |
+| `refusing-fits` | The stock binding that refuses, from any state. platform's `reference-valid` and cli's `hosted-valid` are the others. |
+| `CodeFits`, `BodiesFit`, `fits_code`, `code-fits`, `fits_sts` | The premise on the literals, and a test that computes it. |
+| `sound-s_step` (`ValidStmt`) | **Every statement:** from a valid machine, a valid one, and a value, frame, ask or exception that is valid. |
+| `sound-call_with`, `sound-apply`, `sound-invoke` (`ValidApply`) | A call statement, dispatch's answer, and a builtin. |
+| `ValidM`, `Sound`, `sound-bind`, `fits_st` (`ValidStep`) | A valid machine; an action that keeps it so, and a sequence of them; a statement whose literals are valid. |
+| `run_builtin-valid` (`ValidModules`), `ValidP`, `start-valid` (`ValidStore`) | Every builtin on the process; a valid process, which the first one is. |
 
 ## Exported lemmas (`lemmas/Unversioned.antt`, #3540, layer A4b2)
 
