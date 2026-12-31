@@ -10,21 +10,19 @@ from Prim.Native.Nat use ℕ, ◌-◌
 from native.Bool use eqb
 from native.List use get_elem?
 from std.Bool use cond
-from std.Bool use Bool, true, false, ◌&&◌
+from std.Bool use Bool, true, ◌&&◌
 from std.List use List, [], ◌∷◌
-from std.Option use Option, none
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.semantics.types use phases-Analysis, TailPosition, Effects
+use Rattle.semantics.specs.Phases as ph
 from Rattle.ir.specs use Stmt, CodeInfo
 use Rattle.ir.specs as ir
 from std.Logic use inl, inr, ◌⊎◌
 
--- A statement of the stage's IR: a Julia statement, as lowering made it (`julia`); or a call in tail
--- position (`tail_call`, RFC 13, #1696), the call statement `%p = f(...)` or `slot = f(...)` it marks,
--- kept whole, with the statements after it. `mark_tails` (the passes crate) makes one only where
--- `tail_at` holds. Its Julia meaning is the call (`erase_stmt`), and an evaluator runs it as the call
--- unless a host's `Semantics` asks for tail moves (#1697).
+-- A statement of the stage's IR: today only a Julia statement, as lowering made it.
 pub data XStmt : Type 0 where
   julia : Stmt → XStmt
-  tail_call : Stmt → XStmt
 
 -- ---- Marks (#3912, layer E3 of #3687): what is proved of a body, and what the proof read
 
@@ -84,19 +82,71 @@ pub record Mark : Type 0 where
   pub world : ℕ
   pub reads : List Reading
 
--- The stage's code: its statements, `CodeInfo`'s other fields as they are, and its marks (#3912). Marks
--- have no Julia meaning: `embed` makes none, `erase` drops them.
+-- ---- Facts (#4054, layer 3; docs/design/phase-reification.md, 3.4): the analyses' results on one code
+
+-- One optional result an analysis (semantics' `phases-Analysis`): `none` when it wasn't computed, or a
+-- transform dropped it, which differs from a result that finds nothing. `effects` holds the marks.
+pub record Facts : Type 0 where
+  pub effects : Option (List Mark)
+  pub tail_position : Option (List ℕ)
+
+-- No result of any analysis.
+abbrev pub no_facts : Facts
+no_facts = record { effects = none; tail_position = none }
+
+-- The stage's code: its statements, `CodeInfo`'s other fields as they are, and its facts. Facts have no
+-- Julia meaning: `embed` makes none, `erase` drops them.
 pub record XCode : Type 0 where
   pub code : List XStmt
   pub slotnames : List (List ℕ)
   pub nargs : ℕ
   pub isva : Bool
   pub site : Option ℕ
-  pub marks : List Mark
+  pub facts : Facts
 
--- The same code with no mark.
-abbrev pub unmarked : XCode → XCode
-unmarked x = record x { marks = [] }
+-- The same code with no fact.
+abbrev pub bare : XCode → XCode
+bare x = record x { facts = no_facts }
+
+-- What analysis `a` gives: the places of the calls in tail position (from 1, as `stmt_at` numbers them),
+-- or the marks proved of the body.
+abbrev pub R : phases-Analysis → Type 0
+R TailPosition = List ℕ
+R Effects = List Mark
+
+-- `a`'s result in `f`, if there is one.
+abbrev pub fact_in : (a : phases-Analysis) → Facts → Option (R a)
+fact_in TailPosition f = Facts.tail_position f
+fact_in Effects f = Facts.effects f
+
+-- `a`'s result on `x`, if there is one.
+abbrev pub fact : (a : phases-Analysis) → XCode → Option (R a)
+fact a x = fact_in a (XCode.facts x)
+
+-- `f` with `a`'s entry set to `r`.
+abbrev pub set_fact : (a : phases-Analysis) → Option (R a) → Facts → Facts
+set_fact TailPosition r f = record f { tail_position = r }
+set_fact Effects r f = record f { effects = r }
+
+-- `x` with `a`'s result `r`.
+abbrev pub with_fact : (a : phases-Analysis) → R a → XCode → XCode
+with_fact a r x = record x { facts = set_fact a (some r) (XCode.facts x) }
+
+-- `f` with only the entries of the analyses in `ks`; the others are dropped.
+abbrev pub keep_facts : List phases-Analysis → Facts → Facts
+keep_facts ks f = record {
+  effects = cond (ph.has Effects ks) (Facts.effects f) none;
+  tail_position = cond (ph.has TailPosition ks) (Facts.tail_position f) none;
+}
+
+-- `x` with only the results of the analyses in `ks`: what a transform does to what it doesn't preserve.
+abbrev pub keep_only : List phases-Analysis → XCode → XCode
+keep_only ks x = record x { facts = keep_facts ks (XCode.facts x) }
+
+-- Every fact `x` carries is sound for it, for a soundness `S` of each analysis's result (the passes
+-- crate's `Sound`, layer 6).
+abbrev pub SoundFacts : ((a : phases-Analysis) → XCode → R a → Type 0) → XCode → Type 0
+SoundFacts S x = (a : phases-Analysis) (r : R a) → fact a x ≡ some r → S a x r
 
 -- ---- From CodeInfo
 
@@ -104,7 +154,7 @@ abbrev pub embed_code : List Stmt → List XStmt
 embed_code [] = []
 embed_code (s ∷ rest) = julia s ∷ embed_code rest
 
--- Lowering's code in the stage's IR: each statement as `julia`, the other fields copied, and no mark.
+-- Lowering's code in the stage's IR: each statement as `julia`, the other fields copied, and no fact.
 abbrev pub embed : CodeInfo → XCode
 embed c = record {
   code = embed_code (CodeInfo.code c);
@@ -112,7 +162,7 @@ embed c = record {
   nargs = CodeInfo.nargs c;
   isva = CodeInfo.isva c;
   site = CodeInfo.site c;
-  marks = [];
+  facts = no_facts;
 }
 
 -- Lowering's bodies, each embedded: a program's method bodies as an evaluator holds them.
@@ -133,16 +183,15 @@ stmt_at x i = cond (eqb i 0) none (get_elem? (XCode.code x) (i - 1))
 
 -- ---- Back to CodeInfo
 
--- A statement's Julia meaning: a Julia statement is itself, and a tail call is its call.
+-- A statement's Julia meaning: a Julia statement is itself.
 abbrev pub erase_stmt : XStmt → Stmt
 erase_stmt (julia s) = s
-erase_stmt (tail_call s) = s
 
 abbrev pub erase_code : List XStmt → List Stmt
 erase_code [] = []
 erase_code (s ∷ rest) = erase_stmt s ∷ erase_code rest
 
--- Back to lowering's code: each statement's Julia meaning, the other fields copied, the marks dropped.
+-- Back to lowering's code: each statement's Julia meaning, the other fields copied, the facts dropped.
 abbrev pub erase : XCode → CodeInfo
 erase x = record {
   code = erase_code (XCode.code x);
@@ -161,7 +210,6 @@ erase_all (x ∷ rest) = erase x ∷ erase_all rest
 
 abbrev pub is_julia : XStmt → Bool
 is_julia (julia s) = true
-is_julia (tail_call s) = false
 
 abbrev pub julia_code : List XStmt → Bool
 julia_code [] = true
@@ -169,11 +217,6 @@ julia_code (s ∷ rest) = is_julia s && julia_code rest
 
 abbrev pub julia_only : XCode → Bool
 julia_only x = julia_code (XCode.code x)
-
--- A program's bodies, each in the Julia subset.
-abbrev pub all_julia : List XCode → Bool
-all_julia [] = true
-all_julia (x ∷ rest) = julia_only x && all_julia rest
 
 -- ---- Well-formedness: `ir`'s, of the erased code
 
@@ -184,9 +227,8 @@ well_formed x = ir.well_formed (erase x)
 
 -- ---- The fields of each, for derived `PartialEq` (tests compare code with `expect`'s `eq`)
 
-abbrev pub XStmt-fields : XStmt → (Stmt × Unit {0}) ⊎ ((Stmt × Unit {0}) ⊎ ⊥)
+abbrev pub XStmt-fields : XStmt → (Stmt × Unit {0}) ⊎ ⊥
 XStmt-fields (julia s) = inl (s, tt)
-XStmt-fields (tail_call s) = inr (inl (s, tt))
 
 abbrev pub Effect-fields : Effect → Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ⊥))))))
 Effect-fields nothrow = inl tt

@@ -11,14 +11,35 @@ const row = (number: number, title: string, more: Partial<PlanRow> = {}): PlanRo
 
 const edges = (more: Partial<WeakEdges> = {}): WeakEdges => ({
   radii: [], lowering: { prefixes: ["lower"], labels: ["area:lower"], pull_hours: { high: 4, low: 0, unknown: 3 } },
-  payback: { horizon_days: 4 }, collisions: [], spill_half_life_days: 3, ...more,
+  payback: { horizon_days: 4 }, collisions: [], couplings: [], spill_half_life_days: 3, ...more,
 });
 
 test("the repository's weak edges file parses", () => {
   const e = parseEdges(readFileSync(new URL("../../../docs/weak_edges.json", import.meta.url), "utf8"));
-  expect(e.radii[0]!.barrier).toBe(3379);
+  for (const r of e.radii) expect(Object.keys(r.areas).length).toBeGreaterThan(0);  // which barrier is plan data: it changes with the directed change
+  for (const c of e.collisions) expect(c.issues.length).toBeGreaterThan(1);
   expect(e.payback.horizon_days).toBe(4);
   expect(e.spill_half_life_days).toBe(3);
+  expect(e.couplings.length).toBeGreaterThan(0);
+});
+
+test("a coupling pushes its `to` items while a `from` issue is open, whatever their ranks (#3687)", () => {
+  // 20 (a pass) ranks before 21 (the semantic change it leans on): the pass is pushed, the change isn't.
+  const e = edges({ couplings: [{ from: [21, 22], to: [20, 23, 24], hours: 3, why: "handler shapes" }] });
+  const rows = [row(20, "passes: a pass"), row(21, "eval: handlers"), row(23, "passes: epic", { epic: true })];
+  const a = adjustments(rows, e);
+  expect(a.get(20)).toEqual([{ kind: "coupling", hours: 3, why: "leans on what #21 may change (handler shapes): rework if built first" }]);
+  expect((a.get(21) ?? []).filter(x => x.kind === "coupling")).toEqual([]);
+  expect(a.get(23)).toBeUndefined();  // an epic takes no place
+  expect(a.get(24)).toBeUndefined();  // not in the queue
+  expect(plan(rows.filter(r => !r.epic), a, 2).map(x => x.number)).toEqual([21, 20]);
+  // Every `from` issue closed: no edge. One open outside the queue still counts.
+  expect(adjustments([row(20, "passes: a pass")], e, new Set([20])).get(20)).toBeUndefined();
+  expect(adjustments([row(20, "passes: a pass")], e, new Set([20, 22])).get(20)![0]!.why).toContain("#22");
+  const good = { radii: [], lowering: { prefixes: [], labels: [], pull_hours: { high: 1, low: 0, unknown: 1 } }, payback: { horizon_days: 4 }, collisions: [] };
+  expect(parseEdges(JSON.stringify(good)).couplings).toEqual([]);  // optional
+  expect(() => parseEdges(JSON.stringify({ ...good, couplings: [{ from: [], to: [1], hours: 1, why: "x" }] }))).toThrow(/couplings\[0\]\.from: must name an issue/);
+  expect(() => parseEdges(JSON.stringify({ ...good, couplings: [{ from: [1], to: [2, 1], hours: 1, why: "x" }] }))).toThrow(/#1 is in from too/);
 });
 
 test("parseEdges names the first bad path", () => {

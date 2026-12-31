@@ -206,6 +206,20 @@ fn lowers_short_circuits_and_chains() -> u8
         runs_as(&base, log, b"true && false", Run::returned(Value::Bool(false)), b"");
         runs_as(&base, log, b"false || 1 < 2", Run::returned(Value::Bool(true)), b"");
         runs_as(&base, log, b"1 < 2 <= 2 < 3", Run::returned(Value::Bool(true)), b"");
+        runs_as(&base, log, b"p(x)=(print(x); x)\np(3) < p(2) < p(4) .< p(5)", Run::returned(Value::Bool(false)), b"4325");
+        runs_as(&base, log, b"1 .< 2 < 3 .< 4", Run::returned(Value::Bool(true)), b"");
+        runs_as(&base, log, b"3 < (2 + 0) .< 4", Run::returned(Value::Bool(false)), b"");
+        // Each link uses the binding in its own scope, even for a name Base also has (#2265).
+        runs_as(&base, log, b"<(x,y)=false\n1 < 2 < 3", Run::returned(Value::Bool(false)), b"");
+        runs_as(&base, log, b"\xe2\x8a\x8f(x,y)=x<y\n1 \xe2\x8a\x8f 2 \xe2\x8a\x8f 3", Run::returned(Value::Bool(true)), b"");
+        runs_as(&base, log, b"no(x,y)=false\ng(<,a,b,c)=a<b<c\ng(no,1,2,3)", Run::returned(Value::Bool(false)), b"");
+        runs_as(&base, log, b"no(x,y)=false\nlet (<)=no; 1 < 2 < 3; end", Run::returned(Value::Bool(false)), b"");
+        runs_as(&base, log, b"in(a,b)=false\n1 in 1 < 2", Run::returned(Value::Bool(false)), b"");
+        runs_as(&base, log, b"===(a,b)=false\n1 === 1 < 3", Run::returned(Value::Bool(false)), b"");
+        runs_as(&base, log, b"x=2\n\xe2\x8a\x8f(a,b)=(global x=4; true)\n1 \xe2\x8a\x8f x < 3", Run::returned(Value::Bool(false)), b"");
+        runs_as(&base, log, b"1 < (print(2); 2) < (print(3); 3) < 4", Run::returned(Value::Bool(true)), b"23");
+        runs_as(&base, log, b"3 < 2 .< (print(42); 1)", Run::returned(Value::Bool(false)), b"42");
+        runs_as(&base, log, b"1 < 2 .< 3", Run::returned(Value::Bool(true)), b"");
         runs_as(&base, log, b"3 < 2 < 1", Run::returned(Value::Bool(false)), b"");
         // Only what runs prints: the chain stops at its first false comparison.
         runs_as(&base, log, b"begin 2 < 1 < (print(9); 3) end", Run::returned(Value::Bool(false)), b"");
@@ -470,11 +484,10 @@ fn lowers_keyword_calls() -> u8
         runs_as(&base, log, b"t = (c = 1,); print(1; t.c)", no_kw(), b"");
         runs_as(&base, log, b"print(1; q.c)", Run::threw(Exception::UndefVarError(b"q".to_vec(), VarScope::Main)), b"");
         runs_as(&base, log, b"+(1, 2; x = 3)", Run::threw(Exception::MethodError(b"+".to_vec(), Vec::new())), b"");
-        // Julia's order: arguments that aren't names or literals first, in order; then the keyword values,
-        // inline then after the `;`; then the names and literals among the positional ones.
+        // Keep inline keywords in source order. Entries after the semicolon run last.
         runs_as(&base, log, b"print(a = 1, (print(3); 4); b = (print(5); 6))", no_kw(), b"35");
         runs_as(&base, log, b"print(x = (print(5); 1), (print(2); 3))", no_kw(), b"52");
-        runs_as(&base, log, b"print(q, x = (print(1); 2))", Run::threw(Exception::UndefVarError(b"q".to_vec(), VarScope::Main)), b"1");
+        runs_as(&base, log, b"print(q, x = (print(1); 2))", Run::threw(Exception::UndefVarError(b"q".to_vec(), VarScope::Main)), b"");
         runs_as(&base, log, b"print(x = q; y = (print(1); 2))", Run::threw(Exception::UndefVarError(b"q".to_vec(), VarScope::Main)), b"");
         // An empty `;` is no keyword: an ordinary call.
         runs_as(&base, log, b"print(1;)", Run::returned(Value::Nothing), b"1");
@@ -531,10 +544,10 @@ fn lowers_calls_through_locals() -> u8
         runs_as(&base, log, LOCAL_CALLS[5], Run::threw(int_not_callable(vec![Value::Nothing])), b"1");
         runs_as(&base, log, LOCAL_CALLS[6], Run::returned(Value::Nothing), b"84");
         runs_as(&base, log, LOCAL_CALLS[7], Run::returned(Value::Nothing), b"1");
-        // With keyword arguments the callee is read last, so one that assigns it changes the call.
+        // The callee keeps its value even when a keyword reassigns it (#3596, case 0015).
         runs_as(&base, log, LOCAL_CALLS[8], no_kw(b"print"), b"13");
-        runs_as(&base, log, LOCAL_CALLS[9], no_kw(b"-"), b"1");
-        runs_as(&base, log, LOCAL_CALLS[10], undefined(), b"13");
+        runs_as(&base, log, LOCAL_CALLS[9], no_kw(b"print"), b"1");
+        runs_as(&base, log, LOCAL_CALLS[10], undefined(), b"");
         Ok(())
     }).finish()
 }
@@ -1715,7 +1728,7 @@ fn resolves_definitions() -> u8
                     got_types.push(match t {
                         Some(crate::PType::Name(n)) => Some(n.clone()),
                         Some(crate::PType::VaAny) => Some(b"...".to_vec()),
-                        Some(crate::PType::Va(n)) => {
+                        Some(crate::PType::Va(_, n)) => {
                             let mut v = crate::tests::curly_text(n);
                             v.extend_from_slice(b"...");
                             Some(v)
@@ -1835,6 +1848,60 @@ fn resolves_definitions() -> u8
         expect_that_pure!(log, label(b"while true\n  g = () -> (break blk)\nend"), eq(Some((false, true))));
         expect_that_pure!(log, label(b"while true\n  break _ 1\nend"), eq(None));
         expect_that_pure!(log, label(b"while true\n  break\nend"), eq(None));
+        // A macro can bind the jump. Stop before inspecting its body (#3068).
+        let (_, unused) = crate::scopes::resolve(&known, crate::desugar_first(b"f() = @label l begin while true; break; end; end"));
+        expect_that_pure!(log, match unused.err { None => true, _ => false }, eq(true));
+        let (_, labelled) = crate::scopes::resolve(&known, crate::desugar_first(b"x = @label l begin break l end"));
+        expect_that_pure!(log, match labelled.err { Some(crate::scopes::Error::ExpansionGap) => true, _ => false }, eq(true));
+        // A macro that needs expansion stops the definition, including in a dead branch
+        // or a closure. A quote is data, and a supported annotation has gone (#3064).
+        let gap = |src: &[u8]| -> bool total_if { ⊤ } {
+            let (_, info) = crate::scopes::resolve(&known, crate::desugar_first(src));
+            match info.err { Some(crate::scopes::Error::ExpansionGap) => true, _ => false }
+        };
+        expect_that_pure!(log, gap(b"f() = @absent 17"), eq(true));
+        // In Main these fail at the definition. Base expands both (runs_base_annotations).
+        expect_that_pure!(log, gap(b"f(x) = (@_propagate_inbounds_meta; x)"), eq(true));
+        expect_that_pure!(log, gap(b"function q()\n  @_total_meta\nend"), eq(true));
+        expect_that_pure!(log, gap(b"function f()\n r\"(\"\nend"), eq(true));
+        expect_that_pure!(log, gap(b"f() = if false; @absent 17; end"), eq(true));
+        expect_that_pure!(log, gap(b"x -> r\"a\"zz"), eq(true));
+        expect_that_pure!(log, gap(b"f() = :(@absent 17)"), eq(false));
+        expect_that_pure!(log, gap(b"f(x) = @inbounds x"), eq(false));
+        expect_that_pure!(log, gap(b"f(x) = @warn x"), eq(false));
+        expect_that_pure!(log, gap(b"f(x) = @assert x"), eq(false));
+        expect_that_pure!(log, gap(b"f() = @invokelatest x"), eq(true));
+        expect_that_pure!(log, gap(b"f() = @invokelatest a.x = 1"), eq(false));
+        expect_that_pure!(log, gap(b"f() = b\"\\q\""), eq(true));
+        expect_that_pure!(log, gap(b"f() = b\"\\xff\""), eq(false));
+        expect_that_pure!(log, gap(b"f() = `echo '`"), eq(true));
+        expect_that_pure!(log, gap(b"f() = `echo 'hi'`"), eq(false));
+        expect_that_pure!(log, gap(b"f() = @cfunction(sin, Cvoid, 1)"), eq(true));
+        expect_that_pure!(log, gap(b"f() = @cfunction(sin, Cvoid, (Missing,))"), eq(false));
+        expect_that_pure!(log, gap(b"f() = @cfunction(sin, Cvoid, (AbsentType,))"), eq(true));
+        expect_that_pure!(log, gap(b"f() = @generated"), eq(true));
+        expect_that_pure!(log, gap(b"f() = if @generated; 1; else; 2; end"), eq(false));
+        expect_that_pure!(log, gap(b"f(x) = @time x"), eq(false));
+        expect_that_pure!(log, gap(b"f(x) = @isdefined x"), eq(false));
+        expect_that_pure!(log, gap(b"f(x) = @isdefined x[1]"), eq(true));
+        expect_that_pure!(log, gap(b"f() = @static (println(1); true) && 2"), eq(true));
+        expect_that_pure!(log, gap(b"f() = @show @absent 17"), eq(true));
+        expect_that_pure!(log, gap(b"f() = @show :(@absent 17)"), eq(false));
+        expect_that_pure!(log, gap(b"f() = @lock x"), eq(true));
+        expect_that_pure!(log, gap(b"f() = r\"[(]\""), eq(false));
+        expect_that_pure!(log, gap(b"f() = r\"[z-a]\""), eq(true));
+        expect_that_pure!(log, gap(b"f() = r\"[a-f]{7,40}\\xa0{4}\""), eq(false));
+        expect_that_pure!(log, gap(b"f() = r\"a{7,4}\""), eq(true));
+        expect_that_pure!(log, gap(b"f() = r\"a{7,04}\""), eq(true));
+        expect_that_pure!(log, gap(b"f() = r\"a{7,40}{2}\""), eq(true));
+        expect_that_pure!(log, gap(b"f() = (@goto ok; @label ok)"), eq(false));
+        expect_that_pure!(log, gap(b"f() = @goto absent"), eq(true));
+        expect_that_pure!(log, gap(b"f() = (@goto x; @label x begin 1 end)"), eq(true));
+        expect_that_pure!(log, gap(b"f() = (@label x; @label x)"), eq(true));
+        expect_that_pure!(log, gap(b"f() = (@label _)"), eq(true));
+        expect_that_pure!(log, gap(b"f() = @sync let (a,b)=(1,2); @absent x; end"), eq(true));
+        expect_that_pure!(log, gap(b"f(a) = @atomic a.x += 1"), eq(false));
+        expect_that_pure!(log, gap(b"f(a) = @atomic a += 1"), eq(true));
         let (res3, _) = crate::scopes::resolve(&known, crate::desugar_first(b"let\n  function h() 1 end\nend"));
         // A local function is a closure (#1578): neither a method nor unsupported.
         expect_that_pure!(log, (has_form(&res3, true), has_form(&res3, false)), eq((false, false)));
@@ -1885,6 +1952,7 @@ fn resolves_typed_locals() -> u8
         expect_that_pure!(log, bad(b"let\n  x = 1.0\n  local x::Union{Nothing, Int}\n  x\nend"), eq(false));
         expect_that_pure!(log, bad(b"let\n  local x::Int\n  for x in 1:2 end\n  x\nend"), eq(false));
         expect_that_pure!(log, bad(b"let T = Int\n  local x::T = 1\n  x\nend"), eq(true));
+        expect_that_pure!(log, bad(b"let T = Int\n  local x::T\n  let T = Bool; x::T = 1; end\nend"), eq(true));
         expect_that_pure!(log, bad(b"let\n  local x::Int\n  for outer x in 1:2 end\n  x\nend"), eq(true));
         expect_that_pure!(log, bad(b"let\n  local x::Int\n  p = (1, 2)\n  x, y = p\n  x\nend"), eq(true));
         expect_that_pure!(log, bad(b"let x = 1.0\n  local x::Int\n  x\nend"), eq(true));
@@ -1925,6 +1993,12 @@ fn resolves_static_parameters() -> u8
             statics_read(&r)
         };
         expect_that_pure!(log, reads(b"f(x::T) where T = T"), elements_are![eq(1)]);
+        // Each write reads the type in the declaring scope, even under another T (#3350).
+        expect_that_pure!(log, reads(b"function f(x::T) where T; local y::T=x; let T=Bool; y=1; end; end"), elements_are![eq(1), eq(1)]);
+        expect_that_pure!(log, reads(b"function f(x::T) where T; local v::Vector{T}=[x]; end"), elements_are![eq(1)]);
+        expect_that_pure!(log, reads(b"function f(x::T,y::S) where {T,S}; z::Tuple{S,T}=(y,x); end"), elements_are![eq(2), eq(1)]);
+        // Here the declaration itself sees a local T. Zero denotes a refusal.
+        expect_that_pure!(log, reads(b"function f(x::T) where T; let T=Bool; local y::T=1; end; end"), elements_are![eq(0)]);
         // `S`'s bound reads `T`, its `TypeVar`; the body reads both.
         expect_that_pure!(log, reads(b"f(x::S) where {T, S<:Vector{T}} = (T, S)"), elements_are![eq(1), eq(1), eq(2)]);
         // A local of the same name in a nested scope hides it.
@@ -2743,7 +2817,8 @@ fn refuses_unmodelled_jumps() -> u8
         // In a condition or an iterator: rc1 prints 1, 2, 99 and 1, 2, 3.
         expect_that_pure!(log, run_defs(&base, b"for i in 1:2\n  while (break; true)\n  end\n  println(i)\nend\nprintln(99)\n"), eq(refused(b"")));
         expect_that_pure!(log, run_defs(&base, b"for i in 1:3\n  for j in (i == 2 && break; 1:1)\n  end\n  println(i)\nend\n"), eq(refused(b"")));
-        expect_that_pure!(log, run_defs(&base, b"for i in 1:2, j in (continue; 1:1)\nend\n"), eq(refused(b"")));
+        // rc2 rejects this whole header before execution (#1057). The second iterator is outside the loop.
+        expect_that_pure!(log, run_defs(&base, b"for i in 1:2, j in (continue; 1:1)\nend\n"), eq(None));
         // Plain jumps in a body still run.
         expect_that_pure!(log, run_defs(&base, b"for i in 1:3\n  i == 2 && continue\n  print(i)\n  i == 3 && break\nend\n"),
             eq(Some((Run::returned(Value::Nothing), b"13".to_vec()))));
@@ -2840,6 +2915,20 @@ fn runs_annotations() -> u8
         expect_that_pure!(log, run_defs(&base, b"Base.@_boundscheck\n"), eq(Some((Run::returned(Value::Bool(true)), Vec::new()))));
         expect_that_pure!(log, run_defs(&base, b"m() = Base.@_boundscheck\nm()\n"), eq(Some((Run::returned(Value::Bool(true)), Vec::new()))));
         // Refused: what Julia can't expand, and a macro `Main` doesn't see bare.
+        // Source bindings, including the difference between naming Base and importing one macro (#3030).
+        expect_that_pure!(log, run_defs(&base, b"using Base: @isdefined as @inbounds\nx = 17\n@inbounds x"), eq(None));
+        expect_that_pure!(log, run_defs(&base, b"import Base.@isdefined as @inline\nf(x) = @inline x"), eq(None));
+        expect_that_pure!(log, run_defs(&base, b"baremodule M; x = @inbounds 7; end"), eq(None));
+        expect_that_pure!(log, run_defs(&base, b"baremodule M; using Base: @inbounds; x = Base.@inbounds 7; end"), eq(None));
+        expect_that_pure!(log, run_defs(&base, b"baremodule M; using Base: @inbounds; x = @inbounds 7; end; M.x"), eq(ran(7)));
+        expect_that_pure!(log, run_defs(&base, b"baremodule M; import Base; x = Base.@inbounds 7; end; M.x"), eq(ran(7)));
+        expect_that_pure!(log, run_defs(&base, b"using Base: @isdefined as @inbounds\nBase.@inbounds 7"), eq(ran(7)));
+        expect_that_pure!(log, run_defs(&base, b"if false; using Base: @isdefined as @inbounds; end; @inbounds 2"), eq(ran(2)));
+        expect_that_pure!(log, run_defs(&base, b"baremodule Q; if false; using Base; end; x=@inbounds 1; end; Q.x"), eq(None));
+        // A skipped import cannot rename a later annotation.
+        expect_that_pure!(log, run_defs(&base, b"false && (import Base: @isdefined as @inbounds)\n@inbounds 7"), eq(ran(7)));
+        expect_that_pure!(log, run_defs(&base, b"3 < 2 < (import Base: @isdefined as @inbounds)\n@inbounds 7"), eq(ran(7)));
+        expect_that_pure!(log, run_defs(&base, b"try; 1; catch; import Base: @isdefined as @inbounds; end\n@inbounds 7"), eq(ran(7)));
         expect_that_pure!(log, run_defs(&base, b"@boundscheck\n"), eq(refused()));
         expect_that_pure!(log, run_defs(&base, b"@boundscheck 1 2\n"), eq(refused()));
         expect_that_pure!(log, run_defs(&base, b"Base.@_boundscheck 1\n"), eq(refused()));
@@ -2904,7 +2993,7 @@ fn runs_base_annotations() -> u8
         expect_that_pure!(log, run_base(b"@constprop :aggressive c(x) = x + 2\nc(1)\n"), eq(ran(3)));
         expect_that_pure!(log, run_defs(&base, b"@assume_effects :total e(x) = x\ne(4)\n"), eq(refused()));
         expect_that_pure!(log, run_base(b"@assume_effects :total e(x) = x\ne(4)\n"), eq(ran(4)));
-        expect_that_pure!(log, run_defs(&base, b"f(x) = (@_propagate_inbounds_meta; x)\nf(5)\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(&base, b"f(x) = (@_propagate_inbounds_meta; x)\nf(5)\n"), eq(None));
         expect_that_pure!(log, run_base(b"f(x) = (@_propagate_inbounds_meta; x)\nf(5)\n"), eq(ran(5)));
         // The others, on definitions, expressions and alone.
         expect_that_pure!(log, run_base(b"@nospecializeinfer n(@nospecialize x) = x\nn(8)\n"), eq(ran(8)));
@@ -2921,7 +3010,7 @@ fn runs_base_annotations() -> u8
         expect_that_pure!(log, run_base(b"function q()\n  Base.@_foldable_meta\nend\nq()\n"), eq(nothing()));
         expect_that_pure!(log, run_base(b"g(x) = (@_terminates_locally_meta; x + 1)\ng(1)\n"), eq(ran(2)));
         expect_that_pure!(log, run_defs(&base, b"function q()\n  Base.@_foldable_meta\nend\nq()\n"), eq(truth(false)));
-        expect_that_pure!(log, run_defs(&base, b"function q()\n  @_total_meta\nend\nq()\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(&base, b"function q()\n  @_total_meta\nend\nq()\n"), eq(None));
         // What Julia can't expand stays refused in `Base` too, and so does a macro that isn't an annotation.
         expect_that_pure!(log, run_base(b"@propagate_inbounds (1, 2)\n"), eq(refused()));
         expect_that_pure!(log, run_base(b"@_total_meta 1\n"), eq(refused()));
@@ -2946,6 +3035,9 @@ fn runs_unnamed_params() -> u8
         total_if { ⊤ }
     {
         let ran = |v: u64| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Int(v)), Vec::new())) };
+        // Both signatures start at byte zero, so the generated parameter starts at byte two (#3357).
+        expect_that_pure!(log, run_defs(&base, b"f(::Int,y=var\"#unused#2\",z=0)=y\nvar\"#unused#2\"=7\nf(3)"), eq(ran(7)));
+        expect_that_pure!(log, run_defs(&base, b"f((a,b),y=var\"#destruct#2\",z=0)=y\nvar\"#destruct#2\"=7\nf((3,4))"), eq(ran(7)));
         expect_that_pure!(log, run_defs(&base, b"f(::Int) = 1\nf(::Bool) = 2\nf(true) * 10 + f(5)\n"), eq(ran(21)));
         expect_that_pure!(log, run_defs(&base, b"g(x, ::Int) = x\ng(7, 1)\n"), eq(ran(7)));
         expect_that_pure!(log, run_defs(&base, b"h(::Int, ::Bool, z = 1) = z\nh(1, true) + h(1, true, 5)\n"), eq(ran(6)));
@@ -3199,6 +3291,22 @@ fn resolves_underscore_reads() -> u8
             }
         };
         expect_that_pure!(log, err(b"x = _"), eq(Some(3)));
+        // Syntax is checked before choosing a branch or invoking a method (#1057).
+        expect_that_pure!(log, err(b"if false; break; end"), eq(Some(4)));
+        expect_that_pure!(log, err(b"f(x) = x && continue"), eq(Some(5)));
+        expect_that_pure!(log, err(b"for i=1:2; f()=break; end"), eq(Some(6)));
+        expect_that_pure!(log, err(b"while false; () -> continue; end"), eq(Some(7)));
+        expect_that_pure!(log, err(b"break _ 3"), eq(Some(8)));
+        expect_that_pure!(log, err(b"if false; quote break end; end"), eq(None));
+        expect_that_pure!(log, err(b"if false; @label begin break end; end"), eq(None));
+        expect_that_pure!(log, err(b"if false; @macroexpand break; end"), eq(None));
+        expect_that_pure!(log, err(b"if false; @eval break; end"), eq(None));
+        expect_that_pure!(log, err(b"for i=(break); end"), eq(Some(4)));
+        expect_that_pure!(log, err(b"for i=(continue); end"), eq(Some(5)));
+        expect_that_pure!(log, err(b"while (break); end"), eq(None));
+        expect_that_pure!(log, err(b"while (continue); end"), eq(Some(7)));
+        expect_that_pure!(log, err(b"while false; for i=(continue); end; end"), eq(Some(9)));
+        expect_that_pure!(log, err(b"while false; f() = while true; break; end; end"), eq(None));
         expect_that_pure!(log, err(b"x = __"), eq(Some(3)));
         expect_that_pure!(log, err(b"f(_) = _"), eq(Some(3)));
         expect_that_pure!(log, err(b"_ += 1"), eq(Some(3)));
@@ -3322,7 +3430,7 @@ fn ended_run(e: crate::run::Ended) -> Option<Run> {
 /// Whether a body names any global of Main's.
 fn names_main(ci: &xir::XCode) -> bool {
     for x in &ci.code {
-        let s = match x { xir::XStmt::Julia(st) => st, xir::XStmt::TailCall(st) => st };
+        let s = match x { xir::XStmt::Julia(st) => st };
         let ops: &[ir::Operand] = match s {
             ir::Stmt::Call(xs) => xs,
             ir::Stmt::DefineMethod(_, xs, _, _) => xs,
@@ -3420,10 +3528,9 @@ fn prelude_ending() -> Vec<u8> {
     why.bytes().to_vec()
 }
 
-/// The small prelude runs to its end (#2832): `base_process` keeps the process it leaves whatever the
-/// ending, so a block that Verne refuses or that throws would silently lose every block after it, and a
-/// program would then see fewer of Base's methods than rc1 has. This fails instead, naming what stopped it
-/// (`threw Refused(1232)`).
+/// The small prelude runs to its end (#2832): `base_process` keeps the process it leaves only if it did
+/// (#3937), so a block that Verne refuses or that throws would leave a program a new process, with none of
+/// Base's methods. This fails instead, naming what stopped it (`threw Refused(1232)`).
 #[test]
 #[partial]
 fn the_prelude_runs_to_its_end() -> u8
@@ -3653,6 +3760,38 @@ fn refuses_own_numbers() -> u8
             }
         };
         expect_that_pure!(log, printed(from_prelude(&base, &with(b"println(S(1) != S(1))\nprintln(S(1) != S(2))\n"))), eq(Some(b"false\ntrue\n".to_vec())));
+        Ok(())
+    }).finish()
+}
+
+/// Dotted operators are broadcast calls even if a variable has the same name (#2706).
+/// Check each one separately, since the first refusal stops a program.
+#[test]
+#[partial]
+fn refuses_broadcast_operators() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = crate::base_source::base_process();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let examples: &[&[u8]] = &[
+            b"1 .< 2", b"(1, 2) .+ 1", b"[1] .+ 1", b"2 .^ (1, 2)",
+            b"1 .== 1", b"1 .!= 2", "1 .≤ 2".as_bytes(), b"1 .& 3", b"1 .% 3",
+            b"(1, 2) .|> abs", b"[1, 2] .=> 3", b".![true]", b".-[1]", ".√4".as_bytes(),
+            b"begin var\".+\" = 7; 1 .+ 2 end", b".+(1, 2)",
+            b"x .+= 3", b"begin x = 1; x .+= 3 end",
+        ];
+        for &src in examples {
+            runs_as(&base, log, src, Run::threw(Exception::Unsupported), b"");
+        }
+        runs_as(&base, log, b"begin var\".+\" = 7; var\".+\" end", Run::returned(Value::Int(7)), b"");
+        runs_as(&base, log, b"begin x = 1; x += 3 end", Run::returned(Value::Int(4)), b"");
+        runs_as(&base, log, b"var\".plain\"()", Run::threw(Exception::UndefVarError(b".plain".to_vec(), VarScope::Main)), b"");
+        runs_as(&base, log, b"var\".in\"()", Run::threw(Exception::UndefVarError(b".in".to_vec(), VarScope::Main)), b"");
+        runs_as(&base, log, b"var\".+x\"()", Run::threw(Exception::UndefVarError(b".+x".to_vec(), VarScope::Main)), b"");
+        runs_as(&base, log, b"1 .. 2", Run::threw(Exception::UndefVarError(b"..".to_vec(), VarScope::Main)), b"");
         Ok(())
     }).finish()
 }

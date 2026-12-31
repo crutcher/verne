@@ -100,7 +100,7 @@ A PR carries only **flow labels**. These say what may be done with the PR. What 
 | Label | Means | Added by | Removed by | Allows |
 |---|---|---|---|---|
 | `handoff` | Handed off: the author is done with it, and the maintainer's agents may take it from here | The maintainer, or the PR's author, including an agent session for the PRs it wrote. **Never an agent for anyone else's work** | The author or the maintainer, to take the work back; it ends when the PR merges or closes | Agents may rebase it, push to its branch, close it as superseded, and merge it |
-| `float` | Keep it up to date, but don't merge it yet | The maintainer, or the PR's author, or the author's own agent if the author has told it to. **Never an agent for anyone else's work** | The author or the maintainer, to take it back, or when moving it to `handoff` | Agents may rebase it and push to its branch, and nothing more: never merge or close it |
+| `float` | Keep it up to date, but don't merge it yet | The maintainer, or the PR's author, or the author's own agent if the author has told it to. **Never an agent for anyone else's work** | The author or the maintainer, to take it back, or when moving it to `handoff`; also the merge driver, moving it to `handoff` when it is on the critical path (see Float) | Agents may rebase it and push to its branch, and nothing more: never merge or close it |
 | `in-batch` | A merge lane holds it in a batch: its commits are tested and land as they are (#2330) | `merge_queue.ts range --record`, with a comment naming the lane | `land` when it merges; `merge_queue.ts unhold` when it leaves the batch | Nothing but the lane's own pushes: `tools/typescript/src/push.ts` and the pre-push hook refuse a force-push to its branch |
 | `mergeable` | Rebased on current `main`, and the full presubmit passed on its exact head | Whoever ran the presubmit, after reading the verdict | Anyone who pushes to it, since a new head needs a new pass; also when `main` moves under it with a conflict | A merge, in its stack's order, by whoever may merge it |
 | `decision` | Waiting on the maintainer | Anyone who reaches a question only the maintainer can answer | The session that acts on the answer, citing it | Nothing: a PR with `decision` is not merged |
@@ -243,6 +243,14 @@ whose code should keep building.
 **Float**. To let it merge, swap `float` for `handoff` and set Status to Handoff: it is then
 triaged like any handed-off work. To take it back, remove the label.
 
+**Claiming a Float PR on the critical path** (the maintainer, 2026-12-30: "A float can be moved to
+handoff, so the merge driver could choose to claim it, if it is in the critical path"). The merge
+driver may swap `float` for `handoff` on a PR that blocks planned work, with a comment on the PR
+naming what it blocks and citing this rule. It is then batched like any hand-off, at its head as it
+stands when the batch is recorded. Until then its author can put it back in Float, and the driver
+re-reads every PR's labels just before recording a batch and again just before each squash, so a
+late `float` stops it.
+
 **For agents.** At each plan step, and after a merge that touches a Float PR's files:
 - rebase it onto the current `main`, on its own branch, keeping the author's commits. A stack is
   rebased bottom layer first, each layer onto the one below;
@@ -267,7 +275,8 @@ the Float PR gets a comment that names the new branch and PR. The original stays
 unchanged, as the record of the author's design, until its author or the maintainer closes it or
 takes it back.
 
-A Float PR never gets `mergeable` and is never merged or closed by an agent. When a Float stack
+A Float PR never gets `mergeable` and is never merged or closed by an agent while it is in Float (the
+merge driver's claim above moves it to Handoff first). When a Float stack
 and a claimed item touch the same files, the claimed item wins, and the Float stack is rebased onto
 it after it merges.
 
@@ -290,5 +299,6 @@ it after it merges.
 - **Taking an item off the queue:** set its Status back to Backlog, with a comment (and a `**Revoked**`
   comment if an agent holds it).
 
-The coordinator never merges anything that carries `decision` or `float`. It never lets an agent
+The coordinator never merges anything that carries `decision` or `float`; a Float PR on the critical
+path is claimed into Handoff first, by the rule in Float. It never lets an agent
 change another author's PR unless that PR is in Handoff or Float.

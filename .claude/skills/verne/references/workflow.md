@@ -10,8 +10,9 @@ runs. The whole cycle, with every per-event and periodic duty, is
   those issues for the maintainer's answers (`gh issue list --label decision --json number,comments`),
   and act on any answer at once.
 - **More than one step: a stack** (`gh stack init`, `submit --auto --open`, `merge TOP --squash --yes`).
-  Smoke-check the layers below (`tools/shell/presubmit.sh --smoke origin/main`) and run full
-  `tools/shell/presubmit.sh` on the top. `git fetch --prune` first if `submit` reports stale info.
+  Run `tools/shell/presubmit.sh --static` on the layers below and the full `tools/shell/presubmit.sh`
+  on the top only; if the top fails, halve to the first failing layer, with only the failing targets
+  (#3680). Put changes to low crates' public specs in the lowest layer (#3679, advice). `git fetch --prune` first if `submit` reports stale info.
 - **When a feature lands**, grep `tests/conformance/unsupported/` for programs that use it (spill
   022): one that Verne now runs fails the check until it moves to `run/` with Julia's output.
 - **What Verne can't run yet** (spill 026): closures, keyword methods, and strings past literals: a

@@ -66,6 +66,20 @@ impl Model for Handler {
     ghost Handler = { λ target world rebinds bindings. record { target = target; world = world; rebinds = rebinds; bindings = bindings } };
 }
 
+/// An exception a catch block is handling (`spec.Raised`, #3825), the statement of the catching activation
+/// where it surfaced, and the callees it left on the way, the innermost first.
+#[derive(Clone, Drop)]
+pub struct Raised {
+    pub exc: Exception,
+    pub site: usize,
+    pub callees: Vec<TraceEntry>,
+}
+
+impl Model for Raised {
+    ghost Value = { spec.Raised };
+    ghost Raised = { λ exc site callees. record { exc = exc; site = site; callees = callees } };
+}
+
 /// A frame (`spec.Frame`): each slot's value, and each statement's once it has run.
 #[derive(Drop)]
 pub struct Frame {
@@ -75,28 +89,33 @@ pub struct Frame {
     pub statics: Vec<Option<Value>>,
     /// The handlers open in the frame, the innermost last (RFC 02).
     pub handlers: Vec<Handler>,
-    /// The exceptions the frame's catch blocks are handling, the newest last (#1637).
-    pub excs: Vec<Exception>,
+    /// The exceptions the frame's catch blocks are handling, the newest last (#1637), each with its origin
+    /// (#3825).
+    pub excs: Vec<Raised>,
     /// The frame's version handle (ADR 0010 case 0001, #2878): the store's version it runs in, a world in
     /// Julia's words (#654).
     pub at: u64,
+    /// The frame's code (#3825), numbered as `TraceEntry`'s: 0 the run's own, `b + 1` body `b`'s.
+    pub code: usize,
 }
 
 impl Model for Frame {
     ghost Value = { spec.Frame };
-    ghost Frame = { λ slots values statics handlers excs at. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs; at = at } };
+    ghost Frame = { λ slots values statics handlers excs at code. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs; at = at; code = code } };
 }
 
-/// The frame and the process (`spec.Machine`); the version it runs in is the frame's.
+/// The frame and the process (`spec.Machine`); the version it runs in is the frame's. Last, the flight
+/// (#3825): the entries of the activations an exception has left so far, the innermost first.
 #[derive(Drop)]
 pub struct Machine {
     pub frame: Frame,
     pub process: Process,
+    pub flight: Vec<TraceEntry>,
 }
 
 impl Model for Machine {
     ghost Value = { spec.Machine };
-    ghost Machine = { λ frame process. record { frame = frame; process = process } };
+    ghost Machine = { λ frame process flight. record { frame = frame; process = process; flight = flight } };
 }
 
 /// Where control goes after a statement (`spec.Control`).
@@ -162,30 +181,45 @@ fn stale(h: &Handler, m: &Machine) -> bool
     h.rebinds | (h.bindings != crate::process::cur_count(&m.process))
 }
 
-/// What the running activation does with `y` (`spec.catch_in`, RFC 02): goes on at its innermost handler's
-/// catch block, that handler closed, `y` the newest exception being handled and the world the handler's; or
-/// leaves the activation with `y`, the machine as it was. Both evaluators ask it, and nothing else does.
-pub fn catch_in(y: Exception, m: &mut Machine) -> Caught
-    ensures { result ≡ (spec.catch_in y m.old).0 }
-    ensures { m.new ≡ (spec.catch_in y m.old).1 }
+/// What the running activation does with `y`, which surfaced at its statement `j` (`spec.catch_in`, RFC 02):
+/// goes on at its innermost handler's catch block, that handler closed, `y` the newest exception being handled,
+/// from `j` through the flight's callees (#3825), the flight emptied, and the world the handler's; or leaves the
+/// activation with `y`, its entry added to the flight. Both evaluators ask it, and nothing else does.
+pub fn catch_in(y: Exception, j: usize, m: &mut Machine) -> Caught
+    ensures { result ≡ (spec.catch_in y j m.old).0 }
+    ensures { m.new ≡ (spec.catch_in y j m.old).1 }
 {
     if !catchable(&y) {
+        m.flight.push(TraceEntry { code: m.frame.code, stmt: j });
         return Caught::Fail(y);
     }
     let n = m.frame.handlers.len();
     if n > 0 {
         if stale(&m.frame.handlers[n - 1], m) {
+            m.flight.push(TraceEntry { code: m.frame.code, stmt: j });
             return Caught::Fail(Exception::Refused(1565));
         }
     }
     match m.frame.handlers.pop() {
-        None => Caught::Fail(y),
+        None => {
+            m.flight.push(TraceEntry { code: m.frame.code, stmt: j });
+            Caught::Fail(y)
+        }
         Some(h) => {
+            let mut callees: Vec<TraceEntry> = Vec::new();
+            core::mem::swap(&mut callees, &mut m.flight);
             m.frame.at = h.world;
-            m.frame.excs.push(y);
+            m.frame.excs.push(Raised { exc: y, site: j, callees });
             Caught::Done(h.target)
         }
     }
+}
+
+/// The statement before `n` (`spec.before`): a call's, which its activation goes on past; none before the first.
+pub fn before(n: usize) -> usize
+    ensures { result ≡ spec.before n }
+{
+    if n == 0 { 0 } else { n - 1 }
 }
 
 /// A value's step (`mo.Step` of a `Value`).
@@ -269,8 +303,9 @@ pub fn entry(ci: &Code, p: Process) -> Machine
 {
     let w = store::newest(&p);
     Machine {
-        frame: Frame { slots: undefined(code::slotnames(ci).len()), values: undefined(code::statements(ci).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at: w },
+        frame: Frame { slots: undefined(code::slotnames(ci).len()), values: undefined(code::statements(ci).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at: w, code: 0 },
         process: p,
+        flight: Vec::new(),
     }
 }
 
@@ -2622,14 +2657,16 @@ fn run_body_to<O: Binding, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, dep
         return Valued::Fail(Exception::Unsupported);
     }
     let body = &bs[k - 1];
-    let mut callee = Machine { frame: fr, process: empty_process() };
+    let mut callee = Machine { frame: fr, process: empty_process(), flight: Vec::new() };
     core::mem::swap(&mut callee.process, &mut m.process);
+    core::mem::swap(&mut callee.flight, &mut m.flight);
     let r = if depth == 0 {
         Run::Finished(Outcome::Thrown(Exception::StackOverflowError))
     } else {
         run_traced_to(body, k, fuel, 1, &mut callee, depth - 1, bodies, obs, env, tr, heed)
     };
     core::mem::swap(&mut callee.process, &mut m.process);
+    core::mem::swap(&mut callee.flight, &mut m.flight);
     match r {
         Run::Finished(Outcome::Ok(v)) => Valued::Done(v),
         Run::Finished(Outcome::Thrown(e)) => Valued::Fail(e),
@@ -2705,6 +2742,7 @@ pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, st
         let stmts = code::statements(ci);
         if (i == 0) | (i > stmts.len()) {
             tr.push(TraceEntry { code: kc, stmt: i });
+            m.flight.push(TraceEntry { code: m.frame.code, stmt: i });
             return Run::Finished(Outcome::Thrown(Exception::Unsupported));
         }
         let n0 = tr.len();
@@ -2712,7 +2750,7 @@ pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, st
             Stepped::Done(Control::Next) => i += 1,
             Stepped::Done(Control::Jump(l)) => i = l,
             Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
-            Stepped::Fail(e) => match catch_in(e, m) {
+            Stepped::Fail(e) => match catch_in(e, i, m) {
                 Caught::Done(l) => {
                     // A handler here took the throw: the entries its callees left go (#2899).
                     tr.truncate(n0);
@@ -2912,10 +2950,10 @@ fn plain(r: Stepped) -> SStepped
     }
 }
 
-/// The callee's first frame (`spec.entry_frame`): slot 1 the function, then the arguments, the rest
-/// undefined; at version `at`, its caller's.
-fn entry_frame(body: &Code, fv: &Value, vs: &[Value], at: u64) -> Frame
-    ensures { result ≡ spec.entry_frame body.now (fv.now ∷ vs.now) at }
+/// The callee's first frame (`spec.entry_frame`), of code `k`: slot 1 the function, then the arguments, the
+/// rest undefined; at version `at`, its caller's.
+fn entry_frame(k: usize, body: &Code, fv: &Value, vs: &[Value], at: u64) -> Frame
+    ensures { result ≡ spec.entry_frame k body.now (fv.now ∷ vs.now) at }
 {
     let mut slots: Vec<Option<Value>> = Vec::new();
     slots.push(Some(fv.clone()));
@@ -2926,7 +2964,7 @@ fn entry_frame(body: &Code, fv: &Value, vs: &[Value], at: u64) -> Frame
     while slots.len() < nslots {
         slots.push(None);
     }
-    Frame { slots, values: undefined(code::statements(body).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at }
+    Frame { slots, values: undefined(code::statements(body).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at, code: k }
 }
 
 /// Type handles as values (`map (rf.type_at st ds) hs`): a signature's argument types, for `owned_ref`.
@@ -3028,7 +3066,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
                 Some(xs) => {
                     // Its static parameters (#1236, layer 4b), in the frame its body runs in.
                     let svs = statics_d(&mut m.process.store.defs, m.frame.at, ct as u32, k);
-                    let mut fr = entry_frame(body, fv, &xs, m.frame.at);
+                    let mut fr = entry_frame(b + 1, body, fv, &xs, m.frame.at);
                     fr.statics = svs;
                     SValued::Done(Called::Enter(b + 1, fr))
                 }
@@ -3693,7 +3731,7 @@ fn rethrow(m: &Machine) -> SValued
     if n == 0 {
         return SValued::Fail(Exception::Refused(1564));
     }
-    SValued::Fail(m.frame.excs[n - 1].clone())
+    SValued::Fail(m.frame.excs[n - 1].exc.clone())
 }
 
 /// `Core.kwcall(nt, f, args...)` with the program's methods (`spec.s_kwcall_m`, #1851): the NamedTuple, the
@@ -3760,7 +3798,6 @@ pub fn s_step(ci: &Code, i: usize, st: &XStmt, m: &mut Machine, bodies: &Option<
 {
     match st {
         XStmt::Julia(st) => s_step_julia(ci, i, st, m, bodies),
-        XStmt::TailCall(st) => s_step_julia(ci, i, st, m, bodies),
     }
 }
 
@@ -3956,7 +3993,6 @@ fn rebinds_x(s: &XStmt) -> bool
 {
     match s {
         XStmt::Julia(st) => rebinds(st),
-        XStmt::TailCall(st) => rebinds(st),
     }
 }
 
@@ -4037,7 +4073,7 @@ fn the_exception(i: usize, m: &mut Machine) -> Stepped
     if n == 0 {
         return Stepped::Fail(Exception::Refused(1561));
     }
-    match crate::reflect::exception_value(store::seals_of(&m.process), &m.frame.excs[n - 1], store::defs_of(&m.process)) {
+    match crate::reflect::exception_value(store::seals_of(&m.process), &m.frame.excs[n - 1].exc, store::defs_of(&m.process)) {
         Some(v) => {
             put_value(i, v, m);
             Stepped::Done(Control::Next)
@@ -4152,15 +4188,16 @@ fn put_back(cs: &mut Vec<Suspended>, gone: Vec<Suspended>)
 /// back, so its backtrace is the uncaught exception's waiting calls, as rc1 shows them, not the unwound ones.
 fn raised(e: Exception, s: &mut State) -> Option<Run>
     requires { spec.State.pending s.old ≡ none }
-    ensures { spec.as_moved result s.new ≡ spec.raise (spec.State.code s.old) (spec.State.fuel s.old) (spec.State.callers s.old) e (spec.State.m s.old) }
+    ensures { spec.as_moved result s.new ≡ spec.raise (spec.State.code s.old) (spec.State.pc s.old) (spec.State.fuel s.old) (spec.State.callers s.old) e (spec.State.m s.old) }
     ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.backtrace s.old) }
 {
     let code0 = s.code;
     let pc0 = s.pc;
     let mut gone: Vec<Suspended> = Vec::new();
     let mut thrown = e;
+    let mut site = s.pc;
     'unwind: loop {
-        match catch_in(thrown, &mut s.m) {
+        match catch_in(thrown, site, &mut s.m) {
             Caught::Done(l) => {
                 s.pc = l;
                 return None;
@@ -4181,6 +4218,8 @@ fn raised(e: Exception, s: &mut State) -> Option<Run>
                 gone.push(Suspended { code, pc, fuel, frame: fr, dest });
                 s.code = code;
                 s.fuel = fuel;
+                // A callee's throw surfaces in its caller at the call, the statement before the one it goes on at.
+                site = before(pc);
             }
         }
     }
