@@ -272,6 +272,31 @@ A call through a global that holds a function no builtin runs (E4 layer 3b): the
 | `apply-fn`, `probe-types`, `s_fn-fn`, `user-call-fn`, `call-fn` | Dispatch's call of a function (`s_apply`, `s_fn`), and a call of Main's global that reads one whose declaration no builtin has (`op_decl` false), end so. |
 | `bound_reading`, `bound_readings`, `reads-defined`, `reads-typesonly` | Readings of bindings alone (no lookup) find the same in processes with the same `defined`, so a call that only interns types, grows the heap or tells keeps a mark's readings. |
 
+## Exported lemmas (`lemmas/ValidSlot.antt`, #4391)
+
+From "dispatch chose `f(x::Int64)`" to "slot `x` holds an `Int64`", for a method with a closed signature that isn't a
+vararg one.
+
+| Name | Says |
+|---|---|
+| `entered-int` | **A call that enters a method whose parameter `i` is declared `Int64` has an `int` in that slot.** Premises: the callee and the arguments are valid (`Valid`'s `fits_l`), and `CallOk`, `IntColumn`. |
+| `CallOk`, `IntColumn` | The call's store is well formed and has the types among the arguments, and nothing is below `Int64`; the chosen entry's signature has `Int64` at place `i`. |
+| `entered-valid` (`ValidEnter`) | **The same from any valid machine** (`ValidM`, which every step of a program keeps), with no premise on the store or the table: `IntColumn` alone, for the entry that dispatch chose. |
+| `leaf-own` (`ValidEnter`) | Nothing is below a primitive builtin type in a table that has the rows (`Rows`), so along every run. |
+| `chosen-int`, `frame-int` | Its two halves: from dispatch's answer to the argument, and from there to the frame. |
+| `int-form`, `bool-form` | A valid value of declaration `Int64` is an `int`, one of `Bool` a `bool`. |
+| `start-leaf` | Nothing is below `Int64` in the table every process starts with. |
+
+## Exported lemmas (`lemmas/IntColumns.antt`, #4391)
+
+The same for all that a process may call, as a check of its table that calls keep.
+
+| Name | Says |
+|---|---|
+| `ints_declared A bs p` | The check: each method in `p`'s table whose body is `b` declares `Int64` at each place of `A b`, and isn't a vararg one. A body with two methods passes only if both declare it. |
+| `declared-kept` | A step that adds types and defines nothing else keeps it. |
+| `call-ints` | **A call of a function that isn't a builtin's, from a valid machine whose methods pass, gives an `int` in each such slot** of the body that it enters (`Ints`). |
+
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
 What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.

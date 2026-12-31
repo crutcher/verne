@@ -815,8 +815,8 @@ keeps its statements, which define nothing (`flat-no-def`), on the old path: its
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
 ## Exported lemmas (`lemmas/ValidRun.antt`, `ValidBase.antt`, #4391)
 
-What a program computes is valid (eval's `ValidP`): no value in it carries a builtin type's declaration without that
-type's form.
+What a program computes is valid (eval's `ValidP`): no value in it carries a primitive builtin type's declaration
+(`own` in eval's `Valid.antt`: `Bool`, the integers, the floats, `Char`) without that type's form.
 
 | Name | Says |
 |---|---|
