@@ -1,0 +1,116 @@
+-- The first rewrite (#4036): a statement that does nothing but give a value, which no statement of the
+-- body reads, becomes `nothing`. Places stay as they are, as in Julia's own passes, which leave `nothing`
+-- and compact later. That the program does the same is `lemmas/Unused.antt`'s `unused-passes`.
+--
+-- - `operands st` is what a statement reads, `silent st` that it only gives a value, whatever the machine.
+-- - `dropped ss` marks the places of the silent statements that no statement of `ss` reads. A use anywhere
+--   keeps the statement, also one that no run reaches.
+-- - `drop_unused` is the rewrite. The facts stay; the manager's `apply` drops those that aren't preserved.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.base.specs use Value, int, nothing
+from Rattle.ir.specs use
+    Operand, Rhs, Stmt, assign, atom, base, call, declare_const, declare_function, declare_global,
+    declare_struct, declare_type, define_method, enter, fill_struct, foreign_call, foreign_global,
+    global, goto, gotoifnot, isdefined, latestworld, leave, literal, new_struct, newvar,
+    pop_exception, reserve_struct, ret, rhs_atom, rhs_call, slot, ssa, static_param, the_exception,
+    unreachable
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.xir.specs use XCode, XStmt, julia
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from text.TextBytes use bytes
+
+-- ---- What a statement reads
+
+abbrev pub rhs_operands : Rhs → List Operand
+rhs_operands (rhs_call xs) = xs
+rhs_operands (rhs_atom x) = [ x ]
+
+-- The operands whose values a statement reads. `leave` closes as many handlers as it has operands, and
+-- reads none of them.
+abbrev pub operands : XStmt → List Operand
+operands (julia (call xs)) = xs
+operands (julia (atom x)) = [ x ]
+operands (julia (assign t r)) = rhs_operands r
+operands (julia (gotoifnot x l)) = [ x ]
+operands (julia (ret x)) = [ x ]
+operands (julia (define_method f ts vs b)) = ts ++ vs
+operands (julia (declare_type t s)) = [ s ]
+operands (julia (declare_struct t s mu fs ts ps ni)) = s ∷ (ts ++ ps)
+operands (julia (new_struct xs)) = xs
+operands (julia (declare_const t x)) = [ x ]
+operands (julia (reserve_struct t s mu fs ni)) = [ s ]
+operands (julia (fill_struct x ts)) = x ∷ ts
+operands (julia (declare_global t x)) = [ x ]
+operands (julia (foreign_call f xs)) = xs
+operands (julia (foreign_global e x)) = [ x ]
+operands (julia (pop_exception x)) = [ x ]
+operands (julia (goto l)) = []
+operands (julia unreachable) = []
+operands (julia (newvar s)) = []
+operands (julia (isdefined s)) = []
+operands (julia (declare_function f)) = []
+operands (julia latestworld) = []
+operands (julia (static_param n)) = []
+operands (julia (enter l)) = []
+operands (julia (leave hs)) = []
+operands (julia the_exception) = []
+
+-- Whether an operand reads the place `k` (from 0). It asks for the place and not for the spelling: the
+-- evaluators read `%0` where they read `%1`.
+abbrev pub reads_place : ℕ → Operand → Bool
+reads_place k (ssa j) = eqb (j - 1) k
+reads_place k other = false
+
+abbrev pub any_reads : ℕ → List Operand → Bool
+any_reads k [] = false
+any_reads k (x ∷ xs) = reads_place k x || any_reads k xs
+
+-- Whether a statement of `ss` reads the place `k`.
+abbrev pub read_in : ℕ → List XStmt → Bool
+read_in k [] = false
+read_in k (s ∷ ss) = any_reads k (operands s) || read_in k ss
+
+-- ---- What only gives a value
+
+-- `Base.+` on two literal `Int64`. Main's `+` isn't: a program may bind it to anything.
+abbrev pub sum_of_ints : List Operand → Bool
+sum_of_ints [ global base n, literal (int x), literal (int y) ] = same_bytes n (bytes "+")
+sum_of_ints other = false
+
+-- Whether a statement gives a value and does nothing else, from every machine. An `ssa` copy isn't here:
+-- a place that hasn't run yet can't be read.
+abbrev pub silent : XStmt → Bool
+silent (julia (call xs)) = sum_of_ints xs
+silent (julia (atom (literal v))) = true
+silent (julia (isdefined s)) = true
+silent other = false
+
+-- ---- The rewrite
+
+-- What a dropped statement becomes: it gives `nothing`, which nobody reads.
+abbrev pub nop : XStmt
+nop = julia (atom (literal nothing))
+
+-- The places (from 0) whose statement `quiet` accepts there and nobody reads.
+abbrev pub dropped_by : (ℕ → XStmt → Bool) → List XStmt → ℕ → Bool
+dropped_by quiet ss k =
+    elim (get_elem? ss k) [ none ↦ false | some s ↦ quiet k s && not (read_in k ss) ]
+
+-- Those whose statement only gives a value, from every machine.
+abbrev pub dropped : List XStmt → ℕ → Bool
+dropped ss = dropped_by (λ k s. silent s) ss
+
+-- `ss` with `nop` at each place of `d`.
+abbrev pub blank : (ℕ → Bool) → List XStmt → List XStmt
+blank d [] = []
+blank d (s ∷ ss) = cond (d 0) nop s ∷ blank (λ k. d (suc k)) ss
+
+abbrev pub without_unused : List XStmt → List XStmt
+without_unused ss = blank (dropped ss) ss
+
+abbrev pub drop_unused : XCode → XCode
+drop_unused x = record x { code = without_unused (XCode.code x) }
