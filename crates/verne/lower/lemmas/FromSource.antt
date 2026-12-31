@@ -17,15 +17,17 @@ from std.List use List, [], ◌∷◌, ◌++◌, map, append-nil
 from std.Option use Option, some, none
 from std.Path use refl, sym, subst, ap, ◌≡◌, ◌∙◌
 from native.Bits use bit_xor-lt-two-pow
-from native.List use length
+from native.List use length, take
 from native.Nat use mod-mod, mod-eq_of_lt
-from Rattle.base.specs use Value, ok, fixed, u64k
-from Rattle.ir.specs use Operand, ssa, slot, global, base, call, ret
+from Rattle.base.specs use Value, ok, nothing, bool, fixed, u64k
+from Rattle.ir.specs use Operand, ssa, slot, global, literal, base, call, ret
 from Rattle.xir.specs use XStmt, julia
 from Rattle.eval.specs.Process use Process, Event, Cell, Store, start as empty
-from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Code use Code, statements
 from Rattle.eval.specs.Store use bodies_of, heap_of, globals_of, newest
-from Rattle.eval.specs.EvalIr use Machine, Frame, Answers, Result, finished
+from Rattle.eval.specs.EvalIr use Machine, Frame, Answers, Result, finished, runner, run_from_with, step_result, Control, next, jump, returned
+from Rattle.eval.specs.Lemmas.Terminates use callee, step-one, answered_by
+from Rattle.facts.specs.Lemmas.State use bind_split
 from Rattle.eval.specs.Lemmas.Trace use run_from_with-quiet
 from Rattle.eval.specs.Terminates use run_body, at_limit, larger
 use Rattle.ast.specs as a
@@ -57,9 +59,12 @@ slots_from i [] = []
 slots_from i (v ∷ vs) = slot i ∷ slots_from (suc i) vs
 
 -- The body of `g(a, b, …) = f(a, b, …)`, for Base's `f` and as many arguments as `vs` has.
+abbrev pub the_call : List ℕ → List Value → XStmt
+the_call f vs = julia (call (global base f ∷ slots_from 2 vs))
+
 abbrev pub caller : List ℕ → List Value → Code
 caller f vs = record {
-  code = julia (call (global base f ∷ slots_from 2 vs)) ∷ julia (ret (ssa 1)) ∷ [];
+  code = the_call f vs ∷ julia (ret (ssa 1)) ∷ [];
   slotnames = []; nargs = suc (length vs); isva = false; site = none; marks = [] }
 
 -- Its frame: the arguments `vs` in its variables, and no statement run.
@@ -95,6 +100,96 @@ returns s f d e vs v x S fa σ tr hp d2 e2 dl el =
   let quiet = run_from_with-quiet fa bs d (caller f vs) e 1 (m, σ) in
   let same = larger fa bs d d2 e e2 dl el (caller f vs) (m, σ) (ap (λ r. at_limit r.0) quiet ∙ ap at_limit y.0) in
   subst (Ends v m σ tr) (sym quiet ∙ same) (y.0, y.1, ap (λ t. tr ++ t) y.2 ∙ append-nil tr, y.3, y.4, y.5)
+
+-- ---- A callee whose control flow depends on its arguments
+--
+-- One `refl` stops at a comparison of variables. So the callee is run apart, up to the statement before each branch, and
+-- goes on from there with a Bool variable for that statement's value: `through` brings the callee's end back to the caller.
+
+-- The state in which `f`'s body starts when `caller f vs` calls it from `t`, with that body.
+abbrev pub entered : {S : Type 0} → Answers S → List ℕ → List ℕ → List Value → Machine × S → Code × (Machine × S)
+entered fa s f vs t = elim (callee fa (bodies_of (booted s).1) (caller f vs) 1 (the_call f vs) t) [
+  | none ↦ (caller f vs, t)
+  | some c ↦ c
+]
+
+-- `r` is a callee's end with `v`, the trace empty and the process's other parts as in `p`.
+abbrev pub Ended_with : {S : Type 0} → Value → Process → S → Result × (Machine × S) → Type 0
+Ended_with v p σ r = (r.0 ≡ finished (ok v)) × (r.1.1 ≡ σ) × (Process.trace (Machine.process r.1.0) ≡ [])
+  × (heap_of (Machine.process r.1.0) ≡ heap_of p) × (globals_of (Machine.process r.1.0) ≡ globals_of p)
+
+-- The caller's run once its call has ended with `x`.
+abbrev pub and_then : {S : Type 0} → Answers S → List ℕ → List ℕ → ℕ → ℕ → List Value → Machine × S → Result × (Machine × S) → Result × (Machine × S)
+and_then fa s f d e vs t x = let bs = bodies_of (booted s).1 in
+  bind_split step_result (answered_by fa bs x (caller f vs) 1 (the_call f vs) t) (λ c t1. elim c [
+    | next ↦ run_from_with fa (runner fa bs d) bs (caller f vs) e 2 t1
+    | jump l ↦ run_from_with fa (runner fa bs d) bs (caller f vs) e l t1
+    | returned v ↦ (finished (ok v), t1)
+  ])
+
+-- What is left of a call for the checker to compute: which body it enters, and that the caller returns what the body gave.
+abbrev pub Enters : List ℕ → List ℕ → ℕ → ℕ → List Value → Value → Type 1
+Enters s f d e vs v = (S : Type 0) (fa : Answers S) (σ : S) (hp : List Cell) →
+  let t : Machine × S = (called_on vs (after_text s [] hp), σ) in
+  (callee fa (bodies_of (booted s).1) (caller f vs) 1 (the_call f vs) t ≡ some (entered fa s f vs t))
+    × ((fr : Frame) (st : Store) (p : ℕ) → let m : Machine = record { frame = fr; process = record { store = st; trace = []; current = p } } in
+      Ends v (record { frame = Machine.frame t.0; process = Machine.process m }) σ [] (and_then fa s f d e vs t (finished (ok v), (m, σ))))
+
+some-same : {A : Type 0} (x y : A) → some x ≡ some y → x ≡ y
+some-same x y p = ap (λ o. elim o [ | none ↦ x | some z ↦ z ]) p
+
+pub through : (s f : List ℕ) (d e : ℕ) (vs : List Value) (v : Value) → Enters s f (suc d) e vs v
+  → ((S : Type 0) (fa : Answers S) (σ : S) (hp : List Cell) → let c = entered fa s f vs (called_on vs (after_text s [] hp), σ) in
+      Ended_with v (after_text s [] hp) σ (run_body fa (bodies_of (booted s).1) d e c.0 c.1))
+  → Exact s f (suc d) (suc e) vs v
+unfolding runner
+through s f d e vs v en body S fa σ hp =
+  let bs = bodies_of (booted s).1 in
+  let t : Machine × S = (called_on vs (after_text s [] hp), σ) in
+  let c = entered fa s f vs t in
+  let x = run_body fa bs d e c.0 c.1 in
+  let h = body S fa σ hp in
+  let q = en S fa σ hp in
+  let mx = x.1.0 in
+  let made : Result → List Event → S → Result × (Machine × S) = λ r tr u. (r, (record { frame = Machine.frame mx;
+    process = record { store = Process.store (Machine.process mx); trace = tr; current = Process.current (Machine.process mx) } }, u)) in
+  let is : x ≡ made (finished (ok v)) [] σ = ap (λ r. made r (Process.trace (Machine.process mx)) x.1.1) h.0
+    ∙ ap (λ tr. made (finished (ok v)) tr x.1.1) h.2 ∙ ap (λ u. made (finished (ok v)) [] u) h.1 in
+  let step = step-one fa bs (runner fa bs (suc d) e) (λ y z. x) (caller f vs) 1 (the_call f vs) t
+    (λ y k. ap (λ w. run_body fa bs d e w.0 w.1) (some-same y c (sym k ∙ q.0))) in
+  let k : Control → Machine × S → Result × (Machine × S) = λ o t1. elim o [
+    | next ↦ run_from_with fa (runner fa bs (suc d)) bs (caller f vs) e 2 t1
+    | jump l ↦ run_from_with fa (runner fa bs (suc d)) bs (caller f vs) e l t1
+    | returned w ↦ (finished (ok w), t1) ] in
+  let whole : run_call fa s f (suc d) (suc e) vs t ≡ and_then fa s f (suc d) e vs t (made (finished (ok v)) [] σ) =
+    ap (λ z. bind_split step_result z k) step ∙ ap (and_then fa s f (suc d) e vs t) is in
+  let g = q.1 (Machine.frame mx) (Process.store (Machine.process mx)) (Process.current (Machine.process mx)) in
+  subst (Ends v t.0 σ []) (sym whole) (g.0, g.1, g.2, g.3 ∙ h.3, g.4 ∙ h.4, g.5)
+
+-- `c` up to its statement `j`, whose answer it leaves in the machine.
+abbrev pub cut : ℕ → Code → Code
+cut j c = record c { code = take j (statements c) ++ (julia (ret (literal nothing)) ∷ []) }
+
+abbrev pub bool_in : ℕ → List (Option Value) → Bool
+bool_in n [] = false
+bool_in zero (some (bool b) ∷ xs) = b
+bool_in zero (x ∷ xs) = false
+bool_in (suc n) (x ∷ xs) = bool_in n xs
+
+abbrev pub put_in : ℕ → Bool → List (Option Value) → List (Option Value)
+put_in n b [] = []
+put_in zero b (x ∷ xs) = some (bool b) ∷ xs
+put_in (suc n) b (x ∷ xs) = x ∷ put_in n b xs
+
+-- The state `t` with the Bool `b` as the value of statement `suc n`.
+abbrev pub with_bool : {S : Type 0} → ℕ → Bool → Machine × S → Machine × S
+with_bool n b t = (record t.0 { frame = record (Machine.frame t.0) { values = put_in n b (Frame.values (Machine.frame t.0)) } }, t.1)
+
+-- An end for either value of a branch's Bool is an end.
+pub either : {S : Type 0} (v : ℕ → Value) (a b : ℕ) (p : Process) (σ : S) (r : Bool → Result × (Machine × S)) (c : Bool)
+  → Ended_with (v a) p σ (r true) → Ended_with (v b) p σ (r false) → Ended_with (v (cond c a b)) p σ (r c)
+either v a b p σ r true x y = x
+either v a b p σ r false x y = y
 
 -- ---- Words
 
