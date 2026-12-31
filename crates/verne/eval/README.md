@@ -462,9 +462,10 @@ the tail shift at the start, and room at the original run's last machine.
 ## Exported lemmas (`lemmas/EquivariantTree.antt`, #3540, layer A4d)
 
 The tree evaluator's run commutes with renaming its versions, over the world asks' replies it took:
-`Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `σ 0 ≡ 0`, `TailShift` at the
-start's version, and room at the run's last version. `σ 0 ≡ 0` is needed by the trees only: `Eval.state_globals`
-puts `Process.module_globals`, live from version 0, into the tree's view unrenamed. Lowering's reval uses the
+`Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `TailShift` at the
+start's version, and room at the run's last version: every renaming the machine's law covers (#3871). The tree's
+view puts Main's module constants live from the state's ghost `origin` (`Eval.state_globals`), which `rn_tstate`
+renames as `rn` renames the process's. Lowering's reval uses the
 same kit (`lower`'s `lemmas/EquivariantReval.antt`).
 
 | Name | Says |
