@@ -1,0 +1,116 @@
+-- What a function of a program does, for all arguments (#4423): the program's text is parsed, lowered and run by the binary's own
+-- functions from the process that every program starts from, and the process it leaves is where a call starts.
+--
+-- - `after_program s`: how the text `s` ends as a program, and the process it leaves. It is what `cli`'s `run_reference` gives at
+--   the binary's limits, from `base_process`; `from P s`, the same from the process `P`.
+-- - `Gives p f d e vs v`: from the process `p`, a body that calls Main's `f` on `vs` ends with `v`, at the depth `d` and with the
+--   fuel `e` and at any larger ones, through any binding, and with any trace and heap, which stay. It is `FromSource.Returns`
+--   for a function of a program.
+-- - `by_script`: enough is a script for each way through the body (`lower`'s `Drive`): what it takes for granted, and that it
+--   ends with `v`.
+from Prim.Native.Nat use ℕ, suc, ◌≤◌
+from std.Bool use true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Option use Option, some, none
+from std.Path use refl, sym, subst, ap, ◌≡◌, ◌∙◌
+from native.List use length
+from Rattle.base.specs use Value, nothing, ok
+from Rattle.ir.specs use global, ssa, main, call, ret
+from Rattle.xir.specs use embed
+from Rattle.eval.specs.Process use Process, Event, Cell
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Store use bodies_of, heap_of, globals_of
+from Rattle.eval.specs.EvalIr use Machine, Frame, Answers, Result, finished
+from Rattle.eval.specs.Lemmas.Trace use run_from_with-quiet
+from Rattle.eval.specs.Terminates use run_body, at_limit, larger
+from Rattle.lower.specs.BaseSource use base_process
+use Rattle.lower.specs.Desugar as ds
+from Rattle.lower.specs.Run use Ended, ran_out
+use Rattle.lower.specs.RunWith as rnw
+use Rattle.lower.specs.Lemmas.Drive as dr
+use Rattle.lower.specs.Lemmas.FromSource as fs
+use Rattle.ast.specs as a
+use Rattle.lexer.specs.Lex as lx
+use Rattle.platform.specs as pf
+use Rattle.semantics.specs as lim
+from Rattle.semantics.types use Limits
+use Rattle.syntax.specs.Parse as ps
+use Rattle.syntax.specs.Validate as vd
+
+-- ---- The process that a program leaves
+
+-- The text `s` run as a program from the process `p`.
+abbrev pub from : Process → List ℕ → Ended × Process
+from p s = let t = vd.validate (ps.parse_all (Limits.parse_depth lim.cli) s (lx.lex s)) in
+  cond (vd.has_error t.1) (ran_out, p) (elim (ds.to_expr s t.0) [
+    | none ↦ (ran_out, p)
+    | some x ↦ let r = (rnw.run_at_w pf.answer (Limits.fuel lim.cli) nothing 1 (a.spine x).1 p (length (heap_of p))).0 in (r.0, r.1)
+  ])
+
+abbrev pub after_program : List ℕ → Ended × Process
+after_program = from base_process
+
+-- ---- A call of a program's function
+
+-- The body of `g(a, b, …) = f(a, b, …)`, for Main's `f`.
+abbrev pub caller : List ℕ → List Value → Code
+caller f vs = embed (record {
+  code = call (global main f ∷ fs.slots_from 2 vs) ∷ ret (ssa 1) ∷ [];
+  slotnames = []; nargs = suc (length vs); isva = false; site = none })
+
+abbrev pub run_call : {S : Type 0} → Answers S → Process → List ℕ → ℕ → ℕ → List Value → Machine × S → Result × (Machine × S)
+run_call fa p f d e vs = run_body fa (bodies_of p) d e (caller f vs)
+
+abbrev pub Gives : Process → List ℕ → ℕ → ℕ → List Value → Value → Type 1
+Gives p f d e vs v = (S : Type 0) (fa : Answers S) (σ : S) (tr : List Event) (hp : List Cell) (d2 e2 : ℕ) → d ≤ d2 → e ≤ e2
+  → fs.Ends v (fs.called_on vs (fs.after p tr hp)) σ tr (run_call fa p f d2 e2 vs (fs.called_on vs (fs.after p tr hp), σ))
+
+-- The value and the state that a script leaves the call with, `z` standing for no state.
+abbrev pub value : {S : Type 0} → dr.Out (Machine × S) → Option Value
+value dr.lost = none
+value (dr.place f i t) = none
+value (dr.over w t) = some w
+abbrev pub state : {S : Type 0} → dr.Out (Machine × S) → Machine × S → Machine × S
+state dr.lost z = z
+state (dr.place f i t) z = z
+state (dr.over w t) z = t
+
+-- Where a script has to leave it: at its end, with `v`, and everything else as it was. It speaks of `state o` and doesn't split on
+-- `o`: the checker would write out the whole process that it had split.
+abbrev pub Ends_so : {S : Type 0} → Value → Machine → S → dr.Out (Machine × S) → Type 0
+Ends_so v m σ o = let u = state o (m, σ) in (value o ≡ some v) × (u.1 ≡ σ) × (Process.trace (Machine.process u.0) ≡ [])
+  × (heap_of (Machine.process u.0) ≡ heap_of (Machine.process m)) × (globals_of (Machine.process u.0) ≡ globals_of (Machine.process m))
+  × (Frame.slots (Machine.frame u.0) ≡ Frame.slots (Machine.frame m))
+
+ended : {S : Type 0} (fa : Answers S) (p : Process) (d : ℕ) (c : Code) (v : Value) (m : Machine) (σ : S) (o : dr.Out (Machine × S)) (r : Result × (Machine × S))
+  → Ends_so v m σ o → dr.Is fa (bodies_of p) d c o r → fs.Ends v m σ [] r
+ended fa p d c v m σ dr.lost r h q = absurd q
+ended fa p d c v m σ (dr.place f i t) r h q = absurd (grind only (h.0))
+ended fa p d c v m σ (dr.over w t) r h q =
+  let e : w ≡ v = ap (λ o. elim o [ | none ↦ w | some y ↦ y ]) h.0 in
+  subst (fs.Ends v m σ []) (sym q) (ap (λ y. finished (ok y)) e, h.1, h.2, h.3, h.4, h.5)
+
+pub by_script : (p : Process) (f : List ℕ) (d e : ℕ) (vs : List Value) (v : Value) (s : dr.Script)
+  → ((S : Type 0) (fa : Answers S) (σ : S) (hp : List Cell) → let m = fs.called_on vs (fs.after p [] hp) in
+      let x = dr.drive fa (bodies_of p) s d (caller f vs) e 1 (m, σ) in x.0 × Ends_so v m σ x.1)
+  → Gives p f d e vs v
+by_script p f d e vs v s h S fa σ tr hp d2 e2 dl el =
+  let bs = bodies_of p in
+  let c = caller f vs in
+  let m0 = fs.called_on vs (fs.after p [] hp) in
+  let m = fs.called_on vs (fs.after p tr hp) in
+  let g = h S fa σ hp in
+  let y = ended fa p d c v m0 σ (dr.drive fa bs s d c e 1 (m0, σ)).1 (run_call fa p f d e vs (m0, σ)) g.1 (dr.drives fa bs s d c e 1 (m0, σ) g.0) in
+  let quiet = run_from_with-quiet fa bs d c e 1 (m, σ) in
+  let same = larger fa bs d d2 e e2 dl el c (m, σ) (ap (λ r. at_limit r.0) quiet ∙ ap at_limit y.0) in
+  subst (fs.Ends v m σ tr) (sym quiet ∙ same) (y.0, y.1, ap (λ t. tr ++ t) y.2 ∙ append-nil tr, y.3, y.4, y.5)
+
+-- ---- From the process as a value to the one that programs start from
+
+-- `P` stands for `ParsedPrelude`'s, which computes. The text is a variable here, so nothing of it runs.
+pub from-base : (P : Process) → base_process ≡ P → (s : List ℕ) (f : List ℕ) (d e : ℕ) (vs : List Value) (v : Value)
+  → Gives (from P s).1 f d e vs v → Gives (after_program s).1 f d e vs v
+from-base P p s f d e vs v h = subst (λ q. Gives (from q s).1 f d e vs v) (sym p) h
+
+pub ends-base : (P : Process) → base_process ≡ P → (s : List ℕ) → fs.ended_ok (from P s).0 ≡ true → fs.ended_ok (after_program s).0 ≡ true
+ends-base P p s h = subst (λ q. fs.ended_ok (from q s).0 ≡ true) (sym p) h
