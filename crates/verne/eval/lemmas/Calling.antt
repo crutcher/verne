@@ -12,7 +12,7 @@
 -- Not here: that the type store only grows (`Construct.call_type` interns, so it does), which a pass that
 -- drops such a call needs, with the renaming of types it may cause (#4297).
 from Prim.Native.Nat use ℕ
-from std.Bool use Bool, cond, true, false
+from std.Bool use Bool, cond, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use refl, ap, ◌≡◌, ◌∙◌
@@ -26,6 +26,11 @@ from Rattle.eval.specs.Monad use Step, MS, traverse, bind
 from Rattle.eval.specs.Store use defs_of, seals_of, with_defs
 use Rattle.eval.specs.Define as d
 use Rattle.eval.specs.Builtins as b
+from Rattle.xir.specs use Reading, looked_up, read_global, read_function
+from Rattle.ir.specs use base, core, user
+from Rattle.eval.specs.Process use Process, Store
+from Rattle.eval.specs.Effects use defined
+from Rattle.eval.specs.Marks use reads_alike, reads_all
 from Rattle.eval.specs.EvalIr use Machine, Frame, frame_at, Called, ready, enter, asked, with_process, s_apply, probe, made_found,
     s_fn, s_user_call, s_call_with, read, read_m, owned_entry, made_value
 
@@ -53,9 +58,9 @@ typesonly-world m n e = ap frame_at e
 
 -- ---- A call's result
 
--- A call's result asks nothing, and enters a body at the caller's world.
+-- A call's result asks nothing, and enters a body at the caller's world, no handler open.
 abbrev pub CalledAt : Called → Machine → Type 0
-CalledAt (enter k fr) m = Frame.at fr ≡ frame_at m
+CalledAt (enter k fr) m = (Frame.at fr ≡ frame_at m) × (Frame.handlers fr ≡ [])
 CalledAt (ready v) m = Unit {0}
 CalledAt (asked q) m = ⊥
 
@@ -66,19 +71,19 @@ CallEnd m (stop y, n) = TypesOnly m n
 
 -- A result by its forms.
 pub callend-of : (m : Machine) (r : Step Called × Machine)
-    → ((k : ℕ) (fr : Frame) (n : Machine) → r ≡ (done (enter k fr), n) → TypesOnly m n × (Frame.at fr ≡ frame_at m))
+    → ((k : ℕ) (fr : Frame) (n : Machine) → r ≡ (done (enter k fr), n) → TypesOnly m n × (Frame.at fr ≡ frame_at m) × (Frame.handlers fr ≡ []))
     → ((v : Value) (n : Machine) → r ≡ (done (ready v), n) → TypesOnly m n)
     → ((q : _) (n : Machine) → r ≡ (done (asked q), n) → ⊥)
     → ((y : _) (n : Machine) → r ≡ (stop y, n) → TypesOnly m n)
     → CallEnd m r
-callend-of m (done (enter k fr), n) he hr hq hs = he k fr n refl
+callend-of m (done (enter k fr), n) he hr hq hs = let h = he k fr n refl in (h.0, (h.1, h.2))
 callend-of m (done (ready v), n) he hr hq hs = (hr v n refl, tt)
 callend-of m (done (asked q), n) he hr hq hs = absurd (hq q n refl)
 callend-of m (stop y, n) he hr hq hs = hs y n refl
 
 -- A result from a machine `m` is `TypesOnly` from, is one from `m0`.
 pub callend-shift : (m0 m : Machine) (r : Step Called × Machine) → TypesOnly m0 m → CallEnd m r → CallEnd m0 r
-callend-shift m0 m (done (enter k fr), n) e c = (c.0 ∙ e, c.1 ∙ typesonly-world m0 m e)
+callend-shift m0 m (done (enter k fr), n) e c = (c.0 ∙ e, (c.1.0 ∙ typesonly-world m0 m e, c.1.1))
 callend-shift m0 m (done (ready v), n) e c = (c.0 ∙ e, tt)
 callend-shift m0 m (done (asked q), n) e c = absurd c.1
 callend-shift m0 m (stop y, n) e c = c ∙ e
@@ -99,7 +104,7 @@ callend-bind (stop y, n) h m e hh = ap untyped e
 pub apply-fn : (bs : Option (List Code)) (dl de : ℕ) (k : List ℕ) (vs : List Value) (m : Machine)
     → CallEnd m (s_apply bs dl (function de k) vs m)
 apply-fn bs dl de k vs m = callend-of m (s_apply bs dl (function de k) vs m)
-  (λ j fr n h. (grind (h), grind (h)))
+  (λ j fr n h. (grind (h), grind (h), grind (h)))
   (λ v n h. grind (h))
   (λ q n h. let f : false ≡ true = grind (h) in absurd (cc f))
   (λ y n h. grind (h))
@@ -140,3 +145,44 @@ user-call-fn none ci g args de k m h op = rw (h, op)
 pub call-fn : (bs : Option (List Code)) (ci : Code) (n : List ℕ) (args : List Operand) (de : ℕ) (k : List ℕ) (m : Machine)
     → read ci (global main n) m ≡ ok (function de k) → b.op_decl de ≡ false → CallEnd m (s_call_with bs ci (global main n ∷ args) m)
 call-fn bs ci n args de k m h op = user-call-fn bs ci (global main n) args de k m h op
+
+-- ---- Readings that a call keeps
+
+-- Whether a reading reads bindings alone: a global's partition or its function, not a lookup (which reads the
+-- type store and the table).
+abbrev pub bound_reading : Reading → Bool
+bound_reading (looked_up ct ks) = false
+bound_reading (read_global k n f) = true
+bound_reading (read_function g n dc) = true
+
+abbrev pub bound_readings : List Reading → Bool
+bound_readings [] = true
+bound_readings (r ∷ rs) = bound_reading r && bound_readings rs
+
+-- The process of a store and module: what `defined` keeps, as a process.
+abbrev pub defined_p : Store × ℕ → Process
+defined_p dp = record { store = dp.0; trace = []; current = dp.1 }
+
+alike-defined : (p q : Process) (w : ℕ) (r : Reading) → bound_reading r ≡ true → defined q ≡ defined p
+    → reads_alike q w r ≡ reads_alike p w r
+alike-defined p q w (looked_up ct ks) h e = absurd (cc h)
+alike-defined p q w (read_global k n f) h e = ap (λ dp. reads_alike (defined_p dp) w (read_global k n f)) e
+alike-defined p q w (read_function main n dc) h e = ap (λ dp. reads_alike (defined_p dp) w (read_function main n dc)) e
+alike-defined p q w (read_function base n dc) h e = ap (λ dp. reads_alike (defined_p dp) w (read_function base n dc)) e
+alike-defined p q w (read_function core n dc) h e = refl
+alike-defined p q w (read_function (user k) n dc) h e = ap (λ dp. reads_alike (defined_p dp) w (read_function (user k) n dc)) e
+
+-- **Readings of bindings alone find in a process what they find in one with the same `defined`**: a call
+-- that only interns types, grows the heap or tells keeps them.
+pub reads-defined : (p q : Process) (w : ℕ) (rs : List Reading) → bound_readings rs ≡ true → defined q ≡ defined p
+    → reads_all q w rs ≡ reads_all p w rs
+reads-defined p q w [] h e = refl
+reads-defined p q w (r ∷ rs) h e =
+  let a : reads_alike q w r ≡ reads_alike p w r = alike-defined p q w r (grind (h)) e in
+  let c : reads_all q w rs ≡ reads_all p w rs = reads-defined p q w rs (grind (h)) e in
+  rw (a, c) refl
+
+-- A change of the type store alone keeps them.
+pub reads-typesonly : (m n : Machine) (w : ℕ) (rs : List Reading) → bound_readings rs ≡ true → TypesOnly m n
+    → reads_all (Machine.process n) w rs ≡ reads_all (Machine.process m) w rs
+reads-typesonly m n w rs h e = reads-defined (Machine.process m) (Machine.process n) w rs h (ap (λ x. defined (Machine.process x)) e)

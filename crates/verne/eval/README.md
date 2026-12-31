@@ -178,23 +178,25 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `Anchored`, `anchored-none`, `Steady`, `steady-closed`, `steady-of`, `steady-s_step` | Every open handler's world is the frame's version (`Anchored`; so with none open). `Steady`: the version kept and the handlers anchored if they were, a preorder; a `frame_only` statement's step is steady (`enter` opens a handler at the running world). |
 | `told_m-steady`, `returned_from-steady`, `run_called-steady`, `answered-steady`, `run_control-steady`, `step_with-steady`, `LocalIn` | A step's telling, a callee's run (the caller's frame given back) and an answer delivered in the frame (`LocalIn`) are steady. |
 | `catch-steady`, `caught-steady`, `WorldAt`, `has-world` | **`world_stable` from each step**: a catch from anchored handlers goes back to the frame's version; so bodies whose statements are `frame_only`, their controls' destinations in the frame, keep the version from an anchored start. Nothing is asked of the bodies called. |
-| `AllocOnly`, `HeapGrew`, `definitions`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (the store but the heap, and the current module). |
+| `AllocOnly`, `HeapGrew`, `definitions`, `defined`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (`defined`: the store but the heap and the type store, and the current module) but the types a call interns (the maintainer's choice on #3914; that the type store only grows isn't proved yet). |
 | `alloconly-untold`, `alloconly-newonly`, `effectfree-quiet`, `effectfree-asksnew` | `effect_free` is `quiet` and `AsksNew`. |
 | `heapgrew-closed`, `freefrom-closed`, `closed-then`, `lift-rel`, `lift-effectfree` | `HeapGrew` and `FreeFrom` are preorders; `lift-rel` lifts any preorder on states through calls (`lift-kept`, `lift-logged`, `lift-footprint` have its shape). |
 | `MachFree`, `told_m-free`, `run_control-free`, `answered-free`, `catch-process`, `step_with-free`, `RunsFree`, `has-effectfree-at`, `has-effectfree` | **`effect_free` from each step**: the bodies `B`, which every call stays in, when each step writes no event, on the machine only grows the heap and defines nothing (`MachFree`), and asks for nothing but a new cell delivered in the frame. A catch moves the frame alone (`catch-process`). |
+| `told_m-free-at`, `RunsFreeAt`, `EntersAt`, `run_control-free-at`, `step_with-free-at` | The same, step by step, with each callee's start known (#3914, E4 layer 3b): a step `MachFree` on the quiet machine it starts from (a call's callee is read there), and each body a control enters starting, in its first frame, in `B`. |
 | `Gives`, `Yields`, `yields-bind`, `yields-plain`, `local-s_step`, `told_m-gives`, `has-world-frame` | An action's values in `X`, through a sequence; a `frame_only` statement's controls go to the frame (`LocalIn`), so **`world_stable` from `frame_only` alone**. |
 | `Somes`, `every-take`, `every-get` | `Every` of a prefix, and of an element got. |
 | `cell_at`, `grant_of`, `Ungrants`, `WroteOnly`, `Footprint`, `wroteonly-closed`, `every-split`, `lift-footprint` | `footprint`: every cell not granted in the call's exchanges is as it was, a preorder; through calls as `lift-logged`. |
 
 ## Exported lemmas (`lemmas/Calling.antt`, #3914)
 
-A call through a global that holds a function no builtin runs (E4 layer 3b): the step changes only the type store and enters at the caller's world.
+A call through a global that holds a function no builtin runs (E4 layer 3b): the step changes only the type store and enters at the caller's world, in a frame with no handler open.
 
 | Lemma | What it says |
 |---|---|
 | `untyped`, `TypesOnly`, `typesonly-store`, `typesonly-trans`, `typesonly-world` | The machine with its type store emptied; from `m` to `n` only the type store changed, as putting an interned store in place does; it keeps the frame's world. |
 | `CalledAt`, `CallEnd`, `callend-of`, `callend-shift`, `callend-cond`, `callend-bind` | A call's result from `m`: `TypesOnly`, nothing asked, a body entered at `m`'s world; built from its forms, through a branch, after reads. |
 | `apply-fn`, `probe-types`, `s_fn-fn`, `user-call-fn`, `call-fn` | Dispatch's call of a function (`s_apply`, `s_fn`), and a call of Main's global that reads one whose declaration no builtin has (`op_decl` false), end so. |
+| `bound_reading`, `bound_readings`, `reads-defined`, `reads-typesonly` | Readings of bindings alone (no lookup) find the same in processes with the same `defined`, so a call that only interns types, grows the heap or tells keeps a mark's readings. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
