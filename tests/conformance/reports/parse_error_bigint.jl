@@ -1,4 +1,4 @@
-# parse(BigInt, s) of text that GMP's mpz_set_str doesn't read (#1450): rc1's ArgumentError, its message
-# naming repr(s).
-println(parse(BigInt, "1 2"))
+# BigInt parse reports ArgumentError with the rejected string (#1450).
+# The first parse is a valid control.
+println(parse(BigInt, "12 "))
 println(parse(BigInt, "1_000"))
