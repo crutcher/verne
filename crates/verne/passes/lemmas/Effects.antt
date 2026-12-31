@@ -6,16 +6,30 @@ from native.Bool use eqb
 from native.List use get_elem?
 from std.Bool use Bool, cond, true, false, ◌&&◌, false≢true
 from std.List use List, [], ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, some, none, some-injective
-from std.Path use ap, refl, sym, subst, ◌≡◌
-from Rattle.xir.specs use XCode, XStmt, Mark, world_stable, bare
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.xir.specs use XCode, XStmt, Mark, world_stable, quiet, effect_free, bare
 from Rattle.eval.specs.Code use Code
 from Rattle.eval.specs.EvalIr use stmt_at
 from Rattle.eval.specs.Lemmas.Effects use has-world-frame
 from Rattle.eval.specs.Lemmas.FrameRun use frame_only
 from Rattle.passes.specs use In
-from Rattle.passes.specs.Effects use Context, EffectHolds, MarkSound, all_frame_only, stable_mark, infer
+from Rattle.passes.specs.Effects use Context, EffectHolds, MarkSound, all_frame_only, stable_mark, infer, pure_frame, all_pure,
+    free_mark, infer_free
+from Rattle.ir.specs use atom, goto, gotoifnot, ret, newvar, isdefined, assign, to_slot, to_global, rhs_atom, rhs_call
+from Rattle.xir.specs use julia
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step, Keeps
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.EvalIr use SControl, plain, s_call, s_ask, Control, Machine, s_step, told_m, quiet_m, trace_m, read, body_at
+from Rattle.eval.specs.Interaction use recorded
+from Rattle.eval.specs.Effects use AllocOnly, Untold, HeapGrew, definitions
+from Rattle.eval.specs.Interaction use Exchange
+from Rattle.eval.specs.EvalIr use Answers
+from Rattle.eval.specs.Lemmas.Effects use has-logged-at, has-effectfree-at, EntersIn, LocalIn, Gives, told_m-gives, told_m-silent,
+    loggrew-same, asks-untold, MachFree, heapgrew-closed, AsksIn
+from std.List use ◌++◌
 
 -- Both sides of a conjunction that holds.
 pub and-true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
@@ -55,13 +69,143 @@ stable_mark-sound cx x h e i = elim i [
   | inr n ↦ absurd n
   ]
 
--- **`infer-sound`:** every mark the inference gives is sound.
-pub infer-sound : (cx : Context) (x : XCode) (m : Mark) → In m (infer cx x) → MarkSound x m
-infer-sound cx x = elim (all_frame_only (XCode.code x)) as (λ c. all_frame_only (XCode.code x) ≡ c
-    → (m : Mark) → In m (cond c (stable_mark cx ∷ []) []) → MarkSound x m) [
+-- ---- The second row: a body that acts on its frame alone
+
+-- A control that is plain: no body entered, nothing asked.
+abbrev pub IsPlain : SControl → Type 0
+IsPlain (plain c) = Unit {0}
+IsPlain (s_call k fr d) = ⊥
+IsPlain (s_ask q d) = ⊥
+
+-- A step's plain control asks for nothing, goes to the frame and enters no body.
+pub plain-all : (X : Exchange → Type 0) (bs : Option (List Code)) (B : Code → Type 0) (c : SControl) → IsPlain c
+    → AsksIn X c × LocalIn c × EntersIn bs B c
+plain-all X bs B (plain c) h = (tt, tt, tt)
+plain-all X bs B (s_call k fr d) h = absurd h
+plain-all X bs B (s_ask q d) h = absurd h
+
+-- What a step of a statement that acts on its frame alone does: a plain control, the process as it was.
+abbrev pub PlainKept : MS Machine SControl → Machine → Type 0
+PlainKept k m = Gives IsPlain (k m).0 × (Machine.process (k m).1 ≡ Machine.process m)
+
+gives-plain-map : (x : Step Control) → Gives IsPlain (map_step plain x)
+gives-plain-map (done c) = tt
+gives-plain-map (stop y) = tt
+
+-- A sequence keeps the process when its first part and, after each value, the rest do.
+pub kept-step : {A B : Type 0} (x : Step A × Machine) (h : A → MS Machine B) (m : Machine) → Machine.process x.1 ≡ Machine.process m
+    → ((a : A) (n : Machine) → Machine.process (h a n).1 ≡ Machine.process n) → Machine.process (bind_step x h).1 ≡ Machine.process m
+kept-step (done a, n) h m e hh = hh a n ∙ e
+kept-step (stop y, n) h m e hh = e
+
+-- **The step of a statement that acts on its frame alone** gives a plain control and keeps the process.
+pub pure-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → pure_frame st ≡ true → (m : Machine)
+    → PlainKept (s_step bs ci j st) m
+pure-s_step bs ci j (julia (atom x)) h m =
+  (gives-plain-map _, kept-step (read ci x m, m) _ m refl (λ v n. refl))
+pure-s_step bs ci j (julia (goto l)) h m = (tt, refl)
+pure-s_step bs ci j (julia (gotoifnot c l)) h m =
+  (gives-plain-map _, kept-step (read ci c m, m) _ m refl (λ v n. refl))
+pure-s_step bs ci j (julia (ret x)) h m =
+  (gives-plain-map _, kept-step (read ci x m, m) _ m refl (λ v n. refl))
+pure-s_step bs ci j (julia (newvar n)) h m = (tt, refl)
+pure-s_step bs ci j (julia (isdefined n)) h m = (tt, refl)
+pure-s_step bs ci j (julia (assign (to_slot n) (rhs_atom x))) h m =
+  elim (read ci x m) as (λ o. read ci x m ≡ o → PlainKept (s_step bs ci j (julia (assign (to_slot n) (rhs_atom x)))) m) [
+  | done v ↦ λ e. rw (e) (tt, refl)
+  | stop y ↦ λ e. rw (e) (tt, refl)
+  ] refl
+pure-s_step bs ci j (julia (assign (to_slot n) (rhs_call xs))) h m = absurd (false≢true h)
+pure-s_step bs ci j (julia (assign (to_global g n) r)) h m = absurd (false≢true h)
+pure-s_step bs ci j other h m = absurd (false≢true h)
+
+-- Each statement of a list that acts on its frame alone does.
+pub all_pure-get : (l : List XStmt) (k : ℕ) (st : XStmt) → all_pure l ≡ true → get_elem? l k ≡ some st → pure_frame st ≡ true
+all_pure-get [] k st h e = absurd (cc (e))
+all_pure-get (s ∷ rest) zero st h e =
+  subst (λ t. pure_frame t ≡ true) (some-injective s st e) (and-true (pure_frame s) (all_pure rest) h).0
+all_pure-get (s ∷ rest) (suc k) st h e = all_pure-get rest k st (and-true (pure_frame s) (all_pure rest) h).1 e
+
+pub stmt_at-pure : (b : Code) (i : ℕ) (st : XStmt) → all_pure (XCode.code b) ≡ true → stmt_at b i ≡ some st → pure_frame st ≡ true
+stmt_at-pure b i st h e =
+  elim (eqb i 0) as (λ c. cond c none (get_elem? (XCode.code b) (i - 1)) ≡ some st → pure_frame st ≡ true) [
+  | true ↦ λ g. absurd (cc (g))
+  | false ↦ λ g. all_pure-get (XCode.code b) (i - 1) st h g
+  ] e
+
+-- A told step of a statement that acts on its frame alone: its control is plain.
+pub told-plain : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (b : Code) (i : ℕ) (st : XStmt) (t : Machine × S)
+    → pure_frame st ≡ true → (c : SControl) → (told_m fa (s_step bs b i st) t).0 ≡ done c → IsPlain c
+told-plain fa bs b i st t p c d =
+  subst (Gives IsPlain) d (told_m-gives IsPlain fa (s_step bs b i st) t (λ m. (pure-s_step bs b i st p m).0))
+
+-- Its step, on a quiet machine, writes no event.
+pub pure-silent : (bs : Option (List Code)) (b : Code) (i : ℕ) (st : XStmt) (m : Machine) → pure_frame st ≡ true
+    → trace_m (s_step bs b i st (quiet_m m)).1 ≡ []
+pure-silent bs b i st m p = ap Process.trace (pure-s_step bs b i st p (quiet_m m)).1
+
+-- The bodies equal to `x` but for their facts, when `x` acts on its frame alone.
+abbrev pub AsX : XCode → Code → Type 0
+AsX x b = bare b ≡ bare x
+
+pub asx-pure : (x : XCode) → all_pure (XCode.code x) ≡ true → (b : Code) (i : ℕ) (st : XStmt) → AsX x b → stmt_at b i ≡ some st
+    → pure_frame st ≡ true
+asx-pure x h b i st e g = stmt_at-pure b i st (subst (λ c. all_pure c ≡ true) (sym (ap XCode.code e)) h) g
+
+-- **`quiet` of a body that acts on its frame alone**: it enters no body, so nothing of the table is asked.
+pub quiet-holds : (cx : Context) (x : XCode) → all_pure (XCode.code x) ≡ true → EffectHolds x (free_mark cx) quiet
+quiet-holds cx x h = λ S fa bs reg d f b s p.
+  has-logged-at fa bs Untold (AsX x) (λ b1 i st t e g.
+    let q : pure_frame st ≡ true = asx-pure x h b1 i st e g in
+    (loggrew-same Untold t (told_m (recorded fa) (s_step bs b1 i st) t).1
+       (ap (λ u. u.1) (told_m-silent (recorded fa) (s_step bs b1 i st) t (pure-silent bs b1 i st t.0 q))),
+     λ c k. (asks-untold c, (plain-all Untold bs (AsX x) c (told-plain (recorded fa) bs b1 i st t q c k)).2)))
+    d f b s p.0
+
+-- A machine step that keeps the process only grows the heap (by nothing) and defines nothing.
+pub machfree-kept : (m n : Machine) → Machine.process n ≡ Machine.process m → MachFree m n
+machfree-kept m n e =
+  subst (λ pp. HeapGrew (Machine.process m) pp × (definitions pp ≡ definitions (Machine.process m))) (sym e)
+    (heapgrew-closed.0 (Machine.process m), refl)
+
+-- **`effect_free` of a body that acts on its frame alone.**
+pub free-holds : (cx : Context) (x : XCode) → all_pure (XCode.code x) ≡ true → EffectHolds x (free_mark cx) effect_free
+free-holds cx x h = λ S fa bs reg d f b s p.
+  has-effectfree-at fa bs (AsX x) (λ b1 i st t e g.
+    let q : pure_frame st ≡ true = asx-pure x h b1 i st e g in
+    (λ m. machfree-kept m (s_step bs b1 i st m).1 (pure-s_step bs b1 i st q m).1,
+     pure-silent bs b1 i st t.0 q,
+     λ c k. plain-all AllocOnly bs (AsX x) c (told-plain (recorded fa) bs b1 i st t q c k)))
+    d f b s p.0
+
+-- The second row's mark is sound: it names `quiet` and `effect_free`.
+pub free_mark-sound : (cx : Context) (x : XCode) → all_pure (XCode.code x) ≡ true → MarkSound x (free_mark cx)
+free_mark-sound cx x h e i = elim i [
+  | inl q ↦ subst (EffectHolds x (free_mark cx)) (sym q) (quiet-holds cx x h)
+  | inr j ↦ elim j [
+      | inl q ↦ subst (EffectHolds x (free_mark cx)) (sym q) (free-holds cx x h)
+      | inr n ↦ absurd n
+    ]
+  ]
+
+-- Every mark of the second row is sound.
+pub infer_free-sound : (cx : Context) (x : XCode) (m : Mark) → In m (infer_free cx x) → MarkSound x m
+infer_free-sound cx x = elim (all_pure (XCode.code x)) as (λ c. all_pure (XCode.code x) ≡ c
+    → (m : Mark) → In m (cond c (free_mark cx ∷ []) []) → MarkSound x m) [
   | true ↦ λ h m i. elim i [
-      | inl q ↦ subst (MarkSound x) (sym q) (stable_mark-sound cx x h)
+      | inl q ↦ subst (MarkSound x) (sym q) (free_mark-sound cx x h)
       | inr n ↦ absurd n
     ]
   | false ↦ λ h m i. absurd i
+  ] refl
+
+-- **`infer-sound`:** every mark the inference gives is sound.
+pub infer-sound : (cx : Context) (x : XCode) (m : Mark) → In m (infer cx x) → MarkSound x m
+infer-sound cx x = elim (all_frame_only (XCode.code x)) as (λ c. all_frame_only (XCode.code x) ≡ c
+    → (m : Mark) → In m (cond c (stable_mark cx ∷ infer_free cx x) (infer_free cx x)) → MarkSound x m) [
+  | true ↦ λ h m i. elim i [
+      | inl q ↦ subst (MarkSound x) (sym q) (stable_mark-sound cx x h)
+      | inr j ↦ infer_free-sound cx x m j
+    ]
+  | false ↦ λ h m i. infer_free-sound cx x m i
   ] refl
