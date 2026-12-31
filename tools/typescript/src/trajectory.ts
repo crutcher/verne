@@ -847,7 +847,8 @@ export function coverageView(cov: any, today: string): any {
     }
     groups.sort((a, b) => b.statements - a.statements || byCodePoint(a.name, b.name));
     const [n, low] = total(groups);
-    outRoots.push({ id: root, name: ROOT_NAMES[root] ?? root, module: meta.module ?? null, statements: n, lower: low, groups,
+    // A root with `packages` holds a library per group (the stdlib); one without is one library (Base).
+    outRoots.push({ id: root, name: ROOT_NAMES[root] ?? root, module: meta.module ?? null, packaged: meta.packages != null, statements: n, lower: low, groups,
       not_measured: meta.not_measured || {}, ladder: [loadRung(n, low, groups.length === 0 || groups.some(g => g.ladder[0] !== 0)), null] });
   }
   // A third item is the gap's refusal code (#2544), when it has one.
@@ -953,6 +954,40 @@ export function reachView(cov: any, rows: any): void {
   cov.tests.reach = { packages: rows.length, loads, missing: missing.sort(byCodePoint) };
 }
 
+/**
+ * The console's coverage as libraries and sets (the maintainer, 2026-12-30: "treat `stdlib` as a
+ * set-selector operation over libraries that we may add more to"): `cov` (`coverageView`'s, with
+ * `testsView`'s) becomes a flat list of libraries, each naming the sets it is in, and the sets. A root
+ * whose export has `packages` (the stdlib) gives a library per package, with its files; any other root
+ * (Base) is one library, its own folder's files its files and its other folders its `folders`, each by
+ * its last name with its `path`. A library has its statements and those that lower, its `ladder`, its
+ * tests (a package's area's; Base's root totals), and a package its `reach` and `external`. A set has
+ * its name, the module its libraries are lowered as, its libraries' count, and what wasn't measured.
+ * Packages later (#3829, #4010) are more libraries, with more sets; nothing here names Base.
+ */
+export function libraryView(cov: any): any {
+  const { roots, ...rest } = cov;
+  const libraries: any[] = [];
+  const sets: any[] = [];
+  const counts = (x: any) => ({ statements: x.statements, lower: x.lower, ladder: x.ladder, ...(x.tests ? { tests: x.tests } : {}) });
+  for (const r of roots) {
+    const before = libraries.length;
+    if (r.packaged) {
+      for (const g of r.groups) {
+        libraries.push({ name: g.name, sets: [r.id], module: r.module, ...counts(g), ...(g.reach ? { reach: g.reach } : {}),
+          ...(g.external ? { external: true } : {}), folders: [], files: g.files });
+      }
+    } else {
+      const own = r.groups.find((g: any) => g.name === `${r.id}/`);
+      const folders = r.groups.filter((g: any) => g !== own).map((g: any) => ({
+        name: g.name.replace(new RegExp(`^${r.id}/`), "").replace(/\/$/, "") || g.name, path: g.name, ...counts(g), files: g.files }));
+      libraries.push({ name: r.name, sets: [r.id], module: r.module, ...counts(r), folders, files: own ? own.files : [] });
+    }
+    sets.push({ id: r.id, name: r.id, module: r.module, libraries: libraries.length - before, not_measured: r.not_measured });
+  }
+  return { ...rest, sets, libraries };
+}
+
 // ---- The command
 
 export function main(argv: string[], env: Env = realEnv): number {
@@ -983,7 +1018,7 @@ export function main(argv: string[], env: Env = realEnv): number {
   // Read first too: a bad weak edges' file stops the build before its GitHub calls.
   const edges = edgesPath === null ? null : loadEdges(edgesPath, spillsPath);
   const data = build(env, env.today(), edges);
-  if (cov !== null) data.coverage = cov;
+  if (cov !== null) data.coverage = libraryView(cov);
   writeFileSync(path, pyDumps(data, { separators: [",", ":"], ensureAscii: true }));
   const e = data.estimate;
   const room = e.budget ? `${pyG(e.budget[0])} agent-hours and ${pyG(e.budget[1])} layers a day` : `${e.per_iteration} tasks a day`;

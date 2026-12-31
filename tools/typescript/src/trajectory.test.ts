@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { capturing } from "../lib/output.ts";
 import type { Row } from "../lib/schedule.ts";
 import {
-  bandsByDay, budgetForecast, coverage, coverageView, decisionsOf, domainMap, domains, type Env, handoffView, type Issue, isLog, LADDER, lead,
+  bandsByDay, budgetForecast, coverage, coverageView, decisionsOf, domainMap, domains, type Env, handoffView, type Issue, isLog, LADDER, lead, libraryView,
   LEAD_CHARS, loadRung, main, milestoneEtas, placeQueue, planSteps, prRefs, pyInt, queueOf, scaled, shortName, spreadOf, stateOf, testRung, testsView, upstreamOf,
 } from "./trajectory.ts";
 
@@ -385,6 +385,20 @@ test("Julia's tests: the measurement, the orphans and the unmapped", () => {
   expect(t.unmapped).toEqual(["test/compiler/x.jl"]);
 });
 
+test("libraries and sets: Base is one library of folders, each stdlib package a library", () => {
+  const v = libraryView(view());
+  expect(v).not.toHaveProperty("roots");
+  expect(v.sets).toEqual([{ id: "base", name: "base", module: "Base", libraries: 1, not_measured: {} },
+    { id: "stdlib", name: "stdlib", module: "Main", libraries: 2, not_measured: { X: "no src/" } }]);
+  expect(v.libraries.map((l: any) => [l.name, l.sets, l.statements, l.ladder])).toEqual([["Base", ["base"], 60, [3, 7]], ["Dates", ["stdlib"], 8, [2, 7]],
+    ["Pkg", ["stdlib"], 1, [5, null]]]);
+  const [base, dates, pkg] = v.libraries;
+  // base/'s files are Base's own; base/compiler/ is its folder `compiler`.
+  expect(base.files.map((f: any) => f.path)).toEqual(["base/tuple.jl", "base/array.jl"]);
+  expect(base.folders.map((f: any) => [f.name, f.path, f.files.length])).toEqual([["compiler", "base/compiler/", 1]]);
+  expect([base.tests.agree, dates.tests.extracted, dates.folders, pkg.external, dates.external ?? false]).toEqual([5, 3, [], true, false]);
+});
+
 test("two test files of one file are summed", () => {
   const tests = testsFile();
   tests.files[1].file = "base/array.jl";
@@ -553,7 +567,8 @@ test("--coverage and --tests add the map, read before GitHub; --tests alone is r
   const run = capturing(() => main([out, "--tests", tests, "--coverage", cov], fakeEnv()));
   expect(run.result).toBe(0);
   const data = JSON.parse(readFileSync(out, "utf8"));
-  expect(data.coverage.roots.map((r: any) => r.id)).toEqual(["base", "stdlib"]);
+  expect(data.coverage.sets.map((r: any) => r.id)).toEqual(["base", "stdlib"]);
+  expect(data.coverage).not.toHaveProperty("roots");
   expect(data.coverage.tests.totals.agree).toBe(6);
   expect(run.out.toString().split("\n").slice(1)).toEqual([
     "coverage: Base 44/60 statements lower; stdlib 3/9 statements lower, measured 2026-12-26 at cef8551ab",
