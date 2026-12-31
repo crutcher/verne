@@ -26,12 +26,14 @@ every transform here is to prove, so passes chain.
 |---|---|
 | `tail_at(x, p)` | Whether statement `p` (from 1) of `x` is a call in tail position, equal to `specs.tail_at`: a call whose value goes to `%p`, after which the walk from `p + 1`, bounded by the body's length, meets only moves of a carrier of the value (`%q = x`), `goto`s, and then a `return` of a carrier. Anything else (a call, a store to a slot or a global, `GotoIfNot`, `enter`, `leave`, `new`) ends the walk: not tail. Linear in the body. |
 | `tail_sites(x)` | Every statement of `x` that `tail_at` finds, in order, equal to `specs.tail_sites`: the result the tail-position analysis is to store (layer 7). |
-| `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its first row: `world_stable`, under any lawful reply, at `w`, reading nothing, when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned). Each mark is sound (`infer-sound`). |
+| `infer(p, w, x)` | The effect marks proved of `x` in process `p` at world `w` (`fx.infer`, `specs/Effects.antt`). Its rows, each under any lawful reply, at `w`, reading nothing: `world_stable` when every statement keeps to its frame (eval's `frame_only`: no `latestworld`, no global assigned); `quiet` and `effect_free` when every statement acts on the frame alone (`pure_frame`: a move, a branch, a `return`, a slot's write, or a call of the builtin table's, `===`, `!==` and `tuple`, by Core's or Base's name); `nothrow` when every statement is calm (`calm`: a move, a `return` or a slot's store of a slot defined there, a statement's value or a literal; a `goto`; a `newvar` or `isdefined`; a call of `===` or `!==` on two such operands, `egal_call`; a branch on a literal `Bool` or on the value of an `isdefined` or such a call, `bool_at`) under the defined slots cached in `x`'s facts, which it checks again (`calm_body`). Each mark is sound (`infer-sound`). |
+| `defined_slots(x)` | Definite assignment (`DefinedSlotsAnalyzerPass`, `specs/Defined.antt`): before each statement of `x`, in order, the slots (each from 0) defined on every way there. A must-analysis: the arguments' slots at entry, a store to a slot defines it, a `newvar` clears it, a join keeps what every way in defines, a `try`'s catch block nothing; sweeps in statement order until one shrinks nothing, at most one more than the body has statements. The result is kept only if `check` passes it, else it is empty, so it is a certificate whatever the search does (`defined-check`). Effect inference `needs` it. |
+| `check(x, r)` | Whether `r` is a certificate for `x` (`df.check`): the entry's set within the arguments' slots, and every edge's target set within what its source's set and statement give. Linear in the edges. |
 | `prepare(s, p, w, c)` | `EmbedderPhase`, `AnalyzerPhase` and `OptimizerPhase` on lowered code under `s`'s options, in process `p` at world `w` (`mg.prepare`). Every fact of its result is sound (`prepare-sound`, no premise); with no transform on, its statements are `embed`'s (`prepare-code`). |
-| `require(s, p, w, a, x)` | Analysis `a`'s result on `x` (`mg.require`): the cached one, or a run in context `(p, w)` cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
+| `require(s, p, w, a, x)` | Analysis `a`'s result on `x` (`mg.require`): first the analyses `a` needs (semantics' `needs`, each if planned), then the cached one, or a run in context `(p, w)` cached in `x.facts`; refused (`x` as it is) when `s`'s plan doesn't allow `a`. Read the result from the returned code's facts. The only way an analysis runs. |
 | `AnalyzerPhase::run(s, p, w, x)` | `require` for each analysis homed in `AnalyzerPhase` (`mg.analyze`). |
 | `OptimizerPhase::run(s, p, w, x)` | Each transform that is on (none exists yet), then `require` for each analysis in `at_exit`, so the evaluator finds every fact it requires (`optimize-exit`). |
-| `apply(t, x)` | A transform's step (`mg.apply`): its rewrite, then `keep_only` of what it `preserves` (`apply-drops`). No transform exists yet. |
+| `apply(t, x)` | A transform's step (`mg.apply`): its rewrite, then `keep_only` of what it keeps (`mg.kept`: what it `preserves` whose needs it preserves too, `kept-needs`; `apply-drops`). No transform exists yet. |
 | `Carrier` | Where the call's value is known to be (`specs.Carrier`): an SSA value. Not yet a local slot: a frame too short for a slot loses its write, and the read after it throws `UndefVarError` where a tail call would have returned the value, so slots wait for a proved frame shape (#1697). |
 
 The specs (`specs/Lib.antt`) give the walk as RFC 13's table: `walk_step` for one statement, `tail_walk`
@@ -44,9 +46,15 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
   `m` holds (`Starts`: every reading of its proof finds at the frame's world what it found, eval's
   `holds_at`), through every binding whose replies are in `m`'s regime (`regime_of`), with any table of
   bodies, at every depth and fuel (eval's `Has`). `quiet`, `effect_free` and `footprint` are stated through
-  the recording binding; `world_stable` starts from anchored handlers, as a call's first frame is.
-- **`infer cx x`:** the rows so far (#3914's plan: the builtin table, the meet over dispatch's candidates
-  and the fixpoint over a call graph are next).
+  the recording binding; `world_stable` starts from anchored handlers, as a call's first frame is; `nothrow`
+  starts where the arguments' slots hold values, the frame has a place for each slot, and each statement that
+  gives a `Bool` holds none or a `Bool` (`Entered`, as eval's `entry_frame` gives).
+- **`infer cx x`:** the rows so far (#3914's plan: the meet over dispatch's candidates and the fixpoint over
+  a call graph are next).
+- **`builtin_row n`:** the builtin table: a function whose call by name gives a value or an exception and
+  keeps the process, with or without the program's methods. No program's method can take it (eval's `opens`
+  and `fresh` don't name it, #2064), so no lookup is read: its mark needs no reading. A row is added with its
+  `Row` proof in `lemmas/Builtins.antt` (most by `refl` and `grind`) and a case of `row-of`.
 
 ### Adding an analysis or a transform
 
@@ -64,11 +72,12 @@ manager. `specs/Effects.antt` gives what a mark says and what is inferred:
 | Lemma | Says |
 |---|---|
 | `run-sound`, `Sound-weaken` | Each analysis's run is sound; a result that claims less than a sound one is sound. |
-| `infer-sound` (`lemmas/Effects.antt`) | Every mark `infer` gives is `MarkSound`; `stable-holds` is its `world_stable` row, eval's `has-world-frame` at the body. |
+| `infer-sound` (`lemmas/Infer.antt`) | Every mark `infer` gives is `MarkSound`. `stable-holds` is its `world_stable` row, eval's `has-world-frame` at the body; `quiet-holds` and `free-holds` its second row, eval's `has-logged-at` and `has-effectfree-at` with `pure-s_step` (a `pure_frame` statement's step gives a plain control and keeps the process). A call of the builtin table's is `call-ready` (`lemmas/Builtins.antt`): from each row's `Row` facts, its step through `s_named`, `s_builtin`, `guarded` and `invoke_settled`, or `invoked` with no bodies, gives a value or an exception and keeps the process. `nothrow-holds` (`lemmas/Nothrow.antt`) is its `nothrow` row, eval's `lift-nothrow` with the facts at each place `NoThrowAt` (what the certificate calls defined holds values, place 0 exempt; the frame has room; the `Bool`s' statements hold none or `Bool`s, `BoolVals`, kept by `vals-put`): a calm step ends at a place, a return or an uncatchable throw (`calm-s_step`), and writes no event, so its telling is the step itself (`told_m-quiet`). A call of `===` or `!==` is `call-bool` (`lemmas/Egal.antt`): `call-ready`'s chain with the value's type kept, its builtin giving a `Bool` or a refusal that doesn't defer to Base's source (`OkBool`; `!==` refuses a program's own string, R4609), which `hidden` and `settled` leave standing (`stop-bool`). |
 | `prepare-sound` | `SoundFacts Sound (prepare s cx c)` for every `s`, `cx` and `c`: the premise an evaluator feature needs (`SoundProgram`). Built from `embed-sound`, `require-sound`, `apply-sound` and the phases' `-sound` lemmas. |
 | `optimize-exit` | Every analysis in `at_exit s` has its result in `optimize s x`. |
 | `optimize-none`, `prepare-code` | With no transform on, the optimizer and `prepare` change no statement. |
-| `apply-drops` | A fact a transform doesn't preserve is gone after its step. |
+| `apply-drops`, `kept-needs` | A fact a transform doesn't preserve is gone after its step; a fact it keeps rests only on facts it preserves. |
+| `check-nil`, `defined-check` (`lemmas/Defined.antt`) | The empty result is a certificate, so the defined slots' result always is. |
 | `require-has`, `require-keeps`, `code-require` | `require` leaves a planned analysis's result, keeps every other known one, and changes no statement. |
 
 ## What is proved, and what is open
@@ -84,7 +93,7 @@ own frame), is open on #4063.
 - Every function is proved equal to its spec (`PROOFS.md`).
 - `passes_test`: `tail_at` on the shapes of RFC 13's `lowered.out`; `prepare` under the reference
   profile (no fact) and with tail calls on (the tail positions, nothing else); `infer` on a body that keeps
-  to its frame (one `world_stable` mark) and on one with a `latestworld` or a global's store (none).
+  to its frame (one `world_stable` mark) a body with no call (that mark, then `quiet` and `effect_free`), and one with a `latestworld` or a global's store (none).
 
 ```
 bazel test //crates/verne/passes/...

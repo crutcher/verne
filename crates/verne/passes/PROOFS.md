@@ -8,11 +8,17 @@ What `passes` claims, and how each claim stands (#369; the format is `tools/type
 | `passes.tail_sites` | `tail_sites` is `specs.tail_sites`: the statements where `tail_at` holds, in order | proved: `tail_sites` | `passes.tail_at` |
 | `passes.tail_at-shapes` | on RFC 13's `lowered.out` shapes, `tail_at` finds the adjacent pair and a join (tail), and refuses a value through a slot, a call's value used by a call, a `leave`, a `GotoIfNot`, a global store and a cycle of `goto`s | checked: `shapes_of_lowered_out` | `passes.tail_at` |
 | `passes.tail_at-sound` | RFC 13's `trivial-suffix`: if `tail_at x p`, the caller resumed at `p + 1` with a carrier holding `v` reaches `returned v` within `length x` moves, each going on with no throw, changing only its own frame, with no process change and no event | open: #4063 | `passes.tail_at` |
+| `passes.defined_slots` | `defined_slots` is `df.defined_slots` and every function of `defined.rt` its spec: the search, then the check | proved: `defined_slots` | |
+| `passes.check` | `check` is `df.check`: the entry's set within the arguments' slots, and every edge kept | proved: `check` | |
+| `passes.defined-check` | the defined slots' result is always a certificate (`df.check`): the search's when it passes, else the empty one | proved: `defined-check` | `passes.defined_slots` |
+| `passes.defined-shapes` | on a store, a join, a `newvar`, a `try` and a loop, `defined_slots` finds the sets Julia's definite assignment does; a set claiming more than the arguments at entry fails the check | checked: `defined_slots_must_analysis` | `passes.defined_slots` |
+| `passes.kept-needs` | a fact a transform keeps rests only on facts it preserves | proved: `kept-needs` | |
 | `passes.require` | `require` is `mg.require`: the cached result, a run cached in the facts, or refused when not planned | proved: `require` | `passes.tail_sites`, `passes.infer` |
 | `passes.manager` | `apply`, `AnalyzerPhase::run`, `OptimizerPhase::run` and `prepare` are their specs (`mg.apply`, `mg.analyze`, `mg.optimize`, `mg.prepare`) | proved: `prepare` | `passes.require` |
-| `passes.infer` | `infer` is `fx.infer`: one `world_stable` mark at the world given, reading nothing, when every statement keeps to its frame; none otherwise | proved: `infer` | |
-| `passes.infer-sound` | every mark `infer` gives is `MarkSound`: each effect it names holds of every run of the body from where the mark holds, through every binding in its regime, at every depth and fuel | proved: `infer-sound` | `passes.infer` |
-| `passes.infer-frame_only` | `infer` marks a body that keeps to its frame, and leaves one with a `latestworld` or a global's store unmarked | checked: `infer_marks_frame_only_bodies` | `passes.infer` |
+| `passes.infer` | `infer` is `fx.infer`: a `world_stable` mark when every statement keeps to its frame, then a `quiet` and `effect_free` one when every statement acts on its frame alone, each at the world given, reading nothing | proved: `infer` | |
+| `passes.pure-s_step` | the step of a statement that acts on its frame alone (`pure_frame`) gives a plain control and keeps the process | proved: `pure-s_step` | |
+| `passes.infer-sound` | every mark `infer` gives is `MarkSound`: each effect it names holds of every run of the body from where the mark holds, through every binding in its regime, at every depth and fuel | proved: `infer-sound` | `passes.infer`, `passes.pure-s_step` |
+| `passes.infer-frame_only` | `infer` marks a body that keeps to its frame, adds `quiet` and `effect_free` for one with no call, and leaves one with a `latestworld` or a global's store unmarked | checked: `infer_marks_frame_only_bodies` | `passes.infer` |
 | `passes.run-sound` | each analysis's run is sound | proved: `run-sound` | `passes.tail_sites`, `passes.infer-sound` |
 | `passes.sound-weaken` | a result that claims less than a sound one is sound | proved: `Sound-weaken` | |
 | `passes.prepare-sound` | every fact of `prepare s cx c` is sound, for every `s`, `cx` and `c` | proved: `prepare-sound` | `passes.run-sound` |

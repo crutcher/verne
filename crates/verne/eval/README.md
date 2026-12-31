@@ -229,7 +229,8 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `loggrew-closed`, `loggrew-mono`, `loggrew-same`, `lift-logged` | `LogGrew X` is a preorder, widens with `X`, holds of an unchanged log; through calls as `lift-kept`. |
 | `told_m-recorded`, `told_m-silent` | A step's telling adds told events alone (`Unasked`), and none when the step wrote none (any binding). |
 | `ask_of`, `answered-logged`, `run_control-logged`, `step_with-logged` | A question adds its one ask (`ask_of`); a step adds its telling's, then its callee's or its ask (`AsksIn X`). |
-| `has-logged`, `has-quiet`, `has-noforeign`, `has-asksnew`, `CallsIn`, `RunsLogged`, `after-with` | **A body set says only `X`**: the bodies `B`, which every call stays in (`CallsIn`), when each of their steps' telling and asks do; the three effects from each step's events or asks alone. |
+| `has-logged-at`, `EntersIn`, `calls-enters`, `has-logged`, `has-quiet`, `has-noforeign`, `has-asksnew`, `CallsIn`, `RunsLogged`, `after-with` | **A body set says only `X`**: the bodies `B`, when each of their steps' telling and asks do and each body a step enters is in `B` (`EntersIn`; for bodies every call stays in, `CallsIn`); the three effects from each step's events or asks alone. |
+
 | `InRegime`, `Within`, `Under` | A binding's replies in a regime; one regime within another; **an effect under a regime** (every binding in it). |
 | `RegimeBasis`, `may_drop` | A binding's regime is `regime_proved` (with its proof) or `regime_trusted` (an embedder's statement at the environment level, never the user API); a check may be dropped only under a proved one. |
 | `within-refl`, `within-trans`, `within-lawful`, `in-within` | `Within` is a preorder, with the default regime on top. |
@@ -243,7 +244,7 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `AllocOnly`, `HeapGrew`, `definitions`, `FreeFrom`, `EffectFree` (specs) | **`effect_free`**: no event told and no ask but for new cells, the heap only grown (no cell there at the start written), nothing defined (the store but the heap, and the current module). |
 | `alloconly-untold`, `alloconly-newonly`, `effectfree-quiet`, `effectfree-asksnew` | `effect_free` is `quiet` and `AsksNew`. |
 | `heapgrew-closed`, `freefrom-closed`, `closed-then`, `lift-rel`, `lift-effectfree` | `HeapGrew` and `FreeFrom` are preorders; `lift-rel` lifts any preorder on states through calls (`lift-kept`, `lift-logged`, `lift-footprint` have its shape). |
-| `MachFree`, `told_m-free`, `run_control-free`, `answered-free`, `catch-process`, `step_with-free`, `RunsFree`, `has-effectfree` | **`effect_free` from each step**: the bodies `B`, which every call stays in, when each step writes no event, on the machine only grows the heap and defines nothing (`MachFree`), and asks for nothing but a new cell delivered in the frame. A catch moves the frame alone (`catch-process`). |
+| `MachFree`, `told_m-free`, `run_control-free`, `answered-free`, `catch-process`, `step_with-free`, `RunsFree`, `has-effectfree-at`, `has-effectfree` | **`effect_free` from each step**: the bodies `B`, which every call stays in, when each step writes no event, on the machine only grows the heap and defines nothing (`MachFree`), and asks for nothing but a new cell delivered in the frame. A catch moves the frame alone (`catch-process`). |
 | `Gives`, `Yields`, `yields-bind`, `yields-plain`, `local-s_step`, `told_m-gives`, `has-world-frame` | An action's values in `X`, through a sequence; a `frame_only` statement's controls go to the frame (`LocalIn`), so **`world_stable` from `frame_only` alone**. |
 | `Somes`, `every-take`, `every-get` | `Every` of a prefix, and of an element got. |
 | `cell_at`, `grant_of`, `Ungrants`, `WroteOnly`, `Footprint`, `wroteonly-closed`, `every-split`, `lift-footprint` | `footprint`: every cell not granted in the call's exchanges is as it was, a preorder; through calls as `lift-logged`. |
@@ -274,17 +275,18 @@ simulation was by `plain_walk`; since #3710 it is by `Catching.antt`'s `around`.
 
 ## Exported lemmas (`lemmas/Replies.antt`, `lemmas/Catching.antt`, `lemmas/Listing.antt`, #3710, #3844)
 
-Code run under two streams of replies. One is to its writes (`Binding.stream`), event `k` of the trace answered by
-reply `k`. The other is to its asks of the foreign binding (`Foreign.feed`): an ask leaves no event, so that stream
-is consumed, and a `Heard` is a machine with the replies still left of it. Past its end `Refusing` answers.
+Code run under any binding (`fa : Answers S`, #3852): what it answers to the writes, and to the asks of the foreign
+binding, each from its state `S`. A `Heard S` is a machine beside that state. Two streams of replies are one such
+binding (`Eval.streams`): `Binding.stream` to the writes and `Foreign.feed` to the asks, past whose ends every write is
+written and `Refusing` answers.
 
 | Name | Says |
 |---|---|
-| `heard_step ws ci i st m` | One statement's step: a write of its own that the stream fails throws from it (`Binding.fails_since`), and an ask of its own takes the next reply. `step_with-heard`: the recursion's driver through both streams runs it so. `heard-refusing`: with no reply left, it is the step under `Refusing`. |
+| `heard_step fa ci i st m` | One statement's step: a write of its own that the binding fails throws from it (`EvalIr.told_since`: what the trace gained, told), and an ask of its own takes the binding's reply. `step_with-heard`: the recursion's driver through `fa` runs it so. `told_m-since`: the machine's telling is `told_since`. |
 | `Foreign.feed-fits`, `feed-pointer`, `feed-keeps`, `feed-blind`, `feed-replay` (`specs/Foreign.antt`) | A stream of replies keeps the laws of a foreign binding. The stream's answer to a version ask doesn't depend on the version asked with; a run's answers, given again as a stream, are given again, whatever versions it asks with. |
-| `above ws d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
-| `around ws ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
-| `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, with the replies past its trace left, and the same replies to asks. |
+| `above fa d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
+| `around fa ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
+| `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, the binding left in the same state. |
 | `run-more` | A run that ended, its result not `out_of_fuel`, ends the same with more fuel. |
 | `run-listed` (`lemmas/Listing.antt`) | A root's run under any lawful bindings is its run under the lists of the replies that they gave, whatever replies follow in them. |
 
@@ -561,6 +563,16 @@ asks): `Rattle.eval.specs.Lemmas.TreeStreams`.
 | `told-streams`, `told-streams-nil` | A print told to the streams, the replies past event `k` left: the failure `Binding.fails` gives by position, the trace with the write, and the replies past it. Under no replies, none fails. |
 | `feed-world-n`, `feed-resolve-n`, `feed-address-n` | An ask that isn't an allocation keeps the count the binding answers an allocation from. |
 
+## Exported lemmas (`lemmas/SameAnswers.antt`, #3852)
+
+One run through two bindings that answer alike: `Rattle.eval.specs.Lemmas.SameAnswers`. Its parameters are `fa : Answers S`,
+`fb : Answers T` and `h : S → T`, such that `fb` from `h s` replies as `fa` from `s` and goes on from `h`'s next state.
+
+| Name | Says |
+|---|---|
+| `tell_all-same`, `answered-same`, `control-same`, `heard_step-same`, `run_from-same`, `eval_ir_under-same` | A code's run through `fb` from `h s` is its run through `fa` from `s`: the same result and process, `h` of the state left. |
+| `bare`, `no-replies` | The streams with no reply left (`Eval.streams` from `bare n`) are the refusing binding from the count `n`. So a program's run (`eval_ir`) is a run under the streams. |
+
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
 
 The stock digits keep the pointer laws the specs state: `Rattle.eval.specs.Lemmas.Digits`.
@@ -683,6 +695,27 @@ The codec's round trip (ADR 0010, case 0007), for a padded cell too: `Rattle.eva
 | `read-write`, `write-prefix`, `write-length`, `write-cons`, `field_bytes-fits`, `fits-facts` | The steps: the fields written at their offsets are read back one by one; the bytes keep what was written before, and are the layout's size; one field's bytes, word and bounds. |
 | `write-laid` | Fields at offsets that `types`' `lays` holds of are written: none begins before the last has ended. |
 | `le-le_bytes`, `length-le_bytes` | Bytes written little-endian (`hs.le_bytes`) read back (`hs.le`) as the word, at any offset. |
+
+## Exported lemmas (`lemmas/PassRelation.antt`, #3908)
+
+What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, from one top-level statement and its start to
+what the pass makes of them: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The output sees and tells the
+same as the input, with fewer cells, and leaves the same process behind, all up to a map of cells' and types' numbers
+(`specs/ProcessShift.antt`). It may take more steps. It nests no deeper where the input ends, and up to what the input told;
+where the input runs on and tells nothing more, that isn't said yet (#4012). The relation speaks only of runs in which every
+allocation was granted: a program may catch a failed one once it throws (#3601), and a pass that drops the cell drops the
+error too.
+
+| Name | Says |
+|---|---|
+| `dead-cell`, `dead-call`, `dead-try` | `C(1); 7` to `7`; `f(); 7` to `7`; `try f() catch end; 7` to `f(); 7`: each is a pass, at every depth and fuel and under every binding of `Host`. |
+| `swapped-types` | So is a dropped `typeof((1,))`, after which two types are made in the other order. |
+| `call-kept`, `print-kept`, `print-before-loop`, `no-new-cell`, `no-deeper` | Refused in what the outside sees: a foreign call or a print dropped, also before a loop that never ends; a cell added; a call added, which overflows at the last depth. |
+| `global-kept`, `field-kept` | Refused in what is left behind: a global's write dropped, another field in a new cell. |
+| `old-cell`, `held-cell`, `two-cells` | Refused in the numbers: one old cell for another, a cell dropped that the program ends with, two cells made one. |
+| `first_asked`, `address-same`, `address-moves` | A binding of `Host` that numbers addresses in the order in which they're asked: an address after a dead cell is the same without that cell. Under the refusing binding, which makes it from the cell's number, it isn't. |
+| `refused-kept`, `held-needed` | A refused cell isn't a dropped one; without `Held` no pass could drop a cell. |
+| `Quick`, `quick-passes`, `passes-quick` | `Passes` between two programs from one start, from runs that compute and back. |
 
 ## How it is checked
 
