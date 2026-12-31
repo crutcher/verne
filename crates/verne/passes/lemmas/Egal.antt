@@ -1,0 +1,257 @@
+-- Calls of `===` and `!==` on two arguments (#3914, E4 of #3687, the `nothrow` row): with safe arguments (`Effects`'
+-- `egal_call`), a call gives a `Bool`, or a refusal no handler catches, and leaves the frame as it was (`call-bool`),
+-- with or without the program's methods. It is `Builtins`' `call-ready` chain with the value's type kept: a builtin on
+-- two values gives `ok` of a `Bool` (`Egal`, by `grind` through `NamedTuples`' `call_full`), `closed` doesn't name it,
+-- so the only throws on the way are refusals (`refused`, whose kind is `Unsupported`) and the reads', which are
+-- safe. See ../README.md.
+from Prim.Native.Nat use ℕ, ◌-◌
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, false≢true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes, same_bytes-same
+from Rattle.base.specs use Value, Outcome, Exception, ok, thrown, refused
+from native.Bool use eqb
+from Rattle.eval.specs.Ops use op_of
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Seen as sn
+from Rattle.types.types use Node, Decl
+from Rattle.ir.specs use Operand, slot, ssa, literal, global, core, base
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step, bind_step
+from Rattle.eval.specs.Monad use Step, MS, traverse
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Store use seals_of, defs_of, base_globals_of
+from Rattle.eval.specs.EvalIr use Machine, Frame, Called, ready, enter, asked, read, read_m, catchable, invoke, invoke_settled, settled,
+    hidden, builtin_run, guarded, s_builtin, invoked, s_call_with, eq_inside, closed, all_owned, any_base, made_reach
+use Rattle.eval.specs.NamedTuples as nt
+from Rattle.passes.specs.Effects use Held, held_in, safe, none_or_bool, egal_name, egal_callee, egal_call, row_call, gives_bool
+from Rattle.xir.specs use julia
+from Rattle.ir.specs use call
+from Rattle.passes.specs.Lemmas.Builtins use Row, row-egal, row-not_egal, world-row, cast-row, may-row, cond-kept, reads-kept, or-true
+from Rattle.passes.specs.Lemmas.Effects use and-true
+use Rattle.eval.specs.Process as pr
+
+-- A read that gives a value, or throws what no handler catches.
+abbrev pub ReadOk : Step Value → Type 0
+ReadOk (done v) = Unit {0}
+ReadOk (stop y) = catchable y ≡ false
+
+-- A slot that holds no value isn't held.
+pub held-none : (l : List (Option Value)) (k : ℕ) → get_or l k none ≡ none → held_in l k ≡ false
+held-none l k e = rw (e) refl
+
+-- **A safe operand's read** throws nothing a handler catches.
+pub read-safe : (ci : Code) (d : List ℕ) (y : Operand) (m : Machine) → safe d y ≡ true → Held d (Machine.frame m) → ReadOk (read ci y m)
+read-safe ci d (slot n) m s h =
+  elim (get_or (Frame.slots (Machine.frame m)) (n - 1) none)
+    as (λ o. get_or (Frame.slots (Machine.frame m)) (n - 1) none ≡ o → ReadOk (read ci (slot n) m)) [
+    | some v ↦ λ e. rw (e) tt
+    | none ↦ λ e. absurd (false≢true (sym (held-none (Frame.slots (Machine.frame m)) (n - 1) e) ∙ h (n - 1) s))
+  ] refl
+read-safe ci d (ssa j) m s h =
+  elim (get_or (Frame.values (Machine.frame m)) (j - 1) none)
+    as (λ o. get_or (Frame.values (Machine.frame m)) (j - 1) none ≡ o → ReadOk (read ci (ssa j) m)) [
+    | some v ↦ λ e. rw (e) tt
+    | none ↦ λ e. rw (e) refl
+  ] refl
+read-safe ci d (literal v) m s h = tt
+read-safe ci d other m s h = absurd (false≢true s)
+
+-- Two safe reads: two values, or a throw no handler catches.
+abbrev pub Reads2 : Step (List Value) → Type 0
+Reads2 (done (a ∷ c ∷ [])) = Unit {0}
+Reads2 (done other) = ⊥
+Reads2 (stop y) = catchable y ≡ false
+
+pub reads2 : (ci : Code) (d : List ℕ) (y1 y2 : Operand) (m : Machine) → safe d y1 ≡ true → safe d y2 ≡ true
+    → Held d (Machine.frame m) → Reads2 (traverse (read_m ci) (y1 ∷ y2 ∷ []) m).0
+reads2 ci d y1 y2 m s1 s2 h =
+  elim (read ci y1 m) as (λ o. read ci y1 m ≡ o → ReadOk o → Reads2 (traverse (read_m ci) (y1 ∷ y2 ∷ []) m).0) [
+    | done a ↦ λ e1 g1.
+        elim (read ci y2 m) as (λ o. read ci y2 m ≡ o → ReadOk o → Reads2 (traverse (read_m ci) (y1 ∷ y2 ∷ []) m).0) [
+          | done c ↦ λ e2 g2. rw (e1, e2) tt
+          | stop z ↦ λ e2 g2. rw (e1, e2) g2
+        ] refl (read-safe ci d y2 m s2 h)
+    | stop z ↦ λ e1 g1. rw (e1) g1
+  ] refl (read-safe ci d y1 m s1 h)
+
+-- ---- A call's outcome
+
+-- A call's end that is a `Bool`, or a throw no handler catches.
+abbrev pub IsBoolOut : Step Called → Type 0
+IsBoolOut (done (ready v)) = none_or_bool (some v) ≡ true
+IsBoolOut (done (enter k fr)) = ⊥
+IsBoolOut (done (asked q)) = ⊥
+IsBoolOut (stop e) = catchable e ≡ false
+
+-- That, with the frame as it was.
+abbrev pub BoolCall : Step Called × Machine → Machine → Type 0
+BoolCall x m = IsBoolOut x.0 × (Machine.frame x.1 ≡ Machine.frame m)
+
+-- A builtin's outcome that is a `Bool`, or a refusal (whose kind is `Unsupported`) that doesn't defer to Base's source
+-- (R1507, `defers`): `!==` refuses a program's own string (`nt.promoting`, R4609).
+abbrev pub OkBool : Outcome → Type 0
+OkBool (ok v) = none_or_bool (some v) ≡ true
+OkBool (thrown (refused k)) = eqb k 1507 ≡ false
+OkBool (thrown other) = ⊥
+
+-- What `===` and `!==` give on two values: a `Bool`, or such a refusal; and `closed` doesn't name them.
+abbrev pub Egal : List ℕ → Type 0
+Egal n = (closed n ≡ false) × ((st : List Node) (ds : List Decl) (a c : Value) → OkBool (nt.call_full st ds n (a ∷ c ∷ [])))
+
+egal-egal : Egal (bytes "===")
+unfolding Rattle.eval.specs.Ops.op_of Rattle.eval.specs.NamedTuples.call_full Rattle.eval.specs.Builtins.fill Rattle.eval.specs.Builtins.call
+egal-egal = (refl, λ st ds a c. grind)
+
+egal-not_egal : Egal (bytes "!==")
+unfolding Rattle.eval.specs.Ops.op_of Rattle.eval.specs.NamedTuples.call_full Rattle.eval.specs.Builtins.fill Rattle.eval.specs.Builtins.call
+egal-not_egal = (refl, λ st ds a c.
+  elim (nt.promoting ds (op_of (bytes "!==")) (a ∷ c ∷ [])) as (λ t. nt.promoting ds (op_of (bytes "!==")) (a ∷ c ∷ []) ≡ t
+      → OkBool (nt.call_full st ds (bytes "!==") (a ∷ c ∷ []))) [
+    | true ↦ λ e. rw (e) refl
+    | false ↦ λ e. rw (e) grind
+  ] refl)
+
+-- `===` and `!==` are rows of the builtin table, and give `Bool`s.
+pub egal-of : (n : List ℕ) → egal_name n ≡ true → Row n × Egal n
+egal-of n h = elim (or-true (same_bytes n (bytes "===")) (same_bytes n (bytes "!==")) h) [
+  | inl e ↦ subst (λ k. Row k × Egal k) (sym (same_bytes-same n (bytes "===") e)) (row-egal, egal-egal)
+  | inr e ↦ subst (λ k. Row k × Egal k) (sym (same_bytes-same n (bytes "!==") e)) (row-not_egal, egal-not_egal)
+  ]
+
+-- A builtin's two arguments as Main sees them are two values.
+pub two-view : (P : List Value → Type 0) → ((a c : Value) → P (a ∷ c ∷ [])) → (ps : sn.Pairs) (o : ℕ) (a c : Value)
+    → P (rf.print_view ps o (a ∷ c ∷ []))
+two-view P h [] o a c = h a c
+two-view P h (q ∷ qs) o a c =
+  cond-kept P (nt.printing o (a ∷ c ∷ [])) _ _ (h (sn.seen (q ∷ qs) a) (sn.seen (q ∷ qs) c)) (h a c)
+
+-- ---- The chain, as `Builtins`' `call-ready`
+
+-- A builtin's run on `vs` that gives a `Bool` or a refusal that doesn't defer, from any machine.
+abbrev pub EgalOn : List ℕ → List Value → Type 0
+EgalOn n vs = (m : Machine) → OkBool (invoke n vs m).0
+
+pub invoke-bool : (n : List ℕ) → Row n → Egal n → (a c : Value) → EgalOn n (a ∷ c ∷ [])
+invoke-bool n r eg a c m = rw (r.9, r.10)
+  (two-view (λ ws. OkBool (nt.call_full (pr.Defs.store (defs_of (Machine.process m))) (pr.Defs.decls (defs_of (Machine.process m))) n ws))
+    (λ a2 c2. eg.1 _ _ a2 c2) (sn.main_pairs (Machine.process m)) (op_of n) a c)
+
+-- A refusal that doesn't defer stands, as `hidden` and `settled` leave it.
+pub stop-bool : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (e : Exception) (m2 m : Machine)
+    → OkBool (thrown e) → Machine.frame m2 ≡ Machine.frame m → BoolCall (settled bs n vs (hidden n e m2)) m
+stop-bool bs n vs (refused k) m2 m h f = rw (h) (refl, f)
+stop-bool bs n vs other m2 m h f = absurd h
+
+pub invoke_settled-bool : (bs : Option (List Code)) (n : List ℕ) → Row n → (vs : List Value) → EgalOn n vs → (m : Machine)
+    → BoolCall (invoke_settled bs n vs m) m
+invoke_settled-bool bs n r vs ev m = elim (invoke n vs m).0 as (λ o. OkBool o
+    → BoolCall (elim o [ | done v ↦ (done (ready v), (invoke n vs m).1)
+                        | stop e ↦ settled bs n vs (hidden n e (invoke n vs m).1) ]) m) [
+  | done v ↦ λ h. (h, refl)
+  | stop e ↦ λ h. stop-bool bs n vs e (invoke n vs m).1 m h refl
+  ] (ev m)
+
+pub builtin_run-bool : (bs : Option (List Code)) (n : List ℕ) → Row n → (vs : List Value) → EgalOn n vs → (m : Machine)
+    → BoolCall (builtin_run bs n vs m) m
+builtin_run-bool bs n r vs ev m =
+  rw (world-row n r vs, cast-row n r (defs_of (Machine.process m)) vs) (invoke_settled-bool bs n r vs ev m)
+
+pub guarded-bool : (bs : Option (List Code)) (n : List ℕ) → Row n → Egal n → (vs : List Value) → EgalOn n vs → (m : Machine)
+    → BoolCall (guarded bs n vs m) m
+guarded-bool bs n r eg vs ev m = rw (eg.0)
+  (cond-kept (λ x. BoolCall x m) (eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs) (stop (refused 1517), m)
+    (cond (made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) n vs)
+      (stop (refused 1574), m) (builtin_run bs n vs m))
+    (refl, refl)
+    (cond-kept (λ x. BoolCall x m) (made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) n vs)
+      (stop (refused 1574), m) (builtin_run bs n vs m) (refl, refl) (builtin_run-bool bs n r vs ev m)))
+
+pub s_builtin-bool : (bs : Option (List Code)) (n : List ℕ) → Row n → Egal n → (vs : List Value) → EgalOn n vs → (m : Machine)
+    → BoolCall (s_builtin bs n vs m) m
+s_builtin-bool bs n r eg vs ev m = rw (r.0, r.6, may-row n r vs, r.8) (guarded-bool bs n r eg vs ev m)
+
+ready-bool : (o : Outcome) → OkBool o → IsBoolOut (map_step ready o)
+ready-bool (done v) h = h
+ready-bool (stop (refused k)) h = refl
+ready-bool (stop other) h = absurd h
+
+pub invoked-bool : (n : List ℕ) → Row n → (vs : List Value) → EgalOn n vs → (m : Machine) → BoolCall (invoked n vs m) m
+invoked-bool n r vs ev m = rw (world-row n r vs, cast-row n r (defs_of (Machine.process m)) vs)
+  (ready-bool (invoke n vs m).0 (ev m), refl)
+
+-- Two safe reads, then a call on their values.
+pub bind-bool : (x : Step (List Value) × Machine) (h : List Value → MS Machine Called) (m : Machine) → x.1 ≡ m → Reads2 x.0
+    → ((a c : Value) (n : Machine) → BoolCall (h (a ∷ c ∷ []) n) n) → BoolCall (bind_step x h) m
+bind-bool (done (a ∷ c ∷ []), n) h m e g hh = ((hh a c n).0, (hh a c n).1 ∙ ap Machine.frame e)
+bind-bool (done [], n) h m e g hh = absurd g
+bind-bool (done (a ∷ []), n) h m e g hh = absurd g
+bind-bool (done (a ∷ c ∷ f ∷ rest), n) h m e g hh = absurd g
+bind-bool (stop y, n) h m e g hh = (g, ap Machine.frame e)
+
+pub core-bool : (bs : Option (List Code)) (ci : Code) (n : List ℕ) → Row n → Egal n → (y1 y2 : Operand) (d : List ℕ) (m : Machine)
+    → safe d y1 ≡ true → safe d y2 ≡ true → Held d (Machine.frame m) → BoolCall (s_call_with bs ci (global core n ∷ y1 ∷ y2 ∷ []) m) m
+core-bool (some l) ci n r eg y1 y2 d m s1 s2 h = rw (r.0, r.2)
+  (bind-bool (traverse (read_m ci) (y1 ∷ y2 ∷ []) m) _ m (reads-kept ci (y1 ∷ y2 ∷ []) m) (reads2 ci d y1 y2 m s1 s2 h)
+    (λ a c n2. rw (r.3, r.4, r.5, r.6, may-row n r (a ∷ c ∷ []), r.8) (guarded-bool (some l) n r eg (a ∷ c ∷ []) (invoke-bool n r eg a c) n2)))
+core-bool none ci n r eg y1 y2 d m s1 s2 h = rw (r.0, r.2, r.3, r.4, r.5)
+  (bind-bool (traverse (read_m ci) (y1 ∷ y2 ∷ []) m) _ m (reads-kept ci (y1 ∷ y2 ∷ []) m) (reads2 ci d y1 y2 m s1 s2 h)
+    (λ a c n2. invoked-bool n r (a ∷ c ∷ []) (invoke-bool n r eg a c) n2))
+
+pub base-bool : (bs : Option (List Code)) (ci : Code) (n : List ℕ) → Row n → Egal n → (y1 y2 : Operand) (d : List ℕ) (m : Machine)
+    → safe d y1 ≡ true → safe d y2 ≡ true → Held d (Machine.frame m) → BoolCall (s_call_with bs ci (global base n ∷ y1 ∷ y2 ∷ []) m) m
+base-bool (some l) ci n r eg y1 y2 d m s1 s2 h = rw (r.1)
+  (bind-bool (traverse (read_m ci) (y1 ∷ y2 ∷ []) m) _ m (reads-kept ci (y1 ∷ y2 ∷ []) m) (reads2 ci d y1 y2 m s1 s2 h)
+    (λ a c n2. s_builtin-bool (some l) n r eg (a ∷ c ∷ []) (invoke-bool n r eg a c) n2))
+base-bool none ci n r eg y1 y2 d m s1 s2 h = rw (r.1)
+  (bind-bool (traverse (read_m ci) (y1 ∷ y2 ∷ []) m) _ m (reads-kept ci (y1 ∷ y2 ∷ []) m) (reads2 ci d y1 y2 m s1 s2 h)
+    (λ a c n2. invoked-bool n r (a ∷ c ∷ []) (invoke-bool n r eg a c) n2))
+
+-- **A call of `===` or `!==` on two safe arguments** gives a `Bool` or a throw no handler catches, and keeps the
+-- frame, with or without the program's methods.
+pub call-bool : (bs : Option (List Code)) (ci : Code) (d : List ℕ) (xs : List Operand) → egal_call d xs ≡ true → (m : Machine)
+    → Held d (Machine.frame m) → BoolCall (s_call_with bs ci xs m) m
+call-bool bs ci d (global core n ∷ y1 ∷ y2 ∷ []) h m hd =
+  let t : ((egal_name n && safe d y1) ≡ true) × (safe d y2 ≡ true) = and-true (egal_name n && safe d y1) (safe d y2) h in
+  let u : (egal_name n ≡ true) × (safe d y1 ≡ true) = and-true (egal_name n) (safe d y1) t.0 in
+  core-bool bs ci n (egal-of n u.0).0 (egal-of n u.0).1 y1 y2 d m u.1 t.1 hd
+call-bool bs ci d (global base n ∷ y1 ∷ y2 ∷ []) h m hd =
+  let t : ((egal_name n && safe d y1) ≡ true) × (safe d y2 ≡ true) = and-true (egal_name n && safe d y1) (safe d y2) h in
+  let u : (egal_name n ≡ true) × (safe d y1 ≡ true) = and-true (egal_name n) (safe d y1) t.0 in
+  base-bool bs ci n (egal-of n u.0).0 (egal-of n u.0).1 y1 y2 d m u.1 t.1 hd
+call-bool bs ci d [] h m hd = absurd (false≢true h)
+call-bool bs ci d (f ∷ []) h m hd = absurd (false≢true h)
+call-bool bs ci d (f ∷ y1 ∷ []) h m hd = absurd (false≢true h)
+call-bool bs ci d (f ∷ y1 ∷ y2 ∷ y3 ∷ rest) h m hd = absurd (false≢true h)
+call-bool bs ci d (f ∷ y1 ∷ y2 ∷ []) h m hd = absurd (false≢true h)
+
+-- ---- A row of the builtin table
+
+or3 : (a c e : Bool) → a || c ≡ true → a || c || e ≡ true
+or3 true c e h = refl
+or3 false c e h = rw (h) refl
+
+-- A call of `===` or `!==` on two safe arguments is a call of the builtin table's.
+pub egal-row_call : (d : List ℕ) (xs : List Operand) → egal_call d xs ≡ true → row_call xs ≡ true
+egal-row_call d (global core n ∷ y1 ∷ y2 ∷ []) h = or3 (same_bytes n (bytes "===")) (same_bytes n (bytes "!==")) (same_bytes n (bytes "tuple"))
+  (and-true (egal_name n) (safe d y1) (and-true (egal_name n && safe d y1) (safe d y2) h).0).0
+egal-row_call d (global base n ∷ y1 ∷ y2 ∷ []) h = or3 (same_bytes n (bytes "===")) (same_bytes n (bytes "!==")) (same_bytes n (bytes "tuple"))
+  (and-true (egal_name n) (safe d y1) (and-true (egal_name n && safe d y1) (safe d y2) h).0).0
+egal-row_call d [] h = absurd (false≢true h)
+egal-row_call d (f ∷ []) h = absurd (false≢true h)
+egal-row_call d (f ∷ y1 ∷ []) h = absurd (false≢true h)
+egal-row_call d (f ∷ y1 ∷ y2 ∷ y3 ∷ rest) h = absurd (false≢true h)
+egal-row_call d (f ∷ y1 ∷ y2 ∷ []) h = absurd (false≢true h)
+
+-- Such a call gives a `Bool`.
+pub egal-gives : (d : List ℕ) (xs : List Operand) → egal_call d xs ≡ true → gives_bool (julia (call xs)) ≡ true
+egal-gives d (global core n ∷ y1 ∷ y2 ∷ []) h = (and-true (egal_name n) (safe d y1) (and-true (egal_name n && safe d y1) (safe d y2) h).0).0
+egal-gives d (global base n ∷ y1 ∷ y2 ∷ []) h = (and-true (egal_name n) (safe d y1) (and-true (egal_name n && safe d y1) (safe d y2) h).0).0
+egal-gives d [] h = absurd (false≢true h)
+egal-gives d (f ∷ []) h = absurd (false≢true h)
+egal-gives d (f ∷ y1 ∷ []) h = absurd (false≢true h)
+egal-gives d (f ∷ y1 ∷ y2 ∷ y3 ∷ rest) h = absurd (false≢true h)
+egal-gives d (f ∷ y1 ∷ y2 ∷ []) h = absurd (false≢true h)
