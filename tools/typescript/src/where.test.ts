@@ -73,6 +73,12 @@ beforeAll(() => {
   );
   put("crates/verne/eval/builtins_audit.tsv", "key\tname\tclass\trc1\tmethods\tcovers\tsources\treason\nminus\t-\tstand-in\tBase\t1\t1\tx\tbefore #2725\n");
   put("tests/refusals/registry.tsv", "code\tname\tcrate\tfunction\tissues\twhat\n1507\teval.hidden\teval\teval_ir::hidden\t#2065\ta hidden call\n");
+  // More than four users, created in path order: /tmp lists the newest file first, so a missing sort
+  // shows there. The first path is an import (#3359).
+  put("crates/math/nat/specs/Order.antt", "abbrev pub Sample : ℕ\nSample = 1\n");
+  put("crates/math/nat/proofs/A.antt", "from specs use Sample\n");
+  put("crates/math/nat/proofs/B.antt", "\nb = Sample" + "\n".repeat(8) + "b2 = Sample\n");
+  for (const file of ["C", "D", "E"]) put("crates/math/nat/proofs/" + file + ".antt", file + " = Sample\n");
   w = {
     root: dir,
     crates: new Map([
@@ -124,6 +130,11 @@ test("an AnTT name: its definition, signature, summary and users, its own equati
   expect(out).toContain("  : List ℕ → Type 0");
   expect(out).toContain("users (2 lines in 2 files, by text): crates/math/nat/proofs/Lib.antt:5, crates/math/nat/src/lib.rt:6");
   expect(text("value")).toContain("  -- The number limbs stand for.");
+});
+
+test("the first four users are ordered by path then numeric line, ahead of imports", () => {
+  const paths = ["B:2", "B:10", "C:1", "D:1"].map(s => "crates/math/nat/proofs/" + s.replace(":", ".antt:"));
+  expect(text("Sample").split("\n")).toContain("  users (6 lines in 5 files, by text): " + paths.join(", "));
 });
 
 test("a goal: its fn, where it is named and where answered", () => {

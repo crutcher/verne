@@ -1,7 +1,11 @@
 # 0010/0008: World ages are kept up to a strictly increasing renaming
 
 - **Status:** Decided by the maintainer on #2868 and #3538 (2026-12-29). Recorded here. The law is a
-  proof obligation (`eval.world-age-renaming`, open on #3540).
+  proof obligation (`eval.world-age-renaming`), proved for eval's machine: its run commutes with the
+  renaming through a binding blind to it (`eval.world-age-renaming-machine`; no builtin on values gives
+  a version, `call_full-unv`), and a program's run and its renamed copy's are `Alike` under the
+  order-only binding (`ranked-alike`, #3540 B4). The tree evaluators are open until they run under any
+  binding (#3844).
 - **Amends:** case 0001's "World age is the binding store's version", and case 0005, whose renaming
   gains versions beside handles.
 

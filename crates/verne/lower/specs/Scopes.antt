@@ -19,15 +19,16 @@ from Rattle.syntax.specs.Classes use same_head
 from native.List use length
 from Rattle.lexer.specs.Lex use same
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌, ◌++◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.ast.specs use Lit, Span
 from Rattle.ast.specs use bool as l_bool
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
-from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump, syntax_err
-from Rattle.lexer.types use KwWhile
+from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, latest, label_jump, jump, header_jump, label_body, syntax_err, unexpanded, TNode, tn_name
+from Rattle.lower.specs.Desugar use tname, tcurly, tva, tcore, tfn, tn_slot, tn_top, tn_sym, tn_call
+from Rattle.lexer.types use KwWhile, KwContinue
 from Rattle.syntax.types use Token as HeadToken
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa, placeholder
 from Rattle.lower.specs.Desugar use tuple_count, short, is_kwd_mark, tcurly, tn_name
@@ -174,6 +175,8 @@ pub data Res : Type 0 where
   r_gtype : List ℕ → Res
   -- A foreign callee (#2083), `foreign`'s: a call of it is a foreign call, which no environment binds yet.
   r_foreign : FCallee → Res
+  -- `Core.@latestworld` (#2877), `ds.latest`'s: the frame moves to the newest world.
+  r_latest : Res
   r_bad : Res
 
 -- How many nodes a resolved tree has: a measure for recursion over it.
@@ -196,12 +199,13 @@ rsize other = 1
 
 -- ---- Frames
 
--- A typed local's type (#2080), as it is read at each assignment: a global, a global of Core, a curly's
+-- A typed local's type (#2080), as it is read at each assignment: a name, a global of Core, a curly's
 -- head, and applications of them (`Union{Nothing, Int}` is the curly head applied to `Union`, `Nothing`
 -- and `Int`).
 pub data TExpr : Type 0 where
-  ty_global : List ℕ → TExpr
-  ty_core : List ℕ → TExpr
+  ty_name : List ℕ → TExpr
+  -- A shortened path keeps its original module name until the binding is known.
+  ty_core : List ℕ → List ℕ → TExpr
   ty_curly : TExpr
   ty_app : TExpr → TExpr → TExpr
 
@@ -209,13 +213,6 @@ pub data TExpr : Type 0 where
 abbrev pub tsize : TExpr → ℕ
 tsize (ty_app f a) = tsize f + tsize a + 1
 tsize other = 1
-
--- A type as the resolved tree reads it.
-abbrev pub texpr_res : TExpr → Res
-texpr_res (ty_global x) = global x
-texpr_res (ty_core k) = r_core k
-texpr_res ty_curly = r_head Curly
-texpr_res (ty_app f a) = r_app (texpr_res f) (texpr_res a)
 
 -- A block's frame: whether it is the top scope, its bindings, and its typed locals (#2080), each a name and
 -- its type as it is declared (`texpr_of`; none: a type that isn't supported, so neither is an
@@ -298,13 +295,15 @@ pub data Error : Type 0 where
   -- `break name` or `continue name` (`true`, #962), and whether a loop encloses it: 1.14's "`break name` is
   -- not inside a `@label name` block" ("`continue name` is not inside a `@label name` loop"), or outside any
   -- loop, "labeled `break` outside of loop or symbolic block" ("`continue` outside of a `while` or `for`
-  -- loop"). No `@label` encloses one before macros (M12).
+  -- loop"). A jump within `@label` stays inside the unopened call (#3068).
   bad_label : Bool → Bool → List ℕ → Error
   -- A syntax error by its code: one JuliaLowering's desugaring finds (#2044, `ds.syntax_err`), a named
   -- tuple's "repeated named tuple field name" (0), "invalid named tuple element" (1), "invalid named tuple
   -- field name" (2); or one its validation finds (`valid_first`, #2266), a name of only underscores read,
   -- "all-underscore identifiers are write-only and their values cannot be used in expressions" (3).
   syntax_code : ℕ → Error
+  -- A macro whose expansion Verne cannot yet give.
+  expansion_gap : Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -421,8 +420,9 @@ is_static env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ fals
 -- A local's type as it is declared (none: not supported): names, Core's, and curlies over them (`TExpr`).
 -- Any other form isn't supported.
 abbrev pub texpr_of : Core → Option TExpr
-texpr_of (ref x) = some (ty_global x)
-texpr_of (c_core_ref k) = some (ty_core k)
+texpr_of (ref x) = some (ty_name x)
+texpr_of (c_core_ref k) = some (ty_core (bytes "Core") k)
+texpr_of (c_path_ref m (c_core_ref k) d) = some (ty_core m k)
 texpr_of (c_path_ref m s d) = texpr_of s
 texpr_of (c_head g) = cond (same_head g Curly) (some ty_curly) none
 texpr_of (c_app f a) = elim (texpr_of f) [
@@ -431,15 +431,21 @@ texpr_of (c_app f a) = elim (texpr_of f) [
 ]
 texpr_of other = none
 
--- Whether a type reads only globals where it is assigned (`env`): none of its names is a local there,
--- nor `Core` or `Base` (which would hide Core's). Its value can then change only as a global's does, and
--- each assignment reads it again, as 1.14's does, a closure's too. A type that reads a local isn't
--- supported.
-abbrev pub reads_globals : List Frame → TExpr → Bool
-reads_globals env (ty_global x) = not (is_local env x)
-reads_globals env (ty_core k) = not (is_local env (bytes "Core") || is_local env (bytes "Base"))
-reads_globals env ty_curly = true
-reads_globals env (ty_app f a) = reads_globals env f && reads_globals env a
+-- A local or static parameter hides a global of the same name.
+abbrev pub hides_global : List Frame → List ℕ → Bool
+hides_global env x = is_local env x || is_static env x
+
+-- Read each name as an expression in the scope that declared the variable (#3350).
+-- A shortened path still needs the binding of the module it was written with.
+abbrev pub texpr_res : List Frame → TExpr → Option Res
+texpr_res env (ty_name x) = cond (is_local env x) none (some (read env x))
+texpr_res env (ty_core m k) =
+  cond (hides_global env m || is_local env (bytes "Core") || is_local env (bytes "Base")) none (some (r_core k))
+texpr_res env ty_curly = some (r_head Curly)
+texpr_res env (ty_app f a) = elim (texpr_res env f) [
+  | some g ↦ elim (texpr_res env a) [ | some v ↦ some (r_app g v) | none ↦ none ]
+  | none ↦ none
+]
 
 -- The typed declarations a block makes directly, in tree order (where `direct` finds its declarations), of
 -- its own locals (`bs`). One of another name is left out: `typed_decl` refuses it where it stands.
@@ -477,6 +483,15 @@ abbrev pub type_of : List Frame → List ℕ → Option (Option TExpr)
 type_of [] x = none
 type_of (f ∷ fs) x = elim (in_frame f.binds x) [ | some b ↦ in_types f.types x | none ↦ type_of fs x ]
 
+-- A declaration needs its own entry. Finding a type further out would silently
+-- accept a second declaration of the same variable in a nested block.
+abbrev pub typed_here : List Frame → List ℕ → Bool
+typed_here [] x = false
+typed_here (f ∷ fs) x = elim (in_types f.types x) [
+  | some t ↦ elim t [ | some r ↦ true | none ↦ false ]
+  | none ↦ false
+]
+
 -- The names an assignment to a typed local binds its value and its type to, with no scope and no local:
 -- no program can write them.
 abbrev pub val_ssa : List ℕ
@@ -493,8 +508,8 @@ call2 f a b = r_app (r_app (r_app (r_head Call) f) a) b
 -- again at each assignment), then `Base.convert(T, v)`, asserted a `T` by `Core.typeassert`, into the
 -- slot. Its value is the value assigned, unconverted. 1.14 tests `v isa T` first and converts only if
 -- not; that changes nothing `convert` gives, since Base's `convert(T, x::T)` is `x`.
-abbrev pub typed_set : ℕ → TExpr → Res → Res
-typed_set k t v = r_ssa_let val_ssa v (r_ssa_let type_ssa (texpr_res t)
+abbrev pub typed_set : ℕ → Res → Res → Res
+typed_set k t v = r_ssa_let val_ssa v (r_ssa_let type_ssa t
   (r_seq (set_slot k (call2 (r_core (bytes "typeassert")) (call2 (r_top (bytes "convert")) (r_ssa_ref type_ssa) (r_ssa_ref val_ssa)) (r_ssa_ref type_ssa)))
     (r_ssa_ref val_ssa)))
 
@@ -502,12 +517,22 @@ typed_set k t v = r_ssa_let val_ssa v (r_ssa_let type_ssa (texpr_res t)
 -- (`typed_set`); one whose type isn't supported isn't either.
 abbrev pub typed_slot : List Frame → Option (Option TExpr) → ℕ → Res → Res
 typed_slot env none k v = set_slot k v
-typed_slot env (some (some t)) k v = cond (reads_globals env t) (typed_set k t v) r_bad
+typed_slot env (some (some t)) k v = elim (texpr_res env t) [ | some r ↦ typed_set k r v | none ↦ r_bad ]
 typed_slot env (some none) k v = r_bad
 
--- A name assigned: a typed local's value converted (#2080).
+-- Stop at the frame that binds x. A nested scope can hide a name in x's type at a write
+-- without changing which binding the declaration meant (#3350).
 abbrev pub write : List Frame → List ℕ → Res → Res
-write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ typed_slot env (type_of env x) k v | declared ↦ set_global x v | implicit ↦ set_global x v | static k ↦ r_bad ] | none ↦ set_global x v ]
+write [] x v = set_global x v
+write (f ∷ fs) x v = elim (in_frame f.binds x) [
+  | some b ↦ elim b [
+      | local k ↦ typed_slot (f ∷ fs) (in_types f.types x) k v
+      | declared ↦ set_global x v
+      | implicit ↦ set_global x v
+      | static k ↦ r_bad
+    ]
+  | none ↦ write fs x v
+]
 
 -- A local that takes a value by other means than an assignment (a `for`'s element, a `let`'s value, a
 -- destructuring): a typed one isn't supported yet (1.14 converts there too).
@@ -579,6 +604,7 @@ jl_first kw_repeat = some repeated_kw
 jl_first (ffi_err k) = some (foreign_syntax k)
 jl_first module_block = some (top_only false)
 jl_first (syntax_err k) = some (syntax_code k)
+jl_first unexpanded = some expansion_gap
 jl_first other = none
 
 -- Whether a head is a form only the top level runs (#2354): `export`, `public`, `using` and `import`. In a
@@ -623,6 +649,7 @@ valid_first in_fn (label_jump q x) = cond (placeholder x) (some under_read) none
 valid_first in_fn invalid = some invalid_syntax
 valid_first in_fn (const_decl x) = cond in_fn (some const_function) none
 valid_first in_fn module_block = cond in_fn (some (top_only true)) none
+valid_first in_fn latest = cond in_fn (some (top_only true)) none
 valid_first in_fn (struct_decl at t s m ns ts dc) = cond in_fn (some (top_only true)) none
 valid_first in_fn (type_decl t s) = cond in_fn (some (top_only true)) none
 valid_first in_fn (c_head g) = cond (in_fn && top_form g) (some (top_only true)) none
@@ -634,24 +661,53 @@ abbrev pub heads_while : Core → Bool
 heads_while (c_app (c_head h) k) = same_head h (HeadToken KwWhile)
 heads_while other = false
 
--- The first named jump in a tree (#962), as `bad_label` with whether a loop encloses it (`in_loop`): a
--- `while`'s body or a `for`'s iterations, and through a method's or a closure's body, as 1.14 finds them.
--- (A jump in a loop's condition or iterator is refused before this, #962.)
+-- A lexical loop determines the diagnostic for a named jump (#962). An unnamed jump also needs
+-- a target in this function (#1057). A while condition has an exit but no continue target. In a
+-- nested loop header the anonymous block intercepts continue.
+pub data JumpSite : Type 0 where
+  ordinary : JumpSite
+  across_fn : JumpSite
+  while_test : JumpSite
+  inner_header : JumpSite
+  anon_block : JumpSite
+  named_block : JumpSite
+
+abbrev pub body_site : JumpSite → Bool → JumpSite
+body_site ordinary body = ordinary
+body_site s body = cond body ordinary s
+
+abbrev pub header_site : Bool → Bool → JumpSite
+header_site outer w = cond outer inner_header (cond w while_test ordinary)
+
+abbrev pub jump_error : Bool → JumpSite → Bool → Bool → Option Error
+jump_error inside ordinary q u = cond inside none (some (syntax_code (cond q 5 (cond u 8 4))))
+jump_error inside across_fn q u = some (syntax_code (cond q 7 6))
+jump_error inside while_test q u = cond q (some (syntax_code 7)) none
+jump_error inside inner_header q u = cond q (some (syntax_code 9)) none
+jump_error inside anon_block q u = cond q (some (syntax_code (cond inside 9 5))) none
+jump_error inside named_block q u = cond inside (some expansion_gap) (some (syntax_code (cond q 5 6)))
+
+abbrev pub check_jumps : Bool → JumpSite → Core → Option Error
+check_jumps l s (c_app f a) = or_else (check_jumps l s f) (check_jumps (l || heads_while f) (body_site s (heads_while f)) a)
+check_jumps l s (assign x sp v) = check_jumps l s v
+check_jumps l s (typed_decl x t) = check_jumps l s t
+check_jumps l s (scope k b) = check_jumps l s b
+check_jumps l s (let_in k x v b) = or_else (check_jumps l s v) (check_jumps l s b)
+check_jumps l s (loop_for later it b) = or_else (check_jumps l s it) (check_jumps true ordinary b)
+check_jumps l s (header_jump w a b) = or_else (check_jumps (l || w) (header_site l w) a) (check_jumps true ordinary b)
+check_jumps l s (label_body is_named b) = check_jumps l (cond is_named named_block anon_block) b
+check_jumps l s (c_seq a b) = or_else (check_jumps l s a) (check_jumps l s b)
+check_jumps l s (c_ssa_let x a b) = or_else (check_jumps l s a) (check_jumps l s b)
+check_jumps l s (c_where x a b) = or_else (check_jumps l s a) (check_jumps l s b)
+check_jumps l s (destructure p sp v) = or_else (check_jumps l s p) (check_jumps l s v)
+check_jumps l s (method f at ps b) = check_jumps l (cond l across_fn ordinary) b
+check_jumps l s (lambda self at ps b) = check_jumps l (cond l across_fn ordinary) b
+check_jumps l s (label_jump q x) = some (bad_label q l x)
+check_jumps l s (jump g u) = jump_error l s (same_head g (HeadToken KwContinue)) u
+check_jumps l s other = none
+
 abbrev pub label_first : Bool → Core → Option Error
-label_first in_loop (c_app f a) = or_else (label_first in_loop f) (label_first (in_loop || heads_while f) a)
-label_first in_loop (assign x sp v) = label_first in_loop v
-label_first in_loop (typed_decl x t) = label_first in_loop t
-label_first in_loop (scope k b) = label_first in_loop b
-label_first in_loop (let_in k x v b) = or_else (label_first in_loop v) (label_first in_loop b)
-label_first in_loop (loop_for l it b) = or_else (label_first in_loop it) (label_first true b)
-label_first in_loop (c_seq a b) = or_else (label_first in_loop a) (label_first in_loop b)
-label_first in_loop (c_ssa_let x a b) = or_else (label_first in_loop a) (label_first in_loop b)
-label_first in_loop (c_where x a b) = or_else (label_first in_loop a) (label_first in_loop b)
-label_first in_loop (destructure p sp v) = or_else (label_first in_loop p) (label_first in_loop v)
-label_first in_loop (method f at ps b) = label_first in_loop b
-label_first in_loop (lambda self at ps b) = label_first in_loop b
-label_first in_loop (label_jump q x) = some (bad_label q in_loop x)
-label_first in_loop other = none
+label_first l c = check_jumps l ordinary c
 
 -- Whether a statement is a `module` block itself (#2353): at top level, so no error; `run` opens a `module`'s
 -- and a `baremodule`'s, and lowering refuses one it hasn't opened.
@@ -846,7 +902,8 @@ closure_st ns cs st =
 
 -- A local function's closure is its name's value; an anonymous function's is the expression's.
 abbrev pub closure_fin : Bool → List Frame → List ℕ → Res × State → Res × State
-closure_fin lf env f r = cond lf (write env f r.0, r.1) r
+closure_fin lf env f r = cond lf
+  (cond (is_local env f) (write env f r.0) r_bad, r.1) r
 
 -- Whether a frame binds a static parameter (#1519).
 abbrev pub binds_static : List (List ℕ × Bound) → Bool
@@ -859,6 +916,85 @@ abbrev pub has_static : List Frame → Bool
 has_static [] = false
 has_static (f ∷ fs) = binds_static (Frame.binds f) || has_static fs
 
+-- Below the top level an explicit global still defines an ordinary method,
+-- unless we are inside a function, where such a definition is invalid.
+abbrev pub global_method : List Frame → List ℕ → Bool
+global_method env f = (at_top env && not (is_local env f)) || (not (in_method env) && elim (lookup env f) [
+  | some declared ↦ true
+  | other ↦ false
+])
+
+abbrev pub captures_type : List Frame → List TNode → Bool
+captures_type env [] = false
+captures_type env (tn_name x ∷ rest) = is_local env x || captures_type env rest
+captures_type env (other ∷ rest) = captures_type env rest
+
+abbrev pub captures_param : List Frame → Option PType → Bool
+captures_param env (some (tname x)) = is_local env x
+captures_param env (some (tcurly ns)) = captures_type env ns
+captures_param env (some (tva explicit ns)) =
+  (explicit && elim (lookup env (bytes "Vararg")) [ | some b ↦ true | none ↦ false ]) || captures_type env ns
+captures_param env (some (tcore t)) = hides_global env (bytes "Core")
+captures_param env (some (tfn f)) = hides_global env (bytes "Base")
+captures_param env other = false
+
+abbrev pub captures_signature : List Frame → List (Option PType) → Bool
+captures_signature env [] = false
+captures_signature env (t ∷ ts) = captures_param env t || captures_signature env ts
+
+-- A keyword body or sorter names the local function in its generated self
+-- parameter. Closure naming supplies that type. Check the user parameters.
+abbrev pub kw_captures : List Frame → List (List ℕ) → List (Option PType) → Bool
+kw_captures env [] ts = captures_signature env ts
+kw_captures env (n ∷ ns) ts = elim ts [
+  | [] ↦ false
+  | t ∷ rest ↦ (not (same n (bytes "#self#") || same n (bytes "#kwself#")) && captures_param env t) || kw_captures env ns rest
+]
+
+-- A method's own arguments and declarations cannot replace a static parameter.
+abbrev pub shadows_static : List Frame → List (List ℕ × Bound) → Bool
+shadows_static env [] = false
+shadows_static env ((x, b) ∷ bs) = is_static env x || shadows_static env bs
+
+-- A top-level block can bind locals. As for a closure, give them distinct
+-- slots after the method's own, so a default or return type that uses one
+-- cannot read an argument with the same slot number instead (#3351).
+abbrev pub with_caps : State → List (List ℕ × ℕ × ℕ) → State
+with_caps st cs = record { names = st.names ++ cap_names cs; warns = st.warns; err = st.err }
+
+abbrev pub unsupported_method : List Frame → Frame → List (Option PType) → Bool
+unsupported_method env f ts = shadows_static env f.binds || captures_signature env ts
+
+abbrev pub hidden_super : List Frame → Option (List ℕ) → Bool
+hidden_super env none = false
+hidden_super env (some x) = hides_global env x
+
+-- Resolve only the names in a signature. Leave every read where it occurs
+-- among the calls and other reads. A bare local is a one-node computation.
+abbrev pub sig_node : List Frame → TNode → TNode
+sig_node env (tn_name x) = elim (read env x) [ | slot k ↦ tn_slot k | other ↦ tn_name x ]
+sig_node env n = n
+
+abbrev pub sig_type : List Frame → Option PType → Option PType
+sig_type env (some (tname x)) = elim (read env x) [
+  | slot k ↦ some (tcurly (tn_slot k ∷ []))
+  | other ↦ some (tname x)
+]
+-- A local Core may be a module, a named tuple or another value. Read
+-- its property at the same point as any other computed parameter type.
+sig_type env (some (tcore t)) = elim (read env (bytes "Core")) [
+  | slot k ↦ some (tcurly (tn_top (bytes "getproperty") ∷ tn_slot k ∷ tn_sym t ∷ tn_call 2 ∷ []))
+  | other ↦ some (tcore t)
+]
+sig_type env (some (tcurly ns)) = some (tcurly (map (sig_node env) ns))
+sig_type env (some (tva explicit ns)) = some (tva explicit (map (sig_node env) ns))
+sig_type env t = t
+
+-- A signature keeps its slot even when its method will be lifted. The
+-- naming pass then refuses it at definition, even on an untaken path.
+abbrev pub closure_types : List Frame → List (Option PType) → List (Option PType)
+closure_types env ts = cond (at_top env) ts (map (sig_type env) ts)
+
 -- A closure resolved (none: a parameter isn't supported): a method's scope, inside the enclosing ones,
 -- with the captures' frame between them, which binds each local visible there to a new id of the
 -- closure's (after its parameters), which its body reads and assigns as its own. `go` resolves its body
@@ -867,13 +1003,14 @@ has_static (f ∷ fs) = binds_static (Frame.binds f) || has_static fs
 abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
 closure_case known env lf self at ps body st go = cond (has_static env) (closure_fin lf env self (r_bad, st)) (elim (params ps) [
-  | some pt ↦
-      let cs = caps_of env (length pt.0) in
+  | some pt ↦ let ts = cond (is_kwd_mark self) pt.1 (closure_types env pt.1) in
+      cond (cond (is_kwd_mark self) (kw_captures env pt.0 ts) (captures_signature env ts)) (closure_fin lf env self (r_bad, st))
+      (let cs = caps_of env (length pt.0) in
       let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (arg_check env pt.0 body (closure_st pt.0 cs st)) in
       let rb = go (o.0 ∷ cap_frame env cs ∷ env) o.2 in
       closure_fin lf env self
-        (r_closure self at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
-         record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
+        (r_closure self at (State.names rb.1) ts (used_caps rb.0 cs) (block o.1 rb.0),
+         record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 }))
   | none ↦ closure_fin lf env self (r_bad, st)
 ])
 
@@ -913,7 +1050,7 @@ kw_decl a b = false
 abbrev pub sorter_case : List (List ℕ) → List Frame → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
 sorter_case known env at ps body st go = cond (has_static env) (r_bad, st) (elim (params ps) [
-  | some pt ↦ elim pt.0 [
+  | some pt ↦ cond (kw_captures env pt.0 pt.1) (r_bad, st) (elim pt.0 [
       | self ∷ rest ↦
           let cs = caps_of env (length rest) in
           let st0 : State = record { names = self ∷ rest ++ cap_names cs; warns = State.warns st; err = State.err st } in
@@ -923,7 +1060,7 @@ sorter_case known env at ps body st go = cond (has_static env) (r_bad, st) (elim
           (r_closure [] at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
            record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
       | [] ↦ (r_bad, st)
-    ]
+    ])
   | none ↦ (r_bad, st)
 ])
 
@@ -931,9 +1068,10 @@ sorter_case known env at ps body st go = cond (has_static env) (r_bad, st) (elim
 --
 -- JuliaLowering 1.14 makes each `global x` a call of `Core.declare_global(Main, :x, false)`, and gives an
 -- assignment of a global `Core.declare_global(Main, :x, true)` first. Outside any method, a `global x`
--- is declared where it stands (`res`'s `decl_global`); a top-level assignment's strong declaration is
--- left out, since the assignment binds the name as it would (only a value that throws, or reads the
--- name, could tell). A method's or a closure's body declares nothing when it runs: every `global x` in
+-- is declared where it stands (`res`'s `decl_global`), and the frame then moves to the newest world, as rc2's
+-- `latestworld` after it (#3538, layer 5: `global x = (f(); 1)` runs `f()` in a world where `x` is Main's own,
+-- shadowing a `using`); a top-level assignment's strong declaration is lowering's, where rc2 makes it
+-- (`Lower.place_l`, #3538), so `global x = v` declares `x` weakly, then strongly. A method's or a closure's body declares nothing when it runs: every `global x` in
 -- it, nested scopes and closures included, is declared before the definition (`hoist`), weakly, then
 -- strongly each global its body assigns. Declarations side by side commute, so their order there is
 -- free. Not yet as 1.14: a loop body's declarations, which 1.14 makes before the loop (#2589).
@@ -992,7 +1130,7 @@ res known env h (c_quoted k) st = (r_quoted k, st)
 res known env h (c_core_ref k) st = (r_core k, st)
 res known env h (c_top_ref k) st = (r_top k, st)
 res known env h (c_foreign f) st = (r_foreign f, st)
-res known env h (c_path_ref m s d) st = cond (is_local env m) (res known env h d st) (res known env h s st)
+res known env h (c_path_ref m s d) st = cond (hides_global env m) (res known env h d st) (res known env h s st)
 res known env h (c_head g) st = (r_head g, st)
 res known env h (c_named t) st = (r_named t, st)
 res known env h c_kw st = (r_kw, st)
@@ -1003,7 +1141,7 @@ res known env h (c_app f a) st =
 res known env h (assign x sp v) st = let rv = res known env h v st in cond (is_static env x) (r_bad, fail rv.1 static_write) (write env x rv.0, rv.1)
 res known env h (decl_local x) st = (void, st)
 res known env h (decl_arg x) st = (void, st)
-res known env h (decl_global x) st = (cond (in_method env) void (decl_call x false), st)
+res known env h (decl_global x) st = (cond (in_method env) void (r_seq (decl_call x false) r_latest), st)
 -- Below the top scope, a keyword definition's `function g end` (#1851) is nothing: as for any local function,
 -- 1.14 makes `g`'s closure with its first method.
 res known env h (c_seq a b) st = cond (not (at_top env) && kw_decl a b) (res known env h b st)
@@ -1052,31 +1190,42 @@ res known env h (next_outer x) st = elim (lookup (outside env) x) [
 res known env h the_elem st = (r_elem, st)
 res known env h kw_repeat st = (r_bad, st)
 res known env h (ffi_err k) st = (r_bad, st)
+res known env h (jump g u) st = (r_head g, st)
+res known env h (header_jump w a b) st = (r_bad, st)
+res known env h (label_body is_named b) st = (r_bad, st)
 res known env h (label_jump q x) st = (r_bad, st)
 res known env h module_block st = (r_bad, st)
+res known env h latest st = (r_latest, st)
 res known env h (syntax_err k) st = (r_bad, st)
+res known env h unexpanded st = (r_bad, st)
 res known env h invalid st = (r_bad, st)
 res known env h c_bad st = (r_bad, st)
 -- `function f end` declares the global `f` first (#2910), as 1.14 does and a method doesn't: so it makes a new
 -- function where `f` is Base's, a type's name too.
 res known env h (fn_decl f) st = cond (at_top env) (r_seq (decl_call f false) (r_fn_decl f), st) (r_bad, st)
-res known env h (type_decl t s) st = cond (at_top env) (r_type_decl t s, st) (r_bad, st)
+res known env h (type_decl t s) st = cond (at_top env && not (hidden_super env s)) (r_type_decl t s, st) (r_bad, st)
 -- `const x = v` (#1867): of a global, its declaration; of a local, 1.14's error.
 res known env h (const_decl x) st = cond (is_local env x) (r_bad, fail st const_local) (r_const x, st)
 -- `x::T` (#2351, #2080): of a typed local, nothing, as its frame holds the type (`open_block`) for each
 -- assignment, and a type that isn't supported, or a local an enclosing block declares, is refused; a
 -- global's, in a method, is 1.14's error; else `T`'s value bound to `gtype_ssa`, and `x` given that type.
 res known env h (typed_decl x t) st = cond (is_local env x)
-  (elim (type_of env x) [ | some ty ↦ elim ty [ | some r ↦ (void, st) | none ↦ (r_bad, st) ] | none ↦ (r_bad, st) ])
+  (cond (typed_here env x) (void, st) (r_bad, st))
   (cond (in_method env) (r_bad, fail st global_type_fn)
     (let rt = res known env h t st in (r_ssa_let gtype_ssa rt.0 (r_gtype x), rt.1)))
-res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env) (r_struct_decl at t s m ns ts dc, st) (r_bad, st)
+res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env && not (captures_signature env (s ∷ ts)))
+  (r_struct_decl at t s m ns ts dc, st) (r_bad, st)
 res known env h (param x t) st = (r_bad, st)
-res known env h (method f at ps body) st = cond (at_top env) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [
+res known env h (method f at ps body) st = cond (global_method env f) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [
   | some mo ↦
-      let rb = res known (mo.0 ∷ env) true body mo.2 in
+      let cs = cap_ids (length (State.names mo.2)) (visible_in [] (all_binds env)) in
+      let rb = res known (mo.0 ∷ cap_frame env cs ∷ env) true body (with_caps mo.2 cs) in
       let back : State = record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 } in
-      hoist env (gdecls body) (r_method f at (State.names rb.1) mo.3 (block mo.1 rb.0), back)
+      -- Only the method that uses the capture is unavailable. Keep its
+      -- body for naming and declarations, but refuse before it runs.
+      let term = cond (eqb (length (used_caps rb.0 cs)) 0) rb.0 (r_seq r_bad rb.0) in
+      cond (unsupported_method env mo.0 mo.3) (r_bad, back)
+        (hoist env (gdecls body) (r_method f at (State.names rb.1) mo.3 (block mo.1 term), back))
   | none ↦ (r_bad, st)
 -- Below the top scope, a local function (#1578): its closure, which `f` takes; so is a keyword method's body
 -- (#1851), named by its mark, a local of the enclosing scope. A call method (#1850) isn't supported there yet,

@@ -191,6 +191,8 @@ A `State` is a value, so a run can stop after any number of moves and go on late
 
 ## What it is for next
 
+*Task list frozen at 2026-12-28; the plan is [#921](https://github.com/crutcher/verne/issues/921)'s sub-issues.*
+
 - **M8, the collector:** the roots are a function of the `State`: the running frame, each caller's
   frame, and the globals.
 - **M10, `try` and `catch`:** a handler is one more field of an activation, and a throw pops callers until
