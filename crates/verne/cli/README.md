@@ -46,6 +46,17 @@ gives.
 | [`Lines.antt`](specs/Lines.antt) | A top-level statement's line (#360): `roots`, `stmts`, `top_stmts`, `first_byte`, `newlines`, `line_at`, `stmt_line`. |
 | [`Lib.antt`](specs/Lib.antt) | `Ending`, `depth`, `fuel`, `has_error` (syntax's, re-exported, #1209); for a syntax error, `error_head`, `first_error`, `child_with` and `before_error` (the root's children before the one that holds the first error node, under the root); `stdout_of`, `ending_of` and `lowered` (an `Expr` run through lowering); `Prepared` (what a source gives to run, and what the report of its end needs), `ending_at` and `line_from`; and the layers `validated` (the parse), `finish` (an `Expr` run), `settle`, `partial` and `salvage` (the statements before an error run), `after` (the parse's ending) and `interpret`. The layers are `unfoldable`: tactics don't see inside them, so a proof steps through them with the equations of `proofs/Run.antt` and never expands the parser's spec. |
 
+## Exported lemmas (`lemmas/SessionBy.antt`, #4418)
+
+The binary's session with each statement at top level run by a given function `one`: of the program, and of every file and
+package that it loads.
+
+| Name | Says |
+|---|---|
+| `session-same` | **If `one` does what lowering's `run_one_h` does**, for every statement, process and host state, the session is the binary's (`session_h`). |
+| `session-near` | **If it does so, or lowering's is cut there**, the session is the binary's, or the binary's ended in that cut (`EndedAt`: its last act was to report it). What counts as a cut is a parameter. |
+| `session-limits` | `session-near` for the evaluator's limits, fuel and call depth. |
+
 ## How it is checked
 
 The crate's tests are a package of their own, [`tests/`](tests/). They see the crate's contracts only, so

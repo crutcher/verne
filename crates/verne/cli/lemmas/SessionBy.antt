@@ -1,0 +1,419 @@
+-- **The binary's session, with its statements run by a given function** (#4418): `specs/Session.antt`'s chain through a host,
+-- where each statement at top level, of the program and of each file and package that it loads, is run by `one`.
+--
+-- - `session-h`: run by lowering's `run_one_h` it is the binary's session.
+-- - `session-same`: so is a function that gives the same for every statement, process and state.
+-- - `session-near`: or gives the same unless lowering's is cut there; then the session is the same, or the binary's ended in that cut
+--   (`EndedAt`). `session-limits` is this for the evaluator's limits, fuel and call depth.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use leb, ltb
+from native.List use length, get_or
+from std.Bool use Bool, not, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, ap, fun_ext, subst, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.utf8.specs use valid_text
+from Rattle.cli.types use session-Effect as Effect, Write, Exit
+from Rattle.cli.specs.Paths use resolve, shown
+from Rattle.cli.specs use ending_at, Ending, ran as finished, too_large, syntax_error, prepared, Prepared, fuel, base_process
+use Rattle.ast.specs as a
+use Rattle.lower.specs.Run as rn
+use Rattle.lower.specs.RunWith as rnw
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Store as st
+from Rattle.eval.specs.Process use Process
+from Rattle.base.specs use Value, Outcome, nothing, str_of, refused, ok, thrown, error_exception, undef_var_error, too_new_scope
+from Rattle.lower.specs.Lemmas.StatementsBy use Runs, rest_by, go_by, rest-h, go-h, CutStep, CutUntil, Limited, rest-near, go-near
+from Rattle.cli.specs.Session use fail, effects_of, File, Waiting, report_at, report_in, budget, too_many, value_of,
+    read_request, load_path, load_process, waiting_for, not_defined, world_shown, with_file, unread, is_help, file_at,
+    usage, help, numbered, too_new_ending, ahead, Host, Out, answer_h, then_h, end_h, AfterH, NextH, on_h, ended_h, on_until_h, loaded_h, ran_h,
+    session_h
+
+-- How the statements of a file are run: from its start, and after a load, with what follows it there.
+abbrev pub Ways : Type 0 → Type 0
+Ways S = (Value → ℕ → List a.Expr → Process → S → rnw.UntilW S) × (Value → ℕ → List a.Expr → List a.Expr → Process → S → rnw.UntilW S)
+
+-- Each statement run by `one`.
+abbrev pub ways : {S : Type 0} → Runs S → Ways S
+ways one = (rest_by one true, go_by one true)
+
+-- As lowering runs them.
+abbrev pub lowers_ways : {S : Type 0} → rnw.Host S → Ways S
+lowers_ways hs = (rnw.go_rest_h hs true fuel, rnw.go_h hs true fuel)
+
+ways-h : {S : Type 0} (hs : rnw.Host S) → ways (rnw.run_one_h hs fuel) ≡ lowers_ways hs
+ways-h hs = ap (λ r. (r, go_by (rnw.run_one_h hs fuel) true)) (fun_ext (λ v. fun_ext (λ k. fun_ext (λ cs. fun_ext (λ p. fun_ext (λ s. rest-h hs fuel true v k cs p s))))))
+  ∙ ap (λ g. (rnw.go_rest_h hs true fuel, g)) (fun_ext (λ v. fun_ext (λ k. fun_ext (λ es. fun_ext (λ rest. fun_ext (λ p. fun_ext (λ s. go-h hs fuel true v k es rest p s)))))))
+
+abbrev pub back_in_by : {S : Type 0} → Ways S → Host S → NextH S → S → Waiting → List Waiting → Value → Process → Out S
+back_in_by W H go s w ws v q = elim (Waiting.pkg w) [
+  | none ↦ go s (Waiting.file w) ws (λ t. W.1 v (Waiting.k w) (Waiting.es w) (Waiting.rest w) q (Host.at H (Waiting.file w) t))
+  | some n ↦ elim (pr.package_module q n) [
+      | some j ↦ go s (Waiting.file w) ws
+          (λ t. W.1 v (Waiting.k w) (Waiting.es w) (Waiting.rest w) (pr.set_current (Waiting.cur w) q) (Host.at H (Waiting.file w) t))
+      | none ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (error_exception (not_defined n)))) (Waiting.k w)) s
+    ]
+]
+
+abbrev pub ended_by : {S : Type 0} → Ways S → Host S → NextH S → S → File → List Waiting → Ending → Process → ℕ → Out S
+ended_by W H go s f [] e q k = end_h H (report_in f [] e k) s
+ended_by W H go s f (w ∷ ws) e q k = elim (value_of e) [
+  | some v ↦ back_in_by W H go s w ws v q
+  | none ↦ end_h H (report_in f (w ∷ ws) e k) s
+]
+
+abbrev pub ended_shown_by : {S : Type 0} → Ways S → Host S → NextH S → S → File → List Waiting → Ending → Process → ℕ → Out S
+ended_shown_by W H go s f ws e q k =
+  ended_by W H go (world_shown (answer_h H) s (st.newest q) e).1 f ws (world_shown (answer_h H) s (st.newest q) e).0 q k
+
+abbrev pub entered_by : {S : Type 0} → Ways S → Host S → NextH S → S → List ℕ → List ℕ → List ℕ → List Waiting → Process → Out S
+entered_by W H go s lib full src ws p =
+  cond (leb 1152921504606846976 (length src)) (end_h H (report_at full full src ws too_large none) s)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ end_h H (report_at full full src ws syntax_error (Prepared.error (prepared src))) s
+      | some x ↦
+          let g : File = record { full = full; sh = full; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+            error = Prepared.error (prepared src); lib = lib } in
+          go s g ws (λ t. W.0 nothing 0 (a.spine (with_file full src x)).1 p (Host.at H g t))
+    ])
+
+abbrev pub served_by : {S : Type 0} → Ways S → Host S → NextH S → S → Waiting → List Waiting → List ℕ → Process → Out S
+served_by W H go s w ws full p =
+  let r = answer_h H s (fx.call (read_request full)) in
+  elim (fx.outcome_of (read_request full) r.0) [
+    | thrown x ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (unread (Waiting.pkg w) x))) (Waiting.k w)) r.1
+    | ok v ↦ elim (str_of v) [
+        | none ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (refused 100))) (Waiting.k w)) r.1
+        | some src ↦ entered_by W H go r.1 (File.lib (Waiting.file w)) full src (w ∷ ws) p
+      ]
+  ]
+
+abbrev pub on_until_by : {S : Type 0} → Ways S → Host S → NextH S → S → File → List Waiting → rn.Until → Out S
+on_until_by W H go s f ws (rn.ran_to x q k) =
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace q)) s (λ t. ended_shown_by W H go t f ws (ending_at (File.broken f) x) (pr.quiet_p q) k)
+on_until_by W H go s f ws (rn.asks l v k es rest p) =
+  then_h H (effects_of (File.sh f) (File.src f) (Process.trace p)) s
+    (λ t. served_by W H go t (waiting_for f l k es rest p) ws (load_path f l) (load_process l (pr.quiet_p p)))
+
+abbrev pub loaded_by : {S : Type 0} → Ways S → Host S → ℕ → S → File → List Waiting → rn.Until → Out S
+loaded_by W H zero s f ws u = on_until_by W H (λ s2 f2 ws2 run. end_h H too_many s2) s f ws u
+loaded_by W H (suc b) s f ws u = on_until_by W H (λ s2 f2 ws2 run. loaded_by W H b (run s2).1 f2 ws2 (run s2).0) s f ws u
+
+abbrev pub ran_by : {S : Type 0} → Ways S → Host S → S → List ℕ → List ℕ → List ℕ → List ℕ → Out S
+ran_by W H s lib full sh src =
+  cond (leb 1152921504606846976 (length src)) (end_h H (report_at full sh src [] too_large none) s)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ end_h H (report_at full sh src [] syntax_error (Prepared.error (prepared src))) s
+      | some x ↦
+          let g : File = record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+            error = Prepared.error (prepared src); lib = lib } in
+          on_h (loaded_by W H budget) g [] (W.0 nothing 0 (a.spine (with_file full src x)).1 base_process (Host.at H g s))
+    ])
+
+abbrev pub ran_read_by : {S : Type 0} → Ways S → Host S → S → List ℕ → List ℕ → List ℕ → Option (List ℕ) → Out S
+ran_read_by W H s lib full sh read = elim read [ | none ↦ end_h H (fail (bytes "can't read the file")) s | some src ↦ ran_by W H s lib full sh src ]
+
+abbrev pub session_at_by : {S : Type 0} → Ways S → Host S → S → List ℕ → ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → Out S
+session_at_by W H s lib k args cwd tags read =
+    cond (not (ltb k (length args))) (end_h H (fail usage) s)
+      (cond (not (valid_text (get_or args k []))) (end_h H (fail (bytes "the path isn't UTF-8")) s)
+        (elim (resolve cwd (get_or args k [])) [
+          | none ↦ end_h H (fail (bytes "can't find the working directory")) s
+          | some full ↦ ran_read_by W H s lib full (shown tags full) read
+        ]))
+
+abbrev pub session_by : {S : Type 0} → Ways S → Host S → S → List ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → Out S
+session_by W H s lib args cwd tags read =
+    cond (ltb (length args) 1) (end_h H (Exit 2 ∷ []) s)
+      (cond (is_help (get_or args 1 [])) (end_h H (Write 1 help ∷ Exit 0 ∷ []) s)
+        (session_at_by W H s lib (file_at args) args cwd tags read))
+
+-- ---- Run as lowering runs them, it is the binary's session
+
+mod _ {S : Type 0} (H : Host S) where
+  abbrev L : Ways S
+  L = lowers_ways (Host.lower H)
+
+  ended-h : (go : NextH S) (s : S) (f : File) (ws : List Waiting) (e : Ending) (q : Process) (k : ℕ) → ended_by L H go s f ws e q k ≡ ended_h H go s f ws e q k
+  ended-h go s f [] e q k = refl
+  ended-h go s f (w ∷ ws) e q k = refl
+
+  on_until-h : (go : NextH S) (s : S) (f : File) (ws : List Waiting) (u : rn.Until) → on_until_by L H go s f ws u ≡ on_until_h H go s f ws u
+  on_until-h go s f ws (rn.ran_to x q k) =
+    ap (λ g. then_h H (effects_of (File.sh f) (File.src f) (Process.trace q)) s g)
+      (fun_ext (λ t. let x2 = world_shown (answer_h H) t (st.newest (pr.quiet_p q)) (ending_at (File.broken f) x) in ended-h go x2.1 f ws x2.0 (pr.quiet_p q) k))
+  on_until-h go s f ws (rn.asks l v k es rest p) = refl
+
+  loaded-h : (b : ℕ) → loaded_by L H b ≡ loaded_h H b
+  loaded-h zero = fun_ext (λ s. fun_ext (λ f. fun_ext (λ ws. fun_ext (λ u. on_until-h (λ s2 f2 ws2 run. end_h H too_many s2) s f ws u))))
+  loaded-h (suc b) =
+    fun_ext (λ s. fun_ext (λ f. fun_ext (λ ws. fun_ext (λ u. on_until-h (λ s2 f2 ws2 run. loaded_by L H b (run s2).1 f2 ws2 (run s2).0) s f ws u))))
+    ∙ ap (λ (l : AfterH S). λ s f ws u. on_until_h H (λ s2 f2 ws2 run. l (run s2).1 f2 ws2 (run s2).0) s f ws u) (loaded-h b)
+
+  ran-h : (s : S) (lib full sh src : List ℕ) → ran_by L H s lib full sh src ≡ ran_h H s lib full sh src
+  ran-h s lib full sh src = ap (λ l. from_loaded l) (loaded-h budget)
+    where
+      from_loaded : AfterH S → Out S
+      from_loaded l = cond (leb 1152921504606846976 (length src)) (end_h H (report_at full sh src [] too_large none) s)
+          (elim (Prepared.program (prepared src)) [
+            | none ↦ end_h H (report_at full sh src [] syntax_error (Prepared.error (prepared src))) s
+            | some x ↦
+                let g : File = record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+                  error = Prepared.error (prepared src); lib = lib } in
+                on_h l g [] (rnw.go_rest_h (Host.lower H) true fuel nothing 0 (a.spine (with_file full src x)).1 base_process (Host.at H g s))
+          ])
+
+  session-l : (s : S) (lib : List ℕ) (args : List (List ℕ)) (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ))
+      → session_by L H s lib args cwd tags read ≡ session_h H s lib args cwd tags read
+  session-l s lib args cwd tags read =
+    ap (λ (r : S → List ℕ → List ℕ → List ℕ → List ℕ → Out S). with_ran r) (fun_ext (λ s. fun_ext (λ lib. fun_ext (λ full. fun_ext (λ sh. fun_ext (λ src. ran-h s lib full sh src))))))
+    where
+      with_ran : (S → List ℕ → List ℕ → List ℕ → List ℕ → Out S) → Out S
+      with_ran r = cond (ltb (length args) 1) (end_h H (Exit 2 ∷ []) s)
+            (cond (is_help (get_or args 1 [])) (end_h H (Write 1 help ∷ Exit 0 ∷ []) s)
+              (cond (not (ltb (file_at args) (length args))) (end_h H (fail usage) s)
+            (cond (not (valid_text (get_or args (file_at args) []))) (end_h H (fail (bytes "the path isn't UTF-8")) s)
+              (elim (resolve cwd (get_or args (file_at args) [])) [
+                | none ↦ end_h H (fail (bytes "can't find the working directory")) s
+                | some full ↦ elim read [ | none ↦ end_h H (fail (bytes "can't read the file")) s | some src ↦ r s lib full (shown tags full) src ]
+              ]))))
+
+  pub session-h : (s : S) (lib : List ℕ) (args : List (List ℕ)) (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ))
+      → session_by (ways (rnw.run_one_h (Host.lower H) fuel)) H s lib args cwd tags read ≡ session_h H s lib args cwd tags read
+  session-h s lib args cwd tags read = ap (λ W. session_by W H s lib args cwd tags read) (ways-h (Host.lower H)) ∙ session-l s lib args cwd tags read
+
+-- ---- Two ways to run a statement
+
+-- An ending that gives no value is shown as one that gives none.
+shown-none : {S : Type 0} (fa : fx.Answer S) (s : S) (c : ℕ) (e : Ending) → value_of e ≡ none → value_of (world_shown fa s c e).0 ≡ none
+shown-none fa s c (finished (thrown (undef_var_error n (too_new_scope m v)))) h =
+  numbers (numbered fa s v).0 (numbered fa (numbered fa s v).1 c).0
+  where
+    numbers : (x y : Option ℕ) → value_of (too_new_ending n m x y) ≡ none
+    numbers (some a) (some b) = refl
+    numbers (some a) none = refl
+    numbers none y = refl
+shown-none fa s c e h = h
+
+mod _ (Cut : rn.Ended → Type 0) (stops : (x : rn.Ended) → Cut x → (b : Bool) → value_of (ending_at b x) ≡ none) {S : Type 0} (H : Host S) where
+  -- What ending `x` of file `f`'s child `k` leaves to report, from the host's state `t`, at the process's newest version `c`.
+  abbrev pub reports : rn.Ended → File → List Waiting → ℕ → ℕ → S → Out S
+  reports x f ws k c t =
+    end_h H (report_in f ws (world_shown (answer_h H) t c (ending_at (File.broken f) x)).0 k) (world_shown (answer_h H) t c (ending_at (File.broken f) x)).1
+
+  -- A session that ended in a cut: after effects `es` its last act was to report the cut.
+  abbrev pub EndedAt : Out S → Type 0
+  EndedAt o = (x : rn.Ended) × Cut x × (es : List Effect) × (f : File) × (ws : List Waiting) × (k : ℕ) × (c : ℕ) × (t : S) × (o ≡ ahead es (reports x f ws k c t))
+
+  -- The same, or the second ended in a cut.
+  abbrev pub Near : Out S → Out S → Type 0
+  Near o o2 = (o ≡ o2) ⊎ EndedAt o2
+
+  then-ended : (es : List Effect) (s : S) (k : S → Out S) → EndedAt (k (Host.emit H es s).1) → EndedAt (then_h H es s k)
+  then-ended es s k p =
+    let first : List Effect = (Host.emit H es s).0 in
+    let r : Out S = reports p.0 p.3 p.4 p.5 p.6 p.7 in
+    (p.0, p.1, first ++ p.2, p.3, p.4, p.5, p.6, p.7, ap (λ o. ahead first o) p.8 ∙ ap (λ l. (l, r.1)) (sym (append_assoc first p.2 r.0)))
+
+  then-near : (es : List Effect) (s : S) (k k2 : S → Out S) → ((t : S) → Near (k t) (k2 t)) → Near (then_h H es s k) (then_h H es s k2)
+  then-near es s k k2 h = elim (h (Host.emit H es s).1) [
+    | inl e ↦ inl (ap (λ o. ahead (Host.emit H es s).0 o) e)
+    | inr c ↦ inr (then-ended es s k2 c)
+  ]
+
+  cond-near : (b : Bool) (o x y : Out S) → Near x y → Near (cond b o x) (cond b o y)
+  cond-near true o x y h = inl refl
+  cond-near false o x y h = h
+
+  option-near : {A : Type 0} (a : Option A) (o : Out S) (k k2 : A → Out S) → ((x : A) → Near (k x) (k2 x))
+      → Near (elim a [ | none ↦ o | some x ↦ k x ]) (elim a [ | none ↦ o | some x ↦ k2 x ])
+  option-near none o k k2 h = inl refl
+  option-near (some x) o k k2 h = h x
+
+  mod _ (one two : Runs S) (near : (e : a.Expr) (p : Process) (s : S) → (one e p s ≡ two e p s) ⊎ CutStep Cut (two e p s)) where
+    abbrev NearRun : (S → rnw.UntilW S) → (S → rnw.UntilW S) → Type 0
+    NearRun r r2 = (t : S) → (r t ≡ r2 t) ⊎ CutUntil Cut (r2 t).0
+
+    abbrev NearNext : NextH S → NextH S → Type 0
+    NearNext go go2 = (s : S) (f : File) (ws : List Waiting) (r r2 : S → rnw.UntilW S) → NearRun r r2 → Near (go s f ws r) (go2 s f ws r2)
+
+    back-near : (go go2 : NextH S) → NearNext go go2 → (s : S) (w : Waiting) (ws : List Waiting) (v : Value) (q : Process)
+        → Near (back_in_by (ways one) H go s w ws v q) (back_in_by (ways two) H go2 s w ws v q)
+    back-near go go2 h s w ws v q = by (Waiting.pkg w)
+      where
+        on : (one2 : Runs S) → Process → S → rnw.UntilW S
+        on r p t = go_by r true v (Waiting.k w) (Waiting.es w) (Waiting.rest w) p (Host.at H (Waiting.file w) t)
+
+        at : (p : Process) → Near (go s (Waiting.file w) ws (on one p)) (go2 s (Waiting.file w) ws (on two p))
+        at p = h s (Waiting.file w) ws (on one p) (on two p)
+          (λ t. go-near Cut one two near true v (Waiting.k w) (Waiting.es w) (Waiting.rest w) p (Host.at H (Waiting.file w) t))
+
+        missing : List ℕ → Out S
+        missing n = end_h H (report_in (Waiting.file w) ws (finished (thrown (error_exception (not_defined n)))) (Waiting.k w)) s
+
+        by : (o : Option (List ℕ)) → Near
+            (elim o [ | none ↦ go s (Waiting.file w) ws (on one q) | some n ↦ elim (pr.package_module q n) [
+              | some j ↦ go s (Waiting.file w) ws (on one (pr.set_current (Waiting.cur w) q)) | none ↦ missing n ] ])
+            (elim o [ | none ↦ go2 s (Waiting.file w) ws (on two q) | some n ↦ elim (pr.package_module q n) [
+              | some j ↦ go2 s (Waiting.file w) ws (on two (pr.set_current (Waiting.cur w) q)) | none ↦ missing n ] ])
+        by none = at q
+        by (some n) = option-near (pr.package_module q n) (missing n) (λ j. go s (Waiting.file w) ws (on one (pr.set_current (Waiting.cur w) q)))
+          (λ j. go2 s (Waiting.file w) ws (on two (pr.set_current (Waiting.cur w) q))) (λ j. at (pr.set_current (Waiting.cur w) q))
+
+    ended-near : (go go2 : NextH S) → NearNext go go2 → (s : S) (f : File) (ws : List Waiting) (e : Ending) (q : Process) (k : ℕ)
+        → Near (ended_by (ways one) H go s f ws e q k) (ended_by (ways two) H go2 s f ws e q k)
+    ended-near go go2 h s f [] e q k = inl refl
+    ended-near go go2 h s f (w ∷ ws) e q k = option-near (value_of e) (end_h H (report_in f (w ∷ ws) e k) s)
+      (λ v. back_in_by (ways one) H go s w ws v q) (λ v. back_in_by (ways two) H go2 s w ws v q) (λ v. back-near go go2 h s w ws v q)
+
+    entered-near : (go go2 : NextH S) → NearNext go go2 → (s : S) (lib full src : List ℕ) (ws : List Waiting) (p : Process)
+        → Near (entered_by (ways one) H go s lib full src ws p) (entered_by (ways two) H go2 s lib full src ws p)
+    entered-near go go2 h s lib full src ws p =
+      let g : File = record { full = full; sh = full; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+        error = Prepared.error (prepared src); lib = lib } in
+      let on : Runs S → a.Expr → S → rnw.UntilW S = λ r x t. rest_by r true nothing 0 (a.spine (with_file full src x)).1 p (Host.at H g t) in
+      let bad : Out S = end_h H (report_at full full src ws syntax_error (Prepared.error (prepared src))) s in
+      cond-near (leb 1152921504606846976 (length src)) (end_h H (report_at full full src ws too_large none) s)
+        (elim (Prepared.program (prepared src)) [ | none ↦ bad | some x ↦ go s g ws (on one x) ])
+        (elim (Prepared.program (prepared src)) [ | none ↦ bad | some x ↦ go2 s g ws (on two x) ])
+        (option-near (Prepared.program (prepared src)) bad (λ x. go s g ws (on one x)) (λ x. go2 s g ws (on two x))
+          (λ x. h s g ws (on one x) (on two x) (λ t. rest-near Cut one two near true nothing 0 (a.spine (with_file full src x)).1 p (Host.at H g t))))
+
+    served-near : (go go2 : NextH S) → NearNext go go2 → (s : S) (w : Waiting) (ws : List Waiting) (full : List ℕ) (p : Process)
+        → Near (served_by (ways one) H go s w ws full p) (served_by (ways two) H go2 s w ws full p)
+    served-near go go2 h s w ws full p = by (fx.outcome_of (read_request full) (answer_h H s (fx.call (read_request full))).0)
+      where
+        t : S
+        t = (answer_h H s (fx.call (read_request full))).1
+
+        rest : Runs S → NextH S → Outcome → Out S
+        rest r g o = elim o [
+          | thrown x ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (unread (Waiting.pkg w) x))) (Waiting.k w)) t
+          | ok v ↦ elim (str_of v) [
+              | none ↦ end_h H (report_in (Waiting.file w) ws (finished (thrown (refused 100))) (Waiting.k w)) t
+              | some src ↦ entered_by (ways r) H g t (File.lib (Waiting.file w)) full src (w ∷ ws) p
+            ]
+        ]
+
+        by : (o : Outcome) → Near (rest one go o) (rest two go2 o)
+        by (thrown x) = inl refl
+        by (ok v) = option-near (str_of v) (end_h H (report_in (Waiting.file w) ws (finished (thrown (refused 100))) (Waiting.k w)) t)
+          (λ src. entered_by (ways one) H go t (File.lib (Waiting.file w)) full src (w ∷ ws) p)
+          (λ src. entered_by (ways two) H go2 t (File.lib (Waiting.file w)) full src (w ∷ ws) p)
+          (λ src. entered-near go go2 h t (File.lib (Waiting.file w)) full src (w ∷ ws) p)
+
+    until-near : (go go2 : NextH S) → NearNext go go2 → (s : S) (f : File) (ws : List Waiting) (u : rn.Until)
+        → Near (on_until_by (ways one) H go s f ws u) (on_until_by (ways two) H go2 s f ws u)
+    until-near go go2 h s f ws (rn.ran_to x q k) =
+      then-near (effects_of (File.sh f) (File.src f) (Process.trace q)) s
+        (λ t. ended_shown_by (ways one) H go t f ws (ending_at (File.broken f) x) (pr.quiet_p q) k)
+        (λ t. ended_shown_by (ways two) H go2 t f ws (ending_at (File.broken f) x) (pr.quiet_p q) k)
+        (λ t. let e = world_shown (answer_h H) t (st.newest (pr.quiet_p q)) (ending_at (File.broken f) x) in ended-near go go2 h e.1 f ws e.0 (pr.quiet_p q) k)
+    until-near go go2 h s f ws (rn.asks l v k es rest p) =
+      then-near (effects_of (File.sh f) (File.src f) (Process.trace p)) s
+        (λ t. served_by (ways one) H go t (waiting_for f l k es rest p) ws (load_path f l) (load_process l (pr.quiet_p p)))
+        (λ t. served_by (ways two) H go2 t (waiting_for f l k es rest p) ws (load_path f l) (load_process l (pr.quiet_p p)))
+        (λ t. served-near go go2 h t (waiting_for f l k es rest p) ws (load_path f l) (load_process l (pr.quiet_p p)))
+
+    -- A program cut at a statement ends its session there, whatever files wait.
+    until-cut : (go : NextH S) (s : S) (f : File) (ws : List Waiting) (u : rn.Until) → CutUntil Cut u → EndedAt (on_until_by (ways two) H go s f ws u)
+    until-cut go s f ws (rn.asks l v k es rest p) c = absurd c
+    until-cut go s f ws (rn.ran_to x q k) c =
+      then-ended (effects_of (File.sh f) (File.src f) (Process.trace q)) s (λ t. ended_shown_by (ways two) H go t f ws (ending_at (File.broken f) x) (pr.quiet_p q) k) (at ws)
+      where
+        t : S
+        t = (Host.emit H (effects_of (File.sh f) (File.src f) (Process.trace q)) s).1
+
+        c2 : ℕ
+        c2 = st.newest (pr.quiet_p q)
+
+        at : (ws : List Waiting) → EndedAt (ended_shown_by (ways two) H go t f ws (ending_at (File.broken f) x) (pr.quiet_p q) k)
+        at [] = (x, c, [], f, [], k, c2, t, refl)
+        at (w ∷ ws) = (x, c, [], f, w ∷ ws, k, c2, t,
+          rw (shown-none (answer_h H) t c2 (ending_at (File.broken f) x) (stops x c (File.broken f))) refl)
+
+    loaded-cut : (b : ℕ) (s : S) (f : File) (ws : List Waiting) (u : rn.Until) → CutUntil Cut u → EndedAt (loaded_by (ways two) H b s f ws u)
+    loaded-cut zero s f ws u c = until-cut (λ s2 f2 ws2 run. end_h H too_many s2) s f ws u c
+    loaded-cut (suc b) s f ws u c = until-cut (λ s2 f2 ws2 run. loaded_by (ways two) H b (run s2).1 f2 ws2 (run s2).0) s f ws u c
+
+    -- What a run left is taken up alike, if what follows it is.
+    on-near : (b : ℕ) → ((s : S) (f : File) (ws : List Waiting) (u : rn.Until) → Near (loaded_by (ways one) H b s f ws u) (loaded_by (ways two) H b s f ws u))
+        → (f : File) (ws : List Waiting) (x y : rnw.UntilW S) → (x ≡ y) ⊎ CutUntil Cut y.0
+        → Near (loaded_by (ways one) H b x.1 f ws x.0) (loaded_by (ways two) H b y.1 f ws y.0)
+    on-near b h f ws x y (inl e) =
+      subst (λ z. Near (loaded_by (ways one) H b z.1 f ws z.0) (loaded_by (ways two) H b y.1 f ws y.0)) (sym e) (h y.1 f ws y.0)
+    on-near b h f ws x y (inr c) = inr (loaded-cut b y.1 f ws y.0 c)
+
+    loaded-near : (b : ℕ) (s : S) (f : File) (ws : List Waiting) (u : rn.Until) → Near (loaded_by (ways one) H b s f ws u) (loaded_by (ways two) H b s f ws u)
+    loaded-near zero s f ws u = until-near (λ s2 f2 ws2 run. end_h H too_many s2) (λ s2 f2 ws2 run. end_h H too_many s2) (λ s2 f2 ws2 r r2 h. inl refl) s f ws u
+    loaded-near (suc b) s f ws u =
+      until-near (λ s2 f2 ws2 run. loaded_by (ways one) H b (run s2).1 f2 ws2 (run s2).0) (λ s2 f2 ws2 run. loaded_by (ways two) H b (run s2).1 f2 ws2 (run s2).0)
+        (λ s2 f2 ws2 r r2 h. on-near b (loaded-near b) f2 ws2 (r s2) (r2 s2) (h s2)) s f ws u
+
+    ran-near : (s : S) (lib full sh src : List ℕ) → Near (ran_by (ways one) H s lib full sh src) (ran_by (ways two) H s lib full sh src)
+    ran-near s lib full sh src =
+      let g : File = record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+        error = Prepared.error (prepared src); lib = lib } in
+      let on : Runs S → a.Expr → rnw.UntilW S = λ r x. rest_by r true nothing 0 (a.spine (with_file full src x)).1 base_process (Host.at H g s) in
+      let to : Runs S → a.Expr → Out S = λ r x. on_h (loaded_by (ways r) H budget) g [] (on r x) in
+      let bad : Out S = end_h H (report_at full sh src [] syntax_error (Prepared.error (prepared src))) s in
+      cond-near (leb 1152921504606846976 (length src)) (end_h H (report_at full sh src [] too_large none) s)
+        (elim (Prepared.program (prepared src)) [ | none ↦ bad | some x ↦ to one x ]) (elim (Prepared.program (prepared src)) [ | none ↦ bad | some x ↦ to two x ])
+        (option-near (Prepared.program (prepared src)) bad (to one) (to two)
+          (λ x. on-near budget (loaded-near budget) g [] (on one x) (on two x) (rest-near Cut one two near true nothing 0 (a.spine (with_file full src x)).1 base_process (Host.at H g s))))
+
+    pub by-near : (s : S) (lib : List ℕ) (args : List (List ℕ)) (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ))
+        → Near (session_by (ways one) H s lib args cwd tags read) (session_by (ways two) H s lib args cwd tags read)
+    by-near s lib args cwd tags read =
+      let k = file_at args in
+      let run : Runs S → List ℕ → Out S = λ r full. ran_read_by (ways r) H s lib full (shown tags full) read in
+      let find : Runs S → Out S = λ r. elim (resolve cwd (get_or args k [])) [ | none ↦ end_h H (fail (bytes "can't find the working directory")) s | some full ↦ run r full ] in
+      let text : Runs S → Out S = λ r. cond (not (valid_text (get_or args k []))) (end_h H (fail (bytes "the path isn't UTF-8")) s) (find r) in
+      let at : Runs S → Out S = λ r. session_at_by (ways r) H s lib k args cwd tags read in
+      let help_or : Runs S → Out S = λ r. cond (is_help (get_or args 1 [])) (end_h H (Write 1 help ∷ Exit 0 ∷ []) s) (at r) in
+      cond-near (ltb (length args) 1) (end_h H (Exit 2 ∷ []) s) (help_or one) (help_or two)
+        (cond-near (is_help (get_or args 1 [])) (end_h H (Write 1 help ∷ Exit 0 ∷ []) s) (at one) (at two)
+          (cond-near (not (ltb k (length args))) (end_h H (fail usage) s) (text one) (text two)
+            (cond-near (not (valid_text (get_or args k []))) (end_h H (fail (bytes "the path isn't UTF-8")) s) (find one) (find two)
+              (option-near (resolve cwd (get_or args k [])) (end_h H (fail (bytes "can't find the working directory")) s) (run one) (run two)
+                (λ full. option-near read (end_h H (fail (bytes "can't read the file")) s) (λ src. ran_by (ways one) H s lib full (shown tags full) src)
+                  (λ src. ran_by (ways two) H s lib full (shown tags full) src) (λ src. ran-near s lib full (shown tags full) src))))))
+
+  -- **A way to run a statement that always does what lowering's does, or is asked where lowering's is cut,** gives the
+  -- binary's session, or the binary's session ended in that cut: for any file, with any files and packages that it loads.
+  pub session-near : (one : Runs S)
+      → ((e : a.Expr) (p : Process) (s : S) → (one e p s ≡ rnw.run_one_h (Host.lower H) fuel e p s) ⊎ CutStep Cut (rnw.run_one_h (Host.lower H) fuel e p s))
+      → (s : S) (lib : List ℕ) (args : List (List ℕ)) (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ))
+      → Near (session_by (ways one) H s lib args cwd tags read) (session_h H s lib args cwd tags read)
+  session-near one h s lib args cwd tags read =
+    subst (λ o. Near (session_by (ways one) H s lib args cwd tags read) o) (session-h H s lib args cwd tags read)
+      (by-near one (rnw.run_one_h (Host.lower H) fuel) h s lib args cwd tags read)
+
+-- **With no cut it is equality:** a way to run a statement that always does what lowering's does gives the binary's session.
+pub session-same : {S : Type 0} (H : Host S) (one : Runs S)
+    → ((e : a.Expr) (p : Process) (s : S) → one e p s ≡ rnw.run_one_h (Host.lower H) fuel e p s)
+    → (s : S) (lib : List ℕ) (args : List (List ℕ)) (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ))
+    → session_by (ways one) H s lib args cwd tags read ≡ session_h H s lib args cwd tags read
+session-same {S} H one h s lib args cwd tags read =
+  elim (session-near (λ x. ⊥) (λ x c. absurd c) H one (λ e p t. inl (h e p t)) s lib args cwd tags read) [ | inl e ↦ e | inr c ↦ absurd c.1 ]
+
+-- The evaluator's limits end a program without a value.
+pub limits-stop : (x : rn.Ended) → Limited x → (b : Bool) → value_of (ending_at b x) ≡ none
+limits-stop rn.ran_out c true = refl
+limits-stop rn.ran_out c false = refl
+limits-stop (rn.ran (thrown y)) (inl e) true = rw e refl
+limits-stop (rn.ran (thrown y)) (inl e) false = rw e refl
+limits-stop (rn.ran (thrown y)) (inr e) true = rw e refl
+limits-stop (rn.ran (thrown y)) (inr e) false = rw e refl
+limits-stop (rn.ran (ok v)) c b = absurd c
+limits-stop (rn.lowering_error x) c b = absurd c
+
+-- **Cut at the evaluator's limits,** fuel or call depth.
+pub session-limits : {S : Type 0} (H : Host S) (one : Runs S)
+    → ((e : a.Expr) (p : Process) (s : S) → (one e p s ≡ rnw.run_one_h (Host.lower H) fuel e p s) ⊎ CutStep Limited (rnw.run_one_h (Host.lower H) fuel e p s))
+    → (s : S) (lib : List ℕ) (args : List (List ℕ)) (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ))
+    → Near Limited limits-stop H (session_by (ways one) H s lib args cwd tags read) (session_h H s lib args cwd tags read)
+session-limits H one h s lib args cwd tags read = session-near Limited limits-stop H one h s lib args cwd tags read

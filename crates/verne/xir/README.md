@@ -72,8 +72,8 @@ code back), `codes_of-noted_all` (the code beside them is `embed_all`'s), `noted
 are on the methods that lack the argument, and on no other), `written-given` and `written-defaulting` (never on the one
 with the body as written) and `notes_at-append`.
 
-A parameter that a program names like one of lowering's own slots, as in `f(var"#self#")`, misleads `positional`, and
-a claim can then be on the wrong method of that definition or on none.
+`positional` finds a keyword body's and a sorter's function by lowering's names for these slots, which start with the byte
+255. No parameter of a program has such a name, so `f(var"#self#"; k = 1)` doesn't mislead it (#3712).
 
 ### Exported lemmas (`lemmas/Embed.antt`, #1691)
 
