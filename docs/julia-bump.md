@@ -41,8 +41,8 @@ bump, most rows are already there.
    - the diffs of the tables, where a name or method that went away may be one that a spec names.
 
    Commit first, so that the diffs are against a known state. Tried both ways between rc1 and rc2 on 2027-01-01: no
-   block was gone, three pins of the small prelude moved by a line, and every table was made again; 19 minutes
-   one way and 16 the other, and back at rc2 every file was as it had been.
+   block was gone, three pins of the small prelude moved by a line, and every table was made again. It took about
+   20 minutes each way, and back at rc2 every file was as it had been.
 
    The tables among them that most often change:
    - the builtins table (`tools/julia/builtin_types.jl`);
