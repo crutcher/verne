@@ -907,6 +907,17 @@ means; its clause `means` states it.
 
 cli's `never_binds` is this from Base's process, through the binary's foreign binding.
 
+## Exported lemmas (`lemmas/StatementsBy.antt`, #4418)
+
+`RunWith`'s chain with each statement at top level run by a given function `one` in the place of `run_one_h`. cli's
+`lemmas/SessionBy.antt` takes it to whole programs.
+
+| Name | Says |
+|---|---|
+| `rest-h`, `go-h` | Run by `run_one_h`, it is `RunWith`'s chain. |
+| `rest-near`, `go-near` | **Two functions that give the same for every statement, or the second is cut there, give the same chain, or the second chain is cut.** What counts as a cut is a parameter, an ending of a statement. |
+| `Limited` | The evaluator's two limits, fuel and call depth, as such a parameter. A refusal isn't among them. |
+
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
 ADR 0008 makes closure names Exact: `f = x -> x; println(f)` prints `#1` on rc1, as a file and under
