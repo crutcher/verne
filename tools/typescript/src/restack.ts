@@ -17,7 +17,7 @@
  * merge base, as plain `git rebase BASE`.
  *
  * Conflicts: rerere replays resolutions git has seen before, and files marked `merge=rows` in
- * `.gitattributes` are resolved where both sides only added rows (`rowmerge.ts`). Each conflict left is
+ * `.gitattributes` are resolved where both sides only added rows, or table rows merge one by one (`rowmerge.ts`). Each conflict left is
  * printed as its three sides (upstream, the base before, your commit), capped at `--lines` (12) each,
  * with the PRs on BASE that changed the file (for the cross-conflict spill). Edit only those hunks, then
  * `restack.ts --continue`, which refuses while a conflict marker remains.
@@ -117,7 +117,10 @@ function conflicts(e: Env, st: State): boolean {
     const text = existsSync(p) ? readFileSync(p, "utf8") : "";
     if (/merge: rows$/.test(must(e, "check-attr", "merge", "--", f)) && text) {
       const r = resolveMarkers(text);
-      if (r.left === 0 && r.resolved > 0) { writeFileSync(p, r.text); must(e, "add", "--", f); continue; }
+      if (r.left === 0 && r.resolved > 0) {
+        for (const note of r.notes) e.out(`restack: ${f}: ${note}\n`);
+        writeFileSync(p, r.text); must(e, "add", "--", f); continue;
+      }
     }
     if (!text.split("\n").some((l) => MARK.test(l))) { left.push(`${f}: no markers (deleted or binary on one side): resolve with git add or git rm`); continue; }
     const prs = [...new Set(must(e, "log", "--format=%s", st.baseSha, "--not", "ORIG_HEAD", "--", f).match(/\(#\d+\)/g) ?? [])].map((s) => s.slice(1, -1));
