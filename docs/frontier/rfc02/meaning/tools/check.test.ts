@@ -27,4 +27,4 @@ test("nothing behind a link goes", () => {
   made(own); made("other"); link("other", own + "/other"); link("other/eval.contracts", own + "/linked.contracts"); made("whole"); link("whole", own + "-b"); check()
   expect([own, "other", "whole"].map(whole)).toEqual([false, true, true]); expect(here(own, "linked.contracts")).toBe(true); expect(here("whole/lock")).toBe(false)
 })
-test("a copy with -keep stays whole", () => { made(own); made(own + "-keep"); check(); expect([own, own + "-keep"].map(whole)).toEqual([false, true]) })
+test("a copy with -keep stays whole", () => { made(own); made(own + "-b"); made(own + "-keep"); made(own + "-b-keep"); check(); expect([own, own + "-b", own + "-keep", own + "-b-keep"].map(whole)).toEqual([false, false, true, true]) })

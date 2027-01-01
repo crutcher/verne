@@ -14,7 +14,7 @@ an error at once. It is a trial and no verdict: that is `bazel build //crates/ve
 
 Each checkout has one folder for what the checks make, and a check waits for the one that runs there. Two at once need two checkouts, or SIDE=b for a second folder.
 A folder in which nothing has changed for 12 hours loses its compiled files (*.contracts over 1 MB, *.oantt) when the next check starts; logs stay. A copy that
-should stay whole gets the folder's name with -keep behind it. So after a night the crates above take Bazel's contracts again until the crate below is checked here.
+should stay whole gets the folder's name with -keep at its end. So after a night the crates above take Bazel's contracts again until the crate below is checked here.
 Each check says which ones it took.
 
 Environment: NAME (goes into the log's name, to keep the logs of several attempts), SIDE, THREADS (default 6), LINES (default 60),
@@ -67,7 +67,7 @@ def clean(folder):
 
 held = locked(out, True)
 for folder in [own, *glob.glob(f'{own}-*')]:
-    if folder.startswith(f'{own}-keep') or os.path.islink(folder):
+    if folder.endswith('-keep') or os.path.islink(folder):
         continue
     other = folder == out or os.path.isdir(folder) and locked(folder, False)
     if other:
