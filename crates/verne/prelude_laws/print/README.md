@@ -2,10 +2,11 @@
 
 Writes the three lemma files of [`prelude_laws`](../README.md) that the build makes (#4420). It parses and runs Base's own source
 with `lower`'s compiled code, as `base_source::base_process` does, and prints the values as AnTT text, each with the proof by
-which the checker computes it again.
+which the checker computes it again. It also writes the same process as bytes, with their proof, for [`stored`](../../stored/README.md).
 
-- `src/main.rt` writes the modules: `files`, `runs` and `prelude`.
+- `src/main.rt` writes the modules: `files`, `runs` and `prelude`; and for `stored`: `bytes`, `tables`, `reads` and `answers`.
 - `src/printed.rt` prints a value: an expression, a type, lowered code, a process. Each type has one line for each constructor.
+- `src/stored.rt` writes a value of a process as bytes, as `stored/src/read.rt` reads them.
 
 ## Running it
 
@@ -17,9 +18,9 @@ echo runs | bazel-bin/crates/verne/prelude_laws/print/prelude_print_unproved
 ```
 
 The build runs it by itself (`../BUILD.bazel`). If it can't, it ends with 1 and a line that says why: which file doesn't parse,
-throws (and what), has a statement that doesn't lower or runs out of fuel, or which type `src/printed.rt` has no line for.
+throws (and what), has a statement that doesn't lower or runs out of fuel, or which type `src/printed.rt` or `src/stored.rt` has no line for.
 
-**When a type of `ast`, `ir`, `types` or `eval`'s process changes,** `src/printed.rt` changes with it. A new variant of an
+**When a type of `ast`, `ir`, `types` or `eval`'s process changes,** `src/printed.rt` and `src/stored.rt` change with it, and `stored`'s readers. A new variant of an
 enum either stops this build or gives the message above; a new field is a proof that no longer checks.
 
 ## How it is checked

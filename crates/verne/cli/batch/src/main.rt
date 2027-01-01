@@ -1,0 +1,515 @@
+//! `batch_unproved < PATHS`: many programs in one process, which makes Base's process once and copies it for each
+//! (#3230), for counts over thousands of programs. Each line of standard input is `m PATH` or `r PATH` (the
+//! evaluator); each answer is `CODE OUT ERR\n` and the program's OUT bytes of stdout and ERR of stderr. Its effects
+//! are the session's, as `verne`'s with `VERNE_DEV=1`; no proof says that it does what `verne` does.
+
+use base::values::{Exception, Outcome};
+use cli::Ending;
+use cli::session::{asked_file, file_reply, open_from, root_of, stage_heap, step_heeded, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
+use eval::foreign::Region;
+use platform::Reference;
+use refusal_registry::REGISTRY_TSV;
+use semantics::profile::{Platform, Root};
+use show::{Show, Text};
+use std::env;
+use std::ffi::RefOsStr;
+use std::fs;
+use std::io;
+use std::os::linux::exit_group;
+use std::os::unix::fs::MetadataExt;
+use std::path::RefPath;
+use std::thread;
+
+/// What Julia's `contractuser` finds walking `path`'s prefixes (#487, `cli::paths::shown`): one tag for
+/// each `/` after the first byte, for the prefix before it, `~` when the prefix is the home directory
+/// (the same device and inode as `HOME`) and empty when it isn't. The walk stops at the first prefix
+/// that doesn't exist, and at the home directory; there are no tags when `HOME` is unset, empty, or
+/// doesn't exist. (Julia then asks `/etc/passwd`, and also writes another user's home as `~name`:
+/// #572.)
+#[never_panics]
+#[unconfined]
+fn home_tags(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut tags: Vec<Vec<u8>> = Vec::new();
+    let Some(home) = env::var_os("HOME") else {
+        return tags
+    };
+    if home.is_empty() {
+        return tags;
+    }
+    let Ok(home_status) = fs::metadata(RefPath::new(home.as_os_str())) else {
+        return tags
+    };
+    let mut i: usize = 1;
+    while i < path.len() {
+        if path[i] == 47 {
+            let prefix = path.split_at(i).0;
+            let Ok(status) = fs::metadata(RefPath::new(RefOsStr::from_bytes(prefix))) else {
+                return tags
+            };
+            if status.dev() == home_status.dev() && status.ino() == home_status.ino() {
+                tags.push(b"~".to_vec());
+                return tags;
+            }
+            tags.push(Vec::new());
+        }
+        i += 1;
+    }
+    tags
+}
+
+/// The binding that performs a session's effects (#921): each write as soon as the session tells it, and
+/// the exit status kept for `main`. A program's write that fails is the reply (`reply`), which the program
+/// throws as `IOError` (#3370 item 4). A write of the session's own, such as the report, that fails ends
+/// the process at once with status 1, as no later output can follow it. In development mode (`dev`, #2879) it
+/// also keeps the last write to stderr, which at a failure is the report: the session writes a report
+/// whole, just before the exit status; and the exception a run ended in, as the session tells its binding
+/// (`ended`), shown as Verne holds it.
+#[derive(Drop)]
+struct Writes {
+    code: u8,
+    dev: bool,
+    report: Vec<u8>,
+    thrown: Option<Vec<u8>>,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+impl Teller for Writes {
+    ghost Told = { ⊤ };
+
+    ghost told = { λ _. tt };
+
+    ghost tell_one = { λ _ _. tt };
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn tell(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Write(file, bytes) => {
+                    if file == 2 { self.err.extend_from_slice(&bytes) } else { self.out.extend_from_slice(&bytes) }
+                    if self.dev && file == 2 {
+                        self.report = bytes;
+                    }
+                }
+                Effect::Exit(code) => self.code = code,
+            }
+        }
+    }
+
+    /// A run's write performed as it is made (#3370 item 4): a failure is the reply, the libuv word of the
+    /// OS's error number (`EPIPE`: 4294967264, rc2's `-32`), which the run throws as `IOError` where the
+    /// write was made. That the reply is the OS's is accepted by inspection: the binding has no model.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32> {
+        for effect in effects {
+            match effect {
+                Effect::Write(file, bytes) => {
+                    if file == 2 { self.err.extend_from_slice(&bytes) } else { self.out.extend_from_slice(&bytes) }
+                    if self.dev && file == 2 {
+                        self.report = bytes;
+                    }
+                }
+                Effect::Exit(code) => self.code = code,
+            }
+        }
+        None
+    }
+
+    #[partial]
+    #[never_panics]
+    fn ended(&mut self, ending: &Ending) {
+        if self.dev {
+            if let Ending::Ran(Outcome::Thrown(x)) = ending {
+                self.thrown = Some(shown(x));
+            }
+        }
+    }
+}
+
+/// The binding that serves the file a stage asks for (#2355, ADR 0002; `asked_file`): the file's bytes,
+/// read here, or the error number the read failed with; none when it asks for none. It allocates by counting
+/// from `next`, the heap's length where the stage goes on (`stage_heap`, #2881), and numbers addresses from `regions`,
+/// those that the run's addresses name so far (#4000). The session's proofs
+/// hold for any reply; that this one is the file's is accepted by inspection. `perform` wraps it in
+/// `Hosted` (#2481), which sends every other foreign call to the profile's platform's binding (`binding`).
+#[partial]
+#[never_panics]
+#[unconfined]
+fn serving(asked: Option<Vec<u8>>, next: usize, regions: Vec<Region>) -> Supplied {
+    match asked {
+        None => Supplied { reply: None, next, regions },
+        Some(path) => match fs::read(RefPath::new(RefOsStr::from_bytes(&path))) {
+            Ok(bytes) => Supplied { reply: Some(file_reply(&path, Some(bytes), 0)), next, regions },
+            Err(e) => {
+                let errno: u32 = match e.raw_os_error() {
+                    Some(n) => if n > 0 { n as u32 } else { 0 },
+                    None => 0,
+                };
+                Supplied { reply: Some(file_reply(&path, None, errno)), next, regions }
+            }
+        },
+    }
+}
+
+/// The binding of the platform a run answers as (ADR 0010, #2481): the `cli` profile's `platform`, whose
+/// foreign calls are answered with the OS host part (no capability entry is bound yet, so it is empty).
+#[never_panics]
+fn binding(p: Platform) -> Reference {
+    match p {
+        Platform::Reference => Reference { next: 0, regions: Vec::new() },
+    }
+}
+
+/// Performs a session's effects to its exit status, each as soon as `step_heeded` tells it, through
+/// `Writes`, the binary's binding (#921), whose replies the program heeds (#3370 item 4). Which binding a host gives a run is its choice of effect mode (#2415):
+/// this one performs each effect as told; the drivers and tests keep them (the collecting binding,
+/// `step`). The effects are the same either way. Before each step, a file the session asks for is read
+/// (`serving`). The regions that the run's addresses name go from one step to the next (#4000): an address stays the
+/// same cell's through all commands and included files. It loops for as long as the program runs, which may be for ever.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn perform(first: Stage, dev: bool) -> Writes {
+    let mut writes = Writes { code: 0, dev, report: Vec::new(), thrown: None, out: Vec::new(), err: Vec::new() };
+    let mut next = Some(first);
+    let mut regions: Vec<Region> = Vec::new();
+    while let Some(stage) = next {
+        let mut host = Hosted { files: serving(asked_file(&stage), stage_heap(&stage), std::mem::take(&mut regions)), platform: binding(semantics::profile::cli().platform) };
+        let (w, rest) = step_heeded(stage, writes, &mut host);
+        writes = w;
+        regions = std::mem::take(&mut host.files.regions);
+        next = rest;
+    }
+    writes
+}
+
+/// An exception as Verne holds it (`Exception`'s `Show`): its variant, with its payload, on one line (a
+/// newline in a message is written `\n`).
+#[partial]
+#[never_panics]
+fn shown(x: &Exception) -> Vec<u8> {
+    let mut t = Text::new();
+    x.show(&mut t);
+    let mut out: Vec<u8> = Vec::new();
+    for &b in t.bytes() {
+        if b == 10 {
+            out.extend_from_slice(b"\\n");
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Whether the development mode is on (#2879): `VERNE_DEV` is `1`.
+#[never_panics]
+#[unconfined]
+fn dev_mode() -> bool {
+    let Some(v) = env::var_os("VERNE_DEV") else {
+        return false
+    };
+    let b = v.as_os_str().as_bytes();
+    b.len() == 1 && b.starts_with(b"1")
+}
+
+/// What follows the first occurrence of `needle` in `hay`, if it occurs.
+#[never_panics]
+fn after(hay: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
+    let mut i: usize = 0;
+    while i < hay.len() {
+        if let Some((_, rest)) = hay.split_at_checked(i) {
+            if rest.starts_with(needle) {
+                if let Some((_, tail)) = rest.split_at_checked(needle.len()) {
+                    return Some(tail.to_vec());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The number that `bytes` starts with, in decimal, if it starts with a digit and it fits.
+#[never_panics]
+fn decimal(bytes: &[u8]) -> Option<u64> {
+    let mut n: u64 = 0;
+    let mut seen = false;
+    for &b in bytes {
+        if b < 48 || b > 57 {
+            break;
+        }
+        let Some(m) = n.checked_mul(10) else {
+            return None
+        };
+        let Some(a) = m.checked_add((b - 48) as u64) else {
+            return None
+        };
+        n = a;
+        seen = true;
+    }
+    if seen {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// A row of `tests/refusals/registry.tsv` (#2544): a refusal code's name, the crate and function that
+/// throw it, the issues whose work lifts it, and what it refuses.
+#[derive(Drop)]
+struct Row {
+    name: Vec<u8>,
+    krate: Vec<u8>,
+    function: Vec<u8>,
+    issues: Vec<u8>,
+    what: Vec<u8>,
+}
+
+/// The registry's row for refusal code `code`, if it has one.
+#[never_panics]
+#[unconfined]
+fn registry_row(code: u64) -> Option<Row> {
+    for line in REGISTRY_TSV.split(|b: &u8| *b == 10) {
+        let mut f = line.split(|b: &u8| *b == 9);
+        let (Some(c), Some(name), Some(krate), Some(function), Some(issues), Some(what)) = (f.next(), f.next(), f.next(), f.next(), f.next(), f.next()) else {
+            continue
+        };
+        if decimal(c) == Some(code) {
+            return Some(Row { name: name.to_vec(), krate: krate.to_vec(), function: function.to_vec(), issues: issues.to_vec(), what: what.to_vec() });
+        }
+    }
+    None
+}
+
+/// The bytes of `text` before its first `stop`, or all of it.
+#[never_panics]
+fn until(text: &[u8], stop: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &b in text {
+        if b == stop {
+            break;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Line `n` (from 1) of `src`, if it has one.
+#[never_panics]
+fn line_of(src: &[u8], n: u64) -> Option<Vec<u8>> {
+    let mut left = n;
+    for line in src.split(|b: &u8| *b == 10) {
+        if left == 0 {
+            return None;
+        }
+        if left == 1 {
+            return Some(line.to_vec());
+        }
+        left -= 1;
+    }
+    None
+}
+
+/// The first line of the statement at `FILE:LINE` (an `in expression starting at`'s), read from its file:
+/// `~` is the home directory, as the report writes it (#487).
+#[partial]
+#[never_panics]
+#[unconfined]
+fn statement_at(place: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = place.rsplitn(2, |b: &u8| *b == 58);
+    let Some(line) = parts.next() else {
+        return None
+    };
+    let Some(file) = parts.next() else {
+        return None
+    };
+    let Some(n) = decimal(line) else {
+        return None
+    };
+    let mut path: Vec<u8> = Vec::new();
+    match file.split_at_checked(2) {
+        Some((tilde, rest)) if tilde.starts_with(b"~/") => {
+            let Some(home) = env::var_os("HOME") else {
+                return None
+            };
+            path.extend_from_slice(home.as_os_str().as_bytes());
+            path.push(47);
+            path.extend_from_slice(rest);
+        }
+        _ => path.extend_from_slice(file),
+    }
+    let Ok(src) = fs::read(RefPath::new(RefOsStr::from_bytes(&path))) else {
+        return None
+    };
+    line_of(&src, n)
+}
+
+/// The development mode's lines (#2879), after a failed run's `report`, run by `evaluator`: the evaluator,
+/// the exception it ended in as Verne holds it (`thrown`, if it ended in one), a refusal's code with its
+/// registry row, and where the report says the run stopped, with that statement's first line.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn dev_note(report: &[u8], evaluator: &[u8], thrown: &Option<Vec<u8>>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"verne dev: evaluator: ");
+    out.extend_from_slice(evaluator);
+    out.push(10);
+    if let Some(x) = thrown {
+        out.extend_from_slice(b"verne dev: exception: ");
+        out.extend_from_slice(x);
+        out.push(10);
+    }
+    if let Some(rest) = after(report, b"not supported by verne yet [R") {
+        if let Some(code) = decimal(&rest) {
+            out.extend_from_slice(b"verne dev: refusal R");
+            out.extend_from_slice(&until(&rest, 93));
+            match registry_row(code) {
+                Some(row) => {
+                    out.push(32);
+                    out.extend_from_slice(&row.name);
+                    out.extend_from_slice(b" (");
+                    out.extend_from_slice(&row.function);
+                    out.extend_from_slice(b" in ");
+                    out.extend_from_slice(&row.krate);
+                    out.extend_from_slice(b"; lifted by ");
+                    out.extend_from_slice(&row.issues);
+                    out.extend_from_slice(b"): ");
+                    out.extend_from_slice(&row.what);
+                }
+                None => out.extend_from_slice(b", not in tests/refusals/registry.tsv"),
+            }
+            out.push(10);
+        }
+    } else if let Some(rest) = after(report, b"not supported by verne yet") {
+        if rest.starts_with(b":") {
+            out.extend_from_slice(b"verne dev: refusal with no code: a foreign call or global that Verne's environment doesn't bind (#2473)");
+        } else {
+            out.extend_from_slice(b"verne dev: refusal with no code: a bare `Unsupported` (#2544)");
+        }
+        out.push(10);
+    }
+    if let Some(rest) = after(report, b"in expression starting at ") {
+        let place = until(&rest, 10);
+        out.extend_from_slice(b"verne dev: at ");
+        out.extend_from_slice(&place);
+        if let Some(text) = statement_at(&place) {
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(&text);
+        }
+        out.push(10);
+    }
+    out
+}
+
+/// Where the pinned stdlib is in a Bazel runfiles tree (#2967): `//bazel/julia:stdlib`, which
+/// `//crates/verne/cli/verne:verne_lib` carries.
+const RUNFILES_STDLIB: &[u8] = b"/_main/bazel/julia/stdlib";
+
+/// Whether `path` names a directory.
+#[never_panics]
+#[unconfined]
+fn is_dir(path: &[u8]) -> bool {
+    match fs::metadata(RefPath::new(RefOsStr::from_bytes(path))) {
+        Ok(status) => status.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// The stdlib directory the program's `using`s load packages from (#2355, layer 6b; #2967): `VERNE_STDLIB`,
+/// else the pinned stdlib in Bazel's runfiles, the first that is a directory of `RUNFILES_DIR`'s tree (under
+/// `bazel run` and in tests) and the tree beside the binary as it was run, `ARGV0.runfiles` (a `bazel-bin`
+/// binary run by its path; a relative `ARGV0` is made absolute by `cwd`). Else none, and every package is
+/// refused as before. A binary found through `PATH` has a bare name for `ARGV0`, so it needs `VERNE_STDLIB`.
+#[never_panics]
+#[unconfined]
+fn stdlib_dir(args: &[Vec<u8>], cwd: &Option<Vec<u8>>) -> Vec<u8> {
+    if let Some(dir) = env::var_bytes(b"VERNE_STDLIB") {
+        return dir.to_vec();
+    }
+    if let Some(dir) = env::var_bytes(b"RUNFILES_DIR") {
+        let mut lib = dir.to_vec();
+        lib.extend_from_slice(RUNFILES_STDLIB);
+        if is_dir(&lib) {
+            return lib;
+        }
+    }
+    let Some(argv0) = args.first() else {
+        return Vec::new()
+    };
+    let mut lib: Vec<u8> = Vec::new();
+    if argv0.first() != Some(&b'/') {
+        let Some(dir) = cwd else {
+            return Vec::new()
+        };
+        lib.extend_from_slice(dir);
+        lib.push(b'/');
+    }
+    lib.extend_from_slice(argv0);
+    lib.extend_from_slice(b".runfiles");
+    lib.extend_from_slice(RUNFILES_STDLIB);
+    if is_dir(&lib) {
+        lib
+    } else {
+        Vec::new()
+    }
+}
+
+/// One program: its answer's bytes.
+fn one(lib: &[u8], cwd: &Option<Vec<u8>>, base: eval::process::Process, machine: bool, path: &[u8]) -> Vec<u8> {
+    let (read, tags): (Option<Vec<u8>>, Vec<Vec<u8>>) = match fs::read(RefPath::new(RefOsStr::from_bytes(path))) {
+        Ok(src) => (Some(src), home_tags(path)),
+        Err(_) => (None, home_tags(path)),
+    };
+    let root = if machine { Root::Machine } else { Root::Recursion };
+    let evaluator: &[u8] = if machine { b"machine" } else { b"recursion" };
+    let mut w = perform(open_from(base, root, lib, path, cwd, &tags, &read), true);
+    if w.code != 0 {
+        let note = dev_note(&w.report, evaluator, &w.thrown);
+        w.err.extend_from_slice(&note);
+    }
+    let mut t = Text::new();
+    (w.code as u64).show(&mut t);
+    t.push(b" ");
+    (w.out.len() as u64).show(&mut t);
+    t.push(b" ");
+    (w.err.len() as u64).show(&mut t);
+    t.push(b"\n");
+    let mut out = t.bytes().to_vec();
+    out.extend_from_slice(&w.out);
+    out.extend_from_slice(&w.err);
+    out
+}
+
+fn main() -> u8 {
+    let args = show::arguments();
+    let cwd: Option<Vec<u8>> = match env::current_dir() {
+        Ok(dir) => Some(dir.as_path().as_os_str().as_bytes().to_vec()),
+        Err(_) => None,
+    };
+    let lib = stdlib_dir(&args, &cwd);
+    let base = cli::base_process();
+    let Some(asked) = driver::read_all() else {
+        return 1;
+    };
+    for (a, b) in driver::lines(&asked) {
+        let line = &asked[a..b];
+        if line.len() < 3 {
+            continue;
+        }
+        let machine = line[0] == 109;
+        let path = line[2..].to_vec();
+        let copy = base.clone();
+        let lib2 = lib.clone();
+        let cwd2 = cwd.clone();
+        let (out, _) = thread::join_with_stack(1 << 30, move || one(&lib2, &cwd2, copy, machine, &path), || ());
+        if io::write_all(1, &out).is_err() {
+            exit_group(1);
+        }
+    }
+    0
+}

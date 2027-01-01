@@ -47,7 +47,7 @@ needs a step for each branch: `CheckedAddBase`.
 | [`Clamp`](lemmas/Clamp.antt), [`Sort3`](lemmas/Sort3.antt) | `clamp-program` and `clamp-is` of `myclamp`; `sort3-program` and `sort3-is` of `sort3`: two small programs, with what they return for every three `Int64`s (#4423). |
 | [`Trial`](lemmas/Trial.antt) | Trial division as numbers and as `Int64`s' words: `prime-is` says what `prime` is, `free-all` that divisors up to the square root are enough, `stop` where `d * d <= n` stops although `d * d` wraps. |
 | [`Prime`](lemmas/Prime.antt), [`PrimeQuotient`](lemmas/PrimeQuotient.antt), [`Prime32`](lemmas/Prime32.antt) | Three programs with a loop (#4423): `isprime-program` of `isprime`, with `d * d <= n` and with `d <= n ÷ d`, for every `Int64`; and `wrong`, that with an `Int32` counter the first is wrong for `typemax(Int32)`. |
-| [`Builtins`](lemmas/Builtins.antt) | `+`, `-`, `*`, `÷`, `%`, `==`, `<`, `!` and a pair, `<=`, and a range's length and elements as laws of calls (`lower`'s `Calls`), for every process, program and version. `operator` proves such a law from the operator's own outcome. |
+| [`Builtins`](lemmas/Builtins.antt) | `+`, `-`, `*`, `÷`, `%`, `==`, `<`, `!` and a pair, `<=`, and a range's length and elements, as laws of calls (`lower`'s `Calls`), for every process, program and version. `operator` proves such a law from the operator's own outcome. |
 | [`BaseCalls`](lemmas/BaseCalls.antt) | The bodies of Base's `x != y` and `x > y`, wherever `==`, `!` and `<` are Verne's. |
 | [`Straight`](lemmas/Straight.antt) | `straight`: a function's law from one script, if its body has no loop. `gives-call`: from a function's law to `Program.Gives`. |
 | [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
@@ -68,8 +68,8 @@ What grows with Base:
 - **Three proofs that read all of Base:** `finishes` (`Base.Sys` and the seal), `splits`, and `BaseMethods`' `names-no-main`.
   The largest is `finishes`: 4.2 of the 50 million steps a declaration may take with 19 files, 4.4 with 29. Measure it again
   when Base has grown much.
-- **The text.** Each group's process is printed whole, so the files grow with the square of the number of groups: 1.2 MB with 19
-  files, 2.1 MB with 29.
+- **The text.** Each part of a process is printed once, and a group's process names the parts that it shares with earlier ones, so the
+  files grow with what the groups add.
 
 A law's own run grows only by the search among the methods of the functions that it calls.
 
@@ -92,6 +92,8 @@ the run, and one that says in the order of the numbers what the result is.
 | `modpow(b, e, m)` | For `b, e >= 0` and `m` from 1 to `3037000500`, `b ^ e % m`; for the next `m`, an example where it is wrong. | `modpow-program`, `wrong` | `>` |
 | `mylcm(a, b)`, as `a * b ÷ mygcd(a, b)` | For `a, b >= 0`, not both 0, the least common multiple if `a * b` is an `Int64`; an example where it isn't. | `lcm-program`, `lcm-is`, `wrong` | `!=` |
 | `mylcm2(a, b)`, as `a ÷ mygcd(a, b) * b` | For `a, b >= 0`, not both 0, the least common multiple if that is an `Int64`. | `lcm2-program` | `!=` |
+| `fact(n)` and `fib(n)`, which call themselves | From 0 on, as long as `n + 1` calls may be open at once: `n!` and Fibonacci's number `n`, wrapped; right up to 20 and up to 92. | `Recursive.fact-right`, `fib-right`, `fact-program`, `fib-program`, `fac-too-large`, `fibs-too-large` | none |
+| `oddnumber(n)`, `average(a, b)`, `average2(a, b)`, `sumto(n)`, `sumto2(n)` | `n % 2 == 1`, `(a + b) ÷ 2`, `a + (b - a) ÷ 2`, `n * (n + 1) ÷ 2` and its repair, from 0 on, with the whole range where each is wrong. | `Formulas.oddnumber-program`, `oddnumber-negative` and so on | none |
 | `search(a:z, x)`, binary search in a range, and `search2`, with the middle `lo + (hi - lo) ÷ 2` | From 0 on: the position of `x`, or 0, for fewer than 2^62 elements, and for at most 2^63 - 2; a `BoundsError` for one search at the next length. | `Search.search-program`, `Search.wrong`, `Searches.search-program`, `Searches.wrong` | none |
 | `addfrac(a, b, c, d)`, `mulfrac(a, b, c, d)` | From 0 on, with `b` and `d` not 0: the sum and the product of `a/b` and `c/d` in lowest terms, if the two products that `reduced` gets are `Int64`s; an example where they aren't. | `addfrac-program`, `mulfrac-program`, `lowest-is`, `wrong` | `!=` |
 | `totient(n)`, whose loop calls `mygcd` | For `n` from 0 to `typemax(Int) - 1`, how many of 1 to `n` have no common divisor but 1 with `n`. | `totient-program` | `!=` |
@@ -123,5 +125,6 @@ process (`lower`'s `Calls`): `Euclid` has `mygcd`'s, and `Fractions` uses it.
 ## How it is checked
 
 Everything here is proved. The program that writes the three files is unproved and checked by them; its own tests are in
-[`print`](print/README.md). That `P` is what the binary starts from is `lower`'s `base_process` contract; that Base's text is
+[`print`](print/README.md). That `P` is `lower`'s `base_process` is `base-is`; that the binary starts from
+it is the contract of [`stored`](../stored/README.md)'s `base_process`, which reads it from bytes. That Base's text is
 Julia's is checked by the pins of `lower/prelude`. The two texts in `HashPrelude` and `GcdPrelude` aren't the prelude's own.

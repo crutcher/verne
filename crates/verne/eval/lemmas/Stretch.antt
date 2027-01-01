@@ -1,0 +1,388 @@
+-- What a stretch of turns made ahead rests on (`src/stretch.rt`): the names it has read and the calls it has looked up stay as they
+-- are while the process does, a statement's step from its operands' values, and a turn from its statement's step.
+--
+-- - `Helds`, `Knowns`: what is remembered, and that it holds; `held-more`, `known-more`: one more.
+-- - `Reads`, `reads-traverse`: a call's arguments.
+-- - `Calls`, `named-op`, `value-op`, `value-method`, `base-method`: a call, by what its callee is.
+-- - `Does`, `does-…`: a statement; `quiet-turn`: the turn.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌+◌, ◌^◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, take, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Outcome, ok, thrown, function, bool
+from Rattle.ir.specs use Operand, Module, global, main, base, core, user, literal, slot, ssa, Stmt, Target, Rhs, atom, assign, goto, gotoifnot, ret, newvar,
+    call, to_slot, to_global, rhs_atom, rhs_call
+from Rattle.xir.specs use julia
+from Rattle.eval.specs.Code use Code
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Monad use Step, MS, traverse
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Ops as ops
+from Rattle.eval.specs.EvalIr use weight, Machine, Frame, State, frame_at, Called, ready, enter, asked, read, read_in, read_m, read_base, trace_m, heard, Moved, as_moved, returned_to, Result, decl_of, unheld_base, s_user_call, has_bodies, body_at, code_at,
+    stmt_at, s_call_with, s_builtin, s_base, s_fn, entry_frame, args_for, prog_bodies, SControl, s_call, s_ask, plain, s_step, moved, move_plain, going, Dest, to_ssa,
+    to_place, put_slot, put_value, Suspended, suspend, is_kwcall, is_apply_iterate, is_apply_type, is_where_op, is_declare_op, by_name, Control, next, jump, returned
+from Rattle.types.specs use find
+from Rattle.types.types use Node, Nominal, Tuple
+from Rattle.types.specs.Normal use any_of
+from Rattle.types.specs.Nodes use is_bottom
+use Rattle.types.specs.Typeof as t
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.eval.specs.Stretch use handles, tagged_type, Held, Pin, tag, tagged, Did, put, set_slot, go_next, go_to, give, into, control_of, leaves
+from Rattle.eval.specs.Lemmas.Pinned use Pins, pinned
+from Rattle.eval.specs.Lemmas.Shortcut use Silent
+from Rattle.eval.specs.Lemmas.SilentTurns use silent-more, silent-lighter
+from Rattle.eval.specs.Lemmas.Quiet use Answered, clean
+
+-- ---- What is remembered
+
+-- Reading a global is reading it by its module, whatever the code.
+pub read-in : (ci : Code) (g : Module) (n : List ℕ) (m : Machine) → read ci (global g n) m ≡ read_in g (frame_at m) n (Machine.process m)
+read-in ci main n m = refl
+read-in ci base n m = refl
+read-in ci core n m = refl
+read-in ci (user k) n m = refl
+
+abbrev pub Helds : pr.Process → ℕ → List Held → Type 0
+Helds p w [] = Unit {0}
+Helds p w (h ∷ hs) = (read_in (Held.of h) w (Held.name h) p ≡ ok (Held.val h)) × Helds p w hs
+
+pub held-more : (p : pr.Process) (w : ℕ) (hs : List Held) (h : Held) → Helds p w hs → read_in (Held.of h) w (Held.name h) p ≡ ok (Held.val h) → Helds p w (hs ++ (h ∷ []))
+held-more p w [] h a e = (e, tt)
+held-more p w (x ∷ xs) h a e = (a.0, held-more p w xs h a.1 e)
+
+abbrev pub Knowns : pr.Process → ℕ → List Pin → Type 0
+Knowns p w [] = Unit {0}
+Knowns p w (k ∷ ks) = Pins p w (Pin.num k) (Pin.own k) (Pin.tags k) (Pin.body k) × Knowns p w ks
+
+pub known-more : (p : pr.Process) (w : ℕ) (ks : List Pin) (k : Pin) → Knowns p w ks → Pins p w (Pin.num k) (Pin.own k) (Pin.tags k) (Pin.body k) → Knowns p w (ks ++ (k ∷ []))
+known-more p w [] k a e = (e, tt)
+known-more p w (x ∷ xs) k a e = (a.0, known-more p w xs k a.1 e)
+
+-- ---- A call's type, looked up in the store
+
+-- A declaration whose node the store has is interned to its handle, and the store stays.
+pub nominal-found : (st : List Node) (k h : ℕ) → find st (Nominal k) ≡ some h → t.nominal st k ≡ (st, some h)
+nominal-found st k h e = rw e refl
+
+pub handles-found : (st : List Node) (k h : ℕ) (ks acc : List ℕ) → find st (Nominal k) ≡ some h → ltb h (2 ^ 32) ≡ true
+  → handles st (k ∷ ks) acc ≡ handles st ks (acc ++ (h ∷ []))
+handles-found st k h ks acc e l = grind only (e, l)
+
+pub type-found : (st : List Node) (ks hs : List ℕ) (ct : ℕ) → handles st ks [] ≡ (st, some hs) → any_of (is_bottom st) hs ≡ false → find st (Tuple hs) ≡ some ct
+  → tagged_type st ks ≡ (st, some ct)
+type-found st ks hs ct e b f = rw (e, b, f) refl
+
+-- ---- A call
+
+-- The operands read as the values.
+abbrev pub Reads : Code → Machine → List Operand → List Value → Type 0
+Reads ci m [] [] = Unit {0}
+Reads ci m [] (v ∷ vs) = ⊥
+Reads ci m (x ∷ xs) [] = ⊥
+Reads ci m (x ∷ xs) (v ∷ vs) = (read ci x m ≡ ok v) × Reads ci m xs vs
+
+pub reads-traverse : (ci : Code) (m : Machine) (xs : List Operand) (vs : List Value) → Reads ci m xs vs → traverse (read_m ci) xs m ≡ (done vs, m)
+reads-traverse ci m [] [] h = refl
+reads-traverse ci m [] (v ∷ vs) h = absurd h
+reads-traverse ci m (x ∷ xs) [] h = absurd h
+reads-traverse ci m (x ∷ xs) (v ∷ vs) h = grind (h.0, reads-traverse ci m xs vs h.1)
+
+-- A call statement's `f(args…)` gives `r`, the machine as it was.
+abbrev pub Calls : Option (List Code) → Code → List Operand → Machine → Called → Type 0
+Calls bs ci xs m r = s_call_with bs ci xs m ≡ (done r, m)
+
+-- The operators a name is called by: Base's, or Core's.
+abbrev pub is_named : Module → Bool
+is_named base = true
+is_named core = true
+is_named other = false
+
+-- Whether a name of Base's isn't one of its two with a way of their own.
+abbrev pub plain_name : List ℕ → Bool
+plain_name n = not (same n (bytes "rethrow") || same n (bytes "kwcall"))
+
+op-plain : (n : List ℕ) → clean n ≡ true → plain_name n ≡ true
+op-plain n h = grind only (h)
+
+mod _ (l : List Code) (ci : Code) (m : Machine) where
+  named-base : (n : List ℕ) (args : List Operand) (vs : List Value) → plain_name n ≡ true → Reads ci m args vs
+    → s_call_with (some l) ci (global base n ∷ args) m ≡ s_builtin (some l) n vs m
+  named-base n args vs h r = grind only (h, reads-traverse ci m args vs r)
+
+  named-core : (n : List ℕ) (args : List Operand) (vs : List Value) → clean n ≡ true → Reads ci m args vs
+    → s_call_with (some l) ci (global core n ∷ args) m ≡ s_builtin (some l) n vs m
+  named-core n args vs h r = grind only (h, reads-traverse ci m args vs r)
+
+  -- An operator called by its name.
+  pub op-by-name : (g : Module) (k : ℕ) (args : List Operand) (vs : List Value) (v : Value) → is_named g ≡ true → Reads ci m args vs → Answered k vs m v
+    → Calls (some l) ci (global g (ops.canon k) ∷ args) m (ready v)
+  op-by-name base k args vs v g r a = named-base (ops.canon k) args vs (op-plain (ops.canon k) a.1) r ∙ a.2 (some l)
+  op-by-name core k args vs v g r a = named-core (ops.canon k) args vs a.1 r ∙ a.2 (some l)
+  op-by-name other k args vs v g r a = absurd (cc g)
+
+  kw : (n : List ℕ) → plain_name n ≡ true → same n (bytes "kwcall") ≡ false
+  kw n h = grind only (h)
+
+  user-call : (f : Operand) (args : List Operand) (vs : List Value) (fv : Value) → read ci f m ≡ ok fv → Reads ci m args vs
+    → s_user_call (some l) ci f args m ≡ elim (b.builtin_of fv) [ | some n ↦ s_builtin (some l) n vs m | none ↦ s_fn (some l) (decl_of fv) fv vs m ]
+  user-call f args vs fv e r = grind only (e, reads-traverse ci m args vs r)
+
+  -- A callee that isn't one of Base's names or Core's is read for its value.
+  by-value : (f : Operand) (args : List Operand) (vs : List Value) (fv : Value) → by_name f ≡ false → read ci f m ≡ ok fv → Reads ci m args vs
+    → s_call_with (some l) ci (f ∷ args) m ≡ elim (b.builtin_of fv) [ | some n ↦ s_builtin (some l) n vs m | none ↦ s_fn (some l) (decl_of fv) fv vs m ]
+  by-value (slot s) args vs fv e r a = user-call (slot s) args vs fv r a
+  by-value (ssa s) args vs fv e r a = user-call (ssa s) args vs fv r a
+  by-value (literal s) args vs fv e r a = user-call (literal s) args vs fv r a
+  by-value (global main s) args vs fv e r a = user-call (global main s) args vs fv r a
+  by-value (global (user k) s) args vs fv e r a = user-call (global (user k) s) args vs fv r a
+  by-value (global base s) args vs fv e r a = absurd (cc e)
+  by-value (global core s) args vs fv e r a = absurd (cc e)
+
+  operator-of : (fv : Value) (k : ℕ) → b.value_op fv ≡ suc k → b.builtin_of fv ≡ some (ops.canon (suc k))
+  operator-of fv k e = grind only (e)
+
+  -- An operator called by its value.
+  pub op-by-value : (f : Operand) (k : ℕ) (fv : Value) (args : List Operand) (vs : List Value) (v : Value) → by_name f ≡ false → read ci f m ≡ ok fv → b.value_op fv ≡ k
+    → Reads ci m args vs → Answered k vs m v → Calls (some l) ci (f ∷ args) m (ready v)
+  op-by-value f zero fv args vs v n e q r a = absurd (cc a.0)
+  op-by-value f (suc k) fv args vs v n e q r a = by-value f args vs fv n e r ∙ rw (operator-of fv k q) (a.2 (some l))
+
+  -- A method called by its value.
+  pub method-by-value : (f : Operand) (num bd : ℕ) (own ks : List ℕ) (args : List Operand) (vs xs : List Value) (body : Code) → by_name f ≡ false
+    → read ci f m ≡ ok (function num own) → b.value_op (function num own) ≡ 0 → Reads ci m args vs
+    → Pins (Machine.process m) (frame_at m) num own ks bd → tagged ks vs ≡ true → get_elem? l bd ≡ some body → args_for body vs ≡ some xs
+    → Calls (some l) ci (f ∷ args) m (enter (suc bd) (entry_frame (suc bd) body (function num own ∷ xs) (frame_at m)))
+  method-by-value f num bd own ks args vs xs body n e q r P t g a =
+    by-value f args vs (function num own) n e r ∙ rw q (pinned (some l) num num bd own ks vs xs body m P t g a)
+
+  base-read : (o : Outcome) (fv : Value) → elim o [ | ok v ↦ ok v | thrown e ↦ thrown (unheld_base e) ] ≡ ok fv → o ≡ ok fv
+  base-read (ok v) fv e = e
+  base-read (thrown x) fv e = let f : false ≡ true = grind only (e) in absurd (cc f)
+
+  base-call : (n : List ℕ) (vs : List Value) (fv : Value) → plain_name n ≡ true → b.op_of n ≡ 0 → read_base (frame_at m) n (Machine.process m) ≡ ok fv
+    → s_builtin (some l) n vs m ≡ s_fn (some l) (decl_of fv) fv vs m
+  base-call n vs fv h q R = grind only (kw n h, q, R)
+
+  -- A method of a function that Base names, and no operator is.
+  pub method-by-name : (n : List ℕ) (num bd : ℕ) (own ks : List ℕ) (args : List Operand) (vs xs : List Value) (body : Code) → plain_name n ≡ true → b.op_of n ≡ 0
+    → read ci (global base n) m ≡ ok (function num own) → Reads ci m args vs
+    → Pins (Machine.process m) (frame_at m) num own ks bd → tagged ks vs ≡ true → get_elem? l bd ≡ some body → args_for body vs ≡ some xs
+    → Calls (some l) ci (global base n ∷ args) m (enter (suc bd) (entry_frame (suc bd) body (function num own ∷ xs) (frame_at m)))
+  method-by-name n num bd own ks args vs xs body h q e r P t g a =
+    let R : read_base (frame_at m) n (Machine.process m) ≡ ok (function num own) = base-read (read_base (frame_at m) n (Machine.process m)) (function num own) e in
+    named-base n args vs h r ∙ base-call n vs (function num own) h q R ∙ (pinned (some l) num num bd own ks vs xs body m P t g a)
+
+-- ---- A statement
+
+-- Statement `st`, at `i`, does `d`.
+abbrev pub Does : Option (List Code) → Code → ℕ → Stmt → Machine → Did → Type 0
+Does bs ci i st m d = s_step bs ci i (julia st) m ≡ (done (control_of d), leaves i d m)
+
+mod _ (bs : Option (List Code)) (ci : Code) (i : ℕ) (m : Machine) where
+  pub does-atom : (x : Operand) (v : Value) → read ci x m ≡ ok v → Does bs ci i (atom x) m (put v)
+  does-atom x v e = rw e refl
+
+  pub does-move : (s : ℕ) (x : Operand) (v : Value) → read ci x m ≡ ok v → Does bs ci i (assign (to_slot s) (rhs_atom x)) m (set_slot s (some v))
+  does-move s x v e = rw e refl
+
+  pub does-true : (x : Operand) (l : ℕ) → read ci x m ≡ ok (bool true) → Does bs ci i (gotoifnot x l) m go_next
+  does-true x l e = rw e refl
+
+  pub does-false : (x : Operand) (l : ℕ) → read ci x m ≡ ok (bool false) → Does bs ci i (gotoifnot x l) m (go_to l)
+  does-false x l e = rw e refl
+
+  pub does-ret : (x : Operand) (v : Value) → read ci x m ≡ ok v → Does bs ci i (ret x) m (give v)
+  does-ret x v e = rw e refl
+
+  pub does-call : (xs : List Operand) (v : Value) → Calls bs ci xs m (ready v) → Does bs ci i (call xs) m (put v)
+  does-call xs v e = rw e refl
+
+  pub does-enter : (xs : List Operand) (k : ℕ) (fr : Frame) → Calls bs ci xs m (enter k fr) → Does bs ci i (call xs) m (into k fr (to_ssa i))
+  does-enter xs k fr e = rw e refl
+
+  pub does-set : (s : ℕ) (xs : List Operand) (v : Value) → Calls bs ci xs m (ready v) → Does bs ci i (assign (to_slot s) (rhs_call xs)) m (set_slot s (some v))
+  does-set s xs v e = rw e refl
+
+  pub does-set-enter : (s : ℕ) (xs : List Operand) (k : ℕ) (fr : Frame) → Calls bs ci xs m (enter k fr)
+    → Does bs ci i (assign (to_slot s) (rhs_call xs)) m (into k fr (to_place (to_slot s)))
+  does-set-enter s xs k fr e = rw e refl
+
+-- ---- A turn
+
+-- A turn whose statement does `d`, where that leads the machine on.
+pub quiet-turn : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s u : State) (f : ℕ) (c : Code) (st : Stmt) (d : Did)
+  → State.fuel s ≡ suc f → code_at ci bs (State.code s) ≡ some c → stmt_at c (State.pc s) ≡ some (julia st) → Does bs c (State.pc s) st (State.m s) d
+  → moved lim ci bs (State.code s) (State.pc s) f (State.callers s) (control_of d) (leaves (State.pc s) d (State.m s)) ≡ going u
+  → move_plain lim ci bs s ≡ going u
+quiet-turn lim ci bs s u f c st d a g h e o = rw (a, g, h, e) o
+
+-- Where a value goes that a stretch returns: to a statement or a slot, since a global's assignment may throw.
+abbrev pub is_local : Dest → Bool
+is_local (to_ssa i) = true
+is_local (to_place (to_slot s)) = true
+is_local (to_place (to_global g n)) = false
+
+-- What has to hold for the turn of a statement that does `d` to lead on.
+abbrev pub Goes : ℕ → Option (List Code) → List Suspended → Did → Type 0
+Goes lim bs cs (give v) = (c : Suspended) × (get_elem? cs (length cs - 1) ≡ some c) × (is_local (Suspended.dest c) ≡ true)
+Goes lim bs cs (into b fr dst) = (c : Code) × (body_at bs b ≡ some c) × (ltb (length cs) lim ≡ true)
+Goes lim bs cs other = Unit {0}
+
+-- It leads on, without a word to the binding, and the process is as it was.
+abbrev pub Onward : Moved → Machine → Type 0
+Onward o m = (u : State) × (o ≡ going u) × (State.pending u ≡ none) × (Machine.process (State.m u) ≡ Machine.process m)
+
+mod _ (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (m : Machine) where
+  returned-on : (v : Value) (c : Suspended) (rest : List Suspended) → is_local (Suspended.dest c) ≡ true → Onward (returned_to c rest v m) m
+  returned-on v (record { code = k2; pc = i2; fuel = f2; frame = fr; dest = to_ssa j }) rest l = (_, refl, refl, refl)
+  returned-on v (record { code = k2; pc = i2; fuel = f2; frame = fr; dest = to_place (to_slot s) }) rest l = (_, refl, refl, refl)
+  returned-on v (record { code = k2; pc = i2; fuel = f2; frame = fr; dest = to_place (to_global g n) }) rest l = absurd (cc l)
+
+  pub goes-on : (d : Did) → Goes lim bs cs d → Onward (moved lim ci bs k i f cs (control_of d) (leaves i d m)) m
+  goes-on (put v) g = (_, refl, refl, refl)
+  goes-on (set_slot s x) g = (_, refl, refl, refl)
+  goes-on go_next g = (_, refl, refl, refl)
+  goes-on (go_to l) g = (_, refl, refl, refl)
+  goes-on (give v) g = rw (g.1) (returned-on v g.0 (take (length cs - 1) cs) g.2)
+  goes-on (into b fr dst) g = rw (g.1, g.2) (_, refl, refl, refl)
+
+-- What a turn in a stretch is.
+abbrev pub Turned : ℕ → Code → Option (List Code) → State → State → Type 0
+Turned lim ci bs s u = (State.pending s ≡ none) × (move_plain lim ci bs s ≡ going u) × (State.pending u ≡ none)
+  × (Machine.process (State.m u) ≡ Machine.process (State.m s))
+
+none-stopped : (o : Option Result) (s u : State) → as_moved o s ≡ going u → (o ≡ none) × (s ≡ u)
+none-stopped none s u e = (refl, cc e)
+none-stopped (some x) s u e = absurd (cc e)
+
+-- The turn as the code makes it: the statement found, done, and its control followed (`moved_one`).
+pub turned : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s u : State) (f : ℕ) (c : Code) (st : Stmt) (d : Did) (o : Option Result)
+  → State.pending s ≡ none → State.fuel s ≡ suc f → code_at ci bs (State.code s) ≡ some c → stmt_at c (State.pc s) ≡ some (julia st)
+  → Does bs c (State.pc s) st (State.m s) d → Goes lim bs (State.callers s) d
+  → as_moved o u ≡ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) (control_of d) (leaves (State.pc s) d (State.m s))
+  → (o ≡ none) × Turned lim ci bs s u
+turned lim ci bs s u f c st d o p a g h e w q =
+  let on : Onward (moved lim ci bs (State.code s) (State.pc s) f (State.callers s) (control_of d) (leaves (State.pc s) d (State.m s))) (State.m s)
+    = goes-on lim ci bs (State.code s) (State.pc s) f (State.callers s) (State.m s) d w in
+  let both : (o ≡ none) × (u ≡ on.0) = none-stopped o u on.0 (q ∙ on.1) in
+  (both.0, (p, quiet-turn lim ci bs s u f c st d a g h e (on.1 ∙ ap going (sym both.1)), ap State.pending both.1 ∙ on.2,
+    ap (λ x. Machine.process (State.m x)) both.1 ∙ on.3))
+
+-- What a call gives in a stretch: a value, or the entry to one of the program's bodies; no question to the binding.
+abbrev pub Fits : Option (List Code) → Called → Type 0
+Fits bs (ready v) = Unit {0}
+Fits bs (enter k fr) = (c : Code) × (body_at bs k ≡ some c)
+Fits bs (asked q) = ⊥
+
+-- The entry to the method that a function's value runs on the arguments' values, one of the bodies `l`.
+abbrev pub Enters : List Code → Value → List Value → Machine → Called → Type 0
+Enters l fv vs m r = (num : ℕ) × (own : List ℕ) × (ks : List ℕ) × (bd : ℕ) × (body : Code) × (xs : List Value)
+  × (fv ≡ function num own) × Pins (Machine.process m) (frame_at m) num own ks bd × (tagged ks vs ≡ true) × (get_elem? l bd ≡ some body) × (args_for body vs ≡ some xs)
+  × (r ≡ enter (suc bd) (entry_frame (suc bd) body (function num own ∷ xs) (frame_at m)))
+
+-- A statement's step, as the code finds it.
+abbrev pub Steps : ℕ → Option (List Code) → Code → ℕ → Stmt → List Suspended → Machine → Machine → SControl → Type 0
+Steps lim bs ci i st cs m n sc = (d : Did) × (sc ≡ control_of d) × (n ≡ leaves i d m) × Does bs ci i st m d × Goes lim bs cs d
+
+-- One turn more, in a stretch that began where nothing was left to tell.
+pub more : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k : ℕ) (s t u : State) → trace_m (State.m s) ≡ [] → Machine.process (State.m t) ≡ Machine.process (State.m s)
+  → Silent lim ci bs k s t → Turned lim ci bs t u → Silent lim ci bs (suc k) s u × (Machine.process (State.m u) ≡ Machine.process (State.m s))
+more lim ci bs k s t u q e w (p, o, p2, e2) = (silent-more lim ci bs k s t u w p o p2 (still (e2 ∙ e) q), e2 ∙ e)
+  where
+    still : Machine.process (State.m u) ≡ Machine.process (State.m s) → trace_m (State.m s) ≡ [] → heard u ≡ false
+    still a b = let c : trace_m (State.m u) ≡ [] = ap (λ x. pr.Process.trace x) a ∙ b in grind only (c)
+
+-- ---- The code's loop over the types
+
+pub tagged-length : (ks : List ℕ) (vs : List Value) → tagged ks vs ≡ true → length ks ≡ length vs
+tagged-length [] [] h = refl
+tagged-length [] (v ∷ vs) h = absurd (cc h)
+tagged-length (k ∷ ks) [] h = absurd (cc h)
+tagged-length (k ∷ ks) (v ∷ vs) h = of (tagged-length ks vs) (tag v) h
+  where
+    of : (tagged ks vs ≡ true → length ks ≡ length vs) → (o : Option ℕ) → elim o [ | some j ↦ eqb j k && tagged ks vs | none ↦ false ] ≡ true → length (k ∷ ks) ≡ length (v ∷ vs)
+    of g none e = absurd (cc e)
+    of g (some j) e = grind (e, g)
+
+pub tagged-at : (ks : List ℕ) (vs : List Value) (i k : ℕ) (v : Value) → get_elem? ks i ≡ some k → get_elem? vs i ≡ some v
+  → tagged (drop i ks) (drop i vs) ≡ elim (tag v) [ | some j ↦ eqb j k && tagged (drop (i + 1) ks) (drop (i + 1) vs) | none ↦ false ]
+tagged-at ks vs i k v a c = rw (drop_next ks i a, drop_next vs i c) refl
+
+pub tagged-unequal : (ks : List ℕ) (vs : List Value) → eqb (length ks) (length vs) ≡ false → false ≡ tagged ks vs
+tagged-unequal ks vs n = of (tagged ks vs) (tagged-length ks vs)
+  where
+    of : (q : Bool) → (q ≡ true → length ks ≡ length vs) → false ≡ q
+    of false h = refl
+    of true h = absurd (grind (n, h refl))
+
+-- ---- The code's callees
+
+-- What the code found an entry to, entered by a name of Base's or by a value; and it is one of the bodies.
+pub entered-name : (l : List Code) (ci : Code) (m : Machine) (n : List ℕ) (args : List Operand) (vs : List Value) (fv : Value) (r : Called) → plain_name n ≡ true → b.op_of n ≡ 0
+  → read ci (global base n) m ≡ ok fv → Reads ci m args vs → Enters l fv vs m r → Calls (some l) ci (global base n ∷ args) m r × Fits (some l) r
+entered-name l ci m n args vs fv r c o g a (num, own, ks, bd, body, xs, f, p, t, gb, af, q) =
+  (subst (λ z. Calls (some l) ci (global base n ∷ args) m z) (sym q) (method-by-name l ci m n num bd own ks args vs xs body c o (g ∙ ap ok f) a p t gb af),
+   subst (Fits (some l)) (sym q) (body, gb))
+
+pub entered-value : (l : List Code) (ci : Code) (m : Machine) (f : Operand) (args : List Operand) (vs : List Value) (fv : Value) (r : Called) → by_name f ≡ false → b.value_op fv ≡ 0
+  → read ci f m ≡ ok fv → Reads ci m args vs → Enters l fv vs m r → Calls (some l) ci (f ∷ args) m r × Fits (some l) r
+entered-value l ci m f args vs fv r c o g a (num, own, ks, bd, body, xs, fe, p, t, gb, af, q) =
+  (subst (λ z. Calls (some l) ci (f ∷ args) m z) (sym q) (method-by-value l ci m f num bd own ks args vs xs body c (g ∙ ap ok fe) (ap b.value_op (sym fe) ∙ o) a p t gb af),
+   subst (Fits (some l)) (sym q) (body, gb))
+
+-- The same, for a call as the code takes it apart.
+mod _ (bs : Option (List Code)) (l : List Code) (ci : Code) (m : Machine) (xs args : List Operand) (f : Operand) (vs : List Value) (r : Called)
+  (b-is : bs ≡ some l) (x-is : xs ≡ f ∷ args) (reads : Reads ci m args vs) where
+  back : Calls (some l) ci (f ∷ args) m r × Fits (some l) r → Calls bs ci xs m r × Fits bs r
+  back h = (rw (b-is, x-is) h.0, rw b-is h.1)
+
+  pub named-called : (g : Module) (n : List ℕ) (k : ℕ) (v : Value) → f ≡ global g n → n ≡ ops.canon k → is_named g ≡ true → Answered k vs m v → ready v ≡ r
+    → Calls bs ci xs m r × Fits bs r
+  named-called g n k v fe ne i a q = back (rw (fe, ne, sym q) (op-by-name l ci m g k args vs v i reads a, tt))
+
+  pub valued-called : (k : ℕ) (fv v : Value) → by_name f ≡ false → read ci f m ≡ ok fv → b.value_op fv ≡ k → Answered k vs m v → ready v ≡ r
+    → Calls bs ci xs m r × Fits bs r
+  valued-called k fv v n e k-is a q = back (rw (sym q) (op-by-value l ci m f k fv args vs v n e k-is reads a, tt))
+
+  pub named-entered : (n : List ℕ) (fv : Value) → f ≡ global base n → plain_name n ≡ true → b.op_of n ≡ 0 → read ci f m ≡ ok fv → Enters l fv vs m r
+    → Calls bs ci xs m r × Fits bs r
+  named-entered n fv fe p o e t = back (rw fe (entered-name l ci m n args vs fv r p o (rw (sym fe) e) reads t))
+
+  pub valued-entered : (fv : Value) → by_name f ≡ false → b.value_op fv ≡ 0 → read ci f m ≡ ok fv → Enters l fv vs m r → Calls bs ci xs m r × Fits bs r
+  valued-entered fv n o e t = back (entered-value l ci m f args vs fv r n o e reads t)
+
+-- ---- Lists of one and two
+
+pub one-item : (vs : List Value) (a : Value) → length vs ≡ 1 → get_elem? vs 0 ≡ some a → vs ≡ a ∷ []
+one-item [] a n e = absurd (grind (n))
+one-item (x ∷ []) a n e = ap (λ z. z ∷ []) (grind (e))
+one-item (x ∷ y ∷ r) a n e = absurd (grind (n))
+
+pub two-items : (vs : List Value) (a c : Value) → length vs ≡ 2 → get_elem? vs 0 ≡ some a → get_elem? vs 1 ≡ some c → vs ≡ a ∷ c ∷ []
+two-items [] a c n e f = absurd (grind (n))
+two-items (x ∷ []) a c n e f = absurd (grind (n))
+two-items (x ∷ y ∷ []) a c n e f = grind (e, f)
+two-items (x ∷ y ∷ z ∷ r) a c n e f = absurd (grind (n))
+
+pub at-some : (ks : List ℕ) (i : ℕ) → suc i ≤ length ks → (k : ℕ) × (get_elem? ks i ≡ some k)
+at-some [] i h = absurd (grind (h))
+at-some (k ∷ ks) zero h = (k, refl)
+at-some (k ∷ ks) (suc i) h = at-some ks i (grind (h))
+
+pub enters-by : (l : List Code) (fv : Value) (vs : List Value) (m : Machine) (num : ℕ) (own : List ℕ) (n : ℕ) (o : List ℕ) (ks : List ℕ) (bd : ℕ) (body : Code) (xs : List Value) (f : Frame) (r : Called)
+  → fv ≡ function num own → n ≡ num → o ≡ own → Pins (Machine.process m) (frame_at m) n o ks bd → tagged ks vs ≡ true → get_elem? l bd ≡ some body → args_for body vs ≡ some xs
+  → f ≡ entry_frame (suc bd) body (fv ∷ xs) (frame_at m) → enter (suc bd) f ≡ r → Enters l fv vs m r
+enters-by l fv vs m num own n o ks bd body xs f r a b c d e g h i j =
+  (num, own, ks, bd, body, xs, a, subst (λ z. Pins (Machine.process m) (frame_at m) num z ks bd) c (subst (λ z. Pins (Machine.process m) (frame_at m) z o ks bd) b d), e, g, h,
+    sym j ∙ ap (enter (suc bd)) (i ∙ ap (λ z. entry_frame (suc bd) body (z ∷ xs) (frame_at m)) a))
+
+-- A turn of a stretch uses up some of the run.
+pub quiet-lighter : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (t u : State) → trace_m (State.m t) ≡ [] → Turned lim ci bs t u → weight lim u < weight lim t
+quiet-lighter lim ci bs t u q w = silent-lighter lim ci bs 0 t u (more lim ci bs 0 t t u q refl refl w).0

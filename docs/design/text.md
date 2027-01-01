@@ -307,7 +307,7 @@ shortcut stops being faithful.** This page's §4 is about what replaces it.
 **Util cores** for text:
 - `utf8`: decoding as Julia groups invalid bytes, and the folds over characters.
 - `unicode`: categories, the character classes, `isprint`, `textwidth`, grapheme breaks, all from
-  rc1's tables (Unicode 18). There is no case mapping yet (#2000).
+  rc1's tables (Unicode 18). Case mappings are `case.rt` (#2000).
 - `numtext`: BigFloat's text only. Integer and Float64 `parse`, `tryparse` and `string(n; base,
   pad)` are #2002.
 - `nat` and `bigint` have `to_text(base)`.
@@ -581,8 +581,8 @@ links. Exceptions are not this page's (§8).
    - Crates: `tests/conformance`.
    - *Blocked by* X5, X6, X8.
 
-**Startable first:** X1 and X8. Neither waits on another layer, but both change `eval`, which is
-exclusive to #1766 until it lands. **The critical path is X1 → X2 → X3 → X5.** X5 also needs the
+**Startable first:** X1 and X8. Neither waits on another layer, and both change `eval`, which
+#1766 held until it landed. **The critical path is X1 → X2 → X3 → X5.** X5 also needs the
 two lowering gaps #2081 and #2082, which the Base inventory ranks high for their own sake.
 
 ## 8. Where printing meets exceptions, and open questions

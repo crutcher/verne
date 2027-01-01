@@ -9,11 +9,11 @@ use crate::process::{self, Cell, Defs, Process, Seal};
 use crate::store;
 use crate::foreign::Foreign;
 use dispatch::new_cache;
-use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
+use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, UNION};
 use base::float64::{feq, to_float, to_int};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
-use types::{intern, Decl, Node};
+use types::{field_count, intern, Decl, Node};
 use base::print;
 use lexer::scan::same;
 use crate::define;
@@ -147,6 +147,19 @@ fn value_size(store: &[Node], ds: &[Decl], k: u32) -> Outcome
         },
         _ => Outcome::Thrown(Exception::Refused(2049)),
     }
+}
+
+/// `Core.ifelse(c, x, y)` of a `Bool` `c` (`rf.ifelse_of`, #4424). Any other call is refused: Julia's `Core.ifelse`
+/// has errors of its own for it. `Base.ifelse` is another function, whose one method calls this.
+fn ifelse_of(vs: &[Value]) -> Outcome
+    ensures { result ≡ rf.ifelse_of vs.now }
+{
+    if vs.len() == 3 {
+        if let Value::Bool(c) = &vs[0] {
+            return Outcome::Ok(if *c { vs[1].clone() } else { vs[2].clone() });
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4571))
 }
 
 /// `Core.sizeof(x)` (`rf.sizeof_of`): a type's size, a `String`'s or `Symbol`'s bytes, or another value's
@@ -588,11 +601,32 @@ impl Model for Found {
     ghost Never = { rf.never };
 }
 
-/// Builtin types with fields that the tables don't list (`rf.unlisted`, #836).
-fn unlisted(d: u32) -> bool
-    ensures { result ≡ rf.unlisted d }
+
+/// Whether `i` may name one of a type's `n` fields (`rf.may_name`).
+fn may_name(i: &Value, n: u32) -> bool
+    ensures { result ≡ rf.may_name i.now n }
 {
-    (d == ANYTYPE) | (d == DATATYPE) | (d == UNION) | (d == UNIONALL) | (d == TYPEEQ) | (d == TYPEEGAL) | (d == UNITRANGE_INT64)
+    match i {
+        Value::Int(w) => (1 <= *w) & (*w <= n as u64),
+        _ => true,
+    }
+}
+
+/// What `r` says of the field `i` of `d`, `dc` (`rf.listed`, #4508): a field is missing only where the tables
+/// list every field that Julia gives the type, or `i` is no position of one; else it is refused (R2060).
+fn listed(d: u32, dc: &Decl, i: &Value, r: Found) -> Found
+    ensures { result ≡ rf.listed d dc.now i.now r }
+{
+    match r {
+        Found::Missing(e) => {
+            let n = field_count(d as usize, dc.wrapper as usize);
+            if (dc.ftypes.len() < n as usize) & may_name(i, n) {
+                return Found::Never(Exception::Refused(2060));
+            }
+            Found::Missing(e)
+        }
+        r => r,
+    }
 }
 
 /// `TypeError: in fieldtype, expected E, got …` (`rf.fieldtype_error`).
@@ -662,15 +696,16 @@ fn field_in(st: &[Node], ds: &[Decl], h: u32, i: &Value) -> Found
             v => Found::Never(fieldtype_error(b"Symbol", v)),
         },
         Node::Nominal(d) => {
-            if unlisted(*d) | ((*d as usize) >= ds.len()) {
+            if (*d as usize) >= ds.len() {
                 return Found::Never(Exception::Unsupported);
             }
             let dc = &ds[*d as usize];
-            match i {
+            let r = match i {
                 Value::Int(w) => at_position(st, ds, h, &dc.ftypes, *w),
                 Value::Symbol(x) => named_field(st, ds, h, dc, x),
                 v => Found::Never(fieldtype_error(b"Symbol", v)),
-            }
+            };
+            listed(*d, dc, i, r)
         }
         Node::Tuple(xs) => match i {
             Value::Int(w) => at_position(st, ds, h, xs, *w),
@@ -1214,6 +1249,9 @@ fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
             return sizeof_of(&vs[0], ds);
         }
         return builtins::arity_thrown(b"sizeof", vs.len() == 0, 1);
+    }
+    if ops::is_ifelse(o) {
+        return ifelse_of(vs);
     }
     Outcome::Thrown(Exception::Unsupported)
 }
@@ -2224,7 +2262,7 @@ fn getfield4(ss: &[Seal], n: &[u8], v: &Value, w: &Value, o: &Value, c: &Value, 
 
 /// `getfield` of its arguments (`rf.getfield_p`, #2731, #3307): two, three or four; any other count, Core's on
 /// the values alone.
-fn getfield_p(ss: &[Seal], n: &[u8], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
+pub(crate) fn getfield_p(ss: &[Seal], n: &[u8], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
     ensures { result ≡ rf.getfield_p ss.now n.now vs.now ds.now h.now }
 {
     if vs.len() > 4 {

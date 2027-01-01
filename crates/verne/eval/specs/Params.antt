@@ -452,20 +452,91 @@ abbrev pub wrap_vars : List (List ℕ × ℕ × ℕ) → List Value → ℕ → 
 wrap_vars tv [] b = ret b
 wrap_vars tv (v ∷ vs) b = bind (wrap_vars tv vs b) (wrap_one tv v)
 
--- The signature made, and the stores after it, wrapped for the static parameters `tvs`: its entry.
-abbrev pub def_entry : List Value → Step gsettle-Settle ℕ × (List Node × List Decl × List gstore-GNode) → ℕ → ℕ → Defs → Defs × Bool
-def_entry tvs (r, (s, dls, g)) b v ds =
+-- ---- Each element's own binders, around the whole signature (#4424)
+--
+-- `Tuple{(A where T), B}` is `Tuple{A, B} where T`: an element stands alone in its tuple. Bound around the whole, the
+-- variable is where dispatch looks for one. The state: the variables, and the open store.
+abbrev pub Peeled : Type 0
+Peeled = List (List ℕ × ℕ × ℕ) × List gstore-GNode
+
+-- Whether what the binders at `b`, `f - 1` at most, are around is a `Type{…}`.
+abbrev pub names_node : (ℕ → Bool) → gstore-GNode → Bool
+names_node R (All n l u b) = R b
+names_node R (GTypeOf c) = true
+names_node R n = false
+
+abbrev pub names_type : ℕ → List gstore-GNode → ℕ → Bool
+names_type zero g b = false
+names_type (suc f) g b = elim (get_elem? g b) [ | some n ↦ names_node (names_type f g) n | none ↦ false ]
+
+-- Whether handle `h` is the `Closed` node of Stage A handle `a`.
+abbrev pub closed_is : List gstore-GNode → ℕ → ℕ → Bool
+closed_is g h a = elim (gn.closed_id g h) [ | some x ↦ eqb x a | none ↦ false ]
+
+-- The open type `h` with its own binders taken off, `f - 1` at most, each one's variable new: `Type{<:Ptr}` is `Type{T}`
+-- of a new `T<:Ptr`. Any other type stays: dispatch reads `r::AbstractRange` beside `x::T` element by element (#4268).
+-- So does `Type{<:Union{}}`, which dispatch decides as it is.
+abbrev pub peel_body : (ℕ → St Peeled ⊤ ℕ) → List (List ℕ × ℕ × ℕ) → Step ⊤ ℕ × List gstore-GNode → Step ⊤ ℕ × Peeled
+peel_body R tv (done y, g) = R y (tv, g)
+peel_body R tv (stop e, g) = (stop tt, (tv, g))
+
+abbrev pub peel_var : (ℕ → St Peeled ⊤ ℕ) → List (List ℕ × ℕ × ℕ) → ℕ → Step ⊤ ℕ × List gstore-GNode → Step ⊤ ℕ × Peeled
+peel_var R tv b (done x, g) = cond (ltb (length g) (2 ^ 32)) (peel_body R tv (sg.open_body g b x)) (stop tt, (tv, g))
+peel_var R tv b (stop e, g) = (stop tt, (tv, g))
+
+abbrev pub peel_node : (ℕ → St Peeled ⊤ ℕ) → ℕ → gstore-GNode → St Peeled ⊤ ℕ
+peel_node R h (All n l u b) (tv, g) = cond (closed_is g u BOTTOM_TYPE || not (names_type 16 g b)) (done h, (tv, g))
+  (cond (ltb (length tv) (2 ^ 32)) (peel_var R (tv ++ ((n, l, u) ∷ [])) b (put_g (Free (length tv)) g)) (stop tt, (tv, g)))
+peel_node R h n s = (done h, s)
+
+abbrev pub peel : ℕ → ℕ → St Peeled ⊤ ℕ
+peel zero h s = (stop tt, s)
+peel (suc f) h (tv, g) = elim (get_elem? g h) [ | some n ↦ peel_node (peel f) h n (tv, g) | none ↦ (stop tt, (tv, g)) ]
+
+abbrev pub hoist : List ℕ → St Peeled ⊤ (List ℕ)
+hoist [] = ret []
+hoist (x ∷ xs) = bind (peel 16 x) (λ y. bind (hoist xs) (λ ys. ret (y ∷ ys)))
+
+-- The signature `b` with the `k` variables from `lo` on bound around it, the first outermost.
+abbrev pub rebind : ℕ → ℕ → List (List ℕ × ℕ × ℕ) → ℕ → St (List gstore-GNode) ⊤ ℕ
+rebind zero lo tv b g = (done b, g)
+rebind (suc j) lo tv b g = elim (get_elem? tv (lo + j)) [
+  | some x ↦ cond (ltb (lo + j) (2 ^ 32) && ltb (length g) (2 ^ 32)) (bind (λ s. sg.union_all s x.0 x.1 x.2 (lo + j) b) (rebind j lo tv) g) (stop tt, g)
+  | none ↦ (stop tt, g) ]
+
+-- The signature with the elements' binders around it, wrapped for the static parameters `tvs`: its entry.
+abbrev pub def_wrapped : List Value → Step ⊤ ℕ × List gstore-GNode → ℕ → ℕ → Defs → Defs × Bool
+def_wrapped tvs (r, g) b v ds = elim (step_value r) [
+  | some h ↦ def_put (step_value (wrap_vars (Defs.tvars ds) tvs h g).0) b v (with_g (wrap_vars (Defs.tvars ds) tvs h g).1 ds)
+  | none ↦ (with_g g ds, false) ]
+
+-- The signature made, and the stores after it: its elements' variables, from `lo` on, bound around it.
+abbrev pub def_entry : ℕ → List Value → Step gsettle-Settle ℕ × (List Node × List Decl × List gstore-GNode) → ℕ → ℕ → Defs → Defs × Bool
+def_entry lo tvs (r, (s, dls, g)) b v ds =
   let ds1 : Defs = record { store = s; decls = dls; table = Defs.table ds; g = g; tvars = Defs.tvars ds;
     names = Defs.names ds; wrappers = Defs.wrappers ds; consts = Defs.consts ds } in
   elim (step_value r) [
-    | some h ↦ def_put (step_value (wrap_vars (Defs.tvars ds) tvs h g).0) b v (with_g (wrap_vars (Defs.tvars ds) tvs h g).1 ds1)
+    | some h ↦ def_wrapped tvs (rebind (length (Defs.tvars ds) - lo) lo (Defs.tvars ds) h g) b v ds1
     | none ↦ (ds1, false) ]
 
--- The arguments' handles: the signature `Tuple{typeof(f), ts…}`, its last a `Vararg` rest with `va`.
+-- Of the elements without their own binders, and the rest `last`.
+abbrev pub def_hoisted : ℕ → List Value → Option ℕ → Step ⊤ (List ℕ) × Peeled → ℕ → ℕ → Defs → Defs × Bool
+def_hoisted lo tvs last (r, (tv, g)) b v ds =
+  let ds2 = with_open (Defs.store ds) g tv (Defs.names ds) (Defs.wrappers ds) ds in
+  elim (step_value r) [
+    | some xs ↦ def_entry lo tvs (sgs.apply_tuple_g FUEL [] tv xs last (Defs.store ds, Defs.decls ds, g)) b v ds2
+    | none ↦ (ds2, false) ]
+
+-- The signature `Tuple{typeof(f), ts…}` of the callee's type and the arguments', its last a `Vararg` rest with `va`.
+abbrev pub def_sig : List Value → List ℕ → ℕ → ℕ → Bool → ℕ → Defs → Defs × Bool
+def_sig tvs xs fh b va v ds =
+  def_hoisted (length (Defs.tvars ds)) tvs (cond (va && ltb 0 (length xs)) (get_elem? xs (length xs - 1)) none)
+    (hoist (fh ∷ take (cond va (length xs - 1) (length xs)) xs) (Defs.tvars ds, Defs.g ds)) b v ds
+
+-- Of the arguments' handles, if each has one.
 abbrev pub def_args : List Value → Step ⊤ (List ℕ) × List gstore-GNode → ℕ → ℕ → Bool → ℕ → Defs → Defs × Bool
 def_args tvs (r, g) fh b va v ds = elim (step_value r) [
-  | some xs ↦ def_entry tvs (sgs.apply_tuple_g FUEL [] (Defs.tvars ds) (fh ∷ take (cond va (length xs - 1) (length xs)) xs)
-      (cond (va && ltb 0 (length xs)) (get_elem? xs (length xs - 1)) none) (Defs.store ds, Defs.decls ds, g)) b v (with_g g ds)
+  | some xs ↦ def_sig tvs xs fh b va v (with_g g ds)
   | none ↦ (with_g g ds, false) ]
 
 abbrev pub def_fh : Step ⊤ ℕ × List gstore-GNode → List Value → List Value → ℕ → Bool → ℕ → Defs → Defs × Bool
@@ -933,10 +1004,6 @@ partial_named n ds = elim (names_read n).1 [
   | some e ↦ (thrown (refused 3040), ds)
   | none ↦ cond (ambiguous_names (names_read n).0) (thrown (refused 3061), ds)
       (partial_made (partial_g (names_read n).0 (Defs.g ds)) ds) ]
-
--- Whether handle `h` is the `Closed` node of Stage A handle `a`.
-abbrev pub closed_is : List gstore-GNode → ℕ → ℕ → Bool
-closed_is g h a = elim (gn.closed_id g h) [ | some x ↦ eqb x a | none ↦ false ]
 
 -- The names of `NamedTuple{names, T}`'s arguments, `T` the innermost binder's variable.
 abbrev pub partial_args : List gstore-GNode → List gstore-GArg → Option (List (List ℕ))

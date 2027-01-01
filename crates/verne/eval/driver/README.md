@@ -46,8 +46,9 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
     (the driver's `intrinsic_name`: `bitcast` twice, to `Int64` and to `Float64`), called by its
     `Core.Intrinsics` name through the builtins' table on floats of bits `a`, `b`, `c` (as many as it
     takes), after the type that `fptosi`, `sitofp`, `bitcast` and `have_fma` take first (`sitofp`'s and
-    `bitcast`'s to `Float64` operand is the `Int64` `a`). Its outcome alone, one word; the oracle calls each
-    intrinsic compiled, from a closure, since Julia's interpreter calls C for one, with other NaNs.
+    `bitcast`'s to `Float64` operand is the `Int64` `a`; `fpiseq`, 23, takes two floats). Its outcome alone,
+    one word; the oracle calls each intrinsic compiled, from a closure, since Julia's interpreter calls C
+    for one, with other NaNs.
   - `iintr k t a u b`, each word in hex (#2733): integer intrinsic `k`, its index in `eval.jl`'s
     `INT_INTRINSICS` (the driver's `int_intrinsic_name`: `add_int` 0 to `not_int` 17, then the shifts and
     `checked_*`, to `checked_urem_int` 30), called by its name
@@ -58,6 +59,12 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
     `checked_sadd_int` to `checked_umul_int`); the oracle calls each intrinsic compiled, from a closure,
     and answers `Unsupported` itself where eval's `int_intrinsics` refuses, so that no division by zero
     reaches it.
+  - `cintr c t u b`, each word in hex (#2733, layer 3): conversion `c`, its index in `eval.jl`'s
+    `CONVERSIONS` (the driver's `conv_name`: `trunc_int`, `sext_int`, `zext_int`, `uitofp`, `sitofp`,
+    `bitcast`), called by its name through the builtins' table on the type of tag `t` (`conv_type`: `value`'s
+    numeric tags' types, 19 `Char`, any other `String`) and the value of tag `u` and word `b` (`value`'s, and 19
+    a `Char` of the word's low 32 bits). Its outcome alone, one word (`ErrorException` where the widths or
+    sizes don't fit); the oracle answers `Unsupported` itself where eval's `int_intrinsics::convert` refuses.
 - **Output:** two words a line.
   - The outcome: `i` and an `Int64`'s word in hex, `f` and a `Float64`'s bits (`fnan` for a NaN
     from a call of three or more, whose payload Julia doesn't fix), `true`, `false`, `nothing`, or the exception's

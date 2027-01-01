@@ -12,7 +12,6 @@ use eval::binding::{Binding as Told, Noting, Wrote};
 use eval::eval_ir::{Pick, Valued};
 use eval::code::Code;
 use eval::foreign::Foreign;
-use eval::listed::thrown_or;
 use eval::process::{self, Event, Process};
 use eval::store::{defs_of, globals_of};
 use eval::store;
@@ -257,24 +256,6 @@ fn flow_of(o: Outcome) -> Flow<Value>
     }
 }
 
-/// A pointer cast (`rv.cast_r`, #3380 K2): its value, or the binding asked from the state it is in, its reply
-/// delivered as the machine's `answered` delivers it (`foreign::resolved`, `foreign::addressed`).
-fn cast_r<O: Told, F: Foreign>(a: eval::pointers::Cast, s: &mut RState<O, F>) -> Flow<Value>
-    ensures { e.Runs O-Binding.state F-Foreign.state (rv.cast_r (e.hosted O-Binding.keep F-Foreign.answer) a) s.old result s.new }
-{
-    match a {
-        eval::pointers::Cast::Ready(v) => Flow::Val(v),
-        eval::pointers::Cast::Resolve(k, (d, n)) => {
-            let r = s.foreign.resolve(k);
-            flow_of(eval::foreign::resolved(eval::store::heap_of(&s.process).len(), k, d, n, r))
-        }
-        eval::pointers::Cast::Address(sg, c, o) => {
-            let r = s.foreign.address(c as u64);
-            flow_of(eval::foreign::addressed(sg, o, r))
-        }
-    }
-}
-
 /// The events of a trace past its first `n`.
 fn events_past(t: &[Event], n: usize) -> Vec<Event>
     ensures { result ≡ drop n t.now }
@@ -298,35 +279,17 @@ fn copy_event(e: &Event) -> Event
     }
 }
 
-/// Events told to the binding, in order, every one, their replies put after those given: what the first failed write
-/// throws (`rv.told_by`), in any run whose replies begin with these (`e.Runs` says so of a step).
-fn tell_all<O: Told>(b: &mut O, es: Vec<Event>, given: &mut Vec<Wrote>) -> Option<Exception>
-    ensures {
-        (ws : List bd.Wrote) → e.Begins given.new ws
-          → e.Begins given.old ws × (rv.told_by O-Binding.keep es (drop (length given.old) ws, O-Binding.state b.old) ≡ (result, (drop (length given.new) ws, O-Binding.state b.new)))
-    }
-{
-    let mut failed: Option<Exception> = None;
-    for e in es {
-        let w = b.tell(e);
-        if failed.is_none() {
-            failed = match &w {
-                Wrote::Wrote => None,
-                Wrote::Failed(_, c) => Some(eval::eval_ir::write_failed(*c)),
-            };
-        }
-        given.push(w);
-    }
-    failed
-}
-
-/// What a call performed gave (`rv.flow_ran`): a run whose fuel ended inside it is starved.
-fn flow_ran(v: Valued) -> Flow<Value>
-    ensures { result ≡ rv.flow_ran v }
+/// What a call performed gave (`rv.flow_ran`): with method bodies, a run whose fuel ended inside it is starved; with
+/// none, nothing in a call spends fuel, and an `exhausted` is a value thrown.
+fn flow_ran(v: Valued, bodies: &Option<Vec<Code>>) -> Flow<Value>
+    ensures { result ≡ rv.flow_ran bodies.now v }
 {
     match v {
         Valued::Done(v) => Flow::Val(v),
-        Valued::Fail(Exception::Exhausted) => Flow::Stop(Stop::Starved),
+        Valued::Fail(Exception::Exhausted) => match bodies {
+            Some(_) => Flow::Stop(Stop::Starved),
+            None => Flow::Stop(Stop::Threw(Exception::Exhausted)),
+        },
         Valued::Fail(y) => Flow::Stop(Stop::Threw(y)),
     }
 }
@@ -344,38 +307,14 @@ fn perform_r<O: Told, F: Foreign>(host: &Host, k: Pick, s: &mut RState<O, F>) ->
     core::mem::swap(&mut told, &mut s.binding.told);
     all.append(&mut told);
     core::mem::swap(&mut all, &mut s.process.trace);
-    flow_ran(v)
+    flow_ran(v, &host.bodies)
 }
 
-/// A builtin applied with no method bodies, what it prints written (`rv.invoke_r`).
-fn invoke_bare<O: Told, F: Foreign>(n: &[u8], vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
-    ensures { e.Runs O-Binding.state F-Foreign.state (rv.invoke_r (rv.hosted O-Binding.keep F-Foreign.answer) n.now vs) s.old result s.new }
-{
-    // `Base.get_world_counter()` is an ask (`rv.world_r`, #3844).
-    if eval::reflect::world_ask(n, &vs) {
-        return flow_of(eval::foreign::world_outcome(s.foreign.world(eval::store::newest(&s.process))));
-    }
-    // A pointer cast (`rv.cast_r`, #3380 K2): its value, or the binding's ask, as the machine's `invoked`.
-    if let Some(a) = eval::reflect::cast_asked(defs_of(&s.process), n, &vs) {
-        return cast_r(a, s);
-    }
-    // The binding answers the builtin's own events, those past what the trace had, as the machine's driver tells it a
-    // step's (`ei.told_since`).
-    let had = s.process.trace.len();
-    let o = eval::reflect::run_builtin(s.at, n, &vs, &mut s.process);
-    let own = events_past(&s.process.trace, had);
-    let y = tell_all(&mut s.binding.to, own, &mut s.binding.given);
-    flow_of(thrown_or(y, o))
-}
-
-/// A builtin applied (`rv.invoke_r`): with method bodies (#2813), a program's method for it may take the call.
+/// A builtin applied by its name (`rv.invoke_r`): with method bodies (#2813), a program's method for it may take the call.
 fn invoke_r<O: Told, F: Foreign>(host: &Host, n: &[u8], vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.invoke_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) n.now vs) s.old result s.new }
 {
-    match &host.bodies {
-        None => invoke_bare(n, vs, s),
-        Some(_) => perform_r(host, Pick::Named(copy(n), vs), s),
-    }
+    perform_r(host, Pick::Named(copy(n), vs), s)
 }
 
 /// A value before the others (`rv.cons_vals`).
@@ -441,29 +380,12 @@ fn call_vals<O: Told, F: Foreign>(host: &Host, n: &[u8], vals: Flow<Vec<Value>>,
     }
 }
 
-/// A call of what a binding of Main holds with no method bodies (`rv.value_call_r`): a builtin's function is that builtin, by
-/// its name (#667); a type is constructed as `eval_ir` constructs it with no method bodies (#2435); any
-/// other value isn't callable here (`not_callable`, #1801).
-fn value_bare<O: Told, F: Foreign>(v: Value, vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
-    ensures { e.Runs O-Binding.state F-Foreign.state (rv.value_call_r (rv.hosted O-Binding.keep F-Foreign.answer) v vs) s.old result s.new }
-{
-    match eval::builtins::builtin_of(&v) {
-        Some(n) => invoke_bare(&n, vs, s),
-        None => match &v {
-            Value::Type(_, _) => flow_of(eval::eval_ir::bare_ctor(&v, &vs, s.at, &mut s.process.store.defs)),
-            _ => Flow::Stop(Stop::Threw(base::values::not_callable(&v, vs))),
-        },
-    }
-}
-
-/// A call of a value (`rv.value_call_r`): with method bodies (#2813), the method that takes it runs.
+/// A call of a value (`rv.value_call_r`): a builtin's function is that builtin (#667), a type is constructed, and with method
+/// bodies (#2813) the method that takes it runs; any other value isn't callable (`not_callable`, #1801).
 fn value_call_r<O: Told, F: Foreign>(host: &Host, v: Value, vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.value_call_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) v vs) s.old result s.new }
 {
-    match &host.bodies {
-        None => value_bare(v, vs, s),
-        Some(_) => perform_r(host, Pick::Of(v, vs), s),
-    }
+    perform_r(host, Pick::Of(v, vs), s)
 }
 
 /// The value's call on the arguments' values, or how they stopped (`rv.value_vals`).
@@ -762,27 +684,12 @@ fn kw_type_r<O: Told, F: Foreign>(host: &Host, ns: Vec<Vec<u8>>, s: &mut RState<
     }
 }
 
-/// `Core.kwcall`'s call after the callee's read `o` (`rv.kw_given`, #2046): `keywords::kw_call` on the
-/// process's declarations, with the NamedTuple `nv` and the positional values `pv`; or the read's exception. No method bodies.
-fn kw_given<O: Told, F: Foreign>(o: Outcome, nv: &Value, pv: &[Value], s: &RState<O, F>) -> Flow<Value>
-    ensures { result ≡ rv.kw_given o nv.now pv.now s.now.0 }
-{
-    match o {
-        Outcome::Ok(fv) => flow_of(eval::keywords::kw_call(&defs_of(&s.process).decls, &fv, nv, pv)),
-        Outcome::Thrown(y) => Flow::Stop(Stop::Threw(y)),
-    }
-}
-
-/// `Core.kwcall`'s call after the callee's read `o` (`rv.kw_res`): with method bodies (#2813), `Core.kwcall`'s own methods
-/// take it.
+/// `Core.kwcall`'s call after the callee's read `o` (`rv.kw_res`, #2046), on the NamedTuple `nv` and the positional values
+/// `pv`: with method bodies (#2813), `Core.kwcall`'s own methods take it, and with none `keywords::kw_call` does.
 fn kw_res<O: Told, F: Foreign>(host: &Host, o: Outcome, nv: Value, pv: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.kw_res (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) o nv pv) s.old result s.new }
 {
-    let taken = match &host.bodies {
-        None => return kw_given(o, &nv, &pv, s),
-        Some(_) => o,
-    };
-    match taken {
+    match o {
         Outcome::Ok(fv) => {
             let mut vs: Vec<Value> = Vec::new();
             vs.push(nv);
@@ -1557,6 +1464,26 @@ fn caught_r(c: &RCtx, y: Exception) -> RCtx
     }
 }
 
+/// Where a `try` begins: its version, and how many bindings the current module has (`rv.began`).
+fn began_r<O, F>(s: &RState<O, F>) -> (u64, usize)
+    ensures { result ≡ rv.began s.now }
+{
+    (s.at, process::cur_count(&s.process))
+}
+
+/// Whether what handles a throw may run, in a `try` that began at `t`; then the state is back in the `try`'s world
+/// (`rv.resumed`, #3140).
+fn resumes_r<O, F>(t: (u64, usize), s: &mut RState<O, F>) -> bool
+    ensures { result ≡ eqb t.1 (prs.cur_count (rv.RState.process s.old.0)) }
+    ensures state { s.new ≡ cond result (record s.old.0 { at = t.0 }, s.old.1) s.old }
+{
+    let held = t.1 == process::cur_count(&s.process);
+    if held {
+        s.at = t.0;
+    }
+    held
+}
+
 /// After a `try`'s body gave `v`: the `else`'s value, if there is one, or `v` (`rv.else_r`).
 fn else_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, v: Value, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.else_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now v (reverse rev)) s.old result s.new }
@@ -1570,7 +1497,8 @@ fn else_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, v: Value, rev: Vec
 
 /// `try`'s body, its `catch` block and its `else`, if any (`rv.catch_r`, #1637): the body's value goes on to
 /// the `else`; a throw a program may catch (`eval_ir::catchable`, #2240) goes to the catch block, which
-/// handles it; anything else leaves as it came.
+/// handles it in the `try`'s world, or is refused after a new binding, as the machine refuses it (`resumes_r`);
+/// anything else leaves as it came.
 fn catch_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.catch_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
@@ -1587,12 +1515,17 @@ fn catch_body<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, body: Res, rev
 {
     let mut rest = rev;
     let Some(arm) = rest.pop() else { return unreachable_r() };
+    let began = began_r(s);
     match reval(host, f, c, body, s) {
         Flow::Val(v) => else_r(host, f, c, v, rest, s),
         Flow::Stop(Stop::Threw(y)) => {
             if eval::eval_ir::catchable(&y) {
-                let inner = caught_r(c, y);
-                reval(host, f, &inner, arm, s)
+                if resumes_r(began, s) {
+                    let inner = caught_r(c, y);
+                    reval(host, f, &inner, arm, s)
+                } else {
+                    Flow::Stop(Stop::Threw(Exception::Refused(1565)))
+                }
             } else {
                 Flow::Stop(Stop::Threw(y))
             }
@@ -1606,7 +1539,7 @@ fn catch_body<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, body: Res, rev
 
 /// `try` with a `finally` (`rv.finally_r`, #2091): the `try` part, then the block, then the way the `try`
 /// part ended, unless the block ends otherwise. After a throw a program may catch, the block runs handling
-/// it, and it is thrown again; a throw no program may catch, or running out of fuel, leaves at once.
+/// it (`resumes_r`), and it is thrown again; a throw no program may catch, or running out of fuel, leaves at once.
 fn finally_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.finally_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
@@ -1616,13 +1549,18 @@ fn finally_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, 
     let mut rest = rev;
     let Some(inner) = rest.pop() else { return unreachable_r() };
     let Some(blk) = rest.pop() else { return unreachable_r() };
+    let began = began_r(s);
     match reval(host, f, c, inner, s) {
         Flow::Stop(Stop::Threw(y)) => {
             if eval::eval_ir::catchable(&y) {
-                let inner_c = caught_r(c, y.clone());
-                match reval(host, f, &inner_c, blk, s) {
-                    Flow::Val(_) => Flow::Stop(Stop::Threw(y)),
-                    other => other,
+                if resumes_r(began, s) {
+                    let inner_c = caught_r(c, y.clone());
+                    match reval(host, f, &inner_c, blk, s) {
+                        Flow::Val(_) => Flow::Stop(Stop::Threw(y)),
+                        other => other,
+                    }
+                } else {
+                    Flow::Stop(Stop::Threw(Exception::Refused(1565)))
                 }
             } else {
                 Flow::Stop(Stop::Threw(y))

@@ -1,0 +1,177 @@
+-- **What a call gives where no method has a body** (#2813). `reval` makes every call through the machine (`rv.perform_r`);
+-- with no bodies that is a builtin run on the process, a question put to the foreign binding, or a type constructed. The
+-- theorem against the source evaluator (`Front`) and the renaming law (`EquivariantReval`) are about such runs, and start here.
+--
+-- - `invoke-bare`: a builtin's call by its name is `bare_invoke`, the world's number asked, a pointer cast, or the builtin run
+--   with its events told.
+-- - `value-bare`: a value's call is its builtin's, a type's construction, or `not_callable`.
+-- - `kw-bare`: `Core.kwcall` is `Keywords.kw_call`.
+from Prim.Native.Nat use ℕ
+from native.List use length
+from std.Bool use cond, true, false
+from std.List use List, ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, exhausted, not_callable
+from Rattle.eval.specs.Store use Version, defs_of, with_defs, newest, heap_of
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Monad use MS, Step
+from Rattle.eval.specs.Calls use Calls, bodiless, caller, run_call, chosen, bare_kw
+from Rattle.eval.specs.EvalIr use Answers, Machine, Called, ready, of_cast, after_m, with_process, told_since, trace_m, invoked, world_m, ready_m, invoke, bare_m, kw_m
+from Rattle.eval.specs.Lemmas.Trace use Blind, blind-invoked, blind-bare
+from Rattle.eval.specs.Lemmas.Replies use told_m-since, told-same, told_step
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Construct as cs
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Keywords as kw
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.PointerCells use cast_value, cast_resolve, cast_address
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Reflect as rf
+use Rattle.lower.specs.Reval as rv
+
+-- ---- The ways such a call goes
+
+-- The foreign binding's reply, from its state, and its state after: all that an ask changes.
+abbrev pub ask_r : {S : Type 0} → Answers S → fx.Ask → rv.RState × S → fx.Reply × (rv.RState × S)
+ask_r fa q s = ((fa.0 s.1 q).0, (s.0, (fa.0 s.1 q).1))
+
+-- `Base.get_world_counter()`: the number of the newest version, asked.
+abbrev pub world_r : {S : Type 0} → Answers S → rv.RState × S → rv.Flow × (rv.RState × S)
+world_r fa s = (rv.flow_of (fx.world_outcome (ask_r fa (fx.world (newest (rv.RState.process s.0))) s).0), (ask_r fa (fx.world (newest (rv.RState.process s.0))) s).1)
+
+-- A pointer cast (`rf.cast_asked`, #3380 K2): its value, or the binding asked.
+abbrev pub cast_r : {S : Type 0} → Answers S → ptrs.Cast → rv.RState × S → rv.Flow × (rv.RState × S)
+cast_r fa a s = (rv.flow_of (rf.cast_out (ask_r fa) (length (heap_of (rv.RState.process s.0))) a s).0, (rf.cast_out (ask_r fa) (length (heap_of (rv.RState.process s.0))) a s).1)
+
+-- A builtin run at version `a`, and what it printed told to the environment binding (#3710): a failed write throws, and the
+-- process keeps all that the builtin did.
+abbrev pub run_r : {S : Type 0} → Answers S → Version → List ℕ → List Value → Process × S → rv.Flow × (Process × S)
+run_r fa a n vs ps =
+  (rv.flow_of (rf.thrown_or (told_since fa ps.1 (pr.Process.trace ps.0) (pr.Process.trace (rf.run_builtin a n vs ps.0).1)).0 (rf.run_builtin a n vs ps.0).0),
+   ((rf.run_builtin a n vs ps.0).1, (told_since fa ps.1 (pr.Process.trace ps.0) (pr.Process.trace (rf.run_builtin a n vs ps.0).1)).1))
+
+abbrev pub cast_or_run : {S : Type 0} → Answers S → Option ptrs.Cast → List ℕ → List Value → rv.RState × S → rv.Flow × (rv.RState × S)
+cast_or_run fa o n vs s = elim o [
+  | some a ↦ cast_r fa a s
+  | none ↦ zoom rv.told_lens (run_r fa (rv.RState.at s.0) n vs) s
+]
+
+abbrev pub bare_invoke : {S : Type 0} → Answers S → List ℕ → List Value → rv.RState × S → rv.Flow × (rv.RState × S)
+bare_invoke fa n vs s = cond (rf.world_ask n vs) (world_r fa s) (cast_or_run fa (rf.cast_asked (defs_of (rv.RState.process s.0)) n vs) n vs s)
+
+-- A type constructed (#2435): `cs.bare_ctor` on the process's definitions, at the state's version.
+abbrev pub bare_r : {S : Type 0} → Value → List Value → rv.RState × S → rv.Flow × (rv.RState × S)
+bare_r v vs s = zoom rv.process_lens
+  (λ p. (rv.flow_of (cs.bare_ctor v vs (rv.RState.at s.0) (defs_of p)).0, with_defs (cs.bare_ctor v vs (rv.RState.at s.0) (defs_of p)).1 p)) s
+
+abbrev pub bare_value : {S : Type 0} → Answers S → Option (List ℕ) → Value → List Value → rv.RState × S → rv.Flow × (rv.RState × S)
+bare_value fa o v vs s = elim o [
+  | some n ↦ bare_invoke fa n vs s
+  | none ↦ cond (cs.is_typ v) (bare_r v vs s) (rv.threw (not_callable v vs), s)
+]
+
+-- ---- A call performed is that way
+
+-- With no bodies an `exhausted` is thrown, as any other exception.
+pub flow-bare : (r : Outcome) → rv.flow_ran none r ≡ rv.flow_of r
+flow-bare (done v) = refl
+flow-bare (stop exhausted) = refl
+flow-bare (stop other) = refl
+
+mod _ {S : Type 0} (fa : Answers S) where
+  -- What was chosen, `c`, run, where nothing was told.
+  over : rv.RState × S → Step Called → Machine → rv.Flow × (rv.RState × S)
+  over s x n =
+    let r = bind_step (x, (n, s.1)) (run_call (bodiless fa)) in (rv.flow_ran none r.0, rv.with_process (Machine.process r.1.0) (s.0, r.1.1))
+
+  -- From what the choice does to the machine, and then to the bindings.
+  told : (k : MS Machine Called) → ((t : List pr.Event) → Blind (after_m t) k) → (s : rv.RState × S)
+      → rv.perform_r (bodiless fa) k s
+        ≡ (let m = caller (rv.RState.at s.0) (rv.RState.process s.0) in
+           let w = told_since fa s.1 (trace_m m) (trace_m (k m).1) in
+           let r = bind_step (told_step w.0 (k m).0, ((k m).1, w.1)) (run_call (bodiless fa)) in
+           (rv.flow_ran none r.0, rv.with_process (Machine.process r.1.0) (s.0, r.1.1)))
+  unfolding rv.perform_r
+  told k h s =
+    ap (λ x. let r = bind_step x (run_call (bodiless fa)) in (rv.flow_ran none r.0, rv.with_process (Machine.process r.1.0) (s.0, r.1.1)))
+      (told_m-since fa k h (caller (rv.RState.at s.0) (rv.RState.process s.0), s.1))
+
+  -- A choice that tells nothing.
+  untold : (k : MS Machine Called) → ((t : List pr.Event) → Blind (after_m t) k) → (s : rv.RState × S) → (x : Step Called) (n : Machine)
+      → k (caller (rv.RState.at s.0) (rv.RState.process s.0)) ≡ (x, n) → trace_m n ≡ pr.Process.trace (rv.RState.process s.0)
+      → rv.perform_r (bodiless fa) k s ≡ over s x n
+  unfolding over
+  untold k h s x n e q =
+    let t = pr.Process.trace (rv.RState.process s.0) in
+    let G : Step Called × Machine → (Option Exception × S) → rv.Flow × (rv.RState × S) = λ y w.
+      let r = bind_step (told_step w.0 y.0, (y.1, w.1)) (run_call (bodiless fa)) in (rv.flow_ran none r.0, rv.with_process (Machine.process r.1.0) (s.0, r.1.1)) in
+    told k h s ∙ ap (λ y. G y (told_since fa s.1 t (trace_m y.1))) e ∙ ap (λ u. G (x, n) (told_since fa s.1 t u)) q ∙ ap (G (x, n)) (told-same fa s.1 t)
+
+  pub invoke-bare : (n : List ℕ) (vs : List Value) (s : rv.RState × S) → rv.invoke_r (bodiless fa) n vs s ≡ bare_invoke fa n vs s
+  unfolding over rv.invoke_r
+  invoke-bare n vs s =
+    let p = rv.RState.process s.0 in
+    let m = caller (rv.RState.at s.0) p in
+    let k = invoked n vs in
+    let h : (t : List pr.Event) → Blind (after_m t) k = λ t. blind-invoked t n vs in
+    elim (rf.world_ask n vs) as (λ c. rf.world_ask n vs ≡ c → rv.perform_r (bodiless fa) k s ≡ cond c (world_r fa s) (cast_or_run fa (rf.cast_asked (defs_of p) n vs) n vs s)) [
+      | true ↦ λ a. untold k h s (world_m m).0 m (rw (a) refl) refl ∙ ap (λ f. (f, (world_r fa s).1)) (flow-bare (fx.world_outcome (fa.0 s.1 (fx.world (newest p))).0))
+      | false ↦ λ a. elim (rf.cast_asked (defs_of p) n vs) as (λ o. rf.cast_asked (defs_of p) n vs ≡ o → rv.perform_r (bodiless fa) k s ≡ cast_or_run fa o n vs s) [
+          | some c ↦ λ q. untold k h s (done (of_cast c)) m (rw (a, q) refl) refl ∙ asked c
+          | none ↦ λ q.
+              let r = rf.run_builtin (rv.RState.at s.0) n vs p in
+              let w = told_since fa s.1 (pr.Process.trace p) (pr.Process.trace r.1) in
+              let e : k m ≡ ready_m (invoke n vs) m = rw (a, q) refl in
+              told k h s
+                ∙ ap (λ (y : Step Called × Machine). let u = told_since fa s.1 (pr.Process.trace p) (trace_m y.1) in
+                    let z = bind_step (told_step u.0 y.0, (y.1, u.1)) (run_call (bodiless fa)) in
+                    (rv.flow_ran none z.0, rv.with_process (Machine.process z.1.0) (s.0, z.1.1))) e
+                ∙ ran w.0 r.0 r.1 w.1
+        ] refl
+    ] refl
+    where
+      asked : (c : ptrs.Cast) → over s (done (of_cast c)) (caller (rv.RState.at s.0) (rv.RState.process s.0)) ≡ cast_r fa c s
+      asked (cast_value v) = refl
+      asked (cast_resolve i dn) = ap (λ f. (f, (cast_r fa (cast_resolve i dn) s).1)) (flow-bare (rf.cast_out (ask_r fa) (length (heap_of (rv.RState.process s.0))) (cast_resolve i dn) s).0)
+      asked (cast_address sg c o) = ap (λ f. (f, (cast_r fa (cast_address sg c o) s).1)) (flow-bare (rf.cast_out (ask_r fa) (length (heap_of (rv.RState.process s.0))) (cast_address sg c o) s).0)
+      ran : (y : Option Exception) (o : Outcome) (q : Process) (t : S)
+        → ◌≡◌ {A = rv.Flow × (rv.RState × S)} (let z = bind_step (told_step y (map_step ready o), (with_process q (caller (rv.RState.at s.0) (rv.RState.process s.0)), t)) (run_call (bodiless fa)) in
+            (rv.flow_ran none z.0, rv.with_process (Machine.process z.1.0) (s.0, z.1.1)))
+          (rv.flow_of (rf.thrown_or y o), rv.with_process q (s.0, t))
+      ran none (ok v) q t = refl
+      ran none (thrown x) q t = ap (λ f. (f, rv.with_process q (s.0, t))) (flow-bare (thrown x))
+      ran (some x) (ok v) q t = ap (λ f. (f, rv.with_process q (s.0, t))) (flow-bare (thrown x))
+      ran (some x) (thrown z) q t = ap (λ f. (f, rv.with_process q (s.0, t))) (flow-bare (thrown x))
+
+  -- A choice made at once: its outcome, and the process, where it told nothing.
+  ready-bare : (k : MS Machine Value) → ((t : List pr.Event) → Blind (after_m t) (ready_m k)) → (s : rv.RState × S) → (o : Outcome) (n : Machine)
+      → k (caller (rv.RState.at s.0) (rv.RState.process s.0)) ≡ (o, n) → trace_m n ≡ pr.Process.trace (rv.RState.process s.0)
+      → rv.perform_r (bodiless fa) (ready_m k) s ≡ (rv.flow_of o, rv.with_process (Machine.process n) s)
+  unfolding over
+  ready-bare k h s o n e q =
+    untold (ready_m k) h s (map_step ready o) n (ap (λ y. (map_step ready y.0, y.1)) e) q ∙ out o
+    where
+      out : (o : Outcome) → over s (map_step ready o) n ≡ (rv.flow_of o, rv.with_process (Machine.process n) s)
+      out (ok v) = refl
+      out (thrown y) = ap (λ f. (f, rv.with_process (Machine.process n) s)) (flow-bare (thrown y))
+
+  pub value-bare : (v : Value) (vs : List Value) (s : rv.RState × S) → rv.value_call_r (bodiless fa) v vs s ≡ bare_value fa (b.builtin_of v) v vs s
+  unfolding rv.invoke_r rv.value_call_r
+  value-bare v vs s =
+    let m = caller (rv.RState.at s.0) (rv.RState.process s.0) in
+    elim (b.builtin_of v) as (λ o. rv.perform_r (bodiless fa) (chosen none v vs o) s ≡ bare_value fa o v vs s) [
+      | some n ↦ invoke-bare n vs s
+      | none ↦ elim (cs.is_typ v) as (λ c. cs.is_typ v ≡ c → rv.perform_r (bodiless fa) (ready_m (bare_m v vs)) s ≡ cond c (bare_r v vs s) (rv.threw (not_callable v vs), s)) [
+          | true ↦ λ e. ready-bare (bare_m v vs) (λ t. blind-bare t v vs) s (bare_m v vs m).0 (bare_m v vs m).1 refl (rw (e) refl) ∙ rw (e) refl
+          | false ↦ λ e. ready-bare (bare_m v vs) (λ t. blind-bare t v vs) s (bare_m v vs m).0 (bare_m v vs m).1 refl (rw (e) refl) ∙ rw (e) refl
+        ] refl
+    ]
+
+  pub kw-bare : (fv nv : Value) (pv : List Value) (s : rv.RState × S)
+      → rv.kw_res (bodiless fa) (ok fv) nv pv s ≡ (rv.flow_of (kw.kw_call (pr.Defs.decls (defs_of (rv.RState.process s.0))) fv nv pv), s)
+  kw-bare fv nv pv s =
+    let m = caller (rv.RState.at s.0) (rv.RState.process s.0) in
+    ready-bare (bare_kw (nv ∷ fv ∷ pv)) (λ t m1. refl) s (kw_m fv nv pv m).0 m refl refl

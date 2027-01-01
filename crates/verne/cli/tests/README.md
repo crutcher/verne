@@ -19,7 +19,9 @@ that they had.
 
 `src/module_free_tests.rt` asks `never_binds` (#4386) about real programs: `y = 1; f(x::Int64) = (x + 1; x); println(f(y))`
 never binds Main's `+`, as its run shows too, and a program that binds it, hands a module on or enters a body that reads
-one is refused.
+one is refused. It asks `keeps_call` about programs that give `!=` a method: for `Int64`, which changes `1 != 1` and binds no
+name, and for a struct of their own, which doesn't. One more changes what `coalesce(missing, 1)` gives and gets a yes: the same
+method is picked, and what it calls in turn isn't asked.
 
 ## Running it
 
@@ -34,3 +36,7 @@ A failure prints the test's name and the `expect` log: each failed check's value
 - **Tests only.** The tests are `#[cfg(test)]` code, proved on `cli`'s contracts. The package's one spec is
   its Allows table: the tests may do anything, as inside `cli`.
 - **The programs' tests stay with them:** [`driver`](../driver) and [`verne`](../verne) have their own.
+
+`src/stretch_tests.rt` runs calls of program functions with `eval::stretch`'s turns ahead and without (#2907): the same end (an exception
+with its value), events and backtrace at every fuel and depth tried, methods chosen by changing types, what a loop changes as it runs, and that a loop whose
+body only computes and calls leaves fewer than 100 turns to the machine's own loop.
