@@ -910,10 +910,46 @@ means; its clause `means` states it.
 | Name | Says |
 |---|---|
 | `Means`, `means` | **A yes is a theorem about the program's run**, beside any environment binding that is told each event and lets every write succeed (`RunWith.relaying`, as the binary's is): it ends without asking for a file, and leaves `x` in `Main` and each user module as `p` has it. Nothing is said of Base's own binding. Asked is that `p` and the foreign binding's replies are valid. |
-| `never-binds-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
+| `EndsIn`, `ends-in` | The same of `end_of`, which gives the process that the program ends in, its output dropped: the told run ends in exactly that process. So what is computed of it is true of the program's end. |
+| `end-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
 | `told-as-dropped` | The check's answer is the same beside a binding that is told the events as with the events dropped, so one run stands for all of them. |
 
 cli's `never_binds` is this from Base's process, through the binary's foreign binding.
+
+## Whether a call still picks the same method after a program (`keeps_call.rt`, #4386)
+
+That a program never binds `!=` doesn't say that `1 != 1` is still `false` after it:
+`(::typeof(!=))(a::Int64, b::Int64) = true` binds no name. `keeps_call(x, vs, fuel, top, p, env)` asks for both, in one run:
+`end_of` gives the process `q` that the program ends in, and `same_call` looks at the call of Base's `x` with arguments of the
+types of `vs` there. It says `true` only if
+
+- Base's `x` is the same function in `q` as in `p`;
+- the method table of `q` is `p`'s with methods added after it, and each method of `p`'s is live in each world from `p`'s on, or
+  in none;
+- dispatch's verdict on the call and each added method's signature is a plain no (a question that it gives up on is a `false`); and
+- dispatch picks one method for the call in `p`, and the same in `q`. This asks nothing about how the two type stores differ: it
+  is computed in both.
+
+**The same method is picked; what it calls in turn isn't asked.** So a yes doesn't say that the call gives the same.
+`(::typeof(coalesce))(x::Int64) = 5` gets a yes for `coalesce(missing, 1)`, which is 1 before it and 5 after, since Base's method for
+`missing` calls `coalesce(1)`.
+
+A method of `!=` for a struct of the program's own doesn't matter to `1 != 1`. A function that is built in and has no method in
+the prelude, such as `+` of two `Int64`s, is a `false`. An argument that is an open type, such as
+`Vector`, is a `false`. What isn't asked: whether Verne refuses the call in `q` because the prelude lacks a method of Julia's
+(R1584); then there is no answer, and no wrong one. Nor is anything stated about the processes on the way to `q`.
+
+`specs/KeepsCall.antt` is what it computes, and `lemmas/KeepsCall.antt` what a yes means, as the clause `means` states it.
+
+| Name | Says |
+|---|---|
+| `Keeps`, `keeps` | **A yes is a theorem about the program's run**, told as `Means`' is: it ends in a process `q`, with `x` bound in `Main` and each user module as in `p`; the bodies of `p`'s methods are where they were; and the call picks the method that it picked (`Same_call`). |
+| `Same_call`, `same-call` | In `q`, Base's `x` is the function it was, the call has a type to be dispatched on, and dispatch picks for it, in each world from `p`'s on, the method that it picks in `p`. |
+| `only-added`, `chosen-as` | The part about tables: one that grew only by methods that the call misses gives the old answer. |
+| `picked-runs`, `same-pick` | The part about the method: what the check computed in both processes. |
+| `bodies-stay` | The program's statements add their methods' bodies after those that were there. |
+
+cli's `keeps_call` is this from Base's process, through the binary's foreign binding.
 
 ## Exported lemmas (`lemmas/StatementsBy.antt`, #4418)
 
