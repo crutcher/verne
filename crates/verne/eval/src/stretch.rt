@@ -1,11 +1,12 @@
 //! Turns made ahead of the machine's loop (`ahead::Ahead`): a stretch of them, over the same states, without what a turn of the loop
-//! goes through for the binding, and with a memory. Within a stretch the process doesn't change, nor the world that the code runs
-//! in; so a global reads as it read before, and a call of the same function on arguments of the same types enters the same body.
-//! Both are remembered while the stretch lasts, and forgotten after.
+//! goes through for the binding, and with a memory. Within a stretch the heap may change and types may be added to the store; nothing
+//! else of the process does, nor the world that the code runs in. So a global reads as it read before, and a call of the same function
+//! on arguments of the same types enters the same body. Both are remembered while the stretch lasts, and forgotten after; the bodies
+//! also once the store has grown, as a new type may change what dispatch answers from it.
 //!
-//! A stretch goes on over the statements that change nothing but the frames: operands, slots, jumps, returns to a caller, a call of
-//! one of the program's own methods, and a call of a builtin that neither changes the process nor prints, where its answer is a
-//! value. It stops before anything else, and the loop's own turn makes it.
+//! A stretch goes on over operands, slots, jumps, returns to a caller, a call of one of the program's own methods, and a call of a
+//! builtin that doesn't print and changes at most the heap and the store's end, where its answer is a value. It stops before anything
+//! else, and the loop's own turn makes it.
 
 use crate::ahead::Ahead;
 use crate::builtins::{binary, builtin_of, unary, value_op};
@@ -18,7 +19,7 @@ use crate::unheld::{unheld, win_ids, win_own};
 use base::int64;
 use base::values::{same_bytes, Outcome, Value};
 use core::marker::Model;
-use dispatch::Dispatched;
+use dispatch::{new_cache, Dispatched};
 use ir::{Module, Operand, Rhs, Stmt, Target};
 use lexer::scan::same;
 use types::builtins::{BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, STRING, SUBSTRING_STRING, SYMBOL, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
@@ -32,6 +33,7 @@ ghost { use Rattle.eval.specs.Lemmas.Stretch as lem };
 ghost { use Rattle.eval.specs.Lemmas.Pinned as pin };
 ghost { use Rattle.eval.specs.Lemmas.Operating as opr };
 ghost { use Rattle.eval.specs.Lemmas.Quiet as qt };
+ghost { use Rattle.eval.specs.Lemmas.Appending as app };
 ghost { use Rattle.eval.specs.Ops as ops };
 ghost { use Rattle.eval.specs.Process as prs };
 ghost { from Prim.Native.Nat use ℕ };
@@ -348,23 +350,35 @@ fn operated(k: u64, vs: &[Value]) -> Option<Value>
     None
 }
 
-/// What operation `k`, one that changes nothing and prints nothing (`qt.quiet_op`), answers for `vs`, where no method of the
-/// program's and no test of the machine's comes before it and the answer is a value: `s_builtin`'s, the machine as it was.
-fn quiet_called(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
-    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.now v }
+/// Whether nothing comes before the builtin of operation `k` on `vs`: no method of the program's, and none of the machine's own tests
+/// (`qt.Clear`).
+fn clear(k: u64, vs: &[Value], m: &Machine) -> bool
+    ensures { result ≡ true → qt.Clear (qt.name_of k) vs.now m.now }
 {
-    if !quiet_op(k) {
-        return None;
-    }
     let n = crate::ops::canon(k);
-    if crate::named_tuples::printing(k, vs) || may_take(n, vs) || meets_base(n, vs, m) {
-        return None;
+    if may_take(n, vs) || meets_base(n, vs, m) {
+        return false;
     }
     let ss = store::seals_of(&m.process);
     let d = store::defs_of(&m.process);
     if eq_inside(ss, d, n, vs) || (closed(n) && all_owned(&d.decls, vs)) || made_reach(ss, d, store::base_globals_of(&m.process), n, vs) {
+        return false;
+    }
+    true
+}
+
+/// What operation `k`, one that changes nothing and prints nothing (`qt.quiet_op`), answers for `vs`, where nothing comes before it
+/// and the answer is a value: `s_builtin`'s, the machine as it was.
+fn quiet_called(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
+    requires { qt.quiet_op k ≡ true }
+    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.now v m.now }
+{
+    if crate::named_tuples::printing(k, vs) || !clear(k, vs, m) {
         return None;
     }
+    let n = crate::ops::canon(k);
+    let ss = store::seals_of(&m.process);
+    let d = store::defs_of(&m.process);
     let r = if k == 31 {
         crate::reflect::getfield_p(ss, n, vs, d, store::heap_of(&m.process))
     } else {
@@ -377,6 +391,38 @@ fn quiet_called(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
     }
 }
 
+/// Whether no value is an open type (`app.asks_closed`).
+fn asks_closed(vs: &[Value]) -> bool
+    ensures { result ≡ app.asks_closed vs.now }
+{
+    vs.is_empty() || !crate::builtins::open_type(&vs[0])
+}
+
+/// What operation `k`, one that may write the heap and add types to the store (`qt.heap_op`), answers for `vs`, where nothing comes
+/// before it and the answer is a value: `s_builtin`'s, and the machine as that leaves it. Else the machine is as it was: an exception
+/// leaves the heap alone, and the types that were added go again.
+fn heap_called(k: u64, vs: &[Value], m: &mut Machine) -> Option<Value>
+    requires { qt.heap_op k ≡ true }
+    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.old v m.new }
+    ensures none { result ≡ None → m.new ≡ m.old }
+{
+    if crate::modules::is_module_call(k, vs) || !asks_closed(vs) || !clear(k, vs, m) {
+        return None;
+    }
+    let len = m.process.store.defs.store.len();
+    let p = &mut m.process;
+    match crate::reflect::call_process(&p.store.seals, canon(k), vs, &mut p.store.defs, &mut p.store.heap) {
+        Outcome::Ok(v) => Some(v),
+        Outcome::Thrown(_) => {
+            if p.store.defs.store.len() != len {
+                p.store.defs.cache = new_cache();
+                p.store.defs.store.truncate(len);
+            }
+            None
+        }
+    }
+}
+
 /// Whether operation `k` changes nothing and prints nothing (`qt.quiet_op`).
 fn quiet_op(k: u64) -> bool
     ensures { result ≡ qt.quiet_op k }
@@ -384,14 +430,33 @@ fn quiet_op(k: u64) -> bool
     (k == 31) | ((1 <= k) & (k <= 138) & !crate::ops::proc_op(k) & (k != 22) & (k != 23) & (k != 127))
 }
 
-/// What operation `k` answers for the values, the machine as it was: of scalars by its operator, else as the machine calls it.
-fn answered(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
-    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.now v }
+/// Whether operation `k` may write the heap and add types to the store, and no more (`qt.heap_op`).
+fn heap_op(k: u64) -> bool
+    ensures { result ≡ qt.heap_op k }
 {
-    match operated(k, vs) {
-        Some(v) => Some(v),
-        None => quiet_called(k, vs, m),
+    crate::ops::proc_op(k) & (k <= 138) & !(crate::ops::is_swapfield(k) | crate::ops::is_replacefield(k) | crate::ops::is_pointerset(k) | crate::ops::is_typevar(k) | crate::ops::is_unionall(k))
+}
+
+/// Whether a stretch goes on over operation `k` (`qt.goes_op`).
+fn goes_op(k: u64) -> bool
+    ensures { result ≡ qt.goes_op k }
+{
+    quiet_op(k) || heap_op(k)
+}
+
+/// What operation `k` answers for the values, and the machine that it leaves: of scalars by its operator, else as the machine calls it.
+fn answered(k: u64, vs: &[Value], m: &mut Machine) -> Option<Value>
+    requires { qt.goes_op k ≡ true }
+    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.old v m.new }
+    ensures none { result ≡ None → m.new ≡ m.old }
+{
+    if let Some(v) = operated(k, vs) {
+        return Some(v);
     }
+    if quiet_op(k) {
+        return quiet_called(k, vs, m);
+    }
+    heap_called(k, vs, m)
 }
 
 /// The operands' values, if each has one.
@@ -438,14 +503,15 @@ fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut V
     Some(Called::Enter(b + 1, entry_frame(b + 1, body, fv, &ys, m.frame.at)))
 }
 
-/// What the call `xs` gives (`spec.s_call_with`), where a stretch makes it: an operator's answer, or a method's entry.
+/// What the call `xs` gives (`spec.s_call_with`), where a stretch makes it: a builtin's answer, or a method's entry. If none, the machine is
+/// as it was.
 fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> Option<Called>
     requires names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.old }
     requires calls { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
-    ensures same { m.new ≡ m.old }
+    ensures none { result ≡ None → m.new ≡ m.old }
     ensures names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.new }
     ensures calls { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
-    ensures { (r : _) → result ≡ Some r → lem.Calls bodies.now c.now xs.now m.old r × lem.Fits bodies.now r }
+    ensures { (r : _) → result ≡ Some r → lem.Calls bodies.now c.now xs.now m.old m.new r × lem.Fits bodies.now m.old m.new r }
 {
     let Some(bs) = bodies else {
         return None;
@@ -457,7 +523,7 @@ fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>,
         Operand::Global(Module::Base, n) => {
             let k = op_of(n);
             if k != 0 {
-                if !quiet_op(k) || !same_bytes(n, canon(k)) {
+                if !goes_op(k) || !same_bytes(n, canon(k)) {
                     return None;
                 }
                 let vs = values_of(c, args, m, names)?;
@@ -473,7 +539,7 @@ fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>,
         }
         Operand::Global(Module::Core, n) => {
             let k = op_of(n);
-            if !quiet_op(k) {
+            if !goes_op(k) {
                 return None;
             }
             if !same_bytes(n, canon(k)) {
@@ -486,7 +552,7 @@ fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>,
         _ => {
             let fv = value_of(c, f, m, names)?;
             let k = value_op(&fv);
-            if (k != 0) & !quiet_op(k) {
+            if (k != 0) & !goes_op(k) {
                 return None;
             }
             let vs = values_of(c, args, m, names)?;
@@ -628,8 +694,13 @@ impl Ahead for Stretch {
             if s.m.frame.at != w {
                 return;
             }
+            let len = s.m.process.store.defs.store.len();
             if !turn_quiet(lim, ci, bodies, s, &mut names, &mut calls) {
                 return;
+            }
+            // A turn that added types may have made a call's type that a lookup was made without.
+            if s.m.process.store.defs.store.len() != len {
+                calls = Vec::new();
             }
         }
     }
