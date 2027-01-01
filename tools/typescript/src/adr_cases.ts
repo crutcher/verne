@@ -162,6 +162,13 @@ export function cases(): Case[] {
       what: "A macro in a module's body doesn't see what the statement before it defined (new in 1.14)",
       places: ["docs/frontier/rfcs/07-staged-top-level.md"],
     },
+    {
+      n: "0018",
+      file: "0018-unsigned-range-index.md",
+      issue: 4451,
+      what: "An unsigned index can't reach a range's negative element",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/eval/specs/Builtins.antt"],
+    },
   ];
 }
 
