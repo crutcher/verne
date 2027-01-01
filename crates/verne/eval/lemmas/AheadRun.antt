@@ -1,0 +1,311 @@
+-- A run of the evaluator beside the same run with more fuel (#2813), over any binding: RFC 01's limit law on code, as `Ahead` has it
+-- on the trees. `Fuel` says when the two are the same. This says what lies between them when they aren't.
+--
+-- - `run-since`: whatever a run changes outside itself is by its exchanges with the binding, told and asked, at every depth and fuel.
+-- - `run-grown`: a run with more fuel goes on from where the shorter run stopped.
+-- - `perform-since`, `perform-grown`: both, for a call performed by a caller with no frame (`Calls.perform`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌, ◌^◌
+from native.Bool use ltb
+from std.Bool use true, false, cond
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, unsupported, exhausted, ok, thrown
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS, bind
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.Store use Version
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Calls use Calls, callee_run, answer_value, run_call, caller, perform, granted_to
+from Rattle.eval.specs.EvalIr use
+    Answers, Machine, Result, finished, out_of_fuel, Control, SControl, next, jump, returned, plain, s_call, s_ask, Asked, ask_call, ask_new, ask_world,
+    ask_resolve, ask_address, Dest, Called, ready, enter, asked, answered, deliver, took, body_at, with_frame, with_flight, returned_from, run_called,
+    run_control, s_step, step_with, step_result, caught, told_m, trace_m, quiet_m, runner, run_from_with, stmt_at, heap_end, alloc_of, on_m
+from Rattle.eval.specs.Lemmas.Ahead use Look, Since, since-same, since-trans, since-told, since-asked
+from Rattle.eval.specs.Lemmas.Hearing use deliver-keeps
+from Rattle.eval.specs.Lemmas.Noted use granted-keeps
+from Rattle.eval.specs.Lemmas.Perform use answered-value, with_fuel
+from Rattle.eval.specs.Lemmas.Fuel use control_more
+
+-- What a run shows: the events that it traced, and the binding's state.
+abbrev pub shown : {S : Type 0} → Look (Machine × S) S
+shown ms = (trace_m ms.0, ms.1)
+
+mod _ {S : Type 0} (fa : Answers S) where
+
+  -- From `s` to `t` by exchanges alone.
+  abbrev pub Grown : Machine × S → Machine × S → Type 0
+  Grown s t = Since fa shown s t
+
+  pub grown-same : (s t : Machine × S) → shown t ≡ shown s → Grown s t
+  grown-same s t e = since-same fa shown s t e
+
+  pub grown-refl : (s : Machine × S) → Grown s s
+  grown-refl s = grown-same s s refl
+
+  pub grown-trans : (s t u : Machine × S) → Grown s t → Grown t u → Grown s u
+  grown-trans s t u p q = since-trans fa shown s t u p q
+
+  -- **An action, its events told:** they are its exchanges.
+  pub told-grown : {A : Type 0} (k : MS Machine A) (s : Machine × S) → Grown s (told_m fa k s).1
+  unfolding told_m
+  told-grown k s = since-told fa shown s (told_m fa k s).1 (trace_m (k (quiet_m s.0)).1) refl
+
+  -- **An ask** is one exchange, or none where the heap is full.
+  pub answer-grown : (q : Asked) (s : Machine × S) → Grown s (answer_value fa q s).1
+  answer-grown (ask_new c) s =
+    let r = (fa.0 s.1 (fx.alloc (alloc_of c))).0 in
+    elim (ltb (heap_end s.0) (2 ^ 32)) as (λ o. Grown s (cond {A = Step Value × (Machine × S)} o
+        ((granted_to c r s.0).0, ((granted_to c r s.0).1, (fa.0 s.1 (fx.alloc (alloc_of c))).1)) (stop unsupported, s)).1) [
+      | true ↦ since-asked fa shown s ((granted_to c r s.0).1, (fa.0 s.1 (fx.alloc (alloc_of c))).1) (fx.alloc (alloc_of c)) (ap (λ t. (t, (fa.0 s.1 (fx.alloc (alloc_of c))).1)) (granted-keeps c r s.0))
+      | false ↦ grown-refl s
+    ]
+  answer-grown (ask_call q) s = since-asked fa shown s (answer_value fa (ask_call q) s).1 (fx.call q) refl
+  answer-grown (ask_world v) s = since-asked fa shown s (answer_value fa (ask_world v) s).1 (fx.world v) refl
+  answer-grown (ask_resolve k dn) s = since-asked fa shown s (answer_value fa (ask_resolve k dn) s).1 (fx.resolve k) refl
+  answer-grown (ask_address sg c o) s = since-asked fa shown s (answer_value fa (ask_address sg c o) s).1 (fx.address c) refl
+
+  -- A value delivered to its place shows nothing.
+  delivered-grown : (d : Dest) (s : Machine × S) (x : Step Value × (Machine × S)) → Grown s x.1 → Grown s (bind_step x (λ v. on_m (deliver d v))).1
+  delivered-grown d s (done v, t) h =
+    grown-trans s t (on_m (deliver d v) t).1 h (grown-same t (on_m (deliver d v) t).1 (ap (λ l. (l, t.1)) (deliver-keeps d v t.0)))
+  delivered-grown d s (stop y, t) h = h
+
+  answered-grown : (q : Asked) (d : Dest) (s : Machine × S) → Grown s (answered fa q d s).1
+  answered-grown q d s = subst (λ x. Grown s x.1) (sym (answered-value fa q d s)) (delivered-grown d s (answer_value fa q s) (answer-grown q s))
+
+  -- A throw caught, or passed on, shows nothing.
+  caught-shown : (i : ℕ) (x : Step Control × (Machine × S)) → shown (caught i x).1 ≡ shown x.1
+  caught-shown i (done c, t) = refl
+  caught-shown i (stop y, t) = grind
+
+  -- A caller takes its callee's end back.
+  back-grown : (x : Result × (Machine × S)) (s : Machine × S) → Grown s x.1 → Grown s (returned_from x s).1
+  back-grown x s h = grown-trans s x.1 (returned_from x s).1 h (grown-same x.1 (returned_from x s).1 (grind))
+
+  mod _ (bs : Option (List Code)) where
+
+    abbrev Runs : Type 0
+    Runs = Code → Machine × S → Result × (Machine × S)
+
+    abbrev pub Adds : Runs → Type 0
+    Adds r = (b : Code) (s : Machine × S) → Grown s (r b s).1
+
+    called-grown : (r : Runs) → Adds r → (c : Called) (s : Machine × S) → Grown s (run_called r bs c s).1
+    called-grown r R (ready v) s = grown-refl s
+    called-grown r R (asked q) s = grown-refl s
+    called-grown r R (enter k fr) s =
+      let t : Machine × S = (with_frame fr s.0, s.1) in
+      elim (body_at bs k) as (λ o. body_at bs k ≡ o → Grown s (run_called r bs (enter k fr) s).1) [
+        | none ↦ λ e. rw (e) (grown-refl s)
+        | some body ↦ λ e. rw (e) (back-grown (r body t) s (grown-trans s t (r body t).1 (grown-same s t refl) (R body t)))
+      ] refl
+
+    control-grown : (r : Runs) → Adds r → (c : SControl) (s : Machine × S) → Grown s (run_control fa r bs c s).1
+    control-grown r R (plain c) s = grown-refl s
+    control-grown r R (s_ask q d) s = answered-grown q d s
+    control-grown r R (s_call k fr d) s = delivered-grown d s (run_called r bs (enter k fr) s) (called-grown r R (enter k fr) s)
+
+    step-grown : (r : Runs) → Adds r → (ci : Code) (i : ℕ) (st : XStmt) (s : Machine × S) → Grown s (caught i (step_with fa r bs ci i st s)).1
+    step-grown r R ci i st s =
+      let x = told_m fa (s_step bs ci i st) s in
+      let y = step_with fa r bs ci i st s in
+      grown-trans s y.1 (caught i y).1
+        (elim x.0 as (λ z. x.0 ≡ z → Grown s y.1) [
+          | done c ↦ λ e. rw (e) (grown-trans s x.1 (run_control fa r bs c x.1).1 (told-grown (s_step bs ci i st) s) (control-grown r R c x.1))
+          | stop z ↦ λ e. rw (e) (told-grown (s_step bs ci i st) s)
+        ] refl)
+        (grown-same y.1 (caught i y).1 (caught-shown i y))
+
+    abbrev pub run : ℕ → ℕ → Code → ℕ → Machine × S → Result × (Machine × S)
+    run k f ci i s = run_from_with fa (runner fa bs k) bs ci f i s
+
+    abbrev onward : ℕ → ℕ → Code → ℕ → Step Control × (Machine × S) → Result × (Machine × S)
+    onward k f ci i x = bind_split step_result x (λ c t. elim c [
+      | next ↦ run k f ci (suc i) t
+      | jump l ↦ run k f ci l t
+      | returned v ↦ (finished (ok v), t)
+    ])
+
+    mod _ (k : ℕ) (D : (f : ℕ) → Adds (runner fa bs k f)) where
+      on-since : (ci : Code) (f : ℕ) → ((i : ℕ) (s : Machine × S) → Grown s (run k f ci i s).1) → (i : ℕ) (x : Step Control × (Machine × S))
+          → Grown x.1 (onward k f ci i x).1
+      on-since ci f H i (done next, t) = H (suc i) t
+      on-since ci f H i (done (jump l), t) = H l t
+      on-since ci f H i (done (returned v), t) = grown-refl t
+      on-since ci f H i (stop y, t) = grown-refl t
+
+      code-since : (ci : Code) (f i : ℕ) (s : Machine × S) → Grown s (run k f ci i s).1
+      code-since ci zero i s = grown-refl s
+      code-since ci (suc f) i s =
+        elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → Grown s (run k (suc f) ci i s).1) [
+          | none ↦ λ e. rw (e) (grown-refl s)
+          | some st ↦ λ e.
+              let x = caught i (step_with fa (runner fa bs k f) bs ci i st s) in
+              rw (e) (grown-trans s x.1 (onward k f ci i x).1 (step-grown (runner fa bs k f) (D f) ci i st s) (on-since ci f (code-since ci f) i x))
+        ] refl
+
+    -- **What a body's run changes outside itself is its exchanges**, at every depth and fuel.
+    pub runner-since : (k f : ℕ) → Adds (runner fa bs k f)
+    unfolding runner
+    runner-since zero f b s = grown-refl s
+    runner-since (suc k) f b s = code-since k (runner-since k) b f 1 s
+
+    pub run-since : (k f : ℕ) (ci : Code) (i : ℕ) (s : Machine × S) → Grown s (run k f ci i s).1
+    run-since k f ci i s = code-since k (runner-since k) ci f i s
+
+    -- ---- More fuel
+
+    -- From every state, `r2` ends where `r` does, or further on.
+    abbrev pub Past : Runs → Runs → Type 0
+    Past r r2 = (b : Code) (s : Machine × S) → Grown (r b s).1 (r2 b s).1
+
+    called-past : (r r2 : Runs) → Past r r2 → (c : Called) (s : Machine × S) → Grown (run_called r bs c s).1 (run_called r2 bs c s).1
+    called-past r r2 P (ready v) s = grown-refl s
+    called-past r r2 P (asked q) s = grown-refl s
+    called-past r r2 P (enter k fr) s =
+      let t : Machine × S = (with_frame fr s.0, s.1) in
+      elim (body_at bs k) as (λ o. body_at bs k ≡ o → Grown (run_called r bs (enter k fr) s).1 (run_called r2 bs (enter k fr) s).1) [
+        | none ↦ λ e. rw (e) (grown-refl s)
+        | some body ↦ λ e. rw (e)
+            (grown-trans (returned_from (r body t) s).1 (r body t).1 (returned_from (r2 body t) s).1 (grown-same (returned_from (r body t) s).1 (r body t).1 (grind))
+              (grown-trans (r body t).1 (r2 body t).1 (returned_from (r2 body t) s).1 (P body t) (grown-same (r2 body t).1 (returned_from (r2 body t) s).1 (grind))))
+      ] refl
+
+    delivered-past : (d : Dest) (x y : Step Value × (Machine × S)) → Grown x.1 y.1
+        → Grown (bind_step x (λ v. on_m (deliver d v))).1 (bind_step y (λ v. on_m (deliver d v))).1
+    delivered-past d x y h =
+      grown-trans (bind_step x (λ v. on_m (deliver d v))).1 x.1 (bind_step y (λ v. on_m (deliver d v))).1
+        (grown-same (bind_step x (λ v. on_m (deliver d v))).1 x.1 (sym (stays x)))
+        (delivered-grown d x.1 y h)
+      where
+        stays : (x : Step Value × (Machine × S)) → shown (bind_step x (λ v. on_m (deliver d v))).1 ≡ shown x.1
+        stays (done v, t) = ap (λ l. (l, t.1)) (deliver-keeps d v t.0)
+        stays (stop y, t) = refl
+
+    control-past : (r r2 : Runs) → Past r r2 → (c : SControl) (s : Machine × S) → Grown (run_control fa r bs c s).1 (run_control fa r2 bs c s).1
+    control-past r r2 P (plain c) s = grown-refl s
+    control-past r r2 P (s_ask q d) s = grown-refl (answered fa q d s).1
+    control-past r r2 P (s_call k fr d) s =
+      delivered-past d (run_called r bs (enter k fr) s) (run_called r2 bs (enter k fr) s) (called-past r r2 P (enter k fr) s)
+
+    step-past : (r r2 : Runs) → Past r r2 → (ci : Code) (i : ℕ) (st : XStmt) (s : Machine × S)
+        → Grown (step_with fa r bs ci i st s).1 (step_with fa r2 bs ci i st s).1
+    step-past r r2 P ci i st s =
+      let x = told_m fa (s_step bs ci i st) s in
+      elim x.0 as (λ z. x.0 ≡ z → Grown (step_with fa r bs ci i st s).1 (step_with fa r2 bs ci i st s).1) [
+        | done c ↦ λ e. rw (e) (control-past r r2 P c x.1)
+        | stop z ↦ λ e. rw (e) (grown-refl x.1)
+      ] refl
+
+    step-more : (f g : ℕ) → f ≤ g → (k : ℕ) (ci : Code) (i : ℕ) (st : XStmt) (s : Machine × S)
+        → ((step_with fa (runner fa bs k f) bs ci i st s).0 ≡ stop exhausted)
+          ⊎ (step_with fa (runner fa bs k f) bs ci i st s ≡ step_with fa (runner fa bs k g) bs ci i st s)
+    step-more f g le k ci i st s =
+      let x = told_m fa (s_step bs ci i st) s in
+      elim x.0 as (λ z. x.0 ≡ z → ((step_with fa (runner fa bs k f) bs ci i st s).0 ≡ stop exhausted)
+          ⊎ (step_with fa (runner fa bs k f) bs ci i st s ≡ step_with fa (runner fa bs k g) bs ci i st s)) [
+        | done c ↦ λ e. elim (control_more fa bs f g le k c x.1) [ | inl dry ↦ inl (rw (e) dry) | inr eq ↦ inr (rw (e) eq) ]
+        | stop z ↦ λ e. inr (rw (e) refl)
+      ] refl
+
+    abbrev Further : ℕ → ℕ → Type 0
+    Further f g = (k : ℕ) (ci : Code) (i : ℕ) (s : Machine × S) → Grown (run k f ci i s).1 (run k g ci i s).1
+
+    runner-further : (f g : ℕ) → Further f g → (k : ℕ) → Past (runner fa bs k f) (runner fa bs k g)
+    unfolding runner
+    runner-further f g H zero b s = grown-refl s
+    runner-further f g H (suc k) b s = H k b 1 s
+
+    onward-past : (f g : ℕ) → Further f g → (k : ℕ) (ci : Code) (i : ℕ) (x : Step Control × (Machine × S))
+        → Grown (onward k f ci i x).1 (onward k g ci i x).1
+    onward-past f g H k ci i (done next, t) = H k ci (suc i) t
+    onward-past f g H k ci i (done (jump l), t) = H k ci l t
+    onward-past f g H k ci i (done (returned v), t) = grown-refl t
+    onward-past f g H k ci i (stop y, t) = grown-refl t
+
+    -- A step that ran out of a callee's fuel ends the run where the step did.
+    dry-onward : (k f : ℕ) (ci : Code) (i : ℕ) (y : Step Control × (Machine × S)) → y.0 ≡ stop exhausted
+        → shown (onward k f ci i (caught i y)).1 ≡ shown y.1
+    dry-onward k f ci i (done c, t) h = absurd (cc (h))
+    dry-onward k f ci i (stop y, t) h = let e : y ≡ exhausted = cc (h) in rw (e) refl
+
+    -- **More fuel goes on from where less stopped.**
+    further : (f g : ℕ) → f ≤ g → Further f g
+    further zero g le k ci i s = run-since k g ci i s
+    further (suc f) zero le k ci i s = absurd omega
+    further (suc f) (suc g) le k ci i s =
+      let H : Further f g = further f g omega in
+      elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → Grown (run k (suc f) ci i s).1 (run k (suc g) ci i s).1) [
+        | none ↦ λ e. rw (e) (grown-refl s)
+        | some st ↦ λ e.
+            let y = step_with fa (runner fa bs k f) bs ci i st s in
+            let y2 = step_with fa (runner fa bs k g) bs ci i st s in
+            let all : Grown (onward k f ci i (caught i y)).1 (onward k g ci i (caught i y2)).1 =
+              elim (step-more f g omega k ci i st s) [
+                | inr eq ↦ subst (λ z. Grown (onward k f ci i (caught i y)).1 (onward k g ci i (caught i z)).1) eq (onward-past f g H k ci i (caught i y))
+                | inl dry ↦
+                    let a = (onward k f ci i (caught i y)).1 in
+                    let b = (onward k g ci i (caught i y2)).1 in
+                    grown-trans a y.1 b (grown-same a y.1 (sym (dry-onward k f ci i y dry)))
+                      (grown-trans y.1 y2.1 b (step-past (runner fa bs k f) (runner fa bs k g) (runner-further f g H k) ci i st s)
+                        (grown-trans y2.1 (caught i y2).1 b (grown-same y2.1 (caught i y2).1 (caught-shown i y2))
+                          (on-since k (runner-since k) ci g (code-since k (runner-since k) ci g) i (caught i y2))))
+              ] in
+            rw (e) all
+      ] refl
+
+    pub run-grown : (f g : ℕ) → f ≤ g → (k : ℕ) (ci : Code) (i : ℕ) (s : Machine × S) → Grown (run k f ci i s).1 (run k g ci i s).1
+    run-grown f g le k ci i s = further f g le k ci i s
+
+    pub runner-grown : (f g : ℕ) → f ≤ g → (k : ℕ) → Past (runner fa bs k f) (runner fa bs k g)
+    runner-grown f g le k = runner-further f g (further f g le) k
+
+-- ---- A call performed
+
+mod _ {S : Type 0} (ca : Calls S) where
+  -- From no exception in flight, which nothing shows.
+  callee-adds : Adds (Calls.answers ca) (Calls.bodies ca) (callee_run ca)
+  callee-adds b s =
+    let t : Machine × S = (with_flight [] s.0, s.1) in
+    grown-trans (Calls.answers ca) s t (callee_run ca b s).1 (grown-same (Calls.answers ca) s t refl)
+      (runner-since (Calls.answers ca) (Calls.bodies ca) (Calls.levels ca) (Calls.fuel ca) b t)
+
+  run_call-since : (c : Called) (s : Machine × S) → Grown (Calls.answers ca) s (run_call ca c s).1
+  run_call-since (ready v) s = grown-refl (Calls.answers ca) s
+  run_call-since (asked q) s = answer-grown (Calls.answers ca) q s
+  run_call-since (enter k fr) s = called-grown (Calls.answers ca) (Calls.bodies ca) (callee_run ca) callee-adds (enter k fr) s
+
+  run_call-grown : (g : ℕ) → Calls.fuel ca ≤ g → (c : Called) (s : Machine × S) → Grown (Calls.answers ca) (run_call ca c s).1 (run_call (with_fuel g ca) c s).1
+  run_call-grown g le (ready v) s = grown-refl (Calls.answers ca) s
+  run_call-grown g le (asked q) s = grown-refl (Calls.answers ca) (answer_value (Calls.answers ca) q s).1
+  run_call-grown g le (enter k fr) s =
+    called-past (Calls.answers ca) (Calls.bodies ca) (callee_run ca) (callee_run (with_fuel g ca))
+      (λ b t. runner-grown (Calls.answers ca) (Calls.bodies ca) (Calls.fuel ca) g le (Calls.levels ca) b (with_flight [] t.0, t.1)) (enter k fr) s
+
+  -- **What a call changes outside itself is its exchanges.**
+  pub perform-since : (pick : MS Machine Called) (w : Version) (p : Process) (b : S)
+      → Grown (Calls.answers ca) (caller w p, b) (perform ca pick w p b).1
+  perform-since pick w p b =
+    let fa = Calls.answers ca in
+    let s : Machine × S = (caller w p, b) in
+    let x = told_m fa pick s in
+    elim x.0 as (λ z. x.0 ≡ z → Grown fa s (perform ca pick w p b).1) [
+      | done c ↦ λ e. rw (e) (grown-trans fa s x.1 (run_call ca c x.1).1 (told-grown fa pick s) (run_call-since c x.1))
+      | stop y ↦ λ e. rw (e) (told-grown fa pick s)
+    ] refl
+
+  -- **A call with more fuel goes on from where less stopped.**
+  pub perform-grown : (g : ℕ) → Calls.fuel ca ≤ g → (pick : MS Machine Called) (w : Version) (p : Process) (b : S)
+      → Grown (Calls.answers ca) (perform ca pick w p b).1 (perform (with_fuel g ca) pick w p b).1
+  perform-grown g le pick w p b =
+    let fa = Calls.answers ca in
+    let x = told_m fa pick (caller w p, b) in
+    elim x.0 as (λ z. x.0 ≡ z → Grown fa (perform ca pick w p b).1 (perform (with_fuel g ca) pick w p b).1) [
+      | done c ↦ λ e. rw (e) (run_call-grown g le c x.1)
+      | stop y ↦ λ e. rw (e) (grown-refl fa x.1)
+    ] refl

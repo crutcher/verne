@@ -440,6 +440,12 @@ is how lowering's trees make one. The machine makes one from a frame, and the tw
 | `heard-call` | A statement whose call is chosen so steps as `perform` at the statement's version and process: a value is stored as the statement's, a throw is the statement's. |
 | `walked-call` | A walk of that one statement goes on with the value, or ends with the throw. |
 | `perform-more` | A call with more fuel gives the same, unless its fuel ended (`runner_more` in `lemmas/Fuel.antt`, for a body's run). |
+| `perform-since`, `perform-grown` (`lemmas/AheadRun.antt`) | What a call told and asked is added to what was there; and with more fuel it goes on from where less stopped, whether that ended or ran out (`run-grown`, for a body's run). |
+| `perform-ages` (`lemmas/AgedCalls.antt`) | A call keeps world age's invariant, its version no older, at every depth and fuel (`runner-ages`, for a body's run). |
+| `perform-same` (`lemmas/SameAnswers.antt`) | Through two bindings that answer alike, a call is the same. |
+
+`Since` (`lemmas/Ahead.antt`) says that one state is reached from another by exchanges with the binding, told or asked. Both
+of lowering's tree evaluators use it too.
 
 In code it is `eval_ir::perform_to(pick, at, p, depth, bodies, fuel, obs, env)`: `p` is a process with no event left to tell, the
 binding `obs` is told each event as it happens, and `env` answers what the call asks. Its contract is `perform` under the
@@ -834,8 +840,8 @@ One run through two bindings that answer alike: `Rattle.eval.specs.Lemmas.SameAn
 
 | Name | Says |
 |---|---|
-| `tell_all-same`, `answered-same`, `control-same`, `heard_step-same`, `run_from-same`, `eval_ir_under-same` | A code's run through `fb` from `h s` is its run through `fa` from `s`: the same result and process, `h` of the state left. |
 | `eval_ir_in_under-same` | The same with the process's method bodies, a call of one at any depth (#4386). |
+| `tell_all-same`, `answered-same`, `control-same`, `step_with-same`, `runner-same`, `run_from-same`, `eval_ir_under-same`, `perform-same` | A code's run through `fb` from `h s` is its run through `fa` from `s`, whatever bodies, depth and fuel its calls have: the same result and process, `h` of the state left. So is one call. |
 | `bare`, `no-replies` | The streams with no reply left (`Eval.streams` from `bare n`) are the refusing binding from the count `n`. So a program's run (`eval_ir`) is a run under the streams. |
 
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
