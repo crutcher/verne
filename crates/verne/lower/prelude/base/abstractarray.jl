@@ -7,3 +7,6 @@ function first(itr)
     x === nothing && throw(ArgumentError("collection must be non-empty"))
     x[1]
 end
+
+#@ base/abstractarray.jl:430-430
+lastindex(a, d) = (@inline; last(axes(a, d)))
