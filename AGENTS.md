@@ -116,6 +116,8 @@ only the steps that failed.
 - **Every Julia process runs under `tools/shell/probe.sh --mem 1G`**, not only limit probes: difftest's
   oracle, and above all its shrinking of a differing case (one shrink grew past 5 GB). If a shrink
   needs more, restart the oracle between steps rather than raise the limit.
+- **Generated files are renewed by one command:** `bun tools/typescript/src/renew.ts`, after a merge, a
+  rebase or a change to what a generator reads, also in the middle of a conflict. Never merge one by hand.
 - **Name the generator:** `bun tools/typescript/src/generated.ts --keys GENERATOR`. With none named it
   reruns every keyed generator, Julia ones included (`base_methods.jl` reached 1.67 GB).
 - **A layer that adds a conformance program reruns `tests/conformance/regenerate.sh` after each

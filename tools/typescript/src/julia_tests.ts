@@ -155,6 +155,7 @@ import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReport
 import { type CutRun, narrow } from "../lib/julia_tests_narrow.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
+import { requireFresh } from "../lib/stored_fresh.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
 import { AUDIT, parseAudit } from "./builtins_audit.ts";
 import { agree, normalize } from "./compare.ts";
@@ -689,6 +690,7 @@ export function withKnown(v: Judged, why: string | undefined): Judged {
 async function runAll(all: Extracted[], known: Map<string, string>): Promise<Verdict[]> {
   requireReferenceJulia();
   if (!existsSync(verneBinary())) throw new Exit(`error: no ${verneBinary()}: bazel build //crates/verne/cli/verne`, 2);
+  requireFresh(verneBinary());
   const programs = join(BUILD, "programs");
   mkdirSync(programs, { recursive: true });
   const julia = juliaCommand();
