@@ -84,6 +84,17 @@ fn cell_hits(c: usize, ids: &[usize]) -> bool
 /// From this number on, an arity is a `Vararg` method's (`spec.VARARG`, #4424).
 const VARARG: usize = 256;
 
+/// From this number on, the rest of that method's arguments may be anything (`spec.VARARG_ANY`, #2061).
+const VARARG_ANY: usize = 512;
+
+/// The positions before the `Vararg` of an arity from `VARARG` on (`spec.fixed`).
+fn fixed(a: usize) -> usize
+    requires { a ≥ 256 }
+    ensures { result ≡ spec.fixed a }
+{
+    if a < VARARG_ANY { a - VARARG } else { a - VARARG_ANY }
+}
+
 /// Whether unheld method `m` takes the arguments (`spec.method_hits`).
 fn method_hits(m: usize, xs: &[Vec<usize>]) -> bool
     ensures { result ≡ spec.method_hits m xs.now }
@@ -95,7 +106,7 @@ fn method_hits(m: usize, xs: &[Vec<usize>]) -> bool
         }
         cells_hit(at(&M_CELL, m), xs)
     } else {
-        let k = a - VARARG;
+        let k = fixed(a);
         if k > xs.len() {
             return false;
         }
@@ -120,7 +131,8 @@ fn cells_hit(c0: usize, xs: &[Vec<usize>]) -> bool
 }
 
 /// Whether the cells from `M_CELL[m]` on are exact and take the sure heads `ws` (`spec.beaten`): the method
-/// dispatch chose is under unheld method `m`'s signature.
+/// dispatch chose is under unheld method `m`'s signature. A `Vararg` one's takes what stands past its cells where that is
+/// nothing, or anything may (#2061).
 fn beaten(m: usize, w: &Option<Vec<Vec<usize>>>) -> bool
     ensures { result ≡ spec.beaten m w.now }
 {
@@ -128,14 +140,15 @@ fn beaten(m: usize, w: &Option<Vec<Vec<usize>>>) -> bool
         return false
     };
     let a = at(&M_ARITY, m);
-    if a >= VARARG {
+    let k = if a < VARARG { a } else { fixed(a) };
+    if k > ws.len() {
         return false;
     }
-    if a != ws.len() {
+    if (k < ws.len()) & (a < VARARG_ANY) {
         return false;
     }
     let mut c = at(&M_CELL, m);
-    for ids in ws {
+    for ids in &ws[..k] {
         let exact = if c < C_EXACT.len() { C_EXACT[c] == 1 } else { false };
         if !exact {
             return false;
@@ -321,6 +334,36 @@ fn sure_into(out: &mut Vec<Vec<u8>>, ds: &[Decl], d: usize)
     }
 }
 
+/// The names that `Type{X}` is surely under, `X` the type at handle `t`, after `out` (`spec.sure_type`, #2061): `Type`, and its
+/// own where `X` is a declared type of Verne's.
+fn type_into(out: &mut Vec<Vec<u8>>, st: &[Node], ds: &[Decl], t: usize)
+{
+    out.push(b"Type".to_vec());
+    if t >= st.len() {
+        return;
+    }
+    if let Node::Nominal(d) = &st[t] {
+        let e = *d as usize;
+        if (e < ds.len()) & ((e as u64) <= crate::builtins::INTRINSIC_DECL) {
+            if ds[e].wrapper == types::NO_WRAPPER {
+                out.push(type_tag(&head_of(&ds[e].name)));
+            }
+        }
+    }
+}
+
+/// Those of `xs` that `ys` has too (`spec.both`, #2061): the heads over each member of a union are those over the union.
+fn both(xs: &[usize], ys: &[usize]) -> Vec<usize>
+{
+    let mut out: Vec<usize> = Vec::new();
+    for x in xs {
+        if has_id(*x, ys) {
+            out.push(*x);
+        }
+    }
+    out
+}
+
 /// The heads a method's argument type at handle `h` is surely under (`spec.sure_ids`).
 fn sure_ids(st: &[Node], ds: &[Decl], h: usize) -> Vec<usize>
     ensures { result ≡ spec.sure_ids st.now ds.now h }
@@ -334,25 +377,100 @@ fn sure_ids(st: &[Node], ds: &[Decl], h: usize) -> Vec<usize>
         Node::Nominal(d) => sure_into(&mut names, ds, *d as usize),
         Node::Tuple(_) => names.push(b"Tuple".to_vec()),
         Node::Vararg(_, _) => names.push(b"Tuple".to_vec()),
-        Node::TypeOf(_) => names.push(b"Type".to_vec()),
+        Node::TypeOf(t) => type_into(&mut names, st, ds, *t as usize),
+        Node::TypeEgal(_, t) => type_into(&mut names, st, ds, *t as usize),
         _ => return ids,
     }
     ids_into(&mut ids, &names);
     ids
 }
 
-/// The sure heads of the argument types of the method dispatch chose (`spec.win_ids`).
-pub fn win_ids(st: &[Node], ds: &[Decl], tb: &[Entry], d: &Dispatched) -> Option<Vec<Vec<usize>>>
-    ensures { result ≡ spec.win_ids st.now ds.now tb.now d.now }
+/// The names of builtin type name `w` and its supertypes', after `out` (`spec.sure_names`, #2061).
+fn names_into(out: &mut Vec<Vec<u8>>, ds: &[Decl], w: u32)
 {
+    let mut f = types::builtins::TYPENAME_COUNT;
+    let mut i = w as usize;
+    while f > 0 {
+        if i >= types::builtins::TYPENAME_COUNT {
+            return;
+        }
+        out.push(types::typename_name(i));
+        let d = types::builtins::TYPENAME_SUPER_DECLS[i];
+        if d != types::builtins::NO_SUPER {
+            sure_into(out, ds, d as usize);
+        }
+        i = types::builtins::TYPENAME_SUPER_WRAPPERS[i] as usize;
+        f -= 1;
+    }
+}
+
+/// The heads element `h` of an open signature is surely under (`spec.sure_open`, #2061).
+fn sure_open(f: usize, defs: &Defs, h: u32) -> Vec<usize>
+{
+    let mut ids: Vec<usize> = Vec::new();
+    if f == 0 {
+        return ids;
+    }
+    let i = unwrap_at(defs.g.len(), &defs.g, h) as usize;
+    if i >= defs.g.len() {
+        return ids;
+    }
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    match &defs.g[i] {
+        GNode::Closed(a) => return sure_ids(&defs.store, &defs.decls, *a as usize),
+        GNode::App(w, _) => names_into(&mut names, &defs.decls, *w),
+        GNode::GTuple(_) => names.push(b"Tuple".to_vec()),
+        GNode::GVararg(_, _) => names.push(b"Tuple".to_vec()),
+        GNode::GTypeOf(_) => names.push(b"Type".to_vec()),
+        GNode::GUnion(hs) => {
+            let mut j: usize = 0;
+            while j < hs.len() {
+                let more = sure_open(f - 1, defs, hs[j]);
+                ids = if j == 0 { more } else { both(&ids, &more) };
+                j += 1;
+            }
+            return ids;
+        }
+        _ => return ids,
+    }
+    ids_into(&mut ids, &names);
+    ids
+}
+
+/// `win_ids` for the open signature `h` (`spec.open_ids`, #2061).
+fn open_ids(defs: &Defs, h: u32) -> Option<Vec<Vec<usize>>>
+{
+    let i = unwrap_at(defs.g.len(), &defs.g, h) as usize;
+    if i >= defs.g.len() {
+        return None;
+    }
+    let GNode::GTuple(hs) = &defs.g[i] else {
+        return None
+    };
+    let rest: &[u32] = if hs.len() > 0 { &hs[1..] } else { &hs[..] };
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for x in rest {
+        out.push(sure_open(defs.g.len(), defs, *x));
+    }
+    Some(out)
+}
+
+/// The sure heads of the argument types of the method dispatch chose (`spec.win_ids`).
+pub fn win_ids(defs: &Defs, d: &Dispatched) -> Option<Vec<Vec<usize>>>
+    ensures { result ≡ spec.win_ids defs.now d.now }
+{
+    let st: &[Node] = &defs.store;
+    let ds: &[Decl] = &defs.decls;
+    let tb: &[Entry] = &defs.table;
     let Dispatched::Runs(k) = d else {
         return None
     };
     if *k >= tb.len() {
         return None;
     }
-    let TyRef::TyA(h) = tb[*k].sig else {
-        return None
+    let h = match tb[*k].sig {
+        TyRef::TyA(h) => h,
+        TyRef::TyG(h, _, _) => return open_ids(defs, h),
     };
     let h = h as usize;
     if h >= st.len() {

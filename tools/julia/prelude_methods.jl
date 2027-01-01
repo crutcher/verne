@@ -73,6 +73,13 @@ agrees = [
     ("ntuple.jl", 89, "tuple.jl:676",
      "`reverse(t::NTuple{N})` is `ntuple(i -> t[end+1-i], Val(N))::typeof(t)`: t's items in reverse order, " *
      "as `revargs(t...)` builds them; every index is in bounds and the assertion holds, so neither throws"),
+    ("array.jl", 463, "array.jl:445",
+     "`Any[vals...]`: every value is an `Any`, so the `convert` in `setindex!` gives it back, and both fill the same vector"),
+    ("array.jl", 1055, "array.jl:1059",
+     "`__safe_setindex!(A::Vector{Any}, x, i::Int)`: `convert(Any, x)` is `x`, which the held ones store in the same way"),
+    ("array.jl", 471, "array.jl:445", "`Any[]`: both make `Vector{Any}(undef, 0)`"),
+    ("essentials.jl", 1079, "array.jl:1031",
+     "`setindex!(A::Array{Any}, x, i::Int)`: `x isa Any`, so the held one stores `x` itself too, after the same check of `i`"),
 ]
 agreed = Set{Tuple{String, Int}}()
 function agrees_held(m::Method)
@@ -246,6 +253,11 @@ function exact(@nospecialize(t))
     t === Any && return true
     t isa Union && return all(exact, Base.uniontypes(t))
     t isa TypeVar && return false
+    # `Type{X}` is exact for a declared type `X` (#2061): a chosen method's argument type has that name only where it is `Type{X}`.
+    if nameof(typeof(t)) === :TypeEq
+        x = t.T
+        return x isa DataType && x !== Any && isempty(x.parameters) && exact(x)
+    end
     u = Base.unwrap_unionall(t)
     u isa DataType || return false
     u.name.wrapper === t || return false
@@ -257,6 +269,8 @@ end
 # for `Any`. A method one of whose positions takes nothing is left out, since no call reaches it, and a
 # `Vararg` at the end of a signature stops the generator: the table holds a fixed number of arguments.
 const VARARG = 256
+# One more such number, for a `Vararg` that takes anything (#2061).
+const VARARG_ANY = 512
 fn_names = String[]
 fn_spans = Tuple{Int, Int}[]
 m_arity = Int[]
@@ -272,13 +286,14 @@ for (aliases, ms) in sort(unheld; by = u -> codeunits(u[1][1]))
         # A `Vararg` at the end is no cell: its method's arity is VARARG and how many positions stand before it
         # (#4424). One that takes none of a type is left out as the others are, but for the call without any.
         va = !isempty(ps) && ps[end] isa Core.TypeofVararg
-        va && pop!(ps)
+        rest = va ? pop!(ps) : nothing
+        free = va && (!isdefined(rest, :T) || rest.T === Any)
         hs = [heads(p) for p in ps]
         any(h -> h !== nothing && isempty(h), hs) && continue
         length(hs) < VARARG || error("$m: too many arguments")
         # Two methods whose cells are the same are one here, and rows of the same cells stand once.
         row = Any[(h === nothing ? nothing : sort(h), exact(p) ? 1 : 0) for (h, p) in zip(hs, ps)]
-        arity = va ? VARARG + length(hs) : length(hs)
+        arity = free ? VARARG_ANY + length(hs) : va ? VARARG + length(hs) : length(hs)
         (arity, row) in seen_here && continue
         push!(seen_here, (arity, row))
         push!(m_arity, arity)
