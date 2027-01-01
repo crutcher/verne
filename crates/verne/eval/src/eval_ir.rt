@@ -32,6 +32,7 @@ use types::gstore::GNode;
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
 ghost { use Rattle.eval.specs.Reflect as rf };
+ghost { use Rattle.eval.specs.Calls as ca };
 ghost { from std.List use map };
 ghost { use Rattle.eval.specs.Construct as cs };
 ghost { use Rattle.eval.specs.Eval as e };
@@ -3950,6 +3951,17 @@ fn s_value_call(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec
     s_fn(dl, fv, &vs, m, bodies)
 }
 
+/// Read all groups before expanding any of them, for either callee (#2787).
+fn s_splat_args(ci: &Code, args: &[Operand], m: &Machine) -> Values
+    ensures { result ≡ (spec.s_splat_args ci.now args.now m.now).0 }
+    ensures { (spec.s_splat_args ci.now args.now m.now).1 ≡ m.now }
+{
+    match reads(ci, args, m) {
+        Values::Done(cs) => splats(&cs),
+        Values::Fail(e) => Values::Fail(e),
+    }
+}
+
 /// `Core._apply_iterate(iterate, f, a…)`, a body's run left to the machine (`spec.s_splat_m`, #2084).
 fn s_splat(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     ensures { result ≡ (spec.s_splat_m bodies.now ci.now xs.now m.old).0 }
@@ -3961,16 +3973,19 @@ fn s_splat(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>
     if let Outcome::Thrown(e) = read(ci, &xs[0], m) {
         return SValued::Fail(e);
     }
+    let (_, args) = xs.split_at(2);
+    // Core.apply_type has no function value here. Use the direct call's operation.
+    if is_apply_type(&xs[1]) {
+        return match s_splat_args(ci, args, m) {
+            Values::Done(vs) => ready(apply_type(&vs, m)),
+            Values::Fail(e) => SValued::Fail(e),
+        };
+    }
     let fv = match read(ci, &xs[1], m) {
         Outcome::Ok(v) => v,
         Outcome::Thrown(e) => return SValued::Fail(e),
     };
-    let (_, args) = xs.split_at(2);
-    let cs = match reads(ci, args, m) {
-        Values::Done(cs) => cs,
-        Values::Fail(e) => return SValued::Fail(e),
-    };
-    match splats(&cs) {
+    match s_splat_args(ci, args, m) {
         Values::Done(vs) => s_value_call(&fv, vs, m, bodies),
         Values::Fail(e) => SValued::Fail(e),
     }
@@ -4094,7 +4109,8 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
             SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToSsa(i))),
             SValued::Fail(e) => SStepped::Fail(e),
         },
-        Stmt::Assign(t, r) => match s_rhs(ci, r, m, bodies) {
+        // Keep the proof of delivery to an assignment separate (#2787).
+        Stmt::Assign(t, r) => return match s_rhs(ci, r, m, bodies) {
             SValued::Done(Called::Ready(v)) => plain(store(t, v, m)),
             SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToPlace(t.clone()))),
             SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToPlace(t.clone()))),
@@ -4430,6 +4446,120 @@ fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) 
             Outcome::Thrown(e) => Stepped::Fail(e),
         },
     }
+}
+
+// ---- One call, performed for a caller that has no frame (#2813)
+
+/// A call as a program asks for one (`ca.Pick`): by a builtin's name, of a value, or by `Core.kwcall` with its arguments.
+#[derive(Drop)]
+pub enum Pick {
+    Named(Vec<u8>, Vec<Value>),
+    Of(Value, Vec<Value>),
+    Kw(Vec<Value>),
+}
+
+impl Model for Pick {
+    ghost Value = { ca.Pick };
+    ghost Named = { ca.by_name };
+    ghost Of = { ca.of_value };
+    ghost Kw = { ca.by_kw };
+}
+
+/// What a call asked, answered by the binding `env` (`ca.answer_value`): `answered`, with the value given and not
+/// delivered.
+fn answer_value<F: Foreign>(asked: Asked, m: &mut Machine, env: &mut F) -> Valued
+    ensures { result ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).0 }
+    ensures { m.new ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).1.0 }
+    ensures state { F-Foreign.state env.new ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).1.1 }
+{
+    let o = match asked {
+        Asked::New(c) => {
+            if store::heap_of(&m.process).len() >= 4294967296 {
+                return Valued::Fail(Exception::Unsupported);
+            }
+            let r = env.alloc(Alloc { decl: c.decl, size: 0 });
+            return granted(c, r, m);
+        }
+        Asked::Call(req) => {
+            let global = req.global;
+            let name = entry_name(&req.entry);
+            let bufs = copy_buffers(&req.buffers);
+            let r = env.call(req);
+            taken(bufs, global, name, r, &m.process.store.defs, &mut m.process.store.heap)
+        }
+        Asked::World(v) => world_outcome(env.world(v)),
+        Asked::Resolve(k, (d, n)) => resolved(store::heap_of(&m.process).len(), k, d, n, env.resolve(k)),
+        Asked::Address(sg, c, o) => addressed(sg, o, env.address(c as u64)),
+    };
+    match o {
+        Outcome::Ok(v) => Valued::Done(v),
+        Outcome::Thrown(e) => Valued::Fail(e),
+    }
+}
+
+/// A new cell's reply taken (`ca.granted_to`): `grant`, with the reference given and not delivered.
+fn granted(c: Cell, r: Reply, m: &mut Machine) -> Valued
+    requires { spec.heap_end m.old < 2 ^ 32 }
+    ensures { result ≡ (ca.granted_to c r m.old).0 }
+    ensures { m.new ≡ (ca.granted_to c r m.old).1 }
+{
+    match r {
+        Reply::Granted(h) => {
+            if h != store::heap_of(&m.process).len() {
+                return Valued::Fail(Exception::Refused(4831));
+            }
+            let d = c.decl;
+            let n = c.name.clone();
+            m.process.store.heap.push(c);
+            Valued::Done(Value::Ref(d, h as u32, Box::new(n)))
+        }
+        Reply::OutOfMemory => Valued::Fail(Exception::Refused(4832)),
+        _ => Valued::Fail(Exception::Refused(4831)),
+    }
+}
+
+/// What a call takes, by how it was asked for (`ca.picked`).
+fn picked(k: Pick, m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    ensures { result ≡ (ca.picked bodies.now k m.old).0 }
+    ensures { m.new ≡ (ca.picked bodies.now k m.old).1 }
+{
+    match k {
+        Pick::Named(n, vs) => s_builtin(&n, &vs, m, bodies),
+        Pick::Of(fv, vs) => s_value_call(&fv, vs, m, bodies),
+        Pick::Kw(vs) => s_kw(&vs, m, bodies),
+    }
+}
+
+/// One call run to its end (`ca.perform`) at version `at` of the quiet process `p`: the events of choosing it told to
+/// `obs`, then its body run by `run_body_to`, or its ask answered by `env`. The process is left quiet, as `run_from_to`
+/// leaves its machine: every event was told.
+pub fn perform_to<O: Binding, F: Foreign>(k: Pick, at: u64, p: &mut Process, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F) -> Valued
+    requires { prs.Process.trace p.old ≡ [] }
+    ensures relayed {
+        bd.Relayed (λ b. ca.performed_out (ca.perform (record { answers = spec.both (bd.relay O-Binding.keep) F-Foreign.answer; bodies = bodies.now; levels = depth; fuel = fuel }) (ca.picked bodies.now k) at p.old (b, F-Foreign.state env.old)))
+          (O-Binding.state obs.old) (result, p.new, F-Foreign.state env.new) (O-Binding.state obs.new)
+    }
+{
+    let fr = Frame { slots: Vec::new(), values: Vec::new(), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at, code: 0 };
+    let mut m = Machine { frame: fr, process: empty_process(), flight: Vec::new() };
+    core::mem::swap(&mut m.process, p);
+    let r = picked(k, &mut m, bodies);
+    let told = tell_trace(&mut m, obs, true);
+    let v = match told {
+        Some(y) => Valued::Fail(y),
+        None => match r {
+            SValued::Done(Called::Ready(v)) => Valued::Done(v),
+            SValued::Done(Called::Enter(j, fr)) => {
+                let mut tr: Vec<TraceEntry> = Vec::new();
+                m.flight = Vec::new();
+                run_body_to(j, fr, &mut m, depth, bodies, fuel, obs, env, &mut tr, true)
+            }
+            SValued::Done(Called::Asked(q)) => answer_value(*q, &mut m, env),
+            SValued::Fail(e) => Valued::Fail(e),
+        },
+    };
+    core::mem::swap(&mut m.process, p);
+    v
 }
 
 /// The callers `gone` popped, the last popped first, pushed back onto `cs` (#2899): the waiting calls as they

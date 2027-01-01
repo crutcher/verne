@@ -1,0 +1,165 @@
+-- **What a run does to the bindings, where no value that it reaches is a module** (#4386). `GlobalRun.antt`'s walk asks
+-- each statement what it binds; the only answer that a text can't give is a call's, whose callee may be `setglobal!`
+-- or one of Core's declarations. They bind in the module that they are given. So where a run holds no module, no call
+-- binds a name, whatever its callee is, and what is left are the names that the statements write.
+--
+-- - The walk of `ValidRun.antt` shows that a run holds none, with `Allowed` at `no_modules`: from a process and a text
+--   that have none. This file joins the two walks, so that each statement is asked at the machines that the run
+--   reaches, and at no other.
+-- - `OwnOk A st m`: the names that a statement writes itself are allowed.
+-- - **`rule-free`**: a run keeps to a rule's relation.
+from Rattle.eval.specs.Lemmas.ValidNames use Allowed
+mod ModuleFree ⦃w : Allowed⦄ where
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, subst, ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.base.specs use Value, ok, thrown, stack_overflow, unsupported, module_v
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand
+use Rattle.ir.specs as i
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.EvalIr use Machine, Answers, Result, finished, out_of_fuel, Control, next, jump, returned, runner, run_from_with, caught, step_with, stmt_at, body_at, s_step, told_m, quiet_m, read_m, splats, flown, with_frame
+use Rattle.eval.specs.Lemmas.Lift as li
+from Rattle.eval.specs.Lemmas.GlobalRun use Rule, Names, Takes, SplatOk, CallOk, RhsOk, TargetOk, FunctionOk, AnyHere, StmtOk, Along, along-closed, named, rule-step
+from Rattle.eval.specs.Lemmas.Valid use fits, fits_l, both0, both1
+from Rattle.eval.specs.Lemmas.ValidStep use ValidM, fits_s, fits_op, fits_ops, sound-reads
+from Rattle.eval.specs.Lemmas.ValidApply use splats-fit
+from Rattle.eval.specs.Lemmas.ValidStmt use fits_xst, sound-s_step, fits_sc, fits_ctl
+from Rattle.eval.specs.Lemmas.ValidRun use BindingFits, CodeFits, BodiesFit, fits_r, ValidMS, OkMS, told-ok, step-ok
+
+-- ---- A statement
+
+-- **The names that a statement writes itself are allowed**: `StmtOk` without its calls.
+abbrev pub OwnOk : (ℕ → List ℕ → Type 0) → XStmt → Machine → Type 0
+OwnOk A (julia (i.assign x r)) m = TargetOk A x
+OwnOk A (julia (i.declare_function f)) m = FunctionOk A f (Machine.process m)
+OwnOk A (julia (i.declare_type n x)) m = A (Process.current (Machine.process m)) n
+OwnOk A (julia (i.declare_struct n x mu fs ts ps ninit)) m = A (Process.current (Machine.process m)) n
+OwnOk A (julia (i.declare_const n x)) m = A (Process.current (Machine.process m)) n
+OwnOk A (julia (i.declare_global n x)) m = A 0 n
+OwnOk A (julia (i.fill_struct x ts)) m = AnyHere A (Machine.process m)
+OwnOk A (julia other) m = Unit {0}
+
+-- Values with no module among them name no binding.
+named-none : Allowed.modules w ≡ false → (vs : List Value) → fits_l vs ≡ true → named vs ≡ none
+named-none z [] h = refl
+named-none z (module_v k n ∷ vs) h = absurd (grind (z, h))
+named-none z (v ∷ vs) h = refl
+
+mod _ {A : ℕ → List ℕ → Type 0} (z : Allowed.modules w ≡ false) where
+  names-free : (vs : List Value) → fits_l vs ≡ true → Names A vs
+  names-free vs h k n e = absurd (grind (named-none z vs h, e))
+
+  takes-free : (ci : Code) (args : List Operand) (m : Machine) → fits_ops args ≡ true → ValidM m → Takes ci args m (λ vs. fits_l vs ≡ true)
+  takes-free ci args m h hm vs e = grind (e, (sound-reads ci args h m hm).0)
+
+  spread-free : (cs vs : List Value) → fits_l cs ≡ true → splats cs ≡ done vs → fits_l vs ≡ true
+  spread-free cs vs h e = grind (e, splats-fit cs h)
+
+  -- **No call binds a name.**
+  call-free : (ci : Code) (xs : List Operand) (m : Machine) → fits_ops xs ≡ true → ValidM m → CallOk A ci xs m
+  call-free ci [] m h hm = tt
+  call-free ci (g ∷ args) m h hm =
+    let ha : fits_ops args ≡ true = both1 h in
+    (λ d vs e. names-free vs (takes-free ci args m ha hm vs e), λ f y r vs e s. names-free vs (takes-free ci args m ha hm vs e),
+      λ fv f y r u vs e s. names-free vs (takes-free ci args m ha hm vs e), λ y. splat ci args m ha hm)
+    where
+      splat : (ci : Code) (args : List Operand) (m : Machine) → fits_ops args ≡ true → ValidM m → SplatOk A ci args m
+      splat ci [] m h hm = tt
+      splat ci (it ∷ []) m h hm = tt
+      splat ci (it ∷ g ∷ args) m h hm = λ fv f r u cs e vs e2 s. names-free vs (spread-free cs vs (takes-free ci args m (both1 (both1 h)) hm cs e) e2)
+
+  -- **A statement binds only what it writes itself.**
+  stmt-free : (ci : Code) (st : XStmt) (m : Machine) → fits_xst st ≡ true → ValidM m → OwnOk A st m → StmtOk A ci st m
+  stmt-free ci (julia (i.call xs)) m h hm o = call-free ci xs m h hm
+  stmt-free ci (julia (i.assign x (i.rhs_call xs))) m h hm o = (o, call-free ci xs m h hm)
+  stmt-free ci (julia (i.assign x (i.rhs_atom y))) m h hm o = (o, tt)
+  stmt-free ci (julia (i.declare_function f)) m h hm o = o
+  stmt-free ci (julia (i.declare_type n x)) m h hm o = o
+  stmt-free ci (julia (i.declare_struct n x mu fs ts ps ninit)) m h hm o = o
+  stmt-free ci (julia (i.declare_const n x)) m h hm o = o
+  stmt-free ci (julia (i.declare_global n x)) m h hm o = o
+  stmt-free ci (julia (i.fill_struct x ts)) m h hm o = o
+  stmt-free ci (julia other) m h hm o = tt
+
+-- ---- A run
+
+-- A body whose literals and names lead to no module, and whose statements pass `text`.
+abbrev pub Fine : (XStmt → Bool) → Code → Type 0
+Fine text b = CodeFits b × ((k : ℕ) (st : XStmt) → stmt_at b k ≡ some st → text st ≡ true)
+
+abbrev pub AllFine : (XStmt → Bool) → Option (List Code) → Type 0
+AllFine text bs = (k : ℕ) (b : Code) → body_at bs k ≡ some b → Fine text b
+
+mod _ {S : Type 0} {R : Process → Process → Type 0} {A : ℕ → List ℕ → Type 0} (ru : Rule R A) (z : Allowed.modules w ≡ false) (text : XStmt → Bool)
+    (own : (st : XStmt) → text st ≡ true → (m : Machine) → OwnOk A st m) (fa : Answers S) (G : S → Type 0) (hb : BindingFits fa G) (bs : Option (List Code)) (hc : AllFine text bs) where
+  -- The bodies' literals, as `ValidRun` asks for them.
+  bodies : BodiesFit bs
+  bodies k b e = (hc k b e).0
+
+  -- What holds before a body, after it from `s`, and at its places: the values are valid, and where the body is fine the
+  -- run has kept to `R`.
+  abbrev Before : Code → Machine × S → Type 0
+  Before b s = CodeFits b × ValidMS G s
+
+  abbrev Ends : Code → Machine × S → Result → Machine × S → Type 0
+  Ends b s r t = (fits_r r ≡ true) × ValidMS G t × (Fine text b → Along ru s t)
+
+  abbrev At : Code → Machine × S → ℕ → Machine × S → Type 0
+  At b s k t = CodeFits b × ValidMS G t × (Fine text b → Along ru s t)
+
+  abbrev pub Runs : (Code → Machine × S → Result × (Machine × S)) → Type 0
+  Runs r = li.Meets fa bs Before Ends At r
+
+  -- **A statement's step**, at a machine that the run has reached.
+  pub step-free : (r : Code → Machine × S → Result × (Machine × S)) → Runs r → (b : Code) (k : ℕ) (st : XStmt) → fits_xst st ≡ true → text st ≡ true → (t : Machine × S) → ValidMS G t
+      → Along ru t (caught k (step_with fa r bs b k st t)).1
+  step-free r hr b k st hs ht t h =
+    let told = told-ok fa G hb fits_sc (s_step bs b k st) (sound-s_step bs b k st hs) t h in
+    rule-step ru (λ b s. Fine text b × ValidMS G s) fa r bs b k st t (stmt-free z b st (quiet_m t.0) hs h.0 (own st ht (quiet_m t.0)))
+      (λ j fr dst body u e. (hc j body e, ((subst (λ x. fits_s fits_sc x ≡ true) u told.0, told.1.0.1), told.1.1))) (λ b s p. (hr b s (p.0.0, p.1)).2 p.0)
+
+  pub valid-step : (r : Code → Machine × S → Result × (Machine × S)) → Runs r → (b : Code) (k : ℕ) (st : XStmt) → fits_xst st ≡ true → (t : Machine × S) → ValidMS G t
+      → OkMS G fits_ctl (caught k (step_with fa r bs b k st t))
+  valid-step r hr b k st hs t h = step-ok fa G hb bs bodies r (λ b s p. let q = hr b s p in (q.0, q.1)) b k st hs t h
+
+  -- Where a step leaves the run.
+  led : (I : ℕ → Machine × S → Type 0) (E : Result → Machine × S → Type 0) (k : ℕ) (x : Step Control × (Machine × S)) → ((j : ℕ) → ValidMS G x.1 → I j x.1)
+      → ((r : Result) → fits_r r ≡ true → ValidMS G x.1 → E r x.1) → OkMS G fits_ctl x → li.After fa bs I E k x
+  led I E k (done next, t) hi he h = hi _ h.1
+  led I E k (done (jump l), t) hi he h = hi _ h.1
+  led I E k (done (returned v), t) hi he h = he (finished (ok v)) h.0 h.1
+  led I E k (stop y, t) hi he h = he (finished (thrown y)) h.0 h.1
+
+  onward : (b : Code) (s : Machine × S) (k : ℕ) (r : Code → Machine × S → Result × (Machine × S)) → Runs r → (st : XStmt) (t : Machine × S) → stmt_at b k ≡ some st → At b s k t
+      → Fine text b → Along ru s (caught k (step_with fa r bs b k st t)).1
+  onward b s k r hr st t e p f = (along-closed ru).1 s t (caught k (step_with fa r bs b k st t)).1 (p.2 f) (step-free r hr b k st (p.0 k st e) (f.1 k st e) t p.1)
+
+  gone : (b : Code) (s t : Machine × S) (k : ℕ) → (Fine text b → Along ru s t) → Fine text b → Along ru s (flown k t.0, t.1)
+  gone b s t k h f = (along-closed ru).1 s t (flown k t.0, t.1) (h f) (ru.still (Machine.process t.0) (Machine.process (flown k t.0)) refl)
+
+  -- **Every body, at every depth and fuel.**
+  pub free-runner : (d f : ℕ) → Runs (runner fa bs d f)
+  free-runner = li.lift fa bs Before Ends At (λ b s p. (p.0, p.1, λ f. (along-closed ru).0 s)) (λ b s p. (refl, p.1, λ f. (along-closed ru).0 s)) (λ b s k t p. (refl, p.1, p.2))
+    (λ b s k t e p. (refl, p.1, gone b s t k p.2))
+    (λ r hr b s k st t e p. led (At b s) (Ends b s) k (caught k (step_with fa r bs b k st t)) (λ j h. (p.0, h, onward b s k r hr st t e p)) (λ x hx h. (hx, h, onward b s k r hr st t e p))
+      (valid-step r hr b k st (p.0 k st e) t p.1))
+
+  -- **A run keeps to `R`**, from any statement of a fine code and from any machine that holds no module; and it holds none
+  -- at its end.
+  pub rule-free : (d f k : ℕ) (ci : Code) (s : Machine × S) → Fine text ci → ValidMS G s
+      → (fits_r (run_from_with fa (runner fa bs d) bs ci f k s).0 ≡ true) × ValidMS G (run_from_with fa (runner fa bs d) bs ci f k s).1
+        × R (Machine.process s.0) (Machine.process (run_from_with fa (runner fa bs d) bs ci f k s).1.0)
+  rule-free d f k ci s hf hs =
+    let r = li.run-ok fa bs (runner fa bs d) (At ci s) (Ends ci s) ci (λ k t p. (refl, p.1, p.2)) (λ k t e p. (refl, p.1, gone ci s t k p.2))
+      (λ g k st t e p. led (At ci s) (Ends ci s) k (caught k (step_with fa (runner fa bs d g) bs ci k st t)) (λ j h. (p.0, h, onward ci s k (runner fa bs d g) (free-runner d g) st t e p))
+        (λ x hx h. (hx, h, onward ci s k (runner fa bs d g) (free-runner d g) st t e p)) (valid-step (runner fa bs d g) (free-runner d g) ci k st (p.0 k st e) t p.1))
+      f k s (hf.0, hs, λ g. (along-closed ru).0 s) in
+    (r.0, r.1, r.2 hf)

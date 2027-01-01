@@ -694,8 +694,8 @@ export function importedButUndefined(run: Runner, cwd: string, base: string): Fi
         for (const l of text.split("\n")) {
           const d = definedName(l.trimStart(), f);
           if (d !== null) names.add(d);
-          // A `pub from M use a, b` re-exports its names, with its indented continuation lines.
-          const pm = l.match(/^pub\s+from\s+\S+\s+use\s+(.*)$/);
+          // A `pub from M use a, b` re-exports its names, `unfoldable pub from` too, with its indented continuation lines.
+          const pm = l.match(/^(?:(?:abbrev|unfoldable)\s+)*pub\s+from\s+\S+\s+use\s+(.*)$/);
           if (pm) reexport = true;
           else if (!(reexport && /^\s+\S/.test(l) && !/[=:→]/.test(l))) { reexport = false; continue; }
           for (const raw of (pm ? pm[1]! : l).replace(/--.*$/, "").split(",")) {

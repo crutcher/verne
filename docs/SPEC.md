@@ -176,12 +176,16 @@ against semantics of their own; the rest of its claims are structural, or checke
   out the six definition forms (`function f end`, a type, a struct, `new`, a method, a closure), since
   `reval` has no methods, and a call reaches only Base's and Core's builtins (`Callable`). In a
   program, that is the statements before its first definition.
+- **`lower-hears-in`** (`lower/proofs/Hears.antt`, #2813): `lower-refines` with method bodies loaded and
+  any binding. `reval`'s spec then runs a call of a method as the machine does, and the lowered code's run
+  ends as `reval` does, unless `reval` ran out of a call's fuel or of nesting. `Supp` still leaves out the
+  definition forms, so the bodies come from the process that the statement starts in.
 - **`program-lowers`** (`lower/proofs/Programs.antt`): an M4 program, each top-level statement in M4
   within `lower-refines`' bounds (`StmtOk`), lowered and run statement by statement (`run_program`),
   ends as the tree evaluator `eval` runs the source, with the same trace of events, unless `eval`
   runs out of nesting.
-- **What neither covers:** a program from its first definition on (methods, closures, types and
-  structs, and calls of a program's own functions), and desugaring and scope resolution as
+- **What none covers:** a program from its first definition on as one run (methods, closures, types and
+  structs; a call of its own functions is covered from a process that has them), and desugaring and scope resolution as
   semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.ts lower`)
   and the conformance programs. #975 tracks the theorems that would cover definitions.
 - **Parity with Julia's lowering** (#368; the maintainer, 2026-12-20): behaviour is the requirement,
