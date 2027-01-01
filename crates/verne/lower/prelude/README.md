@@ -43,6 +43,12 @@ statements makes stands under a pin `#@ base/FILE.jl:A-B made L` (`made L in Mat
 the statement's lines, L the line where Julia puts the method. The text is what the reference makes of the
 statement (`tools/julia/base_loops.jl`), and `--check` asks the reference again.
 
+**Equal blocks (#4424).** The machine holds some of what Base's lines define as a value of its own. Running those
+lines would make a second one that isn't the first: `struct Colon` and `const (:) = Colon()` gave a `Colon()` that
+wasn't the program's `:`. Such lines stand under an `equal` pin, `#@ base/essentials.jl:1169-1172 equal`, as equations:
+`const Colon = typeof(:)` and `Colon() = (:)`. `--check` asks the reference Julia that the two sides of each are `===` in
+Base. `EQUAL` in `base_files.ts` lists them.
+
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
   `share/julia/base/`. It also checks that parsing each file gives the same statements and byte

@@ -22,7 +22,7 @@ const PRELUDE = [joinpath(ROOT, crate_path("lower"), "prelude", d) for d in ("ba
 # Each pin: the file under base/, and its first and last lines.
 pins = Tuple{String, Int, Int}[]
 for d in filter(isdir, PRELUDE), f in sort(readdir(d)), l in eachline(joinpath(d, f))
-    m = match(r"^#@ base/(\S+):(\d+)-(\d+)$", l)
+    m = match(r"^#@ base/(\S+):(\d+)-(\d+)(?: equal)?$", l)
     m === nothing || push!(pins, (m[1], parse(Int, m[2]), parse(Int, m[3])))
 end
 # The methods of the definitions that the prelude holds of a loop's (`#@ base/FILE.jl:A-B made L in MODULE`, `base_loops.jl`): those
