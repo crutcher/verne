@@ -1,6 +1,4 @@
-# A chain whose first left side is a name and whose last value is a name, `x = a[i] = y` (#2603): 1.14
-# reads `y` again for each left side (`expand_assignment`), after `setindex!`, which here rebinds it.
-# Nested, `x = (a[i] = y)`, it would read `y` once.
+# Case 0010 (#3668). rc2 rereads y and prints 99 99 Box(6, 2). The saved value gives 6 99 Box(6, 2).
 mutable struct Box
     x::Int
     y::Int
