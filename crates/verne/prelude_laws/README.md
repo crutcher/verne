@@ -42,8 +42,16 @@ needs a step for each branch: `CheckedAddBase`.
 | [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
 | [`CheckedAddBase`](lemmas/CheckedAddBase.antt) | `checked_add-base`: `checked_add` of two `Int64`s whose sum fits. |
 | [`HashPrelude`](lemmas/HashPrelude.antt), [`GcdPrelude`](lemmas/GcdPrelude.antt) | `hash-after-prelude` and `gcd-after-prelude`: `hash` of two words and `gcd` of two `UInt64`s, whose texts run as one more file after all the prelude's. |
-| [`Program`](lemmas/Program.antt) | `Gives p f d e vs v`: a function of a program, called on `vs` in the process `p`, returns `v`, prints nothing and leaves the heap and the globals alone, at any larger depth and fuel. `by_script` proves it from a script of `lower`'s `Drive`, and `from-base` brings it from `P` to the process that the binary starts from. |
+| [`Program`](lemmas/Program.antt) | `Gives p f d e vs v`: a function of a program, called on `vs` in the process `p`, returns `v`, prints nothing and leaves the heap and the globals alone, at any larger depth and fuel. `by_script` proves it from a script of `lower`'s `Drive`, and `from-base` brings it from `P` to the process that the binary starts from. `Throws`, `throws` and `throws-base` are the same for a call that ends with an exception. |
 | [`Clamp`](lemmas/Clamp.antt), [`Sort3`](lemmas/Sort3.antt) | `clamp-program` and `clamp-is` of `myclamp`; `sort3-program` and `sort3-is` of `sort3`: two small programs, with what they return for every three `Int64`s (#4423). |
+| [`Trial`](lemmas/Trial.antt) | Trial division as numbers and as `Int64`s' words: `prime-is` says what `prime` is, `free-all` that divisors up to the square root are enough, `stop` where `d * d <= n` stops although `d * d` wraps. |
+| [`Prime`](lemmas/Prime.antt), [`PrimeQuotient`](lemmas/PrimeQuotient.antt), [`Prime32`](lemmas/Prime32.antt) | Three programs with a loop (#4423): `isprime-program` of `isprime`, with `d * d <= n` and with `d <= n ÷ d`, for every `Int64`; and `wrong`, that with an `Int32` counter the first is wrong for `typemax(Int32)`. |
+| [`Builtins`](lemmas/Builtins.antt) | `+`, `-`, `*`, `÷`, `%`, `==`, `<`, `!` and a pair, `<=`, and a range's length and elements as laws of calls (`lower`'s `Calls`), for every process, program and version. `operator` proves such a law from the operator's own outcome. |
+| [`BaseCalls`](lemmas/BaseCalls.antt) | The bodies of Base's `x != y` and `x > y`, wherever `==`, `!` and `<` are Verne's. |
+| [`Straight`](lemmas/Straight.antt) | `straight`: a function's law from one script, if its body has no loop. `gives-call`: from a function's law to `Program.Gives`. |
+| [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
+| [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
+| [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
 
 ## The files that the build writes
 
@@ -71,22 +79,44 @@ To read them: `bazel build //crates/verne/prelude_laws:parsedprelude`, then `baz
 Small programs as a person would write them (#4423). Each has a file of its own, which holds the program's text, one theorem about
 the run, and one that says in the order of the numbers what the result is.
 
-| Program | What is guaranteed, for every three `Int64`s | Theorems | Enters of Base |
+| Program | What is guaranteed, for all `Int64`s | Theorems | Enters of Base |
 |---|---|---|---|
 | `myclamp(x, lo, hi)` | It returns `lo` if `x < lo`, else `hi` if `x > hi`, else `x`: so with `lo <= hi` the result lies between the two, and with `lo > hi` it is `lo` for an `x` below `lo` and `hi` for any other. There Base's `clamp`, which looks at `hi` first, differs: `clamp(2, 3, 1)` is 1, `myclamp(2, 3, 1)` is 3. | `clamp-program`, `clamp-is` | `>` |
 | `sort3(a, b, c)` | It returns the same three numbers as a tuple, the smallest first. | `sort3-program`, `sort3-is` | `>` |
+| `isprime(n)`, with `d * d <= n` | `true` for the primes, `false` for every other number. Above `3037000499 ^ 2` it may take very long. | `isprime-program`, `Trial.prime-is` | none |
+| `isprime(n)`, with `d <= n ÷ d` | The same, and `182220030061` steps are always enough. | `isprime-program`, `Trial.prime-is` | none |
+| `luhn(n)` | For `n > 0`, whether the digits pass Luhn's check; `true` for every other number. In a number from 0 on, one wrong digit is always noticed. | `luhn-number`, `luhn-notices`, `luhn-negative` | `>` |
+| `reversenumber(n)` | For `n >= 0`, the digits in the other order, if that is an `Int64`. | `reverse-every`, `reverse-right` | `>` |
+| `introot(n)` | For `n >= 0`, the integer square root. | `introot-program`, `root` | `>` |
+| `modpow(b, e, m)` | For `b, e >= 0` and `m` from 1 to `3037000500`, `b ^ e % m`; for the next `m`, an example where it is wrong. | `modpow-program`, `wrong` | `>` |
+| `mylcm(a, b)`, as `a * b ÷ mygcd(a, b)` | For `a, b >= 0`, not both 0, the least common multiple if `a * b` is an `Int64`; an example where it isn't. | `lcm-program`, `lcm-is`, `wrong` | `!=` |
+| `mylcm2(a, b)`, as `a ÷ mygcd(a, b) * b` | For `a, b >= 0`, not both 0, the least common multiple if that is an `Int64`. | `lcm2-program` | `!=` |
+| `search(a:z, x)`, binary search in a range, and `search2`, with the middle `lo + (hi - lo) ÷ 2` | From 0 on: the position of `x`, or 0, for fewer than 2^62 elements, and for at most 2^63 - 2; a `BoundsError` for one search at the next length. | `Search.search-program`, `Search.wrong`, `Searches.search-program`, `Searches.wrong` | none |
+| `addfrac(a, b, c, d)`, `mulfrac(a, b, c, d)` | From 0 on, with `b` and `d` not 0: the sum and the product of `a/b` and `c/d` in lowest terms, if the two products that `reduced` gets are `Int64`s; an example where they aren't. | `addfrac-program`, `mulfrac-program`, `lowest-is`, `wrong` | `!=` |
+| `totient(n)`, whose loop calls `mygcd` | For `n` from 0 to `typemax(Int) - 1`, how many of 1 to `n` have no common divisor but 1 with `n`. | `totient-program` | `!=` |
+| `isprime32(n)`, the first with an `Int32` counter | `isprime32(typemax(Int32))` is `false`, though that is a prime. | `wrong` | none |
 
-Both also print nothing and leave the heap and the globals alone. The process is the one that every program starts from, with
+All also print nothing and leave the heap and the globals alone. The process is the one that every program starts from, with
 Base's own methods, and the text is parsed, lowered and run in the proof. Arguments of other types aren't covered.
 
 To add one: `src` is the text, and each way through the body is one line, a `Script` with the answers of its branches
 (`dr.into (dr.pick true (dr.pick false dr.finish)) dr.finish`) and the comparison behind each answer. `by_script` makes that a
-`Gives` from `P`, and `from-base` brings it to `base_process`. A loop has no form here yet.
+`Gives` from `P`, and `from-base` brings it to `base_process`.
+
+A program with a loop goes by `lower`'s `Rounds.rounds` and `by_body`; `Prime` is the example to copy. What one writes is what holds
+at the loop's head, a number that falls, and a script for each way through a round. An operator that looks at its numbers (`%`, `÷`, `==`)
+is a `calc` in the script, with its law from `lower`'s `Operators`.
+[docs/proved-programs](../../../docs/proved-programs/README.md) tells it for readers who know no proofs: add a new program there too.
+
+A function that another one calls gets its law as `Program.Does`, from each place that calls it, since the first calls leave their
+argument types in the store; the caller's script then has the step `known`. `Gcds` is the example. The more general way is a law for every
+process (`lower`'s `Calls`): `Euclid` has `mygcd`'s, and `Fractions` uses it.
 
 ## Pitfalls
 
 - **Write `unfolding running`, not `unfolding parsing running`,** in a law that computes from `P`: nothing is parsed there.
 - **Name `P` in what computes, `base_process` in what is stated.** A `refl` about `base_process` runs all of Base.
+- **`dr.same`, not `refl`, for an equation that speaks of a whole machine.** `refl` writes the machine out first and runs out of stack.
 - **`P` is large.** Leave it a name: a goal that shows it unfolded is thousands of lines.
 
 ## How it is checked
