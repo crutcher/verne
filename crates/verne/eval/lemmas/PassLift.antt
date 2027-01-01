@@ -1,0 +1,313 @@
+-- From `TwoRuns`'s lift to `PassRelation`'s `Passes` (#3963, a layer of #3687): `passes-lifted`.
+--
+-- A pass gives, for each binding and each state of it (`Follow`), what holds before each pair of statements (`At`) and of two
+-- runs that ended (`Ends`), and proves that `At` holds of the two starts (`Begins`) and that each statement of the output follows the
+-- input's (`Follows_all`). `At` has the shift as it is there (`Place`), which may grow from one place to the next (`Later`), as a loop
+-- that drops a cell in each round needs.
+--
+-- **Two things that `At` has to say itself**, where a proof needs them, as `Later` only keeps the numbers that there were:
+-- - that a new cell goes to a new one, and not to a cell that was dropped before;
+-- - that the input's tables hold no type twice, which `Same` allows: from such a table a run finds another entry than from one
+--   without it.
+--
+-- `ends-root` gives a caller `Ends` of the two whole runs, which may say more than `Does`.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use ok, thrown, exhausted, inexact_error
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use heap_of, with_bodies, bodies_of
+from Rattle.eval.specs.EvalIr use Answers, Result, finished, out_of_fuel, out_of_calls, Machine, entry, runner, run_from_with
+from Rattle.eval.specs.Interaction use Exchange, asked, told, recorded, recording-log
+from Rattle.eval.specs.ProcessShift use Shift, still, sh_result, Same, Agree, agree-refl, Within, agree-within
+from Rattle.eval.specs.PassRelation use no-more, Fewer, fewer-cut, all_granted, cell_given, ended, ended-shift, stuck, Host, Held, Side, Ran, ran_of, answers, run,
+    Does, Told, Covers, Refused, Passes, at-same-limits
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees
+from Rattle.eval.specs.Lemmas.TwoRuns use Run, Growth, Pair, More, Statements, Meets, limited, input, from-meets, lift-two, input-more, more-same, more-grows
+use Rattle.eval.specs.Heap as hp
+
+pub append-append : (l m n : List Exchange) → (l ++ m) ++ n ≡ l ++ (m ++ n)
+append-append [] m n = refl
+append-append (x ∷ l) m n = ap (λ z. x ∷ z) (append-append l m n)
+
+abbrev pub State : {p : Process} (h : Host p) → Type 0
+State h = (Host.T h × ℕ) × List Exchange
+
+-- A recorded log only grows.
+abbrev pub logs : {p : Process} (h : Host p) → Growth (recorded (answers h))
+logs h = record {
+  Grow = λ s t. (more : List Exchange) × (t.1 ≡ s.1 ++ more);
+  same = λ s. ([], no-more s.1);
+  on = λ a b c x y. (x.0 ++ y.0, y.1 ∙ ap (λ l. l ++ y.0) x.1 ∙ append-append a.1 x.0 y.0);
+  ask = λ s q. (asked q ((answers h).0 s.0 q).0 ∷ [], recording-log asked (answers h).0 s q);
+  tell = λ s e. (told e ((answers h).1 s.0 e).0 ∷ [], recording-log told (answers h).1 s e)
+}
+
+-- How far a program has come, in a pass from starts that `s` relates, the output's being `q`: the shift now, and the
+-- output's process at that place.
+pub record Place (p : Process) (s : Shift) (q : Process) : Type 0 where
+  pub shift : Shift
+  pub extends : Agree q shift s
+  pub began : Agree p shift still
+  pub now : Process
+
+agree-trans : (p : Process) (s u v : Shift) → Agree p s u → Agree p u v → Agree p s v
+agree-trans p s u v a b = record { cells = λ i l. Agree.cells a i l ∙ Agree.cells b i l; nodes = λ i l. Agree.nodes a i l ∙ Agree.nodes b i l;
+  decls = λ i l. Agree.decls a i l ∙ Agree.decls b i l; opens = λ i l. Agree.opens a i l ∙ Agree.opens b i l; vars = λ i l. Agree.vars a i l ∙ Agree.vars b i l }
+
+abbrev pub at_start : {p : Process} (s : Shift) (B : Side) → Agree p s still → Place p s (Side.start B)
+at_start s B g = record { shift = s; extends = agree-refl (Side.start B) s; began = g; now = Side.start B }
+
+-- From one place to a later one: the shift there agrees with this one on every number of the output's process here.
+abbrev pub Later : {p : Process} {s : Shift} {q : Process} → Place p s q → Place p s q → Type 0
+Later w v = Agree (Place.now w) (Place.shift v) (Place.shift w) × Within (Place.now w) (Place.now v)
+
+-- The input's exchanges `xs` are the first of the output's `zs`, and the output's `zs` of the input's `xs`.
+abbrev pub All_told : (p : Process) (s : Shift) (q : Process) → List Exchange → List Exchange → Type 0
+All_told p s q xs zs = (u : Shift) × Agree q u s × (ys rest : List Exchange) × (zs ≡ ys ++ rest) × Fewer u xs ys
+
+abbrev pub All_known : (p : Process) (s : Shift) (q : Process) → List Exchange → List Exchange → Type 0
+All_known p s q xs zs = (u : Shift) × Agree q u s × (ys rest : List Exchange) × (xs ≡ ys ++ rest) × Fewer u ys zs
+
+-- The input was refused a cell, and the output told all that it told before.
+abbrev pub Cell_lost : (p : Process) (s : Shift) (q : Process) → List Exchange → List Exchange → Type 0
+Cell_lost p s q xs zs = (us : List Exchange) × (x : Exchange) × (more : List Exchange) × (xs ≡ us ++ (x ∷ more)) × (cell_given x ≡ false) × All_told p s q us zs
+
+pub told-longer : (p : Process) (s : Shift) (q : Process) (xs zs more : List Exchange) → All_told p s q xs zs → All_told p s q xs (zs ++ more)
+told-longer p s q xs zs more (u, a, ys, rest, l, f) = (u, a, ys, rest ++ more, ap (λ z. z ++ more) l ∙ append-append ys rest more, f)
+
+pub told-shorter : (p : Process) (s : Shift) (q : Process) (xs more zs : List Exchange) → All_told p s q (xs ++ more) zs → All_told p s q xs zs
+told-shorter p s q xs more zs (u, a, ys, rest, l, f) = let r = fewer-cut u xs more ys f in
+  (u, a, r.0, r.1 ++ rest, l ∙ ap (λ z. z ++ rest) r.2 ∙ append-append r.0 r.1 rest, r.3)
+
+-- What two runs that ended have in common, but for their method bodies.
+pub record Alike_now {p : Process} (h : Host p) (u : Shift) (z out : Run (State h)) : Type 0 where
+  pub ending : sh_result u out.0 ≡ z.0
+  pub fewer : Fewer u z.1.1.1 out.1.1.1
+  pub state : z.1.1.0.0 ≡ Host.act h u out.1.1.0.0
+  pub after : Same u (Machine.process out.1.0) (Machine.process z.1.0)
+
+-- **What a pass proves of its statements**, for one binding and one state of it: what holds before each pair of statements (`At`)
+-- and of two runs of related bodies that ended (`Ends`). `Ends` may say more than `Alike_now`, for a caller.
+pub record Follow {p : Process} (h : Host p) (s : Shift) (A B : Side) (t : Host.T h) : Type 1 where
+  pub At : Code → Code → ℕ → ℕ → Place p s (Side.start B) → Machine × State h → Machine × State h → Type 0
+  pub Ends : Place p s (Side.start B) → Run (State h) → Run (State h) → Type 0
+  pub near : (ca cb : Code) (ia ib : ℕ) (w : Place p s (Side.start B)) (x y : Machine × State h) → At ca cb ia ib w x y → Fewer (Place.shift w) x.1.1 y.1.1
+  pub done : (w : Place p s (Side.start B)) (z out : Run (State h)) → Ends w z out → Alike_now h (Place.shift w) z out
+
+pub up-later : {p : Process} {s : Shift} {q : Process} (u v w : Place p s q) → Later u v → Later v w → Later u w
+up-later u v w (a, (c, n, d, o, x)) (b, (c2, n2, d2, o2, x2)) =
+  (agree-trans (Place.now u) (Place.shift w) (Place.shift v) (Place.shift u)
+    (agree-within (Place.now u) (Place.now v) (Place.shift w) (Place.shift v) (c, n, d, o, x) b) a,
+   (omega (c, c2), omega (n, n2), omega (d, d2), omega (o, o2), omega (x, x2)))
+
+abbrev pub pair : {p : Process} (h : Host p) (s : Shift) (A B : Side) (t : Host.T h) → Follow h s A B t → Pair (recorded (answers h)) (logs h)
+pair {p} h s A B t f = let q = Side.start B in record {
+  W = Place p s q; Up = Later;
+  up-on = λ u v w a b. up-later u v w a b;
+  At = Follow.At f; Ends = Follow.Ends f;
+  Behind = λ a b. All_known p s q a.1 b.1;
+  Told = λ a b. All_told p s q a.1 b.1;
+  Lost = λ a b. Cell_lost p s q a.1 b.1;
+  behind = λ ca cb ia ib w x y a. (Place.shift w, Place.extends w, x.1.1, [], no-more x.1.1, Follow.near f ca cb ia ib w x y a);
+  told = λ ca cb ia ib w x y a. (Place.shift w, Place.extends w, y.1.1, [], no-more y.1.1, Follow.near f ca cb ia ib w x y a);
+  behind-on = λ a a2 b (u, g, ys, rest, l, k) m. (u, g, ys, rest ++ m.0, m.1 ∙ ap (λ z. z ++ m.0) l ∙ append-append ys rest m.0, k);
+  told-on = λ a b b2 k m. subst (All_told p s q a.1) (sym m.1) (told-longer p s q a.1 b.1 m.0 k);
+  told-less = λ a a2 b k m. told-shorter p s q a.1 m.0 b.1 (subst (λ l. All_told p s q l b.1) m.1 k);
+  lost-on = λ a a2 b b2 (us, x, more, l, e, k) m n. (us, x, more ++ m.0, m.1 ∙ ap (λ z. z ++ m.0) l ∙ append-append us (x ∷ more) m.0, e,
+    subst (All_told p s q us) (sym n.1) (told-longer p s q us b.1 n.0 k))
+}
+
+-- ---- The whole run
+
+-- What the root gives of its code's run: a run at its last step is out of fuel, and the process has the program's bodies again.
+abbrev pub rooted : {p : Process} (h : Host p) → Side → Run (State h) → Ran (Host.T h)
+rooted h A r = ran_of (out_of_calls r.0, with_bodies (bodies_of (Side.start A)) (Machine.process r.1.0), r.1.1)
+
+abbrev pub root_of : {p : Process} (h : Host p) → Side → Host.T h → Machine × State h
+root_of h A t = (entry (Side.code A) (with_bodies none (Side.start A)), ((t, hp.count (heap_of (Side.start A))), []))
+
+pub run-rooted : {p : Process} (h : Host p) (d f : ℕ) (A : Side) (t : Host.T h) → run h d f A t
+  ≡ rooted h A (run_from_with (recorded (answers h)) (runner (recorded (answers h)) (bodies_of (Side.start A)) d) (bodies_of (Side.start A)) (Side.code A) f 1 (root_of h A t))
+run-rooted h d f A t = ap ran_of (s_eval_ir_in_under-agrees d (recorded (answers h)) f (Side.code A) (Side.start A) ((t, hp.count (heap_of (Side.start A))), []))
+
+ended-free : (r : Result) → ended (out_of_calls r) ≡ true → (limited r ≡ false) × (stuck r ≡ false)
+ended-free (finished (ok v)) e = (refl, refl)
+ended-free (finished (thrown exhausted)) e = grind (e)
+ended-free (finished (thrown x)) e = (grind (e), grind (e))
+ended-free out_of_fuel e = grind (e)
+
+limited-ends : (r : Result) → limited r ≡ true → (ended (out_of_calls r) ≡ false) × (stuck (out_of_calls r) ≡ false)
+limited-ends (finished (ok v)) e = grind (e)
+limited-ends (finished (thrown exhausted)) e = (refl, refl)
+limited-ends (finished (thrown x)) e = (grind (e), grind (e))
+limited-ends out_of_fuel e = (refl, refl)
+
+stuck-ends : (r : Result) → stuck r ≡ true → (limited r ≡ false) × (stuck (out_of_calls r) ≡ true)
+stuck-ends (finished (ok v)) e = grind (e)
+stuck-ends (finished (thrown exhausted)) e = grind (e)
+stuck-ends (finished (thrown x)) e = (grind (e), grind (e))
+stuck-ends out_of_fuel e = grind (e)
+
+stuck-shift : (u : Shift) (r : Result) → stuck (sh_result u r) ≡ stuck r
+stuck-shift u (finished (ok v)) = refl
+stuck-shift u (finished (thrown (inexact_error n v))) = refl
+stuck-shift u (finished (thrown x)) = refl
+stuck-shift u out_of_fuel = refl
+
+calls-shift : (u : Shift) (r : Result) → sh_result u (out_of_calls r) ≡ out_of_calls (sh_result u r)
+calls-shift u (finished (ok v)) = refl
+calls-shift u (finished (thrown exhausted)) = refl
+calls-shift u (finished (thrown x)) = refl
+calls-shift u out_of_fuel = refl
+
+-- `Same` says nothing of the method bodies.
+same-bodies : (u : Shift) (b b2 : Option (List Code)) (out in' : Process) → Same u out in' → Same u (with_bodies b out) (with_bodies b2 in')
+same-bodies u b b2 out in' m = record { rest = ap (with_bodies b2) (Same.rest m); heaps = Same.heaps m; types = Same.types m }
+
+no-later : (xs ys : List Exchange) → all_granted (xs ++ ys) ≡ true → all_granted xs ≡ true
+no-later [] ys e = refl
+no-later (x ∷ xs) ys e = let k = no-later xs ys (grind (e)) in grind (e, k)
+
+refused-in : (us : List Exchange) (x : Exchange) (more : List Exchange) → cell_given x ≡ false → all_granted (us ++ (x ∷ more)) ≡ false
+refused-in [] x more e = grind (e)
+refused-in (y ∷ us) x more e = let k = refused-in us x more e in grind (k)
+
+-- What was granted before a refused cell is before it.
+granted-first : (xs us : List Exchange) (x : Exchange) (vs more : List Exchange) → all_granted xs ≡ true → cell_given x ≡ false → xs ++ vs ≡ us ++ (x ∷ more)
+  → (ws : List Exchange) × (us ≡ xs ++ ws)
+granted-first [] us x vs more g e q = (us, refl)
+granted-first (y ∷ xs) [] x vs more g e q = let a : y ≡ x = grind (q) in grind (g, ap cell_given a, e)
+granted-first (y ∷ xs) (z ∷ us) x vs more g e q =
+  let a : y ≡ z = grind (q) in let b : xs ++ vs ≡ us ++ (x ∷ more) = grind (q) in
+  let r = granted-first xs us x vs more (grind (g)) e b in (r.0, ap (λ l. l ∷ us) (sym a) ∙ ap (λ l. y ∷ l) r.1)
+
+-- ---- The lift gives the relation
+
+mod _ {p : Process} (h : Host p) (s : Shift) (A B : Side) (t : Host.T h) (began : Agree p s still) (f : Follow h s A B t) where
+  abbrev fa : Answers (State h)
+  fa = recorded (answers h)
+  abbrev P : Pair fa (logs h)
+  P = pair h s A B t f
+  abbrev bsa : Option (List Code)
+  bsa = bodies_of (Side.start A)
+  abbrev bsb : Option (List Code)
+  bsb = bodies_of (Side.start B)
+
+  abbrev pub Begins : Type 0
+  Begins = Follow.At f (Side.code A) (Side.code B) 1 1 (at_start s B began) (root_of h A (Host.act h s t)) (root_of h B t)
+  abbrev pub Follows_all : Type 0
+  Follows_all = Statements fa (logs h) P bsa bsb
+
+  abbrev pub ina : ℕ → ℕ → Run (State h)
+  ina = input fa (logs h) P bsa bsb (Side.code A) 1 (root_of h A (Host.act h s t))
+  abbrev pub out : ℕ → ℕ → Run (State h)
+  out d g = run_from_with fa (runner fa bsb d) bsb (Side.code B) g 1 (root_of h B t)
+
+  up : (d e g n : ℕ) → d ≤ e → g ≤ n → More fa (logs h) (ina d g) (ina e n)
+  up d e g n k l = input-more fa (logs h) P bsa bsb (Side.code A) 1 (root_of h A (Host.act h s t)) d e g n k l
+
+  -- Two of the input's runs that ended are one.
+  settle : (d e g n : ℕ) → limited (ina d g).0 ≡ false → limited (ina e n).0 ≡ false → ina d g ≡ ina e n
+  settle d e g n a b = sym (more-same fa (logs h) P bsa bsb (ina d g) (ina (d + e) (g + n)) (up d (d + e) g (g + n) omega omega) a)
+    ∙ more-same fa (logs h) P bsa bsb (ina e n) (ina (d + e) (g + n)) (up e (d + e) n (g + n) omega omega) b
+
+  grown : (d e g n : ℕ) → d ≤ e → g ≤ n → (more : List Exchange) × ((ina e n).1.1.1 ≡ (ina d g).1.1.1 ++ more)
+  grown d e g n k l = more-grows fa (logs h) P bsa bsb (ina d g) (ina e n) (up d e g n k l)
+
+  mod _ (begins : Begins) (st : Follows_all) where
+    meets : (d g : ℕ) → Meets fa (logs h) P bsa bsb (at_start s B began) d g ina (out d g)
+    meets d g = from-meets fa (logs h) P bsa bsb st d g (lift-two fa (logs h) P bsa bsb st d) (Side.code A) (Side.code B) 1 1 (at_start s B began) _ _ begins
+
+    ends : (d g : ℕ) (v : Place p s (Side.start B)) (z : Run (State h)) → Follow.Ends f v z (out d g) → Does h s B (rooted h A z) (rooted h B (out d g))
+    ends d g v z e = let k = Follow.done f v z (out d g) e in let u = Place.shift v in record {
+      shift = u; extends = Place.extends v; began = Place.began v; fewer = Alike_now.fewer k;
+      ending = calls-shift u (out d g).0 ∙ ap out_of_calls (Alike_now.ending k);
+      state = Alike_now.state k;
+      after = same-bodies u bsb bsa _ _ (Alike_now.after k)
+    }
+
+    -- Where the input ended and was refused no cell, the two runs are related by `Ends`: for a caller that needs more than `Does`.
+    pub ends-root : (d g : ℕ) → ended (out_of_calls (ina d g).0) ≡ true → all_granted (ina d g).1.1.1 ≡ true → (v : Place p s (Side.start B)) × Follow.Ends f v (ina d g) (out d g)
+    ends-root d g e a = let free = ended-free (ina d g).0 e in elim (meets d g) [
+      | inl (v, z, u, ne, (e2, n, q), k) ↦
+          let same : ina d g ≡ z = settle d e2 g n free.0 (ap (λ y. limited y.0) q ∙ ne) ∙ q in
+          (v, subst (λ y. Follow.Ends f v y (out d g)) (sym same) k)
+      | inr m ↦ elim m [
+          | inl (o, i, u, rest) ↦ grind (free.0, i)
+          | inr (e2, n, l) ↦ elim l [
+              | inl (us, x, more, q, c, rest) ↦
+                  let whole = more-same fa (logs h) P bsa bsb (ina d g) (ina (d + e2) (g + n)) (up d (d + e2) g (g + n) omega omega) free.0 in
+                  let r = grown e2 (d + e2) n (g + n) omega omega in
+                  let l : (ina d g).1.1.1 ≡ (us ++ (x ∷ more)) ++ r.0 = ap (λ y. y.1.1.1) (sym whole) ∙ r.1 ∙ ap (λ z. z ++ r.0) q in
+                  grind (no-later (us ++ (x ∷ more)) r.0 (ap all_granted (sym l) ∙ a), refused-in us x more c)
+              | inr (k, rest) ↦ grind (ap (λ y. stuck y.0) (settle d e2 g n free.0 (stuck-ends (ina e2 n).0 k).0), free.1, k) ] ] ]
+
+    does-root : (d g : ℕ) → ended (out_of_calls (ina d g).0) ≡ true → all_granted (ina d g).1.1.1 ≡ true → Does h s B (rooted h A (ina d g)) (rooted h B (out d g))
+    does-root d g e a = let (v, k) = ends-root d g e a in ends d g v (ina d g) k
+
+    ahead-root : (d g : ℕ) (xs more : List Exchange) → (ina d g).1.1.1 ≡ xs ++ more → all_granted xs ≡ true → All_told p s (Side.start B) xs (out d g).1.1.1
+    ahead-root d g xs more l a = elim (meets d g) [
+      | inl (v, z, u, ne, (e2, n, q), k) ↦
+          let r = grown d (d + e2) g (g + n) omega omega in
+          let whole = more-same fa (logs h) P bsa bsb (ina e2 n) (ina (d + e2) (g + n)) (up e2 (d + e2) n (g + n) omega omega) (ap (λ y. limited y.0) q ∙ ne) in
+          let e : z.1.1.1 ≡ xs ++ (more ++ r.0) = ap (λ y. y.1.1.1) (sym q ∙ sym whole) ∙ r.1 ∙ ap (λ z. z ++ r.0) l ∙ append-append xs more r.0 in
+          told-shorter p s (Side.start B) xs (more ++ r.0) (out d g).1.1.1 (subst (λ l. All_told p s (Side.start B) l (out d g).1.1.1) e
+            (Place.shift v, Place.extends v, (out d g).1.1.1, [], no-more (out d g).1.1.1, Alike_now.fewer (Follow.done f v z (out d g) k)))
+      | inr m ↦ elim m [
+          | inl (o, i, t, rest) ↦ told-shorter p s (Side.start B) xs more (out d g).1.1.1 (subst (λ l. All_told p s (Side.start B) l (out d g).1.1.1) l t)
+          | inr (e2, n, z) ↦
+              let r = grown d (d + e2) g (g + n) omega omega in
+              let r2 = grown e2 (d + e2) n (g + n) omega omega in
+              let both : xs ++ (more ++ r.0) ≡ (ina e2 n).1.1.1 ++ r2.0 = sym (append-append xs more r.0) ∙ ap (λ z. z ++ r.0) (sym l) ∙ sym r.1 ∙ r2.1 in
+              elim z [
+              | inl (us, x, more2, q, c, t) ↦
+                  let w = granted-first xs us x (more ++ r.0) (more2 ++ r2.0) a c (both ∙ ap (λ z. z ++ r2.0) q ∙ append-append us (x ∷ more2) r2.0) in
+                  told-shorter p s (Side.start B) xs w.0 (out d g).1.1.1 (subst (λ l. All_told p s (Side.start B) l (out d g).1.1.1) w.1 t)
+              | inr (k, t) ↦
+                  let whole = more-same fa (logs h) P bsa bsb (ina e2 n) (ina (d + e2) (g + n)) (up e2 (d + e2) n (g + n) omega omega) (stuck-ends (ina e2 n).0 k).0 in
+                  let e : (ina e2 n).1.1.1 ≡ xs ++ (more ++ r.0) = ap (λ y. y.1.1.1) (sym whole) ∙ r.1 ∙ ap (λ z. z ++ r.0) l ∙ append-append xs more r.0 in
+                  told-shorter p s (Side.start B) xs (more ++ r.0) (out d g).1.1.1 (subst (λ l. All_told p s (Side.start B) l (out d g).1.1.1) e t) ] ] ]
+
+    behind-root : (d g : ℕ) → (d' g' : ℕ) × (d ≤ d') × (g ≤ g') × (Refused (rooted h A (ina d' g')) ⊎ Covers s B (rooted h A (ina d' g')) (rooted h B (out d g)))
+    behind-root d g = elim (meets d g) [
+      | inl (v, z, u, ne, (e2, n, q), k) ↦
+          let whole : ina (d + e2) (g + n) ≡ z = more-same fa (logs h) P bsa bsb (ina e2 n) (ina (d + e2) (g + n)) (up e2 (d + e2) n (g + n) omega omega) (ap (λ y. limited y.0) q ∙ ne) ∙ q in
+          let b = Follow.done f v z (out d g) k in
+          let en = calls-shift (Place.shift v) (out d g).0 ∙ ap out_of_calls (Alike_now.ending b) in
+          (d + e2, g + n, omega, omega, inr (subst (λ y. Covers s B (rooted h A y) (rooted h B (out d g))) (sym whole)
+            (λ x. ap ended (sym en) ∙ ended-shift (Place.shift v) (out_of_calls (out d g).0) ∙ x, λ x. ap stuck (sym en) ∙ stuck-shift (Place.shift v) (out_of_calls (out d g).0) ∙ x,
+             Place.shift v, Place.extends v, z.1.1.1, [], no-more z.1.1.1, Alike_now.fewer b)))
+      | inr m ↦ elim m [
+          | inl (o, i, t, (e2, n, (u, a, ys, rest, l, k))) ↦
+              let r = grown e2 (d + e2) n (g + n) omega omega in
+              let no = limited-ends (out d g).0 o in
+              (d + e2, g + n, omega, omega, inr (λ x. grind (x, no.0), λ x. grind (x, no.1), u, a, ys, rest ++ r.0, r.1 ∙ ap (λ z. z ++ r.0) l ∙ append-append ys rest r.0, k))
+          | inr (e2, n, z) ↦ (d + e2, g + n, omega, omega, inl (elim z [
+              | inl (us, x, more, q, c, t) ↦
+                  let r = grown e2 (d + e2) n (g + n) omega omega in
+                  inl (ap all_granted (r.1 ∙ ap (λ z. z ++ r.0) q ∙ append-append us (x ∷ more) r.0) ∙ refused-in us x (more ++ r.0) c)
+              | inr (k, t) ↦
+                  let w = stuck-ends (ina e2 n).0 k in
+                  let whole = more-same fa (logs h) P bsa bsb (ina e2 n) (ina (d + e2) (g + n)) (up e2 (d + e2) n (g + n) omega omega) w.0 in
+                  inr (ap (λ y. stuck (out_of_calls y.0)) whole ∙ w.1) ])) ] ]
+
+-- **A pass, from one lemma for each statement:** if for every binding and state of `Passes` the starts are related (`Begins`) and
+-- each statement of the output, in its code or a method body, follows the input's (`Follows_all`), the output passes.
+pub passes-lifted : (p : Process) (s : Shift) (A B : Side) → Same s (Side.start B) (Side.start A) → (g : Agree p s still)
+  → ((h : Host p) (t : Host.T h) → Held h (Side.start B) t → (f : Follow h s A B t) × Begins h s A B t g f × Follows_all h s A B t g f)
+  → Passes p s A B
+passes-lifted p s A B b g w = at-same-limits p s A B b g
+  (λ h t k d n e a. let (f, x, st) = w h t k in
+    subst (λ y. Does h s B y (run h d n B t)) (sym (run-rooted h d n A (Host.act h s t))) (subst (λ y. Does h s B (rooted h A (ina h s A B t g f d n)) y) (sym (run-rooted h d n B t))
+      (does-root h s A B t g f x st d n (ap (λ y. ended (Ran.ending y)) (sym (run-rooted h d n A (Host.act h s t))) ∙ e) (ap (λ y. all_granted (Ran.log y)) (sym (run-rooted h d n A (Host.act h s t))) ∙ a))))
+  (λ h t k d n xs more l a. let (f, x, st) = w h t k in
+    subst (λ y. Told s B xs y) (sym (run-rooted h d n B t)) (ahead-root h s A B t g f x st d n xs more (ap (λ y. Ran.log y) (sym (run-rooted h d n A (Host.act h s t))) ∙ l) a))
+  (λ h t k d n. let (f, x, st) = w h t k in
+    let (d2, n2, l, m, r) = behind-root h s A B t g f x st d n in
+    (d2, n2, l, m, subst (λ y. Refused y ⊎ Covers s B y (run h d n B t)) (sym (run-rooted h d2 n2 A (Host.act h s t)))
+      (subst (λ y. Refused (rooted h A (ina h s A B t g f d2 n2)) ⊎ Covers s B (rooted h A (ina h s A B t g f d2 n2)) y) (sym (run-rooted h d n B t)) r)))
