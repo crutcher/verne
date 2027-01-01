@@ -50,6 +50,8 @@ by number to see the provisional answer. It never enters the totals.
 The [stored rc2 results](rc2.md) and [history](history.tsv) are from x86-64
 Linux. Each history row records right (R), wrong (W) or error (E) for stock
 1.10.11, 1.11.9, 1.12.6, 1.13.5, 1.14.0-rc2 and our repaired build in order.
+That build is the one of 29 December. A later one of ours, release 6, answers
+49 of the 50 rightly: it takes back the repair of #3039 on purpose.
 The runner groups the selected reports by area and by the start of the current
 stretch of stock failures. The outcome columns come from the live run.
 
