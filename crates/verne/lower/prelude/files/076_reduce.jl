@@ -1,6 +1,76 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/reduce.jl:418-418
+reduce_first(::typeof(mul_prod), x) = reduce_first(*, x)
+
+#@ base/reduce.jl:419-419
+reduce_first(::typeof(mul_prod), x::BitSignedSmall)   = Int(x)
+
+#@ base/reduce.jl:420-420
+reduce_first(::typeof(mul_prod), x::BitUnsignedSmall) = UInt(x)
+
+#@ base/reduce.jl:421-421
+reduce_first(::typeof(vcat), x) = vcat(x)
+
+#@ base/reduce.jl:422-422
+reduce_first(::typeof(hcat), x) = hcat(x)
+
+#@ base/reduce.jl:423-423
+reduce_first(op::FlipArgs, x) = reduce_first(op.f, x)
+
+#@ base/reduce.jl:435-435
+mapreduce_first(f, op, x) = reduce_first(op, f(x))
+
+#@ base/reduce.jl:437-437
+_mapreduce(f, op, A::AbstractArrayOrBroadcasted) = _mapreduce(f, op, IndexStyle(A), A)
+
+#@ base/reduce.jl:439-460
+function _mapreduce(f, op, ::IndexLinear, A::AbstractArrayOrBroadcasted)
+    inds = LinearIndices(A)
+    n = length(inds)
+    if n == 0
+        return mapreduce_empty_iter(f, op, A, IteratorEltype(A))
+    elseif n == 1
+        @inbounds a1 = A[first(inds)]
+        return mapreduce_first(f, op, a1)
+    elseif n < 16 # process short array here, avoid mapreduce_impl() compilation
+        @inbounds i = first(inds)
+        @inbounds a1 = A[i]
+        @inbounds a2 = A[i+=1]
+        s = op(f(a1), f(a2))
+        while i < last(inds)
+            @inbounds Ai = A[i+=1]
+            s = op(s, f(Ai))
+        end
+        return s
+    else
+        return mapreduce_impl(f, op, A, first(inds), last(inds))
+    end
+end
+
+#@ base/reduce.jl:462-462
+mapreduce(f, op, a::Number) = mapreduce_first(f, op, a)
+
+#@ base/reduce.jl:464-464
+_mapreduce(f, op, ::IndexCartesian, A::AbstractArrayOrBroadcasted) = mapfoldl(f, op, A)
+
+#@ base/reduce.jl:501-501
+reduce(op, itr; kw...) = mapreduce(identity, op, itr; kw...)
+
+#@ base/reduce.jl:503-503
+reduce(op, a::Number) = a  # Do we want this?
+
+#@ base/reduce.jl:546-546
+sum(f, a; kw...) = mapreduce(f, add_sum, a; kw...)
+
+#@ base/reduce.jl:575-575
+sum(a; kw...) = sum(identity, a; kw...)
+
+#@ base/reduce.jl:576-577
+sum(a::AbstractArray{Bool}; kw...) =
+    isempty(kw) ? count(a) : reduce(add_sum, a; kw...)
+
 #@ base/reduce.jl:602-602
 prod(f, a; kw...) = mapreduce(f, mul_prod, a; kw...)
 

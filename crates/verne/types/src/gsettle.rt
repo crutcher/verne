@@ -14,7 +14,8 @@
 //! and by the substitution's constructors, so that the knot is tied by levels (`norm_p`).
 
 use crate::gcount::{node, pieces, with_more, COUNTED};
-use crate::gsets::param_at;
+use crate::grefute::sub_open;
+use crate::gsets::{param_at, Verdict};
 use crate::builtins::{TYPENAME_COUNT, TYPENAME_PARAM_COUNTS, TYPENAME_SUPER_WRAPPERS};
 use crate::gsets::{put_a, Put};
 use crate::gshow::closed_bottom;
@@ -1125,7 +1126,7 @@ fn any_above(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, xs: &[u32]) -> bo
 
 /// The type name that `h`, its binders taken off, applies (`sgs.head_of`, #2061): `Array` of `Array` and of
 /// `Array{Int, 1}`.
-fn head_of(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<u32>
+pub fn head_of(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<u32>
     ensures { result ≡ sgs.head_of store.now ds.now g.now h }
 {
     let i = unwrap_at(g.len(), g, h) as usize;
@@ -1155,7 +1156,7 @@ fn head_of(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<u32>
 
 /// Whether builtin type name `v`'s supertypes, in `f` steps, have none of type name `w` (`sgs.name_apart`): no
 /// instance of `v` is one of `w`.
-fn name_apart(f: usize, v: u32, w: u32) -> bool
+pub fn name_apart(f: usize, v: u32, w: u32) -> bool
     ensures { result ≡ sgs.name_apart f v w }
 {
     if (f == 0) | (v == w) {
@@ -1371,8 +1372,233 @@ fn canon(store: &[Node], g: &[GNode], h: u32) -> u32
     }
 }
 
-/// The wrapper rule on a normalized parameter (`sgs.wrap_g`): itself where it can't apply, else declined.
-pub fn wrap_g(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Result<u32, Settle>
+/// The store's own wrapper of type name `w` (`sgs.wrapper_node`, #2061): the first node that is one.
+fn wrapper_node(store: &[Node], g: &[GNode], w: u32) -> Option<u32>
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sgs.wrapper_node store.now g.now w }
+{
+    let n = g.len() as u32;
+    let mut j: u32 = 0;
+    while j < n {
+        let own = if (w as usize) < TYPENAME_COUNT { is_wrapper(store, g, j, w) } else { decl_run(g, w, j) };
+        if own {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Whether the upper bound `u` leaves out some type: an application, or a closed type that isn't `Any`
+/// (`sgs.bound_short`).
+fn bound_short(store: &[Node], g: &[GNode], u: u32) -> bool {
+    match closed_id(g, u) {
+        Some(c) => {
+            let i = c as usize;
+            (i < store.len()) && matches!(&store[i], Node::Nominal(_) | Node::Tuple(_) | Node::TypeOf(_) | Node::Bottom)
+        }
+        None => crate::grefute::head_name(g.len(), g, u).is_some(),
+    }
+}
+
+/// Whether the binder with the bounds `l` and `u` can be any type.
+fn bound_free(store: &[Node], g: &[GNode], l: u32, u: u32) -> bool {
+    let low = match closed_id(g, l) {
+        Some(c) => ((c as usize) < store.len()) && matches!(&store[c as usize], Node::Bottom),
+        None => false,
+    };
+    let up = match closed_id(g, u) {
+        Some(c) => ((c as usize) < store.len()) && matches!(&store[c as usize], Node::Any),
+        None => false,
+    };
+    low & up
+}
+
+/// The binders' bounds at `h`, the innermost first, and the arguments of the type name that they are around
+/// (`sgs.applied`).
+fn applied(g: &[GNode], h: u32) -> Option<(Vec<(u32, u32)>, u32)> {
+    let mut bs: Vec<(u32, u32)> = Vec::new();
+    let mut h = h;
+    let mut f = g.len();
+    while f > 0 {
+        f -= 1;
+        if (h as usize) >= g.len() {
+            return None;
+        }
+        match &g[h as usize] {
+            GNode::All(_, l, u, b) => {
+                let mut inner: Vec<(u32, u32)> = Vec::new();
+                inner.push((*l, *u));
+                inner.extend_from_slice(&bs);
+                bs = inner;
+                h = *b;
+            }
+            GNode::App(_, _) => return Some((bs, h)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `h`, an application of the type name whose wrapper is at `k`, is surely less than the wrapper
+/// (`sgs.lesser`): an argument is fixed, or a binder with a bound, where the wrapper's can be any type.
+fn lesser(store: &[Node], g: &[GNode], h: u32, k: u32) -> bool {
+    let Some((bs, a)) = applied(g, h) else { return false };
+    let Some((cs, b)) = applied(g, k) else { return false };
+    if let GNode::App(w, xs) = &g[a as usize] {
+        if let GNode::App(v, ys) = &g[b as usize] {
+            if (*w != *v) | (xs.len() != ys.len()) {
+                return false;
+            }
+            let mut i: usize = 0;
+            while (i < xs.len()) & (i < ys.len()) {
+                let free = match &ys[i] {
+                    GArg::GTy(y) => match &g[*y as usize] {
+                        GNode::BVar(j) => ((*j as usize) < cs.len()) && bound_free(store, g, cs[*j as usize].0, cs[*j as usize].1),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                let short = match &xs[i] {
+                    GArg::GTy(x) => match &g[*x as usize] {
+                        GNode::BVar(j) => ((*j as usize) < bs.len()) && bound_short(store, g, bs[*j as usize].1),
+                        GNode::App(_, _) => true,
+                        GNode::Closed(_) => true,
+                        _ => false,
+                    },
+                    _ => true,
+                };
+                if free & short {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Whether one of `xs` is surely not below `k` (`sgs.member_out`): then their union isn't `k`.
+fn member_out(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], xs: &[u32], k: u32) -> bool {
+    for &x in xs {
+        if let Verdict::No = sub_open(store, ds, g, x, k) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the wrapper of type name `w` is to `h`, applications of `w` or a union with one (`sgs.wrapped_as`, #2061): the
+/// wrapper where it is the same type, `h` where it isn't.
+fn wrapped_as(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], h: u32, w: u32) -> Result<u32, Settle>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (sgs.as_settle result, store.new) ≡ sgs.wrapped_as store.old ds.now g.now h w }
+{
+    let Some(k) = wrapper_node(store, g, w) else { return Err(Settle::Declined) };
+    if lesser(store, g, h, k) {
+        return Ok(h);
+    }
+    if let GNode::GUnion(xs) = &g[h as usize] {
+        if member_out(store, ds, g, xs, k) {
+            return Ok(h);
+        }
+    }
+    match sub_open(store, ds, g, k, h) {
+        Verdict::No => Ok(h),
+        Verdict::Yes(_) => Ok(k),
+        Verdict::GaveUp => Err(Settle::Declined),
+    }
+}
+
+/// The type that Julia's `extract_wrapper` gives of a union member without parameters or of a tuple type (`sgs.whole_of`,
+/// #2061): itself, or `Tuple`.
+fn whole_of(store: &[Node], ds: &[Decl], g: &[GNode], x: u32) -> Option<u32>
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sgs.whole_of store.now ds.now g.now x }
+{
+    if let Some(c) = closed_id(g, x) {
+        if plain_nominal(store, ds, c).is_some() {
+            return Some(x);
+        }
+    }
+    let i = unwrap_at(g.len(), g, x) as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let tuple = match &g[i] {
+        GNode::GTuple(_) => true,
+        GNode::GVararg(_, _) => true,
+        GNode::App(w, _) => *w == COUNTED,
+        GNode::Closed(c) => {
+            let j = *c as usize;
+            if j < store.len() { matches!(&store[j], Node::Tuple(_) | Node::Vararg(_, _)) } else { false }
+        }
+        _ => false,
+    };
+    if !tuple {
+        return None;
+    }
+    let n = g.len() as u32;
+    let mut j: u32 = 0;
+    while j < n {
+        if closed_id(g, j) == Some(crate::builtins::COUNT as u32 + 1) {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The wrapper rule on a union whose first member may be another than Julia's (`sgs.union_wrapped`, #2061): the union
+/// where no member's type name has a wrapper that the union is; else declined.
+fn union_wrapped(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], h: u32, xs: &[u32]) -> Result<u32, Settle>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (sgs.as_settle result, store.new) ≡ sgs.union_wrapped store.old ds.now g.now h xs.now }
+{
+    for &x in xs {
+        match head_of(store, ds, g, x) {
+            Some(w) => match wrapped_as(store, ds, g, h, w) {
+                Ok(k) => {
+                    if k != h {
+                        return Err(Settle::Declined);
+                    }
+                }
+                Err(err) => return Err(err),
+            },
+            None => match whole_of(store, ds, g, x) {
+                Some(k) => if !member_out(store, ds, g, xs, k) {
+                    match sub_open(store, ds, g, h, k) {
+                        Verdict::No => {}
+                        _ => return Err(Settle::Declined),
+                    }
+                },
+                None => return Err(Settle::Declined),
+            },
+        }
+    }
+    Ok(h)
+}
+
+/// The wrapper rule where the forms alone don't settle it (`sgs.wrap_asked`, #2061): by asking whether the parameter
+/// and the wrapper are one type.
+fn wrap_asked(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], h: u32) -> Result<u32, Settle>
+    requires { length g.now < 2 ^ 32 }
+    ensures { (sgs.as_settle result, store.new) ≡ sgs.wrap_asked store.old ds.now g.now h }
+{
+    let j = unwrap_at(g.len(), g, h) as usize;
+    if j >= g.len() {
+        return Err(Settle::Declined);
+    }
+    match &g[j] {
+        GNode::App(w, _) => wrapped_as(store, ds, g, h, *w),
+        GNode::GUnion(xs) => union_wrapped(store, ds, g, h, xs),
+        _ => Err(Settle::Declined),
+    }
+}
+
+/// The wrapper rule on a normalized parameter (`sgs.wrap_g`): itself where it can't apply, the wrapper where the
+/// two are one type, else declined.
+pub fn wrap_g(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], h: u32) -> Result<u32, Settle>
     ensures { (sgs.as_settle result, (store.now, ds.now, g.now)) ≡ sgs.wrap_g h (store.now, ds.now, g.now) }
 {
     if g.len() >= 4294967296 {
@@ -1381,7 +1607,7 @@ pub fn wrap_g(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Result<u32, S
     if wrap_safe(store, ds, g, h) {
         Ok(canon(store, g, h))
     } else {
-        Err(Settle::Declined)
+        wrap_asked(store, ds, g, h)
     }
 }
 

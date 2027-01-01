@@ -1,0 +1,488 @@
+//! A closed type asked of an open one by matching alone (`specs/GFit.antt`, #2061): each binder is what the closed type has
+//! at its places, and its bounds are matched in turn, an open bound as another place. For what `gsearch::search` leaves, as
+//! `AbstractArray{<:AbstractArray}`. Where two places say different things of a binder that a union gave a value, or
+//! nothing fixes one, it gives up.
+
+use crate::gmatch::{ancestor_of, copy_param, ordinary, singleton};
+use crate::gnodes::closed_id;
+use crate::grefute::{app_out, head_name, inh_list, tuple_in};
+use crate::gsets::Verdict;
+use crate::gsettle::arg_param;
+use crate::gspecific::same_value;
+use crate::gstore::{GArg, GNode};
+use crate::subtype::is_subtype;
+use crate::{find, intern, same_list, Decl, Node, Param};
+
+/// How deep a term is read.
+const DEPTH: usize = 100;
+
+/// What is known so far (`gf.Fit`).
+#[derive(Drop)]
+enum Fit {
+    Yes,
+    No,
+    Open,
+}
+
+/// A binder (`gf.Slot`): its bounds and the binders they are under, the innermost first; what its places fix it to, and
+/// whether that was a choice; and the types that are below it.
+#[derive(Drop)]
+struct Slot {
+    low: u32,
+    up: u32,
+    env: Vec<usize>,
+    pin: Option<Param>,
+    soft: bool,
+    covs: Vec<u32>,
+    done: bool,
+}
+
+/// Both (`gf.both`): a no is one for the whole.
+fn both(a: Fit, b: Fit) -> Fit {
+    match a {
+        Fit::No => Fit::No,
+        Fit::Yes => b,
+        Fit::Open => match b {
+            Fit::No => Fit::No,
+            _ => Fit::Open,
+        },
+    }
+}
+
+fn sure(yes: bool) -> Fit {
+    if yes { Fit::Yes } else { Fit::No }
+}
+
+/// The handle of a parameter's type, or of a value's stand-in (`gf.handle`).
+fn handle(store: &mut Vec<Node>, ds: &[Decl], p: &Param) -> Option<u32> {
+    let h = match p {
+        Param::Ty(a) => return Some(*a),
+        Param::Declared(d) => intern(store, Node::Nominal(*d)),
+        v => match crate::instances::boxed(store, ds, v) {
+            Some(d) => intern(store, Node::Nominal(d)),
+            None => return None,
+        },
+    };
+    if h < 4294967296 { Some(h as u32) } else { None }
+}
+
+fn typed(p: &Param) -> bool {
+    matches!(p, Param::Ty(_) | Param::Declared(_))
+}
+
+/// Whether two closed types are one.
+fn equal(store: &[Node], ds: &[Decl], a: u32, b: u32) -> bool {
+    is_subtype(store, ds, a, b) && is_subtype(store, ds, b, a)
+}
+
+/// Whether two parameters are one type or one value (`gf.same_param`).
+fn same_param(store: &mut Vec<Node>, ds: &[Decl], p: &Param, q: &Param) -> bool {
+    if typed(p) != typed(q) {
+        return false;
+    }
+    if !typed(p) {
+        return same_value(p, q);
+    }
+    match handle(store, ds, p) {
+        Some(a) => match handle(store, ds, q) {
+            Some(b) => equal(store, ds, a, b),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The binder `k` is `p` (`gf.pin`), `soft` where that was a choice.
+fn pin(store: &mut Vec<Node>, ds: &[Decl], ss: &mut Vec<Slot>, k: usize, p: &Param, soft: bool) -> Fit {
+    if k >= ss.len() {
+        return Fit::Open;
+    }
+    let old = match &ss[k].pin {
+        Some(q) => copy_param(q),
+        None => {
+            ss[k].pin = Some(copy_param(p));
+            ss[k].soft = soft;
+            return Fit::Yes;
+        }
+    };
+    if same_param(store, ds, &old, p) {
+        ss[k].soft = ss[k].soft & soft;
+        return Fit::Yes;
+    }
+    if ss[k].soft | soft { Fit::Open } else { Fit::No }
+}
+
+/// The environment `env` under the binder `k`.
+fn under(k: usize, env: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    out.push(k);
+    out.extend_from_slice(env);
+    out
+}
+
+/// A binder with the bounds `l` and `u` under `env`: its place among `ss`.
+fn enter(ss: &mut Vec<Slot>, l: u32, u: u32, env: &[usize]) -> usize {
+    let k = ss.len();
+    ss.push(Slot { low: l, up: u, env: env.to_vec(), pin: None, soft: false, covs: Vec::new(), done: false });
+    k
+}
+
+/// The closed type `c` below the term `x` under `env` (`gf.cov`).
+fn cov(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ss: &mut Vec<Slot>, env: &[usize], c: u32, x: u32) -> Fit {
+    let i = x as usize;
+    let ci = c as usize;
+    if (f == 0) | (i >= g.len()) | (ci >= store.len()) {
+        return Fit::Open;
+    }
+    match &g[i] {
+        GNode::Closed(k) => sure(is_subtype(store, ds, c, *k)),
+        GNode::BVar(j) => {
+            let j = *j as usize;
+            if j >= env.len() {
+                return Fit::Open;
+            }
+            let k = env[j];
+            if k >= ss.len() {
+                return Fit::Open;
+            }
+            ss[k].covs.push(c);
+            Fit::Yes
+        }
+        GNode::All(_, l, u, body) => {
+            let k = enter(ss, *l, *u, env);
+            cov(f - 1, store, ds, g, ss, &under(k, env), c, *body)
+        }
+        GNode::App(w, xs) => {
+            if let Node::Bottom = &store[ci] {
+                return Fit::Yes;
+            }
+            if let Node::Nominal(d) = &store[ci] {
+                let d = *d;
+                if let Some(e) = ancestor_of(ds.len(), ds, *w, d) {
+                    return args(f - 1, store, ds, g, ss, env, e, xs);
+                }
+            }
+            if app_out(store, ds, *w, c) { Fit::No } else { Fit::Open }
+        }
+        GNode::GTypeOf(a) => {
+            let (t, out) = (singleton(store, &store[ci]), ordinary(&store[ci]));
+            match t {
+                Some(t) => inv(f - 1, store, ds, g, ss, env, &Param::Ty(t), *a),
+                None => if out { Fit::No } else { Fit::Open },
+            }
+        }
+        GNode::GTuple(xs) => {
+            let Some(ys) = tuple_in(store, c) else { return Fit::Open };
+            if !inh_list(store.len(), store, ds, &ys) {
+                return Fit::Open;
+            }
+            if ys.len() != xs.len() {
+                return Fit::No;
+            }
+            row(f - 1, store, ds, g, ss, env, &ys, xs)
+        }
+        GNode::GVararg(xs, t) => {
+            let Some(ys) = tuple_in(store, c) else { return Fit::Open };
+            if !inh_list(store.len(), store, ds, &ys) {
+                return Fit::Open;
+            }
+            if ys.len() < xs.len() {
+                return Fit::No;
+            }
+            let mut r = row(f - 1, store, ds, g, ss, env, &ys, xs);
+            let mut i = xs.len();
+            while i < ys.len() {
+                let one = cov(f - 1, store, ds, g, ss, env, ys[i], *t);
+                r = both(r, one);
+                if let GNode::BVar(_) = &g[*t as usize] {
+                    // The rest counts as more than one place.
+                    r = both(r, cov(f - 1, store, ds, g, ss, env, ys[i], *t));
+                }
+                i += 1;
+            }
+            r
+        }
+        GNode::GUnion(xs) => {
+            if !matches!(&store[ci], Node::Nominal(_) | Node::TypeOf(_) | Node::TypeEgal(_, _)) {
+                return Fit::Open;
+            }
+            let mut left: Vec<u32> = Vec::new();
+            for &m in xs {
+                match closed_id(g, m) {
+                    Some(k) => if is_subtype(store, ds, c, k) {
+                        left.push(m);
+                    },
+                    None => {
+                        let out = match head_name(g.len(), g, m) {
+                            Some(w) => app_out(store, ds, w, c),
+                            None => false,
+                        };
+                        if !out {
+                            left.push(m);
+                        }
+                    }
+                }
+            }
+            if left.len() == 0 {
+                return Fit::No;
+            }
+            if left.len() == 1 {
+                return cov(f - 1, store, ds, g, ss, env, c, left[0]);
+            }
+            Fit::Open
+        }
+        _ => Fit::Open,
+    }
+}
+
+/// Each of `ys` below the term in its place.
+fn row(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ss: &mut Vec<Slot>, env: &[usize], ys: &[u32], xs: &[u32]) -> Fit {
+    let mut r = Fit::Yes;
+    let mut i: usize = 0;
+    while (i < xs.len()) & (i < ys.len()) {
+        let one = cov(f, store, ds, g, ss, env, ys[i], xs[i]);
+        r = both(r, one);
+        i += 1;
+    }
+    r
+}
+
+/// The parameters of the declaration `e` at the arguments `xs` (`gf.args`).
+fn args(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ss: &mut Vec<Slot>, env: &[usize], e: usize, xs: &[GArg]) -> Fit {
+    if e >= ds.len() {
+        return Fit::Open;
+    }
+    let ps: &[Param] = &ds[e].params;
+    if ps.len() != xs.len() {
+        return Fit::Open;
+    }
+    let mut r = Fit::Yes;
+    let mut i: usize = 0;
+    while (i < xs.len()) & (i < ps.len()) {
+        let one = match &xs[i] {
+            GArg::GTy(h) => inv(f, store, ds, g, ss, env, &ps[i], *h),
+            x => match arg_param(g, x) {
+                Some(q) => sure(!typed(&ps[i]) && same_value(&ps[i], &q)),
+                None => Fit::Open,
+            },
+        };
+        r = both(r, one);
+        i += 1;
+    }
+    r
+}
+
+/// The parameter `p` is the term `x` under `env` (`gf.inv`).
+fn inv(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ss: &mut Vec<Slot>, env: &[usize], p: &Param, x: u32) -> Fit {
+    let i = x as usize;
+    if (f == 0) | (i >= g.len()) {
+        return Fit::Open;
+    }
+    if let GNode::BVar(j) = &g[i] {
+        let j = *j as usize;
+        if j >= env.len() {
+            return Fit::Open;
+        }
+        return pin(store, ds, ss, env[j], p, false);
+    }
+    if !typed(p) {
+        return Fit::Open;
+    }
+    let Some(t) = handle(store, ds, p) else { return Fit::Open };
+    match &g[i] {
+        GNode::Closed(k) => sure(equal(store, ds, t, *k)),
+        GNode::App(w, xs) => {
+            if let Node::Nominal(d) = &store[t as usize] {
+                let d = *d;
+                if let Some(e) = ancestor_of(ds.len(), ds, *w, d) {
+                    return if e == d as usize { args(f - 1, store, ds, g, ss, env, e, xs) } else { Fit::No };
+                }
+            }
+            if app_out(store, ds, *w, t) { Fit::No } else { Fit::Open }
+        }
+        GNode::GUnion(xs) => rest(store, ds, g, ss, env, t, xs),
+        _ => Fit::Open,
+    }
+}
+
+/// The closed type `t` is the union of one binder and the closed types `xs` (`gf.rest`): the binder is then what `t` has
+/// besides them, a choice.
+fn rest(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ss: &mut Vec<Slot>, env: &[usize], t: u32, xs: &[u32]) -> Fit {
+    let mut own: Option<usize> = None;
+    let mut shut: Vec<u32> = Vec::new();
+    for &x in xs {
+        match closed_id(g, x) {
+            Some(k) => {
+                if !is_subtype(store, ds, k, t) {
+                    return Fit::No;
+                }
+                shut.push(k);
+            }
+            None => match &g[x as usize] {
+                GNode::BVar(j) => {
+                    let j = *j as usize;
+                    if (j >= env.len()) | own.is_some() {
+                        return Fit::Open;
+                    }
+                    own = Some(env[j]);
+                }
+                _ => return Fit::Open,
+            },
+        }
+    }
+    let Some(k) = own else { return Fit::Open };
+    let ms = match &store[t as usize] {
+        Node::Union(ms) => ms.to_vec(),
+        _ => return Fit::Open,
+    };
+    let mut out: Vec<u32> = Vec::new();
+    for &m in &ms {
+        let mut there = false;
+        for &s in &shut {
+            there = there | is_subtype(store, ds, m, s);
+        }
+        if !there {
+            out.push(m);
+        }
+    }
+    if out.len() == 0 {
+        return Fit::Open;
+    }
+    let h = if out.len() == 1 {
+        out[0]
+    } else if same_list(&out, &ms) {
+        t
+    } else {
+        // The members that are left, in the union's order.
+        let h = intern(store, Node::Union(out));
+        if h >= 4294967296 {
+            return Fit::Open;
+        }
+        h as u32
+    };
+    pin(store, ds, ss, k, &Param::Ty(h), true)
+}
+
+/// The next binder to take (`gf.next`): the last with a value whose bounds weren't asked, else the last with one type
+/// below it, which is then its value.
+fn next(ss: &mut Vec<Slot>) -> Option<usize> {
+    let mut i = ss.len();
+    while i > 0 {
+        i -= 1;
+        if !ss[i].done & ss[i].pin.is_some() {
+            return Some(i);
+        }
+    }
+    let mut i = ss.len();
+    while i > 0 {
+        i -= 1;
+        if !ss[i].done & (ss[i].covs.len() == 1) {
+            let c = ss[i].covs[0];
+            ss[i].pin = Some(Param::Ty(c));
+            ss[i].soft = true;
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Whether the handle `x` is the closed node `n`.
+fn is_node(store: &[Node], g: &[GNode], x: u32, n: &Node) -> bool {
+    match closed_id(g, x) {
+        Some(c) => match find(store, n) {
+            Some(h) => h == c as usize,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The value of the binder `k` against its bounds (`gf.bounds`).
+fn bounds(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], ss: &mut Vec<Slot>, k: usize) -> Fit {
+    let (p, l, u) = match &ss[k].pin {
+        Some(p) => (copy_param(p), ss[k].low, ss[k].up),
+        None => return Fit::Open,
+    };
+    let env = ss[k].env.to_vec();
+    if !typed(&p) {
+        return sure(is_node(store, g, l, &Node::Bottom) && is_node(store, g, u, &Node::Any));
+    }
+    let Some(t) = handle(store, ds, &p) else { return Fit::Open };
+    let low = match closed_id(g, l) {
+        Some(c) => if is_subtype(store, ds, c, t) { Fit::Yes } else if ss[k].soft { Fit::Open } else { Fit::No },
+        None => Fit::Open,
+    };
+    let up = cov(DEPTH, store, ds, g, ss, &env, t, u);
+    both(low, up)
+}
+
+/// The closed type `c` against `b` (`gf.fit`): yes with what each of `b`'s binders is, the outermost first.
+pub fn fit(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict {
+    let mut ss: Vec<Slot> = Vec::new();
+    let mut env: Vec<usize> = Vec::new();
+    let mut h = b;
+    let mut f = g.len();
+    while f > 0 {
+        f -= 1;
+        if (h as usize) >= g.len() {
+            return Verdict::GaveUp;
+        }
+        match &g[h as usize] {
+            GNode::All(_, l, u, body) => {
+                let k = enter(&mut ss, *l, *u, &env);
+                env = under(k, &env);
+                h = *body;
+            }
+            _ => f = 0,
+        }
+    }
+    let n = ss.len();
+    let mut r = cov(DEPTH, store, ds, g, &mut ss, &env, c, h);
+    let mut f = DEPTH * 10;
+    while f > 0 {
+        f -= 1;
+        if let Fit::No = r {
+            return Verdict::No;
+        }
+        match next(&mut ss) {
+            Some(k) => {
+                ss[k].done = true;
+                let one = bounds(store, ds, g, &mut ss, k);
+                r = both(r, one);
+            }
+            None => f = 0,
+        }
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < ss.len() {
+        let p = match &ss[i].pin {
+            Some(p) => Some(copy_param(p)),
+            None => None,
+        };
+        match p {
+            Some(p) => {
+                let Some(t) = handle(store, ds, &p) else { return Verdict::GaveUp };
+                let mut j: usize = 0;
+                while j < ss[i].covs.len() {
+                    if !is_subtype(store, ds, ss[i].covs[j], t) {
+                        return if ss[i].soft { Verdict::GaveUp } else { Verdict::No };
+                    }
+                    j += 1;
+                }
+                if i < n {
+                    out.push(t);
+                }
+            }
+            None => if (i < n) | (ss[i].covs.len() > 0) | !is_node(store, g, ss[i].low, &Node::Bottom) {
+                r = both(r, Fit::Open);
+            },
+        }
+        i += 1;
+    }
+    match r {
+        Fit::Yes => Verdict::Yes(out),
+        Fit::No => Verdict::No,
+        Fit::Open => Verdict::GaveUp,
+    }
+}

@@ -1,6 +1,9 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/int.jl:578-578
+(<=)(x::T, y::T) where {T<:BitSigned}   = sle_int(x, y)
+
 #@ base/int.jl:579-579
 (<=)(x::T, y::T) where {T<:BitUnsigned} = ule_int(x, y)
 
@@ -351,6 +354,3 @@ rem(x::Bool, ::Type{UInt64}) = convert(UInt64, x)
 
 #@ base/int.jl:622-638 made 630
 rem(x::Int8, ::Type{UInt128}) = sext_int(UInt128, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int16, ::Type{UInt128}) = sext_int(UInt128, x)

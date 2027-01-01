@@ -112,10 +112,35 @@ function _complex_exact_inv(y::Complex)
     num, abs2(y)
 end
 
+#@ base/rational.jl:129-135
+function _complex_exact_inv(y::Complex{<:Integer})
+    c, d = reim(y)
+    c_r, d_r = divgcd(c, d)
+    abs2y_r = checked_add(checked_mul(c, c_r), checked_mul(d, d_r))
+    num = complex(c_r, checked_neg(d_r))
+    num, abs2y_r
+end
+
 #@ base/rational.jl:137-140
 function //(x::Number, y::Complex)
     num, den = _complex_exact_inv(y)
     (x * num) // den
+end
+
+#@ base/rational.jl:141-143
+function //(x::Integer, y::Complex{<:Integer})
+    complex(x) // y
+end
+
+#@ base/rational.jl:144-152
+function //(x::Complex{<:Integer}, y::Complex{<:Integer})
+    a, b, c, d = promote(reim(x)..., reim(y)...)
+    c_r, d_r = divgcd(c, d)
+    abs2y_r = checked_add(checked_mul(c, c_r), checked_mul(d, d_r))
+    complex(
+        checked_add(checked_mul(a, c_r), checked_mul(b, d_r)),
+        checked_add(checked_mul(b, c_r), checked_neg(checked_mul(a, d_r)))
+    )//abs2y_r
 end
 
 #@ base/rational.jl:154-154
@@ -156,6 +181,18 @@ Bool(x::Rational) = x==0 ? false : x==1 ? true :
 #@ base/rational.jl:204-204
 AbstractFloat(x::Rational) = (float(x.num)/float(x.den))::AbstractFloat
 
+#@ base/rational.jl:211-212
+Float16(x::Rational{<:Union{Int16,Int32,Int64,UInt16,UInt32,UInt64}}) =
+    Float16(Float32(x))
+
+#@ base/rational.jl:213-214
+Float16(x::Rational{<:Union{Int128,UInt128}}) =
+    Float16(Float64(x)) # UInt128 overflows Float32, include Int128 for consistency
+
+#@ base/rational.jl:215-216
+Float32(x::Rational{<:Union{Int128,UInt128}}) =
+    Float32(Float64(x)) # UInt128 overflows Float32, include Int128 for consistency
+
 #@ base/rational.jl:218-222
 function Rational{T}(x::AbstractFloat) where T<:Integer
     r = rationalize(T, x, tol=0)
@@ -171,6 +208,9 @@ Rational(x::Float32) = Rational{Int}(x)
 
 #@ base/rational.jl:226-226
 big(q::Rational) = unsafe_rational(big(numerator(q)), big(denominator(q)))
+
+#@ base/rational.jl:228-228
+big(z::Complex{<:Rational{<:Integer}}) = Complex{Rational{BigInt}}(z)
 
 #@ base/rational.jl:230-230
 promote_rule(::Type{Rational{T}}, ::Type{S}) where {T<:Integer,S<:Integer} = Rational{promote_type(T,S)}
@@ -258,55 +298,3 @@ rationalize(x::Real; kvs...) = rationalize(Int, x; kvs...)
 
 #@ base/rational.jl:323-323
 rationalize(x::Complex; kvs...) = Complex(rationalize(Int, x.re; kvs...), rationalize(Int, x.im; kvs...))
-
-#@ base/rational.jl:326-333
-function rationalize(::Type{T}, x::Rational, tol::Real) where {T<:Integer}
-    T<:Unsigned && x < 0 && __throw_negate_unsigned()
-    if !hastypemax(T) || (typemin(T) ≤ x.num ≤ typemax(T) && x.den ≤ typemax(T))
-        return Rational{T}(x)
-    end
-    isfinite(float(x)) && tol ≥ eps(float(x))/2 || throw(InexactError(:rationalize, Rational{T}, x))
-    return rationalize(T, float(x), tol)
-end
-
-#@ base/rational.jl:334-334
-rationalize(x::Integer; kvs...) = Rational(x)
-
-#@ base/rational.jl:343-343
-rationalize(::Type{Union{}}, slurp...; kwargs...) = throw(MethodError(rationalize, (Union{}, slurp...)))
-
-#@ base/rational.jl:361-361
-numerator(x::Rational) = x.num
-
-#@ base/rational.jl:384-384
-denominator(x::Rational) = x.den
-
-#@ base/rational.jl:387-387
-sign(x::Rational) = oftype(x, sign(x.num))
-
-#@ base/rational.jl:388-388
-signbit(x::Rational) = signbit(x.num)
-
-#@ base/rational.jl:390-390
-abs(x::Rational) = unsafe_rational(checked_abs(x.num), x.den)
-
-#@ base/rational.jl:392-392
-typemin(::Type{Rational{T}}) where {T<:Signed} = unsafe_rational(T, -one(T), zero(T))
-
-#@ base/rational.jl:393-393
-typemin(::Type{Rational{T}}) where {T<:Integer} = unsafe_rational(T, zero(T), one(T))
-
-#@ base/rational.jl:394-394
-typemax(::Type{Rational{T}}) where {T<:Integer} = unsafe_rational(T, one(T), zero(T))
-
-#@ base/rational.jl:396-396
-isinteger(x::Rational) = x.den == 1
-
-#@ base/rational.jl:397-397
-ispow2(x::Rational) = ispow2(x.num) & ispow2(x.den)
-
-#@ base/rational.jl:399-399
-+(x::Rational) = unsafe_rational(+x.num, x.den)
-
-#@ base/rational.jl:400-400
--(x::Rational) = unsafe_rational(-x.num, x.den)

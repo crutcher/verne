@@ -9,11 +9,12 @@
 //! putting the parameters in is `subst_g` once for each, the last first. A declared type name `k` is the
 //! wrapper `TYPENAME_COUNT + k`, after the builtin type names, in the instance's declaration.
 
-use crate::builtins::{NO_SUPER, TYPENAME_COUNT, TYPEOFBOTTOM};
+use crate::builtins::{COUNT, NO_SUPER, TYPENAME_COUNT, TYPEOFBOTTOM};
 use crate::flags::decl_abstract;
-use crate::gsets::{close_at, Put};
+use crate::gsets::{close_at, Put, Verdict};
 use crate::gsettle::{app_bounded, found_closed, norm_params, params_from, subst_g, Settle};
-use crate::gstore::{abstract_body, no_free, put_g, union_all, GArg, GNode};
+use crate::grefute::sub_open;
+use crate::gstore::{abstract_body, no_free, put_g, scoped, union_all, GArg, GNode};
 use base::values::{TyRef, Value};
 use crate::instances::{boxed, first_misfit, instance_of, unboxed};
 use crate::nodes::is_held_node;
@@ -47,6 +48,11 @@ pub struct TypeName {
     pub qual: Vec<u8>,
     /// The module that declares it, as `Decl.name_module` holds one.
     pub home: u32,
+    /// Each parameter's bounds as templates over the parameters, where one of them isn't closed; `bounds` holds `Union{}`
+    /// and `Any` for that one.
+    pub open: Vec<Option<(u32, u32)>>,
+    /// Each parameter's bounds as the wrapper binds them, by their open store handles.
+    pub own: Vec<(u32, u32)>,
 }
 
 /// Declared type name `k`'s wrapper, `TYPENAME_COUNT + k` (`ssr.wrapper_of`); none from `NO_WRAPPER` on.
@@ -402,6 +408,9 @@ pub fn instantiate_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, 
     if let Some(i) = first_misfit(store, ds, &tn.bounds, &cs) {
         return Instance::Misfit(i);
     }
+    if let Some(r) = open_misfit(fi, store, ds, g, supers, &tn.open, &cs) {
+        return r;
+    }
     make_struct(fi, store, ds, g, supers, tn, w, cs)
 }
 
@@ -437,7 +446,13 @@ pub fn apply_struct_g(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &
             let r = instantiate_struct(fi, store, ds, g, supers, names, k, &ps);
             found_closed(store, g, r)
         }
-        None => app_bounded(store, ds, g, &tn.bounds, w, &ys),
+        None => {
+            match open_args(store, ds, g, &tn.open, &ys) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            app_bounded(store, ds, g, &tn.bounds, w, &ys)
+        }
     }
 }
 
@@ -457,8 +472,7 @@ pub struct Var {
 }
 
 /// The parameter `TypeVar` `id`, at open store handle `h`, makes (`ssr.var_at`): its name and bounds from
-/// `tv`; none when `tv` hasn't it, or a bound isn't closed (one that names a variable isn't supported
-/// yet).
+/// `tv`; none when `tv` hasn't it. For a bound that isn't closed, `Union{}` and `Any` stand in (`open_bounds`).
 fn var_at(g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32, id: u32) -> Option<Var>
     ensures { result ≡ ssr.var_at g.now tv.now h id }
 {
@@ -467,11 +481,13 @@ fn var_at(g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32, id: u32) -> Option<Va
         return None;
     }
     let (name, lb, ub) = &tv[j];
-    let Some(la) = closed_at(g, *lb) else {
-        return None;
+    let la = match closed_at(g, *lb) {
+        Some(a) => a,
+        None => COUNT as u32 + 3,
     };
-    let Some(ua) = closed_at(g, *ub) else {
-        return None;
+    let ua = match closed_at(g, *ub) {
+        Some(a) => a,
+        None => COUNT as u32,
     };
     Some(Var { id, free: h, name: name.clone(), lb: *lb, ub: *ub, la, ua })
 }
@@ -621,6 +637,165 @@ fn var_bounds(vs: &[Var]) -> Vec<(u32, u32)>
     out
 }
 
+/// Each parameter's bounds as templates, where one isn't closed (`ssr.open_bounds`).
+fn open_bounds(g: &mut Vec<GNode>, vs: &[Var]) -> Option<Vec<Option<(u32, u32)>>> {
+    let mut out: Vec<Option<(u32, u32)>> = Vec::new();
+    let mut i: usize = 0;
+    while i < vs.len() {
+        if closed_at(g, vs[i].lb).is_some() && closed_at(g, vs[i].ub).is_some() {
+            out.push(None);
+        } else {
+            let Some(l) = template(g, vs, vs[i].lb) else {
+                return None;
+            };
+            let Some(u) = template(g, vs, vs[i].ub) else {
+                return None;
+            };
+            out.push(Some((l, u)));
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The bounds of the binders around `h`, outermost first (`ssr.run_bounds`).
+fn run_bounds(g: &[GNode], h: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i = h as usize;
+    while i < g.len() {
+        match &g[i] {
+            GNode::All(_, l, u, b) => {
+                if *b as usize >= i {
+                    return out;
+                }
+                out.push((*l, *u));
+                i = *b as usize;
+            }
+            _ => return out,
+        }
+    }
+    out
+}
+
+/// Template `h` with holes `j - 1` down to 0 put in for its variables, as `close_from`, the result left open
+/// (`ssr.put_holes`).
+fn put_holes(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], us: &[u32], j: usize, h: u32)
+    -> Option<u32> {
+    if j == 0 {
+        return Some(h);
+    }
+    let u = if j - 1 < us.len() { us[j - 1] } else { 0 };
+    let tv: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    match subst_g(fi, store, ds, g, supers, &tv, u, h) {
+        Ok(h2) => put_holes(fi, store, ds, g, supers, us, j - 1, h2),
+        Err(_) => None,
+    }
+}
+
+/// Whether hole `u` is a value's stand-in itself (`ssr.value_at`).
+fn value_at(store: &[Node], ds: &[Decl], g: &[GNode], u: u32) -> bool {
+    match closed_at(g, u) {
+        Some(a) => {
+            let i = a as usize;
+            if i < store.len() {
+                match &store[i] {
+                    Node::Nominal(d) => unboxed(ds, *d).is_some(),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+/// A bound's template with the holes put in (`ssr.put_bound`): closed (`close_named`) where it closes, else open
+/// (`put_holes`); none where a value's stand-in would be taken for a type.
+fn put_bound(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], us: &[u32], h: u32)
+    -> Option<u32> {
+    if scoped(g, h, 0) {
+        return Some(h);
+    }
+    if let Some(a) = close_named(fi, store, ds, g, supers, us, h) {
+        return put_g(g, GNode::Closed(a));
+    }
+    if value_hole(store, ds, g, us) {
+        return None;
+    }
+    put_holes(fi, store, ds, g, supers, us, us.len(), h)
+}
+
+/// The first parameter outside its bounds, of those whose bounds aren't closed (`ssr.open_misfit`): the instance it
+/// keeps from being made, `Unmade` where that isn't decided; none when all fit.
+fn open_misfit(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    bs: &[Option<(u32, u32)>], cs: &[Param]) -> Option<Instance> {
+    let mut i: usize = 0;
+    while i < bs.len() && i < cs.len() {
+        if let Some((l, u)) = bs[i] {
+            match &cs[i] {
+                Param::Ty(_) => {}
+                Param::Declared(_) => {}
+                _ => return Some(Instance::Misfit(i)),
+            }
+            let Some(us) = holes(store, ds, g, cs) else {
+                return Some(Instance::Unmade);
+            };
+            if value_at(store, ds, g, us[i]) {
+                return Some(Instance::Misfit(i));
+            }
+            let Some(u2) = put_bound(fi, store, ds, g, supers, &us, u) else {
+                return Some(Instance::Unmade);
+            };
+            let Some(l2) = put_bound(fi, store, ds, g, supers, &us, l) else {
+                return Some(Instance::Unmade);
+            };
+            match sub_open(store, ds, g, us[i], u2) {
+                Verdict::Yes(_) => {}
+                Verdict::No => return Some(Instance::Misfit(i)),
+                Verdict::GaveUp => return Some(Instance::Unmade),
+            }
+            match sub_open(store, ds, g, l2, us[i]) {
+                Verdict::Yes(_) => {}
+                Verdict::No => return Some(Instance::Misfit(i)),
+                Verdict::GaveUp => return Some(Instance::Unmade),
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the arguments `xs`, some of them open, may stand at parameters with the bounds `bs` (`ssr.open_args`): one that
+/// names a variable may, as Julia's `within_typevar` has it; another only where its bounds name no parameter.
+fn open_args(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, bs: &[Option<(u32, u32)>], xs: &[GArg]) -> Result<(), Settle> {
+    let mut i: usize = 0;
+    while i < bs.len() && i < xs.len() {
+        if let Some((l, u)) = bs[i] {
+            let GArg::GTy(h) = &xs[i] else {
+                return Err(Settle::Throws);
+            };
+            if scoped(g, *h, 0) && no_free(g, *h) {
+                if !scoped(g, l, 0) || !scoped(g, u, 0) {
+                    return Err(Settle::Declined);
+                }
+                match sub_open(store, ds, g, *h, u) {
+                    Verdict::Yes(_) => {}
+                    Verdict::No => return Err(Settle::Throws),
+                    Verdict::GaveUp => return Err(Settle::Declined),
+                }
+                match sub_open(store, ds, g, l, *h) {
+                    Verdict::Yes(_) => {}
+                    Verdict::No => return Err(Settle::Throws),
+                    Verdict::GaveUp => return Err(Settle::Declined),
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// `UnionAll` of each parameter around `b`, the first outermost (`ssr.bind_all`): the rest bound first,
 /// then the first, as Julia's `UnionAll(T1, UnionAll(T2, body))`.
 fn bind_all(g: &mut Vec<GNode>, vs: &[Var], b: u32) -> Option<u32>
@@ -663,6 +838,9 @@ pub fn declare_name(g: &mut Vec<GNode>, names: &mut Vec<TypeName>, tv: &[(Vec<u8
     let Some(fts) = templates(g, &vs, ts) else {
         return None;
     };
+    let Some(open) = open_bounds(g, &vs) else {
+        return None;
+    };
     let Some(body) = put_g(g, GNode::App(w, var_args(&vs))) else {
         return None;
     };
@@ -680,6 +858,8 @@ pub fn declare_name(g: &mut Vec<GNode>, names: &mut Vec<TypeName>, tv: &[(Vec<u8
         abs: false,
         qual: qual.to_vec(),
         home,
+        open,
+        own: run_bounds(g, wh),
     });
     Some(wh)
 }

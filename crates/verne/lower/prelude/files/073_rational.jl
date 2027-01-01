@@ -1,6 +1,75 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/rational.jl:326-333
+function rationalize(::Type{T}, x::Rational, tol::Real) where {T<:Integer}
+    T<:Unsigned && x < 0 && __throw_negate_unsigned()
+    if !hastypemax(T) || (typemin(T) ≤ x.num ≤ typemax(T) && x.den ≤ typemax(T))
+        return Rational{T}(x)
+    end
+    isfinite(float(x)) && tol ≥ eps(float(x))/2 || throw(InexactError(:rationalize, Rational{T}, x))
+    return rationalize(T, float(x), tol)
+end
+
+#@ base/rational.jl:334-334
+rationalize(x::Integer; kvs...) = Rational(x)
+
+#@ base/rational.jl:343-343
+rationalize(::Type{Union{}}, slurp...; kwargs...) = throw(MethodError(rationalize, (Union{}, slurp...)))
+
+#@ base/rational.jl:360-360
+numerator(x::Union{Integer,Complex{<:Integer}}) = x
+
+#@ base/rational.jl:361-361
+numerator(x::Rational) = x.num
+
+#@ base/rational.jl:362-367
+function numerator(z::Complex{<:Rational})
+    den = denominator(z)
+    reim = (real(z), imag(z))
+    result = checked_mul.(numerator.(reim), div.(den, denominator.(reim)))
+    complex(result...)
+end
+
+#@ base/rational.jl:383-383
+denominator(x::Union{Integer,Complex{<:Integer}}) = one(x)
+
+#@ base/rational.jl:384-384
+denominator(x::Rational) = x.den
+
+#@ base/rational.jl:385-385
+denominator(z::Complex{<:Rational}) = lcm(denominator(real(z)), denominator(imag(z)))
+
+#@ base/rational.jl:387-387
+sign(x::Rational) = oftype(x, sign(x.num))
+
+#@ base/rational.jl:388-388
+signbit(x::Rational) = signbit(x.num)
+
+#@ base/rational.jl:390-390
+abs(x::Rational) = unsafe_rational(checked_abs(x.num), x.den)
+
+#@ base/rational.jl:392-392
+typemin(::Type{Rational{T}}) where {T<:Signed} = unsafe_rational(T, -one(T), zero(T))
+
+#@ base/rational.jl:393-393
+typemin(::Type{Rational{T}}) where {T<:Integer} = unsafe_rational(T, zero(T), one(T))
+
+#@ base/rational.jl:394-394
+typemax(::Type{Rational{T}}) where {T<:Integer} = unsafe_rational(T, one(T), zero(T))
+
+#@ base/rational.jl:396-396
+isinteger(x::Rational) = x.den == 1
+
+#@ base/rational.jl:397-397
+ispow2(x::Rational) = ispow2(x.num) & ispow2(x.den)
+
+#@ base/rational.jl:399-399
++(x::Rational) = unsafe_rational(+x.num, x.den)
+
+#@ base/rational.jl:400-400
+-(x::Rational) = unsafe_rational(-x.num, x.den)
+
 #@ base/rational.jl:402-405
 function -(x::Rational{T}) where T<:BitSigned
     x.num == typemin(T) && __throw_rational_numerator_typemin(T)
@@ -138,6 +207,9 @@ end
 #@ base/rational.jl:500-500
 *(y::Rational, x::Bool) = x * y
 
+#@ base/rational.jl:501-501
+/(x::Rational, y::Union{Rational, Integer}) = x//y
+
 #@ base/rational.jl:502-502
 /(x::Integer, y::Rational) = x//y
 
@@ -270,92 +342,6 @@ function <(x::AbstractFloat, y::Rational)
                 xb < yb
             else
                 yb < xb
-            end
-    end
-end
-
-#@ base/rational.jl:531-580 made 533
-function <=(x::Rational, y::AbstractFloat)
-    if isnan(x)
-        return false
-    end
-    if isnan(y)
-        return false
-    end
-    (xn, xp, xd) = decompose(x)
-    (yn, yp, yd) = decompose(y)
-    if xd < 0
-        xn = -xn
-        xd = -xd
-    end
-    if yd < 0
-        yn = -yn
-        yd = -yd
-    end
-    (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
-    (xs, ys) = (sign(xc), sign(yc))
-    if xs != ys
-        return xs <= ys
-    elseif xs == 0
-        return xn <= yn
-    end
-    (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
-    if xb == yb
-        (xc, yc) = promote(xc, yc)
-        if xp > yp
-            xc = xc << (xp - yp)
-        else
-            yc = yc << (yp - xp)
-        end
-        return xc <= yc
-    else
-        return if xc > 0
-                xb <= yb
-            else
-                yb <= xb
-            end
-    end
-end
-
-#@ base/rational.jl:531-580 made 533
-function <=(x::AbstractFloat, y::Rational)
-    if isnan(x)
-        return false
-    end
-    if isnan(y)
-        return false
-    end
-    (xn, xp, xd) = decompose(x)
-    (yn, yp, yd) = decompose(y)
-    if xd < 0
-        xn = -xn
-        xd = -xd
-    end
-    if yd < 0
-        yn = -yn
-        yd = -yd
-    end
-    (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
-    (xs, ys) = (sign(xc), sign(yc))
-    if xs != ys
-        return xs <= ys
-    elseif xs == 0
-        return xn <= yn
-    end
-    (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
-    if xb == yb
-        (xc, yc) = promote(xc, yc)
-        if xp > yp
-            xc = xc << (xp - yp)
-        else
-            yc = yc << (yp - xp)
-        end
-        return xc <= yc
-    else
-        return if xc > 0
-                xb <= yb
-            else
-                yb <= xb
             end
     end
 end

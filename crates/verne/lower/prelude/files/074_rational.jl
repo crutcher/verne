@@ -2,6 +2,92 @@
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
 #@ base/rational.jl:531-580 made 533
+function <=(x::Rational, y::AbstractFloat)
+    if isnan(x)
+        return false
+    end
+    if isnan(y)
+        return false
+    end
+    (xn, xp, xd) = decompose(x)
+    (yn, yp, yd) = decompose(y)
+    if xd < 0
+        xn = -xn
+        xd = -xd
+    end
+    if yd < 0
+        yn = -yn
+        yd = -yd
+    end
+    (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
+    (xs, ys) = (sign(xc), sign(yc))
+    if xs != ys
+        return xs <= ys
+    elseif xs == 0
+        return xn <= yn
+    end
+    (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
+    if xb == yb
+        (xc, yc) = promote(xc, yc)
+        if xp > yp
+            xc = xc << (xp - yp)
+        else
+            yc = yc << (yp - xp)
+        end
+        return xc <= yc
+    else
+        return if xc > 0
+                xb <= yb
+            else
+                yb <= xb
+            end
+    end
+end
+
+#@ base/rational.jl:531-580 made 533
+function <=(x::AbstractFloat, y::Rational)
+    if isnan(x)
+        return false
+    end
+    if isnan(y)
+        return false
+    end
+    (xn, xp, xd) = decompose(x)
+    (yn, yp, yd) = decompose(y)
+    if xd < 0
+        xn = -xn
+        xd = -xd
+    end
+    if yd < 0
+        yn = -yn
+        yd = -yd
+    end
+    (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
+    (xs, ys) = (sign(xc), sign(yc))
+    if xs != ys
+        return xs <= ys
+    elseif xs == 0
+        return xn <= yn
+    end
+    (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
+    if xb == yb
+        (xc, yc) = promote(xc, yc)
+        if xp > yp
+            xc = xc << (xp - yp)
+        else
+            yc = yc << (yp - xp)
+        end
+        return xc <= yc
+    else
+        return if xc > 0
+                xb <= yb
+            else
+                yb <= xb
+            end
+    end
+end
+
+#@ base/rational.jl:531-580 made 533
 function cmp(x::Rational, y::AbstractFloat)
     if isnan(x)
         return if isnan(y)
@@ -184,6 +270,14 @@ end
 #@ base/rational.jl:634-634
 ^(z::Complex{T}, p::Rational) where {T<:Real} = z^convert(typeof(one(T)^p), p)
 
+#@ base/rational.jl:636-636
+^(z::Complex{<:Rational}, n::Bool) = n ? z : one(z) # to resolve ambiguity
+
+#@ base/rational.jl:637-639
+function ^(z::Complex{<:Rational}, n::Integer)
+    n >= 0 ? power_by_squaring(z,n) : power_by_squaring(inv(z),-n)
+end
+
 #@ base/rational.jl:641-641
 iszero(x::Rational) = iszero(numerator(x))
 
@@ -216,6 +310,32 @@ end
 
 #@ base/rational.jl:678-678
 decompose(x::Rational) = numerator(x), 0, denominator(x)
+
+#@ base/rational.jl:679-702
+function hash(x::Rational{<:BitInteger64}, h::UInt)
+    num, den = Base.numerator(x), Base.denominator(x)
+    den == 1 && return hash(num, h)
+    den == 0 && return hash(ifelse(num > 0, Inf, -Inf), h)
+    if isodd(den) # since den != 1, this rational can't be a Float64
+        pow = trailing_zeros(num)
+        num >>= pow
+        h = hash_integer(den, h)
+    else
+        pow = trailing_zeros(den)
+        den >>= pow
+        pow = -pow
+        if den == 1
+            if uabs(num) < UInt64(maxintfloat(Float64))
+                return hash(ldexp(Float64(num),pow),h)
+            end
+        else
+            h = hash_integer(den, h)
+        end
+    end
+    h = hash_integer(pow, h)
+    h = hash_integer((pow > 0) ? (num << (pow % 8)) : num, h)
+    return h
+end
 
 #@ base/rational.jl:707-712
 function length(r::AbstractUnitRange{T}) where T<:Rational

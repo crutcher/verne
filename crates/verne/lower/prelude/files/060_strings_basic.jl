@@ -75,6 +75,9 @@ cconvert(::Type{Ptr{T}},    s::CodeUnits{T}) where {T} = cconvert(Ptr{T}, s.s)
 #@ base/strings/basic.jl:806-806
 cconvert(::Type{Ptr{Int8}}, s::CodeUnits{UInt8}) = cconvert(Ptr{Int8}, s.s)
 
+#@ base/strings/basic.jl:808-808
+similar(::Type{<:CodeUnits{T}}, dims::Dims) where {T} = similar(Array{T}, dims)
+
 #@ base/strings/basic.jl:829-829
 codeunits(s::AbstractString) = CodeUnits(s)
 

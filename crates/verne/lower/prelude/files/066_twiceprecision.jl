@@ -1,6 +1,21 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/twiceprecision.jl:380-392
+function floatrange(::Type{T}, start_n::Integer, step_n::Integer, len::Integer, den::Integer) where T
+    len = len + 0 # promote with Int
+    if len < 2 || step_n == 0
+        return steprangelen_hp(T, (start_n, den), (step_n, den), 0, len, oneunit(len))
+    end
+    # index of smallest-magnitude value
+    L = typeof(len)
+    imin = clamp(round(typeof(len), -start_n/step_n+1), oneunit(L), len)
+    # Compute smallest-magnitude element to 2x precision
+    ref_n = start_n+(imin-1)*step_n  # this shouldn't overflow, so don't check
+    nb = nbitslen(T, len, imin)
+    steprangelen_hp(T, (ref_n, den), (step_n, den), nb, len, imin)
+end
+
 #@ base/twiceprecision.jl:394-436
 function (:)(start::T, step::T, stop::T) where T<:IEEEFloat
     step == 0 && throw(ArgumentError("range step cannot be zero"))
@@ -106,6 +121,16 @@ function unsafe_getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, i
     T(x_hi + (x_lo + (shift_lo + r.ref.lo)))
 end
 
+#@ base/twiceprecision.jl:488-495
+function _getindex_hiprec(r::StepRangeLen{<:Any,<:TwicePrecision,<:TwicePrecision}, i::Integer)
+    i isa Bool && throw(ArgumentError("invalid index: $i of type Bool"))
+    u = oftype(r.offset, i) - r.offset
+    shift_hi, shift_lo = u*r.step.hi, u*r.step.lo
+    x_hi, x_lo = add12(r.ref.hi, shift_hi)
+    x_hi, x_lo = add12(x_hi, x_lo + (shift_lo + r.ref.lo))
+    TwicePrecision(x_hi, x_lo)
+end
+
 #@ base/twiceprecision.jl:497-533
 function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::OrdinalRange{S}) where {T, S<:Integer}
     @boundscheck checkbounds(r, s)
@@ -145,6 +170,17 @@ function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::Ordin
     end
 end
 
+#@ base/twiceprecision.jl:535-536
+*(x::Real, r::StepRangeLen{<:Real,<:TwicePrecision}) =
+    StepRangeLen(x*r.ref, twiceprecision(x*r.step, nbitslen(r)), length(r), r.offset)
+
+#@ base/twiceprecision.jl:537-537
+*(r::StepRangeLen{<:Real,<:TwicePrecision}, x::Real) = x*r
+
+#@ base/twiceprecision.jl:538-539
+/(r::StepRangeLen{<:Real,<:TwicePrecision}, x::Real) =
+    StepRangeLen(r.ref/x, twiceprecision(r.step/x, nbitslen(r)), length(r), r.offset)
+
 #@ base/twiceprecision.jl:541-541
 StepRangeLen{T,R,S,L}(r::StepRangeLen{T,R,S,L}) where {T<:AbstractFloat,R<:TwicePrecision,S<:TwicePrecision,L} = r
 
@@ -167,6 +203,11 @@ StepRangeLen{Float64}(r::AbstractRange) =
 #@ base/twiceprecision.jl:553-554
 StepRangeLen{T}(r::AbstractRange) where {T<:IEEEFloat} =
     _convertSRL(StepRangeLen{T,Float64,Float64,Int}, r)
+
+#@ base/twiceprecision.jl:556-558
+function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::StepRangeLen{<:Integer}) where {T,R,S,L}
+    StepRangeLen{T,R,S,L}(R(r.ref), S(r.step), L(length(r)), L(r.offset))
+end
 
 #@ base/twiceprecision.jl:560-562
 function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{<:Integer}) where {T,R,S,L}
@@ -193,33 +234,3 @@ function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{U}) where {
     end
     return __convertSRL(StepRangeLen{T,R,S,L}, r)
 end
-
-#@ base/twiceprecision.jl:584-586
-function __convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::StepRangeLen{U}) where {T,R,S,L,U}
-    StepRangeLen{T,R,S,L}(R(r.ref), S(r.step), L(length(r)), L(r.offset))
-end
-
-#@ base/twiceprecision.jl:587-589
-function __convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{U}) where {T,R,S,L,U}
-    StepRangeLen{T,R,S,L}(R(first(r)), S(step(r)), L(length(r)))
-end
-
-#@ base/twiceprecision.jl:591-605
-function sum(r::StepRangeLen)
-    l = length(r)
-    # Compute the contribution of step over all indices.
-    # Indexes on opposite side of r.offset contribute with opposite sign,
-    #    r.step * (sum(1:np) - sum(1:nn))
-    np, nn = l - r.offset, r.offset - 1  # positive, negative
-    # To prevent overflow in sum(1:n), multiply its factors by the step
-    sp, sn = sumpair(np), sumpair(nn)
-    W = widen(typeof(l))
-    Δn = W(sp[1]) * W(sp[2]) - W(sn[1]) * W(sn[2])
-    s = r.step * Δn
-    # Add in contributions of ref
-    ref = r.ref * l
-    convert(eltype(r), s + ref)
-end
-
-#@ base/twiceprecision.jl:625-625
-sumpair(n::Integer) = iseven(n) ? (n+1, n>>1) : (n, (n+1)>>1)

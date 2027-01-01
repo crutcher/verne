@@ -133,6 +133,14 @@ similar(a::GenericMemory{kind,<:Any,AS}, T::Type) where {kind,AS} =
 similar(a::GenericMemory, m::Int) =
     typeof(a)(undef, m)
 
+#@ base/genericmemory.jl:278-279
+similar(a::GenericMemory{kind,<:Any,AS}, T::Type, dims::Dims{1}) where {kind,AS} =
+    GenericMemory{kind,T,AS}(undef, dims[1])
+
+#@ base/genericmemory.jl:280-281
+similar(a::GenericMemory, dims::Dims{1}) =
+    typeof(a)(undef, dims[1])
+
 #@ base/genericmemory.jl:283-290 signature
 function fill!(a::Union{Memory{UInt8}, Memory{Int8}}, x::Integer)
     Core._unheld_body()
@@ -213,6 +221,26 @@ end
 #@ base/genericmemory.jl:367-376 signature
 function cmp(a::Memory{UInt8}, b::Memory{UInt8})
     Core._unheld_body()
+end
+
+#@ base/genericmemory.jl:378-378
+const BitIntegerMemory{N} = Union{map(T->Memory{T}, BitInteger_types)...}
+
+#@ base/genericmemory.jl:380-393 signature
+function ==(a::M, b::M) where {M <: BitIntegerMemory}
+    Core._unheld_body()
+end
+
+#@ base/genericmemory.jl:404-413
+function indcopy(sz::Dims, I::GenericMemory)
+    n = length(I)
+    s = sz[n]
+    for i = n+1:length(sz)
+        s *= sz[i]
+    end
+    dst = eltype(I)[_findin(I[i], i < n ? (1:sz[i]) : (1:s)) for i = 1:n]
+    src = eltype(I)[I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))] for i = 1:n]
+    dst, src
 end
 
 #@ base/genericmemory.jl:416-420

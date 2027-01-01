@@ -1,385 +1,255 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/array.jl:1430-1441
-function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
-    # take every length before growing `a`, since a collection may share memory with `a`
-    items = (x, y, items...)
-    ns = map(length, items)
-    pos = length(a) + 1
-    _growend!(a, sum(ns))
-    for (v, n) in zip(items, ns)
-        copyto!(a, pos, v, firstindex(v), n)
-        pos += n
+#@ base/array.jl:1063-1075
+function setindex!(A::Array, X::AbstractArray, I::AbstractVector{Int})
+    @_propagate_inbounds_meta
+    setindex_shape_check(X, length(I))
+    @boundscheck checkbounds(A, I)
+    X′ = unalias(A, X)
+    I′ = unalias(A, I)
+    k = firstindex(I′)
+    for j in eachindex(X′)
+        @inbounds A[I′[k]] = X′[j]
+        k += 1
     end
-    return a
+    return A
 end
 
-#@ base/array.jl:1443-1443
-append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
-
-#@ base/array.jl:1444-1444
-push!(a::AbstractVector, iter...) = append!(a, iter)
-
-#@ base/array.jl:1445-1445
-append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
-
-#@ base/array.jl:1455-1460
-function _append!(a::AbstractVector, ::IteratorSize, iter)
-    for item in iter
-        push!(a, item)
+#@ base/array.jl:1078-1087
+function setindex!(A::Array{T}, X::Array{T}, I::AbstractUnitRange{Int}) where T
+    @inline
+    @boundscheck checkbounds(A, I)
+    lI = length(I)
+    setindex_shape_check(X, lI)
+    if lI > 0
+        unsafe_copyto!(A, first(I), X, 1, lI)
     end
-    a
+    return A
 end
 
-#@ base/array.jl:1491-1491
-function prepend! end
-
-#@ base/array.jl:1493-1506
-function prepend!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
-    if items isa Tuple
-        items = map(x -> convert(T, x), items)
-    elseif items !== a
-        # growing at the front moves the data of `a`, which a view of `a` would then misread
-        items = unalias(a, items)
+#@ base/array.jl:1088-1096
+function setindex!(A::Array{T}, X::Array{T}, c::Colon) where T
+    @inline
+    lI = length(A)
+    setindex_shape_check(X, lI)
+    if lI > 0
+        unsafe_copyto!(A, 1, X, 1, lI)
     end
-    n = length(items)
-    _growbeg!(a, n)
-    # in case of aliasing, the _growbeg might have shifted our data, so copy
-    # just the last n elements instead of all of them from the first
-    copyto!(a, 1, items, lastindex(items)-n+1, n)
-    return a
+    return A
 end
 
-#@ base/array.jl:1508-1519
-function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
-    # growing at the front moves the data of `a`, so copy any collection that shares it first
-    items = map(v -> unalias(a, v), (x, y, items...))
-    ns = map(length, items)
-    _growbeg!(a, sum(ns))
-    pos = 1
-    for (v, n) in zip(items, ns)
-        copyto!(a, pos, v, firstindex(v), n)
-        pos += n
-    end
-    return a
+#@ base/array.jl:1102-1112
+function overallocation(maxsize::Int)
+    # compute maxsize = maxsize + 3*maxsize^(7/8) + maxsize/8
+    # for small n, we grow faster than O(n)
+    # for large n, we grow at O(n/8)
+    # and as we reach O(memory) for memory>>1MB,
+    # this means we end by adding about 10% of memory each time
+    # most commonly, this will take steps of 0-3-9-34 or 1-4-16-66 or 2-8-33
+    exp2 = sizeof(maxsize) * 8 - Core.Intrinsics.ctlz_int(maxsize)
+    extra = (1 << div(exp2 * 7, 8)) * 3 + div(maxsize, 8)
+    return maxsize > typemax(Int) - extra ? typemax(Int) : maxsize + extra
 end
 
-#@ base/array.jl:1521-1521
-prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
+#@ base/array.jl:1114-1114
+array_new_memory(mem::Memory, newlen::Int) = typeof(mem)(undef, newlen) # when implemented, this should attempt to first expand mem
 
-#@ base/array.jl:1522-1522
-pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
-
-#@ base/array.jl:1523-1523
-prepend!(a::AbstractVector, iter...) = (for v = reverse(iter); prepend!(a, v); end; return a)
-
-#@ base/array.jl:1538-1546
-function _prepend!(a::Vector, ::IteratorSize, iter)
-    n = 0
-    for item in iter
-        n += 1
-        pushfirst!(a, item)
+#@ base/array.jl:1116-1149
+function _growbeg_internal!(a::Vector, delta::Int, len::Int)
+    @_terminates_locally_meta
+    ref = a.ref
+    mem = ref.mem
+    offset = memoryrefoffset(ref)
+    newlen = checked_add(len, delta)
+    memlen = length(mem)
+    if offset < 1 || offset - 1 > memlen || len > memlen - (offset - 1)
+        throw(ConcurrencyViolationError("Vector has invalid state. Don't modify internal fields incorrectly, or resize without correct locks"))
     end
-    reverse!(a, 1, n)
-    a
-end
-
-#@ base/array.jl:1585-1600
-function resize!(a::Vector, nl_::Integer; first::Bool=false)
-    nl = Int(nl_)::Int
-    l = length(a)
-    if nl > l
-        # Since l is positive, if nl > l, both are positive, and so nl-l is also
-        # positive. But the compiler does not know that, so we mask out top bit.
-        # This allows the compiler to skip the check
-        first ? _growbeg!(a, (nl-l) & typemax(Int)) : _growend!(a, (nl-l) & typemax(Int))
-    elseif nl != l
-        if nl < 0
-            _throw_argerror("new length must be ≥ 0")
+    # since we will allocate the array in the middle of the memory we need at least 2*delta extra space
+    # the +1 is because I didn't want to have an off by 1 error.
+    newmemlen = max(overallocation(len), checked_add(len, checked_mul(2, delta), 1))
+    newoffset = div(newmemlen - newlen, 2) + 1
+    # If there is extra data after the end of the array we can use that space so long as there is enough
+    # space at the end that there won't be quadratic behavior with a mix of growth from both ends.
+    # Specifically, we want to ensure that we will only do this operation once before
+    # increasing the size of the array, and that we leave enough space at both the beginning and the end.
+    if newlen < memlen && newoffset < memlen - newlen
+        newoffset = div(memlen - newlen, 2) + 1
+        newmem = mem
+        unsafe_copyto!(newmem, newoffset + delta, mem, offset, len)
+        for j in offset:min(newoffset + delta, offset + len)-1
+            @inbounds unsetindex!(mem, j)
         end
-        first ? _deletebeg!(a, l-nl) : _deleteend!(a, l-nl)
+    else
+        newmem = array_new_memory(mem, newmemlen)
+        unsafe_copyto!(newmem, newoffset + delta, mem, offset, len)
     end
-    return a
+    if ref !== a.ref
+        throw(ConcurrencyViolationError("Vector can not be resized concurrently"))
+    end
+    setfield!(a, :ref, @inbounds memoryref(newmem, newoffset))
 end
 
-#@ base/array.jl:1636-1636
-function sizehint! end
-
-#@ base/array.jl:1638-1669
-function sizehint!(a::Vector, sz::Integer; first::Bool=false, shrink::Bool=true)
+#@ base/array.jl:1151-1169
+function _growbeg!(a::Vector, delta::Integer)
+    @_noub_meta
+    delta = Int(delta)
+    delta == 0 && return # avoid attempting to index off the end
+    delta >= 0 || throw(ArgumentError("grow requires delta >= 0"))
+    ref = a.ref
     len = length(a)
+    offset = memoryrefoffset(ref)
+    newlen = checked_add(len, delta)
+    # if offset is far enough advanced to fit data in existing memory without copying
+    if delta <= offset - 1
+        setfield!(a, :ref, @inbounds memoryref(ref, 1 - delta))
+        setfield!(a, :size, (newlen,))
+    else
+        @noinline _growbeg_internal!(a, delta, len)
+        setfield!(a, :size, (newlen,))
+    end
+    return
+end
+
+#@ base/array.jl:1171-1210
+function _growend_internal!(a::Vector, delta::Int, len::Int)
+    @_terminates_locally_meta
     ref = a.ref
     mem = ref.mem
     memlen = length(mem)
-    sz = max(Int(sz), len)
-    inc = sz - len
-    if sz <= memlen
-        # if we don't save at least 1/8th memlen then its not worth it to shrink
-        if !shrink || memlen - sz <= div(memlen, 8)
-            return a
-        end
-        newmem = array_new_memory(mem, sz)
-        if first && len != 0
-            newref = memoryref(newmem, inc + 1)
-        else
-            newref = memoryref(newmem)
-        end
-        unsafe_copyto!(newref, ref, len)
-        setfield!(a, :ref, newref)
-    elseif first
-        _growbeg!(a, inc)
-        newref = getfield(a, :ref)
-        newref = memoryref(newref, inc + 1)
-        setfield!(a, :size, (len,)) # undo the size change from _growbeg!
-        setfield!(a, :ref, newref) # undo the offset change from _growbeg!
-    else # last
-        _growend!(a, inc)
-        setfield!(a, :size, (len,)) # undo the size change from _growend!
+    newlen = checked_add(len, delta)
+    offset = memoryrefoffset(ref)
+    if offset < 1 || offset - 1 > memlen || len > memlen - (offset - 1)
+        throw(ConcurrencyViolationError("Vector has invalid state. Don't modify internal fields incorrectly, or resize without correct locks"))
     end
-    a
-end
+    newmemlen = checked_add(offset - 1, newlen)
 
-#@ base/array.jl:1721-1728
-function pop!(a::Vector)
-    if isempty(a)
-        _throw_argerror("array must be non-empty")
-    end
-    item = a[end]
-    _deleteend!(a, 1)
-    return item
-end
-
-#@ base/array.jl:1762-1767
-function popat!(a::Vector, i::Integer)
-    @_propagate_inbounds_meta
-    x = a[i]
-    _deleteat!(a, i, 1)
-    x
-end
-
-#@ base/array.jl:1769-1777
-function popat!(a::Vector, i::Integer, default)
-    if 1 <= i <= length(a)
-        x = @inbounds a[i]
-        _deleteat!(a, i, 1)
-        x
+    if offset - 1 > newlen && offset - 1 - newlen > div(newlen, 4)
+        # If the offset is far enough that we can copy without resizing
+        # while maintaining proportional spacing on both ends of the array
+        # note that this branch prevents infinite growth when doing combinations
+        # of push! and popfirst! (i.e. when using a Vector as a queue)
+        newmem = mem
+        newoffset = div(newlen, 8) + 1
     else
-        default
+        # grow either by our computed overallocation factor
+        # or exactly the requested size, whichever is larger
+        # TODO we should possibly increase the offset if the current offset is nonzero.
+        newmemlen2 = max(overallocation(memlen), newmemlen)
+        newmem = array_new_memory(mem, newmemlen2)
+        newoffset = offset
     end
-end
-
-#@ base/array.jl:1798-1802
-function pushfirst!(a::Vector{T}, item) where T
-    @inline
-    item = item isa T ? item : convert(T, item)::T
-    return _pushfirst!(a, item)
-end
-
-#@ base/array.jl:1803-1807
-function _pushfirst!(a::Vector{T}, item::T) where T
-    _growbeg!(a, 1)
-    @_safeindex a[1] = item
-    return a
-end
-
-#@ base/array.jl:1810-1814
-function pushfirst!(a::Vector{Any}, @nospecialize x)
-    _growbeg!(a, 1)
-    @_safeindex a[1] = x
-    return a
-end
-
-#@ base/array.jl:1815-1823
-function pushfirst!(a::Vector{Any}, @nospecialize x...)
-    @_terminates_locally_meta
-    nx = length(x)
-    _growbeg!(a, nx)
-    @_safeindex for i = 1:nx
-        a[i] = x[i]
+    newref = @inbounds memoryref(newmem, newoffset)
+    unsafe_copyto!(newref, ref, len)
+    if newmem === mem
+        for j in max(offset, newoffset + len):offset+len-1
+            @inbounds unsetindex!(mem, j)
+        end
     end
-    return a
-end
-
-#@ base/array.jl:1857-1864
-function popfirst!(a::Vector)
-    if isempty(a)
-        _throw_argerror("array must be non-empty")
+    if ref !== a.ref
+        @noinline throw(ConcurrencyViolationError("Vector can not be resized concurrently"))
     end
-    item = a[1]
-    _deletebeg!(a, 1)
-    return item
+    setfield!(a, :ref, newref)
+return
 end
 
-#@ base/array.jl:1887-1891
-function insert!(a::Vector{T}, i::Integer, item) where T
-    @_propagate_inbounds_meta
-    item = item isa T ? item : convert(T, item)::T
-    return _insert!(a, i, item)
-end
-
-#@ base/array.jl:1892-1899
-function _insert!(a::Vector{T}, i::Integer, item::T) where T
+#@ base/array.jl:1212-1223
+function _growend!(a::Vector, delta::Integer)
     @_noub_meta
-    # Throw convert error before changing the shape of the array
-    _growat!(a, i, 1)
-    # :noub, because _growat! already did bound check
-    @inbounds a[i] = item
-    return a
-end
-
-#@ base/array.jl:1920-1924
-function deleteat!(a::Vector, i::Integer)
-    i isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
-    _deleteat!(a, i, 1)
-    return a
-end
-
-#@ base/array.jl:1926-1935
-function deleteat!(a::Vector, r::AbstractUnitRange{<:Integer})
-    if eltype(r) === Bool
-        return invoke(deleteat!, Tuple{Vector, AbstractVector{Bool}}, a, r)
-    else
-        f = first(r)
-        f isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
-        isempty(r) || _deleteat!(a, f, length(r))
-        return a
+    delta = Int(delta)
+    delta >= 0 || throw(ArgumentError("grow requires delta >= 0"))
+    ref = a.ref
+    len = length(a)
+    if length(ref.mem) - (memoryrefoffset(ref) - 1) - len < delta
+        @noinline _growend_internal!(a, delta, len)
     end
+    setfield!(a, :size, (len + delta,))
+    return
 end
 
-#@ base/array.jl:1966-1966
-deleteat!(a::Vector, inds) = _deleteat!(a, inds)
+#@ base/array.jl:1225-1270
+function _growat!(a::Vector, i::Integer, delta::Integer)
+    @_terminates_globally_noub_meta
+    delta = Int(delta)
+    i = Int(i)
+    i == 1 && return _growbeg!(a, delta)
+    len = length(a)
+    len < typemax(Int) && i == len + 1 && return _growend!(a, delta)
+    delta >= 0 || throw(ArgumentError("grow requires delta >= 0"))
+    1 < i <= len || throw(BoundsError(a, i))
+    ref = a.ref
+    mem = ref.mem
+    memlen = length(mem)
+    newlen = checked_add(len, delta)
+    offset = memoryrefoffset(ref)
+    newmemlen = checked_add(offset - 1, newlen)
 
-#@ base/array.jl:1967-1967
-deleteat!(a::Vector, inds::AbstractVector) = _deleteat!(a, to_indices(a, (inds,))[1])
-
-#@ base/array.jl:1969-1969
-struct Nowhere; end
-
-#@ base/array.jl:1970-1970
-push!(::Nowhere, _) = nothing
-
-#@ base/array.jl:1971-1971
-_growend!(::Nowhere, _) = nothing
-
-#@ base/array.jl:1973-1980
-function _push_deleted!(dltd, a::Vector, ind)
-    @_propagate_inbounds_meta
-    if isassigned(a, ind)
-        push!(dltd, a[ind])
-    else
-        _growend!(dltd, 1)
-    end
-end
-
-#@ base/array.jl:1982-1989
-function _copy_item!(a::Vector, p, q)
-    @_propagate_inbounds_meta
-    if isassigned(a, q)
-        a[p] = a[q]
-    else
-        unsetindex!(a, p)
-    end
-end
-
-#@ base/array.jl:1991-2023
-function _deleteat!(a::Vector, inds, dltd=Nowhere())
-    n = length(a)
-    y = iterate(inds)
-    y === nothing && return a
-    (p, s) = y
-    checkbounds(a, p)
-    @inbounds _push_deleted!(dltd, a, p)
-    q = p+1
-    while true
-        y = iterate(inds, s)
-        y === nothing && break
-        (i,s) = y
-        if !(q <= i <= n)
-            if i < q
-                _throw_argerror("indices must be unique and sorted")
-            else
-                throw(BoundsError())
-            end
+    # which side would we rather grow into?
+    prefer_start = i <= div(len, 2)
+    # if offset is far enough advanced to fit data in beginning of the memory
+    if prefer_start && delta <= offset - 1
+        newref = @inbounds memoryref(mem, offset - delta)
+        unsafe_copyto!(newref, ref, i)
+        setfield!(a, :ref, newref)
+        setfield!(a, :size, (newlen,))
+        for j in i:i+delta-1
+            @inbounds unsetindex!(a, j)
         end
-        while q < i
-            @inbounds _copy_item!(a, p, q)
-            p += 1; q += 1
+    elseif !prefer_start && memlen >= newmemlen
+        unsafe_copyto!(mem, offset - 1 + delta + i, mem, offset - 1 + i, len - i + 1)
+        setfield!(a, :size, (newlen,))
+        for j in i:i+delta-1
+            @inbounds unsetindex!(a, j)
         end
-        @inbounds _push_deleted!(dltd, a, i)
-        q = i+1
-    end
-    while q <= n
-        @inbounds _copy_item!(a, p, q)
-        p += 1; q += 1
-    end
-    _deleteend!(a, n-p+1)
-    return a
-end
-
-#@ base/array.jl:2026-2036
-function deleteat!(a::Vector, inds::AbstractVector{Bool})
-    n = length(a)
-    length(inds) == n || throw(BoundsError(a, inds))
-    p = 1
-    for (q, i) in enumerate(inds)
-        @inbounds _copy_item!(a, p, q)
-        p += !i
-    end
-    _deleteend!(a, n-p+1)
-    return a
-end
-
-#@ base/array.jl:2038-2038
-const _default_splice = []
-
-#@ base/array.jl:2091-2107
-function splice!(a::Vector, i::Integer, ins=_default_splice)
-    v = a[i]
-    m = length(ins)
-    if m == 0
-        _deleteat!(a, i, 1)
-    elseif m == 1
-        a[i] = only(ins)
     else
-        _growat!(a, i, m-1)
-        k = 1
-        for x in ins
-            a[i+k-1] = x
-            k += 1
-        end
+        # since we will allocate the array in the middle of the memory we need at least 2*delta extra space
+        # the +1 is because I didn't want to have an off by 1 error.
+        newmemlen = max(overallocation(memlen), checked_add(len, checked_mul(2, delta), 1))
+        newoffset = (newmemlen - newlen) ÷ 2 + 1
+        newmem = array_new_memory(mem, newmemlen)
+        newref = @inbounds memoryref(newmem, newoffset)
+        unsafe_copyto!(newref, ref, i-1)
+        unsafe_copyto!(newmem, newoffset + delta + i - 1, mem, offset + i - 1, len - i + 1)
+        setfield!(a, :ref, newref)
+        setfield!(a, :size, (newlen,))
     end
-    return v
 end
 
-#@ base/array.jl:2146-2172
-function splice!(a::Vector, r::AbstractUnitRange{<:Integer}, ins=_default_splice)
-    v = a[r]
-    m = length(ins)
-    if m == 0
-        deleteat!(a, r)
-        return v
+#@ base/array.jl:1273-1290
+function _deletebeg!(a::Vector, delta::Integer)
+    delta = Int(delta)
+    len = length(a)
+    # See comment in _deleteend!
+    if unsigned(delta) > unsigned(len)
+        throw(ArgumentError("_deletebeg! requires delta in 0:length(a)"))
     end
-
-    n = length(a)
-    f = first(r)
-    l = last(r)
-    d = length(r)
-
-    if m < d
-        delta = d - m
-        _deleteat!(a, (f - 1 < n - l) ? f : (l - delta + 1), delta)
-    elseif m > d
-        _growat!(a, (f - 1 < n - l) ? f : (l + 1), m - d)
+    for i in 1:delta
+        @inbounds unsetindex!(a, i)
     end
-
-    k = 1
-    for x in ins
-        a[f+k-1] = x
-        k += 1
+    newlen = len - delta
+    setfield!(a, :size, (newlen,))
+    if newlen != 0 # if newlen==0 we could accidentally index past the memory
+        newref = @inbounds memoryref(a.ref, delta + 1)
+        setfield!(a, :ref, newref)
     end
-    return v
+    return
 end
 
-#@ base/array.jl:2174-2174
-splice!(a::Vector, inds) = (dltds = eltype(a)[]; _deleteat!(a, inds, dltds); dltds)
+#@ base/array.jl:1291-1306
+function _deleteend!(a::Vector, delta::Integer)
+    delta = Int(delta)
+    len = length(a)
+    # Do the comparison unsigned, to so the compiler knows `len` cannot be negative.
+    # This works because if delta is negative, it will overflow and still trigger.
+    # This enables the compiler to skip the check sometimes.
+    if unsigned(delta) > unsigned(len)
+        throw(ArgumentError("_deleteend! requires delta in 0:length(a)"))
+    end
+    newlen = len - delta
+    for i in newlen+1:len
+        @inbounds unsetindex!(a, i)
+    end
+    setfield!(a, :size, (newlen,))
+    return
+end

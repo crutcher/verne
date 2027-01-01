@@ -1,6 +1,36 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:1184-1189
+function ==(r::Union{StepRange{T},StepRangeLen{T,T}}, s::Union{StepRange{T},StepRangeLen{T,T}}) where {T}
+    isempty(r) && return isempty(s)
+    _has_length_one(r) && return _has_length_one(s) & (first(r) == first(s))
+    iszero(step(r)) && return iszero(step(s)) && (first(r) == first(s)) && (length(r) == length(s))
+    (first(r) == first(s)) & (step(r) == step(s)) & (last(r) == last(s))
+end
+
+#@ base/range.jl:1191-1191
+_has_length_one(r::OrdinalRange) = first(r) == last(r)
+
+#@ base/range.jl:1192-1192
+_has_length_one(r::AbstractRange) = isone(length(r))
+
+#@ base/range.jl:1194-1207
+function ==(r::AbstractRange, s::AbstractRange)
+    lr = length(r)
+    if lr != length(s)
+        return false
+    elseif iszero(lr)
+        return true
+    end
+    yr, ys = iterate(r), iterate(s)
+    while yr !== nothing
+        yr[1] == ys[1] || return false
+        yr, ys = iterate(r, yr[2]), iterate(s, ys[2])
+    end
+    return true
+end
+
 #@ base/range.jl:1209-1218
 function cmp(r1::T, r2::T) where {T <: AbstractRange}
     firstindex(r1) == firstindex(r2) || return cmp(firstindex(r1), firstindex(r2))
@@ -28,12 +58,36 @@ intersect(i::Integer, r::AbstractUnitRange{<:Integer}) = range(max(i, first(r)),
 #@ base/range.jl:1227-1227
 intersect(r::AbstractUnitRange{<:Integer}, i::Integer) = intersect(i, r)
 
+#@ base/range.jl:1229-1241
+function intersect(r::AbstractUnitRange{<:Integer}, s::StepRange{<:Integer})
+    T = promote_type(eltype(r), eltype(s))
+    if isempty(s)
+        StepRange{T}(first(r), +step(s), first(r)-step(s))
+    else
+        sta, ste, sto = first_step_last_ascending(s)
+        lo = first(r)
+        hi = last(r)
+        i0 = max(sta, lo + mod(sta - lo, ste))
+        i1 = min(sto, hi - mod(hi - sta, ste))
+        StepRange{T}(i0, ste, i1)
+    end
+end
+
 #@ base/range.jl:1243-1249
 function first_step_last_ascending(r::StepRange)
     if step(r) < zero(step(r))
         last(r), -step(r), first(r)
     else
         first(r), +step(r), last(r)
+    end
+end
+
+#@ base/range.jl:1251-1257
+function intersect(r::StepRange{<:Integer}, s::AbstractUnitRange{<:Integer})
+    if step(r) < 0
+        reverse(intersect(s, reverse(r)))
+    else
+        intersect(s, r)
     end
 end
 
@@ -236,48 +290,3 @@ end
 
 #@ base/range.jl:1396-1396
 StepRangeLen{T,R,S,L}(r::StepRangeLen{T,R,S,L}) where {T,R,S,L} = r
-
-#@ base/range.jl:1397-1398
-StepRangeLen{T,R,S,L}(r::StepRangeLen) where {T,R,S,L} =
-    StepRangeLen{T,R,S,L}(convert(R, r.ref), convert(S, r.step), convert(L, r.len), convert(L, r.offset))
-
-#@ base/range.jl:1399-1400
-StepRangeLen{T}(r::StepRangeLen) where {T} =
-    StepRangeLen(convert(T, r.ref), convert(T, r.step), r.len, r.offset)
-
-#@ base/range.jl:1402-1403
-promote_rule(a::Type{StepRangeLen{T,R,S,L}}, ::Type{OR}) where {T,R,S,L,OR<:AbstractRange} =
-    promote_rule(a, StepRangeLen{eltype(OR), eltype(OR), eltype(OR), Int})
-
-#@ base/range.jl:1404-1405
-StepRangeLen{T,R,S,L}(r::AbstractRange) where {T,R,S,L} =
-    StepRangeLen{T,R,S,L}(R(first(r)), S(step(r)), length(r))
-
-#@ base/range.jl:1406-1407
-StepRangeLen{T}(r::AbstractRange) where {T} =
-    StepRangeLen(T(first(r)), T(step(r)), length(r))
-
-#@ base/range.jl:1408-1408
-StepRangeLen(r::AbstractRange) = StepRangeLen{eltype(r)}(r)
-
-#@ base/range.jl:1410-1413
-function promote_rule(a::Type{LinRange{T1,L1}}, b::Type{LinRange{T2,L2}}) where {T1,T2,L1,L2}
-    L = promote_type(L1, L2)
-    el_same(promote_type(T1, T2), LinRange{T1,L}, LinRange{T2,L})
-end
-
-#@ base/range.jl:1414-1414
-LinRange{T,L}(r::LinRange{T,L}) where {T,L} = r
-
-#@ base/range.jl:1415-1415
-LinRange{T,L}(r::AbstractRange) where {T,L} = LinRange{T,L}(first(r), last(r), length(r))
-
-#@ base/range.jl:1416-1416
-LinRange{T}(r::AbstractRange) where {T} = LinRange{T,typeof(length(r))}(first(r), last(r), length(r))
-
-#@ base/range.jl:1417-1417
-LinRange(r::AbstractRange{T}) where {T} = LinRange{T}(r)
-
-#@ base/range.jl:1419-1420
-promote_rule(a::Type{LinRange{T,L}}, ::Type{OR}) where {T,L,OR<:OrdinalRange} =
-    promote_rule(a, LinRange{eltype(OR),L})

@@ -167,6 +167,35 @@ end
 #@ base/reduce.jl:213-213
 @inline (f::FlipArgs)(x, y) = f.f(y, x)
 
+#@ base/reduce.jl:252-274
+@noinline function mapreduce_impl(f, op, A::AbstractArrayOrBroadcasted,
+                                  ifirst::Integer, ilast::Integer, blksize::Int)
+    if ifirst == ilast
+        @inbounds a1 = A[ifirst]
+        return mapreduce_first(f, op, a1)
+    elseif ilast - ifirst < blksize
+        # sequential portion
+        @inbounds a1 = A[ifirst]
+        @inbounds a2 = A[ifirst+1]
+        v = op(f(a1), f(a2))
+        @simd for i = ifirst + 2 : ilast
+            @inbounds ai = A[i]
+            v = op(v, f(ai))
+        end
+        return v
+    else
+        # pairwise portion
+        imid = ifirst + (ilast - ifirst) >> 1
+        v1 = mapreduce_impl(f, op, A, ifirst, imid, blksize)
+        v2 = mapreduce_impl(f, op, A, imid+1, ilast, blksize)
+        return op(v1, v2)
+    end
+end
+
+#@ base/reduce.jl:276-277
+mapreduce_impl(f, op, A::AbstractArrayOrBroadcasted, ifirst::Integer, ilast::Integer) =
+    mapreduce_impl(f, op, A, ifirst, ilast, pairwise_blocksize(f, op))
+
 #@ base/reduce.jl:306-306
 mapreduce(f, op, itr; kw...) = mapfoldl(f, op, itr; kw...)
 
@@ -305,43 +334,3 @@ reduce_first(::typeof(add_sum), x::BitSignedSmall)   = Int(x)
 
 #@ base/reduce.jl:417-417
 reduce_first(::typeof(add_sum), x::BitUnsignedSmall) = UInt(x)
-
-#@ base/reduce.jl:418-418
-reduce_first(::typeof(mul_prod), x) = reduce_first(*, x)
-
-#@ base/reduce.jl:419-419
-reduce_first(::typeof(mul_prod), x::BitSignedSmall)   = Int(x)
-
-#@ base/reduce.jl:420-420
-reduce_first(::typeof(mul_prod), x::BitUnsignedSmall) = UInt(x)
-
-#@ base/reduce.jl:421-421
-reduce_first(::typeof(vcat), x) = vcat(x)
-
-#@ base/reduce.jl:422-422
-reduce_first(::typeof(hcat), x) = hcat(x)
-
-#@ base/reduce.jl:423-423
-reduce_first(op::FlipArgs, x) = reduce_first(op.f, x)
-
-#@ base/reduce.jl:435-435
-mapreduce_first(f, op, x) = reduce_first(op, f(x))
-
-#@ base/reduce.jl:462-462
-mapreduce(f, op, a::Number) = mapreduce_first(f, op, a)
-
-#@ base/reduce.jl:501-501
-reduce(op, itr; kw...) = mapreduce(identity, op, itr; kw...)
-
-#@ base/reduce.jl:503-503
-reduce(op, a::Number) = a  # Do we want this?
-
-#@ base/reduce.jl:546-546
-sum(f, a; kw...) = mapreduce(f, add_sum, a; kw...)
-
-#@ base/reduce.jl:575-575
-sum(a; kw...) = sum(identity, a; kw...)
-
-#@ base/reduce.jl:576-577
-sum(a::AbstractArray{Bool}; kw...) =
-    isempty(kw) ? count(a) : reduce(add_sum, a; kw...)

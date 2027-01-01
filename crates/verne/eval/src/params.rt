@@ -10,11 +10,11 @@ use dispatch::{new_cache, Entry, Range};
 use types::gcount::COUNTED;
 use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_PTR, TYPENAME_REF, TYPENAME_UNITRANGE, TYPENAME_VAL, CHAR, UNION};
 use types::gnodes::{closed_id, free_id, is_all, open_ref};
-use types::gsettle::{apply_g, apply_tuple_g, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
+use types::gsettle::{apply_g, apply_tuple_g, name_apart, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
 use types::nodes::{is_any, is_bottom};
 use types::subtype::is_subtype;
 use types::gshow::{closed_any, run_of, show_open};
-use types::gstore::{free_of, open_body, put_g, union_all, GArg, GNode};
+use types::gstore::{free_of, open_body, put_g, same_garg, union_all, GArg, GNode};
 use types::instances::copy_syms;
 use types::gunion::{same_order, union_g};
 use types::show::show_type;
@@ -25,7 +25,7 @@ use types::builtins::{ADDRSPACE_CORE, TYPENAME_GENERICMEMORY, TYPENAME_GENERICME
 use types::type_of::type_value;
 use types::{intern, Decl, Node, Param};
 use types::build_ids::MODULE_MAIN;
-use types::builtins::TYPENAME_COUNT;
+use types::builtins::{ALIAS_WRAPPERS, TYPENAME_COUNT};
 use crate::define;
 use lexer::scan::same;
 use crate::process::{head_supers, BindingKind, Defs, BOTTOM_TYPE, NAMED_HEAD};
@@ -152,7 +152,7 @@ fn writes_at(f: usize, store: &[Node], dl: &[Decl], nm: &[TypeName], g: &[GNode]
             }
         }
         GNode::All(_, l, u, b) => writes_at(e, store, dl, nm, g, tv, *l) && (writes_at(e, store, dl, nm, g, tv, *u) && writes_at(e, store, dl, nm, g, tv, *b)),
-        GNode::GUnion(xs) => writes_list(e, store, dl, nm, g, tv, xs) && (writes_members(store, g, nm, xs) && same_order(nm, store, dl, g, xs)),
+        GNode::GUnion(xs) => writes_list(e, store, dl, nm, g, tv, xs) && (writes_members(store, g, nm, xs) && !any_within(store, dl, g, xs) && same_order(nm, store, dl, g, xs)),
         GNode::GTuple(xs) => writes_list(e, store, dl, nm, g, tv, xs),
         GNode::GVararg(xs, t) => writes_list(e, store, dl, nm, g, tv, xs) && writes_at(e, store, dl, nm, g, tv, *t),
         GNode::GTypeOf(a) => writes_at(e, store, dl, nm, g, tv, *a),
@@ -163,12 +163,100 @@ fn writes_at(f: usize, store: &[Node], dl: &[Decl], nm: &[TypeName], g: &[GNode]
 fn writes_members(store: &[Node], g: &[GNode], nm: &[TypeName], xs: &[u32]) -> bool
     ensures { result ≡ every (pm.member_writes store.now g.now nm.now) xs.now }
 {
+    let w = wide_array(g, xs);
     for x in xs {
-        if !member_writes(store, g, nm, *x) {
+        if !member_writes(store, g, nm, *x) && (w || !names_declared(g, nm, *x)) {
             return false;
         }
     }
     true
+}
+
+/// Whether the body of the open type at `h` is an instance of a declared type name (`pm.names_declared`).
+fn names_declared(g: &[GNode], nm: &[TypeName], h: u32) -> bool {
+    let b = run_of(g, h).1 as usize;
+    if b >= g.len() {
+        return false;
+    }
+    match &g[b] {
+        GNode::App(w, _) => (*w as usize) >= TYPENAME_COUNT && *w != COUNTED && (*w as usize - TYPENAME_COUNT) < nm.len(),
+        _ => false,
+    }
+}
+
+/// Whether a member is an abstract array type, whose aliases (`AbstractVector{T}`) would take in a member below it, as
+/// `show_unionaliases` does (`pm.wide_array`).
+fn wide_array(g: &[GNode], xs: &[u32]) -> bool {
+    for x in xs {
+        let b = run_of(g, *x).1 as usize;
+        if b < g.len() {
+            if let GNode::App(w, _) = &g[b] {
+                if (*w == TYPENAME_ABSTRACTARRAY) | (*w == TYPENAME_DENSEARRAY) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether type parameter `y` of a union's member may take in `x`, with the variables of both bound (`pm.arg_within`): it
+/// is a variable, or the same, or either is open.
+fn arg_takes(g: &[GNode], x: &GArg, y: &GArg) -> bool {
+    let GArg::GTy(b) = y else { return same_garg(x, y) };
+    let i = *b as usize;
+    if i >= g.len() {
+        return true;
+    }
+    match &g[i] {
+        GNode::Closed(_) => same_garg(x, y),
+        _ => true,
+    }
+}
+
+/// Whether member `x` of a union may lie below its member `y` once the variables of both are bound, and an alias is there
+/// that Julia's `show_unionaliases` then prints in place of one of them (`pm.within`, #2061): `Vector{T}` beside
+/// `AbstractVector{T}`. Verne doesn't print such a union yet.
+fn within(store: &[Node], dl: &[Decl], g: &[GNode], x: u32, y: u32) -> bool {
+    let (i, j) = (run_of(g, x).1 as usize, run_of(g, y).1 as usize);
+    if i >= g.len() || j >= g.len() {
+        return true;
+    }
+    let (Some(v), Some(w)) = (types::gsettle::head_of(store, dl, g, x), types::gsettle::head_of(store, dl, g, y)) else { return false };
+    if !ALIAS_WRAPPERS.contains(&w) || w as usize >= TYPENAME_COUNT {
+        return false;
+    }
+    if v != w {
+        return v as usize >= TYPENAME_COUNT || !name_apart(TYPENAME_COUNT + 1, v, w);
+    }
+    let (GNode::App(_, xs), GNode::App(_, ys)) = (&g[i], &g[j]) else { return false };
+    if xs.len() != ys.len() {
+        return true;
+    }
+    let mut k: usize = 0;
+    while k < xs.len() {
+        if !arg_takes(g, &xs[k], &ys[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether some member of a union is `within` another (`pm.any_within`).
+fn any_within(store: &[Node], dl: &[Decl], g: &[GNode], xs: &[u32]) -> bool {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let mut j: usize = 0;
+        while j < xs.len() {
+            if i != j && within(store, dl, g, xs[i], xs[j]) {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Whether `show_open` writes each handle's type (`every` of `pm.writes_at`).
@@ -639,7 +727,10 @@ pub fn apply_open(t: u32, args: &[Value], va: &[Value], ds: &mut Defs) -> Outcom
         for &x in &xs {
             samples(types::grefute::LEAF_TRIES, x, ds);
         }
-        union_g(&mut ds.store, &ds.decls, &mut ds.g, &ds.tvars, &xs)
+        match union_g(&mut ds.store, &ds.decls, &mut ds.g, &ds.tvars, &xs) {
+            Some(h) => types::gunion::resorted(&ds.names, &ds.store, &ds.decls, &mut ds.g, h),
+            None => None,
+        }
     } else if t == ANYTYPE {
         if xs.len() == 1 { type_open(&mut ds.store, &ds.decls, &mut ds.g, &ds.wrappers, xs[0]) } else { None }
     } else {
@@ -749,9 +840,9 @@ fn wrap_vars(tv: &[(Vec<u8>, u32, u32)], tvs: &[Value], b: u32, g: &mut Vec<GNod
     }
 }
 
-/// Whether what the binders at `b`, `f - 1` at most, are around is a `Type{…}` (`pm.names_type`).
+/// Whether what the binders at `b`, `f - 1` at most, are around is a `Type{…}` (`pm.names_declared`).
 fn names_type(f: usize, g: &[GNode], b: u32) -> bool
-    ensures { result ≡ pm.names_type f g.now b }
+    ensures { result ≡ pm.names_declared f g.now b }
 {
     if f == 0 {
         return false;
@@ -1346,7 +1437,19 @@ fn misfit_error(ds: &Defs, k: usize, i: usize, args: &[Value]) -> Exception
     }
     let mut expected: Vec<u8> = tn.vars[i].clone();
     expected.extend_from_slice(b"<:");
-    show_type(&ds.store, &ds.decls, tn.bounds[i].1, &mut expected);
+    if i < tn.open.len() && tn.open[i].is_some() {
+        // A bound that names another parameter is refused, since Julia prints it with the argument put in.
+        let shown = match &tn.open[i] {
+            Some((_, u)) if types::gstore::scoped(&ds.g, *u, 0) => open_shown(ds, *u),
+            _ => None,
+        };
+        match shown {
+            Some(s) => expected.extend_from_slice(&s),
+            None => return Exception::Refused(3017),
+        }
+    } else {
+        show_type(&ds.store, &ds.decls, tn.bounds[i].1, &mut expected);
+    }
     Exception::TypeErrorIn(Box::new(tn.name.clone()), Box::new(tn.vars[i].clone()), Box::new(expected), Box::new(args[i].clone()))
 }
 

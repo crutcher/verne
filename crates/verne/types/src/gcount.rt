@@ -14,7 +14,7 @@ use crate::gsearch::value_decl;
 use crate::gspecific::{ms_run, od_s, OD_FUEL};
 use crate::gsets::{instance_at, Put, Verdict};
 use crate::gsettle::{params_from, tuple_g};
-use crate::gstore::{abstract_body, copy_arg, copy_node, copy_store, no_free, open_body, put_g, GArg, GNode};
+use crate::gstore::{abstract_body, copy_arg, copy_node, copy_store, no_free, open_body, put_g, same_garg, GArg, GNode};
 use crate::{find, Decl, Node, Param};
 
 /// The type name of a tuple with a counted end (`gc.COUNTED`).
@@ -1059,11 +1059,38 @@ fn sub_open_right(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u3
     let Some((_, body)) = open_run(&mut g2, a, &mut next) else { return Verdict::GaveUp };
     let x = side(&g2, body);
     let (way, g3, b2, _, sure) = resolved(store, ds, &g2, x, b);
-    match way {
+    let v = match way {
         Way::Out => Verdict::No,
         Way::Lost => Verdict::GaveUp,
         Way::Ask => answer(sub_open_cut(store, ds, &g3, a, b2), sure),
+    };
+    match v {
+        Verdict::GaveUp => if short_out(store, ds, g, a, b) { Verdict::No } else { Verdict::GaveUp },
+        v => v,
     }
+}
+
+/// Whether one of the shortest tuples of `a`'s, a tuple of any length, isn't below `b` (`gc.short_out`).
+fn short_out(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool {
+    let mut k: usize = 0;
+    while k < 3 {
+        let mut g2 = copy_store(g);
+        let mut next: u32 = 2000000;
+        let Some((bs, body)) = open_run(&mut g2, a, &mut next) else { return false };
+        let Some((mut es, Some(t))) = row(store, &mut g2, body) else { return false };
+        let mut i: usize = 0;
+        while i < k {
+            es.push(t);
+            i += 1;
+        }
+        let Some(h) = tuple(store, &mut g2, &es, None) else { return false };
+        let Some(c) = close_run(&mut g2, &bs, h) else { return false };
+        if let Verdict::No = sub_open_right(store, ds, &g2, c, b) {
+            return true;
+        }
+        k += 1;
+    }
+    false
 }
 
 /// The term `h` with every count the number `k`, its binders gone.
@@ -1625,4 +1652,88 @@ fn bodied(f: usize, g: &mut Vec<GNode>, h: u32, b: u32) -> Option<u32> {
         }
         _ => Some(b),
     }
+}
+
+/// Whether `a` is surely not below `b` (`gc.never`), neither with a counted tuple: of two tuples, an element of `a`'s isn't
+/// below `b`'s, each with all its binders; or two values in the same place differ.
+pub fn never(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool {
+    let mut g2 = copy_store(g);
+    let mut next: u32 = 3000000;
+    let Some((xs, x)) = open_run(&mut g2, a, &mut next) else { return false };
+    let Some((ys, y)) = open_run(&mut g2, b, &mut next) else { return false };
+    for v in &xs {
+        // No value of such a binder: then the whole is empty.
+        if let GNode::Closed(c) = &g2[v.2 as usize] {
+            if matches_bottom(store, *c) {
+                return false;
+            }
+        }
+    }
+    if values_apart(g2.len(), &g2, x, y) {
+        return true;
+    }
+    let Some((es, t)) = row(store, &mut g2, x) else { return false };
+    let Some((fs, u)) = row(store, &mut g2, y) else { return false };
+    let mut i: usize = 0;
+    while i < es.len() {
+        let e = es[i];
+        let to = if i < fs.len() {
+            fs[i]
+        } else {
+            match u {
+                Some(u) => u,
+                None => return true,
+            }
+        };
+        if values_apart(g2.len(), &g2, e, to) {
+            return true;
+        }
+        if let Some(e2) = close_run(&mut g2, &xs, e) {
+            if let Some(to2) = close_run(&mut g2, &ys, to) {
+                if let Verdict::No = crate::grefute::sub_open_plain(store, ds, &g2, e2, to2) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    match t {
+        None => es.len() < fs.len(),
+        Some(_) => match u {
+            None => true,
+            Some(_) => es.len() < fs.len(),
+        },
+    }
+}
+
+/// Whether the closed type `c` is `Union{}`.
+fn matches_bottom(store: &[Node], c: u32) -> bool {
+    match store.get(c as usize) {
+        Some(Node::Bottom) => true,
+        _ => false,
+    }
+}
+
+/// Whether two open terms have different values in the same place, or so has a parameter of theirs (`gc.values_apart`).
+fn values_apart(f: usize, g: &[GNode], x: u32, y: u32) -> bool {
+    if f == 0 {
+        return false;
+    }
+    let GNode::App(w, xs) = &g[x as usize] else { return false };
+    let GNode::App(v, ys) = &g[y as usize] else { return false };
+    if (w != v) | (xs.len() != ys.len()) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        match (&xs[i], &ys[i]) {
+            (GArg::GInt(a), GArg::GInt(b)) => if a != b { return true; },
+            (GArg::GBool(a), GArg::GBool(b)) => if a != b { return true; },
+            (GArg::GSym(_), GArg::GSym(_)) => if !same_garg(&xs[i], &ys[i]) { return true; },
+            (GArg::GTy(a), GArg::GTy(b)) => if values_apart(f - 1, g, *a, *b) { return true; },
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }

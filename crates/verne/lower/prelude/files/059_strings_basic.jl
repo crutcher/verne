@@ -72,6 +72,10 @@ checkbounds(::Type{Bool}, s::AbstractString, I::AbstractArray{<:Real}) =
 checkbounds(::Type{Bool}, s::AbstractString, I::AbstractArray{<:Integer}) =
     all(i -> checkbounds(Bool, s, i), I)
 
+#@ base/strings/basic.jl:212-213
+checkbounds(s::AbstractString, I::Union{Integer,AbstractArray}) =
+    checkbounds(Bool, s, I) ? nothing : throw(BoundsError(s, I))
+
 #@ base/strings/basic.jl:217-217
 string() = ""
 

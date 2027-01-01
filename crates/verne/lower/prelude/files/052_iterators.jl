@@ -1,307 +1,346 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/iterators.jl:1173-1173
-_prod_size1(a, ::HasLength) = (length(a),)
+#@ base/iterators.jl:58-58
+_min_length(a, b, ::IsInfinite, ::IsInfinite) = min(length(a),length(b)) # inherit behaviour, error
 
-#@ base/iterators.jl:1174-1175
-_prod_size1(a, A) =
-    throw(ArgumentError(LazyString("Cannot compute size for object of type ", typeof(a))))
+#@ base/iterators.jl:59-59
+_min_length(a, b, A, ::IsInfinite) = length(a)
 
-#@ base/iterators.jl:1177-1177
-axes(P::ProductIterator) = _prod_indices(P.iterators)
+#@ base/iterators.jl:60-60
+_min_length(a, b, ::IsInfinite, B) = length(b)
 
-#@ base/iterators.jl:1178-1178
-_prod_indices(::Tuple{}) = ()
+#@ base/iterators.jl:61-61
+_min_length(a, b, A, B) = min(length(a),length(b))
 
-#@ base/iterators.jl:1179-1179
-_prod_indices(t::Tuple) = (_prod_axes1(t[1], IteratorSize(t[1]))..., _prod_indices(tail(t))...)
+#@ base/iterators.jl:63-63
+_diff_length(a, b, A, ::IsInfinite) = 0
 
-#@ base/iterators.jl:1180-1180
-_prod_axes1(a, ::HasShape)  = axes(a)
+#@ base/iterators.jl:64-64
+_diff_length(a, b, ::IsInfinite, ::IsInfinite) = 0
 
-#@ base/iterators.jl:1181-1181
-_prod_axes1(a, ::HasLength) = (OneTo(length(a)),)
+#@ base/iterators.jl:65-65
+_diff_length(a, b, ::IsInfinite, B) = length(a) # inherit behaviour, error
 
-#@ base/iterators.jl:1182-1183
-_prod_axes1(a, A) =
-    throw(ArgumentError(LazyString("Cannot compute indices for object of type ", typeof(a))))
-
-#@ base/iterators.jl:1185-1185
-ndims(p::ProductIterator) = length(axes(p))
-
-#@ base/iterators.jl:1186-1186
-length(P::ProductIterator) = reduce(checked_mul, size(P); init=1)
-
-#@ base/iterators.jl:1188-1188
-IteratorEltype(::Type{ProductIterator{Tuple{}}}) = HasEltype()
-
-#@ base/iterators.jl:1189-1189
-IteratorEltype(::Type{ProductIterator{Tuple{I}}}) where {I} = IteratorEltype(I)
-
-#@ base/iterators.jl:1191-1195
-function IteratorEltype(::Type{ProductIterator{T}}) where {N, T<:Tuple{Vararg{Any, N}}}
-    E = ntuple(n -> IteratorEltype(fieldtype(T, n)), N)
-    any(I -> I == EltypeUnknown(), E) && return EltypeUnknown()
-    return E[end]
+#@ base/iterators.jl:66-69
+function _diff_length(a, b, A, B)
+    m, n = length(a), length(b)
+    return m > n ? m - n : zero(n - m)
 end
 
-#@ base/iterators.jl:1197-1197
-eltype(::Type{ProductIterator{I}}) where {I} = _prod_eltype(I)
+#@ base/iterators.jl:71-71
+and_iteratorsize(isz::T, ::T) where {T} = isz
 
-#@ base/iterators.jl:1198-1198
-_prod_eltype(::Type{Tuple{}}) = Tuple{}
+#@ base/iterators.jl:72-72
+and_iteratorsize(::HasLength, ::HasShape) = HasLength()
 
-#@ base/iterators.jl:1199-1199
-_prod_eltype(::Type{I}) where {N, I<:Tuple{Vararg{Any, N}}} = TupleOrBottom(ntuple(n -> eltype(fieldtype(I, n)), N)...)
+#@ base/iterators.jl:73-73
+and_iteratorsize(::HasShape, ::HasLength) = HasLength()
 
-#@ base/iterators.jl:1201-1201
-iterate(::ProductIterator{Tuple{}}) = (), true
+#@ base/iterators.jl:74-74
+and_iteratorsize(::HasShape{N}, ::HasShape{N}) where {N} = HasShape{N}()
 
-#@ base/iterators.jl:1202-1202
-iterate(::ProductIterator{Tuple{}}, state) = nothing
+#@ base/iterators.jl:75-75
+and_iteratorsize(::HasShape, ::HasShape) = HasLength()
 
-#@ base/iterators.jl:1204-1204
-@inline isdone(P::ProductIterator) = any(isdone, P.iterators)
+#@ base/iterators.jl:76-76
+and_iteratorsize(a, b) = SizeUnknown()
 
-#@ base/iterators.jl:1205-1205
-@inline _pisdone(::Tuple{}, ::Tuple{}) = true
+#@ base/iterators.jl:78-78
+and_iteratoreltype(iel::T, ::T) where {T} = iel
 
-#@ base/iterators.jl:1206-1213
-@inline function _pisdone(iters, states)
-    iter1 = first(iters)
-    done1 = isdone(iter1, first(states)[2]) # check step
-    done1 === true || return done1 # false or missing
-    done1 = isdone(iter1) # check restart
-    done1 === true || return done1 # false or missing
-    return _pisdone(tail(iters), tail(states)) # check tail
+#@ base/iterators.jl:79-79
+and_iteratoreltype(a, b) = EltypeUnknown()
+
+#@ base/iterators.jl:166-168
+struct Enumerate{I}
+    itr::I
 end
 
-#@ base/iterators.jl:1214-1214
-@inline isdone(::ProductIterator{Tuple{}}, states) = true
+#@ base/iterators.jl:207-207
+enumerate(iter) = Enumerate(iter)
 
-#@ base/iterators.jl:1215-1215
-@inline isdone(P::ProductIterator, states) = _pisdone(P.iterators, states)
+#@ base/iterators.jl:209-209
+length(e::Enumerate) = length(e.itr)
 
-#@ base/iterators.jl:1217-1217
-@inline _piterate() = ()
+#@ base/iterators.jl:210-210
+size(e::Enumerate) = size(e.itr)
 
-#@ base/iterators.jl:1218-1226 signature
-function _piterate(iter1, rest...)
-    Core._unheld_body()
+#@ base/iterators.jl:211-216
+@propagate_inbounds function iterate(e::Enumerate, state=(1,))
+    i, rest = state[1], tail(state)
+    n = iterate(e.itr, rest...)
+    n === nothing && return n
+    (i, n[1]), (i+1, n[2])
 end
 
-#@ base/iterators.jl:1227-1232
-@inline function iterate(P::ProductIterator)
-    isdone(P) === true && return nothing
-    next = _piterate(P.iterators...)
-    next === nothing && return nothing
-    return (Base.map(x -> x[1], next), next)
+#@ base/iterators.jl:217-217
+last(e::Enumerate) = (length(e.itr), last(e.itr))
+
+#@ base/iterators.jl:219-219
+eltype(::Type{Enumerate{I}}) where {I} = TupleOrBottom(Int, eltype(I))
+
+#@ base/iterators.jl:221-221
+IteratorSize(::Type{Enumerate{I}}) where {I} = IteratorSize(I)
+
+#@ base/iterators.jl:222-222
+IteratorEltype(::Type{Enumerate{I}}) where {I} = IteratorEltype(I)
+
+#@ base/iterators.jl:281-281
+pairs(::IndexLinear,    A::AbstractArray) = Pairs(A, LinearIndices(A))
+
+#@ base/iterators.jl:285-285
+pairs(tuple::Tuple) = Pairs{Int}(tuple, keys(tuple))
+
+#@ base/iterators.jl:288-288
+pairs(A::AbstractVector) = pairs(IndexLinear(), A)
+
+#@ base/iterators.jl:291-291
+pairs(::IndexCartesian, A::AbstractArray) = Pairs(A, Base.CartesianIndices(axes(A)))
+
+#@ base/iterators.jl:292-292
+pairs(A::AbstractArray)  = pairs(IndexCartesian(), A)
+
+#@ base/iterators.jl:336-338
+struct Zip{Is<:Tuple}
+    is::Is
 end
 
-#@ base/iterators.jl:1234-1234
-@inline _piterate1(::Tuple{}, ::Tuple{}) = nothing
+#@ base/iterators.jl:379-379
+zip(a...) = Zip(a)
 
-#@ base/iterators.jl:1235-1248
-@inline function _piterate1(iters, states)
-    iter1 = first(iters)
-    state1, restnext... = states
-    next = iterate(iter1, state1[2])
-    if next === nothing
-        isdone(iter1) === true && return nothing
-        restnext = _piterate1(tail(iters), restnext)
-        restnext === nothing && return nothing
-        next = iterate(iter1)
-        next === nothing && return nothing
+#@ base/iterators.jl:380-384
+function length(z::Zip)
+    n = _zip_min_length(z.is)
+    n === nothing && throw(ArgumentError("iterator is of undefined length"))
+    return n
+end
+
+#@ base/iterators.jl:385-393
+function _zip_min_length(is)
+    i = is[1]
+    n = _zip_min_length(tail(is))
+    if IteratorSize(i) isa IsInfinite
+        return n
+    else
+        return n === nothing ? length(i) : min(n, length(i))
     end
-    next = Pair{fieldtype(typeof(state1), 1), typeof(next[2])}(next[1], next[2])
-    return (next, restnext...)
 end
 
-#@ base/iterators.jl:1249-1254
-@inline function iterate(P::ProductIterator, states)
-    isdone(P, states) === true && return nothing
-    next = _piterate1(P.iterators, states)
-    next === nothing && return nothing
-    return (Base.map(x -> x[1], next), next)
-end
+#@ base/iterators.jl:394-394
+_zip_min_length(is::Tuple{}) = nothing
 
-#@ base/iterators.jl:1257-1257
-last(p::ProductIterator) = Base.map(last, p.iterators)
-
-#@ base/iterators.jl:1258-1258
-intersect(a::ProductIterator, b::ProductIterator) = ProductIterator(intersect.(a.iterators, b.iterators))
-
-#@ base/iterators.jl:1262-1264
-struct Flatten{I}
-    it::I
-end
-
-#@ base/iterators.jl:1292-1292
-flatten(itr) = Flatten(itr)
-
-#@ base/iterators.jl:1294-1294
-eltype(::Type{Flatten{I}}) where {I} = eltype(eltype(I))
-
-#@ base/iterators.jl:1299-1301
-function eltype(::Type{Flatten{I}}) where {N, I<:Tuple{Vararg{Any, N}}}
-    afoldl((T, i) -> promote_typejoin(T, eltype(i)), Union{}, ntuple(n -> fieldtype(I, n), N)...)
-end
-
-#@ base/iterators.jl:1302-1304
-function eltype(::Type{Flatten{I}}) where {I<:NamedTuple}
-    afoldl((T, i) -> promote_typejoin(T, eltype(i)), Union{}, fieldtypes(I)...)
-end
-
-#@ base/iterators.jl:1306-1306
-IteratorEltype(::Type{Flatten{I}}) where {I} = _flatteneltype(I, IteratorEltype(I))
-
-#@ base/iterators.jl:1307-1307
-IteratorEltype(::Type{Flatten{Tuple{}}}) = IteratorEltype(Tuple{})
-
-#@ base/iterators.jl:1308-1308
-_flatteneltype(I, ::HasEltype) = IteratorEltype(eltype(I))
-
-#@ base/iterators.jl:1309-1309
-_flatteneltype(I, et) = EltypeUnknown()
-
-#@ base/iterators.jl:1317-1317
-flatten_iteratorsize(a, b) = SizeUnknown()
-
-#@ base/iterators.jl:1319-1319
-_flatten_iteratorsize(sz, ::EltypeUnknown, I) = SizeUnknown()
-
-#@ base/iterators.jl:1320-1320
-_flatten_iteratorsize(sz, ::HasEltype, I) = flatten_iteratorsize(sz, eltype(I))
-
-#@ base/iterators.jl:1321-1321
-_flatten_iteratorsize(sz, ::HasEltype, ::Type{Tuple{}}) = HasLength()
-
-#@ base/iterators.jl:1323-1323
-IteratorSize(::Type{Flatten{I}}) where {I} = _flatten_iteratorsize(IteratorSize(I), IteratorEltype(I), I)
-
-#@ base/iterators.jl:1325-1325
-flatten_length(f, T::Type{Union{}}) = 0
-
-#@ base/iterators.jl:1326-1326
-flatten_length(f, ::Type{Union{}}, slurp...) = throw(MethodError(flatten_length, (f, Union{}, slurp...)))
-
-#@ base/iterators.jl:1327-1329
-function flatten_length(f, T::Type{<:NTuple{N,Any}}) where {N}
-    return checked_mul(N, length(f.it))
-end
-
-#@ base/iterators.jl:1330-1330
-flatten_length(f, ::Type{<:Number}) = length(f.it)
-
-#@ base/iterators.jl:1331-1332
-flatten_length(f, T) = throw(ArgumentError(
-    "Iterates of the argument to Flatten are not known to have constant length"))
-
-#@ base/iterators.jl:1333-1333
-length(f::Flatten{I}) where {I} = flatten_length(f, eltype(I))
-
-#@ base/iterators.jl:1334-1334
-length(f::Flatten{Tuple{}}) = 0
-
-#@ base/iterators.jl:1336-1353
-@propagate_inbounds function iterate(fl::Flatten)
-    it_result = iterate(fl.it)
-    it_result === nothing && return nothing
-
-    inner_iterator, next_outer_state = it_result
-    inner_it_result = iterate(inner_iterator)
-
-    while inner_it_result === nothing
-        it_result = iterate(fl.it, next_outer_state)
-        it_result === nothing && return nothing
-
-        inner_iterator, next_outer_state = it_result
-        inner_it_result = iterate(inner_iterator)
+#@ base/iterators.jl:401-410
+function _zip_lengths_finite_equal(is)
+    i = is[1]
+    if IteratorSize(i) isa Union{IsInfinite, SizeUnknown}
+        return (false, nothing)
+    else
+        m = length(i)
+        b, n = _zip_lengths_finite_equal(tail(is))
+        return (b && (n === nothing || n == m), m)
     end
-
-    item, next_inner_state = inner_it_result
-    return item, (next_outer_state, inner_iterator, next_inner_state)
 end
 
-#@ base/iterators.jl:1355-1378
-@propagate_inbounds function iterate(fl::Flatten, state)
-    next_outer_state, inner_iterator, next_inner_state = state
+#@ base/iterators.jl:411-411
+_zip_lengths_finite_equal(is::Tuple{}) = (true, nothing)
 
-    # try to advance the inner iterator
-    inner_it_result = iterate(inner_iterator, next_inner_state)
-    if inner_it_result !== nothing
-        item, next_inner_state = inner_it_result
-        return item, (next_outer_state, inner_iterator, next_inner_state)
+#@ base/iterators.jl:412-412
+size(z::Zip) = _promote_tuple_shape(Base.map(size, z.is)...)
+
+#@ base/iterators.jl:413-413
+axes(z::Zip) = _promote_tuple_shape(Base.map(axes, z.is)...)
+
+#@ base/iterators.jl:414-414
+_promote_tuple_shape((a,)::Tuple{OneTo}, (b,)::Tuple{OneTo}) = (intersect(a, b),)
+
+#@ base/iterators.jl:415-415
+_promote_tuple_shape((m,)::Tuple{Integer}, (n,)::Tuple{Integer}) = (min(m, n),)
+
+#@ base/iterators.jl:416-416
+_promote_tuple_shape(a, b) = promote_shape(a, b)
+
+#@ base/iterators.jl:417-417
+_promote_tuple_shape(a, b...) = _promote_tuple_shape(a, _promote_tuple_shape(b...))
+
+#@ base/iterators.jl:418-418
+_promote_tuple_shape(a) = a
+
+#@ base/iterators.jl:425-425
+eltype(::Type{Zip{Is}}) where {N, Is<:Tuple{Vararg{Any, N}}} = TupleOrBottom(ntuple(n -> eltype(fieldtype(Is, n)), N)...)
+
+#@ base/iterators.jl:430-430
+@inline isdone(z::Zip) = _zip_any_isdone(z.is, Base.map(_ -> (), z.is))
+
+#@ base/iterators.jl:431-431
+@inline isdone(z::Zip, ss) = _zip_any_isdone(z.is, Base.map(tuple, ss))
+
+#@ base/iterators.jl:433-437
+@inline function _zip_any_isdone(is::Tuple, ss::Tuple)
+    d1 = isdone(is[1], ss[1]...)
+    d1 === true && return true
+    return d1 | _zip_any_isdone(tail(is), tail(ss))
+end
+
+#@ base/iterators.jl:438-438
+@inline _zip_any_isdone(::Tuple{}, ::Tuple{}) = false
+
+#@ base/iterators.jl:440-440
+@propagate_inbounds iterate(z::Zip) = _zip_iterate_all(z.is, Base.map(_ -> (), z.is))
+
+#@ base/iterators.jl:441-441
+@propagate_inbounds iterate(z::Zip, ss) = _zip_iterate_all(z.is, Base.map(tuple, ss))
+
+#@ base/iterators.jl:448-460
+@propagate_inbounds function _zip_iterate_all(is, ss)
+    d, ds = _zip_isdone(is, ss)
+    d && return nothing
+    if _zip_all_missing(ds)
+        xs = _zip_iterate_in_order(is, ss)
+    else
+        xs1 = _zip_iterate_unknown(is, ss, ds)
+        xs1 === nothing && return nothing
+        xs = _zip_iterate_rest(is, ss, xs1)
     end
+    xs === nothing && return nothing
+    return (Base.map(first, xs), Base.map(last, xs))
+end
 
-    # advance the outer iterator
-    while true
-        outer_it_result = iterate(fl.it, next_outer_state)
-        outer_it_result === nothing && return nothing
+#@ base/iterators.jl:462-462
+_zip_all_missing(ds::Tuple) = ds[1] === missing && _zip_all_missing(tail(ds))
 
-        inner_iterator, next_outer_state = outer_it_result
-        inner_it_result = iterate(inner_iterator)
+#@ base/iterators.jl:463-463
+_zip_all_missing(::Tuple{}) = true
 
-        if inner_it_result !== nothing
-            item, next_inner_state = inner_it_result
-            return item, (next_outer_state, inner_iterator, next_inner_state)
+#@ base/iterators.jl:465-471
+@propagate_inbounds function _zip_iterate_in_order(is::Tuple, ss::Tuple)
+    x = iterate(is[1], ss[1]...)
+    x === nothing && return nothing
+    y = _zip_iterate_in_order(tail(is), tail(ss))
+    y === nothing && return nothing
+    return (x, y...)
+end
+
+#@ base/iterators.jl:472-472
+_zip_iterate_in_order(::Tuple{}, ::Tuple{}) = ()
+
+#@ base/iterators.jl:474-474
+struct _ZipSkip end
+
+#@ base/iterators.jl:478-484
+@propagate_inbounds function _zip_iterate_unknown(is::Tuple, ss::Tuple, ds::Tuple)
+    x = ds[1] === missing ? iterate(is[1], ss[1]...) : _ZipSkip()
+    x === nothing && return nothing
+    y = _zip_iterate_unknown(tail(is), tail(ss), tail(ds))
+    y === nothing && return nothing
+    return (x, y)
+end
+
+#@ base/iterators.jl:485-485
+_zip_iterate_unknown(::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
+
+#@ base/iterators.jl:487-493
+@propagate_inbounds function _zip_iterate_rest(is::Tuple, ss::Tuple, xs::Tuple)
+    x = xs[1] isa _ZipSkip ? iterate(is[1], ss[1]...) : xs[1]
+    x === nothing && return nothing
+    y = _zip_iterate_rest(tail(is), tail(ss), xs[2])
+    y === nothing && return nothing
+    return (x, y...)
+end
+
+#@ base/iterators.jl:494-494
+_zip_iterate_rest(::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
+
+#@ base/iterators.jl:496-500
+function _zip_isdone(is::Tuple, ss::Tuple)
+    d = isdone(is[1], ss[1]...)
+    d´, ds = _zip_isdone(tail(is), tail(ss))
+    return (d === true || d´, (d, ds...))
+end
+
+#@ base/iterators.jl:501-501
+_zip_isdone(::Tuple{}, ::Tuple{}) = (false, ())
+
+#@ base/iterators.jl:503-503
+IteratorSize(::Type{Zip{Is}}) where {N, Is<:Tuple{Vararg{Any, N}}} = zip_iteratorsize(ntuple(n -> IteratorSize(fieldtype(Is, n)), N)...)
+
+#@ base/iterators.jl:504-504
+IteratorEltype(::Type{Zip{Is}}) where {N, Is<:Tuple{Vararg{Any, N}}} = zip_iteratoreltype(ntuple(n -> IteratorEltype(fieldtype(Is, n)), N)...)
+
+#@ base/iterators.jl:506-506
+zip_iteratorsize() = IsInfinite()
+
+#@ base/iterators.jl:507-507
+zip_iteratorsize(I) = I
+
+#@ base/iterators.jl:508-508
+zip_iteratorsize(a, b) = and_iteratorsize(a,b) # as `and_iteratorsize` but inherit `Union{HasLength,IsInfinite}` of the shorter iterator
+
+#@ base/iterators.jl:509-509
+zip_iteratorsize(::HasLength, ::IsInfinite) = HasLength()
+
+#@ base/iterators.jl:510-510
+zip_iteratorsize(::HasShape, ::IsInfinite) = HasLength()
+
+#@ base/iterators.jl:511-511
+zip_iteratorsize(a::IsInfinite, b) = zip_iteratorsize(b,a)
+
+#@ base/iterators.jl:512-512
+zip_iteratorsize(a::IsInfinite, b::IsInfinite) = IsInfinite()
+
+#@ base/iterators.jl:513-513
+zip_iteratorsize(a, b, tail...) = zip_iteratorsize(a, zip_iteratorsize(b, tail...))
+
+#@ base/iterators.jl:515-515
+zip_iteratoreltype() = HasEltype()
+
+#@ base/iterators.jl:516-516
+zip_iteratoreltype(a) = a
+
+#@ base/iterators.jl:517-517
+zip_iteratoreltype(a, tail...) = and_iteratoreltype(a, zip_iteratoreltype(tail...))
+
+#@ base/iterators.jl:519-519
+last(z::Zip) = nth(z, length(z))
+
+#@ base/iterators.jl:530-533
+struct Filter{F,I}
+    flt::F
+    itr::I
+end
+
+#@ base/iterators.jl:578-592
+function iterate(f::Filter, state...)
+    y = iterate(f.itr, state...)
+    while y !== nothing
+        v, s = y
+        if f.flt(v)
+            if y isa Tuple{Any,Any}
+                return (v, s) # incorporate type information that may be improved by user-provided `f.flt`
+            else
+                return y
+            end
         end
+        y = iterate(f.itr, s)
     end
+    nothing
 end
 
-#@ base/iterators.jl:1381-1381
-last(f::Flatten) = first(reverse(f))
+#@ base/iterators.jl:594-594
+eltype(::Type{Filter{F,I}}) where {F,I} = eltype(I)
 
-#@ base/iterators.jl:1422-1422
-flatmap(f, c...) = flatten(map(f, c...))
+#@ base/iterators.jl:595-595
+IteratorEltype(::Type{Filter{F,I}}) where {F,I} = IteratorEltype(I)
 
-#@ base/iterators.jl:1442-1445
-struct PartitionIterator{T}
-    c::T
-    n::Int
+#@ base/iterators.jl:596-596
+IteratorSize(::Type{<:Filter}) = SizeUnknown()
+
+#@ base/iterators.jl:599-599
+last(f::Filter) = first(reverse(f))
+
+#@ base/iterators.jl:603-607
+struct Accumulate{F,I,T}
+    f::F
+    itr::I
+    init::T
 end
-
-#@ base/iterators.jl:1447-1447
-PartitionIterator(A::AbstractArray, n::Int) = PartitionIterator(Base.vec(A), n)
-
-#@ base/iterators.jl:1448-1448
-PartitionIterator(v::AbstractVector, n::Int) = PartitionIterator{typeof(v)}(v, n)
-
-#@ base/iterators.jl:1450-1450
-eltype(::Type{PartitionIterator{T}}) where {T} = Vector{eltype(T)}
-
-#@ base/iterators.jl:1452-1452
-eltype(::Type{PartitionIterator{T}}) where {T<:AbstractArray} = AbstractVector{eltype(T)}
-
-#@ base/iterators.jl:1454-1454
-eltype(::Type{PartitionIterator{T}}) where {T<:Vector} = Base.SubArray{eltype(T), 1, T, Tuple{UnitRange{Int}}, true}
-
-#@ base/iterators.jl:1456-1456
-IteratorEltype(::Type{PartitionIterator{T}}) where {T} = IteratorEltype(T)
-
-#@ base/iterators.jl:1457-1457
-IteratorEltype(::Type{PartitionIterator{T}}) where {T<:AbstractArray} = EltypeUnknown()
-
-#@ base/iterators.jl:1458-1458
-IteratorEltype(::Type{PartitionIterator{T}}) where {T<:Vector} = IteratorEltype(T)
-
-#@ base/iterators.jl:1460-1460
-partition_iteratorsize(::HasShape) = HasLength()
-
-#@ base/iterators.jl:1461-1461
-partition_iteratorsize(isz) = isz
-
-#@ base/iterators.jl:1462-1464
-function IteratorSize(::Type{PartitionIterator{T}}) where {T}
-    partition_iteratorsize(IteratorSize(T))
-end
-
-#@ base/iterators.jl:1466-1469
-function length(itr::PartitionIterator)
-    l = length(itr.c)
-    return cld(l, itr.n)
-end
-
-#@ base/iterators.jl:1483-1483
-struct IterationCutShort; end

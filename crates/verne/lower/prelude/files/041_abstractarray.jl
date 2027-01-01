@@ -1,283 +1,325 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/abstractarray.jl:892-892
-empty(a::AbstractVector{T}, ::Type{U}=T) where {T,U} = similar(a, U, 0)
+#@ base/abstractarray.jl:16-16
+convert(::Type{T}, a::T) where {T<:AbstractArray} = a
 
-#@ base/abstractarray.jl:895-895
-emptymutable(a::AbstractVector{T}, ::Type{U}=T) where {T,U} = Vector{U}()
+#@ base/abstractarray.jl:17-17
+convert(::Type{AbstractArray{T}}, a::AbstractArray) where {T} = AbstractArray{T}(a)::AbstractArray{T}
 
-#@ base/abstractarray.jl:896-896
-emptymutable(itr, ::Type{U}) where {U} = Vector{U}()
+#@ base/abstractarray.jl:18-18
+convert(::Type{AbstractArray{T,N}}, a::AbstractArray{<:Any,N}) where {T,N} = AbstractArray{T,N}(a)::AbstractArray{T,N}
 
-#@ base/abstractarray.jl:920-927
-function copy!(dst::AbstractVector, src::AbstractVector)
-    firstindex(dst) == firstindex(src) || throw(ArgumentError(
-        "vectors must have the same offset for copy! (consider using `copyto!`)"))
-    if length(dst) != length(src)
-        resize!(dst, length(src))
-    end
-    copyto!(dst, src)
+#@ base/abstractarray.jl:42-46
+function size(t::AbstractArray, dim)
+    d = Int(dim)::Int
+    s = size(t)
+    d <= length(s) ? s[d] : 1
 end
 
-#@ base/abstractarray.jl:929-933
-function copy!(dst::AbstractArray, src::AbstractArray)
-    axes(dst) == axes(src) || throw(ArgumentError(
-        "arrays must have the same axes for copy! (consider using `copyto!`)"))
-    copyto!(dst, src)
+#@ base/abstractarray.jl:79-82
+function axes(A::AbstractArray{T,N}, d) where {T,N}
+    @inline
+    d::Integer <= N ? axes(A)[d] : OneTo(1)
 end
 
-#@ base/abstractarray.jl:941-951
-function copyto!(dest::AbstractArray, src)
-    destiter = eachindex(dest)
-    y = iterate(destiter)
-    for x in src
-        y === nothing &&
-            throw(ArgumentError("destination has fewer elements than required"))
-        dest[y[1]] = x
-        y = iterate(destiter, y[2])
-    end
-    return dest
+#@ base/abstractarray.jl:100-103
+function axes(A)
+    @inline
+    map(unchecked_oneto, size(A))
 end
 
-#@ base/abstractarray.jl:953-971
-function copyto!(dest::AbstractArray, dstart::Integer, src)
-    i = Int(dstart)
-    if haslength(src) && length(dest) > 0
-        n = length(src)
-        n == 0 && return dest
-        @boundscheck checkbounds(dest, i)
-        @boundscheck n <= lastindex(dest) - i + 1 || throw_boundserror(dest, i)
-        for x in src
-            @inbounds dest[i] = x
-            i += 1
-        end
-    else
-        for x in src
-            dest[i] = x
-            i += 1
-        end
-    end
-    return dest
+#@ base/abstractarray.jl:114-114
+has_offset_axes() = false
+
+#@ base/abstractarray.jl:115-115
+has_offset_axes(A) = _any_tuple(x->Int(first(x))::Int != 1, false, axes(A)...)
+
+#@ base/abstractarray.jl:116-116
+has_offset_axes(A::AbstractVector) = Int(firstindex(A))::Int != 1 # improve performance of a common case (ranges)
+
+#@ base/abstractarray.jl:117-117
+has_offset_axes(::Colon) = false
+
+#@ base/abstractarray.jl:118-118
+has_offset_axes(::Array) = false
+
+#@ base/abstractarray.jl:122-122
+has_offset_axes(A, As...) = has_offset_axes(A) || has_offset_axes(As...)
+
+#@ base/abstractarray.jl:135-135
+require_one_based_indexing(A...) = !has_offset_axes(A...) || throw(ArgumentError("offset arrays are not supported but got an array with index other than 1"))
+
+#@ base/abstractarray.jl:140-140
+axes1(A::AbstractArray{<:Any,0}) = OneTo(1)
+
+#@ base/abstractarray.jl:141-141
+axes1(A::AbstractArray) = (@inline; axes(A)[1])
+
+#@ base/abstractarray.jl:142-142
+axes1(iter) = oneto(length(iter))
+
+#@ base/abstractarray.jl:169-169
+keys(a::AbstractArray) = CartesianIndices(axes(a))
+
+#@ base/abstractarray.jl:170-170
+keys(a::AbstractVector) = LinearIndices(a)
+
+#@ base/abstractarray.jl:192-192
+keytype(a::AbstractArray) = keytype(typeof(a))
+
+#@ base/abstractarray.jl:193-193
+keytype(::Type{Union{}}, slurp...) = eltype(Union{})
+
+#@ base/abstractarray.jl:195-195
+keytype(A::Type{<:AbstractArray}) = CartesianIndex{ndims(A)}
+
+#@ base/abstractarray.jl:196-196
+keytype(A::Type{<:AbstractVector}) = Int
+
+#@ base/abstractarray.jl:198-198
+valtype(a::AbstractArray) = valtype(typeof(a))
+
+#@ base/abstractarray.jl:199-199
+valtype(::Type{Union{}}, slurp...) = eltype(Union{})
+
+#@ base/abstractarray.jl:217-217
+valtype(A::Type{<:AbstractArray}) = eltype(A)
+
+#@ base/abstractarray.jl:219-219
+prevind(::AbstractArray, i::Integer) = Int(i)-1
+
+#@ base/abstractarray.jl:220-220
+nextind(::AbstractArray, i::Integer) = Int(i)+1
+
+#@ base/abstractarray.jl:243-243
+eltype(::Type) = Any
+
+#@ base/abstractarray.jl:244-244
+eltype(::Type{Bottom}, slurp...) = throw(ArgumentError("Union{} does not have elements"))
+
+#@ base/abstractarray.jl:245-245
+eltype(x) = eltype(typeof(x))
+
+#@ base/abstractarray.jl:246-246
+eltype(::Type{<:AbstractArray{E}}) where {E} = @isdefined(E) ? E : Any
+
+#@ base/abstractarray.jl:261-261
+elsize(A::AbstractArray) = elsize(typeof(A))
+
+#@ base/abstractarray.jl:278-278
+ndims(::AbstractArray{T,N}) where {T,N} = N::Int
+
+#@ base/abstractarray.jl:279-279
+ndims(::Type{<:AbstractArray{<:Any,N}}) where {N} = N::Int
+
+#@ base/abstractarray.jl:280-280
+ndims(::Type{Union{}}, slurp...) = throw(ArgumentError("Union{} does not have elements"))
+
+#@ base/abstractarray.jl:322-322
+eachindex(itrs...) = keys(itrs...)
+
+#@ base/abstractarray.jl:325-325
+eachindex(A::AbstractVector) = (@inline(); axes1(A))
+
+#@ base/abstractarray.jl:329-329
+_join_comma_and(indsA, indsB) = LazyString(indsA, " and ", indsB)
+
+#@ base/abstractarray.jl:330-330
+_join_comma_and(indsA, indsB, indsC...) = LazyString(indsA, ", ", _join_comma_and(indsB, indsC...))
+
+#@ base/abstractarray.jl:331-335
+@noinline function throw_eachindex_mismatch_indices(indices_str, indsA, indsBs::Vararg{Any,N}) where {N}
+    throw(DimensionMismatch(
+            LazyString("all inputs to eachindex must have the same ", indices_str, ", got ",
+                _join_comma_and(indsA, indsBs...))))
 end
 
-#@ base/abstractarray.jl:974-1000
-function copyto!(dest::AbstractArray, dstart::Integer, src, sstart::Integer)
-    if (sstart < 1)
-        throw(ArgumentError(LazyString("source start offset (",sstart,") is < 1")))
-    end
-    y = iterate(src)
-    for j = 1:(sstart-1)
-        if y === nothing
-            throw(ArgumentError(LazyString(
-                "source has fewer elements than required, ",
-                "expected at least ", sstart,", got ", j-1)))
-        end
-        y = iterate(src, y[2])
-    end
-    if y === nothing
-        throw(ArgumentError(LazyString(
-            "source has fewer elements than required, ",
-            "expected at least ",sstart," got ", sstart-1)))
-    end
-    i = Int(dstart)
-    while y !== nothing
-        val, st = y
-        dest[i] = val
-        i += 1
-        y = iterate(src, st)
-    end
-    return dest
+#@ base/abstractarray.jl:384-384
+eachindex(A::AbstractArray) = (@inline(); eachindex(IndexStyle(A), A))
+
+#@ base/abstractarray.jl:386-389
+function eachindex(A::AbstractArray, B::AbstractArray)
+    @inline
+    eachindex(IndexStyle(A,B), A, B)
 end
 
-#@ base/abstractarray.jl:1003-1037
-function copyto!(dest::AbstractArray, dstart::Integer, src, sstart::Integer, n::Integer)
-    n < 0 && throw(ArgumentError(LazyString("tried to copy n=",n,
-        ", elements, but n should be non-negative")))
-    n == 0 && return dest
-    inds = LinearIndices(dest)
-    sstart < 1 && throw(ArgumentError(LazyString("source start offset (",
-        sstart,") is < 1")))
-    (dstart ∈ inds && n <= last(inds) - dstart + 1) || throw_boundserror(dest, dstart)
-    dstart = Int(dstart)
-    n = Int(n)
-    dmax = dstart + n - 1
-    y = iterate(src)
-    for j = 1:(sstart-1)
-        if y === nothing
-            throw(ArgumentError(LazyString(
-                "source has fewer elements than required, ",
-                "expected at least ",sstart,", got ",j-1)))
-        end
-        y = iterate(src, y[2])
+#@ base/abstractarray.jl:390-393
+function eachindex(A::AbstractArray, B::AbstractArray...)
+    @inline
+    eachindex(IndexStyle(A,B...), A, B...)
+end
+
+#@ base/abstractarray.jl:394-394
+eachindex(::IndexLinear, A::Union{Array, Memory}) = unchecked_oneto(length(A))
+
+#@ base/abstractarray.jl:395-395
+eachindex(::IndexLinear, A::AbstractArray) = (@inline; oneto(length(A)))
+
+#@ base/abstractarray.jl:396-396
+eachindex(::IndexLinear, A::AbstractVector) = (@inline; axes1(A))
+
+#@ base/abstractarray.jl:397-404
+function eachindex(::IndexLinear, A::AbstractArray, B::AbstractArray...)
+    @inline
+    indsA = eachindex(IndexLinear(), A)
+    indsBs = map(X -> eachindex(IndexLinear(), X), B)
+    all(==(indsA), indsBs) ||
+        throw_eachindex_mismatch_indices("indices", indsA, indsBs...)
+    indsA
+end
+
+#@ base/abstractarray.jl:407-407
+keys(s::IndexStyle, A::AbstractArray, B::AbstractArray...) = eachindex(s, A, B...)
+
+#@ base/abstractarray.jl:429-429
+lastindex(a::AbstractArray) = (@inline; last(eachindex(IndexLinear(), a)))
+
+#@ base/abstractarray.jl:430-430
+lastindex(a, d) = (@inline; last(axes(a, d)))
+
+#@ base/abstractarray.jl:452-452
+firstindex(a::AbstractArray) = (@inline; first(eachindex(IndexLinear(), a)))
+
+#@ base/abstractarray.jl:453-453
+firstindex(a, d) = (@inline; first(axes(a, d)))
+
+#@ base/abstractarray.jl:455-455
+@propagate_inbounds first(a::AbstractArray) = a[first(eachindex(a))]
+
+#@ base/abstractarray.jl:505-505
+first(itr, n::Integer) = collect(Iterators.take(itr, n))
+
+#@ base/abstractarray.jl:507-510
+function first(v::AbstractVector, n::Integer)
+    n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
+    v[range(begin, length=min(n, checked_length(v)))]
+end
+
+#@ base/abstractarray.jl:530-530
+last(a) = a[end]
+
+#@ base/abstractarray.jl:555-555
+last(itr, n::Integer) = reverse!(collect(Iterators.take(Iterators.reverse(itr), n)))
+
+#@ base/abstractarray.jl:557-560
+function last(v::AbstractVector, n::Integer)
+    n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
+    v[range(stop=lastindex(v), length=min(n, checked_length(v)))]
+end
+
+#@ base/abstractarray.jl:577-577
+function strides end
+
+#@ base/abstractarray.jl:597-607
+function stride(A::AbstractArray, k::Integer)
+    st = strides(A)
+    k ≤ ndims(A) && return st[k]
+    ndims(A) == 0 && return 1
+    sz = size(A)
+    s = st[1] * sz[1]
+    for i in 2:ndims(A)
+        s += st[i] * sz[i]
     end
-    if y === nothing
-        throw(ArgumentError(LazyString(
-            "source has fewer elements than required, ",
-            "expected at least ",sstart," got ", sstart-1)))
+    return s
+end
+
+#@ base/abstractarray.jl:609-609
+@inline size_to_strides(s, d, sz...) = (s, size_to_strides(s * d, sz...)...)
+
+#@ base/abstractarray.jl:610-610
+size_to_strides(s, d) = (s,)
+
+#@ base/abstractarray.jl:611-611
+size_to_strides(s) = ()
+
+#@ base/abstractarray.jl:613-616
+function isstored(A::AbstractArray{<:Any,N}, I::Vararg{Integer,N}) where {N}
+    @boundscheck checkbounds(A, I...)
+    return true
+end
+
+#@ base/abstractarray.jl:619-625
+function trailingsize(A, n)
+    s = 1
+    for i=n:ndims(A)
+        s *= size(A,i)
     end
-    val, st = y
-    i = dstart
-    @inbounds dest[i] = val
-    for val in Iterators.take(Iterators.rest(src, st), n-1)
-        i += 1
-        @inbounds dest[i] = val
+    return s
+end
+
+#@ base/abstractarray.jl:626-632
+function trailingsize(inds::Indices, n)
+    s = 1
+    for i=n:length(inds)
+        s *= length(inds[i])
     end
-    i < dmax && throw(BoundsError(dest, i))
-    return dest
+    return s
 end
 
-#@ base/abstractarray.jl:1072-1080
-function copyto!(dest::AbstractArray, src::AbstractArray)
-    isempty(src) && return dest
-    src′ = unalias(dest, src)
-    if dest isa BitArray
-        # avoid ambiguities with other copyto!(::AbstractArray, ::SourceArray) methods
-        return _copyto_bitarray!(dest, src′)
+#@ base/abstractarray.jl:634-637
+function trailingsize(inds::Indices)
+    @inline
+    prod(map(length, inds))
+end
+
+#@ base/abstractarray.jl:682-685
+function checkbounds(::Type{Bool}, A::AbstractArray, I...)
+    @inline
+    checkbounds_indices(Bool, axes(A), I)
+end
+
+#@ base/abstractarray.jl:690-693
+function checkbounds(::Type{Bool}, A::AbstractArray, i)
+    @inline
+    return checkindex(Bool, eachindex(IndexLinear(), A), i)
+end
+
+#@ base/abstractarray.jl:722-726
+function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{Any, Vararg})
+    @inline
+    return checkindex(Bool, get(inds, 1, OneTo(1)), I[1])::Bool &
+        checkbounds_indices(Bool, safe_tail(inds), tail(I))
+end
+
+#@ base/abstractarray.jl:728-728
+checkbounds_indices(::Type{Bool}, inds::Tuple, ::Tuple{}) = (@inline; all(x->length(x)==1, inds))
+
+#@ base/abstractarray.jl:750-750
+checkindex(::Type{Bool}, inds, i) = throw(ArgumentError(LazyString("unable to check bounds for indices of type ", typeof(i))))
+
+#@ base/abstractarray.jl:751-751
+checkindex(::Type{Bool}, inds::AbstractUnitRange, i::Real) = (first(inds) <= i) & (i <= last(inds))
+
+#@ base/abstractarray.jl:752-752
+checkindex(::Type{Bool}, inds::IdentityUnitRange, i::Real) = checkindex(Bool, inds.indices, i)
+
+#@ base/abstractarray.jl:753-753
+checkindex(::Type{Bool}, inds::OneTo{T}, i::T) where {T<:BitInteger} = unsigned(i -% one(i)) < unsigned(last(inds))
+
+#@ base/abstractarray.jl:754-754
+checkindex(::Type{Bool}, inds::AbstractUnitRange, ::Colon) = true
+
+#@ base/abstractarray.jl:755-755
+checkindex(::Type{Bool}, inds::AbstractUnitRange, ::Slice) = true
+
+#@ base/abstractarray.jl:756-757
+checkindex(::Type{Bool}, inds::AbstractUnitRange, i::AbstractRange) =
+    isempty(i) | (checkindex(Bool, inds, first(i)) & checkindex(Bool, inds, last(i)))
+
+#@ base/abstractarray.jl:759-760
+checkindex(::Type{Bool}, inds::AbstractUnitRange, i::LinearIndices) =
+    isempty(i) | (checkindex(Bool, inds, first(i)) & checkindex(Bool, inds, last(i)))
+
+#@ base/abstractarray.jl:762-769
+function checkindex(::Type{Bool}, inds, I::AbstractArray)
+    @inline
+    b = true
+    for i in I
+        b &= checkindex(Bool, inds, i)
     end
-    copyto_unaliased!(IndexStyle(dest), dest, IndexStyle(src′), src′)
+    b
 end
 
-#@ base/abstractarray.jl:1082-1086
-function copyto!(deststyle::IndexStyle, dest::AbstractArray, srcstyle::IndexStyle, src::AbstractArray)
-    isempty(src) && return dest
-    src′ = unalias(dest, src)
-    copyto_unaliased!(deststyle, dest, srcstyle, src′)
-end
-
-#@ base/abstractarray.jl:1088-1128
-function copyto_unaliased!(deststyle::IndexStyle, dest::AbstractArray, srcstyle::IndexStyle, src::AbstractArray)
-    isempty(src) && return dest
-    destinds, srcinds = LinearIndices(dest), LinearIndices(src)
-    idf, isf = first(destinds), first(srcinds)
-    Δi = idf - isf
-    (checkbounds(Bool, destinds, isf+Δi) & checkbounds(Bool, destinds, last(srcinds)+Δi)) ||
-        throw(BoundsError(dest, srcinds))
-    if deststyle isa IndexLinear
-        if srcstyle isa IndexLinear
-            # Single-index implementation
-            @inbounds for i in srcinds
-                dest[i + Δi] = src[i]
-            end
-        else
-            # Dual-index implementation
-            i = idf - 1
-            @inbounds for a in src
-                dest[i+=1] = a
-            end
-        end
-    else
-        iterdest, itersrc = eachindex(dest), eachindex(src)
-        if iterdest == itersrc
-            # Shared-iterator implementation
-            for I in iterdest
-                @inbounds dest[I] = src[I]
-            end
-        elseif axes(dest) == axes(src)
-            # Same shape: one Cartesian iteration keeps the inner loop contiguous
-            for I in CartesianIndices(dest)
-                @inbounds dest[I] = src[I]
-            end
-        else
-            # Dual-iterator implementation
-            for (Idest, Isrc) in zip(iterdest, itersrc)
-                @inbounds dest[Idest] = src[Isrc]
-            end
-        end
-    end
-    return dest
-end
-
-#@ base/abstractarray.jl:1130-1132
-function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray)
-    copyto!(dest, dstart, src, first(LinearIndices(src)), length(src))
-end
-
-#@ base/abstractarray.jl:1134-1138
-function copyto!(dest::AbstractArray, dstart::Integer, src::AbstractArray, sstart::Integer)
-    srcinds = LinearIndices(src)
-    checkbounds(Bool, srcinds, sstart) || throw(BoundsError(src, sstart))
-    copyto!(dest, dstart, src, sstart, last(srcinds)-sstart+1)
-end
-
-#@ base/abstractarray.jl:1140-1157
-function copyto!(dest::AbstractArray, dstart::Integer,
-                 src::AbstractArray, sstart::Integer,
-                 n::Integer)
-    n == 0 && return dest
-    n < 0 && throw(ArgumentError(LazyString("tried to copy n=",
-        n," elements, but n should be non-negative")))
-    destinds, srcinds = LinearIndices(dest), LinearIndices(src)
-    (checkbounds(Bool, destinds, dstart) && n <= last(destinds) - dstart + 1) || throw_boundserror(dest, dstart)
-    (checkbounds(Bool, srcinds, sstart)  && n <= last(srcinds) - sstart + 1)  || throw_boundserror(src, sstart)
-    dstart = Int(dstart)
-    sstart = Int(sstart)
-    n = Int(n)
-    src′ = unalias(dest, src)
-    @inbounds for i = 0:n-1
-        dest[dstart+i] = src′[sstart+i]
-    end
-    return dest
-end
-
-#@ base/abstractarray.jl:1159-1162
-function copy(a::AbstractArray)
-    @_propagate_inbounds_meta
-    copymutable(a)
-end
-
-#@ base/abstractarray.jl:1164-1187
-function copyto!(B::AbstractVecOrMat{R}, ir_dest::AbstractRange{Int}, jr_dest::AbstractRange{Int},
-               A::AbstractVecOrMat{S}, ir_src::AbstractRange{Int}, jr_src::AbstractRange{Int}) where {R,S}
-    if length(ir_dest) != length(ir_src)
-        throw(ArgumentError(LazyString("source and destination must have same size (got ",
-            length(ir_src)," and ",length(ir_dest),")")))
-    end
-    if length(jr_dest) != length(jr_src)
-        throw(ArgumentError(LazyString("source and destination must have same size (got ",
-            length(jr_src)," and ",length(jr_dest),")")))
-    end
-    @boundscheck checkbounds(B, ir_dest, jr_dest)
-    @boundscheck checkbounds(A, ir_src, jr_src)
-    A′ = unalias(B, A)
-    jdest = first(jr_dest)
-    for jsrc in jr_src
-        idest = first(ir_dest)
-        for isrc in ir_src
-            @inbounds B[idest,jdest] = A′[isrc,jsrc]
-            idest += step(ir_dest)
-        end
-        jdest += step(jr_dest)
-    end
-    return B
-end
-
-#@ base/abstractarray.jl:1189-1189
-@noinline _checkaxs(axd, axs) = axd == axs || throw(DimensionMismatch("axes must agree, got $axd and $axs"))
-
-#@ base/abstractarray.jl:1191-1194
-function copyto_axcheck!(dest, src)
-    _checkaxs(axes(dest), axes(src))
-    copyto!(dest, src)
-end
-
-#@ base/abstractarray.jl:1216-1219
-function copymutable(a::AbstractArray)
-    @_propagate_inbounds_meta
-    copyto!(similar(a), a)
-end
-
-#@ base/abstractarray.jl:1220-1220
-copymutable(itr) = collect(itr)
-
-#@ base/abstractarray.jl:1221-1221
-copymutable(a::Array) = copy(a)
-
-#@ base/abstractarray.jl:1223-1223
-zero(x::AbstractArray{T}) where {T<:Number} = fill!(similar(x, typeof(zero(T))), zero(T))
-
-#@ base/abstractarray.jl:1224-1224
-zero(x::AbstractArray{S}) where {S<:Union{Missing, Number}} = fill!(similar(x, typeof(zero(S))), zero(S))
-
-#@ base/abstractarray.jl:1225-1225
-zero(x::AbstractArray) = map(zero, x)
+#@ base/abstractarray.jl:819-819
+similar(a::AbstractArray{T}) where {T}                             = similar(a, T)

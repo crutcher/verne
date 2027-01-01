@@ -59,6 +59,14 @@ extrema(r::AbstractRange) = (minimum(r), maximum(r))
 #@ base/range.jl:932-932
 copy(r::AbstractRange) = r
 
+#@ base/range.jl:937-942
+function iterate(r::Union{StepRangeLen,LinRange}, i::Integer=zero(length(r)))
+    @inline
+    i += oneunit(i)
+    length(r) < i && return nothing
+    unsafe_getindex(r, i), i
+end
+
 #@ base/range.jl:944-944
 iterate(r::OrdinalRange) = isempty(r) ? nothing : (first(r), first(r))
 
@@ -295,24 +303,6 @@ end
 #@ base/range.jl:1179-1179
 ==(r::OneTo, s::OneTo) = last(r) == last(s)
 
-#@ base/range.jl:1191-1191
-_has_length_one(r::OrdinalRange) = first(r) == last(r)
-
-#@ base/range.jl:1192-1192
-_has_length_one(r::AbstractRange) = isone(length(r))
-
-#@ base/range.jl:1194-1207
-function ==(r::AbstractRange, s::AbstractRange)
-    lr = length(r)
-    if lr != length(s)
-        return false
-    elseif iszero(lr)
-        return true
-    end
-    yr, ys = iterate(r), iterate(s)
-    while yr !== nothing
-        yr[1] == ys[1] || return false
-        yr, ys = iterate(r, yr[2]), iterate(s, ys[2])
-    end
-    return true
-end
+#@ base/range.jl:1181-1182
+==(r::T, s::T) where {T<:Union{StepRangeLen,LinRange}} =
+    (isempty(r) & isempty(s)) | ((first(r) == first(s)) & (length(r) == length(s)) & (last(r) == last(s)))

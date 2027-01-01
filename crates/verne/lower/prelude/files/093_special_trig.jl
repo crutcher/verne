@@ -1,305 +1,306 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/special/trig.jl:1217-1217
-fastabs(x::Number) = abs(x)
-
-#@ base/special/trig.jl:1218-1218
-fastabs(z::Complex) = abs(real(z)) + abs(imag(z))
-
-#@ base/special/trig.jl:1221-1221
-isinf_real(x::Real) = isinf(x)
-
-#@ base/special/trig.jl:1222-1222
-isinf_real(x::Complex) = isinf(real(x)) && isfinite(imag(x))
-
-#@ base/special/trig.jl:1223-1223
-isinf_real(x::Number) = false
-
-#@ base/special/trig.jl:1234-1234
-sinc(x::Number) = _sinc(float(x))
-
-#@ base/special/trig.jl:1235-1235
-sinc(x::Integer) = iszero(x) ? one(x) : zero(x)
-
-#@ base/special/trig.jl:1236-1236
-_sinc(x::Number) = iszero(x) ? one(x) : isinf_real(x) ? zero(x) : sinpi(x)/(pi*x)
-
-#@ base/special/trig.jl:1237-1237
-_sinc_threshold(::Type{Float64}) = 0.001
-
-#@ base/special/trig.jl:1238-1238
-_sinc_threshold(::Type{Float32}) = 0.05f0
-
-#@ base/special/trig.jl:1241-1241
-_sinc(x::Float16) = Float16(_sinc(Float32(x)))
-
-#@ base/special/trig.jl:1242-1242
-_sinc(x::ComplexF16) = ComplexF16(_sinc(ComplexF32(x)))
-
-#@ base/special/trig.jl:1254-1254
-cosc(x::Number) = _cosc(float(x))
-
-#@ base/special/trig.jl:1255-1258
-function _cosc_generic(x)
-    pi_x = pi * x
-    (pi_x*cospi(x)-sinpi(x))/(pi_x*x)
+#@ base/special/trig.jl:4-7
+struct DoubleFloat64
+    hi::Float64
+    lo::Float64
 end
 
-#@ base/special/trig.jl:1259-1281
-function _cosc(x::Number)
-    # naive cosc formula is susceptible to catastrophic
-    # cancellation error near x=0, so we use the Taylor series
-    # for small enough |x|.
-    if fastabs(x) < 0.5
-        # generic Taylor series: π ∑ (-1)^n (πx)^{2n-1}/a(n) where
-        # a(n) = (1+2n)*(2n-1)! (= OEIS A174549)
-        s = (term = -(π*x))/3
-        iszero(s) && return s  # preserve floating-point signed zero
-        π²x² = term^2
-        ε = eps(fastabs(term)) # error threshold to stop sum
-        n = 1
-        while true
-            n += 1
-            term *= π²x²/((1-2n)*(2n-2))
-            s += (δs = term/(1+2n))
-            fastabs(δs) ≤ ε && break
+#@ base/special/trig.jl:8-10
+struct DoubleFloat32
+    hi::Float64
+end
+
+#@ base/special/trig.jl:68-74 signature
+function sin_kernel(y::DoubleFloat64)
+    Core._unheld_body()
+end
+
+#@ base/special/trig.jl:75-81 signature
+function sin_kernel(y::Float64)
+    Core._unheld_body()
+end
+
+#@ base/special/trig.jl:84-84
+@inline sin_kernel(x::Float32) = sin_kernel(DoubleFloat32(x))
+
+#@ base/special/trig.jl:85-93 signature
+function sin_kernel(y::DoubleFloat32)
+    Core._unheld_body()
+end
+
+#@ base/special/trig.jl:134-141 signature
+function cos_kernel(y::DoubleFloat64)
+    Core._unheld_body()
+end
+
+#@ base/special/trig.jl:142-149 signature
+function cos_kernel(y::Float64)
+    Core._unheld_body()
+end
+
+#@ base/special/trig.jl:152-152
+cos_kernel(x::Float32) = cos_kernel(DoubleFloat32(x))
+
+#@ base/special/trig.jl:153-160 signature
+function cos_kernel(y::DoubleFloat32)
+    Core._unheld_body()
+end
+
+#@ base/special/trig.jl:174-200
+function sincos(x::T) where T<:Union{Float32, Float64}
+    if abs(x) < T(pi)/4
+        if x == zero(T)
+            return x, one(T)
         end
-        return π*s
+        return sincos_kernel(x)
+    elseif isnan(x)
+        return x, x
+    elseif isinf(x)
+        return throw_finite_domainerror(:sincos, x)
+    end
+    n, y = rem_pio2_kernel(x)
+    n = n&3
+    # calculate both kernels at the reduced y...
+    si, co = sincos_kernel(y)
+    # ... and use the same selection scheme as above: (sin, cos, -sin, -cos) for
+    # sin and (cos, -sin, -cos, sin) for cos
+    if n == 0
+        return si, co
+    elseif n == 1
+        return co, -si
+    elseif n == 2
+        return -si, -co
     else
-        return isinf_real(x) ? zero(x) : _cosc_generic(x)
+        return -co, si
     end
 end
 
-#@ base/special/trig.jl:1384-1391
-function _cosc(x::Union{Float32, Float64})
-    if x isa Float32
-        pols = _cosc_f32
-    else
-        pols = _cosc_f64
-    end
-    _cos_cardinal_eval(x, pols)
-end
+#@ base/special/trig.jl:202-202
+_sincos(x::AbstractFloat) = sincos(x)
 
-#@ base/special/trig.jl:1395-1397
-_cosc(x::ComplexF64) =
-    fastabs(x) < 0.14 ? x*evalpoly(x^2, (-3.289868133696453, 3.2469697011334144, -1.1445109447325053, 0.2091827825412384, -0.023460810354558236, 0.001781145516372852)) :
-    isinf_real(x) ? zero(x) : _cosc_generic(x)
+#@ base/special/trig.jl:203-203
+_sincos(x) = (sin(x), cos(x))
 
-#@ base/special/trig.jl:1398-1400
-_cosc(x::ComplexF32) =
-    fastabs(x) < 0.26f0 ? x*evalpoly(x^2, (-3.289868f0, 3.2469697f0, -1.144511f0, 0.20918278f0)) :
-    isinf_real(x) ? zero(x) : _cosc_generic(x)
+#@ base/special/trig.jl:205-205
+sincos(x) = _sincos(float(x))
 
-#@ base/special/trig.jl:1401-1401
-_cosc(x::Float16) = Float16(_cosc(Float32(x)))
+#@ base/special/trig.jl:211-211
+@inline sincos_kernel(y::Union{Float32, Float64, DoubleFloat32, DoubleFloat64}) = (sin_kernel(y), cos_kernel(y))
 
-#@ base/special/trig.jl:1402-1402
-_cosc(x::ComplexF16) = ComplexF16(_cosc(ComplexF32(x)))
-
-#@ base/special/trig.jl:1404-1433 made 1417 in Math
-sec(z::Number) = inv(cos(z))
-
-#@ base/special/trig.jl:1404-1433 made 1424 in Math
-sech(z::Number) = inv(cosh(z))
-
-#@ base/special/trig.jl:1404-1433 made 1431 in Math
-secd(z::Number) = inv(cosd(z))
-
-#@ base/special/trig.jl:1404-1433 made 1417 in Math
-csc(z::Number) = inv(sin(z))
-
-#@ base/special/trig.jl:1404-1433 made 1424 in Math
-csch(z::Number) = inv(sinh(z))
-
-#@ base/special/trig.jl:1404-1433 made 1431 in Math
-cscd(z::Number) = inv(sind(z))
-
-#@ base/special/trig.jl:1404-1433 made 1417 in Math
-cot(z::Number) = inv(tan(z))
-
-#@ base/special/trig.jl:1404-1433 made 1424 in Math
-coth(z::Number) = inv(tanh(z))
-
-#@ base/special/trig.jl:1404-1433 made 1431 in Math
-cotd(z::Number) = inv(tand(z))
-
-#@ base/special/trig.jl:1435-1452 made 1445 in Math
-asec(y::Number) = acos(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1450 in Math
-asech(y::Number) = acosh(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1445 in Math
-acsc(y::Number) = asin(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1450 in Math
-acsch(y::Number) = asinh(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1445 in Math
-acot(y::Number) = atan(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1450 in Math
-acoth(y::Number) = atanh(inv(y))
-
-#@ base/special/trig.jl:1456-1469
-function deg2rad_ext(x::Float64)
-    m = 0.017453292519943295
-    m_hi = 0.01745329238474369
-    m_lo = 1.3519960527851425e-10
-
-    u = 134217729.0*x # 0x1p27 + 1
-    x_hi = u-(u-x)
-    x_lo = x-x_hi
-
-    y_hi = m*x
-    y_lo = x_hi * m_lo + (x_lo* m_hi + ((x_hi*m_hi-y_hi) + x_lo*m_lo))
-
-    DoubleFloat64(y_hi,y_lo)
-end
-
-#@ base/special/trig.jl:1470-1470
-deg2rad_ext(x::Float32) = DoubleFloat32(deg2rad(Float64(x)))
-
-#@ base/special/trig.jl:1471-1471
-deg2rad_ext(x::Real) = deg2rad(x) # Fallback
-
-#@ base/special/trig.jl:1473-1502
-function sind(x::Real)
-    if isinf(x)
-        return throw_finite_domainerror(:sind, x)
+#@ base/special/trig.jl:214-232
+function tan(x::T) where T<:Union{Float32, Float64}
+    absx = abs(x)
+    if absx < T(pi)/4
+        if absx < sqrt(eps(T))/2 # first order dominates, but also allows tan(-0)=-0
+            return x
+        end
+        return tan_kernel(x)
     elseif isnan(x)
         return x
+    elseif isinf(x)
+        return throw_finite_domainerror(:tan, x)
     end
-
-    rx = copysign(float(rem(x,360)),x)
-    arx = abs(rx)
-
-    if rx == zero(rx)
-        return rx
-    elseif arx < oftype(rx,45)
-        return sin_kernel(deg2rad_ext(rx))
-    elseif arx <= oftype(rx,135)
-        y = deg2rad_ext(oftype(rx,90) - arx)
-        return copysign(cos_kernel(y),rx)
-    elseif arx == oftype(rx,180)
-        return copysign(zero(rx),rx)
-    elseif arx < oftype(rx,225)
-        y = deg2rad_ext((oftype(rx,180) - arx)*sign(rx))
-        return sin_kernel(y)
-    elseif arx <= oftype(rx,315)
-        y = deg2rad_ext(oftype(rx,270) - arx)
-        return -copysign(cos_kernel(y),rx)
+    n, y = rem_pio2_kernel(x)
+    if iseven(n)
+        return tan_kernel(y,1)
     else
-        y = deg2rad_ext(rx - copysign(oftype(rx,360),rx))
-        return sin_kernel(y)
+        return tan_kernel(y,-1)
     end
 end
 
-#@ base/special/trig.jl:1504-1528
-function cosd(x::Real)
-    if isinf(x)
-        return throw_finite_domainerror(:cosd, x)
-    elseif isnan(x)
-        return x
-    end
+#@ base/special/trig.jl:234-234
+@inline tan_kernel(y::Float64) = tan_kernel(DoubleFloat64(y, 0.0), 1)
 
-    rx = abs(float(rem(x,360)))
+#@ base/special/trig.jl:235-334 signature
+function tan_kernel(y::DoubleFloat64, k)
+    Core._unheld_body()
+end
 
-    if rx <= oftype(rx,45)
-        return cos_kernel(deg2rad_ext(rx))
-    elseif rx < oftype(rx,135)
-        y = deg2rad_ext(oftype(rx,90) - rx)
-        return sin_kernel(y)
-    elseif rx <= oftype(rx,225)
-        y = deg2rad_ext(oftype(rx,180) - rx)
-        return -cos_kernel(y)
-    elseif rx < oftype(rx,315)
-        y = deg2rad_ext(rx - oftype(rx,270))
-        return sin_kernel(y)
+#@ base/special/trig.jl:336-336
+@inline tan_kernel(y::Float32) = tan_kernel(DoubleFloat32(y), 1)
+
+#@ base/special/trig.jl:337-351 signature
+function tan_kernel(y::DoubleFloat32, k)
+    Core._unheld_body()
+end
+
+#@ base/special/trig.jl:354-354
+sin_kernel(x::Real) = sin(x)
+
+#@ base/special/trig.jl:355-355
+cos_kernel(x::Real) = cos(x)
+
+#@ base/special/trig.jl:356-356
+tan_kernel(x::Real) = tan(x)
+
+#@ base/special/trig.jl:357-357
+sincos_kernel(x::Real) = sincos(x)
+
+#@ base/special/trig.jl:361-361
+ASIN_X_MIN_THRESHOLD(::Type{Float32}) = 2.0f0^-12
+
+#@ base/special/trig.jl:362-362
+ASIN_X_MIN_THRESHOLD(::Type{Float64}) = sqrt(eps(Float64))
+
+#@ base/special/trig.jl:364-371 signature
+arc_p(t::Float64) = Core._unheld_body()
+
+#@ base/special/trig.jl:373-379 signature
+arc_q(z::Float64) = Core._unheld_body()
+
+#@ base/special/trig.jl:381-385 signature
+arc_p(t::Float32) = Core._unheld_body()
+
+#@ base/special/trig.jl:387-387 signature
+arc_q(t::Float32) = Core._unheld_body()
+
+#@ base/special/trig.jl:389-389
+@inline arc_tRt(t) = arc_p(t)/arc_q(t)
+
+#@ base/special/trig.jl:392-418
+@inline function asin_kernel(t::Float64, x::Float64)
+    # we use that for 1/2 <= x < 1 we have
+    #     asin(x) = pi/2-2*asin(sqrt((1-x)/2))
+    # Let y = (1-x), z = y/2, s := sqrt(z), and pio2_hi+pio2_lo=pi/2;
+    # then for x>0.98
+    #     asin(x) = pi/2 - 2*(s+s*z*R(z))
+    #         = pio2_hi - (2*(s+s*z*R(z)) - pio2_lo)
+    # For x<=0.98, let pio4_hi = pio2_hi/2, then
+    #     f = hi part of s;
+    #     c = sqrt(z) - f = (z-f*f)/(s+f)     ...f+c=sqrt(z)
+    #  and
+    #     asin(x) = pi/2 - 2*(s+s*z*R(z))
+    #         = pio4_hi+(pio4-2s)-(2s*z*R(z)-pio2_lo)
+    #         = pio4_hi+(pio4-2f)-(2s*z*R(z)-(pio2_lo+2c))
+    pio2_lo = 6.12323399573676603587e-17
+    s = sqrt_llvm(t)
+    tRt = arc_tRt(t)
+    if abs(x) >= 0.975 # |x| > 0.975
+        return flipsign(pi/2 - (2.0*(s + s*tRt) - pio2_lo), x)
     else
-        y = deg2rad_ext(oftype(rx,360) - rx)
-        return cos_kernel(y)
+        s0 = reinterpret(Float64, (reinterpret(UInt64, s) >> 32) << 32)
+        c = (t - s0*s0)/(s + s0)
+        p = 2.0*s*tRt - (pio2_lo - 2.0*c)
+        q = pi/4 - 2.0*s0
+        return flipsign(pi/4 - (p-q), x)
     end
 end
 
-#@ base/special/trig.jl:1530-1530
-tand(x::Real) = sind(x) / cosd(x)
+#@ base/special/trig.jl:419-423
+@inline function asin_kernel(t::Float32, x::Float32)
+    s = sqrt_llvm(Float64(t))
+    tRt = arc_tRt(t) # rational approximation
+    flipsign(Float32(pi/2 - 2*(s + s*tRt)), x)
+end
 
-#@ base/special/trig.jl:1543-1543
-sincosd(x) = (sind(x), cosd(x))
+#@ base/special/trig.jl:425-425
+@noinline asin_domain_error(x) = throw(DomainError(x, "asin(x) is not defined for |x| > 1."))
 
-#@ base/special/trig.jl:1547-1547
-sincosd(::Missing) = (missing, missing)
-
-#@ base/special/trig.jl:1549-1566 made 1563 in Math
-sind(x) = sin(deg2rad.(x))
-
-#@ base/special/trig.jl:1549-1566 made 1563 in Math
-cosd(x) = cos(deg2rad.(x))
-
-#@ base/special/trig.jl:1549-1566 made 1563 in Math
-tand(x) = tan(deg2rad.(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-asind(x) = rad2deg.(asin(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-acosd(x) = rad2deg.(acos(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-asecd(x) = rad2deg.(asec(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-acscd(x) = rad2deg.(acsc(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-acotd(x) = rad2deg.(acot(x))
-
-#@ base/special/trig.jl:1600-1600
-atand(y)    = rad2deg.(atan(y))
-
-#@ base/special/trig.jl:1601-1601
-atand(y, x) = rad2deg.(atan(y,x))
-
-#@ base/special/trig.jl:1604-1606 made 1605 in Math
-sind(x::Float16) = if isinf(x)
-        throw_finite_domainerror(:sind, x)
-    else
-        Float16(sind(Float32(x)))
+#@ base/special/trig.jl:426-450
+function asin(x::T) where T<:Union{Float32, Float64}
+    # Since  asin(x) = x + x^3/6 + x^5*3/40 + x^7*15/336 + ...
+    # we approximate asin(x) on [0,0.5] by
+    #     asin(x) = x + x*x^2*R(x^2)
+    # where
+    #     R(x^2) is a rational approximation of (asin(x)-x)/x^3
+    # and its remez error is bounded by
+    #     |(asin(x)-x)/x^3 - R(x^2)| < 2^(-58.75)
+    absx = abs(x)
+    if absx >= T(1.0) # |x|>= 1
+        if absx == T(1.0)
+            return flipsign(T(pi)/2, x)
+        end
+        asin_domain_error(x)
+    elseif absx < T(1.0)/2
+        # if |x| sufficiently small, |x| is a good approximation
+        if absx < ASIN_X_MIN_THRESHOLD(T)
+            return x
+        end
+        return muladd(x, arc_tRt(x*x), x)
     end
+    # else 1/2 <= |x| < 1
+    t = (T(1.0) - absx)/2
+    return asin_kernel(t, x)
+end
 
-#@ base/special/trig.jl:1604-1606 made 1605 in Math
-cosd(x::Float16) = if isinf(x)
-        throw_finite_domainerror(:cosd, x)
-    else
-        Float16(cosd(Float32(x)))
-    end
+#@ base/special/trig.jl:453-453
+ATAN_1_O_2_HI(::Type{Float64}) = 4.63647609000806093515e-01 # atan(0.5).hi
 
-#@ base/special/trig.jl:1604-1606 made 1605 in Math
-tand(x::Float16) = if isinf(x)
-        throw_finite_domainerror(:tand, x)
-    else
-        Float16(tand(Float32(x)))
-    end
+#@ base/special/trig.jl:454-454
+ATAN_2_O_2_HI(::Type{Float64}) = 7.85398163397448278999e-01 # atan(1.0).hi
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-asind(x::Float16) = Float16(asind(Float32(x)))
+#@ base/special/trig.jl:455-455
+ATAN_3_O_2_HI(::Type{Float64}) = 9.82793723247329054082e-01 # atan(1.5).hi
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-acosd(x::Float16) = Float16(acosd(Float32(x)))
+#@ base/special/trig.jl:456-456
+ATAN_INF_HI(::Type{Float64}) = 1.57079632679489655800e+00 # atan(Inf).hi
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-asecd(x::Float16) = Float16(asecd(Float32(x)))
+#@ base/special/trig.jl:458-458
+ATAN_1_O_2_HI(::Type{Float32}) = 4.6364760399f-01 # atan(0.5).hi
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-acscd(x::Float16) = Float16(acscd(Float32(x)))
+#@ base/special/trig.jl:459-459
+ATAN_2_O_2_HI(::Type{Float32}) = 7.8539812565f-01 # atan(1.0).hi
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-acotd(x::Float16) = Float16(acotd(Float32(x)))
+#@ base/special/trig.jl:460-460
+ATAN_3_O_2_HI(::Type{Float32}) = 9.8279368877f-01 # atan(1.5).hi
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-atand(x::Float16) = Float16(atand(Float32(x)))
+#@ base/special/trig.jl:461-461
+ATAN_INF_HI(::Type{Float32}) = 1.5707962513f+00 # atan(Inf).hi
 
-#@ base/special/trig.jl:1610-1610
-atand(y::Float16, x::Float16) = Float16(atand(Float32(y), Float32(x)))
+#@ base/special/trig.jl:463-463
+ATAN_1_O_2_LO(::Type{Float64}) = 2.26987774529616870924e-17 # atan(0.5).lo
+
+#@ base/special/trig.jl:464-464
+ATAN_2_O_2_LO(::Type{Float64}) = 3.06161699786838301793e-17 # atan(1.0).lo
+
+#@ base/special/trig.jl:465-465
+ATAN_3_O_2_LO(::Type{Float64}) = 1.39033110312309984516e-17 # atan(1.5).lo
+
+#@ base/special/trig.jl:466-466
+ATAN_INF_LO(::Type{Float64}) = 6.12323399573676603587e-17 # atan(Inf).lo
+
+#@ base/special/trig.jl:468-468
+ATAN_1_O_2_LO(::Type{Float32}) = 5.0121582440f-09  # atan(0.5).lo
+
+#@ base/special/trig.jl:469-469
+ATAN_2_O_2_LO(::Type{Float32}) = 3.7748947079f-08  # atan(1.0).lo
+
+#@ base/special/trig.jl:470-470
+ATAN_3_O_2_LO(::Type{Float32}) = 3.4473217170f-08  # atan(1.5).lo
+
+#@ base/special/trig.jl:471-471
+ATAN_INF_LO(::Type{Float32}) = 7.5497894159f-08  # atan(Inf).lo
+
+#@ base/special/trig.jl:473-473
+ATAN_LARGE_X(::Type{Float64}) = 2.0^66 # seems too large? 2.0^60 gives the same
+
+#@ base/special/trig.jl:474-474
+ATAN_SMALL_X(::Type{Float64}) = 2.0^-27
+
+#@ base/special/trig.jl:475-475
+ATAN_LARGE_X(::Type{Float32}) = 2.0f0^26
+
+#@ base/special/trig.jl:476-476
+ATAN_SMALL_X(::Type{Float32}) = 2.0f0^-12
+
+#@ base/special/trig.jl:478-484 signature
+atan_p(z::Float64, w::Float64) = Core._unheld_body()
+
+#@ base/special/trig.jl:485-490 signature
+atan_q(w::Float64) = Core._unheld_body()
+
+#@ base/special/trig.jl:491-491 signature
+atan_p(z::Float32, w::Float32) = Core._unheld_body()
+
+#@ base/special/trig.jl:492-492 signature
+atan_q(w::Float32) = Core._unheld_body()
+
+#@ base/special/trig.jl:493-498
+@inline function atan_pq(x)
+    x² = x*x
+    x⁴ = x²*x²
+    # break sum from i=0 to 10 aT[i]z**(i+1) into odd and even poly
+    atan_p(x², x⁴), atan_q(x⁴)
+end

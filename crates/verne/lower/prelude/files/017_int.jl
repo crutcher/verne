@@ -79,6 +79,9 @@ const BitSigned64T     = Union{Type{Int8}, Type{Int16}, Type{Int32}, Type{Int64}
 #@ base/int.jl:43-43
 const BitUnsigned64T   = Union{Type{UInt8}, Type{UInt16}, Type{UInt32}, Type{UInt64}}
 
+#@ base/int.jl:45-45
+const BitIntegerType = Union{map(T->Type{T}, BitInteger_types)...}
+
 #@ base/int.jl:73-73
 signed(::Type{Bool}) = Int
 
@@ -358,6 +361,3 @@ top_set_bit(x::BitInteger) = 8sizeof(x) - leading_zeros(x)
 
 #@ base/int.jl:577-577
 (< )(x::T, y::T) where {T<:BitUnsigned} = ult_int(x, y)
-
-#@ base/int.jl:578-578
-(<=)(x::T, y::T) where {T<:BitSigned}   = sle_int(x, y)

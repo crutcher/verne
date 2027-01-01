@@ -2,6 +2,9 @@
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
 #@ base/int.jl:622-638 made 630
+rem(x::Int16, ::Type{UInt128}) = sext_int(UInt128, x)
+
+#@ base/int.jl:622-638 made 630
 rem(x::Int32, ::Type{UInt128}) = sext_int(UInt128, x)
 
 #@ base/int.jl:622-638 made 630
