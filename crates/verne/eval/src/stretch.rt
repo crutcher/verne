@@ -39,7 +39,7 @@ ghost { use Rattle.eval.specs.Ops as ops };
 ghost { use Rattle.eval.specs.Process as prs };
 ghost { from Prim.Native.Nat use ℕ };
 ghost { use Rattle.base.specs as bs };
-ghost { from std.List use ◌∷◌ };
+ghost { from std.List use List, [], ◌∷◌, ◌++◌ };
 
 /// What global `name` of module `of` read (`sp.Held`).
 #[derive(Drop)]
@@ -93,6 +93,171 @@ impl Model for Pin {
     ghost Pin = { λ key own tags body. record { key = key; own = own; tags = tags; body = body } };
 }
 
+/// Where what is remembered stands, by a hash: of each entry its hash, and, where there are more than 16, a table of `slots`, each the
+/// place of an entry, from 1, or 0. It is a hint: what a look-up finds is compared with what was asked, and no proof rests on it.
+#[derive(Drop)]
+struct Index {
+    hashes: Vec<u64>,
+    slots: Vec<u32>,
+}
+
+/// One more number in a hash.
+fn mixed(h: u64, x: u64) -> u64 {
+    let y = (h ^ x).wrapping_mul(1099511628211);
+    y ^ (y >> 29)
+}
+
+/// The slot that hash `h` tries after `i` others, of `n`, a power of two.
+fn slot(h: u64, i: usize, n: usize) -> usize {
+    (((h & 4294967295) as u32) as usize).wrapping_add(i) & n.wrapping_sub(1)
+}
+
+/// Puts entry `e`, counted from 1, of hash `h`, in the first free slot from its own on.
+fn place(slots: &mut Vec<u32>, h: u64, e: u32) {
+    let n = slots.len();
+    for i in 0..n {
+        let j = slot(h, i, n);
+        if j >= slots.len() {
+            return;
+        }
+        if slots[j] == 0 {
+            slots[j] = e;
+            return;
+        }
+    }
+}
+
+impl Index {
+    fn new() -> Index {
+        Index { hashes: Vec::new(), slots: Vec::new() }
+    }
+
+    /// One more entry, of hash `h`. The table stays at most half full.
+    fn note(&mut self, h: u64) {
+        self.hashes.push(h);
+        let n = self.hashes.len();
+        if (n <= 16) | (n >= 4294967296) {
+            return;
+        }
+        if n <= self.slots.len() / 2 {
+            place(&mut self.slots, h, n as u32);
+            return;
+        }
+        let size = if self.slots.len() < 64 { 64 } else { self.slots.len().wrapping_mul(4) };
+        let mut slots: Vec<u32> = Vec::new();
+        for _ in 0..size {
+            slots.push(0);
+        }
+        let mut k: u32 = 0;
+        for &g in &self.hashes {
+            k = k.wrapping_add(1);
+            place(&mut slots, g, k);
+        }
+        self.slots = slots;
+    }
+
+    /// The next entry of hash `h` after `from` steps of the search, and the steps before it.
+    fn seek(&self, h: u64, from: usize) -> Option<(usize, usize)> {
+        let n = self.slots.len();
+        if n == 0 {
+            for i in from..self.hashes.len() {
+                if *self.hashes.get(i)? == h {
+                    return Some((i, i));
+                }
+            }
+            return None;
+        }
+        for i in from..n {
+            let e = *self.slots.get(slot(h, i, n))?;
+            if e == 0 {
+                return None;
+            }
+            let e = e.wrapping_sub(1) as usize;
+            if *self.hashes.get(e)? == h {
+                return Some((e, i));
+            }
+        }
+        None
+    }
+}
+
+/// The globals' values that a stretch remembers, the oldest first.
+#[derive(Drop)]
+pub struct Names {
+    all: Vec<Held>,
+    at: Index,
+}
+
+impl Model for Names {
+    ghost Value = { List sp.Held };
+    ghost Names = { λ all at. all };
+}
+
+/// A name's hash.
+fn hash_of(n: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for &b in n {
+        h = mixed(h, b as u64);
+    }
+    h
+}
+
+impl Names {
+    fn new() -> Names
+        ensures { result ≡ [] }
+    {
+        Names { all: Vec::new(), at: Index::new() }
+    }
+
+    /// Remembers one more.
+    fn push(&mut self, h: Held)
+        ensures { self.new ≡ self.old ++ (h ∷ []) }
+    {
+        self.at.note(hash_of(&h.name));
+        self.all.push(h);
+    }
+}
+
+/// The bodies that a stretch remembers, the oldest first.
+#[derive(Drop)]
+pub struct Pins {
+    all: Vec<Pin>,
+    at: Index,
+}
+
+impl Model for Pins {
+    ghost Value = { List sp.Pin };
+    ghost Pins = { λ all at. all };
+}
+
+/// A hash with key `k` in it.
+fn with_key(h: u64, k: Key) -> u64 {
+    match k {
+        Key::Decl(d) => mixed(h, d as u64),
+        Key::Type(t) => mixed(mixed(h, 4294967296), t as u64),
+    }
+}
+
+impl Pins {
+    fn new() -> Pins
+        ensures { result ≡ [] }
+    {
+        Pins { all: Vec::new(), at: Index::new() }
+    }
+
+    /// Remembers one more.
+    fn push(&mut self, k: Pin)
+        ensures { self.new ≡ self.old ++ (k ∷ []) }
+    {
+        let mut h = with_key(14695981039346656037, k.key);
+        for &g in &k.tags {
+            h = with_key(h, g);
+        }
+        self.at.note(h);
+        self.all.push(k);
+    }
+}
+
 /// Whether two modules are the same.
 fn same_of(a: Module, b: Module) -> bool
     ensures { result ≡ true → a ≡ b }
@@ -107,21 +272,26 @@ fn same_of(a: Module, b: Module) -> bool
 }
 
 /// What global `n` of module `g` read, where that is remembered.
-fn held(names: &[Held], g: Module, n: &[u8]) -> Option<Value>
+fn held(names: &Names, g: Module, n: &[u8]) -> Option<Value>
     ensures { (p : prs.Process) (w : ℕ) (v : _) → lem.Helds p w names.now → result ≡ Some v → spec.read_in g w n.now p ≡ bs.ok v }
 {
-    for h in names {
+    let k = hash_of(n);
+    let mut from: usize = 0;
+    for _ in 0..names.all.len() {
+        let (i, step) = names.at.seek(k, from)?;
+        let h = names.all.get(i)?;
         if same_bytes(&h.name, n) {
             if same_of(h.of, g) {
                 return Some(h.val.clone());
             }
         }
+        from = step.wrapping_add(1);
     }
     None
 }
 
 /// An operand's value, if it has one; a global's is remembered.
-fn value_of(c: &Code, x: &Operand, m: &Machine, names: &mut Vec<Held>) -> Option<Value>
+fn value_of(c: &Code, x: &Operand, m: &Machine, names: &mut Names) -> Option<Value>
     requires { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.old }
     ensures kept { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.new }
     ensures { (v : _) → result ≡ Some v → spec.read c.now x.now m.now ≡ bs.ok v }
@@ -318,13 +488,20 @@ fn pin(fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
 }
 
 /// The body remembered for the callee of key `key`, named `own`, on the values `vs`.
-fn known(calls: &[Pin], key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
+fn known(calls: &Pins, key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
     ensures {
         (p : prs.Process) (w b : ℕ) → lem.Knowns p w calls.now → result ≡ Some b
           → (ks : _) × pin.Pins p w key own.now ks b × (sp.tagged ks vs.now ≡ true)
     }
 {
-    for k in calls {
+    let mut h = with_key(14695981039346656037, key);
+    for v in vs {
+        h = with_key(h, tag(v)?);
+    }
+    let mut from: usize = 0;
+    for _ in 0..calls.all.len() {
+        let (i, step) = calls.at.seek(h, from)?;
+        let k = calls.all.get(i)?;
         if key_is(k.key, key) {
             if tagged(&k.tags, vs) {
                 if same_bytes(&k.own, own) {
@@ -332,6 +509,7 @@ fn known(calls: &[Pin], key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
                 }
             }
         }
+        from = step.wrapping_add(1);
     }
     None
 }
@@ -519,7 +697,7 @@ fn answered(k: u64, vs: &[Value], m: &mut Machine) -> Option<Value>
 }
 
 /// The operands' values, if each has one.
-fn values_of(c: &Code, xs: &[Operand], m: &Machine, names: &mut Vec<Held>) -> Option<Vec<Value>>
+fn values_of(c: &Code, xs: &[Operand], m: &Machine, names: &mut Names) -> Option<Vec<Value>>
     requires { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.old }
     ensures kept { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.new }
     ensures { (vs : _) → result ≡ Some vs → lem.Reads c.now m.now xs.now vs }
@@ -535,7 +713,7 @@ fn values_of(c: &Code, xs: &[Operand], m: &Machine, names: &mut Vec<Held>) -> Op
 }
 
 /// The entry to the method that `fv`, a function or a type with constructors, runs on `vs`, where it is one of the program's bodies `bs`.
-fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut Vec<Pin>) -> Option<Called>
+fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut Pins) -> Option<Called>
     requires { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
     ensures same { m.new ≡ m.old }
     ensures kept { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
@@ -549,7 +727,7 @@ fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut V
 }
 
 /// The same, for the callee `fv` of key `key`, named `own`.
-fn entered_by(bs: &[Code], fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine, calls: &mut Vec<Pin>) -> Option<Called>
+fn entered_by(bs: &[Code], fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine, calls: &mut Pins) -> Option<Called>
     requires is { fv.now ≡ sp.callee key own.now }
     requires held { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
     ensures same { m.new ≡ m.old }
@@ -575,7 +753,7 @@ fn entered_by(bs: &[Code], fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &m
 
 /// What the call `xs` gives (`spec.s_call_with`), where a stretch makes it: a builtin's answer, or a method's entry. If none, the machine is
 /// as it was.
-fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> Option<Called>
+fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>, names: &mut Names, calls: &mut Pins) -> Option<Called>
     requires names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.old }
     requires calls { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
     ensures none { result ≡ None → m.new ≡ m.old }
@@ -668,7 +846,7 @@ fn made(vs: &[Value], m: &Machine) -> Option<Value>
 }
 
 /// Statement `st` at `i`, made on the machine where a stretch makes it: its control; or none, and the machine as it was.
-fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, callers: &[Suspended], bodies: &Option<Vec<Code>>, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> Option<SControl>
+fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, callers: &[Suspended], bodies: &Option<Vec<Code>>, names: &mut Names, calls: &mut Pins) -> Option<SControl>
     requires names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.old }
     requires calls { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
     ensures names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.new }
@@ -744,7 +922,7 @@ fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, caller
 }
 
 /// One turn, where a stretch makes it: whether it did. Else the state is as it was.
-fn turn_quiet(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> bool
+fn turn_quiet(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, names: &mut Names, calls: &mut Pins) -> bool
     requires names { lem.Helds (spec.Machine.process (spec.State.m s.old)) (spec.frame_at (spec.State.m s.old)) names.old }
     requires calls { lem.Knowns (spec.Machine.process (spec.State.m s.old)) (spec.frame_at (spec.State.m s.old)) calls.old }
     ensures names { lem.Helds (spec.Machine.process (spec.State.m s.old)) (spec.frame_at (spec.State.m s.old)) names.new }
@@ -785,8 +963,8 @@ pub struct Stretch {}
 impl Ahead for Stretch {
     fn go(&mut self, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) {
         let w = s.m.frame.at;
-        let mut names: Vec<Held> = Vec::new();
-        let mut calls: Vec<Pin> = Vec::new();
+        let mut names = Names::new();
+        let mut calls = Pins::new();
         'on: loop {
             if s.m.frame.at != w {
                 return;
@@ -797,7 +975,7 @@ impl Ahead for Stretch {
             }
             // A turn that added types may have made a call's type that a lookup was made without.
             if s.m.process.store.defs.store.len() != len {
-                calls = Vec::new();
+                calls = Pins::new();
             }
         }
     }
