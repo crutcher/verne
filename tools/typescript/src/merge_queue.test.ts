@@ -566,12 +566,14 @@ test("an import of a name its module no longer defines (B59's all_by)", () => {
   const { work, commit } = fixture();
   commit("crates/x/types/specs/Order.antt", "pub every : (ℕ → Bool) → List ℕ → Bool\nevery p xs = true\n", "main has every, not all_by");
   commit("crates/x/types/specs/Ops.antt", "pub from Rattle.types.specs.Order use every as all_of\n", "a re-export");
+  commit("crates/x/types/specs/Opened.antt", "unfoldable pub from Rattle.types.specs.Order use every as opened\n", "a re-export with a modifier (#4408)");
   git(run, work, "push", "-q", "origin", "HEAD:main");
   git(run, work, "fetch", "-q", "origin");
   commit("crates/x/types/lemmas/G.antt", [
     "from Rattle.types.specs.Order use every,",
     "    all_by",
     "from Rattle.types.specs.Ops use all_of",
+    "from Rattle.types.specs.Opened use opened",
     "from Rattle.types.crate.needs use some-goal",
     "from std.Option use some",
     "f : ℕ",
