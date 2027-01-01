@@ -703,14 +703,28 @@ abbrev pub caught_r : RCtx → Exception → RCtx
 caught_r c y = record { names = RCtx.names c; in_loop = RCtx.in_loop c; target = RCtx.target c; pos = RCtx.pos c; count = RCtx.count c;
   elem = RCtx.elem c; ssa = RCtx.ssa c; caught = some y }
 
--- How a `try`'s body ended, `fl` in the state `s`: its value goes on to `k` (the `else`, if any); a throw a
--- program may catch goes to the catch block `h`; anything else leaves the `try` as it came: a throw no
--- program may catch (a refusal, running out of fuel, the depth limit, #2240), a `break`, `continue` or
+-- Where a `try` began, in the state `s`: its version, and how many bindings the current module had. The machine's
+-- handler holds the same two (`Handler`, its `world` and `bindings`), and a third that `reval` doesn't have: whether a
+-- statement in the `try` may rebind a name (`rebinds`), reached or not. So the machine also refuses the catch of
+-- `try error("x"); global const c = 2 catch … end`, which `reval` runs. The theorems leave such a body out (`Mild`).
+abbrev pub began : {S : Type 0} → RState × S → Version × ℕ
+began s = (RState.at s.0, pr.cur_count (RState.process s.0))
+
+-- What handles a throw that a program may catch, a catch block or a `finally`'s (`h`), in a `try` that began at `t`: it
+-- runs in the `try`'s world, from the state `s` that the throw left. Verne holds that world's globals only while the
+-- current module has no new binding (#3140), so after one, whoever made it, the `try`'s body or a method that it
+-- called, the throw is refused, as the machine refuses it (`EvalIr.stale`'s count, R1565).
+abbrev pub resumed : {S : Type 0} → Version × ℕ → RState × S → (RState × S → Flow × (RState × S)) → Flow × (RState × S)
+resumed t s h = cond (eqb t.1 (pr.cur_count (RState.process s.0))) (h (record s.0 { at = t.0 }, s.1)) (threw (refused 1565), s)
+
+-- How the body of a `try` that began at `t` ended, `fl` in the state `s`: its value goes on to `k` (the `else`, if any);
+-- a throw a program may catch goes to the catch block `h` (`resumed`); anything else leaves the `try` as it came: a
+-- throw no program may catch (a refusal, running out of fuel, the depth limit, #2240), a `break`, `continue` or
 -- `return`, or running out of reval's fuel.
-abbrev pub handled : {S : Type 0} → Flow → RState × S → (Exception → RState × S → Flow × (RState × S)) → (Value → RState × S → Flow × (RState × S)) → Flow × (RState × S)
-handled (value v) s h k = k v s
-handled (threw y) s h k = cond (catchable y) (h y s) (threw y, s)
-handled other s h k = (other, s)
+abbrev pub handled : {S : Type 0} → Version × ℕ → Flow → RState × S → (Exception → RState × S → Flow × (RState × S)) → (Value → RState × S → Flow × (RState × S)) → Flow × (RState × S)
+handled t (value v) s h k = k v s
+handled t (threw y) s h k = cond (catchable y) (resumed t s (h y)) (threw y, s)
+handled t other s h k = (other, s)
 
 -- After a body that gave `v`: the `else`'s value, if there is one, or `v`.
 abbrev pub else_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Value → List Res → RState × S → Flow × (RState × S)
@@ -721,21 +735,21 @@ else_r go c v (x ∷ xs) s = go c x s
 abbrev pub catch_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
 catch_r go c (body ∷ arm ∷ rest) s =
   let r = go c body s in
-  handled r.0 r.1 (λ y s1. go (caught_r c y) arm s1) (λ v s1. else_r go c v rest s1)
+  handled (began s) r.0 r.1 (λ y s1. go (caught_r c y) arm s1) (λ v s1. else_r go c v rest s1)
 catch_r go c other s = (threw unsupported, s)
 
--- After a `finally`'s `try` part ended with `fl`, in the state `s`: the block `blk` runs, then `fl` is taken
+-- After the `try` part of a `finally` that began at `t` ended with `fl`, in the state `s`: the block `blk` runs, then `fl` is taken
 -- again, unless the block itself ends otherwise (its throw, `break`, `continue` or `return` wins). After a
--- throw a program may catch, the block runs handling it, and `Base.rethrow()` throws it again; a throw no
+-- throw a program may catch, the block runs handling it (`resumed`), and `Base.rethrow()` throws it again; a throw no
 -- program may catch, or running out of fuel, leaves at once, as no handler sees it.
-abbrev pub after_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → Flow → RState × S → Flow × (RState × S)
-after_r go c blk (threw y) s = cond (catchable y) (then_r (go (caught_r c y) blk s) (λ w s1. (threw y, s1))) (threw y, s)
-after_r go c blk starved s = (starved, s)
-after_r go c blk other s = then_r (go c blk s) (λ w s1. (other, s1))
+abbrev pub after_r : {S : Type 0} → Version × ℕ → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → Res → Flow → RState × S → Flow × (RState × S)
+after_r t go c blk (threw y) s = cond (catchable y) (resumed t s (λ u. then_r (go (caught_r c y) blk u) (λ w s1. (threw y, s1)))) (threw y, s)
+after_r t go c blk starved s = (starved, s)
+after_r t go c blk other s = then_r (go c blk s) (λ w s1. (other, s1))
 
 -- `try` with a `finally` (the head `KwFinally`): the `try` part, whose value is the whole's, then the block.
 abbrev pub finally_r : {S : Type 0} → (RCtx → Res → RState × S → Flow × (RState × S)) → RCtx → List Res → RState × S → Flow × (RState × S)
-finally_r go c (inner ∷ blk ∷ []) s = let r = go c inner s in after_r go c blk r.0 r.1
+finally_r go c (inner ∷ blk ∷ []) s = let r = go c inner s in after_r (began s) go c blk r.0 r.1
 finally_r go c other s = (threw unsupported, s)
 
 -- `the_exception` (the bare head `KwTry`): the value a catch block sees for the exception it handles, as eval's
