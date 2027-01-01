@@ -1,0 +1,184 @@
+-- No exception is in flight where a program's statement runs (#3825, #2813), and what follows for a walk whose
+-- statements call the program's methods.
+--
+-- - `clear-step`: a statement from no flight reaches the next with none, or is caught, which lands the flight
+--   (`Laws.catch-lands`), given calls that leave none when they return. `clear-runner`: every call does, at every
+--   depth and fuel (`Lift.lift`).
+-- - `heard-run`: from no flight, the walk's step, whose calls have fuel `Calls.fuel`, is the run's with any fuel past
+--   that, unless a callee ran out of it.
+-- - `run-above-calls`: so a walk that ends is a run that ends so, at every fuel from the walk's steps and a call's on.
+--   Only an end by `exhausted` is left out: that is a callee out of fuel, which more fuel changes. No run
+--   gives a program that end: `not-exhausted`, since a run's root reports it as `out_of_fuel` (`out_of_calls`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌≤◌
+from std.Bool use true, false
+from std.List use List, []
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Exception, Outcome, Value, ok, thrown, exhausted, unsupported
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split, map_step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+use Rattle.ir.specs as ir
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Calls use Calls, callee_run
+from Rattle.eval.specs.EvalIr use
+    Answers, Machine, Frame, Result, finished, out_of_fuel, out_of_calls, Control, next, jump, returned, SControl, plain, s_call, s_ask, Asked, ask_call, ask_new, ask_world,
+    ask_resolve, ask_address, Dest, answered, deliver, replied, returned_from, run_called, body_at, enter, with_frame, with_flight, s_step, told_m,
+    run_control, runner, run_from_with, step_with, stmt_at, caught, catch_in, handlers, flown, quiet_m, on_m
+from Rattle.eval.specs.Lemmas.Catching use Walked, ended, above, unflown, run-above-by
+from Rattle.eval.specs.Lemmas.Fuel use control_more
+from Rattle.eval.specs.Lemmas.Laws use catch-lands
+from Rattle.eval.specs.Lemmas.Lift use After, lift
+from Rattle.eval.specs.Lemmas.Plain use is_enter, is_leave, same-flight, same-deliver, same-replied, same-s_step
+from Rattle.eval.specs.Lemmas.Replies use Heard, heard_step, step_with-heard_by
+
+-- ---- Statements
+
+-- **A statement's own step leaves the flight alone.**
+pub flight-s_step : (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) → Machine.flight (s_step bs ci i st m).1 ≡ Machine.flight m
+flight-s_step bs ci i (julia (ir.enter l)) m = refl
+flight-s_step bs ci i (julia (ir.leave hs)) m = refl
+flight-s_step bs ci i (julia other) m = same-flight (s_step bs ci i (julia other)) (same-s_step bs ci i (julia other) refl refl) m
+
+pub flight-told : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (ms : Machine × S)
+    → Machine.flight (told_m fa k ms).1.0 ≡ Machine.flight (k (quiet_m ms.0)).1
+unfolding told_m
+flight-told fa k ms = refl
+
+pub flight-told-step : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S)
+    → Machine.flight (told_m fa (s_step bs ci i st) ms).1.0 ≡ Machine.flight ms.0
+flight-told-step fa bs ci i st ms = flight-told fa (s_step bs ci i st) ms ∙ flight-s_step bs ci i st (quiet_m ms.0)
+
+-- An ask, answered.
+pub flight-answered : {S : Type 0} (fa : Answers S) (q : Asked) (d : Dest) (ms : Machine × S) → Machine.flight (answered fa q d ms).1.0 ≡ Machine.flight ms.0
+flight-answered fa (ask_new c) d ms = grind (λ (v : Value). same-flight (deliver d v) (same-deliver d v))
+flight-answered fa (ask_call q) d ms = grind (λ (o : Outcome). same-flight (replied d o) (same-replied d o))
+flight-answered fa (ask_world v) d ms = grind (λ (o : Outcome). same-flight (replied d o) (same-replied d o))
+flight-answered fa (ask_resolve k dn) d ms = grind (λ (o : Outcome). same-flight (replied d o) (same-replied d o))
+flight-answered fa (ask_address sg c o) d ms = grind (λ (o : Outcome). same-flight (replied d o) (same-replied d o))
+
+-- ---- Runs
+
+abbrev pub Clear : {S : Type 0} → Machine × S → Type 0
+Clear ms = Machine.flight ms.0 ≡ []
+
+-- A body that returns leaves no flight.
+abbrev pub Landed : {S : Type 0} → Result → Machine × S → Type 0
+Landed (finished (ok v)) t = Clear t
+Landed (finished (thrown y)) t = Unit {0}
+Landed out_of_fuel t = Unit {0}
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
+
+  abbrev pub Lands : (Code → Machine × S → Result × (Machine × S)) → Type 0
+  Lands r = (b : Code) (s : Machine × S) → Clear s → Landed (r b s).0 (r b s).1
+
+  returned-clear : (x : Result × (Machine × S)) (d : Dest) (ms : Machine × S) (c : Control) → Landed x.0 x.1
+      → (bind_step (returned_from x ms) (λ v. on_m (deliver d v))).0 ≡ done c → Clear (bind_step (returned_from x ms) (λ v. on_m (deliver d v))).1
+  returned-clear (finished (ok v), t) d ms c h e = same-flight (deliver d v) (same-deliver d v) (returned_from (finished (ok v), t) ms).1.0 ∙ h
+  returned-clear (finished (thrown y), t) d ms c h e = absurd (cc (e))
+  returned-clear (out_of_fuel, t) d ms c h e = absurd (cc (e))
+
+  pub control-clear : (r : Code → Machine × S → Result × (Machine × S)) → Lands r → (k : SControl) (ms : Machine × S) (c : Control) → Clear ms
+      → (run_control fa r bs k ms).0 ≡ done c → Clear (run_control fa r bs k ms).1
+  control-clear r h (plain c1) ms c p e = p
+  control-clear r h (s_ask q d) ms c p e = flight-answered fa q d ms ∙ p
+  control-clear r h (s_call n fr d) ms c p e =
+    elim (body_at bs n) as (λ o. body_at bs n ≡ o → Clear (run_control fa r bs (s_call n fr d) ms).1) [
+      | none ↦ λ b. let z : (run_control fa r bs (s_call n fr d) ms).0 ≡ stop unsupported = rw (b) refl in absurd (cc (z, e))
+      | some body ↦ λ b.
+          let t : Machine × S = (with_frame fr ms.0, ms.1) in
+          let q : run_control fa r bs (s_call n fr d) ms ≡ bind_step (returned_from (r body t) ms) (λ v. on_m (deliver d v)) = rw (b) refl in
+          subst Clear (sym (ap (λ x. x.1) q)) (returned-clear (r body t) d ms c (h body t p) (ap (λ x. x.0) (sym q) ∙ e))
+    ] refl
+
+  -- **A statement from no flight reaches the next with none.**
+  pub clear-step : (r : Code → Machine × S → Result × (Machine × S)) → Lands r → (b : Code) (i : ℕ) (st : XStmt) (t : Machine × S) → Clear t
+      → After fa bs (λ j u. Clear u) Landed i (caught i (step_with fa r bs b i st t))
+  clear-step r h b i st t p =
+    let T = told_m fa (s_step bs b i st) t in
+    let pt : Clear T.1 = flight-told-step fa bs b i st t ∙ p in
+    ends (step_with fa r bs b i st t) (went T.0 T.1 pt)
+    where
+      went : (x : Step SControl) (n : Machine × S) → Clear n → (c : Control)
+        → (bind_step (x, n) (run_control fa r bs)).0 ≡ done c → Clear (bind_step (x, n) (run_control fa r bs)).1
+      went (stop y) n pn c e = absurd (cc (e))
+      went (done k) n pn c e = control-clear r h k n c pn e
+      goes : (x : Step Control) (n : Machine × S) → ((c : Control) → x ≡ done c → Clear n) → After fa bs (λ j u. Clear u) Landed i (x, n)
+      goes (done next) n q = q next refl
+      goes (done (jump l)) n q = q (jump l) refl
+      goes (done (returned v)) n q = q (returned v) refl
+      goes (stop y) n q = tt
+      jumped : (x : Step ℕ) (n : Machine × S) → ((l : ℕ) → x ≡ done l → Clear n) → (c : Control) → map_step jump x ≡ done c → Clear n
+      jumped (done l) n q c e = q l refl
+      jumped (stop z) n q c e = absurd (cc (e))
+      ends : (x : Step Control × (Machine × S)) → ((c : Control) → x.0 ≡ done c → Clear x.1) → After fa bs (λ j u. Clear u) Landed i (caught i x)
+      ends (done c, n) q = goes (done c) n (λ c2 e. q c refl)
+      ends (stop y, n) q = goes (map_step jump (catch_in y i n.0).0) ((catch_in y i n.0).1, n.1)
+        (jumped (catch_in y i n.0).0 ((catch_in y i n.0).1, n.1) (λ l e. catch-lands y i n.0 l e))
+
+  -- **A call that returns leaves no flight**, at every depth and fuel, whoever makes it.
+  pub clear-runner : (d f : ℕ) → Lands (runner fa bs d f)
+  clear-runner d f = lift fa bs (λ b s. Clear s) (λ b s x t. Landed x t) (λ b s i t. Clear t)
+    (λ b s p. p) (λ b s p. tt) (λ b s i t p. tt) (λ b s i t e p. tt)
+    (λ r h b s i st t e p. clear-step r h b i st t p) d f
+
+-- ---- A walk whose statements call methods
+
+mod _ {S : Type 0} (ca : Calls S) where
+
+  abbrev fa : Answers S
+  fa = Calls.answers ca
+  abbrev bs : Option (List Code)
+  bs = Calls.bodies ca
+
+  -- From no flight, `callee_run`'s callee starts as the run's does.
+  control-callee : (c : SControl) (ms : Machine × S) → Clear ms
+      → run_control fa (callee_run ca) bs c ms ≡ run_control fa (runner fa bs (Calls.levels ca) (Calls.fuel ca)) bs c ms
+  control-callee (plain c) ms p = refl
+  control-callee (s_ask q d) ms p = refl
+  control-callee (s_call n fr d) ms p =
+    elim (body_at bs n) as (λ o. body_at bs n ≡ o
+        → run_control fa (callee_run ca) bs (s_call n fr d) ms ≡ run_control fa (runner fa bs (Calls.levels ca) (Calls.fuel ca)) bs (s_call n fr d) ms) [
+      | none ↦ λ b. rw (b) refl
+      | some body ↦ λ b. rw (b)
+          (ap (λ t. bind_step (returned_from (runner fa bs (Calls.levels ca) (Calls.fuel ca) body (with_flight t (with_frame fr ms.0), ms.1)) ms) (λ v. on_m (deliver d v))) (sym p))
+    ] refl
+
+  -- **The walk's step is the run's**, or a callee ran out of the fuel that the walk gives it.
+  pub heard-run : (g : ℕ) → Calls.fuel ca ≤ g → (ci : Code) (i : ℕ) (st : XStmt) (m : Heard S) → Clear m
+      → ((heard_step ca ci i st m).0 ≡ stop exhausted) ⊎ (step_with fa (runner fa bs (Calls.levels ca) g) bs ci i st m ≡ heard_step ca ci i st m)
+  heard-run g le ci i st m p =
+    let T = told_m fa (s_step bs ci i st) m in
+    let H : step_with fa (callee_run ca) bs ci i st m ≡ heard_step ca ci i st m = step_with-heard_by fa (callee_run ca) bs ci i st m in
+    go T.0 T.1 (flight-told-step fa bs ci i st m ∙ p) H
+    where
+      go : (x : Step SControl) (n : Heard S) → Clear n → bind_step (x, n) (run_control fa (callee_run ca) bs) ≡ heard_step ca ci i st m
+        → ((heard_step ca ci i st m).0 ≡ stop exhausted) ⊎ (bind_step (x, n) (run_control fa (runner fa bs (Calls.levels ca) g) bs) ≡ heard_step ca ci i st m)
+      go (stop y) n q e = inr e
+      go (done c) n q e = elim (control_more fa bs (Calls.fuel ca) g le (Calls.levels ca) c n) [
+        | inl dry ↦ inl (ap (λ x. x.0) (sym e ∙ control-callee c n q) ∙ dry)
+        | inr eq ↦ inr (sym eq ∙ sym (control-callee c n q) ∙ e) ]
+
+  -- **A walk that ends is a run that ends so**, its calls run: at fuel for its `k` statements, a call's, and any more.
+  pub run-above-calls : (ci : Code) (k f i : ℕ) (m : Heard S) (o : Outcome) (m2 : Heard S) → Clear m → o ≢ thrown exhausted
+      → above ca zero ci k i m ≡ ended (finished o) m2
+      → unflown (run_from_with fa (runner fa bs (Calls.levels ca)) bs ci (k + (Calls.fuel ca + f)) i m) ≡ (finished o, (with_flight [] m2.0, m2.1))
+  run-above-calls ci k f i m o m2 p n w =
+    run-above-by ca (runner fa bs (Calls.levels ca)) ci (Calls.fuel ca + f) o Clear
+      (λ q j st h le c. elim (heard-run q omega ci j st h c) [ | inl dry ↦ inl (dry, n) | inr eq ↦ inr eq ])
+      (λ q j st h le c. landed j (caught j (step_with fa (runner fa bs (Calls.levels ca) q) bs ci j st h))
+        (clear-step fa bs (runner fa bs (Calls.levels ca) q) (clear-runner fa bs (Calls.levels ca) q) ci j st h c))
+      k i m m2 p w
+    where
+      landed : (j : ℕ) (x : Step Control × (Machine × S)) → After fa bs (λ a t. Clear t) Landed j x → After fa bs (λ a t. Clear t) (λ a t. Unit {0}) j x
+      landed j (done next, t) h = h
+      landed j (done (jump l), t) h = h
+      landed j (done (returned v), t) h = tt
+      landed j (stop y, t) h = tt
+
+-- **No end that a run's root reports is `exhausted`:** it reports that one as `out_of_fuel`.
+pub not-exhausted : (r : Result) (o : Outcome) → out_of_calls r ≡ finished o → o ≢ thrown exhausted
+not-exhausted (finished (thrown exhausted)) o e z = absurd (cc (e))
+not-exhausted other o e z = absurd (cc (e, z))
