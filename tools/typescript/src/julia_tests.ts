@@ -62,7 +62,9 @@
  * `include` defines comes from the reader too, so that a program loads only the helpers whose names it
  * reads (#2924). Every Julia this tool starts runs inside a 1 GB cap (`capped`:
  * `tools/shell/probe.sh --mem 1G`), the reader 20 files at a time. Verne is the built binary: `bazel build
- * //crates/verne/cli/verne` first.
+ * //crates/verne/cli/verne` first; `VERNE_BIN` names another (one built without its proofs, to count with).
+ * `VERNE_BATCH` names a binary that runs many programs from one start (`crates/verne/cli/batch`), for a count in minutes;
+ * it names no statement inside a `let` block.
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): with
  * `--recursion` and with `--machine` (the default since #2847), each named, so neither depends on the
  * default; it agrees only if both agree with Julia, and a verdict that only the machine gives says
@@ -171,7 +173,7 @@ const BATCH = 250;
  * the tool exported from git, where there are no crates to find.
  */
 let built: string | undefined;
-const verneBinary = (): string => (built ??= join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne"));
+const verneBinary = (): string => (built ??= process.env.VERNE_BIN ?? join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne"));
 /** Programs run at once: four Julias are about 1 GB. */
 const JOBS = 4;
 
@@ -511,6 +513,8 @@ export async function readBounded(stream: ReadableStream<Uint8Array>, max: numbe
  * lines are read from the report, before them.
  */
 async function runOne(cmd: string[], file: string, seconds: number, dev = false): Promise<Outcome> {
+  const early = cmd[0] === verneBinary() ? batched.get(`${cmd[1] === "--recursion" ? "r" : "m"} ${file}`) : undefined;
+  if (early !== undefined) return early;
   const env = dev ? { ...process.env, ...DEV_ENV } : process.env;
   const p = Bun.spawn([...cmd, file], { cwd: BUILD, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   let timedOut = false;
@@ -525,10 +529,67 @@ async function runOne(cmd: string[], file: string, seconds: number, dev = false)
   const over = out.bytes > MAX_OUTPUT ? { bytes: out.bytes, digest: out.digest } : {};
   // A `capped` run killed by its own `timeout` (exit 137, not at the cap) ran out of time too.
   if (exit === 137 && !stderr.includes("memory cap") && cmd[0]?.endsWith("probe.sh")) timedOut = true;
+  return outcomeOf(exit, stdout, stderr, file, dev, timedOut, over);
+}
+
+/** A run's outcome from its exit status and what it wrote. */
+function outcomeOf(exit: number | null, stdout: string, stderr: string, file: string, dev: boolean, timedOut: boolean, over: { bytes?: number; digest?: string }): Outcome {
   const status = timedOut ? "timeout" : statusOf(exit, stderr);
   if (status === "ok" || timedOut) return { status, stdout, timedOut, ...over };
   const note = dev ? devNote(stderr) : undefined;
   return { status, stdout, timedOut, ...over, lines: traceLines(stderr, file), ...(note === undefined ? {} : { dev: note }) };
+}
+
+/** What `VERNE_BATCH` answered before the verdicts are taken: the outcome of each run asked of it. */
+const batched = new Map<string, Outcome>();
+
+/**
+ * Runs `asks` (`r PATH` or `m PATH`) on `bin`, a binary that makes Base's process once and copies it for each
+ * program (`crates/verne/cli/batch`): the answers go to `batched`. Its answer to each ask is
+ * `CODE OUT ERR\n`, then the two streams. A process that stops early, or is silent for a minute, ends the run
+ * it was in, and another goes on with the rest.
+ */
+async function runBatch(bin: string, asks: string[]): Promise<void> {
+  const chunks: string[][] = [];
+  for (let i = 0; i < asks.length; i += 200) chunks.push(asks.slice(i, i + 200));
+  await pool(chunks, JOBS, async (chunk) => {
+    let left = chunk;
+    while (left.length > 0) {
+      const p = Bun.spawn([bin], { cwd: BUILD, env: { ...process.env, ...DEV_ENV }, stdin: Buffer.from(`${left.join("\n")}\n`), stdout: "pipe", stderr: "ignore" });
+      let timedOut = false;
+      const kill = () => {
+        timedOut = true;
+        p.kill(9);
+      };
+      let timer = setTimeout(kill, 60_000);
+      let held = Buffer.alloc(0);
+      let n = 0;
+      for await (const part of p.stdout) {
+        held = held.length === 0 ? Buffer.from(part) : Buffer.concat([held, part]);
+        for (;;) {
+          const nl = held.indexOf(10);
+          if (nl < 0) break;
+          const [code = 0, out = 0, err = 0] = held.subarray(0, nl).toString("latin1").split(" ").map(Number);
+          const end = nl + 1 + out + err;
+          if (held.length < end) break;
+          const bytes = held.subarray(nl + 1, nl + 1 + out);
+          const ask = left[n++] ?? "";
+          const over = out > MAX_OUTPUT ? { bytes: out, digest: createHash("sha256").update(bytes).digest("hex") } : {};
+          batched.set(ask, outcomeOf(code, bytes.subarray(0, MAX_OUTPUT).toString("utf8"), held.subarray(nl + 1 + out, end).toString("utf8"), ask.slice(2), true, false, over));
+          held = Buffer.from(held.subarray(end));
+          clearTimeout(timer);
+          timer = setTimeout(kill, 60_000);
+        }
+      }
+      const exit = await p.exited;
+      clearTimeout(timer);
+      if (n < left.length) {
+        const ask = left[n++] ?? "";
+        batched.set(ask, { status: timedOut ? "timeout" : `exit ${exit}`, stdout: "", timedOut });
+      }
+      left = left.slice(n);
+    }
+  });
 }
 
 /** `f` over `items`, at most `jobs` at once, the results in `items`' order. */
@@ -634,6 +695,17 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
   const identity = juliaIdentity(julia);
   const cache = join(storeDir(), "julia-tests");
   mkdirSync(cache, { recursive: true });
+  const batch = process.env.VERNE_BATCH;
+  if (batch !== undefined) {
+    const paths = all.flatMap((x) => {
+      if (x.program === undefined) return [];
+      const path = join(programs, fileName(x.id));
+      writeFileSync(path, x.program);
+      return [path];
+    });
+    await runBatch(batch, paths.map((p) => `r ${p}`));
+    await runBatch(batch, paths.filter((p) => !batched.get(`r ${p}`)?.status.startsWith("not supported by verne")).map((p) => `m ${p}`));
+  }
   return pool(all, JOBS, async (x): Promise<Verdict> => {
     if (x.program === undefined) return { id: x.id, verdict: "skipped", detail: x.skip ?? "", hash: "" };
     const hash = programHash(x.program);
@@ -668,7 +740,7 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
     }
     // A refusal with no code that the development mode places only in the test's `let` block: the tool
     // narrows it to the statement inside that refused (`lib/julia_tests_narrow.ts`).
-    if (recursion.verdict === "refused" && recursion.detail === UNNAMED) {
+    if (recursion.verdict === "refused" && recursion.detail === UNNAMED && batch === undefined) {
       const top = Number(/:(\d+)$/.exec(verne.dev?.at ?? "")?.[1] ?? 0);
       const statement = top > 0 ? await narrowed(x.program, top, path) : null;
       if (statement !== null) recursion = { verdict: "refused", detail: refusalDetail(UNNAMED, { statement }) };

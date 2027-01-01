@@ -7,6 +7,7 @@
 //! is only whether a type is below it, and its own binders' values, the first ones; specificity and the
 //! printed signature keep the method's.
 
+use crate::builtins::{TYPENAME_COUNT, TYPENAME_SUPER_COUNTS, TYPENAME_SUPER_KINDS, TYPENAME_SUPER_STARTS, TYPENAME_SUPER_VALUES, TYPENAME_SUPER_WRAPPERS};
 use crate::gnodes::closed_id;
 use crate::Node;
 use crate::gstore::{copy_store, put_g, scoped, GArg, GNode};
@@ -298,4 +299,140 @@ pub fn split(store: &[Node], g: &[GNode], cs: &Option<Vec<u32>>, b: u32) -> Opti
     let n = g2.len();
     let bs = members(n, store, &mut g2, cs, b)?;
     Some((g2, bs))
+}
+
+// ---- An open type name below the one that a signature names
+
+/// The type name `w` applied to `args`, as its supertype: that type name and its arguments, from the table of the builtin
+/// ones (`slf.super_app`); none where it is a declared type, or an argument is a type of its own.
+fn super_app(w: u32, args: &[GArg]) -> Option<(u32, Vec<GArg>)> {
+    let i = w as usize;
+    if i >= TYPENAME_COUNT {
+        return None;
+    }
+    let s = TYPENAME_SUPER_WRAPPERS[i];
+    if s as usize >= TYPENAME_COUNT {
+        return None;
+    }
+    let from = TYPENAME_SUPER_STARTS[i] as usize;
+    let n = TYPENAME_SUPER_COUNTS[i] as usize;
+    let mut out: Vec<GArg> = Vec::new();
+    let mut j: usize = 0;
+    while j < n {
+        let at = from + j;
+        if at >= TYPENAME_SUPER_KINDS.len() {
+            return None;
+        }
+        let v = TYPENAME_SUPER_VALUES[at];
+        if TYPENAME_SUPER_KINDS[at] == 0 {
+            if v as usize >= args.len() {
+                return None;
+            }
+            out.push(crate::gstore::copy_arg(&args[v as usize]));
+        } else if TYPENAME_SUPER_KINDS[at] == 1 {
+            out.push(GArg::GInt(v as u64));
+        } else {
+            return None;
+        }
+        j += 1;
+    }
+    Some((s, out))
+}
+
+/// `w` applied to `args` raised to its supertype named `w2`, in at most `f` steps (`slf.climb`).
+fn climb(f: usize, g: &mut Vec<GNode>, w: u32, args: &[GArg], w2: u32) -> Option<u32> {
+    if f == 0 {
+        return None;
+    }
+    let (s, up) = super_app(w, args)?;
+    if s == w2 { put_g(g, GNode::App(s, up)) } else { climb(f - 1, g, s, &up, w2) }
+}
+
+/// The element `x` raised to the type name that `y` applies, where it applies another one (`slf.raised`).
+fn raised(g: &mut Vec<GNode>, x: u32, y: u32) -> Option<u32> {
+    let i = x as usize;
+    let j = y as usize;
+    if (i >= g.len()) | (j >= g.len()) {
+        return None;
+    }
+    let GNode::App(w2, _) = &g[j] else { return None };
+    let w2 = *w2;
+    let GNode::App(w, xs) = &g[i] else { return None };
+    let w = *w;
+    if w == w2 {
+        return None;
+    }
+    let args = crate::gstore::copy_args(xs);
+    climb(TYPENAME_COUNT, g, w, &args, w2)
+}
+
+/// The elements `xs`, each raised to the type name that `ys` (then `t`) has at its place; whether one was (`slf.raised_all`).
+fn raised_all(g: &mut Vec<GNode>, xs: &[u32], ys: &[u32], t: Option<u32>) -> (Vec<u32>, bool) {
+    let mut out: Vec<u32> = Vec::new();
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let y = if i < ys.len() { Some(ys[i]) } else { t };
+        let up = match y {
+            Some(y) => raised(g, xs[i], y),
+            None => None,
+        };
+        match up {
+            Some(h) => {
+                out.push(h);
+                any = true;
+            }
+            None => out.push(xs[i]),
+        }
+        i += 1;
+    }
+    (out, any)
+}
+
+/// The fixed elements and the rest of the tuple under `b`'s binders (`slf.elements`).
+fn elements(f: usize, g: &[GNode], b: u32) -> Option<(Vec<u32>, Option<u32>)> {
+    let i = b as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, x) => elements(f - 1, g, *x),
+        GNode::GTuple(ys) => Some((ys.to_vec(), None)),
+        GNode::GVararg(ys, t) => Some((ys.to_vec(), Some(*t))),
+        _ => None,
+    }
+}
+
+/// `h`'s run of binders over its tuple with the elements raised (`slf.climb_in`).
+fn climb_in(f: usize, g: &mut Vec<GNode>, h: u32, ys: &[u32], t: Option<u32>) -> Option<u32> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    let n = crate::gstore::copy_node(&g[i]);
+    match n {
+        GNode::All(x, l, u, b) => {
+            let b2 = climb_in(f - 1, g, b, ys, t)?;
+            put_g(g, GNode::All(x, l, u, b2))
+        }
+        GNode::GTuple(xs) => {
+            let (zs, any) = raised_all(g, &xs, ys, t);
+            if any { put_g(g, GNode::GTuple(zs)) } else { None }
+        }
+        GNode::GVararg(xs, r) => {
+            let (zs, any) = raised_all(g, &xs, ys, t);
+            if any { put_g(g, GNode::GVararg(zs, r)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// The signature `a` with each argument raised to the supertype that `b` names at its place, `Tuple{Vector{T}} where T` against
+/// `Tuple{AbstractArray}` as `Tuple{AbstractArray{T, 1}} where T` (`slf.climbed`): `a` is below it. None where no argument is.
+pub fn climbed(g: &[GNode], a: u32, b: u32) -> Option<(Vec<GNode>, u32)> {
+    let (ys, t) = elements(g.len(), g, b)?;
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let a2 = climb_in(n, &mut g2, a, &ys, t)?;
+    Some((g2, a2))
 }
