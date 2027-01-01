@@ -5,9 +5,10 @@ own README goes on saying "proved". So run this after a change of definition/, a
     bun check-folders.ts [--cores N] [--limit SECONDS] [--out DIR] [PART OF A PATH ...]
 
 It runs each folder's run.sh, check.sh or check.ts with AnTT's cache (--warm) where the script takes that. A folder with an AnTT library and no
-script is copied, and its library is checked against the definition and Rattle's. Each gets a new, empty work folder of its own under --out, which
-stays. Set RATTLE and ANTT; JULIA (1.14.0-rc1), RC2 (1.14.0-rc2) and YARDSTICK if they aren't where they are looked for; JULIA_TREE and
-JULIA_BIN for proved-repairs, which are about a patched Julia. The scripts see these, and
+script is copied, and its library is checked against the definition and Rattle's: the generated modules as they are in git, not made again. So
+unknown-inputs is checked as its `./antt.sh check src` does it; `bun flatten.ts --all` there makes them again, needs Bazel and isn't run. Each gets
+a new, empty work folder of its own under --out, which stays. Set RATTLE and ANTT; JULIA (1.14.0-rc1), RC2 (1.14.0-rc2) and YARDSTICK if they
+aren't where they are looked for; JULIA_TREE and JULIA_BIN for proved-repairs, which are about a patched Julia. The scripts see these, and
 nothing else of your settings: a longer limit in your shell would change what a script finds. It ends with 1 if something fails, and prints
 
     checks       the script ended with 0
@@ -68,6 +69,10 @@ for (const f of [...new Bun.Glob("**/src/Lib.antt").scanSync(here)].sort()) {
 const lib = join(env.RATTLE, "antt/lib"), logic = join(env.RATTLE, "rattle/logic");
 const mounts = {julia: join(here, "definition"), std: lib, native: join(lib, "native"), text: join(lib, "native-text"), reals: join(lib, "reals"),
     RattleIeee: join(logic, "semantics/ieee"), RattleIntegers: join(logic, "semantics/integers"), RattleFloats: join(logic, "floats"), RattleSep: join(logic, "sep")};
+// git doesn't keep this file: the definition's check.sh writes it. A fresh checkout has none, and then nothing that uses the definition checks.
+const project = join(here, "definition/antt-project.json");
+if (!existsSync(project)) writeFileSync(project, JSON.stringify({name: "julia", "native-extensions": ["nat", "char", "string"],
+    mounts: {std: lib, native: mounts.native, text: mounts.text, RattleIeee: mounts.RattleIeee, RattleIntegers: mounts.RattleIntegers}}) + "\n");
 function library(from: string, work: string) {
     cpSync(from, join(work, "library"), {recursive: true});
     // the library's own name stands in its imports
