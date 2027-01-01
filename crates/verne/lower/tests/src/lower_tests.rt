@@ -18,7 +18,7 @@ use eval::store::{bodies_of, defs_of, globals_of};
 use expect::{elements_are, eq, is_empty, note, quoted, Show, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
-use lower::reval::{reval_under, Flow, Stop};
+use lower::reval::{reval_calls, reval_under, Flow, Host as Bodies, Stop};
 use lower::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, reval_run_on, tree_run, tree_run_on};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
@@ -1447,6 +1447,49 @@ fn reval_runs_under_any_binding() -> u8
         expect_that_pure!(log, ended(flow), eq(Some(broken())));
         expect_that_pure!(log, p.trace, eq(vec![one.clone()]));
         expect_that_pure!(log, failing.events, eq(vec![one]));
+        Ok(())
+    }).finish()
+}
+
+/// `call` run by `reval` with the methods that `defs` defines (#2813), from Base's process: how it ended (none if out of
+/// fuel), and what it printed through `binding`.
+fn reval_called<O: Binding + Drop>(base: &Process, defs: &[u8], call: &[u8], fuel: u64, binding: O) -> Option<(Option<Outcome>, Vec<u8>)> {
+    let top = parse_top(defs)?;
+    let (_, p, _) = lower::run::run_program_from_by(eval::eval_ir::Root::Recursion, 1000000, top, base.clone());
+    let Some((names, res)) = resolve_first(call) else { return None };
+    let with = Bodies { bodies: bodies_of(&p).clone(), levels: semantics::profile::testing().limits.call_depth, fuel };
+    let (flow, process, _, _) = reval_calls(&with, 10000, names, res, p, binding, Refusing { next: 0 });
+    Some((ended(flow), stdout(&process)))
+}
+
+/// With a program's method bodies, `reval` calls a method as the machine does (#2813): its body runs, prints and throws
+/// where the call stands. A call whose fuel ended leaves `reval` without an answer.
+#[test]
+#[partial]
+fn reval_calls_methods() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let base = lower::base_source::base_process();
+        let two: &[u8] = b"f(a, b) = a + b\n";
+        expect_that_pure!(log, reval_called(&base, two, b"f(1, 2)\n", 10000, Vec::new()), eq(Some((Some(Outcome::Ok(Value::Int(3))), Vec::new()))));
+        // A method added to one of Base's functions.
+        let added: &[u8] = b"struct S end\nBase.length(::S) = 3\ns = S()\n";
+        expect_that_pure!(log, reval_called(&base, added, b"length(s)\n", 10000, Vec::new()), eq(Some((Some(Outcome::Ok(Value::Int(3))), Vec::new()))));
+        // Keyword arguments.
+        let kws: &[u8] = b"h(x; k = 1) = x - k\n";
+        expect_that_pure!(log, reval_called(&base, kws, b"h(7; k = 2)\n", 10000, Vec::new()), eq(Some((Some(Outcome::Ok(Value::Int(5))), Vec::new()))));
+        // Prints around a throw, caught by the caller; then the same through a pipe that fails.
+        let throws: &[u8] = b"g(x) = (print(x); throw(x))\n";
+        let caught: &[u8] = b"try\nprint(1)\ng(2)\nprint(3)\ncatch e\nprint(4)\ne\nend\n";
+        expect_that_pure!(log, reval_called(&base, throws, caught, 10000, Vec::new()), eq(Some((Some(Outcome::Ok(Value::Int(2))), b"124".to_vec()))));
+        expect_that_pure!(log, reval_called(&base, throws, b"g(2)\n", 10000, Failing::new(Stream::Stdout, 4294967264)), eq(Some((Some(broken()), b"2".to_vec()))));
+        // A body that never ends.
+        let ever: &[u8] = b"function w()\nwhile true\nend\nend\n";
+        expect_that_pure!(log, reval_called(&base, ever, b"w()\n", 100, Vec::new()), eq(Some((None, Vec::new()))));
         Ok(())
     }).finish()
 }
