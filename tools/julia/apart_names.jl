@@ -13,7 +13,7 @@ include(joinpath(@__DIR__, "gen_common.jl"))
 
 # The statements of Base's files, and the prelude's pins among them.
 pins = Tuple{String, Int, Int}[]
-for f in readdir(joinpath(ROOT, crate_path("lower"), "prelude", "files"); join = true), l in eachline(f)
+for l in eachline(joinpath(ROOT, crate_path("lower"), "prelude", "files.jl"))
     m = match(r"^#@ base/(\S+):(\d+)-(\d+)(?: made .*)?$", l)
     m === nothing || push!(pins, (m[1], parse(Int, m[2]), parse(Int, m[3])))
 end

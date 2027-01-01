@@ -28,11 +28,19 @@ bump, most rows are already there.
    line (`tests/conformance/tools/` reads JuliaSyntax's internals) is fixed first, and drift is run
    again, since a broken tool hides what is behind it. An **upstream bug** gets its issue, labelled
    `upstream-julia`, and a row on #245.
-4. **Regenerate the generated tables:** `bun tools/typescript/src/generated.ts` lists them, and those
-   that need Julia run under the new one once step 7 flips the pin; then `generated.ts --regen GEN...`,
-   naming each keyed one (`--check` lists them as stale), reruns them one at a time under the 1 GB cap
-   and records their new keys in `tools/generated_keys.tsv` (a new Julia changes every key, and
-   `--check` fails until they are recorded, #2325, #2774). Among them:
+4. **Renew everything that a tool makes, in one command:** `bun tools/typescript/src/renew.ts --julia PATH`,
+   where PATH is the new `julia`. It writes the pin (`tools/reference_julia`), moves each block of the small
+   prelude to the lines where its text stands in the new Base, and runs every generator in its order under the new
+   Julia, recording the new keys (#4424; `renew.ts --list` shows them). It ends with what it can't do, which is a
+   person's. Read these, in this order:
+   - each line `gone`: a block of the prelude whose text the new Base doesn't have. Read the new definition, and
+     take it or keep the block out; `prelude.ts --check`, which the command runs last, fails until each is settled.
+     The blocks that Verne writes differently from Base (`differs`) cite the same lines and need the same look;
+   - the diff of `crates/verne/lower/prelude/files.jl`: what now goes in of Base's whole files, and what no longer
+     does. A statement that left took its methods with it;
+   - the diffs of the tables, where a name or method that went away may be one that a spec names.
+
+   The tables among them that most often change:
    - the builtins table (`tools/julia/builtin_types.jl`);
    - the build-id table (`tools/julia/build_ids.jl`; it retires at 1.15, whose type hashes no longer
      read it, JuliaLang/julia#65077);
@@ -47,7 +55,7 @@ bump, most rows are already there.
    `types`, `eval`, `cli`, each a layer of one stack, each with its proofs passing. A layer cites the
    ledger rows it follows. Upstream changes to `<:` are part of the bump (RFC 05), in `types`' layer.
 7. **Flip the pin, in one layer at the top:**
-   - `tools/reference_julia`;
+   - `tools/reference_julia`, and what step 4's command wrote with it;
    - `@julia_src` and the external stdlib packages in `MODULE.bazel` (commit, `strip_prefix`, sha256;
      bazel/julia/README.md);
    - the reference profile (`tests/conformance/profiles/rc2.toml`, #1536), which its check holds equal to

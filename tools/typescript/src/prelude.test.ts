@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { blocks, constantOf, differs, expansions, expansionScript, fileLayout, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sourceFiles, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
+import { blocks, blocksIn, constantOf, differs, expansions, expansionScript, fileLayout, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sources, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -90,7 +90,7 @@ test("a file over the limit, or whose pins name two rc1 files, is refused", () =
 });
 
 test("the prelude's own pins are its blocks', and each file is under the limit", () => {
-  const all = sourceFiles().flatMap((f) => blocks(f, readFileSync(join(ROOT, f), "utf8")).blocks);
+  const all = sources().flatMap((s) => blocksIn(s).blocks);
   const { parts, problems } = partsOf();
   expect(problems).toEqual([]);
   const bytes = Buffer.from(preludeBytes());
@@ -106,7 +106,7 @@ test("the prelude's own pins are its blocks', and each file is under the limit",
 });
 
 test("Base.Sys's files run after Base's, from SYS_FROM on, their constants SYS_'s (#3152)", () => {
-  const all = sourceFiles();
+  const all = sources().map((s) => s.path);
   const sys = all.filter((f) => f.startsWith(`${SYS_DIR}/`));
   expect(sys.length).toBeGreaterThan(0);
   expect(all.slice(all.length - sys.length)).toEqual(sys);

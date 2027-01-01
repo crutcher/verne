@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 /**
  * The generated files, and a check that each matches its generator (#141; ported from
- * `tools/python/generated.py`, #829).
+ * `tools/python/generated.py`, #829). `renew.ts` is the command that renews them all and that presubmit runs; this is the
+ * list it works from, and the finer commands.
  *
  *     bun tools/typescript/src/generated.ts           list each generator, its outputs, and what it needs
  *     bun tools/typescript/src/generated.ts --check   rerun each unkeyed generator that can run here and report
@@ -17,15 +18,16 @@
  *                                                     rerun those keyed generators and record the key of each
  *                                                     whose output is current, leaving the files as they were
  *     bun tools/typescript/src/generated.ts --fix [--keyed] [--amend] [FILE...]
- *                                                     after a merge or a rebase (#3390): rerun each unkeyed
- *                                                     generator and keep what it writes; a keyed one whose key
+ *                                                     after a merge or a rebase (#3390): in order, rerun each
+ *                                                     unkeyed generator and keep what it writes; a keyed one whose key
  *                                                     is stale is rerun with `--keyed`, else named with the
  *                                                     `--regen` command. FILEs limit it to the generators that
  *                                                     write them; `--amend` stages what changed and amends HEAD
  *                                                     (for `git rebase --exec`). Exit 1 while anything is stale
  *     bun tools/typescript/src/generated.ts --driver BASE OURS THEIRS [PATH]
  *                                                     git's merge driver for the files `.gitattributes` marks
- *                                                     `merge=generated`: keeps ours and never conflicts
+ *                                                     `merge=generated`: keeps ours and never conflicts; the
+ *                                                     keys file is merged by rows (`mergeKeys`)
  *
  * **Generated files are never merged by lines (#3390).** Two layers that each change a generator's input
  * (a prelude block, a builtins row) both change its outputs, and git's conflict in those outputs was
@@ -64,19 +66,39 @@ import { Key, juliaClosure, tsClosure } from "../lib/reuse.ts";
 import { AUDIT, SCRIPT as AUDIT_SCRIPT } from "./builtins_audit.ts";
 import { OUTPUTS as builtinsOutputs, TABLE as BUILTINS_TABLE } from "./builtins_table.ts";
 import { files as ruleFiles } from "./rules.ts";
-import { byCodePoint, findJulia, haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
+import { FILES, SOURCE_DIR, SYS_DIR } from "./prelude.ts";
+import { TRIG_KERNELS } from "./prelude_trig.ts";
+import { byCodePoint, findJulia, haveReferenceJulia, juliaCommand, referenceJulia, ROOT, walk } from "../lib/toolkit.ts";
 
 /**
  * A generator, how to run it, and its outputs; `needs` is null, "julia" (the reference Julia), or a
  * reason it can't be rerun as a check. A keyed generator written in TypeScript names in `inputs` the files
- * it reads besides its own imports (its Julia script, a table), which its key hashes too.
+ * it reads besides its own imports (its Julia script, a table), which its key hashes too, and in `facts` what it takes
+ * from files that change more often than that does. `builds` is a Bazel target that must be built first. One that `grows`
+ * writes what Verne can do so far: its key says that its inputs are the same, not that a rerun would write the same, so
+ * `--rerun-keyed` leaves it out and `renew.ts --grow` asks it again.
  */
-export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null; keyed?: boolean; inputs?: string[] };
+export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null; keyed?: boolean; inputs?: string[]; facts?: () => string; builds?: string; grows?: boolean };
 
+/** The types that the crates' sources name, as prelude_methods.jl finds them there (its `VERNE_TYPES`). */
+function typeNames(): string {
+  const names = new Set<string>();
+  for (const c of ["base", "types", "dispatch", "eval", "lower"]) {
+    for (const f of walk(join(ROOT, cratePath(c), "src"), ".rt")) {
+      for (const m of readFileSync(f, "utf8").matchAll(/b"(?:[A-Za-z]+\.)*([A-Za-z_]\w*)(?:\{[^"]*)?"/g)) names.add(m[1]!);
+    }
+  }
+  return [...names].sort(byCodePoint).join("\n");
+}
+
+/** The generators, each after those whose outputs it reads. */
 export function generators(): Generator[] {
   const lexer = cratePath("lexer");
   const syntax = cratePath("syntax");
   const julia = (script: string) => juliaCommand(script);
+  const pinned = (dir: string) => readdirSync(join(ROOT, dir)).sort().map((f) => `${dir}/${f}`);
+  const baseFiles = pinned(SOURCE_DIR);
+  const handPinned = [...baseFiles, ...pinned(SYS_DIR), TRIG_KERNELS];
   return [
     {
       gen: "tools/typescript/src/kinds.ts",
@@ -119,6 +141,13 @@ export function generators(): Generator[] {
       keyed: true,
     },
     {
+      gen: "tools/julia/nfc_tables.jl",
+      command: julia("tools/julia/nfc_tables.jl"),
+      outputs: [`${cratePath("normalize")}/src/tables.rt`, `${cratePath("normalize")}/src/samples.rt`],
+      needs: "julia",
+      keyed: true,
+    },
+    {
       gen: "tools/julia/base_names.jl",
       command: julia("tools/julia/base_names.jl"),
       outputs: [`${cratePath("eval")}/src/base_names.rt`, `${cratePath("eval")}/specs/BaseNames.antt`],
@@ -133,22 +162,10 @@ export function generators(): Generator[] {
       keyed: true,
     },
     {
-      gen: "tools/julia/prelude_methods.jl",
-      command: julia("tools/julia/prelude_methods.jl"),
-      outputs: [`${cratePath("eval")}/src/prelude_methods.rt`, `${cratePath("eval")}/specs/PreludeMethods.antt`],
-      needs: "julia",
-      keyed: true,
-      // It reads the prelude's pins (#3298), so a new pinned block reruns it.
-      inputs: readdirSync(join(ROOT, cratePath("lower"), "prelude", "base")).sort().map((f) => `${cratePath("lower")}/prelude/base/${f}`),
-    },
-    {
-      gen: "tools/julia/base_methods.jl",
-      command: julia("tools/julia/base_methods.jl"),
-      outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
-      needs: "julia",
-      keyed: true,
-      // It reads each operator's code by its key from ops.rt, so a renumbering reruns it (#2730).
-      inputs: [`${cratePath("eval")}/src/ops.rt`],
+      gen: "tools/typescript/src/builtins_table.ts",
+      command: [process.execPath, "tools/typescript/src/builtins_table.ts"],
+      outputs: builtinsOutputs,
+      needs: null,
     },
     {
       gen: "tools/julia/builtin_types.jl",
@@ -163,25 +180,30 @@ export function generators(): Generator[] {
       needs: "julia",
     },
     {
-      gen: "tools/julia/nfc_tables.jl",
-      command: julia("tools/julia/nfc_tables.jl"),
-      outputs: [`${cratePath("normalize")}/src/tables.rt`, `${cratePath("normalize")}/src/samples.rt`],
-      needs: "julia",
-      keyed: true,
-    },
-    {
-      gen: "tools/typescript/src/builtins_table.ts",
-      command: [process.execPath, "tools/typescript/src/builtins_table.ts"],
-      outputs: builtinsOutputs,
+      gen: "tools/typescript/src/rules.ts",
+      command: ["bun", "tools/typescript/src/rules.ts"],
+      outputs: [...ruleFiles().keys()],
       needs: null,
     },
     {
-      gen: "tools/typescript/src/builtins_audit.ts",
-      command: [process.execPath, "tools/typescript/src/builtins_audit.ts"],
-      outputs: [AUDIT],
+      gen: "tools/julia/base_methods.jl",
+      command: julia("tools/julia/base_methods.jl"),
+      outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
       needs: "julia",
       keyed: true,
-      inputs: [AUDIT_SCRIPT, BUILTINS_TABLE],
+      // It reads each operator's code by its key from ops.rt, so a renumbering reruns it (#2730).
+      inputs: [`${cratePath("eval")}/src/ops.rt`],
+    },
+    {
+      // Base's whole files (#4424): the statements that Verne takes, which the driver says.
+      gen: "tools/typescript/src/base_files.ts",
+      command: ["bun", "tools/typescript/src/base_files.ts", "--write"],
+      outputs: [FILES],
+      needs: "julia",
+      keyed: true,
+      builds: `//${cratePath("lower")}/driver:lower_driver_unproved`,
+      grows: true,
+      inputs: [...handPinned, "tools/julia/base_statements.jl", "tools/julia/base_loops.jl"],
     },
     {
       gen: "tools/typescript/src/prelude.ts",
@@ -190,10 +212,30 @@ export function generators(): Generator[] {
       needs: null,
     },
     {
-      gen: "tools/typescript/src/rules.ts",
-      command: ["bun", "tools/typescript/src/rules.ts"],
-      outputs: [...ruleFiles().keys()],
-      needs: null,
+      gen: "tools/julia/prelude_methods.jl",
+      command: julia("tools/julia/prelude_methods.jl"),
+      outputs: [`${cratePath("eval")}/src/prelude_methods.rt`, `${cratePath("eval")}/specs/PreludeMethods.antt`],
+      needs: "julia",
+      keyed: true,
+      // It reads the prelude's pins (#3298), so a new pinned block reruns it, and the types that the crates name.
+      inputs: [...baseFiles, FILES, `${cratePath("types")}/src/builtins.rt`],
+      facts: typeNames,
+    },
+    {
+      gen: "tools/julia/apart_names.jl",
+      command: julia("tools/julia/apart_names.jl"),
+      outputs: [`${cratePath("eval")}/src/apart_names.rt`, `${cratePath("eval")}/specs/ApartNames.antt`],
+      needs: "julia",
+      keyed: true,
+      inputs: [FILES],
+    },
+    {
+      gen: "tools/typescript/src/builtins_audit.ts",
+      command: [process.execPath, "tools/typescript/src/builtins_audit.ts"],
+      outputs: [AUDIT],
+      needs: "julia",
+      keyed: true,
+      inputs: [AUDIT_SCRIPT, BUILTINS_TABLE],
     },
     {
       gen: "tools/typescript/src/answer_unfolded.ts",
@@ -253,7 +295,9 @@ export function keyOf(g: Generator, julia: { id: string; base: string }): string
     .tree("base", julia.base)
     .files("outputs", g.outputs);
   // Only a generator that names inputs hashes them, so the keys recorded before `inputs` stay as they were.
-  return (g.inputs?.length ? key.files("inputs", g.inputs) : key).digest();
+  if (g.inputs?.length) key.files("inputs", g.inputs);
+  if (g.facts) key.text("facts", g.facts());
+  return key.digest();
 }
 
 /**
@@ -292,6 +336,16 @@ export function capped(g: Pick<Generator, "needs">, command: string[]): string[]
   return g.needs === "julia" ? ["tools/shell/probe.sh", "--mem", JULIA_MEM, ...command] : command;
 }
 
+/** Runs one generator, what it `builds` first (outside the cap, which would hold Bazel's server): null, or why it failed. */
+function run(g: Generator, out: "pipe" | "inherit"): string | null {
+  const steps = [...(g.builds ? [["bazel", "build", "--norun_validations", g.builds]] : []), capped(g, g.command!)];
+  for (const [cmd = "", ...args] of steps) {
+    const done = spawnSync(cmd, args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", out, out], maxBuffer: 1 << 28 });
+    if (done.error !== undefined || done.status !== 0) return (done.stderr ?? "").trim().split("\n").slice(-1)[0] || String(done.status ?? done.error);
+  }
+  return null;
+}
+
 /** The command that reruns stale keyed generators and records their keys, as `--check` prints it. */
 export const regenCommand = (gens: string[]) => `bun tools/typescript/src/generated.ts --regen ${gens.join(" ")}`;
 
@@ -305,6 +359,21 @@ export function mergedAsGenerated(gens: Generator[] = generators()): string[] {
   return [...new Set([...gens.filter((g) => g.command !== null).flatMap((g) => g.outputs), KEYS])].sort(byCodePoint);
 }
 
+/**
+ * The merge of the keys file, by rows: a key that one side changed is that side's, and one that both changed differently
+ * goes, as its generator has to be rerun on the merged inputs. (A key is never believed: it has to equal `keyOf`, so a
+ * wrong row here costs a rerun and no more.)
+ */
+export function mergeKeys(base: Map<string, string>, ours: Map<string, string>, theirs: Map<string, string>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const gen of new Set([...ours.keys(), ...theirs.keys()])) {
+    const [b, o, t] = [base.get(gen), ours.get(gen), theirs.get(gen)];
+    const key = o === t || t === b ? o : o === b ? t : undefined;
+    if (key !== undefined) out.set(gen, key);
+  }
+  return out;
+}
+
 /** The generators `--fix` reruns: those that write one of `files`, or every one when none is named. */
 export function owning(gens: Generator[], files: string[]): Generator[] {
   return files.length === 0 ? gens : gens.filter((g) => g.outputs.some((o) => files.includes(o)) || (files.includes(KEYS) && g.keyed === true));
@@ -312,12 +381,13 @@ export function owning(gens: Generator[], files: string[]): Generator[] {
 
 export function main(argv: string[]): number {
   if (argv[0] === "--driver") {
-    // Ours (`%A`) is the merge's result as it stands: keep it, and say what to run (#3390).
     if (argv.length < 4) {
       console.error(USAGE);
       return 2;
     }
-    console.error(`generated.ts: ${argv[4] ?? argv[2]}: kept one side of the merge; rerun its generator: bun tools/typescript/src/generated.ts --fix`);
+    // Ours (`%A`) is the merge's result as it stands: keep it, and say what to run (#3390).
+    if (argv[4] === KEYS) writeKeys(mergeKeys(readKeys(argv[1]), readKeys(argv[2]), readKeys(argv[3])), argv[2]);
+    console.error(`generated.ts: ${argv[4] ?? argv[2]}: kept one side of the merge; rerun its generator: bun tools/typescript/src/renew.ts`);
     return 0;
   }
   let mode: "list" | "check" | "keys" | "regen" | "fix" = "list";
@@ -392,7 +462,7 @@ export function main(argv: string[]): number {
         bad += 1;
         continue;
       }
-      if (!rerunKeyed) {
+      if (!rerunKeyed || g.grows) {
         console.log(`${gen}: current (its inputs and outputs match its recorded key: not rerun)`);
         continue;
       }
@@ -407,7 +477,7 @@ export function main(argv: string[]): number {
     } else console.log(`${gen}: current`);
   }
   if (stale.length > 0) {
-    console.log(`\nNo generator was run for a stale key. Rerun ${stale.length === 1 ? "it" : "them"} (each under probe.sh --mem ${JULIA_MEM}), keep the output and record the key${stale.length === 1 ? "" : "s"}:`);
+    console.log(`\nNo generator was run for a stale key. \`bun tools/typescript/src/renew.ts\` renews whatever is stale, in order; or rerun ${stale.length === 1 ? "it" : "them"} (each under probe.sh --mem ${JULIA_MEM}), keep the output and record the key${stale.length === 1 ? "" : "s"}:`);
     console.log(`  ${regenCommand(stale)}`);
   }
   return bad ? 1 : 0;
@@ -451,10 +521,9 @@ function regen(only: string[]): number {
     if (!g.keyed || g.command === null || !only.includes(g.gen)) continue;
     const before = keys.get(g.gen);
     console.log(`${g.gen}: running ${capped(g, g.command).join(" ")}`);
-    const [cmd = "", ...args] = capped(g, g.command);
-    const run = spawnSync(cmd, args, { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] });
-    if (run.error !== undefined || run.status !== 0) {
-      console.log(`${g.gen}: the generator failed (status ${run.status ?? run.error}): its key is left as it was`);
+    const why = run(g, "inherit");
+    if (why !== null) {
+      console.log(`${g.gen}: the generator failed (status ${why}): its key is left as it was`);
       bad += 1;
       continue;
     }
@@ -467,13 +536,14 @@ function regen(only: string[]): number {
 }
 
 /**
- * `--fix` (#3390): rerun every unkeyed generator of `files` (all, when none is named) and keep what it writes,
- * then the keyed ones whose key is stale: rerun with `keyedToo` (`--regen`'s run, key recorded), else named
- * with the command that does it. Unkeyed ones go first, since their outputs are keyed ones' inputs (ops.rt is
- * base_methods.jl's, the prelude prelude_methods.jl's). With `amend`, what changed is staged and HEAD amended.
- * Exit 1 while a generator failed or a key is left stale.
+ * `--fix` (#3390), and what `renew.ts` does: every generator of `files` (all, when none is named) in the order of
+ * `generators()`, where each stands after those whose outputs it reads (ops.rt is base_methods.jl's, files.jl
+ * prelude.ts's, both prelude_methods.jl's). An unkeyed one is rerun, and what it writes is kept. A keyed one whose key is
+ * stale is rerun with `keyedToo` (`--regen`'s run, key recorded), else named with the command that does it. With
+ * `amend`, what changed is staged and HEAD amended. Exit 1 while a generator failed or a key is left stale; one that
+ * fails stops those after it, which would read what it left.
  */
-function fix(files: string[], keyedToo: boolean, amend: boolean): number {
+export function fix(files: string[], keyedToo: boolean, amend: boolean, again: string[] = []): number {
   const unknown = files.filter((f) => !mergedAsGenerated().includes(f));
   if (unknown.length > 0) {
     console.error(`generated.ts --fix: not a generated file: ${unknown.join(", ")}`);
@@ -481,57 +551,58 @@ function fix(files: string[], keyedToo: boolean, amend: boolean): number {
   }
   const gens = owning(generators(), files).filter((g) => g.command !== null);
   const haveJulia = haveReferenceJulia();
-  const changed: string[] = [];
+  const julia = haveJulia ? juliaBase() : null;
+  const changed = new Set<string>();
+  const stale: string[] = [];
   let bad = 0;
   for (const g of gens) {
-    if (g.keyed || g.command === null) continue;
-    if (g.needs === "julia" && !haveJulia) {
+    if (g.needs === "julia" && (!haveJulia || (g.keyed && julia === null))) {
       console.log(`${g.gen}: not rerun, since julia ${referenceJulia()} isn't on the path`);
       bad += 1;
       continue;
     }
-    const saved = new Map(g.outputs.map((o) => [o, read(join(ROOT, o))]));
-    const [cmd = "", ...args] = capped(g, g.command);
-    const run = spawnSync(cmd, args, { cwd: ROOT, encoding: "utf8" });
-    if (run.error !== undefined || run.status !== 0) {
-      for (const [o, data] of saved) if (data !== null) writeFileSync(join(ROOT, o), data);
-      console.log(`${g.gen}: the generator failed (${(run.stderr ?? "").trim().split("\n").slice(-1)[0] || run.status}): its outputs are left as they were`);
-      bad += 1;
+    if (g.keyed && !again.includes(g.gen) && readKeys().get(g.gen) === keyOf(g, julia!)) {
+      console.log(`${g.gen}: current (by its key)`);
       continue;
+    }
+    if (g.keyed && !keyedToo) {
+      stale.push(g.gen);
+      continue;
+    }
+    const saved = new Map(g.outputs.map((o) => [o, read(join(ROOT, o))]));
+    const why = run(g, "pipe");
+    if (why !== null) {
+      for (const [o, data] of saved) if (data !== null) writeFileSync(join(ROOT, o), data);
+      console.log(`${g.gen}: the generator failed (${why}): its outputs are left as they were, and those after it aren't run`);
+      bad += 1;
+      break;
     }
     const differ = g.outputs.filter((o) => {
       const now = read(join(ROOT, o));
       const was = saved.get(o) ?? null;
       return now === null || was === null ? now !== was : !now.equals(was);
     });
-    changed.push(...differ);
-    console.log(differ.length > 0 ? `${g.gen}: rewrote ${differ.join(", ")}` : `${g.gen}: current`);
-  }
-  const keyedGens = gens.filter((g) => g.keyed);
-  if (keyedGens.length > 0) {
-    const julia = haveJulia ? juliaBase() : null;
-    if (julia === null) {
-      console.log(`the keyed generators' keys can't be checked: julia ${referenceJulia()} isn't on the path`);
-      bad += 1;
-    } else {
+    for (const o of differ) changed.add(o);
+    if (g.keyed) {
       const keys = readKeys();
-      const stale = keyedGens.filter((g) => keys.get(g.gen) !== keyOf(g, julia)).map((g) => g.gen);
-      if (stale.length > 0 && keyedToo) {
-        if (regen(stale) !== 0) bad += 1;
-        changed.push(...keyedGens.filter((g) => stale.includes(g.gen)).flatMap((g) => g.outputs), KEYS);
-      } else if (stale.length > 0) {
-        console.log(`a keyed generator's key is stale; rerun with --keyed, or: ${regenCommand(stale)}`);
-        bad += 1;
-      }
+      const key = keyOf(g, julia!);
+      if (keys.get(g.gen) !== key) changed.add(KEYS);
+      keys.set(g.gen, key);
+      writeKeys(keys);
     }
+    console.log(differ.length > 0 ? `${g.gen}: rewrote ${differ.join(", ")}` : `${g.gen}: ${g.keyed ? "rerun, and its output is the same" : "current"}`);
   }
-  if (amend && changed.length > 0) {
+  if (stale.length > 0) {
+    console.log(`a keyed generator's key is stale; rerun with --keyed, or: ${regenCommand(stale)}`);
+    bad += 1;
+  }
+  if (amend && changed.size > 0) {
     const add = spawnSync("git", ["add", "--", ...changed], { cwd: ROOT, stdio: "inherit" });
     const commit = add.status === 0 ? spawnSync("git", ["-c", "core.editor=true", "commit", "-q", "--amend", "--no-edit"], { cwd: ROOT, stdio: "inherit" }) : add;
     if (commit.status !== 0) {
       console.log("generated.ts --fix: staging or amending failed");
       bad += 1;
-    } else console.log(`generated.ts --fix: amended HEAD with ${changed.length} rewritten file(s)`);
+    } else console.log(`generated.ts --fix: amended HEAD with ${changed.size} rewritten file(s)`);
   }
   return bad ? 1 : 0;
 }

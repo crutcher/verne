@@ -31,12 +31,13 @@ computed at build time (`isunix() = true`). `prelude.ts --check` asks the refere
 is the reference's, recorded, not written by hand. Such a block goes away when Verne runs rc1's loop.
 `osinfo.jl`'s ten predicates of no arguments are the only ones (#3152's decision comment).
 
-**Whole files (#4424).** `files/*.jl` hold what goes in of whole files of Base, in the order in which Base loads
-them (`tools/typescript/src/base_files.ts`, whose `FILES` names them). The tool gives each top-level statement to
+**Whole files (#4424).** `files.jl` holds what goes in of whole files of Base, in the order in which Base loads
+them: a line `#@@ 001_essentials.jl` opens each piece of at most 10,000 bytes, and nothing else tells them apart
+(`tools/typescript/src/base_files.ts`, whose `FILES` names them). The tool gives each top-level statement to
 Verne after the small prelude and the statements before it. What runs goes in, its text unchanged; what Verne
-refuses is left out, that statement alone, and `--list FILE` writes its reason. Don't edit these files: change
-`FILES` or what Verne takes, then run `base_files.ts --write`, this generator, `tools/julia/prelude_methods.jl` and
-`tools/julia/apart_names.jl`.
+refuses is left out, that statement alone, and `--list FILE` writes its reason. Don't edit `files.jl`, and don't merge
+it by hand: change `FILES` or what Verne takes, then run `bun tools/typescript/src/renew.ts --grow`, which writes it
+again and then everything that is made from it.
 
 **Blocks that a loop makes (#4424).** Verne has no `@eval` yet. So a definition that one of Base's `@eval`
 statements makes stands under a pin `#@ base/FILE.jl:A-B made L` (`made L in Math` for one of `Base.Math`): A to B are
@@ -54,7 +55,7 @@ statement (`tools/julia/base_loops.jl`), and `--check` asks the reference again.
   A constant that a spec names may not exceed 10,000 bytes (#2988), so the generator refuses a file past
   that: split it into pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one
   file's pins must name one rc1 file;
-  `generated.ts --check` fails while it is stale.
+  `renew.ts --check` fails while it is stale.
 
 **How it runs.** `lower::base_source::base_process` (#2748) parses the files one by one, with positions
 relative to the joined source. It assembles the statements and runs them with `lower::base_source::run_prelude`

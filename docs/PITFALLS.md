@@ -444,10 +444,10 @@ Each of these passed its own layer's checks and failed at the batch presubmit, o
 repair, on the first day run with a pool of agents (#1720, #1717). An agent's own checks can't see
 a sibling layer, so the rule is what to do before handing off.
 
-- **Rerun the generators after every rebase onto `main`** (`bun tools/typescript/src/generated.ts
-  --fix`, or `git rebase origin/main --exec 'bun tools/typescript/src/generated.ts --fix --amend'` for a
+- **Rerun the generators after every rebase onto `main`** (`bun tools/typescript/src/renew.ts`,
+  or `git rebase origin/main --exec 'bun tools/typescript/src/generated.ts --fix --amend'` for a
   stack; since #3390 a generated file keeps one side of a merge, never conflicting, so it is stale until
-  then). A generated table is stale as soon as a sibling layer adds a row to its source:
+  then; `renew.ts` in the middle of a merge settles the ones that git couldn't, #4424). A generated table is stale as soon as a sibling layer adds a row to its source:
   `NAME_MODULES` and `NAME_INITS` were generated over 36 declarations, #744 had added four, and the
   batch failed on the generated-file check (#1636).
 - **A name imported twice merges cleanly and doesn't build.** One layer imported `builtin_supers` on

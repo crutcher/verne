@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { capped, checkOne, generators, KEYS, keyOf, main, mergedAsGenerated, owning, readKeys, regenCommand, writeKeys } from "./generated.ts";
+import { capped, checkOne, generators, KEYS, keyOf, main, mergedAsGenerated, mergeKeys, owning, readKeys, regenCommand, writeKeys } from "./generated.ts";
 
 let root = "";
 const gen = [process.execPath, "gen.ts"];
@@ -145,4 +145,20 @@ test("--fix reruns the generators that write the files named, or all; the keys f
 test("the merge driver keeps ours and never conflicts; too few arguments is a usage error", () => {
   expect(main(["--driver", "base", "ours", "theirs", "x.rt"])).toBe(0);
   expect(main(["--driver", "base"])).toBe(2);
+});
+
+test("the keys file is merged by rows: a change of one side stays, and two different ones make the key stale", () => {
+  const m = (...rows: [string, string][]) => new Map(rows);
+  const base = m(["a", "1"], ["b", "1"], ["c", "1"], ["d", "1"]);
+  const ours = m(["a", "2"], ["b", "1"], ["c", "2"], ["d", "2"], ["e", "1"]);
+  const theirs = m(["a", "1"], ["b", "3"], ["c", "3"], ["d", "2"], ["f", "1"]);
+  expect(mergeKeys(base, ours, theirs)).toEqual(m(["a", "2"], ["b", "3"], ["d", "2"], ["e", "1"], ["f", "1"]));
+});
+
+test("each generator comes after those whose outputs it reads", () => {
+  const at = new Map<string, number>();
+  generators().forEach((g, i) => g.outputs.forEach((o) => at.set(o, i)));
+  generators().forEach((g, i) => {
+    for (const f of g.inputs ?? []) expect([g.gen, f, (at.get(f) ?? -1) < i]).toEqual([g.gen, f, true]);
+  });
 });
