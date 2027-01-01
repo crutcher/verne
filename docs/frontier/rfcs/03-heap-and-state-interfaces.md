@@ -1,210 +1,232 @@
-# RFC 03: A heap that never collects in the spec, behind state interfaces
+# RFC 03: Stable handles for a moving heap
 
-> **Verdict: pending review.** Brief: [../reviews/03-heap-and-state-interfaces.md](../reviews/03-heap-and-state-interfaces.md).
+```julia
+mutable struct Cell
+    x::Int
+end
+a = Cell(1)
+b = Cell(1)
+p = a
+println(a === b)                       # false
+p.x = 7
+println(a.x, " ", b.x)                 # 7 1
+println(typeof((a,)) === typeof((b,))) # true
+```
 
-*Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
-`crates/verne/`; line numbers are at `7f00e9a`. Research behind it, in `docs/frontier/research/`: heap
-(all), proofeng (R2, R4, P1), perf (R1, R3, P2), programs (R4–R5).*
+The two calls need different objects. The two names `p` and `a` need the same object,
+wherever it moves. The last line needs one answer about a type. It says nothing about
+how many copies of the integer 1 the evaluator keeps.
 
-## Context
+> **Second version for [#945].** Use lenses to work on parts of the state. Keep interning
+> call types in the definition of a run. A collector can reuse storage under both decisions.
+> This replaces the [first draft][old].
 
-Verne is Julia 1.14's core, written in Rattle (a verified language) with specs and proofs in AnTT. Every
-`eval_ir` function's contract says its result and its new `Machine` are *equal* to a spec function's
-(`m.new ≡ spec…`). All evaluator state that outlives a statement lives in one record, `Process`
-(`eval/specs/Process.antt`): globals, definitions with the type store, and the output trace. `eval_ir`
-(IR), `reval` (resolved trees, `lower/specs/Reval.antt`), the CLI and the lowering proofs all share it.
-Today every Julia value is an immutable tree, copied on read; there is no heap.
+## Where this starts
 
-Milestones involved (`docs/SPEC.md:244-256`): **M8** heap and arrays (the collector, `Vector`, `String`,
-`Symbol`, `Char`), then everything after it, since each later feature adds state. The parts touched:
-SPEC.md's heap claims (`docs/SPEC.md:198-205`), `Process`, `Value`, the builtins' signatures, and the
-relations `Agree` and `Matches` in the lowering proofs.
+- **Already built.** [Process] holds a store, a trace and the current module. The store
+  has cells, definitions and a world age. A [reference] to a mutable instance carries a
+  handle. The machine remembers pending requests. [Machine and recursion][agree] agree
+  under the same binding, down to the process and the binding's state. There are already
+  [lenses] and a [frame rule][frame] for running a small action on a large state.
+- **Overtaken.** The first draft gave the next index to the next object. [#3571] and
+  #3608 put allocation across the [binding boundary][allocation]. The binding answers a
+  request naming the declaration and size (currently zero for a new struct). The binding
+  chooses the handle and advances its counter. Eval owns the contents. Comparing
+  only output and the ending misses those requests. Retire the M8 timetable.
+- **Still right.** The logical heap is a finite map from handles to cells.
+  Its domain grows. Updates change contents. Only the implementation collects.
+  Keep the type store separate. Every physical representation must justify its reads
+  and writes. Weak references and finalizers, which can reveal collection, stay out.
 
-## Problem
+**Publication after [#3669].** Assume fresh handles can arrive out of order, `slot_of`
+finds their rows, and `Alike` permits a permutation of handles. At the drafting base
+`4d1a44a235`, [grant] requires the heap's end, and [Interaction] renames only versions.
+If the landing keeps consecutive grants, specialize admission to the next logical index
+and use identity lookup until slots can move. If it omits renaming, keep handles equal
+and prove the simulation below before the first pass that renames them. A different
+index must satisfy the same heap laws. Freshness alone cannot justify the law for
+different starting counters. See the integer example below.
 
-Four decisions are best made before M8's first layer, and each gets more expensive with every proof
-written against the current shape.
+## Focus on the part that changes
 
-1. **SPEC.md's third heap claim makes collection a change of the model.** "A collection leaves the model
-   unchanged on everything reachable from the roots" (`docs/SPEC.md:205`) means the model after a
-   collection differs on unreachable objects. Every `eval_ir` contract is an exact equality, and lowering
-   relates the two semantics by `Process` equality (`Agree`). Under claim 3, each of those turns into
-   "agrees on the reachable part", a relation that must be a congruence for the whole evaluator and carried
-   through 5,078 lines of `Refine.antt`.
-2. **The state has grown field by field, and each widening rippled** through the proofs. A heap makes
-   every array builtin need more of the state.
-3. **There are almost no abstraction barriers.** Nearly every spec definition is `abbrev pub`, so proofs
-   unfold records directly, and a new field touches every place one is built.
-4. **Contracts already observe internals a faster engine won't reproduce.** `spec.apply` interns a call
-   tuple type and returns the grown type store. A dispatch cache hit that skips interning is then *not
-   equal* to the spec, though no Julia program can tell.
+A lens gives a field's reader, setter and three laws. Reading after setting gives the
+new value. Writing back what was read does nothing. The last write wins. Compose lenses
+from machine to process to store to heap. **Focus on the whole heap**, including its
+index. A handle can be absent, so looking one up returns an option.
 
-## Evidence
+Write setters by record update. Run an action on its part with `zoom`. Once we show that
+replacing the heap keeps the world age, `keeps-zoom` gives that fact for every heap
+action. Use the joint focus on definitions and heap when [checking a field assignment][field]
+can grow the type store. Give a pure builtin only the inputs it reads.
 
-- **SPEC.md's heap claims.** `docs/SPEC.md:198-205`: the store is "a finite map from handles to objects";
-  "every handle that is reachable from the roots names a live object whose layout matches its type";
-  "reads and writes act on the model as map lookup and update"; "a collection leaves the model unchanged
-  on everything reachable from the roots". *Rechecked.*
-- **Contracts are equalities.** For example `call` (`eval/src/eval_ir.rt:313-315`):
-  `ensures { m.new ≡ (spec.call_with … m.old).1 }`. *Rechecked.*
-- **Lowering relates processes by equality.** `Agree` (`lower/proofs/Refine.antt:100-103`) begins
-  `Machine.process m ≡ rv.RState.process s`. `Refine.antt` is 5,078 lines. *Rechecked.*
-- **Widenings rippled.** Adding `bodies` (bd629e2) changed 17 files; one shared `run_builtin` (087f6c5)
-  changed 21, including `Refine.antt` and `Front.antt` (`git show --stat`). *Rechecked; the draft's 13 and
-  17 are corrected here.* seL4's experience: a cross-cutting feature cost 17–32% of the original proof
-  effort, in proportion to the invariants it added, not its code size. *From the proofeng report.*
-- **No barriers.** In `crates/verne/*/specs/*.antt`, 1,758 definitions are `abbrev pub`, 77
-  `unfoldable pub`, and 6 plain `pub`, though AnTT shuts definitions by default. `find` (`:82`),
-  `assign` (`:116`), `define_const` (`:122`), `set_defs` (`:127`), `set_globals` (`:130`) and `emit`
-  (`:133`) in `eval/specs/Process.antt` are all `abbrev`. *Rechecked.*
-- **Opacity has failed here before.** `docs/PITFALLS.md:89-91`: making `keeps` `unfoldable` "left 249
-  goals", because the tactic didn't discharge the rules' side conditions. *Rechecked.*
-- **Contracts observe interning.** `apply` (`eval/specs/EvalIr.antt:207-216`) computes
-  `call_type (pr.Defs.store defs) fv vs` and puts the grown store into the machine
-  (`with_process (pr.set_defs (d.with_store ty.0 defs) p) m`) before dispatching. *Rechecked.*
-- **Builtins' callers.** `call_full` has 5 call sites outside its definition (`git grep call_full`).
-  *Rechecked.*
-- **The type store is append-only, and its lemmas use that** (`types/lemmas/Stable.antt`). *Rechecked
-  (file).* A mutable, collected heap isn't prefix-monotone.
-- **Julia has cycles.** On 1.14.0-rc1, `v = Any[]; push!(v, v); println(v)` prints
-  `Any[Any[#= circular reference @-1 =#]]`. *Rechecked.*
-- **Values are copied on read.** Reading an 800-element tuple from a slot costs about 11 ns per element
-  on the `verne` binary. *From the perf report, measured on a loaded machine.*
-- **`objectid` is an address hash.** Julia's `objectid` of a mutable is `inthash(address)`, and differs
-  between processes, so `Dict` order with mutable keys does too. *From the heap report.*
+Keep ordinary functions and named lemmas beside the definitions. Clients use the laws
+below. Only the implementation proof needs to unfold the layout. Leave the equations
+readable. This needs no project-wide opacity rule, new evaluator parameter or conversion
+of `Matches` and `Agree` to records.
 
-## Proposal
+**Alternative tried.** Package the operations and law in a record. In AnTT both clients
+installed an absent key, wrote it, then read any key and preserved an unrelated world.
+With an existing focus the lens client took 11 lines against 13 for the record.
+Adding a second layout that fills holes cost 12 implementation lines for either,
+then 2 client lines against 4. Changing the heap type as well cost the lens 3 more
+lines once. A new focus costs 7. Counts include proofs and exclude blank lines,
+imports and comments. Choose the lens because the field and frame proof already
+exist. Use a local record if several clients repeatedly pass the same operations and
+proofs together.
 
-Four decisions, then smaller rules.
+## What the heap promises
 
-1. **The spec heap only grows.** Collection is a property of the representation, invisible to every
-   evaluator theorem: `collect` keeps `store.new ≡ store.old` (the model) and keeps everything reachable
-   physically present. Replace SPEC.md's third heap claim with this.
-2. **The heap lives in `Process`.** Its primitive objects are **`Memory`** (a sequence of possibly
-   unassigned values) and **struct instances**. `Array` is a mutable struct over a `Memory`, as upstream
-   Julia builds it.
-3. **State is reached through interfaces with laws,** not by unfolding records. Data a later milestone
-   will re-represent (bindings, the trace, definitions, frames, and the heap from its first line) becomes
-   `unfoldable pub` behind CompCert-style get/set laws. Step functions stay transparent.
-4. **Two observation levels.** Inside the semantics stack (`reval` ⇄ `eval_ir`), processes stay *equal*:
-   `reval` allocates exactly where the IR allocates, in order. Below the spec (caches, compiled paths, any
-   backend), the obligation is `agrees`: the same trace and ending, with globals and definitions equal up
-   to an embedding of store handles.
+Give [the heap section of the spec][spec] these clauses in [#3687]'s documentation change.
 
-### The heap (`eval/specs/Heap.antt`, later `crates/heap`)
+1. **Admit.** Check the 2³²-cell limit against the number issued before asking.
+   A sweep cannot reopen capacity. Ask once. Check width before narrowing to 32 bits.
+   Refuse a duplicate, oversized handle or wrong reply. Install only a fresh grant.
+   Failure preserves the heap. The binding may still advance. Keep the checks
+   even for a trusted binding ([RFC 01][one]).
+   An out-of-memory reply gives R4832. The plan in #3601 makes it a catchable
+   `OutOfMemoryError`. Host limits stay outside Julia handlers ([RFC 12][twelve]).
+2. **Read and update.** In a well-formed state each reachable reference names a cell
+   of the right layout. Check the target before writing. Installation and update give
+   new contents at that handle and the old lookup elsewhere. Preserve unrelated state.
+   Route field access, [pointer loads][pointer], integer resolution and [write-back][writes]
+   through the same lookup. A foreign write names a buffer by position in the request.
+   The buffer names the cell by handle. A body with the `footprint` effect writes
+   only to cells granted to it. [Heap length][effects] measures the logical domain.
+   It cannot tell which cells those are.
+3. **Collect.** Keep the logical map exactly. Physical keys are unique and belong to
+   that map. `slot_of h` finds exactly the row tagged `h`, if any. Retained cells agree
+   with the map. Prove each condition as a separate lemma. A ghost copy
+   in every state would still need these proofs.
 
-- `Heap` is a sequence of objects indexed by **serial handle** (`u64`), never reused. `alloc` appends;
-  `load` and `store` look up and update. There is no `free`.
-- Objects: `memory (List (Option Value))` and `instance type (List (Option Value))`. `Value` gains
-  `ref ℕ`. `===` is handle equality for mutables and stays structural for immutables. Immutables can't
-  form cycles without a mutable between them.
-- The implementation's `Store` has model `specs.Heap`, keeps a **ghost** copy of the whole sequence,
-  physically holds a subset, and maps serial to slot through a structure whose empty parts are dropped. A
-  flat `Vec` indexed by serial would leak about 8 bytes for every allocation ever made.
-- `collect(store, roots)` ensures `store.new ≡ store.old` and `reachable(store.old, roots) ⊆
-  present(store.new)`. Roots are a spec function of the machine (RFC 02). Collection happens only at the
-  head of `run`'s loop, so "every handle in a live value is present" is one loop invariant.
-- **Completeness** (unreachable objects are reclaimed) is a separate, tested claim. Otherwise a collector
-  that does nothing meets the contract.
-- `WeakRef` and finalizers stay unsupported. They make collection observable (Hallett and Kfoury;
-  Fridlender et al. on Lua). If upstream Base ever needs them, the spec takes a collection oracle, and
-  only those operations change.
+**Remember what was issued.** Issue 41 and 7, then keep only 7. Do the same with 42
+and 7. Same live rows and same count. Only the second run may accept 41 next.
+An exact duplicate check needs this distinction after collection. Keep the issued set
+for arbitrary grants. For consecutive grants from zero a high-water mark suffices.
+Carry the binding's state across statements. Restarting at the live count can repeat
+a handle. Recycling a row saves cell storage. Identity metadata may still grow.
 
-### Interfaces
+## Where collection is safe
 
-- **A rule for AGENTS.md:** data a later milestone re-represents is `unfoldable pub` with a laws module
-  (get-after-set same and other, untouched components preserved, the trace only grows). `abbrev` is for
-  functions whose clauses *are* the specification.
-- **The heap is a record of operations with law fields** (`alloc`, `load`, `store`, `reachable`,
-  `collect`), with the list model as its instance. Evaluator proofs use the laws, never the model.
-- **`Matches` and `Agree` become records with named fields** and per-operation preservation lemmas. A new
-  component then adds a field and a few lemmas, not an edit at every construction (#804 item 4).
-- **Builtins take a read-only heap view now,** while the heap is empty: `call_full heap n vs`, and
-  `print_value` likewise.
-- **`Process` is built only in `Process.antt`,** through named setters. `Front.antt`, `Eval.antt` and
-  `EvalIr.antt` currently build some records by hand.
+Start between [machine turns][two]. Include code constants, globals, definitions,
+frames, handlers, exceptions, tasks, pending requests, the last result and outside
+values that can come back. Follow fields, tuples, captures and backing memory.
+Give arrays and memory separate identities. Growth can leave old memory live through
+another reference. Include closures now. When lowering introduces a shared box,
+both source and lowered execution must allocate it in the same order. Keep the
+[tree evaluators][trees] plain.
 
-### Observation levels
+Require marks to include the roots and be closed under references. Check both
+conditions and keep everything on failure. Prove safety. Test reclamation, including
+unreachable cycles. In a one-field model this check preserved every finite walk from
+a root even with zero marking rounds. New roots and writes may use retained objects
+and fresh grants. A later check cannot restore a previously discarded object.
 
-- **A rule for SPEC.md:** `reval` performs every allocation the lowered IR performs, in order. The first
-  things that could break it are a `Core.Box` for a captured variable (closures) and lowering temporaries
-  for splatting or destructuring. A property test compares whole heaps, not only globals.
-- **`agrees p q`** for anything below the spec (#352's cache, #353's backends): equal traces and endings,
-  with globals and definitions equal up to a store embedding. Alternatively, for dispatch alone: dispatch
-  on a list of argument types, so that a call allocates nothing.
+**Future inputs matter.** A binding can return a reference. Preserve refusals and
+missing lookups for malformed inputs too. Even without a prior
+address request, the [counting binding][digits] after granting 0 resolves the integer
+4294967296 to that cell. Prove that future inputs can name only retained or fresh
+objects. Pin every possible target otherwise. This can disable reclamation for a
+whole run.
 
-### Smaller rules
+## Retain the call type
 
-- **`Value`'s code representation is hidden behind its model.** Strings (#744), tuples, instances and
-  names get shared payloads, so a slot read doesn't deep-copy.
-- **`objectid` of a mutable is a spec parameter** (`ids : ℕ → ℕ`, injective), not the serial handle. A
-  program theorem must not depend on it, and conformance must not print it. Hashes of immutables, strings
-  and symbols must match Julia bit for bit (RFC 08, RFC 09).
-- **Keep the type store and the heap separate.** The type store's lemmas rest on append-only growth; a
-  collected heap isn't prefix-monotone.
+Keep [dispatch][apply] and its probe on the same rule. Intern the callee and argument
+lookup types and their tuple in the definitions' store. Retain the extension even
+when dispatch fails. Leave the exceptions for open calls in place.
+[Interning] reuses the index of an equal node. Scope the [cache] to its store, method
+table and world. An [XIR mark][reading] can store the call type index too. Eval repeats
+[that lookup][recheck] at the frame's world. Preserve or translate the index when
+carrying a proof to a different store.
 
-## Alternatives
+Never merge mutable handles because their fields compare equal.
+Sharing immutable contents behind distinct handles is optional. On a write, redirect
+only the changed handle.
 
-- **The collector in the spec** (CakeML's `wordLang`). Needed there because addresses are real. Verne's
-  handles are abstract, so equality can replace CakeML's isomorphism.
-- **Reachable-part equivalence or renaming** (Myreen, VSTTE 2010; CertiGC, Wang, Stark and Appel, arXiv
-  2609.13186). Right for a moving collector over shared addresses, but it must be a congruence for the
-  whole evaluator.
-- **Reference counting.** Cycles are ordinary in Julia (see Evidence), so a tracing backup is needed
-  anyway.
-- **Everything opaque.** `docs/PITFALLS.md:89-91` records the `keeps` case, where opacity left 249 goals.
-  Opacity is cheap only where interface lemmas fire easily, which is why step functions stay transparent.
-- **Full CertiKOS layering with contextual refinement.** Far more machinery than one interpreter needs.
+**Alternative tried.** Search in a temporary extension and discard it. In a table for
+one function, one world and one already named argument type per call, saving the answer
+under the argument type worked. The same install, write and read law took 8 lines
+against 58 for persistent tuple indices. Both needed 2 lines per layout. The persistent
+proof also separates indices and handles stale rows. If search sees only the tuple
+node, the two tables give identical method indices on every finite call sequence.
+Their later probes agree too. Their stores can differ.
 
-## Experiment
+Now start with a function and two argument types at indices 0, 1 and 2. In separate
+extensions `Tuple(0,1)` and `Tuple(0,2)` both get 3. Sharing a cache across them lets the
+[tag test][tag] accept one answer for the other. Even child indices collide when the
+children are temporary tuple types. Retention gives 3 and 4. Today's implementation
+scans on lookup, stores each new shape and clears the cache on growth. Reconsider
+retention when a structural key or private cache also accounts for saved lookups,
+escaping static parameters, errors and later store reads, and a measured saving pays
+for that proof.
 
-Three spikes, one session each:
+## Which runs must agree
 
-1. **The barrier, measured.** Make `find`, `assign`, `define_const` and `set_globals` `unfoldable`, add
-   the laws the errors ask for, and rebuild `eval` and `lower`. Record the failing goals, the lines needed
-   to fix them, and step counts before and after. Then add a dummy field to `Process` on both branches and
-   compare the changed lines. **Supports:** the dummy field's diff drops sharply behind the barrier, and the
-   fix-up is under a few hundred lines. **Refutes:** the tactic can't use the laws (then file a minimal
-   `upstream-rattle` case), or the fix-up is larger than the ripple it prevents.
-2. **The ghost heap.** A standalone crate in a scratch directory: a `Store` with `alloc`, `load`, `store`
-   and `collect` over `Option<u64>` pointer objects, a worklist marker and a ghost full sequence. It
-   settles whether a Rattle `ghost` field can carry a *data* witness that the `Model` impl projects
-   (unverified; decision 1 depends on it), whether `collect` proves `store.new ≡ store.old` under
-   `never_panics`, and what a client of two `alloc`s and a `load` must prove. **Refutes decision 1** if
-   Rattle can't project a ghost witness into the model.
-3. **The observation question.** Change only `spec.apply` to drop the interned call tuple from the
-   resulting store, and count the proofs that break. That is the price of "contracts observe internals"
-   today.
+Collection leaves **every exchange** and the ending alone. It never cancels an
+allocation. Prove `Equivalent` by showing `Alike` under each common binding. Match
+requests and replies in order, including refusals. To compare *different* starts,
+relate initial states, replies and admission outcomes at each step. Extend an injective
+correspondence on handles at grants. Map references and pointers inside values,
+requests, replies, events and endings. Keep offsets, ordinary numbers and bytes exact.
+World renaming preserves order.
 
-## Decide by
+For grants alone, equally long free blocks within range always match. Reflect the first
+block of handles, then reflect the union of both blocks. This permutation fixes all
+other names. But start at 0 and 1, grant once each, then resolve 8589934592.
+One reply says unmapped. The other points to 1. Even [renaming address digits][casts]
+cannot change the kind of reply. Counting also runs out at the last machine word.
+Require corresponding replies or exclude those requests. This adds no hidden history
+to integers and assumes no injective [object hash][fidelity].
 
-**Before M8's first layer.** Now it is one spec file (`Heap.antt`), a `Process` field, and laws modules
-for the components that will change. Later, the collector enters every evaluator theorem through claim 3,
-and each new field ripples at the size the proofs have grown to by then (the research forecasts about 5×
-today's, which nobody measured).
+A pass deleting an allocation needs [the directed pass relation][passes]. Its first
+scope uses counting bindings with handle-independent answers, excludes address
+observations and added cells, and compares completed inputs outside limits and
+refusals. Map output handles and versions into the input by strictly increasing maps.
+Filter only permitted dropped grants. Keep the other exchanges and ending.
+For the proposed extension, check successful grants on the runs concerned, preserve
+progress through cuts and relate the process left for later code. Even without
+deleting a cell, skipping the first A in A, B, A can reverse the order of two call
+types. Use a separate injection for types. [Erasing XIR][xir] drops marks and cannot prove this.
 
-## Open questions
+## Steps that stand alone
 
-- Is completeness of collection a proved claim or a tested one? Is `OutOfMemoryError` an outcome, or does
-  it stay "may abort"?
-- Can the tree evaluator stay heap-free, scoped to M4, so its `State` never changes? (RFC 04)
-- Is a shut spec acceptable for review, given that reviewers read definitions either way? Should the
-  interface rule in AGENTS.md override the Rattle skill's "write `abbrev pub`"?
-- Do closures arrive before or after M8? They decide how soon the allocate-in-step rule is tested.
+1. Put the three heap laws beside the store. Check a sparse grant, a duplicate,
+   a failed grant and a write through an alias on both drivers.
+2. Prove the restricted different-starts result. Keep resolution and exhaustion as
+   tests of its premises. Apply the type map to a pass that drops no cells.
+3. Add a hole-reusing representation with all cells retained. Enable a sweep at
+   one turn boundary with a proved root set and conservative fallback. Check a
+   saved closure, a pending buffer and a cycle before enabling another boundary.
 
-## Related proposals
-
-- **RFC 02, the machine:** frames as data in the spec, which is what makes roots a spec function and
-  safe points the head of one loop.
-- **RFC 04, reference semantics and coverage:** names `eval_ir` with the heap as *the* semantics, and
-  keeps the tree evaluator a heap-free M4 theorem.
-- **RFC 08, fidelity charter:** which outputs must match Julia exactly, and which up to a normalisation
-  (addresses, `objectid`-driven order).
-- **RFC 09, foreign surface and text:** hashes of strings and symbols that decide printed `Dict` order.
-- **RFC 10, performance runway:** caches and backends below the spec, held to `agrees`.
-
-## Would become
-
-Amendments to SPEC.md's heap claims and to #27 (`Memory` as the primitive, roots, safe points, `ids` as a
-parameter); a T2 issue for the interface rule and its laws modules; and the `agrees` relation folded into
-#353.
+[old]: https://github.com/crutcher/verne/blob/4d1a44a2358ffd6cf3ae8c84eb312f7bc636ab08/docs/frontier/rfcs/03-heap-and-state-interfaces.md
+[#945]: https://github.com/crutcher/verne/issues/945
+[#3571]: https://github.com/crutcher/verne/pull/3571
+[#3669]: https://github.com/crutcher/verne/issues/3669
+[#3687]: https://github.com/crutcher/verne/issues/3687
+[passes]: https://github.com/crutcher/verne/issues/3687#issuecomment-8236441764
+[one]: https://github.com/crutcher/verne/blob/7b380e29d424528d218ed5a30f2674e9ee5f3d28/docs/frontier/rfcs/01-honest-outcomes.md
+[two]: https://github.com/crutcher/verne/blob/48e2559e36631a4f37774eb0eab22732faec5f48/docs/frontier/rfcs/02-the-machine.md
+[twelve]: https://github.com/crutcher/verne/blob/cfbda8fc5fb9f7299c81ada45899bc5859a0b835/docs/frontier/rfcs/12-limits-and-profiles.md
+[spec]: ../../SPEC.md#heap-and-garbage-collection
+[fidelity]: ../../design/fidelity.md
+[allocation]: ../../../adr/0010-foreign-call-environment/0004-allocation.md
+[casts]: ../../../adr/0010-foreign-call-environment/0007-pointer-model.md
+[trees]: ../../../adr/0011-plain-tree-evaluators/README.md
+[frame]: ../../../crates/rattle/facts/lemmas/Lens.antt
+[reference]: ../../../crates/verne/base/specs/Lib.antt
+[tag]: ../../../crates/verne/dispatch/specs/Lib.antt
+[agree]: ../../../crates/verne/eval/lemmas/Agree.antt
+[lenses]: ../../../crates/verne/eval/lemmas/Store.antt
+[writes]: ../../../crates/verne/eval/lemmas/WriteBack.antt
+[apply]: ../../../crates/verne/eval/specs/EvalIr.antt
+[grant]: https://github.com/crutcher/verne/blob/4d1a44a2358ffd6cf3ae8c84eb312f7bc636ab08/crates/verne/eval/specs/EvalIr.antt#L1373-L1399
+[digits]: ../../../crates/verne/eval/specs/Foreign.antt
+[Interaction]: https://github.com/crutcher/verne/blob/4d1a44a2358ffd6cf3ae8c84eb312f7bc636ab08/crates/verne/eval/specs/Interaction.antt#L130-L161
+[pointer]: ../../../crates/verne/eval/specs/PointerCells.antt
+[Process]: ../../../crates/verne/eval/specs/Process.antt
+[field]: ../../../crates/verne/eval/specs/Reflect.antt
+[cache]: ../../../crates/verne/eval/src/eval_ir.rt
+[Interning]: ../../../crates/verne/types/specs/Lib.antt
+[xir]: https://github.com/crutcher/verne/blob/80b2dae79a99c6ccf371aeedbd26d1329f88a992/crates/verne/xir/specs/Lib.antt#L129-L143
+[reading]: https://github.com/crutcher/verne/blob/80b2dae79a99c6ccf371aeedbd26d1329f88a992/crates/verne/xir/specs/Lib.antt#L60-L66
+[recheck]: https://github.com/crutcher/verne/blob/80b2dae79a99c6ccf371aeedbd26d1329f88a992/crates/verne/eval/specs/Marks.antt#L78-L89
+[effects]: https://github.com/crutcher/verne/blob/80b2dae79a99c6ccf371aeedbd26d1329f88a992/crates/verne/eval/specs/Effects.antt#L7-L12
