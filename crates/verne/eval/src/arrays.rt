@@ -1,26 +1,18 @@
-//! Vectors (#2061, `specs/Arrays.antt`): `T[a, b, …]` and `T[]`, Base's `getindex(::Type{T}, vals...)`
-//! (rc2's `array.jl:445`), as a host transcription (`docs/design/arrays.md` §4, rule 1), and the reads
-//! of a vector that `for`, `a[i]` and `a[end]` lower to.
+//! Arrays (#2061, `specs/Arrays.antt`): which values are Core's `Array`, `GenericMemory` and
+//! `GenericMemoryRef`, and which builtins may see one. What an array does is Julia's own text, the prelude's
+//! `base/array.jl` and `base/essentials.jl`, over the builtins `memory.rt` gives.
 //!
-//! A vector is two cells on the heap, as rc2 lays one out: a `Memory{T}` cell holding the elements, and a
-//! `Vector{T}` cell holding the memory (its `ref`, at offset 0) and its size `(n,)`. Their declarations are
-//! the instances of Core's `Array` and `GenericMemory` (#2058), which have no fields yet, so every other
-//! builtin on a value that holds one is refused here (R4900) before it could read the cells as a struct's
-//! fields: `run_builtin_at` sends such a call here (`array_call`) in place of its own path. `===`,
-//! `typeof`, `isa` and the like see the value only, and keep their path.
-//!
-//! Each element is stored as rc2's `setindex!` stores it, `x isa T ? x : convert(T, x)`: by
-//! `reflect::literal_p`, through `reflect::convert_h`, the conversion a typed global and a typed field take.
+//! A `Memory{T}` is a cell of its elements, `Undef` where none is set. A `MemoryRef{T}` is an immutable
+//! instance of two values: how many elements lie before the one it refers to, and the memory. An `Array` is a cell of two: its
+//! `ref` and its `size`. Their declarations are Core's instances (#2058), which list no fields, so any
+//! builtin that would read such a value as a struct's, a number or text is refused (R4900) before it runs.
 
 ghost { use Rattle.eval.specs.Arrays as spec };
 
-use base::values::{Exception, Outcome, TyRef, Value};
-use crate::builtins;
+use base::values::Value;
 use crate::ops;
-use crate::params::{apply_param, MEM_HEAD, VEC_HEAD};
-use crate::process::{Cell, Defs};
 use types::builtins::{TYPENAME_ARRAY, TYPENAME_GENERICMEMORY, TYPENAME_GENERICMEMORYREF};
-use types::{Decl, Node};
+use types::Decl;
 
 /// Whether declaration `d` is an instance of Core's `Array`, `GenericMemory` or `GenericMemoryRef`
 /// (`spec.container_decl`): a value of it holds elements in a cell, not fields.
@@ -35,19 +27,8 @@ pub fn container_decl(ds: &[Decl], d: u32) -> bool
     (w == TYPENAME_ARRAY) | (w == TYPENAME_GENERICMEMORY) | (w == TYPENAME_GENERICMEMORYREF)
 }
 
-/// Whether declaration `d` is an instance of `Array` (`spec.vector_decl`).
-fn vector_decl(ds: &[Decl], d: u32) -> bool
-    ensures { result ≡ spec.vector_decl ds.now d }
-{
-    let k = d as usize;
-    if k >= ds.len() {
-        return false;
-    }
-    ds[k].wrapper == TYPENAME_ARRAY
-}
-
 /// Whether a value is one itself (`spec.is_container`).
-fn is_container(ds: &[Decl], v: &Value) -> bool
+pub fn is_container(ds: &[Decl], v: &Value) -> bool
     ensures { result ≡ spec.is_container ds.now v.now }
 {
     match v {
@@ -84,295 +65,40 @@ pub fn containers_in(ds: &[Decl], vs: &[Value]) -> bool
     false
 }
 
-/// Whether operation `o` takes its arguments as values, never reading inside one (`spec.opaque_op`): `===`,
-/// `!==`, `typeof`, `isa`, `typeassert`, `tuple`, `<:` and `setglobal!`.
+/// Whether operation `o` takes its arguments as values, never reading inside one (`spec.opaque_op`): `typeof`,
+/// `isa`, `typeassert`, `tuple`, `<:`, `throw` and `setglobal!`.
 fn opaque_op(o: u64) -> bool
     ensures { result ≡ spec.opaque_op o }
 {
-    ops::is_egal(o) | ops::is_not_egal(o) | ops::is_typeof(o) | ops::is_isa(o) | ops::is_typeassert(o) | ops::is_tuple(o)
-        | ops::is_subtype(o) | ops::is_setglobal(o)
+    ops::is_typeof(o) | ops::is_isa(o) | ops::is_typeassert(o) | ops::is_tuple(o) | ops::is_subtype(o)
+        | ops::is_throw(o) | ops::is_setglobal(o)
 }
 
-/// Whether operation `o` reads its first argument's fields, and takes the rest as values (`spec.field_op`):
-/// `getfield`, `setfield!` and `isdefined`.
-fn field_op(o: u64) -> bool
-    ensures { result ≡ spec.field_op o }
+/// Whether operation `o` reads the fields or the elements of its first argument alone (`spec.part_op`):
+/// `getfield`, `setfield!`, `isdefined`, `getindex`, `length`, `iterate`, `indexed_iterate`, `first`, `last`,
+/// `firstindex`, `lastindex` and `isempty`.
+fn part_op(o: u64) -> bool
+    ensures { result ≡ spec.part_op o }
 {
-    ops::is_getfield(o) | ops::is_setfield(o) | ops::is_isdefined(o)
+    ops::is_getfield(o) | ops::is_setfield(o) | ops::is_isdefined(o) | ops::is_getindex(o) | ops::is_length(o) | ops::is_iterate(o)
+        | ops::is_indexed_iterate(o) | ops::is_first(o) | ops::is_last(o) | ops::is_firstindex(o) | ops::is_lastindex(o)
+        | ops::is_isempty(o)
 }
 
-/// Whether operation `o` reads its first argument's elements, the rest being indices or states
-/// (`spec.index_op`): `getindex`, `length`, `iterate`, `indexed_iterate`, `first`, `last`, `firstindex`,
-/// `lastindex` and `isempty`.
-fn index_op(o: u64) -> bool
-    ensures { result ≡ spec.index_op o }
-{
-    ops::is_getindex(o) | ops::is_length(o) | ops::is_iterate(o) | ops::is_indexed_iterate(o) | ops::is_first(o)
-        | ops::is_last(o) | ops::is_firstindex(o) | ops::is_lastindex(o) | ops::is_isempty(o)
-}
-
-/// Whether builtin operation `o` on `vs`, which hold a vector or a memory, keeps its own path
-/// (`spec.passes`): one that never reads inside a value, or one whose reads are of no vector or memory
-/// (`reads_ok`).
-fn passes(ds: &[Decl], o: u64, vs: &[Value]) -> bool
+/// Whether builtin operation `o` on `vs` keeps its own path though one of them holds an array or a memory
+/// (`spec.passes`): it never reads inside a value, or it reads a part of a first argument that is none.
+pub fn passes(ds: &[Decl], o: u64, vs: &[Value]) -> bool
     ensures { result ≡ spec.passes ds.now o vs.now }
 {
-    opaque_op(o) || reads_ok(ds, o, vs)
-}
-
-/// `passes` past the operations that never read inside a value (`spec.reads_ok`): the first argument no
-/// vector or memory (a tuple holding one), and an operation on its fields, or on its elements with no
-/// vector or memory among the rest (indices or states).
-fn reads_ok(ds: &[Decl], o: u64, vs: &[Value]) -> bool
-    ensures { result ≡ spec.reads_ok ds.now o vs.now }
-{
-    if vs.len() == 0 {
-        return false;
-    }
-    let (first, rest) = vs.split_at(1);
-    if is_container(ds, &first[0]) {
-        return false;
-    }
-    field_op(o) | (index_op(o) & !containers_in(ds, rest))
-}
-
-/// Whether a call of operation `o` on `vs` is a typed literal, `getindex` of a type first
-/// (`spec.typed_literal`).
-pub fn typed_literal(o: u64, vs: &[Value]) -> bool
-    ensures { result ≡ spec.typed_literal o vs.now }
-{
-    ops::is_getindex(o) && type_first(vs)
-}
-
-/// Whether the first value is a type (`spec.type_first`).
-fn type_first(vs: &[Value]) -> bool
-    ensures { result ≡ spec.type_first vs.now }
-{
-    if vs.len() == 0 {
-        return false;
-    }
-    match &vs[0] {
-        Value::Type(_, _) => true,
-        _ => false,
-    }
-}
-
-/// Whether a builtin call of operation `o` on `vs` is answered here (`spec.array_call`): a typed literal,
-/// or any call on values holding a vector or a memory that doesn't keep its own path (`passes`).
-pub fn array_call(ds: &[Decl], o: u64, vs: &[Value]) -> bool
-    ensures { result ≡ spec.array_call ds.now o vs.now }
-{
-    if typed_literal(o, vs) {
+    if opaque_op(o) {
         return true;
     }
-    !passes(ds, o, vs) && containers_in(ds, vs)
-}
-
-/// The declaration of the type at handle `h`, if it is nominal (`spec.nominal_at`).
-fn nominal_at(store: &[Node], h: u32) -> Option<u32>
-    ensures { result ≡ spec.nominal_at store.now h }
-{
-    let i = h as usize;
-    if i >= store.len() {
-        return None;
-    }
-    match &store[i] {
-        Node::Nominal(d) => Some(*d),
-        _ => None,
-    }
-}
-
-/// `Vector{T}` or `Memory{T}` of the type value `t`, by the wrapper at handle `w` (`spec.instance_of`):
-/// its declaration and its name as Julia prints it; none where it is no declared type's instance.
-fn instance_of(w: u32, t: &Value, ds: &mut Defs) -> Option<(u32, Vec<u8>)>
-    ensures { (result, ds.new) ≡ spec.instance_of w t.now ds.old }
-{
-    let mut args: Vec<Value> = Vec::new();
-    args.push(t.clone());
-    match apply_param(w, &args, ds) {
-        Outcome::Ok(Value::Type(TyRef::TyA(h), n)) => match nominal_at(&ds.store, h) {
-            Some(d) => Some((d, n.as_ref().clone())),
-            None => None,
-        },
-        _ => None,
-    }
-}
-
-/// What a vector of the type value `t` is made of (`spec.literal_types`): `T`'s handle, `Vector{T}`'s
-/// declaration and name, then `Memory{T}`'s. A `T` that isn't a type value, or whose `Vector{T}` isn't a
-/// declared type's instance yet (a union, a tuple type, an open type), is refused (R4901).
-pub fn literal_types(t: &Value, ds: &mut Defs) -> Result<(u32, u32, Vec<u8>, u32, Vec<u8>), Exception>
-    ensures { (result, ds.new) ≡ spec.literal_types t.now ds.old }
-{
-    let th = match t {
-        Value::Type(TyRef::TyA(k), _) => *k,
-        _ => return Err(Exception::Refused(4901)),
-    };
-    let (vd, vn) = match instance_of(VEC_HEAD, t, ds) {
-        Some(x) => x,
-        None => return Err(Exception::Refused(4901)),
-    };
-    match instance_of(MEM_HEAD, t, ds) {
-        Some((md, mn)) => Ok((th, vd, vn, md, mn)),
-        None => Err(Exception::Refused(4901)),
-    }
-}
-
-/// A new vector of the elements `es` (`spec.push_vector`), of the types `literal_types` gave: a `Memory{T}`
-/// cell holding them, then a `Vector{T}` cell holding it and the size, and the vector. A heap past 32 bits
-/// is refused (R4904).
-pub fn push_vector(ty: (u32, u32, Vec<u8>, u32, Vec<u8>), es: Vec<Value>, h: &mut Vec<Cell>) -> Outcome
-    ensures { result ≡ (spec.push_vector ty es h.old).0 }
-    ensures heap { h.new ≡ (spec.push_vector ty es h.old).1 }
-{
-    let (_, vd, vn, md, mn) = ty;
-    let mc = h.len();
-    if mc >= 4294967295 {
-        return Outcome::Thrown(Exception::Refused(4904));
-    }
-    let n = es.len() as u64;
-    h.push(Cell { decl: md, name: mn.clone(), fields: es });
-    let mut fs: Vec<Value> = Vec::new();
-    fs.push(Value::Ref(md, mc as u32, Box::new(mn)));
-    let mut size: Vec<Value> = Vec::new();
-    size.push(Value::Int(n));
-    fs.push(Value::Tuple(size));
-    h.push(Cell { decl: vd, name: vn.clone(), fields: fs });
-    Outcome::Ok(Value::Ref(vd, (mc + 1) as u32, Box::new(vn)))
-}
-
-/// The cell of the memory of the vector in cell `c` (`spec.memory_of`); none for a cell that isn't laid
-/// out as `literal` lays one: a memory and a size `(n,)`, the memory holding `n` values.
-fn memory_of(h: &[Cell], c: u32) -> Option<usize>
-    ensures { result ≡ spec.memory_of h.now c }
-{
-    let i = c as usize;
-    if i >= h.len() {
-        return None;
-    }
-    let fs = &h[i].fields;
-    if fs.len() != 2 {
-        return None;
-    }
-    let m = match &fs[0] {
-        Value::Ref(_, m, _) => *m as usize,
-        _ => return None,
-    };
-    let n = match &fs[1] {
-        Value::Tuple(xs) => {
-            if xs.len() != 1 {
-                return None;
-            }
-            match &xs[0] {
-                Value::Int(n) => *n,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    if m >= h.len() {
-        return None;
-    }
-    if (h[m].fields.len() as u64) != n {
-        return None;
-    }
-    Some(m)
-}
-
-/// Element `i` (from 1) of the elements `es` (`spec.element_at`): rc2's `UndefRefError` for an unset one;
-/// an index out of bounds (rc2's `BoundsError`, whose text shows the vector) is refused (R4903).
-fn element_at(es: &[Value], i: u64) -> Outcome
-    ensures { result ≡ spec.element_at es.now i }
-{
-    if (i < 1) | (i > es.len() as u64) {
-        return Outcome::Thrown(Exception::Refused(4903));
-    }
-    read_elem(&es[(i - 1) as usize])
-}
-
-/// An element as a read gives it (`spec.read_elem`): rc2's `UndefRefError` for an unset one.
-fn read_elem(v: &Value) -> Outcome
-    ensures { result ≡ spec.read_elem v.now }
-{
-    match v {
-        Value::Undef => Outcome::Thrown(Exception::UndefRef),
-        _ => Outcome::Ok(v.clone()),
-    }
-}
-
-/// `iterate(a, i)` (`spec.iterate_at`), rc2's `iterate(A::Array, i=1)`: element `i` and `i + 1` while `i` is
-/// an index, compared unsigned as rc2 compares it, else `nothing`.
-fn iterate_at(es: &[Value], i: u64) -> Outcome
-    ensures { result ≡ spec.iterate_at es.now i }
-{
-    // `Int(-1)`'s word is never an index: no vector has `2^64 - 1` elements.
-    if (i < 1) | (i > es.len() as u64) | (i == 18446744073709551615) {
-        return Outcome::Ok(Value::Nothing);
-    }
-    match element_at(es, i) {
-        Outcome::Ok(v) => {
-            let mut xs: Vec<Value> = Vec::new();
-            xs.push(v);
-            xs.push(Value::Int(i + 1));
-            Outcome::Ok(Value::Tuple(xs))
-        }
-        Outcome::Thrown(e) => Outcome::Thrown(e),
-    }
-}
-
-/// Operation `o` on the vector with elements `es` and the other arguments `rest` (`spec.vector_op`):
-/// `length`, `getindex` and `iterate` with an `Int`, `firstindex`, `lastindex` and `isempty`. Anything else
-/// is refused (R4900).
-fn vector_op(o: u64, es: &[Value], rest: &[Value]) -> Outcome
-    ensures { result ≡ spec.vector_op o es.now rest.now }
-{
-    let n = es.len() as u64;
-    if rest.len() == 0 {
-        if ops::is_length(o) | ops::is_lastindex(o) {
-            return Outcome::Ok(Value::Int(n));
-        }
-        if ops::is_firstindex(o) {
-            return Outcome::Ok(Value::Int(1));
-        }
-        if ops::is_isempty(o) {
-            return Outcome::Ok(Value::Bool(n == 0));
-        }
-        if ops::is_iterate(o) {
-            return iterate_at(es, 1);
-        }
-        return Outcome::Thrown(Exception::Refused(4900));
-    }
-    if rest.len() == 1 {
-        if let Value::Int(i) = &rest[0] {
-            if ops::is_getindex(o) {
-                return element_at(es, *i);
-            }
-            if ops::is_iterate(o) {
-                return iterate_at(es, *i);
-            }
-        }
-    }
-    Outcome::Thrown(Exception::Refused(4900))
-}
-
-/// A builtin call that `array_call` sends here, other than a typed literal (`spec.call`, which
-/// `reflect::literal_p` makes): an operation on a vector first (`vector_op`); anything else is refused
-/// (R4900).
-pub fn call(n: &[u8], vs: &[Value], ds: &[Decl], h: &[Cell]) -> Outcome
-    ensures { result ≡ spec.call n.now vs.now ds.now h.now }
-{
-    let o = builtins::op_of(n);
     if vs.len() == 0 {
-        return Outcome::Thrown(Exception::Refused(4900));
+        return true;
     }
-    let (first, rest) = vs.split_at(1);
-    if let Value::Ref(d, c, _) = &first[0] {
-        if vector_decl(ds, *d) {
-            return match memory_of(h, *c) {
-                Some(m) => vector_op(o, &h[m].fields, rest),
-                None => Outcome::Thrown(Exception::Refused(4900)),
-            };
-        }
+    if is_container(ds, &vs[0]) {
+        return false;
     }
-    Outcome::Thrown(Exception::Refused(4900))
+    let (_, rest) = vs.split_at(1);
+    part_op(o) & (ops::is_setfield(o) | !containers_in(ds, rest))
 }
