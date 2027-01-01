@@ -1,0 +1,1430 @@
+//! Readers of a stored process's parts (`specs/Lib.antt`): each takes a value from the front of the bytes, and gives it with the
+//! rest. None refuses: bytes that no writer wrote give some value too, so a reader needs no error, and the proof that the stored
+//! bytes give Base's process (`lemmas/Parts.antt`) is what makes them the right ones.
+
+use base::values::{OpenKind, TyRef, Value};
+use dispatch::{Entry, Range};
+use eval::process::{Cell, Gen, Global, Image, PartKind, Partition, Seal, Space, UserModule};
+use ir::{Foreign, Module, Operand, Rhs, Stmt, Target};
+use types::gstore::{GArg, GNode};
+use types::structs::TypeName;
+use types::{Decl, Node, Param};
+use xir::{Facts, XCode, XStmt};
+
+/// A number of `k` bytes, the lowest first (`specs.le`).
+fn le<'a>(k: u32, s: &'a [u8]) -> (u64, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.le k s.now }
+{
+    if k == 0 {
+        return (0, s);
+    }
+    match s.split_first() {
+        None => (0, s),
+        Some((b, s)) => {
+            let (n, s) = le(k - 1, s);
+            (n.wrapping_mul(256).wrapping_add(*b as u64), s)
+        }
+    }
+}
+
+/// A number: a byte below 255, or 255 and eight bytes (`specs.u64`).
+pub fn u64<'a>(s: &'a [u8]) -> (u64, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.u64 s.now }
+{
+    match s.split_first() {
+        None => (0, s),
+        Some((b, s)) => if *b < 255 { (*b as u64, s) } else { le(8, s) },
+    }
+}
+
+/// A number's low 16 bits (`specs.u16`).
+pub fn u16<'a>(s: &'a [u8]) -> (u16, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.u16 s.now }
+{
+    let (n, s) = u64(s);
+    ((n % 65536) as u16, s)
+}
+
+/// A number's low 32 bits (`specs.u32`).
+pub fn u32<'a>(s: &'a [u8]) -> (u32, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.u32 s.now }
+{
+    let (n, s) = u64(s);
+    ((n % 4294967296) as u32, s)
+}
+
+/// A byte (`specs.u8`).
+pub fn u8<'a>(s: &'a [u8]) -> (u8, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.u8 s.now }
+{
+    match s.split_first() {
+        None => (0, s),
+        Some((b, s)) => (*b, s),
+    }
+}
+
+/// A `usize` (`specs.usize`).
+pub fn usize<'a>(s: &'a [u8]) -> (usize, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.usize s.now }
+{
+    let (n, s) = u64(s);
+    (n as usize, s)
+}
+
+/// A `f64`, by its bits (`specs.f64`).
+pub fn f64<'a>(s: &'a [u8]) -> (f64, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.f64 s.now }
+{
+    let (n, s) = le(8, s);
+    (f64::from_bits(n), s)
+}
+
+/// A `bool` (`specs.bool`).
+pub fn bool<'a>(s: &'a [u8]) -> (bool, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.bool s.now }
+{
+    match s.split_first() {
+        None => (false, s),
+        Some((b, s)) => (*b == 1, s),
+    }
+}
+
+/// A length and as many bytes, or what is left of them (`specs.text`).
+pub fn text<'a>(s: &'a [u8]) -> (Vec<u8>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.text s.now }
+{
+    let (n, r) = u64(s);
+    if n <= r.len() as u64 {
+        let (a, b) = r.split_at(n as usize);
+        (a.to_vec(), b)
+    } else {
+        (r.to_vec(), &[])
+    }
+}
+
+/// A `Option<u64>`: 0, or 1 and the value (`specs.option_u64`).
+pub fn option_u64<'a>(s: &'a [u8]) -> (Option<u64>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.option_u64 s.now }
+{
+    match s.split_first() {
+        None => (None, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (None, s)
+            } else {
+                let (a, s) = u64(s);
+                (Some(a), s)
+            }
+        }
+    }
+}
+
+/// A `Range`, field by field (`specs.range`).
+pub fn range<'a>(s: &'a [u8]) -> (Range, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.range s.now }
+{
+    let (first, s) = u64(s);
+    let (last, s) = option_u64(s);
+    (Range { first, last }, s)
+}
+
+/// A `OpenKind`: which constructor, and its arguments (`specs.open_kind`).
+pub fn open_kind<'a>(s: &'a [u8]) -> (OpenKind, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.open_kind s.now }
+{
+    match s.split_first() {
+        None => (OpenKind::Var, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (OpenKind::Var, s)
+            } else if *k == 1 {
+                (OpenKind::Data, s)
+            } else if *k == 2 {
+                (OpenKind::Union, s)
+            } else if *k == 3 {
+                (OpenKind::TypeEq, s)
+            } else if *k == 4 {
+                (OpenKind::All, s)
+            } else {
+                let (a, s) = u32(s);
+                (OpenKind::AllEq(a), s)
+            }
+        }
+    }
+}
+
+/// A `TyRef`: which constructor, and its arguments (`specs.ty_ref`).
+pub fn ty_ref<'a>(s: &'a [u8]) -> (TyRef, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.ty_ref s.now }
+{
+    match s.split_first() {
+        None => (TyRef::TyA(0), s),
+        Some((k, s)) => {
+            if *k == 0 {
+                let (a, s) = u32(s);
+                (TyRef::TyA(a), s)
+            } else {
+                let (a, s) = u32(s);
+                let (c, s) = open_kind(s);
+                let (e, s) = bool(s);
+                (TyRef::TyG(a, c, e), s)
+            }
+        }
+    }
+}
+
+/// A `Option<u32>`: 0, or 1 and the value (`specs.option_u32`).
+pub fn option_u32<'a>(s: &'a [u8]) -> (Option<u32>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.option_u32 s.now }
+{
+    match s.split_first() {
+        None => (None, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (None, s)
+            } else {
+                let (a, s) = u32(s);
+                (Some(a), s)
+            }
+        }
+    }
+}
+
+/// A `(Option<u32>, Vec<u8>)` (`specs.option_u32_text`).
+pub fn option_u32_text<'a>(s: &'a [u8]) -> ((Option<u32>, Vec<u8>), &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.option_u32_text s.now }
+{
+    let (a, s) = option_u32(s);
+    let (c, s) = text(s);
+    ((a, c), s)
+}
+
+/// A `Value`: which constructor, and its arguments; `d` is how deep it may go (`specs.value`).
+pub fn value<'a>(d: u32, s: &'a [u8]) -> (Value, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.value d s.now }
+{
+    if d == 0 {
+        return (Value::Nothing, s);
+    }
+    match s.split_first() {
+        None => (Value::Nothing, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (Value::Nothing, s)
+            } else if *k == 1 {
+                (Value::Undef, s)
+            } else if *k == 2 {
+                let (a, s) = u64(s);
+                (Value::Int(a), s)
+            } else if *k == 3 {
+                let (a, s) = f64(s);
+                (Value::Float(a), s)
+            } else if *k == 4 {
+                let (a, s) = bool(s);
+                (Value::Bool(a), s)
+            } else if *k == 5 {
+                let (a, s) = list_value(d - 1, s);
+                (Value::Tuple(a), s)
+            } else if *k == 6 {
+                let (a, s) = u64(s);
+                let (c, s) = u64(s);
+                (Value::Range(a, c), s)
+            } else if *k == 7 {
+                let (a, s) = u32(s);
+                let (c, s) = text(s);
+                (Value::Function(a, c), s)
+            } else if *k == 8 {
+                let (a, s) = ty_ref(s);
+                let (c, s) = text(s);
+                (Value::Type(a, Box::new(c)), s)
+            } else if *k == 9 {
+                let (a, s) = u32(s);
+                let (c, s) = text(s);
+                let (e, s) = value(d - 1, s);
+                (Value::Instance(a, Box::new(c), Box::new(e)), s)
+            } else if *k == 10 {
+                let (a, s) = text(s);
+                (Value::Symbol(Box::new(a)), s)
+            } else if *k == 11 {
+                let (a, s) = u32(s);
+                let (c, s) = u32(s);
+                let (e, s) = text(s);
+                (Value::Ref(a, c, Box::new(e)), s)
+            } else if *k == 12 {
+                let (a, s) = text(s);
+                (Value::Str(Box::new(a)), s)
+            } else if *k == 13 {
+                let (a, s) = u32(s);
+                (Value::Char(a), s)
+            } else if *k == 14 {
+                let (a, s) = u8(s);
+                (Value::UInt8(a), s)
+            } else if *k == 15 {
+                let (a, s) = u8(s);
+                (Value::Int8(a), s)
+            } else if *k == 16 {
+                let (a, s) = u16(s);
+                (Value::UInt16(a), s)
+            } else if *k == 17 {
+                let (a, s) = u16(s);
+                (Value::Int16(a), s)
+            } else if *k == 18 {
+                let (a, s) = u32(s);
+                (Value::UInt32(a), s)
+            } else if *k == 19 {
+                let (a, s) = u32(s);
+                (Value::Int32(a), s)
+            } else if *k == 20 {
+                let (a, s) = u64(s);
+                (Value::UInt64(a), s)
+            } else if *k == 21 {
+                let (a, s) = u64(s);
+                let (c, s) = u64(s);
+                (Value::Int128(a, c), s)
+            } else if *k == 22 {
+                let (a, s) = u64(s);
+                let (c, s) = u64(s);
+                (Value::UInt128(a, c), s)
+            } else if *k == 23 {
+                let (a, s) = u32(s);
+                let (c, s) = text(s);
+                (Value::Module(a, Box::new(c)), s)
+            } else {
+                let (a, s) = u32(s);
+                let (c, s) = u64(s);
+                let (e, s) = option_u32_text(s);
+                (Value::Ptr(a, c, Box::new(e)), s)
+            }
+        }
+    }
+}
+
+/// A `Option<Vec<u8>>`: 0, or 1 and the value (`specs.option_text`).
+pub fn option_text<'a>(s: &'a [u8]) -> (Option<Vec<u8>>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.option_text s.now }
+{
+    match s.split_first() {
+        None => (None, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (None, s)
+            } else {
+                let (a, s) = text(s);
+                (Some(a), s)
+            }
+        }
+    }
+}
+
+/// A `PartKind`: which constructor, and its arguments (`specs.part_kind`).
+pub fn part_kind<'a>(s: &'a [u8]) -> (PartKind, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.part_kind s.now }
+{
+    match s.split_first() {
+        None => (PartKind::Declared, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (PartKind::Declared, s)
+            } else if *k == 1 {
+                let (a, s) = value(8, s);
+                (PartKind::Constant(a), s)
+            } else if *k == 2 {
+                let (a, s) = u32(s);
+                let (c, s) = text(s);
+                let (e, s) = bool(s);
+                let (f, s) = option_text(s);
+                (PartKind::Imported(a, c, e, f), s)
+            } else {
+                let (a, s) = u32(s);
+                (PartKind::Typed(a), s)
+            }
+        }
+    }
+}
+
+/// A `Partition`, field by field (`specs.partition`).
+pub fn partition<'a>(s: &'a [u8]) -> (Partition, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.partition s.now }
+{
+    let (live, s) = range(s);
+    let (kind, s) = part_kind(s);
+    (Partition { live, kind }, s)
+}
+
+/// A `Vec<Partition>`: how many, and each (`specs.list_partition`).
+pub fn list_partition<'a>(s: &'a [u8]) -> (Vec<Partition>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_partition s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = partition(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Option<Value>`: 0, or 1 and the value (`specs.option_value`).
+pub fn option_value<'a>(s: &'a [u8]) -> (Option<Value>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.option_value s.now }
+{
+    match s.split_first() {
+        None => (None, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (None, s)
+            } else {
+                let (a, s) = value(8, s);
+                (Some(a), s)
+            }
+        }
+    }
+}
+
+/// A `Global`, field by field (`specs.global`).
+pub fn global<'a>(s: &'a [u8]) -> (Global, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.global s.now }
+{
+    let (name, s) = text(s);
+    let (part, s) = partition(s);
+    let (older, s) = list_partition(s);
+    let (cell, s) = option_value(s);
+    (Global { name, part, older, cell }, s)
+}
+
+/// A `Vec<Global>`: how many, and each (`specs.list_global`).
+pub fn list_global<'a>(s: &'a [u8]) -> (Vec<Global>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_global s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = global(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Vec<Vec<u8>>`: how many, and each (`specs.list_text`).
+pub fn list_text<'a>(s: &'a [u8]) -> (Vec<Vec<u8>>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_text s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = text(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `(Vec<u8>, bool)` (`specs.text_bool`).
+pub fn text_bool<'a>(s: &'a [u8]) -> ((Vec<u8>, bool), &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.text_bool s.now }
+{
+    let (a, s) = text(s);
+    let (c, s) = bool(s);
+    ((a, c), s)
+}
+
+/// A `Vec<(Vec<u8>, bool)>`: how many, and each (`specs.list_text_bool`).
+pub fn list_text_bool<'a>(s: &'a [u8]) -> (Vec<(Vec<u8>, bool)>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_text_bool s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = text_bool(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Vec<u32>`: how many, and each (`specs.list_u32`).
+pub fn list_u32<'a>(s: &'a [u8]) -> (Vec<u32>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_u32 s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = u32(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Space`, field by field (`specs.space`).
+pub fn space<'a>(s: &'a [u8]) -> (Space, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.space s.now }
+{
+    let (publics, s) = list_text_bool(s);
+    let (users, s) = list_u32(s);
+    (Space { publics, users }, s)
+}
+
+/// A `UserModule`, field by field (`specs.user_module`).
+pub fn user_module<'a>(s: &'a [u8]) -> (UserModule, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.user_module s.now }
+{
+    let (name, s) = text(s);
+    let (parent, s) = u32(s);
+    let (full, s) = list_text(s);
+    let (shown, s) = text(s);
+    let (globals, s) = list_global(s);
+    let (bare, s) = bool(s);
+    let (space, s) = space(s);
+    (UserModule { name, parent, full, shown, globals, bare, space }, s)
+}
+
+/// A `Vec<UserModule>`: how many, and each (`specs.list_user_module`).
+pub fn list_user_module<'a>(s: &'a [u8]) -> (Vec<UserModule>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_user_module s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = user_module(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Node`: which constructor, and its arguments (`specs.node`).
+pub fn node<'a>(s: &'a [u8]) -> (Node, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.node s.now }
+{
+    match s.split_first() {
+        None => (Node::Any, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (Node::Any, s)
+            } else if *k == 1 {
+                (Node::Bottom, s)
+            } else if *k == 2 {
+                let (a, s) = u32(s);
+                (Node::Nominal(a), s)
+            } else if *k == 3 {
+                let (a, s) = list_u32(s);
+                (Node::Union(a), s)
+            } else if *k == 4 {
+                let (a, s) = list_u32(s);
+                (Node::Tuple(a), s)
+            } else if *k == 5 {
+                let (a, s) = list_u32(s);
+                let (c, s) = u32(s);
+                (Node::Vararg(a, c), s)
+            } else if *k == 6 {
+                let (a, s) = u32(s);
+                (Node::TypeOf(a), s)
+            } else {
+                let (a, s) = u32(s);
+                let (c, s) = u32(s);
+                (Node::TypeEgal(a, c), s)
+            }
+        }
+    }
+}
+
+/// A `Vec<Node>`: how many, and each (`specs.list_node`).
+pub fn list_node<'a>(s: &'a [u8]) -> (Vec<Node>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_node s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = node(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Param`: which constructor, and its arguments (`specs.param`).
+pub fn param<'a>(s: &'a [u8]) -> (Param, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.param s.now }
+{
+    match s.split_first() {
+        None => (Param::Declared(0), s),
+        Some((k, s)) => {
+            if *k == 0 {
+                let (a, s) = u32(s);
+                (Param::Declared(a), s)
+            } else if *k == 1 {
+                let (a, s) = u32(s);
+                (Param::Ty(a), s)
+            } else if *k == 2 {
+                let (a, s) = u64(s);
+                (Param::IntValue(a), s)
+            } else if *k == 3 {
+                let (a, s) = bool(s);
+                (Param::BoolValue(a), s)
+            } else if *k == 4 {
+                let (a, s) = text(s);
+                (Param::SymValue(a), s)
+            } else if *k == 5 {
+                let (a, s) = list_text(s);
+                (Param::Syms(a), s)
+            } else if *k == 6 {
+                let (a, s) = u32(s);
+                let (c, s) = text(s);
+                (Param::Bits(a, c), s)
+            } else {
+                let (a, s) = u64(s);
+                let (c, s) = text(s);
+                (Param::ModuleValue(a, c), s)
+            }
+        }
+    }
+}
+
+/// A `Vec<Param>`: how many, and each (`specs.list_param`).
+pub fn list_param<'a>(s: &'a [u8]) -> (Vec<Param>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_param s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = param(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Decl`, field by field (`specs.decl`).
+pub fn decl<'a>(s: &'a [u8]) -> (Decl, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.decl s.now }
+{
+    let (name, s) = text(s);
+    let (sup, s) = u32(s);
+    let (flags, s) = u32(s);
+    let (size, s) = u32(s);
+    let (fields, s) = list_text(s);
+    let (ftypes, s) = list_u32(s);
+    let (wrapper, s) = u32(s);
+    let (params, s) = list_param(s);
+    let (name_module, s) = u32(s);
+    let (name_init, s) = bool(s);
+    let (ninit, s) = usize(s);
+    let (qual, s) = text(s);
+    (Decl { name, sup, flags, size, fields, ftypes, wrapper, params, name_module, name_init, ninit, qual }, s)
+}
+
+/// A `Vec<Decl>`: how many, and each (`specs.list_decl`).
+pub fn list_decl<'a>(s: &'a [u8]) -> (Vec<Decl>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_decl s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = decl(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Entry`, field by field (`specs.entry`).
+pub fn entry<'a>(s: &'a [u8]) -> (Entry, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.entry s.now }
+{
+    let (sig, s) = ty_ref(s);
+    let (method, s) = u32(s);
+    let (live, s) = range(s);
+    (Entry { sig, method, live }, s)
+}
+
+/// A `Vec<Entry>`: how many, and each (`specs.list_entry`).
+pub fn list_entry<'a>(s: &'a [u8]) -> (Vec<Entry>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_entry s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = entry(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `GArg`: which constructor, and its arguments (`specs.garg`).
+pub fn garg<'a>(s: &'a [u8]) -> (GArg, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.garg s.now }
+{
+    match s.split_first() {
+        None => (GArg::GTy(0), s),
+        Some((k, s)) => {
+            if *k == 0 {
+                let (a, s) = u32(s);
+                (GArg::GTy(a), s)
+            } else if *k == 1 {
+                let (a, s) = u64(s);
+                (GArg::GInt(a), s)
+            } else if *k == 2 {
+                let (a, s) = bool(s);
+                (GArg::GBool(a), s)
+            } else if *k == 3 {
+                let (a, s) = text(s);
+                (GArg::GSym(a), s)
+            } else if *k == 4 {
+                let (a, s) = list_text(s);
+                (GArg::GSyms(a), s)
+            } else if *k == 5 {
+                let (a, s) = u32(s);
+                let (c, s) = text(s);
+                (GArg::GBits(a, c), s)
+            } else {
+                let (a, s) = u64(s);
+                let (c, s) = text(s);
+                (GArg::GModule(a, c), s)
+            }
+        }
+    }
+}
+
+/// A `Vec<GArg>`: how many, and each (`specs.list_garg`).
+pub fn list_garg<'a>(s: &'a [u8]) -> (Vec<GArg>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_garg s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = garg(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `GNode`: which constructor, and its arguments (`specs.gnode`).
+pub fn gnode<'a>(s: &'a [u8]) -> (GNode, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.gnode s.now }
+{
+    match s.split_first() {
+        None => (GNode::Closed(0), s),
+        Some((k, s)) => {
+            if *k == 0 {
+                let (a, s) = u32(s);
+                (GNode::Closed(a), s)
+            } else if *k == 1 {
+                let (a, s) = u32(s);
+                let (c, s) = list_garg(s);
+                (GNode::App(a, c), s)
+            } else if *k == 2 {
+                let (a, s) = u32(s);
+                (GNode::BVar(a), s)
+            } else if *k == 3 {
+                let (a, s) = u32(s);
+                (GNode::Free(a), s)
+            } else if *k == 4 {
+                let (a, s) = text(s);
+                let (c, s) = u32(s);
+                let (e, s) = u32(s);
+                let (f, s) = u32(s);
+                (GNode::All(a, c, e, f), s)
+            } else if *k == 5 {
+                let (a, s) = list_u32(s);
+                (GNode::GUnion(a), s)
+            } else if *k == 6 {
+                let (a, s) = list_u32(s);
+                (GNode::GTuple(a), s)
+            } else if *k == 7 {
+                let (a, s) = list_u32(s);
+                let (c, s) = u32(s);
+                (GNode::GVararg(a, c), s)
+            } else {
+                let (a, s) = u32(s);
+                (GNode::GTypeOf(a), s)
+            }
+        }
+    }
+}
+
+/// A `Vec<GNode>`: how many, and each (`specs.list_gnode`).
+pub fn list_gnode<'a>(s: &'a [u8]) -> (Vec<GNode>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_gnode s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = gnode(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `(Vec<u8>, u32, u32)` (`specs.text_u32_u32`).
+pub fn text_u32_u32<'a>(s: &'a [u8]) -> ((Vec<u8>, u32, u32), &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.text_u32_u32 s.now }
+{
+    let (a, s) = text(s);
+    let (c, s) = u32(s);
+    let (e, s) = u32(s);
+    ((a, c, e), s)
+}
+
+/// A `Vec<(Vec<u8>, u32, u32)>`: how many, and each (`specs.list_text_u32_u32`).
+pub fn list_text_u32_u32<'a>(s: &'a [u8]) -> (Vec<(Vec<u8>, u32, u32)>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_text_u32_u32 s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = text_u32_u32(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `(u32, u32)` (`specs.u32_u32`).
+pub fn u32_u32<'a>(s: &'a [u8]) -> ((u32, u32), &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.u32_u32 s.now }
+{
+    let (a, s) = u32(s);
+    let (c, s) = u32(s);
+    ((a, c), s)
+}
+
+/// A `Vec<(u32, u32)>`: how many, and each (`specs.list_u32_u32`).
+pub fn list_u32_u32<'a>(s: &'a [u8]) -> (Vec<(u32, u32)>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_u32_u32 s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = u32_u32(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `TypeName`, field by field (`specs.type_name`).
+pub fn type_name<'a>(s: &'a [u8]) -> (TypeName, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.type_name s.now }
+{
+    let (name, s) = text(s);
+    let (vars, s) = list_text(s);
+    let (bounds, s) = list_u32_u32(s);
+    let (sup, s) = u32(s);
+    let (mutable, s) = bool(s);
+    let (fields, s) = list_text(s);
+    let (ftypes, s) = list_u32(s);
+    (TypeName { name, vars, bounds, sup, mutable, fields, ftypes }, s)
+}
+
+/// A `Vec<TypeName>`: how many, and each (`specs.list_type_name`).
+pub fn list_type_name<'a>(s: &'a [u8]) -> (Vec<TypeName>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_type_name s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = type_name(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `(u32, Vec<u8>)` (`specs.u32_text`).
+pub fn u32_text<'a>(s: &'a [u8]) -> ((u32, Vec<u8>), &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.u32_text s.now }
+{
+    let (a, s) = u32(s);
+    let (c, s) = text(s);
+    ((a, c), s)
+}
+
+/// A `Vec<(u32, Vec<u8>)>`: how many, and each (`specs.list_u32_text`).
+pub fn list_u32_text<'a>(s: &'a [u8]) -> (Vec<(u32, Vec<u8>)>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_u32_text s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = u32_text(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Image`: which constructor, and its arguments (`specs.image`).
+pub fn image<'a>(s: &'a [u8]) -> (Image, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.image s.now }
+{
+    match s.split_first() {
+        None => (Image::Base, s),
+        Some((_k, s)) => {
+            (Image::Base, s)
+        }
+    }
+}
+
+/// A `Seal`, field by field (`specs.seal`).
+pub fn seal<'a>(s: &'a [u8]) -> (Seal, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.seal s.now }
+{
+    let (name, s) = image(s);
+    let (version, s) = u64(s);
+    let (decls, s) = usize(s);
+    (Seal { name, version, decls }, s)
+}
+
+/// A `Vec<Seal>`: how many, and each (`specs.list_seal`).
+pub fn list_seal<'a>(s: &'a [u8]) -> (Vec<Seal>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_seal s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = seal(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Module`: which constructor, and its arguments (`specs.module_of`).
+pub fn module_of<'a>(s: &'a [u8]) -> (Module, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.module_of s.now }
+{
+    match s.split_first() {
+        None => (Module::Main, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (Module::Main, s)
+            } else if *k == 1 {
+                (Module::Base, s)
+            } else if *k == 2 {
+                (Module::Core, s)
+            } else {
+                let (a, s) = u32(s);
+                (Module::User(a), s)
+            }
+        }
+    }
+}
+
+/// A `Operand`: which constructor, and its arguments (`specs.operand`).
+pub fn operand<'a>(s: &'a [u8]) -> (Operand, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.operand s.now }
+{
+    match s.split_first() {
+        None => (Operand::Slot(0), s),
+        Some((k, s)) => {
+            if *k == 0 {
+                let (a, s) = usize(s);
+                (Operand::Slot(a), s)
+            } else if *k == 1 {
+                let (a, s) = usize(s);
+                (Operand::Ssa(a), s)
+            } else if *k == 2 {
+                let (a, s) = module_of(s);
+                let (c, s) = text(s);
+                (Operand::Global(a, c), s)
+            } else {
+                let (a, s) = value(8, s);
+                (Operand::Literal(a), s)
+            }
+        }
+    }
+}
+
+/// A `Vec<Operand>`: how many, and each (`specs.list_operand`).
+pub fn list_operand<'a>(s: &'a [u8]) -> (Vec<Operand>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_operand s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = operand(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Target`: which constructor, and its arguments (`specs.target`).
+pub fn target<'a>(s: &'a [u8]) -> (Target, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.target s.now }
+{
+    match s.split_first() {
+        None => (Target::ToSlot(0), s),
+        Some((k, s)) => {
+            if *k == 0 {
+                let (a, s) = usize(s);
+                (Target::ToSlot(a), s)
+            } else {
+                let (a, s) = module_of(s);
+                let (c, s) = text(s);
+                (Target::ToGlobal(a, c), s)
+            }
+        }
+    }
+}
+
+/// A `Rhs`: which constructor, and its arguments (`specs.rhs`).
+pub fn rhs<'a>(s: &'a [u8]) -> (Rhs, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.rhs s.now }
+{
+    match s.split_first() {
+        None => (Rhs::Call(Vec::new()), s),
+        Some((k, s)) => {
+            if *k == 0 {
+                let (a, s) = list_operand(s);
+                (Rhs::Call(a), s)
+            } else {
+                let (a, s) = operand(s);
+                (Rhs::Atom(a), s)
+            }
+        }
+    }
+}
+
+/// A `Foreign`, field by field (`specs.foreign`).
+pub fn foreign<'a>(s: &'a [u8]) -> (Foreign, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.foreign s.now }
+{
+    let (entry, s) = option_text(s);
+    let (conv, s) = text(s);
+    let (effects, s) = u64(s);
+    let (gc_safe, s) = bool(s);
+    let (nreq, s) = usize(s);
+    let (nargs, s) = usize(s);
+    (Foreign { entry, conv, effects, gc_safe, nreq, nargs }, s)
+}
+
+/// A `Stmt`: which constructor, and its arguments (`specs.stmt`).
+pub fn stmt<'a>(s: &'a [u8]) -> (Stmt, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.stmt s.now }
+{
+    match s.split_first() {
+        None => (Stmt::Unreachable, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (Stmt::Unreachable, s)
+            } else if *k == 1 {
+                let (a, s) = list_operand(s);
+                (Stmt::Call(a), s)
+            } else if *k == 2 {
+                let (a, s) = operand(s);
+                (Stmt::Atom(a), s)
+            } else if *k == 3 {
+                let (a, s) = target(s);
+                let (c, s) = rhs(s);
+                (Stmt::Assign(a, c), s)
+            } else if *k == 4 {
+                let (a, s) = usize(s);
+                (Stmt::Goto(a), s)
+            } else if *k == 5 {
+                let (a, s) = operand(s);
+                let (c, s) = usize(s);
+                (Stmt::GotoIfNot(a, c), s)
+            } else if *k == 6 {
+                let (a, s) = operand(s);
+                (Stmt::Ret(a), s)
+            } else if *k == 7 {
+                let (a, s) = usize(s);
+                (Stmt::Newvar(a), s)
+            } else if *k == 8 {
+                let (a, s) = usize(s);
+                (Stmt::Isdefined(a), s)
+            } else if *k == 9 {
+                let (a, s) = text(s);
+                let (c, s) = list_operand(s);
+                let (e, s) = list_operand(s);
+                let (f, s) = usize(s);
+                (Stmt::DefineMethod(a, c, e, f), s)
+            } else if *k == 10 {
+                (Stmt::LatestWorld, s)
+            } else if *k == 11 {
+                let (a, s) = list_operand(s);
+                (Stmt::NewStruct(a), s)
+            } else if *k == 12 {
+                let (a, s) = foreign(s);
+                let (c, s) = list_operand(s);
+                (Stmt::ForeignCall(Box::new(a), c), s)
+            } else if *k == 13 {
+                let (a, s) = option_text(s);
+                let (c, s) = operand(s);
+                (Stmt::ForeignGlobal(a, c), s)
+            } else if *k == 14 {
+                let (a, s) = usize(s);
+                (Stmt::StaticParam(a), s)
+            } else if *k == 15 {
+                let (a, s) = usize(s);
+                (Stmt::Enter(a), s)
+            } else if *k == 16 {
+                let (a, s) = list_operand(s);
+                (Stmt::Leave(a), s)
+            } else if *k == 17 {
+                let (a, s) = operand(s);
+                (Stmt::PopException(a), s)
+            } else {
+                (Stmt::TheException, s)
+            }
+        }
+    }
+}
+
+/// A `XStmt`: which constructor, and its arguments (`specs.xstmt`).
+pub fn xstmt<'a>(s: &'a [u8]) -> (XStmt, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.xstmt s.now }
+{
+    match s.split_first() {
+        None => (XStmt::Julia(Stmt::Unreachable), s),
+        Some((_k, s)) => {
+            let (a, s) = stmt(s);
+            (XStmt::Julia(a), s)
+        }
+    }
+}
+
+/// A `Vec<XStmt>`: how many, and each (`specs.list_xstmt`).
+pub fn list_xstmt<'a>(s: &'a [u8]) -> (Vec<XStmt>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_xstmt s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = xstmt(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Option<usize>`: 0, or 1 and the value (`specs.option_usize`).
+pub fn option_usize<'a>(s: &'a [u8]) -> (Option<usize>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.option_usize s.now }
+{
+    match s.split_first() {
+        None => (None, s),
+        Some((k, s)) => {
+            if *k == 0 {
+                (None, s)
+            } else {
+                let (a, s) = usize(s);
+                (Some(a), s)
+            }
+        }
+    }
+}
+
+/// No facts: Base's bodies have none, and nothing is stored for them (`specs.facts`).
+pub fn facts<'a>(s: &'a [u8]) -> (Facts, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.facts s.now }
+{
+    (Facts { effects: None, tail_position: None, defined_slots: None }, s)
+}
+
+/// A `XCode`, field by field (`specs.xcode`).
+pub fn xcode<'a>(s: &'a [u8]) -> (XCode, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.xcode s.now }
+{
+    let (code, s) = list_xstmt(s);
+    let (slotnames, s) = list_text(s);
+    let (nargs, s) = usize(s);
+    let (isva, s) = bool(s);
+    let (site, s) = option_usize(s);
+    let (facts, s) = facts(s);
+    (XCode { code, slotnames, nargs, isva, site, facts }, s)
+}
+
+/// A `Vec<XCode>`: how many, and each (`specs.list_xcode`).
+pub fn list_xcode<'a>(s: &'a [u8]) -> (Vec<XCode>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_xcode s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = xcode(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Vec<Value>`: how many, and each (`specs.list_value`).
+pub fn list_value<'a>(d: u32, s: &'a [u8]) -> (Vec<Value>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_value d s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = value(d, r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+/// A `Cell`, field by field (`specs.cell`).
+pub fn cell<'a>(s: &'a [u8]) -> (Cell, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.cell s.now }
+{
+    let (decl, s) = u32(s);
+    let (name, s) = text(s);
+    let (fields, s) = list_value(8, s);
+    (Cell { decl, name, fields }, s)
+}
+
+/// A `Vec<Cell>`: how many, and each (`specs.list_cell`).
+pub fn list_cell<'a>(s: &'a [u8]) -> (Vec<Cell>, &'a [u8])
+    ensures { (result.0, result.1.now) ≡ specs.list_cell s.now }
+{
+    let (k, mut r) = u64(s);
+    let mut out = Vec::new();
+    let mut i = k;
+    while i > 0 {
+        let (a, q) = cell(r);
+        out.push(a);
+        r = q;
+        i -= 1;
+    }
+    (out, r)
+}
+
+// ---- A table of the process, from its parts
+
+/// A part's bytes, if they are more than one constant has.
+pub fn both(a: &[u8], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ a.now ++ b.now }
+{
+    let mut out = a.to_vec();
+    out.extend_from_slice(b);
+    out
+}
+
+/// The `Global`s of `parts`, one after the other (`specs.joined specs.list_global`).
+pub fn all_global(parts: &[&[u8]]) -> Vec<Global>
+    ensures { result ≡ specs.joined specs.list_global parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_global(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `UserModule`s of `parts`, one after the other (`specs.joined specs.list_user_module`).
+pub fn all_user_module(parts: &[&[u8]]) -> Vec<UserModule>
+    ensures { result ≡ specs.joined specs.list_user_module parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_user_module(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `Node`s of `parts`, one after the other (`specs.joined specs.list_node`).
+pub fn all_node(parts: &[&[u8]]) -> Vec<Node>
+    ensures { result ≡ specs.joined specs.list_node parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_node(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `Decl`s of `parts`, one after the other (`specs.joined specs.list_decl`).
+pub fn all_decl(parts: &[&[u8]]) -> Vec<Decl>
+    ensures { result ≡ specs.joined specs.list_decl parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_decl(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `Entry`s of `parts`, one after the other (`specs.joined specs.list_entry`).
+pub fn all_entry(parts: &[&[u8]]) -> Vec<Entry>
+    ensures { result ≡ specs.joined specs.list_entry parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_entry(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `GNode`s of `parts`, one after the other (`specs.joined specs.list_gnode`).
+pub fn all_gnode(parts: &[&[u8]]) -> Vec<GNode>
+    ensures { result ≡ specs.joined specs.list_gnode parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_gnode(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `(Vec<u8>, u32, u32)`s of `parts`, one after the other (`specs.joined specs.list_text_u32_u32`).
+pub fn all_text_u32_u32(parts: &[&[u8]]) -> Vec<(Vec<u8>, u32, u32)>
+    ensures { result ≡ specs.joined specs.list_text_u32_u32 parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_text_u32_u32(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `TypeName`s of `parts`, one after the other (`specs.joined specs.list_type_name`).
+pub fn all_type_name(parts: &[&[u8]]) -> Vec<TypeName>
+    ensures { result ≡ specs.joined specs.list_type_name parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_type_name(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `u32`s of `parts`, one after the other (`specs.joined specs.list_u32`).
+pub fn all_u32(parts: &[&[u8]]) -> Vec<u32>
+    ensures { result ≡ specs.joined specs.list_u32 parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_u32(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `(u32, Vec<u8>)`s of `parts`, one after the other (`specs.joined specs.list_u32_text`).
+pub fn all_u32_text(parts: &[&[u8]]) -> Vec<(u32, Vec<u8>)>
+    ensures { result ≡ specs.joined specs.list_u32_text parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_u32_text(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `Seal`s of `parts`, one after the other (`specs.joined specs.list_seal`).
+pub fn all_seal(parts: &[&[u8]]) -> Vec<Seal>
+    ensures { result ≡ specs.joined specs.list_seal parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_seal(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `XCode`s of `parts`, one after the other (`specs.joined specs.list_xcode`).
+pub fn all_xcode(parts: &[&[u8]]) -> Vec<XCode>
+    ensures { result ≡ specs.joined specs.list_xcode parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_xcode(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `Cell`s of `parts`, one after the other (`specs.joined specs.list_cell`).
+pub fn all_cell(parts: &[&[u8]]) -> Vec<Cell>
+    ensures { result ≡ specs.joined specs.list_cell parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_cell(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `Vec<u8>`s of `parts`, one after the other (`specs.joined specs.list_text`).
+pub fn all_text(parts: &[&[u8]]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.joined specs.list_text parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_text(*part);
+        out.append(&mut xs);
+    }
+    out
+}
+
+/// The `(Vec<u8>, bool)`s of `parts`, one after the other (`specs.joined specs.list_text_bool`).
+pub fn all_text_bool(parts: &[&[u8]]) -> Vec<(Vec<u8>, bool)>
+    ensures { result ≡ specs.joined specs.list_text_bool parts.now }
+{
+    let mut out = Vec::new();
+    for part in parts {
+        let (mut xs, _) = list_text_bool(*part);
+        out.append(&mut xs);
+    }
+    out
+}
