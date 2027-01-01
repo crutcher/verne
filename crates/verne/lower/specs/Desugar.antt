@@ -200,7 +200,8 @@ pub data Core : Type 0 where
   header_jump : Bool → Core → Core → Core
   label_body : Bool → Core → Core
   -- A syntax error JuliaLowering's desugaring finds, by its code (#2044, `sc.syntax_code`): a named tuple's
-  -- repeated field name (0), invalid element (1) or invalid field name (2). A node of its own, as `ffi_err`,
+  -- repeated field name (0), invalid element (1) or invalid field name (2); or `new` in a struct's body given
+  -- too few or too many of its parameters (10, 11, 12, #1704, `renew`). A node of its own, as `ffi_err`,
   -- so the statement's errors come in Julia's order.
   syntax_err : ℕ → Core
   -- Expansion stopped here. Scope checking must leave the arguments alone (#3068).
@@ -1256,7 +1257,8 @@ base_self other = bad
 
 abbrev pub self_shape : Expr → List Expr → Core
 self_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (self_typed sp args)
-  (cond (same_head h (HeadToken Dot)) (base_self args) bad)
+  (cond (same_head h (HeadToken Dot)) (base_self args)
+  (cond (same_head h Curly) (self_typed sp (apply (e_head Curly sp) (e_sym (bytes "Type") sp ∷ apply (e_head Curly sp) args ∷ []) ∷ [])) bad))
 self_shape other args = bad
 
 abbrev pub self_param : Expr → Core
@@ -1415,6 +1417,63 @@ abbrev pub wrap_static : List (List ℕ × List Core) → Core → Core
 wrap_static [] m = m
 wrap_static (x ∷ rest) m = where_m x.0 (capply (head Call) (core_ref (bytes "TypeVar") ∷ quoted x.0 ∷ x.1)) (wrap_static rest m)
 
+-- Whether the nodes of a computed type name `x`.
+abbrev pub nodes_name : List ℕ → List TNode → Bool
+nodes_name x [] = false
+nodes_name x (tn_name y ∷ ns) = same x y || nodes_name x ns
+nodes_name x (n ∷ ns) = nodes_name x ns
+
+abbrev pub type_names : List ℕ → PType → Bool
+type_names x (tname y) = same x y
+type_names x (tcurly ns) = nodes_name x ns
+type_names x (tva q ns) = nodes_name x ns
+type_names x other = false
+
+-- Whether a type in a method's parameters names `x`.
+abbrev pub sig_names : List ℕ → Core → Bool
+sig_names x (app f a) = sig_names x f || sig_names x a
+sig_names x (param y t) = elim t [ | some ty ↦ type_names x ty | none ↦ false ]
+sig_names x other = false
+
+-- Whether a static parameter's bound may name `x`: any form but a name and a call is taken to.
+abbrev pub in_bound : List ℕ → Core → Bool
+in_bound x (app f a) = in_bound x f || in_bound x a
+in_bound x (ref y) = same x y
+in_bound x (head h) = false
+in_bound x (core_ref y) = false
+in_bound x (lit l) = false
+in_bound x (quoted y) = false
+in_bound x other = true
+
+abbrev pub any_bound : List ℕ → List Core → Bool
+any_bound x [] = false
+any_bound x (c ∷ cs) = in_bound x c || any_bound x cs
+
+abbrev pub later_bound : List ℕ → List (List ℕ × List Core) → Bool
+later_bound x [] = false
+later_bound x (y ∷ ys) = any_bound x y.1 || later_bound x ys
+
+-- The static parameters that the signature `ps` uses, itself or in a bound of one that it uses, before `acc`:
+-- JuliaLowering's `select_used_typevars`, whose parameter's bounds see only the ones before it.
+abbrev pub kept_onto : List (List ℕ × List Core) → Core → List (List ℕ × List Core) → List (List ℕ × List Core)
+kept_onto [] ps acc = acc
+kept_onto (x ∷ rest) ps acc = let r = kept_onto rest ps acc in cond (sig_names x.0 ps || later_bound x.0 r) (x ∷ r) r
+
+-- A definition's static parameters around it. With defaults it is several methods (`methods_split`), each with
+-- its own: a method that takes fewer arguments has the ones that its signature uses.
+abbrev pub each_static : List (List ℕ × List Core) → Core → Core
+each_static xs (seq (method f at ps b) r) = seq (wrap_static (kept_onto xs ps []) (method f at ps b)) (each_static xs r)
+each_static xs m = wrap_static xs m
+
+-- Whether a definition is a method before others, and definitions before a last one: `each_static`, in a loop.
+abbrev pub starts_method : Core → Bool
+starts_method (seq (method f at ps b) r) = true
+starts_method m = false
+
+abbrev pub seqs : List Core → Core → Core
+seqs [] last = last
+seqs (m ∷ ms) last = seq m (seqs ms last)
+
 -- A `where` signature's spine (#1519): `(where call b…)`, its call and its bounds (ast splices braces, so
 -- `where {T, S}` is two). A `where` around a `where` (`f(x) where T where S`) isn't supported yet, nor a
 -- bound that isn't a name or `T<:U`, `T>:L`, `L<:T<:U`.
@@ -1480,7 +1539,7 @@ abbrev pub where_def : (Expr → Core) → ℕ → Expr → List Expr → Expr �
 where_def d at h [] v = bad
 where_def d at h (c ∷ bs) v = cond (is_where_head h && not (is_where c))
   (let (c2, bs2) = va_strip c v bs in
-    elim (tv_bounds d [] bs2) [ | some xs ↦ wrap_static xs (def_of d at c2 (d v)) | none ↦ bad ]) bad
+    elim (tv_bounds d [] bs2) [ | some xs ↦ each_static xs (def_of d at c2 (d v)) | none ↦ bad ]) bad
 
 -- A method with static parameters (#1519): its definition with each `where` bound around it, as
 -- JuliaLowering evaluates them before `define_method`. (By clauses, so that it stays folded where `sig` is
@@ -1633,44 +1692,79 @@ struct_marks body = let (h, items) = spine body in body_marks h items
 -- written so, `(#ctor-self#::Type{t})(x) = …`, it desugars as any call method (#1850), and its `new` calls
 -- become `Core.#new` (`new_head`), a name no program writes, which lowering lowers to `new_struct`.
 
--- `(#ctor-self#::Type{t})`, at `sp`.
-abbrev pub ctor_self : List ℕ → Span → Expr
-ctor_self t sp = apply (e_head (HeadToken ColonColon) sp)
-  (e_sym (255 ∷ bytes "#ctor-self#") sp ∷ apply (e_head Curly sp) (e_sym (bytes "Type") sp ∷ e_sym t sp ∷ []) ∷ [])
+-- `(#ctor-self#::Type{x})`, at `sp`.
+abbrev pub ctor_self : Expr → Span → Expr
+ctor_self x sp = apply (e_head (HeadToken ColonColon) sp)
+  (e_sym (255 ∷ bytes "#ctor-self#") sp ∷ apply (e_head Curly sp) (e_sym (bytes "Type") sp ∷ x ∷ []) ∷ [])
 
--- A constructor's signature, by its spine: `t(params…)`, its callee `#ctor-self#` (`ctor_self`); none
--- for another function's (Julia defines it, unsupported here) or any other signature.
-abbrev pub ctor_spine : List ℕ → Expr → List Expr → Option Expr
-ctor_spine t (e_head g sp) (e_sym f fs ∷ rest) = cond (same_head g Call && same f t) (some (apply (e_head g sp) (ctor_self t fs ∷ rest))) none
-ctor_spine t h args = none
+-- A constructor's callee (#1704): the struct's own name `t`, or `t{p…}` with as many parameters as the struct
+-- has, `n`, as JuliaLowering's `rewrite_ctor_sig` takes them. None for any other.
+abbrev pub ctor_applied : List ℕ → ℕ → Expr → Expr → List Expr → Option Expr
+ctor_applied t n c (e_head g sp) (e_sym f fs ∷ ps) = cond (same_head g Curly && same f t && eqb (length ps) n) (some (ctor_self c fs)) none
+ctor_applied t n c h args = none
 
-abbrev pub ctor_call : List ℕ → Expr → Option Expr
-ctor_call t e = let (h, args) = spine e in ctor_spine t h args
+abbrev pub ctor_name : List ℕ → ℕ → Expr → Option Expr
+ctor_name t n (e_sym f fs) = cond (same f t) (some (ctor_self (e_sym t fs) fs)) none
+ctor_name t n c = let (h, args) = spine c in ctor_applied t n c h args
 
--- A struct body's item as a constructor of `t`: `t(x) = …` or `function t(x) … end`, its signature's
--- callee `#ctor-self#`; none for anything else.
-abbrev pub ctor_def : List ℕ → Expr → Option Expr
-ctor_def t (e_app (e_app (e_head g sp) l) r) = cond (same_head g (HeadToken Eq) || same_head g (HeadToken KwFunction))
-  (elim (ctor_call t l) [ | some l2 ↦ some (e_app (e_app (e_head g sp) l2) r) | none ↦ none ]) none
-ctor_def t other = none
+-- Whether a head stands around a signature: `where`, or a declared return type's `::`.
+abbrev pub around_sig : Head → Bool
+around_sig g = same_head g (HeadToken KwWhere) || same_head g (HeadToken ColonColon)
+
+-- A constructor's signature, `t(params…)` or `t{p…}(params…)`, under its `where`s and its return type (#1704),
+-- its callee `#ctor-self#` (`ctor_name`); none for another function's.
+abbrev pub ctor_sig : List ℕ → ℕ → Expr → Option Expr
+ctor_sig t n (e_app (e_head g sp) x) = cond (around_sig g)
+  (elim (ctor_sig t n x) [ | some y ↦ some (e_app (e_head g sp) y) | none ↦ none ])
+  (cond (same_head g Call) (elim (ctor_name t n x) [ | some y ↦ some (e_app (e_head g sp) y) | none ↦ none ]) none)
+ctor_sig t n (e_app f a) = elim (ctor_sig t n f) [ | some g ↦ some (e_app g a) | none ↦ none ]
+ctor_sig t n other = none
+
+-- A signature's callee, under its `where`s and its return type.
+abbrev pub sig_callee : Expr → Option Expr
+sig_callee (e_app (e_head g sp) x) = cond (around_sig g) (sig_callee x) (cond (same_head g Call) (some x) none)
+sig_callee (e_app f a) = sig_callee f
+sig_callee other = none
+
+-- Whether a method in a struct's body that is no constructor is defined in the module (#1704): one after
+-- `global` (`glob`), or one whose callee isn't a plain name (`(::Type{P{T}})(x)`, `P{T}(x)` of fewer parameters,
+-- `Base.f(x)`). Julia makes `f(x) = …` a function local to the struct's block, which isn't supported.
+abbrev pub item_kept : Bool → Option Expr → Bool
+item_kept glob (some c) = glob || doc_root (HeadToken ColonColon) c || doc_root Curly c || doc_root (HeadToken Dot) c
+item_kept glob none = false
+
+-- A struct body's item as a definition: `t(x) = …` or `function t(x) … end`, a constructor's callee
+-- `#ctor-self#` (`ctor_sig`), any other kept as it is (`item_kept`); none for anything else.
+abbrev pub ctor_item : List ℕ → ℕ → Bool → Expr → Option Expr
+ctor_item t n glob (e_app (e_app (e_head g sp) l) r) = cond (same_head g (HeadToken Eq) || same_head g (HeadToken KwFunction))
+  (elim (ctor_sig t n l) [
+    | some l2 ↦ some (e_app (e_app (e_head g sp) l2) r)
+    | none ↦ cond (item_kept glob (sig_callee l)) (some (e_app (e_app (e_head g sp) l) r)) none
+  ]) none
+ctor_item t n glob other = none
+
+-- The same, past a `global` before it (`global f(x) = new(x)`).
+abbrev pub ctor_def : List ℕ → ℕ → Expr → Option Expr
+ctor_def t n (e_app (e_head g sp) x) = cond (same_head g (HeadToken KwGlobal)) (ctor_item t n true x) none
+ctor_def t n e = ctor_item t n false e
 
 -- A struct's items (#740, #1700), after the fields' names `ns` and types `ts` and the constructors `cs`:
 -- each a field, or a constructor (`ctor_def`); none if any is neither.
-abbrev pub items_of : List ℕ → List (List ℕ) → List (Option PType) → List Expr → List Expr
+abbrev pub items_of : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List Expr → List Expr
   → Option (List (List ℕ) × List (Option PType) × List Expr)
-items_of t ns ts cs [] = some (ns, ts, cs)
-items_of t ns ts cs (e ∷ es) = elim (field_of e) [
-  | some f ↦ items_of t (ns ++ (f.0 ∷ [])) (ts ++ (f.1 ∷ [])) cs es
-  | none ↦ elim (ctor_def t e) [ | some c ↦ items_of t ns ts (cs ++ (c ∷ [])) es | none ↦ none ]
+items_of t n ns ts cs [] = some (ns, ts, cs)
+items_of t n ns ts cs (e ∷ es) = elim (field_of e) [
+  | some f ↦ items_of t n (ns ++ (f.0 ∷ [])) (ts ++ (f.1 ∷ [])) cs es
+  | none ↦ elim (ctor_def t n e) [ | some c ↦ items_of t n ns ts (cs ++ (c ∷ [])) es | none ↦ none ]
 ]
 
 -- A struct's body, by its spine: a block of fields and constructors.
-abbrev pub struct_body : List ℕ → Expr → List Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
-struct_body t (e_head h sp) items = cond (same_head h Block) (items_of t [] [] [] items) none
-struct_body t other items = none
+abbrev pub struct_body : List ℕ → ℕ → Expr → List Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
+struct_body t n (e_head h sp) items = cond (same_head h Block) (items_of t n [] [] [] items) none
+struct_body t n other items = none
 
-abbrev pub struct_fields : List ℕ → Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
-struct_fields t body = let (h, items) = spine body in struct_body t h items
+abbrev pub struct_fields : List ℕ → ℕ → Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
+struct_fields t n body = let (h, items) = spine body in struct_body t n h items
 
 abbrev pub init_head : Head → Expr → Bool
 init_head h (e_head g _) = same_head g h
@@ -1709,40 +1803,192 @@ abbrev pub min_initialized : ℕ → List Expr → ℕ
 min_initialized k [] = k
 min_initialized k (c ∷ cs) = min_initialized (initialized_in k k 0 c) cs
 
--- `new`'s callee in a constructor of a struct of `k` fields: `Core.#new`, given `k` and `#ctor-self#`
--- first (`Lower.antt`'s `new_node` checks the count).
+-- An `Int` literal.
+abbrev pub int_lit : ℕ → Core
+int_lit i = lit (l_int false (record { value = i; base = 10; digits = 1 }))
+
+-- `new`'s callee in a constructor of a struct of `k` fields: `Core.#new`, given `k` and the type it makes first
+-- (`Lower.antt`'s `new_node` checks the count).
+abbrev pub new_on : ℕ → Core → Core
+new_on k ty = app (app (app (head Call) (core_ref (bytes "#new"))) (lit (l_int false (record { value = k; base = 10; digits = 1 })))) ty
+
+-- `new(…)` in a constructor makes its callee, `#ctor-self#`.
 abbrev pub new_head : ℕ → Core
-new_head k = app (app (app (head Call) (core_ref (bytes "#new"))) (lit (l_int false (record { value = k; base = 10; digits = 1 }))))
-  (ref (255 ∷ bytes "#ctor-self#"))
+new_head k = new_on k (ref (255 ∷ bytes "#ctor-self#"))
+
+-- The struct `t` itself, whatever the constructor calls its own variables: `let; global t; t; end`.
+abbrev pub own_name : List ℕ → Core
+own_name t = scope hard (seq (decl_global t) (ref t))
 
 -- Whether an application's function and argument are `new`'s call: the bottom of `new(…)`'s spine.
 abbrev pub is_new : Core → Core → Bool
 is_new (head h) (ref x) = same_head h Call && same x (bytes "new")
 is_new f a = false
 
--- A constructor's tree, each `new(…)` in it given its callee (`new_head`).
-abbrev pub renew : ℕ → Core → Core
-renew k (app f a) = cond (is_new f a) (new_head k) (app (renew k f) (renew k a))
-renew k (ssa_let x v b) = ssa_let x (renew k v) (renew k b)
-renew k (assign x sp v) = assign x sp (renew k v)
-renew k (scope q b) = scope q (renew k b)
-renew k (let_in q x v b) = let_in q x (renew k v) (renew k b)
-renew k (loop_for o i b) = loop_for o (renew k i) (renew k b)
-renew k (seq a b) = seq (renew k a) (renew k b)
-renew k (destructure p sp v) = destructure (renew k p) sp (renew k v)
-renew k (method f at ps b) = method f at ps (renew k b)
-renew k (lambda f at ps b) = lambda f at ps (renew k b)
-renew k other = other
+-- The bottom of `new{…}`'s spine.
+abbrev pub curly_new : Core → Core → Bool
+curly_new (head h) (ref x) = same_head h Curly && same x (bytes "new")
+curly_new f a = false
 
--- The constructors' methods, each desugared, its `new` calls given their callee, in the order written:
+abbrev pub new_curly : Core → Bool
+new_curly (app f a) = curly_new f a || new_curly f
+new_curly other = false
+
+-- How many parameters it gives.
+abbrev pub curly_count : Core → ℕ
+curly_count (app f a) = cond (curly_new f a) 0 (suc (curly_count f))
+curly_count other = 0
+
+-- `new` splatted into, `new(xs...)`: `Core._apply_iterate(new, …)`.
+abbrev pub splat_new : Core → Core → Bool
+splat_new (app f (core_ref x)) (ref y) = same x (bytes "_apply_iterate") && same y (bytes "new")
+splat_new f a = false
+
+-- `new{…}` splatted into, its callee bound.
+abbrev pub splat_bound : Core → Core → Bool
+splat_bound (app f (core_ref x)) (ssa_ref y) = same x (bytes "_apply_iterate") && same y (bytes "#callee")
+splat_bound f a = false
+
+-- Whether an application is a call of its computed callee, the bottom of its spine.
+abbrev pub calls_callee : Core → Core → Bool
+calls_callee (head h) (ssa_ref x) = same_head h Call && same x (bytes "#callee")
+calls_callee f a = false
+
+-- `new{…}(…)`'s call, its callee bound: `Core.#new` of it.
+abbrev pub new_called : ℕ → Core → Core
+new_called k (app f a) = cond (calls_callee f a) (new_on k (ssa_ref (bytes "#callee"))) (app (new_called k f) a)
+new_called k other = bad
+
+-- Whether a method's parameters have a constructor's callee.
+abbrev pub has_self : Core → Bool
+has_self (app f (param x t)) = same x (255 ∷ bytes "#ctor-self#") || has_self f
+has_self (app f a) = has_self f
+has_self other = false
+
+-- Whether a definition may bind the name `t` itself: a parameter, a local, a static parameter or a function of
+-- it so named, or any destructuring.
+abbrev pub binds_name : List ℕ → Core → Bool
+binds_name t (app f a) = binds_name t f || binds_name t a
+binds_name t (ssa_let x v b) = binds_name t v || binds_name t b
+binds_name t (assign x sp v) = same x t || binds_name t v
+binds_name t (typed_decl x v) = same x t || binds_name t v
+binds_name t (decl_local x) = same x t
+binds_name t (decl_arg x) = same x t
+binds_name t (next_elem x) = same x t
+binds_name t (next_outer x) = same x t
+binds_name t (param x ty) = same x t
+binds_name t (fn_decl f) = same f t
+binds_name t (scope q b) = binds_name t b
+binds_name t (let_in q x v b) = same x t || (binds_name t v || binds_name t b)
+binds_name t (loop_for o i b) = binds_name t i || binds_name t b
+binds_name t (header_jump w a b) = binds_name t a || binds_name t b
+binds_name t (label_body w b) = binds_name t b
+binds_name t (seq a b) = binds_name t a || binds_name t b
+binds_name t (destructure p sp v) = true
+binds_name t (where_m x v b) = same x t || (binds_name t v || binds_name t b)
+binds_name t (method f at ps b) = same f t || (binds_name t ps || binds_name t b)
+binds_name t (lambda f at ps b) = binds_name t ps || binds_name t b
+binds_name t other = false
+
+-- The struct's name as a definition in its body reads it: as it is, or past the definition's own (`own_name`).
+abbrev pub own_ref : List ℕ → Bool → Core
+own_ref t h = cond h (own_name t) (ref t)
+
+-- `new` splatted into, `new(xs...)` or `new{…}(xs...)`, as JuliaLowering's `_rewrite_ctor_new_calls` makes it: the
+-- arguments' tuple, its length checked against the `k` fields, then the type `ty` (bound, where `v` gives its
+-- value), and `new` of it given each of the tuple's values. Where no field is given a type (`u`), 1.14
+-- leaves the length to the runtime, whose message starts with `new: `.
+abbrev pub splat_root : Core → Bool
+splat_root (app f a) = splat_new f a || splat_root f
+splat_root other = false
+
+-- The same of `new{…}`, its callee bound.
+abbrev pub bound_root : Core → Bool
+bound_root (app f a) = splat_bound f a || bound_root f
+bound_root other = false
+
+-- That call's tuple: `Core.tuple` for its callee.
+abbrev pub splat_args : Core → Core
+splat_args (app f a) = cond (splat_bound f a) (app f (core_ref (bytes "tuple"))) (app (splat_args f) a)
+splat_args other = other
+
+abbrev pub new_fields : ℕ → Core → Core
+new_fields zero g = g
+new_fields (suc i) g = app (new_fields i g) (capply (head Call) (core_ref (bytes "getfield") ∷ ssa_ref (bytes "#newargs") ∷ int_lit (suc i) ∷ []))
+
+abbrev pub new_text : ℕ → Bool → List ℕ → List ℕ
+new_text k u w = cond u (bytes "new: too " ++ w ++ bytes " arguments (expected " ++ decimal k ++ bytes ")")
+  (bytes "too " ++ w ++ bytes " arguments in `new` (expected " ++ decimal k ++ bytes ")")
+
+abbrev pub new_unless : Core → Core → List ℕ → Core
+new_unless a b w = capply (head (HeadToken KwIf)) (capply (head Call) (core_ref (bytes "ult_int") ∷ a ∷ b ∷ [])
+  ∷ capply (head Call) (core_ref (bytes "throw") ∷ capply (head Call) (top_ref (bytes "ArgumentError") ∷ lit (l_str w) ∷ []) ∷ []) ∷ [])
+
+abbrev pub new_typed : ℕ → Option Core → Core → Core
+new_typed k none ty = new_fields k (new_on k ty)
+new_typed k (some v) ty = ssa_let (bytes "#callee") v (new_fields k (new_on k ty))
+
+abbrev pub new_splat : ℕ → Bool → Core → Option Core → Core → Core
+new_splat k u xs v ty = ssa_let (bytes "#newargs") xs (ssa_let (bytes "#newcount") (capply (head Call) (top_ref (bytes "length") ∷ ssa_ref (bytes "#newargs") ∷ []))
+  (seq (new_unless (ssa_ref (bytes "#newcount")) (int_lit k) (new_text k u (bytes "few")))
+    (seq (new_unless (int_lit k) (ssa_ref (bytes "#newcount")) (new_text k u (bytes "many"))) (new_typed k v ty))))
+
+-- `new{…}(…)` with its callee `v` and call `b`.
+abbrev pub new_bound : ℕ → Bool → List ℕ → Core → Core → Core
+new_bound k u x v b = cond (bound_root b) (new_splat k u (splat_args b) (some v) (ssa_ref (bytes "#callee"))) (ssa_let x v (new_called k b))
+
+-- `new(xs...)`, its arguments' tuple `xs`, where `q`; else `xs` itself. `s`, `n` and `ty` are `renew`'s: in a
+-- constructor, the parameters' count, and the struct's name.
+abbrev pub splat_over : Bool → Bool → ℕ → ℕ → Bool → Core → Core → Core
+splat_over q s n k u ty xs = cond q
+  (cond s (new_splat k u xs none (ref (255 ∷ bytes "#ctor-self#"))) (cond (eqb n 0) (new_splat k u xs none ty) (syntax_err 12))) xs
+
+abbrev pub all_untyped : List (Option PType) → Bool
+all_untyped [] = true
+all_untyped (some t ∷ ts) = false
+all_untyped (none ∷ ts) = all_untyped ts
+
+-- The tree of a definition in the body of the struct `t`, of `n` parameters and `k` fields, each `new(…)` and
+-- `new{…}(…)` in it given its callee, as JuliaLowering's `_rewrite_ctor_new_calls` does: `new(…)` in a
+-- constructor (`s`) makes the constructor's own type, and in any other method the struct, which then has no
+-- parameters (Julia's syntax error otherwise); `new{p…}(…)` makes `t{p…}`, with as many parameters as
+-- the struct has (else Julia's syntax error). `c`: the tree is such a callee, the one place where `new{…}`
+-- stands. `h`: the definition binds the struct's name itself (`binds_name`).
+-- `u`: no field is given a type. `p`: the tree is a call's without its last arguments.
+abbrev pub renew : List ℕ → Bool → ℕ → ℕ → Bool → Bool → Bool → Bool → Core → Core
+renew t h n k u s c p (app f a) = cond (is_new f a) (cond s (new_head k) (cond (eqb n 0) (new_on k (own_ref t h)) (syntax_err 12)))
+  (cond (splat_new f a) (app f (core_ref (bytes "tuple")))
+  (cond (curly_new f a) (cond c (app f (own_ref t h)) bad)
+    (splat_over (not p && splat_root f) s n k u (own_ref t h) (app (renew t h n k u s c true f) (renew t h n k u s false false a)))))
+renew t h n k u s c p (ssa_let x v b) = cond (same x (bytes "#callee") && new_curly v)
+  (cond (eqb (curly_count v) n) (new_bound k u x (renew t h n k u s true false v) (renew t h n k u s false false b)) (syntax_err (cond (ltb (curly_count v) n) 10 11)))
+  (ssa_let x (renew t h n k u s false false v) (renew t h n k u s false false b))
+renew t h n k u s c p (assign x sp v) = assign x sp (renew t h n k u s false false v)
+renew t h n k u s c p (typed_decl x v) = typed_decl x (renew t h n k u s false false v)
+renew t h n k u s c p (scope q b) = scope q (renew t h n k u s false false b)
+renew t h n k u s c p (let_in q x v b) = let_in q x (renew t h n k u s false false v) (renew t h n k u s false false b)
+renew t h n k u s c p (loop_for o i b) = loop_for o (renew t h n k u s false false i) (renew t h n k u s false false b)
+renew t h n k u s c p (header_jump w a b) = header_jump w (renew t h n k u s false false a) (renew t h n k u s false false b)
+renew t h n k u s c p (label_body w b) = label_body w (renew t h n k u s false false b)
+renew t h n k u s c p (seq a b) = seq (renew t h n k u s false false a) (renew t h n k u s false false b)
+renew t h n k u s c p (destructure q sp v) = destructure (renew t h n k u s false false q) sp (renew t h n k u s false false v)
+renew t h n k u s c p (where_m x v b) = where_m x (renew t h n k u s false false v) (renew t h n k u s false false b)
+renew t h n k u s c p (method f at ps b) = method f at ps (renew t h n k u (s || has_self ps) false false b)
+renew t h n k u s c p (lambda f at ps b) = lambda f at ps (renew t h n k u s false false b)
+renew t h n k u s c p other = other
+
+abbrev pub renew_def : List ℕ → ℕ → ℕ → Bool → Core → Core
+renew_def t n k u e = renew t (binds_name t e) n k u false false false e
+
+-- The methods in a struct's body, each desugared, its `new` calls given their callee, in the order written:
 -- given the latest first, each before `acc`, the methods of those written after it.
-abbrev pub ctors_acc : (Expr → Core) → ℕ → Core → List Expr → Core
-ctors_acc d k acc [] = acc
-ctors_acc d k acc (c ∷ cs) = ctors_acc d k (seq (renew k (d c)) acc) cs
+abbrev pub ctors_acc : (Expr → Core) → List ℕ → ℕ → ℕ → Bool → Core → List Expr → Core
+ctors_acc d t n k u acc [] = acc
+ctors_acc d t n k u acc (c ∷ cs) = ctors_acc d t n k u (seq (renew_def t n k u (d c)) acc) cs
 
-abbrev pub ctors_rev : (Expr → Core) → ℕ → List Expr → Core
-ctors_rev d k [] = bad
-ctors_rev d k (c ∷ cs) = ctors_acc d k (renew k (d c)) cs
+abbrev pub ctors_rev : (Expr → Core) → List ℕ → ℕ → ℕ → Bool → List Expr → Core
+ctors_rev d t n k u [] = bad
+ctors_rev d t n k u (c ∷ cs) = ctors_acc d t n k u (renew_def t n k u (d c)) cs
 
 -- ---- A struct's parameters (#1702)
 
@@ -1793,21 +2039,114 @@ struct_sig d e = elim (type_sig e) [
 -- A struct from its parts: a field named twice is Julia's syntax error, not supported yet. With no
 -- constructor in its body, it has the default ones; with any, those (#1700), after it is declared. A
 -- parametric struct (#1702) is declared inside its parameters' `where_m`s, as a method with static
--- parameters is, so that its bounds are read as Julia reads them, each seeing the ones before; one with
--- constructors in its body isn't supported yet (#1704).
-abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option PType × List (List ℕ × List Core)) → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
-struct_parts d at m (some p) (some f) = cond (has_dup f.0) bad (elim f.2 [
-    | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true (length f.0))
+-- parameters is, so that its bounds are read as Julia reads them, each seeing the ones before; the
+-- constructors in its body (#1704) have their own `where`s, after it.
+-- ---- A parametric struct's default constructors (#1703), as rc2's `Base._defaultctors` makes them for a
+-- struct with no constructor of its own: the outer one, `P(x::FT…) where {T…} = Core.#new(n, P{T…}, x…)`,
+-- where the fields' types name every parameter (a parameter constrained only by a later one's bound
+-- isn't counted) and no field is named as the struct or a parameter; the inner one,
+-- `(#ctor-self#::Type{P{T…}})(x…) where {T…} = new(x…)`, converting each value to its field's type.
+
+abbrev pub bound_names : List (List ℕ × List Core) → List (List ℕ)
+bound_names [] = []
+bound_names (b ∷ bs) = b.0 ∷ bound_names bs
+
+abbrev pub bounds_of : Option (List ℕ × Option PType × List (List ℕ × List Core)) → List (List ℕ × List Core)
+bounds_of (some p) = p.2
+bounds_of none = []
+
+abbrev pub apply_syms : Expr → List (List ℕ) → Span → Expr
+apply_syms f [] sp = f
+apply_syms f (x ∷ xs) sp = apply_syms (e_app f (e_sym x sp)) xs sp
+
+abbrev pub p_curly : List ℕ → List (List ℕ) → Span → Expr
+p_curly t xs sp = apply_syms (e_app (e_head Curly sp) (e_sym t sp)) xs sp
+
+abbrev pub type_of_curly : List ℕ → List (List ℕ) → Span → Expr
+type_of_curly t xs sp = e_app (e_app (e_head Curly sp) (e_sym (bytes "Type") sp)) (p_curly t xs sp)
+
+abbrev pub untyped_params : Core → List (List ℕ) → Core
+untyped_params f [] = f
+untyped_params f (x ∷ xs) = untyped_params (app f (param x none)) xs
+
+abbrev pub typed_params : Core → List (List ℕ) → List (Option PType) → Core
+typed_params f (x ∷ xs) (t ∷ ts) = typed_params (app f (param x t)) xs ts
+typed_params f xs ts = f
+
+abbrev pub apply_refs : Core → List (List ℕ) → Core
+apply_refs f [] = f
+apply_refs f (x ∷ xs) = apply_refs (app f (ref x)) xs
+
+abbrev pub tn_reads : List ℕ → TNode → Bool
+tn_reads x (tn_name y) = same x y
+tn_reads x n = false
+
+abbrev pub tns_read : List ℕ → List TNode → Bool
+tns_read x [] = false
+tns_read x (n ∷ ns) = tn_reads x n || tns_read x ns
+
+abbrev pub mentions : List ℕ → Option PType → Bool
+mentions x (some (tname y)) = same x y
+mentions x (some (tcurly ns)) = tns_read x ns
+mentions x (some (tva r ns)) = tns_read x ns
+mentions x other = false
+
+abbrev pub any_mention : List ℕ → List (Option PType) → Bool
+any_mention x [] = false
+any_mention x (t ∷ ts) = mentions x t || any_mention x ts
+
+abbrev pub constrained : List (List ℕ) → List (Option PType) → Bool
+constrained [] ts = true
+constrained (x ∷ xs) ts = any_mention x ts && constrained xs ts
+
+abbrev pub among : List ℕ → List (List ℕ) → Bool
+among x [] = false
+among x (y ∷ ys) = same x y || among x ys
+
+abbrev pub apart : List (List ℕ) → List ℕ → List (List ℕ) → Bool
+apart [] t xs = true
+apart (x ∷ ns) t xs = not (same x t || among x xs) && apart ns t xs
+
+abbrev pub inner_ctor : ℕ → List ℕ → List (List ℕ) → List (List ℕ) → Span → Core
+inner_ctor at t xs ns sp = elim (ptype_of (type_of_curly t xs sp)) [
+  | some ty ↦ method [] at (untyped_params (app (head Tuple) (param (255 ∷ bytes "#ctor-self#") (some ty))) ns) (apply_refs (new_head (length ns)) ns)
+  | none ↦ bad ]
+
+abbrev pub outer_ctor : (Expr → Core) → ℕ → List ℕ → List (List ℕ) → List (List ℕ) → List (Option PType) → Span → Core
+outer_ctor d at t xs ns ts sp = method t at (typed_params (head Tuple) ns ts) (apply_refs (new_on (length ns) (d (p_curly t xs sp))) ns)
+
+abbrev pub param_ctors : (Expr → Core) → ℕ → List ℕ → List (List ℕ) → List (List ℕ × List Core) → List (List ℕ × List Core)
+  → List (List ℕ) → List (Option PType) → Core
+param_ctors d at t xs b2 b3 ns ts =
+  let sp : Span = record { start = at; stop = at } in
+  cond (constrained xs ts && apart ns t xs)
+    (seq (wrap_static b2 (outer_ctor d at t xs ns ts sp)) (wrap_static b3 (inner_ctor at t xs ns sp)))
+    (wrap_static b3 (inner_ctor at t xs ns sp))
+
+abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option PType × List (List ℕ × List Core))
+  → Option (List ℕ × Option PType × List (List ℕ × List Core)) → Option (List ℕ × Option PType × List (List ℕ × List Core))
+  → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
+struct_parts d at m (some p) p2 p3 (some f) = cond (has_dup f.0) bad (elim f.2 [
+    | [] ↦ elim p.2 [
+        | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true (length f.0))
+        | x ∷ xs ↦ seq (wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true (length f.0)))
+            (param_ctors d at p.0 (bound_names p.2) (bounds_of p2) (bounds_of p3) f.0 f.1) ]
     | c ∷ cs ↦ elim p.2 [
-        | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false (min_initialized (length f.0) (c ∷ cs))) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
-        | x ∷ xs ↦ bad ]
+        | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false (min_initialized (length f.0) (c ∷ cs))) (ctors_rev d p.0 0 (length f.0) (all_untyped f.1) (reverse (c ∷ cs)))
+        | x ∷ xs ↦ seq (wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 false (min_initialized (length f.0) (c ∷ cs))))
+            (ctors_rev d p.0 (length p.2) (length f.0) (all_untyped f.1) (reverse (c ∷ cs))) ]
   ])
-struct_parts d at m p f = bad
+struct_parts d at m p p2 p3 f = bad
 
 -- The struct's name, for its body's constructors.
 abbrev pub sig_name : Option (List ℕ × Option PType × List (List ℕ × List Core)) → List ℕ
 sig_name (some p) = p.0
 sig_name none = []
+
+-- How many parameters it has.
+abbrev pub sig_count : Option (List ℕ × Option PType × List (List ℕ × List Core)) → ℕ
+sig_count (some p) = length p.2
+sig_count none = 0
 
 -- A `struct`'s mutable flag, the `Bool` literal ast puts first.
 abbrev pub mutable_of : Expr → Option Bool
@@ -1844,7 +2183,7 @@ marked m t ks c = cond m (seq c (marks_of (ref t) ks)) (cond (any_const ks) (seq
 abbrev pub struct_of : (Expr → Core) → ℕ → List Expr → Core
 struct_of d at (f ∷ sig ∷ body ∷ []) = elim (mutable_of f) [
   | some m ↦ marked m (sig_name (struct_sig d sig)) (struct_marks body)
-      (struct_parts d at m (struct_sig d sig) (struct_fields (sig_name (struct_sig d sig)) body))
+      (struct_parts d at m (struct_sig d sig) (struct_sig d sig) (struct_sig d sig) (struct_fields (sig_name (struct_sig d sig)) (sig_count (struct_sig d sig)) body))
   | none ↦ bad
 ]
 struct_of d at args = bad
@@ -3409,8 +3748,6 @@ const_pair = bytes "#cp"
 abbrev pub const_state : List ℕ
 const_state = bytes "#cs"
 
-abbrev pub int_lit : ℕ → Core
-int_lit i = lit (l_int false (record { value = i; base = 10; digits = 1 }))
 
 -- `Base.indexed_iterate(#cv, i)`, and the state `#cs` after when there is one.
 abbrev pub iterate_at : ℕ → Bool → Core

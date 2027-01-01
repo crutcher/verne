@@ -39,6 +39,7 @@ needs a step for each branch: `CheckedAddBase`.
 | `PreludeRuns`, written by the build | `processJ`, the process after each group of files, and `runsJ`, that the group's statements run to it from the one before. A group ends with the first file that brings it to a hundred statements. |
 | [`Start`](lemmas/Start.antt) | The same facts, stated in a checked-in file: `tree-is`, `tree` is what Base's files parse to; `base-ran`, their run comes to its end, so `P` isn't the empty process that `base_process` falls back to; `base-is`. |
 | [`Joined`](lemmas/Joined.antt) | The steps that join those proofs, for any files and any statements; `with_text tree s`, how Base's source ends with the text `s` as one more file. |
+| [`BaseTyped`](lemmas/BaseTyped.antt) | `base-typed`: each instance of an immutable struct that `P` holds has the fields that the struct declares, each of its type; `program-typed`: a program from there keeps that (#1237). |
 | [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
 | [`CheckedAddBase`](lemmas/CheckedAddBase.antt) | `checked_add-base`: `checked_add` of two `Int64`s whose sum fits. |
 | [`HashPrelude`](lemmas/HashPrelude.antt), [`GcdPrelude`](lemmas/GcdPrelude.antt) | `hash-after-prelude` and `gcd-after-prelude`: `hash` of two words and `gcd` of two `UInt64`s, whose texts run as one more file after all the prelude's. |

@@ -15,11 +15,12 @@ use types::fast::is_subtype_fast_bd;
 use types::grefute::{sub_closed, sub_open};
 use types::gsets::Verdict;
 use types::gspecific::more_specific_g;
-use types::gstore::{copy_store, put_g, GNode};
+use types::gstore::{copy_store, put_g, GArg, GNode};
 use types::meet::copy_node;
 use types::subtype::bound;
 use types::specific::more_specific;
-use types::{well_formed, Decl, Node};
+use types::builtins::ANYTYPE;
+use types::{nominal_le, well_formed, Decl, Node};
 
 ghost { from native.List use length, get_elem?, drop, take };
 ghost { from Prim.Native.Nat use ◌^◌ };
@@ -111,7 +112,9 @@ pub fn live(w: u64, e: &Entry) -> bool
 }
 
 /// Whether a call of type `ct` is under signature `s` (`specs.sig_verdict`): a Stage A one by `<:`; an
-/// open one by `grefute::sub_closed`, on a copy of the store.
+/// open one by `grefute::sub_closed`, on a copy of the store, but where its callee element is closed and
+/// the call's callee isn't under it (another function's method), it takes no call of the call's length,
+/// or `closed_out` says no.
 fn sig_verdict(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, s: &TyRef, bd: usize) -> Verdict
     requires wf { WellFormed store.now }
     requires bound { bd ≡ sa.bound store.now }
@@ -126,6 +129,9 @@ fn sig_verdict(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, s: &TyRef, bd:
             }
         }
         TyRef::TyG(h, _, _) => {
+            if closed_out(store, ds, g, ct, *h) | callee_apart(store, ds, g, ct, *h, bd) | arity_out(store, g, ct, *h) {
+                return Verdict::No;
+            }
             let mut s2 = copy_nodes(store);
             sub_closed(&mut s2, ds, g, ct, *h)
         }
@@ -221,13 +227,18 @@ fn g_of(g: &mut Vec<GNode>, s: &TyRef) -> Option<u32>
     }
 }
 
-/// Two signatures at handles `x` and `y` of the open store (`specs.open_beats`): type-equal, `later`;
-/// else `gspecific::more_specific_g`; `None` where either gives up. Each question on a copy of the store.
+/// Two signatures at handles `x` and `y` of the open store (`specs.open_beats`): the same handle (the
+/// store is interned, so the same signature: a method redefined, as `Q(x::T) where T` after the default
+/// constructor of that shape, #1703) or type-equal, `later`; else `gspecific::more_specific_g`; `None` where
+/// either gives up. Each question on a copy of the store.
 fn open_beats(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: u32) -> Option<bool>
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
     ensures { result ≡ specs.open_beats store.now ds.now g.now later x y }
 {
+    if x == y {
+        return Some(later);
+    }
     let mut s1 = copy_nodes(store);
     let a = sub3(sub_open(&mut s1, ds, g, x, y));
     let mut s2 = copy_nodes(store);
@@ -434,6 +445,721 @@ pub fn dispatch(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u6
     match first_winner(store, ds, g, table, &app, bd) {
         Some(k) => Dispatched::Runs(k),
         None => Dispatched::Ambiguous(app),
+    }
+}
+
+// ---- A call with an open type for its callee or one argument (#1503)
+//
+// `Q(1, 2)` for a parametric struct's wrapper `Q`, or `Vector(…)`, and `f(Q)` beside `f(::Type{Q})`:
+// Julia dispatches them on `Tuple{Type{Q}, Int, Int}` and `Tuple{typeof(f), Type{Q}}`, `Type{Q}` being
+// `jl_wrap_Type` of the open type. Verne's call types are closed, so the open type `q` at position `p` of
+// the call (the callee's is 0) is looked up as its kind, `UnionAll` (`ct`), and each signature's element at
+// `p` is read by hand (`open_sig`):
+// - a closed one, `c`: `Q isa c` exactly when `UnionAll <: c`, since a closed type holds no open type
+//   object, so `ct` decides it as it stands;
+// - `Type{Q}` itself (the same handle `q`, which has no free binder): the signature with that element
+//   read as `UnionAll` (`rekey`) holds `ct` exactly when it holds the call, since the element mentions none
+//   of the method's binders;
+// - `Type{a}` of a type name's application, of a closed type, or of a `UnionAll` of another type name,
+//   where `Q` is a proper `UnionAll` (`proper`): no, since `Q` equals no `DataType` and no closed type;
+//   another `Type{a}`, as below;
+// - a type name's application, a tuple: no, since `Q`'s type `UnionAll` is under neither;
+// - anything else (a binder, `Type{T} where T<:X`, a union): no where the signature with that element
+//   read as `UnionAll` doesn't hold `ct` (`rest_out`: another function's method, say), else a give-up.
+// Before these, an argument's call is ruled out by a closed callee element its callee isn't under
+// (`callee_apart`: another function's method), and any call by a signature of another length
+// (`arity_out`).
+// A comparison of two applicable entries is their signatures' as they are, as for any call.
+
+/// The element at position `p` of an open signature, in at most `f` steps down: under its binders, its
+/// tuple's element `p` (`specs.elem_of`); the callee's is 0.
+fn elem_of(f: usize, g: &[GNode], p: usize, h: u32) -> Option<u32>
+    ensures { result ≡ specs.elem_of f g.now p h }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => elem_of(f - 1, g, p, *b),
+        GNode::GTuple(xs) => if p < xs.len() { Some(xs[p]) } else { None },
+        GNode::GVararg(xs, _) => if p < xs.len() { Some(xs[p]) } else { None },
+        _ => None,
+    }
+}
+
+/// Whether the node at `b` is a binder (`specs.is_all`).
+fn is_all(g: &[GNode], b: u32) -> bool
+    ensures { result ≡ specs.is_all (get_elem? g.now b) }
+{
+    let i = b as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, _) => true,
+        _ => false,
+    }
+}
+
+/// The innermost binder of a run at `h`, in at most `f` steps down: its bounds and its body, which isn't
+/// a binder (`specs.inner_all`).
+fn inner_all(f: usize, g: &[GNode], h: u32) -> Option<(u32, u32, u32)>
+    ensures { result ≡ specs.inner_all f g.now h }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, b) => {
+            if is_all(g, *b) { inner_all(f - 1, g, *b) } else { Some((*l, *u, *b)) }
+        }
+        _ => None,
+    }
+}
+
+/// Whether the closed type at `c` is `Union{}` (`specs.is_bottom`).
+fn is_bottom(store: &[Node], c: u32) -> bool
+    ensures { result ≡ specs.is_bottom (get_elem? store.now c) }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Bottom => true,
+        _ => false,
+    }
+}
+
+/// Whether the closed type at `c` is `Any` or a declared type, so never equal to `Union{}`
+/// (`specs.is_wide`).
+fn is_wide(store: &[Node], c: u32) -> bool
+    ensures { result ≡ specs.is_wide (get_elem? store.now c) }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Any => true,
+        Node::Nominal(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether open handle `l` is `Closed` of `Union{}` (`specs.low_at`).
+fn low_at(store: &[Node], g: &[GNode], l: u32) -> bool
+    ensures { result ≡ specs.low_at store.now g.now l }
+{
+    let i = l as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(c) => is_bottom(store, *c),
+        _ => false,
+    }
+}
+
+/// Whether open handle `u` is `Closed` of `Any` or a declared type (`specs.high_at`).
+fn high_at(store: &[Node], g: &[GNode], u: u32) -> bool
+    ensures { result ≡ specs.high_at store.now g.now u }
+{
+    let i = u as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(c) => is_wide(store, *c),
+        _ => false,
+    }
+}
+
+/// Whether an application's argument is the innermost binder (`specs.arg0`).
+fn arg0(g: &[GNode], x: &GArg) -> bool
+    ensures { result ≡ specs.arg0 g.now x.now }
+{
+    match x {
+        GArg::GTy(k) => {
+            let i = *k as usize;
+            if i >= g.len() {
+                return false;
+            }
+            match &g[i] {
+                GNode::BVar(j) => *j == 0,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether one of an application's arguments is the innermost binder (`specs.any_arg0`).
+fn any_arg0(g: &[GNode], xs: &[GArg]) -> bool
+    ensures { result ≡ specs.any_arg0 g.now xs.now }
+{
+    for x in xs {
+        if arg0(g, x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the node at `b` is a type name applied with the innermost binder among its arguments
+/// (`specs.body_ok`).
+fn body_ok(g: &[GNode], b: u32) -> bool
+    ensures { result ≡ specs.body_ok g.now b }
+{
+    let i = b as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::App(_, xs) => any_arg0(g, xs),
+        _ => false,
+    }
+}
+
+/// Whether the open type at `a` is a proper `UnionAll` (`specs.proper`): its innermost binder, from
+/// `Union{}` to `Any` or a declared type, is an argument of the type name applied in its body. Then it
+/// holds two distinct `DataType`s, that name applied to `Union{}` and to the upper bound there, so it
+/// equals no `DataType` and no closed type, under any values of binders outside it.
+fn proper(store: &[Node], g: &[GNode], a: u32) -> bool
+    ensures { result ≡ specs.proper store.now g.now a }
+{
+    match inner_all(g.len(), g, a) {
+        Some((l, u, b)) => low_at(store, g, l) & high_at(store, g, u) & body_ok(g, b),
+        None => false,
+    }
+}
+
+/// The type name applied in the body of the run at `a`, if that is an application (`specs.head`).
+fn head(g: &[GNode], a: u32) -> Option<u32>
+    ensures { result ≡ specs.head g.now a }
+{
+    match inner_all(g.len(), g, a) {
+        Some((_, _, b)) => {
+            let i = b as usize;
+            if i >= g.len() {
+                return None;
+            }
+            match &g[i] {
+                GNode::App(w, _) => Some(*w),
+                _ => None,
+            }
+        }
+        None => None,
+    }
+}
+
+/// Whether `Type{a}` holds no value equal to the proper `UnionAll` at `q` (`specs.other_out`): `a` is
+/// closed, a type name applied, or a `UnionAll` of another type name.
+fn other_out(store: &[Node], g: &[GNode], q: u32, a: u32) -> bool
+    ensures { result ≡ specs.other_out store.now g.now q a }
+{
+    if !proper(store, g, q) {
+        return false;
+    }
+    let i = a as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(_) => true,
+        GNode::App(_, _) => true,
+        GNode::All(_, _, _, _) => match head(g, a) {
+            Some(x) => match head(g, q) {
+                Some(y) => x != y,
+                None => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// The element at position `p` of the closed tuple at `ct` (`specs.elem_at`).
+fn elem_at(store: &[Node], p: usize, ct: u32) -> Option<u32>
+    ensures { result ≡ specs.elem_at p (get_elem? store.now ct) }
+{
+    let i = ct as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Tuple(xs) => if p < xs.len() { Some(xs[p]) } else { None },
+        Node::Vararg(xs, _) => if p < xs.len() { Some(xs[p]) } else { None },
+        _ => None,
+    }
+}
+
+/// Whether the closed type at `c` is a type object's, `Type{u}` or `Core.TypeEgal{u}` (`specs.type_obj`).
+fn type_obj(store: &[Node], c: u32) -> bool
+    ensures { result ≡ specs.type_obj (get_elem? store.now c) }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::TypeOf(_) => true,
+        Node::TypeEgal(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether the open handle `e` is `Type{a}` of a proper `UnionAll` (`specs.typeof_proper`).
+fn typeof_proper(store: &[Node], g: &[GNode], e: u32) -> bool
+    ensures { result ≡ specs.typeof_proper store.now g.now e }
+{
+    let i = e as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::GTypeOf(a) => proper(store, g, *a),
+        _ => false,
+    }
+}
+
+/// Whether the open signature at `h` has a callee element that the call's callee, of the type that is the
+/// first element of `ct`, isn't in (`specs.callee_apart`): another function's method. A closed element,
+/// mentioning no binder, rules it out as it stands; a `Type{…}` one, where the callee isn't a type.
+fn callee_apart(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, h: u32, bd: usize) -> bool
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.callee_apart store.now ds.now g.now ct h }
+{
+    let Some(c0) = elem_at(store, 0, ct) else {
+        return false
+    };
+    let Some(e) = elem_of(g.len(), g, 0, h) else {
+        return false
+    };
+    let i = e as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(c) => !sub(store, ds, c0, *c, bd),
+        GNode::GTypeOf(_) => not_type(store, ds, c0),
+        _ => false,
+    }
+}
+
+/// Whether the closed `c` is a declared type not under `AnyType` (`specs.not_type`): its values aren't
+/// types, so none is in a `Type{…}` (a function's type, say). A type's type is a kind, whose supertypes
+/// are itself, `AnyType` and `Any`.
+fn not_type(store: &[Node], ds: &[Decl], c: u32) -> bool
+    ensures { result ≡ specs.not_type store.now ds.now c }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(d) => ((*d as usize) < ds.len()) & !nominal_le(ds, *d, ANYTYPE),
+        _ => false,
+    }
+}
+
+/// The declaration of the type a closed type object holds (`specs.held_decl`): `Type{t}`'s or
+/// `TypeEgal{t}`'s `t` (its second part, after the kind), when it is declared.
+fn held_decl(store: &[Node], c: u32) -> Option<u32>
+    ensures { result ≡ specs.held_decl store.now c }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return None;
+    }
+    let t = match &store[i] {
+        Node::TypeOf(t) => *t,
+        Node::TypeEgal(_, t) => *t,
+        _ => return None,
+    };
+    let k = t as usize;
+    if k >= store.len() {
+        return None;
+    }
+    match &store[k] {
+        Node::Nominal(d) => Some(*d),
+        _ => None,
+    }
+}
+
+/// Whether the declaration `d` isn't an instance of type name `w` (`specs.not_of`).
+fn not_of(ds: &[Decl], d: u32, w: u32) -> bool
+    ensures { result ≡ specs.not_of ds.now d w }
+{
+    let i = d as usize;
+    if i >= ds.len() {
+        return false;
+    }
+    ds[i].wrapper != w
+}
+
+/// Whether the open callee element at `e` is `Type{w{…}}` for a type name `w` that the declared type the
+/// closed type object `c` holds isn't an instance of (`specs.typeof_other`): a type equal to `w{…}` is a
+/// `DataType` whose name is `w`.
+fn typeof_other(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, e: u32) -> bool
+    ensures { result ≡ specs.typeof_other store.now ds.now g.now c e }
+{
+    let i = e as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let a = match &g[i] {
+        GNode::GTypeOf(a) => *a as usize,
+        _ => return false,
+    };
+    if a >= g.len() {
+        return false;
+    }
+    match &g[a] {
+        GNode::App(w, _) => match held_decl(store, c) {
+            Some(d) => not_of(ds, d, *w),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the closed type object `c`, the call's element at `p`, is outside the open signature's element
+/// there (`specs.pos_out`): `Type{a}` of a proper `UnionAll` (a closed type equals no such `a`), or
+/// `Type{w{…}}` of a type name the held type isn't an instance of.
+fn pos_out(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, p: usize, h: u32) -> bool
+    ensures { result ≡ specs.pos_out store.now ds.now g.now c p h }
+{
+    if !type_obj(store, c) {
+        return false;
+    }
+    match elem_of(g.len(), g, p, h) {
+        Some(e) => typeof_proper(store, g, e) | typeof_other(store, ds, g, c, e),
+        None => false,
+    }
+}
+
+/// Whether one of the call's elements `ys`, the first at position `p`, is `pos_out` (`specs.out_from`).
+fn out_from(store: &[Node], ds: &[Decl], g: &[GNode], h: u32, ys: &[u32], p: usize) -> bool
+    ensures { result ≡ specs.out_from store.now ds.now g.now h ys.now p }
+{
+    match ys.split_first() {
+        Some((c, rest)) => pos_out(store, ds, g, *c, p, h) | out_from(store, ds, g, h, rest, p.saturating_add(1)),
+        None => false,
+    }
+}
+
+/// Whether a call with a closed type object among its elements is outside the open signature at `h` there
+/// (`specs.closed_out`): a constructor's `Type{P}` for a call of `P{Int}`, or another struct's
+/// `Type{Q{T}}`; and the same for an argument, `f(P{Int})` beside `f(::Type{P})`. A closed type equals no
+/// proper `UnionAll`, whatever the binders are (#1503); the store's own model can't refute it, since it may
+/// hold no instance of `a` but the call's.
+fn closed_out(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, h: u32) -> bool
+    ensures { result ≡ specs.closed_out store.now ds.now g.now ct h }
+{
+    let i = ct as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Tuple(ys) => out_from(store, ds, g, h, ys, 0),
+        Node::Vararg(ys, _) => out_from(store, ds, g, h, ys, 0),
+        _ => false,
+    }
+}
+
+/// The open signature at `h` with its element at position `p` replaced by the handle `k`, in at most `f`
+/// steps down; the rebuilt nodes go into `g` (`specs.rekey`).
+fn rekey(f: usize, g: &mut Vec<GNode>, h: u32, p: usize, k: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ specs.rekey f h p k g.old }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let n = types::gstore::copy_node(&g[i]);
+    match n {
+        GNode::All(x, l, u, b) => match rekey(f - 1, g, b, p, k) {
+            Some(b2) => put_g(g, GNode::All(x, l, u, b2)),
+            None => None,
+        },
+        GNode::GTuple(xs) => {
+            if p >= xs.len() {
+                return None;
+            }
+            let mut ys = xs;
+            ys[p] = k;
+            put_g(g, GNode::GTuple(ys))
+        }
+        GNode::GVararg(xs, t) => {
+            if p >= xs.len() {
+                return None;
+            }
+            let mut ys = xs;
+            ys[p] = k;
+            put_g(g, GNode::GVararg(ys, t))
+        }
+        _ => None,
+    }
+}
+
+/// The open signature at `h`, its element `Type{Q}` at position `p` read as the call's element there,
+/// `UnionAll`, in a copy of the open store (`specs.rekeyed`): the copy and the new handle, if it could be
+/// made.
+fn rekeyed(store: &[Node], g: &[GNode], p: usize, ct: u32, h: u32) -> Option<(Vec<GNode>, u32)>
+    ensures { result ≡ specs.rekeyed store.now g.now p ct h }
+{
+    let Some(c0) = elem_at(store, p, ct) else {
+        return None
+    };
+    let f = g.len();
+    let mut g2 = copy_store(g);
+    let Some(k) = put_g(&mut g2, GNode::Closed(c0)) else {
+        return None
+    };
+    match rekey(f, &mut g2, h, p, k) {
+        Some(h2) => Some((g2, h2)),
+        None => None,
+    }
+}
+
+/// Whether the element at position `p` of the open signature at `h` is `Type{Q}` of the open type `q`
+/// itself (`specs.keyed`).
+fn keyed(g: &[GNode], q: u32, p: usize, h: u32) -> bool
+    ensures { result ≡ specs.keyed g.now q p h }
+{
+    match elem_of(g.len(), g, p, h) {
+        Some(e) => {
+            let i = e as usize;
+            if i >= g.len() {
+                return false;
+            }
+            match &g[i] {
+                GNode::GTypeOf(a) => *a == q,
+                _ => false,
+            }
+        }
+        None => false,
+    }
+}
+
+/// The open signature at `h`'s tuple, in at most `f` steps down: its fixed elements' count, and whether a
+/// `Vararg` follows them (`specs.sig_len`).
+fn sig_len(f: usize, g: &[GNode], h: u32) -> Option<(usize, bool)>
+    ensures { result ≡ specs.sig_len f g.now h }
+{
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => sig_len(f - 1, g, *b),
+        GNode::GTuple(xs) => Some((xs.len(), false)),
+        GNode::GVararg(xs, _) => Some((xs.len(), true)),
+        _ => None,
+    }
+}
+
+/// Whether the call's tuple has a length the open signature at `h` takes no call of (`specs.arity_out`):
+/// another than a tuple's, or fewer than a `Vararg` tuple's fixed elements.
+fn arity_out(store: &[Node], g: &[GNode], ct: u32, h: u32) -> bool
+    ensures { result ≡ specs.arity_out store.now g.now ct h }
+{
+    let i = ct as usize;
+    if i >= store.len() {
+        return false;
+    }
+    let n = match &store[i] {
+        Node::Tuple(ys) => ys.len(),
+        _ => return false,
+    };
+    match sig_len(g.len(), g, h) {
+        Some((k, false)) => k != n,
+        Some((k, true)) => n < k,
+        None => false,
+    }
+}
+
+/// Whether the rest of the open signature at `h` rules the call out (`specs.rest_out`): read with its
+/// element at `p` as the call's there, `UnionAll` (`rekeyed`), it doesn't hold `ct`. Each call it holds
+/// with an open type at `p` is held so, since that element then takes any `UnionAll` and the rest is as
+/// it was, so a `No` there is the call's.
+fn rest_out(store: &[Node], ds: &[Decl], g: &[GNode], p: usize, ct: u32, h: u32) -> bool
+    ensures { result ≡ specs.rest_out store.now ds.now g.now p ct h }
+{
+    match rekeyed(store, g, p, ct, h) {
+        Some((g2, h2)) => {
+            let mut s2 = copy_nodes(store);
+            match sub_closed(&mut s2, ds, &g2, ct, h2) {
+                Verdict::No => true,
+                _ => false,
+            }
+        }
+        None => false,
+    }
+}
+
+/// Whether a call with the open type `q` at position `p`, its type `ct` with `q` looked up as its kind, is
+/// under the signature `s` (`specs.open_sig`), read as the section's head says.
+fn open_sig(store: &[Node], ds: &[Decl], g: &[GNode], q: u32, p: usize, ct: u32, s: &TyRef, bd: usize) -> Verdict
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.open_sig store.now ds.now g.now q p ct s.now }
+{
+    let h = match s {
+        TyRef::TyA(_) => return sig_verdict(store, ds, g, ct, s, bd),
+        TyRef::TyG(h, _, _) => *h,
+    };
+    if ((p != 0) & callee_apart(store, ds, g, ct, h, bd)) | arity_out(store, g, ct, h) {
+        return Verdict::No;
+    }
+    let Some(e) = elem_of(g.len(), g, p, h) else {
+        return Verdict::GaveUp
+    };
+    let i = e as usize;
+    if i >= g.len() {
+        return Verdict::GaveUp;
+    }
+    match &g[i] {
+        GNode::Closed(_) => {
+            let mut s2 = copy_nodes(store);
+            sub_closed(&mut s2, ds, g, ct, h)
+        }
+        GNode::GTypeOf(a) => {
+            if *a == q {
+                match rekeyed(store, g, p, ct, h) {
+                    Some((g2, h2)) => {
+                        let mut s2 = copy_nodes(store);
+                        sub_closed(&mut s2, ds, &g2, ct, h2)
+                    }
+                    None => Verdict::GaveUp,
+                }
+            } else if other_out(store, g, q, *a) {
+                Verdict::No
+            } else if rest_out(store, ds, g, p, ct, h) {
+                Verdict::No
+            } else {
+                Verdict::GaveUp
+            }
+        }
+        GNode::App(_, _) => Verdict::No,
+        GNode::GTuple(_) => Verdict::No,
+        GNode::GVararg(_, _) => Verdict::No,
+        _ => {
+            if rest_out(store, ds, g, p, ct, h) {
+                Verdict::No
+            } else {
+                Verdict::GaveUp
+            }
+        }
+    }
+}
+
+/// Entry `e`'s verdict for a call with the open type `q` at position `p` in world `w` (`specs.verdict_o`).
+fn verdict_o(store: &[Node], ds: &[Decl], g: &[GNode], w: u64, q: u32, p: usize, ct: u32, e: &Entry, bd: usize) -> Verdict
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.verdict_o store.now ds.now g.now w q p ct e.now }
+{
+    if !live(w, e) {
+        return Verdict::No;
+    }
+    open_sig(store, ds, g, q, p, ct, &e.sig, bd)
+}
+
+/// The entries a call with the open type `q` at position `p` can run, in order, or `None` where an entry's verdict gives
+/// up (`specs.any_gave_up_o`, `specs.applicables_o … 0`).
+fn scan_o(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64, q: u32, p: usize, ct: u32, bd: usize) -> Option<Vec<usize>>
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures {
+        result ≡ cond (specs.any_gave_up_o store.now ds.now g.now w q p ct table.now) None
+          (Some (specs.applicables_o store.now ds.now g.now w q p ct table.now 0))
+    }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < table.len() {
+        match verdict_o(store, ds, g, w, q, p, ct, &table[i], bd) {
+            Verdict::Yes(_) => out.push(i),
+            Verdict::No => {}
+            Verdict::GaveUp => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// What a call with the open type `q` at position `p` in world `w` runs (`specs.dispatch_o`, #1503), its type `ct` with
+/// `q` looked up as its kind: as `dispatch`, with each entry's verdict `verdict_o`'s.
+fn dispatch_o(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64, q: u32, p: usize, ct: u32) -> Dispatched
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.dispatch_o store.now ds.now g.now table.now w q p ct }
+{
+    let bd = bound(store);
+    let Some(app) = scan_o(store, ds, g, table, w, q, p, ct, bd) else {
+        return Dispatched::GaveUp
+    };
+    if !settled(store, ds, g, table, &app, bd) {
+        return Dispatched::GaveUp;
+    }
+    if app.len() == 0 {
+        return Dispatched::NoMethod;
+    }
+    match first_winner(store, ds, g, table, &app, bd) {
+        Some(k) => Dispatched::Runs(k),
+        None => Dispatched::Ambiguous(app),
+    }
+}
+
+/// What a call with the open type `q` at position `p` in world `w` runs, in a well-formed store (`specs.dispatch_open`,
+/// #1503): `dispatch_o`'s answer; `None` in a store that isn't. No cache: such a call's type isn't its own.
+pub fn dispatch_open(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64, q: u32, p: usize, ct: u32) -> Option<Dispatched>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    ensures { result ≡ specs.dispatch_open store.now ds.now g.now table.now w q p ct }
+{
+    if !well_formed(store) {
+        return None;
+    }
+    Some(dispatch_o(store, ds, g, table, w, q, p, ct))
+}
+
+/// The parameters the body of entry `e` can read, for a call with the open type `q` at position `p`
+/// (`specs.static_slots_o`): where its element there is `Type{Q}`, its rekeyed signature's.
+pub fn static_slots_o(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, q: u32, p: usize, ct: u32, e: &Entry) -> Vec<Option<u32>>
+    ensures { (store.new, result) ≡ specs.static_slots_o store.old ds.now g.now w q p ct e.now }
+{
+    if !live(w, e) {
+        return Vec::new();
+    }
+    match &e.sig {
+        TyRef::TyA(_) => Vec::new(),
+        TyRef::TyG(h, _, _) => {
+            if keyed(g, q, p, *h) {
+                match rekeyed(store, g, p, ct, *h) {
+                    Some((g2, h2)) => types::grefute::static_slots(store, ds, &g2, ct, h2),
+                    None => Vec::new(),
+                }
+            } else {
+                types::grefute::static_slots(store, ds, g, ct, *h)
+            }
+        }
     }
 }
 

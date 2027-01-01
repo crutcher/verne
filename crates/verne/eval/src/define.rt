@@ -3,6 +3,7 @@
 
 use base::values::{Exception, Outcome, TyRef, Value};
 use lexer::scan::same;
+use types::builtins::{BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, SUBSTRING_STRING, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
 use types::builtins::{ANYTYPE, BUILTIN, NO_SUPER, STRING, SYMBOL, TYPEOFBOTTOM, TYPENAME_COUNT, TYPENAME_FLAGS, TYPENAME_MODULES, TYPENAME_NAMEDTUPLE};
 use types::gstore::{GArg, GNode};
 use types::gshow::{closed_any, closed_bottom};
@@ -801,7 +802,7 @@ pub fn cell_fields(ds: &[Decl], dl: u32, fs: &[Value]) -> Vec<Value>
 
 /// Whether `new(T, args…)` names a struct with more fields than values that `new_of` and `new_ref` don't
 /// make (`d.short_new`, #3214): a field left unset that isn't boxed.
-pub fn short_new(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+fn short_new(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
     ensures { result ≡ d.short_new store.now ds.now vs.now }
 {
     if vs.len() == 0 {
@@ -829,6 +830,75 @@ pub fn short_new(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
     }
 }
 
+/// Whether value `v` is of declaration `t`, one without subtypes (`d.of_decl`, #1237).
+fn of_decl(t: u32, v: &Value) -> bool
+    ensures { result ≡ d.of_decl t v.now }
+{
+    match v {
+        Value::Int(_) => t == INT64,
+        Value::Float(_) => t == FLOAT64,
+        Value::Bool(_) => t == BOOL,
+        Value::Nothing => t == NOTHING,
+        Value::Range(_, _) => t == UNITRANGE_INT64,
+        Value::Function(e, _) => t == *e,
+        Value::Instance(e, _, _) => t == *e,
+        Value::Symbol(_) => t == SYMBOL,
+        Value::Ref(e, _, _) => t == *e,
+        Value::Str(_) => t == STRING,
+        Value::Char(_) => t == CHAR,
+        Value::UInt8(_) => t == UINT8,
+        Value::Int8(_) => t == INT8,
+        Value::UInt16(_) => t == UINT16,
+        Value::Int16(_) => t == INT16,
+        Value::UInt32(_) => t == UINT32,
+        Value::Int32(_) => t == INT32,
+        Value::UInt64(_) => t == UINT64,
+        Value::Int128(_, _) => t == INT128,
+        Value::UInt128(_, _) => t == UINT128,
+        Value::Sub(_, _, _) => t == SUBSTRING_STRING,
+        Value::Module(_, _) => t == MODULE,
+        Value::BigInt(_) => t == BIGINT,
+        Value::BigFloat(_) => t == BIGFLOAT,
+        Value::Ptr(e, _, _) => t == *e,
+        Value::Type(_, _) => types::flags::is_kind(t),
+        Value::Undef => true,
+        Value::Tuple(_) => false,
+    }
+}
+
+/// Whether value `v` may be a field of the type at `h`, as far as the type's declaration says (`d.field_ok`).
+fn field_ok(store: &[Node], ds: &[Decl], h: u32, v: &Value) -> bool
+    ensures { result ≡ d.field_ok store.now ds.now h v.now }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return true;
+    }
+    match &store[i] {
+        Node::Nominal(t) => {
+            let j = *t as usize;
+            if j >= ds.len() {
+                return true;
+            }
+            if ds[j].flags % 2 == 0 { of_decl(*t, v) } else { true }
+        }
+        _ => true,
+    }
+}
+
+/// The same for each of `new`'s values (`d.fields_ok`, #1237).
+fn fields_ok(store: &[Node], ds: &[Decl], hs: &[u32], vs: &[Value]) -> bool
+    ensures { result ≡ d.fields_ok store.now ds.now hs.now vs.now }
+{
+    let Some((h, hs2)) = hs.split_first() else {
+        return true
+    };
+    let Some((v, vs2)) = vs.split_first() else {
+        return true
+    };
+    field_ok(store, ds, *h, v) && fields_ok(store, ds, hs2, vs2)
+}
+
 /// `new(T, args…)`'s instance (`d.new_of`): `T` a struct with as many fields as arguments, or fewer where
 /// `partial_ok`, the rest unset (#3214).
 pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
@@ -850,6 +920,9 @@ pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
                     if j >= ds.len() {
                         return None;
                     }
+                    if !fields_ok(store, ds, &ds[j].ftypes, rest) {
+                        return None;
+                    }
                     if (ds[j].flags % 8 == 0) & (ds[j].fields.len() == rest.len()) {
                         Some(Value::Instance(*dl, Box::new(n.as_ref().clone()), Box::new(Value::Tuple(rest.to_vec()))))
                     } else if (ds[j].flags % 8 == 0) & partial_ok(store, ds, &ds[j], rest.len()) {
@@ -862,6 +935,49 @@ pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
             }
         }
         _ => None,
+    }
+}
+
+/// Whether `new(T, args…)` names a struct that has a field of another type than its value's (`d.mistyped_new`).
+fn mistyped_new(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ d.mistyped_new store.now ds.now vs.now }
+{
+    if vs.len() == 0 {
+        return false;
+    }
+    let (first, rest) = vs.split_at(1);
+    match &first[0] {
+        Value::Type(TyRef::TyA(h), _) => {
+            let i = *h as usize;
+            if i >= store.len() {
+                return false;
+            }
+            match &store[i] {
+                Node::Nominal(dl) => {
+                    let j = *dl as usize;
+                    if j >= ds.len() {
+                        return false;
+                    }
+                    !fields_ok(store, ds, &ds[j].ftypes, rest)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// What `new(T, args…)` stops with where neither `new_of` nor `new_ref` makes it (`d.new_refusal`, #1237).
+pub fn new_refusal(store: &[Node], ds: &[Decl], vs: &[Value]) -> Exception
+    ensures { result ≡ d.new_refusal store.now ds.now vs.now }
+{
+    if mistyped_new(store, ds, vs) {
+        Exception::Refused(1598)
+    } else if short_new(store, ds, vs) {
+        // A field left unset that isn't boxed: rc1 fills it with garbage (#3214).
+        Exception::Refused(1595)
+    } else {
+        Exception::Unsupported
     }
 }
 
@@ -883,6 +999,9 @@ pub fn new_ref(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<(u32, Vec<u8
                 Node::Nominal(dl) => {
                     let j = *dl as usize;
                     if j >= ds.len() {
+                        return None;
+                    }
+                    if !fields_ok(store, ds, &ds[j].ftypes, rest) {
                         return None;
                     }
                     if (ds[j].flags % 8 == 4) & ((ds[j].fields.len() == rest.len()) | partial_ok(store, ds, &ds[j], rest.len())) {

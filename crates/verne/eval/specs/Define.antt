@@ -8,7 +8,7 @@ from native.List use length, take, drop, get_elem?, get_or
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, int, float, bool, nothing, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, fixed, module_v, bigint, bigfloat, undef, ptr, substr, Exception, error_exception, of_list, refused
+from Rattle.base.specs use Value, int, float, bool, nothing, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, fixed, module_v, bigint, bigfloat, undef, ptr, substr, Exception, error_exception, of_list, refused, unsupported
 from text.TextBytes use bytes
 from Rattle.base.specs use Outcome, ok, thrown, refused
 from Rattle.lexer.specs.Lex use same
@@ -24,6 +24,10 @@ from Rattle.types.specs.Atoms use teq
 from Rattle.eval.specs.Process use Defs, BindingKind, constant, declared, imported, typed
 use Rattle.types.specs.GShow as sh
 use Rattle.base.specs.Print as pt
+use Rattle.types.specs.Typeof as ty
+use Rattle.types.specs.Flags as fg
+from Rattle.types.types use builtins-FLOAT64, builtins-BOOL, builtins-NOTHING, builtins-UNITRANGE_INT64, builtins-CHAR, builtins-SUBSTRING_STRING, builtins-MODULE,
+    builtins-BIGINT, builtins-BIGFLOAT
 
 -- ---- The argument types
 
@@ -445,17 +449,57 @@ unset (suc k) = undef ∷ unset k
 abbrev pub padded : ℕ → List Value → List Value
 padded n vs = vs ++ unset (n - length vs)
 
+-- Whether value `v` is of declaration `t`, one without subtypes, as `typeof` names it (`Typeof.typeof_in`), or a
+-- field left unset (#3214).
+abbrev pub of_decl : ℕ → Value → Bool
+of_decl t (int n) = eqb t builtins-INT64
+of_decl t (float x) = eqb t builtins-FLOAT64
+of_decl t (bool b) = eqb t builtins-BOOL
+of_decl t nothing = eqb t builtins-NOTHING
+of_decl t (range a b) = eqb t builtins-UNITRANGE_INT64
+of_decl t (function d n) = eqb t d
+of_decl t (instance d n x) = eqb t d
+of_decl t (symbol x) = eqb t builtins-SYMBOL
+of_decl t (ref d c n) = eqb t d
+of_decl t (str b) = eqb t builtins-STRING
+of_decl t (chr c) = eqb t builtins-CHAR
+of_decl t (fixed k w) = eqb t (ty.kind_type k)
+of_decl t (substr b o n) = eqb t builtins-SUBSTRING_STRING
+of_decl t (module_v k n) = eqb t builtins-MODULE
+of_decl t (bigint x) = eqb t builtins-BIGINT
+of_decl t (bigfloat x) = eqb t builtins-BIGFLOAT
+of_decl t (ptr d h o n) = eqb t d
+of_decl t (typ h n) = fg.is_kind t
+of_decl t undef = true
+of_decl t (tuple xs) = false
+
+abbrev pub field_node : List Decl → Option Node → Value → Bool
+field_node ds (some (Nominal t)) v = elim (get_elem? ds t) [ | some x ↦ cond (eqb (Decl.flags x % 2) 0) (of_decl t v) true | none ↦ true ]
+field_node ds n v = true
+
+-- Whether value `v` may be a field of the type at `h`, as far as the type's declaration says: of a declaration
+-- without subtypes (`Int64`, `Complex{Int64}`), a value of it; else anything, as lowering converts each value.
+abbrev pub field_ok : List Node → List Decl → ℕ → Value → Bool
+field_ok store ds h v = field_node ds (get_elem? store h) v
+
+-- The same for each of `new`'s values, as far as there are any (#1237).
+abbrev pub fields_ok : List Node → List Decl → List ℕ → List Value → Bool
+fields_ok store ds (h ∷ hs) (v ∷ vs) = field_ok store ds h v && fields_ok store ds hs vs
+fields_ok store ds hs vs = true
+
 -- `new(T, args…)`: an instance of `T`, a struct (not abstract, primitive or mutable) with as many fields as
 -- arguments, or fewer where `partial_ok` (#3214), the rest unset. Lowering converts each value to its
--- field's type first; Julia's check of them (a `TypeError`, #768) comes with inner constructors. Anything
--- else isn't supported yet.
+-- field's type first; where one isn't of it (`fields_ok`), Julia throws a `TypeError` (#768). Anything else isn't
+-- supported yet.
 abbrev pub new_of : List Node → List Decl → List Value → Option Value
 new_of store ds (typ (ty_a h) n ∷ vs) = elim (get_elem? store h) [
   | some (Nominal dl) ↦ elim (get_elem? ds dl) [
-      | some x ↦ cond (eqb (Decl.flags x % 8) 0 && eqb (length (Decl.fields x)) (length vs))
-          (some (instance dl n (tuple (of_list vs))))
-          (cond (eqb (Decl.flags x % 8) 0 && partial_ok store ds x (length vs))
-            (some (instance dl n (tuple (of_list (padded (length (Decl.fields x)) vs))))) none)
+      | some x ↦ cond (fields_ok store ds (Decl.ftypes x) vs)
+          (cond (eqb (Decl.flags x % 8) 0 && eqb (length (Decl.fields x)) (length vs))
+            (some (instance dl n (tuple (of_list vs))))
+            (cond (eqb (Decl.flags x % 8) 0 && partial_ok store ds x (length vs))
+              (some (instance dl n (tuple (of_list (padded (length (Decl.fields x)) vs))))) none))
+          none
       | none ↦ none
     ]
   | some other ↦ none
@@ -469,7 +513,7 @@ new_of store ds other = none
 abbrev pub new_ref : List Node → List Decl → List Value → Option (ℕ × List ℕ)
 new_ref store ds (typ (ty_a h) n ∷ vs) = elim (get_elem? store h) [
   | some (Nominal dl) ↦ elim (get_elem? ds dl) [
-      | some x ↦ cond (eqb (Decl.flags x % 8) 4 && (eqb (length (Decl.fields x)) (length vs) || partial_ok store ds x (length vs)))
+      | some x ↦ cond (fields_ok store ds (Decl.ftypes x) vs && (eqb (Decl.flags x % 8) 4 && (eqb (length (Decl.fields x)) (length vs) || partial_ok store ds x (length vs))))
           (some (dl, n)) none
       | none ↦ none
     ]
@@ -497,6 +541,20 @@ short_new store ds (typ (ty_a h) n ∷ vs) = elim (get_elem? store h) [
   | none ↦ false
 ]
 short_new store ds other = false
+
+-- Whether `new(T, args…)` names a struct that has a field of another type than its value's (`fields_ok`).
+abbrev pub mistyped_new : List Node → List Decl → List Value → Bool
+mistyped_new store ds (typ (ty_a h) n ∷ vs) = elim (get_elem? store h) [
+  | some (Nominal dl) ↦ elim (get_elem? ds dl) [ | some x ↦ not (fields_ok store ds (Decl.ftypes x) vs) | none ↦ false ]
+  | some other ↦ false
+  | none ↦ false
+]
+mistyped_new store ds other = false
+
+-- What `new(T, args…)` stops with where neither `new_of` nor `new_ref` makes it: a value that isn't of its field's
+-- type, where Julia throws a `TypeError` (R1598); a field left unset that isn't boxed (R1595).
+abbrev pub new_refusal : List Node → List Decl → List Value → Exception
+new_refusal store ds vs = cond (mistyped_new store ds vs) (refused 1598) (cond (short_new store ds vs) (refused 1595) unsupported)
 
 -- ---- `const` and `@atomic` fields (#3211, #3307)
 --

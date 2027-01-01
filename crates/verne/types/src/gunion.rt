@@ -18,6 +18,8 @@ use crate::gmatch::copy_param;
 use crate::gstore::{avoids, copy_arg, copy_node, no_free, open_body, put_g, GArg, GNode};
 use crate::gnodes::{closed_id, free_id};
 use crate::order::{closed_rank, key_at, name_by, num_cmp, ParamView, View};
+use crate::builtins::TYPENAME_COUNT;
+use crate::structs::TypeName;
 use crate::{typename_module, typename_name, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GUnion as su };
@@ -418,17 +420,28 @@ fn open_module(n: &GNode) -> Vec<u8>
     ensures { result ≡ su.open_module n.now }
 {
     match n {
-        GNode::App(w, _) => typename_module(*w as usize),
+        GNode::App(w, _) => if (*w as usize) < TYPENAME_COUNT { typename_module(*w as usize) } else { b"Main".to_vec() },
         _ => b"Core".to_vec(),
     }
 }
 
+/// Type name `w`'s own name, a declared one's from `nm` (`su.own_name`).
+fn own_name(nm: &[TypeName], w: usize) -> Vec<u8>
+    ensures { result ≡ su.own_name nm.now w }
+{
+    if w < TYPENAME_COUNT {
+        return typename_name(w);
+    }
+    let k = w - TYPENAME_COUNT;
+    if k < nm.len() { nm[k].name.clone() } else { Vec::new() }
+}
+
 /// `su.open_name`.
-fn open_name(n: &GNode) -> Vec<u8>
-    ensures { result ≡ su.open_name n.now }
+fn open_name(nm: &[TypeName], n: &GNode) -> Vec<u8>
+    ensures { result ≡ su.open_name nm.now n.now }
 {
     match n {
-        GNode::App(w, _) => typename_name(*w as usize),
+        GNode::App(w, _) => own_name(nm, *w as usize),
         GNode::GTuple(_) => b"Tuple".to_vec(),
         GNode::GVararg(_, _) => b"Tuple".to_vec(),
         _ => Vec::new(),
@@ -498,13 +511,14 @@ fn body_of(g: &[GNode], h: u32) -> u32
 /// The open store's parameters as a view (`su.up_view`): a Stage A one through `ParamView`.
 #[derive(Drop)]
 struct UpView<'a> {
+    nm: &'a [TypeName],
     store: &'a [Node],
     ds: &'a [Decl],
     g: &'a [GNode],
 }
 
 impl<'a> View<Up> for UpView<'a> {
-    ghost view = { λ v. su.up_view v.store.now v.ds.now v.g.now };
+    ghost view = { λ v. su.up_view v.nm.now v.store.now v.ds.now v.g.now };
 
     fn dt(&self, a: &Up) -> bool {
         match a {
@@ -538,7 +552,7 @@ impl<'a> View<Up> for UpView<'a> {
             Up::GParam(x) => match x {
                 GArg::GTy(h) => {
                     let i = *h as usize;
-                    if i < self.g.len() { open_name(&self.g[i]) } else { Vec::new() }
+                    if i < self.g.len() { open_name(self.nm, &self.g[i]) } else { Vec::new() }
                 }
                 _ => Vec::new(),
             },
@@ -657,16 +671,16 @@ fn sort_key(store: &[Node], g: &[GNode], h: u32) -> Up
 
 /// `union_sort_cmp` on two open members (`su.member_cmp`): `order::name_by` over the open view, after
 /// the ranks.
-pub fn member_cmp(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, y: u32) -> u8
+pub fn member_cmp(nm: &[TypeName], store: &[Node], ds: &[Decl], g: &[GNode], x: u32, y: u32) -> u8
     requires { length store.now + (length g.now + length ds.now) < 2 ^ 63 }
-    ensures { result ≡ su.member_cmp store.now ds.now g.now x y }
+    ensures { result ≡ su.member_cmp nm.now store.now ds.now g.now x y }
 {
     let c = num_cmp(rank(store, ds, g, x), rank(store, ds, g, y));
     if c != 1 {
         return c;
     }
     let f = store.len() + (g.len() + ds.len()) + 1;
-    name_by(&UpView { store, ds, g }, f, &sort_key(store, g, x), &sort_key(store, g, y))
+    name_by(&UpView { nm, store, ds, g }, f, &sort_key(store, g, x), &sort_key(store, g, y))
 }
 
 /// The open store's order, `member_cmp`, for `normal::isort`.
@@ -679,10 +693,10 @@ struct ByMemberCmp<'a> {
 }
 
 impl<'a> UnionOrder for ByMemberCmp<'a> {
-    ghost order = { λ c a b. su.member_cmp c.store.now c.ds.now c.g.now a b };
+    ghost order = { λ c a b. su.member_cmp [] c.store.now c.ds.now c.g.now a b };
 
     fn cmp(&self, x: u32, y: u32) -> u8 {
-        member_cmp(self.store, self.ds, self.g, x, y)
+        member_cmp(&[], self.store, self.ds, self.g, x, y)
     }
 }
 
@@ -692,6 +706,42 @@ pub fn sort_g(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> Vec<u32>
     ensures { result ≡ su.sort_g store.now ds.now g.now xs.now }
 {
     isort(&ByMemberCmp { store, ds, g }, xs)
+}
+
+/// Whether `x` stands to each of `xs` alike with and without the program's type names.
+fn same_row(nm: &[TypeName], store: &[Node], ds: &[Decl], g: &[GNode], x: u32, xs: &[u32]) -> bool
+    requires { length store.now + (length g.now + length ds.now) < 2 ^ 63 }
+    ensures { result ≡ every (λ y. eqb (su.member_cmp nm.now store.now ds.now g.now x y) (su.member_cmp [] store.now ds.now g.now x y)) xs.now }
+{
+    for y in xs {
+        if member_cmp(nm, store, ds, g, x, *y) != member_cmp(&[], store, ds, g, x, *y) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the members stand as Julia sorts them (`su.same_order`): `sort_g` has no declared type name's
+/// name, so this compares its order with the one that has `nm`.
+pub fn same_order(nm: &[TypeName], store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> bool
+    ensures { result ≡ su.same_order nm.now store.now ds.now g.now xs.now }
+{
+    let top: usize = 4611686018427387904;
+    if (g.len() >= top) | (ds.len() >= top) | (store.len() >= top) {
+        return false;
+    }
+    if g.len() + ds.len() >= top {
+        return false;
+    }
+    if store.len() + (g.len() + ds.len()) >= top {
+        return false;
+    }
+    for x in xs {
+        if !same_row(nm, store, ds, g, *x, xs) {
+            return false;
+        }
+    }
+    true
 }
 
 // ---- The `Vararg` merge (`su.merge_g`, `merge_vararg_unions` over open members)
