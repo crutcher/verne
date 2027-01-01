@@ -145,7 +145,7 @@ JuliaSyntax's recursive descent (`julia/parser.jl`) function by function, over a
 `ParseStream` (`specs/Stream.antt`), followed by its `validate_tokens` (`specs/Validate.antt`). Its
 result is JuliaSyntax's lossless green tree, kept flat in postorder (`specs/Tree.antt`): every byte
 of the source is in exactly one leaf, and the tree holds kinds, flags and spans but no values.
-Reading literals' values is a later layer (#69, #70). `tools/typescript/src/spec_parse.ts` checks the spec against
+Reading literals' values is a separate layer (#69, #70). `tools/typescript/src/spec_parse.ts` checks the spec against
 Julia on the parse corpus and on random texts.
 
 - `parse_all(depth, src, tokens)` returns a state whose model is exactly
@@ -283,8 +283,8 @@ The spec is a definitional interpreter in AnTT over IR and the heap model, with 
 
 - Refinement: if `run` returns an outcome (a value or a thrown exception) with an output trace, then
   for some fuel `specs.eval` returns the same outcome and trace.
-- `run` never panics. Julia errors, including `StackOverflowError` at a stated depth limit, are
-  outcomes.
+- `run` never panics. Julia errors are outcomes. A call past the stated depth limit ends the run
+  with Julia's `StackOverflowError` report, and no program catches it (#2240).
 - Builtins (integer and float arithmetic, comparisons, conversions) each have a contract that gives
   their result as a mathematical function. `Int64` arithmetic wraps, integer division by zero
   throws `DivideError`, and `Float64` follows IEEE 754 with NaN allowed.

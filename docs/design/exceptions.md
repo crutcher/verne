@@ -128,11 +128,10 @@ block, runs for:
 
 These are Verne's own stops, so no Julia program shows them. Test them beside the evaluators.
 
-**Open (#2240): the depth limit.** Julia raises `StackOverflowError`, which a program may catch.
-Verne raises `stack_overflow` at `Limits.call_depth`, the same in both evaluators. Once there are
-handlers, either it stays catchable, and a finished program's answer can depend on the limit, or it
-stops the run like fuel, and the evaluator has to tell it from a `StackOverflowError()` that the
-program throws itself. No program here depends on the answer.
+**The depth limit is never caught (#2240, decided).** Julia raises `StackOverflowError`, which a
+program may catch. Verne stops the run at `Limits.call_depth` as running out of fuel does, the same
+in both evaluators: no handler sees it, and the run ends with rc1's `StackOverflowError` report. A
+program that catches `StackOverflowError` is a known difference.
 
 ## The two evaluators
 

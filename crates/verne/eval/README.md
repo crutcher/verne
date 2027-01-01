@@ -1364,8 +1364,8 @@ one table since #1766):
   `a` (lowering's `expand-compare-chain` puts it in a temporary). An atom `b` (a literal or a name)
   is read in place.
 - **An `=` in a prefix call's arguments is a keyword argument in Julia,** even in parentheses:
-  `xor(true, (x = false))` is a `MethodError`, and doesn't assign. `ast` doesn't mark it yet (#307),
-  so the program generator keeps assignments out of call arguments.
+  `xor(true, (x = false))` is a `MethodError`, and doesn't assign. `ast` marks it as `kw` (#307).
+  The program generator keeps assignments out of call arguments.
 
 - **In the Julia oracle, pass mixed arguments as a tuple, not an array:** `[-70, false]` promotes
   the `Bool` to an `Int64`, and `println` then prints `-700`.
