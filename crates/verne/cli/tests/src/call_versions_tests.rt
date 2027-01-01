@@ -1,0 +1,185 @@
+//! Loops run with a call written into them (`passes::call_versions`), from program text: the functions are defined in the
+//! binary's start process, and a call of one runs on the machine twice, with the table and with none. Each test says what both
+//! give and how often a changed body was entered. The table's check is made at one state in 4,093, so a loop of 5,000 rounds
+//! meets it once at least, whatever its number of steps is.
+
+use ast::spine;
+use base::values::{Outcome, Value};
+use cli::base_process;
+use eval::eval_ir::{s_eval_in_versions, Root, Run};
+use eval::foreign::Refusing;
+use eval::process::{Event, Process};
+use eval::store::{bodies_of, globals_of, naming_of, with_bodies, with_naming};
+use eval::versions::{NoVersions, Versions};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use ir::{Module, Operand, Stmt};
+use lower::parse_top;
+use lower::run::{lower_in, run_program_from_by, Ended, Lowered};
+use passes::call_versions::CallVersions;
+use xir::{embed, Facts, XCode, XStmt};
+
+/// Steps enough for every run here, and little enough that a changed body can have 64 times as many.
+const FUEL: u64 = 1099511627776;
+
+/// The process after `defs`, from `base`; none if it doesn't end well.
+#[partial]
+fn defined(base: &Process, defs: &[u8]) -> Option<Process> {
+    match run_program_from_by(Root::Machine, 1000000, parse_top(defs)?, base.clone()) {
+        (Ended::Ran(Outcome::Ok(_)), p, _) => Some(p),
+        _ => None,
+    }
+}
+
+/// `f(n)` as a statement's code.
+fn call_of(f: &[u8], n: u64) -> XCode {
+    let mut out = Vec::new();
+    out.push(XStmt::Julia(Stmt::Call(vec![Operand::Global(Module::Main, f.to_vec()), Operand::Literal(Value::Int(n))])));
+    out.push(XStmt::Julia(Stmt::Ret(Operand::Ssa(1))));
+    XCode { code: out, slotnames: Vec::new(), nargs: 0, isva: false, site: None, facts: Facts::none() }
+}
+
+/// What a run returned; none if it ended otherwise.
+fn value(r: Run) -> Option<Value> {
+    match r {
+        Run::Finished(Outcome::Ok(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// `c` run in `p` with no table, and with an empty one: what each returned and told, and how often a changed body was entered.
+#[partial]
+fn both(c: &XCode, p: &Process) -> (Option<Value>, Option<Value>, bool, u64) {
+    let (mut told, mut told2): (Vec<Event>, Vec<Event>) = (Vec::new(), Vec::new());
+    let (r, _) = s_eval_in_versions(200000, FUEL, c, p.clone(), &mut NoVersions, &mut told, &mut Refusing { next: 0 }, true);
+    let mut t = CallVersions::new();
+    let (r2, _) = s_eval_in_versions(200000, FUEL, c, p.clone(), &mut t, &mut told2, &mut Refusing { next: 0 }, true);
+    (value(r), value(r2), told == told2, t.entered)
+}
+
+/// `f(n)` after `defs`: what it returns, if a run with the table does what a run without it does, and how often a changed body
+/// was entered.
+#[partial]
+fn called(base: &Process, defs: &[u8], f: &[u8], n: u64) -> Option<(Value, u64)> {
+    let p = defined(base, defs)?;
+    let (v, v2, same, k) = both(&call_of(f, n), &p);
+    if !same || v != v2 {
+        return None;
+    }
+    Some((v?, k))
+}
+
+/// `total(5000)` where `total` adds with `add`, and `add` is `body`.
+#[partial]
+fn total_with(base: &Process, add: &[u8]) -> Option<(Value, u64)> {
+    let mut src = add.to_vec();
+    src.extend(b"\nfunction total(n)\n t = 0\n i = 1\n while i <= n\n  t = add(t, i)\n  i = i + 1\n end\n t\nend\n".to_vec());
+    called(base, &src, b"total", 5000)
+}
+
+/// A call of a program's own function in a loop is written out, and entered once: the run stays in the changed body.
+#[test]
+#[partial]
+fn a_loop_with_one_call_is_entered() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        expect_that_pure!(log, total_with(&base, b"add(a, b) = a + b"), eq(Some((Value::Int(12502500), 1))));
+        // The check is for words: with a `Float64` in the callee, and with a second method, it says no.
+        expect_that_pure!(log, total_with(&base, b"add(a, b) = a + 1.0"), eq(Some((Value::Float(5000.0), 0))));
+        Ok(())
+    }).finish()
+}
+
+/// `>` is Base's `b < a`, a call like any other. Replaced before the loop, it's the program's, in a run with the table too.
+#[test]
+#[partial]
+fn an_operator_replaced_before_the_loop() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let down = b"function down(n)\n t = 0\n while n > 0\n  t = t + 1\n  n = n - 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, down, b"down", 5000), eq(Some((Value::Int(5000), 1))));
+        let mut own = down.to_vec();
+        own.extend(b"(::typeof(>))(a::Int64, b::Int64) = a === 2 ? false : Core.Intrinsics.slt_int(b, a)\n".to_vec());
+        expect_that_pure!(log, called(&base, &own, b"down", 5000), eq(Some((Value::Int(4998), 0))));
+        Ok(())
+    }).finish()
+}
+
+/// A statement run in the process after `defs`, as `both` runs a call: its bodies come after those that the process has.
+#[partial]
+fn stated(base: &Process, defs: &[u8], src: &[u8]) -> Option<(Value, u64)> {
+    let mut p = defined(base, defs)?;
+    let (_, mut kids) = spine(parse_top(src)?);
+    let mut bs = match bodies_of(&p) { Some(bs) => bs.clone(), None => Vec::new() };
+    let Lowered { code, bodies, warns: _, defines: _, naming } = lower_in(globals_of(&p), naming_of(&p), bs.len(), kids.pop()?);
+    let Ok(ci) = code else { return None };
+    for b in bodies {
+        bs.push(embed(b));
+    }
+    with_naming(&mut p, naming);
+    with_bodies(&mut p, Some(bs));
+    let (v, v2, same, k) = both(&embed(ci), &p);
+    if !same || v != v2 {
+        return None;
+    }
+    Some((v?, k))
+}
+
+/// One statement calls `down` twice and replaces `>` between the calls. One table serves both: the changed body is entered for the
+/// first, and the second runs the program's `>`.
+#[test]
+#[partial]
+fn an_operator_replaced_between_two_calls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let defs = b"function down(n)\n t = 0\n while n > 0\n  t = t + 1\n  n = n - 1\n end\n t\nend\ns = 0\n";
+        let src = b"begin\n global s = s + down(5000)\n (::typeof(>))(a::Int64, b::Int64) = a === 2 ? false : Core.Intrinsics.slt_int(b, a)\n global s = s + down(5000)\n s\nend\n";
+        expect_that_pure!(log, stated(&base, defs, src), eq(Some((Value::Int(9998), 1))));
+        Ok(())
+    }).finish()
+}
+
+/// Two calls in one loop: the first is written out, and the other stays a call, whose value has the type that its body gives. Where its
+/// function has changed, the changed body is found anew.
+#[test]
+#[partial]
+fn a_loop_with_two_calls_is_entered() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // `i > 0` is a call of Base's `>`, and its condition rests on what `step` gave.
+        let defs = b"step(a, b) = a - b\nfunction run1(n)\n s = 0\n i = n\n while i > 0\n  s = s + i\n  i = step(i, 1)\n end\n s\nend\n";
+        expect_that_pure!(log, called(&base, defs, b"run1", 5000), eq(Some((Value::Int(12502500), 1))));
+        let mut own = defs.to_vec();
+        own.extend(b"step(a::Int64, b::Int64) = a - 2b\n".to_vec());
+        expect_that_pure!(log, called(&base, &own, b"run1", 5000), eq(Some((Value::Int(6252500), 1))));
+        Ok(())
+    }).finish()
+}
+
+/// One statement replaces the callee that stays a call between two runs of the loop. The loop is entered both times, the second time
+/// with the new body.
+#[test]
+#[partial]
+fn a_kept_callee_replaced_between_two_calls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let defs = b"step(a, b) = a - b\nfunction run1(n)\n s = 0\n i = n\n while i > 0\n  s = s + i\n  i = step(i, 1)\n end\n s\nend\ns = 0\n";
+        let src = b"begin\n global s = s + run1(5000)\n step(a::Int64, b::Int64) = a - 2b\n global s = s + run1(5000)\n s\nend\n";
+        expect_that_pure!(log, stated(&base, defs, src), eq(Some((Value::Int(18755000), 2))));
+        Ok(())
+    }).finish()
+}
