@@ -288,6 +288,16 @@ vararg one.
 | `int-form`, `bool-form` | A valid value of declaration `Int64` is an `int`, one of `Bool` a `bool`. |
 | `start-leaf` | Nothing is below `Int64` in the table every process starts with. |
 
+## Exported lemmas (`lemmas/IntColumns.antt`, #4391)
+
+The same for all that a process may call, as a check of its table that calls keep.
+
+| Name | Says |
+|---|---|
+| `ints_declared A bs p` | The check: each method in `p`'s table whose body is `b` declares `Int64` at each place of `A b`, and isn't a vararg one. A body with two methods passes only if both declare it. |
+| `declared-kept` | A step that adds types and defines nothing else keeps it. |
+| `call-ints` | **A call of a function that isn't a builtin's, from a valid machine whose methods pass, gives an `int` in each such slot** of the body that it enters (`Ints`). |
+
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
 What eval's closure lemmas share (E1 of #3687): `Rattle.eval.specs.Lemmas.Lift`. The lift is napes's (#3687), with a before and an after for each body.

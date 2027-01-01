@@ -339,3 +339,4 @@ What `eval` claims, and how each claim stands (#369; the format is `tools/typesc
 | `eval.arity-thrown` | `arity_thrown` is a builtin's `ArgumentError` for too few or too many arguments, as `b.arity_thrown` (#2341); `pub` since its tests moved to `tests/` (#3266) | proved: `arity_thrown` | |
 | `eval.objref` | `objref` is `pointer_from_objref`'s pointer to a mutable instance's cell, any other object refused (R4825), as `pc.objref` (#3380); `pub` since its tests moved to `tests/` (#3266) | proved: `objref` | |
 | `eval.atomic-order` | `atomic_order` is rc2's `jl_get_atomic_order`, as `rf.atomic_order` (#3307); `pub` since its tests moved to `tests/` (#3266) | proved: `atomic_order` | |
+| `eval.argument-ints` | a call from a valid machine that dispatch gives to a method whose argument is declared `Int64`, in a signature without `where` or a vararg, puts an `Int64` in its slot | proved: `call-ints` | |
