@@ -118,9 +118,8 @@ a few passes over the code, so a check is about quadratic in its length.
 
 A use in code that can't be reached is dominated by anything, as in Julia.
 
-**Not yet** (#333's checklist): a proof that the passes compute dominance over paths (the spec says
-it as an algorithm); and a printer in `CodeInfo`'s style. `method`, `EnterNode` and `new` come with M6, M7 and
-M10.
+**Not yet** (#333's checklist): a printer in `CodeInfo`'s style. `method`, `EnterNode` and `new`
+come with M6, M7 and M10.
 
 ## How it is checked
 

@@ -3,7 +3,7 @@
 `Nat` is a natural number of any size, held as limbs of 64 bits, the lowest first. Its model is `ℕ`:
 each operation's contract is the mathematical function on `self.now` (`Prim.Native.Nat`'s `+`, `/`,
 `^`, `native.Bits`' `test_bit`, `native.Gcd`'s `gcd`), so a caller's proofs never see limbs. It is
-the magnitude under [`BigInt`](../bigint), and will be under `BigFloat` (#97).
+the magnitude under [`BigInt`](../bigint) and [`BigFloat`](../bigfloat) (#97).
 
 **Use it when** you need a natural number past `u128`, or the magnitude of a signed or floating type
 built on it.

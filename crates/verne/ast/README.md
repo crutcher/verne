@@ -3,7 +3,7 @@
 `to_expr(src, nodes)` reads a parse's green tree (`syntax`'s nodes in postorder, over its source) as
 the abstract tree Julia's `Expr` is: JuliaSyntax's `node_to_expr`, for M4's subset (#284),
 M5's control flow (#332), and every other head in one table (#296). The
-interpreter of M4 (#286) evaluates it, and M5's lowering will take it as input.
+interpreter of M4 (#286) evaluates it, and M5's lowering takes it as input.
 
 `from_source(src)` is the same for a source of any length, through the parse lowering reads (`try_parse_validated`: none from 2^60 bytes on, #1209).
 
