@@ -34,6 +34,10 @@ The crate `lexer_corpus` then has, for each file, `pub const NAME: &[u8]`, named
 `nested/odd.name-1.bin` is `NESTED_ODD_NAME_1_BIN`). `FILES` holds every `(path, bytes)` pair, in
 the order given. A test names the crate in `test_deps`.
 
+Rattle proves nothing of a constant of more than 65,536 bytes, so a file of more than 60,000 is cut after
+line ends: `NAME_1`, `NAME_2` and so on, with `NAME_PARTS: &[&[u8]]` for all of them in order. `FILES` has a
+pair for each part.
+
 ## Reading them
 
 ```rust
