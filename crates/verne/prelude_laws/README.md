@@ -124,5 +124,6 @@ process (`lower`'s `Calls`): `Euclid` has `mygcd`'s, and `Fractions` uses it.
 ## How it is checked
 
 Everything here is proved. The program that writes the three files is unproved and checked by them; its own tests are in
-[`print`](print/README.md). That `P` is what the binary starts from is `lower`'s `base_process` contract; that Base's text is
+[`print`](print/README.md). That `P` is `lower`'s `base_process` is `base-is`; that the binary starts from
+it is the contract of [`stored`](../stored/README.md)'s `base_process`, which reads it from bytes. That Base's text is
 Julia's is checked by the pins of `lower/prelude`. The two texts in `HashPrelude` and `GcdPrelude` aren't the prelude's own.
