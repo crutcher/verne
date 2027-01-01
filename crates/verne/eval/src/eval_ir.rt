@@ -19,6 +19,7 @@ use crate::store;
 use crate::foreign::{addressed, call_request, copy_buffers, entry_name, global_request, resolved, taken, world_outcome, Alloc, Foreign, Refusing, Reply, Request};
 use crate::process::{assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
 use crate::binding::{Binding, Env, Wrote};
+use crate::versions::{s_run_versions, NoVersions};
 use dispatch::{dispatch_cached, new_cache, static_slots, Dispatched};
 use semantics::profile::Semantics;
 use types::show::{push_decl_name, valid_name};
@@ -29,7 +30,9 @@ use types::order::struct_flags;
 use types::{intern, nominal_le, Decl, Node, NO_WRAPPER};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { use Rattle.eval.specs.Versions as vs };
 ghost { use Rattle.eval.specs.Reflect as rf };
+ghost { use Rattle.eval.specs.Calls as ca };
 ghost { from std.List use map };
 ghost { use Rattle.eval.specs.Construct as cs };
 ghost { use Rattle.eval.specs.Eval as e };
@@ -2570,7 +2573,7 @@ pub fn run_from(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u
 
 /// A machine's events handed to the binding `obs`, heard and never failed, leaving it quiet (`spec.quiet_m`):
 /// the events from before a run (`spec.heard_first`).
-fn hear_trace<O: Binding>(m: &mut Machine, obs: &mut O)
+pub(crate) fn hear_trace<O: Binding>(m: &mut Machine, obs: &mut O)
     ensures { m.new ≡ spec.quiet_m m.old }
     ensures heard { O-Binding.state obs.new ≡ prs.hear_all (bd.taken O-Binding.keep) (O-Binding.state obs.old) (spec.trace_m m.old) }
 {
@@ -3702,6 +3705,17 @@ fn s_value_call(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec
     s_fn(dl, fv, &vs, m, bodies)
 }
 
+/// Read all groups before expanding any of them, for either callee (#2787).
+fn s_splat_args(ci: &Code, args: &[Operand], m: &Machine) -> Values
+    ensures { result ≡ (spec.s_splat_args ci.now args.now m.now).0 }
+    ensures { (spec.s_splat_args ci.now args.now m.now).1 ≡ m.now }
+{
+    match reads(ci, args, m) {
+        Values::Done(cs) => splats(&cs),
+        Values::Fail(e) => Values::Fail(e),
+    }
+}
+
 /// `Core._apply_iterate(iterate, f, a…)`, a body's run left to the machine (`spec.s_splat_m`, #2084).
 fn s_splat(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     ensures { result ≡ (spec.s_splat_m bodies.now ci.now xs.now m.old).0 }
@@ -3713,16 +3727,19 @@ fn s_splat(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>
     if let Outcome::Thrown(e) = read(ci, &xs[0], m) {
         return SValued::Fail(e);
     }
+    let (_, args) = xs.split_at(2);
+    // Core.apply_type has no function value here. Use the direct call's operation.
+    if is_apply_type(&xs[1]) {
+        return match s_splat_args(ci, args, m) {
+            Values::Done(vs) => ready(apply_type(&vs, m)),
+            Values::Fail(e) => SValued::Fail(e),
+        };
+    }
     let fv = match read(ci, &xs[1], m) {
         Outcome::Ok(v) => v,
         Outcome::Thrown(e) => return SValued::Fail(e),
     };
-    let (_, args) = xs.split_at(2);
-    let cs = match reads(ci, args, m) {
-        Values::Done(cs) => cs,
-        Values::Fail(e) => return SValued::Fail(e),
-    };
-    match splats(&cs) {
+    match s_splat_args(ci, args, m) {
         Values::Done(vs) => s_value_call(&fv, vs, m, bodies),
         Values::Fail(e) => SValued::Fail(e),
     }
@@ -3846,7 +3863,8 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
             SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToSsa(i))),
             SValued::Fail(e) => SStepped::Fail(e),
         },
-        Stmt::Assign(t, r) => match s_rhs(ci, r, m, bodies) {
+        // Keep the proof of delivery to an assignment separate (#2787).
+        Stmt::Assign(t, r) => return match s_rhs(ci, r, m, bodies) {
             SValued::Done(Called::Ready(v)) => plain(store(t, v, m)),
             SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToPlace(t.clone()))),
             SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToPlace(t.clone()))),
@@ -4184,6 +4202,120 @@ fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) 
     }
 }
 
+// ---- One call, performed for a caller that has no frame (#2813)
+
+/// A call as a program asks for one (`ca.Pick`): by a builtin's name, of a value, or by `Core.kwcall` with its arguments.
+#[derive(Drop)]
+pub enum Pick {
+    Named(Vec<u8>, Vec<Value>),
+    Of(Value, Vec<Value>),
+    Kw(Vec<Value>),
+}
+
+impl Model for Pick {
+    ghost Value = { ca.Pick };
+    ghost Named = { ca.by_name };
+    ghost Of = { ca.of_value };
+    ghost Kw = { ca.by_kw };
+}
+
+/// What a call asked, answered by the binding `env` (`ca.answer_value`): `answered`, with the value given and not
+/// delivered.
+fn answer_value<F: Foreign>(asked: Asked, m: &mut Machine, env: &mut F) -> Valued
+    ensures { result ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).0 }
+    ensures { m.new ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).1.0 }
+    ensures state { F-Foreign.state env.new ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).1.1 }
+{
+    let o = match asked {
+        Asked::New(c) => {
+            if store::heap_of(&m.process).len() >= 4294967296 {
+                return Valued::Fail(Exception::Unsupported);
+            }
+            let r = env.alloc(Alloc { decl: c.decl, size: 0 });
+            return granted(c, r, m);
+        }
+        Asked::Call(req) => {
+            let global = req.global;
+            let name = entry_name(&req.entry);
+            let bufs = copy_buffers(&req.buffers);
+            let r = env.call(req);
+            taken(bufs, global, name, r, &m.process.store.defs, &mut m.process.store.heap)
+        }
+        Asked::World(v) => world_outcome(env.world(v)),
+        Asked::Resolve(k, (d, n)) => resolved(store::heap_of(&m.process).len(), k, d, n, env.resolve(k)),
+        Asked::Address(sg, c, o) => addressed(sg, o, env.address(c as u64)),
+    };
+    match o {
+        Outcome::Ok(v) => Valued::Done(v),
+        Outcome::Thrown(e) => Valued::Fail(e),
+    }
+}
+
+/// A new cell's reply taken (`ca.granted_to`): `grant`, with the reference given and not delivered.
+fn granted(c: Cell, r: Reply, m: &mut Machine) -> Valued
+    requires { spec.heap_end m.old < 2 ^ 32 }
+    ensures { result ≡ (ca.granted_to c r m.old).0 }
+    ensures { m.new ≡ (ca.granted_to c r m.old).1 }
+{
+    match r {
+        Reply::Granted(h) => {
+            if h != store::heap_of(&m.process).len() {
+                return Valued::Fail(Exception::Refused(4831));
+            }
+            let d = c.decl;
+            let n = c.name.clone();
+            m.process.store.heap.push(c);
+            Valued::Done(Value::Ref(d, h as u32, Box::new(n)))
+        }
+        Reply::OutOfMemory => Valued::Fail(Exception::Refused(4832)),
+        _ => Valued::Fail(Exception::Refused(4831)),
+    }
+}
+
+/// What a call takes, by how it was asked for (`ca.picked`).
+fn picked(k: Pick, m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    ensures { result ≡ (ca.picked bodies.now k m.old).0 }
+    ensures { m.new ≡ (ca.picked bodies.now k m.old).1 }
+{
+    match k {
+        Pick::Named(n, vs) => s_builtin(&n, &vs, m, bodies),
+        Pick::Of(fv, vs) => s_value_call(&fv, vs, m, bodies),
+        Pick::Kw(vs) => s_kw(&vs, m, bodies),
+    }
+}
+
+/// One call run to its end (`ca.perform`) at version `at` of the quiet process `p`: the events of choosing it told to
+/// `obs`, then its body run by `run_body_to`, or its ask answered by `env`. The process is left quiet, as `run_from_to`
+/// leaves its machine: every event was told.
+pub fn perform_to<O: Binding, F: Foreign>(k: Pick, at: u64, p: &mut Process, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F) -> Valued
+    requires { prs.Process.trace p.old ≡ [] }
+    ensures relayed {
+        bd.Relayed (λ b. ca.performed_out (ca.perform (record { answers = spec.both (bd.relay O-Binding.keep) F-Foreign.answer; bodies = bodies.now; levels = depth; fuel = fuel }) (ca.picked bodies.now k) at p.old (b, F-Foreign.state env.old)))
+          (O-Binding.state obs.old) (result, p.new, F-Foreign.state env.new) (O-Binding.state obs.new)
+    }
+{
+    let fr = Frame { slots: Vec::new(), values: Vec::new(), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at, code: 0 };
+    let mut m = Machine { frame: fr, process: empty_process(), flight: Vec::new() };
+    core::mem::swap(&mut m.process, p);
+    let r = picked(k, &mut m, bodies);
+    let told = tell_trace(&mut m, obs, true);
+    let v = match told {
+        Some(y) => Valued::Fail(y),
+        None => match r {
+            SValued::Done(Called::Ready(v)) => Valued::Done(v),
+            SValued::Done(Called::Enter(j, fr)) => {
+                let mut tr: Vec<TraceEntry> = Vec::new();
+                m.flight = Vec::new();
+                run_body_to(j, fr, &mut m, depth, bodies, fuel, obs, env, &mut tr, true)
+            }
+            SValued::Done(Called::Asked(q)) => answer_value(*q, &mut m, env),
+            SValued::Fail(e) => Valued::Fail(e),
+        },
+    };
+    core::mem::swap(&mut m.process, p);
+    v
+}
+
 /// The callers `gone` popped, the last popped first, pushed back onto `cs` (#2899): the waiting calls as they
 /// were before a throw went up them.
 fn put_back(cs: &mut Vec<Suspended>, gone: Vec<Suspended>)
@@ -4260,20 +4392,21 @@ fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
     }
 }
 
-/// One move of the running activation as the drivers make it (`spec.move_told`), through the environment
-/// binding `obs`: with no fuel left, out of fuel; else a step, which spends one unit, its events told to
+/// One move of the running activation, in the code `c`, as the drivers make it (`vs.move_told_in`; with the code that the
+/// machine finds, `spec.move_told`), through the environment binding `obs`: with no fuel left, out of fuel; with no
+/// code, a throw; else a step, which spends one unit, its events told to
 /// `obs` as it ends (answered if `heed`, `spec.heeded`; a failed write throws), then what follows from its
 /// control (`moved_one`), the step's machine left quiet. From a quiet state it is `spec.move` hushed
 /// (`Lemmas.Telling`'s `move-hushed`). A request record on top, which the drivers serve first, is dropped.
 /// None while the run goes on; else how it ends, the machine left in `s`.
-fn move_one<O: Binding>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, obs: &mut O, heed: bool) -> Option<Run>
+fn move_in_one<O: Binding>(lim: usize, ci: &Code, c: Option<&Code>, bodies: &Option<Vec<Code>>, s: &mut State, obs: &mut O, heed: bool) -> Option<Run>
     ensures relayed {
-        bd.Relayed (λ b. spec.move_told (spec.relay_heeded heed O-Binding.keep) lim ci.now bodies.now s.old b)
+        bd.Relayed (λ b. vs.move_told_in (spec.relay_heeded heed O-Binding.keep) lim ci.now bodies.now (elim c [ | None ↦ None | Some r ↦ Some r.now ]) s.old b)
           (O-Binding.state obs.old) (spec.as_moved result s.new) (O-Binding.state obs.new)
     }
     ensures traced {
-        bd.RelayedT (λ b. spec.move_told (spec.relay_heeded heed O-Binding.keep) lim ci.now bodies.now s.old b)
-          (λ b. spec.at_stop result (spec.move_told_trace (spec.relay_heeded heed O-Binding.keep) ci.now bodies.now s.old b))
+        bd.RelayedT (λ b. vs.move_told_in (spec.relay_heeded heed O-Binding.keep) lim ci.now bodies.now (elim c [ | None ↦ None | Some r ↦ Some r.now ]) s.old b)
+          (λ b. spec.at_stop result (vs.move_told_trace_in (spec.relay_heeded heed O-Binding.keep) bodies.now (elim c [ | None ↦ None | Some r ↦ Some r.now ]) s.old b))
           (O-Binding.state obs.old) (spec.as_moved result s.new) (O-Binding.state obs.new) (spec.at_stop result (spec.backtrace s.new))
     }
 {
@@ -4284,18 +4417,9 @@ fn move_one<O: Binding>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &m
     }
     let f = s.fuel - 1;
     s.fuel = f;
-    let c: &Code = if s.code == 0 {
-        ci
-    } else {
-        match bodies {
-            Some(bs) => {
-                if s.code - 1 >= bs.len() {
-                    return raised(Exception::Unsupported, s);
-                }
-                &bs[s.code - 1]
-            }
-            None => return raised(Exception::Unsupported, s),
-        }
+    let c: &Code = match c {
+        Some(c) => c,
+        None => return raised(Exception::Unsupported, s),
     };
     let i = s.pc;
     let stmts = code::statements(c);
@@ -4385,6 +4509,43 @@ fn moved_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, s
     }
 }
 
+/// The code that the machine finds for an activation (`spec.code_at`): the run's own, or one of the program's bodies.
+pub(crate) fn code_at<'a>(ci: &'a Code, bodies: &'a Option<Vec<Code>>, k: usize) -> Option<&'a Code>
+    ensures { spec.code_at ci.now bodies.now k ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
+{
+    if k == 0 {
+        return Some(ci);
+    }
+    match bodies {
+        Some(bs) => bs.get(k - 1),
+        None => None,
+    }
+}
+
+/// One turn of the drivers from a quiet state, the running activation in the code `c` (`vs.turn_in`), through the
+/// bindings: a request record on top
+/// served through `env`; else a move, its step's events told to `obs`. The state is left quiet
+/// (`spec.hushed`).
+pub(crate) fn turn_in_one<O: Binding, F: Foreign>(lim: usize, ci: &Code, c: Option<&Code>, bodies: &Option<Vec<Code>>, s: &mut State, obs: &mut O, env: &mut F, heed: bool) -> Option<Run>
+    requires { spec.trace_m (spec.State.m s.old) ≡ [] }
+    ensures relayed {
+        bd.Relayed (λ b. spec.relayed_turn (vs.turn_in (spec.both (spec.relay_heeded heed O-Binding.keep) F-Foreign.answer) lim ci.now bodies.now (elim c [ | None ↦ None | Some r ↦ Some r.now ]) s.old (b, F-Foreign.state env.old)))
+          (O-Binding.state obs.old) (spec.as_moved result s.new, F-Foreign.state env.new) (O-Binding.state obs.new)
+    }
+    ensures traced {
+        bd.RelayedT (λ b. spec.relayed_turn (vs.turn_in (spec.both (spec.relay_heeded heed O-Binding.keep) F-Foreign.answer) lim ci.now bodies.now (elim c [ | None ↦ None | Some r ↦ Some r.now ]) s.old (b, F-Foreign.state env.old)))
+          (λ b. spec.at_stop result (vs.turn_trace_in (spec.both (spec.relay_heeded heed O-Binding.keep) F-Foreign.answer) bodies.now (elim c [ | None ↦ None | Some r ↦ Some r.now ]) s.old (b, F-Foreign.state env.old)))
+          (O-Binding.state obs.old) (spec.as_moved result s.new, F-Foreign.state env.new) (O-Binding.state obs.new) (spec.at_stop result (spec.backtrace s.new))
+    }
+{
+    let mut top: Option<Box<Pending>> = None;
+    core::mem::swap(&mut top, &mut s.pending);
+    match top {
+        Some(p) => serve(*p, s, env),
+        None => move_in_one(lim, ci, c, bodies, s, obs, heed),
+    }
+}
+
 /// One turn of the drivers (`spec.turn`) from a quiet state, through the bindings: a request record on top
 /// served through `env`; else a move, its step's events told to `obs`. The state is left quiet
 /// (`spec.hushed`).
@@ -4400,12 +4561,8 @@ fn turn_one<O: Binding, F: Foreign>(lim: usize, ci: &Code, bodies: &Option<Vec<C
           (O-Binding.state obs.old) (spec.as_moved result s.new, F-Foreign.state env.new) (O-Binding.state obs.new) (spec.at_stop result (spec.backtrace s.new))
     }
 {
-    let mut top: Option<Box<Pending>> = None;
-    core::mem::swap(&mut top, &mut s.pending);
-    match top {
-        Some(p) => serve(*p, s, env),
-        None => move_one(lim, ci, bodies, s, obs, heed),
-    }
+    let c = code_at(ci, bodies, s.code);
+    turn_in_one(lim, ci, c, bodies, s, obs, env, heed)
 }
 
 /// The machine's run to its end through the bindings (`spec.s_run_with`), with room for `lim` callers; each
@@ -4594,7 +4751,8 @@ pub fn s_eval_ir_told<O: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, 
 
 /// A statement's code run by the machine with the program's bodies through the bindings `obs` and `env`,
 /// with room for `depth` callers (`spec.s_eval_ir_in_under`): the run sees no bodies in its process, and
-/// they come back after. `s_eval_ir_in_under` and `s_eval_ir_in_with`'s run.
+/// they come back after. `s_eval_ir_in_under` and `s_eval_ir_in_with`'s run, and the one place where a changed body
+/// would be entered (#4418): the table of versions is empty (`versions::NoVersions`), so the run is the machine's.
 fn s_eval_ir_in_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F, heed: bool) -> (Run, Process)
     ensures relayed {
         bd.Relayed (λ b. spec.relayed_p (spec.s_eval_ir_in_under depth (spec.both (spec.relay_heeded heed O-Binding.keep) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by (bd.relay_heard O-Binding.keep)) b (prs.Process.trace p), F-Foreign.state env.old)))
@@ -4605,7 +4763,7 @@ fn s_eval_ir_in_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: 
     let mut bodies: Option<Vec<Code>> = None;
     core::mem::swap(&mut bodies, &mut p.store.bodies);
     let mut s = start_state(fuel, entry(ci, p));
-    let r = s_run_to(depth as usize, ci, &bodies, &mut s, obs, env, heed);
+    let r = s_run_versions(depth as usize, ci, &bodies, &NoVersions, &mut s, obs, env, heed);
     let r = match r {
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
