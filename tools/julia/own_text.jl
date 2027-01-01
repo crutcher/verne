@@ -12,7 +12,7 @@
 include(joinpath(@__DIR__, "gen_common.jl"))
 
 # Types whose method writes what Verne writes of an instance, each with the function and why. Each has a test in
-# tests/conformance/run/own_text_agrees.jl. An entry that names no method stops the generator.
+# tests/conformance/run/own_text_agrees.jl, and `IncludeInto` in run/main_include.jl. An entry that names no method stops the generator.
 agrees = [
     ("show", "Function", "`show_function` writes a struct's instance by `show_default` unless it is its type's own function"),
     ("print", "Function", "the same but for a closure, which `print` writes `#1` (`Reflect.fn_view`) and `string` refuses"),
