@@ -144,6 +144,16 @@ export function cases(): Case[] {
       what: "A keyword call reads earlier names too late",
       places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
     },
+    {
+      n: "0016",
+      file: "0016-update-operands.md",
+      issue: 3668,
+      what: "An update reads its receiver too late",
+      places: [
+        "tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt",
+        "tools/julia/difftest/lower.jl", "tests/difftest/lower/regressions.txt",
+      ],
+    },
     // Its other places (lower's specs, the conformance test, known_differences.txt) come with #1448, which builds macros.
     {
       n: "0017",
