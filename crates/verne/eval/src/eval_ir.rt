@@ -15,9 +15,12 @@ use crate::ambiguity::ambiguity;
 use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
-use crate::foreign::{call_request, entry_name, global_request, Foreign, Refusing, Reply, Request};
-use crate::process::{assign, assign_error, assignable, constable, find, held, printed, start, BindingKind, Cell, Defs, Event, Global, Observer, Process};
+use crate::store;
+use crate::foreign::{addressed, call_request, copy_buffers, entry_name, global_request, resolved, taken, world_outcome, Alloc, Foreign, Refusing, Reply, Request};
+use crate::process::{assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
+use crate::binding::{Binding, Env, Wrote};
 use dispatch::{dispatch_cached, dispatch_open, new_cache, static_slots, static_slots_o, Dispatched};
+use semantics::profile::Semantics;
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, typeof_value};
 use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, FUNCTION, NUMBER, TYPENAME_COUNT, TYPENAME_REF, TYPENAME_VAL};
@@ -1707,8 +1710,8 @@ fn define_stmt(ci: &Code, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mut 
         return define_typed(&vs, b, va, m);
     }
     let k = crate::process::cur_find(&m.process, f);
-    let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
-        let Some(h) = crate::params::bound_wrapper(&m.process.defs.wrappers, &k) else {
+    let Some(c) = define::callee_node(&store::defs_of(&m.process).store, &k) else {
+        let Some(h) = crate::params::bound_wrapper(&store::defs_of(&m.process).wrappers, &k) else {
             return define_import(ci, f, ts, b, va, m)
         };
         let vs = match reads(ci, ts, m) {
@@ -1793,8 +1796,8 @@ fn define_where(ci: &Code, f: &[u8], ts: &[Operand], vs: &[Operand], b: usize, v
         return define_wtyped(&xs, &ws, b, va, m);
     }
     let k = crate::process::cur_find(&m.process, f);
-    let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
-        let Some(h) = crate::params::bound_wrapper(&m.process.defs.wrappers, &k) else {
+    let Some(c) = define::callee_node(&store::defs_of(&m.process).store, &k) else {
+        let Some(h) = crate::params::bound_wrapper(&store::defs_of(&m.process).wrappers, &k) else {
             return Stepped::Fail(Exception::Refused(1504))
         };
         let xs = match reads(ci, ts, m) {
@@ -2266,7 +2269,9 @@ fn define_ctor(e: Exception, h: u32, vs: &[Value], ws: &[Value], b: usize, va: b
     ensures { result ≡ (spec.define_ctor e h vs.now ws.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_ctor e h vs.now ws.now b va m.old).1 }
 {
-    if crate::params::define_wrapper(&mut m.process.defs, h, vs, ws, b, va) {
+    let v = store::newest(&m.process);
+    if crate::params::define_wrapper(&mut m.process.store.defs, h, vs, ws, b, va, v) {
+        store::append(&mut m.process);
         Stepped::Done(Control::Next)
     } else {
         Stepped::Fail(e)
@@ -3065,10 +3070,10 @@ fn open_runs(fv: &Value, vs: &[Value], q: u32, p: usize, ct: u32, k: usize, m: &
     ensures { result ≡ (spec.open_runs bodies.now fv.now vs.now q p ct k m.old).0 }
     ensures { m.new ≡ (spec.open_runs bodies.now fv.now vs.now q p ct k m.old).1 }
 {
-    if k >= m.process.defs.table.len() {
+    if k >= m.process.store.defs.table.len() {
         return SValued::Fail(Exception::Refused(1597));
     }
-    let b = m.process.defs.table[k].method as usize;
+    let b = m.process.store.defs.table[k].method as usize;
     let bs = match bodies {
         Some(bs) => bs,
         None => return SValued::Fail(Exception::Refused(1597)),
@@ -3080,11 +3085,11 @@ fn open_runs(fv: &Value, vs: &[Value], q: u32, p: usize, ct: u32, k: usize, m: &
     let Some(xs) = args_for(body, vs) else {
         return SValued::Fail(Exception::Refused(1597))
     };
-    let env = static_slots_o(&mut m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, m.world, q, p, ct, &m.process.defs.table[k]);
+    let env = static_slots_o(&mut m.process.store.defs.store, &m.process.store.defs.decls, &m.process.store.defs.g, m.frame.at, q, p, ct, &m.process.store.defs.table[k]);
     // The search may have interned a union: the cache holds for the store no more.
-    m.process.defs.cache = new_cache();
-    let svs = type_values(&m.process.defs.store, &m.process.defs.decls, &env);
-    let mut fr = entry_frame(body, fv, &xs);
+    m.process.store.defs.cache = new_cache();
+    let svs = type_values(&m.process.store.defs.store, &m.process.store.defs.decls, &env);
+    let mut fr = entry_frame(b + 1, body, fv, &xs, m.frame.at);
     fr.statics = svs;
     SValued::Done(Called::Enter(b + 1, fr))
 }
@@ -3143,16 +3148,16 @@ fn open_apply(fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Cod
     let Some((q, p)) = open_at(fv, vs) else {
         return SValued::Fail(Exception::Refused(1587))
     };
-    let found = call_type(&mut m.process.defs.store, fv, vs);
+    let found = call_type(&mut m.process.store.defs.store, fv, vs);
     // The store may have grown, and such a call isn't cached: the cache is emptied.
-    m.process.defs.cache = new_cache();
+    m.process.store.defs.cache = new_cache();
     let Some(ct) = found else {
         return SValued::Fail(Exception::Refused(1585))
     };
-    if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
+    if (ct >= 4294967296) | (m.process.store.defs.store.len() > 4294967296) {
         return SValued::Fail(Exception::Refused(1585));
     }
-    let d = dispatch_open(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, &m.process.defs.table, m.world, q, p, ct as u32);
+    let d = dispatch_open(&m.process.store.defs.store, &m.process.store.defs.decls, &m.process.store.defs.g, &m.process.store.defs.table, m.frame.at, q, p, ct as u32);
     open_found(fv, vs, q, p, ct as u32, d, m, bodies)
 }
 
@@ -3183,7 +3188,13 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
         // every method's callee type is closed.
         return match partial_of(&store::defs_of(&m.process).g, fv) {
             Some(ns) => partial_m(&ns, vs, m),
-            None => open_apply(fv, vs, m, bodies),
+            None => {
+                if val_callee(fv) {
+                    val_m(vs, m)
+                } else {
+                    open_apply(fv, vs, m, bodies)
+                }
+            }
         };
     };
     if (ct >= 4294967296) | (store::defs_of(&m.process).store.len() > 4294967296) {
