@@ -21,6 +21,7 @@ agrees = [
     ("show", "Colon", "the builtins write `Colon()`, as Base's method does"),
     ("show", "IntrinsicFunction", "the builtins write an intrinsic by its name, as Base's method does"),
     ("print", "IntrinsicFunction", "the same"),
+    ("show", "IncludeInto", "`into_name`: a module's `include` by its name, `Main.include`, as Base's method writes it"),
 ]
 agreed = Set{Tuple{String, String}}()
 
