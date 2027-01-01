@@ -4,7 +4,7 @@
 use ast::{Expr, Lit, Span};
 use base::values::{OpenKind, TyRef, Value};
 use dispatch::{Entry, Range};
-use eval::process::{Cell, Defs, Gen, Global, Image, PartKind, Partition, Process, Seal, Space, Store, UserModule};
+use eval::process::{Cell, Gen, Global, Image, PartKind, Partition, Process, Seal, Space, UserModule};
 use ir::{Foreign, Module, Operand, Rhs, Stmt, Target};
 use lexer::token::Kind;
 use nat::Nat;
@@ -99,27 +99,148 @@ records! {
     TypeName { name, vars, bounds, sup, mutable, fields, ftypes }
     Partition { live, kind }
     Global { name, part, older, cell }
-    Defs { store, decls, table, g, tvars, names, wrappers, consts }
     Cell { decl, name, fields }
     Gen { counter, reserved }
     Space { publics, users }
     UserModule { name, parent, full, shown, globals, bare, space }
     Seal { name, version, decls }
-    Store { globals, base_globals, modules, defs, version, seals, bodies, heap, naming, space }
     XCode { code, slotnames, nargs, isva, site, facts }
     Foreign { entry, conv, effects, gc_safe, nreq, nargs }
 }
 
-impl Printed for Process {
-    fn print(&self, o: &mut Out) {
-        o.put(b"record {store = ");
-        self.store.print(o);
-        o.put(b"; trace = []; current = ");
-        self.current.print(o);
-        o.put(b"}");
-        if self.trace.len() > 0 {
-            o.miss("eval::process::Event");
+/// How many elements of a process's long list one part has.
+const PART: usize = 32;
+
+/// The parts of the processes printed so far (#4424). Two processes of `PreludeRuns` differ by what one group of files adds, so a
+/// long list is printed in parts of `PART` elements. A part with the text of an earlier one is that one, by its name.
+#[derive(Drop)]
+pub struct Parts {
+    /// Each part's type and text, `partI`'s at `I`.
+    texts: Vec<Vec<u8>>,
+    /// The parts below this one stand in `PreludeRuns`, `ps`.
+    imported: usize,
+}
+
+impl Parts {
+    pub fn new() -> Parts {
+        Parts { texts: Vec::new(), imported: 0 }
+    }
+
+    /// From here on, the parts so far are `PreludeRuns`'.
+    pub fn import(&mut self) {
+        self.imported = self.texts.len();
+    }
+
+    fn name(&self, o: &mut Out, i: usize) {
+        o.put(if i < self.imported { b"ps.part" } else { b"part" });
+        o.number(i as u64);
+    }
+
+    /// Writes `xs`, a list of `ty`s, to `o` as its parts appended, and the parts that are new as definitions to `defs`.
+    fn list<T: Printed>(&mut self, defs: &mut Out, o: &mut Out, ty: &[u8], xs: &Vec<T>) {
+        let mut at: usize = 0;
+        let mut open: usize = 0;
+        while at < xs.len() {
+            let mut one = Out::new();
+            one.put(b" : List ");
+            one.put(ty);
+            let typed = one.text.len();
+            one.put(b"(");
+            let end = if xs.len() - at > PART { at + PART } else { xs.len() };
+            while at < end {
+                xs[at].print(&mut one);
+                one.put(b" \xe2\x88\xb7 ");
+                at += 1;
+            }
+            one.put(b"[])");
+            if let Some(name) = one.missing {
+                defs.miss(name);
+            }
+            let mut i: usize = 0;
+            while i < self.texts.len() && self.texts[i] != one.text {
+                i += 1;
+            }
+            if i == self.texts.len() {
+                defs.put(b"\nabbrev pub part");
+                defs.number(i as u64);
+                defs.put(&one.text[..typed]);
+                defs.put(b"\npart");
+                defs.number(i as u64);
+                defs.put(b" = ");
+                defs.put(&one.text[typed..]);
+                defs.put(b"\n");
+                self.texts.push(one.text);
+            }
+            o.put(b"(");
+            self.name(o, i);
+            o.put(b" ++ ");
+            open += 1;
         }
+        o.put(b"[]");
+        while open > 0 {
+            o.put(b")");
+            open -= 1;
+        }
+    }
+
+    /// The process as a term: its new parts go to `defs` as definitions, which have to stand before it.
+    pub fn process(&mut self, defs: &mut Out, p: &Process) -> Out {
+        let mut o = Out::new();
+        let s = &p.store;
+        let d = &s.defs;
+        o.put(b"record {store = record {globals = ");
+        self.list(defs, &mut o, b"pr.Global", &s.globals);
+        o.put(b"; base_globals = ");
+        self.list(defs, &mut o, b"pr.Global", &s.base_globals);
+        o.put(b"; modules = ");
+        s.modules.print(&mut o);
+        o.put(b"; defs = record {store = ");
+        self.list(defs, &mut o, b"t.Node", &d.store);
+        o.put(b"; decls = ");
+        self.list(defs, &mut o, b"t.Decl", &d.decls);
+        o.put(b"; table = ");
+        self.list(defs, &mut o, b"dt.Entry", &d.table);
+        o.put(b"; g = ");
+        self.list(defs, &mut o, b"t.gstore-GNode", &d.g);
+        o.put(b"; tvars = ");
+        self.list(defs, &mut o, b"(List \xe2\x84\x95 \xc3\x97 \xe2\x84\x95 \xc3\x97 \xe2\x84\x95)", &d.tvars);
+        o.put(b"; names = ");
+        d.names.print(&mut o);
+        o.put(b"; wrappers = ");
+        d.wrappers.print(&mut o);
+        o.put(b"; consts = ");
+        self.list(defs, &mut o, b"(\xe2\x84\x95 \xc3\x97 List \xe2\x84\x95)", &d.consts);
+        o.put(b"}; version = ");
+        s.version.print(&mut o);
+        o.put(b"; seals = ");
+        s.seals.print(&mut o);
+        o.put(b"; bodies = ");
+        match &s.bodies {
+            None => o.put(b"none"),
+            Some(bodies) => {
+                o.put(b"(some ");
+                self.list(defs, &mut o, b"x.XCode", bodies);
+                o.put(b")");
+            }
+        }
+        o.put(b"; heap = ");
+        s.heap.print(&mut o);
+        o.put(b"; naming = ");
+        s.naming.print(&mut o);
+        o.put(b"; space = record {publics = ");
+        self.list(defs, &mut o, b"(List \xe2\x84\x95 \xc3\x97 Bool)", &s.space.publics);
+        o.put(b"; users = ");
+        s.space.users.print(&mut o);
+        o.put(b"}}; trace = []; current = ");
+        p.current.print(&mut o);
+        o.put(b"}");
+        if p.trace.len() > 0 {
+            defs.miss("eval::process::Event");
+        }
+        if let Some(name) = o.missing {
+            defs.miss(name);
+        }
+        o
     }
 }
 
@@ -321,6 +442,11 @@ impl Printed for TyRef {
     }
 }
 
+/// A 128-bit word from its halves.
+fn word(hi: u64, lo: u64) -> Nat {
+    Nat::from_u64(hi).shl(64).add(&Nat::from_u64(lo))
+}
+
 impl Printed for Value {
     fn print(&self, o: &mut Out) {
         match self {
@@ -356,6 +482,8 @@ impl Printed for Value {
             Value::UInt32(n) => term!(o, b"b.fixed b.u32k", n),
             Value::Int32(n) => term!(o, b"b.fixed b.i32k", n),
             Value::UInt64(n) => term!(o, b"b.fixed b.u64k", n),
+            Value::Int128(hi, lo) => term!(o, b"b.fixed b.i128k", &word(*hi, *lo)),
+            Value::UInt128(hi, lo) => term!(o, b"b.fixed b.u128k", &word(*hi, *lo)),
             Value::Module(k, n) => term!(o, b"b.module_v", k, n),
             Value::Undef => o.put(b"b.undef"),
             Value::Ptr(d, at, p) => term!(o, b"b.ptr", d, p.0, at, p.1),
