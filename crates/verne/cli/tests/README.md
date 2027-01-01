@@ -39,4 +39,4 @@ A failure prints the test's name and the `expect` log: each failed check's value
 
 `src/stretch_tests.rt` runs calls of program functions with `eval::stretch`'s turns ahead and without (#2907): the same end (an exception
 with its value), events and backtrace at every fuel and depth tried, methods chosen by changing types, what a loop changes as it runs, and that a loop whose
-body only computes, calls, writes fields, asks for types and makes immutable structs leaves fewer than 100 turns to the machine's own loop.
+body only computes (also by `Core.Intrinsics`), calls, however many functions, writes fields, asks for types and makes immutable structs leaves fewer than 100 turns to the machine's own loop.
