@@ -38,6 +38,42 @@ no kind of the stage's own) and `well_formed x`, which is `ir.well_formed (erase
 dominance included, on the erased code, so no match on `Stmt` is copied here. A new kind adds its own
 condition beside it.
 
+### Notes: a body's annotations as claims (`src/notes.rt`, #3913)
+
+Lowering drops `@assume_effects`, `@inbounds`, `@boundscheck` and `@propagate_inbounds` from the code. What
+they claim is kept beside it, unproved:
+
+| Item | What it is |
+|---|---|
+| `Effects` | The settings of `@assume_effects`, one flag each, in the order of rc2's `EffectsOverride`. A flag is a claim of the program's; `false` is no claim. |
+| `Claim` | One annotation's claim: `Assumes(Effects)`, `Inbounds`, `Boundscheck`, `BoundscheckFlag` (`Base.@_boundscheck`), `PropagateInbounds`. |
+| `Owner`, `Methods` | Whose code a note speaks of: the statement's own (`Top`); some of the methods made from the definition at a byte, their `site`; or a generator's closure, of its body or its condition. `Methods` says which: every one, the one with the body as written, those that lack positional argument `i`, or those that evaluate the keywords' default values. |
+| `Note` | A claim and where it holds: its `owner`; `whole`, that code or a part of it; the annotation's bytes. |
+| `Noted` | An `XCode` and its notes. |
+| `positional(ci)`, `is_kw_body(ci)` | A method's place among its definition's, by its slots' names: how many positional arguments it takes, and whether it's the keyword body. |
+| `owns(o, ci)` | Whether `o` is this body's owner. No body is a generator's closure yet: lowering doesn't make them. |
+| `notes_at(ci, ns)` | The notes that this body owns, in order. |
+| `noted(ns, ci)`, `noted_all(ns, cs)` | Lowering's code embedded, with its own notes out of a statement's. |
+| `erase_noted(x)`, `erase_noted_all(xs)` | Back to `CodeInfo`, the notes dropped. |
+| `codes_of(xs)` | The code alone, as a run takes it. |
+
+The notes are beside `XCode` and not in it. An evaluator takes `XCode`, so that no run reads a note holds by type,
+and a proof about a run needs no case for one.
+
+Nor are they among `XCode`'s `facts` (#4054). A fact is an analysis's result: true of the code (`SoundFacts`),
+dropped by a transform that doesn't keep it (`keep_only`), and computed again when it is asked for. A claim comes
+from the source: it may be false, and once dropped no analysis finds it again. The two meet in a verdict (#3920): a
+claim is proved by a mark in `facts.effects`, and the note stays as it was.
+
+`lemmas/Notes.antt`: `erase_noted-noted` and `erase_noted_all-noted_all` (dropping the notes gives lowering's
+code back), `codes_of-noted_all` (the code beside them is `embed_all`'s), `noted_all-at` (body `b`),
+`notes_at-own` (a body has no note that it doesn't own), `lacking-given` and `lacking-lacks` (a default value's notes
+are on the methods that lack the argument, and on no other), `written-given` and `written-defaulting` (never on the one
+with the body as written) and `notes_at-append`.
+
+A parameter that a program names like one of lowering's own slots, as in `f(var"#self#")`, misleads `positional`, and
+a claim can then be on the wrong method of that definition or on none.
+
 ### Exported lemmas (`lemmas/Embed.antt`, #1691)
 
 `Rattle.xir.specs.Lemmas.Embed`, for lowering's execution proofs and the passes' proofs.
