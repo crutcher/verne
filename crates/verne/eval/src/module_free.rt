@@ -1,0 +1,410 @@
+//! Whether a process holds no module where a value could reach one, and whether a code reads none
+//! (#4386, `specs/ModuleFree.antt`): what `lemmas/Unread.antt` asks
+//! of a run, as a check: of its start, of each statement's code (`top_clean`), and the bodies to run it with (`tidy`).
+
+use base::values::{same_bytes, Value};
+use core::marker::Model;
+use crate::process::{Cell, Global, PartKind, Partition, Process, UserModule};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::{XCode, XStmt};
+
+ghost { use Rattle.eval.specs.ModuleFree as mf };
+ghost { use Rattle.eval.specs.Shut as sh };
+ghost { use Rattle.eval.specs.Reads as rd };
+ghost { from Rattle.xir.specs use julia };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+fn owned(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ n.now }
+{
+    n.to_vec()
+}
+
+/// The names of Base's process whose binding is a module or holds one (`mf.holders`): the three that always are, Main's
+/// `include`, and the submodules of Base and Core.
+pub fn holders() -> Vec<Vec<u8>>
+    ensures { result ≡ mf.holders }
+{
+    vec![
+        owned(b"Core"), owned(b"Base"), owned(b"Main"), owned(b"include"), owned(b"Ryu"),
+        owned(b"Iterators"), owned(b"Meta"), owned(b"Checked"), owned(b"Experimental"), owned(b"MathConstants"),
+        owned(b"Broadcast"), owned(b"Order"), owned(b"Math"), owned(b"MPFR"), owned(b"Filesystem"),
+        owned(b"Libc"), owned(b"Libdl"), owned(b"BinaryPlatforms"), owned(b"ScopedValues"), owned(b"StackTraces"),
+        owned(b"Docs"), owned(b"TOML"), owned(b"Sys"), owned(b"GMP"), owned(b"MPZ"),
+        owned(b"Unicode"), owned(b"CoreLogging"), owned(b"Threads"), owned(b"Terminals"), owned(b"Cartesian"),
+        owned(b"IR"), owned(b"Intrinsics"),
+    ]
+}
+
+/// Whether `n` is one of the names (`mf.one_of`).
+fn one_of(ls: &[Vec<u8>], n: &[u8]) -> bool
+    ensures { result ≡ mf.one_of ls.now n.now }
+{
+    for x in ls {
+        if same_bytes(x, n) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- A process
+
+/// Whether a value is no module and holds none (`mf.value_free`).
+fn value_free(v: &Value) -> bool
+    ensures { result ≡ mf.value_free v.now }
+{
+    match v {
+        Value::Tuple(xs) => all_free(xs),
+        Value::Instance(_, _, t) => value_free(t),
+        Value::Module(_, _) => false,
+        _ => true,
+    }
+}
+
+/// The same of each value (`mf.all_free`).
+fn all_free(vs: &[Value]) -> bool
+    ensures { result ≡ mf.all_free vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if !value_free(&vs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn held_free(o: &Option<Value>) -> bool
+    ensures { result ≡ mf.held_free o.now }
+{
+    match o {
+        Some(v) => value_free(v),
+        None => true,
+    }
+}
+
+fn part_free(ls: &[Vec<u8>], k: &PartKind) -> bool
+    ensures { result ≡ mf.part_free ls.now k.now }
+{
+    match k {
+        PartKind::Constant(v) => value_free(v),
+        PartKind::Imported(_, m, _, _) => !one_of(ls, m),
+        _ => true,
+    }
+}
+
+fn parts_free(ls: &[Vec<u8>], qs: &[Partition]) -> bool
+    ensures { result ≡ mf.parts_free ls.now qs.now }
+{
+    for q in qs {
+        if !part_free(ls, &q.kind) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a binding holds no module, or has a name that may (`mf.global_free`).
+fn global_free(ls: &[Vec<u8>], g: &Global) -> bool
+    ensures { result ≡ mf.global_free ls.now g.now }
+{
+    one_of(ls, &g.name) | (part_free(ls, &g.part.kind) & parts_free(ls, &g.older) & held_free(&g.cell))
+}
+
+fn globals_free(ls: &[Vec<u8>], gs: &[Global]) -> bool
+    ensures { result ≡ mf.globals_free ls.now gs.now }
+{
+    for g in gs {
+        if !global_free(ls, g) {
+            return false;
+        }
+    }
+    true
+}
+
+fn modules_free(ls: &[Vec<u8>], ms: &[UserModule]) -> bool
+    ensures { result ≡ mf.modules_free ls.now ms.now }
+{
+    for m in ms {
+        if !(((m.parent != 2) | one_of(ls, &m.name)) & globals_free(ls, &m.globals)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn heap_free(cs: &[Cell]) -> bool
+    ensures { result ≡ mf.heap_free cs.now }
+{
+    for c in cs {
+        if !all_free(&c.fields) {
+            return false;
+        }
+    }
+    true
+}
+
+/// **Whether a process holds no module but under the names `ls`** (`mf.process_free`).
+pub fn process_free(ls: &[Vec<u8>], p: &Process) -> bool
+    ensures { result ≡ mf.process_free ls.now p.now }
+{
+    globals_free(ls, &p.store.globals) & globals_free(ls, &p.store.base_globals) & modules_free(ls, &p.store.modules) & heap_free(&p.store.heap)
+}
+
+// ---- A code
+
+fn operand_free(ls: &[Vec<u8>], x: &Operand) -> bool
+    ensures { result ≡ mf.operand_free ls.now x.now }
+{
+    match x {
+        Operand::Literal(v) => value_free(v),
+        Operand::Global(_, n) => !one_of(ls, n),
+        _ => true,
+    }
+}
+
+fn operands_free(ls: &[Vec<u8>], xs: &[Operand]) -> bool
+    ensures { result ≡ mf.operands_free ls.now xs.now }
+{
+    for x in xs {
+        if !operand_free(ls, x) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rhs_free(ls: &[Vec<u8>], r: &Rhs) -> bool
+    ensures { result ≡ mf.rhs_free ls.now r.now }
+{
+    match r {
+        Rhs::Call(xs) => operands_free(ls, xs),
+        Rhs::Atom(x) => operand_free(ls, x),
+    }
+}
+
+/// Whether a statement has no literal module and no name of `ls` (`mf.stmt_free`).
+fn stmt_free(ls: &[Vec<u8>], s: &Stmt) -> bool
+    ensures { result ≡ mf.stmt_free ls.now s.now }
+{
+    match s {
+        Stmt::Call(xs) => operands_free(ls, xs),
+        Stmt::Atom(x) => operand_free(ls, x),
+        Stmt::Assign(_, r) => rhs_free(ls, r),
+        Stmt::GotoIfNot(c, _) => operand_free(ls, c),
+        Stmt::Ret(x) => operand_free(ls, x),
+        Stmt::PopException(x) => operand_free(ls, x),
+        Stmt::DeclareFunction(f) => !one_of(ls, f),
+        Stmt::DefineMethod(f, ts, vs, _) => !one_of(ls, f) & operands_free(ls, ts) & operands_free(ls, vs),
+        Stmt::DeclareType(_, x) => operand_free(ls, x),
+        Stmt::NewStruct(xs) => operands_free(ls, xs),
+        Stmt::DeclareConst(_, x) => operand_free(ls, x),
+        Stmt::DeclareGlobal(_, x) => operand_free(ls, x),
+        Stmt::ForeignCall(_, xs) => operands_free(ls, xs),
+        Stmt::ForeignGlobal(_, x) => operand_free(ls, x),
+        Stmt::DeclareStruct(_, x, _, _, ts, ps, _) => operand_free(ls, x) & operands_free(ls, ts) & operands_free(ls, ps),
+        Stmt::ReserveStruct(_, x, _, _, _) => operand_free(ls, x),
+        Stmt::FillStruct(x, ts) => operand_free(ls, x) & operands_free(ls, ts),
+        _ => true,
+    }
+}
+
+// ---- One name
+
+fn target_spares(x: &[u8], t: &Target) -> bool
+    ensures { result ≡ mf.target_spares x.now t.now }
+{
+    match t {
+        Target::ToGlobal(Module::Main, n) => !same_bytes(n, x),
+        Target::ToGlobal(Module::User(_), n) => !same_bytes(n, x),
+        _ => true,
+    }
+}
+
+/// Whether a statement doesn't write the name `x` itself (`mf.own_spares`).
+fn own_spares(x: &[u8], st: &XStmt) -> bool
+    ensures { result ≡ mf.own_spares x.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Assign(t, _)) => target_spares(x, t),
+        XStmt::Julia(Stmt::DeclareFunction(n)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareType(n, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareStruct(n, _, _, _, _, _, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareConst(n, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::DeclareGlobal(n, _)) => !same_bytes(n, x),
+        XStmt::Julia(Stmt::FillStruct(_, _)) => false,
+        _ => true,
+    }
+}
+
+/// **Whether a body can't bind `x`** in a run that holds no module (`mf.clean`).
+pub fn clean(ls: &[Vec<u8>], x: &[u8], b: &XCode) -> bool
+    ensures { result ≡ mf.clean ls.now x.now b.now }
+{
+    for st in &b.code {
+        let free = match st { XStmt::Julia(s) => stmt_free(ls, s) };
+        if !(free & own_spares(x, st)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The body with each statement `unreachable`, as many as they were (`shut_all`).
+fn shut_all(ss: &[XStmt]) -> Vec<XStmt>
+    ensures { result ≡ sh.shut_all ss.now }
+{
+    let mut out: Vec<XStmt> = Vec::new();
+    for _s in ss {
+        out.push(XStmt::Julia(Stmt::Unreachable));
+    }
+    out
+}
+
+/// **The bodies, each one that could bind `x` shut** (`mf.tidy`), and beside each what it said, if it was shut
+/// (`held`): `unshut` gives the bodies back. A run with these that doesn't end in `unsupported` is the run with the
+/// bodies given (`lemmas/NeverEntered.antt`).
+pub fn tidy(ls: &[Vec<u8>], x: &[u8], bs: Vec<XCode>) -> (Vec<XCode>, Vec<Option<Vec<XStmt>>>)
+    ensures { some result.0 ≡ mf.tidy ls.now x.now (some bs) }
+    ensures held { result.1 ≡ map (sh.held (mf.clean ls.now x.now)) bs }
+{
+    let mut out: Vec<XCode> = Vec::new();
+    let mut held: Vec<Option<Vec<XStmt>>> = Vec::new();
+    for b in bs {
+        if clean(ls, x, &b) {
+            out.push(b);
+            held.push(None);
+        } else {
+            let mut b = b;
+            let mut code = shut_all(&b.code);
+            core::mem::swap(&mut code, &mut b.code);
+            out.push(b);
+            held.push(Some(code));
+        }
+    }
+    (out, held)
+}
+
+/// A body, saying what was held for it, if anything was (`sh.said`).
+fn said(b: XCode, h: Option<Option<Vec<XStmt>>>) -> XCode
+    ensures { result ≡ sh.said b (sh.joined h) }
+{
+    let mut b = b;
+    if let Some(Some(code)) = h {
+        b.code = code;
+    }
+    b
+}
+
+/// The bodies that `tidy` was given, of what it gave (`sh.unshut`, `unshut-held`).
+pub fn unshut(bs: Vec<XCode>, held: Vec<Option<Vec<XStmt>>>) -> Vec<XCode>
+    ensures { result ≡ sh.unshut bs held }
+{
+    let mut held = held;
+    let mut rest: Vec<Option<Vec<XStmt>>> = Vec::new();
+    while held.len() > 0 {
+        let Some(h) = held.pop() else {
+            break
+        };
+        rest.push(h);
+    }
+    let mut out: Vec<XCode> = Vec::new();
+    for b in bs {
+        let h = rest.pop();
+        out.push(said(b, h));
+    }
+    out
+}
+
+// ---- A statement at top level
+
+/// Whether a statement only keeps what a name of `ls` holds (`mf.holds`).
+fn holds(ls: &[Vec<u8>], st: &XStmt) -> bool
+    ensures { result ≡ mf.holds ls.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Atom(Operand::Global(_, n))) => one_of(ls, n),
+        _ => false,
+    }
+}
+
+/// Whether an operand reads the place of such a statement (`mf.sees`).
+fn sees(ls: &[Vec<u8>], ss: &[XStmt], x: &Operand) -> bool
+    ensures { result ≡ mf.sees ls.now ss.now x.now }
+{
+    match x {
+        Operand::Ssa(j) => match ss.get(j.saturating_sub(1)) {
+            Some(st) => holds(ls, st),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn sees_any(ls: &[Vec<u8>], ss: &[XStmt], xs: &[Operand]) -> bool
+    ensures { result ≡ mf.sees_any ls.now ss.now xs.now }
+{
+    for x in xs {
+        if sees(ls, ss, x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a statement reads the place of one that keeps a module (`mf.sees_any` of its `operands`).
+fn stmt_sees(ls: &[Vec<u8>], ss: &[XStmt], s: &Stmt) -> bool
+    ensures { result ≡ mf.sees_any ls.now ss.now (rd.operands (julia s.now)) }
+{
+    match s {
+        Stmt::Call(xs) => sees_any(ls, ss, xs),
+        Stmt::Atom(x) => sees(ls, ss, x),
+        Stmt::Assign(_, Rhs::Call(xs)) => sees_any(ls, ss, xs),
+        Stmt::Assign(_, Rhs::Atom(x)) => sees(ls, ss, x),
+        Stmt::GotoIfNot(c, _) => sees(ls, ss, c),
+        Stmt::Ret(x) => sees(ls, ss, x),
+        Stmt::PopException(x) => sees(ls, ss, x),
+        Stmt::DefineMethod(_, ts, vs, _) => sees_any(ls, ss, ts) | sees_any(ls, ss, vs),
+        Stmt::DeclareType(_, x) => sees(ls, ss, x),
+        Stmt::NewStruct(xs) => sees_any(ls, ss, xs),
+        Stmt::DeclareConst(_, x) => sees(ls, ss, x),
+        Stmt::DeclareGlobal(_, x) => sees(ls, ss, x),
+        Stmt::ForeignCall(_, xs) => sees_any(ls, ss, xs),
+        Stmt::ForeignGlobal(_, x) => sees(ls, ss, x),
+        Stmt::DeclareStruct(_, x, _, _, ts, ps, _) => sees(ls, ss, x) | sees_any(ls, ss, ts) | sees_any(ls, ss, ps),
+        Stmt::ReserveStruct(_, x, _, _, _) => sees(ls, ss, x),
+        Stmt::FillStruct(x, ts) => sees(ls, ss, x) | sees_any(ls, ss, ts),
+        _ => false,
+    }
+}
+
+/// Whether a call is `Core.declare_global(m, :y, strong)` with another name than `x` (`mf.declares`).
+fn declares(x: &[u8], st: &XStmt) -> bool
+    ensures { result ≡ mf.declares x.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => match xs.as_slice() {
+            [Operand::Global(Module::Core, f), _, Operand::Literal(Value::Symbol(y)), Operand::Literal(Value::Bool(_))] =>
+                same_bytes(f, b"declare_global") & !same_bytes(y, x),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// **Whether a top-level code can't bind `x`** (`mf.top_clean`), from a process that holds no module but under the names
+/// `ls`: as `clean`, and it may declare other names in a module that it reads for that alone.
+pub fn top_clean(ls: &[Vec<u8>], x: &[u8], b: &XCode) -> bool
+    ensures { result ≡ mf.top_clean ls.now x.now b.now }
+{
+    for st in &b.code {
+        let plain = match st { XStmt::Julia(s) => stmt_free(ls, s) & own_spares(x, st) & !stmt_sees(ls, &b.code, s) };
+        if !(holds(ls, st) | declares(x, st) | plain) {
+            return false;
+        }
+    }
+    true
+}
