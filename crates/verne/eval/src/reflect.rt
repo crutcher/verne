@@ -4,6 +4,7 @@
 use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use core::marker::Model;
 use crate::builtins;
+use crate::heap;
 use crate::ops;
 use crate::process::{self, Cell, Defs, Process, Seal};
 use crate::store;
@@ -28,7 +29,6 @@ use types::NO_WRAPPER;
 
 ghost { use Rattle.eval.specs.Reflect as rf };
 ghost { use Rattle.types.specs.Nodes as nd };
-ghost { from native.List use set };
 ghost { from native.List use get_or, length };
 ghost { from std.Option use some };
 ghost { from Rattle.base.specs use field_error };
@@ -1272,22 +1272,21 @@ fn is_any(store: &[Node], h: u32) -> bool
 fn cell_field(h: &[Cell], c: u32, k: usize) -> Outcome
     ensures { result ≡ rf.cell_field h.now c k }
 {
-    if (c as usize) < h.len() {
-        if k < h[c as usize].fields.len() {
-            return read_slot(&h[c as usize].fields[k]);
-        }
+    match heap::read(h, c as usize, k) {
+        Some(v) => read_slot(v),
+        None => Outcome::Thrown(Exception::Unsupported),
     }
-    Outcome::Thrown(Exception::Unsupported)
 }
 
 /// Whether cell `c`'s field `k` is set (`rf.cell_set`, #3214).
 fn cell_set(h: &[Cell], c: u32, k: usize) -> bool
     ensures { result ≡ rf.cell_set h.now c k }
 {
-    if (c as usize) < h.len() {
-        return slot_set(&h[c as usize].fields, k);
+    match heap::read(h, c as usize, k) {
+        Some(Value::Undef) => false,
+        Some(_) => true,
+        None => false,
     }
-    false
 }
 
 /// Whether cell `c`'s field `k` (of declaration `d`) is set, read in the order `o` once it fits the field
@@ -1432,17 +1431,6 @@ fn immutable_error(ds: &[Decl], u: &Value) -> Outcome
     }
 }
 
-/// The values with value `k` replaced by `v`, if there is one (`set`).
-fn set_value(vs: &[Value], k: usize, v: &Value) -> Vec<Value>
-    ensures { result ≡ set vs.now k v.now }
-{
-    let mut out = vs.to_vec();
-    if k < out.len() {
-        out[k] = v.clone();
-    }
-    out
-}
-
 /// rc2's `jl_get_atomic_order` (`rf.atomic_order`, #3307): the memory order a symbol names for an access that
 /// loads (`l`), stores (`s`) or both, numbered as rc2's `jl_memory_order`; none if it names none the access
 /// can take.
@@ -1583,12 +1571,10 @@ fn store_field(b: &[u8], d: u32, c: u32, k: usize, v: &Value, ds: &mut Defs, h: 
         Outcome::Ok(y) => y,
         Outcome::Thrown(e) => return Outcome::Thrown(e),
     };
-    let i = c as usize;
-    if i >= h.len() {
+    if let None = heap::look(h, c as usize) {
         return Outcome::Thrown(Exception::Refused(2048));
     }
-    let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, &stored) };
-    h[i] = cell;
+    heap::write(h, c as usize, k, stored.clone());
     Outcome::Ok(stored)
 }
 
@@ -1712,13 +1698,10 @@ fn field_pick(n: &[u8], fs: Vec<Vec<u8>>, x: &Value) -> Result<(usize, Vec<Vec<u
 fn slot_of(h: &[Cell], c: u32, k: usize) -> Value
     ensures { result ≡ rf.slot_of h.now c k }
 {
-    let i = c as usize;
-    if i < h.len() {
-        if k < h[i].fields.len() {
-            return h[i].fields[k].clone();
-        }
+    match heap::read(h, c as usize, k) {
+        Some(v) => v.clone(),
+        None => Value::Undef,
     }
-    Value::Undef
 }
 
 /// `swapfield!`'s write of `v` into field `k` of the instance in cell `c` (`rf.swap_cell`, #3307): stored,
@@ -1812,11 +1795,7 @@ fn cmpswap_value(t: u32, w: &Value, s: bool, ds: &mut Defs) -> Outcome
 fn put_slot(h: &mut Vec<Cell>, c: u32, k: usize, y: &Value)
     ensures { h.new ≡ rf.put_slot h.old c k y.now }
 {
-    let i = c as usize;
-    if i < h.len() {
-        let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, y) };
-        h[i] = cell;
-    }
+    heap::write(h, c as usize, k, y.clone());
 }
 
 /// `replacefield!`'s compare of the slot `w` with `x`, `y` to store (`rf.replace_slot`, #3307):
@@ -2577,10 +2556,11 @@ fn materialize(f: u64, h: &[Cell], up: &[&Value], v: &Value) -> Option<Value>
             if let Some(k) = levels_up(v, up) {
                 return Some(circular(n, k));
             }
-            if (*c as usize) >= h.len() {
-                return None;
-            }
-            match materialize_all(f - 1, h, &inside(v, up), &h[*c as usize].fields) {
+            let cell = match heap::look(h, *c as usize) {
+                Some(x) => x,
+                None => return None,
+            };
+            match materialize_all(f - 1, h, &inside(v, up), &cell.fields) {
                 Some(ws) => Some(Value::Instance(*d, Box::new(copy_bytes(n)), Box::new(Value::Tuple(ws)))),
                 None => None,
             }
