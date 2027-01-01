@@ -87,6 +87,9 @@ each program's id, verdict, hash and detail). Julia's runs are remembered in the
     bun tools/typescript/src/julia_tests.ts survey --files  the same, per file: which to add next
     bun tools/typescript/src/julia_tests.ts rank            the call graph, the dependency order, and the blockers ranked
 
+For a count in minutes, `VERNE_BATCH` names the binary that runs many programs from one start
+([`cli/batch`](../../../crates/verne/cli/batch/README.md)). `VERNE_BIN` names another `verne`.
+
 `rank` reads the call graph of the last `run`'s programs first: the Base, Core and stdlib functions each
 calls, and those they call, from the reference Julia's inference (`tools/julia/julia_tests_calls.jl`).
 From it, under `build/julia_tests/`:
