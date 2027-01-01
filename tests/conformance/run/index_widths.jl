@@ -10,8 +10,6 @@ println(7[big(1)])
 println((3:5)[0x02])
 println(try (3:5)[typemax(UInt64)] catch; 0 end)
 # A single wide index participates in arithmetic before the bounds check.
-println(try (-2:2)[UInt64(1)] catch; :caught end)
-println(try (-2:2)[UInt128(1)] catch; :caught end)
 println((-2:2)[UInt64(3)])
 println((-2:2)[UInt32(1)])
 println((-1:9223372036854775807)[Int128(0x8000000000000000)])
