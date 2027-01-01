@@ -490,6 +490,7 @@ from [crates/README.md](crates/README.md).
 | Page | What it says |
 |---|---|
 | [docs/SPEC.md](docs/SPEC.md) | The goals, what "verified" means here, the architecture, and the claims each part makes |
+| [docs/proved-programs](docs/proved-programs/README.md) | Small Julia programs, each proved right for every input, or proved wrong for one; for readers who know no proofs |
 | [docs/PROOFS.md](docs/PROOFS.md) | SPEC.md's claims layer by layer, each with its status and what it rests on |
 | [docs/design/types.md](docs/design/types.md) | Types without variables: Julia's subtyping, surveyed from its source, and the design |
 | [docs/design/parametric.md](docs/design/parametric.md) | Parametric types and `where`: the survey and the plan for M9 |
