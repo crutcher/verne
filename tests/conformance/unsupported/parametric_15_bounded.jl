@@ -1,5 +1,6 @@
 # An upper bound on a method parameter sends floats to the fallback.
-# Also needs parametric structs' default constructors (#1703).
+# `classify(Box(2.5))`: whether `Box{Float64}` is under `Box{T} where T<:Integer` is a question the
+# refutation of open signatures doesn't decide yet (#1236): refused, R1580.
 # Lifted by: #1236
 struct Box{T}
     value::T

@@ -1,6 +1,5 @@
 # A method reads the declared parameter even when the field holds an Int.
-# Also needs parametric structs' default constructors (#1703).
-# Lifted by: #1236, #1503
+# The inner default constructor (#1703) makes it; `parameter` reads `T` from the call's type (#1503).
 struct Box{T}
     value::T
 end

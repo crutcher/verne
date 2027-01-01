@@ -6626,9 +6626,12 @@ fn struct_sig(n: u64, e: Expr) -> Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, 
 }
 
 /// A struct from its parts (`ds.struct_parts`, #740, #1700): a parametric one (#1702) inside its
-/// parameters' `Where`s.
-fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>) -> Core
-    ensures { result ≡ ds.struct_parts (ds.dsg n) at m p f }
+/// parameters' `Where`s, then, with no constructors of its own, its default ones (`param_ctors`, #1703),
+/// their parameters' `Where`s made again from the copies `p2` and `p3` of the declared part.
+fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>,
+    p2: Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>, p3: Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>,
+    f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>) -> Core
+    ensures { result ≡ ds.struct_parts (ds.dsg n) at m p p2 p3 f }
 {
     match p {
         Some((t, s, bs)) => match f {
@@ -6636,8 +6639,14 @@ fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<PType>, V
                 if has_dup(&ns) {
                     Core::Bad
                 } else if cs.len() == 0 {
-                    let ninit = ns.len();
-                    wrap_static(bs, Core::StructDecl(at, t, s, m, ns, ts, true, ninit))
+                    if bs.len() == 0 {
+                        wrap_static(bs, Core::StructDecl(at, t, s, m, ns, ts, true))
+                    } else {
+                        let xs = bound_names(&bs);
+                        let ctors = param_ctors(n, at, &t, &xs, bounds_of(p2), bounds_of(p3), &ns, &ts);
+                        let decl = wrap_static(bs, Core::StructDecl(at, t, s, m, ns, ts, true));
+                        Core::Seq(Box::new((decl, ctors)))
+                    }
                 } else if bs.len() == 0 {
                     let k = ns.len();
                     let ninit = min_initialized(k, &cs);
@@ -6649,6 +6658,223 @@ fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<PType>, V
             None => Core::Bad,
         },
         None => Core::Bad,
+    }
+}
+
+// ---- A parametric struct's default constructors (#1703)
+//
+// As rc2's `Base._defaultctors` (essentials.jl) makes them at run time for a struct with no constructor
+// of its own, written here as the methods a program would write:
+// - the outer one, `P(x::FT…) where {T…} = Core.#new(n, P{T…}, x…)`, where each parameter is named in a
+//   field's type (rc2's `_fieldtypes_constrain_typevars`; a parameter constrained only by a later one's
+//   bound isn't counted, so that struct has no outer one here) and no field is named as the struct or a
+//   parameter, whose names its body reads;
+// - the inner one, `(#ctor-self#::Type{P{T…}})(x…) where {T…} = new(x…)`, which converts each value to
+//   its field's type (`new_ops`). rc2's signature is `Tuple{Type{P{T…}} where T…, Any…}`, the same set of
+//   calls, its body reading no parameter.
+
+/// The parameters' names (`ds.bound_names`).
+fn bound_names(bs: &[(Vec<u8>, Vec<Core>)]) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.bound_names bs.now }
+{
+    match bs.split_first() {
+        Some((b, rest)) => {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            out.push(b.0.to_vec());
+            let mut more = bound_names(rest);
+            out.append(&mut more);
+            out
+        }
+        None => Vec::new(),
+    }
+}
+
+/// A declared part's bounds, none for none (`ds.bounds_of`).
+fn bounds_of(p: Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>) -> Vec<(Vec<u8>, Vec<Core>)>
+    ensures { result ≡ ds.bounds_of p }
+{
+    match p {
+        Some((_, _, bs)) => bs,
+        None => Vec::new(),
+    }
+}
+
+/// `f` applied to each name as a symbol at `sp`, in order (`ds.apply_syms`).
+fn apply_syms(f: Expr, xs: &[Vec<u8>], sp: Span) -> Expr
+    ensures { result ≡ ds.apply_syms f xs.now sp }
+{
+    match xs.split_first() {
+        Some((x, rest)) => apply_syms(Expr::App(Box::new((f, Expr::Sym(x.to_vec(), sp)))), rest, sp),
+        None => f,
+    }
+}
+
+/// `P{T…}` at `sp` (`ds.p_curly`).
+fn p_curly(t: &[u8], xs: &[Vec<u8>], sp: Span) -> Expr
+    ensures { result ≡ ds.p_curly t.now xs.now sp }
+{
+    apply_syms(Expr::App(Box::new((Expr::Head(Head::Curly, sp), Expr::Sym(t.to_vec(), sp)))), xs, sp)
+}
+
+/// `Type{P{T…}}` at `sp` (`ds.type_of_curly`).
+fn type_of_curly(t: &[u8], xs: &[Vec<u8>], sp: Span) -> Expr
+    ensures { result ≡ ds.type_of_curly t.now xs.now sp }
+{
+    let f = Expr::App(Box::new((Expr::Head(Head::Curly, sp), Expr::Sym(b"Type".to_vec(), sp))));
+    Expr::App(Box::new((f, p_curly(t, xs, sp))))
+}
+
+/// `f` applied to each name's untyped parameter, in order (`ds.untyped_params`).
+fn untyped_params(f: Core, ns: &[Vec<u8>]) -> Core
+    ensures { result ≡ ds.untyped_params f ns.now }
+{
+    match ns.split_first() {
+        Some((x, rest)) => untyped_params(app(f, Core::Param(x.to_vec(), None)), rest),
+        None => f,
+    }
+}
+
+/// `f` applied to each name's parameter of the type beside it, in order (`ds.typed_params`).
+fn typed_params(f: Core, ns: &[Vec<u8>], ts: &[Option<PType>]) -> Core
+    ensures { result ≡ ds.typed_params f ns.now ts.now }
+{
+    match ns.split_first() {
+        Some((x, rest)) => match ts.split_first() {
+            Some((t, trest)) => typed_params(app(f, Core::Param(x.to_vec(), copy_ptype(t))), rest, trest),
+            None => f,
+        },
+        None => f,
+    }
+}
+
+/// `f` applied to each name, read (`ds.apply_refs`).
+fn apply_refs(f: Core, ns: &[Vec<u8>]) -> Core
+    ensures { result ≡ ds.apply_refs f ns.now }
+{
+    match ns.split_first() {
+        Some((x, rest)) => apply_refs(app(f, Core::Ref(x.to_vec())), rest),
+        None => f,
+    }
+}
+
+/// Whether a type node reads the name `x` (`ds.tn_reads`).
+fn tn_reads(x: &[u8], n: &TNode) -> bool
+    ensures { result ≡ ds.tn_reads x.now n.now }
+{
+    match n {
+        TNode::Name(y) => same(x, y),
+        _ => false,
+    }
+}
+
+/// Whether one of the type nodes reads the name `x` (`ds.tns_read`).
+fn tns_read(x: &[u8], ns: &[TNode]) -> bool
+    ensures { result ≡ ds.tns_read x.now ns.now }
+{
+    match ns.split_first() {
+        Some((n, rest)) => tn_reads(x, n) | tns_read(x, rest),
+        None => false,
+    }
+}
+
+/// Whether a field's type names `x` (`ds.mentions`).
+fn mentions(x: &[u8], t: &Option<PType>) -> bool
+    ensures { result ≡ ds.mentions x.now t.now }
+{
+    match t {
+        Some(PType::Name(y)) => same(x, y),
+        Some(PType::Curly(ns)) => tns_read(x, ns),
+        Some(PType::Va(y)) => same(x, y),
+        _ => false,
+    }
+}
+
+/// Whether some field's type names `x` (`ds.any_mention`).
+fn any_mention(x: &[u8], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ ds.any_mention x.now ts.now }
+{
+    match ts.split_first() {
+        Some((t, rest)) => mentions(x, t) | any_mention(x, rest),
+        None => false,
+    }
+}
+
+/// Whether the fields' types name every parameter (`ds.constrained`).
+fn constrained(xs: &[Vec<u8>], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ ds.constrained xs.now ts.now }
+{
+    match xs.split_first() {
+        Some((x, rest)) => any_mention(x, ts) & constrained(rest, ts),
+        None => true,
+    }
+}
+
+/// Whether a name is among names (`ds.among`).
+fn among(x: &[u8], ys: &[Vec<u8>]) -> bool
+    ensures { result ≡ ds.among x.now ys.now }
+{
+    match ys.split_first() {
+        Some((y, rest)) => same(x, y) | among(x, rest),
+        None => false,
+    }
+}
+
+/// Whether no field is named as the struct `t` or one of its parameters (`ds.apart`).
+fn apart(ns: &[Vec<u8>], t: &[u8], xs: &[Vec<u8>]) -> bool
+    ensures { result ≡ ds.apart ns.now t.now xs.now }
+{
+    match ns.split_first() {
+        Some((x, rest)) => !(same(x, t) | among(x, xs)) & apart(rest, t, xs),
+        None => true,
+    }
+}
+
+/// `Core.#new(k, ty, …)`'s callee and type (`ds.new_on`).
+fn new_on(k: usize, ty: Core) -> Core
+    ensures { result ≡ ds.new_on k ty }
+{
+    let l = Lit::Int(false, IntLiteral { value: Nat::from_u64(k as u64), base: 10, digits: 1 });
+    app(app(app(Core::Head(Head::Call), Core::CoreRef(b"#new".to_vec())), Core::Lit(l)), ty)
+}
+
+/// The inner default constructor's method (`ds.inner_ctor`): `(#ctor-self#::Type{P{T…}})(x…) = new(x…)`.
+fn inner_ctor(at: usize, t: &[u8], xs: &[Vec<u8>], ns: &[Vec<u8>], sp: Span) -> Core
+    ensures { result ≡ ds.inner_ctor at t.now xs.now ns.now sp }
+{
+    match ptype_of(type_of_curly(t, xs, sp)) {
+        Some(ty) => {
+            let ps = untyped_params(app(Core::Head(Head::Tuple), Core::Param(b"#ctor-self#".to_vec(), Some(ty))), ns);
+            let body = apply_refs(new_head(ns.len()), ns);
+            Core::Method(Vec::new(), at, Box::new((ps, body)))
+        }
+        None => Core::Bad,
+    }
+}
+
+/// The outer default constructor's method (`ds.outer_ctor`): `P(x::FT…) = Core.#new(n, P{T…}, x…)`.
+fn outer_ctor(n: u64, at: usize, t: &[u8], xs: &[Vec<u8>], ns: &[Vec<u8>], ts: &[Option<PType>], sp: Span) -> Core
+    ensures { result ≡ ds.outer_ctor (ds.dsg n) at t.now xs.now ns.now ts.now sp }
+{
+    let ps = typed_params(Core::Head(Head::Tuple), ns, ts);
+    let ty = dsg(n, p_curly(t, xs, sp));
+    let body = apply_refs(new_on(ns.len(), ty), ns);
+    Core::Method(t.to_vec(), at, Box::new((ps, body)))
+}
+
+/// A parametric struct's default constructors (`ds.param_ctors`, #1703): the outer one where the fields
+/// constrain every parameter and none is named as the struct or a parameter, then the inner one, each
+/// inside the parameters' `Where`s.
+fn param_ctors(n: u64, at: usize, t: &[u8], xs: &[Vec<u8>], b2: Vec<(Vec<u8>, Vec<Core>)>, b3: Vec<(Vec<u8>, Vec<Core>)>,
+    ns: &[Vec<u8>], ts: &[Option<PType>]) -> Core
+    ensures { result ≡ ds.param_ctors (ds.dsg n) at t.now xs.now b2 b3 ns.now ts.now }
+{
+    let sp = Span { start: at, stop: at };
+    let inner = wrap_static(b3, inner_ctor(at, t, xs, ns, sp));
+    if constrained(xs, ts) & apart(ns, t, xs) {
+        let outer = wrap_static(b2, outer_ctor(n, at, t, xs, ns, ts, sp));
+        Core::Seq(Box::new((outer, inner)))
+    } else {
+        inner
     }
 }
 
@@ -6675,11 +6901,11 @@ fn struct_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(sig) => match rest.pop() {
             Some(body) => {
+                let p2 = struct_sig(n, ast::copy_expr(&sig));
+                let p3 = struct_sig(n, ast::copy_expr(&sig));
                 let p = struct_sig(n, sig);
                 let t = sig_name(&p);
-                let ks = struct_marks(ast::copy_expr(&body));
-                let c = struct_parts(n, at, m, p, struct_fields(&t, body));
-                marked(m, t, ks, c)
+                struct_parts(n, at, m, p, p2, p3, struct_fields(&t, body))
             }
             None => Core::Bad,
         },

@@ -1767,14 +1767,104 @@ struct_sig d e = elim (type_sig e) [
 -- parametric struct (#1702) is declared inside its parameters' `where_m`s, as a method with static
 -- parameters is, so that its bounds are read as Julia reads them, each seeing the ones before; one with
 -- constructors in its body isn't supported yet (#1704).
-abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option PType × List (List ℕ × List Core)) → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
-struct_parts d at m (some p) (some f) = cond (has_dup f.0) bad (elim f.2 [
-    | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true (length f.0))
+-- ---- A parametric struct's default constructors (#1703), as rc2's `Base._defaultctors` makes them for a
+-- struct with no constructor of its own: the outer one, `P(x::FT…) where {T…} = Core.#new(n, P{T…}, x…)`,
+-- where the fields' types name every parameter (a parameter constrained only by a later one's bound
+-- isn't counted) and no field is named as the struct or a parameter; the inner one,
+-- `(#ctor-self#::Type{P{T…}})(x…) where {T…} = new(x…)`, converting each value to its field's type.
+
+abbrev pub bound_names : List (List ℕ × List Core) → List (List ℕ)
+bound_names [] = []
+bound_names (b ∷ bs) = b.0 ∷ bound_names bs
+
+abbrev pub bounds_of : Option (List ℕ × Option PType × List (List ℕ × List Core)) → List (List ℕ × List Core)
+bounds_of (some p) = p.2
+bounds_of none = []
+
+abbrev pub apply_syms : Expr → List (List ℕ) → Span → Expr
+apply_syms f [] sp = f
+apply_syms f (x ∷ xs) sp = apply_syms (e_app f (e_sym x sp)) xs sp
+
+abbrev pub p_curly : List ℕ → List (List ℕ) → Span → Expr
+p_curly t xs sp = apply_syms (e_app (e_head Curly sp) (e_sym t sp)) xs sp
+
+abbrev pub type_of_curly : List ℕ → List (List ℕ) → Span → Expr
+type_of_curly t xs sp = e_app (e_app (e_head Curly sp) (e_sym (bytes "Type") sp)) (p_curly t xs sp)
+
+abbrev pub untyped_params : Core → List (List ℕ) → Core
+untyped_params f [] = f
+untyped_params f (x ∷ xs) = untyped_params (app f (param x none)) xs
+
+abbrev pub typed_params : Core → List (List ℕ) → List (Option PType) → Core
+typed_params f (x ∷ xs) (t ∷ ts) = typed_params (app f (param x t)) xs ts
+typed_params f xs ts = f
+
+abbrev pub apply_refs : Core → List (List ℕ) → Core
+apply_refs f [] = f
+apply_refs f (x ∷ xs) = apply_refs (app f (ref x)) xs
+
+abbrev pub tn_reads : List ℕ → TNode → Bool
+tn_reads x (tn_name y) = same x y
+tn_reads x n = false
+
+abbrev pub tns_read : List ℕ → List TNode → Bool
+tns_read x [] = false
+tns_read x (n ∷ ns) = tn_reads x n || tns_read x ns
+
+abbrev pub mentions : List ℕ → Option PType → Bool
+mentions x (some (tname y)) = same x y
+mentions x (some (tcurly ns)) = tns_read x ns
+mentions x (some (tva y)) = same x y
+mentions x other = false
+
+abbrev pub any_mention : List ℕ → List (Option PType) → Bool
+any_mention x [] = false
+any_mention x (t ∷ ts) = mentions x t || any_mention x ts
+
+abbrev pub constrained : List (List ℕ) → List (Option PType) → Bool
+constrained [] ts = true
+constrained (x ∷ xs) ts = any_mention x ts && constrained xs ts
+
+abbrev pub among : List ℕ → List (List ℕ) → Bool
+among x [] = false
+among x (y ∷ ys) = same x y || among x ys
+
+abbrev pub apart : List (List ℕ) → List ℕ → List (List ℕ) → Bool
+apart [] t xs = true
+apart (x ∷ ns) t xs = not (same x t || among x xs) && apart ns t xs
+
+abbrev pub new_on : ℕ → Core → Core
+new_on k ty = app (app (app (head Call) (core_ref (bytes "#new"))) (lit (l_int false (record { value = k; base = 10; digits = 1 })))) ty
+
+abbrev pub inner_ctor : ℕ → List ℕ → List (List ℕ) → List (List ℕ) → Span → Core
+inner_ctor at t xs ns sp = elim (ptype_of (type_of_curly t xs sp)) [
+  | some ty ↦ method [] at (untyped_params (app (head Tuple) (param (bytes "#ctor-self#") (some ty))) ns) (apply_refs (new_head (length ns)) ns)
+  | none ↦ bad ]
+
+abbrev pub outer_ctor : (Expr → Core) → ℕ → List ℕ → List (List ℕ) → List (List ℕ) → List (Option PType) → Span → Core
+outer_ctor d at t xs ns ts sp = method t at (typed_params (head Tuple) ns ts) (apply_refs (new_on (length ns) (d (p_curly t xs sp))) ns)
+
+abbrev pub param_ctors : (Expr → Core) → ℕ → List ℕ → List (List ℕ) → List (List ℕ × List Core) → List (List ℕ × List Core)
+  → List (List ℕ) → List (Option PType) → Core
+param_ctors d at t xs b2 b3 ns ts =
+  let sp : Span = record { start = at; stop = at } in
+  cond (constrained xs ts && apart ns t xs)
+    (seq (wrap_static b2 (outer_ctor d at t xs ns ts sp)) (wrap_static b3 (inner_ctor at t xs ns sp)))
+    (wrap_static b3 (inner_ctor at t xs ns sp))
+
+abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option PType × List (List ℕ × List Core))
+  → Option (List ℕ × Option PType × List (List ℕ × List Core)) → Option (List ℕ × Option PType × List (List ℕ × List Core))
+  → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
+struct_parts d at m (some p) p2 p3 (some f) = cond (has_dup f.0) bad (elim f.2 [
+    | [] ↦ elim p.2 [
+        | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true)
+        | x ∷ xs ↦ seq (wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true))
+            (param_ctors d at p.0 (bound_names p.2) (bounds_of p2) (bounds_of p3) f.0 f.1) ]
     | c ∷ cs ↦ elim p.2 [
         | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false (min_initialized (length f.0) (c ∷ cs))) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
         | x ∷ xs ↦ bad ]
   ])
-struct_parts d at m p f = bad
+struct_parts d at m p p2 p3 f = bad
 
 -- The struct's name, for its body's constructors.
 abbrev pub sig_name : Option (List ℕ × Option PType × List (List ℕ × List Core)) → List ℕ
@@ -1815,8 +1905,7 @@ marked m t ks c = cond m (seq c (marks_of (ref t) ks)) (cond (any_const ks) (seq
 -- `struct t <: s … end` and `mutable struct …` (#740): the mutable flag, the declared part, the body.
 abbrev pub struct_of : (Expr → Core) → ℕ → List Expr → Core
 struct_of d at (f ∷ sig ∷ body ∷ []) = elim (mutable_of f) [
-  | some m ↦ marked m (sig_name (struct_sig d sig)) (struct_marks body)
-      (struct_parts d at m (struct_sig d sig) (struct_fields (sig_name (struct_sig d sig)) body))
+  | some m ↦ struct_parts d at m (struct_sig d sig) (struct_sig d sig) (struct_sig d sig) (struct_fields (sig_name (struct_sig d sig)) body)
   | none ↦ bad
 ]
 struct_of d at args = bad
