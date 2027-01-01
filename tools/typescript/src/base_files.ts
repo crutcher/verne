@@ -25,7 +25,7 @@ import { blocks, MAX_FILE_BYTES, partsOf, preludeBytes, sysFrom } from "./prelud
 /** The files that need no feature of the language that Verne lacks, by and large. */
 export const FILES = [
   "essentials.jl", "generator.jl", "promotion.jl", "tuple.jl", "pair.jl", "traits.jl", "range.jl", "error.jl", "bool.jl", "number.jl",
-  "int.jl", "operators.jl", "refvalue.jl", "rounding.jl", "float.jl", "checked.jl", "indices.jl", "ntuple.jl", "iterators.jl",
+  "int.jl", "operators.jl", "refvalue.jl", "rounding.jl", "float.jl", "checked.jl", "indices.jl", "genericmemory.jl", "array.jl", "abstractarray.jl", "ntuple.jl", "iterators.jl",
   "namedtuple.jl", "anyall.jl", "ordering.jl", "char.jl", "strings/basic.jl", "hashing.jl", "div.jl", "twiceprecision.jl", "complex.jl",
   "rational.jl", "reduce.jl", "some.jl", "missing.jl", "intfuncs.jl", "floatfuncs.jl", "math.jl", "special/exp.jl",
   "special/hyperbolic.jl", "special/trig.jl", "special/rem_pio2.jl", "special/log.jl", "fastmath.jl", "combinatorics.jl", "irrationals.jl",

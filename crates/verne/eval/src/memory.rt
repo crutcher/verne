@@ -20,6 +20,7 @@ use crate::pointers::Cast;
 use crate::process::{Cell, Defs, Seal};
 use crate::reflect;
 use types::builtins::{TYPENAME_ARRAY, TYPENAME_GENERICMEMORY, TYPENAME_GENERICMEMORYREF};
+use types::builtins::{INT128, INT16, INT32, INT64, INT8, UINT128, UINT16, UINT32, UINT64, UINT8};
 use dispatch::new_cache;
 use types::instances::param_handle;
 use types::nodes::is_any_node;
@@ -719,6 +720,109 @@ pub fn new_array(vs: &[Value], ds: &mut Defs) -> Option<Result<Cell, Exception>>
         k += 1;
     }
     Some(Ok(Cell { decl: d, name: n.as_ref().clone(), fields: vec![vs[1].clone(), vs[2].clone()] }))
+}
+
+// ---- `==` of two arrays of integers
+
+/// Whether declaration `d` is one of Julia's `BitInteger_types` (`spec.bit_integer`).
+fn bit_integer(d: u32) -> bool {
+    (d == INT8) | (d == INT16) | (d == INT32) | (d == INT64) | (d == INT128)
+        | (d == UINT8) | (d == UINT16) | (d == UINT32) | (d == UINT64) | (d == UINT128)
+}
+
+/// An integer's word, its high half first (`spec.int_word`).
+fn int_word(v: &Value) -> Option<(u64, u64)> {
+    match v {
+        Value::Int(x) => Some((0, *x)),
+        Value::UInt64(x) => Some((0, *x)),
+        Value::Int8(x) => Some((0, *x as u64)),
+        Value::UInt8(x) => Some((0, *x as u64)),
+        Value::Int16(x) => Some((0, *x as u64)),
+        Value::UInt16(x) => Some((0, *x as u64)),
+        Value::Int32(x) => Some((0, *x as u64)),
+        Value::UInt32(x) => Some((0, *x as u64)),
+        Value::Int128(a, b) => Some((*a, *b)),
+        Value::UInt128(a, b) => Some((*a, *b)),
+        _ => None,
+    }
+}
+
+/// An array's place (`spec.array_at`): its memory's cell, how many elements lie before its first, and its sizes.
+fn array_at<'a>(ds: &[Decl], h: &'a [Cell], c: u32) -> Option<(usize, usize, &'a Vec<Value>)> {
+    let i = c as usize;
+    if i >= h.len() {
+        return None;
+    }
+    if h[i].fields.len() != 2 {
+        return None;
+    }
+    let Some((_, _, k, _, mc)) = ref_parts(ds, &h[i].fields[0]) else { return None };
+    let Value::Tuple(ns) = &h[i].fields[1] else { return None };
+    Some((mc as usize, k as usize, ns))
+}
+
+/// The number of elements of an array of sizes `ns` (`spec.size_product`).
+fn size_product(ns: &[Value]) -> Option<u64> {
+    let mut n: u64 = 1;
+    for x in ns {
+        let Value::Int(k) = x else { return None };
+        n = n.wrapping_mul(*k);
+    }
+    Some(n)
+}
+
+/// `a == b` of two arrays of one type whose elements are `BitInteger`s (`spec.ints_equal`, #2061). It stands in
+/// for Base's two methods, `==(a::Arr, b::Arr) where {Arr <: BitIntegerArray}` and `… BitIntegerArray{1}` (`base/array.jl:2197`
+/// and 2214), which compare the sizes and then the memory's bytes with `memcmp`: true where the sizes are
+/// equal and every two elements have equal bits, which for these types is `all(i -> a[i] == b[i], eachindex(a))`, as
+/// the method for any two `AbstractArray`s answers by `axes` and `zip`. It goes when Verne runs those methods' own text. An element never set
+/// is refused (R4903). None for any other values.
+pub fn ints_equal(vs: &[Value], ds: &[Decl], h: &[Cell]) -> Option<Outcome> {
+    if vs.len() != 2 {
+        return None;
+    }
+    let (Value::Ref(d, a, _), Value::Ref(e, b, _)) = (&vs[0], &vs[1]) else { return None };
+    if (*d != *e) | (wrapper_of(ds, *d) != TYPENAME_ARRAY) {
+        return None;
+    }
+    let Some(Param::Declared(t)) = array_elem(ds, *d) else { return None };
+    if !bit_integer(t) {
+        return None;
+    }
+    let Some((ma, ka, na)) = array_at(ds, h, *a) else { return None };
+    let Some((mb, kb, nb)) = array_at(ds, h, *b) else { return None };
+    if na.len() != nb.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < na.len() {
+        let (Value::Int(x), Value::Int(y)) = (&na[i], &nb[i]) else { return None };
+        if *x != *y {
+            return Some(Outcome::Ok(Value::Bool(false)));
+        }
+        i += 1;
+    }
+    let Some(n) = size_product(na) else { return None };
+    if (ma >= h.len()) | (mb >= h.len()) {
+        return None;
+    }
+    let mut same = true;
+    let mut j: usize = 0;
+    while j < n as usize {
+        if (ka + j >= h[ma].fields.len()) | (kb + j >= h[mb].fields.len()) {
+            return None;
+        }
+        match (int_word(&h[ma].fields[ka + j]), int_word(&h[mb].fields[kb + j])) {
+            (Some(x), Some(y)) => {
+                if (x.0 != y.0) | (x.1 != y.1) {
+                    same = false;
+                }
+            }
+            _ => return Some(Outcome::Thrown(Exception::Refused(4903))),
+        }
+        j += 1;
+    }
+    Some(Outcome::Ok(Value::Bool(same)))
 }
 
 // ---- What a builtin does on such a value

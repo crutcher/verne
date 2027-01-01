@@ -10,8 +10,8 @@
 //! wrapper `TYPENAME_COUNT + k`, after the builtin type names, in the instance's declaration.
 
 use crate::builtins::{NO_SUPER, TYPENAME_COUNT, TYPEOFBOTTOM};
-use crate::build_ids::MODULE_MAIN;
 use crate::flags::decl_abstract;
+use crate::gsets::{close_at, Put};
 use crate::gsettle::{app_bounded, found_closed, norm_params, params_from, subst_g, Settle};
 use crate::gstore::{abstract_body, no_free, put_g, union_all, GArg, GNode};
 use base::values::{TyRef, Value};
@@ -32,7 +32,8 @@ ghost { from native.List use drop };
 
 /// A declared type name (#1237): its name; its parameters' names and closed bounds (lower, upper, as
 /// Stage A handles); its supertype's template and each field's, as open-store handles over the
-/// parameters; its fields' names; and whether it is mutable.
+/// parameters; its fields' names; whether it is mutable; whether it is an abstract type (#2061); and its
+/// home: the qualifier it is printed after, `Base.` (empty for none), and its module's build id.
 #[derive(Clone, Drop)]
 pub struct TypeName {
     pub name: Vec<u8>,
@@ -42,6 +43,9 @@ pub struct TypeName {
     pub mutable: bool,
     pub fields: Vec<Vec<u8>>,
     pub ftypes: Vec<u32>,
+    pub abs: bool,
+    pub qual: Vec<u8>,
+    pub module: u32,
 }
 
 /// Declared type name `k`'s wrapper, `TYPENAME_COUNT + k` (`ssr.wrapper_of`); none from `NO_WRAPPER` on.
@@ -156,6 +160,38 @@ fn close_from(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<
     }
 }
 
+/// The Stage A types the holes `us` close to, the last first (`ssr.hole_sigma`, #2061): the values of a
+/// template's bound variables, innermost first.
+fn hole_sigma(g: &[GNode], us: &[u32]) -> Option<Vec<u32>>
+    ensures { sgst.as_step result ≡ ssr.hole_sigma g.now us.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = us.len();
+    while i > 0 {
+        i -= 1;
+        match closed_at(g, us[i]) {
+            Some(a) => out.push(a),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Template `h` closed at the holes (`ssr.close_named`, #2061): by substitution (`close_from`), or, where
+/// that declines a declared type name, by the instances already there (`gsets::close_at`).
+fn close_named(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], us: &[u32], h: u32)
+    -> Option<u32>
+    ensures { (sgst.as_step result, (store.new, ds.new, g.new)) ≡ ssr.close_named fi supers.now us.now h (store.old, ds.old, g.old) }
+{
+    match close_from(fi, store, ds, g, supers, us, us.len(), h) {
+        Some(a) => Some(a),
+        None => match hole_sigma(g, us) {
+            Some(sigma) => close_at(&Put::Intern, fi, store, ds, g, &sigma, h),
+            None => None,
+        },
+    }
+}
+
 /// Each field's template closed at the holes (`ssr.close_each … [] ts`).
 fn close_each(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], us: &[u32], ts: &[u32])
     -> Option<Vec<u32>>
@@ -164,7 +200,7 @@ fn close_each(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = 0;
     while i < ts.len() {
-        match close_from(fi, store, ds, g, supers, us, us.len(), ts[i]) {
+        match close_named(fi, store, ds, g, supers, us, ts[i]) {
             Some(a) => out.push(a),
             None => return None,
         }
@@ -222,8 +258,8 @@ fn struct_decl(store: &[Node], ds: &[Decl], tn: &TypeName, w: u32, cs: Vec<Param
 {
     let mut name = tn.name.clone();
     braced(store, ds, &cs, cs.len(), &mut name);
-    let (flags, size) = struct_flags(store, ds, tn.mutable, &fts);
-    Decl { name, sup, flags, size, fields: copy_names(&tn.fields), ftypes: fts, wrapper: w, params: cs, name_module: MODULE_MAIN, name_init: false, ninit: tn.fields.len(), qual: Vec::new() }
+    let (flags, size) = if tn.abs { (1, 0) } else { struct_flags(store, ds, tn.mutable, &fts) };
+    Decl { name, sup, flags, size, fields: copy_names(&tn.fields), ftypes: fts, wrapper: w, params: cs, name_module: tn.module, name_init: false, ninit: tn.fields.len(), qual: tn.qual.clone() }
 }
 
 /// The new declaration appended, when the premises allow it (`ssr.push_struct`), as `templates`'
@@ -264,7 +300,7 @@ fn make_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec
     let Some(us) = holes(store, g, &cs) else {
         return Instance::Unmade;
     };
-    let Some(a) = close_from(fi, store, ds, g, supers, &us, us.len(), tn.sup) else {
+    let Some(a) = close_named(fi, store, ds, g, supers, &us, tn.sup) else {
         return Instance::Unmade;
     };
     let Some(sup) = sup_decl(store, a) else {
@@ -551,13 +587,13 @@ fn bind_all(g: &mut Vec<GNode>, vs: &[Var], b: u32) -> Option<u32>
 /// A type name declared, as `struct P{T…} <: S … end` declares one (#1236, layer 2; Julia's
 /// `_structtype` and `_typebody!`): named `name`, its parameters the `TypeVar`s `ps` (their names and
 /// bounds in `tv`), its supertype the Stage A `sup`, mutable if `mutable`, its fields named `fields`,
-/// their types the values `ts`, which may hold the parameters. It is added to `names`, and its wrapper,
+/// their types the values `ts`, which may hold the parameters, its home `qual` and `module`. It is added to `names`, and its wrapper,
 /// `P{T…} where T…`, a `UnionAll` of the open store, given back (`ssr.declare_name`). None for what isn't
 /// supported yet: a parameter that isn't a `TypeVar` with closed bounds, a field type that isn't a type
 /// or holds another `TypeVar`, a full store or table.
 pub fn declare_name(g: &mut Vec<GNode>, names: &mut Vec<TypeName>, tv: &[(Vec<u8>, u32, u32)], name: &[u8], mutable: bool,
-    sup: &Value, fields: &[Vec<u8>], ts: &[Value], ps: &[Value]) -> Option<u32>
-    ensures { (sgst.as_step result, (g.new, names.new)) ≡ ssr.declare_name tv.now name.now mutable sup.now fields.now ts.now ps.now (g.old, names.old) }
+    sup: &Value, fields: &[Vec<u8>], ts: &[Value], ps: &[Value], qual: &[u8], module: u32) -> Option<u32>
+    ensures { (sgst.as_step result, (g.new, names.new)) ≡ ssr.declare_name tv.now name.now mutable sup.now fields.now ts.now ps.now qual.now module (g.old, names.old) }
 {
     let Some(w) = wrapper_of(names.len()) else {
         return None;
@@ -585,6 +621,9 @@ pub fn declare_name(g: &mut Vec<GNode>, names: &mut Vec<TypeName>, tv: &[(Vec<u8
         mutable,
         fields: copy_names(fields),
         ftypes: fts,
+        abs: false,
+        qual: qual.to_vec(),
+        module,
     });
     Some(wh)
 }

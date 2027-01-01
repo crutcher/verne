@@ -247,7 +247,7 @@ fn name_shown(ds: &Defs, k: usize) -> Option<Vec<u8>>
     ensures { result ≡ pm.name_shown ds.now k }
 {
     if k < ds.names.len() {
-        Some(ds.names[k].name.clone())
+        Some(types::gshow::home_name(&ds.names[k]))
     } else {
         None
     }
@@ -926,8 +926,50 @@ fn make_in(f: usize, h: u32, sigma: &[u32], env: &[u32], ds: &mut Defs) {
     if (w as usize) < TYPENAME_COUNT {
         let _ = instantiate(FUEL, &mut ds.store, &mut ds.decls, &ds.g, &supers, w, &ps);
     } else {
-        let _ = instantiate_struct(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.names, w as usize - TYPENAME_COUNT, &ps);
+        let _ = make_named(k, w as usize - TYPENAME_COUNT, &ps, ds);
     }
+}
+
+/// The values of a declared type name's parameters `ps`, the last first (`pm.sigma_of`, #2061); none for a
+/// parameter that isn't a type.
+fn sigma_of(ps: &[Param], ds: &mut Defs) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = ps.len();
+    while i > 0 {
+        i -= 1;
+        match &ps[i] {
+            Param::Declared(d) => {
+                let a = intern(&mut ds.store, Node::Nominal(*d));
+                if a >= 4294967296 {
+                    return None;
+                }
+                out.push(a as u32);
+            }
+            Param::Ty(a) => out.push(*a),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Declared type name `k`'s instance with parameters `ps` (`instantiate_struct`), the instances of other
+/// declared type names that its supertype and its fields' types name made first (`pm.make_named`, #2061).
+fn make_named(f: usize, k: usize, ps: &[Param], ds: &mut Defs) -> Instance {
+    if f == 0 {
+        return Instance::Unmade;
+    }
+    if k < ds.names.len() {
+        let mut hs: Vec<u32> = ds.names[k].ftypes.clone();
+        hs.push(ds.names[k].sup);
+        if let Some(sigma) = sigma_of(ps, ds) {
+            let none: Vec<u32> = Vec::new();
+            for h in hs {
+                make_in(f - 1, h, &sigma, &none, ds);
+            }
+        }
+    }
+    let supers = head_supers();
+    instantiate_struct(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.names, k, ps)
 }
 
 /// The first `n` samples of an open signature (`pm.samples`, #2061), each instance in them made where it is
@@ -1065,16 +1107,17 @@ pub fn name_free(k: &Option<BindingKind>) -> bool
 }
 
 /// `struct t{ps…} <: sup` with fields `fs` of the types `ts` (`pm.declare_params`, #1236): its type name
-/// declared (`declare_name`), and its wrapper given back as a value printed `t`. The supertype as
+/// declared (`declare_name`), and its wrapper given back as a value printed `t` after its qualifier `q`, its
+/// module's build id `md` (#2061). The supertype as
 /// `define::super_word` takes it, as rc1's `jl_check_valid_supertype` does (#3249): rc1's error for one it
 /// refuses (`sub_error`), and refused for one whose error Verne can't word (R3015); `Ref{T}` of a
 /// parameter, a template (`declare_name`). Julia's `TypeError` for a field type that isn't a type;
 /// anything `declare_name` refuses isn't supported yet.
-pub fn declare_params(t: &[u8], mu: bool, fs: &[Vec<u8>], sup: &Value, ts: &[Value], ps: &[Value], ds: &mut Defs) -> Outcome
-    ensures { result ≡ (pm.declare_params t.now mu fs.now sup.now ts.now ps.now ds.old).0 }
-    ensures defs { ds.new ≡ (pm.declare_params t.now mu fs.now sup.now ts.now ps.now ds.old).1 }
+pub fn declare_params(t: &[u8], mu: bool, fs: &[Vec<u8>], sup: &Value, ts: &[Value], ps: &[Value], q: &[u8], md: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.declare_params t.now mu fs.now sup.now ts.now ps.now q.now md ds.old).0 }
+    ensures defs { ds.new ≡ (pm.declare_params t.now mu fs.now sup.now ts.now ps.now q.now md ds.old).1 }
 {
-    match define::super_word(&ds.store, &ds.decls, &ds.g, sup) {
+    match define::super_word(&ds.store, &ds.decls, &ds.names, &ds.g, sup) {
         Some(None) => {}
         Some(Some(w)) => return Outcome::Thrown(define::sub_error(t, &w)),
         None => return Outcome::Thrown(Exception::Refused(3015)),
@@ -1084,10 +1127,12 @@ pub fn declare_params(t: &[u8], mu: bool, fs: &[Vec<u8>], sup: &Value, ts: &[Val
             Box::new(t.to_vec()), Box::new(b"type definition".to_vec()), Box::new(b"Type".to_vec()), Box::new(x)));
     }
     ds.cache = new_cache();
-    match declare_name(&mut ds.g, &mut ds.names, &ds.tvars, t, mu, sup, fs, ts, ps) {
+    match declare_name(&mut ds.g, &mut ds.names, &ds.tvars, t, mu, sup, fs, ts, ps, q, md) {
         Some(wh) => {
             ds.wrappers.push(wh);
-            Outcome::Ok(Value::Type(open_ref(&ds.g, wh), Box::new(t.to_vec())))
+            let mut shown = q.to_vec();
+            shown.extend_from_slice(t);
+            Outcome::Ok(Value::Type(open_ref(&ds.g, wh), Box::new(shown)))
         }
         None => Outcome::Thrown(Exception::Refused(3016)),
     }
@@ -1779,8 +1824,8 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     let Some(ps) = stage_params(args) else {
         return open_struct(k, args, ds);
     };
-    let supers = head_supers();
-    let r = instantiate_struct(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.names, k, &ps);
+    let n = ds.g.len();
+    let r = make_named(n, k, &ps, ds);
     ds.cache = new_cache();
     if let Instance::Found(d) = &r {
         return found(*d, ds);

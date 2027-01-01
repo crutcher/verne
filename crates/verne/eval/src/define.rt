@@ -3,6 +3,7 @@
 
 use base::values::{Exception, Outcome, TyRef, Value};
 use lexer::scan::same;
+use types::structs::TypeName;
 use types::builtins::{BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, SUBSTRING_STRING, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
 use types::builtins::{ANYTYPE, BUILTIN, NO_SUPER, STRING, SYMBOL, TYPEOFBOTTOM, TYPENAME_COUNT, TYPENAME_FLAGS, TYPENAME_MODULES, TYPENAME_NAMEDTUPLE};
 use types::gstore::{GArg, GNode};
@@ -85,8 +86,50 @@ pub fn homed(c: u32, dc: Decl) -> Decl
         return dc;
     }
     let mut out = dc;
-    out.name_module = if crate::base_names::is_core_export(&out.name) { MODULE_CORE } else { MODULE_BASE };
+    out.name_module = base_home(&out.name);
     out
+}
+
+/// The module of a type name `t` that Base's source declares (`d.base_home`, #3265): Core's where Core
+/// exports it, else Base's.
+fn base_home(t: &[u8]) -> u32
+    ensures { result ≡ d.base_home t.now }
+{
+    if crate::base_names::is_core_export(t) { MODULE_CORE } else { MODULE_BASE }
+}
+
+/// The module of a type name `t` with parameters declared in module `c` with the qualifier `q`
+/// (`d.name_home`, #2061), as `homed`'s.
+pub fn name_home(c: u32, t: &[u8], q: &[u8]) -> u32
+    ensures { result ≡ d.name_home c t.now q.now }
+{
+    if c == 1 { base_home(t) } else { home_module(q) }
+}
+
+/// `Core.#abstract(x)` (`d.make_abstract`, #2061): lowering's mark of an `abstract type` with parameters, or
+/// under a supertype with them, which it declares as a struct with no fields.
+pub fn make_abstract(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (d.make_abstract vs.now ds.old).0 }
+    ensures { ds.new ≡ (d.make_abstract vs.now ds.old).1 }
+{
+    let Some((x, _)) = vs.split_first() else { return Outcome::Thrown(Exception::Refused(4801)) };
+    ds.cache = new_cache();
+    if let Some(dl) = nominal_of(&ds.store, x) {
+        let i = dl as usize;
+        if i < ds.decls.len() {
+            ds.decls[i].flags = 1;
+            return Outcome::Ok(Value::Nothing);
+        }
+    }
+    if let Value::Type(TyRef::TyG(h, _, _), _) = x {
+        if let Some(k) = types::structs::name_of(&ds.wrappers, *h) {
+            if k < ds.names.len() {
+                ds.names[k].abs = true;
+                return Outcome::Ok(Value::Nothing);
+            }
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4801))
 }
 
 /// A new function's declaration, its type printed `typeof(QF)` for the qualifier `q` (#2353)
@@ -486,10 +529,10 @@ fn a_word(store: &[Node], ds: &[Decl], h: u32) -> Option<Option<Vec<u8>>>
 }
 
 /// Type name `w`, applied, as a supertype (`d.app_word`): a builtin abstract one's taken (`Ref{T}`); a
-/// `NamedTuple`'s refused as one; any other's, a builtin data type or a declared name (always a struct),
-/// isn't abstract.
-fn app_word(w: u32) -> Option<Option<Vec<u8>>>
-    ensures { result ≡ d.app_word w }
+/// `NamedTuple`'s refused as one; any other's, a builtin data type or a declared struct's, isn't abstract.
+/// A declared abstract one's is taken (#2061).
+fn app_word(nm: &[TypeName], w: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.app_word nm.now w }
 {
     let wi = w as usize;
     if wi < TYPENAME_COUNT {
@@ -500,7 +543,9 @@ fn app_word(w: u32) -> Option<Option<Vec<u8>>>
             if flags % 2 == 1 { Some(None) } else { refuse_for(b"can only subtype abstract types.") }
         }
     } else {
-        refuse_for(b"can only subtype abstract types.")
+        let k = wi - TYPENAME_COUNT;
+        let abs = if k < nm.len() { nm[k].abs } else { false };
+        if abs { Some(None) } else { refuse_for(b"can only subtype abstract types.") }
     }
 }
 
@@ -622,12 +667,12 @@ fn peel(f: usize, g: &[GNode], env: Vec<(Vec<u8>, u32, u32)>, h: u32) -> (Vec<(V
 }
 
 /// An open type `h` that is no `UnionAll` as a supertype (`d.body_word`).
-fn body_word(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<Option<Vec<u8>>>
-    ensures { result ≡ d.body_word store.now ds.now g.now h }
+fn body_word(store: &[Node], ds: &[Decl], nm: &[TypeName], g: &[GNode], h: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.body_word store.now ds.now nm.now g.now h }
 {
     match g.get(h as usize) {
         Some(GNode::Closed(a)) => a_word(store, ds, *a),
-        Some(GNode::App(w, _)) => app_word(*w),
+        Some(GNode::App(w, _)) => app_word(nm, *w),
         Some(GNode::BVar(_)) => refuse_for(b"cannot subtype a type variable."),
         Some(GNode::Free(_)) => refuse_for(b"cannot subtype a type variable."),
         Some(GNode::All(_, _, _, _)) => None,
@@ -641,10 +686,10 @@ fn body_word(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<Option<
 
 /// A `UnionAll`'s innermost body `h`, under the binders `env`, as a supertype (`d.all_word`): as the body,
 /// but taken, when rc1 refuses its unbound parameters.
-fn all_word(store: &[Node], ds: &[Decl], g: &[GNode], env: &[(Vec<u8>, u32, u32)], h: u32) -> Option<Option<Vec<u8>>>
-    ensures { result ≡ d.all_word store.now ds.now g.now env.now h }
+fn all_word(store: &[Node], ds: &[Decl], nm: &[TypeName], g: &[GNode], env: &[(Vec<u8>, u32, u32)], h: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.all_word store.now ds.now nm.now g.now env.now h }
 {
-    match body_word(store, ds, g, h) {
+    match body_word(store, ds, nm, g, h) {
         Some(Some(w)) => refuse_for(&w),
         Some(None) => match body_shown(store, g, env, h) {
             Some(s) => {
@@ -662,25 +707,25 @@ fn all_word(store: &[Node], ds: &[Decl], g: &[GNode], env: &[(Vec<u8>, u32, u32)
 
 /// An open type `h` as a supertype (`d.g_word`): a `UnionAll` by its innermost body first, as rc1 checks
 /// it.
-fn g_word(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<Option<Vec<u8>>>
-    ensures { result ≡ d.g_word store.now ds.now g.now h }
+fn g_word(store: &[Node], ds: &[Decl], nm: &[TypeName], g: &[GNode], h: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.g_word store.now ds.now nm.now g.now h }
 {
     let p = peel(g.len(), g, Vec::new(), h);
     if p.0.len() == 0 {
-        body_word(store, ds, g, h)
+        body_word(store, ds, nm, g, h)
     } else {
-        all_word(store, ds, g, &p.0, p.1)
+        all_word(store, ds, nm, g, &p.0, p.1)
     }
 }
 
 /// A value as a supertype (`d.super_word`): a type as above; a value of a type of Core's that
 /// `jl_static_show` writes by its name.
-pub fn super_word(store: &[Node], ds: &[Decl], g: &[GNode], v: &Value) -> Option<Option<Vec<u8>>>
-    ensures { result ≡ d.super_word store.now ds.now g.now v.now }
+pub fn super_word(store: &[Node], ds: &[Decl], nm: &[TypeName], g: &[GNode], v: &Value) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.super_word store.now ds.now nm.now g.now v.now }
 {
     match v {
         Value::Type(TyRef::TyA(h), _) => a_word(store, ds, *h),
-        Value::Type(TyRef::TyG(h, _, _), _) => g_word(store, ds, g, *h),
+        Value::Type(TyRef::TyG(h, _, _), _) => g_word(store, ds, nm, g, *h),
         Value::Int(_) => not_a_type(b"Int64"),
         Value::Float(_) => not_a_type(b"Float64"),
         Value::Bool(_) => not_a_type(b"Bool"),
@@ -696,10 +741,10 @@ pub fn super_word(store: &[Node], ds: &[Decl], g: &[GNode], v: &Value) -> Option
 /// refused where Verne can't word it (R4810; `nothing` too, which rc1 takes for a struct's and refuses for an
 /// abstract type's), or where it is a type rc1 would take (R4811: an open application of an abstract type
 /// name, `Ref{T}` of a free `T`).
-pub fn super_error(store: &[Node], ds: &[Decl], g: &[GNode], v: &Value, t: &[u8]) -> Exception
-    ensures { result ≡ d.super_error store.now ds.now g.now v.now t.now }
+pub fn super_error(store: &[Node], ds: &[Decl], nm: &[TypeName], g: &[GNode], v: &Value, t: &[u8]) -> Exception
+    ensures { result ≡ d.super_error store.now ds.now nm.now g.now v.now t.now }
 {
-    match super_word(store, ds, g, v) {
+    match super_word(store, ds, nm, g, v) {
         Some(Some(w)) => sub_error(t, &w),
         Some(None) => Exception::Refused(4811),
         None => Exception::Refused(4810),
