@@ -1,238 +1,293 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/subarray.jl:270-271
-_maybe_reindex(V, I, ::Tuple{AbstractArray{<:AbstractCartesianIndex}, Vararg{Any}}) =
-    (@inline; SubArray(V, I))
+#@ base/subarray.jl:3-3
+abstract type AbstractCartesianIndex{N} end # This is a hacky forward declaration for CartesianIndex
 
-#@ base/subarray.jl:273-274
-_maybe_reindex(V, I, A::Tuple{AbstractArray{<:AbstractCartesianIndex{1}}, Vararg{Any}}) =
-    (@inline; _maybe_reindex(V, I, tail(A)))
+#@ base/subarray.jl:4-4
+const ViewIndex = Union{Real, AbstractArray}
 
-#@ base/subarray.jl:275-275
-_maybe_reindex(V, I, A::Tuple{Any, Vararg{Any}}) = (@inline; _maybe_reindex(V, I, tail(A)))
+#@ base/subarray.jl:5-5
+const ScalarIndex = Real
 
-#@ base/subarray.jl:276-280
-function _maybe_reindex(V, I, ::Tuple{})
+#@ base/subarray.jl:14-24
+struct SubArray{T,N,P,I,L} <: AbstractArray{T,N}
+    parent::P
+    indices::I
+    offset1::Int       # for linear indexing and pointer, only valid when L==true
+    stride1::Int       # used only for linear indexing
+    function SubArray{T,N,P,I,L}(parent, indices, offset1, stride1) where {T,N,P,I,L}
+        @inline
+        check_parent_index_match(parent, indices)
+        new(parent, indices, offset1, stride1)
+    end
+end
+
+#@ base/subarray.jl:26-29
+function SubArray(parent::AbstractArray, indices::Tuple)
     @inline
-    @inbounds idxs = to_indices(V.parent, reindex(V.indices, I))
-    SubArray(V.parent, idxs)
+    SubArray(IndexStyle(viewindexing(indices), IndexStyle(parent)), parent, ensure_indexable(indices), index_dimsum(indices...))
 end
 
-#@ base/subarray.jl:290-290
-AbstractZeroDimArray{T} = AbstractArray{T, 0}
-
-#@ base/subarray.jl:292-292
-reindex(::Tuple{}, ::Tuple{}) = ()
-
-#@ base/subarray.jl:295-296
-reindex(idxs::Tuple{ScalarIndex, Vararg{Any}}, subidxs::Tuple{Vararg{Any}}) =
-    (@_propagate_inbounds_meta; (idxs[1], reindex(tail(idxs), subidxs)...))
-
-#@ base/subarray.jl:299-300
-reindex(idxs::Tuple{Slice, Vararg{Any}}, subidxs::Tuple{Any, Vararg{Any}}) =
-    (@_propagate_inbounds_meta; (subidxs[1], reindex(tail(idxs), tail(subidxs))...))
-
-#@ base/subarray.jl:303-304
-reindex(idxs::Tuple{AbstractVector, Vararg{Any}}, subidxs::Tuple{Any, Vararg{Any}}) =
-    (@_propagate_inbounds_meta; (idxs[1][subidxs[1]], reindex(tail(idxs), tail(subidxs))...))
-
-#@ base/subarray.jl:307-308
-reindex(idxs::Tuple{AbstractMatrix, Vararg{Any}}, subidxs::Tuple{Any, Any, Vararg{Any}}) =
-    (@_propagate_inbounds_meta; (idxs[1][subidxs[1], subidxs[2]], reindex(tail(idxs), tail(tail(subidxs)))...))
-
-#@ base/subarray.jl:311-312
-reindex(idxs::Tuple{AbstractArray{<:Any,N}, Vararg{Any}}, subidxs::Tuple{Vararg{Any}}) where {N} =
-    (@_propagate_inbounds_meta; (idxs[1][subidxs[1:N]...], reindex(tail(idxs), subidxs[N+1:end])...))
-
-#@ base/subarray.jl:316-321
-function getindex(V::SubArray{T,N}, I::Vararg{Int,N}) where {T,N}
+#@ base/subarray.jl:30-33
+function SubArray(::IndexCartesian, parent::P, indices::I, ::NTuple{N,Any}) where {P,I,N}
     @inline
-    @boundscheck checkbounds(V, I...)
-    @inbounds r = V.parent[reindex(V.indices, I)...]
-    r
+    SubArray{eltype(P), N, P, I, false}(parent, indices, 0, 0)
 end
 
-#@ base/subarray.jl:375-375
-const _OneBasedRanges = Union{OneTo{Int}, UnitRange{Int}, Slice{OneTo{Int}}, IdentityUnitRange{OneTo{Int}}}
-
-#@ base/subarray.jl:386-391
-function setindex!(V::SubArray{T,N}, x, I::Vararg{Int,N}) where {T,N}
+#@ base/subarray.jl:34-38
+function SubArray(::IndexLinear, parent::P, indices::I, ::NTuple{N,Any}) where {P,I,N}
     @inline
-    @boundscheck checkbounds(V, I...)
-    @inbounds V.parent[reindex(V.indices, I)...] = x
-    V
+    offset1, stride1 = _compute_linear_layout(parent, indices)
+    SubArray{eltype(P), N, P, I, true}(parent, indices, offset1, stride1)
 end
 
-#@ base/subarray.jl:414-419
-function isassigned(V::SubArray{T,N}, I::Vararg{Int,N}) where {T,N}
+#@ base/subarray.jl:40-44
+function _compute_linear_layout(parent, indices)
     @inline
-    @boundscheck checkbounds(Bool, V, I...) || return false
-    @inbounds r = isassigned(V.parent, reindex(V.indices, I)...)
-    r
+    stride1 = Int(compute_stride1(parent, indices))
+    return Int(compute_offset1(parent, stride1, indices)), stride1
 end
 
-#@ base/subarray.jl:437-437
-strides(V::SubArray) = substrides(strides(V.parent), V.indices)
+#@ base/subarray.jl:46-46
+check_parent_index_match(parent, indices) = check_parent_index_match(parent, index_ndims(indices...))
 
-#@ base/subarray.jl:439-439
-substrides(strds::Tuple{}, ::Tuple{}) = ()
+#@ base/subarray.jl:47-47
+check_parent_index_match(parent::AbstractArray{T,N}, ::NTuple{N, Bool}) where {T,N} = nothing
 
-#@ base/subarray.jl:440-440
-substrides(strds::NTuple{N,Int}, I::Tuple{ScalarIndex, Vararg{Any}}) where N = (substrides(tail(strds), tail(I))...,)
+#@ base/subarray.jl:48-49
+check_parent_index_match(parent, ::NTuple{N, Bool}) where {N} =
+    throw(ArgumentError("number of indices ($N) must match the parent dimensionality ($(ndims(parent)))"))
 
-#@ base/subarray.jl:441-441
-substrides(strds::NTuple{N,Int}, I::Tuple{Slice, Vararg{Any}}) where N = (first(strds), substrides(tail(strds), tail(I))...)
+#@ base/subarray.jl:52-52
+viewindexing(I::Tuple{}) = IndexLinear()
 
-#@ base/subarray.jl:442-442
-substrides(strds::NTuple{N,Int}, I::Tuple{AbstractRange, Vararg{Any}}) where N = (first(strds)*Int(step(I[1])), substrides(tail(strds), tail(I))...)
+#@ base/subarray.jl:54-54
+viewindexing(I::Tuple{ScalarIndex, Vararg{Any}}) = (@inline; viewindexing(tail(I)))
 
-#@ base/subarray.jl:443-444
-substrides(strds, I::Tuple{Any, Vararg{Any}}) = throw(ArgumentError(
-    LazyString("strides is invalid for SubArrays with indices of type ", typeof(I[1]))))
+#@ base/subarray.jl:56-56
+viewindexing(I::Tuple{Slice, Slice, Vararg{Any}}) = (@inline; viewindexing(tail(I)))
 
-#@ base/subarray.jl:446-447
-compute_stride1(parent::AbstractArray, I::NTuple{N,Any}) where {N} =
-    (@inline; compute_stride1(1, fill_to_length(axes(parent), OneTo(1), Val(N)), I))
+#@ base/subarray.jl:58-58
+viewindexing(I::Tuple{Slice, AbstractUnitRange, Vararg{ScalarIndex}}) = IndexLinear()
 
-#@ base/subarray.jl:448-448
-compute_stride1(s, inds, I::Tuple{}) = s
+#@ base/subarray.jl:59-59
+viewindexing(I::Tuple{Slice, Slice, Vararg{ScalarIndex}}) = IndexLinear() # disambiguate
 
-#@ base/subarray.jl:449-449
-compute_stride1(s, inds, I::Tuple{Vararg{ScalarIndex}}) = s
+#@ base/subarray.jl:63-63
+viewindexing(I::Tuple{AbstractRange{<:ScalarIndex}, Vararg{ScalarIndex}}) = IndexLinear()
 
-#@ base/subarray.jl:450-451
-compute_stride1(s, inds, I::Tuple{ScalarIndex, Vararg{Any}}) =
-    (@inline; compute_stride1(s*Int(length(inds[1])), tail(inds), tail(I)))
+#@ base/subarray.jl:65-65
+viewindexing(I::Tuple{Vararg{Any}}) = IndexCartesian()
 
-#@ base/subarray.jl:452-452
-compute_stride1(s, inds, I::Tuple{AbstractRange, Vararg{Any}}) = s * Int(step(I[1]))
+#@ base/subarray.jl:67-67
+viewindexing(I::Tuple{AbstractArray, Vararg{Any}}) = IndexCartesian()
 
-#@ base/subarray.jl:453-453
-compute_stride1(s, inds, I::Tuple{Slice, Vararg{Any}}) = s
+#@ base/subarray.jl:70-70
+size(V::SubArray) = (@inline; map(length, axes(V)))
 
-#@ base/subarray.jl:454-454
-compute_stride1(s, inds, I::Tuple{Any, Vararg{Any}}) = throw(ArgumentError(LazyString("invalid strided index type ", typeof(I[1]))))
+#@ base/subarray.jl:72-72
+similar(V::SubArray, T::Type, dims::Dims) = similar(V.parent, T, dims)
 
-#@ base/subarray.jl:456-456
-elsize(::Type{<:SubArray{<:Any,<:Any,P}}) where {P} = elsize(P)
+#@ base/subarray.jl:73-73
+similar(::Type{TA}, dims::Dims) where {T,N,P,TA<:SubArray{T,N,P}} = similar(P, dims)
 
-#@ base/subarray.jl:458-458
-iscontiguous(A::SubArray) = iscontiguous(typeof(A))
+#@ base/subarray.jl:75-75
+sizeof(V::SubArray) = length(V) * sizeof(eltype(V))
 
-#@ base/subarray.jl:459-459
-iscontiguous(::Type{<:SubArray}) = false
+#@ base/subarray.jl:76-76
+sizeof(V::SubArray{<:Any,<:Any,<:Array}) = length(V) * elsize(V.parent)
 
-#@ base/subarray.jl:463-463
-first_index(V::SubArray) = compute_linindex(parent(V), V.indices)
+#@ base/subarray.jl:78-84
+function Base.copy(V::SubArray)
+    v = V.parent[V.indices...]
+    ndims(V) == 0 || return v
+    x = similar(V) # ensure proper type of x
+    x[] = v
+    return x
+end
 
-#@ base/subarray.jl:469-470
-compute_offset1(parent::AbstractVector, stride1::Integer, I::Tuple{AbstractRange}) =
-    (@inline; Int(first(I[1])) - stride1*Int(first(axes1(I[1]))))
+#@ base/subarray.jl:86-86
+parent(V::SubArray) = V.parent
 
-#@ base/subarray.jl:476-477
-compute_offset1(parent, stride1::Integer, I::Tuple) =
-    (@inline; compute_offset1(parent, stride1, find_extended_dims(1, I...), find_extended_inds(I...), I))
+#@ base/subarray.jl:87-87
+parentindices(V::SubArray) = V.indices
 
-#@ base/subarray.jl:478-479
-compute_offset1(parent, stride1::Integer, dims::Tuple{Int}, inds::Tuple{Slice}, I::Tuple) =
-    (@inline; compute_linindex(parent, I) - stride1*Int(first(axes(parent, dims[1]))))  # index-preserving case
+#@ base/subarray.jl:107-107
+function parentindices end
 
-#@ base/subarray.jl:480-481
-compute_offset1(parent, stride1::Integer, dims, inds::Tuple{AbstractRange}, I::Tuple) =
-    (@inline; compute_linindex(parent, I) - stride1*Int(first(axes1(inds[1])))) # potentially index-offsetting case
+#@ base/subarray.jl:109-109
+parentindices(a::AbstractArray) = map(oneto, size(a))
 
-#@ base/subarray.jl:482-483
-compute_offset1(parent, stride1::Integer, dims, inds, I::Tuple) =
-    (@inline; compute_linindex(parent, I) - stride1)
+#@ base/subarray.jl:112-112
+dataids(A::SubArray) = (dataids(A.parent)..., _splatmap(dataids, A.indices)...)
 
-#@ base/subarray.jl:484-488
-function compute_linindex(parent, I::NTuple{N,Any}) where N
+#@ base/subarray.jl:113-113
+_splatmap(f, ::Tuple{}) = ()
+
+#@ base/subarray.jl:114-114
+_splatmap(f, t::Tuple) = (f(t[1])..., _splatmap(f, tail(t))...)
+
+#@ base/subarray.jl:115-115
+unaliascopy(A::SubArray) = typeof(A)(unaliascopy(A.parent), map(unaliascopy, A.indices), A.offset1, A.stride1)
+
+#@ base/subarray.jl:119-131
+function unaliascopy(V::SubArray{T,N,A,I,LD}) where {T,N,A<:Array,I<:Tuple{Vararg{Union{ScalarIndex,AbstractRange{<:ScalarIndex},Array{<:Union{ScalarIndex,AbstractCartesianIndex}}}}},LD}
+    dest = Array{T}(undef, _trimmedshape(V.indices...))
+    trimmedpind = _trimmedpind(V.indices...)
+    vdest = trimmedpind isa Tuple{Vararg{Union{Slice,Colon}}} ? dest : view(dest, trimmedpind...)
+    copyto!(vdest, view(V, _trimmedvind(V.indices...)...))
+    indices = map(_trimmedindex, V.indices)
+    if LD
+        offset1, stride1 = _compute_linear_layout(dest, indices)
+    else
+        offset1, stride1 = 0, 0
+    end
+    SubArray{T,N,A,I,LD}(dest, indices, offset1, stride1)
+end
+
+#@ base/subarray.jl:133-133
+_trimmedshape(::ScalarIndex, rest...) = (1, _trimmedshape(rest...)...)
+
+#@ base/subarray.jl:134-134
+_trimmedshape(i::AbstractRange, rest...) = (isempty(i) ? zero(eltype(i)) : maximum(i), _trimmedshape(rest...)...)
+
+#@ base/subarray.jl:135-135
+_trimmedshape(i::Union{UnitRange,StepRange,OneTo}, rest...) = (length(i), _trimmedshape(rest...)...)
+
+#@ base/subarray.jl:136-136
+_trimmedshape(i::AbstractArray{<:ScalarIndex}, rest...) = (length(i), _trimmedshape(rest...)...)
+
+#@ base/subarray.jl:137-137
+_trimmedshape(i::AbstractArray{<:AbstractCartesianIndex{0}}, rest...) = _trimmedshape(rest...)
+
+#@ base/subarray.jl:138-138
+_trimmedshape(i::AbstractArray{<:AbstractCartesianIndex{N}}, rest...) where {N} = (length(i), ntuple(Returns(1), Val(N - 1))..., _trimmedshape(rest...)...)
+
+#@ base/subarray.jl:139-139
+_trimmedshape() = ()
+
+#@ base/subarray.jl:141-141
+_trimmedpind(i, rest...) = (map(Returns(:), axes(i))..., _trimmedpind(rest...)...)
+
+#@ base/subarray.jl:142-142
+_trimmedpind(i::AbstractRange, rest...) = (i, _trimmedpind(rest...)...)
+
+#@ base/subarray.jl:143-143
+_trimmedpind(i::Union{UnitRange,StepRange,OneTo}, rest...) = ((:), _trimmedpind(rest...)...)
+
+#@ base/subarray.jl:144-144
+_trimmedpind(i::AbstractArray{<:AbstractCartesianIndex{0}}, rest...) = _trimmedpind(rest...)
+
+#@ base/subarray.jl:145-145
+_trimmedpind() = ()
+
+#@ base/subarray.jl:146-146
+_trimmedvind(i, rest...) = (map(Returns(:), axes(i))..., _trimmedvind(rest...)...)
+
+#@ base/subarray.jl:147-147
+_trimmedvind(i::AbstractArray{<:AbstractCartesianIndex{0}}, rest...) = (map(first, axes(i))..., _trimmedvind(rest...)...)
+
+#@ base/subarray.jl:148-148
+_trimmedvind() = ()
+
+#@ base/subarray.jl:150-150
+_trimmedindex(i::ScalarIndex) = oftype(i, 1)
+
+#@ base/subarray.jl:151-151
+_trimmedindex(i::AbstractRange) = i
+
+#@ base/subarray.jl:152-152
+_trimmedindex(i::Union{UnitRange,StepRange,OneTo}) = oftype(i, oneto(length(i)))
+
+#@ base/subarray.jl:153-153
+_trimmedindex(i::AbstractArray{<:ScalarIndex}) = oftype(i, reshape(eachindex(IndexLinear(), i), axes(i)))
+
+#@ base/subarray.jl:154-154
+_trimmedindex(i::AbstractArray{<:AbstractCartesianIndex{0}}) = oftype(i, copy(i))
+
+#@ base/subarray.jl:155-159
+function _trimmedindex(i::AbstractArray{<:AbstractCartesianIndex{N}}) where {N}
+    padding = ntuple(Returns(1), Val(N - 1))
+    ax1 = eachindex(IndexLinear(), i)
+    return oftype(i, reshape(CartesianIndices((ax1, padding...)), axes(i)))
+end
+
+#@ base/subarray.jl:165-165
+_maybe_reshape_parent(A::AbstractArray, ::NTuple{1, Bool}) = reshape(A, Val(1))
+
+#@ base/subarray.jl:166-166
+_maybe_reshape_parent(A::AbstractArray{<:Any,1}, ::NTuple{1, Bool}) = reshape(A, Val(1))
+
+#@ base/subarray.jl:167-167
+_maybe_reshape_parent(A::AbstractArray{<:Any,N}, ::NTuple{N, Bool}) where {N} = A
+
+#@ base/subarray.jl:168-168
+_maybe_reshape_parent(A::AbstractArray, ::NTuple{N, Bool}) where {N} = reshape(A, Val(N))
+
+#@ base/subarray.jl:170-170
+rm_singleton_indices(ndims::Tuple, J1, Js...) = (J1, rm_singleton_indices(IteratorsMD._splitrest(ndims, index_ndims(J1)), Js...)...)
+
+#@ base/subarray.jl:171-171
+rm_singleton_indices(::Tuple{}, ::ScalarIndex, Js...) = rm_singleton_indices((), Js...)
+
+#@ base/subarray.jl:172-172
+rm_singleton_indices(::Tuple) = ()
+
+#@ base/subarray.jl:221-227
+function view(A::AbstractArray, I::Vararg{Any,M}) where {M}
     @inline
-    IP = fill_to_length(axes(parent), OneTo(1), Val(N))
-    compute_linindex(Int(first(LinearIndices(parent))), 1, IP, I)
+    J = map(i->unalias(A,i), to_indices(A, I))
+    @boundscheck checkbounds(A, J...)
+    J′ = rm_singleton_indices(ntuple(Returns(true), Val(ndims(A))), J...)
+    unsafe_view(_maybe_reshape_parent(A, index_ndims(J′...)), J′...)
 end
 
-#@ base/subarray.jl:489-493
-function compute_linindex(f, s, IP::Tuple, I::Tuple{Any, Any, Vararg{Any}})
+#@ base/subarray.jl:230-233
+function view(r1::AbstractUnitRange, r2::AbstractUnitRange{<:Integer})
+    @_propagate_inbounds_meta
+    getindex(r1, r2)
+end
+
+#@ base/subarray.jl:234-237
+function view(r1::AbstractUnitRange, r2::StepRange{<:Integer})
+    @_propagate_inbounds_meta
+    getindex(r1, r2)
+end
+
+#@ base/subarray.jl:238-241
+function view(r1::StepRange, r2::AbstractRange{<:Integer})
+    @_propagate_inbounds_meta
+    getindex(r1, r2)
+end
+
+#@ base/subarray.jl:242-245
+function view(r1::StepRangeLen, r2::OrdinalRange{<:Integer})
+    @_propagate_inbounds_meta
+    getindex(r1, r2)
+end
+
+#@ base/subarray.jl:246-249
+function view(r1::LinRange, r2::OrdinalRange{<:Integer})
+    @_propagate_inbounds_meta
+    getindex(r1, r2)
+end
+
+#@ base/subarray.jl:252-255
+function view(r1::AbstractRange, c::Colon)
+    @_propagate_inbounds_meta
+    getindex(r1, c)
+end
+
+#@ base/subarray.jl:257-260
+function unsafe_view(A::AbstractArray, I::Vararg{ViewIndex,N}) where {N}
     @inline
-    Δi = Int(first(I[1])) - Int(first(IP[1]))
-    compute_linindex(f + Δi*s, s*Int(length(IP[1])), tail(IP), tail(I))
+    SubArray(A, I)
 end
 
-#@ base/subarray.jl:494-498
-function compute_linindex(f, s, IP::Tuple, I::Tuple{Any})
-    @inline
-    Δi = Int(first(I[1])) - Int(first(IP[1]))
-    f + Δi*s
-end
+#@ base/subarray.jl:267-268
+unsafe_view(V::SubArray, I::Vararg{ViewIndex,N}) where {N} =
+    (@inline; _maybe_reindex(V, I))
 
-#@ base/subarray.jl:499-499
-compute_linindex(f, s, IP::Tuple, I::Tuple{}) = f
-
-#@ base/subarray.jl:501-501
-find_extended_dims(dim, ::ScalarIndex, I...) = (@inline; find_extended_dims(dim + 1, I...))
-
-#@ base/subarray.jl:502-502
-find_extended_dims(dim, i1, I...) = (@inline; (dim, find_extended_dims(dim + 1, I...)...))
-
-#@ base/subarray.jl:503-503
-find_extended_dims(dim) = ()
-
-#@ base/subarray.jl:504-504
-find_extended_inds(::ScalarIndex, I...) = (@inline; find_extended_inds(I...))
-
-#@ base/subarray.jl:505-505
-find_extended_inds(i1, I...) = (@inline; (i1, find_extended_inds(I...)...))
-
-#@ base/subarray.jl:506-506
-find_extended_inds() = ()
-
-#@ base/subarray.jl:523-523
-axes(S::SubArray) = (@inline; _indices_sub(S.indices...))
-
-#@ base/subarray.jl:524-524
-_indices_sub(::Real, I...) = (@inline; _indices_sub(I...))
-
-#@ base/subarray.jl:525-525
-_indices_sub() = ()
-
-#@ base/subarray.jl:526-529
-function _indices_sub(i1::AbstractArray, I...)
-    @inline
-    (axes(i1)..., _indices_sub(I...)...)
-end
-
-#@ base/subarray.jl:531-531
-axes1(::SubArray{<:Any,0}) = OneTo(1)
-
-#@ base/subarray.jl:532-532
-axes1(S::SubArray) = (@inline; _axes1_sub(S.indices...))
-
-#@ base/subarray.jl:533-533
-_axes1_sub() = ()
-
-#@ base/subarray.jl:534-534
-_axes1_sub(::Real, I...) = (@inline; _axes1_sub(I...))
-
-#@ base/subarray.jl:535-535
-_axes1_sub(::AbstractArray{<:Any,0}, I...) = _axes1_sub(I...)
-
-#@ base/subarray.jl:536-539
-function _axes1_sub(i1::AbstractArray, I...)
-    @inline
-    axes1(i1)
-end
-
-#@ base/subarray.jl:541-541
-has_offset_axes(S::SubArray) = has_offset_axes(S.indices...)
-
-#@ base/subarray.jl:543-545
-function replace_in_print_matrix(S::SubArray{<:Any,2,<:AbstractMatrix}, i::Integer, j::Integer, s::AbstractString)
-    replace_in_print_matrix(S.parent, to_indices(S.parent, reindex(S.indices, (i,j)))..., s)
-end
-
-#@ base/subarray.jl:546-548
-function replace_in_print_matrix(S::SubArray{<:Any,1,<:AbstractVector}, i::Integer, j::Integer, s::AbstractString)
-    replace_in_print_matrix(S.parent, to_indices(S.parent, reindex(S.indices, (i,)))..., j, s)
-end
+#@ base/subarray.jl:269-269
+_maybe_reindex(V, I) = (@inline; _maybe_reindex(V, I, I))

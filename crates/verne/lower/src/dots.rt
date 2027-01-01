@@ -1,0 +1,289 @@
+//! Dotted calls, as calls of Base's broadcasting functions (`specs/Dots.antt`): what rc2's lowering makes of them
+//! (`expand-fuse-broadcast` in `julia-syntax.scm`). `f.(x, g.(y))`, `x .+ g.(y)` and a comparison chain of dotted
+//! operators alone are each one tree of `Base.broadcasted` calls, and `Base.materialize` of the whole.
+//! Arguments are given the latest first, as everywhere in this crate.
+
+use ast::{fold, spine, Expr, Lit, Span};
+use lexer::scan::same;
+use lexer::token::Kind as TokenKind;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+use crate::comp::call;
+
+/// Whether `f` is a dotted operator, `.+` or `(.+)`.
+fn operator(f: &Expr) -> bool {
+    match f {
+        Expr::Sym(x, _) => eval::eval::broadcast_name(x),
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::Head(h, _), Expr::Sym(_, _)) => same_head(*h, Head::Token(TokenKind::Dot)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A dotted operator without its dot.
+fn undotted(f: Expr) -> Expr {
+    match f {
+        Expr::Sym(x, sp) => {
+            if eval::eval::broadcast_name(&x) {
+                let (_, t) = x.split_at(1);
+                return Expr::Sym(t.to_vec(), sp);
+            }
+            Expr::Sym(x, sp)
+        }
+        Expr::App(p) => {
+            let (_, a) = *p;
+            a
+        }
+        other => other,
+    }
+}
+
+fn is_tuple(e: &Expr) -> bool {
+    match e {
+        Expr::App(p) => is_tuple(&p.0),
+        Expr::Head(h, _) => same_head(*h, Head::Tuple),
+        _ => false,
+    }
+}
+
+fn is_atom(e: &Expr) -> bool {
+    match e {
+        Expr::Sym(_, _) => true,
+        Expr::Lit(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether the links of a chain, first operand first at the end of `rev`, all have a dotted operator, and only names
+/// and literals stand between two operators: each of them is read twice.
+fn chained(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+{
+    if k < 2 {
+        return false;
+    }
+    if !operator(&rev[k - 1]) {
+        return false;
+    }
+    if k == 2 {
+        return true;
+    }
+    is_atom(&rev[k - 2]) && chained(rev, k - 2)
+}
+
+/// Whether a head over its arguments is a dotted call.
+pub fn dotted(h: &Expr, rev: &[Expr]) -> bool {
+    let n = rev.len();
+    match h {
+        Expr::Head(hd, _) => {
+            if same_head(*hd, Head::Call) {
+                return n > 1 && operator(&rev[n - 1]);
+            }
+            if same_head(*hd, Head::Token(TokenKind::Dot)) {
+                return n == 2 && is_tuple(&rev[0]);
+            }
+            (same_head(*hd, Head::DotAndAnd) | same_head(*hd, Head::DotOrOr)) && n == 2
+        }
+        Expr::GlobalRef(m, t, _) => n > 2 && same(m, b"Core") && same(t, b"#comparison") && chained(rev, n - 1),
+        _ => false,
+    }
+}
+
+/// Whether `e` is an integer literal that Julia reads as an `Int`.
+pub fn is_int(e: &Expr) -> bool {
+    match e {
+        Expr::Lit(Lit::Int(neg, l), _) => {
+            if l.base != 10 {
+                return false;
+            }
+            match l.value.to_u64() {
+                Some(x) => (x < 9223372036854775808) | (*neg & (x == 9223372036854775808)),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `Base.Val{x}()`.
+pub fn val(sp: Span, x: Expr) -> Expr {
+    let top = Expr::GlobalRef(b"Top".to_vec(), b"Val".to_vec(), sp);
+    let mut rev: Vec<Expr> = Vec::new();
+    rev.push(x);
+    rev.push(top);
+    Expr::App(Box::new((Expr::Head(Head::Call, sp), fold(Expr::Head(Head::Curly, sp), rev))))
+}
+
+/// An argument of a dotted call: a dotted call in it joins it.
+pub fn argument(e: Expr) -> Expr {
+    let (h, rev) = spine(e);
+    if dotted(&h, &rev) {
+        return fused(h, rev);
+    }
+    fold(h, rev)
+}
+
+fn arguments(rev: Vec<Expr>) -> Vec<Expr> {
+    let mut rest = rev;
+    match rest.pop() {
+        None => rest,
+        Some(x) => {
+            let mut out = arguments(rest);
+            out.push(argument(x));
+            out
+        }
+    }
+}
+
+/// Whether an argument is `k = v`, or the arguments after a `;`, of which there is at least one.
+fn has_keyword(e: &Expr) -> bool {
+    match e {
+        Expr::App(p) => keyword_head(&p.0),
+        _ => false,
+    }
+}
+
+fn keyword_head(f: &Expr) -> bool {
+    match f {
+        Expr::Kw => true,
+        Expr::Head(h, _) => same_head(*h, Head::Parameters),
+        Expr::App(p) => keyword_head(&p.0),
+        _ => false,
+    }
+}
+
+fn any_keyword(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+{
+    if k == 0 {
+        return false;
+    }
+    has_keyword(&rev[k - 1]) || any_keyword(rev, k - 1)
+}
+
+fn is_parameters(e: &Expr) -> bool {
+    match e {
+        Expr::App(p) => is_parameters(&p.0),
+        Expr::Head(h, _) => same_head(*h, Head::Parameters),
+        _ => false,
+    }
+}
+
+fn is_power(f: &Expr) -> bool {
+    match f {
+        Expr::Sym(x, _) => same(x, b"^"),
+        _ => false,
+    }
+}
+
+/// `Base.broadcasted(f, x…)`; with keywords `Base.broadcasted_kwsyntax`; a power with a literal exponent by
+/// `Base.literal_pow`.
+fn applied(sp: Span, f: Expr, rev: Vec<Expr>) -> Expr {
+    let mut rest = rev;
+    if is_power(&f) && rest.len() == 2 && is_int(&rest[0]) {
+        let e = rest.remove(0);
+        let mut out: Vec<Expr> = Vec::new();
+        out.push(val(sp, e));
+        out.append(&mut arguments(rest));
+        out.push(f);
+        out.push(Expr::GlobalRef(b"Top".to_vec(), b"literal_pow".to_vec(), sp));
+        return call(sp, b"broadcasted", out);
+    }
+    let kws = any_keyword(&rest, rest.len());
+    let mut params: Option<Expr> = None;
+    if rest.len() > 0 && is_parameters(&rest[rest.len() - 1]) {
+        params = rest.pop();
+    }
+    let mut out = arguments(rest);
+    out.push(f);
+    if !kws {
+        return call(sp, b"broadcasted", out);
+    }
+    if let Some(p) = params {
+        out.push(p);
+    }
+    call(sp, b"broadcasted_kwsyntax", out)
+}
+
+/// The links of a chain from the operand `a` on, joined to `acc` by `&`.
+fn compared(sp: Span, acc: Option<Expr>, a: Expr, rev: Vec<Expr>) -> Expr {
+    let mut rest = rev;
+    let (o, b) = match (rest.pop(), rest.pop()) {
+        (Some(o), Some(b)) => (o, b),
+        _ => return match acc {
+            Some(e) => e,
+            None => a,
+        },
+    };
+    let next = ast::copy_expr(&b);
+    let mut two: Vec<Expr> = Vec::new();
+    two.push(b);
+    two.push(a);
+    let one = applied(sp, undotted(o), two);
+    let all = match acc {
+        None => one,
+        Some(e) => {
+            let mut out: Vec<Expr> = Vec::new();
+            out.push(one);
+            out.push(e);
+            out.push(Expr::GlobalRef(b"Top".to_vec(), b"&".to_vec(), sp));
+            call(sp, b"broadcasted", out)
+        }
+    };
+    compared(sp, Some(all), next, rest)
+}
+
+/// A dotted call and those in its arguments, one tree of `Base.broadcasted` calls.
+fn fused(h: Expr, rev: Vec<Expr>) -> Expr {
+    let sp = crate::place(&h);
+    let mut rest = rev;
+    if let Expr::GlobalRef(_, _, _) = &h {
+        return match rest.pop() {
+            Some(a) => compared(sp, None, a, rest),
+            None => h,
+        };
+    }
+    if let Expr::Head(hd, _) = &h {
+        if same_head(*hd, Head::DotAndAnd) | same_head(*hd, Head::DotOrOr) {
+            let f: &[u8] = if same_head(*hd, Head::DotAndAnd) { b"andand" } else { b"oror" };
+            let g = Expr::GlobalRef(b"Top".to_vec(), f.to_vec(), sp);
+            return applied(sp, g, rest);
+        }
+        if same_head(*hd, Head::Token(TokenKind::Dot)) {
+            return match (rest.pop(), rest.pop()) {
+                (Some(f), Some(t)) => {
+                    let (_, xs) = spine(t);
+                    applied(sp, f, xs)
+                }
+                _ => h,
+            };
+        }
+    }
+    match rest.pop() {
+        Some(f) => applied(sp, undotted(f), rest),
+        None => h,
+    }
+}
+
+/// A dotted call's value, `Base.materialize` of what it fuses to.
+pub fn materialized(h: Expr, rev: Vec<Expr>) -> Expr {
+    let sp = crate::place(&h);
+    let mut one: Vec<Expr> = Vec::new();
+    one.push(fused(h, rev));
+    call(sp, b"materialize", one)
+}
+
+/// What `.=` copies from: a dotted call as it fuses, anything else `Base.broadcasted(Base.identity, e)`.
+pub fn source(e: Expr) -> Expr {
+    let (h, rev) = spine(e);
+    if dotted(&h, &rev) {
+        return fused(h, rev);
+    }
+    let sp = crate::place(&h);
+    let mut two: Vec<Expr> = Vec::new();
+    two.push(fold(h, rev));
+    two.push(Expr::GlobalRef(b"Top".to_vec(), b"identity".to_vec(), sp));
+    call(sp, b"broadcasted", two)
+}

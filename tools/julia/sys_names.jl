@@ -8,13 +8,14 @@
 # Run it under the reference Julia (tools/reference_julia) only, and check the result in.
 
 include(joinpath(@__DIR__, "gen_common.jl"))
+include(joinpath(@__DIR__, "type_modules.jl"))
 
 # The submodules, by path under Base, each after its parent: the most named first (#2845's survey: the
 # stdlib's and Base's `using`/`import` lines, and the julia_tests programs they block).
 const PATHS = [
     "Ryu", "Iterators", "Meta", "Checked", "Experimental", "MathConstants", "Broadcast", "Order", "Math",
     "MPFR", "Filesystem", "Libc", "Libc.Libdl", "BinaryPlatforms", "ScopedValues", "StackTraces", "Docs",
-    "TOML", "Sys", "GMP", "GMP.MPZ", "Unicode", "CoreLogging", "Threads", "Terminals", "Cartesian",
+    "Sort", "TOML", "Sys", "GMP", "GMP.MPZ", "Unicode", "CoreLogging", "Threads", "Terminals", "Cartesian",
     # Core's (#3183): `using Core.IR` (Serialization), `using Core.Intrinsics: llvmcall` (Random).
     "Core.IR", "Core.Intrinsics",
 ]
@@ -35,6 +36,19 @@ length(MODS) < 255 || error("255 is Core's tag")
 tag(m) = m === Base ? 0 : m === Core ? 255 : findfirst(x -> x === m, MODS)
 
 bytes(s) = collect(codeunits(string(s)))
+
+# The values of the submodules' names that the prelude binds in Base (`apart_names.jl`, which runs first).
+const OWN = let text = read(joinpath(ROOT, crate_path("eval"), "src", "apart_names.rt"), String), types = type_modules()
+    list(n) = [parse(Int, x) for x in split(match(Regex("pub const $n: [^=]*= \\[([^\\]]*)\\]"), text)[1], r"[,\s]+"; keepempty = false)]
+    bs, at = UInt8.(list("HOME_BYTES")), 0
+    own = Dict{String, Any}()
+    for (k, m) in zip(list("HOME_LENS"), list("HOME_MODULES"))
+        n = String(bs[at+1:at+k])
+        at += k
+        own[n] = getglobal(types[m+1], Symbol(n))
+    end
+    own
+end
 sorted(ns) = sort!([string(n) for n in ns]; by = codeunits)
 
 # Each entry is a name's bytes after one or two leading tags, so that one table of names says whose it is.
@@ -42,6 +56,7 @@ modules = [vcat(UInt8(tag(parentmodule(m))), bytes(nameof(m))) for m in MODS]
 exports = Vector{UInt8}[]
 publics = Vector{UInt8}[]
 shared = Vector{UInt8}[]
+owned = Vector{UInt8}[]
 aliases = Vector{UInt8}[]
 held = Vector{UInt8}[]
 for (i, m) in enumerate(MODS)
@@ -59,6 +74,8 @@ for (i, m) in enumerate(MODS)
         startswith(n, "#") || push!(held, vcat(UInt8(i), bytes(n)))
         if isdefined(Base, s) && getglobal(Base, s) === v
             push!(shared, vcat(UInt8(i), bytes(n)))
+        elseif haskey(OWN, string(n)) && OWN[string(n)] === v
+            push!(owned, vcat(UInt8(i), bytes(n)))
         elseif v isa Module && v in MODS
             # Another of the table's modules, bound under a name of this one (`Base.BinaryPlatforms.Libdl`).
             push!(aliases, vcat(UInt8(i), UInt8(tag(v)), bytes(n)))
@@ -76,7 +93,7 @@ end
 
 # The held names in parts of at most 10000 bytes each, in order; `modules::sys_holds` reads `HELD_PARTS` of them.
 const HELD_PARTS = 3
-function parts(xs)
+function parts(xs, HELD_PARTS = HELD_PARTS)
     out = [Vector{UInt8}[]]
     size = 0
     for x in xs
@@ -115,14 +132,17 @@ println(code, """
 //! - `PUBLICS`: what each declares public and doesn't export (`Base.Iterators.map`), its tag and a name.
 //! - `SHARED`: its names that are Base's own bindings (`Base.Iterators.zip === Base.zip`), its tag and a
 //!   name; its own name and its children aren't listed.
+//! - `OWNED1`, `OWNED2`: its own names that the prelude binds in Base, which Julia's Base lacks
+//!   (`Base.Iterators.take`), its tag and a name, in parts.
 //! - `ALIASES`: another module of the table bound under its name, its tag, that module's, and the name.
 //! - `HELD1`, `HELD2`, `HELD3`: every other name each binds, its own or imported (`Base.Libc.Libdl.dlopen`,
 //!   `Base.Filesystem.JL_O_CREAT`), its tag and a name, in parts. An import of one binds, and a read of
 //!   it is refused where Verne holds no value (#3152).
 """)
+owned_parts = [(string("OWNED", k), xs, "own names") for (k, xs) in enumerate(parts(owned, 2))]
 held_parts = [(string("HELD", k), xs, "held names") for (k, xs) in enumerate(parts(held))]
 for (nm, xs, what) in vcat([("MODULES", modules, "modules"), ("EXPORTS", exports, "exports"), ("PUBLICS", publics, "public names"),
-                            ("SHARED", shared, "names shared with Base"), ("ALIASES", aliases, "aliases")], held_parts)
+                            ("SHARED", shared, "names shared with Base"), ("ALIASES", aliases, "aliases")], owned_parts, held_parts)
     lens, bs = flat(xs)
     print(code, "/// The $what' lengths.\npub const $(nm)_LENS: [u8; $(length(lens))] = [")
     numbers(code, lens)

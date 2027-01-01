@@ -9,11 +9,12 @@ use crate::builtins::{OPERATOR_COUNT, OPERATOR_LENS, OPERATOR_NAMES, OPERATOR_ST
 use crate::at;
 use crate::build_ids::MODULE_BASE;
 use crate::nodes::{is_any, is_any_node};
+use crate::structs::TypeName;
 use lexer::ops::suffix_at;
 use syntax::messages::repr_invalid;
 use crate::{typename_name, Decl, Node, Param};
 use base::print::{print_char, print_float, print_int, push_decimal, push_decimal_wide, push_escape_raw};
-use crate::builtins::{CHAR, FLOAT64, INT128, INT8, NOTHING, UINT128, UINT8};
+use crate::builtins::{ANYTYPE, CHAR, FLOAT64, INT128, INT8, NOTHING, UINT128, UINT8};
 use lexer::scan::{is_identifier, same};
 
 ghost { use Rattle.types.specs.Nodes as nd };
@@ -196,6 +197,11 @@ pub(crate) fn decl_shown(ds: &[Decl], d: u32, out: &mut Vec<u8>)
     if k >= ds.len() {
         return;
     }
+    // What Verne holds for the name `Type`; no program reaches Julia's own `Core.AnyType`.
+    if d == ANYTYPE {
+        out.extend_from_slice(b"Type");
+        return;
+    }
     if (ds[k].flags / 16) % 2 == 1 {
         out.extend_from_slice(b"Core.");
     }
@@ -358,6 +364,147 @@ pub fn show(f: usize, store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
             out.extend_from_slice(b"}");
         }
     }
+}
+
+// ---- Base's aliases of types that its own text declares (#2061)
+
+/// One such alias: the type's name, the alias's own and its qualifier, and the parameter it fixes with its text;
+/// `at2` is a second one's place, past every list where it fixes one only.
+#[derive(Drop)]
+pub struct DeclAlias {
+    of: &'static [u8],
+    name: &'static [u8],
+    qual: &'static [u8],
+    at: usize,
+    is: &'static [u8],
+    at2: usize,
+    is2: &'static [u8],
+}
+
+fn fixes_one(of: &'static [u8], name: &'static [u8], qual: &'static [u8], at: usize, is: &'static [u8]) -> Option<DeclAlias>
+    ensures { result ≡ ss.fixes_one of.now name.now qual.now at is.now }
+{
+    Some(DeclAlias { of, name, qual, at, is, at2: usize::MAX, is2: b"" })
+}
+
+/// How many of them leave no parameter free: a union's members in print have those first.
+const WHOLE_ALIASES: usize = 7;
+
+/// The aliases in the order that a union prints them, rc2's `make_typealiases`: by how many parameters they leave
+/// free, then as Base's table of names has them (`ss.decl_alias`).
+fn decl_alias(k: usize) -> Option<DeclAlias>
+    ensures { result ≡ ss.decl_alias k }
+{
+    match k {
+        0 => fixes_one(b"BitArray", b"BitMatrix", b"", 0, b"2"),
+        1 => fixes_one(b"BitArray", b"BitVector", b"", 0, b"1"),
+        2 => fixes_one(b"Complex", b"ComplexF64", b"", 0, b"Float64"),
+        3 => fixes_one(b"Complex", b"ComplexF32", b"", 0, b"Float32"),
+        4 => fixes_one(b"Complex", b"ComplexF16", b"", 0, b"Float16"),
+        5 => fixes_one(b"GenericIOBuffer", b"IOBuffer", b"", 0, b"Memory{UInt8}"),
+        6 => fixes_one(b"GenericCondition", b"Condition", b"", 0, b"Base.AlwaysLockedST"),
+        7 => fixes_one(b"Fix", b"Fix1", b"Base.", 0, b"1"),
+        8 => fixes_one(b"Fix", b"Fix2", b"Base.", 0, b"2"),
+        9 => Some(DeclAlias { of: b"Slices", name: b"ColumnSlices", qual: b"", at: 1, is: b"Tuple{Colon, Int64}", at2: 4, is2: b"1" }),
+        10 => Some(DeclAlias { of: b"Slices", name: b"RowSlices", qual: b"", at: 1, is: b"Tuple{Int64, Colon}", at2: 4, is2: b"1" }),
+        _ => None,
+    }
+}
+
+/// The first alias from row `k` on of Base's type named `n` that fixes its parameters, given as texts, as they are:
+/// its name after its qualifier, the qualifier, and the places that it fixes (`ss.decl_named`).
+pub fn decl_named(k: usize, home: u32, n: &[u8], ts: &[Option<Vec<u8>>]) -> Option<(Vec<u8>, Vec<u8>, usize, usize)>
+    ensures { result ≡ ss.decl_named k home n.now ts.now }
+{
+    if home != MODULE_BASE {
+        return None;
+    }
+    match decl_alias(k) {
+        None => None,
+        Some(r) => {
+            if same(r.of, n) && text_is(ts, r.at, r.is) && (r.at2 == usize::MAX || text_is(ts, r.at2, r.is2)) {
+                return Some((r.name.to_vec(), r.qual.to_vec(), r.at, r.at2));
+            }
+            if k > 10 {
+                return None;
+            }
+            decl_named(k + 1, home, n, ts)
+        }
+    }
+}
+
+fn text_is(ts: &[Option<Vec<u8>>], i: usize, t: &[u8]) -> bool
+    ensures { result ≡ ss.text_is ts.now i t.now }
+{
+    if i >= ts.len() {
+        return false;
+    }
+    match &ts[i] {
+        Some(x) => same(x, t),
+        None => false,
+    }
+}
+
+/// An instance's name and qualifier (`ss.declared_name`): by an alias of Base's where one fixes its parameters.
+pub fn declared_name(store: &[Node], ds: &[Decl], tn: &TypeName, cs: &[Param]) -> (Vec<u8>, Vec<u8>)
+    ensures { result ≡ ss.declared_name store.now ds.now tn.now cs.now }
+{
+    let mut ts: Vec<Option<Vec<u8>>> = Vec::new();
+    if tn.home == MODULE_BASE {
+        for c in cs {
+            let mut t: Vec<u8> = Vec::new();
+            param_shown(store, ds, c, &mut t);
+            ts.push(Some(t));
+        }
+    }
+    match decl_named(0, tn.home, &tn.name, &ts) {
+        Some((mut name, qual, i, j)) => {
+            let mut free: Vec<Param> = Vec::new();
+            let mut k: usize = 0;
+            while k < cs.len() {
+                if (k != i) & (k != j) {
+                    free.push(copy_param(&cs[k]));
+                }
+                k += 1;
+            }
+            braced(store, ds, &free, free.len(), &mut name);
+            (name, qual)
+        }
+        None => {
+            let mut name = tn.name.clone();
+            braced(store, ds, cs, cs.len(), &mut name);
+            (name, tn.qual.clone())
+        }
+    }
+}
+
+/// Whether the type at `h` prints by alias `k` of Base's (`ss.by_decl`): its declaration has the alias's name.
+pub fn by_decl(store: &[Node], ds: &[Decl], k: usize, h: u32) -> bool
+    ensures { result ≡ ss.by_decl store.now ds.now k h }
+{
+    let (Some(Node::Nominal(d)), Some(r)) = (store.get(h as usize), decl_alias(k)) else { return false };
+    let i = *d as usize;
+    i < ds.len() && ds[i].name_module == MODULE_BASE && ds[i].params.len() != 0 && same(&ds[i].qual, r.qual) && match after_word(&ds[i].name, r.name) {
+        Some(t) => t.len() == 0 || t[0] == 123,
+        None => false,
+    }
+}
+
+/// The members of `xs` that print by an alias in rows `k` to `end` (`ss.decl_lates`).
+fn decl_lates(store: &[Node], ds: &[Decl], xs: &[u32], k: usize, end: usize) -> Vec<u32>
+    ensures { result ≡ ss.decl_lates store.now ds.now xs.now k end }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = k;
+    while i < end {
+        for &x in xs {
+            if by_decl(store, ds, i, x) {
+                out.push(x);
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 // ---- A union's members in print (#1590)
@@ -605,7 +752,7 @@ fn hits(store: &[Node], ds: &[Decl], xs: &[u32], a: usize) -> Vec<u32>
 fn lates(store: &[Node], ds: &[Decl], xs: &[u32]) -> Vec<u32>
     ensures { result ≡ ss.lates (ss.mark store.now ds.now) xs.now }
 {
-    let mut out: Vec<u32> = Vec::new();
+    let mut out = decl_lates(store, ds, xs, 0, WHOLE_ALIASES);
     let mut a: usize = 0;
     while a < ALIAS_WRAPPERS.len() {
         if alone(store, ds, xs, a) {
@@ -614,6 +761,7 @@ fn lates(store: &[Node], ds: &[Decl], xs: &[u32]) -> Vec<u32>
         }
         a += 1;
     }
+    out.append(&mut decl_lates(store, ds, xs, WHOLE_ALIASES, 11));
     out
 }
 

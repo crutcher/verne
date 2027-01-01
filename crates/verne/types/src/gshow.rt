@@ -15,12 +15,14 @@ use crate::gstore::{GArg, GNode, scoped, avoids, copy_arg, free_of, same_garg, s
 use crate::gnodes::{closed_id, free_id, is_all};
 use crate::nodes::{is_any, is_bottom};
 use crate::instances::{same_bits, same_syms};
+use crate::build_ids::MODULE_BASE;
+use crate::show::decl_named;
 use crate::show::{MAT_ALIASES, VEC_ALIASES, after_word, arrays, before_brace, order_rest, vecmat, without};
 use crate::show::{alias_name, family, fix_bytes, fixed_pos, mark, order_of, push_bits, push_name, push_symbol, push_syms, show_type, tail_len};
 use crate::builtins::{TYPENAME_FLAGS, ALIAS_FIX_COUNTS, ALIAS_FIX_KINDS, ALIAS_FIX_POSITIONS, ALIAS_FIX_STARTS, ALIAS_FIX_VALUES};
 use crate::builtins::{BOUND_TUPLE, ALIAS_WRAPPERS, TYPENAME_PARAM_COUNTS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS};
 use crate::builtins::{NO_SUPER, NO_WRAPPER_INDEX, TYPENAME_SUPER_COUNTS, TYPENAME_SUPER_DECLS, TYPENAME_SUPER_KINDS, TYPENAME_SUPER_STARTS, TYPENAME_SUPER_VALUES, TYPENAME_SUPER_WRAPPERS};
-use crate::builtins::TYPENAME_COUNT;
+use crate::builtins::{ANYTYPE, TYPENAME_COUNT};
 use crate::structs::TypeName;
 use crate::{at, typename_name, Decl, Node};
 use base::print::{print_int, push_decimal};
@@ -301,12 +303,23 @@ fn wrapper_at(nm: &[TypeName], store: &[Node], g: &[GNode], h: u32) -> bool
     }
 }
 
+/// Whether `h` is what Verne holds for the name `Type`, a `UnionAll` in Julia (`sh.is_kind_type`).
+fn is_kind_type(store: &[Node], g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sh.is_kind_type store.now g.now h }
+{
+    let Some(c) = closed_id(g, h) else { return false };
+    match store.get(c as usize) {
+        Some(Node::Nominal(d)) => *d == ANYTYPE,
+        _ => false,
+    }
+}
+
 /// A bound, in parentheses when it is a `UnionAll` that isn't a type name's wrapper (`sh.bound_shown`).
 fn bound_shown(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], h: u32, out: &mut Vec<u8>)
     requires { length g.now < 2 ^ 32 }
     ensures { out.new ≡ out.old ++ sh.bound_shown nm.now (λ k. sh.show_g nm.now f store.now ds.now g.now tv.now env.now k) store.now g.now h }
 {
-    if is_all(g, h) & !wrapper_at(nm, store, g, h) {
+    if (is_all(g, h) & !wrapper_at(nm, store, g, h)) | is_kind_type(store, g, h) {
         out.extend_from_slice(b"(");
         show_g(nm, f, store, ds, g, tv, env, h, out);
         out.extend_from_slice(b")");
@@ -1027,6 +1040,52 @@ fn galias_of(w: u32, xs: &[GArg]) -> Option<usize>
     None
 }
 
+/// Base's alias of a type that its text declares, which fixes the closed ones among `xs` as they are
+/// (`sh.declared_alias`, #2061): its name and the arguments it leaves free.
+fn declared_alias(nm: &[TypeName], store: &[Node], ds: &[Decl], g: &[GNode], w: u32, xs: &[GArg]) -> Option<(Vec<u8>, Vec<GArg>)>
+    ensures { result ≡ sh.declared_alias nm.now store.now ds.now g.now w xs.now }
+{
+    if (w as usize) < TYPENAME_COUNT {
+        return None;
+    }
+    let Some(t) = nm.get(w as usize - TYPENAME_COUNT) else { return None };
+    if t.home != MODULE_BASE {
+        return None;
+    }
+    let mut ts: Vec<Option<Vec<u8>>> = Vec::new();
+    for x in xs {
+        ts.push(closed_text(store, ds, g, x));
+    }
+    let Some((name, qual, i, j)) = decl_named(0, t.home, &t.name, &ts) else { return None };
+    let mut out = qual;
+    out.extend_from_slice(&name);
+    let mut ys: Vec<GArg> = Vec::new();
+    let mut k: usize = 0;
+    while k < xs.len() {
+        if (k != i) & (k != j) {
+            ys.push(copy_arg(&xs[k]));
+        }
+        k += 1;
+    }
+    Some((out, ys))
+}
+
+/// A number's or a closed type's text (`sh.closed_text`).
+fn closed_text(store: &[Node], ds: &[Decl], g: &[GNode], x: &GArg) -> Option<Vec<u8>>
+    ensures { result ≡ sh.closed_text store.now ds.now g.now x.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    match x {
+        GArg::GInt(v) => print_int(&mut out, *v),
+        GArg::GTy(h) => match g.get(*h as usize) {
+            Some(GNode::Closed(c)) => show_type(store, ds, *c, &mut out),
+            _ => return None,
+        },
+        _ => return None,
+    }
+    Some(out)
+}
+
 /// The arguments that alias `a` leaves free (`sh.args_without`).
 fn args_without(xs: &[GArg], a: usize) -> Vec<GArg>
     ensures { result ≡ sh.args_without a xs.now }
@@ -1321,6 +1380,11 @@ fn run_g(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv
                 dt_g(nm, f, store, ds, g, tv, env, &fs, ws, &full, &g[i], &name, &ys, true, out);
             }
             None => {
+                if let Some((name, ys)) = declared_alias(nm, store, ds, g, *w, xs) {
+                    let fs = frees_of(g, tv, &ys);
+                    dt_g(nm, f, store, ds, g, tv, env, &fs, ws, &full, &g[i], &name, &ys, true, out);
+                    return;
+                }
                 let name = typename_shown(nm, *w as usize);
                 if whole(nm, g, ws, *w, xs) {
                     out.extend_from_slice(&name);
@@ -1336,11 +1400,13 @@ fn run_g(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv
             dt_g(nm, f, store, ds, g, tv, env, &fs, ws, &full, &g[i], b"Type", &xs, false, out);
         }
         _ => {
-            if whole_pair(store, g, ws, b) {
+            if let Some(x) = whole_pair(g, b) {
                 let mut t: Vec<u8> = Vec::new();
                 show_g(nm, f, store, ds, g, tv, &full, b, &mut t);
                 if let None = after_word(&t, b"Union") {
-                    out.extend_from_slice(&before_brace(&t));
+                    let ys: Vec<GArg> = vec![x];
+                    let fs = frees_of(g, tv, &ys);
+                    dt_g(nm, f, store, ds, g, tv, env, &fs, ws, &full, &g[i], &before_brace(&t), &ys, true, out);
                     return;
                 }
             }
@@ -1625,29 +1691,47 @@ fn gpaired(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode], 
     gpaired(nm, f, store, ds, g, tv, env, xs, k + 1)
 }
 
-/// Whether the union at `b`, under one binder `ws` without bounds, is of matrices and vectors of that binder's variable
-/// (`sh.whole_pair`): then the two print as `VecOrMat` alone.
-fn whole_pair(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], b: u32) -> bool
-    ensures { result ≡ sh.whole_pair store.now g.now ws.now b }
+/// The element type that the two members of the union at `b` share, a matrix and a vector of one kind
+/// (`sh.whole_pair`): then the two print as `VecOrMat` of it, with the binders' run as an alias has it.
+fn whole_pair(g: &[GNode], b: u32) -> Option<GArg>
+    ensures { result ≡ sh.whole_pair g.now b }
 {
-    let i = b as usize;
-    if (ws.len() != 1) | (i >= g.len()) {
-        return false;
+    let Some(GNode::GUnion(xs)) = g.get(b as usize) else { return None };
+    if xs.len() != 2 || !twin_arrays(g, xs[0], xs[1]) {
+        return None;
     }
-    let Some(l) = closed_id(g, ws[0].1) else { return false };
-    let Some(u) = closed_id(g, ws[0].2) else { return false };
-    if !(is_bottom(store, l) & is_any(store, u)) {
-        return false;
+    match &g[xs[0] as usize] {
+        GNode::App(_, ys) => Some(copy_arg(&ys[0])),
+        _ => None,
     }
-    match &g[i] {
-        GNode::GUnion(xs) => {
-            if xs.len() != 2 {
-                return false;
+}
+
+/// Whether `a` and `b` are instances of one type name that share the first of their two parameters
+/// (`sh.twin_arrays`).
+fn twin_arrays(g: &[GNode], a: u32, b: u32) -> bool
+    ensures { result ≡ sh.twin_arrays g.now a b }
+{
+    let (Some(GNode::App(w, xs)), Some(GNode::App(v, ys))) = (g.get(a as usize), g.get(b as usize)) else { return false };
+    *w == *v && xs.len() == 2 && ys.len() == 2 && same_garg(&xs[0], &ys[0])
+}
+
+/// Whether a union's members leave open how Julia prints them (`sh.unsure_pair`, #2061): a matrix and a vector under a
+/// binder each, alike but for the number of dimensions. `Union{Int, VecOrMat{<:Integer}}` and
+/// `Union{Int, Matrix{<:Integer}, Vector{<:Integer}}` are one type with two texts.
+pub fn unsure_pair(store: &[Node], g: &[GNode], xs: &[u32]) -> bool
+    ensures { result ≡ sh.unsure_pair store.now g.now xs.now }
+{
+    for &x in xs {
+        for &y in xs {
+            if x != y {
+                let (Some(GNode::All(_, l, u, a)), Some(GNode::All(_, m, v, b))) = (g.get(x as usize), g.get(y as usize)) else { continue };
+                if *l == *m && *u == *v && twin_arrays(g, *a, *b) && !(closed_bottom(store, g, *l) && closed_any(store, g, *u) && of_var(g, *a)) {
+                    return true;
+                }
             }
-            of_var(g, xs[0]) & of_var(g, xs[1])
         }
-        _ => false,
     }
+    false
 }
 
 /// Whether `h` is an instance whose first parameter is the innermost binder's variable (`sh.of_var`).

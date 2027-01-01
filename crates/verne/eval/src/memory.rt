@@ -824,6 +824,50 @@ fn array_at<'a>(ds: &[Decl], h: &'a [Cell], c: u32) -> Option<(usize, usize, &'a
     Some((mc as usize, k as usize, ns))
 }
 
+/// The `n` elements of a memory's cell from `k` on, of type `t`, as a splat reads them (`spec.taken`): one never
+/// set is an UndefRefError, and refused (R4903) where its type holds no reference.
+fn taken(t: &Param, c: usize, k: usize, n: usize, ds: &Defs, h: &[Cell]) -> Result<Vec<Value>, Exception> {
+    let mut out: Vec<Value> = Vec::new();
+    if c >= h.len() {
+        return Err(Exception::Unsupported);
+    }
+    let mut j: usize = 0;
+    while j < n {
+        if k + j >= h[c].fields.len() {
+            return Err(Exception::Unsupported);
+        }
+        match &h[c].fields[k + j] {
+            Value::Undef => {
+                if boxed(&ds.store, &ds.decls, t) {
+                    return Err(Exception::UndefRef);
+                }
+                return Err(Exception::Refused(4903));
+            }
+            v => out.push(v.clone()),
+        }
+        j += 1;
+    }
+    Ok(out)
+}
+
+/// What splatting an array or a memory gives (`spec.elements`), read at once as `jl_f__apply_iterate` does, which
+/// calls no `iterate` for them; None for any other value.
+pub fn elements(v: &Value, ds: &Defs, h: &[Cell]) -> Option<Result<Vec<Value>, Exception>> {
+    let Value::Ref(d, c, _) = v else { return None };
+    let w = wrapper_of(&ds.decls, *d);
+    if w == TYPENAME_GENERICMEMORY {
+        let Some(t) = elem_type(&ds.decls, *d) else { return None };
+        return Some(taken(&t, *c as usize, 0, mem_length(h, *c) as usize, ds, h));
+    }
+    if w != TYPENAME_ARRAY {
+        return None;
+    }
+    let Some(t) = array_elem(&ds.decls, *d) else { return None };
+    let Some((mc, k, ns)) = array_at(&ds.decls, h, *c) else { return None };
+    let Some(n) = size_product(ns) else { return None };
+    Some(taken(&t, mc, k, n as usize, ds, h))
+}
+
 /// The number of elements of an array of sizes `ns` (`spec.size_product`).
 fn size_product(ns: &[Value]) -> Option<u64> {
     let mut n: u64 = 1;
@@ -832,60 +876,6 @@ fn size_product(ns: &[Value]) -> Option<u64> {
         n = n.wrapping_mul(*k);
     }
     Some(n)
-}
-
-/// `a == b` of two arrays of one type whose elements are `BitInteger`s (`spec.ints_equal`, #2061). It stands in
-/// for Base's two methods, `==(a::Arr, b::Arr) where {Arr <: BitIntegerArray}` and `… BitIntegerArray{1}` (`base/array.jl:2197`
-/// and 2214), which compare the sizes and then the memory's bytes with `memcmp`: true where the sizes are
-/// equal and every two elements have equal bits, which for these types is `all(i -> a[i] == b[i], eachindex(a))`, as
-/// the method for any two `AbstractArray`s answers by `axes` and `zip`. It goes when Verne runs those methods' own text. An element never set
-/// is refused (R4903). None for any other values.
-pub fn ints_equal(vs: &[Value], ds: &[Decl], h: &[Cell]) -> Option<Outcome> {
-    if vs.len() != 2 {
-        return None;
-    }
-    let (Value::Ref(d, a, _), Value::Ref(e, b, _)) = (&vs[0], &vs[1]) else { return None };
-    if (*d != *e) | (wrapper_of(ds, *d) != TYPENAME_ARRAY) {
-        return None;
-    }
-    let Some(Param::Declared(t)) = array_elem(ds, *d) else { return None };
-    if !bit_integer(t) {
-        return None;
-    }
-    let Some((ma, ka, na)) = array_at(ds, h, *a) else { return None };
-    let Some((mb, kb, nb)) = array_at(ds, h, *b) else { return None };
-    if na.len() != nb.len() {
-        return None;
-    }
-    let mut i: usize = 0;
-    while i < na.len() {
-        let (Value::Int(x), Value::Int(y)) = (&na[i], &nb[i]) else { return None };
-        if *x != *y {
-            return Some(Outcome::Ok(Value::Bool(false)));
-        }
-        i += 1;
-    }
-    let Some(n) = size_product(na) else { return None };
-    if (ma >= h.len()) | (mb >= h.len()) {
-        return None;
-    }
-    let mut same = true;
-    let mut j: usize = 0;
-    while j < n as usize {
-        if (ka + j >= h[ma].fields.len()) | (kb + j >= h[mb].fields.len()) {
-            return None;
-        }
-        match (int_word(&h[ma].fields[ka + j]), int_word(&h[mb].fields[kb + j])) {
-            (Some(x), Some(y)) => {
-                if (x.0 != y.0) | (x.1 != y.1) {
-                    same = false;
-                }
-            }
-            _ => return Some(Outcome::Thrown(Exception::Refused(4903))),
-        }
-        j += 1;
-    }
-    Some(Outcome::Ok(Value::Bool(same)))
 }
 
 // ---- An array in an error's report
@@ -937,6 +927,83 @@ pub fn bounds_view(e: Exception, ds: &[Decl], h: &[Cell]) -> Exception {
     match e {
         Exception::BoundsError(v, ks) => Exception::BoundsError(summed(v, ds, h), ks),
         other => other,
+    }
+}
+
+/// Whether `n` ends in `t` (`spec.ends_in`).
+fn ends_in(n: &[u8], t: &[u8]) -> bool {
+    t.len() <= n.len() && same(&n[n.len() - t.len()..], t)
+}
+
+/// `pre`, then the text of the string `v` (`spec.message_text`); none for another value.
+fn message_text(pre: &[u8], v: &Value) -> Option<Vec<u8>> {
+    match v {
+        Value::Str(m) => {
+            let mut out = pre.to_vec();
+            out.extend_from_slice(m);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// What `showerror` writes for an instance of Base's type `n` with the fields `fs` (`spec.error_text`,
+/// errorshow.jl:165-175); none where its method isn't held.
+fn error_text(n: &[u8], fs: &[Value]) -> Option<Vec<u8>> {
+    if fs.len() != 1 {
+        return None;
+    }
+    if same(n, b"KeyError") {
+        let mut out = b"KeyError: key ".to_vec();
+        builtins::show_value(&mut out, &fs[0]);
+        out.extend_from_slice(b" not found");
+        return Some(out);
+    }
+    if same(n, b"DimensionMismatch") {
+        return message_text(b"DimensionMismatch: ", &fs[0]);
+    }
+    if same(n, b"AssertionError") {
+        return message_text(b"AssertionError: ", &fs[0]);
+    }
+    if same(n, b"MissingException") {
+        return message_text(b"MissingException: ", &fs[0]);
+    }
+    match &fs[0] {
+        Value::Symbol(x) => if same(n, b"UndefKeywordError") {
+            let mut out = b"UndefKeywordError: keyword argument `".to_vec();
+            out.extend_from_slice(x);
+            out.extend_from_slice(b"` not assigned");
+            Some(out)
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+/// An uncaught error of one of Base's own types as its report has it (`spec.error_view`, #2061): the text of
+/// its `showerror`, or refused (R4609) where that method isn't held. Any other exception as it is.
+pub fn error_view(ss: &[Seal], e: Exception) -> Exception {
+    let text = match &e {
+        Exception::Thrown(v) => match &**v {
+            Value::Instance(d, n, t) => {
+                if crate::process::bases_decl(ss, *d as usize) & (ends_in(n, b"Error") | ends_in(n, b"Exception")) {
+                    match &**t {
+                        Value::Tuple(fs) => Some(error_text(n, fs)),
+                        _ => Some(None),
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    match text {
+        None => e,
+        Some(None) => Exception::Refused(4609),
+        Some(Some(m)) => Exception::ErrorException(m),
     }
 }
 

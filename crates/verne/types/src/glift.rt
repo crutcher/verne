@@ -344,6 +344,229 @@ pub fn split(store: &[Node], g: &[GNode], cs: &Option<Vec<u32>>, b: u32) -> Opti
     Some((g2, bs))
 }
 
+// ---- A left side with a union in it
+
+/// The members of a union `h`, open or closed, under its own binders, each member under them (`slf.each_member`).
+fn each_member(f: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<Vec<u32>> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    match crate::gstore::copy_node(&g[i]) {
+        GNode::GUnion(xs) => Some(xs),
+        GNode::Closed(c) => match store.get(c as usize) {
+            Some(Node::Union(xs)) => {
+                let mut out: Vec<u32> = Vec::new();
+                for x in xs {
+                    out.push(put_g(g, GNode::Closed(*x))?);
+                }
+                Some(out)
+            }
+            _ => None,
+        },
+        GNode::All(x, l, u, b) => {
+            let was = crate::gsets::diagonal(g, b);
+            let mut out: Vec<u32> = Vec::new();
+            for y in each_member(f - 1, store, g, b)? {
+                if crate::gsets::diagonal(g, y) != was {
+                    return None;
+                }
+                out.push(put_g(g, GNode::All(x.to_vec(), l, u, y))?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// The signature `h` once for each member of the bound of its first binder that has a union for one, that member the
+/// bound (`slf.bound_members`), with whether the binder stands only at covariant places and whether at two of them.
+/// Each holds no more than `h` does; together they hold all of it where the binder's value is a concrete type.
+fn bound_members(f: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<(Vec<u32>, bool, bool)> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    let GNode::All(x, l, u, b) = crate::gstore::copy_node(&g[i]) else { return None };
+    if from_bottom(store, g, l) {
+        if let Some(us) = each_member(f - 1, store, g, u) {
+            let (c, inv) = crate::gsets::occurs(g.len(), g, b, 0, false);
+            let mut out: Vec<u32> = Vec::new();
+            for y in us {
+                out.push(put_g(g, GNode::All(x.to_vec(), l, y, b))?);
+            }
+            return Some((out, inv == 0, c > 1));
+        }
+    }
+    let (bs, cov, twice) = bound_members(f - 1, store, g, b)?;
+    let mut out: Vec<u32> = Vec::new();
+    for y in bs {
+        out.push(put_g(g, GNode::All(x.to_vec(), l, u, y))?);
+    }
+    Some((out, cov, twice))
+}
+
+/// The open store `g` with such signatures for `b` (`slf.by_bounds`).
+pub fn by_bounds(store: &[Node], g: &[GNode], b: u32) -> Option<(Vec<GNode>, Vec<u32>, bool, bool)> {
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let (bs, cov, twice) = bound_members(n, store, &mut g2, b)?;
+    Some((g2, bs, cov, twice))
+}
+
+/// The open store `g` with the members of a union `h` under its own binders (`slf.union_members`).
+pub fn union_members(store: &[Node], g: &[GNode], h: u32) -> Option<(Vec<GNode>, Vec<u32>)> {
+    if !is_union(g.len(), store, g, h) {
+        return None;
+    }
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let xs = each_member(n, store, &mut g2, h)?;
+    Some((g2, xs))
+}
+
+/// Whether `h`, under any binders, is a union (`slf.is_union`).
+fn is_union(f: usize, store: &[Node], g: &[GNode], h: u32) -> bool {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return false;
+    }
+    match &g[i] {
+        GNode::GUnion(_) => true,
+        GNode::Closed(c) => match store.get(*c as usize) {
+            Some(Node::Union(_)) => true,
+            _ => false,
+        },
+        GNode::All(_, _, _, b) => is_union(f - 1, store, g, *b),
+        _ => false,
+    }
+}
+
+/// The signature `h` with each argument that is one of its binders' variables replaced by that binder's upper bound
+/// (`slf.bounds_for`): it holds all that `h` does. `us` are the bounds of the binders passed, the outermost first. None
+/// where nothing is replaced.
+fn raised_in(f: usize, g: &mut Vec<GNode>, us: &[u32], h: u32) -> Option<u32> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    match crate::gstore::copy_node(&g[i]) {
+        GNode::All(x, l, u, b) => {
+            let mut vs = us.to_vec();
+            vs.push(u);
+            let b2 = raised_in(f - 1, g, &vs, b)?;
+            put_g(g, GNode::All(x.to_vec(), l, u, b2))
+        }
+        GNode::GTuple(xs) => {
+            let ys = raised_args(g, us, &xs)?;
+            put_g(g, GNode::GTuple(ys))
+        }
+        GNode::GVararg(xs, t) => {
+            let ys = raised_args(g, us, &xs)?;
+            put_g(g, GNode::GVararg(ys, t))
+        }
+        _ => None,
+    }
+}
+
+/// `raised_in` of the arguments `xs` (`slf.raised_args`).
+fn raised_args(g: &[GNode], us: &[u32], xs: &[u32]) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut any = false;
+    for &x in xs {
+        let k = match g.get(x as usize) {
+            Some(GNode::BVar(k)) => *k as usize,
+            _ => us.len(),
+        };
+        if (k < us.len()) && scoped(g, us[us.len() - 1 - k], 0) {
+            any = true;
+            out.push(us[us.len() - 1 - k]);
+        } else {
+            out.push(x);
+        }
+    }
+    if any { Some(out) } else { None }
+}
+
+/// The open store `g` with the left side `a` so (`slf.bounds_for`).
+pub fn bounds_for(g: &[GNode], a: u32) -> Option<(Vec<GNode>, u32)> {
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let a2 = raised_in(n, &mut g2, &[], a)?;
+    Some((g2, a2))
+}
+
+/// Signatures that together hold just what `h` holds, each with less of a union in it (`slf.lefts`): one for each
+/// member of `h` itself, or of its first argument that is a union; or for each member of the bound of a diagonal
+/// binder, whose value is a concrete type and so below one member; or, for a binder that only one argument is, the
+/// bound in its place. None where a binder would be diagonal in one and isn't in the other, and where no union is.
+fn lefts_in(f: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<Vec<u32>> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    let (xs, rest) = match crate::gstore::copy_node(&g[i]) {
+        GNode::GTuple(xs) => (xs, None),
+        GNode::GVararg(xs, t) => (xs, Some(t)),
+        GNode::All(x, l, u, b) => {
+            let was = crate::gsets::diagonal(g, b);
+            if let Some(ys) = lefts_in(f - 1, store, g, b) {
+                let mut out: Vec<u32> = Vec::new();
+                for y in ys {
+                    if crate::gsets::diagonal(g, y) != was {
+                        return None;
+                    }
+                    out.push(put_g(g, GNode::All(x.to_vec(), l, u, y))?);
+                }
+                return Some(out);
+            }
+            if !from_bottom(store, g, l) {
+                return None;
+            }
+            let us = each_member(f - 1, store, g, u)?;
+            if was {
+                let mut out: Vec<u32> = Vec::new();
+                for y in us {
+                    out.push(put_g(g, GNode::All(x.to_vec(), l, y, b))?);
+                }
+                return Some(out);
+            }
+            let (c, inv) = crate::gsets::occurs(g.len(), g, b, 0, false);
+            if (c != 1) | (inv > 0) | !scoped(g, u, 0) {
+                return None;
+            }
+            let mut out: Vec<u32> = Vec::new();
+            out.push(open_body(g, b, u)?);
+            return Some(out);
+        }
+        _ => return each_member(f, store, g, h),
+    };
+    let mut k: usize = 0;
+    while k < xs.len() {
+        if let Some(ys) = each_member(f, store, g, xs[k]) {
+            let mut out: Vec<u32> = Vec::new();
+            for y in ys {
+                let zs = put_at(&xs, k, y);
+                out.push(match rest {
+                    Some(t) => put_g(g, GNode::GVararg(zs, t))?,
+                    None => put_g(g, GNode::GTuple(zs))?,
+                });
+            }
+            return Some(out);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The open store `g` with such signatures for the left side `a` (`slf.lefts`).
+pub fn lefts(store: &[Node], g: &[GNode], a: u32) -> Option<(Vec<GNode>, Vec<u32>)> {
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let out = lefts_in(n, store, &mut g2, a)?;
+    Some((g2, out))
+}
+
 // ---- An open type name below the one that a signature names
 
 /// The type name `w` applied to `args`, as its supertype: that type name and its arguments, from the table of the builtin

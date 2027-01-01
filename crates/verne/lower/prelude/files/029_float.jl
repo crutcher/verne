@@ -199,6 +199,12 @@ _precision(x, base::Integer) = _precision_in_base(_precision_with_base_2(x), bas
 #@ base/float.jl:805-805
 _precision(::Type{T}, base::Integer) where {T} = _precision_in_base(_precision_with_base_2(T), base)
 
+#@ base/float.jl:806-806
+precision(::Type{T}; base::Integer=2) where {T<:AbstractFloat} = _precision(T, base)
+
+#@ base/float.jl:807-807
+precision(::T; base::Integer=2) where {T<:AbstractFloat} = precision(T; base)
+
 #@ base/float.jl:808-808
 precision(::Type{Union{}}, slurp...; kwargs...) = throw(MethodError(precision, (Union{}, slurp...)))
 
@@ -318,15 +324,6 @@ end
 #@ base/float.jl:882-932 made 915
 function round(::Type{Int32}, x::Float32, ::RoundingMode{:ToZero})
     if -2.1474836f9 <= x && x < 2.1474836f9
-        return unsafe_trunc(Int32, x)
-    else
-        throw(InexactError(:round, Int32, x, RoundToZero))
-    end
-end
-
-#@ base/float.jl:882-932 made 889
-function round(::Type{Int32}, x::Float64, ::RoundingMode{:ToZero})
-    if -2.147483649e9 < x < 2.147483648e9
         return unsafe_trunc(Int32, x)
     else
         throw(InexactError(:round, Int32, x, RoundToZero))

@@ -1418,6 +1418,13 @@ fn decl_qual(f: &[u8], p: &Process) -> Vec<u8>
     if (p.current == 1) & crate::base_names::is_base_export(f) {
         return Vec::new();
     }
+    if p.current == 1 {
+        if let Some(m) = crate::apart_names::home_of(f) {
+            let mut out = types::order::sys_module_name(m as usize);
+            out.push(46);
+            return out;
+        }
+    }
     crate::process::cur_qual(p)
 }
 
@@ -1486,7 +1493,7 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
                 return Stepped::Fail(Exception::Refused(1510));
             }
             define::declare(&mut m.process.store.defs, f, &dq);
-            let mut shown = copy_bytes(&q);
+            let mut shown = copy_bytes(if dq.len() == 0 { &q } else { &dq });
             print::append(&mut shown, f);
             crate::process::cur_define_const(&mut m.process, f, Value::Function(n as u32, shown));
             Stepped::Done(Control::Next)
@@ -2374,7 +2381,7 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
 {
     let Some(c) = typed_callee(vs, store::defs_of(&m.process)) else {
         let base = !crate::process::sealed(store::seals_of(&m.process));
-        return match open_callee(vs, base, store::defs_of(&m.process)) {
+        return match open_callee(vs, base, store::seals_of(&m.process), store::defs_of(&m.process)) {
             Some(h) => define_gvals(Exception::Refused(1521), h, vs, &Vec::new(), b, va, m),
             None => Stepped::Fail(Exception::Unsupported),
         };
@@ -2385,18 +2392,34 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     define_vals(Exception::Unsupported, c, rest, b, va, m)
 }
 
+/// Whether open type `h` is `Type{T}` of a static parameter whose upper bound is a type that the program
+/// declares (`spec.bound_own`, #2061): its methods can't change what Base's own calls find.
+fn bound_own(ss: &[Seal], defs: &Defs, h: u32) -> bool {
+    let Some(u) = crate::params::bound_callee(defs, h) else { return false };
+    match types::gnodes::closed_id(&defs.g, u) {
+        Some(c) => match defs.store.get(c as usize) {
+            Some(Node::Nominal(d)) => program_decl(*d as u64) && !crate::process::bases_decl(ss, *d as usize),
+            _ => false,
+        },
+        None => match crate::params::applied_name(defs, u) {
+            Some(k) => !crate::process::bases_name(ss, k),
+            None => false,
+        },
+    }
+}
+
 /// The open type a method's callee has, where the first value is a program's own open type
 /// (`spec.open_callee`, #1236): a closure's parametric type's wrapper (`var"#h#h##0"`, #1851), or
 /// `Type{P{T}} where T` of a parametric struct, its inner constructor's. In Base's own source (`base`), also
 /// that of a builtin type name's constructor, as `Type{Array{T, 1}} where T` (#2061).
-fn open_callee(vs: &[Value], base: bool, defs: &Defs) -> Option<u32>
+fn open_callee(vs: &[Value], base: bool, ss: &[Seal], defs: &Defs) -> Option<u32>
 {
     let Some((first, _)) = vs.split_first() else {
         return None
     };
     match first {
         Value::Type(TyRef::TyG(h, _, _), _) => {
-            if crate::params::own_callee(&defs.g, *h) || (base && crate::params::base_callee(&defs.g, *h)) { Some(*h) } else { None }
+            if crate::params::own_callee(&defs.g, *h) || (base && crate::params::base_callee(&defs.g, *h)) || bound_own(ss, defs, *h) { Some(*h) } else { None }
         }
         _ => None,
     }
@@ -2445,7 +2468,7 @@ fn define_wtyped(vs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut Machine
 {
     let Some(c) = typed_callee(vs, store::defs_of(&m.process)) else {
         let base = !crate::process::sealed(store::seals_of(&m.process));
-        return match open_callee(vs, base, store::defs_of(&m.process)) {
+        return match open_callee(vs, base, store::seals_of(&m.process), store::defs_of(&m.process)) {
             Some(h) => define_gvals(Exception::Refused(1505), h, vs, ws, b, va, m),
             None => Stepped::Fail(Exception::Refused(1515)),
         };
@@ -3817,7 +3840,7 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) 
 {
     // A program's value inside a tuple or a named tuple, compared (#2992).
     if eq_inside(store::seals_of(&m.process), store::defs_of(&m.process), n, vs) {
-        return SValued::Fail(Exception::Refused(1517));
+        return deferred(n, vs, Exception::Refused(1517), m, bodies);
     }
     // No method of rc1's for a `closed` function on the program's own values (#2082).
     if closed(n) && all_owned(&store::defs_of(&m.process).decls, vs) && !any_base(store::seals_of(&m.process), vs) {
@@ -3930,16 +3953,6 @@ fn array_call(n: &[u8], vs: &[Value], ds: &[Decl]) -> bool {
     crate::arrays::base_op(o) && crate::arrays::containers_in(ds, vs)
 }
 
-/// Whether dispatch's answer is anything but a method of Base's source or none (`spec.own_method`, #2061).
-fn own_method(found: &Option<Dispatched>, m: &Machine) -> bool {
-    match found {
-        Some(Dispatched::Runs(k)) => !base_entry(store::seals_of(&m.process), store::defs_of(&m.process), *k),
-        Some(Dispatched::NoMethod) => false,
-        None => false,
-        _ => true,
-    }
-}
-
 /// Such a call (`spec.s_array`, #2061): the method dispatch finds, in Base's source or the program's. Where
 /// it finds none Julia may have one that the prelude doesn't hold: refused (R4900), never a `MethodError`.
 fn s_array(n: &[u8], fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued {
@@ -3948,14 +3961,6 @@ fn s_array(n: &[u8], fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<
         _ => 0,
     };
     let found = probe(fv, vs, m);
-    if crate::ops::is_eq(crate::ops::op_of(n)) && !own_method(&found, m) {
-        if let Some(r) = crate::memory::ints_equal(vs, &store::defs_of(&m.process).decls, store::heap_of(&m.process)) {
-            return match r {
-                Outcome::Ok(v) => ready(Valued::Done(v)),
-                Outcome::Thrown(e) => SValued::Fail(e),
-            };
-        }
-    }
     match found {
         Some(Dispatched::Runs(_)) => s_apply(dl, fv, vs, m, bodies),
         Some(Dispatched::GaveUp) => SValued::Fail(Exception::Refused(1581)),
@@ -4110,10 +4115,16 @@ fn once(v: &Value) -> bool
     }
 }
 
-/// The values a splatted argument gives (`spec.splat_v`, #2084).
-fn splat_v(v: &Value) -> Values
-    ensures { result ≡ spec.splat_v v.now }
+/// The values a splatted argument gives (`spec.splat_v`, #2084), an array's read from the heap.
+fn splat_v(v: &Value, ds: &Defs, h: &[Cell]) -> Values
+    ensures { result ≡ spec.splat_v ds.now h.now v.now }
 {
+    if let Some(r) = crate::memory::elements(v, ds, h) {
+        return match r {
+            Ok(xs) => Values::Done(xs),
+            Err(e) => Values::Fail(e),
+        };
+    }
     match v {
         Value::Tuple(xs) => Values::Done(xs.clone()),
         Value::Nothing => {
@@ -4134,15 +4145,15 @@ fn splat_v(v: &Value) -> Values
 }
 
 /// Each argument's values in order (`spec.splats`, #2084).
-fn splats(cs: &[Value]) -> Values
-    ensures { result ≡ spec.splats cs.now }
+fn splats(cs: &[Value], ds: &Defs, h: &[Cell]) -> Values
+    ensures { result ≡ spec.splats ds.now h.now cs.now }
 {
     if cs.len() == 0 {
         return Values::Done(Vec::new());
     }
-    let (h, t) = cs.split_at(1);
-    match splat_v(&h[0]) {
-        Values::Done(mut xs) => match splats(t) {
+    let (x, t) = cs.split_at(1);
+    match splat_v(&x[0], ds, h) {
+        Values::Done(mut xs) => match splats(t, ds, h) {
             Values::Done(mut ys) => {
                 xs.append(&mut ys);
                 Values::Done(xs)
@@ -4183,7 +4194,7 @@ fn s_splat_args(ci: &Code, args: &[Operand], m: &Machine) -> Values
     ensures { (spec.s_splat_args ci.now args.now m.now).1 ≡ m.now }
 {
     match reads(ci, args, m) {
-        Values::Done(cs) => splats(&cs),
+        Values::Done(cs) => splats(&cs, store::defs_of(&m.process), store::heap_of(&m.process)),
         Values::Fail(e) => Values::Fail(e),
     }
 }

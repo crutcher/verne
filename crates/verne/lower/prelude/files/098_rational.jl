@@ -1,8 +1,283 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/rational.jl:324-324
+rationalize(::Type{T}, x::Rational; tol::Real = eps(float(x))) where {T<:Integer} = rationalize(T, x, tol)
+
+#@ base/rational.jl:325-325
+rationalize(x::Rational{T}; kvs...) where {T<:Integer} = rationalize(T, x; kvs...)
+
+#@ base/rational.jl:326-333
+function rationalize(::Type{T}, x::Rational, tol::Real) where {T<:Integer}
+    T<:Unsigned && x < 0 && __throw_negate_unsigned()
+    if !hastypemax(T) || (typemin(T) ≤ x.num ≤ typemax(T) && x.den ≤ typemax(T))
+        return Rational{T}(x)
+    end
+    isfinite(float(x)) && tol ≥ eps(float(x))/2 || throw(InexactError(:rationalize, Rational{T}, x))
+    return rationalize(T, float(x), tol)
+end
+
+#@ base/rational.jl:334-334
+rationalize(x::Integer; kvs...) = Rational(x)
+
+#@ base/rational.jl:335-342
+function rationalize(::Type{T}, x::Integer; kvs...) where {T<:Integer}
+    T<:Unsigned && x < 0 && __throw_negate_unsigned()
+    if Base.hastypemax(T) # BigInt doesn't
+        x < typemin(T) && return unsafe_rational(-one(T), zero(T))
+        x > typemax(T) && return unsafe_rational(one(T), zero(T))
+    end
+    return Rational{T}(x)
+end
+
+#@ base/rational.jl:343-343
+rationalize(::Type{Union{}}, slurp...; kwargs...) = throw(MethodError(rationalize, (Union{}, slurp...)))
+
+#@ base/rational.jl:360-360
+numerator(x::Union{Integer,Complex{<:Integer}}) = x
+
+#@ base/rational.jl:361-361
+numerator(x::Rational) = x.num
+
+#@ base/rational.jl:362-367
+function numerator(z::Complex{<:Rational})
+    den = denominator(z)
+    reim = (real(z), imag(z))
+    result = checked_mul.(numerator.(reim), div.(den, denominator.(reim)))
+    complex(result...)
+end
+
+#@ base/rational.jl:383-383
+denominator(x::Union{Integer,Complex{<:Integer}}) = one(x)
+
+#@ base/rational.jl:384-384
+denominator(x::Rational) = x.den
+
+#@ base/rational.jl:385-385
+denominator(z::Complex{<:Rational}) = lcm(denominator(real(z)), denominator(imag(z)))
+
+#@ base/rational.jl:387-387
+sign(x::Rational) = oftype(x, sign(x.num))
+
+#@ base/rational.jl:388-388
+signbit(x::Rational) = signbit(x.num)
+
+#@ base/rational.jl:390-390
+abs(x::Rational) = unsafe_rational(checked_abs(x.num), x.den)
+
+#@ base/rational.jl:392-392
+typemin(::Type{Rational{T}}) where {T<:Signed} = unsafe_rational(T, -one(T), zero(T))
+
+#@ base/rational.jl:393-393
+typemin(::Type{Rational{T}}) where {T<:Integer} = unsafe_rational(T, zero(T), one(T))
+
+#@ base/rational.jl:394-394
+typemax(::Type{Rational{T}}) where {T<:Integer} = unsafe_rational(T, one(T), zero(T))
+
+#@ base/rational.jl:396-396
+isinteger(x::Rational) = x.den == 1
+
+#@ base/rational.jl:397-397
+ispow2(x::Rational) = ispow2(x.num) & ispow2(x.den)
+
+#@ base/rational.jl:399-399
++(x::Rational) = unsafe_rational(+x.num, x.den)
+
+#@ base/rational.jl:400-400
+-(x::Rational) = unsafe_rational(-x.num, x.den)
+
+#@ base/rational.jl:402-405
+function -(x::Rational{T}) where T<:BitSigned
+    x.num == typemin(T) && __throw_rational_numerator_typemin(T)
+    unsafe_rational(-x.num, x.den)
+end
+
+#@ base/rational.jl:406-406
+@noinline __throw_rational_numerator_typemin(T) = throw(OverflowError(LazyString("rational numerator is typemin(", T, ")")))
+
+#@ base/rational.jl:408-411
+function -(x::Rational{T}) where T<:Unsigned
+    x.num != zero(T) && __throw_negate_unsigned()
+    x
+end
+
+#@ base/rational.jl:413-413
+-%(x::Rational) = unsafe_rational(-%(x.num), x.den)
+
+#@ base/rational.jl:415-422
+function +(x::Rational, y::Rational)
+    xp, _ = promote(x, y)::NTuple{2,Rational}
+    if isinf(x) && x == y
+        return xp
+    end
+    xd, yd = divgcd(promote(x.den, y.den)...)
+    Rational(checked_add(checked_mul(x.num, yd), checked_mul(y.num, xd)), checked_mul(x.den, yd))
+end
+
+#@ base/rational.jl:424-431
+function +%(x::Rational, y::Rational)
+    xp, yp = promote(x, y)::NTuple{2,Rational}
+    if isinf(x) && x == y
+        return xp
+    end
+    xd, yd = divgcd(promote(x.den, y.den)...)
+    Rational(+%(*%(x.num,yd), *%(y.num,xd)), *%(x.den,yd))
+end
+
+#@ base/rational.jl:433-440
+function -(x::Rational, y::Rational)
+    xp, _ = promote(x, y)::NTuple{2,Rational}
+    if isinf(x) && isinf(y) && x != y
+        return xp
+    end
+    xd, yd = divgcd(promote(x.den, y.den)...)
+    Rational(checked_sub(checked_mul(x.num, yd), checked_mul(y.num, xd)), checked_mul(x.den, yd))
+end
+
+#@ base/rational.jl:442-449
+function -%(x::Rational, y::Rational)
+    xp, yp = promote(x, y)::NTuple{2,Rational}
+    if isinf(x) && isinf(y) && x != y
+        return xp
+    end
+    xd, yd = divgcd(promote(x.den, y.den)...)
+    Rational(-%(*%(x.num, yd), *%(y.num, xd)), *%(x.den, yd))
+end
+
+#@ base/rational.jl:451-458 made 453
+function rem(x::Rational, y::Rational)
+    (xd, yd) = divgcd(promote(x.den, y.den)...)
+    Rational(rem(checked_mul(x.num, yd), checked_mul(y.num, xd)), checked_mul(x.den, yd))
+end
+
+#@ base/rational.jl:451-458 made 453
+function mod(x::Rational, y::Rational)
+    (xd, yd) = divgcd(promote(x.den, y.den)...)
+    Rational(mod(checked_mul(x.num, yd), checked_mul(y.num, xd)), checked_mul(x.den, yd))
+end
+
+#@ base/rational.jl:460-466 made 462
+function +(x::Rational, y::Integer)
+    unsafe_rational(checked_add(x.num, checked_mul(x.den, y)), x.den)
+end
+
+#@ base/rational.jl:460-466 made 462
+function -(x::Rational, y::Integer)
+    unsafe_rational(checked_sub(x.num, checked_mul(x.den, y)), x.den)
+end
+
+#@ base/rational.jl:460-466 made 462
+function rem(x::Rational, y::Integer)
+    unsafe_rational(rem(x.num, checked_mul(x.den, y)), x.den)
+end
+
+#@ base/rational.jl:460-466 made 462
+function mod(x::Rational, y::Integer)
+    unsafe_rational(mod(x.num, checked_mul(x.den, y)), x.den)
+end
+
+#@ base/rational.jl:467-473 made 469
+function +(y::Integer, x::Rational)
+    unsafe_rational(checked_add(checked_mul(x.den, y), x.num), x.den)
+end
+
+#@ base/rational.jl:467-473 made 469
+function -(y::Integer, x::Rational)
+    unsafe_rational(checked_sub(checked_mul(x.den, y), x.num), x.den)
+end
+
+#@ base/rational.jl:474-480 made 476
+function rem(y::Integer, x::Rational)
+    Rational(rem(checked_mul(x.den, y), x.num), x.den)
+end
+
+#@ base/rational.jl:474-480 made 476
+function mod(y::Integer, x::Rational)
+    Rational(mod(checked_mul(x.den, y), x.num), x.den)
+end
+
+#@ base/rational.jl:482-486
+function *(x::Rational, y::Rational)
+    xn, yd = divgcd(promote(x.num, y.den)...)
+    xd, yn = divgcd(promote(x.den, y.num)...)
+    unsafe_rational(checked_mul(xn, yn), checked_mul(xd, yd))
+end
+
+#@ base/rational.jl:487-490
+function *(x::Rational, y::Integer)
+    xd, yn = divgcd(promote(x.den, y)...)
+    unsafe_rational(checked_mul(x.num, yn), xd)
+end
+
+#@ base/rational.jl:491-494
+function *(y::Integer, x::Rational)
+    yn, xd = divgcd(promote(y, x.den)...)
+    unsafe_rational(checked_mul(yn, x.num), xd)
+end
+
+#@ base/rational.jl:497-499
+function *(x::Bool, y::T)::promote_type(Bool,T) where T<:Rational
+    return ifelse(x, y, copysign(zero(y), y))
+end
+
+#@ base/rational.jl:500-500
+*(y::Rational, x::Bool) = x * y
+
+#@ base/rational.jl:501-501
+/(x::Rational, y::Union{Rational, Integer}) = x//y
+
+#@ base/rational.jl:502-502
+/(x::Integer, y::Rational) = x//y
+
+#@ base/rational.jl:503-503
+inv(x::Rational{T}) where {T} = checked_den(x.den, x.num)
+
+#@ base/rational.jl:505-505
+fma(x::Rational, y::Rational, z::Rational) = x*y+z
+
+#@ base/rational.jl:507-507
+==(x::Rational, y::Rational) = (x.den == y.den) & (x.num == y.num)
+
+#@ base/rational.jl:508-509
+<( x::Rational, y::Rational) = x.den == y.den ? x.num < y.num :
+                               widemul(x.num,y.den) < widemul(x.den,y.num)
+
+#@ base/rational.jl:510-511
+<=(x::Rational, y::Rational) = x.den == y.den ? x.num <= y.num :
+                               widemul(x.num,y.den) <= widemul(x.den,y.num)
+
+#@ base/rational.jl:514-514
+==(x::Rational, y::Integer ) = (x.den == 1) & (x.num == y)
+
+#@ base/rational.jl:515-515
+==(x::Integer , y::Rational) = y == x
+
+#@ base/rational.jl:516-516
+<( x::Rational, y::Integer ) = x.num < widemul(x.den,y)
+
+#@ base/rational.jl:517-517
+<( x::Integer , y::Rational) = widemul(x,y.den) < y.num
+
+#@ base/rational.jl:518-518
+<=(x::Rational, y::Integer ) = x.num <= widemul(x.den,y)
+
+#@ base/rational.jl:519-519
+<=(x::Integer , y::Rational) = widemul(x,y.den) <= y.num
+
+#@ base/rational.jl:521-527
+function ==(x::AbstractFloat, q::Rational)
+    if isfinite(x)
+        (count_ones(q.den) == 1) && (ldexp(x, top_set_bit(q.den-1)) == q.num)
+    else
+        x == q.num/q.den
+    end
+end
+
+#@ base/rational.jl:529-529
+==(q::Rational, x::AbstractFloat) = x == q
+
 #@ base/rational.jl:531-580 made 533
-function <=(x::Rational, y::AbstractFloat)
+function <(x::Rational, y::AbstractFloat)
     if isnan(x)
         return false
     end
@@ -22,9 +297,9 @@ function <=(x::Rational, y::AbstractFloat)
     (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
     (xs, ys) = (sign(xc), sign(yc))
     if xs != ys
-        return xs <= ys
+        return xs < ys
     elseif xs == 0
-        return xn <= yn
+        return xn < yn
     end
     (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
     if xb == yb
@@ -34,323 +309,12 @@ function <=(x::Rational, y::AbstractFloat)
         else
             yc = yc << (yp - xp)
         end
-        return xc <= yc
+        return xc < yc
     else
         return if xc > 0
-                xb <= yb
+                xb < yb
             else
-                yb <= xb
+                yb < xb
             end
     end
-end
-
-#@ base/rational.jl:531-580 made 533
-function <=(x::AbstractFloat, y::Rational)
-    if isnan(x)
-        return false
-    end
-    if isnan(y)
-        return false
-    end
-    (xn, xp, xd) = decompose(x)
-    (yn, yp, yd) = decompose(y)
-    if xd < 0
-        xn = -xn
-        xd = -xd
-    end
-    if yd < 0
-        yn = -yn
-        yd = -yd
-    end
-    (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
-    (xs, ys) = (sign(xc), sign(yc))
-    if xs != ys
-        return xs <= ys
-    elseif xs == 0
-        return xn <= yn
-    end
-    (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
-    if xb == yb
-        (xc, yc) = promote(xc, yc)
-        if xp > yp
-            xc = xc << (xp - yp)
-        else
-            yc = yc << (yp - xp)
-        end
-        return xc <= yc
-    else
-        return if xc > 0
-                xb <= yb
-            else
-                yb <= xb
-            end
-    end
-end
-
-#@ base/rational.jl:531-580 made 533
-function cmp(x::Rational, y::AbstractFloat)
-    if isnan(x)
-        return if isnan(y)
-                0
-            else
-                1
-            end
-    end
-    if isnan(y)
-        return -1
-    end
-    (xn, xp, xd) = decompose(x)
-    (yn, yp, yd) = decompose(y)
-    if xd < 0
-        xn = -xn
-        xd = -xd
-    end
-    if yd < 0
-        yn = -yn
-        yd = -yd
-    end
-    (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
-    (xs, ys) = (sign(xc), sign(yc))
-    if xs != ys
-        return cmp(xs, ys)
-    elseif xs == 0
-        return cmp(xn, yn)
-    end
-    (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
-    if xb == yb
-        (xc, yc) = promote(xc, yc)
-        if xp > yp
-            xc = xc << (xp - yp)
-        else
-            yc = yc << (yp - xp)
-        end
-        return cmp(xc, yc)
-    else
-        return if xc > 0
-                cmp(xb, yb)
-            else
-                cmp(yb, xb)
-            end
-    end
-end
-
-#@ base/rational.jl:531-580 made 533
-function cmp(x::AbstractFloat, y::Rational)
-    if isnan(x)
-        return if isnan(y)
-                0
-            else
-                1
-            end
-    end
-    if isnan(y)
-        return -1
-    end
-    (xn, xp, xd) = decompose(x)
-    (yn, yp, yd) = decompose(y)
-    if xd < 0
-        xn = -xn
-        xd = -xd
-    end
-    if yd < 0
-        yn = -yn
-        yd = -yd
-    end
-    (xc, yc) = (widemul(xn, yd), widemul(yn, xd))
-    (xs, ys) = (sign(xc), sign(yc))
-    if xs != ys
-        return cmp(xs, ys)
-    elseif xs == 0
-        return cmp(xn, yn)
-    end
-    (xb, yb) = (ndigits0z(xc, 2) + xp, ndigits0z(yc, 2) + yp)
-    if xb == yb
-        (xc, yc) = promote(xc, yc)
-        if xp > yp
-            xc = xc << (xp - yp)
-        else
-            yc = yc << (yp - xp)
-        end
-        return cmp(xc, yc)
-    else
-        return if xc > 0
-                cmp(xb, yb)
-            else
-                cmp(yb, xb)
-            end
-    end
-end
-
-#@ base/rational.jl:583-583
-==(z::Complex , x::Rational) = isreal(z) & (real(z) == x)
-
-#@ base/rational.jl:584-584
-==(x::Rational, z::Complex ) = isreal(z) & (real(z) == x)
-
-#@ base/rational.jl:586-589
-function div(x::Rational, y::Integer, r::RoundingMode)
-    xn,yn = divgcd(x.num,y)
-    div(xn, checked_mul(x.den,yn), r)
-end
-
-#@ base/rational.jl:590-593
-function div(x::Integer, y::Rational, r::RoundingMode)
-    xn,yn = divgcd(x,y.num)
-    div(checked_mul(xn,y.den), yn, r)
-end
-
-#@ base/rational.jl:594-598
-function div(x::Rational, y::Rational, r::RoundingMode)
-    xn,yn = divgcd(x.num,y.num)
-    xd,yd = divgcd(x.den,y.den)
-    div(checked_mul(xn,yd), checked_mul(xd,yn), r)
-end
-
-#@ base/rational.jl:602-603
-div(x::T, y::T, r::RoundingMode) where {T<:Rational} =
-    invoke(div, Tuple{Rational, Rational, RoundingMode}, x, y, r)
-
-#@ base/rational.jl:604-610 made 606
-div(x::Rational, y::Integer) = div(x, y, RoundToZero)
-
-#@ base/rational.jl:604-610 made 607
-fld(x::Rational, y::Integer) = div(x, y, RoundDown)
-
-#@ base/rational.jl:604-610 made 608
-cld(x::Rational, y::Integer) = div(x, y, RoundUp)
-
-#@ base/rational.jl:604-610 made 606
-div(x::Integer, y::Rational) = div(x, y, RoundToZero)
-
-#@ base/rational.jl:604-610 made 607
-fld(x::Integer, y::Rational) = div(x, y, RoundDown)
-
-#@ base/rational.jl:604-610 made 608
-cld(x::Integer, y::Rational) = div(x, y, RoundUp)
-
-#@ base/rational.jl:604-610 made 606
-div(x::Rational, y::Rational) = div(x, y, RoundToZero)
-
-#@ base/rational.jl:604-610 made 607
-fld(x::Rational, y::Rational) = div(x, y, RoundDown)
-
-#@ base/rational.jl:604-610 made 608
-cld(x::Rational, y::Rational) = div(x, y, RoundUp)
-
-#@ base/rational.jl:612-612
-round(x::Rational, r::RoundingMode=RoundNearest) = round(typeof(x), x, r)
-
-#@ base/rational.jl:614-619
-function round(::Type{T}, x::Rational{Tr}, r::RoundingMode=RoundNearest) where {T,Tr}
-    if iszero(denominator(x)) && !(T <: Integer)
-        return convert(T, copysign(unsafe_rational(one(Tr), zero(Tr)), numerator(x)))
-    end
-    _round_convert(T, div(numerator(x), denominator(x), r), x, r)
-end
-
-#@ base/rational.jl:621-626
-function round(::Type{T}, x::Rational{Bool}, ::RoundingMode=RoundNearest) where T
-    if denominator(x) == false && (T <: Integer)
-        throw(DivideError())
-    end
-    convert(T, x)
-end
-
-#@ base/rational.jl:628-630
-function ^(x::Rational, n::Integer)
-    n >= 0 ? power_by_squaring(x,n) : power_by_squaring(inv(x),-n)
-end
-
-#@ base/rational.jl:632-632
-^(x::Number, y::Rational) = x^(y.num/y.den)
-
-#@ base/rational.jl:633-633
-^(x::T, y::Rational) where {T<:AbstractFloat} = x^convert(T,y)
-
-#@ base/rational.jl:634-634
-^(z::Complex{T}, p::Rational) where {T<:Real} = z^convert(typeof(one(T)^p), p)
-
-#@ base/rational.jl:636-636
-^(z::Complex{<:Rational}, n::Bool) = n ? z : one(z) # to resolve ambiguity
-
-#@ base/rational.jl:637-639
-function ^(z::Complex{<:Rational}, n::Integer)
-    n >= 0 ? power_by_squaring(z,n) : power_by_squaring(inv(z),-n)
-end
-
-#@ base/rational.jl:641-641
-iszero(x::Rational) = iszero(numerator(x))
-
-#@ base/rational.jl:642-642
-isone(x::Rational) = isone(numerator(x)) & isone(denominator(x))
-
-#@ base/rational.jl:644-646
-function lerpi(j::Integer, d::Integer, a::Rational, b::Rational)
-    ((d-j)*a)/d + (j*b)/d
-end
-
-#@ base/rational.jl:648-648
-float(::Type{Rational{T}}) where {T<:Integer} = float(T)
-
-#@ base/rational.jl:650-655
-function gcd(x::Rational, y::Rational)
-    if isinf(x) != isinf(y)
-        throw(ArgumentError("gcd is not defined between infinite and finite numbers"))
-    end
-    unsafe_rational(gcd(x.num, y.num), lcm(x.den, y.den))
-end
-
-#@ base/rational.jl:656-661
-function lcm(x::Rational, y::Rational)
-    if isinf(x) != isinf(y)
-        throw(ArgumentError("lcm is not defined between infinite and finite numbers"))
-    end
-    return unsafe_rational(lcm(x.num, y.num), gcd(x.den, y.den))
-end
-
-#@ base/rational.jl:678-678
-decompose(x::Rational) = numerator(x), 0, denominator(x)
-
-#@ base/rational.jl:679-702
-function hash(x::Rational{<:BitInteger64}, h::UInt)
-    num, den = Base.numerator(x), Base.denominator(x)
-    den == 1 && return hash(num, h)
-    den == 0 && return hash(ifelse(num > 0, Inf, -Inf), h)
-    if isodd(den) # since den != 1, this rational can't be a Float64
-        pow = trailing_zeros(num)
-        num >>= pow
-        h = hash_integer(den, h)
-    else
-        pow = trailing_zeros(den)
-        den >>= pow
-        pow = -pow
-        if den == 1
-            if uabs(num) < UInt64(maxintfloat(Float64))
-                return hash(ldexp(Float64(num),pow),h)
-            end
-        else
-            h = hash_integer(den, h)
-        end
-    end
-    h = hash_integer(pow, h)
-    h = hash_integer((pow > 0) ? (num << (pow % 8)) : num, h)
-    return h
-end
-
-#@ base/rational.jl:707-712
-function length(r::AbstractUnitRange{T}) where T<:Rational
-    @inline
-    f = first(r)
-    l = last(r)
-    return div(l.num - f.num + f.den, f.den)
-end
-
-#@ base/rational.jl:713-720
-function checked_length(r::AbstractUnitRange{T}) where T<:Rational
-    f = first(r)
-    l = last(r)
-    if isempty(r)
-        return f.num - f.num
-    end
-    return div(checked_add(checked_sub(l.num, f.num), f.den), f.den)
 end

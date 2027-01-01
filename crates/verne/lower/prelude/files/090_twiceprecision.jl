@@ -1,236 +1,297 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/twiceprecision.jl:380-392
-function floatrange(::Type{T}, start_n::Integer, step_n::Integer, len::Integer, den::Integer) where T
-    len = len + 0 # promote with Int
-    if len < 2 || step_n == 0
-        return steprangelen_hp(T, (start_n, den), (step_n, den), 0, len, oneunit(len))
-    end
-    # index of smallest-magnitude value
-    L = typeof(len)
-    imin = clamp(round(typeof(len), -start_n/step_n+1), oneunit(L), len)
-    # Compute smallest-magnitude element to 2x precision
-    ref_n = start_n+(imin-1)*step_n  # this shouldn't overflow, so don't check
-    nb = nbitslen(T, len, imin)
-    steprangelen_hp(T, (ref_n, den), (step_n, den), nb, len, imin)
+#@ base/twiceprecision.jl:22-26
+function splitprec(::Type{F}, i::Integer) where {F<:AbstractFloat}
+    hi = truncbits(F(i), cld(precision(F), 2))
+    ihi = oftype(i, hi)
+    hi, F(i - ihi)
 end
 
-#@ base/twiceprecision.jl:394-436
-function (:)(start::T, step::T, stop::T) where T<:IEEEFloat
-    step == 0 && throw(ArgumentError("range step cannot be zero"))
-    # see if the inputs have exact rational approximations (and if so,
-    # perform all computations in terms of the rationals)
-    step_n, step_d = rat(step)
-    if step_d != 0 && T(step_n/step_d) == step
-        start_n, start_d = rat(start)
-        stop_n, stop_d = rat(stop)
-        if start_d != 0 && stop_d != 0 &&
-                T(start_n/start_d) == start && T(stop_n/stop_d) == stop
-            den = lcm_unchecked(start_d, step_d) # use same denominator for start and step
-            m = maxintfloat(T, Int)
-            if den != 0 && abs(start*den) <= m && abs(step*den) <= m &&  # will round succeed?
-                    rem(den, start_d) == 0 && rem(den, step_d) == 0      # check lcm overflow
-                # scale the rationals exactly: start*den can round to a different
-                # integer when T has little precision (e.g. Float16)
-                start_n *= div(den, start_d)
-                step_n *= div(den, step_d)
-                len = max(0, Int(div(den*stop_n - stop_d*start_n + step_n*stop_d, step_n*stop_d)))
-                # Integer ops could overflow, so check that this makes sense
-                if isbetween(start, start + (len-1)*step, stop + step/2) &&
-                        !isbetween(start, start + len*step, stop)
-                    # Return a 2x precision range
-                    return floatrange(T, start_n, step_n, len, den)
-                end
-            end
-        end
-    end
-    # Fallback, taking start and step literally
-    # n.b. we use Int as the default length type for IEEEFloats
-    lf = (stop-start)/step
-    if lf < 0
-        len = 0
-    elseif lf == 0
-        len = 1
-    else
-        len = round(Int, lf) + 1
-        stop′ = start + (len-1)*step
-        # if we've overshot the end, subtract one:
-        len -= (start < stop < stop′) + (start > stop > stop′)
-    end
-    steprangelen_hp(T, start, step, 0, len, 1)
+#@ base/twiceprecision.jl:28-30
+function truncmask(x::F, mask) where {F<:IEEEFloat}
+    reinterpret(F, mask & reinterpret(uinttype(F), x))
 end
 
-#@ base/twiceprecision.jl:438-438
-step(r::StepRangeLen{T,TwicePrecision{T},TwicePrecision{T}}) where {T<:AbstractFloat} = T(r.step)
+#@ base/twiceprecision.jl:31-31
+truncmask(x, mask) = x
 
-#@ base/twiceprecision.jl:439-439
-step(r::StepRangeLen{T,TwicePrecision{T},TwicePrecision{T}}) where {T} = T(r.step)
-
-#@ base/twiceprecision.jl:441-442
-range_start_step_length(a::Real, st::IEEEFloat, len::Integer) =
-    range_start_step_length(promote(a, st)..., len)
-
-#@ base/twiceprecision.jl:444-445
-range_start_step_length(a::IEEEFloat, st::Real, len::Integer) =
-    range_start_step_length(promote(a, st)..., len)
-
-#@ base/twiceprecision.jl:447-448
-range_start_step_length(a::IEEEFloat, st::IEEEFloat, len::Integer) =
-    range_start_step_length(promote(a, st)..., len)
-
-#@ base/twiceprecision.jl:450-466
-function range_start_step_length(a::T, st::T, len::Integer) where T<:IEEEFloat
-    len = len + 0 # promote with Int
-    start_n, start_d = rat(a)
-    step_n, step_d = rat(st)
-    if start_d != 0 && step_d != 0 &&
-            T(start_n/start_d) == a && T(step_n/step_d) == st
-        den = lcm_unchecked(start_d, step_d)
-        m = maxintfloat(T, Int)
-        if abs(den*a) <= m && abs(den*st) <= m &&
-                rem(den, start_d) == 0 && rem(den, step_d) == 0
-            start_n *= div(den, start_d)
-            step_n *= div(den, step_d)
-            return floatrange(T, start_n, step_n, len, den)
-        end
-    end
-    steprangelen_hp(T, a, st, 0, len, 1)
+#@ base/twiceprecision.jl:33-35
+function truncbits(x::F, nb) where {F<:IEEEFloat}
+    truncmask(x, typemax(uinttype(F)) << nb)
 end
 
-#@ base/twiceprecision.jl:468-469
-range_step_stop_length(step::Real, stop::IEEEFloat, len::Integer) =
-    range_step_stop_length(promote(step, stop)..., len)
+#@ base/twiceprecision.jl:36-36
+truncbits(x, nb) = x
 
-#@ base/twiceprecision.jl:471-472
-range_step_stop_length(step::IEEEFloat, stop::Real, len::Integer) =
-    range_step_stop_length(promote(step, stop)..., len)
-
-#@ base/twiceprecision.jl:474-477
-function range_step_stop_length(step::IEEEFloat, stop::IEEEFloat, len::Integer)
-    r = range_start_step_length(stop, negate(step), len)
-    reverse(r)
+#@ base/twiceprecision.jl:48-51
+function canonicalize2(big, little)
+    h = big+little
+    h, (big - h) + little
 end
 
-#@ base/twiceprecision.jl:480-486
-function unsafe_getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, i::Integer) where T
-    # Very similar to _getindex_hiprec, but optimized to avoid a 2nd call to add12
-    u = oftype(r.offset, i) - r.offset
-    shift_hi, shift_lo = u*r.step.hi, u*r.step.lo
-    x_hi, x_lo = add12(r.ref.hi, shift_hi)
-    T(x_hi + (x_lo + (shift_lo + r.ref.lo)))
+#@ base/twiceprecision.jl:83-86
+function add12(x::T, y::T) where {T}
+    x, y = ifelse(abs(y) > abs(x), (y, x), (x, y))
+    canonicalize2(x, y)
 end
 
-#@ base/twiceprecision.jl:488-495
-function _getindex_hiprec(r::StepRangeLen{<:Any,<:TwicePrecision,<:TwicePrecision}, i::Integer)
-    i isa Bool && throw(ArgumentError("invalid index: $i of type Bool"))
-    u = oftype(r.offset, i) - r.offset
-    shift_hi, shift_lo = u*r.step.hi, u*r.step.lo
-    x_hi, x_lo = add12(r.ref.hi, shift_hi)
-    x_hi, x_lo = add12(x_hi, x_lo + (shift_lo + r.ref.lo))
-    TwicePrecision(x_hi, x_lo)
+#@ base/twiceprecision.jl:87-87
+add12(x, y) = add12(promote(x, y)...)
+
+#@ base/twiceprecision.jl:114-117
+function mul12(x::T, y::T) where {T<:AbstractFloat}
+    (h, l) = two_mul(x, y)
+    ifelse(!isfinite(h), (h, h), (h, l))
 end
 
-#@ base/twiceprecision.jl:497-533
-function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::OrdinalRange{S}) where {T, S<:Integer}
-    @boundscheck checkbounds(r, s)
-    len = length(s)
-    L = typeof(len)
-    sstep = step_hp(s)
-    rstep = step_hp(r)
-    if S === Bool
-        #rstep *= one(sstep)
-        if len == 0
-            return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
-        elseif len == 1
-            if first(s)
-                return StepRangeLen{T}(first(r), rstep, oneunit(L), oneunit(L))
-            else
-                return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
-            end
-        else # len == 2
-            return StepRangeLen{T}(last(r), step(r), oneunit(L), oneunit(L))
-        end
-    else
-        soffset = round(L, (r.offset - first(s))/sstep + 1)
-        soffset = clamp(soffset, oneunit(L), len)
-        ioffset = L(first(s) + (soffset - oneunit(L)) * sstep)
-        if sstep == 1 || len < 2
-            newstep = rstep #* one(sstep)
-        else
-            newstep = rstep * sstep
-            newstep = twiceprecision(newstep, nbitslen(T, len, soffset))
-        end
-        soffset = max(oneunit(L), soffset)
-        if ioffset == r.offset
-            return StepRangeLen{T}(r.ref, newstep, len, soffset)
-        else
-            return StepRangeLen{T}(r.ref + (ioffset-r.offset)*rstep, newstep, len, soffset)
-        end
-    end
+#@ base/twiceprecision.jl:118-118
+mul12(x::T, y::T) where {T} = (p = x * y; (p, zero(p)))
+
+#@ base/twiceprecision.jl:119-119
+mul12(x, y) = mul12(promote(x, y)...)
+
+#@ base/twiceprecision.jl:146-154
+function div12(x::T, y::T) where {T<:AbstractFloat}
+    # We lose precision if any intermediate calculation results in a subnormal.
+    # To prevent this from happening, standardize the values.
+    xs, xe = frexp(x)
+    ys, ye = frexp(y)
+    r = xs / ys
+    rh, rl = canonicalize2(r, -fma(r, ys, -xs)/ys)
+    ifelse(iszero(r) | !isfinite(r), (r, r), (ldexp(rh, xe-ye), ldexp(rl, xe-ye)))
 end
 
-#@ base/twiceprecision.jl:535-536
-*(x::Real, r::StepRangeLen{<:Real,<:TwicePrecision}) =
-    StepRangeLen(x*r.ref, twiceprecision(x*r.step, nbitslen(r)), length(r), r.offset)
+#@ base/twiceprecision.jl:155-155
+div12(x::T, y::T) where {T} = (p = x / y; (p, zero(p)))
 
-#@ base/twiceprecision.jl:537-537
-*(r::StepRangeLen{<:Real,<:TwicePrecision}, x::Real) = x*r
+#@ base/twiceprecision.jl:156-156
+div12(x, y) = div12(promote(x, y)...)
 
-#@ base/twiceprecision.jl:538-539
-/(r::StepRangeLen{<:Real,<:TwicePrecision}, x::Real) =
-    StepRangeLen(r.ref/x, twiceprecision(r.step/x, nbitslen(r)), length(r), r.offset)
-
-#@ base/twiceprecision.jl:541-541
-StepRangeLen{T,R,S,L}(r::StepRangeLen{T,R,S,L}) where {T<:AbstractFloat,R<:TwicePrecision,S<:TwicePrecision,L} = r
-
-#@ base/twiceprecision.jl:543-544
-StepRangeLen{T,R,S,L}(r::StepRangeLen) where {T<:AbstractFloat,R<:TwicePrecision,S<:TwicePrecision,L} =
-    _convertSRL(StepRangeLen{T,R,S,L}, r)
-
-#@ base/twiceprecision.jl:546-547
-StepRangeLen{Float64}(r::StepRangeLen) =
-    _convertSRL(StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64},Int}, r)
-
-#@ base/twiceprecision.jl:548-549
-StepRangeLen{T}(r::StepRangeLen) where {T<:IEEEFloat} =
-    _convertSRL(StepRangeLen{T,Float64,Float64,Int}, r)
-
-#@ base/twiceprecision.jl:551-552
-StepRangeLen{Float64}(r::AbstractRange) =
-    _convertSRL(StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64},Int}, r)
-
-#@ base/twiceprecision.jl:553-554
-StepRangeLen{T}(r::AbstractRange) where {T<:IEEEFloat} =
-    _convertSRL(StepRangeLen{T,Float64,Float64,Int}, r)
-
-#@ base/twiceprecision.jl:556-558
-function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::StepRangeLen{<:Integer}) where {T,R,S,L}
-    StepRangeLen{T,R,S,L}(R(r.ref), S(r.step), L(length(r)), L(r.offset))
+#@ base/twiceprecision.jl:196-199
+struct TwicePrecision{T}
+    hi::T    # most significant bits
+    lo::T    # least significant bits
 end
 
-#@ base/twiceprecision.jl:560-562
-function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{<:Integer}) where {T,R,S,L}
-    StepRangeLen{T,R,S,L}(R(first(r)), S(step(r)), L(length(r)))
+#@ base/twiceprecision.jl:201-201
+TwicePrecision{T}(x::T) where {T} = TwicePrecision{T}(x, zero(T))
+
+#@ base/twiceprecision.jl:203-203
+TwicePrecision{T}(x::TwicePrecision{T}) where {T} = x
+
+#@ base/twiceprecision.jl:205-209
+function TwicePrecision{T}(x) where {T}
+    xT = T(x)
+    Δx = x - xT
+    TwicePrecision{T}(xT, T(Δx))
 end
 
-#@ base/twiceprecision.jl:564-582
-function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{U}) where {T,R,S,L,U}
-    # if start and step have a rational approximation in the old type,
-    # then we transfer that rational approximation to the new type
-    f, s = first(r), step(r)
-    start_n, start_d = rat(f)
-    step_n, step_d = rat(s)
-    if start_d != 0 && step_d != 0 &&
-            U(start_n/start_d) == f && U(step_n/step_d) == s
-        den = lcm_unchecked(start_d, step_d)
-        m = maxintfloat(T, Int)
-        if den != 0 && abs(f*den) <= m && abs(s*den) <= m &&
-                rem(den, start_d) == 0 && rem(den, step_d) == 0
-            start_n *= div(den, start_d)
-            step_n *= div(den, step_d)
-            return floatrange(T, start_n, step_n, L(length(r)), den)
-        end
-    end
-    return __convertSRL(StepRangeLen{T,R,S,L}, r)
+#@ base/twiceprecision.jl:211-212
+TwicePrecision{T}(i::Integer) where {T<:AbstractFloat} =
+    TwicePrecision{T}(canonicalize2(splitprec(T, i)...)...)
+
+#@ base/twiceprecision.jl:214-214
+TwicePrecision(x) = TwicePrecision{typeof(x)}(x)
+
+#@ base/twiceprecision.jl:217-220
+function TwicePrecision{T}(nd::Tuple{Integer,Integer}) where {T<:Union{Float16,Float32}}
+    n, d = nd
+    TwicePrecision{T}(n/d)
 end
+
+#@ base/twiceprecision.jl:222-225
+function TwicePrecision{T}(nd::Tuple{Any,Any}) where {T}
+    n, d = nd
+    TwicePrecision{T}(TwicePrecision{T}(n) / d)
+end
+
+#@ base/twiceprecision.jl:227-229
+function TwicePrecision{T}(nd::Tuple{I,I}, nb::Integer) where {T,I}
+    twiceprecision(TwicePrecision{T}(nd), nb)
+end
+
+#@ base/twiceprecision.jl:235-237
+function TwicePrecision{T}(nd::Tuple{Integer,Integer}, nb::Integer) where T
+    twiceprecision(TwicePrecision{T}(nd), nb)
+end
+
+#@ base/twiceprecision.jl:241-244
+function twiceprecision(val::T, nb::Integer) where {T<:IEEEFloat}
+    hi = truncbits(val, nb)
+    TwicePrecision{T}(hi, val - hi)
+end
+
+#@ base/twiceprecision.jl:246-249
+function twiceprecision(val::TwicePrecision{T}, nb::Integer) where {T<:IEEEFloat}
+    hi = truncbits(val.hi, nb)
+    TwicePrecision{T}(hi, (val.hi - hi) + val.lo)
+end
+
+#@ base/twiceprecision.jl:251-251
+nbitslen(r::StepRangeLen) = nbitslen(eltype(r), length(r), r.offset)
+
+#@ base/twiceprecision.jl:252-253
+nbitslen(::Type{T}, len, offset) where {T<:IEEEFloat} =
+    min(cld(precision(T), 2), nbitslen(len, offset))
+
+#@ base/twiceprecision.jl:256-256
+nbitslen(len, offset) = len < 2 ? 0 : top_set_bit(max(offset-1, len-offset) - 1) + 1
+
+#@ base/twiceprecision.jl:258-258
+eltype(::Type{TwicePrecision{T}}) where {T} = T
+
+#@ base/twiceprecision.jl:260-261
+promote_rule(::Type{TwicePrecision{R}}, ::Type{TwicePrecision{S}}) where {R,S} =
+    TwicePrecision{promote_type(R,S)}
+
+#@ base/twiceprecision.jl:262-263
+promote_rule(::Type{TwicePrecision{R}}, ::Type{S}) where {R,S<:Number} =
+    TwicePrecision{promote_type(R,S)}
+
+#@ base/twiceprecision.jl:267-267
+convert(::Type{TwicePrecision{T}}, x::TwicePrecision{T}) where {T} = x
+
+#@ base/twiceprecision.jl:268-269
+convert(::Type{TwicePrecision{T}}, x::TwicePrecision) where {T} =
+    TwicePrecision{T}(convert(T, x.hi), convert(T, x.lo))::TwicePrecision{T}
+
+#@ base/twiceprecision.jl:271-271
+convert(::Type{T}, x::TwicePrecision) where {T<:Number} = T(x)::T
+
+#@ base/twiceprecision.jl:272-272
+convert(::Type{TwicePrecision{T}}, x::Number) where {T} = TwicePrecision{T}(x)::TwicePrecision{T}
+
+#@ base/twiceprecision.jl:274-274
+float(x::TwicePrecision{<:AbstractFloat}) = x
+
+#@ base/twiceprecision.jl:275-275
+float(x::TwicePrecision) = TwicePrecision(float(x.hi), float(x.lo))
+
+#@ base/twiceprecision.jl:277-277
+big(x::TwicePrecision) = big(x.hi) + big(x.lo)
+
+#@ base/twiceprecision.jl:279-279
+-(x::TwicePrecision) = TwicePrecision(-x.hi, -x.lo)
+
+#@ base/twiceprecision.jl:281-281
+zero(x::TwicePrecision) = zero(typeof(x))
+
+#@ base/twiceprecision.jl:282-285
+function zero(::Type{TwicePrecision{T}}) where {T}
+    z = zero(T)
+    TwicePrecision{T}(z, z)
+end
+
+#@ base/twiceprecision.jl:289-292
+function +(x::TwicePrecision, y::Number)
+    s_hi, s_lo = add12(x.hi, y)
+    TwicePrecision(canonicalize2(s_hi, s_lo+x.lo)...)
+end
+
+#@ base/twiceprecision.jl:293-293
++(x::Number, y::TwicePrecision) = y+x
+
+#@ base/twiceprecision.jl:295-299
+function +(x::TwicePrecision{T}, y::TwicePrecision{T}) where T
+    r = x.hi + y.hi
+    s = abs(x.hi) > abs(y.hi) ? (((x.hi - r) + y.hi) + y.lo) + x.lo : (((y.hi - r) + x.hi) + x.lo) + y.lo
+    TwicePrecision(canonicalize2(r, s)...)
+end
+
+#@ base/twiceprecision.jl:300-300
++(x::TwicePrecision, y::TwicePrecision) = +(promote(x, y)...)
+
+#@ base/twiceprecision.jl:302-302
+-(x::TwicePrecision, y::TwicePrecision) = x + (-y)
+
+#@ base/twiceprecision.jl:303-303
+-(x::TwicePrecision, y::Number) = x + (-y)
+
+#@ base/twiceprecision.jl:304-304
+-(x::Number, y::TwicePrecision) = x + (-y)
+
+#@ base/twiceprecision.jl:306-309
+function *(x::TwicePrecision, v::Number)
+    v == 0 && return TwicePrecision(x.hi*v, x.lo*v)
+    x * TwicePrecision(oftype(x.hi*v, v))
+end
+
+#@ base/twiceprecision.jl:310-315
+function *(x::TwicePrecision{<:IEEEFloat}, v::Integer)
+    v == 0 && return TwicePrecision(x.hi*v, x.lo*v)
+    nb = top_set_bit(abs(v)-1)
+    u = truncbits(x.hi, nb)
+    TwicePrecision(canonicalize2(u*v, ((x.hi-u) + x.lo)*v)...)
+end
+
+#@ base/twiceprecision.jl:316-316
+*(v::Number, x::TwicePrecision) = x*v
+
+#@ base/twiceprecision.jl:318-322
+function *(x::TwicePrecision{T}, y::TwicePrecision{T}) where {T}
+    zh, zl = mul12(x.hi, y.hi)
+    ret = TwicePrecision{T}(canonicalize2(zh, (x.hi * y.lo + x.lo * y.hi) + zl)...)
+    ifelse(iszero(zh) | !isfinite(zh), TwicePrecision{T}(zh, zh), ret)
+end
+
+#@ base/twiceprecision.jl:323-323
+*(x::TwicePrecision, y::TwicePrecision) = *(promote(x, y)...)
+
+#@ base/twiceprecision.jl:325-327
+function /(x::TwicePrecision, v::Number)
+    x / TwicePrecision(oftype(x.hi/v, v))
+end
+
+#@ base/twiceprecision.jl:329-335
+function /(x::TwicePrecision, y::TwicePrecision)
+    hi = x.hi / y.hi
+    uh, ul = mul12(hi, y.hi)
+    lo = ((((x.hi - uh) - ul) + x.lo) - hi*y.lo)/y.hi
+    ret = TwicePrecision(canonicalize2(hi, lo)...)
+    ifelse(iszero(hi) | !isfinite(hi), TwicePrecision(hi, hi), ret)
+end
+
+#@ base/twiceprecision.jl:342-347
+function steprangelen_hp(::Type{Float64}, ref::Tuple{Integer,Integer},
+                         step::Tuple{Integer,Integer}, nb::Integer,
+                         len::Integer, offset::Integer)
+    StepRangeLen(TwicePrecision{Float64}(ref),
+                 TwicePrecision{Float64}(step, nb), len, offset)
+end
+
+#@ base/twiceprecision.jl:349-353
+function steprangelen_hp(::Type{T}, ref::Tuple{Integer,Integer},
+                         step::Tuple{Integer,Integer}, nb::Integer,
+                         len::Integer, offset::Integer) where {T<:IEEEFloat}
+    StepRangeLen{T}(ref[1]/ref[2], step[1]/step[2], len, offset)
+end
+
+#@ base/twiceprecision.jl:356-356
+const F_or_FF = Union{AbstractFloat, Tuple{AbstractFloat,AbstractFloat}}
+
+#@ base/twiceprecision.jl:357-357
+asF64(x::AbstractFloat) = Float64(x)
+
+#@ base/twiceprecision.jl:358-358
+asF64(x::Tuple{AbstractFloat,AbstractFloat}) = Float64(x[1]) + Float64(x[2])
+
+#@ base/twiceprecision.jl:360-365
+function steprangelen_hp(::Type{Float64}, ref::F_or_FF,
+                         step::F_or_FF, nb::Integer,
+                         len::Integer, offset::Integer)
+    StepRangeLen(TwicePrecision{Float64}(ref...),
+                 twiceprecision(TwicePrecision{Float64}(step...), nb), len, offset)
+end
+
+#@ base/twiceprecision.jl:367-371
+function steprangelen_hp(::Type{T}, ref::F_or_FF,
+                         step::F_or_FF, nb::Integer,
+                         len::Integer, offset::Integer) where {T<:IEEEFloat}
+    StepRangeLen{T}(asF64(ref), asF64(step), len, offset)
+end
+
+#@ base/twiceprecision.jl:375-377
+StepRangeLen(ref::TwicePrecision{T}, step::TwicePrecision{T},
+             len::Integer, offset::Integer=1) where {T} =
+    StepRangeLen{T,TwicePrecision{T},TwicePrecision{T}}(ref, step, len, offset)

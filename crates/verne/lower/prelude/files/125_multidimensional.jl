@@ -1,145 +1,208 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/multidimensional.jl:1352-1364
-@inline function _circcopy!(dest, rdest, indsdest::Tuple{AbstractUnitRange,Vararg{Any}},
-                            src,  rsrc,  indssrc::Tuple{AbstractUnitRange,Vararg{Any}})::typeof(dest)
-    indd1, inds1 = indsdest[1], indssrc[1]
-    l = length(indd1)
-    s = mod(first(inds1)-first(indd1), l)
-    sdf = first(indd1)+s
-    rd1, rd2 = first(indd1):sdf-1, sdf:last(indd1)
-    ssf = last(inds1)-s
-    rs1, rs2 = first(inds1):ssf, ssf+1:last(inds1)
-    tindsd, tindss = tail(indsdest), tail(indssrc)
-    _circcopy!(dest, (rdest..., rd1), tindsd, src, (rsrc..., rs2), tindss)
-    _circcopy!(dest, (rdest..., rd2), tindsd, src, (rsrc..., rs1), tindss)
-end
-
-#@ base/multidimensional.jl:1367-1369
-function _circcopy!(dest, rdest, indsdest, src, rsrc, indssrc)
-    copyto!(dest, CartesianIndices(rdest), src, CartesianIndices(rsrc))
-end
-
-#@ base/multidimensional.jl:1458-1459
-@inline try_bool_conversion(x::Real) =
-    x == 0 || x == 1 || throw(InexactError(:try_bool_conversion, Bool, x))
-
-#@ base/multidimensional.jl:1460-1460
-@inline unchecked_bool_convert(x::Real) = x == 1
-
-#@ base/multidimensional.jl:1571-1574
-@propagate_inbounds function setindex!(B::BitArray, X::AbstractArray,
-        I0::DI0, I::Union{Int,AbstractUnitRange{Int},Colon}...) where {DI0<:Union{Colon,AbstractUnitRange{Int}}}
-    _setindex!(IndexStyle(B), B, X, to_indices(B, (I0, I...))...)
-end
-
-#@ base/multidimensional.jl:1577-1584
-function fill!(V::SubArray{Bool, <:Any, <:BitArray, <:Tuple{AbstractUnitRange{Int}}}, x)
-    B = V.parent
-    I0 = V.indices[1]
-    l0 = length(I0)
-    l0 == 0 && return V
-    fill_chunks!(B.chunks, convert(Bool, x), first(I0), l0)
-    return V
-end
-
-#@ base/multidimensional.jl:1586-1587
-fill!(V::SubArray{Bool, <:Any, <:BitArray, <:Tuple{AbstractUnitRange{Int}, Vararg{Union{Int,AbstractUnitRange{Int}}}}}, x) =
-    (_unsafe_fill_indices!(V.parent, x, V.indices...); V)
-
-#@ base/multidimensional.jl:1640-1640
-@propagate_inbounds isassigned(A::AbstractArray, i::CartesianIndex) = isassigned(A, Tuple(i)...)
-
-#@ base/multidimensional.jl:1641-1643
-@propagate_inbounds function isassigned(A::AbstractArray, i::Union{Integer, CartesianIndex}...)
-    return isassigned(A, CartesianIndex(to_indices(A, i)))
-end
-
-#@ base/multidimensional.jl:1644-1666
-@inline function isassigned(A::AbstractArray, i::Integer...)
-    # convert to valid indices, checking for Bool
-    inds = to_indices(A, i)
-    @boundscheck checkbounds(Bool, A, inds...) || return false
-    S = IndexStyle(A)
-    ninds = length(inds)
-    if (isa(S, IndexLinear) && ninds != 1)
-        return @inbounds isassigned(A, _to_linear_index(A, inds...))
-    elseif (!isa(S, IndexLinear) && ninds != ndims(A))
-        return @inbounds isassigned(A, _to_subscript_indices(A, inds...)...)
-    else
-       try
-            A[inds...]
-            true
-        catch e
-            if isa(e, BoundsError) || isa(e, UndefRefError)
-                return false
-            else
-                rethrow()
-            end
+#@ base/multidimensional.jl:633-640
+    function Base.collect(inds::CartesianIndices)
+        dest = Array{eltype(inds), ndims(inds)}(undef, size(inds))
+        i = 0
+        @inbounds for a in inds
+            dest[i+=1] = a
         end
+        dest
     end
+
+#@ base/multidimensional.jl:643-644
+    Base.intersect(a::CartesianIndices{N}, b::CartesianIndices{N}) where N =
+        CartesianIndices(intersect.(a.indices, b.indices))
+
+#@ base/multidimensional.jl:645-646
+    Base.issubset(a::CartesianIndices{N}, b::CartesianIndices{N}) where N =
+        isempty(a) || all(map(issubset, a.indices, b.indices))
+
+#@ base/multidimensional.jl:651-651
+    eltype(::Type{PartitionIterator{T}}) where {T<:ReshapedArray} = SubArray{eltype(T), 1, T, Tuple{UnitRange{Int}}, false}
+
+#@ base/multidimensional.jl:654-654
+    eltype(::Type{PartitionIterator{T}}) where {T<:OneTo} = UnitRange{eltype(T)}
+
+#@ base/multidimensional.jl:655-655
+    eltype(::Type{PartitionIterator{T}}) where {T<:Union{UnitRange, StepRange, StepRangeLen, LinRange}} = T
+
+#@ base/multidimensional.jl:722-752 made 734
+function getindex_atomic(mem::GenericMemory, order::Symbol, i::Union{Integer, CartesianIndex}...)
+    return getindex_atomic(mem::GenericMemory, order::Symbol, CartesianIndex(to_indices(mem::GenericMemory, i)))
 end
 
-#@ base/multidimensional.jl:1681-1681
-checkdims_perm(P::AbstractArray{TP,N}, B::AbstractArray{TB,N}, perm) where {TP,TB,N} = checkdims_perm(axes(P), axes(B), perm)
-
-#@ base/multidimensional.jl:1682-1689
-function checkdims_perm(indsP::NTuple{N, AbstractUnitRange}, indsB::NTuple{N, AbstractUnitRange}, perm) where {N}
-    length(perm) == N || throw(ArgumentError(LazyString("expected permutation of size ", N, ", but length(perm)=", length(perm))))
-    isperm(perm) || throw(ArgumentError("input is not a permutation"))
-    for i in eachindex(perm)
-        indsP[i] == indsB[perm[i]] || throw(DimensionMismatch("destination tensor of incorrect size"))
-    end
-    nothing
+#@ base/multidimensional.jl:722-752 made 738
+function getindex_atomic(mem::GenericMemory, order::Symbol, i::CartesianIndex)
+    return getindex_atomic(mem::GenericMemory, order::Symbol, Tuple(i)...)
 end
 
-#@ base/multidimensional.jl:1691-1717 made 1692 signature
-function permutedims!(P::(BitArray){N}, B::(BitArray){N}, perm) where N
-    Core._unheld_body()
-end
-
-#@ base/multidimensional.jl:1723-1725
-struct Prehashed
-    hash::UInt
-end
-
-#@ base/multidimensional.jl:1726-1726
-hash(x::Prehashed) = x.hash
-
-#@ base/multidimensional.jl:1769-1769
-_unique_dims(A::AbstractArray, dims::Colon) = invoke(unique, Tuple{Any}, A)
-
-#@ base/multidimensional.jl:1995-1995
-getindex(b::Ref, ::CartesianIndex{0}) = getindex(b)
-
-#@ base/multidimensional.jl:1996-1996
-setindex!(b::Ref, x, ::CartesianIndex{0}) = setindex!(b, x)
-
-#@ base/multidimensional.jl:2000-2061 signature
-function _hash_fib(A, h::UInt)
-    Core._unheld_body()
-end
-
-#@ base/multidimensional.jl:2080-2086
-@inline function union_split(f, @nospecialize(x), ts::Tuple{Val{T}, Vararg{Val,N}}, args...) where {T, N}
-    if x isa T
-        f(x, args...)
+#@ base/multidimensional.jl:722-752 made 742
+function getindex_atomic(mem::GenericMemory, order::Symbol, i::Integer...)
+    idcs = to_indices(mem::GenericMemory, i)
+    S = IndexStyle(mem::GenericMemory)
+    if S isa IndexLinear
+        return getindex_atomic(mem::GenericMemory, order::Symbol, _to_linear_index(mem::GenericMemory, idcs...))
     else
-        union_split(f, x, Base.tail(ts), args...)
+        return getindex_atomic(mem::GenericMemory, order::Symbol, _to_subscript_indices(mem::GenericMemory, idcs...))
     end
 end
 
-#@ base/multidimensional.jl:2087-2087
-@inline union_split(f, x, ::Tuple{}, args::Vararg{Any, N}) where {N} = f(x, args...)
-
-#@ base/multidimensional.jl:2089-2123 signature
-function hash_shaped(A, h0::UInt, eltype_hint=())
-    Core._unheld_body()
+#@ base/multidimensional.jl:722-752 made 734
+function setindex_atomic!(mem::GenericMemory, order::Symbol, val, i::Union{Integer, CartesianIndex}...)
+    return setindex_atomic!(mem::GenericMemory, order::Symbol, val, CartesianIndex(to_indices(mem::GenericMemory, i)))
 end
 
-#@ base/multidimensional.jl:2125-2125
-const hash_abstractarray_seed = UInt === UInt64 ? 0x7e2d6fb6448beb77 : 0xd4514ce5
+#@ base/multidimensional.jl:722-752 made 738
+function setindex_atomic!(mem::GenericMemory, order::Symbol, val, i::CartesianIndex)
+    return setindex_atomic!(mem::GenericMemory, order::Symbol, val, Tuple(i)...)
+end
 
-#@ base/multidimensional.jl:2126-2126
-hash(A::AbstractArray, h::UInt) = hash_shaped(A, h ⊻ hash_abstractarray_seed)
+#@ base/multidimensional.jl:722-752 made 742
+function setindex_atomic!(mem::GenericMemory, order::Symbol, val, i::Integer...)
+    idcs = to_indices(mem::GenericMemory, i)
+    S = IndexStyle(mem::GenericMemory)
+    if S isa IndexLinear
+        return setindex_atomic!(mem::GenericMemory, order::Symbol, val, _to_linear_index(mem::GenericMemory, idcs...))
+    else
+        return setindex_atomic!(mem::GenericMemory, order::Symbol, val, _to_subscript_indices(mem::GenericMemory, idcs...))
+    end
+end
+
+#@ base/multidimensional.jl:722-752 made 734
+function setindexonce_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, val, i::Union{Integer, CartesianIndex}...)
+    return setindexonce_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, val, CartesianIndex(to_indices(mem::GenericMemory, i)))
+end
+
+#@ base/multidimensional.jl:722-752 made 738
+function setindexonce_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, val, i::CartesianIndex)
+    return setindexonce_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, val, Tuple(i)...)
+end
+
+#@ base/multidimensional.jl:722-752 made 742
+function setindexonce_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, val, i::Integer...)
+    idcs = to_indices(mem::GenericMemory, i)
+    S = IndexStyle(mem::GenericMemory)
+    if S isa IndexLinear
+        return setindexonce_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, val, _to_linear_index(mem::GenericMemory, idcs...))
+    else
+        return setindexonce_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, val, _to_subscript_indices(mem::GenericMemory, idcs...))
+    end
+end
+
+#@ base/multidimensional.jl:722-752 made 734
+function modifyindex_atomic!(mem::GenericMemory, order::Symbol, op, val, i::Union{Integer, CartesianIndex}...)
+    return modifyindex_atomic!(mem::GenericMemory, order::Symbol, op, val, CartesianIndex(to_indices(mem::GenericMemory, i)))
+end
+
+#@ base/multidimensional.jl:722-752 made 738
+function modifyindex_atomic!(mem::GenericMemory, order::Symbol, op, val, i::CartesianIndex)
+    return modifyindex_atomic!(mem::GenericMemory, order::Symbol, op, val, Tuple(i)...)
+end
+
+#@ base/multidimensional.jl:722-752 made 742
+function modifyindex_atomic!(mem::GenericMemory, order::Symbol, op, val, i::Integer...)
+    idcs = to_indices(mem::GenericMemory, i)
+    S = IndexStyle(mem::GenericMemory)
+    if S isa IndexLinear
+        return modifyindex_atomic!(mem::GenericMemory, order::Symbol, op, val, _to_linear_index(mem::GenericMemory, idcs...))
+    else
+        return modifyindex_atomic!(mem::GenericMemory, order::Symbol, op, val, _to_subscript_indices(mem::GenericMemory, idcs...))
+    end
+end
+
+#@ base/multidimensional.jl:722-752 made 734
+function swapindex_atomic!(mem::GenericMemory, order::Symbol, val, i::Union{Integer, CartesianIndex}...)
+    return swapindex_atomic!(mem::GenericMemory, order::Symbol, val, CartesianIndex(to_indices(mem::GenericMemory, i)))
+end
+
+#@ base/multidimensional.jl:722-752 made 738
+function swapindex_atomic!(mem::GenericMemory, order::Symbol, val, i::CartesianIndex)
+    return swapindex_atomic!(mem::GenericMemory, order::Symbol, val, Tuple(i)...)
+end
+
+#@ base/multidimensional.jl:722-752 made 742
+function swapindex_atomic!(mem::GenericMemory, order::Symbol, val, i::Integer...)
+    idcs = to_indices(mem::GenericMemory, i)
+    S = IndexStyle(mem::GenericMemory)
+    if S isa IndexLinear
+        return swapindex_atomic!(mem::GenericMemory, order::Symbol, val, _to_linear_index(mem::GenericMemory, idcs...))
+    else
+        return swapindex_atomic!(mem::GenericMemory, order::Symbol, val, _to_subscript_indices(mem::GenericMemory, idcs...))
+    end
+end
+
+#@ base/multidimensional.jl:722-752 made 734
+function replaceindex_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, expected, desired, i::Union{Integer, CartesianIndex}...)
+    return replaceindex_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, expected, desired, CartesianIndex(to_indices(mem::GenericMemory, i)))
+end
+
+#@ base/multidimensional.jl:722-752 made 738
+function replaceindex_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, expected, desired, i::CartesianIndex)
+    return replaceindex_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, expected, desired, Tuple(i)...)
+end
+
+#@ base/multidimensional.jl:722-752 made 742
+function replaceindex_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, expected, desired, i::Integer...)
+    idcs = to_indices(mem::GenericMemory, i)
+    S = IndexStyle(mem::GenericMemory)
+    if S isa IndexLinear
+        return replaceindex_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, expected, desired, _to_linear_index(mem::GenericMemory, idcs...))
+    else
+        return replaceindex_atomic!(mem::GenericMemory, success_order::Symbol, fail_order::Symbol, expected, desired, _to_subscript_indices(mem::GenericMemory, idcs...))
+    end
+end
+
+#@ base/multidimensional.jl:756-757
+@inline checkbounds(::Type{Bool}, A::AbstractArray, i::CartesianIndex) =
+    checkbounds_indices(Bool, axes(A), (i,))
+
+#@ base/multidimensional.jl:759-762
+@inline function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{CartesianIndex,Vararg})
+    inds1, rest = IteratorsMD.split(inds, Val(length(I[1])))
+    checkindex(Bool, inds1, I[1]) && checkbounds_indices(Bool, rest, tail(I))
+end
+
+#@ base/multidimensional.jl:763-764
+@inline checkindex(::Type{Bool}, inds::Tuple, I::CartesianIndex) =
+    checkbounds_indices(Bool, inds, I.I)
+
+#@ base/multidimensional.jl:765-766
+@inline checkindex(::Type{Bool}, inds::Tuple, i::AbstractRange{<:CartesianIndex}) =
+    isempty(i) | (checkindex(Bool, inds, first(i)) && checkindex(Bool, inds, last(i)))
+
+#@ base/multidimensional.jl:771-772
+@propagate_inbounds getindex(A::Array, i1::Union{Integer, CartesianIndex}, I::Union{Integer, CartesianIndex}...) =
+    A[to_indices(A, (i1, I...))...]
+
+#@ base/multidimensional.jl:773-774
+@propagate_inbounds setindex!(A::Array, v, i1::Union{Integer, CartesianIndex}, I::Union{Integer, CartesianIndex}...) =
+    (A[to_indices(A, (i1, I...))...] = v; A)
+
+#@ base/multidimensional.jl:778-779
+@inline checkbounds(::Type{Bool}, A::AbstractArray, i::AbstractArray{CartesianIndex{N}}) where {N} =
+    checkbounds_indices(Bool, axes(A), (i,))
+
+#@ base/multidimensional.jl:781-784
+@inline function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{AbstractArray{CartesianIndex{N}},Vararg}) where N
+    inds1, rest = IteratorsMD.split(inds, Val(N))
+    checkindex(Bool, inds1, I[1]) && checkbounds_indices(Bool, rest, tail(I))
+end
+
+#@ base/multidimensional.jl:785-786
+@inline checkindex(::Type{Bool}, inds::Tuple, I::CartesianIndices) =
+    checkbounds_indices(Bool, inds, I.indices)
+
+#@ base/multidimensional.jl:791-791
+@inline index_ndims(i1, I...) = (true, index_ndims(I...)...)
+
+#@ base/multidimensional.jl:792-794
+@inline function index_ndims(i1::CartesianIndex, I...)
+    (map(Returns(true), i1.I)..., index_ndims(I...)...)
+end
+
+#@ base/multidimensional.jl:795-797
+@inline function index_ndims(i1::AbstractArray{CartesianIndex{N}}, I...) where N
+    (ntuple(Returns(true), Val(N))..., index_ndims(I...)...)
+end

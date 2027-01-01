@@ -1,6 +1,58 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:362-396
+function steprange_last(start, step, stop)::typeof(stop)
+    if isa(start, AbstractFloat) || isa(step, AbstractFloat)
+        throw(ArgumentError("StepRange should not be used with floating point"))
+    end
+    if isa(start, Integer) && !isinteger(start + step)
+        throw(ArgumentError("StepRange{<:Integer} cannot have non-integer step"))
+    end
+    z = zero(step)
+    step == z && throw(ArgumentError("step cannot be zero"))
+
+    if stop == start
+        last = stop
+    else
+        if _isemptyrange(start, step, stop)
+            last = steprange_last_empty(start, step, stop)
+        else
+            # Compute absolute value of difference between `start` and `stop`
+            # (to simplify handling both signed and unsigned T and checking for signed overflow):
+            absdiff, absstep = stop > start ? (_range_wrapping_sub(stop, start), step) :
+                                                (_range_wrapping_sub(start, stop), -step)
+
+            # Compute remainder as a non-negative number:
+            if absdiff isa Signed && absdiff < zero(absdiff)
+                # unlikely, but handle the signed overflow case with unsigned rem
+                overflow_case(absdiff, absstep) = (@noinline; convert(typeof(absdiff), unsigned(absdiff) % absstep))
+                remain = overflow_case(absdiff, absstep)
+            else
+                remain = convert(typeof(absdiff), absdiff % absstep)
+            end
+            # Move `stop` closer to `start` if there is a remainder:
+            last = stop > start ? stop - remain : stop + remain
+        end
+    end
+    return last
+end
+
+#@ base/range.jl:398-407
+function steprange_last_empty(start::Integer, step, stop)::typeof(stop)
+    # empty range has a special representation where stop = start-1,
+    # which simplifies arithmetic for Signed numbers
+    if step > zero(step)
+        last = _range_wrapping_sub(start, oneunit(step))
+    else
+        last = _range_wrapping_add(start, oneunit(step))
+    end
+    return last
+end
+
+#@ base/range.jl:408-408
+steprange_last_empty(start::Bool, step, stop) = start ⊻ (step > zero(step)) # isnegative(step) ? start : !start
+
 #@ base/range.jl:410-410
 steprange_last_empty(start, step, stop) = stop
 
@@ -215,86 +267,3 @@ step(r::StepRangeLen) = r.step
 
 #@ base/range.jl:748-748
 step(r::StepRangeLen{T}) where {T<:AbstractFloat} = T(r.step)
-
-#@ base/range.jl:749-749
-step(r::LinRange) = (last(r)-first(r))/r.lendiv
-
-#@ base/range.jl:752-752
-step_hp(r::StepRangeLen) = r.step
-
-#@ base/range.jl:753-753
-step_hp(r::AbstractRange) = step(r)
-
-#@ base/range.jl:756-756
-has_offset_axes(::StepRange) = false
-
-#@ base/range.jl:760-775
-function checked_length(r::OrdinalRange{T}) where T
-    s = step(r)
-    start = first(r)
-    if isempty(r)
-        return Integer(div(start - start, oneunit(s)))
-    end
-    stop = last(r)
-    if isless(s, zero(s))
-        diff = checked_sub(start, stop)
-        s = -s
-    else
-        diff = checked_sub(stop, start)
-    end
-    a = div(diff, s)
-    return Integer(checked_add(a, oneunit(a)))
-end
-
-#@ base/range.jl:777-784
-function checked_length(r::AbstractUnitRange{T}) where T
-    # compiler optimization: remove dead cases from above
-    if isempty(r)
-        return Integer(first(r) - first(r))
-    end
-    a = checked_sub(last(r), first(r))
-    return Integer(checked_add(a, oneunit(a)))
-end
-
-#@ base/range.jl:786-801
-function length(r::OrdinalRange{T}) where T
-    s = step(r)
-    start = first(r)
-    if isempty(r)
-        return Integer(div(start - start, oneunit(s)))
-    end
-    stop = last(r)
-    if isless(s, zero(s))
-        diff = start - stop
-        s = -s
-    else
-        diff = stop - start
-    end
-    a = div(diff, s)
-    return Integer(a + oneunit(a))
-end
-
-#@ base/range.jl:803-813
-function length(r::AbstractUnitRange{T}) where T
-    @inline
-    start, stop = first(r), last(r)
-    a = oneunit(zero(stop) - zero(start))
-    if a isa Signed || stop >= start
-        a += stop - start # Signed are allowed to go negative
-    else
-        a = zero(a) # Unsigned don't necessarily underflow
-    end
-    return Integer(a)
-end
-
-#@ base/range.jl:815-815
-length(r::OneTo) = Integer(r.stop - zero(r.stop))
-
-#@ base/range.jl:816-816
-length(r::StepRangeLen) = r.len
-
-#@ base/range.jl:817-817
-length(r::LinRange) = r.len
-
-#@ base/range.jl:819-874 made 826
-(length(r::OneTo{T}) where T <: Union{Int128, Int64, UInt128, UInt64}) = r.stop

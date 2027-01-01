@@ -243,6 +243,15 @@ end
 #@ base/bitarray.jl:1448-1448
 circshift!(B::BitVector, i::Integer) = circshift!(B, B, i)
 
+#@ base/bitarray.jl:1452-1458
+function bitcount(Bc::Vector{UInt64}; init::T=0) where {T}
+    n::T = init
+    @inbounds for i = 1:length(Bc)
+        n = (n + count_ones(Bc[i])) % T
+    end
+    return n
+end
+
 #@ base/bitarray.jl:1460-1460
 _count(::typeof(identity), B::BitArray, ::Colon, init) = bitcount(B.chunks; init)
 
@@ -310,16 +319,3 @@ findfirstnot(B::BitArray) = findnextnot(B,1)
 
 #@ base/bitarray.jl:1534-1534
 findnext(testf::Function, B::BitArray, start::Integer) = _findnext_int(testf, B, Int(start))
-
-#@ base/bitarray.jl:1535-1545
-function _findnext_int(testf::Function, B::BitArray, start::Int)
-    f0::Bool = testf(false)
-    f1::Bool = testf(true)
-    !f0 && f1 && return findnext(B, start)
-    f0 && !f1 && return findnextnot(B, start)
-
-    start > 0 || throw(BoundsError(B, start))
-    start > length(B) && return nothing
-    f0 && f1 && return start
-    return nothing # last case: !f0 && !f1
-end

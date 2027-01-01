@@ -1,6 +1,89 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:749-749
+step(r::LinRange) = (last(r)-first(r))/r.lendiv
+
+#@ base/range.jl:752-752
+step_hp(r::StepRangeLen) = r.step
+
+#@ base/range.jl:753-753
+step_hp(r::AbstractRange) = step(r)
+
+#@ base/range.jl:756-756
+has_offset_axes(::StepRange) = false
+
+#@ base/range.jl:760-775
+function checked_length(r::OrdinalRange{T}) where T
+    s = step(r)
+    start = first(r)
+    if isempty(r)
+        return Integer(div(start - start, oneunit(s)))
+    end
+    stop = last(r)
+    if isless(s, zero(s))
+        diff = checked_sub(start, stop)
+        s = -s
+    else
+        diff = checked_sub(stop, start)
+    end
+    a = div(diff, s)
+    return Integer(checked_add(a, oneunit(a)))
+end
+
+#@ base/range.jl:777-784
+function checked_length(r::AbstractUnitRange{T}) where T
+    # compiler optimization: remove dead cases from above
+    if isempty(r)
+        return Integer(first(r) - first(r))
+    end
+    a = checked_sub(last(r), first(r))
+    return Integer(checked_add(a, oneunit(a)))
+end
+
+#@ base/range.jl:786-801
+function length(r::OrdinalRange{T}) where T
+    s = step(r)
+    start = first(r)
+    if isempty(r)
+        return Integer(div(start - start, oneunit(s)))
+    end
+    stop = last(r)
+    if isless(s, zero(s))
+        diff = start - stop
+        s = -s
+    else
+        diff = stop - start
+    end
+    a = div(diff, s)
+    return Integer(a + oneunit(a))
+end
+
+#@ base/range.jl:803-813
+function length(r::AbstractUnitRange{T}) where T
+    @inline
+    start, stop = first(r), last(r)
+    a = oneunit(zero(stop) - zero(start))
+    if a isa Signed || stop >= start
+        a += stop - start # Signed are allowed to go negative
+    else
+        a = zero(a) # Unsigned don't necessarily underflow
+    end
+    return Integer(a)
+end
+
+#@ base/range.jl:815-815
+length(r::OneTo) = Integer(r.stop - zero(r.stop))
+
+#@ base/range.jl:816-816
+length(r::StepRangeLen) = r.len
+
+#@ base/range.jl:817-817
+length(r::LinRange) = r.len
+
+#@ base/range.jl:819-874 made 826
+(length(r::OneTo{T}) where T <: Union{Int128, Int64, UInt128, UInt64}) = r.stop
+
 #@ base/range.jl:819-874 made 829
 function length(r::OrdinalRange{T}) where T <: Union{Int128, Int64, UInt128, UInt64}
     s = step(r)
@@ -223,70 +306,4 @@ function _empty_stop(start, step)
         stop > start && return stop
     end
     throw(OverflowError(LazyString("cannot represent an empty range starting at ", start)))
-end
-
-#@ base/range.jl:1026-1039
-function getindex(r::AbstractUnitRange, s::AbstractUnitRange{T}) where {T<:Integer}
-    @inline
-    @boundscheck checkbounds(r, s)
-
-    if T === Bool
-        return range(first(s) ? first(r) : last(r), length = last(s))
-    else
-        f = first(r)
-        start = oftype(f, f + first(s) - firstindex(r))
-        len = length(s)
-        stop = oftype(f, isempty(s) ? _empty_stop(start, step(r)) : _range_wrapping_add(start, len - oneunit(len)))
-        return range(start, stop)
-    end
-end
-
-#@ base/range.jl:1041-1045
-function getindex(r::OneTo{T}, s::OneTo) where T
-    @inline
-    @boundscheck checkbounds(r, s)
-    return OneTo(T(s.stop))
-end
-
-#@ base/range.jl:1047-1062
-function getindex(r::AbstractUnitRange, s::StepRange{T}) where {T<:Integer}
-    @inline
-    @boundscheck checkbounds(r, s)
-
-    if T === Bool
-        len = count(s)
-        return range(first(s) ? first(r) : last(r), step=oneunit(eltype(r)), length=len)
-    else
-        f = first(r)
-        start = oftype(f, f + s.start - firstindex(r))
-        st = step(s)
-        len = length(s)
-        stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)
-        return range(start, stop; step=st)
-    end
-end
-
-#@ base/range.jl:1064-1086
-function getindex(r::StepRange, s::AbstractRange{T}) where {T<:Integer}
-    @inline
-    @boundscheck checkbounds(r, s)
-
-    if T === Bool
-        # treat as a zero, one, or two-element vector, where at most one element is true
-        # staying inbounds on the original range (preserving either start or
-        # stop as either stop or start, depending on the length)
-        st = step(s)
-        nonempty = st > zero(st) ? last(s) : first(s)
-        # n.b. isempty(r) implies isempty(r) which means !nonempty and !first(s)
-        range((first(s) ⊻ nonempty) ⊻ isempty(r) ? last(r) : first(r), step=step(r), length=Int(nonempty))
-    else
-        f = r.start
-        fs = first(s)
-        st = r.step
-        start = oftype(f, f + (fs - firstindex(r)) * st)
-        st *= step(s)
-        len = length(s)
-        stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)
-        return range(start, stop; step=st)
-    end
 end

@@ -56,6 +56,15 @@ end
     Ai
 end
 
+#@ base/abstractarray.jl:2916-2916
+stack(iter; dims::D=:) where {D} = _stack(dims, iter)
+
+#@ base/abstractarray.jl:2945-2945
+stack(f, iter; dims::D=:) where {D} = _stack(dims, f(x) for x in iter)
+
+#@ base/abstractarray.jl:2946-2946
+stack(f, xs, yzs...; dims::D=:) where {D} = _stack(dims, f(xy...) for xy in zip(xs, yzs...))
+
 #@ base/abstractarray.jl:2948-2948
 _stack(dims::D, iter) where {D<:Union{Integer, Colon}} = _stack(dims, IteratorSize(iter), iter)
 
@@ -293,9 +302,3 @@ _sub2ind(::Indices) = 1
 
 #@ base/abstractarray.jl:3174-3174
 _sub2ind(::Tuple{}, I::Integer...) = (@inline; _sub2ind_recurse((), 1, 1, I...))
-
-#@ base/abstractarray.jl:3177-3177
-_sub2ind(dims::DimsInteger, I::Integer...) = (@inline; _sub2ind_recurse(dims, 1, 1, I...))
-
-#@ base/abstractarray.jl:3178-3178
-_sub2ind(inds::Indices, I::Integer...) = (@inline; _sub2ind_recurse(inds, 1, 1, I...))

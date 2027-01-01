@@ -264,18 +264,3 @@ end
 
 #@ base/range.jl:359-359
 _isemptyrange(start, step, stop) = (start != stop) & ((step > zero(step)) != (stop > start))
-
-#@ base/range.jl:398-407
-function steprange_last_empty(start::Integer, step, stop)::typeof(stop)
-    # empty range has a special representation where stop = start-1,
-    # which simplifies arithmetic for Signed numbers
-    if step > zero(step)
-        last = _range_wrapping_sub(start, oneunit(step))
-    else
-        last = _range_wrapping_add(start, oneunit(step))
-    end
-    return last
-end
-
-#@ base/range.jl:408-408
-steprange_last_empty(start::Bool, step, stop) = start ⊻ (step > zero(step)) # isnegative(step) ? start : !start

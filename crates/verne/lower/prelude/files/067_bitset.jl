@@ -46,6 +46,19 @@ function ==(s1::BitSet, s2::BitSet)
     Core._unheld_body()
 end
 
+#@ base/bitset.jl:402-412
+function issubset(a::BitSet, b::BitSet)
+    n = length(a.bits)
+    shift = b.offset - a.offset
+    i, j = shift, shift + length(b.bits)
+
+    f(a, b) = a == a & b
+    return (
+        all(@inbounds iszero(a.bits[i]) for i in 1:min(n, i)) &&
+        all(@inbounds f(a.bits[i], b.bits[i - shift]) for i in max(1, i+1):min(n, j)) &&
+        all(@inbounds iszero(a.bits[i]) for i in max(1, j+1):n))
+end
+
 #@ base/bitset.jl:413-413
 ⊊(a::BitSet, b::BitSet) = a <= b && a != b
 

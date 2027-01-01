@@ -47,6 +47,21 @@ const Cvoid = Nothing
 
 # ---- arrays (#2061)
 
+#@ base/boot.jl:548-551
+struct UndefKeywordError <: Exception
+    var::Symbol
+    UndefKeywordError(var::Symbol) = new(var)
+end
+
+#@ base/boot.jl:564-567
+struct AssertionError <: Exception
+    msg::AbstractString
+    AssertionError(msg::AbstractString) = (@noinline; new(msg))
+end
+
+#@ base/boot.jl:568-568
+AssertionError() = (@noinline; AssertionError(""))
+
 #@ base/boot.jl:748-748
 const NTuple{N,T} = Tuple{Vararg{T,N}}
 

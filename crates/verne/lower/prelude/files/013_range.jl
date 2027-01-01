@@ -1,6 +1,73 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:1310-1325
+function _findin(r::AbstractRange{<:Integer}, span::AbstractUnitRange{<:Integer})
+    fspan = first(span)
+    lspan = last(span)
+    fr = first(r)
+    lr = last(r)
+    if isempty(r) || isempty(span) || max(fr, lr) < fspan || min(fr, lr) > lspan
+        ifirst, ilast = 1, 0
+    elseif step(r) >= 0
+        ifirst = searchsortedfirst(r, fspan)
+        ilast = searchsortedlast(r, lspan)
+    else
+        ifirst = searchsortedfirst(r, lspan, Reverse)
+        ilast = searchsortedlast(r, fspan, Reverse)
+    end
+    r isa AbstractUnitRange ? (ifirst:ilast) : (ifirst:1:ilast)
+end
+
+#@ base/range.jl:1327-1327
+issubset(r::OneTo, s::OneTo) = r.stop <= s.stop
+
+#@ base/range.jl:1329-1330
+issubset(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) =
+    isempty(r) || (first(r) >= first(s) && last(r) <= last(s))
+
+#@ base/range.jl:1334-1334
+-(r::OrdinalRange) = range(-first(r), step=negate(step(r)), length=length(r))
+
+#@ base/range.jl:1335-1336
+-(r::StepRangeLen{T,R,S,L}) where {T,R,S,L} =
+    StepRangeLen{T,R,S,L}(-r.ref, -r.step, r.len, r.offset)
+
+#@ base/range.jl:1337-1340
+function -(r::LinRange)
+    start = -r.start
+    LinRange{typeof(start)}(start, -r.stop, length(r))
+end
+
+#@ base/range.jl:1343-1343
+el_same(::Type{T}, a::Type{<:AbstractArray{T,n}}, b::Type{<:AbstractArray{T,n}}) where {T,n}   = a # we assume a === b
+
+#@ base/range.jl:1344-1344
+el_same(::Type{T}, a::Type{<:AbstractArray{T,n}}, b::Type{<:AbstractArray{S,n}}) where {T,S,n} = a
+
+#@ base/range.jl:1345-1345
+el_same(::Type{T}, a::Type{<:AbstractArray{S,n}}, b::Type{<:AbstractArray{T,n}}) where {T,S,n} = b
+
+#@ base/range.jl:1346-1346
+el_same(::Type, a, b) = promote_typejoin(a, b)
+
+#@ base/range.jl:1348-1349
+promote_rule(a::Type{UnitRange{T1}}, b::Type{UnitRange{T2}}) where {T1,T2} =
+    el_same(promote_type(T1, T2), a, b)
+
+#@ base/range.jl:1350-1350
+UnitRange{T}(r::UnitRange{T}) where {T<:Real} = r
+
+#@ base/range.jl:1351-1351
+UnitRange{T}(r::UnitRange) where {T<:Real} = UnitRange{T}(r.start, r.stop)
+
+#@ base/range.jl:1353-1354
+promote_rule(a::Type{OneTo{T1}}, b::Type{OneTo{T2}}) where {T1,T2} =
+    el_same(promote_type(T1, T2), a, b)
+
+#@ base/range.jl:1355-1355
+OneTo{T}(r::OneTo{T}) where {T<:Integer} = r
+
 #@ base/range.jl:1356-1356
 OneTo{T}(r::OneTo) where {T<:Integer} = OneTo{T}(r.stop)
 
@@ -223,35 +290,3 @@ in(x::T, r::AbstractRange{T}) where {T} = _in_range(x, r)
 
 #@ base/range.jl:1502-1502
 in(x::Integer, r::AbstractUnitRange{<:Integer}) = (first(r) <= x) & (x <= last(r))
-
-#@ base/range.jl:1504-1507
-in(x::Real, r::AbstractRange{T}) where {T<:Integer} =
-    isinteger(x) && !isempty(r) &&
-    (iszero(step(r)) ? x == first(r) : (x >= minimum(r) && x <= maximum(r) &&
-        (mod(convert(T,x),step(r))-mod(first(r),step(r)) == 0)))
-
-#@ base/range.jl:1508-1511
-in(x::AbstractChar, r::AbstractRange{<:AbstractChar}) =
-    !isempty(r) &&
-    (iszero(step(r)) ? x == first(r) : (x >= minimum(r) && x <= maximum(r) &&
-        (mod(Int(x) - Int(first(r)), step(r)) == 0)))
-
-#@ base/range.jl:1540-1545
-function +(r1::StepRangeLen{T,S}, r2::StepRangeLen{T,S}) where {T,S}
-    len = length(r1)
-    (len == length(r2) ||
-     throw(DimensionMismatch("argument dimensions must match: length of r1 is $len, length of r2 is $(length(r2))")))
-    StepRangeLen(first(r1)+first(r2), step(r1)+step(r2), len)
-end
-
-#@ base/range.jl:1547-1547
--(r1::StepRangeLen, r2::StepRangeLen) = +(r1, -r2)
-
-#@ base/range.jl:1571-1571
-mod(i::Integer, r::OneTo) = mod1(i, last(r))
-
-#@ base/range.jl:1572-1572
-mod(i::Integer, r::AbstractUnitRange{<:Integer}) = mod(i-first(r), length(r)) + first(r)
-
-#@ base/range.jl:1615-1615
-logrange(start::Real, stop::Real, length::Integer) = LogRange(start, stop, Int(length))

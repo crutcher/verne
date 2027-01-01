@@ -1,271 +1,248 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/multidimensional.jl:798-798
-index_ndims() = ()
-
-#@ base/multidimensional.jl:802-802
-@inline index_dimsum(i1, I...) = (index_dimsum(I...)...,)
-
-#@ base/multidimensional.jl:803-803
-@inline index_dimsum(::Colon, I...) = (true, index_dimsum(I...)...)
-
-#@ base/multidimensional.jl:804-804
-@inline index_dimsum(::AbstractArray{Bool}, I...) = (true, index_dimsum(I...)...)
-
-#@ base/multidimensional.jl:805-807
-@inline function index_dimsum(::AbstractArray{<:Any,N}, I...) where N
-    (ntuple(Returns(true), Val(N))..., index_dimsum(I...)...)
-end
-
-#@ base/multidimensional.jl:808-808
-index_dimsum() = ()
-
-#@ base/multidimensional.jl:811-811
-index_lengths() = ()
-
-#@ base/multidimensional.jl:812-812
-@inline index_lengths(::Real, rest...) = (1, index_lengths(rest...)...)
-
-#@ base/multidimensional.jl:813-813
-@inline index_lengths(A::AbstractArray, rest...) = (length(A), index_lengths(rest...)...)
-
-#@ base/multidimensional.jl:817-817
-index_shape() = ()
-
-#@ base/multidimensional.jl:818-818
-@inline index_shape(::Real, rest...) = index_shape(rest...)
-
-#@ base/multidimensional.jl:819-819
-@inline index_shape(A::AbstractArray, rest...) = (axes(A)..., index_shape(rest...)...)
-
-#@ base/multidimensional.jl:821-821
-index_sizes() = ()
-
-#@ base/multidimensional.jl:822-822
-@inline index_sizes(::Real, rest...) = index_sizes(rest...)
-
-#@ base/multidimensional.jl:823-823
-@inline index_sizes(A::AbstractArray, rest...) = (size(A)..., index_sizes(rest...)...)
-
-#@ base/multidimensional.jl:833-837
-struct LogicalIndex{T, A<:AbstractArray{Bool}} <: AbstractVector{T}
-    mask::A
-    sum::Int
-    LogicalIndex{T,A}(mask::A) where {T,A<:AbstractArray{Bool}} = new(mask, count(mask))
-end
-
-#@ base/multidimensional.jl:838-838
-LogicalIndex(mask::AbstractVector{Bool}) = LogicalIndex{Int, typeof(mask)}(mask)
-
-#@ base/multidimensional.jl:839-839
-LogicalIndex(mask::AbstractArray{Bool, N}) where {N} = LogicalIndex{CartesianIndex{N}, typeof(mask)}(mask)
-
-#@ base/multidimensional.jl:840-840
-LogicalIndex{Int}(mask::AbstractArray) = LogicalIndex{Int, typeof(mask)}(mask)
-
-#@ base/multidimensional.jl:841-841
-size(L::LogicalIndex) = (L.sum,)
-
-#@ base/multidimensional.jl:842-842
-collect(L::LogicalIndex) = [i for i in L]
-
-#@ base/multidimensional.jl:850-853
-@inline function iterate(L::LogicalIndex{Int})
-    r = LinearIndices(L.mask)
-    iterate(L, (1, r))
-end
-
-#@ base/multidimensional.jl:854-857
-@inline function iterate(L::LogicalIndex{<:CartesianIndex})
-    r = CartesianIndices(axes(L.mask))
-    iterate(L, (1, r))
-end
-
-#@ base/multidimensional.jl:858-871
-@propagate_inbounds function iterate(L::LogicalIndex, s)
-    # We're looking for the n-th true element, using iterator r at state i
-    n = s[1]
-    n > length(L) && return nothing
-    #unroll once to help inference, cf issue #29418
-    idx, i = iterate(tail(s)...)::Tuple{Any,Any}
-    s = (n+1, s[2], i)
-    L.mask[idx] && return (idx, s)
-    while true
-        idx, i = iterate(tail(s)...)::Tuple{Any,Any}
-        s = (n+1, s[2], i)
-        L.mask[idx] && return (idx, s)
+#@ base/multidimensional.jl:75-78
+    struct CartesianIndex{N} <: AbstractCartesianIndex{N}
+        I::NTuple{N,Int}
+        CartesianIndex{N}(index::NTuple{N,Integer}) where {N} = new(index)
     end
-end
 
-#@ base/multidimensional.jl:873-877
-@inline function iterate(L::LogicalIndex{Int,<:BitArray})
-    L.sum == 0 && return nothing
-    Bc = L.mask.chunks
-    return iterate(L, (1, 1, (), @inbounds Bc[1]))
-end
+#@ base/multidimensional.jl:80-80
+    CartesianIndex(index::NTuple{N,Integer}) where {N} = CartesianIndex{N}(index)
 
-#@ base/multidimensional.jl:878-883
-@inline function iterate(L::LogicalIndex{<:CartesianIndex,<:BitArray})
-    L.sum == 0 && return nothing
-    Bc = L.mask.chunks
-    irest = ntuple(one, ndims(L.mask)-1)
-    return iterate(L, (1, 1, irest, @inbounds Bc[1]))
-end
+#@ base/multidimensional.jl:81-81
+    CartesianIndex(index::Integer...) = CartesianIndex(index)
 
-#@ base/multidimensional.jl:899-899
-checkbounds(::Type{Bool}, A::AbstractArray, i::LogicalIndex) = checkbounds(Bool, A, i.mask)
+#@ base/multidimensional.jl:82-82
+    CartesianIndex{N}(index::Vararg{Integer,N}) where {N} = CartesianIndex{N}(index)
 
-#@ base/multidimensional.jl:901-901
-checkindex(::Type{Bool}, inds::AbstractUnitRange, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
+#@ base/multidimensional.jl:84-84
+    CartesianIndex{N}(index::Tuple) where {N} = CartesianIndex{N}(fill_to_length(index, 1, Val(N)))
 
-#@ base/multidimensional.jl:902-902
-checkindex(::Type{Bool}, inds::Tuple, i::LogicalIndex) = checkindex(Bool, inds, i.mask)
+#@ base/multidimensional.jl:85-85
+    CartesianIndex{N}(index::Integer...) where {N} = CartesianIndex{N}(index)
 
-#@ base/multidimensional.jl:904-905
-setindex!(A::Array, X::AbstractArray, I::LogicalIndex{Int}) =
-    (@_propagate_inbounds_meta; _setindex!(IndexStyle(A), A, X, I))
+#@ base/multidimensional.jl:86-86
+    CartesianIndex{N}() where {N} = CartesianIndex{N}(())
 
-#@ base/multidimensional.jl:909-910
-checkbounds(::Type{Bool}, A::AbstractArray, i::AbstractArray{Bool}) =
-    checkbounds_indices(Bool, axes(A), (i,))
+#@ base/multidimensional.jl:88-88
+    CartesianIndex{N}(index::CartesianIndex{N}) where {N} = index
 
-#@ base/multidimensional.jl:912-913
-checkbounds(::Type{Bool}, A::AbstractArray, i::AbstractVector{Bool}) =
-    checkindex(Bool, eachindex(IndexLinear(), A), i)
+#@ base/multidimensional.jl:101-101
+    length(::CartesianIndex{N}) where {N} = N
 
-#@ base/multidimensional.jl:914-917
-@inline function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{AbstractArray{Bool},Vararg})
-    inds1, rest = IteratorsMD.split(inds, Val(ndims(I[1])))
-    checkindex(Bool, inds1, I[1]) && checkbounds_indices(Bool, rest, tail(I))
-end
+#@ base/multidimensional.jl:102-102
+    length(::Type{CartesianIndex{N}}) where {N} = N
 
-#@ base/multidimensional.jl:918-918
-checkindex(::Type{Bool}, inds::AbstractUnitRange, I::AbstractVector{Bool}) = axes1(I) == inds
+#@ base/multidimensional.jl:105-105
+    getindex(index::CartesianIndex, i::Integer) = index.I[i]
 
-#@ base/multidimensional.jl:919-919
-checkindex(::Type{Bool}, inds::AbstractUnitRange, I::AbstractRange{Bool}) = axes1(I) == inds
+#@ base/multidimensional.jl:106-106
+    firstindex(index::CartesianIndex) = firstindex(index.I)
 
-#@ base/multidimensional.jl:920-920
-checkindex(::Type{Bool}, inds::Tuple, I::AbstractArray{Bool}) = _check_boolean_axes(inds, axes(I))
+#@ base/multidimensional.jl:107-107
+    lastindex(index::CartesianIndex) = lastindex(index.I)
 
-#@ base/multidimensional.jl:921-921
-_check_boolean_axes(inds::Tuple, axes::Tuple) = (inds[1] == axes[1]) && _check_boolean_axes(tail(inds), tail(axes))
+#@ base/multidimensional.jl:108-108
+    Base.get(A::AbstractArray, I::CartesianIndex, default) = get(A, I.I, default)
 
-#@ base/multidimensional.jl:922-922
-_check_boolean_axes(::Tuple{}, axes::Tuple) = all(==(OneTo(1)), axes)
+#@ base/multidimensional.jl:109-109
+    eltype(::Type{T}) where {T<:CartesianIndex} = eltype(fieldtype(T, :I))
 
-#@ base/multidimensional.jl:924-924
-ensure_indexable(I::Tuple{}) = ()
+#@ base/multidimensional.jl:112-112
+    Tuple(index::CartesianIndex) = index.I
 
-#@ base/multidimensional.jl:925-925
-@inline ensure_indexable(I::Tuple{Any, Vararg{Any}}) = (I[1], ensure_indexable(tail(I))...)
+#@ base/multidimensional.jl:114-114
+    Base.setindex(x::CartesianIndex,i,j) = CartesianIndex(Base.setindex(Tuple(x),i,j))
 
-#@ base/multidimensional.jl:926-926
-@inline ensure_indexable(I::Tuple{LogicalIndex, Vararg{Any}}) = (collect(I[1]), ensure_indexable(tail(I))...)
+#@ base/multidimensional.jl:117-117
+    Base.:(==)(a::CartesianIndex{N}, b::CartesianIndex{N}) where N = a.I == b.I
 
-#@ base/multidimensional.jl:930-930
-@inline to_indices(A, I::Tuple{Vararg{Union{Integer, CartesianIndex}}}) = to_indices(A, (), I)
+#@ base/multidimensional.jl:120-120
+    zero(::CartesianIndex{N}) where {N} = zero(CartesianIndex{N})
 
-#@ base/multidimensional.jl:931-931
-_drop_zerodim(I::Tuple{CartesianIndex{0}, Vararg}) = (@inline; _drop_zerodim(tail(I)))
+#@ base/multidimensional.jl:121-121
+    zero(::Type{CartesianIndex{N}}) where {N} = CartesianIndex(ntuple(Returns(0), Val(N)))
 
-#@ base/multidimensional.jl:934-937
-@inline function to_indices(A, inds, I::Tuple{CartesianIndex{N}, Vararg}) where N
-    _, indstail = IteratorsMD.split(inds, Val(N))
-    (map(Fix1(to_index, A), I[1].I)..., to_indices(A, indstail, tail(I))...)
-end
+#@ base/multidimensional.jl:122-122
+    oneunit(::CartesianIndex{N}) where {N} = oneunit(CartesianIndex{N})
 
-#@ base/multidimensional.jl:939-942
-@inline function to_indices(A, inds, I::Tuple{AbstractArray{CartesianIndex{N}}, Vararg}) where N
-    _, indstail = IteratorsMD.split(inds, Val(N))
-    (to_index(A, I[1]), to_indices(A, indstail, tail(I))...)
-end
+#@ base/multidimensional.jl:123-123
+    oneunit(::Type{CartesianIndex{N}}) where {N} = CartesianIndex(ntuple(Returns(1), Val(N)))
 
-#@ base/multidimensional.jl:944-947
-@inline function to_indices(A, inds, I::Tuple{AbstractArray{Bool, N}, Vararg}) where N
-    _, indstail = IteratorsMD.split(inds, Val(N))
-    (to_index(A, I[1]), to_indices(A, indstail, tail(I))...)
-end
+#@ base/multidimensional.jl:126-126
+    @inline (+)(index::CartesianIndex) = index
 
-#@ base/multidimensional.jl:949-949
-@inline to_indices(A, I::Tuple{AbstractArray{Bool}}) = (_maybe_linear_logical_index(IndexStyle(A), A, I[1]),)
+#@ base/multidimensional.jl:127-128
+    @inline (-)(index::CartesianIndex{N}) where {N} =
+        CartesianIndex{N}(map(-, index.I))
 
-#@ base/multidimensional.jl:950-950
-_maybe_linear_logical_index(::IndexStyle, A, i) = to_index(A, i)
+#@ base/multidimensional.jl:129-130
+    @inline (+)(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
+        CartesianIndex{N}(map(+, index1.I, index2.I))
 
-#@ base/multidimensional.jl:951-951
-_maybe_linear_logical_index(::IndexLinear, A, i) = LogicalIndex{Int}(i)
+#@ base/multidimensional.jl:131-132
+    @inline (-)(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
+        CartesianIndex{N}(map(-, index1.I, index2.I))
 
-#@ base/multidimensional.jl:954-955
-@inline to_indices(A, inds, I::Tuple{Colon, Vararg}) =
-    (uncolon(inds), to_indices(A, Base.safe_tail(inds), tail(I))...)
+#@ base/multidimensional.jl:133-134
+    @inline min(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
+        CartesianIndex{N}(map(min, index1.I, index2.I))
 
-#@ base/multidimensional.jl:957-957
-uncolon(::Tuple{}) = Slice(OneTo(1))
+#@ base/multidimensional.jl:135-136
+    @inline max(index1::CartesianIndex{N}, index2::CartesianIndex{N}) where {N} =
+        CartesianIndex{N}(map(max, index1.I, index2.I))
 
-#@ base/multidimensional.jl:958-958
-uncolon(inds::Tuple) = Slice(inds[1])
+#@ base/multidimensional.jl:138-138
+    @inline (*)(a::Integer, index::CartesianIndex{N}) where {N} = CartesianIndex{N}(map(x->a*x, index.I))
 
-#@ base/multidimensional.jl:966-966
-@propagate_inbounds _prechecked_iterate(iter) = iterate(iter)
+#@ base/multidimensional.jl:139-139
+    @inline (*)(index::CartesianIndex, a::Integer) = *(a,index)
 
-#@ base/multidimensional.jl:967-967
-@propagate_inbounds _prechecked_iterate(iter, state) = iterate(iter, state)
+#@ base/multidimensional.jl:142-142
+    isless(I1::CartesianIndex{N}, I2::CartesianIndex{N}) where {N} = isless(reverse(I1.I), reverse(I2.I))
 
-#@ base/multidimensional.jl:969-969
-_prechecked_iterate(iter::AbstractUnitRange) = first(iter), first(iter)
+#@ base/multidimensional.jl:145-145
+    convert(::Type{T}, index::CartesianIndex{1}) where {T<:Number} = convert(T, index[1])
 
-#@ base/multidimensional.jl:970-973
-function _prechecked_iterate(iter::AbstractUnitRange, i)
-    i′ = convert(eltype(iter), i + step(iter))
-    return i′, i′
-end
+#@ base/multidimensional.jl:146-146
+    convert(::Type{T}, index::CartesianIndex) where {T<:Tuple} = convert(T, index.I)
 
-#@ base/multidimensional.jl:974-974
-_prechecked_iterate(iter::LinearIndices) = first(iter), first(iter)
+#@ base/multidimensional.jl:149-149
+    const cartindexhash_seed = UInt == UInt64 ? 0xd60ca92f8284b8b0 : 0xf2ea7c2e
 
-#@ base/multidimensional.jl:975-978
-function _prechecked_iterate(iter::LinearIndices, i)
-    i′ = i + 1
-    return i′, i′
-end
+#@ base/multidimensional.jl:150-156
+    function Base.hash(ci::CartesianIndex, h::UInt)
+        h ⊻= cartindexhash_seed
+        for i in ci.I
+            h = hash(i, h)
+        end
+        return h
+    end
 
-#@ base/multidimensional.jl:979-979
-_prechecked_iterate(iter::CartesianIndices) = first(iter), first(iter)
+#@ base/multidimensional.jl:159-164
+    function Base.nextind(a::AbstractArray{<:Any,N}, i::CartesianIndex{N}) where {N}
+        iter = CartesianIndices(axes(a))
+        # might overflow
+        I = inc(i.I, iter.indices)
+        return I
+    end
 
-#@ base/multidimensional.jl:980-983
-function _prechecked_iterate(iter::CartesianIndices, i::CartesianIndex)
-    i′ = IteratorsMD.inc(i.I, iter.indices)
-    return i′, i′
-end
+#@ base/multidimensional.jl:165-170
+    function Base.prevind(a::AbstractArray{<:Any,N}, i::CartesianIndex{N}) where {N}
+        iter = CartesianIndices(axes(a))
+        # might underflow
+        I = dec(i.I, iter.indices)
+        return I
+    end
 
-#@ base/multidimensional.jl:984-984
-_prechecked_iterate(iter::SCartesianIndices2) = first(iter), first(iter)
+#@ base/multidimensional.jl:172-172
+    Base._ind2sub(t::Tuple, ind::CartesianIndex) = Tuple(ind)
 
-#@ base/multidimensional.jl:991-991
-getindex(x::Union{Number,AbstractChar}, ::CartesianIndex{0}) = x
+#@ base/multidimensional.jl:176-177
+    Base.iterate(::CartesianIndex) =
+        error("iteration is deliberately unsupported for CartesianIndex. Use `I` rather than `I...`, or use `Tuple(I)...`")
 
-#@ base/multidimensional.jl:992-992
-getindex(t::Tuple,  i::CartesianIndex{1}) = getindex(t, i.I[1])
+#@ base/multidimensional.jl:180-182
+    Base.range_start_step_length(start::CartesianIndex, step::CartesianIndex, len::Integer) =
+        error("range with a specified length is deliberately unsupported for CartesianIndex arguments."*
+            " Use StepRangeLen($start, $step, $len) to construct this range")
 
-#@ base/multidimensional.jl:997-1000
-@inline function _getindex(l::IndexStyle, A::AbstractArray, I::Union{Real, AbstractArray}...)
-    @boundscheck checkbounds(A, I...)
-    return _unsafe_getindex(l, _maybe_reshape(l, A, I...), I...)
-end
+#@ base/multidimensional.jl:192-192
+    Base.in(x::CartesianIndex, r::AbstractRange{<:CartesianIndex}) = false
 
-#@ base/multidimensional.jl:1002-1002
-_maybe_reshape(::IndexLinear, A::AbstractArray, I...) = A
+#@ base/multidimensional.jl:193-208
+    function Base.in(x::CartesianIndex{N}, r::AbstractRange{CartesianIndex{N}}) where {N}
+        isempty(r) && return false
+        f, st, l = first(r), step(r), last(r)
+        # The n-th element of the range is a CartesianIndex
+        # whose elements are the n-th along each dimension
+        # Find the first dimension along which the index is changing,
+        # so that n may be uniquely determined
+        for i in 1:N
+            iszero(st[i]) && continue
+            n = findfirst(==(x[i]), f[i]:st[i]:l[i])
+            isnothing(n) && return false
+            return r[n] == x
+        end
+        # if the step is zero, the elements are identical, so compare with the first
+        return x == f
+    end
 
-#@ base/multidimensional.jl:1003-1003
-_maybe_reshape(::IndexCartesian, A::AbstractVector, I...) = A
+#@ base/multidimensional.jl:211-211
+    const OrdinalRangeInt = OrdinalRange{Int, Int}
 
-#@ base/multidimensional.jl:1004-1004
-@inline _maybe_reshape(::IndexCartesian, A::AbstractArray, I...) = __maybe_reshape(A, index_ndims(I...))
+#@ base/multidimensional.jl:294-296
+    struct CartesianIndices{N,R<:NTuple{N,OrdinalRangeInt}} <: AbstractArray{CartesianIndex{N},N}
+        indices::R
+    end
 
-#@ base/multidimensional.jl:1005-1005
-@inline __maybe_reshape(A::AbstractArray{T,N}, ::NTuple{N,Any}) where {T,N} = A
+#@ base/multidimensional.jl:298-298
+    CartesianIndices(::Tuple{}) = CartesianIndices{0,typeof(())}(())
 
-#@ base/multidimensional.jl:1006-1006
-@inline __maybe_reshape(A::AbstractArray, ::NTuple{N,Any}) where {N} = reshape(A, Val(N))
+#@ base/multidimensional.jl:299-302
+    function CartesianIndices(inds::NTuple{N,OrdinalRange{<:Integer, <:Integer}}) where {N}
+        indices = map(r->convert(OrdinalRangeInt, r), inds)
+        CartesianIndices{N, typeof(indices)}(indices)
+    end
+
+#@ base/multidimensional.jl:304-304
+    CartesianIndices(index::CartesianIndex) = CartesianIndices(index.I)
+
+#@ base/multidimensional.jl:305-306
+    CartesianIndices(inds::NTuple{N,Union{<:Integer,OrdinalRange{<:Integer}}}) where {N} =
+        CartesianIndices(map(_convert2ind, inds))
+
+#@ base/multidimensional.jl:308-308
+    CartesianIndices(A::AbstractArray) = CartesianIndices(axes(A))
+
+#@ base/multidimensional.jl:319-319
+    _xform_index(i) = i
+
+#@ base/multidimensional.jl:320-320
+    _xform_index(i::OneTo) = i.stop
+
+#@ base/multidimensional.jl:349-350
+    (:)(I::CartesianIndex{N}, J::CartesianIndex{N}) where N =
+        CartesianIndices(map((i,j) -> i:j, Tuple(I), Tuple(J)))
+
+#@ base/multidimensional.jl:351-352
+    (:)(I::CartesianIndex{N}, S::CartesianIndex{N}, J::CartesianIndex{N}) where N =
+        CartesianIndices(map((i,s,j) -> i:s:j, Tuple(I), Tuple(S), Tuple(J)))
+
+#@ base/multidimensional.jl:354-355
+    promote_rule(::Type{CartesianIndices{N,R1}}, ::Type{CartesianIndices{N,R2}}) where {N,R1,R2} =
+        CartesianIndices{N,Base.indices_promote_type(R1,R2)}
+
+#@ base/multidimensional.jl:358-361 made 359 in IteratorsMD
+(convert(::Type{NTuple{N, OrdinalRange{Int64, Int64}}}, R::CartesianIndices{N}) where N) = map((x->convert(OrdinalRange{Int64, Int64}, x)), R.indices)
+
+#@ base/multidimensional.jl:358-361 made 359 in IteratorsMD
+(convert(::Type{NTuple{N, StepRange{Int64, Int64}}}, R::CartesianIndices{N}) where N) = map((x->convert(StepRange{Int64, Int64}, x)), R.indices)
+
+#@ base/multidimensional.jl:358-361 made 359 in IteratorsMD
+(convert(::Type{NTuple{N, AbstractUnitRange{Int64}}}, R::CartesianIndices{N}) where N) = map((x->convert(AbstractUnitRange{Int64}, x)), R.indices)
+
+#@ base/multidimensional.jl:362-363
+    convert(::Type{NTuple{N,AbstractUnitRange}}, R::CartesianIndices{N}) where {N} =
+        convert(NTuple{N,AbstractUnitRange{Int}}, R)
+
+#@ base/multidimensional.jl:364-365
+    convert(::Type{NTuple{N,UnitRange{Int}}}, R::CartesianIndices{N}) where {N} =
+        UnitRange{Int}.(convert(NTuple{N,AbstractUnitRange}, R))
+
+#@ base/multidimensional.jl:366-367
+    convert(::Type{NTuple{N,UnitRange}}, R::CartesianIndices{N}) where {N} =
+        UnitRange.(convert(NTuple{N,AbstractUnitRange}, R))
+
+#@ base/multidimensional.jl:368-369
+    convert(::Type{Tuple{Vararg{AbstractUnitRange{Int}}}}, R::CartesianIndices{N}) where {N} =
+        convert(NTuple{N,AbstractUnitRange{Int}}, R)
+
+#@ base/multidimensional.jl:370-371
+    convert(::Type{Tuple{Vararg{AbstractUnitRange}}}, R::CartesianIndices) =
+        convert(Tuple{Vararg{AbstractUnitRange{Int}}}, R)
+
+#@ base/multidimensional.jl:372-373
+    convert(::Type{Tuple{Vararg{UnitRange{Int}}}}, R::CartesianIndices{N}) where {N} =
+        convert(NTuple{N,UnitRange{Int}}, R)

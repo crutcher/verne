@@ -1,6 +1,32 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/indices.jl:396-400
+function getindex(S::IdentityUnitRange, i::StepRange{Bool})
+    @inline
+    @boundscheck checkbounds(S, i)
+    range(first(i) ? first(S) : last(S), length = count(i), step = Int(step(i)))
+end
+
+#@ base/indices.jl:418-418
+iterate(S::IdentityUnitRange, s...) = iterate(S.indices, s...)
+
+#@ base/indices.jl:477-479
+struct LinearIndices{N,R<:NTuple{N,AbstractUnitRange{Int}}} <: AbstractArray{Int,N}
+    indices::R
+end
+
+#@ base/indices.jl:480-481
+convert(::Type{LinearIndices{N,R}}, inds::LinearIndices{N}) where {N,R<:NTuple{N,AbstractUnitRange{Int}}} =
+    LinearIndices{N,R}(convert(R, inds.indices))::LinearIndices{N,R}
+
+#@ base/indices.jl:483-483
+LinearIndices(::Tuple{}) = LinearIndices{0,typeof(())}(())
+
+#@ base/indices.jl:484-485
+LinearIndices(inds::NTuple{N,AbstractUnitRange{<:Integer}}) where {N} =
+    LinearIndices(map(r->convert(AbstractUnitRange{Int}, r), inds))
+
 #@ base/indices.jl:486-487
 LinearIndices(inds::NTuple{N,Union{<:Integer,AbstractUnitRange{<:Integer}}}) where {N} =
     LinearIndices(map(_convert2ind, inds))

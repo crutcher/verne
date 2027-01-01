@@ -1,152 +1,196 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/hashing.jl:523-661
+#@ base/hashing.jl:315-390
 @assume_effects :terminates_globally function hash_bytes(
-        iter,
+        ptr::Ptr{UInt8},
+        n::Int,
         seed::UInt64,
-        secret::NTuple{4, UInt64}
-    )
+        secret::NTuple{4, UInt64},
+        ::Val{A}=Val(1)
+    ) where {A}
+    # Adapted with gratitude from [rapidhash](https://github.com/Nicoshev/rapidhash)
+    align = min(A, 8)
+    buflen = UInt64(n)
     seed = seed ⊻ hash_mix(seed ⊻ secret[3], secret[2])
 
     a = zero(UInt64)
     b = zero(UInt64)
-    buflen = zero(UInt64)
+    i = buflen
 
-    see1 = seed
-    see2 = seed
-    l0 = zero(UInt64)
-    l1 = zero(UInt64)
-    l2 = zero(UInt64)
-    l3 = zero(UInt64)
-    l4 = zero(UInt64)
-    l5 = zero(UInt64)
-    b0 = 0x0
-    b1 = 0x0
-    b2 = 0x0
-    b3 = 0x0
-    b4 = 0x0
-    b5 = 0x0
-    t0 = zero(UInt64)
-    t1 = zero(UInt64)
-
-    # Handle first iteration separately
-    read = read_uint64_from_uint8_iter(iter)
-    if read !== nothing
-        l0, state, b0 = read
-        # Repeat hashing chunks until a short read
-        while true
-            l1, state, b1 = read_uint64_from_uint8_iter(iter, state)
-            if b1 == 0x8
-                l2, state, b2 = read_uint64_from_uint8_iter(iter, state)
-                if b2 == 0x8
-                    l3, state, b3 = read_uint64_from_uint8_iter(iter, state)
-                    if b3 == 0x8
-                        l4, state, b4 = read_uint64_from_uint8_iter(iter, state)
-                        if b4 == 0x8
-                            l5, state, b5 = read_uint64_from_uint8_iter(iter, state)
-                            if b5 == 0x8
-                                # Read start of next chunk
-                                read = read_uint64_from_uint8_iter(iter, state)
-                                if read[3] == 0x0
-                                    # Read exactly 48 bytes
-                                    t0 = l4
-                                    t1 = l5
-                                    break
-                                else
-                                    # Read more than 48 bytes - process and continue to next chunk
-                                    seed = hash_mix(l0 ⊻ secret[1], l1 ⊻ seed)
-                                    see1 = hash_mix(l2 ⊻ secret[2], l3 ⊻ see1)
-                                    see2 = hash_mix(l4 ⊻ secret[3], l5 ⊻ see2)
-                                    buflen += 48
-                                    l0, state, b0 = read
-                                    b1 = 0
-                                    b2 = 0
-                                    b3 = 0
-                                    b4 = 0
-                                    b5 = 0
-                                    if b0 < 8
-                                        t0 = concat_shift(l4, l5, b0)
-                                        t1 = concat_shift(l5, l0, b0)
-                                        break
-                                    end
-                                end
-                            else
-                                # Extract final 16 bytes at the first short read
-                                t0 = concat_shift(l3, l4, b5)
-                                t1 = concat_shift(l4, l5, b5)
-                                break
-                            end
-                        else
-                            t0 = concat_shift(l2, l3, b4)
-                            t1 = concat_shift(l3, l4, b4)
-                            break
-                        end
-                    else
-                        t0 = concat_shift(l1, l2, b3)
-                        t1 = concat_shift(l2, l3, b3)
-                        break
-                    end
-                else
-                    t0 = concat_shift(l0, l1, b2)
-                    t1 = concat_shift(l1, l2, b2)
-                    break
-                end
-            else
-                t0 = concat_shift(l5, l0, b1)
-                t1 = concat_shift(l0, l1, b1)
-                break
-            end
-        end
-    end
-
-    # Partial chunk, handle based on size
-    bytes_chunk = b0 + b1 + b2 + b3 + b4 + b5
-    if buflen > 0
-        # Finalize last full chunk
-        seed ⊻= see1
-        seed ⊻= see2
-    end
-    buflen += bytes_chunk
     if buflen ≤ 16
-        if bytes_chunk ≥ 0x4
-            seed ⊻= bytes_chunk
-            if bytes_chunk ≥ 0x8
-                a = l0
-                b = t1
+        if buflen ≥ 4
+            seed ⊻= buflen
+            if buflen ≥ 8
+                a = load_le(UInt64, ptr, 1, align)
+                b = load_le(UInt64, ptr, n - 7)
             else
-                a = UInt64(l0 % UInt32)
-                b = UInt64((l0 >>> ((0x8 * (bytes_chunk - 0x4)) % 0x3f)) % UInt32)
+                a = UInt64(load_le(UInt32, ptr, 1, align))
+                b = UInt64(load_le(UInt32, ptr, n - 3))
             end
-        elseif bytes_chunk > 0x0
-            b0 = l0 % UInt8
-            b1 = (l0 >>> ((0x8 * div(bytes_chunk, 0x2)) % 0x3f)) % UInt8
-            b2 = (l0 >>> ((0x8 * (bytes_chunk - 0x1)) % 0x3f)) % UInt8
-            a = (UInt64(b0) << 45) | UInt64(b2)
-            b = UInt64(b1)
+        elseif buflen > 0
+            a = (UInt64(unsafe_load(ptr)) << 45) | UInt64(unsafe_load(ptr, n))
+            b = UInt64(unsafe_load(ptr, div(n, 2) + 1))
         end
     else
-        if bytes_chunk > 0x10
-            seed = hash_mix(l0 ⊻ secret[3], l1 ⊻ seed)
-            if bytes_chunk > 0x20
-                seed = hash_mix(l2 ⊻ secret[3], l3 ⊻ seed)
+        pos = 1
+        if i > 48
+            see1 = seed
+            see2 = seed
+            while i > 48
+                seed = hash_mix(
+                    load_le(UInt64, ptr, pos, align) ⊻ secret[1],
+                    load_le(UInt64, ptr, pos + 8, align) ⊻ seed
+                )
+                see1 = hash_mix(
+                    load_le(UInt64, ptr, pos + 16, align) ⊻ secret[2],
+                    load_le(UInt64, ptr, pos + 24, align) ⊻ see1
+                )
+                see2 = hash_mix(
+                    load_le(UInt64, ptr, pos + 32, align) ⊻ secret[3],
+                    load_le(UInt64, ptr, pos + 40, align) ⊻ see2
+                )
+                pos += 48
+                i -= 48
+            end
+            seed ⊻= see1
+            seed ⊻= see2
+        end
+        if i > 16
+            seed = hash_mix(
+                load_le(UInt64, ptr, pos, align) ⊻ secret[3],
+                load_le(UInt64, ptr, pos + 8, align) ⊻ seed
+            )
+            if i > 32
+                seed = hash_mix(
+                    load_le(UInt64, ptr, pos + 16, align) ⊻ secret[3],
+                    load_le(UInt64, ptr, pos + 24, align) ⊻ seed
+                )
             end
         end
-        a = t0 ⊻ bytes_chunk
-        b = t1
+
+        a = load_le(UInt64, ptr, n - 15) ⊻ i
+        b = load_le(UInt64, ptr, n - 7)
     end
 
     a = a ⊻ secret[2]
     b = b ⊻ seed
     b, a = mul_parts(a, b)
-    return hash_mix(a ⊻ secret[4], b ⊻ secret[2] ⊻ bytes_chunk)
+    return hash_mix(a ⊻ secret[4], b ⊻ secret[2] ⊻ i)
 end
 
-#@ base/hashing.jl:663-664
-hash(data::AbstractString, h::UInt) =
-    hash_bytes(utf8units(data), UInt64(h), HASH_SECRET) % UInt
+#@ base/hashing.jl:392-402
+@inline function load_le_array(::Type{UInt64}, arr::AbstractArray{UInt8}, idx)
+    # n.b. for whatever reason, writing this as a loop ensures LLVM
+    # optimizations (particular SROA) don't make a disaster of this code
+    # early on so it can actually emit the optimal result
+    result = zero(UInt64)
+    for i in 0:7
+        byte = @inbounds arr[idx + i]
+        result |= UInt64(byte) << (8 * i)
+    end
+    return result
+end
 
-#@ base/hashing.jl:666-668
-@assume_effects :total hash(data::String, h::UInt) =
-    GC.@preserve data hash_bytes(
-        pointer(data), sizeof(data), UInt64(h), HASH_SECRET, Val(sizeof(Int))) % UInt
+#@ base/hashing.jl:404-411
+@inline function load_le_array(::Type{UInt32}, arr::AbstractArray{UInt8}, idx)
+    result = zero(UInt32)
+    for i in 0:3
+        byte = @inbounds arr[idx + i]
+        result |= UInt32(byte) << (8 * i)
+    end
+    return result
+end
+
+#@ base/hashing.jl:413-487
+@assume_effects :terminates_globally function hash_bytes(
+        arr::AbstractArray{UInt8},
+        seed::UInt64,
+        secret::NTuple{4, UInt64}
+    )
+    # Adapted with gratitude from [rapidhash](https://github.com/Nicoshev/rapidhash)
+    n = length(arr)
+    buflen = UInt64(n)
+    seed = seed ⊻ hash_mix(seed ⊻ secret[3], secret[2])
+    firstidx = firstindex(arr)
+
+    a = zero(UInt64)
+    b = zero(UInt64)
+    i = buflen
+
+    if buflen ≤ 16
+        if buflen ≥ 4
+            seed ⊻= buflen
+            if buflen ≥ 8
+                a = load_le_array(UInt64, arr, firstidx)
+                b = load_le_array(UInt64, arr, firstidx + n - 8)
+            else
+                a = UInt64(load_le_array(UInt32, arr, firstidx))
+                b = UInt64(load_le_array(UInt32, arr, firstidx + n - 4))
+            end
+        elseif buflen > 0
+            a = (UInt64(@inbounds arr[firstidx]) << 45) | UInt64(@inbounds arr[firstidx + n - 1])
+            b = UInt64(@inbounds arr[firstidx + div(n, 2)])
+        end
+    else
+        pos = 0
+        if i > 48
+            see1 = seed
+            see2 = seed
+            while i > 48
+                seed = hash_mix(
+                    load_le_array(UInt64, arr, firstidx + pos) ⊻ secret[1],
+                    load_le_array(UInt64, arr, firstidx + pos + 8) ⊻ seed
+                )
+                see1 = hash_mix(
+                    load_le_array(UInt64, arr, firstidx + pos + 16) ⊻ secret[2],
+                    load_le_array(UInt64, arr, firstidx + pos + 24) ⊻ see1
+                )
+                see2 = hash_mix(
+                    load_le_array(UInt64, arr, firstidx + pos + 32) ⊻ secret[3],
+                    load_le_array(UInt64, arr, firstidx + pos + 40) ⊻ see2
+                )
+                pos += 48
+                i -= 48
+            end
+            seed ⊻= see1
+            seed ⊻= see2
+        end
+        if i > 16
+            seed = hash_mix(
+                load_le_array(UInt64, arr, firstidx + pos) ⊻ secret[3],
+                load_le_array(UInt64, arr, firstidx + pos + 8) ⊻ seed
+            )
+            if i > 32
+                seed = hash_mix(
+                    load_le_array(UInt64, arr, firstidx + pos + 16) ⊻ secret[3],
+                    load_le_array(UInt64, arr, firstidx + pos + 24) ⊻ seed
+                )
+            end
+        end
+
+        a = load_le_array(UInt64, arr, firstidx + n - 16) ⊻ i
+        b = load_le_array(UInt64, arr, firstidx + n - 8)
+    end
+
+    a = a ⊻ secret[2]
+    b = b ⊻ seed
+    b, a = mul_parts(a, b)
+    return hash_mix(a ⊻ secret[4], b ⊻ secret[2] ⊻ i)
+end
+
+#@ base/hashing.jl:493-496
+@inline function concat_shift(low::UInt64, high::UInt64, shift_bytes::UInt8)
+    shift_bits = (shift_bytes * 0x8) & 0x3f
+    return (low >> shift_bits) | (high << (0x40 - shift_bits))
+end
+
+#@ base/hashing.jl:498-507 signature
+function read_uint64_from_uint8_iter(iter, state)
+    Core._unheld_body()
+end
+
+#@ base/hashing.jl:509-521 signature
+function read_uint64_from_uint8_iter(iter)
+    Core._unheld_body()
+end

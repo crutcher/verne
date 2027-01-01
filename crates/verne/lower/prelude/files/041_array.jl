@@ -350,6 +350,9 @@ function _reverse(A::AbstractVector, dim::Integer)
     return _reverse(A, :)
 end
 
+#@ base/array.jl:2290-2300 made 2292
+(reverse!(A::AbstractVector; dims::D = (:)) where D) = _reverse!(A, dims)
+
 #@ base/array.jl:2290-2300 made 2293
 _reverse!(A::AbstractVector, ::Colon) = reverse!(A, firstindex(A), lastindex(A))
 
@@ -373,25 +376,3 @@ midpoint(lo::T, hi::T) where T<:Integer = lo +% ((hi -% lo) >>> 0x01)
 
 #@ base/array.jl:2310-2310
 midpoint(lo::Integer, hi::Integer) = midpoint(promote(lo, hi)...)
-
-#@ base/array.jl:2338-2354
-function reverse!(v::AbstractVector, start::Integer, stop::Integer=lastindex(v))
-    s, n = Int(start), Int(stop)
-    if n > s # non-empty and non-trivial
-        liv = LinearIndices(v)
-        if !(first(liv) ≤ s ≤ last(liv))
-            throw(BoundsError(v, s))
-        elseif !(first(liv) ≤ n ≤ last(liv))
-            throw(BoundsError(v, n))
-        end
-        r = n
-        @inbounds for i in s:midpoint(s, n-1)
-            v[i], v[r] = v[r], v[i]
-            r -= 1
-        end
-    end
-    return v
-end
-
-#@ base/array.jl:2358-2358
-vcat() = Vector{Any}()

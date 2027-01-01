@@ -91,6 +91,14 @@ end
 #@ base/bitarray.jl:498-498
 BitArray(A::AbstractArray{<:Any,N}) where {N} = BitArray{N}(A)
 
+#@ base/bitarray.jl:500-505
+function BitArray{N}(A::AbstractArray{T,N}) where N where T
+    B = BitArray(undef, convert(Dims{N}, size(A)::Dims{N}))
+    _checkaxs(axes(B), axes(A))
+    _copyto_bitarray!(B, A)
+    return B::BitArray{N}
+end
+
 #@ base/bitarray.jl:507-533
 function _copyto_bitarray!(B::BitArray, A::AbstractArray)
     l = length(A)

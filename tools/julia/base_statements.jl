@@ -28,6 +28,9 @@ function note(m::Method)
     f = at === nothing ? f : f[last(at)+1:end]
     n = string(m.name)
     (startswith(n, "#") || n == "kwcall") && return
+    # An inner function's method is its outer function's: its type is `#inner#outer##0`.
+    f1 = Base.unwrap_unionall(Base.unwrap_unionall(m.sig).parameters[1])
+    f1 isa DataType && occursin(r"^#[^#]+#", string(f1.name.name)) && return
     push!(get!(Vector{Tuple{Int, String}}, methods_at, startswith(f, "./") ? f[3:end] : f), (Int(m.line), n))
 end
 Base.visit(note, Core.methodtable)
@@ -84,9 +87,6 @@ function why_not(names, modpath, kind)
     for n in names
         own = bound(m, n)
         own === nothing && continue
-        # Verne would show it without its module (`Base.ForwardOrdering`), where a program can get one.
-        kind in ("struct", "abstract", "primitive") && Base.ispublic(m, Symbol(n)) && !Base.isexported(Base, Symbol(n)) &&
-            return "a submodule's public type"
         base = bound(Base, n)
         if base === nothing
             get!(APART, n, something(own)) === something(own) || return "another submodule's name"

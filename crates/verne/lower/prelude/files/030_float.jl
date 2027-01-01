@@ -1,6 +1,15 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/float.jl:882-932 made 889
+function round(::Type{Int32}, x::Float64, ::RoundingMode{:ToZero})
+    if -2.147483649e9 < x < 2.147483648e9
+        return unsafe_trunc(Int32, x)
+    else
+        throw(InexactError(:round, Int32, x, RoundToZero))
+    end
+end
+
 #@ base/float.jl:882-932 made 915
 function round(::Type{Int64}, x::Float16, ::RoundingMode{:ToZero})
     if -Inf16 < x && x < Inf16
@@ -335,14 +344,3 @@ floattype(::Type{Int16}) = Float16
 
 #@ base/float.jl:1167-1167
 float(A::AbstractArray{<:AbstractFloat}) = A
-
-#@ base/float.jl:1169-1174
-function float(A::AbstractArray{T}) where T
-    if !isconcretetype(T)
-        error("`float` not defined on abstractly-typed arrays; please convert to a more specific type")
-    end
-    convert(AbstractArray{typeof(float(zero(T)))}, A)
-end
-
-#@ base/float.jl:1176-1176
-float(r::StepRange) = float(r.start):float(r.step):float(last(r))

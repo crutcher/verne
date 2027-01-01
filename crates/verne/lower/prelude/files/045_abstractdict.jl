@@ -277,6 +277,16 @@ setindex!(t::AbstractDict, v, k1, k2, ks...) = setindex!(t, v, tuple(k1,k2,ks...
 #@ base/abstractdict.jl:563-563
 get!(t::AbstractDict, key, default) = get!(() -> default, t, key)
 
+#@ base/abstractdict.jl:564-571
+function get!(default::Callable, t::AbstractDict{K,V}, key) where K where V
+    key = convert(K, key)
+    if haskey(t, key)
+        return t[key]
+    else
+        return t[key] = convert(V, default())
+    end
+end
+
 #@ base/abstractdict.jl:573-573
 push!(t::AbstractDict, p::Pair) = setindex!(t, p.second, p.first)
 
@@ -350,6 +360,3 @@ dict_with_eltype(DT_apply, ::Type{Pair{K,V}}) where {K,V} = DT_apply(K, V)()
 
 #@ base/abstractdict.jl:643-643
 dict_with_eltype(DT_apply, ::Type) = DT_apply(Any, Any)()
-
-#@ base/abstractdict.jl:644-644
-dict_with_eltype(DT_apply::F, kv, t) where {F} = grow_to!(dict_with_eltype(DT_apply, @default_eltype(typeof(kv))), kv)

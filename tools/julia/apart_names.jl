@@ -10,6 +10,7 @@
 # in.
 
 include(joinpath(@__DIR__, "gen_common.jl"))
+include(joinpath(@__DIR__, "type_modules.jl"))
 
 # The statements of Base's files, and the prelude's pins among them.
 pins = Tuple{String, Int, Int}[]
@@ -28,16 +29,34 @@ function shown(n)
     !(x isa Function) || parentmodule(x) in (Base, Core)
 end
 
+# The module that a submodule's own `n` is shown by, by its place in the build-id table; `nothing` if Base shows it.
+const MODS = type_modules()
+function home(path, n)
+    m = foldl((m, p) -> getglobal(m, Symbol(p)), split(path, "."); init = Base)
+    isdefined(m, Symbol(n)) || return nothing
+    x = Base.unwrap_unionall(getglobal(m, Symbol(n)))
+    x isa Union{DataType, Function} && parentmodule(x) !== m && return nothing
+    i = findfirst(y -> y === m, MODS)
+    i === nothing ? nothing : i - 1
+end
+
 apart = String[]
+homes = Dict{String, Int}()
 for l in eachline(`$(Base.julia_cmd()) --startup-file=no $(joinpath(@__DIR__, "base_statements.jl"))`)
     c = split(l, '\t')
     (c[1], parse(Int, c[2]), parse(Int, c[3])) in AT && !isempty(c[4]) || continue
-    append!(apart, [n for n in split(c[6], ','; keepempty = false) if !shown(Symbol(n))])
+    for n in split(c[6], ','; keepempty = false)
+        shown(Symbol(n)) || push!(apart, n)
+        k = home(c[4], n)
+        k === nothing || (homes[n] = k)
+    end
 end
 sort!(unique!(apart); by = codeunits)
 const LENS = [ncodeunits(n) for n in apart]
 const BYTES = isempty(apart) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in apart])
-length(BYTES) <= 10000 && all(<(256), LENS) || error("$(length(BYTES)) bytes: split them, since `types` holds arrays of up to 10000")
+const HOMED = sort!(collect(keys(homes)); by = codeunits)
+const HOMED_BYTES = isempty(HOMED) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in HOMED])
+max(length(BYTES), length(HOMED_BYTES)) <= 10000 && all(<(256), LENS) || error("$(length(BYTES)) bytes: split them, since `types` holds arrays of up to 10000")
 
 code = IOBuffer()
 println(code, """
@@ -67,6 +86,22 @@ end
 table("APART_LENS", "Each name's length.", LENS)
 println(code)
 table("APART_BYTES", "The names' bytes, run together.", BYTES)
+println(code, """
+
+/// The submodule of Base's that the prelude's `n` belongs to, by its place in the build-id table (`spec.home_of`):
+/// its type or function prints after that module, `Base.Iterators.Take`, and a program reads it there.
+pub fn home_of(n: &[u8]) -> Option<u32>
+    ensures { result ≡ spec.home_of n.now }
+{
+    let i = crate::base_names::place_flat(n, &HOME_LENS, &HOME_BYTES)?;
+    if i < HOME_MODULES.len() { Some(HOME_MODULES[i] as u32) } else { None }
+}
+""")
+table("HOME_LENS", "The length of each name of a submodule's.", [ncodeunits(n) for n in HOMED])
+println(code)
+table("HOME_BYTES", "Those names' bytes, run together.", HOMED_BYTES)
+println(code)
+table("HOME_MODULES", "The module of each.", [homes[n] for n in HOMED])
 spec = """
 -- The names that the prelude binds in Base and Julia $(VERSION)'s Base doesn't have, or has for a function it
 -- shows by another module (#4424). The table is `APART_LENS` and `APART_BYTES` in src/apart_names.rt, generated

@@ -151,6 +151,23 @@ _tuple_error(T::Type, x) = (@noinline; throw(MethodError(convert, (T, x))))
 #@ base/essentials.jl:652-652
 convert(::Type{T}, x::T) where {T<:Tuple} = x
 
+#@ base/essentials.jl:653-667
+function convert(::Type{T}, x::NTuple{N,Any}) where {N, T<:Tuple}
+    # First see if there could be any conversion of the input type that'd be a subtype of the output.
+    # If not, we'll throw an explicit MethodError (otherwise, it might throw a typeassert).
+    if typeintersect(NTuple{N,Any}, T) === Union{}
+        _tuple_error(T, x)
+    end
+    function cvt1(n)
+        @inline
+        Tn = fieldtype(T, n)
+        xn = getfield(x, n, #=boundscheck=#false)
+        xn isa Tn && return xn
+        return convert(Tn, xn)
+    end
+    return ntuple(cvt1, Val(N))::NTuple{N,Any}
+end
+
 #@ base/essentials.jl:718-718
 oftype(x, y) = y isa typeof(x) ? y : convert(typeof(x), y)::typeof(x)
 

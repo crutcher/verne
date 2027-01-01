@@ -52,6 +52,34 @@ IndexStyle(::IndexStyle, ::IndexStyle) = IndexCartesian()
 #@ base/indices.jl:108-108
 promote_shape(::Tuple{}, ::Tuple{}) = ()
 
+#@ base/indices.jl:112-137
+function throw_promote_shape_mismatch(a::Tuple, b::Union{Nothing,Tuple}, i = nothing)
+    if a isa Tuple{Vararg{Base.OneTo}} && (b === nothing || b isa Tuple{Vararg{Base.OneTo}})
+        a = map(lastindex, a)::Dims
+        b === nothing || (b = map(lastindex, b)::Dims)
+    end
+    _has_axes = !(a isa Dims && (b === nothing || b isa Dims))
+    if _has_axes
+        _normalize(d) = map(x -> firstindex(x):lastindex(x), d)
+        a = _normalize(a)
+        b === nothing || (b = _normalize(b))
+        _things = "axes "
+    else
+        _things = "size "
+    end
+    msg = IOBuffer()
+    print(msg, "a has ", _things)
+    print(msg, a)
+    if b ≢ nothing
+        print(msg, ", b has ", _things)
+        print(msg, b)
+    end
+    if i ≢ nothing
+        print(msg, ", mismatch at dim ", i)
+    end
+    throw(DimensionMismatch(takestring!(msg)))
+end
+
 #@ base/indices.jl:139-142
 function promote_shape(a::Tuple{Int,}, b::Tuple{Int,})
     a[1] != b[1] && throw_promote_shape_mismatch(a, b)
@@ -303,29 +331,3 @@ function getindex(S::IdentityUnitRange, i::StepRange{<:Integer})
     @boundscheck checkbounds(S, i)
     return convert(AbstractRange{eltype(S)}, i)
 end
-
-#@ base/indices.jl:396-400
-function getindex(S::IdentityUnitRange, i::StepRange{Bool})
-    @inline
-    @boundscheck checkbounds(S, i)
-    range(first(i) ? first(S) : last(S), length = count(i), step = Int(step(i)))
-end
-
-#@ base/indices.jl:418-418
-iterate(S::IdentityUnitRange, s...) = iterate(S.indices, s...)
-
-#@ base/indices.jl:477-479
-struct LinearIndices{N,R<:NTuple{N,AbstractUnitRange{Int}}} <: AbstractArray{Int,N}
-    indices::R
-end
-
-#@ base/indices.jl:480-481
-convert(::Type{LinearIndices{N,R}}, inds::LinearIndices{N}) where {N,R<:NTuple{N,AbstractUnitRange{Int}}} =
-    LinearIndices{N,R}(convert(R, inds.indices))::LinearIndices{N,R}
-
-#@ base/indices.jl:483-483
-LinearIndices(::Tuple{}) = LinearIndices{0,typeof(())}(())
-
-#@ base/indices.jl:484-485
-LinearIndices(inds::NTuple{N,AbstractUnitRange{<:Integer}}) where {N} =
-    LinearIndices(map(r->convert(AbstractUnitRange{Int}, r), inds))

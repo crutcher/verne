@@ -1,231 +1,261 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/multidimensional.jl:1008-1015
-function _unsafe_getindex(::IndexStyle, A::AbstractArray, I::Vararg{Union{Real, AbstractArray}, N}) where N
-    # This is specifically not inlined to prevent excessive allocations in type unstable code
-    shape = index_shape(I...)
-    dest = similar(A, shape)
-    map(length, axes(dest)) == map(length, shape) || throw_checksize_error(dest, shape)
-    _unsafe_getindex!(dest, A, I...) # usually a generated function, don't allow it to impact inference result
-    return dest
-end
+#@ base/multidimensional.jl:374-375
+    convert(::Type{Tuple{Vararg{UnitRange}}}, R::CartesianIndices) =
+        convert(Tuple{Vararg{UnitRange{Int}}}, R)
 
-#@ base/multidimensional.jl:1017-1029
-function _generate_unsafe_getindex!_body(N::Int)
-    quote
-        @inline
-        D = eachindex(dest)
-        Dy = _prechecked_iterate(D)
-        @inbounds @nloops $N j d->I[d] begin
-            (idx, state) = Dy::NTuple{2,Any}
-            dest[idx] = @ncall $N getindex src j
-            Dy = _prechecked_iterate(D, state)
+#@ base/multidimensional.jl:377-378
+    convert(::Type{CartesianIndices{N,R}}, inds::CartesianIndices{N}) where {N,R} =
+        CartesianIndices(convert(R, inds.indices))::CartesianIndices{N,R}
+
+#@ base/multidimensional.jl:381-382
+    Base.:(==)(a::CartesianIndices{N}, b::CartesianIndices{N}) where N =
+        all(map(==, a.indices, b.indices))
+
+#@ base/multidimensional.jl:383-383
+    Base.:(==)(a::CartesianIndices, b::CartesianIndices) = false
+
+#@ base/multidimensional.jl:386-386
+    Base.axes(iter::CartesianIndices{N,R}) where {N,R} = map(Base.axes1, iter.indices)
+
+#@ base/multidimensional.jl:387-387
+    Base.has_offset_axes(iter::CartesianIndices) = Base.has_offset_axes(iter.indices...)
+
+#@ base/multidimensional.jl:388-393
+    @propagate_inbounds function isassigned(iter::CartesianIndices{N,R}, I::Vararg{Int, N}) where {N,R}
+        for i in 1:N
+            isassigned(iter.indices[i], I[i]) || return false
         end
-        return dest
-    end
-end
-
-#@ base/multidimensional.jl:1037-1039 made 1037 signature
-function _unsafe_getindex!(dest::AbstractArray, src::AbstractArray, I::Vararg{Union{Real, AbstractArray}, 1})
-    Core._unheld_body()
-end
-
-#@ base/multidimensional.jl:1041-1043 made 1041 signature
-function _unsafe_getindex!(dest::AbstractArray, src::AbstractArray, I::Vararg{Union{Real, AbstractArray}, 2})
-    Core._unheld_body()
-end
-
-#@ base/multidimensional.jl:1045-1045
-@noinline throw_checksize_error(A, sz) = throw(DimensionMismatch("output array is the wrong size; expected $sz, got $(size(A))"))
-
-#@ base/multidimensional.jl:1048-1053
-function _setindex!(l::IndexStyle, A::AbstractArray, x, I::Union{Real, AbstractArray}...)
-    @inline
-    @boundscheck checkbounds(A, I...)
-    _unsafe_setindex!(l, _maybe_reshape(l, A, I...), x, I...)
-    A
-end
-
-#@ base/multidimensional.jl:1055-1069
-function _generate_unsafe_setindex!_body(N::Int)
-    quote
-        x′ = unalias(A, x)
-        @nexprs $N d->(I_d = unalias(A, I[d]))
-        setindex_shape_check(x′, @ncall $N index_sizes I)
-        X = eachindex(x′)
-        Xy = _prechecked_iterate(X)
-        @inbounds @nloops $N i d->I_d begin
-            (idx, state) = Xy::NTuple{2,Any}
-            @ncall $N setindex! A x′[idx] i
-            Xy = _prechecked_iterate(X, state)
-        end
-        A
-    end
-end
-
-#@ base/multidimensional.jl:1075-1077 made 1075 signature
-function _unsafe_setindex!(::IndexStyle, A::AbstractArray, x, I::Vararg{Union{Real, AbstractArray}, 1})
-    Core._unheld_body()
-end
-
-#@ base/multidimensional.jl:1079-1081 made 1079 signature
-function _unsafe_setindex!(::IndexStyle, A::AbstractArray, x, I::Vararg{Union{Real, AbstractArray}, 2})
-    Core._unheld_body()
-end
-
-#@ base/multidimensional.jl:1083-1083
-diff(a::AbstractVector) = diff(a, dims=1)
-
-#@ base/multidimensional.jl:1132-1153
-function mightalias(A::SubArray, B::SubArray)
-    # There are three ways that SubArrays might _problematically_ alias one another:
-    #   1. The parents are the same we can conservatively check if the indices might overlap OR
-    #   2. The parents alias each other in a more complicated manner (and we can't trace indices) OR
-    #   3. One's parent is used in the other's indices
-    # Note that it's ok for just the indices to alias each other as those should not be mutated,
-    # so we can always do better than the default !_isdisjoint(dataids(A), dataids(B))
-    if isbits(A.parent) || isbits(B.parent) || isempty(A) || isempty(B)
-        return false # Quick out for immutables and empty arrays
-    elseif _parentsmatch(A.parent, B.parent)
-        # Each SubArray unaliases its own parent from its own indices upon construction, so if
-        # the two parents are the same, then by construction one cannot alias the other's indices
-        # and therefore this is the only test we need to perform:
-        return _indicesmightoverlap(A.indices, B.indices)
-    else
-        A_parent_ids = dataids(A.parent)
-        B_parent_ids = dataids(B.parent)
-        return !_isdisjoint(A_parent_ids, B_parent_ids) ||
-            !_isdisjoint(A_parent_ids, _splatmap(dataids, B.indices)) ||
-            !_isdisjoint(B_parent_ids, _splatmap(dataids, A.indices))
-    end
-end
-
-#@ base/multidimensional.jl:1155-1155
-_parentsmatch(A::AbstractArray, B::AbstractArray) = A === B
-
-#@ base/multidimensional.jl:1156-1156
-_parentsmatch(A::DenseArray, B::DenseArray) = elsize(A) == elsize(B) && pointer(A) == pointer(B) && size(A) == size(B)
-
-#@ base/multidimensional.jl:1160-1160
-_indicesmightoverlap(A::Tuple{}, B::Tuple{}) = true
-
-#@ base/multidimensional.jl:1161-1161
-_indicesmightoverlap(A::Tuple{}, B::Tuple) = error("malformed subarray")
-
-#@ base/multidimensional.jl:1162-1162
-_indicesmightoverlap(A::Tuple, B::Tuple{}) = error("malformed subarray")
-
-#@ base/multidimensional.jl:1164-1166
-@inline function _indicesmightoverlap(A::Tuple{AbstractRange, Vararg{Any}}, B::Tuple{AbstractRange, Vararg{Any}})
-    !isempty(intersect(A[1], B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
-end
-
-#@ base/multidimensional.jl:1168-1170
-@inline function _indicesmightoverlap(A::Tuple{AbstractUnitRange, Vararg{Any}}, B::Tuple{AbstractUnitRange, Vararg{Any}})
-    max(first(A[1]),first(B[1])) <= min(last(A[1]),last(B[1])) ? _indicesmightoverlap(tail(A), tail(B)) : false
-end
-
-#@ base/multidimensional.jl:1172-1173
-@inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
-    A[1] == B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-
-#@ base/multidimensional.jl:1174-1175
-@inline _indicesmightoverlap(A::Tuple{Real, Vararg{Any}}, B::Tuple{AbstractArray, Vararg{Any}}) =
-    A[1] in B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-
-#@ base/multidimensional.jl:1176-1177
-@inline _indicesmightoverlap(A::Tuple{AbstractArray, Vararg{Any}}, B::Tuple{Real, Vararg{Any}}) =
-    B[1] in A[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-
-#@ base/multidimensional.jl:1179-1188
-@inline function _indicesmightoverlap(A::Tuple{AbstractArray, Vararg{Any}}, B::Tuple{AbstractArray, Vararg{Any}})
-    if length(A[1]) == 1
-        return A[1][1] in B[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-    elseif length(B[1]) == 1
-        return B[1][1] in A[1] ? _indicesmightoverlap(tail(A), tail(B)) : false
-    else
-        # But checking larger arrays requires O(m*n) and is too much work
         return true
     end
-end
 
-#@ base/multidimensional.jl:1190-1190
-_indicesmightoverlap(A::Tuple{Any, Vararg{Any}}, B::Tuple{Any, Vararg{Any}}) = true
-
-#@ base/multidimensional.jl:1192-1218
-function copyto!(dest::AbstractArray{T1,N}, Rdest::CartesianIndices{N},
-                  src::AbstractArray{T2,N}, Rsrc::CartesianIndices{N}) where {T1,T2,N}
-    isempty(Rdest) && return dest
-    if size(Rdest) != size(Rsrc)
-        throw(ArgumentError("source and destination must have same size (got $(size(Rsrc)) and $(size(Rdest)))"))
+#@ base/multidimensional.jl:396-398
+    @inline function Base.getindex(iter::CartesianIndices{0,R}) where {R}
+        CartesianIndex()
     end
-    checkbounds(dest, first(Rdest))
-    checkbounds(dest, last(Rdest))
-    checkbounds(src, first(Rsrc))
-    checkbounds(src, last(Rsrc))
-    src′ = unalias(dest, src)
-    CRdest = CartesianIndices(Rdest)
-    CRsrc = CartesianIndices(Rsrc)
-    ΔI = first(CRdest) - first(CRsrc)
-    if @generated
-        quote
-            @nloops $N i (n->CRsrc.indices[n]) begin
-                @inbounds @nref($N,dest,n->Rdest.indices[n][i_n+ΔI[n]]) = @nref($N,src′,n->Rsrc.indices[n][i_n])
-            end
+
+#@ base/multidimensional.jl:399-407
+    @inline function Base.getindex(iter::CartesianIndices{N,R}, I::Vararg{Int, N}) where {N,R}
+        # Eagerly do boundscheck before calculating each item of the CartesianIndex so that
+        # we can pass `@inbounds` hint to inside the map and generates more efficient SIMD codes (#42115)
+        @boundscheck checkbounds(iter, I...)
+        index = map(iter.indices, I) do r, i
+            @inbounds getindex(r, i)
         end
-    else
-        for I in CRsrc
-            @inbounds dest[Rdest[I + ΔI]] = src′[Rsrc[I]]
+        CartesianIndex(index)
+    end
+
+#@ base/multidimensional.jl:412-419
+    @inline function Base.getindex(iter::CartesianIndices{N,R},
+        I::Vararg{Union{OrdinalRange{<:Integer, <:Integer}, Colon}, N}) where {N,R}
+        @boundscheck checkbounds(iter, I...)
+        indices = map(iter.indices, I) do r, i
+            @inbounds getindex(r, i)
+        end
+        CartesianIndices(indices)
+    end
+
+#@ base/multidimensional.jl:420-423
+    @propagate_inbounds function Base.getindex(iter::CartesianIndices{N},
+        C::CartesianIndices{N}) where {N}
+        getindex(iter, C.indices...)
+    end
+
+#@ base/multidimensional.jl:427-429
+    @propagate_inbounds function Base.view(c::CartesianIndices{N}, r::Vararg{Union{OrdinalRange{<:Integer, <:Integer}, Colon},N}) where {N}
+        getindex(c, r...)
+    end
+
+#@ base/multidimensional.jl:430-432
+    @propagate_inbounds function Base.view(c::CartesianIndices{N}, C::CartesianIndices{N}) where {N}
+        getindex(c, C)
+    end
+
+#@ base/multidimensional.jl:434-434
+    eachindex(::IndexCartesian, A::AbstractArray) = CartesianIndices(axes(A))
+
+#@ base/multidimensional.jl:436-442
+    @inline function eachindex(::IndexCartesian, A::AbstractArray, B::AbstractArray...)
+        axsA = axes(A)
+        axsBs = map(axes, B)
+        all(==(axsA), axsBs) ||
+            Base.throw_eachindex_mismatch_indices("axes", axsA, axsBs...)
+        CartesianIndices(axsA)
+    end
+
+#@ base/multidimensional.jl:444-450
+    @inline function iterate(iter::CartesianIndices)
+        iterfirst = first(iter)
+        if !all(map(in, iterfirst.I, iter.indices))
+            return nothing
+        end
+        iterfirst, iterfirst
+    end
+
+#@ base/multidimensional.jl:451-455
+    @inline function iterate(iter::CartesianIndices, state::CartesianIndex)
+        valid, I = __inc(state.I, iter.indices)
+        valid || return nothing
+        return CartesianIndex(I...), CartesianIndex(I...)
+    end
+
+#@ base/multidimensional.jl:458-461
+    @inline function inc(state, indices)
+        _, I = __inc(state, indices)
+        return CartesianIndex(I...)
+    end
+
+#@ base/multidimensional.jl:467-467
+    __inc(::Tuple{}, ::Tuple{}) = false, ()
+
+#@ base/multidimensional.jl:468-473
+    @inline function __inc(state::Tuple{Int}, indices::Tuple{OrdinalRangeInt})
+        rng = indices[1]
+        I = state[1] +% step(rng)
+        valid = state[1] != last(rng)
+        return valid, (I,)
+    end
+
+#@ base/multidimensional.jl:474-482
+    @inline function __inc(state::Tuple{Int,Int,Vararg{Int}}, indices::Tuple{OrdinalRangeInt,OrdinalRangeInt,Vararg{OrdinalRangeInt}})
+        rng = indices[1]
+        if state[1] != last(rng)
+            I = state[1] + step(rng)
+            return true, (I, tail(state)...)
+        end
+        valid, Itail = __inc(tail(state), tail(indices))
+        return valid, (first(rng), Itail...)
+    end
+
+#@ base/multidimensional.jl:487-487
+    size(iter::CartesianIndices) = map(length, iter.indices)
+
+#@ base/multidimensional.jl:490-490
+    Base.step(iter::CartesianIndices) = CartesianIndex(map(step, iter.indices))
+
+#@ base/multidimensional.jl:492-492
+    first(iter::CartesianIndices) = CartesianIndex(map(first, iter.indices))
+
+#@ base/multidimensional.jl:493-493
+    last(iter::CartesianIndices)  = CartesianIndex(map(last, iter.indices))
+
+#@ base/multidimensional.jl:496-499
+    @inline function to_indices(A, inds, I::Tuple{CartesianIndices{N}, Vararg}) where N
+        _, indstail = split(inds, Val(N))
+        (map(Fix1(to_index, A), I[1].indices)..., to_indices(A, indstail, tail(I))...)
+    end
+
+#@ base/multidimensional.jl:504-504
+    @inline in(i::CartesianIndex, r::CartesianIndices) = false
+
+#@ base/multidimensional.jl:505-505
+    @inline in(i::CartesianIndex{N}, r::CartesianIndices{N}) where {N} = all(map(in, i.I, r.indices))
+
+#@ base/multidimensional.jl:507-507
+    copy(iter::CartesianIndices) = iter
+
+#@ base/multidimensional.jl:510-512
+    function simd_outer_range(iter::CartesianIndices)
+        CartesianIndices(tail(iter.indices))
+    end
+
+#@ base/multidimensional.jl:515-515
+    simd_inner_length(iter::CartesianIndices, I::CartesianIndex) = Base.length(iter.indices[1])
+
+#@ base/multidimensional.jl:518-519
+    @propagate_inbounds simd_index(iter::CartesianIndices, Ilast::CartesianIndex, I1::Int) =
+        CartesianIndex(iter.indices[1][I1+firstindex(iter.indices[1])], Ilast)
+
+#@ base/multidimensional.jl:526-526
+    @inline _split1(t, ref) = (t[1], _split1(tail(t), tail(ref))...)
+
+#@ base/multidimensional.jl:527-527
+    @inline _splitrest(t, ref) = _splitrest(tail(t), tail(ref))
+
+#@ base/multidimensional.jl:529-529
+    _split1(::Tuple{}, ::Tuple{}) = ()
+
+#@ base/multidimensional.jl:530-530
+    _split1(::Tuple{}, ref) = ()
+
+#@ base/multidimensional.jl:531-531
+    _split1(t, ::Tuple{}) = ()
+
+#@ base/multidimensional.jl:532-532
+    _splitrest(::Tuple{}, ::Tuple{}) = ()
+
+#@ base/multidimensional.jl:533-533
+    _splitrest(t, ::Tuple{}) = t
+
+#@ base/multidimensional.jl:534-534
+    _splitrest(::Tuple{}, ref) = ()
+
+#@ base/multidimensional.jl:546-548
+    @inline function Base._reverse(iter::CartesianIndices, ::Colon)
+        CartesianIndices(reverse.(iter.indices))
+    end
+
+#@ base/multidimensional.jl:550-555
+    Base.@constprop :aggressive function Base._reverse(iter::CartesianIndices, dim::Integer)
+        1 <= dim <= ndims(iter) || throw(ArgumentError(Base.LazyString("invalid dimension ", dim, " in reverse")))
+        ndims(iter) == 1 && return Base._reverse(iter, :)
+        indices = iter.indices
+        return CartesianIndices(Base.setindex(indices, reverse(indices[dim]), dim))
+    end
+
+#@ base/multidimensional.jl:557-565
+    Base.@constprop :aggressive function Base._reverse(iter::CartesianIndices, dims::Tuple{Vararg{Integer}})
+        indices = iter.indices
+        # use `sum` to force const fold
+        dimrev = ntuple(i -> sum(==(i), dims; init = 0) == 1, Val(length(indices)))
+        length(dims) == sum(dimrev) || throw(ArgumentError(Base.LazyString("invalid dimensions ", dims, " in reverse")))
+        length(dims) == length(indices) && return Base._reverse(iter, :)
+        indices′ = map((i, f) -> f ? (@noinline reverse(i)) : i, indices, dimrev)
+        return CartesianIndices(indices′)
+    end
+
+#@ base/multidimensional.jl:591-591
+    @inline __dec(::Tuple{}, ::Tuple{}) = false, ()
+
+#@ base/multidimensional.jl:592-597
+    @inline function __dec(state::Tuple{Int}, indices::Tuple{OrdinalRangeInt})
+        rng = indices[1]
+        I = state[1] -% step(rng)
+        valid = state[1] != first(rng)
+        return valid, (I,)
+    end
+
+#@ base/multidimensional.jl:598-606
+    @inline function __dec(state::Tuple{Int,Int,Vararg{Int}}, indices::Tuple{OrdinalRangeInt,OrdinalRangeInt,Vararg{OrdinalRangeInt}})
+        rng = indices[1]
+        I = state[1] -% step(rng)
+        if state[1] != first(rng)
+            return true, (I, tail(state)...)
+        end
+        valid, I = __dec(tail(state), tail(indices))
+        return valid, (last(rng), I...)
+    end
+
+#@ base/multidimensional.jl:611-613
+    function Base.LinearIndices(inds::CartesianIndices{N,R}) where {N,R<:NTuple{N, AbstractUnitRange}}
+        LinearIndices{N,R}(inds.indices)
+    end
+
+#@ base/multidimensional.jl:614-624
+    function Base.LinearIndices(inds::CartesianIndices)
+        indices = inds.indices
+        if all(x->step(x)==1, indices)
+            indices = map(rng->first(rng):last(rng), indices)
+            LinearIndices{length(indices), typeof(indices)}(indices)
+        else
+            # Given the fact that StepRange 1:2:4 === 1:2:3, we lost the original size information
+            # and thus cannot calculate the correct linear indices when the steps are not 1.
+            throw(ArgumentError(LazyString("LinearIndices for ", typeof(inds), " with non-1 step size is not yet supported.")))
         end
     end
-    dest
-end
 
-#@ base/multidimensional.jl:1248-1248
-circshift!(dest::AbstractArray, src, ::Tuple{}) = copyto!(dest, src)
-
-#@ base/multidimensional.jl:1259-1265
-@noinline function circshift!(dest::AbstractArray{T,N}, src, shiftamt::DimsInteger) where {T,N}
-    dest === src && throw(ArgumentError("dest and src must be separate arrays"))
-    inds = axes(src)
-    axes(dest) == inds || throw(ArgumentError("indices of src and dest must match (got $inds and $(axes(dest)))"))
-    isempty(src) && return dest
-    _circshift!(dest, (), src, (), inds, fill_to_length(shiftamt, 0, Val(N)))
-end
-
-#@ base/multidimensional.jl:1267-1268
-circshift!(dest::AbstractArray, src, shiftamt) =
-    circshift!(dest, src, map(Integer, (shiftamt...,)))
-
-#@ base/multidimensional.jl:1286-1297
-@inline function _circshift!(dest, rdest, src, rsrc,
-                             inds::Tuple{AbstractUnitRange,Vararg{Any}},
-                             shiftamt::Tuple{Integer,Vararg{Any}})::typeof(dest)
-    ind1, d = inds[1], shiftamt[1]
-    s = mod(d, length(ind1))
-    sf, sl = first(ind1)+s, last(ind1)-s
-    r1, r2 = first(ind1):sf-1, sf:last(ind1)
-    r3, r4 = first(ind1):sl, sl+1:last(ind1)
-    tinds, tshiftamt = tail(inds), tail(shiftamt)
-    _circshift!(dest, (rdest..., r1), src, (rsrc..., r4), tinds, tshiftamt)
-    _circshift!(dest, (rdest..., r2), src, (rsrc..., r3), tinds, tshiftamt)
-end
-
-#@ base/multidimensional.jl:1299-1301
-function _circshift!(dest, rdest, src, rsrc, inds, shiftamt)
-    copyto!(dest, CartesianIndices(rdest), src, CartesianIndices(rsrc))
-end
-
-#@ base/multidimensional.jl:1339-1349
-function circcopy!(dest, src)
-    dest === src && throw(ArgumentError("dest and src must be separate arrays"))
-    indssrc, indsdest = axes(src), axes(dest)
-    if (szsrc = map(length, indssrc)) != (szdest = map(length, indsdest))
-        throw(DimensionMismatch("src and dest must have the same sizes (got $szsrc and $szdest)"))
+#@ base/multidimensional.jl:630-632
+    function Base.collect(inds::CartesianIndices{N, R}) where {N,R<:NTuple{N, AbstractUnitRange}}
+        Base._collect_indices(axes(inds), inds)
     end
-    isempty(src) && return dest
-    shift = map((isrc, idest)->first(isrc)-first(idest), indssrc, indsdest)
-    all(x->x==0, shift) && return copyto!(dest, src)
-    _circcopy!(dest, (), indsdest, src, (), indssrc)
-end

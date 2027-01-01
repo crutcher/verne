@@ -1,6 +1,19 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/bitarray.jl:1535-1545
+function _findnext_int(testf::Function, B::BitArray, start::Int)
+    f0::Bool = testf(false)
+    f1::Bool = testf(true)
+    !f0 && f1 && return findnext(B, start)
+    f0 && !f1 && return findnextnot(B, start)
+
+    start > 0 || throw(BoundsError(B, start))
+    start > length(B) && return nothing
+    f0 && f1 && return start
+    return nothing # last case: !f0 && !f1
+end
+
 #@ base/bitarray.jl:1548-1564
 function unsafe_bitfindprev(Bc::Vector{UInt64}, start::Int)
     chunk_start = _div64(start-1)+1
@@ -305,11 +318,4 @@ function bit_map(f::F, A::BitArray, B::BitArray) where F
     AB = zip(A, B)
     dest = similar(BitArray, _similar_shape(AB, IteratorSize(AB)))
     bit_map!(f, dest, A, B)
-end
-
-#@ base/bitarray.jl:1793-1797
-function bit_map_constant!(dest::BitArray, A::BitArray, x::Bool)
-    length(A) <= length(dest) || throw(DimensionMismatch("length of destination must be >= length of collection"))
-    fill_chunks!(dest.chunks, x, 1, length(A))
-    return dest
 end

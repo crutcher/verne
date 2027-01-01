@@ -1,6 +1,13 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/bitarray.jl:1793-1797
+function bit_map_constant!(dest::BitArray, A::BitArray, x::Bool)
+    length(A) <= length(dest) || throw(DimensionMismatch("length of destination must be >= length of collection"))
+    fill_chunks!(dest.chunks, x, 1, length(A))
+    return dest
+end
+
 #@ base/bitarray.jl:1799-1817
 function bit_map!(f::F, dest::BitArray, A::BitArray) where F
     length(A) <= length(dest) || throw(DimensionMismatch("length of destination must be >= length of collection"))

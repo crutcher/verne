@@ -1,6 +1,72 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:1026-1039
+function getindex(r::AbstractUnitRange, s::AbstractUnitRange{T}) where {T<:Integer}
+    @inline
+    @boundscheck checkbounds(r, s)
+
+    if T === Bool
+        return range(first(s) ? first(r) : last(r), length = last(s))
+    else
+        f = first(r)
+        start = oftype(f, f + first(s) - firstindex(r))
+        len = length(s)
+        stop = oftype(f, isempty(s) ? _empty_stop(start, step(r)) : _range_wrapping_add(start, len - oneunit(len)))
+        return range(start, stop)
+    end
+end
+
+#@ base/range.jl:1041-1045
+function getindex(r::OneTo{T}, s::OneTo) where T
+    @inline
+    @boundscheck checkbounds(r, s)
+    return OneTo(T(s.stop))
+end
+
+#@ base/range.jl:1047-1062
+function getindex(r::AbstractUnitRange, s::StepRange{T}) where {T<:Integer}
+    @inline
+    @boundscheck checkbounds(r, s)
+
+    if T === Bool
+        len = count(s)
+        return range(first(s) ? first(r) : last(r), step=oneunit(eltype(r)), length=len)
+    else
+        f = first(r)
+        start = oftype(f, f + s.start - firstindex(r))
+        st = step(s)
+        len = length(s)
+        stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)
+        return range(start, stop; step=st)
+    end
+end
+
+#@ base/range.jl:1064-1086
+function getindex(r::StepRange, s::AbstractRange{T}) where {T<:Integer}
+    @inline
+    @boundscheck checkbounds(r, s)
+
+    if T === Bool
+        # treat as a zero, one, or two-element vector, where at most one element is true
+        # staying inbounds on the original range (preserving either start or
+        # stop as either stop or start, depending on the length)
+        st = step(s)
+        nonempty = st > zero(st) ? last(s) : first(s)
+        # n.b. isempty(r) implies isempty(r) which means !nonempty and !first(s)
+        range((first(s) ⊻ nonempty) ⊻ isempty(r) ? last(r) : first(r), step=step(r), length=Int(nonempty))
+    else
+        f = r.start
+        fs = first(s)
+        st = r.step
+        start = oftype(f, f + (fs - firstindex(r)) * st)
+        st *= step(s)
+        len = length(s)
+        stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)
+        return range(start, stop; step=st)
+    end
+end
+
 #@ base/range.jl:1088-1116
 function getindex(r::StepRangeLen{T}, s::OrdinalRange{S}) where {T, S<:Integer}
     @inline
@@ -231,70 +297,3 @@ function intersect(r1::AbstractRange, r2::AbstractRange, r3::AbstractRange, r::A
     end
     i
 end
-
-#@ base/range.jl:1310-1325
-function _findin(r::AbstractRange{<:Integer}, span::AbstractUnitRange{<:Integer})
-    fspan = first(span)
-    lspan = last(span)
-    fr = first(r)
-    lr = last(r)
-    if isempty(r) || isempty(span) || max(fr, lr) < fspan || min(fr, lr) > lspan
-        ifirst, ilast = 1, 0
-    elseif step(r) >= 0
-        ifirst = searchsortedfirst(r, fspan)
-        ilast = searchsortedlast(r, lspan)
-    else
-        ifirst = searchsortedfirst(r, lspan, Reverse)
-        ilast = searchsortedlast(r, fspan, Reverse)
-    end
-    r isa AbstractUnitRange ? (ifirst:ilast) : (ifirst:1:ilast)
-end
-
-#@ base/range.jl:1327-1327
-issubset(r::OneTo, s::OneTo) = r.stop <= s.stop
-
-#@ base/range.jl:1329-1330
-issubset(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) =
-    isempty(r) || (first(r) >= first(s) && last(r) <= last(s))
-
-#@ base/range.jl:1334-1334
--(r::OrdinalRange) = range(-first(r), step=negate(step(r)), length=length(r))
-
-#@ base/range.jl:1335-1336
--(r::StepRangeLen{T,R,S,L}) where {T,R,S,L} =
-    StepRangeLen{T,R,S,L}(-r.ref, -r.step, r.len, r.offset)
-
-#@ base/range.jl:1337-1340
-function -(r::LinRange)
-    start = -r.start
-    LinRange{typeof(start)}(start, -r.stop, length(r))
-end
-
-#@ base/range.jl:1343-1343
-el_same(::Type{T}, a::Type{<:AbstractArray{T,n}}, b::Type{<:AbstractArray{T,n}}) where {T,n}   = a # we assume a === b
-
-#@ base/range.jl:1344-1344
-el_same(::Type{T}, a::Type{<:AbstractArray{T,n}}, b::Type{<:AbstractArray{S,n}}) where {T,S,n} = a
-
-#@ base/range.jl:1345-1345
-el_same(::Type{T}, a::Type{<:AbstractArray{S,n}}, b::Type{<:AbstractArray{T,n}}) where {T,S,n} = b
-
-#@ base/range.jl:1346-1346
-el_same(::Type, a, b) = promote_typejoin(a, b)
-
-#@ base/range.jl:1348-1349
-promote_rule(a::Type{UnitRange{T1}}, b::Type{UnitRange{T2}}) where {T1,T2} =
-    el_same(promote_type(T1, T2), a, b)
-
-#@ base/range.jl:1350-1350
-UnitRange{T}(r::UnitRange{T}) where {T<:Real} = r
-
-#@ base/range.jl:1351-1351
-UnitRange{T}(r::UnitRange) where {T<:Real} = UnitRange{T}(r.start, r.stop)
-
-#@ base/range.jl:1353-1354
-promote_rule(a::Type{OneTo{T1}}, b::Type{OneTo{T2}}) where {T1,T2} =
-    el_same(promote_type(T1, T2), a, b)
-
-#@ base/range.jl:1355-1355
-OneTo{T}(r::OneTo{T}) where {T<:Integer} = r

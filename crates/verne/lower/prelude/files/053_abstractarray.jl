@@ -133,6 +133,9 @@ _cat(dims, X...) = _cat_t(dims, promote_eltypeof(X...), X...)
     return __cat(A, shape, catdims, X...)
 end
 
+#@ base/abstractarray.jl:1913-1913
+@inline cat_t(::Type{T}, X...; dims) where {T} = _cat_t(dims, T, X...)
+
 #@ base/abstractarray.jl:1916-1916
 __cat(A, shape, catdims, X...) = __cat_offset!(A, shape, catdims, ntuple(Returns(0), length(shape)), X...)
 
@@ -175,6 +178,9 @@ typed_vcat(::Type{T}, X...) where T = _cat_t(Val(1), T, X...)
 
 #@ base/abstractarray.jl:2051-2051
 typed_hcat(::Type{T}, X...) where T = _cat_t(Val(2), T, X...)
+
+#@ base/abstractarray.jl:2164-2164
+@inline cat(A...; dims) = _cat(dims, A...)
 
 #@ base/abstractarray.jl:2166-2166
 @constprop :aggressive _cat(catdims, A::AbstractArray{T}...) where {T} = _cat_t(catdims, T, A...)

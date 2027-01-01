@@ -1,6 +1,12 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/abstractarray.jl:3177-3177
+_sub2ind(dims::DimsInteger, I::Integer...) = (@inline; _sub2ind_recurse(dims, 1, 1, I...))
+
+#@ base/abstractarray.jl:3178-3178
+_sub2ind(inds::Indices, I::Integer...) = (@inline; _sub2ind_recurse(inds, 1, 1, I...))
+
 #@ base/abstractarray.jl:3181-3182
 _sub2ind(inds::Indices{1}, I::Integer...) =
     throw(ArgumentError("Linear indexing is not defined for one-dimensional arrays"))
@@ -145,6 +151,72 @@ foreach(f, itr) = (for x in itr; f(x); end; nothing)
 #@ base/abstractarray.jl:3301-3301
 foreach(f, itr, itrs...) = (for z in zip(itr, itrs...); f(z...); end; nothing)
 
+#@ base/abstractarray.jl:3378-3441
+@constprop :aggressive function mapslices(f, A::AbstractArray; dims)
+    isempty(dims) && return map(f, A)
+
+    for d in dims
+        d isa Integer || throw(ArgumentError("mapslices: dimension must be an integer, got $d"))
+        d >= 1 || throw(ArgumentError("mapslices: dimension must be ≥ 1, got $d"))
+        # Indexing a matrix M[:,1,:] produces a 1-column matrix, but dims=(1,3) here
+        # would otherwise ignore 3, and slice M[:,i]. Previously this gave error:
+        # BoundsError: attempt to access 2-element Vector{Any} at index [3]
+        d > ndims(A) && throw(ArgumentError("mapslices does not accept dimensions > ndims(A) = $(ndims(A)), got $d"))
+    end
+    dim_mask = ntuple(d -> d in dims, ndims(A))
+
+    # Apply the function to the first slice in order to determine the next steps
+    idx1 = ntuple(d -> d in dims ? (:) : firstindex(A,d), ndims(A))
+    Aslice = A[idx1...]
+    r1 = f(Aslice)
+
+    res1 = if r1 isa AbstractArray && ndims(r1) > 0
+        n = sum(dim_mask)
+        if ndims(r1) > n && any(ntuple(d -> size(r1,d+n)>1, ndims(r1)-n))
+            s = size(r1)[1:n]
+            throw(DimensionMismatch("mapslices cannot assign slice f(x) of size $(size(r1)) into output of size $s"))
+        end
+        r1
+    else
+        # If the result of f on a single slice is a scalar then we add singleton
+        # dimensions. When adding the dimensions, we have to respect the
+        # index type of the input array (e.g. in the case of OffsetArrays)
+        _res1 = similar(Aslice, typeof(r1), reduced_indices(Aslice, 1:ndims(Aslice)))
+        _res1[begin] = r1
+        _res1
+    end
+
+    # Determine result size and allocate. We always pad ndims(res1) out to length(dims):
+    din = Ref(0)
+    Rsize = ntuple(ndims(A)) do d
+        if d in dims
+            axes(res1, din[] += 1)
+        else
+            axes(A,d)
+        end
+    end
+    R = similar(res1, Rsize)
+
+    # Determine iteration space. It will be convenient in the loop to mask N-dimensional
+    # CartesianIndices, with some trivial dimensions:
+    itershape = ntuple(d -> d in dims ? Base.OneTo(1) : axes(A,d), ndims(A))
+    indices = Iterators.drop(CartesianIndices(itershape), 1)
+
+    # That skips the first element, which we already have:
+    ridx = ntuple(d -> d in dims ? Slice(axes(R,d)) : firstindex(A,d), ndims(A))
+    concatenate_setindex!(R, res1, ridx...)
+
+    # In some cases, we can re-use the first slice for a dramatic performance
+    # increase. The slice itself must be mutable and the result cannot contain
+    # any mutable containers. The following errs on the side of being overly
+    # strict (#18570 & #21123).
+    safe_for_reuse = isa(Aslice, StridedArray) &&
+                     (isa(r1, Number) || (isa(r1, AbstractArray) && eltype(r1) <: Number))
+
+    _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, safe_for_reuse)
+    return R
+end
+
 #@ base/abstractarray.jl:3443-3468
 @noinline function _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, safe_for_reuse)
     must_extend = any(dim_mask .& (size(R) .> 1))
@@ -205,107 +277,3 @@ map(f, ::AbstractDict) = error("map is not defined on dictionaries")
 
 #@ base/abstractarray.jl:3517-3517
 map(f, ::AbstractSet) = error("map is not defined on sets")
-
-#@ base/abstractarray.jl:3520-3527
-function map!(f::F, dest::AbstractArray, A::AbstractArray, B::AbstractArray) where F
-    for (i, j, k) in zip(eachindex(dest), eachindex(A), eachindex(B))
-        @inbounds a, b = A[j], B[k]
-        val = f(a, b)
-        @inbounds dest[i] = val
-    end
-    return dest
-end
-
-#@ base/abstractarray.jl:3531-3531
-@inline ith_all(i, ::Tuple{}) = ()
-
-#@ base/abstractarray.jl:3532-3535
-function ith_all(i, as)
-    @_propagate_inbounds_meta
-    return (as[1][i], ith_all(i, tail(as))...)
-end
-
-#@ base/abstractarray.jl:3537-3553
-function map_n!(f::F, dest::AbstractArray, As) where F
-    idxs = LinearIndices(dest)
-    if all(x -> LinearIndices(x) == idxs, As)
-        for i in idxs
-            @inbounds as = ith_all(i, As)
-            val = f(as...)
-            @inbounds dest[i] = val
-        end
-    else
-        for (i, Is...) in zip(eachindex(dest), map(eachindex, As)...)
-            as = ntuple(j->getindex(As[j], Is[j]), length(As))
-            val = f(as...)
-            dest[i] = val
-        end
-    end
-    return dest
-end
-
-#@ base/abstractarray.jl:3586-3589
-function map!(f::F, dest::AbstractArray, As::AbstractArray...) where {F}
-    @assert !isempty(As) "should dispatch to map!(f, A)"
-    map_n!(f, dest, As)
-end
-
-#@ base/abstractarray.jl:3611-3611
-map!(f::F, inout::AbstractArray) where F = map!(f, inout, inout)
-
-#@ base/abstractarray.jl:3638-3638
-map(f, it, iters...) = collect(Generator(f, it, iters...))
-
-#@ base/abstractarray.jl:3642-3649
-function push!(a::AbstractVector{T}, item) where T
-    # convert first so we don't grow the array if the assignment won't work
-    itemT = item isa T ? item : convert(T, item)::T
-    new_length = length(a) + 1
-    resize!(a, new_length)
-    a[end] = itemT
-    return a
-end
-
-#@ base/abstractarray.jl:3652-3657
-function push!(a::AbstractVector{Any}, @nospecialize x)
-    new_length = length(a) + 1
-    resize!(a, new_length)
-    a[end] = x
-    return a
-end
-
-#@ base/abstractarray.jl:3658-3668
-function push!(a::AbstractVector{Any}, @nospecialize x...)
-    @_terminates_locally_meta
-    na = length(a)
-    nx = length(x)
-    resize!(a, na + nx)
-    e = lastindex(a) - nx
-    for i = 1:nx
-        a[e+i] = x[i]
-    end
-    return a
-end
-
-#@ base/abstractarray.jl:3672-3672
-push!(A, a, b) = push!(push!(A, a), b)
-
-#@ base/abstractarray.jl:3673-3673
-push!(A, a, b, c...) = push!(push!(A, a, b), c...)
-
-#@ base/abstractarray.jl:3674-3674
-pushfirst!(A, a, b) = pushfirst!(pushfirst!(A, b), a)
-
-#@ base/abstractarray.jl:3675-3675
-pushfirst!(A, a, b, c...) = pushfirst!(pushfirst!(A, c...), a, b)
-
-#@ base/abstractarray.jl:3678-3678
-sizehint!(a::AbstractVector, _) = a
-
-#@ base/abstractarray.jl:3681-3686
-function rest(a::AbstractArray{T}, state...) where {T}
-    v = Vector{T}(undef, 0)
-    # assume only very few items are taken from the front
-    sizehint!(v, length(a))
-    return foldl(push!, Iterators.rest(a, state...), init=v)
-end

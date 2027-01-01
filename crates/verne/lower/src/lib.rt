@@ -8,6 +8,7 @@
 pub mod base_source;
 pub mod closures;
 pub mod comp;
+pub mod dots;
 pub mod homes;
 pub mod linearize;
 mod macros;
@@ -740,6 +741,10 @@ fn comparison(n: u64, rev: Vec<Expr>) -> Core
 fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.shape (ds.dsg n) h (reverse rev) }
 {
+    // `f.(x)`, `x .+ y`: Base's broadcasting (#2061).
+    if dots::dotted(&h, &rev) {
+        return dsg(n, dots::materialized(h, rev));
+    }
     match h {
         Expr::Lit(l, _) => {
             if rev.len() == 0 { Core::Lit(l) } else { Core::Bad }
@@ -766,10 +771,24 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
             if same(&m, b"Core") & same(&t, b"#comparison") { comparison(n, rev) }
             else if same(&m, b"Core") & same(&t, b"#unexpanded") { Core::Unexpanded }
             else if same(&m, b"Top") & (rev.len() == 0) { Core::TopRef(t) }
+            else if same(&m, b"Core") & same(&t, b"#nokeyword") { no_keyword(rev) }
             else if same(&m, b"Core") & same(&t, b"#make") { generic_from(n, app(Core::Head(Head::Call), Core::CoreRef(b"#make".to_vec())), rev) }
             else { Core::Bad }
         }
         Expr::App(_) => Core::Bad,
+    }
+}
+
+/// The default of the keyword `k` written without one (`ds.no_keyword`, #2061): it throws
+/// `UndefKeywordError(:k)`.
+fn no_keyword(rev: Vec<Expr>) -> Core {
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(k, _)) => {
+            let e = app(app(Core::Head(Head::Call), Core::TopRef(b"UndefKeywordError".to_vec())), Core::Quoted(k));
+            app(app(Core::Head(Head::Call), Core::CoreRef(b"throw".to_vec())), e)
+        }
+        _ => Core::Bad,
     }
 }
 
@@ -832,6 +851,11 @@ fn field_update(n: u64, t: Vec<u8>, c: Core, r: Expr) -> Core
 fn named_pair(n: u64, t: Vec<u8>, sp: Span, l: Expr, r: Expr) -> Core
     ensures { result ≡ ds.shape (ds.dsg n) (a.named t sp) (l ∷ r ∷ []) }
 {
+    if let Some(c) = t.first() {
+        if *c == 46 {
+            return dot_update(n, t, l, r);
+        }
+    }
     match l {
         Expr::Sym(x, _) => {
             let call = op_call(n, t, Core::Ref(x.clone()), r);
@@ -844,6 +868,143 @@ fn named_pair(n: u64, t: Vec<u8>, sp: Span, l: Expr, r: Expr) -> Core
             field_update(n, t, dsg(n, other), r)
         },
     }
+}
+
+/// `Base.f(x)`.
+fn top_call(f: &[u8], x: Core) -> Core
+    ensures { result ≡ ds.top_call f.now x }
+{
+    app(app(Core::Head(Head::Call), Core::TopRef(f.to_vec())), x)
+}
+
+/// `Base.materialize!(v, bc)`, whose value is `v` (`ds.dot_into`, #2061).
+fn dot_into(v: Core, bc: Core) -> Core
+    ensures { result ≡ ds.dot_into v bc }
+{
+    let set = app(top_call(b"materialize!", Core::SsaRef(b"#dst".to_vec())), bc);
+    Core::SsaLet(b"#dst".to_vec(), Box::new((v, Core::Seq(Box::new((set, Core::SsaRef(b"#dst".to_vec())))))))
+}
+
+/// `Base.broadcasted(op, l, r)`, `r` fused into it, or by `Base.literal_pow` (`ds.dot_op_call`, #2061).
+fn dot_op_call(n: u64, op: Vec<u8>, l: Core, r: Expr) -> Core
+    ensures { result ≡ ds.dot_op_call (ds.dsg n) op l r }
+{
+    if same(&op, b"^") && dots::is_int(&r) {
+        let sp = place(&r);
+        let f = app(top_call(b"broadcasted", Core::TopRef(b"literal_pow".to_vec())), Core::Ref(op));
+        return app(app(f, l), dsg(n, dots::val(sp, r)));
+    }
+    app(app(top_call(b"broadcasted", Core::Ref(op)), l), dsg(n, dots::argument(r)))
+}
+
+/// `Base.dotview(a, i…)` of an index's parts, the array first (`ds.dot_view`, #2061).
+fn dot_view(xs: Vec<Core>) -> Core
+    ensures { result ≡ ds.dot_view xs }
+{
+    capply_all(app(Core::Head(Head::Call), Core::TopRef(b"dotview".to_vec())), xs)
+}
+
+/// An indexed left side of `.=`, or of `.op=` where `t` names the operator (`ds.dot_index`, #2061): the array and the
+/// indices saved first, then written by way of `Base.dotview`.
+fn dot_index(n: u64, t: Option<Vec<u8>>, parts: Vec<Expr>, r: Expr) -> Core
+    ensures { result ≡ ds.dot_index (ds.dsg n) t (reverse parts) r }
+{
+    let mut rev = parts;
+    let Some(a) = rev.pop() else { return Core::Bad };
+    if kw_index_from(&rev, rev.len()) | any_splat_from(&rev, rev.len()) {
+        return Core::Bad;
+    }
+    let m = rev.len() as u64;
+    let mut ps: Vec<Core> = Vec::new();
+    let ends = any_end_from(&rev, rev.len());
+    let arr = dsg(n, a);
+    let mut outer: Option<Core> = None;
+    if ends {
+        outer = Some(arr);
+        ps.push(Core::SsaRef(b"#arr".to_vec()));
+    } else {
+        ps.push(arr);
+    }
+    upd_idx(n, ends, 1, m, rev, &mut ps);
+    let mut xs: Vec<Core> = Vec::new();
+    upd_reads_from(&ps, 0, &mut xs);
+    let bc = match t {
+        None => dsg(n, dots::source(r)),
+        Some(op) => {
+            let mut ys: Vec<Core> = Vec::new();
+            upd_reads_from(&ps, 0, &mut ys);
+            dot_op_call(n, op, capply_all(Core::Head(Head::Ref), ys), r)
+        }
+    };
+    let body = upd_binds(0, ps, dot_into(dot_view(xs), bc));
+    match outer {
+        Some(x) => Core::SsaLet(b"#arr".to_vec(), Box::new((x, body))),
+        None => body,
+    }
+}
+
+/// `Base.dotgetproperty(a, :x)`.
+fn dot_field(a: Core, x: Vec<u8>) -> Core
+    ensures { result ≡ ds.dot_field a x }
+{
+    app(top_call(b"dotgetproperty", a), Core::Quoted(x))
+}
+
+/// `l .= r`, given the latest first (`ds.dot_eq`, #2061).
+fn dot_eq(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.dot_eq (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    let Some(l) = rest.pop() else { return Core::Bad };
+    let Some(r) = rest.pop() else { return Core::Bad };
+    if doc_root(Head::Ref, &l) {
+        let (_, parts) = spine(l);
+        return dot_index(n, None, parts, r);
+    }
+    let bc = dsg(n, dots::source(r));
+    let c = dsg(n, l);
+    if is_getter(&c) {
+        return match field_getter(c) {
+            Some((a, x)) => dot_into(dot_field(a, x), bc),
+            None => Core::Bad,
+        };
+    }
+    dot_into(c, bc)
+}
+
+/// `l .op= r`, `l .= l .op r` with the parts of `l` evaluated once (`ds.dot_update`, #2061).
+fn dot_update(n: u64, t: Vec<u8>, l: Expr, r: Expr) -> Core
+    ensures { result ≡ ds.dot_update (ds.dsg n) t l r }
+{
+    let mut op = t;
+    op.pop();
+    if op.len() < 2 {
+        return Core::Bad;
+    }
+    op.remove(0);
+    if let Expr::Sym(x, _) = &l {
+        return dot_into(Core::Ref(x.clone()), dot_op_call(n, op, Core::Ref(x.clone()), r));
+    }
+    if doc_root(Head::Ref, &l) {
+        let (_, parts) = spine(l);
+        return dot_index(n, Some(op), parts, r);
+    }
+    let c = dsg(n, l);
+    if is_getter(&c) {
+        return match field_getter(c) {
+            Some((a, x)) => {
+                let bc = dot_op_call(n, op, field_access(x.clone()), r);
+                let body = dot_into(dot_field(Core::SsaRef(b"#i0".to_vec()), x), bc);
+                Core::SsaLet(b"#i0".to_vec(), Box::new((a, body)))
+            }
+            None => Core::Bad,
+        };
+    }
+    let bc = dot_op_call(n, op, Core::SsaRef(b"#dst".to_vec()), r);
+    dot_into(c, bc)
 }
 
 /// An update has exactly two operands.
@@ -4405,7 +4566,7 @@ fn def_args(n: u64, at: usize, rev: Vec<Expr>, body: Core) -> Core
         Some(Expr::Sym(f, _)) => {
             let ps = unplace_rev(&rest);
             if kwd_first(&ps) {
-                kwd_def(n, f, at, ps, body)
+                kwd_def(n, f, at, ps, body, Vec::new())
             } else if has_default(&ps) {
                 defaults_with(n, f, at, Vec::new(), ps, body)
             } else {
@@ -4531,6 +4692,9 @@ fn self_param(e: Expr) -> Core
 fn call_def(n: u64, at: usize, c: Expr, rev: Vec<Expr>, body: Core) -> Core
     ensures { result ≡ ds.call_def (ds.dsg n) at c (reverse rev) body }
 {
+    if kwd_first(&rev) {
+        return kwd_self_def(n, at, c, rev, body, Vec::new());
+    }
     if has_default(&rev) {
         return match self_param(c) {
             Core::Param(x, t) => {
@@ -5162,10 +5326,10 @@ fn kws_binds(n: u64, c: Core, ks: &[(Vec<u8>, Option<PType>, Expr)], ts: &[Optio
     }
 }
 
-/// The sorter's end (`ds.kws_tail`): `Base.kwerr(#kws#, #kwself#, x…)` unless every name `#kws#` has is a
+/// The sorter's end (`ds.kws_tail`), its own parameter named `s`: `Base.kwerr(#kws#, s, x…)` unless every name `#kws#` has is a
 /// keyword's, as `isempty(Base.diff_names(Base.keys(#kws#), (:k, …)))` decides; then the body's call `c`.
-fn kws_tail(ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)], c: Core) -> Core
-    ensures { result ≡ ds.kws_tail ks.now req.now opt.now c }
+fn kws_tail(s: &[u8], ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)], c: Core) -> Core
+    ensures { result ≡ ds.kws_tail s.now ks.now req.now opt.now c }
 {
     let mut names = Core::Head(Head::Tuple);
     for k in ks {
@@ -5175,7 +5339,7 @@ fn kws_tail(ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType
     let diff = app(app(app(Core::Head(Head::Call), Core::TopRef(b"diff_names".to_vec())), keys), names);
     let empty = app(app(Core::Head(Head::Call), Core::TopRef(b"isempty".to_vec())), diff);
     let mut err = app(Core::Head(Head::Call), Core::TopRef(b"kwerr".to_vec()));
-    err = app(app(err, Core::Ref(b"\xff#kws#".to_vec())), Core::Ref(b"\xff#kwself#".to_vec()));
+    err = app(app(err, Core::Ref(b"\xff#kws#".to_vec())), Core::Ref(name_of(s)));
     for r in req {
         err = app(err, Core::Ref(r.0.clone()));
     }
@@ -5317,31 +5481,66 @@ fn rest_sorted(ks: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
 
 /// The sorter's end (`ds.kws_end`): `kws_tail`'s check, then the body's call `c`; with a rest keyword, its
 /// binding around `c`.
-fn kws_end(ks: &[(Vec<u8>, Option<PType>, Expr)], r: &Option<Vec<u8>>, req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)], c: Core) -> Core
-    ensures { result ≡ ds.kws_end ks.now r.now req.now opt.now c }
+fn kws_end(s: &[u8], ks: &[(Vec<u8>, Option<PType>, Expr)], r: &Option<Vec<u8>>, req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)], c: Core) -> Core
+    ensures { result ≡ ds.kws_end s.now ks.now r.now req.now opt.now c }
 {
     match r {
-        None => kws_tail(ks, req, opt, c),
+        None => kws_tail(s, ks, req, opt, c),
         Some(x) => Core::LetIn(Kind::Hard, x.clone(), Box::new((rest_sorted(ks), c))),
     }
 }
 
+/// The name of a keyword written without a default (`ds.bare_keyword`): `k` or `k::T`; none for one with a
+/// default and for anything else.
+fn bare_keyword(p: &Expr) -> Option<Vec<u8>> {
+    let (h, rev) = spine(unspec(ast::copy_expr(p)));
+    if let Expr::Kw = &h {
+        return None;
+    }
+    match param_shape(h, rev) {
+        Core::Param(x, _) => Some(x),
+        _ => None,
+    }
+}
+
+/// The keywords, each without a default given the one that throws (`ds.kws_given`).
+fn kws_given(ks: Vec<Expr>) -> Vec<Expr> {
+    let mut out: Vec<Expr> = Vec::new();
+    for p in ks {
+        match bare_keyword(&p) {
+            None => out.push(p),
+            Some(x) => {
+                let sp = place(&p);
+                let v = Expr::App(Box::new((Expr::GlobalRef(b"Core".to_vec(), b"#nokeyword".to_vec(), sp), Expr::Sym(x, sp))));
+                out.push(Expr::App(Box::new((Expr::App(Box::new((Expr::Kw, p))), v))));
+            }
+        }
+    }
+    out
+}
+
 /// A definition of `f` with keywords, its parameters given the latest first, its `parameters` block first
 /// in order (`ds.kwd_def`): `function f end`, the body method, then the plain methods; or unsupported.
-fn kwd_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.kwd_def (ds.dsg n) f at (reverse rev) body }
+/// With static parameters `xs` around it, a keyword's type that names one the positional parameters don't use isn't
+/// checked by the sorters, as 1.14 has it: that one has no value there, and the body method's signature decides.
+fn kwd_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core, xs: Vec<(Vec<u8>, Vec<Core>)>) -> Core
+    ensures { result ≡ ds.kwd_def (ds.dsg n) f at (reverse rev) body xs }
 {
     let mut rest = rev;
     let Some(kp) = rest.pop() else {
         return Core::Bad
     };
-    let (krev2, r) = kwd_parts(kp);
-    let kts = kw_types(&krev2);
+    let (krev1, r) = kwd_parts(kp);
+    let krev2 = kws_given(krev1);
+    let kts0 = kw_types(&krev2);
     let (kreq, ks, kok) = scan_rev(Vec::new(), krev2);
     let (req, opt, ok) = scan_rev(Vec::new(), rest);
     if !(kok & (kreq.len() == 0) & ok) {
         return Core::Bad;
     }
+    let names = static_names(&xs);
+    let own = static_names(&kept_last(xs, &signature(&req, &opt)));
+    let Some(kts) = kw_checked_types(kts0, &names, &own) else { return Core::Bad };
     let m = kwd_mark(&f, at);
     let ksr = with_rest(&ks, &r);
     let sig = kwd_sig(&f, &ksr, &req, &opt);
@@ -5349,7 +5548,7 @@ fn kwd_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
     let lets = kwd_lets(n, call, &ks);
     let plain = methods_split(n, &f, at, &req, &opt, 0, lets);
     // The sorters (layer c): call methods of `Core.kwcall`, their positional parameters after `kws_req`'s.
-    let tail = kws_end(&ks, &r, &req, &opt, kwd_call(b"\xff#kwself#", &m, &ksr, &req, &opt));
+    let tail = kws_end(b"\xff#kwself#", &ks, &r, &req, &opt, kwd_call(b"\xff#kwself#", &m, &ksr, &req, &opt));
     let sbody = kws_binds(n, tail, &ks, &kts);
     let sreq = kws_req(&f, req);
     let sorters = methods_split(n, b"", at, &sreq, &opt, 0, sbody);
@@ -5357,6 +5556,221 @@ fn kwd_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
     let bm = Core::Method(m, at, Box::new((sig, body)));
     let rest = Core::Seq(Box::new((plain, Core::Seq(Box::new((sorters, value))))));
     Core::Seq(Box::new((Core::FnDecl(f), Core::Seq(Box::new((bm, rest))))))
+}
+
+/// A call method's definition with keywords (`ds.kwd_self_def`, #2061): `kwd_def`'s methods without a name, its
+/// object `c` the first required parameter of each and the body method's own, as `keywords-method-def-expr` has them.
+fn kwd_self_def(n: u64, at: usize, c: Expr, rev: Vec<Expr>, body: Core, xs: Vec<(Vec<u8>, Vec<Core>)>) -> Core {
+    let Core::Param(q, qt) = self_param(c) else { return Core::Bad };
+    let mut rest = rev;
+    let Some(kp) = rest.pop() else {
+        return Core::Bad
+    };
+    let (krev1, r) = kwd_parts(kp);
+    let krev2 = kws_given(krev1);
+    let kts0 = kw_types(&krev2);
+    let (kreq, ks, kok) = scan_rev(Vec::new(), krev2);
+    let (req, opt, ok) = scan_rev(Vec::new(), rest);
+    if !(kok & (kreq.len() == 0) & ok) {
+        return Core::Bad;
+    }
+    let mut me: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+    me.push((name_of(&q), copy_ptype(&qt)));
+    let mut all = copied_req(&me);
+    all.append(&mut copied_req(&req));
+    let names = static_names(&xs);
+    let own = static_names(&kept_last(xs, &signature(&all, &opt)));
+    let Some(kts) = kw_checked_types(kts0, &names, &own) else { return Core::Bad };
+    let m = kwd_mark(b"_", at);
+    let ksr = with_rest(&ks, &r);
+    let sig = self_sig(&ksr, &all, &opt);
+    let call = rest_let(&r, rest_plain(), kwd_call(&q, &m, &ksr, &req, &opt));
+    let lets = kwd_lets(n, call, &ks);
+    let plain = methods_split(n, b"", at, &all, &opt, 0, lets);
+    let tail = kws_end(&q, &ks, &r, &req, &opt, kwd_call(&q, &m, &ksr, &req, &opt));
+    let sbody = kws_binds(n, tail, &ks, &kts);
+    let mut sreq: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+    sreq.push((b"\xff#kwcall_self#".to_vec(), Some(PType::CoreFn(b"kwcall".to_vec()))));
+    sreq.push((b"\xff#kws#".to_vec(), None));
+    sreq.append(&mut all);
+    let sorters = methods_split(n, b"", at, &sreq, &opt, 0, sbody);
+    let bm = Core::Method(m, at, Box::new((sig, body)));
+    Core::Seq(Box::new((bm, Core::Seq(Box::new((plain, sorters))))))
+}
+
+/// Parameters, copied (`ds.copied_req`).
+fn copied_req(req: &[(Vec<u8>, Option<PType>)]) -> Vec<(Vec<u8>, Option<PType>)> {
+    let mut out: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+    for r in req {
+        out.push((r.0.clone(), copy_ptype(&r.1)));
+    }
+    out
+}
+
+/// A call method's body method's parameters (`ds.self_sig`): the keywords, then its own, the object first.
+fn self_sig(ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core {
+    let mut g = Core::Head(Head::Tuple);
+    for k in ks {
+        g = app(g, Core::Param(k.0.clone(), copy_ptype(&k.1)));
+    }
+    for r in req {
+        g = app(g, Core::Param(r.0.clone(), copy_ptype(&r.1)));
+    }
+    for o in opt {
+        g = app(g, Core::Param(o.0.clone(), copy_ptype(&o.1)));
+    }
+    g
+}
+
+/// The names of static parameters (`ds.static_names`).
+fn static_names(xs: &[(Vec<u8>, Vec<Core>)]) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.static_names xs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for x in xs {
+        out.push(x.0.clone());
+    }
+    out
+}
+
+/// Whether a written type names `x`, a quoted symbol aside (`ds.type_names`).
+fn type_names(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.type_names x.now e.now }
+{
+    match e {
+        Expr::Sym(y, _) => same(x, y),
+        Expr::App(p) => type_names(x, &p.0) | type_names(x, &p.1),
+        _ => false,
+    }
+}
+
+/// Whether a written type has a `where` in it (`ds.has_where`).
+fn has_where(e: &Expr) -> bool
+    ensures { result ≡ ds.has_where e.now }
+{
+    match e {
+        Expr::App(p) => has_where(&p.0) | has_where(&p.1),
+        Expr::Head(_, _) => is_where_head(e),
+        _ => false,
+    }
+}
+
+/// Whether a written type names one of `names` that isn't in `own` (`ds.names_other`).
+fn names_other(e: &Expr, names: &[Vec<u8>], own: &[Vec<u8>]) -> bool
+    ensures { result ≡ ds.names_other e.now names.now own.now }
+{
+    for x in names {
+        if type_names(x, e) {
+            let mut mine = false;
+            for y in own {
+                if same(x, y) {
+                    mine = true;
+                }
+            }
+            if !mine {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The keywords' types that a sorter checks (`ds.kw_checked_types`): none for one that names a static parameter which
+/// only keywords use; not decided for such a one with a `where` within.
+fn kw_checked_types(ts: Vec<Option<Expr>>, names: &[Vec<u8>], own: &[Vec<u8>]) -> Option<Vec<Option<Expr>>>
+    ensures { result ≡ ds.kw_checked_types ts names.now own.now }
+{
+    let mut out: Vec<Option<Expr>> = Vec::new();
+    for t in ts {
+        match t {
+            None => out.push(None),
+            Some(e) => {
+                if names_other(&e, names, own) {
+                    if has_where(&e) {
+                        return None;
+                    }
+                    out.push(None);
+                } else {
+                    out.push(Some(e));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The static parameters around each method of a definition with keywords (`ds.kwd_static`), each method with those
+/// that its own signature uses, `bs` the bounds as written.
+fn kwd_static(n: u64, bs: &[Expr], m: Core) -> Core
+    ensures { result ≡ ds.kwd_static (ds.dsg n) bs.now m }
+{
+    match m {
+        Core::Seq(p) => {
+            let (a, b) = *p;
+            Core::Seq(Box::new((kwd_static(n, bs, a), kwd_static(n, bs, b))))
+        }
+        Core::Method(f, at, q) => {
+            let (ps, b) = *q;
+            let Some(xs) = tv_bounds(n, copied_back(bs)) else { return Core::Bad };
+            let mut ks = kept_last(xs, &ps);
+            ks.reverse();
+            wrap_static(ks, Core::Method(f, at, Box::new((ps, b))))
+        }
+        other => other,
+    }
+}
+
+/// Whether a signature is a named function's with a `parameters` block (`ds.kwd_sig_of`).
+fn has_kwd(c: &Expr) -> bool
+    ensures { result ≡ ds.has_kwd c.now }
+{
+    if !is_call(c) {
+        return false;
+    }
+    let (_, rev) = spine(ast::copy_expr(c));
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(_, _)) => kwd_first(&unplace_rev(&rest)),
+        _ => false,
+    }
+}
+
+/// A signature without its return type, and that type (`ds.rt_split`).
+fn rt_split(c: Expr) -> (Expr, Option<Expr>)
+    ensures { result ≡ ds.rt_split c }
+{
+    if !is_rettype(&c) {
+        return (c, None);
+    }
+    match c {
+        Expr::App(p) => {
+            let (g, t) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (_, s) = *q;
+                    (s, Some(t))
+                }
+                g => (g, None),
+            }
+        }
+        c => (c, None),
+    }
+}
+
+/// A named function's definition with keywords and the static parameters `xs`, written `bs` (`ds.kwd_where`).
+fn kwd_where(n: u64, at: usize, c: Expr, bs: &[Expr], xs: Vec<(Vec<u8>, Vec<Core>)>, body: Core) -> Core
+    ensures { result ≡ ds.kwd_where (ds.dsg n) at c bs.now xs body }
+{
+    let (_, rev) = spine(c);
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(f, _)) => {
+            let ps = unplace_rev(&rest);
+            kwd_static(n, bs, kwd_def(n, f, at, ps, body, xs))
+        }
+        Some(q) => kwd_static(n, bs, kwd_self_def(n, at, q, unplace_rev(&rest), body, xs)),
+        None => Core::Bad,
+    }
 }
 
 /// Whether a tree defines a function or a method (`ds.has_def`, #656).
@@ -5703,8 +6117,28 @@ fn va_strip(c: Expr, v: &Expr, bs: Vec<Expr>) -> (Expr, Vec<Expr>)
     }
 }
 
+/// The call under every `where` of a signature and their bounds after `before`, the outermost's first
+/// (`ds.flat_where`), julia-syntax's `flatten-where-expr`.
+fn flat_where(sig: Expr, before: Vec<Expr>) -> Option<(Expr, Vec<Expr>)>
+    ensures { result ≡ ds.flat_where sig before }
+{
+    let (h, rev) = spine(sig);
+    if !is_where_head(&h) {
+        return None;
+    }
+    let mut rest = rev;
+    let c = rest.pop()?;
+    let mut bs = before;
+    bs.append(&mut in_order(rest));
+    if is_where(&c) {
+        flat_where(c, bs)
+    } else {
+        Some((c, bs))
+    }
+}
+
 /// A method with static parameters (`ds.def_where`, #1519): its definition with each `where` bound
-/// around it, its body `v`; unsupported for a `where` around a `where`, or a bound that isn't one.
+/// around it, its body `v`, a `where` around a `where` as one; unsupported for a bound that isn't one.
 fn def_where(n: u64, at: usize, sig: Expr, v: Expr) -> Core
     ensures { result ≡ ds.def_where (ds.dsg n) at sig v }
 {
@@ -5712,15 +6146,18 @@ fn def_where(n: u64, at: usize, sig: Expr, v: Expr) -> Core
         Expr::App(_) => {}
         _ => return Core::Bad,
     }
-    let (h, rev) = spine(sig);
-    let mut rest = rev;
-    let Some(c) = rest.pop() else { return Core::Bad };
-    if !is_where_head(&h) | is_where(&c) {
-        return Core::Bad;
-    }
-    let (c2, bs2) = va_strip(c, &v, in_order(rest));
+    let Some((c, bs)) = flat_where(sig, Vec::new()) else { return Core::Bad };
+    let (c2, bs2) = va_strip(c, &v, bs);
     let Some(xs) = tv_bounds(n, copied_back(&bs2)) else { return Core::Bad };
     let body = dsg(n, v);
+    let (c3, rt) = rt_split(ast::copy_expr(&c2));
+    if has_kwd(&c3) {
+        let body = match rt {
+            Some(t) => rt_body(dsg(n, t), body),
+            None => body,
+        };
+        return kwd_where(n, at, c3, &bs2, xs, body);
+    }
     each_static(n, &bs2, xs, def_of(n, at, c2, body))
 }
 
@@ -9038,6 +9475,9 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
 {
     if same_head(hd, Head::Token(TokenKind::Eq)) {
         return eq_of(n, hd, sp, rev);
+    }
+    if same_head(hd, Head::DotEq) {
+        return dot_eq(n, rev);
     }
     if same_head(hd, Head::Token(TokenKind::KwLocal)) {
         return decls(n, false, rev);

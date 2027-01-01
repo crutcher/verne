@@ -1,6 +1,41 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:1504-1507
+in(x::Real, r::AbstractRange{T}) where {T<:Integer} =
+    isinteger(x) && !isempty(r) &&
+    (iszero(step(r)) ? x == first(r) : (x >= minimum(r) && x <= maximum(r) &&
+        (mod(convert(T,x),step(r))-mod(first(r),step(r)) == 0)))
+
+#@ base/range.jl:1508-1511
+in(x::AbstractChar, r::AbstractRange{<:AbstractChar}) =
+    !isempty(r) &&
+    (iszero(step(r)) ? x == first(r) : (x >= minimum(r) && x <= maximum(r) &&
+        (mod(Int(x) - Int(first(r)), step(r)) == 0)))
+
+#@ base/range.jl:1540-1545
+function +(r1::StepRangeLen{T,S}, r2::StepRangeLen{T,S}) where {T,S}
+    len = length(r1)
+    (len == length(r2) ||
+     throw(DimensionMismatch("argument dimensions must match: length of r1 is $len, length of r2 is $(length(r2))")))
+    StepRangeLen(first(r1)+first(r2), step(r1)+step(r2), len)
+end
+
+#@ base/range.jl:1547-1547
+-(r1::StepRangeLen, r2::StepRangeLen) = +(r1, -r2)
+
+#@ base/range.jl:1571-1571
+mod(i::Integer, r::OneTo) = mod1(i, last(r))
+
+#@ base/range.jl:1572-1572
+mod(i::Integer, r::AbstractUnitRange{<:Integer}) = mod(i-first(r), length(r)) + first(r)
+
+#@ base/range.jl:1615-1615
+logrange(start::Real, stop::Real, length::Integer) = LogRange(start, stop, Int(length))
+
+#@ base/range.jl:1616-1616
+logrange(start::Real, stop::Real; length::Integer) = logrange(start, stop, length)
+
 #@ base/range.jl:1668-1698
 struct LogRange{T<:Real,X} <: AbstractArray{T,1}
     start::T

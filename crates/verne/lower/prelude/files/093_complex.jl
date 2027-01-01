@@ -1,374 +1,336 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/complex.jl:362-379
-function /(a::Complex{T}, b::Complex{T}) where T<:Real
-    are = real(a); aim = imag(a); bre = real(b); bim = imag(b)
-    if (isinf(bre) | isinf(bim))
-        if isfinite(a)
-            return complex(zero(T)*sign(are)*sign(bre), -zero(T)*sign(aim)*sign(bim))
-        end
-        return T(NaN)+T(NaN)*im
-    end
-    if abs(bre) <= abs(bim)
-        r = bre / bim
-        den = bim + r*bre
-        Complex((are*r + aim)/den, (aim*r - are)/den)
-    else
-        r = bim / bre
-        den = bre + r*bim
-        Complex((are + aim*r)/den, (aim - are*r)/den)
-    end
+#@ base/complex.jl:13-16
+struct Complex{T<:Real} <: Number
+    re::T
+    im::T
 end
 
-#@ base/complex.jl:381-394
-function /(z::Complex{T}, w::Complex{T}) where {T<:Union{Float16,Float32}}
-    c, d = reim(widen(w))
-    a, b = reim(widen(z))
-    if (isinf(c) | isinf(d))
-        if isfinite(z)
-            return complex(zero(T)*sign(real(z))*sign(real(w)), -zero(T)*sign(imag(z))*sign(imag(w)))
-        end
-        return T(NaN)+T(NaN)*im
-    end
-    mag = inv(muladd(c, c, d^2))
-    re_part = muladd(a, c, b*d)
-    im_part = muladd(b, c, -a*d)
-    return oftype(z, Complex(re_part*mag, im_part*mag))
+#@ base/complex.jl:17-17
+Complex(x::Real, y::Real) = Complex(promote(x,y)...)
+
+#@ base/complex.jl:18-18
+Complex(x::Real) = Complex(x, zero(x))
+
+#@ base/complex.jl:36-36
+const im = Complex(false, true)
+
+#@ base/complex.jl:38-38
+const ComplexF64  = Complex{Float64}
+
+#@ base/complex.jl:39-39
+const ComplexF32  = Complex{Float32}
+
+#@ base/complex.jl:40-40
+const ComplexF16  = Complex{Float16}
+
+#@ base/complex.jl:42-42
+Complex{T}(x::Real) where {T<:Real} = Complex{T}(x,0)
+
+#@ base/complex.jl:43-43
+Complex{T}(z::Complex) where {T<:Real} = Complex{T}(real(z),imag(z))
+
+#@ base/complex.jl:47-47
+Complex(z::Complex) = z
+
+#@ base/complex.jl:49-50
+promote_rule(::Type{Complex{T}}, ::Type{S}) where {T<:Real,S<:Real} =
+    Complex{promote_type(T,S)}
+
+#@ base/complex.jl:51-52
+promote_rule(::Type{Complex{T}}, ::Type{Complex{S}}) where {T<:Real,S<:Real} =
+    Complex{promote_type(T,S)}
+
+#@ base/complex.jl:54-54
+widen(::Type{Complex{T}}) where {T} = Complex{widen(T)}
+
+#@ base/complex.jl:56-56
+float(::Type{Complex{T}}) where {T<:AbstractFloat} = Complex{T}
+
+#@ base/complex.jl:57-57
+float(::Type{Complex{T}}) where {T} = Complex{float(T)}
+
+#@ base/complex.jl:72-72
+real(z::Complex) = z.re
+
+#@ base/complex.jl:87-87
+imag(z::Complex) = z.im
+
+#@ base/complex.jl:88-88
+real(x::Real) = x
+
+#@ base/complex.jl:89-89
+imag(x::Real) = zero(x)
+
+#@ base/complex.jl:102-102
+reim(z) = (real(z), imag(z))
+
+#@ base/complex.jl:120-120
+real(T::Type) = typeof(real(zero(T)))
+
+#@ base/complex.jl:121-121
+real(::Type{T}) where {T<:Real} = T
+
+#@ base/complex.jl:122-122
+real(C::Type{<:Complex}) = fieldtype(C, 1)
+
+#@ base/complex.jl:123-123
+real(::Type{Union{}}) = Union{}
+
+#@ base/complex.jl:124-124
+real(::Type{Union{}}, slurp...) = throw(MethodError(real, (Union{}, slurp...)))
+
+#@ base/complex.jl:148-148
+isreal(x::Real) = true
+
+#@ base/complex.jl:149-149
+isreal(z::Complex) = iszero(imag(z))
+
+#@ base/complex.jl:150-150
+isinteger(z::Complex) = isreal(z) & isinteger(real(z))
+
+#@ base/complex.jl:151-151
+isfinite(z::Complex) = isfinite(real(z)) & isfinite(imag(z))
+
+#@ base/complex.jl:152-152
+isnan(z::Complex) = isnan(real(z)) | isnan(imag(z))
+
+#@ base/complex.jl:153-153
+isinf(z::Complex) = isinf(real(z)) | isinf(imag(z))
+
+#@ base/complex.jl:154-154
+iszero(z::Complex) = iszero(real(z)) & iszero(imag(z))
+
+#@ base/complex.jl:155-155
+isone(z::Complex) = isone(real(z)) & iszero(imag(z))
+
+#@ base/complex.jl:168-168
+complex(z::Complex) = z
+
+#@ base/complex.jl:169-169
+complex(x::Real) = Complex(x)
+
+#@ base/complex.jl:170-170
+complex(x::Real, y::Real) = Complex(x, y)
+
+#@ base/complex.jl:190-190
+complex(::Type{T}) where {T<:Real} = Complex{T}
+
+#@ base/complex.jl:191-191
+complex(::Type{Complex{T}}) where {T<:Real} = Complex{T}
+
+#@ base/complex.jl:192-192
+complex(::Type{Union{}}) = Union{}
+
+#@ base/complex.jl:195-195
+complex(::Type{Union{}}, slurp...) = throw(MethodError(complex, (Union{}, slurp...)))
+
+#@ base/complex.jl:197-197
+flipsign(x::Complex, y::Real) = ifelse(signbit(y), -x, x)
+
+#@ base/complex.jl:242-242
+bswap(z::Complex) = Complex(bswap(real(z)), bswap(imag(z)))
+
+#@ base/complex.jl:246-246
+==(z::Complex, w::Complex) = (real(z) == real(w)) & (imag(z) == imag(w))
+
+#@ base/complex.jl:247-247
+==(z::Complex, x::Real) = isreal(z) && real(z) == x
+
+#@ base/complex.jl:248-248
+==(x::Real, z::Complex) = isreal(z) && real(z) == x
+
+#@ base/complex.jl:250-250
+isequal(z::Complex, w::Complex) = isequal(real(z),real(w))::Bool & isequal(imag(z),imag(w))::Bool
+
+#@ base/complex.jl:251-251
+isequal(z::Complex, w::Real) = isequal(real(z),w)::Bool & isequal(imag(z),zero(w))::Bool
+
+#@ base/complex.jl:252-252
+isequal(z::Real, w::Complex) = isequal(z,real(w))::Bool & isequal(zero(z),imag(w))::Bool
+
+#@ base/complex.jl:254-254
+in(x::Complex, r::AbstractRange{<:Real}) = isreal(x) && real(x) in r
+
+#@ base/complex.jl:256-256
+const h_imag = 0x32a7a07f3e7cd1f9 % UInt
+
+#@ base/complex.jl:257-257
+const hash_0_imag = hash(0, h_imag)
+
+#@ base/complex.jl:259-263
+function hash(z::Complex, h::UInt)
+    # TODO: with default argument specialization, this would be better:
+    # hash(real(z), h ⊻ hash(imag(z), h ⊻ h_imag) ⊻ hash(0, h ⊻ h_imag))
+    hash(real(z), h ⊻ hash(imag(z), h_imag) ⊻ hash_0_imag)
 end
 
-#@ base/complex.jl:402-423
-function /(z::ComplexF64, w::ComplexF64)
-    a, b = reim(z); c, d = reim(w)
-    absa = abs(a); absb = abs(b);  ab = absa >= absb ? absa : absb # equiv. to max(abs(a),abs(b)) but without NaN-handling (faster)
-    absc = abs(c); absd = abs(d);  cd = absc >= absd ? absc : absd
-    if (isinf(c) | isinf(d))
-        if isfinite(z)
-            return complex(0.0*sign(a)*sign(c), -0.0*sign(b)*sign(d))
-        end
-        return NaN+NaN*im
-    end
-    halfov = 0.5*floatmax(Float64)              # overflow threshold
-    twounϵ = floatmin(Float64)*2.0/eps(Float64) # underflow threshold
+#@ base/complex.jl:280-280
+conj(z::Complex) = Complex(real(z),-imag(z))
 
-    # actual division operations
-    if  ab>=halfov || ab<=twounϵ || cd>=halfov || cd<=twounϵ # over/underflow case
-        p,q = scaling_cdiv(a,b,c,d,ab,cd) # scales a,b,c,d before division (unscales after)
-    else
-        p,q = cdiv(a,b,c,d)
-    end
+#@ base/complex.jl:281-281
+abs(z::Complex)  = hypot(real(z), imag(z))
 
-    return ComplexF64(p,q)
+#@ base/complex.jl:282-282
+abs2(z::Complex) = real(z)*real(z) + imag(z)*imag(z)
+
+#@ base/complex.jl:283-287
+function inv(z::Complex)
+    c, d = reim(z)
+    (isinf(c) | isinf(d)) && return complex(copysign(zero(c), c), flipsign(-zero(d), d))
+    complex(c, -d)/(c * c + d * d)
 end
 
-#@ base/complex.jl:426-434
-@inline function cdiv(a::Float64, b::Float64, c::Float64, d::Float64)
-    if abs(d)<=abs(c)
-        p,q = robust_cdiv1(a,b,c,d)
-    else
-        p,q = robust_cdiv1(b,a,d,c)
-        q = -q
-    end
-    return p,q
+#@ base/complex.jl:288-288
+inv(z::Complex{<:Integer}) = inv(float(z))
+
+#@ base/complex.jl:290-290
++(z::Complex) = Complex(+real(z), +imag(z))
+
+#@ base/complex.jl:291-291
+-(z::Complex) = Complex(-real(z), -imag(z))
+
+#@ base/complex.jl:292-292
++(z::Complex, w::Complex) = Complex(real(z) + real(w), imag(z) + imag(w))
+
+#@ base/complex.jl:293-293
+-(z::Complex, w::Complex) = Complex(real(z) - real(w), imag(z) - imag(w))
+
+#@ base/complex.jl:294-295
+*(z::Complex, w::Complex) = Complex(real(z) * real(w) - imag(z) * imag(w),
+                                    real(z) * imag(w) + imag(z) * real(w))
+
+#@ base/complex.jl:297-297
+-%(z::Complex) = Complex(-%(real(z)), -%(imag(z)))
+
+#@ base/complex.jl:298-298
++%(z::Complex, w::Complex) = Complex(real(z) +% real(w), imag(z) +% imag(w))
+
+#@ base/complex.jl:299-299
+-%(z::Complex, w::Complex) = Complex(real(z) -% real(w), imag(z) -% imag(w))
+
+#@ base/complex.jl:300-301
+*%(z::Complex, w::Complex) = Complex(real(z) *% real(w) -% imag(z) *% imag(w),
+                                     real(z) *% imag(w) +% imag(z) *% real(w))
+
+#@ base/complex.jl:303-303
+_mulsub(a, b, c) = _mulsub(promote(a, b, c)...)
+
+#@ base/complex.jl:304-304
+_mulsub(a::T, b::T, c::T) where {T<:Real} = muladd(a, b, -c)
+
+#@ base/complex.jl:305-305
+_muladdz(a, b, c) = _muladdz(promote(a, b, c)...)
+
+#@ base/complex.jl:306-306
+_muladdz(a::T, b::T, c::T) where {T<:Real} = a * b
+
+#@ base/complex.jl:307-309
+muladd(z::Complex, w::Complex, x::Complex) =
+    Complex(muladd(real(z), real(w), -_mulsub(imag(z), imag(w), real(x))),
+            muladd(real(z), imag(w), muladd(imag(z), real(w), imag(x))))
+
+#@ base/complex.jl:313-313
++(x::Bool, z::Complex{Bool}) = Complex(x + real(z), imag(z))
+
+#@ base/complex.jl:314-314
++(z::Complex{Bool}, x::Bool) = Complex(real(z) + x, imag(z))
+
+#@ base/complex.jl:315-315
+-(x::Bool, z::Complex{Bool}) = Complex(x - real(z), - imag(z))
+
+#@ base/complex.jl:316-316
+-(z::Complex{Bool}, x::Bool) = Complex(real(z) - x, imag(z))
+
+#@ base/complex.jl:317-317
+*(x::Bool, z::Complex{Bool}) = Complex(x * real(z), x * imag(z))
+
+#@ base/complex.jl:318-318
+*(z::Complex{Bool}, x::Bool) = Complex(real(z) * x, imag(z) * x)
+
+#@ base/complex.jl:320-320
++(x::Bool, z::Complex) = Complex(x + real(z), imag(z))
+
+#@ base/complex.jl:321-321
++(z::Complex, x::Bool) = Complex(real(z) + x, imag(z))
+
+#@ base/complex.jl:322-322
+-(x::Bool, z::Complex) = Complex(x - real(z), - imag(z))
+
+#@ base/complex.jl:323-323
+-(z::Complex, x::Bool) = Complex(real(z) - x, imag(z))
+
+#@ base/complex.jl:324-324
+*(x::Bool, z::Complex) = Complex(x * real(z), x * imag(z))
+
+#@ base/complex.jl:325-325
+*(z::Complex, x::Bool) = Complex(real(z) * x, imag(z) * x)
+
+#@ base/complex.jl:327-327
++(x::Real, z::Complex{Bool}) = Complex(x + real(z), imag(z))
+
+#@ base/complex.jl:328-328
++(z::Complex{Bool}, x::Real) = Complex(real(z) + x, imag(z))
+
+#@ base/complex.jl:329-333
+function -(x::Real, z::Complex{Bool})
+    # we don't want the default type for -(Bool)
+    re = x-real(z)
+    Complex(re, - oftype(re, imag(z)))
 end
 
-#@ base/complex.jl:435-440
-@noinline function scaling_cdiv(a::Float64, b::Float64, c::Float64, d::Float64, ab::Float64, cd::Float64)
-    # this over/underflow functionality is outlined for performance, cf. #29688
-    a,b,c,d,s = scaleargs_cdiv(a,b,c,d,ab,cd)
-    p,q = cdiv(a,b,c,d)
-    return p*s,q*s
+#@ base/complex.jl:334-334
+-(z::Complex{Bool}, x::Real) = Complex(real(z) - x, imag(z))
+
+#@ base/complex.jl:335-335
+*(x::Real, z::Complex{Bool}) = Complex(x * real(z), x * imag(z))
+
+#@ base/complex.jl:336-336
+*(z::Complex{Bool}, x::Real) = Complex(real(z) * x, imag(z) * x)
+
+#@ base/complex.jl:339-339
++(x::Real, z::Complex) = Complex(x + real(z), imag(z))
+
+#@ base/complex.jl:340-340
++(z::Complex, x::Real) = Complex(x + real(z), imag(z))
+
+#@ base/complex.jl:341-345
+function -(x::Real, z::Complex)
+    # we don't want the default type for -(Bool)
+    re = x - real(z)
+    Complex(re, - oftype(re, imag(z)))
 end
 
-#@ base/complex.jl:441-461
-function scaleargs_cdiv(a::Float64, b::Float64, c::Float64, d::Float64, ab::Float64, cd::Float64)
-    ϵ      = eps(Float64)
-    halfov = 0.5*floatmax(Float64)
-    twounϵ = floatmin(Float64)*2.0/ϵ
-    bs     = 2.0/(ϵ*ϵ)
+#@ base/complex.jl:346-346
+-(z::Complex, x::Real) = Complex(real(z) - x, imag(z))
 
-    # scaling
-    s = 1.0
-    if ab >= halfov
-        a*=0.5; b*=0.5; s*=2.0  # scale down a,b
-    elseif ab <= twounϵ
-        a*=bs;  b*=bs;  s/=bs   # scale up a,b
-    end
-    if cd >= halfov
-        c*=0.5; d*=0.5; s*=0.5  # scale down c,d
-    elseif cd <= twounϵ
-        c*=bs;  d*=bs;  s*=bs   # scale up c,d
-    end
+#@ base/complex.jl:347-347
+*(x::Real, z::Complex) = Complex(x * real(z), x * imag(z))
 
-    return a,b,c,d,s
-end
+#@ base/complex.jl:348-348
+*(z::Complex, x::Real) = Complex(x * real(z), x * imag(z))
 
-#@ base/complex.jl:462-468
-@inline function robust_cdiv1(a::Float64, b::Float64, c::Float64, d::Float64)
-    r = d/c
-    t = 1.0/(c+d*r)
-    p = robust_cdiv2(a,b,c,d,r,t)
-    q = robust_cdiv2(b,-a,c,d,r,t)
-    return p,q
-end
+#@ base/complex.jl:350-350
+muladd(x::Real, z::Complex, y::Union{Real,Complex}) = muladd(z, x, y)
 
-#@ base/complex.jl:469-476
-function robust_cdiv2(a::Float64, b::Float64, c::Float64, d::Float64, r::Float64, t::Float64)
-    if r != 0
-        br = b*r
-        return (br != 0 ? (a+br)*t : a*t + (b*t)*r)
-    else
-        return (a + d*(b/c)) * t
-    end
-end
+#@ base/complex.jl:351-351
+muladd(z::Complex, x::Real, y::Real) = Complex(muladd(real(z),x,y), _muladdz(imag(z), x, y))
 
-#@ base/complex.jl:478-483
-function inv(z::Complex{T}) where T<:Union{Float16,Float32}
-    c, d = reim(widen(z))
-    (isinf(c) | isinf(d)) && return complex(copysign(zero(T), c), flipsign(-zero(T), d))
-    mag = inv(muladd(c, c, d^2))
-    return oftype(z, Complex(c*mag, -d*mag))
-end
+#@ base/complex.jl:352-353
+muladd(z::Complex, x::Real, w::Complex) =
+    Complex(muladd(real(z),x,real(w)), muladd(imag(z),x,imag(w)))
 
-#@ base/complex.jl:484-512
-function inv(w::ComplexF64)
-    c, d = reim(w)
-    absc, absd = abs(c), abs(d)
-    cd, dc = ifelse(absc>absd, (absc, absd), (absd, absc))
-    # no overflow from abs2
-    if sqrt(floatmin(Float64)/2) <= cd <= sqrt(floatmax(Float64)/2)
-        return conj(w) / muladd(cd, cd, dc*dc)
-    end
-    (isinf(c) | isinf(d)) && return complex(copysign(0.0, c), flipsign(-0.0, d))
+#@ base/complex.jl:354-354
+muladd(x::Real, y::Real, z::Complex) = Complex(muladd(x,y,real(z)), imag(z))
 
-    ϵ  = eps(Float64)
-    bs = 2/(ϵ*ϵ)
+#@ base/complex.jl:355-357
+muladd(z::Complex, w::Complex, x::Real) =
+    Complex(muladd(real(z), real(w), -_mulsub(imag(z), imag(w), x)),
+            muladd(real(z), imag(w), _muladdz(imag(z), real(w), x)))
 
-    # scaling
-    s = 1.0
-    if cd >= floatmax(Float64)/2
-        c *= 0.5; d *= 0.5; s = 0.5 # scale down c, d
-    elseif cd <= 2floatmin(Float64)/ϵ
-        c *= bs;  d *= bs;  s = bs  # scale up c, d
-    end
+#@ base/complex.jl:359-359
+/(a::R, z::S) where {R<:Real,S<:Complex} = (T = promote_type(R,S); a*inv(T(z)))
 
-    # inversion operations
-    if absd <= absc
-        p, q = robust_cinv(c, d)
-    else
-        q, p = robust_cinv(-d, -c)
-    end
-    return ComplexF64(p*s, q*s)
-end
-
-#@ base/complex.jl:513-519
-function robust_cinv(c::Float64, d::Float64)
-    r = d/c
-    z = muladd(d, r, c)
-    p = 1.0/z
-    q = -r/z
-    return p, q
-end
-
-#@ base/complex.jl:521-533
-function ssqs(x::T, y::T) where T<:Real
-    k::Int = 0
-    ρ = x*x + y*y
-    if !isfinite(ρ) && (isinf(x) || isinf(y))
-        ρ = convert(T, Inf)
-    elseif isinf(ρ) || (ρ==0 && (x!=0 || y!=0)) || ρ<nextfloat(zero(T))/(2*eps(T)^2)
-        m::T = max(abs(x), abs(y))
-        k = m==0 ? 0 : exponent(m)
-        xk, yk = ldexp(x,-k), ldexp(y,-k)
-        ρ = xk*xk + yk*yk
-    end
-    ρ, k
-end
-
-#@ base/complex.jl:535-560
-function sqrt(z::Complex)
-    z = float(z)
-    x, y = reim(z)
-    if x==y==0
-        return Complex(zero(x),y)
-    end
-    ρ, k::Int = ssqs(x, y)
-    if isfinite(x) ρ=ldexp(abs(x),-k)+sqrt(ρ) end
-    if isodd(k)
-        k = div(k-1,2)
-    else
-        k = div(k,2)-1
-        ρ += ρ
-    end
-    ρ = ldexp(sqrt(ρ),k) #sqrt((abs(z)+abs(x))/2) without over/underflow
-    ξ = ρ
-    η = y
-    if ρ != 0
-        if isfinite(η) η=(η/ρ)/2 end
-        if x<0
-            ξ = abs(η)
-            η = copysign(ρ,y)
-        end
-    end
-    Complex(ξ,η)
-end
-
-#@ base/complex.jl:588-588
-function cis end
-
-#@ base/complex.jl:589-592
-function cis(theta::Real)
-    s, c = sincos(theta)
-    Complex(c, s)
-end
-
-#@ base/complex.jl:594-598
-function cis(z::Complex)
-    v = exp(-imag(z))
-    s, c = sincos(real(z))
-    Complex(v * c, v * s)
-end
-
-#@ base/complex.jl:619-619
-function cispi end
-
-#@ base/complex.jl:620-620
-cispi(theta::Real) = Complex(reverse(sincospi(theta))...)
-
-#@ base/complex.jl:622-626
-function cispi(z::Complex)
-    v = exp(-(pi*imag(z)))
-    s, c = sincospi(real(z))
-    Complex(v * c, v * s)
-end
-
-#@ base/complex.jl:653-653
-angle(z::Complex) = atan(imag(z), real(z))
-
-#@ base/complex.jl:655-676
-function log(z::Complex)
-    z = float(z)
-    T = typeof(real(z))
-    T1  = convert(T,5)/convert(T,4)
-    T2  = convert(T,3)
-    ln2 = log(convert(T,2))  #0.6931471805599453
-    x, y = reim(z)
-    ρ, k = ssqs(x,y)
-    ax = abs(x)
-    ay = abs(y)
-    if ax < ay
-        θ, β = ax, ay
-    else
-        θ, β = ay, ax
-    end
-    if k==0 && (0.5 < β*β) && (β <= T1 || ρ < T2)
-        ρρ = log1p((β-1)*(β+1)+θ*θ)/2
-    else
-        ρρ = log(ρ)/2 + k*ln2
-    end
-    Complex(ρρ, angle(z))
-end
-
-#@ base/complex.jl:697-700
-function log10(z::Complex)
-    a = log(z)
-    a/log(oftype(real(a),10))
-end
-
-#@ base/complex.jl:701-704
-function log2(z::Complex)
-    a = log(z)
-    a/log(oftype(real(a),2))
-end
-
-#@ base/complex.jl:706-727
-function exp(z::Complex)
-    zr, zi = reim(z)
-    if isnan(zr)
-        Complex(zr, zi==0 ? zi : zr)
-    elseif !isfinite(zi)
-        if zr == Inf
-            Complex(-zr, oftype(zr,NaN))
-        elseif zr == -Inf
-            Complex(-zero(zr), copysign(zero(zi), zi))
-        else
-            Complex(oftype(zr,NaN), oftype(zi,NaN))
-        end
-    else
-        er = exp(zr)
-        if iszero(zi)
-            Complex(er, zi)
-        else
-            s, c = sincos(zi)
-            Complex(er * c, er * s)
-        end
-    end
-end
-
-#@ base/complex.jl:729-757
-function expm1(z::Complex{T}) where T<:Real
-    Tf = float(T)
-    zr,zi = reim(z)
-    if isnan(zr)
-        Complex(zr, zi==0 ? zi : zr)
-    elseif !isfinite(zi)
-        if zr == Inf
-            Complex(-zr, oftype(zr,NaN))
-        elseif zr == -Inf
-            Complex(-one(zr), copysign(zero(zi), zi))
-        else
-            Complex(oftype(zr,NaN), oftype(zi,NaN))
-        end
-    else
-        erm1 = expm1(zr)
-        if zi == 0
-            Complex(erm1, zi)
-        else
-            er = erm1+one(erm1)
-            if isfinite(er)
-                wr = erm1 - 2 * er * (sin(convert(Tf, 0.5) * zi))^2
-                return Complex(wr, er * sin(zi))
-            else
-                s, c = sincos(zi)
-                return Complex(er * c, er * s)
-            end
-        end
-    end
-end
-
-#@ base/complex.jl:759-775
-function log1p(z::Complex{T}) where T
-    zr,zi = reim(z)
-    if isfinite(zr)
-        isinf(zi) && return log(z)
-        # This is based on a well-known trick for log1p of real z,
-        # allegedly due to Kahan, only modified to handle real(u) <= 0
-        # differently to avoid inaccuracy near z==-2 and for correct branch cut
-        u = one(float(T)) + z
-        u == 1 ? convert(typeof(u), z) : real(u) <= 0 ? log(u) : log(u)*(z/(u-1))
-    elseif isnan(zr)
-        Complex(zr, zr)
-    elseif isfinite(zi)
-        Complex(T(Inf), copysign(zr > 0 ? zero(T) : convert(T, pi), zi))
-    else
-        Complex(T(Inf), T(NaN))
-    end
-end
-
-#@ base/complex.jl:777-783
-function exp2(z::Complex{T}) where T
-    z = float(z)
-    er = exp2(real(z))
-    theta = imag(z) * log(convert(float(T), 2))
-    s, c = sincos(theta)
-    Complex(er * c, er * s)
-end
-
-#@ base/complex.jl:785-791
-function exp10(z::Complex{T}) where T
-    z = float(z)
-    er = exp10(real(z))
-    theta = imag(z) * log(convert(float(T), 10))
-    s, c = sincos(theta)
-    Complex(er * c, er * s)
-end
+#@ base/complex.jl:360-360
+/(z::Complex, x::Real) = Complex(real(z)/x, imag(z)/x)

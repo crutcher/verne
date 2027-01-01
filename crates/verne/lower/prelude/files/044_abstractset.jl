@@ -275,6 +275,21 @@ end
 #@ base/abstractset.jl:553-553
 issetequal(a) = Fix2(issetequal, a)
 
+#@ base/abstractset.jl:576-588
+function isdisjoint(a, b)
+    function _isdisjoint(a, b)
+        hasfastin(b) && return !any(in(b), a)
+        hasfastin(a) && return !any(in(a), b)
+        haslength(b) && length(b) < FASTIN_SET_THRESHOLD &&
+            return !any(in(b), a)
+        return !any(in(Set(b)), a)
+    end
+    if haslength(a) && haslength(b) && length(b) < length(a)
+        return _isdisjoint(b, a)
+    end
+    _isdisjoint(a, b)
+end
+
 #@ base/abstractset.jl:590-599
 function isdisjoint(a::AbstractRange{T}, b::AbstractRange{T}) where T
     (isempty(a) || isempty(b)) && return true

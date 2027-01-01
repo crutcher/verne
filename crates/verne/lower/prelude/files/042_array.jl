@@ -1,6 +1,28 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:2338-2354
+function reverse!(v::AbstractVector, start::Integer, stop::Integer=lastindex(v))
+    s, n = Int(start), Int(stop)
+    if n > s # non-empty and non-trivial
+        liv = LinearIndices(v)
+        if !(first(liv) ≤ s ≤ last(liv))
+            throw(BoundsError(v, s))
+        elseif !(first(liv) ≤ n ≤ last(liv))
+            throw(BoundsError(v, n))
+        end
+        r = n
+        @inbounds for i in s:midpoint(s, n-1)
+            v[i], v[r] = v[r], v[i]
+            r -= 1
+        end
+    end
+    return v
+end
+
+#@ base/array.jl:2358-2358
+vcat() = Vector{Any}()
+
 #@ base/array.jl:2359-2359
 hcat() = Vector{Any}()
 
@@ -347,18 +369,4 @@ end
     dims = convert(Dims, dims)
     ref = _wrap(m, dims)
     $(Expr(:new, :(Array{T, N}), :ref, :dims))
-end
-
-#@ base/array.jl:3283-3287
-@eval @propagate_inbounds function wrap(::Type{Array}, m::Memory{T}, dims::NTuple{N, Integer}) where {T, N}
-    dims = convert(Dims, dims)
-    ref = _wrap(memoryref(m), dims)
-    $(Expr(:new, :(Array{T, N}), :ref, :dims))
-end
-
-#@ base/array.jl:3288-3292
-@eval @propagate_inbounds function wrap(::Type{Array}, m::MemoryRef{T}, l::Integer) where {T}
-    dims = (Int(l),)
-    ref = _wrap(m, dims)
-    $(Expr(:new, :(Array{T, 1}), :ref, :dims))
 end
