@@ -109,8 +109,8 @@ invisible to the comparison.
 | Step | Done when |
 |---|---|
 | **1. The fuel lemma,** #3551 | it checks in the build |
-| **2. `reval` calls the shared runner,** #2813 | the example gives `3` in `reval` |
-| **3. `lower-refines` with bodies,** also #2813 | it applies to the example, and SPEC.md says what it covers |
+| **2. `reval` calls the shared runner,** #2813 | done: the example gives `3` in `reval`, and every call goes that way, with method bodies or without |
+| **3. `lower-refines` with bodies,** also #2813 | done: `lower-hears-in` holds for any bodies, `CalledMethod.antt` meets its premises with `f(a, b) = a + b`, and SPEC.md says what it covers |
 | **4. The same for a method's body,** from any frame | a body's lowered code does what its resolved tree does |
 | **5. The forms left out,** #975 | no clause of `Supp` is `⊥` |
 | **6. A whole program** | it starts from the binary's process, fuel and bindings and follows its loading and replies |

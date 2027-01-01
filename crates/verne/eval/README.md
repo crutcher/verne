@@ -1239,10 +1239,10 @@ The policy:
   it after the table's rows as `retired`, its reason naming the issue and the prelude's block. The name
   is then Base's own binding, which `eval_ir` and the machine run from the prelude, a call by its name (a
   comparison chain's link) too (`eval_ir::s_base`). The tree evaluators
-  (`e.run`, lower's `reval`) run no method bodies, so there it refuses (R2500, a Base export Verne holds
+  (`e.run`, and lower's `reval` in a run without bodies) run no method body, so there it refuses (R2500, a Base export Verne holds
   no value for; eval's driver writes a run's refusal as `refused`), and difftest eval loses the cases
   that called it: each retirement's PR records how many
-  (#2813 is the one call semantics that gives them back). `!=`, `>`, `>=`, `≠` and `≥` were the first
+  (#4507 gives them back: `e.run` is to make its calls as `reval` does since #2813). `!=`, `>`, `>=`, `≠` and `≥` were the first
   (#2730). The order of retirement is
   ranked by `bun tools/typescript/src/builtins_rank.ts` (posted on #2725; the first ones are sub-issues
   of #2065): first the stand-ins whose methods all lower and name no primitive Verne lacks, then by the
