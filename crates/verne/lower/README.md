@@ -915,7 +915,7 @@ means; its clause `means` states it.
 
 cli's `never_binds` is this from Base's process, through the binary's foreign binding.
 
-## Whether a program leaves a call as it was (`keeps_call.rt`, #4386)
+## Whether a call still picks the same method after a program (`keeps_call.rt`, #4386)
 
 That a program never binds `!=` doesn't say that `1 != 1` is still `false` after it:
 `(::typeof(!=))(a::Int64, b::Int64) = true` binds no name. `keeps_call(x, vs, fuel, top, p, env)` asks for both, in one run:
@@ -929,7 +929,12 @@ types of `vs` there. It says `true` only if
 - dispatch picks one method for the call in `p`, and the same in `q`. This asks nothing about how the two type stores differ: it
   is computed in both.
 
-So a method of `!=` for a struct of the program's own doesn't matter to `1 != 1`. An argument that is an open type, such as
+**The same method is picked; what it calls in turn isn't asked.** So a yes doesn't say that the call gives the same.
+`(::typeof(coalesce))(x::Int64) = 5` gets a yes for `coalesce(missing, 1)`, which is 1 before it and 5 after, since Base's method for
+`missing` calls `coalesce(1)`.
+
+A method of `!=` for a struct of the program's own doesn't matter to `1 != 1`. A function that is built in and has no method in
+the prelude, such as `+` of two `Int64`s, is a `false`. An argument that is an open type, such as
 `Vector`, is a `false`. What isn't asked: whether Verne refuses the call in `q` because the prelude lacks a method of Julia's
 (R1584); then there is no answer, and no wrong one. Nor is anything stated about the processes on the way to `q`.
 
@@ -937,7 +942,7 @@ So a method of `!=` for a struct of the program's own doesn't matter to `1 != 1`
 
 | Name | Says |
 |---|---|
-| `Keeps`, `keeps` | **A yes is a theorem about the program's run**, told as `Means`' is: it ends in a process `q`, with `x` bound in `Main` and each user module as in `p`; the bodies of `p`'s methods are where they were; and the call is as it was (`Same_call`). |
+| `Keeps`, `keeps` | **A yes is a theorem about the program's run**, told as `Means`' is: it ends in a process `q`, with `x` bound in `Main` and each user module as in `p`; the bodies of `p`'s methods are where they were; and the call picks the method that it picked (`Same_call`). |
 | `Same_call`, `same-call` | In `q`, Base's `x` is the function it was, the call has a type to be dispatched on, and dispatch picks for it, in each world from `p`'s on, the method that it picks in `p`. |
 | `only-added`, `chosen-as` | The part about tables: one that grew only by methods that the call misses gives the old answer. |
 | `picked-runs`, `same-pick` | The part about the method: what the check computed in both processes. |
