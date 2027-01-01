@@ -191,19 +191,41 @@ function heads(@nospecialize(t))
     nameof(typeof(t)) === :TypeEq && return type_heads(t.T)
     t isa DataType || error("$t ($(typeof(t))): no type name")
     t.name === Type.body.name && return type_heads(t.parameters[1])
-    unheld_module(t.name.module) && return String[]
+    # A function's own type: Verne names it `typeof(max)`, or `typeof(Base.tail)`, of which a head is what stands after the
+    # last dot (`Unheld.head_of`).
+    if t <: Function && Base.issingletontype(t)
+        f = string(nameof(t.instance))
+        return ["typeof($f)", "$f)"]
+    end
+    string(t.name.name) in VERNE_TYPES || return String[]
     return [string(t.name.name)]
 end
 
-# Whether a type of module `m` is one that no value in Verne has (#4424): the compiler's, the parser's and the
-# lowerer's own, which are no part of a program's Base. A method that asks for one takes no call of Verne's.
-function unheld_module(m::Module)
-    while true
-        nameof(m) in (:Compiler, :JuliaSyntax, :JuliaLowering) && return true
-        p = parentmodule(m)
-        p === m && return false
-        m = p
+# The names of the types that Verne has (#4424): `types`' tables of declarations and type names, the names written in its
+# sources as bytes (the types of the values that `eval` makes itself), and the prelude's `struct`s and abstract types. No
+# value of Verne's has any other type of Base's, so a method that asks for one takes no call: without this, a program's
+# own `struct Count` would be taken for `Base.Iterators.Count`.
+const VERNE_TYPES = let names = Set(["Any", "Type", "Tuple", "Union", "Vararg"])
+    src = crate_path("types")
+    text = read(joinpath(ROOT, src, "src", "builtins.rt"), String)
+    table(n) = [parse(Int, x) for x in split(match(Regex("pub const $n: \\[u(?:8|32); [0-9A-Z_]+\\] = \\[([0-9, \n]*)\\]"), text)[1], ','; keepempty = false) if !isempty(strip(x))]
+    for (p, q) in (("NAMES", "NAME"), ("TYPENAME_NAMES", "TYPENAME"))
+        bytes = table(p)
+        for (a, k) in zip(table(q * "_STARTS"), table(q * "_LENS"))
+            push!(names, String(split(split(String(UInt8.(bytes[a+1:a+k])), '{')[1], '.')[end]))
+        end
     end
+    for c in ("base", "types", "dispatch", "eval", "lower"), (d, _, fs) in walkdir(joinpath(ROOT, crate_path(c), "src")), f in fs
+        endswith(f, ".rt") || continue
+        for m in eachmatch(r"b\"(?:[A-Za-z]+\.)*([A-Za-z_]\w*)(?:\{[^\"]*)?\"", read(joinpath(d, f), String))
+            push!(names, m[1])
+        end
+    end
+    for d in PRELUDE, f in (isdir(d) ? readdir(d) : String[]), l in eachline(joinpath(d, f))
+        m = match(r"\b(?:struct|abstract type|primitive type)\s+(\w+)", l)
+        m === nothing || push!(names, m[1])
+    end
+    names
 end
 
 # A `Type{X}` position's names (`heads`).

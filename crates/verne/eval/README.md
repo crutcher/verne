@@ -832,7 +832,7 @@ What equal readings of a global say, for a process and a later one of the same r
 |---|---|
 | `spot`, `found_kind`, `reach-lands` | The partition that a reading names, by its first world alone, is the one the read finds. |
 | `same-partition`, `same-constant`, `same-type` | Two reads whose readings are equal and name a partition find one of the same kind: the same constant up to `identical`, or a global of the same declared type. |
-| `constant-read`, `equal-constants` | A read that ends at a constant gives it, so the machine's two reads give `identical` values. |
+| `constant-read`, `equal-constants` | A read that ends at a constant gives it, unless it is refused for its name (`apart`), so the machine's two reads give `identical` values. |
 | `nothing-read`, `equal-nothing` | Two reads whose equal readings name no partition have the same outcome, but for the words of an `UndefVarError`; for one of Core's names, where no module was made in Core between them (`SameCore`, `core-made`, `core-changed`). |
 
 ## Exported lemmas (`lemmas/Settled.antt`, #4337)
