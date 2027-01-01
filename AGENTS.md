@@ -249,6 +249,8 @@ GitHub issues are the plan. Each milestone has an epic issue with a task list, a
 issue. How a change lands (picking an issue, a branch never on `main`, stacks, presubmit, merging) is
 [CONTRIBUTING.md](CONTRIBUTING.md). Who may move work and how, including the PR labels and another
 author's PRs (Handoff and Float), is [FLOW.md](FLOW.md).
+The roles an agent can be given (coordinator, merge queue, feature worker) are in [roles/](roles/README.md);
+who holds each standing role now is on [#4467](https://github.com/crutcher/verne/issues/4467).
 
 - An agent hands off after two layers with a state comment on its issue, and a successor starts from
   it (#2818): `bun tools/typescript/src/state.ts N --post FILE` posts one, and `state.ts N` prints
