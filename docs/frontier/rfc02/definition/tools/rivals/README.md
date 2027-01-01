@@ -49,6 +49,9 @@ strict preference directly. A new kind of overlap needs review.
 The check covers only the recorded tuples. It relies on Julia for
 the expected choices and on the exporter for image contents.
 
+[clashes.jl](clashes.jl) tests one part alone, the judge's "these two types
+have no value in common", on every slot of every method that Julia has.
+
 Pass a batch name such as `Sample` to limit the run. For a warm check
 use `--check` in place of `--no-cache`. Without either flag the long
 test stops after export. To check an existing export, give its directory

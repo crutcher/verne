@@ -47,6 +47,22 @@ function could_apply(m, @nospecialize(f), heads, arity, parents)
     length(ps) == 1 || may_accept(ps[2], parents)
 end
 
+# `methods(f)` and the text of a MethodError ask for every method of a function.
+whole_query(tt) = tt isa DataType && tt <: Tuple && length(tt.parameters) == 2 && tt.parameters[2] === Vararg{Any} &&
+    tt.parameters[1] isa DataType && isconcretetype(tt.parameters[1]) && !is_new(tt.parameters[1])
+
+# They go into the image without their code: the query reads their signatures.
+function all_of(@nospecialize(f))
+    heads, found = ancestors(f), Method[]
+    Base.visit(Core.methodtable) do m
+        is_old(m) && could_apply(m, f, heads, 0, Core.TypeName[]) && push!(found, m)
+    end
+    found
+end
+
+# The order of Julia's own answer.
+in_order(@nospecialize(f)) = Method[m.method for m in Base._methods_by_ftype(Tuple{f,Vararg{Any}}, -1, WORLD[]) if is_old(m.method)]
+
 function inventories(calls, methods)
     domains = Set{Tuple{DataType,Int,Any}}()
     for tt in calls
@@ -75,7 +91,13 @@ function inventories(calls, methods)
         # Listing a signature failed, a method was deleted, or the trace
         # never saw it. In all three cases omit the certificate.
         all(m -> haskey(exported, m), possible) || continue
-        refs = sort!(unique([exported[m] for m in possible]))
+        if n == 0
+            listed = in_order(f)
+            Set(listed) == Set(possible) && length(listed) == length(possible) || continue
+            possible = listed
+        end
+        refs = [exported[m] for m in possible]
+        n == 0 || sort!(unique!(refs))
         push!(entries, (ty(f), n, ty(p), refs))
     end
     entries

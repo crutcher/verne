@@ -128,7 +128,8 @@ trace chooses where to look. Only the table can rule out old methods.
 An optional last initial event `inventory` records the number of initial
 type declarations. Each entry gives a callee type, arity, parent and list
 of method objects. Arity zero with Bottom covers every call to that exact
-callee. Otherwise the arity excludes the callee. The first argument must
+callee, and its list is in the order of Julia's own answer, since a program
+can print it. Otherwise the arity excludes the callee. The first argument must
 be a new concrete type without parameters, with this exact parent (Any or
 Function). For example, `length` of a new function can be covered before
 that function has a name. Its only old ancestors are Function and Any.

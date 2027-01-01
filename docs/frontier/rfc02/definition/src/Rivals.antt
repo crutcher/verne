@@ -8,9 +8,11 @@ from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 use julia.Known as K
-from julia.State use Defs, Text, Ty, Vals, union, var, vararg, varargs, adds, bits, bottom, every, more, named, only, typ, type
+from julia.State use Defs, Ref, Text, Ty, Vals, Var, empty, union, var, vararg, varargs, adds, bits, bottom, every, more, named, only, typ, type
 from julia.Lists use len, each, nth, join
-from julia.Types use upper, kind_of, alike, given, pack, same_ty, super_of
+from julia.Maps use same_ref
+from julia.Intersect use in_slot
+from julia.Types use lower, upper, var_ref, kind_of, alike, given, pack, same_ty, super_of
 from julia.Rows use Choice, Judge, decimal, holds, nobody, runs, unsettled
 from julia.Choice use is_any, is_kind, leaf, PATIENCE, ask, beats, fit, fits, misses, ours
 from julia.Coverage use certified, exact, fixed, new_callee
@@ -89,13 +91,35 @@ conflict f g = false
 
 -- Compare only corresponding fixed positions. A Vararg at either
 -- side ends this evidence, even if its length appears to be known.
+-- Without one, two tuples of different lengths have no value in common, and a number as a parameter is equal to itself only.
 abbrev places : (Ty → Ty → Bool) → Vals → Vals → Bool
 places test (more (typ (vararg t)) xs) ys = false
 places test (more (typ (varargs t n)) xs) ys = false
 places test xs (more (typ (vararg t)) ys) = false
 places test xs (more (typ (varargs t n)) ys) = false
 places test (more (typ a) xs) (more (typ b) ys) = test a b || places test xs ys
+places test (more (bits t i) xs) (more (bits u j) ys) = (same_ty t u && not (eqb i j)) || places test xs ys
+places test (more x xs) (more y ys) = places test xs ys
+places test empty (more (typ b) ys) = true
+places test (more (typ a) xs) empty = true
 places test _ _ = false
+
+-- `R{T} where T` contains `R{Union{}}` and R of T's bound, so it's equal to no single R{X}. A bound that could be empty says nothing.
+abbrev from_bottom : Var → Bool
+from_bottom v = same_ty (lower v) bottom
+
+abbrev roomy : Ty → Bool
+roomy (named n empty) = true
+roomy _ = false
+
+abbrev many : ℕ → List Ref → Ty → Bool
+many n rs (every v t) = from_bottom v && many n (cond (roomy (upper v)) (var_ref v ∷ rs) rs) t
+many n rs (named m qs) = not (eqb n m) || (not (eqb n K.Tuple′) && go rs)
+  where
+    go : List Ref → Bool
+    go [] = false
+    go (r ∷ more') = in_slot r qs || go more'
+many n rs _ = false
 
 -- In R{T}, T must be the actual parameter, which has to satisfy T's
 -- upper bound. Two declarations are never one parameter. In R{Type{T}} the parameter must itself
@@ -106,13 +130,38 @@ invariant D test (named n ps) (var v) =
 invariant D test (named n ps) (named m qs) = not (eqb n m)
 invariant D test (named n ps) (type t) =
   elim (super_of D (named n ps)) [ some p ↦ same_ty p K.Function | none ↦ false ]
+invariant D test (named n ps) (every v t) = many n [] (every v t)
 invariant D test _ _ = false
+
+-- `f(x::T, y::T) where T`: a variable that only stands for whole arguments, more than once, is one concrete type.
+abbrev whole_arguments : Ref → Vals → Bool
+whole_arguments r empty = true
+whole_arguments r (more (typ (var v)) qs) = whole_arguments r qs
+whole_arguments r (more (typ (named m empty)) qs) = whole_arguments r qs
+whole_arguments r (more (typ (vararg (var v))) empty) = true
+whole_arguments r _ = false
+
+abbrev stands_for : Ref → Vals → Vals → List Ty
+stands_for r (more (typ a) ps) (more (typ (vararg (var v))) empty) = cond (same_ref r (var_ref v)) (a ∷ stands_for r ps (more (typ (vararg (var v))) empty)) []
+stands_for r (more (typ a) ps) (more (typ (var v)) qs) = cond (same_ref r (var_ref v)) (a ∷ stands_for r ps qs) (stands_for r ps qs)
+stands_for r (more a ps) (more b qs) = stands_for r ps qs
+stands_for r _ _ = []
+
+abbrev two_types : Defs → List Ty → Bool
+two_types D (named n ps ∷ named m qs ∷ ts) =
+  (not (eqb n m || eqb n K.Tuple′ || eqb m K.Tuple′) && leaf D (named n ps) && leaf D (named m qs)) || two_types D (named m qs ∷ ts)
+two_types D _ = false
+
+abbrev diagonal : Defs → Ty → Var → Ty → Bool
+diagonal D (named n ps) v (named m qs) =
+  eqb n K.Tuple′ && eqb m K.Tuple′ && from_bottom v && whole_arguments (var_ref v) qs && two_types D (stands_for (var_ref v) ps qs)
+diagonal D _ v _ = false
 
 -- Follow the actual argument to a required declaration. Only
 -- reaching Any certifies that an ordinary head was absent. Neither
 -- a missing parent nor exhausted fuel establishes a contradiction.
 abbrev pub clashes : ℕ → Defs → Ty → Ty → Bool
-clashes (suc k) D a (every v t) = clashes k D a t
+clashes (suc k) D a (every v t) = diagonal D a v t || clashes k D a t
 clashes (suc k) D a (union b c) = clashes k D a b && clashes k D a c
 clashes (suc k) D a (var v) = clashes k D a (upper v)
 clashes (suc k) D (named n ps) (named m qs) =
@@ -121,6 +170,8 @@ clashes (suc k) D (named n ps) (named m qs) =
     (cond (is_any (named n ps))
       (not (is_kind (named m qs) || alike K.AnyType (named m qs)))
       (elim (super_of D (named n ps)) [ some p ↦ clashes k D p (named m qs) | none ↦ false ]))
+-- The object R{X} is in Type{S} only if the two are equal, as for a parameter.
+clashes (suc k) D (only (typ t)) (type (typ u)) = invariant D (clashes k D) t u
 -- A type object is an instance of its kind, of AnyType and of Any, and of no other declaration.
 clashes (suc k) D (only (typ t)) (named m qs) =
   not (is_any (named m qs) || same_ty (kind_of t) (named m qs) || alike K.AnyType (named m qs))

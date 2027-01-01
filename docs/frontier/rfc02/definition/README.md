@@ -285,6 +285,12 @@ scanner uses it before moving past a call.
   Two instances of the same family with different leading Int64
   parameters cannot agree either (`Fix{1}` and `Fix{2}`, for example).
   A bounded variable alone proves neither conflict.
+  Four more need no method's body: two tuples of different lengths without
+  a `Vararg`; two different numbers as the same parameter; `Type{X}` and
+  `Type{Y}` of different declarations, also if one is a family `Y{T} where T`;
+  and `f(x::T, y::T) where T` for two different concrete types.
+  [clashes.jl](tools/rivals/clashes.jl) compares the whole test with Julia's
+  `<:`: 56 million of 69 million pairs of slot types ruled out, none wrongly.
   A union conflicts if all its members do, a variable if its upper bound
   does. In `R{T}` the actual parameter has to satisfy the bound of `T`, and
   two declarations are never the same parameter. A type object is an

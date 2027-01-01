@@ -1326,6 +1326,7 @@ function matching(calls, ran_ones)
         end
         found = filter(m -> tt <: m.sig, all_methods)
         isempty(found) && push!(without, tt)
+        whole_query(tt) && (found = all_of(tt.parameters[1]))
         for m in found
             m in ran_ones && continue
             r = only_named(m)

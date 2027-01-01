@@ -574,6 +574,8 @@ function foreign_call!(st, fr, s::Expr)
     own = get(CALLED_BACK, c, nothing)
     own === nothing || return call!(st, fr, own, args, fr.world)
     c === :jl_lower && return isdefined(P, :lower) ? call!(st, fr, P.lower, args, max(fr.world, SINCE)) : throw(Stop("the prelude has no lowerer"))
+    # The definition never collects: that an object is gone is an input, and a runner that gives none has no answer for a program that asks.
+    c === :jl_gc_collect && isdefined(P, :ENTRIES) && P.ENTRIES.first !== nothing && throw(Stop("a collection while there are finalizers or weak references"))
     c === :jl_gc_new_weakref_th && return call!(st, fr, P.add_weak, Any[WeakRef(args[2])], fr.world)
     if c === :jl_get_excstack        # the newest first; the toy keeps no traces
         args[1] !== current_task() && !istaskdone(args[1]) && error("Inspecting the exception stack of a task which might be running concurrently isn't allowed.")
