@@ -21,6 +21,9 @@
  *     bun tools/typescript/src/julia_tests.ts run --report OUT [PATH...]
  *                                                                  the same, with the report (and its
  *                                                                  .meta.json) written to OUT, not report.tsv
+ *     bun tools/typescript/src/julia_tests.ts join [--report OUT] ROWS...
+ *                                                                  the report, and the verdict of `run`, from the
+ *                                                                  rows of a count's parts
  *     bun tools/typescript/src/julia_tests.ts extract --out DIR [--at REV] [PATH...]
  *                                                                  the programs only, written to DIR with an
  *                                                                  index.tsv, nothing run; --at REV: by the
@@ -65,6 +68,21 @@
  * //crates/verne/cli/verne` first; `VERNE_BIN` names another (one built without its proofs, to count with).
  * `VERNE_BATCH` names a binary that runs many programs from one start (`crates/verne/cli/batch`), for a count in minutes;
  * it names no statement inside a `let` block.
+ * It is refused if the process it starts from isn't the one of this tree's Base
+ * (`lib/stored_process.ts`), which `//crates/verne/prelude_laws/print:prelude_print_unproved` says; `VERNE_PRELUDE_PRINT`
+ * names another build of that.
+ *
+ * **Counting** (`run` and `check`): each result is written as it comes, to `OUT.rows` beside the report `OUT.tsv`
+ * (`lib/julia_tests_rows.ts`; with the time Verne took, in ms), and the report at the end. The same command after a stop
+ * goes on where the first stopped; for another binary, or after a whole count, it starts anew and keeps the older rows as
+ * `OUT.rows.old`. Every 30 s a line on stderr says how far it is and how long the rest takes.
+ * - `--part K/N`: only part K of N, each a fair share of every file's tests; its report is `report.K-of-N.tsv`. `join`
+ *   makes the whole report of the parts' rows.
+ * - `--jobs N`: programs at once (4). `--limit SECONDS`: for one run of one program (60), never for the count.
+ * - `--through COMMAND`: runs `COMMAND BINARY` in place of the batch binary `BINARY`, to run it on another machine. It
+ *   passes standard input and output on, and the programs' paths must hold the same files there.
+ * Exit 3 says that results are missing: the rows that are there are kept.
+ *
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): with
  * `--recursion` and with `--machine` (the default since #2847), each named, so neither depends on the
  * default; it agrees only if both agree with Julia, and a verdict that only the machine gives says
@@ -140,11 +158,11 @@
  * (`EXPORTED_AT`) under `build/julia_tests/at/SHA/` and runs it there, sharing this tree's export of
  * Julia's and the reuse store. `lib/julia_tests_diff.ts` is the comparing.
  *
- * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool.
+ * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool; 3 for a count with results missing.
  */
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
@@ -153,7 +171,9 @@ import { type Exports, extract, type Extracted, type FileShape, helperDefines, h
 import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas, reachOf } from "../lib/julia_tests_coverage.ts";
 import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReportDiff, type IndexRow, onCommonFiles, parseIndex, parseReport } from "../lib/julia_tests_diff.ts";
 import { type CutRun, narrow } from "../lib/julia_tests_narrow.ts";
+import { inPart, joinRows, openRows, parsePart, progressLine, type Row } from "../lib/julia_tests_rows.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
+import { preludeTexts, staleProcess } from "../lib/stored_process.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
 import { AUDIT, parseAudit } from "./builtins_audit.ts";
@@ -174,8 +194,10 @@ const BATCH = 250;
  */
 let built: string | undefined;
 const verneBinary = (): string => (built ??= process.env.VERNE_BIN ?? join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne"));
-/** Programs run at once: four Julias are about 1 GB. */
+/** Programs run at once, by default: four Julias are about 1 GB. */
 const JOBS = 4;
+/** Seconds that one run of Verne may take, by default. */
+const LIMIT = 60;
 
 /**
  * A Julia command line inside a 1 GB cap (`tools/shell/probe.sh`; every Julia process stays inside it,
@@ -513,8 +535,6 @@ export async function readBounded(stream: ReadableStream<Uint8Array>, max: numbe
  * lines are read from the report, before them.
  */
 async function runOne(cmd: string[], file: string, seconds: number, dev = false): Promise<Outcome> {
-  const early = cmd[0] === verneBinary() ? batched.get(`${cmd[1] === "--recursion" ? "r" : "m"} ${file}`) : undefined;
-  if (early !== undefined) return early;
   const env = dev ? { ...process.env, ...DEV_ENV } : process.env;
   const p = Bun.spawn([...cmd, file], { cwd: BUILD, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   let timedOut = false;
@@ -540,56 +560,79 @@ function outcomeOf(exit: number | null, stdout: string, stderr: string, file: st
   return { status, stdout, timedOut, ...over, lines: traceLines(stderr, file), ...(note === undefined ? {} : { dev: note }) };
 }
 
-/** What `VERNE_BATCH` answered before the verdicts are taken: the outcome of each run asked of it. */
-const batched = new Map<string, Outcome>();
+/** One answer of a `VERNE_BATCH` process: to which ask, what came of it, and how long it took. */
+export type Answer = (ask: string, o: Outcome, ms: number) => void | Promise<void>;
 
 /**
  * Runs `asks` (`r PATH` or `m PATH`) on `bin`, a binary that makes Base's process once and copies it for each
- * program (`crates/verne/cli/batch`): the answers go to `batched`. Its answer to each ask is
- * `CODE OUT ERR\n`, then the two streams. A process that stops early, or is silent for a minute, ends the run
- * it was in, and another goes on with the rest.
+ * program (`crates/verne/cli/batch`), and gives each answer to `answered` as it comes. Its answer to an ask is
+ * `CODE OUT ERR\n`, then the two streams. A program that is silent for `limit` seconds is a timeout, and the process
+ * ends; one that the process ends at runs once more by itself, and then that is its outcome. Either way another
+ * process goes on with the rest, if a small program still runs (`alive`): when none does, it is the binary or the
+ * way to it that fails, not the program, and the count stops (exit 3).
  */
-async function runBatch(bin: string, asks: string[]): Promise<void> {
-  const chunks: string[][] = [];
-  for (let i = 0; i < asks.length; i += 200) chunks.push(asks.slice(i, i + 200));
-  await pool(chunks, JOBS, async (chunk) => {
-    let left = chunk;
-    while (left.length > 0) {
-      const p = Bun.spawn([bin], { cwd: BUILD, env: { ...process.env, ...DEV_ENV }, stdin: Buffer.from(`${left.join("\n")}\n`), stdout: "pipe", stderr: "ignore" });
-      let timedOut = false;
-      const kill = () => {
-        timedOut = true;
-        p.kill(9);
-      };
-      let timer = setTimeout(kill, 60_000);
-      let held = Buffer.alloc(0);
-      let n = 0;
-      for await (const part of p.stdout) {
-        held = held.length === 0 ? Buffer.from(part) : Buffer.concat([held, part]);
-        for (;;) {
-          const nl = held.indexOf(10);
-          if (nl < 0) break;
-          const [code = 0, out = 0, err = 0] = held.subarray(0, nl).toString("latin1").split(" ").map(Number);
-          const end = nl + 1 + out + err;
-          if (held.length < end) break;
-          const bytes = held.subarray(nl + 1, nl + 1 + out);
-          const ask = left[n++] ?? "";
-          const over = out > MAX_OUTPUT ? { bytes: out, digest: createHash("sha256").update(bytes).digest("hex") } : {};
-          batched.set(ask, outcomeOf(code, bytes.subarray(0, MAX_OUTPUT).toString("utf8"), held.subarray(nl + 1 + out, end).toString("utf8"), ask.slice(2), true, false, over));
-          held = Buffer.from(held.subarray(end));
-          clearTimeout(timer);
-          timer = setTimeout(kill, 60_000);
-        }
-      }
-      const exit = await p.exited;
-      clearTimeout(timer);
-      if (n < left.length) {
-        const ask = left[n++] ?? "";
-        batched.set(ask, { status: timedOut ? "timeout" : `exit ${exit}`, stdout: "", timedOut });
-      }
-      left = left.slice(n);
+export async function runBatch(bin: string[], asks: string[], limit: number, alive: () => Promise<boolean>, answered: Answer): Promise<void> {
+  let left = asks;
+  while (left.length > 0) {
+    const got = await batchOnce(bin, left, limit, answered);
+    left = left.slice(got.n);
+    const ask = left[0];
+    if (ask === undefined) return;
+    if (!(await alive())) throw new Exit("the batch binary doesn't answer even a small program: the count stops here", 3);
+    if (got.timedOut) await answered(ask, { status: "timeout", stdout: "", timedOut: true }, limit * 1000);
+    else {
+      const again = await batchOnce(bin, [ask], limit, answered);
+      if (again.n === 0) await answered(ask, { status: again.timedOut ? "timeout" : `exit ${again.exit}`, stdout: "", timedOut: again.timedOut }, again.ms);
     }
-  });
+    left = left.slice(1);
+  }
+}
+
+/** One process of a batch binary on `asks`: how many it answered, and how it ended. */
+async function batchOnce(bin: string[], asks: string[], limit: number, answered: Answer): Promise<{ n: number; timedOut: boolean; exit: number; ms: number }> {
+  const p = Bun.spawn(bin, { cwd: BUILD, env: { ...process.env, ...DEV_ENV }, stdin: Buffer.from(`${asks.join("\n")}\n`), stdout: "pipe", stderr: "ignore" });
+  let timedOut = false;
+  const kill = () => {
+    timedOut = true;
+    p.kill(9);
+  };
+  let timer = setTimeout(kill, limit * 1000);
+  let parts: Buffer[] = [];
+  let size = 0;
+  let needs = 0;
+  let n = 0;
+  let last = performance.now();
+  for await (const part of p.stdout) {
+    parts.push(Buffer.from(part));
+    size += part.length;
+    if (size < needs) continue;
+    let held: Buffer = Buffer.concat(parts);
+    for (;;) {
+      const nl = held.indexOf(10);
+      if (nl < 0) break;
+      const [code = 0, out = 0, err = 0] = held.subarray(0, nl).toString("latin1").split(" ").map(Number);
+      const end = nl + 1 + out + err;
+      needs = end;
+      if (held.length < end) break;
+      needs = 0;
+      clearTimeout(timer);
+      const bytes = held.subarray(nl + 1, nl + 1 + out);
+      const ask = asks[n++] ?? "";
+      const over = out > MAX_OUTPUT ? { bytes: out, digest: createHash("sha256").update(bytes).digest("hex") } : {};
+      const o = outcomeOf(code, bytes.subarray(0, MAX_OUTPUT).toString("utf8"), held.subarray(nl + 1 + out, end).toString("utf8"), ask.slice(2), true, false, over);
+      const now = performance.now();
+      await answered(ask, o, now - last);
+      last = performance.now();
+      held = held.subarray(end);
+      timer = setTimeout(kill, limit * 1000);
+    }
+    parts = [held];
+    size = held.length;
+  }
+  const exit = await p.exited;
+  clearTimeout(timer);
+  // Killed between two answers, when none was left to give, is no timeout.
+  return { n, timedOut: timedOut && n < asks.length, exit, ms: performance.now() - last };
 }
 
 /** `f` over `items`, at most `jobs` at once, the results in `items`' order. */
@@ -686,7 +729,53 @@ export function withKnown(v: Judged, why: string | undefined): Judged {
   return why !== undefined && v.verdict === "differ" ? { verdict: "known", detail: `${why} | ${v.detail}` } : v;
 }
 
-async function runAll(all: Extracted[], known: Map<string, string>): Promise<Verdict[]> {
+/** How a count runs: which part of it, how many at once, the limit for one program, and where its rows go. */
+interface Counting {
+  files: string[];
+  rows: string;
+  part: [number, number];
+  jobs: number;
+  limit: number;
+  /** A program that runs the batch binary, given its path: on another machine, say. */
+  through?: string;
+}
+
+/** Programs that one batch process runs: few enough that they are shared out evenly, and a start takes under 0.1 s. */
+const BATCH_ASKS = 50;
+/** Seconds between two lines of progress. */
+const PROGRESS = 30;
+
+/** The batch binary's start process against this tree's (`lib/stored_process.ts`); refused when they differ. */
+function checkStored(batch: string): void {
+  const printer = process.env.VERNE_PRELUDE_PRINT ?? join(ROOT, "bazel-bin", cratePath("prelude_laws"), "print", "prelude_print_unproved");
+  if (!existsSync(printer)) throw new Exit(`error: no ${printer}, which says what process VERNE_BATCH must start from: bazel build //crates/verne/prelude_laws/print:prelude_print_unproved`, 2);
+  // It works the process out, which takes minutes: what it said is kept, by its own bytes.
+  const program = readFileSync(printer);
+  const kept = join(storeDir(), "prelude-bytes", createHash("sha256").update(program).digest("hex"));
+  if (!existsSync(kept)) {
+    console.error("working out the process that VERNE_BATCH must start from: some minutes, once for each state of Base");
+    const p = Bun.spawnSync([printer], { stdin: Buffer.from("bytes\n"), stdout: "pipe", stderr: "pipe" });
+    if (p.exitCode !== 0) throw new Exit(`error: ${printer} fails: ${p.stdout.toString().slice(0, 300)}`, 2);
+    mkdirSync(dirname(kept), { recursive: true });
+    writeFileSync(`${kept}.${process.pid}`, p.stdout);
+    renameSync(`${kept}.${process.pid}`, kept);
+  }
+  const texts = preludeTexts(readFileSync(join(ROOT, cratePath("lower"), "src", "prelude_text.rt"), "utf8"));
+  const why = staleProcess(readFileSync(batch), program, readFileSync(kept, "utf8"), texts);
+  if (why !== undefined) throw new Exit(`error: ${batch}: ${why}. Build it from this tree: bazel build //crates/verne/cli/batch:batch_unproved`, 2);
+}
+
+/** The verdicts of a report from a count's rows, with the known differences applied. */
+const verdictsOf = (rows: Row[], known: Map<string, string>): Verdict[] =>
+  [...rows]
+    .sort((a, b) => a.n - b.n)
+    .map((r) => ({ id: r.id, hash: r.hash, ...withKnown({ verdict: r.verdict as Verdict["verdict"], detail: r.detail }, known.get(r.id)) }));
+
+/**
+ * Runs the tests of `all` that are in the count's part, and keeps each result in `c.rows` as it comes: a count that
+ * was stopped goes on where it stopped (`lib/julia_tests_rows.ts`). Throws `Exit` with status 3 if a test has no result.
+ */
+async function runAll(all: Extracted[], known: Map<string, string>, c: Counting): Promise<Verdict[]> {
   requireReferenceJulia();
   if (!existsSync(verneBinary())) throw new Exit(`error: no ${verneBinary()}: bazel build //crates/verne/cli/verne`, 2);
   const programs = join(BUILD, "programs");
@@ -696,59 +785,135 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
   const cache = join(storeDir(), "julia-tests");
   mkdirSync(cache, { recursive: true });
   const batch = process.env.VERNE_BATCH;
-  if (batch !== undefined) {
-    const paths = all.flatMap((x) => {
-      if (x.program === undefined) return [];
-      const path = join(programs, fileName(x.id));
-      writeFileSync(path, x.program);
-      return [path];
-    });
-    await runBatch(batch, paths.map((p) => `r ${p}`));
-    await runBatch(batch, paths.filter((p) => !batched.get(`r ${p}`)?.status.startsWith("not supported by verne")).map((p) => `m ${p}`));
+  const items = all.map((x, n) => ({ x, n, hash: x.program === undefined ? "" : programHash(x.program), path: join(programs, fileName(x.id)) }));
+  type Item = (typeof items)[number];
+  const mine = items.filter((i) => inPart(i.x.id, c.part));
+  const key = createHash("sha256").update(identity).update(`\0${c.limit}\0${process.env.VERNE_STDLIB ?? ""}\0`);
+  for (const b of [verneBinary(), ...(batch === undefined ? [] : [batch])]) key.update(createHash("sha256").update(readFileSync(b)).digest());
+  for (const i of items) key.update(`${i.x.id} ${i.hash}\n`);
+  mkdirSync(dirname(c.rows), { recursive: true });
+  const held = openRows(c.rows, { key: key.digest("hex"), total: items.length, part: c.part, files: c.files }, new Set(mine.map((i) => i.n)));
+  const rows = held.rows;
+  if (rows.length > 0) console.error(`${rows.length} of ${mine.length} results are in ${c.rows}: going on with the rest`);
+  if (held.kept !== undefined) console.error(`the results of another or an earlier count are kept as ${held.kept}`);
+
+  const had = new Set(rows.map((r) => r.n));
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(r.verdict, (counts.get(r.verdict) ?? 0) + 1);
+  const keep = (i: Item, v: Judged, ms: number) => {
+    const r: Row = { n: i.n, id: i.x.id, hash: i.hash, ms: Math.round(ms), verdict: v.verdict, detail: v.detail };
+    held.add(r);
+    rows.push(r);
+    counts.set(r.verdict, (counts.get(r.verdict) ?? 0) + 1);
+  };
+  const todo: Item[] = [];
+  for (const i of mine) {
+    if (had.has(i.n)) continue;
+    if (i.x.program === undefined) keep(i, { verdict: "skipped", detail: i.x.skip ?? "" }, 0);
+    else {
+      writeFileSync(i.path, i.x.program);
+      todo.push(i);
+    }
   }
-  return pool(all, JOBS, async (x): Promise<Verdict> => {
-    if (x.program === undefined) return { id: x.id, verdict: "skipped", detail: x.skip ?? "", hash: "" };
-    const hash = programHash(x.program);
-    const path = join(programs, fileName(x.id));
-    writeFileSync(path, x.program);
+  const before = rows.length;
+  const start = performance.now();
+  const ticker = setInterval(() => console.error(progressLine(rows.length, mine.length, rows.length - before, (performance.now() - start) / 1000, counts)), PROGRESS * 1000);
+
+  /** What Julia gives, run now if it isn't remembered, or if `anew`. */
+  const juliaOn = async (i: Item, anew = false): Promise<Outcome> => {
+    const program = i.x.program ?? "";
     // A program that loads a file of the tree depends on what the tree holds, too.
-    const key = createHash("sha256")
+    const k = createHash("sha256")
       .update(identity)
       .update("\0")
-      .update(x.program)
-      .update(x.program.includes("include(") ? `\0${EXPORTED.join(" ")}` : "")
+      .update(program)
+      .update(program.includes("include(") ? `\0${EXPORTED.join(" ")}` : "")
       .digest("hex");
-    const kept = join(cache, `${key}.json`);
-    let expected: Outcome;
+    const kept = join(cache, `${k}.json`);
     // A run kept as stopped at the old output bound (`printed more than …`, before 2026-12-26) runs again.
-    const keptOutcome = existsSync(kept) ? (JSON.parse(readFileSync(kept, "utf8")) as Outcome) : undefined;
-    if (keptOutcome !== undefined && !keptOutcome.status.startsWith("printed more than")) expected = keptOutcome;
-    else {
-      expected = await runOne(capped(julia, 300), path, 310);
-      // A run stopped at the cap or the clock is not Julia's answer: it is not kept.
-      if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
-    }
-    const lacks = (n: string) => n.startsWith("@") || (x.globals ?? []).includes(n);
-    const verne = await runOne([verneBinary(), "--recursion"], path, 60, true);
-    let recursion = judge(x.kind, expected, verne, path, lacks, x.test);
+    const keptOutcome = !anew && existsSync(kept) ? (JSON.parse(readFileSync(kept, "utf8")) as Outcome) : undefined;
+    if (keptOutcome !== undefined && !keptOutcome.status.startsWith("printed more than")) return keptOutcome;
+    const o = await runOne(capped(julia, 300), i.path, 310);
+    // A run stopped at the cap or the clock is not Julia's answer: it is not kept.
+    if (!o.timedOut && o.status !== "exit 137") writeFileSync(kept, JSON.stringify(o));
+    return o;
+  };
+  const verdict = (i: Item, expected: Outcome, verne: Outcome): Judged =>
+    judge(i.x.kind, expected, verne, i.path, (n) => n.startsWith("@") || (i.x.globals ?? []).includes(n), i.x.test);
+  /** The recursion's verdict, and Julia's outcome that it was judged by. */
+  const first = async (i: Item, verne: Outcome): Promise<{ recursion: Judged; expected: Outcome }> => {
+    let expected = await juliaOn(i);
+    let recursion = verdict(i, expected, verne);
     // An error Julia's run was kept with before its stack trace's lines were (2026-12-26): when it would
     // agree, Julia runs it again for them, so that an error from setup is told from the test's.
-    if (recursion.verdict === "agree" && x.kind === "throws" && expected.lines === undefined) {
-      expected = await runOne(capped(julia, 300), path, 310);
-      if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
-      recursion = judge(x.kind, expected, verne, path, lacks, x.test);
+    if (recursion.verdict === "agree" && i.x.kind === "throws" && expected.lines === undefined) {
+      expected = await juliaOn(i, true);
+      recursion = verdict(i, expected, verne);
     }
+    return { recursion, expected };
+  };
+  const timed = async (i: Item, way: string) => {
+    const t = performance.now();
+    return { o: await runOne([verneBinary(), way], i.path, c.limit, true), ms: performance.now() - t };
+  };
+  const single = async (i: Item) => {
+    const r = await timed(i, "--recursion");
+    let { recursion, expected } = await first(i, r.o);
     // A refusal with no code that the development mode places only in the test's `let` block: the tool
     // narrows it to the statement inside that refused (`lib/julia_tests_narrow.ts`).
-    if (recursion.verdict === "refused" && recursion.detail === UNNAMED && batch === undefined) {
-      const top = Number(/:(\d+)$/.exec(verne.dev?.at ?? "")?.[1] ?? 0);
-      const statement = top > 0 ? await narrowed(x.program, top, path) : null;
+    if (recursion.verdict === "refused" && recursion.detail === UNNAMED) {
+      const top = Number(/:(\d+)$/.exec(r.o.dev?.at ?? "")?.[1] ?? 0);
+      const statement = top > 0 ? await narrowed(i.x.program ?? "", top, i.path) : null;
       if (statement !== null) recursion = { verdict: "refused", detail: refusalDetail(UNNAMED, { statement }) };
     }
-    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([verneBinary(), "--machine"], path, 60, true), path, lacks, x.test) : recursion;
-    return { id: x.id, hash, ...withKnown(bothPasses(recursion, machine), known.get(x.id)) };
-  });
+    if (recursion.verdict !== "agree") return keep(i, recursion, r.ms);
+    const m = await timed(i, "--machine");
+    keep(i, bothPasses(recursion, verdict(i, expected, m.o)), r.ms + m.ms);
+  };
+
+  const small = join(programs, "small.jl");
+  writeFileSync(small, "println(1)\n");
+  const bin = batch === undefined ? [] : [...(c.through === undefined ? [] : [c.through]), resolve(batch)];
+  const alive = async () => {
+    let ok = false;
+    await batchOnce(bin, [`r ${small}`], 60, (_, o) => {
+      ok = o.status === "ok" && o.stdout === "1\n";
+    });
+    return ok;
+  };
+  const many = async (chunk: Item[]) => {
+    const by = new Map(chunk.map((i) => [i.path, i]));
+    const agreed = new Map<string, { recursion: Judged; expected: Outcome; ms: number }>();
+    const of = (ask: string) => by.get(ask.slice(2)) as Item;
+    await runBatch(bin, chunk.map((i) => `r ${i.path}`), c.limit, alive, async (ask, o, ms) => {
+      const got = await first(of(ask), o);
+      if (got.recursion.verdict === "agree") agreed.set(of(ask).path, { ...got, ms });
+      else keep(of(ask), got.recursion, ms);
+    });
+    await runBatch(bin, [...agreed.keys()].map((p) => `m ${p}`), c.limit, alive, (ask, o, ms) => {
+      const got = agreed.get(of(ask).path);
+      if (got !== undefined) keep(of(ask), bothPasses(got.recursion, verdict(of(ask), got.expected, o)), got.ms + ms);
+    });
+  };
+  try {
+    if (batch === undefined) await pool(todo, c.jobs, single);
+    else {
+      if (todo.length > 0 && !(await alive())) throw new Exit(`error: ${bin.join(" ")} doesn't answer a small program`, 2);
+      const chunks: Item[][] = [];
+      for (let i = 0; i < todo.length; i += BATCH_ASKS) chunks.push(todo.slice(i, i + BATCH_ASKS));
+      await pool(chunks, c.jobs, many);
+    }
+  } catch (e) {
+    if (e instanceof Exit && e.status === 3) throw new Exit(`${e.message}. ${incomplete(mine.length - rows.length, mine.length, c.rows)}`, 3);
+    throw e;
+  } finally {
+    clearInterval(ticker);
+  }
+  if (rows.length !== mine.length) throw new Exit(incomplete(mine.length - rows.length, mine.length, c.rows), 3);
+  return verdictsOf(rows, known);
 }
+
+const incomplete = (missing: number, all: number, rows: string) => `INCOMPLETE: ${missing} of ${all} tests have no result. The others are in ${rows}; the same command goes on from there`;
 
 /**
  * Whether a run refused as a program narrowed at top-level line `top` did: with no code, a bare
@@ -1299,12 +1464,14 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
 // ---- before and after (#2924)
 
 const USAGE =
-  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] [--all] | rank | coverage [--report REPORT] [--reach REACH] [--json OUT]\n" +
-  "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]";
+  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [COUNTING] [PATH...] | check [--prune] [--all] [COUNTING] | rank | coverage [--report REPORT] [--reach REACH] [--json OUT]\n" +
+  "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]\n" +
+  "       | join [--report OUT] ROWS...\n" +
+  "COUNTING: [--part K/N] [--jobs N] [--limit SECONDS] [--through COMMAND]";
 
 /** Flags that take no value, and options that take one. */
 const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common", "--all"]);
-const VALUED = new Set(["--json", "--report", "--reach", "--out", "--at", "--top"]);
+const VALUED = new Set(["--json", "--report", "--reach", "--out", "--at", "--top", "--part", "--jobs", "--limit", "--through"]);
 
 /** The command line after the command: flags, options with their values, and the rest (paths). */
 export function parseArgs(rest: string[]): { flags: Set<string>; values: Map<string, string>; paths: string[] } {
@@ -1327,6 +1494,9 @@ export function parseArgs(rest: string[]): { flags: Set<string>; values: Map<str
 
 /** Where a report's `.meta.json` goes: beside it, `report.tsv` → `report.meta.json`. */
 export const metaBeside = (report: string): string => `${report.replace(/\.tsv$/, "")}.meta.json`;
+
+/** Where a count keeps its results as they come: beside its report, `report.tsv` → `report.rows`. */
+export const rowsBeside = (report: string): string => `${report.replace(/\.tsv$/, "")}.rows`;
 
 /**
  * Writes an extract to `out`: each program as `build/julia_tests/programs/` names it, and `index.tsv`
@@ -1504,34 +1674,58 @@ export async function main(argv: string[]): Promise<number> {
       console.log(`${rows.filter((r) => r.hash !== "-").length} programs of ${rows.length} tests: ${join(resolve(out), "index.tsv")}`);
       return 0;
     }
-    if (command !== "run" && command !== "check") throw new Exit(USAGE, 2);
+    if (command !== "run" && command !== "check" && command !== "join") throw new Exit(USAGE, 2);
     const reportOut = values.get("--report");
-    if (reportOut !== undefined && command !== "run") throw new Exit(USAGE, 2);
+    if (reportOut !== undefined && command === "check") throw new Exit(USAGE, 2);
     // `check --all` (#3223) replays every program of every file, as `run` does, so that a program a change
     // turned from refused into a wrong answer (B98's two) fails as an untracked difference.
     const everything = flags.has("--all");
     if (everything && command !== "check") throw new Exit(USAGE, 2);
     const checked = (id: string) => everything || passing.has(id) || known.has(id);
+    const joined = command === "join" ? joinRows(paths.map((path) => ({ path, data: readFileSync(path) }))) : undefined;
+    if (joined !== undefined && joined.missing > 0) throw new Exit(`INCOMPLETE: ${joined.missing} of ${joined.head.total} tests have no result in these files`, 3);
+    const part = parsePart(values.get("--part") ?? "1/1");
+    const isPart = part[1] > 1;
+    if (isPart && (update || prune)) throw new Exit("--update and --prune need the whole count: join the parts' rows first", 2);
+    const whole = (name: string, least: number, otherwise: number) => {
+      const v = Number(values.get(name) ?? otherwise);
+      if (!Number.isInteger(v) || v < least) throw new Exit(`${name} needs a whole number from ${least}`, 2);
+      return v;
+    };
+    const jobs = whole("--jobs", 1, JOBS);
+    const limit = whole("--limit", 1, LIMIT);
+    const through = values.get("--through");
+    if (through !== undefined && process.env.VERNE_BATCH === undefined) throw new Exit("--through runs VERNE_BATCH, which isn't set", 2);
     const chosen =
+      joined !== undefined ? joined.head.files :
       command === "check" && !everything
         ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint)
         : paths.length > 0
           ? paths
           : files;
-    const all = extractAll(commit, chosen);
-    const vs = await runAll(command === "check" ? all.filter((x) => checked(x.id)) : all, known);
-    mkdirSync(BUILD, { recursive: true });
     // `check`'s report is its own: `rank` reads the last `run`'s, which covers the files.
-    // `run --report OUT` writes it elsewhere (a before/after, #2924), and leaves the last report alone.
-    const reportPath = reportOut !== undefined ? resolve(reportOut) : join(BUILD, command === "check" ? "check.tsv" : "report.tsv");
+    // `run --report OUT` writes it elsewhere (a before/after, #2924), and leaves the last report alone; so does a part.
+    const name = `${command === "check" ? "check" : "report"}${isPart ? `.${part[0]}-of-${part[1]}` : ""}.tsv`;
+    const reportPath = reportOut !== undefined ? resolve(reportOut) : join(BUILD, name);
     mkdirSync(dirname(reportPath), { recursive: true });
+    let vs: Verdict[];
+    if (joined !== undefined) vs = verdictsOf(joined.rows, known);
+    else {
+      // Before the tests are extracted, which takes a minute.
+      if (process.env.VERNE_BATCH !== undefined) checkStored(process.env.VERNE_BATCH);
+      const all = extractAll(commit, chosen);
+      const counting = { files: chosen, rows: rowsBeside(reportPath), part, jobs, limit, ...(through === undefined ? {} : { through }) };
+      vs = await runAll(command === "check" ? all.filter((x) => checked(x.id)) : all, known, counting);
+    }
     writeFileSync(reportPath, vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
     // What `coverage` says the report was measured at: the Verne the binary is taken to be built from
     // (`runMeta`), the date, and the reference Julia.
     // `check --all` covers every file as `run` does, so its report is a coverage map's too (#3236).
-    if (command === "run" || everything) writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
+    if (command !== "check" || everything) writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
     console.log(tally(vs).trimEnd());
-    const { bad, missing, fresh, stale, untracked } = ratchet(passing, chosen, vs, known);
+    const { bad, missing: absent, fresh, stale, untracked } = ratchet(passing, chosen, vs, known);
+    // A part says nothing of the tests outside it.
+    const missing = absent.filter((id) => inPart(id, part));
     if (update) {
       for (const v of fresh) passing.set(v.id, v.hash);
       writeFileSync(passingPath, formatPassing(passing));
