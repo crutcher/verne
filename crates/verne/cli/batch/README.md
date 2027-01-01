@@ -19,4 +19,6 @@ printf 'm /tmp/a.jl\nr /tmp/a.jl\n' | bazel-bin/crates/verne/cli/batch/batch_unp
 
 ## How it is checked
 
-It isn't: it has no proof and no test of its own. Run a program by `verne` before you claim something about it.
+It has no proof. `same_as_verne` runs seven programs, by both evaluators, through it and through `verne`: the exit
+statuses and the bytes are the same, and no program sees what an earlier one bound or changed. Run a program by `verne`
+before you claim something about it.
