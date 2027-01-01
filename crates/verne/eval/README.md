@@ -670,6 +670,22 @@ call is. lower's `program-valid` meets the first for every lowered program, from
 | `valid-program` (`ValidRun`) | **A program**, `run_program f ci bs`: its result, its globals and its heap are valid at the end. |
 | `valid-top`, `valid-from` | The same for a statement at top level from a valid process, and for a body from its first statement, through any binding. |
 | `valid-runner` | Every call of a body, at every depth and fuel (`Lift`'s `lift`). |
+
+### The fields of an instance (`lemmas/ValidFields.antt`, #1237)
+
+`Allowed` (`ValidNames`) may name a table of declarations and its store (`typed_by`). Then a valid instance of an immutable
+struct of that table has as many fields as the struct declares, and a field whose type has no subtypes (`Int64`,
+`Complex{Int64}`) holds a value of that type, or is unset. Every lemma above holds for each such table, since `new` refuses
+another value (R1598) and a declaration whose fields are known stays as it is.
+
+| Name | Says |
+|---|---|
+| `field-type`, `field-count` | **What a valid instance says** of its field `i`, and of their number. |
+| `typed-start` | A valid process that passes `typed_ok`, a check on the values that it holds, is valid by its own table. |
+| `typed-run` | **A run from there keeps it**, and answers a value that is valid by the same table. |
+
+A struct that the run itself declares isn't in the table that the process had when it started: take the process after the
+declaration. The fields of a mutable instance are the heap's, and not in it yet.
 | `BindingFits fa G`, `counted-valid`, `both-fits` | The premise on the binding: its replies to calls are valid from the states in `G`, which its answers stay in. A counted binding meets it if its replies do; beside an environment binding it still does. |
 | `refusing-fits` | The stock binding that refuses, from any state. platform's `reference-valid` and cli's `hosted-valid` are the others. |
 | `CodeFits`, `BodiesFit`, `fits_code`, `code-fits`, `fits_sts` | The premise on the literals, and a test that computes it. |

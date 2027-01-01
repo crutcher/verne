@@ -887,6 +887,7 @@ What a program computes is valid (eval's `ValidP`): no value in it carries a pri
 |---|---|
 | `base-sound` (`ValidBase`) | **`base_process`, where every program starts, is `Sound`:** its globals, heap and declarations are valid, and so are the literals of its method bodies. |
 | `program-valid` (`ValidBase`) | **A program from there**, through a host whose replies are valid, up to its end or the first file it loads. |
+| `program-from` (`ValidBase`) | The same by a table of declarations (`Tabled`, eval's `ValidFields`), where Base's process is valid by it: `prelude_laws`' `BaseTyped` proves that of Base's own table (#1237). |
 | `run_one-valid`, `run-valid`, `until-valid` (`ValidRun`) | One statement, a whole program, and one up to a load, from any `Sound` process. |
 | `HostFits`, `kept-fits`, `bound-fits` | The premise on the host; one of a foreign binding alone, and one beside an environment binding, meet it if the foreign binding does. |
 | `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
