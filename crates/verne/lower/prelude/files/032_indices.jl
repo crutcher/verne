@@ -319,16 +319,13 @@ struct LinearIndices{N,R<:NTuple{N,AbstractUnitRange{Int}}} <: AbstractArray{Int
     indices::R
 end
 
+#@ base/indices.jl:480-481
+convert(::Type{LinearIndices{N,R}}, inds::LinearIndices{N}) where {N,R<:NTuple{N,AbstractUnitRange{Int}}} =
+    LinearIndices{N,R}(convert(R, inds.indices))::LinearIndices{N,R}
+
 #@ base/indices.jl:483-483
 LinearIndices(::Tuple{}) = LinearIndices{0,typeof(())}(())
 
 #@ base/indices.jl:484-485
 LinearIndices(inds::NTuple{N,AbstractUnitRange{<:Integer}}) where {N} =
     LinearIndices(map(r->convert(AbstractUnitRange{Int}, r), inds))
-
-#@ base/indices.jl:486-487
-LinearIndices(inds::NTuple{N,Union{<:Integer,AbstractUnitRange{<:Integer}}}) where {N} =
-    LinearIndices(map(_convert2ind, inds))
-
-#@ base/indices.jl:490-490
-_convert2ind(i::Integer) = oneto(i)

@@ -62,9 +62,18 @@ _stack(dims::D, iter) where {D<:Union{Integer, Colon}} = _stack(dims, IteratorSi
 #@ base/abstractarray.jl:2950-2950
 _stack(dims::D, ::IteratorSize, iter) where {D} = _stack(dims, collect(iter))
 
-#@ base/abstractarray.jl:2952-2963 signature
+#@ base/abstractarray.jl:2952-2963
 function _stack(dims::D, ::Union{HasShape, HasLength}, iter) where {D}
-    Core._unheld_body()
+    S = @default_eltype iter
+    T = S != Union{} ? eltype(S) : Any  # Union{} occurs for e.g. stack(1,2), postpone the error
+    if isconcretetype(T)
+        _typed_stack(dims, T, S, iter)
+    else  # Need to look inside, but shouldn't run an expensive iterator twice:
+        array = iter isa Union{Tuple, AbstractArray} ? iter : collect(iter)
+        isempty(array) && return _empty_stack(dims, T, S, iter)
+        T2 = mapreduce(eltype, promote_type, array)
+        _typed_stack(dims, T2, eltype(array), array)
+    end
 end
 
 #@ base/abstractarray.jl:2965-2981
@@ -290,16 +299,3 @@ _sub2ind(dims::DimsInteger, I::Integer...) = (@inline; _sub2ind_recurse(dims, 1,
 
 #@ base/abstractarray.jl:3178-3178
 _sub2ind(inds::Indices, I::Integer...) = (@inline; _sub2ind_recurse(inds, 1, 1, I...))
-
-#@ base/abstractarray.jl:3181-3182
-_sub2ind(inds::Indices{1}, I::Integer...) =
-    throw(ArgumentError("Linear indexing is not defined for one-dimensional arrays"))
-
-#@ base/abstractarray.jl:3183-3183
-_sub2ind(inds::Tuple{OneTo}, I::Integer...) = (@inline; _sub2ind_recurse(inds, 1, 1, I...)) # only OneTo is safe
-
-#@ base/abstractarray.jl:3184-3184
-_sub2ind(inds::Tuple{OneTo}, i::Integer)    = i
-
-#@ base/abstractarray.jl:3186-3186
-_sub2ind_recurse(::Any, L, ind) = ind

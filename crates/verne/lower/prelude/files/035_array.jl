@@ -219,6 +219,17 @@ function _fill!(A::AbstractArray{T}, x::T) where T
     return A
 end
 
+#@ base/array.jl:391-399
+@eval function copy(a::Array)
+    # `copy` only throws when the size exceeds the max allocation size,
+    # but since we're copying an existing array, we're guaranteed that this will not happen.
+    @_nothrow_meta
+    ref = a.ref
+    newmem = typeof(ref.mem)(undef, length(a))
+    @inbounds unsafe_copyto!(memoryref(newmem), ref, length(a))
+    return $(Expr(:new, :(typeof(a)), :(memoryref(newmem)), :(a.size)))
+end
+
 #@ base/array.jl:402-410
 function _take!(dst::Array{T,N}, src::Array{T,N}) where {T,N}
     if getfield(dst, :ref) !== getfield(src, :ref)
@@ -301,15 +312,3 @@ function zeros end
 
 #@ base/array.jl:629-629
 function ones end
-
-#@ base/array.jl:631-653 made 633
-zeros(dims::DimOrInd...) = zeros(dims)
-
-#@ base/array.jl:631-653 made 634
-(zeros(::Type{T}, dims::DimOrInd...) where T) = zeros(T, dims)
-
-#@ base/array.jl:631-653 made 635
-zeros(dims::Tuple{Vararg{DimOrInd}}) = zeros(Float64, dims)
-
-#@ base/array.jl:631-653 made 636
-(zeros(::Type{T}, dims::NTuple{N, Union{Integer, OneTo}}) where {T, N}) = zeros(T, map(to_dim, dims))

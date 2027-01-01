@@ -175,9 +175,6 @@ keys(s::IndexStyle, A::AbstractArray, B::AbstractArray...) = eachindex(s, A, B..
 #@ base/abstractarray.jl:429-429
 lastindex(a::AbstractArray) = (@inline; last(eachindex(IndexLinear(), a)))
 
-#@ base/abstractarray.jl:430-430
-lastindex(a, d) = (@inline; last(axes(a, d)))
-
 #@ base/abstractarray.jl:452-452
 firstindex(a::AbstractArray) = (@inline; first(eachindex(IndexLinear(), a)))
 

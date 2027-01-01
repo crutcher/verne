@@ -1,6 +1,50 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:2866-2877
+function findall(A::AbstractArray{Bool})
+    n = count(A)
+    I = Vector{eltype(keys(A))}(undef, n)
+    cnt = 1
+    for (i,a) in pairs(A)
+        if a
+            I[cnt] = i
+            cnt += 1
+        end
+    end
+    I
+end
+
+#@ base/array.jl:2879-2879
+findall(x::Bool) = x ? [1] : Vector{Int}()
+
+#@ base/array.jl:2880-2880
+findall(testf::Function, x::Number) = testf(x) ? [1] : Vector{Int}()
+
+#@ base/array.jl:2915-2924
+function indexin(a, b::AbstractArray)
+    inds = keys(b)
+    bdict = Dict{eltype(b),eltype(inds)}()
+    for (val, ind) in zip(b, inds)
+        get!(bdict, val, ind)
+    end
+    return Union{eltype(inds), Nothing}[
+        get(bdict, i, nothing) for i in a
+    ]
+end
+
+#@ base/array.jl:2993-3002
+function indcopy(sz::Dims, I::Vector)
+    n = length(I)
+    s = sz[n]
+    for i = n+1:length(sz)
+        s *= sz[i]
+    end
+    dst = eltype(I)[_findin(I[i], i < n ? (1:sz[i]) : (1:s)) for i = 1:n]
+    src = eltype(I)[I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))] for i = 1:n]
+    dst, src
+end
+
 #@ base/array.jl:3043-3053
 function filter(f, a::Array{T, N}) where {T, N}
     j = 1
@@ -162,3 +206,38 @@ end
     "Attempted to wrap a MemoryRef of length ", len, " with an Array of size dims=", dims,
     " which is invalid because prod(dims) = ", proddims, " > ", len,
     " so that the array would have more elements than the underlying memory can store.")))
+
+#@ base/array.jl:3277-3281
+@eval @propagate_inbounds function wrap(::Type{Array}, m::MemoryRef{T}, dims::NTuple{N, Integer}) where {T, N}
+    dims = convert(Dims, dims)
+    ref = _wrap(m, dims)
+    $(Expr(:new, :(Array{T, N}), :ref, :dims))
+end
+
+#@ base/array.jl:3283-3287
+@eval @propagate_inbounds function wrap(::Type{Array}, m::Memory{T}, dims::NTuple{N, Integer}) where {T, N}
+    dims = convert(Dims, dims)
+    ref = _wrap(memoryref(m), dims)
+    $(Expr(:new, :(Array{T, N}), :ref, :dims))
+end
+
+#@ base/array.jl:3288-3292
+@eval @propagate_inbounds function wrap(::Type{Array}, m::MemoryRef{T}, l::Integer) where {T}
+    dims = (Int(l),)
+    ref = _wrap(m, dims)
+    $(Expr(:new, :(Array{T, 1}), :ref, :dims))
+end
+
+#@ base/array.jl:3293-3297
+@eval @propagate_inbounds function wrap(::Type{Array}, m::Memory{T}, l::Integer) where {T}
+    dims = (Int(l),)
+    ref = _wrap(memoryref(m), dims)
+    $(Expr(:new, :(Array{T, 1}), :ref, :dims))
+end
+
+#@ base/array.jl:3298-3302
+@eval @propagate_inbounds function wrap(::Type{Array}, m::Memory{T}) where {T}
+    ref = memoryref(m)
+    dims = (length(m),)
+    $(Expr(:new, :(Array{T, 1}), :ref, :dims))
+end

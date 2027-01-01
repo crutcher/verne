@@ -1,6 +1,50 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:1892-1899
+function _insert!(a::Vector{T}, i::Integer, item::T) where T
+    @_noub_meta
+    # Throw convert error before changing the shape of the array
+    _growat!(a, i, 1)
+    # :noub, because _growat! already did bound check
+    @inbounds a[i] = item
+    return a
+end
+
+#@ base/array.jl:1920-1924
+function deleteat!(a::Vector, i::Integer)
+    i isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
+    _deleteat!(a, i, 1)
+    return a
+end
+
+#@ base/array.jl:1926-1935
+function deleteat!(a::Vector, r::AbstractUnitRange{<:Integer})
+    if eltype(r) === Bool
+        return invoke(deleteat!, Tuple{Vector, AbstractVector{Bool}}, a, r)
+    else
+        f = first(r)
+        f isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
+        isempty(r) || _deleteat!(a, f, length(r))
+        return a
+    end
+end
+
+#@ base/array.jl:1966-1966
+deleteat!(a::Vector, inds) = _deleteat!(a, inds)
+
+#@ base/array.jl:1967-1967
+deleteat!(a::Vector, inds::AbstractVector) = _deleteat!(a, to_indices(a, (inds,))[1])
+
+#@ base/array.jl:1969-1969
+struct Nowhere; end
+
+#@ base/array.jl:1970-1970
+push!(::Nowhere, _) = nothing
+
+#@ base/array.jl:1971-1971
+_growend!(::Nowhere, _) = nothing
+
 #@ base/array.jl:1973-1980
 function _push_deleted!(dltd, a::Vector, ind)
     @_propagate_inbounds_meta
@@ -341,48 +385,4 @@ findall(testf::F, A::AbstractArray) where {F<:Function} = findall(testf.(A))
 #@ base/array.jl:2861-2863
 function findall(A)
     collect(first(p) for p in pairs(A) if last(p))
-end
-
-#@ base/array.jl:2866-2877
-function findall(A::AbstractArray{Bool})
-    n = count(A)
-    I = Vector{eltype(keys(A))}(undef, n)
-    cnt = 1
-    for (i,a) in pairs(A)
-        if a
-            I[cnt] = i
-            cnt += 1
-        end
-    end
-    I
-end
-
-#@ base/array.jl:2879-2879
-findall(x::Bool) = x ? [1] : Vector{Int}()
-
-#@ base/array.jl:2880-2880
-findall(testf::Function, x::Number) = testf(x) ? [1] : Vector{Int}()
-
-#@ base/array.jl:2915-2924
-function indexin(a, b::AbstractArray)
-    inds = keys(b)
-    bdict = Dict{eltype(b),eltype(inds)}()
-    for (val, ind) in zip(b, inds)
-        get!(bdict, val, ind)
-    end
-    return Union{eltype(inds), Nothing}[
-        get(bdict, i, nothing) for i in a
-    ]
-end
-
-#@ base/array.jl:2993-3002
-function indcopy(sz::Dims, I::Vector)
-    n = length(I)
-    s = sz[n]
-    for i = n+1:length(sz)
-        s *= sz[i]
-    end
-    dst = eltype(I)[_findin(I[i], i < n ? (1:sz[i]) : (1:s)) for i = 1:n]
-    src = eltype(I)[I[i][_findin(I[i], i < n ? (1:sz[i]) : (1:s))] for i = 1:n]
-    dst, src
 end

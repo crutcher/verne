@@ -1,6 +1,12 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/iterators.jl:1456-1456
+IteratorEltype(::Type{PartitionIterator{T}}) where {T} = IteratorEltype(T)
+
+#@ base/iterators.jl:1457-1457
+IteratorEltype(::Type{PartitionIterator{T}}) where {T<:AbstractArray} = EltypeUnknown()
+
 #@ base/iterators.jl:1458-1458
 IteratorEltype(::Type{PartitionIterator{T}}) where {T<:Vector} = IteratorEltype(T)
 

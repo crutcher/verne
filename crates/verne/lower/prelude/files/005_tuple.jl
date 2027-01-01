@@ -137,10 +137,20 @@ end
 #@ base/tuple.jl:266-266 made 266
 _split_tuple(t::Tuple, n::Int, i::Int = 1) = (t[i:n], t[n + 1:end])
 
+#@ base/tuple.jl:266-266
+@eval _split_tuple(t::Tuple, n::Int, i::Int=1) = ($(Expr(:meta, :aggressive_constprop)); (t[i:n], t[n+1:end]))
+
 #@ base/tuple.jl:268-272 made 268
 function split_rest(t::Tuple, n::Int, i = 1)
     _check_length_split_rest((length(t) - Int(i)) + 1, n)
     return _split_tuple(t, length(t) - n, Int(i))
+end
+
+#@ base/tuple.jl:268-272
+@eval function split_rest(t::Tuple, n::Int, i=1)
+    $(Expr(:meta, :aggressive_constprop))
+    _check_length_split_rest(length(t) - Int(i) + 1, n)
+    return _split_tuple(t, length(t)-n, Int(i))
 end
 
 #@ base/tuple.jl:275-275
@@ -342,19 +352,3 @@ function map(f, t1::Tuple, t2::Tuple, ts::Tuple...)
     anyempty(t1, t2, ts...) && return ()
     (f(heads(t1, t2, ts...)...), map(f, tails(t1, t2, ts...)...)...)
 end
-
-#@ base/tuple.jl:437-444
-function map(f, t1::Any32, t2::Any32, ts::Any32...)
-    n = min(length(t1), length(t2), minimum(length, ts))
-    A = Vector{Any}(undef, n)
-    for i = 1:n
-        A[i] = f(t1[i], t2[i], map(t -> t[i], ts)...)
-    end
-    (A...,)
-end
-
-#@ base/tuple.jl:447-447
-fill_to_length(t::NTuple{N,Any}, val, ::Val{N}) where {N} = t
-
-#@ base/tuple.jl:448-448
-fill_to_length(t::Tuple{}, val, ::Val{1}) = (val,)

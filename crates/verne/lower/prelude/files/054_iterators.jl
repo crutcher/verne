@@ -89,9 +89,15 @@ end
 #@ base/iterators.jl:1217-1217
 @inline _piterate() = ()
 
-#@ base/iterators.jl:1218-1226 signature
-function _piterate(iter1, rest...)
-    Core._unheld_body()
+#@ base/iterators.jl:1218-1226
+@inline function _piterate(iter1, rest...)
+    next = iterate(iter1)
+    next === nothing && return nothing
+    restnext = _piterate(rest...)
+    restnext === nothing && return nothing
+    VS = @default_eltype(iter1)
+    next = Pair{VS, typeof(next[2])}(next[1], next[2])
+    return (next, restnext...)
 end
 
 #@ base/iterators.jl:1227-1232
@@ -295,9 +301,3 @@ eltype(::Type{PartitionIterator{T}}) where {T<:AbstractArray} = AbstractVector{e
 
 #@ base/iterators.jl:1454-1454
 eltype(::Type{PartitionIterator{T}}) where {T<:Vector} = Base.SubArray{eltype(T), 1, T, Tuple{UnitRange{Int}}, true}
-
-#@ base/iterators.jl:1456-1456
-IteratorEltype(::Type{PartitionIterator{T}}) where {T} = IteratorEltype(T)
-
-#@ base/iterators.jl:1457-1457
-IteratorEltype(::Type{PartitionIterator{T}}) where {T<:AbstractArray} = EltypeUnknown()

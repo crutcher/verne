@@ -1,6 +1,59 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:981-990
+function getindex(A::Array, I::AbstractUnitRange{<:Integer})
+    @inline
+    @boundscheck checkbounds(A, I)
+    lI = length(I)
+    X = similar(A, axes(I))
+    if lI > 0
+        copyto!(X, firstindex(X), A, first(I), lI)
+    end
+    return X
+end
+
+#@ base/array.jl:993-993
+getindex(a::Array, r::AbstractUnitRange{Bool}) = getindex(a, to_index(r))
+
+#@ base/array.jl:995-1002
+function getindex(A::Array, c::Colon)
+    lI = length(A)
+    X = similar(A, lI)
+    if lI > 0
+        unsafe_copyto!(X, 1, A, 1, lI)
+    end
+    return X
+end
+
+#@ base/array.jl:1005-1007
+function getindex(A::Array{S}, I::AbstractRange{Int}) where S
+    return S[ A[i] for i in I ]
+end
+
+#@ base/array.jl:1029-1029
+function setindex! end
+
+#@ base/array.jl:1042-1046
+function setindex!(A::Array{T}, x, i1::Int, i2::Int, I::Int...) where {T}
+    @_propagate_inbounds_meta
+    x = x isa T ? x : convert(T, x)::T
+    return _setindex!(A, x, i1, i2, I...)
+end
+
+#@ base/array.jl:1047-1053
+function _setindex!(A::Array{T}, x::T, i1::Int, i2::Int, I::Int...) where {T}
+    @inline
+    @_noub_if_noinbounds_meta
+    @boundscheck checkbounds(A, i1, i2, I...) # generally _to_linear_index requires bounds checking
+    memoryrefset!(memoryrefnew(A.ref, _to_linear_index(A, i1, i2, I...), false), x, :not_atomic, false)
+    return A
+end
+
+#@ base/array.jl:1055-1056
+__safe_setindex!(A::Vector{Any}, @nospecialize(x), i::Int) = (@inline; @_nothrow_noub_meta;
+    memoryrefset!(memoryrefnew(A.ref, i, false), x, :not_atomic, false); return A)
+
 #@ base/array.jl:1063-1075
 function setindex!(A::Array, X::AbstractArray, I::AbstractVector{Int})
     @_propagate_inbounds_meta
@@ -214,42 +267,4 @@ function _growat!(a::Vector, i::Integer, delta::Integer)
         setfield!(a, :ref, newref)
         setfield!(a, :size, (newlen,))
     end
-end
-
-#@ base/array.jl:1273-1290
-function _deletebeg!(a::Vector, delta::Integer)
-    delta = Int(delta)
-    len = length(a)
-    # See comment in _deleteend!
-    if unsigned(delta) > unsigned(len)
-        throw(ArgumentError("_deletebeg! requires delta in 0:length(a)"))
-    end
-    for i in 1:delta
-        @inbounds unsetindex!(a, i)
-    end
-    newlen = len - delta
-    setfield!(a, :size, (newlen,))
-    if newlen != 0 # if newlen==0 we could accidentally index past the memory
-        newref = @inbounds memoryref(a.ref, delta + 1)
-        setfield!(a, :ref, newref)
-    end
-    return
-end
-
-#@ base/array.jl:1291-1306
-function _deleteend!(a::Vector, delta::Integer)
-    delta = Int(delta)
-    len = length(a)
-    # Do the comparison unsigned, to so the compiler knows `len` cannot be negative.
-    # This works because if delta is negative, it will overflow and still trigger.
-    # This enables the compiler to skip the check sometimes.
-    if unsigned(delta) > unsigned(len)
-        throw(ArgumentError("_deleteend! requires delta in 0:length(a)"))
-    end
-    newlen = len - delta
-    for i in newlen+1:len
-        @inbounds unsetindex!(a, i)
-    end
-    setfield!(a, :size, (newlen,))
-    return
 end

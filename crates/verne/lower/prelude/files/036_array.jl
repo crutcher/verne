@@ -1,6 +1,18 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:631-653 made 633
+zeros(dims::DimOrInd...) = zeros(dims)
+
+#@ base/array.jl:631-653 made 634
+(zeros(::Type{T}, dims::DimOrInd...) where T) = zeros(T, dims)
+
+#@ base/array.jl:631-653 made 635
+zeros(dims::Tuple{Vararg{DimOrInd}}) = zeros(Float64, dims)
+
+#@ base/array.jl:631-653 made 636
+(zeros(::Type{T}, dims::NTuple{N, Union{Integer, OneTo}}) where {T, N}) = zeros(T, map(to_dim, dims))
+
 #@ base/array.jl:631-653 made 637
 function zeros(::Type{T}, dims::NTuple{N, Integer}) where {T, N}
     a = Array{T, N}(undef, dims)
@@ -174,17 +186,49 @@ function _iterator_upper_bound(itr)
     throw(nothing)
 end
 
-#@ base/array.jl:833-853 signature
+#@ base/array.jl:833-853
 function collect(itr::Generator)
-    Core._unheld_body()
+    isz = IteratorSize(itr.iter)
+    et = @default_eltype(itr)
+    if isa(isz, SizeUnknown)
+        return grow_to!(Vector{et}(), itr)
+    else
+        shp = _similar_shape(itr, isz)
+        y = iterate(itr)
+        if y === nothing
+            return _array_for_inner(et, isz, shp)
+        end
+        v1, st = y
+        dest = _array_for_inner(typeof(v1), isz, shp)
+        # The typeassert gives inference a helping hand on the element type and dimensionality
+        # (work-around for #28382)
+        et′ = et <: Type ? Type : et
+        RT = !(dest isa AbstractArray) ? Any :
+             isconcretetype(et′) ? AbstractArray{et′, ndims(dest)} : AbstractArray{<:et′, ndims(dest)}
+        collect_to_with_first!(dest, v1, itr, st)::RT
+    end
 end
 
-#@ base/array.jl:855-856 signature
-_collect(c, itr, ::EltypeUnknown, isz::SizeUnknown) = Core._unheld_body()
+#@ base/array.jl:855-856
+_collect(c, itr, ::EltypeUnknown, isz::SizeUnknown) =
+    grow_to!(_similar_for(c, @default_eltype(itr), itr, isz, nothing), itr)
 
-#@ base/array.jl:858-873 signature
+#@ base/array.jl:858-873
 function _collect(c, itr, ::EltypeUnknown, isz::Union{HasLength,HasShape})
-    Core._unheld_body()
+    et = @default_eltype(itr)
+    shp = _similar_shape(itr, isz)
+    y = iterate(itr)
+    if y === nothing
+        return _similar_for(c, et, itr, isz, shp)
+    end
+    v1, st = y
+    dest = _similar_for(c, typeof(v1), itr, isz, shp)
+    # The typeassert gives inference a helping hand on the element type and dimensionality
+    # (work-around for #28382)
+    et′ = et <: Type ? Type : et
+    RT = !(dest isa AbstractArray) ? Any :
+         isconcretetype(et′) ? AbstractArray{et′, ndims(dest)} : AbstractArray{<:et′, ndims(dest)}
+    collect_to_with_first!(dest, v1, itr, st)::RT
 end
 
 #@ base/array.jl:875-879
@@ -279,56 +323,3 @@ function getindex(A::Array, i1::Int, i2::Int, I::Int...)
     @boundscheck checkbounds(A, i1, i2, I...) # generally _to_linear_index requires bounds checking
     return @inbounds A[_to_linear_index(A, i1, i2, I...)]
 end
-
-#@ base/array.jl:981-990
-function getindex(A::Array, I::AbstractUnitRange{<:Integer})
-    @inline
-    @boundscheck checkbounds(A, I)
-    lI = length(I)
-    X = similar(A, axes(I))
-    if lI > 0
-        copyto!(X, firstindex(X), A, first(I), lI)
-    end
-    return X
-end
-
-#@ base/array.jl:993-993
-getindex(a::Array, r::AbstractUnitRange{Bool}) = getindex(a, to_index(r))
-
-#@ base/array.jl:995-1002
-function getindex(A::Array, c::Colon)
-    lI = length(A)
-    X = similar(A, lI)
-    if lI > 0
-        unsafe_copyto!(X, 1, A, 1, lI)
-    end
-    return X
-end
-
-#@ base/array.jl:1005-1007
-function getindex(A::Array{S}, I::AbstractRange{Int}) where S
-    return S[ A[i] for i in I ]
-end
-
-#@ base/array.jl:1029-1029
-function setindex! end
-
-#@ base/array.jl:1042-1046
-function setindex!(A::Array{T}, x, i1::Int, i2::Int, I::Int...) where {T}
-    @_propagate_inbounds_meta
-    x = x isa T ? x : convert(T, x)::T
-    return _setindex!(A, x, i1, i2, I...)
-end
-
-#@ base/array.jl:1047-1053
-function _setindex!(A::Array{T}, x::T, i1::Int, i2::Int, I::Int...) where {T}
-    @inline
-    @_noub_if_noinbounds_meta
-    @boundscheck checkbounds(A, i1, i2, I...) # generally _to_linear_index requires bounds checking
-    memoryrefset!(memoryrefnew(A.ref, _to_linear_index(A, i1, i2, I...), false), x, :not_atomic, false)
-    return A
-end
-
-#@ base/array.jl:1055-1056
-__safe_setindex!(A::Vector{Any}, @nospecialize(x), i::Int) = (@inline; @_nothrow_noub_meta;
-    memoryrefset!(memoryrefnew(A.ref, i, false), x, :not_atomic, false); return A)

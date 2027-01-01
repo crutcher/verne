@@ -1,6 +1,13 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/indices.jl:486-487
+LinearIndices(inds::NTuple{N,Union{<:Integer,AbstractUnitRange{<:Integer}}}) where {N} =
+    LinearIndices(map(_convert2ind, inds))
+
+#@ base/indices.jl:490-490
+_convert2ind(i::Integer) = oneto(i)
+
 #@ base/indices.jl:491-491
 _convert2ind(ind::AbstractUnitRange) = ind
 

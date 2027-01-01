@@ -1,6 +1,19 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/abstractarray.jl:3181-3182
+_sub2ind(inds::Indices{1}, I::Integer...) =
+    throw(ArgumentError("Linear indexing is not defined for one-dimensional arrays"))
+
+#@ base/abstractarray.jl:3183-3183
+_sub2ind(inds::Tuple{OneTo}, I::Integer...) = (@inline; _sub2ind_recurse(inds, 1, 1, I...)) # only OneTo is safe
+
+#@ base/abstractarray.jl:3184-3184
+_sub2ind(inds::Tuple{OneTo}, i::Integer)    = i
+
+#@ base/abstractarray.jl:3186-3186
+_sub2ind_recurse(::Any, L, ind) = ind
+
 #@ base/abstractarray.jl:3187-3190
 function _sub2ind_recurse(::Tuple{}, L, ind, i::Integer, I::Integer...)
     @inline
@@ -295,23 +308,4 @@ function rest(a::AbstractArray{T}, state...) where {T}
     # assume only very few items are taken from the front
     sizehint!(v, length(a))
     return foldl(push!, Iterators.rest(a, state...), init=v)
-end
-
-#@ base/abstractarray.jl:3692-3708
-function _keepat!(a::AbstractVector, inds)
-    local prev
-    i = firstindex(a)
-    for k in inds
-        if @isdefined(prev)
-            prev < k || throw(ArgumentError("indices must be unique and sorted"))
-        end
-        ak = a[k] # must happen even when i==k for bounds checking
-        if i != k
-            @inbounds a[i] = ak # k > i, so a[i] is inbounds
-        end
-        prev = k
-        i = nextind(a, i)
-    end
-    deleteat!(a, i:lastindex(a))
-    return a
 end

@@ -1,6 +1,22 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/tuple.jl:437-444
+function map(f, t1::Any32, t2::Any32, ts::Any32...)
+    n = min(length(t1), length(t2), minimum(length, ts))
+    A = Vector{Any}(undef, n)
+    for i = 1:n
+        A[i] = f(t1[i], t2[i], map(t -> t[i], ts)...)
+    end
+    (A...,)
+end
+
+#@ base/tuple.jl:447-447
+fill_to_length(t::NTuple{N,Any}, val, ::Val{N}) where {N} = t
+
+#@ base/tuple.jl:448-448
+fill_to_length(t::Tuple{}, val, ::Val{1}) = (val,)
+
 #@ base/tuple.jl:449-449
 fill_to_length(t::Tuple{Any}, val, ::Val{2}) = (t..., val)
 

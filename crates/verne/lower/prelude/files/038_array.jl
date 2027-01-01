@@ -1,6 +1,44 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:1273-1290
+function _deletebeg!(a::Vector, delta::Integer)
+    delta = Int(delta)
+    len = length(a)
+    # See comment in _deleteend!
+    if unsigned(delta) > unsigned(len)
+        throw(ArgumentError("_deletebeg! requires delta in 0:length(a)"))
+    end
+    for i in 1:delta
+        @inbounds unsetindex!(a, i)
+    end
+    newlen = len - delta
+    setfield!(a, :size, (newlen,))
+    if newlen != 0 # if newlen==0 we could accidentally index past the memory
+        newref = @inbounds memoryref(a.ref, delta + 1)
+        setfield!(a, :ref, newref)
+    end
+    return
+end
+
+#@ base/array.jl:1291-1306
+function _deleteend!(a::Vector, delta::Integer)
+    delta = Int(delta)
+    len = length(a)
+    # Do the comparison unsigned, to so the compiler knows `len` cannot be negative.
+    # This works because if delta is negative, it will overflow and still trigger.
+    # This enables the compiler to skip the check sometimes.
+    if unsigned(delta) > unsigned(len)
+        throw(ArgumentError("_deleteend! requires delta in 0:length(a)"))
+    end
+    newlen = len - delta
+    for i in newlen+1:len
+        @inbounds unsetindex!(a, i)
+    end
+    setfield!(a, :size, (newlen,))
+    return
+end
+
 #@ base/array.jl:1307-1322
 function _deleteat!(a::Vector, i::Integer, delta::Integer)
     i = Int(i)
@@ -311,47 +349,3 @@ function insert!(a::Vector{T}, i::Integer, item) where T
     item = item isa T ? item : convert(T, item)::T
     return _insert!(a, i, item)
 end
-
-#@ base/array.jl:1892-1899
-function _insert!(a::Vector{T}, i::Integer, item::T) where T
-    @_noub_meta
-    # Throw convert error before changing the shape of the array
-    _growat!(a, i, 1)
-    # :noub, because _growat! already did bound check
-    @inbounds a[i] = item
-    return a
-end
-
-#@ base/array.jl:1920-1924
-function deleteat!(a::Vector, i::Integer)
-    i isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
-    _deleteat!(a, i, 1)
-    return a
-end
-
-#@ base/array.jl:1926-1935
-function deleteat!(a::Vector, r::AbstractUnitRange{<:Integer})
-    if eltype(r) === Bool
-        return invoke(deleteat!, Tuple{Vector, AbstractVector{Bool}}, a, r)
-    else
-        f = first(r)
-        f isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
-        isempty(r) || _deleteat!(a, f, length(r))
-        return a
-    end
-end
-
-#@ base/array.jl:1966-1966
-deleteat!(a::Vector, inds) = _deleteat!(a, inds)
-
-#@ base/array.jl:1967-1967
-deleteat!(a::Vector, inds::AbstractVector) = _deleteat!(a, to_indices(a, (inds,))[1])
-
-#@ base/array.jl:1969-1969
-struct Nowhere; end
-
-#@ base/array.jl:1970-1970
-push!(::Nowhere, _) = nothing
-
-#@ base/array.jl:1971-1971
-_growend!(::Nowhere, _) = nothing
