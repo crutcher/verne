@@ -9,6 +9,11 @@ The lowering tests check the shapes of desugared trees, generated names, closure
 and the IR of Julia programs. They compare the lowered run with the tree evaluator
 on generated programs, including the bytes printed.
 
+`module_free_tests.rt` checks the premises of eval's `lemmas/Unread.antt` for a real
+run (#4386): `f(a, b) = a + b; println(f(1, 2))` from Base's process never binds Main's
+`+`. It compares the outcomes and the output of the run without the bodies that read a
+module, not the whole process.
+
 ## Running it
 
 Run `bazel test //crates/verne/lower/tests:lower_tests_test`. The runner names the failing
