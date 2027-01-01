@@ -995,7 +995,7 @@ Without an element to look at, Julia takes the type that inference expects
 ([empty](julia:base/broadcast.jl#L961)). Its documentation says that such a guess can change at any time
 ([\`promote_op\`](julia:base/promotion.jl#L537)). With \`--compile=min\`, the same Julia prints
 \`Core.TypeEgal{Int64}\`.`,
-        refused: { code: "R2500", liftedBy: [2061, 2093] },
+        refused: { liftedBy: [2061, 2093] },
       },
       {
         slug: "parameter_without_value",
@@ -1434,7 +1434,7 @@ end`,
 [\`map\`](julia:base/abstractarray.jl#L3490) applies its first argument to each element.
 A [constructor](julia:doc/src/manual/conversion-and-promotion.md#L148) can return an integer here.
 Julia builds an integer array and then [insists](julia:base/array.jl#L865) that it hold instances of \`A\`.`,
-        refused: { code: "R2500", liftedBy: [101] },
+        refused: { code: "R1017", liftedBy: [101] },
       },
       {
         slug: "sum_real_inputs",
@@ -1452,7 +1452,7 @@ println(only(sum(f, [1;;]; dims=1)))`,
 The [sum](julia:base/reducedim.jl#L489) is over the values of \`f\` at the elements of the array.
 There's only a 1. Julia tries \`f(0)\` to start the sum and the result becomes \`missing\`.
 A neutral element for addition needn't even be a legal input to \`f\`.`,
-        refused: { code: "R2500", liftedBy: [101] },
+        refused: { liftedBy: [101] },
       },
       {
         slug: "membership_equality",

@@ -1,0 +1,647 @@
+//! The bytes of a stored process: each type's writer puts what `stored`'s reader of that type (`stored/src/read.rt`) takes. Nothing
+//! here is trusted: that the readers give the process back is proved of the bytes (`stored/lemmas`).
+
+use base::values::{OpenKind, TyRef, Value};
+use dispatch::{Entry, Range};
+use eval::process::{Cell, Global, Image, PartKind, Partition, Seal, Space, UserModule};
+use ir::{Foreign, Module, Operand, Rhs, Stmt, Target};
+use types::gstore::{GArg, GNode};
+use types::structs::TypeName;
+use types::{Decl, Node, Param};
+use xir::{Facts, XCode, XStmt};
+
+use crate::printed::Out;
+
+/// A value that a stored process can hold.
+pub trait Stored {
+    fn store(&self, o: &mut Out);
+}
+
+/// Eight bytes, the lowest first.
+fn eight(o: &mut Out, n: u64) {
+    let mut i = 0;
+    while i < 8 {
+        o.byte((n >> (8 * i)) as u8);
+        i += 1;
+    }
+}
+
+/// A byte is itself, so that a text's bytes follow its length.
+impl Stored for u8 {
+    fn store(&self, o: &mut Out) {
+        o.byte(*self);
+    }
+}
+
+impl Stored for u64 {
+    fn store(&self, o: &mut Out) {
+        if *self < 255 {
+            o.byte(*self as u8);
+        } else {
+            o.byte(255);
+            eight(o, *self);
+        }
+    }
+}
+
+macro_rules! words {
+    ($($ty:ident)*) => {$(
+        impl Stored for $ty {
+            fn store(&self, o: &mut Out) {
+                (*self as u64).store(o);
+            }
+        }
+    )*};
+}
+
+words! { u16 u32 usize }
+
+impl Stored for f64 {
+    fn store(&self, o: &mut Out) {
+        eight(o, self.to_bits());
+    }
+}
+
+impl Stored for bool {
+    fn store(&self, o: &mut Out) {
+        o.byte(*self as u8);
+    }
+}
+
+impl<T: Stored> Stored for Vec<T> {
+    fn store(&self, o: &mut Out) {
+        self.len().store(o);
+        for x in self {
+            x.store(o);
+        }
+    }
+}
+
+impl<T: Stored> Stored for Option<T> {
+    fn store(&self, o: &mut Out) {
+        match self {
+            None => o.byte(0),
+            Some(x) => {
+                o.byte(1);
+                x.store(o);
+            }
+        }
+    }
+}
+
+impl<T: Stored> Stored for Box<T> {
+    fn store(&self, o: &mut Out) {
+        (**self).store(o);
+    }
+}
+
+impl<A: Stored, B: Stored> Stored for (A, B) {
+    fn store(&self, o: &mut Out) {
+        self.0.store(o);
+        self.1.store(o);
+    }
+}
+
+impl<A: Stored, B: Stored, C: Stored> Stored for (A, B, C) {
+    fn store(&self, o: &mut Out) {
+        self.0.store(o);
+        self.1.store(o);
+        self.2.store(o);
+    }
+}
+
+/// Base's bodies have no facts, and a reader gives none.
+impl Stored for Facts {
+    fn store(&self, o: &mut Out) {
+        if self.effects.is_some() | self.tail_position.is_some() | self.defined_slots.is_some() {
+            o.miss("xir::Facts with a fact");
+        }
+    }
+}
+
+/// A struct is its fields, in order.
+macro_rules! stored {
+    ($($ty:ident { $($field:ident),* })*) => {$(
+        impl Stored for $ty {
+            fn store(&self, o: &mut Out) {
+                $( self.$field.store(o); )*
+            }
+        }
+    )*};
+}
+
+stored! {
+    Range { first, last }
+    Entry { sig, method, live }
+    Decl { name, sup, flags, size, fields, ftypes, wrapper, params, name_module, name_init, ninit, qual }
+    TypeName { name, vars, bounds, sup, mutable, fields, ftypes, abs, qual, home, open, own }
+    Partition { live, kind }
+    Global { name, part, older, cell }
+    Cell { decl, name, fields }
+    Space { publics, users }
+    UserModule { name, parent, full, shown, globals, bare, space }
+    Seal { name, version, decls, names }
+    Foreign { entry, conv, effects, gc_safe, nreq, nargs }
+    XCode { code, slotnames, nargs, isva, site, facts }
+}
+
+impl Stored for Image {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Image::Base => o.byte(0),
+        }
+    }
+}
+
+impl Stored for OpenKind {
+    fn store(&self, o: &mut Out) {
+        match self {
+            OpenKind::Var => o.byte(0),
+            OpenKind::Data => o.byte(1),
+            OpenKind::Union => o.byte(2),
+            OpenKind::TypeEq => o.byte(3),
+            OpenKind::All => o.byte(4),
+            OpenKind::AllEq(a) => {
+                o.byte(5);
+                a.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for TyRef {
+    fn store(&self, o: &mut Out) {
+        match self {
+            TyRef::TyA(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+            TyRef::TyG(a, c, e) => {
+                o.byte(1);
+                a.store(o);
+                c.store(o);
+                e.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for Value {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Value::Nothing => o.byte(0),
+            Value::Undef => o.byte(1),
+            Value::Int(a) => {
+                o.byte(2);
+                a.store(o);
+            }
+            Value::Float(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+            Value::Bool(a) => {
+                o.byte(4);
+                a.store(o);
+            }
+            Value::Tuple(a) => {
+                o.byte(5);
+                a.store(o);
+            }
+            Value::Range(a, c) => {
+                o.byte(6);
+                a.store(o);
+                c.store(o);
+            }
+            Value::Function(a, c) => {
+                o.byte(7);
+                a.store(o);
+                c.store(o);
+            }
+            Value::Type(a, c) => {
+                o.byte(8);
+                a.store(o);
+                c.store(o);
+            }
+            Value::Instance(a, c, e) => {
+                o.byte(9);
+                a.store(o);
+                c.store(o);
+                e.store(o);
+            }
+            Value::Symbol(a) => {
+                o.byte(10);
+                a.store(o);
+            }
+            Value::Ref(a, c, e) => {
+                o.byte(11);
+                a.store(o);
+                c.store(o);
+                e.store(o);
+            }
+            Value::Str(a) => {
+                o.byte(12);
+                a.store(o);
+            }
+            Value::Char(a) => {
+                o.byte(13);
+                a.store(o);
+            }
+            Value::UInt8(a) => {
+                o.byte(14);
+                a.store(o);
+            }
+            Value::Int8(a) => {
+                o.byte(15);
+                a.store(o);
+            }
+            Value::UInt16(a) => {
+                o.byte(16);
+                a.store(o);
+            }
+            Value::Int16(a) => {
+                o.byte(17);
+                a.store(o);
+            }
+            Value::UInt32(a) => {
+                o.byte(18);
+                a.store(o);
+            }
+            Value::Int32(a) => {
+                o.byte(19);
+                a.store(o);
+            }
+            Value::UInt64(a) => {
+                o.byte(20);
+                a.store(o);
+            }
+            Value::Int128(a, c) => {
+                o.byte(21);
+                a.store(o);
+                c.store(o);
+            }
+            Value::UInt128(a, c) => {
+                o.byte(22);
+                a.store(o);
+                c.store(o);
+            }
+            Value::Module(a, c) => {
+                o.byte(23);
+                a.store(o);
+                c.store(o);
+            }
+            Value::Ptr(a, c, e) => {
+                o.byte(24);
+                a.store(o);
+                c.store(o);
+                e.store(o);
+            }
+            _ => o.miss("Value"),
+        }
+    }
+}
+
+impl Stored for Node {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Node::Any => o.byte(0),
+            Node::Bottom => o.byte(1),
+            Node::Nominal(a) => {
+                o.byte(2);
+                a.store(o);
+            }
+            Node::Union(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+            Node::Tuple(a) => {
+                o.byte(4);
+                a.store(o);
+            }
+            Node::Vararg(a, c) => {
+                o.byte(5);
+                a.store(o);
+                c.store(o);
+            }
+            Node::TypeOf(a) => {
+                o.byte(6);
+                a.store(o);
+            }
+            Node::TypeEgal(a, c) => {
+                o.byte(7);
+                a.store(o);
+                c.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for Param {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Param::Declared(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+            Param::Ty(a) => {
+                o.byte(1);
+                a.store(o);
+            }
+            Param::IntValue(a) => {
+                o.byte(2);
+                a.store(o);
+            }
+            Param::BoolValue(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+            Param::SymValue(a) => {
+                o.byte(4);
+                a.store(o);
+            }
+            Param::Syms(a) => {
+                o.byte(5);
+                a.store(o);
+            }
+            Param::Bits(a, c) => {
+                o.byte(6);
+                a.store(o);
+                c.store(o);
+            }
+            Param::ModuleValue(a, c) => {
+                o.byte(7);
+                a.store(o);
+                c.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for GArg {
+    fn store(&self, o: &mut Out) {
+        match self {
+            GArg::GTy(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+            GArg::GInt(a) => {
+                o.byte(1);
+                a.store(o);
+            }
+            GArg::GBool(a) => {
+                o.byte(2);
+                a.store(o);
+            }
+            GArg::GSym(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+            GArg::GSyms(a) => {
+                o.byte(4);
+                a.store(o);
+            }
+            GArg::GBits(a, c) => {
+                o.byte(5);
+                a.store(o);
+                c.store(o);
+            }
+            GArg::GModule(a, c) => {
+                o.byte(6);
+                a.store(o);
+                c.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for GNode {
+    fn store(&self, o: &mut Out) {
+        match self {
+            GNode::Closed(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+            GNode::App(a, c) => {
+                o.byte(1);
+                a.store(o);
+                c.store(o);
+            }
+            GNode::BVar(a) => {
+                o.byte(2);
+                a.store(o);
+            }
+            GNode::Free(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+            GNode::All(a, c, e, f) => {
+                o.byte(4);
+                a.store(o);
+                c.store(o);
+                e.store(o);
+                f.store(o);
+            }
+            GNode::GUnion(a) => {
+                o.byte(5);
+                a.store(o);
+            }
+            GNode::GTuple(a) => {
+                o.byte(6);
+                a.store(o);
+            }
+            GNode::GVararg(a, c) => {
+                o.byte(7);
+                a.store(o);
+                c.store(o);
+            }
+            GNode::GTypeOf(a) => {
+                o.byte(8);
+                a.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for PartKind {
+    fn store(&self, o: &mut Out) {
+        match self {
+            PartKind::Declared => o.byte(0),
+            PartKind::Constant(a) => {
+                o.byte(1);
+                a.store(o);
+            }
+            PartKind::Imported(a, c, e, f) => {
+                o.byte(2);
+                a.store(o);
+                c.store(o);
+                e.store(o);
+                f.store(o);
+            }
+            PartKind::Typed(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for Module {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Module::Main => o.byte(0),
+            Module::Base => o.byte(1),
+            Module::Core => o.byte(2),
+            Module::User(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for Operand {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Operand::Slot(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+            Operand::Ssa(a) => {
+                o.byte(1);
+                a.store(o);
+            }
+            Operand::Global(a, c) => {
+                o.byte(2);
+                a.store(o);
+                c.store(o);
+            }
+            Operand::Literal(a) => {
+                o.byte(3);
+                a.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for Target {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Target::ToSlot(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+            Target::ToGlobal(a, c) => {
+                o.byte(1);
+                a.store(o);
+                c.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for Rhs {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Rhs::Call(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+            Rhs::Atom(a) => {
+                o.byte(1);
+                a.store(o);
+            }
+        }
+    }
+}
+
+impl Stored for Stmt {
+    fn store(&self, o: &mut Out) {
+        match self {
+            Stmt::Unreachable => o.byte(0),
+            Stmt::Call(a) => {
+                o.byte(1);
+                a.store(o);
+            }
+            Stmt::Atom(a) => {
+                o.byte(2);
+                a.store(o);
+            }
+            Stmt::Assign(a, c) => {
+                o.byte(3);
+                a.store(o);
+                c.store(o);
+            }
+            Stmt::Goto(a) => {
+                o.byte(4);
+                a.store(o);
+            }
+            Stmt::GotoIfNot(a, c) => {
+                o.byte(5);
+                a.store(o);
+                c.store(o);
+            }
+            Stmt::Ret(a) => {
+                o.byte(6);
+                a.store(o);
+            }
+            Stmt::Newvar(a) => {
+                o.byte(7);
+                a.store(o);
+            }
+            Stmt::Isdefined(a) => {
+                o.byte(8);
+                a.store(o);
+            }
+            Stmt::DefineMethod(a, c, e, f) => {
+                o.byte(9);
+                a.store(o);
+                c.store(o);
+                e.store(o);
+                f.store(o);
+            }
+            Stmt::LatestWorld => o.byte(10),
+            Stmt::NewStruct(a) => {
+                o.byte(11);
+                a.store(o);
+            }
+            Stmt::ForeignCall(a, c) => {
+                o.byte(12);
+                a.store(o);
+                c.store(o);
+            }
+            Stmt::ForeignGlobal(a, c) => {
+                o.byte(13);
+                a.store(o);
+                c.store(o);
+            }
+            Stmt::StaticParam(a) => {
+                o.byte(14);
+                a.store(o);
+            }
+            Stmt::Enter(a) => {
+                o.byte(15);
+                a.store(o);
+            }
+            Stmt::Leave(a) => {
+                o.byte(16);
+                a.store(o);
+            }
+            Stmt::PopException(a) => {
+                o.byte(17);
+                a.store(o);
+            }
+            Stmt::TheException => o.byte(18),
+            _ => o.miss("Stmt"),
+        }
+    }
+}
+
+impl Stored for XStmt {
+    fn store(&self, o: &mut Out) {
+        match self {
+            XStmt::Julia(a) => {
+                o.byte(0);
+                a.store(o);
+            }
+        }
+    }
+}

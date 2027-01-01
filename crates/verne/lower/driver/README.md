@@ -12,9 +12,9 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   names it warns about, and `E:` its lowering error (`both:x` for E1, `enclosing:x` for E2, `-` for
   none), each sorted; on an error, the error alone, as Julia stops there. A source that doesn't
   desugar prints `bad`.
-- `run T`: the program `T` (in hex) run through lowering from Base's process, as the `verne` binary runs
-  it (`lower::base_source::base_process`, the small prelude run as Base's, #2748; `lower::run::
-  run_program_from_with`), so a call a builtin defers reaches rc1's method. Its foreign calls (`ccall`)
+- `run T`: the program `T` (in hex) run through lowering from Base's process (`lower::base_source::base_process`,
+  the small prelude run as Base's, #2748; the `verne` binary reads the same process from `stored`'s bytes) by
+  `lower::run::run_program_from_with`, so a call a builtin defers reaches rc1's method. Its foreign calls (`ccall`)
   are answered by the binding of the platform the reference profile names
   (`semantics::profile::reference().platform`, `platform::Reference`, ADR 0010, #2481), with the
   in-memory host part, as conformance and the binary answer them. Building that process costs

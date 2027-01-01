@@ -15,6 +15,8 @@ use types::structs::TypeName;
 use types::{Decl, Node, Param};
 use xir::{Facts, XCode, XStmt};
 
+use crate::stored::Stored;
+
 /// The text so far, and the first constructor that couldn't be printed.
 #[derive(Drop)]
 pub struct Out {
@@ -37,8 +39,12 @@ impl Out {
         self.put(&Nat::from_u64(n).to_text(10));
     }
 
+    pub fn byte(&mut self, b: u8) {
+        self.text.push(b);
+    }
+
     /// `name` has no line in this file.
-    fn miss(&mut self, name: &'static str) {
+    pub fn miss(&mut self, name: &'static str) {
         if self.missing.is_none() {
             self.missing = Some(name);
         }
@@ -96,7 +102,7 @@ records! {
     Range { first, last }
     Entry { sig, method, live }
     Decl { name, sup, flags, size, fields, ftypes, wrapper, params, name_module, name_init, ninit, qual }
-    TypeName { name, vars, bounds, sup, mutable, fields, ftypes, home }
+    TypeName { name, vars, bounds, sup, mutable, fields, ftypes, abs, qual, home, open, own }
     Partition { live, kind }
     Global { name, part, older, cell }
     Cell { decl, name, fields }
@@ -108,8 +114,19 @@ records! {
     Foreign { entry, conv, effects, gc_safe, nreq, nargs }
 }
 
-/// How many elements of a process's long list one part has.
+/// How many elements of a process's long list one part has, and how many stored bytes end it sooner: a constant that a spec names
+/// has at most 10,000.
 const PART: usize = 32;
+const BYTES: usize = 4000;
+
+/// One of the process's lists: its name, the reader of a part of it (`stored/src/read.rt`), its elements' type there, and its parts.
+#[derive(Drop)]
+pub struct Field {
+    pub name: &'static [u8],
+    pub reader: &'static [u8],
+    pub of: &'static [u8],
+    pub parts: Vec<usize>,
+}
 
 /// The parts of the processes printed so far (#4424). Two processes of `PreludeRuns` differ by what one group of files adds, so a
 /// long list is printed in parts of `PART` elements. A part with the text of an earlier one is that one, by its name.
@@ -119,11 +136,15 @@ pub struct Parts {
     texts: Vec<Vec<u8>>,
     /// The parts below this one stand in `PreludeRuns`, `ps`.
     imported: usize,
+    /// Each part's stored bytes (`crate::stored`).
+    pub bytes: Vec<Vec<u8>>,
+    /// The last process's lists.
+    pub fields: Vec<Field>,
 }
 
 impl Parts {
     pub fn new() -> Parts {
-        Parts { texts: Vec::new(), imported: 0 }
+        Parts { texts: Vec::new(), imported: 0, bytes: Vec::new(), fields: Vec::new() }
     }
 
     /// From here on, the parts so far are `PreludeRuns`'.
@@ -131,13 +152,15 @@ impl Parts {
         self.imported = self.texts.len();
     }
 
-    fn name(&self, o: &mut Out, i: usize) {
-        o.put(if i < self.imported { b"ps.part" } else { b"part" });
+    /// `partI`, from a module that holds the parts since the last `import`, or from one that calls it `pp`.
+    pub fn name(&self, o: &mut Out, i: usize, inside: bool) {
+        o.put(if i < self.imported { b"ps.part" } else if inside { b"part" } else { b"pp.part" });
         o.number(i as u64);
     }
 
     /// Writes `xs`, a list of `ty`s, to `o` as its parts appended, and the parts that are new as definitions to `defs`.
-    fn list<T: Printed>(&mut self, defs: &mut Out, o: &mut Out, ty: &[u8], xs: &Vec<T>) {
+    fn list<T: Printed + Stored>(&mut self, defs: &mut Out, o: &mut Out, field: (&'static [u8], &'static [u8], &'static [u8]), ty: &[u8], xs: &Vec<T>) {
+        let mut parts: Vec<usize> = Vec::new();
         let mut at: usize = 0;
         let mut open: usize = 0;
         while at < xs.len() {
@@ -146,14 +169,19 @@ impl Parts {
             one.put(ty);
             let typed = one.text.len();
             one.put(b"(");
-            let end = if xs.len() - at > PART { at + PART } else { xs.len() };
-            while at < end {
+            let mut items = Out::new();
+            let from = at;
+            while (at < xs.len()) && (at - from < PART) && (items.text.len() < BYTES) {
                 xs[at].print(&mut one);
                 one.put(b" \xe2\x88\xb7 ");
+                xs[at].store(&mut items);
                 at += 1;
             }
             one.put(b"[])");
             if let Some(name) = one.missing {
+                defs.miss(name);
+            }
+            if let Some(name) = items.missing {
                 defs.miss(name);
             }
             let mut i: usize = 0;
@@ -170,9 +198,14 @@ impl Parts {
                 defs.put(&one.text[typed..]);
                 defs.put(b"\n");
                 self.texts.push(one.text);
+                let mut bytes = Out::new();
+                (at - from).store(&mut bytes);
+                bytes.text.append(&mut items.text);
+                self.bytes.push(bytes.text);
             }
+            parts.push(i);
             o.put(b"(");
-            self.name(o, i);
+            self.name(o, i, true);
             o.put(b" ++ ");
             open += 1;
         }
@@ -181,56 +214,62 @@ impl Parts {
             o.put(b")");
             open -= 1;
         }
+        self.fields.push(Field { name: field.0, reader: field.1, of: field.2, parts });
     }
 
     /// The process as a term: its new parts go to `defs` as definitions, which have to stand before it.
     pub fn process(&mut self, defs: &mut Out, p: &Process) -> Out {
+        self.fields = Vec::new();
         let mut o = Out::new();
         let s = &p.store;
         let d = &s.defs;
         o.put(b"record {store = record {globals = ");
-        self.list(defs, &mut o, b"pr.Global", &s.globals);
+        self.list(defs, &mut o, (b"globals", b"list_global", b"Global"), b"pr.Global", &s.globals);
         o.put(b"; base_globals = ");
-        self.list(defs, &mut o, b"pr.Global", &s.base_globals);
+        self.list(defs, &mut o, (b"base_globals", b"list_global", b"Global"), b"pr.Global", &s.base_globals);
         o.put(b"; modules = ");
-        s.modules.print(&mut o);
+        self.list(defs, &mut o, (b"modules", b"list_user_module", b"UserModule"), b"pr.UserModule", &s.modules);
         o.put(b"; defs = record {store = ");
-        self.list(defs, &mut o, b"t.Node", &d.store);
+        self.list(defs, &mut o, (b"nodes", b"list_node", b"Node"), b"t.Node", &d.store);
         o.put(b"; decls = ");
-        self.list(defs, &mut o, b"t.Decl", &d.decls);
+        self.list(defs, &mut o, (b"decls", b"list_decl", b"Decl"), b"t.Decl", &d.decls);
         o.put(b"; table = ");
-        self.list(defs, &mut o, b"dt.Entry", &d.table);
+        self.list(defs, &mut o, (b"table", b"list_entry", b"Entry"), b"dt.Entry", &d.table);
         o.put(b"; g = ");
-        self.list(defs, &mut o, b"t.gstore-GNode", &d.g);
+        self.list(defs, &mut o, (b"open_nodes", b"list_gnode", b"GNode"), b"t.gstore-GNode", &d.g);
         o.put(b"; tvars = ");
-        self.list(defs, &mut o, b"(List \xe2\x84\x95 \xc3\x97 \xe2\x84\x95 \xc3\x97 \xe2\x84\x95)", &d.tvars);
+        self.list(defs, &mut o, (b"tvars", b"list_text_u32_u32", b"(Vec<u8>, u32, u32)"), b"(List \xe2\x84\x95 \xc3\x97 \xe2\x84\x95 \xc3\x97 \xe2\x84\x95)", &d.tvars);
         o.put(b"; names = ");
-        d.names.print(&mut o);
+        self.list(defs, &mut o, (b"names", b"list_type_name", b"TypeName"), b"t.structs-TypeName", &d.names);
         o.put(b"; wrappers = ");
-        d.wrappers.print(&mut o);
+        self.list(defs, &mut o, (b"wrappers", b"list_u32", b"u32"), b"\xe2\x84\x95", &d.wrappers);
         o.put(b"; consts = ");
-        self.list(defs, &mut o, b"(\xe2\x84\x95 \xc3\x97 List \xe2\x84\x95)", &d.consts);
+        self.list(defs, &mut o, (b"consts", b"list_u32_text", b"(u32, Vec<u8>)"), b"(\xe2\x84\x95 \xc3\x97 List \xe2\x84\x95)", &d.consts);
         o.put(b"}; version = ");
         s.version.print(&mut o);
         o.put(b"; seals = ");
-        s.seals.print(&mut o);
+        self.list(defs, &mut o, (b"seals", b"list_seal", b"Seal"), b"pr.Seal", &s.seals);
         o.put(b"; bodies = ");
         match &s.bodies {
             None => o.put(b"none"),
             Some(bodies) => {
                 o.put(b"(some ");
-                self.list(defs, &mut o, b"x.XCode", bodies);
+                self.list(defs, &mut o, (b"bodies", b"list_xcode", b"XCode"), b"x.XCode", bodies);
                 o.put(b")");
             }
         }
         o.put(b"; heap = ");
-        s.heap.print(&mut o);
+        self.list(defs, &mut o, (b"heap", b"list_cell", b"Cell"), b"pr.Cell", &s.heap);
         o.put(b"; naming = ");
-        s.naming.print(&mut o);
+        o.put(b"record {counter = ");
+        s.naming.counter.print(&mut o);
+        o.put(b"; reserved = ");
+        self.list(defs, &mut o, (b"reserved", b"list_text", b"Vec<u8>"), b"(List \xe2\x84\x95)", &s.naming.reserved);
+        o.put(b"}");
         o.put(b"; space = record {publics = ");
-        self.list(defs, &mut o, b"(List \xe2\x84\x95 \xc3\x97 Bool)", &s.space.publics);
+        self.list(defs, &mut o, (b"publics", b"list_text_bool", b"(Vec<u8>, bool)"), b"(List \xe2\x84\x95 \xc3\x97 Bool)", &s.space.publics);
         o.put(b"; users = ");
-        s.space.users.print(&mut o);
+        self.list(defs, &mut o, (b"users", b"list_u32", b"u32"), b"\xe2\x84\x95", &s.space.users);
         o.put(b"}}; trace = []; current = ");
         p.current.print(&mut o);
         o.put(b"}");
