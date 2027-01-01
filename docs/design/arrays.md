@@ -459,7 +459,7 @@ Each is used by more than one layer here, and several by the collections survey.
 
 | Step | Needs from M9 (#28) | Does not need |
 |---|---|---|
-| `Array`, `Memory` and the range types as names; `Vector{Any}` and `Vector{Int64}` as closed instances that print as Julia prints them | builtin concrete parametric names (the mechanism of #2041, itself blocked by #1702); alias printing (#1225) | `where`, `TypeVar`, `new{T}` |
+| `Array`, `Memory` and the range types as names; `Vector{Any}` and `Vector{Int64}` as closed instances that print as Julia prints them | builtin concrete parametric names (the mechanism of #2041); alias printing (#1225) | `where`, `TypeVar`, `new{T}` |
 | `Vector{Any}` values (layer 4) | the above | anything else: the element type is fixed |
 | `Vector{T}` for a concrete or union `T` given at run time: `T[…]`, `Vector{T}(undef, n)`, `[1, 2.0]` (layer 5) | `apply_type` on a builtin parametric name at run time (#1236's open `apply_type`), and `typeof`/`isa` of parametric values (#1238) | `where` methods |
 | A program's method on `f(v::Vector{Int})` | subtyping of closed instances, which exists | — |
