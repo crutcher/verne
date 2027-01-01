@@ -1,0 +1,348 @@
+-- Binary search in a range (#4423): `search-program`, right for fewer than 2^62 elements, and `wrong`, where it isn't.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Nat use pow-suc, pow-zero
+from std.Bool use Bool, false, true, not, cond, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, bool, bounds_error, int, ok, range
+use Rattle.base.specs.Int64 as i
+from Rattle.ir.specs use literal, global, ssa, main, base
+use Rattle.eval.specs.Builtins as b
+from Rattle.facts.specs.Lemmas.State use done
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Store use Version, bodies_of
+from Rattle.eval.specs.EvalIr use Answers, Machine, Result, TraceEntry, prog_bodies, read_in
+from Rattle.eval.specs.Process use Cell, Process, Store
+from Rattle.eval.specs.Terminates use run_body
+use Rattle.lower.specs.Lemmas.Calls as cl
+use Rattle.lower.specs.Lemmas.Drive as dr
+use Rattle.lower.specs.Lemmas.FromSource as fs
+from Rattle.lower.specs.Lemmas.Opened use parsing, running
+use Rattle.lower.specs.Lemmas.Operators as op
+use Rattle.lower.specs.Lemmas.Rounds as rd
+use Rattle.prelude_laws.specs.Lemmas.Builtins as bu
+use Rattle.prelude_laws.specs.Lemmas.ParsedPrelude as pp
+use Rattle.prelude_laws.specs.Lemmas.Program as pg
+use Rattle.prelude_laws.specs.Lemmas.Straight as st
+
+abbrev pub src : List ℕ
+src = bytes "function search(v, x)\n" ++
+  bytes "    lo = 1\n" ++
+  bytes "    hi = length(v)\n" ++
+  bytes "    while lo <= hi\n" ++
+  bytes "        mid = (lo + hi) ÷ 2\n" ++
+  bytes "        y = v[mid]\n" ++
+  bytes "        y == x && return mid\n" ++
+  bytes "        if y < x\n" ++
+  bytes "            lo = mid + 1\n" ++
+  bytes "        else\n" ++
+  bytes "            hi = mid - 1\n" ++
+  bytes "        end\n" ++
+  bytes "    end\n" ++
+  bytes "    return 0\n" ++
+  bytes "end\n"
+
+-- ---- Numbers
+
+pub length-is : (a z n : ℕ) → a + n ≡ suc z → z < 2 ^ 63 → n < 2 ^ 63 → b.range_length a z ≡ n
+length-is a z n h zl nl = grind (h, zl, nl)
+
+pub place-is : (a z n k : ℕ) → a + n ≡ suc z → z < 2 ^ 63 → n < 2 ^ 63 → 0 < k → k ≤ n → b.range_at a z k ≡ done (int (a + k - 1))
+place-is a z n k h zl nl kp kn = grind (h, zl, nl, kp, kn)
+
+-- Where `x` stands in the range from `a` to `z`, from 1 on, or 0 if it isn't in it.
+abbrev pub place : ℕ → ℕ → ℕ → ℕ
+place a z x = cond (ltb x a || ltb z x) 0 (suc x - a)
+
+-- ---- What a round leaves
+
+-- Where `x` can still be: from `lo` to `hi`, if it is in the range at all.
+abbrev pub Near : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Near a z x lo hi = a ≤ x → x ≤ z → (a + lo ≤ suc x) × (suc x ≤ a + hi)
+
+pub beyond : (lo hi : ℕ) → lo < 2 ^ 63 → hi < 2 ^ 63 → i.less hi lo ≡ true → hi < lo
+beyond lo hi l h e = grind (l, h, e)
+pub within : (lo hi : ℕ) → lo < 2 ^ 63 → hi < 2 ^ 63 → i.less hi lo ≡ false → lo ≤ hi
+within lo hi l h e = grind (l, h, e)
+pub nowhere : (a z x lo hi : ℕ) → hi < lo → Near a z x lo hi → place a z x ≡ 0
+nowhere a z x lo hi h w = by (ltb x a) refl (ltb z x) refl
+  where
+    by : (u : Bool) → ltb x a ≡ u → (v : Bool) → ltb z x ≡ v → cond (u || v) 0 (suc x - a) ≡ 0
+    by true p v q = refl
+    by false p true q = refl
+    by false p false q = let y = w (grind (p)) (grind (q)) in absurd (omega (h, y.0, y.1))
+pub just-there : (a z n x m : ℕ) → a + n ≡ suc z → 1 ≤ m → m ≤ n → a + m - 1 ≡ x → place a z x ≡ m
+just-there a z n x m h l u e = by (ltb x a) refl (ltb z x) refl
+  where
+    by : (u : Bool) → ltb x a ≡ u → (v : Bool) → ltb z x ≡ v → cond (u || v) 0 (suc x - a) ≡ m
+    by true p v q = absurd (grind (p, e, l))
+    by false p true q = absurd (grind (q, e, l, u, h))
+    by false p false q = omega (e, l)
+
+-- ---- The program, and its code
+
+abbrev pub Q : Process
+Q = (pg.from pp.P src).1
+abbrev bs0 : List Code
+bs0 = prog_bodies (bodies_of Q)
+abbrev w0 : Version
+w0 = Store.version (Process.store Q)
+abbrev name : List ℕ
+name = bytes "search"
+abbrev args : ℕ → ℕ → ℕ → List Value
+args a z x = range a z ∷ int x ∷ []
+abbrev pub code : Option ℕ → Code
+code s = record (cl.body bs0 w0 (fs.after Q [] []) (global main name) (args 1 1 1)) { site = s }
+
+mod _ (bs : List Code) (w : Version) (p : Process) where
+  -- What `search` needs of the process that it is entered in: that its names are Verne's.
+  pub record Needs : Type 0 where
+    pub length_is : read_in main w (bytes "length") (cl.hush p) ≡ ok bu.length_of
+    pub at_most_is : read_in main w (bytes "<=") (cl.hush p) ≡ ok bu.at_most
+    pub quotient_is : read_in main w (bytes "÷") (cl.hush p) ≡ ok bu.quotient
+    pub plus_is : read_in main w (bytes "+") (cl.hush p) ≡ ok bu.plus
+    pub minus_is : read_in main w (bytes "-") (cl.hush p) ≡ ok bu.minus
+    pub equal_is : read_in main w (bytes "==") (cl.hush p) ≡ ok bu.equal
+    pub less_is : read_in main w (bytes "<") (cl.hush p) ≡ ok bu.less
+
+  mod _ (N : Needs) {S : Type 0} (fa : Answers S) (σ : S) (fl : List TraceEntry) (m : ℕ) (s : Option ℕ) (fv : Value) (d : ℕ) (a z n x : ℕ)
+      (az : a + n ≡ suc z) (zl : z < 2 ^ 63) (nl : n < 2 ^ 62) where
+    abbrev start : Machine × S
+    start = (cl.start w p m (code s) fv (args a z x) fl, σ)
+    abbrev head : ℕ → ℕ → rd.Left → Machine × S
+    head lo hi j = rd.shaped start (rd.any ∷ rd.is (range a z) ∷ rd.is (int x) ∷ rd.is (int lo) ∷ rd.is (int hi) ∷ rd.any ∷ rd.any ∷ rd.any ∷ rd.any ∷ rd.any ∷ []) j
+    abbrev go : dr.Script → ℕ → ℕ → ℕ → rd.Left → dr.Told fa (some bs)
+    go y lo hi k j = dr.drive fa (some bs) y d (code s) (rd.pad 40 k) 8 (head lo hi j)
+
+    mod _ (lo hi k : ℕ) (j : rd.Left) where
+      abbrev to : dr.Script → Machine
+      to y = (pg.state (go y lo hi k j).1 (head lo hi j)).0
+      abbrev test : Bool → dr.Script → dr.Script
+      test u y = dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick u y))))
+      abbrev none_by : dr.Script
+      none_by = test false dr.finish
+      none-runs : i.less hi lo ≡ true → (go none_by lo hi k j).0
+      unfolding parsing running
+      none-runs h = (Needs.at_most_is N, (cl.at-value (bu.at-most-any bs w p lo hi) S fa σ (code s) (ssa 8) (ssa 9 ∷ ssa 10 ∷ []) (to (dr.reads bu.at_most (dr.go 2 dr.here))) d (rd.pad 36 k) refl omega omega refl refl refl refl, (ap (λ u. bool (not u)) h, tt)))
+      none-leaves : pg.Leaves_as (int 0) (λ q. cl.hush p) (head lo hi j) (go none_by lo hi k j).1
+      unfolding parsing running
+      none-leaves = (refl, refl, dr.same, dr.same)
+
+      mod _ (at_mid : b.range_at a z ((lo + hi) / 2) ≡ done (int (a + (lo + hi) / 2 - 1))) (h : i.less hi lo ≡ false) (sl : lo + hi < 2 ^ 63) where
+        abbrev mid : ℕ
+        mid = (lo + hi) / 2
+        abbrev found : dr.Script
+        found = (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 (dr.says (bool (eqb (a + mid - 1) x)) (cl.hush p) (dr.pick true dr.finish))))))))))))))))))
+        found-runs : eqb (a + mid - 1) x ≡ true → (go found lo hi k j).0
+        unfolding parsing running
+        found-runs eq = (Needs.at_most_is N,
+            (cl.at-value (bu.at-most-any bs w p lo hi) S fa σ (code s) (ssa 8) (ssa 9 ∷ ssa 10 ∷ []) (to (dr.reads bu.at_most (dr.go 2 dr.here))) d (rd.pad 36 k) refl omega omega refl refl refl refl,
+            (ap (λ u. bool (not u)) h,
+            (Needs.quotient_is N,
+            (Needs.plus_is N,
+            (cl.at-value (bu.adds bs w p lo hi sl) S fa σ (code s) (ssa 17) (ssa 18 ∷ ssa 19 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 dr.here)))))))))) d (rd.pad 27 k) refl omega omega refl refl refl refl,
+            (cl.at-value (bu.divides bs w p (lo + hi) 2 sl omega omega) S fa σ (code s) (ssa 16) (ssa 20 ∷ literal (int 2) ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) dr.here))))))))))) d (rd.pad 26 k) refl omega omega refl refl refl refl,
+            (cl.at-name (bu.range-gives bs w p a z mid (a + mid - 1) at_mid) refl S fa σ (code s) (ssa 23 ∷ ssa 24 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 dr.here))))))))))))) d (rd.pad 22 k) omega omega refl refl refl,
+            (Needs.equal_is N,
+            (cl.at-value (bu.equals bs w p (a + mid - 1) x) S fa σ (code s) (ssa 27) (ssa 28 ∷ ssa 29 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 dr.here))))))))))))))))) d (rd.pad 17 k) refl omega omega refl refl refl refl,
+            (ap bool eq,
+            tt)))))))))))
+        found-leaves : pg.Leaves_as (int mid) (λ q. cl.hush p) (head lo hi j) (go found lo hi k j).1
+        unfolding parsing running
+        found-leaves = (refl, refl, dr.same, dr.same)
+
+        mod _ (ne : eqb (a + mid - 1) x ≡ false) (yl : a + mid - 1 < 2 ^ 63) (xl : x < 2 ^ 63) (ml : mid < 2 ^ 62) (mp : 1 ≤ mid) where
+          abbrev up : dr.Script
+          up = (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 (dr.says (bool (eqb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.go 2 (dr.reads bu.less (dr.go 2 (dr.says (bool (ltb (a + mid - 1) x)) (cl.hush p) (dr.pick true (dr.reads bu.plus (dr.go 1 (dr.says (int (mid + 1)) (cl.hush p) (dr.go 5 dr.here)))))))))))))))))))))))))))
+          abbrev down : dr.Script
+          down = (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 (dr.says (bool (eqb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.go 2 (dr.reads bu.less (dr.go 2 (dr.says (bool (ltb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.reads bu.minus (dr.go 1 (dr.says (int (mid - 1)) (cl.hush p) (dr.go 4 dr.here)))))))))))))))))))))))))))
+          up-runs : ltb (a + mid - 1) x ≡ true → (go up lo hi k j).0
+          unfolding parsing running
+          up-runs lt = (Needs.at_most_is N,
+            (cl.at-value (bu.at-most-any bs w p lo hi) S fa σ (code s) (ssa 8) (ssa 9 ∷ ssa 10 ∷ []) (to (dr.reads bu.at_most (dr.go 2 dr.here))) d (rd.pad 36 k) refl omega omega refl refl refl refl,
+            (ap (λ u. bool (not u)) h,
+            (Needs.quotient_is N,
+            (Needs.plus_is N,
+            (cl.at-value (bu.adds bs w p lo hi sl) S fa σ (code s) (ssa 17) (ssa 18 ∷ ssa 19 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 dr.here)))))))))) d (rd.pad 27 k) refl omega omega refl refl refl refl,
+            (cl.at-value (bu.divides bs w p (lo + hi) 2 sl omega omega) S fa σ (code s) (ssa 16) (ssa 20 ∷ literal (int 2) ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) dr.here))))))))))) d (rd.pad 26 k) refl omega omega refl refl refl refl,
+            (cl.at-name (bu.range-gives bs w p a z mid (a + mid - 1) at_mid) refl S fa σ (code s) (ssa 23 ∷ ssa 24 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 dr.here))))))))))))) d (rd.pad 22 k) omega omega refl refl refl,
+            (Needs.equal_is N,
+            (cl.at-value (bu.equals bs w p (a + mid - 1) x) S fa σ (code s) (ssa 27) (ssa 28 ∷ ssa 29 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 dr.here))))))))))))))))) d (rd.pad 17 k) refl omega omega refl refl refl refl,
+            (ap bool ne,
+            (Needs.less_is N,
+            (cl.at-value (bu.is-less bs w p (a + mid - 1) x yl xl) S fa σ (code s) (ssa 38) (ssa 39 ∷ ssa 40 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 (dr.says (bool (eqb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.go 2 (dr.reads bu.less (dr.go 2 dr.here)))))))))))))))))))))) d (rd.pad 10 k) refl omega omega refl refl refl refl,
+            (ap bool lt,
+            (Needs.plus_is N,
+            (cl.at-value (bu.adds bs w p mid 1 (omega (ml))) S fa σ (code s) (ssa 43) (ssa 44 ∷ literal (int 1) ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 (dr.says (bool (eqb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.go 2 (dr.reads bu.less (dr.go 2 (dr.says (bool (ltb (a + mid - 1) x)) (cl.hush p) (dr.pick true (dr.reads bu.plus (dr.go 1 dr.here)))))))))))))))))))))))))) d (rd.pad 6 k) refl omega omega refl refl refl refl,
+            tt))))))))))))))))
+          down-runs : ltb (a + mid - 1) x ≡ false → (go down lo hi k j).0
+          unfolding parsing running
+          down-runs lt = (Needs.at_most_is N,
+            (cl.at-value (bu.at-most-any bs w p lo hi) S fa σ (code s) (ssa 8) (ssa 9 ∷ ssa 10 ∷ []) (to (dr.reads bu.at_most (dr.go 2 dr.here))) d (rd.pad 36 k) refl omega omega refl refl refl refl,
+            (ap (λ u. bool (not u)) h,
+            (Needs.quotient_is N,
+            (Needs.plus_is N,
+            (cl.at-value (bu.adds bs w p lo hi sl) S fa σ (code s) (ssa 17) (ssa 18 ∷ ssa 19 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 dr.here)))))))))) d (rd.pad 27 k) refl omega omega refl refl refl refl,
+            (cl.at-value (bu.divides bs w p (lo + hi) 2 sl omega omega) S fa σ (code s) (ssa 16) (ssa 20 ∷ literal (int 2) ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) dr.here))))))))))) d (rd.pad 26 k) refl omega omega refl refl refl refl,
+            (cl.at-name (bu.range-gives bs w p a z mid (a + mid - 1) at_mid) refl S fa σ (code s) (ssa 23 ∷ ssa 24 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 dr.here))))))))))))) d (rd.pad 22 k) omega omega refl refl refl,
+            (Needs.equal_is N,
+            (cl.at-value (bu.equals bs w p (a + mid - 1) x) S fa σ (code s) (ssa 27) (ssa 28 ∷ ssa 29 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 dr.here))))))))))))))))) d (rd.pad 17 k) refl omega omega refl refl refl refl,
+            (ap bool ne,
+            (Needs.less_is N,
+            (cl.at-value (bu.is-less bs w p (a + mid - 1) x yl xl) S fa σ (code s) (ssa 38) (ssa 39 ∷ ssa 40 ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 (dr.says (bool (eqb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.go 2 (dr.reads bu.less (dr.go 2 dr.here)))))))))))))))))))))) d (rd.pad 10 k) refl omega omega refl refl refl refl,
+            (ap bool lt,
+            (Needs.minus_is N,
+            (cl.at-value (bu.subtracts bs w p mid 1 mp (omega (ml))) S fa σ (code s) (ssa 49) (ssa 50 ∷ literal (int 1) ∷ []) (to (dr.reads bu.at_most (dr.go 2 (dr.says (bool (not (i.less hi lo))) (cl.hush p) (dr.go 1 (dr.pick true (dr.go 2 (dr.reads bu.quotient (dr.reads bu.plus (dr.go 2 (dr.says (int (lo + hi)) (cl.hush p) (dr.says (int mid) (cl.hush p) (dr.go 3 (dr.says (int (a + mid - 1)) (cl.hush p) (dr.go 1 (dr.reads bu.equal (dr.go 2 (dr.says (bool (eqb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.go 2 (dr.reads bu.less (dr.go 2 (dr.says (bool (ltb (a + mid - 1) x)) (cl.hush p) (dr.pick false (dr.reads bu.minus (dr.go 1 dr.here)))))))))))))))))))))))))) d (rd.pad 6 k) refl omega omega refl refl refl refl,
+            tt))))))))))))))))
+          up-left : rd.Left
+          up-left = rd.left (to up, σ)
+          up-at : dr.Same (go up lo hi k j).1 (dr.place (rd.pad 1 k) 8 (head (mid + 1) hi (rd.left (to up, σ))))
+          unfolding parsing running
+          up-at = dr.same
+          down-at : dr.Same (go down lo hi k j).1 (dr.place (rd.pad 2 k) 8 (head lo (mid - 1) (rd.left (to down, σ))))
+          unfolding parsing running
+          down-at = dr.same
+
+    -- ---- The loop
+
+    record At : Type 0 where
+      lo : ℕ
+      hi : ℕ
+      f : ℕ
+
+    mod _ (xl : x < 2 ^ 63) where
+      abbrev Done : Result × (Machine × S) → Type 0
+      Done = dr.Did (int (place a z x)) (λ r. cl.hush p) start
+      abbrev at : At → rd.Left → Machine × S
+      at y j = head (At.lo y) (At.hi y) j
+      abbrev Inv : At → Type 0
+      Inv y = (1 ≤ At.lo y) × (At.lo y ≤ suc n) × (At.hi y ≤ n) × (suc (At.hi y) - At.lo y < 2 ^ At.f y) × Near a z x (At.lo y) (At.hi y)
+      abbrev Again : At → ℕ → Result × (Machine × S) → Type 0
+      Again y k o = rd.Again fa (some bs) d (code s) 40 8 at Inv At.f Done y k o
+
+      mod _ (lo hi k : ℕ) (j : rd.Left) where
+        abbrev o : Result × (Machine × S)
+        o = rd.runs fa (some bs) d (code s) (rd.pad 40 k) 8 (head lo hi j)
+        ran : (y : dr.Script) → (go y lo hi k j).0 → dr.Is fa (some bs) d (code s) (go y lo hi k j).1 o
+        ran y = dr.drives fa (some bs) y d (code s) (rd.pad 40 k) 8 (head lo hi j)
+        ends : (y : dr.Script) (v : ℕ) → (go y lo hi k j).0 → pg.Leaves_as (int v) (λ q. cl.hush p) (head lo hi j) (go y lo hi k j).1 → v ≡ place a z x → Done o
+        ends y v r l e =
+          let u = pg.did-ended fa (some bs) d (code s) (int v) (λ r. cl.hush p) (head lo hi j) (go y lo hi k j).1 o l (ran y r) in
+          subst (λ v. dr.Did (int v) (λ r. cl.hush p) start o) e (record { value = dr.Did.value u; state = dr.Did.state u; leaves = dr.Did.leaves u; flight = dr.Did.flight u })
+
+        mod _ (f : ℕ) (i0 : 1 ≤ lo) (i2 : hi ≤ n) (i3 : suc hi - lo < 2 ^ suc f) (i4 : Near a z x lo hi) (h : i.less hi lo ≡ false) (lh : lo ≤ hi) where
+          abbrev md : ℕ
+          md = (lo + hi) / 2
+          sl : lo + hi < 2 ^ 63
+          sl = omega (i2, lh, nl)
+          ml : (lo ≤ md) × (md ≤ hi)
+          ml = (omega (lh), omega (lh))
+          mn : md ≤ n
+          mn = omega only (ml.1, i2)
+          m62 : md < 2 ^ 62
+          m62 = omega only (mn, nl)
+          m1 : 1 ≤ md
+          m1 = omega only (i0, ml.0)
+          yl : a + md - 1 < 2 ^ 63
+          yl = omega only (mn, az, zl, m1)
+          aty : b.range_at a z md ≡ done (int (a + md - 1))
+          aty = place-is a z n md az zl (omega (nl)) m1 mn
+          abbrev here : At
+          here = record { lo = lo; hi = hi; f = suc f }
+          side : (u : Bool) → ltb (a + md - 1) x ≡ u → eqb (a + md - 1) x ≡ false → Done o ⊎ Again here k o
+          side true lt ne = inr (record { lo = md + 1; hi = hi; f = f }, rd.left (to lo hi k j (up lo hi k j aty h sl ne yl xl m62 m1), σ), rd.pad 1 k,
+            (omega, omega only (mn), i2, grind (i3, lh, pow-suc 2 f), λ p q. (grind (lt, m1), (i4 p q).1)), omega, omega (rd.pad-is 1 k),
+            subst (λ t. dr.Is fa (some bs) d (code s) t o) (dr.same-path (up-at lo hi k j aty h sl ne yl xl m62 m1))
+              (ran (up lo hi k j aty h sl ne yl xl m62 m1) (up-runs lo hi k j aty h sl ne yl xl m62 m1 lt)))
+          side false lt ne = inr (record { lo = lo; hi = md - 1; f = f }, rd.left (to lo hi k j (down lo hi k j aty h sl ne yl xl m62 m1), σ), rd.pad 2 k,
+            (i0, omega only (ml.0, mn), omega only (mn), grind (i3, lh, m1, pow-suc 2 f), λ p q. ((i4 p q).0, grind (lt, ne, m1))), omega, omega (rd.pad-is 2 k),
+            subst (λ t. dr.Is fa (some bs) d (code s) t o) (dr.same-path (down-at lo hi k j aty h sl ne yl xl m62 m1))
+              (ran (down lo hi k j aty h sl ne yl xl m62 m1) (down-runs lo hi k j aty h sl ne yl xl m62 m1 lt)))
+          looked : (u : Bool) → eqb (a + md - 1) x ≡ u → Done o ⊎ Again here k o
+          looked true e = inl (ends (found lo hi k j aty h sl) md (found-runs lo hi k j aty h sl e) (found-leaves lo hi k j aty h sl) (sym (just-there a z n x md az m1 mn (grind (e)))))
+          looked false e = side (ltb (a + md - 1) x) refl e
+
+        round : (f : ℕ) → Inv (record { lo = lo; hi = hi; f = f }) → (u : Bool) → i.less hi lo ≡ u → Done o ⊎ Again (record { lo = lo; hi = hi; f = f }) k o
+        round f i true h = inl (ends (none_by lo hi k j) 0 (none-runs lo hi k j h) (none-leaves lo hi k j)
+          (sym (nowhere a z x lo hi (beyond lo hi (omega (i.1, nl)) (omega (i.2, nl)) h) i.4)))
+        round zero i false h = absurd (omega (within lo hi (omega (i.1, nl)) (omega (i.2, nl)) h, i.3, pow-zero 2))
+        round (suc f) i false h = looked f i.0 i.2 i.3 i.4 h (within lo hi (omega (i.1, nl)) (omega (i.2, nl)) h) (eqb (a + (lo + hi) / 2 - 1) x) refl
+
+      loop : (y : At) (j : rd.Left) → Inv y → (e : ℕ) → 40 * suc (At.f y) ≤ e → Done (rd.runs fa (some bs) d (code s) e 8 (at y j))
+      loop y j iv e l = rd.rounds fa (some bs) d (code s) 40 8 at Inv At.f Done
+        (λ y iv k j. round (At.lo y) (At.hi y) k j (At.f y) iv (i.less (At.hi y) (At.lo y)) refl) y j iv e l
+
+      -- Before the loop: the range's length.
+      abbrev first_ : dr.Script
+      first_ = dr.go 3 (dr.reads bu.length_of (dr.go 1 (dr.says (int n) (cl.hush p) (dr.go 1 dr.here))))
+      abbrev begin : dr.Script → ℕ → dr.Told fa (some bs)
+      begin y k = dr.drive fa (some bs) y d (code s) (rd.pad 7 k) 1 start
+      begin-runs : (k : ℕ) → (begin first_ k).0
+      unfolding parsing running
+      begin-runs k = (Needs.length_is N, (cl.at-value (bu.range-long bs w p a z n (length-is a z n az zl (omega (nl)))) S fa σ (code s) (ssa 4) (ssa 5 ∷ [])
+        (pg.state (begin (dr.go 3 (dr.reads bu.length_of (dr.go 1 dr.here))) k).1 start).0 d (rd.pad 1 k) refl omega omega refl refl refl refl, tt))
+      abbrev at-first : ℕ → rd.Left
+      at-first k = rd.left (pg.state (begin first_ k).1 start)
+      begin-at : (k : ℕ) → dr.Same (begin first_ k).1 (dr.place k 8 (head 1 n (at-first k)))
+      unfolding parsing running
+      begin-at k = dr.same
+
+      all : (e : ℕ) → 2527 ≤ e → Done (run_body fa (some bs) d e (code s) start)
+      all e l =
+        let k = e - 7 in
+        let y = loop (record { lo = 1; hi = n; f = 62 }) (at-first k) (omega, omega, omega, omega (nl), λ u v. (omega (u), omega (v, az))) k (omega (l)) in
+        let r = subst (λ t. dr.Is fa (some bs) d (code s) t (run_body fa (some bs) d (rd.pad 7 k) (code s) start)) (dr.same-path (begin-at k))
+          (dr.drives fa (some bs) first_ d (code s) (rd.pad 7 k) 1 start (begin-runs k)) in
+        subst (λ e. Done (run_body fa (some bs) d e (code s) start)) (rd.pad-is 7 k ∙ omega (l)) (subst Done (sym r) y)
+
+  -- **Wherever its names are Verne's, the body of `search` gives the place of `x` in a range of fewer than 2^62 elements, or 0.**
+  pub search-body : Needs → {m : ℕ} {s : Option ℕ} {fv : Value} (a z n x : ℕ) → a + n ≡ suc z → z < 2 ^ 63 → n < 2 ^ 62 → x < 2 ^ 63
+    → cl.Body bs w p p m (code s) fv (args a z x) (int (place a z x)) 0 2527
+  search-body N {m} {s} {fv} a z n x az zl nl xl = record { does = λ S fa σ fl d2 e2 dl el. all N fa σ fl m s fv d2 a z n x az zl nl xl e2 el }
+
+-- ---- What the program gives
+
+abbrev pub after : Process
+after = (pg.after_program src).1
+mod _ (hp : List Cell) where
+  abbrev p0 : Process
+  p0 = fs.after Q [] hp
+  abbrev p1 : Process
+  p1 = cl.past bs0 w0 p0 (global main name) (args 1 1 1)
+  has-needs : Needs bs0 w0 p1
+  unfolding parsing running
+  has-needs = record { length_is = refl; at_most_is = refl; quotient_is = refl; plus_is = refl; minus_is = refl; equal_is = refl; less_is = refl }
+  enters : (a z x : ℕ) → cl.Enters bs0 w0 p0 p1 (global main name) (args a z x) (cl.number bs0 w0 p0 (global main name) (args 1 1 1)) (code (some 0)) (cl.named_in w0 p0 main name)
+  unfolding parsing running
+  enters a z x = record { is_body = refl; enters = λ fr fl. dr.same-path dr.same }
+stays : (a z x : ℕ) → st.Stays Q w0 p1 name (args a z x)
+unfolding parsing running
+stays a z x hp = (refl, dr.same-path dr.same, refl, refl)
+has-bodies : bodies_of Q ≡ some bs0
+unfolding parsing running
+has-bodies = refl
+
+-- **`search(a:z, x)` is the place of `x` in the range, or 0 if it isn't there**, for a range from 0 on with fewer than 2^62 elements, also an empty one.
+pub search-program : (a z n x : ℕ) → a + n ≡ suc z → z < 2 ^ 63 → n < 2 ^ 62 → x < 2 ^ 63
+  → pg.Gives after name 1 2529 (args a z x) (int (place a z x))
+search-program a z n x az zl nl xl = pg.from-base pp.P pp.base-is src name 1 2529 (args a z x) (int (place a z x))
+  (st.gives-call Q bs0 w0 p1 name (args a z x) (int (place a z x)) 1 2527 has-bodies refl (stays a z x)
+    (λ hp. cl.enters-calls (enters hp a z x) (search-body bs0 w0 (p1 hp) (has-needs hp) a z n x az zl nl xl)))
+
+-- **With 2^62 elements `lo + hi` wraps, and the search asks for an element that isn't there.**
+lost : pg.Throws Q name 7 2600 (args 1 4611686018427387904 4611686018427387904) (bounds_error (range 1 4611686018427387904) (int 13835058055282163712 ∷ []))
+unfolding parsing running
+lost = pg.throws Q name 7 2600 (args 1 4611686018427387904 4611686018427387904) (bounds_error (range 1 4611686018427387904) (int 13835058055282163712 ∷ [])) refl (λ S fa σ hp. refl)
+pub wrong : pg.Throws after name 7 2600 (args 1 4611686018427387904 4611686018427387904) (bounds_error (range 1 4611686018427387904) (int 13835058055282163712 ∷ []))
+wrong = pg.throws-base pp.P pp.base-is src name 7 2600 (args 1 4611686018427387904 4611686018427387904) (bounds_error (range 1 4611686018427387904) (int 13835058055282163712 ∷ [])) lost
+
+-- The text runs to its end, so the laws speak of a real process.
+runs : fs.ended_ok (pg.from pp.P src).0 ≡ true
+unfolding parsing running
+runs = refl
+pub text-runs : fs.ended_ok (pg.after_program src).0 ≡ true
+text-runs = pg.ends-base pp.P pp.base-is src runs

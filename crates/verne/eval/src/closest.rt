@@ -9,7 +9,9 @@ use crate::code::{self, Code};
 use types::fast::is_subtype_fast;
 use types::show::show_type;
 use types::{Decl, Node};
+use types::gmatch::ancestor_of;
 use types::gnodes::closed_id;
+use types::gsettle::unwrap_at;
 use types::gstore::GNode;
 use types::gsets::is_leaf;
 
@@ -427,15 +429,15 @@ pub fn closest(store: &[Node], ds: &[Decl], table: &[Entry], bodies: &[Code], f:
 
 // ---- A method over open types that a call may reach (#2065)
 
-/// A list's first element's closed handle (`cl.first_closed`).
-fn first_closed(g: &[GNode], xs: &[u32]) -> Option<u32>
-    ensures { result ≡ cl.first_closed g.now xs.now }
+/// A list's first element.
+fn first(xs: &[u32]) -> Option<u32>
+    ensures { result ≡ get_elem? xs.now 0 }
 {
-    if xs.len() > 0 { closed_id(g, xs[0]) } else { None }
+    if xs.len() > 0 { Some(xs[0]) } else { None }
 }
 
 /// The callee's type of an open signature, handle `h` of `g` (`cl.open_callee`): under its binders, its
-/// tuple's first element, where that is closed.
+/// tuple's first element, a handle of `g` too.
 fn open_callee(g: &[GNode], h: u32) -> Option<u32>
     ensures { result ≡ cl.open_callee (length g.now) g.now h }
 {
@@ -450,13 +452,59 @@ fn open_callee(g: &[GNode], h: u32) -> Option<u32>
             GNode::All(_, _, _, b) => {
                 k = *b;
             }
-            GNode::GTuple(xs) => return first_closed(g, xs),
-            GNode::GVararg(xs, _) => return first_closed(g, xs),
+            GNode::GTuple(xs) => return first(xs),
+            GNode::GVararg(xs, _) => return first(xs),
             _ => return None,
         }
         f -= 1;
     }
     None
+}
+
+/// The type name that the open type `h` of `g` applies, its binders taken off (`cl.open_name`).
+fn open_name(g: &[GNode], h: u32) -> Option<u32>
+    ensures { result ≡ cl.open_name g.now h }
+{
+    let i = unwrap_at(g.len(), g, h) as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::App(w, _) => Some(*w),
+        _ => None,
+    }
+}
+
+/// Whether no value of declaration `d` is of the open type `x` (`cl.apart`): it applies a type name that
+/// neither `d` nor a supertype of it is an instance of, as another closure's that captures (#3385).
+fn apart(ds: &[Decl], g: &[GNode], x: u32, d: Option<u32>) -> bool
+    ensures { result ≡ cl.apart ds.now g.now x d }
+{
+    match d {
+        Some(d) => match open_name(g, x) {
+            Some(w) => match ancestor_of(ds.len(), ds, w, d) {
+                Some(_) => false,
+                None => true,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The declaration of a callee's type `c0`, a type's its kind's (`cl.callee_decl`).
+fn callee_decl(store: &[Node], c0: u32) -> Option<u32>
+    ensures { result ≡ cl.callee_decl (get_elem? store.now c0) }
+{
+    let i = c0 as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Nominal(d) => Some(*d),
+        Node::TypeEgal(k, _) => Some(*k),
+        _ => None,
+    }
 }
 
 /// Whether a method's signature is open and may be reached by a call whose callee's type is `c0`
@@ -467,7 +515,10 @@ fn open_near(store: &[Node], ds: &[Decl], g: &[GNode], c0: u32, sig: &TyRef) -> 
 {
     match sig {
         TyRef::TyG(h, _, _) => match open_callee(g, *h) {
-            Some(a) => sub(store, ds, c0, a),
+            Some(x) => match closed_id(g, x) {
+                Some(a) => sub(store, ds, c0, a),
+                None => !apart(ds, g, x, callee_decl(store, c0)),
+            },
             None => true,
         },
         TyRef::TyA(_) => false,
@@ -529,36 +580,19 @@ fn other_nominal(store: &[Node], a: u32, e: Option<u32>) -> bool
     }
 }
 
-/// Whether the first of `xs` is a `Type{…}` (`cl.first_type`).
-fn first_type(g: &[GNode], xs: &[u32]) -> bool
-    ensures { result ≡ cl.first_type g.now xs.now }
+/// Whether the open type `x` is a `Type{…}`, which no function and no instance is under (`cl.names_type`, #4424).
+fn names_type(g: &[GNode], x: u32, d: Option<u32>) -> bool
+    ensures { result ≡ cl.names_type g.now x d }
 {
-    if xs.is_empty() {
+    if d.is_none() {
         return false;
     }
-    let i = xs[0] as usize;
+    let i = x as usize;
     if i >= g.len() {
         return false;
     }
     match &g[i] {
         GNode::GTypeOf(_) => true,
-        _ => false,
-    }
-}
-
-/// Whether the open signature at `h` is a constructor's, its callee a `Type{…}` (`cl.makes`): no function and no
-/// instance is under that.
-fn makes(f: usize, g: &[GNode], h: u32) -> bool
-    ensures { result ≡ cl.makes f g.now h }
-{
-    let i = h as usize;
-    if f == 0 || i >= g.len() {
-        return false;
-    }
-    match &g[i] {
-        GNode::All(_, _, _, b) => makes(f - 1, g, *b),
-        GNode::GTuple(xs) => first_type(g, xs),
-        GNode::GVararg(xs, _) => first_type(g, xs),
         _ => false,
     }
 }
@@ -570,8 +604,11 @@ fn open_by(store: &[Node], ds: &[Decl], g: &[GNode], fv: &Value, sig: &TyRef) ->
 {
     match sig {
         TyRef::TyG(h, _, _) => match open_callee(g, *h) {
-            Some(a) => !(is_leaf(store, ds, a) & other_nominal(store, a, own_decl(fv))),
-            None => !(own_decl(fv).is_some() & makes(g.len(), g, *h)),
+            Some(x) => match closed_id(g, x) {
+                Some(a) => !(is_leaf(store, ds, a) & other_nominal(store, a, own_decl(fv))),
+                None => !(apart(ds, g, x, own_decl(fv)) | names_type(g, x, own_decl(fv))),
+            },
+            None => true,
         },
         TyRef::TyA(_) => false,
     }
