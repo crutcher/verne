@@ -82,11 +82,65 @@ hidigit(x::Real, base) = hidigit(float(x), base)
 #@ base/floatfuncs.jl:244-244
 _uabsdiff(x::Integer, y::Integer) = x < y ? y - x : x - y
 
+#@ base/floatfuncs.jl:246-246
+_uabsdiff(x::Bool, y::BitInteger) = _uabsdiff(oftype(y, x), y)
+
+#@ base/floatfuncs.jl:247-247
+_uabsdiff(x::BitInteger, y::Bool) = _uabsdiff(x, oftype(x, y))
+
+#@ base/floatfuncs.jl:249-252
+function _uabsdiff(x::BitUnsigned, y::BitUnsigned)
+    lo, hi = minmax(x, y)
+    return hi - lo
+end
+
+#@ base/floatfuncs.jl:253-257
+function _uabsdiff(x::BitSigned, y::BitSigned)
+    lo, hi = minmax(x, y)
+    # Unsigned subtraction gives the exact distance even across zero.
+    return unsigned(hi) - unsigned(lo)
+end
+
+#@ base/floatfuncs.jl:261-267
+function _mixed_uabsdiff(x::BitSigned, y::BitUnsigned)
+    U = promote_type(unsigned(typeof(x)), typeof(y))
+    v, u = x % U, y % U
+    d = ifelse(x < y, u - v, v - u)
+    # For x < 0, the distance is |x| + y, which carries exactly when d < u.
+    return -v, u, d, (x < 0) & (d < u)
+end
+
+#@ base/floatfuncs.jl:269-272
+function _uabsdiff(x::BitSigned, y::BitUnsigned)
+    m, u, d, carried = _mixed_uabsdiff(x, y)
+    return carried ? widen(m) + widen(u) : d
+end
+
+#@ base/floatfuncs.jl:273-273
+_uabsdiff(x::BitUnsigned, y::BitSigned) = _uabsdiff(y, x)
+
 #@ base/floatfuncs.jl:275-275
 _uabsdiff_le(x::Integer, y::Integer, b::Real) = _uabsdiff(x, y) <= b
 
+#@ base/floatfuncs.jl:277-277
+@noinline _widesum_le(m::T, u::T, b::Real) where {T<:BitUnsigned} = widen(m) + widen(u) <= b
+
+#@ base/floatfuncs.jl:278-283
+function _uabsdiff_le(x::BitSigned, y::BitUnsigned, b::Real)
+    m, u, d, carried = _mixed_uabsdiff(x, y)
+    # Widen only if both the distance and the bound exceed typemax(d).
+    carried & (b > typemax(d)) && return _widesum_le(m, u, b)
+    return (d <= b) & !carried
+end
+
+#@ base/floatfuncs.jl:284-284
+_uabsdiff_le(x::BitUnsigned, y::BitSigned, b::Real) = _uabsdiff_le(y, x, b)
+
 #@ base/floatfuncs.jl:286-286
 _scaled_rtol(rtol::Real, scale::Integer) = (rtol * scale, false)
+
+#@ base/floatfuncs.jl:287-287
+_scaled_rtol(rtol::BitInteger, scale::BitInteger) = mul_with_overflow(promote(rtol, scale)...)
 
 #@ base/floatfuncs.jl:326-326
 rtoldefault(::Type{T}) where {T<:AbstractFloat} = sqrt(eps(T))
@@ -221,9 +275,4 @@ function fma_emulated(a::Float64, b::Float64,c::Float64)
     r = abhi+c
     s = fma_correction(abhi, ablo, c, r)
     return r+s
-end
-
-#@ base/floatfuncs.jl:464-466
-@assume_effects :consistent function fma(x::T, y::T, z::T) where {T<:IEEEFloat}
-    Core.Intrinsics.have_fma(T) ? fma_float(x,y,z) : fma_emulated(x,y,z)
 end

@@ -48,3 +48,7 @@ fld(x::T, y::T) where {T<:Real} = throw(MethodError(div, (x, y, RoundDown)))
 
 #@ base/div.jl:447-447
 cld(x::T, y::T) where {T<:Real} = throw(MethodError(div, (x, y, RoundUp)))
+
+#@ base/div.jl:494-495
+_sdiv_nocheck(x::T, y::T) where {T<:BitSigned} =
+    Core.sizeof(Int) == 4 && T === Int128 ? div(x, y) : sdiv_int(x, y)

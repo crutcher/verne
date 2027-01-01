@@ -7,11 +7,23 @@ abstract type AbstractBroadcasted end
 #@ base/reduce.jl:16-16
 add_sum(x, y) = x + y
 
+#@ base/reduce.jl:17-17
+add_sum(x::Union{Bool,BitIntegerSmall}, y::Union{Bool,BitIntegerSmall}) = Int(x) + Int(y)
+
+#@ base/reduce.jl:18-18
+add_sum(x::BitUnsignedSmall, y::BitUnsignedSmall) = UInt(x) + UInt(y)
+
 #@ base/reduce.jl:19-19
 add_sum(x::Real, y::Real)::Real = x + y
 
 #@ base/reduce.jl:27-27
 mul_prod(x, y) = x * y
+
+#@ base/reduce.jl:28-28
+mul_prod(x::BitSignedSmall, y::BitSignedSmall) = Int(x) * Int(y)
+
+#@ base/reduce.jl:29-29
+mul_prod(x::BitUnsignedSmall, y::BitUnsignedSmall) = UInt(x) * UInt(y)
 
 #@ base/reduce.jl:30-30
 mul_prod(x::Real, y::Real)::Real = x * y
@@ -125,8 +137,20 @@ reduce_empty(::typeof(or_any), ::Type{T}) where {T} = false
 #@ base/reduce.jl:351-351
 reduce_empty(::typeof(add_sum), ::Type{T}) where {T} = reduce_empty(+, T)
 
+#@ base/reduce.jl:352-352
+reduce_empty(::typeof(add_sum), ::Type{T}) where {T<:BitSignedSmall}  = zero(Int)
+
+#@ base/reduce.jl:353-353
+reduce_empty(::typeof(add_sum), ::Type{T}) where {T<:BitUnsignedSmall} = zero(UInt)
+
 #@ base/reduce.jl:354-354
 reduce_empty(::typeof(mul_prod), ::Type{T}) where {T} = reduce_empty(*, T)
+
+#@ base/reduce.jl:355-355
+reduce_empty(::typeof(mul_prod), ::Type{T}) where {T<:BitSignedSmall}  = one(Int)
+
+#@ base/reduce.jl:356-356
+reduce_empty(::typeof(mul_prod), ::Type{T}) where {T<:BitUnsignedSmall} = one(UInt)
 
 #@ base/reduce.jl:371-371
 mapreduce_empty(::typeof(identity), op, T) = reduce_empty(op, T)
@@ -170,8 +194,20 @@ reduce_first(::typeof(*), x::AbstractChar) = string(x)
 #@ base/reduce.jl:415-415
 reduce_first(::typeof(add_sum), x) = reduce_first(+, x)
 
+#@ base/reduce.jl:416-416
+reduce_first(::typeof(add_sum), x::BitSignedSmall)   = Int(x)
+
+#@ base/reduce.jl:417-417
+reduce_first(::typeof(add_sum), x::BitUnsignedSmall) = UInt(x)
+
 #@ base/reduce.jl:418-418
 reduce_first(::typeof(mul_prod), x) = reduce_first(*, x)
+
+#@ base/reduce.jl:419-419
+reduce_first(::typeof(mul_prod), x::BitSignedSmall)   = Int(x)
+
+#@ base/reduce.jl:420-420
+reduce_first(::typeof(mul_prod), x::BitUnsignedSmall) = UInt(x)
 
 #@ base/reduce.jl:421-421
 reduce_first(::typeof(vcat), x) = vcat(x)

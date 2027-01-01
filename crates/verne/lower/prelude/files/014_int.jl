@@ -37,6 +37,42 @@ const BitUnsignedSmall_types = Int === Int64 ? (UInt8, UInt16, UInt32) : (UInt8,
 #@ base/int.jl:24-24
 const BitIntegerSmall_types  = (BitSignedSmall_types..., BitUnsignedSmall_types...)
 
+#@ base/int.jl:26-26
+const BitSigned32      = Union{BitSigned32_types...}
+
+#@ base/int.jl:27-27
+const BitUnsigned32    = Union{BitUnsigned32_types...}
+
+#@ base/int.jl:28-28
+const BitInteger32     = Union{BitInteger32_types...}
+
+#@ base/int.jl:30-30
+const BitSigned64      = Union{BitSigned64_types...}
+
+#@ base/int.jl:31-31
+const BitUnsigned64    = Union{BitUnsigned64_types...}
+
+#@ base/int.jl:32-32
+const BitInteger64     = Union{BitInteger64_types...}
+
+#@ base/int.jl:34-34
+const BitSigned        = Union{BitSigned_types...}
+
+#@ base/int.jl:35-35
+const BitUnsigned      = Union{BitUnsigned_types...}
+
+#@ base/int.jl:36-36
+const BitInteger       = Union{BitInteger_types...}
+
+#@ base/int.jl:38-38
+const BitSignedSmall   = Union{BitSignedSmall_types...}
+
+#@ base/int.jl:39-39
+const BitUnsignedSmall = Union{BitUnsignedSmall_types...}
+
+#@ base/int.jl:40-40
+const BitIntegerSmall  = Union{BitIntegerSmall_types...}
+
 #@ base/int.jl:42-42
 const BitSigned64T     = Union{Type{Int8}, Type{Int16}, Type{Int32}, Type{Int64}}
 
@@ -67,6 +103,33 @@ signed(::Type{T}) where {T<:Signed} = T
 #@ base/int.jl:80-80
 signed(::Type{Union{}}, slurp...) = throw(MethodError(signed, (Union{}, slurp...)))
 
+#@ base/int.jl:84-84
+(<)(x::T, y::T) where {T<:BitSigned}  = slt_int(x, y)
+
+#@ base/int.jl:86-86
+(-)(x::BitInteger)                    = neg_int(x)
+
+#@ base/int.jl:87-87
+(-)(x::T, y::T) where {T<:BitInteger} = sub_int(x, y)
+
+#@ base/int.jl:88-88
+(+)(x::T, y::T) where {T<:BitInteger} = add_int(x, y)
+
+#@ base/int.jl:89-89
+(*)(x::T, y::T) where {T<:BitInteger} = mul_int(x, y)
+
+#@ base/int.jl:91-91
+(-%)(x::BitInteger)                    = neg_int(x)
+
+#@ base/int.jl:92-92
+(-%)(x::T, y::T) where {T<:BitInteger} = sub_int(x, y)
+
+#@ base/int.jl:93-93
+(+%)(x::T, y::T) where {T<:BitInteger} = add_int(x, y)
+
+#@ base/int.jl:94-94
+(*%)(x::T, y::T) where {T<:BitInteger} = mul_int(x, y)
+
 #@ base/int.jl:96-96
 negate(x) = -x
 
@@ -78,6 +141,9 @@ inv(x::Integer) = float(one(x)) / float(x)
 
 #@ base/int.jl:101-101
 (/)(x::T, y::T) where {T<:Integer} = float(x) / float(y)
+
+#@ base/int.jl:103-103
+(/)(x::BitInteger, y::BitInteger) = float(x) / float(y)
 
 #@ base/int.jl:123-125
 function mul_hi(a::T, b::T) where {T<:Integer}
@@ -123,6 +189,12 @@ signbit(x::Unsigned) = false
 #@ base/int.jl:186-186
 isnegative(x::Unsigned) = false
 
+#@ base/int.jl:188-188
+flipsign(x::T, y::T) where {T<:BitSigned} = flipsign_int(x, y)
+
+#@ base/int.jl:189-189
+flipsign(x::BitSigned, y::BitSigned) = flipsign_int(promote(x, y)...) % typeof(x)
+
 #@ base/int.jl:191-191
 flipsign(x::Signed, y::Float16) = flipsign(x, bitcast(Int16, y))
 
@@ -165,16 +237,62 @@ abs(x::Signed) = flipsign(x,x)
 #@ base/int.jl:261-261
 unsigned(x) = x % typeof(convert(Unsigned, zero(x)))
 
+#@ base/int.jl:262-262
+unsigned(x::BitSigned) = reinterpret(typeof(convert(Unsigned, zero(x))), x)
+
+#@ base/int.jl:266-266
+maybe_unsigned(x::BitSigned) = unsigned(x)
+
 #@ base/int.jl:267-267
 maybe_unsigned(x::Integer) = x # this is necessary to avoid calling unsigned on BigInt
 
 #@ base/int.jl:277-277
 signed(x) = x % typeof(convert(Signed, zero(x)))
 
+#@ base/int.jl:278-278
+signed(x::BitUnsigned) = reinterpret(typeof(convert(Signed, zero(x))), x)
+
+#@ base/int.jl:280-280
+div(x::BitSigned, y::Unsigned) = flipsign(signed(div(unsigned(abs(x)), y)), x)
+
+#@ base/int.jl:281-281
+div(x::Unsigned, y::BitSigned) = unsigned(flipsign(signed(div(x, unsigned(abs(y)))), y))
+
+#@ base/int.jl:283-283
+rem(x::BitSigned, y::Unsigned) = flipsign(signed(rem(unsigned(abs(x)), y)), x)
+
+#@ base/int.jl:284-284
+rem(x::Unsigned, y::BitSigned) = rem(x, unsigned(abs(y)))
+
+#@ base/int.jl:286-289
+function divrem(x::BitSigned, y::Unsigned)
+    q, r = divrem(unsigned(abs(x)), y)
+    flipsign(signed(q), x), flipsign(signed(r), x)
+end
+
+#@ base/int.jl:291-294
+function divrem(x::Unsigned, y::BitSigned)
+    q, r = divrem(x, unsigned(abs(y)))
+    unsigned(flipsign(signed(q), y)), r
+end
+
 #@ base/int.jl:336-339
 function mod(x::T, y::T) where T<:Integer
     y == -1 && return T(0)   # avoid potential overflow in fld
     return x - fld(x, y) * y
+end
+
+#@ base/int.jl:342-345
+function mod(x::T, y::T) where T<:BitSigned
+    r = rem(x, y)
+    return r + ifelse(signbit(r ⊻ y) & (r != 0), y, zero(T))
+end
+
+#@ base/int.jl:346-350
+function mod(x::BitSigned, y::Unsigned)
+    remval = rem(x, y) # correct iff  remval>=0
+    # the addition re-wraps the negative remainder into the unsigned domain
+    return unsigned(remval +% (remval<zero(remval))*y)
 end
 
 #@ base/int.jl:351-354
@@ -186,12 +304,45 @@ end
 #@ base/int.jl:355-355
 mod(x::T, y::T) where {T<:Unsigned} = rem(x, y)
 
+#@ base/int.jl:359-359
+div(x::T, y::T) where {T<:BitSigned64} = checked_sdiv_int(x, y)
+
+#@ base/int.jl:360-360
+rem(x::T, y::T) where {T<:BitSigned64} = checked_srem_int(x, y)
+
+#@ base/int.jl:361-361
+div(x::T, y::T) where {T<:BitUnsigned64} = checked_udiv_int(x, y)
+
+#@ base/int.jl:362-362
+rem(x::T, y::T) where {T<:BitUnsigned64} = checked_urem_int(x, y)
+
+#@ base/int.jl:385-385
+(~)(x::BitInteger)             = not_int(x)
+
+#@ base/int.jl:411-411
+(&)(x::T, y::T) where {T<:BitInteger} = and_int(x, y)
+
+#@ base/int.jl:436-436
+(|)(x::T, y::T) where {T<:BitInteger} = or_int(x, y)
+
+#@ base/int.jl:437-437
+xor(x::T, y::T) where {T<:BitInteger} = xor_int(x, y)
+
 #@ base/int.jl:461-461
 bswap(x::Union{Int8, UInt8, Bool}) = x
 
 #@ base/int.jl:462-463
 bswap(x::Union{Int16, UInt16, Int32, UInt32, Int64, UInt64, Int128, UInt128}) =
     bswap_int(x)
+
+#@ base/int.jl:479-479
+count_ones(x::BitInteger) = (ctpop_int(x) % Int)::Int
+
+#@ base/int.jl:492-492
+leading_zeros(x::BitInteger) = (ctlz_int(x) % Int)::Int
+
+#@ base/int.jl:505-505
+trailing_zeros(x::BitInteger) = (cttz_int(x) % Int)::Int
 
 #@ base/int.jl:521-521
 count_zeros(x::Integer) = count_ones(~x)
@@ -202,161 +353,11 @@ leading_ones(x::Integer) = leading_zeros(~x)
 #@ base/int.jl:547-547
 trailing_ones(x::Integer) = trailing_zeros(~x)
 
-#@ base/int.jl:622-638 made 625
-rem(x::Int16, ::Type{Int8}) = trunc_int(Int8, x)
+#@ base/int.jl:573-573
+top_set_bit(x::BitInteger) = 8sizeof(x) - leading_zeros(x)
 
-#@ base/int.jl:622-638 made 625
-rem(x::Int32, ::Type{Int8}) = trunc_int(Int8, x)
+#@ base/int.jl:577-577
+(< )(x::T, y::T) where {T<:BitUnsigned} = ult_int(x, y)
 
-#@ base/int.jl:622-638 made 625
-rem(x::Int64, ::Type{Int8}) = trunc_int(Int8, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int128, ::Type{Int8}) = trunc_int(Int8, x)
-
-#@ base/int.jl:622-638 made 635
-rem(x::UInt8, ::Type{Int8}) = bitcast(Int8, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt16, ::Type{Int8}) = trunc_int(Int8, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt32, ::Type{Int8}) = trunc_int(Int8, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt64, ::Type{Int8}) = trunc_int(Int8, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt128, ::Type{Int8}) = trunc_int(Int8, x)
-
-#@ base/int.jl:622-638 made 627
-rem(x::Bool, ::Type{Int8}) = convert(Int8, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int8, ::Type{Int16}) = sext_int(Int16, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int32, ::Type{Int16}) = trunc_int(Int16, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int64, ::Type{Int16}) = trunc_int(Int16, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int128, ::Type{Int16}) = trunc_int(Int16, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt8, ::Type{Int16}) = convert(Int16, x)
-
-#@ base/int.jl:622-638 made 635
-rem(x::UInt16, ::Type{Int16}) = bitcast(Int16, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt32, ::Type{Int16}) = trunc_int(Int16, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt64, ::Type{Int16}) = trunc_int(Int16, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt128, ::Type{Int16}) = trunc_int(Int16, x)
-
-#@ base/int.jl:622-638 made 627
-rem(x::Bool, ::Type{Int16}) = convert(Int16, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int8, ::Type{Int32}) = sext_int(Int32, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int16, ::Type{Int32}) = sext_int(Int32, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int64, ::Type{Int32}) = trunc_int(Int32, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int128, ::Type{Int32}) = trunc_int(Int32, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt8, ::Type{Int32}) = convert(Int32, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt16, ::Type{Int32}) = convert(Int32, x)
-
-#@ base/int.jl:622-638 made 635
-rem(x::UInt32, ::Type{Int32}) = bitcast(Int32, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt64, ::Type{Int32}) = trunc_int(Int32, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt128, ::Type{Int32}) = trunc_int(Int32, x)
-
-#@ base/int.jl:622-638 made 627
-rem(x::Bool, ::Type{Int32}) = convert(Int32, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int8, ::Type{Int64}) = sext_int(Int64, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int16, ::Type{Int64}) = sext_int(Int64, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int32, ::Type{Int64}) = sext_int(Int64, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int128, ::Type{Int64}) = trunc_int(Int64, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt8, ::Type{Int64}) = convert(Int64, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt16, ::Type{Int64}) = convert(Int64, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt32, ::Type{Int64}) = convert(Int64, x)
-
-#@ base/int.jl:622-638 made 635
-rem(x::UInt64, ::Type{Int64}) = bitcast(Int64, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::UInt128, ::Type{Int64}) = trunc_int(Int64, x)
-
-#@ base/int.jl:622-638 made 627
-rem(x::Bool, ::Type{Int64}) = convert(Int64, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int8, ::Type{Int128}) = sext_int(Int128, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int16, ::Type{Int128}) = sext_int(Int128, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int32, ::Type{Int128}) = sext_int(Int128, x)
-
-#@ base/int.jl:622-638 made 630
-rem(x::Int64, ::Type{Int128}) = sext_int(Int128, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt8, ::Type{Int128}) = convert(Int128, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt16, ::Type{Int128}) = convert(Int128, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt32, ::Type{Int128}) = convert(Int128, x)
-
-#@ base/int.jl:622-638 made 632
-rem(x::UInt64, ::Type{Int128}) = convert(Int128, x)
-
-#@ base/int.jl:622-638 made 635
-rem(x::UInt128, ::Type{Int128}) = bitcast(Int128, x)
-
-#@ base/int.jl:622-638 made 627
-rem(x::Bool, ::Type{Int128}) = convert(Int128, x)
-
-#@ base/int.jl:622-638 made 635
-rem(x::Int8, ::Type{UInt8}) = bitcast(UInt8, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int16, ::Type{UInt8}) = trunc_int(UInt8, x)
-
-#@ base/int.jl:622-638 made 625
-rem(x::Int32, ::Type{UInt8}) = trunc_int(UInt8, x)
+#@ base/int.jl:578-578
+(<=)(x::T, y::T) where {T<:BitSigned}   = sle_int(x, y)

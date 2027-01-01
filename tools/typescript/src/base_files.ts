@@ -39,7 +39,6 @@ const QUIET = new Set(["using", "import", "export", "public", "@doc", "Identifie
  * that another method or a builtin answers now. */
 const STOPS: [RegExp, string][] = [
   [/::NamedTuple\s*[,);]/, "dispatch can't decide `::NamedTuple` (R1581)"],
-  [/^cconvert\(::Type\{<:Ptr\}/, "dispatch can't decide `::Type{<:Ptr}` against another type (R1580)"],
 ];
 
 export type Statement = { file: string; from: number; to: number; module: string; kind: string; names: string; methods: number; not: string; needs: string; at: number; made: string };

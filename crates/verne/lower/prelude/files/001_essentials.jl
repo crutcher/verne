@@ -161,6 +161,9 @@ unsigned(x::Int) = reinterpret(UInt, x)
 #@ base/essentials.jl:721-721
 signed(x::UInt) = reinterpret(Int, x)
 
+#@ base/essentials.jl:741-741
+cconvert(::Type{<:Ptr}, x) = x # but defer the conversion to Ptr to unsafe_convert
+
 #@ base/essentials.jl:743-743
 unsafe_convert(::Type{T}, x::T) where {T<:Ptr} = x  # to resolve ambiguity with the next method
 
