@@ -13,15 +13,15 @@
 use crate::ahead::Ahead;
 use crate::builtins::{binary, builtin_of, unary, value_op};
 use crate::code::{self, Code};
-use crate::eval_ir::{all_owned, args_for, closed, code_at, dispatch_through, entry_frame, eq_inside, made_reach, made_value, may_take, meets_base, moved_one, put_slot, put_value, read, Called, Control, Dest, Machine, SControl, State, Suspended};
-use crate::marks::stage_a_entry;
+use crate::eval_ir::{all_owned, args_for, closed, code_at, dispatch_through, entry_frame, eq_inside, made_reach, made_value, may_take, meets_base, moved_one, put_slot, put_value, read, static_at, type_values, Called, Control, Dest, Machine, SControl, State, Suspended};
 use crate::ops::{canon, op_of};
+use crate::process::Defs;
 use crate::store;
 use crate::unheld::{unheld, win_ids, win_own};
 use base::int64;
 use base::values::{same_bytes, Outcome, TyRef, Value};
 use core::marker::Model;
-use dispatch::{new_cache, Dispatched};
+use dispatch::{new_cache, static_slots, Dispatched};
 use ir::{Module, Operand, Rhs, Stmt, Target};
 use lexer::scan::same;
 use types::builtins::{ANYTYPE, BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, STRING, SUBSTRING_STRING, SYMBOL, TYPEOFBOTTOM, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
@@ -81,18 +81,20 @@ fn key_is(a: Key, b: Key) -> bool
     }
 }
 
-/// The body, from 0, that a call of the callee of key `key`, named `own`, on values of keys `tags` enters (`sp.Pin`).
+/// The body, from 0, that a call of the callee of key `key`, named `own`, on values of keys `tags` enters, and the static parameters it
+/// runs with (`sp.Pin`).
 #[derive(Drop)]
 pub struct Pin {
     key: Key,
     own: Vec<u8>,
     tags: Vec<Key>,
     body: usize,
+    statics: Vec<Option<Value>>,
 }
 
 impl Model for Pin {
     ghost Value = { sp.Pin };
-    ghost Pin = { λ key own tags body. record { key = key; own = own; tags = tags; body = body } };
+    ghost Pin = { λ key own tags body statics. record { key = key; own = own; tags = tags; body = body; statics = statics } };
 }
 
 /// Where what is remembered stands, by a hash: of each entry its hash, and, where there are more than 16, a table of `slots`, each the
@@ -457,6 +459,27 @@ fn type_found(st: &[Node], ks: &[Key]) -> Option<u32>
     }
 }
 
+/// The static parameters that table entry `k` runs with for a call of type `ct` in world `w`, where the search for them makes no new type.
+fn statics_kept(defs: &mut Defs, w: u64, ct: u32, k: usize) -> Option<Vec<Option<Value>>>
+    ensures same { defs.new ≡ defs.old }
+    ensures { (r : _) → result ≡ Some r → spec.statics_at defs.old w ct k ≡ (prs.Defs.store defs.old, r) }
+{
+    if k >= defs.table.len() {
+        return None;
+    }
+    if let TyRef::TyA(_) = defs.table[k].sig {
+        return Some(Vec::new());
+    }
+    let len = defs.store.len();
+    let env = static_slots(&mut defs.store, &defs.decls, &defs.g, w, ct, &defs.table[k]);
+    if defs.store.len() != len {
+        defs.cache = new_cache();
+        defs.store.truncate(len);
+        return None;
+    }
+    Some(type_values(&defs.store, &defs.decls, &env))
+}
+
 /// The body that the callee `fv`, of key `key` and named `own`, enters on the values `vs`, as the machine's call finds it: where
 /// dispatch runs one method, and none of the machine's checks on the way refuses it.
 fn pin(fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine) -> Option<Pin>
@@ -464,7 +487,7 @@ fn pin(fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
     ensures same { m.new ≡ m.old }
     ensures {
         (k : sp.Pin) → result ≡ Some k → (sp.Pin.key k ≡ key) × (sp.Pin.own k ≡ own.now) × (sp.tagged (sp.Pin.tags k) vs.now ≡ true)
-          × pin.Pins (spec.Machine.process m.old) (spec.frame_at m.old) (sp.Pin.key k) (sp.Pin.own k) (sp.Pin.tags k) (sp.Pin.body k)
+          × pin.Pins (spec.Machine.process m.old) (spec.frame_at m.old) (sp.Pin.key k) (sp.Pin.own k) (sp.Pin.tags k) (sp.Pin.body k) (sp.Pin.statics k)
     }
 {
     if made_value(store::seals_of(&m.process), fv) {
@@ -489,10 +512,8 @@ fn pin(fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
         return None;
     };
     let j = *j;
+    let statics = statics_kept(&mut m.process.store.defs, m.frame.at, ct, j)?;
     let d = store::defs_of(&m.process);
-    if !stage_a_entry(d, j) {
-        return None;
-    }
     if unheld(&d.store, &d.decls, own, ct as usize, &win_ids(&d.store, &d.decls, &d.table, &r), win_own(store::seals_of(&m.process), d, &r)) {
         return None;
     }
@@ -500,21 +521,36 @@ fn pin(fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
         return None;
     }
     let body = d.table[j].method as usize;
-    Some(Pin { key, own: own.to_vec(), tags, body })
+    Some(Pin { key, own: own.to_vec(), tags, body, statics })
 }
 
-/// The body that one of these few calls goes to.
-fn pinned(calls: &[Pin], key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
+/// A copy of a method's static parameters.
+fn copied(vs: &[Option<Value>]) -> Vec<Option<Value>>
+    ensures { result ≡ vs.now }
+{
+    let mut out: Vec<Option<Value>> = Vec::new();
+    for v in vs {
+        let c = match v {
+            Some(x) => Some(x.clone()),
+            None => None,
+        };
+        out.push(c);
+    }
+    out
+}
+
+/// The body that one of these few calls goes to, and its static parameters.
+fn pinned(calls: &[Pin], key: Key, own: &[u8], vs: &[Value]) -> Option<(usize, Vec<Option<Value>>)>
     ensures {
-        (p : prs.Process) (w b : ℕ) → lem.Knowns p w calls.now → result ≡ Some b
-          → (ks : _) × pin.Pins p w key own.now ks b × (sp.tagged ks vs.now ≡ true)
+        (p : prs.Process) (w b : ℕ) (sv : _) → lem.Knowns p w calls.now → result ≡ Some (b, sv)
+          → (ks : _) × pin.Pins p w key own.now ks b sv × (sp.tagged ks vs.now ≡ true)
     }
 {
     for k in calls {
         if key_is(k.key, key) {
             if tagged(&k.tags, vs) {
                 if same_bytes(&k.own, own) {
-                    return Some(k.body);
+                    return Some((k.body, copied(&k.statics)));
                 }
             }
         }
@@ -522,11 +558,11 @@ fn pinned(calls: &[Pin], key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
     None
 }
 
-/// The body remembered for the callee of key `key`, named `own`, on the values `vs`.
-fn known(calls: &Pins, key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
+/// The body remembered for the callee of key `key`, named `own`, on the values `vs`, and its static parameters.
+fn known(calls: &Pins, key: Key, own: &[u8], vs: &[Value]) -> Option<(usize, Vec<Option<Value>>)>
     ensures {
-        (p : prs.Process) (w b : ℕ) → lem.Knowns p w calls.now → result ≡ Some b
-          → (ks : _) × pin.Pins p w key own.now ks b × (sp.tagged ks vs.now ≡ true)
+        (p : prs.Process) (w b : ℕ) (sv : _) → lem.Knowns p w calls.now → result ≡ Some (b, sv)
+          → (ks : _) × pin.Pins p w key own.now ks b sv × (sp.tagged ks vs.now ≡ true)
     }
 {
     if calls.at.few() {
@@ -543,7 +579,7 @@ fn known(calls: &Pins, key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
         if key_is(k.key, key) {
             if tagged(&k.tags, vs) {
                 if same_bytes(&k.own, own) {
-                    return Some(k.body);
+                    return Some((k.body, copied(&k.statics)));
                 }
             }
         }
@@ -779,13 +815,13 @@ fn entered_by(bs: &[Code], fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &m
     ensures kept { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
     ensures { (r : _) → result ≡ Some r → lem.Enters bs.now fv.now vs.now m.old r }
 {
-    let b = match known(calls, key, own, vs) {
-        Some(b) => b,
+    let (b, statics) = match known(calls, key, own, vs) {
+        Some(r) => r,
         None => {
             let k = pin(fv, key, own, vs, m)?;
-            let b = k.body;
+            let r = (k.body, copied(&k.statics));
             calls.push(k);
-            b
+            r
         }
     };
     if b >= bs.len() {
@@ -793,7 +829,9 @@ fn entered_by(bs: &[Code], fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &m
     }
     let body = &bs[b];
     let ys = args_for(body, vs)?;
-    Some(Called::Enter(b + 1, entry_frame(b + 1, body, fv, &ys, m.frame.at)))
+    let mut fr = entry_frame(b + 1, body, fv, &ys, m.frame.at);
+    fr.statics = statics;
+    Some(Called::Enter(b + 1, fr))
 }
 
 /// What the call `xs` gives (`spec.s_call_with`), where a stretch makes it: a builtin's answer, or a method's entry. If none, the machine is
@@ -930,6 +968,11 @@ fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, caller
         }
         Stmt::Atom(x) => {
             let v = value_of(c, x, m, names)?;
+            put_value(i, v, m);
+            return Some(SControl::Plain(Control::Next));
+        }
+        Stmt::StaticParam(k) => {
+            let v = static_at(&m.frame.statics, *k)?;
             put_value(i, v, m);
             return Some(SControl::Plain(Control::Next));
         }
