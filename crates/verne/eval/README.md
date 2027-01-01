@@ -284,6 +284,16 @@ A call that dispatch runs one method for (E4 layer 4, option A of the note on #3
 | `one-apply`, `one-probe`, `one-fn` | `s_apply`, `probe` and `s_fn` of a pinned call. |
 | `literals`, `traverse-literals`, `entry_of-fn`, `one-call` | A call statement whose arguments are all literals: `one-call` gives the function the global holds and the pinned call's `OneEnd`. |
 
+## Exported lemmas (`lemmas/FieldTypes.antt`, #1237)
+
+What `new` makes has fields of the types that its struct declares, as far as a declaration without subtypes says it
+(`Define.field_ok`): a field declared `Int64` holds an `Int64` or is unset.
+
+| Name | Says |
+|---|---|
+| `Typed`, `Made` | The fields `fs` of declaration `k` are each of its declared type; an instance with such fields. |
+| `new_of-typed`, `new_ref-typed` | An instance that `new` makes is `Made`; a mutable struct's cell has `Typed` fields. |
+
 ## Exported lemmas (`lemmas/ValidSlot.antt`, #4391)
 
 From "dispatch chose `f(x::Int64)`" to "slot `x` holds an `Int64`", for a method with a closed signature that isn't a
