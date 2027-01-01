@@ -1158,7 +1158,8 @@ What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, fro
 what the pass makes of them: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The output sees and tells the
 same as the input, with fewer cells, and leaves the same process behind, all up to a map of cells' and types' numbers
 (`specs/ProcessShift.antt`). It may take more steps. It nests no deeper where the input ends, and up to what the input told;
-where the input runs on and tells nothing more, that isn't said yet (#4012). The relation speaks only of runs in which every
+where the input runs on and tells nothing more, that isn't said yet (#4012). Where Verne refuses the input it refuses the output, after
+the same exchanges; only a heap without room for a cell is an exception (#4053). The relation speaks only of runs in which every
 allocation was granted: a program may catch a failed one once it throws (#3601), and a pass that drops the cell drops the
 error too.
 
@@ -1169,9 +1170,122 @@ error too.
 | `call-kept`, `print-kept`, `print-before-loop`, `no-new-cell`, `no-deeper` | Refused in what the outside sees: a foreign call or a print dropped, also before a loop that never ends; a cell added; a call added, which overflows at the last depth. |
 | `global-kept`, `field-kept` | Refused in what is left behind: a global's write dropped, another field in a new cell. |
 | `old-cell`, `held-cell`, `two-cells` | Refused in the numbers: one old cell for another, a cell dropped that the program ends with, two cells made one. |
+| `refusal-kept`, `refusal-ends`, `refusal-told-once` | Refused where Verne refuses the input: an answer, a loop without an end, one more print before the refusal. |
 | `first_asked`, `address-same`, `by_number`, `address-moves` | A binding of `Host` that numbers addresses in the order in which they're asked: an address after a dead cell is the same without that cell. Under `by_number`, which makes it from the cell's number, it isn't. |
 | `refused-kept`, `held-needed` | A refused cell isn't a dropped one; without `Held` no pass could drop a cell. |
 | `Quick`, `quick-passes`, `passes-quick` | `Passes` between two programs from one start, from runs that compute and back. |
+
+## Exported lemmas (`lemmas/TwoRuns.antt`, `lemmas/PassLift.antt`, #3963)
+
+A pass is proved from one lemma for each statement that it leaves. `Rattle.eval.specs.Lemmas.TwoRuns` lifts them to all calls, and
+`Rattle.eval.specs.Lemmas.PassLift` to `Passes`. `Lemmas.LoopPasses`, `Lemmas.LoopCell` and `Lemmas.CallPasses` use both, on programs that
+don't end by themselves. Each statement of the output needs at least one step of the input's.
+
+| Name | Says |
+|---|---|
+| `lift-two` | If each statement of the output follows the input's, so does every call, at every depth and number of steps. |
+| `both-follow`, `skips`, `calls-follow` | How a statement follows: one of both that calls nothing, one that the output hasn't, a call of both. |
+| `passes-lifted` | So the output passes, if the two starts are related. |
+| `ends-root` | What the proof says of two runs that ended holds of the whole runs. |
+| `loop-passes` | `f()` goes from `while true; f(); print(7); end`, with `f() = 7`. |
+| `loop-cell-passes` | `C(1)` goes from `while true; C(1); print(7); end`: the shift grows in each round. |
+| `call-passes` | A jump goes from the body of `f() = f()`. |
+
+## Joining the logs of two commands at a cut (#4044)
+
+The first command finishes. The second can stop at any step. A map of cells goes from the output to the input.
+If the first command drops a cell, the common map must keep that cell out of its image.
+
+| File in `lemmas/` | How to use it |
+|---|---|
+| `JoinLogs.antt` | Get `First` from `Leaves` with `first-of`, or give just the facts about the first pair of logs. Call `join-told` or `join-covers` with the second prefix proof and `Apart`. This says that the next output number goes at least as high as the input heap's size. |
+| `Recover.antt` | If the map gives no such promise, use `told-from-log` or `covers-from-log`. On the matched prefixes, input grants must be fresh. If the matched output prefix lacks the next grant, moving cells beyond the old heap must leave that prefix alone. `recover` keeps all four maps of type numbers. |
+| `LogCuts.antt` | Try an empty prefix, a grant in the suffix and a matched grant. An address request for a missing cell shows how two separate witnesses can fail to join. |
+| `PrintCuts.antt` | Drop the unused cell in `C(1); 7`, then print 8 once and 7 forever. The same map works throughout the loop. A separate check fails the second command's first write. |
+
+The rules concern the recorded logs. The caller decides whether to start the second command and supplies the facts
+about the numbers in the two prefixes. Check the proofs with `bazel test --config=layer //crates/verne/eval/...`.
+
+## Exported lemmas (`lemmas/CallsMade.antt`, `lemmas/TupleFirst.antt`, #4039)
+
+When replacing methods, give three rules (`Valid`). Show which statements do the same work before entry,
+which calls return the same answer including effects, and which bodies are copied. Then prove the
+conditions (`Visits`) for the first run alone. It follows the actual jumps and catches. At a copied
+call it looks inside. At an answered call the rule for the whole call does that work.
+
+The root code stays the same. Eval can read a body's header even on failed dispatch. Setup includes
+the entry frame, so changes to the number of slots or statements can need a different rule.
+For example, correcting how `z = (x, y) = x` is lowered (#3035) can turn `z + 0` from a sum into an error.
+That changes the root and is outside this theorem.
+
+| Name | Says |
+|---|---|
+| `same-eval`, `same-machine` | At equal depth and fuel, the result, binding state and process agree. Only the restored bodies may differ. |
+| `same-interaction` | Through the recording binding, every exchange and the ending agree. |
+| `tuple-first` | Replace `t[1]` with the host's `first(t)` on pairs of Int64s before any user module exists, at every depth and fuel. |
+
+## Exported lemmas (`lemmas/SameRun.antt`, #3963)
+
+`Passes` speaks of bindings (`Host`) to which a cell's number means nothing. `Rattle.eval.specs.Lemmas.SameRun` has the relation for
+`fx.counted` too, which the command line uses, and, where the program asks for no pointer's number, for a binding that makes addresses
+from the cells' numbers.
+
+| Name | Says |
+|---|---|
+| `same-run` | Under two bindings that answer alike but for a pointer's number a program runs the same, or it asks for one and did the same before. |
+| `stock-does`, `stock-ahead`, `stock-behind`, `stock-refuses` | The four parts of `Passes` under `fx.counted` with a `Host`'s model of calls, for every program. |
+| `celled-does`, `celled-ahead`, `celled-behind`, `celled-refuses` | The same under a binding that makes addresses from the cells' numbers, where the program asks for none. |
+| `refusing-akin` | The refusing binding answers as `first_asked` does, but for a pointer's number. |
+
+## Exported lemmas (`lemmas/HeapMap.antt`, `lemmas/AddressBook.antt`, #3915, #3918 and #4000)
+
+One program's state in two heaps, the second with cells that the first doesn't have, related by a map of handles
+(`specs/HeapMap.antt`). `RunLaw` in `specs/HeapLaw.antt` states that the runs from the two are one run renamed, under any binding
+that is blind to a cell's number (`Blind`). It isn't proved. It is said of a run from the longer heap that eval doesn't refuse.
+
+| Name | Says |
+|---|---|
+| `host-blind` | Every binding of the pass relation (`Host`) is blind. |
+| `address-seen`, `resolve-seen` | Under a binding whose addresses come from a cell's number, the law is false: each by a whole program. |
+| `address-kept`, `pointer-kept` | With addresses numbered in the order they are first asked, the same two programs end alike. |
+| `room-seen` | Why the law starts from the longer heap: at the last handle, 2^32, eval refuses it a cell that the shorter one gets. |
+| `extra-cells`, `extra-process` | New cells in a heap that names only its own cells: old handles stay, and later ones move up by the number of new cells (`skip`). |
+| `counted-blind`, `by_book-blind` | `fx.counted`, which numbers addresses so, is blind if its model of calls is; `by_book` is the smallest such binding. |
+| `guess-met`, `guess-differs` | Why it remembers the integers that a program guessed: else one integer makes two pointers that `===` tells apart. |
+| `recorded-blind` | A blind binding with its exchanges recorded is blind, the log renamed. |
+
+## Exported lemmas (`lemmas/HeapSteps.antt`, #3915 and #3918)
+
+What a run does with its heap, from two heaps related by `specs/HeapMap.antt`. The map need only be injective, and the second
+heap no shorter than the first.
+
+| Name | Says |
+|---|---|
+| `cell_field-cn`, `getprop-cn` | A field read gives the value renamed, or the same error. |
+| `setfield_p-cn`, `swapfield_p-cn`, `put_slot-cn` | A write gives one outcome renamed and leaves heaps related by the same map. |
+| `typeof_in-cn`, `isa_in-cn`, `field_value-cn` | A value and the value renamed have one type, so a typed field takes both or neither. |
+| `alloc-heap`, `alloc-cn` | A new cell goes to each heap's next handle, related by the same map. |
+
+## Exported lemmas (`lemmas/HeapMachine.antt`, #3915 and #3918)
+
+A machine's steps from two machines whose heaps are related by `specs/HeapMap.antt`: `StepMap` and `Sim` relate two steps, with
+rules for composing them (`sim-pure`, `sim-throw`, `sim-bind`). `new-statement`: the statement `new(T, args…)`, with operands
+that read the frame, asks for the same cell renamed, or gives the same instance or error. `new-answered`: once granted, the cell goes
+to each heap's next handle, and the machines after are related.
+
+## Exported lemmas (`lemmas/PassesFrom.antt`, #3915)
+
+`specs/PassesFrom.antt`'s `PassesFrom p Bodies A B` is `Passes` from any two starts that hold one program's state (`ProcRel`),
+with what the next part of the program needs of the two processes left behind (`Leaves`).
+
+| Name | Says |
+|---|---|
+| `passes-at` | At any one start, so also at one process and the shift `still`, it is `Passes`. |
+| `in-turn` | One part and then another: if each is a pass, so are the two in turn. |
+| `one-changed` | One statement that a pass changed, in a program of statements run in turn, is a pass on the program, given that each other statement is one on itself. |
+| `once-start`, `twice-same`, `twice-seen` | `ProcRel` asks that the input's tables hold no type twice. A program's first process holds none twice. Without the condition `typeof((1,))` is no pass on itself. |
+
+Of the runs that end. That a statement which no pass changed is a pass on itself is a premise, not proved.
 
 ## How it is checked
 

@@ -1,0 +1,574 @@
+-- Two runs of the machine, related statement by statement (#3963, a layer of #3687): if each statement of one program (the
+-- output) follows the other's (the input's), so does every call, at every depth and number of steps (`lift-two`). So a pass is
+-- proved from one lemma for each statement that it leaves, and no proof goes through the machine's recursion again.
+--
+-- **What the two have in common** is a parameter, `Pair`: what holds before a pair of statements (`At`), and of two runs that ended
+-- (`Ends`); and an order on the bindings' states that only grow, as a log does (`Growth`).
+--
+-- **What a statement of the output has to do** (`Follows`), one of:
+-- - it goes on to a pair of statements where `At` holds again, and the input gets there from its own by at least one step;
+-- - it ends the run, as the input's does (`Meets`);
+-- - the input gave up there: it was given an answer that no output has to follow, or it has no room for a cell.
+--
+-- **For the lemmas:**
+-- - `both-follow`: a statement of both that calls nothing;
+-- - `skips`: a statement that the output hasn't. It has to settle (`Settles`): to do the same from some depth and number of steps on,
+--   and with less of them to end at that limit;
+-- - `calls-follow`: a call of both, from what `Calls` says of the two bodies.
+--
+-- **Depth and steps:** where the input ends within some of both and didn't give up, the output ends within the same, if `Ends` relates
+-- no run at a limit. Otherwise an output at a limit needs an input at one with the same two, but not at the same one (`limited`): it
+-- may overflow where the input only runs on (#4012).
+-- **Each statement of the output needs a step of the input's**: a pass that adds statements to a loop isn't covered.
+--
+-- Not here: that a statement of both does the same from two related machines (#3915).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌≤◌, ◌^◌
+from native.Bool use ltb
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Exception, ok, thrown, exhausted, stack_overflow
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Process use Event
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.PassRelation use stuck, full_heap
+from Rattle.eval.specs.EvalIr use catchable, Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, Answers, told_m, answered, Asked, ask_new, ask_call, ask_world, ask_resolve, ask_address,
+    Dest, deliver, SControl, plain, s_call, s_ask, s_step, enter, body_at, run_called, run_control, returned_from, step_with, step_result, caught, stmt_at, run_from_with, runner,
+    on_m, with_frame, returning, flown, heap_end
+
+-- What a run gives.
+abbrev pub Run : Type 0 → Type 0
+Run S = Result × (Machine × S)
+
+-- ---- Limits
+
+-- What a run at its limits throws, its own or a call's.
+abbrev pub limit : Exception → Bool
+limit exhausted = true
+limit stack_overflow = true
+limit other = false
+
+-- Whether a run ended because its depth or its steps did.
+abbrev pub limited : Result → Bool
+limited out_of_fuel = true
+limited (finished (thrown y)) = limit y
+limited (finished (ok v)) = false
+
+limit-uncaught : (y : Exception) → limit y ≡ true → catchable y ≡ false
+limit-uncaught exhausted e = refl
+limit-uncaught stack_overflow e = refl
+limit-uncaught other e = grind (e)
+
+-- ---- What is only added to
+
+-- An order that a binding's state only goes up in, with every answer: a log, or a counter.
+pub record Growth {S : Type 0} (fa : Answers S) : Type 1 where
+  pub Grow : S → S → Type 0
+  pub same : (s : S) → Grow s s
+  pub on : (a b c : S) → Grow a b → Grow b c → Grow a c
+  pub ask : (s : S) (q : fx.Ask) → Grow s (fa.0 s q).1
+  pub tell : (s : S) (e : Event) → Grow s (fa.1 s e).1
+
+mod _ {S : Type 0} (fa : Answers S) (G : Growth fa) where
+  abbrev Grow : S → S → Type 0
+  Grow = Growth.Grow G
+
+  tells-grow : (s : S) (es : List Event) → Grow s (bd.tell_all fa.1 s es).1
+  unfolding bd.tell_all
+  tells-grow s [] = Growth.same G s
+  tells-grow s (e ∷ es) = Growth.on G _ _ _ (Growth.tell G s e) (tells-grow (fa.1 s e).1 es)
+
+  told-grow : {A : Type 0} (k : MS Machine A) (ms : Machine × S) → Grow ms.1 (told_m fa k ms).1.1
+  unfolding told_m
+  told-grow k ms = tells-grow ms.1 _
+
+  answered-grow : (q : Asked) (dst : Dest) (ms : Machine × S) → Grow ms.1 (answered fa q dst ms).1.1
+  answered-grow (ask_new c) dst ms = elim (ltb (heap_end ms.0) (2 ^ 32)) as (λ b. ltb (heap_end ms.0) (2 ^ 32) ≡ b → Grow ms.1 (answered fa (ask_new c) dst ms).1.1) [
+    | true ↦ λ e. rw (e) (Growth.ask G ms.1 _)
+    | false ↦ λ e. rw (e) (Growth.same G ms.1) ] refl
+  answered-grow (ask_call q) dst ms = Growth.ask G ms.1 _
+  answered-grow (ask_world v) dst ms = Growth.ask G ms.1 _
+  answered-grow (ask_resolve k dn) dst ms = Growth.ask G ms.1 _
+  answered-grow (ask_address sg c o) dst ms = Growth.ask G ms.1 _
+
+  bind-grow : {A C : Type 0} (x : Step A × (Machine × S)) (h : A → MS (Machine × S) C) (s : S) → Grow s x.1.1
+    → ((a : A) (u : Machine × S) → Grow u.1 (h a u).1.1) → Grow s (bind_step x h).1.1
+  bind-grow (done a, u) h s g k = Growth.on G _ _ _ g (k a u)
+  bind-grow (stop y, u) h s g k = g
+
+  -- A runner that only adds.
+  abbrev pub Adds : (Code → Machine × S → Run S) → Type 0
+  Adds r = (c : Code) (ms : Machine × S) → Grow ms.1 (r c ms).1.1
+
+  returned-kept : (x : Run S) (ms : Machine × S) → Grow ms.1 x.1.1 → Grow ms.1 (returned_from x ms).1.1
+  returned-kept (finished o, u) ms g = g
+  returned-kept (out_of_fuel, u) ms g = g
+
+  called-grow : (r : Code → Machine × S → Run S) → Adds r → (bs : Option (List Code)) (k : ℕ) (fr : Frame) (ms : Machine × S)
+    → Grow ms.1 (run_called r bs (enter k fr) ms).1.1
+  called-grow r a bs k fr ms = elim (body_at bs k) as (λ o. body_at bs k ≡ o → Grow ms.1 (run_called r bs (enter k fr) ms).1.1) [
+    | none ↦ λ e. rw (e) (Growth.same G ms.1)
+    | some body ↦ λ e. rw (e) (returned-kept (r body (with_frame fr ms.0, ms.1)) ms (a body (with_frame fr ms.0, ms.1))) ] refl
+
+  pub control-grow : (r : Code → Machine × S → Run S) → Adds r → (bs : Option (List Code)) (c : SControl) (ms : Machine × S)
+    → Grow ms.1 (run_control fa r bs c ms).1.1
+  control-grow r a bs (plain c) ms = Growth.same G ms.1
+  control-grow r a bs (s_call k fr dst) ms = bind-grow (run_called r bs (enter k fr) ms) (λ v. on_m (deliver dst v)) ms.1 (called-grow r a bs k fr ms) (λ v u. Growth.same G u.1)
+  control-grow r a bs (s_ask q dst) ms = answered-grow q dst ms
+
+  caught-kept : (j : ℕ) (x : Step Control × (Machine × S)) → (caught j x).1.1 ≡ x.1.1
+  caught-kept j (done c, u) = refl
+  caught-kept j (stop y, u) = refl
+
+  step-grow : (r : Code → Machine × S → Run S) → Adds r → (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S)
+    → Grow ms.1 (caught i (step_with fa r bs ci i st ms)).1.1
+  step-grow r a bs ci i st ms = subst (Grow ms.1) (sym (caught-kept i (step_with fa r bs ci i st ms)))
+    (bind-grow (told_m fa (s_step bs ci i st) ms) (run_control fa r bs) ms.1 (told-grow (s_step bs ci i st) ms) (λ c u. control-grow r a bs c u))
+
+  -- What follows a statement's step.
+  abbrev pub goes_on : (ℕ → Machine × S → Run S) → ℕ → Step Control × (Machine × S) → Run S
+  goes_on more i x = bind_split step_result x (λ c ms1. elim c [ | next ↦ more (suc i) ms1 | jump l ↦ more l ms1 | returned v ↦ (finished (ok v), ms1) ])
+
+  pub goes-grow : (more : ℕ → Machine × S → Run S) → ((i : ℕ) (u : Machine × S) → Grow u.1 (more i u).1.1) → (i : ℕ) (x : Step Control × (Machine × S))
+    → Grow x.1.1 (goes_on more i x).1.1
+  goes-grow more a i (done next, u) = a (suc i) u
+  goes-grow more a i (done (jump l), u) = a l u
+  goes-grow more a i (done (returned v), u) = Growth.same G u.1
+  goes-grow more a i (stop y, u) = Growth.same G u.1
+
+  pub from-grow : (r : ℕ → Code → Machine × S → Run S) → ((f : ℕ) → Adds (r f)) → (bs : Option (List Code)) (ci : Code) (f i : ℕ) (ms : Machine × S)
+    → Grow ms.1 (run_from_with fa r bs ci f i ms).1.1
+  from-grow r a bs ci zero i ms = Growth.same G ms.1
+  from-grow r a bs ci (suc f) i ms = elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → Grow ms.1 (run_from_with fa r bs ci (suc f) i ms).1.1) [
+    | none ↦ λ e. rw (e) (Growth.same G ms.1)
+    | some st ↦ λ e. rw (e) (Growth.on G _ _ _ (step-grow (r f) (a f) bs ci i st ms)
+        (goes-grow (λ i u. run_from_with fa r bs ci f i u) (λ i u. from-grow r a bs ci f i u) i (caught i (step_with fa (r f) bs ci i st ms)))) ] refl
+
+  pub runner-grow : (bs : Option (List Code)) (d f : ℕ) → Adds (runner fa bs d f)
+  unfolding runner
+  runner-grow bs zero f c ms = Growth.same G ms.1
+  runner-grow bs (suc d) f c ms = from-grow (runner fa bs d) (runner-grow bs d) bs c f 1 ms
+
+  -- ---- More depth and more steps
+
+  -- The run with more depth or steps: the same, if they sufficed, and otherwise one that goes on.
+  abbrev pub More : Run S → Run S → Type 0
+  More x y = (y ≡ x) ⊎ ((limited x.0 ≡ true) × Grow x.1.1 y.1.1)
+
+  abbrev Halted : {A : Type 0} → Step A → Type 0
+  Halted {A} s = (z : Exception) × (s ≡ stop z) × (limit z ≡ true)
+
+  abbrev StepMore : {A : Type 0} → Step A × (Machine × S) → Step A × (Machine × S) → Type 0
+  StepMore x y = (y ≡ x) ⊎ (Halted x.0 × Grow x.1.1 y.1.1)
+
+  bind-more : {A C : Type 0} (x y : Step A × (Machine × S)) (h h2 : A → MS (Machine × S) C) → StepMore x y
+    → ((a : A) (u : Machine × S) → StepMore (h a u) (h2 a u)) → ((a : A) (u : Machine × S) → Grow u.1 (h2 a u).1.1)
+    → StepMore (bind_step x h) (bind_step y h2)
+  bind-more (done a, u) y h h2 (inl e) k g = subst (λ y. StepMore (h a u) (bind_step y h2)) (sym e) (k a u)
+  bind-more (stop z, u) y h h2 (inl e) k g = inl (ap (λ y. bind_step y h2) e)
+  bind-more (done a, u) y h h2 (inr ((z, e, q), l)) k g = grind (e)
+  bind-more (stop z, u) y h h2 (inr ((z2, e, q), l)) k g = let i : z ≡ z2 = grind (e) in inr ((z, refl, ap limit i ∙ q), bind-grow y h2 u.1 l g)
+
+  returned-state : (x : Run S) (ms : Machine × S) → (returned_from x ms).1.1 ≡ x.1.1
+  returned-state (finished o, u) ms = refl
+  returned-state (out_of_fuel, u) ms = refl
+
+  returned-more : (x y : Run S) (ms : Machine × S) → More x y → StepMore (returned_from x ms) (returned_from y ms)
+  returned-more x y ms (inl e) = inl (ap (λ y. returned_from y ms) e)
+  returned-more (out_of_fuel, u) y ms (inr (e, l)) = inr ((exhausted, refl, refl), subst (Grow u.1) (sym (returned-state y ms)) l)
+  returned-more (finished (thrown z), u) y ms (inr (e, l)) = inr ((z, refl, e), subst (Grow u.1) (sym (returned-state y ms)) l)
+  returned-more (finished (ok v), u) y ms (inr (e, l)) = grind (e)
+
+  -- Two runners, the second with more depth or steps.
+  abbrev pub Mores : (r r2 : Code → Machine × S → Run S) → Type 0
+  Mores r r2 = (c : Code) (ms : Machine × S) → More (r c ms) (r2 c ms)
+
+  called-more : (r r2 : Code → Machine × S → Run S) → Mores r r2 → (bs : Option (List Code)) (k : ℕ) (fr : Frame) (ms : Machine × S)
+    → StepMore (run_called r bs (enter k fr) ms) (run_called r2 bs (enter k fr) ms)
+  called-more r r2 m bs k fr ms = elim (body_at bs k) as (λ o. body_at bs k ≡ o → StepMore (run_called r bs (enter k fr) ms) (run_called r2 bs (enter k fr) ms)) [
+    | none ↦ λ e. rw (e) (inl refl)
+    | some body ↦ λ e. rw (e) (returned-more (r body (with_frame fr ms.0, ms.1)) (r2 body (with_frame fr ms.0, ms.1)) ms (m body (with_frame fr ms.0, ms.1))) ] refl
+
+  control-more : (r r2 : Code → Machine × S → Run S) → Mores r r2 → (bs : Option (List Code)) (c : SControl) (ms : Machine × S)
+    → StepMore (run_control fa r bs c ms) (run_control fa r2 bs c ms)
+  control-more r r2 m bs (plain c) ms = inl refl
+  control-more r r2 m bs (s_call k fr dst) ms = bind-more (run_called r bs (enter k fr) ms) (run_called r2 bs (enter k fr) ms) (λ v. on_m (deliver dst v)) (λ v. on_m (deliver dst v))
+    (called-more r r2 m bs k fr ms) (λ v u. inl refl) (λ v u. Growth.same G u.1)
+  control-more r r2 m bs (s_ask q dst) ms = inl refl
+
+  -- A throw that no handler catches ends the run with the machine as it was.
+  -- What may not be caught leaves the activation, with its entry in the flight.
+  caught-past : (j : ℕ) (z : Exception) (u : Machine × S) → catchable z ≡ false → caught j (stop z, u) ≡ (stop z, (flown j u.0, u.1))
+  caught-past j z u e = rw (e) refl
+
+  caught-more : (j : ℕ) (x y : Step Control × (Machine × S)) → StepMore x y → StepMore (caught j x) (caught j y)
+  caught-more j x y (inl e) = inl (ap (caught j) e)
+  caught-more j (done c, u) y (inr ((z, e, q), l)) = grind (e)
+  caught-more j (stop z, u) y (inr ((z2, e, q), l)) = let i : z ≡ z2 = grind (e) in let q2 = ap limit i ∙ q in
+    subst (λ x. StepMore x (caught j y)) (sym (caught-past j z u (limit-uncaught z q2))) (inr ((z, refl, q2), subst (Grow u.1) (sym (caught-kept j y)) l))
+
+  step-more : (r r2 : Code → Machine × S → Run S) → Mores r r2 → Adds r2 → (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S)
+    → StepMore (caught i (step_with fa r bs ci i st ms)) (caught i (step_with fa r2 bs ci i st ms))
+  step-more r r2 m a bs ci i st ms = caught-more i (step_with fa r bs ci i st ms) (step_with fa r2 bs ci i st ms)
+    (bind-more (told_m fa (s_step bs ci i st) ms) (told_m fa (s_step bs ci i st) ms) (run_control fa r bs) (run_control fa r2 bs) (inl refl)
+      (λ c u. control-more r r2 m bs c u) (λ c u. control-grow r2 a bs c u))
+
+  goes-more : (more more2 : ℕ → Machine × S → Run S) → ((i : ℕ) (u : Machine × S) → More (more i u) (more2 i u)) → ((i : ℕ) (u : Machine × S) → Grow u.1 (more2 i u).1.1)
+    → (i : ℕ) (x y : Step Control × (Machine × S)) → StepMore x y → More (goes_on more i x) (goes_on more2 i y)
+  goes-more more more2 m a i (done next, u) y (inl e) = subst (λ y. More (more (suc i) u) (goes_on more2 i y)) (sym e) (m (suc i) u)
+  goes-more more more2 m a i (done (jump l), u) y (inl e) = subst (λ y. More (more l u) (goes_on more2 i y)) (sym e) (m l u)
+  goes-more more more2 m a i (done (returned v), u) y (inl e) = inl (ap (goes_on more2 i) e)
+  goes-more more more2 m a i (stop z, u) y (inl e) = inl (ap (goes_on more2 i) e)
+  goes-more more more2 m a i (done c, u) y (inr ((z, e, q), l)) = grind (e)
+  goes-more more more2 m a i (stop z, u) y (inr ((z2, e, q), l)) = let j : z ≡ z2 = grind (e) in inr (ap limit j ∙ q, Growth.on G _ _ _ l (goes-grow more2 a i y))
+
+  pub from-more : (r r2 : ℕ → Code → Machine × S → Run S) → ((f : ℕ) → Adds (r2 f)) → ((f g : ℕ) → f ≤ g → Mores (r f) (r2 g))
+    → (bs : Option (List Code)) (ci : Code) (f g i : ℕ) (ms : Machine × S) → f ≤ g → More (run_from_with fa r bs ci f i ms) (run_from_with fa r2 bs ci g i ms)
+  from-more r r2 a m bs ci zero g i ms l = inr (refl, from-grow r2 a bs ci g i ms)
+  from-more r r2 a m bs ci (suc f) zero i ms l = let no : ⊥ = omega (l) in absurd no
+  from-more r r2 a m bs ci (suc f) (suc g) i ms l = elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → More (run_from_with fa r bs ci (suc f) i ms) (run_from_with fa r2 bs ci (suc g) i ms)) [
+    | none ↦ λ e. rw (e) (inl refl)
+    | some st ↦ λ e. rw (e) (goes-more (λ i u. run_from_with fa r bs ci f i u) (λ i u. run_from_with fa r2 bs ci g i u)
+        (λ i u. from-more r r2 a m bs ci f g i u (omega (l))) (λ i u. from-grow r2 a bs ci g i u) i (caught i (step_with fa (r f) bs ci i st ms)) (caught i (step_with fa (r2 g) bs ci i st ms))
+        (step-more (r f) (r2 g) (m f g (omega (l))) (a g) bs ci i st ms)) ] refl
+
+  -- **More depth and more steps:** a call that ended within the first does the same within the second.
+  pub runner-more : (bs : Option (List Code)) (d e f g : ℕ) → d ≤ e → f ≤ g → Mores (runner fa bs d f) (runner fa bs e g)
+  unfolding runner
+  runner-more bs zero e f g k l c ms = inr (refl, runner-grow bs e g c ms)
+  runner-more bs (suc d) zero f g k l c ms = let no : ⊥ = omega (k) in absurd no
+  runner-more bs (suc d) (suc e) f g k l c ms = from-more (runner fa bs d) (runner fa bs e) (runner-grow bs e) (λ f g l. runner-more bs d e f g (omega (k)) l) bs c f g 1 ms l
+
+-- ---- Two runs
+
+-- What relates a run of the input to one of the output. `W` says how far apart the two are (a map of numbers, say).
+pub record Pair {S : Type 0} (fa : Answers S) (G : Growth fa) : Type 1 where
+  pub W : Type 0
+  pub Up : W → W → Type 0
+  pub up-on : (u v w : W) → Up u v → Up v w → Up u w
+  -- Before statement `ia` of the input's `ca` and `ib` of the output's `cb`: the two bodies belong together, too.
+  pub At : Code → Code → ℕ → ℕ → W → Machine × S → Machine × S → Type 0
+  -- Two runs that ended.
+  pub Ends : W → Run S → Run S → Type 0
+  -- The input told and asked all that the output did.
+  pub Behind : S → S → Type 0
+  -- The output told all that the input did.
+  pub Told : S → S → Type 0
+  -- The input was given an answer that no output has to follow, and the output told all that the input did before.
+  pub Lost : S → S → Type 0
+  pub behind : (ca cb : Code) (ia ib : ℕ) (w : W) (x y : Machine × S) → At ca cb ia ib w x y → Behind x.1 y.1
+  pub told : (ca cb : Code) (ia ib : ℕ) (w : W) (x y : Machine × S) → At ca cb ia ib w x y → Told x.1 y.1
+  pub behind-on : (s s2 t : S) → Behind s t → Growth.Grow G s s2 → Behind s2 t
+  pub told-on : (s t t2 : S) → Told s t → Growth.Grow G t t2 → Told s t2
+  pub told-less : (s s2 t : S) → Told s2 t → Growth.Grow G s s2 → Told s t
+  pub lost-on : (s s2 t t2 : S) → Lost s t → Growth.Grow G s s2 → Growth.Grow G t t2 → Lost s2 t2
+
+-- Where a statement's step goes on, or how the run ends with it.
+abbrev pub goes_to : ℕ → Step Control → Option ℕ
+goes_to i (done next) = some (suc i)
+goes_to i (done (jump l)) = some l
+goes_to i other = none
+
+abbrev pub ends_in : Step Control → Option Result
+ends_in (done (returned v)) = some (finished (ok v))
+ends_in (stop y) = some (finished (thrown y))
+ends_in other = none
+
+mod _ {S : Type 0} (fa : Answers S) (G : Growth fa) (P : Pair fa G) (bsa bsb : Option (List Code)) where
+  abbrev Grows : S → S → Type 0
+  Grows = Growth.Grow G
+
+  -- An input that no output has to follow: it lost, or it has no room for a cell.
+  abbrev pub Given_up : Run S → S → Type 0
+  Given_up x t = Pair.Lost P x.1.1 t ⊎ ((stuck x.0 ≡ true) × full_heap (Machine.process x.1.0) × Pair.Told P x.1.1 t)
+
+  -- **What a run of the output is to the input's runs** `inp`, one for each depth and number of steps. It ended as the input
+  -- does, given enough of both; or its `d` and `f` weren't enough, and they aren't for the input, which told no more with
+  -- them; or the input gave up.
+  abbrev pub Meets : Pair.W P → ℕ → ℕ → (ℕ → ℕ → Run S) → Run S → Type 0
+  Meets w d f inp out = ((v : Pair.W P) × (z : Run S) × Pair.Up P w v × (limited z.0 ≡ false) × ((e n : ℕ) × (inp e n ≡ z)) × Pair.Ends P v z out)
+    ⊎ (((limited out.0 ≡ true) × (limited (inp d f).0 ≡ true) × Pair.Told P (inp d f).1.1 out.1.1 × ((e n : ℕ) × Pair.Behind P (inp e n).1.1 out.1.1))
+    ⊎ ((e n : ℕ) × Given_up (inp e n) out.1.1))
+
+  -- The input's runs do all that those from a later place do.
+  abbrev pub Beyond : (inp rest : ℕ → ℕ → Run S) → Type 0
+  Beyond inp rest = (e n : ℕ) → (e2 n2 : ℕ) × More fa G (rest e n) (inp e2 n2)
+
+  -- And take at least one step to get there: with `suc f` steps from here a run gets no further than with `f` from there.
+  abbrev pub Reaches : (inp rest : ℕ → ℕ → Run S) → ℕ → ℕ → Type 0
+  Reaches inp rest d f = More fa G (inp d (suc f)) (rest d f) × Beyond inp rest
+
+  abbrev pub input : Code → ℕ → Machine × S → ℕ → ℕ → Run S
+  input ca ia x e g = run_from_with fa (runner fa bsa e) bsa ca g ia x
+
+  -- What one statement of the output has to do: `out` is its step.
+  abbrev pub Follows : ℕ → ℕ → Code → Code → ℕ → ℕ → Pair.W P → Machine × S → Step Control × (Machine × S) → Type 0
+  Follows d f ca cb ia ib w x out = ((ib2 : ℕ) × (goes_to ib out.0 ≡ some ib2) × (v : Pair.W P) × (ia2 : ℕ) × (x2 : Machine × S) × Pair.Up P w v × Pair.At P ca cb ia2 ib2 v x2 out.1
+        × Reaches (input ca ia x) (input ca ia2 x2) d f)
+    ⊎ (((r : Result) × (ends_in out.0 ≡ some r) × Meets w d (suc f) (input ca ia x) (r, out.1))
+    ⊎ ((e n : ℕ) × Given_up (input ca ia x e n) out.1.1))
+
+  -- Calls of bodies that belong together, at most `d` deep and with `f` steps for the output's.
+  abbrev pub Calls : ℕ → ℕ → Type 0
+  Calls d f = (ca cb : Code) (w : Pair.W P) (x y : Machine × S) → Pair.At P ca cb 1 1 w x y → Meets w d f (λ e g. runner fa bsa e g ca x) (runner fa bsb d f cb y)
+
+  abbrev pub Statements : Type 0
+  Statements = (d f : ℕ) → Calls d f → (ca cb : Code) (ia ib : ℕ) (w : Pair.W P) (x y : Machine × S) → Pair.At P ca cb ia ib w x y
+    → (st : XStmt) × (stmt_at cb ib ≡ some st) × Follows d f ca cb ia ib w x (caught ib (step_with fa (runner fa bsb d f) bsb cb ib st y))
+
+  pub input-more : (ca : Code) (ia : ℕ) (x : Machine × S) (d e f g : ℕ) → d ≤ e → f ≤ g → More fa G (input ca ia x d f) (input ca ia x e g)
+  input-more ca ia x d e f g k l = from-more fa G (runner fa bsa d) (runner fa bsa e) (runner-grow fa G bsa e) (λ f g l. runner-more fa G bsa d e f g k l) bsa ca f g ia x l
+
+  pub more-same : (x y : Run S) → More fa G x y → limited x.0 ≡ false → y ≡ x
+  more-same x y (inl e) n = e
+  more-same x y (inr (e, l)) n = grind (e, n)
+
+  pub more-grows : (x y : Run S) → More fa G x y → Grows x.1.1 y.1.1
+  more-grows x y (inl e) = subst (λ y. Grows x.1.1 y.1.1) (sym e) (Growth.same G x.1.1)
+  more-grows x y (inr (e, l)) = l
+
+  -- With less of both, a run at its limits is at them.
+  pub more-limited : (x y : Run S) → More fa G x y → limited y.0 ≡ true → limited x.0 ≡ true
+  more-limited x y (inl e) n = ap (λ y. limited y.0) (sym e) ∙ n
+  more-limited x y (inr (e, l)) n = e
+
+  stuck-unlimited : (x : Result) → stuck x ≡ true → limited x ≡ false
+  stuck-unlimited (finished (ok v)) e = refl
+  stuck-unlimited (finished (thrown exhausted)) e = grind (e)
+  stuck-unlimited (finished (thrown stack_overflow)) e = grind (e)
+  stuck-unlimited (finished (thrown other)) e = refl
+  stuck-unlimited out_of_fuel e = grind (e)
+
+  given-more : (x y : Run S) (t : S) → More fa G x y → Given_up x t → Given_up y t
+  given-more x y t m (inl l) = inl (Pair.lost-on P _ _ _ _ l (more-grows x y m) (Growth.same G t))
+  given-more x y t m (inr l) = subst (λ y. Given_up y t) (sym (more-same x y m (stuck-unlimited x.0 l.0))) (inr l)
+
+  given-on : (x : Run S) (t t2 : S) → Given_up x t → Grows t t2 → Given_up x t2
+  given-on x t t2 (inl l) g = inl (Pair.lost-on P _ _ _ _ l (Growth.same G x.1.1) g)
+  given-on x t t2 (inr l) g = inr (l.0, l.1, Pair.told-on P _ _ _ l.2 g)
+
+  goes-to : (more : ℕ → Machine × S → Run S) (i : ℕ) (x : Step Control × (Machine × S)) (j : ℕ) → goes_to i x.0 ≡ some j → goes_on fa G more i x ≡ more j x.1
+  goes-to more i (done next, u) j e = let h : suc i ≡ j = grind (e) in ap (λ k. more k u) h
+  goes-to more i (done (jump l), u) j e = let h : l ≡ j = grind (e) in ap (λ k. more k u) h
+  goes-to more i (done (returned v), u) j e = grind (e)
+  goes-to more i (stop y, u) j e = grind (e)
+
+  ends-in : (more : ℕ → Machine × S → Run S) (i : ℕ) (x : Step Control × (Machine × S)) (r : Result) → ends_in x.0 ≡ some r → goes_on fa G more i x ≡ (r, x.1)
+  ends-in more i (done next, u) r e = grind (e)
+  ends-in more i (done (jump l), u) r e = grind (e)
+  ends-in more i (done (returned v), u) r e = let h : finished (ok v) ≡ r = grind (e) in ap (λ k. (k, u)) h
+  ends-in more i (stop y, u) r e = let h : finished (thrown y) ≡ r = grind (e) in ap (λ k. (k, u)) h
+
+  more-on : (x y z : Run S) → More fa G x y → More fa G y z → More fa G x z
+  more-on x y z (inl e) m = subst (λ y. More fa G y z) e m
+  more-on x y z (inr (e, l)) m = inr (e, Growth.on G _ _ _ l (more-grows y z m))
+
+  -- From a later place back to an earlier one.
+  meets-back : (d f f2 : ℕ) (inp rest : ℕ → ℕ → Run S) (w v : Pair.W P) (out : Run S) → Pair.Up P w v
+    → More fa G (inp d f2) (rest d f) → Beyond inp rest → Meets v d f rest out → Meets w d f2 inp out
+  meets-back d f f2 inp rest w v out u s beyond (inl (v2, z, u2, ne, (e, n, q), k)) =
+    let (e2, n2, m) = beyond e n in
+    inl (v2, z, Pair.up-on P w v v2 u u2, ne, (e2, n2, more-same _ _ m (ap (λ y. limited y.0) q ∙ ne) ∙ q), k)
+  meets-back d f f2 inp rest w v out u s beyond (inr (inl (o, i, l, (e, n, b)))) =
+    let (e2, n2, m) = beyond e n in inr (inl (o, more-limited _ _ s i, Pair.told-less P _ _ _ l (more-grows _ _ s), (e2, n2, Pair.behind-on P _ _ _ b (more-grows _ _ m))))
+  meets-back d f f2 inp rest w v out u s beyond (inr (inr (e, n, b))) =
+    let (e2, n2, m) = beyond e n in inr (inr (e2, n2, given-more (rest e n) (inp e2 n2) out.1.1 m b))
+
+  pub from-meets : Statements → (d f : ℕ) → ((g : ℕ) → Calls d g) → (ca cb : Code) (ia ib : ℕ) (w : Pair.W P) (x y : Machine × S) → Pair.At P ca cb ia ib w x y
+    → Meets w d f (input ca ia x) (run_from_with fa (runner fa bsb d) bsb cb f ib y)
+  from-meets st d zero k ca cb ia ib w x y a = inr (inl (refl, refl, Pair.told P ca cb ia ib w x y a, (0, 0, Pair.behind P ca cb ia ib w x y a)))
+  from-meets st d (suc f) k ca cb ia ib w x y a =
+    let (s, e, fo) = st d f (k f) ca cb ia ib w x y a in
+    let out = caught ib (step_with fa (runner fa bsb d f) bsb cb ib s y) in
+    let more : ℕ → Machine × S → Run S = λ i u. run_from_with fa (runner fa bsb d) bsb cb f i u in
+    let whole : run_from_with fa (runner fa bsb d) bsb cb (suc f) ib y ≡ goes_on fa G more ib out = rw (e) refl in
+    subst (Meets w d (suc f) (input ca ia x)) (sym whole) (elim fo [
+      | inl (j, g, v, ia2, x2, u, a2, re) ↦ subst (Meets w d (suc f) (input ca ia x)) (sym (goes-to more ib out j g))
+          (meets-back d f (suc f) (input ca ia x) (input ca ia2 x2) w v (more j out.1) u re.0 re.1 (from-meets st d f k ca cb ia2 j v x2 out.1 a2))
+      | inr z ↦ elim z [
+          | inl (r, q, m) ↦ subst (Meets w d (suc f) (input ca ia x)) (sym (ends-in more ib out r q)) m
+          | inr (e, n, l) ↦ inr (inr (e, n, given-on (input ca ia x e n) _ _ l (goes-grow fa G more (λ i u. from-grow fa G (runner fa bsb d) (runner-grow fa G bsb d) bsb cb f i u) ib out))) ] ])
+
+  -- **The lift:** if each statement of the output follows the input, given calls that do, then every call does, at every depth
+  -- and number of steps.
+  pub lift-two : Statements → (d f : ℕ) → Calls d f
+  unfolding runner
+  lift-two st zero f ca cb w x y a = inr (inl (refl, refl, Pair.told P ca cb 1 1 w x y a, (0, 0, Pair.behind P ca cb 1 1 w x y a)))
+  lift-two st (suc d) f ca cb w x y a = elim (from-meets st d f (lift-two st d) ca cb 1 1 w x y a) [
+    | inl (v, z, u, ne, (e, n, q), k) ↦ inl (v, z, u, ne, (suc e, n, q), k)
+    | inr m ↦ elim m [
+        | inl (o, i, l, (e, n, b)) ↦ inr (inl (o, i, l, (suc e, n, b)))
+        | inr (e, n, b) ↦ inr (inr (suc e, n, b)) ] ]
+
+  -- ---- One statement
+
+  -- Whether a step ended at a limit.
+  abbrev pub halted : Step Control → Bool
+  halted (done c) = false
+  halted (stop z) = limit z
+
+  -- Statement `i` of the input, with calls at most `e` deep and `g` steps for them.
+  abbrev pub one : Code → ℕ → XStmt → Machine × S → ℕ → ℕ → Step Control × (Machine × S)
+  one ca i st x e g = caught i (step_with fa (runner fa bsa e g) bsa ca i st x)
+
+  -- It comes to `r`, given enough depth and steps.
+  abbrev pub Settles : Code → ℕ → XStmt → Machine × S → Step Control × (Machine × S) → Type 0
+  Settles ca i st x r = (stmt_at ca i ≡ some st) × (halted r.0 ≡ false) × ((e g : ℕ) × (one ca i st x e g ≡ r))
+
+  one-more : (ca : Code) (i : ℕ) (st : XStmt) (x : Machine × S) (e e2 g g2 : ℕ) → e ≤ e2 → g ≤ g2
+    → (one ca i st x e2 g2 ≡ one ca i st x e g) ⊎ ((halted (one ca i st x e g).0 ≡ true) × Grows (one ca i st x e g).1.1 (one ca i st x e2 g2).1.1)
+  one-more ca i st x e e2 g g2 k l = elim (step-more fa G (runner fa bsa e g) (runner fa bsa e2 g2) (runner-more fa G bsa e e2 g g2 k l) (runner-grow fa G bsa e2 g2) bsa ca i st x) [
+    | inl q ↦ inl q
+    | inr ((z, q, h), g) ↦ inr (ap halted q ∙ h, g) ]
+
+  settled-above : (ca : Code) (i : ℕ) (st : XStmt) (x : Machine × S) (r : Step Control × (Machine × S)) → (s : Settles ca i st x r)
+    → (e g : ℕ) → s.2.0 ≤ e → s.2.1 ≤ g → one ca i st x e g ≡ r
+  settled-above ca i st x r (q, h, (e0, g0, o)) e g k l = elim (one-more ca i st x e0 e g0 g k l) [
+    | inl m ↦ m ∙ o
+    | inr m ↦ grind (sym m.0 ∙ ap (λ y. halted y.0) o ∙ h) ]
+
+  settled : (ca : Code) (i : ℕ) (st : XStmt) (x : Machine × S) (r : Step Control × (Machine × S)) → Settles ca i st x r
+    → (e g : ℕ) → (one ca i st x e g ≡ r) ⊎ ((halted (one ca i st x e g).0 ≡ true) × Grows (one ca i st x e g).1.1 r.1.1)
+  settled ca i st x r s e g =
+    let up : one ca i st x (e + s.2.0) (g + s.2.1) ≡ r = settled-above ca i st x r s (e + s.2.0) (g + s.2.1) omega omega in
+    elim (one-more ca i st x e (e + s.2.0) g (g + s.2.1) omega omega) [
+    | inl m ↦ inl (sym m ∙ up)
+    | inr (m, l) ↦ inr (m, subst (λ y. Grows (one ca i st x e g).1.1 y.1.1) up l) ]
+
+  -- The run through a statement.
+  input-step : (ca : Code) (i : ℕ) (st : XStmt) (x : Machine × S) (e g : ℕ) → stmt_at ca i ≡ some st
+    → input ca i x e (suc g) ≡ goes_on fa G (λ j u. input ca j u e g) i (one ca i st x e g)
+  input-step ca i st x e g q = rw (q) refl
+
+  halted-ends : (more : ℕ → Machine × S → Run S) (i : ℕ) (x : Step Control × (Machine × S)) → halted x.0 ≡ true → limited (goes_on fa G more i x).0 ≡ true
+  halted-ends more i (done c, u) h = grind (h)
+  halted-ends more i (stop z, u) h = h
+
+  halted-kept : (more : ℕ → Machine × S → Run S) (i : ℕ) (x : Step Control × (Machine × S)) → halted x.0 ≡ true → (goes_on fa G more i x).1.1 ≡ x.1.1
+  halted-kept more i (done c, u) h = grind (h)
+  halted-kept more i (stop z, u) h = refl
+
+  -- A statement that goes on reaches what is after it.
+  pub steps-on : (ca : Code) (i j : ℕ) (st : XStmt) (x : Machine × S) (r : Step Control × (Machine × S)) → Settles ca i st x r → goes_to i r.0 ≡ some j
+    → (d f : ℕ) → Reaches (input ca i x) (input ca j r.1) d f
+  steps-on ca i j st x r s q d f =
+    let through : (e g : ℕ) → one ca i st x e g ≡ r → input ca i x e (suc g) ≡ input ca j r.1 e g = λ e g o.
+      input-step ca i st x e g s.0 ∙ ap (goes_on fa G (λ j u. input ca j u e g) i) o ∙ goes-to (λ j u. input ca j u e g) i r j q in
+    (elim (settled ca i st x r s d f) [
+        | inl o ↦ inl (sym (through d f o))
+        | inr (h, l) ↦
+            inr (ap (λ y. limited y.0) (input-step ca i st x d f s.0) ∙ halted-ends (λ j u. input ca j u d f) i (one ca i st x d f) h,
+              Growth.on G _ _ _ (subst (λ s. Grows s r.1.1) (sym (ap (λ y. y.1.1) (input-step ca i st x d f s.0) ∙ halted-kept (λ j u. input ca j u d f) i (one ca i st x d f) h)) l)
+                (from-grow fa G (runner fa bsa d) (runner-grow fa G bsa d) bsa ca f j r.1)) ],
+     λ e n. (e + s.2.0, suc (n + s.2.1), more-on _ _ _ (input-more ca j r.1 e (e + s.2.0) n (n + s.2.1) omega omega)
+        (inl (through (e + s.2.0) (n + s.2.1) (settled-above ca i st x r s (e + s.2.0) (n + s.2.1) omega omega)))))
+
+  -- **A statement of the input that the output hasn't:** what the output's next one follows from after it, it follows from before it.
+  pub skips : (d f : ℕ) (ca cb : Code) (i j ib : ℕ) (st : XStmt) (x : Machine × S) (r : Step Control × (Machine × S)) (w v : Pair.W P) (out : Step Control × (Machine × S))
+    → Settles ca i st x r → goes_to i r.0 ≡ some j → Pair.Up P w v → Follows d f ca cb j ib v r.1 out → Follows d f ca cb i ib w x out
+  skips d f ca cb i j ib st x r w v out s q u fo =
+    let (first, beyond) = steps-on ca i j st x r s q d f in
+    let further : More fa G (input ca i x d (suc f)) (input ca j r.1 d (suc f)) = more-on _ _ _ first (input-more ca j r.1 d d f (suc f) omega omega) in
+    elim fo [
+      | inl (jb, g, v2, ja, x2, u2, a, (first2, beyond2)) ↦ inl (jb, g, v2, ja, x2, Pair.up-on P w v v2 u u2, a, (more-on _ _ _ further first2,
+          λ e n. let (e2, n2, m) = beyond2 e n in let (e3, n3, m2) = beyond e2 n2 in (e3, n3, more-on _ _ _ m m2)))
+      | inr z ↦ elim z [
+          | inl (y, g, m) ↦ inr (inl (y, g, meets-back d (suc f) (suc f) (input ca i x) (input ca j r.1) w v (y, out.1) u further beyond m))
+          | inr (e, n, l) ↦ let (e2, n2, m) = beyond e n in inr (inr (e2, n2, given-more (input ca j r.1 e n) (input ca i x e2 n2) out.1.1 m l)) ] ]
+
+  -- **A statement of both** goes on in both, or ends both.
+  abbrev pub Both : Code → Code → ℕ → ℕ → Pair.W P → Step Control × (Machine × S) → Step Control × (Machine × S) → Type 0
+  Both ca cb ia ib w r out = ((ja jb : ℕ) × (v : Pair.W P) × (goes_to ia r.0 ≡ some ja) × (goes_to ib out.0 ≡ some jb) × Pair.Up P w v × Pair.At P ca cb ja jb v r.1 out.1)
+    ⊎ ((za zb : Result) × (v : Pair.W P) × (ends_in r.0 ≡ some za) × (ends_in out.0 ≡ some zb) × (limited za ≡ false) × Pair.Up P w v × Pair.Ends P v (za, r.1) (zb, out.1))
+
+  pub both-halts : (ca cb : Code) (ia ib : ℕ) (w : Pair.W P) (r out : Step Control × (Machine × S)) → Both ca cb ia ib w r out → halted r.0 ≡ false
+  both-halts ca cb ia ib w (done c, u) out b = refl
+  both-halts ca cb ia ib w (stop z, u) out (inl (ja, jb, v, g, g2, l, a)) = grind (g)
+  both-halts ca cb ia ib w (stop z, u) out (inr (za, zb, v, g, g2, l, l2, k)) = let h : finished (thrown z) ≡ za = grind (g) in ap (limited) h ∙ l
+
+  pub both-follow : (d f : ℕ) (ca cb : Code) (ia ib : ℕ) (st : XStmt) (w : Pair.W P) (x : Machine × S) (r out : Step Control × (Machine × S))
+    → Settles ca ia st x r → Both ca cb ia ib w r out → Follows d f ca cb ia ib w x out
+  both-follow d f ca cb ia ib st w x r out s (inl (ja, jb, v, g, g2, u, a)) = inl (jb, g2, v, ja, r.1, u, a, steps-on ca ia ja st x r s g d f)
+  both-follow d f ca cb ia ib st w x r out s (inr (za, zb, v, g, g2, l, u, k)) =
+    let e : ℕ = s.2.0 in let n : ℕ = s.2.1 in
+    inr (inl (zb, g2, inl (v, (za, r.1), u, l, (e, suc n, input-step ca ia st x e n s.0 ∙ ap (goes_on fa G (λ j u. input ca j u e n) ia) s.2.2
+      ∙ ends-in (λ j u. input ca j u e n) ia r za g), k)))
+
+  -- ---- A call of both
+
+  -- What the run `z` of a call at statement `j` gives its caller `u`: the value delivered, or the throw, caught or not.
+  abbrev pub back : ℕ → Dest → Machine × S → Run S → Step Control × (Machine × S)
+  back j dst u z = caught j (bind_step (returned_from z u) (λ v. on_m (deliver dst v)))
+
+  back-kept : (j : ℕ) (dst : Dest) (u : Machine × S) (z : Run S) → (back j dst u z).1.1 ≡ z.1.1
+  back-kept j dst u (finished (ok v), m) = caught-kept fa G j _
+  back-kept j dst u (finished (thrown y), m) = refl
+  back-kept j dst u (out_of_fuel, m) = refl
+
+  back-limited : (j : ℕ) (dst : Dest) (u : Machine × S) (z : Run S) → limited z.0 ≡ true → (r : Result) × (ends_in (back j dst u z).0 ≡ some r) × (limited r ≡ true) × (halted (back j dst u z).0 ≡ true)
+  back-limited j dst u (finished (ok v), m) e = grind (e)
+  back-limited j dst u (finished (thrown y), m) e = let q = caught-past fa G j y (returning m.0 u.0, m.1) (limit-uncaught y e) in
+    (finished (thrown y), ap (λ x. ends_in x.0) q, e, ap (λ x. halted x.0) q ∙ e)
+  back-limited j dst u (out_of_fuel, m) e = (finished (thrown exhausted), refl, refl, refl)
+
+  stuck-uncaught : (y : Exception) → stuck (finished (thrown y)) ≡ true → catchable y ≡ false
+  stuck-uncaught y e = grind (e)
+
+  back-stuck : (j : ℕ) (dst : Dest) (u : Machine × S) (z : Run S) → stuck z.0 ≡ true → ends_in (back j dst u z).0 ≡ some z.0
+  back-stuck j dst u (finished (ok v), m) e = grind (e)
+  back-stuck j dst u (finished (thrown y), m) e = ap (λ x. ends_in x.0) (caught-past fa G j y (returning m.0 u.0, m.1) (stuck-uncaught y e))
+  back-stuck j dst u (out_of_fuel, m) e = grind (e)
+
+  back-process : (j : ℕ) (dst : Dest) (u : Machine × S) (z : Run S) → stuck z.0 ≡ true → Machine.process (back j dst u z).1.0 ≡ Machine.process z.1.0
+  back-process j dst u (finished (ok v), m) e = grind (e)
+  back-process j dst u (finished (thrown y), m) e = ap (λ x. Machine.process x.1.0) (caught-past fa G j y (returning m.0 u.0, m.1) (stuck-uncaught y e))
+  back-process j dst u (out_of_fuel, m) e = grind (e)
+
+  -- A statement that calls body `k`, by its part on the machine.
+  abbrev pub Enters : Option (List Code) → Code → ℕ → XStmt → Machine × S → Code → Frame → Dest → Machine × S → Type 0
+  Enters bs c i st x body fr dst u = (k : ℕ) × (told_m fa (s_step bs c i st) x ≡ (done (s_call k fr dst), u)) × (body_at bs k ≡ some body)
+
+  entered : (r : Code → Machine × S → Run S) (bs : Option (List Code)) (c : Code) (i : ℕ) (st : XStmt) (x : Machine × S) (body : Code) (fr : Frame) (dst : Dest) (u : Machine × S)
+    → Enters bs c i st x body fr dst u → caught i (step_with fa r bs c i st x) ≡ back i dst u (r body (with_frame fr u.0, u.1))
+  entered r bs c i st x body fr dst u (k, q, b) =
+    let call : run_called r bs (enter k fr) u ≡ returned_from (r body (with_frame fr u.0, u.1)) u = rw (b) refl in
+    ap (λ y. caught i (bind_step y (run_control fa r bs))) q ∙ ap (λ o. caught i (bind_step o (λ v. on_m (deliver dst v)))) call
+
+  -- **A call of both:** if the bodies' runs start together, the statement follows once it does so from every pair of runs that ended.
+  pub calls-follow : (d f : ℕ) → Calls d f → (ca cb : Code) (ia ib : ℕ) (w : Pair.W P) (x y : Machine × S) (sa sb : XStmt) (c1 c2 : Code) (fra frb : Frame) (da db : Dest) (xa yb : Machine × S)
+    → stmt_at ca ia ≡ some sa → Enters bsa ca ia sa x c1 fra da xa → Enters bsb cb ib sb y c2 frb db yb
+    → Pair.At P c1 c2 1 1 w (with_frame fra xa.0, xa.1) (with_frame frb yb.0, yb.1)
+    → ((v : Pair.W P) (z z2 : Run S) → Pair.Up P w v → limited z.0 ≡ false → Pair.Ends P v z z2 → Both ca cb ia ib w (back ia da xa z) (back ib db yb z2))
+    → Follows d f ca cb ia ib w x (caught ib (step_with fa (runner fa bsb d f) bsb cb ib sb y))
+  calls-follow d f calls ca cb ia ib w x y sa sb c1 c2 fra frb da db xa yb at ea eb a after =
+    let x0 : Machine × S = (with_frame fra xa.0, xa.1) in
+    let out : Run S = runner fa bsb d f c2 (with_frame frb yb.0, yb.1) in
+    let ran : ℕ → ℕ → Run S = λ e g. runner fa bsa e g c1 x0 in
+    let step : (e g : ℕ) → one ca ia sa x e g ≡ back ia da xa (ran e g) = λ e g. entered (runner fa bsa e g) bsa ca ia sa x c1 fra da xa ea in
+    let whole : (e g : ℕ) → input ca ia x e (suc g) ≡ goes_on fa G (λ j u. input ca j u e g) ia (back ia da xa (ran e g)) = λ e g.
+      input-step ca ia sa x e g at ∙ ap (goes_on fa G (λ j u. input ca j u e g) ia) (step e g) in
+    let grown : (e g : ℕ) → Grows (ran e g).1.1 (input ca ia x e (suc g)).1.1 = λ e g.
+      subst (λ y. Grows (ran e g).1.1 y.1.1) (sym (whole e g)) (subst (λ s. Grows s (goes_on fa G (λ j u. input ca j u e g) ia (back ia da xa (ran e g))).1.1) (back-kept ia da xa (ran e g))
+        (goes-grow fa G (λ j u. input ca j u e g) (λ j u. from-grow fa G (runner fa bsa e) (runner-grow fa G bsa e) bsa ca g j u) ia (back ia da xa (ran e g)))) in
+    subst (Follows d f ca cb ia ib w x) (sym (entered (runner fa bsb d f) bsb cb ib sb y c2 frb db yb eb)) (elim (calls c1 c2 w x0 (with_frame frb yb.0, yb.1) a) [
+      | inl (v, z, u, ne, (e, n, q), k) ↦
+          let b = after v z out u ne k in
+          both-follow d f ca cb ia ib sa w x (back ia da xa z) (back ib db yb out) (at, both-halts ca cb ia ib w _ _ b, (e, n, step e n ∙ ap (back ia da xa) q)) b
+      | inr m ↦ elim m [
+          | inl (o, i, t, (e, n, b)) ↦
+              let (r, g, l, h) = back-limited ib db yb out o in
+              let (r2, g2, l2, h2) = back-limited ia da xa (ran d f) i in
+              inr (inl (r, g, inr (inl (l, ap (λ y. limited y.0) (whole d f) ∙ halted-ends (λ j u. input ca j u d f) ia (back ia da xa (ran d f)) h2,
+                subst (λ s. Pair.Told P s (back ib db yb out).1.1) (sym (ap (λ y. y.1.1) (whole d f) ∙ halted-kept (λ j u. input ca j u d f) ia (back ia da xa (ran d f)) h2 ∙ back-kept ia da xa (ran d f)))
+                  (subst (Pair.Told P (ran d f).1.1) (sym (back-kept ib db yb out)) t),
+                (e, suc n, subst (Pair.Behind P (input ca ia x e (suc n)).1.1) (sym (back-kept ib db yb out)) (Pair.behind-on P _ _ _ b (grown e n)))))))
+          | inr (e, n, l) ↦ inr (inr (e, suc n, subst (Given_up (input ca ia x e (suc n))) (sym (back-kept ib db yb out)) (elim l [
+              | inl l ↦ inl (Pair.lost-on P _ _ _ _ l (grown e n) (Growth.same G out.1.1))
+              | inr (s, o, l) ↦ let q = whole e n ∙ ends-in (λ j u. input ca j u e n) ia (back ia da xa (ran e n)) (ran e n).0 (back-stuck ia da xa (ran e n) s) in
+                  inr (ap (λ y. stuck y.0) q ∙ s, subst full_heap (sym (ap (λ y. Machine.process y.1.0) q ∙ back-process ia da xa (ran e n) s)) o, subst (λ s. Pair.Told P s out.1.1) (sym (back-kept ia da xa (ran e n)) ∙ sym (ap (λ y. y.1.1) q)) l) ]))) ] ])
