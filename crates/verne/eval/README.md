@@ -1158,7 +1158,8 @@ What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, fro
 what the pass makes of them: `Rattle.eval.specs.Lemmas.PassRelation` has its first programs. The output sees and tells the
 same as the input, with fewer cells, and leaves the same process behind, all up to a map of cells' and types' numbers
 (`specs/ProcessShift.antt`). It may take more steps. It nests no deeper where the input ends, and up to what the input told;
-where the input runs on and tells nothing more, that isn't said yet (#4012). The relation speaks only of runs in which every
+where the input runs on and tells nothing more, that isn't said yet (#4012). Where Verne refuses the input it refuses the output, after
+the same exchanges; only a heap without room for a cell is an exception (#4053). The relation speaks only of runs in which every
 allocation was granted: a program may catch a failed one once it throws (#3601), and a pass that drops the cell drops the
 error too.
 
@@ -1169,6 +1170,7 @@ error too.
 | `call-kept`, `print-kept`, `print-before-loop`, `no-new-cell`, `no-deeper` | Refused in what the outside sees: a foreign call or a print dropped, also before a loop that never ends; a cell added; a call added, which overflows at the last depth. |
 | `global-kept`, `field-kept` | Refused in what is left behind: a global's write dropped, another field in a new cell. |
 | `old-cell`, `held-cell`, `two-cells` | Refused in the numbers: one old cell for another, a cell dropped that the program ends with, two cells made one. |
+| `refusal-kept`, `refusal-ends`, `refusal-told-once` | Refused where Verne refuses the input: an answer, a loop without an end, one more print before the refusal. |
 | `first_asked`, `address-same`, `by_number`, `address-moves` | A binding of `Host` that numbers addresses in the order in which they're asked: an address after a dead cell is the same without that cell. Under `by_number`, which makes it from the cell's number, it isn't. |
 | `refused-kept`, `held-needed` | A refused cell isn't a dropped one; without `Held` no pass could drop a cell. |
 | `Quick`, `quick-passes`, `passes-quick` | `Passes` between two programs from one start, from runs that compute and back. |
@@ -1231,8 +1233,8 @@ from the cells' numbers.
 | Name | Says |
 |---|---|
 | `same-run` | Under two bindings that answer alike but for a pointer's number a program runs the same, or it asks for one and did the same before. |
-| `stock-does`, `stock-ahead`, `stock-behind` | The three parts of `Passes` under `fx.counted` with a `Host`'s model of calls, for every program. |
-| `celled-does`, `celled-ahead`, `celled-behind` | The same under a binding that makes addresses from the cells' numbers, where the program asks for none. |
+| `stock-does`, `stock-ahead`, `stock-behind`, `stock-refuses` | The four parts of `Passes` under `fx.counted` with a `Host`'s model of calls, for every program. |
+| `celled-does`, `celled-ahead`, `celled-behind`, `celled-refuses` | The same under a binding that makes addresses from the cells' numbers, where the program asks for none. |
 | `refusing-akin` | The refusing binding answers as `first_asked` does, but for a pointer's number. |
 
 ## Exported lemmas (`lemmas/HeapMap.antt`, `lemmas/AddressBook.antt`, #3915, #3918 and #4000)

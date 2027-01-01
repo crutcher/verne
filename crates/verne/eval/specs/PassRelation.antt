@@ -22,7 +22,8 @@
 --   - `ahead`: ended or not, the output tells the outside all that the input told before a cell was refused. A pass can't
 --     drop a write that a program does before it loops forever.
 --   - `behind`: the output tells nothing that the input doesn't, and the input ends if the output does, unless the input
---     was refused a cell or is a program that Verne refuses (`stuck`).
+--     was refused a cell or had no room for one (`Full`): eval gives up at 2^32 cells, which a pass may reach later.
+--   - `refuses`: what Verne refuses stays refused, after the same exchanges (#4053). So a refusal never becomes an answer.
 --   Reflexive (`passes-refl`), and it composes, so passes chain (`passes-trans`).
 -- - **Why steps may differ and depth may not:** `does` and `ahead` let the output take more steps (`f ≤ f'`), as how many a
 --   run takes is no part of what the outside sees. The depth is: past it a program gets a `StackOverflowError`. So where the
@@ -54,10 +55,10 @@
 --   change. `Ran` has the ending and leaves the path out.
 -- - A pass that adds cells or types: its map would be partial on both sides.
 -- - A pass that drops a definition: versions and the tables that a definition adds to are equal (`ProcessShift`).
-from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌^◌
 from std.Bool use Bool, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
-from native.List use length
+from native.List use length, length-map
 from std.Logic use ◌⊎◌, inl, inr
 from std.Option use Option, some, none, map as opt_map
 from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
@@ -73,6 +74,8 @@ use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.Binding as bd
 from Rattle.eval.specs.EvalIr use Answers, Result, finished, out_of_fuel, catchable, s_eval_ir_in_under
 from Rattle.eval.specs.HandleMap use cn_exc
+from Rattle.eval.specs.HeapMap use HeapMap
+use Rattle.eval.specs.TypeMap as ty
 from Rattle.eval.specs.TypeMap use tn_exc
 from Rattle.eval.specs.Interaction use Exchange, asked, recorded
 from Rattle.eval.specs.ProcessShift use Shift, still, after, sh_ask, sh_reply, sh_event, sh_exchange, sh_exchange-still, sh_exchange-after,
@@ -231,6 +234,19 @@ ended-shift s (finished (ok v)) = refl
 ended-shift s (finished (thrown e)) = catchable-cn (Shift.cells s) (tn_exc (Shift.types s) e) ∙ catchable-tn s e
 ended-shift s out_of_fuel = refl
 
+refusal-cn : (f : ℕ → ℕ) (e : Exception) → refusal (exception_kind (cn_exc f e)) ≡ refusal (exception_kind e)
+refusal-cn f (inexact_error n v) = refl
+refusal-cn f e = refl
+
+refusal-tn : (s : Shift) (e : Exception) → refusal (exception_kind (tn_exc (Shift.types s) e)) ≡ refusal (exception_kind e)
+refusal-tn s (inexact_error n v) = refl
+refusal-tn s e = refl
+
+pub stuck-shift : (s : Shift) (r : Result) → stuck (sh_result s r) ≡ stuck r
+stuck-shift s (finished (ok v)) = refl
+stuck-shift s (finished (thrown e)) = refusal-cn (Shift.cells s) (tn_exc (Shift.types s) e) ∙ refusal-tn s e
+stuck-shift s out_of_fuel = refl
+
 -- ---- The bindings
 
 -- What a counting binding does beside counting: a model with its own state, to which the numbers of cells and types that
@@ -331,12 +347,24 @@ abbrev pub Told : {T : Type 0} → Shift → Side → List Exchange → Ran T �
 Told s B xs b = (u : Shift) × Agree (Side.start B) u s × (ys rest : List Exchange) × (Ran.log b ≡ ys ++ rest) × Fewer u xs ys
 
 -- The input's run `a` begins with all of the output's `b`, and ends or is refused if that is.
+-- Eval makes no cell beside 2^32 others: it asks nobody, and ends as it does at what Verne refuses.
+abbrev pub full_heap : Process → Type 0
+full_heap p = 2 ^ 32 ≤ hp.count (heap_of p)
+
+-- A run that was refused, in a process with no room for a cell. A pass that drops a cell gets there later.
+abbrev pub Full : {T : Type 0} → Ran T → Type 0
+Full a = (stuck (Ran.ending a) ≡ true) × full_heap (Ran.process a)
+
 abbrev pub Covers : {T : Type 0} → Shift → Side → Ran T → Ran T → Type 0
-Covers s B a b = (ended (Ran.ending b) ≡ true → ended (Ran.ending a) ≡ true) × (stuck (Ran.ending b) ≡ true → stuck (Ran.ending a) ≡ true)
+Covers s B a b = (ended (Ran.ending b) ≡ true → ended (Ran.ending a) ≡ true) × (stuck (Ran.ending b) ≡ true → stuck (Ran.ending a) ≡ true) × (Full b → Full a)
   × (u : Shift) × Agree (Side.start B) u s × (xs rest : List Exchange) × (Ran.log a ≡ xs ++ rest) × Fewer u xs (Ran.log b)
 
 abbrev pub Refused : {T : Type 0} → Ran T → Type 0
-Refused a = (all_granted (Ran.log a) ≡ false) ⊎ (stuck (Ran.ending a) ≡ true)
+Refused a = (all_granted (Ran.log a) ≡ false) ⊎ Full a
+
+-- The output `b` is refused as the input `a` is, after the same exchanges. It's full only if the input is, so that passes chain.
+abbrev pub Refuses : {T : Type 0} → Shift → Side → Ran T → Ran T → Type 0
+Refuses s B a b = (u : Shift) × Agree (Side.start B) u s × Fewer u (Ran.log a) (Ran.log b) × (sh_result u (Ran.ending b) ≡ Ran.ending a) × (Full b → Full a)
 
 -- `A` is the input and `B` the output, in a program that began in `p`, where the shift between their starts is `s`. The input's
 -- model starts in the output's state, shifted.
@@ -350,8 +378,11 @@ pub record Passes (p : Process) (s : Shift) (A B : Side) : Type 1 where
     → all_granted xs ≡ true → (f' : ℕ) × (f ≤ f') × Told s B xs (run h d f' B t)
   pub behind : (h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → (d' f' : ℕ) × (d ≤ d') × (f ≤ f')
     × (Refused (run h d' f' A (Host.act h s t)) ⊎ Covers s B (run h d' f' A (Host.act h s t)) (run h d f B t))
+  pub refuses : (h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → stuck (Ran.ending (run h d f A (Host.act h s t))) ≡ true
+    → all_granted (Ran.log (run h d f A (Host.act h s t))) ≡ true → (Full (run h d f A (Host.act h s t)) → ⊥)
+    → (f' : ℕ) × (f ≤ f') × Refuses s B (run h d f A (Host.act h s t)) (run h d f' B t)
 
--- A pass whose output never needs more steps: `does` and `ahead` at the input's own limits.
+-- A pass whose output never needs more steps: `does`, `ahead` and `refuses` at the input's own limits.
 pub at-same-limits : (p : Process) (s : Shift) (A B : Side) → Same s (Side.start B) (Side.start A) → Agree p s still
   → ((h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → ended (Ran.ending (run h d f A (Host.act h s t))) ≡ true
       → all_granted (Ran.log (run h d f A (Host.act h s t))) ≡ true → Does h s B (run h d f A (Host.act h s t)) (run h d f B t))
@@ -359,11 +390,26 @@ pub at-same-limits : (p : Process) (s : Shift) (A B : Side) → Same s (Side.sta
       → all_granted xs ≡ true → Told s B xs (run h d f B t))
   → ((h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → (d' f' : ℕ) × (d ≤ d') × (f ≤ f')
       × (Refused (run h d' f' A (Host.act h s t)) ⊎ Covers s B (run h d' f' A (Host.act h s t)) (run h d f B t)))
+  → ((h : Host p) (t : Host.T h) → Held h (Side.start B) t → (d f : ℕ) → stuck (Ran.ending (run h d f A (Host.act h s t))) ≡ true
+      → all_granted (Ran.log (run h d f A (Host.act h s t))) ≡ true → (Full (run h d f A (Host.act h s t)) → ⊥)
+      → Refuses s B (run h d f A (Host.act h s t)) (run h d f B t))
   → Passes p s A B
-at-same-limits p s A B b g does ahead behind = record { begins = b; began = g;
+at-same-limits p s A B b g does ahead behind refuses = record { begins = b; began = g;
   does = λ h t k d f e a. (f, omega, does h t k d f e a);
   ahead = λ h t k d f xs more l a. (f, omega, ahead h t k d f xs more l a);
-  behind = behind }
+  behind = behind;
+  refuses = λ h t k d f e a n. (f, omega, refuses h t k d f e a n) }
+
+-- The output has no more cells than the input.
+full-less : (s : Shift) (q r : Process) → Same s q r → full_heap q → full_heap r
+full-less s q r m l = let a = HeapMap.longer (Same.heaps m) in let b = length-map (heap_of q) (ty.tn_cell (Shift.types s)) in omega (l, a, b)
+
+-- An output that does as the input is full only if that is, and where the input is refused, the output is.
+pub does-full : {p : Process} (h : Host p) (s : Shift) (B : Side) (a b : Ran (Host.T h)) → Does h s B a b → Full b → Full a
+does-full h s B a b x (k, l) = (sym (ap stuck (Does.ending x)) ∙ stuck-shift (Does.shift x) (Ran.ending b) ∙ k, full-less (Does.shift x) (Ran.process b) (Ran.process a) (Does.after x) l)
+
+pub does-refuses : {p : Process} (h : Host p) (s : Shift) (B : Side) (a b : Ran (Host.T h)) → Does h s B a b → Refuses s B a b
+does-refuses h s B a b x = (Does.shift x, Does.extends x, Does.fewer x, Does.ending x, does-full h s B a b x)
 
 -- ---- Reflexive
 
@@ -376,14 +422,16 @@ does-refl {p} h B b = record { shift = still; extends = agree-refl (Side.start B
   ending = sh_result-still (Ran.ending b); state = sym (Host.act-still h (Ran.state b)); after = same-refl (Ran.process b) }
 
 pub covers-refl : {T : Type 0} (B : Side) (b : Ran T) → Covers still B b b
-covers-refl B b = (λ e. e, λ e. e, still, agree-refl (Side.start B) still, Ran.log b, [], no-more (Ran.log b), fewer-refl (Ran.log b))
+covers-refl B b = (λ e. e, λ e. e, λ e. e, still, agree-refl (Side.start B) still, Ran.log b, [], no-more (Ran.log b), fewer-refl (Ran.log b))
 
 pub passes-refl : (p : Process) (A : Side) → Passes p still A A
 passes-refl p A = record { begins = same-refl (Side.start A); began = agree-refl p still;
   does = λ h t k d f e g. (f, omega, subst (λ w. Does h still A (run h d f A w) (run h d f A t)) (sym (Host.act-still h t)) (does-refl h A (run h d f A t)));
   ahead = λ h t k d f xs more l g. (f, omega, (still, agree-refl (Side.start A) still, xs, more,
     ap (λ w. Ran.log (run h d f A w)) (sym (Host.act-still h t)) ∙ l, fewer-refl xs));
-  behind = λ h t k d f. (d, f, omega, omega, inr (subst (λ w. Covers still A (run h d f A w) (run h d f A t)) (sym (Host.act-still h t)) (covers-refl A (run h d f A t)))) }
+  behind = λ h t k d f. (d, f, omega, omega, inr (subst (λ w. Covers still A (run h d f A w) (run h d f A t)) (sym (Host.act-still h t)) (covers-refl A (run h d f A t))));
+  refuses = λ h t k d f e g n. (f, omega, subst (λ w. Refuses still A (run h d f A w) (run h d f A t)) (sym (Host.act-still h t))
+    (does-refuses h still A (run h d f A t) (run h d f A t) (does-refl h A (run h d f A t)))) }
 
 -- ---- One pass after another
 
@@ -406,15 +454,15 @@ does-after {p} h s u B C a b c m x y =
 -- The input's run covers the output's, or was refused, if both do so of the run between them.
 refused-after : {T : Type 0} (s : Shift) (B : Side) (a b : Ran T) → Refused a ⊎ Covers s B a b → Refused b → Refused a
 refused-after s B a b (inl r) x = r
-refused-after s B a b (inr (e, k, v, g, xs, rest, l, f)) (inl x) =
+refused-after s B a b (inr (e, k, n, v, g, xs, rest, l, f)) (inl x) =
   inl (ap all_granted l ∙ refused-append xs rest (fewer-refused v xs (Ran.log b) f x))
-refused-after s B a b (inr (e, k, v, g, xs, rest, l, f)) (inr x) = inr (k x)
+refused-after s B a b (inr (e, k, n, v, g, xs, rest, l, f)) (inr x) = inr (n x)
 
 covers-after : {T : Type 0} (s u : Shift) (B C : Side) (a b c : Ran T) → Same u (Side.start C) (Side.start B)
   → Covers s B a b → Covers u C b c → Covers (after u s) C a c
-covers-after s u B C a b c m (e, k, v, g, xs, rest, l, f) (e', k', v', g', ys, rest', l', f') =
+covers-after s u B C a b c m (e, k, n, v, g, xs, rest, l, f) (e', k', n', v', g', ys, rest', l', f') =
   let r = fewer-split v xs ys rest' (subst (Fewer v xs) l' f) in
-  (λ x. e (e' x), λ x. k (k' x), after v' v, agree-after u v' s v (Side.start C) (Side.start B) m g' g, r.0, r.1 ++ rest,
+  (λ x. e (e' x), λ x. k (k' x), λ x. n (n' x), after v' v, agree-after u v' s v (Side.start C) (Side.start B) m g' g, r.0, r.1 ++ rest,
    l ∙ ap (λ z. z ++ rest) r.2 ∙ append-append r.0 r.1 rest, fewer-after v v' r.0 ys (Ran.log c) r.3 f')
   where
     append-append : (l m n : List Exchange) → (l ++ m) ++ n ≡ l ++ (m ++ n)
@@ -426,6 +474,12 @@ both-after : {T : Type 0} (s u : Shift) (B C : Side) (a b c : Ran T) → Same u 
 both-after s u B C a b c m x (inl r) = inl (refused-after s B a b x r)
 both-after s u B C a b c m (inl r) (inr y) = inl r
 both-after s u B C a b c m (inr x) (inr y) = inr (covers-after s u B C a b c m x y)
+
+refuses-after : {T : Type 0} (s u : Shift) (B C : Side) (a b c : Ran T) → Same u (Side.start C) (Side.start B)
+  → Refuses s B a b → Refuses u C b c → Refuses (after u s) C a c
+refuses-after s u B C a b c m (v, g, f, e, n) (v', g', f', e', n') =
+  (after v' v, agree-after u v' s v (Side.start C) (Side.start B) m g' g, fewer-after v v' (Ran.log a) (Ran.log b) (Ran.log c) f f',
+   sym (sh_result-after v' v (Ran.ending c)) ∙ ap (sh_result v) e' ∙ e, λ x. n (n' x))
 
 -- The state between the two passes holds no number that the process there hasn't.
 held-after : {p : Process} (h : Host p) (u : Shift) (q r : Process) → Same u q r → Agree p u still → (t : Host.T h) → Held h q t → Held h r (Host.act h u t)
@@ -459,5 +513,16 @@ passes-trans p s u A B C x y = let m = Passes.begins y in record {
     let (d1, f1, k1, l1, r1) = Passes.behind y h t k d f in
     let (d2, f2, k2, l2, r2) = Passes.behind x h (Host.act h u t) (held-after h u (Side.start C) (Side.start B) m (Passes.began y) t k) d1 f1 in
     (d2, f2, omega, omega, subst (λ w. Refused (run h d2 f2 A w) ⊎ Covers (after u s) C (run h d2 f2 A w) (run h d f C t)) (Host.act-after h u s t)
-      (both-after s u B C (run h d2 f2 A (Host.act h s (Host.act h u t))) (run h d1 f1 B (Host.act h u t)) (run h d f C t) m r2 r1))
+      (both-after s u B C (run h d2 f2 A (Host.act h s (Host.act h u t))) (run h d1 f1 B (Host.act h u t)) (run h d f C t) m r2 r1));
+  refuses = λ h t k d f. subst (λ w. stuck (Ran.ending (run h d f A w)) ≡ true → all_granted (Ran.log (run h d f A w)) ≡ true → (Full (run h d f A w) → ⊥)
+      → (f' : ℕ) × (f ≤ f') × Refuses (after u s) C (run h d f A w) (run h d f' C t)) (Host.act-after h u s t)
+    (λ e g n.
+      let v = Host.act h u t in
+      let (f1, l, r) = Passes.refuses x h v (held-after h u (Side.start C) (Side.start B) m (Passes.began y) t k) d f e g n in
+      let a = run h d f A (Host.act h s v) in
+      let b = run h d f1 B v in
+      let (w, a1, fw, en, fl) = r in
+      let refused : stuck (Ran.ending b) ≡ true = sym (stuck-shift w (Ran.ending b)) ∙ ap stuck en ∙ e in
+      let (f2, l2, r2) = Passes.refuses y h t k d f1 refused (fewer-granted w (Ran.log a) (Ran.log b) fw g) (λ z. n (fl z)) in
+      (f2, omega (l, l2), refuses-after s u B C a b (run h d f2 C t) m r r2))
 }
