@@ -597,10 +597,10 @@ the whole step layer A4b's (`lemmas/EquivariantCalls.antt`, below), the machine'
 callers layer A4c's (`lemmas/EquivariantRun.antt`, below), the tree evaluator's and reval's runs layer A4d's
 (`lemmas/EquivariantTree.antt`, below; lower's `lemmas/EquivariantReval.antt`). On the machine `get_world_counter()` is
 the binding's world ask since layer B1 (`world_ask`, `invoked`, `builtin_called`), so its number is the
-binding's answer. The tree evaluator and reval ask theirs too (`Eval.world_t`, `Reval.world_r`, #3844): under
+binding's answer. The tree evaluator and reval ask theirs too (`Eval.world_t`; reval's in lower's `BareCalls.world_r`, #3844): under
 `Listed` the next of its `asks` answers, and only past their end the refusing binding's model, which echoes the
 version's count.
-So do a pointer's casts (#3380 K2, `Eval.cast_t`, `Reval.cast_r`): their replies carry no version, so a renamed run
+So do a pointer's casts (#3380 K2, `Eval.cast_t`, `BareCalls.cast_r`): their replies carry no version, so a renamed run
 takes them again unchanged (`cast_t-over`, `cast_r-over`).
 
 ## Exported lemmas (`lemmas/Equivariant.antt`, #3540, layer A3)
