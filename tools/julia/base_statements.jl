@@ -20,6 +20,13 @@ const BASE = normpath(joinpath(Sys.BINDIR, "..", "share", "julia", "base"))
 
 methods_at = Dict{String, Vector{Tuple{Int, String}}}()
 const SEEN = Set{Any}()
+# A function defined inside another one (`throw1` in `exponent`), which no name of a module is bound to: its type
+# is `#throw1#exponent##0`, where a module's is `#exponent`.
+function inner(m::Method)
+    t = Base.unwrap_unionall(m.sig)
+    f = t isa DataType && !isempty(t.parameters) ? t.parameters[1] : nothing
+    f isa DataType && f <: Function && occursin('#', lstrip(string(nameof(f)), '#'))
+end
 function note(m::Method)
     m in SEEN && return
     push!(SEEN, m)
@@ -28,6 +35,7 @@ function note(m::Method)
     f = at === nothing ? f : f[last(at)+1:end]
     n = string(m.name)
     (startswith(n, "#") || n == "kwcall") && return
+    inner(m) && return
     push!(get!(Vector{Tuple{Int, String}}, methods_at, startswith(f, "./") ? f[3:end] : f), (Int(m.line), n))
 end
 Base.visit(note, Core.methodtable)
@@ -108,7 +116,8 @@ function needs(names, modpath, kind)
         b = bound(m, n)
         b === nothing && continue
         x = something(b)
-        x isa Type && push!(out, "($n)::Type")
+        # `(::Type{T})(x) = …` adds to the types that `Type{T}` holds and gives `Type` itself no meaning.
+        x isa Type && x !== Type && push!(out, "($n)::Type")
         x isa Function && string(nameof(x)) != n && push!(out, "($n)")
     end
     out

@@ -848,6 +848,10 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                     if is_typed_name(&l) {
                         return typed_assign(n, sp, l, chain_rhs(n, v));
                     }
+                    // `a, b::T = v` (#4424): destructured, its last name typed.
+                    if typed_last(&l) {
+                        return typed_destruct(n, sp, l, chain_rhs(n, v));
+                    }
                     // `f(x) = …` (#656), and `f(x)::T = …` (#2085).
                     if is_def_lhs(&l) {
                         let value = dsg(n, v);
@@ -5333,6 +5337,79 @@ fn each_static(n: u64, bs: &[Expr], xs: Vec<(Vec<u8>, Vec<Core>)>, m: Core) -> C
     seqs(made, wrap_static(ys, left))
 }
 
+/// A `where`'s bounds (`ds.static_bounds`), desugared again.
+fn static_bounds(n: u64, bs: &[Expr]) -> Vec<(Vec<u8>, Vec<Core>)>
+    ensures { result ≡ ds.static_bounds (ds.dsg n) bs.now }
+{
+    match tv_bounds(n, copied_back(bs)) {
+        Some(xs) => xs,
+        None => Vec::new(),
+    }
+}
+
+/// The parameters of a definition's last method (`ds.last_sig`).
+fn last_sig(m: &Core) -> &Core
+    ensures { result.now ≡ ds.last_sig m.now }
+{
+    match m {
+        Core::Seq(p) => last_sig(&p.1),
+        Core::Method(_, _, q) => &q.0,
+        other => other,
+    }
+}
+
+/// A definition with keywords with its static parameters `xs` (`ds.kw_static`), the bounds `bs` desugared.
+fn kw_static(n: u64, bs: &[Expr], xs: Vec<(Vec<u8>, Vec<Core>)>, m: Core) -> Core
+    requires { ds.tv_bounds (ds.dsg n) [] bs.now ≡ Some xs }
+    ensures { result ≡ ds.kw_static xs m }
+{
+    let Core::Seq(p) = m else { return Core::Bad };
+    let (f, r1) = *p;
+    let Core::Seq(p1) = r1 else { return Core::Bad };
+    let (bm, r2) = *p1;
+    let Core::Method(mark, at, q) = bm else { return Core::Bad };
+    let (ps, b) = *q;
+    let Core::Seq(p2) = r2 else { return Core::Bad };
+    let (ms, r3) = *p2;
+    let Core::Seq(p3) = r3 else { return Core::Bad };
+    let (ss, l) = *p3;
+    let mut ks = kept_last(xs, &ps);
+    let own = kept_last(static_bounds(n, bs), last_sig(&ms));
+    if ks.len() != own.len() {
+        return Core::Bad;
+    }
+    ks.reverse();
+    let bm2 = wrap_static(ks, Core::Method(mark, at, Box::new((ps, b))));
+    let ms2 = each_static(n, bs, static_bounds(n, bs), ms);
+    let ss2 = each_static(n, bs, static_bounds(n, bs), ss);
+    Core::Seq(Box::new((f, Core::Seq(Box::new((bm2, Core::Seq(Box::new((ms2, Core::Seq(Box::new((ss2, l))))))))))))
+}
+
+/// Whether a definition has keywords (`ds.starts_decl`).
+fn starts_decl(m: &Core) -> bool
+    ensures { result ≡ ds.starts_decl m.now }
+{
+    match m {
+        Core::Seq(p) => match &p.0 {
+            Core::FnDecl(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A definition of any form with its static parameters `xs` (`ds.static_def`), the bounds `bs` desugared.
+fn static_def(n: u64, bs: &[Expr], xs: Vec<(Vec<u8>, Vec<Core>)>, m: Core) -> Core
+    requires { ds.tv_bounds (ds.dsg n) [] bs.now ≡ Some xs }
+    ensures { result ≡ ds.static_def xs m }
+{
+    if starts_decl(&m) {
+        kw_static(n, bs, xs, m)
+    } else {
+        each_static(n, bs, xs, m)
+    }
+}
+
 /// Whether a definition is a method before others (`ds.starts_method`).
 fn starts_method(m: &Core) -> bool
     ensures { result ≡ ds.starts_method m.now }
@@ -5494,8 +5571,48 @@ fn va_strip(c: Expr, v: &Expr, bs: Vec<Expr>) -> (Expr, Vec<Expr>)
     }
 }
 
+/// The expressions `rev`, given the latest first, in order after `out`.
+fn then_order(out: Vec<Expr>, rev: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ out ++ reverse rev }
+{
+    let mut all = out;
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => all.push(a),
+            None => {}
+        }
+    }
+    all
+}
+
+/// The call under a `where` signature and under each `where` around it, and all their bounds after `out`, the
+/// outer `where`'s first (`ds.where_flat`); `rev` holds the arguments seen, the latest first.
+fn where_flat(e: Expr, out: Vec<Expr>, rev: Vec<Expr>) -> (Expr, Vec<Expr>)
+    ensures { ds.where_flat e out (reverse rev) ≡ (result.0, result.1) }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            if is_where_head(&f) {
+                let all = then_order(out, rev);
+                if is_where(&a) {
+                    where_flat(a, all, Vec::new())
+                } else {
+                    (a, all)
+                }
+            } else {
+                let mut more = rev;
+                more.push(a);
+                where_flat(f, out, more)
+            }
+        }
+        other => (other, out),
+    }
+}
+
 /// A method with static parameters (`ds.def_where`, #1519): its definition with each `where` bound
-/// around it, its body `v`; unsupported for a `where` around a `where`, or a bound that isn't one.
+/// around it, its body `v`; unsupported for a bound that isn't one.
 fn def_where(n: u64, at: usize, sig: Expr, v: Expr) -> Core
     ensures { result ≡ ds.def_where (ds.dsg n) at sig v }
 {
@@ -5503,16 +5620,11 @@ fn def_where(n: u64, at: usize, sig: Expr, v: Expr) -> Core
         Expr::App(_) => {}
         _ => return Core::Bad,
     }
-    let (h, rev) = spine(sig);
-    let mut rest = rev;
-    let Some(c) = rest.pop() else { return Core::Bad };
-    if !is_where_head(&h) | is_where(&c) {
-        return Core::Bad;
-    }
-    let (c2, bs2) = va_strip(c, &v, in_order(rest));
+    let (c, bs) = where_flat(sig, Vec::new(), Vec::new());
+    let (c2, bs2) = va_strip(c, &v, bs);
     let Some(xs) = tv_bounds(n, copied_back(&bs2)) else { return Core::Bad };
     let body = dsg(n, v);
-    each_static(n, &bs2, xs, def_of(n, at, c2, body))
+    static_def(n, &bs2, xs, def_of(n, at, c2, body))
 }
 
 /// A definition by its signature and its body `v` (`ds.def_any`, #1235): with static parameters, or not.
@@ -6348,19 +6460,37 @@ fn global_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
-/// `abstract type t end`, or `abstract type t <: s end` (`ds.abstract_of`, #740).
-fn abstract_of(rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.abstract_of (reverse rev) }
+/// `abstract type t end`, or `abstract type t <: s end` (`ds.abstract_of`, #740); with parameters, `abstract type
+/// t{P…} <: s end` (#4424), a struct's declaration with no fields and the mark of `abstract_decl`.
+fn abstract_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.abstract_of (ds.dsg n) at (reverse rev) }
 {
     let mut rest = rev;
     if rest.len() != 1 {
         return Core::Bad;
     }
     match rest.pop() {
-        Some(x) => match type_sig(x) {
+        Some(x) => match type_sig(ast::copy_expr(&x)) {
             Some((t, s)) => Core::TypeDecl(t, s),
-            None => Core::Bad,
+            None => abstract_decl(at, struct_sig(n, x)),
         },
+        None => Core::Bad,
+    }
+}
+
+/// An abstract type with parameters from its declared part (`ds.abstract_decl`, #4424): a `StructDecl` with no fields, of
+/// which one is said to be set, as no struct's can be.
+fn abstract_decl(at: usize, p: Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>) -> Core
+    ensures { result ≡ ds.abstract_decl at p }
+{
+    match p {
+        Some((t, s, bs)) => {
+            if bs.len() == 0 {
+                Core::Bad
+            } else {
+                wrap_static(bs, Core::StructDecl(at, t, s, false, Vec::new(), Vec::new(), false, 1))
+            }
+        }
         None => Core::Bad,
     }
 }
@@ -8651,6 +8781,93 @@ fn dotted_of(f: Expr, a: Expr) -> Expr
     panic!()
 }
 
+/// `@horner`, a macro call's name (`ds.horner_head`, #4424).
+fn horner_head(e: &Expr) -> bool
+    ensures { result ≡ ds.horner_head e.now }
+{
+    let Expr::App(p) = e else { return false };
+    let Expr::Sym(t, _) = &p.1 else { return false };
+    head_is(Head::Macrocall, &p.0) && same(t, b"@horner")
+}
+
+/// `@horner(x, p…)`, with the coefficients so far (`ds.horner_call`).
+fn horner_call(e: &Expr) -> bool
+    ensures { result ≡ ds.horner_call e.now }
+{
+    let Expr::App(p) = e else { return false };
+    horner_head(&p.0) || horner_call(&p.0)
+}
+
+/// `_evalpoly(x, ())` (`ds.horner_start`).
+fn horner_start(f: Expr, x: Expr) -> Expr
+    requires { ds.horner_head f ≡ true }
+    ensures { result ≡ ds.horner_start f x }
+{
+    if let Expr::App(p) = f {
+        let (_, m) = *p;
+        if let Expr::Sym(_, sp) = m {
+            let call = eapp(Expr::Head(Head::Call, sp), Expr::Sym(b"_evalpoly".to_vec(), sp));
+            return eapp(eapp(call, x), Expr::Head(Head::Tuple, sp));
+        }
+    }
+    panic!()
+}
+
+/// One more coefficient (`ds.horner_next`).
+fn horner_next(f: Expr, a: Expr) -> Expr
+    ensures { result ≡ ds.horner_next f a }
+{
+    match f {
+        Expr::App(p) => {
+            let (g, t) = *p;
+            eapp(g, eapp(t, a))
+        }
+        other => eapp(other, a),
+    }
+}
+
+/// The literal `k` (`ds.is_count`, #4424).
+fn is_count(k: u64, e: &Expr) -> bool
+    ensures { result ≡ ds.is_count k e.now }
+{
+    match e {
+        Expr::Lit(Lit::Int(s, v), _) => !*s & (v.base == 10) & v.value.equal(&Nat::from_u64(k)),
+        _ => false,
+    }
+}
+
+/// `NTuple{2, T}` or `NTuple{3, T}`, `T` a name (`ds.is_ntuple`, #4424).
+fn is_ntuple(f: &Expr, a: &Expr) -> bool
+    ensures { result ≡ ds.is_ntuple f.now a.now }
+{
+    let Expr::App(p) = f else { return false };
+    let Expr::App(q) = &p.0 else { return false };
+    let Expr::Head(h, _) = &q.0 else { return false };
+    let Expr::Sym(t, _) = &q.1 else { return false };
+    let Expr::Sym(_, _) = a else { return false };
+    same_head(*h, Head::Curly) && same(t, b"NTuple") && (is_count(2, &p.1) | is_count(3, &p.1))
+}
+
+/// Such a type written out (`ds.ntuple_of`).
+fn ntuple_of(f: Expr, a: Expr) -> Expr
+    requires { ds.is_ntuple f a ≡ true }
+    ensures { result ≡ ds.ntuple_of f a }
+{
+    if let Expr::App(p) = f {
+        let (g, n) = *p;
+        let two = is_count(2, &n);
+        if let (Expr::App(q), Expr::Sym(x, xs)) = (g, a) {
+            let (h, t) = *q;
+            if let (Expr::Head(hd, sp), Expr::Sym(_, ts)) = (h, t) {
+                let head = eapp(Expr::Head(hd, sp), Expr::Sym(b"Tuple".to_vec(), ts));
+                let pair = eapp(eapp(head, Expr::Sym(x.clone(), xs)), Expr::Sym(x.clone(), xs));
+                return if two { pair } else { eapp(pair, Expr::Sym(x, xs)) };
+            }
+        }
+    }
+    panic!()
+}
+
 /// A statement of `Base`, each macro call's name resolved there (`ds.in_base`, #2449): an annotation
 /// macro's, bare or `Base.@m`, is `GlobalRef(Base, @m)`. Nothing below a `quote` is expanded.
 pub fn in_base(e: Expr) -> Expr
@@ -8670,6 +8887,15 @@ pub fn in_base(e: Expr) -> Expr
             }
             if is_dotted(&f, &a) {
                 return dotted_of(f, in_base(a));
+            }
+            if horner_head(&f) {
+                return horner_start(f, in_base(a));
+            }
+            if horner_call(&f) {
+                return horner_next(in_base(f), in_base(a));
+            }
+            if is_ntuple(&f, &a) {
+                return ntuple_of(f, a);
             }
             Expr::App(Box::new((in_base(f), in_base(a))))
         }
@@ -8882,7 +9108,7 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     }
     // `abstract type t <: s end` (#740).
     if same_head(hd, Head::Token(TokenKind::KwAbstract)) {
-        return abstract_of(rev);
+        return abstract_of(n, sp.start, rev);
     }
     // `const x = v` (#1867).
     if same_head(hd, Head::Token(TokenKind::KwConst)) {
@@ -9052,6 +9278,39 @@ fn tuple_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
         splat_call(n, Head::Call, Core::CoreRef(b"tuple".to_vec()), rev)
     } else {
         generic_from(n, Core::Head(hd), rev)
+    }
+}
+
+// ---- A destructuring whose last name is typed (#4424): `a, b::T = v`.
+
+/// Whether a left side is a tuple whose last element is a typed name (`ds.typed_last`).
+fn typed_last(e: &Expr) -> bool
+    ensures { result ≡ ds.typed_last e.now }
+{
+    match e {
+        Expr::App(p) => doc_root(Head::Tuple, &p.0) & is_typed_name(&p.1),
+        _ => false,
+    }
+}
+
+/// `a, b::T = w`, `w` desugared (`ds.typed_destruct`).
+fn typed_destruct(n: u64, sp: Span, l: Expr, w: Core) -> Core
+    ensures { result ≡ ds.typed_destruct (ds.dsg n) sp l w }
+{
+    match l {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            let pattern = dsg(n, Expr::App(Box::new((f, Expr::Sym(b"#typed".to_vec(), sp)))));
+            if !pat(&pattern) | short(&pattern, &w) {
+                return Core::Bad;
+            }
+            let last = typed_assign(n, sp, x, Core::Ref(b"#typed".to_vec()));
+            let take = Core::Destructure(Box::new((pattern, Core::SsaRef(b"#whole".to_vec()))), sp);
+            let end = Core::Seq(Box::new((last, Core::SsaRef(b"#whole".to_vec()))));
+            let sets = Core::Seq(Box::new((decl(false, b"#typed".to_vec()), Core::Seq(Box::new((take, end))))));
+            Core::SsaLet(b"#whole".to_vec(), Box::new((w, sets)))
+        }
+        _ => Core::Bad,
     }
 }
 

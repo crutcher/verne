@@ -2360,6 +2360,22 @@ fn open_callee(vs: &[Value], defs: &Defs) -> Option<u32>
     }
 }
 
+/// The open type the callee of a method with static parameters has (`spec.where_callee`, #4424): `open_callee`'s,
+/// and any in Base's own source, `(::Type{T})(x::Rational) where {T<:Integer}`.
+fn where_callee(ss: &[Seal], vs: &[Value], defs: &Defs) -> Option<u32>
+    ensures { result ≡ spec.where_callee ss.now vs.now defs.now }
+{
+    let Some((first, _)) = vs.split_first() else {
+        return None
+    };
+    match first {
+        Value::Type(TyRef::TyG(h, _, _), _) => {
+            if !crate::process::sealed(ss) || crate::params::own_callee(&defs.g, *h) { Some(*h) } else { None }
+        }
+        _ => None,
+    }
+}
+
 /// A method whose callee's type is open type `h`, the first of the values `vs`, a program's own; its
 /// static parameters the `TypeVar`s `ws` (`spec.define_gvals`, #1236). Stops with `e` where the signature
 /// declines (`define_gopen`).
@@ -2402,7 +2418,7 @@ fn define_wtyped(vs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut Machine
     ensures { m.new ≡ (spec.define_wtyped vs.now ws.now b va m.old).1 }
 {
     let Some(c) = typed_callee(vs, store::defs_of(&m.process)) else {
-        return match open_callee(vs, store::defs_of(&m.process)) {
+        return match where_callee(store::seals_of(&m.process), vs, store::defs_of(&m.process)) {
             Some(h) => define_gvals(Exception::Refused(1505), h, vs, ws, b, va, m),
             None => Stepped::Fail(Exception::Refused(1515)),
         };
@@ -2519,7 +2535,7 @@ fn declare_type_v(t: &[u8], v: &Value, m: &mut Machine) -> Stepped
             let q = decl_qual(t, &m.process);
             declared_type(t, define::abstract_decl(t, sup, q), m)
         }
-        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, v, t)),
+        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, &store::defs_of(&m.process).names, v, t)),
     }
 }
 
@@ -2541,27 +2557,31 @@ fn declare_struct_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value],
                 None => Stepped::Fail(Exception::Unsupported),
             },
         },
-        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, v, t)),
+        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, &store::defs_of(&m.process).names, v, t)),
     }
 }
 
-/// `declare_struct` of a struct with parameters, on the values of its operands (`spec.declare_param_v`,
-/// #1236): its name declared weakly, then bound to its wrapper, `params::declare_params`'s (#2876). One that Julia prints after
-/// its module (R1596: `Main.M.P`; its instances and wrapper are named bare), and a name that
-/// holds a value, aren't supported yet.
-fn declare_param_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value], ps: &[Value], m: &mut Machine) -> Stepped
-    ensures { result ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now m.old).0 }
-    ensures { m.new ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now m.old).1 }
+/// Where the type name `t` with fields `fs` is declared, and how (`spec.place_of`, #4424): its module; an abstract type's
+/// where the lowering says that more fields are set than it has; printed after its module's name, as `decl_qual` says.
+fn place_of(t: &[u8], fs: &[Vec<u8>], ninit: usize, p: &Process) -> types::structs::Place
+    ensures { result ≡ spec.place_of t.now fs.now ninit p.now }
 {
-    if decl_qual(t, &m.process).len() != 0 {
-        return Stepped::Fail(Exception::Refused(1596));
-    }
+    types::structs::Place { home: define::type_home(p.current, t), abstr: fs.len() < ninit, qual: decl_qual(t, p) }
+}
+
+/// `declare_struct` of a struct with parameters, on the values of its operands (`spec.declare_param_v`,
+/// #1236): its name declared weakly, then bound to its wrapper, `params::declare_params`'s (#2876), at its `place_of`. A name that
+/// holds a value isn't supported yet.
+fn declare_param_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value], ps: &[Value], ninit: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now ninit m.old).0 }
+    ensures { m.new ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now ninit m.old).1 }
+{
     let k = crate::process::cur_find(&m.process, t);
     if !crate::params::name_free(&k) {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let home = define::type_home(m.process.current, t);
-    match crate::params::declare_params(home, t, mu, fs, v, vs, ps, &mut m.process.store.defs) {
+    let home = place_of(t, fs, ninit, &m.process);
+    match crate::params::declare_params(&home, t, mu, fs, v, vs, ps, &mut m.process.store.defs) {
         Outcome::Ok(w) => {
             crate::process::cur_declare_const(&mut m.process, t, w);
             Stepped::Done(Control::Next)
@@ -2607,7 +2627,7 @@ fn reserve_struct_v(i: usize, t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, nin
                 Stepped::Fail(Exception::Unsupported)
             }
         }
-        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, v, t)),
+        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, &store::defs_of(&m.process).names, v, t)),
     }
 }
 
@@ -3210,9 +3230,12 @@ fn open_runs(fv: &Value, vs: &[Value], q: u32, p: usize, ct: u32, k: usize, m: &
     let Some(xs) = args_for(body, vs) else {
         return SValued::Fail(Exception::Refused(1597))
     };
+    let before = m.process.store.defs.store.len();
     let env = static_slots_o(&mut m.process.store.defs.store, &m.process.store.defs.decls, &m.process.store.defs.g, m.frame.at, q, p, ct, &m.process.store.defs.table[k]);
-    // The search may have interned a union: the cache holds for the store no more.
-    m.process.store.defs.cache = new_cache();
+    // The search may have interned a union: then the cache holds for the store no more.
+    if m.process.store.defs.store.len() != before {
+        m.process.store.defs.cache = new_cache();
+    }
     let svs = type_values(&m.process.store.defs.store, &m.process.store.defs.decls, &env);
     let mut fr = entry_frame(b + 1, body, fv, &xs, m.frame.at);
     fr.statics = svs;
@@ -3273,9 +3296,12 @@ fn open_apply(fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Cod
     let Some((q, p)) = open_at(fv, vs) else {
         return SValued::Fail(Exception::Refused(1587))
     };
+    let before = m.process.store.defs.store.len();
     let found = call_type(&mut m.process.store.defs.store, fv, vs);
-    // The store may have grown, and such a call isn't cached: the cache is emptied.
-    m.process.store.defs.cache = new_cache();
+    // Such a call isn't cached; where the store has grown, the cache is emptied.
+    if m.process.store.defs.store.len() != before {
+        m.process.store.defs.cache = new_cache();
+    }
     let Some(ct) = found else {
         return SValued::Fail(Exception::Refused(1585))
     };
@@ -3604,7 +3630,7 @@ fn deferred(n: &[u8], vs: &[Value], x: Exception, m: &mut Machine, bodies: &Opti
     if whole(n) && !owns(&x) {
         return SValued::Fail(x);
     }
-    let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(n)) else {
+    let Some(fv) = crate::builtins::callee_of(crate::ops::op_of(n)) else {
         return SValued::Fail(x)
     };
     if owns(&x) && !prelude_fits(n, vs, m) {
@@ -3612,6 +3638,7 @@ fn deferred(n: &[u8], vs: &[Value], x: Exception, m: &mut Machine, bodies: &Opti
     }
     let dl = match &fv {
         Value::Function(d, _) => *d,
+        Value::Type(TyRef::TyA(h), _) => *h,
         _ => 0,
     };
     match probe(&fv, vs, m) {
@@ -3662,25 +3689,44 @@ fn eq_reach(ss: &[Seal], d: &Defs, n: &[u8]) -> bool
     (same(n, b"==") & eq) | (same(n, b"isequal") & (eq | own_fn(ss, d, crate::builtins::fn_of_op(crate::ops::op_of(b"isequal")))))
 }
 
+/// Whether declaration `k` is a type's that Base's source declared (`spec.base_made`, #4424): made while
+/// that source ran, or an instance of its type name.
+fn base_made(ss: &[Seal], ds: &[Decl], k: u32) -> bool
+    ensures { result ≡ spec.base_made ss.now ds.now k }
+{
+    if !program_decl(k as u64) {
+        return false;
+    }
+    if crate::process::bases_decl(ss, k as usize) {
+        return true;
+    }
+    if k as usize >= ds.len() {
+        return false;
+    }
+    let w = ds[k as usize].wrapper;
+    let c = types::builtins::TYPENAME_COUNT as u32;
+    if w < c { false } else { crate::process::bases_name(ss, (w - c) as usize) }
+}
+
 /// Whether a value holds an instance of a type Base's source declared (`spec.has_base`, #3194).
-fn has_base(ss: &[Seal], v: &Value) -> bool
-    ensures { result ≡ spec.has_base ss.now v.now }
+fn has_base(ss: &[Seal], ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.has_base ss.now ds.now v.now }
 {
     match v {
-        Value::Tuple(xs) => bases_in(ss, xs),
-        Value::Instance(k, _, x) => (program_decl(*k as u64) & crate::process::bases_decl(ss, *k as usize)) | has_base(ss, x),
-        Value::Ref(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(ss, *k as usize),
+        Value::Tuple(xs) => bases_in(ss, ds, xs),
+        Value::Instance(k, _, x) => base_made(ss, ds, *k) | has_base(ss, ds, x),
+        Value::Ref(k, _, _) => base_made(ss, ds, *k),
         _ => false,
     }
 }
 
 /// Whether any of the values holds one (`spec.bases_in`, #3194).
-fn bases_in(ss: &[Seal], vs: &[Value]) -> bool
-    ensures { result ≡ spec.bases_in ss.now vs.now }
+fn bases_in(ss: &[Seal], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.bases_in ss.now ds.now vs.now }
 {
     let mut i = 0;
     while i < vs.len() {
-        if has_base(ss, &vs[i]) {
+        if has_base(ss, ds, &vs[i]) {
             return true;
         }
         i += 1;
@@ -3697,7 +3743,7 @@ fn eq_inside(ss: &[Seal], d: &Defs, n: &[u8], vs: &[Value]) -> bool
     if !(same(n, b"==") | same(n, b"isequal") | same(n, b"<") | same(n, b"<=") | same(n, b"isless")) {
         return false;
     }
-    prog_inside(&d.decls, vs) && (eq_reach(ss, d, n) || bases_in(ss, vs))
+    prog_inside(&d.decls, vs) && (eq_reach(ss, d, n) || bases_in(ss, &d.decls, vs))
 }
 
 /// A builtin's call with the program's methods in mind (`spec.guarded`, #2064), and Base's source's
@@ -4281,7 +4327,7 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
                         if pvs.len() == 0 {
                             plain(declare_struct_v(t, *mu, fs, &v, &vs, *ninit, m))
                         } else {
-                            plain(declare_param_v(t, *mu, fs, &v, &vs, &pvs, m))
+                            plain(declare_param_v(t, *mu, fs, &v, &vs, &pvs, *ninit, m))
                         }
                     }
                     Values::Fail(e) => SStepped::Fail(e),

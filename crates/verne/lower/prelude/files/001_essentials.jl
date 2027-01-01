@@ -31,6 +31,12 @@ _throw_boundserror_indices(A) = (@noinline; throw(BoundsError(A, ())))
 #@ base/essentials.jl:19-19
 _throw_boundserror_indices(A, i1, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, I...))))
 
+#@ base/essentials.jl:31-31
+abstract type AbstractSet{T} end
+
+#@ base/essentials.jl:40-40
+abstract type AbstractDict{K,V} end
+
 #@ base/essentials.jl:389-393
 function checkbounds(A::AbstractArray, I...)
     @inline

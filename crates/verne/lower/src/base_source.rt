@@ -7,8 +7,8 @@ use ast::{spine, Expr, Span};
 use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
 use eval::eval_ir::Root;
-use eval::process::{open_base, seal_base, start, Process};
-use eval::store::{base_globals_of, bodies_of, globals_of, naming_of};
+use eval::process::{gen0, open_base, seal_base, start, Process};
+use eval::store::{base_globals_of, bodies_of, globals_of, with_naming};
 use platform::Reference;
 use xir::{XCode, XStmt};
 use ir::{Stmt, Target};
@@ -68,6 +68,29 @@ fn own_base(x: Expr, y: Expr) -> Expr
     }
 }
 
+/// Whether Base's source adds constructors to a type by this name (`bs.is_made_type`, #4424).
+fn is_made_type(n: &[u8]) -> bool
+    ensures { result ≡ bs.is_made_type n.now }
+{
+    same(n, b"Bool")
+        || same(n, b"Float16")
+        || same(n, b"Float32")
+        || same(n, b"Float64")
+        || same(n, b"AbstractFloat")
+        || same(n, b"Char")
+        || same(n, b"AbstractChar")
+        || same(n, b"UInt32")
+}
+
+/// Such a method's callee written out, `(::Type{Bool})` (`bs.of_type`).
+fn of_type(n: Vec<u8>, sp: Span) -> Expr
+    ensures { result ≡ bs.of_type n sp }
+{
+    let t = Expr::App(Box::new((Expr::Head(Head::Curly, sp), Expr::Sym(b"Type".to_vec(), sp))));
+    let c = Expr::App(Box::new((t, Expr::Sym(n, sp))));
+    Expr::App(Box::new((Expr::Head(Head::Token(TokenKind::ColonColon), sp), c)))
+}
+
 /// A callee by Base's path where Base binds it to a function, and `Base.n` of Base's own source as `n`
 /// (`bs.callee_base`).
 fn callee_base(e: Expr) -> Expr
@@ -75,7 +98,13 @@ fn callee_base(e: Expr) -> Expr
 {
     match e {
         Expr::Sym(n, sp) => {
-            if crate::is_base_fn(&n) { base_dot(n, sp) } else { Expr::Sym(n, sp) }
+            if crate::is_base_fn(&n) {
+                base_dot(n, sp)
+            } else if is_made_type(&n) {
+                of_type(n, sp)
+            } else {
+                Expr::Sym(n, sp)
+            }
         }
         Expr::App(b) => {
             let (x, y) = *b;
@@ -123,28 +152,60 @@ fn is_def(h: Head) -> bool
     same_head(h, Head::Token(TokenKind::KwFunction)) | same_head(h, Head::Token(TokenKind::Eq))
 }
 
-/// A statement of Base's source as Base's (`bs.base_def`): a definition of Base's function renamed.
+/// Whether a head holds statements: a macro's call, a block or an `if` (`bs.is_holder`).
+fn is_holder(h: Head) -> bool
+    ensures { result ≡ bs.is_holder h }
+{
+    same_head(h, Head::Macrocall) | same_head(h, Head::Block) | same_head(h, Head::Token(TokenKind::KwIf))
+}
+
+/// Whether an application, its last argument left off, is one of such a head (`bs.holds`).
+fn holds(f: &Expr) -> bool
+    ensures { result ≡ bs.holds f.now }
+{
+    match f {
+        Expr::Head(h, _) => is_holder(*h),
+        Expr::App(p) => holds(&p.0),
+        _ => false,
+    }
+}
+
+/// Whether `f` is a definition without its body (`bs.defines`).
+fn defines(f: &Expr) -> bool
+    ensures { result ≡ bs.defines f.now }
+{
+    let Expr::App(p) = f else { return false };
+    let Expr::Head(h, _) = &p.0 else { return false };
+    is_def(*h)
+}
+
+/// A definition without its body, its signature's callee by Base's path (`bs.base_lhs`).
+fn base_lhs(f: Expr) -> Expr
+    ensures { result ≡ bs.base_lhs f }
+{
+    match f {
+        Expr::App(p) => {
+            let (x, s) = *p;
+            Expr::App(Box::new((x, base_sig(s))))
+        }
+        other => other,
+    }
+}
+
+/// A statement of Base's source as Base's (`bs.base_def`): a definition of Base's function renamed, also one
+/// that a macro's call, a block or an `if` holds.
 fn base_def(e: Expr) -> Expr
     ensures { result ≡ bs.base_def e }
 {
     match e {
         Expr::App(p) => {
             let (f, b) = *p;
-            match f {
-                Expr::App(q) => {
-                    let (g, s) = *q;
-                    match g {
-                        Expr::Head(h, sp) => {
-                            if is_def(h) {
-                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), base_sig(s)))), b)))
-                            } else {
-                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), s))), b)))
-                            }
-                        }
-                        other => Expr::App(Box::new((Expr::App(Box::new((other, s))), b))),
-                    }
-                }
-                other => Expr::App(Box::new((other, b))),
+            if defines(&f) {
+                Expr::App(Box::new((base_lhs(f), b)))
+            } else if holds(&f) {
+                Expr::App(Box::new((base_def(f), base_def(b))))
+            } else {
+                Expr::App(Box::new((f, b)))
             }
         }
         other => other,
@@ -218,7 +279,7 @@ pub fn kept(p: &Process) -> bool
         Some(b) => bodies_ok(b),
         None => true,
     };
-    (globals_of(p).len() == 3) & (naming_of(p).counter == 1) & (naming_of(p).reserved.len() == 0) & (p.trace.len() == 0) & ok_bodies
+    (globals_of(p).len() == 3) & (p.trace.len() == 0) & ok_bodies
 }
 
 /// A new process with Base open to its source, run in Base (`bs.opened`, #2065).
@@ -239,6 +300,7 @@ fn seal(ended: Ended, p: Process) -> (Ended, Process)
     match ended {
         Ended::Ran(Outcome::Ok(v)) => {
             let ok = kept(&q);
+            with_naming(&mut q, gen0());
             seal_base(&mut q);
             q.current = 0;
             eval::modules::standard_imports(&mut q);
@@ -249,6 +311,7 @@ fn seal(ended: Ended, p: Process) -> (Ended, Process)
             }
         }
         other => {
+            with_naming(&mut q, gen0());
             seal_base(&mut q);
             q.current = 0;
             eval::modules::standard_imports(&mut q);

@@ -386,20 +386,20 @@ export function specFile(parts: Part[]): string {
 }
 
 /** Follow the lookup's tests explicitly so the tactic only proves facts about indices. */
-function fileTextProof(parts: Part[]): string[] {
+function lookupProof(name: string, type: string, values: string[], missing: string, got: (way: string) => string): string[] {
   const lines = [
-    "pub prelude_text-file_text-returns {𝓁} : prelude_text-file_text-returns-goal {𝓁}",
-    "prelude_text-file_text-returns known =",
-    `  let tail${parts.length} : List ℕ = [] in`,
+    `pub prelude_text-${name}-returns {𝓁} : prelude_text-${name}-returns-goal {𝓁}`,
+    `prelude_text-${name}-returns known =`,
+    `  let tail${values.length} : ${type} = ${missing} in`,
   ];
-  for (let i = parts.length - 1; i > 0; i--) {
-    lines.push(`  let tail${i} : List ℕ = cond (eqb known.args.i ${i}) prelude_text-${parts[i]!.constant} tail${i + 1} in`);
+  for (let i = values.length - 1; i > 0; i--) {
+    lines.push(`  let tail${i} : ${type} = cond (eqb known.args.i ${i}) ${values[i]} tail${i + 1} in`);
   }
   function branch(i: number, known: string, indent: string): void {
     const field = `if-i-eq${i}`;
     const way = `way${i}`;
-    const choose = `ap (λ b. cond b prelude_text-${parts[i]!.constant} tail${i + 1})`;
-    const value = `ap (λ a. a.now) ${way}.value-is`;
+    const choose = `ap (λ b. cond b ${values[i]} tail${i + 1})`;
+    const value = got(way);
     lines.push(
       `${indent}elim ${known}.${field}.branch [`,
       `${indent}  | inl ${way} ↦`,
@@ -408,7 +408,7 @@ function fileTextProof(parts: Part[]): string[] {
       `${indent}  | inr ${way} ↦`,
       `${indent}    let no : eqb known.args.i ${i} ≡ false = grind (${way}.${field}.is) in`,
     );
-    if (i + 1 === parts.length) {
+    if (i + 1 === values.length) {
       lines.push(`${indent}    ${value} ∙ sym (${choose} no)`);
     } else {
       lines.push(`${indent}    ${value} ∙ (`);
@@ -417,7 +417,7 @@ function fileTextProof(parts: Part[]): string[] {
     }
     lines.push(`${indent}]`);
   }
-  if (parts.length === 0) lines.push("  refl");
+  if (values.length === 0) lines.push("  refl");
   else branch(0, "known", "  ");
   return lines;
 }
@@ -448,7 +448,7 @@ export function proofFile(parts: Part[]): string {
     "from std.List use List, [], ◌++◌",
     "from std.Logic use inl, inr",
     "from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌",
-    "from Rattle.lower.crate.needs use prelude_text-prelude-returns-goal, prelude_text-file_text-returns-goal",
+    "from Rattle.lower.crate.needs use prelude_text-prelude-returns-goal, prelude_text-file_text-returns-goal, prelude_text-file_start-returns-goal",
     "from Rattle.lower.specs.PreludeText use prelude",
     ...imports,
     "",
@@ -457,7 +457,9 @@ export function proofFile(parts: Part[]): string {
     ...steps,
     `  unfold prelude in ${last}`,
     "",
-    ...fileTextProof(parts),
+    ...lookupProof("file_text", "List ℕ", parts.map((p) => `prelude_text-${p.constant}`), "[]", (way) => `ap (λ a. a.now) ${way}.value-is`),
+    "",
+    ...lookupProof("file_start", "ℕ", fileLayout(parts).starts.map(String), "0", (way) => `${way}.value-is`),
     "",
   ].join("\n");
 }

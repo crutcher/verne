@@ -1,6 +1,18 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/tuple.jl:559-559
+_isequal(::Tuple{}, ::Tuple{}) = true
+
+#@ base/tuple.jl:572-572
+==(t1::Tuple, t2::Tuple) = (length(t1) == length(t2)) && _eq(t1, t2)
+
+#@ base/tuple.jl:573-573
+_eq(t1::Tuple{}, t2::Tuple{}) = true
+
+#@ base/tuple.jl:574-574
+_eq_missing(t1::Tuple{}, t2::Tuple{}) = missing
+
 #@ base/tuple.jl:575-584
 function _eq(t1::Tuple, t2::Tuple)
     eq = t1[1] == t2[1]
@@ -85,6 +97,12 @@ prod(x::Tuple{}) = 1
 
 #@ base/tuple.jl:717-717
 empty(@nospecialize x::Tuple) = ()
+
+#@ base/tuple.jl:719-719
+foreach(f, itr::Tuple) = foldl((_, x) -> (f(x); nothing), itr, init=nothing)
+
+#@ base/tuple.jl:720-720
+foreach(f, itr::Tuple, itrs::Tuple...) = foldl((_, xs) -> (f(xs...); nothing), zip(itr, itrs...), init=nothing)
 
 #@ base/tuple.jl:722-722
 circshift((@nospecialize t::Union{Tuple{},Tuple{Any}}), @nospecialize _::Integer) = t

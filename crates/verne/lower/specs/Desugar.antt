@@ -1465,6 +1465,34 @@ abbrev pub each_static : List (List ℕ × List Core) → Core → Core
 each_static xs (seq (method f at ps b) r) = seq (wrap_static (kept_onto xs ps []) (method f at ps b)) (each_static xs r)
 each_static xs m = wrap_static xs m
 
+-- The parameters of a definition's last method.
+abbrev pub last_sig : Core → Core
+last_sig (seq a b) = last_sig b
+last_sig (method f at ps b) = ps
+last_sig other = other
+
+-- A definition with keywords (`kwd_def`) with its static parameters: the body method `m` has the ones that its
+-- signature uses, and the plain methods `ms` and the sorters `ss` theirs. Unsupported where a keyword's type names
+-- one that no positional parameter does, `f(; k::T = 1) where T`: the sorter has no value for it.
+abbrev pub kw_static : List (List ℕ × List Core) → Core → Core
+kw_static xs (seq f (seq (method m at ps b) (seq ms (seq ss l)))) =
+  cond (eqb (length (kept_onto xs ps [])) (length (kept_onto xs (last_sig ms) [])))
+    (seq f (seq (wrap_static (kept_onto xs ps []) (method m at ps b)) (seq (each_static xs ms) (seq (each_static xs ss) l)))) bad
+kw_static xs other = bad
+
+-- Whether a definition has keywords: `function f end` comes first.
+abbrev pub starts_decl : Core → Bool
+starts_decl (seq (fn_decl f) r) = true
+starts_decl m = false
+
+-- A definition of any form with its static parameters.
+abbrev pub static_def : List (List ℕ × List Core) → Core → Core
+static_def xs m = cond (starts_decl m) (kw_static xs m) (each_static xs m)
+
+-- A `where`'s bounds, none where one isn't a bound.
+abbrev pub static_bounds : (Expr → Core) → List Expr → List (List ℕ × List Core)
+static_bounds d bs = elim (tv_bounds d [] bs) [ | some xs ↦ xs | none ↦ [] ]
+
 -- Whether a definition is a method before others, and definitions before a last one: `each_static`, in a loop.
 abbrev pub starts_method : Core → Bool
 starts_method (seq (method f at ps b) r) = true
@@ -1533,19 +1561,20 @@ va_strip c v bs = elim (va_call c) [
   | none ↦ (c, bs)
 ]
 
--- A `where` signature's head and arguments, the call and its bounds, and the body `v` (#1519; #2978's
--- `va_strip`).
-abbrev pub where_def : (Expr → Core) → ℕ → Expr → List Expr → Expr → Core
-where_def d at h [] v = bad
-where_def d at h (c ∷ bs) v = cond (is_where_head h && not (is_where c))
-  (let (c2, bs2) = va_strip c v bs in
-    elim (tv_bounds d [] bs2) [ | some xs ↦ each_static xs (def_of d at c2 (d v)) | none ↦ bad ]) bad
+-- The call under a `where` signature and under each `where` around it, and all their bounds after `out`, the
+-- outer `where`'s first: `f(x)` with `S`, `T` of `(f(x) where T) where S` (flisp's `flatten-where-expr`).
+-- `cur` holds the arguments seen of the application being read.
+abbrev pub where_flat : Expr → List Expr → List Expr → Expr × List Expr
+where_flat (e_app f a) out cur = cond (is_where_head f)
+  (cond (is_where a) (where_flat a (out ++ cur) []) (a, out ++ cur)) (where_flat f out (a ∷ cur))
+where_flat e out cur = (e, out)
 
 -- A method with static parameters (#1519): its definition with each `where` bound around it, as
 -- JuliaLowering evaluates them before `define_method`. (By clauses, so that it stays folded where `sig` is
 -- unknown, as in `eq_of`'s other branches.)
 abbrev pub def_where : (Expr → Core) → ℕ → Expr → Expr → Core
-def_where d at (e_app f a) v = let (h, args) = spine (e_app f a) in where_def d at h args v
+def_where d at (e_app f a) v = let (c, bs) = where_flat (e_app f a) [] [] in let (c2, bs2) = va_strip c v bs in
+  elim (tv_bounds d [] bs2) [ | some xs ↦ static_def xs (def_of d at c2 (d v)) | none ↦ bad ]
 def_where d at other v = bad
 
 -- A definition by its signature and its body: with static parameters, or not.
@@ -1627,11 +1656,6 @@ sig_shape other args = none
 
 abbrev pub type_sig : Expr → Option (List ℕ × Option (List ℕ))
 type_sig e = let (h, args) = spine e in sig_shape h args
-
--- `abstract type t end`; `abstract type t <: s end` (#740).
-abbrev pub abstract_of : List Expr → Core
-abstract_of (x ∷ []) = elim (type_sig x) [ | some p ↦ type_decl p.0 p.1 | none ↦ bad ]
-abstract_of args = bad
 
 -- A struct's field (#740), by its spine: `a`, or `a::T` with `T` a parameter's type (`ptype_of`).
 abbrev pub field_shape : Expr → List Expr → Option (List ℕ × Option PType)
@@ -2035,6 +2059,17 @@ abbrev pub struct_sig : (Expr → Core) → Expr → Option (List ℕ × Option 
 struct_sig d e = elim (type_sig e) [
   | some p ↦ some (p.0, sup_name p.1, [])
   | none ↦ let (h, args) = spine e in param_sig d h args ]
+
+-- An abstract type with parameters (#4424), from its declared part: a `struct_decl` with no fields, of which one is said to
+-- be set, as no struct's can be.
+abbrev pub abstract_decl : ℕ → Option (List ℕ × Option PType × List (List ℕ × List Core)) → Core
+abstract_decl at (some p) = cond (eqb (length p.2) 0) bad (wrap_static p.2 (struct_decl at p.0 p.1 false [] [] false 1))
+abstract_decl at none = bad
+
+-- `abstract type t end`; `abstract type t <: s end` (#740); with parameters, `abstract type t{P…} <: s end`.
+abbrev pub abstract_of : (Expr → Core) → ℕ → List Expr → Core
+abstract_of d at (x ∷ []) = elim (type_sig x) [ | some p ↦ type_decl p.0 p.1 | none ↦ abstract_decl at (struct_sig d x) ]
+abstract_of d at args = bad
 
 -- A struct from its parts: a field named twice is Julia's syntax error, not supported yet. With no
 -- constructor in its body, it has the default ones; with any, those (#1700), after it is declared. A
@@ -3609,11 +3644,48 @@ abbrev pub dotted_of : Expr → Expr → Expr
 dotted_of (e_app (e_head h sp) g) (e_app k x) = dotted sp g x
 dotted_of f a = e_app f a
 
+-- `@horner(x, p…)` of `Base.Math` (#4424), written out: `_evalpoly(x, (p…,))`. Its body is
+-- `invoke(evalpoly, Tuple{Any, Tuple}, x, (p…,))`, that is `evalpoly`'s method for a tuple, whatever methods a
+-- program adds, and that method runs `_evalpoly` (`generated_if`).
+abbrev pub horner_head : Expr → Bool
+horner_head (e_app m (e_sym t sp)) = head_is Macrocall m && same t (bytes "@horner")
+horner_head other = false
+
+-- Whether `e` is such a call with `x`, and with the coefficients so far.
+abbrev pub horner_call : Expr → Bool
+horner_call (e_app f x) = horner_head f || horner_call f
+horner_call other = false
+
+abbrev pub horner_start : Expr → Expr → Expr
+horner_start (e_app m (e_sym t sp)) x = e_app (e_app (e_app (e_head Call sp) (e_sym (bytes "_evalpoly") sp)) x) (e_head Tuple sp)
+horner_start f x = e_app f x
+
+abbrev pub horner_next : Expr → Expr → Expr
+horner_next (e_app g t) p = e_app g (e_app t p)
+horner_next f p = e_app f p
+
+-- `NTuple{2, T}` or `NTuple{3, T}` in Base's source, `T` a name (#4424): `Tuple{T, T}`, or with three.
+abbrev pub is_count : ℕ → Expr → Bool
+is_count k (e_lit (l_int s v) sp) = not s && eqb (IntLiteral.base v) 10 && eqb (IntLiteral.value v) k
+is_count k other = false
+
+abbrev pub is_ntuple : Expr → Expr → Bool
+is_ntuple (e_app (e_app (e_head h sp) (e_sym t ts)) n) (e_sym x xs) =
+  same_head h Curly && same t (bytes "NTuple") && (is_count 2 n || is_count 3 n)
+is_ntuple f a = false
+
+abbrev pub ntuple_of : Expr → Expr → Expr
+ntuple_of (e_app (e_app (e_head h sp) (e_sym t ts)) n) (e_sym x xs) =
+  let two : Expr = e_app (e_app (e_app (e_head h sp) (e_sym (bytes "Tuple") ts)) (e_sym x xs)) (e_sym x xs) in
+  cond (is_count 2 n) two (e_app two (e_sym x xs))
+ntuple_of f a = e_app f a
+
 -- A statement of `Base`, each macro call's name resolved there (`base_macro`), and nothing below a `quote`.
 abbrev pub in_base : Expr → Expr
 in_base (e_app f a) = cond (head_is Macrocall f) (e_app f (base_macro a))
   (cond (head_is (HeadToken KwQuote) f) (e_app f a) (cond (generated_if f) (in_base a)
-    (cond (is_dotted f a) (dotted_of f (in_base a)) (e_app (in_base f) (in_base a)))))
+    (cond (is_dotted f a) (dotted_of f (in_base a)) (cond (horner_head f) (horner_start f (in_base a))
+      (cond (horner_call f) (horner_next (in_base f) (in_base a)) (cond (is_ntuple f a) (ntuple_of f a) (e_app (in_base f) (in_base a))))))))
 in_base other = other
 
 -- A statement as the module `m` expands it, before `desugar`: Base's names resolved in `Base`; in `Main`
@@ -4250,17 +4322,41 @@ const_of d (e ∷ []) = const1 d e
 const_of d other = bad
 
 
+-- `a, b::T = v`, its last name typed, as 1.14 lowers it: `v` once, its elements taken in order, and the last
+-- one converted when it is assigned. (A typed name before the last is converted before the next element is
+-- taken: not supported yet.) A tuple literal short of the names is Julia's syntax error, as a
+-- destructuring's.
+abbrev pub typed_hidden : List ℕ
+typed_hidden = bytes "#typed"
+
+abbrev pub typed_whole : List ℕ
+typed_whole = bytes "#whole"
+
+abbrev pub typed_last : Expr → Bool
+typed_last (e_app f x) = doc_root Tuple f && is_typed_name x
+typed_last other = false
+
+-- The pattern `q`, its typed name hidden, takes the value's elements; then the typed name `x` is set.
+abbrev pub typed_sets : (Expr → Core) → Span → Expr → Core → Core → Core
+typed_sets d sp x w q = cond (pat q && not (short q w))
+  (ssa_let typed_whole w (seq (mk false typed_hidden) (seq (destructure q sp (ssa_ref typed_whole))
+    (seq (typed_assign d sp x (ref typed_hidden)) (ssa_ref typed_whole))))) bad
+
+abbrev pub typed_destruct : (Expr → Core) → Span → Expr → Core → Core
+typed_destruct d sp (e_app f x) w = typed_sets d sp x w (d (e_app f (e_sym typed_hidden sp)))
+typed_destruct d sp other w = bad
+
 -- `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
 -- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x xsp ∷ v ∷ []) = cond (set_eq v) (chain_of d sp (e_sym x xsp) v) (assign x sp (d v))
 eq_of d h sp (l ∷ v ∷ []) = cond (is_props l) (props_of d sp l (chain_rhs d v))
-  (cond (is_typed_name l) (typed_assign d sp l (chain_rhs d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
+  (cond (is_typed_name l) (typed_assign d sp l (chain_rhs d v)) (cond (typed_last l) (typed_destruct d sp l (chain_rhs d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
   (cond (is_where l) (def_where d (Span.start sp) l v)
   (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) (chain_of d sp l v) (set_of d (spine l).1 (d v)))
   (cond (doc_root (HeadToken Dot) l && doc_root (HeadToken Eq) v) (chain_of d sp l v)
   (cond (is_getter (d l)) (setter (d l) (chain_rhs d v))
-    (cond (pat (d l)) (destructure (d l) sp (chain_rhs d v)) (capply (head h) (d l ∷ chain_rhs d v ∷ [])))))))))
+    (cond (pat (d l)) (destructure (d l) sp (chain_rhs d v)) (capply (head h) (d l ∷ chain_rhs d v ∷ []))))))))))
 eq_of d h sp args = generic d h args
 
 -- A `global` statement (`decls`), or `global const` (`global_const`, #2373).
@@ -4294,7 +4390,7 @@ by_head d h sp args =
                 (cond (same_head h Call) (cond (has_dup (names_of args)) (app kw_repeat (generic d h args)) (call_of d h args))
                   (cond (same_head h (HeadToken Amp)) invalid
                     (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
-                      (cond (same_head h (HeadToken KwAbstract)) (abstract_of args)
+                      (cond (same_head h (HeadToken KwAbstract)) (abstract_of d (Span.start sp) args)
                       (cond (same_head h (HeadToken KwConst)) (const_of d args)
                         (cond (same_head h (HeadToken KwStruct)) (struct_of d (Span.start sp) args)
                         (cond (same_head h (HeadToken KwModule)) module_block

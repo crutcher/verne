@@ -28,17 +28,21 @@ export const FILES = [
   "int.jl", "operators.jl", "refvalue.jl", "rounding.jl", "float.jl", "checked.jl", "indices.jl", "ntuple.jl", "iterators.jl",
   "namedtuple.jl", "anyall.jl", "ordering.jl", "char.jl", "strings/basic.jl", "hashing.jl", "div.jl", "twiceprecision.jl", "complex.jl",
   "rational.jl", "reduce.jl", "some.jl", "missing.jl", "intfuncs.jl", "floatfuncs.jl", "math.jl", "special/exp.jl",
-  "special/hyperbolic.jl", "special/trig.jl", "special/rem_pio2.jl", "special/log.jl", "fastmath.jl", "combinatorics.jl", "irrationals.jl",
-  "mathconstants.jl", "deprecated.jl",
+  "special/hyperbolic.jl", "special/trig.jl", "special/rem_pio2.jl", "special/log.jl", "special/pow.jl", "special/cbrt.jl", "special/rem2pi.jl", "fastmath.jl", "combinatorics.jl", "irrationals.jl",
+  "mathconstants.jl", "abstractarray.jl", "deprecated.jl",
 ];
 
 /** Statements that define nothing a program could call: names made public, modules made known, docstrings. */
 const QUIET = new Set(["using", "import", "export", "public", "@doc", "Identifier", ".", "kw", "tuple", "quote", "call"]);
 
 /** Statements left out though they go in: dispatch can't decide their signature yet, so they would stop the calls
- * that another method or a builtin answers now. */
+ * that another method or a builtin answers now; or they would declare a second type under a name that Verne has. */
 const STOPS: [RegExp, string][] = [
   [/::NamedTuple\s*[,);]/, "dispatch can't decide `::NamedTuple` (R1581)"],
+  // With one of these, `P(1)` gives up for every `struct P{T}` with no instance yet: whether `P <: Tuple` isn't decided.
+  [/^(@\w+ :\w+ )?\(::Type\{T\}\)\((itr|x::Tuple|x::Number|x::AbstractChar|x::T)\) where \{T<:/m, "a constructor for every type below a bound, which stops those of parametric structs (R1580)"],
+  [/^(abstract type|struct) (AbstractRange|OrdinalRange|AbstractUnitRange|UnitRange|Val)\b/m, "a type that Verne has"],
+  [/^Val\(x\)/m, "a type that Verne has"],
 ];
 
 export type Statement = { file: string; from: number; to: number; module: string; kind: string; names: string; methods: number; not: string; needs: string; at: number; made: string };

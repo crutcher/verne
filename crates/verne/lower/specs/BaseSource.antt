@@ -29,8 +29,8 @@ from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, map
 from Rattle.ast.specs use Expr, Span, spine, apply
 from Rattle.ast.specs use sym as e_sym, head as e_head, quoted as e_quoted, app as e_app
-from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Call, Toplevel
-from Rattle.lexer.types use Eq, KwFunction, ColonColon, KwWhere, Dot
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Curly, Macrocall, Toplevel
+from Rattle.lexer.types use Eq, KwFunction, KwIf, ColonColon, KwWhere, Dot
 from Rattle.syntax.specs.Classes use same_head
 from text.TextBytes use bytes
 from Rattle.base.specs use ok, thrown, refused, Outcome
@@ -40,8 +40,8 @@ from Rattle.ir.specs use global, slot, ssa, literal, to_slot, to_global, rhs_cal
 from Rattle.ir.specs use call, atom, assign, goto, gotoifnot, ret, unreachable, newvar, isdefined, declare_function,
     define_method, latestworld, declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct,
     declare_global, foreign_call, foreign_global, static_param
-from Rattle.eval.specs.Process use Process, Gen, open_base, seal_base, start, set_current, module_put_initial
-from Rattle.eval.specs.Store use globals_of, naming_of, defs_of, bodies_of, with_defs, heap_of
+from Rattle.eval.specs.Process use Process, gen0, open_base, seal_base, start, set_current, module_put_initial
+from Rattle.eval.specs.Store use globals_of, with_naming, defs_of, bodies_of, with_defs, heap_of
 from Rattle.eval.specs.EvalIr use prog_bodies
 use Rattle.eval.specs.Modules as md
 from Rattle.lower.specs.Run use Ended, ran, lowering_error, ran_out
@@ -78,10 +78,18 @@ own_base (e_app (e_head h hs) (e_sym m ms)) (e_quoted (e_sym n sp)) =
     (e_app (e_app (e_head h hs) (e_sym m ms)) (e_quoted (e_sym n sp)))
 own_base x y = e_app x y
 
+-- The types to which Base's source adds constructors by name (`Bool(x::Rational) = …`, #4424).
+abbrev pub is_made_type : List ℕ → Bool
+is_made_type n = same n (bytes "Bool") || same n (bytes "Float16") || same n (bytes "Float32") || same n (bytes "Float64") || same n (bytes "AbstractFloat") || same n (bytes "Char") || same n (bytes "AbstractChar") || same n (bytes "UInt32")
+
+-- Such a method's callee written out, `(::Type{Bool})(x::Rational) = …`: the same method.
+abbrev pub of_type : List ℕ → Span → Expr
+of_type n sp = e_app (e_head (HeadToken ColonColon) sp) (e_app (e_app (e_head Curly sp) (e_sym (bytes "Type") sp)) (e_sym n sp))
+
 -- A callee by Base's path, where Base binds the name to a function (`ds.is_base_fn`); `Base.n` for one of
 -- Base's own source, as `n` (`own_base`).
 abbrev pub callee_base : Expr → Expr
-callee_base (e_sym n sp) = cond (ds.is_base_fn n) (base_dot n sp) (e_sym n sp)
+callee_base (e_sym n sp) = cond (ds.is_base_fn n) (base_dot n sp) (cond (is_made_type n) (of_type n sp) (e_sym n sp))
 callee_base (e_app x y) = own_base x y
 callee_base other = other
 
@@ -103,10 +111,31 @@ base_sig other = other
 abbrev pub is_def : Head → Bool
 is_def h = same_head h (HeadToken KwFunction) || same_head h (HeadToken Eq)
 
+-- Whether a head holds statements: a macro's call (`@inline f(…) = …`), a block or an `if`.
+abbrev pub is_holder : Head → Bool
+is_holder h = same_head h Macrocall || same_head h Block || same_head h (HeadToken KwIf)
+
+-- Whether an application, its last argument left off, is one of such a head.
+abbrev pub holds : Expr → Bool
+holds (e_head h _) = is_holder h
+holds (e_app f _) = holds f
+holds _ = false
+
+-- Whether `f` is a definition without its body: `function f(…)` or `f(…) =`.
+abbrev pub defines : Expr → Bool
+defines (e_app (e_head h _) _) = is_def h
+defines _ = false
+
+-- Such a definition with its function by Base's path where Base binds it (`base_sig`).
+abbrev pub base_lhs : Expr → Expr
+base_lhs (e_app x s) = e_app x (base_sig s)
+base_lhs other = other
+
 -- A statement of Base's source as Base's: a definition `function f(…) … end` or `f(…) = …`, with `f` by
--- Base's path where Base binds it (`base_sig`); any other statement as it was.
+-- Base's path where Base binds it (`base_lhs`), also one that a macro's call, a block or an `if` holds; any
+-- other statement as it was.
 abbrev pub base_def : Expr → Expr
-base_def (e_app (e_app (e_head h sp) s) b) = cond (is_def h) (e_app (e_app (e_head h sp) (base_sig s)) b) (e_app (e_app (e_head h sp) s) b)
+base_def (e_app f b) = cond (defines f) (e_app (base_lhs f) b) (cond (holds f) (e_app (base_def f) (base_def b)) (e_app f b))
 base_def other = other
 
 -- A file of Base's source, each top-level statement expanded as Base's (`ds.in_base`) and renamed
@@ -152,15 +181,15 @@ abbrev pub opened : Process
 opened = set_current 1 (open_base start)
 
 -- Base sealed at the store's version (#2873), and the statements that follow run in Main, with Main's standard
--- bindings (`include`, as rc1's `sysimg.jl:61` binds it). Its submodules are made before (`in_sys`).
+-- bindings (`include`, as rc1's `sysimg.jl:61` binds it), and its naming state new: the names made for Base's
+-- closures and keyword methods are Base's (#4424). Its submodules are made before (`in_sys`).
 abbrev pub shut : Process → Process
-shut p = md.standard_imports (set_current 0 (seal_base p))
+shut p = md.standard_imports (set_current 0 (seal_base (with_naming gen0 p)))
 
--- Whether a run of Base's source left Main as it found it: its three module constants, its naming
--- state new, nothing written; and every body Base's (`bodies_ok`).
+-- Whether a run of Base's source left Main as it found it: its three module constants, nothing written;
+-- and every body Base's (`bodies_ok`).
 abbrev pub kept : Process → Bool
-kept p = eqb (length (globals_of p)) 3 && eqb (Gen.counter (naming_of p)) 1 && eqb (length (Gen.reserved (naming_of p))) 0
-  && eqb (length (Process.trace p)) 0 && bodies_ok (prog_bodies (bodies_of p))
+kept p = eqb (length (globals_of p)) 3 && eqb (length (Process.trace p)) 0 && bodies_ok (prog_bodies (bodies_of p))
 
 -- How a run of Base's source ends: its value, if it ran and `kept` Main; its exception or lowering error;
 -- or refused (10000). Base is sealed whichever.
@@ -308,7 +337,7 @@ put-trace q (some v) = refl
 put-trace q none = refl
 
 pub shut-trace : (p : Process) → Process.trace (shut p) ≡ Process.trace p
-shut-trace p = put-trace (set_current 0 (seal_base p)) (md.include_into (set_current 0 (seal_base p)))
+shut-trace p = put-trace (set_current 0 (seal_base (with_naming gen0 p))) (md.include_into (set_current 0 (seal_base (with_naming gen0 p))))
 
 -- A run that `kept` Main left nothing in the trace.
 pub kept-quiet : (p : Process) → kept p ≡ true → Process.trace p ≡ []

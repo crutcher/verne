@@ -18,7 +18,7 @@
 -- (#1487), by shape: a type name's part `W{…}` holds only instances of declarations whose chain has an
 -- instance of `W`, so a value of `c`'s outside every such chain is enough (`app_out`); a tuple part holds
 -- only tuples as long as it, and a `Vararg` one only tuples at least as long as its fixed elements, so a
--- tuple of another length, or a value that isn't a tuple, is enough (`tup_out`). Rule 2,
+-- tuple of another length (which `Vararg`'s rest has), or a value that isn't a tuple, is enough (`tup_out`). Rule 2,
 -- the left side: a diagonal binder above a leaf lower bound can't take `Any`, so where `a` has one, up
 -- to `leaf_tries` more instances try a union arm or a concrete declaration
 -- with no parameters below the upper bound (`pick`).
@@ -41,7 +41,7 @@ from std.List use map, List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
 from Rattle.types.types use Node, Any, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, gstore-GNode, Closed, BVar, Free, App, All, GUnion, GTuple, GVararg,
-    GTypeOf, gstore-GArg, GTy, builtins-NO_SUPER, Intern, Find, Param, Ty, Declared, gsets-Verdict, Yes, No, GaveUp, builtins-TYPEOFBOTTOM, builtins-ANYTYPE
+    GTypeOf, gstore-GArg, GTy, gstore-Check, Scoped, builtins-NO_SUPER, Intern, Find, Param, Ty, Declared, gsets-Verdict, Yes, No, GaveUp, builtins-TYPEOFBOTTOM, builtins-ANYTYPE
 from Rattle.types.specs.Flags use is_kind
 from Rattle.types.specs.Flags use decl_abstract
 from Rattle.types.specs.Premises use sup_abstract_from
@@ -57,7 +57,7 @@ use Rattle.types.specs.GSearch as sse
 use Rattle.types.specs.GMatch as sm
 from Rattle.facts.specs.Lemmas.Lists use every, some_by
 from Rattle.types.specs.GNodes use closed_id
-from Rattle.types.specs.GStore use scoped
+from Rattle.types.specs.GStore use check_at, scoped
 
 -- ---- One instance of `a`'s run of binders
 
@@ -293,6 +293,8 @@ abbrev pub tup_out : (ℕ → ℕ → Bool) → ℕ → List Node → List Decl 
 tup_out R f st ds g rest xs (Tuple ys) = every (inh (length st) st ds) ys &&
   cond (cond rest (ltb (length ys) (length xs)) (not (eqb (length ys) (length xs)))) true
     (some_out R ys xs || (not rest && ltb 1 f && pin_scan st ds g ys xs))
+-- A rest's values are tuples of `ys`' length and of one more: one of them misses a tuple of a fixed length (#4424).
+tup_out R f st ds g rest xs (Vararg ys r) = not rest && every (inh (length st) st ds) ys && (not (eqb (length ys) (length xs)) || inh (length st) st ds r)
 tup_out R f st ds g rest xs n = lone_node st ds n
 
 -- A tuple value cannot be a type object. An object for x in Type{a}
@@ -1242,9 +1244,19 @@ static_slots st ds g c b = sse.expose ds g b (closed_answer st ds g c b)
 -- T` beside `f(x)`: `search_open` closes a binder at its upper bound only where it is covariant, and `T`
 -- is invariant here. A value of `a` is a tuple of values of the `aⱼ` under some values of `a`'s binders,
 -- so each pair is enough: `bⱼ` is `Any`, or `aⱼ` is closed and below it by `is_sub`, or `aⱼ` is an instance
--- of a type name, under any binders, and that name is below it by `app_under`. No bound is read, so
--- one with binders of its own (`T<:Ptr`, #4268) isn't in the way. Only a yes is given: a no would need a
--- value of `a`.
+-- of a type name, under any binders, and that name is below it by `app_under`. A variable of the run counts
+-- as its upper bound (`capped`), whose values its own are among: `*(x::Bool, y::T) where T<:Rational` is below
+-- `*(::Number, ::Number)`. Nothing of a bound is read but its type name, so one with binders of its own
+-- (`T<:Ptr`, #4268) isn't in the way. Where `b` itself is open, a tuple with no binders around it, a closed
+-- element of it is as above, and an open one is below itself: `T<:Rational` beside `Rational`. Only a yes is
+-- given: a no would need a value of `a`.
+
+-- The run of binders at `h`: their upper bounds, the innermost first, and what it is around.
+abbrev pub run_caps : ℕ → List gstore-GNode → List ℕ → ℕ → List ℕ × ℕ
+run_caps zero g bs h = (bs, h)
+run_caps (suc f) g bs h = elim (get_elem? g h) [
+  | some n ↦ elim n [ | All x l u b ↦ run_caps f g (u ∷ bs) b | other ↦ (bs, h) ]
+  | none ↦ (bs, h) ]
 
 -- Whether the type at `h` is a `Type{…}`, under any binders.
 abbrev pub head_type : ℕ → List gstore-GNode → ℕ → Bool
@@ -1260,22 +1272,34 @@ inst_up st ds g x y = elim (head_name (length g) g x) [
   | none ↦ head_type (length g) g x && sse.type_top st ds y
 ]
 
+-- One pair, `y` closed.
+abbrev pub pair_up : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Bool
+pair_up st ds g x y = sse.is_top st y || elim (closed_id g x) [ | some c ↦ is_sub st ds c y | none ↦ inst_up st ds g x y ]
+
 abbrev pub pairs_up : List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → Bool
 pairs_up st ds g [] [] = true
-pairs_up st ds g (x ∷ xs) (y ∷ ys) =
-  (sse.is_top st y || elim (closed_id g x) [ | some c ↦ is_sub st ds c y | none ↦ inst_up st ds g x y ]) && pairs_up st ds g xs ys
+pairs_up st ds g (x ∷ xs) (y ∷ ys) = pair_up st ds g x y && pairs_up st ds g xs ys
 pairs_up st ds g xs ys = false
 
--- The left run's body, a tuple as long as `bs`, pair by pair.
-abbrev pub open_pairs : List Node → List Decl → List gstore-GNode → List ℕ → ℕ → Bool
-open_pairs st ds g bs body = elim (sse.tuple_at g body) [ | some xs ↦ eqb (length xs) (length bs) && pairs_up st ds g xs bs | none ↦ false ]
+-- One pair, `z` an element of an open tuple: closed, or the same whole type as `x`, read in `k` steps.
+abbrev pub pair_same : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → Bool
+pair_same k st ds g x z = elim (closed_id g z) [ | some y ↦ pair_up st ds g x y | none ↦ eqb x z && check_at k Scoped g z 0 ]
+
+abbrev pub pairs_same : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → Bool
+pairs_same k st ds g [] [] = true
+pairs_same k st ds g (x ∷ xs) (z ∷ zs) = pair_same k st ds g x z && pairs_same k st ds g xs zs
+pairs_same k st ds g xs zs = false
+
+-- The left run's elements `xs`, each variable as its bound, against `b`'s, a closed tuple or an open one.
+abbrev pub open_pairs : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → Bool
+open_pairs st ds g k b xs = elim (closed_id g b) [
+  | some cb ↦ elim (tuple_in st cb) [ | some bs ↦ eqb (length xs) (length bs) && pairs_up st ds g xs bs | none ↦ false ]
+  | none ↦ elim (sse.tuple_at g b) [ | some zs ↦ pairs_same k st ds g xs zs | none ↦ false ]
+]
 
 abbrev pub split_open : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Bool
-split_open st ds g a b = elim (closed_id g b) [
-  | some cb ↦ elim (tuple_in st cb) [
-    | some bs ↦ open_pairs st ds g bs (sm.peel (length g) g a).1
-    | none ↦ false
-  ]
+split_open st ds g a b = ltb (length g) 4294967296 && elim (sse.tuple_at g (run_caps (length g) g [] a).1) [
+  | some xs ↦ open_pairs st ds g (length g - suc (length (run_caps (length g) g [] a).0)) b (cap_all g (run_caps (length g) g [] a).0 xs)
   | none ↦ false
 ]
 
@@ -1320,13 +1344,6 @@ wit_el ds g bs i x s = elim (closed_id g (capped g bs x)) [
 abbrev pub wit_els : List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → List ℕ → List ℕ → St (List Node) ⊤ (List ℕ)
 wit_els ds g bs i j acc [] = ret acc
 wit_els ds g bs i j acc (x ∷ xs) = bind (wit_el ds g bs i x) (λ c. wit_els ds g bs j i (acc ++ (c ∷ [])) xs)
-
--- The run of binders at `h`: their upper bounds, the innermost first, and what it is around.
-abbrev pub run_caps : ℕ → List gstore-GNode → List ℕ → ℕ → List ℕ × ℕ
-run_caps zero g bs h = (bs, h)
-run_caps (suc f) g bs h = elim (get_elem? g h) [
-  | some n ↦ elim n [ | All x l u b ↦ run_caps f g (u ∷ bs) b | other ↦ (bs, h) ]
-  | none ↦ (bs, h) ]
 
 abbrev pub wit_body : List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → ℕ → Option (List ℕ) → St (List Node) ⊤ ℕ
 wit_body ds g bs i j h (some xs) = bind (wit_els ds g bs i j [] xs) (λ cs. put_a Intern (Tuple cs))

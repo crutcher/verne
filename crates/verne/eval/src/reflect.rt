@@ -13,7 +13,7 @@ use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FU
 use base::float64::{feq, to_float, to_int};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
-use types::{intern, Decl, Node};
+use types::{find, intern, Decl, Node};
 use base::print;
 use lexer::scan::same;
 use crate::define;
@@ -160,6 +160,49 @@ fn ifelse_of(vs: &[Value]) -> Outcome
         }
     }
     Outcome::Thrown(Exception::Refused(2060))
+}
+
+/// `Core.Typeof(x)` (`rf.core_typeof`, #4424): `typeof(x)` of a value that isn't a type. A type's is its
+/// `Core.TypeEgal`, which isn't supported as a value yet, and another number of arguments a `MethodError`.
+fn core_typeof(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.core_typeof vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.core_typeof vs.now ds.old).1 }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Type(_, _) => Outcome::Thrown(Exception::Refused(2062)),
+            v => typeof_of(v, ds),
+        };
+    }
+    Outcome::Thrown(Exception::Refused(2062))
+}
+
+/// A declared type's supertype as a value (`rf.super_type`, #4424): `Any`, or its supertype's declaration,
+/// which the store holds.
+fn super_type(store: &[Node], ds: &[Decl], h: u32) -> Outcome
+    ensures { result ≡ rf.super_type store.now ds.now h }
+{
+    let found = match store.get(h as usize) {
+        Some(Node::Nominal(d)) => match ds.get(*d as usize) {
+            Some(dc) => {
+                if dc.sup == types::builtins::NO_SUPER { find(store, &Node::Any) } else { find(store, &Node::Nominal(dc.sup)) }
+            }
+            None => None,
+        },
+        Some(Node::Any) => Some(h as usize),
+        _ => None,
+    };
+    match found {
+        Some(k) => {
+            if k >= 4294967296 {
+                return Outcome::Thrown(Exception::Unsupported);
+            }
+            let mut shown: Vec<u8> = Vec::new();
+            show_type(store, ds, k as u32, &mut shown);
+            Outcome::Ok(base::values::stage_type(k as u32, shown))
+        }
+        None => Outcome::Thrown(Exception::Refused(2063)),
+    }
 }
 
 /// Whether the type at `h` is a primitive type (`rf.primitive_at`).
@@ -357,6 +400,22 @@ fn isa_answer(v: &Value, r: Outcome) -> Outcome
     r
 }
 
+/// What `isa(v, T)` found, as `typeassert(v, T)` answers it (`rf.asserted`).
+fn asserted(v: &Value, n: &[u8], o: Outcome) -> Outcome
+    ensures { result ≡ rf.asserted v.now n.now o }
+{
+    match o {
+        Outcome::Ok(Value::Bool(b)) => {
+            if b {
+                Outcome::Ok(v.clone())
+            } else {
+                Outcome::Thrown(Exception::TypeErrorIn(Box::new(copy_bytes(b"typeassert")), Box::new(Vec::new()), Box::new(copy_bytes(n)), Box::new(v.clone())))
+            }
+        }
+        r => r,
+    }
+}
+
 /// `typeassert(v, T)` (`rf.typeassert_of`, #2080): `v` if it is a `T`, else Julia's `TypeError`.
 fn typeassert_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.typeassert_of v.now t.now ds.old).0 }
@@ -364,7 +423,11 @@ fn typeassert_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
 {
     let (h, n) = match t {
         Value::Type(TyRef::TyA(h), n) => (*h, n),
-        Value::Type(TyRef::TyG(_, _, _), _) => return Outcome::Thrown(Exception::Unsupported),
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => return not_type(b"typeassert", t),
+        Value::Type(TyRef::TyG(g, _, _), n) => {
+            let o = isa_open(v, *g, ds);
+            return asserted(v, n, o);
+        }
         _ => return not_type(b"typeassert", t),
     };
     let before = ds.store.len();
@@ -809,8 +872,12 @@ fn settle(ds: &mut Defs, got: &[u32], miss: Option<Exception>) -> Outcome
     ensures { result ≡ (rf.settle ds.old got.now miss).0 }
     ensures defs { ds.new ≡ (rf.settle ds.old got.now miss).1 }
 {
+    let before = ds.store.len();
     let r = join(&mut ds.store, &ds.decls, got);
-    ds.cache = new_cache();
+    // A type that is there already leaves the store as it was, and the cache with it.
+    if ds.store.len() != before {
+        ds.cache = new_cache();
+    }
     if let Some(e) = miss {
         if made_bottom(&ds.store, r) {
             return Outcome::Thrown(e);
@@ -1268,6 +1335,9 @@ fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
     if ops::is_isprimitivetype(o) {
         return primitive_of(vs, ds);
     }
+    if ops::is_core_typeof(o) {
+        return core_typeof(vs, ds);
+    }
     Outcome::Thrown(Exception::Unsupported)
 }
 
@@ -1407,6 +1477,13 @@ fn getprop(v: &Value, w: &Value, ds: &Defs, h: &[Cell]) -> Outcome
             Some(k) => cell_field(h, *c, k),
             None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)), Box::new(fs))),
         };
+    }
+    // A type's supertype, `T.super` (#4424).
+    if let (Value::Type(TyRef::TyA(t), _), Value::Symbol(x)) = (v, w) {
+        if same(x, b"super") {
+            return super_type(&ds.store, &ds.decls, *t);
+        }
+        return Outcome::Thrown(Exception::Unsupported);
     }
     getproperty_of(v, w, ds)
 }
@@ -2715,12 +2792,20 @@ pub fn apply_type_d(vs: &[Value], ds: &mut Defs) -> Outcome
         return apply_type_type(args, ds);
     }
     if t == UNION {
+        let before = ds.store.len();
         let k = union_of(&mut ds.store, &ds.decls, &hs);
-        ds.cache = new_cache();
+        // A type that is there already leaves the store as it was, and the cache with it.
+        if ds.store.len() != before {
+            ds.cache = new_cache();
+        }
         shown_type(ds, k)
     } else if t == COUNT as u32 + 1 {
+        let before = ds.store.len();
         let k = tuple_of(&mut ds.store, &hs, None);
-        ds.cache = new_cache();
+        // A type that is there already leaves the store as it was, and the cache with it.
+        if ds.store.len() != before {
+            ds.cache = new_cache();
+        }
         shown_type(ds, k)
     } else {
         Outcome::Thrown(Exception::Unsupported)

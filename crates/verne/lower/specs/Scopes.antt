@@ -958,16 +958,36 @@ abbrev pub closure_fin : Bool → List Frame → List ℕ → Res × State → R
 closure_fin lf env f r = cond lf
   (cond (is_local env f) (write env f r.0) r_bad, r.1) r
 
--- Whether a frame binds a static parameter (#1519).
-abbrev pub binds_static : List (List ℕ × Bound) → Bool
-binds_static [] = false
-binds_static ((x, b) ∷ bs) = elim b [ | local k ↦ binds_static bs | declared ↦ binds_static bs | implicit ↦ binds_static bs | static k ↦ true ]
+-- A static parameter (#1519) in a closure's signature or body, of the method around it: Julia gives the
+-- closure's type that parameter, which isn't supported yet. A closure that mentions none is as any other.
+abbrev pub statics_type : List Frame → List TNode → Bool
+statics_type env [] = false
+statics_type env (tn_name x ∷ rest) = is_static env x || statics_type env rest
+statics_type env (other ∷ rest) = statics_type env rest
 
--- Whether the frames bind one: a closure inside a method with static parameters (JuliaLowering gives it a
--- parametric closure type) isn't supported yet.
-abbrev pub has_static : List Frame → Bool
-has_static [] = false
-has_static (f ∷ fs) = binds_static (Frame.binds f) || has_static fs
+abbrev pub statics_param : List Frame → Option PType → Bool
+statics_param env (some (tname x)) = is_static env x
+statics_param env (some (tcurly ns)) = statics_type env ns
+statics_param env (some (tva explicit ns)) = statics_type env ns
+statics_param env other = false
+
+abbrev pub statics_signature : List Frame → List (Option PType) → Bool
+statics_signature env [] = false
+statics_signature env (t ∷ ts) = statics_param env t || statics_signature env ts
+
+abbrev pub reads_static : Res → Bool
+reads_static (r_static k) = true
+reads_static (set_slot j v) = reads_static v
+reads_static (r_app f a) = reads_static f || reads_static a
+reads_static (set_global x v) = reads_static v
+reads_static (block ids b) = reads_static b
+reads_static (init j v b) = reads_static v || reads_static b
+reads_static (loop l it b) = reads_static it || reads_static b
+reads_static (r_seq a b) = reads_static a || reads_static b
+reads_static (r_ssa_let x a b) = reads_static a || reads_static b
+reads_static (r_destructure p v) = reads_static p || reads_static v
+reads_static (r_closure self at ns ts cs b) = reads_static b
+reads_static other = false
 
 -- Below the top level an explicit global still defines an ordinary method,
 -- unless we are inside a function, where such a definition is invalid.
@@ -1055,17 +1075,18 @@ closure_types env ts = cond (at_top env) ts (map (sig_type env) ts)
 -- names again.
 abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
-closure_case known env lf self at ps body st go = cond (has_static env) (closure_fin lf env self (r_bad, st)) (elim (params ps) [
+closure_case known env lf self at ps body st go = elim (params ps) [
   | some pt ↦ let ts = cond (is_kwd_mark self) pt.1 (closure_types env pt.1) in
-      cond (cond (is_kwd_mark self) (kw_captures env pt.0 ts) (captures_signature env ts)) (closure_fin lf env self (r_bad, st))
+      cond (cond (is_kwd_mark self) (kw_captures env pt.0 ts) (captures_signature env ts) || statics_signature env ts) (closure_fin lf env self (r_bad, st))
       (let cs = caps_of env (length pt.0) in
-      let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (arg_check env pt.0 body (closure_st pt.0 cs st)) in
+      -- Its own scope: a static parameter of the method around it is no name of this one (#1519).
+      let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (arg_check [] pt.0 body (closure_st pt.0 cs st)) in
       let rb = go (o.0 ∷ cap_frame env cs ∷ env) o.2 in
       closure_fin lf env self
-        (r_closure self at (State.names rb.1) ts (used_caps rb.0 cs) (block o.1 rb.0),
+        (cond (reads_static rb.0) r_bad (r_closure self at (State.names rb.1) ts (used_caps rb.0 cs) (block o.1 rb.0)),
          record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 }))
   | none ↦ closure_fin lf env self (r_bad, st)
-])
+]
 
 -- ---- Keyword methods below the top scope (#1851)
 --
@@ -1102,20 +1123,20 @@ kw_decl a b = false
 -- no name (`[]`), which naming leaves unnamed and lowering defines as a method of the callee's type.
 abbrev pub sorter_case : List (List ℕ) → List Frame → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
-sorter_case known env at ps body st go = cond (has_static env) (r_bad, st) (elim (params ps) [
-  | some pt ↦ cond (kw_captures env pt.0 pt.1) (r_bad, st) (elim pt.0 [
+sorter_case known env at ps body st go = elim (params ps) [
+  | some pt ↦ cond (kw_captures env pt.0 pt.1 || statics_signature env pt.1) (r_bad, st) (elim pt.0 [
       | self ∷ rest ↦
           let cs = caps_of env (length rest) in
           let st0 : State = record { names = self ∷ rest ++ cap_names cs; warns = State.warns st; err = State.err st } in
-          let o = open_method known (cap_frame env cs ∷ env) rest (direct body) body (arg_check env pt.0 body st0) in
+          let o = open_method known (cap_frame env cs ∷ env) rest (direct body) body (arg_check [] pt.0 body st0) in
           let fr : Frame = record { top = Frame.top o.0; binds = (self, local 0) ∷ Frame.binds o.0; types = Frame.types o.0 } in
           let rb = go (fr ∷ cap_frame env cs ∷ env) o.2 in
-          (r_closure [] at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
+          (cond (reads_static rb.0) r_bad (r_closure [] at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0)),
            record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
       | [] ↦ (r_bad, st)
     ])
   | none ↦ (r_bad, st)
-])
+]
 
 -- ---- Global declarations (#2525)
 --

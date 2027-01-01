@@ -18,8 +18,8 @@ use crate::flags::decl_abstract;
 use crate::gsearch::{type_top, app_under, arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
 use crate::gbound::{evidence, object_in, split_run, type_of_param, type_var_at, var_at};
 use crate::gnodes::closed_id;
-use crate::gstore::scoped;
-use crate::gmatch::{ancestor_of, peel};
+use crate::gstore::{check_at, scoped, Check};
+use crate::gmatch::ancestor_of;
 use crate::gstore::{GArg, GNode};
 use crate::subtype::is_subtype;
 use crate::kinds::member_kinds;
@@ -550,6 +550,13 @@ fn tup_out(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32
     let mut ys: Vec<u32> = Vec::new();
     match &store[ci] {
         Node::Tuple(zs) => ys.extend_from_slice(zs),
+        // A rest's values are tuples of `zs`' length and of one more: one misses a fixed length (#4424).
+        Node::Vararg(zs, t) => {
+            if rest || !inh_list(store.len(), store, ds, zs) {
+                return false;
+            }
+            return zs.len() != xs.len() || inh(store.len(), store, ds, *t);
+        }
         n => return lone_node(store, ds, n),
     }
     if !inh_list(store.len(), store, ds, &ys) {
@@ -1700,9 +1707,47 @@ fn head_type(f: usize, g: &[GNode], h: u32) -> bool
     }
 }
 
-/// Whether each element pair is `Any` on the right, or closed on the left and below by `is_subtype`, or
-/// an instance of a type name below by its supertypes
-/// (`sr.pairs_up`).
+/// Whether `x` is below the closed `y`: `y` is `Any`, or `x` is closed and below by `is_subtype`, or an
+/// instance of a type name below by its supertypes (`sr.pair_up`).
+fn pair_up(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, y: u32) -> bool
+    ensures { result ≡ sr.pair_up store.now ds.now g.now x y }
+{
+    if is_top(store, y) {
+        return true;
+    }
+    match closed_id(g, x) {
+        Some(c) => is_subtype(store, ds, c, y),
+        None => inst_up(store, ds, g, x, y),
+    }
+}
+
+/// Whether `x` is below `z`, an element of an open tuple: closed, or the same whole type, read in `k` steps
+/// (`sr.pair_same`).
+fn pair_same(k: usize, store: &[Node], ds: &[Decl], g: &[GNode], x: u32, z: u32) -> bool
+    requires { k < 2 ^ 32 }
+    ensures { result ≡ sr.pair_same k store.now ds.now g.now x z }
+{
+    match closed_id(g, z) {
+        Some(y) => pair_up(store, ds, g, x, y),
+        None => x == z && check_at(k, &Check::Scoped, g, z, 0),
+    }
+}
+
+/// Each pair so (`sr.pairs_same`).
+fn pairs_same(k: usize, store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], zs: &[u32]) -> bool
+    requires { k < 2 ^ 32 }
+    ensures { result ≡ sr.pairs_same k store.now ds.now g.now xs.now zs.now }
+{
+    match xs.split_first() {
+        None => zs.is_empty(),
+        Some((x, rest)) => match zs.split_first() {
+            None => false,
+            Some((z, more)) => pair_same(k, store, ds, g, *x, *z) && pairs_same(k, store, ds, g, rest, more),
+        },
+    }
+}
+
+/// Whether each element pair is so (`sr.pairs_up`).
 fn pairs_up(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], bs: &[u32]) -> bool
     requires { length xs.now ≡ length bs.now }
     ensures { result ≡ sr.pairs_up store.now ds.now g.now xs.now bs.now }
@@ -1711,48 +1756,56 @@ fn pairs_up(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], bs: &[u32]) ->
     let mut i = xs.len();
     while i > 0 {
         i -= 1;
-        let up = match closed_id(g, xs[i]) {
-            Some(c) => is_subtype(store, ds, c, bs[i]),
-            None => inst_up(store, ds, g, xs[i], bs[i]),
-        };
-        acc = (is_top(store, bs[i]) | up) & acc;
+        let up = pair_up(store, ds, g, xs[i], bs[i]);
+        acc = up & acc;
     }
     acc
 }
 
-/// The left run's body, a tuple, against the closed tuple `bs`, pair by pair (`sr.open_pairs`).
-fn open_pairs(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], body: u32) -> bool
-    ensures { result ≡ sr.open_pairs store.now ds.now g.now bs.now body }
+/// The left run's elements `xs`, each variable as its bound, against the tuple `b`, pair by pair
+/// (`sr.open_pairs`).
+fn open_pairs(store: &[Node], ds: &[Decl], g: &[GNode], k: usize, b: u32, xs: &[u32]) -> bool
+    requires { k < 2 ^ 32 }
+    ensures { result ≡ sr.open_pairs store.now ds.now g.now k b xs.now }
 {
-    match tuple_at(g, body) {
-        Some(xs) => {
-            if xs.len() == bs.len() {
-                pairs_up(store, ds, g, &xs, bs)
-            } else {
-                false
+    match closed_id(g, b) {
+        Some(cb) => match tuple_in(store, cb) {
+            Some(bs) => {
+                if xs.len() == bs.len() {
+                    pairs_up(store, ds, g, xs, &bs)
+                } else {
+                    false
+                }
             }
-        }
-        None => false,
+            None => false,
+        },
+        None => match tuple_at(g, b) {
+            Some(zs) => pairs_same(k, store, ds, g, xs, &zs),
+            None => false,
+        },
     }
 }
 
-/// Whether the open `a`, a run of binders with any bounds over a tuple, is below the closed tuple `b`
-/// pair by pair (`sr.split_open`): each value of `a` is a tuple of the elements' values under some
-/// values of the binders, so `Any`, or a closed element below, is enough for each pair. Only a yes.
+/// Whether the open `a`, a run of binders with any bounds over a tuple, is below the tuple `b` pair by
+/// pair (`sr.split_open`): each value of `a` is a tuple of the elements' values under some values of the
+/// binders, a variable's among its upper bound's. Only a yes.
 fn split_open(store: &[Node], ds: &[Decl], g: &[GNode], a: u32, b: u32) -> bool
     ensures { result ≡ sr.split_open store.now ds.now g.now a b }
 {
-    let cb = match closed_id(g, b) {
-        Some(cb) => cb,
-        None => return false,
-    };
-    let bs = match tuple_in(store, cb) {
-        Some(bs) => bs,
-        None => return false,
-    };
-    let mut ls: Vec<u32> = Vec::new();
-    let body = peel(g.len(), g, a, &mut ls);
-    open_pairs(store, ds, g, &bs, body)
+    if g.len() >= 4294967296 {
+        return false;
+    }
+    let none: Vec<u32> = Vec::new();
+    let (us, body) = run_caps(g.len(), g, &none, a);
+    match tuple_at(g, body) {
+        Some(xs) => {
+            let mut cs: Vec<u32> = Vec::new();
+            cap_all(g, &us, &xs, &mut cs);
+            let k = if us.len() < g.len() { g.len() - us.len() - 1 } else { 0 };
+            open_pairs(store, ds, g, k, b, &cs)
+        }
+        None => false,
+    }
 }
 
 // ---- A closed left side (#1487)

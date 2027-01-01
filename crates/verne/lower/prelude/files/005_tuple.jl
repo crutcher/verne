@@ -90,6 +90,13 @@ function rest end
 #@ base/tuple.jl:206-206
 rest(t::Tuple) = t
 
+#@ base/tuple.jl:207-211
+function rest(t::Tuple, i)
+    let i = i::Int
+        ntuple(x -> getfield(t, x+i-1), length(t)-i+1)
+    end
+end
+
 #@ base/tuple.jl:213-213
 rest(itr, state...) = Iterators.rest(itr, state...)
 
@@ -246,6 +253,9 @@ function map(f, t::Tuple, s::Tuple)
     (f(t[1],s[1]), map(f, tail(t), tail(s))...)
 end
 
+#@ base/tuple.jl:426-426
+heads(ts::Tuple...) = map(t -> t[1], ts)
+
 #@ base/tuple.jl:427-427
 tails(ts::Tuple...) = map(tail, ts)
 
@@ -327,20 +337,11 @@ _totuple(::Type{Tuple}, itr::Array) = (itr...,)
 #@ base/tuple.jl:523-523
 _totuple(::Type{Tuple}, x::Number) = (x,) # to make Tuple(x) inferable
 
+#@ base/tuple.jl:551-551
+filter_rec(f, xs::Tuple) = afoldl((ys, x) -> f(x) ? (ys..., x) : ys, (), xs...)
+
 #@ base/tuple.jl:554-554
 filter(f, t::Tuple) = length(t) < 32 ? filter_rec(f, t) : Tuple(filter(f, collect(t)))
 
 #@ base/tuple.jl:558-558
 isequal(t1::Tuple, t2::Tuple) = length(t1) == length(t2) && _isequal(t1, t2)
-
-#@ base/tuple.jl:559-559
-_isequal(::Tuple{}, ::Tuple{}) = true
-
-#@ base/tuple.jl:572-572
-==(t1::Tuple, t2::Tuple) = (length(t1) == length(t2)) && _eq(t1, t2)
-
-#@ base/tuple.jl:573-573
-_eq(t1::Tuple{}, t2::Tuple{}) = true
-
-#@ base/tuple.jl:574-574
-_eq_missing(t1::Tuple{}, t2::Tuple{}) = missing

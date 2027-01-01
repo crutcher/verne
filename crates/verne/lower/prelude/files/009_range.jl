@@ -1,6 +1,195 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:362-396
+function steprange_last(start, step, stop)::typeof(stop)
+    if isa(start, AbstractFloat) || isa(step, AbstractFloat)
+        throw(ArgumentError("StepRange should not be used with floating point"))
+    end
+    if isa(start, Integer) && !isinteger(start + step)
+        throw(ArgumentError("StepRange{<:Integer} cannot have non-integer step"))
+    end
+    z = zero(step)
+    step == z && throw(ArgumentError("step cannot be zero"))
+
+    if stop == start
+        last = stop
+    else
+        if _isemptyrange(start, step, stop)
+            last = steprange_last_empty(start, step, stop)
+        else
+            # Compute absolute value of difference between `start` and `stop`
+            # (to simplify handling both signed and unsigned T and checking for signed overflow):
+            absdiff, absstep = stop > start ? (_range_wrapping_sub(stop, start), step) :
+                                                (_range_wrapping_sub(start, stop), -step)
+
+            # Compute remainder as a non-negative number:
+            if absdiff isa Signed && absdiff < zero(absdiff)
+                # unlikely, but handle the signed overflow case with unsigned rem
+                overflow_case(absdiff, absstep) = (@noinline; convert(typeof(absdiff), unsigned(absdiff) % absstep))
+                remain = overflow_case(absdiff, absstep)
+            else
+                remain = convert(typeof(absdiff), absdiff % absstep)
+            end
+            # Move `stop` closer to `start` if there is a remainder:
+            last = stop > start ? stop - remain : stop + remain
+        end
+    end
+    return last
+end
+
+#@ base/range.jl:398-407
+function steprange_last_empty(start::Integer, step, stop)::typeof(stop)
+    # empty range has a special representation where stop = start-1,
+    # which simplifies arithmetic for Signed numbers
+    if step > zero(step)
+        last = _range_wrapping_sub(start, oneunit(step))
+    else
+        last = _range_wrapping_add(start, oneunit(step))
+    end
+    return last
+end
+
+#@ base/range.jl:408-408
+steprange_last_empty(start::Bool, step, stop) = start ⊻ (step > zero(step)) # isnegative(step) ? start : !start
+
+#@ base/range.jl:410-410
+steprange_last_empty(start, step, stop) = stop
+
+#@ base/range.jl:413-413
+StepRange(start::T, step::S, stop::T) where {T,S} = StepRange{T,S}(start, step, stop)
+
+#@ base/range.jl:439-439
+UnitRange{T}(start, stop) where {T<:Real} = UnitRange{T}(convert(T, start), convert(T, stop))
+
+#@ base/range.jl:448-450
+unitrange_last(start::Integer, stop::Integer) =
+    stop >= start ? stop : convert(typeof(stop),
+        _range_wrapping_sub(start, oneunit(_range_wrapping_sub(start, stop))))
+
+#@ base/range.jl:452-454
+unitrange_last(start, stop) =
+    stop >= start ? convert(typeof(stop), start + floor(stop - start)) :
+                    convert(typeof(stop), start - oneunit(start - stop))
+
+#@ base/range.jl:456-456
+unitrange(x::AbstractUnitRange) = UnitRange(x) # convenience conversion for promoting the range type
+
+#@ base/range.jl:458-475
+if isdefined(Main, :Base)
+    # Constant-fold-able indexing into tuples to functionally expose Base.tail and Base.front
+    function getindex(@nospecialize(t::Tuple), r::AbstractUnitRange)
+        @inline
+        require_one_based_indexing(r)
+        if length(r) <= 10
+            return ntuple(i -> t[i + first(r) - 1], length(r))
+        elseif first(r) == 1
+            last(r) == length(t)   && return t
+            last(r) == length(t)-1 && return front(t)
+            last(r) == length(t)-2 && return front(front(t))
+        elseif last(r) == length(t)
+            first(r) == 2 && return tail(t)
+            first(r) == 3 && return tail(tail(t))
+        end
+        return (eltype(t)[t[ri] for ri in r]...,)
+    end
+end
+
+#@ base/range.jl:485-485
+abstract type AbstractOneTo{T} <: AbstractUnitRange{T} end
+
+#@ base/range.jl:494-513
+struct OneTo{T<:Integer} <: AbstractOneTo{T}
+    stop::T # invariant: stop >= zero(stop)
+    function OneTo{T}(stop) where {T<:Integer}
+        throwbool(r)  = (@noinline; throw(ArgumentError("invalid index: $r of type Bool")))
+        T === Bool && throwbool(stop)
+        return new(max(zero(T), stop))
+    end
+
+    function OneTo{T}(r::AbstractRange) where {T<:Integer}
+        throwstart(r) = (@noinline; throw(ArgumentError("first element must be 1, got $(first(r))")))
+        throwstep(r)  = (@noinline; throw(ArgumentError("step must be 1, got $(step(r))")))
+        throwbool(r)  = (@noinline; throw(ArgumentError("invalid index: $r of type Bool")))
+        first(r) == 1 || throwstart(r)
+        step(r)  == 1 || throwstep(r)
+        T === Bool && throwbool(r)
+        return new(max(zero(T), last(r)))
+    end
+
+    global unchecked_oneto(stop::Integer) = new{typeof(stop)}(stop)
+end
+
+#@ base/range.jl:514-514
+OneTo(stop::T) where {T<:Integer} = OneTo{T}(stop)
+
+#@ base/range.jl:515-515
+OneTo(r::AbstractRange{T}) where {T<:Integer} = OneTo{T}(r)
+
+#@ base/range.jl:516-516
+oneto(r) = OneTo(r)
+
+#@ base/range.jl:536-553
+struct StepRangeLen{T,R,S,L<:Integer} <: AbstractRange{T}
+    ref::R       # reference value (might be smallest-magnitude value in the range)
+    step::S      # step value
+    len::L       # length of the range
+    offset::L    # the index of ref
+
+    function StepRangeLen{T,R,S,L}(ref::R, step::S, len::Integer, offset::Integer = 1) where {T,R,S,L}
+        if T <: Integer && !isinteger(ref + step)
+            throw(ArgumentError("StepRangeLen{<:Integer} cannot have non-integer step"))
+        end
+        len = convert(L, len)
+        len >= zero(len) || throw(ArgumentError("length cannot be negative, got $len"))
+        offset = convert(L, offset)
+        L1 = oneunit(typeof(len))
+        L1 <= offset <= max(L1, len) || throw(ArgumentError("StepRangeLen: offset must be in [1,$len], got $offset"))
+        return new(ref, step, len, offset)
+    end
+end
+
+#@ base/range.jl:557-558
+StepRangeLen(ref::R, step::S, len::Integer, offset::Integer = 1) where {R,S} =
+    StepRangeLen{typeof(ref+zero(step)),R,S,promote_type(Int,typeof(len))}(ref, step, len, offset)
+
+#@ base/range.jl:600-619
+struct LinRange{T,L<:Integer} <: AbstractRange{T}
+    start::T
+    stop::T
+    len::L
+    lendiv::L
+
+    function LinRange{T,L}(start::T, stop::T, len::L) where {T,L<:Integer}
+        len >= 0 || throw(ArgumentError("range($start, stop=$stop, length=$len): negative length"))
+        onelen = oneunit(typeof(len))
+        if len == onelen
+            start == stop || throw(ArgumentError("range($start, stop=$stop, length=$len): endpoints differ"))
+            return new(start, stop, len, len)
+        end
+        lendiv = max(len - onelen, onelen)
+        if T <: Integer && !iszero(mod(stop-start, lendiv))
+            throw(ArgumentError("LinRange{<:Integer} cannot have non-integer step"))
+        end
+        return new(start, stop, len, lendiv)
+    end
+end
+
+#@ base/range.jl:621-623
+function LinRange{T,L}(start, stop, len::Integer) where {T,L}
+    LinRange{T,L}(convert(T, start), convert(T, stop), convert(L, len))
+end
+
+#@ base/range.jl:629-632
+function LinRange(start, stop, len::Integer)
+    T = typeof((zero(stop) - zero(start)) / oneunit(len))
+    LinRange{T}(start, stop, len)
+end
+
+#@ base/range.jl:634-635
+range_start_stop_length(start, stop, len::Integer) =
+    range_start_stop_length(promote(start, stop)..., len)
+
 #@ base/range.jl:636-636
 range_start_stop_length(start::T, stop::T, len::Integer) where {T} = LinRange(start, stop, len)
 
@@ -17,8 +206,22 @@ length(r::AbstractRange) = error("length implementation missing") # catch mistak
 #@ base/range.jl:715-715
 size(r::AbstractRange) = (@inline; (length(r),))
 
+#@ base/range.jl:717-719
+isempty(r::StepRange) =
+    # steprange_last(r.start, r.step, r.stop) == r.stop
+    _isemptyrange(r.start, r.step, r.stop)
+
 #@ base/range.jl:720-720
 isempty(r::AbstractUnitRange) = first(r) > last(r)
+
+#@ base/range.jl:721-721
+isempty(r::StepRangeLen) = length(r) == 0
+
+#@ base/range.jl:722-722
+isempty(r::LinRange) = length(r) == 0
+
+#@ base/range.jl:744-744
+step(r::StepRange) = r.step
 
 #@ base/range.jl:745-745
 step(r::AbstractUnitRange{T}) where {T} = oneunit(T) - zero(T)
@@ -26,8 +229,20 @@ step(r::AbstractUnitRange{T}) where {T} = oneunit(T) - zero(T)
 #@ base/range.jl:746-746
 step(r::AbstractUnitRange{Bool}) = true
 
+#@ base/range.jl:747-747
+step(r::StepRangeLen) = r.step
+
+#@ base/range.jl:749-749
+step(r::LinRange) = (last(r)-first(r))/r.lendiv
+
+#@ base/range.jl:752-752
+step_hp(r::StepRangeLen) = r.step
+
 #@ base/range.jl:753-753
 step_hp(r::AbstractRange) = step(r)
+
+#@ base/range.jl:756-756
+has_offset_axes(::StepRange) = false
 
 #@ base/range.jl:777-784
 function checked_length(r::AbstractUnitRange{T}) where T
@@ -52,265 +267,14 @@ function length(r::AbstractUnitRange{T}) where T
     return Integer(a)
 end
 
-#@ base/range.jl:890-890
-minimum(r::AbstractUnitRange) = isempty(r) ? throw(ArgumentError("range must be non-empty")) : first(r)
+#@ base/range.jl:815-815
+length(r::OneTo) = Integer(r.stop - zero(r.stop))
 
-#@ base/range.jl:891-891
-maximum(r::AbstractUnitRange) = isempty(r) ? throw(ArgumentError("range must be non-empty")) : last(r)
+#@ base/range.jl:816-816
+length(r::StepRangeLen) = r.len
 
-#@ base/range.jl:892-892
-minimum(r::AbstractRange)  = isempty(r) ? throw(ArgumentError("range must be non-empty")) : min(first(r), last(r))
+#@ base/range.jl:817-817
+length(r::LinRange) = r.len
 
-#@ base/range.jl:893-893
-maximum(r::AbstractRange)  = isempty(r) ? throw(ArgumentError("range must be non-empty")) : max(first(r), last(r))
-
-#@ base/range.jl:902-910
-function argmin(r::AbstractRange)
-    if isempty(r)
-        throw(ArgumentError("range must be non-empty"))
-    elseif step(r) > 0
-        firstindex(r)
-    else
-        lastindex(r)
-    end
-end
-
-#@ base/range.jl:919-927
-function argmax(r::AbstractRange)
-    if isempty(r)
-        throw(ArgumentError("range must be non-empty"))
-    elseif step(r) > 0
-        lastindex(r)
-    else
-        firstindex(r)
-    end
-end
-
-#@ base/range.jl:929-929
-extrema(r::AbstractRange) = (minimum(r), maximum(r))
-
-#@ base/range.jl:932-932
-copy(r::AbstractRange) = r
-
-#@ base/range.jl:944-944
-iterate(r::OrdinalRange) = isempty(r) ? nothing : (first(r), first(r))
-
-#@ base/range.jl:955-958
-function isassigned(r::AbstractRange, i::Integer)
-    i isa Bool && throw(ArgumentError("invalid index: $i of type Bool"))
-    firstindex(r) <= i <= lastindex(r)
-end
-
-#@ base/range.jl:961-964
-function _getindex(v::AbstractRange, i::Integer)
-    @boundscheck checkbounds(v, i)
-    unsafe_getindex(v, i)
-end
-
-#@ base/range.jl:966-966
-_in_unit_range(v::UnitRange, val, i::Integer) = i > 0 && val <= v.stop && val >= v.start
-
-#@ base/range.jl:968-972
-function _getindex(v::UnitRange{T}, i::Integer) where T
-    val = convert(T, v.start + (i - oneunit(i)))
-    @boundscheck _in_unit_range(v, val, i) || throw_boundserror(v, i)
-    val
-end
-
-#@ base/range.jl:974-975
-const OverflowSafe = Union{Bool,Int8,Int16,Int32,Int64,Int128,
-                           UInt8,UInt16,UInt32,UInt64,UInt128}
-
-#@ base/range.jl:977-981
-function _getindex(v::UnitRange{T}, i::Integer) where {T<:OverflowSafe}
-    val = v.start + (i - oneunit(i))
-    @boundscheck _in_unit_range(v, val, i) || throw_boundserror(v, i)
-    val % T
-end
-
-#@ base/range.jl:994-994
-unsafe_getindex(v::AbstractRange{T}, i::Integer) where T = convert(T, first(v) + (i - oneunit(i))*step_hp(v))
-
-#@ base/range.jl:1001-1001
-lerpi(j::Integer, d::Integer, a::T, b::T) where {T<:Number} = T(_lerp(j/d, a, b))
-
-#@ base/range.jl:1003-1009
-function _lerp(t, a, b)
-    s = one(t)
-    a, b = s*a, s*b
-    Δ = b - a
-    x = ifelse(isfinite(Δ), a + t*Δ, (s-t)*a + t*b)
-    return ifelse(t == s, b, x)
-end
-
-#@ base/range.jl:1013-1013
-getindex(r::AbstractRange, ::Colon) = copy(r)
-
-#@ base/range.jl:1015-1024
-function _empty_stop(start, step)
-    if step > zero(step)
-        stop = start - oneunit(step)
-        stop < start && return stop
-    else
-        stop = start + oneunit(step)
-        stop > start && return stop
-    end
-    throw(OverflowError(LazyString("cannot represent an empty range starting at ", start)))
-end
-
-#@ base/range.jl:1026-1039
-function getindex(r::AbstractUnitRange, s::AbstractUnitRange{T}) where {T<:Integer}
-    @inline
-    @boundscheck checkbounds(r, s)
-
-    if T === Bool
-        return range(first(s) ? first(r) : last(r), length = last(s))
-    else
-        f = first(r)
-        start = oftype(f, f + first(s) - firstindex(r))
-        len = length(s)
-        stop = oftype(f, isempty(s) ? _empty_stop(start, step(r)) : _range_wrapping_add(start, len - oneunit(len)))
-        return range(start, stop)
-    end
-end
-
-#@ base/range.jl:1164-1168
-function ==(r::T, s::T) where {T<:AbstractRange}
-    isempty(r) && return isempty(s)
-    _has_length_one(r) && return _has_length_one(s) & (first(r) == first(s))
-    (first(r) == first(s)) & (step(r) == step(s)) & (last(r) == last(s))
-end
-
-#@ base/range.jl:1170-1174
-function ==(r::OrdinalRange, s::OrdinalRange)
-    isempty(r) && return isempty(s)
-    _has_length_one(r) && return _has_length_one(s) & (first(r) == first(s))
-    (first(r) == first(s)) & (step(r) == step(s)) & (last(r) == last(s))
-end
-
-#@ base/range.jl:1176-1177
-==(r::AbstractUnitRange, s::AbstractUnitRange) =
-    (isempty(r) & isempty(s)) | ((first(r) == first(s)) & (last(r) == last(s)))
-
-#@ base/range.jl:1191-1191
-_has_length_one(r::OrdinalRange) = first(r) == last(r)
-
-#@ base/range.jl:1192-1192
-_has_length_one(r::AbstractRange) = isone(length(r))
-
-#@ base/range.jl:1194-1207
-function ==(r::AbstractRange, s::AbstractRange)
-    lr = length(r)
-    if lr != length(s)
-        return false
-    elseif iszero(lr)
-        return true
-    end
-    yr, ys = iterate(r), iterate(s)
-    while yr !== nothing
-        yr[1] == ys[1] || return false
-        yr, ys = iterate(r, yr[2]), iterate(s, ys[2])
-    end
-    return true
-end
-
-#@ base/range.jl:1209-1218
-function cmp(r1::T, r2::T) where {T <: AbstractRange}
-    firstindex(r1) == firstindex(r2) || return cmp(firstindex(r1), firstindex(r2))
-    (isempty(r1) || isempty(r2)) && return cmp(isempty(r2), isempty(r1))
-    first(r1) != first(r2) && return cmp(first(r1), first(r2))
-    # Assume that ranges are monotonic and use the last shared element as a high precision proxy for step.
-    n = min(lastindex(r1), lastindex(r2))
-    x1, x2 = r1[n], r2[n]
-    x1 != x2 && return cmp(x1, x2)
-    cmp(length(r1), length(r2))
-end
-
-#@ base/range.jl:1223-1223
-intersect(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) = max(first(r),first(s)):min(last(r),last(s))
-
-#@ base/range.jl:1225-1225
-intersect(i::Integer, r::AbstractUnitRange{<:Integer}) = range(max(i, first(r)), length=in(i, r))
-
-#@ base/range.jl:1227-1227
-intersect(r::AbstractUnitRange{<:Integer}, i::Integer) = intersect(i, r)
-
-#@ base/range.jl:1291-1299
-function intersect(r1::AbstractRange, r2::AbstractRange)
-    # To iterate over the shorter range
-    length(r1) > length(r2) && return intersect(r2, r1)
-
-    r1 = unique(r1)
-    T = promote_eltype(r1, r2)
-
-    return T[x for x in r1 if x ∈ r2]
-end
-
-#@ base/range.jl:1301-1307
-function intersect(r1::AbstractRange, r2::AbstractRange, r3::AbstractRange, r::AbstractRange...)
-    i = intersect(intersect(r1, r2), r3)
-    for t in r
-        i = intersect(i, t)
-    end
-    i
-end
-
-#@ base/range.jl:1310-1325
-function _findin(r::AbstractRange{<:Integer}, span::AbstractUnitRange{<:Integer})
-    fspan = first(span)
-    lspan = last(span)
-    fr = first(r)
-    lr = last(r)
-    if isempty(r) || isempty(span) || max(fr, lr) < fspan || min(fr, lr) > lspan
-        ifirst, ilast = 1, 0
-    elseif step(r) >= 0
-        ifirst = searchsortedfirst(r, fspan)
-        ilast = searchsortedlast(r, lspan)
-    else
-        ifirst = searchsortedfirst(r, lspan, Reverse)
-        ilast = searchsortedlast(r, fspan, Reverse)
-    end
-    r isa AbstractUnitRange ? (ifirst:ilast) : (ifirst:1:ilast)
-end
-
-#@ base/range.jl:1329-1330
-issubset(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) =
-    isempty(r) || (first(r) >= first(s) && last(r) <= last(s))
-
-#@ base/range.jl:1334-1334
--(r::OrdinalRange) = range(-first(r), step=negate(step(r)), length=length(r))
-
-#@ base/range.jl:1343-1343
-el_same(::Type{T}, a::Type{<:AbstractArray{T,n}}, b::Type{<:AbstractArray{T,n}}) where {T,n}   = a # we assume a === b
-
-#@ base/range.jl:1344-1344
-el_same(::Type{T}, a::Type{<:AbstractArray{T,n}}, b::Type{<:AbstractArray{S,n}}) where {T,S,n} = a
-
-#@ base/range.jl:1345-1345
-el_same(::Type{T}, a::Type{<:AbstractArray{S,n}}, b::Type{<:AbstractArray{T,n}}) where {T,S,n} = b
-
-#@ base/range.jl:1346-1346
-el_same(::Type, a, b) = promote_typejoin(a, b)
-
-#@ base/range.jl:1348-1349
-promote_rule(a::Type{UnitRange{T1}}, b::Type{UnitRange{T2}}) where {T1,T2} =
-    el_same(promote_type(T1, T2), a, b)
-
-#@ base/range.jl:1361-1362
-promote_rule(a::Type{UnitRange{T1}}, ::Type{UR}) where {T1,UR<:AbstractUnitRange} =
-    promote_rule(a, UnitRange{eltype(UR)})
-
-#@ base/range.jl:1427-1439
-function vcat(rs::AbstractRange{T}...) where T
-    n::Int = 0
-    for ra in rs
-        n = checked_add(n, length(ra))
-    end
-    a = Vector{T}(undef, n)
-    i = 1
-    for ra in rs, x in ra
-        @inbounds a[i] = x
-        i += 1
-    end
-    return a
-end
+#@ base/range.jl:877-877
+first(r::OneTo{T}) where {T} = oneunit(T)

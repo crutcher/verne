@@ -36,7 +36,7 @@ needs a step for each branch: `CheckedAddBase`.
 |---|---|
 | `ParsedPrelude`, written by the build | `P`, the process every program starts from, and `base-is : base_process ≡ P`; `tree`, what Base's files parse to together, and `parsed`, that they do; `with_text-is`, for one more text. |
 | `ParsedFiles`, written by the build | `fileI` and `parsesI`: what each file parses to, and that it does. |
-| `PreludeRuns`, written by the build | `processJ`, the process after each group of files, and `runsJ`, that the group's statements run to it from the one before. A group ends with the first file that brings it to a hundred statements. |
+| `PreludeRuns`, written by the build | `processJ`, the process after each group of thirty statements, and `runsJ`, that the group's statements run to it from the one before. A group may begin and end inside a file. |
 | [`Start`](lemmas/Start.antt) | The same facts, stated in a checked-in file: `tree-is`, `tree` is what Base's files parse to; `base-ran`, their run comes to its end, so `P` isn't the empty process that `base_process` falls back to; `base-is`. |
 | [`Joined`](lemmas/Joined.antt) | The steps that join those proofs, for any files and any statements; `with_text tree s`, how Base's source ends with the text `s` as one more file. |
 | [`BaseTyped`](lemmas/BaseTyped.antt) | `base-typed`: each instance of an immutable struct that `P` holds has the fields that the struct declares, each of its type; `program-typed`: a program from there keeps that (#1237). |
@@ -63,13 +63,14 @@ proof beside it fail, `parsesI`, `runsJ` or `finishes`, and `Start` states what 
 
 What grows with Base:
 
-- **A proof for each file and for each group.** A file's parse takes steps that grow with the square of that file's length, and
-  a group's run mostly with its statements. So more files give more of these proofs, and hardly larger ones.
+- **A proof for each file and for each group of 30 statements.** A file's parse takes steps that grow with the square of that
+  file's length, and a group's run mostly with its statements. A group may end in the middle of a file. So more of Base gives
+  more of these proofs, and hardly larger ones.
 - **Three proofs that read all of Base:** `finishes` (`Base.Sys` and the seal), `splits`, and `BaseMethods`' `names-no-main`.
   The largest is `finishes`: 4.2 of the 50 million steps a declaration may take with 19 files, 4.4 with 29. Measure it again
   when Base has grown much.
-- **The text.** Each group's process is printed whole, so the files grow with the square of the number of groups: 1.2 MB with 19
-  files, 2.1 MB with 29.
+- **The text.** Each group's process is printed whole, so the files grow with the square of the number of groups: 17 MB with 139
+  groups.
 
 A law's own run grows only by the search among the methods of the functions that it calls.
 

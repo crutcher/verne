@@ -76,9 +76,9 @@ agrees = [
     ("boot.jl", 1187, "the type's own conversion",
      "`(::Type{T})(x::T) where {T<:Number}` is x itself; of the number types with constructors in the prelude, the built-in " *
      "ones convert a value of their own to itself, and `Complex{T}` and `Rational{T}` convert each part so"),
-    # The conversions between the built-in number types are Verne's own (`construct`): the same values, rounded to even.
-    (("float.jl", l, "the built-in conversion", "each rounds to nearest, ties to even, as the built-in one does")
-     for l in (241, 265, 285, 307, 321, 338, 339, 341, 342, 343, 345, 346, 347))...,
+    ((("boot.jl", line, "the built-in conversion",
+      "`Integer(x)`, `Signed(x)` and `Unsigned(x)` of a built-in number, which `builtins` converts as these lines do")
+     for line in (1198:1207..., 1209, 1210, 1212, 1213))...),
 ]
 agreed = Set{Tuple{String, Int}}()
 function agrees_held(m::Method)
@@ -204,14 +204,25 @@ function heads(@nospecialize(t))
     t isa DataType || error("$t ($(typeof(t))): no type name")
     t.name === Type.body.name && return type_heads(t.parameters[1])
     # A function's own type: Verne names it `typeof(max)`, or `typeof(Base.tail)`, of which a head is what stands after the
-    # last dot (`Unheld.head_of`).
+    # last dot (`Unheld.head_of`). A function of a package (`LinearAlgebra.norm`, whose keyword method is one of
+    # `Core.kwcall`'s) is no value of Verne's, which has Core, Base and Base's submodules only.
     if t <: Function && Base.issingletontype(t)
+        parentmodule(t) in mods || return String[]
         f = string(nameof(t.instance))
         return ["typeof($f)", "$f)"]
     end
     string(t.name.name) in VERNE_TYPES || return String[]
+    # An instance of a `struct` of the prelude at plain number types (`Rational{BigInt}`): its whole name, which Verne
+    # writes as Julia prints it, for it has no instances or subtypes of its own (#4424).
+    if t.name.name in PRELUDE_STRUCTS && !isempty(t.parameters) && all(p -> p in PLAIN, t.parameters)
+        return [string(t)]
+    end
     return [string(t.name.name)]
 end
+const PLAIN = Any[Bool, Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128, Float16, Float32, Float64, BigInt, BigFloat]
+# The prelude's `struct`s with parameters.
+const PRELUDE_STRUCTS = Set(Symbol(m[1]) for d in PRELUDE for f in (isdir(d) ? readdir(d) : String[]) for l in eachline(joinpath(d, f))
+                            for m in (match(r"^\s*struct\s+(\w+)\{", l),) if m !== nothing)
 
 # The names of the types that Verne has (#4424): `types`' tables of declarations and type names, the names written in its
 # sources as bytes (the types of the values that `eval` makes itself), and the prelude's `struct`s and abstract types. No
