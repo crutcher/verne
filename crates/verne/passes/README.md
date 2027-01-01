@@ -168,7 +168,8 @@ the square of its size. A run's own top-level code gets none either: only bodies
 | `ask-weight`, `ask-blind` | The check keeps the machine's measure, and reads no event. |
 
 `versions.rt` keeps the table (`IntVersions`). It starts empty, and a version is made the first time that a run enters its
-body, so a program pays nothing for the bodies that it doesn't enter. Nothing runs with it yet.
+body, so a program pays nothing for the bodies that it doesn't enter. `lower` gives it to each statement that the binary runs on the machine (`run_code_told`), but for a
+process with no method bodies, which takes the loop without versions: Base's methods have bodies, so that is rare.
 
 ## What is proved, and what is open
 
