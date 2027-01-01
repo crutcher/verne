@@ -11,12 +11,8 @@ pub mod homes;
 pub mod linearize;
 mod macros;
 pub mod mangle;
-<<<<<<< four/4409
 pub mod never_binds;
-||||||| merged common ancestors
-=======
 pub mod notes;
->>>>>>> 02ceaa4e1a0871c67a928011d4552aa3d5de3e69
 pub mod prelude_text;
 pub mod reval;
 pub mod run;
@@ -65,6 +61,8 @@ pub enum TNode {
     Lit(Lit),
     /// A quoted symbol: `Val{:a}`'s.
     Sym(Vec<u8>),
+    /// A binding of Core inserted by lowering, such as apply_type.
+    CoreRef(Vec<u8>),
     /// A binding of Base inserted by lowering, such as getproperty.
     TopRef(Vec<u8>),
     /// `Core.apply_type` of the last `k + 1` values: a curly's head's and its `k` parameters'.
@@ -86,6 +84,7 @@ impl Model for TNode {
     ghost Slot = { ds.tn_slot };
     ghost Lit = { ds.tn_lit };
     ghost Sym = { ds.tn_sym };
+    ghost CoreRef = { ds.tn_core };
     ghost TopRef = { ds.tn_top };
     ghost Apply = { ds.tn_apply };
     ghost Call = { ds.tn_call };
@@ -142,6 +141,7 @@ fn copy_node(n: &TNode) -> TNode
             base::print::append(&mut c, x);
             TNode::Sym(c)
         }
+        TNode::CoreRef(x) => TNode::CoreRef(x.clone()),
         TNode::TopRef(x) => TNode::TopRef(x.clone()),
         TNode::Apply(k) => TNode::Apply(*k),
         TNode::Call(k) => TNode::Call(*k),
@@ -2669,6 +2669,72 @@ fn in_order(rev: Vec<Expr>) -> Vec<Expr>
     out
 }
 
+/// An iterable in a declared type (`ds.sig_group`). A literal tuple is a call to Core.tuple.
+fn sig_group(depth: usize, e: Expr) -> Option<Vec<TNode>>
+    ensures { result ≡ ds.sig_group (ds.curly_nodes depth) e }
+{
+    if !is_tuple(&e) {
+        return curly_nodes(depth, e);
+    }
+    let (_, rev) = spine(e);
+    let n = rev.len();
+    let mut out: Vec<TNode> = Vec::new();
+    out.push(TNode::CoreRef(b"tuple".to_vec()));
+    for x in in_order(rev) {
+        let Some(mut ns) = curly_nodes(depth, x) else { return None };
+        out.append(&mut ns);
+    }
+    out.push(TNode::Call(n));
+    Some(out)
+}
+
+/// Finish an open tuple before the next iterable or the final call (`ds.sig_flush`).
+fn sig_flush(nodes: Vec<TNode>, run: usize, n: usize) -> (Vec<TNode>, usize)
+    ensures { result ≡ ds.sig_flush nodes run n }
+{
+    let mut out = nodes;
+    if run == 0 {
+        return (out, n);
+    }
+    out.push(TNode::Call(run));
+    (out, n.saturating_add(1))
+}
+
+/// The same groups as a splatted curly in an expression, on the computed type stack
+/// (`ds.sig_groups`). The constructor starts the first run. Each splat ends one if open.
+fn sig_groups(depth: usize, c: Vec<u8>, ts: Vec<Expr>) -> Option<Vec<TNode>>
+    ensures { result ≡ ds.sig_groups (ds.curly_nodes depth) ts (ds.sig_start c) 1 2 }
+{
+    let mut out: Vec<TNode> = Vec::new();
+    out.push(TNode::CoreRef(b"_apply_iterate".to_vec()));
+    out.push(TNode::TopRef(b"iterate".to_vec()));
+    out.push(TNode::CoreRef(b"apply_type".to_vec()));
+    out.push(TNode::CoreRef(b"tuple".to_vec()));
+    out.push(TNode::Name(c));
+    let mut run: usize = 1;
+    let mut n: usize = 2;
+    for t in ts {
+        if is_splat(&t) {
+            let (mut acc, k) = sig_flush(out, run, n);
+            let Some(mut ns) = sig_group(depth, splatted(t)) else { return None };
+            acc.append(&mut ns);
+            out = acc;
+            run = 0;
+            n = k.saturating_add(1);
+        } else {
+            if run == 0 {
+                out.push(TNode::CoreRef(b"tuple".to_vec()));
+            }
+            let Some(mut ns) = curly_nodes(depth, t) else { return None };
+            out.append(&mut ns);
+            run = run.saturating_add(1);
+        }
+    }
+    let (mut acc, k) = sig_flush(out, run, n);
+    acc.push(TNode::Call(k));
+    Some(acc)
+}
+
 /// A curly `c{T…}`'s or a call `c(x…)`'s nodes (`ds.curly_shape`), its head `h` and arguments given the
 /// latest first: its anonymous bounds' nodes and variables (#2088), its head's name, any name, its
 /// parameters' nodes, each `depth` levels deep at most, a bound's its variable picked, then its close, and a
@@ -2680,6 +2746,13 @@ fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<TNode>>
     let Expr::Head(hd, _) = h else { return None };
     let Some(Expr::Sym(c, _)) = rest.pop() else { return None };
     let n = rest.len();
+    if same_head(hd, Head::Curly) & any_splat(&rest) {
+        // A Vararg parameter has its own calling convention. Keep it out of the ordinary path.
+        if same(&c, b"Vararg") {
+            return None;
+        }
+        return sig_groups(depth, c, in_order(rest));
+    }
     let Some(k) = close_of(hd, n) else { return None };
     let ts = in_order(rest);
     let m = n_bounds(&ts);
@@ -5696,24 +5769,30 @@ fn tv_name(k: u64) -> Vec<u8>
 
 /// A curly's parameters, given the latest first (`ds.cparams`, #1235): each bound's variable and
 /// `Core.TypeVar` arguments, and each parameter as `Core.apply_type` takes it.
-fn cparams(n: u64, rev: Vec<Expr>) -> (Vec<(Vec<u8>, Vec<Core>)>, Vec<Core>)
-    ensures { result ≡ ds.cparams (ds.dsg n) 1 (reverse rev) [] [] }
+fn cparams(n: u64, rev: Vec<Expr>) -> (Vec<(Vec<u8>, Vec<Core>)>, Vec<(bool, Core)>, bool)
+    ensures { result ≡ ds.cparams (ds.dsg n) 1 (reverse rev) [] [] false }
 {
     let mut ls: Vec<(Vec<u8>, Vec<Core>)> = Vec::new();
-    let mut qs: Vec<Core> = Vec::new();
+    let mut qs: Vec<(bool, Core)> = Vec::new();
     let mut k: u64 = 1;
+    let mut seen = false;
     let mut rest = rev;
     while rest.len() > 0 {
-        let Some(p) = rest.pop() else { return (ls, qs) };
+        let Some(p) = rest.pop() else { return (ls, qs, seen) };
         if is_cbound(&p) {
             ls.push((tv_name(k), cb_args(n, p)));
-            qs.push(Core::SsaRef(tv_name(k)));
+            qs.push((false, Core::SsaRef(tv_name(k))));
             k = k.saturating_add(1);
+        } else if kw_arg(&p) {
+            qs.push((false, Core::Bad));
         } else {
-            qs.push(dsg(n, p));
+            let s = is_splat(&p);
+            seen = seen | s;
+            let x = if s { splatted(p) } else { p };
+            qs.push((s, dsg(n, x)));
         }
     }
-    (ls, qs)
+    (ls, qs, seen)
 }
 
 /// One bound's variable around `body` (`ds.ssa1`, #1235): bound to its `Core.TypeVar`, and the value
@@ -5740,6 +5819,17 @@ fn ssa_wrap(bs: Vec<(Vec<u8>, Vec<Core>)>, body: Core) -> Core
     acc
 }
 
+/// Append the parameters of a curly without splats in source order.
+fn plain_curly(f: Core, ps: Vec<(bool, Core)>) -> Core
+    ensures { result ≡ ds.capply f (map (λ p. p.1) ps) }
+{
+    let mut g = f;
+    for p in ps {
+        g = app(g, p.1);
+    }
+    g
+}
+
 /// `H{P…}`, the arguments the latest first (`ds.curly_of`, #1235): each bound's `Core.TypeVar` first, then
 /// `H` and the parameters, a bound's variable for a bound, and `Core.UnionAll` around them.
 fn curly_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
@@ -5748,8 +5838,13 @@ fn curly_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     let Some(c) = rest.pop() else { return Core::Head(hd) };
     let hc = dsg(n, c);
-    let (ls, qs) = cparams(n, rest);
-    ssa_wrap(ls, capply_all(app(Core::Head(hd), hc), qs))
+    let (ls, qs, splat) = cparams(n, rest);
+    let body = if splat {
+        splat_cores(apply_iter(Core::CoreRef(b"apply_type".to_vec())), grow(None, hc), qs)
+    } else {
+        plain_curly(app(Core::Head(hd), hc), qs)
+    };
+    ssa_wrap(ls, body)
 }
 
 /// A `quote` node (`ds.quote_of`): a quote of an expression isn't supported; `:x` is a `QuoteNode`,
@@ -7937,6 +8032,13 @@ fn is_splat(e: &Expr) -> bool
         },
         _ => false,
     }
+}
+
+/// Whether any argument is splatted, given the whole list latest first.
+fn any_splat(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.any_splat (reverse rev.now) }
+{
+    any_splat_from(rev, rev.len())
 }
 
 /// Whether an argument is splatted, the arguments given the latest first: `rev[k - 1]` down to `rev[0]`

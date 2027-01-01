@@ -375,6 +375,22 @@ signature can read `Core.Builtin` that way too. A shortened path needs its origi
 Local declarations remember which module a path starts at, so hiding `Base` leaves
 `Core.Builtin` alone.
 
+A type expression with splats (#2787) calls `Core._apply_iterate` with `Base.iterate` and
+`Core.apply_type`. For `Union{Int, xs..., Bool}`, the remaining arguments are
+`Core.tuple(Union, Int)`, `xs` and `Core.tuple(Bool)`. `cparams` marks the splats and keeps anonymous
+bounds in their usual scope. `curly_of` starts the first run with the type head, then `splat_cores`
+groups the rest. `splat_args` keeps a Core callee as a global operand.
+
+For an argument or field type, `curly_nodes` builds the same call on the computed type stack
+(`sig_groups`). The implicit operands keep their modules (`tn_core`, `tn_top`). The names in
+`f(x::Tuple{T, xs...}) where T` still go through `picks`, so `T` sees the static parameter.
+A splatted group can be a literal tuple or a form the type reader already knows. A default
+constructor reads a computed field type with `Core.fieldtype` so that calls in it run once
+(`ctor_type`). A local method's signature reads a splatted local in the scope of its definition, as
+any other name (`sig_type`). A splat with an anonymous bound in the same declared curly, a splat
+in `Vararg{…}`, a splat in a local's declared type (`texpr_of`) and a splat of a splat are
+still unsupported.
+
 A method with static parameters (#1519), `f(x::S, y::Vector{T}) where {T, S<:Vector{T}}`, lowers as 1.14
 lowers it (`where_method`): the function declared, then each static parameter's `Core.TypeVar` call in
 `where` order (`tvars`), its callee in the call itself (`tvar_node`, `tv_call`; such a call isn't a builtin's
