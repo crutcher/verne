@@ -36,3 +36,7 @@ A failure prints the test's name and the `expect` log: each failed check's value
 - **Tests only.** The tests are `#[cfg(test)]` code, proved on `cli`'s contracts. The package's one spec is
   its Allows table: the tests may do anything, as inside `cli`.
 - **The programs' tests stay with them:** [`driver`](../driver) and [`verne`](../verne) have their own.
+
+`src/stretch_tests.rt` runs calls of program functions with `eval::stretch`'s turns ahead and without (#2907): the same end (an exception
+with its value), events and backtrace at every fuel and depth tried, methods chosen by changing types, what a loop changes as it runs, and that a loop whose
+body only computes and calls leaves fewer than 100 turns to the machine's own loop.
