@@ -13,13 +13,14 @@ check them in order: after `eval contracts`, `lower contracts` before `cli`. FUN
 an error at once. It is a trial and no verdict: that is `bazel build //crates/verne/CRATE`.
 
 Each checkout has one folder for what the checks make, and a check waits for the one that runs there. Two at once need two checkouts, or SIDE=b for a second folder.
-A folder in which nothing has changed for 12 hours loses its compiled files (*.contracts over 1 MB, *.oantt) when the next check starts; logs stay. So after a
-night the crates above take Bazel's contracts again until the crate below is checked here. Each check says which ones it took.
+A folder in which nothing has changed for 12 hours loses its compiled files (*.contracts over 1 MB, *.oantt) when the next check starts; logs stay. A copy that
+should stay whole gets the folder's name with -keep behind it. So after a night the crates above take Bazel's contracts again until the crate below is checked here.
+Each check says which ones it took.
 
 Environment: NAME (goes into the log's name, to keep the logs of several attempts), SIDE, THREADS (default 6), LINES (default 60),
 VERNE_CHECKS (where the folders are; default /var/tmp/verne-checks-USER).
 """
-import fcntl, getpass, glob, hashlib, os, re, shlex, subprocess, sys, time
+import fcntl, getpass, glob, hashlib, os, re, shlex, stat, subprocess, sys, time
 
 if len(sys.argv) < 3 or sys.argv[2] not in ('contracts', 'theorem'):
     sys.exit(__doc__)
@@ -52,11 +53,12 @@ def locked(folder, wait):
 
 def clean(folder):
     """Removes the compiled files from a folder of this checkout in which nothing has changed for 12 hours."""
-    files = [p for p in glob.glob(f'{folder}/**', recursive=True) if os.path.isfile(p) and os.path.basename(p) != 'lock']
-    if not files or time.time() - max(os.path.getmtime(p) for p in files) < 12 * 3600:
+    # os.walk goes into no link, and lstat asks the link itself: what lies behind one is somebody else's
+    files = {p: os.lstat(p) for top, _, names in os.walk(folder) for p in (f'{top}/{n}' for n in names if n != 'lock')}
+    if not files or time.time() - max(s.st_mtime for s in files.values()) < 12 * 3600:
         return
-    old = [p for p in files if p.endswith('.oantt') or p.endswith('.contracts') and os.path.getsize(p) > 2**20]
-    size = sum(os.path.getsize(p) for p in old)
+    old = [p for p, s in files.items() if stat.S_ISREG(s.st_mode) and (p.endswith('.oantt') or p.endswith('.contracts') and s.st_size > 2**20)]
+    size = sum(files[p].st_size for p in old)
     for p in old:
         os.remove(p)
     if old:
@@ -65,6 +67,8 @@ def clean(folder):
 
 held = locked(out, True)
 for folder in [own, *glob.glob(f'{own}-*')]:
+    if folder.startswith(f'{own}-keep') or os.path.islink(folder):
+        continue
     other = folder == out or os.path.isdir(folder) and locked(folder, False)
     if other:
         clean(folder)
