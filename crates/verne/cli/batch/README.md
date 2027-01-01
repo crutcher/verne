@@ -1,6 +1,6 @@
 # batch_unproved: many programs in one process
 
-`verne_batch` runs many Julia programs as `verne` would and gives each one's output. It makes Base's process once
+`batch_unproved` runs many Julia programs as `verne` would and gives each one's output. It makes Base's process once
 and copies it for each program (#3230), so a count over thousands of programs doesn't pay for the start of each.
 Its effects are the session's (`cli::session`), as `verne`'s with `VERNE_DEV=1`. It is unproved because nothing says that it does what
 `verne` does, whose session is the proved one: use it to count, and `verne` for a verdict on one program.
