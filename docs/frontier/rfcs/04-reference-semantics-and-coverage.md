@@ -15,9 +15,9 @@ tree, before lowering. The theorem [`lower-refines`][refine] ties the two togeth
 `return` or an exception, the lowered code ends in the same, and in the same process (the globals, definitions, types
 and output), with any fuel that is large enough. Three premises bound the size of the code.
 
-But the [run in the theorem][roots] has **no method bodies**: a call can reach only what Verne has built in. The binary
+When this was written, the [run in the theorem][roots] had **no method bodies**: a call could reach only what Verne has built in. The binary
 runs programs with bodies. This RFC and #975 described a bridge between the two kinds of run, and it's false. A true one
-exists and isn't worth merging. So the theorem should be about the run **with** bodies ([decisions](#decisions)).
+exists and isn't worth merging. So the theorem should be about the run **with** bodies ([decisions](#decisions)). Since #2813 it is.
 
 ## The old bridge is false
 
@@ -110,7 +110,7 @@ invisible to the comparison.
 |---|---|
 | **1. The fuel lemma,** #3551 | it checks in the build |
 | **2. `reval` calls the shared runner,** #2813 | done: the example gives `3` in `reval`, and every call goes that way, with method bodies or without |
-| **3. `lower-refines` with bodies,** also #2813 | done: `lower-hears-in` holds for any bodies, `CalledMethod.antt` meets its premises with `f(a, b) = a + b`, and SPEC.md says what it covers |
+| **3. `lower-refines` with bodies,** also #2813 | done: `lower-hears-in` holds for any bodies, `CalledMethod.antt` meets its premises with `f(a, b) = a + b` (not the `length(s)` that this step named), and SPEC.md says what it covers |
 | **4. The same for a method's body,** from any frame | a body's lowered code does what its resolved tree does |
 | **5. The forms left out,** #975 | no clause of `Supp` is `⊥` |
 | **6. A whole program** | it starts from the binary's process, fuel and bindings and follows its loading and replies |

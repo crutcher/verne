@@ -699,7 +699,7 @@ start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keep
 |---|---|
 | `rn_rstate`, `rflow`, `rn_ctx`, `RO`, `RH` | The state renamed (its process, its version, its asks replaced), a flow's thrown exception, the context's caught exception; the invariant, from an aged store to one, and a part's law. |
 | `rleaf`, `rsame`, `rpure`, `rcond`, `rext`, `rthen`, `rmap`, `rpre`, `rbind`, `rsplit`, `rview`, `rthen_r`, `rvals` | The kit over reval's flows. |
-| `world_r-over`, `cast_r-over`, `rcast-over`, `builtin-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a pointer cast (its reply taken again, #3380 K2), a builtin, a global stored or declared. |
+| `world_r-over`, `cast_r-over`, `rcast-over`, `builtin-over`, `bare_invoke-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a pointer cast (its reply taken again, #3380 K2), a builtin, its call without method bodies, a global stored or declared. |
 | `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
 | `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
 
