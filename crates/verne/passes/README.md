@@ -39,7 +39,7 @@ every transform here is to prove, so passes chain.
 | `OptimizerPhase::run(s, p, w, x)` | Each transform that is on (none exists yet), then `require` for each analysis in `at_exit`, so the evaluator finds every fact it requires (`optimize-exit`). |
 | `apply(t, x)` | A transform's step (`mg.apply`): its rewrite, then `keep_only` of what it keeps (`mg.kept`: what it `preserves` whose needs it preserves too, `kept-needs`; `apply-drops`). No transform exists yet. |
 | `known_ints(g, x)`, `drop_unused_ints(g, x)` | What is known to hold an `Int64` before each statement of `x`, and `x` without the unused sums of such (`specs/Ints.antt`; `ints.rt`). |
-| `IntVersions` | The table of versions for a program's bodies, eval's `Versions` (`specs/Versions.antt`; `versions.rt`): `new`, `extend(bodies)`. |
+| `IntVersions` | The table of versions for a program's bodies, eval's `Versions` (`specs/Versions.antt`; `versions.rt`): `new`, and the trait's `enter`, `make` and `code`. |
 | `Carrier` | Where the call's value is known to be (`specs.Carrier`): an SSA value. Not yet a local slot: a frame too short for a slot loses its write, and the read after it throws `UndefVarError` where a tail call would have returned the value, so slots wait for a proved frame shape (#1697). |
 
 The specs (`specs/Lib.antt`) give the walk as RFC 13's table: `walk_step` for one statement, `tail_walk`
@@ -159,11 +159,18 @@ type runs in the body. The pick (`pick_ints`) proposes `g`: the arguments that u
 proof depends on what it finds. A body of more than 256 statements gets no version, as the table of its places grows with
 the square of its size. A run's own top-level code gets none either: only bodies do.
 
+The check doesn't look for a program's method for `+` on two `Int64`s. That is right only while Verne refuses to define one: a
+program may extend `+` on its own types alone (eval's `fresh`). #3102 would lift that, and then the machine that `versions-kept`
+speaks of changes, and the check and the proof with it (#4415).
+
+The check is one of its own, and not `valid_at` on a mark: that a reading of a global which still holds means the same value
+isn't proved yet (#4337), and this version needs to know that its `+` reads Base's. #4516 moves the check to the readings.
+
 | Lemma | Says |
 |---|---|
 | `versions-kept` (`lemmas/Versions.antt`) | **The run with these versions ends as the run without:** the same result, process and binding state, for every program, binding and limit. No premise but that the state's frames are in the program's code, as every start is. |
 | `versions-right` | The same for each state that the check gives, for any pick that names Main's `+` only for a calm body (`Careful`). It is what eval's `versions-same` asks (`Right`). |
-| `ints-fall`, `ints-same` | The two laws that eval's `Versions` asks of a table. |
+| `ints-fall`, `ints-same` | Two of the four laws that eval's `Versions` asks of a table. |
 | `entered-same` (`lemmas/Entered.antt`) | A frame in code edited in place ends as in the body, from any state in which the edit's property holds. |
 | `ask-weight`, `ask-blind` | The check keeps the machine's measure, and reads no event. |
 
