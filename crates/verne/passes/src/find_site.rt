@@ -1,0 +1,228 @@
+//! The search for a call that the pass can write out, as it runs (`lemmas/PlainFind.antt`, which has that it finds the place of `find`).
+
+use core::marker::Model;
+use base::values::same_bytes;
+use crate::defined::index;
+use crate::find_call::{call_in, entry_shape, gather, named_of, ret_ty, CallOut, Callee, NoCalls};
+use crate::kept_calls::{all_either, mates_ok, Row};
+use crate::typed::{arg_tys, copy_bytes, copy_opts, copy_shape, copy_ty, is_ty, less_shape, nil_shape, shape_at, ty_of, Held, Rules, Shape, Ty};
+use eval::code::Code;
+use ir::{Module, Operand, Stmt};
+use xir::XStmt;
+
+ghost { use Rattle.passes.specs.Lemmas.FindCall as fc };
+ghost { use Rattle.passes.specs.Lemmas.KeptCalls as kc };
+ghost { use Rattle.passes.specs.Lemmas.PlainFind as pf };
+ghost { use Rattle.passes.specs.Lemmas.Table as tb };
+ghost { use Rattle.passes.specs.Lemmas.Typed as ty };
+ghost { use Rattle.passes.specs.Lemmas.TypedCall as tc };
+ghost { use Rattle.passes.specs.Lemmas.WriteOut as wo };
+ghost { use Rattle.eval.specs.Code as co };
+ghost { use Rattle.ir.specs as is };
+ghost { use Rattle.xir.specs as xs };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from native.List use get_or, length };
+ghost { from std.List use List, [], map };
+ghost { from std.Option use none, some };
+
+/// Which body a call enters: its number and its code. None of more than 65,535 statements.
+pub trait Bodies {
+    ghost who: { Self → kc.Named → List ty.Ty → Option (ℕ × co.Code) };
+
+    fn who(&self, f: &Callee, tys: &[Ty]) -> Option<(usize, &Code)>
+        ensures is { who self.now f.now tys.now ≡ elim result [ | None ↦ none | Some r ↦ some (r.0, r.1.now) ] }
+        ensures low { length (elim result [ | None ↦ [] | Some r ↦ r.1.now.code ]) < 65536 };
+}
+
+/// The type of a call's value: what the body that it enters returns (`fc.gives_ty`).
+fn gives_ty<B: Bodies>(names: &[Held], rounds: usize, bodies: &B, f: &Callee, tys: &[Ty]) -> Option<Ty>
+    ensures { result ≡ fc.gives_ty names.now [] rounds (B-Bodies.who bodies.now) f.now tys.now }
+{
+    match bodies.who(f, tys) {
+        None => None,
+        Some((_, e)) => {
+            let es = gather(names, rounds, &NoCalls, e, entry_shape(e, tys));
+            ret_ty(&es, &e.code)
+        }
+    }
+}
+
+/// The shape with a call's value in it: value `i`, or slot `s` from 1 (`pf.puts`).
+fn put(sh: &Shape, i: usize, s: usize, t: Ty) -> Shape
+    ensures { result ≡ pf.puts sh.now i s t }
+{
+    let mut out = copy_shape(sh);
+    if s == 0 {
+        let k = index(i);
+        if k < out.values.len() {
+            out.values[k] = Some(t);
+        }
+    } else if s - 1 < out.slots.len() {
+        out.slots[s - 1] = Some(t);
+    }
+    out
+}
+
+/// What a call leaves, by the body that it enters.
+#[derive(Drop)]
+pub struct CallsOf<'a, B: Bodies> {
+    pub names: &'a [Held],
+    pub rounds: usize,
+    pub bodies: &'a B,
+}
+
+impl<'a, B: Bodies> CallOut for CallsOf<'a, B> {
+    ghost says = { λ self sh i st. fc.call_gives self.names.now [] self.rounds (B-Bodies.who self.bodies.now) sh i st };
+
+    fn call_out(&self, sh: &Shape, i: usize, st: &Stmt) -> Option<Shape> {
+        match call_in(st) {
+            None => None,
+            Some((g, args, s)) => match arg_tys(sh, args) {
+                None => None,
+                Some(tys) => match named_of(self.names, sh, g) {
+                    None => None,
+                    Some(f) => match gives_ty(self.names, self.rounds, self.bodies, &f, &tys) {
+                        None => None,
+                        Some(t) => Some(put(sh, i, s, t)),
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// A place at which a call can be written out (`pf.Place`).
+#[derive(Drop)]
+pub struct Spot<'a> {
+    pub ke: usize,
+    pub at: usize,
+    pub args: &'a [Operand],
+    pub op: &'a Operand,
+    pub target: usize,
+    pub callee: &'a Code,
+    pub f: Callee,
+    pub rt: Ty,
+    pub tys: Vec<Ty>,
+    pub cs: Vec<Shape>,
+}
+
+impl<'a> Model for Spot<'a> {
+    ghost Value = { pf.Place };
+    ghost Spot = {
+        λ ke at args op target callee f rt tys cs.
+          record { ke = ke; at_ = at; args = args.now; op = op.now; target = target; callee = callee.now; f = f; rt = rt; tys = tys; cs = cs }
+    };
+}
+
+fn copy_shapes(xs: &[Shape]) -> Vec<Shape>
+    ensures { result ≡ xs.now }
+{
+    let mut out: Vec<Shape> = Vec::new();
+    for x in xs {
+        out.push(copy_shape(x));
+    }
+    out
+}
+
+/// Whether the operand is the callee (`kc.callee_at`).
+pub fn callee_at(sh: &Shape, f: &Callee, x: &Operand) -> bool
+    ensures { result ≡ kc.callee_at sh.now f.now.0 f.now.1 f.now.2 x.now }
+{
+    match x {
+        Operand::Ssa(_) => f.held && is_ty(&Ty::Fn(f.num, copy_bytes(&f.own)), &ty_of(sh, x)),
+        Operand::Global(Module::Main, n) => f.held && same_bytes(&f.read, n),
+        Operand::Global(Module::Base, n) => !f.held && same_bytes(&f.read, n),
+        _ => false,
+    }
+}
+
+/// The caller's shape after the call (`tc.given_shape`).
+fn given(sh: &Shape, at: usize, target: usize, rt: &Ty) -> Shape
+    ensures { result ≡ pf.puts sh.now at target rt.now }
+{
+    put(sh, at, target, copy_ty(rt))
+}
+
+/// Each part of the check at a place (`pf.site_ok`).
+fn site_ok(names: &[Held], rows: &[Row], c: &Code, cs: &[Shape], at: usize, f: &Callee, g: &Operand, args: &[Operand], target: usize, e: &Code, tys: &[Ty], rt: &Ty, es: &[Shape]) -> bool
+    requires low_c { length c.now.code < 65536 }
+    requires low_rows { tb.low_rows rows.now }
+    requires low_e { length e.now.code < 65536 }
+    requires low_at { at < 4294967295 }
+    ensures { result ≡ pf.site_ok names.now (map (λ r. r.1) rows.now) c.now cs.now at f.now g.now args.now target e.now tys.now rt.now es.now }
+{
+    let nil = nil_shape();
+    let caller = Rules { names, forward: false, want: None, shapes: cs, slots: c.slotnames.len(), values: c.code.len(), nil: &nil };
+    let callee = Rules { names, forward: true, want: Some(copy_ty(rt)), shapes: es, slots: e.slotnames.len(), values: e.code.len(), nil: &nil };
+    let sh = caller.at(at);
+    all_either(&caller, rows, at, &c.code)
+        && callee.all_ok(0, &e.code)
+        && caller.sized(sh)
+        && less_shape(callee.at(1), &entry_shape(e, tys))
+        && caller.lands(at, &given(sh, at, target, rt), at + 1)
+        && mates_ok(names, rows)
+        && callee_at(sh, f, g)
+        && 0 < at
+        && target <= c.slotnames.len()
+        && args.len() < e.slotnames.len()
+        && 0 < e.code.len()
+}
+
+/// Statement `i`, if it is a call that can be written out (`pf.plain_in`).
+fn spot_at<'a, B: Bodies>(names: &[Held], rows: &[Row], rounds: usize, bodies: &'a B, c: &'a Code, cs: &[Shape], i: usize, st: &'a Stmt) -> Option<Spot<'a>>
+    requires low_c { length c.now.code < 65536 }
+    requires low_rows { tb.low_rows rows.now }
+    requires low_i { i < 4294967295 }
+    ensures { result ≡ pf.plain_in names.now (map (λ r. r.1) rows.now) rounds (B-Bodies.who bodies.now) c.now cs.now i (some (xs.julia st.now)) }
+{
+    let nil = nil_shape();
+    let sh = shape_at(cs, i, &nil);
+    let (g, args, target) = match call_in(st) {
+        None => return None,
+        Some(k) => k,
+    };
+    let f = match named_of(names, sh, g) {
+        None => return None,
+        Some(f) => f,
+    };
+    let tys = match arg_tys(sh, args) {
+        None => return None,
+        Some(tys) => tys,
+    };
+    let (ke, e) = match bodies.who(&f, &tys) {
+        None => return None,
+        Some(k) => k,
+    };
+    let es = gather(names, rounds, &NoCalls, e, entry_shape(e, &tys));
+    let rt = match ret_ty(&es, &e.code) {
+        None => return None,
+        Some(rt) => rt,
+    };
+    if !site_ok(names, rows, c, cs, i, &f, g, args, target, e, &tys, &rt, &es) {
+        return None;
+    }
+    Some(Spot { ke, at: i, args, op: g, target, callee: e, f, rt, tys, cs: copy_shapes(cs) })
+}
+
+/// The first place at which a call can be written out, where `cs` are the caller's shapes and it may go on calling those of `rows` (`pf.plain_find`).
+pub fn find<'a, B: Bodies>(names: &[Held], rows: &[Row], rounds: usize, bodies: &'a B, c: &'a Code, cs: &[Shape]) -> Option<Spot<'a>>
+    requires low_c { length c.now.code < 65536 }
+    requires low_rows { tb.low_rows rows.now }
+    ensures { result ≡ pf.plain_find names.now (map (λ r. r.1) rows.now) rounds (B-Bodies.who bodies.now) c.now cs.now }
+{
+    let code: &[XStmt] = &c.code;
+    let mut k: usize = 0;
+    while k < code.len() {
+        let x = &code[k];
+        match x {
+            XStmt::Julia(st) => {
+                let w = spot_at(names, rows, rounds, bodies, c, cs, k + 1, st);
+                if w.is_some() {
+                    return w;
+                }
+            }
+        }
+        k += 1;
+    }
+    None
+}

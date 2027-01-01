@@ -40,6 +40,7 @@ every transform here is to prove, so passes chain.
 | `apply(t, x)` | A transform's step (`mg.apply`): its rewrite, then `keep_only` of what it keeps (`mg.kept`: what it `preserves` whose needs it preserves too, `kept-needs`; `apply-drops`). No transform exists yet. |
 | `known_ints(g, x)`, `drop_unused_ints(g, x)` | What is known to hold an `Int64` before each statement of `x`, and `x` without the unused sums of such (`specs/Ints.antt`; `ints.rt`). |
 | `IntVersions` | The table of versions for a program's bodies, eval's `Versions` (`specs/Versions.antt`; `versions.rt`): `new`, `extend(bodies)`. |
+| `CallVersions` | The table of versions with a call written out, eval's `Versions` (`lemmas/Table.antt`; `call_versions.rt`): `new`. No statement of the binary uses it yet. |
 | `Carrier` | Where the call's value is known to be (`specs.Carrier`): an SSA value. Not yet a local slot: a frame too short for a slot loses its write, and the read after it throws `UndefVarError` where a tail call would have returned the value, so slots wait for a proved frame shape (#1697). |
 
 The specs (`specs/Lib.antt`) give the walk as RFC 13's table: `walk_step` for one statement, `tail_walk`
@@ -170,6 +171,25 @@ the square of its size. A run's own top-level code gets none either: only bodies
 `versions.rt` keeps the table (`IntVersions`). It starts empty, and a version is made the first time that a run enters its
 body, so a program pays nothing for the bodies that it doesn't enter. `lower` gives it to each statement that the binary runs on the machine (`run_code_told`), but for a
 process with no method bodies, which takes the loop without versions: Base's methods have bodies, so that is rare.
+
+## Calls written out in a loop
+
+`CallVersions` is a second table. Where a turn of a loop begins, the check looks at the types that the frame holds and at the functions that
+the names hold, asks dispatch for the callee, and if all of it fits, the run goes on in a version of the body with that call's body in place of the
+call. The first call that fits is written out, and the others stay calls, whose results have a known type (`kept_calls.rt`). The check is made at
+one state in 4,093, and the state's fuel says which.
+
+A version takes more steps at some places than the body does, so it gets 64 times the fuel. That has to fit in 64 bits: with today's limit
+of 2^62 steps no version is entered.
+
+| Lemma | Says |
+|---|---|
+| `call-run` (`lemmas/CallRun.antt`) | **For every program and limit, a run with these versions ends as the run without, or that one is out of fuel.** |
+| `enough` | Where the run without them isn't out of fuel, both give the same result, process and binding state. |
+| `table-right-at` (`lemmas/Table.antt`) | The same at each state that the check gives, also for what is told up to where the run without them is cut. |
+
+What is told where the run without them is out of fuel isn't the same, only a beginning of it. So this table is `Versions` and not `SameVersions`, and `lower`'s
+contract, which promises equality, doesn't allow it. The pass takes `Int64`, `Bool` and `nothing`, callees that make no call of the program's own, and no code that throws or uses the heap.
 
 ## What is proved, and what is open
 

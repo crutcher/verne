@@ -1,0 +1,417 @@
+//! What the written-out versions are tested by, as it runs: which entry of the method table a call runs (`lemmas/OneEntry.antt`),
+//! which functions the names hold, and where a loop's turn begins (`lemmas/Table.antt`).
+
+use base::values::{same_bytes, Outcome, Value};
+use crate::defined::index;
+use crate::find_call::{blank, call_in, gather, named_of, Callee};
+use crate::find_site::{Bodies, CallsOf};
+use crate::typed::{arg_tys, copy_bytes, nil_shape, shape_at, Held, Shape, Ty};
+use dispatch::{dispatch, Dispatched};
+use eval::builtins::op_decl;
+use eval::code::Code;
+use eval::eval_ir::{call_type, made_value, open_call, read_in, Frame};
+use eval::marks::stage_a_entry;
+use eval::ops::op_of;
+use eval::process::Process;
+use eval::store::{defs_of, seals_of};
+use eval::unheld::{unheld, win_ids, win_own};
+use ir::{Module, Operand, Rhs, Stmt};
+use types::well_formed;
+use xir::XStmt;
+
+ghost { use Rattle.passes.specs.Lemmas.FindCall as fc };
+ghost { use Rattle.passes.specs.Lemmas.KeptCalls as kc };
+ghost { use Rattle.passes.specs.Lemmas.OneEntry as oe };
+ghost { use Rattle.passes.specs.Lemmas.Renamed as rn };
+ghost { use Rattle.passes.specs.Lemmas.Table as tb };
+ghost { use Rattle.passes.specs.Lemmas.TestedCallee as tcl };
+ghost { use Rattle.passes.specs.Lemmas.Typed as ty };
+ghost { use Rattle.passes.specs.Lemmas.TypedEnter as te };
+ghost { use Rattle.eval.specs.Code as co };
+ghost { from Prim.Native.Nat use suc };
+ghost { from native.List use get_elem?, get_or, length, replicate };
+ghost { from Rattle.base.specs use function };
+ghost { from std.List use List, [], ◌∷◌, ◌++◌, map };
+ghost { from std.Option use none, some };
+
+// ---- One entry
+
+/// A value of each type (`tcl.sample`).
+fn sample(t: &Ty) -> Value
+    ensures { result ≡ tcl.sample t.now }
+{
+    match t {
+        Ty::I64 => Value::Int(0),
+        Ty::Truth => Value::Bool(false),
+        Ty::Nil => Value::Nothing,
+        Ty::Fn(d, n) => Value::Function(*d, copy_bytes(n)),
+    }
+}
+
+fn samples(tys: &[Ty]) -> Vec<Value>
+    ensures { result ≡ tcl.samples tys.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    for t in tys {
+        out.push(sample(t));
+    }
+    out
+}
+
+/// The entry of the method table that a call of this function with arguments of these types runs, with nothing refused, interned
+/// or made up on the way (`oe.one_entry`); none if something else may happen.
+pub fn one_entry(p: &Process, w: u64, num: u32, own: &[u8], tys: &[Ty]) -> Option<usize>
+    ensures { result ≡ oe.one_entry p.now w (function num own.now) (tcl.samples tys.now) }
+{
+    let d = defs_of(p);
+    let fv = Value::Function(num, copy_bytes(own));
+    let vs = samples(tys);
+    if open_call(d, &fv, &vs) || made_value(seals_of(p), &fv) {
+        return None;
+    }
+    let mut grown = d.store.clone();
+    let Some(ct) = call_type(&mut grown, &fv, &vs) else {
+        return None
+    };
+    if grown.len() != d.store.len() || ct >= 4294967296 || d.store.len() > 4294967296 || !well_formed(&d.store) {
+        return None;
+    }
+    let r = dispatch(&d.store, &d.decls, &d.g, &d.table, w, ct as u32);
+    let j = match &r {
+        Dispatched::Runs(j) => *j,
+        _ => return None,
+    };
+    if !stage_a_entry(d, j) || unheld(&d.store, &d.decls, own, ct, &win_ids(&d.store, &d.decls, &d.table, &r), win_own(seals_of(p), d, &r)) {
+        return None;
+    }
+    Some(j)
+}
+
+/// Whether the call runs entry `j`, whose body is `ke` (`oe.gives`).
+fn gives(p: &Process, w: u64, j: usize, ke: usize, o: Option<usize>) -> bool
+    ensures { result ≡ oe.gives p.now w j ke o }
+{
+    match o {
+        None => false,
+        Some(i) => i == j && i < defs_of(p).table.len() && defs_of(p).table[i].method as usize + 1 == ke,
+    }
+}
+
+// ---- The names
+
+/// Whether `o` is the function `d`, `n` (`tcl.is_fn`).
+fn is_fn(d: u32, n: &[u8], o: &Outcome) -> bool
+    ensures { result ≡ tcl.is_fn d n.now o.now }
+{
+    match o {
+        Outcome::Ok(Value::Function(e, m)) => d == *e && same_bytes(n, m),
+        _ => false,
+    }
+}
+
+/// Whether the names hold their functions (`tcl.names_hold`).
+pub fn names_hold(p: &Process, w: u64, names: &[Held]) -> bool
+    ensures { result ≡ tcl.names_hold p.now w names.now }
+{
+    for a in names {
+        if !is_fn(a.decl, &a.own, &read_in(Module::Main, w, &a.read, p)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the machine answers the name itself (`tcl.own_answer`).
+fn own_answer(n: &[u8]) -> bool
+    ensures { result ≡ tcl.own_answer n.now }
+{
+    op_of(n) != 0 || lexer::scan::same(n, b"kwcall") || lexer::scan::same(n, b"rethrow")
+}
+
+fn push_name(x: &Operand, out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ tb.names_in (x.now ∷ []) }
+{
+    if let Operand::Global(Module::Main, n) = x {
+        out.push(copy_bytes(n));
+    }
+}
+
+fn push_names(xs: &[Operand], out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ tb.names_in xs.now }
+{
+    for x in xs {
+        push_name(x, out);
+    }
+}
+
+/// `Main`'s names that the code reads, after `out` (`tb.names_read`).
+pub fn names_read(code: &[XStmt], out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ tb.names_read code.now }
+{
+    for x in code {
+        let XStmt::Julia(st) = x;
+        match st {
+            Stmt::Call(xs) => push_names(xs, out),
+            Stmt::Assign(_, Rhs::Call(xs)) => push_names(xs, out),
+            Stmt::Assign(_, Rhs::Atom(y)) => push_name(y, out),
+            Stmt::Atom(y) => push_name(y, out),
+            Stmt::GotoIfNot(y, _) => push_name(y, out),
+            Stmt::Ret(y) => push_name(y, out),
+            _ => {}
+        }
+    }
+}
+
+/// The names that hold a function, with it, after `out` (`tb.held`).
+pub fn held(p: &Process, w: u64, ns: &[Vec<u8>], out: &mut Vec<Held>)
+    ensures { out.new ≡ out.old ++ tb.held p.now w ns.now }
+{
+    for n in ns {
+        if let Outcome::Ok(Value::Function(e, k)) = read_in(Module::Main, w, n, p) {
+            out.push(Held { decl: e, read: copy_bytes(n), own: k });
+        }
+    }
+}
+
+// ---- The bodies
+
+/// Whether a code's size is one that the pass takes (`tb.small`).
+pub fn small(c: &Code) -> bool
+    ensures { result ≡ tb.small c.now }
+{
+    c.code.len() < 65536 && c.slotnames.len() < 65536
+}
+
+/// The program as the search for a callee sees it: its bodies, and the process with its method table, at version `world`.
+#[derive(Drop)]
+pub struct Program<'a> {
+    pub bodies: &'a [Code],
+    pub process: &'a Process,
+    pub world: u64,
+}
+
+impl<'a> Bodies for Program<'a> {
+    ghost who = { λ self. tb.callee_of self.bodies.now self.process.now self.world };
+
+    fn who(&self, f: &Callee, tys: &[Ty]) -> Option<(usize, &Code)> {
+        if !f.held || op_decl(f.num) {
+            return None;
+        }
+        let Some(j) = one_entry(self.process, self.world, f.num, &f.own, tys) else {
+            return None
+        };
+        let table = &defs_of(self.process).table;
+        if j >= table.len() {
+            return None;
+        }
+        let k = table[j].method as usize;
+        if k >= self.bodies.len() {
+            return None;
+        }
+        let e = &self.bodies[k];
+        if !small(e) || e.isva || e.nargs == 0 || e.nargs - 1 != tys.len() {
+            return None;
+        }
+        Some((k + 1, e))
+    }
+}
+
+/// The names that the callees read, as far as the calls' types are known (`tb.their_names`).
+pub fn their_names(names: &[Held], rounds: usize, bodies: &Program, c: &Code, start: Shape) -> Vec<Vec<u8>>
+    requires low_c { length c.now.code < 65536 }
+    ensures {
+        let who = tb.callee_of bodies.now.bodies.now bodies.now.process.now bodies.now.world in
+        result ≡ tb.their_names names.now who (fc.caller_shapes names.now [] rounds who c.now start) 1 c.now.code
+    }
+{
+    let calls = CallsOf { names, rounds, bodies };
+    let cs = gather(names, rounds, &calls, c, start);
+    let nil = nil_shape();
+    let code: &[XStmt] = &c.code;
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut k: usize = 0;
+    while k < code.len() {
+        let XStmt::Julia(st) = &code[k];
+        let sh = shape_at(&cs, k + 1, &nil);
+        if let Some((g, args, _)) = call_in(st) {
+            if let Some(f) = named_of(names, sh, g) {
+                if let Some(tys) = arg_tys(sh, args) {
+                    if let Some((_, e)) = bodies.who(&f, &tys) {
+                        names_read(&e.code, &mut out);
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Whether calling the callee `f` by its name runs entry `j` with body `ke` (`oe.one_answer`).
+pub fn one_answer(p: &Process, w: u64, j: usize, f: &Callee, tys: &[Ty], ke: usize) -> bool
+    ensures { (e : co.Code) → result ≡ oe.one_answer p.now w j (kc.written_mate e f.now tys.now ke) }
+{
+    if !f.held && own_answer(&f.read) {
+        return false;
+    }
+    let o = read_in(if f.held { Module::Main } else { Module::Base }, w, &f.read, p);
+    if f.held && !is_fn(f.num, &f.own, &o) {
+        return false;
+    }
+    match &o {
+        Outcome::Ok(Value::Function(e, k)) => !op_decl(*e) && gives(p, w, j, ke, one_entry(p, w, *e, k, tys)),
+        _ => false,
+    }
+}
+
+// ---- The frame
+
+/// The type of a value that a turn starts with (`tb.type_of`).
+fn type_of(v: &Option<Value>) -> Option<Ty>
+    ensures { result ≡ tb.type_of v.now }
+{
+    match v {
+        Some(Value::Int(_)) => Some(Ty::I64),
+        Some(Value::Bool(_)) => Some(Ty::Truth),
+        Some(Value::Nothing) => Some(Ty::Nil),
+        _ => None,
+    }
+}
+
+/// The shape that a turn starts with (`tb.start_of`).
+pub fn start_of(c: &Code, f: &Frame) -> Shape
+    ensures { result ≡ tb.start_of c.now f.now }
+{
+    let mut slots: Vec<Option<Ty>> = Vec::new();
+    for v in &f.slots {
+        slots.push(type_of(v));
+    }
+    Shape { slots, values: blank(c.code.len()) }
+}
+
+/// Whether `v` has type `t` (`te.is_a`).
+fn is_a(t: &Ty, v: &Value) -> bool
+    ensures { result ≡ te.is_a t.now v.now }
+{
+    match (t, v) {
+        (Ty::I64, Value::Int(_)) => true,
+        (Ty::Truth, Value::Bool(_)) => true,
+        (Ty::Nil, Value::Nothing) => true,
+        (Ty::Fn(d, n), Value::Function(e, m)) => *d == *e && same_bytes(n, m),
+        _ => false,
+    }
+}
+
+fn holds_one(t: &Option<Ty>, v: &Option<Value>) -> bool
+    ensures { result ≡ tb.holds_one t.now v.now }
+{
+    match t {
+        None => true,
+        Some(t) => match v {
+            Some(v) => is_a(t, v),
+            None => false,
+        },
+    }
+}
+
+/// Whether the values have the types said of them (`te.holds_b`).
+pub fn holds(ts: &[Option<Ty>], vs: &[Option<Value>]) -> bool
+    ensures { result ≡ te.holds_b ts.now vs.now }
+{
+    if ts.len() != vs.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < ts.len() {
+        if !holds_one(&ts[k], &vs[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+// ---- Where a turn begins
+
+fn not_own(x: &Operand) -> bool
+    ensures { result ≡ tb.not_own x.now }
+{
+    match x {
+        Operand::Global(_, n) => op_of(n) == 0,
+        _ => false,
+    }
+}
+
+fn may_write(code: &[XStmt], x: &Operand) -> bool
+    ensures { result ≡ tb.may_write code.now x.now }
+{
+    match x {
+        Operand::Ssa(i) => {
+            let k = index(*i);
+            if k < code.len() {
+                match &code[k] {
+                    XStmt::Julia(Stmt::Atom(y)) => not_own(y),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => not_own(x),
+    }
+}
+
+/// Whether the code calls a function that isn't an operation of the machine's own (`tb.calls_out`).
+fn calls_out(code: &[XStmt]) -> bool
+    ensures { result ≡ tb.calls_out code.now code.now }
+{
+    for x in code {
+        let XStmt::Julia(st) = x;
+        if let Some((g, _, _)) = call_in(st) {
+            if may_write(code, g) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Marks `j` if a jump to it from statement `i` goes back.
+fn mark(out: &mut Vec<bool>, j: usize, i: usize)
+    ensures { out.new ≡ tb.mark j i out.old }
+{
+    if j <= i && j < out.len() {
+        out[j] = true;
+    }
+}
+
+fn mark_from(out: &mut Vec<bool>, st: &Stmt, i: usize)
+    ensures { out.new ≡ tb.mark_from st.now i out.old }
+{
+    match st {
+        Stmt::Goto(j) => mark(out, *j, i),
+        Stmt::GotoIfNot(_, j) => mark(out, *j, i),
+        _ => {}
+    }
+}
+
+/// For each statement whether a loop's turn begins there (`tb.heads`).
+pub fn heads(c: &Code) -> Vec<bool>
+    ensures { result ≡ tb.heads c.now }
+{
+    let mut out: Vec<bool> = Vec::new();
+    if !small(c) || !calls_out(&c.code) {
+        return out;
+    }
+    let code: &[XStmt] = &c.code;
+    while out.len() <= code.len() {
+        out.push(false);
+    }
+    let mut k: usize = 0;
+    while k < code.len() {
+        let XStmt::Julia(st) = &code[k];
+        mark_from(&mut out, st, k + 1);
+        k += 1;
+    }
+    out
+}

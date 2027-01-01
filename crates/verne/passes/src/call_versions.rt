@@ -1,0 +1,326 @@
+//! The versions with a call written out (`lemmas/Table.antt`), for eval's run with versions (`eval::versions`). Where a loop's
+//! turn begins, the check looks for a call that the pass can write out, by the types that the frame holds and the functions that the names
+//! hold, and asks dispatch for the callee. `lemmas/Table.antt` proves what a run with them does: what it does without, or it's out
+//! of fuel and told the beginning.
+//!
+//! A version is made the first time that it is entered, and kept as long as the table is. Nothing is written down about a program but
+//! where its loops begin, so an empty table is good for any program.
+
+use core::marker::Model;
+use base::values::Value;
+use crate::defined::index;
+use crate::find_call::{call_in, gather, Callee};
+use crate::find_site::{find, CallsOf, Spot};
+use crate::kept_calls::{all_one, rows_of, Row};
+use crate::tested::{heads, held, holds, names_hold, names_read, one_answer, one_entry, small, start_of, their_names, Program};
+use crate::typed::{nil_shape, shape_at, Held, Ty};
+use crate::write_out::{low_code, write_out};
+use eval::code::Code;
+use eval::eval_ir::{Frame, State};
+use eval::process::Process;
+use eval::versions::Versions;
+use ir::Stmt;
+use xir::{Facts, XCode, XStmt};
+
+ghost { use Rattle.passes.specs.Lemmas.PlainCheck as pc };
+ghost { use Rattle.passes.specs.Lemmas.Table as tb };
+ghost { use Rattle.passes.specs.Lemmas.TableHeld as th };
+ghost { use Rattle.passes.specs.Lemmas.Typed as ty };
+ghost { use Rattle.passes.specs.Lemmas.WriteOut as wo };
+ghost { use Rattle.eval.specs.Code as co };
+ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { from Prim.Native.Nat use ◌<◌, ◌*◌, ◌^◌, ◌≤◌ };
+ghost { from native.List use get_elem?, get_or, length, replicate };
+ghost { from std.Bool use true, false };
+ghost { from std.List use List, [], ◌++◌, map };
+ghost { from std.Option use none, some };
+ghost { from std.Path use ◌≡◌ };
+
+/// At one state in so many the check is made (`th.EVERY`).
+const EVERY: u64 = 4093;
+/// How often the types of a body are gone through (`th.ROUNDS`).
+const ROUNDS: usize = 4;
+
+/// How much more fuel a version gets (`th.ROOM`).
+const ROOM: usize = 64;
+
+// ---- Versions
+
+fn no_code() -> Code
+    ensures { result ≡ tb.no_code }
+{
+    XCode { code: Vec::new(), slotnames: Vec::new(), nargs: 0, isva: false, site: None, facts: Facts::none() }
+}
+
+/// Whether the pass takes the two bodies (`tb.low_both`).
+fn low_both(c: &Code, e: &Code) -> bool
+    ensures { result ≡ tb.low_both c.now e.now }
+{
+    small(c) && small(e) && low_code(&c.code) && low_code(&e.code)
+}
+
+/// `e` in place of the call at statement `at` of `c` (`tb.written`).
+fn written(c: &Code, at: usize, e: &Code) -> Code
+    requires low_at { at < 256 }
+    ensures { result ≡ tb.written (some c.now) at (some e.now) }
+{
+    if !low_both(c, e) || at == 0 || at > c.code.len() {
+        return no_code();
+    }
+    let XStmt::Julia(st) = &c.code[at - 1];
+    match call_in(st) {
+        None => no_code(),
+        Some((g, args, s)) => write_out(c, at, g, args, s, e),
+    }
+}
+
+/// Version `i` of these bodies (`tb.version_`).
+fn version(bs: &[Code], i: usize) -> Code
+    ensures { result ≡ tb.version_ bs.now i }
+{
+    let n = i / 1048576;
+    let b = n / 256;
+    let k = i % 1048576;
+    if b < bs.len() && k < bs.len() {
+        written(&bs[b], n % 256, &bs[k])
+    } else {
+        no_code()
+    }
+}
+
+// ---- The check
+
+/// How many statements `code` comes to when it is written out (`th.grown`).
+fn grown(code: &[XStmt]) -> usize
+    requires { length code.now < 65536 }
+    ensures { result ≡ th.grown code.now }
+    ensures few { result < 131072 }
+{
+    let mut n: usize = 0;
+    for x in code {
+        let XStmt::Julia(st) = x;
+        n += match st {
+            Stmt::Ret(_) => 2,
+            _ => 1,
+        };
+    }
+    n
+}
+
+/// The functions that the names of `c` hold, and those of the callees that are seen with them (`th.plain_names`).
+fn names_of(bs: &[Code], c: &Code, p: &Process, f: &Frame) -> Vec<Held>
+    requires low_c { length c.now.code < 65536 }
+    ensures { result ≡ th.plain_names th.ROUNDS bs.now c.now p.now f.now.at f.now }
+{
+    let mut read: Vec<Vec<u8>> = Vec::new();
+    names_read(&c.code, &mut read);
+    let mut names: Vec<Held> = Vec::new();
+    held(p, f.at, &read, &mut names);
+    let who = Program { bodies: bs, process: p, world: f.at };
+    let theirs = their_names(&names, ROUNDS, &who, c, start_of(c, f));
+    held(p, f.at, &theirs, &mut names);
+    names
+}
+
+/// Whether the place is one that the machine's numbers hold (`pc.plain_sized`).
+fn sized(bs: &[Code], lim: usize, c: &Code, s: &State, q: &Spot) -> bool
+    ensures { result ≡ pc.plain_sized th.ROUNDS th.ROOM bs.now lim c.now s.now q.now }
+{
+    let nil = nil_shape();
+    let sh = shape_at(&q.cs, s.pc, &nil);
+    small(c)
+        && small(q.callee)
+        && 0 < s.pc
+        && s.pc <= c.code.len()
+        && sh.slots.len() == c.slotnames.len()
+        && sh.values.len() == c.code.len()
+        && q.args.len() < ROOM
+        && q.args.len() + q.callee.code.len() + 2 <= ROOM
+        && q.at < 256
+        && q.ke < 1048577
+        && bs.len() < 1073741824
+        && low_both(c, q.callee)
+}
+
+/// Whether the frame fits the shape of the loop's head, and nothing is open (`pc.plain_fits`).
+fn fits(bs: &[Code], lim: usize, c: &Code, s: &State, q: &Spot) -> bool
+    ensures { result ≡ pc.plain_fits th.ROUNDS th.ROOM bs.now lim c.now s.now q.now }
+{
+    let nil = nil_shape();
+    let sh = shape_at(&q.cs, s.pc, &nil);
+    s.pending.is_none()
+        && s.m.flight.len() == 0
+        && s.m.frame.handlers.len() == 0
+        && s.callers.len() < lim
+        && s.fuel < 288230376151711744
+        && holds(&sh.slots, &s.m.frame.slots)
+        && holds(&sh.values, &s.m.frame.values)
+}
+
+/// Whether the names hold their functions, and dispatch gives the callee and each one that is still called (`pc.plain_tested`).
+fn tested(bs: &[Code], lim: usize, c: &Code, s: &State, names: &[Held], rows: &[Row], q: &Spot) -> bool
+    requires callees { rows.now ≡ tb.all_rows th.ROUNDS th.ROOM bs.now c.now s.now }
+    requires names { names.now ≡ tb.all_names th.ROUNDS th.ROOM bs.now c.now s.now }
+    ensures { result ≡ pc.plain_tested th.ROUNDS th.ROOM bs.now lim c.now s.now q.now }
+{
+    let p = &s.m.process;
+    let w = s.m.frame.at;
+    let j = match one_entry(p, w, q.f.num, &q.f.own, &q.tys) {
+        Some(j) => j,
+        None => 0,
+    };
+    names_hold(p, w, names) && one_answer(p, w, j, &q.f, &q.tys, q.ke) && all_one(p, w, rows)
+}
+
+/// Where the run goes on from `s`, at the beginning of a loop's turn in body `c` (`pc.entry_at`): the callee's body, the call's
+/// statement, and how many names and values the version has more.
+fn entry(bs: &[Code], lim: usize, c: &Code, s: &State) -> Option<(usize, usize, usize, usize)>
+    requires low_c { length c.now.code < 65536 }
+    ensures { result ≡ pc.entry_at th.ROUNDS th.ROOM bs.now lim c.now s.now (pc.plain_look th.ROUNDS th.ROOM bs.now c.now s.now) }
+    ensures low {
+        elim result [
+          | None ↦ ⊤
+          | Some g ↦ (g.0 < 1048577) × (g.1 < 256) × (g.2 < 65536) × (length bs.now < 1073741824) × (th.ROOM * s.now.fuel < 2 ^ 64) ]
+    }
+{
+    let f = &s.m.frame;
+    let names = names_of(bs, c, &s.m.process, f);
+    let who = Program { bodies: bs, process: &s.m.process, world: f.at };
+    let cs = gather(&names, ROUNDS, &CallsOf { names: &names, rounds: ROUNDS, bodies: &who }, c, start_of(c, f));
+    let rows = rows_of(&names, ROUNDS, &who, c, &cs);
+    let Some(q) = find(&names, &rows, ROUNDS, &who, c, &cs) else {
+        return None
+    };
+    if sized(bs, lim, c, s, &q) && fits(bs, lim, c, s, &q) && tested(bs, lim, c, s, &names, &rows, &q) {
+        Some((q.ke, q.at, q.callee.slotnames.len(), q.args.len() + grown(&q.callee.code)))
+    } else {
+        None
+    }
+}
+
+/// `n` empty places more.
+fn widen(xs: &mut Vec<Option<Value>>, n: usize)
+    ensures { xs.new ≡ xs.old ++ replicate n none }
+{
+    let mut k: usize = 0;
+    while k < n {
+        xs.push(None);
+        k += 1;
+    }
+}
+
+/// Goes over to the version (`pc.go_to`), where the program has `n` bodies.
+fn go(s: &mut State, n: usize, g: (usize, usize, usize, usize))
+    requires low { (g.0 < 1048577) × (g.1 < 256) × (n < 1073741824) × (th.ROOM * s.old.fuel < 2 ^ 64) × (s.old.code ≤ n) }
+    requires nothing { s.old.pending ≡ none }
+    ensures { (bs : List co.Code) → length bs ≡ n → s.new ≡ pc.go_to th.ROOM bs s.old g }
+{
+    let (ke, at, names, values) = g;
+    let i = index(at);
+    let own = if i < s.m.frame.values.len() { s.m.frame.values[i].clone() } else { None };
+    widen(&mut s.m.frame.slots, index(names));
+    s.m.frame.slots.push(own);
+    widen(&mut s.m.frame.values, values);
+    s.code = n + ((index(s.code) * 256 + at) * 1048576 + index(ke)) + 1;
+    s.fuel = ROOM as u64 * s.fuel;
+}
+
+// ---- The table
+
+/// Where the loops of the bodies begin, as far as they were looked at, and the versions made so far, with their numbers.
+#[derive(Drop)]
+pub struct CallVersions {
+    heads: Vec<Option<Vec<bool>>>,
+    made: Vec<(usize, Box<Code>)>,
+    /// How often a version was entered, for tests and measurements: nothing is decided by it.
+    pub entered: u64,
+}
+
+impl CallVersions {
+    /// The table with nothing made: it is good for any program.
+    pub fn new() -> CallVersions
+        ensures { result.heads ≡ [] }
+        ensures none_made { result.made ≡ [] }
+        ensures fits { (cs : List co.Code) → th.Heads result.heads cs × th.Made result.made cs }
+    {
+        CallVersions { heads: Vec::new(), made: Vec::new(), entered: 0 }
+    }
+
+    /// Whether a loop's turn begins at statement `pc` of body `j`.
+    fn begins(&mut self, bodies: &[Code], j: usize, pc: usize) -> bool
+        requires { th.Heads self.old.heads bodies.now }
+        requires within { j < length bodies.now }
+        ensures { th.Heads self.new.heads bodies.now }
+        ensures same { self.new.made ≡ self.old.made }
+        ensures there { (c : co.Code) → get_elem? bodies.now j ≡ some c → result ≡ tb.starts c pc }
+    {
+        while self.heads.len() <= j {
+            self.heads.push(None);
+        }
+        if self.heads[j].is_none() {
+            self.heads[j] = Some(heads(&bodies[j]));
+        }
+        match &self.heads[j] {
+            Some(h) => pc < h.len() && h[pc],
+            None => false,
+        }
+    }
+
+    /// Version `i`, if it is made.
+    fn at(&self, i: usize) -> Option<&Code>
+        ensures { th.look_up self.now.made i ≡ elim result [ | None ↦ none | Some r ↦ some r.now ] }
+    {
+        for a in &self.made {
+            if a.0 == i {
+                return Some(&*a.1);
+            }
+        }
+        None
+    }
+}
+
+impl Versions for CallVersions {
+    ghost codes = { λ bs. tb.codes_of (spec.prog_bodies bs) };
+
+    ghost ask = { λ bs lim. th.call_ask bs lim };
+
+    ghost size = { λ bs lim. tb.table_size th.ROUNDS th.ROOM (spec.prog_bodies bs) lim };
+
+    ghost fit = { λ t bs. th.Heads t.heads (spec.prog_bodies bs) × th.Made t.made (spec.prog_bodies bs) };
+
+    ghost got = { λ t i. th.look_up t.made i };
+
+    fn enter(&mut self, lim: usize, bodies: &Option<Vec<Code>>, s: &mut State) {
+        // Asked before every turn, so what most turns fail comes first.
+        if s.fuel % EVERY != 0 {
+            return;
+        }
+        if let Some(bs) = bodies {
+            if s.code != 0 && s.code <= bs.len() {
+                let j = s.code - 1;
+                if self.begins(bs, j, s.pc) {
+                    if let Some(g) = entry(bs, lim, &bs[j], s) {
+                        go(s, bs.len(), g);
+                        self.entered = self.entered.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn make(&mut self, bodies: &Option<Vec<Code>>, i: usize) {
+        if self.at(i).is_some() {
+            return;
+        }
+        if let Some(bs) = bodies {
+            if i / 268435456 < bs.len() {
+                let c = version(bs, i);
+                self.made.push((i, Box::new(c)));
+            }
+        }
+    }
+
+    fn code(&self, i: usize) -> Option<&Code> {
+        self.at(i)
+    }
+}

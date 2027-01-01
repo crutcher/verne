@@ -1,0 +1,245 @@
+//! The callees that a version goes on calling, as they are found and checked (`lemmas/KeptCalls.antt`, and `rows_from` in
+//! `lemmas/Table.antt`). Each call of a body that the pass knows by itself gives a row: the callee, its types, its body with the shapes of
+//! its statements, and the entry of the method table that the call runs.
+
+use core::marker::Model;
+use base::values::same_bytes;
+use crate::find_call::{call_in, entry_shape, gather, named_of, ret_ty, Callee, NoCalls};
+use crate::find_site::{callee_at, Bodies};
+use crate::tested::{one_answer, one_entry, Program};
+use crate::typed::{arg_tys, copy_ty, eq_ty, less_shape, nil_shape, out, put_slot, put_value, shape_at, Held, Rules, Shape, Ty};
+use eval::code::Code;
+use eval::process::Process;
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::XStmt;
+
+ghost { use Rattle.passes.specs.Lemmas.FindCall as fc };
+ghost { use Rattle.passes.specs.Lemmas.KeptCalls as kc };
+ghost { use Rattle.passes.specs.Lemmas.PlainCheck as pc };
+ghost { use Rattle.passes.specs.Lemmas.Renamed as rn };
+ghost { use Rattle.passes.specs.Lemmas.Table as tb };
+ghost { use Rattle.passes.specs.Lemmas.Typed as ty };
+ghost { use Rattle.eval.specs.Code as co };
+ghost { use Rattle.xir.specs as xs };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from native.List use get_or, length };
+ghost { from std.List use List, [], ◌∷◌, ◌++◌, map };
+ghost { from std.Option use none, some };
+
+/// A callee, with the entry of the method table that a call of it runs (`kc.Mate`).
+#[derive(Drop)]
+pub struct Row<'a> {
+    pub entry: usize,
+    pub f: Callee,
+    pub tys: Vec<Ty>,
+    pub rt: Ty,
+    pub ke: usize,
+    pub code: &'a Code,
+    pub shapes: Vec<Shape>,
+}
+
+impl<'a> Model for Row<'a> {
+    ghost Value = { ℕ × kc.Mate };
+    ghost Row = {
+        λ entry f tys rt ke code shapes.
+          (entry, record { home = f.0; name = f.1; decl = f.2; tys = tys; rt = rt; ke = ke; code = code.now; shapes = shapes })
+    };
+}
+
+// ---- The check of a body whose calls may be kept
+
+/// Whether two lists of types are the same (`kc.same_tys`).
+fn same_tys(a: &[Ty], b: &[Ty]) -> bool
+    ensures { result ≡ kc.same_tys a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < a.len() {
+        if !eq_ty(&a[k], &b[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The callee of a call of `x` with `args` (`kc.find_mate`).
+fn find_mate<'a, 'b>(rows: &'b [Row<'a>], sh: &Shape, x: &Operand, args: &[Operand]) -> Option<&'b Row<'a>>
+    ensures { kc.find_mate (map (λ r. r.1) rows.now) sh.now x.now args.now ≡ elim result [ | None ↦ none | Some r ↦ some r.now.1 ] }
+{
+    let Some(tys) = arg_tys(sh, args) else {
+        return None
+    };
+    let mut k: usize = 0;
+    while k < rows.len() {
+        let r = &rows[k];
+        if callee_at(sh, &r.f, x) && same_tys(&tys, &r.tys) {
+            return Some(r);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// What a statement leaves that calls one of them (`fc.keeps_out`).
+fn keeps_out(rows: &[Row], sh: &Shape, i: usize, st: &Stmt) -> Option<Shape>
+    ensures { result ≡ fc.keeps_out (map (λ r. r.1) rows.now) sh.now i st.now }
+{
+    match st {
+        Stmt::Call(xs) => {
+            let (x, args) = xs.split_first()?;
+            let d = find_mate(rows, sh, x, args)?;
+            put_value(sh, i, Some(copy_ty(&d.rt)))
+        }
+        Stmt::Assign(Target::ToSlot(s), Rhs::Call(xs)) => {
+            if *s < 2 {
+                return None;
+            }
+            let (x, args) = xs.split_first()?;
+            let d = find_mate(rows, sh, x, args)?;
+            put_slot(sh, *s - 1, Some(copy_ty(&d.rt)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a call is one that the machine doesn't treat apart (`rn.easy_call`).
+fn easy_call(xs: &[Operand]) -> bool
+    ensures { result ≡ rn.easy_call xs.now }
+{
+    match xs.split_first() {
+        None => false,
+        Some((f, args)) => match f {
+            Operand::Global(Module::Core, n) => !lexer::scan::same(n, b"kwcall") && !lexer::scan::same(n, b"_apply_iterate"),
+            Operand::Global(Module::Base, n) => !(lexer::scan::same(n, b"rethrow") && args.len() == 0),
+            _ => true,
+        },
+    }
+}
+
+/// Whether statement `i` calls one of them, and the way on from it keeps what is known there (`kc.kept_ok`).
+fn kept_ok(rules: &Rules, rows: &[Row], i: usize, st: &Stmt) -> bool
+    requires { rules.now.nil.now ≡ ty.nil_shape }
+    requires low { i < 4294967296 }
+    ensures { result ≡ kc.kept_ok rules.now.names.now (map (λ r. r.1) rows.now) rules.now.forward rules.now.want rules.now.shapes.now rules.now.slots rules.now.values i (xs.julia st.now) }
+{
+    let sh = rules.at(i);
+    if !rules.sized(sh) {
+        return false;
+    }
+    let easy = match st {
+        Stmt::Call(xs) => easy_call(xs),
+        Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs)) => easy_call(xs),
+        _ => false,
+    };
+    if !easy {
+        return false;
+    }
+    match keeps_out(rows, sh, i, st) {
+        None => false,
+        Some(after) => rules.lands(i, &after, i + 1),
+    }
+}
+
+/// Whether every statement but `skip` is one that the pass knows or calls one of them (`kc.all_either`).
+pub fn all_either(rules: &Rules, rows: &[Row], skip: usize, code: &[XStmt]) -> bool
+    requires { rules.now.nil.now ≡ ty.nil_shape }
+    requires low { length code.now < 65536 }
+    ensures { result ≡ kc.all_either rules.now.names.now (map (λ r. r.1) rows.now) rules.now.forward rules.now.want rules.now.shapes.now rules.now.slots rules.now.values skip 1 code.now }
+{
+    let mut k: usize = 0;
+    while k < code.len() {
+        let XStmt::Julia(st) = &code[k];
+        if k + 1 != skip && !rules.ok_stmt(k + 1, st) && !kept_ok(rules, rows, k + 1, st) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether the body of one of them is in the class, with the same callees known (`kc.mate_ok`).
+fn mate_ok(names: &[Held], rows: &[Row], d: &Row) -> bool
+    requires low { length (kc.Mate.code d.now.1).code < 65536 }
+    ensures { result ≡ kc.mate_ok names.now (map (λ r. r.1) rows.now) d.now.1 }
+{
+    let nil = nil_shape();
+    let e = d.code;
+    let rules = Rules { names, forward: false, want: Some(copy_ty(&d.rt)), shapes: &d.shapes, slots: e.slotnames.len(), values: e.code.len(), nil: &nil };
+    all_either(&rules, rows, 0, &e.code) && less_shape(rules.at(1), &entry_shape(e, &d.tys)) && 0 < e.code.len()
+}
+
+/// Whether that holds for each of them (`kc.mates_ok`).
+pub fn mates_ok(names: &[Held], rows: &[Row]) -> bool
+    requires low { tb.low_rows rows.now }
+    ensures { result ≡ kc.mates_ok names.now (map (λ r. r.1) rows.now) (map (λ r. r.1) rows.now) }
+{
+    let mut k: usize = 0;
+    while k < rows.len() {
+        if !mate_ok(names, rows, &rows[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+// ---- The callees of a body
+
+/// The row of one call, if its callee is in the class by itself (`tb.row_in`).
+fn row_at<'a>(names: &[Held], rounds: usize, bodies: &'a Program<'a>, sh: &Shape, i: usize, st: &Stmt) -> Option<Row<'a>>
+    ensures { tb.row_in names.now rounds bodies.now.bodies.now bodies.now.process.now bodies.now.world sh.now i st.now ≡ elim result [ | None ↦ [] | Some r ↦ r ∷ [] ] }
+    ensures low { tb.low_rows (elim result [ | None ↦ [] | Some r ↦ r ∷ [] ]) }
+{
+    if out(names, sh, i, st).is_some() {
+        return None;
+    }
+    let (g, args, _) = call_in(st)?;
+    let f = named_of(names, sh, g)?;
+    let tys = arg_tys(sh, args)?;
+    let (ke, e) = bodies.who(&f, &tys)?;
+    let shapes = gather(names, rounds, &NoCalls, e, entry_shape(e, &tys));
+    let rt = ret_ty(&shapes, &e.code)?;
+    let entry = match one_entry(bodies.process, bodies.world, f.num, &f.own, &tys) {
+        Some(j) => j,
+        None => 0,
+    };
+    Some(Row { entry, f, tys, rt, ke, code: e, shapes })
+}
+
+/// The callees of the calls of `c`, whose statements are reached with `cs` (`tb.rows_from`).
+pub fn rows_of<'a>(names: &[Held], rounds: usize, bodies: &'a Program<'a>, c: &Code, cs: &[Shape]) -> Vec<Row<'a>>
+    requires low_c { length c.now.code < 65536 }
+    ensures { result ≡ tb.rows_from names.now rounds bodies.now.bodies.now bodies.now.process.now bodies.now.world cs.now 1 c.now.code }
+    ensures low { tb.low_rows result }
+{
+    let nil = nil_shape();
+    let code: &[XStmt] = &c.code;
+    let mut rows: Vec<Row<'a>> = Vec::new();
+    let mut k: usize = 0;
+    while k < code.len() {
+        let XStmt::Julia(st) = &code[k];
+        if let Some(r) = row_at(names, rounds, bodies, shape_at(cs, k + 1, &nil), k + 1, st) {
+            rows.push(r);
+        }
+        k += 1;
+    }
+    rows
+}
+
+/// Whether the process answers for each of them (`pc.all_one`).
+pub fn all_one(p: &Process, w: u64, rows: &[Row]) -> bool
+    ensures { result ≡ pc.all_one p.now w rows.now }
+{
+    let mut k: usize = 0;
+    while k < rows.len() {
+        let r = &rows[k];
+        if !one_answer(p, w, r.entry, &r.f, &r.tys, r.ke) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}

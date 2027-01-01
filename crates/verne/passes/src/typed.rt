@@ -1,0 +1,523 @@
+//! What is known of a frame at each statement of a body (`lemmas/Typed.antt`): a type for some slots and values. The pass that
+//! writes a call out (`calls.rt`) needs it for the caller and the callee, and this is its check of one statement and of a body.
+
+use core::marker::Model;
+use base::values::{same_bytes, Value};
+use crate::defined::index;
+use eval::code::Code;
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::XStmt;
+
+ghost { use Rattle.passes.specs.Lemmas.Typed as ty };
+ghost { use Rattle.ir.specs as is };
+ghost { use Rattle.xir.specs as xs };
+ghost { from Prim.Native.Nat use suc, ◌<◌ };
+ghost { from native.List use get_or, length };
+ghost { from std.List use List, [], map };
+ghost { from std.Option use none, some };
+
+/// A type that the pass knows: of an `Int64`, a `Bool`, `nothing`, and of one function, by its declaration and its own name.
+#[derive(Clone, Drop)]
+pub enum Ty {
+    I64,
+    Truth,
+    Nil,
+    Fn(u32, Vec<u8>),
+}
+
+impl Model for Ty {
+    ghost Value = { ty.Ty };
+    ghost I64 = { ty.i64 };
+    ghost Truth = { ty.truth };
+    ghost Nil = { ty.nil };
+    ghost Fn = { ty.fn };
+}
+
+/// What is known of a frame: for each slot and each value a type, or nothing.
+#[derive(Clone, Drop)]
+pub struct Shape {
+    pub slots: Vec<Option<Ty>>,
+    pub values: Vec<Option<Ty>>,
+}
+
+impl Model for Shape {
+    ghost Value = { ty.Shape };
+    ghost Shape = { λ slots values. record { slots = slots; values = values } };
+}
+
+/// A name of `Main` that the code reads, and the function that it holds: its declaration, and its own name.
+#[derive(Clone, Drop)]
+pub struct Held {
+    pub decl: u32,
+    pub read: Vec<u8>,
+    pub own: Vec<u8>,
+}
+
+impl Model for Held {
+    ghost Value = { ℕ × List ℕ × List ℕ };
+    ghost Held = { λ decl read own. (decl, read, own) };
+}
+
+/// The bytes once more.
+pub fn copy_bytes(xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ xs.now }
+{
+    xs.to_vec()
+}
+
+/// The type once more.
+pub fn copy_ty(t: &Ty) -> Ty
+    ensures { result ≡ t.now }
+{
+    match t {
+        Ty::I64 => Ty::I64,
+        Ty::Truth => Ty::Truth,
+        Ty::Nil => Ty::Nil,
+        Ty::Fn(d, n) => Ty::Fn(*d, copy_bytes(n)),
+    }
+}
+
+/// What is known, once more.
+pub fn copy_opt(o: &Option<Ty>) -> Option<Ty>
+    ensures { result ≡ o.now }
+{
+    match o {
+        None => None,
+        Some(t) => Some(copy_ty(t)),
+    }
+}
+
+/// A list of it once more.
+pub fn copy_opts(xs: &[Option<Ty>]) -> Vec<Option<Ty>>
+    ensures { result ≡ xs.now }
+{
+    let mut out: Vec<Option<Ty>> = Vec::new();
+    for x in xs {
+        out.push(copy_opt(x));
+    }
+    out
+}
+
+/// The shape once more.
+pub fn copy_shape(sh: &Shape) -> Shape
+    ensures { result ≡ sh.now }
+{
+    Shape { slots: copy_opts(&sh.slots), values: copy_opts(&sh.values) }
+}
+
+/// Whether two types are the same (`ty.eq_ty`).
+pub fn eq_ty(a: &Ty, b: &Ty) -> bool
+    ensures { result ≡ ty.eq_ty a.now b.now }
+{
+    match (a, b) {
+        (Ty::I64, Ty::I64) => true,
+        (Ty::Truth, Ty::Truth) => true,
+        (Ty::Nil, Ty::Nil) => true,
+        (Ty::Fn(d, n), Ty::Fn(e, m)) => *d == *e && same_bytes(n, m),
+        _ => false,
+    }
+}
+
+/// Whether `o` is the type `t` (`ty.is_ty`).
+pub fn is_ty(t: &Ty, o: &Option<Ty>) -> bool
+    ensures { result ≡ ty.is_ty t.now o.now }
+{
+    match o {
+        None => false,
+        Some(u) => eq_ty(u, t),
+    }
+}
+
+/// An operand's type, where one is known (`ty.ty_of`). Slot 1 has none.
+pub fn ty_of(sh: &Shape, x: &Operand) -> Option<Ty>
+    ensures { result ≡ ty.ty_of sh.now x.now }
+{
+    match x {
+        Operand::Slot(s) => {
+            if *s < 2 || *s - 1 >= sh.slots.len() {
+                None
+            } else {
+                copy_opt(&sh.slots[*s - 1])
+            }
+        }
+        Operand::Ssa(i) => {
+            if *i == 0 || *i - 1 >= sh.values.len() {
+                None
+            } else {
+                copy_opt(&sh.values[*i - 1])
+            }
+        }
+        Operand::Literal(Value::Int(_)) => Some(Ty::I64),
+        Operand::Literal(Value::Bool(_)) => Some(Ty::Truth),
+        Operand::Literal(Value::Nothing) => Some(Ty::Nil),
+        _ => None,
+    }
+}
+
+/// The types of all the operands (`ty.arg_tys`), or none if one has none.
+pub fn arg_tys(sh: &Shape, xs: &[Operand]) -> Option<Vec<Ty>>
+    ensures { result ≡ ty.arg_tys sh.now xs.now }
+{
+    let mut out: Vec<Ty> = Vec::new();
+    for x in xs {
+        match ty_of(sh, x) {
+            None => return None,
+            Some(t) => out.push(t),
+        }
+    }
+    Some(out)
+}
+
+// ---- The operators that the pass knows
+
+/// One of Base's operators on `Int64`s and `Bool`s (`ty.Op`).
+#[derive(Clone, Copy, Drop)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Le,
+    Lt,
+    Eq,
+    Neg,
+    Add3,
+}
+
+impl Model for Op {
+    ghost Value = { ty.Op };
+    ghost Add = { ty.add };
+    ghost Sub = { ty.sub };
+    ghost Mul = { ty.mul };
+    ghost Le = { ty.le };
+    ghost Lt = { ty.lt };
+    ghost Eq = { ty.eq };
+    ghost Neg = { ty.neg };
+    ghost Add3 = { ty.add3 };
+}
+
+/// The operator of this name on arguments of these types (`ty.find_op` over `ty.ops`).
+fn find_op(n: &[u8], tys: &[Ty]) -> Option<Op>
+    ensures { result ≡ ty.find_op ty.ops n.now tys.now }
+{
+    match tys {
+        [Ty::I64, Ty::I64] => match n {
+            b"+" => Some(Op::Add),
+            b"-" => Some(Op::Sub),
+            b"*" => Some(Op::Mul),
+            b"<=" => Some(Op::Le),
+            b"<" => Some(Op::Lt),
+            b"==" => Some(Op::Eq),
+            _ => None,
+        },
+        [Ty::Truth] => match n {
+            b"!" => Some(Op::Neg),
+            _ => None,
+        },
+        [Ty::I64, Ty::I64, Ty::I64] => match n {
+            b"+" => Some(Op::Add3),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The operator that a name of Base's is (`ty.base_op`).
+fn base_op(n: &[u8]) -> Option<Op>
+    ensures { result ≡ ty.base_op n.now }
+{
+    match n {
+        b"+" => Some(Op::Add),
+        b"-" => Some(Op::Sub),
+        b"*" => Some(Op::Mul),
+        b"<=" => Some(Op::Le),
+        b"<" => Some(Op::Lt),
+        b"==" => Some(Op::Eq),
+        b"!" => Some(Op::Neg),
+        _ => None,
+    }
+}
+
+/// What the operator gives (`ty.op_ty`).
+fn op_ty(o: Op) -> Ty
+    ensures { result ≡ ty.op_ty o }
+{
+    match o {
+        Op::Add | Op::Sub | Op::Mul | Op::Add3 => Ty::I64,
+        _ => Ty::Truth,
+    }
+}
+
+/// The declaration of an operator's type (`ty.op_fn`).
+fn op_fn(o: Op) -> u32
+    ensures { result ≡ ty.op_fn o }
+{
+    let k = match o {
+        Op::Add | Op::Add3 => 1,
+        Op::Sub => 2,
+        Op::Mul => 3,
+        Op::Eq => 15,
+        Op::Lt => 16,
+        Op::Le => 17,
+        Op::Neg => 20,
+    };
+    types::builtins::COUNT as u32 + k - 1
+}
+
+/// The type of the function that a name of `Main` holds (`ty.name_ty`).
+pub fn name_ty(names: &[Held], n: &[u8]) -> Option<Ty>
+    ensures { result ≡ ty.name_ty names.now n.now }
+{
+    for h in names {
+        if same_bytes(&h.read, n) {
+            return Some(Ty::Fn(h.decl, copy_bytes(&h.own)));
+        }
+    }
+    None
+}
+
+/// What a statement that only reads `x` gives (`ty.read_ty`).
+fn read_ty(names: &[Held], sh: &Shape, x: &Operand) -> Option<Ty>
+    ensures { result ≡ ty.read_ty names.now sh.now x.now }
+{
+    match x {
+        Operand::Global(Module::Main, n) => name_ty(names, n),
+        Operand::Global(Module::Base, n) => match base_op(n) {
+            None => None,
+            Some(o) => Some(Ty::Fn(op_fn(o), copy_bytes(n))),
+        },
+        _ => ty_of(sh, x),
+    }
+}
+
+/// What a call of an operator gives (`ty.out_call`): named, or a value that is known to be it.
+fn out_call(sh: &Shape, ys: &[Operand]) -> Option<Ty>
+    ensures { result ≡ ty.out_call sh.now ys.now }
+{
+    let (f, xs) = ys.split_first()?;
+    match f {
+        Operand::Global(Module::Base, n) => {
+            let tys = arg_tys(sh, xs)?;
+            Some(op_ty(find_op(n, &tys)?))
+        }
+        Operand::Ssa(_) => match ty_of(sh, f) {
+            Some(Ty::Fn(d, n)) => {
+                let tys = arg_tys(sh, xs)?;
+                let o = find_op(&n, &tys)?;
+                if op_fn(o) == d {
+                    Some(op_ty(o))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The shape with value `i` (from 1) of type `t`.
+pub fn put_value(sh: &Shape, i: usize, t: Option<Ty>) -> Option<Shape>
+    ensures { result ≡ ty.put_value sh.now i t }
+{
+    let t = t?;
+    let mut out = copy_shape(sh);
+    let k = index(i);
+    if k < out.values.len() {
+        out.values[k] = Some(t);
+    }
+    Some(out)
+}
+
+/// The shape with slot `s` (from 0) of type `t`, or of none.
+pub fn put_slot(sh: &Shape, s: usize, t: Option<Ty>) -> Option<Shape>
+    ensures { result ≡ elim t [ | none ↦ ty.put_none sh.now s | some u ↦ ty.put_slot sh.now s (some u) ] }
+{
+    if s >= sh.slots.len() {
+        return None;
+    }
+    let mut out = copy_shape(sh);
+    out.slots[s] = t;
+    Some(out)
+}
+
+/// What statement `i` leaves of a frame that fits `sh` (`ty.out`), or none for one that the pass doesn't know.
+pub fn out(names: &[Held], sh: &Shape, i: usize, st: &Stmt) -> Option<Shape>
+    ensures { result ≡ ty.out names.now sh.now i st.now }
+{
+    match st {
+        Stmt::Call(xs) => put_value(sh, i, out_call(sh, xs)),
+        Stmt::Atom(x) => put_value(sh, i, read_ty(names, sh, x)),
+        Stmt::Newvar(s) => {
+            if *s < 2 {
+                None
+            } else {
+                put_slot(sh, *s - 1, None)
+            }
+        }
+        Stmt::Assign(Target::ToSlot(s), x) => {
+            if *s < 2 {
+                return None;
+            }
+            let t = match x {
+                Rhs::Call(xs) => out_call(sh, xs)?,
+                Rhs::Atom(y) => ty_of(sh, y)?,
+            };
+            put_slot(sh, *s - 1, Some(t))
+        }
+        Stmt::Goto(_) => Some(copy_shape(sh)),
+        Stmt::GotoIfNot(x, _) => {
+            if is_ty(&Ty::Truth, &ty_of(sh, x)) {
+                Some(copy_shape(sh))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+// ---- The check of a body
+
+/// A frame of which nothing is known, without slots and values (`ty.nil_shape`).
+pub fn nil_shape() -> Shape
+    ensures { result ≡ ty.nil_shape }
+{
+    Shape { slots: Vec::new(), values: Vec::new() }
+}
+
+/// The shape at statement `i` (from 1), `nil` if there is none (`ty.shape_at`).
+pub fn shape_at<'a>(shapes: &'a [Shape], i: usize, nil: &'a Shape) -> &'a Shape
+    requires { nil.now ≡ ty.nil_shape }
+    ensures { result.now ≡ ty.shape_at shapes.now i }
+{
+    let k = index(i);
+    if k < shapes.len() {
+        &shapes[k]
+    } else {
+        nil
+    }
+}
+
+/// Whether all that `a` says is said by `b` (`ty.less_said`).
+fn less_said(a: &[Option<Ty>], b: &[Option<Ty>]) -> bool
+    ensures { result ≡ ty.less_said a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < a.len() {
+        let x = &a[k];
+        let y = &b[k];
+        if let Some(t) = x {
+            if !is_ty(t, y) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The same for shapes (`ty.less_shape`).
+pub fn less_shape(a: &Shape, b: &Shape) -> bool
+    ensures { result ≡ ty.less_shape a.now b.now }
+{
+    less_said(&a.slots, &b.slots) && less_said(&a.values, &b.values)
+}
+
+/// A body's shapes, and how its jumps and its returns have to be (`ty.ok_stmt`'s parameters).
+#[derive(Drop)]
+pub struct Rules<'a> {
+    pub names: &'a [Held],
+    /// Only forward.
+    pub forward: bool,
+    /// What a return has to give, if that is asked.
+    pub want: Option<Ty>,
+    pub shapes: &'a [Shape],
+    pub slots: usize,
+    pub values: usize,
+    /// The shape past the list's end.
+    pub nil: &'a Shape,
+}
+
+impl<'a> Rules<'a> {
+    /// The shape at statement `i`.
+    pub fn at(&self, i: usize) -> &Shape
+        requires { self.now.nil.now ≡ ty.nil_shape }
+        ensures { result.now ≡ ty.shape_at self.now.shapes.now i }
+    {
+        shape_at(self.shapes, i, self.nil)
+    }
+
+    /// Whether a shape has the body's size (`ty.sized`).
+    pub fn sized(&self, sh: &Shape) -> bool
+        ensures { result ≡ ty.sized self.now.names.now self.now.forward self.now.want self.now.shapes.now self.now.slots self.now.values sh.now }
+    {
+        sh.slots.len() == self.slots && sh.values.len() == self.values
+    }
+
+    /// Whether the way from `i` to `j`, with `sh`, keeps what is known at `j` (`ty.lands`).
+    pub fn lands(&self, i: usize, sh: &Shape, j: usize) -> bool
+        requires { self.now.nil.now ≡ ty.nil_shape }
+        ensures { result ≡ ty.lands self.now.names.now self.now.forward self.now.want self.now.shapes.now self.now.slots self.now.values i sh.now j }
+    {
+        0 < j && j <= self.values && (!self.forward || i < j) && less_shape(self.at(j), sh)
+    }
+
+    /// Whether a return with this type is right (`ty.ok_ret`).
+    fn ok_ret(&self, t: &Option<Ty>) -> bool
+        ensures { result ≡ ty.ok_ret self.now.want t.now }
+    {
+        match &self.want {
+            None => t.is_some(),
+            Some(r) => is_ty(r, t),
+        }
+    }
+
+    /// Whether statement `i` is one that the pass knows, and each way on from it keeps what is known there (`ty.ok_stmt`).
+    pub fn ok_stmt(&self, i: usize, st: &Stmt) -> bool
+        requires { self.now.nil.now ≡ ty.nil_shape }
+        requires low { i < 4294967296 }
+        ensures { result ≡ ty.ok_stmt self.now.names.now self.now.forward self.now.want self.now.shapes.now self.now.slots self.now.values i (xs.julia st.now) }
+    {
+        let sh = self.at(i);
+        if !self.sized(sh) {
+            return false;
+        }
+        if let Stmt::Ret(x) = st {
+            return self.ok_ret(&ty_of(sh, x));
+        }
+        match out(self.names, sh, i, st) {
+            None => false,
+            Some(after) => match st {
+                Stmt::Goto(l) => self.lands(i, &after, *l),
+                Stmt::GotoIfNot(_, l) => self.lands(i, &after, i + 1) && self.lands(i, &after, *l),
+                _ => self.lands(i, &after, i + 1),
+            },
+        }
+    }
+
+    /// Whether that holds for every statement but `skip` (`ty.all_ok`).
+    pub fn all_ok(&self, skip: usize, code: &[XStmt]) -> bool
+        requires { self.now.nil.now ≡ ty.nil_shape }
+        requires low { length code.now < 65536 }
+        ensures { result ≡ ty.all_ok self.now.names.now self.now.forward self.now.want self.now.shapes.now self.now.slots self.now.values skip 1 code.now }
+    {
+        let mut k: usize = 0;
+        while k < code.len() {
+            let x = &code[k];
+            if k + 1 != skip {
+                match x {
+                    XStmt::Julia(st) => {
+                        if !self.ok_stmt(k + 1, st) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+        true
+    }
+}

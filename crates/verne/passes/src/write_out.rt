@@ -1,0 +1,337 @@
+//! The pass: a call's callee is written into the caller's body (`lemmas/WriteOut.antt`, `write_out`). The call becomes a jump
+//! behind the last statement, where the arguments go into slots of their own and the callee's statements follow, renamed; each
+//! of its returns stores the value and jumps back behind the call.
+
+use crate::defined::index;
+use crate::ints::copy_julia;
+use crate::typed::copy_bytes;
+use eval::code::Code;
+use ir::{copy_names, Operand, Rhs, Stmt, Target};
+use xir::{Facts, XCode, XStmt};
+
+ghost { use Rattle.passes.specs.Lemmas.Renamed as rn };
+ghost { use Rattle.passes.specs.Lemmas.PlainWrite as pw };
+ghost { use Rattle.passes.specs.Lemmas.Table as tb };
+ghost { use Rattle.passes.specs.Lemmas.WriteOut as wo };
+ghost { use Rattle.eval.specs.Code as co };
+ghost { use Rattle.ir.specs as is };
+ghost { use Rattle.xir.specs as xs };
+ghost { from Prim.Native.Nat use suc, ◌<◌, ◌+◌ };
+ghost { from native.List use drop, get_or, length, set };
+ghost { from std.List use List, [], ◌∷◌, ◌++◌, map };
+ghost { from native.Bool use ltb };
+ghost { from std.Option use none, some };
+
+// ---- Places below 2^32
+
+fn low(n: usize) -> bool
+    ensures { result ≡ tb.low n }
+{
+    n < 4294967296
+}
+
+fn low_operand(x: &Operand) -> bool
+    ensures { result ≡ tb.low_operand x.now }
+{
+    match x {
+        Operand::Slot(s) => low(*s),
+        Operand::Ssa(i) => low(*i),
+        _ => true,
+    }
+}
+
+fn low_operands(xs: &[Operand]) -> bool
+    ensures { result ≡ tb.low_operands xs.now }
+{
+    for x in xs {
+        if !low_operand(x) {
+            return false;
+        }
+    }
+    true
+}
+
+fn low_places(st: &Stmt) -> bool
+    ensures { result ≡ tb.low_places st.now }
+{
+    match st {
+        Stmt::Goto(j) => low(*j),
+        Stmt::GotoIfNot(_, j) => low(*j),
+        Stmt::Assign(Target::ToSlot(s), _) => low(*s),
+        Stmt::Newvar(s) => low(*s),
+        _ => true,
+    }
+}
+
+/// Whether what `st` reads is low (`tb.low_operands (operands st)`).
+fn low_reads(st: &Stmt) -> bool
+    ensures { result ≡ tb.low_operands (rn.operands st.now) }
+{
+    match st {
+        Stmt::Call(xs) => low_operands(xs),
+        Stmt::Assign(_, Rhs::Call(xs)) => low_operands(xs),
+        Stmt::Assign(_, Rhs::Atom(x)) => low_operand(x),
+        Stmt::Atom(x) => low_operand(x),
+        Stmt::GotoIfNot(x, _) => low_operand(x),
+        Stmt::Ret(x) => low_operand(x),
+        _ => true,
+    }
+}
+
+/// Whether `st` reads fewer than 65,536 operands.
+fn few(st: &Stmt) -> bool
+    ensures { result ≡ ltb (length (rn.operands st.now)) 65536 }
+{
+    match st {
+        Stmt::Call(xs) => xs.len() < 65536,
+        Stmt::Assign(_, Rhs::Call(xs)) => xs.len() < 65536,
+        _ => true,
+    }
+}
+
+pub fn low_code(code: &[XStmt]) -> bool
+    ensures { result ≡ tb.low_code code.now }
+{
+    for x in code {
+        let XStmt::Julia(st) = x;
+        if !low_places(st) || !few(st) || !low_reads(st) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---- Renaming
+
+/// Entry `i` of a table, 0 past its end.
+fn entry(ts: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or ts.now i 0 }
+{
+    if i < ts.len() {
+        ts[i]
+    } else {
+        0
+    }
+}
+
+/// Where the slots and the statements' values of the caller, or of the callee (`inner`), are in the version (`pw.places_`).
+#[derive(Drop)]
+struct Places<'a> {
+    inner: bool,
+    /// Added to a slot's number, and 1 taken off: the callee's first slot has no place.
+    slots: usize,
+    /// For the callee, where each of its statements begins in the version, from 0, and one more for the end.
+    starts: &'a [usize],
+    /// The statement whose value is in slot `kept`; 0 for none.
+    aside: usize,
+    kept: usize,
+}
+
+impl<'a> Places<'a> {
+    fn slot_of(&self, s: usize) -> usize
+        requires { pw.Room self.now.slots self.now.starts.now }
+        requires low { s < 4294967296 }
+        ensures { result ≡ pw.slot_in self.now.inner self.now.slots s }
+    {
+        if self.inner {
+            self.slots + index(s)
+        } else {
+            s
+        }
+    }
+
+    /// Past the last statement, the numbers go on by one each.
+    fn place_of(&self, q: usize) -> usize
+        requires { pw.Room self.now.slots self.now.starts.now }
+        requires low { q < 4294967296 }
+        ensures { result ≡ pw.stmt_in self.now.inner self.now.starts.now q }
+    {
+        if !self.inner {
+            return q;
+        }
+        let k = index(q);
+        let n = index(self.starts.len());
+        if k <= n {
+            entry(self.starts, k) + 1
+        } else {
+            entry(self.starts, n) + (k - n) + 1
+        }
+    }
+
+    fn operand(&self, x: &Operand) -> Operand
+        requires { pw.Room self.now.slots self.now.starts.now }
+        requires low { tb.low_operand x.now ≡ true }
+        ensures { result ≡ rn.ren (pw.places_ self.now.inner self.now.slots self.now.starts.now self.now.aside self.now.kept) x.now }
+    {
+        match x {
+            Operand::Slot(s) => Operand::Slot(self.slot_of(*s)),
+            Operand::Ssa(i) => {
+                if *i == self.aside {
+                    Operand::Slot(self.kept)
+                } else {
+                    Operand::Ssa(self.place_of(*i))
+                }
+            }
+            _ => x.clone(),
+        }
+    }
+
+    fn operands(&self, xs: &[Operand]) -> Vec<Operand>
+        requires { pw.Room self.now.slots self.now.starts.now }
+        requires low { tb.low_operands xs.now ≡ true }
+        ensures { result ≡ map (rn.ren (pw.places_ self.now.inner self.now.slots self.now.starts.now self.now.aside self.now.kept)) xs.now }
+    {
+        let mut out: Vec<Operand> = Vec::new();
+        for x in xs {
+            out.push(self.operand(x));
+        }
+        out
+    }
+
+    fn stmt(&self, st: &Stmt) -> Stmt
+        requires { pw.Room self.now.slots self.now.starts.now }
+        requires low { tb.low_places st.now ≡ true }
+        requires low_read { tb.low_operands (rn.operands st.now) ≡ true }
+        ensures { result ≡ rn.ren_stmt (pw.places_ self.now.inner self.now.slots self.now.starts.now self.now.aside self.now.kept) st.now }
+    {
+        match st {
+            Stmt::Call(xs) => Stmt::Call(self.operands(xs)),
+            Stmt::Assign(Target::ToSlot(s), Rhs::Call(xs)) => Stmt::Assign(Target::ToSlot(self.slot_of(*s)), Rhs::Call(self.operands(xs))),
+            Stmt::Assign(Target::ToSlot(s), Rhs::Atom(x)) => Stmt::Assign(Target::ToSlot(self.slot_of(*s)), Rhs::Atom(self.operand(x))),
+            Stmt::Atom(x) => Stmt::Atom(self.operand(x)),
+            Stmt::Goto(l) => Stmt::Goto(self.place_of(*l)),
+            Stmt::GotoIfNot(x, l) => Stmt::GotoIfNot(self.operand(x), self.place_of(*l)),
+            Stmt::Ret(x) => Stmt::Ret(self.operand(x)),
+            Stmt::Newvar(s) => Stmt::Newvar(self.slot_of(*s)),
+            _ => copy_julia(st),
+        }
+    }
+}
+
+// ---- The version
+
+/// How many statements `x` of the callee becomes (`wo.width`).
+fn width(x: &XStmt) -> usize
+    ensures { result ≡ wo.width x.now }
+    ensures few { result ≤ 2 }
+{
+    match x {
+        XStmt::Julia(Stmt::Ret(_)) => 2,
+        _ => 1,
+    }
+}
+
+/// Where each of `code`'s statements begins, from `base`, and where the last ends (`pw.starts_`).
+fn starts_of(base: usize, code: &[XStmt]) -> Vec<usize>
+    requires { base + length code.now + length code.now < 4294967296 }
+    ensures { result ≡ pw.starts_ base code.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut at = base;
+    out.push(at);
+    for x in code {
+        at += width(x);
+        out.push(at);
+    }
+    out
+}
+
+/// The caller's statements, renamed (`map (pw.ren_x W)`).
+fn kept_part(w: &Places, code: &[XStmt]) -> Vec<XStmt>
+    requires { pw.Room w.now.slots w.now.starts.now }
+    requires low { tb.low_code code.now ≡ true }
+    ensures { result ≡ map (pw.ren_x (pw.places_ w.now.inner w.now.slots w.now.starts.now w.now.aside w.now.kept)) code.now }
+{
+    let mut out: Vec<XStmt> = Vec::new();
+    for x in code {
+        let XStmt::Julia(st) = x;
+        out.push(XStmt::Julia(w.stmt(st)));
+    }
+    out
+}
+
+/// `code` with a jump to `to` in place of its entry `j`.
+fn jump_at(j: usize, to: usize, code: Vec<XStmt>) -> Vec<XStmt>
+    ensures { result ≡ set code j (xs.julia (is.goto to)) }
+{
+    let mut out = code;
+    if j < out.len() {
+        out[j] = XStmt::Julia(Stmt::Goto(to));
+    }
+    out
+}
+
+/// After `code`, the arguments into slots of their own (`pw.given_`).
+fn given_part(w: &Places, slots: usize, args: &[Operand], code: Vec<XStmt>) -> Vec<XStmt>
+    requires { pw.Room w.now.slots w.now.starts.now }
+    requires low { tb.low_operands args.now ≡ true }
+    requires few { slots + length args.now < 4294967296 }
+    ensures { result ≡ code ++ pw.given_ (pw.places_ w.now.inner w.now.slots w.now.starts.now w.now.aside w.now.kept) slots 0 args.now }
+{
+    let mut out = code;
+    let mut k: usize = 0;
+    for a in args {
+        out.push(XStmt::Julia(Stmt::Assign(Target::ToSlot(slots + k + 1), Rhs::Atom(w.operand(a)))));
+        k += 1;
+    }
+    out
+}
+
+/// After `code`, the callee's statements, renamed, each return a store into slot `into` and a jump behind `at` (`pw.all_`).
+fn written_part(w: &Places, into: usize, at: usize, e: &[XStmt], code: Vec<XStmt>) -> Vec<XStmt>
+    requires { pw.Room w.now.slots w.now.starts.now }
+    requires low { tb.low_code e.now ≡ true }
+    requires low_at { at < 4294967296 }
+    ensures { result ≡ code ++ pw.all_ (pw.places_ w.now.inner w.now.slots w.now.starts.now w.now.aside w.now.kept) into at e.now }
+{
+    let mut out = code;
+    for x in e {
+        let XStmt::Julia(st) = x;
+        match st {
+            Stmt::Ret(y) => {
+                out.push(XStmt::Julia(Stmt::Assign(Target::ToSlot(into), Rhs::Atom(w.operand(y)))));
+                out.push(XStmt::Julia(Stmt::Goto(at + 1)));
+            }
+            _ => out.push(XStmt::Julia(w.stmt(st))),
+        }
+    }
+    out
+}
+
+/// The slots' names: the caller's, the callee's without its first, and one without a name.
+fn names_part(c: &[Vec<u8>], e: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ c.now ++ (drop 1 e.now ++ ([] ∷ [])) }
+{
+    let mut out = copy_names(c);
+    let mut j: usize = 1;
+    while j < e.len() {
+        out.push(copy_bytes(&e[j]));
+        j += 1;
+    }
+    out.push(Vec::new());
+    out
+}
+
+/// `e` written out in `c` for its call at statement `at`, which names `op` and has the arguments `args`, and whose value goes to slot
+/// `target`, or to the statement's own value for 0 (`wo.write_out`).
+pub fn write_out(c: &Code, at: usize, op: &Operand, args: &[Operand], target: usize, e: &Code) -> Code
+    requires low { tb.low_both c.now e.now ≡ true }
+    requires low_args { tb.low_operands args.now ≡ true }
+    requires few { length args.now < 65536 }
+    requires low_at { at < 4294967296 }
+    ensures { result ≡ wo.write_out (record { caller = c.now; at_ = at; args = args.now; op = op.now; target = target; callee = e.now }) }
+{
+    let n = c.code.len();
+    let slots = c.slotnames.len();
+    let spare = slots + e.slotnames.len();
+    let own = target == 0;
+    let into = if own { spare } else { target };
+    let none: Vec<usize> = Vec::new();
+    let caller = Places { inner: false, slots: 0, starts: &none, aside: if own { at } else { 0 }, kept: spare };
+    let starts = starts_of(n + args.len(), &e.code);
+    let callee = Places { inner: true, slots, starts: &starts, aside: 0, kept: 0 };
+    let first = jump_at(index(at), n + 1, kept_part(&caller, &c.code));
+    let second = given_part(&caller, slots, args, first);
+    let code = written_part(&callee, into, at, &e.code, second);
+    XCode { code, slotnames: names_part(&c.slotnames, &e.slotnames), nargs: c.nargs, isva: c.isva, site: None, facts: Facts::none() }
+}

@@ -1,0 +1,302 @@
+//! The pass finds a call that it can write out, by itself (`lemmas/FindCall.antt`): a body's shapes are gathered by running over
+//! it, and a place counts only if each part of the check says yes (`typed.rt`). Nothing is claimed of what is gathered.
+
+use core::marker::Model;
+use base::values::same_bytes;
+use crate::defined::index;
+use crate::typed::{copy_bytes, copy_shape, copy_ty, arg_tys, eq_ty, less_shape, name_ty, nil_shape, out, shape_at, ty_of, Held, Rules, Shape, Ty};
+use eval::code::Code;
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use xir::XStmt;
+
+ghost { use Rattle.passes.specs.Lemmas.FindCall as fc };
+ghost { use Rattle.passes.specs.Lemmas.KeptCalls as kc };
+ghost { use Rattle.passes.specs.Lemmas.Typed as ty };
+ghost { use Rattle.ir.specs as is };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from native.List use get_or, length, replicate };
+ghost { from std.List use List, [], map };
+ghost { from std.Option use none, some };
+
+/// The function that a call names: whether `Main` has to hold it, the name that is read, and the function's declaration and own name.
+#[derive(Clone, Drop)]
+pub struct Callee {
+    pub held: bool,
+    pub read: Vec<u8>,
+    pub num: u32,
+    pub own: Vec<u8>,
+}
+
+impl Model for Callee {
+    ghost Value = { kc.Named };
+    ghost Callee = { λ held read num own. (held, read, record { num = num; own = own }) };
+}
+
+// ---- Shapes, gathered
+
+fn agree(a: &Option<Ty>, b: &Option<Ty>) -> Option<Ty>
+    ensures { result ≡ fc.agree a.now b.now }
+{
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if eq_ty(x, y) {
+                Some(copy_ty(x))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn agree_all(a: &[Option<Ty>], b: &[Option<Ty>]) -> Vec<Option<Ty>>
+    ensures { result ≡ fc.agree_all a.now b.now }
+{
+    let mut out: Vec<Option<Ty>> = Vec::new();
+    let mut k: usize = 0;
+    while k < a.len() && k < b.len() {
+        out.push(agree(&a[k], &b[k]));
+        k += 1;
+    }
+    out
+}
+
+fn meet(a: &Shape, b: &Shape) -> Shape
+    ensures { result ≡ fc.meet a.now b.now }
+{
+    Shape { slots: agree_all(&a.slots, &b.slots), values: agree_all(&a.values, &b.values) }
+}
+
+/// Statement `j` (from 1) is reached with `sh`, too (`fc.reach`).
+fn reach(sh: &Shape, j: usize, r: &mut Vec<Option<Shape>>)
+    ensures { r.new ≡ fc.reach sh.now j r.old }
+{
+    if j == 0 || j > r.len() {
+        return;
+    }
+    let met = match &r[j - 1] {
+        None => copy_shape(sh),
+        Some(old) => meet(old, sh),
+    };
+    r[j - 1] = Some(met);
+}
+
+/// A statement that is a call: what it names, the arguments, and the slot for the value, or 0 (`fc.calls_`).
+pub fn call_in(st: &Stmt) -> Option<(&Operand, &[Operand], usize)>
+    ensures { fc.calls_ st.now ≡ elim result [ | None ↦ none | Some r ↦ some (r.0.now, r.1.now, r.2) ] }
+{
+    match st {
+        Stmt::Call(xs) => match xs.split_first() {
+            Some((g, ys)) => Some((g, ys, 0)),
+            None => None,
+        },
+        Stmt::Assign(Target::ToSlot(s), Rhs::Call(xs)) => {
+            if *s == 0 {
+                return None;
+            }
+            match xs.split_first() {
+                Some((g, ys)) => Some((g, ys, *s)),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The function `t` among the names (`fc.fn_named`).
+fn fn_named(names: &[Held], t: &Option<Ty>) -> Option<Callee>
+    ensures { result ≡ fc.fn_named names.now t.now }
+{
+    if let Some(Ty::Fn(d, n)) = t {
+        for h in names {
+            if h.decl == *d && same_bytes(&h.own, n) {
+                return Some(Callee { held: true, read: copy_bytes(&h.read), num: *d, own: copy_bytes(n) });
+            }
+        }
+    }
+    None
+}
+
+/// The function that `x` is known to be (`fc.named_of`).
+pub fn named_of(names: &[Held], sh: &Shape, x: &Operand) -> Option<Callee>
+    ensures { result ≡ fc.named_of names.now sh.now x.now }
+{
+    match x {
+        Operand::Global(Module::Main, n) => fn_named(names, &name_ty(names, n)),
+        Operand::Global(Module::Base, n) => Some(Callee { held: false, read: copy_bytes(n), num: 0, own: copy_bytes(n) }),
+        _ => fn_named(names, &ty_of(sh, x)),
+    }
+}
+
+/// The type that the first return with a type has (`fc.ret_ty`).
+pub fn ret_ty(shapes: &[Shape], code: &[XStmt]) -> Option<Ty>
+    ensures { result ≡ fc.ret_ty shapes.now 1 code.now }
+{
+    let nil = nil_shape();
+    let mut k: usize = 0;
+    while k < code.len() {
+        if let XStmt::Julia(Stmt::Ret(x)) = &code[k] {
+            let t = ty_of(shape_at(shapes, k + 1, &nil), x);
+            if t.is_some() {
+                return t;
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `n` times nothing.
+pub fn blank(n: usize) -> Vec<Option<Ty>>
+    ensures { result ≡ replicate n none }
+{
+    let mut out: Vec<Option<Ty>> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        out.push(None);
+        k += 1;
+    }
+    out
+}
+
+/// What a body is entered with (`entry_shape`).
+pub fn entry_shape(e: &Code, tys: &[Ty]) -> Shape
+    ensures { result ≡ kc.entry_shape e.now tys.now }
+{
+    let mut slots: Vec<Option<Ty>> = Vec::new();
+    slots.push(None);
+    for t in tys {
+        slots.push(Some(copy_ty(t)));
+    }
+    while slots.len() < e.slotnames.len() {
+        slots.push(None);
+    }
+    Shape { slots, values: blank(e.code.len()) }
+}
+
+// ---- What is known at each statement of a body
+
+/// What a statement leaves that `out` doesn't know: a call of the program's.
+pub trait CallOut {
+    ghost says: { Self → ty.Shape → ℕ → is.Stmt → Option ty.Shape };
+
+    fn call_out(&self, sh: &Shape, i: usize, st: &Stmt) -> Option<Shape>
+        ensures { result ≡ says self.now sh.now i st.now };
+}
+
+/// Such a call isn't known.
+#[derive(Clone, Copy, Drop)]
+pub struct NoCalls;
+
+impl CallOut for NoCalls {
+    ghost says = { λ self sh i st. none };
+
+    fn call_out(&self, sh: &Shape, i: usize, st: &Stmt) -> Option<Shape> {
+        None
+    }
+}
+
+/// What statement `i` leaves of `sh` (`fc.after`).
+fn after<C: CallOut>(names: &[Held], calls: &C, sh: &Shape, i: usize, st: &Stmt) -> Option<Shape>
+    ensures { result ≡ fc.after names.now (C-CallOut.says calls.now) sh.now i st.now }
+{
+    match out(names, sh, i, st) {
+        Some(r) => Some(r),
+        None => calls.call_out(sh, i, st),
+    }
+}
+
+/// Each statement that may come after `i` is reached with `sh`, too (`fc.reach_all` of `ty.nexts`).
+fn reach_nexts(sh: &Shape, i: usize, st: &Stmt, r: &mut Vec<Option<Shape>>)
+    requires { i < 4294967296 }
+    ensures { r.new ≡ fc.reach_all sh.now (ty.nexts i st.now) r.old }
+{
+    match st {
+        Stmt::Goto(l) => reach(sh, *l, r),
+        Stmt::GotoIfNot(_, l) => {
+            reach(sh, i + 1, r);
+            reach(sh, *l, r);
+        }
+        _ => reach(sh, i + 1, r),
+    }
+}
+
+/// Statement `i`'s turn in a run over the body: what it leaves reaches the statements behind it.
+fn one_step<C: CallOut>(names: &[Held], calls: &C, i: usize, st: &Stmt, r: &mut Vec<Option<Shape>>)
+    requires { i < 4294967296 }
+    ensures {
+        r.new ≡ elim (get_or r.old (i - 1) none) [
+          | none ↦ r.old
+          | some sh ↦ elim (fc.after names.now (C-CallOut.says calls.now) sh i st.now) [ | none ↦ r.old | some sh2 ↦ fc.reach_all sh2 (ty.nexts i st.now) r.old ]
+        ]
+    }
+{
+    let k = index(i);
+    if k >= r.len() {
+        return;
+    }
+    let left = match &r[k] {
+        None => None,
+        Some(sh) => after(names, calls, sh, i, st),
+    };
+    if let Some(sh2) = &left {
+        reach_nexts(sh2, i, st, r);
+    }
+}
+
+/// The body run over once (`fc.one_pass`).
+fn one_pass<C: CallOut>(names: &[Held], calls: &C, code: &[XStmt], r: &mut Vec<Option<Shape>>)
+    requires { length code.now < 65536 }
+    ensures { r.new ≡ fc.one_pass names.now (C-CallOut.says calls.now) 1 code.now r.old }
+{
+    let mut k: usize = 0;
+    while k < code.len() {
+        match &code[k] {
+            XStmt::Julia(st) => one_step(names, calls, k + 1, st, r),
+        }
+        k += 1;
+    }
+}
+
+/// `rounds` times (`fc.settle`).
+fn settle<C: CallOut>(names: &[Held], calls: &C, rounds: usize, code: &[XStmt], r: &mut Vec<Option<Shape>>)
+    requires { length code.now < 65536 }
+    ensures { r.new ≡ fc.settle names.now (C-CallOut.says calls.now) rounds code.now r.old }
+{
+    let mut left = rounds;
+    while left > 0 {
+        one_pass(names, calls, code, r);
+        left -= 1;
+    }
+}
+
+/// The shapes reached, and `empty` where a statement isn't reached (`fc.shapes_of`).
+fn shapes_of(empty: &Shape, r: &[Option<Shape>]) -> Vec<Shape>
+    ensures { result ≡ fc.shapes_of empty.now r.now }
+{
+    let mut out: Vec<Shape> = Vec::new();
+    for o in r {
+        match o {
+            None => out.push(copy_shape(empty)),
+            Some(sh) => out.push(copy_shape(sh)),
+        }
+    }
+    out
+}
+
+/// What is known at each statement of `c`, entered with `start` (`fc.gather`).
+pub fn gather<C: CallOut>(names: &[Held], rounds: usize, calls: &C, c: &Code, start: Shape) -> Vec<Shape>
+    requires { length c.now.code < 65536 }
+    ensures { result ≡ fc.gather names.now rounds (C-CallOut.says calls.now) c.now start }
+{
+    let mut r: Vec<Option<Shape>> = Vec::new();
+    r.push(Some(start));
+    let mut k: usize = 1;
+    while k < c.code.len() {
+        r.push(None);
+        k += 1;
+    }
+    settle(names, calls, rounds, &c.code, &mut r);
+    let empty = Shape { slots: blank(c.slotnames.len()), values: blank(c.code.len()) };
+    shapes_of(&empty, &r)
+}
