@@ -738,17 +738,17 @@ fn kw_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
-/// `a.x`'s object and field, when the object is a name (`ds.name_getter`, #740).
-fn name_getter(c: Core) -> Option<(Vec<u8>, Vec<u8>)>
-    ensures { result ≡ ds.name_getter c }
+/// `a.x`'s object and field (`ds.field_getter`, #740).
+fn field_getter(c: Core) -> Option<(Core, Vec<u8>)>
+    ensures { result ≡ ds.field_getter c }
 {
     if let Core::App(p) = c {
         let (f, q) = *p;
         if let (Core::App(p2), Core::Quoted(x)) = (f, q) {
             let (h, a) = *p2;
-            if let (Core::Head(hd), Core::Ref(an)) = (h, a) {
+            if let Core::Head(hd) = h {
                 if same_head(hd, Head::Token(TokenKind::Dot)) {
-                    return Some((an, x));
+                    return Some((a, x));
                 }
             }
         }
@@ -756,7 +756,50 @@ fn name_getter(c: Core) -> Option<(Vec<u8>, Vec<u8>)>
     None
 }
 
-/// `x op= r` as `x = x op r`; `a.x op= r`, for a name `a`, as `a.x = a.x op r` (`ds.field_update`).
+/// Both uses of the field share the saved receiver.
+fn field_access(x: Vec<u8>) -> Core
+    ensures { result ≡ ds.field_access x }
+{
+    let dot = Core::Head(Head::Token(TokenKind::Dot));
+    app(app(dot, Core::SsaRef(b"#i0".to_vec())), Core::Quoted(x))
+}
+
+/// Save the object before reading or writing the field (case 0016).
+fn field_update(n: u64, t: Vec<u8>, c: Core, r: Expr) -> Core
+    ensures { result ≡ ds.field_update t c r (ds.dsg n r) }
+{
+    match field_getter(c) {
+        Some((a, x)) => {
+            let get = field_access(x.clone());
+            let call = op_call(n, t, get, r);
+            let target = field_access(x);
+            let set = app(target, Core::SsaRef(b"#rhs".to_vec()));
+            let body = Core::SsaLet(b"#rhs".to_vec(), Box::new((call, set)));
+            return Core::SsaLet(b"#i0".to_vec(), Box::new((a, body)));
+        }
+        None => Core::Bad,
+    }
+}
+
+/// `x op= r` as `x = x op r`; `a.x op= r` saves `a` for the getter and setter (`ds.field_update`).
+fn named_pair(n: u64, t: Vec<u8>, sp: Span, l: Expr, r: Expr) -> Core
+    ensures { result ≡ ds.shape (ds.dsg n) (a.named t sp) (l ∷ r ∷ []) }
+{
+    match l {
+        Expr::Sym(x, _) => {
+            let call = op_call(n, t, Core::Ref(x.clone()), r);
+            Core::Assign(x, sp, Box::new(call))
+        }
+        other => if doc_root(Head::Ref, &other) {
+            let (_, parts) = spine(other);
+            upd_of(n, t, parts, r)
+        } else {
+            field_update(n, t, dsg(n, other), r)
+        },
+    }
+}
+
+/// An update has exactly two operands.
 fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.shape (ds.dsg n) (a.named t sp) (reverse rev) }
 {
@@ -765,28 +808,8 @@ fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
         return Core::Bad;
     }
     match rest.pop() {
-        Some(Expr::Sym(x, _)) => match rest.pop() {
-            Some(r) => {
-                let call = op_call(n, t, Core::Ref(x.clone()), r);
-                Core::Assign(x, sp, Box::new(call))
-            }
-            None => Core::Bad,
-        },
         Some(l) => match rest.pop() {
-            // `a[i, …] op= r` (#2090, #2457): JuliaLowering's `expand_update_operator`.
-            Some(r) => if doc_root(Head::Ref, &l) {
-                let (_, parts) = spine(l);
-                upd_of(n, t, parts, r)
-            } else { match name_getter(dsg(n, l)) {
-                Some((a, x)) => {
-                    let dot = Core::Head(Head::Token(TokenKind::Dot));
-                    let get = app(app(dot, Core::Ref(a.clone())), Core::Quoted(x.clone()));
-                    let call = op_call(n, t, get, r);
-                    let dot2 = Core::Head(Head::Token(TokenKind::Dot));
-                    setter(app(app(dot2, Core::Ref(a)), Core::Quoted(x)), call)
-                }
-                None => Core::Bad,
-            } },
+            Some(r) => named_pair(n, t, sp, l, r),
             None => Core::Bad,
         },
         None => Core::Bad,
@@ -820,11 +843,11 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                 Some(v) => {
                     // `(; a, b::T) = v` (#3126): property destructuring.
                     if is_props(&l) {
-                        return props_of(n, sp, l, dsg(n, v));
+                        return props_of(n, sp, l, chain_rhs(n, v));
                     }
                     // `x::T = v` (#2351, #2080): `x` declared of type `T`, then assigned.
                     if is_typed_name(&l) {
-                        return typed_assign(n, sp, l, dsg(n, v));
+                        return typed_assign(n, sp, l, chain_rhs(n, v));
                     }
                     // `f(x) = …` (#656), and `f(x)::T = …` (#2085).
                     if is_def_lhs(&l) {
@@ -848,7 +871,7 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                         return chain_of(n, sp, l, v);
                     }
                     let p = dsg(n, l);
-                    let value = dsg(n, v);
+                    let value = chain_rhs(n, v);
                     // `a.x = v` (#740): `setproperty!(a, :x, v)`.
                     if is_getter(&p) {
                         return setter(p, value);
@@ -1082,6 +1105,19 @@ fn set_index(n: u64, a: Expr, rev: Vec<Expr>, w: Core) -> Core
     }
 }
 
+/// The assigned value in a declaration or pattern (case 0010, #3668).
+fn chain_rhs(n: u64, v: Expr) -> Core
+    ensures { result ≡ ds.chain_rhs (ds.dsg n) v }
+{
+    if set_eq(&v) {
+        let (ps, r) = chain_rest(v);
+        let body = chain_sets(n, ps);
+        Core::SsaLet(b"#chain".to_vec(), Box::new((dsg(n, r), body)))
+    } else {
+        dsg(n, v)
+    }
+}
+
 /// An indexed left side's spine, given the latest first, and the value's tree (`ds.set_of`, #2090).
 fn set_of(n: u64, rev: Vec<Expr>, w: Core) -> Core
     ensures { result ≡ ds.set_of (ds.dsg n) (reverse rev) w }
@@ -1117,28 +1153,26 @@ fn stays(c: &Core) -> bool
 }
 
 /// The name the `k`-th part of an update is bound to (`ds.upd_name`).
-fn upd_name(k: u64) -> Vec<u8>
-    ensures { result ≡ ds.upd_name k }
+/// Only splats under their own #arr bind #u. A nested store can use an outer end.
+fn upd_name(scoped: bool, k: u64) -> Vec<u8>
+    ensures { result ≡ ds.upd_name scoped k }
 {
     let mut out: Vec<u8> = Vec::new();
     out.push(35);
-    out.push(117);
+    out.push(if scoped { 117 } else { 105 });
     push_decimal(&mut out, k);
     out
 }
 
-/// What the `k`-th part reads as (`ds.upd_read`): a part that stays, copied; else its name.
-fn upd_read(k: u64, c: &Core) -> Core
-    ensures { result ≡ ds.upd_read k c.now }
+/// A saved operand or an atom that needs no saving (ds.upd_read, case 0016).
+fn upd_read(scoped: bool, k: u64, c: &Core) -> Core
+    ensures { result ≡ ds.upd_read scoped k c.now }
 {
     match c {
-        Core::Ref(x) => Core::Ref(closures::copy_bytes(x)),
         Core::Lit(l) => Core::Lit(ast::copy_lit(l)),
         Core::Quoted(x) => Core::Quoted(closures::copy_bytes(x)),
-        Core::CoreRef(x) => Core::CoreRef(closures::copy_bytes(x)),
-        Core::TopRef(x) => Core::TopRef(closures::copy_bytes(x)),
         Core::SsaRef(x) => Core::SsaRef(closures::copy_bytes(x)),
-        _ => Core::SsaRef(upd_name(k)),
+        _ => Core::SsaRef(upd_name(scoped, k)),
     }
 }
 
@@ -1148,7 +1182,7 @@ fn upd_reads_from(ps: &[Core], i: usize, out: &mut Vec<Core>)
     ensures { out.new ≡ out.old ++ ds.upd_reads i (drop i ps.now) }
 {
     if i < ps.len() {
-        out.push(upd_read(i as u64, &ps[i]));
+        out.push(upd_read(false, i as u64, &ps[i]));
         upd_reads_from(ps, i + 1, out);
     }
 }
@@ -1163,10 +1197,10 @@ fn upd_binds(k: u64, ps: Vec<Core>, body: Core) -> Core
         return body;
     }
     let c = rest.remove(0);
-    if stays(&c) {
+    if atom(&c) {
         upd_binds(k + 1, rest, body)
     } else {
-        Core::SsaLet(upd_name(k), Box::new((c, upd_binds(k + 1, rest, body))))
+        Core::SsaLet(upd_name(false, k), Box::new((c, upd_binds(k + 1, rest, body))))
     }
 }
 
@@ -1237,18 +1271,6 @@ fn index_update(n: u64, t: Vec<u8>, a: Expr, rev: Vec<Expr>, r: Expr) -> Core
     }
 }
 
-/// What the `k`-th index reads as with a splatted index (`ds.atom_read`): an atom, copied; else its name.
-fn atom_read(k: u64, c: &Core) -> Core
-    ensures { result ≡ ds.atom_read k c.now }
-{
-    match c {
-        Core::Lit(l) => Core::Lit(ast::copy_lit(l)),
-        Core::Quoted(x) => Core::Quoted(closures::copy_bytes(x)),
-        Core::SsaRef(x) => Core::SsaRef(closures::copy_bytes(x)),
-        _ => Core::SsaRef(upd_name(k)),
-    }
-}
-
 /// The indices from the `k`-th on, of `m`, each whether it is splatted and its tree, the splatted ones
 /// before read as `ss`, appended, given the latest first (`ds.splat_idx`, #2090).
 fn splat_idx(n: u64, e: bool, k: u64, m: u64, ss: Vec<Core>, rev: Vec<Expr>, out: &mut Vec<(bool, Core)>)
@@ -1264,7 +1286,7 @@ fn splat_idx(n: u64, e: bool, k: u64, m: u64, ss: Vec<Core>, rev: Vec<Expr>, out
             let c = if e { at_end(k, m, &ss, c0) } else { c0 };
             let mut ss2 = ss;
             if s {
-                ss2.push(atom_read(k, &c));
+                ss2.push(upd_read(e, k, &c));
             }
             out.push((s, c));
             splat_idx(n, e, k.saturating_add(1), m, ss2, rest, out);
@@ -1273,8 +1295,8 @@ fn splat_idx(n: u64, e: bool, k: u64, m: u64, ss: Vec<Core>, rev: Vec<Expr>, out
 }
 
 /// The indices from the `k`-th on bound around `body`, the first outermost, but the atoms (`ds.atom_binds`).
-fn atom_binds(k: u64, ps: Vec<(bool, Core)>, body: Core) -> Core
-    ensures { result ≡ ds.atom_binds k ps body }
+fn atom_binds(e: bool, k: u64, ps: Vec<(bool, Core)>, body: Core) -> Core
+    ensures { result ≡ ds.atom_binds e k ps body }
 {
     let mut rest = ps;
     if rest.len() == 0 {
@@ -1282,20 +1304,20 @@ fn atom_binds(k: u64, ps: Vec<(bool, Core)>, body: Core) -> Core
     }
     let (_, c) = rest.remove(0);
     if atom(&c) {
-        atom_binds(k.saturating_add(1), rest, body)
+        atom_binds(e, k.saturating_add(1), rest, body)
     } else {
-        Core::SsaLet(upd_name(k), Box::new((c, atom_binds(k.saturating_add(1), rest, body))))
+        Core::SsaLet(upd_name(e, k), Box::new((c, atom_binds(e, k.saturating_add(1), rest, body))))
     }
 }
 
 /// What the indices from the `i`-th on read as, appended, the first of them the `k`-th (`ds.atom_reads`).
-fn atom_reads_from(ps: &[(bool, Core)], i: usize, k: u64, out: &mut Vec<(bool, Core)>)
+fn atom_reads_from(e: bool, ps: &[(bool, Core)], i: usize, k: u64, out: &mut Vec<(bool, Core)>)
     requires { i ≤ length ps.now }
-    ensures { out.new ≡ out.old ++ ds.atom_reads k (drop i ps.now) }
+    ensures { out.new ≡ out.old ++ ds.atom_reads e k (drop i ps.now) }
 {
     if i < ps.len() {
-        out.push((ps[i].0, atom_read(k, &ps[i].1)));
-        atom_reads_from(ps, i + 1, k.saturating_add(1), out);
+        out.push((ps[i].0, upd_read(e, k, &ps[i].1)));
+        atom_reads_from(e, ps, i + 1, k.saturating_add(1), out);
     }
 }
 
@@ -1323,15 +1345,15 @@ fn apply_iter(f: Core) -> Core
 }
 
 /// The indices bound, then `w` to `#rhs`, then `Base.setindex!` splatted (`ds.splat_set`).
-fn splat_set(a: Core, ps: Vec<(bool, Core)>, w: Core) -> Core
-    ensures { result ≡ ds.splat_set a ps w }
+fn splat_set(e: bool, a: Core, ps: Vec<(bool, Core)>, w: Core) -> Core
+    ensures { result ≡ ds.splat_set e a ps w }
 {
     let mut rs: Vec<(bool, Core)> = Vec::new();
-    atom_reads_from(&ps, 0, 1, &mut rs);
+    atom_reads_from(e, &ps, 0, 1, &mut rs);
     let run = grow(grow(None, a), Core::SsaRef(b"#rhs".to_vec()));
     let call = splat_cores(apply_iter(Core::TopRef(b"setindex!".to_vec())), run, rs);
     let body = Core::SsaLet(b"#rhs".to_vec(), Box::new((w, Core::Seq(Box::new((call, Core::SsaRef(b"#rhs".to_vec())))))));
-    atom_binds(1, ps, body)
+    atom_binds(e, 1, ps, body)
 }
 
 /// `a[i…] = w` with a splatted index, the indices given the latest first (`ds.set_splat`, #2090).
@@ -1343,26 +1365,26 @@ fn set_splat(n: u64, a: Expr, rev: Vec<Expr>, w: Core) -> Core
     if any_end_from(&rev, rev.len()) {
         let arr = dsg(n, a);
         splat_idx(n, true, 1, m, Vec::new(), rev, &mut ps);
-        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, splat_set(Core::SsaRef(b"#arr".to_vec()), ps, w))))
+        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, splat_set(true, Core::SsaRef(b"#arr".to_vec()), ps, w))))
     } else {
         let da = dsg(n, a);
         splat_idx(n, false, 1, m, Vec::new(), rev, &mut ps);
-        splat_set(da, ps, w)
+        splat_set(false, da, ps, w)
     }
 }
 
 /// `a[i…] op r` with a splatted index, its `getindex` splatted, bound to `#rhs`, then `Base.setindex!`
 /// splatted (`ds.upd_splat`).
-fn upd_splat(n: u64, t: Vec<u8>, a: Core, ps: &[(bool, Core)], r: Expr) -> Core
-    ensures { result ≡ ds.upd_splat t a ps.now r (ds.dsg n r) }
+fn upd_splat(n: u64, e: bool, t: Vec<u8>, a: Core, ps: &[(bool, Core)], r: Expr) -> Core
+    ensures { result ≡ ds.upd_splat e t a ps.now r (ds.dsg n r) }
 {
     let mut gs: Vec<(bool, Core)> = Vec::new();
-    atom_reads_from(ps, 0, 1, &mut gs);
+    atom_reads_from(e, ps, 0, 1, &mut gs);
     let mut ss: Vec<(bool, Core)> = Vec::new();
-    atom_reads_from(ps, 0, 1, &mut ss);
-    let get = splat_cores(apply_iter(Core::TopRef(b"getindex".to_vec())), grow(None, upd_read(0, &a)), gs);
+    atom_reads_from(e, ps, 0, 1, &mut ss);
+    let get = splat_cores(apply_iter(Core::TopRef(b"getindex".to_vec())), grow(None, upd_read(false, 0, &a)), gs);
     let call = op_call(n, t, get, r);
-    let run = grow(grow(None, upd_read(0, &a)), Core::SsaRef(b"#rhs".to_vec()));
+    let run = grow(grow(None, upd_read(false, 0, &a)), Core::SsaRef(b"#rhs".to_vec()));
     let set = splat_cores(apply_iter(Core::TopRef(b"setindex!".to_vec())), run, ss);
     Core::SsaLet(b"#rhs".to_vec(), Box::new((call, Core::Seq(Box::new((set, Core::SsaRef(b"#rhs".to_vec())))))))
 }
@@ -1376,15 +1398,15 @@ fn splat_update(n: u64, t: Vec<u8>, a: Expr, rev: Vec<Expr>, r: Expr) -> Core
     if any_end_from(&rev, rev.len()) {
         let arr = dsg(n, a);
         splat_idx(n, true, 1, m, Vec::new(), rev, &mut ps);
-        let body = upd_splat(n, t, Core::SsaRef(b"#arr".to_vec()), &ps, r);
-        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, atom_binds(1, ps, body))))
+        let body = upd_splat(n, true, t, Core::SsaRef(b"#arr".to_vec()), &ps, r);
+        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, atom_binds(true, 1, ps, body))))
     } else {
         let da = dsg(n, a);
         splat_idx(n, false, 1, m, Vec::new(), rev, &mut ps);
-        let body = upd_splat(n, t, upd_read(0, &da), &ps, r);
+        let body = upd_splat(n, false, t, upd_read(false, 0, &da), &ps, r);
         let mut one: Vec<Core> = Vec::new();
         one.push(da);
-        atom_binds(1, ps, upd_binds(0, one, body))
+        upd_binds(0, one, atom_binds(false, 1, ps, body))
     }
 }
 
@@ -1436,16 +1458,6 @@ fn chain_rest(e: Expr) -> (Vec<(Expr, Span)>, Expr)
     }
 }
 
-/// What each left side of a chain is assigned: the name `r`, read again, or `#chain` (`ds.chain_read`).
-fn chain_read(r: &Expr) -> Core
-    ensures { result ≡ ds.chain_read r.now }
-{
-    match r {
-        Expr::Sym(x, _) => Core::Ref(closures::copy_bytes(x)),
-        _ => Core::SsaRef(b"#chain".to_vec()),
-    }
-}
-
 /// One left side of a chain assigned `c` (`ds.chain_one`): a name, field, index or pattern.
 fn chain_one(n: u64, l: Expr, sp: Span, c: Core) -> Core
     ensures { result ≡ ds.chain_one (ds.dsg n) l sp c }
@@ -1468,17 +1480,17 @@ fn chain_one(n: u64, l: Expr, sp: Span, c: Core) -> Core
     }
 }
 
-/// The left sides, the innermost first, each assigned the read of `r`; then that read (`ds.chain_sets`).
-fn chain_sets(n: u64, ps: Vec<(Expr, Span)>, r: &Expr) -> Core
-    ensures { result ≡ ds.chain_sets (ds.dsg n) ps r.now }
+/// The left sides, the innermost first, each assigned the saved value, then that value (`ds.chain_sets`).
+fn chain_sets(n: u64, ps: Vec<(Expr, Span)>) -> Core
+    ensures { result ≡ ds.chain_sets (ds.dsg n) ps }
 {
     let mut rest = ps;
     if rest.len() == 0 {
-        return chain_read(r);
+        return Core::SsaRef(b"#chain".to_vec());
     }
     let (l, sp) = rest.remove(0);
-    let one = chain_one(n, l, sp, chain_read(r));
-    Core::Seq(Box::new((one, chain_sets(n, rest, r))))
+    let one = chain_one(n, l, sp, Core::SsaRef(b"#chain".to_vec()));
+    Core::Seq(Box::new((one, chain_sets(n, rest))))
 }
 
 /// `l = v`, `l` an index and `v` an assignment, or `l` a name and `v` one to an index (#2603), at `sp`
@@ -1488,12 +1500,8 @@ fn chain_of(n: u64, sp: Span, l: Expr, v: Expr) -> Core
 {
     let (mut ps, r) = chain_rest(v);
     ps.push((l, sp));
-    if is_sym(&r) {
-        chain_sets(n, ps, &r)
-    } else {
-        let body = chain_sets(n, ps, &r);
-        Core::SsaLet(b"#chain".to_vec(), Box::new((dsg(n, r), body)))
-    }
+    let body = chain_sets(n, ps);
+    Core::SsaLet(b"#chain".to_vec(), Box::new((dsg(n, r), body)))
 }
 
 /// An indexed left side's spine, given the latest first, updated by `t` with `r` (`ds.upd_of`, #2090).
@@ -1706,7 +1714,7 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                         Expr::Head(hd, sp) => match lhs {
                             Expr::Sym(x, _) => {
                                 if same_head(hd, Head::Token(TokenKind::Eq)) {
-                                    let value = dsg(n, v);
+                                    let value = chain_rhs(n, v);
                                     if placeholder(&x) { return value; }
                                     Core::Seq(Box::new((decl(global, x.clone()), Core::Assign(x, sp, Box::new(value)))))
                                 } else if same_head(hd, Head::Token(TokenKind::ColonColon)) {
@@ -1728,13 +1736,13 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                             other => {
                                 if same_head(hd, Head::Token(TokenKind::Eq)) & is_typed_name(&other) {
                                     let x = typed_var(&other);
-                                    let value = dsg(n, v);
+                                    let value = chain_rhs(n, v);
                                     return Core::Seq(Box::new((decl(global, x), typed_assign(n, sp, other, value))));
                                 }
                                 let p = dsg(n, other);
                                 if same_head(hd, Head::Token(TokenKind::Eq)) & pat(&p) {
                                     let names = pnames(&p);
-                                    let value = dsg(n, v);
+                                    let value = chain_rhs(n, v);
                                     Core::Seq(Box::new((decl_all(global, names), Core::Destructure(Box::new((p, value)), sp))))
                                 } else {
                                     Core::Bad
@@ -1794,7 +1802,7 @@ fn let1(n: u64, b: Expr, inner: Core) -> Core
                         Expr::Head(hd, _) => match lhs {
                             Expr::Sym(x, _) => {
                                 if same_head(hd, Head::Token(TokenKind::Eq)) {
-                                    Core::LetIn(Kind::Hard, x, Box::new((dsg(n, v), inner)))
+                                    Core::LetIn(Kind::Hard, x, Box::new((chain_rhs(n, v), inner)))
                                 } else {
                                     Core::Bad
                                 }
@@ -4534,7 +4542,7 @@ fn signature(req: &[(Vec<u8>, Option<PType>)], pre: &[(Vec<u8>, Option<PType>, E
 fn self_call(req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
     ensures { result ≡ ds.self_call req.now opt.now }
 {
-    let mut g = app(Core::Head(Head::Call), Core::Ref(b"#self#".to_vec()));
+    let mut g = app(Core::Head(Head::Call), Core::Ref(b"\xff#self#".to_vec()));
     for r in req {
         g = app(g, Core::Ref(r.0.clone()));
     }
@@ -4670,25 +4678,28 @@ fn defaults_with(n: u64, f: Vec<u8>, at: usize, req0: Vec<(Vec<u8>, Option<PType
 
 // ---- Keyword methods (#1851, docs/design/keywords.md)
 
-/// The body method's name until closure naming names it (`ds.kwd_mark`): `@`, where the definition starts,
-/// `#`, then the function's name.
+/// The body method's name until closure naming names it (`ds.kwd_mark`): the byte 255 (#3712), `@`, where
+/// the definition starts, `#`, then the function's name.
 fn kwd_mark(f: &[u8], at: usize) -> Vec<u8>
     ensures { result ≡ ds.kwd_mark f.now at }
 {
-    let mut out = b"@".to_vec();
+    let mut out = b"\xff@".to_vec();
     push_decimal(&mut out, at as u64);
     out.push(35);
     base::print::append(&mut out, f);
     out
 }
 
-/// Whether a name is a body method's mark (`ds.is_kwd_mark`): it starts with `@`.
+/// Whether a name is a body method's mark (`ds.is_kwd_mark`): it starts with 255 and `@`.
 pub(crate) fn is_kwd_mark(f: &[u8]) -> bool
     ensures { result ≡ ds.is_kwd_mark f.now }
 {
     match f.split_first() {
         None => false,
-        Some((c, _)) => *c == 64,
+        Some((b, rest)) => match rest.split_first() {
+            None => false,
+            Some((c, _)) => (*b == 255) & (*c == 64),
+        },
     }
 }
 
@@ -4711,7 +4722,7 @@ fn kwd_sig(f: &[u8], ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Opt
     for k in ks {
         g = app(g, Core::Param(k.0.clone(), copy_ptype(&k.1)));
     }
-    g = app(g, Core::Param(b"#self#".to_vec(), Some(kwd_self(f))));
+    g = app(g, Core::Param(b"\xff#bodyself#".to_vec(), Some(kwd_self(f))));
     for r in req {
         g = app(g, Core::Param(r.0.clone(), copy_ptype(&r.1)));
     }
@@ -4872,9 +4883,9 @@ fn kws_req(f: &[u8], req: Vec<(Vec<u8>, Option<PType>)>) -> Vec<(Vec<u8>, Option
     ensures { result ≡ ds.kws_req f.now ++ req }
 {
     let mut out: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
-    out.push((b"#kwcall_self#".to_vec(), Some(PType::CoreFn(b"kwcall".to_vec()))));
-    out.push((b"#kws#".to_vec(), None));
-    out.push((b"#kwself#".to_vec(), Some(kwd_self(f))));
+    out.push((b"\xff#kwcall_self#".to_vec(), Some(PType::CoreFn(b"kwcall".to_vec()))));
+    out.push((b"\xff#kws#".to_vec(), None));
+    out.push((b"\xff#kwself#".to_vec(), Some(kwd_self(f))));
     let mut rest = req;
     out.append(&mut rest);
     out
@@ -4885,7 +4896,7 @@ fn kws_field(f: &[u8], k: &[u8]) -> Core
     ensures { result ≡ ds.kws_field f.now k.now }
 {
     let c = app(Core::Head(Head::Call), Core::CoreRef(name_of(f)));
-    app(app(c, Core::Ref(b"#kws#".to_vec())), Core::Quoted(name_of(k)))
+    app(app(c, Core::Ref(b"\xff#kws#".to_vec())), Core::Quoted(name_of(k)))
 }
 
 /// The keyword `k`'s value checked against its declared type, written `te` (`ds.kws_checked`): rc1's
@@ -4945,11 +4956,11 @@ fn kws_tail(ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType
     for k in ks {
         names = app(names, Core::Quoted(k.0.clone()));
     }
-    let keys = app(app(Core::Head(Head::Call), Core::TopRef(b"keys".to_vec())), Core::Ref(b"#kws#".to_vec()));
+    let keys = app(app(Core::Head(Head::Call), Core::TopRef(b"keys".to_vec())), Core::Ref(b"\xff#kws#".to_vec()));
     let diff = app(app(app(Core::Head(Head::Call), Core::TopRef(b"diff_names".to_vec())), keys), names);
     let empty = app(app(Core::Head(Head::Call), Core::TopRef(b"isempty".to_vec())), diff);
     let mut err = app(Core::Head(Head::Call), Core::TopRef(b"kwerr".to_vec()));
-    err = app(app(err, Core::Ref(b"#kws#".to_vec())), Core::Ref(b"#kwself#".to_vec()));
+    err = app(app(err, Core::Ref(b"\xff#kws#".to_vec())), Core::Ref(b"\xff#kwself#".to_vec()));
     for r in req {
         err = app(err, Core::Ref(r.0.clone()));
     }
@@ -5079,14 +5090,14 @@ fn rest_sorted(ks: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
     ensures { result ≡ ds.rest_sorted ks.now }
 {
     if ks.split_first().is_none() {
-        return pairs_of(Core::Ref(b"#kws#".to_vec()));
+        return pairs_of(Core::Ref(b"\xff#kws#".to_vec()));
     }
     let mut names = Core::Head(Head::Tuple);
     for k in ks {
         names = app(names, Core::Quoted(k.0.clone()));
     }
     let ty = app(app(app(Core::Head(Head::Call), Core::CoreRef(b"apply_type".to_vec())), Core::CoreRef(b"NamedTuple".to_vec())), names);
-    pairs_of(app(app(app(Core::Head(Head::Call), Core::TopRef(b"structdiff".to_vec())), Core::Ref(b"#kws#".to_vec())), ty))
+    pairs_of(app(app(app(Core::Head(Head::Call), Core::TopRef(b"structdiff".to_vec())), Core::Ref(b"\xff#kws#".to_vec())), ty))
 }
 
 /// The sorter's end (`ds.kws_end`): `kws_tail`'s check, then the body's call `c`; with a rest keyword, its
@@ -5119,11 +5130,11 @@ fn kwd_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
     let m = kwd_mark(&f, at);
     let ksr = with_rest(&ks, &r);
     let sig = kwd_sig(&f, &ksr, &req, &opt);
-    let call = rest_let(&r, rest_plain(), kwd_call(b"#self#", &m, &ksr, &req, &opt));
+    let call = rest_let(&r, rest_plain(), kwd_call(b"\xff#self#", &m, &ksr, &req, &opt));
     let lets = kwd_lets(n, call, &ks);
     let plain = methods_split(n, &f, at, &req, &opt, 0, lets);
     // The sorters (layer c): call methods of `Core.kwcall`, their positional parameters after `kws_req`'s.
-    let tail = kws_end(&ks, &r, &req, &opt, kwd_call(b"#kwself#", &m, &ksr, &req, &opt));
+    let tail = kws_end(&ks, &r, &req, &opt, kwd_call(b"\xff#kwself#", &m, &ksr, &req, &opt));
     let sbody = kws_binds(n, tail, &ks, &kts);
     let sreq = kws_req(&f, req);
     let sorters = methods_split(n, b"", at, &sreq, &opt, 0, sbody);
@@ -5982,7 +5993,7 @@ fn const_tuple(n: u64, sp: Span, l: Expr, v: Expr) -> Core
     if !flat_tup(&p) {
         return Core::Bad;
     }
-    let w = dsg(n, v);
+    let w = chain_rhs(n, v);
     if short(&p, &w) {
         return Core::Destructure(Box::new((p, w)), sp);
     }
@@ -6052,8 +6063,8 @@ fn const_lhs(n: u64, sp: Span, l: Expr, v: Expr) -> Core
 {
     match l {
         Expr::Sym(x, _) => {
-            if placeholder(&x) { return dsg(n, v); }
-            Core::SsaLet(b"#const".to_vec(), Box::new((dsg(n, v), Core::ConstDecl(x))))
+            if placeholder(&x) { return chain_rhs(n, v); }
+            Core::SsaLet(b"#const".to_vec(), Box::new((chain_rhs(n, v), Core::ConstDecl(x))))
         }
         other => {
             if let Some((a, bs)) = alias_lhs(n, ast::copy_expr(&other)) {
@@ -6061,9 +6072,9 @@ fn const_lhs(n: u64, sp: Span, l: Expr, v: Expr) -> Core
             }
             if is_typed_name(&other) {
                 let x = typed_var(&other);
-                if placeholder(&x) { return dsg(n, v); }
+                if placeholder(&x) { return chain_rhs(n, v); }
                 let t = dsg(n, typed_type(other));
-                let call = capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"convert".to_vec()), t, dsg(n, v)]);
+                let call = capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"convert".to_vec()), t, chain_rhs(n, v)]);
                 Core::SsaLet(b"#const".to_vec(), Box::new((call, Core::ConstDecl(x))))
             } else {
                 const_tuple(n, sp, other, v)
@@ -6367,7 +6378,7 @@ fn ctor_self(t: Vec<u8>, sp: Span) -> Expr
     ty.push(Expr::Sym(b"Type".to_vec(), sp));
     let mut rev: Vec<Expr> = Vec::new();
     rev.push(ast::fold(Expr::Head(Head::Curly, sp), ty));
-    rev.push(Expr::Sym(b"#ctor-self#".to_vec(), sp));
+    rev.push(Expr::Sym(b"\xff#ctor-self#".to_vec(), sp));
     ast::fold(Expr::Head(Head::Token(TokenKind::ColonColon), sp), rev)
 }
 
@@ -6543,7 +6554,7 @@ fn new_head(k: usize) -> Core
     ensures { result ≡ ds.new_head k }
 {
     let n = Lit::Int(false, IntLiteral { value: Nat::from_u64(k as u64), base: 10, digits: 1 });
-    app(app(app(Core::Head(Head::Call), Core::CoreRef(b"#new".to_vec())), Core::Lit(n)), Core::Ref(b"#ctor-self#".to_vec()))
+    app(app(app(Core::Head(Head::Call), Core::CoreRef(b"#new".to_vec())), Core::Lit(n)), Core::Ref(b"\xff#ctor-self#".to_vec()))
 }
 
 /// Whether an application is `new(…)`'s bottom (`ds.is_new`, #1700).
