@@ -28,8 +28,8 @@ use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.PointerCells as ptrs
 from Rattle.eval.specs.PointerCells use cast_value, cast_resolve, cast_address
 from Rattle.facts.specs.Lemmas.Lens use zoom
-from Rattle.eval.specs.Process use Process, find_at, assignable, module_assign, assign_error
-from Rattle.eval.specs.Store use globals_of, with_globals, defs_of
+from Rattle.eval.specs.Process use Process, cur_count, find_at, assignable, module_assign, assign_error
+from Rattle.eval.specs.Store use Version, globals_of, with_globals, defs_of
 from Rattle.eval.specs.EvalIr use fresh_main
 from Rattle.facts.specs.Lemmas.Cases use dec
 use Rattle.lower.specs.Scopes as sc
@@ -39,7 +39,7 @@ from Rattle.lower.crate.proofs.Place use place-ind
 from Rattle.lower.specs.Scopes use Res
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Curly, StringLit, Vect
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, KwFinally, Dot
-from Rattle.base.specs use Exception
+from Rattle.base.specs use Exception, refused
 from Rattle.eval.specs.EvalIr use catchable
 from Rattle.syntax.specs.Classes use same_head
 from std.Bool use ◌||◌
@@ -364,12 +364,18 @@ pub curly-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RSta
 curly-len go hg c args t = grind (values-len go hg c args t)
 
 -- A `try` (#1637, #2091): each way out of its body or `try` part keeps the count when its handlers do.
-pub handled-len : (fl : rv.Flow) (t : rv.RState × S) (h : Exception → rv.RState × S → rv.Flow × (rv.RState × S)) (k : Value → rv.RState × S → rv.Flow × (rv.RState × S))
+pub resumed-len : (b : Version × ℕ) (t : rv.RState × S) (h : rv.RState × S → rv.Flow × (rv.RState × S)) → ((u : rv.RState × S) → N (h u).1 ≡ N u)
+    → N (rv.resumed b t h).1 ≡ N t
+resumed-len b t h hk =
+  let u : rv.RState × S = (record t.0 { at = b.0 }, t.1) in
+  cond-len t (eqb b.1 (cur_count (rv.RState.process t.0))) (h u) (rv.threw (refused 1565), t) (hk u) refl
+
+pub handled-len : (b : Version × ℕ) (fl : rv.Flow) (t : rv.RState × S) (h : Exception → rv.RState × S → rv.Flow × (rv.RState × S)) (k : Value → rv.RState × S → rv.Flow × (rv.RState × S))
     → ((y : Exception) (u : rv.RState × S) → N (h y u).1 ≡ N u) → ((v : Value) (u : rv.RState × S) → N (k v u).1 ≡ N u)
-    → N (rv.handled fl t h k).1 ≡ N t
-handled-len (rv.value v) t h k hh hk = hk v t
-handled-len (rv.threw y) t h k hh hk = cond-len t (catchable y) (h y t) (rv.threw y, t) (hh y t) refl
-handled-len other t h k hh hk = refl
+    → N (rv.handled b fl t h k).1 ≡ N t
+handled-len b (rv.value v) t h k hh hk = hk v t
+handled-len b (rv.threw y) t h k hh hk = cond-len t (catchable y) (rv.resumed b t (h y)) (rv.threw y, t) (resumed-len b t (h y) (hh y)) refl
+handled-len b other t h k hh hk = refl
 
 pub else-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go
     → (c : rv.RCtx) (v : Value) (rest : List Res) (t : rv.RState × S) → N (rv.else_r go c v rest t).1 ≡ N t
@@ -382,23 +388,24 @@ catch-len go hg c [] t = refl
 catch-len go hg c (body ∷ []) t = refl
 catch-len go hg c (body ∷ arm ∷ rest) t =
   let r = go c body t in
-  let p = handled-len r.0 r.1 (λ y s1. go (rv.caught_r c y) arm s1) (λ v s1. rv.else_r go c v rest s1)
+  let p = handled-len (rv.began t) r.0 r.1 (λ y s1. go (rv.caught_r c y) arm s1) (λ v s1. rv.else_r go c v rest s1)
     (λ y u. hg (rv.caught_r c y) arm u) (λ v u. else-len go hg c v rest u) in
   p ∙ hg c body t
 
 pub after-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go
-    → (c : rv.RCtx) (blk : Res) (fl : rv.Flow) (t : rv.RState × S) → N (rv.after_r go c blk fl t).1 ≡ N t
-after-len go hg c blk (rv.threw y) t =
-  cond-len t (catchable y) (rv.then_r (go (rv.caught_r c y) blk t) (λ w s1. (rv.threw y, s1))) (rv.threw y, t)
-    (then-len2 (go (rv.caught_r c y) blk t) (λ w s1. (rv.threw y, s1)) t (hg (rv.caught_r c y) blk t) (λ w s1. refl)) refl
-after-len go hg c blk rv.starved t = refl
-after-len go hg c blk other t = then-len2 (go c blk t) (λ w s1. (other, s1)) t (hg c blk t) (λ w s1. refl)
+    → (b : Version × ℕ) (c : rv.RCtx) (blk : Res) (fl : rv.Flow) (t : rv.RState × S) → N (rv.after_r b go c blk fl t).1 ≡ N t
+after-len go hg b c blk (rv.threw y) t =
+  let h : rv.RState × S → rv.Flow × (rv.RState × S) = λ u. rv.then_r (go (rv.caught_r c y) blk u) (λ w s1. (rv.threw y, s1)) in
+  cond-len t (catchable y) (rv.resumed b t h) (rv.threw y, t)
+    (resumed-len b t h (λ u. then-len2 (go (rv.caught_r c y) blk u) (λ w s1. (rv.threw y, s1)) u (hg (rv.caught_r c y) blk u) (λ w s1. refl))) refl
+after-len go hg b c blk rv.starved t = refl
+after-len go hg b c blk other t = then-len2 (go c blk t) (λ w s1. (other, s1)) t (hg c blk t) (λ w s1. refl)
 
 pub finally-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState × S) → N (rv.finally_r go c args t).1 ≡ N t
 finally-len go hg c [] t = refl
 finally-len go hg c (inner ∷ []) t = refl
-finally-len go hg c (inner ∷ blk ∷ []) t = after-len go hg c blk (go c inner t).0 (go c inner t).1 ∙ hg c inner t
+finally-len go hg c (inner ∷ blk ∷ []) t = after-len go hg (rv.began t) c blk (go c inner t).0 (go c inner t).1 ∙ hg c inner t
 finally-len go hg c (inner ∷ blk ∷ x ∷ more) t = refl
 
 pub the-exc-len : (c : rv.RCtx) (t : rv.RState × S) → N (rv.the_exc_r c t).1 ≡ N t
