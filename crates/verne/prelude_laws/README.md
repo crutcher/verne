@@ -78,7 +78,7 @@ the run, and one that says in the order of the numbers what the result is.
 | `myclamp(x, lo, hi)` | It returns `lo` if `x < lo`, else `hi` if `x > hi`, else `x`: so with `lo <= hi` the result lies between the two, and with `lo > hi` it is `lo` for an `x` below `lo` and `hi` for any other. There Base's `clamp`, which looks at `hi` first, differs: `clamp(2, 3, 1)` is 1, `myclamp(2, 3, 1)` is 3. | `clamp-program`, `clamp-is` | `>` |
 | `sort3(a, b, c)` | It returns the same three numbers as a tuple, the smallest first. | `sort3-program`, `sort3-is` | `>` |
 | `isprime(n)`, with `d * d <= n` | `true` for the primes, `false` for every other number. Above `3037000499 ^ 2` it may take very long. | `isprime-program`, `Trial.prime-is` | none |
-| `isprime(n)`, with `d <= n ÷ d` | The same, in at most `3037000500` rounds. | `isprime-program`, `Trial.prime-is` | none |
+| `isprime(n)`, with `d <= n ÷ d` | The same, and `182220030061` steps are always enough. | `isprime-program`, `Trial.prime-is` | none |
 | `isprime32(n)`, the first with an `Int32` counter | `isprime32(typemax(Int32))` is `false`, though that is a prime. | `wrong` | none |
 
 All also print nothing and leave the heap and the globals alone. The process is the one that every program starts from, with
