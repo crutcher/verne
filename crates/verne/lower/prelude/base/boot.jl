@@ -69,8 +69,5 @@ eval(Core, :(function (self::Type{Array{T,1}})(::UndefInitializer, m::Int) where
     return $(Expr(:new, :self, :(memoryref(mem)), :((m,))))
 end))
 
-#@ base/boot.jl:835-835
-Array{T}(::UndefInitializer, m::Int) where {T} = Array{T, 1}(undef, m)
-
 #@ base/boot.jl:842-842
 (self::Type{Array{T, 1}})() where {T} = self(undef, 0)
