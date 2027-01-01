@@ -85,6 +85,9 @@ the run, and one that says in the order of the numbers what the result is.
 | `reversenumber(n)` | For `n >= 0`, the digits in the other order, if that is an `Int64`. | `reverse-every`, `reverse-right` | `>` |
 | `introot(n)` | For `n >= 0`, the integer square root. | `introot-program`, `root` | `>` |
 | `modpow(b, e, m)` | For `b, e >= 0` and `m` from 1 to `3037000500`, `b ^ e % m`; for the next `m`, an example where it is wrong. | `modpow-program`, `wrong` | `>` |
+| `mylcm(a, b)`, as `a * b ÷ mygcd(a, b)` | For `a, b >= 0`, not both 0, the least common multiple if `a * b` is an `Int64`; an example where it isn't. | `lcm-program`, `lcm-is`, `wrong` | `!=` |
+| `mylcm2(a, b)`, as `a ÷ mygcd(a, b) * b` | For `a, b >= 0`, not both 0, the least common multiple if that is an `Int64`. | `lcm2-program` | `!=` |
+| `totient(n)`, whose loop calls `mygcd` | For `n` from 0 to `typemax(Int) - 1`, how many of 1 to `n` have no common divisor but 1 with `n`. | `totient-program` | `!=` |
 | `isprime32(n)`, the first with an `Int32` counter | `isprime32(typemax(Int32))` is `false`, though that is a prime. | `wrong` | none |
 
 All also print nothing and leave the heap and the globals alone. The process is the one that every program starts from, with
@@ -98,6 +101,9 @@ A program with a loop goes by `lower`'s `Rounds.rounds` and `by_body`; `Prime` i
 at the loop's head, a number that falls, and a script for each way through a round. An operator that looks at its numbers (`%`, `÷`, `==`)
 is a `calc` in the script, with its law from `lower`'s `Operators`.
 [docs/proved-programs](../../../docs/proved-programs/README.md) tells it for readers who know no proofs: add a new program there too.
+
+A function that another one calls gets its law as `Program.Does`, from each place that calls it, since the first calls leave their
+argument types in the store; the caller's script then has the step `known`. `Gcds` is the example.
 
 ## Pitfalls
 

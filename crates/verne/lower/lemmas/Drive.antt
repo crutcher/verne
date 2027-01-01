@@ -16,13 +16,14 @@ from std.Option use Option, some, none
 from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, Exception, Outcome, bool, ok, unsupported
 from Rattle.facts.specs.Lemmas.State use done, stop, bind_split
-from Rattle.eval.specs.Monad use Step, bind, traverse
+from Rattle.eval.specs.Monad use Step, bind, throw, traverse
 from Rattle.eval.specs.Code use Code
 from Rattle.eval.specs.EvalIr use Machine, Answers, Result, Control, next, jump, returned, finished, out_of_fuel, read,
     stmt_at, step_with, step_result, caught, run_from_with, runner, told_m, plain_m, quiet_m, branch, run_control, by_name, callee_m,
-    Dest, to_ssa, to_place, on_called, read_m, s_call_with, invoke, hidden, settled, Called, ready
+    SControl, plain, s_call, s_ask, s_step, body_at, returned_from, on_m, deliver, Dest, to_ssa, to_place, on_called, read_m, s_call_with, invoke, hidden, settled, Called, ready
 from Rattle.eval.specs.Builtins use op_of, builtin_of, fill
 from Rattle.eval.specs.Lemmas.Terminates use callee, step-one, answered_by
+from Rattle.eval.specs.Process use Process
 from Rattle.ir.specs use Operand, gotoifnot, call, assign, rhs_call
 from Rattle.xir.specs use XStmt, julia
 
@@ -30,6 +31,8 @@ from Rattle.xir.specs use XStmt, julia
 -- condition is `b`. `into s1 s`: a call, whose body `s1` runs to its end. `calc n o v s`: compute to the next call of the
 -- builtin `n`, whose operator gives `o`, which is the value `v` by a law (`Operators` has them): for an operator that looks at
 -- its numbers, as `%` does.
+-- `known v g s`: a call of a function whose law is proved: its body isn't run again. It gives `v` and makes `g p` of the process
+-- `p`. What is taken for granted is `Did`, and a law says it at the depth and with the fuel that are left here.
 pub data Script : Type 0 where
   here : Script
   finish : Script
@@ -37,6 +40,7 @@ pub data Script : Type 0 where
   pick : Bool → Script → Script
   into : Script → Script → Script
   calc : List ℕ → Outcome → Value → Script → Script
+  known : Value → (Process → Process) → Script → Script
 
 -- Where a script leaves a run: with `f` steps left at a statement, or ended with a value; `lost`, if it doesn't fit the code.
 pub data Out (T : Type 0) : Type 0 where
@@ -62,6 +66,14 @@ filled n vs o = fill (op_of n) vs (elim (fill (op_of n) vs o) [ | done w ↦ ok 
 -- write one out as its argument: a whole machine.
 pub data Same {A : Type 0} (a : A) : A → Type 0 where
   same : Same a a
+
+-- A callee's run `r` from the start `b` ended with `v`, left the process as `g` makes it, and asked the binding nothing. What is
+-- left in the callee's frame is nobody's.
+pub record Did {S : Type 0} (v : Value) (g : Process → Process) (b : Machine × S) (r : Result × (Machine × S)) : Type 0 where
+  pub value : r.0 ≡ finished (ok v)
+  pub state : r.1.1 ≡ b.1
+  pub leaves : Machine.process r.1.0 ≡ g (Machine.process b.0)
+  pub flight : Machine.flight r.1.0 ≡ Machine.flight b.0
 
 pub same-path : {A : Type 0} {a b : A} → Same a b → a ≡ b
 same-path same = refl
@@ -121,6 +133,23 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   back k c i st f t (p, over v u) = also p (on k f i (answered_by fa bs (finished (ok v), u) c i st t))
   back k c i st f t (p, lost) = astray
   back k c i st f t (p, place g j u) = astray
+
+  -- A callee that is known to give `v` and to leave the process as `g` makes it, and its caller from there.
+  abbrev pub given : {S : Type 0} → Value → (Process → Process) → Machine × S → Result × (Machine × S)
+  given v g b = (finished (ok v), (record b.0 { process = g (Machine.process b.0) }, b.1))
+
+  abbrev pub known_on : Value → (Process → Process) → Rest → ℕ → Code → ℕ → ℕ → T → XStmt → Option (Code × T) → Told
+  known_on v g k d c f i t st none = astray
+  known_on v g k d c f i t st (some b) = also (Did v g b.1 (run d b.0 f 1 b.1)) (on k f i (answered_by fa bs (given v g b.1) c i st t))
+
+  abbrev pub known_at : Value → (Process → Process) → Rest → ℕ → Code → ℕ → ℕ → T → Option XStmt → Told
+  known_at v g k d c f i t none = astray
+  known_at v g k d c f i t (some st) = known_on v g k d c f i t st (callee fa bs c i st t)
+
+  abbrev pub known_from : Value → (Process → Process) → Rest → ℕ → Code → ℕ → ℕ → T → Told
+  known_from v g k zero c f i t = astray
+  known_from v g k (suc d) c zero i t = astray
+  known_from v g k (suc d) c (suc f) i t = known_at v g k d c f i t (stmt_at c i)
 
   abbrev Runs : Type 1
   Runs = ℕ → Code → ℕ → ℕ → T → Told
@@ -196,6 +225,7 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   drive (go n s) d c = walk n d (drive s d c) c
   drive (pick b s) d c = λ f. pick_from f b (drive s d c) d c f
   drive (into s1 s) d c = into_from (drive s1) (drive s d c) d c
+  drive (known v g s) d c = known_from v g (drive s d c) d c
   drive (calc n o v s) d c = λ f. calc_from 99 n (o, v) (drive s d c) d c f
 
   -- ---- A script says what the run is
@@ -294,6 +324,61 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   into-right q g (suc d) c k h zero i t p = absurd p
   into-right q g (suc d) c k h (suc f) i t p = into_at-right q g d c k h f i t (stmt_at c i) refl p
 
+  -- Of its callee's machine a step takes the process and the flight alone.
+  control-reads : (o : Result) (m n : Machine) (s : S) → Machine.process m ≡ Machine.process n → Machine.flight m ≡ Machine.flight n → (c : SControl) (t : T)
+    → run_control fa (λ y z. (o, (m, s))) bs c t ≡ run_control fa (λ y z. (o, (n, s))) bs c t
+  control-reads o m n s p l (plain c) t = refl
+  control-reads o m n s p l (s_ask a dst) t = refl
+  control-reads o m n s p l (s_call k fr dst) t = elim (body_at bs k) as (λ b. Gives_on b m ≡ Gives_on b n) [
+      | none ↦ refl
+      | some b ↦ ap (λ q. on_deliver (returned_from (o, (record m { process = q }, s)) t)) p
+          ∙ ap (λ q. on_deliver (returned_from (o, (record n { flight = q }, s)) t)) l
+    ]
+    where
+      on_deliver : Step Value × T → Step Control × T
+      on_deliver x = bind (λ z. x) (λ v. on_m (deliver dst v)) t
+      Gives_on : Option Code → Machine → Step Control × T
+      Gives_on b m = bind (elim b [ | some body ↦ λ ms. returned_from (o, (m, s)) ms | none ↦ throw unsupported ]) (λ v. on_m (deliver dst v)) t
+
+  step-reads : (o : Result) (m n : Machine) (s : S) → Machine.process m ≡ Machine.process n → Machine.flight m ≡ Machine.flight n → (c : Code) (i : ℕ) (st : XStmt) (t : T)
+    → answered_by fa bs (o, (m, s)) c i st t ≡ answered_by fa bs (o, (n, s)) c i st t
+  step-reads o m n s p l c i st t =
+    let x = told_m fa (s_step bs c i st) t in
+    elim x.0 as (λ z. x.0 ≡ z → answered_by fa bs (o, (m, s)) c i st t ≡ answered_by fa bs (o, (n, s)) c i st t) [
+      | stop y ↦ λ e. rw e refl
+      | done k ↦ λ e. let q = control-reads o m n s p l k x.1 in rw (e, q) refl
+    ] refl
+
+  -- So its callee may be anything that did the same.
+  did-answers : (v : Value) (g : Process → Process) (b : T) (r : Result × T) → Did v g b r → (c : Code) (i : ℕ) (st : XStmt) (t : T)
+    → answered_by fa bs r c i st t ≡ answered_by fa bs (given v g b) c i st t
+  did-answers v g b r h c i st t =
+    ap (λ o. answered_by fa bs (o, r.1) c i st t) (Did.value h) ∙ ap (λ s. answered_by fa bs (finished (ok v), (r.1.0, s)) c i st t) (Did.state h)
+      ∙ step-reads (finished (ok v)) r.1.0 (record b.0 { process = g (Machine.process b.0) }) b.1 (Did.leaves h) (Did.flight h) c i st t
+
+  known_on-right : (v : Value) (g : Process → Process) (d : ℕ) (c : Code) (k : Rest) → Right (suc d) c k → (f i : ℕ) (t : T) (st : XStmt)
+    → stmt_at c i ≡ some st → (o : Option (Code × T)) → callee fa bs c i st t ≡ o
+    → (known_on v g k d c f i t st o).0 → Is (suc d) c (known_on v g k d c f i t st o).1 (run (suc d) c (suc f) i t)
+  unfolding runner
+  known_on-right v g d c k h f i t st e none m p = absurd p
+  known_on-right v g d c k h f i t st e (some b) m p =
+    let r = run d b.0 f 1 b.1 in
+    let same : (y : Code × T) → callee fa bs c i st t ≡ some y → runner fa bs (suc d) f y.0 y.1 ≡ r = λ y n.
+      ap (λ z. runner fa bs (suc d) f z.0 z.1) (ap (λ o. elim o [ | none ↦ b | some z ↦ z ]) (sym n ∙ m)) in
+    let s = step-one fa bs (runner fa bs (suc d) f) (λ y z. r) c i st t same ∙ did-answers v g b.1 r p.0 c i st t in
+    subst (Is (suc d) c (on k f i (answered_by fa bs (given v g b.1) c i st t)).1) (sym (first (suc d) c f i t st e ∙ ap (after (suc d) c f i) s))
+      (on-right (suc d) c k h f i (answered_by fa bs (given v g b.1) c i st t) p.1)
+
+  known_at-right : (v : Value) (g : Process → Process) (d : ℕ) (c : Code) (k : Rest) → Right (suc d) c k → (f i : ℕ) (t : T) (o : Option XStmt)
+    → stmt_at c i ≡ o → (known_at v g k d c f i t o).0 → Is (suc d) c (known_at v g k d c f i t o).1 (run (suc d) c (suc f) i t)
+  known_at-right v g d c k h f i t none e p = absurd p
+  known_at-right v g d c k h f i t (some st) e p = known_on-right v g d c k h f i t st e (callee fa bs c i st t) refl p
+
+  known-right : (v : Value) (g : Process → Process) (d : ℕ) (c : Code) (k : Rest) → Right d c k → Right d c (known_from v g k d c)
+  known-right v g zero c k h f i t p = absurd p
+  known-right v g (suc d) c k h zero i t p = absurd p
+  known-right v g (suc d) c k h (suc f) i t p = known_at-right v g d c k h f i t (stmt_at c i) refl p
+
   -- The step of a statement that calls is its callee's answer, received.
   step-calls : (d : ℕ) (c : Code) (f i : ℕ) (t : T) (st : XStmt) (y : List Operand × Dest) → called i st ≡ some y
     → caught i (step_with fa (runner fa bs d f) bs c i st t) ≡ answers d f i t y.1 (s_call_with bs c y.0 (quiet_m t.0))
@@ -349,4 +434,5 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   drives (go n s) d c f i t p = walk-right n d c (drive s d c) (drives s d c) f i t p
   drives (pick b s) d c f i t p = pick-right f d c (drive s d c) b (drives s d c) f i t p
   drives (into s1 s) d c f i t p = into-right (drive s1) (drives s1) d c (drive s d c) (drives s d c) f i t p
+  drives (known v g s) d c f i t p = known-right v g d c (drive s d c) (drives s d c) f i t p
   drives (calc n o v s) d c f i t p = calc-right 99 d c n (o, v) (drive s d c) (drives s d c) f i t p

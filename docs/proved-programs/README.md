@@ -177,6 +177,55 @@ end
 The short way, `floor(Int, sqrt(n))`, is not always right, as Julia shows: for `n = 9223372030926249000` it gives 3037000499, whose square is
 `n + 1`. `introot` and Base's `isqrt` give 3037000498.
 
+## The least common multiple, and a function that calls another
+
+```julia
+function mygcd(a, b)
+    while b != 0
+        a, b = b, a % b
+    end
+    return a
+end
+
+function mylcm(a, b)
+    return a * b ÷ mygcd(a, b)
+end
+```
+
+> **Proved:** for `a` and `b` from 0 on and not both 0, `mylcm(a, b)` is the least common multiple, if `a * b` is an `Int64`.
+> 2576 steps are always enough.
+>
+> **Proved:** `mylcm(6000000000, 4000000000)` is 2776627963.
+
+The second one is wrong: the answer is 12000000000, which is a small `Int64`. But `a * b` isn't one, and wraps before the division. The
+repair is to divide first, `a ÷ mygcd(a, b) * b`, as Base's `lcm` does.
+
+> **Proved:** with this line, for `a` and `b` from 0 on and not both 0, it is the least common multiple whenever that is an `Int64`.
+> 2576 steps are always enough.
+
+Both give 12 for 4 and 6. For two zeros nothing is proved; in Julia, `mylcm(0, 0)` throws a `DivideError`. Nothing is proved for negative
+numbers either, and there `mygcd` differs from Base: `mygcd(4, -6)` is -2, and `gcd(4, -6)` is 2.
+
+```julia
+function totient(n)
+    c = 0
+    k = 1
+    while k <= n
+        if mygcd(n, k) == 1
+            c += 1
+        end
+        k += 1
+    end
+    return c
+end
+```
+
+> **Proved:** for every `Int64` from 0 on, except the largest, it returns how many of the numbers from 1 to `n` have no divisor but 1 in
+> common with `n`. `40n + 2611` steps are always enough. Up to `n = 115292150460684632` that is within Verne's own limit of steps; above
+> that, the guarantee is for a run that may take more.
+
+`totient(12)` is 4 and `totient(97)` is 96. The largest `Int64` is left out because `k <= n` is then true for every `k`.
+
 ## Two programs without a loop
 
 ```julia
@@ -210,11 +259,12 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 - It is a statement about Verne. That Julia does the same is something we *tested*, on the examples on this page.
 - The guarantee includes that the call ends, if it is given enough steps. How many are enough is part of the statement. A function
   that is called may take as many steps as its caller has left, and they aren't taken from the caller. So these numbers, and the limit
-  of Verne's command line, 2^62, are for each call by itself. Only `isprime` with `d * d <= n` can need more than that.
+  of Verne's command line, 2^62, are for each call by itself. Only `isprime` with `d * d <= n` and `totient` can need more than that.
 
 ## What is not covered
 
-- Any other definition in the same file or session. The proof is about the program's text run alone, in a fresh Verne.
+- Any other definition in the same file or session. The proof is about the program's text run alone, in a fresh Verne. For
+  `mygcd`, `mylcm` and `totient` that is one text with the four functions: these three and `mylcm2`, the repaired `mylcm`.
 - Other types of argument: `Float64`, `BigInt`, or, except for the one call above, `Int32`.
 - How long a call takes in seconds. The proofs count steps.
 
@@ -229,10 +279,11 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 | `luhn` | [`Luhn`](../../crates/verne/prelude_laws/lemmas/Luhn.antt) | 333 | `>`, `%`, `*`, `-`, `+`, `!`, `÷`, `==` |
 | `reversenumber` | [`Reverse`](../../crates/verne/prelude_laws/lemmas/Reverse.antt) | 228 | `>`, `*`, `%`, `+`, `÷` |
 | `introot` | [`Root`](../../crates/verne/prelude_laws/lemmas/Root.antt) | 263 | `<`, `-`, `>`, `+`, `÷`, `*`, `<=` |
+| `mygcd`, `mylcm`, `totient` | [`Gcds`](../../crates/verne/prelude_laws/lemmas/Gcds.antt) | 579 | `!=`, `==`, `!`, `%`, `*`, `÷`, `<=`, `+` |
 | `myclamp` | [`Clamp`](../../crates/verne/prelude_laws/lemmas/Clamp.antt) | 121 | `<`, `>` |
 | `sort3` | [`Sort3`](../../crates/verne/prelude_laws/lemmas/Sort3.antt) | 141 | `>` |
 
-`>` is run from Base's own source, where it is `y < x`. The other operators on whole numbers, and `!`, are Verne's own
+`>` and `!=` are run from Base's own source, where they are `y < x` and `!(x == y)`. The other operators on whole numbers, and `!`, are Verne's own
 built-in ones. The three prime programs share 203 lines about divisors ([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)), and
 `luhn` and `reversenumber` share 196 about digits ([`Digits`](../../crates/verne/prelude_laws/lemmas/Digits.antt)). Each file is checked in
 one to five seconds, once the files that it builds on have been.
