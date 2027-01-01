@@ -12,17 +12,18 @@ use types::gnodes::{closed_id, free_id, is_all, open_ref};
 use types::gsettle::{apply_g, apply_tuple_g, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
 use types::nodes::{is_any, is_bottom};
 use types::subtype::is_subtype;
-use types::gshow::show_open;
+use types::gshow::{closed_any, run_of, show_open};
 use types::gstore::{free_of, put_g, union_all, GArg, GNode};
 use types::instances::copy_syms;
 use types::gunion::union_g;
 use types::show::show_type;
 use types::named::{instantiate_named, Named};
-use types::structs::{apply_struct_g, declare_name, g_handle, instantiate_struct, name_of};
+use types::structs::{TypeName, apply_struct_g, declare_name, g_handle, instantiate_struct, name_of};
 use types::templates::{instantiate, Instance};
 use types::builtins::{ADDRSPACE_CORE, TYPENAME_GENERICMEMORY, TYPENAME_GENERICMEMORYREF};
 use types::type_of::type_value;
 use types::{intern, Decl, Node, Param};
+use types::build_ids::MODULE_MAIN;
 use types::builtins::TYPENAME_COUNT;
 use crate::define;
 use lexer::scan::same;
@@ -31,6 +32,8 @@ use crate::process::{head_supers, BindingKind, Defs, BOTTOM_TYPE, NAMED_HEAD};
 ghost { use Rattle.eval.specs.Params as pm };
 ghost { use Rattle.types.specs.GStore as sg };
 ghost { from std.List use map };
+ghost { from std.Bool use not };
+ghost { use Rattle.types.specs.Templates as tp };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.facts.specs.Lemmas.Lists use every };
 ghost { from Rattle.types.types use GTy };
@@ -101,11 +104,31 @@ pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
     }
 }
 
-/// Whether every type name in the open type at `h` is a builtin one, with fuel `f` (`pm.builtin_at`): a free
-/// variable's bounds are read too, since `show_open` writes them. `show_open` names a type name from the
-/// builtin tables alone, so it writes only such a type as Julia shows it (#1236).
-fn builtin_at(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32) -> bool
-    ensures { result ≡ pm.builtin_at f g.now tv.now h }
+/// Whether an open union's member stands where Julia puts it (`pm.member_writes`): a declared type name's
+/// instance does when the name's supertype is `Any`.
+fn member_writes(store: &[Node], g: &[GNode], nm: &[TypeName], h: u32) -> bool
+    ensures { result ≡ pm.member_writes store.now g.now nm.now h }
+{
+    let b = run_of(g, h).1 as usize;
+    if b >= g.len() {
+        return false;
+    }
+    match &g[b] {
+        GNode::App(w, _) => {
+            if (*w as usize) < TYPENAME_COUNT {
+                return true;
+            }
+            let k = *w as usize - TYPENAME_COUNT;
+            if k < nm.len() { closed_any(store, g, nm[k].sup) } else { false }
+        }
+        _ => true,
+    }
+}
+
+/// Whether `show_open` writes the open type at `h` as Julia shows it, with fuel `f` (`pm.writes_at`): a free
+/// variable's bounds are read too, since `show_open` writes them.
+fn writes_at(f: usize, store: &[Node], nm: &[TypeName], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32) -> bool
+    ensures { result ≡ pm.writes_at f store.now nm.now g.now tv.now h }
 {
     if f == 0 {
         return false;
@@ -117,43 +140,55 @@ fn builtin_at(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32) -> bool
     let e = f - 1;
     match &g[i] {
         GNode::Closed(_) => true,
-        GNode::App(w, xs) => ((*w as usize) < TYPENAME_COUNT) && builtin_args(e, g, tv, xs),
+        GNode::App(w, xs) => ((*w as usize) < TYPENAME_COUNT || (*w as usize - TYPENAME_COUNT) < nm.len()) && writes_args(e, store, nm, g, tv, xs),
         GNode::BVar(_) => true,
         GNode::Free(v) => {
             let j = *v as usize;
             if j < tv.len() {
-                builtin_at(e, g, tv, tv[j].1) && builtin_at(e, g, tv, tv[j].2)
+                writes_at(e, store, nm, g, tv, tv[j].1) && writes_at(e, store, nm, g, tv, tv[j].2)
             } else {
                 false
             }
         }
-        GNode::All(_, l, u, b) => builtin_at(e, g, tv, *l) && (builtin_at(e, g, tv, *u) && builtin_at(e, g, tv, *b)),
-        GNode::GUnion(xs) => builtin_list(e, g, tv, xs),
-        GNode::GTuple(xs) => builtin_list(e, g, tv, xs),
-        GNode::GVararg(xs, t) => builtin_list(e, g, tv, xs) && builtin_at(e, g, tv, *t),
-        GNode::GTypeOf(a) => builtin_at(e, g, tv, *a),
+        GNode::All(_, l, u, b) => writes_at(e, store, nm, g, tv, *l) && (writes_at(e, store, nm, g, tv, *u) && writes_at(e, store, nm, g, tv, *b)),
+        GNode::GUnion(xs) => writes_list(e, store, nm, g, tv, xs) && writes_members(store, g, nm, xs),
+        GNode::GTuple(xs) => writes_list(e, store, nm, g, tv, xs),
+        GNode::GVararg(xs, t) => writes_list(e, store, nm, g, tv, xs) && writes_at(e, store, nm, g, tv, *t),
+        GNode::GTypeOf(a) => writes_at(e, store, nm, g, tv, *a),
     }
 }
 
-/// Whether each handle's type names are builtin ones (`every` of `pm.builtin_at`).
-fn builtin_list(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], xs: &[u32]) -> bool
-    ensures { result ≡ every (λ k. pm.builtin_at f g.now tv.now k) xs.now }
+/// Whether each member of a union stands where Julia puts it (`every` of `pm.member_writes`).
+fn writes_members(store: &[Node], g: &[GNode], nm: &[TypeName], xs: &[u32]) -> bool
+    ensures { result ≡ every (pm.member_writes store.now g.now nm.now) xs.now }
 {
     for x in xs {
-        if !builtin_at(f, g, tv, *x) {
+        if !member_writes(store, g, nm, *x) {
             return false;
         }
     }
     true
 }
 
-/// Whether each type argument's type names are builtin ones (`every` of `pm.arg_builtin`).
-fn builtin_args(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], xs: &[GArg]) -> bool
-    ensures { result ≡ every (pm.arg_builtin (λ k. pm.builtin_at f g.now tv.now k)) xs.now }
+/// Whether `show_open` writes each handle's type (`every` of `pm.writes_at`).
+fn writes_list(f: usize, store: &[Node], nm: &[TypeName], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], xs: &[u32]) -> bool
+    ensures { result ≡ every (λ k. pm.writes_at f store.now nm.now g.now tv.now k) xs.now }
+{
+    for x in xs {
+        if !writes_at(f, store, nm, g, tv, *x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `show_open` writes each type argument (`every` of `pm.arg_writes`).
+fn writes_args(f: usize, store: &[Node], nm: &[TypeName], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], xs: &[GArg]) -> bool
+    ensures { result ≡ every (pm.arg_writes (λ k. pm.writes_at f store.now nm.now g.now tv.now k)) xs.now }
 {
     for x in xs {
         if let GArg::GTy(t) = x {
-            if !builtin_at(f, g, tv, *t) {
+            if !writes_at(f, store, nm, g, tv, *t) {
                 return false;
             }
         }
@@ -161,12 +196,11 @@ fn builtin_args(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], xs: &[GArg]) 
     true
 }
 
-/// Whether `show_open` writes the open type at `h` as Julia shows it (`pm.builtin_names`): every type
-/// name in it is a builtin one.
-fn builtin_names(ds: &Defs, h: u32) -> bool
-    ensures { result ≡ pm.builtin_names ds.now h }
+/// Whether `show_open` writes the open type at `h` as Julia shows it (`pm.open_writes`).
+fn open_writes(ds: &Defs, h: u32) -> bool
+    ensures { result ≡ pm.open_writes ds.now h }
 {
-    builtin_at(ds.g.len(), &ds.g, &ds.tvars, h)
+    writes_at(ds.g.len(), &ds.store, &ds.names, &ds.g, &ds.tvars, h)
 }
 
 /// Whether an argument of a declared type name's instance is one `args_shown` writes (`pm.plain_arg`): a
@@ -178,7 +212,7 @@ fn plain_arg(ds: &Defs, x: u32) -> bool
     match closed_id(&ds.g, x) {
         Some(_) => true,
         None => match free_id(&ds.g, x) {
-            Some(_) => builtin_names(ds, x),
+            Some(_) => open_writes(ds, x),
             None => false,
         },
     }
@@ -202,7 +236,7 @@ fn args_shown(ds: &Defs, xs: &[GArg]) -> Option<Vec<u8>>
         if !first {
             out.extend_from_slice(b", ");
         }
-        show_open(&ds.store, &ds.decls, &ds.g, &ds.tvars, *t, &mut out);
+        show_open(&ds.names, &ds.store, &ds.decls, &ds.g, &ds.tvars, *t, &mut out);
         first = false;
     }
     Some(out)
@@ -272,15 +306,15 @@ fn declared_shown(ds: &Defs, h: u32) -> Option<Vec<u8>>
     inner_shown(ds, h)
 }
 
-/// An open type as Julia 1.14 prints it (`pm.open_shown`): by `show_open` when its type names are builtin
-/// ones, else by `declared_shown`; none for what neither writes.
+/// An open type as Julia 1.14 prints it (`pm.open_shown`): by `show_open` where it writes it
+/// (`open_writes`), else by `declared_shown`; none for what neither writes.
 fn open_shown(ds: &Defs, h: u32) -> Option<Vec<u8>>
     requires { length (pr.Defs.g ds.now) < 2 ^ 32 }
     ensures { result ≡ pm.open_shown ds.now h }
 {
-    if builtin_names(ds, h) {
+    if open_writes(ds, h) {
         let mut shown: Vec<u8> = Vec::new();
-        show_open(&ds.store, &ds.decls, &ds.g, &ds.tvars, h, &mut shown);
+        show_open(&ds.names, &ds.store, &ds.decls, &ds.g, &ds.tvars, h, &mut shown);
         return Some(shown);
     }
     declared_shown(ds, h)
@@ -307,6 +341,140 @@ pub fn open_value(h: u32, ds: &Defs) -> Outcome
             Some(d) => Outcome::Ok(Value::Type(open_ref(&ds.g, h), Box::new(d))),
             None => Outcome::Thrown(Exception::Refused(3055)),
         },
+    }
+}
+
+// ---- A constant that renames a type of the program's (R1599, `pm.renames`)
+
+/// Whether declaration `d` is the program's own (`pm.own_decl`).
+fn own_decl(ds: &Defs, d: u32) -> bool
+    ensures { result ≡ pm.own_decl ds.now d }
+{
+    let i = d as usize;
+    (i < ds.decls.len()) && ds.decls[i].name_module == MODULE_MAIN
+}
+
+/// Whether the type at `a` is a declaration of the program's own (`pm.own_type`).
+fn own_type(ds: &Defs, a: u32) -> bool
+    ensures { result ≡ pm.own_type ds.now a }
+{
+    let i = a as usize;
+    if i >= ds.store.len() {
+        return false;
+    }
+    match &ds.store[i] {
+        Node::Nominal(d) => own_decl(ds, *d),
+        _ => false,
+    }
+}
+
+/// Whether a union's member is one of the program's types, or `Type{}` of one (`pm.own_member`).
+fn own_member(ds: &Defs, a: u32) -> bool
+    ensures { result ≡ pm.own_member ds.now a }
+{
+    let i = a as usize;
+    if i >= ds.store.len() {
+        return false;
+    }
+    match &ds.store[i] {
+        Node::Nominal(d) => own_decl(ds, *d),
+        Node::TypeOf(b) => own_type(ds, *b),
+        _ => false,
+    }
+}
+
+/// Whether declaration `d` is an instance of a type of the program's with parameters (`pm.own_instance`).
+fn own_instance(ds: &Defs, d: u32) -> bool
+    ensures { result ≡ pm.own_instance ds.now d }
+{
+    let i = d as usize;
+    own_decl(ds, d) && (i < ds.decls.len()) && ds.decls[i].params.len() > 0
+}
+
+/// Whether the closed type at `a` is one that a constant renames (`pm.renames_closed`).
+fn renames_closed(ds: &Defs, a: u32) -> bool
+    ensures { result ≡ pm.renames_closed ds.now a }
+{
+    let i = a as usize;
+    if i >= ds.store.len() {
+        return false;
+    }
+    match &ds.store[i] {
+        Node::Nominal(d) => own_instance(ds, *d),
+        Node::Union(xs) => {
+            for x in xs {
+                if own_member(ds, *x) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether the open type at `h`, its binders taken off, is the program's own (`pm.own_top`).
+fn own_top(ds: &Defs, h: u32) -> bool
+    ensures { result ≡ pm.own_top ds.now h }
+{
+    let b = run_of(&ds.g, h).1 as usize;
+    if b >= ds.g.len() {
+        return false;
+    }
+    match &ds.g[b] {
+        GNode::Closed(a) => own_type(ds, *a),
+        GNode::App(w, _) => *w as usize >= TYPENAME_COUNT,
+        _ => false,
+    }
+}
+
+/// The same of an open union's member, or of `t` in a member `Type{t}` (`pm.own_open`).
+fn own_open(ds: &Defs, h: u32) -> bool
+    ensures { result ≡ pm.own_open ds.now h }
+{
+    let b = run_of(&ds.g, h).1 as usize;
+    if b >= ds.g.len() {
+        return false;
+    }
+    match &ds.g[b] {
+        GNode::Closed(a) => own_member(ds, *a),
+        GNode::GTypeOf(t) => own_top(ds, *t),
+        GNode::App(w, _) => *w as usize >= TYPENAME_COUNT,
+        _ => false,
+    }
+}
+
+/// Whether the open type at `h` is one that a constant renames (`pm.renames_open`).
+fn renames_open(ds: &Defs, h: u32) -> bool
+    ensures { result ≡ pm.renames_open ds.now h }
+{
+    let b = run_of(&ds.g, h).1 as usize;
+    if b >= ds.g.len() {
+        return false;
+    }
+    match &ds.g[b] {
+        GNode::App(w, _) => (*w as usize >= TYPENAME_COUNT) && name_of(&ds.wrappers, h).is_none(),
+        GNode::GUnion(xs) => {
+            for x in xs {
+                if own_open(ds, *x) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether a constant that holds `v` renames a type of the program's (`pm.renames`): Julia then writes the
+/// type by the constant's name wherever it prints, also in values made before.
+pub fn renames(ds: &Defs, v: &Value) -> bool
+    ensures { result ≡ pm.renames ds.now v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(a), _) => renames_closed(ds, *a),
+        Value::Type(TyRef::TyG(h, _, _), _) => renames_open(ds, *h),
+        _ => false,
     }
 }
 
