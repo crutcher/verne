@@ -586,7 +586,7 @@ println(f())`,
 There is one \`x\`, and its last value is 2: an assignment goes to the local that exists
 ([scope](julia:doc/src/manual/variables-and-scoping.md#L238)). Only variables that are new in the body are fresh in
 each round ([loops](julia:doc/src/manual/variables-and-scoping.md#L653)). New in 1.14: 1.13 prints 2.`,
-        refused: { code: "R1018", liftedBy: [1658, 2060] },
+        refused: { code: "R4901", liftedBy: [1658, 2060] },
       },
       {
         slug: "return_in_finally",

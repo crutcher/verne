@@ -1,0 +1,227 @@
+-- Vectors (#2061): `T[a, b, …]` and `T[]`, Base's `getindex(::Type{T}, vals...)` (rc2's `array.jl:445`),
+-- as a host transcription (docs/design/arrays.md §4, rule 1), and the reads of a vector that `for`, `a[i]`
+-- and `a[end]` lower to.
+--
+-- A vector is two cells on the heap, as rc2 lays one out: a `Memory{T}` cell holding the elements, and a
+-- `Vector{T}` cell holding the memory (its `ref`, at offset 0) and its size `(n,)`. Their declarations
+-- are the instances of Core's `Array` and `GenericMemory` (#2058), which have no fields yet, so every
+-- other builtin on a value holding one is refused here (R4900) before it could read the cells as a
+-- struct's fields: `Reflect.run_builtin_at` sends such a call here (`array_call`) in place of its own
+-- path. `===`, `typeof`, `isa` and the like see the value only, and keep their path (`passes`).
+--
+-- An element is stored as rc2's `setindex!` stores it, `x isa T ? x : convert(T, x)`: by
+-- `Reflect.literal_p`, through `Reflect.convert_h`, the conversion a typed global and a typed field take.
+from Prim.Native.Nat use ℕ, ◌^◌, ◌-◌, ◌+◌
+from native.Bool use eqb, ltb, leb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from native.List use get_elem?, length
+from RattleGenerated.Prelude use Result, Ok, Err
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Values, vnil, vcons, Outcome, ok, thrown, refused, ref, instance, tuple, typ, ty_a, int,
+    bool, nothing, undef, undef_ref_error, of_list, to_list, Exception
+from Rattle.types.types use Node, Nominal, Decl, builtins-COUNT, builtins-NUMBER, builtins-TYPENAME_ARRAY,
+    builtins-TYPENAME_GENERICMEMORY, builtins-TYPENAME_GENERICMEMORYREF
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Flags use decl_abstract
+use Rattle.types.specs.Typeof as t
+use Rattle.types.specs.Atoms as sa
+use Rattle.types.specs.Nodes as nd
+from Rattle.eval.specs.Process use Defs, Cell
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Params as pm
+use Rattle.eval.specs.Define as d
+
+-- Whether declaration `d` is an instance of Core's `Array`, `GenericMemory` or `GenericMemoryRef`: a
+-- value of it holds elements in a cell, not fields.
+abbrev pub container_decl : List Decl → ℕ → Bool
+container_decl ds k = elim (get_elem? ds k) [
+  | some dl ↦ eqb (Decl.wrapper dl) builtins-TYPENAME_ARRAY || eqb (Decl.wrapper dl) builtins-TYPENAME_GENERICMEMORY
+      || eqb (Decl.wrapper dl) builtins-TYPENAME_GENERICMEMORYREF
+  | none ↦ false
+]
+
+-- Whether declaration `d` is an instance of `Array`.
+abbrev pub vector_decl : List Decl → ℕ → Bool
+vector_decl ds k = elim (get_elem? ds k) [ | some dl ↦ eqb (Decl.wrapper dl) builtins-TYPENAME_ARRAY | none ↦ false ]
+
+-- Whether a value is one itself.
+abbrev pub is_container : List Decl → Value → Bool
+is_container ds (ref k c n) = container_decl ds k
+is_container ds (instance k n x) = container_decl ds k
+is_container ds other = false
+
+-- Whether a value holds one: itself, inside a tuple, or in an immutable instance's fields.
+abbrev mutual
+  pub has_container : List Decl → Value → Bool
+  has_container ds (tuple xs) = any_container ds xs
+  has_container ds (instance k n x) = container_decl ds k || has_container ds x
+  has_container ds (ref k c n) = container_decl ds k
+  has_container ds other = false
+  pub any_container : List Decl → Values → Bool
+  any_container ds vnil = false
+  any_container ds (vcons x xs) = has_container ds x || any_container ds xs
+
+-- Whether any of the values holds one.
+abbrev pub containers_in : List Decl → List Value → Bool
+containers_in ds [] = false
+containers_in ds (v ∷ vs) = has_container ds v || containers_in ds vs
+
+-- Whether operation `o` takes its arguments as values, never reading inside one: `===`, `!==`, `typeof`,
+-- `isa`, `typeassert`, `tuple`, `<:` and `setglobal!`.
+abbrev pub opaque_op : ℕ → Bool
+opaque_op o = ops.is_egal o || ops.is_not_egal o || ops.is_typeof o || ops.is_isa o || ops.is_typeassert o || ops.is_tuple o
+  || ops.is_subtype o || ops.is_setglobal o
+
+-- Whether operation `o` reads its first argument's fields and takes the rest as values: `getfield`,
+-- `setfield!` and `isdefined`.
+abbrev pub field_op : ℕ → Bool
+field_op o = ops.is_getfield o || ops.is_setfield o || ops.is_isdefined o
+
+-- Whether operation `o` reads its first argument's elements, the rest being indices or states:
+-- `getindex`, `length`, `iterate`, `indexed_iterate`, `first`, `last`, `firstindex`, `lastindex` and
+-- `isempty`.
+abbrev pub index_op : ℕ → Bool
+index_op o = ops.is_getindex o || ops.is_length o || ops.is_iterate o || ops.is_indexed_iterate o || ops.is_first o
+  || ops.is_last o || ops.is_firstindex o || ops.is_lastindex o || ops.is_isempty o
+
+-- `passes` past the operations that never read inside a value: the first argument no vector or memory,
+-- and an operation on its fields, or on its elements with no vector or memory among the rest.
+abbrev pub reads_ok : List Decl → ℕ → List Value → Bool
+reads_ok ds o [] = false
+reads_ok ds o (v ∷ vs) = cond (is_container ds v) false (field_op o || (index_op o && not (containers_in ds vs)))
+
+-- Whether builtin operation `o` on `vs`, which hold a vector or a memory, keeps its own path: one that
+-- never reads inside a value; one that reads its first argument's fields or elements, when that argument
+-- is no vector or memory (a tuple holding one), the rest, for the index operations, holding none.
+abbrev pub passes : List Decl → ℕ → List Value → Bool
+passes ds o vs = opaque_op o || reads_ok ds o vs
+
+-- Whether the first value is a type.
+abbrev pub type_first : List Value → Bool
+type_first (typ r n ∷ vs) = true
+type_first other = false
+
+-- Whether a call of operation `o` on `vs` is a typed literal: `getindex` with a type first.
+abbrev pub typed_literal : ℕ → List Value → Bool
+typed_literal o vs = ops.is_getindex o && type_first vs
+
+-- Whether a builtin call of operation `o` on `vs` is answered here: a typed literal, or any call on
+-- values holding a vector or a memory that doesn't keep its own path (`passes`).
+-- Shut, so that a proof about a call on values it doesn't know (`reval`'s `iter_r`) splits on none of them;
+-- a proof that computes a call opens it.
+unfoldable pub array_call : List Decl → ℕ → List Value → Bool
+array_call ds o vs = typed_literal o vs || (not (passes ds o vs) && containers_in ds vs)
+
+-- The declaration of the type at handle `h`, if it is nominal.
+abbrev pub nominal_at : List Node → ℕ → Option ℕ
+nominal_at store h = elim (get_elem? store h) [ | some m ↦ nd.nominal_of m | none ↦ none ]
+
+-- `Vector{T}` or `Memory{T}` of the type value `t`, by the wrapper at handle `w` (`Params.apply_param`): its
+-- declaration and its name as Julia prints it; none where it is no declared type's instance.
+abbrev pub instance_of : ℕ → Value → Defs → Option (ℕ × List ℕ) × Defs
+instance_of w x ds = (elim (pm.apply_param w (x ∷ []) ds).0 [
+    | ok (typ (ty_a h) n) ↦ elim (nominal_at (Defs.store (pm.apply_param w (x ∷ []) ds).1) h) [ | some k ↦ some (k, n) | none ↦ none ]
+    | other ↦ none
+  ], (pm.apply_param w (x ∷ []) ds).1)
+
+-- What a vector of the type value `x` is made of: `T`'s handle, `Vector{T}`'s declaration and name, then
+-- `Memory{T}`'s. A `T` that isn't a type value, or whose `Vector{T}` isn't a declared type's instance yet (a
+-- union, a tuple type, an open type), is refused (R4901).
+abbrev pub VecTypes : Type 0
+VecTypes = ℕ × ℕ × List ℕ × ℕ × List ℕ
+
+abbrev pub types_at : ℕ → Value → Defs → Result VecTypes Exception × Defs
+types_at th x ds = elim (instance_of pm.VEC_HEAD x ds).0 [
+  | some v ↦ elim (instance_of pm.MEM_HEAD x (instance_of pm.VEC_HEAD x ds).1).0 [
+      | some m ↦ (Ok (th, v.0, v.1, m.0, m.1), (instance_of pm.MEM_HEAD x (instance_of pm.VEC_HEAD x ds).1).1)
+      | none ↦ (Err (refused 4901), (instance_of pm.MEM_HEAD x (instance_of pm.VEC_HEAD x ds).1).1)
+    ]
+  | none ↦ (Err (refused 4901), (instance_of pm.VEC_HEAD x ds).1)
+]
+
+abbrev pub literal_types : Value → Defs → Result VecTypes Exception × Defs
+literal_types (typ (ty_a th) n) ds = types_at th (typ (ty_a th) n) ds
+literal_types other ds = (Err (refused 4901), ds)
+
+-- The two cells of a vector of the elements `es` of the types `ty`, at `mc` and `mc + 1`: its memory, and
+-- itself, holding the memory and the size.
+abbrev pub vector_cells : VecTypes → ℕ → List Value → List Cell
+vector_cells ty mc es = record { decl = ty.3; name = ty.4; fields = es }
+  ∷ record { decl = ty.1; name = ty.2; fields = ref ty.3 mc ty.4 ∷ tuple (of_list (int (length es) ∷ [])) ∷ [] } ∷ []
+
+-- A new vector of the elements `es`, of the types `literal_types` gave: a `Memory{T}` cell holding them,
+-- then a `Vector{T}` cell holding it and the size, and the vector. A heap past 32 bits is refused (R4904).
+abbrev pub push_vector : VecTypes → List Value → List Cell → Outcome × List Cell
+push_vector ty es h = cond (ltb (length h) 4294967295) (ok (ref ty.1 (length h + 1) ty.2), h ++ vector_cells ty (length h) es)
+  (thrown (refused 4904), h)
+
+-- The size `(n,)` a vector's cell holds: `n`; none for anything else.
+abbrev pub size_of : Value → Option ℕ
+size_of (tuple (vcons (int n) vnil)) = some n
+size_of other = none
+
+-- The cell of the memory of the vector in cell `c`; none for a cell that isn't laid out as `literal` lays
+-- one: a memory and a size `(n,)`, the memory holding `n` values.
+abbrev pub memory_of : List Cell → ℕ → Option ℕ
+memory_of h c = elim (get_elem? h c) [
+  | some cl ↦ elim (Cell.fields cl) [
+      | (ref k m n ∷ z ∷ []) ↦ elim (size_of z) [
+          | some s ↦ elim (get_elem? h m) [
+              | some mcl ↦ cond (eqb (length (Cell.fields mcl)) s) (some m) none
+              | none ↦ none
+            ]
+          | none ↦ none
+        ]
+      | other ↦ none
+    ]
+  | none ↦ none
+]
+
+-- An element as a read gives it: rc2's `UndefRefError` for an unset one.
+abbrev pub read_elem : Value → Outcome
+read_elem undef = thrown undef_ref_error
+read_elem v = ok v
+
+-- Element `i` (from 1) of the elements `es`: rc2's `UndefRefError` for an unset one; an index out of
+-- bounds (rc2's `BoundsError`, whose text shows the vector) is refused (R4903).
+abbrev pub element_at : List Value → ℕ → Outcome
+element_at es i = cond (ltb i 1 || ltb (length es) i) (thrown (refused 4903))
+  (elim (get_elem? es (i - 1)) [ | some v ↦ read_elem v | none ↦ thrown (refused 4903) ])
+
+-- `iterate(a, i)`, rc2's `iterate(A::Array, i=1)`: element `i` and `i + 1` while `i` is an index,
+-- compared unsigned as rc2 compares it, else `nothing` (`Int(-1)`'s word too: no vector has `2^64 - 1`
+-- elements).
+abbrev pub iterate_at : List Value → ℕ → Outcome
+iterate_at es i = cond (ltb i 1 || ltb (length es) i || eqb i 18446744073709551615) (ok nothing)
+  (elim (element_at es i) [ | ok v ↦ ok (tuple (of_list (v ∷ int (i + 1) ∷ []))) | thrown e ↦ thrown e ])
+
+-- Operation `o` on the vector with elements `es` and the other arguments: `length`, `getindex` and
+-- `iterate` with an `Int`, `firstindex`, `lastindex` and `isempty`. Anything else is refused (R4900).
+abbrev pub vector_op : ℕ → List Value → List Value → Outcome
+vector_op o es [] = cond (ops.is_length o || ops.is_lastindex o) (ok (int (length es)))
+  (cond (ops.is_firstindex o) (ok (int 1))
+    (cond (ops.is_isempty o) (ok (bool (eqb (length es) 0)))
+      (cond (ops.is_iterate o) (iterate_at es 1) (thrown (refused 4900)))))
+vector_op o es (int i ∷ []) = cond (ops.is_getindex o) (element_at es i)
+  (cond (ops.is_iterate o) (iterate_at es i) (thrown (refused 4900)))
+vector_op o es other = thrown (refused 4900)
+
+-- An operation on the value `v` first, with the rest `vs`: on a vector, `vector_op` on its elements;
+-- anything else is refused (R4900).
+abbrev pub on_first : ℕ → Value → List Value → List Decl → List Cell → Outcome
+on_first o (ref k c n) vs ds h = cond (vector_decl ds k)
+  (elim (memory_of h c) [
+    | some m ↦ elim (get_elem? h m) [ | some mcl ↦ vector_op o (Cell.fields mcl) vs | none ↦ thrown (refused 4900) ]
+    | none ↦ thrown (refused 4900)
+  ])
+  (thrown (refused 4900))
+on_first o other vs ds h = thrown (refused 4900)
+
+-- A builtin call that `array_call` sends here, other than a typed literal (which `Reflect.literal_p` makes):
+-- an operation on a vector first (`vector_op`); anything else is refused (R4900).
+abbrev pub call : List ℕ → List Value → List Decl → List Cell → Outcome
+call n [] ds h = thrown (refused 4900)
+call n (v ∷ vs) ds h = on_first (b.op_of n) v vs ds h
