@@ -1,0 +1,292 @@
+-- **A program's statements, one after another, keep the values valid** (#4391), as lowering runs them: each lowered,
+-- made the code of the module it runs in (`Run.home`), its methods' bodies after the program's (`next_bodies`), and run
+-- through a host (`RunWith.Host`).
+--
+-- - `Sound p`: a process whose values are valid (`ValidP`) and whose bodies' literals are (`fits_bodies`).
+-- - `HostFits hs G`: the host's binding replies with valid values from the states in `G` (eval's `BindingFits`), and what
+--   the host does between two statements keeps both. `kept-fits`: the host of a binding alone.
+-- - `Lowers`: every literal of the code that lowering makes is valid. `proofs/ValidRun.antt` gives it
+--   (`lowers`, from `Operands.lower-literals` and `body-literals`).
+-- - `run-valid`: a whole program (`run_at_h`); `until-valid`: up to where it loads a file (`go_h`), as the session runs it.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.List use length, get_elem?
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use Result, Ok, Err
+from Rattle.base.specs use Value, Exception, ok, thrown
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, Rhs, Module, rhs_call, rhs_atom, global, literal, ssa, slot, main as m_main, core as m_core, base as m_base, user as m_user
+from Rattle.ir.specs.Linear use renumber
+from Rattle.xir.specs use XCode, embed, embed_all, embed_code
+use Rattle.ir.specs as i
+from Rattle.facts.specs.Lemmas.Cases use and-both, and-l, and-r
+from Rattle.facts.specs.Lemmas.State use done, stop as halt
+from Rattle.eval.specs.Process use Process, Event, emit, uncaught, emit_all
+from Rattle.eval.specs.Store use bodies_of, naming_of, with_naming, with_bodies
+from Rattle.eval.specs.EvalIr use finished, out_of_fuel, prog_bodies, depth, Result as RunResult
+use Rattle.eval.specs.EvalIr as ev
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Seen as sn
+from Rattle.eval.specs.Foreign use Answer
+from Rattle.eval.specs.Lemmas.Valid use fits, fits_o
+from Rattle.eval.specs.Lemmas.ValidStep use fits_op, fits_ops, fits_rhs, fits_st, fits_sts
+from Rattle.eval.specs.Lemmas.ValidStore use ValidP
+from Rattle.eval.specs.Lemmas.ValidRun use BindingFits, BodiesFit, CodeFits, fits_code, code-fits, fits_r, both-fits, valid-top, valid-from
+from Rattle.lower.specs.Desugar use desugar, has_def
+from Rattle.lower.specs.Scopes use Error, State, resolve, Res
+from Rattle.lower.specs.Homes use home_op, home_call, home_rhs, home_stmt, home_ci, base_sited
+use Rattle.ast.specs as a
+use Rattle.lower.specs.Lower as lw
+use Rattle.lower.specs.Run as rn
+use Rattle.lower.specs.RunWith as rw
+from Rattle.lower.specs.Lemmas.ValidMarks use marked-keeps
+
+-- ---- Code whose literals are valid
+
+abbrev pub fits_ci : CodeInfo → Bool
+fits_ci c = fits_sts (CodeInfo.code c)
+
+abbrev pub fits_cis : List CodeInfo → Bool
+fits_cis [] = true
+fits_cis (c ∷ cs) = fits_ci c && fits_cis cs
+
+abbrev pub fits_codes : List XCode → Bool
+fits_codes [] = true
+fits_codes (c ∷ cs) = fits_code (XCode.code c) && fits_codes cs
+
+abbrev pub fits_bodies : Option (List XCode) → Bool
+fits_bodies none = true
+fits_bodies (some bs) = fits_codes bs
+
+embed-fits : (ss : List Stmt) → fits_code (embed_code ss) ≡ fits_sts ss
+embed-fits [] = refl
+embed-fits (s ∷ ss) = ap (λ b. fits_st s && b) (embed-fits ss)
+
+pub ci-code : (c : CodeInfo) → fits_ci c ≡ true → CodeFits (embed c)
+ci-code c h = code-fits (embed c) (embed-fits (CodeInfo.code c) ∙ h)
+
+codes-at : (bs : List XCode) (k : ℕ) (b : XCode) → fits_codes bs ≡ true → get_elem? bs k ≡ some b → CodeFits b
+codes-at [] k b h e = absurd (grind (e))
+codes-at (x ∷ xs) zero b h e = code-fits b (grind (and-l (fits_code (XCode.code x)) (fits_codes xs) h, e))
+codes-at (x ∷ xs) (suc k) b h e = codes-at xs k b (and-r (fits_code (XCode.code x)) (fits_codes xs) h) e
+
+pub bodies-fit : (bs : Option (List XCode)) → fits_bodies bs ≡ true → BodiesFit bs
+bodies-fit bs h zero b e = absurd (grind (e))
+bodies-fit none h (suc k) b e = absurd (grind (e))
+bodies-fit (some bs) h (suc k) b e = codes-at bs k b h e
+
+embed_all-fits : (cs : List CodeInfo) → fits_cis cs ≡ true → fits_codes (embed_all cs) ≡ true
+embed_all-fits [] h = refl
+embed_all-fits (c ∷ cs) h = and-both (fits_code (embed_code (CodeInfo.code c))) (fits_codes (embed_all cs)) (embed-fits (CodeInfo.code c) ∙ and-l (fits_ci c) (fits_cis cs) h)
+  (embed_all-fits cs (and-r (fits_ci c) (fits_cis cs) h))
+
+codes-append : (xs ys : List XCode) → fits_codes xs ≡ true → fits_codes ys ≡ true → fits_codes (xs ++ ys) ≡ true
+codes-append [] ys hx hy = hy
+codes-append (x ∷ xs) ys hx hy = and-both (fits_code (XCode.code x)) (fits_codes (xs ++ ys)) (and-l (fits_code (XCode.code x)) (fits_codes xs) hx)
+  (codes-append xs ys (and-r (fits_code (XCode.code x)) (fits_codes xs) hx) hy)
+
+next-fits : (bs : Option (List XCode)) (d : Bool) (cs : List CodeInfo) → fits_bodies bs ≡ true → fits_cis cs ≡ true → fits_bodies (rn.next_bodies bs d cs) ≡ true
+next-fits none false cs hb hc = refl
+next-fits none true cs hb hc = embed_all-fits cs hc
+next-fits (some bs) d cs hb hc = codes-append bs (embed_all cs) hb (embed_all-fits cs hc)
+
+-- ---- In the module it runs in: Main's globals another module's, and the module's value where `declare_global` reads it
+
+home_op-fits : (m : Module) (x : Operand) → fits_op (home_op m x) ≡ fits_op x
+home_op-fits m (global m_main x) = refl
+home_op-fits m (global m_base x) = refl
+home_op-fits m (global m_core x) = refl
+home_op-fits m (global (m_user k) x) = refl
+home_op-fits m (slot s) = refl
+home_op-fits m (ssa s) = refl
+home_op-fits m (literal v) = refl
+
+home_ops-fits : (m : Module) (xs : List Operand) → fits_ops (map (home_op m) xs) ≡ fits_ops xs
+home_ops-fits m [] = refl
+home_ops-fits m (x ∷ xs) = λ i. home_op-fits m x i && home_ops-fits m xs i
+
+home_call-fits : (cs : List Stmt) (m : Module) (v : Value) (xs : List Operand) → fits v ≡ true → fits_ops xs ≡ true → fits_ops (home_call cs m v xs) ≡ true
+home_call-fits cs m v xs hv h = grind (hv, h, home_ops-fits m)
+
+home_rhs-fits : (cs : List Stmt) (m : Module) (v : Value) (r : Rhs) → fits v ≡ true → fits_rhs r ≡ true → fits_rhs (home_rhs cs m v r) ≡ true
+home_rhs-fits cs m v (rhs_call xs) hv h = home_call-fits cs m v xs hv h
+home_rhs-fits cs m v (rhs_atom x) hv h = home_op-fits m x ∙ h
+
+home_stmt-fits : (cs : List Stmt) (m : Module) (v : Value) (s : Stmt) → fits v ≡ true → fits_st s ≡ true → fits_st (home_stmt cs m v s) ≡ true
+home_stmt-fits cs m v (i.call xs) hv h = home_call-fits cs m v xs hv h
+home_stmt-fits cs m v (i.assign t r) hv h = home_rhs-fits cs m v r hv h
+home_stmt-fits cs m v s hv h = grind (h, home_op-fits m, home_ops-fits m)
+
+home_all-fits : (cs : List Stmt) (m : Module) (v : Value) (ss : List Stmt) → fits v ≡ true → fits_sts ss ≡ true → fits_sts (map (home_stmt cs m v) ss) ≡ true
+home_all-fits cs m v [] hv h = refl
+home_all-fits cs m v (s ∷ ss) hv h = and-both (fits_st (home_stmt cs m v s)) (fits_sts (map (home_stmt cs m v) ss)) (home_stmt-fits cs m v s hv (and-l (fits_st s) (fits_sts ss) h))
+  (home_all-fits cs m v ss hv (and-r (fits_st s) (fits_sts ss) h))
+
+pub home-fits : (p : Process) (c : CodeInfo) → fits_ci c ≡ true → fits_ci (rn.home p c) ≡ true
+home-fits p c h = grind (h, λ (m : Module) (v : Value) (hv : fits v ≡ true). home_all-fits (CodeInfo.code c) m v (CodeInfo.code c) hv h)
+
+homes-fits : (p : Process) (cs : List CodeInfo) → fits_cis cs ≡ true → fits_cis (map (rn.home p) cs) ≡ true
+homes-fits p [] h = refl
+homes-fits p (c ∷ cs) h = and-both (fits_ci (rn.home p c)) (fits_cis (map (rn.home p) cs)) (home-fits p c (and-l (fits_ci c) (fits_cis cs) h)) (homes-fits p cs (and-r (fits_ci c) (fits_cis cs) h))
+
+-- ---- What lowering makes
+
+abbrev pub Lowers : Type 0
+Lowers = ((names : List (List ℕ)) (k : ℕ) (r : Res) → fits_ci (renumber (lw.lower_at names k r)) ≡ true) × ((d : lw.Def) → fits_ci (renumber (lw.body_of d)) ≡ true)
+
+bodies_code-fits : Lowers → (ds : List lw.Def) → fits_cis (rn.bodies_code ds) ≡ true
+bodies_code-fits hl [] = refl
+bodies_code-fits hl (d ∷ ds) = and-both (fits_ci (renumber (lw.body_of d))) (fits_cis (rn.bodies_code ds)) (hl.1 d) (bodies_code-fits hl ds)
+
+stmt_bodies-fits : Lowers → (known others : List (List ℕ)) (g : pr.Gen) (k : ℕ) (e : a.Expr) → fits_cis (rn.stmt_bodies known others g k e) ≡ true
+stmt_bodies-fits hl known others g k e = elim (has_def (desugar e)) as (λ c. fits_cis (cond c
+    (rn.bodies_code (lw.defs_at (State.names (resolve known (desugar e)).1) (rn.base_of k e) (rn.stmt_tree known others g e))) []) ≡ true) [
+  | true ↦ bodies_code-fits hl (lw.defs_at (State.names (resolve known (desugar e)).1) (rn.base_of k e) (rn.stmt_tree known others g e))
+  | false ↦ refl
+]
+
+abbrev fits_low : Result CodeInfo Error → Bool
+fits_low (Ok ci) = fits_ci ci
+fits_low (Err x) = true
+
+lower_stmt-fits : Lowers → (known others : List (List ℕ)) (g : pr.Gen) (k : ℕ) (e : a.Expr) → fits_low (rn.lower_stmt known others g k e) ≡ true
+lower_stmt-fits hl known others g k e = elim (State.err (resolve known (desugar e)).1) as (λ o. fits_low (elim o [
+    | none ↦ Ok (renumber (lw.lower_at (State.names (resolve known (desugar e)).1) (rn.base_of k e) (rn.stmt_tree known others g e))) | some x ↦ Err x ]) ≡ true) [
+  | none ↦ hl.0 (State.names (resolve known (desugar e)).1) (rn.base_of k e) (rn.stmt_tree known others g e)
+  | some x ↦ refl
+]
+
+-- ---- The program's run
+
+-- **A process whose values are valid, and whose bodies' literals are.**
+abbrev pub Sound : Process → Type 0
+Sound p = ValidP p × (fits_bodies (bodies_of p) ≡ true)
+
+-- How a run ended: its value is valid. (What a report shows of an exception, `Seen.report_view`, isn't asked.)
+abbrev pub fits_end : rn.Ended → Bool
+fits_end (rn.ran (ok v)) = fits v
+fits_end other = true
+
+abbrev pub HostFits : {S : Type 0} → rw.Host S → (S → Type 0) → Type 0
+HostFits {S} hs G = BindingFits hs.0 G × ((s : S) (t : List Event) (p : Process) → G s → Sound p → G (hs.1 s t p).0 × Sound (hs.1 s t p).1)
+
+-- The host of a binding alone does nothing between two statements.
+pub kept-fits : {S : Type 0} (fa : Answer S) (G : S → Type 0) → BindingFits (ev.calls fa) G → HostFits (rw.kept fa) G
+kept-fits fa G hb = (hb, λ s t p g h. (g, h))
+
+-- The host of an environment binding that is told each event, beside a foreign one: the binary's (`relaying`).
+pub bound-fits : {B F : Type 0} (ta ha : bd.Answer B) (fa : Answer F) (G : F → Type 0) → BindingFits (ev.calls fa) G → HostFits (rw.bound_by ta ha fa) (λ s. G s.1)
+bound-fits ta ha fa G hb = (both-fits ta fa G hb, λ s t p g h. (g, h))
+
+-- A step's: its value, the process and the host's state.
+abbrev pub OkW : {S : Type 0} → (S → Type 0) → rw.StepW S → Type 0
+OkW G (done v, p, s) = (fits v ≡ true) × (Sound p × G s)
+OkW G (halt e, p, s) = (fits_end e ≡ true) × (Sound p × G s)
+
+abbrev pub OkLeft : {S : Type 0} → (S → Type 0) → rw.Left S → Type 0
+OkLeft G x = (fits_end x.0.0 ≡ true) × (Sound x.0.1 × G x.1)
+
+-- What a program that stops at a load has left: how it ended, or the value and the process at the load.
+abbrev pub OkUntil : {S : Type 0} → (S → Type 0) → rw.UntilW S → Type 0
+OkUntil G (rn.ran_to e p k, s) = (fits_end e ≡ true) × (Sound p × G s)
+OkUntil G (rn.asks l v k es rest p, s) = (fits v ≡ true) × (Sound p × G s)
+
+mod _ {S : Type 0} (hs : rw.Host S) (G : S → Type 0) (hf : HostFits hs G) (hl : Lowers) where
+  abbrev OkRun : RunResult × Process × S → Type 0
+  OkRun r = (fits_r r.0 ≡ true) × (Sound r.1 × G r.2)
+
+  handed-ok : (e : rn.Ended) (p : Process) (s : S) → fits_end e ≡ true → Sound p → G s → OkW G (rw.handed hs (halt e) p s)
+  handed-ok e p s he h g = let x = hf.1 s (Process.trace p) p g h in (he, (x.1, x.0))
+
+  run_code-ok : (fuel : ℕ) (ci : CodeInfo) (bs : Option (List XCode)) (p : Process) (s : S) → fits_ci ci ≡ true → fits_bodies bs ≡ true → ValidP p → fits_bodies (bodies_of p) ≡ true → G s
+      → OkRun (rw.run_code_h hs fuel ci bs p s)
+  run_code-ok fuel ci none p s hc hb h hp g =
+    let x = hf.1 s (Process.trace p) p g (h, hp) in
+    let r = valid-from hs.0 G hf.0 none (bodies-fit none refl) depth fuel (embed ci) (hs.1 s (Process.trace p) p).1 (hs.1 s (Process.trace p) p).0 (ci-code ci hc) x.1.0 x.0 in
+    (r.0, ((r.1.0.1, refl), r.1.1))
+  run_code-ok fuel ci (some bs) p s hc hb h hp g =
+    let q = with_bodies (some bs) p in
+    let x = hf.1 s (Process.trace q) q g (h, hb) in
+    let y = hs.1 s (Process.trace q) q in
+    let r = valid-top hs.0 G hf.0 depth fuel (embed ci) y.1 y.0 (ci-code ci hc) (bodies-fit (bodies_of y.1) x.1.1) x.1.0 x.0 in
+    (r.0, ((r.1, x.1.1), r.2))
+
+  ended-ok : (r : RunResult × Process × S) → OkRun r → OkW G (rw.ended_of_h hs r)
+  ended-ok (out_of_fuel, p, s) h = let y = hf.1 s [] p h.1.1 h.1.0 in (refl, (y.1, y.0))
+  ended-ok (finished (ok v), p, s) h = let y = hf.1 s [] p h.1.1 h.1.0 in (h.0, (y.1, y.0))
+  ended-ok (finished (thrown e), p, s) h =
+    let y = hf.1 s (uncaught (sn.report_view (sn.main_pairs p) e) ∷ []) (emit (uncaught (sn.report_view (sn.main_pairs p) e)) p) h.1.1 h.1.0 in (refl, (y.1, y.0))
+
+  after_lower-ok : (fuel : ℕ) (e : a.Expr) (p : Process) (s : S) (lo : Result CodeInfo Error) → fits_low lo ≡ true → Sound p → G s → OkW G (rw.after_lower_h hs fuel e p s lo)
+  after_lower-ok fuel e p s (Err x) hlo h g = handed-ok (rn.lowering_error x) p s refl h g
+  after_lower-ok fuel e p s (Ok ci) hlo h g =
+    let cs = rn.stmt_bodies (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e in
+    let bs = rn.next_bodies (bodies_of p) (has_def (desugar e)) (map (rn.home p) cs) in
+    let q = emit_all (rn.logs_of (rn.stmt_warns (rn.names (rn.here p)) e)) (with_naming (rn.stmt_gen (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) e) p) in
+    ended-ok (rw.run_code_h hs fuel (rn.home p ci) bs q s)
+      (run_code-ok fuel (rn.home p ci) bs q s (home-fits p ci hlo)
+        (next-fits (bodies_of p) (has_def (desugar e)) (map (rn.home p) cs) h.1 (homes-fits p cs (stmt_bodies-fits hl (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)))
+        h.0 h.1 g)
+
+  run_plain-ok : (fuel : ℕ) (e : a.Expr) (p : Process) (s : S) → Sound p → G s → OkW G (rw.run_plain_h hs fuel e p s)
+  run_plain-ok fuel e p s h g = after_lower-ok fuel e p s (rn.lower_stmt (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)
+    (lower_stmt-fits hl (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e) h g
+
+  after_mark-ok : (fuel : ℕ) (x : Option Exception × Process) (s : S) → Sound x.1 → G s → OkW G (rw.after_mark_h hs fuel x s)
+  after_mark-ok fuel (none, q) s h g = run_plain-ok fuel rn.nothing_stmt q s h g
+  after_mark-ok fuel (some y, q) s h g = handed-ok (rn.ran (thrown y)) (emit (uncaught y) q) s refl h g
+
+  -- **One statement.**
+  pub run_one-valid : (fuel : ℕ) (e : a.Expr) (p : Process) (s : S) → Sound p → G s → OkW G (rw.run_one_h hs fuel e p s)
+  run_one-valid fuel e p s h g = by (rn.marker_of e)
+    where
+      by : (o : Option rn.Marker) → OkW G (rw.run_by_h hs fuel e o p s)
+      by none = run_plain-ok fuel e p s h g
+      by (some mk) = let k = marked-keeps mk p in after_mark-ok fuel (rn.marked mk p) s (k.0 h.0, ap fits_bodies k.1 ∙ h.1) g
+
+  bind-ok : (x : rw.StepW S) (k : Value → Process → S → rw.StepW S) → OkW G x → ((v : Value) (q : Process) (t : S) → fits v ≡ true → Sound q → G t → OkW G (k v q t)) → OkW G (rw.bind_w x k)
+  bind-ok (done v, p, s) k h hk = hk v p s h.0 h.1.0 h.1.1
+  bind-ok (halt e, p, s) k h hk = h
+
+  steps-ok : (fuel : ℕ) (v : Value) (es : List a.Expr) (p : Process) (s : S) → fits v ≡ true → Sound p → G s → OkW G (rw.steps_h hs fuel v es p s)
+  steps-ok fuel v [] p s hv h g = (hv, (h, g))
+  steps-ok fuel v (e ∷ es) p s hv h g = bind-ok (rw.run_one_h hs fuel e p s) (λ w q t. rw.steps_h hs fuel w es q t) (run_one-valid fuel e p s h g) (λ w q t hw hq gt. steps-ok fuel w es q t hw hq gt)
+
+  -- **A program, from its statement `k` on.**
+  pub run-valid : (fuel : ℕ) (v : Value) (k : ℕ) (es : List a.Expr) (p : Process) (s : S) → fits v ≡ true → Sound p → G s → OkLeft G (rw.run_at_h hs fuel v k es p s)
+  run-valid fuel v k [] p s hv h g = (hv, (h, g))
+  run-valid fuel v k (e ∷ es) p s hv h g = by (rw.steps_h hs fuel v (rn.parts e) p s) (steps-ok fuel v (rn.parts e) p s hv h g)
+      (λ w q t hw hq gt. run-valid fuel w (k + 1) es q t hw hq gt)
+    where
+      by : (x : rw.StepW S) → OkW G x → ((w : Value) (q : Process) (t : S) → fits w ≡ true → Sound q → G t → OkLeft G (rw.run_at_h hs fuel w (k + 1) es q t)) → OkLeft G (rw.cont_h hs fuel k es x)
+      by (done w, q, t) hx ih = ih w q t hx.0 hx.1.0 hx.1.1
+      by (halt y, q, t) hx ih = hx
+
+  abbrev Ran : Bool → ℕ → ℕ → List a.Expr → (Value → Process → S → rw.UntilW S) → List a.Expr → rw.StepW S → rw.UntilW S
+  Ran ld fuel k rest kont es x = elim x.0 [ | done w ↦ rw.kids_then_h hs ld fuel k rest kont w es x.1 x.2 | halt y ↦ (rn.ran_to y x.1 k, x.2) ]
+
+  kids-ok : (ld : Bool) (fuel k : ℕ) (rest : List a.Expr) (kont : Value → Process → S → rw.UntilW S) (v : Value) (es : List a.Expr) (p : Process) (s : S)
+      → ((w : Value) (q : Process) (t : S) → fits w ≡ true → Sound q → G t → OkUntil G (kont w q t)) → fits v ≡ true → Sound p → G s → OkUntil G (rw.kids_then_h hs ld fuel k rest kont v es p s)
+  kids-ok ld fuel k rest kont v [] p s hk hv h g = hk v p s hv h g
+  kids-ok ld fuel k rest kont v (e ∷ es) p s hk hv h g = at (rn.load_here ld e p)
+      (by (rw.run_one_h hs fuel e p s) (run_one-valid fuel e p s h g) (λ w q t hw hq gt. kids-ok ld fuel k rest kont w es q t hk hw hq gt))
+    where
+      by : (x : rw.StepW S) → OkW G x → ((w : Value) (q : Process) (t : S) → fits w ≡ true → Sound q → G t → OkUntil G (rw.kids_then_h hs ld fuel k rest kont w es q t)) → OkUntil G (Ran ld fuel k rest kont es x)
+      by (done w, q, t) hx ih = ih w q t hx.0 hx.1.0 hx.1.1
+      by (halt y, q, t) hx ih = hx
+      at : (o : Option rn.Load) → OkUntil G (Ran ld fuel k rest kont es (rw.run_one_h hs fuel e p s)) → OkUntil G (elim o [ | some l ↦ (rn.asks l v k (rn.again l e es) rest p, s) | none ↦ Ran ld fuel k rest kont es (rw.run_one_h hs fuel e p s) ])
+      at (some l) hx = (hv, (h, g))
+      at none hx = hx
+
+  pub go_rest-valid : (ld : Bool) (fuel : ℕ) (v : Value) (k : ℕ) (cs : List a.Expr) (p : Process) (s : S) → fits v ≡ true → Sound p → G s → OkUntil G (rw.go_rest_h hs ld fuel v k cs p s)
+  go_rest-valid ld fuel v k [] p s hv h g = (hv, (h, g))
+  go_rest-valid ld fuel v k (c ∷ cs) p s hv h g =
+    kids-ok ld fuel (k + 1) cs (λ w q t. rw.go_rest_h hs ld fuel w (k + 1) cs q t) v (rn.parts c) p s (λ w q t hw hq gt. go_rest-valid ld fuel w (k + 1) cs q t hw hq gt) hv h g
+
+  -- **A program up to its end or to the next file it loads**, as the session runs it and goes on after one.
+  pub until-valid : (ld : Bool) (fuel : ℕ) (v : Value) (k : ℕ) (es rest : List a.Expr) (p : Process) (s : S) → fits v ≡ true → Sound p → G s → OkUntil G (rw.go_h hs ld fuel v k es rest p s)
+  until-valid ld fuel v k es rest p s hv h g =
+    kids-ok ld fuel k rest (λ w q t. rw.go_rest_h hs ld fuel w k rest q t) v es p s (λ w q t hw hq gt. go_rest-valid ld fuel w k rest q t hw hq gt) hv h g
