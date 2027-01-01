@@ -36,10 +36,11 @@ export const FILES = [
 const QUIET = new Set(["using", "import", "export", "public", "@doc", "Identifier", ".", "kw", "tuple", "quote", "call"]);
 
 /** Statements left out though they go in. Of some, dispatch can't decide the signature yet, so they would stop the calls
- * that another method or a builtin answers now. One goes in here, but stops the prelude where it is run as a whole. */
+ * that another method or a builtin answers now. One went in alone and stopped
+ * the whole prelude in a trial merge; on #4561's own tree the whole runs with it. It stays out until #4562 says why. */
 const STOPS: [RegExp, string][] = [
   [/::NamedTuple\s*[,);]/, "dispatch can't decide `::NamedTuple` (R1581)"],
-  [/^const hash_0_imag = /, "the whole prelude refuses its call (R1584)"],
+  [/^const hash_0_imag = /, "the whole prelude refused its call in a trial merge (R1584, #4562)"],
 ];
 
 export type Statement = { file: string; from: number; to: number; module: string; kind: string; names: string; methods: number; not: string; needs: string; at: number; made: string };

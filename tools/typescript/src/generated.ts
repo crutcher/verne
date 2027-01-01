@@ -241,6 +241,15 @@ export function generators(): Generator[] {
       inputs: [AUDIT_SCRIPT, BUILTINS_TABLE],
     },
     {
+      // It writes nothing: its key says which text of the prelude ran last, so it stands after all that the build reads.
+      gen: PRELUDE_RUNS,
+      command: ["bun", PRELUDE_RUNS],
+      outputs: [],
+      needs: null,
+      keyed: true,
+      inputs: [`${cratePath("lower")}/src/prelude_text.rt`],
+    },
+    {
       gen: "tools/typescript/src/answer_unfolded.ts",
       command: null,
       outputs: [`${lexer}/proofs/LexerUnfolded.antt`, `${lexer}/proofs/LiteralsUnfolded.antt`, `${lexer}/proofs/OpsUnfolded.antt`],
@@ -254,6 +263,9 @@ export function generators(): Generator[] {
     },
   ];
 }
+
+/** The check that the prelude runs as a whole. */
+export const PRELUDE_RUNS = "tools/typescript/src/prelude_runs.ts";
 
 const read = (path: string) => (existsSync(path) ? readFileSync(path) : null);
 
@@ -288,15 +300,17 @@ export function juliaBase(julia: string = findJulia()): { id: string; base: stri
   return id && base && existsSync(base) ? { id, base } : null;
 }
 
-/** A keyed generator's key: everything its outputs are a function of (the header says what). */
-export function keyOf(g: Generator, julia: { id: string; base: string }): string {
+/** A keyed generator's key: everything its outputs are a function of (the header says what). Julia is in it if it needs Julia. */
+export function keyOf(g: Generator, julia: { id: string; base: string } | null): string {
   const scripts = g.gen.endsWith(".ts") ? tsClosure(g.gen) : juliaClosure([g.gen]);
   const key = new Key()
     .files("scripts", [...scripts, ...tsClosure("tools/typescript/src/crate_dirs.ts")])
     .text("command", (g.command ?? []).slice(1).join("\0"))  // the words after the binary's machine path
-    .text("julia", julia.id)
-    .tree("base", julia.base)
     .files("outputs", g.outputs);
+  if (g.needs === "julia") {
+    if (julia === null) throw new Error(`${g.gen}: no key without the reference Julia`);
+    key.text("julia", julia.id).tree("base", julia.base);
+  }
   // Only a generator that names inputs hashes them, so the keys recorded before `inputs` stay as they were.
   if (g.inputs?.length) key.files("inputs", g.inputs);
   if (g.facts) key.text("facts", g.facts());
@@ -454,7 +468,7 @@ export function main(argv: string[]): number {
       continue;
     }
     if (g.keyed) {
-      if (julia === null) {
+      if (needs === "julia" && julia === null) {
         console.log(`${gen}: its key can't be computed, since the reference Julia doesn't say its version and Base's directory`);
         bad += 1;
         continue;
@@ -565,7 +579,7 @@ export function fix(files: string[], keyedToo: boolean, amend: boolean, again: s
       bad += 1;
       return true;
     }
-    if (g.keyed && !again.includes(g.gen) && readKeys().get(g.gen) === keyOf(g, julia!)) {
+    if (g.keyed && !again.includes(g.gen) && readKeys().get(g.gen) === keyOf(g, julia)) {
       console.log(`${g.gen}: current (by its key)`);
       return true;
     }
@@ -590,12 +604,12 @@ export function fix(files: string[], keyedToo: boolean, amend: boolean, again: s
     for (const o of differ) changed.add(o);
     if (g.keyed) {
       const keys = readKeys();
-      const key = keyOf(g, julia!);
+      const key = keyOf(g, julia);
       if (keys.get(g.gen) !== key) changed.add(KEYS);
       keys.set(g.gen, key);
       writeKeys(keys);
     }
-    console.log(differ.length > 0 ? `${g.gen}: rewrote ${differ.join(", ")}` : `${g.gen}: ${g.keyed ? "rerun, and its output is the same" : "current"}`);
+    console.log(differ.length > 0 ? `${g.gen}: rewrote ${differ.join(", ")}` : `${g.gen}: ${g.outputs.length === 0 ? "the prelude runs as a whole" : g.keyed ? "rerun, and its output is the same" : "current"}`);
     return true;
   };
   for (const g of gens) if (!turn(g)) break;
