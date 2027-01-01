@@ -17,7 +17,7 @@ each start takes longer the more of Base there is. So the build runs it once and
 - `src/read.rt`: a reader for each type of a process. It takes a value from the front of some bytes and gives it with the rest. Any
   bytes give some value, so nothing here can fail. `specs/Lib.antt` has the same readers as functions on lists, and each
   reader is proved equal to its own.
-- **Written by the build**, by [`prelude_laws`' program](../prelude_laws/print/README.md): `src/bytes.rt`, each list of the process in
+- **Written by the build**, by [`prelude_laws`' program](../prelude_laws/print/README.md): `bytes.rt`, each list of the process in
   parts of at most 32 elements or about 4,000 bytes; `specs/Tables.antt`, which parts a list has; `lemmas/Parts.antt`, a proof for each
   part that its bytes say what `prelude_laws` has there; and `proofs/Bytes.antt`, the answers for parts of several constants.
 - `specs/Base.antt` puts the lists together, and `lemmas/Same.antt` proves that it is `base_process`, by `prelude_laws`' `base-is`.
