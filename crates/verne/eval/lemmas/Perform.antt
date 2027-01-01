@@ -7,28 +7,41 @@
 --   holds is said as far as anything reads it: the flight `t` is the callee's (#3825), and where a write that failed
 --   throws, a value that the call gave at once is stored all the same (`o`).
 -- - `walked-call`: so a walk (`Catching.around`) of that one statement goes on with the value, or ends with the throw.
+-- - `perform-more`: with more fuel a call gives the same, unless its fuel ended.
+-- - `performed-from`, `performed-enter`, `performed-asked`: a call performed from a quiet process, its choice's events told first, as the code
+--   does (`perform_to`); `performed-runs`: the same call from what a noting binding noted (`Noted`).
 -- - `blind-choose`: which call `choose` picks doesn't depend on what was printed before, as `told_m` needs.
-from Prim.Native.Nat use ℕ, suc, zero
-from std.List use List, []
-from native.Bool use eqb, leb
-from std.Bool use true, cond
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌, ◌^◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], ◌++◌, append_assoc, append-nil
+from Rattle.eval.specs.Lemmas.Noted use performed-noted, granted-keeps
+from Rattle.eval.specs.Lemmas.Telling use told_m-quiet
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Eval as tv
+from Rattle.eval.specs.Lemmas.Hosted use begins-more
+from native.List use length, drop
+from Rattle.eval.specs.EvalIr use after as ei-after
+from native.Bool use eqb, leb, ltb
+from std.Bool use true, false, cond
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
-from Rattle.base.specs use Value, Exception, unsupported, ok, thrown
+from Rattle.base.specs use Value, Exception, unsupported, exhausted, ok, thrown
 from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
 from Rattle.eval.specs.Code use Code
 from Rattle.xir.specs use XStmt
 use Rattle.eval.specs.Foreign as fx
-from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.Process use Process, Event, Cell, quiet_p
 from Rattle.eval.specs.Monad use Step, MS, bind
-from Rattle.eval.specs.Calls use Calls, callee_run, answer_value, run_call, perform, chosen, choose
+from Rattle.eval.specs.Calls use Calls, callee_run, answer_value, run_call, caller, perform, chosen, choose, performed_out, granted_to
 from Rattle.eval.specs.EvalIr use
     Answers, Machine, TraceEntry, Frame, Result, finished, out_of_fuel, Control, SControl, next, plain, s_call, s_ask, Asked, ask_call, ask_new, ask_world, ask_resolve,
     ask_address, Dest, to_ssa, Called, ready, enter, asked, answered, deliver, took, put_value, decl_of, has_bodies, s_builtin, s_fn, invoked, bare_m, ready_m, stmt_at, frame_at, with_process, with_flight, with_frame, body_at,
-    returned_from, run_called, run_control, on_called, on_m, s_step, told_since, trace_m, after_m
+    returned_from, run_called, run_control, on_called, on_m, s_step, told_since, told_m, trace_m, after_m, quiet_m, both, runner, failure, heap_end, alloc_of, calls
+from Rattle.eval.specs.Store use Version
+from Rattle.eval.specs.Lemmas.Fuel use runner_more
 from Rattle.eval.specs.Lemmas.Local use Local, blank, restore
 from Rattle.eval.specs.Lemmas.Replies use Heard, heard_step, heeding, told_step, told_m-since
-from Rattle.eval.specs.Lemmas.Trace use Blind, blind-s_builtin, blind-invoked, blind-s_fn, blind-bare, blind-cond, left_after
+from Rattle.eval.specs.Lemmas.Trace use Blind, blind-s_builtin, blind-invoked, blind-s_fn, blind-bare, blind-cond, left_after, after_ms, blind-bind, blind-told_m, blind-took, blind-run_called, blind-runner, quiet_m-after, quiet_m-quiet
 from Rattle.eval.specs.Lemmas.Catching use Walked, at, ended, around, closed, opened, after, above-step, caught_above
 use Rattle.eval.specs.Builtins as b
 
@@ -173,3 +186,182 @@ blind-chosen t bs fv vs none =
 
 pub blind-choose : (t : List Event) (bs : Option (List Code)) (fv : Value) (vs : List Value) → Blind (after_m t) (choose bs fv vs)
 blind-choose t bs fv vs = blind-chosen t bs fv vs (b.builtin_of fv)
+
+-- ---- More fuel for a call
+
+abbrev pub with_fuel : {S : Type 0} → ℕ → Calls S → Calls S
+with_fuel g ca = record { answers = Calls.answers ca; bodies = Calls.bodies ca; levels = Calls.levels ca; fuel = g }
+
+run_call-more : {S : Type 0} (ca : Calls S) (g : ℕ) → Calls.fuel ca ≤ g → (c : Called) (ms : Machine × S)
+    → ((run_call ca c ms).0 ≡ stop exhausted) ⊎ (run_call ca c ms ≡ run_call (with_fuel g ca) c ms)
+run_call-more ca g le (ready v) ms = inr refl
+run_call-more ca g le (asked q) ms = inr refl
+run_call-more ca g le (enter k fr) ms =
+  elim (body_at (Calls.bodies ca) k) as (λ o. body_at (Calls.bodies ca) k ≡ o
+      → ((run_call ca (enter k fr) ms).0 ≡ stop exhausted) ⊎ (run_call ca (enter k fr) ms ≡ run_call (with_fuel g ca) (enter k fr) ms)) [
+    | none ↦ λ e. inr (rw (e) refl)
+    | some body ↦ λ e.
+        elim (runner_more (Calls.answers ca) (Calls.bodies ca) (Calls.fuel ca) g le (Calls.levels ca) body (with_flight [] (with_frame fr ms.0), ms.1)) [
+          | inl dry ↦ inl (grind (e, dry))
+          | inr eq ↦ inr (grind (e, eq))
+        ]
+  ] refl
+
+-- **A call performed with more fuel** gives the same, unless its fuel ended: so a call that ends is met by every fuel from
+-- some one on.
+pub perform-more : {S : Type 0} (ca : Calls S) (g : ℕ) → Calls.fuel ca ≤ g → (pick : MS Machine Called) (w : Version) (p : Process) (s : S)
+    → ((perform ca pick w p s).0 ≡ stop exhausted) ⊎ (perform ca pick w p s ≡ perform (with_fuel g ca) pick w p s)
+perform-more ca g le pick w p s =
+  let x = told_m (Calls.answers ca) pick (caller w p, s) in
+  elim x.0 as (λ z. x.0 ≡ z → ((perform ca pick w p s).0 ≡ stop exhausted) ⊎ (perform ca pick w p s ≡ perform (with_fuel g ca) pick w p s)) [
+    | stop y ↦ λ e. inr (rw (e) refl)
+    | done c ↦ λ e. elim (run_call-more ca g le c x.1) [ | inl dry ↦ inl (rw (e) dry) | inr eq ↦ inr (rw (e) eq) ]
+  ] refl
+
+-- ---- A performed call, one reply at a time
+
+blind-answer_value : {S : Type 0} (t : List Event) (an : Answers S) (q : Asked) → Blind (after_ms t) (answer_value an q)
+blind-answer_value t an (ask_new c) ms =
+  elim (ltb (heap_end ms.0) (2 ^ 32)) as (λ o. ltb (heap_end ms.0) (2 ^ 32) ≡ o
+      → answer_value an (ask_new c) (after_ms t ms) ≡ left_after (after_ms t) (answer_value an (ask_new c) ms)) [
+    | true ↦ λ e. rw (e) (ap (λ x. (x.0, (x.1, (an.0 ms.1 (fx.alloc (alloc_of c))).1))) (blind-granted_to t c (an.0 ms.1 (fx.alloc (alloc_of c))).0 ms.0))
+    | false ↦ λ e. rw (e) refl
+  ] refl
+  where
+    blind-granted_to : (t : List Event) (c : Cell) (r : fx.Reply) → Blind (after_m t) (granted_to c r)
+    blind-granted_to t c (fx.granted h) m =
+      elim (eqb h (heap_end m)) as (λ o. eqb h (heap_end m) ≡ o → granted_to c (fx.granted h) (after_m t m) ≡ left_after (after_m t) (granted_to c (fx.granted h) m)) [
+        | true ↦ λ e. rw (e) refl
+        | false ↦ λ e. rw (e) refl
+      ] refl
+    blind-granted_to t c fx.out_of_memory m = refl
+    blind-granted_to t c other m = refl
+blind-answer_value t an (ask_call q) ms =
+  ap (λ x. (x.0, (x.1, (an.0 ms.1 (fx.call q)).1))) (blind-took t q (an.0 ms.1 (fx.call q)).0 ms.0)
+blind-answer_value t an (ask_world v) ms = refl
+blind-answer_value t an (ask_resolve k dn) ms = refl
+blind-answer_value t an (ask_address sg c o) ms = refl
+
+-- What a call gives doesn't depend on what was printed before it.
+pub blind-run_call : {S : Type 0} (ca : Calls S) (t : List Event) (c : Called) → Blind (after_ms t) (run_call ca c)
+blind-run_call ca t (ready v) ms = refl
+blind-run_call ca t (asked q) ms = blind-answer_value t (Calls.answers ca) q ms
+blind-run_call ca t (enter k fr) ms =
+  blind-run_called t (callee_run ca) (Calls.bodies ca) (enter k fr)
+    (λ u body x. blind-runner (Calls.answers ca) (Calls.bodies ca) (Calls.levels ca) (Calls.fuel ca) u body (with_flight [] x.0, x.1)) ms
+
+-- A machine with no event left to tell: quieting its process changes nothing.
+pub no-events : (m : Machine) → trace_m m ≡ [] → quiet_p (Machine.process m) ≡ Machine.process m
+no-events m e = ap Machine.process (quiet_m-quiet m e)
+
+mod _ {B F : Type 0} (ba : bd.Answer B) (an : fx.Answer F) (bo : Option (List Code)) (levels fuel : ℕ) where
+
+  abbrev cb : Calls (B × F)
+  cb = record { answers = both ba an; bodies = bo; levels = levels; fuel = fuel }
+
+  -- **A performed call from a quiet process:** it is chosen, its events are told, and, if every write went out, it runs
+  -- from there.
+  pub performed-from : (pick : MS Machine Called) (w : Version) (p : Process) (b : B) (s : F) → Process.trace p ≡ []
+      → performed_out (perform cb pick w p (b, s))
+        ≡ performed_out (elim (failure (bd.tell_all ba b (trace_m (pick (caller w p)).1)).0) [
+            | none ↦ bind_step ((pick (caller w p)).0, (quiet_m (pick (caller w p)).1, ((bd.tell_all ba b (trace_m (pick (caller w p)).1)).1, s))) (run_call cb)
+            | some y ↦ (stop y, (quiet_m (pick (caller w p)).1, ((bd.tell_all ba b (trace_m (pick (caller w p)).1)).1, s)))
+          ])
+  performed-from pick w p b s e =
+    let N = pick (caller w p) in
+    let T = bd.tell_all ba b (trace_m N.1) in
+    let tm = ap (λ x. performed_out (bind_step x (run_call cb))) (told_m-quiet ba an pick (caller w p) b s e) in
+    tm ∙ parts N.0 N.1 T
+    where
+      parts : (r : Step Called) (n : Machine) (T : List bd.Said × B)
+          → performed_out (bind_step (elim (failure T.0) [ | none ↦ r | some y ↦ stop y ], (n, (T.1, s))) (run_call cb))
+            ≡ performed_out (elim (failure T.0) [ | none ↦ bind_step (r, (quiet_m n, (T.1, s))) (run_call cb) | some y ↦ (stop y, (quiet_m n, (T.1, s))) ])
+      parts r n T = elim (failure T.0) as (λ o. performed_out (bind_step (elim o [ | none ↦ r | some y ↦ stop y ], (n, (T.1, s))) (run_call cb))
+            ≡ performed_out (elim o [ | none ↦ bind_step (r, (quiet_m n, (T.1, s))) (run_call cb) | some y ↦ (stop y, (quiet_m n, (T.1, s))) ])) [
+        | some y ↦ refl
+        | none ↦ ran r
+      ]
+        where
+          ran : (r : Step Called) → performed_out (bind_step (r, (n, (T.1, s))) (run_call cb)) ≡ performed_out (bind_step (r, (quiet_m n, (T.1, s))) (run_call cb))
+          ran (stop z) = refl
+          ran (done c) = ap (λ x. performed_out (run_call cb c (x, (T.1, s)))) (sym (quiet_m-after n)) ∙ ap performed_out (blind-run_call cb (trace_m n) c (quiet_m n, (T.1, s)))
+
+  -- A body entered: the evaluator's own runner's, from a machine with no exception in flight.
+  pub performed-enter : (k : ℕ) (fr : Frame) (n : Machine) (x : B × F)
+      → performed_out (run_call cb (enter k fr) (n, x)) ≡ performed_out (run_called (runner (both ba an) bo levels fuel) bo (enter k fr) (with_flight [] n, x))
+  performed-enter k fr n x =
+    elim (body_at bo k) as (λ o. body_at bo k ≡ o
+        → performed_out (run_call cb (enter k fr) (n, x)) ≡ performed_out (run_called (runner (both ba an) bo levels fuel) bo (enter k fr) (with_flight [] n, x))) [
+      | none ↦ λ e. rw (e) refl
+      | some body ↦ λ e. rw (e) (back (runner (both ba an) bo levels fuel body (with_flight [] (with_frame fr n), x)))
+    ] refl
+    where
+      back : (r : Result × (Machine × (B × F))) → performed_out (returned_from r (n, x)) ≡ performed_out (returned_from r (with_flight [] n, x))
+      back (finished o, y) = refl
+      back (out_of_fuel, y) = refl
+
+  -- An ask, answered: by the foreign binding alone, from a machine with no event left to tell.
+  pub performed-asked : (q : Asked) (n : Machine) (b : B) (s : F) → trace_m n ≡ []
+      → performed_out (run_call cb (asked q) (n, (b, s)))
+        ≡ (((answer_value (calls an) q (n, s)).0, Machine.process (answer_value (calls an) q (n, s)).1.0, (answer_value (calls an) q (n, s)).1.1), b)
+  performed-asked (ask_new c) n b s e =
+    let r = an s (fx.alloc (alloc_of c)) in
+    elim (ltb (heap_end n) (2 ^ 32)) as (λ o. ltb (heap_end n) (2 ^ 32) ≡ o
+        → performed_out (run_call cb (asked (ask_new c)) (n, (b, s)))
+          ≡ (((answer_value (calls an) (ask_new c) (n, s)).0, Machine.process (answer_value (calls an) (ask_new c) (n, s)).1.0, (answer_value (calls an) (ask_new c) (n, s)).1.1), b)) [
+      | true ↦ λ t. rw (t) (ap (λ p. (((granted_to c r.0 n).0, p, r.1), b)) (no-events (granted_to c r.0 n).1 (granted-keeps c r.0 n ∙ e)))
+      | false ↦ λ t. rw (t) (ap (λ p. ((stop unsupported, p, s), b)) (no-events n e))
+    ] refl
+  performed-asked (ask_call q) n b s e =
+    let r = an s (fx.call q) in ap (λ p. (((took q r.0 n).0, p, r.1), b)) (no-events (took q r.0 n).1 e)
+  performed-asked (ask_world v) n b s e = ap (λ p. ((fx.world_outcome (an s (fx.world v)).0, p, (an s (fx.world v)).1), b)) (no-events n e)
+  performed-asked (ask_resolve k dn) n b s e =
+    ap (λ p. ((fx.resolved (heap_end n) k dn (an s (fx.resolve k)).0, p, (an s (fx.resolve k)).1), b)) (no-events n e)
+  performed-asked (ask_address sg c o) n b s e = ap (λ p. ((fx.addressed sg o (an s (fx.address c)).0, p, (an s (fx.address c)).1), b)) (no-events n e)
+
+-- A call performed reads nothing of what was printed before it, and keeps it.
+pub blind-perform : {S : Type 0} (ca : Calls S) (pick : MS Machine Called) (w : Version) (p : Process) (s : S) (t : List Event)
+    → perform ca pick w (ei-after t p) s ≡ left_after (after_ms t) (perform ca pick w p s)
+blind-perform ca pick w p s t =
+  blind-bind (after_ms t) (told_m (Calls.answers ca) pick) (run_call ca) (blind-told_m t (Calls.answers ca) pick) (λ c. blind-run_call ca t c) (caller w p, s)
+
+-- **A call performed by code, through a binding that notes,** from the process `P` with its events set aside, no event
+-- noted and the replies `gs` given before: in any run whose replies begin with those then given, `gs1`, the call performed
+-- through `k` from `P` gives the same value, the same process with the events noted after `P`'s, and the same bindings.
+pub performed-runs : {S F : Type 0} (k : bd.Keep S) (an : fx.Answer F) (bo : Option (List Code)) (d f : ℕ) (pick : MS Machine Called) (w : Version) (P : Process)
+    (b0 b1 : S) (s0 s1 : F) (gs gs1 : List bd.Wrote) (es : List Event) (r : Step Value) (p1 : Process)
+    → bd.Relayed (λ b. performed_out (perform (record { answers = both (bd.relay (bd.noting k)) an; bodies = bo; levels = d; fuel = f }) pick w (quiet_p P) (b, s0)))
+        (b0, ([], gs)) (r, p1, s1) (b1, (es, gs1))
+    → (ws : List bd.Wrote) → tv.Begins gs1 ws
+    → tv.Begins gs ws
+      × (let x = perform (record { answers = both (bd.relay k) an; bodies = bo; levels = d; fuel = f }) pick w P ((drop (length gs) ws, b0), s0) in
+          ◌≡◌ {A = Step Value × (Process × ((List bd.Wrote × S) × F))} (x.0, (Machine.process x.1.0, x.1.1))
+            (r, (ei-after (Process.trace P ++ es) p1, ((drop (length gs1) ws, b1), s1))))
+performed-runs {S = S} {F = F} k an bo d f pick w P b0 b1 s0 s1 gs gs1 es r p1 h ws q =
+  let cx : Calls ((List bd.Wrote × (S × bd.Notes)) × F) = record { answers = both (bd.relay (bd.noting k)) an; bodies = bo; levels = d; fuel = f } in
+  let cy : Calls ((List bd.Wrote × S) × F) = record { answers = both (bd.relay k) an; bodies = bo; levels = d; fuel = f } in
+  let x0 : List bd.Wrote × (S × bd.Notes) = (h.0 ++ [], (b0, ([], gs))) in
+  let X = perform cx pick w (quiet_p P) (x0, s0) in
+  let N = performed-noted k an bo d f pick w (quiet_p P) x0 s0 in
+  let e : performed_out X ≡ ((r, p1, s1), ([], (b1, (es, gs1)))) = h.1 [] in
+  let n1 : es ≡ N.0 = sym (ap (λ z. z.1.1.1.0) e) ∙ ap (λ z. z.0) N.2 in
+  let n2 : gs1 ≡ gs ++ N.1 = sym (ap (λ z. z.1.1.1.1) e) ∙ ap (λ z. z.1) N.2 in
+  let tr : trace_m X.1.0 ≡ es = N.3 ∙ sym n1 in
+  let pr : Machine.process X.1.0 ≡ ei-after es p1 =
+    sym (quiet-back (Machine.process X.1.0)) ∙ ap (λ z. ei-after (Process.trace (Machine.process X.1.0)) z) (ap (λ z. z.0.1) e) ∙ ap (λ z. ei-after z p1) tr in
+  let B = begins-more gs N.1 ws (subst (λ g. tv.Begins g ws) n2 q) in
+  let R = drop (length gs1) ws in
+  let from : drop (length gs) ws ≡ N.1 ++ R = B.1 ∙ ap (λ g. N.1 ++ drop (length g) ws) (sym n2) in
+  let out : Step Value × (Machine × ((List bd.Wrote × S) × F)) → Step Value × (Process × ((List bd.Wrote × S) × F)) = λ x. (x.0, (Machine.process x.1.0, x.1.1)) in
+  let t = Process.trace P in
+  (B.0,
+    ap (λ v. out (perform cy pick w P ((v, b0), s0))) from
+      ∙ ap (λ p. out (perform cy pick w p ((N.1 ++ R, b0), s0))) (sym (quiet-back P))
+      ∙ ap out (blind-perform cy pick w (quiet_p P) ((N.1 ++ R, b0), s0) t)
+      ∙ ap (λ x. (x.0, (ei-after t (Machine.process x.1.0), x.1.1))) (N.4 R)
+      ∙ ap (λ z. (X.0, (ei-after t z, ((R, X.1.1.0.1.0), X.1.1.1)))) pr
+      ∙ ap (λ z. (z.0.0, (ei-after t (ei-after es p1), ((R, z.1.1.0), z.0.2)))) e
+      ∙ ap (λ z. (r, (record p1 { trace = z }, ((R, b1), s1)))) (sym (append_assoc t es (Process.trace p1))))
+  where
+    quiet-back : (p : Process) → ei-after (Process.trace p) (quiet_p p) ≡ p
+    quiet-back p = ap (λ z. record p { trace = z }) (append-nil (Process.trace p))
