@@ -31,6 +31,18 @@ computed at build time (`isunix() = true`). `prelude.ts --check` asks the refere
 is the reference's, recorded, not written by hand. Such a block goes away when Verne runs rc1's loop.
 `osinfo.jl`'s ten predicates of no arguments are the only ones (#3152's decision comment).
 
+**Whole files (#4424).** `files/*.jl` hold what goes in of whole files of Base, in the order in which Base loads
+them (`tools/typescript/src/base_files.ts`, whose `FILES` names them). The tool gives each top-level statement to
+Verne after the small prelude and the statements before it. What runs goes in, its text unchanged; what Verne
+refuses is left out, that statement alone, and `--list FILE` writes its reason. Don't edit these files: change
+`FILES` or what Verne takes, then run `base_files.ts --write`, this generator, `tools/julia/prelude_methods.jl` and
+`tools/julia/apart_names.jl`.
+
+**Blocks that a loop makes (#4424).** Verne has no `@eval` yet. So a definition that one of Base's `@eval`
+statements makes stands under a pin `#@ base/FILE.jl:A-B made L` (`made L in Math` for one of `Base.Math`): A to B are
+the statement's lines, L the line where Julia puts the method. The text is what the reference makes of the
+statement (`tools/julia/base_loops.jl`), and `--check` asks the reference again.
+
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
   `share/julia/base/`. It also checks that parsing each file gives the same statements and byte
@@ -63,8 +75,9 @@ method of the program's (`first` of a program's iterator calls the program's `it
 R1507, and eval then runs the method dispatch finds for Base's function on those arguments
 (`deferred`): the prelude's rc1 method, when it has one. A call the host can answer never reaches it.
 A stand-in builtin also refuses with R1507 where rc1's method for its arguments is one the prelude gives
-(`builtins::prelude_call`: `findfirst`/`findlast(f, ::Tuple)`, `reverse(::Tuple)`); any other refusal
-stands. For an export with missing methods the generated table in
+(`builtins::prelude_call`: `findfirst`/`findlast(f, ::Tuple)`, `reverse(::Tuple)`). Any other refusal of a
+builtin is deferred in the same way (`eval_ir::defers`, #4424), and stands where dispatch finds no method of
+the prelude's that runs. For an export with missing methods the generated table in
 `eval/src/prelude_methods.rt` keeps calls that may need them refused (#3031).
 Regenerate that table with the prelude after changing its pins.
 
@@ -91,7 +104,7 @@ below also checks its kernel inputs against their pins (#1541).
 | `!=(x, y)`, `const ≠ = !=`, `>(x, y)`, `>=(x, y)`, `const ≥ = >=`, and the curried `!=(x)`, `>=(x)`, `>(x)` | `base/operators.jl:323`, `:325`, `:428`, `:484`, `:486`, `:1268`, `:1281`, `:1307` | every `a != b`, `a > b`, `a >= b`, `≠`, `≥`: the first stand-ins retired (#2730, #2748 decision B), their builtin rows gone, so these are Base's own bindings, which Main sees. They call `!`, `==`, `<` and `<=`, which are still builtins. The curried methods call `Fix2`, which Verne doesn't hold: refused (R2500), as before. The tree evaluators (`e.run`, `reval`) run no method bodies, so there these names refuse (R2500). Conformance `run/base_derived_cmp.jl` |
 | `<(x, y)`, `<=(x, y)` | `base/operators.jl:402`, `:452` | a comparison on the program's own values (#2082): Base's generic chain, `<` is `isless`, `<=` is `(x < y) \| (x == y)`, and `>`, `>=` (the row above) call them, so a comparison reaches the methods the program gives `<` or `isless` (`run/base_methods_chain.jl`). `<` and `<=` are still builtins, so these run only where rc1 picks them, every argument of the program's types under `Any` (`EvalIr`'s `prelude_fits`); for others (`R <: Real`, tuples) the builtin answers or refuses, and a deferral to them stands refused |
 | `==(x, y)`, `isequal(x, y)` | `base/Base_compiler.jl:321`, `base/operators.jl:181` | `==` and `isequal` on the program's own values (#2992): rc1's generic `x === y` and `(x == y)::Bool`, so `isequal` and `!=` reach a method the program gives `==`. Both are still builtins, so these run only where `prelude_fits` (every argument of the program's types under `Any`); a tuple or named tuple that holds a program's value is refused (R1517, `eq_inside`): rc1's methods of those compare the elements by `==` again. Conformance `run/base_eq_methods.jl`, `unsupported/base_eq_inside.jl` |
-| `struct Missing end`, `const missing = Missing()`, `ismissing(x) = x === missing` | `base/essentials.jl:1531`, `:1540`, `:1549` | `missing` and its type (#3194), Base's exports, so Main sees them. `print` writes it as `missing` (eval's `print_value`, by its type's name, as rc1's `show(io::IO, x::Missing)` at `base/missing.jl:5` writes it; that line isn't here, since a `show` binding of Base's would need all of rc1's methods); `new` of a program's own type named `Missing` is refused (R1519). A builtin's `MethodError` on such a value of Base's types is refused (R1518): rc1's `missing.jl` has methods of `+`, `-`, `!` and the rest that the prelude doesn't hold yet (its `@eval` loops). Conformance `run/base_missing.jl`, `unsupported/base_missing_own.jl`, `unsupported/base_missing_ops.jl` |
+| `struct Missing end`, `const missing = Missing()`, `ismissing(x) = x === missing` | `base/essentials.jl:1531`, `:1540`, `:1549` | `missing` and its type (#3194), Base's exports, so Main sees them. `print` writes it as `missing` (eval's `print_value`, by its type's name, as rc1's `show(io::IO, x::Missing)` at `base/missing.jl:5` writes it; that line isn't here, since a `show` binding of Base's would need all of rc1's methods); `new` of a program's own type named `Missing` is refused (R1519). Its methods of `+`, `-`, `!` and the rest, which `missing.jl` makes by `@eval` loops, are in `files` (#4424). Conformance `run/base_missing.jl`, `unsupported/base_missing_own.jl`, `run/base_missing_ops.jl` |
 | `==`, `isequal`, `<` and `isless` of `Missing` (three-valued `==`), but the `WeakRef` ambiguity fixes | `base/missing.jl:74-76`, `:80-88` | `missing == 1` and the rest (#3194): with a value of a type Base's source declared among the arguments, the method dispatch finds among the prelude's is rc1's (`prelude_fits`, `meets_base`), so `1 == missing` reaches `==(::Any, ::Missing)`; `<=`, `>`, `>=` and `!=` are rc1's generic ones over these. A tuple holding `missing` compared by `==` is refused (R1517, `bases_in`) until rc1's tuple `==` runs (#2992). Conformance `run/base_missing_compare.jl`, `unsupported/base_missing_inside.jl` |
 | `coalesce()`, `coalesce(x::Missing, y...)`, `coalesce(x::Any, y...)` | `base/missing.jl:420-422` | every `coalesce` (#3194), Base's export, all of rc1's methods. Conformance `run/base_missing_compare.jl` |
 | `isnothing(x)` | `base/some.jl:67` | an export Verne didn't hold (R2500), now Base's own binding, which Main sees: rc1's only method |
