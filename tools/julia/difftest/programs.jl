@@ -44,7 +44,7 @@ refused_conversion(e, m) = e isa MethodError && any(t -> e.f === t, (Float64, In
 # `julia FILE` prints them (`S`, not `Main.anonymous.S`, #740). An exception's name stands for it, an
 # `ArgumentError`'s with its message (#2341); Julia's own errors that M4 reports as unsupported (a value of
 # another type) are `Unsupported`.
-run(t) = run_as(t, () -> true)
+run(t; mapexpr = identity) = run_as(t, () -> true; mapexpr)
 
 # The same through a broken pipe (#3844): write `k`, from 0, fails where bit `k` of `mask` is set, with the
 # exception that a pipe whose reader has closed gives. One `print` or `println` is one write here, as it is one
@@ -55,7 +55,7 @@ function piped(mask, t)
 end
 
 # A program run whose writes each ask `works()` if they work.
-function run_as(t, works)
+function run_as(t, works; mapexpr = identity)
     m = Module()
     # A new module reads 1.13's grammar; `julia FILE`'s `Main` reads its own version's (#962: `break _ v`).
     isdefined(Base, :set_syntax_version) && Base.set_syntax_version(m, VersionNumber(VERSION.major, VERSION.minor))
@@ -77,7 +77,7 @@ function run_as(t, works)
     # symbol value (#740) is not one.
     threw = false
     result = try
-        include_string(m, text_of(t))
+        include_string(mapexpr, m, text_of(t))
     catch e
         threw = true
         e = e isa LoadError ? e.error : e
