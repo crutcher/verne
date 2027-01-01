@@ -18,8 +18,7 @@ to check the indentation and the spans of the remaining text.
 **Use it when** you need the tree Julia 1.14's parser gives for some source, or, in a proof, what
 the parser's spec says (`Rattle.syntax.specs.*`, and the lemmas as `Rattle.syntax.specs.Lemmas.*`).
 
-**Not for** tokens alone (use [`lexer`](../lexer)), the values of literals (#69, #70), or
-JuliaSyntax's `validate_tokens` messages, which aren't in Rattle yet (#92).
+**Not for** tokens alone (use [`lexer`](../lexer)).
 
 ## Modules
 

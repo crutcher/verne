@@ -97,9 +97,10 @@ syntax-tree evaluators take their replies [from a list][listed] given beforehand
 throws from them too. *Proved.* If the machine's run ends under a lawful binding, there are two lists of
 replies, one for the writes and one for the requests, with which [they end as it did][trees], for the
 statements that lowering's theorem covers and up to the trees' own limit on nesting (#3844). Separate
-lists don't say which came first, a write or a request, and a binding may remember that. *Planned.* The
-trees ask the binding themselves, in the machine's order, and keep every law of the binding that the
-other evaluators keep (#3852).
+lists don't say which came first, a write or a request, and a binding may remember that. *Proved.*
+The trees also run under any binding, in the machine's order: if the machine's run of such a
+statement under a binding ends, the trees under that binding, from the same state of it, [end as it
+did and leave it in the same state][any], with the same limit on nesting (#3852).
 
 The [`verne` binary][binary] acts on the replies: a write that fails raises `IOError` where it was made.
 The [listener][listen], which runs the machine up to the next event or for a number of turns, assumes
@@ -241,6 +242,7 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [trees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/PROOFS.md?plain=1#L99-L101
 [feed]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Foreign.antt#L415-L428
 [alike]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/PROOFS.md?plain=1#L254
+[any]: https://github.com/crutcher/verne/blob/a874d97d63/crates/verne/lower/PROOFS.md?plain=1#L125
 [tell]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L2527-L2555
 [binary]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L842-L847
 [listen]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4291-L4317
