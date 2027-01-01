@@ -548,6 +548,7 @@ from [crates/README.md](crates/README.md).
 | [docs/PLANNING.md](docs/PLANNING.md) | Where the plan lives (GitHub issues and a project board) and how it is kept |
 | [docs/META_CYCLE.md](docs/META_CYCLE.md) | What is done each time something happens, and what is done every so often |
 | [docs/AGENT_START.md](docs/AGENT_START.md) | For an agent arriving cold, on any machine: claim, build and hand off one item |
+| [roles/](roles/README.md) | The roles an agent can be given (coordinator, merge queue, feature worker), and where each standing role is claimed (#4467) |
 
 ### Tooling
 
