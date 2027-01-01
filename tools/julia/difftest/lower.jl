@@ -248,6 +248,38 @@ function ir_stmts(io, stmts, m)
     end
 end
 
+# ADR 0001, case 0016 (#3668). In an indexed update rc2 can evaluate a splatted index
+# before the receiver. Write out the updates of genIndexRunProgram, including those
+# inside functions and assignment chains. Leave quoted code and ordinary stores alone.
+function ordered_updates(ex)
+    ex isa Expr && ex.head !== :quote || return ex
+    args = map(ordered_updates, ex.args)
+    if ex.head in (:(+=), :(-=), :(*=)) && Meta.isexpr(args[1], :ref)
+        lhs, rhs = args
+        op = Symbol(first(String(ex.head)))
+        a, value = gensym(:receiver), gensym(:value)
+        read = Expr(:ref, a)
+        write = Expr(:ref, a)
+        # Save each index at the read, so Julia still resolves begin and end in
+        # their indexing context. A splat saves the iterable, not each element.
+        for index in lhs.args[2:end]
+            splat = Meta.isexpr(index, :...)
+            operand = splat ? only(index.args) : index
+            i = gensym(:index)
+            save = :($i = $operand; $i)
+            push!(read.args, splat ? Expr(:..., save) : save)
+            push!(write.args, splat ? Expr(:..., i) : i)
+        end
+        return quote
+            $a = $(lhs.args[1])
+            $value = $op($read, $rhs)
+            $write = $value
+            $value
+        end
+    end
+    Expr(ex.head, args...)
+end
+
 const OPS = Dict(
     "scopes" => scopes,
     "run" => run,
@@ -260,7 +292,7 @@ const OPS = Dict(
     # Structs with parameters (#1702): run as any program.
     "params" => run,
     # Indexed assignment's programs (#2090): run as any program.
-    "irun" => run,
+    "irun" => t -> run(t; mapexpr = ordered_updates),
     # Not one of difftest.ts's operations: tools/typescript/src/ir_parity.ts's (#368).
     "ir" => ir,
 )
