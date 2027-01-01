@@ -22,6 +22,11 @@ The other process pages:
 | **Remote agents** (the maintainer's agents on other machines: cloud sessions, another workstation) | The same as agent sessions, started without the coordinator: they pick from the queue, claim, build under [TOOLCHAIN.md's portable profile](docs/TOOLCHAIN.md#portable-profile), hand off, and watch their issue for redirects | Ready items labelled `claim:any` or `claim:maintainer` (the default), never `claim:local`, and only those `tools/shell/doctor.sh` allows | Nothing |
 | **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, under the same claim and handoff rules. They edit the project's fields (Status, Agent, Claimable and the rest) as remote agents do: napes is a writer on the project (the maintainer, 2026-12-28: "We need to give napes agents access to editing the project") | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
 
+**Roles.** The coordinator and the merge queue are standing roles: one session holds each at a time,
+for the whole project. Each role's page is in [roles/](roles/README.md), and who holds it now is on
+the role-claims issue [#4467](https://github.com/crutcher/verne/issues/4467). Feature workers claim
+items, not roles ([roles/feature-worker.md](roles/feature-worker.md)).
+
 Who may claim an item is its **Claimable** value, a `claim:*` label mirrored by a project field
 ([PLANNING.md](docs/PLANNING.md#claiming)). An agent off this machine starts at
 [docs/AGENT_START.md](docs/AGENT_START.md).

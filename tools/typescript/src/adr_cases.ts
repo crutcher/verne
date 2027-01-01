@@ -154,6 +154,14 @@ export function cases(): Case[] {
         "tools/julia/difftest/lower.jl", "tests/difftest/lower/regressions.txt",
       ],
     },
+    // Its other places (lower's specs, the conformance test, known_differences.txt) come with #1448, which builds macros.
+    {
+      n: "0017",
+      file: "0017-macro-world.md",
+      issue: 3060,
+      what: "A macro in a module's body doesn't see what the statement before it defined (new in 1.14)",
+      places: ["docs/frontier/rfcs/07-staged-top-level.md"],
+    },
   ];
 }
 

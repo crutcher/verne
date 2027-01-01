@@ -13,7 +13,8 @@
   layer); a `Ptr` into a cell (#3380's third layer: `jl_value_ptr` answered by eval, a ccall's pointer
   operands as buffers, `pointerref` and `pointerset` through the cell, `specs/PointerCells.antt`); the
   pointer asks (#3380 K2: `bitcast` between a `Ptr` and an integer as an exchange with the binding,
-  `EvalIr.ptr_called` and `answered`, the stock digits and their laws in `specs/Foreign.antt`, in the
+  `EvalIr.ptr_called` and `answered`, the binding's regions and their laws in `specs/Regions.antt` and
+  `specs/AddressLaws.antt` (#4000), in the
   machine's runs with method bodies, and, since #3380 K2's tree side, its runs with none and both tree
   evaluators, through their binding; R4822 is left to the builtin run on its own, which no evaluator reaches).
   Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a
@@ -48,19 +49,25 @@ so its `Ptr` is made in Julia before the call. Julia code then uses it as a numb
   cast asks the binding for the handle's digits (`address h`), a request like case 0004's `Alloc`; the
   integer is the digits plus the offset. The store keeps no digits (amended by Q2): the binding is asked
   every time, and its laws make the answers agree. Allocation isn't a foreign entry, and nor is this:
-  every binding answers it, the refusing binding too.
+  every binding answers it. The refusing binding's answer is that it gives no addresses (below).
 - **An integer becomes a `Ptr` by asking the binding** (Q2): `Ptr{T}(k)`, `k` not 0, asks which cell `k`
   names (`resolve k`), and the binding answers a handle and the offset into it, or that `k` names no cell.
   Eval takes a handle only if it is a cell of its heap (else R4834); an integer that names no cell is a
   pointer into no cell at offset `k`, which a load or store refuses (R4827).
-- **The laws a binding keeps for these asks** (stated in `specs/Foreign.antt`, not as a formula; each
-  binding picks its digits): the same handle has the same digits (`SameDigits`); digits are aligned to
-  16 bytes at least, as Julia's allocator aligns (`Aligned`); resolving an integer, then addressing the
-  handle it gives, gives the integer back (`ResolveAddress`); and within one region from each handle's
-  digits, distinct handles' ranges don't overlap (`Disjoint`, stated per region; a binding may refuse
-  instead). The stock bindings give handle `h` the digits `(h + 1) · 2^32`, a region of 2^32 bytes, and
-  resolve by inverting that (`digits`, `resolve_by`; the laws are `lemmas/Digits.antt`'s). That is their
-  choice, not eval's.
+- **The laws a binding keeps for these asks** (stated on its model, not as a formula; each binding picks its
+  digits): digits are aligned to 16 bytes at least, as Julia's allocator aligns (`Aligned`,
+  `specs/Foreign.antt`); and four laws between a state of a run and any later one (`specs/AddressLaws.antt`,
+  #4000): a handle's digits stay the same (`SameNumber`); a handle's digits plus an offset within its region
+  resolve to that handle and offset (`RoundTrip`); an integer resolves the same way for the rest of the
+  run, to the cell and offset it named first, or to no cell if it named none (`ResolveStays`); and an integer that
+  names a cell and an offset is that cell's digits plus the offset (`AddressBack`).
+- **An address says when it was asked, not which cell it is** (#4000). The binding of a run keeps a list of
+  regions of 2^32 bytes, in the order of the first questions: a cell gets the first free region when its
+  address is first asked, and an integer made a pointer while no cell has its region keeps that region
+  empty for the rest of the run. There is one list for a run: a file, all that it includes, and all its commands. The host
+  carries it from one step to the next. That is the bindings' choice, not eval's.
+- **A binding may give no addresses:** it answers every handle with the digits 0 and every integer with no
+  cell, as the refusing binding does. The digits 0 name no range, so eval refuses the cast (R4834).
 - **A ccall's pointer operand reaches the binding as a buffer the entry's contract names** (option C).
   Eval puts the bytes at the pointer's offset, over the length the contract names, in the request; the
   reply carries what the entry wrote, and eval applies it to the store after the answer. A reply changes
@@ -70,8 +77,10 @@ so its `Ptr` is made in Julia before the call. Julia code then uses it as a numb
   as decision 2 requires. Its form is settled with the first entry that gives one.
 - **Equivalence** (case 0005): the renaming of handles extends to digits, as a bijection that keeps
   alignment. What a program prints from digits is class Any (ADR 0008), as rc1's own addresses are,
-  since rc1 doesn't fix them from run to run either. Under the stock digits an offset of 2^32 or more
-  runs into the next handle's region; rc2 would read the memory there, so neither side fixes the answer.
+  since rc1 doesn't fix them from run to run either. An offset of 2^32 or more
+  runs into another handle's region; rc2 would read the memory there, so neither side fixes what a load gives.
+  `===` is fixed in Julia, which compares the words. Verne compares cell and offset, so it says `false` for a
+  pointer moved out of its region and the same integer made a pointer (#4017).
 - **Widths, for the maintainer's eye** (the survey's question 3, which the decision didn't answer
   separately; written as the survey leaned): an isbits memory's cell holds typed values, and a load,
   store or copy through a `Ptr` reads and writes at the element's own width. Another width (doubles

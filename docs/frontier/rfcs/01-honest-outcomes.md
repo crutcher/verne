@@ -1,172 +1,210 @@
-# RFC 01: Honest outcomes: aborts aren't exceptions, type queries can give up, exceptions are values
+# RFC 01: A limit ends the run, and no program sees it
 
-> **Verdict: pending review.** Brief: [../reviews/01-honest-outcomes.md](../reviews/01-honest-outcomes.md).
+> **Second version. The maintainer said yes on 2026-12-30,** with three changes that are in the text now: the evaluators
+> that run syntax trees are under the same law, a failed allocation is no limit, and the check on replies stays whatever
+> is known of a binding (decision 3). A later answer of that day settles decision 5: #664 is fuel through calls, not the
+> host's budget. Written against `main` at `e287c9f27`, with memory as of `4d69d33fc`, passes and the binary's session
+> as of `d80328e311`, and the law for whole runs and the trees as of `4e9264474`. It replaces [the first][v1]. How
+> limits are set is in RFC 12 (#3534). Tracking issue: #1454.
 
-*Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
-`crates/verne/`; line numbers are at `7f00e9a`. Research behind it: the control report (R1–R2), the
-programs report (R1) and the types report (R1), in `docs/frontier/research/`. Three of the nine research
-streams found the core problem on their own.*
+*Julia means 1.14.0-rc2. **Proved**: accepted by AnTT without holes. **Ran**: seen on some programs. **Read**: from
+the source. AnTT is the proof checker; IR is the intermediate code that Verne lowers a program to.*
 
-## Context
+## What this decides
 
-Verne is Julia 1.14's core, written in Rattle (a verified language) with specs and proofs in AnTT. Each
-Rattle function has a contract that equates its result with an AnTT spec function, so the specs are the
-semantics a reader trusts. Programs run through lowering to IR and `eval_ir` (`eval/specs/EvalIr.antt`);
-a tree evaluator `eval` (`eval/specs/Eval.antt`) is an older reference for M4's subset.
+A run of Verne can stop for two reasons that Julia doesn't have:
 
-Milestones involved (`docs/SPEC.md:244-256`): **M7** functions and dispatch (landing now, #740), **M9**
-parametric types (`where`, `UnionAll`, bounded type variables), **M10** exceptions and text (`try`,
-`catch`, `finally`, `throw`). The parts touched: the `Outcome` and `Exception` types
-(`base/specs/Lib.antt`), the step monad (`eval/specs/Monad.antt`), both evaluators, the fuel proofs
-(`lower/proofs/EvalFuel.antt`), and every type query that returns `Bool` (`is_sub`, `fast_sub`,
-`more_specific`, `intersect`, `union_of`, `dispatch`).
+- **It reaches a limit,** a number that the host, the program that starts Verne, could raise. One is the depth of
+  calls. The other is *fuel*, the number of IR statements that may run. Each top-level statement starts with fresh
+  fuel. A call starts with what its caller has left, and afterwards the caller goes on with that same number. What the
+  call spent isn't taken from it, so fuel bounds each call by itself and not the whole run.
+- **Verne refuses,** because it doesn't support something. A missing feature isn't a limit: there is no number to
+  raise.
 
-## Problem
+**Running out of memory is neither.** A program asks for memory, and the answer may be no. A Julia program can see that
+answer and go on ([below](#memory-that-runs-out-is-an-answer)).
 
-Verne's semantics has one failure channel, `thrown Exception`, and three different things travel in it:
+This RFC gives [six decisions](#decisions) about limits and refusals.
 
-1. Julia's exceptions (`MethodError`, `UndefVarError`, …), which Julia programs may catch.
-2. Verne's own limits: running out of fuel (`exhausted`) and "not supported by Verne yet"
-   (`unsupported`). These are not Julia behaviour.
-3. Soon, "the type checker gave up". Julia's subtyping is undecidable, so once M9 brings bounded type
-   variables, a total `is_subtype` needs a budget, and `Bool` can't say the budget ran out.
+## The rule
 
-| Bites at | What breaks |
-|---|---|
-| M10 (#29), the first `try`/`catch` | A catch-all handler catches `exhausted` or `unsupported`. More fuel then changes a finished result, so fuel monotonicity (#346) is false, and with it SPEC's refinement claim "for some fuel `specs.eval` returns the same outcome". A handler around an unsupported builtin carries on with behaviour Julia never has, which breaks SPEC's "never with different behaviour". |
-| M9 (#28), bounded type variables | A total `is_subtype` needs fuel. Answering `false` when it runs out silently changes dispatch, `union_of` (so printing and `===`), `intersect` (a false "empty" misses an ambiguity) and `more_specific`, which *negates* `<:`, so a false "no" can turn into "more specific". |
-| M10 | `throw(42)` and user exception structs can't be expressed: `thrown` carries a closed spec enum. |
+1. A limit or refusal ends the run. No `catch` or `finally` handles it, even in a caller.
+2. With a larger limit, a run that had ended in another way ends in the same way, with the same output.
+3. A run that did end at the limit had printed a beginning of what the longer run prints.
 
-Today the fix is a mechanical change. After M10 it is the same change plus every handler case, and its
-proof, written in between.
+The rule holds for every evaluator, those that run syntax trees included.
 
-## Evidence
+Points 2 and 3 compare runs of the same code from the same state that get the same replies from outside, to writes as
+well as to foreign calls and allocations. The host's code that gives these replies is the *binding*. If one write
+succeeds and the same write fails in the other run, the program may take different paths.
 
-Each item says whether it was rechecked (for the draft, or for this revision on 2026-12-23) or comes
-unchecked from a research report.
+`try` is what could have broken this. Were a limit catchable, a program could answer 1 with little room and 2 with more.
 
-- **Verne's limits are `Exception`s.** `base/specs/Lib.antt:95-125` defines `Exception`, which includes
-  `stack_overflow` (`:105`), `unsupported` (`:107`) and `exhausted` (`:113`, "the interpreter's fuel ran
-  out inside a call"). *Rechecked.*
-- **The tree evaluator reports fuel as a Julia error.** `eval/specs/Eval.antt:349`:
-  `eval zero e s = (thrown stack_overflow, s)`. Running out of nesting fuel becomes Julia's
-  `StackOverflowError`, which a Julia program may legitimately catch. *Rechecked.*
-- **IR calls too.** `eval_ir`'s `runner` returns `thrown stack_overflow` at depth zero
-  (`eval/specs/EvalIr.antt:500`), and `run_callee` maps a callee's `OutOfFuel` to
-  `Exception::Exhausted` (`eval/src/eval_ir.rt:625`). *Rechecked.*
-- **The fuel proof leans on "everything propagates".** `lower/proofs/EvalFuel.antt:1-3`: "Every form
-  passes an exception out, so a part that ran out would make the whole run out." A `try` makes that
-  sentence false. *Rechecked.*
-- **The step monad has two cases.** `eval/specs/Monad.antt:35` lifts an `Outcome` with exactly `ok` and
-  `thrown`. *Rechecked.*
-- **Type queries return `Bool` everywhere.** `is_sub`, `fast_sub` and `more_specific` appear on 216 lines
-  of AnTT under `crates/verne/` (378 with the Rattle code). `dispatch`, `eval` (`Ambiguity`, `Closest`,
-  `Reflect`) and `ir` depend on them returning `Bool`. Dispatch's three claims, `dispatch-runs`,
-  `dispatch-none` and `dispatch-ambiguous`, are in `dispatch/lemmas/Dispatch.antt` (ledger rows in
-  `dispatch/PROOFS.md:8-10`). *Rechecked; the draft's "244 lines" is corrected here.*
-- **Julia's own subtyping loops.** On 1.14.0-rc1, the PLDI 2024 gadget
-  (`docs/frontier/research/probes/types/probe/u.jl`):
-  ```julia
-  struct P{A,B} end
-  Neg(T) = Ref{>:T}
-  Kappa(T) = P{Y, <:Neg(Y)} where Y>:T
-  const Theta = P{Z, <:Neg(Kappa(Z))} where Z
-  r = try Kappa(Theta) <: Theta catch e typeof(e) end
-  ```
-  prints `Warning: detected a stack overflow; program state may be corrupted, so further execution
-  might be unreliable.` and then `StackOverflowError`. *Rechecked.* Julia's specificity isn't an order
-  either: the same probe finds a three-method cycle, `(true, true, true)`. *Rechecked.*
-- **Undecidability.** Belyakova, Chung, Tate and Vitek, *Decidable Subtyping of Existential Types for
-  Julia* (PLDI 2024, https://doi.org/10.1145/3656421), show Julia's subtyping is undecidable and give the
-  decidable fragment julia-sub. *From the types report.*
-- **Rendering is outside the evaluator.** Uncaught errors are rendered by `render_uncaught`
-  (`cli/specs/Lib.antt:353`), after the run. Julia's `showerror` is an ordinary method that user code can
-  extend, so rendering must move into the evaluator or the prelude by M10/M11. *Rechecked (location).*
+**Point 1 is on `main`.** Two evaluators run the IR: the recursion, which keeps waiting calls on the native stack, and
+the machine, which keeps them as data. Both use [`catches_kind`][catch], and so does [`reval`][handled], the one that
+runs lowering's syntax trees. The other one for trees, `eval`, runs no `try`. The test excludes `Unsupported`
+(including [coded and foreign refusals][kinds]), fuel exhaustion and call-depth overflow. A failed write in the binary
+raises a catchable `IOError` at the write (#3370). The [report][report] then names the place that refused by a code,
+or the foreign function, or says just "not supported by verne yet".
 
-## Proposal
+## What is proved
 
-```
-Outcome = ok Value | thrown Exception | aborted Abort
-Abort   = out_of_fuel | unsupported | gave_up Query     -- no handler, no `finally`, sees these
-Verdict = yes | no | gave_up                            -- every store-level type query
-Exception gains: raised Value                           -- `throw(42)`, `throw(MyError(...))`
-```
+| Claim | Status | What it doesn't say |
+|---|---|---|
+| Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on `main` for the same replies in both runs, also when a write fails: [`eval.machine-limits`][machinelimits] and [`eval.limits`][limits] | anything about source text, or about two runs that the system answers differently |
+| If the machine's run of a covered statement ends, under any binding, then the evaluators that run syntax trees end the same way under that binding, from the same state of it. The output is the same, and they leave the binding in the same state | proved on `main`, for [`reval`][trees] (`lower.trees-agree`) and for [`eval`][evalagrees] (`lower.eval-agrees`) | anything about a tree that runs out of its own fuel, which counts nesting (the next row has that), or about what lowering's theorem leaves out, calls into method bodies among it (RFC 04) |
+| Points 2 and 3 on the trees, for their own fuel: with more of it, a run goes on from what the cut run told and asked, under any binding. A run that didn't run out stays the same | proved on `main`, for `reval` ([`reval-cut`][revalcut] and `reval-mono`, `lower.trees-cut`) and for `eval` ([`eval-cut`][evalcut] and `eval-mono`, `lower.eval-cut`) | which requests the longer run adds, only that some exchanges lead from the one state of the binding to the other |
+| A settled parse stays the same at greater depth | proved [on `main`][parse] | |
+| A host's budget, counted in turns of the machine (a turn runs one IR statement or serves one request): the cut run printed a beginning of the full run's output | proved, for one run and for a whole file, on [`napes/664/budget`][budget]. It has to be moved to today's `main` | that the cut falls on exactly turn `N`; anything about time or memory |
+| A host that stops before a move stops in a state the run visits | proved on [#2247's machine][host] | needs a port to today's turns and requests |
 
-1. **`aborted`.** Add `aborted Abort` to `Outcome` and to the step monad (`eval/specs/Monad.antt`).
-   Move `unsupported` and `exhausted` out of `Exception`. `catch`, `finally` and `current_exceptions` see
-   only `thrown`. An abort runs no `finally` and keeps the trace so far, so the CLI can still print it.
-2. **The tree evaluator.** `eval zero` returns `aborted out_of_fuel`. From then on `stack_overflow` means
-   only Julia's stated depth limit.
-3. **`EvalFuel`'s argument** becomes "every form passes an abort out", which stays true under `try`.
-   State #346 for `eval_ir` in the same form.
-4. **`Verdict`.** Type queries on the store (`is_subtype`, `intersect`, `more_specific`, `union_of`,
-   `dispatch`) return a verdict. Stage A (today's types, without type variables) gets one theorem, "never
-   `gave_up`", so every existing claim survives unchanged. A `gave_up` lifts to `aborted (gave_up q)`.
-   With type variables, a give-up on any one method table entry makes the whole dispatch give up; the
-   entry isn't silently dropped.
-5. **Values as exceptions.** Add `raised Value` and a total `reify : Defs → Exception → Value`, the only
-   reader at `catch`. Built-in exceptions become instances of seeded struct types (#740 brings structs)
-   when M10 needs fields (`e.args`, `e.var`). `thrown : Value` can replace the enum later, if `reify` is
-   the only reader.
+The [entry points that the binary uses][told] describe a run by the replies it got ([`Relayed`][relay]). They say that
+some replies explain the run. To compare two such runs, both have to get the same replies.
 
-## Alternatives
+**Output** here is what the program tried to write, without the final error report. What arrived is another matter. A
+[law for the bytes that stdout accepted][accepted] is proved on `main` too (`eval.accepted-prefix`), if the host's log
+[keeps exactly those bytes][records]. When a write fails, the binary [counts none of its bytes][writes], because it doesn't know how many
+got out. That [each step of the binary's session][step] follows the replies is proved on `main` (#3686) under two
+conditions. One is that a request is made while no event is waiting to be told. The other, that a run leaves the
+binding's file as it was, is still read from the code (#3941).
 
-- **A `catchable` flag on `Exception`.** Smaller, but every handler must remember to test it, and no
-  proof forces it.
-- **`thrown : Value` now.** Cleanest, but it touches every builtin contract and waits on seeded exception
-  types.
-- **Map a type `gave_up` to Julia's `StackOverflowError`** (the types report's suggestion). That copies
-  Julia where Julia itself overflows. But where Verne's budget runs out on a query Julia answers, it turns
-  a Verne limit into catchable Julia behaviour. Julia's own warning above ("program state may be
-  corrupted") also says a caught overflow there is not dependable behaviour to copy. This draft prefers
-  `aborted`, and leaves copying Julia's overflow on known-undecidable queries as an open question.
-- **Restrict types to the julia-sub fragment.** That rejects legal programs, and the fragment leaves out
-  the diagonal rule, `Vararg` and distributivity, all of which dispatch relies on.
+### Two things that don't follow
 
-## Experiment
+- **Nothing yet covers the way from source text to output.** The parser has its law and the run has its law. Lowering
+  lies between them with a limit of its own, [how deep a type may nest][curly], and has no such law.
+- **The ending doesn't say why.** A [foreign reply][reply] may still throw any exception. [`taken`][taken] passes it
+  through. So a binding can report exhaustion with fuel left (#3647), or overflow at every depth (#3551,
+  `reply-overflow`). Decision 3 closes this. A reply that refuses is no problem: the run then ends with a refusal that
+  names the foreign function.
 
-One session, no change to shipped code:
+### Memory that runs out is an answer
 
-1. In a scratch copy of `reval` (the resolved-tree evaluator, `lower/specs/Reval.antt`), add a toy `try_catch`
-   node and state fuel monotonicity (`mono`) for it with today's `Outcome`. It should fail; write down the
-   counterexample (a body that runs out of fuel inside a catch-all). Then add `aborted` and prove `mono`.
-2. Count every match on `unsupported` and `exhausted`, and every `Outcome` split, in specs and proofs.
-   That count is the size of the real change.
-3. Add `Verdict` at `dispatch/specs/Lib.antt` only, over an `is_sub` wrapped as total. Measure the lines
-   changed in `dispatch-runs`, `dispatch-none` and `dispatch-ambiguous`, and check whether the Stage A
-   "never gives up" lemma discharges them.
+A new object is a request to the binding, and "out of memory" is one of the possible replies ([ADR 0010, case
+0004][alloc]). In Julia this is an `OutOfMemoryError`. A program may catch it, and some allocate just to see whether it
+works. On rc2 the failure of `zeros(UInt8, 2^50)` in a `try` is caught, and the program goes on (ran). So a failed
+allocation is a reply like a failed write, and no limit in the sense of the rule.
 
-**Supports the proposal:** step 1 fails as predicted and passes with `aborted`; step 2's count is in the
-low hundreds of lines; step 3's lemma discharges the dispatch claims with small edits. **Refutes or
-reshapes it:** `mono` survives a toy `try` (then the argument is wrong); or the count runs into thousands
-of lines (then a `catchable` flag may be the pragmatic first step); or `Verdict` forces rewrites of the
-dispatch proofs (then `gave_up` should wait for M9's first layer).
+- **A program that never catches it** ends with Julia's uncaught error, `OutOfMemoryError()`, and not with a limit
+  of Verne's.
+- **`main` doesn't do this yet.** Only a new mutable object [asks the binding][ask] (#2881). If the reply is "out of
+  memory", [the run ends][grant] with the refusal R4832, because Verne has no `OutOfMemoryError` yet. #3601 makes it
+  throw. If the memory of Verne's own process runs out, the process dies without a message (#1737).
 
-## Decide by
+**What stays open.** Most programs never probe, and still they behave differently with less memory: they end in an error
+where they would have given an answer. Point 2 doesn't exclude that, since the two runs got different replies. It
+matters for transformations too. One that drops an allocation also drops its possible failure, so the new program may
+go on where the old one threw. That every allocation is granted ([`alloc_succeeds`][succeeds]) isn't enough as a
+condition: the dropped request is still missing from the exchanges, and later objects get other numbers. `main` now says
+what a pass owes ([`Passes`][passes], #3908): if the input's run ends, and not at a limit or by a refusal, the output
+ends the same way, with the same exchanges except for dropped allocations that had been granted. What it owes where one
+of these is denied has to be said when a denied allocation throws (#3601).
 
-**Before M10's first layer** for `aborted` and `raised`, and **before M9's first layer** for `Verdict`.
-Today the change touches `Outcome`, the monad and a few dozen matches. Each M10 handler case written over
-the old `Outcome` will need its proof redone, and every M9 query written to return `Bool` will need a
-verdict threaded through it, including the dispatch claims.
+## Where Julia stands
 
-## Open questions
+Julia has no limit on calls, only its stack, and it leaves a stack that really runs out outside what it promises about
+exceptions. The documentation of `:nothrow` says that "environment-dependent errors like `StackOverflowError`" are
+["not modeled by this effect"][nothrow]. So the compiler may remove a `try` around such a call, and does (ran; #1655).
+Whether a program catches its own overflow then depends on what was compiled.
 
-- Should an abort have its own exit status, distinct from an uncaught Julia error?
-- Is `StackOverflowError`'s depth (100,000, `eval/specs/EvalIr.antt:494`) meant to match Julia, or is it
-  a resource limit that should abort?
-- For type queries Julia itself loops on, copy Julia's `StackOverflowError` or abort?
-- One fuel budget for a type query, or one shared with the run?
+On 29 December both Verne evaluators were tried at a depth of 200,000 calls:
 
-## Related proposals
+| Program | Julia | Verne |
+|---|---|---|
+| prints, then `throw(1)` in `try … catch … finally` | caught, `finally` runs, the program goes on | the same |
+| prints, then calls itself without end in the same `try` | warns that the "program state may be corrupted", then goes on as above | prints what came before, then ends with `StackOverflowError`. Neither `catch` nor `finally` runs |
+| 150,000 calls deep, in a `try` | the answer | the answer |
+| 250,000 calls deep, in a `try` | the answer | ends with `StackOverflowError`, uncaught |
+| `throw(StackOverflowError())` in a `try` | caught | not supported yet |
 
-- **RFC 02, the machine:** puts frames, handlers and the exception stack in the spec as data, so `throw`
-  unwinds a list. `aborted` is what skips handlers there.
-- **RFC 04, reference semantics and coverage:** the fuel and refinement theorems that `aborted` keeps
-  true are the ones it wants to cover every form.
-- **RFC 05, Stage B types:** the algorithmic spec of `<:` with type variables, where `Verdict` becomes
-  necessary.
+The last program isn't about a limit. It throws an ordinary object, whose type happens to be `StackOverflowError`.
 
-## Would become
+## Decisions
 
-An issue under M10 (#29), blocking its first layer, and a `Verdict` issue under M9 (#28), with a pointer
-from #346. It may be worth an ADR, since it fixes what "unsupported" means for every later layer.
+1. **A limit ends the run, and no handler sees it,** in every evaluator. Otherwise a finished answer could depend on
+   the limit.
+2. **A limit of Verne's is no Julia exception,** although the depth limit ends with Julia's text (#1255).
+   A `StackOverflowError()` thrown by the program itself must be catchable once Verne has that type.
+3. **Only Verne may say that a limit was reached. The check for this is always there.** At [the reply
+   boundary][taken], `catches_kind` turns a foreign throw that no handler may see into a refusal that names the foreign
+   function. With some bindings such throws really happen, so the code has to handle them. The check isn't built yet.
+   - **What may be known of a binding is a regime, and no law that every binding must keep.** A *regime* is a condition
+     on a binding's replies. The one for this check says that a foreign call throws only what a program can catch: no
+     limit (#3647's law), and no refusal either, since the check stops both. Under it the check provably never
+     refuses, so a proof across a foreign call may leave that outcome out. Regimes are one family, planned in
+     [#3687][regimes].
+   - **For a real binding outside Verne, a regime may be trusted instead of proved.** Whoever embeds Verne states it, as
+     part of the environment they build, for instance for Verne in WebAssembly. A Julia program can neither state nor
+     read one. If a trusted regime is wrong, the check makes a visible refusal of it, and no wrong run.
+   - **Only a proved regime may remove the check,** as a bounds check goes once it is proved to hold. A trusted one
+     never does.
+4. **A new limit comes with its law.** Whoever adds one shows points 1 to 3 for it. The next is the memory of
+   waiting calls, beside their depth (#2214, RFC 12). What a program allocates is no candidate, because a failed
+   allocation is a reply that the program may catch. A limit that can't have the law, such as wall-clock time, belongs
+   to the host and not to the meaning of a program.
+5. **Fuel goes through calls, in every evaluator's specification** (#664). A caller is to go on with the fuel that the
+   call left, and not with what it had before the call. Then fuel bounds a statement together with all its calls. It
+   isn't built, and the law for fuel has to be proved again for it.
+   - **A host may also count the machine's turns.** That is a tool of the host and doesn't settle #664, since only the
+     machine takes turns. The proposed `verne --budget N FILE` counts through calls, statements and included files. It
+     leaves fuel and the step of the machine as they are. The trial exits with status 3 at the cut, so that a script can
+     tell it from an error of Julia's.
+6. **Only the host may interrupt a run, and only between turns.** A program can neither read nor set
+   a limit, as [`semantics`][sem] already has it. Serving a pending request takes one turn.
+
+## The way into `main`
+
+| Step | What it is | When |
+|---|---|---|
+| **1. The law for whole runs** | #3551: proofs only | on `main` |
+| **2. The check on replies** (decision 3) | one case where a reply is taken, in the specification and in the code, so that a reply can't pass for a limit; then #3647's regime, under which the case is dead | next |
+| **3. Fuel through calls** | every evaluator's specification hands on the fuel that a call left, with the law of step 1 for it | #664 |
+| **The host's budget** | the branch, moved to today's session, in which a write can fail. It counts turns across calls and included files | on its own; it can also be folded into step 3 |
+| **4. `docs/SPEC.md`** | [line 282][spec] still counts the depth limit among Julia's errors | open |
+| **5. From source to output** | a law for lowering's type depth, then all of them in one statement | after 1; how much work it is, isn't known |
+| **6. The trees under every binding** | both tree evaluators take any binding, also a live one, and keep all its laws, with none left out for them | on `main`, also with the bindings of the binary's session. #3852 is open for two clean-ups in the binding with recorded replies: a function that nobody calls, and its count of objects (with #4384) |
+| **7. `OutOfMemoryError`** | a refused allocation throws it, in place of R4832 | #3601 |
+
+Two gaps are left. The evaluator's usual entry points take the depth of calls from the binary's profile, and lowering
+the depth of types, whatever the host chose (#1727, RFC 12). And the memory of waiting calls has no limit (#2214).
+
+## What became of the first version
+
+- **A separate outcome, `aborted`:** not needed. The kinds stay in `Exception`, and one test keeps them from every
+  handler. That is smaller, and the law is proved for it.
+- **Subtyping may give up:** built. Dispatch [says so][gave], and the run ends as "not supported".
+- **Exceptions are values:** built. A program's own object travels as [`thrown_value`][value].
+
+[v1]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/frontier/rfcs/01-honest-outcomes.md
+[alloc]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0004-allocation.md
+[ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
+[grant]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1376-L1385
+[succeeds]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Foreign.antt#L305-L311
+[passes]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/eval/specs/PassRelation.antt#L408-L412
+[step]: https://github.com/crutcher/verne/blob/d80328e311/crates/verne/cli/src/session.rt#L915-L933
+[handled]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Reval.antt#L639-L646
+[trees]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/TreesAgree.antt#L102-L107
+[evalagrees]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/EvalAgrees.antt#L80-L86
+[evalcut]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/EvalFuel.antt#L402-L410
+[revalcut]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/lower/proofs/RevalFuel.antt#L777-L786
+[catch]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L189-L200
+[kinds]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/base/specs/Lib.antt#L390-L396
+[limits]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Limits.antt#L463-L464
+[machinelimits]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Limits.antt#L358-L361
+[accepted]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Output.antt#L127-L129
+[host]: https://github.com/crutcher/verne/blob/d05494d3a/crates/verne/eval/lemmas/Hosts.antt#L49
+[told]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4705-L4714
+[records]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Output.antt#L25-L40
+[report]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/lib.rt#L1356-L1427
+[relay]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Binding.antt#L231-L242
+[writes]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L653-L725
+[parse]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/syntax/lemmas/Depth.antt#L91
+[budget]: https://github.com/crutcher/verne/blob/50b393bdf/crates/verne/eval/lemmas/Budget.antt#L19
+[curly]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Desugar.antt#L515-L516
+[reply]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L78-L83
+[taken]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L548-L558
+[regimes]: https://github.com/crutcher/verne/issues/3687#issuecomment-8235260027
+[nothrow]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/base/expr.jl#L717-L719
+[sem]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/semantics/README.md?plain=1#L15
+[spec]: https://github.com/crutcher/verne/blob/4e9264474/docs/SPEC.md?plain=1#L282-L283
+[gave]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/dispatch/PROOFS.md?plain=1#L11
+[value]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/base/specs/Lib.antt#L359
