@@ -1101,6 +1101,7 @@ The same run as a driver makes it, one turn at a time, its events told as they h
 | Name | Says |
 |---|---|
 | `on-same` | With versions that are `Right`, and a measure that falls with every turn (`Falls`), the run from a state in the program's own code (`Within`) ends with the machine's result, process and binding state, or that one was cut at a limit. |
+| `entered-falls` | `weight` falls with every turn, whatever the versions, for a check that keeps it. |
 | `never-run`, `never-falls` | With the empty table it is `s_run_with`, and `weight` falls. |
 | `on-going`, `on-stopped`, `on-start`, `on-hushed`, `over-hushed` | The loop's steps: a turn that goes on leaves the run from its state, the events told so far before it, and one that stops ends it. |
 | `versions_run-after`, `entered-after`, `entered-quiet` | Events before the state's own stay before what the run leaves, for a check that is `Blind`. |
