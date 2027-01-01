@@ -7,43 +7,26 @@ const Callable = Union{Function,Type}
 #@ base/essentials.jl:9-9
 blackbox(x) = compilerbarrier(:blackbox, x)
 
-#@ base/essentials.jl:12-12
-size(a::Array) = getfield(a, :size)
-
 #@ base/essentials.jl:13-13
 length(t::AbstractArray) = (@inline; prod(size(t)))
-
-#@ base/essentials.jl:14-14
-size(a::GenericMemory) = (getfield(a, :length),)
-
-#@ base/essentials.jl:15-15
-throw_boundserror(A) = (@noinline; throw(BoundsError(A, ())))
-
-#@ base/essentials.jl:16-16
-throw_boundserror(A, I) = (@noinline; throw(BoundsError(A, I)))
 
 #@ base/essentials.jl:17-17
 throw_boundserror(A, i1, i2, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, i2, I...))))
 
-#@ base/essentials.jl:18-18
-_throw_boundserror_indices(A) = (@noinline; throw(BoundsError(A, ())))
+#@ base/essentials.jl:31-31
+abstract type AbstractSet{T} end
 
-#@ base/essentials.jl:19-19
-_throw_boundserror_indices(A, i1, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, I...))))
+#@ base/essentials.jl:40-40
+abstract type AbstractDict{K,V} end
 
-#@ base/essentials.jl:389-393
-function checkbounds(A::AbstractArray, I...)
-    @inline
-    checkbounds(Bool, A, I...) || _throw_boundserror_indices(A, I...)
-    nothing
-end
+#@ base/essentials.jl:396-396
+default_access_order(::GenericMemory{:atomic}) = :monotonic
 
-#@ base/essentials.jl:400-404
-function getindex(A::GenericMemory, i::Int)
-    @_noub_if_noinbounds_meta
-    (@_boundscheck) && checkbounds(A, i)
-    memoryrefget(memoryrefnew(A, i, false), default_access_order(A), false)
-end
+#@ base/essentials.jl:397-397
+default_access_order(::GenericMemoryRef{:not_atomic}) = :not_atomic
+
+#@ base/essentials.jl:398-398
+default_access_order(::GenericMemoryRef{:atomic}) = :monotonic
 
 #@ base/essentials.jl:406-406
 getindex(A::GenericMemoryRef) = memoryrefget(A, default_access_order(A), @_boundscheck)
@@ -192,11 +175,12 @@ ifelse(condition::Bool, x, y) = Core.ifelse(condition, x, y)
 #@ base/essentials.jl:903-903
 esc(@nospecialize(e)) = Expr(:escape, e)
 
-#@ base/essentials.jl:1073-1077
-function getindex(A::Array, i::Int)
+#@ base/essentials.jl:1079-1084
+function setindex!(A::Array{Any}, @nospecialize(x), i::Int)
     @_noub_if_noinbounds_meta
     @boundscheck checkbounds(A, i)
-    memoryrefget(memoryrefnew(getfield(A, :ref), i, false), :not_atomic, false)
+    memoryrefset!(memoryrefnew(getfield(A, :ref), i, false), x, :not_atomic, false)
+    return A
 end
 
 #@ base/essentials.jl:1091-1091
@@ -212,6 +196,14 @@ end
 
 #@ base/essentials.jl:1172-1172
 const (:) = Colon()
+
+#@ base/essentials.jl:1199-1201
+struct Val{x}
+    Val{x}() where {x} = new()
+end
+
+#@ base/essentials.jl:1203-1203
+Val(x) = Val{x}()
 
 #@ base/essentials.jl:1211-1211
 inferencebarrier(@nospecialize(x)) = compilerbarrier(:type, x)

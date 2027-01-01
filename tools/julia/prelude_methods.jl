@@ -73,13 +73,8 @@ agrees = [
     ("ntuple.jl", 89, "tuple.jl:676",
      "`reverse(t::NTuple{N})` is `ntuple(i -> t[end+1-i], Val(N))::typeof(t)`: t's items in reverse order, " *
      "as `revargs(t...)` builds them; every index is in bounds and the assertion holds, so neither throws"),
-    ("array.jl", 463, "array.jl:445",
-     "`Any[vals...]`: every value is an `Any`, so the `convert` in `setindex!` gives it back, and both fill the same vector"),
     ("array.jl", 1055, "array.jl:1059",
      "`__safe_setindex!(A::Vector{Any}, x, i::Int)`: `convert(Any, x)` is `x`, which the held ones store in the same way"),
-    ("array.jl", 471, "array.jl:445", "`Any[]`: both make `Vector{Any}(undef, 0)`"),
-    ("essentials.jl", 1079, "array.jl:1031",
-     "`setindex!(A::Array{Any}, x, i::Int)`: `x isa Any`, so the held one stores `x` itself too, after the same check of `i`"),
 ]
 agreed = Set{Tuple{String, Int}}()
 function agrees_held(m::Method)
@@ -108,7 +103,9 @@ walk(Base)
 
 # Each type without parameters of which the prelude defines some constructors, and the others (#4424): a type's
 # value is named as it prints, and a program's own type of that name is its own callee (`own_callee`).
-ctors = Dict{DataType, Vector{Method}}()
+ctors = Dict{Type, Vector{Method}}()
+# The methods that a call of `f`, or of `f` with parameters, may reach.
+constructors(f) = unique!(Method[m.method for m in Base._methods_by_ftype(Tuple{(Type{S} where S<:f), Vararg{Any}}, nothing, -1, Base.get_world_counter())])
 # Whether `m` is a constructor of `f` itself, not one of every type of a kind (`(::Type{T})(x) where {T<:Real}`).
 function own_ctor(m, f)
     c = Base.unwrap_unionall(m.sig).parameters[1]
@@ -131,9 +128,14 @@ for m in mods, n in names(m; all = true)
     # A type's constructors: Verne names a type by how it prints, not by its module, so the table can't hold
     # one. None the prelude defines constructors of is partial yet (`ArgumentError`, `Missing`); stop if one
     # becomes so.
-    if f isa Type && !(f in seen)
+    if f isa Type
+        u = Base.unwrap_unionall(f)
+        u isa Union && continue
+        # An alias is its type name's (`Vector`, `AbstractVector`), whose constructors are all the instances'.
+        u isa DataType && (f = u.name.wrapper)
+        f in seen && continue
         push!(seen, f)
-        tms = try collect(methods(f)) catch; Method[] end
+        tms = f isa UnionAll ? constructors(f) : try collect(methods(f)) catch; Method[] end
         k = count(pinned, tms)
         0 < k < length(tms) || continue
         if f isa DataType && isempty(f.parameters)
@@ -142,7 +144,8 @@ for m in mods, n in names(m; all = true)
             # `eval` refuses each call of these that isn't surely one of a constructor the prelude holds (`memory::ctor_gap`).
         elseif any(m -> pinned(m) && Base.unwrap_unionall(Base.unwrap_unionall(m.sig).parameters[1]) isa Type &&
                         own_ctor(m, f), tms)
-            error("$f: the prelude holds $k of its $(length(tms)) constructors, which the table can't name")
+            # Named without its parameters: `unheld` looks for `Complex` when `Complex{Int64}` is called (#2061).
+            ctors[f] = filter(!pinned, tms)
         end
         continue
     end
@@ -169,9 +172,8 @@ for (f, ms) in ctors
     push!(partial, string(f))
     push!(unheld, (unique([string(f), string(nameof(f))]), ms))
 end
-for (file, line, _, _) in agrees
-    (file, line) in agreed || error("agrees: no unheld method at $file:$line")
-end
+stale = [(file, line) for (file, line, _, _) in agrees if !((file, line) in agreed)]
+isempty(stale) || error("agrees: no unheld method at $stale")
 sort!(unique!(partial); by = codeunits)
 
 # The argument types an unheld method's signature takes at one position, as the names of their type names
@@ -272,6 +274,8 @@ const VARARG = 256
 # One more such number, for a `Vararg` that takes anything (#2061).
 const VARARG_ANY = 512
 fn_names = String[]
+fn_bare = Int[]
+twice = String[]
 fn_spans = Tuple{Int, Int}[]
 m_arity = Int[]
 m_cell = Int[]
@@ -304,11 +308,15 @@ for (aliases, ms) in sort(unheld; by = u -> codeunits(u[1][1]))
             at
         end)
     end
-    for a in aliases
+    # A name stands once, without its `Base.`, and `fn_bare` says whether it names the function without it too (#2061).
+    for a in unique(chopprefix(a, "Base.") for a in aliases)
+        a in fn_names && push!(twice, a)
         push!(fn_names, a)
+        push!(fn_bare, a in aliases ? 1 : 0)
         push!(fn_spans, (first_m, length(m_arity)))
     end
 end
+isempty(twice) || error("each the name of two partial functions: $(join(twice, ' '))")
 head_names = sort(unique(reduce(vcat, [c for c in cells if c !== nothing]; init = String[])); by = codeunits)
 head_index = Dict(h => i - 1 for (i, h) in enumerate(head_names))
 c_from = Int[]
@@ -371,8 +379,9 @@ for (n, xs) in (("FN_BYTES", flat(fn_names)), ("HEAD_BYTES", flat(head_names)), 
     length(xs) <= 10000 || error("$n: $(length(xs)) entries, past the 10000 `types` holds")
 end
 all(n -> ncodeunits(n) < 256, [fn_names; head_names]) || error("a name past 255 bytes")
-table("FN_LENS", "Each partial function's names' lengths (#3031): its own, `Base.`'s, and the bare one of an export.", ncodeunits.(fn_names), "u8")
+table("FN_LENS", "Each partial function's names' lengths (#3031), without a `Base.` before them.", ncodeunits.(fn_names), "u8")
 table("FN_BYTES", "Those names' bytes, run together.", flat(fn_names), "u8")
+table("FN_BARE", "Whether each name also names its function without `Base.` before it (#2061), as an export does.", fn_bare)
 table("FN_FIRST", "Each name's first unheld method.", first.(fn_spans))
 table("FN_END", "Each name's methods' end: its methods are `FN_FIRST[i]..FN_END[i]`.", last.(fn_spans))
 table("M_ARITY", "Each unheld method's number of arguments after the callee.", m_arity)

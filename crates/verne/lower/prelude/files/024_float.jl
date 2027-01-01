@@ -1,234 +1,353 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/float.jl:769-778
-function decompose(x::Float64)::Tuple{Int64, Int, Int}
-    isnan(x) && return 0, 0, 0
-    isinf(x) && return ifelse(x < 0, -1, 1), 0, 0
-    n = reinterpret(UInt64, x)
-    s = (n & 0x000fffffffffffff) % Int64
-    e = ((n & 0x7ff0000000000000) >> 52) % Int
-    s |= Int64(e != 0) << 52
-    d = ifelse(signbit(x), -1, 1)
-    s, e - 1075 + (e == 0), d
-end
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float64}, ::Type{UInt32}) = Float64
 
-#@ base/float.jl:795-795
-function precision end
+#@ base/float.jl:243-256 made 252
+(::Type{Float64})(x::UInt64) = uitofp(Float64, x)
 
-#@ base/float.jl:797-797
-_precision_with_base_2(::Type{Float16}) = 11
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float64}, ::Type{UInt64}) = Float64
 
-#@ base/float.jl:798-798
-_precision_with_base_2(::Type{Float32}) = 24
+#@ base/float.jl:258-258
+promote_rule(::Type{Float64}, ::Type{UInt128}) = Float64
 
-#@ base/float.jl:799-799
-_precision_with_base_2(::Type{Float64}) = 53
+#@ base/float.jl:259-259
+promote_rule(::Type{Float64}, ::Type{Int128}) = Float64
 
-#@ base/float.jl:800-803
-function _precision_in_base(p, base::Integer)
-    base > 1 || throw(DomainError(base, "`base` cannot be less than 2."))
-    return base == 2 ? Int(p) : floor(Int, p / log2(base))
-end
+#@ base/float.jl:260-260
+promote_rule(::Type{Float32}, ::Type{UInt128}) = Float32
 
-#@ base/float.jl:804-804
-_precision(x, base::Integer) = _precision_in_base(_precision_with_base_2(x), base)
+#@ base/float.jl:261-261
+promote_rule(::Type{Float32}, ::Type{Int128}) = Float32
 
-#@ base/float.jl:805-805
-_precision(::Type{T}, base::Integer) where {T} = _precision_in_base(_precision_with_base_2(T), base)
+#@ base/float.jl:262-262
+promote_rule(::Type{Float16}, ::Type{UInt128}) = Float16
 
-#@ base/float.jl:811-846
-function _nextfloat(f::IEEEFloat, dneg::Bool, da::Integer)
-    # da must be > 0
-    F = typeof(f)
-    fumax = reinterpret(Unsigned, F(Inf))
-    U = typeof(fumax)
+#@ base/float.jl:263-263
+promote_rule(::Type{Float16}, ::Type{Int128}) = Float16
 
-    isnan(f) && return f
-    fi = reinterpret(Signed, f)
-    fneg = fi < 0
-    fu = unsigned(fi & typemax(fi))
+#@ base/float.jl:367-367
+float(x) = AbstractFloat(x)
 
-    if da > typemax(U)
-        fneg = dneg
-        fu = fumax
+#@ base/float.jl:384-384
+float(::Type{T}) where {T<:Number} = typeof(float(zero(T)))
+
+#@ base/float.jl:385-385
+float(::Type{T}) where {T<:AbstractFloat} = T
+
+#@ base/float.jl:386-386
+float(::Type{Union{}}) = Union{}
+
+#@ base/float.jl:387-387
+float(::Type{Union{}}, slurp...) = throw(MethodError(float, (Union{}, slurp...)))
+
+#@ base/float.jl:406-406
+function unsafe_trunc end
+
+#@ base/float.jl:408-412 made 410
+unsafe_trunc(::Type{Int8}, x::IEEEFloat) = fptosi(Int8, x)
+
+#@ base/float.jl:408-412 made 410
+unsafe_trunc(::Type{Int16}, x::IEEEFloat) = fptosi(Int16, x)
+
+#@ base/float.jl:408-412 made 410
+unsafe_trunc(::Type{Int32}, x::IEEEFloat) = fptosi(Int32, x)
+
+#@ base/float.jl:408-412 made 410
+unsafe_trunc(::Type{Int64}, x::IEEEFloat) = fptosi(Int64, x)
+
+#@ base/float.jl:413-417 made 415
+unsafe_trunc(::Type{UInt8}, x::IEEEFloat) = fptoui(UInt8, x)
+
+#@ base/float.jl:413-417 made 415
+unsafe_trunc(::Type{UInt16}, x::IEEEFloat) = fptoui(UInt16, x)
+
+#@ base/float.jl:413-417 made 415
+unsafe_trunc(::Type{UInt32}, x::IEEEFloat) = fptoui(UInt32, x)
+
+#@ base/float.jl:413-417 made 415
+unsafe_trunc(::Type{UInt64}, x::IEEEFloat) = fptoui(UInt64, x)
+
+#@ base/float.jl:419-430
+function unsafe_trunc(::Type{UInt128}, x::Float64)
+    xu = reinterpret(UInt64,x)
+    # use `% Int` instead of `Int(...)` to preserve `:nothrow` (the shifted value
+    # fits in 11 bits, but `Int(::UInt64)` would otherwise add a bounds check)
+    k = ((xu >> 52) % Int) & 0x07ff - 1075
+    xu = (xu & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000
+    if k <= 0
+        UInt128(xu >> -k)
     else
-        du = da % U
-        if fneg ⊻ dneg
-            if du > fu
-                fu = min(fumax, du - fu)
-                fneg = !fneg
-            else
-                fu = fu - du
-            end
-        else
-            if fumax - fu < du
-                fu = fumax
-            else
-                fu = fu + du
-            end
+        UInt128(xu) << k
+    end
+end
+
+#@ base/float.jl:431-433
+function unsafe_trunc(::Type{Int128}, x::Float64)
+    copysign(unsafe_trunc(UInt128,x) % Int128, x)
+end
+
+#@ base/float.jl:435-444
+function unsafe_trunc(::Type{UInt128}, x::Float32)
+    xu = reinterpret(UInt32,x)
+    k = Int(xu >> 23) & 0x00ff - 150
+    xu = (xu & 0x007f_ffff) | 0x0080_0000
+    if k <= 0
+        UInt128(xu >> -k)
+    else
+        UInt128(xu) << k
+    end
+end
+
+#@ base/float.jl:445-447
+function unsafe_trunc(::Type{Int128}, x::Float32)
+    copysign(unsafe_trunc(UInt128,x) % Int128, x)
+end
+
+#@ base/float.jl:449-449
+unsafe_trunc(::Type{UInt128}, x::Float16) = unsafe_trunc(UInt128, Float32(x))
+
+#@ base/float.jl:450-450
+unsafe_trunc(::Type{Int128}, x::Float16) = unsafe_trunc(Int128, Float32(x))
+
+#@ base/float.jl:454-454
+round(::Type{Signed},   x::IEEEFloat, r::RoundingMode) = round(Int, x, r)
+
+#@ base/float.jl:455-455
+round(::Type{Unsigned}, x::IEEEFloat, r::RoundingMode) = round(UInt, x, r)
+
+#@ base/float.jl:456-456
+round(::Type{Integer},  x::IEEEFloat, r::RoundingMode) = round(Int, x, r)
+
+#@ base/float.jl:477-477
+promote_rule(::Type{Float32}, ::Type{Float16}) = Float32
+
+#@ base/float.jl:478-478
+promote_rule(::Type{Float64}, ::Type{Float16}) = Float64
+
+#@ base/float.jl:479-479
+promote_rule(::Type{Float64}, ::Type{Float32}) = Float64
+
+#@ base/float.jl:481-481
+widen(::Type{Float16}) = Float32
+
+#@ base/float.jl:482-482
+widen(::Type{Float32}) = Float64
+
+#@ base/float.jl:485-485
+-(x::IEEEFloat) = neg_float(x)
+
+#@ base/float.jl:487-487
++(x::T, y::T) where {T<:IEEEFloat} = add_float(x, y)
+
+#@ base/float.jl:488-488
+-(x::T, y::T) where {T<:IEEEFloat} = sub_float(x, y)
+
+#@ base/float.jl:489-489
+*(x::T, y::T) where {T<:IEEEFloat} = mul_float(x, y)
+
+#@ base/float.jl:490-490
+/(x::T, y::T) where {T<:IEEEFloat} = div_float(x, y)
+
+#@ base/float.jl:492-492
+muladd(x::T, y::T, z::T) where {T<:IEEEFloat} = muladd_float(x, y, z)
+
+#@ base/float.jl:498-500
+function unbiased_exponent(x::T) where {T<:IEEEFloat}
+    return (reinterpret(Unsigned, x) & exponent_mask(T)) >> significand_bits(T)
+end
+
+#@ base/float.jl:502-506
+function explicit_mantissa_noinfnan(x::T) where {T<:IEEEFloat}
+    m = mantissa(x)
+    issubnormal(x) || (m |= significand_mask(T) + uinttype(T)(1))
+    return m
+end
+
+#@ base/float.jl:508-522
+function _to_float(number::U, ep) where {U<:Unsigned}
+    F = floattype(U)
+    S = signed(U)
+    epint = unsafe_trunc(S,ep)
+    lz::signed(U) = unsafe_trunc(S, Core.Intrinsics.ctlz_int(number) - U(exponent_bits(F)))
+    number <<= lz
+    epint -= lz
+    if epint >= 0
+        bits = number & significand_mask(F)
+        bits |= ((epint + S(1)) << significand_bits(F)) & exponent_mask(F)
+    else
+        bits = (number >> -epint) & significand_mask(F)
+    end
+    return reinterpret(F, bits)
+end
+
+#@ base/float.jl:524-588
+function rem_internal(x::T, y::T) where {T<:IEEEFloat}
+    @_terminates_locally_meta
+    xuint = reinterpret(Unsigned, x)
+    yuint = reinterpret(Unsigned, y)
+    if xuint <= yuint
+        if xuint < yuint
+            return x
         end
+        return zero(T)
     end
-    if fneg
-        fu |= sign_mask(F)
+
+    e_x = unbiased_exponent(x)
+    e_y = unbiased_exponent(y)
+    # Most common case where |y| is "very normal" and |x/y| < 2^EXPONENT_WIDTH
+    if e_y > (significand_bits(T)) && (e_x - e_y) <= (exponent_bits(T))
+        m_x = explicit_mantissa_noinfnan(x)
+        m_y = explicit_mantissa_noinfnan(y)
+        d = urem_int((m_x << (e_x - e_y)),  m_y)
+        iszero(d) && return zero(T)
+        return _to_float(d, e_y - uinttype(T)(1))
     end
-    reinterpret(F, fu)
+    # Both are subnormals
+    if e_x == 0 && e_y == 0
+        return reinterpret(T, urem_int(xuint, yuint) & significand_mask(T))
+    end
+
+    m_x = explicit_mantissa_noinfnan(x)
+    e_x -= uinttype(T)(1)
+    m_y = explicit_mantissa_noinfnan(y)
+    lz_m_y = uinttype(T)(exponent_bits(T))
+    if e_y > 0
+        e_y -= uinttype(T)(1)
+    else
+        m_y = mantissa(y)
+        lz_m_y = Core.Intrinsics.ctlz_int(m_y)
+    end
+
+    tz_m_y = Core.Intrinsics.cttz_int(m_y)
+    sides_zeroes_cnt = lz_m_y + tz_m_y
+
+    # n>0
+    exp_diff = e_x - e_y
+    # Shift hy right until the end or n = 0
+    right_shift = min(exp_diff, tz_m_y)
+    m_y >>= right_shift
+    exp_diff -= right_shift
+    e_y += right_shift
+    # Shift hx left until the end or n = 0
+    left_shift = min(exp_diff, uinttype(T)(exponent_bits(T)))
+    m_x <<= left_shift
+    exp_diff -= left_shift
+
+    m_x = urem_int(m_x, m_y)
+    iszero(m_x) && return zero(T)
+    iszero(exp_diff) && return _to_float(m_x, e_y)
+
+    while exp_diff > sides_zeroes_cnt
+        exp_diff -= sides_zeroes_cnt
+        m_x <<= sides_zeroes_cnt
+        m_x = urem_int(m_x, m_y)
+    end
+    m_x <<= exp_diff
+    m_x = urem_int(m_x, m_y)
+    return _to_float(m_x, e_y)
 end
 
-#@ base/float.jl:854-854
-nextfloat(f::AbstractFloat, d::Integer) = _nextfloat(f, isnegative(d), uabs(d))
-
-#@ base/float.jl:864-864
-nextfloat(x::AbstractFloat) = nextfloat(x, 1)
-
-#@ base/float.jl:872-872
-prevfloat(x::AbstractFloat, d::Integer) = _nextfloat(x, ispositive(d), uabs(d))
-
-#@ base/float.jl:880-880
-prevfloat(x::AbstractFloat) = nextfloat(x, -1)
-
-#@ base/float.jl:954-957
-function issubnormal(x::T) where {T<:IEEEFloat}
-    y = reinterpret(Unsigned, x)
-    (y & exponent_mask(T) == 0) & (y & significand_mask(T) != 0)
+#@ base/float.jl:590-598
+function rem(x::T, y::T) where {T<:IEEEFloat}
+    if isfinite(x) && !iszero(x) && isfinite(y) && !iszero(y)
+        return copysign(rem_internal(abs(x), abs(y)), x)
+    elseif isinf(x) || isnan(y) || iszero(y)  # y can still be Inf
+        return T(NaN)
+    else
+        return x
+    end
 end
 
-#@ base/float.jl:959-959
-ispow2(x::AbstractFloat) = !iszero(x) && frexp(x)[1] == 0.5
-
-#@ base/float.jl:960-960
-iseven(x::AbstractFloat) = isinteger(x) && (abs(x) > maxintfloat(x) || iseven(Integer(x)))
-
-#@ base/float.jl:961-961
-isodd(x::AbstractFloat) = isinteger(x) && abs(x) ≤ maxintfloat(x) && isodd(Integer(x))
-
-#@ base/float.jl:963-984 made 964
-typemin(::Type{Float16}) = -Inf16
-
-#@ base/float.jl:963-984 made 965
-typemax(::Type{Float16}) = Inf16
-
-#@ base/float.jl:963-984 made 966
-typemin(::Type{Float32}) = -Inf32
-
-#@ base/float.jl:963-984 made 967
-typemax(::Type{Float32}) = Inf32
-
-#@ base/float.jl:963-984 made 968
-typemin(::Type{Float64}) = -Inf
-
-#@ base/float.jl:963-984 made 969
-typemax(::Type{Float64}) = Inf
-
-#@ base/float.jl:963-984 made 970
-(typemin(x::T) where T <: Real) = typemin(T)
-
-#@ base/float.jl:963-984 made 971
-(typemax(x::T) where T <: Real) = typemax(T)
-
-#@ base/float.jl:963-984 made 973
-floatmin(::Type{Float16}) = Float16(6.104e-5)
-
-#@ base/float.jl:963-984 made 974
-floatmin(::Type{Float32}) = 1.1754944f-38
-
-#@ base/float.jl:963-984 made 975
-floatmin(::Type{Float64}) = 2.2250738585072014e-308
-
-#@ base/float.jl:963-984 made 976
-floatmax(::Type{Float16}) = Float16(6.55e4)
-
-#@ base/float.jl:963-984 made 977
-floatmax(::Type{Float32}) = 3.4028235f38
-
-#@ base/float.jl:963-984 made 978
-floatmax(::Type{Float64}) = 1.7976931348623157e308
-
-#@ base/float.jl:963-984 made 980
-eps(::Type{Float16}) = Float16(0.000977)
-
-#@ base/float.jl:963-984 made 981
-eps(::Type{Float32}) = 1.1920929f-7
-
-#@ base/float.jl:963-984 made 982
-eps(::Type{Float64}) = 2.220446049250313e-16
-
-#@ base/float.jl:963-984 made 983
-eps() = eps(Float64)
-
-#@ base/float.jl:986-986
-eps(x::AbstractFloat) = isfinite(x) ? abs(x) >= floatmin(x) ? ldexp(eps(typeof(x)), exponent(x)) : nextfloat(zero(x)) : oftype(x, NaN)
-
-#@ base/float.jl:988-996
-function eps(x::T) where T<:IEEEFloat
-    # For isfinite(x), toggling the LSB will produce either prevfloat(x) or
-    # nextfloat(x) but will never change the sign or exponent.
-    # For !isfinite(x), this will map Inf to NaN and NaN to NaN or Inf.
-    y = reinterpret(T, reinterpret(Unsigned, x) ⊻ true)
-    # The absolute difference between these values is eps(x). This is true even
-    # for Inf/NaN values.
-    return abs(x - y)
+#@ base/float.jl:600-612
+function mod(x::T, y::T) where T<:AbstractFloat
+    if isinf(y) && isfinite(x)
+        return x
+    end
+    r = rem(x,y)
+    if r == 0
+        copysign(r,y)
+    elseif (r > 0) ⊻ (y > 0)
+        r+y
+    else
+        r
+    end
 end
 
-#@ base/float.jl:997-997
-eps(::Type{Union{}}, slurp...) = throw(MethodError(eps, (Union{}, slurp...)))
+#@ base/float.jl:615-615
+==(x::T, y::T) where {T<:IEEEFloat} = eq_float(x, y)
 
-#@ base/float.jl:1020-1020
-floatmin(x::T) where {T<:AbstractFloat} = floatmin(T)
+#@ base/float.jl:616-616
+<( x::T, y::T) where {T<:IEEEFloat} = lt_float(x, y)
 
-#@ base/float.jl:1046-1046
-floatmax(x::T) where {T<:AbstractFloat} = floatmax(T)
+#@ base/float.jl:617-617
+<=(x::T, y::T) where {T<:IEEEFloat} = le_float(x, y)
 
-#@ base/float.jl:1048-1048
-floatmin() = floatmin(Float64)
+#@ base/float.jl:619-619
+isequal(x::T, y::T) where {T<:IEEEFloat} = fpiseq(x, y)
 
-#@ base/float.jl:1049-1049
-floatmax() = floatmax(Float64)
+#@ base/float.jl:622-627
+function _fpint(x)
+    @inline
+    IntT = inttype(typeof(x))
+    ix = reinterpret(IntT, x)
+    return ifelse(ix < zero(IntT), ix ⊻ typemax(IntT), ix)
+end
 
-#@ base/float.jl:1050-1050
-floatmin(::Type{Union{}}, slurp...) = throw(MethodError(floatmin, (Union{}, slurp...)))
+#@ base/float.jl:629-634
+function isless(a::T, b::T) where T<:IEEEFloat
+    @inline
+    (isnan(a) || isnan(b)) && return !isnan(a)
 
-#@ base/float.jl:1051-1051
-floatmax(::Type{Union{}}, slurp...) = throw(MethodError(floatmax, (Union{}, slurp...)))
+    return _fpint(a) < _fpint(b)
+end
 
-#@ base/float.jl:1134-1134
-bswap(x::IEEEFloat) = bswap_int(x)
+#@ base/float.jl:649-677 made 652
+function ==(x::Float32, y::Int64)
+    fy = (Float32)(y)
+    ((x == fy) & (fy != 9.223372f18)) & (y == unsafe_trunc(Int64, fy))
+end
 
-#@ base/float.jl:1137-1137
-uinttype(::Type{Float64}) = UInt64
+#@ base/float.jl:649-677 made 656
+y::Int64 == x::Float32 = x == y
 
-#@ base/float.jl:1138-1138
-uinttype(::Type{Float32}) = UInt32
+#@ base/float.jl:649-677 made 658
+function <(x::Int64, y::Float32)
+    fx = (Float32)(x)
+    (fx < y) | (fx == y) & ((fx == 9.223372f18) | (x < unsafe_trunc(Int64, fx)))
+end
 
-#@ base/float.jl:1139-1139
-uinttype(::Type{Float16}) = UInt16
+#@ base/float.jl:649-677 made 662
+function <=(x::Int64, y::Float32)
+    fx = (Float32)(x)
+    (fx < y) | (fx == y) & ((fx == 9.223372f18) | (x <= unsafe_trunc(Int64, fx)))
+end
 
-#@ base/float.jl:1140-1140
-inttype(::Type{Float64}) = Int64
+#@ base/float.jl:649-677 made 667
+function <(x::Float32, y::Int64)
+    fy = (Float32)(y)
+    (x < fy) | ((x == fy) & (fy < 9.223372f18)) & (unsafe_trunc(Int64, fy) < y)
+end
 
-#@ base/float.jl:1141-1141
-inttype(::Type{Float32}) = Int32
+#@ base/float.jl:649-677 made 671
+function <=(x::Float32, y::Int64)
+    fy = (Float32)(y)
+    (x < fy) | ((x == fy) & (fy < 9.223372f18)) & (unsafe_trunc(Int64, fy) <= y)
+end
 
-#@ base/float.jl:1142-1142
-inttype(::Type{Float16}) = Int16
+#@ base/float.jl:649-677 made 652
+function ==(x::Float64, y::Int64)
+    fy = (Float64)(y)
+    ((x == fy) & (fy != 9.223372036854776e18)) & (y == unsafe_trunc(Int64, fy))
+end
 
-#@ base/float.jl:1144-1144
-floattype(::Type{UInt64}) = Float64
+#@ base/float.jl:649-677 made 656
+y::Int64 == x::Float64 = x == y
 
-#@ base/float.jl:1145-1145
-floattype(::Type{UInt32}) = Float32
-
-#@ base/float.jl:1146-1146
-floattype(::Type{UInt16}) = Float16
-
-#@ base/float.jl:1147-1147
-floattype(::Type{Int64}) = Float64
-
-#@ base/float.jl:1148-1148
-floattype(::Type{Int32}) = Float32
-
-#@ base/float.jl:1149-1149
-floattype(::Type{Int16}) = Float16
-
-#@ base/float.jl:1177-1177
-float(r::UnitRange) = float(r.start):float(last(r))
+#@ base/float.jl:649-677 made 658
+function <(x::Int64, y::Float64)
+    fx = (Float64)(x)
+    (fx < y) | (fx == y) & ((fx == 9.223372036854776e18) | (x < unsafe_trunc(Int64, fx)))
+end

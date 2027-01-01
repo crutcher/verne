@@ -90,8 +90,19 @@ end
 #@ base/range.jl:171-171
 function range end
 
+#@ base/range.jl:173-174
+range(start; stop=nothing, length::Union{Integer,Nothing}=nothing, step=nothing) =
+    _range(start, step, stop, length)
+
+#@ base/range.jl:175-175
+range(start, stop; length::Union{Integer,Nothing}=nothing, step=nothing) = _range(start, step, stop, length)
+
 #@ base/range.jl:176-176
 range(start, stop, length::Integer) = _range(start, nothing, stop, length)
+
+#@ base/range.jl:178-179
+range(;start=nothing, stop=nothing, length::Union{Integer, Nothing}=nothing, step=nothing) =
+    _range(start, step, stop, length)
 
 #@ base/range.jl:181-181
 _range(start::Nothing, step::Nothing, stop::Nothing, len::Nothing) = range_error(start, step, stop, len)
@@ -237,6 +248,20 @@ RangeStepStyle(::Type{<:AbstractRange{<:Integer}}) = RangeStepRegular()
 #@ base/range.jl:294-294
 convert(::Type{T}, r::AbstractRange) where {T<:AbstractRange} = r isa T ? r : T(r)::T
 
+#@ base/range.jl:345-356
+struct StepRange{T,S} <: OrdinalRange{T,S}
+    start::T
+    step::S
+    stop::T
+
+    function StepRange{T,S}(start, step, stop) where {T,S}
+        start = convert(T, start)
+        step = convert(S, step)
+        stop = convert(T, stop)
+        return new(start, step, steprange_last(start, step, stop))
+    end
+end
+
 #@ base/range.jl:359-359
 _isemptyrange(start, step, stop) = (start != stop) & ((step > zero(step)) != (stop > start))
 
@@ -254,26 +279,3 @@ end
 
 #@ base/range.jl:408-408
 steprange_last_empty(start::Bool, step, stop) = start ⊻ (step > zero(step)) # isnegative(step) ? start : !start
-
-#@ base/range.jl:410-410
-steprange_last_empty(start, step, stop) = stop
-
-#@ base/range.jl:448-450
-unitrange_last(start::Integer, stop::Integer) =
-    stop >= start ? stop : convert(typeof(stop),
-        _range_wrapping_sub(start, oneunit(_range_wrapping_sub(start, stop))))
-
-#@ base/range.jl:452-454
-unitrange_last(start, stop) =
-    stop >= start ? convert(typeof(stop), start + floor(stop - start)) :
-                    convert(typeof(stop), start - oneunit(start - stop))
-
-#@ base/range.jl:456-456
-unitrange(x::AbstractUnitRange) = UnitRange(x) # convenience conversion for promoting the range type
-
-#@ base/range.jl:516-516
-oneto(r) = OneTo(r)
-
-#@ base/range.jl:634-635
-range_start_stop_length(start, stop, len::Integer) =
-    range_start_stop_length(promote(start, stop)..., len)

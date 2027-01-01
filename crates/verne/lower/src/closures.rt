@@ -47,26 +47,176 @@ fn both<T: Drop>(a: Vec<T>, b: Vec<T>) -> Vec<T>
     out
 }
 
-/// A method may capture its arguments by value if none is rebound. Rule out
-/// writes in the closures themselves and captures of any other local (#3385).
-fn stable(inner: bool, n: usize, r: &Res) -> bool
-    ensures { result ≡ cl.stable inner n r.now }
+/// Whether `r` holds a closure that captures the local `k` (`cl.catches`).
+fn catches(k: usize, r: &Res) -> bool
+    ensures { result ≡ cl.catches k r.now }
 {
     match r {
-        Res::SetSlot(k, v) => !inner & (*k >= n) & stable(inner, n, v),
-        Res::TakeSlot(k) => !inner & (*k >= n),
-        Res::Init(k, p) => !inner & (*k >= n) & stable(inner, n, &p.0) & stable(inner, n, &p.1),
-        Res::SetGlobal(_, v) => stable(inner, n, v),
-        Res::Block(_, v) => stable(inner, n, v),
-        Res::Closure(_, _, _, _, cs, body) => !inner & crate::linearize::caps_out(n, cs) & stable(true, n, body),
-        Res::More(_, _, _, _, cs, p) => !inner & crate::linearize::caps_out(n, cs) & stable(true, n, &p.1),
-        Res::App(p) => stable(inner, n, &p.0) & stable(inner, n, &p.1),
-        Res::Seq(p) => stable(inner, n, &p.0) & stable(inner, n, &p.1),
-        Res::Loop(_, p) => stable(inner, n, &p.0) & stable(inner, n, &p.1),
-        Res::SsaLet(_, p) => stable(inner, n, &p.0) & stable(inner, n, &p.1),
+        Res::Closure(_, _, _, _, cs, _) => caught(k, cs),
+        Res::More(_, _, _, _, cs, _) => caught(k, cs),
+        Res::SetSlot(_, v) => catches(k, v),
+        Res::SetGlobal(_, v) => catches(k, v),
+        Res::Block(_, v) => catches(k, v),
+        Res::App(p) => catches(k, &p.0) | catches(k, &p.1),
+        Res::Init(_, p) => catches(k, &p.0) | catches(k, &p.1),
+        Res::Loop(_, p) => catches(k, &p.0) | catches(k, &p.1),
+        Res::Seq(p) => catches(k, &p.0) | catches(k, &p.1),
+        Res::SsaLet(_, p) => catches(k, &p.0) | catches(k, &p.1),
+        Res::Destructure(p) => catches(k, &p.0) | catches(k, &p.1),
+        Res::Where(_, p) => catches(k, &p.0) | catches(k, &p.1),
+        _ => false,
+    }
+}
+
+/// Whether a capture is of the enclosing local `k` (`cl.caught`).
+fn caught(k: usize, cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ cl.caught k cs.now }
+{
+    match cs.split_first() {
+        None => false,
+        Some((c, rest)) => (c.2 == k) | caught(k, rest),
+    }
+}
+
+/// How often `r` may write the local `k`, a destructuring counted as twice, as it can write any
+/// (`cl.writes`); a closure's own writes aren't `r`'s.
+fn writes(k: usize, r: &Res) -> usize
+    ensures { result ≡ cl.writes k r.now }
+{
+    match r {
+        Res::SetSlot(i, v) => one_if(*i == k).saturating_add(writes(k, v)),
+        Res::TakeSlot(i) => one_if(*i == k),
+        Res::Init(i, p) => one_if(*i == k).saturating_add(writes(k, &p.0).saturating_add(writes(k, &p.1))),
+        Res::Destructure(_) => 2,
+        Res::SetGlobal(_, v) => writes(k, v),
+        Res::Block(_, v) => writes(k, v),
+        Res::App(p) => writes(k, &p.0).saturating_add(writes(k, &p.1)),
+        Res::Loop(_, p) => writes(k, &p.0).saturating_add(writes(k, &p.1)),
+        Res::Seq(p) => writes(k, &p.0).saturating_add(writes(k, &p.1)),
+        Res::SsaLet(_, p) => writes(k, &p.0).saturating_add(writes(k, &p.1)),
+        Res::Where(_, p) => writes(k, &p.0).saturating_add(writes(k, &p.1)),
+        _ => 0,
+    }
+}
+
+fn one_if(b: bool) -> usize
+    ensures { result ≡ cl.one_if b }
+{
+    if b { 1 } else { 0 }
+}
+
+/// Where `r` gives the local `k` its value, of what runs in any case and once (`cl.placed`): 1 where it does and no
+/// closure before captures it, 2 where one does, 0 where neither.
+fn placed(k: usize, r: &Res) -> usize
+    ensures { result ≡ cl.placed k r.now }
+{
+    match r {
+        Res::SetSlot(i, v) => {
+            let p = placed(k, v);
+            if (p == 0) & (*i == k) { 1 } else { p }
+        }
+        Res::TakeSlot(i) => one_if(*i == k),
+        Res::Init(i, p) => {
+            let q = placed(k, &p.0);
+            if q != 0 { q } else if *i == k { 1 } else { placed(k, &p.1) }
+        }
+        Res::Block(_, v) => placed(k, v),
+        Res::Seq(p) => {
+            let q = placed(k, &p.0);
+            if q == 0 { placed(k, &p.1) } else { q }
+        }
+        Res::SsaLet(_, p) => {
+            let q = placed(k, &p.0);
+            if q == 0 { placed(k, &p.1) } else { q }
+        }
+        other => if catches(k, other) { 2 } else { 0 },
+    }
+}
+
+/// The locals of `ids` that `r` writes once, before any closure captures them (`cl.settled`), before `ok`.
+fn settled(ids: &[usize], r: &Res, ok: &[usize]) -> Vec<usize>
+    ensures { result ≡ cl.settled ids.now r.now ok.now }
+{
+    match ids.split_first() {
+        None => ok.to_vec(),
+        Some((k, rest)) => {
+            let mut out = settled(rest, r, ok);
+            if (writes(*k, r) == 1) & (placed(*k, r) == 1) {
+                out.insert(0, *k);
+            }
+            out
+        }
+    }
+}
+
+fn holds_id(ks: &[usize], k: usize) -> bool
+    ensures { result ≡ cl.holds_id ks.now k }
+{
+    match ks.split_first() {
+        None => false,
+        Some((i, rest)) => (*i == k) | holds_id(rest, k),
+    }
+}
+
+/// Whether each capture is of an argument, one of the first `n` locals, or of one of `ok` (`cl.caps_ok`).
+fn caps_ok(n: usize, ok: &[usize], cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ cl.caps_ok n ok.now cs.now }
+{
+    match cs.split_first() {
+        None => true,
+        Some((c, rest)) => ((c.2 < n) | holds_id(ok, c.2)) & caps_ok(n, ok, rest),
+    }
+}
+
+/// The captures' own locals in the closure's body (`cl.own_ids`).
+fn own_ids(cs: &[(Vec<u8>, usize, usize)]) -> Vec<usize>
+    ensures { result ≡ cl.own_ids cs.now }
+{
+    match cs.split_first() {
+        None => Vec::new(),
+        Some((c, rest)) => {
+            let mut out = own_ids(rest);
+            out.insert(0, c.1);
+            out
+        }
+    }
+}
+
+/// Whether every capture in `r` may be by value (#3385, #2061): each is of a local that has its only value
+/// before the closure is made. Those are the arguments, the first `n` locals, and `held`, a closure's own captures,
+/// none of which `r` writes; and `ok`, the locals written once (`settled`). Any other may need a shared box.
+fn stable(n: usize, held: &[usize], ok: &[usize], r: &Res) -> bool
+    ensures { result ≡ cl.stable n held.now ok.now r.now }
+{
+    match r {
+        Res::SetSlot(k, v) => (*k >= n) & !holds_id(held, *k) & stable(n, held, ok, v),
+        Res::TakeSlot(k) => (*k >= n) & !holds_id(held, *k),
+        Res::Init(k, p) => {
+            (*k >= n) & !holds_id(held, *k) & stable(n, held, ok, &p.0) & stable(n, held, &settled_init(*k, &p.1, ok), &p.1)
+        }
+        Res::SetGlobal(_, v) => stable(n, held, ok, v),
+        Res::Block(ids, v) => stable(n, held, &settled(ids, v, ok), v),
+        Res::Closure(_, _, _, ts, cs, body) => caps_ok(n, ok, cs) & stable(ts.len().saturating_add(1), &own_ids(cs), &own_ids(cs), body),
+        Res::More(_, _, _, ts, cs, p) => caps_ok(n, ok, cs) & stable(ts.len().saturating_add(1), &own_ids(cs), &own_ids(cs), &p.1),
+        Res::App(p) => stable(n, held, ok, &p.0) & stable(n, held, ok, &p.1),
+        Res::Seq(p) => stable(n, held, ok, &p.0) & stable(n, held, ok, &p.1),
+        Res::Loop(_, p) => stable(n, held, ok, &p.0) & stable(n, held, ok, &p.1),
+        Res::SsaLet(_, p) => stable(n, held, ok, &p.0) & stable(n, held, ok, &p.1),
+        Res::Where(_, p) => stable(n, held, ok, &p.0) & stable(n, held, ok, &p.1),
         Res::Destructure(_) => false,
         _ => true,
     }
+}
+
+/// `ok` with the local `k` of an `Init`, where its body `r` never writes it (`cl.settled_init`).
+fn settled_init(k: usize, r: &Res, ok: &[usize]) -> Vec<usize>
+    ensures { result ≡ cl.settled_init k r.now ok.now }
+{
+    let mut out = ok.to_vec();
+    if writes(k, r) == 0 {
+        out.insert(0, k);
+    }
+    out
 }
 
 /// Named sites in order, or sites with unsupported captures (cl.site_ats).
@@ -91,7 +241,7 @@ fn site_ats(captures_only: bool, fixed: bool, r: &Res) -> Vec<(usize, Vec<u8>)>
             rest
         }
         Res::Method(f, _, _, ts, body) => {
-            let safe = (f.len() != 0) & stable(false, ts.len().saturating_add(1), body);
+            let safe = (f.len() != 0) & stable(ts.len().saturating_add(1), &Vec::new(), &Vec::new(), body);
             site_ats(captures_only, safe, body)
         }
         Res::Where(_, p) => site_ats(captures_only, fixed, &p.1),
@@ -852,7 +1002,7 @@ pub(crate) fn named_in(others: &Bindings<'_>, g: &mut Gen, r0: Res) -> Res
     let mut seen: Vec<(usize, usize)> = Vec::new();
     let r = merged(&mut seen, r0);
     // By the marks, which a program can't write, so before the bodies take their names (#3712).
-    let blocked = site_ats(true, false, &r);
+    let blocked = site_ats(true, stable(0, &Vec::new(), &Vec::new(), &r), &r);
     let ms = kw_sites(&r);
     let ks = name_all_in(others, &kw_namings(&ms), g);
     let r1 = kw_renamed(&ms, &ks, r);

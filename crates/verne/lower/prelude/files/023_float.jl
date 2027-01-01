@@ -1,317 +1,354 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/float.jl:649-677 made 667
-function <(x::Float64, y::Int64)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 9.223372036854776e18)) & (unsafe_trunc(Int64, fy) < y)
+#@ base/float.jl:3-3
+const IEEEFloat = Union{Float16, Float32, Float64}
+
+#@ base/float.jl:38-38
+const Inf64 = bitcast(Float64, 0x7ff0000000000000)
+
+#@ base/float.jl:39-39
+const NaN64 = bitcast(Float64, 0x7ff8000000000000)
+
+#@ base/float.jl:41-41
+const Inf = Inf64
+
+#@ base/float.jl:63-63
+const NaN = NaN64
+
+#@ base/float.jl:100-100
+reinterpret(::Type{Unsigned}, x::Float64) = reinterpret(UInt64, x)
+
+#@ base/float.jl:101-101
+reinterpret(::Type{Unsigned}, x::Float32) = reinterpret(UInt32, x)
+
+#@ base/float.jl:102-102
+reinterpret(::Type{Unsigned}, x::Float16) = reinterpret(UInt16, x)
+
+#@ base/float.jl:103-103
+reinterpret(::Type{Signed}, x::Float64) = reinterpret(Int64, x)
+
+#@ base/float.jl:104-104
+reinterpret(::Type{Signed}, x::Float32) = reinterpret(Int32, x)
+
+#@ base/float.jl:105-105
+reinterpret(::Type{Signed}, x::Float16) = reinterpret(Int16, x)
+
+#@ base/float.jl:107-107
+sign_mask(::Type{Float64}) =        0x8000_0000_0000_0000
+
+#@ base/float.jl:108-108
+exponent_mask(::Type{Float64}) =    0x7ff0_0000_0000_0000
+
+#@ base/float.jl:109-109
+exponent_one(::Type{Float64}) =     0x3ff0_0000_0000_0000
+
+#@ base/float.jl:110-110
+exponent_half(::Type{Float64}) =    0x3fe0_0000_0000_0000
+
+#@ base/float.jl:111-111
+significand_mask(::Type{Float64}) = 0x000f_ffff_ffff_ffff
+
+#@ base/float.jl:113-113
+sign_mask(::Type{Float32}) =        0x8000_0000
+
+#@ base/float.jl:114-114
+exponent_mask(::Type{Float32}) =    0x7f80_0000
+
+#@ base/float.jl:115-115
+exponent_one(::Type{Float32}) =     0x3f80_0000
+
+#@ base/float.jl:116-116
+exponent_half(::Type{Float32}) =    0x3f00_0000
+
+#@ base/float.jl:117-117
+significand_mask(::Type{Float32}) = 0x007f_ffff
+
+#@ base/float.jl:119-119
+sign_mask(::Type{Float16}) =        0x8000
+
+#@ base/float.jl:120-120
+exponent_mask(::Type{Float16}) =    0x7c00
+
+#@ base/float.jl:121-121
+exponent_one(::Type{Float16}) =     0x3c00
+
+#@ base/float.jl:122-122
+exponent_half(::Type{Float16}) =    0x3800
+
+#@ base/float.jl:123-123
+significand_mask(::Type{Float16}) = 0x03ff
+
+#@ base/float.jl:125-125
+mantissa(x::T) where {T} = reinterpret(Unsigned, x) & significand_mask(T)
+
+#@ base/float.jl:127-138 made 131
+significand_bits(::Type{Float16}) = 10
+
+#@ base/float.jl:127-138 made 132
+exponent_bits(::Type{Float16}) = 5
+
+#@ base/float.jl:127-138 made 133
+exponent_bias(::Type{Float16}) = 15
+
+#@ base/float.jl:127-138 made 135
+exponent_max(::Type{Float16}) = 15
+
+#@ base/float.jl:127-138 made 137
+exponent_raw_max(::Type{Float16}) = 31
+
+#@ base/float.jl:127-138 made 131
+significand_bits(::Type{Float32}) = 23
+
+#@ base/float.jl:127-138 made 132
+exponent_bits(::Type{Float32}) = 8
+
+#@ base/float.jl:127-138 made 133
+exponent_bias(::Type{Float32}) = 127
+
+#@ base/float.jl:127-138 made 135
+exponent_max(::Type{Float32}) = 127
+
+#@ base/float.jl:127-138 made 137
+exponent_raw_max(::Type{Float32}) = 255
+
+#@ base/float.jl:127-138 made 131
+significand_bits(::Type{Float64}) = 52
+
+#@ base/float.jl:127-138 made 132
+exponent_bits(::Type{Float64}) = 11
+
+#@ base/float.jl:127-138 made 133
+exponent_bias(::Type{Float64}) = 1023
+
+#@ base/float.jl:127-138 made 135
+exponent_max(::Type{Float64}) = 1023
+
+#@ base/float.jl:127-138 made 137
+exponent_raw_max(::Type{Float64}) = 2047
+
+#@ base/float.jl:154-154
+function exponent_max end
+
+#@ base/float.jl:162-162
+function exponent_raw_max end
+
+#@ base/float.jl:167-167
+ieee754_exponent_min(::Type{T}) where {T<:IEEEFloat} = Int(1 - exponent_max(T))::Int
+
+#@ base/float.jl:169-169
+exponent_min(T::Union{Type{Float16},Type{Float32},Type{Float64}}) = ieee754_exponent_min(T)
+
+#@ base/float.jl:171-181
+function ieee754_representation(
+    ::Type{F}, sign_bit::Bool, exponent_field::Integer, significand_field::Integer
+) where {F<:IEEEFloat}
+    T = uinttype(F)
+    ret::T = sign_bit
+    ret <<= exponent_bits(F)
+    ret |= exponent_field
+    ret <<= significand_bits(F)
+    ret |= significand_field
+    return ret
 end
 
-#@ base/float.jl:649-677 made 671
-function <=(x::Float64, y::Int64)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 9.223372036854776e18)) & (unsafe_trunc(Int64, fy) <= y)
+#@ base/float.jl:184-188
+function ieee754_representation(
+    ::Type{F}, sign_bit::Bool, ::Val{:omega}
+) where {F<:IEEEFloat}
+    ieee754_representation(F, sign_bit, exponent_raw_max(F) - 1, significand_mask(F))
 end
 
-#@ base/float.jl:649-677 made 652
-function ==(x::Float32, y::UInt64)
-    fy = (Float32)(y)
-    ((x == fy) & (fy != 1.8446744f19)) & (y == unsafe_trunc(UInt64, fy))
+#@ base/float.jl:191-195
+function ieee754_representation(
+    ::Type{F}, sign_bit::Bool, significand_field::Integer, ::Val{:nan}
+) where {F<:IEEEFloat}
+    ieee754_representation(F, sign_bit, exponent_raw_max(F), significand_field)
 end
 
-#@ base/float.jl:649-677 made 656
-y::UInt64 == x::Float32 = x == y
-
-#@ base/float.jl:649-677 made 658
-function <(x::UInt64, y::Float32)
-    fx = (Float32)(x)
-    (fx < y) | (fx == y) & ((fx == 1.8446744f19) | (x < unsafe_trunc(UInt64, fx)))
+#@ base/float.jl:198-202
+function ieee754_representation(
+    ::Type{F}, sign_bit::Bool, ::Val{:nan}
+) where {F<:IEEEFloat}
+    ieee754_representation(F, sign_bit, one(uinttype(F)) << (significand_bits(F) - 1), Val(:nan))
 end
 
-#@ base/float.jl:649-677 made 662
-function <=(x::UInt64, y::Float32)
-    fx = (Float32)(x)
-    (fx < y) | (fx == y) & ((fx == 1.8446744f19) | (x <= unsafe_trunc(UInt64, fx)))
+#@ base/float.jl:205-209
+function ieee754_representation(
+    ::Type{F}, sign_bit::Bool, ::Val{:inf}
+) where {F<:IEEEFloat}
+    ieee754_representation(F, sign_bit, false, Val(:nan))
 end
 
-#@ base/float.jl:649-677 made 667
-function <(x::Float32, y::UInt64)
-    fy = (Float32)(y)
-    (x < fy) | ((x == fy) & (fy < 1.8446744f19)) & (unsafe_trunc(UInt64, fy) < y)
+#@ base/float.jl:212-216
+function ieee754_representation(
+    ::Type{F}, sign_bit::Bool, significand_field::Integer, ::Val{:subnormal}
+) where {F<:IEEEFloat}
+    ieee754_representation(F, sign_bit, false, significand_field)
 end
 
-#@ base/float.jl:649-677 made 671
-function <=(x::Float32, y::UInt64)
-    fy = (Float32)(y)
-    (x < fy) | ((x == fy) & (fy < 1.8446744f19)) & (unsafe_trunc(UInt64, fy) <= y)
+#@ base/float.jl:219-223
+function ieee754_representation(
+    ::Type{F}, sign_bit::Bool, ::Val{:zero}
+) where {F<:IEEEFloat}
+    ieee754_representation(F, sign_bit, false, Val(:subnormal))
 end
 
-#@ base/float.jl:649-677 made 652
-function ==(x::Float64, y::UInt64)
-    fy = (Float64)(y)
-    ((x == fy) & (fy != 1.8446744073709552e19)) & (y == unsafe_trunc(UInt64, fy))
-end
+#@ base/float.jl:235-235
+uabs(x::Integer) = abs(x)
 
-#@ base/float.jl:649-677 made 656
-y::UInt64 == x::Float64 = x == y
+#@ base/float.jl:236-236
+uabs(x::BitSigned) = unsigned(abs(x))
 
-#@ base/float.jl:649-677 made 658
-function <(x::UInt64, y::Float64)
-    fx = (Float64)(x)
-    (fx < y) | (fx == y) & ((fx == 1.8446744073709552e19) | (x < unsafe_trunc(UInt64, fx)))
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float16})(x::Int8) = sitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 662
-function <=(x::UInt64, y::Float64)
-    fx = (Float64)(x)
-    (fx < y) | (fx == y) & ((fx == 1.8446744073709552e19) | (x <= unsafe_trunc(UInt64, fx)))
-end
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float16}, ::Type{Int8}) = Float16
 
-#@ base/float.jl:649-677 made 667
-function <(x::Float64, y::UInt64)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 1.8446744073709552e19)) & (unsafe_trunc(UInt64, fy) < y)
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float16})(x::Int16) = sitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 671
-function <=(x::Float64, y::UInt64)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 1.8446744073709552e19)) & (unsafe_trunc(UInt64, fy) <= y)
-end
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float16}, ::Type{Int16}) = Float16
 
-#@ base/float.jl:649-677 made 652
-function ==(x::Float32, y::Int128)
-    fy = (Float32)(y)
-    ((x == fy) & (fy != 1.7014118f38)) & (y == unsafe_trunc(Int128, fy))
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float16})(x::Int32) = sitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 656
-y::Int128 == x::Float32 = x == y
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float16}, ::Type{Int32}) = Float16
 
-#@ base/float.jl:649-677 made 658
-function <(x::Int128, y::Float32)
-    fx = (Float32)(x)
-    (fx < y) | (fx == y) & ((fx == 1.7014118f38) | (x < unsafe_trunc(Int128, fx)))
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float16})(x::Int64) = sitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 662
-function <=(x::Int128, y::Float32)
-    fx = (Float32)(x)
-    (fx < y) | (fx == y) & ((fx == 1.7014118f38) | (x <= unsafe_trunc(Int128, fx)))
-end
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float16}, ::Type{Int64}) = Float16
 
-#@ base/float.jl:649-677 made 667
-function <(x::Float32, y::Int128)
-    fy = (Float32)(y)
-    (x < fy) | ((x == fy) & (fy < 1.7014118f38)) & (unsafe_trunc(Int128, fy) < y)
-end
+#@ base/float.jl:243-256 made 252
+(::Type{Float16})(x::Bool) = uitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 671
-function <=(x::Float32, y::Int128)
-    fy = (Float32)(y)
-    (x < fy) | ((x == fy) & (fy < 1.7014118f38)) & (unsafe_trunc(Int128, fy) <= y)
-end
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float16}, ::Type{Bool}) = Float16
 
-#@ base/float.jl:649-677 made 652
-function ==(x::Float64, y::Int128)
-    fy = (Float64)(y)
-    ((x == fy) & (fy != 1.7014118346046923e38)) & (y == unsafe_trunc(Int128, fy))
-end
+#@ base/float.jl:243-256 made 252
+(::Type{Float16})(x::UInt8) = uitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 656
-y::Int128 == x::Float64 = x == y
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float16}, ::Type{UInt8}) = Float16
 
-#@ base/float.jl:649-677 made 658
-function <(x::Int128, y::Float64)
-    fx = (Float64)(x)
-    (fx < y) | (fx == y) & ((fx == 1.7014118346046923e38) | (x < unsafe_trunc(Int128, fx)))
-end
+#@ base/float.jl:243-256 made 252
+(::Type{Float16})(x::UInt16) = uitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 662
-function <=(x::Int128, y::Float64)
-    fx = (Float64)(x)
-    (fx < y) | (fx == y) & ((fx == 1.7014118346046923e38) | (x <= unsafe_trunc(Int128, fx)))
-end
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float16}, ::Type{UInt16}) = Float16
 
-#@ base/float.jl:649-677 made 667
-function <(x::Float64, y::Int128)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 1.7014118346046923e38)) & (unsafe_trunc(Int128, fy) < y)
-end
+#@ base/float.jl:243-256 made 252
+(::Type{Float16})(x::UInt32) = uitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 671
-function <=(x::Float64, y::Int128)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 1.7014118346046923e38)) & (unsafe_trunc(Int128, fy) <= y)
-end
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float16}, ::Type{UInt32}) = Float16
 
-#@ base/float.jl:649-677 made 652
-function ==(x::Float32, y::UInt128)
-    fy = (Float32)(y)
-    ((x == fy) & (fy != Inf32)) & (y == unsafe_trunc(UInt128, fy))
-end
+#@ base/float.jl:243-256 made 252
+(::Type{Float16})(x::UInt64) = uitofp(Float16, x)
 
-#@ base/float.jl:649-677 made 656
-y::UInt128 == x::Float32 = x == y
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float16}, ::Type{UInt64}) = Float16
 
-#@ base/float.jl:649-677 made 658
-function <(x::UInt128, y::Float32)
-    fx = (Float32)(x)
-    (fx < y) | (fx == y) & ((fx == Inf32) | (x < unsafe_trunc(UInt128, fx)))
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float32})(x::Int8) = sitofp(Float32, x)
 
-#@ base/float.jl:649-677 made 662
-function <=(x::UInt128, y::Float32)
-    fx = (Float32)(x)
-    (fx < y) | (fx == y) & ((fx == Inf32) | (x <= unsafe_trunc(UInt128, fx)))
-end
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float32}, ::Type{Int8}) = Float32
 
-#@ base/float.jl:649-677 made 667
-function <(x::Float32, y::UInt128)
-    fy = (Float32)(y)
-    (x < fy) | ((x == fy) & (fy < Inf32)) & (unsafe_trunc(UInt128, fy) < y)
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float32})(x::Int16) = sitofp(Float32, x)
 
-#@ base/float.jl:649-677 made 671
-function <=(x::Float32, y::UInt128)
-    fy = (Float32)(y)
-    (x < fy) | ((x == fy) & (fy < Inf32)) & (unsafe_trunc(UInt128, fy) <= y)
-end
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float32}, ::Type{Int16}) = Float32
 
-#@ base/float.jl:649-677 made 652
-function ==(x::Float64, y::UInt128)
-    fy = (Float64)(y)
-    ((x == fy) & (fy != 3.402823669209385e38)) & (y == unsafe_trunc(UInt128, fy))
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float32})(x::Int32) = sitofp(Float32, x)
 
-#@ base/float.jl:649-677 made 656
-y::UInt128 == x::Float64 = x == y
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float32}, ::Type{Int32}) = Float32
 
-#@ base/float.jl:649-677 made 658
-function <(x::UInt128, y::Float64)
-    fx = (Float64)(x)
-    (fx < y) | (fx == y) & ((fx == 3.402823669209385e38) | (x < unsafe_trunc(UInt128, fx)))
-end
+#@ base/float.jl:243-256 made 246
+(::Type{Float32})(x::Int64) = sitofp(Float32, x)
 
-#@ base/float.jl:649-677 made 662
-function <=(x::UInt128, y::Float64)
-    fx = (Float64)(x)
-    (fx < y) | (fx == y) & ((fx == 3.402823669209385e38) | (x <= unsafe_trunc(UInt128, fx)))
-end
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float32}, ::Type{Int64}) = Float32
 
-#@ base/float.jl:649-677 made 667
-function <(x::Float64, y::UInt128)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 3.402823669209385e38)) & (unsafe_trunc(UInt128, fy) < y)
-end
+#@ base/float.jl:243-256 made 252
+(::Type{Float32})(x::Bool) = uitofp(Float32, x)
 
-#@ base/float.jl:649-677 made 671
-function <=(x::Float64, y::UInt128)
-    fy = (Float64)(y)
-    (x < fy) | ((x == fy) & (fy < 3.402823669209385e38)) & (unsafe_trunc(UInt128, fy) <= y)
-end
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float32}, ::Type{Bool}) = Float32
 
-#@ base/float.jl:678-689 made 680
-x::Float16 == y::Union{Int128, UInt128, Int64, UInt64} = Float64(x) == Float64(y)
+#@ base/float.jl:243-256 made 252
+(::Type{Float32})(x::UInt8) = uitofp(Float32, x)
 
-#@ base/float.jl:678-689 made 681
-x::Union{Int128, UInt128, Int64, UInt64} == y::Float16 = Float64(x) == Float64(y)
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float32}, ::Type{UInt8}) = Float32
 
-#@ base/float.jl:678-689 made 683
-x::Union{Float16, Float32} == y::Union{Int32, UInt32} = Float64(x) == Float64(y)
+#@ base/float.jl:243-256 made 252
+(::Type{Float32})(x::UInt16) = uitofp(Float32, x)
 
-#@ base/float.jl:678-689 made 684
-x::Union{Int32, UInt32} == y::Union{Float16, Float32} = Float64(x) == Float64(y)
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float32}, ::Type{UInt16}) = Float32
 
-#@ base/float.jl:678-689 made 686
-x::Float16 == y::Union{Int16, UInt16} = Float32(x) == Float32(y)
+#@ base/float.jl:243-256 made 252
+(::Type{Float32})(x::UInt32) = uitofp(Float32, x)
 
-#@ base/float.jl:678-689 made 687
-x::Union{Int16, UInt16} == y::Float16 = Float32(x) == Float32(y)
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float32}, ::Type{UInt32}) = Float32
 
-#@ base/float.jl:678-689 made 680
-x::Float16 < y::Union{Int128, UInt128, Int64, UInt64} = Float64(x) < Float64(y)
+#@ base/float.jl:243-256 made 252
+(::Type{Float32})(x::UInt64) = uitofp(Float32, x)
 
-#@ base/float.jl:678-689 made 681
-x::Union{Int128, UInt128, Int64, UInt64} < y::Float16 = Float64(x) < Float64(y)
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float32}, ::Type{UInt64}) = Float32
 
-#@ base/float.jl:678-689 made 683
-x::Union{Float16, Float32} < y::Union{Int32, UInt32} = Float64(x) < Float64(y)
+#@ base/float.jl:243-256 made 246
+(::Type{Float64})(x::Int8) = sitofp(Float64, x)
 
-#@ base/float.jl:678-689 made 684
-x::Union{Int32, UInt32} < y::Union{Float16, Float32} = Float64(x) < Float64(y)
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float64}, ::Type{Int8}) = Float64
 
-#@ base/float.jl:678-689 made 686
-x::Float16 < y::Union{Int16, UInt16} = Float32(x) < Float32(y)
+#@ base/float.jl:243-256 made 246
+(::Type{Float64})(x::Int16) = sitofp(Float64, x)
 
-#@ base/float.jl:678-689 made 687
-x::Union{Int16, UInt16} < y::Float16 = Float32(x) < Float32(y)
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float64}, ::Type{Int16}) = Float64
 
-#@ base/float.jl:678-689 made 680
-x::Float16 <= y::Union{Int128, UInt128, Int64, UInt64} = Float64(x) <= Float64(y)
+#@ base/float.jl:243-256 made 246
+(::Type{Float64})(x::Int32) = sitofp(Float64, x)
 
-#@ base/float.jl:678-689 made 681
-x::Union{Int128, UInt128, Int64, UInt64} <= y::Float16 = Float64(x) <= Float64(y)
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float64}, ::Type{Int32}) = Float64
 
-#@ base/float.jl:678-689 made 683
-x::Union{Float16, Float32} <= y::Union{Int32, UInt32} = Float64(x) <= Float64(y)
+#@ base/float.jl:243-256 made 246
+(::Type{Float64})(x::Int64) = sitofp(Float64, x)
 
-#@ base/float.jl:678-689 made 684
-x::Union{Int32, UInt32} <= y::Union{Float16, Float32} = Float64(x) <= Float64(y)
+#@ base/float.jl:243-256 made 247
+promote_rule(::Type{Float64}, ::Type{Int64}) = Float64
 
-#@ base/float.jl:678-689 made 686
-x::Float16 <= y::Union{Int16, UInt16} = Float32(x) <= Float32(y)
+#@ base/float.jl:243-256 made 252
+(::Type{Float64})(x::Bool) = uitofp(Float64, x)
 
-#@ base/float.jl:678-689 made 687
-x::Union{Int16, UInt16} <= y::Float16 = Float32(x) <= Float32(y)
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float64}, ::Type{Bool}) = Float64
 
-#@ base/float.jl:692-692
-abs(x::IEEEFloat) = abs_float(x)
+#@ base/float.jl:243-256 made 252
+(::Type{Float64})(x::UInt8) = uitofp(Float64, x)
 
-#@ base/float.jl:702-702
-isnan(x::AbstractFloat) = (x != x)::Bool
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float64}, ::Type{UInt8}) = Float64
 
-#@ base/float.jl:703-703
-isnan(x::Number) = false
+#@ base/float.jl:243-256 made 252
+(::Type{Float64})(x::UInt16) = uitofp(Float64, x)
 
-#@ base/float.jl:705-705
-isfinite(x::AbstractFloat) = !(isnan(x - x)::Bool)
+#@ base/float.jl:243-256 made 253
+promote_rule(::Type{Float64}, ::Type{UInt16}) = Float64
 
-#@ base/float.jl:706-706
-isfinite(x::Real) = decompose(x)[3] != 0
-
-#@ base/float.jl:707-707
-isfinite(x::Integer) = true
-
-#@ base/float.jl:716-716
-isinf(x::Real) = !isnan(x) & !isfinite(x)
-
-#@ base/float.jl:717-717
-isinf(x::IEEEFloat) = abs(x) === oftype(x, Inf)
-
-#@ base/float.jl:745-745
-decompose(x::Integer) = x, 0, 1
-
-#@ base/float.jl:747-756
-function decompose(x::Float16)::NTuple{3,Int}
-    isnan(x) && return 0, 0, 0
-    isinf(x) && return ifelse(x < 0, -1, 1), 0, 0
-    n = reinterpret(UInt16, x)
-    s = (n & 0x03ff) % Int16
-    e = ((n & 0x7c00) >> 10) % Int
-    s |= Int16(e != 0) << 10
-    d = ifelse(signbit(x), -1, 1)
-    s%Int, e - 25 + (e == 0), d
-end
-
-#@ base/float.jl:758-767
-function decompose(x::Float32)::NTuple{3,Int}
-    isnan(x) && return 0, 0, 0
-    isinf(x) && return ifelse(x < 0, -1, 1), 0, 0
-    n = reinterpret(UInt32, x)
-    s = (n & 0x007fffff) % Int32
-    e = ((n & 0x7f800000) >> 23) % Int
-    s |= Int32(e != 0) << 23
-    d = ifelse(signbit(x), -1, 1)
-    s%Int, e - 150 + (e == 0), d
-end
+#@ base/float.jl:243-256 made 252
+(::Type{Float64})(x::UInt32) = uitofp(Float64, x)

@@ -25,8 +25,8 @@ getindex(@nospecialize(t::Tuple), i::Int) = getfield(t, i, @_boundscheck)
 #@ base/tuple.jl:34-34
 getindex(@nospecialize(t::Tuple), i::Integer) = getfield(t, convert(Int, i), @_boundscheck)
 
-#@ base/tuple.jl:35-35
-__safe_getindex(@nospecialize(t::Tuple), i::Int) = (@_nothrow_noub_meta; getfield(t, i, false))
+#@ base/tuple.jl:36-36
+getindex(t::Tuple, r::AbstractArray{<:Any,1}) = (eltype(t)[t[ri] for ri in r]...,)
 
 #@ base/tuple.jl:37-37
 getindex(t::Tuple, b::AbstractArray{Bool,1}) = length(b) == length(t) ? getindex(t, findall(b)) : throw(BoundsError(t, b))
@@ -84,11 +84,21 @@ end
 #@ base/tuple.jl:161-161
 indexed_iterate(t::Tuple, i::Int, state=1) = (@inline; (getfield(t, i), i+1))
 
+#@ base/tuple.jl:162-162
+indexed_iterate(a::Union{Array,Memory}, i::Int, state=1) = (@inline; (a[i], i+1))
+
 #@ base/tuple.jl:205-205
 function rest end
 
 #@ base/tuple.jl:206-206
 rest(t::Tuple) = t
+
+#@ base/tuple.jl:207-211
+function rest(t::Tuple, i)
+    let i = i::Int
+        ntuple(x -> getfield(t, x+i-1), length(t)-i+1)
+    end
+end
 
 #@ base/tuple.jl:213-213
 rest(itr, state...) = Iterators.rest(itr, state...)
@@ -129,6 +139,12 @@ first(::Tuple{}) = throw(ArgumentError("tuple must be non-empty"))
 
 #@ base/tuple.jl:276-276
 first(t::Tuple) = t[1]
+
+#@ base/tuple.jl:284-284
+_eltype_ntuple(t::Type{<:Tuple{Vararg{E}}}) where {E} = @isdefined(E) ? (E isa Type ? E : Union{}) : (t <: Tuple{} ? Union{} : _compute_eltype(t))
+
+#@ base/tuple.jl:285-285
+const _eltype_ntuple_sig_condition = (Type{<:Tuple{Vararg{E}}} where E)
 
 #@ base/tuple.jl:287-295
 function eltype(t::Type{<:Tuple})
@@ -246,6 +262,9 @@ function map(f, t::Tuple, s::Tuple)
     (f(t[1],s[1]), map(f, tail(t), tail(s))...)
 end
 
+#@ base/tuple.jl:426-426
+heads(ts::Tuple...) = map(t -> t[1], ts)
+
 #@ base/tuple.jl:427-427
 tails(ts::Tuple...) = map(tail, ts)
 
@@ -318,29 +337,8 @@ function _totuple(::Type{T}, itr, s::Vararg{Any,N}) where {T,N}
     return (t1, ts...)::T
 end
 
+#@ base/tuple.jl:514-514
+_totuple(::Type{Tuple{Vararg{E}}}, itr, s...) where {E} = (collect(E, Iterators.rest(itr,s...))...,)
+
 #@ base/tuple.jl:516-516
 _totuple(::Type{Tuple}, itr, s...) = (collect(Iterators.rest(itr,s...))...,)
-
-#@ base/tuple.jl:519-519
-_totuple(::Type{Tuple}, itr::Array) = (itr...,)
-
-#@ base/tuple.jl:523-523
-_totuple(::Type{Tuple}, x::Number) = (x,) # to make Tuple(x) inferable
-
-#@ base/tuple.jl:554-554
-filter(f, t::Tuple) = length(t) < 32 ? filter_rec(f, t) : Tuple(filter(f, collect(t)))
-
-#@ base/tuple.jl:558-558
-isequal(t1::Tuple, t2::Tuple) = length(t1) == length(t2) && _isequal(t1, t2)
-
-#@ base/tuple.jl:559-559
-_isequal(::Tuple{}, ::Tuple{}) = true
-
-#@ base/tuple.jl:572-572
-==(t1::Tuple, t2::Tuple) = (length(t1) == length(t2)) && _eq(t1, t2)
-
-#@ base/tuple.jl:573-573
-_eq(t1::Tuple{}, t2::Tuple{}) = true
-
-#@ base/tuple.jl:574-574
-_eq_missing(t1::Tuple{}, t2::Tuple{}) = missing

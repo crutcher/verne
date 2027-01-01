@@ -46,6 +46,14 @@ not_sametype(x::T, y::T) where {T} = sametype_error(x)
 #@ base/promotion.jl:445-445
 not_sametype(x, y) = nothing
 
+#@ base/promotion.jl:447-452
+function sametype_error(input)
+    @noinline
+    error("promotion of types ",
+          join(map(x->string(typeof(x)), input), ", ", " and "),
+          " failed to change any arguments")
+end
+
 #@ base/promotion.jl:454-454
 +(x::Number, y::Number) = +(promote(x,y)...)
 
@@ -109,6 +117,12 @@ min(x::Real, y::Real) = min(promote(x,y)...)
 
 #@ base/promotion.jl:527-527
 minmax(x::Real, y::Real) = minmax(promote(x, y)...)
+
+#@ base/promotion.jl:529-532
+function TupleOrBottom(tt...)
+    any(p -> p === Union{}, tt) && return Union{}
+    return Tuple{tt...}
+end
 
 #@ base/promotion.jl:641-645
 function promote_op(f, S::Type...)

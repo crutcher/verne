@@ -31,6 +31,12 @@ OrderStyle(::Type{Union{}}) = Ordered()
 #@ base/traits.jl:15-15
 OrderStyle(::Type{Union{}}, slurp...) = throw(MethodError(OrderStyle, (Union{}, slurp...)))
 
+#@ base/traits.jl:17-20
+function OrderStyle(T::Type{<:Tuple})
+    isconcretetype(T) || return Unordered()
+    all(map(S -> OrderStyle(S) === Ordered(), fieldtypes(T))) ? Ordered() : Unordered()
+end
+
 #@ base/traits.jl:23-23
 abstract type ArithmeticStyle end
 

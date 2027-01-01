@@ -35,25 +35,107 @@ abbrev pub outer_of : Option (List ℕ) → List ℕ → List ℕ
 outer_of (some x) self = x
 outer_of none self = self
 
--- The argument slots (including self) must not be written, either by the
--- enclosing method or by a closure. Destructuring can write several at once.
--- No nested closures or other captures here. Those can need a shared box.
-abbrev pub stable : Bool → ℕ → Res → Bool
-stable inner n (set_slot k v) = not inner && not (ltb k n) && stable inner n v
-stable inner n (take_slot k) = not inner && not (ltb k n)
-stable inner n (init k v b) = not inner && not (ltb k n) && stable inner n v && stable inner n b
-stable inner n (set_global x v) = stable inner n v
-stable inner n (block ids b) = stable inner n b
-stable inner n (r_closure f at ns ts cs body) =
-  not inner && caps_out n cs && stable true n body
-stable inner n (r_more f a at ns ts cs body) =
-  not inner && caps_out n cs && stable true n body
-stable inner n (r_app f a) = stable inner n f && stable inner n a
-stable inner n (r_seq a b) = stable inner n a && stable inner n b
-stable inner n (loop l a b) = stable inner n a && stable inner n b
-stable inner n (r_ssa_let x a b) = stable inner n a && stable inner n b
-stable inner n (r_destructure a b) = false
-stable inner n other = true
+-- ---- Captures by value (#3385, #2061)
+--
+-- A closure may hold the value of a local of the enclosing function in place of a box both share, where that local has
+-- its only value before the closure is made.
+
+-- Whether a capture is of the enclosing local `k`.
+abbrev pub caught : ℕ → List (List ℕ × ℕ × ℕ) → Bool
+caught k [] = false
+caught k (c ∷ cs) = eqb c.2 k || caught k cs
+
+-- Whether a closure in it captures the local `k`.
+abbrev pub catches : ℕ → Res → Bool
+catches k (r_closure f at ns ts cs body) = caught k cs
+catches k (r_more f a at ns ts cs body) = caught k cs
+catches k (set_slot i v) = catches k v
+catches k (set_global x v) = catches k v
+catches k (block ids v) = catches k v
+catches k (r_app f a) = catches k f || catches k a
+catches k (init i v b) = catches k v || catches k b
+catches k (loop l a b) = catches k a || catches k b
+catches k (r_seq a b) = catches k a || catches k b
+catches k (r_ssa_let x a b) = catches k a || catches k b
+catches k (r_destructure a b) = catches k a || catches k b
+catches k (r_where x a b) = catches k a || catches k b
+catches k other = false
+
+abbrev pub one_if : Bool → ℕ
+one_if b = cond b 1 0
+
+-- How often it may write the local `k`: a destructuring counts twice, as it can write any. A closure's own writes
+-- aren't its.
+abbrev pub writes : ℕ → Res → ℕ
+writes k (set_slot i v) = sat_add (one_if (eqb i k)) (writes k v)
+writes k (take_slot i) = one_if (eqb i k)
+writes k (init i v b) = sat_add (one_if (eqb i k)) (sat_add (writes k v) (writes k b))
+writes k (r_destructure a b) = 2
+writes k (set_global x v) = writes k v
+writes k (block ids v) = writes k v
+writes k (r_app f a) = sat_add (writes k f) (writes k a)
+writes k (loop l a b) = sat_add (writes k a) (writes k b)
+writes k (r_seq a b) = sat_add (writes k a) (writes k b)
+writes k (r_ssa_let x a b) = sat_add (writes k a) (writes k b)
+writes k (r_where x a b) = sat_add (writes k a) (writes k b)
+writes k other = 0
+
+-- `p`, or `q` where it is 0.
+abbrev pub first_of : ℕ → ℕ → ℕ
+first_of p q = cond (eqb p 0) q p
+
+-- Where it gives the local `k` its value, of what runs in any case and once: 1 where it does and no closure before
+-- captures it, 2 where one does, 0 where neither.
+abbrev pub placed : ℕ → Res → ℕ
+placed k (set_slot i v) = cond (eqb (placed k v) 0 && eqb i k) 1 (placed k v)
+placed k (take_slot i) = one_if (eqb i k)
+placed k (init i v b) = first_of (placed k v) (cond (eqb i k) 1 (placed k b))
+placed k (block ids v) = placed k v
+placed k (r_seq a b) = first_of (placed k a) (placed k b)
+placed k (r_ssa_let x a b) = first_of (placed k a) (placed k b)
+placed k other = cond (catches k other) 2 0
+
+-- The locals of `ids` that it writes once, before any closure captures them, before `ok`.
+abbrev pub settled : List ℕ → Res → List ℕ → List ℕ
+settled [] r ok = ok
+settled (k ∷ ids) r ok = cond (eqb (writes k r) 1 && eqb (placed k r) 1) (k ∷ settled ids r ok) (settled ids r ok)
+
+abbrev pub holds_id : List ℕ → ℕ → Bool
+holds_id [] k = false
+holds_id (i ∷ ks) k = eqb i k || holds_id ks k
+
+-- Whether each capture is of an argument, one of the first `n` locals, or of one of `ok`.
+abbrev pub caps_ok : ℕ → List ℕ → List (List ℕ × ℕ × ℕ) → Bool
+caps_ok n ok [] = true
+caps_ok n ok (c ∷ cs) = (ltb c.2 n || holds_id ok c.2) && caps_ok n ok cs
+
+-- The captures' own locals in the closure's body.
+abbrev pub own_ids : List (List ℕ × ℕ × ℕ) → List ℕ
+own_ids [] = []
+own_ids (c ∷ cs) = c.1 ∷ own_ids cs
+
+-- `ok` with the local `k` of an `init`, where its body never writes it.
+abbrev pub settled_init : ℕ → Res → List ℕ → List ℕ
+settled_init k r ok = cond (eqb (writes k r) 0) (k ∷ ok) ok
+
+-- Whether every capture in it may be by value: each is of a local that has its only value before the closure is made.
+-- Those are the arguments, the first `n` locals, and `hs`, a closure's own captures, none of which it writes; and
+-- `ok`, the locals written once. Any other may need a shared box.
+abbrev pub stable : ℕ → List ℕ → List ℕ → Res → Bool
+stable n hs ok (set_slot k v) = not (ltb k n) && not (holds_id hs k) && stable n hs ok v
+stable n hs ok (take_slot k) = not (ltb k n) && not (holds_id hs k)
+stable n hs ok (init k v b) = not (ltb k n) && not (holds_id hs k) && stable n hs ok v && stable n hs (settled_init k b ok) b
+stable n hs ok (set_global x v) = stable n hs ok v
+stable n hs ok (block ids b) = stable n hs (settled ids b ok) b
+stable n hs ok (r_closure f at ns ts cs body) = caps_ok n ok cs && stable (sat_add (length ts) 1) (own_ids cs) (own_ids cs) body
+stable n hs ok (r_more f a at ns ts cs body) = caps_ok n ok cs && stable (sat_add (length ts) 1) (own_ids cs) (own_ids cs) body
+stable n hs ok (r_app f a) = stable n hs ok f && stable n hs ok a
+stable n hs ok (r_seq a b) = stable n hs ok a && stable n hs ok b
+stable n hs ok (loop l a b) = stable n hs ok a && stable n hs ok b
+stable n hs ok (r_ssa_let x a b) = stable n hs ok a && stable n hs ok b
+stable n hs ok (r_where x a b) = stable n hs ok a && stable n hs ok b
+stable n hs ok (r_destructure a b) = false
+stable n hs ok other = true
 
 -- In naming order, collect named sites or sites with unsupported captures.
 -- A first method may hold its keyword body (#1851). Ordinary captures must
@@ -66,7 +148,8 @@ site_ats captures_only fixed (r_more self a at ns ts cs body) =
   let rest = site_ats captures_only fixed body in
   cond (captures_only && not fixed && not (eqb (length cs) 0)) ((a, self) ∷ (at, self) ∷ rest) rest
 site_ats captures_only fixed (r_method f at ns ts body) =
-  site_ats captures_only (not (eqb (length f) 0) && stable false (sat_add (length ts) 1) body) body
+  site_ats captures_only (not (eqb (length f) 0) && stable (sat_add (length ts) 1) [] [] body) body
+site_ats captures_only fixed (r_where x tv m) = site_ats captures_only fixed m
 site_ats captures_only fixed (r_app f a) = site_ats captures_only fixed f ++ site_ats captures_only fixed a
 site_ats captures_only fixed (set_slot k v) = site_ats captures_only fixed v
 site_ats captures_only fixed (set_global x v) = site_ats captures_only fixed v
@@ -83,6 +166,7 @@ abbrev pub more_ats : Res → List ((ℕ × List ℕ × ℕ) × List (List ℕ �
 more_ats (r_closure self at ns ts cs body) = more_ats body
 more_ats (r_more self a at ns ts cs body) = ((at, self, a), cs) ∷ more_ats body
 more_ats (r_method f at ns ts body) = more_ats body
+more_ats (r_where x tv m) = more_ats m
 more_ats (r_app f a) = more_ats f ++ more_ats a
 more_ats (set_slot k v) = more_ats v
 more_ats (set_global x v) = more_ats v
@@ -126,6 +210,7 @@ site_names o (r_closure self at ns ts cs body) = cond (eqb (length self) 0) (sit
 site_names o (r_more self a at ns ts cs body) = site_names (some (outer_of o self)) body
 -- A call method (#1850) has no name: its closures are named as outside any function, from the counter.
 site_names o (r_method f at ns ts body) = site_names (cond (eqb (length f) 0) (sorter_outer o ns ts) (some f)) body
+site_names o (r_where x tv m) = site_names o m
 site_names o (r_app f a) = site_names o f ++ site_names o a
 site_names o (set_slot k v) = site_names o v
 site_names o (set_global x v) = site_names o v
@@ -213,6 +298,7 @@ renamed ms blocked ps xs (r_closure self at ns ts cs body) =
 renamed ms blocked ps xs (r_more self a at ns ts cs body) =
   cond (captures_at a blocked) r_bad (r_more (name_at ps xs a self) a at ns ts [] (held 0 cs (renamed ms blocked ps xs body)))
 renamed ms blocked ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed ms blocked ps xs body)
+renamed ms blocked ps xs (r_where x tv m) = r_where x tv (renamed ms blocked ps xs m)
 renamed ms blocked ps xs (r_app f a) = loop_app (renamed ms blocked ps xs f) (renamed ms blocked ps xs a)
 renamed ms blocked ps xs (set_slot k v) = set_slot k (renamed ms blocked ps xs v)
 renamed ms blocked ps xs (set_global x v) = set_global x (renamed ms blocked ps xs v)
@@ -342,6 +428,7 @@ merged s (r_closure self at ns ts cs body) =
 merged s (r_method f at ns ts body) =
   let b = merged [] body in
   (cond (on_argument (eqb (length f) 0) (length ts) b.1) r_bad (r_method f at ns ts b.0), s)
+merged s (r_where x tv m) = let y = merged s m in (r_where x tv y.0, y.1)
 merged s (r_app f a) = let x = merged s f in let y = merged x.1 a in (r_app x.0 y.0, y.1)
 merged s (set_slot k v) = let x = merged s v in method_set x.1 k none x.0
 merged s (set_global g v) = let x = merged s v in (set_global g x.0, x.1)
@@ -401,6 +488,6 @@ named others g r0 =
   let r1 = kw_renamed ms km.0 r in
   let nm = name_all others (site_names none r1) km.1 in
   let al = aliased (site_ats false false r1) nm.0 (more_ats r1) in
-  let r2 = renamed (more_ats r1) (site_ats true false r) al.0 al.1 r1 in
+  let r2 = renamed (more_ats r1) (site_ats true (stable 0 [] [] r) r) al.0 al.1 r1 in
   -- With closures, their types declared first (`r_types`).
   (cond (eqb (length (site_ats false false r1)) 0) r2 (r_types r2), nm.1))
