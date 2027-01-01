@@ -485,62 +485,126 @@ fn wrap_vars(tv: &[(Vec<u8>, u32, u32)], tvs: &[Value], b: u32, g: &mut Vec<GNod
     }
 }
 
-/// The open types `xs` with each one's own binders taken off (`pm.hoist`, #4424): `Type{<:Ptr}` is `Type{T}` of a
-/// new variable `T<:Ptr`, whose identity `out` gets. An element of a signature stands alone in its tuple, so its
-/// binder may as well stand around the whole signature, and then dispatch has one place to look for variables. A
-/// type that is the variable itself (`<:Integer`) stays.
-fn hoist(tv: &mut Vec<(Vec<u8>, u32, u32)>, g: &mut Vec<GNode>, xs: &[u32], out: &mut Vec<u32>) -> Option<Vec<u32>>
+/// Whether `b` is the variable of the binder right around it (`pm.top_var`).
+fn top_var(g: &[GNode], b: u32) -> bool
+    ensures { result ≡ pm.top_var g.now b }
 {
-    let mut ys: Vec<u32> = Vec::new();
-    for &x in xs {
-        let mut h = x;
-        loop {
-            let i = h as usize;
-            if i >= g.len() {
-                return None;
-            }
-            let (n, l, u, b) = match &g[i] {
-                GNode::All(n, l, u, b) => (n.to_vec(), *l, *u, *b),
-                _ => break,
-            };
-            let bi = b as usize;
-            if bi >= g.len() {
-                return None;
-            }
-            if let GNode::BVar(0) = &g[bi] {
-                break;
-            }
-            let id = tv.len();
-            if id >= 4294967296 {
-                return None;
-            }
-            tv.push((n, l, u));
-            let f = put_g(g, GNode::Free(id as u32))?;
-            h = open_body(g, b, f)?;
-            out.push(id as u32);
-        }
-        ys.push(h);
+    let i = b as usize;
+    if i >= g.len() {
+        return false;
     }
-    Some(ys)
+    match &g[i] {
+        GNode::BVar(k) => *k == 0,
+        _ => false,
+    }
 }
 
-/// The signature `b` with the variables `ids` that `hoist` made bound around it, the first outermost
-/// (`pm.rebind`, #4424).
-fn rebind(tv: &[(Vec<u8>, u32, u32)], g: &mut Vec<GNode>, ids: &[u32], b: u32) -> Option<u32>
+/// How many binders of one type `hoist` takes off.
+const PEEL: usize = 16;
+
+/// The open type `h` with its own binders taken off (`pm.peel`, #4424), each one's variable new in `tv`: `Type{<:Ptr}`
+/// is `Type{T}` of a new variable `T<:Ptr`. A type that is the variable itself (`<:Integer`) stays.
+fn peel(f: usize, tv: &mut Vec<(Vec<u8>, u32, u32)>, g: &mut Vec<GNode>, h: u32) -> Option<u32>
+    ensures { (sg.as_step result, (tv.new, g.new)) ≡ pm.peel f h (tv.old, g.old) }
 {
-    let mut h = b;
-    let mut i = ids.len();
-    while i > 0 {
-        i -= 1;
-        let id = ids[i];
-        let k = id as usize;
-        if k >= tv.len() || g.len() >= 4294967296 {
-            return None;
-        }
-        let (n, l, u) = &tv[k];
-        h = union_all(g, n, *l, *u, id, h)?;
+    if f == 0 {
+        return None;
     }
-    Some(h)
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let (n, l, u, b) = match &g[i] {
+        GNode::All(n, l, u, b) => (n.to_vec(), *l, *u, *b),
+        _ => return Some(h),
+    };
+    if top_var(g, b) {
+        return Some(h);
+    }
+    let id = tv.len();
+    if id >= 4294967296 {
+        return None;
+    }
+    tv.push((n, l, u));
+    let x = put_g(g, GNode::Free(id as u32))?;
+    let y = open_body(g, b, x)?;
+    peel(f - 1, tv, g, y)
+}
+
+/// The open types `xs`, each `peel`ed (`pm.hoist`, #4424). An element of a signature stands alone in its tuple, so
+/// its binder may as well stand around the whole signature, and then dispatch has one place to look for variables.
+fn hoist(tv: &mut Vec<(Vec<u8>, u32, u32)>, g: &mut Vec<GNode>, xs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, (tv.new, g.new)) ≡ pm.hoist xs.now (tv.old, g.old) }
+{
+    match xs.split_first() {
+        None => Some(Vec::new()),
+        Some((x, rest)) => {
+            let y = peel(PEEL, tv, g, *x)?;
+            let more = hoist(tv, g, rest)?;
+            let mut ys: Vec<u32> = Vec::new();
+            ys.push(y);
+            ys.extend_from_slice(&more);
+            Some(ys)
+        }
+    }
+}
+
+/// The signature `b` with the `k` variables from `lo` on bound around it, the first outermost (`pm.rebind`, #4424).
+fn rebind(k: usize, lo: usize, tv: &[(Vec<u8>, u32, u32)], g: &mut Vec<GNode>, b: u32) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ pm.rebind k lo tv.now b g.old }
+{
+    if k == 0 {
+        return Some(b);
+    }
+    let j = k - 1;
+    if lo >= tv.len() || j >= tv.len() - lo {
+        return None;
+    }
+    let i = lo + j;
+    if i >= 4294967296 || g.len() >= 4294967296 {
+        return None;
+    }
+    let (n, l, u) = &tv[i];
+    let h = union_all(g, n, *l, *u, i as u32, b)?;
+    rebind(j, lo, tv, g, h)
+}
+
+/// The signature `Tuple{fh, xs…}` (the last a `Vararg` rest with `va`) made, wrapped and added (`pm.def_args`): each
+/// element's own binders around the whole (`hoist`, `rebind`), then the static parameters' (`wrap_vars`).
+fn def_args(ds: &mut Defs, fh: u32, xs: &[u32], tvs: &[Value], b: usize, va: bool, v: u64) -> bool
+    ensures { (ds.new, result) ≡ pm.def_sig tvs xs.now fh b va v ds.old }
+{
+    let n = xs.len();
+    let k = if va { n.saturating_sub(1) } else { n };
+    let (front, _) = xs.split_at(k);
+    let mut own: Vec<u32> = Vec::new();
+    own.push(fh);
+    own.extend_from_slice(front);
+    let lo = ds.tvars.len();
+    let Some(all) = hoist(&mut ds.tvars, &mut ds.g, &own) else {
+        return false;
+    };
+    let rest = if va & (n > 0) { Some(xs[n - 1]) } else { None };
+    let supers: Vec<Option<u32>> = Vec::new();
+    let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
+    let Ok(h) = r else {
+        return false;
+    };
+    let Some(h) = rebind(ds.tvars.len() - lo, lo, &ds.tvars, &mut ds.g, h) else {
+        return false;
+    };
+    let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
+        return false;
+    };
+    if (b >= 4294967296) | (v >= 18446744073709551615) {
+        return false;
+    }
+    let sig = match closed_id(&ds.g, h) {
+        Some(a) => TyRef::TyA(a),
+        None => open_ref(&ds.g, h),
+    };
+    ds.table.push(Entry { sig, method: b as u32, live: Range { first: v + 1, last: None } });
+    true
 }
 
 /// A method of the function whose type is `c`, its argument types the values `vs`, one of them open
@@ -568,36 +632,7 @@ pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], tvs: &[Value], b: usize
     let Some(xs) = g_handles(vs, &mut ds.g) else {
         return false;
     };
-    let n = xs.len();
-    let k = if va { n.saturating_sub(1) } else { n };
-    let mut ids: Vec<u32> = Vec::new();
-    let Some(front) = hoist(&mut ds.tvars, &mut ds.g, &xs[..k], &mut ids) else {
-        return false;
-    };
-    let mut all: Vec<u32> = Vec::new();
-    all.push(fh);
-    all.extend_from_slice(&front);
-    let rest = if va & (n > 0) { Some(xs[n - 1]) } else { None };
-    let supers: Vec<Option<u32>> = Vec::new();
-    let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
-    let Ok(h) = r else {
-        return false;
-    };
-    let Some(h) = rebind(&ds.tvars, &mut ds.g, &ids, h) else {
-        return false;
-    };
-    let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
-        return false;
-    };
-    if (b >= 4294967296) | (v >= 18446744073709551615) {
-        return false;
-    }
-    let sig = match closed_id(&ds.g, h) {
-        Some(a) => TyRef::TyA(a),
-        None => open_ref(&ds.g, h),
-    };
-    ds.table.push(Entry { sig, method: b as u32, live: Range { first: v + 1, last: None } });
-    true
+    def_args(ds, fh, &xs, tvs, b, va, v)
 }
 
 /// Whether node `n` is a declared type name applied (`pm.own_head`, #1236).
@@ -634,36 +669,7 @@ pub fn define_gopen(ds: &mut Defs, fh: u32, vs: &[Value], tvs: &[Value], b: usiz
     let Some(xs) = g_handles(vs, &mut ds.g) else {
         return false;
     };
-    let n = xs.len();
-    let k = if va { n.saturating_sub(1) } else { n };
-    let mut own: Vec<u32> = Vec::new();
-    own.push(fh);
-    own.extend_from_slice(&xs[..k]);
-    let mut ids: Vec<u32> = Vec::new();
-    let Some(all) = hoist(&mut ds.tvars, &mut ds.g, &own, &mut ids) else {
-        return false;
-    };
-    let rest = if va & (n > 0) { Some(xs[n - 1]) } else { None };
-    let supers: Vec<Option<u32>> = Vec::new();
-    let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
-    let Ok(h) = r else {
-        return false;
-    };
-    let Some(h) = rebind(&ds.tvars, &mut ds.g, &ids, h) else {
-        return false;
-    };
-    let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
-        return false;
-    };
-    if (b >= 4294967296) | (v >= 18446744073709551615) {
-        return false;
-    }
-    let sig = match closed_id(&ds.g, h) {
-        Some(a) => TyRef::TyA(a),
-        None => open_ref(&ds.g, h),
-    };
-    ds.table.push(Entry { sig, method: b as u32, live: Range { first: v + 1, last: None } });
-    true
+    def_args(ds, fh, &xs, tvs, b, va, v)
 }
 
 /// Whether a struct with parameters can take the name (`pm.name_free`): unbound, or declared. Julia
