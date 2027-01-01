@@ -17,7 +17,9 @@ use types::{field_count, intern, Decl, Node};
 use base::print;
 use lexer::scan::same;
 use crate::define;
+use crate::params::NTUPLE_HEAD;
 use types::subtype::is_subtype;
+use types::gerase::erase;
 use types::grefute::{sub_closed, sub_open};
 use types::gsets::{fixed_bounds, Verdict};
 use types::gstore::{put_g, GNode};
@@ -373,11 +375,38 @@ fn bounds_fixed(ds: &Defs, h: u32) -> bool
     fixed_bounds(ds.g.len(), &ds.g, h)
 }
 
-/// `c <: b`, `c` a Stage A type and `b` an open one (`rf.closed_sub`, #2044): `grefute::sub_closed`'s verdict,
-/// as dispatch asks it of a call's type and a `where` signature, which keeps its promise.
+/// A type's decision form (`rf.erased`, #2611): `gerase::erase`, which leaves a type without a variable
+/// length as it is; none where a variable length doesn't erase.
+fn erased(h: u32, ds: &mut Defs) -> Option<u32>
+    ensures { result ≡ (rf.erased h ds.old).0 }
+    ensures defs { ds.new ≡ (rf.erased h ds.old).1 }
+{
+    let r = erase(&mut ds.store, &ds.decls, &mut ds.g, h);
+    // The stores may have grown: the cache holds for them no more.
+    ds.cache = new_cache();
+    match r {
+        Ok(k) => Some(k),
+        Err(_) => None,
+    }
+}
+
+/// `c <: b`, `c` a Stage A type and `b` an open one (`rf.closed_sub`, #2044): `b` in its decision form
+/// (`erased`, #2611), then `closed_decide`.
 fn closed_sub(c: u32, b: u32, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.closed_sub c b ds.old).0 }
     ensures defs { ds.new ≡ (rf.closed_sub c b ds.old).1 }
+{
+    match erased(b, ds) {
+        Some(b2) => closed_decide(c, b2, ds),
+        None => Outcome::Thrown(Exception::Refused(2070)),
+    }
+}
+
+/// `c <: b` with `b` in its decision form (`rf.closed_decide`): `grefute::sub_closed`'s verdict, as
+/// dispatch asks it of a call's type and a `where` signature, which keeps its promise.
+fn closed_decide(c: u32, b: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.closed_decide c b ds.old).0 }
+    ensures defs { ds.new ≡ (rf.closed_decide c b ds.old).1 }
 {
     if !bounds_fixed(ds, b) {
         return Outcome::Thrown(Exception::Refused(2050));
@@ -387,10 +416,34 @@ fn closed_sub(c: u32, b: u32, ds: &mut Defs) -> Outcome
     verdict_out(&v)
 }
 
-/// `a <: b` with both sides open (`rf.open_sub`, #2044): `grefute::sub_open`'s verdict, which keeps its promise.
+/// `a <: b` with both sides open (`rf.open_sub`, #2044): each side in its decision form (`erased`,
+/// #2611), then `open_decide`.
 fn open_sub(a: u32, b: u32, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.open_sub a b ds.old).0 }
     ensures defs { ds.new ≡ (rf.open_sub a b ds.old).1 }
+{
+    match erased(a, ds) {
+        Some(a2) => open_right(a2, b, ds),
+        None => Outcome::Thrown(Exception::Refused(2070)),
+    }
+}
+
+/// `a <: b`, `a` in its decision form (`rf.open_right`): `b` in its own, then `open_decide`.
+fn open_right(a: u32, b: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.open_right a b ds.old).0 }
+    ensures defs { ds.new ≡ (rf.open_right a b ds.old).1 }
+{
+    match erased(b, ds) {
+        Some(b2) => open_decide(a, b2, ds),
+        None => Outcome::Thrown(Exception::Refused(2070)),
+    }
+}
+
+/// `a <: b` with both sides open and in their decision forms (`rf.open_decide`): `grefute::sub_open`'s
+/// verdict, which keeps its promise.
+fn open_decide(a: u32, b: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.open_decide a b ds.old).0 }
+    ensures defs { ds.new ≡ (rf.open_decide a b ds.old).1 }
 {
     if !(bounds_fixed(ds, a) & bounds_fixed(ds, b)) {
         return Outcome::Thrown(Exception::Refused(2050));
@@ -2675,6 +2728,29 @@ fn apply_type_type(vs: &[Value], ds: &mut Defs) -> Outcome
     Outcome::Ok(base::values::stage_type(k as u32, shown))
 }
 
+/// `NTuple{n, T}` (`rf.ntuple_d`, #2611): with an `Int` length `n`, `Tuple{T, …}` of `n` elements, as
+/// `jl_apply_tuple_type` expands `Vararg{T, n}` (`params::ntuple_n`); a negative one is refused (rc2's error
+/// is there or not as compiled code keeps the call, #2926), and one past 2^16 too. Else the wrapper applied as a `UnionAll` (`params::apply_param`).
+fn ntuple_d(args: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.ntuple_d args.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.ntuple_d args.now ds.old).1 }
+{
+    if args.len() == 2 {
+        if let Value::Int(k) = &args[0] {
+            if *k >= 9223372036854775808 {
+                // rc2 throws "Vararg length is negative" where it runs the call, but compiled code drops
+                // an unused one, error and all (#2926): which, Verne can't tell.
+                return Outcome::Thrown(Exception::Refused(2072));
+            }
+            if *k >= 65536 {
+                return Outcome::Thrown(Exception::Refused(2071));
+            }
+            return crate::params::ntuple_n(*k, &args[1], ds);
+        }
+    }
+    crate::params::apply_param(NTUPLE_HEAD, args, ds)
+}
+
 /// `Core.apply_type(H, T…)` (`rf.apply_type_d`, #655, #739): `Type{T}`; `Union{T…}`, in normal form,
 /// and `Tuple{T…}`; over a parameter with a variable in it, `params::apply_open` (#1236); a declared type
 /// name's wrapper, `params::apply_param`; any other application isn't supported yet.
@@ -2684,7 +2760,12 @@ pub fn apply_type_d(vs: &[Value], ds: &mut Defs) -> Outcome
 {
     let (t, args) = match vs.split_first() {
         Some((Value::Type(TyRef::TyA(t), _), args)) => (*t, args),
-        Some((Value::Type(TyRef::TyG(h, _, _), _), args)) => return crate::params::apply_param(*h, args, ds),
+        Some((Value::Type(TyRef::TyG(h, _, _), _), args)) => {
+            if *h == NTUPLE_HEAD {
+                return ntuple_d(args, ds);
+            }
+            return crate::params::apply_param(*h, args, ds);
+        }
         _ => return Outcome::Thrown(Exception::Unsupported),
     };
     let hs = match define::type_handles(args) {

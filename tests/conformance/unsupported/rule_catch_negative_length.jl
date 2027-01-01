@@ -1,6 +1,6 @@
 # docs/rules/control.md (#3071): `try` catches the error of a negative tuple length, also when the type isn't used.
 # Printed by tools/typescript/src/rules.ts; change its table.
-# Lifted by: #1637, #2091
+# Lifted by: #2926
 function f(n)
     try
         NTuple{n,Int}

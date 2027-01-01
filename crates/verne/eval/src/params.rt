@@ -9,6 +9,7 @@ use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use dispatch::{new_cache, Entry, Range};
 use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_PTR, TYPENAME_REF, TYPENAME_UNITRANGE, TYPENAME_VAL, CHAR, UNION};
 use types::gnodes::{closed_id, free_id, is_all, open_ref};
+use types::gerase::erase;
 use types::gsettle::{apply_g, apply_tuple_g, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
 use types::nodes::{is_any, is_bottom};
 use types::subtype::is_subtype;
@@ -37,6 +38,7 @@ ghost { use Rattle.types.specs.Templates as tp };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.facts.specs.Lemmas.Lists use every };
 ghost { from Rattle.types.types use GTy };
+ghost { from native.List use replicate };
 
 /// `instantiate_struct`'s fuel for its substitutions (`pm.FUEL`).
 pub const FUEL: usize = 64;
@@ -155,6 +157,7 @@ fn writes_at(f: usize, store: &[Node], dl: &[Decl], nm: &[TypeName], g: &[GNode]
         GNode::GTuple(xs) => writes_list(e, store, dl, nm, g, tv, xs),
         GNode::GVararg(xs, t) => writes_list(e, store, dl, nm, g, tv, xs) && writes_at(e, store, dl, nm, g, tv, *t),
         GNode::GTypeOf(a) => writes_at(e, store, dl, nm, g, tv, *a),
+        GNode::GVarlen(xs, t, n) => writes_list(e, store, dl, nm, g, tv, xs) && (writes_at(e, store, dl, nm, g, tv, *t) && writes_at(e, store, dl, nm, g, tv, *n)),
     }
 }
 
@@ -646,6 +649,39 @@ pub fn apply_open(t: u32, args: &[Value], ds: &mut Defs) -> Outcome
     }
 }
 
+/// `n` copies of the handle `h` (`replicate`).
+fn handles_of(n: u64, h: u32) -> Vec<u32>
+    ensures { result ≡ replicate n h }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: u64 = 0;
+    while i < n {
+        out.push(h);
+        i += 1;
+    }
+    out
+}
+
+/// `NTuple{n, x}` with an `Int` length `n` (`pm.ntuple_n`, #2611): `Tuple{x, …}` of `n` elements, as
+/// `jl_apply_tuple_type` expands `Vararg{x, n}`, each parameter normalized (`apply_tuple_g`), as
+/// `apply_open` makes a tuple. A value that isn't a type, and what that declines or throws for, isn't
+/// supported yet.
+pub fn ntuple_n(n: u64, x: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.ntuple_n n x.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.ntuple_n n x.now ds.old).1 }
+{
+    ds.cache = new_cache();
+    let Some(h) = g_handle(&mut ds.g, x) else {
+        return Outcome::Thrown(Exception::Refused(3013));
+    };
+    let hs = handles_of(n, h);
+    let supers: Vec<Option<u32>> = Vec::new();
+    match apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &hs, None) {
+        Ok(k) => open_value(k, ds),
+        Err(_) => Outcome::Thrown(Exception::Refused(3014)),
+    }
+}
+
 /// A Stage A type value's handle (`pm.a_handle`).
 fn a_handle(v: &Value) -> Option<u32>
     ensures { result ≡ pm.a_handle v.now }
@@ -807,6 +843,10 @@ fn def_args(ds: &mut Defs, fh: u32, xs: &[u32], tvs: &[Value], b: usize, va: boo
         return false;
     };
     let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
+        return false;
+    };
+    // The decision form, which dispatch asks (#2611): a variable length erased, or not defined.
+    let Ok(h) = erase(&mut ds.store, &ds.decls, &mut ds.g, h) else {
         return false;
     };
     if (b >= 4294967296) | (v >= 18446744073709551615) {
@@ -1109,6 +1149,8 @@ pub const ATOMIC_MEMREF_HEAD: u32 = 59;
 pub const VAL_HEAD: u32 = 63;
 /// Core's `Ptr`, `primitive type Ptr{T} <: Ref{T} 64 end` (`pm.PTR_HEAD`, #3380), after `Val`.
 pub const PTR_HEAD: u32 = 65;
+/// Core's `NTuple`, `Tuple{Vararg{T, N}} where {N, T}` with a variable length (`pm.NTUPLE_HEAD`, #2611).
+pub const NTUPLE_HEAD: u32 = 68;
 
 /// The wrapper a builtin type name's name gives, other than `NamedTuple`'s (`pm.head_of`).
 fn head_of(n: &[u8]) -> Option<u32>
@@ -1158,18 +1200,34 @@ fn head_of(n: &[u8]) -> Option<u32>
         Some(VAL_HEAD)
     } else if same(n, b"Ptr") {
         Some(PTR_HEAD)
+    } else if same(n, b"NTuple") {
+        Some(NTUPLE_HEAD)
     } else {
         None
     }
 }
 
+/// How the wrapper at `h`, named `n`, prints (`pm.head_shown`): by its name, but `NTuple` in full, as
+/// rc2 prints it, no alias of another type naming it (#2611).
+fn head_shown(h: u32, n: &[u8]) -> Vec<u8>
+    ensures { result ≡ pm.head_shown h n.now }
+{
+    let mut shown: Vec<u8> = Vec::new();
+    if h == NTUPLE_HEAD {
+        shown.extend_from_slice(b"NTuple{N, T} where {N, T}");
+    } else {
+        shown.extend_from_slice(n);
+    }
+    shown
+}
+
 /// That wrapper as a value, a `UnionAll` printed by its name (`pm.head_value`, #2355): Core's and Base's
-/// binding of the name, as rc1's `boot.jl` and `range.jl` declare the type.
+/// binding of the name, as rc1's `boot.jl` and `range.jl` declare the type. `NTuple` prints in full.
 fn head_value(n: &[u8]) -> Option<Value>
     ensures { result ≡ pm.head_value n.now }
 {
     match head_of(n) {
-        Some(h) => Some(Value::Type(TyRef::TyG(h, OpenKind::All, false), Box::new(n.to_vec()))),
+        Some(h) => Some(Value::Type(TyRef::TyG(h, OpenKind::All, false), Box::new(head_shown(h, n)))),
         None => None,
     }
 }

@@ -632,7 +632,7 @@ println(f(-1))`,
 \`NTuple{-1,Int}\` is an error. The compiler takes the expression for one that can't fail, and removes it because
 nothing uses it. Without that step (\`--compile=min\`), Julia prints \`caught\`. It's wrong in every version since
 1.10.`,
-        refused: { code: "R2500", liftedBy: [1637, 2091] },
+        refused: { code: "R2072", liftedBy: [2926] },
       },
       {
         slug: "finally_return_wins",
