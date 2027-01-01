@@ -421,7 +421,7 @@ is how lowering's trees make one. The machine makes one from a frame, and the tw
 
 | Name (`lemmas/Local.antt`, `lemmas/Perform.antt`) | Says |
 |---|---|
-| `Local k` | `k` reads and changes the process and the version alone: from a machine with an empty frame it does the same. `local-s_builtin`, `local-s_kw`, `local-choose`: every choice of a call is so. |
+| `Local k` | `k` reads and changes the process and the version alone: from a machine with an empty frame it does the same. `local-named`, `local-keyed`, `local-choose`: every choice of a call is so, with method bodies or none. |
 | `heard-call` | A statement whose call is chosen so steps as `perform` at the statement's version and process: a value is stored as the statement's, a throw is the statement's. |
 | `walked-call` | A walk of that one statement goes on with the value, or ends with the throw. |
 | `perform-more` | A call with more fuel gives the same, unless its fuel ended (`runner_more` in `lemmas/Fuel.antt`, for a body's run). |
