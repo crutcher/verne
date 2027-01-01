@@ -1,21 +1,19 @@
 //! A variable length erased (#2611, `specs/GErase.antt`): the form of a type holding a `GVarlen` that
-//! the decisions take. `GVarlen`'s model doesn't read the length, which is Julia's meaning only for
-//! `Tuple{xs…, Vararg{t, N}} where N` with `N` unbounded and the length only; `erase` gives that type's
-//! `Tuple{xs…, Vararg{t}}`, at the top or as a member of a union at the top, and declines every other
-//! type that holds a `GVarlen`. A type without one is itself.
+//! the decisions take, with the same members and no `GVarlen`. Where `N` has no bounds and occurs once, as
+//! the length, `Tuple{xs…, Vararg{t, N}} where N` is `Tuple{xs…, Vararg{t}}`; here the `GVarlen` may stand
+//! under unions, tuples and other binders. Every other type that holds one is declined. A type without one
+//! is itself.
 
-use crate::gsettle::{tuple_g, Settle};
+use crate::gsets::{diagonal, occurs};
+use crate::gsettle::Settle;
 use crate::gshow::{closed_any, closed_bottom};
-use crate::gstore::{copy_node, scoped, GArg, GNode};
-use crate::gunion::union_g;
-use crate::{Decl, Node};
+use crate::gstore::{copy_node, put_g, GArg, GNode};
+use crate::Node;
 
 ghost { use Rattle.types.specs.GErase as se };
 ghost { use Rattle.types.specs.GSettle as sgs };
-ghost { from Rattle.facts.specs.Lemmas.State use each };
 ghost { use Rattle.types.specs.GStore as sgst };
 ghost { from Rattle.facts.specs.Lemmas.Lists use every };
-ghost { from Rattle.types.types use GVarlen, GUnion, All };
 
 /// Whether each part passes (`every` of `se.plain_at f`).
 fn plain_all(f: usize, g: &[GNode], xs: &[u32]) -> bool
@@ -83,152 +81,281 @@ pub fn plain(g: &[GNode], h: u32) -> bool
     plain_at(g.len(), g, h)
 }
 
-/// Whether the node at `n` is the innermost binder's variable (`se.var0`).
-fn var0(g: &[GNode], n: u32) -> bool
-    ensures { result ≡ se.var0 g.now n }
+/// Whether handle `n` is the variable of binder `m` (`se.reads`).
+fn reads(g: &[GNode], m: Option<u32>, n: u32) -> bool
+    ensures { result ≡ se.reads g.now m n }
 {
+    let j = match m {
+        Some(j) => j,
+        None => return false,
+    };
     let i = n as usize;
     if i >= g.len() {
         return false;
     }
     match &g[i] {
-        GNode::BVar(k) => *k == 0,
+        GNode::BVar(k) => *k == j,
         _ => false,
     }
 }
 
-/// A part kept in the erased tuple: no `GVarlen`, no variable of a binder over it (`se.kept`).
-fn kept(g: &[GNode], k: u32) -> bool
-    ensures { result ≡ se.kept g.now k }
+/// Whether binder `m` occurs nowhere in the part `x` (`se.apart`).
+fn apart(g: &[GNode], m: Option<u32>, x: u32) -> bool
+    ensures { result ≡ se.apart g.now m x }
 {
-    if g.len() < 4294967296 {
-        plain(g, k) && scoped(g, k, 0)
-    } else {
-        false
+    match m {
+        Some(j) => {
+            if g.len() < 4294967296 {
+                occurs(g.len(), g, x, j as usize, true).1 == 0
+            } else {
+                false
+            }
+        }
+        None => true,
     }
 }
 
-/// Whether each part is kept (`every` of `se.kept`).
-fn all_kept(g: &[GNode], xs: &[u32]) -> bool
-    ensures { result ≡ every (se.kept g.now) xs.now }
+/// Whether `step` passes the part `x` by (`se.passes`).
+fn passes(g: &[GNode], m: Option<u32>, x: u32) -> bool
+    ensures { result ≡ se.passes g.now m x }
 {
+    match m {
+        Some(j) => apart(g, Some(j), x),
+        None => plain(g, x),
+    }
+}
+
+/// Whether a `u32` holds the index from a body (`se.fits`).
+fn fits(m: Option<u32>) -> bool
+    ensures { result ≡ se.fits m }
+{
+    match m {
+        Some(j) => j < 4294967295,
+        None => true,
+    }
+}
+
+/// The binder to look for in the body `b` of a binder with bounds `l` and `u` (`se.inside`).
+fn inside(store: &[Node], g: &[GNode], m: Option<u32>, l: u32, u: u32, b: u32) -> Option<u32>
+    requires { se.fits m ≡ true }
+    ensures { result ≡ se.inside store.now g.now m l u b }
+{
+    match m {
+        Some(j) => Some(j + 1),
+        None => {
+            if closed_bottom(store, g, l) && (closed_any(store, g, u) && !diagonal(g, b)) {
+                Some(0)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Where the last part not passed by is (`se.pick`).
+fn pick(g: &[GNode], m: Option<u32>, xs: &[u32]) -> Option<usize>
+    ensures { result ≡ se.pick (se.passes g.now m) None 0 xs.now }
+{
+    let mut found: Option<usize> = None;
     let mut i: usize = 0;
     while i < xs.len() {
-        if !kept(g, xs[i]) {
-            return false;
+        if !passes(g, m, xs[i]) {
+            found = Some(i);
         }
         i += 1;
     }
-    true
+    found
 }
 
-/// The body `GVarlen xs t n` of a `where N` with bounds `l` and `u`, erased (`se.erase_body`).
-fn erase_varlen(store: &mut Vec<Node>, g: &mut Vec<GNode>, l: u32, u: u32, xs: &[u32], t: u32, n: u32) -> Result<u32, Settle>
-    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ se.erase_body l u (GVarlen xs.now t n) (store.old, g.old) }
+/// The parts with one length less (`se.step_list`).
+fn step_list(f: usize, store: &[Node], g: &mut Vec<GNode>, m: Option<u32>, xs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, g.new) ≡ se.step_list (se.step f store.now m) m xs.now g.old }
 {
-    if closed_bottom(store, g, l) && (closed_any(store, g, u) && (var0(g, n) && (all_kept(g, xs) && kept(g, t)))) {
-        tuple_g(store, g, xs, Some(t))
-    } else {
-        Err(Settle::Declined)
-    }
-}
-
-/// The body at `b` of a `where N` with bounds `l` and `u`, erased (`se.erase_all`).
-fn erase_all(store: &mut Vec<Node>, g: &mut Vec<GNode>, l: u32, u: u32, b: u32) -> Result<u32, Settle>
-    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ se.erase_all l u b (store.old, g.old) }
-{
-    let i = b as usize;
-    if i >= g.len() {
-        return Err(Settle::Declined);
-    }
-    let parts = match &g[i] {
-        GNode::GVarlen(xs, t, n) => Some((xs.to_vec(), *t, *n)),
-        _ => None,
+    let i = match pick(g, m, xs) {
+        Some(i) => i,
+        None => return None,
     };
-    match parts {
-        Some((xs, t, n)) => erase_varlen(store, g, l, u, &xs, t, n),
-        None => Err(Settle::Declined),
+    if i >= xs.len() {
+        return None;
     }
-}
-
-/// Each part erased with fuel `f` (`each (se.erase_at f ds)`).
-fn erase_each(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32]) -> Result<Vec<u32>, Settle>
-    ensures { (sgs.as_res result, (store.new, g.new)) ≡ each (se.erase_at f ds.now) xs.now (store.old, g.old) }
-{
-    let mut out: Vec<u32> = Vec::new();
-    let mut i: usize = 0;
-    while i < xs.len() {
-        match erase_at(f, store, ds, g, xs[i]) {
-            Ok(k) => out.push(k),
-            Err(err) => return Err(err),
+    match step(f, store, g, m, xs[i]) {
+        Some(y) => {
+            let mut ys = xs.to_vec();
+            ys[i] = y;
+            Some(ys)
         }
-        i += 1;
-    }
-    Ok(out)
-}
-
-/// A union's members erased with fuel `f` and joined again (`se.erase_node` of a `GUnion`).
-fn erase_union(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32]) -> Result<u32, Settle>
-    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ se.erase_node ds.now (se.erase_at f ds.now) (GUnion xs.now) (store.old, g.old) }
-{
-    let ys = match erase_each(f, store, ds, g, xs) {
-        Ok(ys) => ys,
-        Err(err) => return Err(err),
-    };
-    let tv: Vec<(Vec<u8>, u32, u32)> = Vec::new();
-    match union_g(store, ds, g, &tv, &ys) {
-        Some(k) => Ok(k),
-        None => Err(Settle::Declined),
+        None => None,
     }
 }
 
-/// A tuple's elements, and its rest `va`, erased with fuel `f` and applied again (`se.erase_node` of a
-/// `GTuple` or `GVararg`).
-fn erase_tuple(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32], va: Option<u32>) -> Result<u32, Settle>
-    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ se.erase_tuple (se.erase_at f ds.now) xs.now va (store.old, g.old) }
-{
-    let ys = match erase_each(f, store, ds, g, xs) {
-        Ok(ys) => ys,
-        Err(err) => return Err(err),
-    };
-    match va {
-        None => tuple_g(store, g, &ys, None),
-        Some(t) => match erase_at(f, store, ds, g, t) {
-            Ok(t2) => tuple_g(store, g, &ys, Some(t2)),
-            Err(err) => Err(err),
-        },
-    }
-}
-
-/// The type at `h` erased, with fuel `f` (`se.erase_at`).
-fn erase_at(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, h: u32) -> Result<u32, Settle>
-    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ se.erase_at f ds.now h (store.old, g.old) }
+/// The type at `h` with one length less, with fuel `f` (`se.step`).
+fn step(f: usize, store: &[Node], g: &mut Vec<GNode>, m: Option<u32>, h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ se.step f store.now m h g.old }
 {
     if f == 0 {
-        return Err(Settle::Declined);
-    }
-    if plain(g, h) {
-        return Ok(h);
+        return None;
     }
     let i = h as usize;
     if i >= g.len() {
-        return Err(Settle::Declined);
+        return None;
     }
     let e = f - 1;
     let node = copy_node(&g[i]);
     match node {
-        GNode::All(_, l, u, b) => erase_all(store, g, l, u, b),
-        GNode::GUnion(xs) => erase_union(e, store, ds, g, &xs),
-        GNode::GTuple(xs) => erase_tuple(e, store, ds, g, &xs, None),
-        GNode::GVararg(xs, t) => erase_tuple(e, store, ds, g, &xs, Some(t)),
-        _ => Err(Settle::Declined),
+        GNode::GVarlen(xs, t, n) => {
+            if reads(g, m, n) {
+                return put_g(g, GNode::GVararg(xs, t));
+            }
+            match step_list(e, store, g, m, &xs) {
+                Some(ys) => put_g(g, GNode::GVarlen(ys, t, n)),
+                None => None,
+            }
+        }
+        GNode::GVararg(xs, t) => match step_list(e, store, g, m, &xs) {
+            Some(ys) => put_g(g, GNode::GVararg(ys, t)),
+            None => None,
+        },
+        GNode::GTuple(xs) => match step_list(e, store, g, m, &xs) {
+            Some(ys) => put_g(g, GNode::GTuple(ys)),
+            None => None,
+        },
+        GNode::GUnion(xs) => match step_list(e, store, g, m, &xs) {
+            Some(ys) => put_g(g, GNode::GUnion(ys)),
+            None => None,
+        },
+        GNode::All(x, l, u, b) => {
+            if !fits(m) {
+                return None;
+            }
+            let m2 = inside(store, g, m, l, u, b);
+            match step(e, store, g, m2, b) {
+                Some(c) => put_g(g, GNode::All(x, l, u, c)),
+                None => None,
+            }
+        }
+        _ => None,
     }
 }
 
-/// The decision form of the type at `h` (`se.erase`): itself without a `GVarlen`; else, through unions
-/// and tuples, each `where N` over a variable length erased; else declined.
-pub fn erase(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, h: u32) -> Result<u32, Settle>
-    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ se.erase ds.now h (store.old, g.old) }
+/// Whether the parts are the same but for one, which is one length less; `seen`: it was before (`se.one_steps`).
+fn one_steps(f: usize, store: &[Node], g: &[GNode], m: Option<u32>, before: bool, xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ se.one_steps (se.apart g.now m) (se.steps f store.now g.now m) before xs.now ys.now }
 {
-    erase_at(g.len(), store, ds, g, h)
+    let mut seen = before;
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if i >= ys.len() {
+            return false;
+        }
+        if xs[i] == ys[i] {
+            if !apart(g, m, xs[i]) {
+                return false;
+            }
+        } else {
+            if seen {
+                return false;
+            }
+            if !steps(f, store, g, m, xs[i], ys[i]) {
+                return false;
+            }
+            seen = true;
+        }
+        i += 1;
+    }
+    if i < ys.len() {
+        false
+    } else {
+        seen
+    }
+}
+
+/// Whether the type at `k` is the one at `h` with one length less, with fuel `f` (`se.steps`).
+fn steps(f: usize, store: &[Node], g: &[GNode], m: Option<u32>, h: u32, k: u32) -> bool
+    ensures { result ≡ se.steps f store.now g.now m h k }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let o = k as usize;
+    if o >= g.len() {
+        return false;
+    }
+    let e = f - 1;
+    match &g[i] {
+        GNode::GVarlen(xs, t, n) => match &g[o] {
+            GNode::GVararg(ys, r) => reads(g, m, *n) && (*t == *r && (apart(g, m, *t) && one_steps(e, store, g, m, true, xs, ys))),
+            GNode::GVarlen(ys, r, n2) => *n == *n2 && (apart(g, m, *n) && (*t == *r && (apart(g, m, *t) && one_steps(e, store, g, m, false, xs, ys)))),
+            _ => false,
+        },
+        GNode::GVararg(xs, t) => match &g[o] {
+            GNode::GVararg(ys, r) => *t == *r && (apart(g, m, *t) && one_steps(e, store, g, m, false, xs, ys)),
+            _ => false,
+        },
+        GNode::GTuple(xs) => match &g[o] {
+            GNode::GTuple(ys) => one_steps(e, store, g, m, false, xs, ys),
+            _ => false,
+        },
+        GNode::GUnion(xs) => match &g[o] {
+            GNode::GUnion(ys) => one_steps(e, store, g, m, false, xs, ys),
+            _ => false,
+        },
+        GNode::All(_, l, u, b) => match &g[o] {
+            GNode::All(_, l2, u2, c) => *l == *l2 && (*u == *u2 && (apart(g, m, *l) && (apart(g, m, *u)
+                && (both_diagonal(g, *b, *c) && (fits(m) && steps(e, store, g, inside(store, g, m, *l, *u, *b), *b, *c)))))),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether both binders are diagonal, or none is (`se.both_diagonal`).
+fn both_diagonal(g: &[GNode], b: u32, c: u32) -> bool
+    ensures { result ≡ se.both_diagonal g.now b c }
+{
+    if diagonal(g, b) {
+        diagonal(g, c)
+    } else {
+        !diagonal(g, c)
+    }
+}
+
+/// The type at `h` without its lengths, at most `k` of them (`se.relax`).
+fn relax(k: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, g.new) ≡ se.relax k store.now h g.old }
+{
+    if k == 0 {
+        return None;
+    }
+    if plain(g, h) {
+        return Some(h);
+    }
+    let h2 = match step(g.len(), store, g, None, h) {
+        Some(h2) => h2,
+        None => return None,
+    };
+    match relax(k - 1, store, g, h2) {
+        Some(r) => {
+            if steps(g.len(), store, g, None, h, h2) {
+                Some(r)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// The decision form of the type at `h` (`se.erase`): itself without a `GVarlen`; else with the same members
+/// and none; else declined.
+pub fn erase(store: &[Node], g: &mut Vec<GNode>, h: u32) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.now, g.new)) ≡ se.erase h (store.now, g.old) }
+{
+    match relax(g.len(), store, g, h) {
+        Some(k) => Ok(k),
+        None => Err(Settle::Declined),
+    }
 }

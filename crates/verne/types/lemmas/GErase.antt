@@ -1,0 +1,690 @@
+-- The decision form of an open type has the type's values (#2611): `erase-means`.
+--
+-- One step takes one length out: a binder `N` that is some `GVarlen`'s length and nothing else, whose bounds
+-- hold every number, goes from `Tuple{A, Vararg{T, N}} where N` to `Tuple{A, Vararg{T}}`.
+--   - `forth`: a value of the first is one of the second. It had some number of `T`s, and the second asks for none.
+--   - `back`: a value of the second is one of the first, for the length that the value itself has. Where the
+--     binder is, its value becomes that number; everywhere else the binder doesn't occur, so the rest of the type
+--     has the values that it had (`moves`).
+-- Both go by the fuel, as `memG` does. A binder is changed, and never taken away: the indices stay.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
+from native.Bool use eqb, ltb, leb
+from native.List use get_elem?, length, replicate, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some, elim-none, elim-some1, and-l, and-r, and-both
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, bind, bind_step
+from Rattle.types.types use Node, Decl, Bottom, Any, gstore-GNode, gsettle-Settle,
+    Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GVarlen
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple, valid, valid_all
+from Rattle.types.specs.Atoms use teq
+from Rattle.types.specs.Nodes use is_any, is_bottom, is_any_node, is_bottom_node
+from Rattle.types.specs.GSets use is_number, len_of, len_node, len_at, in_varlen, memA, memG, memG_node, in_all, anyG, eachG, allG,
+    each_thenG, occurs, diagonal, diag_ok, leaf_lb, is_leaf, memOpen
+from Rattle.types.specs.GShow use g_any, g_bottom, closed_is
+from Rattle.types.specs.GUnion use USt
+from Rattle.types.specs.GErase use plain, reads, bvar_is, apart, inside, fits, one_steps, both_diagonal, steps_node, steps, step, relax, or_declined, erase
+from Rattle.types.specs.Lemmas.Sets use mem-at
+from Rattle.types.specs.Lemmas.GSets use Iff, MoveG, MovesG, any-rel, each-rel, then-rel, movesG-with, valid-allv, mem-none, mem-unf
+from Rattle.types.specs.Lemmas.GOccurs use occurs-le
+from Rattle.types.specs.Lemmas.GUpper use AgreeBut, Moves, moves, same-moves, len-moves
+from Rattle.types.specs.Lemmas.SpecificAsym use bottom-at
+
+-- ---- Tests
+
+pub cond-case : (c a b : Bool) → cond c a b ≡ true → ((c ≡ true) × (a ≡ true)) ⊎ ((c ≡ false) × (b ≡ true))
+cond-case true a b e = inl (refl, e)
+cond-case false a b e = inr (refl, e)
+
+pub same-test : (a b : Bool) → cond a b (not b) ≡ true → a ≡ b
+same-test true true e = refl
+same-test false false e = refl
+same-test true false e = absurd (grind (e))
+same-test false true e = absurd (grind (e))
+
+-- The first parts are the same; or `w` passes them, and no part before was different.
+pub one-head : (p : ℕ → Bool) (w : ℕ → ℕ → Bool) (seen : Bool) (x y : ℕ) (xs ys : List ℕ)
+    → one_steps p w seen (x ∷ xs) (y ∷ ys) ≡ true
+    → ((x ≡ y) × (p x ≡ true) × (one_steps p w seen xs ys ≡ true))
+      ⊎ ((seen ≡ false) × (w x y ≡ true) × (one_steps p w true xs ys ≡ true))
+one-head p w seen x y xs ys e =
+  elim (cond-case (eqb x y) (p x && one_steps p w seen xs ys) (not seen && (w x y && one_steps p w true xs ys)) e) [
+    | inl a ↦ inl (grind (a.0), and-l (p x) (one_steps p w seen xs ys) a.1, and-r (p x) (one_steps p w seen xs ys) a.1)
+    | inr b ↦
+      let r : (w x y && one_steps p w true xs ys) ≡ true = and-r (not seen) (w x y && one_steps p w true xs ys) b.1 in
+      let n : not seen ≡ true = and-l (not seen) (w x y && one_steps p w true xs ys) b.1 in
+      inr (grind (n), and-l (w x y) (one_steps p w true xs ys) r, and-r (w x y) (one_steps p w true xs ys) r)
+  ]
+
+-- As many times the same part behind both.
+pub one-tail : (p : ℕ → Bool) (w : ℕ → ℕ → Bool) (r : ℕ) → p r ≡ true → (k : ℕ) (seen : Bool) (xs ys : List ℕ)
+    → one_steps p w seen xs ys ≡ true → one_steps p w seen (xs ++ replicate k r) (ys ++ replicate k r) ≡ true
+unfolding replicate
+one-tail p w r pr zero seen [] [] e = e
+one-tail p w r pr (suc k) seen [] [] e =
+  let i : one_steps p w seen (replicate k r) (replicate k r) ≡ true = one-tail p w r pr k seen [] [] e in
+  let s : eqb r r ≡ true = grind in
+  ap (λ c. cond c (p r && one_steps p w seen (replicate k r) (replicate k r))
+      (not seen && (w r r && one_steps p w true (replicate k r) (replicate k r)))) s ∙ and-both (p r) (one_steps p w seen (replicate k r) (replicate k r)) pr i
+one-tail p w r pr k seen [] (y ∷ ys) e = absurd (grind (e))
+one-tail p w r pr k seen (x ∷ xs) [] e = absurd (grind (e))
+one-tail p w r pr k seen (x ∷ xs) (y ∷ ys) e =
+  let R : Bool → Bool = λ s. one_steps p w s (xs ++ replicate k r) (ys ++ replicate k r) in
+  elim (one-head p w seen x y xs ys e) [
+    | inl a ↦
+      let i : R seen ≡ true = one-tail p w r pr k seen xs ys a.2 in
+      let s : eqb x y ≡ true = grind (a.0) in
+      ap (λ c. cond c (p x && R seen) (not seen && (w x y && R true))) s ∙ and-both (p x) (R seen) a.1 i
+    | inr b ↦
+      let i : R true ≡ true = one-tail p w r pr k true xs ys b.2 in
+      elim (dec (eqb x y)) [
+        | inl s ↦
+          let a : (p x && one_steps p w seen xs ys) ≡ true =
+            sym (ap (λ c. cond c (p x && one_steps p w seen xs ys) (not seen && (w x y && one_steps p w true xs ys))) s) ∙ e in
+          let j : R seen ≡ true = one-tail p w r pr k seen xs ys (and-r (p x) (one_steps p w seen xs ys) a) in
+          ap (λ c. cond c (p x && R seen) (not seen && (w x y && R true))) s ∙ and-both (p x) (R seen) (and-l (p x) (one_steps p w seen xs ys) a) j
+        | inr n ↦
+          let ns : not seen ≡ true = ap (λ c. not c) b.0 in
+          ap (λ c. cond c (p x && R seen) (not seen && (w x y && R true))) n
+            ∙ and-both (not seen) (w x y && R true) ns (and-both (w x y) (R true) b.1 i)
+      ]
+  ]
+
+-- ---- A tuple's values: some number of `r`s behind, or any
+
+pub with-then : (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (r k : ℕ) (ws : Values) (ys : List ℕ)
+    → eachG M σ ws (ys ++ replicate k r) → each_thenG M σ ws ys r
+unfolding replicate
+with-then M σ r k vnil [] m = tt
+with-then M σ r zero (vcons w ws) [] m = absurd m
+with-then M σ r (suc k) (vcons w ws) [] m = (m.0, with-then M σ r k ws [] m.1)
+with-then M σ r k vnil (y ∷ ys) m = absurd m
+with-then M σ r k (vcons w ws) (y ∷ ys) m = (m.0, with-then M σ r k ws ys m.1)
+
+pub then-with : (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (r : ℕ) (ws : Values) (ys : List ℕ)
+    → each_thenG M σ ws ys r → (k : ℕ) × eachG M σ ws (ys ++ replicate k r)
+unfolding replicate
+then-with M σ r vnil [] m = (zero, tt)
+then-with M σ r (vcons w ws) [] m = let i = then-with M σ r ws [] m.1 in (suc i.0, (m.0, i.1))
+then-with M σ r vnil (y ∷ ys) m = absurd m
+then-with M σ r (vcons w ws) (y ∷ ys) m = let i = then-with M σ r ws ys m.1 in (i.0, (m.0, i.1))
+
+-- ---- The parts, from the first to the second
+
+pub moves-parts : (V : Value → Type 0) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (p : ℕ → Bool) (w : ℕ → ℕ → Bool)
+    → ((x y : ℕ) → w x y ≡ true → MoveG V M M σ σ x y)
+    → (seen : Bool) (xs ys : List ℕ) → one_steps p w seen xs ys ≡ true → MovesG V M M σ σ xs ys
+moves-parts V M σ p w mv seen [] [] e = tt
+moves-parts V M σ p w mv seen [] (y ∷ ys) e = absurd (grind (e))
+moves-parts V M σ p w mv seen (x ∷ xs) [] e = absurd (grind (e))
+moves-parts V M σ p w mv seen (x ∷ xs) (y ∷ ys) e = elim (one-head p w seen x y xs ys e) [
+  | inl a ↦ (λ u vu m. subst (λ q. M σ u q) a.0 m, moves-parts V M σ p w mv seen xs ys a.2)
+  | inr b ↦ (mv x y b.1, moves-parts V M σ p w mv true xs ys b.2)
+]
+
+-- ---- And back: `S n` the binder values with the length `n`
+
+-- The parts that stay the same.
+abbrev pub Rest : List Decl → (List ℕ → Value → ℕ → Type 0) → List ℕ → (ℕ → List ℕ) → (ℕ → Bool) → Type 0
+Rest ds M σ S p = (n x : ℕ) (u : Value) → valid ds u ≡ true → p x ≡ true → M σ u x → M (S n) u x
+
+-- The one that `w` passes.
+abbrev pub Part : List Decl → (List ℕ → Value → ℕ → Type 0) → List ℕ → (ℕ → List ℕ) → (ℕ → ℕ → Bool) → Type 0
+Part ds M σ S w = (x y : ℕ) (u : Value) → valid ds u ≡ true → w x y ≡ true → M σ u y → (n : ℕ) × M (S n) u x
+
+pub each-rest : (ds : List Decl) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (S : ℕ → List ℕ) (p : ℕ → Bool) (w : ℕ → ℕ → Bool)
+    → Rest ds M σ S p → (n : ℕ) (ws : Values) → valid_all ds ws ≡ true → (xs ys : List ℕ)
+    → one_steps p w true xs ys ≡ true → eachG M σ ws ys → eachG M (S n) ws xs
+each-rest ds M σ S p w rs n vnil vv [] [] e m = tt
+each-rest ds M σ S p w rs n (vcons u ws) vv [] [] e m = absurd m
+each-rest ds M σ S p w rs n ws vv [] (y ∷ ys) e m = absurd (grind (e))
+each-rest ds M σ S p w rs n ws vv (x ∷ xs) [] e m = absurd (grind (e))
+each-rest ds M σ S p w rs n vnil vv (x ∷ xs) (y ∷ ys) e m = absurd m
+each-rest ds M σ S p w rs n (vcons u ws) vv (x ∷ xs) (y ∷ ys) e m = elim (one-head p w true x y xs ys e) [
+  | inl a ↦
+    ( rs n x u (and-l (valid ds u) (valid_all ds ws) vv) a.1 (subst (λ q. M σ u q) (sym a.0) m.0)
+    , each-rest ds M σ S p w rs n ws (and-r (valid ds u) (valid_all ds ws) vv) xs ys a.2 m.1 )
+  | inr b ↦ absurd (grind (b.0))
+]
+
+pub each-back : (ds : List Decl) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (S : ℕ → List ℕ) (p : ℕ → Bool) (w : ℕ → ℕ → Bool)
+    → Rest ds M σ S p → Part ds M σ S w → (ws : Values) → valid_all ds ws ≡ true → (xs ys : List ℕ)
+    → one_steps p w false xs ys ≡ true → eachG M σ ws ys → (n : ℕ) × eachG M (S n) ws xs
+each-back ds M σ S p w rs pt ws vv [] [] e m = absurd (grind (e))
+each-back ds M σ S p w rs pt ws vv [] (y ∷ ys) e m = absurd (grind (e))
+each-back ds M σ S p w rs pt ws vv (x ∷ xs) [] e m = absurd (grind (e))
+each-back ds M σ S p w rs pt vnil vv (x ∷ xs) (y ∷ ys) e m = absurd m
+each-back ds M σ S p w rs pt (vcons u ws) vv (x ∷ xs) (y ∷ ys) e m =
+  let vu : valid ds u ≡ true = and-l (valid ds u) (valid_all ds ws) vv in
+  let vs : valid_all ds ws ≡ true = and-r (valid ds u) (valid_all ds ws) vv in
+  elim (one-head p w false x y xs ys e) [
+    | inl a ↦
+      let i = each-back ds M σ S p w rs pt ws vs xs ys a.2 m.1 in
+      (i.0, (rs i.0 x u vu a.1 (subst (λ q. M σ u q) (sym a.0) m.0), i.1))
+    | inr b ↦
+      let i = pt x y u vu b.1 m.0 in
+      (i.0, (i.1, each-rest ds M σ S p w rs i.0 ws vs xs ys b.2 m.1))
+  ]
+
+pub any-rest : (ds : List Decl) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (S : ℕ → List ℕ) (p : ℕ → Bool) (w : ℕ → ℕ → Bool)
+    → Rest ds M σ S p → (n : ℕ) (u : Value) → valid ds u ≡ true → (xs ys : List ℕ)
+    → one_steps p w true xs ys ≡ true → anyG M σ u ys → anyG M (S n) u xs
+any-rest ds M σ S p w rs n u vu xs [] e m = absurd m
+any-rest ds M σ S p w rs n u vu [] (y ∷ ys) e m = absurd (grind (e))
+any-rest ds M σ S p w rs n u vu (x ∷ xs) (y ∷ ys) e m = elim (one-head p w true x y xs ys e) [
+  | inl a ↦ elim m [
+    | inl h ↦ inl (rs n x u vu a.1 (subst (λ q. M σ u q) (sym a.0) h))
+    | inr t ↦ inr (any-rest ds M σ S p w rs n u vu xs ys a.2 t)
+  ]
+  | inr b ↦ absurd (grind (b.0))
+]
+
+pub any-back : (ds : List Decl) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (S : ℕ → List ℕ) (p : ℕ → Bool) (w : ℕ → ℕ → Bool)
+    → Rest ds M σ S p → Part ds M σ S w → (u : Value) → valid ds u ≡ true → (xs ys : List ℕ)
+    → one_steps p w false xs ys ≡ true → anyG M σ u ys → (n : ℕ) × anyG M (S n) u xs
+any-back ds M σ S p w rs pt u vu xs [] e m = absurd m
+any-back ds M σ S p w rs pt u vu [] (y ∷ ys) e m = absurd (grind (e))
+any-back ds M σ S p w rs pt u vu (x ∷ xs) (y ∷ ys) e m = elim (one-head p w false x y xs ys e) [
+  | inl a ↦ elim m [
+    | inl h ↦ (zero, inl (rs zero x u vu a.1 (subst (λ q. M σ u q) (sym a.0) h)))
+    | inr t ↦ let i = any-back ds M σ S p w rs pt u vu xs ys a.2 t in (i.0, inr i.1)
+  ]
+  | inr b ↦ elim m [
+    | inl h ↦ let i = pt x y u vu b.1 h in (i.0, inl i.1)
+    | inr t ↦ (zero, inr (any-rest ds M σ S p w rs zero u vu xs ys b.2 t))
+  ]
+]
+
+-- ---- The binder whose length goes
+
+-- The binder values, the length `n` being that binder's; while it isn't found, they stay.
+abbrev pub At : List Node → Option ℕ → List ℕ → ℕ → List ℕ
+At st none σ n = σ
+At st (some j) σ n = set σ j (length st + n)
+
+abbrev pub Room : Option ℕ → List ℕ → Type 0
+Room none σ = ⊤
+Room (some j) σ = j < length σ
+
+pub agree-set : (σ : List ℕ) (j t : ℕ) → AgreeBut σ (set σ j t) j
+agree-set σ j t k e =
+  let ne : k ≢ j = λ p. absurd (grind (e, p)) in
+  sym (at_set_other σ j k t ne)
+
+-- Where it doesn't occur, at any fuel up to the store's length.
+pub apart-zero : (f : ℕ) (g : List gstore-GNode) (j x : ℕ) → suc f ≤ length g → apart g (some j) x ≡ true
+    → (occurs (suc f) g x j true).1 ≡ 0
+apart-zero f g j x le a =
+  let z : (occurs (length g) g x j true).1 ≡ 0 =
+    grind (and-r (ltb j (2 ^ 32)) (eqb (occurs (length g) g x j true).1 0)
+      (and-r (ltb (length g) (2 ^ 32)) (ltb j (2 ^ 32) && eqb (occurs (length g) g x j true).1 0) a)) in
+  let cases : ((occurs (suc f) g x j true).1 ≡ 0) ⊎ (0 < (occurs (suc f) g x j true).1) = omega in
+  elim cases [
+    | inl e ↦ e
+    | inr p ↦ absurd (omega (occurs-le (suc f) (length g) g x j true le p, z))
+  ]
+
+-- Such a part's values are the same.
+pub rest-iff : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → suc f ≤ length g
+    → (m : Option ℕ) (σ : List ℕ) (n x : ℕ) → apart g m x ≡ true → (w : Value) → valid ds w ≡ true
+    → Iff (memG f st ds g ρ σ w x) (memG f st ds g ρ (At st m σ n) w x)
+rest-iff f st ds g ρ le none σ n x a w vw = (λ q. q, λ q. q)
+rest-iff f st ds g ρ le (some j) σ n x a w vw =
+  same-moves f st ds g ρ (moves f st ds g ρ) σ (set σ j (length st + n)) j x (agree-set σ j (length st + n))
+    (inl (apart-zero f g j x le a)) w vw
+
+pub rest-len : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → suc f ≤ length g
+    → (m : Option ℕ) (σ : List ℕ) (n x : ℕ) → apart g m x ≡ true → len_at st g ρ σ x ≡ len_at st g ρ (At st m σ n) x
+rest-len f st ds g ρ le none σ n x a = refl
+rest-len f st ds g ρ le (some j) σ n x a =
+  len-moves f st ds g ρ σ (set σ j (length st + n)) j x (agree-set σ j (length st + n)) (inl (apart-zero f g j x le a))
+
+pub bvar-is : (j : ℕ) (nd : gstore-GNode) → bvar_is j nd ≡ true → nd ≡ BVar j
+bvar-is j (BVar k) e = let kj : k ≡ j = grind (e) in ap BVar kj
+bvar-is j nd e = absurd (grind (e))
+
+-- The variable of that binder gives the length.
+pub reads-len : (st : List Node) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (j : ℕ) (σ : List ℕ) (k n : ℕ) → j < length σ
+    → reads g (some j) n ≡ true → len_at st g ρ (set σ j (length st + k)) n ≡ some k
+reads-len st g ρ j σ k n room e = elim (dec_opt (get_elem? g n)) [
+  | inl y ↦
+    let b : bvar_is j y.0 ≡ true = sym (ap (λ o. elim o [ | some m ↦ bvar_is j m | none ↦ false ]) y.1) ∙ e in
+    let at : get_elem? g n ≡ some (BVar j) = y.1 ∙ ap some (bvar-is j y.0 b) in
+    let l : len_at st g ρ (set σ j (length st + k)) n ≡ len_of st (get_elem? (set σ j (length st + k)) j) = elim-some at in
+    let s : get_elem? (set σ j (length st + k)) j ≡ some (length st + k) = at_set_same σ j (length st + k) room in
+    let c : is_number st (length st + k) ≡ true = grind in
+    let d : length st + k - length st ≡ k = omega in
+    l ∙ ap (λ o. len_of st o) s ∙ ap (λ q. cond q (some (length st + k - length st)) none) c ∙ ap some d
+  | inr z ↦ absurd (grind (sym (ap (λ o. elim o [ | some m ↦ bvar_is j m | none ↦ false ]) z) ∙ e))
+]
+
+-- ---- Its bounds
+
+pub closed-is : (g : List gstore-GNode) (p : ℕ → Bool) (h : ℕ)
+    → elim (get_elem? g h) [ | some n ↦ closed_is p n | none ↦ false ] ≡ true → (a : ℕ) × (get_elem? g h ≡ some (Closed a)) × (p a ≡ true)
+closed-is g p h e = elim (dec_opt (get_elem? g h)) [
+  | inl y ↦
+    let c : closed_is p y.0 ≡ true = sym (ap (λ o. elim o [ | some n ↦ closed_is p n | none ↦ false ]) y.1) ∙ e in
+    go y.0 y.1 c
+  | inr z ↦ absurd (grind (sym (ap (λ o. elim o [ | some n ↦ closed_is p n | none ↦ false ]) z) ∙ e))
+]
+  where
+    go : (n : gstore-GNode) → get_elem? g h ≡ some n → closed_is p n ≡ true → (a : ℕ) × (get_elem? g h ≡ some (Closed a)) × (p a ≡ true)
+    go (Closed a) at c = (a, at, c)
+    go n at c = absurd (grind (c))
+
+pub any-is : (n : Node) → is_any_node n ≡ true → n ≡ Any
+any-is Any e = refl
+any-is n e = absurd (grind (e))
+
+pub any-at : (st : List Node) (a : ℕ) → is_any st a ≡ true → get_elem? st a ≡ some Any
+any-at st a e = elim (dec_opt (get_elem? st a)) [
+  | inl y ↦
+    let t : is_any_node y.0 ≡ true = sym (ap (λ o. elim o [ | some n ↦ is_any_node n | none ↦ false ]) y.1) ∙ e in
+    y.1 ∙ ap some (any-is y.0 t)
+  | inr z ↦ absurd (grind (sym (ap (λ o. elim o [ | some n ↦ is_any_node n | none ↦ false ]) z) ∙ e))
+]
+
+-- Nothing is a value of `Union{}`.
+pub g_bottom-none : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (w : Value) (l : ℕ)
+    → g_bottom st g l ≡ true → memG f st ds g ρ σ w l → ⊥
+g_bottom-none zero st ds g ρ σ w l e m = m
+g_bottom-none (suc f) st ds g ρ σ w l e m =
+  let c = closed-is g (is_bottom st) l e in
+  let q : memA st ds w c.0 ≡ true = subst (λ T. T) (mem-unf f st ds g ρ σ w l (Closed c.0) c.1) m in
+  absurd (grind (sym (mem-at (teq st ds) st ds w c.0 Bottom (bottom-at st c.0 c.2)) ∙ q))
+
+-- Everything is one of `Any`, at a fuel that holds a value of something.
+pub g_any-all : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ σ' : List ℕ) (v w : Value) (b u : ℕ)
+    → memG f st ds g ρ σ' v b → g_any st g u ≡ true → memG f st ds g ρ σ w u
+g_any-all zero st ds g ρ σ σ' v w b u m e = absurd m
+g_any-all (suc f) st ds g ρ σ σ' v w b u m e =
+  let c = closed-is g (is_any st) u e in
+  let q : memA st ds w c.0 ≡ true = mem-at (teq st ds) st ds w c.0 Any (any-at st c.0 c.2) in
+  subst (λ T. T) (sym (mem-unf f st ds g ρ σ w u (Closed c.0) c.1)) q
+
+-- ---- A node, given the parts
+
+abbrev pub Forth : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → Type 0
+Forth f st ds g ρ = (f' : ℕ) (m : Option ℕ) (σ : List ℕ) (h k : ℕ) (v : Value) → valid ds v ≡ true
+  → steps f' st g m h k ≡ true → memG f st ds g ρ σ v h → memG f st ds g ρ σ v k
+
+abbrev pub Back : ℕ → List Node → List Decl → List gstore-GNode → (ℕ → Option ℕ) → Type 0
+Back f st ds g ρ = (f' : ℕ) (m : Option ℕ) (σ : List ℕ) (h k : ℕ) (v : Value) → valid ds v ≡ true → Room m σ
+  → steps f' st g m h k ≡ true → memG f st ds g ρ σ v k → (n : ℕ) × memG f st ds g ρ (At st m σ n) v h
+
+pub diag-move : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (b c l t : ℕ) → both_diagonal g b c ≡ true
+    → Iff (diag_ok st ds g b l t ≡ true) (diag_ok st ds g c l t ≡ true)
+diag-move st ds g b c l t e =
+  let q : diagonal g b ≡ diagonal g c = same-test (diagonal g b) (diagonal g c) e in
+  let P : Bool → Type 0 = λ d. (not (d && leaf_lb st ds g l) || is_leaf st ds t) ≡ true in
+  (λ x. subst P q x, λ x. subst P (sym q) x)
+
+abbrev pub V_ok : List Decl → Value → Type 0
+V_ok ds w = valid ds w ≡ true
+
+pub parts-forth : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Forth f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) (seen : Bool) (xs ys : List ℕ) → one_steps (apart g m) (steps f' st g m) seen xs ys ≡ true
+    → MovesG (V_ok ds) (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ xs ys
+parts-forth f st ds g ρ ih f' m σ seen xs ys e =
+  moves-parts (V_ok ds) (λ s w k. memG f st ds g ρ s w k) σ (apart g m) (steps f' st g m)
+    (λ x y wxy u vu mu. ih f' m σ x y u vu wxy mu) seen xs ys e
+
+-- The repeated part is the same.
+pub same-part : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (t r : ℕ) → eqb t r ≡ true
+    → MoveG (V_ok ds) (λ s w k. memG f st ds g ρ s w k) (λ s w k. memG f st ds g ρ s w k) σ σ t r
+same-part f st ds g ρ σ t r e u vu mu = let tr : t ≡ r = grind (e) in subst (λ q. memG f st ds g ρ σ u q) tr mu
+
+-- A tuple type with a length, and the same with any: `steps_node`'s tests, taken apart.
+pub counted-tests : (w : Option ℕ → ℕ → ℕ → Bool) (g : List gstore-GNode) (m : Option ℕ) (seen b : Bool) (xs ys : List ℕ) (t r : ℕ)
+    → (b && (eqb t r && (apart g m t && one_steps (apart g m) (w m) seen xs ys))) ≡ true
+    → (b ≡ true) × (eqb t r ≡ true) × (apart g m t ≡ true) × (one_steps (apart g m) (w m) seen xs ys ≡ true)
+counted-tests w g m seen b xs ys t r e =
+  let o = one_steps (apart g m) (w m) seen xs ys in
+  let e1 = and-r b (eqb t r && (apart g m t && o)) e in
+  let e2 = and-r (eqb t r) (apart g m t && o) e1 in
+  (and-l b (eqb t r && (apart g m t && o)) e, and-l (eqb t r) (apart g m t && o) e1, and-l (apart g m t) o e2, and-r (apart g m t) o e2)
+
+abbrev pub tuple_like : gstore-GNode → Bool
+tuple_like (GTuple xs) = true
+tuple_like (GVararg xs t) = true
+tuple_like (GVarlen xs t n) = true
+tuple_like a = false
+
+-- A tuple type's values.
+pub tuple-forth : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Forth f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) (ws : Values) → valid_all ds ws ≡ true → (a b : gstore-GNode)
+    → steps_node (λ q x y. steps f' st g q x y) st g m a b ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ (tuple ws) a → tuple_like a ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ (tuple ws) b
+tuple-forth f st ds g ρ ih f' m σ ws vv (GVarlen xs t n) (GVararg ys r) e x ta =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let c = counted-tests (λ q x y. steps f' st g q x y) g m true (reads g m n) xs ys t r e in
+  let mv = movesG-with (V_ok ds) M M σ σ t r (same-part f st ds g ρ σ t r c.1) x.0 xs ys (parts-forth f st ds g ρ ih f' m σ true xs ys c.3) in
+  with-then M σ r x.0 ws ys
+    (each-rel (V_ok ds) M M σ σ ws (valid-allv ds ws vv) (xs ++ replicate x.0 t) (ys ++ replicate x.0 r) mv x.2)
+tuple-forth f st ds g ρ ih f' m σ ws vv (GVarlen xs t n) (GVarlen ys r k) e x ta =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w q. memG f st ds g ρ s w q in
+  let o = one_steps (apart g m) (steps f' st g m) false xs ys in
+  let nk : n ≡ k = grind (and-l (eqb n k) (apart g m n && (eqb t r && (apart g m t && o))) e) in
+  let c = counted-tests (λ q x y. steps f' st g q x y) g m false (apart g m n) xs ys t r
+    (and-r (eqb n k) (apart g m n && (eqb t r && (apart g m t && o))) e) in
+  let mv = movesG-with (V_ok ds) M M σ σ t r (same-part f st ds g ρ σ t r c.1) x.0 xs ys (parts-forth f st ds g ρ ih f' m σ false xs ys c.3) in
+  (x.0, subst (λ q. len_at st g ρ σ q ≡ some x.0) nk x.1
+  , each-rel (V_ok ds) M M σ σ ws (valid-allv ds ws vv) (xs ++ replicate x.0 t) (ys ++ replicate x.0 r) mv x.2)
+tuple-forth f st ds g ρ ih f' m σ ws vv (GVararg xs t) (GVararg ys r) e x ta =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let c = counted-tests (λ q x y. steps f' st g q x y) g m false true xs ys t r e in
+  then-rel (V_ok ds) M M σ σ t r (same-part f st ds g ρ σ t r c.1) ws (valid-allv ds ws vv) xs ys
+    (parts-forth f st ds g ρ ih f' m σ false xs ys c.3) x
+tuple-forth f st ds g ρ ih f' m σ ws vv (GTuple xs) (GTuple ys) e x ta =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  each-rel (V_ok ds) M M σ σ ws (valid-allv ds ws vv) xs ys (parts-forth f st ds g ρ ih f' m σ false xs ys e) x
+tuple-forth f st ds g ρ ih f' m σ ws vv (GTuple xs) b e x ta = absurd (grind (e))
+tuple-forth f st ds g ρ ih f' m σ ws vv (GVararg xs t) b e x ta = absurd (grind (e))
+tuple-forth f st ds g ρ ih f' m σ ws vv (GVarlen xs t n) b e x ta = absurd (grind (e))
+tuple-forth f st ds g ρ ih f' m σ ws vv a b e x ta = absurd (grind (ta))
+
+-- Only a tuple is one.
+pub no-other : (M : List ℕ → Value → ℕ → Type 0) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
+    (v : Value) (a : gstore-GNode) → tuple_like a ≡ true → memG_node M st ds g ρ σ v a → (ws : Values) × (v ≡ tuple ws)
+no-other M st ds g ρ σ (tuple ws) a ta x = (ws, refl)
+no-other M st ds g ρ σ v (GTuple xs) ta x = absurd x
+no-other M st ds g ρ σ v (GVararg xs t) ta x = absurd x
+no-other M st ds g ρ σ v (GVarlen xs t n) ta x = absurd x
+no-other M st ds g ρ σ v a ta x = absurd (grind (ta))
+
+pub tuple-any : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Forth f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) (v : Value) → valid ds v ≡ true → (a b : gstore-GNode)
+    → steps_node (λ q x y. steps f' st g q x y) st g m a b ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v a → tuple_like a ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v b
+tuple-any f st ds g ρ ih f' m σ v vv a b e x ta =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let o = no-other M st ds g ρ σ v a ta x in
+  subst (λ u. memG_node M st ds g ρ σ u b) (sym o.1)
+    (tuple-forth f st ds g ρ ih f' m σ o.0 (sym (ap (λ u. valid ds u) o.1) ∙ vv) a b e (subst (λ u. memG_node M st ds g ρ σ u a) o.1 x) ta)
+
+-- A binder's: its value stays.
+pub all-tests : (w : Option ℕ → ℕ → ℕ → Bool) (st : List Node) (g : List gstore-GNode) (m : Option ℕ) (l u b k v c : ℕ)
+    → (eqb l k && (eqb u v && (apart g m l && (apart g m u && (both_diagonal g b c && (fits m && w (inside st g m l u b) b c)))))) ≡ true
+    → (l ≡ k) × (u ≡ v) × (apart g m l ≡ true) × (apart g m u ≡ true) × (both_diagonal g b c ≡ true) × (w (inside st g m l u b) b c ≡ true)
+all-tests w st g m l u b k v c e =
+  let t6 = w (inside st g m l u b) b c in
+  let t5 = both_diagonal g b c && (fits m && t6) in
+  let t4 = apart g m u && t5 in
+  let t3 = apart g m l && t4 in
+  let e1 = and-r (eqb l k) (eqb u v && t3) e in
+  let e2 = and-r (eqb u v) t3 e1 in
+  let e3 = and-r (apart g m l) t4 e2 in
+  let e4 = and-r (apart g m u) t5 e3 in
+  ( grind (and-l (eqb l k) (eqb u v && t3) e), grind (and-l (eqb u v) t3 e1), and-l (apart g m l) t4 e2, and-l (apart g m u) t5 e3
+  , and-l (both_diagonal g b c) (fits m && t6) e4, and-r (fits m) t6 (and-r (both_diagonal g b c) (fits m && t6) e4) )
+
+pub all-forth : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Forth f st ds g ρ
+    → (f' : ℕ) (q : Option ℕ) (σ : List ℕ) (v : Value) → valid ds v ≡ true → (l u b c : ℕ) → both_diagonal g b c ≡ true
+    → steps f' st g q b c ≡ true
+    → in_all (λ s w k. memG f st ds g ρ s w k) st ds g σ v l u b → in_all (λ s w k. memG f st ds g ρ s w k) st ds g σ v l u c
+all-forth f st ds g ρ ih f' q σ v vv l u b c bd e x =
+  (x.0, x.1, x.2, (diag-move st ds g b c l x.0 bd).0 x.3, ih f' q (x.0 ∷ σ) b c v vv e x.4)
+
+pub node-forth : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Forth f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) (v : Value) → valid ds v ≡ true → (a b : gstore-GNode)
+    → steps_node (λ q x y. steps f' st g q x y) st g m a b ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v a → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v b
+node-forth f st ds g ρ ih f' m σ v vv (All x l u b) (All y k w c) e a =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w q. memG f st ds g ρ s w q in
+  let t = all-tests (λ q x y. steps f' st g q x y) st g m l u b k w c e in
+  subst (λ q. in_all M st ds g σ v q w c) t.0 (subst (λ q. in_all M st ds g σ v l q c) t.1
+    (all-forth f st ds g ρ ih f' (inside st g m l u b) σ v vv l u b c t.4 t.5 a))
+node-forth f st ds g ρ ih f' m σ v vv (GUnion xs) (GUnion ys) e a =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  any-rel (V_ok ds) M M σ σ v vv xs ys (parts-forth f st ds g ρ ih f' m σ false xs ys e) a
+node-forth f st ds g ρ ih f' m σ v vv (GTuple xs) b e a = tuple-any f st ds g ρ ih f' m σ v vv (GTuple xs) b e a refl
+node-forth f st ds g ρ ih f' m σ v vv (GVararg xs t) b e a = tuple-any f st ds g ρ ih f' m σ v vv (GVararg xs t) b e a refl
+node-forth f st ds g ρ ih f' m σ v vv (GVarlen xs t n) b e a = tuple-any f st ds g ρ ih f' m σ v vv (GVarlen xs t n) b e a refl
+node-forth f st ds g ρ ih f' m σ v vv (All x l u b) c e a = absurd (grind (e))
+node-forth f st ds g ρ ih f' m σ v vv (GUnion xs) c e a = absurd (grind (e))
+node-forth f st ds g ρ ih f' m σ v vv n c e a = absurd (grind (e))
+
+-- Each node of the second, from the same of the first.
+pub steps-node : (f' : ℕ) (st : List Node) (g : List gstore-GNode) (m : Option ℕ) (h k : ℕ) → steps (suc f') st g m h k ≡ true
+    → (a b : gstore-GNode) × (get_elem? g h ≡ some a) × (get_elem? g k ≡ some b) × (steps_node (λ q x y. steps f' st g q x y) st g m a b ≡ true)
+steps-node f' st g m h k e =
+  let W : gstore-GNode → gstore-GNode → Bool = λ a b. steps_node (λ q x y. steps f' st g q x y) st g m a b in
+  elim (dec_opt (get_elem? g h)) [
+    | inl y ↦
+      let e1 : elim (get_elem? g k) [ | some b ↦ W y.0 b | none ↦ false ] ≡ true =
+        sym (elim-some {s = λ a. elim (get_elem? g k) [ | some b ↦ W a b | none ↦ false ]} y.1) ∙ e in
+      elim (dec_opt (get_elem? g k)) [
+        | inl z ↦ (y.0, z.0, y.1, z.1, sym (elim-some {s = λ b. W y.0 b} z.1) ∙ e1)
+        | inr n ↦ absurd (grind (sym (elim-none {s = λ b. W y.0 b} n) ∙ e1))
+      ]
+    | inr n ↦ absurd (grind (sym (elim-none {s = λ a. elim (get_elem? g k) [ | some b ↦ W a b | none ↦ false ]} n) ∙ e))
+  ]
+
+pub forth : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Forth f st ds g ρ
+forth zero st ds g ρ f' m σ h k v vv e x = absurd x
+forth (suc f) st ds g ρ zero m σ h k v vv e x = absurd (grind (e))
+forth (suc f) st ds g ρ (suc f') m σ h k v vv e x =
+  let n = steps-node f' st g m h k e in
+  subst (λ T. T) (sym (mem-unf f st ds g ρ σ v k n.1 n.3))
+    (node-forth f st ds g ρ (forth f st ds g ρ) f' m σ v vv n.0 n.1 n.4 (subst (λ T. T) (mem-unf f st ds g ρ σ v h n.0 n.2) x))
+
+-- ---- And back
+
+pub rest-back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → suc f ≤ length g
+    → (m : Option ℕ) (σ : List ℕ) → Rest ds (λ s w k. memG f st ds g ρ s w k) σ (At st m σ) (apart g m)
+rest-back f st ds g ρ le m σ n x u vu a mu = (rest-iff f st ds g ρ le m σ n x a u vu).0 mu
+
+pub part-back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → Back f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) → Room m σ → Part ds (λ s w k. memG f st ds g ρ s w k) σ (At st m σ) (steps f' st g m)
+part-back f st ds g ρ ih f' m σ room x y u vu e mu = ih f' m σ x y u vu room e mu
+
+pub tuple-back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → suc f ≤ length g → Back f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) → Room m σ → (ws : Values) → valid_all ds ws ≡ true → (a b : gstore-GNode)
+    → steps_node (λ q x y. steps f' st g q x y) st g m a b ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ (tuple ws) b → tuple_like b ≡ true
+    → (i : ℕ) × memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ (At st m σ i) (tuple ws) a
+tuple-back f st ds g ρ le ih f' none σ room ws vv (GVarlen xs t n) (GVararg ys r) e x tb = absurd (grind (e))
+tuple-back f st ds g ρ le ih f' (some j) σ room ws vv (GVarlen xs t n) (GVararg ys r) e x tb =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let p : ℕ → Bool = λ k. apart g (some j) k in
+  let w : ℕ → ℕ → Bool = λ a b. steps f' st g (some j) a b in
+  let c = counted-tests (λ q x y. steps f' st g q x y) g (some j) true (reads g (some j) n) xs ys t r e in
+  let tr : t ≡ r = grind (c.1) in
+  let k = then-with M σ r ws ys x in
+  let q : eachG M σ ws (ys ++ replicate k.0 t) = subst (λ z. eachG M σ ws (ys ++ replicate k.0 z)) (sym tr) k.1 in
+  (k.0, (k.0, reads-len st g ρ j σ k.0 n room c.0
+    , each-rest ds M σ (At st (some j) σ) p w (rest-back f st ds g ρ le (some j) σ) k.0 ws vv (xs ++ replicate k.0 t) (ys ++ replicate k.0 t)
+        (one-tail p w t c.2 k.0 true xs ys c.3) q))
+tuple-back f st ds g ρ le ih f' m σ room ws vv (GVarlen xs t n) (GVarlen ys r k) e x tb =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w q. memG f st ds g ρ s w q in
+  let p : ℕ → Bool = λ k. apart g m k in
+  let w : ℕ → ℕ → Bool = λ a b. steps f' st g m a b in
+  let o = one_steps (apart g m) (steps f' st g m) false xs ys in
+  let nk : n ≡ k = grind (and-l (eqb n k) (apart g m n && (eqb t r && (apart g m t && o))) e) in
+  let c = counted-tests (λ q x y. steps f' st g q x y) g m false (apart g m n) xs ys t r
+    (and-r (eqb n k) (apart g m n && (eqb t r && (apart g m t && o))) e) in
+  let tr : t ≡ r = grind (c.1) in
+  let q : eachG M σ ws (ys ++ replicate x.0 t) = subst (λ z. eachG M σ ws (ys ++ replicate x.0 z)) (sym tr) x.2 in
+  let i = each-back ds M σ (At st m σ) p w (rest-back f st ds g ρ le m σ) (part-back f st ds g ρ ih f' m σ room) ws vv
+    (xs ++ replicate x.0 t) (ys ++ replicate x.0 t) (one-tail p w t c.2 x.0 false xs ys c.3) q in
+  (i.0, (x.0, sym (rest-len f st ds g ρ le m σ i.0 n c.0) ∙ ap (λ z. len_at st g ρ σ z) nk ∙ x.1, i.1))
+tuple-back f st ds g ρ le ih f' m σ room ws vv (GVararg xs t) (GVararg ys r) e x tb =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let p : ℕ → Bool = λ k. apart g m k in
+  let w : ℕ → ℕ → Bool = λ a b. steps f' st g m a b in
+  let c = counted-tests (λ q x y. steps f' st g q x y) g m false true xs ys t r e in
+  let tr : t ≡ r = grind (c.1) in
+  let k = then-with M σ r ws ys x in
+  let q : eachG M σ ws (ys ++ replicate k.0 t) = subst (λ z. eachG M σ ws (ys ++ replicate k.0 z)) (sym tr) k.1 in
+  let i = each-back ds M σ (At st m σ) p w (rest-back f st ds g ρ le m σ) (part-back f st ds g ρ ih f' m σ room) ws vv
+    (xs ++ replicate k.0 t) (ys ++ replicate k.0 t) (one-tail p w t c.2 k.0 false xs ys c.3) q in
+  (i.0, with-then M (At st m σ i.0) t k.0 ws xs i.1)
+tuple-back f st ds g ρ le ih f' m σ room ws vv (GTuple xs) (GTuple ys) e x tb =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  each-back ds M σ (At st m σ) (λ k. apart g m k) (λ a b. steps f' st g m a b) (rest-back f st ds g ρ le m σ) (part-back f st ds g ρ ih f' m σ room)
+    ws vv xs ys e x
+tuple-back f st ds g ρ le ih f' m σ room ws vv a (GTuple ys) e x tb = absurd (grind (e))
+tuple-back f st ds g ρ le ih f' m σ room ws vv a (GVararg ys r) e x tb = absurd (grind (e))
+tuple-back f st ds g ρ le ih f' m σ room ws vv a (GVarlen ys r k) e x tb = absurd (grind (e))
+tuple-back f st ds g ρ le ih f' m σ room ws vv a b e x tb = absurd (grind (tb))
+
+pub tuple-any-back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → suc f ≤ length g → Back f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) → Room m σ → (v : Value) → valid ds v ≡ true → (a b : gstore-GNode)
+    → steps_node (λ q x y. steps f' st g q x y) st g m a b ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v b → tuple_like b ≡ true
+    → (i : ℕ) × memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ (At st m σ i) v a
+tuple-any-back f st ds g ρ le ih f' m σ room v vv a b e x tb =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let o = no-other M st ds g ρ σ v b tb x in
+  let i = tuple-back f st ds g ρ le ih f' m σ room o.0 (sym (ap (λ u. valid ds u) o.1) ∙ vv) a b e (subst (λ u. memG_node M st ds g ρ σ u b) o.1 x) tb in
+  (i.0, subst (λ u. memG_node M st ds g ρ (At st m σ i.0) u a) (sym o.1) i.1)
+
+-- The binder that is found here: its value becomes the length, which any bounds of this kind hold.
+pub found-back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ) (v : Value) (l u b i : ℕ)
+    → (g_bottom st g l && (g_any st g u && not (diagonal g b))) ≡ true
+    → memG f st ds g ρ ((length st + i) ∷ σ) v b → in_all (λ s w k. memG f st ds g ρ s w k) st ds g σ v l u b
+found-back f st ds g ρ σ v l u b i c x =
+  let c1 = and-r (g_bottom st g l) (g_any st g u && not (diagonal g b)) c in
+  let nd : diagonal g b ≡ false = grind (and-r (g_any st g u) (not (diagonal g b)) c1) in
+  ( length st + i
+  , λ w vw ml. absurd (g_bottom-none f st ds g ρ σ w l (and-l (g_bottom st g l) (g_any st g u && not (diagonal g b)) c) ml)
+  , λ w vw mt. g_any-all f st ds g ρ σ ((length st + i) ∷ σ) v w b u x (and-l (g_any st g u) (not (diagonal g b)) c1)
+  , ap (λ d. not (d && leaf_lb st ds g l) || is_leaf st ds (length st + i)) nd
+  , x )
+
+pub all-back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → suc f ≤ length g → Back f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) → Room m σ → (v : Value) → valid ds v ≡ true → (l u b c : ℕ)
+    → apart g m l ≡ true → apart g m u ≡ true → both_diagonal g b c ≡ true → steps f' st g (inside st g m l u b) b c ≡ true
+    → in_all (λ s w k. memG f st ds g ρ s w k) st ds g σ v l u c
+    → (i : ℕ) × in_all (λ s w k. memG f st ds g ρ s w k) st ds g (At st m σ i) v l u b
+all-back f st ds g ρ le ih f' (some j) σ room v vv l u b c al au bd e x =
+  let room' : suc j < length (x.0 ∷ σ) = omega (room) in
+  let i = ih f' (some (suc j)) (x.0 ∷ σ) b c v vv room' e x.4 in
+  (i.0, ( x.0
+    , λ w vw ml. x.1 w vw ((rest-iff f st ds g ρ le (some j) σ i.0 l al w vw).1 ml)
+    , λ w vw mt. (rest-iff f st ds g ρ le (some j) σ i.0 u au w vw).0 (x.2 w vw mt)
+    , (diag-move st ds g b c l x.0 bd).1 x.3
+    , i.1 ))
+all-back f st ds g ρ le ih f' none σ room v vv l u b c al au bd e x =
+  let C : Bool = g_bottom st g l && (g_any st g u && not (diagonal g b)) in
+  elim (dec C) [
+    | inl y ↦
+      let e1 : steps f' st g (some 0) b c ≡ true = sym (ap (λ q. steps f' st g (cond q (some 0) none) b c) y) ∙ e in
+      let room' : 0 < length (x.0 ∷ σ) = omega in
+      let i = ih f' (some 0) (x.0 ∷ σ) b c v vv room' e1 x.4 in
+      (zero, found-back f st ds g ρ σ v l u b i.0 y i.1)
+    | inr n ↦
+      let e1 : steps f' st g none b c ≡ true = sym (ap (λ q. steps f' st g (cond q (some 0) none) b c) n) ∙ e in
+      let i = ih f' none (x.0 ∷ σ) b c v vv tt e1 x.4 in
+      (zero, (x.0, x.1, x.2, (diag-move st ds g b c l x.0 bd).1 x.3, i.1))
+  ]
+
+pub node-back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → suc f ≤ length g → Back f st ds g ρ
+    → (f' : ℕ) (m : Option ℕ) (σ : List ℕ) → Room m σ → (v : Value) → valid ds v ≡ true → (a b : gstore-GNode)
+    → steps_node (λ q x y. steps f' st g q x y) st g m a b ≡ true
+    → memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v b
+    → (i : ℕ) × memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ (At st m σ i) v a
+node-back f st ds g ρ le ih f' m σ room v vv (All x l u b) (All y k w c) e a =
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w q. memG f st ds g ρ s w q in
+  let t = all-tests (λ q x y. steps f' st g q x y) st g m l u b k w c e in
+  all-back f st ds g ρ le ih f' m σ room v vv l u b c t.2 t.3 t.4 t.5
+    (subst (λ q. in_all M st ds g σ v q u c) (sym t.0) (subst (λ q. in_all M st ds g σ v k q c) (sym t.1) a))
+node-back f st ds g ρ le ih f' m σ room v vv (GUnion xs) (GUnion ys) e a =
+  any-back ds (λ s w k. memG f st ds g ρ s w k) σ (At st m σ) (λ k. apart g m k) (λ a b. steps f' st g m a b)
+    (rest-back f st ds g ρ le m σ) (part-back f st ds g ρ ih f' m σ room) v vv xs ys e a
+node-back f st ds g ρ le ih f' m σ room v vv n (GTuple xs) e a = tuple-any-back f st ds g ρ le ih f' m σ room v vv n (GTuple xs) e a refl
+node-back f st ds g ρ le ih f' m σ room v vv n (GVararg xs t) e a = tuple-any-back f st ds g ρ le ih f' m σ room v vv n (GVararg xs t) e a refl
+node-back f st ds g ρ le ih f' m σ room v vv n (GVarlen xs t k) e a = tuple-any-back f st ds g ρ le ih f' m σ room v vv n (GVarlen xs t k) e a refl
+node-back f st ds g ρ le ih f' m σ room v vv n c e a = absurd (grind (e))
+
+pub back : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) → f ≤ length g → Back f st ds g ρ
+back zero st ds g ρ le f' m σ h k v vv room e x = absurd x
+back (suc f) st ds g ρ le zero m σ h k v vv room e x = absurd (grind (e))
+back (suc f) st ds g ρ le (suc f') m σ h k v vv room e x =
+  let n = steps-node f' st g m h k e in
+  let r = node-back f st ds g ρ le (back f st ds g ρ (omega (le))) f' m σ room v vv n.0 n.1 n.4 (subst (λ T. T) (mem-unf f st ds g ρ σ v k n.1 n.3) x) in
+  (r.0, subst (λ T. T) (sym (mem-unf f st ds g ρ (At st m σ r.0) v h n.0 n.2)) r.1)
+
+-- ---- One length less, and then all
+
+-- What `steps` passes has the same values.
+pub steps-means : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (h k : ℕ) → steps (length g) st g none h k ≡ true
+    → (σ : List ℕ) (v : Value) → valid ds v ≡ true → Iff (memOpen st ds g ρ σ v h) (memOpen st ds g ρ σ v k)
+steps-means st ds g ρ h k e σ v vv =
+  ( forth (length g) st ds g ρ (length g) none σ h k v vv e
+  , λ x. (back (length g) st ds g ρ (omega) (length g) none σ h k v vv tt e x).1 )
+
+pub stop-done : {E A : Type 0} {x : E} {a : A} → ◌≡◌ {A = Step E A} (stop x) (done a) → ⊥
+stop-done {E} {A} p = subst (λ s. elim s [ | done a ↦ ⊥ | stop y ↦ ⊤ ]) p tt
+
+pub done-inj : {E A : Type 0} {a b : A} → ◌≡◌ {A = Step E A} (done a) (done b) → a ≡ b
+done-inj {E} {A} {a} p = subst (λ s. elim s [ | done c ↦ a ≡ c | stop y ↦ ⊥ ]) p refl
+
+pub cond-done : {S : Type 0} (c : Bool) (q r : ℕ) (s t : S) → ◌≡◌ {A = Step ⊤ ℕ × S} (cond c (done q, s) (stop tt, s)) (done r, t)
+    → (c ≡ true) × ◌≡◌ {A = Step ⊤ ℕ × S} (done q, s) (done r, t)
+cond-done true q r s t e = (refl, e)
+cond-done false q r s t e = absurd (stop-done (ap (λ p. p.0) e))
+
+pub or-done : (x : Step ⊤ ℕ) (r : ℕ) → or_declined x ≡ done r → x ≡ done r
+or-done (done h) r e = ap done (done-inj e)
+or-done (stop y) r e = absurd (stop-done e)
+
+pub pair-of : {A B : Type 0} (p : A × B) (a : A) (b : B) → p.0 ≡ a → p.1 ≡ b → p ≡ (a, b)
+pair-of p a b x y = ap (λ q. (q, p.1)) x ∙ ap (λ q. (a, q)) y
+
+pub bind-out : {S E A B : Type 0} (m : St S E A) (k : A → St S E B) (s t : S) (c : B) → bind m k s ≡ (done c, t)
+    → (a : A) × (u : S) × (m s ≡ (done a, u)) × (k a u ≡ (done c, t))
+bind-out {S} {E} {A} {B} m k s t c e = go (m s) refl
+  where
+    go : (r : Step E A × S) → m s ≡ r → (a : A) × (u : S) × (m s ≡ (done a, u)) × (k a u ≡ (done c, t))
+    go (done a, u) q = (a, u, q, sym (ap (λ r. bind_step r k) q) ∙ e)
+    go (stop x, u) q = absurd (stop-done (ap (λ r. r.0) (sym (ap (λ r. bind_step r k) q) ∙ e)))
+
+pub relax-means : (k : ℕ) (st : List Node) (ds : List Decl) (ρ : ℕ → Option ℕ) (h : ℕ) (g : List gstore-GNode) (r : ℕ) (g' : List gstore-GNode)
+    → relax k st h g ≡ (done r, g')
+    → (plain g' r ≡ true) × ((σ : List ℕ) (v : Value) → valid ds v ≡ true → Iff (memOpen st ds g' ρ σ v h) (memOpen st ds g' ρ σ v r))
+relax-means zero st ds ρ h g r g' e = absurd (stop-done (ap (λ q. q.0) e))
+relax-means (suc k) st ds ρ h g r g' e =
+  let I : ℕ → St (List gstore-GNode) ⊤ ℕ = λ h2. bind (relax k st h2) (λ q g2. cond (steps (length g2) st g2 none h h2) (done q, g2) (stop tt, g2)) in
+  elim (dec (plain g h)) [
+    | inl y ↦
+      let e1 : ◌≡◌ {A = Step ⊤ ℕ × List gstore-GNode} (done h, g) (done r, g') = sym (ap (λ c. cond c (done h, g) (bind (step (length g) st none h) I g)) y) ∙ e in
+      let hr : h ≡ r = done-inj (ap (λ q. q.0) e1) in
+      let gg : g ≡ g' = ap (λ q. q.1) e1 in
+      ( subst (λ q. plain g' q ≡ true) hr (subst (λ q. plain q h ≡ true) gg y)
+      , λ σ v vv. (λ x. subst (λ q. memOpen st ds g' ρ σ v q) hr x, λ x. subst (λ q. memOpen st ds g' ρ σ v q) (sym hr) x) )
+    | inr n ↦
+      let e1 : bind (step (length g) st none h) I g ≡ (done r, g') =
+        sym (ap (λ c. cond c (done h, g) (bind (step (length g) st none h) I g)) n) ∙ e in
+      let a = bind-out (step (length g) st none h) I g g' r e1 in
+      let b = bind-out (relax k st a.0) (λ q g2. cond (steps (length g2) st g2 none h a.0) (done q, g2) (stop tt, g2)) a.1 g' r a.3 in
+      let c = cond-done (steps (length b.1) st b.1 none h a.0) b.0 r b.1 g' b.3 in
+      let t : relax k st a.0 a.1 ≡ (done r, g') = b.2 ∙ c.1 in
+      let i = relax-means k st ds ρ a.0 a.1 r g' t in
+      let s : steps (length g') st g' none h a.0 ≡ true = subst (λ q. steps (length q) st q none h a.0 ≡ true) (ap (λ q. q.1) c.1) c.0 in
+      ( i.0
+      , λ σ v vv. let p = steps-means st ds g' ρ h a.0 s σ v vv in let q = i.1 σ v vv in (λ x. q.0 (p.0 x), λ x. p.1 (q.1 x)) )
+  ]
+
+-- Where `erase` gives a type, it is one without lengths, with the same values for each choice of what is open.
+-- `rules`, `declined`: the other way out is `Declined`.
+pub erase-means : (ds : List Decl) (ρ : ℕ → Option ℕ) (h : ℕ) (s : USt) (r : ℕ) (s' : USt) → erase h s ≡ (done r, s')
+    → (s'.0 ≡ s.0) × (plain s'.1 r ≡ true)
+      × ((σ : List ℕ) (v : Value) → valid ds v ≡ true → Iff (memOpen s'.0 ds s'.1 ρ σ v h) (memOpen s'.0 ds s'.1 ρ σ v r))
+erase-means ds ρ h s r s' e =
+  let R = relax (length s.1) s.0 h s.1 in
+  let q : R.0 ≡ done r = or-done R.0 r (ap (λ p. p.0) e) in
+  let g1 : R.1 ≡ s'.1 = ap (λ p. p.1.1) e in
+  let t0 : s.0 ≡ s'.0 = ap (λ p. p.1.0) e in
+  let t : relax (length s.1) s.0 h s.1 ≡ (done r, s'.1) = pair-of R (done r) s'.1 q g1 in
+  let i = relax-means (length s.1) s.0 ds ρ h s.1 r s'.1 t in
+  ( sym t0, i.0
+  , subst (λ z. (σ : List ℕ) (v : Value) → valid ds v ≡ true → Iff (memOpen z ds s'.1 ρ σ v h) (memOpen z ds s'.1 ρ σ v r)) t0 i.1 )
