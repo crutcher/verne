@@ -8,21 +8,66 @@ CRATE is a crate of crates/verne, such as eval, lower or cli. Once before, and a
 
   bazel build //crates/verne/eval:eval.dev //crates/verne/lower:lower.dev //crates/verne/cli:cli.dev
 
-It runs Rattle with the very inputs that Bazel would give it, read from those `.dev` files. What it made for one crate is used for the crates above, so
+It checks the checkout in which it is started. It runs Rattle with the very inputs that Bazel would give it, read from those `.dev` files. What it made for one crate is used for the crates above, so
 check them in order: after `eval contracts`, `lower contracts` before `cli`. FUNCTION has to be the name of a function of the crate; a lemma's name gives
 an error at once. It is a trial and no verdict: that is `bazel build //crates/verne/CRATE`.
 
-Environment: THREADS (default 6), OUT (where it writes; default a folder of this checkout's own under the system's temporary folder), LINES (default 60).
+Each checkout has one folder for what the checks make, and a check waits for the one that runs there. Two at once need two checkouts, or SIDE=b for a second folder.
+A folder in which nothing has changed for 12 hours loses its compiled files (*.contracts over 1 MB, *.oantt) when the next check starts; logs stay. So after a
+night the crates above take Bazel's contracts again until the crate below is checked here. Each check says which ones it took.
+
+Environment: NAME (goes into the log's name, to keep the logs of several attempts), SIDE, THREADS (default 6), LINES (default 60),
+VERNE_CHECKS (where the folders are; default /var/tmp/verne-checks-USER).
 """
-import glob, hashlib, os, re, shlex, subprocess, sys, tempfile, time
+import fcntl, getpass, glob, hashlib, os, re, shlex, subprocess, sys, time
 
 if len(sys.argv) < 3 or sys.argv[2] not in ('contracts', 'theorem'):
     sys.exit(__doc__)
 crate, step, options = sys.argv[1], sys.argv[2], sys.argv[3:]
-here = os.path.dirname(os.path.abspath(__file__))
-root = subprocess.run(['git', '-C', here, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, check=True).stdout.strip()
-out = os.environ.get('OUT') or os.path.join(tempfile.gettempdir(), 'verne-check-' + hashlib.sha256(root.encode()).hexdigest()[:12])
+if os.environ.get('OUT'):
+    sys.exit('OUT is gone: a checkout has one folder. NAME=try2 keeps a log of its own, SIDE=b gives a second folder.')
+name, side = os.environ.get('NAME', ''), os.environ.get('SIDE', '')
+if not re.fullmatch(r'[\w-]*', name + side):
+    sys.exit('NAME and SIDE: letters, digits, - and _')
+root = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True).stdout.strip()
+if not os.path.isdir(f'{root}/crates/verne/{crate}'):
+    sys.exit(f'Start it in a checkout that has crates/verne/{crate}.')
+own = os.path.join(os.environ.get('VERNE_CHECKS') or f'/var/tmp/verne-checks-{getpass.getuser()}', hashlib.sha256(root.encode()).hexdigest()[:12])
+out = own + (f'-{side}' if side else '')
 os.makedirs(out, exist_ok=True)
+
+
+def locked(folder, wait):
+    """The folder's lock, which ends with this process; None if another check has it and we don't wait."""
+    f = open(f'{folder}/lock', 'a')
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not wait:
+            return None
+        print(f'[waiting for the other check in {folder}; SIDE=b gives a second folder]', flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def clean(folder):
+    """Removes the compiled files from a folder of this checkout in which nothing has changed for 12 hours."""
+    files = [p for p in glob.glob(f'{folder}/**', recursive=True) if os.path.isfile(p) and os.path.basename(p) != 'lock']
+    if not files or time.time() - max(os.path.getmtime(p) for p in files) < 12 * 3600:
+        return
+    old = [p for p in files if p.endswith('.oantt') or p.endswith('.contracts') and os.path.getsize(p) > 2**20]
+    size = sum(os.path.getsize(p) for p in old)
+    for p in old:
+        os.remove(p)
+    if old:
+        print(f'[removed {len(old)} compiled files of more than 12 hours ago, {size / 2**30:.1f} GiB, from {folder}]')
+
+
+held = locked(out, True)
+for folder in [own, *glob.glob(f'{own}-*')]:
+    other = folder == out or os.path.isdir(folder) and locked(folder, False)
+    if other:
+        clean(folder)
 
 dev = f'{root}/bazel-bin/crates/verne/{crate}/{crate}.dev'
 if not os.path.exists(dev):
@@ -40,14 +85,19 @@ while i < len(words):
     i += 1
 
 
+taken = []
+
+
 def place(p):
     """Where an input lies: ours, if an earlier check made it, or Bazel's."""
     if p.startswith('crates/'):
         ours = f'{out}/{os.path.basename(p)}'
-        if os.path.exists(ours) and p.endswith(('.contracts', '.records')):
-            return ours
-        bazels = f'{files}/_main/{p}'
-        return bazels if os.path.exists(bazels) else f'{root}/bazel-bin/{p}'
+        found = ours if os.path.exists(ours) and p.endswith(('.contracts', '.records')) else f'{files}/_main/{p}'
+        if not os.path.exists(found):
+            found = f'{root}/bazel-bin/{p}'
+        if p.endswith('.contracts') and os.path.exists(found):
+            taken.append((found == ours, os.path.getmtime(found), os.path.basename(p)[:-10]))
+        return found
     if '=' in p:
         name, path = p.split('=', 1)
         return name + '=' + os.path.normpath(f'{files}/_main/{path}')
@@ -75,10 +125,16 @@ if theorem:
     texts('proofs', '--antt')
 run.append(f'{root}/crates/verne/{crate}/src/lib.rt')
 
+if taken:
+    def when(t):
+        return time.strftime('%d %b %H:%M', time.localtime(t))
+    mine, bazels = [f'{c} of {when(t)}' for o, t, c in sorted(taken) if o], sorted((t, c) for o, t, c in taken if not o)
+    print(f"[contracts of the crates below: checked here: {', '.join(mine) or 'none'}; Bazel's: "
+          + (f"{', '.join(c for _, c in bazels)}, of {when(bazels[0][0])} to {when(bazels[-1][0])}" if bazels else 'none') + ']', flush=True)
 start = time.time()
 done = subprocess.run(run, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=root)
 text = re.sub(r'\x1b\[[0-9;]*m', '', done.stdout)
-log = f'{out}/{crate}.{step}.log'
+log = f"{out}/{crate}.{step}.{name + '.' if name else ''}log"
 with open(log, 'w') as f:
     f.write(text)
 lines = [line for line in text.split('\n') if 'brought in here' not in line and 'nothing in this file uses' not in line]

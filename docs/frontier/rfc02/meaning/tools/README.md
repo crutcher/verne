@@ -1,4 +1,4 @@
 # Two tools from the night
 
-- **`check.py`** checks a crate's specs, lemmas and proofs as they lie in the working tree: `eval` in 8 to 25 seconds, where a build takes two minutes and a slot. It is a trial and no verdict. Its first lines say how to use it.
+- **`check.py`** checks a crate's specs, lemmas and proofs as they lie in the working tree: `eval` in 8 to 25 seconds, where a build takes two minutes and a slot. It is a trial and no verdict. Its first lines say how to use it. A checkout has one folder for what the checks make, used again each time, and a check clears compiled files out of it that are older than 12 hours.
 - **`lowered-as-antt.patch`** makes `lower`'s driver print what Verne lowers a program to, as AnTT terms, ready to paste into a theorem. Apply it in a scratch checkout, build `//crates/verne/lower/driver:lower_driver_unproved`, and send it a line `antt HEX`, with the program's bytes in hexadecimal; the answer is in hexadecimal too. Without it I wrote two bodies by hand, and both were not what Verne makes.
