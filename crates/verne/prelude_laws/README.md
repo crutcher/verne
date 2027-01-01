@@ -67,8 +67,8 @@ What grows with Base:
 - **Three proofs that read all of Base:** `finishes` (`Base.Sys` and the seal), `splits`, and `BaseMethods`' `names-no-main`.
   The largest is `finishes`: 4.2 of the 50 million steps a declaration may take with 19 files, 4.4 with 29. Measure it again
   when Base has grown much.
-- **The text.** Each group's process is printed whole, so the files grow with the square of the number of groups: 1.2 MB with 19
-  files, 2.1 MB with 29.
+- **The text.** Each part of a process is printed once, and a group's process names the parts that it shares with earlier ones, so the
+  files grow with what the groups add.
 
 A law's own run grows only by the search among the methods of the functions that it calls.
 
