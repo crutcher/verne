@@ -1,11 +1,11 @@
 //! Turns made ahead of the machine's loop (`ahead::Ahead`): a stretch of them, over the same states, without what a turn of the loop
 //! goes through for the binding, and with a memory. Within a stretch the heap may change and types may be added to the store; nothing
 //! else of the process does, nor the world that the code runs in. So a global reads as it read before, and a call of the same function
-//! on arguments of the same types enters the same body. Both are remembered while the stretch lasts, and forgotten after; the bodies
+//! or type on arguments of the same types enters the same body. Both are remembered while the stretch lasts, and forgotten after; the bodies
 //! also once the store has grown, as a new type may change what dispatch answers from it.
 //!
-//! A stretch goes on over operands, slots, jumps, returns to a caller, a call of one of the program's own methods, and a call of a
-//! builtin that doesn't print and changes at most the heap and the store's end, where its answer is a value. It stops before anything
+//! A stretch goes on over operands, slots, jumps, returns to a caller, a call of one of the program's own methods or constructors, the
+//! making of an immutable struct from all its fields, and a call of a builtin that doesn't print and changes at most the heap and the store's end, where its answer is a value. It stops before anything
 //! else, and the loop's own turn makes it.
 
 use crate::ahead::Ahead;
@@ -17,13 +17,14 @@ use crate::ops::{canon, op_of};
 use crate::store;
 use crate::unheld::{unheld, win_ids, win_own};
 use base::int64;
-use base::values::{same_bytes, Outcome, Value};
+use base::values::{same_bytes, Outcome, TyRef, Value};
 use core::marker::Model;
 use dispatch::{new_cache, Dispatched};
 use ir::{Module, Operand, Rhs, Stmt, Target};
 use lexer::scan::same;
-use types::builtins::{BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, STRING, SUBSTRING_STRING, SYMBOL, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
+use types::builtins::{ANYTYPE, BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, STRING, SUBSTRING_STRING, SYMBOL, TYPEOFBOTTOM, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
 use types::nodes::is_bottom;
+use types::type_of::type_kind;
 use types::{find, Node};
 use xir::XStmt;
 
@@ -53,18 +54,43 @@ impl Model for Held {
     ghost Held = { λ of name val. record { of = of; name = name; val = val } };
 }
 
-/// The body, from 0, that a call of function `num`, named `own`, on values of types `tags` enters (`sp.Pin`).
+/// By what a call looks a value up: the declaration that its type is, or, for a closed type, the type's own handle (`sp.Key`).
+#[derive(Clone, Copy, Drop)]
+pub enum Key {
+    Decl(u32),
+    Type(u32),
+}
+
+impl Model for Key {
+    ghost Value = { sp.Key };
+    ghost Decl = { sp.by_decl };
+    ghost Type = { sp.by_type };
+}
+
+/// Whether two keys are the same (`sp.key_is`).
+fn key_is(a: Key, b: Key) -> bool
+    ensures { result ≡ sp.key_is a b }
+{
+    match (a, b) {
+        (Key::Decl(x), Key::Decl(y)) => x == y,
+        (Key::Type(x), Key::Type(y)) => x == y,
+        (Key::Decl(_), Key::Type(_)) => false,
+        (Key::Type(_), Key::Decl(_)) => false,
+    }
+}
+
+/// The body, from 0, that a call of the callee of key `key`, named `own`, on values of keys `tags` enters (`sp.Pin`).
 #[derive(Drop)]
 pub struct Pin {
-    num: u32,
+    key: Key,
     own: Vec<u8>,
-    tags: Vec<u32>,
+    tags: Vec<Key>,
     body: usize,
 }
 
 impl Model for Pin {
     ghost Value = { sp.Pin };
-    ghost Pin = { λ num own tags body. record { num = num; own = own; tags = tags; body = body } };
+    ghost Pin = { λ key own tags body. record { key = key; own = own; tags = tags; body = body } };
 }
 
 /// Whether two modules are the same.
@@ -118,44 +144,45 @@ fn value_of(c: &Code, x: &Operand, m: &Machine, names: &mut Vec<Held>) -> Option
     }
 }
 
-/// The declaration that a value's type is (`sp.tag`).
-fn tag(v: &Value) -> Option<u32>
+/// A value's key (`sp.tag`); none for a tuple, whose type is made of its elements', and for an open type.
+fn tag(v: &Value) -> Option<Key>
     ensures { result ≡ sp.tag v.now }
 {
     match v {
-        Value::Int(_) => Some(INT64),
-        Value::Float(_) => Some(FLOAT64),
-        Value::Bool(_) => Some(BOOL),
-        Value::Nothing => Some(NOTHING),
-        Value::Range(_, _) => Some(UNITRANGE_INT64),
-        Value::Function(d, _) => Some(*d),
-        Value::Instance(d, _, _) => Some(*d),
-        Value::Symbol(_) => Some(SYMBOL),
-        Value::Ref(d, _, _) => Some(*d),
-        Value::Str(_) => Some(STRING),
-        Value::Char(_) => Some(CHAR),
-        Value::UInt8(_) => Some(UINT8),
-        Value::Int8(_) => Some(INT8),
-        Value::UInt16(_) => Some(UINT16),
-        Value::Int16(_) => Some(INT16),
-        Value::UInt32(_) => Some(UINT32),
-        Value::Int32(_) => Some(INT32),
-        Value::UInt64(_) => Some(UINT64),
-        Value::Int128(_, _) => Some(INT128),
-        Value::UInt128(_, _) => Some(UINT128),
-        Value::Sub(_, _, _) => Some(SUBSTRING_STRING),
-        Value::Module(_, _) => Some(MODULE),
-        Value::BigInt(_) => Some(BIGINT),
-        Value::BigFloat(_) => Some(BIGFLOAT),
-        Value::Ptr(d, _, _) => Some(*d),
+        Value::Int(_) => Some(Key::Decl(INT64)),
+        Value::Float(_) => Some(Key::Decl(FLOAT64)),
+        Value::Bool(_) => Some(Key::Decl(BOOL)),
+        Value::Nothing => Some(Key::Decl(NOTHING)),
+        Value::Range(_, _) => Some(Key::Decl(UNITRANGE_INT64)),
+        Value::Function(d, _) => Some(Key::Decl(*d)),
+        Value::Instance(d, _, _) => Some(Key::Decl(*d)),
+        Value::Symbol(_) => Some(Key::Decl(SYMBOL)),
+        Value::Ref(d, _, _) => Some(Key::Decl(*d)),
+        Value::Str(_) => Some(Key::Decl(STRING)),
+        Value::Char(_) => Some(Key::Decl(CHAR)),
+        Value::UInt8(_) => Some(Key::Decl(UINT8)),
+        Value::Int8(_) => Some(Key::Decl(INT8)),
+        Value::UInt16(_) => Some(Key::Decl(UINT16)),
+        Value::Int16(_) => Some(Key::Decl(INT16)),
+        Value::UInt32(_) => Some(Key::Decl(UINT32)),
+        Value::Int32(_) => Some(Key::Decl(INT32)),
+        Value::UInt64(_) => Some(Key::Decl(UINT64)),
+        Value::Int128(_, _) => Some(Key::Decl(INT128)),
+        Value::UInt128(_, _) => Some(Key::Decl(UINT128)),
+        Value::Sub(_, _, _) => Some(Key::Decl(SUBSTRING_STRING)),
+        Value::Module(_, _) => Some(Key::Decl(MODULE)),
+        Value::BigInt(_) => Some(Key::Decl(BIGINT)),
+        Value::BigFloat(_) => Some(Key::Decl(BIGFLOAT)),
+        Value::Ptr(d, _, _) => Some(Key::Decl(*d)),
         Value::Tuple(_) => None,
+        Value::Type(TyRef::TyA(h), _) => Some(Key::Type(*h)),
         Value::Type(_, _) => None,
         Value::Undef => None,
     }
 }
 
-/// Whether the values' types are the declarations `ks`, one for one (`sp.tagged`).
-fn tagged(ks: &[u32], vs: &[Value]) -> bool
+/// Whether the values' keys are `ks`, one for one (`sp.tagged`).
+fn tagged(ks: &[Key], vs: &[Value]) -> bool
     ensures { result ≡ sp.tagged ks.now vs.now }
 {
     if ks.len() != vs.len() {
@@ -165,7 +192,7 @@ fn tagged(ks: &[u32], vs: &[Value]) -> bool
     while i < ks.len() {
         match tag(&vs[i]) {
             Some(j) => {
-                if j != ks[i] {
+                if !key_is(j, ks[i]) {
                     return false;
                 }
             }
@@ -176,9 +203,9 @@ fn tagged(ks: &[u32], vs: &[Value]) -> bool
     true
 }
 
-/// The values' types, where each is a declaration.
-fn tags_of(vs: &[Value]) -> Option<Vec<u32>> {
-    let mut ks: Vec<u32> = Vec::new();
+/// The values' keys, where each has one.
+fn tags_of(vs: &[Value]) -> Option<Vec<Key>> {
+    let mut ks: Vec<Key> = Vec::new();
     for v in vs {
         match tag(v) {
             Some(k) => ks.push(k),
@@ -188,14 +215,37 @@ fn tags_of(vs: &[Value]) -> Option<Vec<u32>> {
     Some(ks)
 }
 
-/// The handle of the type a call is dispatched on, whose callee's and arguments' types are the declarations `ks` (`sp.tagged_type`),
+/// The node of the type by which values of key `k` are looked up (`sp.key_node`).
+fn key_node(st: &[Node], k: Key) -> Option<Node>
+    ensures { result ≡ sp.key_node st.now k }
+{
+    match k {
+        Key::Decl(d) => Some(Node::Nominal(d)),
+        Key::Type(h) => {
+            if h == ANYTYPE {
+                return None;
+            }
+            let i = h as usize;
+            if i >= st.len() {
+                return None;
+            }
+            match &st[i] {
+                Node::Bottom => Some(Node::Nominal(TYPEOFBOTTOM)),
+                n => Some(Node::TypeEgal(type_kind(n), h)),
+            }
+        }
+    }
+}
+
+/// The handle of the type a call is dispatched on, whose callee's and arguments' keys are `ks` (`sp.tagged_type`),
 /// where the store has it and all its parts already.
-fn type_found(st: &[Node], ks: &[u32]) -> Option<u32>
+fn type_found(st: &[Node], ks: &[Key]) -> Option<u32>
     ensures { (ct : ℕ) → result ≡ Some ct → sp.tagged_type st.now ks.now ≡ (st.now, Some ct) }
 {
     let mut hs: Vec<u32> = Vec::new();
     for &k in ks {
-        match find(st, &Node::Nominal(k)) {
+        let n = key_node(st, k)?;
+        match find(st, &n) {
             Some(h) => {
                 if h >= 4294967296 {
                     return None;
@@ -221,14 +271,14 @@ fn type_found(st: &[Node], ks: &[u32]) -> Option<u32>
     }
 }
 
-/// The body that function `num`, named `own` (the value `fv`), enters on the values `vs`, as the machine's call finds it: where
+/// The body that the callee `fv`, of key `key` and named `own`, enters on the values `vs`, as the machine's call finds it: where
 /// dispatch runs one method, and none of the machine's checks on the way refuses it.
-fn pin(fv: &Value, num: u32, own: &[u8], vs: &[Value], m: &mut Machine) -> Option<Pin>
-    requires { fv.now ≡ bs.function num own.now }
+fn pin(fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine) -> Option<Pin>
+    requires { fv.now ≡ sp.callee key own.now }
     ensures same { m.new ≡ m.old }
     ensures {
-        (k : sp.Pin) → result ≡ Some k → (sp.Pin.num k ≡ num) × (sp.Pin.own k ≡ own.now) × (sp.tagged (sp.Pin.tags k) vs.now ≡ true)
-          × pin.Pins (spec.Machine.process m.old) (spec.frame_at m.old) (sp.Pin.num k) (sp.Pin.own k) (sp.Pin.tags k) (sp.Pin.body k)
+        (k : sp.Pin) → result ≡ Some k → (sp.Pin.key k ≡ key) × (sp.Pin.own k ≡ own.now) × (sp.tagged (sp.Pin.tags k) vs.now ≡ true)
+          × pin.Pins (spec.Machine.process m.old) (spec.frame_at m.old) (sp.Pin.key k) (sp.Pin.own k) (sp.Pin.tags k) (sp.Pin.body k)
     }
 {
     if made_value(store::seals_of(&m.process), fv) {
@@ -238,8 +288,8 @@ fn pin(fv: &Value, num: u32, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
     if !tagged(&tags, vs) {
         return None;
     }
-    let mut ks: Vec<u32> = Vec::new();
-    ks.push(num);
+    let mut ks: Vec<Key> = Vec::new();
+    ks.push(key);
     for &k in &tags {
         ks.push(k);
     }
@@ -264,18 +314,18 @@ fn pin(fv: &Value, num: u32, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
         return None;
     }
     let body = d.table[j].method as usize;
-    Some(Pin { num, own: own.to_vec(), tags, body })
+    Some(Pin { key, own: own.to_vec(), tags, body })
 }
 
-/// The body remembered for function `num`, named `own`, on the values `vs`.
-fn known(calls: &[Pin], num: u32, own: &[u8], vs: &[Value]) -> Option<usize>
+/// The body remembered for the callee of key `key`, named `own`, on the values `vs`.
+fn known(calls: &[Pin], key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
     ensures {
         (p : prs.Process) (w b : ℕ) → lem.Knowns p w calls.now → result ≡ Some b
-          → (ks : _) × pin.Pins p w num own.now ks b × (sp.tagged ks vs.now ≡ true)
+          → (ks : _) × pin.Pins p w key own.now ks b × (sp.tagged ks vs.now ≡ true)
     }
 {
     for k in calls {
-        if k.num == num {
+        if key_is(k.key, key) {
             if tagged(&k.tags, vs) {
                 if same_bytes(&k.own, own) {
                     return Some(k.body);
@@ -475,21 +525,32 @@ fn values_of(c: &Code, xs: &[Operand], m: &Machine, names: &mut Vec<Held>) -> Op
     Some(vs)
 }
 
-/// The entry to the method that the function value `fv` runs on `vs`, where it is one of the program's bodies `bs`.
+/// The entry to the method that `fv`, a function or a type with constructors, runs on `vs`, where it is one of the program's bodies `bs`.
 fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut Vec<Pin>) -> Option<Called>
     requires { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
     ensures same { m.new ≡ m.old }
     ensures kept { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
     ensures { (r : _) → result ≡ Some r → lem.Enters bs.now fv.now vs.now m.old r }
 {
-    let Value::Function(num, own) = fv else {
-        return None;
-    };
-    let num = *num;
-    let b = match known(calls, num, own, vs) {
+    match fv {
+        Value::Function(d, own) => entered_by(bs, fv, Key::Decl(*d), own, vs, m, calls),
+        Value::Type(TyRef::TyA(h), own) => entered_by(bs, fv, Key::Type(*h), own, vs, m, calls),
+        _ => None,
+    }
+}
+
+/// The same, for the callee `fv` of key `key`, named `own`.
+fn entered_by(bs: &[Code], fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine, calls: &mut Vec<Pin>) -> Option<Called>
+    requires is { fv.now ≡ sp.callee key own.now }
+    requires held { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
+    ensures same { m.new ≡ m.old }
+    ensures kept { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
+    ensures { (r : _) → result ≡ Some r → lem.Enters bs.now fv.now vs.now m.old r }
+{
+    let b = match known(calls, key, own, vs) {
         Some(b) => b,
         None => {
-            let k = pin(fv, num, own, vs, m)?;
+            let k = pin(fv, key, own, vs, m)?;
             let b = k.body;
             calls.push(k);
             b
@@ -576,6 +637,22 @@ fn is_local(d: &Dest) -> bool
     }
 }
 
+/// The value that `new` of a type and its fields' values makes, where it is an immutable struct's that the machine doesn't refuse:
+/// a mutable one's asks for a cell.
+fn made(vs: &[Value], m: &Machine) -> Option<Value>
+    ensures { (v : _) → result ≡ Some v → lem.Makes m.now vs.now v }
+{
+    let d = store::defs_of(&m.process);
+    let v = crate::define::new_of(&d.store, &d.decls, vs)?;
+    if crate::modules::bare_into(&m.process, &v) {
+        return None;
+    }
+    if crate::eval_ir::own_missing(store::seals_of(&m.process), &v) {
+        return None;
+    }
+    Some(v)
+}
+
 /// Statement `st` at `i`, made on the machine where a stretch makes it: its control; or none, and the machine as it was.
 fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, callers: &[Suspended], bodies: &Option<Vec<Code>>, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> Option<SControl>
     requires names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.old }
@@ -619,6 +696,12 @@ fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, caller
         }
         Stmt::Atom(x) => {
             let v = value_of(c, x, m, names)?;
+            put_value(i, v, m);
+            return Some(SControl::Plain(Control::Next));
+        }
+        Stmt::NewStruct(xs) => {
+            let vs = values_of(c, xs, m, names)?;
+            let v = made(&vs, m)?;
             put_value(i, v, m);
             return Some(SControl::Plain(Control::Next));
         }
