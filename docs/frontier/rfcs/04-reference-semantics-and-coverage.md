@@ -118,8 +118,9 @@ invisible to the comparison.
 [`Supp`][supp] says which statements the theorem covers; `⊥` stands for "not covered". Fifteen forms are `⊥` in it,
 most of them definitions. So are five kinds of call, a `try` with an `else` or a `finally`, a vector with an
 assignment inside, and a `using` or `import` inside another statement. A `try` with only a `catch` is covered since
-#3710, if its body declares nothing, makes no new binding, and ends or throws. On an older `main`, covering
-`abstract type` took 160 lines, because `reval` ran `eval_ir`'s own step. The others should share it too.
+#3710, if its body's own code declares nothing and it ends or throws. A method that it calls may make a new binding
+(#2813): then both evaluators refuse the catch (R1565, #3140). On an older `main`, covering `abstract type` took 160
+lines, because `reval` ran `eval_ir`'s own step. The others should share it too.
 
 ## Proofs about programs (was RFC 11)
 
