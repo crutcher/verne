@@ -14,13 +14,26 @@
 -- float's or a `Char`'s bits, or names a type that isn't primitive); on `Bool`s, the divisions and the signed
 -- comparisons, where compiled code (`true` as one bit, so -1) and C (eight bits) answer differently; and a
 -- division by zero or of signed `typemin` by -1, which rc1's C and compiled code leave to the hardware.
-from Prim.Native.Nat use ℕ, ◌-◌, ◌/◌, ◌^◌
-from native.Bool use eqb, leb
+--
+-- The conversions (layer 3) take a type first: `trunc_int` (36), `sext_int` (37), `zext_int` (38) and
+-- `uitofp` (39), with `sitofp` and `bitcast` of the float block (`convert`'s 4 and 5), and `fpiseq` (40).
+-- rc1's C measures a `Bool` as 8 bits (`cbits`) and compiled code as one, so a conversion whose answer
+-- that changes is refused (`cast_differs`, `sitofp` of a `Bool`); where both say a width is wrong, it is
+-- C's `ErrorException`. A target other than an integer type, `Float64` or `Char` is refused, as is a
+-- first argument that isn't a type.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs use Value, Outcome, ok, thrown, refused, error_exception, divide_error, bool, tuple, of_list, typed, of_typed
+from Rattle.base.specs use Value, Outcome, ok, thrown, refused, error_exception, divide_error, bool, tuple, of_list, typed, of_typed,
+  typ, ty_a, float, chr, ptr
+from Rattle.types.types use builtins-FLOAT64, builtins-CHAR
+from Rattle.core.specs.Numbers.F64 use to_bits, from_bits
+from RattleIeee.Float use Float, is_nan, binary64
+from RattleIeee.Round use round
+use Rattle.eval.specs.Parse as ps
 use Rattle.base.specs.Intrinsics as it
 use Rattle.eval.specs.Pointers as ptrs
 
@@ -93,12 +106,121 @@ two_words k x y =
   cond (leb k 17) (ok (bool (it.cmp_int (k - 10) x.0 x.2 y.2))) (
   cond (leb k 26) (ok (checked_pair k x y.2)) (ok (word_value x.0 x.1 (it.same_int (k - 21) x.0 x.2 y.2)))))))))))
 
--- Intrinsic `k` of two values.
-abbrev pub two : ℕ → Value → Value → Outcome
-two k a b = elim (typed a) [
+-- ---- The conversions (layer 3)
+
+-- The bits rc1's C gives an integer type: a `Bool` is a byte.
+abbrev pub cbits : ℕ → ℕ
+cbits w = cond (eqb w 1) 8 w
+
+-- A conversion's target: an integer type as kind 0, its width (1 for `Bool`) and signedness; `Float64`,
+-- kind 1, 64 bits; `Char`, kind 2, 32 bits; anything else, kind 3.
+abbrev pub target_of : ℕ → ℕ × ℕ × Bool
+target_of h = cond (eqb h builtins-FLOAT64) (1, 64, false) (cond (eqb h builtins-CHAR) (2, 32, false) (
+  cond (eqb (ps.int_width h).0 0) (3, 0, false) (0, (ps.int_width h).0, (ps.int_width h).1)))
+
+abbrev pub target : Value → ℕ × ℕ × Bool
+target (typ (ty_a h) n) = target_of h
+target other = (3, 0, false)
+
+-- Where rc1's C (a `Bool` of 8 bits) and compiled code (of one) answer `trunc_int` (`c` 0), `sext_int`
+-- (1) or `zext_int` (2) differently, to a width `wt` from `wx`: a byte cut to a `Bool`, a `Bool` sign
+-- extended to an integer, a `Bool` zero extended to a byte.
+abbrev pub cast_differs : ℕ → ℕ → ℕ → Bool
+cast_differs c wt wx = cond (eqb c 0) (eqb wt 1 && eqb wx 8) (
+  cond (eqb c 1) (eqb wx 1 && not (eqb wt 1)) (eqb wx 1 && eqb wt 8))
+
+-- Whether the widths fit the conversion: `trunc_int` narrows, the others widen, by C's bits.
+abbrev pub cast_fits : ℕ → ℕ → ℕ → Bool
+cast_fits c wt wx = cond (eqb c 0) (ltb (cbits wt) (cbits wx)) (ltb (cbits wx) (cbits wt))
+
+-- rc1's message where they don't.
+abbrev pub cast_message : ℕ → List ℕ
+cast_message c = cond (eqb c 0) (bytes "Trunc: output bitsize must be < input bitsize") (
+  cond (eqb c 1) (bytes "SExt: output bitsize must be > input bitsize") (bytes "ZExt: output bitsize must be > input bitsize"))
+
+-- The word converted: the low bits, the sign copied up, or the word as it is.
+abbrev pub cast_word : ℕ → ℕ → ℕ → ℕ → ℕ
+cast_word c wt wx a = cond (eqb c 0) (it.trunc_int wt a) (cond (eqb c 1) (it.sext_int wt wx a) a)
+
+-- `trunc_int`, `sext_int` or `zext_int` of an integer to an integer type, its width and signedness.
+abbrev pub cast_words : ℕ → ℕ → Bool → ℕ × Bool × ℕ → Outcome
+cast_words c wt st x =
+  cond (cast_differs c wt x.0) (thrown (refused 4564)) (
+  cond (not (cast_fits c wt x.0)) (thrown (error_exception (cast_message c))) (
+  ok (word_value wt st (cast_word c wt x.0 x.2))))
+
+-- `uitofp` (`c` 3) or `sitofp` (4) of an integer to `Float64`: the nearest float to the word read
+-- unsigned or signed, whatever the type's signedness. `sitofp` of a `Bool` is refused: C reads `true`
+-- as 1, compiled code as -1.
+abbrev pub itofp_neg : ℕ → ℕ × Bool × ℕ → Bool
+itofp_neg c x = eqb c 4 && it.is_neg x.0 x.2
+
+abbrev pub itofp_mag : ℕ → ℕ × Bool × ℕ → ℕ
+itofp_mag c x = cond (itofp_neg c x) (it.M x.0 - x.2) x.2
+
+abbrev pub itofp_words : ℕ → ℕ × Bool × ℕ → Outcome
+itofp_words c x = cond (eqb c 4 && eqb x.0 1) (thrown (refused 4564)) (
+  ok (float (round binary64 (itofp_neg c x) (itofp_mag c x) 1)))
+
+-- A primitive value's bits, as C's size and the word: an integer's (a `Bool` a byte, 0 or 1), a
+-- `Float64`'s, a `Char`'s.
+abbrev pub bits_of : Value → Option (ℕ × ℕ)
+bits_of (float x) = some (64, to_bits x)
+bits_of (chr c) = some (32, c)
+bits_of other = elim (typed other) [ | some x ↦ some (cbits x.0, x.2) | none ↦ none ]
+
+-- The value of a target's kind of a word as wide as it: a `Bool` keeps the low bit, as rc1's C does.
+abbrev pub of_bits_at : ℕ × ℕ × Bool → ℕ → Value
+of_bits_at t w = cond (eqb t.0 1) (float (from_bits w)) (cond (eqb t.0 2) (chr w) (
+  word_value t.1 t.2 (cond (eqb t.1 1) (w % 2) w)))
+
+-- `bitcast` to a target of a value's bits, which must be as many.
+abbrev pub bitcast_bits : ℕ × ℕ × Bool → ℕ × ℕ → Outcome
+bitcast_bits t b = cond (eqb b.0 (cbits t.1)) (ok (of_bits_at t b.1))
+  (thrown (error_exception (bytes "bitcast: argument bitsize does not match bitsize of target type")))
+
+-- Conversion `c` (`trunc_int` 0, `sext_int`, `zext_int`, `uitofp`, `sitofp`, `bitcast` 5) of a value to the
+-- type `t` names: of an integer, or for `bitcast` of any of `bits_of`'s.
+abbrev pub convert_to : ℕ → ℕ × ℕ × Bool → Value → Outcome
+convert_to c t v = cond (eqb c 5) (elim (bits_of v) [ | some b ↦ bitcast_bits t b | none ↦ thrown (refused 4562) ]) (
+  elim (typed v) [
+    | some x ↦ cond (leb c 2) (cast_words c t.1 t.2 x) (itofp_words c x)
+    | none ↦ thrown (refused 4562) ])
+
+-- Whether conversion `c` can make a value of a target's kind: an integer type for `trunc_int`, `sext_int`
+-- and `zext_int`, `Float64` for `uitofp` and `sitofp`, any of the three for `bitcast`.
+abbrev pub target_takes : ℕ → ℕ → Bool
+target_takes c k = cond (leb c 2) (eqb k 0) (cond (leb c 4) (eqb k 1) (leb k 2))
+
+abbrev pub convert : ℕ → Value → Value → Outcome
+convert c t v = cond (target_takes c (target t).0) (convert_to c (target t) v) (thrown (refused 4565))
+
+-- Conversion `c` of a value: `bitcast(T, p)` of a pointer is its integer (`Pointers.cast_from`, #3380), and
+-- `sitofp` takes none.
+abbrev pub convert_from : ℕ → Value → Value → Outcome
+convert_from c t (ptr d x q m) = cond (eqb c 5) (ptrs.cast_from t (ptr d x q m)) (thrown (refused 4824))
+convert_from c t v = convert c t v
+
+-- Conversion `c` of its arguments, two (`intrinsic` has checked).
+abbrev pub convert_args : ℕ → List Value → Outcome
+convert_args c (t ∷ v ∷ []) = convert_from c t v
+convert_args c other = thrown (refused 4563)
+
+-- `fpiseq` of two `Float64`s: both NaN, or the same bits (so `0.0` and `-0.0` differ).
+abbrev pub fpiseq : Value → Value → Outcome
+fpiseq (float x) (float y) = ok (bool ((is_nan x && is_nan y) || eqb (to_bits x) (to_bits y)))
+fpiseq a b = thrown (refused 4562)
+
+-- Intrinsic `k` (to 30, and `flipsign_int`, 35) of two values.
+abbrev pub two_ints : ℕ → Value → Value → Outcome
+two_ints k a b = elim (typed a) [
   | some x ↦ elim (typed b) [ | some y ↦ two_words k x y | none ↦ thrown (refused 4562) ]
   | none ↦ thrown (refused 4562)
 ]
+
+-- Intrinsic `k` of two values.
+abbrev pub two : ℕ → Value → Value → Outcome
+two k a b = cond (leb 36 k) (cond (eqb k 40) (fpiseq a b) (convert (k - 36) a b)) (two_ints k a b)
 
 -- `neg_int` (16) or `not_int` (17) of a value.
 abbrev pub one : ℕ → Value → Outcome
@@ -116,4 +238,4 @@ call_args k other = thrown (refused 4563)
 -- Intrinsics 22 + 33 and 22 + 34 are `add_ptr` and `sub_ptr` (#3380 K3, `Pointers.arith`); 31 and 32,
 -- `pointerref` and `pointerset`, are process operations that never come here. Intrinsic 22 + 35 is `flipsign_int`.
 abbrev pub call : ℕ → List Value → Outcome
-call k vs = cond (leb k 30 || eqb k 35) (call_args k vs) (cond (eqb k 33 || eqb k 34) (ptrs.arith_args (eqb k 34) vs) (thrown (refused 4563)))
+call k vs = cond (leb k 30 || (leb 35 k && leb k 40)) (call_args k vs) (cond (eqb k 33 || eqb k 34) (ptrs.arith_args (eqb k 34) vs) (thrown (refused 4563)))

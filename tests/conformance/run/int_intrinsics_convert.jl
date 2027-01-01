@@ -1,0 +1,33 @@
+# Core.Intrinsics' conversions by their paths (#2733, layer 3), on every integer type: `trunc_int` keeps the
+# low bits, `sext_int` copies the sign up, `zext_int` keeps the word; `uitofp` and `sitofp` read the word
+# unsigned or signed and round to the nearest `Float64`; `bitcast` keeps the bits among integers, `Bool`,
+# `Float64` and `Char`; `fpiseq` is the same bits, or both NaN. Called inside functions and at top level.
+trunc8(x) = (Core.Intrinsics.trunc_int(Int8, x), Core.Intrinsics.trunc_int(UInt8, x))
+sext(x) = (Core.Intrinsics.sext_int(Int64, x), Core.Intrinsics.sext_int(UInt128, x), Core.Intrinsics.sext_int(Int128, x))
+zext(x) = (Core.Intrinsics.zext_int(UInt64, x), Core.Intrinsics.zext_int(Int128, x))
+tofloat(x) = (Core.Intrinsics.uitofp(Float64, x), Core.Intrinsics.sitofp(Float64, x))
+iseq(a, b) = Core.Intrinsics.fpiseq(a, b)
+
+println(trunc8(Int16(-200)))
+println(trunc8(typemax(UInt128)))
+println(trunc8(Int64(0x1234)))
+println(Core.Intrinsics.trunc_int(Bool, Int32(3)), " ", Core.Intrinsics.trunc_int(Bool, UInt16(2)))
+println(Core.Intrinsics.trunc_int(UInt32, typemin(Int128) + 5))
+println(sext(Int8(-3)))
+println(sext(Int32(7)))
+println(sext(UInt8(0x80)))
+println(zext(Int8(-3)))
+println(zext(Int32(-1)))
+println(Core.Intrinsics.zext_int(UInt16, true), " ", Core.Intrinsics.zext_int(Int64, false))
+println(tofloat(Int8(-1)))
+println(tofloat(typemax(UInt64)))
+println(tofloat(typemin(Int128)))
+println(tofloat(typemax(UInt128)))
+println(tofloat(Int64(9007199254740993)))
+println(tofloat(UInt16(40000)))
+println(Core.Intrinsics.uitofp(Float64, true), " ", Core.Intrinsics.sitofp(Float64, -5))
+println(Core.Intrinsics.bitcast(UInt64, -1), " ", Core.Intrinsics.bitcast(Int8, 0xff))
+println(Core.Intrinsics.bitcast(Int64, 1.5), " ", Core.Intrinsics.bitcast(Float64, 0x4008000000000000))
+println(repr(Core.Intrinsics.bitcast(Char, 0x61000000)), " ", Core.Intrinsics.bitcast(UInt32, 'a'))
+println(Core.Intrinsics.bitcast(Bool, 0x03), " ", Core.Intrinsics.bitcast(Bool, Int8(2)), " ", Core.Intrinsics.bitcast(UInt8, true))
+println(iseq(NaN, -NaN), " ", iseq(0.0, -0.0), " ", iseq(2.5, 2.5), " ", iseq(1.0, 2.0))

@@ -180,6 +180,7 @@ entries on record, probed on the reference profile:
 | `reinterpret(UInt64, ceil_llvm(x))`, `x` a signalling NaN | `0x7ff4000000000000` | `0x7ffc000000000000` (quieted) |
 | `reinterpret(UInt64, fma_float(1.0, 1.0, x))`, the same `x` | `0x7ff4000000000000` | `0x7ffc000000000000` |
 | `muladd_float(0.1, 10.0, -1.0)` | `0.0` (unfused) | `5.551115123125783e-17` (fused) |
+| `reinterpret(UInt64, min_float(-1.0, NaN))`, and `max_float` of a positive operand and a NaN whose sign is set | `0x7ff8000000000000` (the NaN as it is) | `0xfff8000000000000` (the first operand's sign) |
 
 NaN payloads are bits, printed as integers, so the float relation doesn't reach them; and a `muladd`
 whose result cancels is not a few roundings off. An unfused `muladd` that doesn't cancel is within the
