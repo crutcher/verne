@@ -51,7 +51,7 @@ function answers()
             of(f, law, wide="false") = "L.expect ($f) $n $a $wide (cells $n (mapped ($law) $a))"
             calls = Any[
                 ("reverse", reverse, "answer (R.input $n $a) $n (R.out $n $a)"),
-                ("collect", collect, "C.resultAt $n $a (cells $n $a)"),
+                ("collect", collect, "C.result $n $a"),
                 ("copy", copy, "answer (M.input $n $a) $n $a"),
                 ("diff", diff, "D.answer $n $a"),
                 ("identity", x -> map(identity, x), of("B.id", "S.same")),
