@@ -15,7 +15,7 @@ test("a pin claims the lines below it, to the next pin or the end, its trailing 
     ["base/x.jl", 2, 4, 2, ["function f(x)", "    x", "end"]],
     ["base/y.jl", 1, 1, 7, ["a"]],
   ]);
-  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B` or `#@ base/FILE.jl:A-B expanded`, not `#@ base/x.jl:4`"]);
+  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B`, or that and `expanded` or `made L`, not `#@ base/x.jl:4`"]);
   expect(blocks("p.jl", "#@ base/x.jl:4-2\n").problems).toEqual(["p.jl:1: the lines 4-2 are no range"]);
 });
 
@@ -102,7 +102,7 @@ test("the prelude's own pins are its blocks', and each file is under the limit",
     p.line,
     bytes.subarray(p.start, bytes.indexOf(10, p.start)).toString(),
   ]);
-  expect(got).toEqual(all.map((b) => [b.rc1, b.from, b.lines[0]!]));
+  expect(got).toEqual(all.map((b) => [b.rc1, b.made?.line ?? b.from, b.lines[0]!]));
 });
 
 test("Base.Sys's files run after Base's, from SYS_FROM on, their constants SYS_'s (#3152)", () => {

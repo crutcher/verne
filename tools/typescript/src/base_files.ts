@@ -29,7 +29,7 @@ export const FILES = [
   "namedtuple.jl", "anyall.jl", "ordering.jl", "char.jl", "strings/basic.jl", "hashing.jl", "div.jl", "twiceprecision.jl", "complex.jl",
   "rational.jl", "reduce.jl", "some.jl", "missing.jl", "intfuncs.jl", "floatfuncs.jl", "math.jl", "special/exp.jl",
   "special/hyperbolic.jl", "special/trig.jl", "special/rem_pio2.jl", "special/log.jl", "fastmath.jl", "combinatorics.jl", "irrationals.jl",
-  "mathconstants.jl",
+  "mathconstants.jl", "deprecated.jl",
 ];
 
 /** Statements that define nothing a program could call: names made public, modules made known, docstrings. */
