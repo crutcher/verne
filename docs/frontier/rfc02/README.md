@@ -58,6 +58,16 @@ That took 40 s. Julia ran both functions, the script made an image of them, and 
 
 ## The folders
 
+Every folder with proofs has its own check. This runs them all and names what fails, with the time and the first message of each:
+
+```bash
+RATTLE=... ANTT=... EVAL_WORK=... bun check-folders.ts --cores 6 --out OUT      # all, about an hour
+bun check-folders.ts float-sum index                                          # only these
+```
+
+Run it after a change of `definition/`: a proof about one program rests on how the definition makes each step, also on what it puts on the heap.
+A folder that needs an input that isn't here is listed as missing, not as right.
+
 | Folder | What it is | How sure |
 |---|---|---|
 | [definition](definition/ARCHITECTURE.md) | Julia without `Base`: a state of plain data, one move for one statement, and a table of primitives | with the guard against [omitted methods](definition/README.md#checking-a-method-choice) 660 of 1,163 programs match Julia, 223 stop, 277 have no image and three differ. Without it 731 matched ([that count](yardstick/LOG.md#the-joined-rules-on-the-same-1163-inputs)). Its [log](definition/LOG.md) has the tests that it was made with |

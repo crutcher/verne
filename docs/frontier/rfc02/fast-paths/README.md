@@ -2,21 +2,21 @@
 
 Verne's `main` computes some `Int64` operations with hand-written code. For 13 functions this folder proves that it agrees with Julia 1.14.0-rc1's own code on all inputs, with powers limited to the literal exponents -2 to 3. The one gap: Verne gives no answer for a literal exponent below -2.
 
-| Function | Proved statement · function type ID / moves | Hand | Script |
+| Function | Proved statement · moves | Hand | Script |
 |---|---|---:|---:|
-| `mod` | `Division.modulo` 113 / 62 | 106 | 7 |
-| `rem` | `Division.remainder` 114 / 4 | 26 | 7 |
-| `div` | `Division.div` 176 / 4 | 44 | 7 |
-| `fld` | `Division.fld` 179 / 579 | 95 | 7 |
-| `cld` | `Division.cld` 189 / 235 | 98 | 7 |
-| `<=` | `Le.le` 135 / 4 | 20 | 0 |
-| `!=` | `Ne.ne` 119 / 12 | 19 | 0 |
-| `<<` | `Shifts.shl` 161 / 228 | 0 | 15 |
-| `>>` | `Shifts.sshr` 156 / 228 | 0 | 15 |
-| `>>>` | `Shifts.ushr` 201 / 228 | 0 | 15 |
-| `x^0, x^1, x^2, x^3` | `Powers` 219 / 22, 221 / 11, 210 / 15, 223 / 31 | 65 | 0 |
-| `x^-1, x^-2` | `Inverse` 226 / 52, 231 / 57 | 74 | 0 |
-| `string(x)` | `String.string` 114 / some finite n | 430 | 1333 |
+| `mod` | `Division.modulo` · 62 | 106 | 7 |
+| `rem` | `Division.remainder` · 4 | 26 | 7 |
+| `div` | `Division.div` · 4 | 44 | 7 |
+| `fld` | `Division.fld` · 579 | 95 | 7 |
+| `cld` | `Division.cld` · 235 | 98 | 7 |
+| `<=` | `Le.le` · 4 | 20 | 0 |
+| `!=` | `Ne.ne` · 12 | 19 | 0 |
+| `<<` | `Shifts.shl` · 228 | 0 | 15 |
+| `>>` | `Shifts.sshr` · 228 | 0 | 15 |
+| `>>>` | `Shifts.ushr` · 228 | 0 | 15 |
+| `x^0, x^1, x^2, x^3` | `Powers` · 22, 11, 15, 31 | 65 | 0 |
+| `x^-1, x^-2` | `Inverse` · 52, 57 | 74 | 0 |
+| `string(x)` | `String.string` · some finite n | 430 | 1333 |
 | Shared | Setup, guards, rounding, counts, headers | 340 | 28 |
 
 ## What agrees
@@ -24,8 +24,8 @@ Verne's `main` computes some `Int64` operations with hand-written code. For 13 f
 Proofs are in [Common](src/Common.antt), [Named](src/Named.antt) and the modules in the table. For `mod` the two statements are
 
 ```antt
-Division.modulo : Pair 113 62 (named_op "mod")
-Modulo.modulo   : Pair 113 62 h.modulo
+Division.modulo : Pair mod_id 62 (named_op "mod")
+Modulo.modulo   : Pair mod_id 62 h.modulo
 ```
 
 Here `h` is the imported `Rattle.base.specs.Int64`. Expand `Pair f n (named_op name)` as follows.
@@ -58,7 +58,7 @@ It printed `0.125`. `Powers.minus_three` proves that Verne yields `thrown unsupp
 
 ## Reproduce from an empty work folder
 
-The image hashes below match the exporter at `273dba3b1`. **With today's exporter both fail, and `check.sh` stops there, before it checks a proof.** The images name its own function `detours`. Today's exporter leaves that function out, so the entries after it have other numbers. To repeat the check, take `definition/tools` from `273dba3b1`. On a fresh checkout, [check the definition](../definition/README.md) first to write its project file for `moves.ts`.
+The hashes in [image.sha256](image.sha256) belong to the images that the exporter here makes today. The exporter numbers functions and objects in the order in which it meets them, so a change of the exporter can change the images. Then `check.sh` stops and says so. The proofs take the numbers from [Ids](src/Ids.antt), which `generate.ts` writes: run the commands below, and if nothing fails, store the new hashes. On a fresh checkout, [check the definition](../definition/README.md) first to write its project file for `moves.ts`.
 
 Use an absolute `EVAL_WORK` directory outside the checkout. Set `JULIA`, `ANTT` or `RATTLE` to override the shell scripts' defaults. Run `./image.sh` again if you have older exports, which contain checkout paths.
 
@@ -71,7 +71,7 @@ nice -n 19 ./check.sh --no-cache src
 wc -l src/*.antt *.ts
 ```
 
-When this was written we ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,819 declarations in 30 modules, zero with holes, and elaborated all 401 dependency modules.
+On 1 January 2027 AnTT accepted 2,966 declarations in 31 modules, zero with holes. We made the images once, in one checkout.
 
 Sample calls collect methods. The proofs use the images, never the lists of expected sample answers ([image.sh](image.sh#L4), `../definition/tools/export.jl:1229–1287` and [check.sh](check.sh#L7)). In each image Julia includes the checkout path in two comments about `detours`. `image.sh` makes just these paths relative, keeping the file and line. `check.sh` verifies the full files before building a fresh AnTT project.
 
