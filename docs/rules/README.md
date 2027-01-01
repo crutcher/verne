@@ -24,12 +24,12 @@ since 1.10" for 1.10.11, 1.11.9, 1.12.6, 1.13.5 and both release candidates. Aft
 | [Assignment](assignment.md) | 4 | 0 | 4 | 2 | 4 of 10 |
 | [Loops, closures and cleanup](control.md) | 7 | 0 | 2 | 1 | 8 of 10 |
 | [Numbers](numbers.md) | 8 | 3 | 4 | 0 | 10 of 15 |
-| [Types and dispatch](types.md) | 4 | 1 | 5 | 0 | 4 of 10 |
+| [Types and dispatch](types.md) | 4 | 1 | 5 | 0 | 5 of 10 |
 | [Parsing and strings](parsing.md) | 8 | 1 | 4 | 0 | 10 of 13 |
 | [Collections and reductions](collections.md) | 1 | 0 | 7 | 0 | 1 of 8 |
-| All | 42 | 7 | 28 | 6 | 50 of 83 |
+| All | 42 | 7 | 28 | 6 | 51 of 83 |
 
-Verne answers 50 of the 83 programs, and refuses the other 33: it stops with "not supported by verne
+Verne answers 51 of the 83 programs, and refuses the other 32: it stops with "not supported by verne
 yet" and gives no answer. Each program is a conformance test
 ([answered](../../tests/conformance/run), [refused](../../tests/conformance/unsupported), named `rule_*`).
 
