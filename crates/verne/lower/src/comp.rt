@@ -46,6 +46,82 @@ fn name(sp: Span, x: &[u8]) -> Expr {
     Expr::Sym(x.to_vec(), sp)
 }
 
+/// Whether `f` is `@default_eltype` before its argument.
+fn is_default(f: &Expr) -> bool {
+    let Expr::App(p) = f else { return false };
+    let Expr::Sym(t, _) = &p.1 else { return false };
+    let Expr::Head(h, _) = &p.0 else { return false };
+    same_head(*h, Head::Macrocall) & same(t, b"@default_eltype")
+}
+
+/// What the first `@default_eltype x` of `e` is given.
+fn defaulted(e: &Expr) -> Option<Expr> {
+    let Expr::App(p) = e else { return None };
+    if is_default(&p.0) {
+        return Some(copy_expr(&p.1));
+    }
+    match defaulted(&p.0) {
+        Some(x) => Some(x),
+        None => defaulted(&p.1),
+    }
+}
+
+/// `v`, and a refusal where it is empty and the element type isn't known.
+fn collected(sp: Span, v: Expr) -> Expr {
+    let core = Expr::Quoted(Box::new(name(sp, b"_unheld_body")));
+    let dot = token(sp, TokenKind::Dot, two(name(sp, b"Core"), core));
+    let refused = Expr::App(Box::new((Expr::Head(Head::Call, sp), dot)));
+    let r = name(sp, b"#all");
+    let none = call(sp, b"isempty", one(name(sp, b"#all")));
+    let asked = token(sp, TokenKind::KwIf, three(none, refused, name(sp, b"#all")));
+    let known = token(sp, TokenKind::KwIf, three(name(sp, b"#known"), r, asked));
+    fold(Expr::Head(Head::Block, sp), two(token(sp, TokenKind::Eq, two(name(sp, b"#all"), v)), known))
+}
+
+/// `e` with `@default_eltype x` as `x`'s own function where that is a type, and `Any` otherwise; what it returns, `collected`.
+fn known_or_any(e: Expr) -> Expr {
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            if is_default(&f) {
+                let sp = crate::place(&a);
+                let field = call(sp, b"getfield", two(a, Expr::Quoted(Box::new(name(sp, b"f")))));
+                return token(sp, TokenKind::KwIf, three(name(sp, b"#known"), field, name(sp, b"Any")));
+            }
+            if let Expr::Head(h, sp) = &f {
+                if same_head(*h, Head::Token(TokenKind::KwReturn)) {
+                    let sp = *sp;
+                    return Expr::App(Box::new((f, collected(sp, known_or_any(a)))));
+                }
+            }
+            Expr::App(Box::new((known_or_any(f), known_or_any(a))))
+        }
+        other => other,
+    }
+}
+
+fn three(a: Expr, b: Expr, c: Expr) -> Vec<Expr> {
+    let mut v: Vec<Expr> = Vec::new();
+    v.push(c);
+    v.push(b);
+    v.push(a);
+    v
+}
+
+/// The body of a method of Base's that calls `@default_eltype x` (`array.jl`): what inference says of the elements
+/// that `x` gives. Base uses it for an empty result alone: otherwise the first element's type decides, and the
+/// answer only bounds the result's. So Verne goes on with `Any`, and refuses an empty result. None where the body
+/// doesn't call it.
+pub fn default_eltype(body: &Expr) -> Option<Expr> {
+    let Some(x) = defaulted(body) else { return None };
+    let sp = crate::place(body);
+    let made = call(sp, b"isa", two(copy_expr(&x), base(sp, b"Generator")));
+    let field = call(sp, b"getfield", two(x, Expr::Quoted(Box::new(name(sp, b"f")))));
+    let typed = call(sp, b"isa", two(field, name(sp, b"DataType")));
+    let known = token(sp, TokenKind::Eq, two(name(sp, b"#known"), token(sp, TokenKind::AmpAmp, two(made, typed))));
+    Some(fold(Expr::Head(Head::Block, sp), two(known, collected(sp, known_or_any(copy_expr(body))))))
+}
+
 /// Whether a `return` stands anywhere in `e`; Julia refuses one in a generator's body.
 fn returns(e: &Expr) -> bool {
     match e {

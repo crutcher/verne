@@ -10,7 +10,7 @@ use dispatch::{new_cache, Entry, Range};
 use types::gcount::COUNTED;
 use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_PTR, TYPENAME_REF, TYPENAME_UNITRANGE, TYPENAME_VAL, CHAR, UNION};
 use types::gnodes::{closed_id, free_id, is_all, open_ref};
-use types::gsettle::{apply_g, apply_tuple_g, name_apart, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
+use types::gsettle::{apply_g, apply_tuple_g, name_apart, subst_below, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
 use types::nodes::{is_any, is_bottom};
 use types::subtype::is_subtype;
 use types::gshow::{closed_any, run_of, show_open};
@@ -151,7 +151,7 @@ fn writes_at(f: usize, store: &[Node], dl: &[Decl], nm: &[TypeName], g: &[GNode]
                 false
             }
         }
-        GNode::All(_, l, u, b) => writes_at(e, store, dl, nm, g, tv, *l) && (writes_at(e, store, dl, nm, g, tv, *u) && writes_at(e, store, dl, nm, g, tv, *b)),
+        GNode::All(_, l, u, b) => !types::gshow::unsure(nm, g, h) && writes_at(e, store, dl, nm, g, tv, *l) && (writes_at(e, store, dl, nm, g, tv, *u) && writes_at(e, store, dl, nm, g, tv, *b)),
         GNode::GUnion(xs) => writes_list(e, store, dl, nm, g, tv, xs) && (writes_members(store, g, nm, xs) && !any_within(store, dl, g, xs) && same_order(nm, store, dl, g, xs)),
         GNode::GTuple(xs) => writes_list(e, store, dl, nm, g, tv, xs),
         GNode::GVararg(xs, t) => writes_list(e, store, dl, nm, g, tv, xs) && writes_at(e, store, dl, nm, g, tv, *t),
@@ -1764,7 +1764,7 @@ fn partial_builtin(h: u32, w: u32, pre: &[Param], post: &[Param], args: &[Value]
     let Some(xs) = gargs_of(args, &mut ds.g) else {
         return Outcome::Thrown(Exception::Refused(3050));
     };
-    match rest_wrapped(h, xs.len(), xs, w, pre, post, ds) {
+    match rest_wrapped(h, xs.len(), xs.len(), xs, w, pre, post, ds) {
         Some(r) => open_value(r, ds),
         None => Outcome::Thrown(Exception::Refused(3054)),
     }
@@ -1783,50 +1783,66 @@ fn partial_struct(h: u32, k: usize, args: &[Value], ds: &mut Defs) -> Outcome {
     types::templates::box_values(&mut ds.store, &mut ds.decls, &stage_values(args));
     let none: Vec<Param> = Vec::new();
     let more: Vec<Param> = Vec::new();
-    match rest_wrapped(h, xs.len(), xs, w, &none, &more, ds) {
+    match rest_wrapped(h, xs.len(), xs.len(), xs, w, &none, &more, ds) {
         Some(r) => open_value(r, ds),
         None => Outcome::Thrown(Exception::Refused(3056)),
     }
 }
 
+/// Bound `b` of a binder that stands under the binders of the first `j` of `xs` and under `e` more, with those
+/// arguments put in (`pm.bound_in`): itself where it names none; none where a value would be put in.
+fn bound_in(xs: &[GArg], j: usize, e: usize, b: u32, ds: &mut Defs) -> Option<u32> {
+    if (j == 0) | (j > xs.len()) | types::gstore::scoped(&ds.g, b, 0) {
+        return Some(b);
+    }
+    let GArg::GTy(x) = &xs[j - 1] else { return None };
+    let supers = head_supers();
+    let c = subst_below(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, *x, b, e)?;
+    bound_in(xs, j - 1, e, c, ds)
+}
+
 /// Whether the argument that is `k`th from the end is decided within the bounds `l` and `u` (`pm.arg_within`): a value
 /// only within `Union{}` and `Any`.
-fn arg_within(xs: &[GArg], k: usize, l: u32, u: u32, ds: &Defs) -> bool {
+fn arg_within(xs: &[GArg], k: usize, l: u32, u: u32, ds: &mut Defs) -> bool {
     if k > xs.len() {
         return false;
     }
-    match &xs[xs.len() - k] {
-        GArg::GTy(x) => bound_ok(&ds.store, &ds.decls, &ds.g, l, u, *x),
+    let j = xs.len() - k;
+    let Some(l) = bound_in(xs, j, 0, l, ds) else { return false };
+    let Some(u) = bound_in(xs, j, 0, u, ds) else { return false };
+    match &xs[j] {
+        GArg::GTy(x) => bound_fits(&mut ds.store, &ds.decls, &mut ds.g, l, u, *x),
         _ => bounds_free(&ds.store, &ds.g, l, u),
     }
 }
 
 /// `W{xs…}` under the binders of the wrapper `h` after its first `k` (`pm.rest_wrapped`): none where an argument isn't
-/// decided within its binder's bounds, or where a binder that is left has bounds that name another.
-fn rest_wrapped(h: u32, k: usize, xs: Vec<GArg>, w: u32, pre: &[Param], post: &[Param], ds: &mut Defs) -> Option<u32> {
+/// decided within its binder's bounds, or where a bound that is left names a value's parameter. `n` arguments are
+/// given, the ones after them in `xs` are the variables left.
+fn rest_wrapped(h: u32, k: usize, n: usize, xs: Vec<GArg>, w: u32, pre: &[Param], post: &[Param], ds: &mut Defs) -> Option<u32> {
     let i = h as usize;
     if i >= ds.g.len() {
         return None;
     }
-    let (n, l, u, b) = match &ds.g[i] {
-        GNode::All(n, l, u, b) => (n.to_vec(), *l, *u, *b),
+    let (name, l, u, b) = match &ds.g[i] {
+        GNode::All(m, l, u, b) => (m.to_vec(), *l, *u, *b),
         _ => return types::gstore::put_g(&mut ds.g, GNode::App(w, gfix(pre, xs, post))),
     };
     if k > 0 {
         if !arg_within(&xs, k, l, u, ds) {
             return None;
         }
-        return rest_wrapped(b, k - 1, xs, w, pre, post, ds);
+        return rest_wrapped(b, k - 1, n, xs, w, pre, post, ds);
     }
-    if closed_id(&ds.g, l).is_none() | closed_id(&ds.g, u).is_none() {
-        return None;
-    }
+    let e = xs.len().saturating_sub(n);
+    let l = bound_in(&xs, n, e, l, ds)?;
+    let u = bound_in(&xs, n, e, u, ds)?;
     let left = binders(ds.g.len(), &ds.g, b);
     let v = types::gstore::put_g(&mut ds.g, GNode::BVar(left as u32))?;
     let mut more = xs;
     more.push(GArg::GTy(v));
-    let body = rest_wrapped(b, 0, more, w, pre, post, ds)?;
-    types::gstore::put_g(&mut ds.g, GNode::All(n, l, u, body))
+    let body = rest_wrapped(b, 0, n, more, w, pre, post, ds)?;
+    types::gstore::put_g(&mut ds.g, GNode::All(name, l, u, body))
 }
 
 /// How many binders open type `h` starts with (`pm.binders`, #2061), followed at most `f` deep.
@@ -2024,6 +2040,25 @@ fn bound_ok(store: &[Node], decls: &[Decl], g: &[GNode], l: u32, u: u32, x: u32)
     is_subtype(store, decls, a, c) & is_subtype(store, decls, c, b)
 }
 
+/// Whether the binder's value `x` is within its bounds `l` and `u` (`pm.bound_fits`): as `bound_ok`; a type with a free
+/// variable always, as Julia's `within_typevar` has it; else by `<:` of open types.
+fn bound_fits(store: &mut Vec<Node>, decls: &[Decl], g: &mut Vec<GNode>, l: u32, u: u32, x: u32) -> bool {
+    if bound_ok(store, decls, g, l, u, x) || !types::gstore::no_free(g, x) {
+        return true;
+    }
+    if !types::gstore::scoped(g, x, 0) || !types::gstore::scoped(g, l, 0) || !types::gstore::scoped(g, u, 0) {
+        return false;
+    }
+    match types::grefute::sub_open(store, decls, g, x, u) {
+        types::gsets::Verdict::Yes(_) => {}
+        _ => return false,
+    }
+    match types::grefute::sub_open(store, decls, g, l, x) {
+        types::gsets::Verdict::Yes(_) => true,
+        _ => false,
+    }
+}
+
 /// Each handle of `xs` in turn the value of the outermost binder at `cur` (`pm.inst_each`), as
 /// `jl_instantiate_unionall` (`subst_g`): none where there is no binder left, a value isn't decided
 /// within its bounds, or the substitution declines.
@@ -2032,7 +2067,7 @@ fn inst_each(tv: &[(Vec<u8>, u32, u32)], xs: &[u32], cur: u32, store: &mut Vec<N
 {
     let Some((x, rest)) = xs.split_first() else { return Some(cur) };
     let Some((l, u, b)) = all_parts(g, cur) else { return None };
-    if !bound_ok(store, decls, g, l, u, *x) {
+    if !bound_fits(store, decls, g, l, u, *x) {
         return None;
     }
     let supers = head_supers();

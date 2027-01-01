@@ -11,7 +11,7 @@
 //! bare variables (#1590, `gunion_order`).
 
 use crate::gcount::COUNTED;
-use crate::gstore::{GArg, GNode, avoids, copy_arg, free_of, same_garg, same_gnode};
+use crate::gstore::{GArg, GNode, scoped, avoids, copy_arg, free_of, same_garg, same_gnode};
 use crate::gnodes::{closed_id, free_id, is_all};
 use crate::nodes::{is_any, is_bottom};
 use crate::instances::{same_bits, same_syms};
@@ -754,10 +754,78 @@ fn own_bounds(store: &[Node], g: &[GNode], lb: u32, ub: u32, b: (bool, u32, u32)
     ensures { result ≡ sh.own_bounds store.now g.now lb ub b }
 {
     if b.0 {
-        same_shape(g.len(), g, lb, b.1) && same_shape(g.len(), g, ub, b.2)
+        scoped(g, b.1, 0) && scoped(g, b.2, 0) && same_shape(g.len(), g, lb, b.1) && same_shape(g.len(), g, ub, b.2)
     } else {
         bound_is(store, g, lb, b.1) & bound_is(store, g, ub, b.2)
     }
+}
+
+/// Whether the binders `ws` around an instance of type name `w` with the parameters `xs` are its wrapper's, names
+/// aside (`sh.whole`): Julia makes one type of the two, so the name alone is printed.
+fn whole(nm: &[TypeName], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], w: u32, xs: &[GArg]) -> bool {
+    let k = w as usize;
+    if k < TYPENAME_COUNT || ws.len() != xs.len() || ws.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() && i < ws.len() {
+        let Some(b) = held_bounds(nm, k - TYPENAME_COUNT, i) else { return false };
+        let Some(q) = arg_pos(g, ws.len(), &xs[i]) else { return false };
+        if q != i || !same_shape(g.len(), g, ws[i].1, b.1) || !same_shape(g.len(), g, ws[i].2, b.2) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether the variable at parameter `j` may be the wrapper's own (`sh.maybe_own`): a binder of `ws` with its bounds.
+fn maybe_own(nm: &[TypeName], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], k: usize, xs: &[GArg], j: usize) -> bool {
+    if j >= xs.len() {
+        return false;
+    }
+    let Some(b) = held_bounds(nm, k, j) else { return false };
+    let Some(q) = arg_pos(g, ws.len(), &xs[j]) else { return false };
+    q < ws.len() && same_shape(g.len(), g, ws[q].1, b.1) && same_shape(g.len(), g, ws[q].2, b.2)
+}
+
+/// Whether a run of binders at `h` leaves open how Julia prints it (`sh.unsure`, #2061): a parameter whose own bound names
+/// another (`C<:B`), where both may be the wrapper's own variables (`X{Int}`, printed without `C`) or a program's
+/// (`X{Int, B, C} where {B, C<:B}`). The type is the same, its text isn't.
+pub fn unsure(nm: &[TypeName], g: &[GNode], h: u32) -> bool {
+    let none: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+    let pb = peel(g, &none, h);
+    let i = pb.1 as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let GNode::App(w, xs) = &g[i] else { return false };
+    let k = *w as usize;
+    if k < TYPENAME_COUNT || *w == COUNTED || whole(nm, g, &pb.0, *w, xs) {
+        return false;
+    }
+    let k = k - TYPENAME_COUNT;
+    let mut i: usize = 1;
+    while i < xs.len() {
+        if let Some(b) = held_bounds(nm, k, i) {
+            if (!scoped(g, b.1, 0) || !scoped(g, b.2, 0)) && maybe_own(nm, g, &pb.0, k, xs, i) {
+                // Sure only where a parameter that the bound names isn't the wrapper's own.
+                let mut j: usize = 0;
+                let mut all = true;
+                while j < i {
+                    if (!avoids(g, b.1, i - 1 - j) || !avoids(g, b.2, i - 1 - j)) && !maybe_own(nm, g, &pb.0, k, xs, j) {
+                        all = false;
+                    }
+                    j += 1;
+                }
+                if all {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Whether binder `v` has the bounds of the wrapper's own parameter (`sh.egal_var`).
@@ -1254,6 +1322,10 @@ fn run_g(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv
             }
             None => {
                 let name = typename_shown(nm, *w as usize);
+                if whole(nm, g, ws, *w, xs) {
+                    out.extend_from_slice(&name);
+                    return;
+                }
                 let fs: Vec<(u32, Vec<u8>, u32, u32)> = Vec::new();
                 dt_g(nm, f, store, ds, g, tv, env, &fs, ws, &full, &g[i], &name, xs, false, out);
             }
