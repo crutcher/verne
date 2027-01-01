@@ -205,13 +205,9 @@ setindex!(A::MemoryRef{T}, x) where {T} = (memoryrefset!(A, convert(T, x), :not_
 #@ base/essentials.jl:1149-1149
 function isassigned end
 
-#@ base/essentials.jl:1169-1171
-struct Colon <: Function
-    Colon() = new()
-end
-
-#@ base/essentials.jl:1172-1172
-const (:) = Colon()
+#@ base/essentials.jl:1169-1172 equal
+const Colon = typeof(:)
+Colon() = (:)
 
 #@ base/essentials.jl:1211-1211
 inferencebarrier(@nospecialize(x)) = compilerbarrier(:type, x)
