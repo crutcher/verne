@@ -164,6 +164,13 @@ export function generators(): Generator[] {
       keyed: true,
     },
     {
+      gen: "tools/julia/own_text.jl",
+      command: julia("tools/julia/own_text.jl"),
+      outputs: [`${cratePath("eval")}/src/own_text.rt`, `${cratePath("eval")}/specs/OwnText.antt`],
+      needs: "julia",
+      keyed: true,
+    },
+    {
       gen: "tools/typescript/src/builtins_table.ts",
       command: [process.execPath, "tools/typescript/src/builtins_table.ts"],
       outputs: builtinsOutputs,
