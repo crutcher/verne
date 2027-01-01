@@ -7,10 +7,13 @@
 use crate::gsets::{diagonal, occurs};
 use crate::gsettle::Settle;
 use crate::gshow::{closed_any, closed_bottom};
-use crate::gstore::{copy_node, put_g, GArg, GNode};
-use crate::Node;
+use crate::gstore::{copy_node, find_g, intern_g, put_g, GArg, GNode};
+use crate::nodes::is_bottom;
+use crate::{find, intern, Node};
 
 ghost { use Rattle.types.specs.GErase as se };
+ghost { use Rattle.types.specs.Normal as sn };
+ghost { use Rattle.types.specs.Nodes as nd };
 ghost { use Rattle.types.specs.GSettle as sgs };
 ghost { use Rattle.types.specs.GStore as sgst };
 ghost { from Rattle.facts.specs.Lemmas.Lists use every };
@@ -323,15 +326,164 @@ fn both_diagonal(g: &[GNode], b: u32, c: u32) -> bool
     }
 }
 
+/// The closed type `n`: its handle, or itself when the store lacks it (`se.held`).
+fn held(store: &[Node], n: Node) -> Result<u32, Option<Node>>
+    ensures { result ≡ se.held store.now n }
+{
+    match find(store, &n) {
+        Some(c) => {
+            if c < 4294967296 {
+                Ok(c as u32)
+            } else {
+                Err(None)
+            }
+        }
+        None => Err(Some(n)),
+    }
+}
+
+/// Whether a part is `Union{}` (`sn.any_of` of `is_bottom`).
+fn any_bottom(store: &[Node], xs: &[u32]) -> bool
+    ensures { result ≡ sn.any_of (nd.is_bottom store.now) xs.now }
+{
+    for &x in xs {
+        if is_bottom(store, x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether each number is a value of the variable of a binder over `b` (`se.any_number`).
+fn any_number(store: &[Node], g: &[GNode], l: u32, u: u32, b: u32) -> bool
+    ensures { result ≡ se.any_number store.now g.now l u b }
+{
+    closed_bottom(store, g, l) && (closed_any(store, g, u) && !diagonal(g, b))
+}
+
+/// The closed types of the parts `xs`, with fuel `f` (`se.shut_from`).
+fn shut_all(f: usize, store: &[Node], g: &[GNode], xs: &[u32]) -> Result<Vec<u32>, Option<Node>>
+    ensures { result ≡ se.shut_from (se.shut_at f store.now g.now) [] xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        match shut_at(f, store, g, x) {
+            Ok(c) => out.push(c),
+            Err(n) => return Err(n),
+        }
+    }
+    Ok(out)
+}
+
+/// The closed type with the values of the one at `h`, with fuel `f`; or the one that the store lacks for it,
+/// or none (`se.shut_at`).
+fn shut_at(f: usize, store: &[Node], g: &[GNode], h: u32) -> Result<u32, Option<Node>>
+    ensures { result ≡ se.shut_at f store.now g.now h }
+{
+    if f == 0 {
+        return Err(None);
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return Err(None);
+    }
+    let e = f - 1;
+    match &g[i] {
+        GNode::Closed(a) => {
+            if (*a as usize) < store.len() {
+                Ok(*a)
+            } else {
+                Err(None)
+            }
+        }
+        GNode::GTuple(xs) => match shut_all(e, store, g, xs) {
+            Ok(cs) => {
+                if any_bottom(store, &cs) {
+                    Err(None)
+                } else {
+                    held(store, Node::Tuple(cs))
+                }
+            }
+            Err(n) => Err(n),
+        },
+        GNode::GVararg(xs, t) => match shut_all(e, store, g, xs) {
+            Ok(cs) => {
+                if any_bottom(store, &cs) {
+                    Err(None)
+                } else {
+                    match shut_at(e, store, g, *t) {
+                        Ok(c) => {
+                            if is_bottom(store, c) {
+                                Err(None)
+                            } else {
+                                held(store, Node::Vararg(cs, c))
+                            }
+                        }
+                        Err(n) => Err(n),
+                    }
+                }
+            }
+            Err(n) => Err(n),
+        },
+        GNode::All(_, l, u, b) => {
+            if any_number(store, g, *l, *u, *b) {
+                shut_at(e, store, g, *b)
+            } else {
+                Err(None)
+            }
+        }
+        _ => Err(None),
+    }
+}
+
+/// The closed type with the values of the one at `h`, if there is one, else `h`; at most `k` nodes are new
+/// (`se.close`).
+fn close(k: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>, h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, (store.new, g.new)) ≡ se.close k h (store.old, g.old) }
+{
+    if k == 0 {
+        return None;
+    }
+    match shut_at(g.len(), store, g, h) {
+        Ok(c) => {
+            let n = GNode::Closed(c);
+            match find_g(g, &n) {
+                Some(r) => {
+                    if r < 4294967296 {
+                        Some(r as u32)
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    intern_g(g, n);
+                    close(k - 1, store, g, h)
+                }
+            }
+        }
+        Err(Some(n)) => {
+            intern(store, n);
+            close(k - 1, store, g, h)
+        }
+        Err(None) => {
+            if plain(g, h) {
+                Some(h)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// The type at `h` without its lengths, at most `k` of them (`se.relax`).
-fn relax(k: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<u32>
-    ensures { (sgst.as_step result, g.new) ≡ se.relax k store.now h g.old }
+fn relax(k: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>, h: u32) -> Option<u32>
+    ensures { (sgst.as_step result, (store.new, g.new)) ≡ se.relax k h (store.old, g.old) }
 {
     if k == 0 {
         return None;
     }
     if plain(g, h) {
-        return Some(h);
+        return close(g.len(), store, g, h);
     }
     let h2 = match step(g.len(), store, g, None, h) {
         Some(h2) => h2,
@@ -351,9 +503,12 @@ fn relax(k: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<u32>
 
 /// The decision form of the type at `h` (`se.erase`): itself without a `GVarlen`; else with the same members
 /// and none; else declined.
-pub fn erase(store: &[Node], g: &mut Vec<GNode>, h: u32) -> Result<u32, Settle>
-    ensures { (sgs.as_settle result, (store.now, g.new)) ≡ se.erase h (store.now, g.old) }
+pub fn erase(store: &mut Vec<Node>, g: &mut Vec<GNode>, h: u32) -> Result<u32, Settle>
+    ensures { (sgs.as_settle result, (store.new, g.new)) ≡ se.erase h (store.old, g.old) }
 {
+    if plain(g, h) {
+        return Ok(h);
+    }
     match relax(g.len(), store, g, h) {
         Some(k) => Ok(k),
         None => Err(Settle::Declined),
