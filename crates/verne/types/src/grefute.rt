@@ -15,7 +15,7 @@ use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, pu
 use crate::gsets::leaf_lb;
 use crate::premises::sup_abstract;
 use crate::flags::decl_abstract;
-use crate::gsearch::{is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
+use crate::gsearch::{arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
 use crate::gbound::{evidence, object_in, split_run, type_var_at, var_at};
 use crate::gnodes::closed_id;
 use crate::gstore::scoped;
@@ -32,6 +32,7 @@ ghost { use Rattle.types.specs.GSets as sg };
 ghost { use Rattle.types.specs.Atoms as sa };
 ghost { use Rattle.types.specs.Order as so };
 ghost { from native.List use length, get_elem? };
+ghost { from Rattle.types.types use Nominal };
 ghost { from Rattle.facts.specs.Lemmas.Lists use every };
 
 /// The values of `h`'s run of binders under `sigma`, outermost first (`sr.upper_env`): each binder's
@@ -192,6 +193,16 @@ fn kind_pick(ds: &[Decl], ks: &[u32]) -> Option<u32>
     acc
 }
 
+/// Whether `Union{}`'s own object is among the kinds `ks`, in `ds` (`sr.kind_bottom`).
+fn kind_bottom(ds: &[Decl], ks: &[u32]) -> bool
+    ensures { result ≡ sr.kind_bottom ds.now ks.now }
+{
+    match ks.split_first() {
+        None => false,
+        Some((k, rest)) => (*k == TYPEOFBOTTOM && (TYPEOFBOTTOM as usize) < ds.len()) || kind_bottom(ds, rest),
+    }
+}
+
 /// A type object we know the node contains. Return the type it names.
 pub fn object_of(store: &[Node], ds: &[Decl], n: &Node) -> Option<u32>
     ensures { result ≡ sr.object_of store.now ds.now n.now }
@@ -299,8 +310,8 @@ pub fn inh_list(f: usize, store: &[Node], ds: &[Decl], ys: &[u32]) -> bool
 
 /// Whether the closed `c` has a value, in `f` steps down (`sr.inh`): `Any`, a declaration that isn't
 /// `TypeofBottom`'s, `Type{x}` with such a kind, `TypeEgal{x}` of such a kind (a call's argument that is
-/// a type, #3398), `TypeofBottom` and `TypeEgal{Union{}}` by `Union{}`'s object (#3398), and tuples of
-/// such types.
+/// a type, #3398), `TypeofBottom` and `TypeEgal{Union{}}` by `Union{}`'s object (#3398), tuples of
+/// such types, and a union whose first arm is one (#4424).
 fn inh(f: usize, store: &[Node], ds: &[Decl], c: u32) -> bool
     ensures { result ≡ sr.inh f store.now ds.now c }
 {
@@ -319,11 +330,12 @@ fn inh(f: usize, store: &[Node], ds: &[Decl], c: u32) -> bool
             let ks = member_kinds(store, *x);
             match kind_pick(ds, &ks) {
                 Some(_) => true,
-                None => false,
+                None => kind_bottom(ds, &ks),
             }
         }
         Node::TypeEgal(d, _) => kind_ok(ds, *d) | bot_ok(ds, *d),
         Node::Tuple(ys) => inh_list(k, store, ds, ys),
+        Node::Union(ys) => ys.len() > 0 && inh(k, store, ds, ys[0]),
         _ => false,
     }
 }
@@ -423,6 +435,47 @@ fn twins(g: &[GNode], a: u32, b: u32) -> bool
     }
 }
 
+/// Whether `Union{}`'s own object is a value of the closed `c`, a call's argument, `Type{Union{}}` or
+/// `TypeofBottom` (`sr.bottom_in`).
+fn bottom_in(store: &[Node], ds: &[Decl], c: u32) -> bool
+    ensures { result ≡ sr.bottom_in store.now ds.now c }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::TypeEgal(k, _) => bot_ok(ds, *k),
+        Node::TypeOf(x) => kind_bottom(ds, &member_kinds(store, *x)),
+        Node::Nominal(k) => bot_ok(ds, *k),
+        _ => false,
+    }
+}
+
+/// Whether `y` has `Union{}`'s object and `z` the one of a type with a value (`sr.bottom_miss`).
+fn bottom_miss(store: &[Node], ds: &[Decl], y: u32, z: u32) -> bool
+    ensures { result ≡ sr.bottom_miss store.now ds.now y z }
+{
+    bottom_in(store, ds, y) && match object_in(store, ds, z) {
+        Some(x) => inh(store.len(), store, ds, x),
+        None => false,
+    }
+}
+
+/// Whether `z` and `y` have type objects that no one `T` names both (`sr.objects_apart`, #4424).
+fn objects_apart(store: &[Node], ds: &[Decl], z: u32, y: u32) -> bool
+    ensures { result ≡ sr.objects_apart store.now ds.now z y }
+{
+    let named = match object_in(store, ds, z) {
+        Some(x) => match object_in(store, ds, y) {
+            Some(w) => !is_subtype(store, ds, w, x) || !is_subtype(store, ds, x, w),
+            None => false,
+        },
+        None => false,
+    };
+    named || bottom_miss(store, ds, y, z) || bottom_miss(store, ds, z, y)
+}
+
 /// The type object at z fixes a type for the next argument.
 /// If y has even one value outside that type, this pair cannot fit.
 fn pin_pair(store: &[Node], ds: &[Decl], g: &[GNode], z: u32, y: u32, a: u32, b: u32) -> bool
@@ -433,13 +486,7 @@ fn pin_pair(store: &[Node], ds: &[Decl], g: &[GNode], z: u32, y: u32, a: u32, b:
     }
     if twins(g, a, b) {
         // (Type{T}, Type{T}): one variable, so the two objects name one type.
-        return match object_of(store, ds, &store[z as usize]) {
-            Some(x) => match object_in(store, ds, y) {
-                Some(w) => !is_subtype(store, ds, w, x) | !is_subtype(store, ds, x, w),
-                None => false,
-            },
-            None => false,
-        };
+        return objects_apart(store, ds, z, y);
     }
     match &g[a as usize] {
         GNode::GTypeOf(t) => { if *t != b { return false; } }
@@ -455,7 +502,15 @@ fn pin_pair(store: &[Node], ds: &[Decl], g: &[GNode], z: u32, y: u32, a: u32, b:
     }
 }
 
-/// Look for adjacent Type{T} and T, including after a fixed prefix.
+/// `pin_pair` with either element as the one that fixes the type: `(Type{T}, T)` and `(T, Type{T})`
+/// (`sr.pin_either`, #4424).
+fn pin_either(store: &[Node], ds: &[Decl], g: &[GNode], z: u32, y: u32, a: u32, b: u32) -> bool
+    ensures { result ≡ sr.pin_either store.now ds.now g.now z y a b }
+{
+    pin_pair(store, ds, g, z, y, a, b) | pin_pair(store, ds, g, y, z, b, a)
+}
+
+/// Look for adjacent Type{T} and T, in either order, including after a fixed prefix.
 fn pin_scan(store: &[Node], ds: &[Decl], g: &[GNode], ys: &[u32], xs: &[u32]) -> bool
     requires { length ys.now ≡ length xs.now }
     ensures { result ≡ sr.pin_scan store.now ds.now g.now ys.now xs.now }
@@ -466,7 +521,7 @@ fn pin_scan(store: &[Node], ds: &[Decl], g: &[GNode], ys: &[u32], xs: &[u32]) ->
         let j = i;
         i -= 1;
         if j < xs.len() {
-            acc = pin_pair(store, ds, g, ys[i], ys[j], xs[i], xs[j]) | acc;
+            acc = pin_either(store, ds, g, ys[i], ys[j], xs[i], xs[j]) | acc;
         }
     }
     acc
@@ -559,8 +614,58 @@ fn direct(g: &[GNode], x: u32) -> bool
     }
 }
 
+/// Whether union arm `x` is a declared type with an instance that isn't `avoid` (`sr.arm_decl`).
+fn arm_decl(store: &[Node], ds: &[Decl], avoid: Option<u32>, x: u32) -> Option<u32>
+    ensures { result ≡ sr.arm_decl store.now ds.now avoid x }
+{
+    let i = x as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Nominal(d) => {
+            let same = match avoid {
+                Some(e) => e == *d,
+                None => false,
+            };
+            if kind_ok(ds, *d) & !same { Some(*d) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// The first such arm of a union (`sr.arm`, #4424).
+fn arm(store: &[Node], ds: &[Decl], avoid: Option<u32>, xs: &[u32]) -> Option<u32>
+    ensures { result ≡ sr.arm store.now ds.now avoid xs.now }
+{
+    let mut acc: Option<u32> = None;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        if let Some(d) = arm_decl(store, ds, avoid, xs[i]) {
+            acc = Some(d);
+        }
+    }
+    acc
+}
+
+/// What an instance of `d` demands of the leaf, after `r` (`sr.demand` at a `Nominal`).
+fn demand_decl(ds: &[Decl], d: u32, r: (bool, Option<u32>)) -> (bool, Option<u32>)
+    ensures { result ≡ sr.demand ds.now (Nominal d) r }
+{
+    if !kind_ok(ds, d) {
+        return r;
+    }
+    let clash = match r.1 {
+        Some(e) => e != d,
+        None => false,
+    };
+    (r.0 | decl_abstract(ds, d) | clash, Some(d))
+}
+
 /// A foreign value fits no leaf. An instance forces a particular
-/// concrete declaration, which must agree with the rest of the tuple.
+/// concrete declaration, which must agree with the rest of the tuple. A union gives an instance of the
+/// arm that doesn't agree, if it has one (#4424).
 fn diag_step(store: &[Node], ds: &[Decl], g: &[GNode], y: u32, x: u32, r: (bool, Option<u32>)) -> (bool, Option<u32>)
     ensures { result ≡ sr.diag_step store.now ds.now g.now y x r }
 {
@@ -570,16 +675,11 @@ fn diag_step(store: &[Node], ds: &[Decl], g: &[GNode], y: u32, x: u32, r: (bool,
     }
     match &store[i] {
         Node::Any => (true, None),
-        Node::Nominal(d) => {
-            if !kind_ok(ds, *d) {
-                return r;
-            }
-            let clash = match r.1 {
-                Some(e) => e != *d,
-                None => false,
-            };
-            (r.0 | decl_abstract(ds, *d) | clash, Some(*d))
-        }
+        Node::Nominal(d) => demand_decl(ds, *d, r),
+        Node::Union(xs) => match arm(store, ds, r.1, xs) {
+            Some(d) => demand_decl(ds, d, r),
+            None => r,
+        },
         _ => r,
     }
 }
@@ -642,6 +742,45 @@ fn diag_nested(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ys: &[u32], x
     acc
 }
 
+/// Whether the leaf at `x`, which has a value of the concrete `y`, has none of `y2`'s beyond it (`sr.leaf_miss`).
+fn leaf_miss(store: &[Node], ds: &[Decl], g: &[GNode], y: u32, y2: u32, x: u32) -> bool
+    ensures { result ≡ sr.leaf_miss store.now ds.now g.now y y2 x }
+{
+    direct(g, x) && !is_subtype(store, ds, y2, y)
+}
+
+/// Whether some argument of `ys` isn't below the concrete `y` at the same leaf.
+fn leaf_row(store: &[Node], ds: &[Decl], g: &[GNode], y: u32, ys: &[u32], xs: &[u32]) -> bool
+    requires { length ys.now ≡ length xs.now }
+    ensures { result ≡ sr.some_out (λ y2 x. sr.leaf_miss store.now ds.now g.now y y2 x) ys.now xs.now }
+{
+    let mut i = xs.len();
+    let mut acc = false;
+    while i > 0 {
+        i -= 1;
+        acc = leaf_miss(store, ds, g, y, ys[i], xs[i]) | acc;
+    }
+    acc
+}
+
+/// Two arguments at one leaf, the first a concrete type and the second not below it (`sr.leaf_pairs`):
+/// `f(::T, ::T)` at `(1, 2.5)` and `(1.0, 2.5)` (#4424).
+fn leaf_pairs(store: &[Node], ds: &[Decl], g: &[GNode], ys: &[u32], xs: &[u32]) -> bool
+    requires { length ys.now ≡ length xs.now }
+    ensures { result ≡ sr.leaf_pairs store.now ds.now g.now ys.now xs.now }
+{
+    match ys.split_first() {
+        None => false,
+        Some((y, yr)) => match xs.split_first() {
+            None => false,
+            Some((x, xr)) => {
+                (direct(g, *x) && arm_ok(store, ds, *y) && leaf_row(store, ds, g, *y, yr, xr))
+                    || leaf_pairs(store, ds, g, yr, xr)
+            }
+        },
+    }
+}
+
 fn diag_part(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], c: u32, b: u32) -> bool
     ensures { result ≡ sr.diag_part f store.now ds.now g.now c b }
 {
@@ -658,7 +797,12 @@ fn diag_part(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], c: u32, b: u32)
                 if diag_scan(store, ds, g, ys, &xs).0 && direct_count(g, &xs) > 1 && sup_abstract(ds) {
                     return inh_list(store.len(), store, ds, ys);
                 }
-                diag_nested(f - 1, store, ds, g, ys, &xs) && inh_list(store.len(), store, ds, ys)
+                let apart = diag_nested(f - 1, store, ds, g, ys, &xs)
+                    || (direct_count(g, &xs) > 1
+                        && sup_abstract(ds)
+                        && !decl_abstract(ds, TYPEOFBOTTOM)
+                        && leaf_pairs(store, ds, g, ys, &xs));
+                apart && inh_list(store.len(), store, ds, ys)
             }
             None => false,
         },
@@ -1016,7 +1160,7 @@ fn spread(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Ve
 }
 
 /// The number of leaf instances tried (`sr.leaf_tries`).
-pub const LEAF_TRIES: usize = 3;
+pub const LEAF_TRIES: usize = 16;
 
 /// The leaf instances, where `a` has a diagonal binder (`sr.leaf_or`).
 fn leaf_or(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
@@ -1332,7 +1476,7 @@ fn named_out(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32]) -
     false
 }
 
-/// What the run of binders at `b` is around, with their upper bounds, the innermost first (`sr.run_end`).
+/// What the run of binders at `b` is around, with their handles, the innermost first (`sr.run_end`).
 fn run_end(f: usize, g: &[GNode], bs: &[u32], b: u32) -> Option<(Vec<u32>, u32)>
     ensures { result ≡ sr.run_end f g.now bs.now b }
 {
@@ -1340,9 +1484,9 @@ fn run_end(f: usize, g: &[GNode], bs: &[u32], b: u32) -> Option<(Vec<u32>, u32)>
     if f == 0 || i >= g.len() {
         return None;
     }
-    if let GNode::All(_, _, u, body) = &g[i] {
+    if let GNode::All(_, _, _, body) = &g[i] {
         let mut inner: Vec<u32> = Vec::new();
-        inner.push(*u);
+        inner.push(b);
         inner.extend_from_slice(bs);
         return run_end(f - 1, g, &inner, *body);
     }
@@ -1363,7 +1507,32 @@ fn bound_miss(store: &[Node], ds: &[Decl], g: &[GNode], t: u32, u: u32) -> bool
     }
 }
 
-/// Whether the argument `c` at the element `x`, a `Type{T}`, names a type that misses `T`'s upper bound
+/// Whether the closed lower bound `l` isn't below `t`, a type with a value (`sr.floor_miss`, #4424).
+fn floor_miss(store: &[Node], ds: &[Decl], g: &[GNode], l: u32, t: u32) -> bool
+    ensures { result ≡ sr.floor_miss store.now ds.now g.now l t }
+{
+    match closed_id(g, l) {
+        Some(d) => !is_subtype(store, ds, d, t) && inh(store.len(), store, ds, t),
+        None => false,
+    }
+}
+
+/// Whether the closed type `t` misses a bound of the binder at `j`: `T<:u`, or `T>:l` as in
+/// `promote_rule(::Type{>:Missing}, ::Type)` at `Int` (`sr.binder_miss`).
+fn binder_miss(store: &[Node], ds: &[Decl], g: &[GNode], t: u32, j: u32) -> bool
+    ensures { result ≡ sr.binder_miss store.now ds.now g.now t j }
+{
+    let i = j as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, _) => bound_miss(store, ds, g, t, *u) || floor_miss(store, ds, g, *l, t),
+        _ => false,
+    }
+}
+
+/// Whether the argument `c` at the element `x`, a `Type{T}`, names a type that misses a bound of `T`
 /// (`sr.object_miss`).
 fn object_miss(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], c: u32, x: u32) -> bool
     ensures { result ≡ sr.object_miss store.now ds.now g.now bs.now c x }
@@ -1375,7 +1544,7 @@ fn object_miss(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], c: u32, x: 
                 return false;
             }
             match object_in(store, ds, c) {
-                Some(t) => bound_miss(store, ds, g, t, bs[j]),
+                Some(t) => binder_miss(store, ds, g, t, bs[j]),
                 None => false,
             }
         }
