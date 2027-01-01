@@ -46,6 +46,10 @@ needs a step for each branch: `CheckedAddBase`.
 | [`Clamp`](lemmas/Clamp.antt), [`Sort3`](lemmas/Sort3.antt) | `clamp-program` and `clamp-is` of `myclamp`; `sort3-program` and `sort3-is` of `sort3`: two small programs, with what they return for every three `Int64`s (#4423). |
 | [`Trial`](lemmas/Trial.antt) | Trial division as numbers and as `Int64`s' words: `prime-is` says what `prime` is, `free-all` that divisors up to the square root are enough, `stop` where `d * d <= n` stops although `d * d` wraps. |
 | [`Prime`](lemmas/Prime.antt), [`PrimeQuotient`](lemmas/PrimeQuotient.antt), [`Prime32`](lemmas/Prime32.antt) | Three programs with a loop (#4423): `isprime-program` of `isprime`, with `d * d <= n` and with `d <= n ÷ d`, for every `Int64`; and `wrong`, that with an `Int32` counter the first is wrong for `typemax(Int32)`. |
+| [`Builtins`](lemmas/Builtins.antt) | `+`, `-`, `*`, `÷`, `%`, `==`, `<`, `!` and a pair as laws of calls (`lower`'s `Calls`), for every process, program and version. `operator` proves such a law from the operator's own outcome. |
+| [`BaseCalls`](lemmas/BaseCalls.antt) | The bodies of Base's `x != y` and `x > y`, wherever `==`, `!` and `<` are Verne's. |
+| [`Straight`](lemmas/Straight.antt) | `straight`: a function's law from one script, if its body has no loop. `gives-call`: from a function's law to `Program.Gives`. |
+| [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
 | [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
 | [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
 
@@ -87,6 +91,7 @@ the run, and one that says in the order of the numbers what the result is.
 | `modpow(b, e, m)` | For `b, e >= 0` and `m` from 1 to `3037000500`, `b ^ e % m`; for the next `m`, an example where it is wrong. | `modpow-program`, `wrong` | `>` |
 | `mylcm(a, b)`, as `a * b ÷ mygcd(a, b)` | For `a, b >= 0`, not both 0, the least common multiple if `a * b` is an `Int64`; an example where it isn't. | `lcm-program`, `lcm-is`, `wrong` | `!=` |
 | `mylcm2(a, b)`, as `a ÷ mygcd(a, b) * b` | For `a, b >= 0`, not both 0, the least common multiple if that is an `Int64`. | `lcm2-program` | `!=` |
+| `addfrac(a, b, c, d)`, `mulfrac(a, b, c, d)` | From 0 on, with `b` and `d` not 0: the sum and the product of `a/b` and `c/d` in lowest terms, if the two products that `reduced` gets are `Int64`s; an example where they aren't. | `addfrac-program`, `mulfrac-program`, `lowest-is`, `wrong` | `!=` |
 | `totient(n)`, whose loop calls `mygcd` | For `n` from 0 to `typemax(Int) - 1`, how many of 1 to `n` have no common divisor but 1 with `n`. | `totient-program` | `!=` |
 | `isprime32(n)`, the first with an `Int32` counter | `isprime32(typemax(Int32))` is `false`, though that is a prime. | `wrong` | none |
 
@@ -103,7 +108,8 @@ is a `calc` in the script, with its law from `lower`'s `Operators`.
 [docs/proved-programs](../../../docs/proved-programs/README.md) tells it for readers who know no proofs: add a new program there too.
 
 A function that another one calls gets its law as `Program.Does`, from each place that calls it, since the first calls leave their
-argument types in the store; the caller's script then has the step `known`. `Gcds` is the example.
+argument types in the store; the caller's script then has the step `known`. `Gcds` is the example. The more general way is a law for every
+process (`lower`'s `Calls`): `Euclid` has `mygcd`'s, and `Fractions` uses it.
 
 ## Pitfalls
 

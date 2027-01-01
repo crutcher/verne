@@ -20,11 +20,12 @@ from Rattle.eval.specs.Monad use Step, bind, throw, traverse
 from Rattle.eval.specs.Code use Code
 from Rattle.eval.specs.EvalIr use Machine, Answers, Result, Control, next, jump, returned, finished, out_of_fuel, read,
     stmt_at, step_with, step_result, caught, run_from_with, runner, told_m, plain_m, quiet_m, branch, run_control, by_name, callee_m,
-    SControl, plain, s_call, s_ask, s_step, body_at, returned_from, on_m, deliver, Dest, to_ssa, to_place, on_called, read_m, s_call_with, invoke, hidden, settled, Called, ready
+    SControl, plain, s_call, s_ask, s_step, body_at, returned_from, run_called, enter, asked, failure, trace_m, stored, on_m, deliver, Dest, to_ssa, to_place, on_called, read_m, s_call_with, invoke, hidden, settled, Called, ready
 from Rattle.eval.specs.Builtins use op_of, builtin_of, fill
 from Rattle.eval.specs.Lemmas.Terminates use callee, step-one, answered_by
 from Rattle.eval.specs.Process use Process
-from Rattle.ir.specs use Operand, gotoifnot, call, assign, rhs_call
+use Rattle.eval.specs.Binding as bd
+from Rattle.ir.specs use Operand, atom, gotoifnot, call, assign, rhs_call, to_slot, to_global
 from Rattle.xir.specs use XStmt, julia
 
 -- `here`: stop. `finish`: compute to the end. `go n s`: `n` statements that compute. `pick b s`: compute to the next branch, whose
@@ -33,6 +34,9 @@ from Rattle.xir.specs use XStmt, julia
 -- its numbers, as `%` does.
 -- `known v g s`: a call of a function whose law is proved: its body isn't run again. It gives `v` and makes `g p` of the process
 -- `p`. What is taken for granted is `Did`, and a law says it at the depth and with the fuel that are left here.
+-- `reads v s`: a statement that reads a name, or any operand, as `v`.
+-- `says v p s`: a call that gives `v` and leaves the process `p`, whatever it runs. What is taken for granted is its law at this place
+-- (`Calls` has such laws), so nothing of the process that it runs in has to compute.
 pub data Script : Type 0 where
   here : Script
   finish : Script
@@ -41,6 +45,8 @@ pub data Script : Type 0 where
   into : Script → Script → Script
   calc : List ℕ → Outcome → Value → Script → Script
   known : Value → (Process → Process) → Script → Script
+  reads : Value → Script → Script
+  says : Value → Process → Script → Script
 
 -- Where a script leaves a run: with `f` steps left at a statement, or ended with a value; `lost`, if it doesn't fit the code.
 pub data Out (T : Type 0) : Type 0 where
@@ -219,6 +225,41 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   calc_from (suc m) n v k d c zero i t = astray
   calc_from (suc m) n v k d c (suc f) i t = calc_at n v k (calc_from m n v k d c) d c f i t (stmt_at c i)
 
+  -- A statement that is an operand alone, which is read as `o`.
+  abbrev pub loaded : ℕ → ℕ → ℕ → T → Step Value → Step Control × T
+  loaded d f i t o = caught i (bind (told_m fa (plain_m (bind (λ m. (o, m)) (stored i)))) (run_control fa (runner fa bs d f) bs) t)
+
+  abbrev pub reads_at : Value → Rest → ℕ → Code → ℕ → ℕ → T → Option XStmt → Told
+  reads_at v k d c f i t (some (julia (atom x))) = also (read c x (quiet_m t.0) ≡ done v) (on k f i (loaded d f i t (done v)))
+  reads_at v k d c f i t other = astray
+
+  abbrev pub reads_from : Value → Rest → ℕ → Code → ℕ → ℕ → T → Told
+  reads_from v k d c zero i t = astray
+  reads_from v k d c (suc f) i t = reads_at v k d c f i t (stmt_at c i)
+
+  -- A call with its callee run to the end, but its value not stored yet.
+  abbrev pub heard : ℕ → ℕ → Code → List Operand → T → Step Value × T
+  heard d f c xs t = bind (told_m fa (s_call_with bs c xs)) (run_called (runner fa bs d f) bs) t
+
+  -- Whether a call's answer goes to the frame, and not to a global.
+  abbrev pub stays : Dest → Bool
+  stays (to_ssa i) = true
+  stays (to_place (to_slot s)) = true
+  stays (to_place other) = false
+
+  abbrev pub says_on : Value → Process → Rest → ℕ → Code → ℕ → ℕ → T → Option (List Operand × Dest) → Told
+  says_on v p k d c f i t none = astray
+  says_on v p k d c f i t (some y) = let u : T = (record t.0 { process = p }, t.1) in
+    cond (stays y.1) (also (heard d f c y.0 t ≡ (done v, u)) (on k f i (caught i (on_m (deliver y.1 v) u)))) astray
+
+  abbrev pub says_at : Value → Process → Rest → ℕ → Code → ℕ → ℕ → T → Option XStmt → Told
+  says_at v p k d c f i t none = astray
+  says_at v p k d c f i t (some st) = says_on v p k d c f i t (called i st)
+
+  abbrev pub says_from : Value → Process → Rest → ℕ → Code → ℕ → ℕ → T → Told
+  says_from v p k d c zero i t = astray
+  says_from v p k d c (suc f) i t = says_at v p k d c f i t (stmt_at c i)
+
   abbrev pub drive : Script → ℕ → Code → ℕ → ℕ → T → Told
   drive here d c = λ f i t. (Unit {0}, place f i t)
   drive finish d c = λ f. walk f d nowhere c f
@@ -226,6 +267,8 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   drive (pick b s) d c = λ f. pick_from f b (drive s d c) d c f
   drive (into s1 s) d c = into_from (drive s1) (drive s d c) d c
   drive (known v g s) d c = known_from v g (drive s d c) d c
+  drive (reads v s) d c = reads_from v (drive s d c) d c
+  drive (says v p s) d c = says_from v p (drive s d c) d c
   drive (calc n o v s) d c = λ f. calc_from 99 n (o, v) (drive s d c) d c f
 
   -- ---- A script says what the run is
@@ -427,6 +470,74 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
       | some st ↦ λ e p. calc_call-right d c n v k (calc_from m n v k d c) h (calc-right m d c n v k h) f i t st e (called i st) refl p
     ] refl p
 
+  -- A call's statement does what its call gives, stored.
+  abbrev Stores : (Code → T → Result × T) → Dest → Value → T → T → Step Called → Machine → Type 0
+  Stores r dst v u t x m = bind (told_m fa (bind (λ n. (x, m)) (on_called dst))) (run_control fa r bs) t ≡ on_m (deliver dst v) u
+  abbrev Hears : (Code → T → Result × T) → Value → T → T → Step Called → Machine → Type 0
+  Hears r v u t x m = bind (told_m fa (λ n. (x, m))) (run_called r bs) t ≡ (done v, u)
+
+  into_place : Dest → T → Step Value × T → Step Control × T
+  into_place dst t z = bind (λ u. z) (λ w. on_m (deliver dst w)) t
+
+  no-write-fails : (r : Code → T → Result × T) (v : Value) (u t : T) (x : Step Called) (m : Machine) → Hears r v u t x m
+    → failure (bd.tell_all fa.1 t.1 (trace_m m)).0 ≡ none
+  unfolding told_m
+  no-write-fails r v u t x m h = elim (failure (bd.tell_all fa.1 t.1 (trace_m m)).0) as (λ o. failure (bd.tell_all fa.1 t.1 (trace_m m)).0 ≡ o → o ≡ none) [
+    | some y ↦ λ e. absurd (grind only (ap (λ z. z.0) (rw e at h)))
+    | none ↦ λ e. refl
+  ] refl
+
+  heard-stores : (r : Code → T → Result × T) (dst : Dest) (v : Value) (u t : T) (x : Step Called) (m : Machine) → stays dst ≡ true
+    → Hears r v u t x m → failure (bd.tell_all fa.1 t.1 (trace_m m)).0 ≡ none → Stores r dst v u t x m
+  unfolding told_m into_place
+  heard-stores r (to_place (to_global g n)) v u t x m l h e = absurd (grind only (l))
+  heard-stores r dst v u t (stop y) m l h e = absurd (grind only (ap (λ z. z.0) (rw e at h)))
+  heard-stores r dst v u t (done (asked k)) m l h e = absurd (grind only (ap (λ z. z.0) (rw e at h)))
+  heard-stores r (to_ssa i) v u t (done (ready w)) m l h e = let g = rw e at h in rw e (ap (into_place (to_ssa i) t) g)
+  heard-stores r (to_place (to_slot s)) v u t (done (ready w)) m l h e = let g = rw e at h in rw e (ap (into_place (to_place (to_slot s)) t) g)
+  heard-stores r dst v u t (done (enter k fr)) m l h e = let g = rw e at h in rw e (ap (into_place dst t) g)
+
+  reads_at-right : (v : Value) (d : ℕ) (c : Code) (k : Rest) → Right d c k → (f i : ℕ) (t : T) (o : Option XStmt) → stmt_at c i ≡ o
+    → (reads_at v k d c f i t o).0 → Is d c (reads_at v k d c f i t o).1 (run d c (suc f) i t)
+  unfolding told_m
+  reads_at-right v d c k h f i t (some (julia (atom x))) e q =
+    let s : caught i (step_with fa (runner fa bs d f) bs c i (julia (atom x)) t) ≡ loaded d f i t (done v) = ap (loaded d f i t) q.0 in
+    subst (Is d c (on k f i (loaded d f i t (done v))).1) (sym (first d c f i t (julia (atom x)) e ∙ ap (after d c f i) s)) (on-right d c k h f i (loaded d f i t (done v)) q.1)
+  reads_at-right v d c k h f i t other e q = absurd q
+
+  reads-right : (v : Value) (d : ℕ) (c : Code) (k : Rest) → Right d c k → Right d c (reads_from v k d c)
+  reads-right v d c k h zero i t q = absurd q
+  reads-right v d c k h (suc f) i t q = reads_at-right v d c k h f i t (stmt_at c i) refl q
+
+  step-stores : (d : ℕ) (c : Code) (f i : ℕ) (t : T) (st : XStmt) (y : List Operand × Dest) (v : Value) (u : T) → called i st ≡ some y → stays y.1 ≡ true
+    → heard d f c y.0 t ≡ (done v, u) → caught i (step_with fa (runner fa bs d f) bs c i st t) ≡ caught i (on_m (deliver y.1 v) u)
+  unfolding told_m
+  step-stores d c f i t st y v u e l h =
+    let x = s_call_with bs c y.0 (quiet_m t.0) in
+    step-calls d c f i t st y e ∙ ap (caught i) (heard-stores (runner fa bs d f) y.1 v u t x.0 x.1 l h (no-write-fails (runner fa bs d f) v u t x.0 x.1 h))
+
+  says_on-right : (v : Value) (p : Process) (d : ℕ) (c : Code) (k : Rest) → Right d c k → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
+    → (o : Option (List Operand × Dest)) → called i st ≡ o → (says_on v p k d c f i t o).0 → Is d c (says_on v p k d c f i t o).1 (run d c (suc f) i t)
+  says_on-right v p d c k h f i t st e none m q = absurd q
+  says_on-right v p d c k h f i t st e (some y) m q = by (stays y.1) refl q
+    where
+      u : T
+      u = (record t.0 { process = p }, t.1)
+      r : Step Control × T
+      r = caught i (on_m (deliver y.1 v) u)
+      W : Bool → Told
+      W b = cond b (also (heard d f c y.0 t ≡ (done v, u)) (on k f i r)) astray
+      by : (b : Bool) → stays y.1 ≡ b → (W b).0 → Is d c (W b).1 (run d c (suc f) i t)
+      by false l q = absurd q
+      by true l q = subst (Is d c (on k f i r).1) (sym (first d c f i t st e ∙ ap (after d c f i) (step-stores d c f i t st y v u m l q.0))) (on-right d c k h f i r q.1)
+
+  says-right : (v : Value) (p : Process) (d : ℕ) (c : Code) (k : Rest) → Right d c k → Right d c (says_from v p k d c)
+  says-right v p d c k h zero i t q = absurd q
+  says-right v p d c k h (suc f) i t q = elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → (says_at v p k d c f i t o).0 → Is d c (says_at v p k d c f i t o).1 (run d c (suc f) i t)) [
+      | none ↦ λ e q. absurd q
+      | some st ↦ λ e q. says_on-right v p d c k h f i t st e (called i st) refl q
+    ] refl q
+
   -- **The run is where the script leaves it**, if what the script took for granted holds.
   pub drives : (s : Script) (d : ℕ) (c : Code) (f i : ℕ) (t : T) → (drive s d c f i t).0 → Is d c (drive s d c f i t).1 (run d c f i t)
   drives here d c f i t p = refl
@@ -435,4 +546,6 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   drives (pick b s) d c f i t p = pick-right f d c (drive s d c) b (drives s d c) f i t p
   drives (into s1 s) d c f i t p = into-right (drive s1) (drives s1) d c (drive s d c) (drives s d c) f i t p
   drives (known v g s) d c f i t p = known-right v g d c (drive s d c) (drives s d c) f i t p
+  drives (reads v s) d c f i t q = reads-right v d c (drive s d c) (drives s d c) f i t q
+  drives (says v p s) d c f i t q = says-right v p d c (drive s d c) (drives s d c) f i t q
   drives (calc n o v s) d c f i t p = calc-right 99 d c n (o, v) (drive s d c) (drives s d c) f i t p
