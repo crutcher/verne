@@ -8,7 +8,7 @@ faithful port of Julia's by type. `embed` brings lowering's `CodeInfo` in, and `
 to `CodeInfo`, keeping each statement's Julia meaning: the pair Julia's `inflate_ir` and
 `replace_code_newstyle!` are for `IRCode` (`Compiler/src/ssair/legacy.jl`). It sits below
 [`eval`](../eval), whose roots run `XCode` directly. The passes that rewrite or mark it, which
-need eval, will live in a crate above (#1695). The design note is on #1691.
+need eval, live in a crate above, [`passes`](../passes) (#1695). The design note is on #1691.
 
 **Use it when** you hold code between lowering and an evaluator: a pass's input or output, or a
 method body that an evaluator runs.

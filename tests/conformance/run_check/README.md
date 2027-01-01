@@ -77,7 +77,7 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   after its SECONDS argument, 60 unless the target's `args` give it (this one's: 120). `runs_as_julia`
   is in two parts too: `runs_as_julia_part_1` and `_part_2`.
 - **The copied prelude** (#3230): `the_copied_prelude_runs_as_a_fresh_one_part_1` and `_2` (checker
-  `Copies`) run each run/ program from the copy and from the prelude run for it (`cli::interpret_deep`,
+  `Copies`) run each run/ program from the copy and from a process read for it (`cli::interpret_deep`,
   the proved path), by the recursion, and hold the two texts equal. `interpret_deep_with` has no
   contract yet, so this checks every run/ program at each build; the two parts take about 6 s and 11 s.
 - **World ages up to renaming** (#3540, layer B3; [`src/worlds.rt`](src/worlds.rt)): run/'s world-age
