@@ -4,7 +4,7 @@ Writes the three lemma files of [`prelude_laws`](../README.md) that the build ma
 with `lower`'s compiled code, as `base_source::base_process` does, and prints the values as AnTT text, each with the proof by
 which the checker computes it again. It also writes the same process as bytes, with their proof, for [`stored`](../../stored/README.md).
 
-- `src/main.rt` writes the modules: `files`, `runs` and `prelude`; and for `stored`: `bytes`, `tables` and `reads`.
+- `src/main.rt` writes the modules: `files`, `runs` and `prelude`; and for `stored`: `bytes`, `tables`, `reads` and `answers`.
 - `src/printed.rt` prints a value: an expression, a type, lowered code, a process. Each type has one line for each constructor.
 - `src/stored.rt` writes a value of a process as bytes, as `stored/src/read.rt` reads them.
 
