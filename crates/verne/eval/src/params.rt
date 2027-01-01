@@ -13,7 +13,7 @@ use types::gsettle::{apply_g, apply_tuple_g, subst_g, typeof_g, unwrap_at, wrap_
 use types::nodes::{is_any, is_bottom};
 use types::subtype::is_subtype;
 use types::gshow::show_open;
-use types::gstore::{free_of, put_g, union_all, GArg, GNode};
+use types::gstore::{free_of, open_body, put_g, union_all, GArg, GNode};
 use types::instances::copy_syms;
 use types::gunion::union_g;
 use types::show::show_type;
@@ -485,6 +485,64 @@ fn wrap_vars(tv: &[(Vec<u8>, u32, u32)], tvs: &[Value], b: u32, g: &mut Vec<GNod
     }
 }
 
+/// The open types `xs` with each one's own binders taken off (`pm.hoist`, #4424): `Type{<:Ptr}` is `Type{T}` of a
+/// new variable `T<:Ptr`, whose identity `out` gets. An element of a signature stands alone in its tuple, so its
+/// binder may as well stand around the whole signature, and then dispatch has one place to look for variables. A
+/// type that is the variable itself (`<:Integer`) stays.
+fn hoist(tv: &mut Vec<(Vec<u8>, u32, u32)>, g: &mut Vec<GNode>, xs: &[u32], out: &mut Vec<u32>) -> Option<Vec<u32>>
+{
+    let mut ys: Vec<u32> = Vec::new();
+    for &x in xs {
+        let mut h = x;
+        loop {
+            let i = h as usize;
+            if i >= g.len() {
+                return None;
+            }
+            let (n, l, u, b) = match &g[i] {
+                GNode::All(n, l, u, b) => (n.to_vec(), *l, *u, *b),
+                _ => break,
+            };
+            let bi = b as usize;
+            if bi >= g.len() {
+                return None;
+            }
+            if let GNode::BVar(0) = &g[bi] {
+                break;
+            }
+            let id = tv.len();
+            if id >= 4294967296 {
+                return None;
+            }
+            tv.push((n, l, u));
+            let f = put_g(g, GNode::Free(id as u32))?;
+            h = open_body(g, b, f)?;
+            out.push(id as u32);
+        }
+        ys.push(h);
+    }
+    Some(ys)
+}
+
+/// The signature `b` with the variables `ids` that `hoist` made bound around it, the first outermost
+/// (`pm.rebind`, #4424).
+fn rebind(tv: &[(Vec<u8>, u32, u32)], g: &mut Vec<GNode>, ids: &[u32], b: u32) -> Option<u32>
+{
+    let mut h = b;
+    let mut i = ids.len();
+    while i > 0 {
+        i -= 1;
+        let id = ids[i];
+        let k = id as usize;
+        if k >= tv.len() || g.len() >= 4294967296 {
+            return None;
+        }
+        let (n, l, u) = &tv[k];
+        h = union_all(g, n, *l, *u, id, h)?;
+    }
+    Some(h)
+}
+
 /// A method of the function whose type is `c`, its argument types the values `vs`, one of them open
 /// (`pm.define_open`, #1236, layer 2): its signature `Tuple{typeof(f), ts…}` (the last a `Vararg` rest
 /// with `va`) made as `jl_method_def` makes it, by `jl_apply_tuple_type` (`apply_tuple_g`, each parameter
@@ -512,14 +570,20 @@ pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], tvs: &[Value], b: usize
     };
     let n = xs.len();
     let k = if va { n.saturating_sub(1) } else { n };
-    let (front, _) = xs.split_at(k);
+    let mut ids: Vec<u32> = Vec::new();
+    let Some(front) = hoist(&mut ds.tvars, &mut ds.g, &xs[..k], &mut ids) else {
+        return false;
+    };
     let mut all: Vec<u32> = Vec::new();
     all.push(fh);
-    all.extend_from_slice(front);
+    all.extend_from_slice(&front);
     let rest = if va & (n > 0) { Some(xs[n - 1]) } else { None };
     let supers: Vec<Option<u32>> = Vec::new();
     let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
     let Ok(h) = r else {
+        return false;
+    };
+    let Some(h) = rebind(&ds.tvars, &mut ds.g, &ids, h) else {
         return false;
     };
     let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
@@ -572,14 +636,20 @@ pub fn define_gopen(ds: &mut Defs, fh: u32, vs: &[Value], tvs: &[Value], b: usiz
     };
     let n = xs.len();
     let k = if va { n.saturating_sub(1) } else { n };
-    let (front, _) = xs.split_at(k);
-    let mut all: Vec<u32> = Vec::new();
-    all.push(fh);
-    all.extend_from_slice(front);
+    let mut own: Vec<u32> = Vec::new();
+    own.push(fh);
+    own.extend_from_slice(&xs[..k]);
+    let mut ids: Vec<u32> = Vec::new();
+    let Some(all) = hoist(&mut ds.tvars, &mut ds.g, &own, &mut ids) else {
+        return false;
+    };
     let rest = if va & (n > 0) { Some(xs[n - 1]) } else { None };
     let supers: Vec<Option<u32>> = Vec::new();
     let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
     let Ok(h) = r else {
+        return false;
+    };
+    let Some(h) = rebind(&ds.tvars, &mut ds.g, &ids, h) else {
         return false;
     };
     let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
