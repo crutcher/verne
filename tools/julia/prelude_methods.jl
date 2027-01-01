@@ -104,6 +104,19 @@ walk(Base)
 # Each type without parameters of which the prelude defines some constructors, and the others (#4424): a type's
 # value is named as it prints, and a program's own type of that name is its own callee (`own_callee`).
 ctors = Dict{Type, Vector{Method}}()
+# A keyword call dispatches on `Core.kwcall`, with the function called as its second argument. Each of the prelude's
+# own methods there is one function's, so a method for a function that has none of them is never beside one, and is
+# left out (#2061): a call with keywords of such a function finds no method, and `kw_call` answers it or refuses it.
+function kw_rows(ms)
+    callee(m) = Base.unwrap_unionall(m.sig).parameters[3]
+    held = Set{Any}(callee(m) for m in ms if pinned(m))
+    for c in held
+        # A function's own type, a closure's (`Base.var"#47#48"`), or types', which no function is among.
+        c = Base.unwrap_unionall(c)
+        c isa DataType && c <: Function && !isabstracttype(c) || !(c isa TypeVar) && c <: Type || error("a method of Core.kwcall for $c, no one function")
+    end
+    filter(m -> !pinned(m) && !(callee(m) isa DataType && callee(m) <: Function && isdefined(callee(m), :instance) && !(callee(m) in held)), ms)
+end
 # The methods that a call of `f`, or of `f` with parameters, may reach.
 constructors(f) = unique!(Method[m.method for m in Base._methods_by_ftype(Tuple{(Type{S} where S<:f), Vararg{Any}}, nothing, -1, Base.get_world_counter())])
 # Whether `m` is a constructor of `f` itself, not one of every type of a kind (`(::Type{T})(x) where {T<:Real}`).
@@ -158,6 +171,8 @@ for m in mods, n in names(m; all = true)
     ms = collect(methods(f))
     k = count(pinned, ms)
     k == 0 && (isempty(ms) || !(string(nameof(f)) in declared)) && continue
+    # Another function of a declared name, of a submodule (`Iterators.peek`): the prelude has none of it.
+    k == 0 && home !== Base && home !== Core && isdefined(Base, nameof(f)) && getglobal(Base, nameof(f)) !== f && continue
     push!(counts, (name, k, length(ms)))
     k < length(ms) || continue
     push!(partial, name)
@@ -166,12 +181,25 @@ for m in mods, n in names(m; all = true)
     home !== Base && home !== Core && push!(partial, "Base." * string(nameof(f)))
     aliases = unique([name, "Base." * string(nameof(f))])
     Base.isexported(Base, nameof(f)) && push!(aliases, string(nameof(f)))
-    push!(unheld, (aliases, filter(m -> !pinned(m) && !agrees_held(m), ms)))
+    push!(unheld, (aliases, filter(m -> !pinned(m) && !agrees_held(m), f === Core.kwcall ? kw_rows(ms) : ms)))
 end
 for (f, ms) in ctors
     push!(partial, string(f))
     push!(unheld, (unique([string(f), string(nameof(f))]), ms))
 end
+# Two functions that go by one name in Verne (a submodule's, defined at Base's top, and Base's own): a call by the
+# name is refused for the methods of either (#2061).
+let first_of = Dict{String, Int}()
+    for (i, (aliases, ms)) in enumerate(unheld), a in unique(chopprefix(a, "Base.") for a in aliases)
+        j = get!(first_of, a, i)
+        j == i && continue
+        println("one name for two: $a ($(join(unheld[j][1], ' ')) and $(join(aliases, ' ')))")
+        append!(unheld[j][2], ms)
+        filter!(x -> chopprefix(x, "Base.") != a, aliases)
+        "Base." * a in unheld[j][1] || push!(unheld[j][1], "Base." * a)
+    end
+end
+filter!(u -> !isempty(u[1]), unheld)
 stale = [(file, line) for (file, line, _, _) in agrees if !((file, line) in agreed)]
 isempty(stale) || error("agrees: no unheld method at $stale")
 sort!(unique!(partial); by = codeunits)
@@ -374,10 +402,9 @@ function table(name, doc, xs, ty = "u32")
     println(code, "];")
 end
 flat(ns) = isempty(ns) ? Int[] : reduce(vcat, [collect(Int, codeunits(n)) for n in ns])
-for (n, xs) in (("FN_BYTES", flat(fn_names)), ("HEAD_BYTES", flat(head_names)), ("M_ARITY", m_arity),
-        ("M_CELL", m_cell), ("C_FROM", c_from), ("C_HEADS", c_heads))
-    length(xs) <= 10000 || error("$n: $(length(xs)) entries, past the 10000 `types` holds")
-end
+big = [(n, length(xs)) for (n, xs) in (("FN_BYTES", flat(fn_names)), ("HEAD_BYTES", flat(head_names)), ("M_ARITY", m_arity),
+        ("M_CELL", m_cell), ("C_FROM", c_from), ("C_HEADS", c_heads)) if length(xs) > 10000]
+isempty(big) || error("past the 10000 entries that `types` holds: $big")
 all(n -> ncodeunits(n) < 256, [fn_names; head_names]) || error("a name past 255 bytes")
 table("FN_LENS", "Each partial function's names' lengths (#3031), without a `Base.` before them.", ncodeunits.(fn_names), "u8")
 table("FN_BYTES", "Those names' bytes, run together.", flat(fn_names), "u8")
