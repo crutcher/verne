@@ -71,6 +71,110 @@ times as large.) So many rounds are more than Verne's limit, and it would stop w
 
 For `d` from 2 on the quotient `n ÷ d` always fits, so nothing can go wrong. Julia 1.14.0-rc2 answers for 9223372036854775783 in 11 seconds.
 
+## The remainder of a power: right up to one number, wrong from the next
+
+```julia
+function modpow(b, e, m)
+    r = 1 % m
+    b = b % m
+    while e > 0
+        if e % 2 == 1
+            r = r * b % m
+        end
+        b = b * b % m
+        e = e ÷ 2
+    end
+    return r
+end
+```
+
+> **Proved:** for `Int64`s `b >= 0`, `e >= 0` and `m` from 1 to 3037000500, `modpow(b, e, m)` is the remainder of `b^e` by `m`.
+> 3961 steps are always enough.
+>
+> **Proved:** with the next `m` it is wrong. `modpow(3037000500, 2, 3037000501)` is -2746052118, and the remainder is 1.
+
+Both factors of `b * b` are below `m`, so the product fits as long as `(m - 1)^2` does. Base's `powermod` gives 1 here.
+`modpow(3, 200, 13)` is 9. For a negative `b` or `e` nothing is proved; in Julia, `modpow(-3, 1, 13)` is -3, and `powermod(-3, 1, 13)` is 10.
+
+## The check digit of card numbers
+
+```julia
+function luhn(n)
+    s = 0
+    double = false
+    while n > 0
+        d = n % 10
+        if double
+            d = 2d
+            if d > 9
+                d -= 9
+            end
+        end
+        s += d
+        double = !double
+        n = n ÷ 10
+    end
+    return s % 10 == 0
+end
+```
+
+From the right, every second digit counts double, less 9 if that has two figures; the sum must end in 0.
+
+> **Proved:** for every `Int64` above 0, it returns whether the number's digits pass this check. 1261 steps are always enough.
+>
+> **Proved:** if a number passes, every number that differs from it in one digit is refused (if the other number is an `Int64` too).
+>
+> **Proved:** it returns `true` for 0 and for every negative number.
+
+So one mistyped digit is always noticed: `luhn(79927398713)` is `true`, and `luhn(79927398710)` is `false`. The last sentence is a
+mistake that no list of card numbers shows: `luhn(-5)` is `true`. Ask for `n > 0` first.
+
+## A number read backwards
+
+```julia
+function reversenumber(n)
+    r = 0
+    while n > 0
+        r = 10r + n % 10
+        n ÷= 10
+    end
+    return r
+end
+```
+
+> **Proved:** for every `Int64` from 0 on, it returns the number with its digits in the other order, if that is an `Int64`. 1261 steps
+> are always enough.
+>
+> **Proved:** `reversenumber(1000000000000000099)` is -8546744073709551615.
+
+The second one is wrong: the digits in the other order make 9900000000000000001, which is no `Int64`. `reversenumber(1234)` is 4321,
+and `reversenumber(120)` is 21, since 021 is 21. For negative numbers nothing is proved; in Julia, `reversenumber(-12)` is 0.
+
+## The integer square root
+
+```julia
+function introot(n)
+    n < 0 && throw(DomainError(n, "negative"))
+    lo, hi = 0, 3037000500
+    while hi - lo > 1
+        mid = (lo + hi) ÷ 2
+        if mid * mid <= n
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+```
+
+> **Proved:** for every `Int64` from 0 on, it returns the number `r` with `r^2 <= n < (r + 1)^2`. 2061 steps are always enough.
+
+`introot(99)` is 9 and `introot(100)` is 10. For negative numbers it throws an error, and nothing is proved.
+
+The short way, `floor(Int, sqrt(n))`, is not always right, as Julia shows: for `n = 9223372030926249000` it gives 3037000499, whose square is
+`n + 1`. `introot` and Base's `isqrt` give 3037000498.
+
 ## Two programs without a loop
 
 ```julia
@@ -119,9 +223,14 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 | `isprime32` | [`Prime32`](../../crates/verne/prelude_laws/lemmas/Prime32.antt) | 224 | `<`, `*`, `<=`, `%`, `==`, `+`, `Int32` |
 | `isprime` | [`Prime`](../../crates/verne/prelude_laws/lemmas/Prime.antt) | 256 | `<`, `*`, `<=`, `%`, `==`, `+` |
 | `isprime` with `÷` | [`PrimeQuotient`](../../crates/verne/prelude_laws/lemmas/PrimeQuotient.antt) | 257 | `<`, `÷`, `<=`, `%`, `==`, `+` |
+| `modpow` | [`Power`](../../crates/verne/prelude_laws/lemmas/Power.antt) | 270 | `%`, `>`, `==`, `*`, `÷` |
+| `luhn` | [`Luhn`](../../crates/verne/prelude_laws/lemmas/Luhn.antt) | 333 | `>`, `%`, `*`, `-`, `+`, `!`, `÷`, `==` |
+| `reversenumber` | [`Reverse`](../../crates/verne/prelude_laws/lemmas/Reverse.antt) | 228 | `>`, `*`, `%`, `+`, `÷` |
+| `introot` | [`Root`](../../crates/verne/prelude_laws/lemmas/Root.antt) | 263 | `<`, `-`, `>`, `+`, `÷`, `*`, `<=` |
 | `myclamp` | [`Clamp`](../../crates/verne/prelude_laws/lemmas/Clamp.antt) | 121 | `<`, `>` |
 | `sort3` | [`Sort3`](../../crates/verne/prelude_laws/lemmas/Sort3.antt) | 141 | `>` |
 
 `>` is run from Base's own source, where it is `y < x`. The other operators on whole numbers are Verne's own built-in ones. The three
-prime programs share 203 lines about divisors ([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)). Each file is checked in
-one to four seconds, once the files that it builds on have been.
+prime programs share 203 lines about divisors ([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)), and
+`luhn` and `reversenumber` share 196 about digits ([`Digits`](../../crates/verne/prelude_laws/lemmas/Digits.antt)). Each file is checked in
+one to five seconds, once the files that it builds on have been.

@@ -46,6 +46,8 @@ needs a step for each branch: `CheckedAddBase`.
 | [`Clamp`](lemmas/Clamp.antt), [`Sort3`](lemmas/Sort3.antt) | `clamp-program` and `clamp-is` of `myclamp`; `sort3-program` and `sort3-is` of `sort3`: two small programs, with what they return for every three `Int64`s (#4423). |
 | [`Trial`](lemmas/Trial.antt) | Trial division as numbers and as `Int64`s' words: `prime-is` says what `prime` is, `free-all` that divisors up to the square root are enough, `stop` where `d * d <= n` stops although `d * d` wraps. |
 | [`Prime`](lemmas/Prime.antt), [`PrimeQuotient`](lemmas/PrimeQuotient.antt), [`Prime32`](lemmas/Prime32.antt) | Three programs with a loop (#4423): `isprime-program` of `isprime`, with `d * d <= n` and with `d <= n ÷ d`, for every `Int64`; and `wrong`, that with an `Int32` counter the first is wrong for `typemax(Int32)`. |
+| [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
+| [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
 
 ## The files that the build writes
 
@@ -79,6 +81,10 @@ the run, and one that says in the order of the numbers what the result is.
 | `sort3(a, b, c)` | It returns the same three numbers as a tuple, the smallest first. | `sort3-program`, `sort3-is` | `>` |
 | `isprime(n)`, with `d * d <= n` | `true` for the primes, `false` for every other number. Above `3037000499 ^ 2` it may take very long. | `isprime-program`, `Trial.prime-is` | none |
 | `isprime(n)`, with `d <= n ÷ d` | The same, and `182220030061` steps are always enough. | `isprime-program`, `Trial.prime-is` | none |
+| `luhn(n)` | For `n > 0`, whether the digits pass Luhn's check; `true` for every other number. One wrong digit is always noticed. | `luhn-number`, `luhn-notices`, `luhn-negative` | `>` |
+| `reversenumber(n)` | For `n >= 0`, the digits in the other order, if that is an `Int64`. | `reverse-every`, `reverse-right` | `>` |
+| `introot(n)` | For `n >= 0`, the integer square root. | `introot-program`, `root` | `>` |
+| `modpow(b, e, m)` | For `b, e >= 0` and `m` from 1 to `3037000500`, `b ^ e % m`; for the next `m` it is wrong. | `modpow-program`, `wrong` | `>` |
 | `isprime32(n)`, the first with an `Int32` counter | `isprime32(typemax(Int32))` is `false`, though that is a prime. | `wrong` | none |
 
 All also print nothing and leave the heap and the globals alone. The process is the one that every program starts from, with
