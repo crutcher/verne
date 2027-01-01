@@ -20,11 +20,11 @@ use crate::gbound::{evidence, object_in, split_run, type_var_at, var_at};
 use crate::gnodes::closed_id;
 use crate::gstore::scoped;
 use crate::gmatch::{ancestor_of, peel};
-use crate::gstore::GNode;
+use crate::gstore::{GArg, GNode};
 use crate::subtype::is_subtype;
 use crate::kinds::member_kinds;
 use crate::builtins::{NO_SUPER, TYPEOFBOTTOM};
-use crate::{find, nominal_le, same_list, Decl, Node};
+use crate::{find, nominal_le, same_list, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GRefute as sr };
 ghost { use Rattle.types.specs.GStore as sgst };
@@ -520,8 +520,94 @@ pub fn out_part(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: 
         }
         GNode::GTuple(xs) => tup_out(k, store, ds, g, tau, c, false, xs),
         GNode::GVararg(xs, _) => tup_out(k, store, ds, g, tau, c, true, xs),
-        GNode::App(w, _) => app_out(store, ds, *w, c),
+        GNode::App(w, xs) => app_out(store, ds, *w, c) || args_out(k, store, ds, g, tau, c, *w, xs),
         _ => false,
+    }
+}
+
+/// Whether the closed `c` names an instance of `w`, or of a subtype's name, one of whose parameters
+/// differs from `xs`' under any binder values (`sr.args_out`, #2061): `Array{Int,2}` is no `Array{T,1}`.
+fn args_out(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32], c: u32, w: u32, xs: &[GArg]) -> bool
+    ensures { result ≡ sr.args_out f store.old ds.now g.now tau.now c w xs.now }
+    ensures { store.new ≡ store.old }
+{
+    let ci = c as usize;
+    if ci >= store.len() {
+        return false;
+    }
+    let d = match &store[ci] {
+        Node::Nominal(d) => *d,
+        _ => return false,
+    };
+    if !kind_ok(ds, d) {
+        return false;
+    }
+    let e = match ancestor_of(ds.len(), ds, w, d) {
+        Some(e) => e,
+        None => return false,
+    };
+    if e >= ds.len() {
+        return false;
+    }
+    let ps: &[Param] = &ds[e].params;
+    if ps.len() != xs.len() {
+        return true;
+    }
+    let mut acc = false;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = param_out(f, store, ds, g, tau, &ps[i], &xs[i]) | acc;
+    }
+    acc
+}
+
+/// Whether an instance's parameter `p` differs from the argument `x` under any binder values
+/// (`sr.param_out`, #2061): two values that aren't the same; a value and a type; a type with a value
+/// `x` lacks (`out_part`), or that lacks one of a closed `x`.
+fn param_out(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32], p: &Param, x: &GArg) -> bool
+    ensures { result ≡ sr.param_out f store.old ds.now g.now tau.now p.now x.now }
+    ensures { store.new ≡ store.old }
+{
+    let own = match p {
+        Param::Declared(d) => find(store, &Node::Nominal(*d)),
+        Param::Ty(a) => Some(*a as usize),
+        _ => None,
+    };
+    let typed = match p {
+        Param::Declared(_) => true,
+        Param::Ty(_) => true,
+        _ => false,
+    };
+    match x {
+        GArg::GTy(k) => {
+            if !typed {
+                return closed_id(g, *k).is_some();
+            }
+            let c = match own {
+                Some(c) => c,
+                None => return false,
+            };
+            if c >= 4294967296 {
+                return false;
+            }
+            if out_part(f, store, ds, g, tau, c as u32, *k) {
+                return true;
+            }
+            match closed_id(g, *k) {
+                Some(a) => !is_subtype(store, ds, a, c as u32),
+                None => false,
+            }
+        }
+        _ => {
+            if typed {
+                return true;
+            }
+            match crate::gsettle::arg_param(g, x) {
+                Some(q) => !crate::gspecific::same_value(p, &q),
+                None => false,
+            }
+        }
     }
 }
 
@@ -862,11 +948,13 @@ fn leaf_from(f: usize, store: &[Node], ds: &[Decl], u: u32, i: usize) -> Option<
 }
 
 /// A binder's value in try `i` (`sr.pick`): for a diagonal one, the `i`th leaf candidate below its
-/// closed upper bound. Try an arm of a union or an interned declaration. Other binders get the bound.
-fn pick(i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, t: u32) -> Option<u32>
-    ensures { (sgst.as_step result, store.new) ≡ sr.pick i ds.now g.now b t store.old }
+/// closed upper bound. Try an arm of a union or an interned declaration. Other binders get the bound,
+/// or with `every` a leaf too where there is one (#2061).
+fn pick(every: bool, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, t: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.pick every i ds.now g.now b t store.old }
 {
-    if !diagonal(g, b) {
+    let diag = diagonal(g, b);
+    if !(diag | every) {
         return Some(t);
     }
     // A union already names candidates. Each arm still has to pass
@@ -874,7 +962,7 @@ fn pick(i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, t: u3
     let ti = t as usize;
     if ti < store.len() {
         if let Node::Union(xs) = &store[ti] {
-            return if i < xs.len() { Some(xs[i]) } else { None };
+            return if i < xs.len() { Some(xs[i]) } else if diag { None } else { Some(t) };
         }
     }
     match leaf_from(ds.len(), store, ds, t, i) {
@@ -885,13 +973,13 @@ fn pick(i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], b: u32, t: u3
                 None
             }
         }
-        None => None,
+        None => if diag { None } else { Some(t) },
     }
 }
 
 /// `upper_env` with `pick`'s values (`sr.leaf_env`).
-fn leaf_env(f: usize, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<Vec<u32>>
-    ensures { (sgst.as_step result, store.new) ≡ sr.leaf_env f i ds.now g.now sigma.now h store.old }
+fn leaf_env(every: bool, f: usize, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], h: u32) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ sr.leaf_env every f i ds.now g.now sigma.now h store.old }
 {
     if f == 0 {
         return Some(Vec::new());
@@ -904,11 +992,11 @@ fn leaf_env(f: usize, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode],
     match &g[j] {
         GNode::All(_, _, u, b) => {
             let t = close_at(&Put::Intern, k, store, ds, g, sigma, *u)?;
-            let c = pick(i, store, ds, g, *b, t)?;
+            let c = pick(every, i, store, ds, g, *b, t)?;
             let mut inner: Vec<u32> = Vec::new();
             inner.push(c);
             inner.extend_from_slice(sigma);
-            let rest = leaf_env(k, i, store, ds, g, &inner, *b)?;
+            let rest = leaf_env(every, k, i, store, ds, g, &inner, *b)?;
             let mut env: Vec<u32> = Vec::new();
             env.push(c);
             env.extend_from_slice(&rest);
@@ -937,18 +1025,18 @@ fn has_diag(f: usize, g: &[GNode], h: u32) -> bool
 }
 
 /// Tries `i`, `i + 1`, … of the leaf instances, `n` of them (`sr.refute_leaf`); the first `No` stands.
-fn refute_leaf(n: usize, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+fn refute_leaf(every: bool, n: usize, i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     requires { i + n < 4294967296 }
-    ensures { (result, store.new) ≡ sr.refute_leaf n i ds.now g.now a b store.old }
+    ensures { (result, store.new) ≡ sr.refute_leaf every n i ds.now g.now a b store.old }
 {
     if n == 0 {
         return Verdict::GaveUp;
     }
     let none: Vec<u32> = Vec::new();
-    let env = leaf_env(g.len(), i, store, ds, g, &none, a);
+    let env = leaf_env(every, g.len(), i, store, ds, g, &none, a);
     match refute_step(store, ds, g, a, b, env) {
         Verdict::No => Verdict::No,
-        _ => refute_leaf(n - 1, i + 1, store, ds, g, a, b),
+        _ => refute_leaf(every, n - 1, i + 1, store, ds, g, a, b),
     }
 }
 
@@ -959,11 +1047,23 @@ pub const LEAF_TRIES: usize = 3;
 fn leaf_or(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.leaf_or ds.now g.now a b store.old }
 {
-    if has_diag(g.len(), g, a) {
-        refute_leaf(LEAF_TRIES, 0, store, ds, g, a, b)
+    let v = if has_diag(g.len(), g, a) {
+        refute_leaf(false, LEAF_TRIES, 0, store, ds, g, a, b)
     } else {
         Verdict::GaveUp
+    };
+    match v {
+        Verdict::No => Verdict::No,
+        _ => refute_leaf(true, LEAF_TRIES, 0, store, ds, g, a, b),
     }
+}
+
+/// The `i`th sample of `h`'s run of binders (`sr.sample`, #2061): a leaf for each where there is one below
+/// its bound. `leaf_or` tries the same ones, so a method whose signature's samples were made can be told
+/// from another's.
+pub fn sample(i: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], h: u32) -> Option<Vec<u32>> {
+    let none: Vec<u32> = Vec::new();
+    leaf_env(true, g.len(), i, store, ds, g, &none, h)
 }
 
 /// `a <: b` refuted by `a`'s instance at its upper bounds, then by its leaf instances (`sr.refute_go`).
