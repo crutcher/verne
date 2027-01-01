@@ -63,3 +63,11 @@ end
 
 #@ base/Base_compiler.jl:321-321
 ==(x, y) = x === y
+
+# ---- arrays (#2061)
+
+#@ base/Base_compiler.jl:137-137
+convert(::Type{Any}, Core.@nospecialize x) = x
+
+#@ base/Base_compiler.jl:138-138
+convert(::Type{T}, x::T) where {T} = x

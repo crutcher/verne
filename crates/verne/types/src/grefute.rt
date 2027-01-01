@@ -17,9 +17,9 @@ use crate::premises::sup_abstract;
 use crate::flags::decl_abstract;
 use crate::gsearch::{arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
 use crate::gbound::{evidence, object_in, split_run, type_var_at, var_at};
-use crate::glift::{climbed, lifted, run_len, split};
+use crate::glift::{as_args, opened, one_arg, climbed, levelled, lifted, run_len, split};
 use crate::gnodes::closed_id;
-use crate::gstore::scoped;
+use crate::gstore::{copy_store, put_g, scoped};
 use crate::gmatch::{ancestor_of, fresh, match_at, peel};
 use crate::gstore::{GArg, GNode};
 use crate::subtype::is_subtype;
@@ -679,8 +679,36 @@ pub fn out_part(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: 
         GNode::GTuple(xs) => tup_out(k, store, ds, g, tau, c, false, xs),
         GNode::GVararg(xs, _) => tup_out(k, store, ds, g, tau, c, true, xs),
         GNode::App(w, xs) => app_out(store, ds, *w, c) || args_out(k, store, ds, g, tau, c, *w, xs),
+        GNode::GUnion(xs) => union_out(store, ds, g, xs, c),
         _ => false,
     }
+}
+
+/// Whether one value of the closed `c` is in none of the members `xs` (`sr.union_out`): an instance of the declared type
+/// `c`, or `Any`'s foreign value, where each member applies a type name that it has nowhere in its chain, or is a closed
+/// type not above `c`.
+fn union_out(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], c: u32) -> bool {
+    if c as usize >= store.len() {
+        return false;
+    }
+    match &store[c as usize] {
+        Node::Any => {}
+        Node::Nominal(_) => {}
+        _ => return false,
+    }
+    for &x in xs {
+        let out = match closed_id(g, x) {
+            Some(cb) => !is_subtype(store, ds, c, cb),
+            None => match head_name(g.len(), g, x) {
+                Some(w) => app_out(store, ds, w, c),
+                None => false,
+            },
+        };
+        if !out {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether the open `h`, instances of one type name for a run of binders, is not the declared type `x`, in `f` steps
@@ -1129,6 +1157,7 @@ fn part_ok(f: usize, g: &[GNode], h: u32) -> bool
         GNode::GTuple(_) => true,
         GNode::GVararg(_, _) => true,
         GNode::App(_, _) => true,
+        GNode::GUnion(_) => true,
         _ => false,
     }
 }
@@ -1479,7 +1508,26 @@ pub fn refute(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -
 pub fn sub_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.sub_open store.old ds.now g.now a b }
 {
-    sub_open_at(SPLITS, store, ds, g, a, b)
+    match sub_open_at(SPLITS, store, ds, g, a, b) {
+        Verdict::GaveUp => match as_args(g, a, b) {
+            Some((g2, a2, b2)) => no_values(sub_open_at(SPLITS, store, ds, &g2, a2, b2)),
+            None => match opened(store, g, a, b) {
+                Some((g2, a2, b2)) => no_values(sub_open_at(SPLITS, store, ds, &g2, a2, b2)),
+                None => Verdict::GaveUp,
+            },
+        },
+        v => v,
+    }
+}
+
+/// A verdict without the binders' values, which aren't the asked signature's (`sr.no_values`).
+fn no_values(v: Verdict) -> Verdict
+    ensures { result ≡ sr.no_values v }
+{
+    match v {
+        Verdict::Yes(_) => Verdict::Yes(Vec::new()),
+        v => v,
+    }
 }
 
 /// `sub_open`, a union that names none of its signature's variables taken member by member (`sr.sub_open_at`): of
@@ -1522,9 +1570,33 @@ fn sub_open_at(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32
     }
 }
 
-/// `sub_open`, each argument's own binders in front (`sr.sub_open_in`).
+/// `sub_open`, each argument's own binders in front (`sr.sub_open_in`): as they stand, and where that gives up and
+/// one of them takes any number of arguments, at fixed numbers (`levelled`).
 fn sub_open_in(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.sub_open_in store.old ds.now g.now a b }
+{
+    match sub_open_one(store, ds, g, a, b) {
+        Verdict::GaveUp => match levelled(store, g, a, b) {
+            Some((g2, pairs, full)) => {
+                let mut all = full;
+                for &(a2, b2) in &pairs {
+                    match sub_open_one(store, ds, &g2, a2, b2) {
+                        Verdict::Yes(_) => {}
+                        Verdict::No => return Verdict::No,
+                        Verdict::GaveUp => all = false,
+                    }
+                }
+                if all { Verdict::Yes(Vec::new()) } else { Verdict::GaveUp }
+            }
+            None => Verdict::GaveUp,
+        },
+        v => v,
+    }
+}
+
+/// `sub_open_in` of the two as they stand (`sr.sub_open_one`).
+fn sub_open_one(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_open_one store.old ds.now g.now a b }
 {
     let first = match search_open(store, ds, g, a, b) {
         Verdict::GaveUp => match climbed(g, a, b) {
@@ -2009,6 +2081,24 @@ fn sub_closed_in(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32
     }
     match sub_whole(store, ds, g, c, b) {
         Verdict::GaveUp => split_tuple(store, ds, g, c, b),
+        v => v,
+    }
+}
+
+/// `c <: b` as `<:` and `isa` ask it (`sr.sub_type`, #2061): `sub_closed`'s verdict, and where it gives up, `Tuple{c}`'s below
+/// `Tuple{b}` if neither is a signature, or the one at fixed numbers of arguments (`levelled`).
+pub fn sub_type(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_type store.old ds.now g.now c b }
+{
+    match sub_closed(store, ds, g, c, b) {
+        Verdict::GaveUp => {
+            let mut g2 = copy_store(g);
+            let Some(a) = put_g(&mut g2, GNode::Closed(c)) else { return Verdict::GaveUp };
+            match one_arg(store, &mut g2, c, b) {
+                Some((c2, b2)) => sub_closed(store, ds, &g2, c2, b2),
+                None => sub_open(store, ds, &g2, a, b),
+            }
+        }
         v => v,
     }
 }

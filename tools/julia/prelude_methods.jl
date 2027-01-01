@@ -171,8 +171,9 @@ for m in mods, n in names(m; all = true)
     ms = collect(methods(f))
     k = count(pinned, ms)
     k == 0 && (isempty(ms) || !(string(nameof(f)) in declared)) && continue
-    # Another function of a declared name, of a submodule (`Iterators.peek`): the prelude has none of it.
-    k == 0 && home !== Base && home !== Core && isdefined(Base, nameof(f)) && getglobal(Base, nameof(f)) !== f && continue
+    # Another function of a declared name, of `Core` or a submodule (`Core.convert`, `Iterators.peek`): the prelude
+    # has none of it, and the name is Base's function.
+    k == 0 && home !== Base && isdefined(Base, nameof(f)) && getglobal(Base, nameof(f)) !== f && continue
     push!(counts, (name, k, length(ms)))
     k < length(ms) || continue
     push!(partial, name)
