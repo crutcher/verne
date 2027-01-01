@@ -142,6 +142,13 @@ export function generators(): Generator[] {
       inputs: readdirSync(join(ROOT, cratePath("lower"), "prelude", "base")).sort().map((f) => `${cratePath("lower")}/prelude/base/${f}`),
     },
     {
+      gen: "tools/julia/own_text.jl",
+      command: julia("tools/julia/own_text.jl"),
+      outputs: [`${cratePath("eval")}/src/own_text.rt`, `${cratePath("eval")}/specs/OwnText.antt`],
+      needs: "julia",
+      keyed: true,
+    },
+    {
       gen: "tools/julia/base_methods.jl",
       command: julia("tools/julia/base_methods.jl"),
       outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
