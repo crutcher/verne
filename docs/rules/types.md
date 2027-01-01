@@ -47,7 +47,7 @@ println((f(()), f((1,))))
 ([`reduce_empty_iter`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/reduce.jl#L385)).
 
 **`f(::DataType)` wins over `f(::Type{T}) where {T}`, but not when `T` has a bound.**
-*promised* · Exact · Verne refuses it so far ([#2462](https://github.com/crutcher/verne/issues/2462))
+*promised* · Exact · Verne agrees
 
 ```julia
 f(::Type{T}) where {T} = "any type"
