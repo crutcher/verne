@@ -1,0 +1,223 @@
+-- Which heap cells a state can reach (RFC 02 and 03; #1638, #945, #4604): the one definition that a collector, a
+-- bound on live objects and cheap snapshots share. Three parts: the handles that each part of a state names
+-- (`state_refs` and what it stands on, lists that compute); the handles that the host was given (`given`), which a
+-- state doesn't hold; and the least set of cells that has both and is closed under what a cell's elements name
+-- (`Reach`). Cells are read through the heap's interface alone (`Slots.antt`'s `read_in`), so the definition holds
+-- of every `Model`. What it is good for is in `lemmas/Reach.antt`.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from Rattle.base.specs use Value, Values, Exception, tuple, instance, ref, ptr, vnil, vcons, inexact_error, method_error,
+    type_error, bounds_error, method_ambiguity, method_candidates, type_error_in, domain_error, string_index_error,
+    inexact_to, construct_error, method_instance, thrown_value
+from Rattle.ir.specs use Stmt, Operand, Rhs, literal, rhs_call, rhs_atom, call, atom, assign, gotoifnot, ret,
+    define_method, declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct, declare_global,
+    foreign_call, foreign_global, leave, pop_exception
+from Rattle.xir.specs use XStmt, julia
+use Rattle.eval.specs.Code as co
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Heap use Model, placed
+from Rattle.eval.specs.Process use Process, Store, Event, uncaught, Global, Partition, PartKind, constant_p, UserModule, Cell, chain
+use Rattle.eval.specs.Store as st
+from Rattle.eval.specs.Slots use read_in, size_in
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.EvalIr use Raised, Frame, Machine, Suspended, Pending, State, Asked, ask_call, ask_new, ask_address,
+    prog_bodies
+from Rattle.eval.specs.Interaction use Exchange, asked, told
+from Rattle.eval.specs.AddressLaws use later
+
+-- ---- Lists of handles
+
+-- `d` is one of `ds`.
+abbrev pub In : ℕ → List ℕ → Type 0
+In d [] = ⊥
+In d (x ∷ xs) = (d ≡ x) ⊎ In d xs
+
+-- What the elements of a list name, and what a value that may be missing names.
+abbrev pub each : {A : Type 0} → (A → List ℕ) → List A → List ℕ
+each f [] = []
+each f (x ∷ xs) = f x ++ each f xs
+
+abbrev pub maybe : {A : Type 0} → (A → List ℕ) → Option A → List ℕ
+maybe f none = []
+maybe f (some x) = f x
+
+-- ---- What each part of a state names
+
+-- A value names a cell as a mutable object (`ref`) or as a pointer into one (`ptr`).
+abbrev mutual
+  pub value_refs : Value → List ℕ
+  value_refs (tuple xs) = values_refs xs
+  value_refs (instance d n v) = value_refs v
+  value_refs (ref d c n) = c ∷ []
+  value_refs (ptr d (some c) o n) = c ∷ []
+  value_refs v = []
+  pub values_refs : Values → List ℕ
+  values_refs vnil = []
+  values_refs (vcons x xs) = value_refs x ++ values_refs xs
+
+abbrev pub exc_refs : Exception → List ℕ
+exc_refs (inexact_error n v) = value_refs v
+exc_refs (method_error n vs) = each value_refs vs
+exc_refs (type_error v) = value_refs v
+exc_refs (bounds_error v vs) = value_refs v ++ each value_refs vs
+exc_refs (method_ambiguity n vs cs w) = each value_refs vs
+exc_refs (method_candidates n vs cs w) = each value_refs vs
+exc_refs (type_error_in a b c v) = value_refs v
+exc_refs (domain_error v n) = value_refs v
+exc_refs (string_index_error v i) = value_refs v
+exc_refs (inexact_to f t v) = value_refs v
+exc_refs (construct_error n vs) = each value_refs vs
+exc_refs (method_instance n vs cs w d) = each value_refs vs
+exc_refs (thrown_value v) = value_refs v
+exc_refs e = []
+
+-- Code can name cells too, in its literals: then no frame and no global needs to hold them.
+abbrev pub operand_refs : Operand → List ℕ
+operand_refs (literal v) = value_refs v
+operand_refs x = []
+
+abbrev pub rhs_refs : Rhs → List ℕ
+rhs_refs (rhs_call xs) = each operand_refs xs
+rhs_refs (rhs_atom x) = operand_refs x
+
+abbrev pub stmt_refs : Stmt → List ℕ
+stmt_refs (call xs) = each operand_refs xs
+stmt_refs (atom x) = operand_refs x
+stmt_refs (assign t r) = rhs_refs r
+stmt_refs (gotoifnot x l) = operand_refs x
+stmt_refs (ret x) = operand_refs x
+stmt_refs (define_method n ts vs k) = each operand_refs ts ++ each operand_refs vs
+stmt_refs (declare_type n x) = operand_refs x
+stmt_refs (declare_struct n x mu fs ts ps k) = operand_refs x ++ each operand_refs ts ++ each operand_refs ps
+stmt_refs (new_struct xs) = each operand_refs xs
+stmt_refs (declare_const n x) = operand_refs x
+stmt_refs (reserve_struct n x mu fs k) = operand_refs x
+stmt_refs (fill_struct x ts) = operand_refs x ++ each operand_refs ts
+stmt_refs (declare_global n x) = operand_refs x
+stmt_refs (foreign_call f xs) = each operand_refs xs
+stmt_refs (foreign_global e x) = operand_refs x
+stmt_refs (leave xs) = each operand_refs xs
+stmt_refs (pop_exception x) = operand_refs x
+stmt_refs s = []
+
+abbrev pub xstmt_refs : XStmt → List ℕ
+xstmt_refs (julia s) = stmt_refs s
+
+abbrev pub code_refs : Code → List ℕ
+code_refs ci = each xstmt_refs (co.statements ci)
+
+abbrev pub bodies_refs : Option (List Code) → List ℕ
+bodies_refs bs = each code_refs (prog_bodies bs)
+
+-- A global: its cell, and the constants of all its partitions, since code that runs in an old world reads the old ones.
+abbrev pub kind_refs : PartKind → List ℕ
+kind_refs (constant_p v) = value_refs v
+kind_refs k = []
+
+abbrev pub part_refs : Partition → List ℕ
+part_refs q = kind_refs (Partition.kind q)
+
+abbrev pub global_refs : Global → List ℕ
+global_refs g = maybe value_refs (Global.cell g) ++ each part_refs (chain g)
+
+abbrev pub module_refs : UserModule → List ℕ
+module_refs u = each global_refs (UserModule.globals u)
+
+abbrev pub event_refs : Event → List ℕ
+event_refs (uncaught e) = exc_refs e
+event_refs e = []
+
+abbrev pub store_refs : Store → List ℕ
+store_refs s = each global_refs (Store.globals s) ++ each global_refs (Store.base_globals s)
+  ++ each module_refs (Store.modules s) ++ bodies_refs (Store.bodies s)
+
+-- The heap is no root: a cell counts only if something else reaches it.
+abbrev pub process_refs : Process → List ℕ
+process_refs p = store_refs (st.store_of p) ++ each event_refs (Process.trace p)
+
+-- A frame's `excs` are the exceptions that its `catch` blocks are handling.
+abbrev pub raised_refs : Raised → List ℕ
+raised_refs r = exc_refs (Raised.exc r)
+
+abbrev pub frame_refs : Frame → List ℕ
+frame_refs f = each (maybe value_refs) (Frame.slots f) ++ each (maybe value_refs) (Frame.values f)
+  ++ each (maybe value_refs) (Frame.statics f) ++ each raised_refs (Frame.excs f)
+
+abbrev pub cell_refs : Cell → List ℕ
+cell_refs x = each value_refs (Cell.fields x)
+
+abbrev pub request_refs : fx.Request → List ℕ
+request_refs q = each value_refs (fx.Request.operands q) ++ each (λ b. fx.Buffer.place b ∷ []) (fx.Request.buffers q)
+
+abbrev pub asked_refs : Asked → List ℕ
+asked_refs (ask_call q) = request_refs q
+asked_refs (ask_new x) = cell_refs x
+asked_refs (ask_address b c o) = c ∷ []
+asked_refs q = []
+
+abbrev pub state_refs : State → List ℕ
+state_refs s = frame_refs (Machine.frame (State.m s)) ++ each (λ c. frame_refs (Suspended.frame c)) (State.callers s)
+  ++ maybe (λ p. asked_refs (Pending.request p)) (State.pending s) ++ process_refs (Machine.process (State.m s))
+
+-- ---- What the host was given
+
+-- A call's operands and buffers, and a cell whose address was asked. An `alloc` gives nothing here, although the host
+-- picks the new cell's handle: the host may keep the number, but it has no pointer to the cell until it is asked for one.
+abbrev pub ask_refs : fx.Ask → List ℕ
+ask_refs (fx.call q) = request_refs q
+ask_refs (fx.address c) = c ∷ []
+ask_refs q = []
+
+-- From the log that `Interaction.recorded` keeps beside the binding's own state.
+abbrev pub exchange_refs : Exchange → List ℕ
+exchange_refs (asked q r) = ask_refs q
+exchange_refs (told e w) = event_refs e
+
+abbrev pub given : List Exchange → List ℕ
+given log = each exchange_refs log
+
+-- What a reply names, but for the handle of a new cell, which names no older one.
+abbrev pub reply_refs : fx.Reply → List ℕ
+reply_refs (fx.returned v ws) = value_refs v
+reply_refs (fx.threw e) = exc_refs e
+reply_refs (fx.pointed c o) = c ∷ []
+reply_refs r = []
+
+-- ---- Reachable
+
+-- The roots of a run that is at state `s`: its own code `ci`, the program's bodies `bs`, and the exchanges so far.
+abbrev pub roots : Code → Option (List Code) → List Exchange → State → List ℕ
+roots ci bs log s = code_refs ci ++ bodies_refs bs ++ given log ++ state_refs s
+
+pub data Reach (M : Model Cell) (h : Model.H M) (rs : List ℕ) : ℕ → Type 0 where
+  root : {c : ℕ} → In c rs → Reach M h rs c
+  through : {d : ℕ} (c k : ℕ) (v : Value) → Reach M h rs c → read_in M h c k ≡ some v → In d (value_refs v) → Reach M h rs d
+
+-- Cell `c` can be reached from the state.
+abbrev pub Live : Code → Option (List Code) → List Exchange → State → ℕ → Type 0
+Live ci bs log s c = Reach placed (st.heap_of (Machine.process (State.m s))) (roots ci bs log s) c
+
+-- ---- Marks
+
+-- The marks `P` hold all of `ds`.
+abbrev pub Marked : (ℕ → Type 0) → List ℕ → Type 0
+Marked P ds = (d : ℕ) → In d ds → P d
+
+-- They are closed: an element of a marked cell names marked cells only.
+abbrev pub Closed : (M : Model Cell) → Model.H M → (ℕ → Type 0) → Type 0
+Closed M h P = (c k : ℕ) (v : Value) → P c → read_in M h c k ≡ some v → Marked P (value_refs v)
+
+-- Two heaps, of one model or of two, have the same elements in every marked cell.
+abbrev pub Alike : (M N : Model Cell) → Model.H M → Model.H N → (ℕ → Type 0) → Type 0
+Alike M N h g P = (c : ℕ) → P c → ((k : ℕ) → read_in M h c k ≡ read_in N g c k) × (size_in M h c ≡ size_in N g c)
+
+-- ---- A law on a binding
+
+-- From `s0` on, the host names only cells that it was given: what a reply names was in an earlier ask, or is in this one.
+-- `AddressLaws.antt`'s four don't give it, and a collector needs it (`lemmas/ReachHost.antt`).
+abbrev pub NamesGiven : {S : Type 0} → fx.Answer S → S → Type 0
+NamesGiven a s0 = (qs : List fx.Ask) (q : fx.Ask) (d : ℕ) → In d (reply_refs (a (later a s0 qs) q).0)
+  → In d (each ask_refs qs) ⊎ In d (ask_refs q)

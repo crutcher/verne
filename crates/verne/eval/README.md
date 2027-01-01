@@ -1372,3 +1372,20 @@ one table since #1766):
 
 - **In the Julia oracle, pass mixed arguments as a tuple, not an array:** `[-70, false]` promotes
   the `Bool` to an `Int64`, and `println` then prints `-700`.
+
+## Exported lemmas (`lemmas/Reach.antt`, #1638)
+
+What a run can still reach (`specs/Reach.antt`), over any heap of `specs/Heap.antt`: for a collector, for keeping many states, and for a bound
+on live objects (#4604). The roots (`roots`) are the code's literals, the method bodies, the handles the host was given
+(`given`, from the log that `recorded` keeps) and the state's frames, globals, pending request and trace; `Reach` is the least set with the
+roots that is closed under the heap's references, and `Live` is that set for a state. `Rattle.eval.specs.Lemmas.Reach`, `.ReachHost`, `.ReachExamples`.
+
+| Name | Says |
+|---|---|
+| `reach-least`, `reach-roots`, `reach-closed` | Marks that hold the roots and are closed under references hold everything reachable; the reachable cells are such marks. |
+| `read-alike`, `closed-alike`, `field-alike` | An element read through a marked handle is the same in two heaps that are alike on the marked cells (`Alike`), and names marked cells. |
+| `read-held`, `global-held` | The value of a slot, an `SSAValue`, a literal or a module's global names only cells that the roots name. |
+| `write-closed`, `write-alike`, `put-closed`, `put-alike`, `add-closed`, `add-alike` | A write through a marked handle and a new cell keep marks closed and two heaps alike. |
+| `given-live`, `reply-live`, `frame-live` | What the host was given is live, and so is every cell a reply names, under a binding that keeps `NamesGiven`. |
+| `counted-given`, `layout-keeps`, `layout-fails` | Today's numbered addresses keep `NamesGiven`; the four laws of `specs/AddressLaws.antt` don't imply it. |
+| `literal-only`, `nothing-live`, `host-only`, `brought-back` | A cell that only a literal names, and one that only the host still knows and gives back. |
