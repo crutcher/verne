@@ -1,0 +1,242 @@
+-- **A call of a function gives an `Int64` in each parameter that the entered body's methods declare so** (#4391):
+-- `ValidEnter`'s `entered-valid` as a check of a process that calls keep.
+--
+-- - `ints_declared A bs p`: each method in `p`'s table whose body is `b` declares `Int64` at each place of `A b`,
+--   and `b` isn't a vararg's. A body may have several methods, of which each has to declare it: that is what
+--   `for T in (Int64, Float64); global f(x::T) = (x + 1; x); end` lacks, and the check says so.
+-- - `declared-kept`: a step that changes nothing defined but the type store, and only grows that, keeps it.
+-- - `call-ints`: from a valid machine that passes the check, a call of a function that isn't a builtin's.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr
+from Rattle.facts.specs.Lemmas.Cases use dec_opt, and-l, and-r
+from Rattle.facts.specs.Lemmas.Interning use Prefix, prefix-refl
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.base.specs use Value, TyRef, ty_a, ok, function, refused
+from Rattle.types.types use Node, Nominal, builtins-INT64
+from Rattle.types.specs.Lemmas.Leaf use column
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.ir.specs use Operand
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+from Rattle.eval.specs.Monad use Step, MS, traverse
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use defs_of, seals_of
+from Rattle.eval.specs.Effects use defined, types_of, TypesGrew
+from Rattle.eval.specs.EvalIr use Machine, Frame, Called, ready, enter, asked, s_apply, s_fn, s_user_call, made_found, made_value, owned_entry,
+    probe, read, read_m, prog_bodies
+from Rattle.eval.specs.Lemmas.Calling use dispatch_type-prefix, probe-types, reads-same
+from Rattle.eval.specs.Lemmas.Entering use apply_type_of
+from Rattle.eval.specs.Lemmas.Valid use fits_l
+from Rattle.eval.specs.Lemmas.ValidStep use ValidM, sound-reads, fits_s, fits_ops
+from Rattle.eval.specs.Lemmas.ValidApply use probe-valid
+from Rattle.eval.specs.Lemmas.ValidSlot use int_slot, chosen_entry, chosen_body, IntColumn
+from Rattle.eval.specs.Lemmas.ValidEnter use entered-valid
+
+-- ---- The check
+
+abbrev pub is_int64 : Option Node → Bool
+is_int64 (some (Nominal d)) = eqb d builtins-INT64
+is_int64 other = false
+
+abbrev pub int_child : List Node → Option ℕ → Bool
+int_child s (some c) = is_int64 (get_elem? s c)
+int_child s none = false
+
+abbrev pub int_at : List Node → Option Node → ℕ → Bool
+int_at s (some n) i = int_child s (column n i)
+int_at s none i = false
+
+-- Whether a signature declares `Int64` itself at place `i`, the callee being place 0. One with binders doesn't pass.
+abbrev pub int_param : List Node → TyRef → ℕ → Bool
+int_param s (ty_a h) i = int_at s (get_elem? s h) i
+int_param s other i = false
+
+abbrev pub int_params : List Node → TyRef → List ℕ → Bool
+int_params s t [] = true
+int_params s t (i ∷ is) = int_param s t i && int_params s t is
+
+-- One method, by the body that it enters.
+abbrev pub method_ints : (Code → List ℕ) → List Node → TyRef → Option Code → Bool
+method_ints A s t none = true
+method_ints A s t (some b) = elim (A b) [ | [] ↦ true | i ∷ is ↦ not (co.isva b) && int_params s t (i ∷ is) ]
+
+abbrev pub table_ints : (Code → List ℕ) → List Code → List Node → List Entry → Bool
+table_ints A bs s [] = true
+table_ints A bs s (e ∷ es) = method_ints A s (Entry.sig e) (get_elem? bs (Entry.method e)) && table_ints A bs s es
+
+abbrev pub ints_declared : (Code → List ℕ) → List Code → Process → Bool
+ints_declared A bs p = table_ints A bs (types_of p) (pr.Defs.table (defs_of p))
+
+-- ---- Kept while the type store grows
+
+there : (s x : List Node) (k : ℕ) (n : Node) → get_elem? s k ≡ some n → get_elem? (s ++ x) k ≡ some n
+there [] x k n h = absurd (grind (h))
+there (y ∷ s) x zero n h = h
+there (y ∷ s) x (suc k) n h = there s x k n h
+
+pub prefix-there : (s t : List Node) (k : ℕ) (n : Node) → Prefix s t → get_elem? s k ≡ some n → get_elem? t k ≡ some n
+prefix-there s t k n (x, e) h = subst (λ u. get_elem? u k ≡ some n) (sym e) (there s x k n h)
+
+child-grew : (s t : List Node) (o : Option ℕ) → Prefix s t → int_child s o ≡ true → int_child t o ≡ true
+child-grew s t none p h = h
+child-grew s t (some c) p h = elim (dec_opt (get_elem? s c)) [
+  | inl x ↦ grind (h, x.1, prefix-there s t c x.0 p x.1)
+  | inr n ↦ absurd (grind (h, n))
+]
+
+param-grew : (s t : List Node) (r : TyRef) (i : ℕ) → Prefix s t → int_param s r i ≡ true → int_param t r i ≡ true
+param-grew s t (ty_a h) i p e = elim (dec_opt (get_elem? s h)) [
+  | inl x ↦ rw (prefix-there s t h x.0 p x.1) (child-grew s t (column x.0 i) p (subst (λ o. int_at s o i ≡ true) x.1 e))
+  | inr n ↦ absurd (grind (e, n))
+]
+param-grew s t other i p e = absurd (grind (e))
+
+params-grew : (s t : List Node) (r : TyRef) (is : List ℕ) → Prefix s t → int_params s r is ≡ true → int_params t r is ≡ true
+params-grew s t r [] p h = refl
+params-grew s t r (i ∷ is) p h = grind (param-grew s t r i p (and-l (int_param s r i) (int_params s r is) h), params-grew s t r is p (and-r (int_param s r i) (int_params s r is) h))
+
+method-grew : (A : Code → List ℕ) (s t : List Node) (r : TyRef) (o : Option Code) → Prefix s t → method_ints A s r o ≡ true → method_ints A t r o ≡ true
+method-grew A s t r none p h = refl
+method-grew A s t r (some b) p h = go (A b) h
+  where
+    go : (l : List ℕ) → elim l as (λ l. Bool) [ | [] ↦ true | i ∷ is ↦ not (co.isva b) && int_params s r (i ∷ is) ] ≡ true
+        → elim l as (λ l. Bool) [ | [] ↦ true | i ∷ is ↦ not (co.isva b) && int_params t r (i ∷ is) ] ≡ true
+    go [] h = refl
+    go (i ∷ is) h = grind (and-l (not (co.isva b)) (int_params s r (i ∷ is)) h, params-grew s t r (i ∷ is) p (and-r (not (co.isva b)) (int_params s r (i ∷ is)) h))
+
+pub table-grew : (A : Code → List ℕ) (bs : List Code) (s t : List Node) (es : List Entry) → Prefix s t → table_ints A bs s es ≡ true → table_ints A bs t es ≡ true
+table-grew A bs s t [] p h = refl
+table-grew A bs s t (e ∷ es) p h =
+  let o = get_elem? bs (Entry.method e) in
+  grind (method-grew A s t (Entry.sig e) o p (and-l (method_ints A s (Entry.sig e) o) (table_ints A bs s es) h),
+    table-grew A bs s t es p (and-r (method_ints A s (Entry.sig e) o) (table_ints A bs s es) h))
+
+-- **A step that defines nothing but types keeps the check.**
+pub declared-kept : (A : Code → List ℕ) (bs : List Code) (p q : Process) → defined q ≡ defined p → TypesGrew p q → ints_declared A bs p ≡ true → ints_declared A bs q ≡ true
+declared-kept A bs p q d g h =
+  subst (λ es. table_ints A bs (types_of q) es ≡ true) (sym (ap (λ x. pr.Defs.table (pr.Store.defs x.0)) d))
+    (table-grew A bs (types_of p) (types_of q) (pr.Defs.table (defs_of p)) g h)
+
+-- ---- What it says of one method
+
+abbrev pub listed : ℕ → List ℕ → Bool
+listed i [] = false
+listed i (j ∷ is) = eqb i j || listed i is
+
+method-at : (A : Code → List ℕ) (bs : List Code) (s : List Node) (es : List Entry) (k : ℕ) (e : Entry) → table_ints A bs s es ≡ true → get_elem? es k ≡ some e
+    → method_ints A s (Entry.sig e) (get_elem? bs (Entry.method e)) ≡ true
+method-at A bs s [] k e h g = absurd (grind (g))
+method-at A bs s (x ∷ es) zero e h g = grind (h, g)
+method-at A bs s (x ∷ es) (suc k) e h g = method-at A bs s es k e (and-r (method_ints A s (Entry.sig x) (get_elem? bs (Entry.method x))) (table_ints A bs s es) h) g
+
+params-at : (s : List Node) (t : TyRef) (is : List ℕ) (i : ℕ) → int_params s t is ≡ true → listed i is ≡ true → int_param s t i ≡ true
+params-at s t [] i h m = absurd (grind (m))
+params-at s t (j ∷ is) i h m = elim (eqb i j) as (λ c. eqb i j ≡ c → int_param s t i ≡ true) [
+  | true ↦ λ e. let same : i ≡ j = grind (e) in rw same (and-l (int_param s t j) (int_params s t is) h)
+  | false ↦ λ e. params-at s t is i (and-r (int_param s t j) (int_params s t is) h) (grind (m, e))
+] refl
+
+body-at : (A : Code → List ℕ) (s : List Node) (t : TyRef) (b : Code) (i : ℕ) → method_ints A s t (some b) ≡ true → listed i (A b) ≡ true
+    → (co.isva b ≡ false) × (int_param s t i ≡ true)
+body-at A s t b i h m = go (A b) h m
+  where
+    go : (l : List ℕ) → elim l as (λ l. Bool) [ | [] ↦ true | i ∷ is ↦ not (co.isva b) && int_params s t (i ∷ is) ] ≡ true → listed i l ≡ true → (co.isva b ≡ false) × (int_param s t i ≡ true)
+    go [] h m = absurd (grind (m))
+    go (j ∷ is) h m = (grind (and-l (not (co.isva b)) (int_params s t (j ∷ is)) h), params-at s t (j ∷ is) i (and-r (not (co.isva b)) (int_params s t (j ∷ is)) h) m)
+
+-- A column that passes, by its parts.
+param-parts : (s : List Node) (t : TyRef) (i : ℕ) → int_param s t i ≡ true
+    → (h : ℕ) × (n : Node) × (c : ℕ) × (t ≡ ty_a h) × (get_elem? s h ≡ some n) × (column n i ≡ some c) × (get_elem? s c ≡ some (Nominal builtins-INT64))
+param-parts s (ty_a h) i e = elim (dec_opt (get_elem? s h)) [
+  | inr n ↦ absurd (grind (e, n))
+  | inl x ↦ elim (dec_opt (column x.0 i)) [
+      | inr n ↦ absurd (grind (e, x.1, n))
+      | inl c ↦ (h, x.0, c.0, refl, x.1, c.1, node (get_elem? s c.0) (grind (e, x.1, c.1)))
+    ]
+]
+  where
+    node : (o : Option Node) → is_int64 o ≡ true → o ≡ some (Nominal builtins-INT64)
+    node none h = absurd (grind (h))
+    node (some (Nominal d)) h = let same : d ≡ builtins-INT64 = grind (h) in ap (λ d. some (Nominal d)) same
+    node (some other) h = absurd (grind (h))
+param-parts s other i e = absurd (grind (e))
+
+-- ---- The call
+
+-- What an entering `s_apply` had: the chosen entry, whose body it enters.
+apply-entry : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2) → (e : Entry) × (chosen_entry fv vs m ≡ some e) × (k ≡ suc (Entry.method e))
+apply-entry bs dl fv vs m k fr m2 h = elim (dec_opt (chosen_entry fv vs m)) [
+  | inl x ↦ (x.0, x.1, grind (h, x.1))
+  | inr n ↦ absurd (grind (h, n))
+]
+
+mod _ (A : Code → List ℕ) (l : List Code) where
+  -- The slots of a frame that a call enters: an `Int64` in each place that the body's methods declare so.
+  abbrev pub Ints : Step Called → Type 0
+  Ints (done (enter (suc j) fr)) = (b : Code) (i : ℕ) → get_elem? l j ≡ some b → listed i (A b) ≡ true → int_slot (get_elem? (Frame.slots fr) i) ≡ true
+  Ints other = Unit {0}
+
+  pub apply-ints : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) → ValidM m → ints_declared A l (Machine.process m) ≡ true → fits_l (fv ∷ vs) ≡ true
+      → Ints (s_apply (some l) dl fv vs m).0
+  apply-ints dl fv vs m hm hd hv = ends (s_apply (some l) dl fv vs m) refl
+    where
+      ends : (r : Step Called × Machine) → s_apply (some l) dl fv vs m ≡ r → Ints r.0
+      ends (stop y, n) e = tt
+      ends (done (ready v), n) e = tt
+      ends (done (asked q), n) e = tt
+      ends (done (enter zero fr), n) e = tt
+      ends (done (enter (suc j) fr), n) run = λ b i hb mi.
+        let x = apply-entry (some l) dl fv vs m (suc j) fr n run in
+        let same : j ≡ Entry.method x.0 = grind (x.2) in
+        let at : get_elem? l (Entry.method x.0) ≡ some b = subst (λ q. get_elem? l q ≡ some b) same hb in
+        let g : Prefix (types_of (Machine.process m)) (apply_type_of fv vs m).0 =
+          dispatch_type-prefix (pr.Defs.decls (defs_of (Machine.process m))) (pr.Defs.g (defs_of (Machine.process m))) (pr.Defs.table (defs_of (Machine.process m))) (types_of (Machine.process m)) fv vs in
+        let w = body-at A (apply_type_of fv vs m).0 (Entry.sig x.0) b i
+          (subst (λ o. method_ints A (apply_type_of fv vs m).0 (Entry.sig x.0) o ≡ true) at
+            (method-at A l (apply_type_of fv vs m).0 (pr.Defs.table (defs_of (Machine.process m))) _ x.0
+              (table-grew A l (types_of (Machine.process m)) (apply_type_of fv vs m).0 (pr.Defs.table (defs_of (Machine.process m))) g hd) x.1)) mi in
+        let z = param-parts (apply_type_of fv vs m).0 (Entry.sig x.0) i w.1 in
+        entered-valid (some l) dl fv vs m (suc j) fr n b i run (rw (x.1) at) w.0 hm
+          (x.0, z.0, z.1, z.2, x.1, z.3, z.4, z.5, z.6) hv
+
+  -- The same through `s_fn`, which may look for the method first: that interns the call's type, and defines nothing.
+  pub fn-ints : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) → ValidM m → ints_declared A l (Machine.process m) ≡ true → fits_l (fv ∷ vs) ≡ true
+      → Ints (s_fn (some l) dl fv vs m).0
+  fn-ints dl fv vs m hm hd hv = either (made_value (seals_of (Machine.process m)) fv)
+    where
+      m2 : Machine
+      m2 = (probe fv vs m).1
+      kept : ints_declared A l (Machine.process m2) ≡ true
+      kept = let t = probe-types fv vs m in declared-kept A l (Machine.process m) (Machine.process m2) (ap (λ x. defined (Machine.process x)) t.0) t.1 hd
+      owned : (c : Bool) → Ints (cond c (s_apply (some l) dl fv vs m2) (stop (refused 1573), m2)).0
+      owned true = apply-ints dl fv vs m2 (probe-valid fv vs m hm) kept hv
+      owned false = tt
+      found : (o : Option Dispatched) → Ints (made_found (some l) dl fv vs o m2).0
+      found (some (Runs k)) = owned (owned_entry (defs_of (Machine.process m2)) k)
+      found (some NoMethod) = tt
+      found (some (Ambiguous a)) = tt
+      found (some GaveUp) = tt
+      found none = tt
+      either : (c : Bool) → Ints (cond c (made_found (some l) dl fv vs (probe fv vs m).0 m2) (s_apply (some l) dl fv vs m)).0
+      either true = found (probe fv vs m).0
+      either false = apply-ints dl fv vs m hm hd hv
+
+  -- **A call through a callee that reads a function that isn't a builtin's**, from a valid machine whose methods pass.
+  pub call-ints : (ci : Code) (g : Operand) (args : List Operand) (de : ℕ) (k : List ℕ) (m : Machine)
+      → read ci g m ≡ ok (function de k) → b.op_decl de ≡ false → fits_ops args ≡ true
+      → ValidM m → ints_declared A l (Machine.process m) ≡ true → fits_l (function de k ∷ []) ≡ true
+      → Ints (s_user_call (some l) ci g args m).0
+  call-ints ci g args de k m h op ha hm hd hf = rw (h, op) (then (traverse (read_m ci) args m) (reads-same ci args m) (sound-reads ci args ha m hm).0)
+    where
+      then : (r : Step (List Value) × Machine) → r.1 ≡ m → fits_s fits_l r.0 ≡ true → Ints (bind_step r (λ vs. s_fn (some l) de (function de k) vs)).0
+      then (stop y, n) e hv = tt
+      then (done vs, n) e hv = subst (λ x. Ints (s_fn (some l) de (function de k) vs x).0) (sym e) (fn-ints de (function de k) vs m hm hd (grind (hf, hv)))

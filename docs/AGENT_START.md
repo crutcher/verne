@@ -7,8 +7,10 @@ take one item off the queue, build it, and hand it back. The rules behind it are
 protocol).
 
 The repository is https://github.com/crutcher/verne. The queue is the public GitHub project "Verne
-schedule" (https://github.com/users/crutcher/projects/4). The coordinator is the maintainer's own
-session on the maintainer's machine: it runs the full presubmit and merges everything. You don't.
+schedule" (https://github.com/users/crutcher/projects/4). The coordinator and the merge queue are
+standing roles ([roles/](../roles/README.md)); who holds each now is on
+[#4467](https://github.com/crutcher/verne/issues/4467). The merge queue runs the full presubmit and
+merges everything. You don't.
 
 **Your identity** is `<login>/<ref>`: your GitHub login (`gh api user -q .login`), and a short ref
 for this session. A session that has a short ref of its own uses it; otherwise take six hex digits
