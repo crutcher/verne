@@ -1125,6 +1125,22 @@ The same run as a driver makes it, one turn at a time, its events told as they h
 | `versions_run-after`, `entered-after`, `entered-quiet` | Events before the state's own stay before what the run leaves, for a check that is `Blind`. |
 | `frame-in`, `frame-past`, `code-past` | A frame's code is the program's where the program has it, and past the end of its bodies a version's. |
 
+## Exported lemmas (`lemmas/OwnTurn.antt`, #4600)
+
+Two tasks take turns on main's machine, over one process: which turns may change places, so that not every order of them has to
+be tried. A turn is one statement. The file's header lists the turns that don't change places, with an example each.
+
+| Name | Says |
+|---|---|
+| `own`, `own-turn` | **A task's own turn (a literal, a slot, a jump, a branch, a `return` into its own caller) does the same to the task in every process, and nothing to the process or the binding.** No call is one. |
+| `own-swap`, `own-unseen` | So it may be done before or after any turn of the other task, which doesn't see whether it was done. |
+| `own-locks-nothing` | Neither decides whether the other may go. |
+| `own-first` | What some order reaches, if no own turn is left there, an order that takes own turns first reaches in as many turns. Nothing may hold an own turn back. |
+| `OnCell`, `cells-swap`, `cells-lock-nothing` | Two turns that each look at and change at most one cell change places if the cells are two or neither turn writes, and neither decides whether the other may go. |
+| `FieldTurn`, `fields-swap` | The same for Core's `getfield` and `setfield!` where they give a value and make no type. |
+
+The two tasks are two machines' states side by side. Main has no scheduler yet: when a task may go is a parameter (`Gate`).
+
 ## Exported lemmas (`lemmas/PassRelation.antt`, #3908)
 
 What a pass has to preserve is `specs/PassRelation.antt`'s `Passes p s A B`, from one top-level statement and its start to
