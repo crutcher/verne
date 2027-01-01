@@ -1,0 +1,212 @@
+//! Turns made ahead of the machine's loop (`eval::stretch`), from program text: the functions are defined in the binary's start
+//! process, and a call of one runs on the machine twice, with a stretch before each turn and with none. Each test says what both
+//! give, and how many turns were left to the loop itself.
+
+use base::values::{Exception, Outcome, Value};
+use cli::base_process;
+use eval::ahead::{s_run_ahead, Ahead, NoneAhead};
+use eval::code::Code;
+use eval::eval_ir::{backtrace, entry, start_state, Root, Run, State, TraceEntry};
+use eval::foreign::Refusing;
+use eval::process::{Event, Process};
+use eval::stretch::Stretch;
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+use ir::{Module, Operand, Stmt};
+use lower::parse_top;
+use lower::run::{run_program_from_by, Ended};
+use xir::{Facts, XCode, XStmt};
+
+ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { from Rattle.eval.specs.Lemmas.Shortcut use Silent };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from std.List use [] };
+
+/// `ahead`, and how many turns the loop made itself, up to a million.
+#[derive(Drop)]
+struct Counted<A: Ahead> {
+    ahead: A,
+    turns: u64,
+}
+
+impl<A: Ahead> Ahead for Counted<A> {
+    fn go(&mut self, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) {
+        if self.turns < 1000000 {
+            self.turns += 1;
+        }
+        self.ahead.go(lim, ci, bodies, s);
+    }
+}
+
+/// The process after `defs`, from `base`; none if it doesn't end well.
+#[partial]
+fn defined(base: &Process, defs: &[u8]) -> Option<Process> {
+    match run_program_from_by(Root::Machine, 1000000, parse_top(defs)?, base.clone()) {
+        (Ended::Ran(Outcome::Ok(_)), p, _) => Some(p),
+        _ => None,
+    }
+}
+
+/// `f(n)` as a statement's code.
+fn call_of(f: &[u8], n: u64) -> XCode {
+    let mut out = Vec::new();
+    out.push(XStmt::Julia(Stmt::Call(vec![Operand::Global(Module::Main, f.to_vec()), Operand::Literal(Value::Int(n))])));
+    out.push(XStmt::Julia(Stmt::Ret(Operand::Ssa(1))));
+    XCode { code: out, slotnames: Vec::new(), nargs: 0, isva: false, site: None, facts: Facts::none() }
+}
+
+/// How a run ended: with a value, with an exception, or cut by a limit.
+#[derive(PartialEq, Drop)]
+enum End {
+    Gave(Value),
+    OutOfFuel,
+    TooDeep,
+    Threw(Exception),
+    Other,
+}
+
+fn end(r: Run) -> End {
+    match r {
+        Run::Finished(Outcome::Ok(v)) => End::Gave(v),
+        Run::Finished(Outcome::Thrown(Exception::StackOverflowError)) => End::TooDeep,
+        Run::Finished(Outcome::Thrown(Exception::Exhausted)) => End::OutOfFuel,
+        Run::Finished(Outcome::Thrown(e)) => End::Threw(e),
+        Run::OutOfFuel => End::OutOfFuel,
+        _ => End::Other,
+    }
+}
+
+/// `c` run in `p` with `ahead`, at most `depth` calls deep and with `fuel`: its end, what it told, its
+/// backtrace, and the turns of the loop. It is `s_eval_in_ahead`'s run, with the state at the end in hand.
+#[partial]
+fn one<A: Ahead + Drop>(depth: u32, fuel: u64, c: &XCode, p: &Process, ahead: A) -> (End, Vec<Event>, Vec<TraceEntry>, u64) {
+    let mut told: Vec<Event> = Vec::new();
+    let mut a = Counted { ahead, turns: 0 };
+    let mut q = p.clone();
+    let mut bodies: Option<Vec<Code>> = None;
+    core::mem::swap(&mut bodies, &mut q.store.bodies);
+    let mut s = start_state(fuel, entry(c, q));
+    let r = s_run_ahead(depth as usize, c, &bodies, &mut a, &mut s, &mut told, &mut Refusing { next: 0 }, true);
+    (end(r), told, backtrace(&s), a.turns)
+}
+
+/// `c` run both ways: the end, if it is the same (an exception with its value), the same was told and the backtraces are the same,
+/// and the turns of the loop with stretches and without.
+#[partial]
+fn both(depth: u32, fuel: u64, c: &XCode, p: &Process) -> Option<(End, u64, u64)> {
+    let (x, told, trace, n) = one(depth, fuel, c, p, NoneAhead);
+    let (x2, told2, trace2, n2) = one(depth, fuel, c, p, Stretch {});
+    if x != x2 || told != told2 || trace != trace2 {
+        return None;
+    }
+    Some((x, n2, n))
+}
+
+/// `f(n)` after `defs`, both ways: the end, and whether the loop made fewer than `most` turns where there were stretches.
+#[partial]
+fn called(base: &Process, defs: &[u8], f: &[u8], n: u64, most: u64) -> Option<(End, bool)> {
+    let p = defined(base, defs)?;
+    let (x, k, _) = both(200000, 1000000000, &call_of(f, n), &p)?;
+    Some((x, k < most))
+}
+
+/// A loop that calls the program's functions, or Base's `>`, runs in a stretch or two, whatever the callee gives and of which types.
+#[test]
+#[partial]
+fn a_loop_runs_in_few_stretches() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let total = b"add(a, b) = a + b\nfunction total(n)\n t = 0\n i = 1\n while i <= n\n  t = add(t, i)\n  i = i + 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, total, b"total", 5000, 100) == Some((End::Gave(Value::Int(12502500)), true)), eq(true));
+        let floats = b"add(a, b) = a + b * 0.5\nfunction total(n)\n t = 0.0\n i = 1\n while i <= n\n  t = add(t, i)\n  i = i + 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, floats, b"total", 5000, 100) == Some((End::Gave(Value::Float(6251250.0)), true)), eq(true));
+        let down = b"function down(n)\n t = 0\n while n > 0\n  t = t + 1\n  n = n - 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, down, b"down", 5000, 100) == Some((End::Gave(Value::Int(5000)), true)), eq(true));
+        let fib = b"fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)\n";
+        expect_that_pure!(log, called(&base, fib, b"fib", 15, 100) == Some((End::Gave(Value::Int(610)), true)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// Two methods, chosen by the argument's type, which changes from round to round: each call enters its own.
+#[test]
+#[partial]
+fn each_call_enters_its_method() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let defs = b"g(x::Int64) = x + 0.5\ng(x::Float64) = 1\ng(x::Bool) = 3\nfunction alt(n)\n t = 0.0\n x = 1\n i = 0\n while i < n\n  x = g(x)\n  t = t + x + g(i < 3)\n  i = i + 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, defs, b"alt", 10, 100) == Some((End::Gave(Value::Float(42.5)), true)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// What a loop's body does to the process holds from the next statement on: a global set to a new value, also one with a declared
+/// type, which converts the value or refuses it. And an error caught in the loop, and a line printed by it, come as without stretches.
+#[test]
+#[partial]
+fn what_changes_in_a_loop_is_seen() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let globals = b"k = 1\nread1() = k\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  t = t + read1()\n  global k = k + 1\n  t = t + k\n  i = i + 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, globals, b"f", 100, 1000000) == Some((End::Gave(Value::Int(10200)), true)), eq(true));
+        let declared = b"k::Int64 = 1\nread1() = k\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  try\n   global k = i == 2 ? 2.5 : i == 3 ? 7.0 : k + 1\n  catch\n   t = t + 1000\n  end\n  t = t + read1()\n  i = i + 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, declared, b"f", 6, 1000000) == Some((End::Gave(Value::Int(1032)), true)), eq(true));
+        let caught = b"g(x) = x % 3 == 0 ? error(\"no\") : x\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  try\n   t = t + g(i)\n  catch\n   t = t + 1000\n  end\n  i = i + 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, caught, b"f", 10, 1000000) == Some((End::Gave(Value::Int(4027)), true)), eq(true));
+        let told = b"function f(n)\n t = 0\n i = 0\n while i < n\n  println(i + t)\n  t = t + i\n  i = i + 1\n end\n t\nend\n";
+        expect_that_pure!(log, called(&base, told, b"f", 20, 1000000) == Some((End::Gave(Value::Int(190)), true)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// How many of the runs of `f(n)` in `p` at each fuel below 380 and each depth below 20 differ with stretches, and how many are cut by
+/// the fuel, by the depth, and end as `last`.
+#[partial]
+fn at_every_limit(p: &Process, n: u64, last: &End) -> (u64, u64, u64, u64) {
+    let c = call_of(b"f", n);
+    let (mut differ, mut cut, mut deep, mut ended) = (0u64, 0u64, 0u64, 0u64);
+    for k in 0..400u64 {
+        let (depth, fuel) = if k < 380 { (200000, k) } else { ((k - 380) as u32, 1000000) };
+        match both(depth, fuel, &c, p) {
+            None => if differ < 1000 { differ += 1; },
+            Some((End::OutOfFuel, _, _)) => if cut < 1000 { cut += 1; },
+            Some((End::TooDeep, _, _)) => if deep < 1000 { deep += 1; },
+            Some((x, _, _)) => if x == *last && ended < 1000 { ended += 1; },
+        }
+    }
+    (differ, cut, deep, ended)
+}
+
+/// At every fuel and every depth, a run with stretches ends as the one without: cut at the same place, and not before. So does one that
+/// throws in a callee's callee, catches it in a loop, and at last ends in such an exception: with the same value and backtrace.
+#[test]
+#[partial]
+fn a_limit_cuts_both_runs_alike() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let gives = b"fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  t = t + fib(i)\n  println(t)\n  i = i + 1\n end\n t\nend\n";
+        let throws = b"g(x) = x % 3 == 2 ? throw(x) : x\nh(x) = g(x) + 1\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  try\n   t = t + h(i)\n  catch e\n   t = t + 100 * e\n  end\n  i = i + 1\n end\n println(t)\n h(n)\nend\n";
+        let (Some(p), Some(q)) = (defined(&base, gives), defined(&base, throws)) else {
+            expect_that_pure!(log, false, eq(true));
+            return Ok(());
+        };
+        let (differ, cut, deep, ended) = at_every_limit(&p, 6, &End::Gave(Value::Int(12)));
+        expect_that_pure!(log, differ, eq(0));
+        expect_that_pure!(log, (0 < cut) & (0 < deep) & (0 < ended), eq(true));
+        let (differ, cut, deep, ended) = at_every_limit(&q, 5, &End::Threw(Exception::Thrown(Box::new(Value::Int(5)))));
+        expect_that_pure!(log, differ, eq(0));
+        expect_that_pure!(log, (0 < cut) & (0 < deep) & (0 < ended), eq(true));
+        Ok(())
+    }).finish()
+}

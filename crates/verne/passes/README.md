@@ -176,8 +176,9 @@ isn't proved yet (#4337), and this version needs to know that its `+` reads Base
 
 `versions.rt` keeps the table (`IntVersions`). It starts empty, and a version is made the first time that a run enters
 its body, so a program pays nothing for the bodies that it doesn't enter. Nothing runs with it yet: asking the check at
-every turn costs 1 to 3% of a run, and few bodies have an unused sum. `lower`'s `run_code_told` would give it in place
-of `NoVersions`, for processes with method bodies; one with none takes the loop without versions.
+every turn costs 1 to 3% of a run, and few bodies have an unused sum. Its place is the `versions` of eval's
+`eval_ir_in_told_by`. The binary's run (`lower`'s `run_code_told`) doesn't call that: it makes turns ahead of the loop (#2907,
+`eval_ir_in_ahead_by`) and takes no table. Nothing joins versions with turns ahead yet.
 
 ## What is proved, and what is open
 
