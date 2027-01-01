@@ -163,7 +163,7 @@ the square of its size. A run's own top-level code gets none either: only bodies
 |---|---|
 | `versions-kept` (`lemmas/Versions.antt`) | **The run with these versions ends as the run without:** the same result, process and binding state, for every program, binding and limit. No premise but that the state's frames are in the program's code, as every start is. |
 | `versions-right` | The same for each state that the check gives, for any pick that names Main's `+` only for a calm body (`Careful`). It is what eval's `versions-same` asks (`Right`). |
-| `ints-fall`, `ints-same` | The two laws that eval's `Versions` asks of a table. |
+| `ints-fall`, `ints-same` | The laws that eval's `Versions` and `SameVersions` ask of a table. |
 | `entered-same` (`lemmas/Entered.antt`) | A frame in code edited in place ends as in the body, from any state in which the edit's property holds. |
 | `ask-weight`, `ask-blind` | The check keeps the machine's measure, and reads no event. |
 
