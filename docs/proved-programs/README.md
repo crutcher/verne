@@ -370,8 +370,9 @@ end
 > **Proved:** for all `a` and `b` from 0 on, `average2(a, b)` is half of `a + b`. If that isn't a whole number, it is rounded down if
 > `a < b`, and up if `a > b`.
 
-So `average(9223372036854775807, 1)` is -4611686018427387904. The usual repair, `average2`, has no such case, but it depends on the
-order: `average2(4, 9)` is 6, and `average2(9, 4)` is 7.
+So `average(9223372036854775807, 1)` is -4611686018427387904. The usual repair, `average2`, has no such case for numbers from 0
+on, but it depends on the order: `average2(4, 9)` is 6, and `average2(9, 4)` is 7. Nothing is proved of either for negative numbers, and
+there `average2` has such cases too: `average2(typemin(Int), typemax(Int))` is -9223372036854775808, and half the sum is -0.5.
 
 ```julia
 function sumto(n)
