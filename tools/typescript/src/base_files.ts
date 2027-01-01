@@ -147,7 +147,8 @@ function ranking(out: Answer[]): void {
   }
 }
 
-/** What went in, as the pieces of `files.jl`: a number for the order, the file's name, and each under the limit. */
+/** What went in, as the pieces of `files.jl`: a number for the order, the file's name, and each under the limit, but for one
+ * long block by itself. */
 function blocksOut(out: Answer[]): void {
   const head = "# Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.\n# Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.\n";
   const pieces: { name: string; text: string }[] = [];
