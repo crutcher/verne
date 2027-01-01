@@ -167,6 +167,9 @@ function _hash_integer(
     return hash_bytes(codeunits(u), seed, secret)
 end
 
+#@ base/hashing.jl:164-164
+const hx_NaN = hash(reinterpret(UInt64, NaN))
+
 #@ base/hashing.jl:165-181
 function hash(x::Float64, h::UInt)
     # see comments on trunc and hash(Real, UInt)

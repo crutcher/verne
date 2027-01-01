@@ -16,11 +16,12 @@ use types::grefute::{shape_out, sub_closed, sub_open};
 use types::gopen::{ask, Given};
 use types::gsets::Verdict;
 use types::gspecific::more_specific_g;
-use types::gstore::{copy_store, put_g, GArg, GNode};
+use types::gstore::{copy_store, put_g, small, GArg, GNode};
 use types::meet::copy_node;
 use types::subtype::bound;
 use types::specific::more_specific;
 use types::builtins::{ANYTYPE, UNIONALL};
+use types::gmatch::ancestor_of;
 use types::{find, nominal_le, well_formed, Decl, Node};
 
 ghost { from native.List use length, get_elem?, drop, take };
@@ -130,11 +131,15 @@ fn sig_verdict(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, s: &TyRef, bd:
             }
         }
         TyRef::TyG(h, _, _) => {
-            if shape_out(store, ds, g, ct, *h) | callee_apart(store, ds, g, ct, *h, bd) | arity_out(store, g, ct, *h) {
+            if closed_out(store, ds, g, ct, *h) | shape_out(store, ds, g, ct, *h) | callee_apart(store, ds, g, ct, *h, bd) | arity_out(store, g, ct, *h) {
                 return Verdict::No;
             }
             let mut s2 = copy_nodes(store);
-            sub_closed(&mut s2, ds, g, ct, *h)
+            let (mut g2, mut seen) = (Vec::new(), Vec::new());
+            match small(g.len(), g, *h, &mut g2, &mut seen) {
+                Some(h2) => sub_closed(&mut s2, ds, &g2, ct, h2),
+                None => Verdict::GaveUp,
+            }
         }
     }
 }
@@ -189,7 +194,13 @@ pub fn static_slots(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, ct:
     }
     match &e.sig {
         TyRef::TyA(_) => Vec::new(),
-        TyRef::TyG(h, _, _) => types::grefute::static_slots(store, ds, g, ct, *h),
+        TyRef::TyG(h, _, _) => {
+            let (mut g2, mut seen) = (Vec::new(), Vec::new());
+            match small(g.len(), g, *h, &mut g2, &mut seen) {
+                Some(h2) => types::grefute::static_slots(store, ds, &g2, ct, h2),
+                None => types::grefute::static_slots(store, ds, g, ct, *h),
+            }
+        }
     }
 }
 
@@ -354,6 +365,14 @@ fn open_beats(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: 
     }
 }
 
+/// The signature `s` in the store `out` of the signatures that are compared (`specs.own_store`).
+fn own_store(g: &[GNode], s: &TyRef, out: &mut Vec<GNode>, seen: &mut Vec<(u32, u32)>) -> Option<u32> {
+    match s {
+        TyRef::TyA(_) => g_of(out, s),
+        TyRef::TyG(h, _, _) => small(g.len(), g, *h, out, seen),
+    }
+}
+
 /// Whether entry `e` beats entry `f` (`specs.beats3`, Julia's `jl_method_morespecific`): more specific,
 /// or, between type-equal signatures, the later. Two Stage A signatures as before; else on a copy of the
 /// open store, which takes a Stage A one as its `Closed` node. `None` where it gives up.
@@ -372,11 +391,11 @@ pub fn beats3(store: &[Node], ds: &[Decl], g: &[GNode], e: &Entry, f: &Entry, bd
             Some(more_specific(store, ds, *x, *y))
         }
         _ => {
-            let mut g2 = copy_store(g);
-            let Some(x) = g_of(&mut g2, &e.sig) else {
+            let (mut g2, mut seen) = (Vec::new(), Vec::new());
+            let Some(x) = own_store(g, &e.sig, &mut g2, &mut seen) else {
                 return None
             };
-            let Some(y) = g_of(&mut g2, &f.sig) else {
+            let Some(y) = own_store(g, &f.sig, &mut g2, &mut seen) else {
                 return None
             };
             open_beats(store, ds, &g2, later, x, y)
@@ -533,15 +552,12 @@ pub fn dispatch(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u6
     let Some(app) = scan(store, ds, g, table, w, ct, bd) else {
         return Dispatched::GaveUp
     };
-    if !settled(store, ds, g, table, &app, bd) {
-        return Dispatched::GaveUp;
-    }
     if app.len() == 0 {
         return Dispatched::NoMethod;
     }
     match first_winner(store, ds, g, table, &app, bd) {
         Some(k) => Dispatched::Runs(k),
-        None => Dispatched::Ambiguous(app),
+        None => if settled(store, ds, g, table, &app, bd) { Dispatched::Ambiguous(app) } else { Dispatched::GaveUp },
     }
 }
 
@@ -586,6 +602,25 @@ fn elem_of(f: usize, g: &[GNode], p: usize, h: u32) -> Option<u32>
         GNode::GVararg(xs, _) => if p < xs.len() { Some(xs[p]) } else { None },
         n => match types::gcount::pieces(n) {
             Some((xs, _, _)) => if p < xs.len() { Some(xs[p]) } else { None },
+            None => None,
+        },
+    }
+}
+
+/// The element that the argument at position `p` has to be in, in at most `f` steps down (`specs.arg_of`): `elem_of`'s, or
+/// past the fixed ones the `Vararg`'s.
+fn arg_of(f: usize, g: &[GNode], p: usize, h: u32) -> Option<u32>
+    ensures { result ≡ specs.arg_of f g.now p h }
+{
+    if (f == 0) | (h as usize >= g.len()) {
+        return None;
+    }
+    match &g[h as usize] {
+        GNode::All(_, _, _, b) => arg_of(f - 1, g, p, *b),
+        GNode::GTuple(xs) => if p < xs.len() { Some(xs[p]) } else { None },
+        GNode::GVararg(xs, t) => if p < xs.len() { Some(xs[p]) } else { Some(*t) },
+        n => match types::gcount::pieces(n) {
+            Some((xs, t, _)) => if p < xs.len() { Some(xs[p]) } else { Some(t) },
             None => None,
         },
     }
@@ -639,7 +674,7 @@ fn is_bottom(store: &[Node], c: u32) -> bool
     }
 }
 
-/// Whether the closed type at `c` is `Any` or a declared type, so never equal to `Union{}`
+/// Whether the closed type at `c` is `Any`, a declared type or a tuple's that holds `()`, so never equal to `Union{}`
 /// (`specs.is_wide`).
 fn is_wide(store: &[Node], c: u32) -> bool
     ensures { result ≡ specs.is_wide (get_elem? store.now c) }
@@ -651,6 +686,7 @@ fn is_wide(store: &[Node], c: u32) -> bool
     match &store[i] {
         Node::Any => true,
         Node::Nominal(_) => true,
+        Node::Vararg(xs, _) => xs.len() == 0,
         _ => false,
     }
 }
@@ -852,6 +888,21 @@ fn callee_apart(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, h: u32, bd: u
     match &g[i] {
         GNode::Closed(c) => !sub(store, ds, c0, *c, bd),
         GNode::GTypeOf(_) => not_type(store, ds, c0),
+        _ => functor_apart(store, ds, g, c0, e),
+    }
+}
+
+/// Whether the callee element at `e` is `w{…}`, or `w{…} where …`, a functor's, and the callee's declared type `c` has no
+/// supertype of that type name (`specs.functor_apart`).
+fn functor_apart(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, e: u32) -> bool
+    ensures { result ≡ specs.functor_apart store.now ds.now g.now c e }
+{
+    let b = run_body(g, e) as usize;
+    if (b >= g.len()) | (c as usize >= store.len()) {
+        return false;
+    }
+    match (&g[b], &store[c as usize]) {
+        (GNode::App(w, _), Node::Nominal(d)) => (*w < 65531) && ancestor_of(ds.len(), ds, *w, *d).is_none(),
         _ => false,
     }
 }
@@ -907,7 +958,17 @@ fn not_of(ds: &[Decl], d: u32, w: u32) -> bool
     ds[i].wrapper != w
 }
 
-/// Whether the open callee element at `e` is `Type{w{…}}` for a type name `w` that the declared type the
+/// What the run of binders at `h` is over, `h` itself where it isn't a run (`specs.run_body`).
+fn run_body(g: &[GNode], h: u32) -> u32
+    ensures { result ≡ specs.run_body g.now h }
+{
+    match inner_all(g.len(), g, h) {
+        Some((_, _, b)) => b,
+        None => h,
+    }
+}
+
+/// Whether the open callee element at `e` is `Type{w{…}}`, or `Type{w{…} where …}`, for a type name `w` that the declared type the
 /// closed type object `c` holds isn't an instance of (`specs.typeof_other`): a type equal to `w{…}` is a
 /// `DataType` whose name is `w`.
 fn typeof_other(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, e: u32) -> bool
@@ -918,7 +979,7 @@ fn typeof_other(store: &[Node], ds: &[Decl], g: &[GNode], c: u32, e: u32) -> boo
         return false;
     }
     let a = match &g[i] {
-        GNode::GTypeOf(a) => *a as usize,
+        GNode::GTypeOf(a) => run_body(g, *a) as usize,
         _ => return false,
     };
     if a >= g.len() {
@@ -1011,7 +1072,17 @@ fn rekey(f: usize, g: &mut Vec<GNode>, h: u32, p: usize, k: u32) -> Option<u32>
             ys[p] = k;
             put_g(g, GNode::GVararg(ys, t))
         }
-        _ => None,
+        n => match types::gcount::pieces(&n) {
+            Some((xs, t, c)) => {
+                if p >= xs.len() {
+                    return None;
+                }
+                let mut ys = xs;
+                ys[p] = k;
+                put_g(g, types::gcount::node(&ys, t, c))
+            }
+            None => None,
+        },
     }
 }
 
@@ -1131,7 +1202,7 @@ fn open_sig(store: &[Node], ds: &[Decl], g: &[GNode], q: u32, p: usize, ct: u32,
     if ((p != 0) & callee_apart(store, ds, g, ct, h, bd)) | arity_out(store, g, ct, h) {
         return Verdict::No;
     }
-    let Some(e) = elem_of(g.len(), g, p, h) else {
+    let Some(e) = arg_of(g.len(), g, p, h) else {
         return Verdict::GaveUp
     };
     let i = e as usize;
@@ -1251,15 +1322,12 @@ fn dispatch_o(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64,
     let Some(app) = scan_o(store, ds, g, table, w, q, p, ct, bd) else {
         return Dispatched::GaveUp
     };
-    if !settled(store, ds, g, table, &app, bd) {
-        return Dispatched::GaveUp;
-    }
     if app.len() == 0 {
         return Dispatched::NoMethod;
     }
     match first_winner(store, ds, g, table, &app, bd) {
         Some(k) => Dispatched::Runs(k),
-        None => Dispatched::Ambiguous(app),
+        None => if settled(store, ds, g, table, &app, bd) { Dispatched::Ambiguous(app) } else { Dispatched::GaveUp },
     }
 }
 

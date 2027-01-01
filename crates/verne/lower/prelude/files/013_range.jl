@@ -1,6 +1,86 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:1356-1356
+OneTo{T}(r::OneTo) where {T<:Integer} = OneTo{T}(r.stop)
+
+#@ base/range.jl:1358-1359
+promote_rule(a::Type{OneTo{T1}}, ::Type{UR}) where {T1,UR<:AbstractUnitRange} =
+    promote_rule(UnitRange{T1}, UR)
+
+#@ base/range.jl:1361-1362
+promote_rule(a::Type{UnitRange{T1}}, ::Type{UR}) where {T1,UR<:AbstractUnitRange} =
+    promote_rule(a, UnitRange{eltype(UR)})
+
+#@ base/range.jl:1363-1363
+UnitRange{T}(r::AbstractUnitRange) where {T<:Real} = UnitRange{T}(first(r), last(r))
+
+#@ base/range.jl:1364-1364
+UnitRange(r::AbstractUnitRange) = UnitRange(first(r), last(r))
+
+#@ base/range.jl:1366-1366
+AbstractUnitRange{T}(r::AbstractUnitRange{T}) where {T} = r
+
+#@ base/range.jl:1367-1367
+AbstractUnitRange{T}(r::UnitRange) where {T} = UnitRange{T}(r)
+
+#@ base/range.jl:1368-1368
+AbstractUnitRange{T}(r::OneTo) where {T} = OneTo{T}(r)
+
+#@ base/range.jl:1370-1370
+OrdinalRange{T, S}(r::OrdinalRange) where {T, S} = StepRange{T, S}(r)
+
+#@ base/range.jl:1371-1371
+OrdinalRange{T, T}(r::AbstractUnitRange) where {T} = AbstractUnitRange{T}(r)
+
+#@ base/range.jl:1373-1377
+function promote_rule(::Type{StepRange{T1a,T1b}}, ::Type{StepRange{T2a,T2b}}) where {T1a,T1b,T2a,T2b}
+    Tb = promote_type(T1b, T2b)
+    # el_same only operates on array element type, so just promote second type parameter
+    el_same(promote_type(T1a, T2a), StepRange{T1a,Tb}, StepRange{T2a,Tb})
+end
+
+#@ base/range.jl:1378-1378
+StepRange{T1,T2}(r::StepRange{T1,T2}) where {T1,T2} = r
+
+#@ base/range.jl:1379-1379
+StepRange{T}(r::StepRange{T}) where {T} = r
+
+#@ base/range.jl:1380-1380
+StepRange(r::StepRange) = r
+
+#@ base/range.jl:1382-1383
+promote_rule(a::Type{StepRange{T1a,T1b}}, ::Type{UR}) where {T1a,T1b,UR<:AbstractUnitRange} =
+    promote_rule(a, StepRange{eltype(UR), eltype(UR)})
+
+#@ base/range.jl:1384-1385
+StepRange{T1,T2}(r::AbstractRange) where {T1,T2} =
+    StepRange{T1,T2}(convert(T1, first(r)), convert(T2, step(r)), convert(T1, last(r)))
+
+#@ base/range.jl:1386-1386
+StepRange(r::OrdinalRange{T,S}) where {T,S} = StepRange{T,S}(first(r), step(r), last(r))
+
+#@ base/range.jl:1387-1387
+StepRange{T}(r::OrdinalRange{<:Any,S}) where {T,S} = StepRange{T,S}(first(r), step(r), last(r))
+
+#@ base/range.jl:1388-1388
+(StepRange{T1,T2} where T1)(r::AbstractRange) where {T2} = StepRange{eltype(r),T2}(r)
+
+#@ base/range.jl:1389-1389
+StepRange(r::StepRangeLen) = StepRange{eltype(r)}(r)
+
+#@ base/range.jl:1390-1390
+StepRange{T}(r::StepRangeLen{<:Any,<:Any,S}) where {T,S} = StepRange{T,S}(r)
+
+#@ base/range.jl:1392-1395
+function promote_rule(::Type{StepRangeLen{T1,R1,S1,L1}},::Type{StepRangeLen{T2,R2,S2,L2}}) where {T1,T2,R1,R2,S1,S2,L1,L2}
+    R, S, L = promote_type(R1, R2), promote_type(S1, S2), promote_type(L1, L2)
+    el_same(promote_type(T1, T2), StepRangeLen{T1,R,S,L}, StepRangeLen{T2,R,S,L})
+end
+
+#@ base/range.jl:1396-1396
+StepRangeLen{T,R,S,L}(r::StepRangeLen{T,R,S,L}) where {T,R,S,L} = r
+
 #@ base/range.jl:1397-1398
 StepRangeLen{T,R,S,L}(r::StepRangeLen) where {T,R,S,L} =
     StepRangeLen{T,R,S,L}(convert(R, r.ref), convert(S, r.step), convert(L, r.len), convert(L, r.offset))
@@ -175,88 +255,3 @@ mod(i::Integer, r::AbstractUnitRange{<:Integer}) = mod(i-first(r), length(r)) + 
 
 #@ base/range.jl:1615-1615
 logrange(start::Real, stop::Real, length::Integer) = LogRange(start, stop, Int(length))
-
-#@ base/range.jl:1668-1698
-struct LogRange{T<:Real,X} <: AbstractArray{T,1}
-    start::T
-    stop::T
-    len::Int
-    extra::Tuple{X,X}
-    function LogRange{T}(start::T, stop::T, len::Int) where {T<:Real}
-        if T <: Integer
-            # LogRange{Int}(1, 512, 4) produces InexactError: Int64(7.999999999999998)
-            throw(ArgumentError("LogRange{T} does not support integer types"))
-        end
-        if iszero(start) || iszero(stop)
-            throw(DomainError((start, stop),
-                "LogRange cannot start or stop at zero"))
-        elseif start < 0 || stop < 0
-            # log would throw, but _log_twice64_unchecked does not
-            throw(DomainError((start, stop),
-                "LogRange does not accept negative numbers"))
-        elseif !isfinite(start) || !isfinite(stop)
-            throw(DomainError((start, stop),
-                "LogRange is only defined for finite start & stop"))
-        elseif len < 0
-            throw(ArgumentError(LazyString(
-                "LogRange(", start, ", ", stop, ", ", len, "): can't have negative length")))
-        elseif len == 1 && start != stop
-            throw(ArgumentError(LazyString(
-                "LogRange(", start, ", ", stop, ", ", len, "): endpoints differ, while length is 1")))
-        end
-        ex = _logrange_extra(start, stop, len)
-        new{T,typeof(ex[1])}(start, stop, len, ex)
-    end
-end
-
-#@ base/range.jl:1700-1702
-function LogRange{T}(start::Real, stop::Real, len::Integer) where {T}
-    LogRange{T}(convert(T, start), convert(T, stop), convert(Int, len))
-end
-
-#@ base/range.jl:1703-1706
-function LogRange(start::Real, stop::Real, len::Integer)
-    T = float(promote_type(typeof(start), typeof(stop)))
-    LogRange{T}(convert(T, start), convert(T, stop), convert(Int, len))
-end
-
-#@ base/range.jl:1708-1708
-size(r::LogRange) = (r.len,)
-
-#@ base/range.jl:1709-1709
-length(r::LogRange) = r.len
-
-#@ base/range.jl:1711-1711
-first(r::LogRange) = r.start
-
-#@ base/range.jl:1712-1712
-last(r::LogRange) = r.stop
-
-#@ base/range.jl:1714-1718
-function _logrange_extra(a::Real, b::Real, len::Int)
-    loga = log(1.0 * a)  # widen to at least Float64
-    logb = log(1.0 * b)
-    (loga/(len-1), logb/(len-1))
-end
-
-#@ base/range.jl:1719-1725
-function _logrange_extra(a::Float64, b::Float64, len::Int)
-    loga = _log_twice64_unchecked(a)
-    logb = _log_twice64_unchecked(b)
-    # The reason not to do linear interpolation on log(a)..log(b) in `getindex` is
-    # that division of TwicePrecision is quite slow, so do it once on construction:
-    (loga/(len-1), logb/(len-1))
-end
-
-#@ base/range.jl:1727-1737
-function getindex(r::LogRange{T}, i::Int) where {T}
-    @inline
-    @boundscheck checkbounds(r, i)
-    i == 1 && return r.start
-    i == r.len && return r.stop
-    # Main path uses Math.exp_impl for TwicePrecision, but is not perfectly
-    # accurate, hence the special cases for endpoints above.
-    logx = (r.len-i) * r.extra[1] + (i-1) * r.extra[2]
-    x = _exp_allowing_twice64(logx)
-    return T(x)
-end

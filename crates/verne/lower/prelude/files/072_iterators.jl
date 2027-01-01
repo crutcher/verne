@@ -108,6 +108,9 @@ end
     @inbounds first(x)
 end
 
+#@ base/iterators.jl:1681-1681
+@propagate_inbounds only(x::IdDict) = _only(x, first)
+
 #@ base/iterators.jl:1684-1684
 only(x::Tuple{Any}) = x[1]
 

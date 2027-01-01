@@ -1,6 +1,72 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:819-874 made 829
+function length(r::OrdinalRange{T}) where T <: Union{Int128, Int64, UInt128, UInt64}
+    s = step(r)
+    diff = last(r) -% first(r)
+    isempty(r) && return zero(diff)
+    a = div(unsigned(flipsign(diff, s)), s) % typeof(diff)
+    return flipsign(a, s) + oneunit(a)
+end
+
+#@ base/range.jl:819-874 made 840
+function checked_length(r::OrdinalRange{T}) where T <: Union{Int128, Int64, UInt128, UInt64}
+    s = step(r)
+    (stop, start) = (last(r), first(r))
+    ET = promote_type(typeof(stop), typeof(start))
+    isempty(r) && return zero(ET)
+    if s > 1
+        diff = stop -% start
+        a = convert(ET, div(unsigned(diff), s))
+    elseif s < -1
+        diff = start -% stop
+        a = convert(ET, div(unsigned(diff), -s))
+    elseif s > 0
+        a = convert(ET, div(checked_sub(stop, start), s))
+    else
+        a = convert(ET, div(checked_sub(start, stop), -s))
+    end
+    return checked_add(a, oneunit(a))
+end
+
+#@ base/range.jl:819-874 made 859
+firstindex(r::StepRange{<:Union{Int128, Int64, UInt128, UInt64}, <:Union{Int128, Int16, Int32, Int64, Int8, UInt128, UInt16, UInt32, UInt64, UInt8}}) = one(last(r) - first(r))
+
+#@ base/range.jl:819-874 made 862
+function length(r::OrdinalRange{<:Union{Int16, Int32, Int8, UInt16, UInt32, UInt8}})
+    s = step(r)
+    isempty(r) && return 0
+    return Int(div(Int(last(r)) - Int(first(r)), s)) + 1
+end
+
+#@ base/range.jl:819-874 made 868
+length(r::AbstractUnitRange{<:Union{Int16, Int32, Int8, UInt16, UInt32, UInt8}}) = (Int(last(r)) - Int(first(r))) + 1
+
+#@ base/range.jl:819-874 made 869
+length(r::OneTo{<:Union{Int16, Int32, Int8, UInt16, UInt32, UInt8}}) = Int(r.stop)
+
+#@ base/range.jl:819-874 made 870
+checked_length(r::OrdinalRange{<:Union{Int16, Int32, Int8, UInt16, UInt32, UInt8}}) = length(r)
+
+#@ base/range.jl:819-874 made 871
+checked_length(r::AbstractUnitRange{<:Union{Int16, Int32, Int8, UInt16, UInt32, UInt8}}) = length(r)
+
+#@ base/range.jl:819-874 made 872
+checked_length(r::OneTo{<:Union{Int16, Int32, Int8, UInt16, UInt32, UInt8}}) = length(r)
+
+#@ base/range.jl:819-874 made 873
+firstindex(::StepRange{<:Union{Int16, Int32, Int8, UInt16, UInt32, UInt8}, <:Union{Int128, Int16, Int32, Int64, Int8, UInt128, UInt16, UInt32, UInt64, UInt8}}) = 1
+
+#@ base/range.jl:876-876
+first(r::OrdinalRange{T}) where {T} = convert(T, r.start)
+
+#@ base/range.jl:877-877
+first(r::OneTo{T}) where {T} = oneunit(T)
+
+#@ base/range.jl:878-878
+first(r::StepRangeLen) = unsafe_getindex(r, 1)
+
 #@ base/range.jl:879-879
 first(r::LinRange) = r.start
 
@@ -111,6 +177,12 @@ function _getindex(v::UnitRange{T}, i::Integer) where {T<:OverflowSafe}
     val % T
 end
 
+#@ base/range.jl:983-988 made 984
+function checkbounds(::Type{Bool}, v::StepRange{<:Union{Int16, Int32, Int64, Int8, UInt16, UInt32, UInt64, UInt8}, <:Union{Int16, Int32, Int64, Int8, UInt16, UInt32, UInt64, UInt8}}, i::Union{Int16, Int32, Int64, Int8, UInt16, UInt32, UInt64, UInt8})
+    res = widemul(step(v), i - oneunit(i)) + first(v)
+    (0 < i) & ifelse(0 < step(v), res <= last(v), res >= last(v))
+end
+
 #@ base/range.jl:993-993
 unsafe_getindex(v::OneTo{T}, i::Integer) where T = convert(T, i)
 
@@ -218,91 +290,3 @@ function getindex(r::StepRange, s::AbstractRange{T}) where {T<:Integer}
         return range(start, stop; step=st)
     end
 end
-
-#@ base/range.jl:1088-1116
-function getindex(r::StepRangeLen{T}, s::OrdinalRange{S}) where {T, S<:Integer}
-    @inline
-    @boundscheck checkbounds(r, s)
-
-    len = length(s)
-    sstep = step_hp(s)
-    rstep = step_hp(r)
-    L = typeof(len)
-    if S === Bool
-        rstep *= one(sstep)
-        if len == 0
-            return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
-        elseif len == 1
-            if first(s)
-                return StepRangeLen{T}(first(r), rstep, oneunit(L), oneunit(L))
-            else
-                return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
-            end
-        else # len == 2
-            return StepRangeLen{T}(last(r), rstep, oneunit(L), oneunit(L))
-        end
-    else
-        # Find closest approach to offset by s
-        ind = LinearIndices(s)
-        offset = L(max(min(1 + round(L, (r.offset - first(s))/sstep), last(ind)), first(ind)))
-        ref = _getindex_hiprec(r, first(s) + (offset - oneunit(offset)) * sstep)
-        return StepRangeLen{T}(ref, rstep*sstep, len, offset)
-    end
-end
-
-#@ base/range.jl:1118-1121
-function _getindex_hiprec(r::StepRangeLen, i::Integer)  # without rounding by T
-    u = oftype(r.offset, i) - r.offset
-    r.ref + u*r.step
-end
-
-#@ base/range.jl:1123-1146
-function getindex(r::LinRange{T}, s::OrdinalRange{S}) where {T, S<:Integer}
-    @inline
-    @boundscheck checkbounds(r, s)
-
-    len = length(s)
-    L = typeof(len)
-    if S === Bool
-        if len == 0
-            return LinRange{T}(first(r), first(r), len)
-        elseif len == 1
-            if first(s)
-                return LinRange{T}(first(r), first(r), len)
-            else
-                return LinRange{T}(first(r), first(r), zero(L))
-            end
-        else # length(s) == 2
-            return LinRange{T}(last(r), last(r), oneunit(L))
-        end
-    else
-        vfirst = unsafe_getindex(r, first(s))
-        vlast  = unsafe_getindex(r, last(s))
-        return LinRange{T}(vfirst, vlast, len)
-    end
-end
-
-#@ base/range.jl:1164-1168
-function ==(r::T, s::T) where {T<:AbstractRange}
-    isempty(r) && return isempty(s)
-    _has_length_one(r) && return _has_length_one(s) & (first(r) == first(s))
-    (first(r) == first(s)) & (step(r) == step(s)) & (last(r) == last(s))
-end
-
-#@ base/range.jl:1170-1174
-function ==(r::OrdinalRange, s::OrdinalRange)
-    isempty(r) && return isempty(s)
-    _has_length_one(r) && return _has_length_one(s) & (first(r) == first(s))
-    (first(r) == first(s)) & (step(r) == step(s)) & (last(r) == last(s))
-end
-
-#@ base/range.jl:1176-1177
-==(r::AbstractUnitRange, s::AbstractUnitRange) =
-    (isempty(r) & isempty(s)) | ((first(r) == first(s)) & (last(r) == last(s)))
-
-#@ base/range.jl:1179-1179
-==(r::OneTo, s::OneTo) = last(r) == last(s)
-
-#@ base/range.jl:1181-1182
-==(r::T, s::T) where {T<:Union{StepRangeLen,LinRange}} =
-    (isempty(r) & isempty(s)) | ((first(r) == first(s)) & (length(r) == length(s)) & (last(r) == last(s)))

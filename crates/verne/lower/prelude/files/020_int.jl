@@ -1,256 +1,213 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/int.jl:937-1094
-if Core.sizeof(Int) == 4
-    function widemul(u::Int64, v::Int64)
-        local u0::UInt64, v0::UInt64, w0::UInt64
-        local u1::Int64, v1::Int64, w1::UInt64, w2::Int64, t::UInt64
+#@ base/int.jl:622-638 made 630
+rem(x::Int16, ::Type{UInt128}) = sext_int(UInt128, x)
 
-        u0 = u & 0xffffffff; u1 = u >> 32
-        v0 = v & 0xffffffff; v1 = v >> 32
-        w0 = u0 *% v0
-        t = reinterpret(UInt64, u1) *% v0 +% (w0 >>> 32)
-        w2 = reinterpret(Int64, t) >> 32
-        w1 = u0 *% reinterpret(UInt64, v1) +% (t & 0xffffffff)
-        hi = u1 *% v1 +% w2 +% (reinterpret(Int64, w1) >> 32)
-        lo = (w0 & 0xffffffff) +% (w1 << 32)
-        return (Int128(hi) << 64) +% Int128(lo)
-    end
+#@ base/int.jl:622-638 made 630
+rem(x::Int32, ::Type{UInt128}) = sext_int(UInt128, x)
 
-    function widemul(u::UInt64, v::UInt64)
-        local u0::UInt64, v0::UInt64, w0::UInt64
-        local u1::UInt64, v1::UInt64, w1::UInt64, w2::UInt64, t::UInt64
+#@ base/int.jl:622-638 made 630
+rem(x::Int64, ::Type{UInt128}) = sext_int(UInt128, x)
 
-        u0 = u & 0xffffffff; u1 = u >>> 32
-        v0 = v & 0xffffffff; v1 = v >>> 32
-        w0 = u0 *% v0
-        t = u1 *% v0 +% (w0 >>> 32)
-        w2 = t >>> 32
-        w1 = u0 *% v1 +% (t & 0xffffffff)
-        hi = u1 *% v1 +% w2 +% (w1 >>> 32)
-        lo = (w0 & 0xffffffff) +% (w1 << 32)
-        return (UInt128(hi) << 64) +% UInt128(lo)
-    end
+#@ base/int.jl:622-638 made 635
+rem(x::Int128, ::Type{UInt128}) = bitcast(UInt128, x)
 
-    function *(u::Int128, v::Int128)
-        u0 = u % UInt64; u1 = Int64(u >> 64)
-        v0 = v % UInt64; v1 = Int64(v >> 64)
-        lolo = widemul(u0, v0)
-        lohi = widemul(reinterpret(Int64, u0), v1)
-        hilo = widemul(u1, reinterpret(Int64, v0))
-        t = reinterpret(UInt128, hilo) +% (lolo >>> 64)
-        w1 = reinterpret(UInt128, lohi) +% (t & 0xffffffffffffffff)
-        return Int128(lolo & 0xffffffffffffffff) +% (reinterpret(Int128, w1) << 64)
-    end
+#@ base/int.jl:622-638 made 632
+rem(x::UInt8, ::Type{UInt128}) = convert(UInt128, x)
 
-    function *(u::UInt128, v::UInt128)
-        u0 = u % UInt64; u1 = UInt64(u>>>64)
-        v0 = v % UInt64; v1 = UInt64(v>>>64)
-        lolo = widemul(u0, v0)
-        lohi = widemul(u0, v1)
-        hilo = widemul(u1, v0)
-        t = hilo +% (lolo >>> 64)
-        w1 = lohi +% (t & 0xffffffffffffffff)
-        return (lolo & 0xffffffffffffffff) +% (UInt128(w1) << 64)
-    end
+#@ base/int.jl:622-638 made 632
+rem(x::UInt16, ::Type{UInt128}) = convert(UInt128, x)
 
-    function _setbit(x::UInt128, i)
-        # faster version of `return x | (UInt128(1) << i)`
-        j = i >> 5
-        y = UInt128(one(UInt32) << (i & 0x1f))
-        if j == 0
-            return x | y
-        elseif j == 1
-            return x | (y << 32)
-        elseif j == 2
-            return x | (y << 64)
-        elseif j == 3
-            return x | (y << 96)
-        end
-        return x
-    end
+#@ base/int.jl:622-638 made 632
+rem(x::UInt32, ::Type{UInt128}) = convert(UInt128, x)
 
-    function divrem(x::UInt128, y::UInt128)
-        iszero(y) && throw(DivideError())
-        if (x >> 64) % UInt64 == 0
-            if (y >> 64) % UInt64 == 0
-                # fast path: upper 64 bits are zero, so we can fallback to UInt64 division
-                q64, x64 = divrem(x % UInt64, y % UInt64)
-                return UInt128(q64), UInt128(x64)
-            else
-                # this implies y>x, so
-                return zero(UInt128), x
-            end
-        end
-        n = leading_zeros(y) - leading_zeros(x)
-        q = zero(UInt128)
-        ys = y << n
-        while n >= 0
-            # ys == y * 2^n
-            if ys <= x
-                x -= ys
-                q = _setbit(q, n)
-                if (x >> 64) % UInt64 == 0
-                    # exit early, similar to above fast path
-                    if (y >> 64) % UInt64 == 0
-                        q64, x64 = divrem(x % UInt64, y % UInt64)
-                        q |= q64
-                        x = UInt128(x64)
-                    end
-                    return q, x
-                end
-            end
-            ys >>>= 1
-            n -= 1
-        end
-        return q, x
-    end
+#@ base/int.jl:622-638 made 632
+rem(x::UInt64, ::Type{UInt128}) = convert(UInt128, x)
 
-    function div(x::Int128, y::Int128)
-        (x == typemin(Int128)) & (y == -1) && throw(DivideError())
-        return Int128(div(BigInt(x), BigInt(y)))::Int128
-    end
-    div(x::UInt128, y::UInt128) = divrem(x, y)[1]
+#@ base/int.jl:622-638 made 627
+rem(x::Bool, ::Type{UInt128}) = convert(UInt128, x)
 
-    function rem(x::Int128, y::Int128)
-        return Int128(rem(BigInt(x), BigInt(y)))::Int128
-    end
+#@ base/int.jl:668-669
+bitrotate(x::T, k::Integer) where {T <: BitInteger} =
+    (x << ((sizeof(T) << 3 - 1) & k)) | (x >>> ((sizeof(T) << 3 - 1) & -k))
 
-    function rem(x::UInt128, y::UInt128)
-        iszero(y) && throw(DivideError())
-        if (x >> 64) % UInt64 == 0
-            if (y >> 64) % UInt64 == 0
-                # fast path: upper 64 bits are zero, so we can fallback to UInt64 division
-                return UInt128(rem(x % UInt64, y % UInt64))
-            else
-                # this implies y>x, so
-                return x
-            end
-        end
-        n = leading_zeros(y) - leading_zeros(x)
-        ys = y << n
-        while n >= 0
-            # ys == y * 2^n
-            if ys <= x
-                x -= ys
-                if (x >> 64) % UInt64 == 0
-                    # exit early, similar to above fast path
-                    if (y >> 64) % UInt64 == 0
-                        x = UInt128(rem(x % UInt64, y % UInt64))
-                    end
-                    return x
-                end
-            end
-            ys >>>= 1
-            n -= 1
-        end
-        return x
-    end
+#@ base/int.jl:699-699
+rem(x::T, ::Type{T}) where {T<:Integer} = x
 
-    function mod(x::Int128, y::Int128)
-        return Int128(mod(BigInt(x), BigInt(y)))::Int128
-    end
-else
-    *(x::T, y::T) where {T<:Union{Int128,UInt128}}  = mul_int(x, y)
+#@ base/int.jl:700-700
+rem(x::Signed, ::Type{Unsigned}) = x % unsigned(typeof(x))
 
-    div(x::Int128,  y::Int128)  = checked_sdiv_int(x, y)
-    div(x::UInt128, y::UInt128) = checked_udiv_int(x, y)
+#@ base/int.jl:701-701
+rem(x::Unsigned, ::Type{Signed}) = x % signed(typeof(x))
 
-    rem(x::Int128,  y::Int128)  = checked_srem_int(x, y)
-    rem(x::UInt128, y::UInt128) = checked_urem_int(x, y)
-end
+#@ base/int.jl:702-702
+rem(x::Integer, T::Type{<:Integer}) = convert(T, x)  # `x % T` falls back to `convert`
 
-#@ base/int.jl:1097-1104 made 1098
-function +(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT + bT
-end
+#@ base/int.jl:703-703
+rem(x::Integer, ::Type{Bool}) = ((x & 1) != 0)
 
-#@ base/int.jl:1097-1104 made 1098
-function -(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT - bT
-end
+#@ base/int.jl:704-704
+rem(x, ::Type{Union{}}, slurp...) = throw(MethodError(rem, (x, Union{}, slurp...)))
 
-#@ base/int.jl:1097-1104 made 1098
-function *(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT * bT
-end
+#@ base/int.jl:705-705
+mod(x::Integer, ::Type{T}) where {T<:Integer} = rem(x, T)
 
-#@ base/int.jl:1097-1104 made 1098
-function (&)(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT & bT
-end
+#@ base/int.jl:706-706
+mod(x, ::Type{Union{}}, slurp...) = throw(MethodError(mod, (x, Union{}, slurp...)))
 
-#@ base/int.jl:1097-1104 made 1098
-function |(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT | bT
-end
+#@ base/int.jl:708-708
+unsafe_trunc(::Type{T}, x::Integer) where {T<:Integer} = rem(x, T)
 
-#@ base/int.jl:1097-1104 made 1098
-function xor(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return xor(aT, bT)
-end
+#@ base/int.jl:709-709
+unsafe_trunc(::Type{Union{}}, slurp...) = throw(MethodError(unsafe_trunc, (Union{}, slurp...)))
 
-#@ base/int.jl:1097-1104 made 1098
-function +%(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT +% bT
-end
+#@ base/int.jl:813-813
+promote_rule(::Type{Int16}, ::Union{Type{Int8}, Type{UInt8}}) = Int16
 
-#@ base/int.jl:1097-1104 made 1098
-function -%(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT -% bT
-end
+#@ base/int.jl:814-814
+promote_rule(::Type{Int32}, ::Union{Type{Int16}, Type{Int8}, Type{UInt16}, Type{UInt8}}) = Int32
 
-#@ base/int.jl:1097-1104 made 1098
-function *%(a::Integer, b::Integer)
-    T = promote_typeof(a, b)
-    (aT, bT) = (a % T, b % T)
-    not_sametype((a, b), (aT, bT))
-    return aT *% bT
-end
+#@ base/int.jl:815-815
+promote_rule(::Type{Int64}, ::Union{Type{Int16}, Type{Int32}, Type{Int8}, Type{UInt16}, Type{UInt32}, Type{UInt8}}) = Int64
 
-#@ base/int.jl:1106-1106
-const _mask1_uint128 = (UInt128(0x5555555555555555) << 64) | UInt128(0x5555555555555555)
+#@ base/int.jl:816-816
+promote_rule(::Type{Int128}, ::Union{Type{Int16}, Type{Int32}, Type{Int64}, Type{Int8}, Type{UInt16}, Type{UInt32}, Type{UInt64}, Type{UInt8}}) = Int128
 
-#@ base/int.jl:1107-1107
-const _mask2_uint128 = (UInt128(0x3333333333333333) << 64) | UInt128(0x3333333333333333)
+#@ base/int.jl:817-817
+promote_rule(::Type{UInt16}, ::Union{Type{Int8}, Type{UInt8}}) = UInt16
 
-#@ base/int.jl:1108-1108
-const _mask4_uint128 = (UInt128(0x0f0f0f0f0f0f0f0f) << 64) | UInt128(0x0f0f0f0f0f0f0f0f)
+#@ base/int.jl:818-818
+promote_rule(::Type{UInt32}, ::Union{Type{Int16}, Type{Int8}, Type{UInt16}, Type{UInt8}}) = UInt32
 
-#@ base/int.jl:1128-1138
-function bitreverse(x::BitInteger)
-    # TODO: consider using llvm.bitreverse intrinsic
-    z = unsigned(x)
-    mask1 = _mask1_uint128 % typeof(z)
-    mask2 = _mask2_uint128 % typeof(z)
-    mask4 = _mask4_uint128 % typeof(z)
-    z = ((z & mask1) << 1) | ((z >> 1) & mask1)
-    z = ((z & mask2) << 2) | ((z >> 2) & mask2)
-    z = ((z & mask4) << 4) | ((z >> 4) & mask4)
-    return bswap(z) % typeof(x)
-end
+#@ base/int.jl:819-819
+promote_rule(::Type{UInt64}, ::Union{Type{Int16}, Type{Int32}, Type{Int8}, Type{UInt16}, Type{UInt32}, Type{UInt8}}) = UInt64
+
+#@ base/int.jl:820-820
+promote_rule(::Type{UInt128}, ::Union{Type{Int16}, Type{Int32}, Type{Int64}, Type{Int8}, Type{UInt16}, Type{UInt32}, Type{UInt64}, Type{UInt8}}) = UInt128
+
+#@ base/int.jl:822-822
+promote_rule(::Type{UInt8},   ::Type{Int8}  ) = UInt8
+
+#@ base/int.jl:823-823
+promote_rule(::Type{UInt16},  ::Type{Int16} ) = UInt16
+
+#@ base/int.jl:824-824
+promote_rule(::Type{UInt32},  ::Type{Int32} ) = UInt32
+
+#@ base/int.jl:825-825
+promote_rule(::Type{UInt64},  ::Type{Int64} ) = UInt64
+
+#@ base/int.jl:826-826
+promote_rule(::Type{UInt128}, ::Type{Int128}) = UInt128
+
+#@ base/int.jl:860-860
+function typemin end
+
+#@ base/int.jl:889-889
+function typemax end
+
+#@ base/int.jl:891-891
+typemin(::Type{Int8  }) = Int8(-128)
+
+#@ base/int.jl:892-892
+typemax(::Type{Int8  }) = Int8(127)
+
+#@ base/int.jl:893-893
+typemin(::Type{UInt8 }) = UInt8(0)
+
+#@ base/int.jl:894-894
+typemax(::Type{UInt8 }) = UInt8(255)
+
+#@ base/int.jl:895-895
+typemin(::Type{Int16 }) = Int16(-32768)
+
+#@ base/int.jl:896-896
+typemax(::Type{Int16 }) = Int16(32767)
+
+#@ base/int.jl:897-897
+typemin(::Type{UInt16}) = UInt16(0)
+
+#@ base/int.jl:898-898
+typemax(::Type{UInt16}) = UInt16(65535)
+
+#@ base/int.jl:899-899
+typemin(::Type{Int32 }) = Int32(-2147483648)
+
+#@ base/int.jl:900-900
+typemax(::Type{Int32 }) = Int32(2147483647)
+
+#@ base/int.jl:901-901
+typemin(::Type{UInt32}) = UInt32(0)
+
+#@ base/int.jl:902-902
+typemax(::Type{UInt32}) = UInt32(4294967295)
+
+#@ base/int.jl:903-903
+typemin(::Type{Int64 }) = -9223372036854775808
+
+#@ base/int.jl:904-904
+typemax(::Type{Int64 }) = 9223372036854775807
+
+#@ base/int.jl:905-905
+typemin(::Type{UInt64}) = UInt64(0)
+
+#@ base/int.jl:906-906
+typemax(::Type{UInt64}) = 0xffffffffffffffff
+
+#@ base/int.jl:907-907 made 907
+typemin(::Type{UInt128}) = 0x00000000000000000000000000000000
+
+#@ base/int.jl:908-908 made 908
+typemax(::Type{UInt128}) = 0xffffffffffffffffffffffffffffffff
+
+#@ base/int.jl:909-909 made 909
+typemin(::Type{Int128}) = -170141183460469231731687303715884105728
+
+#@ base/int.jl:910-910 made 910
+typemax(::Type{Int128}) = 170141183460469231731687303715884105727
+
+#@ base/int.jl:911-911
+typemin(::Type{Union{}}, slurp...) = throw(MethodError(typemin, (Union{}, slurp...)))
+
+#@ base/int.jl:912-912
+typemax(::Type{Union{}}, slurp...) = throw(MethodError(typemax, (Union{}, slurp...)))
+
+#@ base/int.jl:915-915
+widen(::Type{Int8}) = Int16
+
+#@ base/int.jl:916-916
+widen(::Type{Int16}) = Int32
+
+#@ base/int.jl:917-917
+widen(::Type{Int32}) = Int64
+
+#@ base/int.jl:918-918
+widen(::Type{Int64}) = Int128
+
+#@ base/int.jl:919-919
+widen(::Type{UInt8}) = UInt16
+
+#@ base/int.jl:920-920
+widen(::Type{UInt16}) = UInt32
+
+#@ base/int.jl:921-921
+widen(::Type{UInt32}) = UInt64
+
+#@ base/int.jl:922-922
+widen(::Type{UInt64}) = UInt128
+
+#@ base/int.jl:927-927
+widemul(x::Signed,y::Unsigned) = widen(x) * signed(widen(y))
+
+#@ base/int.jl:928-928
+widemul(x::Unsigned,y::Signed) = signed(widen(x)) * widen(y)
+
+#@ base/int.jl:930-930
+widemul(x::Bool,y::Bool) = x * y
+
+#@ base/int.jl:931-931
+widemul(x::Bool,y::Number) = x * y
+
+#@ base/int.jl:932-932
+widemul(x::Number,y::Bool) = x * y

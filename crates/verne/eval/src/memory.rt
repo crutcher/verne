@@ -112,6 +112,18 @@ fn boxed(store: &[Node], ds: &[Decl], p: &Param) -> bool {
     }
 }
 
+/// Whether an element of type `p` is plain bits, with no reference in it, for certain (`spec.plain`).
+fn plain(store: &[Node], ds: &[Decl], p: &Param) -> bool {
+    match p {
+        Param::Declared(d) => {
+            let k = *d as usize;
+            k < ds.len() && ds[k].flags / 8 % 2 == 1
+        }
+        Param::Ty(t) => types::order::isbits(store.len(), store, ds, *t),
+        _ => false,
+    }
+}
+
 /// Whether two parameters are the same type (`spec.same_type`), each as a declaration holds it.
 fn same_type(p: &Param, q: &Param) -> bool {
     match (p, q) {
@@ -368,7 +380,8 @@ fn unset_read(d: u32, ds: &Defs) -> Outcome {
     Outcome::Thrown(Exception::Refused(4903))
 }
 
-/// `memoryref_isassigned(r, order, boundscheck)` (`spec.assigned`): an element stored inline always is.
+/// `memoryref_isassigned(r, order, boundscheck)` (`spec.assigned`): an element of plain bits always
+/// is; one never set of a type that may hold a reference within itself is refused (R4903).
 fn assigned(vs: &[Value], ss: &[Seal], ds: &Defs, h: &[Cell]) -> Outcome {
     if vs.len() < 3 {
         return builtins::arity_thrown(b"memoryref_isassigned", true, 3);
@@ -385,7 +398,12 @@ fn assigned(vs: &[Value], ss: &[Seal], ds: &Defs, h: &[Cell]) -> Outcome {
     }
     match &h[c as usize].fields[k as usize] {
         Value::Undef => match elem_type(&ds.decls, d) {
-            Some(t) => Outcome::Ok(Value::Bool(!boxed(&ds.store, &ds.decls, &t))),
+            Some(t) => {
+                if boxed(&ds.store, &ds.decls, &t) {
+                    return Outcome::Ok(Value::Bool(false));
+                }
+                if plain(&ds.store, &ds.decls, &t) { Outcome::Ok(Value::Bool(true)) } else { Outcome::Thrown(Exception::Refused(4903)) }
+            }
             None => Outcome::Thrown(Exception::Refused(4903)),
         },
         _ => Outcome::Ok(Value::Bool(true)),
@@ -416,6 +434,61 @@ fn refset(vs: &[Value], ss: &[Seal], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcom
         }
         e => e,
     }
+}
+
+/// `memoryrefunset!(r, order, boundscheck)` (`spec.refunset`): the element as if it was never set, and
+/// `nothing`. One of plain bits stays as it is.
+fn refunset(vs: &[Value], ss: &[Seal], ds: &Defs, h: &mut Vec<Cell>) -> Outcome {
+    if vs.len() < 3 {
+        return builtins::arity_thrown(b"memoryrefunset!", true, 3);
+    }
+    if vs.len() > 3 {
+        return builtins::arity_thrown(b"memoryrefunset!", false, 3);
+    }
+    let (d, c, k) = match access(b"memoryrefunset!", &vs[0], &vs[1], &vs[2], true, ss, ds) {
+        Ok(x) => x,
+        Err(e) => return Outcome::Thrown(e),
+    };
+    if k >= mem_length(h, c) {
+        return Outcome::Thrown(empty_error(&ds.decls, &vs[0]));
+    }
+    let Some(t) = elem_type(&ds.decls, d) else { return Outcome::Thrown(Exception::Refused(4901)) };
+    if !plain(&ds.store, &ds.decls, &t) {
+        h[c as usize].fields[k as usize] = Value::Undef;
+    }
+    Outcome::Ok(Value::Nothing)
+}
+
+/// `Core._genericmemory_copyto(dest, src, n)` (`spec.copyto`), Verne's name for what Julia's runtime does in
+/// `jl_genericmemory_copyto` and in the `memmove` beside it: `n` elements from `src` on into the places from
+/// `dest` on, as they were before the copy, and `nothing`. An element that was never set stays so. Base's text asks
+/// for it once its own bounds check has passed; anything else is refused (R4903).
+fn copyto(vs: &[Value], ds: &[Decl], h: &mut Vec<Cell>) -> Outcome {
+    if vs.len() != 3 {
+        return Outcome::Thrown(Exception::Refused(4903));
+    }
+    let (Some((d, _, i, _, a)), Some((e, _, j, _, b)), Value::Int(n)) = (ref_parts(ds, &vs[0]), ref_parts(ds, &vs[1]), &vs[2]) else {
+        return Outcome::Thrown(Exception::Refused(4903));
+    };
+    let (la, lb) = (mem_length(h, a), mem_length(h, b));
+    if (d != e) | (i > la) | (j > lb) {
+        return Outcome::Thrown(Exception::Refused(4903));
+    }
+    if (*n > la - i) | (*n > lb - j) {
+        return Outcome::Thrown(Exception::Refused(4903));
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut k = 0;
+    while k < *n {
+        out.push(h[b as usize].fields[(j + k) as usize].clone());
+        k += 1;
+    }
+    k = 0;
+    while k < *n {
+        h[a as usize].fields[(i + k) as usize] = out[k as usize].clone();
+        k += 1;
+    }
+    Outcome::Ok(Value::Nothing)
 }
 
 /// `memoryrefoffset(r)` (`spec.refoffset`), from 1. Its `TypeError` has rc2's own spelling.
@@ -656,20 +729,10 @@ fn type_decl(t: &Value, ds: &Defs) -> Option<u32> {
 }
 
 /// Whether a call of `fv`, an array's, a memory's or a reference's type, may be one of a constructor that the prelude lacks
-/// (`spec.ctor_gap`): none applies, or the first argument isn't `undef`. The guard's table names a function's methods, not such
-/// a type's.
-pub fn ctor_gap(fv: &Value, vs: &[Value], runs: bool, ds: &Defs) -> bool {
-    if type_decl(fv, ds).is_none() {
-        return false;
-    }
-    if !runs {
-        return true;
-    }
-    match vs.first() {
-        Some(Value::Instance(_, n, _)) => !(n[..] == b"UndefInitializer"[..]),
-        Some(_) => true,
-        None => false,
-    }
+/// (`spec.ctor_gap`): none applies. The guard's table names a function's methods, not such a type's; the prelude holds all of
+/// rc2's, in `boot.jl`, `baseext.jl`, `array.jl`, `genericmemory.jl`, `range.jl` and `bitarray.jl`.
+pub fn ctor_gap(fv: &Value, runs: bool, ds: &Defs) -> bool {
+    !runs && type_decl(fv, ds).is_some()
 }
 
 /// `fieldtype(T, x)` of such a type (`spec.field_type`); none where `T` is another type. A field that isn't
@@ -888,7 +951,7 @@ pub fn takes(ds: &[Decl], o: u64, vs: &[Value]) -> bool {
 /// Whether the operation is one of Core's on memory (`spec.memory_op`).
 pub fn memory_op(o: u64) -> bool {
     ops::is_memorynew(o) | ops::is_memoryrefnew(o) | ops::is_memoryrefget(o) | ops::is_memoryrefset(o) | ops::is_memoryrefoffset(o)
-        | ops::is_memoryref_isassigned(o)
+        | ops::is_memoryref_isassigned(o) | ops::is_memoryrefunset(o) | ops::is_genericmemory_copyto(o)
 }
 
 /// Builtin `n` on `vs`, where `takes` says it is answered here (`spec.call`); refused (R4900) where no rule
@@ -912,6 +975,12 @@ pub fn call(ss: &[Seal], n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell
     }
     if ops::is_memoryref_isassigned(o) {
         return Some(assigned(vs, ss, ds, h));
+    }
+    if ops::is_memoryrefunset(o) {
+        return Some(refunset(vs, ss, ds, h));
+    }
+    if ops::is_genericmemory_copyto(o) {
+        return Some(copyto(vs, &ds.decls, h));
     }
     if ops::is_fieldtype(o) {
         return field_type(vs, ds);

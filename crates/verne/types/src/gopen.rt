@@ -7,6 +7,7 @@ use crate::builtins::TYPENAME_VAL;
 use crate::gnodes::closed_id;
 use crate::grefute::{static_slots, sub_closed, sub_open};
 use crate::gsearch::value_decl;
+use crate::nodes::{is_any, is_bottom};
 use crate::gsets::Verdict;
 use crate::gstore::{abstract_body, copy_arg, copy_node, copy_store, no_free, open_body, put_g, same_garg, GArg, GNode};
 use crate::{Decl, Node};
@@ -77,6 +78,18 @@ fn pin(out: &mut Vec<Option<GArg>>, k: u32, v: GArg) -> bool {
     same
 }
 
+/// Whether `x` is a free variable.
+fn is_free(g: &[GNode], x: u32) -> bool {
+    let i = x as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Free(_) => true,
+        _ => false,
+    }
+}
+
 /// Whether the term `a`, `d` binders of its own down, is `x` with what `x` has where `a` has a binder of the
 /// signature (`go.fits`): binders' names don't matter.
 fn fits(f: usize, g: &[GNode], d: u32, a: u32, x: u32, out: &mut Vec<Option<GArg>>) -> bool {
@@ -91,7 +104,7 @@ fn fits(f: usize, g: &[GNode], d: u32, a: u32, x: u32, out: &mut Vec<Option<GArg
         },
         GNode::BVar(k) => if *k >= d {
             // Only a closed type: one that names `x`'s own binders is no value of the signature's.
-            if closed_id(g, x).is_some() | (d == 0) { pin(out, *k - d, GArg::GTy(x)) } else { false }
+            if closed_id(g, x).is_some() | (d == 0) | is_free(g, x) { pin(out, *k - d, GArg::GTy(x)) } else { false }
         } else {
             match &g[j] {
                 GNode::BVar(n) => *k == *n,
@@ -100,6 +113,10 @@ fn fits(f: usize, g: &[GNode], d: u32, a: u32, x: u32, out: &mut Vec<Option<GArg
         },
         GNode::GTypeOf(b) => match &g[j] {
             GNode::GTypeOf(y) => fits(f - 1, g, d, *b, *y, out),
+            _ => false,
+        },
+        GNode::Free(k) => match &g[j] {
+            GNode::Free(n) => *k == *n,
             _ => false,
         },
         GNode::App(w, xs) => match &g[j] {
@@ -477,6 +494,92 @@ fn by_bounds(g: &mut Vec<GNode>, bs: &[u32], ps: &mut Vec<Option<GArg>>) -> bool
 }
 
 // ---- The signature with them put in
+
+/// Whether a binder with the bounds `l` and `u` takes what it is pinned at (`go.takes`): any where it has no bounds, and
+/// one of the left side's binders, `held` from `from` on, where that has the same closed bounds.
+fn takes(store: &[Node], g: &[GNode], held: &[(u32, u32)], from: u32, l: u32, u: u32, v: &Option<GArg>) -> bool {
+    let Some(top) = closed_id(g, u) else { return false };
+    let Some(low) = closed_id(g, l) else { return false };
+    if is_bottom(store, low) & is_any(store, top) {
+        return true;
+    }
+    let Some(GArg::GTy(x)) = v else { return false };
+    let i = *x as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Free(k) => if *k >= from {
+            let j = (*k - from) as usize;
+            (j < held.len()) && (held[j].0 == l) && (held[j].1 == u)
+        } else {
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether `a` is below `b` by their terms alone (`go.alike`): `a`'s binders are any types, and `b`'s body is `a`'s with
+/// a value for each of its own. Only under a type name or `Type`, where no variable is diagonal.
+pub fn alike(store: &[Node], g0: &[GNode], a: u32, b: u32) -> bool {
+    let (ps, body) = run(g0, b);
+    let n = body as usize;
+    if n >= g0.len() {
+        return false;
+    }
+    match &g0[n] {
+        GNode::App(w, _) => if *w >= 65531 { return false },
+        GNode::GTypeOf(_) => {}
+        _ => return false,
+    }
+    let from: u32 = 2000000;
+    let mut g = copy_store(g0);
+    let mut held: Vec<(u32, u32)> = Vec::new();
+    let mut at = a;
+    let mut f = g0.len();
+    while f > 0 {
+        let i = at as usize;
+        if i >= g.len() {
+            return false;
+        }
+        let (l, u, t) = match &g[i] {
+            GNode::All(_, l, u, t) => (*l, *u, *t),
+            _ => break,
+        };
+        if held.len() >= 1000 {
+            return false;
+        }
+        let Some(v) = put_g(&mut g, GNode::Free(from + held.len() as u32)) else { return false };
+        let Some(t2) = open_body(&mut g, t, v) else { return false };
+        held.push((l, u));
+        at = t2;
+        f -= 1;
+    }
+    let mut out: Vec<Option<GArg>> = Vec::new();
+    while out.len() < ps.len() {
+        out.push(None);
+    }
+    if !fits(g.len(), &g, 0, body, at, &mut out) {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < ps.len() {
+        let i = ps[k] as usize;
+        if i >= g.len() {
+            return false;
+        }
+        let (l, u) = match &g[i] {
+            GNode::All(_, l, u, _) => (*l, *u),
+            _ => return false,
+        };
+        // The innermost binder is the first of `out`.
+        if !takes(store, &g, &held, from, l, u, &out[ps.len() - 1 - k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
 
 /// The signature's binders, the outermost first, and its body (`go.run`).
 fn run(g: &[GNode], h: u32) -> (Vec<u32>, u32) {

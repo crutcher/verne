@@ -59,7 +59,10 @@ isassigned(a::GenericMemoryRef) = memoryref_isassigned(a, default_access_order(a
 
 #@ base/genericmemory.jl:198-214 signature
 function unsafe_copyto!(dest::MemoryRef{T}, src::MemoryRef{T}, n) where {T}
-    Core._unheld_body()
+    n == 0 && return dest
+    @boundscheck memoryref(dest, n), memoryref(src, n)
+    Core._genericmemory_copyto(dest, src, Int(n))
+    return dest
 end
 
 #@ base/genericmemory.jl:216-221
@@ -143,7 +146,14 @@ similar(a::GenericMemory, dims::Dims{1}) =
 
 #@ base/genericmemory.jl:283-290 signature
 function fill!(a::Union{Memory{UInt8}, Memory{Int8}}, x::Integer)
-    Core._unheld_body()
+    T = eltype(a)
+    v = x isa T ? x : convert(T, x)
+    i = 0
+    while i !== length(a)
+        i = i + 1
+        a[i] = v
+    end
+    return a
 end
 
 #@ base/genericmemory.jl:294-294
@@ -220,7 +230,13 @@ end
 
 #@ base/genericmemory.jl:367-376 signature
 function cmp(a::Memory{UInt8}, b::Memory{UInt8})
-    Core._unheld_body()
+    n = min(length(a), length(b))
+    i = 0
+    while i !== n
+        i = i + 1
+        a[i] === b[i] || return a[i] < b[i] ? -1 : +1
+    end
+    return cmp(length(a), length(b))
 end
 
 #@ base/genericmemory.jl:378-378
@@ -228,7 +244,13 @@ const BitIntegerMemory{N} = Union{map(T->Memory{T}, BitInteger_types)...}
 
 #@ base/genericmemory.jl:380-393 signature
 function ==(a::M, b::M) where {M <: BitIntegerMemory}
-    Core._unheld_body()
+    length(a) === length(b) || return false
+    i = 0
+    while i !== length(a)
+        i = i + 1
+        a[i] === b[i] || return false
+    end
+    return true
 end
 
 #@ base/genericmemory.jl:404-413
@@ -300,27 +322,5 @@ function swapindex_atomic!(mem::GenericMemory, order::Symbol, val, i::Int)
         val isa T ? val : convert(T, val)::T,
         order,
         @_boundscheck
-    )
-end
-
-#@ base/genericmemory.jl:471-490
-function replaceindex_atomic!(
-    mem::GenericMemory,
-    success_order::Symbol,
-    fail_order::Symbol,
-    expected,
-    desired,
-    i::Int,
-)
-    @_propagate_inbounds_meta
-    T = eltype(mem)
-    memref = memoryref(mem, i)
-    return Core.memoryrefreplace!(
-        memref,
-        expected,
-        desired isa T ? desired : convert(T, desired)::T,
-        success_order,
-        fail_order,
-        @_boundscheck,
     )
 end

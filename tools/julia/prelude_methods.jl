@@ -115,7 +115,9 @@ function kw_rows(ms)
     filter(m -> !pinned(m) && !(callee(m) isa DataType && callee(m) <: Function && isdefined(callee(m), :instance) && !(callee(m) in held)), ms)
 end
 # The methods that a call of `f`, or of `f` with parameters, may reach.
-constructors(f) = unique!(Method[m.method for m in Base._methods_by_ftype(Tuple{(Type{S} where S<:f), Vararg{Any}}, nothing, -1, Base.get_world_counter())])
+# `Union{}(a...)` (boot.jl) is a call of `Union{}` alone, which is under every type.
+constructors(f) = unique!(Method[m.method for m in Base._methods_by_ftype(Tuple{(Type{S} where S<:f), Vararg{Any}}, nothing, -1, Base.get_world_counter())
+    if Base.unwrap_unionall(m.method.sig).parameters[1] != Type{Union{}}])
 # Whether `m` is a constructor of `f` itself, not one of every type of a kind (`(::Type{T})(x) where {T<:Real}`).
 function own_ctor(m, f)
     c = Base.unwrap_unionall(m.sig).parameters[1]
@@ -209,7 +211,7 @@ sort!(unique!(partial); by = codeunits)
 # parameters are dropped, so the names may take more arguments than the signature does, never fewer.
 # `Type{X}` is `Type{?}` and `Type{H}` for each of `X`'s names `H` (#3455): Verne gives a type object `Y` the
 # names `Type{H}` of `Y`'s own names and its supertypes', and `Type{?}` where it can't tell what `Y` is under (a
-# kind's value, a union, an open type). `Type{T}` with `T` free is `Type`, which Verne gives every type object.
+# kind's value, a union, an open type); `Union{}` has the name `Type{Union{}}` too. `Type{T}` with `T` free is `Type`, which Verne gives every type object.
 function heads(@nospecialize(t))
     t isa TypeVar && return heads(t.ub)
     t isa UnionAll && return heads(Base.unwrap_unionall(t))
@@ -234,9 +236,19 @@ function heads(@nospecialize(t))
         f = string(nameof(t.instance))
         return ["typeof($f)", "$f)"]
     end
-    string(t.name.name) in VERNE_TYPES || return String[]
-    return [string(t.name.name)]
+    n = string(t.name.name)
+    n in VERNE_TYPES || return String[]
+    k = t.name in LED ? findfirst(p -> p isa Type || p isa TypeVar, t.parameters) : nothing
+    p = k === nothing ? nothing : t.parameters[k]
+    (p isa DataType && p.name !== Type.body.name) || return [n]
+    string(p.name.name) in VERNE_TYPES || return String[]
+    return ["$n{$(p.name.name)}", "$n{?}"]
 end
+
+# The type names whose first parameter that is a type a cell keeps, by that type's own name (#2061): `AbstractArray{Bool}` takes no
+# `Vector{Int64}`. Verne gives an argument the same name for each of its supertypes, and `AbstractArray{?}` where that parameter has no
+# name (a union, an open type).
+const LED = [Base.unwrap_unionall(t).name for t in (AbstractArray, DenseArray, Array, GenericMemory, GenericMemoryRef)]
 
 # The names of the types that Verne has (#4424): `types`' tables of declarations and type names, the names written in its
 # sources as bytes (the types of the values that `eval` makes itself), and the prelude's `struct`s and abstract types. No
@@ -269,6 +281,8 @@ end
 function type_heads(@nospecialize(x))
     h = heads(x)
     h === nothing && return ["Type"]
+    # A type that Verne lacks: no type object of Verne's is under it but `Union{}`'s, which `Type{X}` of the type alone doesn't take.
+    isempty(h) && return x isa DataType && isempty(x.parameters) ? String[] : ["Type{Union{}}"]
     return unique(["Type{?}"; ["Type{$n}" for n in h]])
 end
 

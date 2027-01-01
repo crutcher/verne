@@ -290,7 +290,7 @@ export function pinsOf(parts: { bytes: Uint8Array }[]): Pin[] {
 
 /** A pin as one number, so that the table is one of integers (`Places.antt`'s `pin_start` and the rest take it apart). */
 export function packed(p: Pin): bigint {
-  if (p.start >= 2 ** 20 || p.file >= 2 ** 8 || p.line >= 2 ** 16) {
+  if (p.start >= 2 ** 24 || p.file >= 2 ** 8 || p.line >= 2 ** 16) {
     throw new Error(`a pin doesn't fit its bits: ${JSON.stringify(p)}`);
   }
   return (BigInt(p.start) << 24n) | (BigInt(p.file) << 16n) | BigInt(p.line);

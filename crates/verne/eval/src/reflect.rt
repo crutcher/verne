@@ -23,7 +23,7 @@ use types::gsets::{fixed_bounds, Verdict};
 use types::gstore::{put_g, GNode};
 use types::type_of::{lookup_type, type_kind, typeof_value};
 use types::layout::layout_of;
-use types::flags::decl_abstract;
+use types::flags::{decl_abstract, is_concrete, is_dispatch_tuple};
 use types::NO_WRAPPER;
 
 ghost { use Rattle.eval.specs.Reflect as rf };
@@ -44,11 +44,12 @@ fn not_type(f: &[u8], v: &Value) -> Outcome
 
 /// `Core.Typeof(v)` and `Core._typeof_captured_variable(v)` (`rf.egal_type_of`, #2061): `Core.TypeEgal{v}` of a type,
 /// `Core.TypeofBottom` of `Union{}`, else `typeof(v)`. These stand in for the methods of boot.jl (295-303 and 382), which no
-/// program's type with free variables tells apart here, and go when Core's own methods are in the prelude. An open type is
-/// refused (R3022), its `TypeEgal` no type of the closed store.
+/// program's type with free variables tells apart here, and go when Core's own methods are in the prelude. A type
+/// variable's is `TypeVar`; any other open type is refused (R3022), its `TypeEgal` no type of the closed store.
 fn egal_type_of(v: &Value, ds: &mut Defs) -> Outcome
 {
     let node = match v {
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => return typeof_of(v, ds),
         Value::Type(TyRef::TyG(_, _, _), _) => return Outcome::Thrown(Exception::Refused(3022)),
         Value::Type(TyRef::TyA(h), _) => {
             if (*h as usize) >= ds.store.len() {
@@ -355,14 +356,28 @@ fn isa_answer(v: &Value, r: Outcome) -> Outcome
     r
 }
 
-/// `typeassert(v, T)` (`rf.typeassert_of`, #2080): `v` if it is a `T`, else Julia's `TypeError`.
+/// What `typeassert` answers from `isa`'s answer (`rf.asserted`): `v` for `true`, Julia's `TypeError` for `false`.
+fn asserted(v: &Value, n: &[u8], o: Outcome) -> Outcome
+    ensures { result ≡ rf.asserted v.now n.now o }
+{
+    match o {
+        Outcome::Ok(Value::Bool(true)) => Outcome::Ok(v.clone()),
+        Outcome::Ok(_) => Outcome::Thrown(Exception::TypeErrorIn(Box::new(copy_bytes(b"typeassert")), Box::new(Vec::new()), Box::new(copy_bytes(n)), Box::new(v.clone()))),
+        o => o,
+    }
+}
+
+/// `typeassert(v, T)` (`rf.typeassert_of`, #2080): `v` if it is a `T`, else Julia's `TypeError`; an open `T` by `isa`.
 fn typeassert_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.typeassert_of v.now t.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.typeassert_of v.now t.now ds.old).1 }
 {
     let (h, n) = match t {
         Value::Type(TyRef::TyA(h), n) => (*h, n),
-        Value::Type(TyRef::TyG(_, _, _), _) => return Outcome::Thrown(Exception::Unsupported),
+        Value::Type(TyRef::TyG(g, _, _), n) => {
+            let o = isa_open(v, *g, ds);
+            return asserted(v, n, o);
+        }
         _ => return not_type(b"typeassert", t),
     };
     let before = ds.store.len();
@@ -1228,6 +1243,128 @@ pub(crate) fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
     }
 }
 
+/// The flags that Base reads of a type, as `Core._type_flag` names them.
+const ABSTRACT: u64 = 1;
+const PRIMITIVE: u64 = 2;
+const MUTABLE: u64 = 4;
+const ISBITS: u64 = 8;
+const CONCRETE: u64 = 16;
+const DISPATCH_TUPLE: u64 = 32;
+const STRUCT: u64 = 64;
+
+/// The flag `k` of a datatype whose name has the flags `f`, as `types::builtins::FLAGS` codes them (`rf.name_flag`).
+fn name_flag(f: u32, k: u64) -> bool
+{
+    let abs = f % 2 == 1;
+    let prim = (f / 2) % 2 == 1;
+    if k == ABSTRACT {
+        abs
+    } else if k == PRIMITIVE {
+        prim
+    } else if k == MUTABLE {
+        (f / 4) % 2 == 1
+    } else {
+        !abs & !prim
+    }
+}
+
+/// The flags of the type name `w` (`rf.flags_of`); a name that the process doesn't hold has none.
+fn flags_of(ds: &Defs, w: u32) -> Option<u32>
+{
+    let i = w as usize;
+    if i < types::builtins::TYPENAME_COUNT {
+        return Some(types::builtins::TYPENAME_FLAGS[i]);
+    }
+    let k = i - types::builtins::TYPENAME_COUNT;
+    if k >= ds.names.len() {
+        return None;
+    }
+    Some(if ds.names[k].abs { 1 } else if ds.names[k].mutable { 4 } else { 0 })
+}
+
+/// A closed type's flag `k` (`rf.closed_flag`).
+fn closed_flag(ds: &Defs, h: u32, k: u64) -> bool
+{
+    if k == CONCRETE {
+        return is_concrete(&ds.store, &ds.decls, h);
+    }
+    if k == DISPATCH_TUPLE {
+        return is_dispatch_tuple(&ds.store, &ds.decls, h);
+    }
+    if k == ISBITS {
+        return types::order::isbits(ds.store.len(), &ds.store, &ds.decls, h);
+    }
+    let i = h as usize;
+    if i >= ds.store.len() {
+        return false;
+    }
+    match &ds.store[i] {
+        Node::Any => k == ABSTRACT,
+        Node::Nominal(d) => {
+            let j = *d as usize;
+            (j < ds.decls.len()) && name_flag(ds.decls[j].flags, k)
+        }
+        Node::Tuple(_) => k == STRUCT,
+        // `isType`: Base calls these abstract.
+        Node::TypeOf(_) | Node::TypeEgal(_, _) => k == ABSTRACT,
+        _ => false,
+    }
+}
+
+/// An open type's flag `k` under its binders (`rf.open_flag`); `None` where it isn't decided here.
+fn open_flag(f: usize, ds: &Defs, h: u32, k: u64) -> Option<bool>
+{
+    let i = h as usize;
+    if (f == 0) | (i >= ds.g.len()) {
+        return None;
+    }
+    let whole = (k == ISBITS) | (k == CONCRETE) | (k == DISPATCH_TUPLE);
+    match &ds.g[i] {
+        GNode::All(_, _, _, b) => if whole { Some(false) } else { open_flag(f - 1, ds, *b, k) },
+        GNode::Closed(c) => Some(closed_flag(ds, *c, k)),
+        GNode::App(w, _) => if *w >= types::NO_WRAPPER - 10 {
+            if whole { None } else { Some(k == STRUCT) }
+        } else if k == DISPATCH_TUPLE {
+            Some(false)
+        } else {
+            let fl = flags_of(ds, *w)?;
+            if !whole {
+                Some(name_flag(fl, k))
+            } else if fl % 2 == 1 {
+                Some(false)
+            } else if !types::gstore::no_free(&ds.g, h) {
+                // A type with a variable of its own isn't concrete.
+                Some(false)
+            } else if k == CONCRETE {
+                Some(true)
+            } else if (fl / 4) % 2 == 1 {
+                Some(false)
+            } else {
+                None
+            }
+        },
+        GNode::GTuple(_) | GNode::GVararg(_, _) => if whole { None } else { Some(k == STRUCT) },
+        GNode::GTypeOf(_) => Some(k == ABSTRACT),
+        _ => Some(false),
+    }
+}
+
+/// `Core._type_flag(t, k)` (`rf.type_flag`): whether the type `t` has the flag `k`, as Base's `isconcretetype`,
+/// `isbitstype`, `isdispatchtuple`, `isabstracttype`, `isprimitivetype`, `ismutabletype` and `isstructtype` read it;
+/// a value that is no type has none.
+fn type_flag(t: &Value, k: &Value, ds: &Defs) -> Outcome
+{
+    let Value::Int(k) = k else { return Outcome::Thrown(Exception::Unsupported) };
+    match t {
+        Value::Type(TyRef::TyA(h), _) => Outcome::Ok(Value::Bool(closed_flag(ds, *h, *k))),
+        Value::Type(TyRef::TyG(h, _, _), _) => match open_flag(ds.g.len(), ds, *h, *k) {
+            Some(b) => Outcome::Ok(Value::Bool(b)),
+            None => Outcome::Thrown(Exception::Unsupported),
+        },
+        _ => Outcome::Ok(Value::Bool(false)),
+    }
+}
+
 /// A process operation on the definitions `ds` (`rf.call_defs`): `typeof`, `isa`, `<:`, `fieldtype`,
 /// `convert` or `typeassert`; another number of arguments is Julia's `ArgumentError` (`rf.arity2`, #2341). `TypeVar` and
 /// `UnionAll`, called by their types' values, are `params::where_op` (#2585).
@@ -1252,6 +1389,12 @@ fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
     if ops::is_unheld_body(o) {
         // The body of a method of Base's whose signature alone the prelude holds.
         return Outcome::Thrown(Exception::Refused(1584));
+    }
+    if ops::is_type_flag(o) {
+        if vs.len() == 2 {
+            return type_flag(&vs[0], &vs[1], ds);
+        }
+        return Outcome::Thrown(Exception::Unsupported);
     }
     if ops::is_isa(o) {
         if vs.len() == 2 {

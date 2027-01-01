@@ -33,6 +33,10 @@ export const FILES = [
   "rational.jl", "reduce.jl", "some.jl", "missing.jl", "intfuncs.jl", "floatfuncs.jl", "math.jl", "special/exp.jl",
   "special/hyperbolic.jl", "special/trig.jl", "special/rem_pio2.jl", "special/log.jl", "fastmath.jl", "combinatorics.jl", "irrationals.jl",
   "mathconstants.jl", "deprecated.jl",
+  "abstractset.jl", "abstractdict.jl", "iddict.jl", "idset.jl", "bitarray.jl", "bitset.jl", "subarray.jl", "views.jl", "multinverses.jl",
+  "abstractarraymath.jl", "arraymath.jl", "slicearray.jl", "simdloop.jl", "reshapedarray.jl", "reinterpretarray.jl", "dict.jl", "set.jl",
+  "multidimensional.jl", "broadcast.jl", "reducedim.jl", "accumulate.jl", "permuteddimsarray.jl", "sort.jl", "strings/string.jl",
+  "strings/substring.jl", "cartesian.jl", "parsers/Parsers.jl", "parse.jl", "baseext.jl",
 ];
 
 /** Statements that define nothing a program could call: names made public, modules made known, docstrings. */

@@ -9,7 +9,8 @@
 # evaluating it, and prints what it got. A definition counts only if its printed text reads back as the same
 # expression (a value spliced in, such as a type, as an expression that evaluates to it), and if the reference has
 # methods of its signatures from those lines. A docstring and a hint to the compiler's constant propagation are left off:
-# neither changes an answer. Lines of the output: file, A, B, L, names, how many methods, the text in hex.
+# neither changes an answer. The definitions of a `let` at the top whose names are all types (`range.jl`'s `length`) are
+# handed over in the same way, with the types in the names' place. Lines of the output: file, A, B, L, names, how many methods, the text in hex.
 
 const LOOP_BASE = normpath(joinpath(Sys.BINDIR, "..", "share", "julia", "base"))
 const EVALUATED = Any[]
@@ -90,13 +91,49 @@ function signatures(m::Module, d::Expr)
     end
 end
 
+# `x` with each name of `vs` as its value.
+put_in(x, vs) = x isa Symbol ? get(vs, x, x) : x isa Expr ? Expr(x.head, Any[put_in(a, vs) for a in x.args]...) : x
+
+# The names that a definition binds itself: its arguments, its variables and what it assigns.
+function binds(x, out = Symbol[])
+    x isa Expr || return out
+    name(a) = a isa Symbol ? push!(out, a) : a isa Expr && a.head in (:(::), :(<:), :kw, :(=), :(...), :tuple) ? foreach(name, a.head === :tuple ? a.args : a.args[1:min(1, end)]) : nothing
+    x.head in (:call, :(=), :local) && foreach(name, x.head === :call ? filter(a -> a isa Expr, x.args) : x.head === :(=) ? x.args[1:1] : x.args)
+    x.head === :where && foreach(name, x.args[2:end])
+    foreach(a -> binds(a, out), x.args)
+    out
+end
+
+# A `let` at the top whose names are types, and what it holds is definitions of global functions: each is handed over
+# with the types in the names' place. Any other `let` hands nothing over.
+function let_made(m::Module, x::Expr)
+    vs = Dict{Symbol, Any}()
+    bind(b) = b isa Expr && b.head === :(=) && b.args[1] isa Symbol && (v = Core.eval(m, put_in(b.args[2], vs)); v isa Type) && (vs[b.args[1]] = v; true)
+    bs = x.args[1] isa Expr && x.args[1].head === :block ? x.args[1].args : Any[x.args[1]]
+    all(b -> b isa LineNumberNode || bind(b), bs) || return
+    ds = Any[]
+    for s in x.args[2].args
+        s isa LineNumberNode && continue
+        s isa Expr && s.head === :global && length(s.args) == 1 && s.args[1] isa Expr && (s = s.args[1])
+        s isa Expr && s.head === :global && continue
+        if inner(s) === nothing
+            bind(s) || return
+        else
+            any(n -> haskey(vs, n), binds(s)) && return
+            push!(ds, put_in(s, vs))
+        end
+    end
+    append!(EVALUATED, ds)
+end
+
 const BASE_METHODS = Method[]
 function made(file, a::Int, b::Int, m::Module)
     isempty(BASE_METHODS) && Base.visit(x -> push!(BASE_METHODS, x), Core.methodtable)
     lines = readlines(joinpath(LOOP_BASE, file))[a:b]
     empty!(EVALUATED)
     try
-        Core.eval(m, handing(Meta.parse("\n"^(a - 1) * join(lines, "\n"); filename = file, mod = Base)))
+        x = Meta.parse("\n"^(a - 1) * join(lines, "\n"); filename = file, mod = Base)
+        x isa Expr && x.head === :let ? let_made(m, x) : Core.eval(m, handing(x))
     catch e
         e isa ErrorException || rethrow()
         return Made[]

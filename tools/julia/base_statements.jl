@@ -126,7 +126,7 @@ function put(file, src, n, modpath, used)
     # claim those, which Verne doesn't hold.
     quotes = kindname(n) == "function" &&
         any(x -> a < x[1] <= b && !(x[2] in names), get(methods_at, file, Tuple{Int, String}[]))
-    if k in ("for", "@eval") && !shared && (m = module_at(modpath)) !== nothing
+    if k in ("for", "@eval", "let") && !shared && (m = module_at(modpath)) !== nothing
         for x in try made(file, a, b, m) catch; Made[] end
             ms -= length(x.methods)
             println(join((file, a, b, join(modpath, "."), "made", x.name, length(x.methods), why_not([x.name], modpath, "function"),

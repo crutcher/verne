@@ -34,7 +34,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     Core.AddrSpace{Core},
     # #1446: quoted code as values, Core's `Expr` (mutable), `QuoteNode` and `LineNumberNode`. Their fields are
     # listed by hand in types' `builtin_fields` (checked below against Julia's own).
-    Expr, QuoteNode, LineNumberNode]
+    Expr, QuoteNode, LineNumberNode,
+    # #2061: `svec`'s type, which Base's signatures name; no value of it is made here.
+    Core.SimpleVector]
 
 # #1446: the builtins with fields, as types' `builtin_fields` and `builtin_ftypes` list them. A field whose type
 # Stage A can't name yet (`Vector{Any}`, `Union{Nothing, Symbol}`) ends the listed types.

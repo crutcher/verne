@@ -296,11 +296,5 @@ length(r::StepRangeLen) = r.len
 #@ base/range.jl:817-817
 length(r::LinRange) = r.len
 
-#@ base/range.jl:876-876
-first(r::OrdinalRange{T}) where {T} = convert(T, r.start)
-
-#@ base/range.jl:877-877
-first(r::OneTo{T}) where {T} = oneunit(T)
-
-#@ base/range.jl:878-878
-first(r::StepRangeLen) = unsafe_getindex(r, 1)
+#@ base/range.jl:819-874 made 826
+(length(r::OneTo{T}) where T <: Union{Int128, Int64, UInt128, UInt64}) = r.stop
