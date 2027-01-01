@@ -141,14 +141,15 @@ def export():
     def one(i):
         log = W / "logs" / f"{i}.export"
         if log.exists(): return
+        room = W / "room" / "export" / i; shutil.rmtree(room, ignore_errors=True); room.mkdir(parents=True)       # programs write and remove files of the same name
         docs = i[0] == "D"
-        code, _, err, _ = run(JULIA + [str(HERE / "lower.jl")] + ["--docs"] * docs + [str(W / "in" / f"{i}.in"), str(W / "lowered" / f"{i}.jls")], W / "lowered", 60)
+        code, _, err, _ = run(JULIA + [str(HERE / "lower.jl")] + ["--docs"] * docs + [str(W / "in" / f"{i}.in"), str(W / "lowered" / f"{i}.jls")], room, 60)
         cant = sorted(set(re.findall(r"^CANT (.*)", err.decode(errors="replace"), re.M)))
         if cant or code != 0:
             log.write_text("CANT " + ("; ".join(cant) or f"lowering ended with {code}: {err.decode(errors='replace')[:300]}")); return
         text = (HERE / "wrapped.jl").read_text().replace("@DOCS@", str(docs).lower()).replace("@PATH@", json.dumps(str(W / "lowered" / f"{i}.jls")))
         (W / "lowered" / f"{i}.jl").write_text(text)
-        code, out, err, took = run(QUICKLY + [str(D / "tools/script.jl"), "--batch", str(W / "lowered" / f"{i}.jl"), str(src)], W / "lowered", 1000)
+        code, out, err, took = run(QUICKLY + [str(D / "tools/script.jl"), "--batch", str(W / "lowered" / f"{i}.jl"), str(src)], room, 1000)
         out, err, image = out.decode(errors="replace"), err.decode(errors="replace"), src / f"{i}Image.antt"
         left = re.findall(r"^\s+t001: (.*)", out, re.M)
         if code != 0 or left or not image.exists():
