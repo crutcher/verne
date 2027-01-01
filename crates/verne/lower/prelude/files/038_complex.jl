@@ -40,6 +40,9 @@ complex(::Type{Union{}}) = Union{}
 #@ base/complex.jl:195-195
 complex(::Type{Union{}}, slurp...) = throw(MethodError(complex, (Union{}, slurp...)))
 
+#@ base/complex.jl:256-256
+const h_imag = 0x32a7a07f3e7cd1f9 % UInt
+
 #@ base/complex.jl:303-303
 _mulsub(a, b, c) = _mulsub(promote(a, b, c)...)
 

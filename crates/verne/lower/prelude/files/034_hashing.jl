@@ -186,6 +186,12 @@ end
 #@ base/hashing.jl:296-296
 hash(x::Symbol) = objectid(x)
 
+#@ base/hashing.jl:298-298
+const hashgr_seed = 0xe19bede84d316c06 % UInt
+
+#@ base/hashing.jl:299-299
+const hashps_seed = 0xee5c84c1439961a8 % UInt
+
 #@ base/hashing.jl:493-496
 @inline function concat_shift(low::UInt64, high::UInt64, shift_bytes::UInt8)
     shift_bits = (shift_bytes * 0x8) & 0x3f
