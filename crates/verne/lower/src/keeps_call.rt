@@ -1,0 +1,267 @@
+//! Whether a call of one of Base's functions still picks the same method after a program (#4386, `specs/KeepsCall.antt`).
+//! That the program never binds the function's name (`never_binds`) isn't enough: `(::typeof(!=))(a::Int64, b::Int64) = true`
+//! binds no name, and `1 != 1` is `true` after it. So `keeps_call` asks both: that the name is never bound, and that the call
+//! misses every method that the program added, and runs the method that it ran before, in the process that the program ends in.
+//! The same method is picked; what it calls in turn isn't asked.
+//!
+//! A yes is a theorem about the program's run (`lemmas/KeepsCall.antt`'s `Keeps`). A no means that the check doesn't know.
+
+use ast::{spine, Expr};
+use base::values::{same_bytes, OpenKind, Outcome, TyRef, Value};
+use crate::never_binds::end_of;
+use dispatch::{dispatch, verdict, Dispatched, Entry};
+use eval::eval_ir::read_base;
+use eval::foreign::Foreign;
+use eval::process::{Defs, Process};
+use eval::store;
+use types::gsets::Verdict;
+use types::gstore::GNode;
+use types::subtype::bound;
+use types::type_of::lookup_tuple;
+use types::{well_formed, Decl, Node};
+
+ghost { from std.Bool use true };
+ghost { from std.Path use ◌≡◌ };
+ghost { use Rattle.ast.specs as a };
+ghost { use Rattle.types.specs.Atoms as sa };
+ghost { from Rattle.types.specs.Sets use WellFormed };
+ghost { use Rattle.eval.specs.Construct as cs };
+ghost { use Rattle.eval.specs.ModuleFree as mf };
+ghost { use Rattle.lower.specs.KeepsCall as kc };
+ghost { use Rattle.lower.specs.NeverBinds as nb };
+ghost { use Rattle.lower.specs.Lemmas.KeepsCall as lk };
+
+// ---- The tables
+
+/// A code for each kind, no two the same: an `AllEq` gives its handle too.
+fn kind_code(k: &OpenKind) -> u64
+    ensures { result ≡ kc.kind_code k.now }
+{
+    match k {
+        OpenKind::Var => 0,
+        OpenKind::Data => 1,
+        OpenKind::Union => 2,
+        OpenKind::TypeEq => 3,
+        OpenKind::All => 4,
+        OpenKind::AllEq(h) => 5 + *h as u64,
+    }
+}
+
+fn same_bool(a: bool, b: bool) -> bool
+    ensures { result ≡ kc.same_bool a b }
+{
+    if a { b } else { !b }
+}
+
+fn same_sig(a: &TyRef, b: &TyRef) -> bool
+    ensures { result ≡ kc.same_sig a.now b.now }
+{
+    match (a, b) {
+        (TyRef::TyA(x), TyRef::TyA(y)) => *x == *y,
+        (TyRef::TyG(x, k, f), TyRef::TyG(y, l, e)) => (*x == *y) & ((kind_code(k) == kind_code(l)) & same_bool(*f, *e)),
+        _ => false,
+    }
+}
+
+fn same_last(a: &Option<u64>, b: &Option<u64>) -> bool
+    ensures { result ≡ kc.same_last a.now b.now }
+{
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => *x == *y,
+        _ => false,
+    }
+}
+
+/// Whether two entries are one (`kc.same_entry`): signature, method and worlds.
+fn same_entry(e: &Entry, f: &Entry) -> bool
+    ensures { result ≡ kc.same_entry e.now f.now }
+{
+    same_sig(&e.sig, &f.sig) & ((e.method == f.method) & ((e.live.first == f.live.first) & same_last(&e.live.last, &f.live.last)))
+}
+
+/// Whether entry `e`, made by world `v`, is live in each world from `v` on, or in none (`kc.lasts`).
+fn lasts(v: u64, e: &Entry) -> bool
+    ensures { result ≡ kc.lasts v e.now }
+{
+    let after = e.live.first <= v;
+    let before = match e.live.last {
+        Some(m) => m < v,
+        None => true,
+    };
+    after & before
+}
+
+/// Whether a call of type `c` isn't under entry `e`'s signature (`kc.misses_it`). Dispatch that gives up is a no.
+fn misses_it(st: &[Node], ds: &[Decl], g: &[GNode], c: u32, e: &Entry, bd: usize) -> bool
+    requires wf { WellFormed st.now }
+    requires bound { bd ≡ sa.bound st.now }
+    ensures { result ≡ kc.misses_it st.now ds.now g.now c e.now }
+{
+    match verdict(st, ds, g, e.live.first, c, e, bd) {
+        Verdict::No => true,
+        _ => false,
+    }
+}
+
+/// Whether the table `now` is `old`, a table of world `v`, with entries after it that the call misses (`kc.only_added`).
+fn only_added(st: &[Node], ds: &[Decl], g: &[GNode], v: u64, c: u32, old: &[Entry], now: &[Entry], bd: usize) -> bool
+    requires wf { WellFormed st.now }
+    requires bound { bd ≡ sa.bound st.now }
+    ensures { result ≡ kc.only_added st.now ds.now g.now v c old.now now.now }
+{
+    match now.split_first() {
+        None => old.len() == 0,
+        Some((f, fs)) => match old.split_first() {
+            None => misses_it(st, ds, g, c, f, bd) && only_added(st, ds, g, v, c, old, fs, bd),
+            Some((e, es)) => (same_entry(e, f) & lasts(v, e)) && only_added(st, ds, g, v, c, es, fs, bd),
+        },
+    }
+}
+
+// ---- The call
+
+/// The function that two reads both give (`kc.same_function`).
+fn same_function(a: &Outcome, b: &Outcome) -> Option<Value>
+    ensures { result ≡ kc.same_function a.now b.now }
+{
+    match (a, b) {
+        (Outcome::Ok(Value::Function(i, n)), Outcome::Ok(Value::Function(j, m))) => {
+            if (*i == *j) & same_bytes(n, m) {
+                Some(Value::Function(*i, n.clone()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether one of the values is an open type (`cs.any_open`).
+fn any_open(vs: &[Value]) -> bool
+    ensures { result ≡ cs.any_open vs.now }
+{
+    match vs.split_first() {
+        None => false,
+        Some((Value::Type(TyRef::TyG(_, _, _), _), _)) => true,
+        Some((_, rest)) => any_open(rest),
+    }
+}
+
+/// The callee before its arguments.
+fn called(fv: Value, vs: &[Value]) -> Vec<Value>
+    ensures { result ≡ fv ∷ vs.now }
+{
+    let mut all: Vec<Value> = Vec::new();
+    all.push(fv);
+    for v in vs {
+        all.push(v.clone());
+    }
+    all
+}
+
+/// What the call's type `ct` and the store `st` with it in say of the definitions `d` (`kc.only_missed`).
+fn only_missed(d: &Defs, v: u64, old: &[Entry], st: &[Node], ct: Option<usize>) -> bool
+    ensures { result ≡ kc.only_missed d.now v old.now (st.now, ct) }
+{
+    let Some(c) = ct else {
+        return false
+    };
+    if c >= 4294967296 {
+        return false;
+    }
+    if !well_formed(st) {
+        return false;
+    }
+    only_added(st, &d.decls, &d.g, v, c as u32, old, &d.table, bound(st))
+}
+
+/// Whether a call of Base's `x` with arguments of the types of `vs` is in process `q` as it was in world `v`, where Base's
+/// `x` read as `was` and the method table was `old` (`kc.same_call`).
+fn same_call(v: u64, old: &[Entry], was: &Outcome, x: &[u8], vs: &[Value], q: &Process) -> bool
+    ensures { result ≡ kc.same_call v old.now was.now x.now vs.now q.now }
+{
+    let now = read_base(store::newest(q), x, q);
+    let Some(fv) = same_function(was, &now) else {
+        return false
+    };
+    if any_open(vs) {
+        return false;
+    }
+    let d = store::defs_of(q);
+    let all = called(fv, vs);
+    let mut st = d.store.clone();
+    let ct = lookup_tuple(&mut st, &all);
+    only_missed(d, v, old, &st, ct)
+}
+
+/// The place in the table of `d` of the method that dispatch picks in world `v` for a call whose type is `ct` in the store
+/// `st`.
+fn pick_of(d: &Defs, v: u64, st: &[Node], ct: Option<usize>) -> Option<usize>
+    ensures { result ≡ kc.pick_of d.now v (st.now, ct) }
+{
+    let Some(c) = ct else {
+        return None
+    };
+    if c >= 4294967296 {
+        return None;
+    }
+    if st.len() > 4294967296 {
+        return None;
+    }
+    if !well_formed(st) {
+        return None;
+    }
+    match dispatch(st, &d.decls, &d.g, &d.table, v, c as u32) {
+        Dispatched::Runs(k) => Some(k),
+        _ => None,
+    }
+}
+
+/// The same for the call of a value read as `f` with arguments of the types of `vs` (`kc.picked_as`).
+fn picked_as(d: &Defs, v: u64, f: &Outcome, vs: &[Value]) -> Option<usize>
+    ensures { result ≡ kc.picked_as d.now v f.now vs.now }
+{
+    let Outcome::Ok(fv) = f else {
+        return None
+    };
+    let all = called(fv.clone(), vs);
+    let mut st = d.store.clone();
+    let ct = lookup_tuple(&mut st, &all);
+    pick_of(d, v, &st, ct)
+}
+
+fn same_pick(a: Option<usize>, b: Option<usize>) -> bool
+    ensures { result ≡ kc.same_pick a b }
+{
+    match (a, b) {
+        (Some(j), Some(k)) => j == k,
+        _ => false,
+    }
+}
+
+/// **Whether, after the program `top`, run from process `p` with `fuel` steps for each statement, the call of Base's `x` with
+/// arguments of the types of `vs` still picks the same method** (`kc.keeps_call`): the program never binds `x` in Main or a user
+/// module, loads no file, and adds no method that the call itself may pick; and the call runs the method that it ran in `p`.
+/// What that method calls in turn isn't asked, nor are the states on the way. It runs the program through `env`, every write
+/// succeeding and its output dropped.
+///
+/// `means` is what a yes says of the program's run beside a binding that is told each event (`lk.Keeps`).
+pub fn keeps_call<level l, F: Foreign>(x: &[u8], vs: &[Value], fuel: u64, top: Expr, p: Process, env: &mut F) -> bool
+where
+    l >= 1,
+    logic l
+    ensures { result ≡ kc.keeps_call (nb.dropping F-Foreign.answer) mf.holders x.now vs.now fuel (a.spine top).1 p (F-Foreign.state env.old) }
+    ensures means { result ≡ true → lk.Keeps F-Foreign.answer fuel x.now vs.now (a.spine top).1 p (F-Foreign.state env.old) }
+{
+    let v = store::newest(&p);
+    let was = read_base(v, x, &p);
+    let old = store::defs_of(&p).table.clone();
+    let first = picked_as(store::defs_of(&p), v, &was, vs);
+    let Some(q) = end_of(x, fuel, top, p, env) else {
+        return false
+    };
+    let same = same_call(v, &old, &was, x, vs, &q);
+    let last = picked_as(store::defs_of(&q), v, &was, vs);
+    same & same_pick(first, last)
+}
