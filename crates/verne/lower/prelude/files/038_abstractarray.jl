@@ -1,283 +1,324 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/abstractarray.jl:1241-1241
-one(x::AbstractMatrix{T}) where {T} = _one(one(T), x)
+#@ base/abstractarray.jl:16-16
+convert(::Type{T}, a::T) where {T<:AbstractArray} = a
 
-#@ base/abstractarray.jl:1242-1242
-oneunit(x::AbstractMatrix{T}) where {T} = _one(oneunit(T), x)
+#@ base/abstractarray.jl:17-17
+convert(::Type{AbstractArray{T}}, a::AbstractArray) where {T} = AbstractArray{T}(a)::AbstractArray{T}
 
-#@ base/abstractarray.jl:1250-1250
-iterate_starting_state(A) = iterate_starting_state(A, IndexStyle(A))
+#@ base/abstractarray.jl:18-18
+convert(::Type{AbstractArray{T,N}}, a::AbstractArray{<:Any,N}) where {T,N} = AbstractArray{T,N}(a)::AbstractArray{T,N}
 
-#@ base/abstractarray.jl:1251-1251
-iterate_starting_state(A, ::IndexLinear) = firstindex(A)
-
-#@ base/abstractarray.jl:1252-1252
-iterate_starting_state(A, ::IndexStyle) = (eachindex(A),)
-
-#@ base/abstractarray.jl:1255-1255
-@inline iterate(A::AbstractArray, state = iterate_starting_state(A)) = _iterate_abstractarray(A, state)
-
-#@ base/abstractarray.jl:1256-1260
-@inline function _iterate_abstractarray(A::AbstractArray, state::Tuple)
-    y = iterate(state...)::Union{Nothing,Tuple}
-    y === nothing && return nothing
-    A[y[1]], (state[1], tail(y)...)
+#@ base/abstractarray.jl:42-46
+function size(t::AbstractArray, dim)
+    d = Int(dim)::Int
+    s = size(t)
+    d <= length(s) ? s[d] : 1
 end
 
-#@ base/abstractarray.jl:1261-1264
-@inline function _iterate_abstractarray(A::AbstractArray, state::Integer)
-    checkbounds(Bool, A, state) || return nothing
-    A[state], state + one(state)
-end
-
-#@ base/abstractarray.jl:1267-1267
-isempty(a::AbstractArray) = (length(a) == 0)
-
-#@ base/abstractarray.jl:1272-1272
-map(::Type{T}, r::StepRange) where {T<:Real} = T(r.start):T(r.step):T(last(r))
-
-#@ base/abstractarray.jl:1273-1273
-map(::Type{T}, r::UnitRange) where {T<:Real} = T(r.start):T(last(r))
-
-#@ base/abstractarray.jl:1274-1274
-map(::Type{T}, r::StepRangeLen) where {T<:AbstractFloat} = convert(StepRangeLen{T}, r)
-
-#@ base/abstractarray.jl:1275-1277
-function map(::Type{T}, r::LinRange) where T<:AbstractFloat
-    LinRange(T(r.start), T(r.stop), length(r))
-end
-
-#@ base/abstractarray.jl:1284-1284
-pointer(x::AbstractArray{T}) where {T} = unsafe_convert(Ptr{T}, cconvert(Ptr{T}, x))
-
-#@ base/abstractarray.jl:1285-1288
-function pointer(x::AbstractArray{T}, i::Integer) where T
+#@ base/abstractarray.jl:79-82
+function axes(A::AbstractArray{T,N}, d) where {T,N}
     @inline
-    pointer(x) + Int(_memory_offset(x, i))::Int
+    d::Integer <= N ? axes(A)[d] : OneTo(1)
 end
 
-#@ base/abstractarray.jl:1291-1291
-_memory_offset(x::DenseArray, I::Vararg{Any,N}) where {N} = (_to_linear_index(x, I...) - first(LinearIndices(x)))*elsize(x)
-
-#@ base/abstractarray.jl:1292-1295
-function _memory_offset(x::AbstractArray, I::Vararg{Any,N}) where {N}
-    J = _to_subscript_indices(x, I...)
-    return sum(map((i, s, o)->s*(i-o), J, strides(x), Tuple(first(CartesianIndices(x)))))*elsize(x)
-end
-
-#@ base/abstractarray.jl:1368-1372
-function getindex(A::AbstractArray, I...)
-    @_propagate_inbounds_meta
-    error_if_canonical_getindex(IndexStyle(A), A, I...)
-    _getindex(IndexStyle(A), A, to_indices(A, I)...)
-end
-
-#@ base/abstractarray.jl:1374-1374
-@propagate_inbounds getindex(A::Array, i1::Integer, I::Integer...) = A[to_indices(A, (i1, I...))...]
-
-#@ base/abstractarray.jl:1376-1376
-@inline unsafe_getindex(A::AbstractArray, I...) = @inbounds getindex(A, I...)
-
-#@ base/abstractarray.jl:1378-1382
-struct CanonicalIndexError <: Exception
-    func::String
-    type::Any
-    CanonicalIndexError(func::String, @nospecialize(type)) = new(func, type)
-end
-
-#@ base/abstractarray.jl:1384-1385
-error_if_canonical_getindex(::IndexLinear, A::AbstractArray, ::Int) =
-    throw(CanonicalIndexError("getindex", typeof(A)))
-
-#@ base/abstractarray.jl:1388-1388
-error_if_canonical_getindex(::IndexStyle, ::AbstractArray, ::Any...) = nothing
-
-#@ base/abstractarray.jl:1391-1392
-_getindex(::IndexStyle, A::AbstractArray, I...) =
-    error("getindex for $(typeof(A)) with types $(typeof(I)) is not supported")
-
-#@ base/abstractarray.jl:1395-1395
-_getindex(::IndexLinear, A::AbstractVector, i::Int) = (@_propagate_inbounds_meta; getindex(A, i))  # ambiguity resolution in case packages specialize this (to be avoided if at all possible, but see Interpolations.jl)
-
-#@ base/abstractarray.jl:1396-1396
-_getindex(::IndexLinear, A::AbstractArray, i::Int) = (@_propagate_inbounds_meta; getindex(A, i))
-
-#@ base/abstractarray.jl:1397-1402
-function _getindex(::IndexLinear, A::AbstractArray, I::Vararg{Int,M}) where M
+#@ base/abstractarray.jl:100-103
+function axes(A)
     @inline
-    @boundscheck checkbounds(A, I...) # generally _to_linear_index requires bounds checking
-    @inbounds r = getindex(A, _to_linear_index(A, I...))
-    r
+    map(unchecked_oneto, size(A))
 end
 
-#@ base/abstractarray.jl:1403-1403
-_to_linear_index(A::AbstractArray, i::Integer) = i
+#@ base/abstractarray.jl:114-114
+has_offset_axes() = false
 
-#@ base/abstractarray.jl:1404-1404
-_to_linear_index(A::AbstractVector, i::Integer, I::Integer...) = i
+#@ base/abstractarray.jl:115-115
+has_offset_axes(A) = _any_tuple(x->Int(first(x))::Int != 1, false, axes(A)...)
 
-#@ base/abstractarray.jl:1405-1405
-_to_linear_index(A::AbstractArray) = first(LinearIndices(A))
+#@ base/abstractarray.jl:116-116
+has_offset_axes(A::AbstractVector) = Int(firstindex(A))::Int != 1 # improve performance of a common case (ranges)
 
-#@ base/abstractarray.jl:1406-1406
-_to_linear_index(A::AbstractArray, I::Integer...) = (@inline; _sub2ind(A, I...))
+#@ base/abstractarray.jl:117-117
+has_offset_axes(::Colon) = false
 
-#@ base/abstractarray.jl:1409-1414
-function _getindex(::IndexCartesian, A::AbstractArray, I::Vararg{Int,M}) where M
+#@ base/abstractarray.jl:118-118
+has_offset_axes(::Array) = false
+
+#@ base/abstractarray.jl:122-122
+has_offset_axes(A, As...) = has_offset_axes(A) || has_offset_axes(As...)
+
+#@ base/abstractarray.jl:135-135
+require_one_based_indexing(A...) = !has_offset_axes(A...) || throw(ArgumentError("offset arrays are not supported but got an array with index other than 1"))
+
+#@ base/abstractarray.jl:140-140
+axes1(A::AbstractArray{<:Any,0}) = OneTo(1)
+
+#@ base/abstractarray.jl:141-141
+axes1(A::AbstractArray) = (@inline; axes(A)[1])
+
+#@ base/abstractarray.jl:142-142
+axes1(iter) = oneto(length(iter))
+
+#@ base/abstractarray.jl:169-169
+keys(a::AbstractArray) = CartesianIndices(axes(a))
+
+#@ base/abstractarray.jl:170-170
+keys(a::AbstractVector) = LinearIndices(a)
+
+#@ base/abstractarray.jl:192-192
+keytype(a::AbstractArray) = keytype(typeof(a))
+
+#@ base/abstractarray.jl:193-193
+keytype(::Type{Union{}}, slurp...) = eltype(Union{})
+
+#@ base/abstractarray.jl:195-195
+keytype(A::Type{<:AbstractArray}) = CartesianIndex{ndims(A)}
+
+#@ base/abstractarray.jl:196-196
+keytype(A::Type{<:AbstractVector}) = Int
+
+#@ base/abstractarray.jl:198-198
+valtype(a::AbstractArray) = valtype(typeof(a))
+
+#@ base/abstractarray.jl:199-199
+valtype(::Type{Union{}}, slurp...) = eltype(Union{})
+
+#@ base/abstractarray.jl:217-217
+valtype(A::Type{<:AbstractArray}) = eltype(A)
+
+#@ base/abstractarray.jl:219-219
+prevind(::AbstractArray, i::Integer) = Int(i)-1
+
+#@ base/abstractarray.jl:220-220
+nextind(::AbstractArray, i::Integer) = Int(i)+1
+
+#@ base/abstractarray.jl:243-243
+eltype(::Type) = Any
+
+#@ base/abstractarray.jl:244-244
+eltype(::Type{Bottom}, slurp...) = throw(ArgumentError("Union{} does not have elements"))
+
+#@ base/abstractarray.jl:245-245
+eltype(x) = eltype(typeof(x))
+
+#@ base/abstractarray.jl:246-246
+eltype(::Type{<:AbstractArray{E}}) where {E} = @isdefined(E) ? E : Any
+
+#@ base/abstractarray.jl:261-261
+elsize(A::AbstractArray) = elsize(typeof(A))
+
+#@ base/abstractarray.jl:278-278
+ndims(::AbstractArray{T,N}) where {T,N} = N::Int
+
+#@ base/abstractarray.jl:279-279
+ndims(::Type{<:AbstractArray{<:Any,N}}) where {N} = N::Int
+
+#@ base/abstractarray.jl:280-280
+ndims(::Type{Union{}}, slurp...) = throw(ArgumentError("Union{} does not have elements"))
+
+#@ base/abstractarray.jl:322-322
+eachindex(itrs...) = keys(itrs...)
+
+#@ base/abstractarray.jl:325-325
+eachindex(A::AbstractVector) = (@inline(); axes1(A))
+
+#@ base/abstractarray.jl:329-329
+_join_comma_and(indsA, indsB) = LazyString(indsA, " and ", indsB)
+
+#@ base/abstractarray.jl:330-330
+_join_comma_and(indsA, indsB, indsC...) = LazyString(indsA, ", ", _join_comma_and(indsB, indsC...))
+
+#@ base/abstractarray.jl:331-335
+@noinline function throw_eachindex_mismatch_indices(indices_str, indsA, indsBs::Vararg{Any,N}) where {N}
+    throw(DimensionMismatch(
+            LazyString("all inputs to eachindex must have the same ", indices_str, ", got ",
+                _join_comma_and(indsA, indsBs...))))
+end
+
+#@ base/abstractarray.jl:384-384
+eachindex(A::AbstractArray) = (@inline(); eachindex(IndexStyle(A), A))
+
+#@ base/abstractarray.jl:386-389
+function eachindex(A::AbstractArray, B::AbstractArray)
     @inline
-    @boundscheck checkbounds(A, I...) # generally _to_subscript_indices requires bounds checking
-    @inbounds r = getindex(A, _to_subscript_indices(A, I...)...)
-    r
+    eachindex(IndexStyle(A,B), A, B)
 end
 
-#@ base/abstractarray.jl:1419-1419
-_to_subscript_indices(A::AbstractArray, i::Integer) = (@inline; _unsafe_ind2sub(A, i))
-
-#@ base/abstractarray.jl:1420-1420
-_to_subscript_indices(A::AbstractArray{T,N}) where {T,N} = (@inline; map(first, axes(A)))
-
-#@ base/abstractarray.jl:1421-1421
-_to_subscript_indices(A::AbstractArray{T,0}) where {T} = ()
-
-#@ base/abstractarray.jl:1422-1422
-_to_subscript_indices(A::AbstractArray{T,0}, i::Integer) where {T} = ()
-
-#@ base/abstractarray.jl:1423-1423
-_to_subscript_indices(A::AbstractArray{T,0}, I::Integer...) where {T} = ()
-
-#@ base/abstractarray.jl:1424-1428
-function _to_subscript_indices(A::AbstractArray{T,N}, I::Integer...) where {T,N}
+#@ base/abstractarray.jl:390-393
+function eachindex(A::AbstractArray, B::AbstractArray...)
     @inline
-    J, Jrem = IteratorsMD.split(I, Val(N))
-    _to_subscript_indices(A, J, Jrem)
+    eachindex(IndexStyle(A,B...), A, B...)
 end
 
-#@ base/abstractarray.jl:1429-1430
-_to_subscript_indices(A::AbstractArray, J::Tuple, Jrem::Tuple{}) =
-    __to_subscript_indices(A, axes(A), J, Jrem)
+#@ base/abstractarray.jl:394-394
+eachindex(::IndexLinear, A::Union{Array, Memory}) = unchecked_oneto(length(A))
 
-#@ base/abstractarray.jl:1431-1435
-function __to_subscript_indices(A::AbstractArray,
-        ::Tuple{AbstractUnitRange,Vararg{AbstractUnitRange}}, J::Tuple, Jrem::Tuple{})
+#@ base/abstractarray.jl:395-395
+eachindex(::IndexLinear, A::AbstractArray) = (@inline; oneto(length(A)))
+
+#@ base/abstractarray.jl:396-396
+eachindex(::IndexLinear, A::AbstractVector) = (@inline; axes1(A))
+
+#@ base/abstractarray.jl:397-404
+function eachindex(::IndexLinear, A::AbstractArray, B::AbstractArray...)
     @inline
-    (J..., map(first, tail(_remaining_size(J, axes(A))))...)
+    indsA = eachindex(IndexLinear(), A)
+    indsBs = map(X -> eachindex(IndexLinear(), X), B)
+    all(==(indsA), indsBs) ||
+        throw_eachindex_mismatch_indices("indices", indsA, indsBs...)
+    indsA
 end
 
-#@ base/abstractarray.jl:1436-1436
-_to_subscript_indices(A, J::Tuple, Jrem::Tuple) = J # already bounds-checked, safe to drop
+#@ base/abstractarray.jl:407-407
+keys(s::IndexStyle, A::AbstractArray, B::AbstractArray...) = eachindex(s, A, B...)
 
-#@ base/abstractarray.jl:1438-1438
-_remaining_size(::Tuple{Any}, t::Tuple) = t
+#@ base/abstractarray.jl:429-429
+lastindex(a::AbstractArray) = (@inline; last(eachindex(IndexLinear(), a)))
 
-#@ base/abstractarray.jl:1439-1439
-_remaining_size(h::Tuple, t::Tuple) = (@inline; _remaining_size(tail(h), tail(t)))
+#@ base/abstractarray.jl:430-430
+lastindex(a, d) = (@inline; last(axes(a, d)))
 
-#@ base/abstractarray.jl:1440-1440
-_unsafe_ind2sub(::Tuple{}, i) = () # _ind2sub may throw(BoundsError()) in this case
+#@ base/abstractarray.jl:452-452
+firstindex(a::AbstractArray) = (@inline; first(eachindex(IndexLinear(), a)))
 
-#@ base/abstractarray.jl:1441-1441
-_unsafe_ind2sub(sz, i) = (@inline; _ind2sub(sz, i))
+#@ base/abstractarray.jl:453-453
+firstindex(a, d) = (@inline; first(axes(a, d)))
 
-#@ base/abstractarray.jl:1469-1473
-function setindex!(A::AbstractArray, v, I...)
-    @_propagate_inbounds_meta
-    error_if_canonical_setindex(IndexStyle(A), A, I...)
-    _setindex!(IndexStyle(A), A, v, to_indices(A, I)...)
+#@ base/abstractarray.jl:455-455
+@propagate_inbounds first(a::AbstractArray) = a[first(eachindex(a))]
+
+#@ base/abstractarray.jl:505-505
+first(itr, n::Integer) = collect(Iterators.take(itr, n))
+
+#@ base/abstractarray.jl:507-510
+function first(v::AbstractVector, n::Integer)
+    n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
+    v[range(begin, length=min(n, checked_length(v)))]
 end
 
-#@ base/abstractarray.jl:1474-1478
-function unsafe_setindex!(A::AbstractArray, v, I...)
+#@ base/abstractarray.jl:530-530
+last(a) = a[end]
+
+#@ base/abstractarray.jl:555-555
+last(itr, n::Integer) = reverse!(collect(Iterators.take(Iterators.reverse(itr), n)))
+
+#@ base/abstractarray.jl:557-560
+function last(v::AbstractVector, n::Integer)
+    n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
+    v[range(stop=lastindex(v), length=min(n, checked_length(v)))]
+end
+
+#@ base/abstractarray.jl:577-577
+function strides end
+
+#@ base/abstractarray.jl:597-607
+function stride(A::AbstractArray, k::Integer)
+    st = strides(A)
+    k ≤ ndims(A) && return st[k]
+    ndims(A) == 0 && return 1
+    sz = size(A)
+    s = st[1] * sz[1]
+    for i in 2:ndims(A)
+        s += st[i] * sz[i]
+    end
+    return s
+end
+
+#@ base/abstractarray.jl:609-609
+@inline size_to_strides(s, d, sz...) = (s, size_to_strides(s * d, sz...)...)
+
+#@ base/abstractarray.jl:610-610
+size_to_strides(s, d) = (s,)
+
+#@ base/abstractarray.jl:611-611
+size_to_strides(s) = ()
+
+#@ base/abstractarray.jl:619-625
+function trailingsize(A, n)
+    s = 1
+    for i=n:ndims(A)
+        s *= size(A,i)
+    end
+    return s
+end
+
+#@ base/abstractarray.jl:682-685
+function checkbounds(::Type{Bool}, A::AbstractArray, I...)
     @inline
-    @inbounds r = setindex!(A, v, I...)
-    r
+    checkbounds_indices(Bool, axes(A), I)
 end
 
-#@ base/abstractarray.jl:1480-1481
-error_if_canonical_setindex(::IndexLinear, A::AbstractArray, ::Int) =
-    throw(CanonicalIndexError("setindex!", typeof(A)))
-
-#@ base/abstractarray.jl:1484-1484
-error_if_canonical_setindex(::IndexStyle, ::AbstractArray, ::Any...) = nothing
-
-#@ base/abstractarray.jl:1487-1488
-_setindex!(::IndexStyle, A::AbstractArray, v, I...) =
-    error("setindex! for $(typeof(A)) with types $(typeof(I)) is not supported")
-
-#@ base/abstractarray.jl:1491-1491
-_setindex!(::IndexLinear, A::AbstractArray, v, i::Int) = (@_propagate_inbounds_meta; setindex!(A, v, i))
-
-#@ base/abstractarray.jl:1492-1497
-function _setindex!(::IndexLinear, A::AbstractArray, v, I::Vararg{Int,M}) where M
+#@ base/abstractarray.jl:690-693
+function checkbounds(::Type{Bool}, A::AbstractArray, i)
     @inline
-    @boundscheck checkbounds(A, I...)
-    @inbounds r = setindex!(A, v, _to_linear_index(A, I...))
-    r
+    return checkindex(Bool, eachindex(IndexLinear(), A), i)
 end
 
-#@ base/abstractarray.jl:1504-1509
-function _setindex!(::IndexCartesian, A::AbstractArray, v, I::Vararg{Int,M}) where M
+#@ base/abstractarray.jl:722-726
+function checkbounds_indices(::Type{Bool}, inds::Tuple, I::Tuple{Any, Vararg})
     @inline
-    @boundscheck checkbounds(A, I...)
-    @inbounds r = setindex!(A, v, _to_subscript_indices(A, I...)...)
-    r
+    return checkindex(Bool, get(inds, 1, OneTo(1)), I[1])::Bool &
+        checkbounds_indices(Bool, safe_tail(inds), tail(I))
 end
 
-#@ base/abstractarray.jl:1523-1523
-function unsetindex! end
+#@ base/abstractarray.jl:728-728
+checkbounds_indices(::Type{Bool}, inds::Tuple, ::Tuple{}) = (@inline; all(x->length(x)==1, inds))
 
-#@ base/abstractarray.jl:1551-1551
-function parent end
+#@ base/abstractarray.jl:750-750
+checkindex(::Type{Bool}, inds, i) = throw(ArgumentError(LazyString("unable to check bounds for indices of type ", typeof(i))))
 
-#@ base/abstractarray.jl:1553-1553
-parent(a::AbstractArray) = a
+#@ base/abstractarray.jl:751-751
+checkindex(::Type{Bool}, inds::AbstractUnitRange, i::Real) = (first(inds) <= i) & (i <= last(inds))
 
-#@ base/abstractarray.jl:1571-1571
-unalias(dest, A::AbstractArray) = mightalias(dest, A) ? unaliascopy(A) : A
+#@ base/abstractarray.jl:753-753
+checkindex(::Type{Bool}, inds::OneTo{T}, i::T) where {T<:BitInteger} = unsigned(i -% one(i)) < unsigned(last(inds))
 
-#@ base/abstractarray.jl:1572-1572
-unalias(dest, A::AbstractRange) = A
+#@ base/abstractarray.jl:754-754
+checkindex(::Type{Bool}, inds::AbstractUnitRange, ::Colon) = true
 
-#@ base/abstractarray.jl:1573-1573
-unalias(dest, A) = A
+#@ base/abstractarray.jl:756-757
+checkindex(::Type{Bool}, inds::AbstractUnitRange, i::AbstractRange) =
+    isempty(i) | (checkindex(Bool, inds, first(i)) & checkindex(Bool, inds, last(i)))
 
-#@ base/abstractarray.jl:1587-1587
-unaliascopy(A::Array) = copy(A)
-
-#@ base/abstractarray.jl:1588-1588
-unaliascopy(A::AbstractArray)::typeof(A) = (@noinline; _unaliascopy(A, copy(A)))
-
-#@ base/abstractarray.jl:1589-1589
-_unaliascopy(A::T, C::T) where {T} = C
-
-#@ base/abstractarray.jl:1590-1597
-function _unaliascopy(A, C)
-    Aw = typename(typeof(A)).wrapper
-    throw(ArgumentError(LazyString("an array of type `", Aw, "` shares memory with another argument ",
-    "and must make a preventative copy of itself in order to maintain consistent semantics, ",
-    "but `copy(::", typeof(A), ")` returns a new array of type `", typeof(C), "`.\n",
-    """To fix, implement:
-        `Base.unaliascopy(A::""", Aw, ")::typeof(A)`")))
+#@ base/abstractarray.jl:762-769
+function checkindex(::Type{Bool}, inds, I::AbstractArray)
+    @inline
+    b = true
+    for i in I
+        b &= checkindex(Bool, inds, i)
+    end
+    b
 end
 
-#@ base/abstractarray.jl:1598-1598
-unaliascopy(A) = A
+#@ base/abstractarray.jl:819-819
+similar(a::AbstractArray{T}) where {T}                             = similar(a, T)
 
-#@ base/abstractarray.jl:1608-1608
-mightalias(A::AbstractArray, B::AbstractArray) = !isbits(A) && !isbits(B) && !isempty(A) && !isempty(B) && !_isdisjoint(dataids(A), dataids(B))
+#@ base/abstractarray.jl:820-820
+similar(a::AbstractArray, ::Type{T}) where {T}                     = similar(a, T, axes(a))
 
-#@ base/abstractarray.jl:1609-1609
-mightalias(x, y) = false
+#@ base/abstractarray.jl:821-821
+similar(a::AbstractArray{T}, dims::Tuple) where {T}                = similar(a, T, dims)
 
-#@ base/abstractarray.jl:1611-1611
-_isdisjoint(as::Tuple{}, bs::Tuple{}) = true
+#@ base/abstractarray.jl:836-836
+to_shape(::Tuple{}) = ()
 
-#@ base/abstractarray.jl:1612-1612
-_isdisjoint(as::Tuple{}, bs::Tuple{UInt}) = true
+#@ base/abstractarray.jl:840-840
+to_shape(i::Int) = i
 
-#@ base/abstractarray.jl:1613-1613
-_isdisjoint(as::Tuple{}, bs::Tuple) = true
+#@ base/abstractarray.jl:841-841
+to_shape(i::Integer) = Int(i)
 
-#@ base/abstractarray.jl:1614-1614
-_isdisjoint(as::Tuple{UInt}, bs::Tuple{}) = true
+#@ base/abstractarray.jl:842-842
+to_shape(r::AbstractOneTo) = _to_shape(last(r))
+
+#@ base/abstractarray.jl:843-843
+_to_shape(x::Integer) = to_shape(x)
+
+#@ base/abstractarray.jl:844-844
+_to_shape(x) = Int(x)
+
+#@ base/abstractarray.jl:845-845
+to_shape(r::AbstractUnitRange) = r
+
+#@ base/abstractarray.jl:892-892
+empty(a::AbstractVector{T}, ::Type{U}=T) where {T,U} = similar(a, U, 0)

@@ -15,7 +15,7 @@ use crate::gsets::{close_at, Put};
 use crate::gsettle::{app_bounded, found_closed, norm_params, params_from, subst_g, Settle};
 use crate::gstore::{abstract_body, no_free, put_g, union_all, GArg, GNode};
 use base::values::{TyRef, Value};
-use crate::instances::{first_misfit, instance_of};
+use crate::instances::{boxed, first_misfit, instance_of, unboxed};
 use crate::nodes::is_held_node;
 use crate::premises::{params_all, wrap_free};
 use crate::show::braced;
@@ -94,8 +94,9 @@ fn canon_all(store: &[Node], ps: &[Param]) -> Option<Vec<Param>>
 }
 
 /// A canonical parameter as the value `subst_g` puts in (`ssr.hole`): a declared type, at a `Closed` node
-/// of its `Nominal`; a type held as a handle, at a `Closed` node of it (#1350); a value is refused for now.
-fn hole(store: &mut Vec<Node>, g: &mut Vec<GNode>, p: &Param) -> Option<u32>
+/// of its `Nominal`; a type held as a handle, at a `Closed` node of it (#1350); a value, at that of the declaration that stands for it
+/// (`si.boxed`, #2061).
+fn hole(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, p: &Param) -> Option<u32>
     ensures { (sgst.as_step result, (store.new, g.new)) ≡ ssr.hole p.now (store.old, g.old) }
 {
     match p {
@@ -108,18 +109,28 @@ fn hole(store: &mut Vec<Node>, g: &mut Vec<GNode>, p: &Param) -> Option<u32>
             }
         }
         Param::Ty(a) => put_g(g, GNode::Closed(*a)),
-        _ => None,
+        _ => match boxed(store, ds, p) {
+            Some(d) => {
+                let a = intern(store, Node::Nominal(d));
+                if a < 4294967296 {
+                    put_g(g, GNode::Closed(a as u32))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
     }
 }
 
 /// Each parameter's hole, in order (`ssr.holes_from [] cs`).
-fn holes(store: &mut Vec<Node>, g: &mut Vec<GNode>, cs: &[Param]) -> Option<Vec<u32>>
+fn holes(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, cs: &[Param]) -> Option<Vec<u32>>
     ensures { (sgst.as_step result, (store.new, g.new)) ≡ ssr.holes_from [] cs.now (store.old, g.old) }
 {
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = 0;
     while i < cs.len() {
-        match hole(store, g, &cs[i]) {
+        match hole(store, ds, g, &cs[i]) {
             Some(u) => out.push(u),
             None => return None,
         }
@@ -178,13 +189,54 @@ fn hole_sigma(g: &[GNode], us: &[u32]) -> Option<Vec<u32>>
     Some(out)
 }
 
+/// Whether the type at `h` is a value's stand-in, or a tuple, a union or a `Type{…}` with one in it, which no type is
+/// (`ssr.names_value`, #2061), followed at most `f` deep.
+fn names_value(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool {
+    let i = h as usize;
+    if (f == 0) | (i >= store.len()) {
+        return true;
+    }
+    match &store[i] {
+        Node::Nominal(d) => unboxed(ds, *d).is_some(),
+        Node::Union(xs) => any_value(f - 1, store, ds, xs),
+        Node::Tuple(xs) => any_value(f - 1, store, ds, xs),
+        Node::Vararg(xs, t) => any_value(f - 1, store, ds, xs) || names_value(f - 1, store, ds, *t),
+        Node::TypeOf(a) => names_value(f - 1, store, ds, *a),
+        _ => false,
+    }
+}
+
+/// Whether one of `xs` does (`ssr.any_value`).
+fn any_value(f: usize, store: &[Node], ds: &[Decl], xs: &[u32]) -> bool {
+    for x in xs {
+        if names_value(f, store, ds, *x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a hole holds a value's stand-in (`ssr.value_hole`, #2061).
+fn value_hole(store: &[Node], ds: &[Decl], g: &[GNode], us: &[u32]) -> bool {
+    for u in us {
+        if let Some(a) = closed_at(g, *u) {
+            if names_value(1, store, ds, a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Template `h` closed at the holes (`ssr.close_named`, #2061): by substitution (`close_from`), or, where
 /// that declines a declared type name, by the instances already there (`gsets::close_at`).
 fn close_named(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>], us: &[u32], h: u32)
     -> Option<u32>
     ensures { (sgst.as_step result, (store.new, ds.new, g.new)) ≡ ssr.close_named fi supers.now us.now h (store.old, ds.old, g.old) }
 {
-    match close_from(fi, store, ds, g, supers, us, us.len(), h) {
+    // Only the instances already there read a value's stand-in as the value.
+    let first = if value_hole(store, ds, g, us) { None } else { close_from(fi, store, ds, g, supers, us, us.len(), h) };
+    match first {
         Some(a) => Some(a),
         None => match hole_sigma(g, us) {
             Some(sigma) => close_at(&Put::Intern, fi, store, ds, g, &sigma, h),
@@ -298,7 +350,7 @@ fn make_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec
     cs: Vec<Param>) -> Instance
     ensures { (result, (store.new, ds.new, g.new)) ≡ ssr.make_struct fi supers.now tn.now w cs (store.old, ds.old, g.old) }
 {
-    let Some(us) = holes(store, g, &cs) else {
+    let Some(us) = holes(store, ds, g, &cs) else {
         return Instance::Unmade;
     };
     let Some(a) = close_named(fi, store, ds, g, supers, &us, tn.sup) else {
@@ -310,6 +362,9 @@ fn make_struct(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec
     let Some(fts) = close_each(fi, store, ds, g, supers, &us, &tn.ftypes) else {
         return Instance::Unmade;
     };
+    if any_value(store.len(), store, ds, &fts) {
+        return Instance::Unmade;
+    }
     push_struct(store, ds, tn, w, cs, sup, fts)
 }
 

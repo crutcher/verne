@@ -1,6 +1,32 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/floatfuncs.jl:376-388
+@assume_effects :consistent @inline function two_mul(x::Float64, y::Float64)
+    if Core.Intrinsics.have_fma(Float64)
+        xy = x*y
+        return xy, fma_float(x, y, -xy)
+    end
+    # fma-free fallback; `fma_emulated` relies on this branch never calling `fma`
+    xhi, xlo = splitbits(x)
+    yhi, ylo = splitbits(y)
+    xy = x*y
+    ylohi, ylolo = splitbits(ylo)
+    xylo = xlo*ylohi - (((xy - xhi*yhi) - xlo*yhi) - xhi*ylo) + ylolo*xlo
+    return xy, xylo
+end
+
+#@ base/floatfuncs.jl:390-398
+@assume_effects :consistent @inline function two_mul(x::T, y::T) where T<:Union{Float16, Float32}
+    if Core.Intrinsics.have_fma(T)
+        xy = x*y
+        return xy, fma(x, y, -xy)
+    end
+    xy = widen(x)*y
+    Txy = T(xy)
+    return Txy, T(xy-Txy)
+end
+
 #@ base/floatfuncs.jl:403-411
 @inline function fma_correction(abhi::Float64, ablo::Float64, c::Float64, r::Float64)
     e = (abs(abhi) > abs(c)) ? (abhi-r+c) : (c-r+abhi) # exact

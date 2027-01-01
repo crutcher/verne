@@ -324,6 +324,24 @@ maybeconstructor(f) = f
 #@ base/operators.jl:1167-1167
 !(f::Function) = (!) ∘ f
 
+#@ base/operators.jl:1168-1168
+!(f::ComposedFunction{typeof(!)}) = f.inner #allows !!f === f
+
+#@ base/operators.jl:1187-1199
+struct Fix{N,F,T} <: Function
+    f::F
+    x::T
+
+    function Fix{N}(f::F, x) where {N,F}
+        if !(N isa Int)
+            throw(ArgumentError(LazyString("expected type parameter in `Fix` to be `Int`, but got `", N, "::", typeof(N), "`")))
+        elseif N < 1
+            throw(ArgumentError(LazyString("expected `N` in `Fix{N}` to be integer greater than 0, but got ", N)))
+        end
+        new{N,_stable_typeof(f),_stable_typeof(x)}(f, x)
+    end
+end
+
 #@ base/operators.jl:1245-1245
 isequal(x) = Fix2(isequal, x)
 
@@ -368,35 +386,3 @@ in(x, itr::Any) = any(==(x), itr)
 
 #@ base/operators.jl:1445-1445
 in(x, itr::Tuple) = _in_tuple(x, itr)
-
-#@ base/operators.jl:1449-1457
-function _in_tuple(x, @nospecialize(itr::Tuple), result = false)
-    @inline
-    isempty(itr) && return result
-    v = (itr[1] == x)
-    if v === true
-        return true
-    end
-    return _in_tuple(x, tail(itr), result | v)
-end
-
-#@ base/operators.jl:1462-1462
-const ∈ = in
-
-#@ base/operators.jl:1463-1463
-∉(x, itr) = !∈(x, itr)
-
-#@ base/operators.jl:1464-1464
-∉(itr) = Fix2(∉, itr)
-
-#@ base/operators.jl:1472-1472
-∋(itr, x) = in(x, itr)
-
-#@ base/operators.jl:1483-1483
-∋(x) = Fix2(∋, x)
-
-#@ base/operators.jl:1485-1485
-∌(itr, x) = !∋(itr, x)
-
-#@ base/operators.jl:1486-1486
-∌(x) = Fix2(∌, x)

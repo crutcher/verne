@@ -83,6 +83,9 @@ IteratorSize(::Type{<:Tuple}) = HasLength()
 #@ base/generator.jl:101-101
 IteratorSize(::Type{<:AbstractArray{<:Any,N}})  where {N} = HasShape{N}()
 
+#@ base/generator.jl:102-102
+IteratorSize(::Type{<:Generator{I}}) where {I} = (@isdefined I) ? IteratorSize(I) : SizeUnknown()
+
 #@ base/generator.jl:104-104
 haslength(iter) = IteratorSize(iter) isa Union{HasShape, HasLength}
 

@@ -11,8 +11,10 @@
 //! bare variables (#1590, `gunion_order`).
 
 use crate::gstore::{GArg, GNode, avoids, copy_arg, free_of};
-use crate::gnodes::{free_id, is_all};
+use crate::gnodes::{closed_id, free_id, is_all};
+use crate::nodes::{is_any, is_bottom};
 use crate::instances::{same_bits, same_syms};
+use crate::show::{MAT_ALIASES, VEC_ALIASES, after_word, arrays, before_brace, order_rest, vecmat, without};
 use crate::show::{alias_name, family, fix_bytes, fixed_pos, mark, order_of, push_bits, push_name, push_symbol, push_syms, show_type, tail_len};
 use crate::builtins::{TYPENAME_FLAGS, ALIAS_FIX_COUNTS, ALIAS_FIX_KINDS, ALIAS_FIX_POSITIONS, ALIAS_FIX_STARTS, ALIAS_FIX_VALUES};
 use crate::builtins::{BOUND_TUPLE, ALIAS_WRAPPERS, TYPENAME_PARAM_COUNTS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS};
@@ -1191,6 +1193,14 @@ fn run_g(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv
             dt_g(nm, f, store, ds, g, tv, env, &fs, ws, &full, &g[i], b"Type", &xs, false, out);
         }
         _ => {
+            if whole_pair(store, g, ws, b) {
+                let mut t: Vec<u8> = Vec::new();
+                show_g(nm, f, store, ds, g, tv, &full, b, &mut t);
+                if let None = after_word(&t, b"Union") {
+                    out.extend_from_slice(&before_brace(&t));
+                    return;
+                }
+            }
             show_g(nm, f, store, ds, g, tv, &full, b, out);
             wheres(nm, f, store, ds, g, tv, env, 0, ws, out);
         }
@@ -1322,7 +1332,7 @@ fn args_may(g: &[GNode], m: usize, a: usize, xs: &[GArg]) -> bool
 fn app_meets(ds: &[Decl], g: &[GNode], m: usize, a: usize, w: u32, xs: &[GArg]) -> bool
     ensures { result ≡ sh.app_meets ds.now g.now m a w xs.now }
 {
-    if w == at(&ALIAS_WRAPPERS, a, 0) {
+    if (w == at(&ALIAS_WRAPPERS, a, 0)) | arrays(w, at(&ALIAS_WRAPPERS, a, 0)) {
         args_may(g, m, a, xs)
     } else {
         tn_meets(ds, a, w)
@@ -1427,6 +1437,106 @@ fn vars_of(g: &[GNode], xs: &[u32]) -> Vec<u32>
     out
 }
 
+/// The members of `xs` that meet alias `a`'s family.
+fn gmets(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], a: usize) -> Vec<u32>
+    ensures { result ≡ sk.keep (λ x. ltb 0 (sh.gmark store.now ds.now g.now a x)) xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        if 0 < gmark(store, ds, g, a, x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The first matrices and vectors of `xs` from pair `k` on that print as one (`sh.gpaired`): the members that the text
+/// stands for, twice where it is one, and the text.
+fn gpaired(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32, u32)], env: &[(Vec<u8>, u32, u32)], xs: &[u32], k: usize) -> Option<(u32, u32, Vec<u8>)>
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sh.gpaired nm.now (λ e h. sh.show_g nm.now f store.now ds.now g.now tv.now e h) store.now ds.now g.now env.now xs.now k }
+{
+    if k >= 3 {
+        return None;
+    }
+    let ms = gmets(store, ds, g, xs, MAT_ALIASES[k]);
+    let vs = gmets(store, ds, g, xs, VEC_ALIASES[k]);
+    if (ms.len() == 1) & (vs.len() == 1) {
+        let p = gmark(store, ds, g, MAT_ALIASES[k], ms[0]) == 2;
+        let q = gmark(store, ds, g, VEC_ALIASES[k], vs[0]) == 2;
+        if p | q {
+            let mut m: Vec<u8> = Vec::new();
+            show_g(nm, f, store, ds, g, tv, env, ms[0], &mut m);
+            let mut v: Vec<u8> = Vec::new();
+            show_g(nm, f, store, ds, g, tv, env, vs[0], &mut v);
+            let bound = run_of(g, ms[0]).0 + run_of(g, vs[0]).0 > 0;
+            if let Some(t) = vecmat(k, bound, &m, &v) {
+                // A wider member stays beside the pair.
+                let a = if p { ms[0] } else { vs[0] };
+                let b = if q { vs[0] } else { ms[0] };
+                return Some((a, b, t));
+            }
+        }
+    }
+    gpaired(nm, f, store, ds, g, tv, env, xs, k + 1)
+}
+
+/// Whether the union at `b`, under one binder `ws` without bounds, is of matrices and vectors of that binder's variable
+/// (`sh.whole_pair`): then the two print as `VecOrMat` alone.
+fn whole_pair(store: &[Node], g: &[GNode], ws: &[(Vec<u8>, u32, u32)], b: u32) -> bool
+    ensures { result ≡ sh.whole_pair store.now g.now ws.now b }
+{
+    let i = b as usize;
+    if (ws.len() != 1) | (i >= g.len()) {
+        return false;
+    }
+    let Some(l) = closed_id(g, ws[0].1) else { return false };
+    let Some(u) = closed_id(g, ws[0].2) else { return false };
+    if !(is_bottom(store, l) & is_any(store, u)) {
+        return false;
+    }
+    match &g[i] {
+        GNode::GUnion(xs) => {
+            if xs.len() != 2 {
+                return false;
+            }
+            of_var(g, xs[0]) & of_var(g, xs[1])
+        }
+        _ => false,
+    }
+}
+
+/// Whether `h` is an instance whose first parameter is the innermost binder's variable (`sh.of_var`).
+fn of_var(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sh.of_var g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::App(_, xs) => {
+            if xs.len() == 0 {
+                return false;
+            }
+            match &xs[0] {
+                GArg::GTy(j) => {
+                    let k = *j as usize;
+                    if k >= g.len() {
+                        return false;
+                    }
+                    match &g[k] {
+                        GNode::BVar(n) => *n == 0,
+                        _ => false,
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// A union's members `xs` in print (`sh.gunion_order`).
 fn gunion_order(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32]) -> Vec<u32>
     ensures { result ≡ sh.gunion_order store.now ds.now g.now xs.now }
@@ -1469,10 +1579,37 @@ pub fn show_g(nm: &[TypeName], f: usize, store: &[Node], ds: &[Decl], g: &[GNode
             run_g(nm, e, store, ds, g, tv, env, &pb.0, pb.1, out);
         }
         GNode::GUnion(xs) => {
-            let ys = gunion_order(store, ds, g, xs);
-            out.extend_from_slice(b"Union{");
-            handles_join(nm, e, store, ds, g, tv, env, &ys, out);
-            out.extend_from_slice(b"}");
+            match gpaired(nm, e, store, ds, g, tv, env, xs, 0) {
+                Some((a, b, t)) => {
+                    if (xs.len() == 2) & (a != b) {
+                        out.extend_from_slice(&t);
+                        return;
+                    }
+                    // The pair after the members that no alias shows, before those that one does and the variables.
+                    let ls = without(&glates(store, ds, g, xs), a, b);
+                    let vs = vars_of(g, xs);
+                    let us = order_rest(&without(xs, a, b), &ls, &vs);
+                    let mut rs: Vec<u32> = ls;
+                    rs.extend_from_slice(&vs);
+                    out.extend_from_slice(b"Union{");
+                    handles_join(nm, e, store, ds, g, tv, env, &us, out);
+                    if us.len() != 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    out.extend_from_slice(&t);
+                    if rs.len() != 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    handles_join(nm, e, store, ds, g, tv, env, &rs, out);
+                    out.extend_from_slice(b"}");
+                }
+                None => {
+                    let ys = gunion_order(store, ds, g, xs);
+                    out.extend_from_slice(b"Union{");
+                    handles_join(nm, e, store, ds, g, tv, env, &ys, out);
+                    out.extend_from_slice(b"}");
+                }
+            }
         }
         GNode::GTuple(xs) => tuple_g(nm, e, store, ds, g, tv, env, xs, out),
         GNode::GVararg(xs, t) => vararg_g(nm, e, store, ds, g, tv, env, xs, *t, out),

@@ -13,6 +13,7 @@
 use base::values::TyRef;
 use types::fast::is_subtype_fast_bd;
 use types::grefute::{shape_out, sub_closed, sub_open};
+use types::gopen::{ask, Given};
 use types::gsets::Verdict;
 use types::gspecific::more_specific_g;
 use types::gstore::{copy_store, put_g, GArg, GNode};
@@ -1150,19 +1151,51 @@ fn open_sig(store: &[Node], ds: &[Decl], g: &[GNode], q: u32, p: usize, ct: u32,
             } else if rest_out(store, ds, g, p, ct, h) {
                 Verdict::No
             } else {
-                Verdict::GaveUp
+                ask(store, ds, g, q, p, ct, h).0
             }
         }
         GNode::App(_, _) => Verdict::No,
         GNode::GTuple(_) => Verdict::No,
         GNode::GVararg(_, _) => Verdict::No,
-        _ => {
-            if rest_out(store, ds, g, p, ct, h) {
-                Verdict::No
-            } else {
-                Verdict::GaveUp
+        GNode::BVar(_) => {
+            // The binder is the argument's own type, `UnionAll`, where its bound has that.
+            let mut s2 = copy_nodes(store);
+            match sub_closed(&mut s2, ds, g, ct, h) {
+                Verdict::Yes(v) => Verdict::Yes(v),
+                _ => if rest_out(store, ds, g, p, ct, h) { Verdict::No } else { Verdict::GaveUp },
             }
         }
+        _ => {
+            if no_object(g.len(), g, e) || rest_out(store, ds, g, p, ct, h) {
+                Verdict::No
+            } else {
+                ask(store, ds, g, q, p, ct, h).0
+            }
+        }
+    }
+}
+
+/// Whether no type object is in the term `e`: what a type name applies, a tuple, or a union of those, under binders
+/// (`specs.no_object`, #2061).
+fn no_object(f: usize, g: &[GNode], e: u32) -> bool {
+    let i = e as usize;
+    if (f == 0) | (i >= g.len()) {
+        return false;
+    }
+    match &g[i] {
+        GNode::App(_, _) => true,
+        GNode::GTuple(_) => true,
+        GNode::GVararg(_, _) => true,
+        GNode::All(_, _, _, b) => no_object(f - 1, g, *b),
+        GNode::GUnion(xs) => {
+            for x in xs {
+                if !no_object(f - 1, g, *x) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1237,8 +1270,9 @@ pub fn dispatch_open(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], 
 }
 
 /// The parameters the body of entry `e` can read, for a call with the open type `q` at position `p`
-/// (`specs.static_slots_o`): where its element there is `Type{Q}`, its rekeyed signature's.
-pub fn static_slots_o(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, q: u32, p: usize, ct: u32, e: &Entry) -> Vec<Option<u32>>
+/// (`specs.static_slots_o`): where its element there is a `Type{…}`, what `Q` gives (`go.given`), and else
+/// its rekeyed signature's; `Whole` for `Q` itself.
+pub fn static_slots_o(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, q: u32, p: usize, ct: u32, e: &Entry) -> Vec<Given>
     ensures { (store.new, result) ≡ specs.static_slots_o store.old ds.now g.now w q p ct e.now }
 {
     if !live(w, e) {
@@ -1247,16 +1281,61 @@ pub fn static_slots_o(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, q
     match &e.sig {
         TyRef::TyA(_) => Vec::new(),
         TyRef::TyG(h, _, _) => {
-            if keyed(g, q, p, *h) {
-                match rekeyed(store, g, p, ct, *h) {
+            if by_object(g, p, *h) {
+                let most = match rekeyed(store, g, p, ct, *h) {
                     Some((g2, h2)) => types::grefute::static_slots(store, ds, &g2, ct, h2),
                     None => Vec::new(),
-                }
+                };
+                if keyed(g, q, p, *h) { both(&Vec::new(), &most) } else { both(&ask(store, ds, g, q, p, ct, *h).1, &most) }
             } else {
-                types::grefute::static_slots(store, ds, g, ct, *h)
+                let none: Vec<Given> = Vec::new();
+                both(&none, &types::grefute::static_slots(store, ds, g, ct, *h))
             }
         }
     }
+}
+
+/// Whether the element at position `p` of the open signature at `h` is a `Type{…}`, or one with binders of
+/// its own (`specs.by_object`).
+fn by_object(g: &[GNode], p: usize, h: u32) -> bool {
+    match elem_of(g.len(), g, p, h) {
+        Some(e) => {
+            let i = e as usize;
+            if i >= g.len() {
+                return false;
+            }
+            match &g[i] {
+                GNode::Closed(_) => false,
+                GNode::BVar(_) => false,
+                _ => true,
+            }
+        }
+        None => false,
+    }
+}
+
+/// The binders' values, the outermost first (`specs.both`): what the open type gives, else what the rest of
+/// the call does.
+fn both(gs: &[Given], ss: &[Option<u32>]) -> Vec<Given> {
+    let n = if gs.len() < ss.len() { ss.len() } else { gs.len() };
+    let mut out: Vec<Given> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        let a = if i < gs.len() { gs[i] } else { Given::Nothing };
+        out.push(match a {
+            Given::Nothing => if i < ss.len() {
+                match ss[i] {
+                    Some(t) => Given::Held(t),
+                    None => Given::Nothing,
+                }
+            } else {
+                Given::Nothing
+            },
+            a => a,
+        });
+        i += 1;
+    }
+    out
 }
 
 /// The slots of a dispatch cache (#352). A call's type picks its slot, as Julia's `call_cache` picks

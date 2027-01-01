@@ -4,6 +4,9 @@
 #@ base/range.jl:410-410
 steprange_last_empty(start, step, stop) = stop
 
+#@ base/range.jl:412-412
+StepRange{T}(start, step::S, stop) where {T,S} = StepRange{T,S}(start, step, stop)
+
 #@ base/range.jl:413-413
 StepRange(start::T, step::S, stop::T) where {T,S} = StepRange{T,S}(start, step, stop)
 
@@ -114,9 +117,17 @@ struct StepRangeLen{T,R,S,L<:Integer} <: AbstractRange{T}
     end
 end
 
+#@ base/range.jl:555-556
+StepRangeLen{T,R,S}(ref::R, step::S, len::Integer, offset::Integer = 1) where {T,R,S} =
+    StepRangeLen{T,R,S,promote_type(Int,typeof(len))}(ref, step, len, offset)
+
 #@ base/range.jl:557-558
 StepRangeLen(ref::R, step::S, len::Integer, offset::Integer = 1) where {R,S} =
     StepRangeLen{typeof(ref+zero(step)),R,S,promote_type(Int,typeof(len))}(ref, step, len, offset)
+
+#@ base/range.jl:559-560
+StepRangeLen{T}(ref::R, step::S, len::Integer, offset::Integer = 1) where {T,R,S} =
+    StepRangeLen{T,R,S,promote_type(Int,typeof(len))}(ref, step, len, offset)
 
 #@ base/range.jl:600-619
 struct LinRange{T,L<:Integer} <: AbstractRange{T}
@@ -143,6 +154,11 @@ end
 #@ base/range.jl:621-623
 function LinRange{T,L}(start, stop, len::Integer) where {T,L}
     LinRange{T,L}(convert(T, start), convert(T, stop), convert(L, len))
+end
+
+#@ base/range.jl:625-627
+function LinRange{T}(start, stop, len::Integer) where T
+    LinRange{T,promote_type(Int,typeof(len))}(start, stop, len)
 end
 
 #@ base/range.jl:629-632
@@ -196,6 +212,9 @@ step(r::AbstractUnitRange{Bool}) = true
 
 #@ base/range.jl:747-747
 step(r::StepRangeLen) = r.step
+
+#@ base/range.jl:748-748
+step(r::StepRangeLen{T}) where {T<:AbstractFloat} = T(r.step)
 
 #@ base/range.jl:749-749
 step(r::LinRange) = (last(r)-first(r))/r.lendiv
@@ -285,27 +304,3 @@ first(r::OneTo{T}) where {T} = oneunit(T)
 
 #@ base/range.jl:878-878
 first(r::StepRangeLen) = unsafe_getindex(r, 1)
-
-#@ base/range.jl:879-879
-first(r::LinRange) = r.start
-
-#@ base/range.jl:881-884
-function first(r::OneTo, n::Integer)
-    n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
-    OneTo(oftype(r.stop, min(r.stop, n)))
-end
-
-#@ base/range.jl:886-886
-last(r::OrdinalRange{T}) where {T} = convert(T, r.stop) # via steprange_last
-
-#@ base/range.jl:887-887
-last(r::StepRangeLen) = unsafe_getindex(r, length(r))
-
-#@ base/range.jl:888-888
-last(r::LinRange) = r.stop
-
-#@ base/range.jl:890-890
-minimum(r::AbstractUnitRange) = isempty(r) ? throw(ArgumentError("range must be non-empty")) : first(r)
-
-#@ base/range.jl:891-891
-maximum(r::AbstractUnitRange) = isempty(r) ? throw(ArgumentError("range must be non-empty")) : last(r)

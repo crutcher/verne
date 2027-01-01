@@ -315,10 +315,35 @@ pub fn show(f: usize, store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
         Node::Bottom => out.extend_from_slice(b"Union{}"),
         Node::Nominal(d) => decl_shown(ds, *d, out),
         Node::Union(xs) => {
-            let ys = union_order(store, ds, xs);
-            out.extend_from_slice(b"Union{");
-            join(g, store, ds, &ys, out);
-            out.extend_from_slice(b"}");
+            match paired(g, store, ds, xs, 0) {
+                Some((a, b, t)) => {
+                    if (xs.len() == 2) & (a != b) {
+                        out.extend_from_slice(&t);
+                        return;
+                    }
+                    // The pair after the members that no alias shows, before those that one does.
+                    let ls = without(&lates(store, ds, xs), a, b);
+                    let none: Vec<u32> = Vec::new();
+                    let us = order_rest(&without(xs, a, b), &ls, &none);
+                    out.extend_from_slice(b"Union{");
+                    join(g, store, ds, &us, out);
+                    if us.len() != 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    out.extend_from_slice(&t);
+                    if ls.len() != 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    join(g, store, ds, &ls, out);
+                    out.extend_from_slice(b"}");
+                }
+                None => {
+                    let ys = union_order(store, ds, xs);
+                    out.extend_from_slice(b"Union{");
+                    join(g, store, ds, &ys, out);
+                    out.extend_from_slice(b"}");
+                }
+            }
         }
         Node::Tuple(xs) => show_tuple(g, store, ds, xs, out),
         Node::Vararg(xs, r) => show_vararg(g, store, ds, xs, *r, out),
@@ -365,6 +390,160 @@ pub fn family(ds: &[Decl], a: usize, d: u32) -> bool
     }
 }
 
+/// Whether type names `v` and `w` are both among `AbstractArray`, `DenseArray` and `Array` (`ss.arrays`), one below the
+/// other with the same two parameters.
+pub fn arrays(v: u32, w: u32) -> bool
+    ensures { result ≡ ss.arrays v w }
+{
+    ((v == 0) | (v == 7) | (v == 8)) & ((w == 0) | (w == 7) | (w == 8))
+}
+
+/// Whether declaration `d` and alias `a` are arrays of the same dimensions (`ss.same_dims`).
+fn same_dims(ds: &[Decl], a: usize, d: u32) -> bool
+    ensures { result ≡ ss.same_dims ds.now a d }
+{
+    let w = if a < ALIAS_WRAPPERS.len() { ALIAS_WRAPPERS[a] } else { 0 };
+    let i = d as usize;
+    if i >= ds.len() {
+        return false;
+    }
+    arrays(ds[i].wrapper, w) & fixes(&ds[i].params, a)
+}
+
+/// The three aliases of matrices, each with that of vectors `VEC_ALIASES` names, and what stands before `Matrix` in
+/// its name.
+pub const MAT_ALIASES: [usize; 3] = [6, 4, 0];
+
+pub const VEC_ALIASES: [usize; 3] = [9, 5, 1];
+
+/// What stands before `Matrix` in the name of alias `MAT_ALIASES[k]` (`ss.array_word`).
+fn array_word(k: usize) -> Vec<u8>
+    ensures { result ≡ ss.array_word k }
+{
+    if k == 0 { Vec::new() } else if k == 1 { b"Dense".to_vec() } else { b"Abstract".to_vec() }
+}
+
+/// `t` without `w` at its start (`ss.after_word`).
+pub fn after_word<'a>(t: &'a [u8], w: &[u8]) -> Option<&'a [u8]>
+    ensures { after result { None => ss.after_word t.now w.now ≡ None, Some(r) => ss.after_word t.now w.now ≡ Some r.now } }
+{
+    if t.len() < w.len() {
+        return None;
+    }
+    let (a, b) = t.split_at(w.len());
+    if same(a, w) { Some(b) } else { None }
+}
+
+/// `t` up to its first `{` (`ss.before_brace`).
+pub fn before_brace(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ ss.before_brace t.now }
+{
+    match t.split_first() {
+        None => Vec::new(),
+        Some((c, rest)) => {
+            if *c == 123 {
+                return Vec::new();
+            }
+            let mut out = before_brace(rest);
+            out.insert(0, *c);
+            out
+        }
+    }
+}
+
+/// What follows `Matrix` or `Vector` (`w`) in `t`, the name of an array of kind `k` or a wider one (`ss.array_rest`).
+fn array_rest<'a>(k: usize, w: &[u8], t: &'a [u8]) -> Option<&'a [u8]>
+    ensures { after result { None => ss.array_rest k w.now t.now ≡ None, Some(r) => ss.array_rest k w.now t.now ≡ Some r.now } }
+{
+    if k >= 3 {
+        return None;
+    }
+    let mut n = array_word(k);
+    n.extend_from_slice(w);
+    match after_word(t, &n) {
+        Some(r) => Some(r),
+        None => array_rest(k + 1, w, t),
+    }
+}
+
+/// The matrices `m` and the vectors `v`, as they print, as one of kind `k` (`ss.vecmat`): `VecOrMat{T}` for
+/// `Matrix{T}` and `Vector{T}`. With binders of their own (`bound`) only where nothing follows the names.
+pub fn vecmat(k: usize, bound: bool, m: &[u8], v: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ ss.vecmat k bound m.now v.now }
+{
+    match array_rest(k, b"Matrix", m) {
+        None => None,
+        Some(r) => match array_rest(k, b"Vector", v) {
+            None => None,
+            Some(s) => {
+                if !same(r, s) | (bound & (r.len() != 0)) {
+                    return None;
+                }
+                let mut out = array_word(k);
+                out.extend_from_slice(b"VecOrMat");
+                out.extend_from_slice(r);
+                Some(out)
+            }
+        },
+    }
+}
+
+/// The members `xs` without `a` and `b` (`ss.without`).
+pub fn without(xs: &[u32], a: u32, b: u32) -> Vec<u32>
+    ensures { result ≡ ss.without xs.now a b }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        if (x != a) & (x != b) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The members of `xs` that meet alias `a`'s family.
+fn mets(store: &[Node], ds: &[Decl], xs: &[u32], a: usize) -> Vec<u32>
+    ensures { result ≡ sk.keep (λ x. ltb 0 (ss.mark store.now ds.now a x)) xs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        if 0 < mark(store, ds, a, x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The first matrices and vectors of `xs` from pair `k` on that print as one (`ss.paired`): the members that the text
+/// stands for, twice where it is one, and the text.
+fn paired(f: usize, store: &[Node], ds: &[Decl], xs: &[u32], k: usize) -> Option<(u32, u32, Vec<u8>)>
+    ensures { result ≡ ss.paired f store.now ds.now xs.now k }
+{
+    if k >= 3 {
+        return None;
+    }
+    let ms = mets(store, ds, xs, MAT_ALIASES[k]);
+    let vs = mets(store, ds, xs, VEC_ALIASES[k]);
+    if (ms.len() == 1) & (vs.len() == 1) {
+        let p = mark(store, ds, MAT_ALIASES[k], ms[0]) == 2;
+        let q = mark(store, ds, VEC_ALIASES[k], vs[0]) == 2;
+        if p | q {
+            let mut m: Vec<u8> = Vec::new();
+            show(f, store, ds, ms[0], &mut m);
+            let mut v: Vec<u8> = Vec::new();
+            show(f, store, ds, vs[0], &mut v);
+            let bound = false;
+            if let Some(t) = vecmat(k, bound, &m, &v) {
+                // A wider member stays beside the pair.
+                let a = if p { ms[0] } else { vs[0] };
+                let b = if q { vs[0] } else { ms[0] };
+                return Some((a, b, t));
+            }
+        }
+    }
+    paired(f, store, ds, xs, k + 1)
+}
+
 /// How the type at handle `h` stands to alias `a` (`ss.mark`): 2 when it prints by the alias, 1 when it
 /// otherwise meets the alias's family, 0 when not.
 pub fn mark(store: &[Node], ds: &[Decl], a: usize, h: u32) -> u32
@@ -386,7 +565,7 @@ pub fn mark(store: &[Node], ds: &[Decl], a: usize, h: u32) -> u32
             };
             if by {
                 2
-            } else if family(ds, a, *d) {
+            } else if family(ds, a, *d) | same_dims(ds, a, *d) {
                 1
             } else {
                 0
@@ -467,6 +646,19 @@ pub fn order_of(xs: &[u32], ls: &[u32], vs: &[u32]) -> Vec<u32>
     }
     out.extend_from_slice(ls);
     out.extend_from_slice(vs);
+    out
+}
+
+/// The members `xs` that are neither in `ls` nor in `vs` (`ss.order_rest`).
+pub fn order_rest(xs: &[u32], ls: &[u32], vs: &[u32]) -> Vec<u32>
+    ensures { result ≡ ss.order_rest xs.now ls.now vs.now }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for &x in xs {
+        if !(among(x, vs) | among(x, ls)) {
+            out.push(x);
+        }
+    }
     out
 }
 

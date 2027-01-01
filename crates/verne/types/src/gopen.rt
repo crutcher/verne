@@ -1,0 +1,833 @@
+//! A call with one open type `Q` among its elements, asked of an open signature, and what the signature's
+//! binders are then (`specs/GOpen.antt`, #2061). Where the signature's element there is `Type{A}`, or
+//! `Type{<:A}` with `A` a type name's application, and `A` is `Q` with a binder at some places, those binders are
+//! what `Q` has there, and the rest of the signature is asked with them put in. Else it is a subtype question.
+
+use crate::builtins::TYPENAME_VAL;
+use crate::gnodes::closed_id;
+use crate::grefute::{static_slots, sub_closed, sub_open};
+use crate::gsearch::value_decl;
+use crate::gsets::Verdict;
+use crate::gstore::{abstract_body, copy_arg, copy_node, copy_store, no_free, open_body, put_g, same_garg, GArg, GNode};
+use crate::{Decl, Node};
+
+/// What a call gives a binder of the signature (`go.Given`): nothing, a closed type or a value's
+/// declaration, or the open type itself.
+#[derive(Clone, Copy, Drop)]
+pub enum Given {
+    Nothing,
+    Held(u32),
+    Whole,
+}
+
+fn copies(store: &[Node]) -> Vec<Node> {
+    let mut out: Vec<Node> = Vec::new();
+    for x in store {
+        out.push(crate::meet::copy_node(x));
+    }
+    out
+}
+
+fn plain(v: Verdict) -> Verdict {
+    match v {
+        Verdict::Yes(_) => Verdict::Yes(Vec::new()),
+        v => v,
+    }
+}
+
+fn is_no(v: &Verdict) -> bool {
+    match v {
+        Verdict::No => true,
+        _ => false,
+    }
+}
+
+fn is_yes(v: &Verdict) -> bool {
+    match v {
+        Verdict::Yes(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `l` is `Union{}`.
+fn bottom(store: &[Node], g: &[GNode], l: u32) -> bool {
+    let Some(c) = closed_id(g, l) else { return false };
+    if c as usize >= store.len() {
+        return false;
+    }
+    match &store[c as usize] {
+        Node::Bottom => true,
+        _ => false,
+    }
+}
+
+// ---- `A` against `Q`
+
+/// One binder of the signature, `k` (the innermost 0), at a place where `Q` has `v`.
+fn pin(out: &mut Vec<Option<GArg>>, k: u32, v: GArg) -> bool {
+    let i = k as usize;
+    if i >= out.len() {
+        return false;
+    }
+    let same = match &out[i] {
+        Some(w) => return same_garg(w, &v),
+        None => true,
+    };
+    out[i] = Some(v);
+    same
+}
+
+/// Whether the term `a`, `d` binders of its own down, is `x` with what `x` has where `a` has a binder of the
+/// signature (`go.fits`): binders' names don't matter.
+fn fits(f: usize, g: &[GNode], d: u32, a: u32, x: u32, out: &mut Vec<Option<GArg>>) -> bool {
+    let (i, j) = (a as usize, x as usize);
+    if (f == 0) | (i >= g.len()) | (j >= g.len()) {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(b) => match &g[j] {
+            GNode::Closed(y) => *b == *y,
+            _ => false,
+        },
+        GNode::BVar(k) => if *k >= d {
+            // Only a closed type: one that names `x`'s own binders is no value of the signature's.
+            if closed_id(g, x).is_some() | (d == 0) { pin(out, *k - d, GArg::GTy(x)) } else { false }
+        } else {
+            match &g[j] {
+                GNode::BVar(n) => *k == *n,
+                _ => false,
+            }
+        },
+        GNode::GTypeOf(b) => match &g[j] {
+            GNode::GTypeOf(y) => fits(f - 1, g, d, *b, *y, out),
+            _ => false,
+        },
+        GNode::App(w, xs) => match &g[j] {
+            GNode::App(v, ys) => (*w == *v) && fit_args(f - 1, g, d, xs, ys, out),
+            _ => false,
+        },
+        GNode::GTuple(xs) => match &g[j] {
+            GNode::GTuple(ys) => fit_list(f - 1, g, d, xs, ys, out),
+            _ => false,
+        },
+        GNode::All(_, l, u, b) => match &g[j] {
+            GNode::All(_, m, v, y) => {
+                (d < 4294967295)
+                    && fits(f - 1, g, d, *l, *m, out)
+                    && fits(f - 1, g, d, *u, *v, out)
+                    && fits(f - 1, g, d + 1, *b, *y, out)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn fit_list(f: usize, g: &[GNode], d: u32, xs: &[u32], ys: &[u32], out: &mut Vec<Option<GArg>>) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < xs.len() {
+        if !fits(f, g, d, xs[k], ys[k], out) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn fit_args(f: usize, g: &[GNode], d: u32, xs: &[GArg], ys: &[GArg], out: &mut Vec<Option<GArg>>) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < xs.len() {
+        let ok = match &xs[k] {
+            GArg::GTy(b) => match &ys[k] {
+                GArg::GTy(y) => fits(f, g, d, *b, *y, out),
+                y => {
+                    let i = *b as usize;
+                    if i >= g.len() {
+                        false
+                    } else {
+                        match &g[i] {
+                            GNode::BVar(n) => if *n >= d { pin(out, *n - d, copy_arg(y)) } else { false },
+                            _ => false,
+                        }
+                    }
+                }
+            },
+            x => same_garg(x, &ys[k]),
+        };
+        if !ok {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+// ---- What `Q` surely isn't
+
+/// The binders of the term `h`, the outermost first, and the name and arguments its body applies.
+fn head(g: &[GNode], h: u32) -> Option<(Vec<u32>, u32, Vec<GArg>)> {
+    let (bs, b) = run(g, h);
+    let i = b as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match copy_node(&g[i]) {
+        GNode::App(w, xs) => Some((bs, w, xs)),
+        _ => None,
+    }
+}
+
+/// Whether the argument `x` under `n` binders is one of them that can be two types or more: nothing below it, and a
+/// closed bound that isn't `Union{}` above (`go.free_arg`).
+fn free_arg(store: &[Node], g: &[GNode], bs: &[u32], x: &GArg) -> bool {
+    let b = match x {
+        GArg::GTy(b) => *b,
+        _ => return false,
+    };
+    if b as usize >= g.len() {
+        return false;
+    }
+    match &g[b as usize] {
+        GNode::BVar(k) => {
+            let (n, k) = (bs.len(), *k as usize);
+            if k >= n {
+                return false;
+            }
+            let j = bs[n - 1 - k] as usize;
+            if j >= g.len() {
+                return false;
+            }
+            match &g[j] {
+                GNode::All(_, l, u, _) => bottom(store, g, *l) & closed_id(g, *u).is_some() & !bottom(store, g, *u),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether the argument `x` under `n` binders is one that none of them changes: a closed type, a value, a free
+/// variable, or a binder from outside (`go.fixed_arg`).
+fn fixed_arg(g: &[GNode], n: usize, x: &GArg) -> bool {
+    let b = match x {
+        GArg::GTy(b) => *b,
+        _ => return true,
+    };
+    if b as usize >= g.len() {
+        return false;
+    }
+    match &g[b as usize] {
+        GNode::Closed(_) => true,
+        GNode::Free(_) => true,
+        GNode::BVar(k) => *k as usize >= n,
+        _ => false,
+    }
+}
+
+/// Whether `Q` is surely not `A` for any values of the binders outside `A`, or, `under`, not below it: an argument that
+/// `Q` leaves open and `A` fixes, as with `Array` and `Array{T}` (`go.apart`).
+fn apart(store: &[Node], g: &[GNode], a: u32, q: u32, under: bool) -> bool {
+    let Some((as_, v, xs)) = head(g, a) else { return false };
+    let Some((qs, w, ys)) = head(g, q) else { return false };
+    if (v != w) | (xs.len() != ys.len()) {
+        return !under & (v != w);
+    }
+    let mut k: usize = 0;
+    while k < xs.len() {
+        if free_arg(store, g, &qs, &ys[k]) && fixed_arg(g, as_.len(), &xs[k]) {
+            return true;
+        }
+        if !under && free_arg(store, g, &as_, &xs[k]) && fixed_arg(g, qs.len(), &ys[k]) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Whether the term `a` has a variable from outside, `d` binders down (`go.loose`); `true` where the steps run out.
+fn loose(f: usize, g: &[GNode], d: u32, a: u32) -> bool {
+    let i = a as usize;
+    if (f == 0) | (i >= g.len()) {
+        return true;
+    }
+    match &g[i] {
+        GNode::Closed(_) => false,
+        GNode::BVar(k) => *k >= d,
+        GNode::Free(_) => true,
+        GNode::GTypeOf(b) => loose(f - 1, g, d, *b),
+        GNode::App(_, xs) => {
+            for x in xs {
+                let out = match x {
+                    GArg::GTy(b) => loose(f - 1, g, d, *b),
+                    _ => false,
+                };
+                if out {
+                    return true;
+                }
+            }
+            false
+        }
+        GNode::All(_, l, u, b) => {
+            (d == 4294967295) || loose(f - 1, g, d, *l) || loose(f - 1, g, d, *u) || loose(f - 1, g, d + 1, *b)
+        }
+        GNode::GTuple(xs) => {
+            for x in xs {
+                if loose(f - 1, g, d, *x) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+/// An instance of the type name `w`, if one was made: what is above it by name is so for every one.
+fn instance(ds: &[Decl], w: u32) -> Option<u32> {
+    let mut i: usize = 0;
+    while i < ds.len() {
+        if (ds[i].wrapper == w) & (ds[i].params.len() != 0) & (i < 4294967296) {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the declaration `d` is `c` or under it, in `f` steps.
+fn below(f: usize, ds: &[Decl], d: u32, c: u32) -> bool {
+    if d == c {
+        return true;
+    }
+    if (f == 0) | (d as usize >= ds.len()) {
+        return false;
+    }
+    below(f - 1, ds, ds[d as usize].sup, c)
+}
+
+/// Whether no instance of the type name `w` is the term `x`, or, `under`, below it, by their names alone
+/// (`go.unrelated`).
+fn unrelated(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], w: u32, x: u32, under: bool) -> bool {
+    let i = x as usize;
+    if (f == 0) | (i >= g.len()) {
+        return false;
+    }
+    match &g[i] {
+        GNode::GTuple(_) => true,
+        GNode::GVararg(_, _) => true,
+        GNode::GTypeOf(_) => true,
+        GNode::All(_, _, _, b) => unrelated(f - 1, store, ds, g, w, *b, under),
+        GNode::App(v, _) => apart_names(ds, w, *v, under),
+        GNode::GUnion(xs) => {
+            let mut all = true;
+            for m in xs {
+                if !unrelated(f - 1, store, ds, g, w, *m, true) {
+                    all = false;
+                }
+                // The union has a member that isn't below an instance of `w`.
+                if !under && not_under(store, ds, g, *m, w) {
+                    return true;
+                }
+            }
+            all
+        }
+        GNode::Closed(c) => closed_out(f - 1, store, ds, w, *c, under),
+        _ => false,
+    }
+}
+
+fn apart_names(ds: &[Decl], w: u32, v: u32, under: bool) -> bool {
+    if w == v {
+        return false;
+    }
+    if !under {
+        return true;
+    }
+    match instance(ds, w) {
+        Some(d) => crate::gmatch::ancestor_of(ds.len(), ds, v, d).is_none(),
+        None => false,
+    }
+}
+
+fn closed_out(f: usize, store: &[Node], ds: &[Decl], w: u32, c: u32, under: bool) -> bool {
+    if (f == 0) | (c as usize >= store.len()) {
+        return false;
+    }
+    match &store[c as usize] {
+        Node::Nominal(d) => if *d as usize >= ds.len() {
+            false
+        } else if ds[*d as usize].params.len() != 0 {
+            apart_names(ds, w, ds[*d as usize].wrapper, under)
+        } else if !under {
+            true
+        } else {
+            match instance(ds, w) {
+                Some(e) => !below(ds.len(), ds, e, *d),
+                None => false,
+            }
+        },
+        Node::Union(xs) => {
+            for m in xs {
+                if !closed_out(f - 1, store, ds, w, *m, true) {
+                    return false;
+                }
+            }
+            true
+        }
+        Node::Any => !under,
+        Node::Bottom => true,
+        Node::Tuple(_) => true,
+        Node::Vararg(_, _) => true,
+        Node::TypeOf(_) => true,
+        Node::TypeEgal(_, _) => true,
+    }
+}
+
+/// Whether `x` is a type without parameters that has no instance of `w` above it.
+fn not_under(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, w: u32) -> bool {
+    let Some(c) = closed_id(g, x) else { return false };
+    if c as usize >= store.len() {
+        return false;
+    }
+    match &store[c as usize] {
+        Node::Nominal(d) => ((*d as usize) < ds.len()) && crate::gmatch::ancestor_of(ds.len(), ds, w, *d).is_none(),
+        _ => false,
+    }
+}
+
+/// `unrelated` of the open type `q`, where it is a type name's.
+fn strange(store: &[Node], ds: &[Decl], g: &[GNode], q: u32, x: u32, under: bool) -> bool {
+    match head(g, q) {
+        Some((_, w, _)) => unrelated(g.len() + store.len(), store, ds, g, w, x, under),
+        None => false,
+    }
+}
+
+// ---- Bounds
+
+/// `q` raised to the type name that `u` applies, `Vector` to `AbstractArray{T, 1} where T` for `AbstractArray{S, N}`
+/// (`go.raised`): `q` is below `u` where that is. `q` itself where there is no such step.
+fn raised(g: &mut Vec<GNode>, q: u32, u: u32) -> u32 {
+    let Some((qs, w, xs)) = head(g, q) else { return q };
+    let Some((_, v, _)) = head(g, u) else { return q };
+    if v == w {
+        return q;
+    }
+    let Some(b) = crate::glift::climb(crate::builtins::TYPENAME_COUNT + 1, g, w, &xs, v) else { return q };
+    let mut out = b;
+    let mut i = qs.len();
+    while i > 0 {
+        i -= 1;
+        let GNode::All(x, l, r, _) = copy_node(&g[qs[i] as usize]) else { return q };
+        let Some(c) = put_g(g, GNode::All(x, l, r, out)) else { return q };
+        out = c;
+    }
+    out
+}
+
+/// What the bounds of the binders that have a type fix of the ones around them: `T` in `S<:Array{T}` where `S` is
+/// `Array{Int}` (`go.by_bounds`). `false` where two say different things.
+fn by_bounds(g: &mut Vec<GNode>, bs: &[u32], ps: &mut Vec<Option<GArg>>) -> bool {
+    let n = bs.len();
+    let mut k: usize = 0;
+    while (k < n) & (k < ps.len()) {
+        let v = match &ps[k] {
+            Some(GArg::GTy(v)) => Some(*v),
+            _ => None,
+        };
+        let u = match &g[bs[n - 1 - k] as usize] {
+            GNode::All(_, _, u, _) => *u,
+            _ => return false,
+        };
+        if let Some(v) = v {
+            if headed(g.len(), g, u) && loose(g.len(), g, 0, u) {
+                let r = raised(g, v, u);
+                let mut out: Vec<Option<GArg>> = Vec::new();
+                let mut j = k + 1;
+                while j < n {
+                    out.push(None);
+                    j += 1;
+                }
+                if fits(g.len(), g, 0, u, r, &mut out) {
+                    j = 0;
+                    while j < out.len() {
+                        if let Some(x) = &out[j] {
+                            if !pin(ps, (k + 1 + j) as u32, copy_arg(x)) {
+                                return false;
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+            }
+        }
+        k += 1;
+    }
+    true
+}
+
+// ---- The signature with them put in
+
+/// The signature's binders, the outermost first, and its body (`go.run`).
+fn run(g: &[GNode], h: u32) -> (Vec<u32>, u32) {
+    let mut bs: Vec<u32> = Vec::new();
+    let mut at = h;
+    let mut f = g.len();
+    while f > 0 {
+        let i = at as usize;
+        if i >= g.len() {
+            return (bs, at);
+        }
+        match &g[i] {
+            GNode::All(_, _, _, b) => {
+                bs.push(at);
+                at = *b;
+            }
+            _ => return (bs, at),
+        }
+        f -= 1;
+    }
+    (bs, at)
+}
+
+/// The tuple `b` with `e` at `p` (`go.put_elem`).
+fn put_elem(g: &mut Vec<GNode>, b: u32, p: usize, e: u32) -> Option<u32> {
+    let i = b as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match copy_node(&g[i]) {
+        GNode::GTuple(xs) => {
+            if p >= xs.len() {
+                return None;
+            }
+            let mut ys = xs;
+            ys[p] = e;
+            put_g(g, GNode::GTuple(ys))
+        }
+        GNode::GVararg(xs, t) => {
+            if p >= xs.len() {
+                return None;
+            }
+            let mut ys = xs;
+            ys[p] = e;
+            put_g(g, GNode::GVararg(ys, t))
+        }
+        _ => None,
+    }
+}
+
+/// The element at `p` of the tuple `b`.
+fn elem(g: &[GNode], b: u32, p: usize) -> Option<u32> {
+    let i = b as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::GTuple(xs) => if p < xs.len() { Some(xs[p]) } else { None },
+        GNode::GVararg(xs, _) => if p < xs.len() { Some(xs[p]) } else { None },
+        _ => None,
+    }
+}
+
+/// The binders left around `b`: each a name, its bounds and the free variable it was.
+fn wrap(g: &mut Vec<GNode>, left: &[(Vec<u8>, u32, u32, u32)], b: u32) -> Option<u32> {
+    let mut out = b;
+    let mut i = left.len();
+    while i > 0 {
+        i -= 1;
+        let (l, u, id) = (left[i].1, left[i].2, left[i].3);
+        let c = abstract_body(g, out, id)?;
+        out = put_g(g, GNode::All(left[i].0.clone(), l, u, c))?;
+    }
+    Some(out)
+}
+
+/// The call's tuple with the element `e` at `p`.
+fn call_with(store: &[Node], g: &mut Vec<GNode>, ct: u32, p: usize, e: u32) -> Option<u32> {
+    let i = ct as usize;
+    if i >= store.len() {
+        return None;
+    }
+    let ys = match &store[i] {
+        Node::Tuple(ys) => ys,
+        _ => return None,
+    };
+    let mut xs: Vec<u32> = Vec::new();
+    let mut k: usize = 0;
+    while k < ys.len() {
+        xs.push(if k == p { e } else { put_g(g, GNode::Closed(ys[k]))? });
+        k += 1;
+    }
+    put_g(g, GNode::GTuple(xs))
+}
+
+fn applied(w: u32, x: GArg) -> GNode {
+    let mut xs: Vec<GArg> = Vec::new();
+    xs.push(x);
+    GNode::App(w, xs)
+}
+
+/// The signature `h` at the pins `ps` (the innermost binder's first), asked about the call (`go.put_in`): `None`
+/// where a node can't be made.
+fn put_in(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], q: u32, p: usize, ct: u32, h: u32, ps: &[Option<GArg>]) -> Option<(Verdict, Vec<Given>)> {
+    let mut g2 = copy_store(g);
+    let (bs, _) = run(g, h);
+    let n = bs.len();
+    let top = crate::find(store, &Node::Any)?;
+    if top >= 4294967296 {
+        return None;
+    }
+    let any = put_g(&mut g2, GNode::Closed(top as u32))?;
+    // What is asked beside the rest: each on the call's side, and on the signature's.
+    let mut ls: Vec<u32> = Vec::new();
+    let mut rs: Vec<u32> = Vec::new();
+    let mut left: Vec<(Vec<u8>, u32, u32, u32)> = Vec::new();
+    let mut gs: Vec<Given> = Vec::new();
+    // Whether an open type is asked about a bound that has variables: the tuple question takes it apart first.
+    let mut wide = false;
+    let mut kept: Vec<bool> = Vec::new();
+    let mut at = h;
+    let mut i: usize = 0;
+    while i < n {
+        let j = at as usize;
+        if j >= g2.len() {
+            return None;
+        }
+        let GNode::All(x, l, u, b) = copy_node(&g2[j]) else { return None };
+        // Free variables that no term of the signature has: it has none (`no_free`).
+        let id = i as u32;
+        match &ps[n - 1 - i] {
+            Some(GArg::GTy(v)) => {
+                if no_free(&g2, u) {
+                    if closed_id(&g2, u) != Some(top as u32) {
+                        if strange(store, ds, &g2, *v, u, true) {
+                            return Some((Verdict::No, Vec::new()));
+                        }
+                        let r = raised(&mut g2, *v, u);
+                        let a = sub_open(store, ds, &g2, r, u);
+                        if !is_yes(&a) {
+                            return Some((a, Vec::new()));
+                        }
+                    }
+                } else {
+                    let r = raised(&mut g2, *v, u);
+                    if apart(store, &g2, u, r, true) || strange(store, ds, &g2, *v, u, true) {
+                        return Some((Verdict::No, Vec::new()));
+                    }
+                    wide = wide | closed_id(&g2, *v).is_none();
+                    ls.push(*v);
+                    rs.push(u);
+                }
+                if !bottom(store, &g2, l) {
+                    if !no_free(&g2, l) {
+                        return None;
+                    }
+                    let a = sub_open(store, ds, &g2, l, *v);
+                    if !is_yes(&a) {
+                        return Some((a, Vec::new()));
+                    }
+                }
+                at = open_body(&mut g2, b, *v)?;
+                gs.push(if *v == q {
+                    Given::Whole
+                } else {
+                    match closed_id(g, *v) {
+                        Some(c) => Given::Held(c),
+                        None => Given::Nothing,
+                    }
+                });
+                kept.push(false);
+            }
+            Some(v) => {
+                if (closed_id(&g2, u) != Some(top as u32)) | !bottom(store, &g2, l) {
+                    return Some((Verdict::No, Vec::new()));
+                }
+                let y = put_g(&mut g2, GNode::Free(id))?;
+                ls.push(put_g(&mut g2, applied(TYPENAME_VAL, copy_arg(v)))?);
+                rs.push(put_g(&mut g2, applied(TYPENAME_VAL, GArg::GTy(y)))?);
+                at = open_body(&mut g2, b, y)?;
+                left.push((x, l, u, id));
+                gs.push(match value_decl(store, ds, v) {
+                    Some(c) => match crate::find(store, &Node::Nominal(c)) {
+                        Some(k) => if k < 4294967296 { Given::Held(k as u32) } else { Given::Nothing },
+                        None => Given::Nothing,
+                    },
+                    None => Given::Nothing,
+                });
+                kept.push(true);
+            }
+            None => {
+                let y = put_g(&mut g2, GNode::Free(id))?;
+                at = open_body(&mut g2, b, y)?;
+                left.push((x, l, u, id));
+                gs.push(Given::Nothing);
+                kept.push(true);
+            }
+        }
+        i += 1;
+    }
+    let b0 = put_elem(&mut g2, at, p, any)?;
+    let rest = wrap(&mut g2, &left, b0)?;
+    let v = if ls.len() == 0 {
+        sub_closed(store, ds, &g2, ct, rest)
+    } else {
+        let e = put_g(&mut g2, GNode::GTuple(rs))?;
+        let b1 = put_elem(&mut g2, at, p, e)?;
+        let b2 = wrap(&mut g2, &left, b1)?;
+        let l = put_g(&mut g2, GNode::GTuple(ls))?;
+        let a = call_with(store, &mut g2, ct, p, l)?;
+        sub_open(store, ds, &g2, a, b2)
+    };
+    if !is_yes(&v) {
+        return Some((v, Vec::new()));
+    }
+    if wide {
+        return Some((Verdict::GaveUp, Vec::new()));
+    }
+    // The binders that `Q` doesn't give, by the rest of the call.
+    let ss = static_slots(store, ds, &g2, ct, rest);
+    let mut out: Vec<Given> = Vec::new();
+    let mut k: usize = 0;
+    i = 0;
+    while i < gs.len() {
+        let by = if kept[i] & (k < ss.len()) { ss[k] } else { None };
+        if kept[i] {
+            k += 1;
+        }
+        out.push(match gs[i] {
+            Given::Nothing => if kept[i] {
+                match by {
+                    Some(c) => Given::Held(c),
+                    None => Given::Nothing,
+                }
+            } else {
+                Given::Nothing
+            },
+            a => a,
+        });
+        i += 1;
+    }
+    Some((plain(v), out))
+}
+
+/// What the element `e` compares with `Q` (`go.held`): `A` of `Type{A}`; or `A` of `Type{<:A}`, with `true`.
+fn held(store: &[Node], g: &[GNode], e: u32) -> Option<(u32, bool)> {
+    let i = e as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::GTypeOf(a) => Some((*a, false)),
+        GNode::All(_, l, u, b) => {
+            let j = *b as usize;
+            if (j >= g.len()) | !bottom(store, g, *l) {
+                return None;
+            }
+            match &g[j] {
+                GNode::GTypeOf(a) => if (*a as usize) < g.len() {
+                    match &g[*a as usize] {
+                        GNode::BVar(0) => Some((*u, true)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `a` is a type name's application under binders of its own, or closed: then a binder of the signature in it is
+/// never by itself.
+fn headed(f: usize, g: &[GNode], a: u32) -> bool {
+    let i = a as usize;
+    if (f == 0) | (i >= g.len()) {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(_) => true,
+        GNode::App(_, _) => true,
+        GNode::All(_, _, _, b) => headed(f - 1, g, *b),
+        _ => false,
+    }
+}
+
+/// The open signature at `h` asked about the call `ct` with the open type `q` at `p`, and what its binders are where
+/// it takes the call, the outermost first (`go.ask`).
+pub fn ask(st: &[Node], ds: &[Decl], g: &[GNode], q: u32, p: usize, ct: u32, h: u32) -> (Verdict, Vec<Given>) {
+    let none: Vec<Given> = Vec::new();
+    if !no_free(g, q) | !no_free(g, h) {
+        return (Verdict::GaveUp, none);
+    }
+    let mut store = copies(st);
+    let (bs, b) = run(g, h);
+    let Some(e) = elem(g, b, p) else { return (Verdict::GaveUp, none) };
+    let it = held(st, g, e);
+    let mut g2 = copy_store(g);
+    let mut sure = true;
+    if let Some((a, under)) = it {
+        let r = if under { raised(&mut g2, q, a) } else { q };
+        if apart(st, &g2, a, r, under) || strange(st, ds, g, q, a, under) {
+            return (Verdict::No, none);
+        }
+        sure = !under || !loose(g.len(), g, 0, a);
+        let mut ps: Vec<Option<GArg>> = Vec::new();
+        for _ in &bs {
+            ps.push(None);
+        }
+        if fits(g2.len(), &g2, 0, a, r, &mut ps) & (!under | headed(g.len(), g, a)) {
+            if !by_bounds(&mut g2, &bs, &mut ps) {
+                return (Verdict::GaveUp, none);
+            }
+            if let Some(r) = put_in(&mut store, ds, &g2, q, p, ct, h, &ps) {
+                return r;
+            }
+            return (Verdict::GaveUp, none);
+        }
+    }
+    // `Type{Q}` in `Type{<:A}` is `Q` in `A`.
+    let (x, h2) = match it {
+        Some((a, true)) => if headed(g.len(), g, a) {
+            let h2 = match at_elem(g.len(), &mut g2, h, p, a) {
+                Some(h2) => h2,
+                None => return (Verdict::GaveUp, none),
+            };
+            (Some(q), h2)
+        } else {
+            (put_g(&mut g2, GNode::GTypeOf(q)), h)
+        },
+        _ => (put_g(&mut g2, GNode::GTypeOf(q)), h),
+    };
+    let Some(x) = x else { return (Verdict::GaveUp, none) };
+    let Some(a) = call_with(st, &mut g2, ct, p, x) else { return (Verdict::GaveUp, none) };
+    let v = plain(sub_open(&mut store, ds, &g2, a, h2));
+    if !sure & is_yes(&v) {
+        return (Verdict::GaveUp, none);
+    }
+    (v, none)
+}
+
+/// The signature `h` with the element `e` at `p`, a term under the same binders.
+fn at_elem(f: usize, g: &mut Vec<GNode>, h: u32, p: usize, e: u32) -> Option<u32> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    match copy_node(&g[i]) {
+        GNode::All(x, l, u, b) => {
+            let c = at_elem(f - 1, g, b, p, e)?;
+            put_g(g, GNode::All(x, l, u, c))
+        }
+        _ => put_elem(g, h, p, e),
+    }
+}

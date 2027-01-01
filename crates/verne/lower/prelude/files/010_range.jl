@@ -1,6 +1,30 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/range.jl:879-879
+first(r::LinRange) = r.start
+
+#@ base/range.jl:881-884
+function first(r::OneTo, n::Integer)
+    n < 0 && throw(ArgumentError("Number of elements must be non-negative"))
+    OneTo(oftype(r.stop, min(r.stop, n)))
+end
+
+#@ base/range.jl:886-886
+last(r::OrdinalRange{T}) where {T} = convert(T, r.stop) # via steprange_last
+
+#@ base/range.jl:887-887
+last(r::StepRangeLen) = unsafe_getindex(r, length(r))
+
+#@ base/range.jl:888-888
+last(r::LinRange) = r.stop
+
+#@ base/range.jl:890-890
+minimum(r::AbstractUnitRange) = isempty(r) ? throw(ArgumentError("range must be non-empty")) : first(r)
+
+#@ base/range.jl:891-891
+maximum(r::AbstractUnitRange) = isempty(r) ? throw(ArgumentError("range must be non-empty")) : last(r)
+
 #@ base/range.jl:892-892
 minimum(r::AbstractRange)  = isempty(r) ? throw(ArgumentError("range must be non-empty")) : min(first(r), last(r))
 
@@ -85,6 +109,12 @@ unsafe_getindex(v::OneTo{T}, i::Integer) where T = convert(T, i)
 #@ base/range.jl:994-994
 unsafe_getindex(v::AbstractRange{T}, i::Integer) where T = convert(T, first(v) + (i - oneunit(i))*step_hp(v))
 
+#@ base/range.jl:995-998
+function unsafe_getindex(r::StepRangeLen{T}, i::Integer) where T
+    u = oftype(r.offset, i) - r.offset
+    convert(T, (r.ref + u*r.step))
+end
+
 #@ base/range.jl:999-999
 unsafe_getindex(r::LinRange, i::Integer) = lerpi(i-oneunit(i), r.lendiv, r.start, r.stop)
 
@@ -138,6 +168,24 @@ function getindex(r::OneTo{T}, s::OneTo) where T
     return OneTo(T(s.stop))
 end
 
+#@ base/range.jl:1047-1062
+function getindex(r::AbstractUnitRange, s::StepRange{T}) where {T<:Integer}
+    @inline
+    @boundscheck checkbounds(r, s)
+
+    if T === Bool
+        len = count(s)
+        return range(first(s) ? first(r) : last(r), step=oneunit(eltype(r)), length=len)
+    else
+        f = first(r)
+        start = oftype(f, f + s.start - firstindex(r))
+        st = step(s)
+        len = length(s)
+        stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)
+        return range(start, stop; step=st)
+    end
+end
+
 #@ base/range.jl:1064-1086
 function getindex(r::StepRange, s::AbstractRange{T}) where {T<:Integer}
     @inline
@@ -163,10 +211,67 @@ function getindex(r::StepRange, s::AbstractRange{T}) where {T<:Integer}
     end
 end
 
+#@ base/range.jl:1088-1116
+function getindex(r::StepRangeLen{T}, s::OrdinalRange{S}) where {T, S<:Integer}
+    @inline
+    @boundscheck checkbounds(r, s)
+
+    len = length(s)
+    sstep = step_hp(s)
+    rstep = step_hp(r)
+    L = typeof(len)
+    if S === Bool
+        rstep *= one(sstep)
+        if len == 0
+            return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
+        elseif len == 1
+            if first(s)
+                return StepRangeLen{T}(first(r), rstep, oneunit(L), oneunit(L))
+            else
+                return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
+            end
+        else # len == 2
+            return StepRangeLen{T}(last(r), rstep, oneunit(L), oneunit(L))
+        end
+    else
+        # Find closest approach to offset by s
+        ind = LinearIndices(s)
+        offset = L(max(min(1 + round(L, (r.offset - first(s))/sstep), last(ind)), first(ind)))
+        ref = _getindex_hiprec(r, first(s) + (offset - oneunit(offset)) * sstep)
+        return StepRangeLen{T}(ref, rstep*sstep, len, offset)
+    end
+end
+
 #@ base/range.jl:1118-1121
 function _getindex_hiprec(r::StepRangeLen, i::Integer)  # without rounding by T
     u = oftype(r.offset, i) - r.offset
     r.ref + u*r.step
+end
+
+#@ base/range.jl:1123-1146
+function getindex(r::LinRange{T}, s::OrdinalRange{S}) where {T, S<:Integer}
+    @inline
+    @boundscheck checkbounds(r, s)
+
+    len = length(s)
+    L = typeof(len)
+    if S === Bool
+        if len == 0
+            return LinRange{T}(first(r), first(r), len)
+        elseif len == 1
+            if first(s)
+                return LinRange{T}(first(r), first(r), len)
+            else
+                return LinRange{T}(first(r), first(r), zero(L))
+            end
+        else # length(s) == 2
+            return LinRange{T}(last(r), last(r), oneunit(L))
+        end
+    else
+        vfirst = unsafe_getindex(r, first(s))
+        vlast  = unsafe_getindex(r, last(s))
+        return LinRange{T}(vfirst, vlast, len)
+    end
 end
 
 #@ base/range.jl:1164-1168
@@ -210,93 +315,4 @@ function ==(r::AbstractRange, s::AbstractRange)
         yr, ys = iterate(r, yr[2]), iterate(s, ys[2])
     end
     return true
-end
-
-#@ base/range.jl:1209-1218
-function cmp(r1::T, r2::T) where {T <: AbstractRange}
-    firstindex(r1) == firstindex(r2) || return cmp(firstindex(r1), firstindex(r2))
-    (isempty(r1) || isempty(r2)) && return cmp(isempty(r2), isempty(r1))
-    first(r1) != first(r2) && return cmp(first(r1), first(r2))
-    # Assume that ranges are monotonic and use the last shared element as a high precision proxy for step.
-    n = min(lastindex(r1), lastindex(r2))
-    x1, x2 = r1[n], r2[n]
-    x1 != x2 && return cmp(x1, x2)
-    cmp(length(r1), length(r2))
-end
-
-#@ base/range.jl:1220-1220
-intersect(r::OneTo, s::OneTo) = OneTo(min(r.stop,s.stop))
-
-#@ base/range.jl:1221-1221
-union(r::OneTo, s::OneTo) = OneTo(max(r.stop,s.stop))
-
-#@ base/range.jl:1223-1223
-intersect(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) = max(first(r),first(s)):min(last(r),last(s))
-
-#@ base/range.jl:1225-1225
-intersect(i::Integer, r::AbstractUnitRange{<:Integer}) = range(max(i, first(r)), length=in(i, r))
-
-#@ base/range.jl:1227-1227
-intersect(r::AbstractUnitRange{<:Integer}, i::Integer) = intersect(i, r)
-
-#@ base/range.jl:1243-1249
-function first_step_last_ascending(r::StepRange)
-    if step(r) < zero(step(r))
-        last(r), -step(r), first(r)
-    else
-        first(r), +step(r), last(r)
-    end
-end
-
-#@ base/range.jl:1259-1289
-function intersect(r::StepRange, s::StepRange)
-    T = promote_type(eltype(r), eltype(s))
-    S = promote_type(typeof(step(r)), typeof(step(s)))
-    if isempty(r) || isempty(s)
-        return StepRange{T,S}(first(r), step(r), first(r)-step(r))
-    end
-
-    start1, step1, stop1 = first_step_last_ascending(r)
-    start2, step2, stop2 = first_step_last_ascending(s)
-    a = lcm(step1, step2)
-
-    g, x, _ = gcdx(step1, step2)
-
-    if !iszero(rem(start1 - start2, g))
-        # Unaligned, no overlap possible.
-        if  step(r) < zero(step(r))
-            return StepRange{T,S}(stop1, -a, stop1+a)
-        else
-            return StepRange{T,S}(start1, a, start1-a)
-        end
-    end
-
-    z = div(start1 - start2, g)
-    b = start1 - x * z * step1
-    # Possible points of the intersection of r and s are
-    # ..., b-2a, b-a, b, b+a, b+2a, ...
-    # Determine where in the sequence to start and stop.
-    m = max(start1 + mod(b - start1, a), start2 + mod(b - start2, a))
-    n = min(stop1 - mod(stop1 - b, a), stop2 - mod(stop2 - b, a))
-    step(r) < zero(step(r)) ? StepRange{T,S}(n, -a, m) : StepRange{T,S}(m, a, n)
-end
-
-#@ base/range.jl:1291-1299
-function intersect(r1::AbstractRange, r2::AbstractRange)
-    # To iterate over the shorter range
-    length(r1) > length(r2) && return intersect(r2, r1)
-
-    r1 = unique(r1)
-    T = promote_eltype(r1, r2)
-
-    return T[x for x in r1 if x ∈ r2]
-end
-
-#@ base/range.jl:1301-1307
-function intersect(r1::AbstractRange, r2::AbstractRange, r3::AbstractRange, r::AbstractRange...)
-    i = intersect(intersect(r1, r2), r3)
-    for t in r
-        i = intersect(i, t)
-    end
-    i
 end

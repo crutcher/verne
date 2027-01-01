@@ -111,3 +111,21 @@ function _simple_count(::typeof(identity), x::Array{Bool}, init=0)
     end
     return n
 end
+
+#@ base/reduce.jl:1119-1123 made 1120
+function _foldl_impl(op::typeof(BottomRF(max)), init, r::AbstractRange)
+    if isempty(r)
+        init
+    else
+        op(init, (maximum)(r))
+    end
+end
+
+#@ base/reduce.jl:1119-1123 made 1120
+function _foldl_impl(op::typeof(BottomRF(min)), init, r::AbstractRange)
+    if isempty(r)
+        init
+    else
+        op(init, (minimum)(r))
+    end
+end

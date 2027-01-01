@@ -1,305 +1,285 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/intfuncs.jl:878-903
-function bin(x::Unsigned, pad::Int, neg::Bool)
-    m = top_set_bit(x)
-    n = neg + max(pad, m)
-    str = _string_n(n)
-    GC.@preserve str begin
-        p = pointer(str)
-        i = n
-        while i >= 4
-            b = UInt32((x % UInt8)::UInt8)
-            d = 0x30303030 +% ((b *% 0x08040201) >> 0x3) & 0x01010101
-            unsafe_store!(p, (d >> 0x00) % UInt8, i-3)
-            unsafe_store!(p, (d >> 0x08) % UInt8, i-2)
-            unsafe_store!(p, (d >> 0x10) % UInt8, i-1)
-            unsafe_store!(p, (d >> 0x18) % UInt8, i)
-            x >>= 0x4
-            i -= 4
-        end
-        while i > neg
-            unsafe_store!(p, 0x30 + ((x % UInt8)::UInt8 & 0x1), i)
-            x >>= 0x1
-            i -= 1
-        end
-        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
+#@ base/intfuncs.jl:44-51
+function gcd(a::T, b::T) where T<:Integer
+    while b != 0
+        t = b
+        b = rem(a, b)
+        a = t
     end
-    return str
+    checked_abs(a)
 end
 
-#@ base/intfuncs.jl:905-920
-function oct(x::Unsigned, pad::Int, neg::Bool)
-    m = div(top_set_bit(x) + 2, 3)
-    n = neg + max(pad, m)
-    str = _string_n(n)
-    GC.@preserve str begin
-        p = pointer(str)
-        i = n
-        while i > neg
-            unsafe_store!(p, 0x30 + ((x % UInt8)::UInt8 & 0x7), i)
-            x >>= 0x3
-            i -= 1
-        end
-        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
-    end
-    return str
-end
-
-#@ base/intfuncs.jl:938-952
-function append_c_digits(olength::Int, digits::Unsigned, buf, pos::Int)
-    i = olength
-    while i >= 2
-        d, c = divrem(digits, 0x64)
-        digits = oftype(digits, d)
-        @inbounds d100 = _dec_d100[(c % Int)::Int + 1]
-        @inbounds buf[pos + i - 2] = d100 % UInt8
-        @inbounds buf[pos + i - 1] = (d100 >> 0x8) % UInt8
-        i -= 2
-    end
-    if i == 1
-        @inbounds buf[pos] = UInt8('0') + rem(digits, 0xa) % UInt8
-    end
-    return pos + olength
-end
-
-#@ base/intfuncs.jl:954-963
-function append_nine_digits(digits::Unsigned, buf, pos::Int)
-    if digits == 0
-        for _ = 1:9
-            @inbounds buf[pos] = UInt8('0')
-            pos += 1
-        end
-        return pos
-    end
-    return @inline append_c_digits(9, digits, buf, pos) # force loop-unrolling on the length
-end
-
-#@ base/intfuncs.jl:965-980
-function append_c_digits_fast(olength::Int, digits::Unsigned, buf, pos::Int)
-    i = olength
-    # n.b. olength may be larger than required to print all of `digits` (and will be padded
-    # with zeros), but the printed number will be undefined if it is smaller, and may include
-    # bits of both the high and low bytes.
-    maxpow10 = 0x3b9aca00 # 10e9 as UInt32
-    while i > 9 && digits > typemax(UInt)
-        # do everything in cheap math chunks, using the processor's native math size
-        d, c = divrem(digits, maxpow10)
-        digits = oftype(digits, d)
-        append_nine_digits(c % UInt32, buf, pos + i - 9)
-        i -= 9
-    end
-    append_c_digits(i, digits % UInt, buf, pos)
-    return pos + olength
-end
-
-#@ base/intfuncs.jl:983-1018
-function dec(x::Unsigned, pad::Int, neg::Bool)
-    n = neg + ndigits(x, pad=pad)
-    str = _string_n(n)
-    GC.@preserve str begin
-        p = pointer(str)
-        i = n
-        while i > 9 && x > typemax(UInt)
-            d, r = divrem(x, 0x3b9aca00) # 10^9
-            x = oftype(x, d)
-            r32 = r % UInt32
-            for j in 0:3
-                q, s = divrem(r32, 0x64)
-                r32 = q
-                v = @inbounds _dec_d100[1 + (s % Int)]
-                unsafe_store!(p, (v >> 8) % UInt8, i - 2*j)
-                unsafe_store!(p, v % UInt8, i - 2*j - 1)
-            end
-            unsafe_store!(p, 0x30 + (r32 % UInt8), i - 8)
-            i -= 9
-        end
-        y = x % UInt
-        while i >= 2
-            d, r = divrem(y, 0x64)
-            y = d
-            v = @inbounds _dec_d100[1 + (r % Int)]
-            unsafe_store!(p, (v >> 8) % UInt8, i)
-            unsafe_store!(p, v % UInt8, i - 1)
-            i -= 2
-        end
-        if i > neg
-            unsafe_store!(p, 0x30 + (rem(y, 0xa) % UInt8), i)
-        end
-        neg && unsafe_store!(p, 0x2d, 1) # '-'
-    end
-    return str
-end
-
-#@ base/intfuncs.jl:1020-1042
-function hex(x::Unsigned, pad::Int, neg::Bool)
-    m = (top_set_bit(x) + 3) ÷ 4 # nibbles = ceil(bits / 4)
-    n = neg + max(pad, m)
-    str = _string_n(n)
-    GC.@preserve str begin
-        p = pointer(str)
-        i = n
-        while i >= 2
-            b = (x % UInt8)::UInt8
-            d1, d2 = b >> 0x4, b & 0xf
-            unsafe_store!(p, d1 + ifelse(d1 > 0x9, 0x57, 0x30), i-1)
-            unsafe_store!(p, d2 + ifelse(d2 > 0x9, 0x57, 0x30), i)
-            x >>= 0x8
-            i -= 2
-        end
-        if i > neg
-            d = (x % UInt8)::UInt8 & 0xf
-            unsafe_store!(p, d + ifelse(d > 0x9, 0x57, 0x30), i)
-        end
-        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
-    end
-    return str
-end
-
-#@ base/intfuncs.jl:1047-1070
-function _base(base::Integer, x::Integer, pad::Int, neg::Bool)
-    (x >= 0) | (base < 0) || throw(DomainError(x, "For negative `x`, `base` must be negative."))
-    2 <= abs(base) <= 62 || throw(DomainError(base, "base must satisfy 2 ≤ abs(base) ≤ 62"))
-    b = (base % Int)::Int
-    digits = abs(b) <= 36 ? base36digits : base62digits
-    n = neg + ndigits(x, base=b, pad=pad)
-    str = _string_n(n)
-    GC.@preserve str begin
-        p = pointer(str)
-        i = n
-        while i > neg
-            if b > 0
-                unsafe_store!(p, @inbounds(digits[1 + (rem(x, b) % Int)::Int]), i)
-                x = div(x,b)
-            else
-                unsafe_store!(p, @inbounds(digits[1 + (mod(x, -b) % Int)::Int]), i)
-                x = cld(x,b)
-            end
-            i -= 1
-        end
-        neg && unsafe_store!(p, 0x2d, 1) # UInt8('-')
-    end
-    return str
-end
-
-#@ base/intfuncs.jl:1072-1072
-split_sign(n::Integer) = (unsigned(abs(n)), n < 0)
-
-#@ base/intfuncs.jl:1073-1073
-split_sign(n::Unsigned) = (n, false)
-
-#@ base/intfuncs.jl:1121-1121
-string(b::Bool) = b ? "true" : "false"
-
-#@ base/intfuncs.jl:1140-1167
-function bitstring(x::T) where {T}
-    isprimitivetype(T) || throw(ArgumentError(LazyString(T, " not a primitive type")))
-    sz = Core.bitsizeof(T)
-    onebyte = sz == 8
-    subbyte = sz < 8
-    str = _string_n(sz)
-    GC.@preserve str begin
-        p = pointer(str)
-        i = sz
-        while i >= 4
-            b = UInt32(onebyte ? bitcast(UInt8, x) : subbyte ? zext_int(UInt8, x) : trunc_int(UInt8, x))
-            d = 0x30303030 +% ((b *% 0x08040201) >> 0x3) & 0x01010101
-            unsafe_store!(p, (d >> 0x00) % UInt8, i-3)
-            unsafe_store!(p, (d >> 0x08) % UInt8, i-2)
-            unsafe_store!(p, (d >> 0x10) % UInt8, i-1)
-            unsafe_store!(p, (d >> 0x18) % UInt8, i)
-            x = lshr_int(x, 4)
-            i -= 4
-        end
-        while i > 0
-            b = UInt8(onebyte ? bitcast(UInt8, x) : subbyte ? zext_int(UInt8, x) : trunc_int(UInt8, x))
-            unsafe_store!(p, 0x30 + (b & 0x01), i)
-            x = lshr_int(x, 1)
-            i -= 1
+#@ base/intfuncs.jl:53-64
+function gcd(a::T, b::T) where T<:BitInteger
+    a == 0 && return Base.checked_abs(b)
+    b == 0 && return Base.checked_abs(a)
+    if a isa Signed && a == typemin(T)
+        if a == b
+            Base.__throw_gcd_overflow(a, b)
+        else
+            a, b = b, a
         end
     end
-    return str
+    return _gcd(a, b)
 end
 
-#@ base/intfuncs.jl:1207-1208
-digits(n::Integer; base::Integer = 10, pad::Integer = 1) =
-    digits(typeof(base), n, base = base, pad = pad)
+#@ base/intfuncs.jl:65-66
+@noinline __throw_gcd_overflow(a, b) =
+    throw(OverflowError(LazyString("gcd(", a, ", ", b, ") overflows")))
 
-#@ base/intfuncs.jl:1210-1212
-function digits(T::Type{<:Integer}, n::Integer; base::Integer = 10, pad::Integer = 1)
-    digits!(zeros(T, ndigits(n, base=base, pad=pad)), n, base=base)
+#@ base/intfuncs.jl:68-71
+function absdiff(x::T,y::T) where {T<:Unsigned}
+    d = max(x,y) - min(x,y)
+    d, d
 end
 
-#@ base/intfuncs.jl:1219-1219
-hastypemax(::Type{T}) where {T} = applicable(typemax, T) && applicable(typemin, T)
-
-#@ base/intfuncs.jl:1220-1220
-hastypemax(::Type{Union{}}) = false
-
-#@ base/intfuncs.jl:1221-1221
-hastypemax(::Type{Union{}}, slurp...) = throw(MethodError(hastypemax, (Union{}, slurp...)))
-
-#@ base/intfuncs.jl:1293-1293
-isqrt(x::Integer) = oftype(x, trunc(sqrt(x)))
-
-#@ base/intfuncs.jl:1295-1302
-function isqrt(x::Union{Int64,UInt64,Int128,UInt128})
-    x==0 && return x
-    s = oftype(x, trunc(sqrt(x)))
-    # fix with a Newton iteration, since conversion to float discards
-    # too many bits.
-    s = (s + div(x,s)) >> 1
-    s*s > x ? s-1 : s
+#@ base/intfuncs.jl:72-75
+function absdiff(x::T,y::T) where {T<:Signed}
+    d = x - y
+    abs(d), d
 end
 
-#@ base/intfuncs.jl:1330-1337
-function factorial(n::Integer)
-    n < 0 && throw(DomainError(n, "`n` must be non-negative."))
-    f::typeof(n*n) = 1
-    for i::typeof(n*n) = 2:n
-        f *= i
+#@ base/intfuncs.jl:80-95
+@assume_effects :terminates_locally function _gcd(ain::T, bin::T) where T<:BitInteger
+    zb = trailing_zeros(bin)
+    za = trailing_zeros(ain)
+    a = abs(ain)
+    b = abs(bin >> zb)
+    k = min(za, zb)
+    while a != 0
+        a >>= za
+        absd, diff = absdiff(a, b)
+        za = trailing_zeros(diff)
+        b = min(a, b)
+        a = absd
     end
-    return f
+    r = b << k
+    return r % T
 end
 
-#@ base/intfuncs.jl:1373-1373
-binomial(n::Integer, k::Integer) = binomial(promote(n, k)...)
+#@ base/intfuncs.jl:136-144
+function lcm(a::T, b::T) where T<:Integer
+    # explicit a==0 test is to handle case of lcm(0, 0) correctly
+    # explicit b==0 test is to handle case of lcm(typemin(T),0) correctly
+    if a == 0 || b == 0
+        return zero(a)
+    else
+        return checked_abs(checked_mul(a, div(b, gcd(b,a))))
+    end
+end
 
-#@ base/intfuncs.jl:1375-1410
-Base.@assume_effects :terminates_locally function binomial(n::T, k::T) where T<:Integer
-    n0, k0 = n, k
-    k < 0 && return zero(T)
-    sgn = one(T)
-    if n < 0
-        k == one(T) && return n
-        # binomial(n, k) == (-1)^k * binomial(k - 1 - n, k). Since 0 <= k <= typemax(T),
-        # k - 1 - typemax(T) cannot overflow, so this checks whether k - 1 - n would.
-        if hastypemax(T) && n < k - one(T) - typemax(T)
-            # binomial(-2, k) == (-1)^k * (k + 1) is the only result that still fits
-            n == -2 && return typemin(T)
-            throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
+#@ base/intfuncs.jl:146-150
+function _promote_mixed_signs(a::Signed, b::Unsigned)
+    # handle the case a == typemin(typeof(a)) if R != typeof(a)
+    R = promote_typeof(a, b)
+    promote(abs(a % signed(R)), b)
+end
+
+#@ base/intfuncs.jl:152-152
+gcd(a::Integer) = checked_abs(a)
+
+#@ base/intfuncs.jl:153-153
+gcd(a::Rational) = checked_abs(a.num) // a.den
+
+#@ base/intfuncs.jl:155-155
+gcd(a::Unsigned, b::Signed) = gcd(b, a)
+
+#@ base/intfuncs.jl:156-156
+gcd(a::Signed, b::Unsigned) = gcd(_promote_mixed_signs(a, b)...)
+
+#@ base/intfuncs.jl:157-157
+lcm(a::Unsigned, b::Signed) = lcm(promote(a, abs(b))...)
+
+#@ base/intfuncs.jl:158-158
+lcm(a::Signed, b::Unsigned) = lcm(_promote_mixed_signs(a, b)...)
+
+#@ base/intfuncs.jl:159-159
+gcd(a::Real, b::Real) = gcd(promote(a,b)...)
+
+#@ base/intfuncs.jl:160-160
+lcm(a::Real, b::Real) = lcm(promote(a,b)...)
+
+#@ base/intfuncs.jl:161-161
+gcd(a::Real, b::Real, c::Real...) = gcd(a, gcd(b, c...))
+
+#@ base/intfuncs.jl:162-162
+lcm(a::Real, b::Real, c::Real...) = lcm(a, lcm(b, c...))
+
+#@ base/intfuncs.jl:163-163
+gcd(a::T, b::T) where T<:Real = throw(MethodError(gcd, (a,b)))
+
+#@ base/intfuncs.jl:164-164
+lcm(a::T, b::T) where T<:Real = throw(MethodError(lcm, (a,b)))
+
+#@ base/intfuncs.jl:166-166
+gcd(abc::AbstractArray{<:Real}) = reduce(gcd, abc; init=zero(eltype(abc)))
+
+#@ base/intfuncs.jl:167-176
+function lcm(abc::AbstractArray{<:Real})
+    # Using reduce with init=one(eltype(abc)) is buggy for Rationals.
+    l = length(abc)
+    if l == 0
+        eltype(abc) <: Integer && return one(eltype(abc))
+        throw(ArgumentError("lcm has no identity for $(eltype(abc))"))
+    end
+    l == 1 && return lcm(only(abc))
+    return reduce(lcm, abc)
+end
+
+#@ base/intfuncs.jl:178-187
+function gcd(abc::AbstractArray{<:Integer})
+    a = zero(eltype(abc))
+    for b in abc
+        a = gcd(a, b)
+        if a == 1
+            return a
         end
-        n = k - one(T) - n
-        if isodd(k)
-            sgn = -sgn
+    end
+    return a
+end
+
+#@ base/intfuncs.jl:189-189
+_gcdx_update(s0::T, q::T, s1::T) where {T<:Unsigned} = s0 -% q *% s1
+
+#@ base/intfuncs.jl:190-190
+_gcdx_update(s0, q, s1) = s0 - q*s1
+
+#@ base/intfuncs.jl:235-260
+Base.@assume_effects :terminates_locally function gcdx(a::T, b::T) where {T<:Integer}
+    if iszero(a) && iszero(b)
+        return (zero(T), zero(T), zero(T))
+    elseif isone(abs(b))
+        # handles (typemin(::Signed), -1)
+        return (one(T), zero(T), b)
+    elseif isone(abs(a))
+        return (one(T), a, zero(T))
+    end
+    # a0, b0 = a, b
+    s0, s1 = oneunit(T), zero(T)
+    t0, t1 = s1, s0
+    # The loop invariant is: s0*a0 + t0*b0 == a && s1*a0 + t1*b0 == b
+    while !iszero(b)
+        q, r = divrem(a, b)
+        a, b = b, r
+        s0, s1 = s1, _gcdx_update(s0, q, s1)
+        t0, t1 = t1, _gcdx_update(t0, q, t1)
+    end
+    # for cases like abs(Int8(-128))
+    if isnegative(a) && isnegative(abs(a))
+        throw(DomainError((a, b), LazyString("gcd not representable in ", T)))
+    else
+        return isnegative(a) ? (abs(a), -s0, -t0) : (a, s0, t0)
+    end
+end
+
+#@ base/intfuncs.jl:261-261
+gcdx(a::Real, b::Real) = gcdx(promote(a,b)...)
+
+#@ base/intfuncs.jl:262-262
+gcdx(a::T, b::T) where T<:Real = throw(MethodError(gcdx, (a,b)))
+
+#@ base/intfuncs.jl:263-263
+gcdx(a::Real) = (gcd(a), signbit(a) ? -one(a) : one(a))
+
+#@ base/intfuncs.jl:264-274
+function gcdx(a::Real, b::Real, cs::Real...)
+    # a solution to the 3-arg `gcdx(a,b,c)` problem, `u*a + v*b + w*c = gcd(a,b,c)`, can be
+    # obtained from the 2-arg problem in three steps:
+    #   1. `gcdx(a,b)`: solve `i*a + j*b = d′ = gcd(a,b)` for `(i,j)`
+    #   2. `gcdx(d′,c)`: solve `x*gcd(a,b) + yc = gcd(gcd(a,b),c) = gcd(a,b,c)` for `(x,y)`
+    #   3. return `d = gcd(a,b,c)`, `u = i*x`, `v = j*x`, and `w = y`
+    # the N-arg solution proceeds similarly by recursion
+    d, i, j = gcdx(a, b)
+    d′, x, ys... = gcdx(d, cs...)
+    return d′, i*x, j*x, ys...
+end
+
+#@ base/intfuncs.jl:276-281
+function gcdx(a::Signed, b::Unsigned)
+    R = promote_typeof(a, b)
+    d, u, v = gcdx(promote(abs(a % signed(R)), b)...)
+    flip_typemin = isnegative(a) & (R <: Signed)
+    d, flipsign(u, a -% oftype(a, flip_typemin)), v
+end
+
+#@ base/intfuncs.jl:282-285
+function gcdx(a::Unsigned, b::Signed)
+    d, v, u = gcdx(b, a)
+    d, u, v
+end
+
+#@ base/intfuncs.jl:308-335
+function invmod(n::Integer, m::Integer)
+    # The postcondition is: mod(widemul(result, n), m) == mod(one(T), m) && iszero(div(result, m))
+    iszero(m) && throw(DomainError(m, "`m` must not be 0."))
+    R = promote_typeof(n, m)
+    if R <: Signed
+        x = _bezout_coef(n, m)
+        return mod(x, m)
+    else
+        S = signed(R)
+        if !hastypemax(S) || (n <= typemax(S)) && (m <= typemax(S))
+            x = _bezout_coef(n % S, m % S)
+
+            # this branch is only hit if R <: Unsigned, so we don't have
+            # to worry about abs(typemin(::Signed)) overflow. If `m` is
+            # signed then `x` must be unsigned, and thus never negative
+            isnegative(x) && (x += abs(m))
+            return mod(x % R, m)
+        else
+            # since gcdx only promises bezout w.r.t overflow for unsigned ints,
+            # we have to widen to a signed type
+            W = widen(S)
+            x = _bezout_coef(n % W, m % W)
+            t = mod(x, m % W)
+            isnegative(m) && (t -= m)
+            return mod(t % R, m)
         end
     end
-    k > n && return zero(T)
-    (k == 0 || k == n) && return sgn
-    k == 1 && return sgn*n
-    if k > (n>>1)
-        k = (n - k)
-    end
-    x = nn = n - k + one(T)
-    nn += one(T)
-    rr = T(2)
-    while rr <= k
-        xt = div(widemul(x, nn), rr)
-        x = xt % T
-        x == xt || throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
-        rr += one(T)
-        nn += one(T)
-    end
-    copysign(x, sgn)
 end
+
+#@ base/intfuncs.jl:337-341
+function _bezout_coef(n, m)
+    g, x, _ = gcdx(n, m)
+    g != 1 && throw(DomainError((n, m), LazyString("Greatest common divisor is ", g, ".")))
+    return x
+end
+
+#@ base/intfuncs.jl:370-370
+invmod(n::Integer, ::Type{T}) where {T<:BitInteger} = invmod(n % T)
+
+#@ base/intfuncs.jl:371-371
+invmod(n, ::Type{Union{}}, slurp...) = throw(MethodError(invmod, (n, Union{}, slurp...)))
+
+#@ base/intfuncs.jl:373-382
+function invmod(n::T) where {T<:BitInteger}
+    isodd(n) || throw(DomainError(n, "Argument must be odd."))
+    x = (3 *% n ⊻ 2) % T
+    y = (one(T) -% n *% x) % T
+    for _ = 1:trailing_zeros(2*sizeof(T))
+        x = x *% (y +% one(T))
+        y = y *% y
+    end
+    return x
+end
+
+#@ base/intfuncs.jl:385-387
+@noinline throw_domerr_powbysq(::Any, p) = throw(DomainError(p, LazyString(
+    "Cannot raise an integer x to a negative power ", p, ".",
+    "\nConvert input to float.")))
+
+#@ base/intfuncs.jl:388-392
+@noinline throw_domerr_powbysq(::Integer, p) = throw(DomainError(p, LazyString(
+    "Cannot raise an integer x to a negative power ", p, ".",
+    "\nMake x or ", p, " a float by adding a zero decimal ",
+    "(e.g., 2.0^", p, " or 2^", float(p), " instead of 2^", p, ") ",
+    "or write 1/x^", -p, ", float(x)^", p, ", x^float(", p, ") or (x//1)^", p, ".")))
+
+#@ base/intfuncs.jl:393-397
+@noinline throw_domerr_powbysq(::AbstractMatrix, p) = throw(DomainError(p, LazyString(
+    "Cannot raise an integer matrix x to a negative power ", p, ".",
+    "\nMake x a float matrix by adding a zero decimal ",
+    "(e.g., [2.0 1.0;1.0 0.0]^", p, " instead of [2 1;1 0]^", p, ") ",
+    "or write float(x)^", p, " or Rational.(x)^", p, ".")))

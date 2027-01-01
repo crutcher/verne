@@ -930,8 +930,8 @@ fn make_in(f: usize, h: u32, sigma: &[u32], env: &[u32], ds: &mut Defs) {
     }
 }
 
-/// The values of a declared type name's parameters `ps`, the last first (`pm.sigma_of`, #2061); none for a
-/// parameter that isn't a type.
+/// The values of a declared type name's parameters `ps`, the last first (`pm.sigma_of`, #2061), a value as the
+/// declaration that stands for it.
 fn sigma_of(ps: &[Param], ds: &mut Defs) -> Option<Vec<u32>> {
     let mut out: Vec<u32> = Vec::new();
     let mut i: usize = ps.len();
@@ -946,7 +946,16 @@ fn sigma_of(ps: &[Param], ds: &mut Defs) -> Option<Vec<u32>> {
                 out.push(a as u32);
             }
             Param::Ty(a) => out.push(*a),
-            _ => return None,
+            p => match types::instances::boxed(&ds.store, &ds.decls, p) {
+                Some(d) => {
+                    let a = intern(&mut ds.store, Node::Nominal(d));
+                    if a >= 4294967296 {
+                        return None;
+                    }
+                    out.push(a as u32);
+                }
+                None => return None,
+            },
         }
     }
     Some(out)
@@ -976,11 +985,8 @@ fn make_named(f: usize, k: usize, ps: &[Param], ds: &mut Defs) -> Instance {
 /// dispatch asks it, each instance in them made where it is missing: `Type{P{T}} where T` is told from
 /// `Type{P{Int}}` by a `P` of another type, which Julia needs no example of.
 fn samples(n: usize, h: u32, ds: &mut Defs) {
-    match types::glift::lifted(&ds.g, h) {
-        Some((g2, h2)) => {
-            ds.g = g2;
-            samples_to(n, h2, ds)
-        }
+    match types::glift::lift_in(&mut ds.g, h) {
+        Some(h2) => samples_to(n, h2, ds),
         None => samples_to(n, h, ds),
     }
 }
@@ -1567,8 +1573,39 @@ fn partial_builtin(h: u32, w: u32, pre: &[Param], post: &[Param], args: &[Value]
     }
 }
 
-/// `W{xs…}` under the binders of the wrapper `h` after its first `k` (`pm.rest_wrapped`): none where one of
-/// the binders has other bounds than `Union{}` and `Any`.
+/// `P{x…}` of declared type name `k`, whose wrapper is `h`, with fewer parameters than it has (`pm.partial_struct`,
+/// #2061): the name applied to them and to the binders that are left.
+fn partial_struct(h: u32, k: usize, args: &[Value], ds: &mut Defs) -> Outcome {
+    ds.cache = new_cache();
+    let Some(xs) = gargs_of(args, &mut ds.g) else {
+        return Outcome::Thrown(Exception::Refused(3021));
+    };
+    let Some(w) = types::structs::wrapper_of(k) else {
+        return Outcome::Thrown(Exception::Refused(3022));
+    };
+    types::templates::box_values(&mut ds.store, &mut ds.decls, &stage_values(args));
+    let none: Vec<Param> = Vec::new();
+    let more: Vec<Param> = Vec::new();
+    match rest_wrapped(h, xs.len(), xs, w, &none, &more, ds) {
+        Some(r) => open_value(r, ds),
+        None => Outcome::Thrown(Exception::Refused(3056)),
+    }
+}
+
+/// Whether the argument that is `k`th from the end is decided within the bounds `l` and `u` (`pm.arg_within`): a value
+/// only within `Union{}` and `Any`.
+fn arg_within(xs: &[GArg], k: usize, l: u32, u: u32, ds: &Defs) -> bool {
+    if k > xs.len() {
+        return false;
+    }
+    match &xs[xs.len() - k] {
+        GArg::GTy(x) => bound_ok(&ds.store, &ds.decls, &ds.g, l, u, *x),
+        _ => bounds_free(&ds.store, &ds.g, l, u),
+    }
+}
+
+/// `W{xs…}` under the binders of the wrapper `h` after its first `k` (`pm.rest_wrapped`): none where an argument isn't
+/// decided within its binder's bounds, or where a binder that is left has bounds that name another.
 fn rest_wrapped(h: u32, k: usize, xs: Vec<GArg>, w: u32, pre: &[Param], post: &[Param], ds: &mut Defs) -> Option<u32> {
     let i = h as usize;
     if i >= ds.g.len() {
@@ -1578,11 +1615,14 @@ fn rest_wrapped(h: u32, k: usize, xs: Vec<GArg>, w: u32, pre: &[Param], post: &[
         GNode::All(n, l, u, b) => (n.to_vec(), *l, *u, *b),
         _ => return types::gstore::put_g(&mut ds.g, GNode::App(w, gfix(pre, xs, post))),
     };
-    if !bounds_free(&ds.store, &ds.g, l, u) {
-        return None;
-    }
     if k > 0 {
+        if !arg_within(&xs, k, l, u, ds) {
+            return None;
+        }
         return rest_wrapped(b, k - 1, xs, w, pre, post, ds);
+    }
+    if closed_id(&ds.g, l).is_none() | closed_id(&ds.g, u).is_none() {
+        return None;
     }
     let left = binders(ds.g.len(), &ds.g, b);
     let v = types::gstore::put_g(&mut ds.g, GNode::BVar(left as u32))?;
@@ -1716,10 +1756,10 @@ fn open_struct(k: usize, args: &[Value], ds: &mut Defs) -> Outcome
     ensures defs { ds.new ≡ (pm.open_struct k args.now ds.old).1 }
 {
     ds.cache = new_cache();
-    let Some(hs) = g_handles(args, &mut ds.g) else {
+    let Some(xs) = gargs_of(args, &mut ds.g) else {
         return Outcome::Thrown(Exception::Refused(3021));
     };
-    let xs = ty_args(&hs);
+    types::templates::box_values(&mut ds.store, &mut ds.decls, &stage_values(args));
     let supers = head_supers();
     let r = apply_struct_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &ds.names, k, &xs);
     ds.cache = new_cache();
@@ -1852,9 +1892,16 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
             None => apply_all(h, args, ds),
         };
     };
-    let Some(ps) = stage_params(args) else {
+    if ambiguous_param(args) {
+        return Outcome::Thrown(Exception::Refused(3060));
+    }
+    if (args.len() > 0) && ((args.len() as u64) < binders(ds.g.len(), &ds.g, h)) {
+        return partial_struct(h, k, args, ds);
+    }
+    let Some(ps) = builtin_params(args) else {
         return open_struct(k, args, ds);
     };
+    types::templates::box_values(&mut ds.store, &mut ds.decls, &ps);
     let n = ds.g.len();
     let r = make_named(n, k, &ps, ds);
     ds.cache = new_cache();

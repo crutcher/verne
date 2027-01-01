@@ -22,8 +22,14 @@ struct CodeUnits{T,S<:AbstractString} <: DenseVector{T}
     CodeUnits(s::S) where {S<:AbstractString} = new{codeunit(s),S}(s)
 end
 
+#@ base/strings/basic.jl:793-793
+sizeof(s::CodeUnits{T}) where {T} = ncodeunits(s.s) * sizeof(T)
+
 #@ base/strings/basic.jl:794-794
 size(s::CodeUnits) = (ncodeunits(s.s),)
+
+#@ base/strings/basic.jl:795-795
+elsize(s::Type{<:CodeUnits{T}}) where {T} = sizeof(T)
 
 #@ base/strings/basic.jl:796-796
 @propagate_inbounds getindex(s::CodeUnits, i::Int) = codeunit(s.s, i)
@@ -36,6 +42,12 @@ checkbounds(::Type{Bool}, s::CodeUnits, i::Integer) = checkbounds(Bool, s.s, i)
 
 #@ base/strings/basic.jl:800-800
 dataids(s::CodeUnits) = dataids(s.s)
+
+#@ base/strings/basic.jl:805-805
+cconvert(::Type{Ptr{T}},    s::CodeUnits{T}) where {T} = cconvert(Ptr{T}, s.s)
+
+#@ base/strings/basic.jl:806-806
+cconvert(::Type{Ptr{Int8}}, s::CodeUnits{UInt8}) = cconvert(Ptr{Int8}, s.s)
 
 #@ base/strings/basic.jl:829-829
 codeunits(s::AbstractString) = CodeUnits(s)

@@ -46,6 +46,12 @@ function (:)(start::T, step::T, stop::T) where T<:IEEEFloat
     steprangelen_hp(T, start, step, 0, len, 1)
 end
 
+#@ base/twiceprecision.jl:438-438
+step(r::StepRangeLen{T,TwicePrecision{T},TwicePrecision{T}}) where {T<:AbstractFloat} = T(r.step)
+
+#@ base/twiceprecision.jl:439-439
+step(r::StepRangeLen{T,TwicePrecision{T},TwicePrecision{T}}) where {T} = T(r.step)
+
 #@ base/twiceprecision.jl:441-442
 range_start_step_length(a::Real, st::IEEEFloat, len::Integer) =
     range_start_step_length(promote(a, st)..., len)
@@ -91,12 +97,76 @@ function range_step_stop_length(step::IEEEFloat, stop::IEEEFloat, len::Integer)
     reverse(r)
 end
 
+#@ base/twiceprecision.jl:480-486
+function unsafe_getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, i::Integer) where T
+    # Very similar to _getindex_hiprec, but optimized to avoid a 2nd call to add12
+    u = oftype(r.offset, i) - r.offset
+    shift_hi, shift_lo = u*r.step.hi, u*r.step.lo
+    x_hi, x_lo = add12(r.ref.hi, shift_hi)
+    T(x_hi + (x_lo + (shift_lo + r.ref.lo)))
+end
+
+#@ base/twiceprecision.jl:497-533
+function getindex(r::StepRangeLen{T,<:TwicePrecision,<:TwicePrecision}, s::OrdinalRange{S}) where {T, S<:Integer}
+    @boundscheck checkbounds(r, s)
+    len = length(s)
+    L = typeof(len)
+    sstep = step_hp(s)
+    rstep = step_hp(r)
+    if S === Bool
+        #rstep *= one(sstep)
+        if len == 0
+            return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
+        elseif len == 1
+            if first(s)
+                return StepRangeLen{T}(first(r), rstep, oneunit(L), oneunit(L))
+            else
+                return StepRangeLen{T}(first(r), rstep, zero(L), oneunit(L))
+            end
+        else # len == 2
+            return StepRangeLen{T}(last(r), step(r), oneunit(L), oneunit(L))
+        end
+    else
+        soffset = round(L, (r.offset - first(s))/sstep + 1)
+        soffset = clamp(soffset, oneunit(L), len)
+        ioffset = L(first(s) + (soffset - oneunit(L)) * sstep)
+        if sstep == 1 || len < 2
+            newstep = rstep #* one(sstep)
+        else
+            newstep = rstep * sstep
+            newstep = twiceprecision(newstep, nbitslen(T, len, soffset))
+        end
+        soffset = max(oneunit(L), soffset)
+        if ioffset == r.offset
+            return StepRangeLen{T}(r.ref, newstep, len, soffset)
+        else
+            return StepRangeLen{T}(r.ref + (ioffset-r.offset)*rstep, newstep, len, soffset)
+        end
+    end
+end
+
 #@ base/twiceprecision.jl:541-541
 StepRangeLen{T,R,S,L}(r::StepRangeLen{T,R,S,L}) where {T<:AbstractFloat,R<:TwicePrecision,S<:TwicePrecision,L} = r
 
 #@ base/twiceprecision.jl:543-544
 StepRangeLen{T,R,S,L}(r::StepRangeLen) where {T<:AbstractFloat,R<:TwicePrecision,S<:TwicePrecision,L} =
     _convertSRL(StepRangeLen{T,R,S,L}, r)
+
+#@ base/twiceprecision.jl:546-547
+StepRangeLen{Float64}(r::StepRangeLen) =
+    _convertSRL(StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64},Int}, r)
+
+#@ base/twiceprecision.jl:548-549
+StepRangeLen{T}(r::StepRangeLen) where {T<:IEEEFloat} =
+    _convertSRL(StepRangeLen{T,Float64,Float64,Int}, r)
+
+#@ base/twiceprecision.jl:551-552
+StepRangeLen{Float64}(r::AbstractRange) =
+    _convertSRL(StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64},Int}, r)
+
+#@ base/twiceprecision.jl:553-554
+StepRangeLen{T}(r::AbstractRange) where {T<:IEEEFloat} =
+    _convertSRL(StepRangeLen{T,Float64,Float64,Int}, r)
 
 #@ base/twiceprecision.jl:560-562
 function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{<:Integer}) where {T,R,S,L}
@@ -124,6 +194,11 @@ function _convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{U}) where {
     return __convertSRL(StepRangeLen{T,R,S,L}, r)
 end
 
+#@ base/twiceprecision.jl:584-586
+function __convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::StepRangeLen{U}) where {T,R,S,L,U}
+    StepRangeLen{T,R,S,L}(R(r.ref), S(r.step), L(length(r)), L(r.offset))
+end
+
 #@ base/twiceprecision.jl:587-589
 function __convertSRL(::Type{StepRangeLen{T,R,S,L}}, r::AbstractRange{U}) where {T,R,S,L,U}
     StepRangeLen{T,R,S,L}(R(first(r)), S(step(r)), L(length(r)))
@@ -148,76 +223,3 @@ end
 
 #@ base/twiceprecision.jl:625-625
 sumpair(n::Integer) = iseven(n) ? (n+1, n>>1) : (n, (n+1)>>1)
-
-#@ base/twiceprecision.jl:647-668
-function range_start_stop_length(start::T, stop::T, len::Integer) where {T<:IEEEFloat}
-    len = len + 0 # promote with Int
-    len < 2 && return _linspace1(T, start, stop, len)
-    if start == stop
-        return steprangelen_hp(T, start, zero(T), 0, len, 1)
-    end
-    # Attempt to find exact rational approximations
-    _, start_d = rat(start)
-    _, stop_d = rat(stop)
-    if start_d != 0 && stop_d != 0
-        den = lcm_unchecked(start_d, stop_d)
-        m = maxintfloat(T, Int)
-        if den != 0 && abs(den*start) <= m && abs(den*stop) <= m
-            start_n = round(Int, den*start)
-            stop_n = round(Int, den*stop)
-            if T(start_n/den) == start && T(stop_n/den) == stop
-                return _linspace(T, start_n, stop_n, len, den)
-            end
-        end
-    end
-    _linspace(start, stop, len)
-end
-
-#@ base/twiceprecision.jl:670-713
-function _linspace(start::T, stop::T, len::Integer) where {T<:IEEEFloat}
-    len = len + 0 # promote with Int
-    (isfinite(start) && isfinite(stop)) || throw(ArgumentError("start and stop must be finite, got $start and $stop"))
-    # Find the index that returns the smallest-magnitude element
-    Δ, Δfac = stop-start, 1
-    if !isfinite(Δ)   # handle overflow for large endpoints
-        Δ, Δfac = stop/len - start/len, len
-    end
-    tmin = -(start/Δ)/Δfac            # t such that (1-t)*start + t*stop == 0
-    L = typeof(len)
-    lenn1 = len - oneunit(L)
-    imin = round(L, tmin*lenn1 + 1) # index approximately corresponding to t
-    if 1 < imin < len
-        # The smallest-magnitude element is in the interior
-        t = (imin - 1)/lenn1
-        ref = T((1-t)*start + t*stop)
-        step = imin-1 < len-imin ? (ref-start)/(imin-1) : (stop-ref)/(len-imin)
-    elseif imin <= 1
-        imin = oneunit(L)
-        ref = start
-        step = (Δ/(lenn1))*Δfac
-    else
-        imin = len
-        ref = stop
-        step = (Δ/(lenn1))*Δfac
-    end
-    if len == 2 && !isfinite(step)
-        # For very large endpoints where step overflows, exploit the
-        # split-representation to handle the overflow
-        return steprangelen_hp(T, start, (-start, stop), 0, len, oneunit(L))
-    end
-    # 2x calculations to get high precision endpoint matching while also
-    # preventing overflow in ref_hi+(i-offset)*step_hi
-    m, k = prevfloat(floatmax(T)), max(imin-1, len-imin)
-    step_hi_pre = clamp(step, max(-(m+ref)/k, (-m+ref)/k), min((m-ref)/k, (m+ref)/k))
-    nb = nbitslen(T, len, imin)
-    step_hi = truncbits(step_hi_pre, nb)
-    x1_hi, x1_lo = add12((1-imin)*step_hi, ref)
-    x2_hi, x2_lo = add12((len-imin)*step_hi, ref)
-    a, b = (start - x1_hi) - x1_lo, (stop - x2_hi) - x2_lo
-    step_lo = (b - a)/(len - 1)
-    ref_lo = a - (1 - imin)*step_lo
-    steprangelen_hp(T, (ref, ref_lo), (step_hi, step_lo), 0, len, imin)
-end
-
-#@ base/twiceprecision.jl:717-717
-_linspace(::Type{T}, start::Integer, stop::Integer, len::Integer) where {T<:IEEEFloat} = _linspace(T, start, stop, len, one(start))

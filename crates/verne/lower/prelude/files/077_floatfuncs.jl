@@ -136,6 +136,22 @@ function _round_sigdigits(x, r::RoundingMode, sigdigits::Integer, base)
     _round_digits(x, r, sigdigits-h, base)
 end
 
+#@ base/floatfuncs.jl:151-154
+function round(x::AbstractFloat, ::RoundingMode{:NearestTiesAway})
+    y = trunc(x)
+    ifelse(x==y,y,trunc(2*x-y))
+end
+
+#@ base/floatfuncs.jl:156-158
+function round(x::T, ::RoundingMode{:NearestTiesUp}) where {T <: AbstractFloat}
+    copysign(floor((x + (T(0.25) - eps(T(0.5)))) + (T(0.25) + eps(T(0.5)))), x)
+end
+
+#@ base/floatfuncs.jl:160-162
+function Base.round(x::AbstractFloat, ::typeof(RoundFromZero))
+    signbit(x) ? round(x, RoundDown) : round(x, RoundUp)
+end
+
 #@ base/floatfuncs.jl:230-237
 function isapprox(x::Number, y::Number;
                   atol::Number=zero(real(x)), rtol::Real=rtoldefault(x,y,atol),
@@ -281,30 +297,4 @@ end
 function two_mul(x::T, y::T) where {T<:Number}
     xy = x*y
     xy, fma(x, y, -xy)
-end
-
-#@ base/floatfuncs.jl:376-388
-@assume_effects :consistent @inline function two_mul(x::Float64, y::Float64)
-    if Core.Intrinsics.have_fma(Float64)
-        xy = x*y
-        return xy, fma_float(x, y, -xy)
-    end
-    # fma-free fallback; `fma_emulated` relies on this branch never calling `fma`
-    xhi, xlo = splitbits(x)
-    yhi, ylo = splitbits(y)
-    xy = x*y
-    ylohi, ylolo = splitbits(ylo)
-    xylo = xlo*ylohi - (((xy - xhi*yhi) - xlo*yhi) - xhi*ylo) + ylolo*xlo
-    return xy, xylo
-end
-
-#@ base/floatfuncs.jl:390-398
-@assume_effects :consistent @inline function two_mul(x::T, y::T) where T<:Union{Float16, Float32}
-    if Core.Intrinsics.have_fma(T)
-        xy = x*y
-        return xy, fma(x, y, -xy)
-    end
-    xy = widen(x)*y
-    Txy = T(xy)
-    return Txy, T(xy-Txy)
 end
