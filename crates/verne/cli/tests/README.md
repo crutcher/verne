@@ -19,7 +19,9 @@ that they had.
 
 `src/module_free_tests.rt` asks `never_binds` (#4386) about real programs: `y = 1; f(x::Int64) = (x + 1; x); println(f(y))`
 never binds Main's `+`, as its run shows too, and a program that binds it, hands a module on or enters a body that reads
-one is refused.
+one is refused. It asks `keeps_call` about programs that give `!=` a method: for `Int64`, which changes `1 != 1` and binds no
+name, and for a struct of their own, which doesn't. One more changes what `coalesce(missing, 1)` gives and gets a yes: the same
+method is picked, and what it calls in turn isn't asked.
 
 ## Running it
 
