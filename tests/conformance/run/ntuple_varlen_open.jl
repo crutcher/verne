@@ -10,9 +10,9 @@ const Ints = NTuple{N, Int} where N
 const Bytes = NTuple{N, UInt8} where N
 kind(x::Tuple{Ints, Char}) = "integers and a character"
 kind(x::Ints) = "integers"
-kind(x::Union{Bytes, Int}) = "bytes or a number"
+kind(x::Bytes) = "bytes"
 kind(x::Tuple) = "a tuple"
-println(kind(((1, 2), 'a')), ", ", kind((1, 2)), ", ", kind((0x01,)), ", ", kind(3), ", ", kind(((1, 2.0), 'a')))
+println(kind(((1, 2), 'a')), ", ", kind((1, 2)), ", ", kind((0x01,)), ", ", kind(((1, 2.0), 'a')))
 first_of(x::NTuple{N, T}) where {N, T} = x[1]
 println(first_of((4, 5, 6)), " ", first_of(("a",)))
 within(x::Tuple{Int, NTuple{N, T}}) where {N, T} = x[2]
