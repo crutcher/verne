@@ -71,7 +71,7 @@ times as large.) So many rounds are more than Verne's limit, and it would stop w
 
 For `d` from 2 on the quotient `n ÷ d` always fits, so nothing can go wrong. Julia 1.14.0-rc2 answers for 9223372036854775783 in 11 seconds.
 
-## The remainder of a power: right up to one number, wrong from the next
+## The remainder of a power: right up to one number, and above it not always
 
 ```julia
 function modpow(b, e, m)
@@ -91,10 +91,12 @@ end
 > **Proved:** for `Int64`s `b >= 0`, `e >= 0` and `m` from 1 to 3037000500, `modpow(b, e, m)` is the remainder of `b^e` by `m`.
 > 3961 steps are always enough.
 >
-> **Proved:** with the next `m` it is wrong. `modpow(3037000500, 2, 3037000501)` is -2746052118, and the remainder is 1.
+> **Proved:** with the next `m` it can be wrong: `modpow(3037000500, 2, 3037000501)` is -2746052118, and the remainder is 1.
 
 Both factors of `b * b` are below `m`, so the product fits as long as `(m - 1)^2` does. Base's `powermod` gives 1 here.
-`modpow(3, 200, 13)` is 9. For a negative `b` or `e` nothing is proved; in Julia, `modpow(-3, 1, 13)` is -3, and `powermod(-3, 1, 13)` is 10.
+`modpow(3, 200, 13)` is 9. Nothing is proved for any other `m`, or for a negative `b` or `e`. Above 3037000500 some calls are right, as
+`modpow(2, 10, 3037000501)`, which is 1024. In Julia, `modpow(2, 3, 0)` throws a `DivideError`, `modpow(2, 3, -5)` is 3 where `powermod`
+gives -2, and `modpow(-3, 1, 13)` is -3 where `powermod` gives 10.
 
 ## The check digit of card numbers
 
@@ -122,12 +124,12 @@ From the right, every second digit counts double, less 9 if that has two figures
 
 > **Proved:** for every `Int64` above 0, it returns whether the number's digits pass this check. 1261 steps are always enough.
 >
-> **Proved:** if a number passes, every number that differs from it in one digit is refused (if the other number is an `Int64` too).
+> **Proved:** if a number from 0 on passes, every `Int64` from 0 on that differs from it in one digit is refused.
 >
 > **Proved:** it returns `true` for 0 and for every negative number.
 
-So one mistyped digit is always noticed: `luhn(79927398713)` is `true`, and `luhn(79927398710)` is `false`. The last sentence is a
-mistake that no list of card numbers shows: `luhn(-5)` is `true`. Ask for `n > 0` first.
+So one mistyped digit in such a number is always noticed: `luhn(79927398713)` is `true`, and `luhn(79927398710)` is `false`. The
+last sentence is a mistake that no list of card numbers shows: `luhn(-5)` and `luhn(-6)` are both `true`. Ask for `n > 0` first.
 
 ## A number read backwards
 
@@ -230,7 +232,7 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 | `myclamp` | [`Clamp`](../../crates/verne/prelude_laws/lemmas/Clamp.antt) | 121 | `<`, `>` |
 | `sort3` | [`Sort3`](../../crates/verne/prelude_laws/lemmas/Sort3.antt) | 141 | `>` |
 
-`>` is run from Base's own source, where it is `y < x`. The other operators on whole numbers are Verne's own built-in ones. The three
-prime programs share 203 lines about divisors ([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)), and
+`>` is run from Base's own source, where it is `y < x`. The other operators on whole numbers, and `!`, are Verne's own
+built-in ones. The three prime programs share 203 lines about divisors ([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)), and
 `luhn` and `reversenumber` share 196 about digits ([`Digits`](../../crates/verne/prelude_laws/lemmas/Digits.antt)). Each file is checked in
 one to five seconds, once the files that it builds on have been.
