@@ -154,3 +154,15 @@ println(n[])
 Storing an element calls `convert` for the array's element type
 ([conversion](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/conversion-and-promotion.md#L105)). The [array literal](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/array.jl#L445)
 promises the compiler it has no side effects. The counter shows why that promise is too strong.
+
+**`x, x = 1, 2` leaves 2 in `x`.**
+*promised* · Exact · Verne agrees
+
+```julia
+x, x = 1, 2
+println(x)
+# 2
+```
+
+A name may stand twice on the left. The values are assigned to the variables one after another
+([destructuring](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/functions.md#L396)), so the last one stays.

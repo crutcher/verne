@@ -422,6 +422,68 @@ export function definedName(line: string, file: string): string | null {
   return null;
 }
 
+/** A top-level head in AnTT: a signature (`name :`, implicit binders allowed), a `data` or `record`, a named
+ * `unfolding` or `ruleset` list, or a `mod`. A clause (`name x = …`) is none. */
+const ANTT_HEAD = /^(?:(?:pub|abbrev|unfoldable|pattern|instance)\s+)*(?:(?:data|record)\s+([^\s(){}:;]+)(?=[\s:({]|$)|(?:unfolding|ruleset)\s+([^\s(){}:;=]+)\s*=|mod\s+([^\s;]+)|([^\s(){};"]+)\s*(?:\{(?:[^{}]|\{[^{}]*\})*\}\s*)*:(?=\s|$))/;
+const ANTT_MUTUAL = /^(?:(?:pub|abbrev|unfoldable)\s+)*mutual\s*(?:--.*)?$/;
+const RT_HEAD = /^(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|unsafe|async)\s+(?=(?:(?:unsafe|async)\s+)?fn\b))*(?:unsafe\s+(?=fn\b|trait\b))?(macro_rules!(?=\s*\w)|(?:fn|const|struct|enum|trait|type|mod)(?=\s)|static(?=\s)(?:\s+mut(?=\s))?)\s*([A-Za-z_]\w*)/;
+
+/** A file's lines with those of its block comments emptied. A comment counts where it starts a line; comments
+ * nest. */
+function uncommented(text: string, open: string, close: string): string[] {
+  let depth = 0;
+  return text.split("\n").map(line => {
+    if (depth === 0 && !line.trimStart().startsWith(open)) return line;
+    depth += line.split(open).length - line.split(close).length;
+    depth = Math.max(depth, 0);
+    return "";
+  });
+}
+
+/**
+ * The top-level names that a `.rt` or `.antt` file defines, each with the lines that define it. In `.rt`
+ * these are the items at the left margin, those under `#[cfg(…)]` left out; in `.antt` the heads at the left margin and those of a `mutual`
+ * block's members. What a `mod`, `impl` or `where` block holds is indented and left out. A module is kept
+ * as `mod NAME` and a macro as `NAME!`: each may share its name with an item.
+ */
+export function declarations(text: string, file: string): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const add = (name: string, i: number) => { if (name !== "_" && name !== "mod _") out.set(name, [...(out.get(name) ?? []), i + 1]); };
+  if (file.endsWith(".rt")) {
+    let cfg = false; // the item to come is under a `#[cfg(…)]`, which may have a twin under another
+    uncommented(text, "/*", "*/").forEach((line, i) => {
+      const attributes = line.match(/^(?:#\[[^\]]*\]\s*)*/)![0];
+      cfg ||= attributes.includes("#[cfg");
+      const item = line.slice(attributes.length);
+      if (item === "" || item.startsWith("//")) return;
+      const m = item.match(RT_HEAD);
+      if (m && !cfg) add(m[1] === "mod" ? `mod ${m[2]}` : m[1] === "macro_rules!" ? `${m[2]}!` : m[2]!, i);
+      cfg = false;
+    });
+    return out;
+  }
+  const lines = uncommented(text, "{-", "-}").map(l => (l.trimStart().startsWith("--") ? "" : l.trimEnd()));
+  let member: number | null = null; // in a `mutual` block, its members' indentation (0 until the first one)
+  lines.forEach((line, i) => {
+    if (line === "") return;
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0) member = ANTT_MUTUAL.test(line) ? 0 : null;
+    else if (member === 0) member = indent;
+    if (indent !== (member ?? 0)) return;
+    // A signature's implicit binders and its colon may open the lines below it.
+    let head = line.trim();
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j]!.trimStart();
+      if (next === "") continue;
+      if (lines[j]!.length - next.length <= indent || !/^(\{|:(\s|$))/.test(next)) break;
+      head += ` ${next}`;
+    }
+    const m = head.match(ANTT_HEAD);
+    if (m) add(m[3] !== undefined ? `mod ${m[3]}` : (m[1] ?? m[2] ?? m[4])!, i);
+  });
+  return out;
+}
+
 /**
  * Names whose definitions the batch removed, from a unified diff of `.rt` and `.antt` files: defined on a
  * removed line and on no added one (a definition that moved or changed its signature is re-added).
@@ -517,8 +579,8 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
  * merges cleanly and doesn't build (B97: #3170 and #3165 each added `va_call` to lower's `lib.rt`; Rattle
  * said "the name `va_call` is already taken" after a four-minute build, spill 116). For each name the
  * batch adds a top-level definition of (`definedName` on an unindented added line of a `.rt` or `.antt`
- * file), the file's top-level definitions of it at HEAD: two or more is a finding. Indented definitions
- * (a method in an `impl`, a constructor) are left out, as a name may repeat there.
+ * file), the file's top-level definitions of it at HEAD (`declarations`): two or more is a finding. Indented
+ * definitions (a method in an `impl`, a constructor) are left out, as a name may repeat there.
  */
 export function definedTwice(run: Runner, cwd: string, base: string): Finding[] {
   const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
@@ -534,10 +596,11 @@ export function definedTwice(run: Runner, cwd: string, base: string): Finding[] 
   for (const [f, names] of [...added].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const path = join(cwd, f);
     if (!existsSync(path)) continue;
-    const lines = readFileSync(path, "utf8").split("\n");
+    const declared = declarations(readFileSync(path, "utf8"), f);
     for (const n of [...names].sort()) {
-      const at = lines.flatMap((l, i) => (!/^\s/.test(l) && definedName(l, f) === n ? [i + 1] : []));
-      if (at.length > 1) out.push({ check: "defined twice", detail: `\`${n}\`: ${f}:${at.join(",")}` });
+      for (const at of [declared.get(n), declared.get(`${n}!`)]) {
+        if (at && at.length > 1) out.push({ check: "defined twice", detail: `\`${n}\`: ${f}:${at.join(",")}` });
+      }
     }
   }
   return out;
