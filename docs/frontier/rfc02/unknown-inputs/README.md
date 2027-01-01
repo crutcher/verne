@@ -1,5 +1,15 @@
 # From lowered Julia to a checked computation
 
+> **43 declarations in 13 modules don't check against today's definition (1 January 2027)**, for two reasons.
+>
+> - Since `9fc2b5fb54` (29 December) a call of a method with a `where` leaves a new type variable on the heap: `Reverse` and `Reversal`, `LotBest`,
+>   `LotArgmaxProof`, `LotExtremaProof`, `LotMinimumProof`, `LotPairProof`. The values are as before; the theorems say "the heap as before".
+> - Since `9685218258` (31 December) the definition stops where Julia has two answers for a NaN, and the proofs have to show that there is none:
+>   `BaseSqrt`, `LotAtan`, `LotDegrees`, `LotDistance`, `LotExponent`, `LotHypotProof`.
+>
+> Every other module holds. For these thirteen "proved" below and in [lot](lot) means: for the definition before those commits.
+> `bun ../check-folders.ts unknown-inputs` says whether this note is still needed.
+
 Start with a Julia method and input types. The values are unknown. The definition
 of Julia in [../definition](../definition) runs up to a test, a heap operation or
 a loop head. `flatten.ts` asks AnTT for these stops, follows the branches and

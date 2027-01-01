@@ -8,6 +8,9 @@
 | trained on | 9 of 27: seven loops that read, and two that write |
 | shared: the call also runs through a held-out loop | 0 of 3 |
 
+> **Against the definition of 1 January 2027 the held-out result is the same, 2 of 31, and of the 27 it was trained on 7 have a proof, not 9.** `findfirst(p, A)` is one of the two that
+> lost it. The definition makes a new type variable in some calls since 29 December. [results.tsv](results.tsv) has the run of 28 December, so `run.sh` ends with that difference.
+
 The two are:
 
 | Call | Loop in `base/abstractarray.jl` | What is proved, for every length below 2^63 and all words |

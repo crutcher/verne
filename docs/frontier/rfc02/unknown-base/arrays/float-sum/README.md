@@ -49,7 +49,8 @@ For the height taken from the length it depends on the length:
 
 ## The tie to Julia's code
 
-- **`Execute.runs`: the definition's own answer.** It starts at the call `sum(A)` in an [image](image.jl) of Julia's code. For every length below 2^63 and all bits, `NaN` and infinities included, it ends with the sum in the order of the source, and with the heap as before. That order is `ordered`, the same function as for [`Int64`](../blocks).
+- **`Execute.runs`: the definition's own answer.** It starts at the call `sum(A)` in an [image](image.jl) of Julia's code. For every length below 2^63 and all bits, `NaN` and infinities included, it ends with the sum in the order of the source, and with the heap as before and one new type variable in it (no value of the program has it). That order is `ordered`, the same function as for [`Int64`](../blocks).
+- **`Same.same_sum`: one NaN or another.** The theorems about orders and bounds use the library's addition, which has one NaN for all. The definition's gives an operand's own, as Julia does. In the order of the source the two sums have the same bits, or both are a NaN.
 - **`Member.member`: this order is an allowed one.**
 - **`Execute.compare`:** under `Guard`, the definition's answer and any other allowed one are at most twice the bound apart.
 
@@ -92,7 +93,7 @@ docs/frontier/rfc02/unknown-base/arrays/float-sum/run.sh --mistakes
 docs/frontier/rfc02/unknown-base/arrays/float-sum/run.sh --native      # measures this machine, too
 ```
 
-3,641 declarations are admitted, without holes. `--mistakes` has AnTT refuse five: 1,022 in place of 1,023 for a full block; 2^54 in place of 2^53; an order that takes one number twice; that the two answers above are equal; and blocks of 1,025.
+3,845 declarations are admitted, without holes. `--mistakes` has AnTT refuse five: 1,022 in place of 1,023 for a full block; 2^54 in place of 2^53; an order that takes one number twice; that the two answers above are equal; and blocks of 1,025.
 
 | File | What it has |
 |---|---|

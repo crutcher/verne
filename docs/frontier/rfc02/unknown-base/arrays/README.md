@@ -47,7 +47,7 @@ From length 16 on, `sum(A)` doesn't go from the left to the right. Julia cuts th
 
 With 1,025 ones the parts have 513 and 512 words. They give −511 and −510, and the difference is −1. Both columns are what Julia gives and what the theorems give.
 
-**The theorem for any `f` and `op`** is `Whole.correct` in [Whole.antt](blocks/Whole.antt). For every length below 2^63 and all words, `mapreduce(f, op, A)` ends with this answer, and with the heap as before:
+**The theorem for any `f` and `op`** is `Whole.correct` in [Whole.antt](blocks/Whole.antt). For every length below 2^63 and all words, `mapreduce(f, op, A)` ends with this answer, and with the heap as before and one new type variable in it (`opened` in [Interval.antt](blocks/Interval.antt); the definition makes one when it opens a method's `where`, and no value of the program has it):
 
 - from length 2 to 15, `op` from the left to the right, on `f` of each word;
 - from 16 on, the same within a part of at most 1,024 words. A longer part is cut in the middle, and the answer is `op` of the left half's and the right half's. When the number of words is odd, the left half has one more.
@@ -227,7 +227,7 @@ The 29 calls in the three draws of loops have ten loop bodies between them, coun
 `_mapreduce` in `base/reduce.jl` uses one loop below length 16, and another algorithm from 16 on. Eight of the functions in the three draws of loops go through it.
 
 - **Which way it goes, for all eight:** `minimum`, `maximum`, `reduce(+, A)`, `prod`, `lcm`, `extrema`, `sum` and `mapreduce(identity, +, A)`. For every length from 2 to 2^63 − 1 and all words, the run comes to the question after a fixed number of moves, takes the one side below 16 and the other from 16 on, and the whole state there is known.
-- **The whole answer, for four, at the lengths 0 to 15:** `reduce(+, A)`, `sum` and `mapreduce` end with the sum modulo 2^64, and `prod` with the product, for all words and with the heap as before. There is no induction in it: a script lists the 16 lengths, and AnTT runs each on open words.
+- **The whole answer, for four, at the lengths 0 to 15:** `reduce(+, A)`, `sum` and `mapreduce` end with the sum modulo 2^64, and `prod` with the product, for all words and with the heap as before and one new type variable in it. There is no induction in it: a script lists the 16 lengths, and AnTT runs each on open words.
 - **From 16 on `sum(A)` has [its answer](#suma-at-every-length), and the other seven have none.** For `minimum`, `maximum`, `lcm` and `extrema` nothing is proved below 16 either.
 
 [write.ts](switch/write.ts) writes the proofs, on top of [Split.antt](switch/Split.antt), and [switch/run.sh](switch/run.sh) does it all.

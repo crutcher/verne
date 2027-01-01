@@ -30,7 +30,7 @@ for follow in 0 1; do
     EXPORT_PATHS=$follow timeout -k 2 600 "${julia[@]}" "$work/definition/tools/export.jl" --batch example.jl src
     if [[ $follow == 0 ]]; then
         if generate "$guard" guarded > "$work/stop" 2>&1; then exit 1; fi
-        grep -F 'missing method in image' "$work/stop"
+        grep -E 'missing method in image|old method not ruled out' "$work/stop"
     else
         generate "$guard" guarded
         grep -q '^plain .*thrown ' src/Candidate.antt

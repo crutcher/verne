@@ -60,6 +60,7 @@ library
 for f in Probes FoldProbes StoreProbes; do check "src/$f.antt" > "$dir/probes.log" 2>&1 || { tail "$dir/probes.log"; exit 1; }; done
 for i in "${ids[@]}"; do
   normal src/Probes.antt "profile$i" > "pr$i"
+  normal src/Probes.antt "opened$i" > "op$i"
   if ! grep -q address "pr$i"; then normal src/Probes.antt "straight$i" > "st$i"; fi
 done
 bun "$arrays/seek.ts" "$dir/draw.tsv" build "${ids[@]}"

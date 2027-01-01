@@ -1,5 +1,11 @@
 # Calls that give back a new vector
 
+> **Not proved for today's definition (1 January 2027).** Everything below holds for the definition before `9fc2b5fb54` (29 December). Since then the
+> definition makes a new type variable each time a method with a `where` is called, so the objects that a call makes have other numbers, and it enters a
+> method in another way. 60 declarations wait for a port, in 13 modules. They stand behind every row of the table but `reverse(A)`. No case is known
+> in which a length or a word of a result became wrong; "left behind" now has the type variables too.
+> `bun ../../check-folders.ts new-arrays` says whether this note is still needed.
+
 **What was found:** six calls of `Base` that make a new `Vector{Int64}` have a theorem for every length and all contents. It says which word stands where, that the result is new, and that the rest of the heap is as before.
 
 | Call | Length of the result | Its word at `i` | Left behind |

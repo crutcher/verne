@@ -23,7 +23,7 @@ function ask()
             from openbase.Vector use Data, raw
             from openbase.Whole use ordered
             from openbase.Sum use id
-            from openbase.Step use add
+            from openbase.Same use julias
             use openbase.Choice as C
 
             abbrev spread : Data
@@ -42,14 +42,14 @@ function ask()
             end
             for (words, a) in asked, call in (n == 0 ? (sum,) : (sum, a -> reduce(+, a)))
                 total += 1
-                println(io, "pub trial$total : ordered id add $n $words ≡ $(Int128(bits(call(copy(a)))))\ntrial$total = refl")
+                println(io, "pub trial$total : ordered id julias $n $words ≡ $(Int128(bits(call(copy(a)))))\ntrial$total = refl")
             end
         end
         a = zeros(66)
         a[3], a[4], a[35] = 0x1p54, 1.0, -0x1p54
         for call in (sum, a -> reduce(+, a))
             total += 1
-            println(io, "pub trial$total : ordered id add 66 C.far ≡ $(Int128(bits(call(a))))\ntrial$total = refl")
+            println(io, "pub trial$total : ordered id julias 66 C.far ≡ $(Int128(bits(call(a))))\ntrial$total = refl")
         end
     end
     println("$total calls in Julia at -O1, at lengths from 0 to 2,049")

@@ -16,7 +16,7 @@ from julia.State use State, Ending
 from julia.Lists use join
 from openbase.Trace use Mark, trace
 from openbase.Vector use Data, word, begin, pair
-from openbase.Cuts use run
+from openbase.Cuts use run, variables
 use openbase.Batch1 as L
 `;
 
@@ -44,6 +44,9 @@ start${id} n a ${inputs} = ${start}
 abbrev pub profile${id} : List (ℕ × Mark)
 profile${id} = join (${run(0)}) (join (${run(4)}) (${run(1)}))
 
+abbrev pub opened${id} : List ℕ
+opened${id} = [ ${[0,4,1].map(n => `variables (run 600 (start${id} ${n} (λ _. 7) ${probe})).heap`).join(", ")} ]
+
 abbrev pub straight${id} : ${types}Option Ending
 straight${id} n a ${inputs} = (run L.fuel${id} (start${id} n a ${inputs})).over
 `;
@@ -52,6 +55,13 @@ straight${id} n a ${inputs} = (run L.fuel${id} (start${id} n a ${inputs})).over
 if (mode==="probe") {
   writeFileSync("src/Probes.antt",preamble+ids.map(probe).join(""));
   process.exit(0);
+}
+
+// How many type variables the call leaves, one for each method with a `where` that it calls: for 0, 4 and 1 elements
+function opens(id:string) {
+  const counts = [...readFileSync("op"+id,"utf8").matchAll(/\d+/g)].map(m => +m[0]);
+  if (counts.length!==3) throw Error("type variables "+counts);
+  return counts;
 }
 
 type Mark = { time:number, tag:string, arg:number, value:number };
@@ -101,6 +111,9 @@ function header(id:string) {
 function generate(id:string) {
   const {formals,start} = args(id);
   const ps = paths(id);
+  const open = opens(id);
+  // an answer `returns s ...`, from the state with those variables
+  const ending = (i:number, x:string) => x.replace(/^(\w+(?:\.\w+)?) s\b/, (_,f) => f+" "+"(variable ".repeat(open[i])+"s"+")".repeat(open[i]));
   const path = ps.find(p => p.some(m => m.tag==="address"));
   const fuel = 30 + Math.max(...ps.map(p=>p.at(-1)!.time));
   let source = `mod _ (n : ℕ) (a : Data)${formals} where
@@ -112,7 +125,8 @@ function generate(id:string) {
   }
   let proof = "refl";
   if (!path) {
-    def("answer","Answer",header(id));
+    if (new Set(open).size!==1) throw Error("a type variable on some paths");
+    def("answer","Answer",ending(0,header(id)));
   } else {
     const address = path.findIndex(m => m.tag==="address");
     const at = path[address], next = path[address+1];
@@ -130,14 +144,15 @@ function generate(id:string) {
     const x = next.arg===2 ? "x" : "y";
     def("index","ℕ",ix);
     def("fits","Bool","ltb (offset index) n");
-    def("hit","Answer",store ? `changed s (offset index) (word ${x})` :
-        (result.arg===55 ? "wrong s" : "returns s")+" (word (a (offset index)))");
-    def("miss","Answer",local ? "no_index s" : fail.arg===16 ? "returns s (word y)" :
-        fail.arg===12 ? "returns s (bool false)" : "outside s index");
+    def("hit","Answer",ending(ps.indexOf(path),store ? `changed s (offset index) (word ${x})` :
+        (result.arg===55 ? "wrong s" : "returns s")+" (word (a (offset index)))"));
+    // With an early test the known input 0 ends there. A miss after it is taken to leave what a hit leaves; AnTT decides.
+    def("miss","Answer",ending(pre ? ps.indexOf(path) : 0,local ? "no_index s" : fail.arg===16 ? "returns s (word y)" :
+        fail.arg===12 ? "returns s (bool false)" : "outside s index"));
     if (pre) {
       def("early","Bool","ltb (lifted 64 n) (lifted 64 index)");
       def("later","Answer","cond fits hit miss");
-      def("answer","Answer","cond early (returns s unit) later");
+      def("answer","Answer","cond early ("+ending(0,"returns s unit")+") later");
     } else def("answer","Answer","cond "+(local ? "(Local.equal n 1)" : "fits")+" hit miss");
     def("cut","State",`run ${first.time} s`);
     const atCut = local ? "Local.force" : "force";
@@ -156,7 +171,7 @@ function generate(id:string) {
             (ap (final ${fuel-at.time-2}) (${lemma}) ∙ refl)`;
     proof = `skip s ${left} ${first.time} answer\n      `;
     if (pre) {
-      proof += `(split cut ${left} ${first.arg} early (returns s unit) later refl (λ _. refl)
+      proof += `(split cut ${left} ${first.arg} early (${ending(0,"returns s unit")}) later refl (λ _. refl)
         (λ _. skip side ${rem} ${inside.time-first.time} later
           (split check ${rem} ${inside.arg} fits hit miss refl
             (λ h. ${pass}) (λ _. refl))))`;
@@ -176,7 +191,7 @@ function generate(id:string) {
     ["std.Path","ap refl ◌≡◌ ◌∙◌"], ["julia.State","State"], ["julia.Rows","int bool unit"],
     ["julia.Bits","lifted"], ["openbase.Vector","Data word raw begin pair"],
     ["openbase.Access","offset"],
-    ["openbase.Cuts","Answer final run returns changed outside wrong no_index force skip split again fetch replace"]
+    ["openbase.Cuts","Answer final run returns variable changed outside wrong no_index force skip split again fetch replace"]
   ]);
   let imports = "";
   for (const [mod,list] of uses) {

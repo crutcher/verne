@@ -42,7 +42,7 @@ An example where it matters, with 66 numbers: 1, 2^-54 and −1, at places 3, 4 
 
 - the machine code has a run that ends with `v`,
 - **every** run of it that ends, ends with `v`,
-- the definition's run of `f(a, t) = sum(a) > t`, with the statements of rc1, ends with `v` and leaves the heap as it was.
+- the definition's run of `f(a, t) = sum(a) > t`, with the statements of rc1, ends with `v` and leaves the heap as it was, but for one new type variable that no value of the program has. Its sum may be another NaN than the library's; no number is below a NaN, so `v` is the same.
 
 ## What you have to trust
 
