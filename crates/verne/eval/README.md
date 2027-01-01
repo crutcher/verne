@@ -795,6 +795,20 @@ of `specs/AddressLaws.antt`: `Rattle.eval.specs.Lemmas.Regions`. Platform's and 
 | `cells-apart` | Under any binding that keeps `RoundTrip`, two cells' ranges don't overlap. |
 | `guess-first`, `guess-far`, `offset-past` | Three small runs, computed. |
 
+## Exported lemmas (`lemmas/AddressHost.antt`, #4000)
+
+Addresses numbered by asking, beside any binding to which a cell's number means nothing (`PassRelation`'s `Host`):
+`Rattle.eval.specs.Lemmas.AddressHost`. The command line's binding is one (cli's `proofs/CommandHost.antt`), so `Passes` speaks of
+a statement's run in the binary, from the states that it asks for (`command_line-held` there).
+
+| Name | Says |
+|---|---|
+| `regions_by`, `address-by`, `resolve-by` | With the cells in the list renamed, a renamed cell has the same address, and an integer points into the renamed cell. |
+| `numbered` | A `Host` with the list of regions for its addresses is a `Host` again. |
+| `numbered-held`, `inside-ask` | A state holds no number that a process hasn't (`Held`) if every cell in its list is the process's, and an ask about such a cell keeps that. |
+| `address-kept` | Under it, an address asked after a dead cell is the same without that cell (one program, computed). |
+| `Arranged`, `rearranged` | Two bindings that differ only in how their states are arranged give the same run, by univalence. |
+
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
 The order-only binding can't tell a run's versions from the run's versions renamed:
