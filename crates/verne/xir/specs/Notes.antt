@@ -1,0 +1,128 @@
+-- Julia's annotations, kept as claims that nobody has proved (#3913): `@assume_effects`, `@inbounds`,
+-- `@boundscheck` and `@propagate_inbounds`, each a note on the body that it speaks of. Noted.antt puts them
+-- beside the code.
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.ir.specs use CodeInfo
+
+-- What `@assume_effects` claims: rc2's `Base.EffectsOverride`, field by field, in its order.
+pub record Effects : Type 0 where
+  pub consistent : Bool
+  pub effect_free : Bool
+  pub nothrow : Bool
+  pub terminates_globally : Bool
+  pub terminates_locally : Bool
+  pub notaskstate : Bool
+  pub inaccessiblememonly : Bool
+  pub noub : Bool
+  pub noub_if_noinbounds : Bool
+  pub consistent_overlay : Bool
+  pub nortcall : Bool
+
+-- An annotation's claim.
+pub data Claim : Type 0 where
+  -- `@assume_effects`, and Base's `@_total_meta` and the like: these effects.
+  assumes : Effects → Claim
+  -- `@inbounds`: no bounds check that it drops would fail. Those are the `@boundscheck`s in it and in a function
+  -- that it calls directly, if the call is inlined; further down only through `@propagate_inbounds`.
+  inbounds : Claim
+  -- `@boundscheck`: these are bounds checks, which a caller's `@inbounds` may leave out.
+  boundscheck : Claim
+  -- Base's `@_boundscheck`: whether bounds are checked here, `true` in a run of Verne's.
+  boundscheck_flag : Claim
+  -- `@propagate_inbounds`: a caller's `@inbounds` reaches into this body.
+  propagate_inbounds : Claim
+
+-- Which of the methods made from one definition a note speaks of. Lowering makes one for each number of
+-- defaults given, and with keywords also the body's own and a sorter for each of those. One of them has the
+-- body as written; a default value is evaluated by the ones that lack its argument.
+pub data Methods : Type 0 where
+  -- All of them: a claim on the definition, or a hint among its body's statements.
+  every : Methods
+  -- The one with the body as written: with `keywords` the body's own, else the one that takes all `n`
+  -- positional arguments.
+  written : (keywords : Bool) → (n : ℕ) → Methods
+  -- The ones called without positional argument `i` (from 0), which evaluate its default value.
+  lacking : (i : ℕ) → Methods
+  -- The ones that evaluate the keywords' default values: all but the body's own that take `n` positional
+  -- arguments.
+  defaulting : (n : ℕ) → Methods
+
+-- Whose code a note speaks of.
+pub data Owner : Type 0 where
+  -- The statement's own.
+  top : Owner
+  -- These of the methods made from the definition at a byte, their `site`.
+  methods : (at : ℕ) → Methods → Owner
+  -- The closure that a generator makes of its body, and the one that it makes of its condition, each by its
+  -- first variable's byte. Lowering makes neither yet, so no body has such a note.
+  generator : (at : ℕ) → Owner
+  filter : (at : ℕ) → Owner
+
+-- A note: whose code it speaks of, whether of the whole body or only of the code that the annotation is
+-- around (never of a function inside of it), where the annotation is in the source, and its claim.
+pub record Note : Type 0 where
+  pub owner : Owner
+  pub whole : Bool
+  pub start : ℕ
+  pub stop : ℕ
+  pub claim : Claim
+
+-- ---- A method's place among its definition's
+
+-- Whether a slot is the function's own in lowering's names: `#self#`, a method's or a keyword body's, or a
+-- keyword sorter's.
+abbrev pub self_name : List ℕ → Bool
+self_name x = same_bytes x (bytes "#self#") || same_bytes x (bytes "#kwself#")
+
+-- How many of `n` arguments come after the last such name among them; `g` if there is none.
+abbrev pub after_self : (g n : ℕ) → List (List ℕ) → ℕ
+after_self g n [] = g
+after_self g n (x ∷ rest) = cond (self_name x && leb 1 n) (after_self (n - 1) (n - 1) rest) (after_self g (n - 1) rest)
+
+-- How many positional arguments a method takes: a keyword body has the keywords before its function, and a
+-- sorter has `Core.kwcall` and the keywords' `NamedTuple`.
+abbrev pub positional : CodeInfo → ℕ
+positional c = after_self (CodeInfo.nargs c - 1) (CodeInfo.nargs c) (CodeInfo.slotnames c)
+
+-- Whether it's a keyword sorter, by its callee's name.
+abbrev pub is_sorter : List (List ℕ) → Bool
+is_sorter [] = false
+is_sorter (x ∷ rest) = same_bytes x (bytes "#kwcall_self#")
+
+-- Whether it's a keyword body: arguments before its function, and no sorter.
+abbrev pub is_kw_body : CodeInfo → Bool
+is_kw_body c = not (eqb (positional c) (CodeInfo.nargs c - 1)) && not (is_sorter (CodeInfo.slotnames c))
+
+-- Whether a note on these methods speaks of the one that takes `n` positional arguments, `body` whether it's
+-- a keyword body.
+abbrev pub among : Methods → (body : Bool) → (n : ℕ) → Bool
+among every body n = true
+among (written keywords m) body n = cond keywords body (not body) && eqb n m
+among (lacking i) body n = not body && leb n i
+among (defaulting m) body n = not body && eqb n m
+
+abbrev pub at_site : ℕ → Option ℕ → Bool
+at_site a (some b) = eqb a b
+at_site a none = false
+
+abbrev pub no_site : Option ℕ → Bool
+no_site none = true
+no_site (some a) = false
+
+-- Whether `o` is a body's owner.
+abbrev pub owns : Owner → CodeInfo → Bool
+owns top c = no_site (CodeInfo.site c)
+owns (methods at ms) c = at_site at (CodeInfo.site c) && among ms (is_kw_body c) (positional c)
+owns (generator at) c = false
+owns (filter at) c = false
+
+-- A body's notes out of its statement's, in the same order.
+abbrev pub notes_at : CodeInfo → List Note → List Note
+notes_at c [] = []
+notes_at c (n ∷ rest) = cond (owns (Note.owner n) c) (n ∷ notes_at c rest) (notes_at c rest)

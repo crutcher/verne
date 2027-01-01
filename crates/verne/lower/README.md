@@ -85,7 +85,7 @@ An alias for another known shortcut uses that shortcut. An unknown origin stops 
 with R102. Only imports that the statement runner can install count. This pass skips quotes. It does not follow includes or expand user macros.
 
 Base's annotation macros (#2077, `annot_of`) add no form either. They only hint to the compiler, so
-desugaring drops them:
+desugaring drops them (what four of them say is [kept beside the code](#notes-3913)):
 - `@inline` and `@noinline` keep the expression they annotate (a definition, any other expression, or
   `function f end`), as 1.14's JuliaLowering `annotate_meta` does.
 - `@inbounds x` is `x`: Verne always checks bounds, so it differs only where Julia's answer is
@@ -106,6 +106,39 @@ Some cases stay the macro call and are refused:
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
 - in `Main`, a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which
   `Main` doesn't see.
+
+### Notes (#3913)
+
+`@assume_effects`, `@inbounds`, `@boundscheck` and `@propagate_inbounds` say what a proof about a body has to show.
+`notes_of(e)` (`src/notes.rt`) reads these claims from an expanded statement as `xir`'s `Note`s, unproved, and
+`lower_noted` is `lower` with them beside the code: with the notes dropped it is `lower` (`erase-lower_noted`,
+`erase-noted_bodies`), and the code beside them is what a run gets (`codes-noted_bodies`). No run reads one.
+
+- **Whose code.** Of the methods made from one definition, a note is on those that run the code it stands in:
+
+  | Where the annotation is | Which methods have its note |
+  |---|---|
+  | around the definition, or a hint that is a statement of its body | all |
+  | deeper in the body, or in the declared return type | the one with the body as written: the keyword body, or without keywords the one with every argument |
+  | a positional argument's default value | those that lack the argument |
+  | a keyword's default value | the method and the sorter with every positional argument |
+  | a parameter's type, `where`'s bounds, a generator's iterators | none: the code around them |
+  | a generator's or comprehension's body, or its condition | none: each is a closure of its own |
+
+  A typed comprehension `T[body for x in xs]` with no condition is a loop, so its body is the code around it. Lowering
+  makes no closure for a generator yet, so no body has the notes that name one.
+- **Whole or part.** An annotated definition, or a hint alone, speaks of the whole body. Around an expression it is a
+  part, given by its bytes. A part never covers a definition or a closure inside it, which is a method of its own.
+- **Settings, not names.** `:total`, `:foldable` and `:removable` are read as the settings they set; `!` negates
+  one, in the call's order, and a setting that ends unset claims nothing. Base's hints are read by what they set:
+  `@_foldable_meta` sets `:notaskstate` and `:inaccessiblememonly` beside `:foldable`'s. In `Main` they are
+  `false` and give no note.
+- **No note** for `@inline`, `@noinline`, `@constprop`, `@nospecialize`, `@specialize` and `@nospecializeinfer`:
+  they ask for a way to compile and claim nothing that could be false, so the notes are exactly what is to be proved.
+- **Not read:** what is quoted, but for what `$` puts in it, a macro's definition, or a macro that lowering doesn't expand (`@eval`).
+  A module's statements are lowered, and noted, one by one.
+
+A part is a span of the source: `CodeInfo` doesn't say which statements came from it.
 
 `@atomic` on a field (#3307, `atomic_of`) is rc2's `make_atomic(order, ex)` (expr.jl:1456-1490):
 `@atomic a.x` is `getproperty(a, :x, :sequentially_consistent)`, `@atomic a.x = v` is
@@ -827,6 +860,20 @@ first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`
 dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
+## Exported lemmas (`lemmas/ValidRun.antt`, `ValidBase.antt`, #4391)
+
+What a program computes is valid (eval's `ValidP`): no value in it carries a primitive builtin type's declaration
+(`own` in eval's `Valid.antt`: `Bool`, the integers, the floats, `Char`) without that type's form.
+
+| Name | Says |
+|---|---|
+| `base-sound` (`ValidBase`) | **`base_process`, where every program starts, is `Sound`:** its globals, heap and declarations are valid, and so are the literals of its method bodies. |
+| `program-valid` (`ValidBase`) | **A program from there**, through a host whose replies are valid, up to its end or the first file it loads. |
+| `run_one-valid`, `run-valid`, `until-valid` (`ValidRun`) | One statement, a whole program, and one up to a load, from any `Sound` process. |
+| `HostFits`, `kept-fits`, `bound-fits` | The premise on the host; one of a foreign binding alone, and one beside an environment binding, meet it if the foreign binding does. |
+| `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
+| `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
+
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
 ADR 0008 makes closure names Exact: `f = x -> x; println(f)` prints `#1` on rc1, as a file and under
@@ -932,7 +979,7 @@ says:
 
 | Julia emits | Verne emits | Why | Decided |
 |---|---|---|---|
-| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
+| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)); what the effects' and bounds' macros claim is a note beside the code ([Notes](#notes-3913)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
 | `@boundscheck blk` as a block the compiler may skip when it inlines under a caller's `@inbounds` | `blk`, always run; `Base.@_boundscheck` is `true` | no fixed reading matches Julia's inlining choices. Running the check is always safe: it can only turn undefined behaviour into a `BoundsError` | the maintainer's answer B, #2077 |
 | a docstring's `Docs.docm` call, when `Docs` is loaded | the documented expression, its text dropped, as Core's `ignoredoc` does before `Docs` loads | Verne stores no docs. Only a program that uses the docstring's value, a `Docs.Binding`, sees it | #2076 |
 
@@ -1181,7 +1228,8 @@ proving them doesn't prove the crate again (#3266).
   1.14 reads it, and `ir`'s `well_formed` accepts the code. `proofs/Args.antt` proves the operands are
   arguments (`type_ops-args`, `sup_operand-arg`, `new_fields-args`, and `all_args-is_arg`: renumbering
   keeps it). `proofs/Operands.antt` proves it of every statement, over every tree (#2035: `lower-args`,
-  `body-args`, by induction on the fuel in `cmp-args`). `proofs/Slots.antt` proves every slot is in range
+  `body-args`, by induction on the fuel in `cmp-args`), and that every literal is a valid value (#4391:
+  `lower-literals`, `body-literals`). `proofs/Slots.antt` proves every slot is in range
   (`lower-slots`, `body-slots`; by induction in `cmp-slots`), given the resolved tree's slots below its
   bindings' (`slots_in`), which `resolve` gives but no proof states yet. `proofs/Ends.antt` proves the code ends with a
   terminator (`lower-ends`, `body-ends`): the `return` `lower_build` ends it with. `proofs/Labels.antt` proves every

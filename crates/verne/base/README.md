@@ -138,7 +138,9 @@ tombstones exactly (`Wf` doesn't track it).
   four for tuples (#378: the first element skipped, a shorter second tuple not checked, a clone
   dropping an element, and a false lemma on lengths). Recursion over a tuple's elements (`same`,
   `clone`, `drop`, `show_value`) ends by `size` (`proofs/Values.antt`). `==`'s laws (symmetric and
-  transitive) are proved by mutual induction in `proofs/Impls.antt`.
+  transitive, `proofs/Impls.antt`) are proved by mutual induction in
+  [`lemmas/Identical.antt`](lemmas/Identical.antt), exported as `Rattle.base.specs.Lemmas.Identical`,
+  with reflexivity, for eval's partitions (#4337).
 - **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `base` runs each `Int64`
   builtin through [`driver`](driver) on edge words and shift counts (small, around 64, negative),
   against Julia's `Int64` ([`tools/julia/difftest/base.jl`](../../../tools/julia/difftest/base.jl)), with

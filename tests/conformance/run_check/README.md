@@ -88,8 +88,8 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   world ages compare. A program that prints its world ages shows their ranks (1, 2, 2, 3). The cli's binding
   stays the echoing one; the order-only binding is the tests' alone.
 - **A pointer's integer is the binding's** (#3380 K2; [`src/pointers.rt`](src/pointers.rt)): a program that
-  casts a pointer into a cell to `UInt` and back runs from Base's process by the machine through the refusing
-  binding (the stock digits) and the moving one (`eval::foreign::Moving`, the stock digits moved up by 2^40):
+  casts a pointer into a cell to `UInt` and back runs from Base's process by the machine through the moving
+  binding (`eval::foreign::Moving`) by 0 (the digits of the regions in the order asked, #4000) and by 2^40:
   it prints another integer under each, and loads through the pointer it gets back under both.
   It also retypes the pointer and moves it by bytes (`add_ptr`, `sub_ptr`), and `run/ptr_null.jl` compares Base's
   `C_NULL` (the prelude's, #3380 K3): neither asks the binding anything.
