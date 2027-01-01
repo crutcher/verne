@@ -41,3 +41,8 @@ revargs() = ()
 revargs(x, r...) = (revargs(r...)..., x)
 
 reverse(t::Tuple) = revargs(t...)
+
+# ---- arrays (#2061)
+
+#@ base/tuple.jl:35-35
+__safe_getindex(@nospecialize(t::Tuple), i::Int) = (@_nothrow_noub_meta; getfield(t, i, false))

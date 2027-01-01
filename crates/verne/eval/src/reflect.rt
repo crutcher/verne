@@ -2644,6 +2644,96 @@ fn apply_type_type(vs: &[Value], ds: &mut Defs) -> Outcome
     Outcome::Ok(base::values::stage_type(k as u32, shown))
 }
 
+/// The declaration number of `Vararg`'s and `Vararg{T}`'s values (`rf.VARARG_DECL`, #2061): no declaration
+/// has it, so that what Verne doesn't know of these values is refused.
+pub const VARARG_DECL: u32 = 4294967294;
+
+/// `Vararg`, or `Vararg{T}` or `Vararg{T, N}` (`rf.vararg_value`): a `Core.TypeofVararg`, its fields in a tuple.
+pub fn vararg_value(vs: &[Value]) -> Value
+    ensures { result ≡ rf.vararg_value vs.now }
+{
+    Value::Instance(VARARG_DECL, Box::new(b"Core.TypeofVararg".to_vec()), Box::new(Value::Tuple(vs.to_vec())))
+}
+
+/// What such a value holds (`rf.vararg_of`), if `v` is one.
+fn vararg_of(v: &Value) -> Option<&[Value]>
+    ensures { result ≡ rf.vararg_of v.now }
+{
+    match v {
+        Value::Instance(d, _, x) => {
+            if *d != VARARG_DECL {
+                return None;
+            }
+            match &**x {
+                Value::Tuple(vs) => Some(vs.as_slice()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a value is a type or a variable, which a tuple may have as its element (`rf.type_like`).
+fn type_like(v: &Value) -> bool
+    ensures { result ≡ rf.type_like v.now }
+{
+    match v {
+        Value::Type(_, _) => true,
+        _ => false,
+    }
+}
+
+/// `Core.apply_type(Vararg, T)` and `(Vararg, T, N)` for a count `N` (`rf.apply_vararg`).
+fn apply_vararg(held: &[Value], args: &[Value]) -> Outcome
+    ensures { result ≡ rf.apply_vararg held.now args.now }
+{
+    if (held.len() > 0) | (args.len() == 0) | (args.len() > 2) {
+        return Outcome::Thrown(Exception::Refused(3015));
+    }
+    if !type_like(&args[0]) {
+        return Outcome::Thrown(Exception::Refused(3015));
+    }
+    if args.len() == 2 {
+        match &args[1] {
+            Value::Int(n) => if *n > VARARG_MOST { return Outcome::Thrown(Exception::Refused(3015)); },
+            _ => return Outcome::Thrown(Exception::Refused(3015)),
+        }
+    }
+    Outcome::Ok(vararg_value(args))
+}
+
+/// The largest count of a `Vararg{T, N}` that is written out (`rf.VARARG_MOST`).
+pub const VARARG_MOST: u64 = 64;
+
+/// A tuple type's parameters with a `Vararg` at the end (`rf.spread`): the elements, a count's written out,
+/// and the rest's type, in front of nothing else. None where none is one, or one is not at the end.
+fn spread(args: &[Value]) -> Option<(Vec<Value>, Vec<Value>)>
+    ensures { result ≡ rf.spread args.now }
+{
+    let Some((last, front)) = args.split_last() else { return None };
+    let Some(vs) = vararg_of(last) else { return None };
+    for v in front {
+        if !type_like(v) {
+            return None;
+        }
+    }
+    let mut xs: Vec<Value> = front.to_vec();
+    let mut rest: Vec<Value> = Vec::new();
+    if vs.len() == 0 {
+        rest.push(base::values::stage_type(crate::process::ANY_HANDLE, b"Any".to_vec()));
+    } else if vs.len() == 1 {
+        rest.push(vs[0].clone());
+    } else {
+        let Value::Int(n) = &vs[1] else { return None };
+        let mut i: u64 = 0;
+        while i < *n {
+            xs.push(vs[0].clone());
+            i += 1;
+        }
+    }
+    Some((xs, rest))
+}
+
 /// `Core.apply_type(H, T…)` (`rf.apply_type_d`, #655, #739): `Type{T}`; `Union{T…}`, in normal form,
 /// and `Tuple{T…}`; over a parameter with a variable in it, `params::apply_open` (#1236); a declared type
 /// name's wrapper, `params::apply_param`; any other application isn't supported yet.
@@ -2654,12 +2744,32 @@ pub fn apply_type_d(vs: &[Value], ds: &mut Defs) -> Outcome
     let (t, args) = match vs.split_first() {
         Some((Value::Type(TyRef::TyA(t), _), args)) => (*t, args),
         Some((Value::Type(TyRef::TyG(h, _, _), _), args)) => return crate::params::apply_param(*h, args, ds),
+        Some((v, args)) => return match vararg_of(v) {
+            Some(held) => apply_vararg(held, args),
+            None => Outcome::Thrown(Exception::Unsupported),
+        },
         _ => return Outcome::Thrown(Exception::Unsupported),
     };
+    if t == COUNT as u32 + 1 {
+        if let Some((xs, rest)) = spread(args) {
+            return match (define::type_handles(&xs), define::type_handles(&rest)) {
+                (Some(hs), Some(rs)) => {
+                    let tail = match rs.split_first() {
+                        Some((r, _)) => Some(*r),
+                        None => None,
+                    };
+                    let k = tuple_of(&mut ds.store, &hs, tail);
+                    ds.cache = new_cache();
+                    shown_type(ds, k)
+                }
+                _ => crate::params::apply_open(t, &xs, &rest, ds),
+            };
+        }
+    }
     let hs = match define::type_handles(args) {
         Some(hs) => hs,
         // A parameter with a variable in it (#1236): the open store's application.
-        None => return crate::params::apply_open(t, args, ds),
+        None => return crate::params::apply_open(t, args, &[], ds),
     };
     if t == ANYTYPE {
         return apply_type_type(args, ds);
