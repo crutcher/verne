@@ -57,6 +57,11 @@ end
 #@ base/genericmemory.jl:195-195
 isassigned(a::GenericMemoryRef) = memoryref_isassigned(a, default_access_order(a), @_boundscheck)
 
+#@ base/genericmemory.jl:198-214 signature
+function unsafe_copyto!(dest::MemoryRef{T}, src::MemoryRef{T}, n) where {T}
+    Core._unheld_body()
+end
+
 #@ base/genericmemory.jl:216-221
 function unsafe_copyto!(dest::GenericMemoryRef, src::GenericMemoryRef, n)
     n == 0 && return dest
@@ -128,6 +133,11 @@ similar(a::GenericMemory{kind,<:Any,AS}, T::Type) where {kind,AS} =
 similar(a::GenericMemory, m::Int) =
     typeof(a)(undef, m)
 
+#@ base/genericmemory.jl:283-290 signature
+function fill!(a::Union{Memory{UInt8}, Memory{Int8}}, x::Integer)
+    Core._unheld_body()
+end
+
 #@ base/genericmemory.jl:294-294
 convert(::Type{T}, a::AbstractArray) where {T<:Memory} = a isa T ? a : T(a)::T
 
@@ -198,6 +208,11 @@ function setindex!(A::Memory{T}, X::Memory{T}, c::Colon) where T
         unsafe_copyto!(A, 1, X, 1, lI)
     end
     return A
+end
+
+#@ base/genericmemory.jl:367-376 signature
+function cmp(a::Memory{UInt8}, b::Memory{UInt8})
+    Core._unheld_body()
 end
 
 #@ base/genericmemory.jl:416-420

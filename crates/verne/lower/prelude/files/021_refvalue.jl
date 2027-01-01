@@ -33,6 +33,11 @@ function unsafe_convert(P::Union{Type{Ptr{T}},Type{Ptr{Cvoid}}}, b::RefValue{T})
     return p
 end
 
+#@ base/refvalue.jl:55-57
+function unsafe_convert(::Type{Ptr{Any}}, b::RefValue{Any})::Ptr{Any}
+    return pointer_from_objref(b)
+end
+
 #@ base/refvalue.jl:59-59
 getindex(b::RefValue) = b.x
 

@@ -3,7 +3,9 @@
  * How much of Base's own source Verne takes, file by file (#4424): every top-level statement of the reference
  * Julia's `base/`, in the order in which Base loads them (`tools/julia/base_statements.jl`), run as Base's after
  * the small prelude and the statements before it (`lower_driver_unproved`'s `base`). A statement that Verne
- * refuses is left out, with its reason, and the next ones go on without it.
+ * refuses is left out, with its reason, and the next ones go on without it. Of a method whose body it refuses, the
+ * signature goes in alone (#2061), with a body that refuses the call (`tools/julia/base_signatures.jl`): dispatch weighs
+ * it as the reference does, and the answer in the list is `signature`.
  *
  *     bun tools/typescript/src/base_files.ts [OPTIONS] [FILE.jl...]
  *
@@ -16,7 +18,8 @@
  * `bazel build //crates/verne/lower/driver:lower_driver_unproved`.
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
 import { cratePath } from "../lib/crate_dirs.ts";
@@ -42,7 +45,12 @@ const STOPS: [RegExp, string][] = [
 ];
 
 export type Statement = { file: string; from: number; to: number; module: string; kind: string; names: string; methods: number; not: string; needs: string; at: number; made: string };
-export type Answer = Statement & { text: string; answer: string };
+export type Answer = Statement & { text: string; answer: string; signature?: string };
+
+/** The kinds of statements that may define one method, whose signature can go in alone. */
+const METHODS = new Set(["function", "=", "made", "@inline", "@noinline", "@propagate_inbounds", "@constprop", "@assume_effects"]);
+/** A refusal of a name that isn't there yet: one that another signature may bind. */
+const UNBOUND = /Unbound|UndefVar/;
 
 /** A line of `base_statements.jl`'s. */
 export function statement(line: string): Statement {
@@ -60,8 +68,8 @@ export function reason(answer: string): string {
   return answer.replace(/^thrown /, "");
 }
 
-function julia(script: string): string {
-  const r = spawnSync(join(ROOT, "tools/shell/julia_probe.sh"), [script], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
+function julia(...script: string[]): string {
+  const r = spawnSync(join(ROOT, "tools/shell/julia_probe.sh"), script, { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new Error(r.stderr);
   return r.stdout;
 }
@@ -76,6 +84,17 @@ function ask(driver: string, texts: string[]): string[] {
   const r = spawnSync(driver, [], { input, encoding: "utf8", maxBuffer: 1 << 28 });
   if (r.status !== 0) throw new Error(`${driver}: ${r.status} ${r.signal} ${r.stderr.slice(0, 400)}`);
   return r.stdout.trimEnd().split("\n");
+}
+
+/** The signature of each text that defines one method, with the body that refuses; empty for any other. */
+function signatures(texts: string[]): string[] {
+  const dir = mkdtempSync(join(tmpdir(), "base-files-"));
+  try {
+    writeFileSync(join(dir, "texts"), texts.map((t) => Buffer.from(t, "utf8").toString("hex") + "\n").join(""));
+    return julia("tools/julia/base_signatures.jl", join(dir, "texts")).split("\n").slice(0, texts.length).map((h) => Buffer.from(h, "hex").toString("utf8"));
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 }
 
 function main(argv: string[]): number {
@@ -112,12 +131,34 @@ function main(argv: string[]): number {
     else todo.push(a);
   }
   const first = own.filter((p) => !p.path.includes("/Sys/")).map((p) => Buffer.from(p.bytes).toString("utf8"));
-  const got = ask(driver, [...first, ...todo.map((t) => (t.needs === "" ? "" : t.needs + "\n") + t.text)]);
-  first.forEach((_, i) => { if (got[i] !== "ok") throw new Error(`the prelude itself: ${own[i]!.path}: ${got[i]}`); });
-  todo.forEach((t, i) => (t.answer = got[first.length + i]!));
+  const run = (texts: string[]): string[] => {
+    const got = ask(driver, [...first, ...todo.map((t, i) => (t.needs === "" ? "" : t.needs + "\n") + texts[i]!)]);
+    first.forEach((_, i) => { if (got[i] !== "ok") throw new Error(`the prelude itself: ${own[i]!.path}: ${got[i]}`); });
+    return got.slice(first.length);
+  };
+  // The bodies first; then the signature in place of each that was refused, but for one that lacks a name, which a
+  // signature may bind; then the signature of each of those that is still refused.
+  const sigs = signatures(todo.map((t) => (METHODS.has(t.kind) ? t.text : "")));
+  const texts = todo.map((t) => t.text);
+  let got = run(texts);
+  todo.forEach((t, i) => (t.answer = got[i]!));
+  const taken = new Set<number>();
+  for (const late of [false, true]) {
+    todo.forEach((t, i) => {
+      if (got[i] === "ok" || taken.has(i) || sigs[i] === "" || (!late && UNBOUND.test(got[i]!))) return;
+      texts[i] = sigs[i]! + "\n";
+      taken.add(i);
+    });
+    got = run(texts);
+  }
+  todo.forEach((t, i) => {
+    if (got[i] !== "ok") return;
+    if (taken.has(i)) t.signature = texts[i];
+    else t.answer = "ok";
+  });
   table(out);
   if (reasons) ranking(out);
-  if (list !== "") writeFileSync(list, out.map((a) => [`${a.file}:${a.from}-${a.to}`, a.module, a.kind, a.names, a.methods, a.answer].join("\t")).join("\n") + "\n");
+  if (list !== "") writeFileSync(list, out.map((a) => [`${a.file}:${a.from}-${a.to}`, a.module, a.kind, a.names, a.methods, a.signature === undefined ? a.answer : `signature ${a.answer}`].join("\t")).join("\n") + "\n");
   if (write) blocksOut(dir, out);
   return 0;
 }
@@ -157,9 +198,9 @@ function blocksOut(dir: string, out: Answer[]): void {
     if (text !== "") writeFileSync(join(ROOT, dir, `${String(++k).padStart(3, "0")}_${cur.replace(/\.jl$/, "").replace(/\W/g, "_")}.jl`), head + text);
     text = "";
   };
-  for (const a of out.filter((x) => x.answer === "ok")) {
+  for (const a of out.filter((x) => x.answer === "ok" || x.signature !== undefined)) {
     const made = a.kind === "made" ? ` made ${a.at}${a.module === "" ? "" : ` in ${a.module}`}` : "";
-    const block = `\n#@ base/${a.file}:${a.from}-${a.to}${made}\n${a.text}`;
+    const block = `\n#@ base/${a.file}:${a.from}-${a.to}${made}${a.signature === undefined ? "" : " signature"}\n${a.signature ?? a.text}`;
     if (a.file !== cur || Buffer.byteLength(head + text + block) > MAX_FILE_BYTES) { close(); cur = a.file; }
     text += block;
     end++;

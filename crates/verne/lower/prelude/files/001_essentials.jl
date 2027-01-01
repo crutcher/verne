@@ -19,6 +19,14 @@ abstract type AbstractSet{T} end
 #@ base/essentials.jl:40-40
 abstract type AbstractDict{K,V} end
 
+#@ base/essentials.jl:188-188 signature
+_nameof(m::Module) = Core._unheld_body()
+
+#@ base/essentials.jl:190-193 signature
+function _is_internal(__module__)
+    Core._unheld_body()
+end
+
 #@ base/essentials.jl:396-396
 default_access_order(::GenericMemory{:atomic}) = :monotonic
 
@@ -30,6 +38,9 @@ default_access_order(::GenericMemoryRef{:atomic}) = :monotonic
 
 #@ base/essentials.jl:406-406
 getindex(A::GenericMemoryRef) = memoryrefget(A, default_access_order(A), @_boundscheck)
+
+#@ base/essentials.jl:419-419 signature
+nameof(m::Module) = Core._unheld_body()
 
 #@ base/essentials.jl:471-471
 function convert end
@@ -73,6 +84,11 @@ function rename_unionall(@nospecialize(u))
     body = UnionAll(var, rename_unionall(u.body))
     nv = TypeVar(var.name, var.lb, var.ub)
     return UnionAll(nv, body{nv})
+end
+
+#@ base/essentials.jl:585-587 signature
+function widen_diagonal(@nospecialize(t), troot::UnionAll)
+    Core._unheld_body()
 end
 
 #@ base/essentials.jl:589-591
@@ -153,6 +169,12 @@ unsafe_convert(::Type{T}, x::T) where {T<:Ptr} = x  # to resolve ambiguity with 
 #@ base/essentials.jl:744-744
 unsafe_convert(::Type{P}, x::Ptr) where {P<:Ptr} = convert(P, x)
 
+#@ base/essentials.jl:745-745 signature
+unsafe_convert(::Type{Ptr{UInt8}}, s::String) = Core._unheld_body()
+
+#@ base/essentials.jl:746-746 signature
+unsafe_convert(::Type{Ptr{Int8}}, s::String) = Core._unheld_body()
+
 #@ base/essentials.jl:751-751
 function _reinterpret end
 
@@ -183,8 +205,19 @@ function setindex!(A::Array{Any}, @nospecialize(x), i::Int)
     return A
 end
 
+#@ base/essentials.jl:1085-1090
+function setindex!(A::Memory{Any}, @nospecialize(x), i::Int)
+    @_noub_if_noinbounds_meta
+    (@_boundscheck) && checkbounds(A, i)
+    memoryrefset!(memoryrefnew(A, i, false), x, :not_atomic, false)
+    return A
+end
+
 #@ base/essentials.jl:1091-1091
 setindex!(A::MemoryRef{T}, x) where {T} = (memoryrefset!(A, convert(T, x), :not_atomic, @_boundscheck); A)
+
+#@ base/essentials.jl:1092-1092
+setindex!(A::MemoryRef{Any}, @nospecialize(x)) = (memoryrefset!(A, x, :not_atomic, @_boundscheck); A)
 
 #@ base/essentials.jl:1149-1149
 function isassigned end
@@ -229,6 +262,24 @@ values(itr) = itr
 
 #@ base/essentials.jl:1297-1297
 const C_NULL = bitcast(Ptr{Cvoid}, 0)
+
+#@ base/essentials.jl:1298-1298 signature
+has_typevar(@nospecialize(t), v::TypeVar) = Core._unheld_body()
+
+#@ base/essentials.jl:1342-1360 signature
+function _defaultctor_typeinfo(@nospecialize(ty::Type))
+    Core._unheld_body()
+end
+
+#@ base/essentials.jl:1362-1371 signature
+function _is_all_underscore(s::Symbol)
+    Core._unheld_body()
+end
+
+#@ base/essentials.jl:1376-1521 signature
+function _defaultctors(@nospecialize(ty), functionloc)
+    Core._unheld_body()
+end
 
 #@ base/essentials.jl:1551-1551
 function popfirst! end

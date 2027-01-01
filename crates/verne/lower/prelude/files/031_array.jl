@@ -72,6 +72,14 @@ function _iterator_upper_bound(itr)
     throw(nothing)
 end
 
+#@ base/array.jl:833-853 signature
+function collect(itr::Generator)
+    Core._unheld_body()
+end
+
+#@ base/array.jl:855-856 signature
+_collect(c, itr, ::EltypeUnknown, isz::SizeUnknown) = Core._unheld_body()
+
 #@ base/array.jl:875-879
 function collect_to_with_first!(dest::AbstractArray, v1, itr, st)
     i1 = first(LinearIndices(dest))
@@ -214,6 +222,10 @@ function _setindex!(A::Array{T}, x::T, i1::Int, i2::Int, I::Int...) where {T}
     return A
 end
 
+#@ base/array.jl:1055-1056
+__safe_setindex!(A::Vector{Any}, @nospecialize(x), i::Int) = (@inline; @_nothrow_noub_meta;
+    memoryrefset!(memoryrefnew(A.ref, i, false), x, :not_atomic, false); return A)
+
 #@ base/array.jl:1063-1075
 function setindex!(A::Array, X::AbstractArray, I::AbstractVector{Int})
     @_propagate_inbounds_meta
@@ -267,39 +279,3 @@ end
 
 #@ base/array.jl:1114-1114
 array_new_memory(mem::Memory, newlen::Int) = typeof(mem)(undef, newlen) # when implemented, this should attempt to first expand mem
-
-#@ base/array.jl:1116-1149
-function _growbeg_internal!(a::Vector, delta::Int, len::Int)
-    @_terminates_locally_meta
-    ref = a.ref
-    mem = ref.mem
-    offset = memoryrefoffset(ref)
-    newlen = checked_add(len, delta)
-    memlen = length(mem)
-    if offset < 1 || offset - 1 > memlen || len > memlen - (offset - 1)
-        throw(ConcurrencyViolationError("Vector has invalid state. Don't modify internal fields incorrectly, or resize without correct locks"))
-    end
-    # since we will allocate the array in the middle of the memory we need at least 2*delta extra space
-    # the +1 is because I didn't want to have an off by 1 error.
-    newmemlen = max(overallocation(len), checked_add(len, checked_mul(2, delta), 1))
-    newoffset = div(newmemlen - newlen, 2) + 1
-    # If there is extra data after the end of the array we can use that space so long as there is enough
-    # space at the end that there won't be quadratic behavior with a mix of growth from both ends.
-    # Specifically, we want to ensure that we will only do this operation once before
-    # increasing the size of the array, and that we leave enough space at both the beginning and the end.
-    if newlen < memlen && newoffset < memlen - newlen
-        newoffset = div(memlen - newlen, 2) + 1
-        newmem = mem
-        unsafe_copyto!(newmem, newoffset + delta, mem, offset, len)
-        for j in offset:min(newoffset + delta, offset + len)-1
-            @inbounds unsetindex!(mem, j)
-        end
-    else
-        newmem = array_new_memory(mem, newmemlen)
-        unsafe_copyto!(newmem, newoffset + delta, mem, offset, len)
-    end
-    if ref !== a.ref
-        throw(ConcurrencyViolationError("Vector can not be resized concurrently"))
-    end
-    setfield!(a, :ref, @inbounds memoryref(newmem, newoffset))
-end

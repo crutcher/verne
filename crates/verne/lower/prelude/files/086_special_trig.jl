@@ -1,225 +1,350 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/special/trig.jl:1395-1397
-_cosc(x::ComplexF64) =
-    fastabs(x) < 0.14 ? x*evalpoly(x^2, (-3.289868133696453, 3.2469697011334144, -1.1445109447325053, 0.2091827825412384, -0.023460810354558236, 0.001781145516372852)) :
-    isinf_real(x) ? zero(x) : _cosc_generic(x)
-
-#@ base/special/trig.jl:1398-1400
-_cosc(x::ComplexF32) =
-    fastabs(x) < 0.26f0 ? x*evalpoly(x^2, (-3.289868f0, 3.2469697f0, -1.144511f0, 0.20918278f0)) :
-    isinf_real(x) ? zero(x) : _cosc_generic(x)
-
-#@ base/special/trig.jl:1401-1401
-_cosc(x::Float16) = Float16(_cosc(Float32(x)))
-
-#@ base/special/trig.jl:1402-1402
-_cosc(x::ComplexF16) = ComplexF16(_cosc(ComplexF32(x)))
-
-#@ base/special/trig.jl:1404-1433 made 1417 in Math
-sec(z::Number) = inv(cos(z))
-
-#@ base/special/trig.jl:1404-1433 made 1424 in Math
-sech(z::Number) = inv(cosh(z))
-
-#@ base/special/trig.jl:1404-1433 made 1431 in Math
-secd(z::Number) = inv(cosd(z))
-
-#@ base/special/trig.jl:1404-1433 made 1417 in Math
-csc(z::Number) = inv(sin(z))
-
-#@ base/special/trig.jl:1404-1433 made 1424 in Math
-csch(z::Number) = inv(sinh(z))
-
-#@ base/special/trig.jl:1404-1433 made 1431 in Math
-cscd(z::Number) = inv(sind(z))
-
-#@ base/special/trig.jl:1404-1433 made 1417 in Math
-cot(z::Number) = inv(tan(z))
-
-#@ base/special/trig.jl:1404-1433 made 1424 in Math
-coth(z::Number) = inv(tanh(z))
-
-#@ base/special/trig.jl:1404-1433 made 1431 in Math
-cotd(z::Number) = inv(tand(z))
-
-#@ base/special/trig.jl:1435-1452 made 1445 in Math
-asec(y::Number) = acos(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1450 in Math
-asech(y::Number) = acosh(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1445 in Math
-acsc(y::Number) = asin(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1450 in Math
-acsch(y::Number) = asinh(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1445 in Math
-acot(y::Number) = atan(inv(y))
-
-#@ base/special/trig.jl:1435-1452 made 1450 in Math
-acoth(y::Number) = atanh(inv(y))
-
-#@ base/special/trig.jl:1456-1469
-function deg2rad_ext(x::Float64)
-    m = 0.017453292519943295
-    m_hi = 0.01745329238474369
-    m_lo = 1.3519960527851425e-10
-
-    u = 134217729.0*x # 0x1p27 + 1
-    x_hi = u-(u-x)
-    x_lo = x-x_hi
-
-    y_hi = m*x
-    y_lo = x_hi * m_lo + (x_lo* m_hi + ((x_hi*m_hi-y_hi) + x_lo*m_lo))
-
-    DoubleFloat64(y_hi,y_lo)
+#@ base/special/trig.jl:752-754
+@inline function cospi_kernel_wide(x::Float64)
+    _cospi_kernel_f64(x)
 end
 
-#@ base/special/trig.jl:1470-1470
-deg2rad_ext(x::Float32) = DoubleFloat32(deg2rad(Float64(x)))
-
-#@ base/special/trig.jl:1471-1471
-deg2rad_ext(x::Real) = deg2rad(x) # Fallback
-
-#@ base/special/trig.jl:1473-1502
-function sind(x::Real)
-    if isinf(x)
-        return throw_finite_domainerror(:sind, x)
-    elseif isnan(x)
-        return x
-    end
-
-    rx = copysign(float(rem(x,360)),x)
-    arx = abs(rx)
-
-    if rx == zero(rx)
-        return rx
-    elseif arx < oftype(rx,45)
-        return sin_kernel(deg2rad_ext(rx))
-    elseif arx <= oftype(rx,135)
-        y = deg2rad_ext(oftype(rx,90) - arx)
-        return copysign(cos_kernel(y),rx)
-    elseif arx == oftype(rx,180)
-        return copysign(zero(rx),rx)
-    elseif arx < oftype(rx,225)
-        y = deg2rad_ext((oftype(rx,180) - arx)*sign(rx))
-        return sin_kernel(y)
-    elseif arx <= oftype(rx,315)
-        y = deg2rad_ext(oftype(rx,270) - arx)
-        return -copysign(cos_kernel(y),rx)
-    else
-        y = deg2rad_ext(rx - copysign(oftype(rx,360),rx))
-        return sin_kernel(y)
-    end
+#@ base/special/trig.jl:755-757
+@inline function cospi_kernel(x::Float32)
+    _cospi_kernel_f32(x)
 end
 
-#@ base/special/trig.jl:1504-1528
-function cosd(x::Real)
-    if isinf(x)
-        return throw_finite_domainerror(:cosd, x)
-    elseif isnan(x)
-        return x
-    end
+#@ base/special/trig.jl:758-762
+@inline function cospi_kernel_wide(x::Float32)
+    x = Float64(x)
+    return evalpoly(x*x, (1.0, -4.934802200541122, 4.058712123568637,
+                          -1.3352624040152927, 0.23531426791507182, -0.02550710082498761))
+end
 
-    rx = abs(float(rem(x,360)))
+#@ base/special/trig.jl:763-765
+@inline function cospi_kernel(x::Float16)
+    Float16(cospi_kernel_wide(x))
+end
 
-    if rx <= oftype(rx,45)
-        return cos_kernel(deg2rad_ext(rx))
-    elseif rx < oftype(rx,135)
-        y = deg2rad_ext(oftype(rx,90) - rx)
-        return sin_kernel(y)
-    elseif rx <= oftype(rx,225)
-        y = deg2rad_ext(oftype(rx,180) - rx)
-        return -cos_kernel(y)
-    elseif rx < oftype(rx,315)
-        y = deg2rad_ext(rx - oftype(rx,270))
-        return sin_kernel(y)
+#@ base/special/trig.jl:766-769
+@inline function cospi_kernel_wide(x::Float16)
+    x = Float32(x)
+    return evalpoly(x*x, (1.0f0, -4.934802f0, 4.058712f0, -1.3352624f0, 0.23531426f0, -0.0255071f0))
+end
+
+#@ base/special/trig.jl:771-783
+function _cospi_kernel(x::AbstractFloat, sch)
+    x² = x * x
+    c₀ = sch.c₀
+    (c₂, c₂_lo) = sch.c₂
+    rest = sch.rest
+    c₂ = -c₂
+    c₂_lo = -c₂_lo
+    r = evalpoly(x², rest) * x²
+    a_x² = c₂ * x²
+    a_x²_lo = muladd(c₂_lo, x², muladd(c₂, x², -a_x²))
+    w = c₀ - a_x²
+    w + muladd(x², r, ((c₀ - w) - a_x²) - a_x²_lo)
+end
+
+#@ base/special/trig.jl:785-795
+function _sinpi_kernel(x::AbstractFloat, sch)
+    x² = x * x
+    (c₁, c₁_lo) = sch.c₁
+    (c₃, rest...) = sch.rest
+    if rest === ()
+        r = typeof(x)(0)
     else
-        y = deg2rad_ext(oftype(rx,360) - rx)
-        return cos_kernel(y)
+        r = evalpoly(x², rest)
+    end
+    muladd(c₁, x, x * muladd(c₃, x², muladd(x² * x², r, c₁_lo)))
+end
+
+#@ base/special/trig.jl:895-906
+const _cospi_kernel_polynomial_f64 = (;
+    c₀ = Float64(1),
+    c₂ = (-4.934802200544679, -2.6451348079795815e-16),
+    rest = (
+        4.058712126416749,
+        -1.3352627688519947,
+        0.2353306301924776,
+        -0.025806885661227713,
+        0.0019294656071154924,
+        -0.00010356606727649327,
+    ),
+)
+
+#@ base/special/trig.jl:907-918
+const _sinpi_kernel_polynomial_f64 = (;
+    c₁ = (3.141592653589793, 1.2267151843884804e-16),
+    rest = (
+        -5.16771278004997,
+        2.550164039877393,
+        -0.5992645293247603,
+        0.082145886770189,
+        -0.007370434116378644,
+        0.000466329949762989,
+        -2.1925990105975317e-5,
+    ),
+)
+
+#@ base/special/trig.jl:934-957
+function sinpi(_x::T) where T<:IEEEFloat
+    x = abs(_x)
+    if !isfinite(x)
+        isnan(x) && return x
+        return throw_finite_domainerror(:sinpi, x)
+    end
+    # For large x, answers are all 1 or zero.
+    x >= maxintfloat(T) && return copysign(zero(T), _x)
+
+    # reduce to interval [0, 0.5]
+    n = round(2*x)
+    rx = float(muladd(T(-.5), n, x))
+    n = Int64(n) & 3
+    if n==0
+        res = sinpi_kernel(rx)
+    elseif n==1
+        res = cospi_kernel(rx)
+    elseif n==2
+        res = zero(T)-sinpi_kernel(rx)
+    else
+        res = zero(T)-cospi_kernel(rx)
+    end
+    return ifelse(signbit(_x), -res, res)
+end
+
+#@ base/special/trig.jl:968-990
+function cospi(x::T) where T<:IEEEFloat
+    x = abs(x)
+    if !isfinite(x)
+        isnan(x) && return x
+        return throw_finite_domainerror(:cospi, x)
+    end
+    # For large x, answers are all 1 or zero.
+    x >= maxintfloat(T) && return one(T)
+
+    # reduce to interval [0, 0.5]
+    n = round(2*x)
+    rx = float(muladd(T(-.5), n, x))
+    n = Int64(n) & 3
+    if n==0
+        return cospi_kernel(rx)
+    elseif n==1
+        return zero(T)-sinpi_kernel(rx)
+    elseif n==2
+        return zero(T)-cospi_kernel(rx)
+    else
+        return sinpi_kernel(rx)
     end
 end
 
-#@ base/special/trig.jl:1530-1530
-tand(x::Real) = sind(x) / cosd(x)
-
-#@ base/special/trig.jl:1543-1543
-sincosd(x) = (sind(x), cosd(x))
-
-#@ base/special/trig.jl:1547-1547
-sincosd(::Missing) = (missing, missing)
-
-#@ base/special/trig.jl:1549-1566 made 1563 in Math
-sind(x) = sin(deg2rad.(x))
-
-#@ base/special/trig.jl:1549-1566 made 1563 in Math
-cosd(x) = cos(deg2rad.(x))
-
-#@ base/special/trig.jl:1549-1566 made 1563 in Math
-tand(x) = tan(deg2rad.(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-asind(x) = rad2deg.(asin(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-acosd(x) = rad2deg.(acos(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-asecd(x) = rad2deg.(asec(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-acscd(x) = rad2deg.(acsc(x))
-
-#@ base/special/trig.jl:1568-1585 made 1582 in Math
-acotd(x) = rad2deg.(acot(x))
-
-#@ base/special/trig.jl:1600-1600
-atand(y)    = rad2deg.(atan(y))
-
-#@ base/special/trig.jl:1601-1601
-atand(y, x) = rad2deg.(atan(y,x))
-
-#@ base/special/trig.jl:1604-1606 made 1605 in Math
-sind(x::Float16) = if isinf(x)
-        throw_finite_domainerror(:sind, x)
-    else
-        Float16(sind(Float32(x)))
+#@ base/special/trig.jl:1005-1030
+function sincospi(_x::T) where T<:IEEEFloat
+    x = abs(_x)
+    if !isfinite(x)
+        isnan(x) && return x, x
+        return throw_finite_domainerror(:sincospi, x)
     end
+    # For large x, answers are all 1 or zero.
+    x >= maxintfloat(T) && return (copysign(zero(T), _x), one(T))
 
-#@ base/special/trig.jl:1604-1606 made 1605 in Math
-cosd(x::Float16) = if isinf(x)
-        throw_finite_domainerror(:cosd, x)
+    # reduce to interval [0, 0.5]
+    n = round(2*x)
+    rx = float(muladd(T(-.5), n, x))
+    n = Int64(n) & 3
+    si, co = sinpi_kernel(rx),cospi_kernel(rx)
+    if n==0
+        si, co = si, co
+    elseif n==1
+        si, co  = co, zero(T)-si
+    elseif n==2
+        si, co  = zero(T)-si, zero(T)-co
     else
-        Float16(cosd(Float32(x)))
+        si, co  = zero(T)-co, si
     end
+    si = ifelse(signbit(_x), -si, si)
+    return si, co
+end
 
-#@ base/special/trig.jl:1604-1606 made 1605 in Math
-tand(x::Float16) = if isinf(x)
-        throw_finite_domainerror(:tand, x)
+#@ base/special/trig.jl:1044-1072
+function tanpi(_x::T) where T<:IEEEFloat
+    # This is modified from sincospi.
+    # Would it be faster or more accurate to make a tanpi_kernel?
+    x = abs(_x)
+    if !isfinite(x)
+        isnan(x) && return x
+        return throw_finite_domainerror(:tanpi, x)
+    end
+    # For large x, answers are all zero.
+    # All integer values for floats larger than maxintfloat are even.
+    x >= maxintfloat(T) && return copysign(zero(T), _x)
+
+    # reduce to interval [0, 0.5]
+    n = round(2*x)
+    rx = float(muladd(T(-.5), n, x))
+    n = Int64(n) & 3
+    si, co = sinpi_kernel_wide(rx), cospi_kernel_wide(rx)
+    if n==0
+        si, co = si, co
+    elseif n==1
+        si, co  = co, zero(T)-si
+    elseif n==2
+        si, co  = zero(T)-si, zero(T)-co
     else
-        Float16(tand(Float32(x)))
+        si, co  = zero(T)-co, si
     end
+    si = ifelse(signbit(_x), -si, si)
+    return float(T)(si / co)
+end
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-asind(x::Float16) = Float16(asind(Float32(x)))
+#@ base/special/trig.jl:1074-1074
+sinpi(x::Integer) = x >= 0 ? zero(float(x)) : -zero(float(x))
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-acosd(x::Float16) = Float16(acosd(Float32(x)))
+#@ base/special/trig.jl:1075-1075
+cospi(x::Integer) = isodd(x) ? -one(float(x)) : one(float(x))
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-asecd(x::Float16) = Float16(asecd(Float32(x)))
+#@ base/special/trig.jl:1076-1077
+tanpi(x::Integer) = x >= 0 ? (isodd(x) ? -zero(float(x)) : zero(float(x))) :
+                             (isodd(x) ? zero(float(x)) : -zero(float(x)))
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-acscd(x::Float16) = Float16(acscd(Float32(x)))
+#@ base/special/trig.jl:1078-1078
+sincospi(x::Integer) = (sinpi(x), cospi(x))
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-acotd(x::Float16) = Float16(acotd(Float32(x)))
+#@ base/special/trig.jl:1079-1079
+sinpi(x::AbstractFloat) = sin(pi*x)
 
-#@ base/special/trig.jl:1607-1609 made 1608 in Math
-atand(x::Float16) = Float16(atand(Float32(x)))
+#@ base/special/trig.jl:1080-1080
+cospi(x::AbstractFloat) = cos(pi*x)
 
-#@ base/special/trig.jl:1610-1610
-atand(y::Float16, x::Float16) = Float16(atand(Float32(y), Float32(x)))
+#@ base/special/trig.jl:1081-1081
+sincospi(x::AbstractFloat) = sincos(pi*x)
+
+#@ base/special/trig.jl:1082-1082
+tanpi(x::AbstractFloat) = tan(pi*x)
+
+#@ base/special/trig.jl:1084-1091
+function tanpi(z::Complex)
+    zr, zi = reim(z)
+    iszero(zi) && return Complex(tanpi(zr))
+    sr, cr = sincospi(zr)
+    ti = tanh(zi * pi)
+    cz = Complex(cr, ti * sr)
+    Complex(sr, ti * cr) * cz / abs2(cz)
+end
+
+#@ base/special/trig.jl:1093-1124
+function sinpi(z::Complex{T}) where T
+    F = float(T)
+    zr, zi = reim(z)
+    if isinteger(zr)
+        # zr = ...,-2,-1,0,1,2,...
+        # sin(pi*zr) == ±0
+        # cos(pi*zr) == ±1
+        # cosh(pi*zi) > 0
+        s = copysign(zero(F),zr)
+        c_pos = isa(zr,Integer) ? iseven(zr) : isinteger(zr/2)
+        sh = sinh(pi*zi)
+        Complex(s, c_pos ? sh : -sh)
+    elseif isinteger(2*zr)
+        # zr = ...,-1.5,-0.5,0.5,1.5,2.5,...
+        # sin(pi*zr) == ±1
+        # cos(pi*zr) == +0
+        # sign(sinh(pi*zi)) == sign(zi)
+        s_pos = isinteger((2*zr-1)/4)
+        ch = cosh(pi*zi)
+        Complex(s_pos ? ch : -ch, isnan(zi) ? zero(F) : copysign(zero(F),zi))
+    elseif !isfinite(zr)
+        if zi == 0 || isinf(zi)
+            Complex(F(NaN), F(zi))
+        else
+            Complex(F(NaN), F(NaN))
+        end
+    else
+        pizi = pi*zi
+        sipi, copi = sincospi(zr)
+        Complex(sipi*cosh(pizi), copi*sinh(pizi))
+    end
+end
+
+#@ base/special/trig.jl:1126-1160
+function cospi(z::Complex{T}) where T
+    F = float(T)
+    zr, zi = reim(z)
+    if isinteger(zr)
+        # zr = ...,-2,-1,0,1,2,...
+        # sin(pi*zr) == ±0
+        # cos(pi*zr) == ±1
+        # sign(sinh(pi*zi)) == sign(zi)
+        # cosh(pi*zi) > 0
+        s = copysign(zero(F),zr)
+        c_pos = isa(zr,Integer) ? iseven(zr) : isinteger(zr/2)
+        ch = cosh(pi*zi)
+        Complex(c_pos ? ch : -ch, isnan(zi) ? s : -flipsign(s,zi))
+    elseif isinteger(2*zr)
+        # zr = ...,-1.5,-0.5,0.5,1.5,2.5,...
+        # sin(pi*zr) == ±1
+        # cos(pi*zr) == +0
+        # sign(sinh(pi*zi)) == sign(zi)
+        s_pos = isinteger((2*zr-1)/4)
+        sh = sinh(pi*zi)
+        Complex(zero(F), s_pos ? -sh : sh)
+    elseif !isfinite(zr)
+        if zi == 0
+            Complex(F(NaN), isnan(zr) ? zero(F) : -flipsign(F(zi),zr))
+        elseif isinf(zi)
+            Complex(F(Inf), F(NaN))
+        else
+            Complex(F(NaN), F(NaN))
+        end
+    else
+        pizi = pi*zi
+        sipi, copi = sincospi(zr)
+        Complex(copi*cosh(pizi), -sipi*sinh(pizi))
+    end
+end
+
+#@ base/special/trig.jl:1162-1207
+function sincospi(z::Complex{T}) where T
+    F = float(T)
+    zr, zi = reim(z)
+    if isinteger(zr)
+        # zr = ...,-2,-1,0,1,2,...
+        # sin(pi*zr) == ±0
+        # cos(pi*zr) == ±1
+        # cosh(pi*zi) > 0
+        s = copysign(zero(F),zr)
+        c_pos = isa(zr,Integer) ? iseven(zr) : isinteger(zr/2)
+        pizi = pi*zi
+        sh, ch = sinh(pizi), cosh(pizi)
+        (
+            Complex(s, c_pos ? sh : -sh),
+            Complex(c_pos ? ch : -ch, isnan(zi) ? s : -flipsign(s,zi)),
+        )
+    elseif isinteger(2*zr)
+        # zr = ...,-1.5,-0.5,0.5,1.5,2.5,...
+        # sin(pi*zr) == ±1
+        # cos(pi*zr) == +0
+        # sign(sinh(pi*zi)) == sign(zi)
+        s_pos = isinteger((2*zr-1)/4)
+        pizi = pi*zi
+        sh, ch = sinh(pizi), cosh(pizi)
+        (
+            Complex(s_pos ? ch : -ch, isnan(zi) ? zero(F) : copysign(zero(F),zi)),
+            Complex(zero(F), s_pos ? -sh : sh),
+        )
+    elseif !isfinite(zr)
+        if zi == 0
+            Complex(F(NaN), F(zi)), Complex(F(NaN), isnan(zr) ? zero(F) : -flipsign(F(zi),zr))
+        elseif isinf(zi)
+            Complex(F(NaN), F(zi)), Complex(F(Inf), F(NaN))
+        else
+            Complex(F(NaN), F(NaN)), Complex(F(NaN), F(NaN))
+        end
+    else
+        pizi = pi*zi
+        sipi, copi = sincospi(zr)
+        sihpi, cohpi = sinh(pizi), cosh(pizi)
+        (
+            Complex(sipi*cohpi, copi*sihpi),
+            Complex(copi*cohpi, -sipi*sihpi),
+        )
+    end
+end

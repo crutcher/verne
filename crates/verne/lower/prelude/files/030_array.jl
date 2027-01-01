@@ -69,6 +69,9 @@ end
 #@ base/array.jl:188-188
 asize_from(a::Array, n) = n > ndims(a) ? () : (size(a,n), asize_from(a, n+1)...)
 
+#@ base/array.jl:190-190 signature
+allocatedinline(@nospecialize T::Type) = Core._unheld_body()
+
 #@ base/array.jl:206-206
 isbitsunion(u::Type) = u isa Union && allocatedinline(u)
 

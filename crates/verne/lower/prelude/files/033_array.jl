@@ -1,6 +1,79 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:1430-1441
+function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
+    # take every length before growing `a`, since a collection may share memory with `a`
+    items = (x, y, items...)
+    ns = map(length, items)
+    pos = length(a) + 1
+    _growend!(a, sum(ns))
+    for (v, n) in zip(items, ns)
+        copyto!(a, pos, v, firstindex(v), n)
+        pos += n
+    end
+    return a
+end
+
+#@ base/array.jl:1443-1443
+append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
+
+#@ base/array.jl:1444-1444
+push!(a::AbstractVector, iter...) = append!(a, iter)
+
+#@ base/array.jl:1445-1445
+append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
+
+#@ base/array.jl:1455-1460
+function _append!(a::AbstractVector, ::IteratorSize, iter)
+    for item in iter
+        push!(a, item)
+    end
+    a
+end
+
+#@ base/array.jl:1491-1491
+function prepend! end
+
+#@ base/array.jl:1493-1506
+function prepend!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
+    if items isa Tuple
+        items = map(x -> convert(T, x), items)
+    elseif items !== a
+        # growing at the front moves the data of `a`, which a view of `a` would then misread
+        items = unalias(a, items)
+    end
+    n = length(items)
+    _growbeg!(a, n)
+    # in case of aliasing, the _growbeg might have shifted our data, so copy
+    # just the last n elements instead of all of them from the first
+    copyto!(a, 1, items, lastindex(items)-n+1, n)
+    return a
+end
+
+#@ base/array.jl:1508-1519
+function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
+    # growing at the front moves the data of `a`, so copy any collection that shares it first
+    items = map(v -> unalias(a, v), (x, y, items...))
+    ns = map(length, items)
+    _growbeg!(a, sum(ns))
+    pos = 1
+    for (v, n) in zip(items, ns)
+        copyto!(a, pos, v, firstindex(v), n)
+        pos += n
+    end
+    return a
+end
+
+#@ base/array.jl:1521-1521
+prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
+
+#@ base/array.jl:1522-1522
+pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
+
+#@ base/array.jl:1523-1523
+prepend!(a::AbstractVector, iter...) = (for v = reverse(iter); prepend!(a, v); end; return a)
+
 #@ base/array.jl:1538-1546
 function _prepend!(a::Vector, ::IteratorSize, iter)
     n = 0
@@ -107,6 +180,24 @@ end
 function _pushfirst!(a::Vector{T}, item::T) where T
     _growbeg!(a, 1)
     @_safeindex a[1] = item
+    return a
+end
+
+#@ base/array.jl:1810-1814
+function pushfirst!(a::Vector{Any}, @nospecialize x)
+    _growbeg!(a, 1)
+    @_safeindex a[1] = x
+    return a
+end
+
+#@ base/array.jl:1815-1823
+function pushfirst!(a::Vector{Any}, @nospecialize x...)
+    @_terminates_locally_meta
+    nx = length(x)
+    _growbeg!(a, nx)
+    @_safeindex for i = 1:nx
+        a[i] = x[i]
+    end
     return a
 end
 
@@ -239,6 +330,9 @@ function deleteat!(a::Vector, inds::AbstractVector{Bool})
     return a
 end
 
+#@ base/array.jl:2038-2038
+const _default_splice = []
+
 #@ base/array.jl:2091-2107
 function splice!(a::Vector, i::Integer, ins=_default_splice)
     v = a[i]
@@ -289,100 +383,3 @@ end
 
 #@ base/array.jl:2174-2174
 splice!(a::Vector, inds) = (dltds = eltype(a)[]; _deleteat!(a, inds, dltds); dltds)
-
-#@ base/array.jl:2176-2179
-function empty!(a::Vector)
-    _deleteend!(a, length(a))
-    return a
-end
-
-#@ base/array.jl:2274-2287
-function reverse(A::AbstractVector, start::Integer, stop::Integer=lastindex(A))
-    s, n = Int(start), Int(stop)
-    B = similar(A)
-    for i = firstindex(A):s-1
-        B[i] = A[i]
-    end
-    for i = s:n
-        B[i] = A[n+s-i]
-    end
-    for i = n+1:lastindex(A)
-        B[i] = A[i]
-    end
-    return B
-end
-
-#@ base/array.jl:2290-2300 made 2293
-_reverse(A::AbstractVector, ::Colon) = reverse(A, firstindex(A), lastindex(A))
-
-#@ base/array.jl:2290-2300 made 2294
-_reverse(A::AbstractVector, dim::Tuple{Integer}) = _reverse(A, first(dim))
-
-#@ base/array.jl:2290-2300 made 2295
-function _reverse(A::AbstractVector, dim::Integer)
-    dim == 1 || _throw_argerror(LazyString("invalid dimension ", dim, " ≠ 1"))
-    return _reverse(A, :)
-end
-
-#@ base/array.jl:2290-2300 made 2293
-_reverse!(A::AbstractVector, ::Colon) = reverse!(A, firstindex(A), lastindex(A))
-
-#@ base/array.jl:2290-2300 made 2294
-_reverse!(A::AbstractVector, dim::Tuple{Integer}) = _reverse!(A, first(dim))
-
-#@ base/array.jl:2290-2300 made 2295
-function _reverse!(A::AbstractVector, dim::Integer)
-    dim == 1 || _throw_argerror(LazyString("invalid dimension ", dim, " ≠ 1"))
-    return _reverse!(A, :)
-end
-
-#@ base/array.jl:2302-2305
-function reverseind(a::AbstractVector, i::Integer)
-    li = LinearIndices(a)
-    first(li) + last(li) - i
-end
-
-#@ base/array.jl:2309-2309
-midpoint(lo::T, hi::T) where T<:Integer = lo +% ((hi -% lo) >>> 0x01)
-
-#@ base/array.jl:2310-2310
-midpoint(lo::Integer, hi::Integer) = midpoint(promote(lo, hi)...)
-
-#@ base/array.jl:2338-2354
-function reverse!(v::AbstractVector, start::Integer, stop::Integer=lastindex(v))
-    s, n = Int(start), Int(stop)
-    if n > s # non-empty and non-trivial
-        liv = LinearIndices(v)
-        if !(first(liv) ≤ s ≤ last(liv))
-            throw(BoundsError(v, s))
-        elseif !(first(liv) ≤ n ≤ last(liv))
-            throw(BoundsError(v, n))
-        end
-        r = n
-        @inbounds for i in s:midpoint(s, n-1)
-            v[i], v[r] = v[r], v[i]
-            r -= 1
-        end
-    end
-    return v
-end
-
-#@ base/array.jl:2358-2358
-vcat() = Vector{Any}()
-
-#@ base/array.jl:2359-2359
-hcat() = Vector{Any}()
-
-#@ base/array.jl:2361-2369
-function hcat(V::Vector{T}...) where T
-    height = length(V[1])
-    for j = 2:length(V)
-        if length(V[j]) != height
-            throw(DimensionMismatch("vectors must have same lengths"))
-        end
-    end
-    return [ V[j][i]::T for i=1:length(V[1]), j=1:length(V) ]
-end
-
-#@ base/array.jl:2370-2370
-hcat(A::Vector...) = cat(A...; dims=Val(2)) # more special than SparseArrays's hcat

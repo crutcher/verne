@@ -4,6 +4,55 @@
 #@ base/error.jl:33-33
 function error end
 
+#@ base/error.jl:73-73 signature
+rethrow() = Core._unheld_body()
+
+#@ base/error.jl:74-74 signature
+rethrow(@nospecialize(e)) = Core._unheld_body()
+
+#@ base/error.jl:84-114
+function _reformat_bt(bt::Array{Ptr{Cvoid},1}, bt2::Array{Any,1})
+    ret = Vector{Union{InterpreterIP,Ptr{Cvoid}}}()
+    i, j = 1, 1
+    while i <= length(bt)
+        ip = bt[i]::Ptr{Cvoid}
+        if UInt(ip) != (-1 % UInt) # See also jl_bt_is_native
+            # native frame
+            push!(ret, ip)
+            i += 1
+            continue
+        end
+        # Extended backtrace entry
+        entry_metadata = reinterpret(UInt, bt[i+1])::UInt
+        njlvalues =  entry_metadata & 0x7
+        nuintvals = (entry_metadata >> 3) & 0x7
+        tag       = (entry_metadata >> 6) & 0xf
+        header    =  entry_metadata >> 10
+        if tag == 1 # JL_BT_INTERP_FRAME_TAG
+            code = bt2[j]::Union{CodeInfo,Core.MethodInstance,Core.CodeInstance,Nothing}
+            mod = njlvalues == 2 ? bt2[j+1]::Union{Module,Nothing} : nothing
+            push!(ret, InterpreterIP(code, header, mod))
+        else
+            # Tags we don't know about are an error
+            throw(ArgumentError("Unexpected extended backtrace entry tag $tag at bt[$i]"))
+        end
+        # See jl_bt_entry_size
+        j += Int(njlvalues)
+        i += 2 + Int(njlvalues + nuintvals)
+    end
+    ret
+end
+
+#@ base/error.jl:121-128 signature
+function backtrace()
+    Core._unheld_body()
+end
+
+#@ base/error.jl:152-155 signature
+function catch_backtrace()
+    Core._unheld_body()
+end
+
 #@ base/error.jl:192-195
 function kwerr(kw, args::Vararg{Any,N}) where {N}
     @noinline

@@ -10,16 +10,16 @@
 use crate::builtins::{TYPENAME_COUNT, TYPENAME_SUPER_COUNTS, TYPENAME_SUPER_KINDS, TYPENAME_SUPER_STARTS, TYPENAME_SUPER_VALUES, TYPENAME_SUPER_WRAPPERS};
 use crate::gnodes::closed_id;
 use crate::Node;
-use crate::gstore::{copy_store, put_g, scoped, GArg, GNode};
+use crate::gstore::{copy_store, open_body, put_g, scoped, union_all, GArg, GNode};
 
-/// Whether `h` is a binder of an argument's own, its bounds closed (`slf.own`).
+/// Whether `h` is a binder of an argument's own (`slf.own`).
 fn own(g: &[GNode], h: u32) -> bool {
     let i = h as usize;
     if i >= g.len() {
         return false;
     }
     match &g[i] {
-        GNode::All(_, l, u, _) => closed_id(g, *l).is_some() & closed_id(g, *u).is_some(),
+        GNode::All(_, _, _, _) => true,
         _ => false,
     }
 }
@@ -606,6 +606,537 @@ pub fn climbed(g: &[GNode], a: u32, b: u32) -> Option<(Vec<GNode>, u32)> {
     let mut g2 = copy_store(g);
     let n = g2.len();
     let a2 = climb_in(n, &mut g2, a, &ys, t)?;
+    Some((g2, a2))
+}
+
+// ---- The bounds of a call's arguments, as arguments
+
+/// The elements of the closed tuple at `c`, and its rest (`slf.tuple_parts`).
+fn tuple_parts(store: &[Node], c: u32) -> Option<(Vec<u32>, Option<u32>)> {
+    if c as usize >= store.len() {
+        return None;
+    }
+    match &store[c as usize] {
+        Node::Tuple(xs) => Some((xs.to_vec(), None)),
+        Node::Vararg(xs, t) => Some((xs.to_vec(), Some(*t))),
+        _ => None,
+    }
+}
+
+/// What the argument `x` of a signature says of a binder when it takes `d` (`slf.says`): the binder's term, and the least
+/// type that it can stand for. `S` is above `d`, and `Type{S}` takes the type object of `S` itself.
+fn says(store: &[Node], g: &[GNode], x: u32, d: u32) -> Option<(u32, u32)> {
+    let i = x as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::BVar(_) => Some((x, d)),
+        GNode::GTypeOf(s) => {
+            if d as usize >= store.len() {
+                return None;
+            }
+            match &store[d as usize] {
+                Node::TypeEgal(_, t) => Some((*s, *t)),
+                Node::TypeOf(t) => Some((*s, *t)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The binder of the run `bs` that the argument `x` is, or that it is `Type{…}` of (`slf.direct`).
+fn direct(g: &[GNode], bs: &[u32], x: u32) -> Option<usize> {
+    let i = x as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let s = match &g[i] {
+        GNode::GTypeOf(s) => *s as usize,
+        _ => i,
+    };
+    if s >= g.len() {
+        return None;
+    }
+    match &g[s] {
+        GNode::BVar(k) => if (*k as usize) < bs.len() { Some(*k as usize) } else { None },
+        _ => None,
+    }
+}
+
+/// Whether the signature says of the binder `k` only what its arguments `x::S` and `x::Type{S}` say, and its upper bound
+/// (`slf.only_direct`): nothing else names it, and `Union{}` is its lower one.
+fn only_direct(store: &[Node], g: &[GNode], bs: &[u32], ys: &[u32], yt: Option<u32>, k: usize) -> bool {
+    for &y in ys {
+        if names(g, y, k) {
+            match direct(g, bs, y) {
+                Some(j) => if j != k {
+                    return false;
+                },
+                None => return false,
+            }
+        }
+    }
+    if let Some(t) = yt {
+        if names(g, t, k) {
+            return false;
+        }
+    }
+    let mut i: usize = 0;
+    while (i <= k) & (i < bs.len()) {
+        let h = bs[i] as usize;
+        if h >= g.len() {
+            return false;
+        }
+        let GNode::All(_, l, u, _) = &g[h] else { return false };
+        if i == k {
+            return from_bottom(store, g, *l);
+        }
+        if names(g, *l, k - i - 1) | names(g, *u, k - i - 1) {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The question `c <: b` with one more argument in front for each `x::S` or `x::Type{S}` of `b`'s whose binder has a bound
+/// that names binders (`slf.bounded`): the least type that `S` can stand for, and the bound. The same values answer both:
+/// `S` is above that type and below the bound, which the new argument says alone where nothing else names `S`. `None` where
+/// there is no such argument, or where a binder would be diagonal that isn't one now.
+pub fn bounded(store: &mut Vec<Node>, g: &[GNode], c: u32, b: u32) -> Option<(Vec<GNode>, u32, u32)> {
+    let (bs, h) = run_of(g.len(), g, b)?;
+    let (ys, yt) = elements(g.len(), g, h)?;
+    let (cs, ct) = tuple_parts(store, c)?;
+    let mut g2 = copy_store(g);
+    let mut cs2: Vec<u32> = Vec::new();
+    let mut ys2: Vec<u32> = Vec::new();
+    let mut freed: Vec<bool> = Vec::new();
+    for _b in &bs {
+        freed.push(false);
+    }
+    let mut i: usize = 0;
+    while (i < ys.len()) & (i < cs.len()) {
+        if let Some(k) = direct(g, &bs, ys[i]) {
+            if let Some((s, d)) = says(store, g, ys[i], cs[i]) {
+                if let Some(u) = bound_of(store, &mut g2, &bs, s, false) {
+                    if closed_id(&g2, u).is_none() {
+                        cs2.push(d);
+                        ys2.push(u);
+                        if k < freed.len() {
+                            freed[k] = only_direct(store, g, &bs, &ys, yt, k);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if (cs2.len() == 0) | (cs.len() < ys.len()) {
+        return None;
+    }
+    cs2.extend_from_slice(&cs);
+    ys2.extend_from_slice(&ys);
+    let nc = match ct {
+        None => Node::Tuple(cs2),
+        Some(t) => Node::Vararg(cs2, t),
+    };
+    let nb = match yt {
+        None => GNode::GTuple(ys2),
+        Some(t) => GNode::GVararg(ys2, t),
+    };
+    let top = crate::find(store, &Node::Any)?;
+    let c2 = crate::intern(store, nc);
+    if (c2 >= 4294967296) | (top >= 4294967296) {
+        return None;
+    }
+    let any = put_g(&mut g2, GNode::Closed(top as u32))?;
+    let body = put_g(&mut g2, nb)?;
+    let b2 = rebound(&mut g2, &bs, &freed, any, body)?;
+    Some((g2, c2 as u32, b2))
+}
+
+/// The run `bs` around `body`, those of `freed` below `any`, no binder diagonal that isn't one now (`slf.rebound`).
+fn rebound(g: &mut Vec<GNode>, bs: &[u32], freed: &[bool], any: u32, body: u32) -> Option<u32> {
+    let mut out = body;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let h = bs[i] as usize;
+        if h >= g.len() {
+            return None;
+        }
+        let GNode::All(x, l, u, b) = crate::gstore::copy_node(&g[h]) else { return None };
+        if crate::gsets::diagonal(g, out) & !crate::gsets::diagonal(g, b) {
+            return None;
+        }
+        let free = if i < freed.len() { freed[i] } else { false };
+        out = put_g(g, GNode::All(x, l, if free { any } else { u }, out))?;
+        i += 1;
+    }
+    Some(out)
+}
+
+// ---- A left side below it, each binder at its bound
+
+/// The body `b` at the upper bound `u` of its binder, the bound's own binders around it (`slf.at_bound`). Free ids from `id`.
+fn at_bound(f: usize, g: &mut Vec<GNode>, id: u32, u: u32, b: u32) -> Option<u32> {
+    let i = u as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    let GNode::All(x, l, w, c) = crate::gstore::copy_node(&g[i]) else { return open_body(g, b, u) };
+    if id >= 4294967295 {
+        return None;
+    }
+    let v = put_g(g, GNode::Free(id))?;
+    let c2 = open_body(g, c, v)?;
+    let r = at_bound(f - 1, g, id + 1, c2, b)?;
+    union_all(g, &x, l, w, id, r)
+}
+
+/// The signature `h`, each of its binders whose upper bound names binders at that bound (`slf.narrow`).
+fn narrow(f: usize, store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<u32> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    let GNode::All(x, l, u, b) = crate::gstore::copy_node(&g[i]) else { return Some(h) };
+    if closed_id(g, u).is_some() | !from_bottom(store, g, l) | crate::gsets::diagonal(g, b) {
+        let b2 = narrow(f - 1, store, g, b)?;
+        return put_g(g, GNode::All(x, l, u, b2));
+    }
+    let n = g.len();
+    let r = at_bound(n, g, 0, u, b)?;
+    narrow(f - 1, store, g, r)
+}
+
+/// A type below `a` (`slf.narrowed`): each binder whose bound names binders stands for that bound itself, one of its values
+/// for any values of those. `None` where no bound does.
+pub fn narrowed(store: &[Node], g: &[GNode], a: u32) -> Option<(Vec<GNode>, u32)> {
+    if !bound_open(g.len(), g, a) | !crate::gstore::no_free(g, a) {
+        return None;
+    }
+    let mut g2 = copy_store(g);
+    let a2 = narrow(64, store, &mut g2, a)?;
+    Some((g2, a2))
+}
+
+// ---- Argument by argument, where no two share a binder of the right side's
+
+/// The run of binders at `h`, the innermost first, and what it is around (`slf.run_of`).
+fn run_of(f: usize, g: &[GNode], h: u32) -> Option<(Vec<u32>, u32)> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut x = h;
+    let mut k = f;
+    while k > 0 {
+        let i = x as usize;
+        if i >= g.len() {
+            return None;
+        }
+        match &g[i] {
+            GNode::All(_, _, _, b) => {
+                out.insert(0, x);
+                x = *b;
+            }
+            _ => return Some((out, x)),
+        }
+        k -= 1;
+    }
+    None
+}
+
+/// Which binders of the run `bs` the body's term `x` names, itself or by the bounds of one that it names (`slf.reached`).
+fn reached(g: &[GNode], bs: &[u32], x: u32) -> Vec<bool> {
+    let n = bs.len();
+    let mut out: Vec<bool> = Vec::new();
+    let mut j: usize = 0;
+    while j < n {
+        out.push(names(g, x, j));
+        j += 1;
+    }
+    let mut i: usize = 0;
+    while i < n {
+        if out[i] {
+            let h = bs[i] as usize;
+            if h < g.len() {
+                if let GNode::All(_, l, u, _) = &g[h] {
+                    let mut k: usize = i + 1;
+                    while k < n {
+                        if names(g, *l, k - i - 1) | names(g, *u, k - i - 1) {
+                            out[k] = true;
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The run at `h` around `body` in place of its own, no binder diagonal there that isn't one at `h` (`slf.around`). One that
+/// nothing names now, and that `Union{}` may be, is free of its bound: `any` is `Any`.
+fn around(f: usize, store: &[Node], g: &mut Vec<GNode>, any: u32, h: u32, body: u32) -> Option<u32> {
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let GNode::All(x, l, u, b) = crate::gstore::copy_node(&g[i]) else { return Some(body) };
+    let b2 = around(f - 1, store, g, any, b, body)?;
+    if crate::gsets::diagonal(g, b2) & !crate::gsets::diagonal(g, b) {
+        return None;
+    }
+    if from_bottom(store, g, l) & !names(g, b2, 0) {
+        return put_g(g, GNode::All(x, l, any, b2));
+    }
+    put_g(g, GNode::All(x, l, u, b2))
+}
+
+/// The run at `h` around the one argument `x` (`slf.one_of`).
+fn one_of(store: &[Node], g: &mut Vec<GNode>, any: u32, h: u32, x: u32) -> Option<u32> {
+    let mut xs: Vec<u32> = Vec::new();
+    xs.push(x);
+    let t = put_g(g, GNode::GTuple(xs))?;
+    around(g.len(), store, g, any, h, t)
+}
+
+/// Whether the lower bound `l` is `Union{}` (`slf.from_bottom`).
+fn from_bottom(store: &[Node], g: &[GNode], l: u32) -> bool {
+    let Some(c) = closed_id(g, l) else { return false };
+    if c as usize >= store.len() {
+        return false;
+    }
+    match &store[c as usize] {
+        Node::Bottom => true,
+        _ => false,
+    }
+}
+
+/// A bound of the binder that the term `x` is, of the run `bs`, as a term of the body (`slf.bound_of`): `None` where `x` is no
+/// binder of it. Its lower bound has to be `Union{}` where `free` asks so.
+fn bound_of(store: &[Node], g: &mut Vec<GNode>, bs: &[u32], x: u32, free: bool) -> Option<u32> {
+    let i = x as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let GNode::BVar(j) = crate::gstore::copy_node(&g[i]) else { return None };
+    if j as usize >= bs.len() {
+        return None;
+    }
+    let h = bs[j as usize] as usize;
+    if h >= g.len() {
+        return None;
+    }
+    let GNode::All(_, l, u, _) = crate::gstore::copy_node(&g[h]) else { return None };
+    if free {
+        if !from_bottom(store, g, l) {
+            return None;
+        }
+    }
+    let mut out = u;
+    let mut k: u32 = 0;
+    while k <= j {
+        let n = g.len();
+        out = raise(n, g, out, 0)?;
+        k += 1;
+    }
+    Some(out)
+}
+
+/// Whether the term `h` has a binder of its own (`slf.binds`).
+fn binds(f: usize, g: &[GNode], h: u32) -> bool {
+    if f == 0 {
+        return true;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return true;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, _) => true,
+        GNode::App(_, xs) => {
+            let mut j: usize = 0;
+            while j < xs.len() {
+                if let GArg::GTy(a) = &xs[j] {
+                    if binds(f - 1, g, *a) {
+                        return true;
+                    }
+                }
+                j += 1;
+            }
+            false
+        }
+        GNode::GUnion(xs) => any_binds(f - 1, g, xs),
+        GNode::GTuple(xs) => any_binds(f - 1, g, xs),
+        GNode::GVararg(xs, t) => any_binds(f - 1, g, xs) | binds(f - 1, g, *t),
+        GNode::GTypeOf(a) => binds(f - 1, g, *a),
+        _ => false,
+    }
+}
+
+/// Whether one of `xs` does so (`slf.any_binds`).
+fn any_binds(f: usize, g: &[GNode], xs: &[u32]) -> bool {
+    for &x in xs {
+        if binds(f, g, x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The questions whose yes is a yes to `a <: b`, each on the one store (`slf.parts`).
+///
+/// Where no two arguments of `b` name one of its binders, by themselves or by a bound, each pair of arguments is a
+/// question of its own. One pair: a variable of `a`'s is below its bound, and `Type{t}` is below `Type{S}` if `t` is below
+/// `S`'s bound. Where that bound names binders, one choice of them has to do for all below `t`, as it does if `t`
+/// (or the bound of the variable that `t` is) has no binder of its own: then it is itself one of the types asked about.
+pub fn parts(store: &[Node], g: &[GNode], a: u32, b: u32) -> Option<(Vec<GNode>, Vec<(u32, u32)>)> {
+    let (ba, ha) = run_of(g.len(), g, a)?;
+    let (bb, hb) = run_of(g.len(), g, b)?;
+    let (xs, xt) = elements(g.len(), g, ha)?;
+    let (ys, yt) = elements(g.len(), g, hb)?;
+    let mut xs = xs;
+    let mut ys = ys;
+    match (xt, yt) {
+        (None, None) => {}
+        (Some(x), Some(y)) => {
+            xs.push(x);
+            ys.push(y);
+        }
+        _ => return None,
+    }
+    if (xs.len() != ys.len()) | (xs.len() == 0) {
+        return None;
+    }
+    let top = crate::find(store, &Node::Any)?;
+    if top >= 4294967296 {
+        return None;
+    }
+    let mut g2 = copy_store(g);
+    let any = put_g(&mut g2, GNode::Closed(top as u32))?;
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    if xs.len() > 1 {
+        let mut used: Vec<bool> = Vec::new();
+        let mut j: usize = 0;
+        while j < bb.len() {
+            used.push(false);
+            j += 1;
+        }
+        let mut i: usize = 0;
+        while i < ys.len() {
+            let r = reached(g, &bb, ys[i]);
+            let mut k: usize = 0;
+            while (k < r.len()) & (k < used.len()) {
+                if r[k] & used[k] {
+                    return None;
+                }
+                used[k] = used[k] | r[k];
+                k += 1;
+            }
+            let x1 = one_of(store, &mut g2, any, a, xs[i])?;
+            let y1 = one_of(store, &mut g2, any, b, ys[i])?;
+            out.push((x1, y1));
+            i += 1;
+        }
+        return Some((g2, out));
+    }
+    if let Some(u) = bound_of(store, &mut g2, &ba, xs[0], false) {
+        let x1 = one_of(store, &mut g2, any, a, u)?;
+        out.push((x1, b));
+        return Some((g2, out));
+    }
+    if let Some(u) = bound_of(store, &mut g2, &bb, ys[0], true) {
+        let y1 = one_of(store, &mut g2, any, b, u)?;
+        out.push((a, y1));
+        return Some((g2, out));
+    }
+    let xi = xs[0] as usize;
+    let yi = ys[0] as usize;
+    if (xi >= g.len()) | (yi >= g.len()) {
+        return None;
+    }
+    let GNode::GTypeOf(t) = crate::gstore::copy_node(&g[xi]) else { return None };
+    let GNode::GTypeOf(s) = crate::gstore::copy_node(&g[yi]) else { return None };
+    let u = bound_of(store, &mut g2, &bb, s, true)?;
+    let t2 = match bound_of(store, &mut g2, &ba, t, false) {
+        Some(v) => v,
+        None => t,
+    };
+    let r = reached(&g2, &bb, u);
+    let mut k: usize = 0;
+    let mut named = false;
+    while k < r.len() {
+        named = named | r[k];
+        k += 1;
+    }
+    if named & binds(g2.len(), &g2, t2) {
+        return None;
+    }
+    let x1 = one_of(store, &mut g2, any, a, t2)?;
+    let y1 = one_of(store, &mut g2, any, b, u)?;
+    out.push((x1, y1));
+    Some((g2, out))
+}
+
+// ---- A left side whose bounds name binders, above it
+
+/// The run at `h`, each binder with a bound that isn't closed bounded by `lo` and `hi`, `Union{}` and `Any` (`slf.widen`).
+/// None where a binder would be diagonal that isn't one while the bounds name it.
+fn widen(f: usize, g: &mut Vec<GNode>, lo: u32, hi: u32, h: u32) -> Option<u32> {
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let GNode::All(x, l, u, b) = crate::gstore::copy_node(&g[i]) else { return Some(h) };
+    let b2 = widen(f - 1, g, lo, hi, b)?;
+    if crate::gsets::diagonal(g, b2) & !crate::gsets::diagonal(g, b) {
+        return None;
+    }
+    if closed_id(g, l).is_some() & closed_id(g, u).is_some() {
+        return put_g(g, GNode::All(x, l, u, b2));
+    }
+    put_g(g, GNode::All(x, lo, hi, b2))
+}
+
+/// Whether the run at `h` has a bound that isn't closed (`slf.bound_open`).
+fn bound_open(f: usize, g: &[GNode], h: u32) -> bool {
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, b) => closed_id(g, *l).is_none() | closed_id(g, *u).is_none() | bound_open(f - 1, g, *b),
+        _ => false,
+    }
+}
+
+/// The signature `a` with such binders free of their bounds (`slf.widened`), `Tuple{Type{S}} where {E, S<:AbstractArray{E}}`
+/// as `Tuple{Type{S}} where {E, S}`: `a` is below it. None where every bound is closed.
+pub fn widened(store: &[Node], g: &[GNode], a: u32) -> Option<(Vec<GNode>, u32)> {
+    if !bound_open(g.len(), g, a) {
+        return None;
+    }
+    let bottom = crate::find(store, &Node::Bottom)?;
+    let any = crate::find(store, &Node::Any)?;
+    if (bottom >= 4294967296) | (any >= 4294967296) {
+        return None;
+    }
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let lo = put_g(&mut g2, GNode::Closed(bottom as u32))?;
+    let hi = put_g(&mut g2, GNode::Closed(any as u32))?;
+    let a2 = widen(n, &mut g2, lo, hi, a)?;
     Some((g2, a2))
 }
 

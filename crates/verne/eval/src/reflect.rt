@@ -9,7 +9,7 @@ use crate::process::{self, Cell, Defs, Process, Seal};
 use crate::store;
 use crate::foreign::Foreign;
 use dispatch::new_cache;
-use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
+use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, TYPEOFBOTTOM, UNION, UNIONALL, UNITRANGE_INT64};
 use base::float64::{feq, to_float, to_int};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
@@ -40,6 +40,38 @@ fn not_type(f: &[u8], v: &Value) -> Outcome
     ensures { result ≡ rf.not_type f.now v.now }
 {
     Outcome::Thrown(Exception::TypeErrorIn(Box::new(f.to_vec()), Box::new(Vec::new()), Box::new(b"Type".to_vec()), Box::new(v.clone())))
+}
+
+/// `Core.Typeof(v)` and `Core._typeof_captured_variable(v)` (`rf.egal_type_of`, #2061): `Core.TypeEgal{v}` of a type,
+/// `Core.TypeofBottom` of `Union{}`, else `typeof(v)`. These stand in for the methods of boot.jl (295-303 and 382), which no
+/// program's type with free variables tells apart here, and go when Core's own methods are in the prelude. An open type is
+/// refused (R3022), its `TypeEgal` no type of the closed store.
+fn egal_type_of(v: &Value, ds: &mut Defs) -> Outcome
+{
+    let node = match v {
+        Value::Type(TyRef::TyG(_, _, _), _) => return Outcome::Thrown(Exception::Refused(3022)),
+        Value::Type(TyRef::TyA(h), _) => {
+            if (*h as usize) >= ds.store.len() {
+                return Outcome::Thrown(Exception::Unsupported);
+            }
+            match &ds.store[*h as usize] {
+                Node::Bottom => Node::Nominal(TYPEOFBOTTOM),
+                n => Node::TypeEgal(type_kind(n), *h),
+            }
+        }
+        _ => return typeof_of(v, ds),
+    };
+    let before = ds.store.len();
+    let k = intern(&mut ds.store, node);
+    if ds.store.len() != before {
+        ds.cache = new_cache();
+    }
+    if k >= 4294967296 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let mut shown: Vec<u8> = Vec::new();
+    show_type(&ds.store, &ds.decls, k as u32, &mut shown);
+    Outcome::Ok(base::values::stage_type(k as u32, shown))
 }
 
 /// `typeof(v)`, interned (`rf.typeof_of`): a type's own type its kind (#740).
@@ -370,7 +402,7 @@ fn verdict_out(v: &Verdict) -> Outcome
 fn bounds_fixed(ds: &Defs, h: u32) -> bool
     ensures { result ≡ rf.bounds_fixed ds.now h }
 {
-    fixed_bounds(ds.g.len(), &ds.g, h)
+    true
 }
 
 /// `c <: b`, `c` a Stage A type and `b` an open one (`rf.closed_sub`, #2044): `grefute::sub_closed`'s verdict,
@@ -1183,6 +1215,17 @@ fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
             return typeof_of(&vs[0], ds);
         }
         return builtins::arity_thrown(b"typeof", vs.len() == 0, 1);
+    }
+    if ops::is_typeof_value(o) | ops::is_typeof_captured(o) {
+        if vs.len() == 1 {
+            return egal_type_of(&vs[0], ds);
+        }
+        // Julia's own methods in `Core`: a `MethodError`, whose candidates aren't held here.
+        return Outcome::Thrown(Exception::Refused(1584));
+    }
+    if ops::is_unheld_body(o) {
+        // The body of a method of Base's whose signature alone the prelude holds.
+        return Outcome::Thrown(Exception::Refused(1584));
     }
     if ops::is_isa(o) {
         if vs.len() == 2 {

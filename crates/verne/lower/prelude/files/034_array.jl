@@ -1,6 +1,108 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:2176-2179
+function empty!(a::Vector)
+    _deleteend!(a, length(a))
+    return a
+end
+
+#@ base/array.jl:2182-2193 signature
+function cmp(a::Array{UInt8,1}, b::Array{UInt8,1})
+    Core._unheld_body()
+end
+
+#@ base/array.jl:2274-2287
+function reverse(A::AbstractVector, start::Integer, stop::Integer=lastindex(A))
+    s, n = Int(start), Int(stop)
+    B = similar(A)
+    for i = firstindex(A):s-1
+        B[i] = A[i]
+    end
+    for i = s:n
+        B[i] = A[n+s-i]
+    end
+    for i = n+1:lastindex(A)
+        B[i] = A[i]
+    end
+    return B
+end
+
+#@ base/array.jl:2290-2300 made 2293
+_reverse(A::AbstractVector, ::Colon) = reverse(A, firstindex(A), lastindex(A))
+
+#@ base/array.jl:2290-2300 made 2294
+_reverse(A::AbstractVector, dim::Tuple{Integer}) = _reverse(A, first(dim))
+
+#@ base/array.jl:2290-2300 made 2295
+function _reverse(A::AbstractVector, dim::Integer)
+    dim == 1 || _throw_argerror(LazyString("invalid dimension ", dim, " ≠ 1"))
+    return _reverse(A, :)
+end
+
+#@ base/array.jl:2290-2300 made 2293
+_reverse!(A::AbstractVector, ::Colon) = reverse!(A, firstindex(A), lastindex(A))
+
+#@ base/array.jl:2290-2300 made 2294
+_reverse!(A::AbstractVector, dim::Tuple{Integer}) = _reverse!(A, first(dim))
+
+#@ base/array.jl:2290-2300 made 2295
+function _reverse!(A::AbstractVector, dim::Integer)
+    dim == 1 || _throw_argerror(LazyString("invalid dimension ", dim, " ≠ 1"))
+    return _reverse!(A, :)
+end
+
+#@ base/array.jl:2302-2305
+function reverseind(a::AbstractVector, i::Integer)
+    li = LinearIndices(a)
+    first(li) + last(li) - i
+end
+
+#@ base/array.jl:2309-2309
+midpoint(lo::T, hi::T) where T<:Integer = lo +% ((hi -% lo) >>> 0x01)
+
+#@ base/array.jl:2310-2310
+midpoint(lo::Integer, hi::Integer) = midpoint(promote(lo, hi)...)
+
+#@ base/array.jl:2338-2354
+function reverse!(v::AbstractVector, start::Integer, stop::Integer=lastindex(v))
+    s, n = Int(start), Int(stop)
+    if n > s # non-empty and non-trivial
+        liv = LinearIndices(v)
+        if !(first(liv) ≤ s ≤ last(liv))
+            throw(BoundsError(v, s))
+        elseif !(first(liv) ≤ n ≤ last(liv))
+            throw(BoundsError(v, n))
+        end
+        r = n
+        @inbounds for i in s:midpoint(s, n-1)
+            v[i], v[r] = v[r], v[i]
+            r -= 1
+        end
+    end
+    return v
+end
+
+#@ base/array.jl:2358-2358
+vcat() = Vector{Any}()
+
+#@ base/array.jl:2359-2359
+hcat() = Vector{Any}()
+
+#@ base/array.jl:2361-2369
+function hcat(V::Vector{T}...) where T
+    height = length(V[1])
+    for j = 2:length(V)
+        if length(V[j]) != height
+            throw(DimensionMismatch("vectors must have same lengths"))
+        end
+    end
+    return [ V[j][i]::T for i=1:length(V[1]), j=1:length(V) ]
+end
+
+#@ base/array.jl:2370-2370
+hcat(A::Vector...) = cat(A...; dims=Val(2)) # more special than SparseArrays's hcat
+
 #@ base/array.jl:2372-2386
 function vcat(arrays::Vector{T}...) where T
     n = 0
@@ -96,6 +198,11 @@ function findlast(testf::Function, A)
         testf(a) && return i
     end
     return nothing
+end
+
+#@ base/array.jl:2812-2815 signature
+function findall(testf::Function, A)
+    Core._unheld_body()
 end
 
 #@ base/array.jl:2819-2819
@@ -272,21 +379,3 @@ end
 
 #@ base/array.jl:3244-3244
 intersect(r::AbstractRange, v::AbstractVector) = intersect(v, r)
-
-#@ base/array.jl:3247-3253
-@propagate_inbounds function getindex(v::AbstractRange, i::Integer)
-    if i isa Bool # Not via dispatch to avoid ambiguities
-        throw(ArgumentError("invalid index: $i of type Bool"))
-    else
-        _getindex(v, i)
-    end
-end
-
-#@ base/array.jl:3261-3261
-function wrap end
-
-#@ base/array.jl:3272-3275
-@noinline invalid_wrap_err(len, dims, proddims) = throw(DimensionMismatch(LazyString(
-    "Attempted to wrap a MemoryRef of length ", len, " with an Array of size dims=", dims,
-    " which is invalid because prod(dims) = ", proddims, " > ", len,
-    " so that the array would have more elements than the underlying memory can store.")))

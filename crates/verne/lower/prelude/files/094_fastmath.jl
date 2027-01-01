@@ -1,169 +1,310 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/fastmath.jl:308-308
-@inline pow_fast(x, v::Val) = Base.literal_pow(^, x, v)
-
-#@ base/fastmath.jl:310-310
-sqrt_fast(x::FloatTypes) = sqrt_llvm_fast(x)
-
-#@ base/fastmath.jl:311-311
-sincos_fast(v::FloatTypes) = sincos(v)
-
-#@ base/fastmath.jl:313-316
-@inline function sincos_fast(v::Float16)
-    s, c = sincos_fast(Float32(v))
-    return Float16(s), Float16(c)
+#@ base/fastmath.jl:102-125
+function make_fastmath(expr::Expr)
+    if expr.head === :quote
+        return expr
+    elseif expr.head === :call && expr.args[1] === :^
+        ea = expr.args
+        if length(ea) >= 3 && isa(ea[3], Int)
+            # mimic Julia's literal_pow lowering of literal integer powers
+            return Expr(:call, :(Base.FastMath.pow_fast), make_fastmath(ea[2]), Val(ea[3]))
+        end
+    end
+    op = get(rewrite_op, expr.head, :nothing)
+    if op !== :nothing
+        var = expr.args[1]
+        rhs = expr.args[2]
+        if isa(var, Symbol)
+            # simple assignment
+            expr = :($var = $op($var, $rhs))
+        end
+        # It is hard to optimize array[i += 1] += 1
+        # and array[end] += 1 without bugs. (#47241)
+        # We settle for not optimizing the op= call.
+    end
+    Base.exprarray(make_fastmath(expr.head), Base.mapany(make_fastmath, expr.args))
 end
 
-#@ base/fastmath.jl:317-317
-sincos_fast(v::AbstractFloat) = (sin_fast(v), cos_fast(v))
-
-#@ base/fastmath.jl:318-318
-sincos_fast(v::Real) = sincos_fast(float(v)::AbstractFloat)
-
-#@ base/fastmath.jl:319-319
-sincos_fast(v) = (sin_fast(v), cos_fast(v))
-
-#@ base/fastmath.jl:322-324
-function rem_fast(x::T, y::T) where {T<:FloatTypes}
-    return @fastmath copysign(Base.rem_internal(abs(x), abs(y)), x)
+#@ base/fastmath.jl:126-132
+function make_fastmath(symb::Symbol)
+    fast_symb = get(fast_op, symb, :nothing)
+    if fast_symb === :nothing
+        return symb
+    end
+    :(Base.FastMath.$fast_symb)
 end
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-acos_fast(x) = acos(x)
+#@ base/fastmath.jl:133-133
+make_fastmath(expr) = expr
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-acosh_fast(x) = acosh(x)
+#@ base/fastmath.jl:163-163
+const FloatTypes = Union{Float16,Float32,Float64}
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-angle_fast(x) = angle(x)
+#@ base/fastmath.jl:165-165
+sub_fast(x::FloatTypes) = neg_float_fast(x)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-asin_fast(x) = asin(x)
+#@ base/fastmath.jl:167-167
+add_fast(x::T, y::T) where {T<:FloatTypes} = add_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-asinh_fast(x) = asinh(x)
+#@ base/fastmath.jl:168-168
+sub_fast(x::T, y::T) where {T<:FloatTypes} = sub_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-atan_fast(x) = atan(x)
+#@ base/fastmath.jl:169-169
+mul_fast(x::T, y::T) where {T<:FloatTypes} = mul_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-atanh_fast(x) = atanh(x)
+#@ base/fastmath.jl:170-170
+div_fast(x::T, y::T) where {T<:FloatTypes} = div_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-cbrt_fast(x) = cbrt(x)
+#@ base/fastmath.jl:171-171
+max_fast(x::T, y::T) where {T<:FloatTypes} = max_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-cis_fast(x) = cis(x)
+#@ base/fastmath.jl:172-172
+min_fast(x::T, y::T) where {T<:FloatTypes} = min_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-cos_fast(x) = cos(x)
+#@ base/fastmath.jl:173-173
+minmax_fast(x::T, y::T) where {T<:FloatTypes} = (min_fast(x, y), max_fast(x, y))
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-cosh_fast(x) = cosh(x)
+#@ base/fastmath.jl:180-180
+eq_fast(x::T, y::T) where {T<:FloatTypes} = eq_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-expm1_fast(x) = expm1(x)
+#@ base/fastmath.jl:181-181
+ne_fast(x::T, y::T) where {T<:FloatTypes} = ne_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-log10_fast(x) = log10(x)
+#@ base/fastmath.jl:182-182
+lt_fast(x::T, y::T) where {T<:FloatTypes} = lt_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-log1p_fast(x) = log1p(x)
+#@ base/fastmath.jl:183-183
+le_fast(x::T, y::T) where {T<:FloatTypes} = le_float_fast(x, y)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-log2_fast(x) = log2(x)
+#@ base/fastmath.jl:184-184
+gt_fast(x, y) = lt_fast(y, x)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-log_fast(x) = log(x)
+#@ base/fastmath.jl:185-185
+ge_fast(x, y) = le_fast(y, x)
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-sin_fast(x) = sin(x)
+#@ base/fastmath.jl:187-187
+isinf_fast(x) = false
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-sinh_fast(x) = sinh(x)
+#@ base/fastmath.jl:188-188
+isfinite_fast(x) = true
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-sqrt_fast(x) = sqrt(x)
+#@ base/fastmath.jl:189-189
+isnan_fast(x) = false
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-tan_fast(x) = tan(x)
+#@ base/fastmath.jl:190-190
+issubnormal_fast(x) = false
 
-#@ base/fastmath.jl:371-379 made 377 in FastMath
-tanh_fast(x) = tanh(x)
+#@ base/fastmath.jl:246-252 made 250 in FastMath
+abs_fast(xs...) = abs(xs...)
 
-#@ base/fastmath.jl:381-395 made 385 in FastMath
-pow_fast(x, y) = x ^ y
+#@ base/fastmath.jl:246-252 made 250 in FastMath
+abs2_fast(xs...) = abs2(xs...)
 
-#@ base/fastmath.jl:381-395 made 387 in FastMath
-pow_fast(x::Number, y::Number) = pow_fast(promote(x, y)...)
+#@ base/fastmath.jl:246-252 made 250 in FastMath
+conj_fast(xs...) = conj(xs...)
 
-#@ base/fastmath.jl:381-395 made 389 in FastMath
-(pow_fast(x::T, y::T) where T <: Number) = x ^ y
+#@ base/fastmath.jl:246-252 made 250 in FastMath
+inv_fast(xs...) = inv(xs...)
 
-#@ base/fastmath.jl:381-395 made 393 in FastMath
-pow_fast(x::Number, y::Integer) = x ^ y
+#@ base/fastmath.jl:246-252 made 250 in FastMath
+sign_fast(xs...) = sign(xs...)
 
-#@ base/fastmath.jl:381-395 made 385 in FastMath
-atan_fast(x, y) = atan(x, y)
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+sub_fast(xs...) = -((xs...))
 
-#@ base/fastmath.jl:381-395 made 387 in FastMath
-atan_fast(x::Number, y::Number) = atan_fast(promote(x, y)...)
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+sub_fast(x::Number, y::Number, zs::Number...) = sub_fast(promote(x, y, zs...)...)
 
-#@ base/fastmath.jl:381-395 made 389 in FastMath
-(atan_fast(x::T, y::T) where T <: Number) = atan(x, y)
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(sub_fast(x::T, ys::T...) where T <: Number) = -(x, ys...)
 
-#@ base/fastmath.jl:381-395 made 385 in FastMath
-hypot_fast(x, y) = hypot(x, y)
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+div_fast(xs...) = (/)(xs...)
 
-#@ base/fastmath.jl:381-395 made 387 in FastMath
-hypot_fast(x::Number, y::Number) = hypot_fast(promote(x, y)...)
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+div_fast(x::Number, y::Number, zs::Number...) = div_fast(promote(x, y, zs...)...)
 
-#@ base/fastmath.jl:381-395 made 389 in FastMath
-(hypot_fast(x::T, y::T) where T <: Number) = hypot(x, y)
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(div_fast(x::T, ys::T...) where T <: Number) = /(x, ys...)
 
-#@ base/fastmath.jl:381-395 made 385 in FastMath
-log_fast(x, y) = log(x, y)
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+eq_fast(xs...) = (==)(xs...)
 
-#@ base/fastmath.jl:381-395 made 387 in FastMath
-log_fast(x::Number, y::Number) = log_fast(promote(x, y)...)
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+eq_fast(x::Number, y::Number, zs::Number...) = eq_fast(promote(x, y, zs...)...)
 
-#@ base/fastmath.jl:381-395 made 389 in FastMath
-(log_fast(x::T, y::T) where T <: Number) = log(x, y)
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(eq_fast(x::T, ys::T...) where T <: Number) = ==(x, ys...)
 
-#@ base/fastmath.jl:399-399
-maximum_fast(a; kw...) = Base.reduce(max_fast, a; kw...)
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+ne_fast(xs...) = (!=)(xs...)
 
-#@ base/fastmath.jl:400-400
-minimum_fast(a; kw...) = Base.reduce(min_fast, a; kw...)
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+ne_fast(x::Number, y::Number, zs::Number...) = ne_fast(promote(x, y, zs...)...)
 
-#@ base/fastmath.jl:402-402
-maximum_fast(f, a; kw...) = Base.mapreduce(f, max_fast, a; kw...)
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(ne_fast(x::T, ys::T...) where T <: Number) = !=(x, ys...)
 
-#@ base/fastmath.jl:403-403
-minimum_fast(f, a; kw...) = Base.mapreduce(f, min_fast, a; kw...)
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+lt_fast(xs...) = (<)(xs...)
 
-#@ base/fastmath.jl:405-406
-Base.reducedim_init(f, ::typeof(max_fast), A::AbstractArray, region) =
-    Base.reducedim_init(f, max, A::AbstractArray, region)
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+lt_fast(x::Number, y::Number, zs::Number...) = lt_fast(promote(x, y, zs...)...)
 
-#@ base/fastmath.jl:407-408
-Base.reducedim_init(f, ::typeof(min_fast), A::AbstractArray, region) =
-    Base.reducedim_init(f, min, A::AbstractArray, region)
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(lt_fast(x::T, ys::T...) where T <: Number) = <(x, ys...)
 
-#@ base/fastmath.jl:410-411
-maximum!_fast(r::AbstractArray, A::AbstractArray; kw...) =
-    maximum!_fast(identity, r, A; kw...)
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+le_fast(xs...) = (<=)(xs...)
 
-#@ base/fastmath.jl:412-413
-minimum!_fast(r::AbstractArray, A::AbstractArray; kw...) =
-    minimum!_fast(identity, r, A; kw...)
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+le_fast(x::Number, y::Number, zs::Number...) = le_fast(promote(x, y, zs...)...)
 
-#@ base/fastmath.jl:415-416
-maximum!_fast(f::Function, r::AbstractArray, A::AbstractArray; init::Bool=true) =
-    Base.mapreducedim!(f, max_fast, Base.initarray!(r, f, max, init, A), A)
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(le_fast(x::T, ys::T...) where T <: Number) = <=(x, ys...)
 
-#@ base/fastmath.jl:417-418
-minimum!_fast(f::Function, r::AbstractArray, A::AbstractArray; init::Bool=true) =
-    Base.mapreducedim!(f, min_fast, Base.initarray!(r, f, min, init, A), A)
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+cmp_fast(xs...) = cmp(xs...)
+
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+cmp_fast(x::Number, y::Number, zs::Number...) = cmp_fast(promote(x, y, zs...)...)
+
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(cmp_fast(x::T, ys::T...) where T <: Number) = cmp(x, ys...)
+
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+rem_fast(xs...) = rem(xs...)
+
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+rem_fast(x::Number, y::Number, zs::Number...) = rem_fast(promote(x, y, zs...)...)
+
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(rem_fast(x::T, ys::T...) where T <: Number) = rem(x, ys...)
+
+#@ base/fastmath.jl:254-265 made 258 in FastMath
+minmax_fast(xs...) = minmax(xs...)
+
+#@ base/fastmath.jl:254-265 made 260 in FastMath
+minmax_fast(x::Number, y::Number, zs::Number...) = minmax_fast(promote(x, y, zs...)...)
+
+#@ base/fastmath.jl:254-265 made 263 in FastMath
+(minmax_fast(x::T, ys::T...) where T <: Number) = minmax(x, ys...)
+
+#@ base/fastmath.jl:267-291 made 270 in FastMath
+add_fast(x) = +x
+
+#@ base/fastmath.jl:267-291 made 272 in FastMath
+add_fast(x, y) = x + y
+
+#@ base/fastmath.jl:267-291 made 274 in FastMath
+add_fast(x::Number, y::Number) = add_fast(promote(x, y)...)
+
+#@ base/fastmath.jl:267-291 made 277 in FastMath
+(add_fast(x::T, y::T) where T <: Number) = x + y
+
+#@ base/fastmath.jl:267-291 made 281 in FastMath
+add_fast(a, b, c, xs...) = begin
+        @inline
+        afoldl(add_fast, add_fast(add_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:267-291 made 286 in FastMath
+add_fast(a::Number, b::Number, c::Number, xs::Number...) = add_fast(promote(a, b, c, xs...)...)
+
+#@ base/fastmath.jl:267-291 made 289 in FastMath
+(add_fast(a::T, b::T, c::T, xs::T...) where T <: Number) = begin
+        @inline
+        afoldl(add_fast, add_fast(add_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:267-291 made 270 in FastMath
+mul_fast(x) = (*)(x)
+
+#@ base/fastmath.jl:267-291 made 272 in FastMath
+mul_fast(x, y) = x * y
+
+#@ base/fastmath.jl:267-291 made 274 in FastMath
+mul_fast(x::Number, y::Number) = mul_fast(promote(x, y)...)
+
+#@ base/fastmath.jl:267-291 made 277 in FastMath
+(mul_fast(x::T, y::T) where T <: Number) = x * y
+
+#@ base/fastmath.jl:267-291 made 281 in FastMath
+mul_fast(a, b, c, xs...) = begin
+        @inline
+        afoldl(mul_fast, mul_fast(mul_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:267-291 made 286 in FastMath
+mul_fast(a::Number, b::Number, c::Number, xs::Number...) = mul_fast(promote(a, b, c, xs...)...)
+
+#@ base/fastmath.jl:267-291 made 289 in FastMath
+(mul_fast(a::T, b::T, c::T, xs::T...) where T <: Number) = begin
+        @inline
+        afoldl(mul_fast, mul_fast(mul_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:267-291 made 270 in FastMath
+min_fast(x) = min(x)
+
+#@ base/fastmath.jl:267-291 made 272 in FastMath
+min_fast(x, y) = min(x, y)
+
+#@ base/fastmath.jl:267-291 made 274 in FastMath
+min_fast(x::Number, y::Number) = min_fast(promote(x, y)...)
+
+#@ base/fastmath.jl:267-291 made 277 in FastMath
+(min_fast(x::T, y::T) where T <: Number) = min(x, y)
+
+#@ base/fastmath.jl:267-291 made 281 in FastMath
+min_fast(a, b, c, xs...) = begin
+        @inline
+        afoldl(min_fast, min_fast(min_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:267-291 made 286 in FastMath
+min_fast(a::Number, b::Number, c::Number, xs::Number...) = min_fast(promote(a, b, c, xs...)...)
+
+#@ base/fastmath.jl:267-291 made 289 in FastMath
+(min_fast(a::T, b::T, c::T, xs::T...) where T <: Number) = begin
+        @inline
+        afoldl(min_fast, min_fast(min_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:267-291 made 270 in FastMath
+max_fast(x) = max(x)
+
+#@ base/fastmath.jl:267-291 made 272 in FastMath
+max_fast(x, y) = max(x, y)
+
+#@ base/fastmath.jl:267-291 made 274 in FastMath
+max_fast(x::Number, y::Number) = max_fast(promote(x, y)...)
+
+#@ base/fastmath.jl:267-291 made 277 in FastMath
+(max_fast(x::T, y::T) where T <: Number) = max(x, y)
+
+#@ base/fastmath.jl:267-291 made 281 in FastMath
+max_fast(a, b, c, xs...) = begin
+        @inline
+        afoldl(max_fast, max_fast(max_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:267-291 made 286 in FastMath
+max_fast(a::Number, b::Number, c::Number, xs::Number...) = max_fast(promote(a, b, c, xs...)...)
+
+#@ base/fastmath.jl:267-291 made 289 in FastMath
+(max_fast(a::T, b::T, c::T, xs::T...) where T <: Number) = begin
+        @inline
+        afoldl(max_fast, max_fast(max_fast(a, b), c), xs...)
+    end
+
+#@ base/fastmath.jl:300-303
+@inline function pow_fast(x::T, y::Integer) where T <: Base.IEEEFloat
+    z = y % Int32
+    z == y ? pow_fast(x, z) : x^y
+end
+
+#@ base/fastmath.jl:304-304 signature
+pow_fast(x::Float16, y::Int32) = Core._unheld_body()

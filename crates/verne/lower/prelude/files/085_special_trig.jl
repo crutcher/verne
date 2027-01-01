@@ -1,346 +1,298 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/special/trig.jl:934-957
-function sinpi(_x::T) where T<:IEEEFloat
-    x = abs(_x)
-    if !isfinite(x)
-        isnan(x) && return x
-        return throw_finite_domainerror(:sinpi, x)
-    end
-    # For large x, answers are all 1 or zero.
-    x >= maxintfloat(T) && return copysign(zero(T), _x)
+#@ base/special/trig.jl:500-554
+function atan(x::T) where T<:Union{Float32, Float64}
+    # Method
+    #   1. Reduce x to positive by atan(x) = -atan(-x).
+    #   2. According to the integer k=4t+0.25 chopped, t=x, the argument
+    #      is further reduced to one of the following intervals and the
+    #      arctangent of t is evaluated by the corresponding formula:
+    #
+    #      [0,7/16]      atan(x) = t-t^3*(a1+t^2*(a2+...(a10+t^2*a11)...)
+    #      [7/16,11/16]  atan(x) = atan(1/2) + atan( (t-0.5)/(1+t/2) )
+    #      [11/16.19/16] atan(x) = atan( 1 ) + atan( (t-1)/(1+t) )
+    #      [19/16,39/16] atan(x) = atan(3/2) + atan( (t-1.5)/(1+1.5t) )
+    #      [39/16,INF]   atan(x) = atan(INF) + atan( -1/t )
+    #
+    #  If isnan(x) is true, then the nan value will eventually be passed to
+    #  atan_pq(x) and return the appropriate nan value.
 
-    # reduce to interval [0, 0.5]
-    n = round(2*x)
-    rx = float(muladd(T(-.5), n, x))
-    n = Int64(n) & 3
-    if n==0
-        res = sinpi_kernel(rx)
-    elseif n==1
-        res = cospi_kernel(rx)
-    elseif n==2
-        res = zero(T)-sinpi_kernel(rx)
+    absx = abs(x)
+    if absx >= ATAN_LARGE_X(T)
+        return copysign(T(1.5707963267948966), x)
+    end
+    if absx < T(7/16)
+        # no reduction needed
+        if absx < ATAN_SMALL_X(T)
+            return x
+        end
+        p, q = atan_pq(x)
+        return x - x*(p + q)
+    end
+    xsign = sign(x)
+    if absx < T(19/16) # 7/16 <= |x| < 19/16
+        if absx < T(11/16) # 7/16 <= |x| <11/16
+            hi = ATAN_1_O_2_HI(T)
+            lo = ATAN_1_O_2_LO(T)
+            x = (T(2.0)*absx - T(1.0))/(T(2.0) + absx)
+        else # 11/16 <= |x| < 19/16
+            hi = ATAN_2_O_2_HI(T)
+            lo = ATAN_2_O_2_LO(T)
+            x  = (absx - T(1.0))/(absx + T(1.0))
+        end
     else
-        res = zero(T)-cospi_kernel(rx)
+        if absx < T(39/16)  # 19/16 <= |x| < 39/16
+            hi = ATAN_3_O_2_HI(T)
+            lo = ATAN_3_O_2_LO(T)
+            x = (absx - T(1.5))/(T(1.0) + T(1.5)*absx)
+        else # 39/16 <= |x| < upper threshold (2.0^66 or 2.0f0^26)
+            hi = ATAN_INF_HI(T)
+            lo = ATAN_INF_LO(T)
+            x  = -T(1.0)/absx
+        end
     end
-    return ifelse(signbit(_x), -res, res)
+    # end of argument reduction
+    p, q = atan_pq(x)
+    z = hi - ((x*(p + q) - lo) - x)
+    copysign(z, xsign)
 end
 
-#@ base/special/trig.jl:968-990
-function cospi(x::T) where T<:IEEEFloat
-    x = abs(x)
-    if !isfinite(x)
-        isnan(x) && return x
-        return throw_finite_domainerror(:cospi, x)
+#@ base/special/trig.jl:556-556
+ATAN2_PI_LO(::Type{Float32}) = -8.7422776573f-08
+
+#@ base/special/trig.jl:557-557
+ATAN2_RATIO_BIT_SHIFT(::Type{Float32}) = 23
+
+#@ base/special/trig.jl:558-558
+ATAN2_RATIO_THRESHOLD(::Type{Float32}) = 26
+
+#@ base/special/trig.jl:560-560
+ATAN2_PI_LO(::Type{Float64}) = 1.2246467991473531772E-16
+
+#@ base/special/trig.jl:561-561
+ATAN2_RATIO_BIT_SHIFT(::Type{Float64}) = 20
+
+#@ base/special/trig.jl:562-562
+ATAN2_RATIO_THRESHOLD(::Type{Float64}) = 60
+
+#@ base/special/trig.jl:564-655
+function atan(y::T, x::T) where T<:Union{Float32, Float64}
+    # Method :
+    #    M1) Reduce y to positive by atan2(y,x)=-atan2(-y,x).
+    #    M2) Reduce x to positive by (if x and y are unexceptional):
+    #        ARG (x+iy) = arctan(y/x)          ... if x > 0,
+    #        ARG (x+iy) = pi - arctan[y/(-x)]   ... if x < 0,
+    #
+    # Special cases:
+    #
+    #    S1) ATAN2((anything), NaN ) is NaN;
+    #    S2) ATAN2(NAN , (anything) ) is NaN;
+    #    S3) ATAN2(+-0, +(anything but NaN)) is +-0  ;
+    #    S4) ATAN2(+-0, -(anything but NaN)) is +-pi ;
+    #    S5) ATAN2(+-(anything but 0 and NaN), 0) is +-pi/2;
+    #    S6) ATAN2(+-(anything but INF and NaN), +INF) is +-0 ;
+    #    S7) ATAN2(+-(anything but INF and NaN), -INF) is +-pi;
+    #    S8) ATAN2(+-INF,+INF ) is +-pi/4 ;
+    #    S9) ATAN2(+-INF,-INF ) is +-3pi/4;
+    #    S10) ATAN2(+-INF, (anything but,0,NaN, and INF)) is +-pi/2;
+    if isnan(x) | isnan(y) # S1 or S2
+        return isnan(x) ? x : y
     end
-    # For large x, answers are all 1 or zero.
-    x >= maxintfloat(T) && return one(T)
 
-    # reduce to interval [0, 0.5]
-    n = round(2*x)
-    rx = float(muladd(T(-.5), n, x))
-    n = Int64(n) & 3
-    if n==0
-        return cospi_kernel(rx)
-    elseif n==1
-        return zero(T)-sinpi_kernel(rx)
-    elseif n==2
-        return zero(T)-cospi_kernel(rx)
-    else
-        return sinpi_kernel(rx)
+    if x == T(1.0) # then y/x = y and x > 0, see M2
+        return atan(y)
     end
-end
+    # generate an m ∈ {0, 1, 2, 3} to branch off of
+    m = 2*signbit(x) + 1*signbit(y)
 
-#@ base/special/trig.jl:1005-1030
-function sincospi(_x::T) where T<:IEEEFloat
-    x = abs(_x)
-    if !isfinite(x)
-        isnan(x) && return x, x
-        return throw_finite_domainerror(:sincospi, x)
+    if iszero(y)
+        if m == 0 || m == 1
+            return y # atan(+-0, +anything) = +-0
+        elseif m == 2
+            return T(pi) # atan(+0, -anything) = pi
+        elseif m == 3
+            return -T(pi) # atan(-0, -anything) =-pi
+        end
+    elseif iszero(x)
+        return flipsign(T(pi)/2, y)
     end
-    # For large x, answers are all 1 or zero.
-    x >= maxintfloat(T) && return (copysign(zero(T), _x), one(T))
 
-    # reduce to interval [0, 0.5]
-    n = round(2*x)
-    rx = float(muladd(T(-.5), n, x))
-    n = Int64(n) & 3
-    si, co = sinpi_kernel(rx),cospi_kernel(rx)
-    if n==0
-        si, co = si, co
-    elseif n==1
-        si, co  = co, zero(T)-si
-    elseif n==2
-        si, co  = zero(T)-si, zero(T)-co
-    else
-        si, co  = zero(T)-co, si
-    end
-    si = ifelse(signbit(_x), -si, si)
-    return si, co
-end
-
-#@ base/special/trig.jl:1044-1072
-function tanpi(_x::T) where T<:IEEEFloat
-    # This is modified from sincospi.
-    # Would it be faster or more accurate to make a tanpi_kernel?
-    x = abs(_x)
-    if !isfinite(x)
-        isnan(x) && return x
-        return throw_finite_domainerror(:tanpi, x)
-    end
-    # For large x, answers are all zero.
-    # All integer values for floats larger than maxintfloat are even.
-    x >= maxintfloat(T) && return copysign(zero(T), _x)
-
-    # reduce to interval [0, 0.5]
-    n = round(2*x)
-    rx = float(muladd(T(-.5), n, x))
-    n = Int64(n) & 3
-    si, co = sinpi_kernel_wide(rx), cospi_kernel_wide(rx)
-    if n==0
-        si, co = si, co
-    elseif n==1
-        si, co  = co, zero(T)-si
-    elseif n==2
-        si, co  = zero(T)-si, zero(T)-co
-    else
-        si, co  = zero(T)-co, si
-    end
-    si = ifelse(signbit(_x), -si, si)
-    return float(T)(si / co)
-end
-
-#@ base/special/trig.jl:1074-1074
-sinpi(x::Integer) = x >= 0 ? zero(float(x)) : -zero(float(x))
-
-#@ base/special/trig.jl:1075-1075
-cospi(x::Integer) = isodd(x) ? -one(float(x)) : one(float(x))
-
-#@ base/special/trig.jl:1076-1077
-tanpi(x::Integer) = x >= 0 ? (isodd(x) ? -zero(float(x)) : zero(float(x))) :
-                             (isodd(x) ? zero(float(x)) : -zero(float(x)))
-
-#@ base/special/trig.jl:1078-1078
-sincospi(x::Integer) = (sinpi(x), cospi(x))
-
-#@ base/special/trig.jl:1079-1079
-sinpi(x::AbstractFloat) = sin(pi*x)
-
-#@ base/special/trig.jl:1080-1080
-cospi(x::AbstractFloat) = cos(pi*x)
-
-#@ base/special/trig.jl:1081-1081
-sincospi(x::AbstractFloat) = sincos(pi*x)
-
-#@ base/special/trig.jl:1082-1082
-tanpi(x::AbstractFloat) = tan(pi*x)
-
-#@ base/special/trig.jl:1084-1091
-function tanpi(z::Complex)
-    zr, zi = reim(z)
-    iszero(zi) && return Complex(tanpi(zr))
-    sr, cr = sincospi(zr)
-    ti = tanh(zi * pi)
-    cz = Complex(cr, ti * sr)
-    Complex(sr, ti * cr) * cz / abs2(cz)
-end
-
-#@ base/special/trig.jl:1093-1124
-function sinpi(z::Complex{T}) where T
-    F = float(T)
-    zr, zi = reim(z)
-    if isinteger(zr)
-        # zr = ...,-2,-1,0,1,2,...
-        # sin(pi*zr) == ±0
-        # cos(pi*zr) == ±1
-        # cosh(pi*zi) > 0
-        s = copysign(zero(F),zr)
-        c_pos = isa(zr,Integer) ? iseven(zr) : isinteger(zr/2)
-        sh = sinh(pi*zi)
-        Complex(s, c_pos ? sh : -sh)
-    elseif isinteger(2*zr)
-        # zr = ...,-1.5,-0.5,0.5,1.5,2.5,...
-        # sin(pi*zr) == ±1
-        # cos(pi*zr) == +0
-        # sign(sinh(pi*zi)) == sign(zi)
-        s_pos = isinteger((2*zr-1)/4)
-        ch = cosh(pi*zi)
-        Complex(s_pos ? ch : -ch, isnan(zi) ? zero(F) : copysign(zero(F),zi))
-    elseif !isfinite(zr)
-        if zi == 0 || isinf(zi)
-            Complex(F(NaN), F(zi))
+    if isinf(x)
+        if isinf(y)
+            if m == 0
+                return T(pi)/4  # atan(+Inf), +Inf))
+            elseif m == 1
+                return -T(pi)/4 # atan(-Inf), +Inf))
+            elseif m == 2
+                return 3*T(pi)/4 # atan(+Inf, -Inf)
+            elseif m == 3
+                return -3*T(pi)/4 # atan(-Inf,-Inf)
+            end
         else
-            Complex(F(NaN), F(NaN))
+            if m == 0
+                return zero(T)  # atan(+...,+Inf) */
+            elseif m == 1
+                return -zero(T) # atan(-...,+Inf) */
+            elseif m == 2
+                return T(pi)    # atan(+...,-Inf) */
+            elseif m == 3
+                return -T(pi)   # atan(-...,-Inf) */
+            end
         end
-    else
-        pizi = pi*zi
-        sipi, copi = sincospi(zr)
-        Complex(sipi*cosh(pizi), copi*sinh(pizi))
+    end
+
+    # x wasn't Inf, but y is
+    isinf(y) && return copysign(T(pi)/2, y)
+
+    ypw = poshighword(y)
+    xpw = poshighword(x)
+    # compute y/x for Float32
+    k = reinterpret(Int32, ypw -% xpw)>>ATAN2_RATIO_BIT_SHIFT(T)
+
+    if k > ATAN2_RATIO_THRESHOLD(T) # |y/x| >  threshold
+        z=T(pi)/2+T(0.5)*ATAN2_PI_LO(T)
+        m&=1;
+    elseif x<0 && k < -ATAN2_RATIO_THRESHOLD(T) # 0 > |y|/x > threshold
+        z = zero(T)
+    else #safe to do y/x
+        z = atan(abs(y/x))
+    end
+
+    if m == 0
+        return z # atan(+,+)
+    elseif m == 1
+        return -z # atan(-,+)
+    elseif m == 2
+        return T(pi)-(z-ATAN2_PI_LO(T)) # atan(+,-)
+    else # default case m == 3
+        return (z-ATAN2_PI_LO(T))-T(pi) # atan(-,-)
     end
 end
 
-#@ base/special/trig.jl:1126-1160
-function cospi(z::Complex{T}) where T
-    F = float(T)
-    zr, zi = reim(z)
-    if isinteger(zr)
-        # zr = ...,-2,-1,0,1,2,...
-        # sin(pi*zr) == ±0
-        # cos(pi*zr) == ±1
-        # sign(sinh(pi*zi)) == sign(zi)
-        # cosh(pi*zi) > 0
-        s = copysign(zero(F),zr)
-        c_pos = isa(zr,Integer) ? iseven(zr) : isinteger(zr/2)
-        ch = cosh(pi*zi)
-        Complex(c_pos ? ch : -ch, isnan(zi) ? s : -flipsign(s,zi))
-    elseif isinteger(2*zr)
-        # zr = ...,-1.5,-0.5,0.5,1.5,2.5,...
-        # sin(pi*zr) == ±1
-        # cos(pi*zr) == +0
-        # sign(sinh(pi*zi)) == sign(zi)
-        s_pos = isinteger((2*zr-1)/4)
-        sh = sinh(pi*zi)
-        Complex(zero(F), s_pos ? -sh : sh)
-    elseif !isfinite(zr)
-        if zi == 0
-            Complex(F(NaN), isnan(zr) ? zero(F) : -flipsign(F(zi),zr))
-        elseif isinf(zi)
-            Complex(F(Inf), F(NaN))
-        else
-            Complex(F(NaN), F(NaN))
-        end
-    else
-        pizi = pi*zi
-        sipi, copi = sincospi(zr)
-        Complex(copi*cosh(pizi), -sipi*sinh(pizi))
+#@ base/special/trig.jl:657-657
+ACOS_X_MIN_THRESHOLD(::Type{Float32}) = 2.0f0^-26
+
+#@ base/special/trig.jl:658-658
+ACOS_X_MIN_THRESHOLD(::Type{Float64}) = 2.0^-57
+
+#@ base/special/trig.jl:659-659
+PIO2_HI(::Type{Float32}) = 1.5707962513f+00
+
+#@ base/special/trig.jl:660-660
+PIO2_LO(::Type{Float32}) = 7.5497894159f-08
+
+#@ base/special/trig.jl:661-661
+PIO2_HI(::Type{Float64}) = 1.57079632679489655800e+00
+
+#@ base/special/trig.jl:662-662
+PIO2_LO(::Type{Float64}) = 6.12323399573676603587e-17
+
+#@ base/special/trig.jl:663-663
+ACOS_PI(::Type{Float32}) = 3.1415925026f+00
+
+#@ base/special/trig.jl:664-664
+ACOS_PI(::Type{Float64}) = 3.14159265358979311600e+00
+
+#@ base/special/trig.jl:665-665
+@inline ACOS_CORRECT_LOWWORD(::Type{Float32}, x) = reinterpret(Float32, (reinterpret(UInt32, x) & 0xfffff000))
+
+#@ base/special/trig.jl:666-666
+@inline ACOS_CORRECT_LOWWORD(::Type{Float64}, x) = reinterpret(Float64, (reinterpret(UInt64, x) >> 32) << 32)
+
+#@ base/special/trig.jl:668-668
+@noinline acos_domain_error(x) = throw(DomainError(x, "acos(x) not defined for |x| > 1"))
+
+#@ base/special/trig.jl:669-722
+function acos(x::T) where T <: Union{Float32, Float64}
+    # Method :
+    #    acos(x)  = pi/2 - asin(x)
+    #    acos(-x) = pi/2 + asin(x)
+    # As a result, we use the same rational approximation (arc_tRt) as in asin.
+    # See the comments in asin for more information about this approximation.
+    # 1) For |x| <= 0.5
+    #    acos(x) = pi/2 - (x + x*x^2*R(x^2))
+    # 2) For x < -0.5
+    #    acos(x) = pi - 2asin(sqrt((1 - |x|)/2))
+    #        = pi - 0.5*(s+s*z*R(z))
+    # where z=(1-|x|)/2, s=sqrt(z)
+    # 3) For x > 0.5
+    #     acos(x) = pi/2 - (pi/2 - 2asin(sqrt((1 - x)/2)))
+    #        = 2asin(sqrt((1 - x)/2))
+    #        = 2s + 2s*z*R(z)     ...z=(1 - x)/2, s=sqrt(z)
+    #        = 2f + (2c + 2s*z*R(z))
+    #    where f=hi part of s, and c = (z - f*f)/(s + f) is the correction term
+    #    for f so that f + c ~ sqrt(z).
+
+    # Special cases:
+    #    4) if x is NaN, return x itself;
+    #    5) if |x|>1 throw warning.
+
+    absx = abs(x)
+    if absx >= T(1.0)
+        # acos(-1) = π, acos(1) = 0
+        absx == T(1.0) && return x > T(0.0) ? T(0.0) : T(pi)
+        # acos(x) is not defined for |x| > 1
+        acos_domain_error(x) # see 5) above
+    elseif absx < T(1.0)/2 # see 1) above
+        # if |x| sufficiently small, acos(x) ≈ pi/2
+        absx < ACOS_X_MIN_THRESHOLD(T) && return T(pi)/2
+        # if |x| < 0.5 we have acos(x) = pi/2 - (x + x*x^2*R(x^2))
+        return PIO2_HI(T) - (x - (PIO2_LO(T) - x*arc_tRt(x*x)))
+    end
+    z = (T(1.0) - absx)*T(0.5)
+    zRz = arc_tRt(z)
+    s = sqrt_llvm(z)
+    if x < T(0.0) # see 2) above
+        return ACOS_PI(T) - T(2.0)*(s + (zRz*s - PIO2_LO(T)))
+    else # see 3) above
+        # if x > 0.5 we have
+        # acos(x) = pi/2 - (pi/2 - 2asin(sqrt((1-x)/2)))
+        #         = 2asin(sqrt((1-x)/2))
+        #         = 2s + 2s*z*R(z)    ...z=(1-x)/2, s=sqrt(z)
+        #         = 2f + (2c + 2s*z*R(z))
+        # where f=hi part of s, and c = (z-f*f)/(s+f) is the correction term
+        # for f so that f+c ~ sqrt(z).
+        df = ACOS_CORRECT_LOWWORD(T, s)
+        c  = (z - df*df)/(s + df)
+        return T(2.0)*(df + (zRz*s + c))
     end
 end
 
-#@ base/special/trig.jl:1162-1207
-function sincospi(z::Complex{T}) where T
-    F = float(T)
-    zr, zi = reim(z)
-    if isinteger(zr)
-        # zr = ...,-2,-1,0,1,2,...
-        # sin(pi*zr) == ±0
-        # cos(pi*zr) == ±1
-        # cosh(pi*zi) > 0
-        s = copysign(zero(F),zr)
-        c_pos = isa(zr,Integer) ? iseven(zr) : isinteger(zr/2)
-        pizi = pi*zi
-        sh, ch = sinh(pizi), cosh(pizi)
-        (
-            Complex(s, c_pos ? sh : -sh),
-            Complex(c_pos ? ch : -ch, isnan(zi) ? s : -flipsign(s,zi)),
-        )
-    elseif isinteger(2*zr)
-        # zr = ...,-1.5,-0.5,0.5,1.5,2.5,...
-        # sin(pi*zr) == ±1
-        # cos(pi*zr) == +0
-        # sign(sinh(pi*zi)) == sign(zi)
-        s_pos = isinteger((2*zr-1)/4)
-        pizi = pi*zi
-        sh, ch = sinh(pizi), cosh(pizi)
-        (
-            Complex(s_pos ? ch : -ch, isnan(zi) ? zero(F) : copysign(zero(F),zi)),
-            Complex(zero(F), s_pos ? -sh : sh),
-        )
-    elseif !isfinite(zr)
-        if zi == 0
-            Complex(F(NaN), F(zi)), Complex(F(NaN), isnan(zr) ? zero(F) : -flipsign(F(zi),zr))
-        elseif isinf(zi)
-            Complex(F(NaN), F(zi)), Complex(F(Inf), F(NaN))
-        else
-            Complex(F(NaN), F(NaN)), Complex(F(NaN), F(NaN))
-        end
-    else
-        pizi = pi*zi
-        sipi, copi = sincospi(zr)
-        sihpi, cohpi = sinh(pizi), cosh(pizi)
-        (
-            Complex(sipi*cohpi, copi*sihpi),
-            Complex(copi*cohpi, -sipi*sihpi),
-        )
-    end
+#@ base/special/trig.jl:725-727
+@inline function sinpi_kernel(x::Float64)
+    _sinpi_kernel_f64(x)
 end
 
-#@ base/special/trig.jl:1217-1217
-fastabs(x::Number) = abs(x)
-
-#@ base/special/trig.jl:1218-1218
-fastabs(z::Complex) = abs(real(z)) + abs(imag(z))
-
-#@ base/special/trig.jl:1221-1221
-isinf_real(x::Real) = isinf(x)
-
-#@ base/special/trig.jl:1222-1222
-isinf_real(x::Complex) = isinf(real(x)) && isfinite(imag(x))
-
-#@ base/special/trig.jl:1223-1223
-isinf_real(x::Number) = false
-
-#@ base/special/trig.jl:1234-1234
-sinc(x::Number) = _sinc(float(x))
-
-#@ base/special/trig.jl:1235-1235
-sinc(x::Integer) = iszero(x) ? one(x) : zero(x)
-
-#@ base/special/trig.jl:1236-1236
-_sinc(x::Number) = iszero(x) ? one(x) : isinf_real(x) ? zero(x) : sinpi(x)/(pi*x)
-
-#@ base/special/trig.jl:1237-1237
-_sinc_threshold(::Type{Float64}) = 0.001
-
-#@ base/special/trig.jl:1238-1238
-_sinc_threshold(::Type{Float32}) = 0.05f0
-
-#@ base/special/trig.jl:1241-1241
-_sinc(x::Float16) = Float16(_sinc(Float32(x)))
-
-#@ base/special/trig.jl:1242-1242
-_sinc(x::ComplexF16) = ComplexF16(_sinc(ComplexF32(x)))
-
-#@ base/special/trig.jl:1254-1254
-cosc(x::Number) = _cosc(float(x))
-
-#@ base/special/trig.jl:1255-1258
-function _cosc_generic(x)
-    pi_x = pi * x
-    (pi_x*cospi(x)-sinpi(x))/(pi_x*x)
+#@ base/special/trig.jl:728-730
+@inline function sinpi_kernel_wide(x::Float64)
+    _sinpi_kernel_f64(x)
 end
 
-#@ base/special/trig.jl:1259-1281
-function _cosc(x::Number)
-    # naive cosc formula is susceptible to catastrophic
-    # cancellation error near x=0, so we use the Taylor series
-    # for small enough |x|.
-    if fastabs(x) < 0.5
-        # generic Taylor series: π ∑ (-1)^n (πx)^{2n-1}/a(n) where
-        # a(n) = (1+2n)*(2n-1)! (= OEIS A174549)
-        s = (term = -(π*x))/3
-        iszero(s) && return s  # preserve floating-point signed zero
-        π²x² = term^2
-        ε = eps(fastabs(term)) # error threshold to stop sum
-        n = 1
-        while true
-            n += 1
-            term *= π²x²/((1-2n)*(2n-2))
-            s += (δs = term/(1+2n))
-            fastabs(δs) ≤ ε && break
-        end
-        return π*s
-    else
-        return isinf_real(x) ? zero(x) : _cosc_generic(x)
-    end
+#@ base/special/trig.jl:731-733
+@inline function sinpi_kernel(x::Float32)
+    _sinpi_kernel_f32(x)
 end
 
-#@ base/special/trig.jl:1384-1391
-function _cosc(x::Union{Float32, Float64})
-    if x isa Float32
-        pols = _cosc_f32
-    else
-        pols = _cosc_f64
-    end
-    _cos_cardinal_eval(x, pols)
+#@ base/special/trig.jl:734-738
+@inline function sinpi_kernel_wide(x::Float32)
+    x = Float64(x)
+    return x*evalpoly(x*x, (3.1415926535762266, -5.167712769188119,
+                            2.5501626483206374, -0.5992021090314925, 0.08100185277841528))
+end
+
+#@ base/special/trig.jl:740-742
+@inline function sinpi_kernel(x::Float16)
+    Float16(sinpi_kernel_wide(x))
+end
+
+#@ base/special/trig.jl:743-746
+@inline function sinpi_kernel_wide(x::Float16)
+    x = Float32(x)
+    return x*evalpoly(x*x, (3.1415927f0, -5.1677127f0, 2.5501626f0, -0.5992021f0, 0.081001855f0))
+end
+
+#@ base/special/trig.jl:749-751
+@inline function cospi_kernel(x::Float64)
+    _cospi_kernel_f64(x)
 end

@@ -16,13 +16,14 @@
 
 include(joinpath(@__DIR__, "gen_common.jl"))
 include(joinpath(@__DIR__, "base_loops.jl"))
+include(joinpath(@__DIR__, "base_signatures.jl"))
 
 const PRELUDE = [joinpath(ROOT, crate_path("lower"), "prelude", d) for d in ("base", "files")]
 
 # Each pin: the file under base/, and its first and last lines.
 pins = Tuple{String, Int, Int}[]
 for d in filter(isdir, PRELUDE), f in sort(readdir(d)), l in eachline(joinpath(d, f))
-    m = match(r"^#@ base/(\S+):(\d+)-(\d+)$", l)
+    m = match(r"^#@ base/(\S+):(\d+)-(\d+)(?: signature)?$", l)
     m === nothing || push!(pins, (m[1], parse(Int, m[2]), parse(Int, m[3])))
 end
 # The methods of the definitions that the prelude holds of a loop's (`#@ base/FILE.jl:A-B made L in MODULE`, `base_loops.jl`): those
@@ -33,7 +34,7 @@ let want = Dict{Tuple{String, Int, Int, String}, Set{String}}(), at = nothing, t
     for d in filter(isdir, PRELUDE), f in sort(readdir(d)), l in [readlines(joinpath(d, f)); "#@"]
         if startswith(l, "#@")
             close()
-            m = match(r"^#@ base/(\S+):(\d+)-(\d+) made \d+(?: in (\S+))?$", l)
+            m = match(r"^#@ base/(\S+):(\d+)-(\d+) made \d+(?: in (\S+))?(?: signature)?$", l)
             at = m === nothing ? nothing : (String(m[1]), parse(Int, m[2]), parse(Int, m[3]), String(something(m[4], "")))
             empty!(text)
         else
@@ -44,7 +45,7 @@ let want = Dict{Tuple{String, Int, Int, String}, Set{String}}(), at = nothing, t
     for ((file, a, b, path), ts) in want
         k = 0
         for x in made(file, a, b, base_module(path))
-            x.text in ts && (k += 1; union!(looped, x.methods))
+            (x.text in ts || signature_of(x.text) in ts) && (k += 1; union!(looped, x.methods))
         end
         k >= length(ts) || error("base/$file:$a-$b: $(length(ts) - k) blocks that the reference's loop doesn't make")
     end
@@ -73,8 +74,6 @@ agrees = [
     ("ntuple.jl", 89, "tuple.jl:676",
      "`reverse(t::NTuple{N})` is `ntuple(i -> t[end+1-i], Val(N))::typeof(t)`: t's items in reverse order, " *
      "as `revargs(t...)` builds them; every index is in bounds and the assertion holds, so neither throws"),
-    ("array.jl", 1055, "array.jl:1059",
-     "`__safe_setindex!(A::Vector{Any}, x, i::Int)`: `convert(Any, x)` is `x`, which the held ones store in the same way"),
 ]
 agreed = Set{Tuple{String, Int}}()
 function agrees_held(m::Method)

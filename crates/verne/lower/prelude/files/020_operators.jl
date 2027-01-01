@@ -59,6 +59,9 @@ isunordered(x::AbstractFloat) = isnan(x)
 #@ base/operators.jl:296-296
 isunordered(::Missing) = true
 
+#@ base/operators.jl:298-298 signature
+==(T::Type, S::Type) = Core._unheld_body()
+
 #@ base/operators.jl:299-299
 ==(T::TypeVar, S::Type) = false
 

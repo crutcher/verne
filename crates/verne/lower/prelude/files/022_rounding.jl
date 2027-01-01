@@ -76,6 +76,12 @@ function from_fenv(r::Integer)
     end
 end
 
+#@ base/rounding.jl:219-219 signature
+setrounding_raw(::Type{<:Union{Float32,Float64}}, i::Integer) = Core._unheld_body()
+
+#@ base/rounding.jl:220-220 signature
+rounding_raw(::Type{<:Union{Float32,Float64}}) = Core._unheld_body()
+
 #@ base/rounding.jl:222-222
 rounding(::Type{T}) where {T<:Union{Float32,Float64}} = from_fenv(rounding_raw(T))
 
@@ -106,6 +112,12 @@ function setrounding_raw(f::Function, ::Type{T}, rounding) where T
         setrounding_raw(T,old_rounding_raw)
     end
 end
+
+#@ base/rounding.jl:313-313 signature
+set_zero_subnormals(yes::Bool) = Core._unheld_body()
+
+#@ base/rounding.jl:325-325 signature
+get_zero_subnormals() = Core._unheld_body()
 
 #@ base/rounding.jl:413-413
 function round end

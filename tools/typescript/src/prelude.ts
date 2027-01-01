@@ -38,6 +38,10 @@
  * A `made` pin, `#@ base/FILE.jl:A-B made L` (`made L in Math` in `Base.Math`), is one definition that the `@eval`
  * statement of those lines makes, whose methods are at line L (#4424): `--check` asks `tools/julia/base_loops.jl`, which
  * runs the statement under the reference, that it makes a definition of just this text there.
+ *
+ * A `signature` pin, `#@ base/FILE.jl:A-B signature` (and `made L signature`), is the signature of the definition at those lines,
+ * whose body Verne refuses, with `Core._unheld_body()` for its body (#2061): dispatch weighs the method as the
+ * reference does, and a call that it would answer is refused. `--check` has `tools/julia/base_signatures.jl` write it again.
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,9 +62,9 @@ export const SPEC_OUTPUT = `${cratePath("lower")}/specs/PreludeText.antt`;
 export const PROOF_OUTPUT = `${cratePath("lower")}/proofs/PreludeText.antt`;
 
 /** A pinned block: where it stands in the prelude, the rc1 file and lines it claims, and its text. */
-export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[]; expanded: boolean; made?: { line: number; module: string } };
+export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[]; expanded: boolean; made?: { line: number; module: string }; signature: boolean };
 
-const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)(?:( expanded)| made (\d+)(?: in ([A-Za-z.]+))?)?$/;
+const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)(?:( expanded)| made (\d+)(?: in ([A-Za-z.]+))?)?( signature)?$/;
 
 /** The `.jl` files of one directory of the prelude, in path order; none if it doesn't exist. */
 function filesIn(root: string, dir: string): string[] {
@@ -101,13 +105,13 @@ export function blocks(file: string, text: string): { blocks: Block[]; problems:
       close();
       const m = PIN.exec(l);
       if (m === null) {
-        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\`, or that and \`expanded\` or \`made L\`, not \`${l}\``);
+        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\`, or that and \`expanded\`, \`made L\` or \`signature\`, not \`${l}\``);
         return;
       }
       const from = Number(m[2]);
       const to = Number(m[3]);
       if (from < 1 || to < from) problems.push(`${file}:${i + 1}: the lines ${from}-${to} are no range`);
-      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [], expanded: m[4] !== undefined, ...(m[5] === undefined ? {} : { made: { line: Number(m[5]), module: m[6] ?? "" } }) };
+      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [], expanded: m[4] !== undefined, signature: m[7] !== undefined, ...(m[5] === undefined ? {} : { made: { line: Number(m[5]), module: m[6] ?? "" } }) };
     } else if (cur !== null) {
       cur.lines.push(l);
     }
@@ -168,6 +172,26 @@ export function expansionScript(es: Expansion[]): string {
   ].join("\n");
 }
 
+/** The signatures (`tools/julia/base_signatures.jl`) of definitions, each with the body that refuses. */
+function signatures(texts: string[], dir: string): string[] {
+  if (texts.length === 0) return [];
+  writeFileSync(join(dir, "texts"), texts.map((t) => Buffer.from(t, "utf8").toString("hex") + "\n").join(""));
+  const r = spawnSync(join(ROOT, "tools/shell/julia_probe.sh"), [join(ROOT, "tools/julia/base_signatures.jl"), join(dir, "texts")], { encoding: "utf8", maxBuffer: 1 << 28 });
+  if (r.status !== 0) throw new Error(`base_signatures.jl failed:\n${r.stderr}`);
+  return r.stdout.split("\n").map((h) => Buffer.from(h, "hex").toString("utf8"));
+}
+
+/** The `signature` blocks (#2061) that aren't the signature of the reference's lines, one line for each. */
+function notSigned(bs: Block[], share: string): string[] {
+  const dir = mkdtempSync(join(tmpdir(), "prelude-"));
+  try {
+    const got = signatures(bs.map((b) => readFileSync(join(share, b.rc1), "utf8").split("\n").slice(b.from - 1, b.to).join("\n") + "\n"), dir);
+    return bs.flatMap((b, i) => (got[i] === b.lines.join("\n") ? [] : [`${b.file}:${b.line}: not the signature of ${b.rc1}:${b.from}-${b.to}`]));
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+}
+
 /** The `made` blocks that the reference's statements don't make (#4424), one line for each. */
 function notMade(bs: Block[]): string[] {
   if (bs.length === 0) return [];
@@ -178,6 +202,10 @@ function notMade(bs: Block[]): string[] {
     const r = spawnSync(join(ROOT, "tools/shell/julia_probe.sh"), [join(ROOT, "tools/julia/base_loops.jl"), join(dir, "loops")], { encoding: "utf8", maxBuffer: 1 << 28 });
     if (r.status !== 0) return [`base_loops.jl failed:\n${r.stderr}`];
     const made = new Set(r.stdout.trimEnd().split("\n").map((l) => { const c = l.split("\t"); return [...c.slice(0, 4), c[6]].join("\t"); }));
+    // A `signature` block holds the signature of one of them.
+    const all = [...made].map((l) => l.split("\t"));
+    const sigs = signatures(bs.some((b) => b.signature) ? all.map((c) => Buffer.from(c[4]!, "hex").toString("utf8")) : [], dir);
+    sigs.forEach((s, i) => { if (s !== "") made.add([...all[i]!.slice(0, 4), Buffer.from(s, "utf8").toString("hex")].join("\t")); });
     return bs.filter((b) => !made.has([where(b), b.made!.line, Buffer.from(b.lines.join("\n")).toString("hex")].join("\t")))
       .map((b) => `${b.file}:${b.line}: the statement at ${b.rc1}:${b.from}-${b.to} makes no such definition at line ${b.made!.line}`);
   } finally {
@@ -507,6 +535,7 @@ function main(args: string[]): number {
   const { parts, problems } = partsOf();
   const expanded: Expansion[] = [];
   const made: Block[] = [];
+  const signed: Block[] = [];
   let count = 0;
   for (const f of [...sourceFiles(), TRIG_KERNELS]) {
     const got = blocks(f, readFileSync(join(ROOT, f), "utf8"));
@@ -523,6 +552,10 @@ function main(args: string[]): number {
         made.push(b);
         continue;
       }
+      if (b.signature) {
+        signed.push(b);
+        continue;
+      }
       let text: string;
       try {
         text = readFileSync(join(share, b.rc1), "utf8");
@@ -534,7 +567,7 @@ function main(args: string[]): number {
       if (d !== null) problems.push(d);
     }
   }
-  problems.push(...notMade(made));
+  problems.push(...notMade(made), ...notSigned(signed, share));
   if (problems.length === 0) {
     const checks = `include(popfirst!(ARGS))\n${expansionScript(expanded)}`;
     const cmd = [

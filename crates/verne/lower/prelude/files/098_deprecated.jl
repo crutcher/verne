@@ -66,6 +66,9 @@ function depwarn_funcsym(@nospecialize(f))
     return tn.singletonname
 end
 
+#@ base/deprecated.jl:330-330 signature
+deprecate(m::Module, s::Symbol, flag=1) = Core._unheld_body()
+
 #@ base/deprecated.jl:421-421
 isimmutable(@nospecialize(x)) = !ismutable(x)
 
@@ -150,6 +153,11 @@ function explicit_manifest_entry_path(args...)
     spec = explicit_manifest_entry_load_spec(args...)
     spec === nothing && return nothing
     return spec.path
+end
+
+#@ base/deprecated.jl:649-653 signature
+function depwarn_if_not_pure(args...)
+    Core._unheld_body()
 end
 
 #@ base/deprecated.jl:655-667

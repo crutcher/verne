@@ -1,6 +1,42 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/array.jl:1116-1149
+function _growbeg_internal!(a::Vector, delta::Int, len::Int)
+    @_terminates_locally_meta
+    ref = a.ref
+    mem = ref.mem
+    offset = memoryrefoffset(ref)
+    newlen = checked_add(len, delta)
+    memlen = length(mem)
+    if offset < 1 || offset - 1 > memlen || len > memlen - (offset - 1)
+        throw(ConcurrencyViolationError("Vector has invalid state. Don't modify internal fields incorrectly, or resize without correct locks"))
+    end
+    # since we will allocate the array in the middle of the memory we need at least 2*delta extra space
+    # the +1 is because I didn't want to have an off by 1 error.
+    newmemlen = max(overallocation(len), checked_add(len, checked_mul(2, delta), 1))
+    newoffset = div(newmemlen - newlen, 2) + 1
+    # If there is extra data after the end of the array we can use that space so long as there is enough
+    # space at the end that there won't be quadratic behavior with a mix of growth from both ends.
+    # Specifically, we want to ensure that we will only do this operation once before
+    # increasing the size of the array, and that we leave enough space at both the beginning and the end.
+    if newlen < memlen && newoffset < memlen - newlen
+        newoffset = div(memlen - newlen, 2) + 1
+        newmem = mem
+        unsafe_copyto!(newmem, newoffset + delta, mem, offset, len)
+        for j in offset:min(newoffset + delta, offset + len)-1
+            @inbounds unsetindex!(mem, j)
+        end
+    else
+        newmem = array_new_memory(mem, newmemlen)
+        unsafe_copyto!(newmem, newoffset + delta, mem, offset, len)
+    end
+    if ref !== a.ref
+        throw(ConcurrencyViolationError("Vector can not be resized concurrently"))
+    end
+    setfield!(a, :ref, @inbounds memoryref(newmem, newoffset))
+end
+
 #@ base/array.jl:1151-1169
 function _growbeg!(a::Vector, delta::Integer)
     @_noub_meta
@@ -202,6 +238,25 @@ function _push!(a::Vector{T}, item::T) where T
     return a
 end
 
+#@ base/array.jl:1368-1372
+function push!(a::Vector{Any}, @nospecialize x)
+    _growend!(a, 1)
+    @_safeindex a[length(a)] = x
+    return a
+end
+
+#@ base/array.jl:1373-1382
+function push!(a::Vector{Any}, @nospecialize x...)
+    @_terminates_locally_meta
+    na = length(a)
+    nx = length(x)
+    _growend!(a, nx)
+    @_safeindex for i = 1:nx
+        a[na+i] = x[i]
+    end
+    return a
+end
+
 #@ base/array.jl:1420-1420
 function append! end
 
@@ -213,76 +268,3 @@ function append!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
     copyto!(a, length(a)-n+1, items, firstindex(items), n)
     return a
 end
-
-#@ base/array.jl:1430-1441
-function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
-    # take every length before growing `a`, since a collection may share memory with `a`
-    items = (x, y, items...)
-    ns = map(length, items)
-    pos = length(a) + 1
-    _growend!(a, sum(ns))
-    for (v, n) in zip(items, ns)
-        copyto!(a, pos, v, firstindex(v), n)
-        pos += n
-    end
-    return a
-end
-
-#@ base/array.jl:1443-1443
-append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
-
-#@ base/array.jl:1444-1444
-push!(a::AbstractVector, iter...) = append!(a, iter)
-
-#@ base/array.jl:1445-1445
-append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
-
-#@ base/array.jl:1455-1460
-function _append!(a::AbstractVector, ::IteratorSize, iter)
-    for item in iter
-        push!(a, item)
-    end
-    a
-end
-
-#@ base/array.jl:1491-1491
-function prepend! end
-
-#@ base/array.jl:1493-1506
-function prepend!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
-    if items isa Tuple
-        items = map(x -> convert(T, x), items)
-    elseif items !== a
-        # growing at the front moves the data of `a`, which a view of `a` would then misread
-        items = unalias(a, items)
-    end
-    n = length(items)
-    _growbeg!(a, n)
-    # in case of aliasing, the _growbeg might have shifted our data, so copy
-    # just the last n elements instead of all of them from the first
-    copyto!(a, 1, items, lastindex(items)-n+1, n)
-    return a
-end
-
-#@ base/array.jl:1508-1519
-function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
-    # growing at the front moves the data of `a`, so copy any collection that shares it first
-    items = map(v -> unalias(a, v), (x, y, items...))
-    ns = map(length, items)
-    _growbeg!(a, sum(ns))
-    pos = 1
-    for (v, n) in zip(items, ns)
-        copyto!(a, pos, v, firstindex(v), n)
-        pos += n
-    end
-    return a
-end
-
-#@ base/array.jl:1521-1521
-prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
-
-#@ base/array.jl:1522-1522
-pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
-
-#@ base/array.jl:1523-1523
-prepend!(a::AbstractVector, iter...) = (for v = reverse(iter); prepend!(a, v); end; return a)

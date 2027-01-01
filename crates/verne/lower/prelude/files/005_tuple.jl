@@ -47,6 +47,11 @@ function setindex(x::Tuple, v, i::Integer)
     _setindex(v, i, x...)
 end
 
+#@ base/tuple.jl:61-64 signature
+function _setindex(v, i::Integer, args::Vararg{Any,N}) where {N}
+    Core._unheld_body()
+end
+
 #@ base/tuple.jl:69-73
 function iterate(@nospecialize(t::Tuple), i::Int=1)
     @inline
@@ -339,6 +344,3 @@ end
 
 #@ base/tuple.jl:514-514
 _totuple(::Type{Tuple{Vararg{E}}}, itr, s...) where {E} = (collect(E, Iterators.rest(itr,s...))...,)
-
-#@ base/tuple.jl:516-516
-_totuple(::Type{Tuple}, itr, s...) = (collect(Iterators.rest(itr,s...))...,)

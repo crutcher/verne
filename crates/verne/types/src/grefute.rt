@@ -17,8 +17,9 @@ use crate::premises::sup_abstract;
 use crate::flags::decl_abstract;
 use crate::gsearch::{app_under, arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
 use crate::gbound::{evidence, object_in, split_run, type_var_at, var_at};
-use crate::glift::{as_args, opened, one_arg, climbed, levelled, lifted, run_len, split};
+use crate::glift::{as_args, bounded, opened, one_arg, climbed, levelled, lifted, run_len, parts, narrowed, split, widened};
 use crate::gnodes::closed_id;
+use crate::type_of::egal_of;
 use crate::gstore::{copy_store, put_g, scoped};
 use crate::gmatch::{ancestor_of, fresh, match_at, peel};
 use crate::gstore::{GArg, GNode};
@@ -1560,13 +1561,41 @@ fn sub_open_at(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32
     let n = run_len(g.len(), g, b);
     match lifted(g, a) {
         Some((g2, a2)) => match lifted(&g2, b) {
-            Some((g3, b2)) => first_values(n, sub_open_in(store, ds, &g3, a2, b2)),
-            None => sub_open_in(store, ds, &g2, a2, b),
+            Some((g3, b2)) => first_values(n, sub_open_args(f, store, ds, &g3, a2, b2)),
+            None => sub_open_args(f, store, ds, &g2, a2, b),
         },
         None => match lifted(g, b) {
-            Some((g2, b2)) => first_values(n, sub_open_in(store, ds, &g2, a, b2)),
-            None => sub_open_in(store, ds, g, a, b),
+            Some((g2, b2)) => first_values(n, sub_open_args(f, store, ds, &g2, a, b2)),
+            None => sub_open_args(f, store, ds, g, a, b),
         },
+    }
+}
+
+/// `sub_open_in`, and where that gives up, yes if each of the questions in `parts` has a yes (`sr.sub_open_args`).
+fn sub_open_args(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_open_args f store.old ds.now g.now a b }
+{
+    let v = sub_open_in(store, ds, g, a, b);
+    if f == 0 {
+        return v;
+    }
+    match v {
+        Verdict::GaveUp => match parts(store, g, a, b) {
+            Some((g2, qs)) => {
+                for &(a2, b2) in &qs {
+                    match sub_open_at(f - 1, store, ds, &g2, a2, b2) {
+                        Verdict::Yes(_) => {}
+                        _ => return Verdict::GaveUp,
+                    }
+                }
+                Verdict::Yes(Vec::new())
+            }
+            None => match closed_id(g, a) {
+                Some(c) => no_values(sub_closed_by(store, ds, g, c, b)),
+                None => Verdict::GaveUp,
+            },
+        },
+        v => v,
     }
 }
 
@@ -1588,9 +1617,35 @@ fn sub_open_in(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) 
                 }
                 if all { Verdict::Yes(Vec::new()) } else { Verdict::GaveUp }
             }
-            None => Verdict::GaveUp,
+            None => wider(store, ds, g, a, b),
         },
         v => v,
+    }
+}
+
+/// Yes where `a` without the bounds that name its binders is below `b` (`sr.wider`), else `GaveUp`.
+fn wider(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.wider store.old ds.now g.now a b }
+{
+    match widened(store, g, a) {
+        Some((g2, a2)) => match sub_open_one(store, ds, &g2, a2, b) {
+            Verdict::Yes(e) => Verdict::Yes(e),
+            _ => below_bounds(store, ds, g, a, b),
+        },
+        None => below_bounds(store, ds, g, a, b),
+    }
+}
+
+/// No where a type below `a` (`narrowed`) isn't below `b` (`sr.below_bounds`).
+fn below_bounds(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.below_bounds store.old ds.now g.now a b }
+{
+    match narrowed(store, g, a) {
+        Some((g2, a2)) => match sub_open_one(store, ds, &g2, a2, b) {
+            Verdict::No => Verdict::No,
+            _ => Verdict::GaveUp,
+        },
+        None => Verdict::GaveUp,
     }
 }
 
@@ -1689,6 +1744,35 @@ fn wit_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], i: usize, x: u32,
 /// A closed type for the element `x` under binders with the upper bounds `bs` (`sr.wit_el`).
 fn wit_el(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], bs: &[u32], i: usize, x: u32) -> Option<u32>
     ensures { (sgst.as_step result, store.new) ≡ sr.wit_el ds.now g.now bs.now i x store.old }
+{
+    if let Some(t) = type_arg(g, x) {
+        // `Type{T}`: the type object of a witness for `T`.
+        let c = wit_plain(store, ds, g, bs, i, t)?;
+        return match egal_of(store, c) {
+            Some(k) => if k < 4294967296 { Some(k as u32) } else { None },
+            None => None,
+        };
+    }
+    wit_plain(store, ds, g, bs, i, x)
+}
+
+/// What `x` is the type of the type objects of (`sr.type_arg`).
+fn type_arg(g: &[GNode], x: u32) -> Option<u32>
+    ensures { result ≡ sr.type_arg g.now x }
+{
+    let i = x as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::GTypeOf(a) => Some(*a),
+        _ => None,
+    }
+}
+
+/// `wit_el` of an element that is no `Type{…}` (`sr.wit_plain`).
+fn wit_plain(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], bs: &[u32], i: usize, x: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.wit_plain ds.now g.now bs.now i x store.old }
 {
     let y = capped(g, bs, x);
     if let Some(c) = closed_id(g, y) {
@@ -2253,8 +2337,24 @@ fn sub_closed_at(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u
         }
     }
     match lifted(g, b) {
-        Some((g2, b2)) => first_values(run_len(g.len(), g, b), sub_closed_in(store, ds, &g2, c, b2)),
-        None => sub_closed_in(store, ds, g, c, b),
+        Some((g2, b2)) => first_values(run_len(g.len(), g, b), sub_closed_by(store, ds, &g2, c, b2)),
+        None => sub_closed_by(store, ds, g, c, b),
+    }
+}
+
+/// `sub_closed_in`, and where that gives up, with the arguments' bounds as arguments (`sr.sub_closed_by`, `slf.bounded`).
+fn sub_closed_by(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_closed_by store.old ds.now g.now c b }
+{
+    match sub_closed_in(store, ds, g, c, b) {
+        Verdict::GaveUp => match bounded(store, g, c, b) {
+            Some((g2, c2, b2)) => match lifted(&g2, b2) {
+                Some((g3, b3)) => first_values(run_len(g.len(), g, b), sub_closed_in(store, ds, &g3, c2, b3)),
+                None => sub_closed_in(store, ds, &g2, c2, b2),
+            },
+            None => Verdict::GaveUp,
+        },
+        v => v,
     }
 }
 
@@ -2336,18 +2436,39 @@ fn static_slots_at(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c:
     }
     match lifted(g, b) {
         Some((g2, b2)) => {
-            let all = static_slots_in(store, ds, &g2, c, b2);
-            let n = run_len(g.len(), g, b);
-            let mut out: Vec<Option<u32>> = Vec::new();
-            let mut i: usize = 0;
-            while (i < n) & (i < all.len()) {
-                out.push(all[i]);
-                i += 1;
-            }
-            out
+            let all = static_slots_by(store, ds, &g2, c, b2);
+            first_slots(run_len(g.len(), g, b), all)
         }
-        None => static_slots_in(store, ds, g, c, b),
+        None => static_slots_by(store, ds, g, c, b),
     }
+}
+
+/// The first `n` of `all` (`sr.first_slots`).
+fn first_slots(n: usize, all: Vec<Option<u32>>) -> Vec<Option<u32>>
+    ensures { result ≡ sr.first_slots n all }
+{
+    let mut out: Vec<Option<u32>> = Vec::new();
+    let mut i: usize = 0;
+    while (i < n) & (i < all.len()) {
+        out.push(all[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `static_slots_in`, of the question that `sub_closed_by` has an answer to (`sr.static_slots_by`).
+fn static_slots_by(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Vec<Option<u32>>
+    ensures { (store.new, result) ≡ sr.static_slots_by store.old ds.now g.now c b }
+{
+    if let Verdict::GaveUp = sub_closed_in(store, ds, g, c, b) {
+        if let Some((g2, c2, b2)) = bounded(store, g, c, b) {
+            return match lifted(&g2, b2) {
+                Some((g3, b3)) => first_slots(run_len(g.len(), g, b), static_slots_in(store, ds, &g3, c2, b3)),
+                None => static_slots_in(store, ds, &g2, c2, b2),
+            };
+        }
+    }
+    static_slots_in(store, ds, g, c, b)
 }
 
 /// `static_slots`, each argument's own binders in front (`sr.static_slots_in`).
