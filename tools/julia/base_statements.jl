@@ -100,7 +100,7 @@ end
 # The names that Base must bind already for a definition to mean what it means in the reference: a type's, whose
 # constructor it is (`::Type`), and an alias's. Without them it would make a new function of that name.
 function needs(names, modpath, kind)
-    kind in ("struct", "abstract", "primitive", "const", "global", "macro") && return String[]
+    kind in ("struct", "abstract", "primitive", "const", "global", "macro", "=") && return String[]
     m = module_at(modpath)
     m === nothing && return String[]
     out = String[]

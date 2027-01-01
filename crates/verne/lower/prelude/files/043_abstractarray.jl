@@ -1,289 +1,299 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/abstractarray.jl:2418-2451
-function _typed_hvncat(::Type{T}, ::Val{N}, as::AbstractArray...) where {T, N}
-    # optimization for arrays that can be concatenated by copying them linearly into the destination
-    # conditions: the elements must all have 1-length dimensions above N
-    length(as) > 0 ||
-        throw(ArgumentError("must have at least one element"))
-    N < 0 &&
-        throw(ArgumentError("concatenation dimension must be non-negative"))
-    for a ∈ as
-        ndims(a) <= N || all(x -> size(a, x) == 1, (N + 1):ndims(a)) ||
-            return _typed_hvncat(T, (ntuple(Returns(1), Val(N - 1))..., length(as), 1), false, as...)
-            # the extra 1 is to avoid an infinite cycle
-    end
+#@ base/abstractarray.jl:1588-1588
+unaliascopy(A::AbstractArray)::typeof(A) = (@noinline; _unaliascopy(A, copy(A)))
 
-    nd = N
+#@ base/abstractarray.jl:1589-1589
+_unaliascopy(A::T, C::T) where {T} = C
 
-    Ndim = 0
-    for i ∈ eachindex(as)
-        Ndim += cat_size(as[i], N)
-        nd = max(nd, cat_ndims(as[i]))
-        for d ∈ 1:N - 1
-            cat_size(as[1], d) == cat_size(as[i], d) || throw(DimensionMismatch("mismatched size along axis $d in element $i"))
-        end
-    end
-
-    A = cat_similar(as[1], T, (ntuple(d -> size(as[1], d), N - 1)..., Ndim, ntuple(Returns(1), nd - N)...))
-    k = 1
-    for a ∈ as
-        for i ∈ eachindex(a)
-            A[k] = a[i]
-            k += 1
-        end
-    end
-    return A
+#@ base/abstractarray.jl:1590-1597
+function _unaliascopy(A, C)
+    Aw = typename(typeof(A)).wrapper
+    throw(ArgumentError(LazyString("an array of type `", Aw, "` shares memory with another argument ",
+    "and must make a preventative copy of itself in order to maintain consistent semantics, ",
+    "but `copy(::", typeof(A), ")` returns a new array of type `", typeof(C), "`.\n",
+    """To fix, implement:
+        `Base.unaliascopy(A::""", Aw, ")::typeof(A)`")))
 end
 
-#@ base/abstractarray.jl:2453-2483
-function _typed_hvncat(::Type{T}, ::Val{N}, as...) where {T, N}
-    length(as) > 0 ||
-        throw(ArgumentError("must have at least one element"))
-    N < 0 &&
-        throw(ArgumentError("concatenation dimension must be non-negative"))
-    nd = N
-    Ndim = 0
-    for i ∈ eachindex(as)
-        Ndim += cat_size(as[i], N)
-        nd = max(nd, cat_ndims(as[i]))
-        for d ∈ 1:N-1
-            cat_size(as[i], d) == 1 ||
-                throw(DimensionMismatch("all dimensions of element $i other than $N must be of length 1"))
-        end
-    end
+#@ base/abstractarray.jl:1598-1598
+unaliascopy(A) = A
 
-    A = Array{T, nd}(undef, ntuple(Returns(1), Val(N - 1))..., Ndim, ntuple(Returns(1), nd - N)...)
+#@ base/abstractarray.jl:1608-1608
+mightalias(A::AbstractArray, B::AbstractArray) = !isbits(A) && !isbits(B) && !isempty(A) && !isempty(B) && !_isdisjoint(dataids(A), dataids(B))
 
-    k = 1
-    for a ∈ as
-        if a isa AbstractArray
-            lena = length(a)
-            copyto!(A, k, a, firstindex(a), lena)
-            k += lena
-        else
-            A[k] = a
-            k += 1
-        end
-    end
-    return A
+#@ base/abstractarray.jl:1609-1609
+mightalias(x, y) = false
+
+#@ base/abstractarray.jl:1611-1611
+_isdisjoint(as::Tuple{}, bs::Tuple{}) = true
+
+#@ base/abstractarray.jl:1612-1612
+_isdisjoint(as::Tuple{}, bs::Tuple{UInt}) = true
+
+#@ base/abstractarray.jl:1613-1613
+_isdisjoint(as::Tuple{}, bs::Tuple) = true
+
+#@ base/abstractarray.jl:1614-1614
+_isdisjoint(as::Tuple{UInt}, bs::Tuple{}) = true
+
+#@ base/abstractarray.jl:1615-1615
+_isdisjoint(as::Tuple{UInt}, bs::Tuple{UInt}) = as[1] != bs[1]
+
+#@ base/abstractarray.jl:1616-1616
+_isdisjoint(as::Tuple{UInt}, bs::Tuple) = !(as[1] in bs)
+
+#@ base/abstractarray.jl:1617-1617
+_isdisjoint(as::Tuple, bs::Tuple{}) = true
+
+#@ base/abstractarray.jl:1618-1618
+_isdisjoint(as::Tuple, bs::Tuple{UInt}) = !(bs[1] in as)
+
+#@ base/abstractarray.jl:1619-1619
+_isdisjoint(as::Tuple, bs::Tuple) = !(as[1] in bs) && _isdisjoint(tail(as), bs)
+
+#@ base/abstractarray.jl:1631-1631
+dataids(A::AbstractArray) = (objectid(A),)
+
+#@ base/abstractarray.jl:1632-1632
+dataids(A::Memory) = (UInt(A.ptr),)
+
+#@ base/abstractarray.jl:1633-1633
+dataids(A::Array) = dataids(A.ref.mem)
+
+#@ base/abstractarray.jl:1634-1634
+dataids(::AbstractRange) = ()
+
+#@ base/abstractarray.jl:1635-1635
+dataids(x) = ()
+
+#@ base/abstractarray.jl:1642-1642
+get(A::AbstractArray, i::Integer, default) = checkbounds(Bool, A, i) ? A[i] : default
+
+#@ base/abstractarray.jl:1643-1643
+get(A::AbstractArray, I::Tuple{}, default) = checkbounds(Bool, A) ? A[] : default
+
+#@ base/abstractarray.jl:1645-1645
+get(f::Callable, A::AbstractArray, i::Integer) = checkbounds(Bool, A, i) ? A[i] : f()
+
+#@ base/abstractarray.jl:1646-1646
+get(f::Callable, A::AbstractArray, I::Tuple{}) = checkbounds(Bool, A) ? A[] : f()
+
+#@ base/abstractarray.jl:1667-1667
+get(A::AbstractArray, I::AbstractRange, default) = get!(similar(A, typeof(default), index_shape(I)), A, I, default)
+
+#@ base/abstractarray.jl:1680-1680
+replace_in_print_matrix(A::AbstractMatrix,i::Integer,j::Integer,s::AbstractString) = s
+
+#@ base/abstractarray.jl:1681-1681
+replace_in_print_matrix(A::AbstractVector,i::Integer,j::Integer,s::AbstractString) = s
+
+#@ base/abstractarray.jl:1684-1684
+eltypeof(x) = typeof(x)
+
+#@ base/abstractarray.jl:1685-1685
+eltypeof(x::AbstractArray) = eltype(x)
+
+#@ base/abstractarray.jl:1687-1687
+promote_eltypeof() = error()
+
+#@ base/abstractarray.jl:1688-1688
+promote_eltypeof(v1) = eltypeof(v1)
+
+#@ base/abstractarray.jl:1689-1689
+promote_eltypeof(v1, v2) = promote_type(eltypeof(v1), eltypeof(v2))
+
+#@ base/abstractarray.jl:1690-1690
+promote_eltypeof(v1, v2, vs...) = (@inline; afoldl(((::Type{T}, y) where {T}) -> promote_type(T, eltypeof(y)), promote_eltypeof(v1, v2), vs...))
+
+#@ base/abstractarray.jl:1691-1691
+promote_eltypeof(v1::T, vs::T...) where {T} = eltypeof(v1)
+
+#@ base/abstractarray.jl:1692-1692
+promote_eltypeof(v1::AbstractArray{T}, vs::AbstractArray{T}...) where {T} = T
+
+#@ base/abstractarray.jl:1694-1694
+promote_eltype() = error()
+
+#@ base/abstractarray.jl:1695-1695
+promote_eltype(v1) = eltype(v1)
+
+#@ base/abstractarray.jl:1696-1696
+promote_eltype(v1, v2) = promote_type(eltype(v1), eltype(v2))
+
+#@ base/abstractarray.jl:1697-1697
+promote_eltype(v1, v2, vs...) = (@inline; afoldl(((::Type{T}, y) where {T}) -> promote_type(T, eltype(y)), promote_eltype(v1, v2), vs...))
+
+#@ base/abstractarray.jl:1698-1698
+promote_eltype(v1::T, vs::T...) where {T} = eltype(T)
+
+#@ base/abstractarray.jl:1699-1699
+promote_eltype(v1::AbstractArray{T}, vs::AbstractArray{T}...) where {T} = T
+
+#@ base/abstractarray.jl:1702-1702
+_cat(catdim::Int) = Vector{Any}()
+
+#@ base/abstractarray.jl:1704-1704
+typed_vcat(::Type{T}) where {T} = Vector{T}()
+
+#@ base/abstractarray.jl:1705-1705
+typed_hcat(::Type{T}) where {T} = Vector{T}()
+
+#@ base/abstractarray.jl:1708-1708
+vcat(X::T...) where {T}         = T[ X[i] for i=eachindex(X) ]
+
+#@ base/abstractarray.jl:1709-1709
+vcat(X::T...) where {T<:Number} = T[ X[i] for i=eachindex(X) ]
+
+#@ base/abstractarray.jl:1710-1710
+hcat(X::T...) where {T}         = T[ X[j] for _=1:1, j=eachindex(X) ]
+
+#@ base/abstractarray.jl:1711-1711
+hcat(X::T...) where {T<:Number} = T[ X[j] for _=1:1, j=eachindex(X) ]
+
+#@ base/abstractarray.jl:1713-1717
+function vcat(X::Number...)
+    a = Vector{promote_typeof(X...)}(undef, length(X))
+    hvncat_fill!(a, false, X)
+    return a
 end
 
-#@ base/abstractarray.jl:2487-2487
-_typed_hvncat(T::Type, ::Tuple{}, ::Bool, x...) = _typed_hvncat(T, Val(0), x...)
-
-#@ base/abstractarray.jl:2488-2488
-_typed_hvncat(T::Type, ::Tuple{}, ::Bool, x::Number...) = _typed_hvncat(T, Val(0), x...)
-
-#@ base/abstractarray.jl:2493-2493
-_typed_hvncat(T::Type, dims::Tuple{Int}, ::Bool, as...) = _typed_hvncat_1d(T, dims[1], Val(false), as...)
-
-#@ base/abstractarray.jl:2494-2494
-_typed_hvncat(T::Type, dims::Tuple{Int}, ::Bool, as::Number...) = _typed_hvncat_1d(T, dims[1], Val(false), as...)
-
-#@ base/abstractarray.jl:2496-2507
-function _typed_hvncat_1d(::Type{T}, ds::Int, ::Val{row_first}, as...) where {T, row_first}
-    lengthas = length(as)
-    ds > 0 ||
-        throw(ArgumentError("`dimsshape` argument must consist of positive integers"))
-    lengthas == ds ||
-        throw(ArgumentError("number of elements does not match `dimshape` argument; expected $ds, got $lengthas"))
-    if row_first
-        return _typed_hvncat(T, Val(2), as...)
-    else
-        return _typed_hvncat(T, Val(1), as...)
-    end
+#@ base/abstractarray.jl:1719-1723
+function hcat(X::Number...)
+    a = Matrix{promote_typeof(X...)}(undef, 1, length(X))
+    hvncat_fill!(a, false, X)
+    return a
 end
 
-#@ base/abstractarray.jl:2522-2549
-function _hvncat_fill_loop!(A::Array, row_first::Bool, xs::Tuple)
-    nr, nc = size(A, 1), size(A, 2)
-    na = prod(size(A)[3:end])
-    len = length(xs)
-    nrc = nr * nc
-    if nrc * na != len
-        throw(ArgumentError("argument count $(len) does not match specified shape $(size(A))"))
-    end
-    # putting these in separate functions leads to unnecessary allocations
-    if row_first
-        k = 1
-        for d ∈ 1:na
-            dd = nrc * (d - 1)
-            for i ∈ 1:nr
-                Ai = dd + i
-                for _ ∈ 1:nc
-                    @inbounds A[Ai] = xs[k]
-                    k += 1
-                    Ai += nr
-                end
-            end
-        end
-    else
-        for k ∈ eachindex(xs)
-            @inbounds A[k] = xs[k]
-        end
-    end
+#@ base/abstractarray.jl:1725-1729
+function typed_vcat(::Type{T}, X::Number...) where {T}
+    a = Vector{T}(undef, length(X))
+    hvncat_fill!(a, false, X)
+    return a
 end
 
-#@ base/abstractarray.jl:2551-2622
-function hvncat_fill!(A::Array, row_first::Bool, xs::Tuple)
-    if @generated
-        N = fieldcount(xs)
-        N > 32 && return :(return _hvncat_fill_loop!(A, row_first, xs))
-        nd = ndims(A)
-        if nd <= 2
-            return quote
-                nr = size(A, 1)
-                nc = size(A, 2)
-                if nr*nc != $N
-                    throw(ArgumentError("argument count $($N) does not match specified shape $(size(A))"))
-                end
-                if row_first
-                    i::Int = 1
-                    j::Int = 1
-                    @nexprs $N k -> begin
-                        @inbounds A[i, j] = xs[k]
-                        j += 1
-                        if j > nc
-                            i += 1
-                            j = 1
-                        end
-                    end
-                else
-                    @nexprs $N k -> begin
-                        @inbounds A[k] = xs[k]
-                    end
-                end
-                nothing
-            end
-        else
-            return quote
-                nr = size(A, 1)
-                nc = size(A, 2)
-                nrc = nr * nc
-                na = prod(size(A)[3:end])
-                if nrc * na != $N
-                    throw(ArgumentError("argument count $($N) does not match specified shape $(size(A))"))
-                end
-                if row_first
-                    d::Int = 1
-                    i::Int = 1
-                    dd::Int = 0
-                    Ai::Int = dd + i
-                    j::Int = 1
-                    @nexprs $N k -> begin
-                        @inbounds A[Ai] = xs[k]
-                        j += 1
-                        Ai += nr
-                        if j > nc
-                            j = 1
-                            i += 1
-                            if i > nr
-                                i = 1
-                                d += 1
-                                dd = nrc * (d - 1)
-                            end
-                            Ai = dd + i
-                        end
-                    end
-                else
-                    @nexprs $N k -> begin
-                        @inbounds A[k] = xs[k]
-                    end
-                end
-                nothing
-            end
-        end
-    else
-        _hvncat_fill_loop!(A, row_first, xs)
+#@ base/abstractarray.jl:1731-1735
+function typed_hcat(::Type{T}, X::Number...) where {T}
+    a = Matrix{T}(undef, 1, length(X))
+    hvncat_fill!(a, false, X)
+    return a
+end
+
+#@ base/abstractarray.jl:1737-1737
+vcat(V::AbstractVector...) = typed_vcat(promote_eltype(V...), V...)
+
+#@ base/abstractarray.jl:1738-1738
+vcat(V::AbstractVector{T}...) where {T} = typed_vcat(T, V...)
+
+#@ base/abstractarray.jl:1745-1745
+_typed_vcat_similar(V, ::Type{T}, n) where T = similar(first(V), T, n)
+
+#@ base/abstractarray.jl:1763-1766
+typed_hcat(::AbstractArray, other...) = throw(ArgumentError("It is unclear whether you \
+    intend to perform an indexing operation or typed concatenation. If you intend to \
+    perform indexing (v[1 + 2]), adjust spacing or insert missing operator to clarify. \
+    If you intend to perform typed concatenation (T[1 2]), ensure that T is a type."))
+
+#@ base/abstractarray.jl:1770-1770
+hcat(A::AbstractVecOrMat{T}...) where {T} = typed_hcat(T, A...)
+
+#@ base/abstractarray.jl:1803-1803
+vcat(A::AbstractVecOrMat{T}...) where {T} = typed_vcat(T, A...)
+
+#@ base/abstractarray.jl:1822-1823
+reduce(::typeof(vcat), A::AbstractVector{<:AbstractVecOrMat}) =
+    _typed_vcat(mapreduce(eltype, promote_type, A), A)
+
+#@ base/abstractarray.jl:1825-1826
+reduce(::typeof(hcat), A::AbstractVector{<:AbstractVecOrMat}) =
+    _typed_hcat(mapreduce(eltype, promote_type, A), A)
+
+#@ base/abstractarray.jl:1831-1831
+cat_size(A) = (1,)
+
+#@ base/abstractarray.jl:1832-1832
+cat_size(A::AbstractArray) = size(A)
+
+#@ base/abstractarray.jl:1833-1833
+cat_size(A, d) = 1
+
+#@ base/abstractarray.jl:1834-1834
+cat_size(A::AbstractArray, d) = size(A, d)
+
+#@ base/abstractarray.jl:1836-1836
+cat_length(::Any) = 1
+
+#@ base/abstractarray.jl:1837-1837
+cat_length(a::AbstractArray) = length(a)
+
+#@ base/abstractarray.jl:1839-1839
+cat_ndims(a) = 0
+
+#@ base/abstractarray.jl:1840-1840
+cat_ndims(a::AbstractArray) = ndims(a)
+
+#@ base/abstractarray.jl:1842-1842
+cat_indices(A, d) = OneTo(1)
+
+#@ base/abstractarray.jl:1843-1843
+cat_indices(A::AbstractArray, d) = axes(A, d)
+
+#@ base/abstractarray.jl:1845-1845
+cat_similar(A, ::Type{T}, shape::Tuple) where T = Array{T}(undef, shape)
+
+#@ base/abstractarray.jl:1846-1846
+cat_similar(A, ::Type{T}, shape::Vector) where T = Array{T}(undef, shape...)
+
+#@ base/abstractarray.jl:1847-1847
+cat_similar(A::Array, ::Type{T}, shape::Tuple) where T = Array{T}(undef, shape)
+
+#@ base/abstractarray.jl:1848-1848
+cat_similar(A::Array, ::Type{T}, shape::Vector) where T = Array{T}(undef, shape...)
+
+#@ base/abstractarray.jl:1849-1849
+cat_similar(A::AbstractArray, T::Type, shape::Tuple) = similar(A, T, shape)
+
+#@ base/abstractarray.jl:1850-1850
+cat_similar(A::AbstractArray, T::Type, shape::Vector) = similar(A, T, shape...)
+
+#@ base/abstractarray.jl:1853-1853
+cat_shape(dims, shape::Tuple{Vararg{Int}}) = shape
+
+#@ base/abstractarray.jl:1854-1860
+function cat_shape(dims, shapes::Tuple)
+    out_shape = ()
+    for s in shapes
+        out_shape = _cshp(1, dims, out_shape, s)
     end
+    return out_shape
 end
 
-#@ base/abstractarray.jl:2681-2685
-function _typed_hvncat(T::Type, shape::Tuple{Tuple}, row_first::Bool, xs...)
-    length(shape[1]) > 0 ||
-        throw(ArgumentError("each level of `shape` argument must have at least one value"))
-    return _typed_hvncat_1d(T, shape[1][1], Val(row_first), xs...)
-end
+#@ base/abstractarray.jl:1862-1862
+cat_size_shape(dims) = ntuple(Returns(0), Val(length(dims)))
 
-#@ base/abstractarray.jl:2772-2812
-function hvncat_fill!(A::AbstractArray{T, N}, scratch1::Vector{Int}, scratch2::Vector{Int}, d1::Int, d2::Int, as::Tuple) where {T, N}
-    N > 1 || throw(ArgumentError("dimensions of the destination array must be at least 2"))
-    length(scratch1) == length(scratch2) == N ||
-        throw(ArgumentError("scratch vectors must have as many elements as the destination array has dimensions"))
-    0 < d1 < 3 &&
-    0 < d2 < 3 &&
-    d1 != d2 ||
-        throw(ArgumentError("d1 and d2 must be either 1 or 2, exclusive."))
-    outdimsprod = cumprod(size(A))
-    offsets = scratch1
-    inneroffsets = scratch2
-    for a ∈ as
-        startindex = CartesianIndex(ntuple(i -> offsets[i] + 1, Val(N)))
-        if isa(a, AbstractArray)
-            if !isempty(a)
-                if length(a) > 4
-                    endindex = CartesianIndex(ntuple(i -> offsets[i] + cat_size(a, i), Val(N)))
-                    @inbounds A[startindex:endindex] = a
-                else
-                    for ai ∈ a
-                        @inbounds Ai = hvncat_calcindex(offsets, inneroffsets, outdimsprod, N)
-                        @inbounds A[Ai] = ai
-                        @inbounds for j ∈ 1:N
-                            inneroffsets[j] += 1
-                            inneroffsets[j] < cat_size(a, j) && break
-                            inneroffsets[j] = 0
-                        end
-                    end
-                end
-            end
-        else
-            @inbounds A[startindex] = a
-        end
+#@ base/abstractarray.jl:1863-1863
+@inline cat_size_shape(dims, X, tail...) = _cat_size_shape(dims, _cshp(1, dims, (), cat_size(X)), tail...)
 
-        @inbounds for i ∈ (d1, d2, 3:N...)
-            offsets[i] += cat_size(a, i)
-            offsets[i] < cat_size(A, i) && break
-            offsets[i] = 0
-        end
-    end
-end
+#@ base/abstractarray.jl:1864-1864
+_cat_size_shape(dims, shape) = shape
 
-#@ base/abstractarray.jl:2948-2948
-_stack(dims::D, iter) where {D<:Union{Integer, Colon}} = _stack(dims, IteratorSize(iter), iter)
+#@ base/abstractarray.jl:1865-1865
+@inline _cat_size_shape(dims, shape, X, tail...) = _cat_size_shape(dims, _cshp(1, dims, shape, cat_size(X)), tail...)
 
-#@ base/abstractarray.jl:2950-2950
-_stack(dims::D, ::IteratorSize, iter) where {D} = _stack(dims, collect(iter))
+#@ base/abstractarray.jl:1867-1867
+_cshp(ndim::Int, ::Tuple{}, ::Tuple{}, ::Tuple{}) = ()
 
-#@ base/abstractarray.jl:2965-2981
-function _typed_stack(::Colon, ::Type{T}, ::Type{S}, A, Aax=_iterator_axes(A)) where {T, S}
-    xit = iterate(A)
-    nothing === xit && return _empty_stack(:, T, S, A)
-    x1, _ = xit
-    ax1 = _iterator_axes(x1)
-    B = similar(_ensure_array(x1), T, ax1..., Aax...)
-    off = firstindex(B)
-    len = length(x1)
-    while xit !== nothing
-        x, state = xit
-        _stack_size_check(x, ax1)
-        copyto!(B, off, x)
-        off += len
-        xit = iterate(A, state)
-    end
-    B
-end
+#@ base/abstractarray.jl:1868-1868
+_cshp(ndim::Int, ::Tuple{}, ::Tuple{}, nshape) = nshape
 
-#@ base/abstractarray.jl:2983-2983
-_iterator_axes(x) = _iterator_axes(x, IteratorSize(x))
+#@ base/abstractarray.jl:1869-1869
+_cshp(ndim::Int, dims, ::Tuple{}, ::Tuple{}) = ntuple(Returns(1), Val(length(dims)))
 
-#@ base/abstractarray.jl:2984-2984
-_iterator_axes(x, ::HasLength) = (OneTo(length(x)),)
+#@ base/abstractarray.jl:1870-1871
+@inline _cshp(ndim::Int, dims, shape, ::Tuple{}) =
+    (shape[1] + dims[1], _cshp(ndim + 1, tail(dims), tail(shape), ())...)
 
-#@ base/abstractarray.jl:2985-2985
-_iterator_axes(x, ::IteratorSize) = axes(x)
-
-#@ base/abstractarray.jl:2988-2989
-_typed_stack(dims::Integer, ::Type{T}, ::Type{S}, A) where {T,S} =
-    _typed_stack(dims, T, S, IteratorSize(S), A)
+#@ base/abstractarray.jl:1872-1873
+@inline _cshp(ndim::Int, dims, ::Tuple{}, nshape) =
+    (nshape[1], _cshp(ndim + 1, tail(dims), (), tail(nshape))...)

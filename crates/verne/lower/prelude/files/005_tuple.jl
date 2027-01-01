@@ -1,6 +1,9 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
+#@ base/tuple.jl:23-23
+_counttuple(::Type{<:NTuple{N,Any}}) where {N} = N
+
 #@ base/tuple.jl:24-24
 _counttuple(::Type) = nothing
 
@@ -47,9 +50,10 @@ function setindex(x::Tuple, v, i::Integer)
     _setindex(v, i, x...)
 end
 
-#@ base/tuple.jl:61-64 signature
+#@ base/tuple.jl:61-64
 function _setindex(v, i::Integer, args::Vararg{Any,N}) where {N}
-    Core._unheld_body()
+    @inline
+    return ntuple(j -> ifelse(j == i, v, args[j]), Val{N}())::NTuple{N, Any}
 end
 
 #@ base/tuple.jl:69-73
@@ -238,12 +242,49 @@ map(f, t::Tuple{Any, Any, Any}) = (@inline; (f(t[1]), f(t[2]), f(t[3])))
 #@ base/tuple.jl:367-367
 map(f, t::Tuple)                = (@inline; (f(t[1]), map(f,tail(t))...))
 
+#@ base/tuple.jl:369-373
+const Any32{N} = Tuple{Any,Any,Any,Any,Any,Any,Any,Any,
+                       Any,Any,Any,Any,Any,Any,Any,Any,
+                       Any,Any,Any,Any,Any,Any,Any,Any,
+                       Any,Any,Any,Any,Any,Any,Any,Any,
+                       Vararg{Any,N}}
+
+#@ base/tuple.jl:374-378
+const All32{T,N} = Tuple{T,T,T,T,T,T,T,T,
+                         T,T,T,T,T,T,T,T,
+                         T,T,T,T,T,T,T,T,
+                         T,T,T,T,T,T,T,T,
+                         Vararg{T,N}}
+
+#@ base/tuple.jl:380-383
+function front(t::NTuple{32, Any})
+    @inline
+    _front(t...)
+end
+
+#@ base/tuple.jl:385-389
+function front(t::Any32)
+    n = length(t) - 1
+    r = ntuple(i -> getfield(t, i), n)::Tuple{Vararg{eltype(typeof(t))}}
+    return r::_front_type(typeof(t))
+end
+
 #@ base/tuple.jl:392-397
 function _front_type(@nospecialize T::Type{<:Tuple})
     @_foldable_meta
     (T isa DataType && !isvatuple(T)) || return Tuple
     params = (T::DataType).parameters
     return Tuple{params[1:(length(params)::Int - 1)]...}
+end
+
+#@ base/tuple.jl:399-406
+function map(f, t::Any32)
+    n = length(t)
+    A = Vector{Any}(undef, n)
+    for i=1:n
+        A[i] = f(t[i])
+    end
+    (A...,)
 end
 
 #@ base/tuple.jl:408-408
@@ -265,6 +306,16 @@ map(f, t::Tuple{Any,Any}, s::Tuple{Any,Any}) = (@inline; (f(t[1],s[1]), f(t[2],s
 function map(f, t::Tuple, s::Tuple)
     @inline
     (f(t[1],s[1]), map(f, tail(t), tail(s))...)
+end
+
+#@ base/tuple.jl:417-424
+function map(f, t::Any32, s::Any32)
+    n = min(length(t), length(s))
+    A = Vector{Any}(undef, n)
+    for i = 1:n
+        A[i] = f(t[i], s[i])
+    end
+    (A...,)
 end
 
 #@ base/tuple.jl:426-426
@@ -292,55 +343,18 @@ function map(f, t1::Tuple, t2::Tuple, ts::Tuple...)
     (f(heads(t1, t2, ts...)...), map(f, tails(t1, t2, ts...)...)...)
 end
 
+#@ base/tuple.jl:437-444
+function map(f, t1::Any32, t2::Any32, ts::Any32...)
+    n = min(length(t1), length(t2), minimum(length, ts))
+    A = Vector{Any}(undef, n)
+    for i = 1:n
+        A[i] = f(t1[i], t2[i], map(t -> t[i], ts)...)
+    end
+    (A...,)
+end
+
+#@ base/tuple.jl:447-447
+fill_to_length(t::NTuple{N,Any}, val, ::Val{N}) where {N} = t
+
 #@ base/tuple.jl:448-448
 fill_to_length(t::Tuple{}, val, ::Val{1}) = (val,)
-
-#@ base/tuple.jl:449-449
-fill_to_length(t::Tuple{Any}, val, ::Val{2}) = (t..., val)
-
-#@ base/tuple.jl:450-450
-fill_to_length(t::Tuple{}, val, ::Val{2}) = (val, val)
-
-#@ base/tuple.jl:458-473
-function tuple_type_tail(T::Type)
-    @_foldable_meta # TODO: this method is wrong (and not :foldable)
-    if isa(T, UnionAll)
-        return UnionAll(T.var, tuple_type_tail(T.body))
-    elseif isa(T, Union)
-        return Union{tuple_type_tail(T.a), tuple_type_tail(T.b)}
-    else
-        T.name === Tuple.name || throw(MethodError(tuple_type_tail, (T,)))
-        if isvatuple(T) && length(T.parameters) == 1
-            va = unwrap_unionall(T.parameters[1])::Core.TypeofVararg
-            (isdefined(va, :N) && isa(va.N, Int)) || return T
-            return Tuple{Vararg{va.T, va.N-1}}
-        end
-        return Tuple{argtail(T.parameters...)...}
-    end
-end
-
-#@ base/tuple.jl:482-482
-_totuple(::Type{Tuple{}}, itr, s...) = ()
-
-#@ base/tuple.jl:484-487
-function _totuple_err(@nospecialize T)
-    @noinline
-    throw(ArgumentError(LazyString("too few elements for tuple type ", T)))
-end
-
-#@ base/tuple.jl:489-500
-function _totuple(::Type{T}, itr, s::Vararg{Any,N}) where {T,N}
-    @inline
-    y = iterate(itr, s...)
-    y === nothing && _totuple_err(T)
-    T1 = fieldtype(T, 1)
-    y1 = y[1]
-    t1 = y1 isa T1 ? y1 : convert(T1, y1)::T1
-    # inference may give up in recursive calls, so annotate here to force accurate return type to be propagated
-    rT = tuple_type_tail(T)
-    ts = _totuple(rT, itr, y[2])::rT
-    return (t1, ts...)::T
-end
-
-#@ base/tuple.jl:514-514
-_totuple(::Type{Tuple{Vararg{E}}}, itr, s...) where {E} = (collect(E, Iterators.rest(itr,s...))...,)

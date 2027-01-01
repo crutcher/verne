@@ -71,9 +71,7 @@ end
 # (relative to base/) and line, the held method, and why they agree. An entry that names no method stops
 # the generator.
 agrees = [
-    ("ntuple.jl", 89, "tuple.jl:676",
-     "`reverse(t::NTuple{N})` is `ntuple(i -> t[end+1-i], Val(N))::typeof(t)`: t's items in reverse order, " *
-     "as `revargs(t...)` builds them; every index is in bounds and the assertion holds, so neither throws"),
+
 ]
 agreed = Set{Tuple{String, Int}}()
 function agrees_held(m::Method)

@@ -1,320 +1,274 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/abstractarray.jl:2990-2996
-function _typed_stack(dims::Integer, ::Type{T}, ::Type{S}, ::HasShape{N}, A) where {T,S,N}
-    if dims == N+1
-        _typed_stack(:, T, S, A, (_vec_axis(A),))
-    else
-        _dim_stack(dims, T, S, A)
+#@ base/abstractarray.jl:1874-1877
+@inline function _cshp(ndim::Int, ::Tuple{}, shape, ::Tuple{})
+    _cs(ndim, shape[1], 1)
+    (1, _cshp(ndim + 1, (), tail(shape), ())...)
+end
+
+#@ base/abstractarray.jl:1878-1881
+@inline function _cshp(ndim::Int, ::Tuple{}, shape, nshape)
+    next = _cs(ndim, shape[1], nshape[1])
+    (next, _cshp(ndim + 1, (), tail(shape), tail(nshape))...)
+end
+
+#@ base/abstractarray.jl:1882-1887
+@inline function _cshp(ndim::Int, dims, shape, nshape)
+    a = shape[1]
+    b = nshape[1]
+    next = dims[1] ? a + b : _cs(ndim, a, b)
+    (next, _cshp(ndim + 1, tail(dims), tail(shape), tail(nshape))...)
+end
+
+#@ base/abstractarray.jl:1889-1890
+_cs(d, a, b) = (a == b ? a : throw(DimensionMismatch(
+    "mismatch in dimension $d (expected $a got $b)")))
+
+#@ base/abstractarray.jl:1892-1892
+dims2cat(::Val{dims}) where dims = dims2cat(dims)
+
+#@ base/abstractarray.jl:1893-1898
+function dims2cat(dims)
+    if any(≤(0), dims)
+        throw(ArgumentError("All cat dimensions must be positive integers, but got $dims"))
     end
+    ntuple(in(dims), maximum(dims))
 end
 
-#@ base/abstractarray.jl:2997-2998
-_typed_stack(dims::Integer, ::Type{T}, ::Type{S}, ::IteratorSize, A) where {T,S} =
-    _dim_stack(dims, T, S, A)
+#@ base/abstractarray.jl:1900-1900
+_cat(dims, X...) = _cat_t(dims, promote_eltypeof(X...), X...)
 
-#@ base/abstractarray.jl:3000-3000
-_vec_axis(A, ax=_iterator_axes(A)) = length(ax) == 1 ? only(ax) : OneTo(prod(length, ax; init=1))
-
-#@ base/abstractarray.jl:3002-3015
-function _dim_stack(dims::Integer, ::Type{T}, ::Type{S}, A) where {T,S}
-    xit = Iterators.peel(A)
-    nothing === xit && return _empty_stack(dims, T, S, A)
-    x1, xrest = xit
-    ax1 = _iterator_axes(x1)
-    N1 = length(ax1)+1
-    dims in 1:N1 || throw(ArgumentError(LazyString("cannot stack slices ndims(x) = ", N1-1, " along dims = ", dims)))
-
-    newaxis = _vec_axis(A)
-    outax = ntuple(d -> d==dims ? newaxis : ax1[d - (d>dims)], N1)
-    B = similar(_ensure_array(x1), T, outax...)
-    _dim_stack!(Int(dims), B, x1, xrest)
-    B
+#@ base/abstractarray.jl:1902-1910
+@inline function _cat_t(dims, ::Type{T}, X...) where {T}
+    catdims = dims2cat(dims)
+    shape = cat_size_shape(catdims, X...)
+    A = cat_similar(X[1], T, shape)
+    if count(!iszero, catdims)::Int > 1
+        fill!(A, zero(T))
+    end
+    return __cat(A, shape, catdims, X...)
 end
 
-#@ base/abstractarray.jl:3023-3044
-function _dim_stack!(dims::Int, B::AbstractArray, x1, xrest)
-    before = after = 1
-    for d in 1:ndims(B)
-        if d < dims
-            before *= size(B, d)
-        elseif d > dims
-            after *= size(B, d)
+#@ base/abstractarray.jl:1916-1916
+__cat(A, shape, catdims, X...) = __cat_offset!(A, shape, catdims, ntuple(Returns(0), length(shape)), X...)
+
+#@ base/abstractarray.jl:1918-1922
+function __cat_offset!(A, shape, catdims, offsets, x, X...)
+    # splitting the "work" on x from X... may reduce latency (fewer costly specializations)
+    newoffsets = __cat_offset1!(A, shape, catdims, offsets, x)
+    return __cat_offset!(A, shape, catdims, newoffsets, X...)
+end
+
+#@ base/abstractarray.jl:1923-1923
+__cat_offset!(A, shape, catdims, offsets) = A
+
+#@ base/abstractarray.jl:1925-1934
+function __cat_offset1!(A, shape, catdims, offsets, x)
+    inds = ntuple(length(offsets)) do i
+        (i <= length(catdims) && catdims[i]) ? offsets[i] .+ cat_indices(x, i) : 1:shape[i]
+    end
+    _copy_or_fill!(A, inds, x)
+    newoffsets = ntuple(length(offsets)) do i
+        (i <= length(catdims) && catdims[i]) ? offsets[i] + cat_size(x, i) : offsets[i]
+    end
+    return newoffsets
+end
+
+#@ base/abstractarray.jl:1936-1936
+_copy_or_fill!(A, inds, x) = fill!(view(A, inds...), x)
+
+#@ base/abstractarray.jl:1937-1937
+_copy_or_fill!(A, inds, x::AbstractArray) = (A[inds...] = x)
+
+#@ base/abstractarray.jl:1998-1998
+vcat(X...) = cat(X...; dims=Val(1))
+
+#@ base/abstractarray.jl:2048-2048
+hcat(X...) = cat(X...; dims=Val(2))
+
+#@ base/abstractarray.jl:2050-2050
+typed_vcat(::Type{T}, X...) where T = _cat_t(Val(1), T, X...)
+
+#@ base/abstractarray.jl:2051-2051
+typed_hcat(::Type{T}, X...) where T = _cat_t(Val(2), T, X...)
+
+#@ base/abstractarray.jl:2166-2166
+@constprop :aggressive _cat(catdims, A::AbstractArray{T}...) where {T} = _cat_t(catdims, T, A...)
+
+#@ base/abstractarray.jl:2170-2170
+vcat(A::AbstractArray) = cat(A; dims=Val(1))
+
+#@ base/abstractarray.jl:2171-2171
+vcat(A::AbstractArray, B::AbstractArray) = cat(A, B; dims=Val(1))
+
+#@ base/abstractarray.jl:2172-2172
+vcat(A::AbstractArray...) = cat(A...; dims=Val(1))
+
+#@ base/abstractarray.jl:2174-2174
+hcat(A::AbstractArray) = cat(A; dims=Val(2))
+
+#@ base/abstractarray.jl:2175-2175
+hcat(A::AbstractArray, B::AbstractArray) = cat(A, B; dims=Val(2))
+
+#@ base/abstractarray.jl:2176-2176
+hcat(A::AbstractArray...) = cat(A...; dims=Val(2))
+
+#@ base/abstractarray.jl:2179-2179
+typed_vcat(T::Type, A::AbstractArray) = _cat_t(Val(1), T, A)
+
+#@ base/abstractarray.jl:2180-2180
+typed_vcat(T::Type, A::AbstractArray, B::AbstractArray) = _cat_t(Val(1), T, A, B)
+
+#@ base/abstractarray.jl:2181-2181
+typed_vcat(T::Type, A::AbstractArray...) = _cat_t(Val(1), T, A...)
+
+#@ base/abstractarray.jl:2182-2182
+typed_hcat(T::Type, A::AbstractArray) = _cat_t(Val(2), T, A)
+
+#@ base/abstractarray.jl:2183-2183
+typed_hcat(T::Type, A::AbstractArray, B::AbstractArray) = _cat_t(Val(2), T, A, B)
+
+#@ base/abstractarray.jl:2184-2184
+typed_hcat(T::Type, A::AbstractArray...) = _cat_t(Val(2), T, A...)
+
+#@ base/abstractarray.jl:2189-2189
+hvcat_rows(rows::Tuple...) = hvcat(map(length, rows), (rows...)...)
+
+#@ base/abstractarray.jl:2190-2190
+typed_hvcat_rows(T::Type, rows::Tuple...) = typed_hvcat(T, map(length, rows), (rows...)...)
+
+#@ base/abstractarray.jl:2192-2199
+function hvcat(nbc::Int, as...)
+    # nbc = # of block columns
+    n = length(as)
+    mod(n,nbc) != 0 &&
+        throw(ArgumentError("number of arrays $n is not a multiple of the requested number of block columns $nbc"))
+    nbr = div(n,nbc)
+    hvcat(ntuple(Returns(nbc), nbr), as...)
+end
+
+#@ base/abstractarray.jl:2239-2239
+hvcat(rows::Tuple{Vararg{Int}}, xs::AbstractArray...) = typed_hvcat(promote_eltype(xs...), rows, xs...)
+
+#@ base/abstractarray.jl:2240-2240
+hvcat(rows::Tuple{Vararg{Int}}, xs::AbstractArray{T}...) where {T} = typed_hvcat(T, rows, xs...)
+
+#@ base/abstractarray.jl:2242-2242
+rows_to_dimshape(rows::Tuple{Vararg{Int}}) = all(==(rows[1]), rows) ? (length(rows), rows[1]) : (rows, (sum(rows),))
+
+#@ base/abstractarray.jl:2245-2245
+hvcat(rows::Tuple{Vararg{Int}}) = []
+
+#@ base/abstractarray.jl:2246-2246
+typed_hvcat(::Type{T}, rows::Tuple{Vararg{Int}}) where {T} = Vector{T}()
+
+#@ base/abstractarray.jl:2248-2267
+function hvcat(rows::Tuple{Vararg{Int}}, xs::T...) where T<:Number
+    nr = length(rows)
+    nc = rows[1]
+
+    a = Matrix{T}(undef, nr, nc)
+    if length(a) != length(xs)
+        throw(ArgumentError("argument count does not match specified shape (expected $(length(a)), got $(length(xs)))"))
+    end
+    k = 1
+    @inbounds for i=1:nr
+        if nc != rows[i]
+            throw(DimensionMismatch("row $(i) has mismatched number of columns (expected $nc, got $(rows[i]))"))
+        end
+        for j=1:nc
+            a[i,j] = xs[k]
+            k += 1
         end
     end
-    # Linear distance in B between consecutive blocks of `before` elements of one slice
-    stride = before * size(B, dims)
-    # Linear index in B of the first element of the current slice
-    off = firstindex(B)
-    _dim_stack_slice!(B, x1, off, before, after, stride)
-    ax1 = _iterator_axes(x1)
-    for x in xrest
-        _stack_size_check(x, ax1)
-        off += before
-        _dim_stack_slice!(B, x, off, before, after, stride)
-    end
-    return nothing
+    a
 end
 
-#@ base/abstractarray.jl:3050-3080
-@inline function _dim_stack_slice!(B::AbstractArray, x, off::Int, before::Int, after::Int, stride::Int)
-    if x isa AbstractArray && IndexStyle(B, x) isa IndexLinear
-        # The size check guarantees length(x) == before * after
-        xi = firstindex(x)  # linear index in x of the start of the current block
-        if before == 1  # e.g. dims == 1: a strided copy
-            @inbounds for j in 0:after-1
-                B[off + j * stride] = x[xi + j]
-            end
-            return nothing
-        end
-        for hi in 0:after-1
-            @inbounds for lo in 0:before-1
-                B[off + lo] = x[xi + lo]
-            end
-            off += stride
-            xi += before
-        end
-    else
-        # Same as above, but for slices which can only be iterated
-        lo = 0  # position within the current block
-        for v in x
-            B[off + lo] = v
-            lo += 1
-            if lo == before
-                lo = 0
-                off += stride
-            end
+#@ base/abstractarray.jl:2269-2269
+hvcat(rows::Tuple{Vararg{Int}}, xs::Number...) = typed_hvcat(promote_typeof(xs...), rows, xs...)
+
+#@ base/abstractarray.jl:2270-2270
+hvcat(rows::Tuple{Vararg{Int}}, xs...) = typed_hvcat(promote_eltypeof(xs...), rows, xs...)
+
+#@ base/abstractarray.jl:2274-2285
+function typed_hvcat(::Type{T}, rows::Tuple{Vararg{Int}}, xs::Number...) where T
+    nr = length(rows)
+    nc = rows[1]
+    for i = 2:nr
+        if nc != rows[i]
+            throw(DimensionMismatch("row $(i) has mismatched number of columns (expected $nc, got $(rows[i]))"))
         end
     end
-    return nothing
+    a = Matrix{T}(undef, nr, nc)
+    hvncat_fill!(a, true, xs)
+    return a
 end
 
-#@ base/abstractarray.jl:3082-3089
-@inline function _stack_size_check(x, ax1::Tuple)
-    if _iterator_axes(x) != ax1
-        uax1 = map(UnitRange, ax1)
-        uaxN = map(UnitRange, _iterator_axes(x))
-        throw(DimensionMismatch(
-            LazyString("stack expects uniform slices, got axes(x) == ", uaxN, " while first had ", uax1)))
-    end
+#@ base/abstractarray.jl:2287-2287
+typed_hvcat(::Type{T}, rows::Tuple{Vararg{Int}}, as...) where T = typed_hvncat(T, rows_to_dimshape(rows), true, as...)
+
+#@ base/abstractarray.jl:2376-2376
+hvncat(dimsshape::Tuple, row_first::Bool, xs...) = _hvncat(dimsshape, row_first, xs...)
+
+#@ base/abstractarray.jl:2377-2377
+hvncat(dim::Int, xs...) = _hvncat(dim, true, xs...)
+
+#@ base/abstractarray.jl:2379-2379
+_hvncat(dimsshape::Union{Tuple, Int}, row_first::Bool) = _typed_hvncat(Any, dimsshape, row_first)
+
+#@ base/abstractarray.jl:2380-2380
+_hvncat(dimsshape::Union{Tuple, Int}, row_first::Bool, xs...) = _typed_hvncat(promote_eltypeof(xs...), dimsshape, row_first, xs...)
+
+#@ base/abstractarray.jl:2381-2381
+_hvncat(dimsshape::Union{Tuple, Int}, row_first::Bool, xs::T...) where T<:Number = _typed_hvncat(T, dimsshape, row_first, xs...)
+
+#@ base/abstractarray.jl:2382-2382
+_hvncat(dimsshape::Union{Tuple, Int}, row_first::Bool, xs::Number...) = _typed_hvncat(promote_typeof(xs...), dimsshape, row_first, xs...)
+
+#@ base/abstractarray.jl:2383-2383
+_hvncat(dimsshape::Union{Tuple, Int}, row_first::Bool, xs::AbstractArray...) = _typed_hvncat(promote_eltype(xs...), dimsshape, row_first, xs...)
+
+#@ base/abstractarray.jl:2384-2384
+_hvncat(dimsshape::Union{Tuple, Int}, row_first::Bool, xs::AbstractArray{T}...) where T = _typed_hvncat(T, dimsshape, row_first, xs...)
+
+#@ base/abstractarray.jl:2387-2387
+typed_hvncat(T::Type, dimsshape::Tuple, row_first::Bool, xs...) = _typed_hvncat(T, dimsshape, row_first, xs...)
+
+#@ base/abstractarray.jl:2388-2388
+typed_hvncat(T::Type, dim::Int, xs...) = _typed_hvncat(T, Val(dim), xs...)
+
+#@ base/abstractarray.jl:2392-2392
+_typed_hvncat(::Type, ::Val{0}) = _typed_hvncat_0d_only_one()
+
+#@ base/abstractarray.jl:2393-2393
+_typed_hvncat(T::Type, ::Val{0}, x) = fill(convert(T, x))
+
+#@ base/abstractarray.jl:2394-2394
+_typed_hvncat(T::Type, ::Val{0}, x::Number) = fill(convert(T, x))
+
+#@ base/abstractarray.jl:2395-2395
+_typed_hvncat(T::Type, ::Val{0}, x::AbstractArray) = convert.(T, x)
+
+#@ base/abstractarray.jl:2396-2396
+_typed_hvncat(::Type, ::Val{0}, ::Any...) = _typed_hvncat_0d_only_one()
+
+#@ base/abstractarray.jl:2397-2397
+_typed_hvncat(::Type, ::Val{0}, ::Number...) = _typed_hvncat_0d_only_one()
+
+#@ base/abstractarray.jl:2398-2398
+_typed_hvncat(::Type, ::Val{0}, ::AbstractArray...) = _typed_hvncat_0d_only_one()
+
+#@ base/abstractarray.jl:2400-2401
+_typed_hvncat_0d_only_one() =
+    throw(ArgumentError("a 0-dimensional array may only contain exactly one element"))
+
+#@ base/abstractarray.jl:2404-2404
+@constprop :aggressive _typed_hvncat(T::Type, dim::Int, ::Bool, xs...) = _typed_hvncat(T, Val(dim), xs...) # catches from _hvncat type promoters
+
+#@ base/abstractarray.jl:2406-2410
+function _typed_hvncat(::Type{T}, ::Val{N}) where {T, N}
+    N < 0 &&
+        throw(ArgumentError("concatenation dimension must be non-negative"))
+    return Array{T, N}(undef, ntuple(Returns(0), Val(N)))
 end
-
-#@ base/abstractarray.jl:3091-3091
-_ensure_array(x::AbstractArray) = x
-
-#@ base/abstractarray.jl:3092-3092
-_ensure_array(x) = 1:0  # passed to similar, makes stack's output an Array
-
-#@ base/abstractarray.jl:3094-3094
-_empty_stack(_...) = throw(ArgumentError("`stack` on an empty collection is not allowed"))
-
-#@ base/abstractarray.jl:3099-3110
-function isequal(A::AbstractArray, B::AbstractArray)
-    if A === B return true end
-    if axes(A) != axes(B)
-        return false
-    end
-    for (a, b) in zip(A, B)
-        if !isequal(a, b)
-            return false
-        end
-    end
-    return true
-end
-
-#@ base/abstractarray.jl:3112-3121
-function cmp(A::AbstractVector, B::AbstractVector)
-    ai1, bi1 = firstindex(A), firstindex(B)
-    isequal(ai1, bi1) || return cmp(ai1, bi1)
-    for (a, b) in zip(A, B)
-        if !isequal(a, b)
-            return isless(a, b) ? -1 : 1
-        end
-    end
-    return cmp(length(A), length(B))
-end
-
-#@ base/abstractarray.jl:3128-3130
-function isless(A::AbstractArray{<:Any,0}, B::AbstractArray{<:Any,0})
-    isless(only(A), only(B))
-end
-
-#@ base/abstractarray.jl:3138-3138
-isless(A::AbstractVector, B::AbstractVector) = cmp(A, B) < 0
-
-#@ base/abstractarray.jl:3140-3140
-OrderStyle(::Type{<:AbstractVector{T}}) where {T} = OrderStyle(T)
-
-#@ base/abstractarray.jl:3142-3156
-function (==)(A::AbstractArray, B::AbstractArray)
-    if axes(A) != axes(B)
-        return false
-    end
-    anymissing = false
-    for (a, b) in zip(A, B)
-        eq = (a == b)
-        if ismissing(eq)
-            anymissing = true
-        elseif !eq
-            return false
-        end
-    end
-    return anymissing ? missing : true
-end
-
-#@ base/abstractarray.jl:3160-3163
-function _sub2ind(A::AbstractArray, I...)
-    @inline
-    _sub2ind(axes(A), I...)
-end
-
-#@ base/abstractarray.jl:3165-3168
-function _ind2sub(A::AbstractArray, ind)
-    @inline
-    _ind2sub(axes(A), ind)
-end
-
-#@ base/abstractarray.jl:3171-3171
-_sub2ind(::Tuple{}) = 1
-
-#@ base/abstractarray.jl:3174-3174
-_sub2ind(::Tuple{}, I::Integer...) = (@inline; _sub2ind_recurse((), 1, 1, I...))
-
-#@ base/abstractarray.jl:3183-3183
-_sub2ind(inds::Tuple{OneTo}, I::Integer...) = (@inline; _sub2ind_recurse(inds, 1, 1, I...)) # only OneTo is safe
-
-#@ base/abstractarray.jl:3184-3184
-_sub2ind(inds::Tuple{OneTo}, i::Integer)    = i
-
-#@ base/abstractarray.jl:3186-3186
-_sub2ind_recurse(::Any, L, ind) = ind
-
-#@ base/abstractarray.jl:3187-3190
-function _sub2ind_recurse(::Tuple{}, L, ind, i::Integer, I::Integer...)
-    @inline
-    _sub2ind_recurse((), L, ind+(i-1)*L, I...)
-end
-
-#@ base/abstractarray.jl:3191-3195
-function _sub2ind_recurse(inds, L, ind, i::Integer, I::Integer...)
-    @inline
-    r1 = inds[1]
-    _sub2ind_recurse(tail(inds), nextL(L, r1), ind+offsetin(i, r1)*L, I...)
-end
-
-#@ base/abstractarray.jl:3197-3197
-nextL(L, l::Integer) = L*l
-
-#@ base/abstractarray.jl:3198-3198
-nextL(L, r::AbstractUnitRange) = L*length(r)
-
-#@ base/abstractarray.jl:3200-3200
-offsetin(i, l::Integer) = i-1
-
-#@ base/abstractarray.jl:3201-3201
-offsetin(i, r::AbstractUnitRange) = i-first(r)
-
-#@ base/abstractarray.jl:3203-3203
-_ind2sub(::Tuple{}, ind::Integer) = (@inline; ind == 1 ? () : throw(BoundsError()))
-
-#@ base/abstractarray.jl:3208-3208
-_ind2sub(inds::Tuple{OneTo}, ind::Integer) = (ind,)
-
-#@ base/abstractarray.jl:3210-3210
-_ind2sub_recurse(::Tuple{}, ind) = (ind+1,)
-
-#@ base/abstractarray.jl:3215-3220
-function _ind2sub_recurse(inds, ind)
-    @inline
-    r1 = inds[1]
-    indnext, indsub = divrem(ind, _indexlength(r1))
-    (_lookup(indsub, r1), _ind2sub_recurse(tail(inds), indnext)...)
-end
-
-#@ base/abstractarray.jl:3222-3222
-_indexlength(d::Integer) = d
-
-#@ base/abstractarray.jl:3223-3223
-_indexlength(r::AbstractUnitRange) = length(r)
-
-#@ base/abstractarray.jl:3224-3224
-_lookup(ind, d::Integer) = ind+1
-
-#@ base/abstractarray.jl:3225-3225
-_lookup(ind, r::AbstractUnitRange) = ind+first(r)
-
-#@ base/abstractarray.jl:3231-3232
-_sub2ind(inds::Tuple{OneTo}, I1::AbstractVector{T}, I::AbstractVector{T}...) where {T<:Integer} =
-    _sub2ind_vecs(inds, I1, I...)
-
-#@ base/abstractarray.jl:3235-3244
-function _sub2ind_vecs(inds, I::AbstractVector...)
-    I1 = I[1]
-    Iinds = axes1(I1)
-    for j = 2:length(I)
-        axes1(I[j]) == Iinds || throw(DimensionMismatch("indices of I[1] ($(Iinds)) does not match indices of I[$j] ($(axes1(I[j])))"))
-    end
-    Iout = similar(I1)
-    _sub2ind!(Iout, inds, Iinds, I)
-    Iout
-end
-
-#@ base/abstractarray.jl:3246-3253
-function _sub2ind!(Iout, inds, Iinds, I)
-    @noinline
-    for i in Iinds
-        # Iout[i] = _sub2ind(inds, map(Ij -> Ij[i], I)...)
-        Iout[i] = sub2ind_vec(inds, i, I)
-    end
-    Iout
-end
-
-#@ base/abstractarray.jl:3255-3255
-sub2ind_vec(inds, i, I) = (@inline; _sub2ind(inds, _sub2ind_vec(i, I...)...))
-
-#@ base/abstractarray.jl:3256-3256
-_sub2ind_vec(i, I1, I...) = (@inline; (I1[i], _sub2ind_vec(i, I...)...))
-
-#@ base/abstractarray.jl:3257-3257
-_sub2ind_vec(i) = ()
-
-#@ base/abstractarray.jl:3300-3300
-foreach(f, itr) = (for x in itr; f(x); end; nothing)
-
-#@ base/abstractarray.jl:3301-3301
-foreach(f, itr, itrs...) = (for z in zip(itr, itrs...); f(z...); end; nothing)
-
-#@ base/abstractarray.jl:3443-3468
-@noinline function _inner_mapslices!(R, indices, f, A, dim_mask, Aslice, safe_for_reuse)
-    must_extend = any(dim_mask .& (size(R) .> 1))
-    if safe_for_reuse
-        # when f returns an array, R[ridx...] = f(Aslice) line copies elements,
-        # so we can reuse Aslice
-        for I in indices
-            idx = ifelse.(dim_mask, Slice.(axes(A)), Tuple(I))
-            _unsafe_getindex!(Aslice, A, idx...)
-            r = f(Aslice)
-            if r isa AbstractArray || must_extend
-                ridx = ifelse.(dim_mask, Slice.(axes(R)), Tuple(I))
-                concatenate_setindex!(R, r, ridx...)
-            else
-                ridx = ifelse.(dim_mask, first.(axes(R)), Tuple(I))
-                R[ridx...] = r
-            end
-        end
-    else
-        # we can't guarantee safety (#18524), so allocate new storage for each slice
-        for I in indices
-            idx = ifelse.(dim_mask, Slice.(axes(A)), Tuple(I))
-            ridx = ifelse.(dim_mask, Slice.(axes(R)), Tuple(I))
-            concatenate_setindex!(R, f(A[idx...]), ridx...)
-        end
-    end
-end
-
-#@ base/abstractarray.jl:3470-3470
-concatenate_setindex!(R, v, I...) = (R[I...] .= (v,); R)
-
-#@ base/abstractarray.jl:3471-3471
-concatenate_setindex!(R, X::AbstractArray, I...) = (R[I...] = X)

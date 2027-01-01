@@ -1,385 +1,306 @@
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
-#@ base/array.jl:1430-1441
-function append!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
-    # take every length before growing `a`, since a collection may share memory with `a`
-    items = (x, y, items...)
-    ns = map(length, items)
-    pos = length(a) + 1
-    _growend!(a, sum(ns))
-    for (v, n) in zip(items, ns)
-        copyto!(a, pos, v, firstindex(v), n)
-        pos += n
+#@ base/array.jl:688-694
+function _collect(::Type{T}, itr, isz::SizeUnknown) where T
+    a = Vector{T}()
+    for x in itr
+        push!(a, x)
     end
     return a
 end
 
-#@ base/array.jl:1443-1443
-append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
+#@ base/array.jl:697-697
+_similar_for(c, ::Type{T}, itr, isz, shp) where {T} = similar(c, T)
 
-#@ base/array.jl:1444-1444
-push!(a::AbstractVector, iter...) = append!(a, iter)
+#@ base/array.jl:699-699
+_similar_shape(itr, ::SizeUnknown) = nothing
 
-#@ base/array.jl:1445-1445
-append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
+#@ base/array.jl:700-700
+_similar_shape(itr, ::HasLength) = length(itr)::Integer
 
-#@ base/array.jl:1455-1460
-function _append!(a::AbstractVector, ::IteratorSize, iter)
-    for item in iter
-        push!(a, item)
+#@ base/array.jl:701-701
+_similar_shape(itr, ::HasShape) = axes(itr)
+
+#@ base/array.jl:703-704
+_similar_for(c::AbstractArray, ::Type{T}, itr, ::SizeUnknown, ::Nothing) where {T} =
+    similar(c, T, 0)
+
+#@ base/array.jl:705-706
+_similar_for(c::AbstractArray, ::Type{T}, itr, ::HasLength, len::Integer) where {T} =
+    similar(c, T, len)
+
+#@ base/array.jl:707-708
+_similar_for(c::AbstractArray, ::Type{T}, itr, ::HasShape, axs) where {T} =
+    similar(c, T, axs)
+
+#@ base/array.jl:711-711
+_array_for_inner(::Type{T}, ::SizeUnknown, ::Nothing) where {T} = Vector{T}(undef, 0)
+
+#@ base/array.jl:712-712
+_array_for_inner(::Type{T}, ::HasLength, len::Integer) where {T} = Vector{T}(undef, Int(len))
+
+#@ base/array.jl:713-713
+_array_for_inner(::Type{T}, ::HasShape{N}, axs) where {T,N} = similar(Array{T,N}, axs)
+
+#@ base/array.jl:716-716
+_array_for(::Type{T}, itr, isz) where {T} = _array_for_inner(T, isz, _similar_shape(itr, isz))
+
+#@ base/array.jl:771-771
+collect(itr) = _collect(1:1 #= Array =#, itr, IteratorEltype(itr), IteratorSize(itr))
+
+#@ base/array.jl:773-773
+collect(A::AbstractArray) = _collect_indices(axes(A), A)
+
+#@ base/array.jl:775-775
+collect_similar(cont, itr) = _collect(cont, itr, IteratorEltype(itr), IteratorSize(itr))
+
+#@ base/array.jl:780-786
+function _collect(cont, itr, ::HasEltype, isz::SizeUnknown)
+    a = _similar_for(cont, eltype(itr), itr, isz, nothing)
+    for x in itr
+        push!(a,x)
     end
-    a
-end
-
-#@ base/array.jl:1491-1491
-function prepend! end
-
-#@ base/array.jl:1493-1506
-function prepend!(a::Vector{T}, items::Union{AbstractVector{<:T},Tuple}) where T
-    if items isa Tuple
-        items = map(x -> convert(T, x), items)
-    elseif items !== a
-        # growing at the front moves the data of `a`, which a view of `a` would then misread
-        items = unalias(a, items)
-    end
-    n = length(items)
-    _growbeg!(a, n)
-    # in case of aliasing, the _growbeg might have shifted our data, so copy
-    # just the last n elements instead of all of them from the first
-    copyto!(a, 1, items, lastindex(items)-n+1, n)
     return a
 end
 
-#@ base/array.jl:1508-1519
-function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, items::AbstractVector{<:T}...) where T
-    # growing at the front moves the data of `a`, so copy any collection that shares it first
-    items = map(v -> unalias(a, v), (x, y, items...))
-    ns = map(length, items)
-    _growbeg!(a, sum(ns))
-    pos = 1
-    for (v, n) in zip(items, ns)
-        copyto!(a, pos, v, firstindex(v), n)
-        pos += n
-    end
-    return a
+#@ base/array.jl:788-792
+function _collect_indices(::Tuple{}, A)
+    dest = Array{eltype(A),0}(undef)
+    isempty(A) && return dest
+    return copyto_unaliased!(IndexStyle(dest), dest, IndexStyle(A), A)
 end
 
-#@ base/array.jl:1521-1521
-prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
-
-#@ base/array.jl:1522-1522
-pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
-
-#@ base/array.jl:1523-1523
-prepend!(a::AbstractVector, iter...) = (for v = reverse(iter); prepend!(a, v); end; return a)
-
-#@ base/array.jl:1538-1546
-function _prepend!(a::Vector, ::IteratorSize, iter)
-    n = 0
-    for item in iter
-        n += 1
-        pushfirst!(a, item)
-    end
-    reverse!(a, 1, n)
-    a
+#@ base/array.jl:793-797
+function _collect_indices(indsA::Tuple{Vararg{OneTo}}, A)
+    dest = Array{eltype(A)}(undef, length.(indsA))
+    isempty(A) && return dest
+    return copyto_unaliased!(IndexStyle(dest), dest, IndexStyle(A), A)
 end
 
-#@ base/array.jl:1585-1600
-function resize!(a::Vector, nl_::Integer; first::Bool=false)
-    nl = Int(nl_)::Int
-    l = length(a)
-    if nl > l
-        # Since l is positive, if nl > l, both are positive, and so nl-l is also
-        # positive. But the compiler does not know that, so we mask out top bit.
-        # This allows the compiler to skip the check
-        first ? _growbeg!(a, (nl-l) & typemax(Int)) : _growend!(a, (nl-l) & typemax(Int))
-    elseif nl != l
-        if nl < 0
-            _throw_argerror("new length must be ≥ 0")
+#@ base/array.jl:798-801
+function _collect_indices(indsA, A)
+    B = Array{eltype(A)}(undef, length.(indsA))
+    copyto!(B, CartesianIndices(axes(B)), A, CartesianIndices(indsA))
+end
+
+#@ base/array.jl:805-815
+function _iterator_upper_bound(itr)
+    x = iterate(itr)
+    while x !== nothing
+        val = getfield(x, 1)
+        if inferencebarrier(nothing)
+            return val
         end
-        first ? _deletebeg!(a, l-nl) : _deleteend!(a, l-nl)
+        x = iterate(itr, getfield(x, 2))
     end
-    return a
+    throw(nothing)
 end
 
-#@ base/array.jl:1636-1636
-function sizehint! end
-
-#@ base/array.jl:1638-1669
-function sizehint!(a::Vector, sz::Integer; first::Bool=false, shrink::Bool=true)
-    len = length(a)
-    ref = a.ref
-    mem = ref.mem
-    memlen = length(mem)
-    sz = max(Int(sz), len)
-    inc = sz - len
-    if sz <= memlen
-        # if we don't save at least 1/8th memlen then its not worth it to shrink
-        if !shrink || memlen - sz <= div(memlen, 8)
-            return a
-        end
-        newmem = array_new_memory(mem, sz)
-        if first && len != 0
-            newref = memoryref(newmem, inc + 1)
-        else
-            newref = memoryref(newmem)
-        end
-        unsafe_copyto!(newref, ref, len)
-        setfield!(a, :ref, newref)
-    elseif first
-        _growbeg!(a, inc)
-        newref = getfield(a, :ref)
-        newref = memoryref(newref, inc + 1)
-        setfield!(a, :size, (len,)) # undo the size change from _growbeg!
-        setfield!(a, :ref, newref) # undo the offset change from _growbeg!
-    else # last
-        _growend!(a, inc)
-        setfield!(a, :size, (len,)) # undo the size change from _growend!
-    end
-    a
+#@ base/array.jl:833-853 signature
+function collect(itr::Generator)
+    Core._unheld_body()
 end
 
-#@ base/array.jl:1721-1728
-function pop!(a::Vector)
-    if isempty(a)
-        _throw_argerror("array must be non-empty")
-    end
-    item = a[end]
-    _deleteend!(a, 1)
-    return item
+#@ base/array.jl:855-856 signature
+_collect(c, itr, ::EltypeUnknown, isz::SizeUnknown) = Core._unheld_body()
+
+#@ base/array.jl:875-879
+function collect_to_with_first!(dest::AbstractArray, v1, itr, st)
+    i1 = first(LinearIndices(dest))
+    dest[i1] = v1
+    return collect_to!(dest, itr, i1+1, st)
 end
 
-#@ base/array.jl:1762-1767
-function popat!(a::Vector, i::Integer)
-    @_propagate_inbounds_meta
-    x = a[i]
-    _deleteat!(a, i, 1)
-    x
+#@ base/array.jl:881-884
+function collect_to_with_first!(dest, v1, itr, st)
+    push!(dest, v1)
+    return grow_to!(dest, itr, st)
 end
 
-#@ base/array.jl:1769-1777
-function popat!(a::Vector, i::Integer, default)
-    if 1 <= i <= length(a)
-        x = @inbounds a[i]
-        _deleteat!(a, i, 1)
-        x
-    else
-        default
-    end
-end
-
-#@ base/array.jl:1798-1802
-function pushfirst!(a::Vector{T}, item) where T
+#@ base/array.jl:886-893
+function setindex_widen_up_to(dest::AbstractArray{T}, el, i) where T
     @inline
-    item = item isa T ? item : convert(T, item)::T
-    return _pushfirst!(a, item)
+    new = similar(dest, promote_typejoin(T, typeof(el)))
+    f = first(LinearIndices(dest))
+    copyto!(new, first(LinearIndices(new)), dest, f, i-f)
+    @inbounds new[i] = el
+    return new
 end
 
-#@ base/array.jl:1803-1807
-function _pushfirst!(a::Vector{T}, item::T) where T
-    _growbeg!(a, 1)
-    @_safeindex a[1] = item
-    return a
-end
-
-#@ base/array.jl:1810-1814
-function pushfirst!(a::Vector{Any}, @nospecialize x)
-    _growbeg!(a, 1)
-    @_safeindex a[1] = x
-    return a
-end
-
-#@ base/array.jl:1815-1823
-function pushfirst!(a::Vector{Any}, @nospecialize x...)
-    @_terminates_locally_meta
-    nx = length(x)
-    _growbeg!(a, nx)
-    @_safeindex for i = 1:nx
-        a[i] = x[i]
-    end
-    return a
-end
-
-#@ base/array.jl:1857-1864
-function popfirst!(a::Vector)
-    if isempty(a)
-        _throw_argerror("array must be non-empty")
-    end
-    item = a[1]
-    _deletebeg!(a, 1)
-    return item
-end
-
-#@ base/array.jl:1887-1891
-function insert!(a::Vector{T}, i::Integer, item) where T
-    @_propagate_inbounds_meta
-    item = item isa T ? item : convert(T, item)::T
-    return _insert!(a, i, item)
-end
-
-#@ base/array.jl:1892-1899
-function _insert!(a::Vector{T}, i::Integer, item::T) where T
-    @_noub_meta
-    # Throw convert error before changing the shape of the array
-    _growat!(a, i, 1)
-    # :noub, because _growat! already did bound check
-    @inbounds a[i] = item
-    return a
-end
-
-#@ base/array.jl:1920-1924
-function deleteat!(a::Vector, i::Integer)
-    i isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
-    _deleteat!(a, i, 1)
-    return a
-end
-
-#@ base/array.jl:1926-1935
-function deleteat!(a::Vector, r::AbstractUnitRange{<:Integer})
-    if eltype(r) === Bool
-        return invoke(deleteat!, Tuple{Vector, AbstractVector{Bool}}, a, r)
-    else
-        f = first(r)
-        f isa Bool && depwarn("passing Bool as an index is deprecated", :deleteat!)
-        isempty(r) || _deleteat!(a, f, length(r))
-        return a
-    end
-end
-
-#@ base/array.jl:1966-1966
-deleteat!(a::Vector, inds) = _deleteat!(a, inds)
-
-#@ base/array.jl:1967-1967
-deleteat!(a::Vector, inds::AbstractVector) = _deleteat!(a, to_indices(a, (inds,))[1])
-
-#@ base/array.jl:1969-1969
-struct Nowhere; end
-
-#@ base/array.jl:1970-1970
-push!(::Nowhere, _) = nothing
-
-#@ base/array.jl:1971-1971
-_growend!(::Nowhere, _) = nothing
-
-#@ base/array.jl:1973-1980
-function _push_deleted!(dltd, a::Vector, ind)
-    @_propagate_inbounds_meta
-    if isassigned(a, ind)
-        push!(dltd, a[ind])
-    else
-        _growend!(dltd, 1)
-    end
-end
-
-#@ base/array.jl:1982-1989
-function _copy_item!(a::Vector, p, q)
-    @_propagate_inbounds_meta
-    if isassigned(a, q)
-        a[p] = a[q]
-    else
-        unsetindex!(a, p)
-    end
-end
-
-#@ base/array.jl:1991-2023
-function _deleteat!(a::Vector, inds, dltd=Nowhere())
-    n = length(a)
-    y = iterate(inds)
-    y === nothing && return a
-    (p, s) = y
-    checkbounds(a, p)
-    @inbounds _push_deleted!(dltd, a, p)
-    q = p+1
+#@ base/array.jl:895-912
+function collect_to!(dest::AbstractArray{T}, itr, offs, st) where T
+    # collect to dest array, checking the type of each result. if a result does not
+    # match, widen the result type and re-dispatch.
+    i = offs
     while true
-        y = iterate(inds, s)
+        y = iterate(itr, st)
         y === nothing && break
-        (i,s) = y
-        if !(q <= i <= n)
-            if i < q
-                _throw_argerror("indices must be unique and sorted")
-            else
-                throw(BoundsError())
-            end
+        el, st = y
+        if el isa T
+            @inbounds dest[i] = el
+            i += 1
+        else
+            new = setindex_widen_up_to(dest, el, i)
+            return collect_to!(new, itr, i+1, st)
         end
-        while q < i
-            @inbounds _copy_item!(a, p, q)
-            p += 1; q += 1
-        end
-        @inbounds _push_deleted!(dltd, a, i)
-        q = i+1
     end
-    while q <= n
-        @inbounds _copy_item!(a, p, q)
-        p += 1; q += 1
-    end
-    _deleteend!(a, n-p+1)
-    return a
+    return dest
 end
 
-#@ base/array.jl:2026-2036
-function deleteat!(a::Vector, inds::AbstractVector{Bool})
-    n = length(a)
-    length(inds) == n || throw(BoundsError(a, inds))
-    p = 1
-    for (q, i) in enumerate(inds)
-        @inbounds _copy_item!(a, p, q)
-        p += !i
-    end
-    _deleteend!(a, n-p+1)
-    return a
+#@ base/array.jl:914-920
+function grow_to!(dest, itr)
+    y = iterate(itr)
+    y === nothing && return dest
+    dest2 = empty(dest, typeof(y[1]))
+    push!(dest2, y[1])
+    grow_to!(dest2, itr, y[2])
 end
 
-#@ base/array.jl:2038-2038
-const _default_splice = []
-
-#@ base/array.jl:2091-2107
-function splice!(a::Vector, i::Integer, ins=_default_splice)
-    v = a[i]
-    m = length(ins)
-    if m == 0
-        _deleteat!(a, i, 1)
-    elseif m == 1
-        a[i] = only(ins)
+#@ base/array.jl:922-933
+function push_widen(dest, el)
+    @inline
+    new = sizehint!(empty(dest, promote_typejoin(eltype(dest), typeof(el))), length(dest))
+    if new isa AbstractSet
+        # TODO: merge back these two branches when copy! is re-enabled for sets/vectors
+        union!(new, dest)
     else
-        _growat!(a, i, m-1)
-        k = 1
-        for x in ins
-            a[i+k-1] = x
-            k += 1
-        end
+        append!(new, dest)
     end
-    return v
+    push!(new, el)
+    return new
 end
 
-#@ base/array.jl:2146-2172
-function splice!(a::Vector, r::AbstractUnitRange{<:Integer}, ins=_default_splice)
-    v = a[r]
-    m = length(ins)
-    if m == 0
-        deleteat!(a, r)
-        return v
+#@ base/array.jl:935-949
+function grow_to!(dest, itr, st)
+    T = eltype(dest)
+    y = iterate(itr, st)
+    while y !== nothing
+        el, st = y
+        if el isa T
+            push!(dest, el)
+        else
+            new = push_widen(dest, el)
+            return grow_to!(new, itr, st)
+        end
+        y = iterate(itr, st)
     end
+    return dest
+end
 
-    n = length(a)
-    f = first(r)
-    l = last(r)
-    d = length(r)
+#@ base/array.jl:972-972
+function getindex end
 
-    if m < d
-        delta = d - m
-        _deleteat!(a, (f - 1 < n - l) ? f : (l - delta + 1), delta)
-    elseif m > d
-        _growat!(a, (f - 1 < n - l) ? f : (l + 1), m - d)
+#@ base/array.jl:974-978
+function getindex(A::Array, i1::Int, i2::Int, I::Int...)
+    @inline
+    @boundscheck checkbounds(A, i1, i2, I...) # generally _to_linear_index requires bounds checking
+    return @inbounds A[_to_linear_index(A, i1, i2, I...)]
+end
+
+#@ base/array.jl:981-990
+function getindex(A::Array, I::AbstractUnitRange{<:Integer})
+    @inline
+    @boundscheck checkbounds(A, I)
+    lI = length(I)
+    X = similar(A, axes(I))
+    if lI > 0
+        copyto!(X, firstindex(X), A, first(I), lI)
     end
+    return X
+end
 
-    k = 1
-    for x in ins
-        a[f+k-1] = x
+#@ base/array.jl:993-993
+getindex(a::Array, r::AbstractUnitRange{Bool}) = getindex(a, to_index(r))
+
+#@ base/array.jl:995-1002
+function getindex(A::Array, c::Colon)
+    lI = length(A)
+    X = similar(A, lI)
+    if lI > 0
+        unsafe_copyto!(X, 1, A, 1, lI)
+    end
+    return X
+end
+
+#@ base/array.jl:1005-1007
+function getindex(A::Array{S}, I::AbstractRange{Int}) where S
+    return S[ A[i] for i in I ]
+end
+
+#@ base/array.jl:1029-1029
+function setindex! end
+
+#@ base/array.jl:1042-1046
+function setindex!(A::Array{T}, x, i1::Int, i2::Int, I::Int...) where {T}
+    @_propagate_inbounds_meta
+    x = x isa T ? x : convert(T, x)::T
+    return _setindex!(A, x, i1, i2, I...)
+end
+
+#@ base/array.jl:1047-1053
+function _setindex!(A::Array{T}, x::T, i1::Int, i2::Int, I::Int...) where {T}
+    @inline
+    @_noub_if_noinbounds_meta
+    @boundscheck checkbounds(A, i1, i2, I...) # generally _to_linear_index requires bounds checking
+    memoryrefset!(memoryrefnew(A.ref, _to_linear_index(A, i1, i2, I...), false), x, :not_atomic, false)
+    return A
+end
+
+#@ base/array.jl:1055-1056
+__safe_setindex!(A::Vector{Any}, @nospecialize(x), i::Int) = (@inline; @_nothrow_noub_meta;
+    memoryrefset!(memoryrefnew(A.ref, i, false), x, :not_atomic, false); return A)
+
+#@ base/array.jl:1063-1075
+function setindex!(A::Array, X::AbstractArray, I::AbstractVector{Int})
+    @_propagate_inbounds_meta
+    setindex_shape_check(X, length(I))
+    @boundscheck checkbounds(A, I)
+    X′ = unalias(A, X)
+    I′ = unalias(A, I)
+    k = firstindex(I′)
+    for j in eachindex(X′)
+        @inbounds A[I′[k]] = X′[j]
         k += 1
     end
-    return v
+    return A
 end
 
-#@ base/array.jl:2174-2174
-splice!(a::Vector, inds) = (dltds = eltype(a)[]; _deleteat!(a, inds, dltds); dltds)
+#@ base/array.jl:1078-1087
+function setindex!(A::Array{T}, X::Array{T}, I::AbstractUnitRange{Int}) where T
+    @inline
+    @boundscheck checkbounds(A, I)
+    lI = length(I)
+    setindex_shape_check(X, lI)
+    if lI > 0
+        unsafe_copyto!(A, first(I), X, 1, lI)
+    end
+    return A
+end
+
+#@ base/array.jl:1088-1096
+function setindex!(A::Array{T}, X::Array{T}, c::Colon) where T
+    @inline
+    lI = length(A)
+    setindex_shape_check(X, lI)
+    if lI > 0
+        unsafe_copyto!(A, 1, X, 1, lI)
+    end
+    return A
+end
+
+#@ base/array.jl:1102-1112
+function overallocation(maxsize::Int)
+    # compute maxsize = maxsize + 3*maxsize^(7/8) + maxsize/8
+    # for small n, we grow faster than O(n)
+    # for large n, we grow at O(n/8)
+    # and as we reach O(memory) for memory>>1MB,
+    # this means we end by adding about 10% of memory each time
+    # most commonly, this will take steps of 0-3-9-34 or 1-4-16-66 or 2-8-33
+    exp2 = sizeof(maxsize) * 8 - Core.Intrinsics.ctlz_int(maxsize)
+    extra = (1 << div(exp2 * 7, 8)) * 3 + div(maxsize, 8)
+    return maxsize > typemax(Int) - extra ? typemax(Int) : maxsize + extra
+end
+
+#@ base/array.jl:1114-1114
+array_new_memory(mem::Memory, newlen::Int) = typeof(mem)(undef, newlen) # when implemented, this should attempt to first expand mem
