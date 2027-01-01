@@ -1,0 +1,196 @@
+-- **No value here is a module** (#4386), as a check of a process and of a code. `lemmas/ModuleFree.antt` shows that no
+-- call binds a name in a run that starts so, and `lemmas/OneName.antt` what such a run leaves of a name.
+--
+-- - `ls`: the names whose bindings may hold a module, as Main's `Base` does. A process keeps no module under another
+--   name, nor in its heap; a code reads, extends and imports none of these names.
+-- - `process_free ls p`: the process's bindings and its heap. `code_free ls ss`: a code's literals and names.
+-- - `own_spares x st`: the statement doesn't write the name `x` itself. `clean ls x b`: a body that can't bind `x` in a
+--   run that holds no module. `tidy ls x bs`: the bodies, the others shut.
+-- - `top_clean ls x b`: the same for a statement at top level, which may also declare another name than `x`: lowering
+--   makes `Core.declare_global(Main, :y, true)` of `y = 1`.
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Values, vnil, vcons, tuple, instance, module_v, symbol, bool
+from Rattle.xir.specs use XStmt, XCode, julia
+from Rattle.ir.specs use Operand, Rhs, Stmt, Target
+use Rattle.ir.specs as i
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Reads use operands
+from Rattle.eval.specs.Shut use shut_but
+from Rattle.eval.specs.Process use Process, Store, Global, Partition, PartKind, UserModule, Cell
+
+-- The names of Base's process whose binding is a module or holds one: the three that always are, Main's `include`
+-- (an `IncludeInto(Main)`), and the submodules of Base and Core.
+unfoldable pub holders : List (List ℕ)
+holders =
+  bytes "Core" ∷ bytes "Base" ∷ bytes "Main" ∷ bytes "include" ∷ bytes "Ryu" ∷
+  bytes "Iterators" ∷ bytes "Meta" ∷ bytes "Checked" ∷ bytes "Experimental" ∷ bytes "MathConstants" ∷
+  bytes "Broadcast" ∷ bytes "Order" ∷ bytes "Math" ∷ bytes "MPFR" ∷ bytes "Filesystem" ∷
+  bytes "Libc" ∷ bytes "Libdl" ∷ bytes "BinaryPlatforms" ∷ bytes "ScopedValues" ∷ bytes "StackTraces" ∷
+  bytes "Docs" ∷ bytes "TOML" ∷ bytes "Sys" ∷ bytes "GMP" ∷ bytes "MPZ" ∷
+  bytes "Unicode" ∷ bytes "CoreLogging" ∷ bytes "Threads" ∷ bytes "Terminals" ∷ bytes "Cartesian" ∷
+  bytes "IR" ∷ bytes "Intrinsics" ∷ []
+
+abbrev pub one_of : List (List ℕ) → List ℕ → Bool
+one_of [] n = false
+one_of (x ∷ xs) n = same x n || one_of xs n
+
+-- ---- A process
+
+abbrev mutual
+  pub value_free : Value → Bool
+  value_free (tuple xs) = values_free xs
+  value_free (instance d n t) = value_free t
+  value_free (module_v k n) = false
+  value_free v = true
+  pub values_free : Values → Bool
+  values_free vnil = true
+  values_free (vcons x xs) = value_free x && values_free xs
+
+abbrev pub all_free : List Value → Bool
+all_free [] = true
+all_free (x ∷ xs) = value_free x && all_free xs
+
+abbrev pub held_free : Option Value → Bool
+held_free (some v) = value_free v
+held_free none = true
+
+-- An import is read by the name that it has in the other module.
+abbrev pub part_free : List (List ℕ) → PartKind → Bool
+part_free ls (pr.constant_p v) = value_free v
+part_free ls (pr.imported_p j m x via) = not (one_of ls m)
+part_free ls other = true
+
+abbrev pub parts_free : List (List ℕ) → List Partition → Bool
+parts_free ls [] = true
+parts_free ls (q ∷ qs) = part_free ls (Partition.kind q) && parts_free ls qs
+
+abbrev pub global_free : List (List ℕ) → Global → Bool
+global_free ls g = one_of ls (Global.name g) || (part_free ls (Partition.kind (Global.part g)) && (parts_free ls (Global.older g) && held_free (Global.cell g)))
+
+abbrev pub globals_free : List (List ℕ) → List Global → Bool
+globals_free ls [] = true
+globals_free ls (g ∷ gs) = global_free ls g && globals_free ls gs
+
+-- A module inside Core is read by its own name.
+abbrev pub modules_free : List (List ℕ) → List UserModule → Bool
+modules_free ls [] = true
+modules_free ls (m ∷ ms) = (not (eqb (UserModule.parent m) 2) || one_of ls (UserModule.name m)) && (globals_free ls (UserModule.globals m) && modules_free ls ms)
+
+abbrev pub heap_free : List Cell → Bool
+heap_free [] = true
+heap_free (c ∷ cs) = all_free (Cell.fields c) && heap_free cs
+
+abbrev pub process_free : List (List ℕ) → Process → Bool
+process_free ls p = globals_free ls (Store.globals (Process.store p)) && (globals_free ls (Store.base_globals (Process.store p))
+  && (modules_free ls (Store.modules (Process.store p)) && heap_free (Store.heap (Process.store p))))
+
+-- ---- A code
+
+abbrev pub operand_free : List (List ℕ) → Operand → Bool
+operand_free ls (i.literal v) = value_free v
+operand_free ls (i.global g n) = not (one_of ls n)
+operand_free ls other = true
+
+abbrev pub operands_free : List (List ℕ) → List Operand → Bool
+operands_free ls [] = true
+operands_free ls (x ∷ xs) = operand_free ls x && operands_free ls xs
+
+abbrev pub rhs_free : List (List ℕ) → Rhs → Bool
+rhs_free ls (i.rhs_call xs) = operands_free ls xs
+rhs_free ls (i.rhs_atom x) = operand_free ls x
+
+abbrev pub stmt_free : List (List ℕ) → Stmt → Bool
+stmt_free ls (i.call xs) = operands_free ls xs
+stmt_free ls (i.atom x) = operand_free ls x
+stmt_free ls (i.assign t r) = rhs_free ls r
+stmt_free ls (i.gotoifnot c l) = operand_free ls c
+stmt_free ls (i.ret x) = operand_free ls x
+stmt_free ls (i.pop_exception x) = operand_free ls x
+stmt_free ls (i.declare_function f) = not (one_of ls f)
+stmt_free ls (i.define_method f ts vs b) = not (one_of ls f) && (operands_free ls ts && operands_free ls vs)
+stmt_free ls (i.declare_type t s) = operand_free ls s
+stmt_free ls (i.new_struct xs) = operands_free ls xs
+stmt_free ls (i.declare_const x v) = operand_free ls v
+stmt_free ls (i.declare_global x v) = operand_free ls v
+stmt_free ls (i.foreign_call f xs) = operands_free ls xs
+stmt_free ls (i.foreign_global e x) = operand_free ls x
+stmt_free ls (i.declare_struct t s mu fs ts ps ninit) = operand_free ls s && (operands_free ls ts && operands_free ls ps)
+stmt_free ls (i.reserve_struct t s mu fs ninit) = operand_free ls s
+stmt_free ls (i.fill_struct x ts) = operand_free ls x && operands_free ls ts
+stmt_free ls other = true
+
+-- ---- One name
+
+abbrev pub target_spares : List ℕ → Target → Bool
+target_spares x (i.to_global i.main n) = not (same n x)
+target_spares x (i.to_global (i.user k) n) = not (same n x)
+target_spares x other = true
+
+-- **A statement that doesn't write `x` itself**, in a module other than Base. A struct filled counts as one that may.
+abbrev pub own_spares : List ℕ → XStmt → Bool
+own_spares x (julia (i.assign t r)) = target_spares x t
+own_spares x (julia (i.declare_function f)) = not (same f x)
+own_spares x (julia (i.declare_type n y)) = not (same n x)
+own_spares x (julia (i.declare_struct n y mu fs ts ps ninit)) = not (same n x)
+own_spares x (julia (i.declare_const n y)) = not (same n x)
+own_spares x (julia (i.declare_global n y)) = not (same n x)
+own_spares x (julia (i.fill_struct y ts)) = false
+own_spares x (julia other) = true
+
+abbrev pub code_clean : List (List ℕ) → List ℕ → List XStmt → Bool
+code_clean ls x [] = true
+code_clean ls x (julia s ∷ ss) = (stmt_free ls s && own_spares x (julia s)) && code_clean ls x ss
+
+-- **A body that can't bind `x`** in a run that holds no module.
+abbrev pub clean : List (List ℕ) → List ℕ → XCode → Bool
+clean ls x b = code_clean ls x (XCode.code b)
+
+-- **The bodies, each one that isn't clean shut** (`Shut.antt`): the run with these is the real one unless it ends in
+-- `unsupported` (`lemmas/NeverEntered.antt`).
+abbrev pub tidy : List (List ℕ) → List ℕ → Option (List XCode) → Option (List XCode)
+tidy ls x bs = shut_but (clean ls x) bs
+
+-- ---- A statement at top level
+
+-- A statement that reads a name whose binding may be a module, and only keeps the value in its own place.
+abbrev pub holds : List (List ℕ) → XStmt → Bool
+holds ls (julia (i.atom (i.global g n))) = one_of ls n
+holds ls (julia other) = false
+
+-- Whether the place of the statement at `k`, counted from 0, may hold a module so.
+abbrev pub hidden : List (List ℕ) → List XStmt → ℕ → Bool
+hidden ls ss k = elim (get_elem? ss k) [ | some st ↦ holds ls st | none ↦ false ]
+
+abbrev pub sees : List (List ℕ) → List XStmt → Operand → Bool
+sees ls ss (i.ssa j) = hidden ls ss (j - 1)
+sees ls ss other = false
+
+abbrev pub sees_any : List (List ℕ) → List XStmt → List Operand → Bool
+sees_any ls ss [] = false
+sees_any ls ss (x ∷ xs) = sees ls ss x || sees_any ls ss xs
+
+-- **`Core.declare_global(m, :y, strong)`, with another name than `x` in the text**: what lowering makes of a top-level
+-- `y = 1`. It binds `y` in the module that `m` gives, whichever that is, and its value is `nothing`.
+abbrev pub declares : List ℕ → XStmt → Bool
+declares x (julia (i.call (i.global i.core f ∷ m ∷ i.literal (symbol y) ∷ i.literal (bool strong) ∷ []))) = same f (bytes "declare_global") && not (same y x)
+declares x (julia other) = false
+
+-- **A statement of a top-level code `ss` that can't bind `x`**: it keeps a module in its place, which only a
+-- declaration reads; it is such a declaration; or it is one that a body may have.
+abbrev pub top_st : List (List ℕ) → List ℕ → List XStmt → XStmt → Bool
+top_st ls x ss (julia s) = holds ls (julia s) || (declares x (julia s) || ((stmt_free ls s && own_spares x (julia s)) && not (sees_any ls ss (operands (julia s)))))
+
+abbrev pub top_from : List (List ℕ) → List ℕ → List XStmt → List XStmt → Bool
+top_from ls x ss [] = true
+top_from ls x ss (st ∷ sts) = top_st ls x ss st && top_from ls x ss sts
+
+-- **A top-level code that can't bind `x`**, from a process that holds no module under another name than `ls`.
+abbrev pub top_clean : List (List ℕ) → List ℕ → XCode → Bool
+top_clean ls x b = top_from ls x (XCode.code b) (XCode.code b)
