@@ -327,14 +327,14 @@ end
 ```
 
 > **Proved:** for `n` from 0 to 20, `fact(n)` is `n!`. From 21 on, `n!` is no `Int64` any more, and `fact(n)` is another number: `n!`
-> wrapped.
+> wrapped. This holds as long as `n + 1` calls may be open at once, which on Verne's command line is for `n` up to 199999.
 >
 > **Proved:** for `n` from 0 to 92, `fib(n)` is the Fibonacci number `n`, where number 0 is 0 and number 1 is 1. From 93 on that is no
-> `Int64` any more, and `fib(n)` is the number wrapped.
+> `Int64` any more, and `fib(n)` is the number wrapped, again for `n` up to 199999.
 
 "Wrapped" means the `Int64` that differs from the right number by a multiple of 2^64. So `fact(21)` is -4249290049419214848, and
-`fact(66)` is 0. Nothing is proved for a negative `n`. `fact(n)` and `fib(n)` need up to `n + 1` calls open at once, so for a much larger `n`
-they end with a `StackOverflowError`, as in Julia. Verne's command line allows 200000 open calls.
+`fact(66)` is 0. Nothing is proved for a negative `n`, nor for one from 200000 on. Verne's command line allows 200000 open
+calls, so `fact(200001)` ends with a `StackOverflowError` there.
 
 The proof covers a call that nobody will see the end of: `fib(92)` makes 24400320830243753475 calls, which would take more than 700
 years at a billion a second. The checker takes one second for the whole file, since it never runs `fib`. It checks that each call is
