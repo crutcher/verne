@@ -26,7 +26,8 @@ Nothing here is trusted: the program that writes the bytes is unproved, and a wr
 
 ## The format
 
-A number is one byte below 255, or 255 and eight bytes, the lowest first. A `u8` is itself. A list is its length and its elements, an
+A number is one byte below 255, or 255 and eight bytes, the lowest first. A `u8` is itself. A float is
+always its eight bytes, the lowest first, with no mark before them. A list is its length and its elements, an
 enum the constructor's number and its fields, a struct its fields. A part is a list. A constant that a spec can name has at most 10,000
 elements, so a part with more bytes is several, which `both` joins.
 

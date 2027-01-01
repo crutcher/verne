@@ -570,5 +570,5 @@ Listed so that the layers above leave room for them. None has an issue yet.
 - **Capacity as Exact.** Matching `overallocation` costs nothing while growth is a transcription. An implementation that grows otherwise would move capacity to Any; none is planned.
 - **Zeros for unspecified bits.** A program that prints `Vector{Int}(undef, 3)` can't be compared with Julia. The harness needs no new class: such programs are simply not in the corpus.
 - **`infer`'s home** is unsettled (#1891). Layer 14 needs only its interface: a partial function from a call to a type.
-- **Start-up cost of the small prelude.** Lowering source at every start costs time that grows with the prelude; #1175's indexing is the planned answer, and layer 9 measures it.
+- **Start-up cost of the small prelude.** Settled: the build runs the prelude, and a start reads the process that it leaves from bytes ([`stored`](../../crates/verne/stored/README.md), #2065).
 - **Upstream.** No wrong answer of Julia's was met by this survey's probes.
