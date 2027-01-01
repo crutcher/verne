@@ -15,11 +15,14 @@ use base::values::{Exception, Outcome, TyRef, Value};
 use crate::arrays::is_container;
 use crate::builtins;
 use crate::ops;
-use crate::params::{apply_param, MEMREF_HEAD};
+use crate::params::{apply_param, MEMREF_HEAD, MEM_HEAD};
 use crate::pointers::Cast;
 use crate::process::{Cell, Defs, Seal};
 use crate::reflect;
 use types::builtins::{TYPENAME_ARRAY, TYPENAME_GENERICMEMORY, TYPENAME_GENERICMEMORYREF};
+use dispatch::new_cache;
+use types::instances::param_handle;
+use types::nodes::is_any_node;
 use types::{Decl, Node, Param};
 
 /// The most elements a new memory may have here; rc2's own limit is the machine's address space.
@@ -33,7 +36,7 @@ fn wrapper_of(ds: &[Decl], d: u32) -> u32 {
 
 /// The element type of the memory or memory reference declaration `d` (`spec.elem_type`): its second
 /// parameter, where the first is `:not_atomic`; none for an atomic one.
-fn elem_type(ds: &[Decl], d: u32) -> Option<u32> {
+fn elem_type(ds: &[Decl], d: u32) -> Option<Param> {
     let k = d as usize;
     if k >= ds.len() {
         return None;
@@ -42,22 +45,42 @@ fn elem_type(ds: &[Decl], d: u32) -> Option<u32> {
     if ps.len() != 3 {
         return None;
     }
-    match (&ps[0], &ps[1]) {
-        (Param::SymValue(a), Param::Ty(t)) => if same(a, b"not_atomic") { Some(*t) } else { None },
+    match &ps[0] {
+        Param::SymValue(a) => if same(a, b"not_atomic") { as_type(&ps[1]) } else { None },
         _ => None,
     }
 }
 
+/// A parameter that is a type (`spec.as_type`), as a declaration holds it.
+fn as_type(p: &Param) -> Option<Param> {
+    match p {
+        Param::Declared(d) => Some(Param::Declared(*d)),
+        Param::Ty(t) => Some(Param::Ty(*t)),
+        _ => None,
+    }
+}
+
+/// The handle of a parameter that is a type (`spec.handle_of`): the store's, or a new one, and then an empty
+/// dispatch cache.
+fn handle_of(p: &Param, ds: &mut Defs) -> Option<u32> {
+    let n = ds.store.len();
+    let h = param_handle(&mut ds.store, p);
+    if ds.store.len() != n {
+        ds.cache = new_cache();
+    }
+    match h {
+        Some(k) => if k < 4294967296 { Some(k as u32) } else { None },
+        None => None,
+    }
+}
+
 /// The first parameter of the `Array` declaration `d`, its element type (`spec.array_elem`).
-fn array_elem(ds: &[Decl], d: u32) -> Option<u32> {
+fn array_elem(ds: &[Decl], d: u32) -> Option<Param> {
     let k = d as usize;
     if k >= ds.len() || ds[k].params.len() != 2 {
         return None;
     }
-    match &ds[k].params[0] {
-        Param::Ty(t) => Some(*t),
-        _ => None,
-    }
+    as_type(&ds[k].params[0])
 }
 
 /// How many dimensions the `Array` declaration `d` has (`spec.array_dims`).
@@ -72,19 +95,27 @@ fn array_dims(ds: &[Decl], d: u32) -> Option<u64> {
     }
 }
 
-/// Whether an element of the type at handle `t` is stored as a reference for certain (`spec.boxed`): `Any`,
-/// or a declared type that is abstract or mutable. A read of an unset one is rc2's `UndefRefError`.
-fn boxed(store: &[Node], ds: &[Decl], t: u32) -> bool {
-    let i = t as usize;
-    if i >= store.len() {
-        return false;
-    }
-    match &store[i] {
-        Node::Any => true,
-        Node::Nominal(d) => {
+/// Whether an element of type `p` is stored as a reference for certain (`spec.boxed`): `Any`, or a declared type
+/// that is abstract or mutable. A read of an unset one is rc2's `UndefRefError`.
+fn boxed(store: &[Node], ds: &[Decl], p: &Param) -> bool {
+    match p {
+        Param::Declared(d) => {
             let k = *d as usize;
             k < ds.len() && ((ds[k].flags % 2 == 1) | (ds[k].flags / 4 % 2 == 1))
         }
+        Param::Ty(t) => {
+            let i = *t as usize;
+            i < store.len() && is_any_node(&store[i])
+        }
+        _ => false,
+    }
+}
+
+/// Whether two parameters are the same type (`spec.same_type`), each as a declaration holds it.
+fn same_type(p: &Param, q: &Param) -> bool {
+    match (p, q) {
+        (Param::Declared(a), Param::Declared(b)) => *a == *b,
+        (Param::Ty(a), Param::Ty(b)) => *a == *b,
         _ => false,
     }
 }
@@ -202,7 +233,8 @@ fn is_memory(ds: &[Decl], v: &Value) -> bool {
 /// would be.
 fn first_ref(m: &Value, ds: &mut Defs) -> Outcome {
     let Value::Ref(d, _, _) = m else { return Outcome::Thrown(Exception::Refused(4901)) };
-    let Some(t) = elem_type(&ds.decls, *d) else { return Outcome::Thrown(Exception::Refused(4901)) };
+    let Some(p) = elem_type(&ds.decls, *d) else { return Outcome::Thrown(Exception::Refused(4901)) };
+    let Some(t) = handle_of(&p, ds) else { return Outcome::Thrown(Exception::Refused(4901)) };
     let mut shown: Vec<u8> = Vec::new();
     types::show::show_type(&ds.store, &ds.decls, t, &mut shown);
     let args = vec![base::values::stage_type(t, shown)];
@@ -328,7 +360,7 @@ fn refget(vs: &[Value], ss: &[Seal], ds: &Defs, h: &[Cell]) -> Outcome {
 /// A read of an element never set, through a reference of declaration `d` (`spec.unset_read`).
 fn unset_read(d: u32, ds: &Defs) -> Outcome {
     if let Some(t) = elem_type(&ds.decls, d) {
-        if boxed(&ds.store, &ds.decls, t) {
+        if boxed(&ds.store, &ds.decls, &t) {
             return Outcome::Thrown(Exception::UndefRef);
         }
     }
@@ -352,7 +384,7 @@ fn assigned(vs: &[Value], ss: &[Seal], ds: &Defs, h: &[Cell]) -> Outcome {
     }
     match &h[c as usize].fields[k as usize] {
         Value::Undef => match elem_type(&ds.decls, d) {
-            Some(t) => if boxed(&ds.store, &ds.decls, t) { Outcome::Ok(Value::Bool(false)) } else { Outcome::Thrown(Exception::Refused(4903)) },
+            Some(t) => Outcome::Ok(Value::Bool(!boxed(&ds.store, &ds.decls, &t))),
             None => Outcome::Thrown(Exception::Refused(4903)),
         },
         _ => Outcome::Ok(Value::Bool(true)),
@@ -371,7 +403,8 @@ fn refset(vs: &[Value], ss: &[Seal], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcom
         Ok(x) => x,
         Err(e) => return Outcome::Thrown(e),
     };
-    let Some(t) = elem_type(&ds.decls, d) else { return Outcome::Thrown(Exception::Refused(4901)) };
+    let Some(p) = elem_type(&ds.decls, d) else { return Outcome::Thrown(Exception::Refused(4901)) };
+    let Some(t) = handle_of(&p, ds) else { return Outcome::Thrown(Exception::Refused(4901)) };
     match reflect::isa_in(b"memoryrefset!", t, &vs[1], ds) {
         Outcome::Ok(v) => {
             if k >= mem_length(h, c) {
@@ -489,15 +522,16 @@ fn put(vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome {
 /// Why `v` is no field `k` of the array declaration `d` (`spec.misfit`): rc2's `TypeError` for the builtin
 /// `f`; none where it is one. The `ref` is a reference to elements of the array's type; the `size` a tuple
 /// of as many `Int`s as the array has dimensions.
-pub fn misfit(f: &[u8], d: u32, k: usize, v: &Value, ds: &Defs) -> Option<Exception> {
-    let (Some(t), Some(n)) = (array_elem(&ds.decls, d), array_dims(&ds.decls, d)) else { return Some(Exception::Refused(4901)) };
+pub fn misfit(f: &[u8], d: u32, k: usize, v: &Value, ds: &mut Defs) -> Option<Exception> {
+    let (Some(p), Some(n)) = (array_elem(&ds.decls, d), array_dims(&ds.decls, d)) else { return Some(Exception::Refused(4901)) };
     if k == 0 {
         if let Some((r, _, _, _, _)) = ref_parts(&ds.decls, v) {
             match elem_type(&ds.decls, r) {
-                Some(u) => if u == t { return None; } else {},
+                Some(u) => if same_type(&u, &p) { return None; } else {},
                 None => return Some(Exception::Refused(4901)),
             }
         }
+        let Some(t) = handle_of(&p, ds) else { return Some(Exception::Refused(4901)) };
         let mut shown = b"MemoryRef{".to_vec();
         types::show::show_type(&ds.store, &ds.decls, t, &mut shown);
         shown.push(125);
@@ -581,12 +615,101 @@ fn empty_egal(v: &Value, w: &Value) -> Outcome {
     }
 }
 
+// ---- `fieldtype`, and the making of an array
+
+/// The type at handle `t` as a value (`spec.shown_type`).
+fn shown_type(t: u32, ds: &Defs) -> Value {
+    let mut shown: Vec<u8> = Vec::new();
+    types::show::show_type(&ds.store, &ds.decls, t, &mut shown);
+    base::values::stage_type(t, shown)
+}
+
+/// The alias `w` applied to the type `p` (`spec.applied`), as `MemoryRef{T}`.
+fn applied(w: u32, p: &Param, ds: &mut Defs) -> Outcome {
+    let Some(t) = handle_of(p, ds) else { return Outcome::Thrown(Exception::Refused(4901)) };
+    let args = vec![shown_type(t, ds)];
+    apply_param(w, &args, ds)
+}
+
+/// `Tuple{Int64, …}` of `n` (`spec.ints_type`).
+fn ints_type(n: u64, ds: &mut Defs) -> Outcome {
+    let Some(t) = handle_of(&Param::Declared(types::builtins::INT64), ds) else { return Outcome::Thrown(Exception::Refused(4901)) };
+    let mut hs: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        hs.push(t);
+        i += 1;
+    }
+    let h = types::intern(&mut ds.store, Node::Tuple(hs));
+    ds.cache = new_cache();
+    Outcome::Ok(shown_type(h as u32, ds))
+}
+
+/// The declaration of an array's, a memory's or a reference's type given as a value (`spec.type_decl`).
+fn type_decl(t: &Value, ds: &Defs) -> Option<u32> {
+    let Value::Type(TyRef::TyA(h), _) = t else { return None };
+    match nominal_at(&ds.store, *h) {
+        Some(d) => if crate::arrays::container_decl(&ds.decls, d) { Some(d) } else { None },
+        None => None,
+    }
+}
+
+/// `fieldtype(T, x)` of such a type (`spec.field_type`); none where `T` is another type. A field that isn't
+/// there, and a memory's or reference's first `Ptr`, are refused (R4905).
+pub fn field_type(vs: &[Value], ds: &mut Defs) -> Option<Outcome> {
+    if vs.len() != 2 {
+        return None;
+    }
+    let d = match type_decl(&vs[0], ds) {
+        Some(d) => d,
+        None => return None,
+    };
+    let w = wrapper_of(&ds.decls, d);
+    let Some(k) = field_named(w, &vs[1]) else { return Some(Outcome::Thrown(Exception::Refused(4905))) };
+    if w == TYPENAME_ARRAY {
+        let (Some(p), Some(n)) = (array_elem(&ds.decls, d), array_dims(&ds.decls, d)) else { return Some(Outcome::Thrown(Exception::Refused(4901))) };
+        return Some(if k == 0 { applied(MEMREF_HEAD, &p, ds) } else { ints_type(n, ds) });
+    }
+    let Some(p) = elem_type(&ds.decls, d) else { return Some(Outcome::Thrown(Exception::Refused(4901))) };
+    if w == TYPENAME_GENERICMEMORYREF && k == 1 {
+        return Some(applied(MEM_HEAD, &p, ds));
+    }
+    if w == TYPENAME_GENERICMEMORY && k == 0 {
+        return Some(match handle_of(&Param::Declared(types::builtins::INT64), ds) {
+            Some(t) => Outcome::Ok(shown_type(t, ds)),
+            None => Outcome::Thrown(Exception::Refused(4901)),
+        });
+    }
+    Some(Outcome::Thrown(Exception::Refused(4905)))
+}
+
+/// `Expr(:new, T, ref, size)` of an array type `T` (`spec.new_array`): its cell, or the `TypeError` of a field
+/// that doesn't fit; none where `T` is no array's type. Julia's `new` names itself in the error.
+pub fn new_array(vs: &[Value], ds: &mut Defs) -> Option<Result<Cell, Exception>> {
+    if vs.len() != 3 {
+        return None;
+    }
+    let Some(d) = type_decl(&vs[0], ds) else { return None };
+    if wrapper_of(&ds.decls, d) != TYPENAME_ARRAY {
+        return None;
+    }
+    let Value::Type(_, n) = &vs[0] else { return None };
+    let mut k = 0;
+    while k < 2 {
+        if let Some(e) = misfit(b"new", d, k, &vs[k + 1], ds) {
+            return Some(Err(e));
+        }
+        k += 1;
+    }
+    Some(Ok(Cell { decl: d, name: n.as_ref().clone(), fields: vec![vs[1].clone(), vs[2].clone()] }))
+}
+
 // ---- What a builtin does on such a value
 
 /// Whether the builtin operation `o` on `vs` is answered here (`spec.takes`): a memory builtin, and any other
 /// where one of the values holds an array or a memory and the operation doesn't keep its own path.
 pub fn takes(ds: &[Decl], o: u64, vs: &[Value]) -> bool {
-    memory_op(o) || (!crate::arrays::passes(ds, o, vs) && crate::arrays::containers_in(ds, vs))
+    memory_op(o) || ops::is_fieldtype(o) || (!crate::arrays::passes(ds, o, vs) && crate::arrays::containers_in(ds, vs))
 }
 
 /// Whether the operation is one of Core's on memory (`spec.memory_op`).
@@ -616,6 +739,9 @@ pub fn call(ss: &[Seal], n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell
     }
     if ops::is_memoryref_isassigned(o) {
         return Some(assigned(vs, ss, ds, h));
+    }
+    if ops::is_fieldtype(o) {
+        return field_type(vs, ds);
     }
     if (ops::is_egal(o) | ops::is_not_egal(o)) && vs.len() == 2 {
         if has_empty(&ds.decls, h, &vs[0]) && has_empty(&ds.decls, h, &vs[1]) {

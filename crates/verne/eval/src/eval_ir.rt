@@ -2198,7 +2198,7 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     ensures { m.new ≡ (spec.define_typed vs.now b va m.old).1 }
 {
     let Some(c) = typed_callee(vs, store::defs_of(&m.process)) else {
-        return match open_callee(vs, store::defs_of(&m.process)) {
+        return match open_callee(vs, false, store::defs_of(&m.process)) {
             Some(h) => define_gvals(Exception::Refused(1521), h, vs, &Vec::new(), b, va, m),
             None => Stepped::Fail(Exception::Unsupported),
         };
@@ -2211,16 +2211,16 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
 
 /// The open type a method's callee has, where the first value is a program's own open type
 /// (`spec.open_callee`, #1236): a closure's parametric type's wrapper (`var"#h#h##0"`, #1851), or
-/// `Type{P{T}} where T` of a parametric struct, its inner constructor's.
-fn open_callee(vs: &[Value], defs: &Defs) -> Option<u32>
-    ensures { result ≡ spec.open_callee vs.now defs.now }
+/// `Type{P{T}} where T` of a parametric struct, its inner constructor's. In Base's own source (`base`), also
+/// that of a builtin type name's constructor, as `Type{Array{T, 1}} where T` (#2061).
+fn open_callee(vs: &[Value], base: bool, defs: &Defs) -> Option<u32>
 {
     let Some((first, _)) = vs.split_first() else {
         return None
     };
     match first {
         Value::Type(TyRef::TyG(h, _, _), _) => {
-            if crate::params::own_callee(&defs.g, *h) { Some(*h) } else { None }
+            if crate::params::own_callee(&defs.g, *h) || (base && crate::params::base_callee(&defs.g, *h)) { Some(*h) } else { None }
         }
         _ => None,
     }
@@ -2253,7 +2253,8 @@ fn define_wtyped(vs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut Machine
     ensures { m.new ≡ (spec.define_wtyped vs.now ws.now b va m.old).1 }
 {
     let Some(c) = typed_callee(vs, store::defs_of(&m.process)) else {
-        return match open_callee(vs, store::defs_of(&m.process)) {
+        let base = !crate::process::sealed(store::seals_of(&m.process));
+        return match open_callee(vs, base, store::defs_of(&m.process)) {
             Some(h) => define_gvals(Exception::Refused(1505), h, vs, ws, b, va, m),
             None => Stepped::Fail(Exception::Refused(1515)),
         };
@@ -3500,6 +3501,34 @@ fn s_kw(vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     s_kw_found(&kf, vs, d, m, bodies)
 }
 
+/// Whether a builtin's call is one that Julia's own text over memory answers (`spec.array_call`, #2061): a
+/// literal `[…]`, a typed one `T[…]`, or a function of Base's on an array or a memory that keeps no path of
+/// its own here.
+fn array_call(n: &[u8], vs: &[Value], ds: &[Decl]) -> bool {
+    let o = crate::ops::op_of(n);
+    if crate::ops::is_vect(o) {
+        return true;
+    }
+    if crate::ops::is_getindex(o) && builtins::kind0(vs) == 3 {
+        return true;
+    }
+    crate::arrays::base_op(o) && crate::arrays::containers_in(ds, vs)
+}
+
+/// Such a call (`spec.s_array`, #2061): the method dispatch finds, in Base's source or the program's. Where
+/// it finds none Julia may have one that the prelude doesn't hold: refused (R4900), never a `MethodError`.
+fn s_array(n: &[u8], fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued {
+    let dl = match fv {
+        Value::Function(d, _) => *d,
+        _ => 0,
+    };
+    match probe(fv, vs, m) {
+        Some(Dispatched::Runs(_)) => s_apply(dl, fv, vs, m, bodies),
+        Some(Dispatched::GaveUp) => SValued::Fail(Exception::Refused(1581)),
+        _ => guarded(n, vs, m, bodies),
+    }
+}
+
 /// A call of Base's function `n` on values, with the program's methods (`spec.s_builtin`, #2064):
 /// `Core.kwcall`'s by `s_kw` (#1851), one no builtin holds by `s_base`, else the program's method where one
 /// applies, else the builtin.
@@ -3513,12 +3542,16 @@ fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>
     if crate::ops::op_of(n) == 0 {
         return s_base(n, vs, m, bodies);
     }
-    if !(may_take(n, vs) || meets_base(n, vs, m)) {
+    let array = array_call(n, vs, &store::defs_of(&m.process).decls);
+    if !(array || may_take(n, vs) || meets_base(n, vs, m)) {
         return guarded(n, vs, m, bodies);
     }
     let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(n)) else {
         return guarded(n, vs, m, bodies)
     };
+    if array {
+        return s_array(n, &fv, vs, m, bodies);
+    }
     let dl = match &fv {
         Value::Function(d, _) => *d,
         _ => 0,
@@ -3900,6 +3933,13 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
                         SStepped::Done(SControl::Ask(Box::new(Asked::New(Cell { decl: d, name: n, fields: fs })), Dest::ToSsa(i)))
                     }
                     None => {
+                        // An array's, as its constructors in boot.jl make it (#2061): its `ref` and `size`.
+                        if let Some(r) = crate::memory::new_array(&vs, &mut m.process.store.defs) {
+                            return match r {
+                                Ok(c) => SStepped::Done(SControl::Ask(Box::new(Asked::New(c)), Dest::ToSsa(i))),
+                                Err(e) => SStepped::Fail(e),
+                            };
+                        }
                         if define::short_new(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &vs) {
                             // A field left unset that isn't boxed: rc1 fills it with garbage (#3214).
                             SStepped::Fail(Exception::Refused(1595))

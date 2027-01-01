@@ -28,3 +28,46 @@ const missing = Missing()
 
 #@ base/essentials.jl:1549-1549
 ismissing(x) = x === missing
+
+# ---- arrays (#2061)
+
+#@ base/essentials.jl:12-12
+size(a::Array) = getfield(a, :size)
+
+#@ base/essentials.jl:14-15
+size(a::GenericMemory) = (getfield(a, :length),)
+throw_boundserror(A) = (@noinline; throw(BoundsError(A, ())))
+
+#@ base/essentials.jl:16-16
+throw_boundserror(A, I) = (@noinline; throw(BoundsError(A, I)))
+
+#@ base/essentials.jl:18-19
+_throw_boundserror_indices(A) = (@noinline; throw(BoundsError(A, ())))
+_throw_boundserror_indices(A, i1, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, I...))))
+
+#@ base/essentials.jl:389-393
+function checkbounds(A::AbstractArray, I...)
+    @inline
+    checkbounds(Bool, A, I...) || _throw_boundserror_indices(A, I...)
+    nothing
+end
+
+#@ base/essentials.jl:395-395
+default_access_order(::GenericMemory{:not_atomic}) = :not_atomic
+
+#@ base/essentials.jl:400-404
+function getindex(A::GenericMemory, i::Int)
+    @_noub_if_noinbounds_meta
+    (@_boundscheck) && checkbounds(A, i)
+    memoryrefget(memoryrefnew(A, i, false), default_access_order(A), false)
+end
+
+#@ base/essentials.jl:1073-1077
+function getindex(A::Array, i::Int)
+    @_noub_if_noinbounds_meta
+    @boundscheck checkbounds(A, i)
+    memoryrefget(memoryrefnew(getfield(A, :ref), i, false), :not_atomic, false)
+end
+
+#@ base/essentials.jl:1296-1296
+length(a::Array{T,1}) where {T} = getfield(getfield(a, :size), 1)

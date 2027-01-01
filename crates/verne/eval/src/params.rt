@@ -593,6 +593,28 @@ pub fn own_callee(g: &[GNode], h: u32) -> bool
     if j < g.len() { own_head(&g[j]) } else { false }
 }
 
+/// Whether open type `h` may be the callee type of a method of Base's own source (`pm.base_callee`, #2061):
+/// `Type{W{…}}`, one of a builtin type name's constructors, as `(self::Type{Array{T, 1}})(…) where T`.
+pub fn base_callee(g: &[GNode], h: u32) -> bool {
+    let j = unwrap_at(g.len(), g, h) as usize;
+    if j >= g.len() {
+        return false;
+    }
+    match &g[j] {
+        GNode::GTypeOf(x) => {
+            let i = unwrap_at(g.len(), g, *x) as usize;
+            if i >= g.len() {
+                return false;
+            }
+            match &g[i] {
+                GNode::App(w, _) => *w < TYPENAME_COUNT as u32,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// A method whose callee's type is the open type `fh`, a program's own (`pm.define_gopen`, #1236): its
 /// signature `Tuple{fh, ts…}` made, wrapped for the static parameters `tvs` and added as `define_open`
 /// adds one, live from the version after `v`, the store's newest (the caller advances the version,
@@ -1012,18 +1034,92 @@ fn gfix(pre: &[Param], mut xs: Vec<GArg>, post: &[Param]) -> Vec<GArg>
     out
 }
 
-/// The open arguments of a builtin type name's instance from its parameters' handles, one or two, then the
-/// parameters the alias fixes before and after them (`pm.open_args`, #2964, layer 2).
-fn open_args(hs: &[u32], pre: &[Param], post: &[Param]) -> Option<Vec<GArg>>
-    ensures { result ≡ pm.open_args hs.now pre.now post.now }
-{
-    let mut xs: Vec<GArg> = Vec::new();
-    if hs.len() == 1 {
-        xs.push(GArg::GTy(hs[0]));
-    } else if hs.len() == 2 {
-        xs.push(GArg::GTy(hs[0]));
-        xs.push(GArg::GTy(hs[1]));
-    } else {
+/// A value as an open type's argument (`pm.garg_of`, #2061): a type by its open store handle, an integer, a
+/// `Bool`, a symbol or the bytes of a primitive's as it is, as `Array{T, 1}`'s `1`; none for another.
+fn garg_of(v: &Value, g: &mut Vec<GNode>) -> Option<GArg> {
+    if let Some(h) = g_handle(g, v) {
+        return Some(GArg::GTy(h));
+    }
+    match builtin_param(v) {
+        Some(Param::Declared(_)) => None,
+        Some(Param::Ty(_)) => None,
+        Some(Param::Syms(_)) => None,
+        Some(Param::ModuleValue(_, _)) => None,
+        Some(p) => Some(fix_garg(&p)),
+        None => None,
+    }
+}
+
+/// Each value as an argument (`pm.gargs_of vs []`, #2061): none if one can't be.
+fn gargs_of(vs: &[Value], g: &mut Vec<GNode>) -> Option<Vec<GArg>> {
+    let mut out: Vec<GArg> = Vec::new();
+    for v in vs {
+        match garg_of(v, g) {
+            Some(x) => out.push(x),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// `W{x…}` of a builtin type name with fewer parameters than it has (`pm.partial_builtin`, #2061): each of
+/// them in turn the outermost binder's value where all are types (`apply_all`); where one is a value, as in
+/// `GenericMemory{:not_atomic}`, the name applied to them and to the binders that are left.
+fn partial_builtin(h: u32, w: u32, pre: &[Param], post: &[Param], args: &[Value], ds: &mut Defs) -> Outcome {
+    if let Some(_) = g_handles(args, &mut ds.g) {
+        return apply_all(h, args, ds);
+    }
+    ds.cache = new_cache();
+    let Some(xs) = gargs_of(args, &mut ds.g) else {
+        return Outcome::Thrown(Exception::Refused(3050));
+    };
+    match rest_wrapped(h, xs.len(), xs, w, pre, post, ds) {
+        Some(r) => open_value(r, ds),
+        None => Outcome::Thrown(Exception::Refused(3054)),
+    }
+}
+
+/// `W{xs…}` under the binders of the wrapper `h` after its first `k` (`pm.rest_wrapped`): none where one of
+/// the binders has other bounds than `Union{}` and `Any`.
+fn rest_wrapped(h: u32, k: usize, xs: Vec<GArg>, w: u32, pre: &[Param], post: &[Param], ds: &mut Defs) -> Option<u32> {
+    let i = h as usize;
+    if i >= ds.g.len() {
+        return None;
+    }
+    let (n, l, u, b) = match &ds.g[i] {
+        GNode::All(n, l, u, b) => (n.to_vec(), *l, *u, *b),
+        _ => return types::gstore::put_g(&mut ds.g, GNode::App(w, gfix(pre, xs, post))),
+    };
+    if !bounds_free(&ds.store, &ds.g, l, u) {
+        return None;
+    }
+    if k > 0 {
+        return rest_wrapped(b, k - 1, xs, w, pre, post, ds);
+    }
+    let left = binders(ds.g.len(), &ds.g, b);
+    let v = types::gstore::put_g(&mut ds.g, GNode::BVar(left as u32))?;
+    let mut more = xs;
+    more.push(GArg::GTy(v));
+    let body = rest_wrapped(b, 0, more, w, pre, post, ds)?;
+    types::gstore::put_g(&mut ds.g, GNode::All(n, l, u, body))
+}
+
+/// How many binders open type `h` starts with (`pm.binders`, #2061), followed at most `f` deep.
+fn binders(f: usize, g: &[GNode], h: u32) -> u64 {
+    let j = h as usize;
+    if (f == 0) | (j >= g.len()) {
+        return 0;
+    }
+    match &g[j] {
+        GNode::All(_, _, _, b) => binders(f - 1, g, *b).saturating_add(1),
+        _ => 0,
+    }
+}
+
+/// The open arguments of a builtin type name's instance, one to three of them, between the parameters the
+/// alias fixes before and after them (`pm.open_args`, #2964, layer 2).
+fn open_args(xs: Vec<GArg>, pre: &[Param], post: &[Param]) -> Option<Vec<GArg>> {
+    if (xs.len() == 0) | (xs.len() > 3) {
         return None;
     }
     Some(gfix(pre, xs, post))
@@ -1039,10 +1135,10 @@ fn open_builtin(w: u32, pre: &[Param], post: &[Param], args: &[Value], ds: &mut 
     ensures defs { ds.new ≡ (pm.open_builtin w pre.now post.now args.now ds.old).1 }
 {
     ds.cache = new_cache();
-    let Some(hs) = g_handles(args, &mut ds.g) else {
+    let Some(hs) = gargs_of(args, &mut ds.g) else {
         return Outcome::Thrown(Exception::Refused(3050));
     };
-    let Some(xs) = open_args(&hs, pre, post) else {
+    let Some(xs) = open_args(hs, pre, post) else {
         return Outcome::Thrown(Exception::Refused(3053));
     };
     let supers = head_supers();
@@ -1251,6 +1347,10 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
         return Outcome::Thrown(Exception::Refused(3025));
     }
     if let Some((w, pre, post)) = head_wrapper(h) {
+        // Fewer parameters than the name has: the rest stay variables, `Array{T}` (#2061).
+        if (args.len() > 0) && ((args.len() as u64) < binders(ds.g.len(), &ds.g, h)) {
+            return partial_builtin(h, w, &pre, &post, args, ds);
+        }
         return apply_builtin(w, pre, post, args, ds);
     }
     let Some(k) = name_of(&ds.wrappers, h) else {

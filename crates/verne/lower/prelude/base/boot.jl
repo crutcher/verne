@@ -44,3 +44,33 @@ const Cvoid = Nothing
 
 #@ base/boot.jl:1314-1314
 (>:)(@nospecialize(a), @nospecialize(b)) = (b <: a)
+
+# ---- arrays (#2061)
+
+#@ base/boot.jl:751-754
+struct UndefInitializer
+    UndefInitializer() = new()
+end
+const undef = UndefInitializer()
+
+#@ base/boot.jl:757-757
+(self::Type{GenericMemory{kind,T,addrspace}})(::UndefInitializer, m::Int) where {T,addrspace,kind} = memorynew(self, m)
+
+#@ base/boot.jl:760-760
+(self::Type{GenericMemory{kind,T,addrspace}})() where {T,kind,addrspace} = self(undef, 0)
+
+#@ base/boot.jl:763-764
+memoryref(mem::GenericMemory) = memoryrefnew(mem)
+memoryref(mem::GenericMemory, i::Integer) = memoryrefnew(mem, Int(i), @_boundscheck)
+
+#@ base/boot.jl:816-819
+eval(Core, :(function (self::Type{Array{T,1}})(::UndefInitializer, m::Int) where {T}
+    mem = fieldtype(fieldtype(self, :ref), :mem)(undef, m)
+    return $(Expr(:new, :self, :(memoryref(mem)), :((m,))))
+end))
+
+#@ base/boot.jl:835-835
+Array{T}(::UndefInitializer, m::Int) where {T} = Array{T, 1}(undef, m)
+
+#@ base/boot.jl:842-842
+(self::Type{Array{T, 1}})() where {T} = self(undef, 0)

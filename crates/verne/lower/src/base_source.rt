@@ -84,6 +84,36 @@ fn callee_base(e: Expr) -> Expr
     }
 }
 
+/// Whether an expression is `P{…}`.
+fn is_curly(e: &Expr) -> bool {
+    match e {
+        Expr::App(p) => is_curly(&p.0),
+        Expr::Head(h, _) => same_head(*h, Head::Curly),
+        _ => false,
+    }
+}
+
+/// The place of an expression's first head.
+fn head_span(e: &Expr) -> Span {
+    match e {
+        Expr::App(p) => head_span(&p.0),
+        Expr::Head(_, sp) => *sp,
+        Expr::Sym(_, sp) => *sp,
+        _ => Span { start: 0, stop: 0 },
+    }
+}
+
+/// A callee `P{…}` of a definition as `::Type{P{…}}` (`bs.type_callee`, #2061), which Julia defines the same
+/// method for.
+fn type_callee(e: Expr) -> Expr {
+    if !is_curly(&e) {
+        return e;
+    }
+    let sp = head_span(&e);
+    let ty = Expr::App(Box::new((Expr::App(Box::new((Expr::Head(Head::Curly, sp), Expr::Sym(b"Type".to_vec(), sp)))), e)));
+    Expr::App(Box::new((Expr::Head(Head::Token(TokenKind::ColonColon), sp), ty)))
+}
+
 /// Whether a head wraps a signature, `where` or `::` (`bs.is_wrap`).
 fn is_wrap(h: Head) -> bool
     ensures { result ≡ bs.is_wrap h }
@@ -101,7 +131,7 @@ fn base_sig(e: Expr) -> Expr
             match x {
                 Expr::Head(h, sp) => {
                     if same_head(h, Head::Call) {
-                        Expr::App(Box::new((Expr::Head(h, sp), callee_base(y))))
+                        Expr::App(Box::new((Expr::Head(h, sp), callee_base(type_callee(y)))))
                     } else if is_wrap(h) {
                         Expr::App(Box::new((Expr::Head(h, sp), base_sig(y))))
                     } else {
@@ -150,6 +180,91 @@ fn base_def(e: Expr) -> Expr
     }
 }
 
+/// A quoted argument of `Expr(…)` as the code it stands for.
+fn unquote(e: Expr) -> Expr {
+    match e {
+        Expr::Quoted(x) => *x,
+        Expr::App(p) => {
+            let (h, x) = *p;
+            if let Expr::Head(k, _) = &h {
+                if same_head(*k, Head::Token(TokenKind::KwQuote)) {
+                    return x;
+                }
+            }
+            Expr::App(Box::new((h, x)))
+        }
+        other => other,
+    }
+}
+
+/// Whether an expression is `Expr(:new` before its other arguments.
+fn is_expr_new(e: &Expr) -> bool {
+    let Expr::App(p) = e else { return false };
+    let Expr::App(q) = &p.0 else { return false };
+    match (&q.0, &q.1, &p.1) {
+        (Expr::Head(h, _), Expr::Sym(f, _), Expr::Quoted(x)) => match &**x {
+            Expr::Sym(t, _) => same_head(*h, Head::Call) & same(f, b"Expr") & same(t, b"new"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `Expr(:new, :T, :a, …)` as the code it makes, `Core.#make(T, a, …)`; none for another expression.
+fn new_code(e: &Expr, sp: Span) -> Option<Expr> {
+    if is_expr_new(e) {
+        return Some(Expr::GlobalRef(b"Core".to_vec(), b"#make".to_vec(), sp));
+    }
+    let Expr::App(p) = e else { return None };
+    match new_code(&p.0, sp) {
+        Some(f) => Some(Expr::App(Box::new((f, unquote(ast::copy_expr(&p.1)))))),
+        None => None,
+    }
+}
+
+/// Quoted code with each `$(Expr(:new, …))` in it spliced (`bs.spliced`, #2061).
+fn spliced(e: Expr) -> Expr {
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            if let Expr::Head(h, sp) = &f {
+                if same_head(*h, Head::Token(TokenKind::Dollar)) {
+                    if let Some(c) = new_code(&x, *sp) {
+                        return c;
+                    }
+                }
+            }
+            Expr::App(Box::new((spliced(f), spliced(x))))
+        }
+        other => other,
+    }
+}
+
+/// Whether an expression is `eval(Core` before its last argument.
+fn is_core_eval(e: &Expr) -> bool {
+    let Expr::App(p) = e else { return false };
+    let Expr::App(q) = &p.0 else { return false };
+    match (&q.0, &q.1, &p.1) {
+        (Expr::Head(h, _), Expr::Sym(f, _), Expr::Sym(m, _)) => same_head(*h, Head::Call) & same(f, b"eval") & same(m, b"Core"),
+        _ => false,
+    }
+}
+
+/// A statement `eval(Core, :(x))` of boot.jl as `x` itself (`bs.core_eval`, #2061): its definitions are
+/// methods of types, which belong to no module.
+fn core_eval(e: Expr) -> Expr {
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            if is_core_eval(&f) {
+                return spliced(unquote(x));
+            }
+            Expr::App(Box::new((f, x)))
+        }
+        other => other,
+    }
+}
+
 /// A file of Base's source, each top-level statement expanded and renamed as Base's (`bs.base_top`).
 pub fn base_top(e: Expr) -> Expr
     ensures { result ≡ bs.base_top e }
@@ -157,7 +272,7 @@ pub fn base_top(e: Expr) -> Expr
     match e {
         Expr::App(p) => {
             let (f, x) = *p;
-            Expr::App(Box::new((base_top(f), base_def(crate::in_base(x)))))
+            Expr::App(Box::new((base_top(f), base_def(crate::in_base(core_eval(x))))))
         }
         other => other,
     }

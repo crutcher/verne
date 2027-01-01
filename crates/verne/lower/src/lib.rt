@@ -719,6 +719,7 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
         Expr::GlobalRef(m, t, _) => {
             if same(&m, b"Core") & same(&t, b"#comparison") { comparison(n, rev) }
             else if same(&m, b"Core") & same(&t, b"#unexpanded") { Core::Unexpanded }
+            else if same(&m, b"Core") & same(&t, b"#make") { generic_from(n, app(Core::Head(Head::Call), Core::CoreRef(b"#make".to_vec())), rev) }
             else { Core::Bad }
         }
         Expr::App(_) => Core::Bad,
@@ -7764,6 +7765,92 @@ fn head_is(h: Head, e: &Expr) -> bool
     }
 }
 
+/// Whether an expression is `@_safeindex` before its argument (`ds.is_safeindex`, #2061).
+fn is_safeindex(f: &Expr) -> bool {
+    match f {
+        Expr::App(p) => match &p.1 {
+            Expr::Sym(t, _) => head_is(Head::Macrocall, &p.0) & same(t, b"@_safeindex"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// An expression's place, its first symbol's or head's.
+fn place(e: &Expr) -> Span {
+    match e {
+        Expr::App(p) => place(&p.0),
+        Expr::Head(_, sp) => *sp,
+        Expr::Sym(_, sp) => *sp,
+        Expr::Lit(_, sp) => *sp,
+        Expr::Named(_, sp) => *sp,
+        Expr::GlobalRef(_, _, sp) => *sp,
+        Expr::Quoted(x) => place(x),
+        Expr::Kw => Span { start: 0, stop: 0 },
+    }
+}
+
+/// `f(x, y…)` of a name `f`, at the place `sp`.
+fn named_call(f: &[u8], sp: Span, xs: Vec<Expr>) -> Expr {
+    let mut out = Expr::App(Box::new((Expr::Head(Head::Call, sp), Expr::Sym(f.to_vec(), sp))));
+    for x in xs {
+        out = Expr::App(Box::new((out, x)));
+    }
+    out
+}
+
+/// `x[i]`'s parts: `x` and `i`; none for another expression or another number of indices.
+fn index_parts(e: &Expr) -> Option<(Expr, Expr)> {
+    let Expr::App(p) = e else { return None };
+    let Expr::App(q) = &p.0 else { return None };
+    if head_is(Head::Ref, &q.0) { Some((ast::copy_expr(&q.1), ast::copy_expr(&p.1))) } else { None }
+}
+
+/// What `@_safeindex` makes of its argument (`ds.safeindex`, #2061), as array.jl's `_safeindex`: `x[i] = v`
+/// is `__safe_setindex!(x, v, i)`, `x[i]` is `__safe_getindex(x, i)`, and so on inside any other.
+fn safeindex(e: Expr) -> Expr {
+    if let Some((x, i)) = index_parts(&e) {
+        return named_call(b"__safe_getindex", place(&e), vec![x, i]);
+    }
+    let sp = place(&e);
+    match e {
+        Expr::App(p) => {
+            let (f, v) = *p;
+            if let Expr::App(q) = &f {
+                if head_is(Head::Token(TokenKind::Eq), &q.0) {
+                    if let Some((x, i)) = index_parts(&q.1) {
+                        return named_call(b"__safe_setindex!", sp, vec![x, safeindex(v), safeindex(i)]);
+                    }
+                }
+            }
+            Expr::App(Box::new((safeindex(f), safeindex(v))))
+        }
+        other => other,
+    }
+}
+
+/// Whether `f a` is `x isa NTuple` (`ds.isa_ntuple`, #2061).
+fn isa_ntuple(f: &Expr, a: &Expr) -> bool {
+    let Expr::Sym(t, _) = a else { return false };
+    if !same(t, b"NTuple") {
+        return false;
+    }
+    let Expr::App(p) = f else { return false };
+    let Expr::App(q) = &p.0 else { return false };
+    let Expr::Sym(o, _) = &q.1 else { return false };
+    head_is(Head::Call, &q.0) & same(o, b"isa")
+}
+
+/// `Tuple{Vararg{T}} where T` for `NTuple`, `Tuple{Vararg{T, N}} where {N, T}`: the same tuples, and Julia
+/// says the two are equal. Verne has no `Vararg` with a count that is a variable yet.
+fn any_ntuple(a: Expr) -> Expr {
+    let sp = place(&a);
+    let sym = |t: &[u8]| -> Expr { Expr::Sym(t.to_vec(), sp) };
+    let curly = |f: Expr, x: Expr| -> Expr { Expr::App(Box::new((Expr::App(Box::new((Expr::Head(Head::Curly, sp), f))), x))) };
+    let tuple = curly(sym(b"Tuple"), curly(sym(b"Vararg"), sym(b"T")));
+    Expr::App(Box::new((Expr::App(Box::new((Expr::Head(Head::Token(TokenKind::KwWhere), sp), tuple))), sym(b"T"))))
+}
+
 /// A statement of `Base`, each macro call's name resolved there (`ds.in_base`, #2449): an annotation
 /// macro's, bare or `Base.@m`, is `GlobalRef(Base, @m)`. Nothing below a `quote` is expanded.
 pub fn in_base(e: Expr) -> Expr
@@ -7777,6 +7864,12 @@ pub fn in_base(e: Expr) -> Expr
             }
             if head_is(Head::Token(TokenKind::KwQuote), &f) {
                 return Expr::App(Box::new((f, a)));
+            }
+            if is_safeindex(&f) {
+                return safeindex(in_base(a));
+            }
+            if isa_ntuple(&f, &a) {
+                return Expr::App(Box::new((in_base(f), any_ntuple(a))));
             }
             Expr::App(Box::new((in_base(f), in_base(a))))
         }
