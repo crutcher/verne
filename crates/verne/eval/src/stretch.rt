@@ -3,13 +3,14 @@
 //! in; so a global reads as it read before, and a call of the same function on arguments of the same types enters the same body.
 //! Both are remembered while the stretch lasts, and forgotten after.
 //!
-//! A stretch goes on over the statements that change nothing but the frames: operands, slots, jumps, returns to a caller, an
-//! operator of scalars, a call of one of the program's own methods. It stops before anything else, and the loop's own turn makes it.
+//! A stretch goes on over the statements that change nothing but the frames: operands, slots, jumps, returns to a caller, a call of
+//! one of the program's own methods, and a call of a builtin that neither changes the process nor prints, where its answer is a
+//! value. It stops before anything else, and the loop's own turn makes it.
 
 use crate::ahead::Ahead;
 use crate::builtins::{binary, builtin_of, unary, value_op};
 use crate::code::{self, Code};
-use crate::eval_ir::{args_for, code_at, dispatch_through, entry_frame, made_value, moved_one, put_slot, put_value, read, Called, Control, Dest, Machine, SControl, State, Suspended};
+use crate::eval_ir::{all_owned, args_for, closed, code_at, dispatch_through, entry_frame, eq_inside, made_reach, made_value, may_take, meets_base, moved_one, put_slot, put_value, read, Called, Control, Dest, Machine, SControl, State, Suspended};
 use crate::marks::stage_a_entry;
 use crate::ops::{canon, op_of};
 use crate::store;
@@ -30,6 +31,7 @@ ghost { use Rattle.eval.specs.Stretch as sp };
 ghost { use Rattle.eval.specs.Lemmas.Stretch as lem };
 ghost { use Rattle.eval.specs.Lemmas.Pinned as pin };
 ghost { use Rattle.eval.specs.Lemmas.Operating as opr };
+ghost { use Rattle.eval.specs.Lemmas.Quiet as qt };
 ghost { use Rattle.eval.specs.Ops as ops };
 ghost { use Rattle.eval.specs.Process as prs };
 ghost { from Prim.Native.Nat use ℕ };
@@ -296,7 +298,7 @@ fn scalar(v: &Value) -> bool
 
 /// What operator `k` answers for the values, where they are scalars and it answers a value.
 fn operated(k: u64, vs: &[Value]) -> Option<Value>
-    ensures { (v : _) → result ≡ Some v → (lem.op_ok k ≡ true) × opr.Answers k vs.now v }
+    ensures { (v : _) → result ≡ Some v → (qt.op_ok k ≡ true) × opr.Answers k vs.now v }
 {
     if vs.len() == 2 {
         if !(((1 <= k) & (k <= 19)) | (k == 24)) {
@@ -344,6 +346,52 @@ fn operated(k: u64, vs: &[Value]) -> Option<Value>
         };
     }
     None
+}
+
+/// What operation `k`, one that changes nothing and prints nothing (`qt.quiet_op`), answers for `vs`, where no method of the
+/// program's and no test of the machine's comes before it and the answer is a value: `s_builtin`'s, the machine as it was.
+fn quiet_called(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
+    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.now v }
+{
+    if !quiet_op(k) {
+        return None;
+    }
+    let n = crate::ops::canon(k);
+    if crate::named_tuples::printing(k, vs) || may_take(n, vs) || meets_base(n, vs, m) {
+        return None;
+    }
+    let ss = store::seals_of(&m.process);
+    let d = store::defs_of(&m.process);
+    if eq_inside(ss, d, n, vs) || (closed(n) && all_owned(&d.decls, vs)) || made_reach(ss, d, store::base_globals_of(&m.process), n, vs) {
+        return None;
+    }
+    let r = if k == 31 {
+        crate::reflect::getfield_p(ss, n, vs, d, store::heap_of(&m.process))
+    } else {
+        let mut out: Vec<u8> = Vec::new();
+        crate::named_tuples::call(&d.store, &d.decls, n, vs, &mut out)
+    };
+    match r {
+        Outcome::Ok(v) => Some(v),
+        Outcome::Thrown(_) => None,
+    }
+}
+
+/// Whether operation `k` changes nothing and prints nothing (`qt.quiet_op`).
+fn quiet_op(k: u64) -> bool
+    ensures { result ≡ qt.quiet_op k }
+{
+    (k == 31) | ((1 <= k) & (k <= 138) & !crate::ops::proc_op(k) & (k != 22) & (k != 23) & (k != 127))
+}
+
+/// What operation `k` answers for the values, the machine as it was: of scalars by its operator, else as the machine calls it.
+fn answered(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
+    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.now v }
+{
+    match operated(k, vs) {
+        Some(v) => Some(v),
+        None => quiet_called(k, vs, m),
+    }
 }
 
 /// The operands' values, if each has one.
@@ -409,11 +457,11 @@ fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>,
         Operand::Global(Module::Base, n) => {
             let k = op_of(n);
             if k != 0 {
-                if !same_bytes(n, canon(k)) {
+                if !quiet_op(k) || !same_bytes(n, canon(k)) {
                     return None;
                 }
                 let vs = values_of(c, args, m, names)?;
-                let v = operated(k, &vs)?;
+                let v = answered(k, &vs, m)?;
                 return Some(Called::Ready(v));
             }
             if same(n, b"rethrow") | same(n, b"kwcall") {
@@ -425,22 +473,25 @@ fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>,
         }
         Operand::Global(Module::Core, n) => {
             let k = op_of(n);
-            if k == 0 {
+            if !quiet_op(k) {
                 return None;
             }
             if !same_bytes(n, canon(k)) {
                 return None;
             }
             let vs = values_of(c, args, m, names)?;
-            let v = operated(k, &vs)?;
+            let v = answered(k, &vs, m)?;
             return Some(Called::Ready(v));
         }
         _ => {
             let fv = value_of(c, f, m, names)?;
-            let vs = values_of(c, args, m, names)?;
             let k = value_op(&fv);
+            if (k != 0) & !quiet_op(k) {
+                return None;
+            }
+            let vs = values_of(c, args, m, names)?;
             if k != 0 {
-                let v = operated(k, &vs)?;
+                let v = answered(k, &vs, m)?;
                 return Some(Called::Ready(v));
             }
             return entered(bs, &fv, &vs, m, calls);
