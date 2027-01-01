@@ -36,6 +36,15 @@ library() { for f in src/*.antt; do [[ $f == src/Lib.antt ]] || printf 'pub mod 
 nice -n 19 "${julia[@]}" "$here/image.jl" > "$dir/image.log" 2>&1 || { tail "$dir/image.log"; exit 1; }
 grep '^World:' "$dir/image.log"
 nice -n 19 "${julia[@]}" "$here/trials.jl"
+# The functions that the proof about map names, and the type of its iterator, by their numbers in this image.
+{
+  printf -- '-- Written by run.sh from World.antt.\nfrom Prim.Native.Nat use ℕ\nfrom julia.State use Val, struct, named, empty\n'
+  while read -r name julia; do
+    number=$(grep -oP -- "-- \K[0-9]+(?= typeof\(\Q$julia\E\)\$)" src/World.antt)
+    printf '\nabbrev pub %s : Val\n%s = struct (named %s empty) empty\n' "$name" "$name" "$number"
+  done <<< $'collectTo collect_to!\nfirst collect_to_with_first!\nproperty getproperty\niterate iterate'
+  printf '\nabbrev pub wrapper : ℕ\nwrapper = %s\n' "$(grep -oP '^Generator′ = \K\d+' src/World.antt)"
+} > src/Callees.antt
 source "$here/routes.sh"
 library
 check "${mode[@]}" src > "$dir/check" 2>&1 || { grep -m 10 -E ':[0-9]+:' "$dir/check" | cut -c1-190; tail -3 "$dir/check"; exit 1; }
@@ -44,7 +53,7 @@ if [[ $mistakes == no ]]; then exit; fi
 
 source "$ARRAYS/calls/mistake.sh"
 mistake 'reverse(A) starts one place too early' Reverse 'out i = a (n - suc i)' 'out i = a (n - i)' Reverse 'visit|reverse'
-mistake 'collect(A) leaves nothing behind' Observe 'b = 2; returns' 'b = 0; returns' Observe collect
+mistake 'collect(A) leaves nothing behind' Observe 'b = 3; returns' 'b = 0; returns' Observe collect
 mistake 'diff(A) subtracts the other way round' DiffHeap \
   'out a i = raw (a (suc i)) + (18446744073709551616 - raw (a i))' 'out a i = raw (a i) + (18446744073709551616 - raw (a (suc i)))' DiffHeap 'small2'
 mistake 'x + k is x + k + 1' Shift 'plus k x = x + raw k' 'plus k x = x + raw k + 1' Shift law

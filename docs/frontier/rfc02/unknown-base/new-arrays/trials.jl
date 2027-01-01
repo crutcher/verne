@@ -38,17 +38,17 @@ function answers()
             from openbase.Fill use answer
             from openbase.Vector use Data, cells
             from openbase.Spool use mapped
+            from openbase.Public use outcome
             use openbase.World as B
             use openbase.Reverse as R
             use openbase.Collect as C
             use openbase.Bulk as M
             use openbase.Broadcast as X
             use openbase.DiffHeap as D
-            use openbase.Lap as L
             use openbase.Shift as S""")
         for n in SIZES, (j, words) in enumerate(WORDS[n])
             a = "(given $(list(words)))"
-            of(f, law, wide="false") = "L.expect ($f) $n $a $wide (cells $n (mapped ($law) $a))"
+            of(f, law, wide="false") = "outcome ($f) $n $a $wide (cells $n (mapped ($law) $a))"
             calls = Any[
                 ("reverse", reverse, "answer (R.input $n $a) $n (R.out $n $a)"),
                 ("collect", collect, "C.result $n $a"),

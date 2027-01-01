@@ -1,11 +1,5 @@
 # Calls that give back a new vector
 
-> **`map` isn't proved for today's definition (1 January 2027).** Since `9fc2b5fb54` (29 December) the definition makes a new type variable each time a
-> method with a `where` is called, so the objects that a call makes have other numbers, and the loop of `map` holds its values in other slots.
-> `reverse`, `copy`, `collect`, `A .+ k` and `diff` are proved again. 43 declarations in 7 modules wait for a port: those about `map`, and the two pairs
-> that give the same heap. No case is known in which a length or a word became wrong.
-> `bun ../../check-folders.ts new-arrays` says whether this note is still needed.
-
 **What was found:** six calls of `Base` that make a new `Vector{Int64}` have a theorem for every length and all contents. It says which word stands where, that the result is new, and that the rest of the heap is as before.
 
 | Call | Length of the result | Its word at `i` | Left behind |
@@ -15,11 +9,11 @@
 | `collect(A)` | `n` | `A[i]` | the vector `[n]` and a type variable, and two more if `n` > 0 |
 | `A .+ k`, for every `k` | `n` | `A[i] + k` | nothing |
 | `diff(A)` | `n - 1`, and 0 for an empty `A` | `A[i+1] - A[i]` | five small vectors and four type variables |
-| `map(f, A)` for `identity`, `-` and `Base.Fix2(+, k)` | `n` | `f(A[i])` | nothing |
+| `map(f, A)` for `identity`, `-` and `Base.Fix2(+, k)` | `n` | `f(A[i])` | a type variable if `n` > 0 |
 
 `n` is the length of `A`, and the arithmetic is modulo 2^64. "Left behind" is garbage: nothing that the caller can reach.
 
-**Two pairs give the same result in the same heap,** down to the names of the objects: `copy(A)` and `map(identity, A)`, and `A .+ k` and `map(Base.Fix2(+, k), A)` for every `k` ([Equal.antt](Equal.antt)). They can take different numbers of moves.
+**Two pairs give the same result in the same heap but for one type variable,** down to the names of the objects: `copy(A)` and `map(identity, A)`, and `A .+ k` and `map(Base.Fix2(+, k), A)` for every `k` ([Equal.antt](Equal.antt)). `map` makes the variable on the way to its loop, as the last object, and only if the vector isn't empty. Nothing that the caller can reach has it. The pairs can take different numbers of moves.
 
 **A function can be the identity, and `map` still throws:** take a type `F` with `F(x::Int64) = x`. For every word `x`, `map(F, [x])` ends with a `TypeError`, and the error holds the correct new vector `[x]`.
 Julia does that too. It's a known bug, crutcher/verne#3332. [Below](#what-map-asks-of-a-function) is what it means for a theorem about `map`.

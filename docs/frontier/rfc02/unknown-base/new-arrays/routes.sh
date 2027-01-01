@@ -23,7 +23,7 @@ from julia.State use Val, Vals, struct
 from julia.Types use looked_up
 from openbase.Lap use Route
 from openbase.Vector use Data
-from openbase.Public use Front, ToCall, ToLoop, Result, map, positive
+from openbase.Public use Front, ToCall, ToLoop, Result, Filled, map, positive
 use openbase.World as B
 HEAD
 for key in "${ops[@]}"; do
@@ -62,14 +62,14 @@ END
     cat >>Ports.tmp <<END
 
   pub apply$key : (g : Data) → Law fn$key g → (n : ℕ) (a : Data) →
-    room n ≡ true → Result fn$key g false n a
+    room n ≡ true → Result fn$key g n a
   apply$key g law = map fn$key $d $post g front$key law (λ a. (540, refl))
 END
   else
     cat >>Ports.tmp <<END
 
   pub apply$key : (g : Data) → Law fn$key g → (n : ℕ) (a : Data) →
-    room n ≡ true → ltb 0 n ≡ true → Result fn$key g true n a
+    room n ≡ true → ltb 0 n ≡ true → Filled fn$key g true n a
   apply$key g law = positive fn$key $d $post true g front$key law
 END
   fi
