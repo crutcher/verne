@@ -432,6 +432,32 @@ fn open_sub(a: u32, b: u32, ds: &mut Defs) -> Outcome
     verdict_out(&v)
 }
 
+/// `a == c` for two types, one of them open (`rf.types_equal`, #3301): each below the other, as rc2's `jl_types_equal` asks;
+/// `None` where that isn't decided.
+pub fn types_equal(vs: &[Value], ds: &mut Defs) -> Option<bool> {
+    if vs.len() != 2 {
+        return None;
+    }
+    let (Value::Type(x, _), Value::Type(y, _)) = (&vs[0], &vs[1]) else { return None };
+    for t in [x, y] {
+        if let TyRef::TyG(_, OpenKind::Var, _) = t {
+            return None;
+        }
+    }
+    let (one, two) = match (x, y) {
+        (TyRef::TyG(a, _, _), TyRef::TyG(b, _, _)) => (open_sub(*a, *b, ds), open_sub(*b, *a, ds)),
+        (TyRef::TyG(a, _, _), TyRef::TyA(c)) => (open_sub_closed(*a, *c, ds), closed_sub(*c, *a, ds)),
+        (TyRef::TyA(c), TyRef::TyG(a, _, _)) => (closed_sub(*c, *a, ds), open_sub_closed(*a, *c, ds)),
+        _ => return None,
+    };
+    match (&one, &two) {
+        (Outcome::Ok(Value::Bool(p)), Outcome::Ok(Value::Bool(q))) => Some(*p && *q),
+        (Outcome::Ok(Value::Bool(false)), _) => Some(false),
+        (_, Outcome::Ok(Value::Bool(false))) => Some(false),
+        _ => None,
+    }
+}
+
 /// `a <: c`, `a` open and `c` a Stage A type (`rf.open_sub_closed`, #2044): `c`'s `Closed` node, then `open_sub`.
 fn open_sub_closed(a: u32, c: u32, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.open_sub_closed a c ds.old).0 }
@@ -2759,6 +2785,7 @@ fn apply_vararg(held: &[Value], args: &[Value]) -> Outcome
     if args.len() == 2 {
         match &args[1] {
             Value::Int(n) => if *n > VARARG_MOST { return Outcome::Thrown(Exception::Refused(3015)); },
+            Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => {}
             _ => return Outcome::Thrown(Exception::Refused(3015)),
         }
     }
@@ -2769,8 +2796,9 @@ fn apply_vararg(held: &[Value], args: &[Value]) -> Outcome
 pub const VARARG_MOST: u64 = 64;
 
 /// A tuple type's parameters with a `Vararg` at the end (`rf.spread`): the elements, a count's written out,
-/// and the rest's type, in front of nothing else. None where none is one, or one is not at the end.
-fn spread(args: &[Value]) -> Option<(Vec<Value>, Vec<Value>)>
+/// and the rest's type, in front of nothing else, with its count where that is a variable. None where none is one, or one
+/// is not at the end.
+fn spread(args: &[Value]) -> Option<(Vec<Value>, Vec<Value>, Option<Value>)>
     ensures { result ≡ rf.spread args.now }
 {
     let Some((last, front)) = args.split_last() else { return None };
@@ -2786,6 +2814,9 @@ fn spread(args: &[Value]) -> Option<(Vec<Value>, Vec<Value>)>
         rest.push(base::values::stage_type(crate::process::ANY_HANDLE, b"Any".to_vec()));
     } else if vs.len() == 1 {
         rest.push(vs[0].clone());
+    } else if let Value::Type(_, _) = &vs[1] {
+        rest.push(vs[0].clone());
+        return Some((xs, rest, Some(vs[1].clone())));
     } else {
         let Value::Int(n) = &vs[1] else { return None };
         let mut i: u64 = 0;
@@ -2794,7 +2825,7 @@ fn spread(args: &[Value]) -> Option<(Vec<Value>, Vec<Value>)>
             i += 1;
         }
     }
-    Some((xs, rest))
+    Some((xs, rest, None))
 }
 
 /// `Core.apply_type(H, T…)` (`rf.apply_type_d`, #655, #739): `Type{T}`; `Union{T…}`, in normal form,
@@ -2814,7 +2845,10 @@ pub fn apply_type_d(vs: &[Value], ds: &mut Defs) -> Outcome
         _ => return Outcome::Thrown(Exception::Unsupported),
     };
     if t == COUNT as u32 + 1 {
-        if let Some((xs, rest)) = spread(args) {
+        if let Some((xs, rest, count)) = spread(args) {
+            if let Some(n) = count {
+                return if rest.len() == 1 { crate::params::apply_counted(&xs, &rest[0], &n, ds) } else { Outcome::Thrown(Exception::Refused(3015)) };
+            }
             return match (define::type_handles(&xs), define::type_handles(&rest)) {
                 (Some(hs), Some(rs)) => {
                     let tail = match rs.split_first() {

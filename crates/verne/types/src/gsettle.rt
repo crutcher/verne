@@ -13,6 +13,8 @@
 //! (J:2478), run on each parameter by `apply_g` and `apply_tuple_g` (`inst_datatype_inner`, J:2559–2575)
 //! and by the substitution's constructors, so that the knot is tied by levels (`norm_p`).
 
+use crate::gcount::{node, pieces, with_more, COUNTED};
+use crate::gsets::param_at;
 use crate::builtins::{TYPENAME_COUNT, TYPENAME_PARAM_COUNTS, TYPENAME_SUPER_WRAPPERS};
 use crate::gsets::{put_a, Put};
 use crate::gshow::closed_bottom;
@@ -279,6 +281,75 @@ pub fn app_bounded(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, bound
     put_s(g, GNode::App(w, copy_args(xs)))
 }
 
+/// The arguments `xs`, a declaration that stands for a value as the value (`sgs.plain_args`, #2061).
+fn plain_args(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[GArg]) -> Vec<GArg> {
+    let mut out: Vec<GArg> = Vec::new();
+    for x in xs {
+        let c = match x {
+            GArg::GTy(h) => closed_id(g, *h),
+            _ => None,
+        };
+        out.push(match c {
+            Some(c) => match param_at(store, ds, c) {
+                Param::Declared(_) => copy_arg(x),
+                Param::Ty(_) => copy_arg(x),
+                p => param_arg(p),
+            },
+            None => copy_arg(x),
+        });
+    }
+    out
+}
+
+/// A value parameter as an open type's argument (`sgs.param_arg`).
+fn param_arg(p: Param) -> GArg {
+    match p {
+        Param::IntValue(v) => GArg::GInt(v),
+        Param::BoolValue(b) => GArg::GBool(b),
+        Param::SymValue(x) => GArg::GSym(x),
+        Param::Syms(x) => GArg::GSyms(x),
+        Param::Bits(d, x) => GArg::GBits(d, x),
+        Param::ModuleValue(d, x) => GArg::GModule(d, x),
+        Param::Ty(a) => GArg::GInt(a as u64),
+        Param::Declared(a) => GArg::GInt(a as u64),
+    }
+}
+
+/// A tuple with a counted end (`sgs.counted_g`, #2061): its elements written out where the count is a number.
+fn counted_g(store: &mut Vec<Node>, g: &mut Vec<GNode>, xs: &[GArg]) -> Result<u32, Settle> {
+    let Some((ys, t, n)) = pieces(&GNode::App(COUNTED, copy_args(xs))) else { return Err(Settle::Declined) };
+    let mut all = ys.to_vec();
+    all.push(t);
+    if any_bottom(store, g, &all) {
+        return Err(Settle::Declined);
+    }
+    match n {
+        GArg::GInt(k) => match with_more(&ys, t, k) {
+            Some(zs) => tuple_g(store, g, &zs, None),
+            None => Err(Settle::Declined),
+        },
+        GArg::GTy(h) => if closed_id(g, h).is_some() { Err(Settle::Declined) } else { put_s(g, node(&ys, t, GArg::GTy(h))) },
+        _ => Err(Settle::Declined),
+    }
+}
+
+/// `Tuple{xs…, Vararg{t, n}}` with `n` a variable, its elements and `t` normalized as `apply_tuple_g` does it
+/// (`sgs.apply_counted_g`).
+pub fn apply_counted_g(fi: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec<GNode>, supers: &[Option<u32>],
+    tv: &[(Vec<u8>, u32, u32)], xs: &[u32], t: u32, n: u32) -> Result<u32, Settle> {
+    let m = g.len();
+    let ys = match norm_each(m, fi, store, ds, g, supers, tv, xs) {
+        Ok(ys) => ys,
+        Err(e) => return Err(e),
+    };
+    let s = match norm_p(m, fi, store, ds, g, supers, tv, t) {
+        Ok(s) => s,
+        Err(e) => return Err(e),
+    };
+    let GNode::App(_, args) = node(&ys, s, GArg::GTy(n)) else { return Err(Settle::Declined) };
+    counted_g(store, g, &args)
+}
+
 /// Builtin type name `w` applied to `xs` (`sgs.app_g`, Julia's `jl_apply_type`): declined for a type name
 /// past the table, a count other than its parameters' or a full open store; all at Stage A, its instance
 /// (`instantiate`, with fuel `fuel` and `builtin_supers`' `supers`) at a `Closed` node, `Throws` for a
@@ -288,6 +359,11 @@ pub fn app_g(fuel: usize, store: &mut Vec<Node>, ds: &mut Vec<Decl>, g: &mut Vec
     ensures { (sgs.as_settle result, (store.new, ds.new, g.new)) ≡ sgs.app_g fuel supers.now w xs.now (store.old, ds.old, g.old) }
 {
     let wi = w as usize;
+    let vs = plain_args(store, ds, g, xs);
+    let xs = vs.as_slice();
+    if w == COUNTED {
+        return counted_g(store, g, xs);
+    }
     if wi >= TYPENAME_PARAM_COUNTS.len() {
         return Err(Settle::Declined);
     }
@@ -1057,7 +1133,7 @@ fn head_of(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<u32>
         return None;
     }
     let c = match &g[i] {
-        GNode::App(w, _) => return Some(*w),
+        GNode::App(w, _) => return if *w == COUNTED { None } else { Some(*w) },
         GNode::Closed(c) => *c as usize,
         _ => return None,
     };
@@ -1223,7 +1299,7 @@ fn wrap_body(store: &[Node], ds: &[Decl], g: &[GNode], h: u32, m: &GNode) -> boo
     ensures { result ≡ sgs.wrap_body store.now ds.now g.now h m.now }
 {
     match m {
-        GNode::App(w, xs) => any_fixed(g, xs) | kept_app(store, g, h, *w),
+        GNode::App(w, xs) => (*w == COUNTED) || (any_fixed(g, xs) | kept_app(store, g, h, *w)),
         GNode::GUnion(xs) => union_safe(store, ds, g, xs),
         GNode::GTypeOf(_) => true,
         _ => tuple_node(store, m),
@@ -1285,6 +1361,9 @@ fn canon(store: &[Node], g: &[GNode], h: u32) -> u32
     let GNode::App(w, _) = &g[j] else {
         return h
     };
+    if *w == COUNTED {
+        return h;
+    }
     if is_wrapper(store, g, h, *w) {
         first_wrapper(store, g, *w, h)
     } else {

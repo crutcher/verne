@@ -1,0 +1,357 @@
+//! Comprehensions, generators and the array literals with rows, as calls of Base's functions (`specs/Comp.antt`), each
+//! as rc2's JuliaLowering expands it (`expand_generator`, `expand_comprehension_to_loops`, `expand_vcat`): a generator
+//! is `Base.Generator` of a closure and what it goes over, `[x for x in xs]` is `Base.collect` of one, and `T[x for x in
+//! xs]` is a loop that fills an array. What isn't covered gives none, and the literal is refused.
+//! Arguments are given the latest first, as everywhere in this crate.
+
+use ast::{copy_expr, fold, spine, Expr, Lit, Span};
+use lexer::scan::same;
+use lexer::token::Kind as TokenKind;
+use nat::Nat;
+use syntax::literal::IntLiteral;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+use crate::{doc_root, has_jump};
+
+/// Base's `x`, whatever the program calls so: the module `Top` is the lowering's own.
+fn base(sp: Span, x: &[u8]) -> Expr {
+    Expr::GlobalRef(b"Top".to_vec(), x.to_vec(), sp)
+}
+
+/// Base's `f` called on the arguments.
+pub fn call(sp: Span, f: &[u8], rev: Vec<Expr>) -> Expr {
+    let h = Expr::App(Box::new((Expr::Head(Head::Call, sp), base(sp, f))));
+    fold(h, rev)
+}
+
+fn one(x: Expr) -> Vec<Expr> {
+    let mut v: Vec<Expr> = Vec::new();
+    v.push(x);
+    v
+}
+
+/// The two arguments `a`, `b`, the latest first.
+fn two(a: Expr, b: Expr) -> Vec<Expr> {
+    let mut v: Vec<Expr> = Vec::new();
+    v.push(b);
+    v.push(a);
+    v
+}
+
+fn token(sp: Span, t: TokenKind, rev: Vec<Expr>) -> Expr {
+    fold(Expr::Head(Head::Token(t), sp), rev)
+}
+
+fn name(sp: Span, x: &[u8]) -> Expr {
+    Expr::Sym(x.to_vec(), sp)
+}
+
+/// Whether a `return` stands anywhere in `e`; Julia refuses one in a generator's body.
+fn returns(e: &Expr) -> bool {
+    match e {
+        Expr::App(p) => returns(&p.0) | returns(&p.1),
+        Expr::Head(h, _) => same_head(*h, Head::Token(TokenKind::KwReturn)),
+        _ => false,
+    }
+}
+
+/// The names a loop's left side binds, added to `out`; false for a left side that isn't one of names.
+fn names(f: usize, e: &Expr, out: &mut Vec<Expr>) -> bool {
+    if f == 0 {
+        return false;
+    }
+    if let Expr::Sym(x, sp) = e {
+        out.push(name(*sp, x));
+        return true;
+    }
+    let (h, rev) = spine(copy_expr(e));
+    let Expr::Head(hd, _) = h else { return false };
+    if same_head(hd, Head::Token(TokenKind::ColonColon)) {
+        return match rev.last() {
+            Some(x) => rev.len() == 2 && names(f - 1, x, out),
+            None => false,
+        };
+    }
+    if !(same_head(hd, Head::Tuple) | same_head(hd, Head::Splat) | same_head(hd, Head::Parameters)) {
+        return false;
+    }
+    let mut ok = true;
+    for x in &rev {
+        ok = ok && names(f - 1, x, out);
+    }
+    ok
+}
+
+/// `lhs = r` taken apart.
+fn sides(e: Expr) -> Option<(Expr, Expr)> {
+    let (h, rev) = spine(e);
+    let Expr::Head(hd, _) = h else { return None };
+    if !same_head(hd, Head::Token(TokenKind::Eq)) | (rev.len() != 2) {
+        return None;
+    }
+    let mut rest = rev;
+    let l = rest.pop()?;
+    let r = rest.pop()?;
+    Some((l, r))
+}
+
+/// The left sides and what each goes over, both the latest first.
+fn specs_of(rev: Vec<Expr>) -> Option<(Vec<Expr>, Vec<Expr>)> {
+    let mut ls: Vec<Expr> = Vec::new();
+    let mut rs: Vec<Expr> = Vec::new();
+    for e in rev {
+        let (l, r) = sides(e)?;
+        ls.push(l);
+        rs.push(r);
+    }
+    Some((ls, rs))
+}
+
+/// The function of an iterated value that gives `body`, the value bound to `lhs`.
+fn closure(sp: Span, body: Expr, lhs: &Expr) -> Option<Expr> {
+    if let Expr::Sym(x, _) = lhs {
+        if let Expr::Sym(y, _) = &body {
+            if same(x, y) {
+                return Some(base(sp, b"identity"));
+            }
+        }
+        return Some(token(sp, TokenKind::Arrow, two(copy_expr(lhs), body)));
+    }
+    let mut ns: Vec<Expr> = Vec::new();
+    if !names(64, lhs, &mut ns) {
+        return None;
+    }
+    let set = token(sp, TokenKind::Eq, two(copy_expr(lhs), name(sp, b"#it")));
+    let mut b: Vec<Expr> = Vec::new();
+    b.push(body);
+    b.push(set);
+    for x in ns {
+        b.push(token(sp, TokenKind::KwLocal, one(x)));
+    }
+    Some(token(sp, TokenKind::Arrow, two(name(sp, b"#it"), fold(Expr::Head(Head::Block, sp), b))))
+}
+
+/// A single one of the expressions, or Base's `product` or a tuple of them.
+fn joined(sp: Span, product: bool, rev: Vec<Expr>) -> Option<Expr> {
+    if rev.len() == 1 {
+        let mut v = rev;
+        return v.pop();
+    }
+    if product {
+        Some(call(sp, b"product", rev))
+    } else {
+        Some(fold(Expr::Head(Head::Tuple, sp), rev))
+    }
+}
+
+/// A generator, its body first and then one `for`'s specs or its `filter`.
+pub fn generator(sp: Span, rev: Vec<Expr>) -> Option<Expr> {
+    let mut rest = rev;
+    let body = rest.pop()?;
+    if returns(&body) {
+        return None;
+    }
+    let filtered = match rest.last() {
+        Some(e) => doc_root(Head::Filter, e),
+        None => return None,
+    };
+    let mut test: Option<Expr> = None;
+    if filtered {
+        if rest.len() != 1 {
+            return None;
+        }
+        let (_, args) = spine(rest.pop()?);
+        rest = args;
+        let t = rest.pop()?;
+        if returns(&t) {
+            return None;
+        }
+        test = Some(t);
+    }
+    let (ls, rs) = specs_of(rest)?;
+    let lhs = joined(sp, false, ls)?;
+    let mut over = joined(sp, true, rs)?;
+    if let Some(t) = test {
+        let f = closure(sp, t, &lhs)?;
+        over = call(sp, b"Filter", two(f, over));
+    }
+    let f = closure(sp, body, &lhs)?;
+    Some(call(sp, b"Generator", two(f, over)))
+}
+
+fn int(sp: Span, n: u64) -> Expr {
+    let digits: u64 = if n >= 1000000 { 20 } else if n >= 100000 { 6 } else if n >= 10000 { 5 } else if n >= 1000 { 4 } else if n >= 100 { 3 } else if n >= 10 { 2 } else { 1 };
+    Expr::Lit(Lit::Int(false, IntLiteral { value: Nat::from_u64(n), base: 10, digits }), sp)
+}
+
+/// `T[body for …]`: the loop of one `for` with no filter, else `collect(T, generator)`.
+pub fn typed(sp: Span, rev: Vec<Expr>) -> Option<Expr> {
+    if rev.len() != 2 {
+        return None;
+    }
+    let mut two_of = rev;
+    let t = two_of.pop()?;
+    let g = two_of.pop()?;
+    if !doc_root(Head::Generator, &g) {
+        return Some(call(sp, b"collect", two(t, g)));
+    }
+    let (_, args) = spine(copy_expr(&g));
+    let filtered = match args.first() {
+        Some(e) => doc_root(Head::Filter, e),
+        None => return None,
+    };
+    if filtered {
+        return Some(call(sp, b"collect", two(t, g)));
+    }
+    let mut rest = args;
+    let body = rest.pop()?;
+    if returns(&body) | has_jump(&body) {
+        return None;
+    }
+    filled(sp, t, body, rest)
+}
+
+/// `expand_comprehension_to_loops`, in a `let` for the names it needs.
+fn filled(sp: Span, t: Expr, body: Expr, specs: Vec<Expr>) -> Option<Expr> {
+    let (ls, rs) = specs_of(specs)?;
+    let many = rs.len() != 1;
+    let mut out: Vec<Expr> = Vec::new();
+    let mut fors: Vec<Expr> = Vec::new();
+    let mut iters: Vec<Expr> = Vec::new();
+    let mut k = rs.len();
+    let mut ranges = rs;
+    for l in ls {
+        k -= 1;
+        let x = Expr::Sym(numbered(k as u64), sp);
+        fors.push(token(sp, TokenKind::Eq, two(l, copy_expr(&x))));
+        iters.push(x);
+    }
+    let mut j: u64 = 0;
+    while ranges.len() > 0 {
+        let r = ranges.pop()?;
+        out.push(set_local(sp, &numbered(j), r));
+        j += 1;
+    }
+    let full = if many { call(sp, b"product", iters) } else { iters.pop()? };
+    out.push(set_local(sp, b"#full", full));
+    out.push(set_local(sp, b"#size", call(sp, b"IteratorSize", one(name(sp, b"#full")))));
+    out.push(set_local(sp, b"#grows", call(sp, b"isa", two(name(sp, b"#size"), base(sp, b"SizeUnknown")))));
+    let mut of: Vec<Expr> = Vec::new();
+    of.push(name(sp, b"#size"));
+    of.push(name(sp, b"#full"));
+    of.push(t);
+    out.push(set_local(sp, b"#made", call(sp, b"_array_for", of)));
+    let at = call(sp, b"first", one(call(sp, b"LinearIndices", one(name(sp, b"#made")))));
+    out.push(set_local(sp, b"#at", at));
+    let push = call(sp, b"push!", two(name(sp, b"#made"), name(sp, b"#val")));
+    let mut ss: Vec<Expr> = Vec::new();
+    ss.push(name(sp, b"#at"));
+    ss.push(name(sp, b"#val"));
+    ss.push(name(sp, b"#made"));
+    let store = call(sp, b"setindex!", ss);
+    let mut branch: Vec<Expr> = Vec::new();
+    branch.push(store);
+    branch.push(push);
+    branch.push(name(sp, b"#grows"));
+    let next = call(sp, b"add_int", two(name(sp, b"#at"), int(sp, 1)));
+    let mut inner: Vec<Expr> = Vec::new();
+    inner.push(token(sp, TokenKind::Eq, two(name(sp, b"#at"), next)));
+    inner.push(token(sp, TokenKind::KwIf, branch));
+    inner.push(set_local(sp, b"#val", body));
+    let each = fold(Expr::Head(Head::Block, sp), inner);
+    out.push(token(sp, TokenKind::KwFor, two(fold(Expr::Head(Head::Block, sp), reversed(fors)), each)));
+    out.push(name(sp, b"#made"));
+    let block = fold(Expr::Head(Head::Block, sp), reversed(out));
+    Some(token(sp, TokenKind::KwLet, two(Expr::Head(Head::Block, sp), block)))
+}
+
+fn reversed(v: Vec<Expr>) -> Vec<Expr> {
+    let mut rest = v;
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(x) => out.push(x),
+            None => {}
+        }
+    }
+    out
+}
+
+/// `#iter` and the number.
+fn numbered(k: u64) -> Vec<u8> {
+    let mut out = b"#iter".to_vec();
+    base::print::push_decimal(&mut out, k);
+    out
+}
+
+/// `local x = e`, the value bound before the name is.
+fn set_local(sp: Span, x: &[u8], e: Expr) -> Expr {
+    token(sp, TokenKind::KwLocal, one(token(sp, TokenKind::Eq, two(name(sp, x), e))))
+}
+
+fn splatted(rev: &[Expr]) -> bool {
+    for e in rev {
+        if doc_root(Head::Splat, e) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `[a b]`, `[a; b]` and `[a b; c d]`, or `T[…]` of them, the type first.
+pub fn rows(sp: Span, hd: Head, rev: Vec<Expr>) -> Option<Expr> {
+    for e in &rev {
+        if doc_root(Head::Parameters, e) | doc_root(Head::Token(TokenKind::Eq), e) {
+            return None;
+        }
+    }
+    if same_head(hd, Head::Hcat) {
+        return Some(call(sp, b"hcat", rev));
+    }
+    if same_head(hd, Head::TypedHcat) {
+        return Some(call(sp, b"typed_hcat", rev));
+    }
+    let typed = same_head(hd, Head::TypedVcat);
+    let mut rest = rev;
+    let t = if typed { rest.pop() } else { None };
+    let mut had = false;
+    let mut row_splat = false;
+    for e in &rest {
+        if doc_root(Head::Row, e) {
+            had = true;
+            let (_, es) = spine(copy_expr(e));
+            row_splat = row_splat | splatted(&es);
+        }
+    }
+    if !had {
+        let mut all = rest;
+        if let Some(x) = t {
+            all.push(x);
+            return Some(call(sp, b"typed_vcat", all));
+        }
+        return Some(call(sp, b"vcat", all));
+    }
+    if row_splat | splatted(&rest) {
+        return None;
+    }
+    let mut flat: Vec<Expr> = Vec::new();
+    let mut sizes: Vec<Expr> = Vec::new();
+    for e in rest {
+        if doc_root(Head::Row, &e) {
+            let (_, es) = spine(e);
+            sizes.push(int(sp, es.len() as u64));
+            for x in es {
+                flat.push(x);
+            }
+        } else {
+            sizes.push(int(sp, 1));
+            flat.push(e);
+        }
+    }
+    flat.push(fold(Expr::Head(Head::Tuple, sp), sizes));
+    if let Some(x) = t {
+        flat.push(x);
+        return Some(call(sp, b"typed_hvcat", flat));
+    }
+    Some(call(sp, b"hvcat", flat))
+}

@@ -7,6 +7,7 @@
 
 use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use dispatch::{new_cache, Entry, Range};
+use types::gcount::COUNTED;
 use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_PTR, TYPENAME_REF, TYPENAME_UNITRANGE, TYPENAME_VAL, CHAR, UNION};
 use types::gnodes::{closed_id, free_id, is_all, open_ref};
 use types::gsettle::{apply_g, apply_tuple_g, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
@@ -115,7 +116,7 @@ fn member_writes(store: &[Node], g: &[GNode], nm: &[TypeName], h: u32) -> bool
     }
     match &g[b] {
         GNode::App(w, _) => {
-            if (*w as usize) < TYPENAME_COUNT {
+            if ((*w as usize) < TYPENAME_COUNT) | (*w == COUNTED) {
                 return true;
             }
             let k = *w as usize - TYPENAME_COUNT;
@@ -140,7 +141,7 @@ fn writes_at(f: usize, store: &[Node], dl: &[Decl], nm: &[TypeName], g: &[GNode]
     let e = f - 1;
     match &g[i] {
         GNode::Closed(_) => true,
-        GNode::App(w, xs) => ((*w as usize) < TYPENAME_COUNT || (*w as usize - TYPENAME_COUNT) < nm.len()) && writes_args(e, store, dl, nm, g, tv, xs),
+        GNode::App(w, xs) => ((*w as usize) < TYPENAME_COUNT || *w == COUNTED || (*w as usize - TYPENAME_COUNT) < nm.len()) && writes_args(e, store, dl, nm, g, tv, xs),
         GNode::BVar(_) => true,
         GNode::Free(v) => {
             let j = *v as usize;
@@ -269,7 +270,7 @@ fn inner_shown(ds: &Defs, h: u32) -> Option<Vec<u8>>
     let GNode::App(w, xs) = &ds.g[i] else {
         return None
     };
-    if (*w as usize) < TYPENAME_COUNT {
+    if ((*w as usize) < TYPENAME_COUNT) | (*w == COUNTED) {
         return None;
     }
     let Some(mut out) = name_shown(ds, *w as usize - TYPENAME_COUNT) else {
@@ -458,7 +459,7 @@ fn own_top(ds: &Defs, h: u32) -> bool
     }
     match &ds.g[b] {
         GNode::Closed(a) => own_type(ds, *a),
-        GNode::App(w, _) => *w as usize >= TYPENAME_COUNT,
+        GNode::App(w, _) => (*w as usize >= TYPENAME_COUNT) & (*w != COUNTED),
         _ => false,
     }
 }
@@ -474,7 +475,7 @@ fn own_open(ds: &Defs, h: u32) -> bool
     match &ds.g[b] {
         GNode::Closed(a) => own_member(ds, *a),
         GNode::GTypeOf(t) => own_top(ds, *t),
-        GNode::App(w, _) => *w as usize >= TYPENAME_COUNT,
+        GNode::App(w, _) => (*w as usize >= TYPENAME_COUNT) & (*w != COUNTED),
         _ => false,
     }
 }
@@ -488,7 +489,7 @@ fn renames_open(ds: &Defs, h: u32) -> bool
         return false;
     }
     match &ds.g[b] {
-        GNode::App(w, _) => (*w as usize >= TYPENAME_COUNT) && name_of(&ds.wrappers, h).is_none(),
+        GNode::App(w, _) => ((*w as usize >= TYPENAME_COUNT) & (*w != COUNTED)) && name_of(&ds.wrappers, h).is_none(),
         GNode::GUnion(xs) => {
             for x in xs {
                 if own_open(ds, *x) {
@@ -656,6 +657,54 @@ pub fn apply_open(t: u32, args: &[Value], va: &[Value], ds: &mut Defs) -> Outcom
         Some(h) => open_value(h, ds),
         None => Outcome::Thrown(Exception::Refused(3014)),
     }
+}
+
+/// `Tuple{xs…, Vararg{t, n}}` for a variable `n` (`pm.apply_counted`, #2061).
+pub fn apply_counted(xs: &[Value], t: &Value, n: &Value, ds: &mut Defs) -> Outcome {
+    ds.cache = new_cache();
+    let Some(hs) = g_handles(xs, &mut ds.g) else {
+        return Outcome::Thrown(Exception::Refused(3013));
+    };
+    let Some(s) = g_handle(&mut ds.g, t) else {
+        return Outcome::Thrown(Exception::Refused(3013));
+    };
+    let Some(k) = g_handle(&mut ds.g, n) else {
+        return Outcome::Thrown(Exception::Refused(3013));
+    };
+    let supers = head_supers();
+    match types::gsettle::apply_counted_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &hs, s, k) {
+        Ok(h) => open_value(h, ds),
+        Err(_) => Outcome::Thrown(Exception::Refused(3014)),
+    }
+}
+
+/// Each value's open store handle, a value that is no type as the declaration that stands for it (`pm.arg_handles`,
+/// #2061); none where `h`'s binder for it may be a type's place.
+fn arg_handles(h: u32, vs: &[Value], ds: &mut Defs) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    for v in vs {
+        match g_handle(&mut ds.g, v) {
+            Some(x) => out.push(x),
+            None => {
+                let p = builtin_param(v)?;
+                if !types::gcount::value_binder(&ds.g, h, i) {
+                    return None;
+                }
+                let mut one: Vec<Param> = Vec::new();
+                one.push(types::gmatch::copy_param(&p));
+                types::templates::box_values(&mut ds.store, &mut ds.decls, &one);
+                let d = types::instances::boxed(&ds.store, &ds.decls, &p)?;
+                let c = types::find(&ds.store, &Node::Nominal(d))?;
+                if c >= 4294967296 {
+                    return None;
+                }
+                out.push(types::gstore::put_g(&mut ds.g, GNode::Closed(c as u32))?);
+            }
+        }
+        i += 1;
+    }
+    Some(out)
 }
 
 /// A Stage A type value's handle (`pm.a_handle`).
@@ -907,6 +956,9 @@ fn make_in(f: usize, h: u32, sigma: &[u32], env: &[u32], ds: &mut Defs) {
         make_in(k, x, sigma, &none, ds);
     }
     let Some(w) = name else { return };
+    if w == COUNTED {
+        return;
+    }
     let mut ps: Vec<Param> = Vec::new();
     for a in args {
         match a {
@@ -1010,7 +1062,7 @@ fn own_head(n: &GNode) -> bool
     ensures { result ≡ pm.own_head n.now }
 {
     match n {
-        GNode::App(w, _) => TYPENAME_COUNT as u32 <= *w,
+        GNode::App(w, _) => (TYPENAME_COUNT as u32 <= *w) & (*w != COUNTED),
         _ => false,
     }
 }
@@ -1857,7 +1909,7 @@ fn apply_all(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
         return Outcome::Thrown(Exception::Refused(3020));
     }
     ds.cache = new_cache();
-    let Some(xs) = g_handles(args, &mut ds.g) else {
+    let Some(xs) = arg_handles(h, args, ds) else {
         return Outcome::Thrown(Exception::Refused(3059));
     };
     match inst_each(&ds.tvars, &xs, h, &mut ds.store, &mut ds.decls, &mut ds.g) {

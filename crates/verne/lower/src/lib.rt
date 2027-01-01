@@ -7,6 +7,7 @@
 
 pub mod base_source;
 pub mod closures;
+pub mod comp;
 pub mod homes;
 pub mod linearize;
 mod macros;
@@ -372,7 +373,36 @@ fn app(f: Core, a: Core) -> Core
 pub fn desugar(e: Expr) -> Core
     ensures { result ≡ ds.desugar e }
 {
-    dsg(1152921504606846976, e)
+    dsg(1152921504606846976, alias_const(e))
+}
+
+/// A statement's `A{P…} = v` as `const A{P…} = v`, as Julia lowers it outside a local scope (`ds.alias_const`, #2061); in a
+/// block each statement's.
+fn alias_const(e: Expr) -> Expr
+    ensures { result ≡ ds.alias_const e }
+{
+    let (h, rev) = spine(e);
+    let Expr::Head(hd, sp) = h else { return ast::fold(h, rev) };
+    if same_head(hd, Head::Token(TokenKind::Eq)) & (rev.len() == 2) {
+        let curly = doc_root(Head::Curly, &rev[1]);
+        let e = ast::fold(Expr::Head(hd, sp), rev);
+        return if curly { Expr::App(Box::new((Expr::Head(Head::Token(TokenKind::KwConst), sp), e))) } else { e };
+    }
+    if !same_head(hd, Head::Block) {
+        return ast::fold(Expr::Head(hd, sp), rev);
+    }
+    let mut rest = rev;
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        let Some(x) = rest.pop() else { break };
+        out.push(alias_const(x));
+    }
+    let mut back: Vec<Expr> = Vec::new();
+    while out.len() > 0 {
+        let Some(x) = out.pop() else { break };
+        back.push(x);
+    }
+    ast::fold(Expr::Head(hd, sp), back)
 }
 
 /// `ds.dsg`, with `n` levels of nesting left.
@@ -388,6 +418,16 @@ fn dsg(n: u64, e: Expr) -> Core
     }
     let (h, rev) = spine(e);
     shape(n - 1, h, rev)
+}
+
+/// What an expression was rewritten to, desugared; `Core.Bad` where it wasn't (`ds.built`).
+fn built(n: u64, e: Option<Expr>) -> Core
+    ensures { result ≡ ds.built (ds.dsg n) e }
+{
+    match e {
+        Some(x) => dsg(n, x),
+        None => Core::Bad,
+    }
 }
 
 /// A power by a negative literal (`ds.power_of`, #940): `Core.literal_pow(^, x, p)`, `^` as the scope has it.
@@ -709,7 +749,13 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
         }
         Expr::Head(hd, sp) => by_head(n, hd, sp, rev),
         Expr::Kw => kw_of(n, rev),
-        Expr::Named(t, sp) => named_of(n, t, sp, rev),
+        Expr::Named(t, sp) => {
+            // A generator with several `for`s (#2061).
+            if same(&t, b"flatten") {
+                return dsg(n, comp::call(sp, b"Flatten", rev));
+            }
+            named_of(n, t, sp, rev)
+        }
         Expr::Quoted(x) => match *x {
             Expr::Sym(t, _) => {
                 if rev.len() == 0 { Core::Quoted(t) } else { Core::Bad }
@@ -719,6 +765,7 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
         Expr::GlobalRef(m, t, _) => {
             if same(&m, b"Core") & same(&t, b"#comparison") { comparison(n, rev) }
             else if same(&m, b"Core") & same(&t, b"#unexpanded") { Core::Unexpanded }
+            else if same(&m, b"Top") & (rev.len() == 0) { Core::TopRef(t) }
             else if same(&m, b"Core") & same(&t, b"#make") { generic_from(n, app(Core::Head(Head::Call), Core::CoreRef(b"#make".to_vec())), rev) }
             else { Core::Bad }
         }
@@ -8904,6 +8951,29 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     // `H{P…}`, whose `<:X` is a bound (#1235).
     if same_head(hd, Head::Ref) & any_splat(&rev) {
         return get_splat(n, rev);
+    }
+    // `[x..., y]`, `Base.vect` splatted (#2061).
+    if same_head(hd, Head::Vect) & any_splat(&rev) {
+        if any_params_from(&rev, rev.len()) | any_assign_from(&rev, rev.len()) {
+            return Core::Bad;
+        }
+        return splat_call(n, Head::Call, Core::TopRef(b"vect".to_vec()), rev);
+    }
+    // Generators, comprehensions and the literals with rows, calls of Base's functions (#2061).
+    if same_head(hd, Head::Generator) {
+        return built(n, comp::generator(sp, rev));
+    }
+    if same_head(hd, Head::Comprehension) {
+        if rev.len() != 1 {
+            return Core::Bad;
+        }
+        return dsg(n, comp::call(sp, b"collect", rev));
+    }
+    if same_head(hd, Head::TypedComprehension) {
+        return built(n, comp::typed(sp, rev));
+    }
+    if same_head(hd, Head::Hcat) | (same_head(hd, Head::Vcat) | (same_head(hd, Head::TypedHcat) | same_head(hd, Head::TypedVcat))) {
+        return built(n, comp::rows(sp, hd, rev));
     }
     if same_head(hd, Head::Curly) {
         return curly_of(n, hd, rev);

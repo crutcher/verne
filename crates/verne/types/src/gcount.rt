@@ -1,0 +1,1559 @@
+//! Tuples of `N` more elements, `N` a variable (`specs/GCount.antt`, #2061): `Tuple{X, Vararg{T, N}}`, so
+//! `NTuple{N, T}`. The open store holds one as the type name `COUNTED` applied to the elements before, `T` and `N`.
+//! No search reads that name: each question is first put without it. Where the other side is a tuple at its place, `N`
+//! is that one's length; where nothing else names `N`, the tuple is one of any length; and else the question is put
+//! with something wider there, whose yes says nothing.
+
+use crate::builtins::TYPENAME_VAL;
+use crate::glift::{lifted, run_len};
+use crate::gmatch::ancestor_of;
+use crate::gnodes::closed_id;
+use crate::gnormal::concrete_g;
+use crate::grefute::{static_slots_plain, sub_closed_plain, sub_open_cut};
+use crate::gsearch::value_decl;
+use crate::gspecific::{ms_run, od_s, OD_FUEL};
+use crate::gsets::{instance_at, Put, Verdict};
+use crate::gsettle::{params_from, tuple_g};
+use crate::gstore::{abstract_body, copy_arg, copy_node, copy_store, no_free, open_body, put_g, GArg, GNode};
+use crate::{find, Decl, Node, Param};
+
+/// The type name of a tuple with a counted end (`gc.COUNTED`).
+pub const COUNTED: u32 = 65532;
+
+/// The elements before, the last one's type and its count, of a tuple with a counted end (`gc.parts`).
+pub fn pieces(n: &GNode) -> Option<(Vec<u32>, u32, GArg)> {
+    let GNode::App(w, args) = n else { return None };
+    if (*w != COUNTED) | (args.len() < 2) {
+        return None;
+    }
+    let last = args.len() - 2;
+    let mut xs: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < last {
+        match &args[i] {
+            GArg::GTy(x) => xs.push(*x),
+            _ => return None,
+        }
+        i += 1;
+    }
+    match &args[last] {
+        GArg::GTy(t) => Some((xs, *t, copy_arg(&args[last + 1]))),
+        _ => None,
+    }
+}
+
+/// The node for `Tuple{xs…, Vararg{t, n}}` (`gc.node`).
+pub fn node(xs: &[u32], t: u32, n: GArg) -> GNode {
+    let mut args: Vec<GArg> = Vec::new();
+    for x in xs {
+        args.push(GArg::GTy(*x));
+    }
+    args.push(GArg::GTy(t));
+    args.push(n);
+    GNode::App(COUNTED, args)
+}
+
+/// The handles that the node `n` has below it, a binder's bounds before its body.
+fn under(n: &GNode) -> Vec<u32> {
+    match n {
+        GNode::App(_, xs) => {
+            let mut out: Vec<u32> = Vec::new();
+            for x in xs {
+                if let GArg::GTy(h) = x {
+                    out.push(*h);
+                }
+            }
+            out
+        }
+        GNode::All(_, l, u, b) => {
+            let mut out: Vec<u32> = Vec::new();
+            out.push(*l);
+            out.push(*u);
+            out.push(*b);
+            out
+        }
+        GNode::GUnion(xs) => xs.to_vec(),
+        GNode::GTuple(xs) => xs.to_vec(),
+        GNode::GVararg(xs, t) => {
+            let mut out = xs.to_vec();
+            out.push(*t);
+            out
+        }
+        GNode::GTypeOf(a) => {
+            let mut out: Vec<u32> = Vec::new();
+            out.push(*a);
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a tuple with a counted end is in the term `h` (`gc.counted`).
+pub fn counted(g: &[GNode], h: u32) -> bool {
+    counted_in(g.len(), g, h)
+}
+
+fn counted_in(f: usize, g: &[GNode], h: u32) -> bool {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return false;
+    }
+    if let GNode::App(w, _) = &g[i] {
+        if *w == COUNTED {
+            return true;
+        }
+    }
+    if let GNode::Closed(_) = &g[i] {
+        return false;
+    }
+    for x in &under(&g[i]) {
+        if counted_in(f - 1, g, *x) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- Terms with their binders opened
+
+/// The free variable of a count, if `n` is one.
+fn free_id(g: &[GNode], n: &GArg) -> Option<u32> {
+    let GArg::GTy(h) = n else { return None };
+    if *h as usize >= g.len() {
+        return None;
+    }
+    match &g[*h as usize] {
+        GNode::Free(i) => Some(*i),
+        _ => None,
+    }
+}
+
+/// The run of binders at `h`, the outermost first, each a free variable from `next` on: names, bounds and variables; and
+/// what they are around.
+fn open_run(g: &mut Vec<GNode>, h: u32, next: &mut u32) -> Option<(Vec<(Vec<u8>, u32, u32, u32)>, u32)> {
+    let mut bs: Vec<(Vec<u8>, u32, u32, u32)> = Vec::new();
+    let mut at = h;
+    let mut f = g.len();
+    while f > 0 {
+        f -= 1;
+        if at as usize >= g.len() {
+            return None;
+        }
+        match copy_node(&g[at as usize]) {
+            GNode::All(x, l, u, b) => {
+                let id = *next;
+                *next = id + 1;
+                let v = put_g(g, GNode::Free(id))?;
+                at = open_body(g, b, v)?;
+                bs.push((x, l, u, id));
+            }
+            _ => return Some((bs, at)),
+        }
+    }
+    None
+}
+
+/// The binders `bs` put around `b` again.
+fn close_run(g: &mut Vec<GNode>, bs: &[(Vec<u8>, u32, u32, u32)], b: u32) -> Option<u32> {
+    let mut at = b;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        let inner = abstract_body(g, at, bs[i].3)?;
+        at = put_g(g, GNode::All(bs[i].0.to_vec(), bs[i].1, bs[i].2, inner))?;
+    }
+    Some(at)
+}
+
+/// How often the free variable `id` is in the term `h`, and how often it counts a tuple's end where the term grows with
+/// it and holds a value for each count alone. `how` is 0 there, 1 in an element that is there many times, and 2 where
+/// nothing may grow.
+fn uses(f: usize, g: &[GNode], h: u32, id: u32, how: usize) -> (usize, usize) {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return (2, 0);
+    }
+    if let Some((xs, t, n)) = pieces(&g[i]) {
+        let (mut all, mut good) = uses_list(f - 1, g, &xs, id, how);
+        let (a, k) = uses(f - 1, g, t, id, if how == 0 { 1 } else { how });
+        all += a;
+        good += k;
+        if free_id(g, &n) == Some(id) {
+            all += 1;
+            if how == 0 {
+                good += 1;
+            }
+        }
+        return (all, good);
+    }
+    match &g[i] {
+        GNode::Free(j) => if *j == id { (1, 0) } else { (0, 0) },
+        GNode::App(_, _) => uses_list(f - 1, g, &under(&g[i]), id, 2),
+        GNode::GTypeOf(a) => uses(f - 1, g, *a, id, 2),
+        GNode::All(_, l, u, b) => {
+            let (a1, _) = uses(f - 1, g, *l, id, 2);
+            let (a2, _) = uses(f - 1, g, *u, id, 2);
+            let (a3, k) = uses(f - 1, g, *b, id, how);
+            (a1 + a2 + a3, k)
+        }
+        GNode::GUnion(xs) => uses_list(f - 1, g, xs, id, how),
+        GNode::GTuple(xs) => uses_list(f - 1, g, xs, id, how),
+        GNode::GVararg(xs, t) => {
+            let (a1, k1) = uses_list(f - 1, g, xs, id, how);
+            let (a2, k2) = uses(f - 1, g, *t, id, if how == 0 { 1 } else { how });
+            (a1 + a2, k1 + k2)
+        }
+        _ => (0, 0),
+    }
+}
+
+fn uses_list(f: usize, g: &[GNode], xs: &[u32], id: u32, how: usize) -> (usize, usize) {
+    let mut all: usize = 0;
+    let mut good: usize = 0;
+    for x in xs {
+        let (a, k) = uses(f, g, *x, id, how);
+        all += a;
+        good += k;
+    }
+    (all, good)
+}
+
+/// What a rewrite does: a count becomes a number, or the tuples it counts get any length; or each binder that only counts
+/// one goes; or no counted tuple stays, something wider in its place.
+#[derive(Clone, Copy, Drop)]
+enum How {
+    Number(u32, u64),
+    Loose(u32),
+    Exact,
+    Wider,
+}
+
+/// The handles `xs`, each rewritten.
+fn each(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, how: How, next: &mut u32, xs: &[u32]) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    for x in xs {
+        out.push(rewrite(f, store, ds, g, how, next, *x)?);
+    }
+    Some(out)
+}
+
+/// A tuple of `xs` and, where there is one, any number of `t` more.
+fn tuple(store: &mut Vec<Node>, g: &mut Vec<GNode>, xs: &[u32], t: Option<u32>) -> Option<u32> {
+    match tuple_g(store, g, xs, t) {
+        Ok(h) => Some(h),
+        Err(_) => None,
+    }
+}
+
+/// `xs` and `k` more elements `t`.
+pub fn with_more(xs: &[u32], t: u32, k: u64) -> Option<Vec<u32>> {
+    if (k < 0) | (k > 100000) {
+        return None;
+    }
+    let mut out = xs.to_vec();
+    let mut i: u64 = 0;
+    while i < k {
+        out.push(t);
+        i += 1;
+    }
+    Some(out)
+}
+
+/// The type name `w` applied to `xs`, the instance itself where nothing in it is open and there is one.
+fn applied(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, w: u32, xs: Vec<GArg>) -> Option<u32> {
+    if let Some(ps) = params_from(g, &xs) {
+        if let Some(c) = instance_at(&Put::Intern, store, ds, w, &ps) {
+            return put_g(g, GNode::Closed(c));
+        }
+    }
+    put_g(g, GNode::App(w, xs))
+}
+
+fn any(store: &[Node], g: &mut Vec<GNode>) -> Option<u32> {
+    let t = find(store, &Node::Any)?;
+    if t >= 4294967296 {
+        return None;
+    }
+    put_g(g, GNode::Closed(t as u32))
+}
+
+fn bottom(store: &[Node], g: &mut Vec<GNode>) -> Option<u32> {
+    let t = find(store, &Node::Bottom)?;
+    if t >= 4294967296 {
+        return None;
+    }
+    put_g(g, GNode::Closed(t as u32))
+}
+
+/// Whether the bounds `l` and `u` are `Union{}` and `Any`.
+fn plain(store: &[Node], g: &mut Vec<GNode>, l: u32, u: u32) -> bool {
+    (bottom(store, g) == Some(l)) & (any(store, g) == Some(u))
+}
+
+/// The term `h`, rewritten (`How`).
+fn rewrite(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, how: How, next: &mut u32, h: u32) -> Option<u32> {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return None;
+    }
+    let n = copy_node(&g[i]);
+    if let Some((xs, t, k)) = pieces(&n) {
+        let ys = each(f - 1, store, ds, g, how, next, &xs)?;
+        let s = rewrite(f - 1, store, ds, g, how, next, t)?;
+        let id = free_id(g, &k);
+        return match how {
+            How::Number(v, m) => if id == Some(v) {
+                let zs = with_more(&ys, s, m)?;
+                tuple(store, g, &zs, None)
+            } else {
+                put_g(g, node(&ys, s, k))
+            },
+            How::Loose(v) => if id == Some(v) { tuple(store, g, &ys, Some(s)) } else { put_g(g, node(&ys, s, k)) },
+            How::Exact => put_g(g, node(&ys, s, k)),
+            How::Wider => tuple(store, g, &ys, Some(s)),
+        };
+    }
+    match n {
+        GNode::Closed(_) => Some(h),
+        GNode::BVar(_) => Some(h),
+        GNode::Free(j) => match how {
+            // A number isn't a type: only an argument can be it.
+            How::Number(v, _) => if j == v { None } else { Some(h) },
+            _ => Some(h),
+        },
+        GNode::App(w, xs) => {
+            if let How::Wider = how {
+                if counted(g, h) {
+                    return around(f, store, ds, g, w, &xs, next);
+                }
+                return Some(h);
+            }
+            let mut ys: Vec<GArg> = Vec::new();
+            for x in &xs {
+                match x {
+                    GArg::GTy(a) => {
+                        let number = match how {
+                            How::Number(v, m) => if free_id(g, x) == Some(v) { Some(m) } else { None },
+                            _ => None,
+                        };
+                        match number {
+                            Some(m) => ys.push(GArg::GInt(m)),
+                            None => ys.push(GArg::GTy(rewrite(f - 1, store, ds, g, how, next, *a)?)),
+                        }
+                    }
+                    x => ys.push(copy_arg(x)),
+                }
+            }
+            applied(store, ds, g, w, ys)
+        }
+        GNode::GTypeOf(a) => {
+            if let How::Wider = how {
+                if !counted(g, a) {
+                    return Some(h);
+                }
+                let v = put_g(g, GNode::BVar(0))?;
+                let b = put_g(g, GNode::GTypeOf(v))?;
+                let (l, u) = (bottom(store, g)?, any(store, g)?);
+                return put_g(g, GNode::All(b"T".to_vec(), l, u, b));
+            }
+            let b = rewrite(f - 1, store, ds, g, how, next, a)?;
+            put_g(g, GNode::GTypeOf(b))
+        }
+        GNode::GTuple(xs) => {
+            let ys = each(f - 1, store, ds, g, how, next, &xs)?;
+            tuple(store, g, &ys, None)
+        }
+        GNode::GVararg(xs, t) => {
+            let ys = each(f - 1, store, ds, g, how, next, &xs)?;
+            let s = rewrite(f - 1, store, ds, g, how, next, t)?;
+            tuple(store, g, &ys, Some(s))
+        }
+        GNode::GUnion(xs) => {
+            let ys = each(f - 1, store, ds, g, how, next, &xs)?;
+            put_g(g, GNode::GUnion(ys))
+        }
+        GNode::All(x, l, u, b) => {
+            if !counted(g, h) {
+                if let How::Number(v, _) = how {
+                    if uses(g.len(), g, h, v, 2).0 == 0 {
+                        return Some(h);
+                    }
+                } else {
+                    return Some(h);
+                }
+            }
+            let l2 = match how {
+                How::Wider => if counted(g, l) { bottom(store, g)? } else { l },
+                _ => rewrite(f - 1, store, ds, g, how, next, l)?,
+            };
+            let u2 = rewrite(f - 1, store, ds, g, how, next, u)?;
+            let id = *next;
+            *next = id + 1;
+            let v = put_g(g, GNode::Free(id))?;
+            let opened = open_body(g, b, v)?;
+            let inner = rewrite(f - 1, store, ds, g, how, next, opened)?;
+            if let How::Exact = how {
+                if (uses(g.len(), g, inner, id, 0) == (1, 1)) && plain(store, g, l2, u2) {
+                    return rewrite(f - 1, store, ds, g, How::Loose(id), next, inner);
+                }
+            }
+            let c = abstract_body(g, inner, id)?;
+            put_g(g, GNode::All(x, l2, u2, c))
+        }
+    }
+}
+
+/// The type name `w` applied to `xs` with any type where an argument has a counted tuple in it: wider than it.
+fn around(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, w: u32, xs: &[GArg], next: &mut u32) -> Option<u32> {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut ys: Vec<GArg> = Vec::new();
+    for x in xs {
+        let inside = match x {
+            GArg::GTy(a) => counted(g, *a),
+            _ => false,
+        };
+        if inside {
+            let id = *next;
+            *next = id + 1;
+            ids.push(id);
+            ys.push(GArg::GTy(put_g(g, GNode::Free(id))?));
+        } else {
+            ys.push(copy_arg(x));
+        }
+    }
+    let (l, u) = (bottom(store, g)?, any(store, g)?);
+    let mut at = put_g(g, GNode::App(w, ys))?;
+    for id in &ids {
+        let b = abstract_body(g, at, *id)?;
+        at = put_g(g, GNode::All(b"T".to_vec(), l, u, b))?;
+    }
+    Some(at)
+}
+
+// ---- What the other side says a count is
+
+/// A type of the other side: a term of the open store, or a closed type.
+#[derive(Clone, Copy, Drop)]
+enum Side {
+    Open(u32),
+    Shut(u32),
+}
+
+/// A term's side, a closed one as the type it is.
+fn side(g: &[GNode], h: u32) -> Side {
+    match closed_id(g, h) {
+        Some(c) => Side::Shut(c),
+        None => Side::Open(h),
+    }
+}
+
+/// The elements of a tuple, and the type of any number more.
+fn elements(store: &[Node], g: &[GNode], x: Side) -> Option<(Vec<Side>, Option<Side>)> {
+    let mut out: Vec<Side> = Vec::new();
+    match x {
+        Side::Shut(c) => {
+            if c as usize >= store.len() {
+                return None;
+            }
+            match &store[c as usize] {
+                Node::Tuple(ys) => {
+                    for y in ys {
+                        out.push(Side::Shut(*y));
+                    }
+                    Some((out, None))
+                }
+                Node::Vararg(ys, t) => {
+                    for y in ys {
+                        out.push(Side::Shut(*y));
+                    }
+                    Some((out, Some(Side::Shut(*t))))
+                }
+                _ => None,
+            }
+        }
+        Side::Open(h) => {
+            if h as usize >= g.len() {
+                return None;
+            }
+            match &g[h as usize] {
+                GNode::GTuple(ys) => {
+                    for y in ys {
+                        out.push(side(g, *y));
+                    }
+                    Some((out, None))
+                }
+                GNode::GVararg(ys, t) => {
+                    for y in ys {
+                        out.push(side(g, *y));
+                    }
+                    Some((out, Some(side(g, *t))))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The type that a type object's type holds.
+fn object(store: &[Node], g: &[GNode], x: Side) -> Option<Side> {
+    match x {
+        Side::Shut(c) => {
+            if c as usize >= store.len() {
+                return None;
+            }
+            match &store[c as usize] {
+                Node::TypeEgal(_, y) => Some(Side::Shut(*y)),
+                _ => None,
+            }
+        }
+        Side::Open(h) => {
+            if h as usize >= g.len() {
+                return None;
+            }
+            match &g[h as usize] {
+                GNode::GTypeOf(a) => Some(side(g, *a)),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The variable `id` is `v`, or what is no number. No where it is another number already.
+fn pin(out: &mut Vec<(u32, Option<u64>)>, id: u32, v: Option<u64>) -> bool {
+    let mut i: usize = 0;
+    while i < out.len() {
+        if out[i].0 == id {
+            let same = match out[i].1 {
+                Some(a) => match v {
+                    Some(b) => a == b,
+                    None => true,
+                },
+                None => true,
+            };
+            if v.is_none() {
+                out[i] = (id, None);
+            }
+            return same;
+        }
+        i += 1;
+    }
+    out.push((id, v));
+    true
+}
+
+/// What the variables of the term `h` must be for `x` to be under it, as far as numbers go: `out`. No where it surely isn't
+/// for any. `ups`: the variables with their upper bounds.
+fn align(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ups: &[(u32, u32)], x: Side, h: u32, out: &mut Vec<(u32, Option<u64>)>) -> bool {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return true;
+    }
+    if let Some((xs, t, n)) = pieces(&g[i]) {
+        let Some((ys, rest)) = elements(store, g, x) else { return true };
+        if rest.is_some() {
+            return true;
+        }
+        if ys.len() < xs.len() {
+            return false;
+        }
+        if let Some(id) = free_id(g, &n) {
+            if !pin(out, id, Some((ys.len() - xs.len()) as u64)) {
+                return false;
+            }
+        }
+        return align_list(f - 1, store, ds, g, ups, &ys, &xs, t, out);
+    }
+    match &g[i] {
+        GNode::Free(id) => {
+            for b in ups {
+                if b.0 == *id {
+                    return align(f - 1, store, ds, g, ups, x, b.1, out);
+                }
+            }
+            true
+        }
+        GNode::All(_, _, _, b) => align(f - 1, store, ds, g, ups, x, *b, out),
+        GNode::GTuple(xs) => match elements(store, g, x) {
+            Some((ys, None)) => (ys.len() == xs.len()) && align_list(f - 1, store, ds, g, ups, &ys, xs, h, out),
+            _ => true,
+        },
+        GNode::GVararg(xs, t) => match elements(store, g, x) {
+            Some((ys, None)) => (ys.len() >= xs.len()) && align_list(f - 1, store, ds, g, ups, &ys, xs, *t, out),
+            _ => true,
+        },
+        GNode::GTypeOf(a) => match object(store, g, x) {
+            Some(y) => align(f - 1, store, ds, g, ups, y, *a, out),
+            None => true,
+        },
+        GNode::App(w, xs) => align_args(f - 1, store, ds, g, ups, x, *w, xs, out),
+        GNode::GUnion(xs) => align_union(f - 1, store, ds, g, ups, x, xs, out),
+        _ => true,
+    }
+}
+
+/// `align` of each of `ys` with the one of `xs` at its place, and `t` past them.
+fn align_list(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ups: &[(u32, u32)], ys: &[Side], xs: &[u32], t: u32, out: &mut Vec<(u32, Option<u64>)>) -> bool {
+    let mut i: usize = 0;
+    while i < ys.len() {
+        let h = if i < xs.len() { xs[i] } else { t };
+        if !align(f, store, ds, g, ups, ys[i], h, out) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `align` of `x` with the type name `w` applied to `xs`.
+fn align_args(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ups: &[(u32, u32)], x: Side, w: u32, xs: &[GArg], out: &mut Vec<(u32, Option<u64>)>) -> bool {
+    match x {
+        Side::Shut(c) => {
+            if c as usize >= store.len() {
+                return true;
+            }
+            let Node::Nominal(d) = &store[c as usize] else { return true };
+            let Some(e) = ancestor_of(ds.len(), ds, w, *d) else { return true };
+            if e >= ds.len() {
+                return true;
+            }
+            let mut i: usize = 0;
+            while (i < xs.len()) & (i < ds[e].params.len()) {
+                if let GArg::GTy(a) = &xs[i] {
+                    let ok = match &ds[e].params[i] {
+                        Param::Ty(y) => match free_id(g, &xs[i]) {
+                            Some(id) => pin(out, id, None) && align(f, store, ds, g, ups, Side::Shut(*y), *a, out),
+                            None => align(f, store, ds, g, ups, Side::Shut(*y), *a, out),
+                        },
+                        Param::IntValue(v) => match free_id(g, &xs[i]) {
+                            Some(id) => pin(out, id, Some(*v)),
+                            None => true,
+                        },
+                        _ => match free_id(g, &xs[i]) {
+                            Some(id) => pin(out, id, None),
+                            None => true,
+                        },
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+            true
+        }
+        Side::Open(h) => {
+            if h as usize >= g.len() {
+                return true;
+            }
+            let GNode::App(v, ys) = &g[h as usize] else { return true };
+            if (*v != w) | (w == COUNTED) {
+                return true;
+            }
+            let mut i: usize = 0;
+            while (i < xs.len()) & (i < ys.len()) {
+                if let GArg::GTy(a) = &xs[i] {
+                    let ok = match &ys[i] {
+                        GArg::GTy(y) => match free_id(g, &xs[i]) {
+                            Some(id) => pin(out, id, None) && align(f, store, ds, g, ups, side(g, *y), *a, out),
+                            None => align(f, store, ds, g, ups, side(g, *y), *a, out),
+                        },
+                        GArg::GInt(v) => match free_id(g, &xs[i]) {
+                            Some(id) => pin(out, id, Some(*v)),
+                            None => true,
+                        },
+                        _ => true,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+            true
+        }
+    }
+}
+
+/// Whether the term `h` is a tuple (1), no tuple (0), or may hold one (2).
+fn tuple_like(store: &[Node], g: &[GNode], h: u32) -> usize {
+    let i = h as usize;
+    if i >= g.len() {
+        return 2;
+    }
+    match &g[i] {
+        GNode::GTuple(_) => 1,
+        GNode::GVararg(_, _) => 1,
+        GNode::App(w, _) => if *w == COUNTED { 1 } else { 0 },
+        GNode::GTypeOf(_) => 0,
+        GNode::Closed(c) => if *c as usize >= store.len() {
+            2
+        } else {
+            match &store[*c as usize] {
+                Node::Tuple(_) => 1,
+                Node::Vararg(_, _) => 1,
+                Node::Any => 2,
+                Node::Union(_) => 2,
+                _ => 0,
+            }
+        },
+        _ => 2,
+    }
+}
+
+fn copy_pins(xs: &[(u32, Option<u64>)]) -> Vec<(u32, Option<u64>)> {
+    let mut out: Vec<(u32, Option<u64>)> = Vec::new();
+    for x in xs {
+        out.push((x.0, x.1));
+    }
+    out
+}
+
+fn same_pins(xs: &[(u32, Option<u64>)], ys: &[(u32, Option<u64>)]) -> bool {
+    if xs.len() != ys.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if (xs[i].0 != ys[i].0) | (xs[i].1 != ys[i].1) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `align` of the tuple `x` with a union: what each of its tuples that `x` may be under says, where they agree.
+fn align_union(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], ups: &[(u32, u32)], x: Side, xs: &[u32], out: &mut Vec<(u32, Option<u64>)>) -> bool {
+    match elements(store, g, x) {
+        Some((_, None)) => {}
+        _ => return true,
+    }
+    for m in xs {
+        if tuple_like(store, g, *m) == 2 {
+            return true;
+        }
+    }
+    let mut first: Option<Vec<(u32, Option<u64>)>> = None;
+    let mut agree = true;
+    for m in xs {
+        if tuple_like(store, g, *m) == 1 {
+            let mut mine = copy_pins(out);
+            if align(f, store, ds, g, ups, x, *m, &mut mine) {
+                let same = match &first {
+                    Some(p) => Some(same_pins(p, &mine)),
+                    None => None,
+                };
+                match same {
+                    Some(ok) => agree = agree & ok,
+                    None => first = Some(mine),
+                }
+            }
+        }
+    }
+    match first {
+        Some(p) => {
+            if agree {
+                *out = p;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+// ---- The questions
+
+/// What a question comes to: no, nothing to ask, or another question.
+#[derive(Clone, Copy, Drop)]
+enum Way {
+    Out,
+    Lost,
+    Ask,
+}
+
+/// The variables that count a tuple's end in the term `h`, each once.
+fn counts(f: usize, g: &[GNode], h: u32, out: &mut Vec<u32>) {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return;
+    }
+    if let Some((_, _, n)) = pieces(&g[i]) {
+        if let Some(id) = free_id(g, &n) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    for x in &under(&g[i]) {
+        counts(f - 1, g, *x, out);
+    }
+}
+
+/// The binders `bs` and the body `b` with the variable `id` a number; its own binder goes.
+fn numbered(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, next: &mut u32, bs: &mut Vec<(Vec<u8>, u32, u32, u32)>, b: u32, id: u32, v: u64) -> Option<u32> {
+    let mut out: Vec<(Vec<u8>, u32, u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let (l, u, j) = (bs[i].1, bs[i].2, bs[i].3);
+        if j == id {
+            if !plain(store, g, l, u) {
+                return None;
+            }
+        } else {
+            let l2 = rewrite(g.len(), store, ds, g, How::Number(id, v), next, l)?;
+            let u2 = rewrite(g.len(), store, ds, g, How::Number(id, v), next, u)?;
+            out.push((bs[i].0.to_vec(), l2, u2, j));
+        }
+        i += 1;
+    }
+    let c = rewrite(g.len(), store, ds, g, How::Number(id, v), next, b)?;
+    *bs = out;
+    Some(c)
+}
+
+/// The question `x <: b` without counted tuples in `b` (`gc.resolved`): its signature, the number of each of `b`'s binders
+/// that is one (those go), and whether its yes is `b`'s.
+fn resolved(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], x: Side, b: u32) -> (Way, Vec<GNode>, u32, Vec<Option<u64>>, bool) {
+    let lost: Vec<Option<u64>> = Vec::new();
+    let (mut g2, b1) = match lifted(g, b) {
+        Some((g2, b2)) => (g2, b2),
+        None => (copy_store(g), b),
+    };
+    let mut ns: Vec<Option<u64>> = Vec::new();
+    let (way, b2, sure) = resolve_in(store, ds, &mut g2, x, b1, &mut ns);
+    match way {
+        Way::Ask => (way, g2, b2, ns, sure),
+        _ => (way, g2, b, lost, false),
+    }
+}
+
+fn resolve_in(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, x: Side, b: u32, ns: &mut Vec<Option<u64>>) -> (Way, u32, bool) {
+    let mut next: u32 = 1000000;
+    let Some((mut bs, body)) = open_run(g, b, &mut next) else { return (Way::Lost, b, false) };
+    let Some(mut body) = rewrite(g.len(), store, ds, g, How::Exact, &mut next, body) else { return (Way::Lost, b, false) };
+    let mut ups: Vec<(u32, u32)> = Vec::new();
+    for v in &bs {
+        ups.push((v.3, v.2));
+        ns.push(None);
+    }
+    let mut pins: Vec<(u32, Option<u64>)> = Vec::new();
+    if !align(g.len(), store, ds, g, &ups, x, body, &mut pins) {
+        return (Way::Out, b, false);
+    }
+    let mut ids: Vec<u32> = Vec::new();
+    counts(g.len(), g, body, &mut ids);
+    for v in &ups {
+        counts(g.len(), g, v.1, &mut ids);
+    }
+    let mut sure = true;
+    for id in &ids {
+        let mut known: Option<u64> = None;
+        for p in &pins {
+            if p.0 == *id {
+                known = p.1;
+            }
+        }
+        // A binder inside the body: the rewriting leaves none of those open.
+        let mut at: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < ups.len() {
+            if ups[i].0 == *id {
+                at = Some(i);
+            }
+            i += 1;
+        }
+        let Some(at) = at else { return (Way::Lost, b, false) };
+        match known {
+            Some(v) => {
+                let Some(c) = numbered(store, ds, g, &mut next, &mut bs, body, *id, v) else { return (Way::Lost, b, false) };
+                body = c;
+                if at < ns.len() {
+                    ns[at] = Some(v);
+                }
+            }
+            None => {
+                let mut all = uses(g.len(), g, body, *id, 0);
+                let mut open = true;
+                for v in &bs {
+                    all.0 += uses(g.len(), g, v.1, *id, 2).0 + uses(g.len(), g, v.2, *id, 2).0;
+                    if v.3 == *id {
+                        open = plain(store, g, v.1, v.2);
+                    }
+                }
+                if (all == (1, 1)) & open {
+                    let Some(c) = rewrite(g.len(), store, ds, g, How::Loose(*id), &mut next, body) else { return (Way::Lost, b, false) };
+                    body = c;
+                } else {
+                    sure = false;
+                }
+            }
+        }
+    }
+    let mut left = counted(g, body);
+    for v in &bs {
+        left = left | counted(g, v.1) | counted(g, v.2);
+    }
+    if left {
+        sure = false;
+        let Some(c) = rewrite(g.len(), store, ds, g, How::Wider, &mut next, body) else { return (Way::Lost, b, false) };
+        body = c;
+        let mut wide: Vec<(Vec<u8>, u32, u32, u32)> = Vec::new();
+        for v in &bs {
+            let l = if counted(g, v.1) { bottom(store, g) } else { Some(v.1) };
+            let u = rewrite(g.len(), store, ds, g, How::Wider, &mut next, v.2);
+            let Some(l) = l else { return (Way::Lost, b, false) };
+            let Some(u) = u else { return (Way::Lost, b, false) };
+            wide.push((v.0.to_vec(), l, u, v.3));
+        }
+        bs = wide;
+    }
+    match close_run(g, &bs, body) {
+        Some(c) => (Way::Ask, c, sure),
+        None => (Way::Lost, b, false),
+    }
+}
+
+/// The verdict `v` of a question that is as wide as the one meant, or, not `sure`, wider; without its values.
+fn answer(v: Verdict, sure: bool) -> Verdict {
+    match v {
+        Verdict::Yes(_) => if sure { Verdict::Yes(Vec::new()) } else { Verdict::GaveUp },
+        v => v,
+    }
+}
+
+/// `sr.sub_closed` where `b` has a counted tuple (`gc.sub_closed`).
+pub fn sub_closed_counted(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict {
+    if !no_free(g, b) {
+        return Verdict::GaveUp;
+    }
+    let (way, g2, b2, _, sure) = resolved(store, ds, g, Side::Shut(c), b);
+    match way {
+        Way::Out => Verdict::No,
+        Way::Lost => Verdict::GaveUp,
+        Way::Ask => answer(sub_closed_plain(store, ds, &g2, c, b2), sure),
+    }
+}
+
+/// `sr.static_slots` where `b` has a counted tuple (`gc.static_slots`): a number is the declaration that stands for it,
+/// where there is one (`counts_of` says which there must be).
+pub fn static_slots_counted(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Vec<Option<u32>> {
+    let mut out: Vec<Option<u32>> = Vec::new();
+    if !no_free(g, b) {
+        return out;
+    }
+    let (way, g2, b2, ns, _) = resolved(store, ds, g, Side::Shut(c), b);
+    if let Way::Ask = way {
+        let rest = static_slots_plain(store, ds, &g2, c, b2);
+        let n = run_len(g.len(), g, b);
+        let mut i: usize = 0;
+        let mut k: usize = 0;
+        while (i < n) & (i < ns.len()) {
+            match ns[i] {
+                Some(v) => out.push(box_of(store, ds, v)),
+                None => {
+                    out.push(if k < rest.len() { rest[k] } else { None });
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The closed type of the declaration that stands for the number `v`.
+fn box_of(store: &[Node], ds: &[Decl], v: u64) -> Option<u32> {
+    let d = value_decl(store, ds, &GArg::GInt(v))?;
+    let h = find(store, &Node::Nominal(d))?;
+    if h < 4294967296 { Some(h as u32) } else { None }
+}
+
+/// The numbers that the binders of `b` are at `c` (`gc.counts_of`).
+pub fn counts_of(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec::new();
+    if !counted(g, b) || !no_free(g, b) {
+        return out;
+    }
+    let (_, _, _, ns, _) = resolved(store, ds, g, Side::Shut(c), b);
+    for n in &ns {
+        if let Some(v) = n {
+            out.push(Param::IntValue(*v));
+        }
+    }
+    out
+}
+
+/// How many lengths of a counted tuple on the left are tried: one that the right side lacks is a no.
+const LENGTHS: u64 = 4;
+
+/// `sr.sub_open` where a side has a counted tuple (`gc.sub_open`).
+pub fn sub_open_counted(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict {
+    if !no_free(g, a) | !no_free(g, b) {
+        return Verdict::GaveUp;
+    }
+    let (g1, a1, b1, ok) = exact(store, ds, g, a, b);
+    if !ok {
+        return Verdict::GaveUp;
+    }
+    if !counted(&g1, a1) {
+        return sub_open_right(store, ds, &g1, a1, b1);
+    }
+    // Wider on the left than it is: its yes holds.
+    let mut next: u32 = 1000000;
+    let mut g2 = copy_store(&g1);
+    if let Some(a2) = rewrite(g2.len(), store, ds, &mut g2, How::Wider, &mut next, a1) {
+        if let Verdict::Yes(_) = sub_open_right(store, ds, &g2, a2, b1) {
+            return Verdict::Yes(Vec::new());
+        }
+    }
+    let mut each_yes = true;
+    let mut k: u64 = 0;
+    while k < LENGTHS {
+        let mut g3 = copy_store(&g1);
+        match at_length(store, ds, &mut g3, a1, k) {
+            Some(a3) => match sub_open_right(store, ds, &g3, a3, b1) {
+                Verdict::No => return Verdict::No,
+                Verdict::GaveUp => each_yes = false,
+                Verdict::Yes(_) => {}
+            },
+            None => each_yes = false,
+        }
+        k += 1;
+    }
+    if !each_yes {
+        return Verdict::GaveUp;
+    }
+    // The count as an element of its own: then the same on both sides is what is asked of it.
+    let mut g4 = copy_store(&g1);
+    match spelled(g4.len(), &mut g4, a1) {
+        Some(a4) => match spelled(g4.len(), &mut g4, b1) {
+            Some(b4) => match sub_open_cut(store, ds, &g4, a4, b4) {
+                Verdict::Yes(_) => Verdict::Yes(Vec::new()),
+                _ => Verdict::GaveUp,
+            },
+            None => Verdict::GaveUp,
+        },
+        None => Verdict::GaveUp,
+    }
+}
+
+/// Both terms with each binder gone that only counts one tuple's end (`gc.exact`), and whether that could be done.
+pub fn exact(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> (Vec<GNode>, u32, u32, bool) {
+    let mut g2 = copy_store(g);
+    let mut next: u32 = 1000000;
+    if let Some(a2) = rewrite(g2.len(), store, ds, &mut g2, How::Exact, &mut next, a) {
+        if let Some(b2) = rewrite(g2.len(), store, ds, &mut g2, How::Exact, &mut next, b) {
+            return (g2, a2, b2, true);
+        }
+    }
+    (g2, a, b, false)
+}
+
+/// `a <: b` for an `a` without a counted tuple.
+fn sub_open_right(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict {
+    if !counted(g, b) {
+        return answer(sub_open_cut(store, ds, g, a, b), true);
+    }
+    let mut g2 = copy_store(g);
+    let mut next: u32 = 2000000;
+    let Some((_, body)) = open_run(&mut g2, a, &mut next) else { return Verdict::GaveUp };
+    let x = side(&g2, body);
+    let (way, g3, b2, _, sure) = resolved(store, ds, &g2, x, b);
+    match way {
+        Way::Out => Verdict::No,
+        Way::Lost => Verdict::GaveUp,
+        Way::Ask => answer(sub_open_cut(store, ds, &g3, a, b2), sure),
+    }
+}
+
+/// The term `h` with every count the number `k`, its binders gone.
+fn at_length(store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>, h: u32, k: u64) -> Option<u32> {
+    let mut next: u32 = 1000000;
+    let h = match lifted(g, h) {
+        Some((g2, h2)) => {
+            *g = g2;
+            h2
+        }
+        None => h,
+    };
+    let (mut bs, mut body) = open_run(g, h, &mut next)?;
+    let mut ids: Vec<u32> = Vec::new();
+    counts(g.len(), g, body, &mut ids);
+    for v in &bs {
+        counts(g.len(), g, v.2, &mut ids);
+    }
+    for id in &ids {
+        body = numbered(store, ds, g, &mut next, &mut bs, body, *id, k)?;
+    }
+    let out = close_run(g, &bs, body)?;
+    if counted(g, out) { None } else { Some(out) }
+}
+
+/// The term `h` with each counted tuple one of its elements before, `T` twice and `Val{N}`.
+fn spelled(f: usize, g: &mut Vec<GNode>, h: u32) -> Option<u32> {
+    if !counted(g, h) {
+        return Some(h);
+    }
+    if f == 0 {
+        return None;
+    }
+    let n = copy_node(&g[h as usize]);
+    if let Some((xs, t, k)) = pieces(&n) {
+        let mut ys = spelled_list(f - 1, g, &xs)?;
+        let s = spelled(f - 1, g, t)?;
+        ys.push(s);
+        ys.push(s);
+        let mut one: Vec<GArg> = Vec::new();
+        one.push(k);
+        ys.push(put_g(g, GNode::App(TYPENAME_VAL, one))?);
+        return put_g(g, GNode::GTuple(ys));
+    }
+    match n {
+        GNode::App(w, xs) => {
+            let mut ys: Vec<GArg> = Vec::new();
+            for x in &xs {
+                match x {
+                    GArg::GTy(a) => ys.push(GArg::GTy(spelled(f - 1, g, *a)?)),
+                    x => ys.push(copy_arg(x)),
+                }
+            }
+            put_g(g, GNode::App(w, ys))
+        }
+        GNode::All(x, l, u, b) => {
+            let l2 = spelled(f - 1, g, l)?;
+            let u2 = spelled(f - 1, g, u)?;
+            let b2 = spelled(f - 1, g, b)?;
+            put_g(g, GNode::All(x, l2, u2, b2))
+        }
+        GNode::GTypeOf(a) => {
+            let b = spelled(f - 1, g, a)?;
+            put_g(g, GNode::GTypeOf(b))
+        }
+        GNode::GUnion(xs) => {
+            let ys = spelled_list(f - 1, g, &xs)?;
+            put_g(g, GNode::GUnion(ys))
+        }
+        GNode::GTuple(xs) => {
+            let ys = spelled_list(f - 1, g, &xs)?;
+            put_g(g, GNode::GTuple(ys))
+        }
+        GNode::GVararg(xs, t) => {
+            let ys = spelled_list(f - 1, g, &xs)?;
+            let s = spelled(f - 1, g, t)?;
+            put_g(g, GNode::GVararg(ys, s))
+        }
+        _ => None,
+    }
+}
+
+fn spelled_list(f: usize, g: &mut Vec<GNode>, xs: &[u32]) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    for x in xs {
+        out.push(spelled(f, g, *x)?);
+    }
+    Some(out)
+}
+
+// ---- A value as a binder's
+
+/// Whether the outermost binder but `i` of `h` is only ever an argument of a type name or a count, so that it may be a
+/// value (`gc.value_binder`).
+pub fn value_binder(g: &[GNode], h: u32, i: usize) -> bool {
+    let mut at = h;
+    let mut k: usize = 0;
+    let mut f = g.len();
+    while f > 0 {
+        f -= 1;
+        if at as usize >= g.len() {
+            return false;
+        }
+        let GNode::All(_, _, _, b) = &g[at as usize] else { return false };
+        if k == i {
+            return value_at(g.len(), g, *b, 0);
+        }
+        at = *b;
+        k += 1;
+    }
+    false
+}
+
+/// Whether the binder `k` levels out is no type in the term `h`.
+fn value_at(f: usize, g: &[GNode], h: u32, k: u32) -> bool {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return false;
+    }
+    match &g[i] {
+        GNode::BVar(j) => *j != k,
+        GNode::All(_, l, u, b) => value_at(f - 1, g, *l, k) && value_at(f - 1, g, *u, k) && value_at(f - 1, g, *b, k + 1),
+        GNode::App(w, xs) => {
+            let mut j: usize = 0;
+            for x in xs {
+                let direct = (*w != COUNTED) | (j + 1 == xs.len());
+                if let GArg::GTy(a) = x {
+                    let it = (*a as usize) < g.len() && is_bvar(&g[*a as usize], k);
+                    if !(it & direct) && !value_at(f - 1, g, *a, k) {
+                        return false;
+                    }
+                }
+                j += 1;
+            }
+            true
+        }
+        n => {
+            for x in &under(n) {
+                if !value_at(f - 1, g, *x, k) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn is_bvar(n: &GNode, k: u32) -> bool {
+    match n {
+        GNode::BVar(j) => *j == k,
+        _ => false,
+    }
+}
+
+/// Whether the walk over two signatures can take a counted tuple as one of any length (`gc.walkable`). Julia's
+/// (`tuple_morespecific`, `args_morespecific_fix1`) treats the two alike but where a tuple beside it has elements of
+/// its own, where the count is the signature's own, and where a type stands at a count's place as `Any`. So below the
+/// signature each tuple has one element type, a counted one stands where no argument of a type is, and no type is
+/// applied to `Any`.
+fn walkable(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], h: u32, top: bool, arg: bool) -> bool {
+    let i = h as usize;
+    if (f == 0) | (i >= g.len()) {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(c) => if arg && any_node(store, *c) { false } else { walkable_closed(store.len() + 1, store, ds, *c, top) },
+        GNode::App(w, _) => {
+            if *w == COUNTED {
+                return !top && !arg && match pieces(&g[i]) {
+                    Some((xs, t, _)) => (xs.len() == 0) && walkable(f - 1, store, ds, g, t, false, false),
+                    None => false,
+                };
+            }
+            walkable_all(f - 1, store, ds, g, &under(&g[i]), true)
+        }
+        GNode::GTypeOf(_) => walkable_all(f - 1, store, ds, g, &under(&g[i]), true),
+        GNode::All(_, l, u, b) => walkable(f - 1, store, ds, g, *l, false, false)
+            && walkable(f - 1, store, ds, g, *u, false, false)
+            && walkable(f - 1, store, ds, g, *b, top, arg),
+        GNode::GTuple(xs) => (top || alike(xs)) && walkable_all(f - 1, store, ds, g, xs, arg),
+        GNode::GVararg(_, _) => {
+            let xs = under(&g[i]);
+            (top || alike(&xs)) && walkable_all(f - 1, store, ds, g, &xs, arg)
+        }
+        _ => walkable_all(f - 1, store, ds, g, &under(&g[i]), arg),
+    }
+}
+
+fn walkable_all(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], arg: bool) -> bool {
+    for x in xs {
+        if !walkable(f, store, ds, g, *x, false, arg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn any_node(store: &[Node], c: u32) -> bool {
+    match store.get(c as usize) {
+        Some(Node::Any) => true,
+        _ => false,
+    }
+}
+
+/// `walkable` of a type without variables.
+fn walkable_closed(f: usize, store: &[Node], ds: &[Decl], c: u32, top: bool) -> bool {
+    if f == 0 {
+        return false;
+    }
+    let xs: Vec<u32> = match store.get(c as usize) {
+        None => return false,
+        Some(Node::Nominal(d)) => match ds.get(*d as usize) {
+            None => return false,
+            Some(d) => {
+                let mut out: Vec<u32> = Vec::new();
+                for p in &d.params {
+                    if let Param::Ty(x) = p {
+                        if any_node(store, *x) {
+                            return false;
+                        }
+                        out.push(*x);
+                    }
+                }
+                out
+            }
+        },
+        Some(Node::Union(xs)) => xs.to_vec(),
+        Some(Node::Tuple(xs)) => {
+            if !top && !alike(xs) {
+                return false;
+            }
+            xs.to_vec()
+        }
+        Some(Node::Vararg(xs, t)) => {
+            let mut ys = xs.to_vec();
+            ys.push(*t);
+            if !top && !alike(&ys) {
+                return false;
+            }
+            ys
+        }
+        _ => return true,
+    };
+    for x in &xs {
+        if !walkable_closed(f - 1, store, ds, *x, false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the handles are all one.
+fn alike(xs: &[u32]) -> bool {
+    for x in xs {
+        if *x != xs[0] {
+            return false;
+        }
+    }
+    true
+}
+
+/// `sgs.more_specific_open` where a side still has a counted tuple (`gc.more_specific`): first the two subtype
+/// questions, as Julia's `jl_type_morespecific` does, then its walk with the counts gone, where that is the same.
+pub fn more_specific_counted(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Option<bool> {
+    match sub_open_counted(store, ds, g, b, a) {
+        Verdict::Yes(_) => return Some(false),
+        Verdict::GaveUp => return None,
+        Verdict::No => {}
+    }
+    let sure = match sub_open_counted(store, ds, g, a, b) {
+        Verdict::Yes(_) => return Some(true),
+        Verdict::GaveUp => false,
+        Verdict::No => true,
+    };
+    if !walkable(g.len(), store, ds, g, a, true, false) || !walkable(g.len(), store, ds, g, b, true, false) {
+        return None;
+    }
+    let mut next: u32 = 1000000;
+    let mut g2 = copy_store(g);
+    let a2 = rewrite(g2.len(), store, ds, &mut g2, How::Wider, &mut next, a)?;
+    let b2 = rewrite(g2.len(), store, ds, &mut g2, How::Wider, &mut next, b)?;
+    match od_s(OD_FUEL, store, ds, &g2, &crate::gspecific::Side::OnG(a2), &crate::gspecific::Side::OnG(b2)) {
+        Some(true) => return Some(false),
+        Some(false) => {}
+        None => return None,
+    }
+    match ms_run(store, ds, &g2, a2, b2) {
+        Some(true) => Some(true),
+        Some(false) => if sure { Some(false) } else { None },
+        None => None,
+    }
+}
+
+/// `a` with its tuples of any length cut to ones that decide `a <: b` (`gc.cut`): where a tuple of any length stands in
+/// `b`, with two more of the last type than that has places before its own. What holds of it holds of any other length,
+/// as each more asks the same again; and where `a`'s can be shorter than `b`'s has places, one that is. Not where the last
+/// type is a union, whose members each stand alone.
+pub fn cut(store: &mut Vec<Node>, g: &[GNode], a: u32, b: u32) -> Option<(Vec<GNode>, u32)> {
+    let mut g2 = copy_store(g);
+    let h = cut_at(g.len(), store, &mut g2, a, b)?;
+    if h == a { None } else { Some((g2, h)) }
+}
+
+/// The body below the binders of `h`.
+fn body_at(g: &[GNode], h: u32) -> u32 {
+    let mut at = h;
+    let mut k: usize = 0;
+    while k < g.len() {
+        match g.get(at as usize) {
+            Some(GNode::All(_, _, _, b)) => at = *b,
+            _ => return at,
+        }
+        k += 1;
+    }
+    at
+}
+
+/// The elements of the tuple `h`, and the type of any more, as open terms.
+fn row(store: &[Node], g: &mut Vec<GNode>, h: u32) -> Option<(Vec<u32>, Option<u32>)> {
+    let (ys, t) = match g.get(h as usize) {
+        Some(GNode::GTuple(xs)) => return Some((xs.to_vec(), None)),
+        Some(GNode::GVararg(xs, t)) => return Some((xs.to_vec(), Some(*t))),
+        Some(GNode::Closed(c)) => match store.get(*c as usize) {
+            Some(Node::Tuple(ys)) => (ys.to_vec(), None),
+            Some(Node::Vararg(ys, s)) => (ys.to_vec(), Some(*s)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut out: Vec<u32> = Vec::new();
+    for y in &ys {
+        out.push(put_g(g, GNode::Closed(*y))?);
+    }
+    match t {
+        Some(t) => {
+            let u = put_g(g, GNode::Closed(t))?;
+            Some((out, Some(u)))
+        }
+        None => Some((out, None)),
+    }
+}
+
+/// `cut` of the term `h` beside `b`: `h` itself where nothing is to be cut.
+fn cut_at(f: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>, h: u32, b: u32) -> Option<u32> {
+    if (f == 0) | (h as usize >= g.len()) {
+        return None;
+    }
+    if let GNode::All(x, l, u, c) = copy_node(&g[h as usize]) {
+        let c2 = cut_at(f - 1, store, g, c, b)?;
+        return if c2 == c { Some(h) } else { put_g(g, GNode::All(x, l, u, c2)) };
+    }
+    let b2 = body_at(g, b);
+    let Some((ys, s)) = row(store, g, b2) else { return Some(h) };
+    let Some((xs, t)) = row(store, g, h) else { return Some(h) };
+    let mut changed = false;
+    let mut zs: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let beside = if i < ys.len() { Some(ys[i]) } else { s };
+        let z = match beside {
+            Some(y) => cut_at(f - 1, store, g, xs[i], y)?,
+            None => xs[i],
+        };
+        changed = changed || (z != xs[i]);
+        zs.push(z);
+        i += 1;
+    }
+    let t2 = match t {
+        Some(t) => if s.is_some() && single(store, g, t) {
+            if ys.len() <= zs.len() {
+                zs.push(t);
+                zs.push(t);
+            }
+            changed = true;
+            None
+        } else {
+            Some(t)
+        },
+        None => None,
+    };
+    if changed { tuple(store, g, &zs, t2) } else { Some(h) }
+}
+
+/// Whether the term is one type, not a union of some or a tuple.
+fn single(store: &[Node], g: &[GNode], t: u32) -> bool {
+    match g.get(t as usize) {
+        Some(GNode::App(w, _)) => *w != COUNTED,
+        Some(GNode::BVar(_)) => true,
+        Some(GNode::Closed(c)) => match store.get(*c as usize) {
+            Some(Node::Nominal(_)) => true,
+            Some(Node::Any) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Two rows of elements written out, `a`'s and `b`'s (`gc.Rows`): whether a tuple inside was, whether one can't be below
+/// its other, and whether a last type stands for fewer than two elements, where a variable may be any type again.
+#[derive(Drop)]
+struct Rows {
+    a: Vec<u32>,
+    b: Vec<u32>,
+    inside: bool,
+    apart: bool,
+    thin: bool,
+}
+
+/// What `a <: b` is with the tuples inside them written out (`gc.flat`).
+pub enum Flat {
+    Same,
+    Apart,
+    /// The store, `a` and `b`, and whether a yes of theirs is one of `a <: b`.
+    Out(Vec<GNode>, u32, u32, bool),
+}
+
+/// `Tuple{Tuple{A, B}, C} <: Tuple{Tuple{X, Y}, Z}` as `Tuple{A, B, C} <: Tuple{X, Y, Z}`, the variables of a signature
+/// being the whole's (`gc.flat`): the searches compare the elements of one tuple.
+pub fn flat(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Flat {
+    let (mut g2, b) = match lifted(g, b) {
+        Some(x) => x,
+        None => (copy_store(g), b),
+    };
+    let mut r = Rows { a: Vec::new(), b: Vec::new(), inside: false, apart: false, thin: false };
+    let (top, under) = (body_at(&g2, a), body_at(&g2, b));
+    if !beside(g2.len(), store, &mut g2, &mut r, top, under) {
+        return Flat::Same;
+    }
+    if r.apart {
+        return Flat::Apart;
+    }
+    if !r.inside {
+        return Flat::Same;
+    }
+    let mut sure = true;
+    if r.thin {
+        for x in &r.a {
+            sure = sure && concrete_g(store, ds, &g2, *x);
+        }
+    }
+    let Some(x) = tuple(store, &mut g2, &r.a, None) else { return Flat::Same };
+    let Some(y) = tuple(store, &mut g2, &r.b, None) else { return Flat::Same };
+    let f = g2.len();
+    let Some(a2) = bodied(f, &mut g2, a, x) else { return Flat::Same };
+    let Some(b2) = bodied(f, &mut g2, b, y) else { return Flat::Same };
+    Flat::Out(g2, a2, b2, sure)
+}
+
+/// The elements of `x` and of `y` added to the rows, where both are tuples and `x`'s length is known; whether they were.
+fn beside(f: usize, store: &[Node], g: &mut Vec<GNode>, r: &mut Rows, x: u32, y: u32) -> bool {
+    if (f == 0) | closed_id(g, y).is_some() {
+        return false;
+    }
+    let Some((ys, s)) = row(store, g, y) else { return false };
+    let Some((xs, None)) = row(store, g, x) else { return false };
+    if xs.len() < ys.len() {
+        r.apart = true;
+        return true;
+    }
+    if xs.len() > ys.len() && s.is_none() {
+        r.apart = true;
+        return true;
+    }
+    if s.is_some() && xs.len() < ys.len() + 2 {
+        r.thin = true;
+    }
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let z = if i < ys.len() { ys[i] } else { s.unwrap_or(0) };
+        if beside(f - 1, store, g, r, xs[i], z) {
+            r.inside = true;
+        } else {
+            r.a.push(xs[i]);
+            r.b.push(z);
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `h` with `b` below its binders.
+fn bodied(f: usize, g: &mut Vec<GNode>, h: u32, b: u32) -> Option<u32> {
+    if f == 0 {
+        return None;
+    }
+    match copy_node(g.get(h as usize)?) {
+        GNode::All(x, l, u, c) => {
+            let d = bodied(f - 1, g, c, b)?;
+            put_g(g, GNode::All(x, l, u, d))
+        }
+        _ => Some(b),
+    }
+}
