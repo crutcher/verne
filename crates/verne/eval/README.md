@@ -282,6 +282,8 @@ vararg one.
 |---|---|
 | `entered-int` | **A call that enters a method whose parameter `i` is declared `Int64` has an `int` in that slot.** Premises: the callee and the arguments are valid (`Valid`'s `fits_l`), and `CallOk`, `IntColumn`. |
 | `CallOk`, `IntColumn` | The call's store is well formed and has the types among the arguments, and nothing is below `Int64`; the chosen entry's signature has `Int64` at place `i`. |
+| `entered-valid` (`ValidEnter`) | **The same from any valid machine** (`ValidM`, which every step of a program keeps), with no premise on the store or the table: `IntColumn` alone, for the entry that dispatch chose. |
+| `leaf-own` (`ValidEnter`) | Nothing is below a primitive builtin type in a table that has the rows (`Rows`), so along every run. |
 | `chosen-int`, `frame-int` | Its two halves: from dispatch's answer to the argument, and from there to the frame. |
 | `int-form`, `bool-form` | A valid value of declaration `Int64` is an `int`, one of `Bool` a `bool`. |
 | `start-leaf` | Nothing is below `Int64` in the table every process starts with. |
