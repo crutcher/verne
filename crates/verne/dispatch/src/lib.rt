@@ -19,8 +19,8 @@ use types::gstore::{copy_store, put_g, GArg, GNode};
 use types::meet::copy_node;
 use types::subtype::bound;
 use types::specific::more_specific;
-use types::builtins::ANYTYPE;
-use types::{nominal_le, well_formed, Decl, Node};
+use types::builtins::{ANYTYPE, UNIONALL};
+use types::{find, nominal_le, well_formed, Decl, Node};
 
 ghost { from native.List use length, get_elem?, drop, take };
 ghost { from Prim.Native.Nat use ◌^◌ };
@@ -231,18 +231,93 @@ fn g_of(g: &mut Vec<GNode>, s: &TyRef) -> Option<u32>
     }
 }
 
-/// Two signatures at handles `x` and `y` of the open store (`specs.open_beats`): the same handle (the
-/// store is interned, so the same signature: a method redefined, as `Q(x::T) where T` after the default
-/// constructor of that shape, #1703) or type-equal, `later`; else `gspecific::more_specific_g`; `None` where
-/// either gives up. Each question on a copy of the store.
-fn open_beats(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: u32) -> Option<bool>
+/// Whether the element at handle `e` is `Type{Q}` of a `UnionAll` of its own (`specs.own_type`).
+fn own_type(g: &[GNode], e: u32) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ specs.own_type g.now (get_elem? g.now e) }
+{
+    let i = e as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::GTypeOf(a) => is_all(g, *a) && types::gstore::scoped(g, *a, 0) && types::gstore::no_free(g, *a),
+        _ => false,
+    }
+}
+
+/// The two signatures with the element at `p` replaced by `k` in both (`specs.level_at`).
+fn level_at(p: usize, k: u32, x: u32, y: u32, g: &[GNode]) -> Option<(Vec<GNode>, u32, u32)>
+    ensures { result ≡ specs.level_at p k x y g.now }
+{
+    let mut g2 = copy_store(g);
+    let f = g.len();
+    let Some(x2) = rekey(f, &mut g2, x, p, k) else {
+        return None
+    };
+    let Some(y2) = rekey(f, &mut g2, y, p, k) else {
+        return None
+    };
+    Some((g2, x2, y2))
+}
+
+/// The two signatures with each `Type{Q}` that both hold at one position, from `p` on, replaced by `k` in
+/// both (`specs.level`).
+fn level(f: usize, p: usize, k: u32, g: Vec<GNode>, x: u32, y: u32) -> Option<(Vec<GNode>, u32, u32)>
+    requires { p + f < 2 ^ 32 }
+    ensures { result ≡ specs.level f p k (g.now, x, y) }
+{
+    if f == 0 {
+        return Some((g, x, y));
+    }
+    let Some(d) = elem_of(g.len(), &g, p, x) else {
+        return Some((g, x, y))
+    };
+    let Some(e) = elem_of(g.len(), &g, p, y) else {
+        return Some((g, x, y))
+    };
+    if g.len() >= 4294967296 {
+        return None;
+    }
+    if (d == e) && own_type(&g, d) {
+        return match level_at(p, k, x, y, &g) {
+            Some((g2, x2, y2)) => level(f - 1, p + 1, k, g2, x2, y2),
+            None => None,
+        };
+    }
+    level(f - 1, p + 1, k, g, x, y)
+}
+
+/// The answer where `<:` gives up on `Type{Q}` itself (`specs.open_level`): an element that both signatures
+/// hold at one position decides nothing between them, and is read as the kind `UnionAll` in both.
+fn open_level(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: u32) -> Option<bool>
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
-    ensures { result ≡ specs.open_beats store.now ds.now g.now later x y }
+    ensures { result ≡ specs.open_level store.now ds.now g.now later x y }
 {
-    if x == y {
-        return Some(later);
+    let Some(c) = find(store, &Node::Nominal(UNIONALL)) else {
+        return None
+    };
+    if (c >= 4294967296) | (g.len() >= 4294967000) {
+        return None;
     }
+    let mut g2 = copy_store(g);
+    let Some(k) = put_g(&mut g2, GNode::Closed(c as u32)) else {
+        return None
+    };
+    match level(16, 0, k, g2, x, y) {
+        Some((g3, x3, y3)) => if x3 == x { None } else { open_apart(store, ds, &g3, later, x3, y3) },
+        None => None,
+    }
+}
+
+/// Two different signatures at handles `x` and `y` of the open store (`specs.open_apart`): type-equal, `later`; else
+/// `gspecific::more_specific_g`; `None` where either gives up. Each question on a copy of the store.
+fn open_apart(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: u32) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.open_apart store.now ds.now g.now later x y }
+{
     let mut s1 = copy_nodes(store);
     let a = sub3(sub_open(&mut s1, ds, g, x, y));
     let mut s2 = copy_nodes(store);
@@ -258,6 +333,24 @@ fn open_beats(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: 
             }
         }
         None => None,
+    }
+}
+
+/// Two signatures at handles `x` and `y` of the open store (`specs.open_beats`): the same handle (the
+/// store is interned, so the same signature: a method redefined, as `Q(x::T) where T` after the default
+/// constructor of that shape, #1703) or type-equal, `later`; else `gspecific::more_specific_g`. Where either
+/// gives up, `open_level`'s answer.
+fn open_beats(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: u32) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.open_beats store.now ds.now g.now later x y }
+{
+    if x == y {
+        return Some(later);
+    }
+    match open_apart(store, ds, g, later, x, y) {
+        Some(b) => Some(b),
+        None => open_level(store, ds, g, later, x, y),
     }
 }
 
