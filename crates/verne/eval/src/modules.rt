@@ -220,16 +220,32 @@ fn in_module(s: &[u8], o: Outcome) -> Outcome
 
 // ---- What a module sees through `using` (#2354, layer 2)
 
-/// What user module `m` offers module `c` for `n` (`md.offer`): 0 nothing, 1 its own binding, 2 an export it
-/// binds nothing for, 3 an import from Main whose binding the search cannot compare.
-fn offer(n: &[u8], c: u32, m: &UserModule) -> u8
-    ensures { result ≡ md.offer n.now c m.now }
+/// Whether module `c` uses `m` and `m` exports `n` (`md.shows`).
+fn shows(n: &[u8], c: u32, m: &UserModule) -> bool
+    ensures { result ≡ md.shows n.now c m.now }
 {
-    if has_index(c, &m.space.users) && public_flag(n, &m.space.publics) == 2 {
-        match find(&m.globals, n) {
-            Some(BindingKind::Imported(j, _, _, _)) => if j == 0 { 3 } else { 1 },
+    has_index(c, &m.space.users) && public_flag(n, &m.space.publics) == 2
+}
+
+/// Whether an import of module `j` reads neither Base, Core nor one of the `t` user modules (`md.off_table`).
+fn off_table(t: usize, j: u32) -> bool
+    ensures { result ≡ md.off_table t j }
+{
+    j == 0 || (j >= 3 && (j - 3) as usize >= t)
+}
+
+/// What user module `m`, one of `t`, offers module `c` for `n` at version `l` (`md.offer`, #3824): 0 nothing,
+/// 1 its own binding, 2 an export it binds nothing for, 3 an import from Main whose binding the search cannot
+/// compare, 4 a binding that rc2 backdates to `l`.
+fn offer(l: Option<(u64, u64)>, t: usize, n: &[u8], c: u32, m: &UserModule) -> u8
+    ensures { result ≡ md.offer l t n.now c m.now }
+{
+    if shows(n, c, m) {
+        let f = look_of(l, n, &m.globals);
+        match seen_kind(&f) {
+            Some(BindingKind::Imported(j, _, _, _)) => if off_table(t, j) { 3 } else { 1 },
             Some(_) => 1,
-            None => 2,
+            None => if backdated(&f) { 4 } else { 2 },
         }
     } else {
         0
@@ -246,12 +262,12 @@ fn import_target(k: &BindingKind) -> Option<(u32, Vec<u8>)>
     }
 }
 
-/// The source of the binding a module offers. An explicit import already points to its source.
-fn offer_source(n: &[u8], us: &[UserModule], j: usize) -> Option<(u32, Vec<u8>)>
-    ensures { result ≡ md.offer_source n.now us.now j }
+/// The source of the binding a module offers at version `l`. An explicit import already points to its source.
+fn offer_source(l: Option<(u64, u64)>, n: &[u8], us: &[UserModule], j: usize) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ md.offer_source l n.now us.now j }
 {
     if j < (crate::process::TOPLEVEL as usize) - 3 && j < us.len() {
-        if let Some(k) = find(&us[j].globals, n) {
+        if let Some(k) = seen_kind(&look_of(l, n, &us[j].globals)) {
             return match import_target(&k) {
                 Some(t) => Some(t),
                 None => Some(((j + 3) as u32, copy(n))),
@@ -261,9 +277,9 @@ fn offer_source(n: &[u8], us: &[UserModule], j: usize) -> Option<(u32, Vec<u8>)>
     None
 }
 
-/// A constant at the source. A mutable global never qualifies.
-fn source_const(k: u32, n: &[u8], us: &[UserModule], bg: &[Global]) -> Option<Value>
-    ensures { result ≡ md.source_const k n.now us.now bg.now }
+/// A constant at the source, as it stands at version `l`. A mutable global never qualifies.
+fn source_const(l: Option<(u64, u64)>, k: u32, n: &[u8], us: &[UserModule], bg: &[Global]) -> Option<Value>
+    ensures { result ≡ md.source_const l k n.now us.now bg.now }
 {
     if k == 1 || k == 2 {
         return match import_read(None, k, n, us, bg) {
@@ -274,7 +290,7 @@ fn source_const(k: u32, n: &[u8], us: &[UserModule], bg: &[Global]) -> Option<Va
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < us.len() {
-            if let Some(BindingKind::Constant(v)) = find(&us[j].globals, n) {
+            if let Some(BindingKind::Constant(v)) = seen_kind(&look_of(l, n, &us[j].globals)) {
                 return Some(v);
             }
         }
@@ -284,16 +300,16 @@ fn source_const(k: u32, n: &[u8], us: &[UserModule], bg: &[Global]) -> Option<Va
 
 /// Two paths to one source count once. Compare distinct constants by identity,
 /// except when a big number's identity is missing, even inside a tuple or instance.
-fn source_count(us: &[UserModule], bg: &[Global], a: Option<(u32, Vec<u8>)>, d: Option<(u32, Vec<u8>)>) -> u8
-    ensures { result ≡ md.source_count us.now bg.now a d }
+fn source_count(l: Option<(u64, u64)>, us: &[UserModule], bg: &[Global], a: Option<(u32, Vec<u8>)>, d: Option<(u32, Vec<u8>)>) -> u8
+    ensures { result ≡ md.source_count l us.now bg.now a d }
 {
     if let Some(a) = a {
         if let Some(d) = d {
             if a.0 == d.0 && same(&a.1, &d.1) {
                 return 1;
             }
-            if let Some(v) = source_const(a.0, &a.1, us, bg) {
-                if let Some(w) = source_const(d.0, &d.1, us, bg) {
+            if let Some(v) = source_const(l, a.0, &a.1, us, bg) {
+                if let Some(w) = source_const(l, d.0, &d.1, us, bg) {
                     if builtins::big_hold(&v) != 0 || builtins::big_hold(&w) != 0 {
                         return 3;
                     }
@@ -305,11 +321,11 @@ fn source_count(us: &[UserModule], bg: &[Global], a: Option<(u32, Vec<u8>)>, d: 
     2
 }
 
-fn merge_offer(n: &[u8], us: &[UserModule], i: usize, j: usize, count: u8) -> u8
-    ensures { result ≡ md.merge_offer n.now us.now i j count }
+fn merge_offer(l: Option<(u64, u64)>, n: &[u8], us: &[UserModule], i: usize, j: usize, count: u8) -> u8
+    ensures { result ≡ md.merge_offer l n.now us.now i j count }
 {
     if count == 1 {
-        source_count(us, &[], offer_source(n, us, i), offer_source(n, us, j))
+        source_count(l, us, &[], offer_source(l, n, us, i), offer_source(l, n, us, j))
     } else {
         count
     }
@@ -330,45 +346,47 @@ fn forward(n: &[u8], a: (usize, u8, bool), todo: &mut Vec<u32>, j: usize, m: &Us
     a
 }
 
-/// Merge the exports visible to one module into the search.
-fn scan_offers(n: &[u8], c: u32, us: &[UserModule], a: (usize, u8, bool), todo: &mut Vec<u32>) -> (usize, u8, bool)
-    ensures { result ≡ (md.offers_go n.now c us.now (a, todo.old) 0 us.now).0 }
-    ensures queue { todo.new ≡ (md.offers_go n.now c us.now (a, todo.old) 0 us.now).1 }
+/// Merge the exports visible to one module at version `l` into the search.
+fn scan_offers(l: Option<(u64, u64)>, n: &[u8], c: u32, us: &[UserModule], a: (usize, u8, bool), todo: &mut Vec<u32>) -> (usize, u8, bool)
+    ensures { result ≡ (md.offers_go l n.now c us.now (a, todo.old) 0 us.now).0 }
+    ensures queue { todo.new ≡ (md.offers_go l n.now c us.now (a, todo.old) 0 us.now).1 }
 {
     let mut found = a;
     let mut j: usize = 0;
     for m in us {
-        let o = offer(n, c, m);
+        let o = offer(l, us.len(), n, c, m);
         if o == 1 {
             if found.1 == 0 {
                 found = (j, 1, found.2);
             } else {
-                found = (found.0, merge_offer(n, us, found.0, j, found.1), found.2);
+                found = (found.0, merge_offer(l, n, us, found.0, j, found.1), found.2);
             }
         } else if o == 2 {
             found = forward(n, found, todo, j, m);
         } else if o == 3 {
             found = (found.0, found.1, true);
+        } else if o == 4 {
+            found = (found.0, 4, found.2);
         }
         j += 1;
     }
     found
 }
 
-/// Find the binding behind the exports of n visible to c. Each forwarding module
-/// adds at most one step, even if two modules use each other.
-pub fn offers(n: &[u8], c: u32, us: &[UserModule]) -> (usize, u8, bool)
-    ensures { result ≡ md.offers n.now c us.now }
+/// Find the binding behind the exports of n visible to c, as they stand at version `l` (#3824). Each
+/// forwarding module adds at most one step, even if two modules use each other.
+pub fn offers(l: Option<(u64, u64)>, n: &[u8], c: u32, us: &[UserModule]) -> (usize, u8, bool)
+    ensures { result ≡ md.offers l n.now c us.now }
 {
     let mut todo: Vec<u32> = Vec::new();
-    let mut found = scan_offers(n, c, us, (0, 0, false), &mut todo);
+    let mut found = scan_offers(l, n, c, us, (0, 0, false), &mut todo);
     let mut i: usize = 0;
     for m in us {
         if i >= todo.len() {
             return found;
         }
         let k = todo[i];
-        found = scan_offers(n, k, us, found, &mut todo);
+        found = scan_offers(l, n, k, us, found, &mut todo);
         i += 1;
     }
     found
@@ -403,10 +421,10 @@ pub fn sees_too(bare: bool, n: &[u8]) -> bool
 }
 
 /// Compare the unique offer with Base by the same rule, including an explicit import.
-pub fn offers_base(n: &[u8], us: &[UserModule], j: usize, bg: &[Global]) -> bool
-    ensures { result ≡ md.offers_base n.now us.now j bg.now }
+pub fn offers_base(l: Option<(u64, u64)>, n: &[u8], us: &[UserModule], j: usize, bg: &[Global]) -> bool
+    ensures { result ≡ md.offers_base l n.now us.now j bg.now }
 {
-    source_count(us, bg, offer_source(n, us, j), Some((1, copy(n)))) == 1
+    source_count(l, us, bg, offer_source(l, n, us, j), Some((1, copy(n)))) == 1
 }
 
 /// A name two modules give different bindings for, read in a module printed as `s` (`md.ambiguous`).
@@ -423,11 +441,15 @@ fn ambiguous(bare: bool, n: &[u8], s: &[u8], bg: &[Global]) -> Outcome
 }
 
 /// A name module `c` binds nothing for, read through the modules it uses (`md.used_read`): `fb` when none
-/// offers it; the binding offered read at version `l`.
+/// offers it; what is offered, and its value, read at version `l`.
 fn used_read(l: Option<(u64, u64)>, n: &[u8], c: u32, us: &[UserModule], bg: &[Global], bare: bool, s: &[u8], fb: Outcome) -> Outcome
     ensures { result ≡ md.used_read l n.now c us.now bg.now bare s.now fb }
 {
-    let (j, count, odd) = offers(n, c, us);
+    let (j, count, odd) = offers(l, n, c, us);
+    // A module on the way has a binding that rc2 backdates to the reader's version, refused as a plain read's is.
+    if count == 4 {
+        return Outcome::Thrown(Exception::Refused(4126));
+    }
     if count == 3 {
         return Outcome::Thrown(Exception::Refused(4122));
     }
@@ -437,7 +459,7 @@ fn used_read(l: Option<(u64, u64)>, n: &[u8], c: u32, us: &[UserModule], bg: &[G
     if count == 0 {
         return fb;
     }
-    if count == 1 && (!sees_too(bare, n) || (!bare && offers_base(n, us, j, bg))) {
+    if count == 1 && (!sees_too(bare, n) || (!bare && offers_base(l, n, us, j, bg))) {
         offered(l, n, us, j, s, bg)
     } else {
         ambiguous(bare, n, s, bg)
@@ -530,7 +552,7 @@ fn types_any(n: &[u8], us: &[UserModule], bg: &[Global], ms: &[UserModule]) -> b
 fn passes_on(n: &[u8], c: u32, m: &UserModule) -> bool
     ensures { result ≡ md.passes_on n.now c m.now }
 {
-    if offer(n, c, m) == 0 {
+    if !shows(n, c, m) {
         return false;
     }
     match find(&m.globals, n) {
@@ -560,7 +582,7 @@ pub fn sees_type(n: &[u8], c: u32, bare: bool, us: &[UserModule], bg: &[Global])
     if passes_any(n, c, us) {
         return is_type_export(n) || types_any(n, us, bg, us);
     }
-    let (j, count, _) = offers(n, c, us);
+    let (j, count, _) = offers(None, n, c, us);
     if count == 0 {
         return is_type_export(n) && (!bare || is_core_export(n));
     }
@@ -577,7 +599,7 @@ fn via_using(n: &[u8], c: u32, gs: &[Global], us: &[UserModule]) -> bool
     match find(gs, n) {
         Some(_) => false,
         None => {
-            let (_, count, odd) = offers(n, c, us);
+            let (_, count, odd) = offers(None, n, c, us);
             count != 0 || odd
         }
     }
@@ -946,12 +968,12 @@ fn bare_defined(l: Option<(u64, u64)>, n: &[u8], gs: &[Global]) -> Outcome
 }
 
 /// An unambiguous exported constant is both defined and constant, including a module's self-name.
-fn used_constant(n: &[u8], c: u32, us: &[UserModule], bare: bool) -> Outcome
-    ensures { result ≡ md.used_constant n.now c us.now bare }
+fn used_constant(l: Option<(u64, u64)>, n: &[u8], c: u32, us: &[UserModule], bare: bool) -> Outcome
+    ensures { result ≡ md.used_constant l n.now c us.now bare }
 {
-    let (j, count, odd) = offers(n, c, us);
+    let (j, count, odd) = offers(l, n, c, us);
     if count == 1 && !odd && !sees_too(bare, n) && j < us.len() {
-        if let Some(BindingKind::Constant(_)) = find(&us[j].globals, n) {
+        if let Some(BindingKind::Constant(_)) = seen_kind(&look_of(l, n, &us[j].globals)) {
             return Outcome::Ok(Value::Bool(true));
         }
     }
@@ -964,7 +986,7 @@ fn module_defined(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[
 {
     if k == 0 {
         if via_using(n, 0, gs, us) {
-            return used_constant(n, 0, us, false);
+            return used_constant(l, n, 0, us, false);
         }
         return main_defined(l, n, gs, bg);
     }
@@ -975,7 +997,7 @@ fn module_defined(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[
                 return Outcome::Thrown(Exception::Refused(4119));
             }
             if via_using(n, k, &us[j].globals, us) {
-                return used_constant(n, k, us, us[j].bare);
+                return used_constant(l, n, k, us, us[j].bare);
             }
             if us[j].bare {
                 return bare_defined(l, n, &us[j].globals);
@@ -1024,7 +1046,7 @@ fn module_const(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[Us
 {
     if k == 0 {
         if via_using(n, 0, gs, us) {
-            return used_constant(n, 0, us, false);
+            return used_constant(l, n, 0, us, false);
         }
         return main_const(l, n, gs, bg);
     }
@@ -1035,7 +1057,7 @@ fn module_const(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[Us
                 return Outcome::Thrown(Exception::Refused(4119));
             }
             if via_using(n, k, &us[j].globals, us) {
-                return used_constant(n, k, us, us[j].bare);
+                return used_constant(l, n, k, us, us[j].bare);
             }
             if us[j].bare {
                 return bare_const(l, n, &us[j].globals);
