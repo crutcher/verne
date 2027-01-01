@@ -42,6 +42,8 @@ needs a step for each branch: `CheckedAddBase`.
 | [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
 | [`CheckedAddBase`](lemmas/CheckedAddBase.antt) | `checked_add-base`: `checked_add` of two `Int64`s whose sum fits. |
 | [`HashPrelude`](lemmas/HashPrelude.antt), [`GcdPrelude`](lemmas/GcdPrelude.antt) | `hash-after-prelude` and `gcd-after-prelude`: `hash` of two words and `gcd` of two `UInt64`s, whose texts run as one more file after all the prelude's. |
+| [`Program`](lemmas/Program.antt) | `Gives p f d e vs v`: a function of a program, called on `vs` in the process `p`, returns `v`, prints nothing and leaves the heap and the globals alone, at any larger depth and fuel. `by_script` proves it from a script of `lower`'s `Drive`, and `from-base` brings it from `P` to the process that the binary starts from. |
+| [`Clamp`](lemmas/Clamp.antt), [`Sort3`](lemmas/Sort3.antt) | `clamp-program` and `clamp-is` of `myclamp`; `sort3-program` and `sort3-is` of `sort3`: two small programs, with what they return for every three `Int64`s (#4423). |
 
 ## The files that the build writes
 
@@ -63,6 +65,23 @@ What grows with Base:
 A law's own run grows only by the search among the methods of the functions that it calls.
 
 To read them: `bazel build //crates/verne/prelude_laws:parsedprelude`, then `bazel-bin/crates/verne/prelude_laws/lemmas/`.
+
+## Programs proved for every input
+
+Small programs as a person would write them (#4423). Each has a file of its own, which holds the program's text, one theorem about
+the run, and one that says in the order of the numbers what the result is.
+
+| Program | What is guaranteed, for every three `Int64`s | Theorems | Enters of Base |
+|---|---|---|---|
+| `myclamp(x, lo, hi)` | It returns `lo` if `x < lo`, else `hi` if `x > hi`, else `x`: so with `lo <= hi` the result lies between the two, and with `lo > hi` it is `lo` for an `x` below `lo` and `hi` for any other. There Base's `clamp`, which looks at `hi` first, differs: `clamp(2, 3, 1)` is 1, `myclamp(2, 3, 1)` is 3. | `clamp-program`, `clamp-is` | `>` |
+| `sort3(a, b, c)` | It returns the same three numbers as a tuple, the smallest first. | `sort3-program`, `sort3-is` | `>` |
+
+Both also print nothing and leave the heap and the globals alone. The process is the one that every program starts from, with
+Base's own methods, and the text is parsed, lowered and run in the proof. Arguments of other types aren't covered.
+
+To add one: `src` is the text, and each way through the body is one line, a `Script` with the answers of its branches
+(`dr.into (dr.pick true (dr.pick false dr.finish)) dr.finish`) and the comparison behind each answer. `by_script` makes that a
+`Gives` from `P`, and `from-base` brings it to `base_process`. A loop has no form here yet.
 
 ## Pitfalls
 
