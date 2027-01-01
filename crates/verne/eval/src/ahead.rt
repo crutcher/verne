@@ -7,8 +7,8 @@
 use crate::binding::Binding;
 use crate::code::Code;
 use crate::eval_ir::{entry, eval_ir_in_told, hear_trace, start_state, turn_one, Root, Run, State};
-use crate::foreign::Foreign;
-use crate::process::Process;
+use crate::foreign::{Foreign, Refusing};
+use crate::process::{Event, Process};
 use crate::store;
 use base::values::{Exception, Outcome};
 
@@ -17,7 +17,8 @@ ghost { use Rattle.eval.specs.Code as co };
 ghost { use Rattle.eval.specs.Binding as bd };
 ghost { use Rattle.eval.specs.Process as prs };
 ghost { from Rattle.eval.specs.Lemmas.Shortcut use Silent };
-ghost { from Prim.Native.Nat use ℕ };
+ghost { from Rattle.eval.specs.Lemmas.Trace use after_s };
+ghost { from Prim.Native.Nat use ℕ, ◌≤◌ };
 ghost { from std.List use [] };
 
 /// What makes turns ahead of the loop.
@@ -91,4 +92,75 @@ pub fn eval_ir_in_ahead_by<O: Binding, F: Foreign, A: Ahead>(root: Root, fuel: u
         Root::Recursion => eval_ir_in_told(fuel, ci, p, obs, env, heed),
         Root::Machine => s_eval_in_ahead(semantics::profile::cli().limits.call_depth, fuel, ci, p, ahead, obs, env, heed),
     }
+}
+
+/// What makes turns ahead of a loop that counts them: up to a given number, and it says how many.
+pub trait CountedAhead {
+    /// Makes up to `max` silent turns from a state that has told all its events.
+    fn go_up_to(&mut self, max: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) -> u64
+        requires quiet { spec.trace_m (spec.State.m s.old) ≡ [] }
+        ensures bound { result ≤ max }
+        ensures silent { Silent lim ci.now bodies.now result s.old s.new };
+}
+
+impl CountedAhead for NoneAhead {
+    fn go_up_to(&mut self, max: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) -> u64 {
+        0
+    }
+}
+
+/// `ahead`'s turns, up to `left` of them, taken off `left`; none while an event waits in `heard`, where the listener is about to stop.
+fn ahead_of<F: Foreign, A: CountedAhead>(left: &mut u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, ahead: &mut A, s: &mut State, heard: &Vec<Event>, env: &F)
+    requires quiet { spec.trace_m (spec.State.m s.old) ≡ [] }
+    ensures le { left.new ≤ left.old }
+    ensures quiet { spec.trace_m (spec.State.m s.new) ≡ [] }
+    ensures listen {
+        spec.s_listen_with (spec.calls F-Foreign.answer) left.old lim ci.now bodies.now (after_s heard.now s.old) (F-Foreign.state env.now)
+          ≡ spec.s_listen_with (spec.calls F-Foreign.answer) left.new lim ci.now bodies.now (after_s heard.now s.new) (F-Foreign.state env.now)
+    }
+    ensures trace {
+        spec.s_listen_trace_with (spec.calls F-Foreign.answer) left.old lim ci.now bodies.now (after_s heard.now s.old) (F-Foreign.state env.now)
+          ≡ spec.s_listen_trace_with (spec.calls F-Foreign.answer) left.new lim ci.now bodies.now (after_s heard.now s.new) (F-Foreign.state env.now)
+    }
+{
+    if heard.len() == 0 {
+        let k = ahead.go_up_to(*left, lim, ci, bodies, s);
+        *left -= k;
+    }
+}
+
+/// Up to `n` turns as `eval_ir::s_listen_with` makes them, with `ahead`'s turns before each of its own and counted with them, so it
+/// stops at the same turn. Same contract.
+pub fn s_listen_ahead_with<F: Foreign, A: CountedAhead>(n: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, ahead: &mut A, s: &mut State, env: &mut F) -> Option<Run>
+    ensures { spec.as_moved result s.new ≡ (spec.s_listen_with (spec.calls F-Foreign.answer) n lim ci.now bodies.now s.old (F-Foreign.state env.old)).0 }
+    ensures state { F-Foreign.state env.new ≡ (spec.s_listen_with (spec.calls F-Foreign.answer) n lim ci.now bodies.now s.old (F-Foreign.state env.old)).1 }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.s_listen_trace_with (spec.calls F-Foreign.answer) n lim ci.now bodies.now s.old (F-Foreign.state env.old)) }
+{
+    let mut heard: Vec<Event> = Vec::new();
+    core::mem::swap(&mut heard, &mut s.m.process.trace);
+    let mut left = n;
+    ahead_of(&mut left, lim, ci, bodies, ahead, s, &heard, env);
+    while left > 0 {
+        left -= 1;
+        if let Some(r) = turn_one(lim, ci, bodies, s, &mut heard, env, false) {
+            core::mem::swap(&mut heard, &mut s.m.process.trace);
+            return Some(r);
+        }
+        if heard.len() > 0 {
+            core::mem::swap(&mut heard, &mut s.m.process.trace);
+            return None;
+        }
+        ahead_of(&mut left, lim, ci, bodies, ahead, s, &heard, env);
+    }
+    core::mem::swap(&mut heard, &mut s.m.process.trace);
+    None
+}
+
+/// The same with the refusing binding: `eval_ir::s_listen`'s contract.
+pub fn s_listen_ahead<A: CountedAhead>(n: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, ahead: &mut A, s: &mut State) -> Option<Run>
+    ensures { spec.as_moved result s.new ≡ spec.s_listen n lim ci.now bodies.now s.old }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.s_listen_trace n lim ci.now bodies.now s.old) }
+{
+    let mut env = Refusing { next: store::heap_of(&s.m.process).len() };
+    s_listen_ahead_with(n, lim, ci, bodies, ahead, s, &mut env)
 }

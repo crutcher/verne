@@ -1135,7 +1135,7 @@ proving them doesn't prove the crate again (#3266).
   checks that each event came by itself, the same as a whole run's, with the process left empty.
 - **A program through a foreign binding** (#2481, layer 4 of #2479; ADR 0010): `run::advance_with(n, r,
   obs, env)` is `advance_to` with the program's foreign calls answered by `env`, an eval `Foreign`, in
-  place, on either root (`run_code_to` and `move_on` run eval's `eval_ir_with`/`s_listen_with`). Its
+  place, on either root (`run_code_to` and `move_on` run eval's `eval_ir_with`/`s_listen_ahead_with`). Its
   contract is `TakenW` (`lemmas/PauseWith.antt`): `Taken` of what `specs/RunWith.antt`'s `whole_of_w`
   says the program has left through `env`'s model from its state, and `env`'s state as that leaves it;
   `TakenInW` likewise of `whole_in_w`. `advance_to` and `advance` are it at `Refusing`, and keep their

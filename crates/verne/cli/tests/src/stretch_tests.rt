@@ -4,9 +4,9 @@
 
 use base::values::{Exception, Outcome, Value};
 use cli::base_process;
-use eval::ahead::{s_run_ahead, Ahead, NoneAhead};
+use eval::ahead::{s_listen_ahead_with, s_run_ahead, Ahead, CountedAhead, NoneAhead};
 use eval::code::Code;
-use eval::eval_ir::{backtrace, entry, start_state, Root, Run, State, TraceEntry};
+use eval::eval_ir::{backtrace, entry, s_listen_with, start_state, take_events, Dest, Frame, Handler, Raised, Root, Run, State, Suspended, TraceEntry};
 use eval::foreign::Refusing;
 use eval::process::{Event, Process};
 use eval::stretch::Stretch;
@@ -23,7 +23,7 @@ ghost { from std.List use [] };
 
 /// `ahead`, and how many turns the loop made itself, up to a million.
 #[derive(Drop)]
-struct Counted<A: Ahead> {
+struct Counted<A> {
     ahead: A,
     turns: u64,
 }
@@ -34,6 +34,15 @@ impl<A: Ahead> Ahead for Counted<A> {
             self.turns += 1;
         }
         self.ahead.go(lim, ci, bodies, s);
+    }
+}
+
+impl<A: CountedAhead> CountedAhead for Counted<A> {
+    fn go_up_to(&mut self, max: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) -> u64 {
+        if self.turns < 1000000 {
+            self.turns += 1;
+        }
+        self.ahead.go_up_to(max, lim, ci, bodies, s)
     }
 }
 
@@ -248,6 +257,344 @@ fn a_limit_cuts_both_runs_alike() -> u8
         let (differ, cut, deep, ended) = at_every_limit(&q, 5, &End::Threw(Exception::Thrown(Box::new(Value::Int(5)))));
         expect_that_pure!(log, differ, eq(0));
         expect_that_pure!(log, (0 < cut) & (0 < deep) & (0 < ended), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// Whether two lists of handlers are the same: where each goes, in which version, and what it binds.
+#[partial]
+fn same_handlers(a: &Vec<Handler>, b: &Vec<Handler>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let (Some(x), Some(y)) = (a.get(i), b.get(i)) else {
+            return false;
+        };
+        if x.target != y.target || x.world != y.world || x.rebinds != y.rebinds || x.bindings != y.bindings {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two lists of exceptions in a catch block's hands are the same, each with where it came from.
+#[partial]
+fn same_raised(a: &Vec<Raised>, b: &Vec<Raised>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let (Some(x), Some(y)) = (a.get(i), b.get(i)) else {
+            return false;
+        };
+        if x.exc != y.exc || x.site != y.site || x.callees != y.callees {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two frames hold the same slots and values, in the same version, with the same handlers and exceptions.
+#[partial]
+fn same_frame(a: &Frame, b: &Frame) -> bool {
+    a.slots == b.slots && a.values == b.values && a.statics == b.statics && a.at == b.at && a.code == b.code
+        && same_handlers(&a.handlers, &b.handlers) && same_raised(&a.excs, &b.excs)
+}
+
+/// Whether two callers want their callee's answer in the same place.
+fn same_dest(a: &Dest, b: &Dest) -> bool {
+    match (a, b) {
+        (Dest::ToSsa(i), Dest::ToSsa(j)) => i == j,
+        (Dest::ToPlace(x), Dest::ToPlace(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether two lists of callers wait alike.
+#[partial]
+fn same_waiting(a: &Vec<Suspended>, b: &Vec<Suspended>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let (Some(x), Some(y)) = (a.get(i), b.get(i)) else {
+            return false;
+        };
+        if x.code != y.code || x.pc != y.pc || x.fuel != y.fuel || !same_dest(&x.dest, &y.dest) || !same_frame(&x.frame, &y.frame) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two paused runs stand alike: at the same statement with the same fuel, frames, callers and backtrace.
+#[partial]
+fn same_place(a: &State, b: &State) -> bool {
+    a.code == b.code && a.pc == b.pc && a.fuel == b.fuel && same_frame(&a.m.frame, &b.m.frame) && same_waiting(&a.callers, &b.callers)
+        && a.pending.is_some() == b.pending.is_some() && backtrace(a) == backtrace(b)
+}
+
+/// `c` run in `p` by the two listeners side by side, first `first` turns and then `rest` at a time, each resumed after a pause: how
+/// it ended, how often it paused, and how often the loop with stretches asked for one; none if they ever differ, in where they
+/// stand, what they told since the last pause, or the end.
+#[partial]
+fn listened(first: u64, rest: u64, fuel: u64, lim: usize, c: &XCode, p: &Process) -> Option<(End, u64, u64)> {
+    let mut q = p.clone();
+    let mut bodies: Option<Vec<Code>> = None;
+    core::mem::swap(&mut bodies, &mut q.store.bodies);
+    let mut s = start_state(fuel, entry(c, q.clone()));
+    let mut t = start_state(fuel, entry(c, q));
+    let mut a = Counted { ahead: Stretch {}, turns: 0 };
+    let (mut e, mut f) = (Refusing { next: 0 }, Refusing { next: 0 });
+    let mut n = first;
+    for pauses in 0..100000u64 {
+        let x = s_listen_ahead_with(n, lim, c, &bodies, &mut a, &mut s, &mut e);
+        let y = s_listen_with(n, lim, c, &bodies, &mut t, &mut f);
+        if take_events(&mut s) != take_events(&mut t) || !same_place(&s, &t) {
+            return None;
+        }
+        match (x, y) {
+            (None, None) => {}
+            (Some(x), Some(y)) => {
+                let (x, y) = (end(x), end(y));
+                return if x == y { Some((x, pauses, a.turns)) } else { None };
+            }
+            _ => return None,
+        }
+        n = rest;
+    }
+    None
+}
+
+/// What a stretch was last asked for and gave.
+#[derive(Drop)]
+struct Asked {
+    room: u64,
+    gave: u64,
+}
+
+impl CountedAhead for Asked {
+    fn go_up_to(&mut self, max: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) -> u64 {
+        let k = (Stretch {}).go_up_to(max, lim, ci, bodies, s);
+        self.room = max;
+        self.gave = k;
+        k
+    }
+}
+
+/// `c` run in `p` by the two listeners, as many turns at a time as `steps` says, and the events left where they are: what the last stretch
+/// was asked and gave, and how many events wait at the end; none if the two ever differ.
+#[partial]
+fn stepped(steps: &[u64], c: &XCode, p: &Process) -> Option<(Asked, usize)> {
+    let mut q = p.clone();
+    let mut bodies: Option<Vec<Code>> = None;
+    core::mem::swap(&mut bodies, &mut q.store.bodies);
+    let mut s = start_state(1000000, entry(c, q.clone()));
+    let mut t = start_state(1000000, entry(c, q));
+    let mut a = Asked { room: 0, gave: 0 };
+    let (mut e, mut f) = (Refusing { next: 0 }, Refusing { next: 0 });
+    for &n in steps {
+        let x = s_listen_ahead_with(n, 200000, c, &bodies, &mut a, &mut s, &mut e);
+        let y = s_listen_with(n, 200000, c, &bodies, &mut t, &mut f);
+        if x.is_some() || y.is_some() || s.m.process.trace != t.m.process.trace || !same_place(&s, &t) {
+            return None;
+        }
+    }
+    Some((a, s.m.process.trace.len()))
+}
+
+/// The borders of a stretch that has to stop in time. No room at all: nothing moves, and what waits to be told still waits. A stretch
+/// that fits exactly: the stop comes at once, without a turn of the loop's own. One turn more: the loop makes that one. An event at the
+/// very turn of the stop. Fuel and depth just below, at and above what the run needs.
+#[test]
+#[partial]
+fn a_counted_stretch_at_its_borders() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let Some(p) = defined(&base, b"function f(n)\n t = 0\n i = 0\n while i < n\n  t = t + i\n  i = i + 1\n end\n println(t)\n t\nend\n") else {
+            expect_that_pure!(log, false, eq(true));
+            return Ok(());
+        };
+        let c = call_of(b"f", 3);
+        // No room: the stretch gives nothing, and the run stands where it stood.
+        let none = match stepped(&[0, 0], &c, &p) {
+            Some((a, 0)) => a.gave == 0 && a.room == 0,
+            _ => false,
+        };
+        expect_that_pure!(log, none, eq(true));
+        // Before the first event, at every stop: the last stretch filled just the room it had, which is none after a turn of the loop's own.
+        let (mut first, mut whole, mut mixed, mut differ) = (0u64, 0u64, 0u64, 0u64);
+        for n in 1..200u64 {
+            if first == 0 {
+                match stepped(&[n], &c, &p) {
+                    Some((a, 0)) => if a.gave != a.room {
+                        if differ < 1000 { differ += 1; }
+                    } else if 0 < a.room {
+                        if whole < 1000 { whole += 1; }
+                    } else if mixed < 1000 {
+                        mixed += 1;
+                    },
+                    Some(_) => first = n,
+                    None => if differ < 1000 { differ += 1; },
+                }
+            }
+        }
+        expect_that_pure!(log, differ, eq(0));
+        expect_that_pure!(log, (0 < whole) & (0 < mixed) & (0 < first), eq(true));
+        // An event that waits, with no room, with one turn and with many: the stretch isn't asked until it has been told.
+        for &more in &[0u64, 1, 1000] {
+            let waits = match stepped(&[first, more], &c, &p) {
+                Some((_, k)) => 0 < k,
+                None => false,
+            };
+            expect_that_pure!(log, waits, eq(true));
+        }
+        // Each fuel and each depth about the border, stopped every 7 turns and never.
+        let (mut differ, mut cut, mut deep, mut ended) = (0u64, 0u64, 0u64, 0u64);
+        for k in 0..320u64 {
+            let rest = if k % 2 == 0 { 7 } else { 1000000 };
+            let (fuel, lim) = if k < 300 { (k / 2, 200000) } else { (1000000, ((k - 300) / 2) as usize) };
+            match listened(rest, rest, fuel, lim, &c, &p) {
+                None => if differ < 1000 { differ += 1; },
+                Some((End::OutOfFuel, _, _)) => if cut < 1000 { cut += 1; },
+                Some((End::TooDeep, _, _)) => if deep < 1000 { deep += 1; },
+                Some((x, _, _)) => if x == End::Gave(Value::Int(3)) && ended < 1000 { ended += 1; },
+            }
+        }
+        expect_that_pure!(log, differ, eq(0));
+        expect_that_pure!(log, (0 < cut) & (0 < deep) & (0 < ended), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// At which turn `c`'s run in `p` ends, counted one at a time by the listener without stretches.
+#[partial]
+fn last_turn(fuel: u64, lim: usize, c: &XCode, p: &Process) -> Option<u64> {
+    let mut q = p.clone();
+    let mut bodies: Option<Vec<Code>> = None;
+    core::mem::swap(&mut bodies, &mut q.store.bodies);
+    let mut t = start_state(fuel, entry(c, q));
+    let mut f = Refusing { next: 0 };
+    for k in 1..10000u64 {
+        if s_listen_with(1, lim, c, &bodies, &mut t, &mut f).is_some() {
+            return Some(k);
+        }
+        let _ = take_events(&mut t);
+    }
+    None
+}
+
+/// The turns run out at the very turn at which the fuel does, or the room for callers: the run has ended and hasn't paused. One turn
+/// fewer, and it pauses once and ends at the next.
+#[test]
+#[partial]
+fn the_turns_and_a_limit_end_together() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let Some(p) = defined(&base, b"g(n) = n == 0 ? 0 : 1 + g(n - 1)\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  t = t + i\n  i = i + 1\n end\n t\nend\n") else {
+            expect_that_pure!(log, false, eq(true));
+            return Ok(());
+        };
+        for (f, fuel, lim, last) in &[(b"f".to_vec(), 20u64, 200000usize, End::OutOfFuel), (b"f".to_vec(), 21, 200000, End::OutOfFuel), (b"g".to_vec(), 1000000, 3, End::TooDeep),
+            (b"g".to_vec(), 7, 3, End::OutOfFuel)] {
+            let c = call_of(f, 9);
+            let Some(k) = last_turn(*fuel, *lim, &c, &p) else {
+                expect_that_pure!(log, false, eq(true));
+                return Ok(());
+            };
+            expect_that_pure!(log, (5 < k) & (k < 10000), eq(true));
+            if 5 < k && k < 10000 {
+                for (first, pauses) in &[(k - 1, 1u64), (k, 0), (k + 1, 0)] {
+                    let same = match listened(*first, 1, *fuel, *lim, &c, &p) {
+                        Some((x, n, _)) => x == *last && n == *pauses,
+                        None => false,
+                    };
+                    expect_that_pure!(log, same, eq(true));
+                }
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
+/// How often a loop of 2,000 rounds is stopped, and how often its stretches are asked for, when it stops after every 1, 10, 100, 1,000
+/// and 10,000 turns: with few stops a run is a few stretches, and with one after every turn there is one stretch for each.
+#[test]
+#[partial]
+fn a_loop_stopped_often_asks_for_as_many_stretches() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let Some(p) = defined(&base, b"function f(n)\n t = 0\n i = 0\n while i < n\n  t = t + i\n  i = i + 1\n end\n t\nend\n") else {
+            expect_that_pure!(log, false, eq(true));
+            return Ok(());
+        };
+        let c = call_of(b"f", 2000);
+        for (every, stops, stretches) in &[(1u64, 32014u64, 32016u64), (10, 3201, 3203), (100, 320, 322), (1000, 32, 34), (10000, 3, 5)] {
+            let (pauses, asked) = match listened(*every, *every, 1000000, 200000, &c, &p) {
+                Some((End::Gave(Value::Int(1999000)), pauses, asked)) => (pauses, asked),
+                _ => (0, 0),
+            };
+            expect_that_pure!(log, (*every, pauses, asked), eq((*every, *stops, *stretches)));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// A listener that counts its turns stops at the same one with stretches as without: at every number of turns from none to past the
+/// end, and at every small one over and over. Between two pauses at an event it goes in a few stretches.
+#[test]
+#[partial]
+fn a_counted_listener_stops_at_the_same_turn() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = base_process();
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let gives = b"fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  t = t + fib(i)\n  i == 2 && println(t)\n  i = i + 1\n end\n t\nend\n";
+        let throws = b"g(x) = x % 3 == 2 ? throw(x) : x\nh(x) = g(x) + 1\nfunction f(n)\n t = 0\n i = 0\n while i < n\n  try\n   t = t + h(i)\n  catch e\n   t = t + 100 * e\n  end\n  i = i + 1\n end\n h(n)\nend\n";
+        for (defs, last) in &[(gives.to_vec(), End::Gave(Value::Int(7))), (throws.to_vec(), End::Threw(Exception::Thrown(Box::new(Value::Int(5)))))] {
+            let Some(p) = defined(&base, defs) else {
+                expect_that_pure!(log, false, eq(true));
+                return Ok(());
+            };
+            let c = call_of(b"f", 5);
+            let Some((x, events, asked)) = listened(1000000, 1000000, 1000000, 200000, &c, &p) else {
+                expect_that_pure!(log, false, eq(true));
+                return Ok(());
+            };
+            expect_that_pure!(log, x == *last && asked < 60, eq(true));
+            let (mut differ, mut cut, mut past) = (0u64, 0u64, 0u64);
+            for k in 0..900u64 {
+                let (first, rest) = if k < 860 { (k, 1000000) } else { (k - 859, k - 859) };
+                match listened(first, rest, 1000000, 200000, &c, &p) {
+                    Some((x, pauses, _)) => if x != *last {
+                        if differ < 1000 { differ += 1; }
+                    } else if pauses > events {
+                        if cut < 1000 { cut += 1; }
+                    } else if past < 1000 {
+                        past += 1;
+                    },
+                    None => if differ < 1000 { differ += 1; },
+                }
+            }
+            expect_that_pure!(log, differ, eq(0));
+            expect_that_pure!(log, (100 < cut) & (0 < past), eq(true));
+            let short = match listened(40, 40, 100, 200000, &c, &p) {
+                Some((End::OutOfFuel, _, _)) => true,
+                _ => false,
+            };
+            expect_that_pure!(log, short, eq(true));
+        }
         Ok(())
     }).finish()
 }
