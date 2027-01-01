@@ -308,6 +308,94 @@ The answer should have been 0. Other searches in ranges of that length can be ri
 These are ranges because a range takes no memory, whatever its length. An empty range counts too, such as `5:4`. Nothing is proved about
 ranges with a negative end, such as `-4:4` or `0:-1`, or about a `Vector`.
 
+## Functions that call themselves
+
+```julia
+function fact(n)
+    if n <= 1
+        return 1
+    end
+    return n * fact(n - 1)
+end
+
+function fib(n)
+    if n < 2
+        return n
+    end
+    return fib(n - 1) + fib(n - 2)
+end
+```
+
+> **Proved:** for `n` from 0 to 20, `fact(n)` is `n!`. From 21 on, `n!` is no `Int64` any more, and `fact(n)` is another number: `n!`
+> wrapped. This holds as long as `n + 1` calls may be open at once, which on Verne's command line is for `n` up to 199999.
+>
+> **Proved:** for `n` from 0 to 92, `fib(n)` is the Fibonacci number `n`, where number 0 is 0 and number 1 is 1. From 93 on that is no
+> `Int64` any more, and `fib(n)` is the number wrapped, again for `n` up to 199999.
+
+"Wrapped" means the `Int64` that differs from the right number by a multiple of 2^64. So `fact(21)` is -4249290049419214848, and
+`fact(66)` is 0. Nothing is proved for a negative `n`, nor for one from 200000 on. Verne's command line allows 200000 open
+calls, so `fact(200001)` ends with a `StackOverflowError` there.
+
+The proof covers a call that nobody will see the end of: `fib(92)` makes 24400320830243753475 calls, which would take more than 700
+years at a billion a second. The checker takes one second for the whole file, since it never runs `fib`. It checks that each call is
+right if the two calls inside it are. `18n + 20` steps are always enough for `fact`, and `22n + 24` for `fib`. Here a step is counted along
+one chain of calls, as Verne's own limit counts it, and not over all of them.
+
+## Formulas that one writes without a thought
+
+```julia
+function oddnumber(n)
+    return n % 2 == 1
+end
+```
+
+> **Proved:** for every `Int64` from 0 on, `oddnumber(n)` is `true` if `n` is odd and `false` if it is even. For every negative
+> number it is `false`, also for an odd one.
+
+In Julia `-3 % 2` is `-1`, not `1`. Base's `isodd(-3)` is `true`.
+
+```julia
+function average(a, b)
+    return (a + b) ÷ 2
+end
+
+function average2(a, b)
+    return a + (b - a) ÷ 2
+end
+```
+
+> **Proved:** for `a` and `b` from 0 on, `average(a, b)` is half of `a + b`, rounded down, if `a + b` is an `Int64`. If it isn't, the
+> answer is a negative number, always.
+>
+> **Proved:** for all `a` and `b` from 0 on, `average2(a, b)` is half of `a + b`. If that isn't a whole number, it is rounded down if
+> `a < b`, and up if `a > b`.
+
+So `average(9223372036854775807, 1)` is -4611686018427387904. The usual repair, `average2`, has no such case for numbers from 0
+on, but it depends on the order: `average2(4, 9)` is 6, and `average2(9, 4)` is 7. Nothing is proved of either for negative numbers, and
+there `average2` has such cases too: `average2(typemin(Int), typemax(Int))` is -9223372036854775808, and half the sum is -0.5.
+
+```julia
+function sumto(n)
+    return n * (n + 1) ÷ 2
+end
+
+function sumto2(n)
+    if n % 2 == 0
+        return n ÷ 2 * (n + 1)
+    end
+    return n * ((n + 1) ÷ 2)
+end
+```
+
+> **Proved:** for `n` from 0 to 3037000499, `sumto(n)` is `1 + 2 + … + n`. For every larger `n` it isn't.
+>
+> **Proved:** `sumto2(n)` is `1 + 2 + … + n` whenever that is an `Int64`, which is for `n` from 0 to 4294967295.
+
+`sumto` is wrong long before its answer would be too large: the sum up to 3037000500 is 4611686020018625250, about half of the
+largest `Int64`, and `sumto(3037000500)` is -4611686016836150558. `sumto2` halves first, whichever of `n` and `n + 1` is even.
+
+12 steps are always enough for `oddnumber` and `average`, 14 for `average2` and `sumto`, and 24 for `sumto2`.
+
 ## Two programs without a loop
 
 ```julia
@@ -347,8 +435,9 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 ## What is not covered
 
 - Any other definition in the same file or session. The proof is about the program's text run alone, in a fresh Verne. For
-  `mygcd`, `mylcm` and `totient` that is one text with the four functions: these three and `mylcm2`, the repaired `mylcm`. For `addfrac`
-  and `mulfrac` it is one with `mygcd`, `reduced` and these two.
+  `fact` and `fib` that is one text with both, and for the formulas one with these five. For `mygcd`, `mylcm` and `totient` it
+  is one text with the four functions: these three and `mylcm2`, the repaired `mylcm`. For `addfrac` and `mulfrac` it is one with
+  `mygcd`, `reduced` and these two.
 - Other types of argument: `Float64`, `BigInt`, or, except for the one call above, `Int32`.
 - How long a call takes in seconds. The proofs count steps.
 
@@ -367,6 +456,8 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 | `search` | [`Search`](../../crates/verne/prelude_laws/lemmas/Search.antt) | 348 | `length`, `v[i]`, `<=`, `<`, `==`, `+`, `-`, `÷` |
 | `search2` | [`Searches`](../../crates/verne/prelude_laws/lemmas/Searches.antt) | 321 | `length`, `v[i]`, `<=`, `<`, `==`, `+`, `-`, `÷` |
 | `addfrac`, `mulfrac` | [`Fractions`](../../crates/verne/prelude_laws/lemmas/Fractions.antt) | 375 | `!=`, `==`, `!`, `%`, `÷`, `*`, `+` |
+| `fact`, `fib` | [`Recursive`](../../crates/verne/prelude_laws/lemmas/Recursive.antt) | 311 | `<=`, `<`, `*`, `+`, `-` |
+| `oddnumber`, `average`, `average2`, `sumto`, `sumto2` | [`Formulas`](../../crates/verne/prelude_laws/lemmas/Formulas.antt) | 367 | `%`, `==`, `÷`, `*`, `+`, `-` |
 | `myclamp` | [`Clamp`](../../crates/verne/prelude_laws/lemmas/Clamp.antt) | 121 | `<`, `>` |
 | `sort3` | [`Sort3`](../../crates/verne/prelude_laws/lemmas/Sort3.antt) | 141 | `>` |
 
