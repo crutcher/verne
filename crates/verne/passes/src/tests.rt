@@ -3,10 +3,13 @@
 //! #1697), a `leave`, a `GotoIfNot`, a global store, a cycle of `goto`s (not tail).
 
 use super::defined::check;
+use super::versions::IntVersions;
 use super::{accepts, defined_slots, free_check, free_mark, free_reads, infer, link, nothrow_check, pinned_mark, pinned_reads, prepare, require, tail_at, tail_sites, valid_at};
-use eval::eval_ir::run_program;
+use eval::eval_ir::{entry, run_program, s_eval_ir_in_told, start_state, Run, State};
+use eval::foreign::Refusing;
 use eval::store;
-use eval::process::{start, ANY_HANDLE};
+use eval::process::{start, Event, ANY_HANDLE};
+use eval::versions::Versions;
 use base::values::Value;
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
@@ -489,6 +492,125 @@ fn link_marks_a_table_its_check_accepts() -> u8
         expect_that_pure!(log, marks > 1, eq(true));
         expect_that_pure!(log, usable, eq(marks));
         expect_that_pure!(log, refused, eq(marks));
+        Ok(())
+    }).finish()
+}
+
+/// `f(a, b)`'s body where the call at `%4` is `what`: `Main.+`, `a`, `b`, then `what`, and `a` returned.
+fn adds_first(what: Stmt) -> XCode {
+    let mut c = code(vec![
+        Stmt::Atom(Operand::Global(Module::Main, name(b'+'))),
+        Stmt::Atom(Operand::Slot(2)),
+        Stmt::Atom(Operand::Slot(3)),
+        what,
+        Stmt::Atom(Operand::Slot(2)),
+        Stmt::Ret(Operand::Ssa(5)),
+    ]);
+    c.slotnames = vec![name(b'f'), name(b'a'), name(b'b')];
+    c.nargs = 3;
+    c
+}
+
+/// The state in which body `k` begins, called with `a` and `b`.
+fn begun(k: usize, a: Value, b: Value) -> State {
+    let mut m = entry(&code(Vec::new()), start());
+    m.frame.slots = vec![Some(Value::Nothing), Some(a), Some(b)];
+    m.frame.values = vec![None, None, None, None, None, None];
+    m.frame.code = k;
+    let mut s = start_state(100, m);
+    s.code = k;
+    s
+}
+
+/// The table of versions (#4418): an unused sum of the arguments gives its body a version, made when a run enters the body,
+/// and a used one doesn't. The check goes over to the version for two `Int64`, at the body's first statement, and else leaves
+/// the state as it is.
+#[test]
+#[partial]
+fn versions_of_unused_sums_are_entered_with_ints() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let sum = adds_first(Stmt::Call(vec![Operand::Ssa(1), Operand::Ssa(2), Operand::Ssa(3)]));
+        let mut used = sum.clone();
+        used.code.pop();
+        used.code.push(XStmt::Julia(Stmt::Ret(Operand::Ssa(4))));
+        let bodies = Some(vec![used, sum]);
+        let mut t = IntVersions::new();
+        expect_that_pure!(log, t.code(1).is_none(), eq(true));
+
+        let mut s = begun(2, Value::Int(1), Value::Int(2));
+        t.enter(&bodies, &mut s);
+        expect_that_pure!(log, s.code, eq(4));
+        let dropped = match t.code(1) {
+            Some(c) => match c.code.get(3) {
+                Some(XStmt::Julia(Stmt::Atom(Operand::Literal(Value::Nothing)))) => true,
+                _ => false,
+            },
+            None => false,
+        };
+        expect_that_pure!(log, dropped, eq(true));
+        let mut s = begun(2, Value::Int(1), Value::Bool(true));
+        t.enter(&bodies, &mut s);
+        expect_that_pure!(log, s.code, eq(2));
+        let mut s = begun(1, Value::Int(1), Value::Int(2));
+        t.enter(&bodies, &mut s);
+        expect_that_pure!(log, s.code, eq(1));
+        let mut s = begun(2, Value::Int(1), Value::Int(2));
+        s.pc = 2;
+        t.enter(&bodies, &mut s);
+        expect_that_pure!(log, s.code, eq(2));
+        // A version is never left for another.
+        let mut s = begun(4, Value::Int(1), Value::Int(2));
+        t.enter(&bodies, &mut s);
+        expect_that_pure!(log, s.code, eq(4));
+        Ok(())
+    }).finish()
+}
+
+/// `f(3, b)` run on the machine with a fresh table of versions (#4418), where `f(a, b) = (a + b; a)` takes any arguments: how
+/// it ended, and how often a version was entered.
+fn called_with(b: Value) -> (Run, u64) {
+    let sum = adds_first(Stmt::Call(vec![Operand::Ssa(1), Operand::Ssa(2), Operand::Ssa(3)]));
+    let mut ts = Vec::new();
+    ts.push(Operand::Global(Module::Core, b"Any".to_vec()));
+    ts.push(Operand::Global(Module::Core, b"Any".to_vec()));
+    let defs = code(vec![
+        Stmt::DeclareFunction(name(b'f')),
+        Stmt::LatestWorld,
+        Stmt::DefineMethod(name(b'f'), ts, Vec::new(), 0),
+        Stmt::LatestWorld,
+        Stmt::Ret(Operand::Literal(Value::Nothing)),
+    ]);
+    let f = Operand::Global(Module::Main, name(b'f'));
+    let call = code(vec![Stmt::Call(vec![f, Operand::Literal(Value::Int(3)), Operand::Literal(b)]), Stmt::Ret(Operand::Ssa(1))]);
+    let (_, mut p) = run_program(1000, &defs, vec![sum.clone()]);
+    store::with_bodies(&mut p, Some(vec![sum]));
+    let mut t = IntVersions::new();
+    let mut told: Vec<Event> = Vec::new();
+    let mut env = Refusing { next: 0 };
+    let (r, _) = s_eval_ir_in_told(1000, &call, p, &mut t, &mut told, &mut env, true);
+    (r, t.entered)
+}
+
+/// A whole run enters a version where the check says yes (#4418): with two `Int64`. With a `Bool` it says no, and the body
+/// runs. Either way the call gives its first argument.
+#[test]
+#[partial]
+fn a_run_enters_a_version_where_the_check_says_yes() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (r, entered) = called_with(Value::Int(4));
+        expect_that_pure!(log, r, eq(Run::returned(Value::Int(3))));
+        expect_that_pure!(log, entered, eq(1));
+        let (r, entered) = called_with(Value::Bool(true));
+        expect_that_pure!(log, r, eq(Run::returned(Value::Int(3))));
+        expect_that_pure!(log, entered, eq(0));
         Ok(())
     }).finish()
 }

@@ -1,0 +1,630 @@
+-- **A body's edit, entered at a call** (#4418, #4036): the machine that goes on in `z`, a version of the body
+-- `c` edited in place, ends as it does in `c`. `eval`'s `versions-same` asks this of every version (`Right`).
+--
+-- - `InPlace.antt` says it of a program whose bodies are all edited, on the recursion. Here one activation is
+--   in the version, and all others, its callers and callees, are as they were.
+-- - `Related`: two machines in step. The activation runs, in `c` and in `z`, and the frames differ only at the
+--   places of `d` (`Top`); or it waits for a callee, which is the same in both (`Below`); or it is gone, and the
+--   machines are the same.
+-- - `I` is what holds before each statement of `c`; it makes silent what the edit drops. A step keeps it, whatever
+--   the callee gives back (`keeps`). It has to hold where the check enters the version, and nowhere else.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.base.specs use Exception, Value, ok, stack_overflow, thrown, unsupported
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use
+    Answers, Control, Dest, Frame, Machine, Moved, Pending, Result, SControl, State, Suspended, TraceEntry, answered, before, body_at,
+    catch_in, caught, deliver, finished, going, jump, moved, next, on_m, out_of_fuel, plain, put_value, quiet_m, raise,
+    returned, returned_to, run_control, s_ask, s_call, s_step, step_with, stmt_at, stopped, told_m, under, unwind,
+    with_frame
+from Rattle.eval.specs.Lemmas.Machine use answered-next, deliver-next
+from Rattle.eval.specs.Lemmas.Trace use left_after
+from Rattle.eval.specs.Lemmas.Versions use Ends, Left, Right
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Versions use seen, Check, frame_code, never, turn_vs, versions_go
+from Rattle.eval.specs.Monad use Step
+from Rattle.facts.specs.Lemmas.State use bind_step, done, map_step, stop
+from Rattle.passes.specs.Lemmas.InPlace use After, Along, Blanked, Place, told-silent
+from Rattle.passes.specs.Lemmas.Wiped use
+    Goes, Kept_dest, blind-answered, blind-catch, blind-deliver, blind-s_step, blind-told, goes-step, goes-told, over, wipe,
+    wipes
+from Rattle.xir.specs use XStmt
+from native.Bool use ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists that end in an element
+
+snoc-length : {A : Type 0} (xs : List A) (x : A) → length (xs ++ [ x ]) - 1 ≡ length xs
+snoc-length [] x = refl
+snoc-length (y ∷ xs) x = grind (snoc-length xs x, longer xs)
+  where
+    longer : (ys : List _) → length (ys ++ [ x ]) ≡ suc (length ys)
+    longer [] = refl
+    longer (y ∷ ys) = ap suc (longer ys)
+
+snoc-last : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ [ x ]) (length xs) ≡ some x
+snoc-last [] x = refl
+snoc-last (y ∷ xs) x = snoc-last xs x
+
+snoc-rest : {A : Type 0} (xs : List A) (x : A) → take (length xs) (xs ++ [ x ]) ≡ xs
+snoc-rest [] x = refl
+snoc-rest (y ∷ xs) x = ap (λ r. y ∷ r) (snoc-rest xs x)
+
+-- A list is empty, or ends in an element.
+ended : {A : Type 0} (xs : List A) → (xs ≡ []) ⊎ ((us : List A) × (u : A) × (xs ≡ us ++ [ u ]))
+ended [] = inl refl
+ended (x ∷ xs) = elim (ended xs) [
+  | inl e ↦ inr ([], x, ap (λ r. x ∷ r) e)
+  | inr w ↦ inr (x ∷ w.0, w.1, ap (λ r. x ∷ r) w.2)
+]
+
+-- ---- What a machine has beside its frame
+
+abbrev rest : Machine → Process × List TraceEntry
+rest m = (Machine.process m, Machine.flight m)
+
+abbrev pub at : ℕ → ℕ → ℕ → Machine → List Suspended → Option Pending → State
+at k i f m cs p = record { code = k; pc = i; fuel = f; m = m; callers = cs; pending = p }
+
+abbrev waiting : ℕ → ℕ → ℕ → Frame → Dest → Suspended
+waiting k i f fr dst = record { code = k; pc = i; fuel = f; frame = fr; dest = dst }
+
+abbrev below : Suspended → State → State
+below c st = at (State.code st) (State.pc st) (State.fuel st) (State.m st) (c ∷ State.callers st) (State.pending st)
+
+-- ---- Two machines in step
+
+-- The activation's code is `k`'s in one and `w`'s in the other.
+mod _ (d : ℕ → Bool) (k w : ℕ) {S : Type 0} (fa : Answers S) (I : ℕ → Machine → Type 0) where
+  abbrev M : Type 0
+  M = Machine × S
+
+  -- The activation, waiting for a callee at statement `i`: whatever that gives back, `I` holds where it goes on.
+  abbrev Pair : Suspended → Suspended → Type 0
+  Pair x y =
+      (i : ℕ) × (f : ℕ) × (dst : Dest) × (fr : Frame) × (fs : Frame)
+      × (x ≡ waiting k (suc i) f fr dst)
+      × (y ≡ waiting w (suc i) f fs dst)
+      × Kept_dest d dst
+      × ((m : Machine) → wipe d (with_frame fr m) ≡ wipe d (with_frame fs m))
+      × ((v : Step Value) (ms : M)
+        → After fa I i (caught i (bind_step (v, (with_frame fr ms.0, ms.1)) (λ v. on_m (deliver dst v)))))
+
+  -- The callers, the same but for the one that is that activation.
+  abbrev Row : List Suspended → List Suspended → Type 0
+  Row [] ys = ⊥
+  Row (x ∷ xs) [] = ⊥
+  Row (x ∷ xs) (y ∷ ys) = ((x ≡ y) × Row xs ys) ⊎ (Pair x y × (xs ≡ ys))
+
+  -- What `I` says of the running activation: before statement `i`, or of the reply that it waits for.
+  abbrev Here : S → ℕ → Machine → Option Pending → Type 0
+  Here s i m none = I i m
+  Here s i m (some p) =
+      (j : ℕ) × (i ≡ suc j) × Kept_dest d (Pending.dest p)
+      × After fa I j (caught j (answered fa (Pending.request p) (Pending.dest p) (m, s)))
+
+  abbrev Top : S → State → State → Type 0
+  Top s a b =
+      (i : ℕ) × (f : ℕ) × (cs : List Suspended) × (p : Option Pending) × (m : Machine) × (n : Machine)
+      × (a ≡ at k i f m cs p) × (b ≡ at w i f n cs p) × (wipe d m ≡ wipe d n) × Here s i m p
+
+  abbrev Below : State → State → Type 0
+  Below a b =
+      (l : ℕ) × (i : ℕ) × (f : ℕ) × (m : Machine) × (p : Option Pending) × (xs : List Suspended) × (ys : List Suspended)
+      × (a ≡ at l i f m xs p) × (b ≡ at l i f m ys p) × Row xs ys
+
+  abbrev Rel : S → State → State → Type 0
+  Rel s a b = (a ≡ b) ⊎ (Top s a b ⊎ Below a b)
+
+  abbrev Related : S → Moved → Moved → Type 0
+  Related s (going a) (going b) = Rel s a b
+  Related s (stopped r m) (stopped q n) = (r ≡ q) × (rest m ≡ rest n)
+  Related s (going a) (stopped q n) = ⊥
+  Related s (stopped r m) (going b) = ⊥
+
+  same : (s : S) (x : Moved) → Related s x x
+  same s (going a) = inl refl
+  same s (stopped r m) = (refl, refl)
+
+  -- ---- A throw
+
+  -- The activation is asked to catch it; if it doesn't, the rest is up to `g`.
+  abbrev asked_at : ℕ → ℕ → List Suspended → (Exception → Machine → Moved) → Step ℕ × Machine → Moved
+  asked_at l f cs g x = elim x.0 [
+    | done t ↦ going (at l t f x.1 cs none)
+    | stop z ↦ g z x.1
+  ]
+
+  asked-top : (s : S) (f : ℕ) (cs : List Suspended) (g : Exception → Machine → Moved)
+      → ((z : Exception) (m n : Machine) → rest m ≡ rest n → Related s (g z m) (g z n))
+      → (x y : Step ℕ × Machine)
+      → left_after (wipe d) x ≡ left_after (wipe d) y
+      → ((t : ℕ) → x.0 ≡ done t → I t x.1)
+      → Related s (asked_at k f cs g x) (asked_at w f cs g y)
+  asked-top s f cs g h (done t, m) (r, n) e i =
+      subst (λ r. Related s (going (at k t f m cs none)) (asked_at w f cs g (r, n))) (ap (λ q. q.0) e)
+        (inr (inl (t, f, cs, none, m, n, refl, refl, ap (λ q. q.1) e, i t refl)))
+  asked-top s f cs g h (stop z, m) (r, n) e i =
+      subst (λ r. Related s (g z m) (asked_at w f cs g (r, n))) (ap (λ q. q.0) e)
+        (h z m n (ap (λ q. rest q.1) e))
+
+  catch-wiped : (y : Exception) (i : ℕ) (m n : Machine)
+      → wipe d m ≡ wipe d n
+      → left_after (wipe d) (catch_in y i m) ≡ left_after (wipe d) (catch_in y i n)
+  catch-wiped y i m n e = sym (blind-catch d y i m) ∙ ap (catch_in y i) e ∙ blind-catch d y i n
+
+  -- Where a throw is caught, `I` holds.
+  where-caught : (y : Exception) (i : ℕ) (m : Machine) (s : S)
+      → After fa I i (caught i (stop y, (m, s)))
+      → (t : ℕ) → (catch_in y i m).0 ≡ done t → I t (catch_in y i m).1
+  where-caught y i m s h t e = subst (λ r. After fa I i (map_step jump r, ((catch_in y i m).1, s))) e h
+
+  -- A caller above both.
+  under-stopped : (s : S) (c : Suspended) (r : Result) (m n : Machine)
+      → rest m ≡ rest n
+      → Related s (under c (stopped r m)) (under c (stopped r n))
+  under-stopped s c (finished (thrown y)) m n e =
+      let g : Process × List TraceEntry → Moved =
+        λ q. under c (stopped (finished (thrown y)) (record { frame = Suspended.frame c; process = q.0; flight = q.1 })) in
+      subst (λ q. Related s (g (rest m)) (g q)) e (same s (g (rest m)))
+  under-stopped s c (finished (ok v)) m n e = (refl, e)
+  under-stopped s c out_of_fuel m n e = (refl, e)
+
+  under-same : (s : S) (c : Suspended) (a b : Moved) → Related s a b → Related s (under c a) (under c b)
+  under-same s c (going a) (going b) (inl e) = inl (ap (below c) e)
+  under-same s c (going a) (going b) (inr (inl (i, f, cs, p, m, n, ea, eb, e, h))) =
+      inr (inl (i, f, c ∷ cs, p, m, n, ap (below c) ea, ap (below c) eb, e, h))
+  under-same s c (going a) (going b) (inr (inr (l, i, f, m, p, xs, ys, ea, eb, r))) =
+      inr (inr (l, i, f, m, p, c ∷ xs, c ∷ ys, ap (below c) ea, ap (below c) eb, inl (refl, r)))
+  under-same s c (going a) (stopped q n) h = absurd h
+  under-same s c (stopped r m) (going b) h = absurd h
+  under-same s c (stopped r m) (stopped q n) h =
+      subst (λ q. Related s (under c (stopped r m)) (under c (stopped q n))) h.0 (under-stopped s c r m n h.1)
+
+  unwind-same : (s : S) (y : Exception) (cs : List Suspended) (m n : Machine)
+      → rest m ≡ rest n
+      → Related s (unwind y cs m) (unwind y cs n)
+  unwind-same s y [] m n e = (refl, e)
+  unwind-same s y (c ∷ cs) m n e = under-same s c (unwind y cs m) (unwind y cs n) (unwind-same s y cs m n e)
+
+  -- The activation is the caller asked.
+  under-pair : (s : S) (x y : Suspended) → Pair x y → (a : Moved) → Related s (under x a) (under y a)
+  under-pair s x y p (going a) =
+      inr (inr (State.code a, State.pc a, State.fuel a, State.m a, State.pending a, x ∷ State.callers a, y ∷ State.callers a,
+        refl, refl, inr (p, refl)))
+  under-pair s x y p (stopped (finished (ok v)) m) = (refl, refl)
+  under-pair s x y p (stopped out_of_fuel m) = (refl, refl)
+  under-pair s x y (i, f, dst, fr, fs, ex, ey, g, e, h) (stopped (finished (thrown z)) m) =
+      rw (ex, ey)
+        (asked-top s f [] (λ z m. stopped (finished (thrown z)) m) (λ z m n e. (refl, e))
+          (catch_in z i (with_frame fr m)) (catch_in z i (with_frame fs m))
+          (catch-wiped z i (with_frame fr m) (with_frame fs m) (e m))
+          (where-caught z i (with_frame fr m) s (h (stop z) (m, s))))
+
+  unwind-row : (s : S) (z : Exception) (xs ys : List Suspended) (m : Machine)
+      → Row xs ys
+      → Related s (unwind z xs m) (unwind z ys m)
+  unwind-row s z [] ys m r = absurd r
+  unwind-row s z (x ∷ xs) [] m r = absurd r
+  unwind-row s z (x ∷ xs) (y ∷ ys) m (inl (e, r)) =
+      subst (λ y. Related s (under x (unwind z xs m)) (under y (unwind z ys m))) e
+        (under-same s x (unwind z xs m) (unwind z ys m) (unwind-row s z xs ys m r))
+  unwind-row s z (x ∷ xs) (y ∷ ys) m (inr (p, e)) =
+      subst (λ ys. Related s (under x (unwind z xs m)) (under y (unwind z ys m))) e (under-pair s x y p (unwind z xs m))
+
+  raise-top : (s : S) (i f : ℕ) (cs : List Suspended) (y : Exception) (m n : Machine)
+      → wipe d m ≡ wipe d n
+      → After fa I i (caught i (stop y, (m, s)))
+      → Related s (raise k i f cs y m) (raise w i f cs y n)
+  raise-top s i f cs y m n e h =
+      asked-top s f cs (λ z. unwind z cs) (λ z. unwind-same s z cs) (catch_in y i m) (catch_in y i n)
+        (catch-wiped y i m n e) (where-caught y i m s h)
+
+  raise-row : (s : S) (l i f : ℕ) (xs ys : List Suspended) (y : Exception) (m : Machine)
+      → Row xs ys
+      → Related s (raise l i f xs y m) (raise l i f ys y m)
+  raise-row s l i f xs ys y m r = go (catch_in y i m)
+    where
+      go : (x : Step ℕ × Machine)
+          → Related s (asked_at l f xs (λ z. unwind z xs) x) (asked_at l f ys (λ z. unwind z ys) x)
+      go (done t, m) = inr (inr (l, t, f, m, none, xs, ys, refl, refl, r))
+      go (stop z, m) = unwind-row s z xs ys m r
+
+  -- ---- A return
+
+  -- What the activation gets, a callee's value or a reply: `x` where it is in `c`, `y` in the version.
+  delivered : (s : S) (i f : ℕ) (cs : List Suspended) (x y : Step Control × Machine)
+      → left_after (wipe d) x ≡ left_after (wipe d) y
+      → ((c : Control) → x.0 ≡ done c → c ≡ next)
+      → After fa I i (caught i (x.0, (x.1, s)))
+      → Related s
+        (elim x.0 [ | done c ↦ going (at k (suc i) f x.1 cs none) | stop z ↦ raise k i f cs z x.1 ])
+        (elim y.0 [ | done c ↦ going (at w (suc i) f y.1 cs none) | stop z ↦ raise w i f cs z y.1 ])
+  delivered s i f cs (done c, m) (r, n) e o h =
+      subst (λ r. Related s (going (at k (suc i) f m cs none))
+          (elim r [ | done c ↦ going (at w (suc i) f n cs none) | stop z ↦ raise w i f cs z n ])) (ap (λ q. q.0) e)
+        (inr (inl (suc i, f, cs, none, m, n, refl, refl, ap (λ q. q.1) e,
+          subst (λ c. After fa I i (caught i (done c, (m, s)))) (o c refl) h)))
+  delivered s i f cs (stop z, m) (r, n) e o h =
+      subst (λ r. Related s (raise k i f cs z m)
+          (elim r [ | done c ↦ going (at w (suc i) f n cs none) | stop z ↦ raise w i f cs z n ])) (ap (λ q. q.0) e)
+        (raise-top s i f cs z m n (ap (λ q. q.1) e) h)
+
+  returned-pair : (s : S) (x y : Suspended) (cs : List Suspended) (v : Value) (m : Machine)
+      → Pair x y
+      → Related s (returned_to x cs v m) (returned_to y cs v m)
+  returned-pair s x y cs v m (i, f, dst, fr, fs, ex, ey, g, e, h) =
+      rw (ex, ey)
+        (delivered s i f cs (deliver dst v (with_frame fr m)) (deliver dst v (with_frame fs m))
+          (sym (blind-deliver d dst g v (with_frame fr m)) ∙ ap (deliver dst v) (e m) ∙ blind-deliver d dst g v (with_frame fs m))
+          (deliver-next dst v (with_frame fr m)) (h (done v) (m, s)))
+
+  returned-row : (s : S) (c : Suspended) (xs ys : List Suspended) (v : Value) (m : Machine)
+      → Row xs ys
+      → Related s (returned_to c xs v m) (returned_to c ys v m)
+  returned-row s c xs ys v m r = go (deliver (Suspended.dest c) v (with_frame (Suspended.frame c) m))
+    where
+      go : (x : Step Control × Machine)
+          → Related s
+            (elim x.0 [ | done t ↦ going (at (Suspended.code c) (Suspended.pc c) (Suspended.fuel c) x.1 xs none)
+              | stop z ↦ raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) xs z x.1 ])
+            (elim x.0 [ | done t ↦ going (at (Suspended.code c) (Suspended.pc c) (Suspended.fuel c) x.1 ys none)
+              | stop z ↦ raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) ys z x.1 ])
+      go (done t, m) = inr (inr (_, _, _, m, none, xs, ys, refl, refl, r))
+      go (stop z, m) = raise-row s _ _ _ xs ys z m r
+
+  row-snoc : (xs ys : List Suspended) (c : Suspended) → Row xs ys → Row (xs ++ [ c ]) (ys ++ [ c ])
+  row-snoc [] ys c r = absurd r
+  row-snoc (x ∷ xs) [] c r = absurd r
+  row-snoc (x ∷ xs) (y ∷ ys) c (inl (e, r)) = inl (e, row-snoc xs ys c r)
+  row-snoc (x ∷ xs) (y ∷ ys) c (inr (p, e)) = inr (p, ap (λ q. q ++ [ c ]) e)
+
+  row-end : (cs : List Suspended) (x y : Suspended) → Pair x y → Row (cs ++ [ x ]) (cs ++ [ y ])
+  row-end [] x y p = inr (p, refl)
+  row-end (c ∷ cs) x y p = inl (refl, row-end cs x y p)
+
+  row-length : (xs ys : List Suspended) → Row xs ys → length xs ≡ length ys
+  row-length [] ys r = absurd r
+  row-length (x ∷ xs) [] r = absurd r
+  row-length (x ∷ xs) (y ∷ ys) (inl (e, r)) = ap suc (row-length xs ys r)
+  row-length (x ∷ xs) (y ∷ ys) (inr (p, e)) = ap (λ q. suc (length q)) e
+
+  -- The innermost caller is the same, or it is the activation.
+  row-ends : (xs ys : List Suspended) → Row xs ys
+      → ((us : List Suspended) × (vs : List Suspended) × (c : Suspended) × (xs ≡ us ++ [ c ]) × (ys ≡ vs ++ [ c ]) × Row us vs)
+        ⊎ ((us : List Suspended) × (x : Suspended) × (y : Suspended) × (xs ≡ us ++ [ x ]) × (ys ≡ us ++ [ y ]) × Pair x y)
+  row-ends [] ys r = absurd r
+  row-ends (x ∷ xs) [] r = absurd r
+  row-ends (x ∷ xs) (y ∷ ys) (inl (e, r)) = elim (row-ends xs ys r) [
+    | inl (us, vs, c, a, b, q) ↦ inl (x ∷ us, y ∷ vs, c, ap (λ r. x ∷ r) a, ap (λ r. y ∷ r) b, inl (e, q))
+    | inr (us, u, v, a, b, q) ↦ inr (x ∷ us, u, v, ap (λ r. x ∷ r) a, ap (λ r. y ∷ r) b ∙ ap (λ z. z ∷ (us ++ [ v ])) (sym e), q)
+  ]
+  row-ends (x ∷ xs) (y ∷ ys) (inr (p, e)) = elim (ended xs) [
+    | inl n ↦ inr ([], x, y, ap (λ r. x ∷ r) n, ap (λ r. y ∷ r) (sym e ∙ n), p)
+    | inr (us, c, a) ↦ inl (x ∷ us, y ∷ us, c, ap (λ r. x ∷ r) a, ap (λ r. y ∷ r) (sym e ∙ a), inr (p, refl))
+  ]
+
+  -- ---- A step's control
+
+  mod _ (lim : ℕ) (ci : Code) (bs : List Code) where
+    abbrev step_to : ℕ → ℕ → ℕ → List Suspended → SControl → Machine → Moved
+    step_to = moved lim ci (some bs)
+
+    back-to : (l i f : ℕ) (us : List Suspended) (c : Suspended) (v : Value) (m : Machine)
+        → step_to l i f (us ++ [ c ]) (plain (returned v)) m ≡ returned_to c us v m
+    back-to l i f us c v m = rw (snoc-length us c, snoc-last us c, snoc-rest us c) refl
+
+    moved-row : (s : S) (l i f : ℕ) (xs ys : List Suspended) (sc : SControl) (m : Machine)
+        → Row xs ys
+        → Related s (step_to l i f xs sc m) (step_to l i f ys sc m)
+    moved-row s l i f xs ys (plain next) m r = inr (inr (l, suc i, f, m, none, xs, ys, refl, refl, r))
+    moved-row s l i f xs ys (plain (jump t)) m r = inr (inr (l, t, f, m, none, xs, ys, refl, refl, r))
+    moved-row s l i f xs ys (plain (returned v)) m r = elim (row-ends xs ys r) [
+      | inl (us, vs, c, a, b, q) ↦
+          rw (a, b, back-to l i f us c v m, back-to l i f vs c v m) (returned-row s c us vs v m q)
+      | inr (us, x, y, a, b, q) ↦
+          rw (a, b, back-to l i f us x v m, back-to l i f us y v m) (returned-pair s x y us v m q)
+    ]
+    moved-row s l i f xs ys (s_call b fr dst) m r =
+        elim (body_at (some bs) b)
+            as (λ o. Related s
+              (elim o [
+                | none ↦ raise l i f xs unsupported m
+                | some c2 ↦ cond (ltb (length xs) lim) (deeper xs) (raise l i f xs stack_overflow m)
+              ])
+              (elim o [
+                | none ↦ raise l i f ys unsupported m
+                | some c2 ↦ cond (ltb (length ys) lim) (deeper ys) (raise l i f ys stack_overflow m)
+              ])) [
+          | none ↦ raise-row s l i f xs ys unsupported m r
+          | some c2 ↦ rw (sym (row-length xs ys r))
+              (elim (ltb (length xs) lim)
+                  as (λ b. Related s (cond b (deeper xs) (raise l i f xs stack_overflow m))
+                    (cond b (deeper ys) (raise l i f ys stack_overflow m))) [
+                | true ↦ inr (inr (b, 1, f, with_frame fr m, none, xs ++ [ waiting l (suc i) f (Machine.frame m) dst ],
+                    ys ++ [ waiting l (suc i) f (Machine.frame m) dst ], refl, refl, row-snoc xs ys _ r))
+                | false ↦ raise-row s l i f xs ys stack_overflow m r
+              ])
+        ]
+      where
+        deeper : List Suspended → Moved
+        deeper cs = going (at b 1 f (with_frame fr m) (cs ++ [ waiting l (suc i) f (Machine.frame m) dst ]) none)
+    moved-row s l i f xs ys (s_ask q dst) m r =
+        inr (inr (l, suc i, f, m, some (record { request = q; dest = dst }), xs, ys, refl, refl, r))
+
+    -- What `I` says once the step is made, whatever runs the callee.
+    abbrev Kept_by : S → ℕ → Step SControl → Machine → Type 0
+    Kept_by s i x m =
+        (r : Code → M → Result × M) → After fa I i (caught i (bind_step (x, (m, s)) (run_control fa r (some bs))))
+
+    abbrev after_step : ℕ → ℕ → ℕ → List Suspended → Step SControl → Machine → Moved
+    after_step l i f cs x m = elim x [ | done sc ↦ step_to l i f cs sc m | stop y ↦ raise l i f cs y m ]
+
+    -- Any runner.
+    abbrev idle : Code → M → Result × M
+    idle c ms = (out_of_fuel, ms)
+
+    stepped : (s : S) (i f : ℕ) (cs : List Suspended) (x : Step SControl) (m n : Machine)
+        → wipe d m ≡ wipe d n
+        → Goes d x
+        → Kept_by s i x m
+        → Related s (after_step k i f cs x m) (after_step w i f cs x n)
+    stepped s i f cs (stop y) m n e g h = raise-top s i f cs y m n e (h idle)
+    stepped s i f cs (done (plain next)) m n e g h = inr (inl (suc i, f, cs, none, m, n, refl, refl, e, h idle))
+    stepped s i f cs (done (plain (jump t))) m n e g h = inr (inl (t, f, cs, none, m, n, refl, refl, e, h idle))
+    stepped s i f cs (done (plain (returned v))) m n e g h = elim (ended cs) [
+      | inl a ↦ rw a (refl, ap rest e)
+      | inr (us, c, a) ↦
+          rw (a, back-to k i f us c v m, back-to w i f us c v n)
+            (let b : with_frame (Suspended.frame c) m ≡ with_frame (Suspended.frame c) n =
+              ap (with_frame (Suspended.frame c)) e in
+              let on : Machine → Moved =
+                λ u. elim (deliver (Suspended.dest c) v u).0 [
+                  | done t ↦ going (at (Suspended.code c) (Suspended.pc c) (Suspended.fuel c)
+                      (deliver (Suspended.dest c) v u).1 us none)
+                  | stop y ↦ raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) us y
+                      (deliver (Suspended.dest c) v u).1
+                ] in
+              subst (λ u. Related s (on (with_frame (Suspended.frame c) m)) (on u)) b
+                (same s (on (with_frame (Suspended.frame c) m))))
+    ]
+    stepped s i f cs (done (s_ask q dst)) m n e g h =
+        inr (inl (suc i, f, cs, some (record { request = q; dest = dst }), m, n, refl, refl, e, (i, refl, g, h idle)))
+    stepped s i f cs (done (s_call b fr dst)) m n e g h =
+        elim (body_at (some bs) b)
+            as (λ o. body_at (some bs) b ≡ o
+              → Related s
+                (elim o [
+                  | none ↦ raise k i f cs unsupported m
+                  | some c2 ↦ cond (ltb (length cs) lim) (deeper k m) (raise k i f cs stack_overflow m)
+                ])
+                (elim o [
+                  | none ↦ raise w i f cs unsupported n
+                  | some c2 ↦ cond (ltb (length cs) lim) (deeper w n) (raise w i f cs stack_overflow n)
+                ])) [
+          | none ↦ λ o. raise-top s i f cs unsupported m n e (rw o at (h idle))
+          | some c2 ↦ λ o.
+              let back : (v : Step Value) (ms : M)
+                  → After fa I i (caught i (bind_step (v, (with_frame (Machine.frame m) ms.0, ms.1)) (λ v. on_m (deliver dst v)))) =
+                λ v ms. gave v ms c2 o in
+              elim (ltb (length cs) lim)
+                  as (λ b. Related s (cond b (deeper k m) (raise k i f cs stack_overflow m))
+                    (cond b (deeper w n) (raise w i f cs stack_overflow n))) [
+                | true ↦ inr (inr (b, 1, f, with_frame fr m, none, cs ++ [ waiting k (suc i) f (Machine.frame m) dst ],
+                    cs ++ [ waiting w (suc i) f (Machine.frame n) dst ], refl,
+                    ap (λ u. at b 1 f u (cs ++ [ waiting w (suc i) f (Machine.frame n) dst ]) none)
+                      (sym (ap (with_frame fr) e)),
+                    row-end cs _ _ (i, f, dst, Machine.frame m, Machine.frame n, refl, refl, g,
+                      λ u. ap (λ q. with_frame (Machine.frame q) u) e, back)))
+                | false ↦ raise-top s i f cs stack_overflow m n e (back (stop stack_overflow) (m, s))
+              ]
+        ]
+          refl
+      where
+        deeper : ℕ → Machine → Moved
+        deeper l u = going (at b 1 f (with_frame fr u) (cs ++ [ waiting l (suc i) f (Machine.frame u) dst ]) none)
+
+        gave : (v : Step Value) (ms : M) (c2 : Code) → body_at (some bs) b ≡ some c2
+            → After fa I i (caught i (bind_step (v, (with_frame (Machine.frame m) ms.0, ms.1)) (λ v. on_m (deliver dst v))))
+        gave (done v) ms c2 o = rw o at (h (λ c n. (finished (ok v), ms)))
+        gave (stop y) ms c2 o = rw o at (h (λ c n. (finished (thrown y), ms)))
+
+    -- ---- A turn
+
+    mod _ (vs : List Code) (c z : Code)
+        (at-c : frame_code ci (some bs) vs k ≡ some c) (at-z : frame_code ci (some bs) vs w ≡ some z)
+        (eq : s_step (some bs) z ≡ s_step (some bs) c) (J : Along) (place : (i : ℕ) → Place J d c z i)
+        (quiet : (i : ℕ) (m : Machine) → I i m → J bs c i (quiet_m m))
+        (keeps : (r : Code → M → Result × M) (i : ℕ) (st : XStmt) (ms : M)
+          → stmt_at c i ≡ some st
+          → I i ms.0
+          → After fa I i (caught i (step_with fa r (some bs) c i st ms))) where
+      abbrev turned : State → S → Moved × S
+      turned = turn_vs fa lim ci (some bs) vs
+
+      abbrev Turned : Moved × S → Moved × S → Type 0
+      Turned x y = (x.1 ≡ y.1) × Related x.1 x.0 y.0
+
+      -- The same statement, in both.
+      told-both : (i f : ℕ) (cs : List Suspended) (x y : Step SControl × M)
+          → left_after (wipes d) x ≡ left_after (wipes d) y
+          → Goes d x.0
+          → ((r : Code → M → Result × M) → After fa I i (caught i (bind_step x (run_control fa r (some bs)))))
+          → Turned (after_step k i f cs x.0 x.1.0, x.1.1) (after_step w i f cs y.0 y.1.0, y.1.1)
+      told-both i f cs (x, (m, s)) (y, (n, t)) e g h =
+          (ap (λ q. q.1.1) e,
+            subst (λ y. Related s (after_step k i f cs x m) (after_step w i f cs y n)) (ap (λ q. q.0) e)
+              (stepped s i f cs x m n (ap (λ q. q.1.0) e) g h))
+
+      -- What `serve` does with an answer.
+      abbrev served : ℕ → ℕ → ℕ → List Suspended → Step Control × M → Moved × S
+      served l i f cs x = elim x.0 [
+        | done t ↦ (going (at l i f x.1.0 cs none), x.1.1)
+        | stop y ↦ (raise l (before i) f cs y x.1.0, x.1.1)
+      ]
+
+      turned-served : (l i f g : ℕ) (xs ys : List Suspended) (x y : Step Control × M)
+          → x.1.1 ≡ y.1.1
+          → Related x.1.1
+            (elim x.0 [ | done t ↦ going (at l i f x.1.0 xs none) | stop q ↦ raise l (before i) f xs q x.1.0 ])
+            (elim y.0 [ | done t ↦ going (at g i f y.1.0 ys none) | stop q ↦ raise g (before i) f ys q y.1.0 ])
+          → Turned (served l i f xs x) (served g i f ys y)
+      turned-served l i f g xs ys (done t, m) (done u, n) e r = (e, r)
+      turned-served l i f g xs ys (done t, m) (stop u, n) e r = (e, r)
+      turned-served l i f g xs ys (stop t, m) (done u, n) e r = (e, r)
+      turned-served l i f g xs ys (stop t, m) (stop u, n) e r = (e, r)
+
+      turn-top : (a b : State) (s : S) → Top s a b → Turned (turned a s) (turned b s)
+      turn-top a b s (i, f, cs, some p, m, n, ea, eb, e, (j, ej, g, h)) =
+          rw (ea, eb, ej)
+            (go (answered fa (Pending.request p) (Pending.dest p) (m, s))
+              (answered fa (Pending.request p) (Pending.dest p) (n, s))
+              (sym (blind-answered d fa (Pending.request p) (Pending.dest p) g (m, s))
+                ∙ ap (λ u. answered fa (Pending.request p) (Pending.dest p) (u, s)) e
+                ∙ blind-answered d fa (Pending.request p) (Pending.dest p) g (n, s))
+              (answered-next fa (Pending.request p) (Pending.dest p) (m, s)) h)
+        where
+          go : (x y : Step Control × M)
+              → left_after (wipes d) x ≡ left_after (wipes d) y
+              → ((c : Control) → x.0 ≡ done c → c ≡ next)
+              → After fa I j (caught j x)
+              → Turned (served k (suc j) f cs x) (served w (suc j) f cs y)
+          go (x, (m, s)) (y, (n, t)) e o h =
+              turned-served k (suc j) f w cs cs (x, (m, s)) (y, (n, t)) (ap (λ q. q.1.1) e)
+                (delivered s j f cs (x, m) (y, n) (ap (λ q. (q.0, q.1.0)) e) o h)
+      turn-top a b s (i, zero, cs, none, m, n, ea, eb, e, h) = rw (ea, eb) (refl, (refl, ap rest e))
+      turn-top a b s (i, suc f, cs, none, m, n, ea, eb, e, h) =
+          rw (ea, eb, at-c, at-z) (elim (place i) [
+            | inl p ↦ rw (p.0) (
+                elim (stmt_at z i) as (λ o. stmt_at z i ≡ o → Turned (made k c m o) (made w z n o)) [
+                  | none ↦ λ o. (refl, raise-top s i f cs unsupported m n e tt)
+                  | some st ↦ λ o.
+                      let q = p.1 st o in
+                      let x = told_m fa (s_step (some bs) c i st) in
+                      rw eq
+                        (told-both i f cs (x (m, s)) (x (n, s))
+                          (sym (blind-told d fa (s_step (some bs) c i st) (blind-s_step d (some bs) c i q.0 st q.1) (m, s))
+                            ∙ ap (λ u. x (u, s)) e
+                            ∙ blind-told d fa (s_step (some bs) c i st) (blind-s_step d (some bs) c i q.0 st q.1) (n, s))
+                          (goes-told d fa (s_step (some bs) c i st) (goes-step d (some bs) c i q.0 st) (m, s))
+                          (λ r. keeps r i st (m, s) (p.0 ∙ o) h))
+                ]
+                  refl)
+            | inr p ↦
+                let was = Blanked.was-silent p bs (quiet_m m) (quiet i m h) in
+                let is = Blanked.is-silent p bs (quiet_m n) in
+                let a = told-silent fa (s_step (some bs) c i (Blanked.was p)) i was.0 (m, s) was.1 in
+                let b = told-silent fa (s_step (some bs) z i (Blanked.is p)) i is.0 (n, s) is.1 in
+                rw (Blanked.at-was p, Blanked.at-is p, a, b)
+                  (refl, inr (inl (suc i, f, cs, none, put_value i was.0 m, put_value i is.0 n, refl, refl,
+                    over d i was.0 m (Blanked.unread p) ∙ e ∙ sym (over d i is.0 n (Blanked.unread p)),
+                    subst (λ x. After fa I i (caught i (bind_step x (run_control fa idle (some bs))))) a
+                      (keeps idle i (Blanked.was p) (m, s) (Blanked.at-was p) h))))
+          ])
+        where
+          made : ℕ → Code → Machine → Option XStmt → Moved × S
+          made l x u o = elim o [
+            | none ↦ (raise l i f cs unsupported u, s)
+            | some st ↦ (after_step l i f cs (told_m fa (s_step (some bs) x i st) (u, s)).0 (told_m fa (s_step (some bs) x i st) (u, s)).1.0,
+                (told_m fa (s_step (some bs) x i st) (u, s)).1.1)
+          ]
+
+      turn-below : (a b : State) (s : S) → Below a b → Turned (turned a s) (turned b s)
+      turn-below a b s (l, i, f, m, some p, xs, ys, ea, eb, r) =
+          rw (ea, eb) (go (answered fa (Pending.request p) (Pending.dest p) (m, s)))
+        where
+          go : (x : Step Control × M) → Turned (served l i f xs x) (served l i f ys x)
+          go (done t, (m, s)) = (refl, inr (inr (l, i, f, m, none, xs, ys, refl, refl, r)))
+          go (stop y, (m, s)) = (refl, raise-row s l (before i) f xs ys y m r)
+      turn-below a b s (l, i, zero, m, none, xs, ys, ea, eb, r) = rw (ea, eb) (refl, (refl, refl))
+      turn-below a b s (l, i, suc f, m, none, xs, ys, ea, eb, r) =
+          rw (ea, eb) (by-code (frame_code ci (some bs) vs l))
+        where
+          made : List Suspended → Option Code → Moved × S
+          made cs o = elim o [
+            | none ↦ (raise l i f cs unsupported m, s)
+            | some x ↦ elim (stmt_at x i) [
+                | none ↦ (raise l i f cs unsupported m, s)
+                | some st ↦ (after_step l i f cs (told_m fa (s_step (some bs) x i st) (m, s)).0 (told_m fa (s_step (some bs) x i st) (m, s)).1.0,
+                    (told_m fa (s_step (some bs) x i st) (m, s)).1.1)
+              ]
+          ]
+
+          by-step : (x : Step SControl × M)
+              → Turned (after_step l i f xs x.0 x.1.0, x.1.1) (after_step l i f ys x.0 x.1.0, x.1.1)
+          by-step (done sc, (m, s)) = (refl, moved-row s l i f xs ys sc m r)
+          by-step (stop y, (m, s)) = (refl, raise-row s l i f xs ys y m r)
+
+          by-code : (o : Option Code) → Turned (made xs o) (made ys o)
+          by-code none = (refl, raise-row s l i f xs ys unsupported m r)
+          by-code (some x) = elim (stmt_at x i)
+              as (λ o. Turned
+                (elim o [
+                  | none ↦ (raise l i f xs unsupported m, s)
+                  | some st ↦ (after_step l i f xs (told_m fa (s_step (some bs) x i st) (m, s)).0 (told_m fa (s_step (some bs) x i st) (m, s)).1.0,
+                      (told_m fa (s_step (some bs) x i st) (m, s)).1.1)
+                ])
+                (elim o [
+                  | none ↦ (raise l i f ys unsupported m, s)
+                  | some st ↦ (after_step l i f ys (told_m fa (s_step (some bs) x i st) (m, s)).0 (told_m fa (s_step (some bs) x i st) (m, s)).1.0,
+                      (told_m fa (s_step (some bs) x i st) (m, s)).1.1)
+                ])) [
+            | none ↦ (refl, raise-row s l i f xs ys unsupported m r)
+            | some st ↦ by-step (told_m fa (s_step (some bs) x i st) (m, s))
+          ]
+
+      turn-rel : (a b : State) (s : S) → Rel s a b → Turned (turned a s) (turned b s)
+      turn-rel a b s (inl e) =
+          subst (λ b. Turned (turned a s) (turned b s)) e (refl, same (turned a s).1 (turned a s).0)
+      turn-rel a b s (inr (inl t)) = turn-top a b s t
+      turn-rel a b s (inr (inr r)) = turn-below a b s r
+
+      -- ---- The runs
+
+      abbrev after_turn : ℕ → Moved × S → Option (Left S)
+      after_turn n x = elim x.0 [
+        | going st ↦ versions_go fa lim ci (some bs) vs never n st x.1
+        | stopped q m ↦ some (q, (m, x.1))
+      ]
+
+      abbrev Ended : Left S → Option (Left S) → Type 0
+      Ended l o = (l2 : Left S) × (o ≡ some l2) × (seen l2 ≡ seen l)
+
+      ends-rel : (n : ℕ) (a b : State) (s : S) (l : Left S)
+          → Rel s a b
+          → versions_go fa lim ci (some bs) vs never n a s ≡ some l
+          → (l2 : Left S) × (versions_go fa lim ci (some bs) vs never n b s ≡ some l2) × (seen l2 ≡ seen l)
+      ends-rel zero a b s l r e = absurd cc
+      ends-rel (suc n) a b s l r e =
+          go (λ a b s r e. ends-rel n a b s l r e) (turned a s) (turned b s) (turn-rel a b s r) e
+        where
+          pair : {A B : Type 0} {a a2 : A} {b b2 : B} → a ≡ a2 → b ≡ b2 → ◌≡◌ {A = A × B} (a, b) (a2, b2)
+          pair p q = cc (p, q)
+
+          go : ((a b : State) (s : S) → Rel s a b → versions_go fa lim ci (some bs) vs never n a s ≡ some l
+                → Ended l (versions_go fa lim ci (some bs) vs never n b s))
+              → (x y : Moved × S) → Turned x y → after_turn n x ≡ some l → Ended l (after_turn n y)
+          go ih (going a, s) (going b, t) (et, r) e =
+              subst (λ t. Ended l (versions_go fa lim ci (some bs) vs never n b t)) et (ih a b s r e)
+          go ih (going a, s) (stopped q m, t) (et, r) e = absurd r
+          go ih (stopped q m, s) (going b, t) (et, r) e = absurd r
+          go ih (stopped q m, s) (stopped q2 m2, t) (et, r) e =
+              let w : ◌≡◌ {A = Left S} (q, (m, s)) l = cc e in
+              ((q2, (m2, t)), refl,
+                sym (ap (λ (z : Result × S). (z.0, (Machine.process m2, z.1))) (pair r.0 et))
+                ∙ sym (ap (λ (z : Process × List TraceEntry). (q, (z.0, s))) r.1)
+                ∙ ap seen w)
+
+      -- **Where `I` holds before statement `i` of `c`, the machine ends from there in `z` as it does in `c`:** the same
+      -- result, process and binding state, whoever called.
+      pub entered-same : (i f : ℕ) (m : Machine) (cs : List Suspended) (s : S) (l : Left S)
+          → I i m
+          → Ends fa lim ci (some bs) vs (at k i f m cs none) s l
+          → (l2 : Left S) × Ends fa lim ci (some bs) vs (at w i f m cs none) s l2 × (seen l2 ≡ seen l)
+      entered-same i f m cs s l q (n, h) =
+          let r = ends-rel n (at k i f m cs none) (at w i f m cs none) s l (inr (inl (i, f, cs, none, m, m, refl, refl, refl, q))) h in
+          (r.0, (n, r.1), r.2)
