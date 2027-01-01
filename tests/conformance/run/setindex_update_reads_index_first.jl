@@ -1,4 +1,3 @@
-# `a[i] op= v` (#2090, #2457): the index, an expression, is evaluated first and once; then `a[i] op v`,
-# whose `getindex` reads `a`, here undefined, before `v` is evaluated.
+# Case 0016 (#3668). rc2 prints index. Reading the receiver first stops after 0.
 println(0)
 a[(println("index"); 1)] += (println("value"); 2)
