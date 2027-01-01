@@ -1278,9 +1278,9 @@ The policy:
   why the function can't come from Base's source yet, with the issue that would let it. A new stand-in's
   row is written with `?`, and the presubmit's check fails until it says why. The stand-ins held before
   the audit say `before #2725`.
-- **A stand-in defers where the prelude has rc1's method:** it refuses with R1507 (`deferred`), and
-  `eval_ir` runs the prelude's method. Any other refusal stands, so a program is refused, never answered
-  wrongly.
+- **A stand-in defers where the prelude has rc1's method:** it refuses, and `eval_ir` runs the method
+  that dispatch finds in the prelude (`defers`, #4424; before, only after R1507). Where dispatch finds
+  none that runs, the builtin's own refusal stands, so a program is refused, never answered wrongly.
 - **A stand-in is retired** when Base's own source for it loads and passes the same conformance programs
   and difftests (#2748, the maintainer's decision B): its row leaves `builtins.tsv`, and the audit keeps
   it after the table's rows as `retired`, its reason naming the issue and the prelude's block. The name
