@@ -2022,6 +2022,54 @@ fn used_caps(b: &Res, cs: Vec<(Vec<u8>, usize, usize)>) -> Vec<(Vec<u8>, usize, 
     out
 }
 
+/// Whether a resolved tree reads a static parameter (`sc.reads_static`, #2061).
+fn reads_static(r: &Res) -> bool
+    ensures { result ≡ sc.reads_static r.now }
+{
+    match r {
+        Res::Static(_) => true,
+        Res::SetSlot(_, v) => reads_static(v),
+        Res::App(p) => reads_static(&p.0) | reads_static(&p.1),
+        Res::SetGlobal(_, v) => reads_static(v),
+        Res::Block(_, b) => reads_static(b),
+        Res::Init(_, p) => reads_static(&p.0) | reads_static(&p.1),
+        Res::Loop(_, p) => reads_static(&p.0) | reads_static(&p.1),
+        Res::Seq(p) => reads_static(&p.0) | reads_static(&p.1),
+        Res::SsaLet(_, p) => reads_static(&p.0) | reads_static(&p.1),
+        Res::Destructure(p) => reads_static(&p.0) | reads_static(&p.1),
+        _ => false,
+    }
+}
+
+/// Whether a computed type names a static parameter (`sc.static_type`, #2061).
+fn static_type(env: &[Frame], ns: &[crate::TNode]) -> bool
+    ensures { result ≡ sc.static_type env.now ns.now }
+{
+    match ns.split_first() {
+        None => false,
+        Some((crate::TNode::Name(x), rest)) => is_static(env, x) | static_type(env, rest),
+        Some((_, rest)) => static_type(env, rest),
+    }
+}
+
+/// Whether one of a signature's types does (`sc.static_signature`, #2061).
+fn static_signature(env: &[Frame], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ sc.static_signature env.now ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((t, rest)) => {
+            let here = match t {
+                Some(PType::Name(x)) => is_static(env, x),
+                Some(PType::Curly(ns)) => static_type(env, ns),
+                Some(PType::Va(_, ns)) => static_type(env, ns),
+                _ => false,
+            };
+            here | static_signature(env, rest)
+        }
+    }
+}
+
 /// A closure's state as its body starts (`sc.closure_st`).
 fn closure_st(ns: &[Vec<u8>], cs: &[(Vec<u8>, usize, usize)], st: State) -> State
     ensures { result ≡ sc.closure_st ns.now cs.now st }
@@ -2248,16 +2296,13 @@ fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
     ensures { result ≡ sc.closure_case known.now env.old lf f at ps body st (λ e s. sc.res known.now e true body s) }
     ensures same { env.new ≡ env.old }
 {
-    // A closure inside a method with static parameters (#1519) isn't supported yet.
-    if has_static(env) {
-        return closure_fin(lf, env, f, Res::Bad, st);
-    }
     match params(&ps) {
         None => closure_fin(lf, env, f, Res::Bad, st),
         Some((ns, ts)) => {
             let ts = if crate::is_kwd_mark(&f) | at_top(env) { ts } else { sig_types(env, &ts) };
             let unsupported = if crate::is_kwd_mark(&f) { kw_captures(env, &ns, &ts) } else { captures_signature(env, &ts) };
-            if unsupported {
+            // A closure that names a static parameter of the method around it (#1519) isn't supported yet.
+            if unsupported | static_signature(env, &ts) {
                 return closure_fin(lf, env, f, Res::Bad, st);
             }
             let cs = caps_of(env, ns.len());
@@ -2273,9 +2318,10 @@ fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
             env.remove(0);
             env.remove(0);
             let State { names, warns, err } = st2;
+            let barred = reads_static(&rb);
             let used = used_caps(&rb, cs);
             let g = copy(&f);
-            let r = Res::Closure(f, at, names, ts, used, Box::new(Res::Block(ids, Box::new(rb))));
+            let r = if barred { Res::Bad } else { Res::Closure(f, at, names, ts, used, Box::new(Res::Block(ids, Box::new(rb)))) };
             closure_fin(lf, env, g, r, State { names: outer, warns, err })
         }
     }
