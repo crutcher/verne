@@ -10,9 +10,9 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use name_of
 from julia.State use
-    Cell, Defs, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, placed, primitive, ptr,
-    ref, struct, sym, typ, union
-from julia.Lists use all_of, if_some, join, len, same
+    Cell, Defs, Place, Ref, Text, Ty, Val, Vals, bits, defined, empty, entry, gap, inside, item, layout, letters, more, nowhere, placed, primitive, ptr,
+    ref, struct, sym, typ, type, union
+from julia.Lists use all_of, if_some, join, len, same, then_some
 from julia.Verbs use Do, Ticket, FLOOR, TOP, base, fixed, publish, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
 from julia.Types use alike, decl, field_types, is_named, isa_type, params, same_ty, typeof, wrapper
 from julia.Layout use laid_down, Layout, concrete, element, fields_placed, layout_of, stride
@@ -22,6 +22,7 @@ from julia.Written use written_place, written_val
 from julia.Rows use
     Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, type_error, undefined_behavior, unit
 from julia.Fields use cells, elements, filled, is_memory, loaded, memory_type, ref_type, store_of, window
+from julia.Options use Setting, OPTIONS, null, text_of, value
 from julia.Orders use Access, fitting, order_of, reading, refused, two_orders, writing
 
 -- ---- Making a Memory
@@ -339,18 +340,21 @@ peek_bytes bs o n = cond (leb (o + n) (len bs)) (give (cut o n (of_byte_list bs)
 abbrev pub POOLS : Text
 POOLS = bytes "threads in each pool"
 abbrev pub c_variable : Text → Option ℕ
-c_variable x = cond (same x (bytes "jl_n_threads")) (some 1) (cond (same x POOLS) (some (2 ^ 32)) none)
+c_variable x = cond (same x (bytes "jl_n_threads")) (some 1) (cond (same x POOLS) (some (2 ^ 32)) (cond (same x (bytes "jl_n_threadpools")) (some 2)
+  (cond (same x (bytes "jl_n_gcthreads")) (some 0) none)))
 
 abbrev pub peek : Place → ℕ → ℕ → Do ℕ
 peek (inside r) o n = peek_object r o n
 peek (letters x) o n = peek_bytes (join x (0 ∷ [])) o n
 peek (layout t x k) o n = cond (leb (o + n) k) (give (cut o n x)) (undefined_behavior "a read past the end of a layout record")
+peek (defined t k) o n = not_yet "the bytes of a module or a TypeName"
 peek nowhere o n = undefined_behavior "a read through a pointer to nothing"
 peek (entry N.jl_gc_have_pending_finalizers) o n = give 0
 peek (entry f) o n = elim (c_variable (name_of f)) [ some x ↦ give (cut o n x) | none ↦ not_yet "the bytes of something in C" ]
 
 abbrev pub poke : Place → ℕ → ℕ → ℕ → Do Val
 poke (inside r) o n x = poke_object r o n x
+poke (defined t k) o n x = not_yet "a write into a module or a TypeName"
 poke nowhere o n x = undefined_behavior "a write through a pointer to nothing"
 poke _ o n x = undefined_behavior "a write to what never changes"
 
@@ -362,12 +366,17 @@ target t = elim (params t) [ typ u ∷ _ ↦ u | _ ↦ K.Any ]
 abbrev pub hides_more : Ty → Bool
 hides_more t = is_memory t || is_named K.Array′ t || alike K.String t || alike K.Symbol t || alike K.SimpleVector t || alike K.Module t
 
+-- The one value of `Type{Union{}}` lies in memory as `Core.TypeofBottom`'s.
+abbrev pub held : Ty → Ty
+held (type (typ Ty.bottom)) = K.TypeofBottom
+held t = t
+
 -- What a program may use a `Ptr{T}` for: T is Any, or it has a layout. In one move, only for 1, 2, 4, 8 or 16 bytes.
 abbrev pub pointer_fits : String → Val → Bool → Do (Unit {0})
 pointer_fits who (ptr t p o) at_once = do
   D ← definitions
   cond (alike K.Any (target t)) (give tt)
-    (cond (not (concrete D (target t)) || hides_more (target t)) (complain K.ErrorException (join (bytes who) (bytes ": invalid pointer")))
+    (cond (not (concrete D (held (target t))) || hides_more (target t)) (complain K.ErrorException (join (bytes who) (bytes ": invalid pointer")))
     (elim (layout_of D (target t)) [
         none ↦ not_yet "a type nested so deep"
       | some l ↦ cond (not l.inline) (not_yet "an object's own bytes, through a pointer")
@@ -421,6 +430,24 @@ abbrev pub global_pointer : Ty → Text → ℕ → ℕ → Do Val
 global_pointer t x o i = cond (same x (bytes "jl_n_threads_per_pool")) (give (ptr (target t) (entry (N.other POOLS)) 0))
   (do n ← peek (entry (N.other x)) (o + (i - 1) * 4) 4; give (bits (target t) n))
 
+-- `jl_options`, what Julia was started with. Options.antt says for which command line that is.
+abbrev pub set_to : List Ty → List Setting → Option Vals
+set_to [] [] = some empty
+set_to (t ∷ ts) (s ∷ ss) = then_some (set_to ts ss) (λ vs. some (more (elim s [
+    value n ↦ bits t n
+  | null ↦ ptr t nowhere 0
+  | text_of x ↦ ptr t (entry (N.other (join (bytes "jl_options.") x))) 0
+  ]) vs))
+set_to ts ss = none
+
+abbrev pub options_row : Ty → Do Val
+options_row t = do
+  D ← definitions
+  elim (then_some (decl D t) (λ d. cond (same d.name (bytes "JLOptions")) (set_to (field_types D t) OPTIONS) none)) [
+      some vs ↦ give (struct t vs)
+    | none ↦ not_yet "jl_options read as something else than a JLOptions"
+    ]
+
 -- The `i`th value of type `T` from a pointer. If `T` is a reference, the cell itself.
 abbrev pub pointerref_row : Val → Val → Do Val
 -- `jl_uv_stdout` and its like are variables that hold the address of a `uv_stream_t` (julia.h:2788–2790). That's no `ios_t`, so its address isn't
@@ -428,6 +455,7 @@ abbrev pub pointerref_row : Val → Val → Do Val
 pointerref_row (ptr t (entry (N.other x)) zero) (bits _ (suc zero)) =
   cond (same x (bytes "jl_uv_stdin") || same x (bytes "jl_uv_stdout") || same x (bytes "jl_uv_stderr"))
     (give (ptr (target t) (entry (N.other (42 ∷ x))) 0)) (global_pointer t x 0 1)
+pointerref_row (ptr t (entry N.jl_options) zero) (bits _ (suc zero)) = options_row (target t)
 pointerref_row (ptr t (entry (N.other x)) o) (bits _ i) = global_pointer t x o i
 pointerref_row (ptr t p o) (bits _ i) = do
   D ← definitions

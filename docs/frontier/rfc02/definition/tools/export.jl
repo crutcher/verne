@@ -763,7 +763,7 @@ const LOWERINGS = IdDict{Any,Vector{Any}}()   # what the lowerer was asked in th
 
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program; freeze = false)
-    empty!(K.OPEN_QUESTIONS); empty!(K.LOWERED); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+    empty!(K.OPEN_QUESTIONS); empty!(K.LOWERED); empty!(K.EDITIONS); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
     # The prelude keeps what a generator made. A run that finds it there from an earlier one doesn't call the generator, and so doesn't ask which
     # methods that takes. The image begins with nothing kept.
     K.P.GENERATED.first = nothing
@@ -785,7 +785,8 @@ function toy!(p::Program; freeze = false)
             steps[], false, e
         end
     end
-    LOWERINGS[p.f] = copy(K.LOWERED)
+    # The editions come last, without an answer of the lowerer: should it be asked once more than here, the definition refuses what stands there.
+    LOWERINGS[p.f] = [K.LOWERED; unique((m, Int(ed), nothing) for (m, ed) in K.EDITIONS)]
     union!(get!(() -> Base.IdSet{Any}(), asked_calls, p), K.QUESTIONS)
     union!(get!(() -> Base.IdSet{Any}(), open_calls, p), K.OPEN_QUESTIONS)
     look_at_detours!(p.trace)

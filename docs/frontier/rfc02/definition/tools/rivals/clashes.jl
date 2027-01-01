@@ -11,11 +11,16 @@ function places(test, xs, ys)
     for i in 1:max(length(xs), length(ys))
         i > length(xs) && return !va(ys[i]) && ys[i] isa Union{Type,TypeVar}
         i > length(ys) && return !va(xs[i]) && xs[i] isa Union{Type,TypeVar}
-        (va(xs[i]) || va(ys[i])) && return false
+        va(xs[i]) && return false
+        if va(ys[i])
+            isdefined(ys[i], :T) || return false
+            return !any(va, xs[i:end]) ? any(x -> x isa Union{Type,TypeVar} && test(x, ys[i].T), xs[i:end]) :
+                any(x -> x isa Union{Type,TypeVar} && test(x, ys[i].T), xs[i:findfirst(va, xs)-1])
+        end
         x, y = xs[i], ys[i]
         if x isa Union{Type,TypeVar} && y isa Union{Type,TypeVar}
             test(x, y) && return true
-        elseif isbits(x) && isbits(y)
+        elseif isbits(x) && isbits(y) || x isa Symbol && y isa Symbol
             typeof(x) === typeof(y) && x !== y && return true
         end
     end
@@ -34,10 +39,18 @@ function many(a, t)
     t isa DataType || return false
     a.name !== t.name || a.name !== Tuple.name && any(v -> any(p -> p === v, t.parameters), loose)
 end
-function invariant(a, b)
+function lacks(@nospecialize(l), a)
+    l isa Union && return lacks(l.a, a) || lacks(l.b, a)
+    roomy(l) && clashes(l, a)
+end
+function invariant(a, b, k=32)
+    k == 0 && return false
     named(a) || return false
-    b isa TypeVar && return (a.name !== Tuple.name || isconcretetype(a)) && clashes(a, b.ub)
-    named(b) && return a.name !== b.name
+    plain = a.name !== Tuple.name || isconcretetype(a)
+    b isa TypeVar && return plain && (clashes(a, b.ub) || lacks(b.lb, a))
+    named(b) && return a.name !== b.name || places((x,y)->invariant(x,y,k-1), collect(Any,a.parameters), collect(Any,b.parameters))
+    b isa Union && return plain && clashes(a, b)
+    b === Union{} && return a.name !== Tuple.name
     istypeof(b) && return supertype(a) === Function
     b isa UnionAll && return many(a, b)
     false
@@ -59,6 +72,7 @@ function clashes(@nospecialize(a), @nospecialize(t), k=32)
     t isa Union && return clashes(a, t.a, k-1) && clashes(a, t.b, k-1)
     t isa TypeVar && return clashes(a, t.ub, k-1)
     isobj(a) && istypeof(t) && return a.T isa DataType && t.T isa Union{Type,TypeVar} && invariant(a.T, t.T)
+    istypeof(t) && return named(a) && a !== Core.AnyType && (isany(a) || (p = supertype(a); named(p) && clashes(p, t, k-1)))
     named(t) || return false
     if isobj(a)
         return !(isany(t) || typeof(a.T) === t || t === Core.AnyType)
@@ -86,7 +100,7 @@ n = c = ruled = bad = 0
 # each argument of any call, against each slot type of any method: the strongest use of the test
 args = unique(Any[p for t in calls for p in t.parameters if !(p isa Core.TypeofVararg)])
 slots = unique(Any[Base.rewrap_unionall(p, m.sig) for m in ms for p in Base.unwrap_unionall(m.sig).parameters if !(p isa Core.TypeofVararg)])
-using Random; Random.seed!(1231)
+using Random; Random.seed!(parse(Int, get(ENV, "SEED", "1231")))
 if isempty(ARGS)
     more = shuffle!([s for s in slots if !Base.has_free_typevars(s)])[1:min(end,2500)]
     append!(empty!(args), more); append!(args, Any[Core.TypeEgal{s} for s in more])
@@ -110,3 +124,23 @@ for t in calls, m in ms
     end
 end
 println(ruled, " applicable pairs of calls and methods, none ruled out unless named above")
+# The calls that Julia compiled for its own image, each against all methods of the same function
+object(@nospecialize(p)) = p isa Core.TypeEq && p.T isa Type && !Base.has_free_typevars(p.T) ? Core.TypeEgal{p.T} : p
+told = fits = out = 0
+for m in ms, mi in Base.specializations(m)
+    isempty(ARGS) || break
+    t = mi.specTypes
+    t isa DataType && !any(va, t.parameters) || continue
+    t = try Tuple{map(object, collect(Any, t.parameters))...} catch; continue end
+    x = Base.unwrap_unionall(Base.unwrap_unionall(m.sig).parameters[1])
+    for n in get(heads, x isa DataType ? x.name : nothing, Method[])
+        global told += 1
+        ruled_out = clashes(t, n.sig)
+        global out += ruled_out
+        if t <: n.sig
+            global fits += 1
+            ruled_out && println("WRONG CALL ", t, " ", n.sig)
+        end
+    end
+end
+println(told, " pairs of a compiled call and a method: ", fits, " fit, ", out, " ruled out, none of them wrongly unless named above")

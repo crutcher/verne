@@ -26,6 +26,7 @@ const DIRECTORIES = Base.IdSet{Module}()   # modules whose public names an image
 # Dynamic modules belong to one script. Their numbers follow the image.
 const SCRIPT = Ref(false)
 const BARE = Module[]
+const EDITIONS = Any[]  # the modules whose edition this run asked for, each with the answer
 const LOWERED = Any[]   # what this run asked the lowerer: module, edition, and the answer
 # A type that still has a variable in it, as while `Vector{T} where T` is put together, is new each time. The question is then noted with its kind.
 closed(@nospecialize(p)) = p isa Type && Base.has_free_typevars(p) ? (Base.isType(p) ? typeof(p.parameters[1]) : Any) : p
@@ -621,6 +622,7 @@ function foreign_call!(st, fr, s::Expr)
         push!(LOWERED, (m, edition, reply))
         return store!(fr, reply)
     end
+    c === :jl_get_module_edition && push!(EDITIONS, (args[1], ccall(:jl_get_module_edition, UInt32, (Any,), args[1])))
     c === :jl_get_tls_world_age && return store!(fr, fr.world)
     c === :verne_event && throw(Stop("no task can go on before something happens outside"))
     if c in (:jl_exit, :verne_exit)

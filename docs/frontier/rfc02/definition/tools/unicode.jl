@@ -1,7 +1,7 @@
-# Writes src/Unicode.antt: what Julia 1.14.0-rc1 knows of characters and of operators, asked from it, as lists.
+# Writes src/Unicode.antt: what Julia 1.14.0-rc2 knows of characters and of operators, asked from it, as lists.
 #
-#     julia -O1 --startup-file=no tools/unicode.jl RC1_SRC > src/Unicode.antt      # RC1_SRC: the `src` folder of its sources
-VERSION == v"1.14.0-rc1" || error("this is for Julia 1.14.0-rc1")
+#     julia -O1 --startup-file=no tools/unicode.jl RC2_SRC > src/Unicode.antt      # RC2_SRC: the `src` folder of its sources
+VERSION == v"1.14.0-rc2" || error("this is for Julia 1.14.0-rc2")
 const ALL = 0x000000:0x10ffff
 asked(f) = @eval [Int(ccall($(QuoteNode(f)), UInt32, (UInt32,), c)) for c in ALL]
 
@@ -22,7 +22,7 @@ end
 pairs_of(name, what, xs) = println("\n-- ", what, "\nabbrev pub ", name, " : List (ℕ × ℕ)\n", name, " = [\n", filled(string("(", a, ", ", b, ")") for (a, b) in xs), "\n]")
 filled(g::Base.Generator) = filled(collect(g))
 
-println("-- What Julia knows of characters and operators: tables that its C libraries hold, written by tools/unicode.jl from Julia 1.14.0-rc1's answers.")
+println("-- What Julia knows of characters and operators: tables that its C libraries hold, written by tools/unicode.jl from Julia 1.14.0-rc2's answers.")
 println("from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌")
 println("from native.Bool use leb\nfrom std.Bool use Bool, cond, false, true\nfrom std.List use List, [], ◌∷◌")
 println("""

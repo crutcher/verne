@@ -1,21 +1,21 @@
 -- Binding flags are input, like the values of globals. The image has the public part of a
 -- module's table in binding order only where reflection needs it. The order is not lexical.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, suc, zero
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 from text.TextBytes use bytes
-from julia.State use Cell, Event, Meaning, Ref, public_flags, Text, Ty, Val, bits, constant, declared, def, directory, main_order, means, sym, variable
-from julia.Globals use own
-from julia.Types use alike, same_ty, super_of
+from julia.State use Cell, Event, Meaning, Ref, public_flags, Text, Ty, Val, Vals, bits, constant, declared, def, directory, main_order, means, sym, variable
+from julia.Globals use exported, own
+from julia.Types use alike, same_ty, super_of, upper
 from julia.Choice use first_in, not_abstract
 use julia.State as S
 use julia.Known as K
 from julia.Known use Symbol
-from julia.Lists use each, find, join, same, upto
-from julia.Verbs use Do, cell, definitions, give, write, ◌>>=◌, ◌>>◌
+from julia.Lists use each, find, join, nth, same, upto
+from julia.Verbs use Do, cell, defines, definitions, give, write, ◌>>=◌, ◌>>◌
 from julia.Rows use not_yet, unit
 from julia.Fields use pushed_vector
 
@@ -42,7 +42,7 @@ public_in t x ((y, exported, deprecated) ∷ ys) =
 
 -- A plain public declaration sets a bit on a binding, even if it
 -- precedes its value. It does not add a partition or advance the world
--- (module.c:1721–1765). Export declarations can do both and stop here.
+-- (module.c:1721–1765). Export declarations can do both.
 abbrev pub Flags : Type 0
 Flags = List (Text × Ref)
 
@@ -59,20 +59,27 @@ changed fs x = elim (find (λ p. same x p.0) fs 0) [
       elim c [ some (some (bits t b)) ↦ give (eqb b 1) | _ ↦ not_yet "missing public flag" ]
   ]
 
-abbrev pub mark : Flags → Entries → List Cell → Do Val
-mark fs xs [] = give unit
-mark fs xs (some (sym x) ∷ cs) = elim (find (λ p. same x p.0) fs 0) [
-    some (_, (_, r)) ↦ cond (is_exported x xs) (not_yet "public after export")
-      (do write r 0 (some (bits K.Bool 1)); mark fs xs cs)
+-- `export` sets the same bit, and adds an event for each name that wasn't exported. A name that was declared the other way is an error in Julia.
+abbrev pub mark : Flags → Entries → Bool → List Cell → Do Val
+mark fs xs out [] = give unit
+mark fs xs out (some (sym x) ∷ cs) = elim (find (λ p. same x p.0) fs 0) [
+    some (_, (_, r)) ↦ do
+      D ← definitions
+      before ← changed fs x
+      let was = is_exported x xs || exported 2 x D.events
+      cond (cond out (before && not was) was) (not_yet "a name that is declared both public and exported") (do
+        write r 0 (some (bits K.Bool 1))
+        cond (out && not was) (do defines [] [] (S.exports 2 x ∷ []); give unit) (give unit)
+        mark fs xs out cs)
   | none ↦ not_yet "no public flag for this binding"
   ]
-mark fs xs _ = not_yet "a public declaration without symbols"
+mark fs xs out _ = not_yet "a public declaration without symbols"
 
-abbrev pub declare_public : List Cell → Do Val
-declare_public cs = do
+abbrev pub declare_public : Bool → List Cell → Do Val
+declare_public out cs = do
   D ← definitions
   elim (lookup_directory 2 D.events) [
-      some (true, xs) ↦ mark (flags_of D.events) xs cs
+      some (true, xs) ↦ mark (flags_of D.events) xs out cs
     | _ ↦ not_yet "no binding directory for Main"
     ]
 
@@ -90,7 +97,7 @@ exports_row w m x t = do
   D ← definitions
   elim (lookup_directory m (upto w D.events)) [
       none ↦ not_yet "no export flags for this module in this world"
-    | some p ↦ give (bits t (cond (is_exported x p.1) 1 0))
+    | some p ↦ give (bits t (cond (is_exported x p.1 || exported m x (upto w D.events)) 1 0))
     ]
 
 abbrev pub hidden : Text → Bool
@@ -159,7 +166,6 @@ names_row w m = do
 -- The prefix of the two alias searches calls only old functions. The
 -- first slot of a method signature is the callee. A concrete function
 -- type created since export cannot be the type of any of those callees.
--- A new argument type alone says nothing about the callee.
 abbrev pub fresh : Option ℕ → ℕ → Bool
 fresh none n = false
 fresh (some first) n = leb first n
@@ -176,15 +182,52 @@ fresh_function D first (S.type (S.typ t)) = fresh_type t
   where
     fresh_type : Ty → Bool
     fresh_type (S.named n ps) = fresh first n
+    fresh_type (S.every v t) = fresh_type t
     fresh_type t = false
 fresh_function D first _ = false
 
+-- All that the two searches have as arguments is older than the program, too: modules, symbols, lists of them, and the types that Base's names mean.
+-- So a method applies to none of their calls if one argument has to be of a type that was made since.
+abbrev mutual
+  pub new_value : Option ℕ → Ty → Bool
+  new_value first (S.every v t) = new_value first t
+  new_value first (S.union a b) = new_value first a && new_value first b
+  new_value first (S.named n ps) = fresh first n || new_parameter first ps
+  new_value first (S.type (S.typ t)) = new_value first t
+  new_value first (S.only (S.typ t)) = new_value first t
+  new_value first _ = false
+
+  pub new_parameter : Option ℕ → Vals → Bool
+  new_parameter first (S.more (S.typ t) ps) = new_value first t || new_parameter first ps
+  new_parameter first (S.more v ps) = new_parameter first ps
+  new_parameter first _ = false
+
+-- `Type{<:New}` has one older member, Union{}, which Base calls Bottom. These are the functions that the searches call with what a name means.
+abbrev pub sees_types : S.Defs → Ty → Bool
+sees_types D (S.named n ps) = elim (nth D.types n) [
+    some d ↦ same d.name (bytes "#has_free_typevars") || same d.name (bytes "#print_without_params") || same d.name (bytes "#unwrap_unionall")
+  | none ↦ true ]
+sees_types D (S.type (S.typ (S.named n ps))) = false  -- a constructor
+sees_types D (S.type (S.typ (S.every v t))) = false
+sees_types D t = true
+
+abbrev pub new_upper : Option ℕ → Vals → Bool
+new_upper first (S.more (S.typ (S.type (S.typ (S.var v)))) ps) = new_value first (upper v) || new_upper first ps
+new_upper first (S.more v ps) = new_upper first ps
+new_upper first _ = false
+
+abbrev pub out_of_reach : S.Defs → Option ℕ → Ty → Bool
+out_of_reach D first (S.every v t) = out_of_reach D first t
+out_of_reach D first (S.named n (S.more (S.typ f) ps)) = new_parameter first ps || (new_upper first ps && not (sees_types D f))
+out_of_reach D first t = false
+
 abbrev pub preserves_aliases : S.Defs → Option ℕ → Event → Bool
 preserves_aliases D first (means m x a) = eqb m 2
+preserves_aliases D first (S.exports m x) = not (eqb m 1)
 preserves_aliases D first (S.name_hint n r) = fresh first n
 preserves_aliases D first (S.sets_super n t) = fresh first n
 preserves_aliases D first (S.sets_types n ts) = fresh first n
-preserves_aliases D first (S.adds m) = fresh_function D first (first_in m.sig)
+preserves_aliases D first (S.adds m) = fresh_function D first (first_in m.sig) || out_of_reach D first m.sig
 preserves_aliases D first _ = false
 
 abbrev pub unchanged : S.Defs → Option ℕ → List Event → Bool
@@ -209,16 +252,50 @@ also_false true = refl
 also_false false = refl
 
 pub stale : (D : S.Defs) (first : Option ℕ) (m : S.Method) (before after : List Event) →
-  fresh_function D first (first_in m.sig) ≡ false →
+  preserves_aliases D first (S.adds m) ≡ false →
   unchanged D first (join before (S.adds m ∷ after)) ≡ false
 stale D first m [] after h = rw h refl
 stale D first m (e ∷ es) after h =
   rw (stale D first m es after h) (also_false (preserves_aliases D first e))
 
--- In particular a method on an old function is refused independently
--- of its argument types and of the declarations in the current world.
+-- In particular a method on an old function is refused if old values could be its arguments, whatever the declarations in the current world.
 pub old_callee : (D : S.Defs) (first n : ℕ) (ps : S.Vals) (m : S.Method) (before after : List Event) →
-  first_in m.sig ≡ S.named n ps → leb first n ≡ false →
+  first_in m.sig ≡ S.named n ps → leb first n ≡ false → out_of_reach D (some first) m.sig ≡ false →
   unchanged D (some first) (join before (S.adds m ∷ after)) ≡ false
-old_callee D first n ps m before after sig old =
-  stale D (some first) m before after (rw sig (rw old refl))
+old_callee D first n ps m before after sig old within =
+  stale D (some first) m before after (rw sig (rw (old, within) refl))
+
+-- ---- Modules that the program made, and those of Julia's image
+
+-- What came after the image's own events, if the image says where they end.
+abbrev pub since_image : List Event → Option (List Event)
+since_image [] = none
+since_image (S.inventory n xs ∷ es) = some es
+since_image (e ∷ es) = since_image es
+
+abbrev pub makes_module : ℕ → Event → Bool
+makes_module m (means k x (constant (some (def t n)))) = eqb m k && eqb m n && alike t K.Module
+makes_module m _ = false
+
+abbrev pub any_event : (Event → Bool) → List Event → Bool
+any_event f [] = false
+any_event f (e ∷ es) = f e || any_event f es
+
+-- A `module` has its own name as a constant from the moment when it's made. `Module(:x)` makes none, and its parent is Main. Of Julia's own modules only
+-- Base and Main have that parent.
+abbrev pub in_image : S.Defs → ℕ → Do Bool
+in_image D m = cond (leb m 2) (give true) (elim (since_image D.events) [
+    some es ↦ give (older es)
+  | none ↦ cond (any_event (makes_module m) D.events) (not_yet "where the image's own modules end") (give (older [])) ])
+  where
+    parent_of : S.Defs → ℕ → ℕ
+    parent_of D m = elim (nth D.modules m) [ some p ↦ p.1 | none ↦ 2 ]
+    older : List Event → Bool
+    older es = not (any_event (makes_module m) es) && not (eqb (parent_of D m) 2)
+
+-- The module around `m` in which a macro finds Base's names (toplevel.c, jl_base_relative_to): Core, Base, the compiler or, if none of them is, Base.
+abbrev pub top_module : List (Text × ℕ) → ℕ → ℕ → Do ℕ
+top_module ms zero m = not_yet "modules without an end"
+top_module ms (suc k) m = cond (leb m 1) (give m) (elim (nth ms m) [
+    some (x, p) ↦ cond (eqb p 1 && same x (bytes "Compiler")) (give m) (cond (eqb p m || eqb m 2) (give 1) (top_module ms k p))
+  | none ↦ not_yet "no such module" ])

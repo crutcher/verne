@@ -71,7 +71,7 @@ nice -n 19 ./check.sh --no-cache src
 wc -l src/*.antt *.ts
 ```
 
-On 1 January 2027 AnTT accepted 2,966 declarations in 31 modules, zero with holes. We made the images once, in one checkout.
+On 1 January 2027 AnTT accepted 2,961 declarations in 31 modules, zero with holes. We made the images once, in one checkout.
 
 Sample calls collect methods. The proofs use the images, never the lists of expected sample answers ([image.sh](image.sh#L4), `../definition/tools/export.jl:1229–1287` and [check.sh](check.sh#L7)). In each image Julia includes the checkout path in two comments about `detours`. `image.sh` makes just these paths relative, keeping the file and line. `check.sh` verifies the full files before building a fresh AnTT project.
 

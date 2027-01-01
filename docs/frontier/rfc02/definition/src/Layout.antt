@@ -1,4 +1,4 @@
--- How the bytes of a type lie, as rc1 lays them out on x86-64. Who looks at this: raw pointers, `sizeof` and `isbitstype`, the runtime's record of
+-- How the bytes of a type lie, as rc2 lays them out on x86-64. Who looks at this: raw pointers, `sizeof` and `isbitstype`, the runtime's record of
 -- a type, the addresses that objects get, and a Memory that shows another's bytes. A field that's read by its name never does, nor does an
 -- element of an ordinary Memory.
 from Prim.Native.Nat use ℕ, max, suc, zero, ◌*◌, ◌+◌, ◌/◌
@@ -7,12 +7,12 @@ from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
-    Decl, Defs, Kind, Ref, Ty, Val, Vals, abstract, bottom, boxed, empty, every, more, mutable, named, only, plain, primitive, tvar, typ, type,
+    Decl, Defs, Kind, Ref, Ty, Val, Vals, Var, abstract, bottom, boxed, empty, every, more, mutable, named, only, plain, primitive, tvar, typ, type,
     union, var
 from julia.Lists use if_some, join, len, nth, then_some
 from julia.Types use alike, decl, field_types, has_ty, is_named, kind_of, members, open_ty, params, super_of, types_given, unbound, var_ref
 from julia.Known use
-    DataType, GenericMemory′, NamedTuple′, Tuple′, TypeEgal, TypeEq, TypeofBottom, Union, UnionAll
+    Any, DataType, GenericMemory′, NamedTuple′, Tuple′, TypeEgal, TypeEq, TypeofBottom, Union, UnionAll
 
 pub record Layout : Type 0 where
   pub size : ℕ  -- bytes of a value
@@ -165,18 +165,66 @@ given_tys [] = []
 given_tys (typ t ∷ vs) = t ∷ given_tys vs
 given_tys (_ ∷ vs) = given_tys vs
 
--- **Does the layout of a field of this type wait for a variable that isn't bound in `bs`?** rc1's own rule, `layout_uses_free_typevars`, case by case.
--- It says so of every tuple type that isn't concrete, also of one without a variable, such as `Tuple{Real}`.
-abbrev pub waits_in : ℕ → Defs → List Ref → Ty → Option Bool
-waits_in zero D bs t = none
-waits_in (suc n) D bs (var v) = some (unbound (var_ref v) bs)
-waits_in (suc n) D bs (every v t) = cond (open_ty bs (every v t)) (some true) (waits_in n D (var_ref v ∷ bs) t)
-waits_in (suc n) D bs (union a b) = cond (some_merge D (parts D false bs (union a b))) (some true) (either_is (waits_in n D bs a) (waits_in n D bs b))
-waits_in (suc n) D bs (named k ps) = cond (concrete D (named k ps) || always_boxed D bs (named k ps)) (some false) (cond (eqb k Tuple′) (some true)
-  (any_waits (waits_in n D bs) (cond (eqb k NamedTuple′) (given_tys (params (named k ps))) (field_types D (named k ps)))))
-waits_in (suc n) D bs (type (typ t)) = cond (open_ty bs t) (waits_in n D bs t) (some false)
-waits_in (suc n) D bs (only (typ t)) = cond (open_ty bs t) (waits_in n D bs t) (some false)
-waits_in (suc n) D bs t = some false
+-- Is this parameter of a declaration free of bounds?
+abbrev pub boundless : Var → Bool
+boundless (tvar r x bottom t) = alike Any t
+boundless _ = false
+
+abbrev pub all_boundless : List Var → Bool
+all_boundless [] = true
+all_boundless (v ∷ vs) = boundless v && all_boundless vs
+
+-- a variable by itself is fine in a parameter without bounds
+abbrev pub in_slot : (Ty → Option Bool) → Ty → Option Bool
+in_slot f (var v) = some false
+in_slot f t = f t
+
+-- **May this type become `Union{}`, whatever its variables that aren't bound in `bs` stand for?** rc2's `bottom_walk`: a type breaks if a variable's value
+-- breaks a bound, and a field that `new` may leave out can have such a type. The answer here is "no" or none: Julia knows more cases with a bound.
+abbrev pub may_break : ℕ → Defs → List Ref → Ty → Option Bool
+may_break zero D bs t = none
+may_break (suc n) D bs (named k ps) = cond (not (open_ty bs (named k ps))) (some false) (cond (eqb k Tuple′)
+  (any_waits (may_break n D bs) (given_tys (params (named k ps))))
+  (elim (nth D.types k) [
+      some d ↦ cond (all_boundless d.params)
+        (either_is (any_waits (in_slot (may_break n D bs)) (given_tys (params (named k ps)))) (elim d.super [ some u ↦ may_break n D [] u | none ↦ none ])) none
+    | none ↦ none ]))
+may_break (suc n) D bs (union a b) = either_is (may_break n D bs a) (may_break n D bs b)
+may_break (suc n) D bs (every v t) = may_break n D (var_ref v ∷ bs) t
+may_break (suc n) D bs t = cond (open_ty bs t) none (some false)
+
+abbrev pub always_given : Option Decl → ℕ
+always_given (some d) = elim d.kind [ plain k ↦ k | boxed k ↦ k | mutable k ↦ k | _ ↦ 0 ]
+always_given none = 0
+
+-- Fields, of which `new` always gives the first `k`. `f` says whether one waits, for one that may hold no value and for one that holds one.
+abbrev pub fields_wait : (Bool → Ty → Option Bool) → (Ty → Bool) → Bool → ℕ → List Ty → Option Bool
+fields_wait f held unset k [] = some false
+fields_wait f held unset zero (t ∷ ts) = either_is (f (not (held t)) t) (fields_wait f held unset zero ts)
+fields_wait f held unset (suc k) (t ∷ ts) = either_is (f (unset && not (held t)) t) (fields_wait f held unset k ts)
+
+-- It waits, or it may turn into `Union{}` where an object may hold no value of it.
+abbrev pub or_breaks : (Bool → Ty → Option Bool) → (Ty → Option Bool) → Bool → Ty → Option Bool
+or_breaks waits breaks unset t = either_is (waits unset t) (cond unset (breaks t) (some false))
+
+-- **Does the layout of a field of this type wait for a variable that isn't bound in `bs`?** rc2's own rule, `layout_uses_free_typevars`, case by case.
+-- It says so of every tuple type that isn't concrete, also of one without a variable, such as `Tuple{Real}`. With `unset` an object may hold no value
+-- of this type: a field that `new` may leave out, or a union's member. Then the type may also turn into `Union{}`.
+abbrev pub waits_in : ℕ → Defs → Bool → List Ref → Ty → Option Bool
+waits_in zero D unset bs t = none
+waits_in (suc n) D unset bs (var v) = some (unbound (var_ref v) bs)
+waits_in (suc n) D unset bs (every v t) = cond (open_ty bs (every v t)) (some true) (waits_in n D unset (var_ref v ∷ bs) t)
+waits_in (suc n) D unset bs (union a b) =
+  let f = or_breaks (λ u x. waits_in n D u bs x) (may_break n D bs) in
+  cond (some_merge D (parts D false bs (union a b))) (some true) (either_is (f true a) (f true b))
+waits_in (suc n) D unset bs (named k ps) =
+  let f = or_breaks (λ u x. waits_in n D u bs x) (may_break n D bs) in
+  cond (concrete D (named k ps) || always_boxed D bs (named k ps)) (some false) (cond (eqb k Tuple′) (some true)
+    (cond (eqb k NamedTuple′) (any_waits (f unset) (given_tys (params (named k ps))))
+      (fields_wait f (always_boxed D bs) unset (always_given (nth D.types k)) (field_types D (named k ps)))))
+waits_in (suc n) D unset bs (type (typ t)) = cond (open_ty bs t) (or_breaks (λ u x. waits_in n D u bs x) (may_break n D bs) true t) (some false)
+waits_in (suc n) D unset bs (only (typ t)) = cond (open_ty bs t) (or_breaks (λ u x. waits_in n D u bs x) (may_break n D bs) true t) (some false)
+waits_in (suc n) D unset bs t = some false
 
 -- The layout of a declared type, by its declaration, from those of its fields. A tuple type without a value of its own, such as `Tuple{Any}`,
 -- stands for others, so its values are references.
@@ -190,9 +238,11 @@ lay_named f D k t d = cond (eqb k Tuple′ || eqb k NamedTuple′) (cond (concre
 -- The layout of a field, or an element, of this type. The number bounds how deep types are nested in each other; none: it wasn't enough.
 abbrev pub lay : ℕ → Defs → Ty → Option Layout
 lay zero D t = none
-lay (suc n) D (named k ps) = then_some (cond (open_ty [] (named k ps)) (waits_in (suc n) D [] (named k ps)) (some false)) (λ waits.
+lay (suc n) D (named k ps) = then_some (cond (open_ty [] (named k ps)) (waits_in (suc n) D false [] (named k ps)) (some false)) (λ waits.
   cond waits (some pointer) (then_some (nth D.types k) (lay_named (λ u. lay n D u) D k (named k ps))))
 lay (suc n) D (union a b) = if_some (every_one (λ u. lay n D u) (members (union a b) [])) union_layout
+-- the one value of `Type{Union{}}` takes no room
+lay (suc n) D (type (typ bottom)) = lay n D TypeofBottom
 lay (suc n) D _ = some pointer
 
 -- deep enough for any program that we expect to see; a type nested deeper ends the run as unsupported
@@ -205,7 +255,7 @@ layout_of D t = lay DEEP D t
 -- Does the layout of a type of this declaration depend on its parameters?
 abbrev pub depends : Defs → ℕ → Option Bool
 depends D n = cond (eqb n Tuple′ || eqb n NamedTuple′ || eqb n GenericMemory′) (some true) (elim (nth D.types n) [
-    some d ↦ elim d.kind [ abstract ↦ some true | _ ↦ any_waits (waits_in DEEP D []) (types_given D n d) ]
+    some d ↦ elim d.kind [ abstract ↦ some true | _ ↦ any_waits (waits_in DEEP D false []) (types_given D n d) ]
   | none ↦ some true
   ])
 

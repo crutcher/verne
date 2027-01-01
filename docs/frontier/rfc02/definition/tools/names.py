@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Writes src/Names.antt: every builtin and intrinsic that rc1's C sources define, and the C functions that `Base` was seen to call.
+"""Writes src/Names.antt: every builtin and intrinsic that rc2's C sources define, and the C functions that `Base` was seen to call.
 
-    tools/names.py RC1_SRC SURFACE > src/Names.antt
+    tools/names.py RC2_SRC SURFACE > src/Names.antt
 
-RC1_SRC is the `src` folder of Julia 1.14.0-rc1. SURFACE has a line `c NAME programs tests` for each C function that ran.
+RC2_SRC is the `src` folder of Julia 1.14.0-rc2. SURFACE has a line `c NAME programs tests` for each C function that ran.
 """
 import os
 import re
@@ -41,7 +41,7 @@ def data(name, what, names, extra=()):
         print(f"  {e}")
     print()
 
-print("-- The names of the primitives, written by tools/names.py from the sources of Julia 1.14.0-rc1. table.tsv says what each does and may touch, and which file here has its row.")
+print("-- The names of the primitives, written by tools/names.py from the sources of Julia 1.14.0-rc2. table.tsv says what each does and may touch, and which file here has its row.")
 print("from Prim.Native.Nat use ℕ")
 print("from std.List use List, [], ◌∷◌\nfrom std.Option use Option, none, some")
 print("from text.TextBytes use bytes\n")
@@ -73,7 +73,7 @@ print("\nabbrev pub intrinsic_name : Intrinsic → List ℕ")
 for n in intrinsics:
     print(f'intrinsic_name {n} = bytes "{n}"')
 
-# how many arguments each takes: tools/arity.tsv has it from rc1 for the builtins, and rc1's intrinsics.h for the others
+# how many arguments each takes: tools/arity.tsv has it from rc2 for the builtins, and rc1's intrinsics.h for the others
 counts = {l.split("\t")[0]: l.rstrip("\n").split("\t")[1:] for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "arity.tsv"))}
 print("\n-- how many arguments a builtin takes: at least, and at most if there's a limit")
 print("abbrev pub arity : Builtin → ℕ × Option ℕ")

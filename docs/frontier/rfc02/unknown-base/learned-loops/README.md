@@ -5,11 +5,11 @@
 | | Proved |
 |---|---|
 | **held out** | **2 of 31** |
-| trained on | 9 of 27: seven loops that read, and two that write |
+| trained on | 7 of 27: five loops that read, and two that write |
 | shared: the call also runs through a held-out loop | 0 of 3 |
 
-> **Against the definition of 1 January 2027 the held-out result is the same, 2 of 31, and of the 27 it was trained on 7 have a proof, not 9.** `findfirst(p, A)` is one of the two that
-> lost it. The definition makes a new type variable in some calls since 29 December. [results.tsv](results.tsv) has the run of 28 December, so `run.sh` ends with that difference.
+> Against the definition of 28 December it was 9 of 27. `findfirst(p, A)` and `findlast(p, A)` lost their proof: the definition makes a new type variable in
+> some calls since 29 December. The held-out result is the same. [results.tsv](results.tsv) has the run of 1 January 2027.
 
 The two are:
 
@@ -44,7 +44,7 @@ Then AnTT runs one turn on unknown words, the script reads the conditions off th
 
 **A loop that writes** ([stores](stores)). The script finds the word that each turn writes, and [Splice.antt](../new-arrays/Splice.antt) describes the vector in between: the first `k` words are new, and the others are as they were.
 
-`issorted(A)` is one of the nine. It's also one of the [three loop bodies](../arrays/README.md#three-loop-bodies-that-are-left) that had no proof before. It was trained on, so that isn't a blind hit. The other two, `gcd` and `isascii`, still have none.
+`issorted(A)` is one of the seven. It's also one of the [three loop bodies](../arrays/README.md#three-loop-bodies-that-are-left) that had no proof before. It was trained on, so that isn't a blind hit. The other two, `gcd` and `isascii`, still have none.
 
 ## What this doesn't say
 

@@ -45,7 +45,7 @@ const elsewhere: Record<string, string> = {
     "base-theorems/check.ts": "about Verne on main at 4f8831d69, not about this checkout: see its README",
     "melt-proof/check.ts": "needs one-evaluator, which is only on rfc02/engines",
     // they call Bazel through a tool of theirs, once for each program; run them by themselves, one after the other
-    "loop-compiler/reuse/check.ts": "needs Bazel", "loop-compiler/verified/check.ts": "needs Bazel",
+    "evaluator/tests/check.ts": "needs Bazel", "loop-compiler/reuse/check.ts": "needs Bazel", "loop-compiler/verified/check.ts": "needs Bazel",
     "definition/tools/rivals/check.ts": "run smoke.ts beside it, which makes its input",
     "prove-base/export/run.sh": "writes the image that prove-base/antt proves things about"};
 // these compare with the second candidate

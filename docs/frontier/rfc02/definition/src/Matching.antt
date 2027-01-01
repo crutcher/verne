@@ -2,27 +2,27 @@
 -- query can also intersect just part of a method. In either case the
 -- method list needs evidence about what the image may have left out.
 from Prim.Native.Nat use ℕ, max, suc, zero, ◌-◌, ◌^◌
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Defs, Event, Method, Ref, Ty, Val, Vals, bottom, var, every, adds, bits, constant, empty, inside, more, named, start, nowhere, only, ptr, ref, struct, typ, type, union, vararg
+    Defs, Event, Method, Ref, Ty, Val, Vals, bottom, var, every, adds, bits, constant, empty, inside, more, named, start, gave_up, nowhere, only, ptr, ref, struct, typ, type, union, vararg
 from julia.Layout use concrete, is_kind
 from julia.Lists use bindings, len, nth, each
 from julia.Maps use same_ref
-from julia.Verbs use Do, definitions, give, ◌>>=◌, ◌>>◌
+from julia.Verbs use Do, definitions, give, stop, ◌>>=◌, ◌>>◌
 from julia.Types use alike, late_super, pack, same_ty, spread, super_of, var_ref, given, tys_of, lower, upper
 from julia.Globals use is_nowhere, own
-from julia.Rows use bool, holds, fails, runs, nobody, several, in_table, not_yet, svec, unit
+from julia.Rows use Judge, bool, holds, fails, runs, nobody, several, unsettled, in_table, not_yet, svec, unit
 from julia.Fields use vector_of_any
 from julia.Memory use peek, poke
-from julia.Choice use Candidate, PATIENCE, among, ask, first_in, is_any, is_bottom, is_below, lookup, not_abstract, removed, selection, fit, fits, misses
+from julia.Choice use Candidate, PATIENCE, among, ask, first_in, is_any, is_bottom, is_below, lookup, not_abstract, removed, fit, fits, misses
 from julia.Coverage use covered
 from julia.Listing use marked
-from julia.Intersect use closed_tuple, dispatch_args, simple_signature, simple_values, tuple_meet, in_slot
+from julia.Intersect use closed_tuple, dispatch_part, simple_signature, simple_values, tuple_meet, in_slot
 
 -- A closure gets its supertype during the run. For a generic function,
 -- require the image to say that the original name had no binding.
@@ -126,11 +126,14 @@ resolved [] = true
 resolved (typ (var v) ∷ vs) = false
 resolved (v ∷ vs) = resolved vs
 
-abbrev pub concrete_matches : Defs → Ty → List ℕ → Bool → Ref → Ref → Do Val
-concrete_matches D q places ambig lo hi =
+-- `known`: the list of all old methods, if the image has one. A query for concrete types is the call itself, asked as a question, so the
+-- judge's own guard decides whether a method is missing. Each match covers the whole query, and then the sort leaves the winner alone, under
+-- every limit from 1 on (gf.c:6075–6170).
+abbrev pub concrete_matches : Judge → Defs → Ty → List Ty → Option (List ℕ) → Bool → Ref → Ref → Do Val
+concrete_matches J D q ts known ambig lo hi =
   let result = lookup D (len D.events) q in
   let send = answer D (2 ^ 32 - 1) lo hi (latest result.0) in
-  cond (included result.0 places) (elim (selection D result) [
+  elim (J.choose D (len D.events) ts) [
       nobody ↦ send []
     | runs i vs ↦ elim (nth D.events i) [
         some (adds m) ↦ elim (fit (ask PATIENCE D) D [] q m.sig) [
@@ -146,10 +149,10 @@ concrete_matches D q places ambig lo hi =
       ]
     -- Two incomparable methods covering the same leaf block each other.
     -- Three can contain a blocker that is itself dominated (gf.c:6141).
-    | several ↦ cond (not ambig && eqb (len result.0) 2) (send [])
+    | several ↦ cond (not ambig && eqb (len result.0) 2 && elim known [ some places ↦ included result.0 places | none ↦ false ]) (send [])
         (not_yet "jl_matching_methods needs the order of ambiguous matches")
-    | _ ↦ not_yet "jl_matching_methods cannot decide the call"
-    ]) (not_yet "jl_matching_methods outside the inventory")
+    | unsettled why ↦ stop (gave_up why)
+    ]
 
 -- For a broad query enclosing the entire signature, Julia returns
 -- variables marked as constrained when a required slot pins them.
@@ -314,7 +317,12 @@ listing q (r ∷ rs) ms = elim (held r ms) [
 abbrev pub wide : Defs → Ty → Ty → List (ℕ × Method) → Bool → ℕ → Ref → Ref → Do Val
 wide D f q ms fresh limit lo hi =
   let small = fresh && leb (len (possible D f [] D.events 0)) 7 in
-  cond (eqb limit (2 ^ 32 - 1) || (fresh && whole q && eqb (len ms) 1)) (elim (overlaps D q ms) [
+  -- The region of a query for all calls is the signature itself, however it's written.
+  let matches : Option (List Match) = elim (overlaps D q ms) [
+      some xs ↦ some xs
+    | none ↦ cond (fresh && whole q) (listing q (each (λ x. x.1.object) ms) ms) none
+    ] in
+  cond (eqb limit (2 ^ 32 - 1) || (fresh && whole q && eqb (len ms) 1)) (elim matches [
       some xs ↦ elim (ordered D small xs) [
         some ys ↦ cond (eqb (most_recent xs) (most_recent ys)) (answer D limit lo hi (most_recent xs) ys)
           (not_yet "jl_matching_methods with uncertain world bounds")
@@ -329,33 +337,50 @@ abbrev pub reliable : List (ℕ × Method) → Bool
 reliable [] = true
 reliable ((i, m) ∷ ms) = simple_signature m.sig && reliable ms
 
-abbrev pub query : Defs → Ty → ℕ → Bool → Ref → Ref → Do Val
-query D (named k (more (typ (named n params_)) ps)) limit ambig lo hi =
-  let f = named n params_ in
+-- A slot that a call can have. A type as an argument has the type of that one type.
+abbrev pub call_slot : Defs → Ty → Bool
+call_slot D (only (typ bottom)) = false
+call_slot D (only (typ t)) = true
+call_slot D t = dispatch_part D t
+
+abbrev pub call_slots : Defs → Vals → Bool
+call_slots D empty = true
+call_slots D (more (typ t) vs) = call_slot D t && call_slots D vs
+call_slots D _ = false
+
+abbrev pub query : Judge → Defs → Ty → ℕ → Bool → Ref → Ref → Do Val
+query J D (named k (more (typ f) ps)) limit ambig lo hi =
   let q = named k (more (typ f) ps) in
-  let fresh : Bool = elim params_ [ empty ↦ fresh_function D n | _ ↦ false ] in
-  let evidence = cond fresh (some []) (covered D f (tys_of (given ps)) [] (len D.events) D.events) in
-  elim (cond (closed_tuple q) evidence none) [
-    some old ↦
-      let ms = restrict_to old (possible D f (removed D.events) D.events 0) in
-      cond (dispatch_args D ps)
-        (cond (eqb limit (2 ^ 32 - 1) && reliable ms) (concrete_matches D q (each (λ x. x.0) ms) ambig lo hi)
-          (not_yet "jl_matching_methods with a finite limit or complex signature"))
-        (cond (not fresh && whole q && eqb limit (2 ^ 32 - 1) && eqb (len ms) (len old)) (elim (listing q old ms) [
-            some xs ↦ answer D limit lo hi (most_recent xs) xs
-          | none ↦ wide D f q ms fresh limit lo hi
-          ]) (wide D f q ms fresh limit lo hi))
-  | none ↦ not_yet "jl_matching_methods needs a complete method inventory"
-  ]
-query D q limit ambig lo hi = not_yet "jl_matching_methods with a non-singleton callee"
+  let fresh : Bool = elim f [ named n empty ↦ fresh_function D n | _ ↦ false ] in
+  let known : Option (List Ref) = elim f [
+      named n params_ ↦ cond fresh (some []) (covered D (named n params_) (tys_of (given ps)) [] (len D.events) D.events)
+    | _ ↦ none
+    ] in
+  let all = λ (old : List Ref). restrict_to old (possible D f (removed D.events) D.events 0) in
+  cond (not (closed_tuple q)) (not_yet "jl_matching_methods for a type with free variables") (
+  cond (call_slots D (more (typ f) ps) && (eqb limit (2 ^ 32 - 1) || (leb 1 limit && ltb limit (2 ^ 31))))
+    (concrete_matches J D q (f ∷ tys_of (given ps))
+      (elim known [ some old ↦ cond (reliable (all old)) (some (each (λ x. x.0) (all old))) none | none ↦ none ]) ambig lo hi)
+    (elim f [
+      named n params_ ↦ elim known [
+          some old ↦ let ms = all old in
+            cond (not fresh && whole q && eqb limit (2 ^ 32 - 1) && eqb (len ms) (len old)) (elim (listing q old ms) [
+                some xs ↦ answer D limit lo hi (most_recent xs) xs
+              | none ↦ wide D (named n params_) q ms fresh limit lo hi
+              ]) (wide D (named n params_) q ms fresh limit lo hi)
+        | none ↦ not_yet "jl_matching_methods needs a complete method inventory"
+        ]
+    | _ ↦ not_yet "jl_matching_methods with a non-singleton callee"
+    ]))
+query J D q limit ambig lo hi = not_yet "jl_matching_methods with a non-singleton callee"
 
 -- gf.c:5728–5785,6405–6428. Refuse old worlds,
 -- other tables and a writable ambiguity output.
-abbrev pub matching_methods : List Val → Do Val
-matching_methods (typ q ∷ struct t empty ∷ bits _ limit ∷ bits _ ambig ∷ bits _ w ∷
+abbrev pub matching_methods : Judge → List Val → Do Val
+matching_methods J (typ q ∷ struct t empty ∷ bits _ limit ∷ bits _ ambig ∷ bits _ w ∷
     ptr _ (inside lo) zero ∷ ptr _ (inside hi) zero ∷ ptr _ nowhere zero ∷ []) = do
   D ← definitions
   cond (alike K.Nothing t && eqb w (len D.events) && not (same_ref lo hi))
-    (query D q limit (not (eqb ambig 0)) lo hi)
+    (query J D q limit (not (eqb ambig 0)) lo hi)
     (not_yet "jl_matching_methods needs the current world, default table and distinct bounds")
-matching_methods _ = not_yet "jl_matching_methods with other arguments"
+matching_methods J _ = not_yet "jl_matching_methods with other arguments"

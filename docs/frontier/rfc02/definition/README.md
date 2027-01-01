@@ -1,4 +1,4 @@
-# A step of Julia 1.14.0-rc1
+# A step of Julia 1.14.0-rc2
 
 This directory defines one step of a Julia program in AnTT. Julia code,
 including Base, is part of the input. The rows in [the table](table.tsv)
@@ -13,16 +13,23 @@ directory, check the definition with the following command.
 nice -n 19 ./check.sh check --no-cache -j 1 --process-memory 3GiB src
 ```
 
-On 2026-12-29 it admitted 8,316 declarations in 79 modules. This also writes
+On 2027-01-01 it admitted 8,463 declarations in 83 modules. This also writes
 `antt-project.json`, which other folders here need and git ignores.
 
 To run a few functions of your own and compare them with Julia, see
 [the first example](../README.md#a-first-example). For many programs follow
 [the evaluator instructions](../evaluator/README.md).
-Use Julia 1.14.0-rc1 with `-O1 --startup-file=no --threads=1 -C x86-64`
+Use Julia 1.14.0-rc2 with `-O1 --startup-file=no --threads=1 -C x86-64`
 for both the input image and the independent reference. For type printing,
 export again with UNTIL_UNWRITTEN unset. Set PATIENCE and MOVES to 5000000
 when using the yardstick. Several type displays can still exceed that limit.
+
+The definition was written from rc1 and answers as rc2. All of rc2's changes to
+the C files that it copies were read on 1 January 2027. Three of them matter here:
+`_import` takes a sixth argument, an import can form a cycle, and a field that
+may be empty has a layout of its own only if its type can't turn into `Union{}`.
+Line numbers of C files in the comments are still rc1's. The folders with proofs
+about a fixed program keep the images that they made with rc1.
 
 ## Static parameters
 
@@ -119,8 +126,12 @@ created since export with direct parent `Function`. A captured value can
 introduce a `where` in this slot. Instantiating that binder cannot change
 which declaration the slot names. The skipped tests and iteration call
 functions that already existed at export. None can have that new type.
-A fresh argument of an old function is insufficient. Constructors,
-removals and changes to an old function still invalidate the directory
+A method of an old function is allowed if one of its arguments has to be of
+a type that was made since, as in `Base.size(a::MyArray)`. The skipped calls
+have only Julia's own modules, symbols and types as arguments. `Type{<:MyArray}`
+also holds `Union{}`, which Base has a name for. So such a slot counts only if
+the function isn't one of the three that the searches call with a type.
+Removals and other changes to an old function still invalidate the directory
 (`stale`, `old_callee`). This argument assumes the recorded count and
 the skipped calls are accurate. It does not establish that the exporter
 found every alias.
@@ -157,9 +168,24 @@ comparisons: a clean folder in memory, and the answers of Julia's lowerer that
 the exporter recorded with the image. It isn't part of what Julia means. What
 it can't answer it refuses, and the run stops.
 
-A script can define a function with `@generated`. A call of it stops for now:
-the generator is JuliaLowering, and that needs a C function that isn't defined
-yet, `jl_compress_codelocs`. The generated functions of Base go through.
+A script can define a function with `@generated`. Its generator is
+JuliaLowering, which packs the line numbers of what it makes into a String
+([Codelocs](src/Codelocs.antt)).
+
+A module's edition is the outside's too. The exporter records it for each
+module whose edition the program asked for. A module that isn't recorded has no
+edition here, and the run stops.
+
+Whether a module belongs to Julia's image is asked when a generated method is
+lowered. The image's events end at its inventory, and a module made by a later
+one isn't Julia's own.
+
+`Base.JLOptions()` is what Julia was started with. [Options](src/Options.antt)
+says it for the command line of the reference: `-O1 --startup-file=no
+--threads=1 -C x86-64` and a file. [A script](tools/options.jl) writes that table
+from Julia's own answer. With another command line a program can see something
+else, and this definition doesn't say what. Fields that point to a text, such as
+the path of Julia's image, aren't null, and reading the text stops.
 
 Julia's `IOStream` has a buffer, and the definition doesn't have it yet. So
 the host gives a stream that writes the file for itself. Until it's closed,
@@ -285,12 +311,15 @@ scanner uses it before moving past a call.
   Two instances of the same family with different leading Int64
   parameters cannot agree either (`Fix{1}` and `Fix{2}`, for example).
   A bounded variable alone proves neither conflict.
-  Four more need no method's body: two tuples of different lengths without
-  a `Vararg`; two different numbers as the same parameter; `Type{X}` and
-  `Type{Y}` of different declarations, also if one is a family `Y{T} where T`;
-  and `f(x::T, y::T) where T` for two different concrete types.
+  More need no method's body: two tuples of different lengths without
+  a `Vararg`; two different numbers or names as the same parameter; `Type{X}`
+  and `Type{Y}` of different declarations, also if one is a family
+  `Y{T} where T`, or of the same with a different parameter at any depth;
+  `f(x::T, y::T) where T` for two different concrete types; an argument
+  that a slot's `Vararg` can't take; an object that is no type, where the slot
+  wants a `Type`; and `Union{}` or `T >: Missing` where the type is neither.
   [clashes.jl](tools/rivals/clashes.jl) compares the whole test with Julia's
-  `<:`: 56 million of 69 million pairs of slot types ruled out, none wrongly.
+  `<:`: two draws of 69 million pairs of slot types, 59 million ruled out in each, and 33 million pairs of a call that Julia compiled and a method, 32.6 million ruled out; none wrongly.
   A union conflicts if all its members do, a variable if its upper bound
   does. In `R{T}` the actual parameter has to satisfy the bound of `T`, and
   two declarations are never the same parameter. A type object is an
@@ -326,6 +355,12 @@ scanner uses it before moving past a call.
   support a found method there. It can't support a miss, since a method may
   have been there and be gone. For this the exporter writes the old
   methods in Julia's order, the prelude's first.
+
+`methods(f)`, `hasmethod` and a `MethodError`'s list ask which methods match,
+in place of calling one. If all types in the question are concrete, the same
+guarded choice answers it. A question about all methods of a function needs the
+complete list. The order of two methods, neither of which is more specific, isn't
+defined in Julia, so a question whose answer shows it stops.
 
 [The laws](src/RivalLaws.antt) show that one unsafe rival anywhere in
 a reached list, or one recorded match without a strict defeat, blocks

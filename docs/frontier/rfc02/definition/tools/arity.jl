@@ -1,6 +1,6 @@
-# How many arguments each builtin takes, as rc1 says when it gets none or too many: `julia -O1 --startup-file=no tools/arity.jl > tools/arity.tsv`
+# How many arguments each builtin takes, as rc2 says when it gets none or too many: `julia -O1 --startup-file=no tools/arity.jl > tools/arity.tsv`
 # One line each: its name, the least number, and the largest or `-`.
-VERSION == v"1.14.0-rc1" || error("this is for Julia 1.14.0-rc1")
+VERSION == v"1.14.0-rc2" || error("this is for Julia 1.14.0-rc2")
 said(f, args) = try; f(args...); ""; catch e; e isa ArgumentError ? e.msg : ""; end
 number(s) = (m = match(r"\(expected (\d+)\)", s); m === nothing ? nothing : parse(Int, m[1]))
 for name in sort!(unique!([names(Core; all = true); :memoryrefmodify!]))
