@@ -27,7 +27,10 @@ nice -n 19 "${julia[@]}" "$arrays/switch/images.jl" "$arrays"/frozen-loops/{firs
 grep '^Reductions:' "$dir/images.log"
 bun "$arrays/switch/write.ts" probe
 library
-while read -r i _; do nice -n 19 "$ANTT" nf "${limits[@]}" src/Route.antt "inputs$i" > "g$i" 2>> "$dir/nf.log"; done < gates
+while read -r i _; do
+  nice -n 19 "$ANTT" nf "${limits[@]}" src/Route.antt "inputs$i" > "g$i" 2>> "$dir/nf.log"
+  nice -n 19 "$ANTT" nf "${limits[@]}" src/Route.antt "made$i" > "made$i" 2>> "$dir/nf.log"
+done < gates
 bun "$arrays/switch/write.ts" write
 nice -n 19 "${julia[@]}" "$arrays/switch/trials.jl"
 library

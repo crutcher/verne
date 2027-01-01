@@ -13,6 +13,7 @@ from julia.State use State, start
 from julia.Run use booted
 from openbase.Trace use Mark
 from openbase.Watch use watch
+from openbase.Cuts use run, variables
 from openbase.Vector use Data, add, arr, mem
 use openbase.Reductions as B
 `;
@@ -23,6 +24,9 @@ abbrev pub enter${i} : ℕ → Data → State
 enter${i} n a = booted (add (start 1000000) mem n a B.image) B.call${i}x1 [ ${[...args,"arr"].join(", ")} ]
 abbrev pub inputs${i} : List (List (ℕ × Mark))
 inputs${i} = [ ${[0,1,15,16].map(n=>`watch 0 0 480 0 (enter${i} ${n} (λ _. 1))`).join(",\n  ")} ]
+-- how many type variables it has made by its end
+abbrev pub made${i} : List ℕ
+made${i} = [ ${[0,1,2,15].map(n=>`variables (run 3000 (enter${i} ${n} (λ _. 1))).heap`).join(", ")} ]
 `;
   }
   writeFileSync("src/Route.antt",text);
@@ -95,6 +99,8 @@ if(process.argv[2]==="write") for(const [i,name] of rows) write(i,name);
 // Below 16 there are finitely many lengths. Each is run on open words, and has to end with the sum or the product.
 function small(i:string,fuel:number,op:string){
   if(!["+","*"].includes(op)) throw Error("unknown word operation");
+  const made=[...new Set(readFileSync("made"+i,"utf8").match(/\d+/g))];
+  if(made.length!==1) throw Error("type variables that depend on the length");
   const pat=(k:number,base:string)=>"(suc ".repeat(k)+base+")".repeat(k);
   let s=`-- ${rows[+i-1][1]}: the whole answer for every length below 16, and all words.
 from Prim.Native.Nat use ℕ, zero, suc, ◌${op}◌
@@ -102,7 +108,7 @@ from native.Bool use ltb
 from std.Bool use true
 from std.Path use refl, ◌≡◌
 from julia.Rows use int
-from openbase.Cuts use final, returns, Answer
+from openbase.Cuts use final, returns, variable, Answer
 from openbase.Vector use Data, raw
 from openbase.Route use enter${i}
 from openbase.Gate${i} use residual, route
@@ -114,7 +120,7 @@ fold (suc zero) a = raw (a 0)
 fold (suc (suc k)) a = raw (fold (suc k) a ${op} raw (a (suc k)))
 
 abbrev pub answer : ℕ → Data → Answer
-answer n a = returns (enter${i} n a) (int (fold n a))
+answer n a = returns (${"variable (".repeat(+made[0])}enter${i} n a${")".repeat(+made[0])}) (int (fold n a))
 
 tail : (k : ℕ) (a : Data) → ltb (suc (suc k)) 16 ≡ true →
   final 3000 (residual (suc (suc k)) a true) ≡ answer (suc (suc k)) a

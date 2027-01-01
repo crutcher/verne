@@ -89,6 +89,8 @@ function follow_paths!(programs)
             get(nearest, key, PATH_DEPTH + 1) <= depth && continue
             nearest[key] = depth
             frames >= PATH_FRAMES && break
+            # The guard on omitted methods knows the calls by this list.
+            Base.isdispatchtuple(mm.spec_types) && push!(first(programs).trace.calls, mm.spec_types)
             m = mm.method
             if !(m in traced)
                 (added >= PATH_BODIES || broad && added - inferred >= PATH_EXTRA) && break
