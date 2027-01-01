@@ -66,6 +66,7 @@ The entries bound:
 
 - **Proofs:** the crate is `#![total]` and `#![never_panics]`, limited to `allocations` (`specs/Allows.antt`);
   `reply` is `specs.reply`, and `Reference` keeps `Foreign`'s laws (`lemmas/Laws.antt`).
+- Every reply is a valid value (`lemmas/Valid.antt`, `reference-valid`, #4391).
 - **Tests** (`src/tests.rt`): each entry's reply as rc1 gives it, its refusal for another signature, and
   the refusals of an unbound name and a computed pointer. `src/dsfmt_tests.rt`: dSFMT's states and fills bit for
   bit as the reference Julia's libdSFMT gives them (rc2; rc1 the same), on 69 seeds and fills of 382 to 1264 doubles (each arm of libdSFMT's

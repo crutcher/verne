@@ -101,3 +101,96 @@ println(prevpow(8, typemax(Int)))
 On a 64-bit machine, `8^20` fits and `8^21` is one too large. The next power wraps to the most
 negative integer. That number passes the upper bound but fails the other half of the
 [definition](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/intfuncs.jl#L672).
+
+**`div` of the lowest `Int8` by -1 throws only when both are `Int8`.**
+*promised* · Exact · Verne agrees
+
+```julia
+println(div(typemin(Int8), -1))
+try
+    div(typemin(Int8), Int8(-1))
+catch e
+    println(typeof(e))
+end
+# 128, then DivideError
+```
+
+The manual says that dividing the lowest number by -1 throws
+([division errors](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/integers-and-floating-point-numbers.md#L263)). It's the type of the
+result that counts. `-1` is an `Int`, so the `Int8` is widened first, and 128 fits.
+
+**`2E3` is a number although `E3` is a variable, and `2e` is twice `e`.**
+*promised* · Exact · Verne agrees
+
+```julia
+e = 4
+E3 = 5
+println((2e, 2E3))
+# (8, 2000.0)
+```
+
+A digit after the `e` or `E` makes a floating-point literal
+([literal ambiguities](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/integers-and-floating-point-numbers.md#L750)), whatever variables
+there are. Without a digit there is no exponent, and the number multiplies the variable.
+
+**`+true` is the number 1, not `true`.**
+*promised* · Exact · Verne agrees
+
+```julia
+println((+true === true, +true == true, +true))
+# (false, true, 1)
+```
+
+The manual lists unary plus as the identity
+([operators](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/mathematical-operations.md#L14)). It also says that arithmetic on `Bool`s
+alone works on `Int`s ([Bool](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/mathematical-operations.md#L62)), and that rule wins.
+
+**Integers of different signedness are compared by value, not by their bits.**
+*promised* · Exact · Verne agrees
+
+```julia
+println((Int8(-1) == 0xff, Int8(-1) < 0xff))
+# (false, true)
+```
+
+`Int8(-1)` and `0xff` have the same eight bits, but one is -1 and the other 255. The manual says that integers
+are compared by their bits ([comparisons](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/mathematical-operations.md#L279)), which describes
+two integers of one type.
+
+**`div` of an unsigned number by a negative one wraps around.**
+*promised* · Exact · Verne agrees
+
+```julia
+println(div(0x05, Int8(-2)))
+# 254
+```
+
+The result is unsigned, as the first argument is ([the method](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/int.jl#L281)). The exact quotient is
+-2.5, cut towards zero to -2 ([`div`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/mathematical-operations.md#L615)), and -2 as a
+`UInt8` is 254. Nothing is thrown.
+
+**`fptosi` of a number that doesn't fit may give any `Int`.**
+*free* · Profile · Verne agrees
+
+```julia
+f(x) = Core.Intrinsics.fptosi(Int, x)
+println(f(1e300))
+# -9223372036854775808
+```
+
+`unsafe_trunc` is this intrinsic, and its docstring says that it returns an arbitrary value where the number
+doesn't fit ([`unsafe_trunc`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/float.jl#L394)). The same Julia with `--compile=min` prints 0.
+
+**Arithmetic may change the bits of a NaN.**
+*free* · Profile · Verne agrees
+
+```julia
+f(x) = Core.Intrinsics.bitcast(Int, Core.Intrinsics.ceil_llvm(x))
+x = Core.Intrinsics.bitcast(Float64, 9218868437227405313)
+println(f(x))
+# 9221120237041090561
+```
+
+The input is a signalling NaN, and rounding it up gives a quiet one with other bits. The same Julia with
+`--compile=min` gives the bits back unchanged, 9218868437227405313. We found no promise in Julia about
+them.
