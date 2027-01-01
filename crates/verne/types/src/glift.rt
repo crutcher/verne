@@ -1,0 +1,301 @@
+//! An argument's own variables written around the whole signature (#2061).
+//!
+//! `f(::Array{T}, x::T) where T` is a method of `Tuple{typeof(f), Array{T, N} where N, T} where T`. A call
+//! matches it where some `T` and `N` do, and the first argument's `N` is named nowhere else. So the signature
+//! holds the same calls as `Tuple{typeof(f), Array{T, N}, T} where {T, N}`, whose binders all stand in front,
+//! where the searches look for values. `lifted` writes it so, on a copy of the open store. What is asked of it
+//! is only whether a type is below it, and its own binders' values, the first ones; specificity and the
+//! printed signature keep the method's.
+
+use crate::gnodes::closed_id;
+use crate::Node;
+use crate::gstore::{copy_store, put_g, scoped, GArg, GNode};
+
+/// Whether `h` is a binder of an argument's own, its bounds closed (`slf.own`).
+fn own(g: &[GNode], h: u32) -> bool {
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, _) => closed_id(g, *l).is_some() & closed_id(g, *u).is_some(),
+        _ => false,
+    }
+}
+
+/// The first of `xs` that is one, past the first `i` (`slf.first_own`).
+fn first_own(g: &[GNode], xs: &[u32]) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        if own(g, xs[i]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the signature `h` has an argument with a binder of its own, in `f` steps down its run (`slf.has_own`).
+fn has_own(f: usize, g: &[GNode], h: u32) -> bool {
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => has_own(f - 1, g, *b),
+        GNode::GTuple(xs) => first_own(g, xs).is_some(),
+        GNode::GVararg(xs, _) => first_own(g, xs).is_some(),
+        _ => false,
+    }
+}
+
+/// Each of `xs` under one binder more (`slf.raise_list`).
+fn raise_list(f: usize, g: &mut Vec<GNode>, xs: &[u32], c: u32) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    for x in xs {
+        out.push(raise(f, g, *x, c)?);
+    }
+    Some(out)
+}
+
+/// The term at `h` under one binder more, outside the `c` inner ones it has (`slf.raise`).
+fn raise(f: usize, g: &mut Vec<GNode>, h: u32, c: u32) -> Option<u32> {
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let k = f - 1;
+    let n = crate::gstore::copy_node(&g[i]);
+    match n {
+        GNode::BVar(j) => if j < c { Some(h) } else if j < 4294967295 { put_g(g, GNode::BVar(j + 1)) } else { None },
+        GNode::App(w, xs) => {
+            let mut out: Vec<GArg> = Vec::new();
+            for x in xs {
+                match x {
+                    GArg::GTy(a) => out.push(GArg::GTy(raise(k, g, a, c)?)),
+                    v => out.push(v),
+                }
+            }
+            put_g(g, GNode::App(w, out))
+        }
+        GNode::All(x, l, u, b) => {
+            if c >= 4294967295 {
+                return None;
+            }
+            let l2 = raise(k, g, l, c)?;
+            let u2 = raise(k, g, u, c)?;
+            let b2 = raise(k, g, b, c + 1)?;
+            put_g(g, GNode::All(x, l2, u2, b2))
+        }
+        GNode::GUnion(xs) => {
+            let ys = raise_list(k, g, &xs, c)?;
+            put_g(g, GNode::GUnion(ys))
+        }
+        GNode::GTuple(xs) => {
+            let ys = raise_list(k, g, &xs, c)?;
+            put_g(g, GNode::GTuple(ys))
+        }
+        GNode::GVararg(xs, t) => {
+            let ys = raise_list(k, g, &xs, c)?;
+            let t2 = raise(k, g, t, c)?;
+            put_g(g, GNode::GVararg(ys, t2))
+        }
+        GNode::GTypeOf(a) => {
+            let a2 = raise(k, g, a, c)?;
+            put_g(g, GNode::GTypeOf(a2))
+        }
+        _ => Some(h),
+    }
+}
+
+/// A tuple's fixed elements `xs` and its rest, `xs[i]`'s own binder taken to the front (`slf.pull`), then the next.
+fn pull(f: usize, g: &mut Vec<GNode>, xs: &[u32], rest: Option<u32>) -> Option<u32> {
+    if f == 0 {
+        return None;
+    }
+    let k = f - 1;
+    let Some(i) = first_own(g, xs) else {
+        return match rest {
+            Some(t) => put_g(g, GNode::GVararg(xs.to_vec(), t)),
+            None => put_g(g, GNode::GTuple(xs.to_vec())),
+        };
+    };
+    let h = xs[i] as usize;
+    if h >= g.len() {
+        return None;
+    }
+    let GNode::All(x, l, u, b) = crate::gstore::copy_node(&g[h]) else { return None };
+    let n = g.len();
+    let mut ys: Vec<u32> = Vec::new();
+    let mut j: usize = 0;
+    while j < xs.len() {
+        if j == i {
+            ys.push(b);
+        } else {
+            ys.push(raise(n, g, xs[j], 0)?);
+        }
+        j += 1;
+    }
+    let rest2 = match rest {
+        Some(t) => Some(raise(n, g, t, 0)?),
+        None => None,
+    };
+    let inner = pull(k, g, &ys, rest2)?;
+    put_g(g, GNode::All(x, l, u, inner))
+}
+
+/// The signature `h`'s run of binders with its arguments' own after them (`slf.lift`).
+fn lift(f: usize, g: &mut Vec<GNode>, h: u32) -> Option<u32> {
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let n = crate::gstore::copy_node(&g[i]);
+    match n {
+        GNode::All(x, l, u, b) => {
+            let b2 = lift(f - 1, g, b)?;
+            put_g(g, GNode::All(x, l, u, b2))
+        }
+        GNode::GTuple(xs) => pull(LIFTS, g, &xs, None),
+        GNode::GVararg(xs, t) => pull(LIFTS, g, &xs, Some(t)),
+        _ => None,
+    }
+}
+
+/// How many such binders are taken, more than any of Base's signatures has.
+pub const LIFTS: usize = 16;
+
+/// The open store `g` with the signature `b` so written, and its handle there; none where `b` has no such
+/// argument (`slf.lifted`).
+pub fn lifted(g: &[GNode], b: u32) -> Option<(Vec<GNode>, u32)> {
+    if !has_own(g.len(), g, b) {
+        return None;
+    }
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let b2 = lift(n, &mut g2, b)?;
+    Some((g2, b2))
+}
+
+/// The number of binders in front of `b` (`slf.run_len`).
+pub fn run_len(f: usize, g: &[GNode], b: u32) -> usize
+    ensures { result ≤ f }
+{
+    if f == 0 {
+        return 0;
+    }
+    let i = b as usize;
+    if i >= g.len() {
+        return 0;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, x) => run_len(f - 1, g, *x) + 1,
+        _ => 0,
+    }
+}
+
+// ---- A union that names none of the signature's variables
+
+/// The first of `xs` that is a union with no variable outside it, where `cs`, if given, has a declared type
+/// (`slf.first_union`).
+fn first_union(store: &[Node], g: &[GNode], cs: &Option<Vec<u32>>, xs: &[u32]) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        let h = xs[i] as usize;
+        let plain = match cs {
+            None => true,
+            Some(cs) => if i < cs.len() { nominal(store, cs[i]) } else { false },
+        };
+        if plain & (h < g.len()) {
+            if let GNode::GUnion(_) = &g[h] {
+                if scoped(g, xs[i], 0) {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the closed `c` is a declared type (`slf.nominal`): it is below a union where it is below a member.
+fn nominal(store: &[Node], c: u32) -> bool {
+    let i = c as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(_) => true,
+        _ => false,
+    }
+}
+
+/// `xs` with `y` at `i` (`slf.put_at`).
+fn put_at(xs: &[u32], i: usize, y: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut j: usize = 0;
+    while j < xs.len() {
+        out.push(if j == i { y } else { xs[j] });
+        j += 1;
+    }
+    out
+}
+
+/// The signature `h` once for each member of its first union that names none of its variables, that member in
+/// the union's place (`slf.members`); none where it has no such union. `cs` are the argument types it is asked
+/// of, if they are closed: only one that is a declared type goes to a single member.
+fn members(f: usize, store: &[Node], g: &mut Vec<GNode>, cs: &Option<Vec<u32>>, h: u32) -> Option<Vec<u32>> {
+    if f == 0 {
+        return None;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    let n = crate::gstore::copy_node(&g[i]);
+    let (xs, rest) = match n {
+        GNode::All(x, l, u, b) => {
+            let bs = members(f - 1, store, g, cs, b)?;
+            let mut out: Vec<u32> = Vec::new();
+            for b2 in bs {
+                out.push(put_g(g, GNode::All(x.to_vec(), l, u, b2))?);
+            }
+            return Some(out);
+        }
+        GNode::GTuple(xs) => (xs, None),
+        GNode::GVararg(xs, t) => (xs, Some(t)),
+        _ => return None,
+    };
+    let i = first_union(store, g, cs, &xs)?;
+    let h = xs[i] as usize;
+    if h >= g.len() {
+        return None;
+    }
+    let GNode::GUnion(ys) = crate::gstore::copy_node(&g[h]) else { return None };
+    let mut out: Vec<u32> = Vec::new();
+    for y in ys {
+        let zs = put_at(&xs, i, y);
+        out.push(match rest {
+            Some(t) => put_g(g, GNode::GVararg(zs, t))?,
+            None => put_g(g, GNode::GTuple(zs))?,
+        });
+    }
+    Some(out)
+}
+
+/// The open store `g` with the signature `b` once for each member of such a union (`slf.split`).
+pub fn split(store: &[Node], g: &[GNode], cs: &Option<Vec<u32>>, b: u32) -> Option<(Vec<GNode>, Vec<u32>)> {
+    let mut g2 = copy_store(g);
+    let n = g2.len();
+    let bs = members(n, store, &mut g2, cs, b)?;
+    Some((g2, bs))
+}

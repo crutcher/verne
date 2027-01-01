@@ -45,6 +45,12 @@ throw_boundserror(A, I) = (@noinline; throw(BoundsError(A, I)))
 _throw_boundserror_indices(A) = (@noinline; throw(BoundsError(A, ())))
 _throw_boundserror_indices(A, i1, I::Vararg{Any,N}) where {N} = (@noinline; throw(BoundsError(A, (i1, I...))))
 
+#@ base/essentials.jl:385-388
+function checkbounds(::Type{Bool}, A::Union{Array, Memory}, i::Int)
+    @inline
+    ult_int(bitcast(UInt, sub_int(i, 1)), bitcast(UInt, length(A)))
+end
+
 #@ base/essentials.jl:389-393
 function checkbounds(A::AbstractArray, I...)
     @inline
