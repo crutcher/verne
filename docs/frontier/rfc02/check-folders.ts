@@ -5,16 +5,20 @@ own README goes on saying "proved". So run this after a change of definition/, a
     bun check-folders.ts [--cores N] [--limit SECONDS] [--out DIR] [PART OF A PATH ...]
 
 It runs each folder's run.sh, check.sh or check.ts with AnTT's cache (--warm) where the script takes that. A folder with an AnTT library and no
-script is copied, and its library is checked against the definition and Rattle's. Each gets a new, empty work folder of its own under --out, which stays. Set RATTLE, ANTT, JULIA (1.14.0-rc1) and
-RC2 (1.14.0-rc2). It ends with 1 if something fails, and prints
+script is copied, and its library is checked against the definition and Rattle's. Each gets a new, empty work folder of its own under --out, which
+stays. Set RATTLE and ANTT; JULIA (1.14.0-rc1), RC2 (1.14.0-rc2) and YARDSTICK if they aren't where they are looked for; JULIA_TREE and
+JULIA_BIN for proved-repairs, which are about a patched Julia. The scripts see these, and
+nothing else of your settings: a longer limit in your shell would change what a script finds. It ends with 1 if something fails, and prints
 
-    holds     the script ended with 0
-    fails     and the first line that looks like an error
-    time      no answer in --limit seconds (900 if not given): that says nothing about the proof
-    missing   the script wants something that isn't set here
-    not here  it needs Bazel, or has no proof; named so that nobody takes it for checked
+    checks       the script ended with 0
+    fails        and the first line that looks like an error
+    time         no answer in --limit seconds (900 if not given): that says nothing about the proof
+    needs Bazel  run it by itself, one at a time
+    not run      with the reason: it was ended from outside, it wants something that isn't set here, it has no proof, or its turn didn't come
 
-A script that ends with 0 although a part of it isn't checked counts as "holds": what a script covers stands in its folder's README. */
+Only "fails" says something against a proof, and only "checks" says something for one. table.tsv is written from the start and after each folder, so a
+run that is cut short leaves the rest as "not run". A script that ends with 0 although a part of it isn't checked counts as "checks": what a script
+covers stands in its folder's README. */
 import {cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from "node:fs";
 import {dirname, join, resolve} from "node:path";
 import {homedir, tmpdir} from "node:os";
@@ -26,7 +30,9 @@ const cores = Number(given.get("cores") ?? 4), limit = Number(given.get("limit")
 const out = given.has("out") ? resolve(given.get("out")!) : mkdtempSync(join(tmpdir(), "folders-"));
 mkdirSync(out, {recursive: true});
 const opt = join(homedir(), ".local/opt"), rc2 = process.env.RC2 ?? join(opt, "julia-1.14.0-rc2/bin/julia");
-const env = {JULIA: join(opt, "julia-1.14.0-rc1/bin/julia"), ...process.env, RC2: rc2, JULIA_RC2: rc2,
+const passed = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    /^(HOME|PATH|USER|LOGNAME|SHELL|LANG|LC_\w+|XDG_\w+|JULIA|JULIA_DEPOT_PATH|RATTLE|ANTT|YARDSTICK|JULIA_TREE|JULIA_BIN)$/.test(k)));
+const env = {JULIA: join(opt, "julia-1.14.0-rc1/bin/julia"), ...passed, RC2: rc2, JULIA_RC2: rc2,
     OPENBLAS_NUM_THREADS: "1", JULIA_NUM_GC_THREADS: "1", TERM: "dumb"} as Record<string,string>;
 for (const k of ["RATTLE","ANTT"]) if (!env[k]) { console.error(`set ${k}`); process.exit(2); }
 
@@ -74,32 +80,37 @@ function library(from: string, work: string) {
 
 async function one(j: Job): Promise<Row> {
     const row = (verdict: string, seconds = 0, note = "") => ({name: j.name, verdict, seconds, note});
-    if (j.skip) return row("not here", 0, j.skip);
+    if (j.skip) return j.skip === "needs Bazel" ? row(j.skip) : row("not run", 0, j.skip);
     const work = mkdtempSync(join(out, j.name.replaceAll("/", "-") + ".")), log = work + ".log", begun = Date.now();
     const p = Bun.spawn(["nice", "-n", "19", "timeout", "-k", "20", String(limit), ...(j.library ? library(j.library, work) : j.cmd)],
         {cwd: j.cwd, env: {...env, ...(second.has(j.name) ? {JULIA: rc2} : {}), WORK: work, EVAL_WORK: work, TMPDIR: work}, stdin: "ignore", stdout: Bun.file(log), stderr: Bun.file(log + "2")});
     const code = await p.exited, seconds = Math.round((Date.now() - begun) / 1000);
     const said = (readFileSync(log, "utf8") + "\n" + readFileSync(log + "2", "utf8")).split("\n").filter(x => x.trim() && !/: note:|warning:|^Kept in|^[\d.]+ s, \d+ KB/.test(x));
-    if (code === 0) return row("holds", seconds);
-    if (code === 124 || code === 137) return row("time", seconds);
+    if (code === 0) return row("checks", seconds);
+    if (code === 124 || (code === 137 && seconds >= limit)) return row("time", seconds);
+    if ([129, 130, 137, 143].includes(code)) return row("not run", seconds, "ended from outside");
     const wants = said.find(x => /(?:^|: )[Ss]et [A-Z][A-Z_0-9]+\b|has to be on the PATH|unbound variable/.test(x));
-    if (wants) return row("missing", seconds, wants.trim().slice(0, 200));
+    if (wants) return row("not run", seconds, wants.replace(/^.*?: line \d+: /, "").trim().slice(0, 200));
     const error = said.find(x => /\.(antt|jl|ts|sh):\d+:\d+: \w/.test(x)) ?? said.find(x => /error|differ|not admitted|[1-9]\d* not\b|assert/i.test(x)) ?? said.at(-1) ?? "";
     return row("fails", seconds, error.trim().slice(0, 240));
 }
 
-const todo = jobs.filter(j => parts.length === 0 || parts.some(p => j.name.includes(p))), rows: Row[] = [];
+const todo = jobs.filter(j => parts.length === 0 || parts.some(p => j.name.includes(p)));
 if (todo.length === 0) { console.error("no folder has that name"); process.exit(2); }
+const states = ["checks", "fails", "time", "needs Bazel", "not run"], table = join(out, "table.tsv");
+const rows = new Map(todo.map(j => [j.name, {name: j.name, verdict: "not run", seconds: 0, note: "its turn didn't come"} as Row]));
+const save = () => writeFileSync(table, ["folder\tverdict\tseconds\tnote",
+    ...[...rows.values()].map(r => [r.name, r.verdict, r.seconds, r.note.replaceAll("\t", " ")].join("\t"))].join("\n") + "\n");
+save();
 const queue = [...todo];
 await Promise.all(Array.from({length: cores}, async () => {
     for (let j; (j = queue.shift());) {
-        const r = await one(j); rows.push(r);
-        if (r.verdict !== "not here") console.log(`${r.verdict.padEnd(8)} ${String(r.seconds).padStart(5)} s  ${r.name}${r.note ? "  " + r.note : ""}`);
+        const r = await one(j);
+        rows.set(j.name, r); save();
+        if (!j.skip) console.log(`${r.verdict.padEnd(8)} ${String(r.seconds).padStart(5)} s  ${r.name}${r.note ? "  " + r.note : ""}`);
     }
 }));
-rows.sort((a, b) => a.name < b.name ? -1 : 1);
-writeFileSync(join(out, "table.tsv"), ["folder\tverdict\tseconds\tnote", ...rows.map(r => [r.name, r.verdict, r.seconds, r.note.replaceAll("\t", " ")].join("\t"))].join("\n") + "\n");
-const count = (v: string) => rows.filter(r => r.verdict === v).length;
-console.log(`\n${["holds", "fails", "time", "missing", "not here"].map(v => `${count(v)} ${v}`).join(", ")}\n${join(out, "table.tsv")}`);
-for (const r of rows.filter(r => r.verdict === "not here")) console.log(`  not here: ${r.name}, ${r.note}`);
-process.exit(count("fails") > 0 ? 1 : 0);
+const of = (v: string) => [...rows.values()].filter(r => r.verdict === v);
+console.log(`\n${states.map(v => `${of(v).length} ${v}`).join(", ")}${jobs.length > todo.length ? `; ${jobs.length - todo.length} not asked for` : ""}\n${table}`);
+for (const v of ["needs Bazel", "not run"]) for (const r of of(v)) console.log(`  ${v}: ${r.name}${r.note ? ", " + r.note : ""}`);
+process.exit(of("fails").length > 0 ? 1 : 0);

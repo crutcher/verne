@@ -65,8 +65,9 @@ RATTLE=... ANTT=... EVAL_WORK=... bun check-folders.ts --cores 6 --out OUT      
 bun check-folders.ts float-sum index                                          # only these
 ```
 
-Run it after a change of `definition/`: a proof about one program rests on how the definition makes each step, also on what it puts on the heap.
-A folder that needs an input that isn't here is listed as missing, not as right.
+**No change of `definition/` goes out before this ran on it.** A proof about one program rests on how the definition makes each step, also on what it
+puts on the heap. Each folder gets one of these: checks, fails, time (no answer in the time given), needs Bazel, not run (with the reason). Only "fails" says
+something against a proof, and only "checks" says something for one. For a folder that fails, repair it, or say at the top of its README what isn't proved any more.
 
 | Folder | What it is | How sure |
 |---|---|---|
