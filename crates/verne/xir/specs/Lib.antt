@@ -6,6 +6,9 @@
 -- Lemmas that other crates import are in ../lemmas, listed in Lemmas.antt.
 pub mod Allows
 pub mod Lemmas
+-- Annotations kept as claims beside a body (#3913).
+pub mod Notes
+pub mod Noted
 from Prim.Native.Nat use ℕ, ◌-◌
 from native.Bool use eqb
 from native.List use get_elem?
@@ -21,6 +24,9 @@ use Rattle.semantics.specs.Phases as ph
 from Rattle.ir.specs use Stmt, CodeInfo
 use Rattle.ir.specs as ir
 from std.Logic use inl, inr, ◌⊎◌
+use Rattle.xir.specs.Notes as nt
+from Rattle.xir.specs.Notes use Claim, assumes, inbounds, boundscheck, boundscheck_flag, propagate_inbounds
+from Rattle.xir.specs.Notes use Methods, every, written, lacking, defaulting, Owner, top, methods, generator, filter
 
 -- A statement of the stage's IR: today only a Julia statement, as lowering made it.
 pub data XStmt : Type 0 where
@@ -55,29 +61,60 @@ pub data Rely : Type 0 where
 
 -- Why a mark is believed: a proof (`proved`), with any table of the program's bodies; or a table check
 -- (`linked`, #3914 E4 layer 5): the mark holds with a table of bodies that the check its effects name accepts,
--- so it is checked where it is used, as its readings are. The claimed note, a mark with no proof that a check
--- may refuse, is a later layer's (#3913).
+-- so it is checked where it is used, as its readings are. What a program only claims isn't a mark: it is a note
+-- beside the code (`Notes.Note`, #3913), which no run is given.
 pub data Basis : Type 0 where
   proved : Basis
   linked : Basis
 
+-- Where a read of a module's name ended (#3952), as eval resolves it (its `Marks.reach`): how the name was
+-- found, and the partition reached in the end, by the first world it covers. The module's own binding isn't
+-- enough: a name read through an import or a `using` changes its meaning while the module binds nothing new
+-- (the import's target made a constant again; a second module that exports the name).
+pub data Reach : Type 0 where
+  -- The module's own binding, no import: its partition's first world.
+  own : ℕ → Reach
+  -- The module's explicit import: the binding that the import's chain ends at, by its module's index, its
+  -- name there and its partition's first world (none: a name of Base's or Core's own table, which has none).
+  import_of : ℕ → List ℕ → Option ℕ → Reach
+  -- Offered by a module it uses: that module's index, and the first world of its binding's partition.
+  used : ℕ → ℕ → Reach
+  -- Neither bound nor offered: the name as Base or Core gives it, or undefined; the first world of Base's own
+  -- binding of an exported name, if there is one. A binding or an offer made later is another reach.
+  implicit : Option ℕ → Reach
+  -- Offered by two modules: `UndefVarError`.
+  ambiguous : Reach
+
 -- One thing a mark's proof read, with what it found, to be found again at the world a frame runs in
 -- (napes, #3687 point 2): a mark valid for a range of worlds is wrong once a method its proof used is
 -- replaced inside the range (#3707: after `g(x) = f(f(x))` is proved not to throw, redefining `f` leaves
--- `g`'s code as it was, and `g(3)` throws).
+-- `g`'s code as it was, and `g(3)` throws). Only what the body looks up or reads **at its frame's own
+-- world** can be a reading: `w(x) = Base.invokelatest(leaf, x)` runs in a frame of an old world a `leaf`
+-- that a check at that world doesn't find. A body that asks in another world gets no mark (Verne refuses
+-- `invokelatest` today). Nor does, until #3824, a body that may make a definition, itself or through a
+-- call, before it reads a name of Base's or of a module that is used: such a read takes the newest binding,
+-- so the body can change it after the check.
 pub data Reading : Type 0 where
   -- A method lookup, as dispatch makes one: the call's type (a handle in the Stage A store), and the
-  -- method table's entries it found, by their indices: none for a failed lookup, one for the method the
-  -- call runs, more for an ambiguity, the applicable ones in the table's order. The table only grows and
-  -- an entry is never rewritten, so an index names one signature and one body for good: a redefinition
-  -- is a new entry.
+  -- method table's entries it found, by their indices: none where no method of the table applies, one for the
+  -- method the call runs, more for an ambiguity, the applicable ones in the table's order. The table only
+  -- grows and an entry is never rewritten, so an index names one signature and one body for good: a redefinition
+  -- is a new entry. The call type is concrete, one that a call can have: a more specific method made later
+  -- for some of an abstract type's calls wouldn't show in a lookup of the whole type. Of another type no
+  -- reading is made, and none holds (eval's `Marks.found`).
   looked_up : ℕ → List ℕ → Reading
-  -- A global: its module's index, its name, and the first world of the partition the read found: none
-  -- where none covers the world, or there is no binding of the name (a failed read, which a later
-  -- definition can change, as a failed lookup can).
-  read_global : ℕ → List ℕ → Option ℕ → Reading
+  -- A global: its module's index, its name, and where the read ended. **The partition says a constant's
+  -- value and a global's declared type, and no more:** the value of a global that isn't constant is in one
+  -- cell with no world, so an assignment changes no partition (`x = 1; f() = x + 1; x = "a"`: `f()` throws
+  -- then). So a proof may use such a global's type, but neither its value nor whether it has one: which
+  -- function it holds is another reading (`read_function`). Of a
+  -- constant it may use which object it is, and its type, but never what a mutable one holds: after
+  -- `const R = Box(1); f() = R.x + 1`, `R.x = "a"` makes `f()` throw, and every reading holds still.
+  read_global : ℕ → List ℕ → Reach → Reading
   -- A global read for the function it holds (#3914): its module, its name, and the function's declaration.
   -- A call through the global runs that function's methods, never a builtin's, while the read finds it.
+  -- This is a value, which an assignment changes at once and with no new partition: a body that may assign the
+  -- global before the call, itself or through a call, can't rely on it.
   read_function : Module → List ℕ → ℕ → Reading
   -- A call that dispatch runs one method for (#3914, E4 layer 4): the global its callee is read from (its
   -- module and name), the values it is called on, and the method table's entry that runs. While it holds,
@@ -85,14 +122,30 @@ pub data Reading : Type 0 where
   -- parameters intern nothing: the call leaves the process as it was, and can't end in a `MethodError`.
   calls_entry : Module → List ℕ → List Value → ℕ → Reading
 
--- A mark on a body: the effects proved of it, why (`basis`), under which regime (`rely`), at which world
--- (`world`, the store's version), and what the proof read there (`reads`). A mark holds at a frame's world
--- when every reading finds there what it found (eval checks that).
+-- A mark on a body: why it is believed (`basis`), for which arguments (`entry`), what the body returns then
+-- (`result`), the effects proved of it, under which regime (`rely`), at which world (`world`, the store's
+-- version), and what the proof read there (`reads`). A mark holds at a frame's world when every reading finds
+-- there what it found, and a call may use it when its type is a subtype of `entry` (eval checks both). A body
+-- may have several marks, for several entries. The entry can't be read off the body, which may belong to
+-- several signatures (`for T in (Int, String); global f(x::T) = x + 1; end`).
 pub record Mark : Type 0 where
   pub basis : Basis
+  -- The type of the call that the proof assumed, a tuple type beginning with the function's own type, as
+  -- `looked_up`'s call type: `f(x) = x + 1` doesn't throw for `Tuple{typeof(f), Int64}`, and does for
+  -- some arguments of `Tuple{typeof(f), Any}`. The method's signature when the proof assumed nothing more.
+  pub entry : ℕ
+  -- A type that every returned value has: `Any` when nothing is known, `Union{}` when the body never
+  -- returns. Like `entry`, a handle in the process's type store, which only grows.
+  pub result : ℕ
   pub effects : List Effect
   pub rely : Rely
   pub world : ℕ
+  -- All that the proof stands on, so also what the proofs of the marks it used read: after `k(x) = 1;
+  -- f(x) = k(x); g(x) = f(x)`, a new `k` that throws changes `g`, while `g`'s lookup of `f` finds the
+  -- same entry. **They cover every call that `entry` admits,** and the lookups a builtin makes too:
+  -- `(a,) == (a,)` calls the element's `==`, so a method `==(::A, ::A)` made later changes it. Where one
+  -- of them can't be recorded (eval's `lookup_reading` or `global_reading` gives none), there is no mark: a
+  -- reading left out is a change that goes unnoticed.
   pub reads : List Reading
 
 -- ---- Facts (#4054, layer 3; docs/design/phase-reification.md, 3.4): the analyses' results on one code
@@ -263,8 +316,34 @@ abbrev pub Rely-fields : Rely → Unit {0} ⊎ (Unit {0} ⊎ ⊥)
 Rely-fields lawful_rely = inl tt
 Rely-fields all_wrote_rely = inr (inl tt)
 
-abbrev pub Reading-fields : Reading → (ℕ × (List ℕ × Unit {0})) ⊎ ((ℕ × (List ℕ × (Option ℕ × Unit {0}))) ⊎ ((Module × (List ℕ × (ℕ × Unit {0}))) ⊎ ((Module × (List ℕ × (List Value × (ℕ × Unit {0})))) ⊎ ⊥)))
+abbrev pub Reach-fields : Reach → (ℕ × Unit {0}) ⊎ ((ℕ × (List ℕ × (Option ℕ × Unit {0}))) ⊎ ((ℕ × (ℕ × Unit {0})) ⊎ ((Option ℕ × Unit {0}) ⊎ (Unit {0} ⊎ ⊥))))
+Reach-fields (own w) = inl (w, tt)
+Reach-fields (import_of j m w) = inr (inl (j, (m, (w, tt))))
+Reach-fields (used j w) = inr (inr (inl (j, (w, tt))))
+Reach-fields (implicit w) = inr (inr (inr (inl (w, tt))))
+Reach-fields ambiguous = inr (inr (inr (inr (inl tt))))
+
+abbrev pub Reading-fields : Reading → (ℕ × (List ℕ × Unit {0})) ⊎ ((ℕ × (List ℕ × (Reach × Unit {0}))) ⊎ ((Module × (List ℕ × (ℕ × Unit {0}))) ⊎ ((Module × (List ℕ × (List Value × (ℕ × Unit {0})))) ⊎ ⊥)))
 Reading-fields (looked_up s ms) = inl (s, (ms, tt))
-Reading-fields (read_global m n w) = inr (inl (m, (n, (w, tt))))
+Reading-fields (read_global m n r) = inr (inl (m, (n, (r, tt))))
 Reading-fields (read_function g n d) = inr (inr (inl (g, (n, (d, tt)))))
 Reading-fields (calls_entry g n vs j) = inr (inr (inr (inl (g, (n, (vs, (j, tt)))))))
+
+abbrev pub notes-Claim-fields : Claim → (nt.Effects × Unit {0}) ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ⊥))))
+notes-Claim-fields (assumes e) = inl (e, tt)
+notes-Claim-fields inbounds = inr (inl tt)
+notes-Claim-fields boundscheck = inr (inr (inl tt))
+notes-Claim-fields boundscheck_flag = inr (inr (inr (inl tt)))
+notes-Claim-fields propagate_inbounds = inr (inr (inr (inr (inl tt))))
+
+abbrev pub notes-Methods-fields : Methods → Unit {0} ⊎ ((Bool × (ℕ × Unit {0})) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ⊥)))
+notes-Methods-fields every = inl tt
+notes-Methods-fields (written keywords n) = inr (inl (keywords, (n, tt)))
+notes-Methods-fields (lacking i) = inr (inr (inl (i, tt)))
+notes-Methods-fields (defaulting n) = inr (inr (inr (inl (n, tt))))
+
+abbrev pub notes-Owner-fields : Owner → Unit {0} ⊎ ((ℕ × (Methods × Unit {0})) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ⊥)))
+notes-Owner-fields top = inl tt
+notes-Owner-fields (methods at ms) = inr (inl (at, (ms, tt)))
+notes-Owner-fields (generator at) = inr (inr (inl (at, tt)))
+notes-Owner-fields (filter at) = inr (inr (inr (inl (at, tt))))

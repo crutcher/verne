@@ -1,0 +1,242 @@
+-- A listener may skip a stretch of silent turns (#2917). It must land on the exact state the
+-- machine reaches, including fuel, handlers, exceptions and versions. A catch can go on silently.
+-- Limits and refusals always stop (Laws.catch-limit). A failed write leaves an event even when
+-- its exception is caught. The listener pauses there, so no shortcut can skip it.
+--
+-- Soundness only mentions the machine on its own. For any bindings, listen_by-agrees preserves
+-- the result and the trace of events. trace_by-agrees preserves the diagnostic backtrace.
+-- Neither theorem covers a host that can interrupt within a shortcut. The same for a whole run, in
+-- the terms of RFC 10 (the exchanges with the binding and the ending), is ShortcutRun's.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use cond, false, true≢false
+from std.List use List, [], ◌∷◌, append-eq-nil_iff
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, fun_ext, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use int, nothing, undef_var_error, local_scope
+from Rattle.ir.specs use goto, enter, atom, slot, ret, literal
+from Rattle.xir.specs use julia, no_facts
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use MS, Step
+from Rattle.eval.specs.Process use Event, start
+from Rattle.eval.specs.Binding use tell_all
+from Rattle.eval.specs.EvalIr use
+    Answers, State, Machine, Moved, going, stopped, move, move_plain, turn, heard, s_listen_with, start_at, entry,
+    enter_m, with_handling, put_value, stale,
+    TraceEntry, backtrace, turn_trace, s_listen_trace_with,
+    after_m, trace_m, quiet_m, told_m, failure, SControl, s_step, code_at, stmt_at
+from Rattle.eval.specs.Lemmas.Trace use
+    Blind, after_s, after_moved, quiet_m-after, blind-s_step, stepped, after-step, told_stepped
+
+-- An empty trace has no nonempty prefix.
+empty-before : (es : List Event) (x : Moved) (u : State) → after_moved es x ≡ going u → heard u ≡ false → es ≡ []
+empty-before [] x u e q = refl
+empty-before (a ∷ es) (stopped r m) u e q = absurd (cc (e))
+empty-before (a ∷ es) (going v) u e q =
+  let same : after_s (a ∷ es) v ≡ u = cc (e) in
+  absurd (true≢false (ap heard same ∙ q))
+
+-- The step's control, including a throw that reaches a handler, keeps its events in the trace
+-- (after-step). So if the listener hears nothing, the binding is told nothing.
+mod _ (lim : ℕ) (ci : Code) (bs : Option (List Code)) {S : Type 0} (fa : Answers S) where
+  step-silent : (st u : State) (m : Machine) (s : S) (f : ℕ) (k : MS Machine SControl) →
+    ((es : List Event) → Blind (after_m es) k) → heard u ≡ false →
+    stepped lim ci bs f st (k m) ≡ going u →
+    told_stepped lim ci bs f st (told_m fa k (m, s)) ≡ (going u, s)
+  unfolding told_m tell_all failure
+  step-silent st u m s f k blind q e =
+    let r = k m in
+    let step = stepped lim ci bs f st in
+    let x : Step SControl × Machine = (r.0, quiet_m r.1) in
+    let empty = empty-before (trace_m r.1) (step x) u
+          (sym (after-step (trace_m r.1) lim ci bs f st x)
+           ∙ ap (λ z. step (r.0, z)) (quiet_m-after r.1) ∙ e) q in
+    let y = k (quiet_m m) in
+    let same : r ≡ (y.0, after_m (trace_m m) y.1) =
+          ap k (sym (quiet_m-after m)) ∙ blind (trace_m m) (quiet_m m) in
+    let silent = ((append-eq-nil_iff {p = trace_m m} {q = trace_m y.1}).0
+          (ap (λ z. trace_m z.1) (sym same) ∙ empty)).1 in
+    let inert : tell_all fa.1 s (trace_m y.1) ≡ ([], s) = rw silent refl in
+    rw inert (ap (λ v. (v, s)) (ap step (sym same) ∙ e))
+
+  -- Any move that goes on with an empty trace is the same through any binding.
+  pub move-silent : (st u : State) (s : S) → heard u ≡ false →
+    move_plain lim ci bs st ≡ going u → move fa lim ci bs st s ≡ (going u, s)
+  move-silent st u s q =
+    let goal = move_plain lim ci bs st ≡ going u → move fa lim ci bs st s ≡ (going u, s) in
+    elim (State.fuel st) as (λ x. State.fuel st ≡ x → goal) [
+      | zero ↦ λ ef. rw ef (λ e. ap (λ v. (v, s)) e)
+      | suc f ↦ λ ef. elim (code_at ci bs (State.code st)) as (λ x. code_at ci bs (State.code st) ≡ x → goal) [
+          | none ↦ λ ec. rw (ef, ec) (λ e. ap (λ v. (v, s)) e)
+          | some c ↦ λ ec. elim (stmt_at c (State.pc st)) as (λ x. stmt_at c (State.pc st) ≡ x → goal) [
+              | none ↦ λ ei. rw (ef, ec, ei) (λ e. ap (λ v. (v, s)) e)
+              | some i ↦ λ ei. rw (ef, ec, ei)
+                  (step-silent st u (State.m st) s f (s_step bs c (State.pc st) i)
+                    (λ es. blind-s_step es bs c (State.pc st) i) q)
+            ] refl
+        ] refl
+    ] refl
+
+-- From a state, how many turns to skip and the state after them, or none.
+abbrev pub Shortcuts : Type 0
+Shortcuts = State → Option (ℕ × State)
+
+mod _ (lim : ℕ) (ci : Code) (bs : Option (List Code)) where
+  -- `k` turns from `st` to `t`, all of them moves that go on, with no request waiting before or after and
+  -- no event in the trace. The listener neither pauses nor asks a binding during these turns.
+  abbrev pub Silent : ℕ → State → State → Type 0
+  Silent zero st t = st ≡ t
+  Silent (suc k) st t = (u : State) × (State.pending st ≡ none) ×
+    (move_plain lim ci bs st ≡ going u) × (State.pending u ≡ none) × (heard u ≡ false) × Silent k u t
+
+  -- Every shortcut skips at least one turn, and only silent ones.
+  abbrev pub Sound : Shortcuts → Type 0
+  Sound sc = (st : State) (k : ℕ) (t : State) → sc st ≡ some (k, t) → (0 < k) × Silent k st t
+
+-- A shortcut longer than the `n` turns left isn't taken.
+abbrev pub fits : ℕ → Option (ℕ × State) → Option (ℕ × State)
+fits n none = none
+fits n (some hit) = cond (leb hit.0 n) (some hit) none
+
+-- The listener returns the state or result. The backtrace reader returns the waiting calls,
+-- and needs the state before the stopping turn. Both readers pause and stop at the same turns.
+abbrev pub resume : {S A : Type 0} → (State → S → A) → (State → S → Moved × S → A) →
+  State → S → (State → S → A) → Moved × S → A
+resume pause finish st s more x = elim x.0 [
+  | going t ↦ cond (heard t) (pause t x.1) (more t x.1)
+  | stopped r m ↦ finish st s (stopped r m, x.1)
+]
+
+-- Take up to n turns and make at most d choices between a shortcut and one ordinary turn.
+-- A sound shortcut spends at least one turn, so n choices suffice.
+mod _ (lim : ℕ) (ci : Code) (bs : Option (List Code)) (sc : Shortcuts) {S : Type 0} (fa : Answers S) where
+  abbrev pub drive : {A : Type 0} → (State → S → A) → (State → S → Moved × S → A) →
+    ℕ → ℕ → State → S → A
+  drive pause finish zero n st s = pause st s
+  drive pause finish (suc d) zero st s = pause st s
+  drive pause finish (suc d) (suc n) st s = elim (fits (suc n) (sc st)) [
+    | some hit ↦ drive pause finish d (suc n - hit.0) hit.1 s
+    | none ↦ resume pause finish st s (drive pause finish d n) (turn fa lim ci bs st s)
+  ]
+
+  abbrev pub listen_by : ℕ → State → S → Moved × S
+  listen_by n = drive (λ st s. (going st, s)) (λ _ _ x. x) n n
+
+  abbrev pub trace_by : ℕ → State → S → List TraceEntry
+  trace_by n = drive (λ st _. backtrace st) (λ st s _. turn_trace fa ci bs st s) n n
+
+fits-hit : (n : ℕ) (a : Option (ℕ × State)) (hit : ℕ × State) →
+  fits n a ≡ some hit → (a ≡ some hit) × (hit.0 ≤ n)
+fits-hit n none hit e = absurd (cc (e))
+fits-hit n (some p) hit e = grind (e)
+
+-- A reader is determined by what it returns at a pause and at a stop, and these two equations.
+mod _ (lim : ℕ) (ci : Code) (bs : Option (List Code)) {S : Type 0} (fa : Answers S)
+    {A : Type 0} (pause : State → S → A) (finish : State → S → Moved × S → A)
+    (ordinary : ℕ → State → S → A)
+    (base : (st : State) (s : S) → ordinary zero st s ≡ pause st s)
+    (step : (n : ℕ) (st : State) (s : S) → ordinary (suc n) st s ≡
+      resume pause finish st s (ordinary n) (turn fa lim ci bs st s)) where
+
+  -- The reader makes k silent turns, then has n - k left.
+  reader-prefix : (k n : ℕ) (st t : State) (s : S) → k ≤ n → Silent lim ci bs k st t →
+    ordinary n st s ≡ ordinary (n - k) t s
+  reader-prefix zero n st t s le path =
+    let same : n - zero ≡ n = omega in rw (same, path) refl
+  reader-prefix (suc k) zero st t s le path = absurd omega
+  reader-prefix (suc k) (suc n) st t s le path =
+    let rest : suc n - suc k ≡ n - k = omega in
+    let moved = move-silent lim ci bs fa st path.0 s path.4 path.2 in
+    rw (step n st s, path.1, moved, path.4, rest) (reader-prefix k n path.0 t s omega path.5)
+
+  -- Induct on the number of choices, which always covers the turns left.
+  drive-agrees : (sc : Shortcuts) → Sound lim ci bs sc → (d n : ℕ) (st : State) (s : S) → n ≤ d →
+    drive lim ci bs sc fa pause finish d n st s ≡ ordinary n st s
+  drive-agrees sc ok zero zero st s le = sym (base st s)
+  drive-agrees sc ok zero (suc n) st s le = absurd omega
+  drive-agrees sc ok (suc d) zero st s le = sym (base st s)
+  drive-agrees sc ok (suc d) (suc n) st s le =
+    let choice = fits (suc n) (sc st) in
+    elim choice as (λ a. choice ≡ a →
+      drive lim ci bs sc fa pause finish (suc d) (suc n) st s ≡ ordinary (suc n) st s) [
+      | none ↦ λ e.
+          let more : drive lim ci bs sc fa pause finish d n ≡ ordinary n =
+            fun_ext (λ u. fun_ext (λ x. drive-agrees sc ok d n u x omega)) in
+          rw (e, more) (sym (step n st s))
+      | some hit ↦ λ e.
+          let allowed = fits-hit (suc n) (sc st) hit e in
+          let exact = ok st hit.0 hit.1 allowed.0 in
+          rw e (drive-agrees sc ok d (suc n - hit.0) hit.1 s (omega exact.0) ∙
+            sym (reader-prefix hit.0 (suc n) st hit.1 s allowed.1 exact.1))
+    ] refl
+
+-- The listener can start again at the end of a silent stretch with the same binding state.
+pub silent-prefix : (lim : ℕ) (ci : Code) (bs : Option (List Code)) {S : Type 0} (fa : Answers S)
+    (k n : ℕ) (st t : State) (s : S) → k ≤ n → Silent lim ci bs k st t →
+    s_listen_with fa n lim ci bs st s ≡ s_listen_with fa (n - k) lim ci bs t s
+silent-prefix lim ci bs fa =
+  reader-prefix lim ci bs fa (λ t x. (going t, x)) (λ _ _ x. x)
+    (λ j. s_listen_with fa j lim ci bs) (λ _ _. refl) (λ _ _ _. refl)
+
+-- The same pause or result, including the trace of events and the state of the bindings.
+pub listen_by-agrees : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (sc : Shortcuts) →
+  Sound lim ci bs sc → {S : Type 0} (fa : Answers S) (n : ℕ) (st : State) (s : S) →
+  listen_by lim ci bs sc fa n st s ≡ s_listen_with fa n lim ci bs st s
+listen_by-agrees lim ci bs sc ok fa n st s =
+  drive-agrees lim ci bs fa (λ t x. (going t, x)) (λ _ _ x. x)
+    (λ j. s_listen_with fa j lim ci bs) (λ _ _. refl) (λ _ _ _. refl) sc ok n n st s omega
+
+-- The same backtrace, including when a foreign request stops the run.
+pub trace_by-agrees : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (sc : Shortcuts) →
+  Sound lim ci bs sc → {S : Type 0} (fa : Answers S) (n : ℕ) (st : State) (s : S) →
+  trace_by lim ci bs sc fa n st s ≡ s_listen_trace_with fa n lim ci bs st s
+trace_by-agrees lim ci bs sc ok fa n st s =
+  drive-agrees lim ci bs fa (λ t _. backtrace t) (λ t x _. turn_trace fa ci bs t x)
+    (λ j. s_listen_trace_with fa j lim ci bs) (λ _ _. refl) (λ _ _ _. refl) sc ok n n st s omega
+
+-- The first example skips a lap of a two-jump loop.
+abbrev pub loop : Code
+loop = record { code = julia (goto 2) ∷ julia (goto 1) ∷ []; slotnames = []; nargs = 0; isva = false; site = none; facts = no_facts }
+
+-- Start at statement 1 with no caller, no request, no event and fuel for both jumps. Two turns
+-- later only the fuel has changed.
+abbrev pub lap : Shortcuts
+lap (record { code = zero; pc = suc zero; fuel = suc (suc f); m = m; callers = []; pending = none }) =
+  cond (heard (start_at 1 (suc (suc f)) m)) none (some (2, start_at 1 f m))
+lap st = none
+
+-- It is taken from the loop's first state.
+pub lap-hit : lap (start_at 1 2 (entry loop start)) ≡ some (2, start_at 1 0 (entry loop start))
+lap-hit = refl
+
+pub lap-sound : (lim : ℕ) (bs : Option (List Code)) → Sound lim loop bs lap
+lap-sound lim bs (record { code = zero; pc = suc zero; fuel = suc (suc f); m = m; callers = []; pending = none }) k t e =
+  let quiet : heard (start_at 1 f m) ≡ false = grind (e) in
+  let count : k ≡ 2 = grind (e) in
+  (omega, rw count (start_at 2 (suc f) m, refl, refl, refl, quiet,
+    (start_at 1 f m, refl, refl, refl, quiet, grind (e))))
+lap-sound lim bs st k t e = absurd (cc (e))
+
+-- So the listener that skips laps pauses where the ordinary one does, between the two jumps too.
+pub lap-agrees : (lim : ℕ) (bs : Option (List Code)) {S : Type 0} (fa : Answers S) (n : ℕ) (st : State) (s : S) →
+  listen_by lim loop bs lap fa n st s ≡ s_listen_with fa n lim loop bs st s
+lap-agrees lim bs = listen_by-agrees lim loop bs lap (lap-sound lim bs)
+
+-- Enter a try and read the undefined local x. Both turns can be skipped, provided we
+-- resume at the catch with the handler closed and the exception on the frame.
+abbrev pub read_local : Code
+read_local = record {
+  code = julia (enter 4) ∷ julia (atom (slot 1)) ∷
+         julia (ret (literal (int 1))) ∷ julia (ret (literal nothing)) ∷ [];
+  slotnames = [ bytes "x" ]; nargs = 0; isva = false; site = none; facts = no_facts }
+
+pub catch-silent : (lim f : ℕ) →
+  Silent lim read_local none 2 (start_at 1 (suc (suc f)) (entry read_local start))
+    (start_at 4 f (with_handling [] [ record { exc = undef_var_error (bytes "x") local_scope; site = 2; callees = [] } ] (put_value 1 (int 0) (entry read_local start))))
+unfolding stale native.List.replicate
+catch-silent lim f =
+  let m = entry read_local start in
+  let handled = with_handling [] [ record { exc = undef_var_error (bytes "x") local_scope; site = 2; callees = [] } ] (put_value 1 (int 0) m) in
+  (start_at 2 (suc f) (enter_m read_local 1 4 m).1, refl, refl, refl, refl,
+    (start_at 4 f handled, refl, refl, refl, refl, refl))

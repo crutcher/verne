@@ -7,42 +7,57 @@
 -- - **A lookup found again** (`found`): dispatch's answer for the call type in the world, as the entries
 --   it found (`found_of`): one for a call that runs a method, none for no method, the applicable ones for
 --   an ambiguity; nothing to compare for a give-up, or a store that isn't addressable and well formed,
---   which a call refuses alike. The table only grows and no entry is rewritten, so an entry's index names
---   one signature and one body for good.
--- - **A global read again** (`first_at`): the first world of the partition of the module's binding that
---   covers the world, as `pr.find_at` finds the binding; none for no binding or no covering partition.
+--   which a call refuses alike. A reading asks more (`found_concrete`): a type that isn't concrete has none,
+--   as one lookup can't speak for it. The table only grows and no entry is rewritten, so an entry's index names one signature and one body for good.
+-- - **A global read again** (`reach`, #3952): how the read finds the name, as `Modules.main_from` and
+--   `module_from` do (the module's own binding, its import's target, the binding a module it uses offers,
+--   Base's or Core's name, an ambiguity), and the first world of the partition reached in the end, which says
+--   a constant's value and a global's declared type. None for a read it doesn't follow, as an import that a
+--   used module offers: no reading is made of one, and none is alike. Some doesn't say that the read succeeds:
+--   Verne may still refuse the name (`Core.Base`, R4012). That a read takes the way `reach` says:
+--   `Lemmas.Marks`' `main-reach`. That equal ones mean the same constant or declared type:
+--   `Lemmas.EqualReadings` (#4337).
+-- - **To be checked at each call, never once for a world:** what the used modules offer, and Base's own
+--   bindings, are read at the newest version, as a run reads them (#3824), so whether a mark holds at a world
+--   can change while a frame runs in it. A body that may change them itself gets no mark (`xir`'s `Reading`).
 -- - **A global's function read again** (`function_of`): the read of the global at the world, as the machine
 --   reads it (`EvalIr.read_in`), finds a function of the same declaration (#3914: a call through the global
 --   runs the program's methods, never a builtin, which may print).
 -- - **A mark holds** (`holds_at`) when every reading is alike (`reads_alike`). The readings as a proof makes
---   them (`lookup_reading`, `global_reading`) hold at their own world (`reads-lookup_reading`,
---   `reads-global_reading`).
+--   them (`lookup_reading`, `global_reading`, `function_reading`) hold at their own world (`reads-lookup_reading`,
+--   `reads-global_reading`, `reads-function_reading`).
+-- - **A call may use a mark** (`usable`) that holds at its world when the call's type is a subtype of the
+--   mark's `entry` (`admits`), by the relation dispatch puts a call under a signature with.
+--   The caller answers for the mark's regime (`Mark.rely`): nothing here looks at it.
 --
 -- Not here: what each effect a mark names says of a run (E2, #3911), and the passes that make marks (E4).
-from Prim.Native.Nat use ℕ, ◌^◌
+from Prim.Native.Nat use ℕ, ◌^◌, ◌+◌
 from native.Bool use eqb, leb, ltb, eqb-eq-true_iff
-from native.List use length
-from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use refl, ap, subst, ◌≡◌, ◌∙◌
 from Rattle.core.specs.Traits.Cmp use list_eq
 from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
 from Rattle.lexer.specs.Lex use same
+from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Sets use wf_from
+from Rattle.types.specs.Flags use isdispatchtuple
 from Rattle.types.types use Node
 from Rattle.dispatch.types use Entry, Range, Runs, NoMethod, Ambiguous, GaveUp, Dispatched
 use Rattle.dispatch.specs as dp
-from Rattle.xir.specs use Mark, Reading, looked_up, read_global, read_function, calls_entry
+from Rattle.xir.specs use Mark, Reading, looked_up, read_global, read_function, calls_entry, Reach, own, import_of, used, implicit, ambiguous
 from Rattle.ir.specs use Module
 from Rattle.base.specs use Outcome, ok, thrown, Value, function, int, float, bool, nothing, tuple, range, typ, instance, symbol, ref, str,
     chr, fixed, substr, module_v, bigint, bigfloat, undef, ptr
 from Rattle.eval.specs.EvalIr use read_in, open_call, call_type
 from Rattle.base.specs use TyRef, ty_a
-from native.List use get_elem?
 use Rattle.eval.specs.Builtins as b
-from Rattle.eval.specs.Process use Process, Global, Partition, Defs, chain
+from Rattle.eval.specs.BaseNames use is_base_export
+from Rattle.eval.specs.Process use Process, Store, Global, Partition, PartKind, imported_p, UserModule, Defs, chain
 use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Modules as md
 from Rattle.eval.specs.Store use defs_of
 
 -- ---- A lookup found again
@@ -55,10 +70,19 @@ found_of (Ambiguous ks) = some ks
 found_of GaveUp = none
 
 -- What a lookup of call type `ct` finds in world `w`, in the definitions `d`: as a call dispatches, where
--- the store is addressable and well formed.
+-- the store is addressable and well formed. For any type a call has, also one that isn't a dispatch tuple: an open
+-- type's is its kind (`struct P{T} x::T end; f(x) = 1; f(P)` is looked up as `Tuple{typeof(f), UnionAll}`).
 abbrev pub found : Defs → ℕ → ℕ → Option (List ℕ)
 found d w ct = cond (leb (length (Defs.store d)) (2 ^ 32) && wf_from (Defs.store d) 0)
   (found_of (dp.dispatch (Defs.store d) (Defs.decls d) (Defs.g d) (Defs.table d) w ct)) none
+
+-- What a reading of call type `ct` finds: `found`, **only for a concrete call type** (`isdispatchtuple`), so that no
+-- reading is made of another, and none is alike: a new method for some of an abstract type's calls leaves the
+-- lookup for the whole type as it was (`leaf(x::Number) = 7; w(x::Number) = leaf(x)`, then
+-- `leaf(x::Int64) = throw(8)`: `w(1)` throws, and `leaf`'s lookup for `Number` finds the first method still). A
+-- kind is such a type, too: `DataType` doesn't speak for `Int64`, which is looked up by `Core.TypeEgal{Int64}`.
+abbrev pub found_concrete : Defs → ℕ → ℕ → Option (List ℕ)
+found_concrete d w ct = cond (isdispatchtuple (Defs.store d) (Defs.decls d) ct) (found d w ct) none
 
 -- Whether a lookup found again found the entries `ks`.
 abbrev pub same_found : Option (List ℕ) → List ℕ → Bool
@@ -67,15 +91,92 @@ same_found none ks = false
 
 -- ---- A global read again
 
--- The first world of a chain's first partition that covers version `v`, as `pr.kind_in` finds it.
-abbrev pub first_in : ℕ → List Partition → Option ℕ
-first_in v [] = none
-first_in v (q ∷ qs) = cond (dp.covers (Partition.live q) v) (some (Range.first (Partition.live q))) (first_in v qs)
+-- Where a partition's kind sends a read: an import to its target, a module's index and a name there; no other
+-- kind anywhere.
+abbrev pub leads : PartKind → Option (ℕ × List ℕ)
+leads (imported_p j m x via) = some (j, m)
+leads other = none
 
--- The partition a read of `n` at version `v` finds, by its first world, as `pr.find_at` finds the binding.
-abbrev pub first_at : ℕ → List ℕ → List Global → Option ℕ
-first_at v n [] = none
-first_at v n (g ∷ rest) = cond (same (Global.name g) n) (first_in v (chain g)) (first_at v n rest)
+-- The first partition of a chain that covers version `v`, as `pr.kind_in` finds it: its first world, and
+-- where it sends the read.
+abbrev pub stop_in : ℕ → List Partition → Option (ℕ × Option (ℕ × List ℕ))
+stop_in v [] = none
+stop_in v (q ∷ qs) = cond (dp.covers (Partition.live q) v) (some (Range.first (Partition.live q), leads (Partition.kind q))) (stop_in v qs)
+
+-- The partition that a read of `n` at version `v` finds among a module's own bindings, as `pr.find_at` finds it.
+abbrev pub stop_at : ℕ → List ℕ → List Global → Option (ℕ × Option (ℕ × List ℕ))
+stop_at v n [] = none
+stop_at v n (g ∷ rest) = cond (same (Global.name g) n) (stop_in v (chain g)) (stop_at v n rest)
+
+-- The first world of a partition that ends the read; none for no partition, and for an import's: a read of a
+-- binding offered or imported, which is an import in turn, isn't followed, though `Modules.offered` finds its
+-- value (#3054); `Modules.import_source` follows the chain when the import is made.
+abbrev pub ended : Option (ℕ × Option (ℕ × List ℕ)) → Option ℕ
+ended none = none
+ended (some s) = elim s.1 [ | none ↦ some s.0 | some t ↦ none ]
+
+-- The first world of the newest partition of `n`, as `pr.find` finds the binding: Base's own bindings are
+-- read at the newest by an import and by the implicit `using Base`.
+abbrev pub newest_first : List ℕ → List Global → Option ℕ
+newest_first n [] = none
+newest_first n (g ∷ rest) = cond (same (Global.name g) n) (some (Range.first (Partition.live (Global.part g)))) (newest_first n rest)
+
+-- An import of module `j`'s `m` read at version `v` (`Modules.import_read`).
+abbrev pub target : ℕ → ℕ → List ℕ → List UserModule → List Global → Option Reach
+target v j m us bg = cond (eqb j 1) (some (import_of 1 m (newest_first m bg))) (cond (eqb j 2) (some (import_of 2 m none))
+  (elim (pr.user_at j us) [
+    | some u ↦ elim (ended (stop_at v m (UserModule.globals u))) [ | some w ↦ some (import_of j m (some w)) | none ↦ none ]
+    | none ↦ none
+  ]))
+
+-- The binding of `n` that the user module at place `j` offers, read at version `v` (`Modules.offered`).
+abbrev pub taken : ℕ → List ℕ → List UserModule → ℕ → Option Reach
+taken v n us j = cond (ltb j 4294967293) (elim (get_elem? us j) [
+  | some u ↦ elim (ended (stop_at v n (UserModule.globals u))) [ | some w ↦ some (used (j + 3) w) | none ↦ none ]
+  | none ↦ none
+]) none
+
+-- A name module `c` binds nothing for, through the modules it uses (`Modules.used_read`, by the same
+-- conditions). A `baremodule`'s ambiguity is refused.
+abbrev pub used_reach : ℕ → List ℕ → ℕ → List UserModule → List Global → Bool → Option Reach
+used_reach v n c us bg bare = cond (eqb (md.offers n c us).1 3 || (md.offers n c us).2) none
+  (cond (eqb (md.offers n c us).1 0) (some (implicit (cond (is_base_export n) (newest_first n bg) none)))
+    (cond (eqb (md.offers n c us).1 1 && (not (md.sees_too bare n) || (not bare && md.offers_base n us (md.offers n c us).0 bg)))
+      (taken v n us (md.offers n c us).0) (cond bare none (some ambiguous))))
+
+-- Module `c`'s global `n` read at version `v`, its own bindings being `gs` (`Modules.seen_found`, and
+-- `bare_seen_found` for a `baremodule`, where `bg` is empty). One that is bound only after `v` where rc2 backdates
+-- the partition is refused (`Modules.fresh_or`).
+abbrev pub seen_reach : ℕ → List ℕ → ℕ → List Global → List UserModule → List Global → Bool → Option Reach
+seen_reach v n c gs us bg bare = elim (stop_at v n gs) [
+  | some s ↦ elim s.1 [ | some t ↦ target v t.0 t.1 us bg | none ↦ some (own s.0) ]
+  | none ↦ cond (pr.backdated (pr.look_at v n gs)) none (used_reach v n c us bg bare)
+]
+
+-- Base's own code reading Base's global (`EvalIr.read_base`): its own binding, else the static name.
+abbrev pub base_reach : ℕ → List ℕ → List Global → Option Reach
+base_reach v n bg = elim (stop_at v n bg) [
+  | some s ↦ elim s.1 [ | some t ↦ none | none ↦ some (own s.0) ]
+  | none ↦ cond (pr.backdated (pr.look_at v n bg)) none (some (implicit none))
+]
+
+-- User module `k`'s global `n`, its record being `u` (`Modules.user_found`).
+abbrev pub user_reach : ℕ → ℕ → List ℕ → UserModule → List UserModule → List Global → Option Reach
+user_reach v k n u us bg = cond (md.sys_found u n (pr.seen_kind (pr.look_at v n (UserModule.globals u)))) none
+  (seen_reach v n k (UserModule.globals u) us (cond (UserModule.bare u) [] bg) (UserModule.bare u))
+
+-- **Where a read of module `k`'s `n` at world `w` ends** (`Modules.module_from`): Main's for 0, Base's own for 1,
+-- a user module's for its index. Core's names, 2, are its static ones, which no program changes, whether
+-- or not Verne holds the name. None for a read it doesn't follow.
+abbrev pub reach : Process → ℕ → ℕ → List ℕ → Option Reach
+reach p w k n =
+  let st = Process.store p in
+  cond (eqb k 0) (seen_reach w n 0 (Store.globals st) (Store.modules st) (Store.base_globals st) false)
+    (cond (eqb k 1) (base_reach w n (Store.base_globals st)) (cond (eqb k 2) (some (implicit none))
+      (elim (pr.user_at k (Store.modules st)) [
+        | some u ↦ user_reach w k n u (Store.modules st) (Store.base_globals st)
+        | none ↦ none
+      ])))
 
 -- Whether two reads found the same partition, or both none.
 abbrev pub same_first : Option ℕ → Option ℕ → Bool
@@ -83,6 +184,20 @@ same_first (some a) (some b) = eqb a b
 same_first none none = true
 same_first (some a) none = false
 same_first none (some b) = false
+
+-- Whether two reads ended alike: the name found the same way, in the same module, at the same partition.
+abbrev pub same_reach : Reach → Reach → Bool
+same_reach (own a) (own b) = eqb a b
+same_reach (import_of j m a) (import_of k n b) = eqb j k && same m n && same_first a b
+same_reach (used j a) (used k b) = eqb j k && eqb a b
+same_reach (implicit a) (implicit b) = same_first a b
+same_reach ambiguous ambiguous = true
+same_reach a b = false
+
+-- Whether a read made again ended at `r`; one that isn't followed doesn't.
+abbrev pub reached : Option Reach → Reach → Bool
+reached (some q) r = same_reach q r
+reached none r = false
 
 -- ---- A global's function read again
 
@@ -136,8 +251,8 @@ calls_entry_of other p w vs j = false
 
 -- Whether a reading finds, in process `p` at world `w`, what it found.
 abbrev pub reads_alike : Process → ℕ → Reading → Bool
-reads_alike p w (looked_up ct ks) = same_found (found (defs_of p) w ct) ks
-reads_alike p w (read_global k n f) = same_first (first_at w n (pr.module_bindings k p)) f
+reads_alike p w (looked_up ct ks) = same_found (found_concrete (defs_of p) w ct) ks
+reads_alike p w (read_global k n r) = reached (reach p w k n) r
 reads_alike p w (read_function g n d) = function_of (read_in g w n p) d
 reads_alike p w (calls_entry g n vs j) = calls_entry_of (read_in g w n p) p w vs j
 
@@ -149,15 +264,32 @@ reads_all p w (r ∷ rs) = reads_alike p w r && reads_all p w rs
 abbrev pub holds_at : Process → ℕ → Mark → Bool
 holds_at p w m = reads_all p w (Mark.reads m)
 
--- ---- Readings as a proof makes them
+-- ---- Which calls may use a mark (#3952)
 
--- A lookup of call type `ct` at world `w`, with what it finds; none where dispatch gives up.
+-- Whether a call of type `ct` is one the mark was proved for: a subtype of its `entry`, in the definitions `d`,
+-- by the relation dispatch puts a call under a signature with (`dp.sig_verdict`, `Lemmas.Marks`'
+-- `admits-verdict`); none where the store isn't addressable and well formed, as `found`.
+abbrev pub admits : Defs → ℕ → Mark → Bool
+admits d ct m = cond (leb (length (Defs.store d)) (2 ^ 32) && wf_from (Defs.store d) 0)
+  (is_sub (Defs.store d) (Defs.decls d) ct (Mark.entry m)) false
+
+-- **A call of type `ct` at world `w` may use the mark, as far as its readings and its entry go:** it is one the mark
+-- was proved for, and the mark holds there. Under the mark's regime, `Mark.rely`, which the caller has to know that it
+-- runs under. For a linked mark (`Mark.basis`) that isn't the whole check: `usable` doesn't look at the basis, and the
+-- table has to accept the mark too, which passes' `valid_at` asks. So a linked mark needs `valid_at` and `admits`.
+-- Nothing promises `Mark.result` yet: no statement says that a call gives a value of that type.
+abbrev pub usable : Process → ℕ → ℕ → Mark → Bool
+usable p w ct m = admits (defs_of p) ct m && holds_at p w m
+
+-- ---- Readings as a proof makes them. Where one is none, the proof makes no mark.
+
+-- A lookup of call type `ct` at world `w`, with what it finds; none where dispatch gives up, or `ct` isn't concrete.
 abbrev pub lookup_reading : Process → ℕ → ℕ → Option Reading
-lookup_reading p w ct = elim (found (defs_of p) w ct) [ | some ks ↦ some (looked_up ct ks) | none ↦ none ]
+lookup_reading p w ct = elim (found_concrete (defs_of p) w ct) [ | some ks ↦ some (looked_up ct ks) | none ↦ none ]
 
--- A read of module `k`'s `n` at world `w`, with the partition it finds.
-abbrev pub global_reading : Process → ℕ → ℕ → List ℕ → Reading
-global_reading p w k n = read_global k n (first_at w n (pr.module_bindings k p))
+-- A read of module `k`'s `n` at world `w`, with where it ends; none where `reach` doesn't follow it.
+abbrev pub global_reading : Process → ℕ → ℕ → List ℕ → Option Reading
+global_reading p w k n = elim (reach p w k n) [ | some r ↦ some (read_global k n r) | none ↦ none ]
 
 eqb-self : (a : ℕ) → eqb a a ≡ true
 eqb-self a = grind
@@ -168,7 +300,7 @@ same_first-self none = refl
 
 -- A lookup holds at the world it was made in.
 pub reads-lookup_reading : (p : Process) (w ct : ℕ) (r : Reading) → lookup_reading p w ct ≡ some r → reads_alike p w r ≡ true
-reads-lookup_reading p w ct r = elim (found (defs_of p) w ct) as (λ o. found (defs_of p) w ct ≡ o
+reads-lookup_reading p w ct r = elim (found_concrete (defs_of p) w ct) as (λ o. found_concrete (defs_of p) w ct ≡ o
     → elim o [ | some ks ↦ some (looked_up ct ks) | none ↦ none ] ≡ some r → reads_alike p w r ≡ true) [
   | some ks ↦ λ e h.
       let q : looked_up ct ks ≡ r = ap (λ o. elim o [ | some x ↦ x | none ↦ looked_up ct ks ]) h in
@@ -176,9 +308,26 @@ reads-lookup_reading p w ct r = elim (found (defs_of p) w ct) as (λ o. found (d
   | none ↦ λ e h. absurd (cc (h))
 ] refl
 
+same-self : (a : List ℕ) → same a a ≡ true
+same-self [] = refl
+same-self (x ∷ xs) = grind (same-self xs)
+
+pub same_reach-self : (r : Reach) → same_reach r r ≡ true
+same_reach-self (own a) = eqb-self a
+same_reach-self (import_of j m a) = rw (eqb-self j, same-self m, same_first-self a) refl
+same_reach-self (used j a) = rw (eqb-self j, eqb-self a) refl
+same_reach-self (implicit a) = same_first-self a
+same_reach-self ambiguous = refl
+
 -- So does a global read.
-pub reads-global_reading : (p : Process) (w k : ℕ) (n : List ℕ) → reads_alike p w (global_reading p w k n) ≡ true
-reads-global_reading p w k n = same_first-self (first_at w n (pr.module_bindings k p))
+pub reads-global_reading : (p : Process) (w k : ℕ) (n : List ℕ) (r : Reading) → global_reading p w k n ≡ some r → reads_alike p w r ≡ true
+reads-global_reading p w k n r = elim (reach p w k n) as (λ o. reach p w k n ≡ o
+    → elim o [ | some q ↦ some (read_global k n q) | none ↦ none ] ≡ some r → reads_alike p w r ≡ true) [
+  | some q ↦ λ e h.
+      let s : read_global k n q ≡ r = ap (λ o. elim o [ | some x ↦ x | none ↦ read_global k n q ]) h in
+      subst (λ x. reads_alike p w x ≡ true) s (rw (e) (same_reach-self q))
+  | none ↦ λ e h. absurd (cc (h))
+] refl
 
 -- A read of module `g`'s `n` that found a function: the reading of it.
 abbrev pub found_function : Module → List ℕ → Outcome → Option Reading
