@@ -1,0 +1,401 @@
+//! A statement's annotations as notes (#3913): each form's claim, on the body that it speaks of, and the
+//! code beside them the same as without them. The effects are rc2's: `Base.decode_effects_override` of each
+//! method's `purity`, or the annotation's `macroexpand`.
+
+use eval::process::Gen;
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng, Show, Text};
+use ir::{CodeInfo, Module};
+use xir::notes::{erase_noted, erase_noted_all, is_kw_body, positional, Note, Noted};
+
+use lower::notes::{lower_noted, notes_of};
+use lower::run::lower_stmt_warns;
+
+/// The first statement of `src` as `m` expands it (`in_module`); none if it doesn't parse.
+fn first(m: Module, src: &[u8]) -> Option<ast::Expr> {
+    let (_, mut rev) = ast::spine(lower::parse_top(src)?);
+    Some(lower::in_module(m, rev.pop()?))
+}
+
+/// Main's naming state before any statement.
+fn fresh() -> Gen {
+    Gen { counter: 0, reserved: Vec::new() }
+}
+
+/// Notes in a line, each as it shows.
+fn put(name: &[u8], ns: &[Note], out: &mut Text) {
+    out.push(name);
+    for n in ns {
+        out.push(b" [");
+        n.show(out);
+        out.push(b"]");
+    }
+    out.push(b"\n");
+}
+
+/// Whether a note is among `ns`.
+fn has(ns: &[Note], n: &Note) -> bool {
+    let mut found = false;
+    for m in ns {
+        if *m == *n {
+            found = true;
+        }
+    }
+    found
+}
+
+/// A body's place among its definition's methods: `method`, `keyword body` or `sorter`, and how many
+/// positional arguments it takes.
+fn place(x: &Noted) -> Vec<u8> {
+    let c = erase_noted(x.clone());
+    let mut out = Text::new();
+    if is_kw_body(&c) {
+        out.push(b"keyword body ");
+    } else if (c.slotnames.len() > 0) && (&c.slotnames[0][..] == b"#kwcall_self#") {
+        out.push(b"sorter ");
+    } else {
+        out.push(b"method ");
+    }
+    out.push_decimal(positional(&c) as u64);
+    out.bytes().to_vec()
+}
+
+/// The notes of a statement's own code, then of each method body in order, a line each, then those that no
+/// body has; `error` if it doesn't lower.
+fn notes(m: Module, src: &[u8]) -> Vec<u8> {
+    let Some(e) = first(m, src) else { return b"error".to_vec() };
+    let all = notes_of(&e);
+    let (r, bodies, _, _, _) = lower_noted(&Vec::new(), &Vec::new(), &fresh(), 0, e);
+    let mut out = Text::new();
+    let mut had: Vec<Note> = Vec::new();
+    match r {
+        Ok(x) => {
+            put(b"code", &x.notes, &mut out);
+            for n in &x.notes {
+                had.push(*n);
+            }
+        }
+        Err(_) => return b"error".to_vec(),
+    }
+    for b in &bodies {
+        put(&place(b), &b.notes, &mut out);
+        for n in &b.notes {
+            had.push(*n);
+        }
+    }
+    let mut lost: Vec<Note> = Vec::new();
+    for n in &all {
+        if !has(&had, n) {
+            lost.push(*n);
+        }
+    }
+    if lost.len() > 0 {
+        put(b"no body", &lost, &mut out);
+    }
+    out.bytes().to_vec()
+}
+
+/// Whether the statement's code and bodies are those that lowering gives without notes, the notes dropped.
+fn same_code(m: Module, src: &[u8]) -> bool {
+    let (Some(e), Some(e2)) = (first(m, src), first(m, src)) else { return false };
+    let (r, bodies, _, _, _) = lower_noted(&Vec::new(), &Vec::new(), &fresh(), 0, e);
+    let want = lower_stmt_warns(&Vec::new(), &Vec::new(), &fresh(), 0, e2);
+    let plain = want.bodies;
+    let own = match (r, want.code) {
+        (Ok(x), Ok(c)) => same_info(&erase_noted(x), &c),
+        (Err(_), Err(_)) => true,
+        _ => false,
+    };
+    let mut same = bodies.len() == plain.len();
+    let mut left = plain.into_iter();
+    for b in erase_noted_all(bodies) {
+        same = same & match left.next() {
+            Some(c) => same_info(&b, &c),
+            None => false,
+        };
+    }
+    own & same
+}
+
+/// Whether two codes are the same, field by field.
+fn same_info(a: &CodeInfo, b: &CodeInfo) -> bool {
+    (a.code == b.code) & (a.slotnames == b.slotnames) & (a.nargs == b.nargs) & (a.isva == b.isva) & (a.site == b.site)
+}
+
+/// What a program's own annotations claim, written as `Main` sees them.
+#[test]
+#[partial]
+fn keeps_claims() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let of = |src: &[u8]| -> Vec<u8> total_if { ⊤ } { notes(Module::Main, src) };
+        let same = |src: &[u8]| -> bool total_if { ⊤ } { same_code(Module::Main, src) };
+        // On a method: a setting, several in one call, one unset after a group, and a group unset.
+        expect_that_pure!(log, of(b"Base.@assume_effects :nothrow f(x) = x\n"),
+            eq(b"code\nmethod 1 [29: body 0..38 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects :nothrow f(x) = x\n"), eq(true));
+        expect_that_pure!(log, of(b"Base.@assume_effects :total !:nothrow f(x) = x\n"),
+            eq(b"code\nmethod 1 [37: body 0..46 @assume_effects :consistent :effect_free :terminates_globally :notaskstate :inaccessiblememonly :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects :total !:nothrow f(x) = x\n"), eq(true));
+        expect_that_pure!(log, of(b"Base.@assume_effects :effect_free !:foldable :noub_if_noinbounds function f(x)\n  x\nend\n"),
+            eq(b"code\nmethod 1 [65: body 0..86 @assume_effects :noub_if_noinbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects :effect_free !:foldable :noub_if_noinbounds function f(x)\n  x\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"Base.@assume_effects !:nothrow f(x) = x\n"),
+            eq(b"code\nmethod 1 [30: body 0..39 @assume_effects]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects !:nothrow f(x) = x\n"), eq(true));
+        expect_that_pure!(log, of(b"Base.@assume_effects :removable :terminates_locally f(x::T) where T = x\n"),
+            eq(b"code\nmethod 1 [51: body 0..71 @assume_effects :effect_free :nothrow :terminates_globally :terminates_locally]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects :removable :terminates_locally f(x::T) where T = x\n"), eq(true));
+        expect_that_pure!(log, of(b"Base.@assume_effects :foldable f(x)::Int = x\n"),
+            eq(b"code\nmethod 1 [30: body 0..44 @assume_effects :consistent :effect_free :terminates_globally :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects :foldable f(x)::Int = x\n"), eq(true));
+        expect_that_pure!(log, of(b"v = Base.@assume_effects :consistent x -> x\n"),
+            eq(b"code\nmethod 1 [37: body 4..43 @assume_effects :consistent]\n".to_vec()));
+        expect_that_pure!(log, same(b"v = Base.@assume_effects :consistent x -> x\n"), eq(true));
+        // Every method made from the definition has the notes: a default argument's, the keyword body's, the
+        // sorter's.
+        expect_that_pure!(log, of(b"Base.@assume_effects :nothrow f(x, y = 1; z = 2) = x\n"),
+            eq(b"code\nkeyword body 2 [29: body 0..52 @assume_effects :nothrow]\nmethod 1 [29: body 0..52 @assume_effects :nothrow]\nmethod 2 [29: body 0..52 @assume_effects :nothrow]\nsorter 1 [29: body 0..52 @assume_effects :nothrow]\nsorter 2 [29: body 0..52 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects :nothrow f(x, y = 1; z = 2) = x\n"), eq(true));
+        expect_that_pure!(log, of(b"Base.@propagate_inbounds g(a, i = 1) = a[i]\n"),
+            eq(b"code\nmethod 1 [24: body 0..43 @propagate_inbounds]\nmethod 2 [24: body 0..43 @propagate_inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@propagate_inbounds g(a, i = 1) = a[i]\n"), eq(true));
+        // Two annotations, and one inside of another's call, each with a note of its own.
+        expect_that_pure!(log, of(b"@inline Base.@propagate_inbounds Base.@assume_effects :noub g(a) = a\n"),
+            eq(b"code\nmethod 1 [59: body 8..68 @propagate_inbounds] [59: body 33..68 @assume_effects :noub]\n".to_vec()));
+        expect_that_pure!(log, same(b"@inline Base.@propagate_inbounds Base.@assume_effects :noub g(a) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"\"doc\"\nBase.@assume_effects :total f(x) = x\n"),
+            eq(b"code\nmethod 1 [33: body 6..42 @assume_effects :consistent :effect_free :nothrow :terminates_globally :notaskstate :inaccessiblememonly :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"\"doc\"\nBase.@assume_effects :total f(x) = x\n"), eq(true));
+        expect_that_pure!(log, of(b"@inbounds f(a) = a\n"),
+            eq(b"code [top: part 0..18 @inbounds]\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"@inbounds f(a) = a\n"), eq(true));
+        // In a body: the whole body's claim, alone; a part's, around an expression.
+        expect_that_pure!(log, of(b"function f(x)\n  Base.@assume_effects :terminates_locally\n  x\nend\n"),
+            eq(b"code\nmethod 1 [0: body 16..56 @assume_effects :terminates_locally]\n".to_vec()));
+        expect_that_pure!(log, same(b"function f(x)\n  Base.@assume_effects :terminates_locally\n  x\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = Base.@assume_effects :nothrow a[1]\n"),
+            eq(b"code\nmethod 1 [0 as written: part 7..41 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = Base.@assume_effects :nothrow a[1]\n"), eq(true));
+        expect_that_pure!(log, of(b"function f(a, i)\n  @boundscheck g(a, i)\n  @inbounds a[i]\nend\n"),
+            eq(b"code\nmethod 2 [0 as written: part 19..39 @boundscheck] [0 as written: part 42..56 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"function f(a, i)\n  @boundscheck g(a, i)\n  @inbounds a[i]\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = Base.@_boundscheck\n"),
+            eq(b"code\nmethod 1 [0 as written: part 7..25 @_boundscheck]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = Base.@_boundscheck\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = (Base.@_propagate_inbounds_meta; a)\n"),
+            eq(b"code\nmethod 1 [0: body 8..38 @propagate_inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = (Base.@_propagate_inbounds_meta; a)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = @inbounds Base.@assume_effects :foldable a[1]\n"),
+            eq(b"code\nmethod 1 [0 as written: part 7..52 @inbounds] [0 as written: part 17..52 @assume_effects :consistent :effect_free :terminates_globally :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = @inbounds Base.@assume_effects :foldable a[1]\n"), eq(true));
+        // A definition in a definition has its own; at the top level, the statement's own code.
+        expect_that_pure!(log, of(b"function f(a)\n  g = x -> @inbounds x[1]\n  @inbounds a[1]\nend\n"),
+            eq(b"code\nmethod 1 [20 as written: part 25..39 @inbounds]\nmethod 1 [0 as written: part 42..56 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"function f(a)\n  g = x -> @inbounds x[1]\n  @inbounds a[1]\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"function f(a)\n  map(a) do x\n    @inbounds x[1]\n  end\nend\n"),
+            eq(b"code\nmethod 1 [22 as written: part 32..46 @inbounds]\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"function f(a)\n  map(a) do x\n    @inbounds x[1]\n  end\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"@inbounds y = z[1]\n"),
+            eq(b"code [top: part 0..18 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"@inbounds y = z[1]\n"), eq(true));
+        expect_that_pure!(log, of(b"Base.@assume_effects :total\n"),
+            eq(b"code [top: body 0..27 @assume_effects :consistent :effect_free :nothrow :terminates_globally :notaskstate :inaccessiblememonly :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"Base.@assume_effects :total\n"), eq(true));
+        expect_that_pure!(log, of(b"for i in 1:2\n  @inbounds a[i]\nend\n"),
+            eq(b"code [top: part 15..29 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"for i in 1:2\n  @inbounds a[i]\nend\n"), eq(true));
+        // Only the methods that evaluate a default value have its notes: those that lack the argument, and a
+        // keyword's, all but the keyword body that have every positional one.
+        expect_that_pure!(log, of(b"f(a, b = (Base.@assume_effects(:nothrow); 1)) = a\n"),
+            eq(b"code\nmethod 1 [0 without argument 1: body 10..40 @assume_effects :nothrow]\nmethod 2\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = (Base.@assume_effects(:nothrow); 1)) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = (Base.@assume_effects(:nothrow); 1), c = @inbounds(a[1])) = a\n"),
+            eq(b"code\nmethod 1 [0 without argument 1: body 10..40 @assume_effects :nothrow] [0 without argument 2: part 50..65 @inbounds]\nmethod 2 [0 without argument 2: part 50..65 @inbounds]\nmethod 3\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = (Base.@assume_effects(:nothrow); 1), c = @inbounds(a[1])) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = 2, c = (Base.@assume_effects(:nothrow); 1)) = a\n"),
+            eq(b"code\nmethod 1 [0 without argument 2: body 17..47 @assume_effects :nothrow]\nmethod 2 [0 without argument 2: body 17..47 @assume_effects :nothrow]\nmethod 3\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = 2, c = (Base.@assume_effects(:nothrow); 1)) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a; k = (Base.@assume_effects(:nothrow); 1)) = a\n"),
+            eq(b"code\nkeyword body 1\nmethod 1 [0 without keywords: body 10..40 @assume_effects :nothrow]\nsorter 1 [0 without keywords: body 10..40 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a; k = (Base.@assume_effects(:nothrow); 1)) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = 2; k = (Base.@assume_effects(:nothrow); 1)) = a\n"),
+            eq(b"code\nkeyword body 2\nmethod 1\nmethod 2 [0 without keywords: body 17..47 @assume_effects :nothrow]\nsorter 1\nsorter 2 [0 without keywords: body 17..47 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = 2; k = (Base.@assume_effects(:nothrow); 1)) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = (Base.@assume_effects(:nothrow); 1); k = 2) = a\n"),
+            eq(b"code\nkeyword body 2\nmethod 1 [0 without argument 1: body 10..40 @assume_effects :nothrow]\nmethod 2\nsorter 1 [0 without argument 1: body 10..40 @assume_effects :nothrow]\nsorter 2\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = (Base.@assume_effects(:nothrow); 1); k = 2) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, @nospecialize(b = (Base.@assume_effects(:nothrow); 1))) = a\n"),
+            eq(b"code\nmethod 1 [0 without argument 1: body 24..54 @assume_effects :nothrow]\nmethod 2\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, @nospecialize(b = (Base.@assume_effects(:nothrow); 1))) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = [(Base.@assume_effects(:nothrow); x) for x in a]) = a\n"),
+            eq(b"code\nmethod 1\nmethod 2\nno body [generator 49: body 11..41 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = [(Base.@assume_effects(:nothrow); x) for x in a]) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = (x -> (Base.@assume_effects(:nothrow); x))) = a\n"),
+            eq(b"code\nmethod 1 [10: body 16..46 @assume_effects :nothrow]\nmethod 1\nmethod 2\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = (x -> (Base.@assume_effects(:nothrow); x))) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"(q::Int)(a, b = (Base.@assume_effects(:nothrow); 1)) = a\n"),
+            eq(b"code\nmethod 1 [0 without argument 1: body 17..47 @assume_effects :nothrow]\nmethod 2\n".to_vec()));
+        expect_that_pure!(log, same(b"(q::Int)(a, b = (Base.@assume_effects(:nothrow); 1)) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"struct S\n  x::Int\n  S(a, b = (Base.@assume_effects(:nothrow); 1)) = new(1)\nend\n"),
+            eq(b"code\nmethod 1 [20 without argument 1: body 30..60 @assume_effects :nothrow]\nmethod 2\n".to_vec()));
+        expect_that_pure!(log, same(b"struct S\n  x::Int\n  S(a, b = (Base.@assume_effects(:nothrow); 1)) = new(1)\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = (g(x, y = (Base.@assume_effects(:nothrow); 1)) = x; g)\n"),
+            eq(b"code\nmethod 1 [8 without argument 1: body 18..48 @assume_effects :nothrow]\nmethod 2\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = (g(x, y = (Base.@assume_effects(:nothrow); 1)) = x; g)\n"), eq(true));
+        // A hint among a body's statements is on every method; one inside of a statement, a part, and what a
+        // return type evaluates, only on the one with the body as written.
+        expect_that_pure!(log, of(b"function f(a, b = 2; k = 1)\n  z = a\n  Base.@assume_effects(:nothrow)\n  @inbounds z[1]\nend\n"),
+            eq(b"code\nkeyword body 2 [0: body 38..68 @assume_effects :nothrow] [0 as written: part 71..85 @inbounds]\nmethod 1 [0: body 38..68 @assume_effects :nothrow]\nmethod 2 [0: body 38..68 @assume_effects :nothrow]\nsorter 1 [0: body 38..68 @assume_effects :nothrow]\nsorter 2 [0: body 38..68 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"function f(a, b = 2; k = 1)\n  z = a\n  Base.@assume_effects(:nothrow)\n  @inbounds z[1]\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"function f(a, b = 2; k = 1)\n  if a\n    Base.@assume_effects(:nothrow)\n  end\n  a\nend\n"),
+            eq(b"code\nkeyword body 2 [0 as written: body 39..69 @assume_effects :nothrow]\nmethod 1\nmethod 2\nsorter 1\nsorter 2\n".to_vec()));
+        expect_that_pure!(log, same(b"function f(a, b = 2; k = 1)\n  if a\n    Base.@assume_effects(:nothrow)\n  end\n  a\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = 2) = begin begin Base.@assume_effects(:nothrow); a end end\n"),
+            eq(b"code\nmethod 1\nmethod 2 [0 as written: body 26..56 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = 2) = begin begin Base.@assume_effects(:nothrow); a end end\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = 2)::Int = (Base.@assume_effects(:nothrow); a)\n"),
+            eq(b"code\nmethod 1 [0: body 20..50 @assume_effects :nothrow]\nmethod 2 [0: body 20..50 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = 2)::Int = (Base.@assume_effects(:nothrow); a)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = 2) = @inbounds a[b]\n"),
+            eq(b"code\nmethod 1\nmethod 2 [0 as written: part 14..28 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = 2) = @inbounds a[b]\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, b = 2; k = 1)::(@inbounds a[1]) = a\n"),
+            eq(b"code\nkeyword body 2 [0 as written: part 21..35 @inbounds]\nmethod 1\nmethod 2\nsorter 1\nsorter 2\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = 2; k = 1)::(@inbounds a[1]) = a\n"), eq(true));
+        // A generator's body and its condition are closures of their own, which lowering doesn't make yet: no
+        // body has their notes. An iterator runs around them, and so does all of a typed comprehension with
+        // no condition, a loop.
+        expect_that_pure!(log, of(b"f(a) = a === 1 ? 0 : [(Base.@assume_effects(:nothrow); x) for x in a]\n"),
+            eq(b"code\nmethod 1\nno body [generator 61: body 23..53 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = a === 1 ? 0 : [(Base.@assume_effects(:nothrow); x) for x in a]\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = sum(@inbounds(x[1]) for x in @inbounds(a[1]))\n"),
+            eq(b"code\nmethod 1 [0 as written: part 36..51 @inbounds]\nno body [generator 30: part 11..26 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = sum(@inbounds(x[1]) for x in @inbounds(a[1]))\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = [x for x in a if (Base.@assume_effects(:nothrow); x > 1)]\n"),
+            eq(b"code\nmethod 1\nno body [filter 13: body 25..55 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = [x for x in a if (Base.@assume_effects(:nothrow); x > 1)]\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = [x + y for x in a for y in @inbounds(x[1])]\n"),
+            eq(b"code\nmethod 1\nno body [generator 17: part 34..49 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = [x + y for x in a for y in @inbounds(x[1])]\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = [x + y for x in a, y in @inbounds(a[1])]\n"),
+            eq(b"code\nmethod 1 [0 as written: part 31..46 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = [x + y for x in a, y in @inbounds(a[1])]\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = Int[(Base.@assume_effects(:nothrow); x) for x in a]\n"),
+            eq(b"code\nmethod 1 [0 as written: body 12..42 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = Int[(Base.@assume_effects(:nothrow); x) for x in a]\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = Int[(Base.@assume_effects(:nothrow); x) for x in a if x > 1]\n"),
+            eq(b"code\nmethod 1\nno body [generator 50: body 12..42 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = Int[(Base.@assume_effects(:nothrow); x) for x in a if x > 1]\n"), eq(true));
+        // What `$` puts in a quoted expression runs; what is still quoted doesn't.
+        expect_that_pure!(log, of(b"f(a) = :(g($(@inbounds a[1]), @inbounds a[2]))\n"),
+            eq(b"code\nmethod 1 [0 as written: part 13..27 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = :(g($(@inbounds a[1]), @inbounds a[2]))\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = :(:(g($(@inbounds a[1]), $$(@inbounds a[2]))))\n"),
+            eq(b"code\nmethod 1 [0 as written: part 35..49 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = :(:(g($(@inbounds a[1]), $$(@inbounds a[2]))))\n"), eq(true));
+        // In a signature: a default value and a return type run in the definition's methods, a parameter's
+        // type around it.
+        expect_that_pure!(log, of(b"f(a, b = @inbounds(a[1])) = b\n"),
+            eq(b"code\nmethod 1 [0 without argument 1: part 9..24 @inbounds]\nmethod 2\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, b = @inbounds(a[1])) = b\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a, @nospecialize(b = @inbounds(a[1]))) = b\n"),
+            eq(b"code\nmethod 1 [0 without argument 1: part 23..38 @inbounds]\nmethod 2\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a, @nospecialize(b = @inbounds(a[1]))) = b\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a; b = @inbounds(a[1])) = b\n"),
+            eq(b"code\nkeyword body 1\nmethod 1 [0 without keywords: part 9..24 @inbounds]\nsorter 1 [0 without keywords: part 9..24 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a; b = @inbounds(a[1])) = b\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a)::(@inbounds T[1]) = a\n"),
+            eq(b"code\nmethod 1 [0 as written: part 7..21 @inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a)::(@inbounds T[1]) = a\n"), eq(true));
+        // No note: a hint, a quoted expression, a macro that isn't read, and an effects' hint of Base's in a
+        // program, which is `false` there.
+        expect_that_pure!(log, of(b"@inline f(@nospecialize(x)) = x\n"),
+            eq(b"code\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"@inline f(@nospecialize(x)) = x\n"), eq(true));
+        expect_that_pure!(log, of(b"@noinline function f(x)\n  @inline\n  Base.@constprop :none\n  Base.@nospecializeinfer x\nend\n"),
+            eq(b"code\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"@noinline function f(x)\n  @inline\n  Base.@constprop :none\n  Base.@nospecializeinfer x\nend\n"), eq(true));
+        expect_that_pure!(log, of(b"e = :(@inbounds a[1])\n"),
+            eq(b"code\n".to_vec()));
+        expect_that_pure!(log, same(b"e = :(@inbounds a[1])\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (Base.@_total_meta; x)\n"),
+            eq(b"code\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (Base.@_total_meta; x)\n"), eq(true));
+        // Not a definition: the macro gives it back as it is.
+        expect_that_pure!(log, of(b"f(a) = Base.@propagate_inbounds a\n"),
+            eq(b"code\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = Base.@propagate_inbounds a\n"), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// What Base's own code claims (`in_base`): the hints that only Base sees.
+#[test]
+#[partial]
+fn keeps_base_claims() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let of = |src: &[u8]| -> Vec<u8> total_if { ⊤ } { notes(Module::Base, src) };
+        let same = |src: &[u8]| -> bool total_if { ⊤ } { same_code(Module::Base, src) };
+        // Base's hints by what they set, not by their names: `@_foldable_meta` claims two more than
+        // `:foldable`.
+        expect_that_pure!(log, of(b"f(x) = (@_total_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..20 @assume_effects :consistent :effect_free :nothrow :terminates_globally :notaskstate :inaccessiblememonly :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_total_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_foldable_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..23 @assume_effects :consistent :effect_free :terminates_globally :notaskstate :inaccessiblememonly :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_foldable_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_terminates_locally_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..33 @assume_effects :terminates_locally]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_terminates_locally_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_terminates_globally_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..34 @assume_effects :terminates_globally :terminates_locally]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_terminates_globally_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_terminates_globally_notaskstate_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..46 @assume_effects :terminates_globally :terminates_locally :notaskstate]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_terminates_globally_notaskstate_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_terminates_globally_noub_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..39 @assume_effects :terminates_globally :terminates_locally :noub]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_terminates_globally_noub_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_effect_free_terminates_locally_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..45 @assume_effects :effect_free :terminates_locally]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_effect_free_terminates_locally_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_nothrow_noub_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..27 @assume_effects :nothrow :noub]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_nothrow_noub_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_nothrow_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..22 @assume_effects :nothrow]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_nothrow_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_noub_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..19 @assume_effects :noub]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_noub_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_notaskstate_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..26 @assume_effects :notaskstate]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_notaskstate_meta; x)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(x) = (@_noub_if_noinbounds_meta; x)\n"),
+            eq(b"code\nmethod 1 [0: body 8..33 @assume_effects :noub_if_noinbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(x) = (@_noub_if_noinbounds_meta; x)\n"), eq(true));
+        // Bare names, as Base writes them.
+        expect_that_pure!(log, of(b"@assume_effects :foldable f(x) = x\n"),
+            eq(b"code\nmethod 1 [25: body 0..34 @assume_effects :consistent :effect_free :terminates_globally :noub :nortcall]\n".to_vec()));
+        expect_that_pure!(log, same(b"@assume_effects :foldable f(x) = x\n"), eq(true));
+        expect_that_pure!(log, of(b"@propagate_inbounds f(a) = a\n"),
+            eq(b"code\nmethod 1 [19: body 0..28 @propagate_inbounds]\n".to_vec()));
+        expect_that_pure!(log, same(b"@propagate_inbounds f(a) = a\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = (@_propagate_inbounds_meta; @_boundscheck)\n"),
+            eq(b"code\nmethod 1 [0: body 8..33 @propagate_inbounds] [0 as written: part 35..48 @_boundscheck]\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = (@_propagate_inbounds_meta; @_boundscheck)\n"), eq(true));
+        expect_that_pure!(log, of(b"f(a) = (@_nospecializeinfer_meta; a)\n"),
+            eq(b"code\nmethod 1\n".to_vec()));
+        expect_that_pure!(log, same(b"f(a) = (@_nospecializeinfer_meta; a)\n"), eq(true));
+        Ok(())
+    }).finish()
+}
