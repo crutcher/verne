@@ -17,27 +17,63 @@ ghost { use Rattle.eval.specs.Versions as vs };
 ghost { use Rattle.eval.specs.Code as co };
 ghost { use Rattle.eval.specs.Binding as bd };
 ghost { from native.List use get_elem? };
+ghost { from native.List use length };
 ghost { from Prim.Native.Nat use ℕ };
 ghost { from std.List use List, [] };
+ghost { from std.Option use none };
 
-/// A table of versions, and the check that enters them.
+/// Versions of a program's bodies, and the check that enters them. What the versions are is a function of the bodies alone
+/// (`codes`, `ask`); a table may make them when it likes, once each, and keep them (`fit`, `got`).
+///
+/// An implementer proves that its versions change nothing (`same`), so a run takes any table, and its contract doesn't
+/// change with it. The run ends because `size` falls with every turn (`falls`), and that is asked of every state, not only
+/// of those that a run gets to. So where `ask bs st` is `some v`, a check keeps to this:
+///
+/// - `st` is in the run's own code or in a body, never in a version. The check tests the code's number itself.
+/// - `v` is in a version, so its code's number is past the bodies'.
+/// - `v` has `st`'s callers and its pending request. The slots, the values and the statement are free.
+/// - `v` has `st`'s fuel, and then the machine's own size does (`Lemmas.VersionsRun`'s `entered-falls`). A table
+///   with a version that gets more needs a size that counts it, and so one bound `G (fuel st)` for all its versions.
 pub trait Versions {
-    /// The versions' code: number `length bodies + 1 + i` is the `i`th here.
-    ghost codes: { Self → List co.Code };
+    /// The versions' code, for the program's bodies: number `length bodies + 1 + i` is the `i`th here.
+    ghost codes: { Option (List co.Code) → List co.Code };
 
     /// The check. It reads no event (`blind`), as a driver takes the events out and a theorem's run keeps them. What it
     /// can't tell from the state is a no.
-    ghost ask: { Self → vs.Check };
+    ghost ask: { Option (List co.Code) → vs.Check };
 
-    ghost blind: { (t : Self) → vs.Blind (ask t) };
+    /// The size that falls with every turn of a run of these bodies, with room for `lim` callers.
+    ghost size: { Option (List co.Code) → ℕ → spec.State → ℕ };
+
+    /// What the table holds is true of these bodies.
+    ghost fit: { Self → Option (List co.Code) → Type 0 };
+
+    /// The versions that it has made.
+    ghost got: { Self → ℕ → Option co.Code };
+
+    ghost blind: { (bs : Option (List co.Code)) → vs.Blind (ask bs) };
+
+    ghost size_blind: { (bs : Option (List co.Code)) (lim : ℕ) → vs.BlindSize (size bs lim) };
+
+    ghost falls: { vs.AlwaysFalls codes ask size };
+
+    ghost same: { vs.AlwaysSame codes ask size };
 
     /// Goes over to a version, if the check says so; else the state stays as it is.
-    fn enter(&self, s: &mut State)
-        ensures { s.new ≡ vs.entered (ask self.now) s.old };
+    fn enter(&mut self, bodies: &Option<Vec<Code>>, s: &mut State)
+        requires { fit self.old bodies.now }
+        ensures { s.new ≡ vs.entered (ask bodies.now) s.old }
+        ensures fits { fit self.new bodies.now };
 
-    /// The code of a version.
+    /// Has version `i` made, if there is one.
+    fn make(&mut self, bodies: &Option<Vec<Code>>, i: usize)
+        requires { fit self.old bodies.now }
+        ensures { got self.new i ≡ get_elem? (codes bodies.now) i }
+        ensures fits { fit self.new bodies.now };
+
+    /// The code of a version that is made.
     fn code(&self, i: usize) -> Option<&Code>
-        ensures { get_elem? (codes self.now) i ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] };
+        ensures { got self.now i ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] };
 }
 
 /// The table with no versions.
@@ -45,48 +81,67 @@ pub trait Versions {
 pub struct NoVersions;
 
 impl Versions for NoVersions {
-    ghost codes = { λ t. [] };
+    ghost codes = { λ bs. [] };
 
-    ghost ask = { λ t. vs.never };
+    ghost ask = { λ bs. vs.never };
 
-    fn enter(&self, s: &mut State) {}
+    ghost size = { λ bs. spec.weight };
+
+    ghost fit = { λ t bs. ⊤ };
+
+    ghost got = { λ t i. none };
+
+    fn enter(&mut self, bodies: &Option<Vec<Code>>, s: &mut State) {}
+
+    fn make(&mut self, bodies: &Option<Vec<Code>>, i: usize) {}
 
     fn code(&self, i: usize) -> Option<&Code> {
         None
     }
 }
 
-/// An activation's code (`vs.frame_code`): the run's own, one of the program's bodies, or past them a version's.
-fn frame_code<'a, V: Versions>(ci: &'a Code, bodies: &'a Option<Vec<Code>>, versions: &'a V, k: usize) -> Option<&'a Code>
-    ensures { vs.frame_code ci.now bodies.now (V-Versions.codes versions.now) k ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
+/// How many bodies the program has.
+fn count(bodies: &Option<Vec<Code>>) -> usize
+    ensures { result ≡ length (spec.prog_bodies bodies.now) }
+{
+    match bodies {
+        Some(bs) => bs.len(),
+        None => 0,
+    }
+}
+
+/// An activation's code (`vs.frame_code`): the run's own, one of the program's bodies, or past them a version's, which is made.
+fn frame_code<'a, V: Versions>(ci: &'a Code, bodies: &'a Option<Vec<Code>>, versions: &'a V, n: usize, k: usize) -> Option<&'a Code>
+    requires count { n ≡ length (spec.prog_bodies bodies.now) }
+    requires made { n < k → V-Versions.got versions.now (k - 1 - n) ≡ get_elem? (V-Versions.codes bodies.now) (k - 1 - n) }
+    ensures { vs.frame_code ci.now bodies.now (V-Versions.codes bodies.now) k ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
 {
     if let Some(c) = code_at(ci, bodies, k) {
         return Some(c);
     }
-    let n = match bodies {
-        Some(bs) => bs.len(),
-        None => 0,
-    };
     versions.code(k - 1 - n)
 }
 
 /// The machine's run to its end as `s_run_to` makes it, but with the check of `versions` asked before each turn
 /// (`vs.versions_run`): how it ends, the machine left in `s`, the events told and the foreign calls asked as they come. No
-/// backtrace is promised, as in a version it names the version's number. The run ends because `size` falls with every turn,
-/// the check asked before it. Without versions that is `spec.weight lim` (`Lemmas.VersionsRun`'s `never-falls`).
-pub fn s_run_versions<O: Binding, F: Foreign, V: Versions>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, versions: &V, s: &mut State, obs: &mut O, env: &mut F, heed: bool) -> Run
-    ghost size: { spec.State → ℕ }
-    requires size_blind { vs.BlindSize size }
-    requires falls { vs.Falls (spec.both (spec.relay_heeded heed O-Binding.keep) F-Foreign.answer) lim ci.now bodies.now (V-Versions.codes versions.now) (V-Versions.ask versions.now) size }
+/// backtrace is promised, as in a version it names the version's number. The run ends because the table's `size` falls with
+/// every turn, the check asked before it.
+pub fn s_run_versions<O: Binding, F: Foreign, V: Versions>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, versions: &mut V, s: &mut State, obs: &mut O, env: &mut F, heed: bool) -> Run
+    requires { V-Versions.fit versions.old bodies.now }
     ensures relayed {
-        bd.Relayed (λ b. spec.relayed_out (vs.sized_run (spec.both (spec.relay_heeded heed O-Binding.keep) F-Foreign.answer) lim ci.now bodies.now (V-Versions.codes versions.now) (V-Versions.ask versions.now) size s.old (spec.heard_first (bd.relay_heard O-Binding.keep) (spec.State.m s.old) b (F-Foreign.state env.old)).1))
+        bd.Relayed (λ b. spec.relayed_out (vs.sized_run (spec.both (spec.relay_heeded heed O-Binding.keep) F-Foreign.answer) lim ci.now bodies.now (V-Versions.codes bodies.now) (V-Versions.ask bodies.now) (V-Versions.size bodies.now lim) s.old (spec.heard_first (bd.relay_heard O-Binding.keep) (spec.State.m s.old) b (F-Foreign.state env.old)).1))
           (O-Binding.state obs.old) (result, spec.State.m s.new, F-Foreign.state env.new) (O-Binding.state obs.new)
     }
+    ensures fits { V-Versions.fit versions.new bodies.now }
 {
     hear_trace(&mut s.m, obs);
+    let n = count(bodies);
     'run: loop {
-        versions.enter(s);
-        let c = frame_code(ci, bodies, versions, s.code);
+        versions.enter(bodies, s);
+        if s.code > n {
+            versions.make(bodies, s.code - 1 - n);
+        }
+        let c = frame_code(ci, bodies, versions, n, s.code);
         if let Some(r) = turn_in_one(lim, ci, c, bodies, s, obs, env, heed) {
             return r;
         }

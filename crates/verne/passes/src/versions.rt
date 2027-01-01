@@ -1,0 +1,372 @@
+//! The versions that the dropped `Int64` sums give (#4418, #4036; `specs/Versions.antt`), for eval's run with versions
+//! (`eval::versions`). `lemmas/Versions.antt` proves that a run with them does what it does without.
+//!
+//! A version is made the first time that its body is entered, and kept as long as the table is. So a program pays nothing for
+//! the bodies that it doesn't enter, and an empty table is good for any program.
+
+use core::marker::Model;
+use base::values::{same_bytes, Value};
+use crate::defined::index;
+use crate::effects::pure_frame;
+use crate::ints::{before, drop_with, dropped, int_rhs, known_ints, read_in, silent_with, Given, Known};
+use eval::code::Code;
+use eval::eval_ir::{Machine, State};
+use eval::modules::shows;
+use eval::process::{find, Process, UserModule};
+use eval::store::{globals_of, modules_of};
+use eval::versions::Versions;
+use ir::{Operand, Stmt, Target};
+use xir::{Facts, XCode, XStmt};
+
+ghost { use Rattle.eval.specs.Code as co };
+ghost { use Rattle.passes.specs.Ints as ii };
+ghost { use Rattle.passes.specs.Unused as un };
+ghost { use Rattle.passes.specs.Versions as vr };
+ghost { use Rattle.xir.specs as xs };
+ghost { from Prim.Native.Nat use suc };
+ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from native.List use get_elem?, get_or, length };
+ghost { from std.List use List, [], map };
+ghost { from std.Option use none, some };
+ghost { from std.Path use ◌≡◌ };
+
+// ---- Which bodies get one
+
+/// Whether `st` calls nothing where `d` is known (`vr.calm`).
+fn calm(d: &Known, st: &XStmt) -> bool
+    ensures { result ≡ vr.calm d.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(_), x)) => int_rhs(true, d, x) || pure_frame(st),
+        _ => silent_with(true, d, st) || pure_frame(st),
+    }
+}
+
+/// Whether every statement of `code` does (`vr.all_calm`, from statement 1).
+fn all_calm(r: &[Known], code: &[XStmt]) -> bool
+    ensures { result ≡ vr.all_calm r.now 1 code.now }
+{
+    let mut k: usize = 0;
+    while k < code.len() {
+        if !calm(&before(r, k + 1), &code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The operand that `x` stands for (`vr.read_at`): itself, or what the statement that it names reads.
+fn read_at<'a>(code: &'a [XStmt], x: &'a Operand) -> Option<&'a Operand>
+    ensures { vr.read_at code.now x.now ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
+{
+    match x {
+        Operand::Ssa(j) => {
+            let k = index(*j);
+            if k < code.len() {
+                match &code[k] {
+                    XStmt::Julia(Stmt::Atom(y)) => Some(y),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => Some(x),
+    }
+}
+
+/// Whether `f` names `+` (`vr.names_plus`).
+fn names_plus(code: &[XStmt], f: &Operand) -> bool
+    ensures { result ≡ vr.names_plus code.now f.now }
+{
+    match read_at(code, f) {
+        Some(Operand::Global(_, n)) => same_bytes(n, b"+"),
+        _ => false,
+    }
+}
+
+/// The arguments that the operands `xs` read, in a body of `nargs` (`vr.args_of`).
+fn args_of(code: &[XStmt], nargs: usize, xs: &[Operand]) -> Vec<usize>
+    ensures { result ≡ vr.args_of code.now nargs xs.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    for x in xs {
+        if let Some(Operand::Slot(s)) = read_at(code, x) {
+            let k = index(*s);
+            if k < nargs {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// The operands of `+` if `st` calls it (`vr.summands`).
+fn summands<'a>(code: &[XStmt], st: &'a XStmt) -> Option<&'a [Operand]>
+    ensures { vr.summands code.now st.now ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(ys)) => match ys.split_first() {
+            Some((f, xs)) => {
+                if names_plus(code, f) {
+                    Some(xs)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// The places whose statement calls `+` for nobody, and the arguments that these read (`vr.idle_sums`, from place 0).
+fn idle_sums(code: &[XStmt], nargs: usize) -> (Vec<usize>, Vec<usize>)
+    ensures { result ≡ vr.idle_sums code.now nargs 0 code.now }
+{
+    let mut places: Vec<usize> = Vec::new();
+    let mut slots: Vec<usize> = Vec::new();
+    let mut k: usize = 0;
+    while k < code.len() {
+        if let Some(xs) = summands(code, &code[k]) {
+            if !read_in(k, code) {
+                places.push(k);
+                slots.extend_from_slice(&args_of(code, nargs, xs));
+            }
+        }
+        k += 1;
+    }
+    (places, slots)
+}
+
+/// Whether the pass drops one of the places `ks` (`vr.any_gone`), where `t` is what is known.
+fn any_gone(main_is: bool, t: &[Known], code: &[XStmt], ks: &[usize]) -> bool
+    ensures { result ≡ vr.any_gone (un.dropped_by (λ k s. ii.silent_with main_is (ii.before t.now (suc k)) s) code.now) ks.now }
+{
+    for k in ks {
+        if dropped(main_is, t, code, *k) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the version of `c` takes for granted, if it is to have one, and the table of its places (`vr.pick_ints`).
+fn pick(c: &XCode) -> Option<(Given, Vec<Known>)>
+    ensures { vr.pick_ints c.now ≡ elim result [ | None ↦ None | Some r ↦ Some r.0 ] }
+    ensures known { elim result [ | None ↦ ⊤ | Some r ↦ r.1 ≡ ii.known_ints r.0 c.now ] }
+{
+    if c.code.len() > 256 {
+        return None;
+    }
+    let (places, args) = idle_sums(&c.code, c.nargs);
+    if places.len() == 0 {
+        return None;
+    }
+    let g = Given { entry: args, plus: true };
+    let t = known_ints(&g, c);
+    if all_calm(&t, &c.code) && any_gone(true, &t, &c.code, &places) {
+        return Some((g, t));
+    }
+    let g = Given { entry: g.entry, plus: false };
+    let t = known_ints(&g, c);
+    if any_gone(false, &t, &c.code, &places) {
+        Some((g, t))
+    } else {
+        None
+    }
+}
+
+// ---- The check
+
+/// Whether each place of `d` holds an `Int64` (`vr.all_ints`).
+fn all_ints(d: &[usize], xs: &[Option<Value>]) -> bool
+    ensures { result ≡ vr.all_ints d.now xs.now }
+{
+    for k in d {
+        if *k >= xs.len() {
+            return false;
+        }
+        match &xs[*k] {
+            Some(Value::Int(_)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether no module that Main uses exports `+` (`vr.none_shows`).
+fn none_shows(us: &[UserModule]) -> bool
+    ensures { result ≡ vr.none_shows us.now }
+{
+    for m in us {
+        if shows(b"+", 0, m) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether nothing binds Main's `+` (`vr.plus_free`).
+fn plus_free(p: &Process) -> bool
+    ensures { result ≡ vr.plus_free p.now }
+{
+    match find(globals_of(p), b"+") {
+        Some(_) => false,
+        None => none_shows(modules_of(p)),
+    }
+}
+
+/// Whether the version of `c` that takes `g` for granted may run from here (`vr.meets`).
+fn meets(g: &Given, c: &Code, m: &Machine) -> bool
+    ensures { result ≡ vr.meets g.now c.now m.now }
+{
+    all_ints(&g.entry, &m.frame.slots)
+        && (c.slotnames.len() <= m.frame.slots.len()
+            && (c.code.len() <= m.frame.values.len()
+                && (m.frame.handlers.len() == 0
+                    && (!g.plus || plus_free(&m.process)))))
+}
+
+// ---- The table
+
+/// What was made of a body (`vr.Made`): what its version takes for granted, if it has one, and the version's code.
+#[derive(Drop)]
+struct Made {
+    given: Option<Given>,
+    code: Code,
+}
+
+impl Model for Made {
+    ghost Value = { vr.Made };
+    ghost Made = { λ given code. record { given = given; code = code } };
+}
+
+/// `c` looked at (`vr.made_of`).
+fn made_of(c: &Code) -> Made
+    ensures { result ≡ vr.made_of c.now }
+{
+    match pick(c) {
+        None => Made { given: None, code: XCode { code: Vec::new(), slotnames: Vec::new(), nargs: 0, isva: false, site: None, facts: Facts::none() } },
+        Some((g, t)) => {
+            let x = drop_with(&g, &t, c);
+            Made { given: Some(g), code: x }
+        }
+    }
+}
+
+/// The number of the body whose first statement is next, if there is one (`vr.body_begun`).
+fn body_next(bodies: &[Code], s: &State) -> Option<usize>
+    ensures { vr.body_begun bodies.now s.now ≡ elim result [ | None ↦ none | Some j ↦ get_elem? bodies.now j ] }
+    ensures within { elim result [ | None ↦ ⊤ | Some j ↦ j < length bodies.now ] }
+{
+    if s.pc == 1 && s.code != 0 && s.pending.is_none() {
+        let j = s.code - 1;
+        if j < bodies.len() {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// The versions made so far, each at its body's place.
+#[derive(Drop)]
+pub struct IntVersions {
+    made: Vec<Option<Box<Made>>>,
+    /// How often a version was entered, for tests and measurements: nothing is decided by it.
+    pub entered: u64,
+}
+
+impl IntVersions {
+    /// The table with nothing made: it is good for any program.
+    pub fn new() -> IntVersions
+        ensures { result.made ≡ [] }
+        ensures fits { (cs : List co.Code) → vr.Fit result.made cs }
+    {
+        IntVersions { made: Vec::new(), entered: 0 }
+    }
+
+    /// Has body `j` looked at.
+    fn look(&mut self, bodies: &[Code], j: usize)
+        requires { vr.Fit self.old.made bodies.now }
+        requires within { j < length bodies.now }
+        ensures { vr.Fit self.new.made bodies.now }
+        ensures there { get_or self.new.made j none ≡ get_elem? (map vr.made_of bodies.now) j }
+    {
+        while self.made.len() <= j {
+            self.made.push(None);
+        }
+        if self.made[j].is_none() {
+            self.made[j] = Some(Box::new(made_of(&bodies[j])));
+        }
+    }
+
+    /// What was made of body `j`, if it was looked at.
+    fn at(&self, j: usize) -> Option<&Made>
+        ensures { get_or self.now.made j none ≡ elim result [ | None ↦ none | Some r ↦ some r.now ] }
+    {
+        if j >= self.made.len() {
+            return None;
+        }
+        match &self.made[j] {
+            Some(d) => Some(&**d),
+            None => None,
+        }
+    }
+
+    /// Whether body `j`, whose code is `c`, was looked at and has a version that may run from here.
+    fn says(&self, j: usize, c: &Code, m: &Machine) -> bool
+        ensures { result ≡ vr.says self.now.made j c.now m.now }
+    {
+        match self.at(j) {
+            Some(d) => match &d.given {
+                Some(g) => meets(g, c, m),
+                None => false,
+            },
+            None => false,
+        }
+    }
+}
+
+impl Versions for IntVersions {
+    ghost codes = { λ bs. vr.codes vr.pick_ints (spec.prog_bodies bs) };
+
+    ghost ask = { λ bs. vr.ask vr.pick_ints (spec.prog_bodies bs) };
+
+    ghost size = { λ bs. spec.weight };
+
+    ghost fit = { λ t bs. vr.Fit t.made (spec.prog_bodies bs) };
+
+    ghost got = { λ t i. vr.got t.made i };
+
+    fn enter(&mut self, bodies: &Option<Vec<Code>>, s: &mut State) {
+        if let Some(bs) = bodies {
+            if bs.len() < 4294967296 {
+                if let Some(j) = body_next(bs, s) {
+                    self.look(bs, j);
+                    if self.says(j, &bs[j], &s.m) {
+                        s.code = bs.len() + s.code;
+                        self.entered = self.entered.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn make(&mut self, bodies: &Option<Vec<Code>>, i: usize) {
+        if let Some(bs) = bodies {
+            if i < bs.len() {
+                self.look(bs, i);
+            }
+        }
+    }
+
+    fn code(&self, i: usize) -> Option<&Code> {
+        match self.at(i) {
+            Some(d) => Some(&d.code),
+            None => None,
+        }
+    }
+}

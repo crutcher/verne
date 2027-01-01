@@ -419,13 +419,15 @@ literal on the left, `(; 1)`).
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
-A call of a global of Main or of a local (`call_r`, #656, #745) is `eval_ir`'s with no method bodies: the
+A call of a global of Main or of a local (`call_r`, #656, #745) is `eval_ir`'s: the
 callee's value first (`callee_r`: `read_global` at the state's version, `RState.at`, through the partition that covers it, #2877; Base's if Main doesn't bind the name or imports it, or
-`local_r`; its exception, before any argument), then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
-function, or a type that converts, is that builtin called by its name, and any other value isn't
-called (`unsupported`). The refinement proves it by `mcall-sim`, for any callee whose statement simulates
+`local_r`; its exception, before any argument), then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667). Every call, of a value, of a name (`invoke_r`) or with
+keywords (`kw_res`), is the machine's own, chosen and run to its end by one definition (`perform_r`, over eval's `perform`,
+#2813), with a program's method bodies or none. What a call gives with none is a theorem (`lemmas/BareCalls.antt`): a
+builtin's, `invoke-bare`; a value's, `value-bare`, a type's construction or `not_callable`; a keyword call's, `kw-bare`.
+Only the end of a call's fuel differs: with bodies it is `reval`'s own end of fuel (`flow_ran`). The refinement proves it by `mcall-sim`, for any callee whose statement simulates
 `callee_r` (`CalleeSim`: `global-callee`, and for a local `slot-any-node`): that statement and the arguments are one `cons_r` (`mrun-cons`, `cons-sim`), then `main-step`
-calls the value (`call-walks-value`, `call-walks-other`, and `invoke-sim` for a call by name).
+calls the value and `call-step` a name, both by `performed-sim`, which every call goes by.
 
 `reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
 refinement theorem is proved one pass at a time. Linearizing is proved against `reval`, and the front
@@ -509,7 +511,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | `node-via` | A node whose clauses reduce to code with a lemma. |
 | `room-at`, `in-range-at`, `ctx-later`, `stable-later` | The premises, carried to a later part. |
 | `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. `values-len` by facts' `State` (`keeps-each-view`). |
-| `reval-aged` (`proofs/RevalAged.antt`) | `reval` keeps world age's invariant (#3375): the store aged (eval's `Aged`), the handle `RState.at` at most `newest`, the version growing; facts' `Keeps` at the preorder `R`, builtins by eval's `run_builtin-keeps`, a call with method bodies by its `perform-ages` (#2813). |
+| `reval-aged` (`proofs/RevalAged.antt`) | `reval` keeps world age's invariant (#3375): the store aged (eval's `Aged`), the handle `RState.at` at most `newest`, the version growing; facts' `Keeps` at the preorder `R`, every call by eval's `perform-ages` (#2813). |
 | `then-elim` (`proofs/RevalMonad.antt`) | reval's threading is facts' `State` monad (#838): `then_r` is `bind_view` through `flow_value`, `values_r` is `each_view`, a flow giving an `A` is facts' `Step Stop A` (#864: `FlowP A`, with `value`, `threw`, `broke`, `continued`, `returned` and `starved` pattern abbrevs, so a split on how a node stopped is one `stop` arm unless the cases differ), reval's step is facts' `St RState Stop` (`flow-core` is `st-core`), `Vals` is `FlowP (List Value)` and `Prep` is `FlowP (List RArg × List RArg)`, and `values_r` is `Control`'s `mapM`, builtins and global stores are zooms through `process_lens`, and locals are an `Indexed` instance (`local_ix`). They compute as the hand-written splits did (`Refine`'s loop simulations state their steps in this form); `then-elim` states the old split for lemmas written in that shape. An invariant of reval's state follows from the library's rules (`keeps-view-step`, `keeps-split-step`, `keeps-each-view`, `keeps-zoom`), not a lemma per node. |
 
 **The nodes.**
@@ -523,7 +525,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | sequence, block, `let` | `seq-node`, `seq-list-sim`, `block-node`, `init-plain-node`, `init-block-node` | Parts in order; `newvars-sim` makes a block's locals undefined. |
 | call, tuple | `vcall-sim` (`call-any`, `tuple-any`) | The arguments' values (`values-sim`), then the builtin (`call-step`; `Callable`). |
 | a call's callee | `CalleeSim`, `global-callee`, `slot-any-node` | The callee's statement simulates `callee_r`: a global of Main's read, or a local's (#745). `mcall-sim` and `kw-sim` take it as a premise, so another kind of callee needs only its `CalleeSim`. |
-| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the NamedTuple type called on it, the positional arguments left for later, then `Core.kwcall`'s call (`kwcall-walks`, `kwcall-step`: `Keywords.kw_call`'s outcome, as `reval`'s `kw_res`, #2046). |
+| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the NamedTuple type called on it, the positional arguments left for later, then `Core.kwcall`'s call (`kwcall-step`: the call that the machine chooses, as `reval`'s `kw_res` does, #2046). |
 | `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
 | comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
 | `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`, with the loop's result slot (`merge-held`). The slot is set to `nothing` before the condition's branch out, and read at the exit (`merge-read`), where a `break` leaves its value (`JumpedV`). |
@@ -537,7 +539,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 `values-sim` and `indices-sim` are folds of one step, `cons-sim` (#463): an element's flow, then the
 rest's values, as `reval`'s `cons_r` combines them; `cons-stops` is their `-stops`.
 
-The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
+The steps of one statement: `global-walks`, `slot-walks`, `performed-sim` (a call), `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
 
 ### Against the tree evaluator (`proofs/Front.antt`, `proofs/Programs.antt`, `proofs/EvalFuel.antt`, #336 pass (ii))
 
@@ -697,7 +699,7 @@ start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keep
 |---|---|
 | `rn_rstate`, `rflow`, `rn_ctx`, `RO`, `RH` | The state renamed (its process, its version, its asks replaced), a flow's thrown exception, the context's caught exception; the invariant, from an aged store to one, and a part's law. |
 | `rleaf`, `rsame`, `rpure`, `rcond`, `rext`, `rthen`, `rmap`, `rpre`, `rbind`, `rsplit`, `rview`, `rthen_r`, `rvals` | The kit over reval's flows. |
-| `world_r-over`, `cast_r-over`, `rcast-over`, `builtin-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a pointer cast (its reply taken again, #3380 K2), a builtin, a global stored or declared. |
+| `world_r-over`, `cast_r-over`, `rcast-over`, `builtin-over`, `bare_invoke-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a pointer cast (its reply taken again, #3380 K2), a builtin, its call without method bodies, a global stored or declared. |
 | `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
 | `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
 
@@ -908,10 +910,46 @@ means; its clause `means` states it.
 | Name | Says |
 |---|---|
 | `Means`, `means` | **A yes is a theorem about the program's run**, beside any environment binding that is told each event and lets every write succeed (`RunWith.relaying`, as the binary's is): it ends without asking for a file, and leaves `x` in `Main` and each user module as `p` has it. Nothing is said of Base's own binding. Asked is that `p` and the foreign binding's replies are valid. |
-| `never-binds-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
+| `EndsIn`, `ends-in` | The same of `end_of`, which gives the process that the program ends in, its output dropped: the told run ends in exactly that process. So what is computed of it is true of the program's end. |
+| `end-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
 | `told-as-dropped` | The check's answer is the same beside a binding that is told the events as with the events dropped, so one run stands for all of them. |
 
 cli's `never_binds` is this from Base's process, through the binary's foreign binding.
+
+## Whether a call still picks the same method after a program (`keeps_call.rt`, #4386)
+
+That a program never binds `!=` doesn't say that `1 != 1` is still `false` after it:
+`(::typeof(!=))(a::Int64, b::Int64) = true` binds no name. `keeps_call(x, vs, fuel, top, p, env)` asks for both, in one run:
+`end_of` gives the process `q` that the program ends in, and `same_call` looks at the call of Base's `x` with arguments of the
+types of `vs` there. It says `true` only if
+
+- Base's `x` is the same function in `q` as in `p`;
+- the method table of `q` is `p`'s with methods added after it, and each method of `p`'s is live in each world from `p`'s on, or
+  in none;
+- dispatch's verdict on the call and each added method's signature is a plain no (a question that it gives up on is a `false`); and
+- dispatch picks one method for the call in `p`, and the same in `q`. This asks nothing about how the two type stores differ: it
+  is computed in both.
+
+**The same method is picked; what it calls in turn isn't asked.** So a yes doesn't say that the call gives the same.
+`(::typeof(coalesce))(x::Int64) = 5` gets a yes for `coalesce(missing, 1)`, which is 1 before it and 5 after, since Base's method for
+`missing` calls `coalesce(1)`.
+
+A method of `!=` for a struct of the program's own doesn't matter to `1 != 1`. A function that is built in and has no method in
+the prelude, such as `+` of two `Int64`s, is a `false`. An argument that is an open type, such as
+`Vector`, is a `false`. What isn't asked: whether Verne refuses the call in `q` because the prelude lacks a method of Julia's
+(R1584); then there is no answer, and no wrong one. Nor is anything stated about the processes on the way to `q`.
+
+`specs/KeepsCall.antt` is what it computes, and `lemmas/KeepsCall.antt` what a yes means, as the clause `means` states it.
+
+| Name | Says |
+|---|---|
+| `Keeps`, `keeps` | **A yes is a theorem about the program's run**, told as `Means`' is: it ends in a process `q`, with `x` bound in `Main` and each user module as in `p`; the bodies of `p`'s methods are where they were; and the call picks the method that it picked (`Same_call`). |
+| `Same_call`, `same-call` | In `q`, Base's `x` is the function it was, the call has a type to be dispatched on, and dispatch picks for it, in each world from `p`'s on, the method that it picks in `p`. |
+| `only-added`, `chosen-as` | The part about tables: one that grew only by methods that the call misses gives the old answer. |
+| `picked-runs`, `same-pick` | The part about the method: what the check computed in both processes. |
+| `bodies-stay` | The program's statements add their methods' bodies after those that were there. |
+
+cli's `keeps_call` is this from Base's process, through the binary's foreign binding.
 
 ## Exported lemmas (`lemmas/StatementsBy.antt`, #4418)
 
