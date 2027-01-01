@@ -19,7 +19,7 @@ nothing else of your settings: a longer limit in your shell would change what a 
 Only "fails" says something against a proof, and only "checks" says something for one. table.tsv is written from the start and after each folder, so a
 run that is cut short leaves the rest as "not run". A script that ends with 0 although a part of it isn't checked counts as "checks": what a script
 covers stands in its folder's README. */
-import {cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from "node:fs";
+import {cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from "node:fs";
 import {dirname, join, resolve} from "node:path";
 import {homedir, tmpdir} from "node:os";
 
@@ -73,8 +73,16 @@ function library(from: string, work: string) {
     // the library's own name stands in its imports
     const src = join(from, "src");
     const has = new Set([...new Bun.Glob("*.antt").scanSync(src)].flatMap(f => [...readFileSync(join(src, f), "utf8").matchAll(/^(?:pub )?(?:from|use) (\w+)\./gm)].map(m => m[1])));
-    const own = [...has].filter(x => !(x in mounts) && x !== "Prim");
-    writeFileSync(join(work, "library/antt-project.json"), JSON.stringify({name: own[0] ?? "library", mounts, "native-extensions": ["nat", "char", "string"]}));
+    const own = [...has].filter(x => !(x in mounts) && x !== "Prim"), all: Record<string, string> = {...mounts}, native = ["nat", "char", "string"];
+    // what it uses of another folder here stands in its project for Bazel
+    const bazel = join(from, "antt-bazel.json"), said = existsSync(bazel) ? JSON.parse(readFileSync(bazel, "utf8")) : {mounts: {}};
+    for (const [name, path] of Object.entries<string>(said.mounts)) if (!(name in mounts)) {
+        all[name] = join(work, "mounts", name);
+        mkdirSync(all[name], {recursive: true});
+        cpSync(join(from, path, "src"), join(all[name], "src"), {recursive: true});
+        writeFileSync(join(all[name], "antt-project.json"), JSON.stringify({name, mounts, "native-extensions": native}));
+    }
+    writeFileSync(join(work, "library/antt-project.json"), JSON.stringify({name: own.find(x => !(x in all)) ?? said.name ?? "library", mounts: all, "native-extensions": native}));
     return ["bash", "-c", 'cd "$1" && "$2" check -j 2 src', "bash", join(work, "library"), env.ANTT];
 }
 

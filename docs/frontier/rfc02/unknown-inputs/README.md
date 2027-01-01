@@ -1,14 +1,17 @@
 # From lowered Julia to a checked computation
 
-> **Eight modules don't check against today's definition (1 January 2027)**, for two reasons.
+> **Two modules don't check against today's definition (1 January 2027):** `Reverse` and `Reversal`, the proof about `reverse!`.
+> Since `9fc2b5fb54` (29 December) a call of a method with a `where` leaves a new type variable on the heap, and the script that writes this proof
+> doesn't know that yet. For these two "proved" below means: for the definition before that commit. Every other module holds.
 >
-> - Since `9fc2b5fb54` (29 December) a call of a method with a `where` leaves a new type variable on the heap: `Reverse` and `Reversal`.
-> - Since `9685218258` (31 December) the definition stops where Julia has two answers for a NaN, and the proofs have to show that there is none:
->   `BaseSqrt`, `LotAtan`, `LotDegrees`, `LotDistance`, `LotExponent`, `LotHypotProof`.
+> Two statements grew with the definition:
 >
-> Every other module holds. For these eight "proved" below and in [lot](lot) means: for the definition before those commits.
-> `minimum`, `argmax` and `extrema` are proved again, with one type variable more in the heap that they leave. The type `LinearIndices{1,R}` makes it
-> (`src/Variable.antt`), and every object from before is as it was (`Later.safe`).
+> - `minimum`, `argmax`, `extrema` and `hypot` leave one type variable more in the heap. The type `LinearIndices{1,R}` makes it (`src/Variable.antt`).
+>   Every object from before is as it was.
+> - Since `9685218258` (31 December) the definition stops where Julia has two answers for a NaN. So `exp10`, `acotd` and `hypot` now also show that none
+>   of their sums multiplies a NaN: their numbers stay below 2^1020 (`src/Ranges.antt`, `src/Quotients.antt`, `src/Roots.antt`).
+>   `isqrt`, which stands under conditions on its floats, has three more of them.
+>
 > `bun ../check-folders.ts unknown-inputs` says whether this note is still needed.
 
 Start with a Julia method and input types. The values are unknown. The definition

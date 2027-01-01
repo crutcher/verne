@@ -24,7 +24,7 @@ names when checking the moves against the definition.
 | `_gcd` | BaseInner | BaseLoop proves the loop and sufficient fuel with BaseNumbers. |
 | `gcd` | BaseOuter | BaseGcd supplies the callee result, covers all word pairs and uses BaseErrors for the three overflow cases. |
 | `lcm` | BaseLcmPaths | BaseLcm supplies gcd and the continuation from statement 16 for all word pairs. BaseDivide proves the division guard. BaseProducts connects the product to the least multiple. |
-| `isqrt` | BaseSqrtPaths | BaseSqrt continues at statement 11. Its positive case assumes a root and an estimate bound. Its domain case needs the sign test. BaseCorrection proves the integer correction. |
+| `isqrt` | BaseSqrtPaths | BaseSqrt continues at statement 11. Its positive case assumes a root, an estimate bound, and that the root and its whole part are ordinary numbers that fit in an Int64. On given inputs all of it is computed. Its domain case needs the sign test. BaseCorrection proves the integer correction. |
 
 The arithmetic arguments adapt lemmas from `../../prove-base/antt/src`.
 The machine used here is the definition in `../../definition`. For a named

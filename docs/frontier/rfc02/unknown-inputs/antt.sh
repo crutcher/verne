@@ -17,5 +17,5 @@ if [[ ! -f "$definition/antt-project.json" ]]; then
   definition=$scratch
 fi
 sep=$(cd "$logic/../sep" && pwd)
-project unknown "\"julia\": \"$definition\", \"RattleSep\": \"$sep\", " > antt-project.json
+project unknown "\"julia\": \"$definition\", \"reals\": \"$lib/reals\", \"RattleFloats\": \"$(dirname "$sep")/floats\", \"RattleSep\": \"$sep\", " > antt-project.json
 exec /usr/bin/time -f '%e s, %M KB' nice -n 19 "${ANTT:-$HOME/.local/share/rattle-toolchains/3237c149/antt}" "$@"

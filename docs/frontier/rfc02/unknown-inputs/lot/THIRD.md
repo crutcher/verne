@@ -97,14 +97,18 @@ The generator now accepts `Number` but stops at the Float64 cells.
 branches even for the integer specialization. [LotSquares](../src/LotSquares.antt)
 uses the IEEE lemmas in RattleSep to rule out a negative square-root
 argument. [LotDistance](../src/LotDistance.antt) proves the floating
-helper on arbitrary bit patterns. [LotHypotProof](../src/LotHypotProof.antt)
+helper for legs that are 0 or from 1 to 2^64, as those of integers are
+([Roots](../src/Roots.antt)). It needs that since the definition stops
+where a multiply-add of a NaN has two answers. [LotHypotProof](../src/LotHypotProof.antt)
 uses [LotTwo](../src/LotTwo.antt) to account for a temporary vector.
 The caller supplies the image objects and fresh names. The inference
 query reads objects 466–468. The comparison checks all result bits.
 The separate `from_image` theorems for stack and hypot start with the
 actual exported heap. They discharge the allocation and lookup conditions.
-The hypot theorem retains both rescaling guards. Whether integer
-inputs always skip rescaling remains unproved.
+The temporary vector's index type leaves one type variable in the heap.
+The hypot theorem retains both rescaling guards. Integer inputs never
+take the one for small legs (`Roots.not_tiny`). Whether they always skip
+the one for large legs remains unproved.
 
 ### 18. Signed extrema
 
@@ -116,7 +120,7 @@ bun flatten.ts extrema LotPairInterval --image LotExtremaImage --source reducedi
 bun flatten.ts extrema LotPairShort --image LotExtremaImage --source reducedim.jl --line 997 --types 'Vector{Int}' --window --replay LotShort --bind LotMinimum=LotBounds,LotMinimumImage=LotExtremaImage,LotLeast=LotPairInterval,LotReduce=LotPairReduce
 bun flatten.ts extrema LotPairBlock --image LotExtremaImage --source reducedim.jl --line 997 --types 'Vector{Int}' --window --replay LotBlock --bind LotMinimum=LotBounds,LotMinimumImage=LotExtremaImage,LotLeast=LotPairInterval,LotReduce=LotPairReduce
 bun flatten.ts extrema LotPairSplit --image LotExtremaImage --source reducedim.jl --line 997 --types 'Vector{Int}' --window --replay LotSplit --bind LotMinimum=LotBounds,LotMinimumImage=LotExtremaImage,LotLeast=LotPairInterval,LotReduce=LotPairReduce,LotBlock=LotPairBlock
-bun flatten.ts extrema LotPairProof --image LotExtremaImage --source reducedim.jl --line 997 --types 'Vector{Int}' --window --replay LotMinimumProof --bind LotMinimum=LotBounds,LotMinimumImage=LotExtremaImage,LotLeast=LotPairInterval,LotReduce=LotPairReduce,LotBlock=LotPairBlock,LotSplit=LotPairSplit,LotShort=LotPairShort
+bun flatten.ts extrema LotPairProof --image LotExtremaImage --source reducedim.jl --line 997 --types 'Vector{Int}' --window --replay LotMinimumProof --bind LotMinimum=LotBounds,LotMinimumAxes=LotPairAxes,LotMinimumImage=LotExtremaImage,LotLeast=LotPairInterval,LotReduce=LotPairReduce,LotBlock=LotPairBlock,LotSplit=LotPairSplit,LotShort=LotPairShort
 bun lot/compare.ts extrema
 ```
 
