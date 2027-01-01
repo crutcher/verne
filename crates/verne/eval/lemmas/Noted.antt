@@ -1,0 +1,314 @@
+
+mod Noted where
+
+-- A run through a binding that notes what it is told, and the same run from what was noted (#2813).
+--
+-- A host answers a write as the OS does, so a run's contract says only that some replies were given (`bd.Relayed`).
+-- `noting k` keeps, beside what `k` keeps, every event and the reply it got. A run through it is the run through `k` from
+-- the replies noted, whatever follows them, and the trace grew by the events noted.
+--
+-- - `tells-noted`: events told in order; a reply that a regime settled is settled (`Regime.idem`), so it can be given again.
+-- - `bind-noted`, `answered-noted`, `control-noted`, `step-noted`, `caught-noted`, `run-noted`: a run's parts.
+-- - `runner-noted`: a body's run, at every depth and fuel.
+-- - `performed-noted`: a call performed by a caller with no frame.
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from std.Bool use true, false
+from native.Bool use ltb, eqb
+from Rattle.base.specs use Value, Exception, thrown, unsupported, stack_overflow
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.EvalIr use
+    Machine, Result, finished, out_of_fuel, Control, next, jump, returned, Dest, deliver, SControl, plain, s_call, s_ask,
+    s_step, step_with, run_control, run_called, enter, body_at, returned_from, with_frame, answered, replied, on_m, runner,
+    run_from_with, caught, catch_in, stmt_at, trace_m, quiet_m, told_m, both, took, Asked, ask_new, ask_call, ask_world,
+    ask_resolve, ask_address, alloc_of, heap_end, grant, flown, Frame, failure, Answers, Called, ready, asked, with_flight
+from Rattle.eval.specs.Calls use Calls, callee_run, answer_value, granted_to, run_call, caller, perform
+from Rattle.eval.specs.Store use Version
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Monad use MS, Step, bind
+from Rattle.eval.specs.Process use Event, Process, Cell
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Binding use Wrote, Keep, Regime, reply_in, Notes, noting
+from Rattle.eval.specs.Lemmas.Hearing use answered-keeps, deliver-keeps, catch-keeps
+
+-- The state of `noting k` behind a stream of replies, and beside a foreign binding's.
+abbrev pub Behind : Type 0 → Type 0
+Behind S = List Wrote × (S × Notes)
+
+-- `x`, from the machine `m` and the binding's state `b`, noted `es` and `vs`: its trace grew by `es`, and `y`, the run
+-- through `k` as a function of its replies, does as `x` from `vs` and whatever follows.
+abbrev pub Noted : {S F R : Type 0} → Machine → Behind S → R × (Machine × (Behind S × F)) → (List Wrote → R × (Machine × ((List Wrote × S) × F))) → Type 0
+Noted m b x y = (es : List Event) × (vs : List Wrote)
+  × (x.1.1.0.1.1 ≡ (b.1.1.0 ++ es, b.1.1.1 ++ vs)) × (trace_m x.1.0 ≡ trace_m m ++ es)
+  × ((rest : List Wrote) → y (vs ++ rest) ≡ (x.0, (x.1.0, ((rest, x.1.1.0.1.0), x.1.1.1))))
+
+-- What a body's run gives its caller depends on the binding's state only as it passes it on.
+returned-pair : {B : Type 0} (x : Result × (Machine × B)) (m : Machine) (b : B) → ((returned_from x (m, b)).0, ((returned_from x (m, b)).1.0, x.1.1)) ≡ returned_from x (m, b)
+returned-pair (finished o, ms) m b = refl
+returned-pair (out_of_fuel, ms) m b = refl
+
+returned-keeps : {B : Type 0} (x : Result × (Machine × B)) (m : Machine) (b : B) → trace_m (returned_from x (m, b)).1.0 ≡ trace_m x.1.0
+returned-keeps (finished o, ms) m b = refl
+returned-keeps (out_of_fuel, ms) m b = refl
+
+returned-alike : {B C F : Type 0} (x : Result × (Machine × (B × F))) (m : Machine) (b : B × F) (c c0 : C) (s : F)
+    → returned_from {S = C × F} (x.0, (x.1.0, (c, x.1.1.1))) (m, (c0, s)) ≡ ((returned_from x (m, b)).0, ((returned_from x (m, b)).1.0, (c, x.1.1.1)))
+returned-alike (finished o, ms) m b c c0 s = refl
+returned-alike (out_of_fuel, ms) m b c c0 s = refl
+
+-- A new cell granted prints nothing.
+pub granted-keeps : (c : Cell) (r : fx.Reply) (m : Machine) → trace_m (granted_to c r m).1 ≡ trace_m m
+granted-keeps c (fx.granted h) m = elim (eqb h (heap_end m)) as (λ o. eqb h (heap_end m) ≡ o → trace_m (granted_to c (fx.granted h) m).1 ≡ trace_m m) [
+    | true ↦ λ e. rw (e) refl
+    | false ↦ λ e. rw (e) refl
+  ] refl
+granted-keeps c fx.out_of_memory m = refl
+granted-keeps c other m = refl
+
+mod _ {S F : Type 0} (k : Keep S) (fa : fx.Answer F) where
+  -- The two bindings: noting, and not.
+  abbrev NX : Answers (Behind S × F)
+  NX = both (bd.relay (noting k)) fa
+
+  abbrev NY : Answers ((List Wrote × S) × F)
+  NY = both (bd.relay k) fa
+
+  -- No event: a machine with the trace it had, and the binding as it was.
+  pub none-noted : {R : Type 0} (m m1 : Machine) (b : Behind S) (r : R) (s : F) (y : List Wrote → R × (Machine × ((List Wrote × S) × F)))
+      → trace_m m1 ≡ trace_m m → ((v : List Wrote) → y v ≡ (r, (m1, ((v, b.1.0), s)))) → Noted m b (r, (m1, (b, s))) y
+  none-noted m m1 b r s y e h =
+    ([], [], sym (ap (λ z. (z, b.1.1.1 ++ [])) (append-nil b.1.1.0) ∙ ap (λ z. (b.1.1.0, z)) (append-nil b.1.1.1)),
+      e ∙ sym (append-nil (trace_m m)), h)
+
+  -- Events told in order.
+  tells-noted : (b : Behind S) (s : F) (es : List Event) → (vs : List Wrote)
+      × ((bd.tell_all NX.1 (b, s) es).1.0.1.1 ≡ (b.1.1.0 ++ es, b.1.1.1 ++ vs))
+      × ((bd.tell_all NX.1 (b, s) es).1.1 ≡ s)
+      × ((rest : List Wrote) → bd.tell_all NY.1 ((vs ++ rest, b.1.0), s) es
+          ≡ ((bd.tell_all NX.1 (b, s) es).0, ((rest, (bd.tell_all NX.1 (b, s) es).1.0.1.0), s)))
+  unfolding bd.tell_all bd.next_reply
+  tells-noted b s [] = ([], sym (ap (λ z. (z, b.1.1.1 ++ [])) (append-nil b.1.1.0) ∙ ap (λ z. (b.1.1.0, z)) (append-nil b.1.1.1)), refl, λ rest. refl)
+  tells-noted b s (e ∷ es) =
+    let w = reply_in k b.1.0 e (bd.next_reply b.0).0 in
+    let b1 : Behind S = ((bd.next_reply b.0).1, (Keep.keeps k b.1.0 e w, (b.1.1.0 ++ (e ∷ []), b.1.1.1 ++ (w ∷ [])))) in
+    let ih = tells-noted b1 s es in
+    let same : reply_in k b.1.0 e w ≡ w = Regime.idem (Keep.regime k) b.1.0 e (bd.next_reply b.0).0 in
+    (w ∷ ih.0,
+      ih.1 ∙ ap (λ z. (z, (b.1.1.1 ++ (w ∷ [])) ++ ih.0)) (append_assoc b.1.1.0 (e ∷ []) es)
+        ∙ ap (λ z. (b.1.1.0 ++ (e ∷ es), z)) (append_assoc b.1.1.1 (w ∷ []) ih.0),
+      ih.2,
+      λ rest.
+        let go : Wrote → List bd.Said × ((List Wrote × S) × F) = λ u.
+          let t = bd.tell_all NY.1 ((ih.0 ++ rest, Keep.keeps k b.1.0 e u), s) es in ((e, u) ∷ t.0, t.1) in
+        ap go same ∙ ap (λ t. ((e, w) ∷ t.0, t.1)) (ih.3 rest))
+
+  -- A step's telling.
+  told-noted : {A : Type 0} (act : MS Machine A) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (told_m NX act (m, (b, s))) (λ v. told_m NY act (m, ((v, b.1.0), s)))
+  unfolding told_m
+  told-noted {A} act m b s =
+    let r = act (quiet_m m) in
+    let es = trace_m r.1 in
+    let h = tells-noted b s es in
+    let give : List bd.Said × ((List Wrote × S) × F) → Step A × (Machine × ((List Wrote × S) × F)) = λ t.
+      (elim (failure t.0) [ | none ↦ r.0 | some y ↦ stop y ], (Rattle.eval.specs.EvalIr.after_m (trace_m m) r.1, t.1)) in
+    let X = bd.tell_all NX.1 (b, s) es in
+    (es, h.0, h.1, refl, λ rest. ap give (h.3 rest) ∙ ap (λ z. give (X.0, ((rest, X.1.0.1.0), z))) (sym h.2))
+
+  -- What a runner gives, noted from every machine and state.
+  abbrev pub RunnersNote : (Code → Machine × (Behind S × F) → Result × (Machine × (Behind S × F)))
+      → (Code → Machine × ((List Wrote × S) × F) → Result × (Machine × ((List Wrote × S) × F))) → Type 0
+  RunnersNote rx ry = (c : Code) (m : Machine) (b : Behind S) (s : F) → Noted m b (rx c (m, (b, s))) (λ v. ry c (m, ((v, b.1.0), s)))
+
+  -- Two parts in turn: the notes of both, in order.
+  then-noted : {R Q : Type 0} (m : Machine) (b : Behind S) (x : R × (Machine × (Behind S × F))) (y : List Wrote → R × (Machine × ((List Wrote × S) × F)))
+      (x2 : Q × (Machine × (Behind S × F))) (y2 z : List Wrote → Q × (Machine × ((List Wrote × S) × F)))
+      → (h : Noted m b x y) → Noted x.1.0 x.1.1.0 x2 y2
+      → ((v rest : List Wrote) → y v ≡ (x.0, (x.1.0, ((rest, x.1.1.0.1.0), x.1.1.1))) → z v ≡ y2 rest) → Noted m b x2 z
+  then-noted m b x y x2 y2 z h j on =
+    (h.0 ++ j.0, h.1 ++ j.1,
+      j.2 ∙ ap (λ n. (n.0 ++ j.0, n.1 ++ j.1)) h.2
+        ∙ ap (λ u. (u, (b.1.1.1 ++ h.1) ++ j.1)) (append_assoc b.1.1.0 h.0 j.0)
+        ∙ ap (λ u. (b.1.1.0 ++ (h.0 ++ j.0), u)) (append_assoc b.1.1.1 h.1 j.1),
+      j.3 ∙ ap (λ u. u ++ j.0) h.3 ∙ append_assoc (trace_m m) h.0 j.0,
+      λ rest. ap z (append_assoc h.1 j.1 rest) ∙ on (h.1 ++ (j.1 ++ rest)) (j.1 ++ rest) (h.4 (j.1 ++ rest)) ∙ j.4 rest)
+
+  -- The same notes for a result and machine that keep the binding's states and the trace.
+  over-noted : {R Q : Type 0} (m m1 : Machine) (b : Behind S) (x : R × (Machine × (Behind S × F))) (y : List Wrote → R × (Machine × ((List Wrote × S) × F)))
+      (r : Q) (m2 : Machine) (z : List Wrote → Q × (Machine × ((List Wrote × S) × F)))
+      → (h : Noted m1 b x y) → trace_m m1 ≡ trace_m m → trace_m m2 ≡ trace_m x.1.0
+      → ((v rest : List Wrote) → y v ≡ (x.0, (x.1.0, ((rest, x.1.1.0.1.0), x.1.1.1))) → z v ≡ (r, (m2, ((rest, x.1.1.0.1.0), x.1.1.1))))
+      → Noted m b (r, (m2, x.1.1)) z
+  over-noted m m1 b x y r m2 z h e e2 on =
+    (h.0, h.1, h.2, e2 ∙ h.3 ∙ ap (λ u. u ++ h.0) e, λ rest. on (h.1 ++ rest) rest (h.4 rest))
+
+  bind-noted : {A C : Type 0} (kx : MS (Machine × (Behind S × F)) A) (ky : MS (Machine × ((List Wrote × S) × F)) A)
+      (hx : A → MS (Machine × (Behind S × F)) C) (hy : A → MS (Machine × ((List Wrote × S) × F)) C) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (kx (m, (b, s))) (λ v. ky (m, ((v, b.1.0), s)))
+      → ((a : A) (m1 : Machine) (b1 : Behind S) (s1 : F) → Noted m1 b1 (hx a (m1, (b1, s1))) (λ v. hy a (m1, ((v, b1.1.0), s1))))
+      → Noted m b (bind kx hx (m, (b, s))) (λ v. bind ky hy (m, ((v, b.1.0), s)))
+  bind-noted {A} {C} kx ky hx hy m b s h j =
+    let X = kx (m, (b, s)) in
+    let y = λ (v : List Wrote). ky (m, ((v, b.1.0), s)) in
+    let z = λ (v : List Wrote). bind ky hy (m, ((v, b.1.0), s)) in
+    elim X.0 as (λ o. X.0 ≡ o → Noted m b (bind kx hx (m, (b, s))) z) [
+      | done a ↦ λ e.
+          subst (λ w. Noted m b w z) {x = hx a X.1} {y = bind kx hx (m, (b, s))} (rw (e) refl)
+            (then-noted m b X y (hx a X.1) (λ v. hy a (X.1.0, ((v, X.1.1.0.1.0), X.1.1.1))) z h (j a X.1.0 X.1.1.0 X.1.1.1)
+              (λ v rest q. rw (q, e) refl))
+      | stop t ↦ λ e.
+          subst (λ w. Noted m b w z) {x = (stop t, (X.1.0, X.1.1))} {y = bind kx hx (m, (b, s))} (rw (e) refl)
+            (over-noted m m b X y (stop t) X.1.0 z h refl refl (λ v rest q. rw (q, e) refl))
+    ] refl
+
+  -- What a step asked, answered: no event, and the foreign binding alone.
+  answered-noted : (q : Asked) (d : Dest) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (answered NX q d (m, (b, s))) (λ v. answered NY q d (m, ((v, b.1.0), s)))
+  answered-noted (ask_new c) d m b s =
+    let r = fa s (fx.alloc (alloc_of c)) in
+    elim (ltb (heap_end m) (2 ^ 32)) as (λ o. ltb (heap_end m) (2 ^ 32) ≡ o
+        → Noted m b (answered NX (ask_new c) d (m, (b, s))) (λ v. answered NY (ask_new c) d (m, ((v, b.1.0), s)))) [
+      | true ↦ λ e. rw (e) (none-noted m (grant c d r.0 m).1 b (grant c d r.0 m).0 r.1 (λ v. ((grant c d r.0 m).0, ((grant c d r.0 m).1, ((v, b.1.0), r.1))))
+          (Rattle.eval.specs.Lemmas.Hearing.grant-keeps c d r.0 m) (λ v. refl))
+      | false ↦ λ e. rw (e) (none-noted m m b (stop unsupported) s (λ v. (stop unsupported, (m, ((v, b.1.0), s)))) refl (λ v. refl))
+    ] refl
+  answered-noted (ask_call q) d m b s =
+    let A = answered NX (ask_call q) d (m, (b, s)) in
+    none-noted m A.1.0 b A.0 A.1.1.1 (λ v. answered NY (ask_call q) d (m, ((v, b.1.0), s))) (answered-keeps NX (ask_call q) d m (b, s)) (λ v. refl)
+  answered-noted (ask_world w) d m b s =
+    let A = answered NX (ask_world w) d (m, (b, s)) in
+    none-noted m A.1.0 b A.0 A.1.1.1 (λ v. answered NY (ask_world w) d (m, ((v, b.1.0), s))) (answered-keeps NX (ask_world w) d m (b, s)) (λ v. refl)
+  answered-noted (ask_resolve j dn) d m b s =
+    let A = answered NX (ask_resolve j dn) d (m, (b, s)) in
+    none-noted m A.1.0 b A.0 A.1.1.1 (λ v. answered NY (ask_resolve j dn) d (m, ((v, b.1.0), s))) (answered-keeps NX (ask_resolve j dn) d m (b, s)) (λ v. refl)
+  answered-noted (ask_address sg c o) d m b s =
+    let A = answered NX (ask_address sg c o) d (m, (b, s)) in
+    none-noted m A.1.0 b A.0 A.1.1.1 (λ v. answered NY (ask_address sg c o) d (m, ((v, b.1.0), s))) (answered-keeps NX (ask_address sg c o) d m (b, s)) (λ v. refl)
+
+  -- A body's run, from its caller.
+  pub called-noted : (rx : Code → Machine × (Behind S × F) → Result × (Machine × (Behind S × F)))
+      (ry : Code → Machine × ((List Wrote × S) × F) → Result × (Machine × ((List Wrote × S) × F)))
+      → RunnersNote rx ry → (bs : Option (List Code)) (j : ℕ) (fr : Frame) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (run_called rx bs (enter j fr) (m, (b, s))) (λ v. run_called ry bs (enter j fr) (m, ((v, b.1.0), s)))
+  called-noted rx ry hr bs j fr m b s =
+    let z = λ (v : List Wrote). run_called ry bs (enter j fr) (m, ((v, b.1.0), s)) in
+    elim (body_at bs j) as (λ o. body_at bs j ≡ o → Noted m b (run_called rx bs (enter j fr) (m, (b, s))) z) [
+      | none ↦ λ e. subst (λ w. Noted m b w z) {x = (stop unsupported, (m, (b, s)))} {y = run_called rx bs (enter j fr) (m, (b, s))} (rw (e) refl) (none-noted m m b (stop unsupported) s z refl (λ v. rw (e) refl))
+      | some body ↦ λ e.
+          let X = rx body (with_frame fr m, (b, s)) in
+          let R = returned_from X (m, (b, s)) in
+          subst (λ w. Noted m b w z) {x = (R.0, (R.1.0, X.1.1))} {y = run_called rx bs (enter j fr) (m, (b, s))} (rw (e) (returned-pair X m (b, s)))
+            (over-noted m (with_frame fr m) b X (λ v. ry body (with_frame fr m, ((v, b.1.0), s))) R.0 R.1.0 z
+              (hr body (with_frame fr m) b s) refl (returned-keeps X m (b, s))
+              (λ v rest q. rw (e, q) (returned-alike X m (b, s) (rest, X.1.1.0.1.0) (v, b.1.0) s)))
+    ] refl
+
+  control-noted : (rx : Code → Machine × (Behind S × F) → Result × (Machine × (Behind S × F)))
+      (ry : Code → Machine × ((List Wrote × S) × F) → Result × (Machine × ((List Wrote × S) × F)))
+      → RunnersNote rx ry → (bs : Option (List Code)) (c : SControl) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (run_control NX rx bs c (m, (b, s))) (λ v. run_control NY ry bs c (m, ((v, b.1.0), s)))
+  control-noted rx ry hr bs (plain c) m b s = none-noted m m b (done c) s (λ v. (done c, (m, ((v, b.1.0), s)))) refl (λ v. refl)
+  control-noted rx ry hr bs (s_call j fr d) m b s =
+    bind-noted (run_called rx bs (enter j fr)) (run_called ry bs (enter j fr)) (λ v. on_m (deliver d v)) (λ v. on_m (deliver d v)) m b s
+      (called-noted rx ry hr bs j fr m b s)
+      (λ u m1 b1 s1. none-noted m1 (deliver d u m1).1 b1 (deliver d u m1).0 s1 (λ v. on_m (deliver d u) (m1, ((v, b1.1.0), s1))) (deliver-keeps d u m1) (λ v. refl))
+  control-noted rx ry hr bs (s_ask q d) m b s = answered-noted q d m b s
+
+  step-noted : (rx : Code → Machine × (Behind S × F) → Result × (Machine × (Behind S × F)))
+      (ry : Code → Machine × ((List Wrote × S) × F) → Result × (Machine × ((List Wrote × S) × F)))
+      → RunnersNote rx ry → (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (step_with NX rx bs ci i st (m, (b, s))) (λ v. step_with NY ry bs ci i st (m, ((v, b.1.0), s)))
+  step-noted rx ry hr bs ci i st m b s =
+    bind-noted (told_m NX (s_step bs ci i st)) (told_m NY (s_step bs ci i st)) (run_control NX rx bs) (run_control NY ry bs) m b s
+      (told-noted (s_step bs ci i st) m b s) (λ c m1 b1 s1. control-noted rx ry hr bs c m1 b1 s1)
+
+  caught-noted : (m : Machine) (b : Behind S) (j : ℕ) (x : Step Control × (Machine × (Behind S × F))) (y : List Wrote → Step Control × (Machine × ((List Wrote × S) × F)))
+      → Noted m b x y → Noted m b (caught j x) (λ v. caught j (y v))
+  caught-noted m b j x y h =
+    elim x.0 as (λ o. x.0 ≡ o → Noted m b (caught j x) (λ v. caught j (y v))) [
+      | done c ↦ λ e. subst (λ w. Noted m b w (λ v. caught j (y v))) {x = (done c, (x.1.0, x.1.1))} {y = caught j x} (rw (e) refl)
+          (over-noted m m b x y (done c) x.1.0 (λ v. caught j (y v)) h refl refl (λ v rest q. rw (q, e) refl))
+      | stop t ↦ λ e. subst (λ w. Noted m b w (λ v. caught j (y v))) {x = ((caught j x).0, ((caught j x).1.0, x.1.1))} {y = caught j x} (rw (e) refl)
+          (over-noted m m b x y (caught j x).0 (caught j x).1.0 (λ v. caught j (y v)) h refl (rw (e) (catch-keeps t j x.1.0)) (λ v rest q. rw (q, e) refl))
+    ] refl
+
+  run-noted : (rx : ℕ → Code → Machine × (Behind S × F) → Result × (Machine × (Behind S × F)))
+      (ry : ℕ → Code → Machine × ((List Wrote × S) × F) → Result × (Machine × ((List Wrote × S) × F)))
+      → ((f : ℕ) → RunnersNote (rx f) (ry f)) → (bs : Option (List Code)) (ci : Code) (f i : ℕ) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (run_from_with NX rx bs ci f i (m, (b, s))) (λ v. run_from_with NY ry bs ci f i (m, ((v, b.1.0), s)))
+  run-noted rx ry hr bs ci zero i m b s = none-noted m m b out_of_fuel s (λ v. (out_of_fuel, (m, ((v, b.1.0), s)))) refl (λ v. refl)
+  run-noted rx ry hr bs ci (suc f) i m b s =
+    let RX = run_from_with NX rx bs ci (suc f) i (m, (b, s)) in
+    let z = λ (v : List Wrote). run_from_with NY ry bs ci (suc f) i (m, ((v, b.1.0), s)) in
+    elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → Noted m b RX z) [
+      | none ↦ λ e. subst (λ w. Noted m b w z) {x = (finished (thrown unsupported), (flown i m, (b, s)))} {y = RX} (rw (e) refl) (none-noted m (flown i m) b (finished (thrown unsupported)) s z refl (λ v. rw (e) refl))
+      | some st ↦ λ e.
+          let X = caught i (step_with NX (rx f) bs ci i st (m, (b, s))) in
+          let y = λ (v : List Wrote). caught i (step_with NY (ry f) bs ci i st (m, ((v, b.1.0), s))) in
+          let H : Noted m b X y = caught-noted m b i _ (λ v. step_with NY (ry f) bs ci i st (m, ((v, b.1.0), s))) (step-noted (rx f) (ry f) (hr f) bs ci i st m b s) in
+          elim X.0 as (λ o. X.0 ≡ o → Noted m b RX z) [
+            | done next ↦ λ q. subst (λ w. Noted m b w z) {x = run_from_with NX rx bs ci f (suc i) X.1} {y = RX} (rw (e, q) refl)
+                (then-noted m b X y (run_from_with NX rx bs ci f (suc i) X.1) (λ v. run_from_with NY ry bs ci f (suc i) (X.1.0, ((v, X.1.1.0.1.0), X.1.1.1))) z H
+                  (run-noted rx ry hr bs ci f (suc i) X.1.0 X.1.1.0 X.1.1.1) (λ v rest p. rw (e, p, q) refl))
+            | done (jump l) ↦ λ q. subst (λ w. Noted m b w z) {x = run_from_with NX rx bs ci f l X.1} {y = RX} (rw (e, q) refl)
+                (then-noted m b X y (run_from_with NX rx bs ci f l X.1) (λ v. run_from_with NY ry bs ci f l (X.1.0, ((v, X.1.1.0.1.0), X.1.1.1))) z H
+                  (run-noted rx ry hr bs ci f l X.1.0 X.1.1.0 X.1.1.1) (λ v rest p. rw (e, p, q) refl))
+            | done (returned u) ↦ λ q. subst (λ w. Noted m b w z) {x = (finished (Rattle.base.specs.ok u), (X.1.0, X.1.1))} {y = RX} (rw (e, q) refl)
+                (over-noted m m b X y (finished (Rattle.base.specs.ok u)) X.1.0 z H refl refl (λ v rest p. rw (e, p, q) refl))
+            | stop t ↦ λ q. subst (λ w. Noted m b w z) {x = (finished (thrown t), (X.1.0, X.1.1))} {y = RX} (rw (e, q) refl)
+                (over-noted m m b X y (finished (thrown t)) X.1.0 z H refl refl (λ v rest p. rw (e, p, q) refl))
+          ] refl
+    ] refl
+
+  -- **A body's run** through a binding that notes, at every depth and fuel.
+  pub runner-noted : (bs : Option (List Code)) (d f : ℕ) → RunnersNote (runner NX bs d f) (runner NY bs d f)
+  unfolding runner
+  runner-noted bs zero f c m b s =
+    none-noted m m b (finished (thrown stack_overflow)) s (λ v. (finished (thrown stack_overflow), (m, ((v, b.1.0), s)))) refl (λ v. refl)
+  runner-noted bs (suc d) f c m b s = run-noted (runner NX bs d) (runner NY bs d) (runner-noted bs d) bs c f 1 m b s
+
+  -- An ask answered with no frame to deliver to: the foreign binding's alone.
+  value-noted : (q : Asked) (m : Machine) (b : Behind S) (s : F)
+      → Noted m b (answer_value NX q (m, (b, s))) (λ v. answer_value NY q (m, ((v, b.1.0), s)))
+  value-noted (ask_new c) m b s =
+    let r = fa s (fx.alloc (alloc_of c)) in
+    elim (ltb (heap_end m) (2 ^ 32)) as (λ o. ltb (heap_end m) (2 ^ 32) ≡ o
+        → Noted m b (answer_value NX (ask_new c) (m, (b, s))) (λ v. answer_value NY (ask_new c) (m, ((v, b.1.0), s)))) [
+      | true ↦ λ e. rw (e) (none-noted m (granted_to c r.0 m).1 b (granted_to c r.0 m).0 r.1 (λ v. ((granted_to c r.0 m).0, ((granted_to c r.0 m).1, ((v, b.1.0), r.1))))
+          (granted-keeps c r.0 m) (λ v. refl))
+      | false ↦ λ e. rw (e) (none-noted m m b (stop unsupported) s (λ v. (stop unsupported, (m, ((v, b.1.0), s)))) refl (λ v. refl))
+    ] refl
+  value-noted (ask_call q) m b s =
+    let r = fa s (fx.call q) in
+    none-noted m (took q r.0 m).1 b (took q r.0 m).0 r.1 (λ v. answer_value NY (ask_call q) (m, ((v, b.1.0), s))) refl (λ v. refl)
+  value-noted (ask_world w) m b s =
+    let r = fa s (fx.world w) in
+    none-noted m m b (fx.world_outcome r.0) r.1 (λ v. answer_value NY (ask_world w) (m, ((v, b.1.0), s))) refl (λ v. refl)
+  value-noted (ask_resolve j dn) m b s =
+    let r = fa s (fx.resolve j) in
+    none-noted m m b (fx.resolved (heap_end m) j dn r.0) r.1 (λ v. answer_value NY (ask_resolve j dn) (m, ((v, b.1.0), s))) refl (λ v. refl)
+  value-noted (ask_address sg c o) m b s =
+    let r = fa s (fx.address c) in
+    none-noted m m b (fx.addressed sg o r.0) r.1 (λ v. answer_value NY (ask_address sg c o) (m, ((v, b.1.0), s))) refl (λ v. refl)
+
+  -- **A call performed through a binding that notes** is the call performed through `k`, from the replies noted.
+  pub performed-noted : (bs : Option (List Code)) (d f : ℕ) (pick : MS Machine Called) (w : Version) (p : Process) (b : Behind S) (s : F)
+      → Noted (caller w p) b (perform (record { answers = NX; bodies = bs; levels = d; fuel = f }) pick w p (b, s))
+          (λ v. perform (record { answers = NY; bodies = bs; levels = d; fuel = f }) pick w p ((v, b.1.0), s))
+  performed-noted bs d f pick w p b s =
+    let cx : Calls (Behind S × F) = record { answers = NX; bodies = bs; levels = d; fuel = f } in
+    let cy : Calls ((List Wrote × S) × F) = record { answers = NY; bodies = bs; levels = d; fuel = f } in
+    bind-noted (told_m NX pick) (told_m NY pick) (run_call cx) (run_call cy) (caller w p) b s (told-noted pick (caller w p) b s) called
+    where
+      called : (c : Called) (m1 : Machine) (b1 : Behind S) (s1 : F)
+          → Noted m1 b1 (run_call (record { answers = NX; bodies = bs; levels = d; fuel = f }) c (m1, (b1, s1)))
+              (λ v. run_call (record { answers = NY; bodies = bs; levels = d; fuel = f }) c (m1, ((v, b1.1.0), s1)))
+      called (ready v) m1 b1 s1 = none-noted m1 m1 b1 (done v) s1 (λ u. (done v, (m1, ((u, b1.1.0), s1)))) refl (λ u. refl)
+      called (asked q) m1 b1 s1 = value-noted q m1 b1 s1
+      called (enter j fr) m1 b1 s1 =
+        called-noted (callee_run (record { answers = NX; bodies = bs; levels = d; fuel = f })) (callee_run (record { answers = NY; bodies = bs; levels = d; fuel = f }))
+          (λ c m2 b2 s2. runner-noted bs d f c (with_flight [] m2) b2 s2) bs j fr m1 b1 s1
