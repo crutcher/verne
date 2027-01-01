@@ -15,7 +15,7 @@ use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, pu
 use crate::gsets::leaf_lb;
 use crate::premises::sup_abstract;
 use crate::flags::decl_abstract;
-use crate::gsearch::{arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
+use crate::gsearch::{app_under, arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
 use crate::gbound::{evidence, object_in, split_run, type_var_at, var_at};
 use crate::glift::{as_args, opened, one_arg, climbed, levelled, lifted, run_len, split};
 use crate::gnodes::closed_id;
@@ -1503,7 +1503,7 @@ pub fn refute(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -
 
 /// `a <: b` with both sides open, as specificity asks it (`sr.sub_open`): `search_open`'s verdict; where
 /// it gives up, `refute`'s; and where that gives up, a closed `a`'s `split_tuple` verdict, or an open
-/// one's `split_open` yes. Its verdict keeps its promise
+/// one's `split_open` yes or `refute_inst` no. Its verdict keeps its promise
 /// (`lgsp.sub_open-ok`, `lemmas/GSplit.antt`).
 pub fn sub_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
     ensures { (result, store.new) ≡ sr.sub_open store.old ds.now g.now a b }
@@ -1616,7 +1616,7 @@ fn sub_open_one(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32)
                     if split_open(store, ds, g, a, b) {
                         Verdict::Yes(Vec::new())
                     } else {
-                        Verdict::GaveUp
+                        refute_inst(store, ds, g, a, b)
                     }
                 }
             },
@@ -1626,9 +1626,214 @@ fn sub_open_one(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32)
     }
 }
 
+// ---- An open left side refuted by a closed instance (#4424)
+
+/// Whether declaration `d` has instances and is one of type name `w`, or below one (`sr.named_cand`).
+fn named_cand(ds: &[Decl], w: u32, d: usize) -> bool
+    ensures { result ≡ sr.named_cand ds.now w d }
+{
+    if d >= ds.len() {
+        return false;
+    }
+    if d >= 4294967296 {
+        return false;
+    }
+    if ds[d].flags % 2 == 1 {
+        return false;
+    }
+    !clear_of(ds, w, d as u32)
+}
+
+/// The `i`th of them (from 0) among the last `f` declarations, or the last one where there are fewer
+/// (`sr.named_from`).
+fn named_from(f: usize, ds: &[Decl], w: u32, i: usize, last: Option<usize>) -> Option<usize>
+    requires { f ≤ length ds.now }
+    ensures { result ≡ sr.named_from f ds.now w i last }
+{
+    if f == 0 {
+        return last;
+    }
+    let k = f - 1;
+    let d = ds.len() - f;
+    if named_cand(ds, w, d) {
+        if i == 0 {
+            return Some(d);
+        }
+        return named_from(k, ds, w, i - 1, Some(d));
+    }
+    named_from(k, ds, w, i, last)
+}
+
+/// A variable's closed bound `c`, or from try 2 on a leaf below it (`sr.wit_closed`).
+fn wit_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], i: usize, x: u32, c: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.wit_closed ds.now g.now i x c store.old }
+{
+    if var_at(g, x).is_none() {
+        return Some(c);
+    }
+    if i < 2 {
+        return Some(c);
+    }
+    match leaf_from(ds.len(), store, ds, c, i - 2) {
+        Some(d) => {
+            if d < 4294967296 {
+                put_a(&Put::Intern, store, Node::Nominal(d as u32))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// A closed type for the element `x` under binders with the upper bounds `bs` (`sr.wit_el`).
+fn wit_el(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], bs: &[u32], i: usize, x: u32) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.wit_el ds.now g.now bs.now i x store.old }
+{
+    let y = capped(g, bs, x);
+    if let Some(c) = closed_id(g, y) {
+        return wit_closed(store, ds, g, i, x, c);
+    }
+    let w = match head_name(g.len(), g, y) {
+        Some(w) => w,
+        None => return None,
+    };
+    match named_from(ds.len(), ds, w, i, None) {
+        Some(d) => {
+            if d < 4294967296 {
+                put_a(&Put::Intern, store, Node::Nominal(d as u32))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// One for each element of `xs`, after `acc`, the `i`th and the `j`th instances by turns (`sr.wit_els`).
+fn wit_els(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], bs: &[u32], i: usize, j: usize, acc: Vec<u32>, xs: &[u32]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ sr.wit_els ds.now g.now bs.now i j acc xs.now store.old }
+{
+    match xs.split_first() {
+        None => Some(acc),
+        Some((x, rest)) => {
+            let c = wit_el(store, ds, g, bs, i, *x)?;
+            let mut next = acc;
+            next.push(c);
+            wit_els(store, ds, g, bs, j, i, next, rest)
+        }
+    }
+}
+
+/// The run of binders at `h`: their upper bounds, the innermost first, and what it is around (`sr.run_caps`).
+fn run_caps(f: usize, g: &[GNode], bs: &[u32], h: u32) -> (Vec<u32>, u32)
+    ensures { result ≡ sr.run_caps f g.now bs.now h }
+{
+    let i = h as usize;
+    if f == 0 || i >= g.len() {
+        return (bs.to_vec(), h);
+    }
+    if let GNode::All(_, _, u, body) = &g[i] {
+        let mut inner: Vec<u32> = Vec::new();
+        inner.push(*u);
+        inner.extend_from_slice(bs);
+        return run_caps(f - 1, g, &inner, *body);
+    }
+    (bs.to_vec(), h)
+}
+
+/// A closed type that may be an instance of `a`, try `(i, j)` (`sr.witness`).
+fn witness(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, i: usize, j: usize) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.witness ds.now g.now a i j store.old }
+{
+    let none: Vec<u32> = Vec::new();
+    let (bs, h) = run_caps(g.len(), g, &none, a);
+    match tuple_at(g, h) {
+        Some(xs) => {
+            let cs = wit_els(store, ds, g, &bs, i, j, Vec::new(), &xs)?;
+            put_a(&Put::Intern, store, Node::Tuple(cs))
+        }
+        None => wit_el(store, ds, g, &bs, i, h),
+    }
+}
+
+/// Try `(i, j)` at `a <: b`: `No` where `sub_closed` puts the witness below `a` and not below `b`, both in the store
+/// that this leaves (`sr.wit_ask`).
+fn wit_ask(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, i: usize, j: usize) -> Verdict
+    ensures { (result, store.new) ≡ sr.wit_ask ds.now g.now a b (sr.witness ds.now g.now a i j store.old) }
+{
+    let c = match witness(store, ds, g, a, i, j) {
+        Some(c) => c,
+        None => return Verdict::GaveUp,
+    };
+    sub_closed(store, ds, g, c, a);
+    match sub_closed(store, ds, g, c, b) {
+        Verdict::No => {
+            let n = store.len();
+            match sub_closed(store, ds, g, c, a) {
+                Verdict::Yes(_) => {
+                    if store.len() == n {
+                        Verdict::No
+                    } else {
+                        Verdict::GaveUp
+                    }
+                }
+                _ => Verdict::GaveUp,
+            }
+        }
+        _ => Verdict::GaveUp,
+    }
+}
+
+/// `a <: b` refuted by a closed instance of the open `a` (`sr.refute_inst`): `No` where one of six tries finds one,
+/// else `GaveUp`.
+fn refute_inst(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.refute_inst ds.now g.now a b store.old }
+{
+    match wit_ask(store, ds, g, a, b, 0, 0) {
+        Verdict::GaveUp => {}
+        v => return v,
+    }
+    match wit_ask(store, ds, g, a, b, 0, 1) {
+        Verdict::GaveUp => {}
+        v => return v,
+    }
+    match wit_ask(store, ds, g, a, b, 1, 0) {
+        Verdict::GaveUp => {}
+        v => return v,
+    }
+    match wit_ask(store, ds, g, a, b, 1, 1) {
+        Verdict::GaveUp => {}
+        v => return v,
+    }
+    match wit_ask(store, ds, g, a, b, 2, 2) {
+        Verdict::GaveUp => {}
+        v => return v,
+    }
+    wit_ask(store, ds, g, a, b, 3, 3)
+}
+
 // ---- An open tuple against a closed one, yes only (#3007)
 
-/// Whether each element pair is `Any` on the right, or closed on the left and below by `is_subtype`
+/// Whether `x`, under any binders, is an instance of a type name whose supertypes put it below the closed
+/// `y` (`sr.inst_up`).
+fn inst_up(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, y: u32) -> bool
+    ensures { result ≡ sr.inst_up store.now ds.now g.now x y }
+{
+    let yi = y as usize;
+    match head_name(g.len(), g, x) {
+        Some(w) => {
+            if yi >= store.len() {
+                return false;
+            }
+            app_under(ds, w, &store[yi])
+        }
+        None => false,
+    }
+}
+
+/// Whether each element pair is `Any` on the right, or closed on the left and below by `is_subtype`, or
+/// an instance of a type name below by its supertypes
 /// (`sr.pairs_up`).
 fn pairs_up(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], bs: &[u32]) -> bool
     requires { length xs.now ≡ length bs.now }
@@ -1640,7 +1845,7 @@ fn pairs_up(store: &[Node], ds: &[Decl], g: &[GNode], xs: &[u32], bs: &[u32]) ->
         i -= 1;
         let up = match closed_id(g, xs[i]) {
             Some(c) => is_subtype(store, ds, c, bs[i]),
-            None => false,
+            None => inst_up(store, ds, g, xs[i], bs[i]),
         };
         acc = (is_top(store, bs[i]) | up) & acc;
     }

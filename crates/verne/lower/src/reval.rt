@@ -1565,6 +1565,26 @@ fn caught_r(c: &RCtx, y: Exception) -> RCtx
     }
 }
 
+/// Where a `try` begins: its version, and how many bindings the current module has (`rv.began`).
+fn began_r<O, F>(s: &RState<O, F>) -> (u64, usize)
+    ensures { result ≡ rv.began s.now }
+{
+    (s.at, process::cur_count(&s.process))
+}
+
+/// Whether what handles a throw may run, in a `try` that began at `t`; then the state is back in the `try`'s world
+/// (`rv.resumed`, #3140).
+fn resumes_r<O, F>(t: (u64, usize), s: &mut RState<O, F>) -> bool
+    ensures { result ≡ eqb t.1 (prs.cur_count (rv.RState.process s.old.0)) }
+    ensures state { s.new ≡ cond result (record s.old.0 { at = t.0 }, s.old.1) s.old }
+{
+    let held = t.1 == process::cur_count(&s.process);
+    if held {
+        s.at = t.0;
+    }
+    held
+}
+
 /// After a `try`'s body gave `v`: the `else`'s value, if there is one, or `v` (`rv.else_r`).
 fn else_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, v: Value, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.else_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now v (reverse rev)) s.old result s.new }
@@ -1578,7 +1598,8 @@ fn else_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, v: Value, rev: Vec
 
 /// `try`'s body, its `catch` block and its `else`, if any (`rv.catch_r`, #1637): the body's value goes on to
 /// the `else`; a throw a program may catch (`eval_ir::catchable`, #2240) goes to the catch block, which
-/// handles it; anything else leaves as it came.
+/// handles it in the `try`'s world, or is refused after a new binding, as the machine refuses it (`resumes_r`);
+/// anything else leaves as it came.
 fn catch_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.catch_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
@@ -1595,12 +1616,17 @@ fn catch_body<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, body: Res, rev
 {
     let mut rest = rev;
     let Some(arm) = rest.pop() else { return unreachable_r() };
+    let began = began_r(s);
     match reval(host, f, c, body, s) {
         Flow::Val(v) => else_r(host, f, c, v, rest, s),
         Flow::Stop(Stop::Threw(y)) => {
             if eval::eval_ir::catchable(&y) {
-                let inner = caught_r(c, y);
-                reval(host, f, &inner, arm, s)
+                if resumes_r(began, s) {
+                    let inner = caught_r(c, y);
+                    reval(host, f, &inner, arm, s)
+                } else {
+                    Flow::Stop(Stop::Threw(Exception::Refused(1565)))
+                }
             } else {
                 Flow::Stop(Stop::Threw(y))
             }
@@ -1614,7 +1640,7 @@ fn catch_body<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, body: Res, rev
 
 /// `try` with a `finally` (`rv.finally_r`, #2091): the `try` part, then the block, then the way the `try`
 /// part ended, unless the block ends otherwise. After a throw a program may catch, the block runs handling
-/// it, and it is thrown again; a throw no program may catch, or running out of fuel, leaves at once.
+/// it (`resumes_r`), and it is thrown again; a throw no program may catch, or running out of fuel, leaves at once.
 fn finally_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
     ensures { e.Runs O-Binding.state F-Foreign.state (rv.finally_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now (reverse rev)) s.old result s.new }
 {
@@ -1624,13 +1650,18 @@ fn finally_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, 
     let mut rest = rev;
     let Some(inner) = rest.pop() else { return unreachable_r() };
     let Some(blk) = rest.pop() else { return unreachable_r() };
+    let began = began_r(s);
     match reval(host, f, c, inner, s) {
         Flow::Stop(Stop::Threw(y)) => {
             if eval::eval_ir::catchable(&y) {
-                let inner_c = caught_r(c, y.clone());
-                match reval(host, f, &inner_c, blk, s) {
-                    Flow::Val(_) => Flow::Stop(Stop::Threw(y)),
-                    other => other,
+                if resumes_r(began, s) {
+                    let inner_c = caught_r(c, y.clone());
+                    match reval(host, f, &inner_c, blk, s) {
+                        Flow::Val(_) => Flow::Stop(Stop::Threw(y)),
+                        other => other,
+                    }
+                } else {
+                    Flow::Stop(Stop::Threw(Exception::Refused(1565)))
                 }
             } else {
                 Flow::Stop(Stop::Threw(y))
