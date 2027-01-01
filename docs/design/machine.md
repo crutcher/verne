@@ -45,7 +45,7 @@ its frame back, and so its version: a `Suspended` keeps no world of its own.
 The tree evaluator's `State` holds the same handle, `at`, which a call reads as the machine's frame's
 (#2878, layer b); it defines nothing, so it stays at the start's version. Lowering's `reval` holds one
 too, `RState.at` (#2878, layer c): it starts at the newest version, as a run's first frame does, and keeps
-it, since `reval` defines nothing. A type called with no method bodies (`bare_m`, `bare_r`) reads the
+it, since `reval` defines nothing. A type called with no method bodies (`bare_m`) reads the
 handle, as dispatch does. Refine's `Agree` relates the machine's frame's handle to `reval`'s, and Front's
 `Matches` `reval`'s to the tree evaluator's. A read of Main's global reads the handle too (#2877,
 `EvalIr.read_global`): the binding's partition that covers it (`find_at`), the machine's at the frame's
