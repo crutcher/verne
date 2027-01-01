@@ -74,11 +74,13 @@ import { byCodePoint, findJulia, haveReferenceJulia, juliaCommand, referenceJuli
  * A generator, how to run it, and its outputs; `needs` is null, "julia" (the reference Julia), or a
  * reason it can't be rerun as a check. A keyed generator written in TypeScript names in `inputs` the files
  * it reads besides its own imports (its Julia script, a table), which its key hashes too, and in `facts` what it takes
- * from files that change more often than that does. `builds` is a Bazel target that must be built first. One that `grows`
+ * from files that change more often than that does. `builds` is a Bazel target that must be built first, and
+ * `first` the generators after this one whose outputs that build reads: after a merge these come from both sides and may
+ * not fit together, so they are made once from what there is, then again from what this one writes. One that `grows`
  * writes what Verne can do so far: its key says that its inputs are the same, not that a rerun would write the same, so
  * `--rerun-keyed` leaves it out and `renew.ts --grow` asks it again.
  */
-export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null; keyed?: boolean; inputs?: string[]; facts?: () => string; builds?: string; grows?: boolean };
+export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null; keyed?: boolean; inputs?: string[]; facts?: () => string; builds?: string; first?: string[]; grows?: boolean };
 
 /** The types that the crates' sources name, as prelude_methods.jl finds them there (its `VERNE_TYPES`). */
 function typeNames(): string {
@@ -202,6 +204,7 @@ export function generators(): Generator[] {
       needs: "julia",
       keyed: true,
       builds: `//${cratePath("lower")}/driver:lower_driver_unproved`,
+      first: ["tools/typescript/src/prelude.ts", "tools/julia/prelude_methods.jl", "tools/julia/apart_names.jl"],
       grows: true,
       inputs: [...handPinned, "tools/julia/base_statements.jl", "tools/julia/base_loops.jl"],
     },
@@ -555,27 +558,29 @@ export function fix(files: string[], keyedToo: boolean, amend: boolean, again: s
   const changed = new Set<string>();
   const stale: string[] = [];
   let bad = 0;
-  for (const g of gens) {
+  /** One generator's turn: false when it failed, which stops the rest. */
+  const turn = (g: Generator): boolean => {
     if (g.needs === "julia" && (!haveJulia || (g.keyed && julia === null))) {
       console.log(`${g.gen}: not rerun, since julia ${referenceJulia()} isn't on the path`);
       bad += 1;
-      continue;
+      return true;
     }
     if (g.keyed && !again.includes(g.gen) && readKeys().get(g.gen) === keyOf(g, julia!)) {
       console.log(`${g.gen}: current (by its key)`);
-      continue;
+      return true;
     }
     if (g.keyed && !keyedToo) {
       stale.push(g.gen);
-      continue;
+      return true;
     }
+    for (const f of g.first ?? []) if (!turn(generators().find((x) => x.gen === f)!)) return false;
     const saved = new Map(g.outputs.map((o) => [o, read(join(ROOT, o))]));
     const why = run(g, "pipe");
     if (why !== null) {
       for (const [o, data] of saved) if (data !== null) writeFileSync(join(ROOT, o), data);
       console.log(`${g.gen}: the generator failed (${why}): its outputs are left as they were, and those after it aren't run`);
       bad += 1;
-      break;
+      return false;
     }
     const differ = g.outputs.filter((o) => {
       const now = read(join(ROOT, o));
@@ -591,7 +596,9 @@ export function fix(files: string[], keyedToo: boolean, amend: boolean, again: s
       writeKeys(keys);
     }
     console.log(differ.length > 0 ? `${g.gen}: rewrote ${differ.join(", ")}` : `${g.gen}: ${g.keyed ? "rerun, and its output is the same" : "current"}`);
-  }
+    return true;
+  };
+  for (const g of gens) if (!turn(g)) break;
   if (stale.length > 0) {
     console.log(`a keyed generator's key is stale; rerun with --keyed, or: ${regenCommand(stale)}`);
     bad += 1;

@@ -162,3 +162,8 @@ test("each generator comes after those whose outputs it reads", () => {
     for (const f of g.inputs ?? []) expect([g.gen, f, (at.get(f) ?? -1) < i]).toEqual([g.gen, f, true]);
   });
 });
+
+test("what a build reads is made before it, by generators that are on the list", () => {
+  const gens = generators().map((g) => g.gen);
+  for (const g of generators()) for (const f of g.first ?? []) expect(gens.indexOf(f)).toBeGreaterThan(gens.indexOf(g.gen));
+});
