@@ -32,7 +32,7 @@ from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit, int as lit_int
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, tcorefn, is_intrinsic, is_kwd_mark
-from Rattle.lower.specs.Desugar use TNode, tn_name, tn_slot, tn_lit, tn_sym, tn_top, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
+from Rattle.lower.specs.Desugar use TNode, tn_name, tn_slot, tn_lit, tn_sym, tn_core, tn_top, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit, Vect
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, KwFinally, Dot, KwUsing, KwImport
@@ -437,10 +437,16 @@ new_node go c (r_lit (lit_int neg l) ∷ args) b = cond (not neg && ltb (IntLite
   (let r = values go c args b in new_ops r.0 r.1) (unsupported b)
 new_node go c other b = unsupported b
 
+-- A splat passes a Core callee by its global operand. In particular, apply_type
+-- need not have a first-class value for the evaluator to invoke it (#2787).
+abbrev pub splat_args : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → List LOperand × Build
+splat_args go c (r_core f ∷ xs) b = let r = values go c xs b in (l_global core f ∷ r.0, r.1)
+splat_args go c other b = values go c other b
+
 -- `Core._apply_iterate(f, a…)`, which desugar makes of a call or tuple with a splatted argument (#2084):
 -- the values, then the call with `Base.iterate` first, as JuliaLowering's.
 abbrev pub splat_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
-splat_node go c args b = let r = values go c args b in
+splat_node go c args b = let r = splat_args go c args b in
   call_of (l_global core (bytes "_apply_iterate")) (l_global base (bytes "iterate") ∷ r.0) r.1
 
 -- `Core.f(args…)` (#1235), a call that `desugar` makes (`where`'s `Core.TypeVar` and `Core.UnionAll`, and
@@ -1068,6 +1074,7 @@ curly_ops limit (tn_name x ∷ rest) st b = let h = main_read x b in curly_ops l
 curly_ops limit (tn_slot k ∷ rest) st b = let h = sig_read limit k b in curly_ops limit rest (st ++ (h.0 ∷ [])) h.1
 curly_ops limit (tn_lit l ∷ rest) st b = let h = literal l b in curly_ops limit rest (st ++ (h.0 ∷ [])) h.1
 curly_ops limit (tn_sym x ∷ rest) st b = curly_ops limit rest (st ++ (l_literal (symbol x) ∷ [])) b
+curly_ops limit (tn_core x ∷ rest) st b = curly_ops limit rest (st ++ (l_global core x ∷ [])) b
 curly_ops limit (tn_top x ∷ rest) st b = curly_ops limit rest (st ++ (l_global base x ∷ [])) b
 curly_ops limit (tn_apply n ∷ rest) st b =
   let keep = length st - (n + 1) in
@@ -1159,6 +1166,7 @@ picks xs k (tn_name x ∷ rest) =
 picks xs k (tn_slot i ∷ rest) = tn_slot i ∷ picks xs (sat_add k 1) rest
 picks xs k (tn_lit l ∷ rest) = tn_lit l ∷ picks xs (sat_add k 1) rest
 picks xs k (tn_sym x ∷ rest) = tn_sym x ∷ picks xs (sat_add k 1) rest
+picks xs k (tn_core x ∷ rest) = tn_core x ∷ picks xs (sat_add k 1) rest
 picks xs k (tn_top x ∷ rest) = tn_top x ∷ picks xs (sat_add k 1) rest
 picks xs k (tn_apply n ∷ rest) = tn_apply n ∷ picks xs (k - n) rest
 picks xs k (tn_call n ∷ rest) = tn_call n ∷ picks xs (k - n) rest
@@ -1362,12 +1370,23 @@ abbrev pub any_flag : List Bool → Bool
 any_flag [] = false
 any_flag (c ∷ cs) = c || any_flag cs
 
+-- A computed field type can call user code. Read the type that the declaration stored instead of
+-- computing it again for the constructor.
+abbrev pub ctor_type : List ℕ → ℕ → Option PType → Option PType
+ctor_type t i (some (tcurly ns)) = some (tcurly (tn_core (bytes "fieldtype") ∷ tn_name t ∷
+  tn_lit (lit_int false (record { value = i; base = 10; digits = 1 })) ∷ tn_call 2 ∷ []))
+ctor_type t i other = other
+
+abbrev pub ctor_types : List ℕ → ℕ → List (Option PType) → List (Option PType)
+ctor_types t i [] = []
+ctor_types t i (x ∷ xs) = ctor_type t i x ∷ ctor_types t (sat_add i 1) xs
+
 -- A struct's default constructors (#740), as `_defaultctors` defines them: `t(x::T…) = new(t, x…)`, and
 -- when a field's type isn't `Any`, the converting `t(x…)`. A struct with a constructor in its body has
 -- none (#1700).
 abbrev pub default_ctors : ℕ → List ℕ → List (List ℕ) → List (Option PType) → Build → Build
 default_ctors at t ns ts b1 =
-  let b2 = method_def [] t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
+  let b2 = method_def [] t at (bytes "#self#" ∷ ns) (ctor_types t 1 ts) (r_new t ns []) b1 in
   cond (any_flag (conv_flags ts)) (method_def [] t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2
 
 -- ---- A struct whose field types name it (#1008)

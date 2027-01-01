@@ -1,0 +1,27 @@
+# The type head starts the first tuple. Empty groups add no parameters (#2787).
+x = (Int, Float64)
+y = (Bool,)
+println(Union{x...})
+println(Tuple{x...})
+println(Union{Int, x...})
+println(Tuple{Int, x..., Bool, Char, y..., Int})
+println(Union{()...})
+println(Tuple{()...})
+println(Tuple{()..., x..., y..., ()...})
+println(Tuple{Union{x...}, y...})
+println(Union{Tuple{x...}, Tuple{y...}})
+println(Tuple{x...} === Tuple{Int, Float64})
+println(Type{y...})
+const Small = (Int8, Int16, Int32)
+const SignedBits = Union{Small..., Int64, Int128}
+println(Int32 <: SignedBits)
+println(UInt32 <: SignedBits)
+println(SignedBits)
+fields = ((:a, :b), Tuple{Int, Bool})
+println(NamedTuple{fields...})
+println(Tuple{y...}((true,)))
+# Declared and array types use the same operation.
+struct Box{T} end
+println(Box{y...} === Box{Bool})
+dims = (Int, 2)
+println(Array{dims...} === Matrix{Int})

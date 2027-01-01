@@ -54,7 +54,8 @@ pub data TNode : Type 0 where
   tn_slot : ℕ → TNode
   tn_lit : Lit → TNode
   tn_sym : List ℕ → TNode
-  -- A binding of Base inserted by lowering, such as getproperty.
+  -- A global inserted by lowering. Neither a static parameter nor a binding in Main can capture it.
+  tn_core : List ℕ → TNode
   tn_top : List ℕ → TNode
   tn_apply : ℕ → TNode
   tn_call : ℕ → TNode
@@ -582,6 +583,67 @@ unionalls (suc n) = tn_unionall ∷ unionalls n
 abbrev pub close_of : Head → ℕ → Option TNode
 close_of h n = cond (same_head h Curly) (some (tn_apply n)) (cond (same_head h Call) (some (tn_call n)) none)
 
+-- Whether an argument is splatted, `x...`.
+abbrev pub is_splat : Expr → Bool
+is_splat (e_app (e_head h sp) x) = same_head h Splat
+is_splat other = false
+
+abbrev pub any_splat : List Expr → Bool
+any_splat [] = false
+any_splat (x ∷ xs) = is_splat x || any_splat xs
+
+-- What a splatted argument splats.
+abbrev pub splatted : Expr → Expr
+splatted (e_app f x) = x
+splatted other = other
+
+-- Whether a spine's head is a tuple's.
+abbrev pub tuple_head : Expr → Bool
+tuple_head (e_head h sp) = same_head h Tuple
+tuple_head other = false
+
+-- Whether an expression is a tuple's, `(T,)`.
+abbrev pub is_tuple : Expr → Bool
+is_tuple e = tuple_head (spine e).0
+
+-- A literal tuple being splatted in a declared type. Its elements are ordinary computed types.
+abbrev pub sig_tuple : (Expr → Option (List TNode)) → List Expr → List TNode → Option (List TNode)
+sig_tuple f [] out = some out
+sig_tuple f (x ∷ xs) out = elim (f x) [
+  | none ↦ none
+  | some ns ↦ sig_tuple f xs (out ++ ns)
+]
+
+abbrev pub sig_group : (Expr → Option (List TNode)) → Expr → Option (List TNode)
+sig_group f e = cond (is_tuple e)
+  (let xs = (spine e).1 in elim (sig_tuple f xs (tn_core (bytes "tuple") ∷ [])) [
+    | none ↦ none
+    | some ns ↦ some (ns ++ (tn_call (length xs) ∷ []))
+  ]) (f e)
+
+-- Core._apply_iterate(Base.iterate, Core.apply_type, Core.tuple(c, ...), ...).
+-- Count the two fixed arguments and start the first tuple with the type constructor.
+abbrev pub sig_start : List ℕ → List TNode
+sig_start c = tn_core (bytes "_apply_iterate") ∷ tn_top (bytes "iterate") ∷
+  tn_core (bytes "apply_type") ∷ tn_core (bytes "tuple") ∷ tn_name c ∷ []
+
+-- Close an open run of ordinary parameters as one argument.
+abbrev pub sig_flush : List TNode → ℕ → ℕ → List TNode × ℕ
+sig_flush out run n = cond (eqb run 0) (out, n) (out ++ (tn_call run ∷ []), min (n + 1) 18446744073709551615)
+
+-- Each splat supplies one iterable. Only the final call expands them, after all reads.
+abbrev pub sig_groups : (Expr → Option (List TNode)) → List Expr → List TNode → ℕ → ℕ → Option (List TNode)
+sig_groups f [] out run n = let p = sig_flush out run n in some (p.0 ++ (tn_call p.1 ∷ []))
+sig_groups f (t ∷ ts) out run n = cond (is_splat t)
+  (let p = sig_flush out run n in elim (sig_group f (splatted t)) [
+    | none ↦ none
+    | some ns ↦ sig_groups f ts (p.0 ++ ns) 0 (min (p.1 + 1) 18446744073709551615)
+  ])
+  (let acc = cond (eqb run 0) (out ++ (tn_core (bytes "tuple") ∷ [])) out in elim (f t) [
+    | none ↦ none
+    | some ns ↦ sig_groups f ts (acc ++ ns) (min (run + 1) 18446744073709551615) n
+  ])
+
 -- A curly `c{T…}`'s nodes, its head any name (#2088; `Type{T}` #655, `Union{…}` and `Tuple{…}` #739 came
 -- first), or a call `c(x…)`'s: the name's, its parameters' nodes by `f`, then its close. Lowering reads the
 -- head and applies `Core.apply_type` or calls it as 1.14 does, so a head that takes no such parameters is
@@ -590,15 +652,17 @@ close_of h n = cond (same_head h Curly) (some (tn_apply n)) (cond (same_head h C
 -- the parameters, then a `Core.UnionAll` for each, the last innermost, as 1.14 lowers them. A call takes
 -- no bound.
 abbrev pub curly_shape : (Expr → Option (List TNode)) → Expr → List Expr → Option (List TNode)
-curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) = elim (close_of h (length ts)) [
-  | some k ↦ cond (same_head h Curly || eqb (n_bounds ts) 0)
-      (elim (curly_parts f 1 (n_bounds ts) 0 ts [] []) [
-        | some p ↦ some (p.0 ++ (tn_name c ∷ (p.1 ++ (k ∷ unionalls (n_bounds ts)))))
-        | none ↦ none
-      ])
-      none
-  | none ↦ none
-]
+curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) = cond (same_head h Curly && any_splat ts)
+  (cond (same c (bytes "Vararg")) none (sig_groups f ts (sig_start c) 1 2))
+  (elim (close_of h (length ts)) [
+    | some k ↦ cond (same_head h Curly || eqb (n_bounds ts) 0)
+        (elim (curly_parts f 1 (n_bounds ts) 0 ts [] []) [
+          | some p ↦ some (p.0 ++ (tn_name c ∷ (p.1 ++ (k ∷ unionalls (n_bounds ts)))))
+          | none ↦ none
+        ])
+        none
+    | none ↦ none
+  ])
 curly_shape f other args = none
 
 -- A type's nodes, head first (#1925), `d` levels deep at most: a name, a literal or a quoted symbol is
@@ -1846,14 +1910,6 @@ abbrev pub cb_args : (Expr → Core) → Expr → List Core
 cb_args d (e_app (e_head g sp) x) = cond (same_head g (HeadToken Subtype)) (d x ∷ []) (d x ∷ core_ref (bytes "Any") ∷ [])
 cb_args d other = []
 
--- A curly's parameters, after `ls` and `qs`: each bound's variable and `Core.TypeVar` arguments, the `k`th
--- next, and each parameter as `Core.apply_type` takes it, a bound's variable for a bound.
-abbrev pub cparams : (Expr → Core) → ℕ → List Expr → List (List ℕ × List Core) → List Core → List (List ℕ × List Core) × List Core
-cparams d k [] ls qs = (ls, qs)
-cparams d k (p ∷ ps) ls qs = cond (is_cbound p)
-  (cparams d (min (k + 1) 18446744073709551615) ps (ls ++ ((tv_name k, cb_args d p) ∷ [])) (qs ++ (ssa_ref (tv_name k) ∷ [])))
-  (cparams d k ps ls (qs ++ (d p ∷ [])))
-
 -- The bounds' variables around `body`, as Julia 1.14 lowers them: each bound to its `Core.TypeVar`, the
 -- first outermost, and the value `Core.UnionAll` of each around `body`, the last innermost.
 abbrev pub ssa1 : List ℕ × List Core → Core → Core
@@ -1863,13 +1919,6 @@ ssa1 x body = ssa_let x.0 (capply (head Call) (core_ref (bytes "TypeVar") ∷ qu
 abbrev pub ssa_wrap : List (List ℕ × List Core) → Core → Core
 ssa_wrap [] body = body
 ssa_wrap (x ∷ rest) body = ssa1 x (ssa_wrap rest body)
-
--- `H{P…}` (#740), with `<:X` and `>:X` among its parameters (#1235): each bound's `Core.TypeVar` first, in
--- order, then `H` and the parameters, a bound's variable for a bound, and `Core.UnionAll` around them.
--- With no bound, the curly of its parts.
-abbrev pub curly_of : (Expr → Core) → Head → List Expr → Core
-curly_of d h (c ∷ ps) = let r = cparams d 1 ps [] [] in ssa_wrap r.0 (capply (head h) (d c ∷ r.1))
-curly_of d h [] = head h
 
 -- `body where bounds` (#1235), in an expression: its bounds around the body. A bound Julia refuses isn't
 -- supported. (A method's `where` is its signature's, which `function_of` and `def_of` read.)
@@ -1953,20 +2002,6 @@ do_of d other = bad
 -- each run of plain arguments as one tuple and each splatted one's value, in order. Lowering adds
 -- `Base.iterate` (`core_call`). A keyword among the arguments isn't supported yet: Julia's is
 -- `Core.kwcall` splatted.
-
--- Whether an argument is splatted, `x...`.
-abbrev pub is_splat : Expr → Bool
-is_splat (e_app (e_head h sp) x) = same_head h Splat
-is_splat other = false
-
-abbrev pub any_splat : List Expr → Bool
-any_splat [] = false
-any_splat (x ∷ xs) = is_splat x || any_splat xs
-
--- What a splatted argument splats.
-abbrev pub splatted : Expr → Expr
-splatted (e_app f x) = x
-splatted other = other
 
 -- Whether an argument is a keyword's: `k = v`, or a `parameters` block.
 abbrev pub kw_arg : Expr → Bool
@@ -2300,15 +2335,6 @@ ccall_parts d nm cv rt ts va xs =
   (cond (ltb (length xs) (nfixed ts va)) (ffi_err 5)
   (cond (ltb (nfixed ts va) (length xs) && not (has_va va)) (ffi_err 6)
     (ccall_built d nm cv rt (nfixed ts va) va (length xs) (args_from d 1 (nfixed ts va) ts va xs ([], [], [], [], [])))))
-
--- Whether a spine's head is a tuple's.
-abbrev pub tuple_head : Expr → Bool
-tuple_head (e_head h sp) = same_head h Tuple
-tuple_head other = false
-
--- Whether an expression is a tuple's, `(T,)`.
-abbrev pub is_tuple : Expr → Bool
-is_tuple e = tuple_head (spine e).0
 
 -- The argument types' tuple, its spine's head `h` and the types `ts`.
 -- Not a tuple: error 2, or 3 when the return type is one, as if the two were swapped.
@@ -3745,6 +3771,25 @@ splat_cores acc run (p ∷ ps) = cond p.0 (splat_cores (app (close acc run) p.1)
 -- `Core._apply_iterate` of `f`, to take the arguments.
 abbrev pub apply_iter : Core → Core
 apply_iter f = app (app (head Call) (core_ref (bytes "_apply_iterate"))) f
+
+-- A curly's parameters (#1235, #2787). Keep each bound's variable and arguments, and
+-- mark the parameters that have to be expanded when the call runs.
+abbrev pub cparams : (Expr → Core) → ℕ → List Expr → List (List ℕ × List Core) → List (Bool × Core) → Bool
+  → List (List ℕ × List Core) × List (Bool × Core) × Bool
+cparams d k [] ls qs seen = (ls, qs, seen)
+cparams d k (p ∷ ps) ls qs seen = cond (is_cbound p)
+  (cparams d (min (k + 1) 18446744073709551615) ps (ls ++ ((tv_name k, cb_args d p) ∷ [])) (qs ++ ((false, ssa_ref (tv_name k)) ∷ [])) seen)
+  (cond (kw_arg p) (cparams d k ps ls (qs ++ ((false, bad) ∷ [])) seen)
+    (let s = is_splat p in cparams d k ps ls (qs ++ ((s, d (unsplat p)) ∷ [])) (seen || s)))
+
+-- JuliaLowering's expand_curly makes a call with the head first. Keep the ordinary
+-- curly when there is no splat. Otherwise start the first tuple with that head.
+abbrev pub curly_of : (Expr → Core) → Head → List Expr → Core
+curly_of d h (c ∷ ps) = let r = cparams d 1 ps [] [] false in ssa_wrap r.0
+  (cond r.2
+    (splat_cores (apply_iter (core_ref (bytes "apply_type"))) (grow none (d c)) r.1)
+    (capply (app (head h) (d c)) (map (λ p. p.1) r.1)))
+curly_of d h [] = head h
 
 -- The indices bound, then `v` to `#rhs`, then `Base.setindex!(a, #rhs, i…)` splatted; `#rhs` its value.
 abbrev pub splat_set : Core → List (Bool × Core) → Core → Core

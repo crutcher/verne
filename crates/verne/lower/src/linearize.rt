@@ -14,6 +14,8 @@ use syntax::tree::Head;
 
 use crate::scopes::Res;
 use ast::Lit;
+use nat::Nat;
+use syntax::literal::IntLiteral;
 use crate::{PType, TNode};
 
 ghost { from std.List use reverse };
@@ -753,6 +755,21 @@ fn new_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     new_ops(ops, b)
 }
 
+/// Leave a Core callee in the splatted call as a global operand (#2787).
+fn splat_args(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build, out: &mut Vec<LOperand>)
+    ensures { out.new ≡ out.old ++ (lw.splat_args (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.splat_args (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    if let Some(x) = rest.pop() {
+        match x {
+            Res::CoreRef(f) => out.push(LOperand::Global(Module::Core, f)),
+            other => out.push(cmp(n, c, other, b)),
+        }
+        values(n, c, rest, b, out);
+    }
+}
+
 /// `Core.f(args…)` (`lw.core_call`, #1235): the arguments' values, then the builtin's call, at top level an
 /// intrinsic by its path (#1648).
 fn core_call(n: u64, c: &Ctx, f: Vec<u8>, rev: Vec<Res>, b: &mut Build) -> LOperand
@@ -766,7 +783,7 @@ fn core_call(n: u64, c: &Ctx, f: Vec<u8>, rev: Vec<Res>, b: &mut Build) -> LOper
     if lexer::scan::same(&f, b"_apply_iterate") {
         let mut xs: Vec<LOperand> = Vec::new();
         xs.push(LOperand::Global(Module::Base, b"iterate".to_vec()));
-        values(n, c, rev, b, &mut xs);
+        splat_args(n, c, rev, b, &mut xs);
         return call_of(LOperand::Global(Module::Core, b"_apply_iterate".to_vec()), xs, b);
     }
     if !core_callable(&f) {
@@ -2267,6 +2284,7 @@ fn curly_op_from(limit: usize, st0: Vec<LOperand>, ns: &[TNode], b: &mut Build) 
             TNode::Name(y) => st.push(main_read(copy(y), b)),
             TNode::Lit(l) => st.push(literal(l, b)),
             TNode::Sym(y) => st.push(LOperand::Literal(Value::Symbol(Box::new(copy(y))))),
+            TNode::CoreRef(y) => st.push(LOperand::Global(Module::Core, copy(y))),
             TNode::TopRef(y) => st.push(LOperand::Global(Module::Base, copy(y))),
             TNode::Apply(n) => {
                 let keep = st.len().saturating_sub(n.saturating_add(1));
@@ -2619,6 +2637,7 @@ fn picks(xs: &[Vec<u8>], k: usize, ns: &[TNode]) -> Vec<TNode>
                 TNode::Slot(i) => (TNode::Slot(*i), k.saturating_add(1)),
                 TNode::Lit(_) => (crate::copy_node(t), k.saturating_add(1)),
                 TNode::Sym(_) => (crate::copy_node(t), k.saturating_add(1)),
+                TNode::CoreRef(_) => (crate::copy_node(t), k.saturating_add(1)),
                 TNode::TopRef(_) => (crate::copy_node(t), k.saturating_add(1)),
                 TNode::Apply(m) => (TNode::Apply(*m), k.saturating_sub(*m)),
                 TNode::Call(m) => (TNode::Call(*m), k.saturating_sub(*m)),
@@ -3340,6 +3359,34 @@ fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<PType>, m: bool, ns: Vec<Ve
     LOperand::Literal(Value::Nothing)
 }
 
+/// Read a computed type from the field so its calls run just once (`lw.ctor_type`).
+fn ctor_type(t: &[u8], i: u64, p: &Option<PType>) -> Option<PType>
+    ensures { result ≡ lw.ctor_type t.now i p.now }
+{
+    if let Some(PType::Curly(_)) = p {
+        let mut ns: Vec<TNode> = Vec::new();
+        ns.push(TNode::CoreRef(b"fieldtype".to_vec()));
+        ns.push(TNode::Name(copy(t)));
+        ns.push(TNode::Lit(Lit::Int(false, IntLiteral { value: Nat::from_u64(i), base: 10, digits: 1 })));
+        ns.push(TNode::Call(2));
+        return Some(PType::Curly(ns));
+    }
+    crate::copy_ptype(p)
+}
+
+/// The default constructor's parameter types, from field `i` onwards (`lw.ctor_types`).
+fn ctor_types(t: &[u8], i: u64, ts: &[Option<PType>]) -> Vec<Option<PType>>
+    ensures { result ≡ lw.ctor_types t.now i ts.now }
+{
+    let mut out: Vec<Option<PType>> = Vec::new();
+    let mut j = i;
+    for p in ts {
+        out.push(ctor_type(t, j, p));
+        j = j.saturating_add(1);
+    }
+    out
+}
+
 /// A struct's default constructors (`lw.default_ctors`, #740).
 fn default_ctors(at: usize, t: Vec<u8>, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, b: &mut Build)
     ensures { b.new ≡ lw.default_ctors at t ns ts b.old }
@@ -3347,7 +3394,7 @@ fn default_ctors(at: usize, t: Vec<u8>, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>
     let cs = conv_flags(&ts);
     let anys = any_types(ts.len());
     let body = Res::New(copy(&t), ir::copy_names(&ns), Vec::new());
-    method_def(&Vec::new(), copy(&t), at, self_and(&ns), ts, body, b);
+    method_def(&Vec::new(), copy(&t), at, self_and(&ns), ctor_types(&t, 1, &ts), body, b);
     if any_flag(&cs) {
         let body2 = Res::New(copy(&t), ir::copy_names(&ns), cs);
         method_def(&Vec::new(), t, at, self_and(&ns), anys, body2, b);
