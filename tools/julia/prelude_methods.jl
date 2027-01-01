@@ -73,6 +73,12 @@ agrees = [
     ("ntuple.jl", 89, "tuple.jl:676",
      "`reverse(t::NTuple{N})` is `ntuple(i -> t[end+1-i], Val(N))::typeof(t)`: t's items in reverse order, " *
      "as `revargs(t...)` builds them; every index is in bounds and the assertion holds, so neither throws"),
+    ("boot.jl", 1187, "the type's own conversion",
+     "`(::Type{T})(x::T) where {T<:Number}` is x itself; of the number types with constructors in the prelude, the built-in " *
+     "ones convert a value of their own to itself, and `Complex{T}` and `Rational{T}` convert each part so"),
+    # The conversions between the built-in number types are Verne's own (`construct`): the same values, rounded to even.
+    (("float.jl", l, "the built-in conversion", "each rounds to nearest, ties to even, as the built-in one does")
+     for l in (241, 265, 285, 307, 321, 338, 339, 341, 342, 343, 345, 346, 347))...,
 ]
 agreed = Set{Tuple{String, Int}}()
 function agrees_held(m::Method)
@@ -99,9 +105,15 @@ function walk(m::Module)
 end
 walk(Base)
 
-# Each type without parameters of which the prelude defines some constructors, and the others (#4424): a type's
-# value is named as it prints, and a program's own type of that name is its own callee (`own_callee`).
-ctors = Dict{DataType, Vector{Method}}()
+# Each type of which the prelude defines some constructors, and the others (#4424): a type's value is named as it
+# prints, up to its parameters (`uh.bare_type`), and a program's own type of that name is its own callee
+# (`own_callee`).
+ctors = Dict{Type, Vector{Method}}()
+# The constructors of a type with parameters, those of its instances too (`Complex{T}(x)`), and those of every type
+# of a kind that it is one of.
+# `Union{}`'s own is none of them.
+all_ctors(f) = [m for m in unique!([m.method for m in Base._methods_by_ftype(Tuple{Type{<:f}, Vararg{Any}}, -1, Base.get_world_counter())])
+                if Base.unwrap_unionall(m.sig).parameters[1] !== Type{Union{}}]
 # Whether `m` is a constructor of `f` itself, not one of every type of a kind (`(::Type{T})(x) where {T<:Real}`).
 function own_ctor(m, f)
     c = Base.unwrap_unionall(m.sig).parameters[1]
@@ -130,10 +142,10 @@ for m in mods, n in names(m; all = true)
         k = count(pinned, tms)
         0 < k < length(tms) || continue
         if f isa DataType && isempty(f.parameters)
-            ctors[f] = filter(m -> !pinned(m), tms)
+            ctors[f] = filter(m -> !pinned(m) && !agrees_held(m), tms)
         elseif any(m -> pinned(m) && Base.unwrap_unionall(Base.unwrap_unionall(m.sig).parameters[1]) isa Type &&
                         own_ctor(m, f), tms)
-            error("$f: the prelude holds $k of its $(length(tms)) constructors, which the table can't name")
+            ctors[f] = filter(m -> !pinned(m) && !agrees_held(m), all_ctors(f))
         end
         continue
     end
@@ -160,8 +172,8 @@ for (f, ms) in ctors
     push!(partial, string(f))
     push!(unheld, (unique([string(f), string(nameof(f))]), ms))
 end
-for (file, line, _, _) in agrees
-    (file, line) in agreed || error("agrees: no unheld method at $file:$line")
+let gone = ["$file:$line" for (file, line, _, _) in agrees if (file, line) ∉ agreed]
+    isempty(gone) || error("agrees: no unheld method at ", join(gone, ", "))
 end
 sort!(unique!(partial); by = codeunits)
 

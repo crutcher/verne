@@ -22,7 +22,7 @@ use crate::gshow::append_vars;
 use crate::gstore::{abstract_body, copy_arg, copy_args, copy_node, free_of, no_free, open_body, open_var, put_g, same_gargs, scoped, GArg, GNode};
 use crate::gunion::{closed_from, union_g};
 use crate::gnodes::closed_id;
-use crate::ghash::{is_wrapper, narrower};
+use crate::ghash::{args_vars, is_wrapper, narrower};
 use crate::instances::{copy_syms, fits};
 use crate::nodes::{is_any, is_bottom};
 use crate::normal::tuple_of;
@@ -1116,6 +1116,111 @@ fn own_wrapper(g: &[GNode], h: u32, w: u32) -> bool
     (TYPENAME_COUNT as u32 <= w) & none_below(g, w, h)
 }
 
+/// The first handle below `h` that is shaped as type name `w`'s wrapper, else `h` (`sgs.first_own h … 0 h`).
+fn first_own(g: &[GNode], w: u32, h: u32) -> u32
+    ensures { result ≡ sgs.first_own h g.now w 0 h }
+{
+    let mut j: u32 = 0;
+    while j < h {
+        if decl_run(g, w, j) {
+            return j;
+        }
+        j += 1;
+    }
+    h
+}
+
+/// Whether `h`, under `n` binders, is the rest of a run over type name `w` applied to the run's variables in
+/// order (`sgs.ordered`).
+fn ordered(f: usize, g: &[GNode], w: u32, n: u32, h: u32) -> bool
+    requires { n + f < 2 ^ 32 }
+    ensures { result ≡ sgs.ordered f g.now w n h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => ordered(f - 1, g, w, n + 1, *b),
+        GNode::App(v, xs) => (*v == w) & args_vars(g, n, xs),
+        _ => false,
+    }
+}
+
+/// Whether the closed upper bound `u` isn't below the closed `v` (`sgs.wide`).
+fn wide(store: &[Node], ds: &[Decl], g: &[GNode], u: u32, v: u32) -> bool
+    ensures { result ≡ sgs.wide store.now ds.now g.now u v }
+{
+    match closed_id(g, u) {
+        Some(a) => match closed_id(g, v) {
+            Some(c) => !is_subtype_fast(store, ds, a, c),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether `u` and `v` are one bound (`sgs.same_bound`).
+fn same_bound(g: &[GNode], u: u32, v: u32) -> bool
+    ensures { result ≡ sgs.same_bound g.now u v }
+{
+    if u == v {
+        return true;
+    }
+    match closed_id(g, u) {
+        Some(a) => match closed_id(g, v) {
+            Some(c) => a == c,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Runs `o` and `h` beside each other (`sgs.beside`): with `n`, `h` has a narrower binder; without, the same bounds.
+fn beside(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], n: bool, o: u32, h: u32) -> bool
+    ensures { result ≡ sgs.beside f store.now ds.now g.now n o h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = o as usize;
+    let j = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    if j >= g.len() {
+        return false;
+    }
+    if let GNode::All(_, l, u, b) = &g[i] {
+        if let GNode::All(_, m, v, c) = &g[j] {
+            if n {
+                return wide(store, ds, g, *u, *v) || beside(f - 1, store, ds, g, n, *b, *c);
+            }
+            return same_bound(g, *l, *m) && same_bound(g, *u, *v) && beside(f - 1, store, ds, g, n, *b, *c);
+        }
+    }
+    !n
+}
+
+/// Whether parameter `h`, over the declared type name `w`, has a binder narrower than `w`'s own (`n`), or the
+/// wrapper's bounds (`sgs.own_beside`).
+fn own_beside(store: &[Node], ds: &[Decl], g: &[GNode], n: bool, h: u32, w: u32) -> bool
+    requires { length g.now < 2 ^ 32 }
+    ensures { result ≡ sgs.own_beside store.now ds.now g.now n h w }
+{
+    if w < TYPENAME_COUNT as u32 {
+        return false;
+    }
+    let o = first_own(g, w, h);
+    if o >= h {
+        return false;
+    }
+    ordered(g.len(), g, w, 0, h) && ordered(g.len(), g, w, 0, o) && beside(g.len(), store, ds, g, n, o, h)
+}
+
 /// Whether parameter `h`, over type name `w`, is `w`'s wrapper itself (#2981), a declared type name's own
 /// wrapper (#1236), or has a binder narrower than its parameter, so that it isn't another spelling of the
 /// wrapper (`sgs.kept_app`).
@@ -1132,7 +1237,7 @@ fn wrap_body(store: &[Node], ds: &[Decl], g: &[GNode], h: u32, m: &GNode) -> boo
     ensures { result ≡ sgs.wrap_body store.now ds.now g.now h m.now }
 {
     match m {
-        GNode::App(w, xs) => any_fixed(g, xs) | kept_app(store, g, h, *w),
+        GNode::App(w, xs) => any_fixed(g, xs) || kept_app(store, g, h, *w) || own_beside(store, ds, g, true, h, *w) || own_beside(store, ds, g, false, h, *w),
         GNode::GUnion(xs) => union_safe(store, ds, g, xs),
         GNode::GTypeOf(_) => true,
         _ => tuple_node(store, m),
@@ -1183,9 +1288,9 @@ fn first_wrapper(store: &[Node], g: &[GNode], w: u32, h: u32) -> u32
 /// Parameter `h` with the wrapper rule's replacement (`sgs.canon`, #2981): where it is a type name's
 /// wrapper, the first node of the store that is, which a process's store holds before any other spelling
 /// (`process::start_g`), as Julia puts the type name's own wrapper in its place; else `h`.
-fn canon(store: &[Node], g: &[GNode], h: u32) -> u32
+fn canon(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> u32
     requires { length g.now < 2 ^ 32 }
-    ensures { result ≡ sgs.canon store.now g.now h }
+    ensures { result ≡ sgs.canon store.now ds.now g.now h }
 {
     let j = unwrap_at(g.len(), g, h) as usize;
     if j >= g.len() {
@@ -1196,6 +1301,8 @@ fn canon(store: &[Node], g: &[GNode], h: u32) -> u32
     };
     if is_wrapper(store, g, h, *w) {
         first_wrapper(store, g, *w, h)
+    } else if own_beside(store, ds, g, false, h, *w) {
+        first_own(g, *w, h)
     } else {
         h
     }
@@ -1209,7 +1316,7 @@ pub fn wrap_g(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Result<u32, S
         return Err(Settle::Declined);
     }
     if wrap_safe(store, ds, g, h) {
-        Ok(canon(store, g, h))
+        Ok(canon(store, ds, g, h))
     } else {
         Err(Settle::Declined)
     }

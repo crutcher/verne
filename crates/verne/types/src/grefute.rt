@@ -15,16 +15,16 @@ use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, pu
 use crate::gsets::leaf_lb;
 use crate::premises::sup_abstract;
 use crate::flags::decl_abstract;
-use crate::gsearch::{app_under, arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
-use crate::gbound::{evidence, object_in, split_run, type_var_at, var_at};
+use crate::gsearch::{type_top, app_under, arm_ok, is_top, search, search_at, search_open, slots, tuple_at, SEARCH_BUDGET};
+use crate::gbound::{evidence, object_in, split_run, type_of_param, type_var_at, var_at};
 use crate::gnodes::closed_id;
 use crate::gstore::scoped;
 use crate::gmatch::{ancestor_of, peel};
-use crate::gstore::GNode;
+use crate::gstore::{GArg, GNode};
 use crate::subtype::is_subtype;
 use crate::kinds::member_kinds;
 use crate::builtins::{NO_SUPER, TYPEOFBOTTOM};
-use crate::{find, nominal_le, same_list, Decl, Node};
+use crate::{find, nominal_le, same_list, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GRefute as sr };
 ghost { use Rattle.types.specs.GStore as sgst };
@@ -33,7 +33,7 @@ ghost { use Rattle.types.specs.Atoms as sa };
 ghost { use Rattle.types.specs.Order as so };
 ghost { from native.List use length, get_elem? };
 ghost { from Rattle.types.types use Nominal };
-ghost { from Rattle.facts.specs.Lemmas.Lists use every };
+ghost { from Rattle.facts.specs.Lemmas.Lists use every, some_by };
 
 /// The values of `h`'s run of binders under `sigma`, outermost first (`sr.upper_env`): each binder's
 /// upper bound closed under the values before it, interned. `None` where a bound doesn't close.
@@ -1247,12 +1247,22 @@ pub fn sub_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32)
     match search_open(store, ds, g, a, b) {
         Verdict::GaveUp => match refute(store, ds, g, a, b) {
             Verdict::GaveUp => match closed_id(g, a) {
-                Some(c) => split_tuple(store, ds, g, c, b),
+                Some(c) => if shape_out(store, ds, g, c, b) {
+                    Verdict::No
+                } else {
+                    match split_tuple(store, ds, g, c, b) {
+                        Verdict::GaveUp => refute_sample(store, ds, g, a, b),
+                        v => v,
+                    }
+                },
                 None => {
                     if split_open(store, ds, g, a, b) {
                         Verdict::Yes(Vec::new())
                     } else {
-                        refute_inst(store, ds, g, a, b)
+                        match refute_inst(store, ds, g, a, b) {
+                            Verdict::GaveUp => refute_sample(store, ds, g, a, b),
+                            v => v,
+                        }
                     }
                 }
             },
@@ -1393,12 +1403,12 @@ fn witness(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, i: usize, j:
     }
 }
 
-/// Try `(i, j)` at `a <: b`: `No` where `sub_closed` puts the witness below `a` and not below `b`, both in the store
+/// The guess `w` at `a <: b`: `No` where `sub_closed` puts the witness below `a` and not below `b`, both in the store
 /// that this leaves (`sr.wit_ask`).
-fn wit_ask(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, i: usize, j: usize) -> Verdict
-    ensures { (result, store.new) ≡ sr.wit_ask ds.now g.now a b (sr.witness ds.now g.now a i j store.old) }
+fn ask(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, w: Option<u32>) -> Verdict
+    ensures { (result, store.new) ≡ sr.wit_ask ds.now g.now a b (sgst.as_step w, store.old) }
 {
-    let c = match witness(store, ds, g, a, i, j) {
+    let c = match w {
         Some(c) => c,
         None => return Verdict::GaveUp,
     };
@@ -1419,6 +1429,14 @@ fn wit_ask(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, i: u
         }
         _ => Verdict::GaveUp,
     }
+}
+
+/// Try `(i, j)` at `a <: b` (`sr.witness`, then `sr.wit_ask`).
+fn wit_ask(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, i: usize, j: usize) -> Verdict
+    ensures { (result, store.new) ≡ sr.wit_ask ds.now g.now a b (sr.witness ds.now g.now a i j store.old) }
+{
+    let w = witness(store, ds, g, a, i, j);
+    ask(store, ds, g, a, b, w)
 }
 
 /// `a <: b` refuted by a closed instance of the open `a` (`sr.refute_inst`): `No` where one of six tries finds one,
@@ -1449,6 +1467,190 @@ fn refute_inst(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) 
     wit_ask(store, ds, g, a, b, 3, 3)
 }
 
+// ---- A sample call (#4424)
+
+/// Each of `xs` with `closed` (`map`).
+fn with_kind(closed: bool, xs: &[u32]) -> Vec<(bool, u32)>
+    ensures { result ≡ map (λ x. (closed, x)) xs.now }
+{
+    match xs.split_first() {
+        None => Vec::new(),
+        Some((x, rest)) => {
+            let mut out: Vec<(bool, u32)> = Vec::new();
+            out.push((closed, *x));
+            let more = with_kind(closed, rest);
+            out.extend_from_slice(&more);
+            out
+        }
+    }
+}
+
+/// The elements of a tuple at `h`: closed types (`true`) or open nodes (`sr.parts_at`).
+fn parts_at(store: &[Node], g: &[GNode], h: u32) -> Option<Vec<(bool, u32)>>
+    ensures { result ≡ sr.parts_at store.now g.now h }
+{
+    match closed_id(g, h) {
+        Some(c) => {
+            let i = c as usize;
+            if i >= store.len() {
+                return None;
+            }
+            match &store[i] {
+                Node::Tuple(xs) => Some(with_kind(true, xs)),
+                _ => None,
+            }
+        }
+        None => match tuple_at(g, h) {
+            Some(xs) => Some(with_kind(false, &xs)),
+            None => None,
+        },
+    }
+}
+
+/// What an element ranges over: a closed type (`true`) or a type name (`sr.range_of`).
+fn range_of(g: &[GNode], us: &[u32], x: (bool, u32)) -> Option<(bool, u32)>
+    ensures { result ≡ sr.range_of g.now us.now x }
+{
+    if x.0 {
+        return Some((true, x.1));
+    }
+    let y = capped(g, us, x.1);
+    match closed_id(g, y) {
+        Some(c) => Some((true, c)),
+        None => match head_name(g.len(), g, y) {
+            Some(w) => Some((false, w)),
+            None => None,
+        },
+    }
+}
+
+/// Whether declaration `d` is in the range `r` (`sr.in_range`).
+fn in_range(store: &[Node], ds: &[Decl], r: (bool, u32), d: u32) -> bool
+    ensures { result ≡ sr.in_range store.now ds.now r d }
+{
+    if !r.0 {
+        return !clear_of(ds, r.1, d);
+    }
+    let i = r.1 as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Any => true,
+        Node::Nominal(e) => nominal_le(ds, d, *e),
+        Node::Union(xs) => !all_lone_out(store, ds, d, xs),
+        _ => false,
+    }
+}
+
+/// Whether an instance of declaration `d` is none of the right's element `p` (`sr.part_miss`).
+fn part_miss(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], d: u32, p: (bool, u32)) -> bool
+    ensures { result ≡ sr.part_miss store.now ds.now g.now bs.now d p }
+{
+    if p.0 {
+        tag_out(store, ds, d, p.1)
+    } else {
+        miss(g.len(), store, ds, g, bs, d, None, p.1)
+    }
+}
+
+/// Whether declaration `d` has instances in the range `r`, with `t` ones that miss `p` (`sr.sample_cand`).
+fn sample_cand(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], t: bool, r: (bool, u32), p: (bool, u32), d: usize) -> bool
+    requires { length ds.now ≤ 4294967296 }
+    ensures { result ≡ sr.sample_cand store.now ds.now g.now bs.now t r p d }
+{
+    if d >= ds.len() {
+        return false;
+    }
+    if ds[d].flags % 2 == 1 {
+        return false;
+    }
+    if !in_range(store, ds, r, d as u32) {
+        return false;
+    }
+    if !t {
+        return true;
+    }
+    part_miss(store, ds, g, bs, d as u32, p)
+}
+
+/// The `i`th of them (from 0) among the last `f` declarations (`sr.sample_from`).
+fn sample_from(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], t: bool, r: (bool, u32), p: (bool, u32), i: usize) -> Option<usize>
+    requires { f ≤ length ds.now × length ds.now ≤ 4294967296 }
+    ensures { result ≡ sr.sample_from f store.now ds.now g.now bs.now t r p i }
+{
+    if f == 0 {
+        return None;
+    }
+    let k = f - 1;
+    let d = ds.len() - f;
+    if sample_cand(store, ds, g, bs, t, r, p, d) {
+        if i == 0 {
+            return Some(d);
+        }
+        return sample_from(k, store, ds, g, bs, t, r, p, i - 1);
+    }
+    sample_from(k, store, ds, g, bs, t, r, p, i)
+}
+
+/// An instance in the range `r`, or a closed range itself (`sr.sample_range`).
+fn sample_range(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], bs: &[u32], t: bool, i: usize, r: (bool, u32), p: (bool, u32)) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.sample_range ds.now g.now bs.now t i (Some r) p store.old }
+{
+    match sample_from(ds.len(), store, ds, g, bs, t, r, p, i) {
+        Some(d) => if d < 4294967296 { put_a(&Put::Intern, store, Node::Nominal(d as u32)) } else { None },
+        None => if r.0 { Some(r.1) } else { None },
+    }
+}
+
+/// One for each pair of elements, after `acc`, the `i`th and the `j`th by turns (`sr.sample_els`).
+fn sample_els(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], us: &[u32], bs: &[u32], t: bool, i: usize, j: usize, acc: Vec<u32>, xs: &[(bool, u32)], ps: &[(bool, u32)]) -> Option<Vec<u32>>
+    ensures { (sgst.as_step result, store.new) ≡ sr.sample_els ds.now g.now us.now bs.now t i j acc xs.now ps.now store.old }
+{
+    if let Some((x, more)) = xs.split_first() {
+        if let Some((p, rest)) = ps.split_first() {
+            let r = range_of(g, us, *x)?;
+            let c = sample_range(store, ds, g, bs, t, i, r, *p)?;
+            let mut next = acc;
+            next.push(c);
+            return sample_els(store, ds, g, us, bs, t, j, i, next, more, rest);
+        }
+    }
+    Some(acc)
+}
+
+/// A guess at a tuple below `a` and not below `b` (`sr.sample`).
+fn sample(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32, t: bool, i: usize, j: usize) -> Option<u32>
+    ensures { (sgst.as_step result, store.new) ≡ sr.sample ds.now g.now a b t i j store.old }
+{
+    let none: Vec<u32> = Vec::new();
+    let (bs, e) = run_end(g.len(), g, &none, b)?;
+    let (us, h) = run_caps(g.len(), g, &none, a);
+    let xs = parts_at(store, g, h)?;
+    let ps = parts_at(store, g, e)?;
+    let cs = sample_els(store, ds, g, &us, &bs, t, i, j, Vec::new(), &xs, &ps)?;
+    put_a(&Put::Intern, store, Node::Tuple(cs))
+}
+
+/// `a <: b` refuted by a sample call (`sr.refute_sample`, where nothing has answered): one whose elements miss `b`'s, or two
+/// that mix the first two instances of each.
+fn refute_sample(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.refute_sample ds.now g.now a b (GaveUp, store.old) }
+{
+    let c = sample(store, ds, g, a, b, true, 0, 0);
+    match ask(store, ds, g, a, b, c) {
+        Verdict::GaveUp => {}
+        v => return v,
+    }
+    let d = sample(store, ds, g, a, b, false, 0, 1);
+    match ask(store, ds, g, a, b, d) {
+        Verdict::GaveUp => {}
+        v => return v,
+    }
+    let e = sample(store, ds, g, a, b, false, 1, 0);
+    ask(store, ds, g, a, b, e)
+}
+
 // ---- An open tuple against a closed one, yes only (#3007)
 
 /// Whether `x`, under any binders, is an instance of a type name whose supertypes put it below the closed
@@ -1464,7 +1666,25 @@ fn inst_up(store: &[Node], ds: &[Decl], g: &[GNode], x: u32, y: u32) -> bool
             }
             app_under(ds, w, &store[yi])
         }
-        None => false,
+        None => head_type(g.len(), g, x) && type_top(store, ds, y),
+    }
+}
+
+/// Whether the type at `h` is a `Type{…}`, under any binders (`sr.head_type`).
+fn head_type(f: usize, g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sr.head_type f g.now h }
+{
+    let i = h as usize;
+    if f == 0 {
+        return false;
+    }
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, _, b) => head_type(f - 1, g, *b),
+        GNode::GTypeOf(_) => true,
+        _ => false,
     }
 }
 
@@ -1771,24 +1991,238 @@ fn binder_miss(store: &[Node], ds: &[Decl], g: &[GNode], t: u32, j: u32) -> bool
     }
 }
 
-/// Whether the argument `c` at the element `x`, a `Type{T}`, names a type that misses a bound of `T`
-/// (`sr.object_miss`).
-fn object_miss(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], c: u32, x: u32) -> bool
-    ensures { result ≡ sr.object_miss store.now ds.now g.now bs.now c x }
+// ---- One value of an argument, outside its element (#4424)
+
+/// One value of the closed `c`, by its declaration's number and the type that it is, where it is a type object
+/// (`sr.wit_in`).
+fn wit_in(store: &[Node], ds: &[Decl], c: u32) -> Option<(u32, Option<u32>)>
+    ensures { result ≡ sr.wit_in store.now ds.now c }
 {
-    match type_var_at(g, x) {
-        Some(i) => {
-            let j = i as usize;
+    let i = c as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Nominal(d) => {
+            if !kind_ok(ds, *d) {
+                return None;
+            }
+            if !crate::flags::is_kind(*d) & (*d != crate::builtins::ANYTYPE) {
+                return Some((*d, None));
+            }
+            match find(store, &Node::Any) {
+                Some(t) => if t < 4294967296 { Some((*d, Some(t as u32))) } else { None },
+                None => None,
+            }
+        }
+        Node::TypeEgal(k, x) => if kind_ok(ds, *k) { Some((*k, Some(*x))) } else { None },
+        Node::TypeOf(x) => match kind_pick(ds, &member_kinds(store, *x)) {
+            Some(k) => Some((k, Some(*x))),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `u` is a declaration that `k` isn't below (`sr.lone_out`).
+fn lone_out(store: &[Node], ds: &[Decl], k: u32, u: u32) -> bool
+    ensures { result ≡ sr.lone_out store.now ds.now k u }
+{
+    let i = u as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(e) => !nominal_le(ds, k, *e),
+        _ => false,
+    }
+}
+
+/// Whether each of `us` is one (`every` of `sr.lone_out`).
+fn all_lone_out(store: &[Node], ds: &[Decl], k: u32, us: &[u32]) -> bool
+    ensures { result ≡ every (sr.lone_out store.now ds.now k) us.now }
+{
+    match us.split_first() {
+        None => true,
+        Some((u, rest)) => lone_out(store, ds, k, *u) && all_lone_out(store, ds, k, rest),
+    }
+}
+
+/// Whether the closed `u`, a declaration or a union of them, has no value of declaration `k` (`sr.tag_out`).
+fn tag_out(store: &[Node], ds: &[Decl], k: u32, u: u32) -> bool
+    ensures { result ≡ sr.tag_out store.now ds.now k u }
+{
+    let i = u as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(e) => !nominal_le(ds, k, *e),
+        Node::Union(xs) => all_lone_out(store, ds, k, xs),
+        _ => false,
+    }
+}
+
+/// Whether the upper bound `u`, closed or an applied type name, has none (`sr.cap_out`).
+fn cap_out(store: &[Node], ds: &[Decl], g: &[GNode], k: u32, u: u32) -> bool
+    ensures { result ≡ sr.cap_out store.now ds.now g.now k u }
+{
+    match closed_id(g, u) {
+        Some(d) => tag_out(store, ds, k, d),
+        None => match head_name(g.len(), g, u) {
+            Some(w) => clear_of(ds, w, k),
+            None => false,
+        },
+    }
+}
+
+/// Whether the binder at `j` has such an upper bound (`sr.var_out`).
+fn var_out(store: &[Node], ds: &[Decl], g: &[GNode], k: u32, j: u32) -> bool
+    ensures { result ≡ sr.var_out store.now ds.now g.now k j }
+{
+    let i = j as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::All(_, _, u, _) => cap_out(store, ds, g, k, *u),
+        _ => false,
+    }
+}
+
+/// Whether a value of the closed `t` is none of the part `a` (`sr.type_out`'s last case).
+fn wit_miss(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], t: u32, a: u32) -> bool
+    ensures { result ≡ elim (sr.wit_in store.now ds.now t) [ | Some v ↦ sr.miss f store.now ds.now g.now bs.now v.0 v.1 a | None ↦ false ] }
+{
+    match wit_in(store, ds, t) {
+        Some(v) => miss(f, store, ds, g, bs, v.0, v.1, a),
+        None => false,
+    }
+}
+
+/// Whether no type with the values of the closed `t` is the part `a` (`sr.type_out`).
+fn type_out(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], t: u32, a: u32) -> bool
+    ensures { result ≡ sr.type_out (λ k o y. sr.miss f store.now ds.now g.now bs.now k o y) store.now ds.now g.now bs.now t a }
+{
+    let i = a as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(d) => {
+            if !is_subtype(store, ds, t, *d) {
+                return true;
+            }
+            inh(store.len(), store, ds, t) && !is_subtype(store, ds, *d, t)
+        }
+        GNode::BVar(v) => {
+            let j = *v as usize;
             if j >= bs.len() {
                 return false;
             }
-            match object_in(store, ds, c) {
-                Some(t) => binder_miss(store, ds, g, t, bs[j]),
-                None => false,
-            }
+            binder_miss(store, ds, g, t, bs[j])
         }
-        None => false,
+        GNode::App(w, _) => app_out(store, ds, *w, t) || wit_miss(f, store, ds, g, bs, t, a),
+        _ => wit_miss(f, store, ds, g, bs, t, a),
     }
+}
+
+/// Whether some parameter of an instance can't be the pattern's (`sr.args_out`).
+fn args_out(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], ps: &[Param], xs: &[GArg]) -> bool
+    ensures { result ≡ sr.args_out (λ t a. sr.type_out (λ k o y. sr.miss f store.now ds.now g.now bs.now k o y) store.now ds.now g.now bs.now t a) store.now ps.now xs.now }
+{
+    if let Some((p, more)) = ps.split_first() {
+        if let Some((x, rest)) = xs.split_first() {
+            if let GArg::GTy(a) = x {
+                if let Some(t) = type_of_param(store, p) {
+                    if type_out(f, store, ds, g, bs, t, *a) {
+                        return true;
+                    }
+                }
+            }
+            return args_out(f, store, ds, g, bs, more, rest);
+        }
+    }
+    false
+}
+
+/// Whether declaration `k` is below no instance of type name `w` with the parameters `xs` (`sr.inst_out`).
+fn inst_out(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], k: u32, w: u32, xs: &[GArg]) -> bool
+    ensures { result ≡ sr.inst_out (λ t a. sr.type_out (λ k2 o y. sr.miss f store.now ds.now g.now bs.now k2 o y) store.now ds.now g.now bs.now t a) store.now ds.now k w xs.now }
+{
+    if clear_of(ds, w, k) {
+        return true;
+    }
+    match ancestor_of(ds.len() + 1, ds, w, k) {
+        None => true,
+        Some(e) => {
+            if e >= ds.len() {
+                return false;
+            }
+            let up = ds[e].sup;
+            if up != NO_SUPER {
+                if !clear_of(ds, w, up) {
+                    return false;
+                }
+            }
+            args_out(f, store, ds, g, bs, &ds[e].params, xs)
+        }
+    }
+}
+
+/// Whether the value (`k`, `o`) is none of every member (`every` of `sr.miss`).
+fn all_miss(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], k: u32, o: Option<u32>, ys: &[u32]) -> bool
+    ensures { result ≡ every (λ y. sr.miss f store.now ds.now g.now bs.now k o y) ys.now }
+{
+    match ys.split_first() {
+        None => true,
+        Some((y, rest)) => miss(f, store, ds, g, bs, k, o, *y) && all_miss(f, store, ds, g, bs, k, o, rest),
+    }
+}
+
+/// Whether the value (`k`, `o`) is none of the part `y`, `bs` the binders around it, the innermost first
+/// (`sr.miss`).
+fn miss(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], k: u32, o: Option<u32>, y: u32) -> bool
+    ensures { result ≡ sr.miss f store.now ds.now g.now bs.now k o y }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = y as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let d = f - 1;
+    match &g[i] {
+        GNode::Closed(u) => tag_out(store, ds, k, *u),
+        GNode::BVar(v) => {
+            let j = *v as usize;
+            if j >= bs.len() {
+                return false;
+            }
+            var_out(store, ds, g, k, bs[j])
+        }
+        GNode::App(w, xs) => inst_out(d, store, ds, g, bs, k, *w, xs),
+        GNode::GTypeOf(a) => match o {
+            Some(t) => type_out(d, store, ds, g, bs, t, *a),
+            None => true,
+        },
+        GNode::GUnion(ys) => all_miss(d, store, ds, g, bs, k, o, ys),
+        GNode::All(_, _, _, b) => {
+            let mut inner: Vec<u32> = Vec::new();
+            inner.push(y);
+            inner.extend_from_slice(bs);
+            miss(d, store, ds, g, &inner, k, o, *b)
+        }
+        _ => false,
+    }
+}
+
+/// Whether one value of the argument's type `c` is none of the element `x` (`sr.value_miss`).
+fn value_miss(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], c: u32, x: u32) -> bool
+    ensures { result ≡ sr.value_miss store.now ds.now g.now bs.now c x }
+{
+    wit_miss(g.len(), store, ds, g, bs, c, x)
 }
 
 /// Whether some argument does so (`sr.objects_out`).
@@ -1797,7 +2231,7 @@ fn objects_out(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], cs: &[u32],
 {
     if let Some((c, more)) = cs.split_first() {
         if let Some((x, rest)) = xs.split_first() {
-            if object_miss(store, ds, g, bs, *c, *x) {
+            if value_miss(store, ds, g, bs, *c, *x) {
                 return true;
             }
             return objects_out(store, ds, g, bs, more, rest);
@@ -1806,14 +2240,210 @@ fn objects_out(store: &[Node], ds: &[Decl], g: &[GNode], bs: &[u32], cs: &[u32],
     false
 }
 
-/// Whether one of the closed tuple's elements `cs` does so in the signature `b` (`sr.named_shape`).
+/// The types that variable `k` has where the values of the closed `t` are the part `a`'s (`sr.type_pins`).
+fn type_pins(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], k: usize, t: u32, a: u32) -> Vec<u32>
+    ensures { result ≡ sr.type_pins (λ d o y. sr.pins f store.now ds.now g.now k d o y) store.now ds.now g.now k t a }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let i = a as usize;
+    if i >= g.len() {
+        return out;
+    }
+    match &g[i] {
+        GNode::BVar(v) => {
+            if *v as usize == k {
+                out.push(t);
+            }
+            out
+        }
+        GNode::Closed(_) => out,
+        _ => match wit_in(store, ds, t) {
+            Some(v) => pins(f, store, ds, g, k, v.0, v.1, a),
+            None => out,
+        },
+    }
+}
+
+/// Those of one parameter (`sr.arg_pins`).
+fn arg_pins(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], k: usize, p: &Param, x: &GArg) -> Vec<u32>
+    ensures { result ≡ sr.arg_pins (λ t a. sr.type_pins (λ d o y. sr.pins f store.now ds.now g.now k d o y) store.now ds.now g.now k t a) store.now p.now x.now }
+{
+    match x {
+        GArg::GTy(a) => match type_of_param(store, p) {
+            Some(t) => type_pins(f, store, ds, g, k, t, *a),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Those of every parameter (`sr.args_pins`).
+fn args_pins(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], k: usize, ps: &[Param], xs: &[GArg]) -> Vec<u32>
+    ensures { result ≡ sr.args_pins (λ t a. sr.type_pins (λ d o y. sr.pins f store.now ds.now g.now k d o y) store.now ds.now g.now k t a) store.now ps.now xs.now }
+{
+    if let Some((p, more)) = ps.split_first() {
+        if let Some((x, rest)) = xs.split_first() {
+            let mut out = arg_pins(f, store, ds, g, k, p, x);
+            let tail = args_pins(f, store, ds, g, k, more, rest);
+            out.extend_from_slice(&tail);
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// Those of an instance of type name `w` with the parameters `xs`, for a value of declaration `d` (`sr.inst_pins`).
+fn inst_pins(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], k: usize, d: u32, w: u32, xs: &[GArg]) -> Vec<u32>
+    ensures { result ≡ sr.inst_pins (λ t a. sr.type_pins (λ d2 o y. sr.pins f store.now ds.now g.now k d2 o y) store.now ds.now g.now k t a) store.now ds.now d w xs.now }
+{
+    match ancestor_of(ds.len() + 1, ds, w, d) {
+        None => Vec::new(),
+        Some(e) => {
+            if e >= ds.len() {
+                return Vec::new();
+            }
+            let up = ds[e].sup;
+            if up != NO_SUPER {
+                if !clear_of(ds, w, up) {
+                    return Vec::new();
+                }
+            }
+            args_pins(f, store, ds, g, k, &ds[e].params, xs)
+        }
+    }
+}
+
+/// The types that variable `k` has where the value (`d`, `o`) is one of the part `y` (`sr.pins`).
+fn pins(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], k: usize, d: u32, o: Option<u32>, y: u32) -> Vec<u32>
+    ensures { result ≡ sr.pins f store.now ds.now g.now k d o y }
+{
+    if f == 0 {
+        return Vec::new();
+    }
+    let i = y as usize;
+    if i >= g.len() {
+        return Vec::new();
+    }
+    match &g[i] {
+        GNode::App(w, xs) => inst_pins(f - 1, store, ds, g, k, d, *w, xs),
+        GNode::GTypeOf(a) => match o {
+            Some(t) => type_pins(f - 1, store, ds, g, k, t, *a),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Those of the argument `c` at the element `x` (`sr.value_pins`).
+fn value_pins(store: &[Node], ds: &[Decl], g: &[GNode], k: usize, c: u32, x: u32) -> Vec<u32>
+    ensures { result ≡ sr.value_pins store.now ds.now g.now k c x }
+{
+    match wit_in(store, ds, c) {
+        Some(v) => pins(g.len(), store, ds, g, k, v.0, v.1, x),
+        None => Vec::new(),
+    }
+}
+
+/// Those of every argument (`sr.all_pins`).
+fn all_pins(store: &[Node], ds: &[Decl], g: &[GNode], k: usize, cs: &[u32], xs: &[u32]) -> Vec<u32>
+    ensures { result ≡ sr.all_pins store.now ds.now g.now k cs.now xs.now }
+{
+    if let Some((c, more)) = cs.split_first() {
+        if let Some((x, rest)) = xs.split_first() {
+            let mut out = value_pins(store, ds, g, k, *c, *x);
+            let tail = all_pins(store, ds, g, k, more, rest);
+            out.extend_from_slice(&tail);
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// Whether the closed `t` and `d` have other values (`sr.differs`).
+fn differs(store: &[Node], ds: &[Decl], t: u32, d: u32) -> bool
+    ensures { result ≡ sr.differs store.now ds.now t d }
+{
+    if inh(store.len(), store, ds, d) && !is_subtype(store, ds, t, d) {
+        return true;
+    }
+    inh(store.len(), store, ds, t) && !is_subtype(store, ds, d, t)
+}
+
+/// Whether the closed `t` and one of `us` have other values.
+fn any_differs(store: &[Node], ds: &[Decl], t: u32, us: &[u32]) -> bool
+    ensures { result ≡ some_by (sr.differs store.now ds.now t) us.now }
+{
+    match us.split_first() {
+        None => false,
+        Some((u, rest)) => differs(store, ds, t, *u) || any_differs(store, ds, t, rest),
+    }
+}
+
+/// Whether the argument `c` can't be the element `x`, where variable `k` is `t` (`sr.clash`).
+fn clash(store: &[Node], ds: &[Decl], g: &[GNode], k: usize, t: u32, c: u32, x: u32) -> bool
+    ensures { result ≡ sr.clash store.now ds.now g.now k t c x }
+{
+    let us = value_pins(store, ds, g, k, c, x);
+    if any_differs(store, ds, t, &us) {
+        return true;
+    }
+    match var_at(g, x) {
+        Some(j) => if j as usize == k {
+            match wit_in(store, ds, c) {
+                Some(v) => tag_out(store, ds, v.0, t) && inh(store.len(), store, ds, t),
+                None => false,
+            }
+        } else {
+            false
+        },
+        None => false,
+    }
+}
+
+/// Whether some argument can't (`sr.clashes`).
+fn clashes(store: &[Node], ds: &[Decl], g: &[GNode], k: usize, t: u32, cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sr.clashes store.now ds.now g.now k t cs.now xs.now }
+{
+    if let Some((c, more)) = cs.split_first() {
+        if let Some((x, rest)) = xs.split_first() {
+            return clash(store, ds, g, k, t, *c, *x) || clashes(store, ds, g, k, t, more, rest);
+        }
+    }
+    false
+}
+
+/// Whether some argument can't be its element where variable `k` is one of `ts`.
+fn any_clashes(store: &[Node], ds: &[Decl], g: &[GNode], k: usize, ts: &[u32], cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ some_by (λ t. sr.clashes store.now ds.now g.now k t cs.now xs.now) ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((t, rest)) => clashes(store, ds, g, k, *t, cs, xs) || any_clashes(store, ds, g, k, rest, cs, xs),
+    }
+}
+
+/// Whether two arguments read one of the variables below `n` differently (`sr.pins_out`).
+fn pins_out(store: &[Node], ds: &[Decl], g: &[GNode], n: usize, cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sr.pins_out store.now ds.now g.now n cs.now xs.now }
+{
+    if n == 0 {
+        return false;
+    }
+    let ts = all_pins(store, ds, g, n - 1, cs, xs);
+    if any_clashes(store, ds, g, n - 1, &ts, cs, xs) {
+        return true;
+    }
+    pins_out(store, ds, g, n - 1, cs, xs)
+}
+
+/// Whether one of the closed tuple's elements `cs` does so in the signature `b`, or two together (`sr.named_shape`).
 fn named_shape(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], b: u32) -> bool
     ensures { result ≡ sr.named_shape store.now ds.now g.now cs.now b }
 {
     let none: Vec<u32> = Vec::new();
     match run_end(g.len(), g, &none, b) {
         Some((bs, h)) => match diag_slots(g, h, cs.len()) {
-            Some(xs) => objects_out(store, ds, g, &bs, cs, &xs),
+            Some(xs) => objects_out(store, ds, g, &bs, cs, &xs) || pins_out(store, ds, g, bs.len(), cs, &xs),
             None => false,
         },
         None => false,

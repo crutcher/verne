@@ -9,15 +9,15 @@
 //! that `k(x::Ptr)` asks), one after another. One no is enough for the call. A yes needs every answer to hold in
 //! the last store (`sure`) and the rest to hold under the values (`run_fits`).
 
-use crate::gmatch::peel;
+use crate::gmatch::{fresh, match_at, peel};
 use crate::gnodes::closed_id;
 use crate::grefute::{inh_list, object_of, same_tuple, sub_whole, tuple_in};
 use crate::gsearch::tuple_at;
-use crate::gsets::{check_find, diag_ok, reads_ok, Verdict};
+use crate::gsets::{check_find, diag_ok, found_at, reads_ok, tfree, Verdict};
 use crate::gstore::{scoped, GNode};
 use crate::kinds::member_kinds;
 use crate::subtype::{has, is_subtype};
-use crate::{Decl, Node, Param};
+use crate::{find, Decl, Node, Param};
 
 ghost { use Rattle.types.specs.GRefute as sr };
 ghost { from native.List use length };
@@ -120,17 +120,77 @@ fn arg_value(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], k
     }
 }
 
-/// The values of the `n` innermost variables, outermost first (`sr.arg_values`).
-fn arg_values(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], n: usize) -> Option<Vec<u32>>
-    ensures { result ≡ sr.arg_values store.now ds.now g.now cs.now xs.now n }
+/// The store's handle of a parameter that is a type (`sr.type_of_param`).
+pub(crate) fn type_of_param(store: &[Node], p: &Param) -> Option<u32>
+    ensures { result ≡ sr.type_of_param store.now p.now }
 {
-    if n == 0 {
+    match p {
+        Param::Ty(t) => if (*t as usize) < store.len() { Some(*t) } else { None },
+        Param::Declared(d) => match find(store, &Node::Nominal(*d)) {
+            Some(t) => if t < 4294967296 { Some(t as u32) } else { None },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type that variable `k` of `n` has where an argument is matched against its element alone (`sr.part_value`):
+/// `Type{P{T}}`, `P{T}` (#4424).
+fn part_value(store: &[Node], ds: &[Decl], g: &[GNode], n: usize, k: usize, cs: &[u32], xs: &[u32]) -> Option<u32>
+    ensures { result ≡ sr.part_value store.now ds.now g.now n k cs.now xs.now }
+{
+    if let Some((c, rest)) = cs.split_first() {
+        if let Some((x, more)) = xs.split_first() {
+            let mut pins: Vec<Option<Param>> = Vec::new();
+            let mut covs: Vec<Vec<u32>> = Vec::new();
+            fresh(n, &mut pins, &mut covs);
+            let ok = match_at(g.len(), store, ds, g, false, &Param::Ty(*c), *x, &mut pins, &mut covs);
+            if ok {
+                if k < pins.len() {
+                    if let Some(p) = &pins[k] {
+                        if let Some(t) = type_of_param(store, p) {
+                            return Some(t);
+                        }
+                    }
+                }
+            }
+            return part_value(store, ds, g, n, k, rest, more);
+        }
+    }
+    None
+}
+
+/// Variable `k`'s value to try: its argument's, or one read inside a part (`sr.env_value`).
+fn env_value(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], n: usize, k: usize) -> Option<u32>
+    ensures { result ≡ sr.env_value store.now ds.now g.now cs.now xs.now n k }
+{
+    match arg_value(store, ds, g, cs, xs, k) {
+        Some(t) => Some(t),
+        None => part_value(store, ds, g, n, k, cs, xs),
+    }
+}
+
+/// The type that variable `k` of `n` is, by `Type{T}` or by a part that it stands in (`sr.pin_value`).
+fn pin_value(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], n: usize, k: usize) -> Option<u32>
+    ensures { result ≡ sr.pin_value store.now ds.now g.now cs.now xs.now n k }
+{
+    match named_value(store, ds, g, k, cs, xs) {
+        Some(t) => Some(t),
+        None => part_value(store, ds, g, n, k, cs, xs),
+    }
+}
+
+/// The values of the `n` innermost variables, outermost first (`sr.arg_values`).
+fn arg_values(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], n: usize, left: usize) -> Option<Vec<u32>>
+    ensures { result ≡ sr.arg_values store.now ds.now g.now cs.now xs.now n left }
+{
+    if left == 0 {
         return Some(Vec::new());
     }
-    let k = n - 1;
-    match arg_value(store, ds, g, cs, xs, k) {
+    let k = left - 1;
+    match env_value(store, ds, g, cs, xs, n, k) {
         None => None,
-        Some(t) => match arg_values(store, ds, g, cs, xs, k) {
+        Some(t) => match arg_values(store, ds, g, cs, xs, n, k) {
             None => None,
             Some(rest) => {
                 let mut env: Vec<u32> = Vec::new();
@@ -249,10 +309,37 @@ fn asked(qs: &[(u32, u32)], t: u32, u: u32) -> bool
     }
 }
 
+/// The closed `c` against an element that names variables inside a part, closed under their values
+/// (`sr.under_fits`, #4424).
+fn under_fits(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], c: u32, x: u32) -> bool
+    ensures { result ≡ sr.under_fits store.old ds.now g.now sigma.now c x }
+    ensures { store.new ≡ store.old }
+{
+    let i = x as usize;
+    if i >= g.len() {
+        return false;
+    }
+    if let GNode::GTypeOf(a) = &g[i] {
+        if !tfree(g.len(), g, *a) {
+            return false;
+        }
+        return match found_at(g.len(), store, ds, g, sigma, *a) {
+            Some(t) => names(store, t, c),
+            None => false,
+        };
+    }
+    let none: Vec<u32> = Vec::new();
+    if !reads_ok(g.len(), g, &none, x) {
+        return false;
+    }
+    check_find(g.len(), store, ds, g, sigma, &none, c, x)
+}
+
 /// The closed `c` against element `x`, the variables' values `sigma`, `qs` the questions whose answer was yes
 /// (`sr.elem_fits`).
-fn elem_fits(store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], c: u32, x: u32) -> bool
-    ensures { result ≡ sr.elem_fits store.now ds.now g.now qs.now sigma.now c x }
+fn elem_fits(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], c: u32, x: u32) -> bool
+    ensures { result ≡ sr.elem_fits store.old ds.now g.now qs.now sigma.now c x }
+    ensures { store.new ≡ store.old }
 {
     if let Some(d) = closed_id(g, x) {
         return is_subtype(store, ds, c, d);
@@ -271,12 +358,16 @@ fn elem_fits(store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma:
         }
         return names(store, sigma[j], c);
     }
-    asked(qs, c, x)
+    if asked(qs, c, x) {
+        return true;
+    }
+    under_fits(store, ds, g, sigma, c, x)
 }
 
 /// Each of `cs` against its element (`sr.elems_fit`).
-fn elems_fit(store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], cs: &[u32], xs: &[u32]) -> bool
-    ensures { result ≡ sr.elems_fit store.now ds.now g.now qs.now sigma.now cs.now xs.now }
+fn elems_fit(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], cs: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sr.elems_fit store.old ds.now g.now qs.now sigma.now cs.now xs.now }
+    ensures { store.new ≡ store.old }
 {
     match cs.split_first() {
         None => xs.is_empty(),
@@ -306,8 +397,9 @@ fn bounds_fit(store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], l: u3
 
 /// The closed tuple of `cs` against `h`'s run of binders under `sigma`, with `env` as their values, outermost
 /// first (`sr.run_fits`).
-fn run_fits(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], env: &[u32], cs: &[u32], h: u32) -> bool
-    ensures { result ≡ sr.run_fits f store.now ds.now g.now qs.now sigma.now env.now cs.now h }
+fn run_fits(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], qs: &[(u32, u32)], sigma: &[u32], env: &[u32], cs: &[u32], h: u32) -> bool
+    ensures { result ≡ sr.run_fits f store.old ds.now g.now qs.now sigma.now env.now cs.now h }
+    ensures { store.new ≡ store.old }
 {
     if f == 0 {
         return false;
@@ -456,7 +548,7 @@ pub fn split_run(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32
     if !scoped(g, b, 0) {
         return Verdict::GaveUp;
     }
-    let env = match arg_values(store, ds, g, cs, &xs, ls.len()) {
+    let env = match arg_values(store, ds, g, cs, &xs, ls.len(), ls.len()) {
         Some(env) => env,
         None => Vec::new(),
     };
@@ -497,7 +589,7 @@ fn pins_from(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32], n
     ensures { out.new ≡ out.old ++ sr.pins_from store.now ds.now g.now cs.now xs.now n k }
 {
     if n > 0 {
-        out.push(match named_value(store, ds, g, k, cs, xs) {
+        out.push(match pin_value(store, ds, g, cs, xs, n + k, k) {
             Some(t) => Some(Param::Ty(t)),
             None => None,
         });
