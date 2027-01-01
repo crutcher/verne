@@ -266,6 +266,48 @@ function can use it, for `Int64`s from 0 on, once it is shown that the call reac
 ones there. So far that is shown for the file above. `reduced` takes the theorem as one step, and `addfrac` and `mulfrac` take the
 one about `reduced` as one step.
 
+## Binary search, and its repair
+
+```julia
+function search(v, x)
+    lo = 1
+    hi = length(v)
+    while lo <= hi
+        mid = (lo + hi) ÷ 2
+        y = v[mid]
+        y == x && return mid
+        if y < x
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return 0
+end
+```
+
+`search2` is the same function, but with `mid = lo + (hi - lo) ÷ 2`. That is the well-known repair: `lo + hi` can be too large for an
+`Int64`, and for `1 <= lo <= hi`, as it is here, `lo + (hi - lo) ÷ 2` can't.
+
+> **Proved:** if the range `a:z` has fewer than 2^62 elements, `search(a:z, x)` is the position of `x` in it, or 0 if `x` isn't there,
+> for `x`, `a` and `z` from 0 on. 2529 steps are always enough.
+>
+> **Proved:** `search(1:4611686018427387904, 4611686018427387904)`, with 2^62 elements, throws a `BoundsError` for the index
+> -4611686018427387904.
+>
+> **Proved:** `search2(a:z, x)` is right in the same sense if `a:z` has at most 2^63 - 2 elements. 2761 steps are always enough.
+>
+> **Proved:** `search2(0:9223372036854775806, 9223372036854775807)`, with 2^63 - 1 elements, throws a `BoundsError` for the index
+> -9223372036854775808.
+
+So both limits are exact: one element more, and there is a search that fails. The repair leaves the other sum, `mid + 1`. If `x` is above
+everything in a range with 2^63 - 1 elements, the last `mid` is 2^63 - 1, `mid + 1` wraps to -2^63, and the loop goes on from there.
+The answer should have been 0. Other searches in ranges of that length can be right: in Julia,
+`search2(0:9223372036854775806, 9223372036854775806)` is 9223372036854775807, the position of the last element.
+
+These are ranges because a range takes no memory, whatever its length. An empty range counts too, such as `5:4`. Nothing is proved about
+ranges with a negative end, such as `-4:4` or `0:-1`, or about a `Vector`.
+
 ## Two programs without a loop
 
 ```julia
@@ -295,7 +337,8 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 
 - The proof is about the program's **text**. The checker reads the text, turns it into Julia's lowered code and follows that code
   as Verne runs it. Verne is a Julia whose own behaviour is written down precisely and proved.
-- Each proof also says that the call prints nothing and leaves the global variables and every array and object as they were.
+- Each proof about a result also says that the call prints nothing and leaves the global variables and
+  every array and object as they were.
 - It is a statement about Verne. That Julia does the same is something we *tested*, on the examples on this page.
 - The guarantee includes that the call ends, if it is given enough steps. How many are enough is part of the statement. A function
   that is called may take as many steps as its caller has left, and they aren't taken from the caller. So these numbers, and the limit
@@ -321,12 +364,14 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 | `reversenumber` | [`Reverse`](../../crates/verne/prelude_laws/lemmas/Reverse.antt) | 228 | `>`, `*`, `%`, `+`, `÷` |
 | `introot` | [`Root`](../../crates/verne/prelude_laws/lemmas/Root.antt) | 263 | `<`, `-`, `>`, `+`, `÷`, `*`, `<=` |
 | `mygcd`, `mylcm`, `totient` | [`Gcds`](../../crates/verne/prelude_laws/lemmas/Gcds.antt) | 541 | `!=`, `==`, `!`, `%`, `*`, `÷`, `<=`, `+` |
+| `search` | [`Search`](../../crates/verne/prelude_laws/lemmas/Search.antt) | 348 | `length`, `v[i]`, `<=`, `<`, `==`, `+`, `-`, `÷` |
+| `search2` | [`Searches`](../../crates/verne/prelude_laws/lemmas/Searches.antt) | 321 | `length`, `v[i]`, `<=`, `<`, `==`, `+`, `-`, `÷` |
 | `addfrac`, `mulfrac` | [`Fractions`](../../crates/verne/prelude_laws/lemmas/Fractions.antt) | 375 | `!=`, `==`, `!`, `%`, `÷`, `*`, `+` |
 | `myclamp` | [`Clamp`](../../crates/verne/prelude_laws/lemmas/Clamp.antt) | 121 | `<`, `>` |
 | `sort3` | [`Sort3`](../../crates/verne/prelude_laws/lemmas/Sort3.antt) | 141 | `>` |
 
-`>` and `!=` are run from Base's own source, where they are `y < x` and `!(x == y)`. The other operators on whole numbers, and `!`, are Verne's own
-built-in ones. The three prime programs share 203 lines about divisors ([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)), and
-`luhn` and `reversenumber` share 196 about digits ([`Digits`](../../crates/verne/prelude_laws/lemmas/Digits.antt)). The theorem about the
+`>` and `!=` are run from Base's own source, where they are `y < x` and `!(x == y)`. The other operators on whole numbers, `!`,
+and a range's `length` and `v[i]` are Verne's own built-in ones. The three prime programs share 203 lines about divisors
+([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)), and `luhn` and `reversenumber` share 196 about digits ([`Digits`](../../crates/verne/prelude_laws/lemmas/Digits.antt)). The theorem about the
 body of `mygcd` is in [`Euclid`](../../crates/verne/prelude_laws/lemmas/Euclid.antt), 201 lines. Each file is checked in one to five
 seconds, once the files that it builds on have been.
