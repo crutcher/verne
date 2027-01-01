@@ -16,11 +16,12 @@ from std.Path use refl, sym, subst, ap, ◌≡◌, ◌∙◌
 from native.List use length
 from Rattle.base.specs use Value, nothing, ok
 from Rattle.ir.specs use global, ssa, main, call, ret
-from Rattle.xir.specs use embed
+from Rattle.xir.specs use XStmt, julia, embed
 from Rattle.eval.specs.Process use Process, Event, Cell
 from Rattle.eval.specs.Code use Code
 from Rattle.eval.specs.Store use bodies_of, heap_of, globals_of
 from Rattle.eval.specs.EvalIr use Machine, Frame, Answers, Result, finished
+from Rattle.eval.specs.Lemmas.Terminates use callee
 from Rattle.eval.specs.Lemmas.Trace use run_from_with-quiet
 from Rattle.eval.specs.Terminates use run_body, at_limit, larger
 from Rattle.lower.specs.BaseSource use base_process
@@ -52,6 +53,9 @@ after_program = from base_process
 
 -- ---- A call of a program's function
 
+abbrev pub the_call : List ℕ → List Value → XStmt
+the_call f vs = julia (call (global main f ∷ fs.slots_from 2 vs))
+
 -- The body of `g(a, b, …) = f(a, b, …)`, for Main's `f`.
 abbrev pub caller : List ℕ → List Value → Code
 caller f vs = embed (record {
@@ -72,7 +76,7 @@ value (dr.place f i t) = none
 value (dr.over w t) = some w
 abbrev pub state : {S : Type 0} → dr.Out (Machine × S) → Machine × S → Machine × S
 state dr.lost z = z
-state (dr.place f i t) z = z
+state (dr.place f i t) z = t
 state (dr.over w t) z = t
 
 -- Where a script has to leave it: at its end, with `v`, and everything else as it was. It speaks of `state o` and doesn't split on
@@ -90,20 +94,88 @@ ended fa p d c v m σ (dr.over w t) r h q =
   let e : w ≡ v = ap (λ o. elim o [ | none ↦ w | some y ↦ y ]) h.0 in
   subst (fs.Ends v m σ []) (sym q) (ap (λ y. finished (ok y)) e, h.1, h.2, h.3, h.4, h.5)
 
+-- One run at the limits `d` and `e`, with an empty trace, is enough.
+abbrev pub Exact : Process → List ℕ → ℕ → ℕ → List Value → Value → Type 1
+Exact p f d e vs v = (S : Type 0) (fa : Answers S) (σ : S) (hp : List Cell)
+  → fs.Ends v (fs.called_on vs (fs.after p [] hp)) σ [] (run_call fa p f d e vs (fs.called_on vs (fs.after p [] hp), σ))
+
+pub gives : (p : Process) (f : List ℕ) (d e : ℕ) (vs : List Value) (v : Value) → Exact p f d e vs v → Gives p f d e vs v
+gives p f d e vs v x S fa σ tr hp d2 e2 dl el =
+  let bs = bodies_of p in
+  let c = caller f vs in
+  let m = fs.called_on vs (fs.after p tr hp) in
+  let y = x S fa σ hp in
+  let quiet = run_from_with-quiet fa bs d c e 1 (m, σ) in
+  let same = larger fa bs d d2 e e2 dl el c (m, σ) (ap (λ r. at_limit r.0) quiet ∙ ap at_limit y.0) in
+  subst (fs.Ends v m σ tr) (sym quiet ∙ same) (y.0, y.1, ap (λ t. tr ++ t) y.2 ∙ append-nil tr, y.3, y.4, y.5)
+
 pub by_script : (p : Process) (f : List ℕ) (d e : ℕ) (vs : List Value) (v : Value) (s : dr.Script)
   → ((S : Type 0) (fa : Answers S) (σ : S) (hp : List Cell) → let m = fs.called_on vs (fs.after p [] hp) in
       let x = dr.drive fa (bodies_of p) s d (caller f vs) e 1 (m, σ) in x.0 × Ends_so v m σ x.1)
   → Gives p f d e vs v
-by_script p f d e vs v s h S fa σ tr hp d2 e2 dl el =
+by_script p f d e vs v s h = gives p f d e vs v (λ S fa σ hp.
   let bs = bodies_of p in
   let c = caller f vs in
-  let m0 = fs.called_on vs (fs.after p [] hp) in
-  let m = fs.called_on vs (fs.after p tr hp) in
+  let m = fs.called_on vs (fs.after p [] hp) in
   let g = h S fa σ hp in
-  let y = ended fa p d c v m0 σ (dr.drive fa bs s d c e 1 (m0, σ)).1 (run_call fa p f d e vs (m0, σ)) g.1 (dr.drives fa bs s d c e 1 (m0, σ) g.0) in
-  let quiet = run_from_with-quiet fa bs d c e 1 (m, σ) in
-  let same = larger fa bs d d2 e e2 dl el c (m, σ) (ap (λ r. at_limit r.0) quiet ∙ ap at_limit y.0) in
-  subst (fs.Ends v m σ tr) (sym quiet ∙ same) (y.0, y.1, ap (λ t. tr ++ t) y.2 ∙ append-nil tr, y.3, y.4, y.5)
+  ended fa p d c v m σ (dr.drive fa bs s d c e 1 (m, σ)).1 (run_call fa p f d e vs (m, σ)) g.1 (dr.drives fa bs s d c e 1 (m, σ) g.0))
+
+-- ---- A body that no script runs whole, as one with a loop
+--
+-- `by_body`: enough is that the body, run by itself from where the call enters it, ends with `v` and leaves the trace, the heap and
+-- the globals alone. `Enters` is what is left of the call for the checker to compute.
+
+-- The body that the call enters, and its start.
+abbrev pub inside : {S : Type 0} → Answers S → Process → List ℕ → List Value → List Cell → S → Code × (Machine × S)
+inside {S = S} fa p f vs hp σ = let t : Machine × S = (fs.called_on vs (fs.after p [] hp), σ) in
+  elim (callee fa (bodies_of p) (caller f vs) 1 (the_call f vs) t) [ | none ↦ (caller f vs, t) | some c ↦ c ]
+
+-- The caller, once its call has ended with `v` in the machine `u`.
+abbrev pub back_with : {S : Type 0} → Answers S → Process → List ℕ → ℕ → ℕ → List Value → Value → List Cell → S → Machine → Type 0 × dr.Out (Machine × S)
+back_with fa p f d e vs v hp σ u = let bs = bodies_of p in let c = caller f vs in
+  dr.back fa bs (dr.drive fa bs (dr.go 1 dr.here) (suc d) c) c 1 (the_call f vs) e (fs.called_on vs (fs.after p [] hp), σ) (Unit {0}, dr.over v (u, σ))
+
+abbrev pub Enters : Process → List ℕ → ℕ → ℕ → List Value → Value → Type 1
+Enters p f d e vs v = (S : Type 0) (fa : Answers S) (σ : S) (hp : List Cell) → let m = fs.called_on vs (fs.after p [] hp) in
+  (callee fa (bodies_of p) (caller f vs) 1 (the_call f vs) (m, σ) ≡ some (inside fa p f vs hp σ))
+    × ((mx : Machine) → let x = back_with fa p f d (suc e) vs v hp σ (fs.quietly mx []) in
+      x.0 × Ends_so v (record m { process = Machine.process mx }) σ x.1)
+
+pub by_body : (p : Process) (f : List ℕ) (d e : ℕ) (vs : List Value) (v : Value) → Enters p f d e vs v
+  → ((S : Type 0) (fa : Answers S) (σ : S) (hp : List Cell) → let c = inside fa p f vs hp σ in
+      fs.Ended_with v (fs.after p [] hp) σ (run_body fa (bodies_of p) d (suc e) c.0 c.1))
+  → Gives p f (suc d) (suc (suc e)) vs v
+by_body p f d e vs v en body = gives p f (suc d) (suc (suc e)) vs v (λ S fa σ hp.
+  let bs = bodies_of p in
+  let c = caller f vs in
+  let m = fs.called_on vs (fs.after p [] hp) in
+  let b = inside fa p f vs hp σ in
+  let r = run_body fa bs d (suc e) b.0 b.1 in
+  let q = en S fa σ hp in
+  let h = body S fa σ hp in
+  let u = fs.quietly r.1.0 [] in
+  let made : Result → List Event → S → Result × (Machine × S) = λ o tr s. (o, (fs.quietly r.1.0 tr, s)) in
+  let is : r ≡ (finished (ok v), (u, σ)) = ap (λ o. made o (Process.trace (Machine.process r.1.0)) r.1.1) h.0
+    ∙ ap (λ tr. made (finished (ok v)) tr r.1.1) h.2 ∙ ap (λ s. made (finished (ok v)) [] s) h.1 in
+  let k = dr.drive fa bs (dr.go 1 dr.here) (suc d) c in
+  let x = q.1 r.1.0 in
+  let y = ended fa p (suc d) c v (record m { process = Machine.process r.1.0 }) σ (back_with fa p f d (suc e) vs v hp σ u).1
+    (run_call fa p f (suc d) (suc (suc e)) vs (m, σ)) x.1
+    (dr.back-right fa bs d c k (dr.drives fa bs (dr.go 1 dr.here) (suc d) c) (suc e) 1 (m, σ) (the_call f vs) refl b q.0 (Unit {0}, dr.over v (u, σ)) (λ z. is) x.0) in
+  (y.0, y.1, y.2, y.3 ∙ h.3, y.4 ∙ h.4, y.5))
+
+-- Where a script has to leave a body: at its end, with `v`, the trace empty, the heap and the globals as they were.
+abbrev pub Leaves : {S : Type 0} → Value → Process → S → Machine × S → dr.Out (Machine × S) → Type 0
+Leaves v p σ z o = let u = state o z in (value o ≡ some v) × (u.1 ≡ σ) × (Process.trace (Machine.process u.0) ≡ [])
+  × (heap_of (Machine.process u.0) ≡ heap_of p) × (globals_of (Machine.process u.0) ≡ globals_of p)
+
+pub body-ended : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (d : ℕ) (c : Code) (v : Value) (p : Process) (σ : S) (z : Machine × S)
+  (o : dr.Out (Machine × S)) (r : Result × (Machine × S)) → Leaves v p σ z o → dr.Is fa bs d c o r → fs.Ended_with v p σ r
+body-ended fa bs d c v p σ z dr.lost r h q = absurd q
+body-ended fa bs d c v p σ z (dr.place f i t) r h q = absurd (grind only (h.0))
+body-ended fa bs d c v p σ z (dr.over w t) r h q =
+  let e : w ≡ v = ap (λ o. elim o [ | none ↦ w | some y ↦ y ]) h.0 in
+  subst (fs.Ended_with v p σ) (sym q) (ap (λ y. finished (ok y)) e, h.1, h.2, h.3, h.4)
 
 -- ---- From the process as a value to the one that programs start from
 

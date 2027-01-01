@@ -8,29 +8,35 @@
 --
 -- A script that doesn't fit the code asks for `⊥`, so a wrong one proves nothing.
 from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb
 from std.Bool use Bool, true, false, cond
-from std.List use List
+from std.List use List, [], ◌∷◌
 
 from std.Option use Option, some, none
 from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
-from Rattle.base.specs use Value, Exception, bool, ok
+from Rattle.base.specs use Value, Exception, Outcome, bool, ok, unsupported
 from Rattle.facts.specs.Lemmas.State use done, stop, bind_split
-from Rattle.eval.specs.Monad use Step, bind
+from Rattle.eval.specs.Monad use Step, bind, traverse
 from Rattle.eval.specs.Code use Code
 from Rattle.eval.specs.EvalIr use Machine, Answers, Result, Control, next, jump, returned, finished, out_of_fuel, read,
-    stmt_at, step_with, step_result, caught, run_from_with, runner, told_m, plain_m, quiet_m, branch, run_control
+    stmt_at, step_with, step_result, caught, run_from_with, runner, told_m, plain_m, quiet_m, branch, run_control, by_name, callee_m,
+    Dest, to_ssa, to_place, on_called, read_m, s_call_with, invoke, hidden, settled, Called, ready
+from Rattle.eval.specs.Builtins use op_of, builtin_of, fill
 from Rattle.eval.specs.Lemmas.Terminates use callee, step-one, answered_by
-from Rattle.ir.specs use Operand, gotoifnot
+from Rattle.ir.specs use Operand, gotoifnot, call, assign, rhs_call
 from Rattle.xir.specs use XStmt, julia
 
 -- `here`: stop. `finish`: compute to the end. `go n s`: `n` statements that compute. `pick b s`: compute to the next branch, whose
--- condition is `b`. `into s1 s`: a call, whose body `s1` runs to its end.
+-- condition is `b`. `into s1 s`: a call, whose body `s1` runs to its end. `calc n o v s`: compute to the next call of the
+-- builtin `n`, whose operator gives `o`, which is the value `v` by a law (`Operators` has them): for an operator that looks at
+-- its numbers, as `%` does.
 pub data Script : Type 0 where
   here : Script
   finish : Script
   go : ℕ → Script → Script
   pick : Bool → Script → Script
   into : Script → Script → Script
+  calc : List ℕ → Outcome → Value → Script → Script
 
 -- Where a script leaves a run: with `f` steps left at a statement, or ended with a value; `lost`, if it doesn't fit the code.
 pub data Out (T : Type 0) : Type 0 where
@@ -38,14 +44,36 @@ pub data Out (T : Type 0) : Type 0 where
   place : ℕ → ℕ → T → Out T
   over : Value → T → Out T
 
+-- The statement that it is at, and the fuel that is left.
+abbrev pub spot : {T : Type 0} → Out T → ℕ
+spot lost = 0
+spot (place f i t) = i
+spot (over v t) = 0
+abbrev pub spare : {T : Type 0} → Out T → ℕ
+spare lost = 0
+spare (place f i t) = f
+spare (over v t) = 0
+
+-- A builtin's answer read from the operator's outcome, as `run_builtin` reads it.
+abbrev pub filled : List ℕ → List Value → Outcome → Step Value
+filled n vs o = fill (op_of n) vs (elim (fill (op_of n) vs o) [ | done w ↦ ok w | stop e ↦ stop e ])
+
+-- Two things that compute to the same. As `≡`, but `same` takes them from the type that is asked for, where `refl` would first
+-- write one out as its argument: a whole machine.
+pub data Same {A : Type 0} (a : A) : A → Type 0 where
+  same : Same a a
+
+pub same-path : {A : Type 0} {a b : A} → Same a b → a ≡ b
+same-path same = refl
+
 mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
-  abbrev T : Type 0
+  abbrev pub T : Type 0
   T = Machine × S
   -- What was taken for granted, and where the run is.
-  abbrev Told : Type 1
+  abbrev pub Told : Type 1
   Told = Type 0 × Out T
   -- The rest of a script, from a statement.
-  abbrev Rest : Type 1
+  abbrev pub Rest : Type 1
   Rest = ℕ → ℕ → T → Told
 
   abbrev pub astray : Told
@@ -57,7 +85,7 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   on k f i (done (returned v), t) = (Unit {0}, over v t)
   on k f i (stop y, t) = astray
 
-  abbrev run : ℕ → Code → ℕ → ℕ → T → Result × T
+  abbrev pub run : ℕ → Code → ℕ → ℕ → T → Result × T
   run d c = run_from_with fa (runner fa bs d) bs c
 
   abbrev pub walk_at : ℕ → Rest → Code → ℕ → ℕ → T → Option XStmt → Told
@@ -116,12 +144,59 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   pick_from (suc n) b k d c zero i t = astray
   pick_from (suc n) b k d c (suc f) i t = pick_at b k (pick_from n b k d c) d c f i t (stmt_at c i)
 
+  -- A statement's call: its callee and arguments, and where its answer goes.
+  abbrev pub called : ℕ → XStmt → Option (List Operand × Dest)
+  called i (julia (call xs)) = some (xs, to_ssa i)
+  called i (julia (assign p (rhs_call xs))) = some (xs, to_place p)
+  called i other = none
+
+  -- The builtin that it calls, and the values it calls it on.
+  abbrev pub asks : Code → Machine → List Operand → Option (List ℕ × List Value)
+  asks c m [] = none
+  asks c m (g ∷ xs) = elim (cond (by_name g) (callee_m c g m).0 (elim (read c g m) [ | stop z ↦ stop z | done w ↦ elim (builtin_of w) [ | none ↦ stop unsupported | some n ↦ done n ] ])) [
+    | stop z ↦ none
+    | done n ↦ elim (traverse (read_m c) xs m).0 [ | stop z ↦ none | done vs ↦ some (n, vs) ]
+  ]
+
+  -- What a call makes of `x`, what the builtin's own call gives.
+  abbrev pub received : List ℕ → List Value → Step Value × Machine → Step Called × Machine
+  received n vs x = elim x.0 [ | done v ↦ (done (ready v), x.1) | stop e ↦ settled bs n vs (hidden n e x.1) ]
+
+  -- A call's step, what its callee gives read as `x`.
+  abbrev pub answers : ℕ → ℕ → ℕ → T → Dest → Step Called × Machine → Step Control × T
+  answers d f i t dst x = caught i (bind (told_m fa (bind (λ m. x) (on_called dst))) (run_control fa (runner fa bs d f) bs) t)
+
+  -- What is taken for granted: the call reads what the builtin gives, the builtin gives the operator's outcome `v.0`,
+  -- which the checker computes, and that is the value `v.1`, a law about the operator alone.
+  abbrev pub calc_on : Outcome × Value → Rest → ℕ → Code → ℕ → ℕ → T → List Operand → Dest → List ℕ × List Value → Told
+  calc_on v k d c f i t xs dst (n, vs) = let m = quiet_m t.0 in
+    also (Same (s_call_with bs c xs m) (received n vs (invoke n vs m)) × Same (invoke n vs m) (filled n vs v.0, m) × (filled n vs v.0 ≡ done v.1))
+      (on k f i (answers d f i t dst (done (ready v.1), m)))
+
+  abbrev pub calc_if : List ℕ → Outcome × Value → Rest → Rest → ℕ → Code → ℕ → ℕ → T → XStmt → List Operand → Dest → Option (List ℕ × List Value) → Told
+  calc_if n v k more d c f i t st xs dst none = walk_at d more c f i t (some st)
+  calc_if n v k more d c f i t st xs dst (some q) = cond (eqb (op_of q.0) (op_of n)) (calc_on v k d c f i t xs dst q) (walk_at d more c f i t (some st))
+
+  abbrev pub calc_call : List ℕ → Outcome × Value → Rest → Rest → ℕ → Code → ℕ → ℕ → T → XStmt → Option (List Operand × Dest) → Told
+  calc_call n v k more d c f i t st none = walk_at d more c f i t (some st)
+  calc_call n v k more d c f i t st (some y) = calc_if n v k more d c f i t st y.0 y.1 (asks c (quiet_m t.0) y.0)
+
+  abbrev pub calc_at : List ℕ → Outcome × Value → Rest → Rest → ℕ → Code → ℕ → ℕ → T → Option XStmt → Told
+  calc_at n v k more d c f i t none = astray
+  calc_at n v k more d c f i t (some st) = calc_call n v k more d c f i t st (called i st)
+
+  abbrev pub calc_from : ℕ → List ℕ → Outcome × Value → Rest → ℕ → Code → ℕ → ℕ → T → Told
+  calc_from zero n v k d c f i t = astray
+  calc_from (suc m) n v k d c zero i t = astray
+  calc_from (suc m) n v k d c (suc f) i t = calc_at n v k (calc_from m n v k d c) d c f i t (stmt_at c i)
+
   abbrev pub drive : Script → ℕ → Code → ℕ → ℕ → T → Told
   drive here d c = λ f i t. (Unit {0}, place f i t)
   drive finish d c = λ f. walk f d nowhere c f
   drive (go n s) d c = walk n d (drive s d c) c
   drive (pick b s) d c = λ f. pick_from f b (drive s d c) d c f
   drive (into s1 s) d c = into_from (drive s1) (drive s d c) d c
+  drive (calc n o v s) d c = λ f. calc_from 99 n (o, v) (drive s d c) d c f
 
   -- ---- A script says what the run is
 
@@ -131,7 +206,7 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   Is d c (place f i t) r = r ≡ run d c f i t
   Is d c (over v t) r = r ≡ (finished (ok v), t)
 
-  abbrev Right : ℕ → Code → Rest → Type 0
+  abbrev pub Right : ℕ → Code → Rest → Type 0
   Right d c k = (f i : ℕ) (t : T) → (k f i t).0 → Is d c (k f i t).1 (run d c f i t)
 
   -- The run after a step that ended as `x`.
@@ -186,7 +261,7 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   pick-right (suc n) d c k b h (suc f) i t p =
     pick_at-right d c k (pick_from n b k d c) h (pick-right n d c k b h) f i t b (stmt_at c i) refl p
 
-  back-right : (d : ℕ) (c : Code) (k : Rest) → Right (suc d) c k → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
+  pub back-right : (d : ℕ) (c : Code) (k : Rest) → Right (suc d) c k → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
     → (b : Code × T) → callee fa bs c i st t ≡ some b → (w : Told) → (w.0 → Is d b.0 w.1 (run d b.0 f 1 b.1))
     → (back k c i st f t w).0 → Is (suc d) c (back k c i st f t w).1 (run (suc d) c (suc f) i t)
   unfolding runner
@@ -219,6 +294,54 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   into-right q g (suc d) c k h zero i t p = absurd p
   into-right q g (suc d) c k h (suc f) i t p = into_at-right q g d c k h f i t (stmt_at c i) refl p
 
+  -- The step of a statement that calls is its callee's answer, received.
+  step-calls : (d : ℕ) (c : Code) (f i : ℕ) (t : T) (st : XStmt) (y : List Operand × Dest) → called i st ≡ some y
+    → caught i (step_with fa (runner fa bs d f) bs c i st t) ≡ answers d f i t y.1 (s_call_with bs c y.0 (quiet_m t.0))
+  unfolding told_m
+  step-calls d c f i t (julia (call xs)) y e = ap (λ o. elim o [ | none ↦ X | some z ↦ answers d f i t z.1 (s_call_with bs c z.0 (quiet_m t.0)) ]) e
+    where
+      X : Step Control × T
+      X = caught i (step_with fa (runner fa bs d f) bs c i (julia (call xs)) t)
+  step-calls d c f i t (julia (assign p (rhs_call xs))) y e = ap (λ o. elim o [ | none ↦ X | some z ↦ answers d f i t z.1 (s_call_with bs c z.0 (quiet_m t.0)) ]) e
+    where
+      X : Step Control × T
+      X = caught i (step_with fa (runner fa bs d f) bs c i (julia (call xs)) t)
+  step-calls d c f i t other y e = absurd (grind (e))
+
+  calc_on-right : (d : ℕ) (c : Code) (v : Outcome × Value) (k : Rest) → Right d c k → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
+    → (xs : List Operand) (dst : Dest) → called i st ≡ some (xs, dst) → (q : List ℕ × List Value)
+    → (calc_on v k d c f i t xs dst q).0 → Is d c (calc_on v k d c f i t xs dst q).1 (run d c (suc f) i t)
+  calc_on-right d c v k h f i t st e xs dst y (n, vs) p =
+    let m = quiet_m t.0 in
+    let r = answers d f i t dst (done (ready v.1), m) in
+    let s : caught i (step_with fa (runner fa bs d f) bs c i st t) ≡ r =
+      step-calls d c f i t st (xs, dst) y ∙ ap (answers d f i t dst) (same-path p.0.0 ∙ ap (received n vs) (same-path p.0.1 ∙ ap (λ s. (s, m)) p.0.2)) in
+    subst (Is d c (on k f i r).1) (sym (first d c f i t st e ∙ ap (after d c f i) s)) (on-right d c k h f i r p.1)
+
+  calc_if-right : (d : ℕ) (c : Code) (n : List ℕ) (v : Outcome × Value) (k more : Rest) → Right d c k → Right d c more → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
+    → (xs : List Operand) (dst : Dest) → called i st ≡ some (xs, dst) → (q : Option (List ℕ × List Value))
+    → (calc_if n v k more d c f i t st xs dst q).0 → Is d c (calc_if n v k more d c f i t st xs dst q).1 (run d c (suc f) i t)
+  calc_if-right d c n v k more h g f i t st e xs dst y none p = walk_at-right d c more g f i t (some st) e p
+  calc_if-right d c n v k more h g f i t st e xs dst y (some q) p =
+    elim (eqb (op_of q.0) (op_of n)) as (λ b. let w = cond b (calc_on v k d c f i t xs dst q) (walk_at d more c f i t (some st)) in w.0 → Is d c w.1 (run d c (suc f) i t)) [
+      | false ↦ λ p. walk_at-right d c more g f i t (some st) e p
+      | true ↦ λ p. calc_on-right d c v k h f i t st e xs dst y q p
+    ] p
+
+  calc_call-right : (d : ℕ) (c : Code) (n : List ℕ) (v : Outcome × Value) (k more : Rest) → Right d c k → Right d c more → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
+    → (o : Option (List Operand × Dest)) → called i st ≡ o → (calc_call n v k more d c f i t st o).0 → Is d c (calc_call n v k more d c f i t st o).1 (run d c (suc f) i t)
+  calc_call-right d c n v k more h g f i t st e none y p = walk_at-right d c more g f i t (some st) e p
+  calc_call-right d c n v k more h g f i t st e (some z) y p = calc_if-right d c n v k more h g f i t st e z.0 z.1 y (asks c (quiet_m t.0) z.0) p
+
+  calc-right : (m d : ℕ) (c : Code) (n : List ℕ) (v : Outcome × Value) (k : Rest) → Right d c k → Right d c (calc_from m n v k d c)
+  calc-right zero d c n v k h f i t p = absurd p
+  calc-right (suc m) d c n v k h zero i t p = absurd p
+  calc-right (suc m) d c n v k h (suc f) i t p =
+    elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → (calc_at n v k (calc_from m n v k d c) d c f i t o).0 → Is d c (calc_at n v k (calc_from m n v k d c) d c f i t o).1 (run d c (suc f) i t)) [
+      | none ↦ λ e p. absurd p
+      | some st ↦ λ e p. calc_call-right d c n v k (calc_from m n v k d c) h (calc-right m d c n v k h) f i t st e (called i st) refl p
+    ] refl p
+
   -- **The run is where the script leaves it**, if what the script took for granted holds.
   pub drives : (s : Script) (d : ℕ) (c : Code) (f i : ℕ) (t : T) → (drive s d c f i t).0 → Is d c (drive s d c f i t).1 (run d c f i t)
   drives here d c f i t p = refl
@@ -226,3 +349,4 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
   drives (go n s) d c f i t p = walk-right n d c (drive s d c) (drives s d c) f i t p
   drives (pick b s) d c f i t p = pick-right f d c (drive s d c) b (drives s d c) f i t p
   drives (into s1 s) d c f i t p = into-right (drive s1) (drives s1) d c (drive s d c) (drives s d c) f i t p
+  drives (calc n o v s) d c f i t p = calc-right 99 d c n (o, v) (drive s d c) (drives s d c) f i t p
