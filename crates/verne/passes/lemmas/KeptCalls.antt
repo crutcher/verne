@@ -1,0 +1,395 @@
+-- Calls that the version keeps, to callees that are known.
+--
+-- - `Readings`: what a process answers of the operators, and of the callee that is written out.
+-- - `Mate`: a callee with its argument types, its value's type and a shape for each of its statements. `mates_ok` checks a list of them
+--   by computation: each body is in the class of `Typed.antt`, where a call of one on the list is allowed too. So are loops and recursion.
+-- - `all_either`: the same check of the caller's body.
+-- - `Enters`: of one process at one world. With values of its types, a call of the callee enters its body. A run must have it.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+use native.List
+from native.List use set, length, get_elem?, get_or, replicate
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Outcome, ok, function
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.ir.specs use Operand, main, global, Stmt, call, ret, assign, to_slot, rhs_call, ssa, slot, base
+from Rattle.xir.specs use XStmt, julia, stmt_at
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+use Rattle.eval.specs.Builtins as b
+from Rattle.eval.specs.Store use Version
+from Rattle.eval.specs.Process use Process, quiet_p
+from Rattle.eval.specs.Monad use MS, Step, bind, traverse
+from Rattle.eval.specs.EvalIr use Answers, State, Suspended, Machine, Frame, Result, out_of_fuel, Control, SControl, next, jump, returned, plain, s_call, read, read_m, read_global, s_step, s_fn, decl_of,
+    told_m, quiet_m, entry_frame, enter, to_ssa, to_place, on_called, s_call_with, s_user_call, Called, is_rethrow, rethrow_m
+from Rattle.passes.specs.Lemmas.Elsewhere use elsewhere, blind-s_fn
+from Rattle.passes.specs.Lemmas.Renamed use by_its_name, its-name-blind, skips, easy, operands, wrote_in, to_slot_, to_value, dest_of
+from Rattle.passes.specs.Lemmas.WriteOutFrames use InB, AllB, WrB
+from Rattle.passes.specs.Lemmas.WriteOutRun use write_of
+from Rattle.passes.specs.Lemmas.Typed use i64, HasAll, arg_tys, args-split, typed-reads, args-range, args-known, Ty, Has, Shape, Fit, Holds, Operates, Op, op_name, Known, AllKnown, typed-known, returns_, Goes, eq-ty-is, AllJ, Landed, Sized, ty_of, shape_at, less_shape, fit-less, all_ok, all-ok-is, ok_stmt, ok-is, ok_ret, sized, sized-is, lands, lands-is,
+    Names, name_ty, read_ty, Reading, fn, is_ty, is-ty-is, typed-read, typed-in, typed-step, typed-fits, eq_ty, alike, alike-is, put-value-is, put-slot-is, slot-set, put_slot, put_value, out, nexts, both, holds-set
+
+-- The function itself, the arguments, and no more.
+abbrev pub entry_shape : Code → List Ty → Shape
+entry_shape e tys = record { slots = none ∷ map some tys ++ replicate (length (co.slotnames e) - suc (length tys)) none; values = replicate (length (co.statements e)) none }
+
+-- ---- What a process answers
+
+-- A machine with nothing under way and an empty frame.
+abbrev pub bare_at : Process → Version → Machine
+bare_at p w = record { flight = []; process = p; frame = record { slots = []; values = []; statics = []; handlers = []; excs = []; at = w; code = 0 } }
+
+pub to-bare : (F : Frame) (m : Machine) → Machine.flight m ≡ [] → elsewhere F (quiet_m m) ≡ elsewhere F (bare_at (quiet_p (Machine.process m)) (Frame.at (Machine.frame m)))
+to-bare F m h = ap (λ z. record (elsewhere F (quiet_m m)) { flight = z }) h
+
+pub has : {A : Type 0} (xs : List A) (k : ℕ) → k < length xs → (a : A) × (get_elem? xs k ≡ some a)
+has [] k h = absurd (omega (h))
+has (x ∷ xs) zero h = (x, refl)
+has (x ∷ xs) (suc k) h = has xs k (omega (h))
+
+-- ---- Arguments
+
+nothing : {A : Type 0} (n k : ℕ) (x : A) → get_or (replicate n none) k none ≡ some x → ⊥
+unfolding replicate
+nothing zero k x h = cc (h)
+nothing (suc n) zero x h = cc (h)
+nothing (suc n) (suc k) x h = nothing n k x h
+
+holds-nothing : (n : ℕ) → Holds (replicate n none) (replicate n none)
+holds-nothing n = (native.List.length-replicate n none ∙ sym (native.List.length-replicate n none), λ k t h. absurd (nothing n k t h))
+
+holds-more : (o : Option Ty) (x : Option Value) (ts : List (Option Ty)) (vs : List (Option Value)) → ((t : Ty) → o ≡ some t → (v : Value) × (x ≡ some v) × Has t v) → Holds ts vs → Holds (o ∷ ts) (x ∷ vs)
+holds-more o x ts vs a h = (ap (λ z. suc z) h.0, at)
+  where
+    at : (k : ℕ) (t : Ty) → get_or (o ∷ ts) k none ≡ some t → (v : Value) × (get_or (x ∷ vs) k none ≡ some v) × Has t v
+    at zero t e = a t e
+    at (suc k) t e = h.1 k t e
+
+holds-args : (ts : List Ty) (vals : List Value) (n : ℕ) → HasAll ts vals → Holds (map some ts ++ replicate n none) (map some vals ++ replicate n none)
+holds-args [] [] n h = holds-nothing n
+holds-args [] (v ∷ vals) n h = absurd h
+holds-args (t ∷ ts) [] n h = absurd h
+holds-args (t ∷ ts) (v ∷ vals) n h = holds-more (some t) (some v) (map some ts ++ replicate n none) (map some vals ++ replicate n none)
+  (λ u e. let same : t ≡ u = cc (e) in (v, refl, subst (λ z. Has z v) same h.0)) (holds-args ts vals n h.1)
+
+same-many : (ts : List Ty) (vals : List Value) → HasAll ts vals → length vals ≡ length ts
+same-many [] [] h = refl
+same-many [] (v ∷ vals) h = absurd h
+same-many (t ∷ ts) [] h = absurd h
+same-many (t ∷ ts) (v ∷ vals) h = ap (λ z. suc z) (same-many ts vals h.1)
+
+pub entry-fits : (ke : ℕ) (e : Code) (ts : List Ty) (fv : Value) (vals : List Value) (w : Version) → HasAll ts vals → Fit (entry_shape e ts) (entry_frame ke e (fv ∷ vals) w)
+entry-fits ke e ts fv vals w h =
+  let many : length (co.slotnames e) - suc (length ts) ≡ length (co.slotnames e) - length (fv ∷ vals) = ap (λ z. length (co.slotnames e) - suc z) (sym (same-many ts vals h)) in
+  (subst (λ z. Holds (none ∷ map some ts ++ replicate (length (co.slotnames e) - suc (length ts)) none) (some fv ∷ map some vals ++ replicate z none)) many
+    (holds-more none (some fv) (map some ts ++ replicate (length (co.slotnames e) - suc (length ts)) none) (map some vals ++ replicate (length (co.slotnames e) - suc (length ts)) none)
+      (λ t e. absurd (cc (e))) (holds-args ts vals (length (co.slotnames e) - suc (length ts)) h)),
+    holds-nothing (length (co.statements e)))
+
+pub arg-in : (sh : Shape) (xs : List Operand) (ts : List Ty) → arg_tys sh xs ≡ some ts → (i : ℕ) (a : Operand) → get_elem? xs i ≡ some a → (t : Ty) × (ty_of sh a ≡ some t)
+arg-in sh [] ts h i a g = absurd (cc (g))
+arg-in sh (x ∷ xs) ts h zero a g = let q = args-split sh x xs ts h in let same : x ≡ a = cc (g) in (q.0, ap (ty_of sh) (sym same) ∙ q.2)
+arg-in sh (x ∷ xs) ts h (suc i) a g = let q = args-split sh x xs ts h in arg-in sh xs q.1 q.3 i a g
+
+-- ---- Callees that are known
+
+-- A function: the declaration of its type, and its own name, which needn't be the one that the code reads.
+pub record Fn : Type 0 where
+  pub num : ℕ
+  pub own : List ℕ
+
+-- A function of `Main` (`home`) or of Base whose body `ke` is `code`, with arguments of types `tys`, returns a value of type `rt`.
+pub record Mate : Type 0 where
+  pub home : Bool
+  pub name : List ℕ
+  -- What the name holds, for one of `Main`.
+  pub decl : Fn
+  pub tys : List Ty
+  pub rt : Ty
+  pub ke : ℕ
+  pub code : Code
+  pub shapes : List Shape
+
+abbrev pub mate_op : Mate → Operand
+mate_op d = cond (Mate.home d) (global main (Mate.name d)) (global base (Mate.name d))
+
+abbrev pub same_op : Bool → List ℕ → Operand → Bool
+same_op true n (global main m) = alike n m
+same_op false n (global base m) = alike n m
+same_op h n x = false
+
+same-op-is : (h : Bool) (n : List ℕ) (x : Operand) → same_op h n x ≡ true → x ≡ cond h (global main n) (global base n)
+same-op-is true n (global main m) h = ap (λ z. global main z) (sym (alike-is n m h))
+same-op-is false n (global base m) h = ap (λ z. global base z) (sym (alike-is n m h))
+same-op-is q n x h = absurd (cc (h))
+
+-- `x` is the callee: by its name, or a value that is known to be this function of `Main` (Julia's lowering reads the name first).
+abbrev pub callee_at : Shape → Bool → List ℕ → Fn → Operand → Bool
+callee_at sh true n d (ssa i) = is_ty (fn (Fn.num d) (Fn.own d)) (ty_of sh (ssa i))
+callee_at sh h n d x = same_op h n x
+
+abbrev pub Callee : Shape → Bool → List ℕ → Fn → Operand → Type 0
+Callee sh h n d x = (x ≡ cond h (global main n) (global base n)) ⊎ ((i : ℕ) × (x ≡ ssa i) × (h ≡ true) × (ty_of sh (ssa i) ≡ some (fn (Fn.num d) (Fn.own d))))
+
+pub callee-is : (sh : Shape) (h : Bool) (n : List ℕ) (d : Fn) (x : Operand) → callee_at sh h n d x ≡ true → Callee sh h n d x
+callee-is sh true n d (ssa i) e = inr (i, refl, refl, is-ty-is (fn (Fn.num d) (Fn.own d)) (ty_of sh (ssa i)) e)
+callee-is sh h n d x e = inl (same-op-is h n x e)
+
+abbrev pub same_tys : List Ty → List Ty → Bool
+same_tys [] [] = true
+same_tys [] (u ∷ us) = false
+same_tys (t ∷ ts) [] = false
+same_tys (t ∷ ts) (u ∷ us) = cond (eq_ty t u) (same_tys ts us) false
+
+same-tys-is : (ts us : List Ty) → same_tys ts us ≡ true → ts ≡ us
+same-tys-is [] [] h = refl
+same-tys-is [] (u ∷ us) h = absurd (cc (h))
+same-tys-is (t ∷ ts) [] h = absurd (cc (h))
+same-tys-is (t ∷ ts) (u ∷ us) h = let q = both (eq_ty t u) (same_tys ts us) h in ap (λ z. z ∷ ts) (eq-ty-is t u q.0) ∙ ap (λ z. u ∷ z) (same-tys-is ts us q.1)
+
+abbrev pub takes : List Ty → Option (List Ty) → Bool
+takes ts none = false
+takes ts (some us) = same_tys us ts
+
+takes-is : (ts : List Ty) (o : Option (List Ty)) → takes ts o ≡ true → o ≡ some ts
+takes-is ts none h = absurd (cc (h))
+takes-is ts (some us) h = ap some (same-tys-is us ts h)
+
+abbrev pub find_mate : List Mate → Shape → Operand → List Operand → Option Mate
+find_mate [] sh x xs = none
+find_mate (d ∷ ds) sh x xs = cond (cond (callee_at sh (Mate.home d) (Mate.name d) (Mate.decl d) x) (takes (Mate.tys d) (arg_tys sh xs)) false) (some d) (find_mate ds sh x xs)
+
+find-mate-is : (ds : List Mate) (sh : Shape) (x : Operand) (xs : List Operand) (d : Mate) → find_mate ds sh x xs ≡ some d →
+  (callee_at sh (Mate.home d) (Mate.name d) (Mate.decl d) x ≡ true) × (arg_tys sh xs ≡ some (Mate.tys d)) × (j : ℕ) × (get_elem? ds j ≡ some d)
+find-mate-is [] sh x xs d h = absurd (cc (h))
+find-mate-is (e ∷ ds) sh x xs d h = elim (cond (callee_at sh (Mate.home e) (Mate.name e) (Mate.decl e) x) (takes (Mate.tys e) (arg_tys sh xs)) false) as (λ q.
+    cond (callee_at sh (Mate.home e) (Mate.name e) (Mate.decl e) x) (takes (Mate.tys e) (arg_tys sh xs)) false ≡ q → cond q (some e) (find_mate ds sh x xs) ≡ some d →
+    (callee_at sh (Mate.home d) (Mate.name d) (Mate.decl d) x ≡ true) × (arg_tys sh xs ≡ some (Mate.tys d)) × (j : ℕ) × (get_elem? (e ∷ ds) j ≡ some d)) [
+  | true ↦ λ a b.
+      let q = both (callee_at sh (Mate.home e) (Mate.name e) (Mate.decl e) x) (takes (Mate.tys e) (arg_tys sh xs)) a in
+      let same : e ≡ d = cc (b) in
+      (subst (λ z. callee_at sh (Mate.home z) (Mate.name z) (Mate.decl z) x ≡ true) same q.0, takes-is (Mate.tys e) (arg_tys sh xs) q.1 ∙ ap (λ z. some (Mate.tys z)) same, 0, ap some same)
+  | false ↦ λ a b. let r = find-mate-is ds sh x xs d b in (r.0, r.1, suc r.2, r.3)
+] refl h
+
+-- A call of one of them, as a statement: who, and the shape after its value has come back.
+abbrev pub with_mate : Mate → Option Shape → Option (Mate × Shape)
+with_mate d none = none
+with_mate d (some sh) = some (d, sh)
+
+abbrev pub after_call : Option Mate → (Option Ty → Option Shape) → Option (Mate × Shape)
+after_call none put = none
+after_call (some d) put = with_mate d (put (some (Mate.rt d)))
+
+abbrev pub kept_out : List Mate → Shape → ℕ → Stmt → Option (Mate × Shape)
+kept_out D sh i (call (x ∷ xs)) = after_call (find_mate D sh x xs) (put_value sh i)
+kept_out D sh i (assign (to_slot (suc (suc s))) (rhs_call (x ∷ xs))) = after_call (find_mate D sh x xs) (put_slot sh (suc s))
+kept_out D sh i other = none
+
+after-call-is : (o : Option Mate) (put : Option Ty → Option Shape) (d : Mate) (sh : Shape) → after_call o put ≡ some (d, sh) → (o ≡ some d) × (put (some (Mate.rt d)) ≡ some sh)
+after-call-is none put d sh h = absurd (cc (h))
+after-call-is (some e) put d sh h = by (put (some (Mate.rt e))) refl h
+  where
+    who : Option (Mate × Shape) → Mate
+    who none = e
+    who (some z) = z.0
+    what : Option (Mate × Shape) → Shape
+    what none = sh
+    what (some z) = z.1
+    by : (r : Option Shape) → put (some (Mate.rt e)) ≡ r → with_mate e r ≡ some (d, sh) → (some e ≡ some d) × (put (some (Mate.rt d)) ≡ some sh)
+    by none a b = absurd (cc (b))
+    by (some sh2) a b =
+      let same : e ≡ d = ap (λ z. who z) b in
+      let same2 : sh2 ≡ sh = ap (λ z. what z) b in
+      (ap some same, ap (λ z. put (some (Mate.rt z))) (sym same) ∙ a ∙ ap some same2)
+
+-- What such a statement is.
+pub record Keeps (D : List Mate) (sh : Shape) (i : ℕ) (st : Stmt) (d : Mate) (sh2 : Shape) : Type 0 where
+  pub callee : Operand
+  pub args : List Operand
+  pub reads_ : operands st ≡ callee ∷ args
+  pub who : callee_at sh (Mate.home d) (Mate.name d) (Mate.decl d) callee ≡ true
+  pub typed : arg_tys sh args ≡ some (Mate.tys d)
+  pub j : ℕ
+  pub among : get_elem? D j ≡ some d
+  pub writes : WrB 1 (length (Shape.slots sh)) st
+  pub no_ret : returns_ st ≡ none
+  pub given : (F : Frame) (v : Value) → Fit sh F → Has (Mate.rt d) v → Fit sh2 (wrote_in (write_of (dest_of i st) v) F)
+  pub steps : (bs : List Code) (cd : Code) (m : Machine) (o : Step Called) (m2 : Machine) → s_call_with (some bs) cd (callee ∷ args) m ≡ (o, m2) →
+    s_step (some bs) cd i (julia st) m ≡ bind_step (o, m2) (on_called (dest_of i st))
+
+pub keeps : (D : List Mate) (sh : Shape) (i : ℕ) (st : Stmt) (d : Mate) (sh2 : Shape) → kept_out D sh i st ≡ some (d, sh2) → Keeps D sh i st d sh2
+keeps D sh i (call (x ∷ xs)) d sh2 h =
+  let a = after-call-is (find_mate D sh x xs) (put_value sh i) d sh2 h in
+  let f = find-mate-is D sh x xs d a.0 in
+  let t = put-value-is sh sh2 i (some (Mate.rt d)) a.1 in
+  let same : Mate.rt d ≡ t.0 = cc (t.1) in
+  record { callee = x; args = xs; reads_ = refl; who = f.0; typed = f.1; j = f.2; among = f.3; writes = λ s z. absurd (cc (z)); no_ret = refl;
+    given = λ F v fit ht. subst (λ z. Fit z (wrote_in (to_value i v) F)) t.2 (fit.0, holds-set (Shape.values sh) (Frame.values F) (i - 1) t.0 v fit.1 (subst (λ z. Has z v) same ht));
+    steps = λ bs cd m o m2 q. ap (λ r. bind_step r (on_called (to_ssa i))) q }
+keeps D sh i (assign (to_slot (suc (suc s))) (rhs_call (x ∷ xs))) d sh2 h =
+  let a = after-call-is (find_mate D sh x xs) (put_slot sh (suc s)) d sh2 h in
+  let f = find-mate-is D sh x xs d a.0 in
+  let t = put-slot-is sh sh2 (suc s) (some (Mate.rt d)) a.1 in
+  let same : Mate.rt d ≡ t.0 = cc (t.1) in
+  record { callee = x; args = xs; reads_ = refl; who = f.0; typed = f.1; j = f.2; among = f.3; no_ret = refl;
+    writes = λ u z. let same2 : suc (suc s) ≡ u = cc (z) in (omega (same2), omega (same2, t.3));
+    given = λ F v fit ht. subst (λ z. Fit z (wrote_in (to_slot_ (suc (suc s)) (some v)) F)) t.2 (slot-set sh F s t.0 v fit (subst (λ z. Has z v) same ht));
+    steps = λ bs cd m o m2 q. ap (λ r. bind_step r (on_called (to_place (to_slot (suc (suc s)))))) q }
+keeps D sh i other d sh2 h = absurd (cc (h))
+
+-- ---- The check of a body whose calls may be kept
+
+mod _ (N : Names) (D : List Mate) (fw : Bool) (want : Option Ty) (shapes : List Shape) (ns n : ℕ) where
+  abbrev pub kept_ok : ℕ → XStmt → Bool
+  kept_ok i (julia st) = cond (sized N fw want shapes ns n (shape_at shapes i)) (cond (easy st)
+    (elim (kept_out D (shape_at shapes i) i st) [ | none ↦ false | some r ↦ lands N fw want shapes ns n i r.1 (suc i) ]) false) false
+
+  abbrev pub ok_either : ℕ → XStmt → Bool
+  ok_either i x = cond (ok_stmt N fw want shapes ns n i x) true (kept_ok i x)
+
+  -- Every statement from `i` on, but for statement `skip`.
+  abbrev pub all_either : ℕ → ℕ → List XStmt → Bool
+  all_either skip i [] = true
+  all_either skip i (x ∷ xs) = cond (cond (eqb i skip) true (ok_either i x)) (all_either skip (suc i) xs) false
+
+  pub all-either-is : (skip i : ℕ) (xs : List XStmt) → all_either skip i xs ≡ true → (k : ℕ) (x : XStmt) → get_elem? xs k ≡ some x → i + k ≢ skip → ok_either (i + k) x ≡ true
+  all-either-is skip i [] h k x e far = absurd (cc (e))
+  all-either-is skip i (y ∷ xs) h zero x e far =
+    let q = both (cond (eqb i skip) true (ok_either i y)) (all_either skip (suc i) xs) h in
+    let no : eqb i skip ≡ false = grind (far) in
+    let same : y ≡ x = cc (e) in
+    let zero_more : i ≡ i + 0 = omega in
+    subst (λ z. ok_either z x ≡ true) zero_more (subst (λ z. ok_either i z ≡ true) same (sym (ap (λ b. cond b true (ok_either i y)) no) ∙ q.0))
+  all-either-is skip i (y ∷ xs) h (suc k) x e far =
+    let q = both (cond (eqb i skip) true (ok_either i y)) (all_either skip (suc i) xs) h in
+    let more : suc i + k ≡ i + suc k = omega in
+    subst (λ z. ok_either z x ≡ true) more (all-either-is skip (suc i) xs q.1 k x e (λ z. far (sym more ∙ z)))
+
+  -- What the check says of a statement: it returns, goes on, or calls one that is known.
+  abbrev pub Said : ℕ → Stmt → Type 0
+  Said i st = ((y : Operand) × (t : Ty) × (st ≡ ret y) × (ty_of (shape_at shapes i) y ≡ some t) × ok_ret want (some t) ≡ true) ⊎
+    (((sh : Shape) × (out N (shape_at shapes i) i st ≡ some sh) × AllJ (Landed N fw want shapes ns n i sh) (nexts i st)) ⊎
+      ((d : Mate) × (sh : Shape) × (easy st ≡ true) × Keeps D (shape_at shapes i) i st d sh × Landed N fw want shapes ns n i sh (suc i)))
+
+  pub either-is : (i : ℕ) (x : XStmt) → ok_either i x ≡ true → (st : Stmt) × (x ≡ julia st) × Sized N fw want shapes ns n (shape_at shapes i) × Said i st
+  either-is i (julia st) h = elim (ok_stmt N fw want shapes ns n i (julia st)) as (λ q. ok_stmt N fw want shapes ns n i (julia st) ≡ q → cond q true (kept_ok i (julia st)) ≡ true →
+      (st1 : Stmt) × (julia st ≡ julia st1) × Sized N fw want shapes ns n (shape_at shapes i) × Said i st1) [
+    | true ↦ λ a b. let r = ok-is N fw want shapes ns n i (julia st) a in (r.0, r.1, r.2, elim r.3 [ | inl y ↦ inl y | inr y ↦ inr (inl y) ])
+    | false ↦ λ a b.
+        let q = both (sized N fw want shapes ns n (shape_at shapes i)) (cond (easy st) (elim (kept_out D (shape_at shapes i) i st) [ | none ↦ false | some r ↦ lands N fw want shapes ns n i r.1 (suc i) ]) false) b in
+        let q2 = both (easy st) (elim (kept_out D (shape_at shapes i) i st) [ | none ↦ false | some r ↦ lands N fw want shapes ns n i r.1 (suc i) ]) q.1 in
+        (st, refl, sized-is N fw want shapes ns n (shape_at shapes i) q.0, inr (inr (by q2.0 (kept_out D (shape_at shapes i) i st) refl q2.1)))
+  ] refl h
+    where
+      by : easy st ≡ true → (o : Option (Mate × Shape)) → kept_out D (shape_at shapes i) i st ≡ o → (elim o [ | none ↦ false | some r ↦ lands N fw want shapes ns n i r.1 (suc i) ]) ≡ true →
+        (d : Mate) × (sh : Shape) × (easy st ≡ true) × Keeps D (shape_at shapes i) i st d sh × Landed N fw want shapes ns n i sh (suc i)
+      by z none a b = absurd (cc (b))
+      by z (some r) a b = (r.0, r.1, z, keeps D (shape_at shapes i) i st r.0 r.1 a, lands-is N fw want shapes ns n i r.1 (suc i) b)
+
+-- One of them, by itself: its body is in the class, with the same callees known. Loops and recursion are allowed.
+abbrev pub mate_ok : Names → List Mate → Mate → Bool
+mate_ok N D d = cond (all_either N D false (some (Mate.rt d)) (Mate.shapes d) (length (co.slotnames (Mate.code d))) (length (co.statements (Mate.code d))) 0 1 (co.statements (Mate.code d)))
+  (cond (less_shape (shape_at (Mate.shapes d) 1) (entry_shape (Mate.code d) (Mate.tys d))) (ltb 0 (length (co.statements (Mate.code d)))) false) false
+
+abbrev pub mates_ok : Names → List Mate → List Mate → Bool
+mates_ok N D [] = true
+mates_ok N D (d ∷ ds) = cond (mate_ok N D d) (mates_ok N D ds) false
+
+pub mates-ok-is : (N : Names) (D ds : List Mate) → mates_ok N D ds ≡ true → (j : ℕ) (d : Mate) → get_elem? ds j ≡ some d → mate_ok N D d ≡ true
+mates-ok-is N D [] h j d g = absurd (cc (g))
+mates-ok-is N D (e ∷ ds) h zero d g = let same : e ≡ d = cc (g) in subst (λ z. mate_ok N D z ≡ true) same (both (mate_ok N D e) (mates_ok N D ds) h).0
+mates-ok-is N D (e ∷ ds) h (suc j) d g = mates-ok-is N D ds (both (mate_ok N D e) (mates_ok N D ds) h).1 j d g
+
+-- ---- What a process answers of them
+
+-- With values of its types a call of it enters its body, and nothing else happens.
+pub record Enters (bs0 : List Code) (d : Mate) (p : Process) (w : Version) : Type 0 where
+  pub fv : Value
+  pub goes_in : (cd : Code) (F : Frame) (xs : List Operand) (vals : List Value) → HasAll (Mate.tys d) vals → traverse (read_m cd) xs (elsewhere F (bare_at p w)) ≡ (done vals, elsewhere F (bare_at p w)) →
+    s_call_with (some bs0) cd (mate_op d ∷ xs) (elsewhere F (bare_at p w)) ≡ (done (enter (Mate.ke d) (entry_frame (Mate.ke d) (Mate.code d) (fv ∷ vals) w)), elsewhere F (bare_at p w))
+  -- The same of a call of its function as a value.
+  pub by_read : Mate.home d ≡ true → (cd : Code) (F : Frame) (i : ℕ) (xs : List Operand) (vals : List Value) → read cd (ssa i) (elsewhere F (bare_at p w)) ≡ ok (function (Fn.num (Mate.decl d)) (Fn.own (Mate.decl d))) →
+    HasAll (Mate.tys d) vals → traverse (read_m cd) xs (elsewhere F (bare_at p w)) ≡ (done vals, elsewhere F (bare_at p w)) →
+    s_call_with (some bs0) cd (ssa i ∷ xs) (elsewhere F (bare_at p w)) ≡ (done (enter (Mate.ke d) (entry_frame (Mate.ke d) (Mate.code d) (fv ∷ vals) w)), elsewhere F (bare_at p w))
+
+-- Whether a callee is read from `Main` (`true`) or named as Base's, its name, and the declaration of its type, for one of `Main`.
+abbrev pub Named : Type 0
+Named = Bool × List ℕ × Fn
+
+abbrev pub name_op : Named → Operand
+name_op f = cond f.0 (global main f.1) (global base f.1)
+
+-- What is read of a process for the call that is written out: as of a kept one. Of its value's type and its shapes `Enters` asks nothing.
+abbrev pub written_mate : Code → Named → List Ty → ℕ → Mate
+written_mate e f tys ke = record { home = f.0; name = f.1; decl = f.2; tys = tys; rt = i64; ke = ke; code = e; shapes = [] }
+
+-- Of the operators, and of the callee `f`, which is body `ke`.
+pub record Readings (N : Names) (e : Code) (f : Named) (tys : List Ty) (bs0 : List Code) (ke : ℕ) (p : Process) (w : Version) : Type 0 where
+  pub operates : Operates bs0 (bare_at p w)
+  pub names : (o : Op) → (y : Value) × (read e (global base (op_name o)) (bare_at p w) ≡ ok y)
+  pub callee : Enters bs0 (written_mate e f tys ke) p w
+  pub reads : Reading bs0 (bare_at p w) N
+
+abbrev pub Meets : List Code → List Mate → Process → Version → Type 0
+Meets bs0 D p w = (j : ℕ) (d : Mate) → get_elem? D j ≡ some d → Enters bs0 d p w
+
+pub by-value : (bs0 : List Code) (cd : Code) (f : List ℕ) (xs : List Operand) (F : Frame) (n : Machine) (fv : Value) (vals : List Value) → read_global (Machine.frame n).at f (Machine.process n) ≡ ok fv → b.builtin_of fv ≡ none →
+  traverse (read_m cd) xs (elsewhere F n) ≡ (done vals, elsewhere F n) →
+  s_call_with (some bs0) cd (global main f ∷ xs) (elsewhere F n) ≡ s_fn (some bs0) (decl_of fv) fv vals (elsewhere F n)
+by-value bs0 cd f xs F n fv vals a b2 r = rw (a, b2, r) refl
+
+by-read : (bs0 : List Code) (cd : Code) (i : ℕ) (xs : List Operand) (F : Frame) (n : Machine) (fv : Value) (vals : List Value) → read cd (ssa i) (elsewhere F n) ≡ ok fv → b.builtin_of fv ≡ none →
+  traverse (read_m cd) xs (elsewhere F n) ≡ (done vals, elsewhere F n) →
+  s_call_with (some bs0) cd (ssa i ∷ xs) (elsewhere F n) ≡ s_fn (some bs0) (decl_of fv) fv vals (elsewhere F n)
+by-read bs0 cd i xs F n fv vals a b2 r = rw (a, b2, r) refl
+
+-- A call of it, however the code names it.
+pub calls-it : (bs0 : List Code) (d : Mate) (p : Process) (w : Version) (e : Enters bs0 d p w) (cd : Code) (sh : Shape) (F : Frame) (x : Operand) (xs : List Operand) (vals : List Value) → Fit sh F →
+  callee_at sh (Mate.home d) (Mate.name d) (Mate.decl d) x ≡ true → HasAll (Mate.tys d) vals → traverse (read_m cd) xs (elsewhere F (bare_at p w)) ≡ (done vals, elsewhere F (bare_at p w)) →
+  s_call_with (some bs0) cd (x ∷ xs) (elsewhere F (bare_at p w)) ≡ (done (enter (Mate.ke d) (entry_frame (Mate.ke d) (Mate.code d) (Enters.fv e ∷ vals) w)), elsewhere F (bare_at p w))
+calls-it bs0 d p w e cd sh F x xs vals fit who h r = elim (callee-is sh (Mate.home d) (Mate.name d) (Mate.decl d) x who) [
+  | inl same ↦ ap (λ z. s_call_with (some bs0) cd (z ∷ xs) (elsewhere F (bare_at p w))) same ∙ Enters.goes_in e cd F xs vals h r
+  | inr (i, same, home, ty) ↦
+      let v = typed-read sh F cd (bare_at p w) (ssa i) (fn (Fn.num (Mate.decl d)) (Fn.own (Mate.decl d))) fit ty in
+      ap (λ z. s_call_with (some bs0) cd (z ∷ xs) (elsewhere F (bare_at p w))) same ∙ Enters.by_read e home cd F i xs vals (v.1 ∙ ap ok v.2) h r
+]
+
+-- A function of `Main` that isn't a builtin: what `s_fn` answers is enough.
+pub main-enters : (bs0 : List Code) (d : Mate) (p : Process) (w : Version) → Mate.home d ≡ true → (fv : Value) → read_global w (Mate.name d) p ≡ ok fv → fv ≡ function (Fn.num (Mate.decl d)) (Fn.own (Mate.decl d)) → b.builtin_of fv ≡ none →
+  ((vals : List Value) → HasAll (Mate.tys d) vals → s_fn (some bs0) (decl_of fv) fv vals (bare_at p w) ≡ (done (enter (Mate.ke d) (entry_frame (Mate.ke d) (Mate.code d) (fv ∷ vals) w)), bare_at p w)) →
+  Enters bs0 d p w
+main-enters bs0 d p w home fv named value_ plain_fn enters = record { fv = fv;
+  by_read = λ home2 cd F i xs vals a h r. by-read bs0 cd i xs F (bare_at p w) fv vals (a ∙ ap ok (sym value_)) plain_fn r
+    ∙ blind-s_fn F (some bs0) (decl_of fv) fv vals (bare_at p w) ∙ ap (λ z. (z.0, elsewhere F z.1)) (enters vals h);
+  goes_in = λ cd F xs vals h r.
+  ap (λ z. s_call_with (some bs0) cd (cond z (global main (Mate.name d)) (global base (Mate.name d)) ∷ xs) (elsewhere F (bare_at p w))) home
+    ∙ by-value bs0 cd (Mate.name d) xs F (bare_at p w) fv vals named plain_fn r ∙ blind-s_fn F (some bs0) (decl_of fv) fv vals (bare_at p w) ∙ ap (λ z. (z.0, elsewhere F z.1)) (enters vals h) }
+
+-- For a function of Base: what the machine answers for its name suffices.
+pub base-enters : (bs0 : List Code) (d : Mate) (p : Process) (w : Version) → Mate.home d ≡ false → ((xs : List Operand) → is_rethrow (global base (Mate.name d)) xs ≡ false) → (fv : Value) →
+  ((vals : List Value) → HasAll (Mate.tys d) vals → by_its_name bs0 (global base (Mate.name d)) (Mate.name d) vals (bare_at p w) ≡ (done (enter (Mate.ke d) (entry_frame (Mate.ke d) (Mate.code d) (fv ∷ vals) w)), bare_at p w)) →
+  Enters bs0 d p w
+base-enters bs0 d p w home stays_ fv enters = record { fv = fv; by_read = λ home2 cd F i xs vals a h r. absurd (cc (sym home ∙ home2)); goes_in = λ cd F xs vals h r.
+  let k : List Value → MS Machine Called = by_its_name bs0 (global base (Mate.name d)) (Mate.name d) in
+  let E : Machine = elsewhere F (bare_at p w) in
+  ap (λ z. s_call_with (some bs0) cd (cond z (global main (Mate.name d)) (global base (Mate.name d)) ∷ xs) E) home
+    ∙ skips (is_rethrow (global base (Mate.name d)) xs) false rethrow_m rethrow_m (bind (traverse (read_m cd) xs) k) E (stays_ xs) refl
+    ∙ ap (λ r. bind_step r k) r
+    ∙ its-name-blind bs0 (global base (Mate.name d)) (Mate.name d) F vals (bare_at p w) ∙ ap (λ z. (z.0, elsewhere F z.1)) (enters vals h) }
+
+-- **A kept call, one step:** it enters the body with a frame of its first shape, and the caller's frame has the next shape once a
+-- value of the right type comes back.
+pub kept-step : (bs0 : List Code) (D : List Mate) (p : Process) (w : Version) (cd : Code) (sh : Shape) (i : ℕ) (st : Stmt) (d : Mate) (sh2 : Shape) (F : Frame) →
+  Keeps D sh i st d sh2 → Enters bs0 d p w → Fit sh F →
+  (fr : Frame) × (s_step (some bs0) cd i (julia st) (elsewhere F (bare_at p w)) ≡ (done (s_call (Mate.ke d) fr (dest_of i st)), elsewhere F (bare_at p w))) ×
+    (Frame.at fr ≡ w) × Fit (entry_shape (Mate.code d) (Mate.tys d)) fr
+kept-step bs0 D p w cd sh i st d sh2 F k e fit =
+  let r = typed-reads sh F cd (bare_at p w) (Keeps.args k) (Mate.tys d) fit (Keeps.typed k) in
+  let fr : Frame = entry_frame (Mate.ke d) (Mate.code d) (Enters.fv e ∷ r.0) w in
+  (fr, Keeps.steps k bs0 cd (elsewhere F (bare_at p w)) (done (enter (Mate.ke d) fr)) (elsewhere F (bare_at p w)) (calls-it bs0 d p w e cd sh F (Keeps.callee k) (Keeps.args k) r.0 fit (Keeps.who k) r.1 r.3),
+    refl, entry-fits (Mate.ke d) (Mate.code d) (Mate.tys d) (Enters.fv e) r.0 w r.1)

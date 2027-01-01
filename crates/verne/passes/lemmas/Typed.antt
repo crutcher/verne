@@ -1,0 +1,781 @@
+-- A class of calls that can be written out, by a check on the code: `Int64`s and `Bool`s, no loop in the callee.
+--
+-- A *shape* says which slots and values of a frame hold an `Int64` or a `Bool` at a statement; of the others it says nothing. The pass
+-- hands one shape for each statement of the caller and the callee. `checked` is the check: each statement's operands have the types
+-- that it needs, and what it leaves has the shape of each statement that may come next. How the shapes were found doesn't matter.
+--
+-- A call of an operator that the machine has as a leaf (`Op`), on values of its types, is the only call besides the one written out. `>`, `>=` and
+-- `!=` are functions of the prelude, so calls themselves.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use set, length, get_elem?, get_or, replicate, get_or-set_same, get_or-set-ne, length-set, length-map, length-replicate
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Outcome, int, bool, nothing, function, ok, thrown
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.types.types use builtins-COUNT
+from Rattle.ir.specs use Operand, literal, ssa, slot, base, main, global, Stmt, call, ret, goto, gotoifnot, assign, atom, newvar, to_slot, rhs_call, rhs_atom
+from Rattle.xir.specs use XStmt, julia
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Machine, Frame, Control, next, jump, returned, plain, read, read_m, read_global, s_step, s_call_with, Called, ready, to_ssa, to_place, on_called
+from Rattle.eval.specs.Monad use MS, Step, bind, traverse
+from Rattle.passes.specs.Lemmas.Elsewhere use elsewhere
+from Rattle.passes.specs.Lemmas.Renamed use Places, easy, operands, assigned, Wr, to_slot_, to_value, wrote_in, skips, by_its_name, its-name-blind
+from Rattle.passes.specs.Lemmas.WriteOutFrames use InB, AllB, WrB, past-end
+from Rattle.eval.specs.EvalIr use rethrow_m, is_rethrow
+
+-- ---- Types and operators
+
+abbrev pub alike : List ℕ → List ℕ → Bool
+alike [] [] = true
+alike [] (y ∷ ys) = false
+alike (x ∷ xs) [] = false
+alike (x ∷ xs) (y ∷ ys) = cond (eqb x y) (alike xs ys) false
+
+pub alike-is : (xs ys : List ℕ) → alike xs ys ≡ true → xs ≡ ys
+alike-is [] [] h = refl
+alike-is [] (y ∷ ys) h = absurd (cc (h))
+alike-is (x ∷ xs) [] h = absurd (cc (h))
+alike-is (x ∷ xs) (y ∷ ys) h = elim (eqb x y) as (λ q. eqb x y ≡ q → cond q (alike xs ys) false ≡ true → x ∷ xs ≡ y ∷ ys) [
+  | true ↦ λ e t. let same : x ≡ y = grind (e) in ap (λ z. z ∷ xs) same ∙ ap (λ z. y ∷ z) (alike-is xs ys t)
+  | false ↦ λ e t. absurd (cc (t))
+] refl h
+
+-- `fn d n`: one value only, the function `n` whose type is declaration `d`.
+pub data Ty : Type 0 where
+  i64 truth nil : Ty
+  fn : ℕ → List ℕ → Ty
+
+abbrev pub Has : Ty → Value → Type 0
+Has i64 v = (n : ℕ) × (v ≡ int n)
+Has truth v = (q : Bool) × (v ≡ bool q)
+Has nil v = v ≡ nothing
+Has (fn d n) v = v ≡ function d n
+
+abbrev pub eq_ty : Ty → Ty → Bool
+eq_ty i64 i64 = true
+eq_ty truth truth = true
+eq_ty nil nil = true
+eq_ty (fn d n) (fn e m) = cond (eqb d e) (alike n m) false
+eq_ty a b = false
+
+pub eq-ty-is : (a b : Ty) → eq_ty a b ≡ true → a ≡ b
+eq-ty-is i64 i64 h = refl
+eq-ty-is truth truth h = refl
+eq-ty-is nil nil h = refl
+eq-ty-is (fn d n) (fn e m) h = elim (eqb d e) as (λ q. eqb d e ≡ q → cond q (alike n m) false ≡ true → fn d n ≡ fn e m) [
+  | true ↦ λ a b. let same : d ≡ e = grind (a) in ap (λ z. fn z n) same ∙ ap (fn e) (alike-is n m b)
+  | false ↦ λ a b. absurd (cc (b))
+] refl h
+eq-ty-is a b h = absurd (cc (h))
+
+pub data Op : Type 0 where
+  add sub mul le lt eq neg add3 : Op
+
+abbrev pub op_name : Op → List ℕ
+op_name add = bytes "+"
+op_name sub = bytes "-"
+op_name mul = bytes "*"
+op_name le = bytes "<="
+op_name lt = bytes "<"
+op_name eq = bytes "=="
+op_name neg = bytes "!"
+op_name add3 = bytes "+"
+
+abbrev pub op_ty : Op → Ty
+op_ty add = i64
+op_ty sub = i64
+op_ty mul = i64
+op_ty add3 = i64
+op_ty other = truth
+
+-- The types that it takes. One name may have several (`+`).
+abbrev pub op_args : Op → List Ty
+op_args neg = truth ∷ []
+op_args add3 = i64 ∷ i64 ∷ i64 ∷ []
+op_args other = i64 ∷ i64 ∷ []
+
+abbrev pub same_tys : List Ty → List Ty → Bool
+same_tys [] [] = true
+same_tys [] (b ∷ bs) = false
+same_tys (a ∷ as_) [] = false
+same_tys (a ∷ as_) (b ∷ bs) = cond (eq_ty a b) (same_tys as_ bs) false
+
+same-tys-is : (xs ys : List Ty) → same_tys xs ys ≡ true → xs ≡ ys
+same-tys-is [] [] h = refl
+same-tys-is [] (b ∷ bs) h = absurd (cc (h))
+same-tys-is (a ∷ as_) [] h = absurd (cc (h))
+same-tys-is (a ∷ as_) (b ∷ bs) h = elim (eq_ty a b) as (λ q. eq_ty a b ≡ q → cond q (same_tys as_ bs) false ≡ true → a ∷ as_ ≡ b ∷ bs) [
+  | true ↦ λ e r. ap (λ z. z ∷ as_) (eq-ty-is a b e) ∙ ap (λ z. b ∷ z) (same-tys-is as_ bs r)
+  | false ↦ λ e r. absurd (cc (r))
+] refl h
+
+abbrev pub find_op : List Op → List ℕ → List Ty → Option Op
+find_op [] n tys = none
+find_op (o ∷ os) n tys = cond (alike (op_name o) n && same_tys (op_args o) tys) (some o) (find_op os n tys)
+
+find-op-is : (os : List Op) (n : List ℕ) (tys : List Ty) (o : Op) → find_op os n tys ≡ some o → (op_name o ≡ n) × (op_args o ≡ tys)
+find-op-is [] n tys o h = absurd (cc (h))
+find-op-is (x ∷ os) n tys o h = by (alike (op_name x) n) (same_tys (op_args x) tys) refl refl h (find-op-is os n tys o)
+  where
+    by : (p q : Bool) → alike (op_name x) n ≡ p → same_tys (op_args x) tys ≡ q → cond (p && q) (some x) (find_op os n tys) ≡ some o → (find_op os n tys ≡ some o → (op_name o ≡ n) × (op_args o ≡ tys)) →
+      (op_name o ≡ n) × (op_args o ≡ tys)
+    by true true a b e later = let same : x ≡ o = cc (e) in (ap op_name (sym same) ∙ alike-is (op_name x) n a, ap op_args (sym same) ∙ same-tys-is (op_args x) tys b)
+    by true false a b e later = later e
+    by false q a b e later = later e
+
+abbrev pub ops : List Op
+ops = add ∷ sub ∷ mul ∷ le ∷ lt ∷ eq ∷ neg ∷ add3 ∷ []
+
+-- ---- Shapes
+
+pub record Shape : Type 0 where
+  pub slots : List (Option Ty)
+  pub values : List (Option Ty)
+
+-- The first slot is the function itself, and has no type here.
+abbrev pub ty_of : Shape → Operand → Option Ty
+ty_of sh (slot (suc (suc s))) = get_or (Shape.slots sh) (suc s) none
+ty_of sh (ssa (suc i)) = get_or (Shape.values sh) i none
+ty_of sh (literal (int n)) = some i64
+ty_of sh (literal (bool q)) = some truth
+ty_of sh (literal nothing) = some nil
+ty_of sh other = none
+
+abbrev pub is_ty : Ty → Option Ty → Bool
+is_ty t none = false
+is_ty t (some u) = eq_ty u t
+
+pub is-ty-is : (t : Ty) (o : Option Ty) → is_ty t o ≡ true → o ≡ some t
+is-ty-is t none h = absurd (cc (h))
+is-ty-is t (some u) h = ap some (eq-ty-is u t h)
+
+abbrev pub arg_tys : Shape → List Operand → Option (List Ty)
+arg_tys sh [] = some []
+arg_tys sh (x ∷ xs) = elim (ty_of sh x) [ | none ↦ none | some t ↦ elim (arg_tys sh xs) [ | none ↦ none | some ts ↦ some (t ∷ ts) ] ]
+
+abbrev pub out_op : List ℕ → Option (List Ty) → Option Ty
+out_op n none = none
+out_op n (some tys) = elim (find_op ops n tys) [ | none ↦ none | some o ↦ some (op_ty o) ]
+
+abbrev pub fn_at : ℕ → ℕ
+fn_at k = builtins-COUNT + k - 1
+
+-- The declaration of an operator's function: where the value that `Main` and Base have under its name stands in the operations' table.
+abbrev pub op_fn : Op → ℕ
+op_fn add = fn_at 1
+op_fn add3 = fn_at 1
+op_fn sub = fn_at 2
+op_fn mul = fn_at 3
+op_fn eq = fn_at 15
+op_fn lt = fn_at 16
+op_fn le = fn_at 17
+op_fn neg = fn_at 20
+
+-- A call of a value that is known to be a function: an operator's.
+abbrev pub out_known : Option Ty → Option (List Ty) → Option Ty
+out_known (some (fn d n)) (some tys) = elim (find_op ops n tys) [ | none ↦ none | some o ↦ cond (eqb (op_fn o) d) (some (op_ty o)) none ]
+out_known t tys = none
+
+abbrev pub out_call : Shape → List Operand → Option Ty
+out_call sh (global base n ∷ xs) = out_op n (arg_tys sh xs)
+out_call sh (ssa i ∷ xs) = out_known (ty_of sh (ssa i)) (arg_tys sh xs)
+out_call sh other = none
+
+-- Which operator a typed call is of.
+op-of-call : (sh : Shape) (n : List ℕ) (xs : List Operand) (t : Ty) → out_op n (arg_tys sh xs) ≡ some t → (o : Op) × (op_name o ≡ n) × (arg_tys sh xs ≡ some (op_args o)) × (op_ty o ≡ t)
+op-of-call sh n xs t h = by (arg_tys sh xs) refl h
+  where
+    found : (tys : List Ty) (r : Option Op) → find_op ops n tys ≡ r → elim r [ | none ↦ none | some o ↦ some (op_ty o) ] ≡ some t → (o : Op) × (op_name o ≡ n) × (op_args o ≡ tys) × (op_ty o ≡ t)
+    found tys none e z = absurd (cc (z))
+    found tys (some o) e z = let r = find-op-is ops n tys o e in (o, r.0, r.1, cc (z))
+    by : (a : Option (List Ty)) → arg_tys sh xs ≡ a → out_op n a ≡ some t → (o : Op) × (op_name o ≡ n) × (arg_tys sh xs ≡ some (op_args o)) × (op_ty o ≡ t)
+    by none e z = absurd (cc (z))
+    by (some tys) e z = let r = found tys (find_op ops n tys) refl z in (r.0, r.1, e ∙ ap some (sym r.2), r.3)
+
+op-of-known : (f : Option Ty) (a : Option (List Ty)) (t : Ty) → out_known f a ≡ some t →
+  (o : Op) × (f ≡ some (fn (op_fn o) (op_name o))) × (a ≡ some (op_args o)) × (op_ty o ≡ t)
+op-of-known (some (fn d n)) (some tys) t h = found (find_op ops n tys) refl h
+  where
+    found : (r : Option Op) → find_op ops n tys ≡ r → elim r [ | none ↦ none | some o ↦ cond (eqb (op_fn o) d) (some (op_ty o)) none ] ≡ some t →
+      (o : Op) × (some (fn d n) ≡ some (fn (op_fn o) (op_name o))) × (some tys ≡ some (op_args o)) × (op_ty o ≡ t)
+    found none e z = absurd (cc (z))
+    found (some o) e z = let r = find-op-is ops n tys o e in elim (eqb (op_fn o) d) as (λ q. eqb (op_fn o) d ≡ q → cond q (some (op_ty o)) none ≡ some t →
+        (o : Op) × (some (fn d n) ≡ some (fn (op_fn o) (op_name o))) × (some tys ≡ some (op_args o)) × (op_ty o ≡ t)) [
+      | true ↦ λ a b. let same : d ≡ op_fn o = grind (a) in (o, ap (λ z. some (fn z n)) same ∙ ap (λ z. some (fn (op_fn o) z)) (sym r.0), ap some (sym r.1), cc (b))
+      | false ↦ λ a b. absurd (cc (b))
+    ] refl z
+op-of-known f a t h = absurd (cc (h))
+
+-- No operator is `rethrow`.
+op-stays : (o : Op) (xs : List Operand) → is_rethrow (global base (op_name o)) xs ≡ false
+op-stays add xs = refl
+op-stays sub xs = refl
+op-stays mul xs = refl
+op-stays le xs = refl
+op-stays lt xs = refl
+op-stays eq xs = refl
+op-stays neg xs = refl
+op-stays add3 xs = refl
+
+abbrev pub put_value : Shape → ℕ → Option Ty → Option Shape
+put_value sh i none = none
+put_value sh i (some t) = some (record { slots = Shape.slots sh; values = set (Shape.values sh) (i - 1) (some t) })
+
+abbrev pub put_slot : Shape → ℕ → Option Ty → Option Shape
+put_slot sh s none = none
+put_slot sh s (some t) = cond (ltb s (length (Shape.slots sh))) (some (record { slots = set (Shape.slots sh) s (some t); values = Shape.values sh })) none
+
+-- A slot that is made undefined.
+abbrev pub put_none : Shape → ℕ → Option Shape
+put_none sh s = cond (ltb s (length (Shape.slots sh))) (some (record { slots = set (Shape.slots sh) s none; values = Shape.values sh })) none
+
+-- The names of `Main` that the code reads, each with the function that it has to hold: its type's declaration, the name that is read, and the
+-- function's own name (`>` holds Base's `Base.>`).
+abbrev pub Names : Type 0
+Names = List (ℕ × List ℕ × List ℕ)
+
+abbrev pub name_ty : Names → List ℕ → Option Ty
+name_ty [] n = none
+name_ty (a ∷ N) n = cond (alike a.1 n) (some (fn a.0 a.2)) (name_ty N n)
+
+-- The operator that a name of Base's is. `+` on three has the name of `+`, and so its value.
+abbrev pub op_in : List Op → List ℕ → Option Op
+op_in [] n = none
+op_in (o ∷ os) n = cond (alike (op_name o) n) (some o) (op_in os n)
+
+abbrev pub all_ops : List Op
+all_ops = add ∷ sub ∷ mul ∷ le ∷ lt ∷ eq ∷ neg ∷ []
+
+abbrev pub base_op : List ℕ → Option Op
+base_op n = op_in all_ops n
+
+abbrev pub op_type : Option Op → Option Ty
+op_type none = none
+op_type (some o) = some (fn (op_fn o) (op_name o))
+
+op-in-is : (os : List Op) (n : List ℕ) (o : Op) → op_in os n ≡ some o → op_name o ≡ n
+op-in-is [] n o e = absurd (cc (e))
+op-in-is (a ∷ os) n o e = elim (alike (op_name a) n) as (λ z. alike (op_name a) n ≡ z → cond z (some a) (op_in os n) ≡ some o → op_name o ≡ n) [
+  | true ↦ λ x y. ap op_name (sym (cc (y))) ∙ alike-is (op_name a) n x
+  | false ↦ λ x y. op-in-is os n o y
+] refl e
+
+op-type-is : (n : List ℕ) (t : Ty) → op_type (base_op n) ≡ some t → (o : Op) × (op_name o ≡ n) × (fn (op_fn o) (op_name o) ≡ t)
+op-type-is n t e = by (base_op n) refl e
+  where
+    by : (x : Option Op) → base_op n ≡ x → op_type x ≡ some t → (o : Op) × (op_name o ≡ n) × (fn (op_fn o) (op_name o) ≡ t)
+    by none a b = absurd (cc (b))
+    by (some o) a b = (o, op-in-is all_ops n o a, cc (b))
+
+abbrev pub read_ty : Names → Shape → Operand → Option Ty
+read_ty N sh (global main n) = name_ty N n
+read_ty N sh (global base n) = op_type (base_op n)
+read_ty N sh x = ty_of sh x
+
+-- The shape after statement `i`, if its operands have the types that it needs.
+abbrev pub out : Names → Shape → ℕ → Stmt → Option Shape
+out N sh i (call xs) = put_value sh i (out_call sh xs)
+out N sh i (atom x) = put_value sh i (read_ty N sh x)
+out N sh i (newvar (suc (suc s))) = put_none sh (suc s)
+out N sh i (assign (to_slot (suc (suc s))) (rhs_call xs)) = put_slot sh (suc s) (out_call sh xs)
+out N sh i (assign (to_slot (suc (suc s))) (rhs_atom x)) = put_slot sh (suc s) (ty_of sh x)
+out N sh i (goto l) = some sh
+out N sh i (gotoifnot x l) = cond (is_ty truth (ty_of sh x)) (some sh) none
+out N sh i other = none
+
+abbrev pub nexts : ℕ → Stmt → List ℕ
+nexts i (goto l) = l ∷ []
+nexts i (gotoifnot x l) = suc i ∷ l ∷ []
+nexts i other = suc i ∷ []
+
+-- The first says no more than the second.
+abbrev pub less_said : List (Option Ty) → List (Option Ty) → Bool
+less_said [] [] = true
+less_said [] (y ∷ ys) = false
+less_said (x ∷ xs) [] = false
+less_said (none ∷ xs) (y ∷ ys) = less_said xs ys
+less_said (some t ∷ xs) (y ∷ ys) = cond (is_ty t y) (less_said xs ys) false
+
+pub less-said-is : (xs ys : List (Option Ty)) → less_said xs ys ≡ true →
+  (length xs ≡ length ys) × ((k : ℕ) (t : Ty) → get_or xs k none ≡ some t → get_or ys k none ≡ some t)
+less-said-is [] [] h = (refl, λ k t e. e)
+less-said-is [] (y ∷ ys) h = absurd (cc (h))
+less-said-is (none ∷ xs) [] h = absurd (cc (h))
+less-said-is (some t ∷ xs) [] h = absurd (cc (h))
+less-said-is (none ∷ xs) (y ∷ ys) h = let r = less-said-is xs ys h in (ap (λ z. suc z) r.0, there r.1)
+  where
+    there : ((k : ℕ) (t : Ty) → get_or xs k none ≡ some t → get_or ys k none ≡ some t) → (k : ℕ) (t : Ty) → get_or (none ∷ xs) k none ≡ some t → get_or (y ∷ ys) k none ≡ some t
+    there r zero t e = absurd (cc (e))
+    there r (suc k) t e = r k t e
+less-said-is (some u ∷ xs) (y ∷ ys) h = elim (is_ty u y) as (λ q. is_ty u y ≡ q → cond q (less_said xs ys) false ≡ true →
+    (length (some u ∷ xs) ≡ length (y ∷ ys)) × ((k : ℕ) (t : Ty) → get_or (some u ∷ xs) k none ≡ some t → get_or (y ∷ ys) k none ≡ some t)) [
+  | true ↦ λ e t. let r = less-said-is xs ys t in (ap (λ z. suc z) r.0, there (is-ty-is u y e) r.1)
+  | false ↦ λ e t. absurd (cc (t))
+] refl h
+  where
+    there : y ≡ some u → ((k : ℕ) (t : Ty) → get_or xs k none ≡ some t → get_or ys k none ≡ some t) → (k : ℕ) (t : Ty) → get_or (some u ∷ xs) k none ≡ some t → get_or (y ∷ ys) k none ≡ some t
+    there same r zero t e = same ∙ e
+    there same r (suc k) t e = r k t e
+
+-- ---- Frames of a shape
+
+abbrev pub Holds : List (Option Ty) → List (Option Value) → Type 0
+Holds ts vs = (length vs ≡ length ts) × ((k : ℕ) (t : Ty) → get_or ts k none ≡ some t → (v : Value) × (get_or vs k none ≡ some v) × Has t v)
+
+abbrev pub Fit : Shape → Frame → Type 0
+Fit sh F = Holds (Shape.slots sh) (Frame.slots F) × Holds (Shape.values sh) (Frame.values F)
+
+pub holds-less : (xs ys : List (Option Ty)) (vs : List (Option Value)) → less_said xs ys ≡ true → Holds ys vs → Holds xs vs
+holds-less xs ys vs h held = let r = less-said-is xs ys h in (held.0 ∙ sym r.0, λ k t e. held.1 k t (r.1 k t e))
+
+pub holds-set : (ts : List (Option Ty)) (vs : List (Option Value)) (i : ℕ) (t : Ty) (v : Value) → Holds ts vs → Has t v → Holds (set ts i (some t)) (set vs i (some v))
+holds-set ts vs i t v h ht = (length-set vs i (some v) ∙ h.0 ∙ sym (length-set ts i (some t)), λ k u e. elim (ℕ_discrete k i) [
+    | yes q ↦
+        let far : k < length (set ts i (some t)) = past-end (set ts i (some t)) k u e in
+        let lt : i < length ts = omega (far, q, length-set ts i (some t)) in
+        let same : some t ≡ some u = sym (get_or-set_same ts i (some t) none lt) ∙ ap (λ z. get_or (set ts i (some t)) z none) (sym q) ∙ e in
+        let same2 : t ≡ u = cc (same) in
+        (v, ap (λ z. get_or (set vs i (some v)) z none) q ∙ get_or-set_same vs i (some v) none (omega (lt, h.0)), subst (λ z. Has z v) same2 ht)
+    | no far ↦ let r = h.1 k u (sym (get_or-set-ne ts i k (some t) none (λ z. far (sym z))) ∙ e) in
+        (r.0, get_or-set-ne vs i k (some v) none (λ z. far (sym z)) ∙ r.1, r.2)
+  ])
+
+holds-unset : (ts : List (Option Ty)) (vs : List (Option Value)) (i : ℕ) → Holds ts vs → Holds (set ts i none) (set vs i none)
+holds-unset ts vs i h = (length-set vs i none ∙ h.0 ∙ sym (length-set ts i none), λ k u e. elim (ℕ_discrete k i) [
+    | yes q ↦
+        let far : k < length (set ts i none) = past-end (set ts i none) k u e in
+        let lt : i < length ts = omega (far, q, length-set ts i none) in
+        absurd (cc (sym (get_or-set_same ts i none none lt) ∙ ap (λ z. get_or (set ts i none) z none) (sym q) ∙ e))
+    | no far ↦ let r = h.1 k u (sym (get_or-set-ne ts i k none none (λ z. far (sym z))) ∙ e) in
+        (r.0, get_or-set-ne vs i k none none (λ z. far (sym z)) ∙ r.1, r.2)
+  ])
+
+slot-at : (F : Frame) (cd : Code) (n : Machine) (s : ℕ) (v : Value) → get_or (Frame.slots F) (s - 1) none ≡ some v → read cd (slot s) (elsewhere F n) ≡ ok v
+slot-at F cd n s v h = rw h refl
+
+value-at : (F : Frame) (cd : Code) (n : Machine) (i : ℕ) (v : Value) → get_or (Frame.values F) (i - 1) none ≡ some v → read cd (ssa i) (elsewhere F n) ≡ ok v
+value-at F cd n i v h = rw h refl
+
+-- An operand that has a type has a value of it, and is in range.
+pub typed-read : (sh : Shape) (F : Frame) (cd : Code) (n : Machine) (x : Operand) (t : Ty) → Fit sh F → ty_of sh x ≡ some t → (v : Value) × (read cd x (elsewhere F n) ≡ ok v) × Has t v
+typed-read sh F cd n (slot (suc (suc s))) t h e = let r = h.0.1 (suc s) t e in (r.0, slot-at F cd n (suc (suc s)) r.0 (ap (λ z. get_or (Frame.slots F) z none) omega ∙ r.1), r.2)
+typed-read sh F cd n (ssa (suc i)) t h e = let r = h.1.1 i t e in (r.0, value-at F cd n (suc i) r.0 (ap (λ z. get_or (Frame.values F) z none) omega ∙ r.1), r.2)
+typed-read sh F cd n (literal (int k)) t h e = let same : i64 ≡ t = cc (e) in (int k, refl, subst (λ z. Has z (int k)) same (k, refl))
+typed-read sh F cd n (literal (bool q)) t h e = let same : truth ≡ t = cc (e) in (bool q, refl, subst (λ z. Has z (bool q)) same (q, refl))
+typed-read sh F cd n (literal nothing) t h e = let same : nil ≡ t = cc (e) in (nothing, refl, subst (λ z. Has z nothing) same refl)
+typed-read sh F cd n other t h e = absurd (cc (e))
+
+pub typed-in : (sh : Shape) (x : Operand) (t : Ty) → ty_of sh x ≡ some t → InB 1 (length (Shape.slots sh)) (length (Shape.values sh)) x
+typed-in sh (slot (suc (suc s))) t e = (omega, omega (past-end (Shape.slots sh) (suc s) t e))
+typed-in sh (ssa (suc i)) t e = (omega, omega (past-end (Shape.values sh) i t e))
+typed-in sh (literal v) t e = omega
+typed-in sh other t e = absurd (cc (e))
+
+-- What the two writes of a shape come from.
+pub put-value-is : (sh sh2 : Shape) (i : ℕ) (o : Option Ty) → put_value sh i o ≡ some sh2 → (t : Ty) × (o ≡ some t) × (record { slots = Shape.slots sh; values = set (Shape.values sh) (i - 1) (some t) } ≡ sh2)
+put-value-is sh sh2 i none e = absurd (cc (e))
+put-value-is sh sh2 i (some t) e = (t, refl, cc (e))
+
+pub put-slot-is : (sh sh2 : Shape) (s : ℕ) (o : Option Ty) → put_slot sh s o ≡ some sh2 →
+  (t : Ty) × (o ≡ some t) × (record { slots = set (Shape.slots sh) s (some t); values = Shape.values sh } ≡ sh2) × (s < length (Shape.slots sh))
+put-slot-is sh sh2 s none e = absurd (cc (e))
+put-slot-is sh sh2 s (some t) e = elim (ltb s (length (Shape.slots sh))) as (λ q. ltb s (length (Shape.slots sh)) ≡ q →
+    cond q (some (record { slots = set (Shape.slots sh) s (some t); values = Shape.values sh })) none ≡ some sh2 →
+    (u : Ty) × (some t ≡ some u) × (record { slots = set (Shape.slots sh) s (some u); values = Shape.values sh } ≡ sh2) × (s < length (Shape.slots sh))) [
+  | true ↦ λ a b. (t, refl, cc (b), grind (a))
+  | false ↦ λ a b. absurd (cc (b))
+] refl e
+
+pub put-none-is : (sh sh2 : Shape) (s : ℕ) → put_none sh s ≡ some sh2 → (record { slots = set (Shape.slots sh) s none; values = Shape.values sh } ≡ sh2) × (s < length (Shape.slots sh))
+put-none-is sh sh2 s e = elim (ltb s (length (Shape.slots sh))) as (λ q. ltb s (length (Shape.slots sh)) ≡ q →
+    cond q (some (record { slots = set (Shape.slots sh) s none; values = Shape.values sh })) none ≡ some sh2 →
+    (record { slots = set (Shape.slots sh) s none; values = Shape.values sh } ≡ sh2) × (s < length (Shape.slots sh))) [
+  | true ↦ λ a b. (cc (b), grind (a))
+  | false ↦ λ a b. absurd (cc (b))
+] refl e
+
+pub slot-set : (sh : Shape) (F : Frame) (s : ℕ) (t : Ty) (v : Value) → Fit sh F → Has t v →
+  Fit (record { slots = set (Shape.slots sh) (suc s) (some t); values = Shape.values sh }) (wrote_in (to_slot_ (suc (suc s)) (some v)) F)
+slot-set sh F s t v h ht = (subst (λ z. Holds (set (Shape.slots sh) (suc s) (some t)) (set (Frame.slots F) z (some v))) omega (holds-set (Shape.slots sh) (Frame.slots F) (suc s) t v h.0 ht), h.1)
+
+pub both : (p q : Bool) → cond p q false ≡ true → (p ≡ true) × (q ≡ true)
+both true q h = (refl, h)
+both false q h = absurd (cc (h))
+
+abbrev pub HasAll : List Ty → List Value → Type 0
+HasAll [] [] = 0 ≤ 0
+HasAll [] (v ∷ vs) = ⊥
+HasAll (t ∷ ts) [] = ⊥
+HasAll (t ∷ ts) (v ∷ vs) = Has t v × HasAll ts vs
+
+pub args-split : (sh : Shape) (x : Operand) (xs : List Operand) (ts : List Ty) → arg_tys sh (x ∷ xs) ≡ some ts → (t : Ty) × (us : List Ty) × (ty_of sh x ≡ some t) × (arg_tys sh xs ≡ some us) × (ts ≡ t ∷ us)
+args-split sh x xs ts h = by (ty_of sh x) (arg_tys sh xs) refl refl h
+  where
+    by : (o : Option Ty) (r : Option (List Ty)) → ty_of sh x ≡ o → arg_tys sh xs ≡ r → (elim o [ | none ↦ none | some t ↦ elim r [ | none ↦ none | some ts ↦ some (t ∷ ts) ] ]) ≡ some ts →
+      (t : Ty) × (us : List Ty) × (ty_of sh x ≡ some t) × (arg_tys sh xs ≡ some us) × (ts ≡ t ∷ us)
+    by none r eo er h = absurd (cc (h))
+    by (some t) none eo er h = absurd (cc (h))
+    by (some t) (some us) eo er h = (t, us, eo, er, cc (h))
+
+pub args-range : (sh : Shape) (xs : List Operand) (ts : List Ty) → arg_tys sh xs ≡ some ts → AllB 1 (length (Shape.slots sh)) (length (Shape.values sh)) xs
+args-range sh [] ts h = omega
+args-range sh (x ∷ xs) ts h = let q = args-split sh x xs ts h in (typed-in sh x q.0 q.2, args-range sh xs q.1 q.3)
+
+-- Arguments that have types have values of them.
+pub typed-reads : (sh : Shape) (F : Frame) (cd : Code) (n : Machine) (xs : List Operand) (ts : List Ty) → Fit sh F → arg_tys sh xs ≡ some ts →
+  (vals : List Value) × HasAll ts vals × (length vals ≡ length xs) × (traverse (read_m cd) xs (elsewhere F n) ≡ (done vals, elsewhere F n)) ×
+    ((i : ℕ) (a : Operand) → get_elem? xs i ≡ some a → (y : Value) × (get_elem? vals i ≡ some y) × (read cd a (elsewhere F n) ≡ ok y))
+typed-reads sh F cd n [] ts h e = let same : [] ≡ ts = cc (e) in ([], subst (λ z. HasAll z []) same omega, refl, refl, λ i a g. absurd (cc (g)))
+typed-reads sh F cd n (x ∷ xs) ts h e =
+  let q = args-split sh x xs ts e in
+  let v = typed-read sh F cd n x q.0 h q.2 in
+  let r = typed-reads sh F cd n xs q.1 h q.3 in
+  (v.0 ∷ r.0, subst (λ z. HasAll z (v.0 ∷ r.0)) (sym q.4) (v.2, r.1), ap (λ z. suc z) r.2, rw (v.1, r.3) refl, at v.0 r.0 v.1 r.4)
+  where
+    at : (v : Value) (vals : List Value) → read cd x (elsewhere F n) ≡ ok v →
+      ((i : ℕ) (a : Operand) → get_elem? xs i ≡ some a → (y : Value) × (get_elem? vals i ≡ some y) × (read cd a (elsewhere F n) ≡ ok y)) →
+      (i : ℕ) (a : Operand) → get_elem? (x ∷ xs) i ≡ some a → (y : Value) × (get_elem? (v ∷ vals) i ≡ some y) × (read cd a (elsewhere F n) ≡ ok y)
+    at v vals e r zero a g = let same : x ≡ a = cc (g) in (v, refl, subst (λ z. read cd z (elsewhere F n) ≡ ok v) same e)
+    at v vals e r (suc i) a g = r i a g
+
+call-fits : (sh : Shape) (xs : List Operand) (t : Ty) → out_call sh xs ≡ some t → (easy (call xs) ≡ true) × AllB 1 (length (Shape.slots sh)) (length (Shape.values sh)) xs
+call-fits sh (global base n ∷ xs) t e =
+  let o = op-of-call sh n xs t e in
+  (subst (λ z. easy (call (global base z ∷ xs)) ≡ true) o.1 (easy-op o.0), (omega, args-range sh xs (op_args o.0) o.2))
+  where
+    easy-op : (o : Op) → easy (call (global base (op_name o) ∷ xs)) ≡ true
+    easy-op add = refl
+    easy-op sub = refl
+    easy-op mul = refl
+    easy-op le = refl
+    easy-op lt = refl
+    easy-op eq = refl
+    easy-op neg = refl
+    easy-op add3 = refl
+call-fits sh (ssa i ∷ xs) t e = let o = op-of-known (ty_of sh (ssa i)) (arg_tys sh xs) t e in
+  (refl, (typed-in sh (ssa i) (fn (op_fn o.0) (op_name o.0)) o.1, args-range sh xs (op_args o.0) o.2))
+call-fits sh other t e = absurd (cc (e))
+
+abbrev pub AllJ : (ℕ → Type 0) → List ℕ → Type 0
+AllJ Q [] = 0 ≤ 0
+AllJ Q (j ∷ js) = Q j × AllJ Q js
+
+abbrev pub returns_ : Stmt → Option Operand
+returns_ (ret x) = some x
+returns_ other = none
+
+-- A step stays in the body, at a place where `Q` holds.
+abbrev pub Goes : (ℕ → Type 0) → ℕ → Control → Type 0
+Goes Q i next = Q (suc i)
+Goes Q i (jump l) = Q l
+Goes Q i (returned v) = ⊥
+
+-- An operand has a type, or is the name of an operator, or one of the names that `Main` has to hold.
+abbrev pub Known : Names → Shape → Operand → Type 0
+Known N sh x = ((t : Ty) × (ty_of sh x ≡ some t)) ⊎ (((o : Op) × (x ≡ global base (op_name o))) ⊎ ((n : List ℕ) × (t : Ty) × (x ≡ global main n) × (name_ty N n ≡ some t)))
+
+abbrev pub AllKnown : Names → Shape → List Operand → Type 0
+AllKnown N sh [] = 0 ≤ 0
+AllKnown N sh (x ∷ xs) = Known N sh x × AllKnown N sh xs
+
+pub read-known : (N : Names) (sh : Shape) (x : Operand) (t : Ty) → read_ty N sh x ≡ some t → Known N sh x
+read-known N sh (global main n) t h = inr (inr (n, t, refl, h))
+read-known N sh (global base n) t h = let q = op-type-is n t h in inr (inl (q.0, ap (λ z. global base z) (sym q.1)))
+read-known N sh x t h = inl (t, h)
+
+pub args-known : (N : Names) (sh : Shape) (xs : List Operand) (ts : List Ty) → arg_tys sh xs ≡ some ts → AllKnown N sh xs
+args-known N sh [] ts h = omega
+args-known N sh (x ∷ xs) ts h = let q = args-split sh x xs ts h in (inl (q.0, q.2), args-known N sh xs q.1 q.3)
+
+call-known : (N : Names) (sh : Shape) (xs : List Operand) (t : Ty) → out_call sh xs ≡ some t → AllKnown N sh xs
+call-known N sh (global base n ∷ xs) t e = let o = op-of-call sh n xs t e in (inr (inl (o.0, ap (λ z. global base z) (sym o.1))), args-known N sh xs (op_args o.0) o.2)
+call-known N sh (ssa i ∷ xs) t e = let o = op-of-known (ty_of sh (ssa i)) (arg_tys sh xs) t e in (inl (fn (op_fn o.0) (op_name o.0), o.1), args-known N sh xs (op_args o.0) o.2)
+call-known N sh other t e = absurd (cc (e))
+
+-- What such a statement reads is known, and it isn't `ret`.
+pub typed-known : (N : Names) (sh sh2 : Shape) (i : ℕ) (st : Stmt) → out N sh i st ≡ some sh2 → AllKnown N sh (operands st) × (returns_ st ≡ none)
+typed-known N sh sh2 i (call xs) e = let t = put-value-is sh sh2 i (out_call sh xs) e in (call-known N sh xs t.0 t.1, refl)
+typed-known N sh sh2 i (assign (to_slot (suc (suc s))) (rhs_call xs)) e = let t = put-slot-is sh sh2 (suc s) (out_call sh xs) e in (call-known N sh xs t.0 t.1, refl)
+typed-known N sh sh2 i (assign (to_slot (suc (suc s))) (rhs_atom x)) e = let t = put-slot-is sh sh2 (suc s) (ty_of sh x) e in ((inl (t.0, t.1), omega), refl)
+typed-known N sh sh2 i (atom x) e = let t = put-value-is sh sh2 i (read_ty N sh x) e in ((read-known N sh x t.0 t.1, omega), refl)
+typed-known N sh sh2 i (newvar (suc (suc s))) e = (omega, refl)
+typed-known N sh sh2 i (goto l) e = (omega, refl)
+typed-known N sh sh2 i (gotoifnot x l) e = elim (is_ty truth (ty_of sh x)) as (λ b. is_ty truth (ty_of sh x) ≡ b → cond b (some sh) none ≡ some sh2 →
+    AllKnown N sh (x ∷ []) × (returns_ (gotoifnot x l) ≡ none)) [
+  | true ↦ λ a b. ((inl (truth, is-ty-is truth (ty_of sh x) a), omega), refl)
+  | false ↦ λ a b. absurd (cc (b))
+] refl e
+typed-known N sh sh2 i other e = absurd (cc (e))
+
+-- ---- A step
+
+-- What holds of numbers and truth values holds of every list with those types.
+pub on-two : (P : List Value → Type 0) → ((a b : ℕ) → P (int a ∷ int b ∷ [])) → (vals : List Value) → HasAll (i64 ∷ i64 ∷ []) vals → P vals
+on-two P f [] h = absurd h
+on-two P f (x ∷ []) h = absurd h.1
+on-two P f (x ∷ y ∷ z ∷ zs) h = absurd h.1.1
+on-two P f (x ∷ y ∷ []) h = subst (λ v. P (v ∷ y ∷ [])) (sym h.0.1) (subst (λ v. P (int h.0.0 ∷ v ∷ [])) (sym h.1.0.1) (f h.0.0 h.1.0.0))
+
+pub on-three : (P : List Value → Type 0) → ((a b c : ℕ) → P (int a ∷ int b ∷ int c ∷ [])) → (vals : List Value) → HasAll (i64 ∷ i64 ∷ i64 ∷ []) vals → P vals
+on-three P f [] h = absurd h
+on-three P f (x ∷ ys) h = subst (λ v. P (v ∷ ys)) (sym h.0.1) (on-two (λ zs. P (int h.0.0 ∷ zs)) (f h.0.0) ys h.1)
+
+pub on-truth : (P : List Value → Type 0) → ((q : Bool) → P (bool q ∷ [])) → (vals : List Value) → HasAll (truth ∷ []) vals → P vals
+on-truth P f [] h = absurd h
+on-truth P f (x ∷ y ∷ zs) h = absurd h.1
+on-truth P f (x ∷ []) h = subst (λ v. P (v ∷ [])) (sym h.0.1) (f h.0.0)
+
+-- What Base's names of the operators hold, in every process.
+pub op-read : (cd : Code) (m : Machine) (o : Op) → read cd (global base (op_name o)) m ≡ ok (function (op_fn o) (op_name o))
+unfolding Rattle.eval.specs.Builtins.intrinsic_of Rattle.eval.specs.Ops.op_of
+op-read cd m add = refl
+op-read cd m sub = refl
+op-read cd m mul = refl
+op-read cd m le = refl
+op-read cd m lt = refl
+op-read cd m eq = refl
+op-read cd m neg = refl
+op-read cd m add3 = refl
+
+mod _ (bs0 : List Code) (bare : Machine) where
+  -- What an operator does with values of its types: its value, and nothing else.
+  abbrev pub Operates : Type 0
+  Operates = (o : Op) (vals : List Value) → HasAll (op_args o) vals → (v : Value) × Has (op_ty o) v × (by_its_name bs0 (global base (op_name o)) (op_name o) vals bare ≡ (done (ready v), bare))
+
+  -- Each of the names holds its function.
+  abbrev pub Reading : Names → Type 0
+  Reading N = (n : List ℕ) (t : Ty) → name_ty N n ≡ some t → (v : Value) × Has t v × (read_global (Machine.frame bare).at n (Machine.process bare) ≡ ok v)
+
+  mod _ (operates : Operates) (N : Names) (reading : Reading N) (cd : Code) where
+    -- An operator's function, called as a value, is the operator.
+    by-value : (o : Op) (F : Frame) (i : ℕ) (xs : List Operand) (vals : List Value) → read cd (ssa i) (elsewhere F bare) ≡ ok (function (op_fn o) (op_name o)) →
+      traverse (read_m cd) xs (elsewhere F bare) ≡ (done vals, elsewhere F bare) →
+      s_call_with (some bs0) cd (ssa i ∷ xs) (elsewhere F bare) ≡ by_its_name bs0 (global base (op_name o)) (op_name o) vals (elsewhere F bare)
+    by-value add F i xs vals h r = rw (h, r) refl
+    by-value sub F i xs vals h r = rw (h, r) refl
+    by-value mul F i xs vals h r = rw (h, r) refl
+    by-value le F i xs vals h r = rw (h, r) refl
+    by-value lt F i xs vals h r = rw (h, r) refl
+    by-value eq F i xs vals h r = rw (h, r) refl
+    by-value neg F i xs vals h r = rw (h, r) refl
+    by-value add3 F i xs vals h r = rw (h, r) refl
+
+    -- A plain read: of a slot, a value, or one of the names.
+    read-typed : (sh : Shape) (F : Frame) (x : Operand) (t : Ty) → Fit sh F → read_ty N sh x ≡ some t → (v : Value) × (read cd x (elsewhere F bare) ≡ ok v) × Has t v
+    read-typed sh F (global main n) t h e = let r = reading n t e in (r.0, r.2, r.1)
+    read-typed sh F (global base n) t h e = let q = op-type-is n t e in
+      (function (op_fn q.0) (op_name q.0), ap (λ z. read cd (global base z) (elsewhere F bare)) (sym q.1) ∙ op-read cd (elsewhere F bare) q.0, subst (λ z. Has z (function (op_fn q.0) (op_name q.0))) q.2 refl)
+    read-typed sh F x t h e = typed-read sh F cd bare x t h e
+
+    typed-call : (sh : Shape) (F : Frame) (xs : List Operand) (t : Ty) → Fit sh F → out_call sh xs ≡ some t →
+      (v : Value) × Has t v × (s_call_with (some bs0) cd xs (elsewhere F bare) ≡ (done (ready v), elsewhere F bare))
+    typed-call sh F (global base n ∷ xs) t h e =
+      let o = op-of-call sh n xs t e in
+      let r = typed-reads sh F cd bare xs (op_args o.0) h o.2 in
+      let does = operates o.0 r.0 r.1 in
+      let k : List Value → MS Machine Called = by_its_name bs0 (global base n) n in
+      let here : k r.0 bare ≡ (done (ready does.0), bare) = subst (λ z. by_its_name bs0 (global base z) z r.0 bare ≡ (done (ready does.0), bare)) o.1 does.2 in
+      let there : k r.0 (elsewhere F bare) ≡ (done (ready does.0), elsewhere F bare) =
+        its-name-blind bs0 (global base n) n F r.0 bare ∙ ap (λ z. (z.0, elsewhere F z.1)) here in
+      let no : is_rethrow (global base n) xs ≡ false = subst (λ z. is_rethrow (global base z) xs ≡ false) o.1 (op-stays o.0 xs) in
+      (does.0, subst (λ z. Has z does.0) o.3 does.1,
+        skips (is_rethrow (global base n) xs) false rethrow_m rethrow_m (bind (traverse (read_m cd) xs) k) (elsewhere F bare) no refl
+          ∙ ap (λ r. bind_step r k) r.3 ∙ there)
+    typed-call sh F (ssa i ∷ xs) t h e =
+      let o = op-of-known (ty_of sh (ssa i)) (arg_tys sh xs) t e in
+      let f = typed-read sh F cd bare (ssa i) (fn (op_fn o.0) (op_name o.0)) h o.1 in
+      let r = typed-reads sh F cd bare xs (op_args o.0) h o.2 in
+      let does = operates o.0 r.0 r.1 in
+      (does.0, subst (λ z. Has z does.0) o.3 does.1,
+        by-value o.0 F i xs r.0 (f.1 ∙ ap ok f.2) r.3
+          ∙ its-name-blind bs0 (global base (op_name o.0)) (op_name o.0) F r.0 bare ∙ ap (λ z. (z.0, elsewhere F z.1)) does.2)
+    typed-call sh F other t h e = absurd (cc (e))
+
+    -- **A statement of the class, one step:** it goes on, and its frame has the shape that `out` says.
+    pub typed-step : (sh sh2 : Shape) (F : Frame) (i : ℕ) (st : Stmt) → Fit sh F → out N sh i st ≡ some sh2 → (Q : ℕ → Type 0) → AllJ Q (nexts i st) →
+      (r : Control) × (G : Frame) × (s_step (some bs0) cd i (julia st) (elsewhere F bare) ≡ (done (plain r), elsewhere G bare)) × Fit sh2 G × Goes Q i r
+    typed-step sh sh2 F i (call xs) h e Q q =
+      let t = put-value-is sh sh2 i (out_call sh xs) e in
+      let k = typed-call sh F xs t.0 h t.1 in
+      (next, wrote_in (to_value i k.0) F, ap (λ r. bind_step r (on_called (to_ssa i))) k.2,
+        subst (λ z. Fit z (wrote_in (to_value i k.0) F)) t.2 (h.0, holds-set (Shape.values sh) (Frame.values F) (i - 1) t.0 k.0 h.1 k.1), q.0)
+    typed-step sh sh2 F i (assign (to_slot (suc (suc s))) (rhs_call xs)) h e Q q =
+      let t = put-slot-is sh sh2 (suc s) (out_call sh xs) e in
+      let k = typed-call sh F xs t.0 h t.1 in
+      (next, wrote_in (to_slot_ (suc (suc s)) (some k.0)) F, ap (λ r. bind_step r (on_called (to_place (to_slot (suc (suc s)))))) k.2,
+        subst (λ z. Fit z (wrote_in (to_slot_ (suc (suc s)) (some k.0)) F)) t.2 (slot-set sh F s t.0 k.0 h k.1), q.0)
+    typed-step sh sh2 F i (assign (to_slot (suc (suc s))) (rhs_atom x)) h e Q q =
+      let t = put-slot-is sh sh2 (suc s) (ty_of sh x) e in
+      let k = typed-read sh F cd bare x t.0 h t.1 in
+      (next, wrote_in (to_slot_ (suc (suc s)) (some k.0)) F, rw k.1 refl,
+        subst (λ z. Fit z (wrote_in (to_slot_ (suc (suc s)) (some k.0)) F)) t.2 (slot-set sh F s t.0 k.0 h k.2), q.0)
+    typed-step sh sh2 F i (atom x) h e Q q =
+      let t = put-value-is sh sh2 i (read_ty N sh x) e in
+      let k = read-typed sh F x t.0 h t.1 in
+      (next, wrote_in (to_value i k.0) F, rw k.1 refl,
+        subst (λ z. Fit z (wrote_in (to_value i k.0) F)) t.2 (h.0, holds-set (Shape.values sh) (Frame.values F) (i - 1) t.0 k.0 h.1 k.2), q.0)
+    typed-step sh sh2 F i (newvar (suc (suc s))) h e Q q =
+      let t = put-none-is sh sh2 (suc s) e in
+      (next, wrote_in (to_slot_ (suc (suc s)) none) F, refl,
+        subst (λ z. Fit z (wrote_in (to_slot_ (suc (suc s)) none) F)) t.0
+          (subst (λ z. Holds (set (Shape.slots sh) (suc s) none) (set (Frame.slots F) z none)) omega (holds-unset (Shape.slots sh) (Frame.slots F) (suc s) h.0), h.1), q.0)
+    typed-step sh sh2 F i (goto l) h e Q q = (jump l, F, refl, subst (λ z. Fit z F) (cc (e)) h, q.0)
+    typed-step sh sh2 F i (gotoifnot x l) h e Q q = elim (is_ty truth (ty_of sh x)) as (λ b. is_ty truth (ty_of sh x) ≡ b → cond b (some sh) none ≡ some sh2 →
+        (r : Control) × (G : Frame) × (s_step (some bs0) cd i (julia (gotoifnot x l)) (elsewhere F bare) ≡ (done (plain r), elsewhere G bare)) × Fit sh2 G × Goes Q i r) [
+      | false ↦ λ a b. absurd (cc (b))
+      | true ↦ λ a b.
+          let k = typed-read sh F cd bare x truth h (is-ty-is truth (ty_of sh x) a) in
+          let read_is : read cd x (elsewhere F bare) ≡ ok (bool k.2.0) = k.1 ∙ ap ok k.2.1 in
+          let fit : Fit sh2 F = subst (λ z. Fit z F) (cc (b)) h in
+          elim k.2.0 as (λ z. read cd x (elsewhere F bare) ≡ ok (bool z) →
+              (r : Control) × (G : Frame) × (s_step (some bs0) cd i (julia (gotoifnot x l)) (elsewhere F bare) ≡ (done (plain r), elsewhere G bare)) × Fit sh2 G × Goes Q i r) [
+            | true ↦ λ z. (next, F, rw z refl, fit, q.0)
+            | false ↦ λ z. (jump l, F, rw z refl, fit, q.1.0)
+          ] read_is
+    ] refl e
+    typed-step sh sh2 F i other h e Q q = absurd (cc (e))
+
+-- What a read has a type of is in range.
+read-in : (N : Names) (sh : Shape) (x : Operand) (t : Ty) → read_ty N sh x ≡ some t → InB 1 (length (Shape.slots sh)) (length (Shape.values sh)) x
+read-in N sh (global main n) t h = omega
+read-in N sh (global base n) t h = omega
+read-in N sh x t h = typed-in sh x t h
+
+-- What such a statement names is in range.
+pub typed-fits : (N : Names) (sh sh2 : Shape) (i : ℕ) (st : Stmt) → out N sh i st ≡ some sh2 →
+  (easy st ≡ true) × AllB 1 (length (Shape.slots sh)) (length (Shape.values sh)) (operands st) × WrB 1 (length (Shape.slots sh)) st
+typed-fits N sh sh2 i (call xs) e = let t = put-value-is sh sh2 i (out_call sh xs) e in let k = call-fits sh xs t.0 t.1 in (k.0, k.1, λ s z. absurd (cc (z)))
+typed-fits N sh sh2 i (assign (to_slot (suc (suc s))) (rhs_call xs)) e =
+  let t = put-slot-is sh sh2 (suc s) (out_call sh xs) e in let k = call-fits sh xs t.0 t.1 in
+  (k.0, k.1, λ u z. let same : suc (suc s) ≡ u = cc (z) in (omega (same), omega (same, t.3)))
+typed-fits N sh sh2 i (assign (to_slot (suc (suc s))) (rhs_atom x)) e =
+  let t = put-slot-is sh sh2 (suc s) (ty_of sh x) e in
+  (refl, (typed-in sh x t.0 t.1, omega), λ u z. let same : suc (suc s) ≡ u = cc (z) in (omega (same), omega (same, t.3)))
+typed-fits N sh sh2 i (atom x) e = let t = put-value-is sh sh2 i (read_ty N sh x) e in (refl, (read-in N sh x t.0 t.1, omega), λ s z. absurd (cc (z)))
+typed-fits N sh sh2 i (newvar (suc (suc s))) e = let t = put-none-is sh sh2 (suc s) e in
+  (refl, omega, λ u z. let same : suc (suc s) ≡ u = cc (z) in (omega (same), omega (same, t.1)))
+typed-fits N sh sh2 i (goto l) e = (refl, omega, λ s z. absurd (cc (z)))
+typed-fits N sh sh2 i (gotoifnot x l) e = elim (is_ty truth (ty_of sh x)) as (λ b. is_ty truth (ty_of sh x) ≡ b → cond b (some sh) none ≡ some sh2 →
+    (easy (gotoifnot x l) ≡ true) × AllB 1 (length (Shape.slots sh)) (length (Shape.values sh)) (x ∷ []) × WrB 1 (length (Shape.slots sh)) (gotoifnot x l)) [
+  | true ↦ λ a b. (refl, (typed-in sh x truth (is-ty-is truth (ty_of sh x) a), omega), λ s z. absurd (cc (z)))
+  | false ↦ λ a b. absurd (cc (b))
+] refl e
+typed-fits N sh sh2 i other e = absurd (cc (e))
+
+-- ---- The check of a body
+
+abbrev pub nil_shape : Shape
+nil_shape = record { slots = []; values = [] }
+
+abbrev pub shape_at : List Shape → ℕ → Shape
+shape_at shapes i = get_or shapes (i - 1) nil_shape
+
+abbrev pub less_shape : Shape → Shape → Bool
+less_shape a b = cond (less_said (Shape.slots a) (Shape.slots b)) (less_said (Shape.values a) (Shape.values b)) false
+
+pub fit-less : (a b : Shape) (F : Frame) → less_shape a b ≡ true → Fit b F → Fit a F
+fit-less a b F h f = let q = both (less_said (Shape.slots a) (Shape.slots b)) (less_said (Shape.values a) (Shape.values b)) h in
+  (holds-less (Shape.slots a) (Shape.slots b) (Frame.slots F) q.0 f.0, holds-less (Shape.values a) (Shape.values b) (Frame.values F) q.1 f.1)
+
+pub returns-is : (st : Stmt) (x : Operand) → returns_ st ≡ some x → st ≡ ret x
+returns-is (ret y) x h = let same : y ≡ x = cc (h) in ap ret same
+returns-is other x h = absurd (cc (h))
+
+-- What a body returns: anything with a type, or the type `want`.
+abbrev pub ok_ret : Option Ty → Option Ty → Bool
+ok_ret none none = false
+ok_ret none (some t) = true
+ok_ret (some r) o = is_ty r o
+
+-- `fw`: only forward. `ns` slots, `n` statements.
+mod _ (N : Names) (fw : Bool) (want : Option Ty) (shapes : List Shape) (ns n : ℕ) where
+  abbrev pub sized : Shape → Bool
+  sized sh = cond (eqb (length (Shape.slots sh)) ns) (eqb (length (Shape.values sh)) n) false
+
+  abbrev pub lands : ℕ → Shape → ℕ → Bool
+  lands i sh j = cond (ltb 0 j) (cond (ltb j (suc n)) (cond (cond fw (ltb i j) true) (less_shape (shape_at shapes j) sh) false) false) false
+
+  abbrev pub all_land : ℕ → Shape → List ℕ → Bool
+  all_land i sh [] = true
+  all_land i sh (j ∷ js) = cond (lands i sh j) (all_land i sh js) false
+
+  abbrev pub ok_stmt : ℕ → XStmt → Bool
+  ok_stmt i (julia st) = cond (sized (shape_at shapes i)) (elim (returns_ st) [
+      | some x ↦ ok_ret want (ty_of (shape_at shapes i) x)
+      | none ↦ elim (out N (shape_at shapes i) i st) [ | none ↦ false | some sh ↦ all_land i sh (nexts i st) ]
+    ]) false
+
+  -- Every statement from `i` on, but for statement `skip`.
+  abbrev pub all_ok : ℕ → ℕ → List XStmt → Bool
+  all_ok skip i [] = true
+  all_ok skip i (x ∷ xs) = cond (cond (eqb i skip) true (ok_stmt i x)) (all_ok skip (suc i) xs) false
+
+  pub all-ok-is : (skip i : ℕ) (xs : List XStmt) → all_ok skip i xs ≡ true → (k : ℕ) (x : XStmt) → get_elem? xs k ≡ some x → i + k ≢ skip → ok_stmt (i + k) x ≡ true
+  all-ok-is skip i [] h k x e far = absurd (cc (e))
+  all-ok-is skip i (y ∷ xs) h zero x e far =
+    let q = both (cond (eqb i skip) true (ok_stmt i y)) (all_ok skip (suc i) xs) h in
+    let no : eqb i skip ≡ false = grind (far) in
+    let same : y ≡ x = cc (e) in
+    let zero_more : i ≡ i + 0 = omega in
+    subst (λ z. ok_stmt z x ≡ true) zero_more (subst (λ z. ok_stmt i z ≡ true) same (sym (ap (λ b. cond b true (ok_stmt i y)) no) ∙ q.0))
+  all-ok-is skip i (y ∷ xs) h (suc k) x e far =
+    let q = both (cond (eqb i skip) true (ok_stmt i y)) (all_ok skip (suc i) xs) h in
+    let more : suc i + k ≡ i + suc k = omega in
+    subst (λ z. ok_stmt z x ≡ true) more (all-ok-is skip (suc i) xs q.1 k x e (λ z. far (sym more ∙ z)))
+
+  abbrev pub Landed : ℕ → Shape → ℕ → Type 0
+  Landed i sh j = (0 < j) × (j ≤ n) × (fw ≡ true → i < j) × (less_shape (shape_at shapes j) sh ≡ true)
+
+  pub lands-is : (i : ℕ) (sh : Shape) (j : ℕ) → lands i sh j ≡ true → Landed i sh j
+  lands-is i sh j h =
+    let a = both (ltb 0 j) (cond (ltb j (suc n)) (cond (cond fw (ltb i j) true) (less_shape (shape_at shapes j) sh) false) false) h in
+    let b = both (ltb j (suc n)) (cond (cond fw (ltb i j) true) (less_shape (shape_at shapes j) sh) false) a.1 in
+    let c = both (cond fw (ltb i j) true) (less_shape (shape_at shapes j) sh) b.1 in
+    let lo : 0 < j = grind (a.0) in let hi : j < suc n = grind (b.0) in
+    (lo, omega (hi), (λ z. let lt : ltb i j ≡ true = sym (ap (λ b. cond b (ltb i j) true) z) ∙ c.0 in grind (lt)), c.1)
+
+  pub all-land-is : (i : ℕ) (sh : Shape) (js : List ℕ) → all_land i sh js ≡ true → AllJ (Landed i sh) js
+  all-land-is i sh [] h = omega
+  all-land-is i sh (j ∷ js) h = let q = both (lands i sh j) (all_land i sh js) h in (lands-is i sh j q.0, all-land-is i sh js q.1)
+
+  abbrev pub Sized : Shape → Type 0
+  Sized sh = (length (Shape.slots sh) ≡ ns) × (length (Shape.values sh) ≡ n)
+
+  pub sized-is : (sh : Shape) → sized sh ≡ true → Sized sh
+  sized-is sh h = let q = both (eqb (length (Shape.slots sh)) ns) (eqb (length (Shape.values sh)) n) h in (grind (q.0), grind (q.1))
+
+  -- What the check says of one statement.
+  pub ok-is : (i : ℕ) (x : XStmt) → ok_stmt i x ≡ true → (st : Stmt) × (x ≡ julia st) × Sized (shape_at shapes i) ×
+    (((y : Operand) × (t : Ty) × (st ≡ ret y) × (ty_of (shape_at shapes i) y ≡ some t) × ok_ret want (some t) ≡ true) ⊎
+      ((sh : Shape) × (out N (shape_at shapes i) i st ≡ some sh) × AllJ (Landed i sh) (nexts i st)))
+  ok-is i (julia st) h =
+    let q = both (sized (shape_at shapes i)) (elim (returns_ st) [
+        | some x ↦ ok_ret want (ty_of (shape_at shapes i) x)
+        | none ↦ elim (out N (shape_at shapes i) i st) [ | none ↦ false | some sh ↦ all_land i sh (nexts i st) ]
+      ]) h in
+    (st, refl, sized-is (shape_at shapes i) q.0, by (returns_ st) refl q.1)
+    where
+      typed : (y : Operand) (o : Option Ty) → ok_ret want o ≡ true → (t : Ty) × (o ≡ some t) × (ok_ret want (some t) ≡ true)
+      typed y (some t) e = (t, refl, e)
+      typed y none e = absurd (never want e)
+        where
+          never : (w : Option Ty) → ok_ret w none ≡ true → ⊥
+          never none e = cc (e)
+          never (some r) e = cc (e)
+      by : (o : Option Operand) → returns_ st ≡ o → (elim o [ | some x ↦ ok_ret want (ty_of (shape_at shapes i) x)
+          | none ↦ elim (out N (shape_at shapes i) i st) [ | none ↦ false | some sh ↦ all_land i sh (nexts i st) ] ]) ≡ true →
+        (((y : Operand) × (t : Ty) × (st ≡ ret y) × (ty_of (shape_at shapes i) y ≡ some t) × ok_ret want (some t) ≡ true) ⊎
+          ((sh : Shape) × (out N (shape_at shapes i) i st ≡ some sh) × AllJ (Landed i sh) (nexts i st)))
+      by (some y) e k = let r = typed y (ty_of (shape_at shapes i) y) k in inl (y, r.0, returns-is st y e, r.1, r.2)
+      by none e k = inr (goes (out N (shape_at shapes i) i st) refl k)
+        where
+          goes : (o : Option Shape) → out N (shape_at shapes i) i st ≡ o → (elim o [ | none ↦ false | some sh ↦ all_land i sh (nexts i st) ]) ≡ true →
+            (sh : Shape) × (out N (shape_at shapes i) i st ≡ some sh) × AllJ (Landed i sh) (nexts i st)
+          goes none e k = absurd (cc (k))
+          goes (some sh) e k = (sh, e, all-land-is i sh (nexts i st) k)

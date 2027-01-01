@@ -1,0 +1,242 @@
+-- **A pass that writes a call out**, and where each statement goes.
+--
+-- `write_out p` makes, of a caller `c` with a call at statement `j` and of the method's body `e`, one more body:
+--
+--   1 … n                 `c`'s own statements, each at its own number; statement `j` is now a jump to `n + 1`
+--   n + 1 … n + a         the arguments' values, each put into a slot of its own
+--   n + a + 1 …           `e`'s statements, their slots, values and labels moved; a `ret x` is an assignment of `x`
+--                         to the call's destination, and a jump back to `j + 1`
+--
+-- `c`'s statements keep their numbers for two reasons: a throw records its statement's number, and a state of `c` is
+-- then a state of the version at once, with only more slots and values. The price is two jumps for each call.
+--
+-- A statement can't give a value to another statement. So where the call is a statement of its own, its value goes to a
+-- slot, and `c`'s operands `ssa j` read that slot (`Places.aside`).
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Nat use zero-add
+from native.List use set, length, get_elem?, drop, length-map
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.ir.specs use Operand, slot, Stmt, ret, goto, assign, to_slot, rhs_atom
+from Rattle.xir.specs use XStmt, XCode, julia, no_facts, stmt_at
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+from Rattle.passes.specs.Lemmas.Renamed use Places, ren, ren_stmt
+
+-- ---- The pass
+
+pub record Site : Type 0 where
+  pub caller : Code
+  -- The call's statement, its arguments (without the function), and where its value goes: a slot, or 0 for its own value.
+  pub at_ : ℕ
+  pub args : List Operand
+  -- What the call names as the function: a name, or a value that was read from one.
+  pub op : Operand
+  pub target : ℕ
+  pub callee : Code
+
+-- How many statements a statement of the callee becomes, and how many are written before its statement `k` (from 0).
+abbrev pub width : XStmt → ℕ
+width (julia (ret x)) = 2
+width other = 1
+
+abbrev pub before : List XStmt → ℕ → ℕ
+before [] k = k
+before (x ∷ xs) zero = 0
+before (x ∷ xs) (suc k) = width x + before xs k
+
+mod _ (p : Site) where
+  abbrev c : Code
+  c = Site.caller p
+  abbrev e : Code
+  e = Site.callee p
+
+  abbrev pub n_ : ℕ
+  n_ = length (co.statements c)
+  abbrev pub slots_ : ℕ
+  slots_ = length (co.slotnames c)
+  -- Where `e`'s statements begin, and the slot for a value that has no slot.
+  abbrev pub base_ : ℕ
+  base_ = n_ + length (Site.args p)
+  abbrev pub spare : ℕ
+  spare = slots_ + length (co.slotnames e)
+
+  abbrev pub caller_places : Places
+  caller_places = record { slot_of = λ s. s; place_of = λ i. i; aside = cond (eqb (Site.target p) 0) (Site.at_ p) 0; kept = spare }
+
+  -- `e`'s first slot is the function itself. It gets no place: `Fits` asks that `e` doesn't read it.
+  abbrev pub callee_places : Places
+  callee_places = record { slot_of = λ s. slots_ + (s - 1); place_of = λ q. suc (base_ + before (co.statements e) (q - 1)); aside = 0; kept = 0 }
+
+  -- The slot that the call's value goes to.
+  abbrev pub into : ℕ
+  into = cond (eqb (Site.target p) 0) spare (Site.target p)
+
+  abbrev pub written_as : XStmt → List XStmt
+  written_as (julia (ret x)) = julia (assign (to_slot into) (rhs_atom (ren callee_places x))) ∷ julia (goto (suc (Site.at_ p))) ∷ []
+  written_as (julia st) = julia (ren_stmt callee_places st) ∷ []
+
+  abbrev pub written_all : List XStmt → List XStmt
+  written_all [] = []
+  written_all (x ∷ xs) = written_as x ++ written_all xs
+
+  abbrev pub given : ℕ → List Operand → List XStmt
+  given k [] = []
+  given k (a ∷ as_) = julia (assign (to_slot (suc (slots_ + k))) (rhs_atom (ren caller_places a))) ∷ given (suc k) as_
+
+  abbrev pub kept_stmt : XStmt → XStmt
+  kept_stmt (julia st) = julia (ren_stmt caller_places st)
+
+  abbrev pub first_part : List XStmt
+  first_part = set (map kept_stmt (co.statements c)) (Site.at_ p - 1) (julia (goto (suc n_)))
+
+  abbrev pub write_out : Code
+  write_out = record {
+    code = first_part ++ (given 0 (Site.args p) ++ written_all (co.statements e));
+    slotnames = co.slotnames c ++ (drop 1 (co.slotnames e) ++ ([] ∷ []));
+    nargs = XCode.nargs c;
+    isva = XCode.isva c;
+    site = none;
+    facts = no_facts }
+
+  -- ---- Where each statement is
+
+  nth-after : {A : Type 0} (xs ys : List A) (i : ℕ) → get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+  nth-after [] ys i = ap (λ q. get_elem? ys q) (omega)
+  nth-after (x ∷ xs) ys i =
+    let e2 : suc (length xs) + i ≡ suc (length xs + i) = omega in
+    ap (λ q. get_elem? (x ∷ (xs ++ ys)) q) e2 ∙ nth-after xs ys i
+
+  nth-first : {A : Type 0} (xs ys : List A) (i : ℕ) → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+  nth-first [] ys i h = absurd (omega (h))
+  nth-first (x ∷ xs) ys zero h = refl
+  nth-first (x ∷ xs) ys (suc i) h = nth-first xs ys i (omega (h))
+
+  first-length : length first_part ≡ n_
+  first-length = grind (native.List.length-set, length-map)
+
+  given-length : (k : ℕ) (xs : List Operand) → length (given k xs) ≡ length xs
+  given-length k [] = refl
+  given-length k (x ∷ xs) = ap (λ q. suc q) (given-length (suc k) xs)
+
+  given-nth : (k i : ℕ) (xs : List Operand) (a : Operand) → get_elem? xs i ≡ some a →
+    get_elem? (given k xs) i ≡ some (julia (assign (to_slot (suc (slots_ + (k + i)))) (rhs_atom (ren caller_places a))))
+  given-nth k i [] a h = absurd (cc (h))
+  given-nth k zero (x ∷ xs) a h = grind only (h)
+  given-nth k (suc i) (x ∷ xs) a h =
+    given-nth (suc k) i xs a h ∙ ap (λ q. some (julia (assign (to_slot (suc (slots_ + q))) (rhs_atom (ren caller_places a))))) (omega)
+
+  pub width-is : (x : XStmt) → length (written_as x) ≡ width x
+  width-is (julia (ret x)) = refl
+  width-is (julia other) = refl
+
+  pub wide-one : (x : XStmt) → 0 < width x
+  wide-one (julia (ret x)) = omega
+  wide-one (julia other) = omega
+
+  -- The `t`th statement that statement `k` became.
+  written-nth : (xs : List XStmt) (k t : ℕ) (x : XStmt) → get_elem? xs k ≡ some x → t < length (written_as x) →
+    get_elem? (written_all xs) (before xs k + t) ≡ get_elem? (written_as x) t
+  written-nth [] k t x h lt = absurd (cc (h))
+  written-nth (y ∷ xs) zero t x h lt =
+    let same : y ≡ x = cc (h) in
+    let z : 0 + t ≡ t = omega in
+    ap (λ q. get_elem? (written_as y ++ written_all xs) q) z ∙
+      subst (λ q. get_elem? (written_as q ++ written_all xs) t ≡ get_elem? (written_as x) t) (sym same) (nth-first (written_as x) (written_all xs) t lt)
+  written-nth (y ∷ xs) (suc k) t x h lt =
+    ap (λ q. get_elem? (written_as y ++ written_all xs) q) (omega (width-is y)) ∙ nth-after (written_as y) (written_all xs) (before xs k + t) ∙ written-nth xs k t x h lt
+
+  pub before-next : (xs : List XStmt) (k : ℕ) (x : XStmt) → get_elem? xs k ≡ some x → before xs (suc k) ≡ before xs k + width x
+  before-next [] k x h = absurd (cc (h))
+  before-next (y ∷ xs) zero x h = let same : y ≡ x = cc (h) in subst (λ q. width q + before xs 0 ≡ 0 + width x) (sym same) (omega (before-none xs))
+    where
+      before-none : (ys : List XStmt) → before ys 0 ≡ 0
+      before-none [] = refl
+      before-none (z ∷ ys) = refl
+  before-next (y ∷ xs) (suc k) x h = omega (before-next xs k x h)
+
+  -- Two statements of `e` never share a place.
+  pub before-apart : (xs : List XStmt) (k l : ℕ) → k < l → before xs k < before xs l
+  before-apart xs k zero h = absurd (omega (h))
+  before-apart [] k (suc l) h = h
+  before-apart (y ∷ xs) zero (suc l) h = omega (wide-one y)
+  before-apart (y ∷ xs) (suc k) (suc l) h = omega (before-apart xs k l (omega (h)))
+
+  set-other : {A : Type 0} (xs : List A) (j i : ℕ) (y : A) → i ≢ j → get_elem? (set xs j y) i ≡ get_elem? xs i
+  set-other [] j i y h = refl
+  set-other (x ∷ xs) zero zero y h = absurd (h refl)
+  set-other (x ∷ xs) zero (suc i) y h = refl
+  set-other (x ∷ xs) (suc j) zero y h = refl
+  set-other (x ∷ xs) (suc j) (suc i) y h = set-other xs j i y (λ q. h (ap (λ z. suc z) q))
+
+  set-here : {A : Type 0} (xs : List A) (j : ℕ) (y : A) → j < length xs → get_elem? (set xs j y) j ≡ some y
+  set-here [] j y h = absurd (omega (h))
+  set-here (x ∷ xs) zero y h = refl
+  set-here (x ∷ xs) (suc j) y h = set-here xs j y (omega (h))
+
+  map-nth : {A B : Type 0} (h : A → B) (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → get_elem? (map h xs) i ≡ some (h x)
+  map-nth h [] i x e2 = absurd (cc (e2))
+  map-nth h (y ∷ xs) zero x e2 = let same : y ≡ x = cc (e2) in ap (λ q. some (h q)) same
+  map-nth h (y ∷ xs) (suc i) x e2 = map-nth h xs i x e2
+
+  pub inside : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
+  inside [] i x h = absurd (cc (h))
+  inside (y ∷ xs) zero x h = omega
+  inside (y ∷ xs) (suc i) x h = omega (inside xs i x h)
+
+  -- Statement `k + 1` is the list's `k`th.
+  pub from-one : (cd : Code) (k : ℕ) → stmt_at cd (suc k) ≡ get_elem? (co.statements cd) k
+  from-one cd k =
+    let a : eqb (suc k) 0 ≡ false = grind in let b : suc k - 1 ≡ k = omega in
+    ap (λ q. cond q none (get_elem? (co.statements cd) (suc k - 1))) a ∙ ap (λ q. get_elem? (co.statements cd) q) b
+
+  mod _ (lo : 0 < Site.at_ p) (hi : Site.at_ p < n_) where
+    -- `c`'s own statements are where they were,
+    pub at-kept : (i : ℕ) (st : Stmt) → stmt_at c i ≡ some (julia st) → i ≢ Site.at_ p → stmt_at write_out i ≡ some (julia (ren_stmt caller_places st))
+    at-kept zero st h ne = absurd (cc (h))
+    at-kept (suc k) st h0 ne =
+      let h : get_elem? (co.statements c) k ≡ some (julia st) = sym (from-one c k) ∙ h0 in
+      let far : k ≢ Site.at_ p - 1 = λ q. ne (omega (q, lo)) in
+      from-one write_out k ∙ nth-first first_part (given 0 (Site.args p) ++ written_all (co.statements e)) k (omega (inside (co.statements c) k (julia st) h, first-length))
+        ∙ set-other (map kept_stmt (co.statements c)) (Site.at_ p - 1) k (julia (goto (suc n_))) far
+        ∙ map-nth kept_stmt (co.statements c) k (julia st) h
+
+    -- but for the call, which is a jump to the first argument.
+    pub at-jump : stmt_at write_out (Site.at_ p) ≡ some (julia (goto (suc n_)))
+    at-jump = go (Site.at_ p) refl
+      where
+        go : (a : ℕ) → a ≡ Site.at_ p → stmt_at write_out a ≡ some (julia (goto (suc n_)))
+        go zero q = absurd (omega (q, lo))
+        go (suc k) q =
+          let same : Site.at_ p - 1 ≡ k = omega (q) in
+          from-one write_out k ∙ nth-first first_part (given 0 (Site.args p) ++ written_all (co.statements e)) k (omega (q, hi, first-length))
+            ∙ ap (λ z. get_elem? (set (map kept_stmt (co.statements c)) z (julia (goto (suc n_)))) k) same
+            ∙ set-here (map kept_stmt (co.statements c)) k (julia (goto (suc n_))) (omega (q, hi, length-map (co.statements c) kept_stmt))
+
+  pub at-given : (i : ℕ) (a : Operand) → get_elem? (Site.args p) i ≡ some a →
+    stmt_at write_out (suc (n_ + i)) ≡ some (julia (assign (to_slot (suc (slots_ + i))) (rhs_atom (ren caller_places a))))
+  at-given i a h =
+    from-one write_out (n_ + i) ∙ ap (λ q. get_elem? (first_part ++ (given 0 (Site.args p) ++ written_all (co.statements e))) (q + i)) (sym first-length)
+      ∙ nth-after first_part (given 0 (Site.args p) ++ written_all (co.statements e)) i
+      ∙ nth-first (given 0 (Site.args p)) (written_all (co.statements e)) i (omega (inside (Site.args p) i a h, given-length 0 (Site.args p)))
+      ∙ given-nth 0 i (Site.args p) a h
+      ∙ ap (λ q. some (julia (assign (to_slot (suc (slots_ + q))) (rhs_atom (ren caller_places a))))) (zero-add i)
+
+  -- What statement `k` of `e` (from 0) became.
+  pub at-written : (k t : ℕ) (x : XStmt) → get_elem? (co.statements e) k ≡ some x → t < length (written_as x) →
+    stmt_at write_out (suc (base_ + before (co.statements e) k + t)) ≡ get_elem? (written_as x) t
+  at-written k t x h lt =
+    let b = before (co.statements e) k in
+    let q1 : base_ + b + t ≡ length first_part + (length (given 0 (Site.args p)) + (b + t)) = omega (first-length, given-length 0 (Site.args p)) in
+    from-one write_out (base_ + b + t) ∙ ap (λ q. get_elem? (first_part ++ (given 0 (Site.args p) ++ written_all (co.statements e))) q) q1
+      ∙ nth-after first_part (given 0 (Site.args p) ++ written_all (co.statements e)) (length (given 0 (Site.args p)) + (b + t))
+      ∙ nth-after (given 0 (Site.args p)) (written_all (co.statements e)) (b + t)
+      ∙ written-nth (co.statements e) k t x h lt
+
+  -- How many statements there are.
+  abbrev pub total_ : ℕ
+  total_ = base_ + before (co.statements e) (length (co.statements e))

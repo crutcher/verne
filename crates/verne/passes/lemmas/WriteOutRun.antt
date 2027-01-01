@@ -1,0 +1,906 @@
+-- **What the pass of `WriteOut.antt` makes is right**, for any caller and callee in its class.
+--
+-- `write_out p` is one more body, a version of the caller. A state of the caller, changed to the version's code with more slots, more
+-- values and more fuel, ends as it would have, or the plain run was cut at its fuel's end.
+--
+-- The proof goes by turns (`RightBy.antt`). A state in the version stands beside one of five states of the plain run:
+--
+-- - `Same`: both are one state, after the caller has returned or a throw has left it.
+-- - `Out`: both are at the caller's statement `i`.
+-- - `Giving k`: the plain run is at the callee's first statement; the version puts argument `k` into its slot. It makes no turn meanwhile.
+-- - `In q`: the plain run is at the callee's statement `q`, the version at what that became.
+-- - `Back`: the plain run is back in the caller, the version at its jump there.
+--
+-- `Fits` is asked of the code alone. `Rides` is asked of the plain run: what holds at each statement, that its steps keep it, and
+-- what each reached statement reads and does. It says for instance that the callee's statements throw nothing and call nobody.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Nat use le_refl
+use native.Decide
+from native.List use set, length, get_elem?, get_or, take, replicate
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, stack_overflow
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.ir.specs use Operand, Stmt, ret, goto, assign, to_slot, rhs_call, rhs_atom
+from Rattle.xir.specs use XStmt, julia, stmt_at
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+from Rattle.eval.specs.Store use Version
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Binding use tell_all
+from Rattle.eval.specs.EvalIr use Answers, State, Machine, Frame, Suspended, Result, Moved, going, stopped, out_of_fuel, finished, Control, SControl, Dest, to_ssa, to_place,
+    next, jump, returned, plain, s_call, s_ask, body_at, entry_frame, read, s_step, told_m, failure, quiet_m, after_m, trace_m, moved, raise, returned_to, resumed, under, unwind, catch_in, before as back, deliver, catchable, with_frame
+from Rattle.eval.specs.Monad use MS, Step
+from Rattle.eval.specs.Versions use turn_vs, frame_code, Check
+from Rattle.eval.specs.Lemmas.Trace use quiet_m-after
+from Rattle.eval.specs.Versions use seen
+from Rattle.eval.specs.Lemmas.Versions use Left, Right
+from Rattle.passes.specs.Lemmas.RightBy use T, Steps, Halts, Cuts, Matches, ByTurns, by-turns, by-turns-at, AheadAt, Tells
+from Rattle.passes.specs.Lemmas.Elsewhere use elsewhere
+from Rattle.passes.specs.Lemmas.Waiting use stack, Ups, plain_ups, more_ups, Enough, fueled, same-height, noted-same, overflow
+from Rattle.passes.specs.Lemmas.Renamed use Places, What, goes, calls, asks, throws, as_step, ren_what, dest_of, Wr, leaves, to_slot_, to_value, wrote_in, ren_wr, ren, ren_stmt, easy, operands, Reads, AllRead, Own, step-renamed, assigned
+from Rattle.passes.specs.Lemmas.WriteOut use Site, n_, slots_, base_, spare, into, before, before-apart, before-next, total_, caller_places, callee_places, write_out, written_as, width,
+    at-kept, at-jump, at-given, at-written, inside, from-one
+from Rattle.passes.specs.Lemmas.WriteOutFrames use InB, AllB, WrB, Held, Covers, Aside, Given, held-read, covers-read, held-kept, held-slot-apart, held-back, held-slot, held-through, covers-kept, covers-start, given-next
+
+-- ---- One move
+
+-- A step's telling, from what the step does on the quiet machine.
+told-is : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (m m2 : Machine) (s : S) (o : Step A) → k (quiet_m m) ≡ (o, m2) →
+  told_m fa k (m, s) ≡ (elim (failure (tell_all fa.1 s (trace_m m2)).0) [ | none ↦ o | some y ↦ stop y ], (after_m (trace_m m) m2, (tell_all fa.1 s (trace_m m2)).1))
+unfolding told_m
+told-is fa k m m2 s o e = rw e refl
+
+-- One that leaves the machine alone tells nothing.
+pub told-still : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (m : Machine) (s : S) (o : Step A) (F : Frame) (n : Machine) → m ≡ elsewhere F n → (G : Frame) →
+  k (quiet_m m) ≡ (o, elsewhere G (quiet_m n)) → told_m fa k (m, s) ≡ (o, (elsewhere G n, s))
+unfolding told_m failure tell_all
+told-still fa k m s o F n em G e = rw e (ap (λ z. (o, (z, s))) (rw em (quiet_m-after (elsewhere G n))))
+
+-- A turn, from what its statement does.
+turn-does : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (vs : List Code) (k pc f : ℕ) (m m2 : Machine) (cs : List Suspended) (s s2 : S)
+  (cd : Code) (st : XStmt) (o : Step SControl) → frame_code ci bs vs k ≡ some cd → stmt_at cd pc ≡ some st → told_m fa (s_step bs cd pc st) (m, s) ≡ (o, (m2, s2)) →
+  T fa lim ci bs vs (record { code = k; pc = pc; fuel = suc f; m = m; callers = cs; pending = none }) s
+    ≡ (elim o [ | done sc ↦ moved lim ci bs k pc f cs sc m2 | stop y ↦ raise k pc f cs y m2 ], s2)
+turn-does fa lim ci bs vs k pc f m m2 cs s s2 cd st o ec es et = rw (ec, es, et) refl
+
+at-end : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ (x ∷ [])) (length xs) ≡ some x
+at-end [] x = refl
+at-end (y ∷ xs) x = at-end xs x
+
+cut-end : {A : Type 0} (xs : List A) (x : A) → take (length xs) (xs ++ (x ∷ [])) ≡ xs
+cut-end [] x = refl
+cut-end (y ∷ xs) x = ap (λ q. y ∷ q) (cut-end xs x)
+
+one-more : {A : Type 0} (xs : List A) (x : A) → length (xs ++ (x ∷ [])) ≡ suc (length xs)
+one-more [] x = refl
+one-more (y ∷ xs) x = ap (λ q. suc q) (one-more xs x)
+
+pops : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (below : List Suspended) (c : Suspended) (v : Value) (m : Machine) →
+  moved lim ci bs k i f (below ++ (c ∷ [])) (plain (returned v)) m ≡ returned_to c below v m
+pops lim ci bs k i f below c v m =
+  let last : length (below ++ (c ∷ [])) - 1 ≡ length below = omega (one-more below c) in
+  rw (last, at-end below c, cut-end below c) refl
+
+-- ---- Leaving two frames of one activation
+
+-- The same, or both at the end with only the frame different.
+abbrev pub Near : Moved → Moved → Type 0
+Near o o2 = (o ≡ o2) ⊎ ((r : Result) × (m : Machine) × (m2 : Machine) × (o ≡ stopped r m) × (o2 ≡ stopped r m2) ×
+  (Machine.process m ≡ Machine.process m2) × (Machine.flight m ≡ Machine.flight m2))
+
+under-near : (c : Suspended) (o o2 : Moved) → Near o o2 → Near (under c o) (under c o2)
+under-near c o o2 (inl e) = inl (ap (under c) e)
+under-near c o o2 (inr (finished (thrown y), m, m2, e, e2, p, q)) =
+  let one : resumed c m ≡ resumed c m2 = ap (λ z. record { frame = Suspended.frame c; process = z; flight = Machine.flight m }) p
+    ∙ ap (λ z. record { frame = Suspended.frame c; process = Machine.process m2; flight = z }) q in
+  let after : Machine → Moved = λ m. elim (catch_in y (back (Suspended.pc c)) m).0 [
+      | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (back (Suspended.pc c)) m).1; callers = []; pending = none })
+      | stop z ↦ stopped (finished (thrown z)) (catch_in y (back (Suspended.pc c)) m).1 ] in
+  inl (ap (under c) e ∙ ap after one ∙ sym (ap (under c) e2))
+under-near c o o2 (inr (finished (ok v), m, m2, e, e2, p, q)) = inr (finished (ok v), m, m2, ap (under c) e, ap (under c) e2, p, q)
+under-near c o o2 (inr (out_of_fuel, m, m2, e, e2, p, q)) = inr (out_of_fuel, m, m2, ap (under c) e, ap (under c) e2, p, q)
+
+unwind-near : (y : Exception) (cs : List Suspended) (m m2 : Machine) → Machine.process m ≡ Machine.process m2 → Machine.flight m ≡ Machine.flight m2 →
+  Near (unwind y cs m) (unwind y cs m2)
+unwind-near y [] m m2 p q = inr (finished (thrown y), m, m2, refl, refl, p, q)
+unwind-near y (c ∷ cs) m m2 p q = under-near c (unwind y cs m) (unwind y cs m2) (unwind-near y cs m m2 p q)
+
+mod _ (F X : Frame) (m : Machine) where
+  -- A throw that no handler of the frame takes.
+  raise-near : (k kv i f g : ℕ) (cs : List Suspended) (y : Exception) → Frame.handlers F ≡ [] → Frame.handlers X ≡ [] → Frame.code X ≡ Frame.code F →
+    Near (raise kv i g cs y (elsewhere X m)) (raise k i f cs y (elsewhere F m))
+  raise-near k kv i f g cs y hf hx hc = elim (catchable y) as (λ q. catchable y ≡ q → Near (raise kv i g cs y (elsewhere X m)) (raise k i f cs y (elsewhere F m))) [
+    | true ↦ λ e. rw (e, hf, hx) (rw hc (unwind-near y cs _ _ refl refl))
+    | false ↦ λ e. rw e (rw hc (unwind-near y cs _ _ refl refl))
+  ] refl
+
+  returned-near : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k kv i f g : ℕ) (cs : List Suspended) (v : Value) →
+    Near (moved lim ci bs kv i g cs (plain (returned v)) (elsewhere X m)) (moved lim ci bs k i f cs (plain (returned v)) (elsewhere F m))
+  returned-near lim ci bs k kv i f g cs v = elim (get_elem? cs (length cs - 1)) as (λ o. Near
+      (elim o [ | none ↦ stopped (finished (ok v)) (elsewhere X m) | some c ↦ returned_to c (take (length cs - 1) cs) v (elsewhere X m) ])
+      (elim o [ | none ↦ stopped (finished (ok v)) (elsewhere F m) | some c ↦ returned_to c (take (length cs - 1) cs) v (elsewhere F m) ])) [
+    | none ↦ inr (finished (ok v), elsewhere X m, elsewhere F m, refl, refl, refl, refl)
+    | some c ↦ inl refl
+  ]
+
+-- ---- The controls of the two steps
+
+abbrev pub ren_control : Places → Control → Control
+ren_control w (jump l) = jump (Places.place_of w l)
+ren_control w other = other
+
+abbrev or_failed : Option Exception → Step SControl → Step SControl
+or_failed fl o = elim fl [ | none ↦ o | some y ↦ stop y ]
+
+-- If the one goes on so, the other does at its own place.
+same-control : (w : Places) (fl : Option Exception) (a : What) (d d2 : Dest) (r : Control) → or_failed fl (as_step a d) ≡ done (plain r) →
+  or_failed fl (as_step (ren_what w a) d2) ≡ done (plain (ren_control w r))
+same-control w (some y) a d d2 r h = absurd (cc (h))
+same-control w none (goes next) d d2 r h = let e : next ≡ r = cc (h) in ap (λ z. done (plain (ren_control w z))) e
+same-control w none (goes (jump l)) d d2 r h = let e : jump l ≡ r = cc (h) in ap (λ z. done (plain (ren_control w z))) e
+same-control w none (goes (returned v)) d d2 r h = let e : returned v ≡ r = cc (h) in ap (λ z. done (plain (ren_control w z))) e
+same-control w none (calls k fr) d d2 r h = absurd (cc (h))
+same-control w none (asks q) d d2 r h = absurd (cc (h))
+same-control w none (throws y) d d2 r h = absurd (cc (h))
+
+-- A statement that asks nothing.
+abbrev pub Alone : Step SControl → Type 0
+Alone (done (plain r)) = 0 ≤ 0
+Alone (done (s_call k fr d)) = 0 ≤ 0
+Alone (done (s_ask q d)) = ⊥
+Alone (stop y) = 0 ≤ 0
+
+-- So it goes on, throws or calls, and the other with it.
+alone-control : (w : Places) (fl : Option Exception) (a : What) (d d2 : Dest) → Alone (or_failed fl (as_step a d)) →
+  ((r : Control) × (or_failed fl (as_step a d) ≡ done (plain r)) × (or_failed fl (as_step (ren_what w a) d2) ≡ done (plain (ren_control w r)))) ⊎
+  (((y : Exception) × (or_failed fl (as_step a d) ≡ stop y) × (or_failed fl (as_step (ren_what w a) d2) ≡ stop y)) ⊎
+    ((b : ℕ) × (fr : Frame) × (or_failed fl (as_step a d) ≡ done (s_call b fr d)) × (or_failed fl (as_step (ren_what w a) d2) ≡ done (s_call b fr d2))))
+alone-control w (some y) a d d2 h = inr (inl (y, refl, refl))
+alone-control w none (goes next) d d2 h = inl (next, refl, refl)
+alone-control w none (goes (jump l)) d d2 h = inl (jump l, refl, refl)
+alone-control w none (goes (returned v)) d d2 h = inl (returned v, refl, refl)
+alone-control w none (calls k fr) d d2 h = inr (inr (k, fr, refl, refl))
+alone-control w none (asks q) d d2 h = absurd h
+alone-control w none (throws y) d d2 h = inr (inl (y, refl, refl))
+
+-- The callee goes only forward.
+abbrev pub Onward : ℕ → Control → Type 0
+Onward k next = 0 ≤ 0
+Onward k (jump l) = suc k < l
+Onward k (returned v) = ⊥
+
+-- Where a step at `i` leads, if it stays in the body.
+abbrev pub Leads : (ℕ → Type 0) → ℕ → Control → Type 0
+Leads Q i next = Q (suc i)
+Leads Q i (jump l) = Q l
+Leads Q i (returned v) = 0 ≤ 0
+
+-- What a value that comes to `d` writes into the frame.
+abbrev pub write_of : Dest → Value → Wr
+write_of (to_ssa i) v = to_value i v
+write_of (to_place (to_slot s)) v = to_slot_ s (some v)
+write_of other v = leaves
+
+-- ---- What is asked
+
+mod _ (p : Site) where
+  abbrev c : Code
+  c = Site.caller p
+  abbrev e : Code
+  e = Site.callee p
+  abbrev a_ : ℕ
+  a_ = length (Site.args p)
+  abbrev e_ : ℕ
+  e_ = length (co.statements e)
+
+  -- Of the code: every statement but the call is easy, and what it names is in range. The callee has no use of its first slot, the
+  -- function itself. The call isn't the caller's last statement.
+  pub record Fits : Type 0 where
+    pub lo : 0 < Site.at_ p
+    pub hi : Site.at_ p < n_ p
+    pub target_in : Site.target p ≤ slots_ p
+    pub names : suc a_ ≤ length (co.slotnames e)
+    pub some_e : 0 < e_
+    pub args_in : (i : ℕ) (a : Operand) → get_elem? (Site.args p) i ≡ some a → InB 0 (slots_ p) (n_ p) a
+    pub caller_in : (i : ℕ) (st : Stmt) → stmt_at c i ≡ some (julia st) → i ≢ Site.at_ p → (easy st ≡ true) × AllB 0 (slots_ p) (n_ p) (operands st) × WrB 0 (slots_ p) st
+    pub callee_in : (k : ℕ) (st : Stmt) → get_elem? (co.statements e) k ≡ some (julia st) →
+      (easy st ≡ true) × AllB 1 (length (co.slotnames e)) e_ (operands st) × WrB 1 (length (co.slotnames e)) st
+
+  -- Where the call's value goes.
+  abbrev pub gives : Dest
+  gives = cond (eqb (Site.target p) 0) (to_ssa (Site.at_ p)) (to_place (to_slot (Site.target p)))
+
+  -- `K` moves of the version for each move of the caller are enough. One call costs the version its arguments' copies, the callee's
+  -- statements and two moves more, and the caller one move, as the callee's moves aren't charged to it.
+  abbrev pub Affords : ℕ → Type 0
+  Affords K = a_ + e_ + 2 ≤ K
+
+  abbrev pub AllAside : Frame → List Operand → Type 0
+  AllAside F [] = 0 ≤ 0
+  AllAside F (x ∷ xs) = Aside p F x × AllAside F xs
+
+  -- The operands have values.
+  abbrev pub AllHave : Frame → Machine → List Operand → Type 0
+  AllHave E m [] = 0 ≤ 0
+  AllHave E m (x ∷ xs) = ((y : Value) × (read e x (elsewhere E (quiet_m m)) ≡ ok y)) × AllHave E m xs
+
+  -- The statement isn't `ret`.
+  abbrev pub Stays : Stmt → Type 0
+  Stays (ret x) = ⊥
+  Stays other = 0 ≤ 0
+
+  -- The first `k` arguments, and their values.
+  abbrev pub Args : Frame → Machine → List Value → Type 0
+  Args F m vals = (i : ℕ) (a : Operand) → get_elem? (Site.args p) i ≡ some a → (y : Value) × (get_elem? vals i ≡ some y) × (read c a (elsewhere F (quiet_m m)) ≡ ok y) × Aside p F a
+
+  -- The caller's frame once the call has given it `y`.
+  abbrev pub given_back : Value → Frame → Frame
+  given_back y F = cond (eqb (Site.target p) 0) (wrote_in (to_value (Site.at_ p) y) F) (wrote_in (to_slot_ (Site.target p) (some y)) F)
+
+  mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs0 : List Code) (vs : List Code) (kc ke kv : ℕ) where
+    abbrev Tn : State → S → Moved × S
+    Tn = T fa lim ci (some bs0) vs
+
+    pub record Codes : Type 0 where
+      pub of_c : frame_code ci (some bs0) vs kc ≡ some c
+      pub of_e : frame_code ci (some bs0) vs ke ≡ some e
+      pub body_e : body_at (some bs0) ke ≡ some e
+      pub of_v : frame_code ci (some bs0) vs kv ≡ some (write_out p)
+
+    abbrev pub cstate : ℕ → ℕ → Frame → Machine → List Suspended → State
+    cstate i f F m cs = record { code = kc; pc = i; fuel = f; m = elsewhere F m; callers = cs; pending = none }
+
+    abbrev pub vstate : ℕ → ℕ → Frame → Machine → List Suspended → State
+    vstate i g X m cs = record { code = kv; pc = i; fuel = g; m = elsewhere X m; callers = cs; pending = none }
+
+    -- The caller, waiting for its call.
+    abbrev pub waits : ℕ → Frame → Machine → Suspended
+    waits f F m = record { code = kc; pc = suc (Site.at_ p); fuel = f; frame = Machine.frame (elsewhere F m); dest = gives }
+
+    abbrev pub estate : ℕ → ℕ → Frame → Machine → List Suspended → ℕ → Frame → State
+    estate q f E m cs f0 F = record { code = ke; pc = q; fuel = f; m = elsewhere E m; callers = cs ++ (waits f0 F m ∷ []); pending = none }
+
+    abbrev pub begins : Machine → Value → List Value → Frame
+    begins m fv vals = entry_frame ke e (fv ∷ vals) (Machine.frame m).at
+
+    mod _ (Pc : ℕ → Frame → Machine → S → Type 0) (Pd : ℕ → ℕ → ℕ → Frame → Frame → List Suspended → Machine → S → Type 0) where
+      -- After a statement of the caller, by what it came to.
+      abbrev pub After : ℕ → SControl → Frame → Machine → S → Type 0
+      After i (plain r) F m s = Leads (λ j. Pc j F m s) i r
+      After i (s_call b fr d) F m s = (e2 : Code) × (body_at (some bs0) b ≡ some e2) × (Frame.at fr ≡ (Machine.frame m).at) × Pd i b 1 fr F [] m s
+      After i (s_ask q d) F m s = ⊥
+
+      -- After a return of `v` to the last of those that wait.
+      abbrev pub Popped : ℕ → Frame → List Suspended → Machine → S → Value → Type 0
+      Popped i F [] m s v = (st : Stmt) → stmt_at c i ≡ some (julia st) → Pc (suc i) (wrote_in (write_of (dest_of i st) v) F) m s
+      Popped i F (u ∷ us) m s v = (q : Control) × (G : Frame) × (deliver (Suspended.dest u) v (resumed u m) ≡ (done q, elsewhere G m)) × Pd i (Suspended.code u) (Suspended.pc u) G F us m s
+
+      -- After a statement above the caller.
+      abbrev pub Above : ℕ → ℕ → ℕ → Frame → Frame → List Suspended → Machine → S → SControl → Type 0
+      Above i k pc E F us m s (plain next) = Pd i k (suc pc) E F us m s
+      Above i k pc E F us m s (plain (jump l)) = Pd i k l E F us m s
+      Above i k pc E F us m s (plain (returned v)) = Popped i F us m s v
+      Above i k pc E F us m s (s_call b fr d) = (e2 : Code) × (body_at (some bs0) b ≡ some e2) × (Frame.at fr ≡ (Machine.frame m).at) ×
+        ((f : ℕ) → Pd i b 1 fr F (record { code = k; pc = suc pc; fuel = f; frame = Machine.frame (elsewhere E m); dest = d } ∷ us) m s)
+      Above i k pc E F us m s (s_ask q d) = ⊥
+
+    -- Of the plain run: `Pc i` holds at the caller's statement `i`, `Pe k` at the callee's statement `k`, with the caller's
+    -- frame waiting. Where they hold, a statement does what is said here, and they hold again after it. `Pd i k pc E F us` is of a call
+    -- that the version makes too, at the caller's statement `i`: frame `E` is at statement `pc` of code `k`, and above the caller wait `us`.
+    pub record Rides : Type 1 where
+      pub Pc : ℕ → Frame → Machine → S → Type 0
+      pub Pe : ℕ → Frame → Frame → Machine → S → Type 0
+      pub at_call : (F : Frame) (m : Machine) (s : S) → Pc (Site.at_ p) F m s →
+        (st : XStmt) × (fv : Value) × (vals : List Value) × (stmt_at c (Site.at_ p) ≡ some st) × (length vals ≡ a_) × Args F m vals ×
+          (told_m fa (s_step (some bs0) c (Site.at_ p) st) (elsewhere F m, s) ≡ (done (s_call ke (begins m fv vals) gives), (elsewhere F m, s))) ×
+          Pe 1 (begins m fv vals) F m s
+      pub Pd : ℕ → ℕ → ℕ → Frame → Frame → List Suspended → Machine → S → Type 0
+
+      pub above : (i k pc : ℕ) (E F : Frame) (us : List Suspended) (m : Machine) (s : S) → Pd i k pc E F us m s →
+        (cd : Code) × (st : XStmt) × (sc : SControl) × (E2 : Frame) × (frame_code ci (some bs0) vs k ≡ some cd) × (stmt_at cd pc ≡ some st) ×
+          (told_m fa (s_step (some bs0) cd pc st) (elsewhere E m, s) ≡ (done sc, (elsewhere E2 m, s))) × Above Pc Pd i k pc E2 F us m s sc
+      pub in_caller : (i : ℕ) (F : Frame) (m : Machine) (s : S) → i ≢ Site.at_ p → Pc i F m s →
+        (st : Stmt) × (stmt_at c i ≡ some (julia st)) × AllAside F (operands st) × Alone (told_m fa (s_step (some bs0) c i (julia st)) (elsewhere F m, s)).0 ×
+          ((r : SControl) (F2 : Frame) (m2 : Machine) (s2 : S) → told_m fa (s_step (some bs0) c i (julia st)) (elsewhere F m, s) ≡ (done r, (elsewhere F2 m2, s2)) → After Pc Pd i r F2 m2 s2)
+      pub in_callee : (k : ℕ) (E F : Frame) (m : Machine) (s : S) → Pe (suc k) E F m s →
+        (st : Stmt) × (get_elem? (co.statements e) k ≡ some (julia st)) × AllHave E m (operands st) ×
+          (((x : Operand) × (st ≡ ret x) × ((y : Value) → read e x (elsewhere E (quiet_m m)) ≡ ok y → Pc (suc (Site.at_ p)) (given_back y F) m s)) ⊎
+            (Stays st × ((Machine.frame (told_m fa (s_step (some bs0) e (suc k) (julia st)) (elsewhere E m, s)).1.0).at ≡ (Machine.frame m).at) ×
+              ((r : Control) × ((told_m fa (s_step (some bs0) e (suc k) (julia st)) (elsewhere E m, s)).0 ≡ done (plain r)) × Onward k r ×
+                ((E2 : Frame) (m2 : Machine) (s2 : S) → told_m fa (s_step (some bs0) e (suc k) (julia st)) (elsewhere E m, s) ≡ (done (plain r), (elsewhere E2 m2, s2)) →
+                  Leads (λ j. Pe j E2 F m2 s2) (suc k) r))))
+
+    -- Statement `i`'s frame, waiting for a call that both runs make.
+    abbrev pub kept_wait : ℕ → ℕ → ℕ → Frame → Machine → Dest → Suspended
+    kept_wait k i f F m d = record { code = k; pc = suc i; fuel = f; frame = Machine.frame (elsewhere F m); dest = d }
+
+    abbrev pub dstate : ℕ → ℕ → ℕ → Frame → Machine → List Suspended → Suspended → List Suspended → State
+    dstate k pc f E m cs w us = record { code = k; pc = pc; fuel = f; m = elsewhere E m; callers = stack cs w us; pending = none }
+
+    -- ---- The six places
+
+    abbrev pub place : ℕ → ℕ
+    place q = Places.place_of (callee_places p) q
+
+    mod _ (W : Rides) (K : ℕ) where
+      pub record Out (x st : State) (s : S) : Type 0 where
+        pub i : ℕ
+        pub f : ℕ
+        pub g : ℕ
+        pub F : Frame
+        pub X : Frame
+        pub m : Machine
+        pub cs : List Suspended
+        pub x_is : x ≡ vstate i g X m cs
+        pub st_is : st ≡ cstate i f F m cs
+        pub held : Held p F X
+        pub fuel : K * f ≤ g
+        pub room : length cs < lim
+        pub holds : Rides.Pc W i F m s
+
+      pub record Giving (x st : State) (s : S) : Type 0 where
+        pub k : ℕ
+        pub f : ℕ
+        pub g : ℕ
+        pub f0 : ℕ
+        pub F : Frame
+        pub X : Frame
+        pub m : Machine
+        pub cs : List Suspended
+        pub fv : Value
+        pub vals : List Value
+        pub x_is : x ≡ vstate (suc (n_ p + k)) g X m cs
+        pub st_is : st ≡ estate 1 f (begins m fv vals) m cs f0 F
+        pub held : Held p F X
+        pub given : Given p vals k X
+        pub less : k < a_
+        pub all : length vals ≡ a_
+        pub reads : Args F m vals
+        pub fuel : K * f0 + (a_ - k) + e_ + 1 ≤ g
+        pub room : length cs < lim
+        pub holds : Rides.Pe W 1 (begins m fv vals) F m s
+
+      pub record In (x st : State) (s : S) : Type 0 where
+        pub k : ℕ
+        pub f : ℕ
+        pub g : ℕ
+        pub f0 : ℕ
+        pub E : Frame
+        pub F : Frame
+        pub X : Frame
+        pub m : Machine
+        pub cs : List Suspended
+        pub x_is : x ≡ vstate (place (suc k)) g X m cs
+        pub st_is : st ≡ estate (suc k) f E m cs f0 F
+        pub held : Held p F X
+        pub covers : Covers p E X
+        pub fuel : K * f0 + e_ + 1 ≤ g + k
+        pub room : length cs < lim
+        pub holds : Rides.Pe W (suc k) E F m s
+
+      pub record Back (x st : State) (s : S) : Type 0 where
+        pub b : ℕ
+        pub f0 : ℕ
+        pub g : ℕ
+        pub F : Frame
+        pub X : Frame
+        pub m : Machine
+        pub cs : List Suspended
+        pub x_is : x ≡ vstate b g X m cs
+        pub st_is : st ≡ cstate (suc (Site.at_ p)) f0 F m cs
+        pub past : n_ p < b
+        pub within : b ≤ total_ p
+        pub jumps : stmt_at (write_out p) b ≡ some (julia (goto (suc (Site.at_ p))))
+        pub held : Held p F X
+        pub fuel : K * f0 + 1 ≤ g
+        pub room : length cs < lim
+        pub holds : Rides.Pc W (suc (Site.at_ p)) F m s
+
+      -- A call that both make, at statement `i` of the caller.
+      pub record Deep (x st : State) (s : S) : Type 0 where
+        pub i : ℕ
+        pub st0 : Stmt
+        pub k : ℕ
+        pub pc : ℕ
+        pub f : ℕ
+        pub g : ℕ
+        pub f0 : ℕ
+        pub g0 : ℕ
+        pub E : Frame
+        pub F : Frame
+        pub X : Frame
+        pub m : Machine
+        pub cs : List Suspended
+        pub us : Ups
+        pub x_is : x ≡ dstate k pc g E m cs (kept_wait kv i g0 X m (dest_of i st0)) (more_ups us)
+        pub st_is : st ≡ dstate k pc f E m cs (kept_wait kc i f0 F m (dest_of i st0)) (plain_ups us)
+        pub at_i : stmt_at c i ≡ some (julia st0)
+        pub other : i ≢ Site.at_ p
+        pub held : Held p F X
+        pub fuel : K * f0 ≤ g0
+        pub fuel_top : f ≤ g
+        pub fuel_ups : Enough us
+        pub room : length cs < lim
+        pub holds : Rides.Pd W i k pc E F (plain_ups us) m s
+
+      abbrev pub Rel : State → S → State → S → Type 0
+      Rel x s st v = (s ≡ v) × ((x ≡ st) ⊎ (Out x st s ⊎ (Giving x st s ⊎ (In x st s ⊎ (Back x st s ⊎ Deep x st s)))))
+
+      -- What is left of the added part of the version, for the turns that the plain run doesn't make.
+      abbrev pub to_go : ℕ → ℕ
+      to_go pc = cond (ltb (n_ p) pc) (suc (total_ p) - pc) 0
+      abbrev pub size : State → ℕ
+      size x = to_go (State.pc x)
+
+      to_go-past : (pc : ℕ) → n_ p < pc → to_go pc ≡ suc (total_ p) - pc
+      to_go-past pc h = let t : ltb (n_ p) pc ≡ true = grind (h) in ap (λ q. cond q (suc (total_ p) - pc) 0) t
+
+      to_go-own : (pc : ℕ) → pc ≤ n_ p → to_go pc ≡ 0
+      to_go-own pc h = let t : ltb (n_ p) pc ≡ false = grind (h) in ap (λ q. cond q (suc (total_ p) - pc) 0) t
+
+      times : (n f : ℕ) → n * suc f ≡ n * f + n
+      times n f = grind
+
+      has : {A : Type 0} (xs : List A) (k : ℕ) → k < length xs → (a : A) × (get_elem? xs k ≡ some a)
+      has [] k h = absurd (omega (h))
+      has (x ∷ xs) zero h = (x, refl)
+      has (x ∷ xs) (suc k) h = has xs k (omega (h))
+
+      before-zero : (xs : List XStmt) → before xs 0 ≡ 0
+      before-zero [] = refl
+      before-zero (x ∷ xs) = refl
+
+      place-is : (k : ℕ) → place (suc k) ≡ suc (base_ p + before (co.statements e) k)
+      place-is k = let one : suc k - 1 ≡ k = omega in ap (λ z. suc (base_ p + before (co.statements e) z)) one
+
+      -- What a statement of the callee became, if it isn't `ret`.
+      stays-is : (st : Stmt) → Stays st → (0 < length (written_as p (julia st))) × (get_elem? (written_as p (julia st)) 0 ≡ some (julia (ren_stmt (callee_places p) st))) × (width (julia st) ≡ 1)
+      stays-is (ret x) h = absurd h
+      stays-is other h = (omega, refl, refl)
+
+      caller-reads : (F X : Frame) → Held p F X → (m : Machine) (xs : List Operand) → AllB 0 (slots_ p) (n_ p) xs → AllAside F xs → AllRead (caller_places p) c (write_out p) F X m xs
+      caller-reads F X h m [] b a = refl
+      caller-reads F X h m (x ∷ xs) b a = (held-read p F X h m x b.0 a.0, caller-reads F X h m xs b.1 a.1)
+
+      callee-reads : (E X : Frame) → Covers p E X → (m : Machine) (xs : List Operand) → AllB 1 (length (co.slotnames e)) e_ xs → AllHave E m xs → AllRead (callee_places p) e (write_out p) E X (quiet_m m) xs
+      callee-reads E X h m [] b a = refl
+      callee-reads E X h m (x ∷ xs) b a = (covers-read p E X h (quiet_m m) x b.0 a.0.0 a.0.1, callee-reads E X h m xs b.1 a.1)
+
+      mod _ (Limit : Result → Type 0) (limits : Limit out_of_fuel) (Less : S → S → Type 0) (tells : Tells fa lim ci (some bs0) vs Less) (fits : Fits) (codes : Codes) (enough : Affords K) where
+        abbrev pub Does : State → State → S → Moved × S → Type 0
+        Does x st s r = Matches fa lim ci (some bs0) vs Limit Less Rel size x r.0 r.1 st s
+
+        abbrev Holds : State → State → S → Type 0
+        Holds x st s = Does x st s (Tn x s)
+
+        one-step : (st u : State) (s s2 : S) → Tn st s ≡ (going u, s2) → Steps fa lim ci (some bs0) vs 1 st s u s2
+        one-step st u s s2 q = (u, ap (λ z. z.0) q, (refl, ap (λ z. z.1) q))
+
+        both-go : (x y st u : State) (s s2 : S) → Tn x s ≡ (going y, s2) → Tn st s ≡ (going u, s2) → Rel y s2 u s2 → Holds x st s
+        both-go x y st u s s2 a b r = subst (Does x st s) (sym a) (inl (1, u, s2, inl omega, one-step st u s s2 b, r))
+
+        alone-goes : (x y st : State) (s : S) → Tn x s ≡ (going y, s) → size y < size x → Rel y s st s → Holds x st s
+        alone-goes x y st s a less r = subst (Does x st s) (sym a) (inl (0, st, s, inr less, (refl, refl), r))
+
+        both-near : (x st : State) (o o2 : Moved) (s s2 : S) → Tn x s ≡ (o, s2) → Tn st s ≡ (o2, s2) → Near o o2 → Holds x st s
+        both-near x st o o2 s s2 a b (inl q) = same o (b ∙ ap (λ z. (z, s2)) (sym q)) a
+          where
+            same : (o : Moved) → Tn st s ≡ (o, s2) → Tn x s ≡ (o, s2) → Holds x st s
+            same (going y) b a = both-go x y st y s s2 a b (refl, inl refl)
+            same (stopped r m) b a = subst (Does x st s) (sym a) (inl ((r, (m, s2)), refl, (0, st, s, (refl, refl), ap (λ z. z.0) b, ap (λ z. z.1) b)))
+        both-near x st o o2 s s2 a b (inr (r, m, m2, eo, eo2, ep, ef)) =
+          subst (Does x st s) (sym (a ∙ ap (λ z. (z, s2)) eo))
+            (inl ((r, (m2, s2)), ap (λ z. (r, (z, s2))) ep, (0, st, s, (refl, refl), ap (λ z. z.0) b ∙ eo2, ap (λ z. z.1) b)))
+
+        -- Without fuel the plain run is over.
+        cut-any : (x st : State) (s : S) (r : Moved × S) → Cuts fa lim ci (some bs0) vs Limit Less r.1 st s → Does x st s r
+        cut-any x st s (going y, u) h = inr h
+        cut-any x st s (stopped q m, u) h = inr h
+
+        spent : (x : State) (k pc : ℕ) (m : Machine) (cs : List Suspended) (s : S) → Holds x (record { code = k; pc = pc; fuel = 0; m = m; callers = cs; pending = none }) s
+        spent x k pc m cs s = cut-any x _ s (Tn x s) ((out_of_fuel, (m, s)), limits, (0, _, s, (refl, refl), refl, refl), Tells.rises tells x s)
+
+        -- A turn of the version at a jump.
+        jumps-to : (b l g : ℕ) (X : Frame) (m : Machine) (cs : List Suspended) (s : S) → stmt_at (write_out p) b ≡ some (julia (goto l)) →
+          Tn (vstate b (suc g) X m cs) s ≡ (going (vstate l g X m cs), s)
+        jumps-to b l g X m cs s h = turn-does fa lim ci (some bs0) vs kv b g (elsewhere X m) (elsewhere X m) cs s s (write_out p) (julia (goto l)) (done (plain (jump l))) (Codes.of_v codes) h
+          (told-still fa (s_step (some bs0) (write_out p) b (julia (goto l))) (elsewhere X m) s (done (plain (jump l))) X m refl X refl)
+
+        -- A turn of the version that puts a value into a slot.
+        puts : (b t g : ℕ) (a : Operand) (y : Value) (X : Frame) (m : Machine) (cs : List Suspended) (s : S) → stmt_at (write_out p) b ≡ some (julia (assign (to_slot t) (rhs_atom a))) →
+          read (write_out p) a (elsewhere X (quiet_m m)) ≡ ok y →
+          Tn (vstate b (suc g) X m cs) s ≡ (going (vstate (suc b) g (wrote_in (to_slot_ t (some y)) X) m cs), s)
+        puts b t g a y X m cs s h r = turn-does fa lim ci (some bs0) vs kv b g (elsewhere X m) (elsewhere (wrote_in (to_slot_ t (some y)) X) m) cs s s (write_out p)
+          (julia (assign (to_slot t) (rhs_atom a))) (done (plain next)) (Codes.of_v codes) h
+          (told-still fa (s_step (some bs0) (write_out p) b (julia (assign (to_slot t) (rhs_atom a)))) (elsewhere X m) s (done (plain next)) X m refl (wrote_in (to_slot_ t (some y)) X) (rw r refl))
+
+        -- ---- Into the callee
+
+        -- The first `k` arguments are in place: the next is to come, or the callee's first statement.
+        settled : (k pc f g f0 : ℕ) (F X : Frame) (m : Machine) (cs : List Suspended) (fv : Value) (vals : List Value) (s : S) → pc ≡ suc (n_ p + k) → k ≤ a_ →
+          Held p F X → Given p vals k X → length vals ≡ a_ → Args F m vals → K * f0 + (a_ - k) + e_ + 1 ≤ g → length cs < lim →
+          Rides.Pe W 1 (begins m fv vals) F m s → Rel (vstate pc g X m cs) s (estate 1 f (begins m fv vals) m cs f0 F) s
+        settled k pc f g f0 F X m cs fv vals s at le held given all reads fuel room holds =
+          let cases : (k < a_) ⊎ (k ≡ a_) = omega (le) in (refl, inr (inr (elim cases [
+            | inl less ↦ inl (record { k = k; f = f; g = g; f0 = f0; F = F; X = X; m = m; cs = cs; fv = fv; vals = vals; x_is = ap (λ z. vstate z g X m cs) at; st_is = refl;
+                held = held; given = given; less = less; all = all; reads = reads; fuel = fuel; room = room; holds = holds })
+            | inr q ↦
+                let there : pc ≡ place 1 = at ∙ ap (λ z. suc (n_ p + z)) q ∙ omega (before-zero (co.statements e)) ∙ sym (place-is 0) in
+                inr (inl (record { k = 0; f = f; g = g; f0 = f0; E = begins m fv vals; F = F; X = X; m = m; cs = cs; x_is = ap (λ z. vstate z g X m cs) there; st_is = refl;
+                  held = held; covers = covers-start p ke fv vals (Machine.frame m).at X (omega (all, Fits.names fits)) (subst (λ z. Given p vals z X) (q ∙ sym all) given);
+                  fuel = omega (fuel); room = room; holds = holds }))
+          ])))
+
+        gives-one : (k f g f0 : ℕ) (F X : Frame) (m : Machine) (cs : List Suspended) (fv : Value) (vals : List Value) (s : S) → k < a_ →
+          Held p F X → Given p vals k X → length vals ≡ a_ → Args F m vals → K * f0 + (a_ - k) + e_ + 1 ≤ suc g → length cs < lim →
+          Rides.Pe W 1 (begins m fv vals) F m s → Holds (vstate (suc (n_ p + k)) (suc g) X m cs) (estate 1 f (begins m fv vals) m cs f0 F) s
+        gives-one k f g f0 F X m cs fv vals s less held given all reads fuel room holds =
+          let arg = has (Site.args p) k less in
+          let y = reads k arg.0 arg.1 in
+          let r = held-read p F X held (quiet_m m) arg.0 (Fits.args_in fits k arg.0 arg.1) y.3 ∙ y.2 in
+          let t = puts (suc (n_ p + k)) (suc (slots_ p + k)) g (ren (caller_places p) arg.0) y.0 X m cs s (at-given p k arg.0 arg.1) r in
+          let bound : base_ p ≤ total_ p = omega in
+          let was = to_go-past (suc (n_ p + k)) omega in let now = to_go-past (suc (suc (n_ p + k))) omega in
+          alone-goes (vstate (suc (n_ p + k)) (suc g) X m cs) (vstate (suc (suc (n_ p + k))) g (wrote_in (to_slot_ (suc (slots_ p + k)) (some y.0)) X) m cs) (estate 1 f (begins m fv vals) m cs f0 F) s t
+            (omega (was, now, bound, less))
+            (settled (suc k) (suc (suc (n_ p + k))) f g f0 F (wrote_in (to_slot_ (suc (slots_ p + k)) (some y.0)) X) m cs fv vals s omega (omega (less))
+              (held-slot-apart p F X (suc (slots_ p + k)) (some y.0) held omega (omega (less, Fits.names fits)))
+              (given-next p vals k y.0 X given y.1 (omega (less, Fits.names fits, held.2))) all reads (omega (fuel, less)) room holds)
+
+        -- ---- In the caller
+
+        calls-out : (f g : ℕ) (F X : Frame) (m : Machine) (cs : List Suspended) (s : S) → Held p F X → K * f ≤ g → length cs < lim → Rides.Pc W (Site.at_ p) F m s →
+          Holds (vstate (Site.at_ p) g X m cs) (cstate (Site.at_ p) f F m cs) s
+        calls-out zero g F X m cs s held fuel room holds = spent (vstate (Site.at_ p) g X m cs) kc (Site.at_ p) (elsewhere F m) cs s
+        calls-out (suc f) zero F X m cs s held fuel room holds = absurd (omega (fuel, times K f, enough))
+        calls-out (suc f) (suc g) F X m cs s held fuel room holds =
+          let q = Rides.at_call W F m s holds in
+          let open_ : ltb (length cs) lim ≡ true = grind (room) in
+          let made : (moved lim ci (some bs0) kc (Site.at_ p) f cs (s_call ke (begins m q.1 q.2) gives) (elsewhere F m)) ≡ going (estate 1 f (begins m q.1 q.2) m cs f F) = rw (Codes.body_e codes, open_) refl in
+          let plain_turn : Tn (cstate (Site.at_ p) (suc f) F m cs) s ≡ (going (estate 1 f (begins m q.1 q.2) m cs f F), s) =
+            turn-does fa lim ci (some bs0) vs kc (Site.at_ p) f (elsewhere F m) (elsewhere F m) cs s s c q.0 (done (s_call ke (begins m q.1 q.2) gives)) (Codes.of_c codes) q.3 q.6 ∙ ap (λ z. (z, s)) made in
+          both-go (vstate (Site.at_ p) (suc g) X m cs) (vstate (suc (n_ p)) g X m cs) (cstate (Site.at_ p) (suc f) F m cs) (estate 1 f (begins m q.1 q.2) m cs f F) s s
+            (jumps-to (Site.at_ p) (suc (n_ p)) g X m cs s (at-jump p (Fits.lo fits) (Fits.hi fits))) plain_turn
+            (settled 0 (suc (n_ p)) f g f F X m cs q.1 q.2 s omega omega held (λ i x lt. absurd (omega (lt))) q.4 q.5 (omega (fuel, times K f, enough)) room q.7)
+
+        in-range : (i : ℕ) (x : XStmt) → stmt_at c i ≡ some x → (0 < i) × (i ≤ n_ p)
+        in-range zero x h = absurd (cc (h))
+        in-range (suc k) x h = (omega, omega (inside p (co.statements c) k x (sym (from-one p c k) ∙ h)))
+
+        -- A frame made at the caller's world is as it stands in a machine there.
+        own-world : (fr : Frame) (m : Machine) → Frame.at fr ≡ (Machine.frame m).at → fr ≡ Machine.frame (elsewhere fr m)
+        own-world fr m h = ap (λ w. record { slots = Frame.slots fr; values = Frame.values fr; statics = Frame.statics fr; handlers = Frame.handlers fr; excs = Frame.excs fr; at = w; code = Frame.code fr }) h
+
+        same-dest : (i : ℕ) (st : Stmt) → easy st ≡ true → dest_of i (ren_stmt (caller_places p) st) ≡ dest_of i st
+        same-dest i (assign (to_slot s) (rhs_call xs)) h = refl
+        same-dest i (assign (to_slot s) (rhs_atom x)) h = refl
+        same-dest i (assign t x) h = absurd (cc (h))
+        same-dest i other h = refl
+
+        more-fuel : (f g : ℕ) → K * f ≤ g → f ≤ g
+        more-fuel f g h = omega (least f, h)
+          where
+            least : (f : ℕ) → f ≤ K * f
+            least zero = omega
+            least (suc f) = omega (times K f, least f, enough)
+
+        -- ---- Above the caller, in a call that both runs make
+
+        -- A value comes back to the caller, in both frames.
+        comes : (i : ℕ) (st : Stmt) (v : Value) (f g : ℕ) (E F X : Frame) (m : Machine) (cs : List Suspended) → easy st ≡ true →
+          (returned_to (kept_wait kc i f F m (dest_of i st)) cs v (elsewhere E m) ≡ going (cstate (suc i) f (wrote_in (write_of (dest_of i st) v) F) m cs)) ×
+          (returned_to (kept_wait kv i g X m (dest_of i st)) cs v (elsewhere E m) ≡ going (vstate (suc i) g (wrote_in (write_of (dest_of i st) v) X) m cs)) ×
+          Own i st (write_of (dest_of i st) v) × (ren_wr (caller_places p) (write_of (dest_of i st) v) ≡ write_of (dest_of i st) v)
+        comes i (assign (to_slot s) (rhs_call xs)) v f g E F X m cs h = (refl, refl, refl, refl)
+        comes i (assign (to_slot s) (rhs_atom x)) v f g E F X m cs h = (refl, refl, refl, refl)
+        comes i (assign t x) v f g E F X m cs h = absurd (cc (h))
+        comes i other v f g E F X m cs h = (refl, refl, refl, refl)
+
+        goes-deep : (i : ℕ) (st0 : Stmt) (k pc f g f0 g0 : ℕ) (E F X : Frame) (m : Machine) (cs : List Suspended) (us : Ups) (s : S) → stmt_at c i ≡ some (julia st0) → i ≢ Site.at_ p →
+          Held p F X → K * f0 ≤ g0 → f ≤ g → Enough us → length cs < lim → Rides.Pd W i k pc E F (plain_ups us) m s →
+          Holds (dstate k pc g E m cs (kept_wait kv i g0 X m (dest_of i st0)) (more_ups us)) (dstate k pc f E m cs (kept_wait kc i f0 F m (dest_of i st0)) (plain_ups us)) s
+        goes-deep i st0 k pc zero g f0 g0 E F X m cs us s at ne held fuel top ups room holds =
+          spent (dstate k pc g E m cs (kept_wait kv i g0 X m (dest_of i st0)) (more_ups us)) k pc (elsewhere E m) (stack cs (kept_wait kc i f0 F m (dest_of i st0)) (plain_ups us)) s
+        goes-deep i st0 k pc (suc f) zero f0 g0 E F X m cs us s at ne held fuel top ups room holds = absurd (omega (top))
+        goes-deep i st0 k pc (suc f) (suc g) f0 g0 E F X m cs us s at ne held fuel top ups room holds =
+          let q = Rides.above W i k pc E F (plain_ups us) m s holds in
+          let below : List Suspended = stack cs (kept_wait kc i f0 F m (dest_of i st0)) (plain_ups us) in
+          let below2 : List Suspended = stack cs (kept_wait kv i g0 X m (dest_of i st0)) (more_ups us) in
+          let turn = turn-does fa lim ci (some bs0) vs k pc f (elsewhere E m) (elsewhere q.3 m) below s s q.0 q.1 (done q.2) q.4 q.5 q.6 in
+          let turn2 = turn-does fa lim ci (some bs0) vs k pc g (elsewhere E m) (elsewhere q.3 m) below2 s s q.0 q.1 (done q.2) q.4 q.5 q.6 in
+          by q.2 q.3 us ups turn turn2 q.7
+          where
+            w : Suspended
+            w = kept_wait kc i f0 F m (dest_of i st0)
+            w2 : Suspended
+            w2 = kept_wait kv i g0 X m (dest_of i st0)
+            x1 : State
+            x1 = dstate k pc (suc g) E m cs w2 (more_ups us)
+            y1 : State
+            y1 = dstate k pc (suc f) E m cs w (plain_ups us)
+            go_ : (k1 pc1 f1 g1 : ℕ) (E1 : Frame) (us1 : Ups) → f1 ≤ g1 → Enough us1 → Rides.Pd W i k1 pc1 E1 F (plain_ups us1) m s →
+              Rel (dstate k1 pc1 g1 E1 m cs w2 (more_ups us1)) s (dstate k1 pc1 f1 E1 m cs w (plain_ups us1)) s
+            go_ k1 pc1 f1 g1 E1 us1 le up1 h = (refl, inr (inr (inr (inr (inr (record { i = i; st0 = st0; k = k1; pc = pc1; f = f1; g = g1; f0 = f0; g0 = g0; E = E1; F = F; X = X; m = m; cs = cs; us = us1;
+              x_is = refl; st_is = refl; at_i = at; other = ne; held = held; fuel = fuel; fuel_top = le; fuel_ups = up1; room = room; holds = h }))))))
+            to_ : (k1 pc1 : ℕ) (E1 : Frame) (us1 : Ups) → Enough us1 → Rides.Pd W i k1 pc1 E1 F (plain_ups us1) m s →
+              Rel (dstate k1 pc1 g E1 m cs w2 (more_ups us1)) s (dstate k1 pc1 f E1 m cs w (plain_ups us1)) s
+            to_ k1 pc1 E1 us1 up1 h = go_ k1 pc1 f g E1 us1 (omega (top)) up1 h
+            on_ : (l : ℕ) (E2 : Frame) (us1 : Ups) → Enough us1 →
+              Tn y1 s ≡ (going (dstate k l f E2 m cs w (plain_ups us1)), s) → Tn x1 s ≡ (going (dstate k l g E2 m cs w2 (more_ups us1)), s) → Rides.Pd W i k l E2 F (plain_ups us1) m s → Holds x1 y1 s
+            on_ l E2 us1 up1 t t2 h = both-go x1 (dstate k l g E2 m cs w2 (more_ups us1)) y1 (dstate k l f E2 m cs w (plain_ups us1)) s s t2 t (to_ k l E2 us1 up1 h)
+            by : (sc : SControl) (E2 : Frame) (us1 : Ups) → Enough us1 →
+              Tn y1 s ≡ (moved lim ci (some bs0) k pc f (stack cs w (plain_ups us1)) sc (elsewhere E2 m), s) →
+              Tn x1 s ≡ (moved lim ci (some bs0) k pc g (stack cs w2 (more_ups us1)) sc (elsewhere E2 m), s) →
+              Above (Rides.Pc W) (Rides.Pd W) i k pc E2 F (plain_ups us1) m s sc →
+              Holds x1 y1 s
+            by (plain next) E2 us1 up1 t t2 h = on_ (suc pc) E2 us1 up1 t t2 h
+            by (plain (jump l)) E2 us1 up1 t t2 h = on_ l E2 us1 up1 t t2 h
+            by (s_ask r d) E2 us1 up1 t t2 h = absurd h
+            by (s_call b fr d) E2 us1 up1 t t2 h =
+              let below : List Suspended = stack cs w (plain_ups us1) in
+              let below2 : List Suspended = stack cs w2 (more_ups us1) in
+              let u : Suspended = record { code = k; pc = suc pc; fuel = f; frame = Machine.frame (elsewhere E2 m); dest = d } in
+              elim (ltb (length below) lim) as (λ z. ltb (length below) lim ≡ z → Holds x1 y1 s) [
+                | true ↦ λ e.
+                    let e2 : ltb (length below2) lim ≡ true = ap (λ z. ltb z lim) (same-height cs w w2 us1) ∙ e in
+                    both-go x1 (dstate b 1 g fr m cs w2 (fueled g u ∷ more_ups us1)) y1 (dstate b 1 f fr m cs w (u ∷ plain_ups us1)) s s
+                      (t2 ∙ ap (λ z. (z, s)) (rw (h.1, e2) (ap (λ z. going (record { code = b; pc = 1; fuel = g; m = with_frame z m; callers = below2 ++ (fueled g u ∷ []); pending = none })) (own-world fr m h.2))))
+                      (t ∙ ap (λ z. (z, s)) (rw (h.1, e) (ap (λ z. going (record { code = b; pc = 1; fuel = f; m = with_frame z m; callers = below ++ (u ∷ []); pending = none })) (own-world fr m h.2))))
+                      (to_ b 1 fr ((u, g) ∷ us1) (omega (top), up1) (h.3 f))
+                | false ↦ λ e.
+                    let e2 : ltb (length below2) lim ≡ false = ap (λ z. ltb z lim) (same-height cs w w2 us1) ∙ e in
+                    let o = overflow k pc f below (elsewhere E2 m) in
+                    let o2 = overflow k pc g below2 (elsewhere E2 m) in
+                    both-near x1 y1 (stopped (finished (thrown stack_overflow)) o2.0) (stopped (finished (thrown stack_overflow)) o.0) s s
+                      (t2 ∙ ap (λ z. (z, s)) (rw (h.1, e2) o2.1)) (t ∙ ap (λ z. (z, s)) (rw (h.1, e) o.1))
+                      (inr (finished (thrown stack_overflow), o2.0, o.0, refl, refl, o2.2 ∙ sym o.2, o2.3 ∙ noted-same cs w w2 us1 (Machine.flight m ++ (record { code = Frame.code E2; stmt = pc } ∷ [])) refl held.11 ∙ sym o.3))
+              ] refl
+            by (plain (returned v)) E2 [] up1 t t2 h =
+              let fit = Fits.caller_in fits i st0 at ne in
+              let c1 = comes i st0 v f0 g0 E2 F X m cs fit.0 in
+              let rg = in-range i (julia st0) at in
+              let u : Wr = write_of (dest_of i st0) v in
+              let held2 : Held p (wrote_in u F) (wrote_in u X) = subst (λ z. Held p (wrote_in u F) (wrote_in z X)) c1.3
+                (held-kept p F X i st0 u held rg.0 rg.1 ne (omega (Fits.names fits), Fits.lo fits) fit.2 c1.2) in
+              both-go x1 (vstate (suc i) g0 (wrote_in u X) m cs) y1 (cstate (suc i) f0 (wrote_in u F) m cs) s s
+                (t2 ∙ ap (λ z. (z, s)) (pops lim ci (some bs0) k pc g cs w2 v (elsewhere E2 m) ∙ c1.1)) (t ∙ ap (λ z. (z, s)) (pops lim ci (some bs0) k pc f cs w v (elsewhere E2 m) ∙ c1.0))
+                (refl, inr (inl (record { i = suc i; f = f0; g = g0; F = wrote_in u F; X = wrote_in u X; m = m; cs = cs; x_is = refl; st_is = refl; held = held2; fuel = fuel; room = room;
+                  holds = h st0 at })))
+            by (plain (returned v)) E2 (u ∷ us1) up1 t t2 h =
+              both-go x1 (dstate (Suspended.code u.0) (Suspended.pc u.0) u.1 h.1 m cs w2 (more_ups us1)) y1 (dstate (Suspended.code u.0) (Suspended.pc u.0) (Suspended.fuel u.0) h.1 m cs w (plain_ups us1)) s s
+                (t2 ∙ ap (λ z. (z, s)) (pops lim ci (some bs0) k pc g (stack cs w2 (more_ups us1)) (fueled u.1 u.0) v (elsewhere E2 m) ∙ rw h.2 refl))
+                (t ∙ ap (λ z. (z, s)) (pops lim ci (some bs0) k pc f (stack cs w (plain_ups us1)) u.0 v (elsewhere E2 m) ∙ rw h.2 refl))
+                (go_ (Suspended.code u.0) (Suspended.pc u.0) (Suspended.fuel u.0) u.1 h.1 us1 up1.0 up1.1 h.3)
+        goes-out : (i f g : ℕ) (F X : Frame) (m : Machine) (cs : List Suspended) (s : S) → i ≢ Site.at_ p → Held p F X → K * f ≤ g → length cs < lim → Rides.Pc W i F m s →
+          Holds (vstate i g X m cs) (cstate i f F m cs) s
+        goes-out i zero g F X m cs s ne held fuel room holds = spent (vstate i g X m cs) kc i (elsewhere F m) cs s
+        goes-out i (suc f) zero F X m cs s ne held fuel room holds = absurd (omega (fuel, times K f, enough))
+        goes-out i (suc f) (suc g) F X m cs s ne held fuel room holds =
+          let q = Rides.in_caller W i F m s ne holds in
+          let st = q.0 in
+          let fit = Fits.caller_in fits i st q.1 ne in
+          let z = step-renamed (caller_places p) c (write_out p) F X bs0 i st (quiet_m m) fit.0 (caller-reads F X held (quiet_m m) (operands st) fit.1 q.2) in
+          let a = z.0 in let u = z.1 in let m2 = z.2 in
+          let told = told-is fa (s_step (some bs0) c i (julia st)) (elsewhere F m) (elsewhere (wrote_in u F) m2) s (as_step a (dest_of i st)) z.4 in
+          let told2 = told-is fa (s_step (some bs0) (write_out p) i (julia (ren_stmt (caller_places p) st))) (elsewhere X m) (elsewhere (wrote_in (ren_wr (caller_places p) u) X) m2) s
+            (as_step (ren_what (caller_places p) a) (dest_of i (ren_stmt (caller_places p) st))) z.5 in
+          let fl : Option Exception = failure (tell_all fa.1 s (trace_m m2)).0 in
+          let s2 : S = (tell_all fa.1 s (trace_m m2)).1 in
+          let m3 : Machine = after_m (trace_m m) m2 in
+          let F2 : Frame = wrote_in u F in
+          let X2 : Frame = wrote_in (ren_wr (caller_places p) u) X in
+          let o : Step SControl = or_failed fl (as_step a (dest_of i st)) in
+          let o2 : Step SControl = or_failed fl (as_step (ren_what (caller_places p) a) (dest_of i (ren_stmt (caller_places p) st))) in
+          let turn : Tn (cstate i (suc f) F m cs) s ≡ (elim o [ | done sc ↦ moved lim ci (some bs0) kc i f cs sc (elsewhere F2 m3) | stop y ↦ raise kc i f cs y (elsewhere F2 m3) ], s2) =
+            turn-does fa lim ci (some bs0) vs kc i f (elsewhere F m) (elsewhere F2 m3) cs s s2 c (julia st) o (Codes.of_c codes) q.1 told in
+          let turn2 : Tn (vstate i (suc g) X m cs) s ≡ (elim o2 [ | done sc ↦ moved lim ci (some bs0) kv i g cs sc (elsewhere X2 m3) | stop y ↦ raise kv i g cs y (elsewhere X2 m3) ], s2) =
+            turn-does fa lim ci (some bs0) vs kv i g (elsewhere X m) (elsewhere X2 m3) cs s s2 (write_out p) (julia (ren_stmt (caller_places p) st)) o2 (Codes.of_v codes) (at-kept p (Fits.lo fits) (Fits.hi fits) i st q.1 ne) told2 in
+          let rg = in-range i (julia st) q.1 in
+          let held2 : Held p F2 X2 = held-kept p F X i st u held rg.0 rg.1 ne (omega (Fits.names fits), Fits.lo fits) fit.2 z.3 in
+          elim (alone-control (caller_places p) fl a (dest_of i st) (dest_of i (ren_stmt (caller_places p) st)) (subst (λ r. Alone r.0) told q.3)) [
+            | inl r ↦ on_ r.0 F2 X2 m3 held2 s2 (q.4 (plain r.0) F2 m3 s2 (told ∙ ap (λ z. (z, (elsewhere F2 m3, s2))) r.1))
+                (turn ∙ ap (λ o. (elim o [ | done sc ↦ moved lim ci (some bs0) kc i f cs sc (elsewhere F2 m3) | stop y ↦ raise kc i f cs y (elsewhere F2 m3) ], s2)) r.1)
+                (turn2 ∙ ap (λ o. (elim o [ | done sc ↦ moved lim ci (some bs0) kv i g cs sc (elsewhere X2 m3) | stop y ↦ raise kv i g cs y (elsewhere X2 m3) ], s2)) r.2)
+            | inr (inl r) ↦ both-near (vstate i (suc g) X m cs) (cstate i (suc f) F m cs) (raise kv i g cs r.0 (elsewhere X2 m3)) (raise kc i f cs r.0 (elsewhere F2 m3)) s s2
+                (turn2 ∙ ap (λ o. (elim o [ | done sc ↦ moved lim ci (some bs0) kv i g cs sc (elsewhere X2 m3) | stop y ↦ raise kv i g cs y (elsewhere X2 m3) ], s2)) r.2)
+                (turn ∙ ap (λ o. (elim o [ | done sc ↦ moved lim ci (some bs0) kc i f cs sc (elsewhere F2 m3) | stop y ↦ raise kc i f cs y (elsewhere F2 m3) ], s2)) r.1)
+                (raise-near F2 X2 m3 kc kv i f g cs r.0 held2.8 held2.9 held2.11)
+            | inr (inr r) ↦
+                let d : Dest = dest_of i st in
+                let after = q.4 (s_call r.0 r.1 d) F2 m3 s2 (told ∙ ap (λ z. (z, (elsewhere F2 m3, s2))) r.2) in
+                let open_ : ltb (length cs) lim ≡ true = grind (room) in
+                let to_plain : moved lim ci (some bs0) kc i f cs (s_call r.0 r.1 d) (elsewhere F2 m3) ≡ going (dstate r.0 1 f r.1 m3 cs (kept_wait kc i f F2 m3 d) []) =
+                  rw (after.1, open_) (ap (λ z. going (record { code = r.0; pc = 1; fuel = f; m = with_frame z m3; callers = cs ++ (kept_wait kc i f F2 m3 d ∷ []); pending = none })) (own-world r.1 m3 after.2)) in
+                let to_version : moved lim ci (some bs0) kv i g cs (s_call r.0 r.1 (dest_of i (ren_stmt (caller_places p) st))) (elsewhere X2 m3) ≡ going (dstate r.0 1 g r.1 m3 cs (kept_wait kv i g X2 m3 d) []) =
+                  rw (after.1, open_) (ap (λ z. going (record { code = r.0; pc = 1; fuel = g; m = with_frame z m3; callers = cs ++ (kept_wait kv i g X2 m3 (dest_of i (ren_stmt (caller_places p) st)) ∷ []); pending = none })) (own-world r.1 m3 after.2)
+                    ∙ ap (λ z. going (dstate r.0 1 g r.1 m3 cs (kept_wait kv i g X2 m3 z) [])) (same-dest i st fit.0)) in
+                both-go (vstate i (suc g) X m cs) (dstate r.0 1 g r.1 m3 cs (kept_wait kv i g X2 m3 d) []) (cstate i (suc f) F m cs) (dstate r.0 1 f r.1 m3 cs (kept_wait kc i f F2 m3 d) []) s s2
+                  (turn2 ∙ ap (λ o. (elim o [ | done sc ↦ moved lim ci (some bs0) kv i g cs sc (elsewhere X2 m3) | stop y ↦ raise kv i g cs y (elsewhere X2 m3) ], s2)) r.3 ∙ ap (λ z. (z, s2)) to_version)
+                  (turn ∙ ap (λ o. (elim o [ | done sc ↦ moved lim ci (some bs0) kc i f cs sc (elsewhere F2 m3) | stop y ↦ raise kc i f cs y (elsewhere F2 m3) ], s2)) r.2 ∙ ap (λ z. (z, s2)) to_plain)
+                  (refl, inr (inr (inr (inr (inr (record { i = i; st0 = st; k = r.0; pc = 1; f = f; g = g; f0 = f; g0 = g; E = r.1; F = F2; X = X2; m = m3; cs = cs; us = []; x_is = refl; st_is = refl;
+                    at_i = q.1; other = ne; held = held2; fuel = omega (fuel, times K f, enough); fuel_top = more-fuel f g (omega (fuel, times K f, enough)); fuel_ups = omega; room = room; holds = after.3 }))))))
+          ]
+          where
+            to_ : (j : ℕ) (F2 X2 : Frame) (m3 : Machine) → Held p F2 X2 → (s2 : S) → Rides.Pc W j F2 m3 s2 → Tn (cstate i (suc f) F m cs) s ≡ (going (cstate j f F2 m3 cs), s2) →
+              Tn (vstate i (suc g) X m cs) s ≡ (going (vstate j g X2 m3 cs), s2) → Holds (vstate i (suc g) X m cs) (cstate i (suc f) F m cs) s
+            to_ j F2 X2 m3 held2 s2 after t t2 = both-go (vstate i (suc g) X m cs) (vstate j g X2 m3 cs) (cstate i (suc f) F m cs) (cstate j f F2 m3 cs) s s2 t2 t
+              (refl, inr (inl (record { i = j; f = f; g = g; F = F2; X = X2; m = m3; cs = cs; x_is = refl; st_is = refl; held = held2; fuel = omega (fuel, times K f, enough); room = room;
+                holds = after })))
+            on_ : (r : Control) (F2 X2 : Frame) (m3 : Machine) → Held p F2 X2 → (s2 : S) → Leads (λ j. Rides.Pc W j F2 m3 s2) i r →
+              Tn (cstate i (suc f) F m cs) s ≡ (moved lim ci (some bs0) kc i f cs (plain r) (elsewhere F2 m3), s2) →
+              Tn (vstate i (suc g) X m cs) s ≡ (moved lim ci (some bs0) kv i g cs (plain (ren_control (caller_places p) r)) (elsewhere X2 m3), s2) →
+              Holds (vstate i (suc g) X m cs) (cstate i (suc f) F m cs) s
+            on_ next F2 X2 m3 held2 s2 after t t2 = to_ (suc i) F2 X2 m3 held2 s2 after t t2
+            on_ (jump l) F2 X2 m3 held2 s2 after t t2 = to_ l F2 X2 m3 held2 s2 after t t2
+            on_ (returned v) F2 X2 m3 held2 s2 after t t2 = both-near (vstate i (suc g) X m cs) (cstate i (suc f) F m cs)
+              (moved lim ci (some bs0) kv i g cs (plain (returned v)) (elsewhere X2 m3)) (moved lim ci (some bs0) kc i f cs (plain (returned v)) (elsewhere F2 m3)) s s2 t2 t
+              (returned-near F2 X2 m3 lim ci (some bs0) kc kv i f g cs v)
+
+        -- Back at the caller's next statement.
+        comes-back : (b f0 g : ℕ) (F X : Frame) (m : Machine) (cs : List Suspended) (s : S) → n_ p < b → b ≤ total_ p → stmt_at (write_out p) b ≡ some (julia (goto (suc (Site.at_ p)))) →
+          Held p F X → K * f0 + 1 ≤ g → length cs < lim → Rides.Pc W (suc (Site.at_ p)) F m s → Holds (vstate b g X m cs) (cstate (suc (Site.at_ p)) f0 F m cs) s
+        comes-back b f0 zero F X m cs s past within jumps held fuel room holds = absurd (omega (fuel))
+        comes-back b f0 (suc g) F X m cs s past within jumps held fuel room holds =
+          let hi : suc (Site.at_ p) ≤ n_ p = omega (Fits.hi fits) in
+          alone-goes (vstate b (suc g) X m cs) (vstate (suc (Site.at_ p)) g X m cs) (cstate (suc (Site.at_ p)) f0 F m cs) s (jumps-to b (suc (Site.at_ p)) g X m cs s jumps)
+            (omega (to_go-past b past, to_go-own (suc (Site.at_ p)) hi, within))
+            (refl, inr (inl (record { i = suc (Site.at_ p); f = f0; g = g; F = F; X = X; m = m; cs = cs; x_is = refl; st_is = refl; held = held; fuel = omega (fuel); room = room; holds = holds })))
+
+        -- ---- In the callee
+
+        back-to : (f0 : ℕ) (E F : Frame) (m : Machine) (cs : List Suspended) (y : Value) → returned_to (waits f0 F m) cs y (elsewhere E m) ≡ going (cstate (suc (Site.at_ p)) f0 (given_back y F) m cs)
+        back-to f0 E F m cs y = elim (eqb (Site.target p) 0) as (λ q.
+            returned_to (record { code = kc; pc = suc (Site.at_ p); fuel = f0; frame = Machine.frame (elsewhere F m); dest = cond q (to_ssa (Site.at_ p)) (to_place (to_slot (Site.target p))) }) cs y (elsewhere E m)
+              ≡ going (cstate (suc (Site.at_ p)) f0 (cond q (wrote_in (to_value (Site.at_ p) y) F) (wrote_in (to_slot_ (Site.target p) (some y)) F)) m cs)) [
+          | true ↦ refl
+          | false ↦ refl
+        ]
+
+        held-given : (F X : Frame) (y : Value) → Held p F X → Held p (given_back y F) (wrote_in (to_slot_ (into p) (some y)) X)
+        held-given F X y held = elim (eqb (Site.target p) 0) as (λ q. eqb (Site.target p) 0 ≡ q →
+            Held p (cond q (wrote_in (to_value (Site.at_ p) y) F) (wrote_in (to_slot_ (Site.target p) (some y)) F)) (wrote_in (to_slot_ (cond q (spare p) (Site.target p)) (some y)) X)) [
+          | true ↦ λ q. held-back p F X y held (grind (q)) (Fits.lo fits) (omega (Fits.hi fits)) (omega (Fits.names fits))
+          | false ↦ λ q. let pos : 0 < Site.target p = grind (q) in held-slot p F X (Site.target p) (some y) held pos (Fits.target_in fits) (omega (Fits.names fits))
+        ] refl
+
+        returns : (k f g f0 : ℕ) (E F X : Frame) (m : Machine) (cs : List Suspended) (s : S) (x : Operand) (y : Value) → get_elem? (co.statements e) k ≡ some (julia (ret x)) →
+          read e x (elsewhere E (quiet_m m)) ≡ ok y → Held p F X → Covers p E X → K * f0 + e_ + 1 ≤ suc g + k → length cs < lim → Rides.Pc W (suc (Site.at_ p)) (given_back y F) m s →
+          Holds (vstate (place (suc k)) (suc g) X m cs) (estate (suc k) (suc f) E m cs f0 F) s
+        returns k f g f0 E F X m cs s x y at r held covers fuel room holds =
+          let kin = inside p (co.statements e) k (julia (ret x)) at in
+          let fit = Fits.callee_in fits k (ret x) at in
+          let B = before (co.statements e) k in
+          let st_at : stmt_at e (suc k) ≡ some (julia (ret x)) = from-one p e k ∙ at in
+          let told : told_m fa (s_step (some bs0) e (suc k) (julia (ret x))) (elsewhere E m, s) ≡ (done (plain (returned y)), (elsewhere E m, s)) =
+            told-still fa (s_step (some bs0) e (suc k) (julia (ret x))) (elsewhere E m) s (done (plain (returned y))) E m refl E (rw r refl) in
+          let turn : Tn (estate (suc k) (suc f) E m cs f0 F) s ≡ (going (cstate (suc (Site.at_ p)) f0 (given_back y F) m cs), s) =
+            turn-does fa lim ci (some bs0) vs ke (suc k) f (elsewhere E m) (elsewhere E m) (cs ++ (waits f0 F m ∷ [])) s s e (julia (ret x)) (done (plain (returned y))) (Codes.of_e codes) st_at told
+              ∙ ap (λ z. (z, s)) (pops lim ci (some bs0) ke (suc k) f cs (waits f0 F m) y (elsewhere E m) ∙ back-to f0 E F m cs y) in
+          let v_at : stmt_at (write_out p) (place (suc k)) ≡ some (julia (assign (to_slot (into p)) (rhs_atom (ren (callee_places p) x)))) =
+            ap (stmt_at (write_out p)) (place-is k ∙ omega) ∙ at-written p k 0 (julia (ret x)) at omega in
+          let turn2 = puts (place (suc k)) (into p) g (ren (callee_places p) x) y X m cs s v_at (covers-read p E X covers (quiet_m m) x fit.1.0 y r ∙ r) in
+          let nextB = before-next p (co.statements e) k (julia (ret x)) at in
+          let most : before (co.statements e) (suc k) ≤ before (co.statements e) e_ = mono (suc k) e_ (omega (kin)) in
+          both-go (vstate (place (suc k)) (suc g) X m cs) (vstate (suc (place (suc k))) g (wrote_in (to_slot_ (into p) (some y)) X) m cs) (estate (suc k) (suc f) E m cs f0 F)
+            (cstate (suc (Site.at_ p)) f0 (given_back y F) m cs) s s turn2 turn
+            (refl, inr (inr (inr (inr (inl (record { b = suc (place (suc k)); f0 = f0; g = g; F = given_back y F; X = wrote_in (to_slot_ (into p) (some y)) X; m = m; cs = cs; x_is = refl; st_is = refl;
+              past = omega (place-is k); within = omega (place-is k, nextB, most);
+              jumps = ap (stmt_at (write_out p)) (ap (λ z. suc z) (place-is k) ∙ omega) ∙ at-written p k 1 (julia (ret x)) at omega;
+              held = held-given F X y held; fuel = omega (fuel, kin); room = room;
+              holds = holds }))))))
+          where
+            mono : (i j : ℕ) → i ≤ j → before (co.statements e) i ≤ before (co.statements e) j
+            mono i j le = let cases : (i < j) ⊎ (i ≡ j) = omega (le) in elim cases [
+              | inl lt ↦ omega (before-apart p (co.statements e) i j lt)
+              | inr q ↦ omega (ap (before (co.statements e)) q)
+            ]
+
+        goes-in : (k f g f0 : ℕ) (E F X : Frame) (m : Machine) (cs : List Suspended) (s : S) → Held p F X → Covers p E X → K * f0 + e_ + 1 ≤ g + k → length cs < lim →
+          Rides.Pe W (suc k) E F m s → Holds (vstate (place (suc k)) g X m cs) (estate (suc k) f E m cs f0 F) s
+        goes-in k zero g f0 E F X m cs s held covers fuel room holds = spent (vstate (place (suc k)) g X m cs) ke (suc k) (elsewhere E m) (cs ++ (waits f0 F m ∷ [])) s
+        goes-in k (suc f) zero f0 E F X m cs s held covers fuel room holds =
+          let q = Rides.in_callee W k E F m s holds in absurd (omega (fuel, inside p (co.statements e) k (julia q.0) q.1))
+        goes-in k (suc f) (suc g) f0 E F X m cs s held covers fuel room holds =
+          let q = Rides.in_callee W k E F m s holds in
+          let st = q.0 in
+          let kin = inside p (co.statements e) k (julia st) q.1 in
+          elim q.3 [
+            | inl r ↦
+                let at2 : get_elem? (co.statements e) k ≡ some (julia (ret r.0)) = q.1 ∙ ap (λ z. some (julia z)) r.1 in
+                let h : AllHave E m (operands (ret r.0)) = subst (λ z. AllHave E m (operands z)) r.1 q.2 in
+                returns k f g f0 E F X m cs s r.0 h.0.0 at2 h.0.1 held covers fuel room (r.2 h.0.0 h.0.1)
+            | inr r ↦
+                let fit = Fits.callee_in fits k st q.1 in
+                let z = step-renamed (callee_places p) e (write_out p) E X bs0 (suc k) st (quiet_m m) fit.0 (callee-reads E X covers m (operands st) fit.1 q.2) in
+                let a = z.0 in let u = z.1 in let m2 = z.2 in
+                let d : Dest = dest_of (suc k) st in
+                let d2 : Dest = dest_of (place (suc k)) (ren_stmt (callee_places p) st) in
+                let told = told-is fa (s_step (some bs0) e (suc k) (julia st)) (elsewhere E m) (elsewhere (wrote_in u E) m2) s (as_step a d) z.4 in
+                let told2 = told-is fa (s_step (some bs0) (write_out p) (place (suc k)) (julia (ren_stmt (callee_places p) st))) (elsewhere X m) (elsewhere (wrote_in (ren_wr (callee_places p) u) X) m2) s
+                  (as_step (ren_what (callee_places p) a) d2) z.5 in
+                let fl : Option Exception = failure (tell_all fa.1 s (trace_m m2)).0 in
+                let s2 : S = (tell_all fa.1 s (trace_m m2)).1 in
+                let m3 : Machine = after_m (trace_m m) m2 in
+                let E2 : Frame = wrote_in u E in
+                let X2 : Frame = wrote_in (ren_wr (callee_places p) u) X in
+                let ahead = stays-is st r.0 in
+                let v_at : stmt_at (write_out p) (place (suc k)) ≡ some (julia (ren_stmt (callee_places p) st)) =
+                  ap (stmt_at (write_out p)) (place-is k ∙ omega) ∙ at-written p k 0 (julia st) q.1 ahead.0 ∙ ahead.1 in
+                let one : place (suc (suc k)) ≡ suc (place (suc k)) = omega (place-is k, place-is (suc k), before-next p (co.statements e) k (julia st) q.1, ahead.2) in
+                let world : (Machine.frame m3).at ≡ (Machine.frame m).at = ap (λ z. (Machine.frame z.1.0).at) (sym told) ∙ r.1 in
+                let wait : waits f0 F m ≡ waits f0 F m3 = ap (λ w. record { code = kc; pc = suc (Site.at_ p); fuel = f0;
+                    frame = record { slots = Frame.slots F; values = Frame.values F; statics = Frame.statics F; handlers = Frame.handlers F; excs = Frame.excs F; at = w; code = Frame.code F }; dest = gives }) (sym world) in
+                let held2 : Held p F X2 = held-through p F X (suc k) st u held omega fit.2 z.3 in
+                let covers2 : Covers p E2 X2 = covers-kept p E X (suc k) st u covers held.2 held.3 omega (omega (kin)) fit.2 z.3 in
+                let o1 : or_failed fl (as_step a d) ≡ done (plain r.2.0) = ap (λ z. z.0) (sym told) ∙ r.2.1 in
+                let after = r.2.3 E2 m3 s2 (told ∙ ap (λ z. (z, (elsewhere E2 m3, s2))) o1) in
+                let on_ : (j : ℕ) (r : Control) → k < j → or_failed fl (as_step a d) ≡ done (plain r) → Rides.Pe W (suc j) E2 F m3 s2 →
+                    (moved lim ci (some bs0) ke (suc k) f (cs ++ (waits f0 F m ∷ [])) (plain r) (elsewhere E2 m3) ≡ going (estate (suc j) f E2 m3 cs f0 F)) →
+                    (moved lim ci (some bs0) kv (place (suc k)) g cs (plain (ren_control (callee_places p) r)) (elsewhere X2 m3) ≡ going (vstate (place (suc j)) g X2 m3 cs)) →
+                    Holds (vstate (place (suc k)) (suc g) X m cs) (estate (suc k) (suc f) E m cs f0 F) s =
+                  λ j r less o1 after plain_to v_to.
+                    let o2 = same-control (callee_places p) fl a d d2 r o1 in
+                    let turn : Tn (estate (suc k) (suc f) E m cs f0 F) s ≡ (going (estate (suc j) f E2 m3 cs f0 F), s2) =
+                      turn-does fa lim ci (some bs0) vs ke (suc k) f (elsewhere E m) (elsewhere E2 m3) (cs ++ (waits f0 F m ∷ [])) s s2 e (julia st) (done (plain r)) (Codes.of_e codes) (from-one p e k ∙ q.1)
+                        (told ∙ ap (λ z. (z, (elsewhere E2 m3, s2))) o1) ∙ ap (λ z. (z, s2)) plain_to in
+                    let turn2 : Tn (vstate (place (suc k)) (suc g) X m cs) s ≡ (going (vstate (place (suc j)) g X2 m3 cs), s2) =
+                      turn-does fa lim ci (some bs0) vs kv (place (suc k)) g (elsewhere X m) (elsewhere X2 m3) cs s s2 (write_out p) (julia (ren_stmt (callee_places p) st)) (done (plain (ren_control (callee_places p) r)))
+                        (Codes.of_v codes) v_at (told2 ∙ ap (λ z. (z, (elsewhere X2 m3, s2))) o2) ∙ ap (λ z. (z, s2)) v_to in
+                    both-go (vstate (place (suc k)) (suc g) X m cs) (vstate (place (suc j)) g X2 m3 cs) (estate (suc k) (suc f) E m cs f0 F) (estate (suc j) f E2 m3 cs f0 F) s s2 turn2 turn
+                      (refl, inr (inr (inr (inl (record { k = j; f = f; g = g; f0 = f0; E = E2; F = F; X = X2; m = m3; cs = cs; x_is = refl; st_is = refl; held = held2; covers = covers2;
+                        fuel = omega (fuel, less); room = room;
+                        holds = after }))))) in
+                (elim r.2.0 as (λ z. or_failed fl (as_step a d) ≡ done (plain z) → Onward k z → Leads (λ j. Rides.Pe W j E2 F m3 s2) (suc k) z →
+                    Holds (vstate (place (suc k)) (suc g) X m cs) (estate (suc k) (suc f) E m cs f0 F) s) [
+                  | next ↦ λ o w l. on_ (suc k) next omega o l (ap (λ w. going (record { code = ke; pc = suc (suc k); fuel = f; m = elsewhere E2 m3; callers = cs ++ (w ∷ []); pending = none })) wait)
+                      (ap (λ z. going (vstate z g X2 m3 cs)) (sym one))
+                  | jump l ↦ λ o w h. let same : l ≡ suc (l - 1) = omega (w) in
+                      on_ (l - 1) (jump l) (omega (w)) o (subst (λ z. Rides.Pe W z E2 F m3 s2) same h) (ap (λ w. going (record { code = ke; pc = l; fuel = f; m = elsewhere E2 m3; callers = cs ++ (w ∷ []); pending = none })) wait
+                        ∙ ap (λ z. going (estate z f E2 m3 cs f0 F)) same) (ap (λ z. going (vstate (place z) g X2 m3 cs)) same)
+                  | returned v ↦ λ o w h. absurd w
+                ]) o1 r.2.2 after
+          ]
+
+        -- ---- The theorem
+
+        related : (x : State) (s : S) (st : State) (v : S) → Rel x s st v → Matches fa lim ci (some bs0) vs Limit Less Rel size x (Tn x s).0 (Tn x s).1 st v
+        related x s st v (sv, h) = subst (λ z. Matches fa lim ci (some bs0) vs Limit Less Rel size x (Tn x s).0 (Tn x s).1 st z) sv (at h)
+          where
+            at : ((x ≡ st) ⊎ (Out x st s ⊎ (Giving x st s ⊎ (In x st s ⊎ (Back x st s ⊎ Deep x st s))))) → Holds x st s
+            at (inl q) = subst (λ z. Holds x z s) q (both-near x x (Tn x s).0 (Tn x s).0 s (Tn x s).1 refl refl (inl refl))
+            at (inr (inl o)) = subst (λ z. Holds z st s) (sym (Out.x_is o)) (subst (λ z. Holds (vstate (Out.i o) (Out.g o) (Out.X o) (Out.m o) (Out.cs o)) z s) (sym (Out.st_is o))
+              (elim (native.Decide.ℕ_discrete (Out.i o) (Site.at_ p)) [
+                | yes q ↦ subst (λ i. Rides.Pc W i (Out.F o) (Out.m o) s → Holds (vstate i (Out.g o) (Out.X o) (Out.m o) (Out.cs o)) (cstate i (Out.f o) (Out.F o) (Out.m o) (Out.cs o)) s) (sym q)
+                    (calls-out (Out.f o) (Out.g o) (Out.F o) (Out.X o) (Out.m o) (Out.cs o) s (Out.held o) (Out.fuel o) (Out.room o)) (Out.holds o)
+                | no ne ↦ goes-out (Out.i o) (Out.f o) (Out.g o) (Out.F o) (Out.X o) (Out.m o) (Out.cs o) s ne (Out.held o) (Out.fuel o) (Out.room o) (Out.holds o)
+              ]))
+            at (inr (inr (inl o))) = subst (λ z. Holds z st s) (sym (Giving.x_is o)) (subst (λ z. Holds (vstate (suc (n_ p + Giving.k o)) (Giving.g o) (Giving.X o) (Giving.m o) (Giving.cs o)) z s) (sym (Giving.st_is o))
+              (gives-any (Giving.g o) (Giving.fuel o)))
+              where
+                gives-any : (g : ℕ) → K * Giving.f0 o + (a_ - Giving.k o) + e_ + 1 ≤ g →
+                  Holds (vstate (suc (n_ p + Giving.k o)) g (Giving.X o) (Giving.m o) (Giving.cs o)) (estate 1 (Giving.f o) (begins (Giving.m o) (Giving.fv o) (Giving.vals o)) (Giving.m o) (Giving.cs o) (Giving.f0 o) (Giving.F o)) s
+                gives-any zero h = absurd (omega (h))
+                gives-any (suc g) h = gives-one (Giving.k o) (Giving.f o) g (Giving.f0 o) (Giving.F o) (Giving.X o) (Giving.m o) (Giving.cs o) (Giving.fv o) (Giving.vals o) s (Giving.less o)
+                  (Giving.held o) (Giving.given o) (Giving.all o) (Giving.reads o) h (Giving.room o) (Giving.holds o)
+            at (inr (inr (inr (inl o)))) = subst (λ z. Holds z st s) (sym (In.x_is o)) (subst (λ z. Holds (vstate (place (suc (In.k o))) (In.g o) (In.X o) (In.m o) (In.cs o)) z s) (sym (In.st_is o))
+              (goes-in (In.k o) (In.f o) (In.g o) (In.f0 o) (In.E o) (In.F o) (In.X o) (In.m o) (In.cs o) s (In.held o) (In.covers o) (In.fuel o) (In.room o) (In.holds o)))
+            at (inr (inr (inr (inr (inl o))))) = subst (λ z. Holds z st s) (sym (Back.x_is o)) (subst (λ z. Holds (vstate (Back.b o) (Back.g o) (Back.X o) (Back.m o) (Back.cs o)) z s) (sym (Back.st_is o))
+              (comes-back (Back.b o) (Back.f0 o) (Back.g o) (Back.F o) (Back.X o) (Back.m o) (Back.cs o) s (Back.past o) (Back.within o) (Back.jumps o) (Back.held o) (Back.fuel o) (Back.room o)
+                (Back.holds o)))
+            at (inr (inr (inr (inr (inr o))))) = subst (λ z. Holds z st s) (sym (Deep.x_is o))
+              (subst (λ z. Holds (dstate (Deep.k o) (Deep.pc o) (Deep.g o) (Deep.E o) (Deep.m o) (Deep.cs o) (kept_wait kv (Deep.i o) (Deep.g0 o) (Deep.X o) (Deep.m o) (dest_of (Deep.i o) (Deep.st0 o))) (more_ups (Deep.us o))) z s) (sym (Deep.st_is o))
+                (goes-deep (Deep.i o) (Deep.st0 o) (Deep.k o) (Deep.pc o) (Deep.f o) (Deep.g o) (Deep.f0 o) (Deep.g0 o) (Deep.E o) (Deep.F o) (Deep.X o) (Deep.m o) (Deep.cs o) (Deep.us o) s
+                  (Deep.at_i o) (Deep.other o) (Deep.held o) (Deep.fuel o) (Deep.fuel_top o) (Deep.fuel_ups o) (Deep.room o) (Deep.holds o)))
+
+        -- **What the pass makes is right, wherever a check enters it:** at any statement of the caller, if the version's frame holds the
+        -- caller's (`Held`), its fuel is `K` times as much, there is room for one caller more, and `Pc` holds there.
+        pub written-right-at : (st v : State) (s : S) → Out v st s → AheadAt fa lim ci (some bs0) vs Limit Less st v s
+        written-right-at st v s o = by-turns-at fa lim ci (some bs0) vs Limit Less tells (record { R = Rel; size = size; ok = related }) st v s (refl, inr (inl o))
+
+        pub written-right : (ask : Check) → ((st v : State) (s : S) → ask st ≡ some v → Out v st s) → Right fa lim ci (some bs0) vs Limit ask
+        written-right ask enters = by-turns fa lim ci (some bs0) vs Limit Less tells (record { R = Rel; size = size; ok = related }) ask (λ st v s h. (refl, inr (inl (enters st v s h))))

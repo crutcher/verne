@@ -1,0 +1,682 @@
+-- One check for every program: at a loop's head it looks for a call that it can write out, and enters the version in which it is.
+--
+-- What it starts from is guessed from the state: the names that the body reads, what they hold, the types of the frame's slots, and the
+-- body that `dispatch` picks for a call. Nothing is claimed of these guesses. `find` gives a place only with its `Checked`, and
+-- `enter_tested` tests the names and the callee against the process before it says yes. So the check is right for all bodies and states
+-- (`table-right-at`).
+--
+-- Version `i` belongs to a body, a statement of it and a callee (`number`), whatever a process holds: the versions are a function of the
+-- bodies alone.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ◌/◌, ◌%◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, replicate, set, get_or
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Outcome, ok, int, bool, nothing, function
+from Rattle.dispatch.types use Entry
+from Rattle.ir.specs use Operand, main, global, slot, ssa, Stmt, call, goto, gotoifnot, assign, newvar, to_slot, rhs_call, atom
+from Rattle.xir.specs use XStmt, julia, no_facts, stmt_at
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Process use Process, Event, quiet_p
+from Rattle.eval.specs.Store use Version, defs_of
+from Rattle.eval.specs.EvalIr use Answers, State, Machine, Frame, read_in, body_at, out_of_fuel, prog_bodies, trace_m
+from Rattle.eval.specs.Versions use Check, frame_code, Blind, BlindSize, Falls, before_s
+from Rattle.passes.specs.Lemmas.RightBy use AheadAt, Tells
+from Rattle.passes.specs.Lemmas.Renamed use operands
+from Rattle.passes.specs.Lemmas.WriteOut use Site, n_, slots_, write_out
+from Rattle.passes.specs.Lemmas.WriteOutRun use Codes, Affords
+from Rattle.passes.specs.Lemmas.Typed use Names, Ty, i64, truth, nil, Shape, shape_at, arg_tys, out, both
+from Rattle.passes.specs.Lemmas.TypedCall use Checked, call_stmt
+from Rattle.passes.specs.Lemmas.KeptCalls use Named, Fn, Mate, written_mate, entry_shape
+from Rattle.passes.specs.Lemmas.FindCall use Found, find_from, found_code, caller_shapes, gather, ret_ty, calls_, named_of, below, to_le, no-zero
+from Rattle.passes.specs.Lemmas.OneEntry use one_entry
+from Rattle.passes.specs.Lemmas.TestedCallee use samples, Bodied, AllBodied, none_, one_, names_hold, names-quiet, answers, answers-quiet
+from Rattle.passes.specs.Lemmas.TestedEnter use enter_tested, tested-right-at, says, told_on, tested-blind
+from Rattle.passes.specs.Lemmas.TypedEnter use enter_at, version_of, says-yes, none?, is_a
+from Rattle.passes.specs.Lemmas.Wider use Enters, wide, wide-blind, wide-falls, past
+
+-- ---- The versions, by number
+
+abbrev pub number : ℕ → ℕ → ℕ → ℕ
+number body at_ callee = (body * 256 + at_) * 1048576 + callee
+
+abbrev pub no_code : Code
+no_code = record { slotnames = []; nargs = 0; isva = false; site = none; facts = no_facts; code = [] }
+
+abbrev pub put_in : Code → ℕ → Code → Option XStmt → Code
+put_in c at_ e (some (julia st)) = elim (calls_ st) [
+  | none ↦ no_code
+  | some k ↦ write_out (record { caller = c; at_ = at_; args = k.1; op = k.0; target = k.2; callee = e }) ]
+put_in c at_ e x = no_code
+
+-- Every place that a code names is below 2^32, so that no number of the version is too large for the machine.
+abbrev pub low : ℕ → Bool
+low n = ltb n 4294967296
+
+abbrev pub low_operand : Operand → Bool
+low_operand (slot s) = low s
+low_operand (ssa i) = low i
+low_operand x = true
+
+abbrev pub low_operands : List Operand → Bool
+low_operands [] = true
+low_operands (x ∷ xs) = cond (low_operand x) (low_operands xs) false
+
+abbrev pub low_places : Stmt → Bool
+low_places (goto j) = low j
+low_places (gotoifnot x j) = low j
+low_places (assign (to_slot s) x) = low s
+low_places (newvar s) = low s
+low_places st = true
+
+abbrev pub low_code : List XStmt → Bool
+low_code [] = true
+low_code (julia st ∷ xs) = cond (cond (low_places st) (cond (ltb (length (operands st)) 65536) (low_operands (operands st)) false) false) (low_code xs) false
+
+-- A code of a size that the program's counters hold.
+abbrev pub small : Code → Bool
+small c = cond (ltb (length (co.statements c)) 65536) (ltb (length (co.slotnames c)) 65536) false
+
+abbrev pub low_both : Code → Code → Bool
+low_both c e = cond (cond (small c) (small e) false) (cond (low_code (co.statements c)) (low_code (co.statements e)) false) false
+
+-- A body that the writer takes is small.
+pub low-sizes : (c e : Code) → low_both c e ≡ true → (length (co.statements c) < 65536) × (length (co.slotnames c) < 65536) × (length (co.statements e) < 65536) × (length (co.slotnames e) < 65536)
+  × (low_code (co.statements c) ≡ true) × (low_code (co.statements e) ≡ true)
+low-sizes c e h =
+  let a = both (cond (small c) (small e) false) _ h in
+  let b_ = both (small c) (small e) a.0 in
+  let l = both (low_code (co.statements c)) _ a.1 in
+  let s1 = both (ltb (length (co.statements c)) 65536) _ b_.0 in
+  let s2 = both (ltb (length (co.statements e)) 65536) _ b_.1 in
+  (grind (s1.0), grind (s1.1), grind (s2.0), grind (s2.1), l.0, l.1)
+
+abbrev pub written : Option Code → ℕ → Option Code → Code
+written (some c) at_ (some e) = cond (low_both c e) (put_in c at_ e (stmt_at c at_)) no_code
+written c at_ e = no_code
+
+abbrev pub version_ : List Code → ℕ → Code
+version_ bs i = written (get_elem? bs (i / 1048576 / 256)) (i / 1048576 % 256) (get_elem? bs (i % 1048576))
+
+pub listed : (ℕ → Code) → ℕ → ℕ → List Code
+listed f i zero = []
+listed f i (suc n) = f i ∷ listed f (suc i) n
+
+abbrev pub codes_of : List Code → List Code
+codes_of bs = listed (version_ bs) 0 (length bs * 268435456)
+
+pub listed-at : (f : ℕ → Code) (n i k : ℕ) → k < n → get_elem? (listed f i n) k ≡ some (f (i + k))
+unfolding listed
+listed-at f zero i k h = absurd (omega (h))
+listed-at f (suc n) i zero h = ap (λ z. some (f z)) omega
+listed-at f (suc n) i (suc k) h = listed-at f n (suc i) k (omega (h)) ∙ ap (λ z. some (f z)) omega
+
+pub listed-past : (f : ℕ → Code) (n i k : ℕ) → n ≤ k → get_elem? (listed f i n) k ≡ none
+unfolding listed
+listed-past f zero i k h = refl
+listed-past f (suc n) i zero h = absurd (omega (h))
+listed-past f (suc n) i (suc k) h = listed-past f n (suc i) k (omega (h))
+
+-- ---- What the check starts from
+
+abbrev pub type_of : Option Value → Option Ty
+type_of (some (int z)) = some i64
+type_of (some (bool q)) = some truth
+type_of (some nothing) = some nil
+type_of v = none
+
+-- Whether one value has the type said of it.
+abbrev pub holds_one : Option Ty → Option Value → Bool
+holds_one none v = true
+holds_one (some t) none = false
+holds_one (some t) (some v) = is_a t v
+
+abbrev pub start_of : Code → Frame → Shape
+start_of c F = record { slots = map type_of (Frame.slots F); values = replicate (length (co.statements c)) none }
+
+abbrev pub names_in : List Operand → List (List ℕ)
+names_in [] = []
+names_in (global main n ∷ xs) = n ∷ names_in xs
+names_in (x ∷ xs) = names_in xs
+
+abbrev pub names_read : List XStmt → List (List ℕ)
+names_read [] = []
+names_read (julia st ∷ xs) = names_in (operands st) ++ names_read xs
+
+abbrev pub row : List ℕ → Outcome → Names → Names
+row n (ok (function e k)) N = (e, n, k) ∷ N
+row n o N = N
+
+abbrev pub held : Process → Version → List (List ℕ) → Names
+held p w [] = []
+held p w (n ∷ ns) = row n (read_in main w n p) (held p w ns)
+
+abbrev pub as_is : ℕ → ℕ → Code → Option (ℕ × Code)
+as_is n ke e = cond (co.isva e) none (cond (eqb (co.nargs e) (suc n)) (some (ke, e)) none)
+
+-- The body that a call of `f` with these types enters, if it takes them as they are.
+abbrev pub takes_ : ℕ → ℕ → Option Code → Option (ℕ × Code)
+takes_ n ke none = none
+takes_ n ke (some e) = cond (small e) (as_is n ke e) none
+
+abbrev pub by_entry : List Code → ℕ → Option Entry → Option (ℕ × Code)
+by_entry bs n none = none
+by_entry bs n (some x) = takes_ n (suc (Entry.method x)) (body_at (some bs) (suc (Entry.method x)))
+
+-- The entry of the method table that such a call runs, if nothing else happens.
+abbrev pub runs_of : Process → Version → Named → List Ty → Option ℕ
+runs_of p w f tys = one_entry p w (function (Fn.num f.2) (Fn.own f.2)) (samples tys)
+
+abbrev pub entry_of_ : Process → Version → Named → List Ty → ℕ
+entry_of_ p w f tys = elim (runs_of p w f tys) [ | none ↦ 0 | some j ↦ j ]
+
+abbrev pub callee_of : List Code → Process → Version → Named → List Ty → Option (ℕ × Code)
+callee_of bs p w f tys = cond (cond f.0 (b.op_decl (Fn.num f.2)) true) none (elim (runs_of p w f tys) [ | none ↦ none | some j ↦ by_entry bs (length tys) (get_elem? (pr.Defs.table (defs_of p)) j) ])
+
+-- The names that the callees read, as far as the calls' types are known.
+abbrev pub their_names : Names → (Named → List Ty → Option (ℕ × Code)) → List Shape → ℕ → List XStmt → List (List ℕ)
+their_names N who cs i [] = []
+their_names N who cs i (julia st ∷ xs) = elim (calls_ st) [
+    | none ↦ []
+    | some k ↦ elim (named_of N (shape_at cs i) k.0) [ | none ↦ [] | some f ↦ elim (arg_tys (shape_at cs i) k.1) [ | none ↦ [] | some tys ↦
+        elim (who f tys) [ | none ↦ [] | some e ↦ names_read (co.statements e.1) ] ] ]
+  ] ++ their_names N who cs (suc i) xs
+
+-- ---- The callees that the version goes on calling
+
+-- One of them, by its body: the type that it gives and the shapes of its statements, if it is in the class by itself. With the entry that a call of it runs.
+abbrev pub mate_row : Names → ℕ → ℕ → Named → List Ty → Option (ℕ × Code) → List (ℕ × Mate)
+mate_row N rounds j f tys none = []
+mate_row N rounds j f tys (some k) =
+  let es : List Shape = gather N rounds (λ sh i st. none) k.1 (entry_shape k.1 tys) in
+  elim (ret_ty es 1 (co.statements k.1)) [ | none ↦ [] | some rt ↦ (j, record { home = f.0; name = f.1; decl = f.2; tys = tys; rt = rt; ke = k.0; code = k.1; shapes = es }) ∷ [] ]
+
+mod _ (N : Names) (rounds : ℕ) (bs : List Code) (p : Process) (w : Version) where
+  abbrev pub row_named : Shape → List Operand → Option Named → List (ℕ × Mate)
+  row_named sh args none = []
+  row_named sh args (some f) = elim (arg_tys sh args) [ | none ↦ [] | some tys ↦ mate_row N rounds (entry_of_ p w f tys) f tys (callee_of bs p w f tys) ]
+
+  -- A statement that the machine does by itself (`out`) has none.
+  abbrev pub row_in : Shape → ℕ → Stmt → List (ℕ × Mate)
+  row_in sh i st = elim (out N sh i st) [ | some r ↦ [] | none ↦ elim (calls_ st) [ | none ↦ [] | some k ↦ row_named sh k.1 (named_of N sh k.0) ] ]
+
+  abbrev pub rows_from : List Shape → ℕ → List XStmt → List (ℕ × Mate)
+  rows_from cs i [] = []
+  rows_from cs i (julia st ∷ xs) = row_in (shape_at cs i) i st ++ rows_from cs (suc i) xs
+
+-- Each body in the rows is one of a size that the program's counters hold.
+abbrev pub low_rows : List (ℕ × Mate) → Type 0
+low_rows rs = (j : ℕ) (r : ℕ × Mate) → get_elem? rs j ≡ some r → length (co.statements (Mate.code r.1)) < 65536
+
+-- Whether a later statement, or `h` itself, goes back to `h`.
+abbrev pub back_to : ℕ → ℕ → List XStmt → Bool
+back_to h i [] = false
+back_to h i (julia (goto j) ∷ xs) = cond (cond (eqb j h) (ltb h (suc i)) false) true (back_to h (suc i) xs)
+back_to h i (julia (gotoifnot x j) ∷ xs) = cond (cond (eqb j h) (ltb h (suc i)) false) true (back_to h (suc i) xs)
+back_to h i (x ∷ xs) = back_to h (suc i) xs
+
+-- Where the check looks for a call: at a statement that a loop goes back to, in a code that isn't too large.
+abbrev pub not_own : Operand → Bool
+not_own (global m n) = eqb (b.op_of n) 0
+not_own x = false
+
+-- Whether a call names a function that isn't an operation of the machine's own, itself or by the value that statement `i` read.
+abbrev pub may_write : List XStmt → Operand → Bool
+may_write all_ (ssa i) = elim (get_elem? all_ (i - 1)) [ | some (julia (atom x)) ↦ not_own x | other ↦ false ]
+may_write all_ x = not_own x
+
+abbrev pub calls_out : List XStmt → List XStmt → Bool
+calls_out all_ [] = false
+calls_out all_ (julia st ∷ xs) = cond (elim (calls_ st) [ | some k ↦ may_write all_ k.0 | none ↦ false ]) true (calls_out all_ xs)
+
+-- The statements at which a loop's turn begins, in a body that has a call to write out.
+abbrev pub starts : Code → ℕ → Bool
+starts c h = cond (small c) (cond (calls_out (co.statements c) (co.statements c)) (back_to h 1 (co.statements c)) false) false
+
+-- The same for every statement at once: entry `h` says whether a turn begins at `h`.
+abbrev pub mark : ℕ → ℕ → List Bool → List Bool
+mark j i v = cond (ltb j (suc i)) (set v j true) v
+
+abbrev pub mark_from : Stmt → ℕ → List Bool → List Bool
+mark_from (goto j) i v = mark j i v
+mark_from (gotoifnot x j) i v = mark j i v
+mark_from st i v = v
+
+abbrev pub marks_ : ℕ → List XStmt → List Bool → List Bool
+marks_ i [] v = v
+marks_ i (julia st ∷ xs) v = marks_ (suc i) xs (mark_from st i v)
+
+abbrev pub heads : Code → List Bool
+heads c = cond (small c) (cond (calls_out (co.statements c) (co.statements c)) (marks_ 1 (co.statements c) (replicate (suc (length (co.statements c))) false)) []) []
+
+set-len : (v : List Bool) (j : ℕ) → length (set v j true) ≡ length v
+set-len [] j = refl
+set-len (x ∷ v) zero = refl
+set-len (x ∷ v) (suc j) = ap suc (set-len v j)
+
+set-at : (v : List Bool) (j h : ℕ) → h < length v → get_or (set v j true) h false ≡ cond (eqb j h) true (get_or v h false)
+set-at [] j h l = absurd (omega (l))
+set-at (x ∷ v) zero zero l = refl
+set-at (x ∷ v) zero (suc h) l = grind
+set-at (x ∷ v) (suc j) zero l = grind
+set-at (x ∷ v) (suc j) (suc h) l = grind (set-at v j h (omega (l)))
+
+mark-len : (j i : ℕ) (v : List Bool) → length (mark j i v) ≡ length v
+mark-len j i v = grind (set-len v j)
+
+mark-at : (j i : ℕ) (v : List Bool) (h : ℕ) → h < length v → get_or (mark j i v) h false ≡ cond (cond (eqb j h) (ltb h (suc i)) false) true (get_or v h false)
+mark-at j i v h l = grind (set-at v j h l)
+
+either : (a b c : Bool) → cond a true (cond b true c) ≡ cond (cond b true a) true c
+either true true c = refl
+either true false c = refl
+either false true c = refl
+either false false c = refl
+
+marks-at : (xs : List XStmt) (i : ℕ) (v : List Bool) (h : ℕ) → h < length v → get_or (marks_ i xs v) h false ≡ cond (back_to h i xs) true (get_or v h false)
+marks-at [] i v h l = refl
+marks-at (julia (goto j) ∷ xs) i v h l = marks-at xs (suc i) (mark j i v) h (subst (λ z. h < z) (sym (mark-len j i v)) l)
+  ∙ ap (λ z. cond (back_to h (suc i) xs) true z) (mark-at j i v h l) ∙ grind
+marks-at (julia (gotoifnot x j) ∷ xs) i v h l = marks-at xs (suc i) (mark j i v) h (subst (λ z. h < z) (sym (mark-len j i v)) l)
+  ∙ ap (λ z. cond (back_to h (suc i) xs) true z) (mark-at j i v h l) ∙ grind
+marks-at (julia st ∷ xs) i v h l = marks-at xs (suc i) v h l
+
+marks-len : (xs : List XStmt) (i : ℕ) (v : List Bool) → length (marks_ i xs v) ≡ length v
+marks-len [] i v = refl
+marks-len (julia (goto j) ∷ xs) i v = marks-len xs (suc i) (mark j i v) ∙ mark-len j i v
+marks-len (julia (gotoifnot x j) ∷ xs) i v = marks-len xs (suc i) (mark j i v) ∙ mark-len j i v
+marks-len (julia st ∷ xs) i v = marks-len xs (suc i) v
+
+-- No statement goes back to one behind the last.
+none-behind : (xs : List XStmt) (i h : ℕ) → i + length xs ≤ h → back_to h i xs ≡ false
+none-behind [] i h l = refl
+none-behind (julia (goto j) ∷ xs) i h l = grind (none-behind xs (suc i) h (omega (l)))
+none-behind (julia (gotoifnot x j) ∷ xs) i h l = grind (none-behind xs (suc i) h (omega (l)))
+none-behind (julia st ∷ xs) i h l = none-behind xs (suc i) h (omega (l))
+
+past-list : (v : List Bool) (h : ℕ) → length v ≤ h → get_or v h false ≡ false
+past-list [] h l = refl
+past-list (x ∷ v) zero l = absurd (omega (l))
+past-list (x ∷ v) (suc h) l = past-list v h (omega (l))
+
+blank-at : (n h : ℕ) → get_or (replicate n false) h false ≡ false
+unfolding replicate
+blank-at zero h = refl
+blank-at (suc n) zero = refl
+blank-at (suc n) (suc h) = blank-at n h
+
+blank-len : (n : ℕ) → length (replicate {A = Bool} n false) ≡ n
+unfolding replicate length
+blank-len zero = refl
+blank-len (suc n) = ap suc (blank-len n)
+
+-- **Entry `h` of the marks says whether a turn begins at statement `h`.**
+pub heads-at : (c : Code) (h : ℕ) → get_or (heads c) h false ≡ starts c h
+heads-at c h = by (small c) (calls_out (co.statements c) (co.statements c))
+  where
+    xs : List XStmt
+    xs = co.statements c
+    v : List Bool
+    v = replicate (suc (length xs)) false
+    here : (q : Bool) → ltb h (suc (length xs)) ≡ q → get_or (marks_ 1 xs v) h false ≡ back_to h 1 xs
+    here true e = marks-at xs 1 v h (grind (e, blank-len (suc (length xs)))) ∙ grind (blank-at (suc (length xs)) h)
+    here false e = past-list (marks_ 1 xs v) h (grind (e, marks-len xs 1 v, blank-len (suc (length xs)))) ∙ sym (none-behind xs 1 h (grind (e)))
+    by : (a b : Bool) → get_or (cond a (cond b (marks_ 1 xs v) []) []) h false ≡ cond a (cond b (back_to h 1 xs) false) false
+    by true true = here (ltb h (suc (length xs))) refl
+    by true false = refl
+    by false b = refl
+
+-- The process that the guesses are made from, without its events: so they are the same guesses whether a driver has taken the events out or not.
+abbrev pub told_ : State → Process
+told_ st = quiet_p (Machine.process (State.m st))
+
+mod _ (rounds K : ℕ) (bs : List Code) where
+  abbrev pub Who : State → Named → List Ty → Option (ℕ × Code)
+  Who st = callee_of bs (told_ st) (Frame.at (Machine.frame (State.m st)))
+
+  -- The names and their functions: the body's, and then those of the callees that are seen with them.
+  abbrev pub first_names : Code → State → Names
+  first_names c st = held (told_ st) (Frame.at (Machine.frame (State.m st))) (names_read (co.statements c))
+
+  abbrev pub all_names : Code → State → Names
+  all_names c st =
+    let N : Names = first_names c st in
+    N ++ held (told_ st) (Frame.at (Machine.frame (State.m st)))
+      (their_names N (Who st) (caller_shapes N [] rounds (Who st) c (start_of c (Machine.frame (State.m st)))) 1 (co.statements c))
+
+  -- The caller's shapes, each call's value with the type that its body gives by itself.
+  abbrev pub its_shapes : Code → State → List Shape
+  its_shapes c st = caller_shapes (all_names c st) [] rounds (Who st) c (start_of c (Machine.frame (State.m st)))
+
+  -- The body's calls, each with its callee.
+  abbrev pub all_rows : Code → State → List (ℕ × Mate)
+  all_rows c st = rows_from (all_names c st) rounds bs (told_ st) (Frame.at (Machine.frame (State.m st))) (its_shapes c st) 1 (co.statements c)
+
+  abbrev pub all_mates : Code → State → List Mate
+  all_mates c st = map (λ r. r.1) (all_rows c st)
+
+  abbrev pub look_for : (c : Code) (st : State) → Option (Found (all_names c st) (all_mates c st) (Who st) c)
+  look_for c st = find_from (all_names c st) (all_mates c st) rounds (Who st) c (its_shapes c st) (length (co.statements c)) 1
+
+  mod _ (lim : ℕ) where
+    mod _ (c : Code) (st : State) (w : Found (all_names c st) (all_mates c st) (Who st) c) where
+      abbrev pub site_of : Site
+      site_of = record { caller = c; at_ = Found.at_ w; args = Found.args w; op = Found.op w; target = Found.target w; callee = Found.callee w }
+
+      abbrev pub sized_ok : Bool
+      sized_ok = cond (ltb 0 (State.pc st)) (cond (ltb (State.pc st) (suc (n_ site_of))) (cond (eqb (length (Shape.slots (shape_at (Found.cs w) (State.pc st)))) (slots_ site_of))
+        (cond (eqb (length (Shape.values (shape_at (Found.cs w) (State.pc st)))) (n_ site_of)) (cond (ltb (length (Found.args w) + length (co.statements (Found.callee w)) + 2) (suc K))
+        (cond (ltb (Found.at_ w) 256) (cond (ltb (Found.ke w) 1048577) (cond (ltb (length bs) 1073741824) (low_both c (Found.callee w)) false) false) false) false) false) false) false) false
+
+      abbrev pub place_ : ℕ
+      place_ = number (State.code st - 1) (Found.at_ w) (Found.ke w - 1)
+
+      abbrev pub goes_in : Check
+      goes_in = enter_tested (all_names c st) (all_rows c st) site_of (Found.f w) (Found.rt w) (Found.cs w) (Found.es w) (Found.checked w) K lim (State.code st) (suc (length bs + place_)) (State.pc st) (Found.ke w)
+        (entry_of_ (told_ st) (Frame.at (Machine.frame (State.m st))) (Found.f w) (Checked.tys (Found.checked w)))
+
+      abbrev pub if_found : Option State
+      if_found = cond sized_ok (goes_in st) none
+
+    abbrev pub with_found : (c : Code) (st : State) → Option (Found (all_names c st) (all_mates c st) (Who st) c) → Option State
+    with_found c st none = none
+    with_found c st (some w) = if_found c st w
+
+    abbrev pub in_body : Option Code → State → Option State
+    in_body none st = none
+    in_body (some c) st = cond (starts c (State.pc st)) (with_found c st (look_for c st)) none
+
+    -- **The check.**
+    abbrev pub table_ask : Check
+    table_ask st = in_body (body_at (some bs) (State.code st)) st
+
+-- ---- It is right
+
+-- What `calls_` takes from a statement is what `Checked` says of it.
+calls-is : (g : Operand) (xs : List Operand) (s : ℕ) → calls_ (cond (eqb s 0) (call (g ∷ xs)) (assign (to_slot s) (rhs_call (g ∷ xs)))) ≡ some (g, xs, s)
+calls-is g xs zero = refl
+calls-is g xs (suc s) = ap (λ q. calls_ (cond q (call (g ∷ xs)) (assign (to_slot (suc s)) (rhs_call (g ∷ xs))))) (no-zero s)
+
+as-is-is : (n ke : ℕ) (x : Code) (k : ℕ) (e : Code) → as_is n ke x ≡ some (k, e) → (some x ≡ some e) × (ke ≡ k) × (co.isva e ≡ false) × (co.nargs e ≡ suc n)
+as-is-is n ke x k e h = elim (co.isva x) as (λ q. co.isva x ≡ q → cond {A = Option (ℕ × Code)} q none (cond (eqb (co.nargs x) (suc n)) (some (ke, x)) none) ≡ some (k, e) → (some x ≡ some e) × (ke ≡ k) × (co.isva e ≡ false) × (co.nargs e ≡ suc n)) [
+    | true ↦ λ a r. absurd (cc (r))
+    | false ↦ λ a r. elim (eqb (co.nargs x) (suc n)) as (λ q. eqb (co.nargs x) (suc n) ≡ q → cond {A = Option (ℕ × Code)} q (some (ke, x)) none ≡ some (k, e) → (some x ≡ some e) × (ke ≡ k) × (co.isva e ≡ false) × (co.nargs e ≡ suc n)) [
+        | true ↦ λ d s. let same : Path (ℕ × Code) (ke, x) (k, e) = cc (s) in
+            (ap (λ z. some z.1) same, ap (λ z. z.0) same, subst (λ z. co.isva z.1 ≡ false) same a, subst (λ z. co.nargs z.1 ≡ suc n) same (grind (d)))
+        | false ↦ λ d s. absurd (cc (s))
+      ] refl r
+  ] refl h
+
+takes-is_ : (n ke : ℕ) (o : Option Code) (k : ℕ) (e : Code) → takes_ n ke o ≡ some (k, e) → (o ≡ some e) × (ke ≡ k) × (co.isva e ≡ false) × (co.nargs e ≡ suc n)
+takes-is_ n ke none k e h = absurd (cc (h))
+takes-is_ n ke (some x) k e h = by (small x) h
+  where
+    by : (q : Bool) → cond q (as_is n ke x) none ≡ some (k, e) → (some x ≡ some e) × (ke ≡ k) × (co.isva e ≡ false) × (co.nargs e ≡ suc n)
+    by true r = as-is-is n ke x k e r
+    by false r = absurd (cc (r))
+
+callee-of-is : (bs : List Code) (p : Process) (w : Version) (f : Named) (tys : List Ty) (k : ℕ) (e : Code) → callee_of bs p w f tys ≡ some (k, e) → Bodied bs (written_mate e f tys k)
+callee-of-is bs p w f tys k e h = elim (cond f.0 (b.op_decl (Fn.num f.2)) true) as (λ q. cond q none (elim (runs_of p w f tys) [ | none ↦ none | some j ↦ by_entry bs (length tys) (get_elem? (pr.Defs.table (defs_of p)) j) ]) ≡ some (k, e) → Bodied bs (written_mate e f tys k)) [
+    | true ↦ λ a. absurd (cc (a))
+    | false ↦ λ a. entered (runs_of p w f tys) a
+  ] h
+  where
+    by : (x : Option Entry) → by_entry bs (length tys) x ≡ some (k, e) → Bodied bs (written_mate e f tys k)
+    by none a = absurd (cc (a))
+    by (some x) a = let q = takes-is_ (length tys) (suc (Entry.method x)) (body_at (some bs) (suc (Entry.method x))) k e a in
+      record { body = subst (λ z. body_at (some bs) z ≡ some e) q.1 q.0; plain_args = q.2; nargs = q.3 }
+    entered : (x : Option ℕ) → elim x [ | none ↦ none | some j ↦ by_entry bs (length tys) (get_elem? (pr.Defs.table (defs_of p)) j) ] ≡ some (k, e) → Bodied bs (written_mate e f tys k)
+    entered none a = absurd (cc (a))
+    entered (some j) a = by (get_elem? (pr.Defs.table (defs_of p)) j) a
+
+in-front : {A : Type 0} (xs ys : List A) (k : ℕ) (x : A) → get_elem? xs k ≡ some x → get_elem? (xs ++ ys) k ≡ some x
+unfolding get_elem?
+in-front [] ys k x h = absurd (cc (h))
+in-front (a ∷ xs) ys zero x h = h
+in-front (a ∷ xs) ys (suc k) x h = in-front xs ys k x h
+
+suc-out : (a k : ℕ) → suc a + k ≡ suc (a + k)
+suc-out a k = omega
+
+behind : {A : Type 0} (xs ys : List A) (k : ℕ) → get_elem? (xs ++ ys) (length xs + k) ≡ get_elem? ys k
+unfolding get_elem? length
+behind [] ys k = ap (λ z. get_elem? ys z) omega
+behind (a ∷ xs) ys k = ap (λ z. get_elem? (a ∷ (xs ++ ys)) z) (suc-out (length xs) k) ∙ behind xs ys k
+
+elem-lt : {A : Type 0} (xs : List A) (k : ℕ) (x : A) → get_elem? xs k ≡ some x → k < length xs
+unfolding get_elem? length
+elem-lt [] k x h = absurd (cc (h))
+elem-lt (a ∷ xs) zero x h = omega
+elem-lt (a ∷ xs) (suc k) x h = omega (elem-lt xs k x h)
+
+plain-frame : (ci : Code) (bs vs : List Code) (k : ℕ) (c : Code) → body_at (some bs) k ≡ some c → frame_code ci (some bs) vs k ≡ some c
+plain-frame ci bs vs zero c h = absurd (cc (h))
+plain-frame ci bs vs (suc k) c h = in-front bs vs k c h
+
+-- Each callee in the rows has the body of its number.
+both-bodied : (bs : List Code) (xs ys : List (ℕ × Mate)) → AllBodied bs xs → AllBodied bs ys → AllBodied bs (xs ++ ys)
+both-bodied bs [] ys none_ B = B
+both-bodied bs (x ∷ xs) ys (one_ a A) B = one_ a (both-bodied bs xs ys A B)
+
+mod _ (N : Names) (rounds : ℕ) (bs : List Code) (p : Process) (w : Version) where
+  row-bodied : (f : Named) (tys : List Ty) (o : Option (ℕ × Code)) → callee_of bs p w f tys ≡ o → AllBodied bs (mate_row N rounds (entry_of_ p w f tys) f tys o)
+  row-bodied f tys none h = none_
+  row-bodied f tys (some k) h = by (ret_ty es 1 (co.statements k.1))
+    where
+      es : List Shape
+      es = gather N rounds (λ sh i st. none) k.1 (entry_shape k.1 tys)
+      B : Bodied bs (written_mate k.1 f tys k.0)
+      B = callee-of-is bs p w f tys k.0 k.1 h
+      by : (o : Option Ty) → AllBodied bs (elim o [ | none ↦ [] | some rt ↦ (entry_of_ p w f tys, record { home = f.0; name = f.1; decl = f.2; tys = tys; rt = rt; ke = k.0; code = k.1; shapes = es }) ∷ [] ])
+      by none = none_
+      by (some rt) = one_ (record { body = Bodied.body B; plain_args = Bodied.plain_args B; nargs = Bodied.nargs B }) none_
+
+  named-bodied : (sh : Shape) (args : List Operand) (o : Option Named) → AllBodied bs (row_named N rounds bs p w sh args o)
+  named-bodied sh args none = none_
+  named-bodied sh args (some f) = by (arg_tys sh args)
+    where
+      by : (o : Option (List Ty)) → AllBodied bs (elim o [ | none ↦ [] | some tys ↦ mate_row N rounds (entry_of_ p w f tys) f tys (callee_of bs p w f tys) ])
+      by none = none_
+      by (some tys) = row-bodied f tys (callee_of bs p w f tys) refl
+
+  in-bodied : (sh : Shape) (i : ℕ) (st : Stmt) → AllBodied bs (row_in N rounds bs p w sh i st)
+  in-bodied sh i st = by (out N sh i st) (calls_ st)
+    where
+      by : (o : Option Shape) (q : Option (Operand × List Operand × ℕ)) →
+        AllBodied bs (elim o [ | some r ↦ [] | none ↦ elim q [ | none ↦ [] | some k ↦ row_named N rounds bs p w sh k.1 (named_of N sh k.0) ] ])
+      by (some r) q = none_
+      by none none = none_
+      by none (some k) = named-bodied sh k.1 (named_of N sh k.0)
+
+  rows-bodied : (cs : List Shape) (i : ℕ) (xs : List XStmt) → AllBodied bs (rows_from N rounds bs p w cs i xs)
+  rows-bodied cs i [] = none_
+  rows-bodied cs i (julia st ∷ xs) = both-bodied bs (row_in N rounds bs p w (shape_at cs i) i st) (rows_from N rounds bs p w cs (suc i) xs) (in-bodied (shape_at cs i) i st) (rows-bodied cs (suc i) xs)
+
+rows-placed : (ci : Code) (bs vs : List Code) (rs : List (ℕ × Mate)) → AllBodied bs rs → (j : ℕ) (d : Mate) → get_elem? (map (λ r. r.1) rs) j ≡ some d →
+  (frame_code ci (some bs) vs (Mate.ke d) ≡ some (Mate.code d)) × (body_at (some bs) (Mate.ke d) ≡ some (Mate.code d))
+rows-placed ci bs vs [] B j d h = absurd (cc (h))
+rows-placed ci bs vs (r ∷ rs) (one_ a B) zero d h =
+  let same : r.1 ≡ d = cc (h) in
+  (ap (λ z. frame_code ci (some bs) vs (Mate.ke z)) (sym same) ∙ plain-frame ci bs vs (Mate.ke r.1) (Mate.code r.1) (Bodied.body a) ∙ ap (λ z. some (Mate.code z)) same,
+    ap (λ z. body_at (some bs) (Mate.ke z)) (sym same) ∙ Bodied.body a ∙ ap (λ z. some (Mate.code z)) same)
+rows-placed ci bs vs (r ∷ rs) (one_ a B) (suc j) d h = rows-placed ci bs vs rs B j d h
+
+less-one : (a : ℕ) → suc a - 1 ≡ a
+less-one a = omega
+
+same-number : (a at_ k : ℕ) → number (suc a - 1) at_ (suc k - 1) ≡ number a at_ k
+same-number a at_ k = ap (λ z. number z at_ (suc k - 1)) (less-one a) ∙ ap (λ z. number a at_ z) (less-one k)
+
+from-zero : (i : ℕ) → 0 + i ≡ i
+from-zero i = omega
+
+-- **Version `number b at_ k` is the one that the pass writes** for statement `at_` of body `b`, with body `k` in place of the call.
+version-at : (bs : List Code) (body at_ k : ℕ) (c e : Code) (g : Operand) (args : List Operand) (target : ℕ) → at_ < 256 → k < 1048576 → low_both c e ≡ true →
+  get_elem? bs body ≡ some c → get_elem? bs k ≡ some e → stmt_at c at_ ≡ some (julia (cond (eqb target 0) (call (g ∷ args)) (assign (to_slot target) (rhs_call (g ∷ args))))) →
+  get_elem? (codes_of bs) (number body at_ k) ≡ some (write_out (record { caller = c; at_ = at_; args = args; op = g; target = target; callee = e }))
+version-at bs body at_ k c e g args target la lk ln hc he hs =
+  let i : ℕ = number body at_ k in
+  let inside : body < length bs = elem-lt bs body c hc in
+  let d1 : i / 1048576 ≡ body * 256 + at_ = omega (lk) in
+  let d2 : i % 1048576 ≡ k = omega (lk) in
+  let d3 : i / 1048576 / 256 ≡ body = omega (lk, la) in
+  let d4 : i / 1048576 % 256 ≡ at_ = omega (lk, la) in
+  listed-at (version_ bs) (length bs * 268435456) 0 i (omega (inside, la, lk))
+  ∙ ap some (ap (version_ bs) (from-zero i)
+    ∙ ap (λ z. written (get_elem? bs z) (i / 1048576 % 256) (get_elem? bs (i % 1048576))) d3
+    ∙ ap (λ z. written (get_elem? bs body) z (get_elem? bs (i % 1048576))) d4
+    ∙ ap (λ z. written (get_elem? bs body) at_ (get_elem? bs z)) d2
+    ∙ ap (λ z. written z at_ (get_elem? bs k)) hc
+    ∙ ap (λ z. written (some c) at_ z) he
+    ∙ ap (λ z. cond z (put_in c at_ e (stmt_at c at_)) no_code) ln
+    ∙ ap (λ z. put_in c at_ e z) hs
+    ∙ ap (λ z. elim z [ | none ↦ no_code | some q ↦ write_out (record { caller = c; at_ = at_; args = q.1; op = q.0; target = q.2; callee = e }) ]) (calls-is g args target))
+
+mod _ (rounds K : ℕ) (bs : List Code) (lim : ℕ) {S : Type 0} (fa : Answers S) (ci : Code) (Less : S → S → Type 0) (tells : Tells fa lim ci (some bs) (codes_of bs) Less) where
+  abbrev pub Ahead : State → State → S → Type 0
+  Ahead = AheadAt fa lim ci (some bs) (codes_of bs) (λ q. q ≡ out_of_fuel) Less
+
+  found-right : (c : Code) (st : State) (w : Found (all_names rounds K bs c st) (all_mates rounds K bs c st) (Who rounds K bs st) c) (v : State) (s : S) → body_at (some bs) (State.code st) ≡ some c →
+    if_found rounds K bs lim c st w ≡ some v → Ahead st v s
+  found-right c st w v s hc e =
+    let t = yes (sized_ok rounds K bs lim c st w) e in
+    let a = both (ltb 0 (State.pc st)) _ t.0 in
+    let b_ = both (ltb (State.pc st) (suc (n_ p))) _ a.1 in
+    let c_ = both (eqb (length (Shape.slots (shape_at (Found.cs w) (State.pc st)))) (slots_ p)) _ b_.1 in
+    let d_ = both (eqb (length (Shape.values (shape_at (Found.cs w) (State.pc st)))) (n_ p)) _ c_.1 in
+    let e_ = both (ltb (length (Found.args w) + length (co.statements (Found.callee w)) + 2) (suc K)) _ d_.1 in
+    let f_ = both (ltb (Found.at_ w) 256) _ e_.1 in
+    let g_ = both (ltb (Found.ke w) 1048577) _ f_.1 in
+    let h_ = both (ltb (length bs) 1073741824) (low_both c (Found.callee w)) g_.1 in
+    let body : Bodied bs (written_mate (Found.callee w) (Found.f w) (Checked.tys (Found.checked w)) (Found.ke w)) =
+      callee-of-is bs (told_ st) (Frame.at (Machine.frame (State.m st))) (Found.f w) (Checked.tys (Found.checked w)) (Found.ke w) (Found.callee w) (Found.known w) in
+    let Bs : AllBodied bs (all_rows rounds K bs c st) =
+      rows-bodied (all_names rounds K bs c st) rounds bs (told_ st) (Frame.at (Machine.frame (State.m st))) (its_shapes rounds K bs c st) 1 (co.statements c) in
+    tested-right-at (all_names rounds K bs c st) (all_rows rounds K bs c st) p (Found.f w) (Found.rt w) (Found.cs w) (Found.es w) (Found.checked w) K lim (State.code st) (suc (length bs + place_ rounds K bs lim c st w)) (State.pc st) (Found.ke w)
+      (entry_of_ (told_ st) (Frame.at (Machine.frame (State.m st))) (Found.f w) (Checked.tys (Found.checked w))) bs body Bs fa ci (codes_of bs) (rows-placed ci bs (codes_of bs) (all_rows rounds K bs c st) Bs) Less tells
+      (below 0 (State.pc st) a.0) (to_le (State.pc st) (n_ p) (below (State.pc st) (suc (n_ p)) b_.0)) (grind (c_.0)) (grind (d_.0))
+      (record { of_c = plain-frame ci bs (codes_of bs) (State.code st) c hc; of_e = plain-frame ci bs (codes_of bs) (Found.ke w) (Found.callee w) (Bodied.body body); body_e = Bodied.body body;
+        of_v = behind bs (codes_of bs) (place_ rounds K bs lim c st w) ∙ placed (State.code st) (Found.ke w) hc (Bodied.body body) (below (Found.at_ w) 256 f_.0) (below (Found.ke w) 1048577 g_.0) h_.1 })
+      (to_le _ K (below _ (suc K) e_.0)) st v s t.1
+    where
+      p : Site
+      p = site_of rounds K bs lim c st w
+      yes : (q : Bool) → cond q (goes_in rounds K bs lim c st w st) none ≡ some v → (q ≡ true) × (goes_in rounds K bs lim c st w st ≡ some v)
+      yes true h = (refl, h)
+      yes false h = absurd (cc (h))
+      placed : (kc ke : ℕ) → body_at (some bs) kc ≡ some c → body_at (some bs) ke ≡ some (Found.callee w) → Found.at_ w < 256 → ke < 1048577 → low_both c (Found.callee w) ≡ true →
+        get_elem? (codes_of bs) (number (kc - 1) (Found.at_ w) (ke - 1)) ≡ some (write_out p)
+      placed zero ke h g la lk ln = absurd (cc (h))
+      placed (suc kc) zero h g la lk ln = absurd (cc (g))
+      placed (suc kc) (suc ke) h g la lk ln = ap (λ z. get_elem? (codes_of bs) z) (same-number kc (Found.at_ w) ke) ∙ version-at bs kc (Found.at_ w) ke c (Found.callee w) (Found.op w) (Found.args w) (Found.target w) la (omega (lk)) ln h g (Checked.is_call (Found.checked w))
+
+  -- **The check is right, for all bodies and at every state:** from the version that it goes over to, the run ends as the plain run does
+  -- from there, or the plain run runs out of fuel and has told only the beginning.
+  pub table-right-at : (st v : State) (s : S) → table_ask rounds K bs lim st ≡ some v → Ahead st v s
+  table-right-at st v s e = by (body_at (some bs) (State.code st)) refl e
+    where
+      by : (o : Option Code) → body_at (some bs) (State.code st) ≡ o → in_body rounds K bs lim o st ≡ some v → Ahead st v s
+      by none h g = absurd (cc (g))
+      by (some c) h g = heads (starts c (State.pc st)) g
+        where
+          looked : (x : Option (Found (all_names rounds K bs c st) (all_mates rounds K bs c st) (Who rounds K bs st) c)) → with_found rounds K bs lim c st x ≡ some v → Ahead st v s
+          looked none y = absurd (cc (y))
+          looked (some w) y = found-right c st w v s h y
+          heads : (q : Bool) → cond q (with_found rounds K bs lim c st (look_for rounds K bs c st)) none ≡ some v → Ahead st v s
+          heads true y = looked (look_for rounds K bs c st) y
+          heads false y = absurd (cc (y))
+
+-- ---- It keeps the other two laws of a table of versions
+
+none-is : {A : Type 0} (o : Option A) → none? o ≡ true → o ≡ none
+none-is none h = refl
+none-is (some x) h = absurd (cc (h))
+
+-- What a yes goes over to, as far as the run's end and its events ask.
+abbrev pub Over : ℕ → List Code → State → State → Type 0
+Over K bs st v = (past (some bs) (State.code st) ≡ false) × (past (some bs) (State.code v) ≡ true) × (State.fuel v ≤ K * State.fuel st) × (State.callers v ≡ State.callers st)
+  × (State.pending v ≡ State.pending st) × (trace_m (State.m v) ≡ trace_m (State.m st))
+
+mod _ (rounds K : ℕ) (bs : List Code) (lim : ℕ) where
+  over : (c : Code) (st : State) (w : Found (all_names rounds K bs c st) (all_mates rounds K bs c st) (Who rounds K bs st) c) (v : State) → body_at (some bs) (State.code st) ≡ some c → goes_in rounds K bs lim c st w st ≡ some v → Over K bs st v
+  over c st w v hc e =
+    let p : Site = site_of rounds K bs lim c st w in
+    let N : Names = all_names rounds K bs c st in
+    let kv : ℕ = suc (length bs + place_ rounds K bs lim c st w) in
+    let j : ℕ = entry_of_ (told_ st) (Frame.at (Machine.frame (State.m st))) (Found.f w) (Checked.tys (Found.checked w)) in
+    let a = says N (all_rows rounds K bs c st) p (Found.f w) (Found.rt w) (Found.cs w) (Found.es w) (Found.checked w) K lim (State.code st) kv (State.pc st) (Found.ke w) j st _ v e in
+    let y = says-yes N (all_mates rounds K bs c st) p (Found.f w) (Found.rt w) (Found.cs w) (Found.es w) (Found.checked w) K lim (State.code st) kv (State.pc st) st v a.1 in
+    let q1 = both (eqb (State.code st) (State.code st)) _ y.0 in
+    let q2 = both (eqb (State.pc st) (State.pc st)) _ q1.1 in
+    let q3 = both (none? (State.pending st)) _ q2.1 in
+    subst (λ z. Over K bs st z) y.1
+      (plain-past bs (State.code st) c hc, beyond (length bs) (place_ rounds K bs lim c st w), omega, refl, sym (none-is (State.pending st) q3.0), refl)
+    where
+      plain-past : (bs : List Code) (k : ℕ) (c : Code) → body_at (some bs) k ≡ some c → past (some bs) k ≡ false
+      plain-past bs zero c h = absurd (cc (h))
+      plain-past bs (suc k) c h = grind (elem-lt bs k c h)
+      beyond : (a b : ℕ) → ltb a (suc (a + b)) ≡ true
+      beyond a b = grind
+
+  pub table-over : (st v : State) → table_ask rounds K bs lim st ≡ some v → Over K bs st v
+  table-over st v e = by (body_at (some bs) (State.code st)) refl e
+    where
+      by : (o : Option Code) → body_at (some bs) (State.code st) ≡ o → in_body rounds K bs lim o st ≡ some v → Over K bs st v
+      by none h g = absurd (cc (g))
+      by (some c) h g = heads (starts c (State.pc st)) g
+        where
+          sizes : (w : Found (all_names rounds K bs c st) (all_mates rounds K bs c st) (Who rounds K bs st) c) (q : Bool) → cond q (goes_in rounds K bs lim c st w st) none ≡ some v → Over K bs st v
+          sizes w true y = over c st w v h y
+          sizes w false y = absurd (cc (y))
+          looked : (x : Option (Found (all_names rounds K bs c st) (all_mates rounds K bs c st) (Who rounds K bs st) c)) → with_found rounds K bs lim c st x ≡ some v → Over K bs st v
+          looked none y = absurd (cc (y))
+          looked (some w) y = sizes w (sized_ok rounds K bs lim c st w) y
+          heads : (q : Bool) → cond q (with_found rounds K bs lim c st (look_for rounds K bs c st)) none ≡ some v → Over K bs st v
+          heads true y = looked (look_for rounds K bs c st) y
+          heads false y = absurd (cc (y))
+
+  abbrev pub table_size : State → ℕ
+  table_size = wide (λ f. K * f) (past (some bs)) lim
+
+  -- **The run ends:** this size falls with every turn, the check asked before it.
+  pub table-falls : {S : Type 0} (fa : Answers S) (ci : Code) → Falls fa lim ci (some bs) (codes_of bs) (table_ask rounds K bs lim) table_size
+  table-falls fa ci = wide-falls fa lim ci (some bs) (codes_of bs) (table_ask rounds K bs lim) (λ f. K * f) (λ st v e. let o = table-over st v e in (o.0, o.1, o.2, o.3, o.4))
+
+  pub table-size-blind : BlindSize table_size
+  table-size-blind = wide-blind (λ f. K * f) (some bs) lim
+
+  -- **The check reads no event,** and neither drops nor makes one.
+  pub table-blind : Blind (table_ask rounds K bs lim)
+  table-blind = (unread, λ st v e. (table-over st v e).5)
+    where
+      unread : (t : List Event) (st : State) → table_ask rounds K bs lim (before_s t st) ≡ elim (table_ask rounds K bs lim st) [ | none ↦ none | some v ↦ some (before_s t v) ]
+      unread t st = by (body_at (some bs) (State.code st))
+        where
+          on : Option State → Option State
+          on o = elim o [ | none ↦ none | some v ↦ some (before_s t v) ]
+          on-is : (o : Option State) → elim o [ | none ↦ none | some v ↦ some (before_s t v) ] ≡ on o
+          on-is none = refl
+          on-is (some v) = refl
+          by : (o : Option Code) → in_body rounds K bs lim o (before_s t st) ≡ on (in_body rounds K bs lim o st)
+          by none = refl
+          by (some c) = heads (starts c (State.pc st))
+            where
+              sizes : (w : Found (all_names rounds K bs c st) (all_mates rounds K bs c st) (Who rounds K bs st) c) (q : Bool) →
+                cond q (goes_in rounds K bs lim c (before_s t st) w (before_s t st)) none ≡ on (cond q (goes_in rounds K bs lim c st w st) none)
+              sizes w true = tested-blind (all_names rounds K bs c st) (all_rows rounds K bs c st) (site_of rounds K bs lim c st w) (Found.f w) (Found.rt w) (Found.cs w) (Found.es w) (Found.checked w) K lim (State.code st)
+                  (suc (length bs + place_ rounds K bs lim c st w)) (State.pc st) (Found.ke w)
+                  (entry_of_ (told_ st) (Frame.at (Machine.frame (State.m st))) (Found.f w) (Checked.tys (Found.checked w))) t st
+                ∙ on-is (goes_in rounds K bs lim c st w st)
+              sizes w false = refl
+              looked : (x : Option (Found (all_names rounds K bs c st) (all_mates rounds K bs c st) (Who rounds K bs st) c)) → with_found rounds K bs lim c (before_s t st) x ≡ on (with_found rounds K bs lim c st x)
+              looked none = refl
+              looked (some w) = sizes w (sized_ok rounds K bs lim c st w)
+              heads : (q : Bool) → cond q (with_found rounds K bs lim c (before_s t st) (look_for rounds K bs c st)) none ≡ on (cond q (with_found rounds K bs lim c st (look_for rounds K bs c st)) none)
+              heads true = looked (look_for rounds K bs c st)
+              heads false = refl

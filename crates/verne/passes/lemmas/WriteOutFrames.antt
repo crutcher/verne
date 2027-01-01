@@ -1,0 +1,311 @@
+-- The frames of a call written out (`WriteOut.antt`): the version's one frame holds the caller's and the callee's.
+--
+-- - `Held F X`: `X` holds every slot and value of the caller's frame `F` at its own number, except that the call's own
+--   value, if it has no slot, is in the slot `spare`.
+-- - `Covers E X`: what the callee's frame `E` holds, `X` holds at its moved place. Where `E` holds nothing, `X` may hold
+--   what an earlier call left.
+--
+-- What a step writes keeps both (`held-kept`, `held-apart`, `covers-kept`), and they give the reads that `Renamed.antt` asks for.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use set, length, get_or, get_elem?, drop, replicate, get_or-set_same, get_or-set-ne, length-set, length-map
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌⊎◌, ◌≢◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, undef_var_error, local_scope
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.ir.specs use Module, Operand, slot, ssa, global, main, base, core, user, literal, Stmt, assign, to_slot, newvar
+from Rattle.xir.specs use XStmt, julia
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+from Rattle.eval.specs.EvalIr use Machine, Frame, read, entry_frame
+from Rattle.eval.specs.Store use Version
+from Rattle.passes.specs.Lemmas.Elsewhere use elsewhere
+from Rattle.passes.specs.Lemmas.Renamed use Places, Wr, leaves, to_slot_, to_value, wrote_in, ren, ren_wr, Reads, AllRead, Own, assigned
+from Rattle.passes.specs.Lemmas.WriteOut use Site, n_, slots_, base_, spare, before, before-apart, total_, caller_places, callee_places, write_out
+
+-- An operand whose slot and value are in range: slots after `lo`, up to `hi`; values 1 to `nv`.
+abbrev pub InB : ℕ → ℕ → ℕ → Operand → Type 0
+InB lo hi nv (slot s) = (lo < s) × (s ≤ hi)
+InB lo hi nv (ssa i) = (0 < i) × (i ≤ nv)
+InB lo hi nv other = 0 ≤ 0
+
+abbrev pub AllB : ℕ → ℕ → ℕ → List Operand → Type 0
+AllB lo hi nv [] = 0 ≤ 0
+AllB lo hi nv (x ∷ xs) = InB lo hi nv x × AllB lo hi nv xs
+
+-- The slot that a statement assigns is in range.
+abbrev pub WrB : ℕ → ℕ → Stmt → Type 0
+WrB lo hi st = (s : ℕ) → assigned st ≡ some s → (lo < s) × (s ≤ hi)
+
+pub get-first : {A : Type 0} (xs ys : List A) (i : ℕ) (d : A) → i < length xs → get_or (xs ++ ys) i d ≡ get_or xs i d
+get-first [] ys i d h = absurd (omega (h))
+get-first (x ∷ xs) ys zero d h = refl
+get-first (x ∷ xs) ys (suc i) d h = get-first xs ys i d (omega (h))
+
+pub past-end : {A : Type 0} (xs : List (Option A)) (i : ℕ) (x : A) → get_or xs i none ≡ some x → i < length xs
+past-end [] i x h = absurd (cc (h))
+past-end (y ∷ xs) zero x h = omega
+past-end (y ∷ xs) (suc i) x h = omega (past-end xs i x h)
+
+mod _ (p : Site) where
+  abbrev c : Code
+  c = Site.caller p
+  abbrev e : Code
+  e = Site.callee p
+
+  -- The statement whose value is kept aside.
+  abbrev pub off_side : ℕ
+  off_side = cond (eqb (Site.target p) 0) (Site.at_ p) 0
+
+  abbrev pub Held : Frame → Frame → Type 0
+  Held F X = (length (Frame.slots F) ≡ slots_ p) × (length (Frame.values F) ≡ n_ p) × (length (Frame.slots X) ≡ spare p) × (length (Frame.values X) ≡ total_ p) ×
+    ((s : ℕ) → s < slots_ p → get_or (Frame.slots X) s none ≡ get_or (Frame.slots F) s none) ×
+    ((i : ℕ) → i < n_ p → suc i ≢ off_side → get_or (Frame.values X) i none ≡ get_or (Frame.values F) i none) ×
+    (Site.target p ≡ 0 → get_or (Frame.slots X) (spare p - 1) none ≡ get_or (Frame.values F) (Site.at_ p - 1) none) ×
+    (Frame.statics X ≡ Frame.statics F) × (Frame.handlers F ≡ []) × (Frame.handlers X ≡ []) × (Frame.excs X ≡ Frame.excs F) × (Frame.code X ≡ Frame.code F)
+
+  abbrev pub Covers : Frame → Frame → Type 0
+  Covers E X = (length (Frame.slots E) ≡ length (co.slotnames e)) × (length (Frame.values E) ≡ length (co.statements e)) ×
+    ((s : ℕ) (x : Value) → get_or (Frame.slots E) (suc s) none ≡ some x → get_or (Frame.slots X) (slots_ p + s) none ≡ some x) ×
+    ((k : ℕ) (x : Value) → get_or (Frame.values E) k none ≡ some x → get_or (Frame.values X) (base_ p + before (co.statements e) k) none ≡ some x)
+
+  -- ---- Reads
+
+  -- The value kept aside is there where it is read.
+  abbrev pub Aside : Frame → Operand → Type 0
+  Aside F x = (i : ℕ) → x ≡ ssa i → i ≡ off_side → (y : Value) × (get_or (Frame.values F) (i - 1) none ≡ some y)
+
+  slot-read : (cd cd2 : Code) (F X : Frame) (m : Machine) (s t : ℕ) (y : Value) → get_or (Frame.slots F) (s - 1) none ≡ some y →
+    get_or (Frame.slots X) (t - 1) none ≡ some y → read cd2 (slot t) (elsewhere X m) ≡ read cd (slot s) (elsewhere F m)
+  slot-read cd cd2 F X m s t y a b = rw (a, b) refl
+
+  -- A global's read has nothing to do with the frame.
+  global-same : (cd cd2 : Code) (F X : Frame) (m : Machine) (g : Module) (n : List ℕ) → read cd2 (global g n) (elsewhere X m) ≡ read cd (global g n) (elsewhere F m)
+  global-same cd cd2 F X m main n = refl
+  global-same cd cd2 F X m base n = refl
+  global-same cd cd2 F X m core n = refl
+  global-same cd cd2 F X m (user k) n = refl
+
+  pub held-read : (F X : Frame) → Held F X → (m : Machine) (x : Operand) → InB 0 (slots_ p) (n_ p) x → Aside F x →
+    Reads (caller_places p) c (write_out p) F X m x
+  held-read F X h m (slot s) b a =
+    let same = h.4 (s - 1) (omega (b)) in
+    let name : get_or (co.slotnames (write_out p)) (s - 1) [] ≡ get_or (co.slotnames c) (s - 1) [] =
+      get-first (co.slotnames c) (drop 1 (co.slotnames e) ++ ([] ∷ [])) (s - 1) [] (omega (b)) in
+    rw (same, name) refl
+  held-read F X h m (ssa i) b a = elim (eqb i off_side) as (λ q. eqb i off_side ≡ q →
+      read (write_out p) (cond q (slot (spare p)) (ssa i)) (elsewhere X m) ≡ read c (ssa i) (elsewhere F m)) [
+    | true ↦ λ q.
+        let is : i ≡ off_side = grind (q) in let y = a i refl is in
+        let t0 : Site.target p ≡ 0 = no-target (Site.target p) (omega (b.0, is)) in
+        let at : i ≡ Site.at_ p = is ∙ ap (λ z. cond (eqb z 0) (Site.at_ p) 0) t0 in
+        let there : get_or (Frame.slots X) (spare p - 1) none ≡ some y.0 = h.6 t0 ∙ ap (λ z. get_or (Frame.values F) (z - 1) none) (sym at) ∙ y.1 in
+        rw (there, y.1) refl
+    | false ↦ λ q.
+        let ne : suc (i - 1) ≢ off_side = λ z. grind (q, z, b.0) in
+        let same = h.5 (i - 1) (omega (b)) ne in
+        rw same refl
+  ] refl
+    where
+      no-target : (t : ℕ) → 0 < cond (eqb t 0) (Site.at_ p) 0 → t ≡ 0
+      no-target zero z = refl
+      no-target (suc t) z = let no : eqb (suc t) 0 ≡ false = grind in absurd (omega (rw no at z))
+  held-read F X h m (global g n) b a = global-same c (write_out p) F X m g n
+  held-read F X h m (literal v) b a = refl
+
+  slot-ok : (cd : Code) (E : Frame) (m : Machine) (s : ℕ) (y : Value) → read cd (slot s) (elsewhere E m) ≡ ok y → get_or (Frame.slots E) (s - 1) none ≡ some y
+  slot-ok cd E m s y = elim (get_or (Frame.slots E) (s - 1) none) as (λ o. (elim o as (λ z. Outcome) [
+        | some v ↦ ok v
+        | none ↦ thrown (undef_var_error (get_or (co.slotnames cd) (s - 1) []) local_scope) ]) ≡ ok y → o ≡ some y) [
+    | some v ↦ λ h. cc (h)
+    | none ↦ λ h. absurd (cc (h))
+  ]
+
+  value-ok : (cd : Code) (E : Frame) (m : Machine) (i : ℕ) (y : Value) → read cd (ssa i) (elsewhere E m) ≡ ok y → get_or (Frame.values E) (i - 1) none ≡ some y
+  value-ok cd E m i y = elim (get_or (Frame.values E) (i - 1) none) as (λ o. (elim o as (λ z. Outcome) [
+        | some v ↦ ok v
+        | none ↦ thrown unsupported ]) ≡ ok y → o ≡ some y) [
+    | some v ↦ λ h. cc (h)
+    | none ↦ λ h. absurd (cc (h))
+  ]
+
+  pub covers-read : (E X : Frame) → Covers E X → (m : Machine) (x : Operand) → InB 1 (length (co.slotnames e)) (length (co.statements e)) x →
+    (y : Value) → read e x (elsewhere E m) ≡ ok y → Reads (callee_places p) e (write_out p) E X m x
+  covers-read E X h m (slot zero) b y r = absurd (omega (b))
+  covers-read E X h m (slot (suc zero)) b y r = absurd (omega (b))
+  covers-read E X h m (slot (suc (suc s))) b y r =
+    let i1 : suc s ≡ suc (suc s) - 1 = omega in let i2 : slots_ p + (suc (suc s) - 1) - 1 ≡ slots_ p + s = omega in
+    let had = slot-ok e E m (suc (suc s)) y r in
+    slot-read e (write_out p) E X m (suc (suc s)) (slots_ p + (suc (suc s) - 1)) y had
+      (ap (λ z. get_or (Frame.slots X) z none) i2 ∙ h.2 s y (ap (λ z. get_or (Frame.slots E) z none) i1 ∙ had))
+  covers-read E X h m (ssa zero) b y r = absurd (omega (b))
+  covers-read E X h m (ssa (suc k)) b y r =
+    let had = value-ok e E m (suc k) y r in
+    let i2 : suc (base_ p + before (co.statements e) (suc k - 1)) - 1 ≡ base_ p + before (co.statements e) (suc k - 1) = omega in
+    let there : get_or (Frame.values X) (suc (base_ p + before (co.statements e) (suc k - 1)) - 1) none ≡ some y =
+      ap (λ z. get_or (Frame.values X) z none) i2 ∙ h.3 (suc k - 1) y had in
+    let zero-no : eqb (suc k) 0 ≡ false = grind in
+    rw (zero-no, there, had) refl
+  covers-read E X h m (global g n) b y r = global-same e (write_out p) E X m g n
+  covers-read E X h m (literal v) b y r = refl
+
+  -- ---- Writes
+
+  -- A slot of the caller's, written on both sides.
+  pub held-slot : (F X : Frame) (s : ℕ) (x : Option Value) → Held F X → 0 < s → s ≤ slots_ p → 0 < length (co.slotnames e) → Held (wrote_in (to_slot_ s x) F) (wrote_in (to_slot_ s x) X)
+  held-slot F X s x h lo hi names =
+    (length-set (Frame.slots F) (s - 1) x ∙ h.0, h.1, length-set (Frame.slots X) (s - 1) x ∙ h.2, h.3,
+      (λ t lt. at-slot t lt), h.5,
+      (λ z. get_or-set-ne (Frame.slots X) (s - 1) (spare p - 1) x none (omega (lo, hi, names)) ∙ h.6 z),
+      h.7, h.8, h.9, h.10, h.11)
+    where
+      at-slot : (t : ℕ) → t < slots_ p → get_or (set (Frame.slots X) (s - 1) x) t none ≡ get_or (set (Frame.slots F) (s - 1) x) t none
+      at-slot t lt = elim (ℕ_discrete t (s - 1)) [
+        | yes q ↦ rw q (get_or-set_same (Frame.slots X) (s - 1) x none (omega (h.2, q, lt)) ∙ sym (get_or-set_same (Frame.slots F) (s - 1) x none (omega (h.0, q, lt))))
+        | no q ↦ get_or-set-ne (Frame.slots X) (s - 1) t x none (λ z. q (sym z)) ∙ h.4 t lt ∙ sym (get_or-set-ne (Frame.slots F) (s - 1) t x none (λ z. q (sym z)))
+      ]
+
+  -- A write in the caller's code, not at the call.
+  pub held-kept : (F X : Frame) (i : ℕ) (st : Stmt) (u : Wr) → Held F X → 0 < i → i ≤ n_ p → i ≢ Site.at_ p → (0 < length (co.slotnames e)) × (0 < Site.at_ p) → WrB 0 (slots_ p) st → Own i st u →
+    Held (wrote_in u F) (wrote_in (ren_wr (caller_places p) u) X)
+  held-kept F X i st leaves h lo hi ne names wb own = h
+  held-kept F X i st (to_slot_ s x) h lo hi ne names wb own = let b = wb s own in held-slot F X s x h b.0 b.1 names.0
+  held-kept F X i st (to_value j v) h lo hi ne names wb own =
+    (h.0, length-set (Frame.values F) (j - 1) (some v) ∙ h.1, h.2, length-set (Frame.values X) (j - 1) (some v) ∙ h.3, h.4,
+      at-value, (λ z. h.6 z ∙ sym (get_or-set-ne (Frame.values F) (j - 1) (Site.at_ p - 1) (some v) none far)),
+      h.7, h.8, h.9, h.10, h.11)
+    where
+      far : j - 1 ≢ Site.at_ p - 1
+      far z = ne (omega (z, own, lo, names.1))
+      at-value : (t : ℕ) → t < n_ p → suc t ≢ off_side → get_or (set (Frame.values X) (j - 1) (some v)) t none ≡ get_or (set (Frame.values F) (j - 1) (some v)) t none
+      at-value t lt nq = elim (ℕ_discrete t (j - 1)) [
+        | yes q ↦ rw q (get_or-set_same (Frame.values X) (j - 1) (some v) none (omega (h.3, q, lt)) ∙ sym (get_or-set_same (Frame.values F) (j - 1) (some v) none (omega (h.1, q, lt))))
+        | no q ↦ get_or-set-ne (Frame.values X) (j - 1) t (some v) none (λ z. q (sym z)) ∙ h.5 t lt nq ∙ sym (get_or-set-ne (Frame.values F) (j - 1) t (some v) none (λ z. q (sym z)))
+      ]
+
+  -- What is written past the caller's part of the version leaves that part as it was.
+  pub held-slot-apart : (F X : Frame) (s : ℕ) (x : Option Value) → Held F X → slots_ p < s → s < spare p → Held F (wrote_in (to_slot_ s x) X)
+  held-slot-apart F X s x h lo hi =
+    (h.0, h.1, length-set (Frame.slots X) (s - 1) x ∙ h.2, h.3,
+      (λ t lt. get_or-set-ne (Frame.slots X) (s - 1) t x none (omega (lt, lo)) ∙ h.4 t lt), h.5,
+      (λ z. get_or-set-ne (Frame.slots X) (s - 1) (spare p - 1) x none (omega (lo, hi)) ∙ h.6 z),
+      h.7, h.8, h.9, h.10, h.11)
+
+  pub held-value-apart : (F X : Frame) (j : ℕ) (v : Value) → Held F X → n_ p < j → Held F (wrote_in (to_value j v) X)
+  held-value-apart F X j v h lo =
+    (h.0, h.1, h.2, length-set (Frame.values X) (j - 1) (some v) ∙ h.3, h.4,
+      (λ t lt nq. get_or-set-ne (Frame.values X) (j - 1) t (some v) none (omega (lt, lo)) ∙ h.5 t lt nq), h.6,
+      h.7, h.8, h.9, h.10, h.11)
+
+  -- The call's value, where it has no slot: the caller's own frame gets it at the call, the version's in the slot `spare`.
+  pub held-back : (F X : Frame) (v : Value) → Held F X → Site.target p ≡ 0 → 0 < Site.at_ p → Site.at_ p ≤ n_ p → 0 < length (co.slotnames e) →
+    Held (wrote_in (to_value (Site.at_ p) v) F) (wrote_in (to_slot_ (spare p) (some v)) X)
+  held-back F X v h t0 lo hi names =
+    let off : off_side ≡ Site.at_ p = ap (λ z. cond (eqb z 0) (Site.at_ p) 0) t0 in
+    (h.0, length-set (Frame.values F) (Site.at_ p - 1) (some v) ∙ h.1, length-set (Frame.slots X) (spare p - 1) (some v) ∙ h.2, h.3,
+      (λ t lt. get_or-set-ne (Frame.slots X) (spare p - 1) t (some v) none (omega (lt, names)) ∙ h.4 t lt),
+      (λ t lt nq. h.5 t lt nq ∙ sym (get_or-set-ne (Frame.values F) (Site.at_ p - 1) t (some v) none (λ z. nq (omega (z, lo) ∙ sym off)))),
+      (λ z. get_or-set_same (Frame.slots X) (spare p - 1) (some v) none (omega (h.2, names)) ∙ sym (get_or-set_same (Frame.values F) (Site.at_ p - 1) (some v) none (omega (h.1, lo, hi)))),
+      h.7, h.8, h.9, h.10, h.11)
+
+  -- A write in the callee's code.
+  pub covers-kept : (E X : Frame) (i : ℕ) (st : Stmt) (u : Wr) → Covers E X → length (Frame.slots X) ≡ spare p → length (Frame.values X) ≡ total_ p →
+    0 < i → i ≤ length (co.statements e) → WrB 1 (length (co.slotnames e)) st → Own i st u → Covers (wrote_in u E) (wrote_in (ren_wr (callee_places p) u) X)
+  covers-kept E X i st leaves h ls lv lo hi wb own = h
+  covers-kept E X i st (to_slot_ s x) h ls lv lo hi wb own =
+    let b = wb s own in
+    (length-set (Frame.slots E) (s - 1) x ∙ h.0, h.1, (λ t y had. at-slot t y had), h.3)
+    where
+      at-slot : (t : ℕ) (y : Value) → get_or (set (Frame.slots E) (s - 1) x) (suc t) none ≡ some y → get_or (set (Frame.slots X) (slots_ p + (s - 1) - 1) x) (slots_ p + t) none ≡ some y
+      at-slot t y had = elim (ℕ_discrete (suc t) (s - 1)) [
+        | yes q ↦
+            let w = wb s own in
+            let same : slots_ p + t ≡ slots_ p + (s - 1) - 1 = omega (q) in
+            ap (λ z. get_or (set (Frame.slots X) (slots_ p + (s - 1) - 1) x) z none) same
+              ∙ get_or-set_same (Frame.slots X) (slots_ p + (s - 1) - 1) x none (omega (ls, w))
+              ∙ sym (get_or-set_same (Frame.slots E) (s - 1) x none (omega (h.0, w)))
+              ∙ ap (λ z. get_or (set (Frame.slots E) (s - 1) x) z none) (sym q) ∙ had
+        | no q ↦
+            let w = wb s own in
+            get_or-set-ne (Frame.slots X) (slots_ p + (s - 1) - 1) (slots_ p + t) x none (λ z. q (omega (z, w)))
+              ∙ h.2 t y (sym (get_or-set-ne (Frame.slots E) (s - 1) (suc t) x none (λ z. q (sym z))) ∙ had)
+      ]
+  covers-kept E X i st (to_value j v) h ls lv lo hi wb own =
+    (h.0, length-set (Frame.values E) (j - 1) (some v) ∙ h.1, h.2, (λ t y had. at-value t y had))
+    where
+      B : ℕ → ℕ
+      B = before (co.statements e)
+      at-value : (t : ℕ) (y : Value) → get_or (set (Frame.values E) (j - 1) (some v)) t none ≡ some y →
+        get_or (set (Frame.values X) (suc (base_ p + B (j - 1)) - 1) (some v)) (base_ p + B t) none ≡ some y
+      at-value t y had = elim (ℕ_discrete t (j - 1)) [
+        | yes q ↦
+            let r = before-apart p (co.statements e) (j - 1) (length (co.statements e)) (omega (own, lo, hi)) in
+            let same : base_ p + B t ≡ suc (base_ p + B (j - 1)) - 1 = ap (λ z. base_ p + B z) q ∙ omega in
+            ap (λ z. get_or (set (Frame.values X) (suc (base_ p + B (j - 1)) - 1) (some v)) z none) same
+              ∙ get_or-set_same (Frame.values X) (suc (base_ p + B (j - 1)) - 1) (some v) none (omega (lv, r))
+              ∙ sym (get_or-set_same (Frame.values E) (j - 1) (some v) none (omega (h.1, own, lo, hi)))
+              ∙ ap (λ z. get_or (set (Frame.values E) (j - 1) (some v)) z none) (sym q) ∙ had
+        | no q ↦
+            get_or-set-ne (Frame.values X) (suc (base_ p + B (j - 1)) - 1) (base_ p + B t) (some v) none (λ z. q (apart t (j - 1) (omega (z))))
+              ∙ h.3 t y (sym (get_or-set-ne (Frame.values E) (j - 1) t (some v) none (λ z. q (sym z))) ∙ had)
+      ]
+        where
+          apart : (k l : ℕ) → B k ≡ B l → k ≡ l
+          apart k l z =
+            let cases : (k < l) ⊎ ((l < k) ⊎ (k ≡ l)) = omega in elim cases [
+              | inl a ↦ absurd (omega (z, before-apart p (co.statements e) k l a))
+              | inr (inl a) ↦ absurd (omega (z, before-apart p (co.statements e) l k a))
+              | inr (inr a) ↦ a
+            ]
+
+  -- What the version writes for the callee leaves the caller's part as it was.
+  pub held-through : (F X : Frame) (i : ℕ) (st : Stmt) (u : Wr) → Held F X → 0 < i → WrB 1 (length (co.slotnames e)) st → Own i st u →
+    Held F (wrote_in (ren_wr (callee_places p) u) X)
+  held-through F X i st leaves h lo wb own = h
+  held-through F X i st (to_slot_ s x) h lo wb own = let b = wb s own in held-slot-apart F X (slots_ p + (s - 1)) x h (omega (b)) (omega (b))
+  held-through F X i st (to_value j v) h lo wb own = held-value-apart F X (suc (base_ p + before (co.statements e) (j - 1))) v h (omega)
+
+  -- ---- The arguments
+
+  -- The first `k` arguments' values are in their slots.
+  abbrev pub Given : List Value → ℕ → Frame → Type 0
+  Given vals k X = (i : ℕ) (x : Value) → i < k → get_elem? vals i ≡ some x → get_or (Frame.slots X) (slots_ p + i) none ≡ some x
+
+  pub given-next : (vals : List Value) (k : ℕ) (x : Value) (X : Frame) → Given vals k X → get_elem? vals k ≡ some x → slots_ p + k < length (Frame.slots X) →
+    Given vals (suc k) (wrote_in (to_slot_ (suc (slots_ p + k)) (some x)) X)
+  given-next vals k x X h ek room i y lt ey = elim (ℕ_discrete i k) [
+    | yes q ↦
+        let xy : x ≡ y = let z : some x ≡ some y = sym ek ∙ ap (get_elem? vals) (sym q) ∙ ey in cc (z) in
+        let one : suc (slots_ p + k) - 1 ≡ slots_ p + k = omega in
+        ap (λ z. get_or (set (Frame.slots X) z (some x)) (slots_ p + i) none) one ∙ ap (λ z. get_or (set (Frame.slots X) (slots_ p + k) (some x)) (slots_ p + z) none) q
+          ∙ get_or-set_same (Frame.slots X) (slots_ p + k) (some x) none room ∙ ap (λ z. some z) xy
+    | no q ↦ get_or-set-ne (Frame.slots X) (suc (slots_ p + k) - 1) (slots_ p + i) (some x) none (λ z. q (omega (z))) ∙ h i y (omega (lt, q)) ey
+  ]
+
+  -- With all of them there, the version covers the frame that the call starts with.
+  pub covers-start : (k : ℕ) (fv : Value) (vals : List Value) (w : Version) (X : Frame) → suc (length vals) ≤ length (co.slotnames e) → Given vals (length vals) X →
+    Covers (entry_frame k e (fv ∷ vals) w) X
+  unfolding replicate
+  covers-start k fv vals w X fit h =
+    (lens, native.List.length-replicate (length (co.statements e)) none, at-slot, (λ t x had. absurd (empty (length (co.statements e)) t x had)))
+    where
+      rest : ℕ
+      rest = length (co.slotnames e) - length (fv ∷ vals)
+      undefined : ℕ → List (Option Value)
+      undefined n = replicate n none
+      lens : length (Frame.slots (entry_frame k e (fv ∷ vals) w)) ≡ length (co.slotnames e)
+      lens = grind (native.List.length-append, native.List.length-replicate, length-map)
+      empty : (n t : ℕ) (x : Value) → get_or (undefined n) t none ≡ some x → ⊥
+      empty zero t x z = absurd (cc (z))
+      empty (suc n) zero x z = absurd (cc (z))
+      empty (suc n) (suc t) x z = empty n t x z
+      given-is : (vs : List Value) (s : ℕ) (x : Value) → get_or (map some vs ++ undefined rest) s none ≡ some x → (s < length vs) × (get_elem? vs s ≡ some x)
+      given-is [] s x z = absurd (empty rest s x z)
+      given-is (v ∷ vs) zero x z = (omega, z)
+      given-is (v ∷ vs) (suc s) x z = let r = given-is vs s x z in (omega (r.0), r.1)
+      at-slot : (s : ℕ) (x : Value) → get_or (Frame.slots (entry_frame k e (fv ∷ vals) w)) (suc s) none ≡ some x → get_or (Frame.slots X) (slots_ p + s) none ≡ some x
+      at-slot s x had = let r = given-is vals s x had in h s x r.0 r.1

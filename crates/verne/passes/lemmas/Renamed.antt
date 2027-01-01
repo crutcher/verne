@@ -1,0 +1,353 @@
+-- A statement written again with its places renamed does what it did, on a frame where the renamed places hold the same.
+--
+-- `Places` renames slots, statement numbers and labels, and can keep one statement's value in a slot instead. `ren_stmt`
+-- applies it. `step-renamed`: if every operand reads the same on both sides (`AllRead`), the two steps come to the same thing
+-- (`What`), leave the same process, and write the same value, each at its own place (`Wr`). What the frames hold elsewhere
+-- doesn't matter, so old values may lie about in the version's.
+--
+-- The class is `easy`: calls (without `kwcall`, `rethrow` and `_apply_iterate`), assignments to slots, jumps, `ret`, `newvar`.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌≤◌
+from native.Bool use eqb
+from native.Nat use le_refl
+from native.List use set, length, length-map
+from std.Bool use Bool, true, false, cond, not, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, Outcome, bool, unsupported, type_error
+from Rattle.ir.specs use Operand, literal, ssa, slot, global, base, main, core, user, Stmt, call, ret, goto, gotoifnot, assign, newvar, atom, to_slot, to_global, Rhs, rhs_call, rhs_atom
+from Rattle.xir.specs use XStmt, julia
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Builtins as b
+from Rattle.eval.specs.EvalIr use Machine, Frame, Called, Control, SControl, Asked, Dest, to_ssa, to_place, plain, s_call, s_ask, next, jump, returned, enter, ready, asked,
+    read, read_m, callee_m, frame_at, s_step, s_call_with, s_named, s_user_call, s_builtin, s_fn, decl_of, is_kwcall, is_rethrow, is_apply_iterate, is_apply_type, is_where_op, is_declare_op, by_name,
+    apply_type_m, where_m, decl_op_m, ready_m, rethrow_m, s_kwcall_m, s_splat_m, on_called, put_slot, put_value, decide, plain_m, branch, stored
+from Rattle.eval.specs.Monad use MS, Step, bind, throw, traverse
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step
+from Rattle.eval.specs.Lemmas.Trace use Blind, blind-cond
+from Rattle.passes.specs.Lemmas.Elsewhere use elsewhere, blind-apply_type, blind-where_m, blind-decl_op_m, blind-ready, blind-s_builtin, blind-s_fn
+
+pub record Places : Type 0 where
+  pub slot_of : ℕ → ℕ
+  -- A statement's number, for its value and as a label.
+  pub place_of : ℕ → ℕ
+  -- The statement whose value is kept in slot `kept`; 0 for none.
+  pub aside : ℕ
+  pub kept : ℕ
+
+abbrev pub ren : Places → Operand → Operand
+ren w (slot s) = slot (Places.slot_of w s)
+ren w (ssa i) = cond (eqb i (Places.aside w)) (slot (Places.kept w)) (ssa (Places.place_of w i))
+ren w (global m n) = global m n
+ren w (literal v) = literal v
+
+abbrev pub ren_stmt : Places → Stmt → Stmt
+ren_stmt w (call xs) = call (map (ren w) xs)
+ren_stmt w (assign (to_slot s) (rhs_call xs)) = assign (to_slot (Places.slot_of w s)) (rhs_call (map (ren w) xs))
+ren_stmt w (assign (to_slot s) (rhs_atom x)) = assign (to_slot (Places.slot_of w s)) (rhs_atom (ren w x))
+ren_stmt w (atom x) = atom (ren w x)
+ren_stmt w (goto l) = goto (Places.place_of w l)
+ren_stmt w (gotoifnot x l) = gotoifnot (ren w x) (Places.place_of w l)
+ren_stmt w (ret x) = ret (ren w x)
+ren_stmt w (newvar s) = newvar (Places.slot_of w s)
+ren_stmt w other = other
+
+abbrev pub own_kind : Operand → List Operand → Bool
+own_kind f args = is_kwcall f || (is_rethrow f args || is_apply_iterate f)
+
+abbrev pub easy_call : List Operand → Bool
+easy_call [] = false
+easy_call (f ∷ args) = not (own_kind f args)
+
+abbrev pub easy : Stmt → Bool
+easy (call xs) = easy_call xs
+easy (assign (to_slot s) (rhs_call xs)) = easy_call xs
+easy (assign (to_slot s) (rhs_atom x)) = true
+easy (atom x) = true
+easy (goto l) = true
+easy (gotoifnot x l) = true
+easy (ret x) = true
+easy (newvar s) = true
+easy other = false
+
+-- The operands that a statement reads.
+abbrev pub operands : Stmt → List Operand
+operands (call xs) = xs
+operands (assign t (rhs_call xs)) = xs
+operands (assign t (rhs_atom x)) = x ∷ []
+operands (atom x) = x ∷ []
+operands (gotoifnot x l) = x ∷ []
+operands (ret x) = x ∷ []
+operands other = []
+
+-- What a step comes to, but for where its value goes.
+pub data What : Type 0 where
+  goes : Control → What
+  calls : ℕ → Frame → What
+  asks : Asked → What
+  throws : Exception → What
+
+abbrev pub as_step : What → Dest → Step SControl
+as_step (goes q) d = done (plain q)
+as_step (calls k fr) d = done (s_call k fr d)
+as_step (asks q) d = done (s_ask q d)
+as_step (throws y) d = stop y
+
+abbrev pub ren_what : Places → What → What
+ren_what w (goes (jump l)) = goes (jump (Places.place_of w l))
+ren_what w other = other
+
+abbrev pub dest_of : ℕ → Stmt → Dest
+dest_of i (assign t x) = to_place t
+dest_of i other = to_ssa i
+
+-- What a step writes into its frame.
+pub data Wr : Type 0 where
+  leaves : Wr
+  to_slot_ : ℕ → Option Value → Wr
+  to_value : ℕ → Value → Wr
+
+abbrev pub wrote_in : Wr → Frame → Frame
+wrote_in leaves fr = fr
+wrote_in (to_slot_ s x) fr = record { slots = set (Frame.slots fr) (s - 1) x; values = Frame.values fr; statics = Frame.statics fr; handlers = Frame.handlers fr; excs = Frame.excs fr; at = Frame.at fr; code = Frame.code fr }
+wrote_in (to_value i v) fr = record { slots = Frame.slots fr; values = set (Frame.values fr) (i - 1) (some v); statics = Frame.statics fr; handlers = Frame.handlers fr; excs = Frame.excs fr; at = Frame.at fr; code = Frame.code fr }
+
+-- The slot that a statement assigns.
+abbrev pub assigned : Stmt → Option ℕ
+assigned (assign (to_slot s) x) = some s
+assigned (newvar s) = some s
+assigned other = none
+
+-- Statement `i`, `st`, writes no other place.
+abbrev pub Own : ℕ → Stmt → Wr → Type 0
+Own i st leaves = 0 ≤ 0
+Own i st (to_slot_ s x) = assigned st ≡ some s
+Own i st (to_value j v) = j ≡ i
+
+abbrev pub ren_wr : Places → Wr → Wr
+ren_wr w leaves = leaves
+ren_wr w (to_slot_ s x) = to_slot_ (Places.slot_of w s) x
+ren_wr w (to_value i v) = to_value (Places.place_of w i) v
+
+not-both : (p q : Bool) → not (p || q) ≡ true → (p ≡ false) × (q ≡ false)
+not-both true q e = absurd (cc (e))
+not-both false true e = absurd (cc (e))
+not-both false false e = (refl, refl)
+
+pub skips : (p q : Bool) (a k h : MS Machine Called) (m : Machine) → p ≡ false → q ≡ false → cond p a (cond q k h) m ≡ h m
+skips p q a k h m e e2 = rw (e, e2) refl
+
+-- What a call by name does with its arguments' values.
+abbrev pub by_its_name : List Code → Operand → List ℕ → List Value → MS Machine Called
+by_its_name bs f n vs = cond (is_apply_type f) (ready_m (apply_type_m vs)) (cond (is_where_op f) (ready_m (where_m n vs))
+  (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin (some bs) n vs)))
+
+pub its-name-blind : (bs : List Code) (f : Operand) (n : List ℕ) (fr : Frame) (vs : List Value) → Blind (elsewhere fr) (by_its_name bs f n vs)
+its-name-blind bs f n fr vs = blind-cond (elsewhere fr) (is_apply_type f) _ _ (blind-ready fr (apply_type_m vs) (blind-apply_type fr vs))
+  (blind-cond (elsewhere fr) (is_where_op f) _ _ (blind-ready fr (where_m n vs) (blind-where_m fr n vs))
+  (blind-cond (elsewhere fr) (is_declare_op f) _ _ (blind-ready fr (decl_op_m n vs) (blind-decl_op_m fr n vs)) (blind-s_builtin fr (some bs) n vs)))
+
+-- ---- Reads
+
+mod _ (w : Places) (c v : Code) (F X : Frame) where
+  abbrev pub Reads : Machine → Operand → Type 0
+  Reads m x = read v (ren w x) (elsewhere X m) ≡ read c x (elsewhere F m)
+
+  abbrev pub AllRead : Machine → List Operand → Type 0
+  AllRead m [] = ◌≡◌ {A = ℕ} 0 0
+  AllRead m (x ∷ xs) = Reads m x × AllRead m xs
+
+  reads-keep : (ci : Code) (xs : List Operand) (m : Machine) → (traverse (read_m ci) xs m).1 ≡ m
+  reads-keep ci [] m = refl
+  reads-keep ci (x ∷ xs) m = elim (read ci x m) as (λ o. (bind_step (o, m) (λ a. bind (traverse (read_m ci) xs) (λ ys. λ s. (done (a ∷ ys), s)))).1 ≡ m) [
+    | done a ↦ elim (traverse (read_m ci) xs m).0 as (λ r. (traverse (read_m ci) xs m).1 ≡ m → (bind_step (r, (traverse (read_m ci) xs m).1) (λ ys. λ s. (done (a ∷ ys), s))).1 ≡ m) [
+        | done ys ↦ λ h. h
+        | stop y ↦ λ h. h
+      ] (reads-keep ci xs m)
+    | stop y ↦ refl
+  ]
+
+  -- The same operands read the same values, and reading changes nothing.
+  reads-same : (xs : List Operand) (m : Machine) → AllRead m xs →
+    traverse (read_m v) (map (ren w) xs) (elsewhere X m) ≡ ((traverse (read_m c) xs (elsewhere F m)).0, elsewhere X m)
+  reads-same [] m h = refl
+  reads-same (x ∷ xs) m h = rw (h.0) (elim (read c x (elsewhere F m)) as (λ o.
+      bind_step (o, elsewhere X m) (λ a. bind (traverse (read_m v) (map (ren w) xs)) (λ ys. λ s. (done (a ∷ ys), s)))
+        ≡ ((bind_step (o, elsewhere F m) (λ a. bind (traverse (read_m c) xs) (λ ys. λ s. (done (a ∷ ys), s)))).0, elsewhere X m)) [
+    | done a ↦ rw (reads-same xs m h.1) (elim (traverse (read_m c) xs (elsewhere F m)).0 as (λ r.
+          bind_step (r, elsewhere X m) (λ ys. λ s. (done (a ∷ ys), s))
+            ≡ ((bind_step (r, (traverse (read_m c) xs (elsewhere F m)).1) (λ ys. λ s. (done (a ∷ ys), s))).0, elsewhere X m)) [
+        | done ys ↦ refl
+        | stop y ↦ refl
+      ])
+    | stop y ↦ refl
+  ])
+
+  -- After reads that agree, the same thing done with the values, which doesn't look at the frame.
+  pub then-same : {A : Type 0} (xs : List Operand) (m : Machine) (k : List Value → MS Machine A) → AllRead m xs →
+    ((fr : Frame) (vs : List Value) → Blind (elsewhere fr) (k vs)) →
+    (o : Step A) × (m2 : Machine) × (bind (traverse (read_m c) xs) k (elsewhere F m) ≡ (o, elsewhere F m2)) ×
+      (bind (traverse (read_m v) (map (ren w) xs)) k (elsewhere X m) ≡ (o, elsewhere X m2))
+  then-same {A = A} xs m k h bl = rw (reads-same xs m h) (elim (traverse (read_m c) xs (elsewhere F m)).0 as (λ r. (n : Machine) → n ≡ elsewhere F m →
+      (o : Step A) × (m2 : Machine) × (bind_step (r, n) k ≡ (o, elsewhere F m2)) × (bind_step (r, elsewhere X m) k ≡ (o, elsewhere X m2))) [
+    | done vs ↦ λ n e. ((k vs m).0, (k vs m).1, ap (k vs) e ∙ bl F vs m, bl X vs m)
+    | stop y ↦ λ n e. (stop y, m, ap (λ q. (stop y, q)) e, refl)
+  ] (traverse (read_m c) xs (elsewhere F m)).1 (reads-keep c xs (elsewhere F m)))
+
+  -- ---- Calls
+
+  abbrev Both : (List Code) → List Operand → Machine → Type 0
+  Both bs xs m = (o : Step Called) × (m2 : Machine) × (s_call_with (some bs) c xs (elsewhere F m) ≡ (o, elsewhere F m2)) ×
+    (s_call_with (some bs) v (map (ren w) xs) (elsewhere X m) ≡ (o, elsewhere X m2))
+
+  user-same : (bs : List Code) (g g2 : Operand) (args : List Operand) (m : Machine) → read v g2 (elsewhere X m) ≡ read c g (elsewhere F m) → AllRead m args →
+    (o : Step Called) × (m2 : Machine) × (s_user_call (some bs) c g args (elsewhere F m) ≡ (o, elsewhere F m2)) ×
+      (s_user_call (some bs) v g2 (map (ren w) args) (elsewhere X m) ≡ (o, elsewhere X m2))
+  user-same bs g g2 args m same h = rw same (elim (read c g (elsewhere F m)) as (λ o.
+      (o2 : Step Called) × (m2 : Machine) ×
+        (bind_step (o, elsewhere F m) (λ fv. elim (b.builtin_of fv) [
+          | some n ↦ bind (traverse (read_m c) args) (λ vs. s_builtin (some bs) n vs)
+          | none ↦ bind (traverse (read_m c) args) (λ vs. s_fn (some bs) (decl_of fv) fv vs) ]) ≡ (o2, elsewhere F m2)) ×
+        (bind_step (o, elsewhere X m) (λ fv. elim (b.builtin_of fv) [
+          | some n ↦ bind (traverse (read_m v) (map (ren w) args)) (λ vs. s_builtin (some bs) n vs)
+          | none ↦ bind (traverse (read_m v) (map (ren w) args)) (λ vs. s_fn (some bs) (decl_of fv) fv vs) ]) ≡ (o2, elsewhere X m2))) [
+    | done fv ↦ elim (b.builtin_of fv) as (λ o3. (o2 : Step Called) × (m2 : Machine) ×
+        ((elim o3 as (λ z. MS Machine Called) [
+          | some n ↦ bind (traverse (read_m c) args) (λ vs. s_builtin (some bs) n vs)
+          | none ↦ bind (traverse (read_m c) args) (λ vs. s_fn (some bs) (decl_of fv) fv vs) ]) (elsewhere F m) ≡ (o2, elsewhere F m2)) ×
+        ((elim o3 as (λ z. MS Machine Called) [
+          | some n ↦ bind (traverse (read_m v) (map (ren w) args)) (λ vs. s_builtin (some bs) n vs)
+          | none ↦ bind (traverse (read_m v) (map (ren w) args)) (λ vs. s_fn (some bs) (decl_of fv) fv vs) ]) (elsewhere X m) ≡ (o2, elsewhere X m2))) [
+        | some n ↦ then-same args m (λ vs. s_builtin (some bs) n vs) h (λ fr vs. blind-s_builtin fr (some bs) n vs)
+        | none ↦ then-same args m (λ vs. s_fn (some bs) (decl_of fv) fv vs) h (λ fr vs. blind-s_fn fr (some bs) (decl_of fv) fv vs)
+      ]
+    | stop y ↦ (stop y, m, refl, refl)
+  ])
+
+  -- A name that Base or Core has: neither is read.
+  named-base : (bs : List Code) (n : List ℕ) (args : List Operand) (m : Machine) → easy_call (global base n ∷ args) ≡ true → AllRead m args →
+    Both bs (global base n ∷ args) m
+  named-base bs n args m ok h =
+    let no = (not-both (is_rethrow (global base n) args) false ok).0 in
+    let no2 : is_rethrow (global base n) (map (ren w) args) ≡ false = rw (length-map args (ren w)) no in
+    let t = then-same args m (by_its_name bs (global base n) n) h (its-name-blind bs (global base n) n) in
+    (t.0, t.1, skips (is_rethrow (global base n) args) false rethrow_m rethrow_m (bind (traverse (read_m c) args) (by_its_name bs (global base n) n)) (elsewhere F m) no refl ∙ t.2,
+      skips (is_rethrow (global base n) (map (ren w) args)) false rethrow_m rethrow_m (bind (traverse (read_m v) (map (ren w) args)) (by_its_name bs (global base n) n)) (elsewhere X m) no2 refl ∙ t.3)
+
+  named-core : (bs : List Code) (n : List ℕ) (args : List Operand) (m : Machine) → easy_call (global core n ∷ args) ≡ true → AllRead m args →
+    Both bs (global core n ∷ args) m
+  named-core bs n args m ok h =
+    let p = not-both (is_kwcall (global core n)) (is_apply_iterate (global core n)) ok in
+    let t = then-same args m (by_its_name bs (global core n) n) h (its-name-blind bs (global core n) n) in
+    (t.0, t.1, skips (is_kwcall (global core n)) (is_apply_iterate (global core n)) (s_kwcall_m (some bs) c args) (s_splat_m (some bs) c args)
+        (bind (traverse (read_m c) args) (by_its_name bs (global core n) n)) (elsewhere F m) p.0 p.1 ∙ t.2,
+      skips (is_kwcall (global core n)) (is_apply_iterate (global core n)) (s_kwcall_m (some bs) v (map (ren w) args)) (s_splat_m (some bs) v (map (ren w) args))
+        (bind (traverse (read_m v) (map (ren w) args)) (by_its_name bs (global core n) n)) (elsewhere X m) p.0 p.1 ∙ t.3)
+
+  pub call-both : (bs : List Code) (f : Operand) (args : List Operand) (m : Machine) → easy_call (f ∷ args) ≡ true → AllRead m (f ∷ args) →
+    Both bs (f ∷ args) m
+  call-both bs (slot s) args m ok h = user-same bs (slot s) (ren w (slot s)) args m h.0 h.1
+  call-both bs (literal x) args m ok h = user-same bs (literal x) (literal x) args m h.0 h.1
+  call-both bs (ssa i) args m ok h = elim (eqb i (Places.aside w)) as (λ q. eqb i (Places.aside w) ≡ q → Both bs (ssa i ∷ args) m) [
+    | true ↦ λ e. rw e (user-same bs (ssa i) (slot (Places.kept w)) args m (sym (ap (λ q. read v (cond q (slot (Places.kept w)) (ssa (Places.place_of w i))) (elsewhere X m)) e) ∙ h.0) h.1)
+    | false ↦ λ e. rw e (user-same bs (ssa i) (ssa (Places.place_of w i)) args m (sym (ap (λ q. read v (cond q (slot (Places.kept w)) (ssa (Places.place_of w i))) (elsewhere X m)) e) ∙ h.0) h.1)
+  ] refl
+  call-both bs (global main n) args m ok h = user-same bs (global main n) (global main n) args m h.0 h.1
+  call-both bs (global (user k) n) args m ok h = user-same bs (global (user k) n) (global (user k) n) args m h.0 h.1
+  call-both bs (global base n) args m ok h = named-base bs n args m ok h.1
+  call-both bs (global core n) args m ok h = named-core bs n args m ok h.1
+
+-- ---- A step
+
+decided : (w : Places) (l : ℕ) (d d2 : Dest) (x : Value) → (q : What) × (map_step plain (decide x l) ≡ as_step q d) × (map_step plain (decide x (Places.place_of w l)) ≡ as_step (ren_what w q) d2)
+decided w l d d2 (bool true) = (goes next, refl, refl)
+decided w l d d2 (bool false) = (goes (jump l), refl, refl)
+decided w l d d2 other = (throws (type_error other), refl, refl)
+
+mod _ (w : Places) (c v : Code) (F X : Frame) where
+  -- Both steps, at statement `i` of `c` and at its place in `v`.
+  abbrev pub Stepped : List Code → ℕ → Stmt → Machine → Type 0
+  Stepped bs i st m = (a : What) × (u : Wr) × (m2 : Machine) × Own i st u ×
+    (s_step (some bs) c i (julia st) (elsewhere F m) ≡ (as_step a (dest_of i st), elsewhere (wrote_in u F) m2)) ×
+    (s_step (some bs) v (Places.place_of w i) (julia (ren_stmt w st)) (elsewhere X m)
+      ≡ (as_step (ren_what w a) (dest_of (Places.place_of w i) (ren_stmt w st)), elsewhere (wrote_in (ren_wr w u) X) m2))
+
+  abbrev InSlot : ℕ → Wr → Type 0
+  InSlot s leaves = 0 ≤ 0
+  InSlot s (to_slot_ t x) = some s ≡ some t
+  InSlot s (to_value j v) = ⊥
+
+  -- A call's outcome, put where it goes.
+  value-put : (i : ℕ) (o : Step Called) (n : Machine) → (a : What) × (u : Wr) × (m2 : Machine) × Own i (call []) u ×
+    (bind_step (o, elsewhere F n) (on_called (to_ssa i)) ≡ (as_step a (to_ssa i), elsewhere (wrote_in u F) m2)) ×
+    (bind_step (o, elsewhere X n) (on_called (to_ssa (Places.place_of w i))) ≡ (as_step (ren_what w a) (to_ssa (Places.place_of w i)), elsewhere (wrote_in (ren_wr w u) X) m2))
+  value-put i (done (ready x)) n = (goes next, to_value i x, n, refl, refl, refl)
+  value-put i (done (enter k fr)) n = (calls k fr, leaves, n, le_refl 0, refl, refl)
+  value-put i (done (asked q)) n = (asks q, leaves, n, le_refl 0, refl, refl)
+  value-put i (stop y) n = (throws y, leaves, n, le_refl 0, refl, refl)
+
+  slot-put : (s : ℕ) (o : Step Called) (n : Machine) → (a : What) × (u : Wr) × (m2 : Machine) × InSlot s u ×
+    (bind_step (o, elsewhere F n) (on_called (to_place (to_slot s))) ≡ (as_step a (to_place (to_slot s)), elsewhere (wrote_in u F) m2)) ×
+    (bind_step (o, elsewhere X n) (on_called (to_place (to_slot (Places.slot_of w s)))) ≡ (as_step (ren_what w a) (to_place (to_slot (Places.slot_of w s))), elsewhere (wrote_in (ren_wr w u) X) m2))
+  slot-put s (done (ready x)) n = (goes next, to_slot_ s (some x), n, refl, refl, refl)
+  slot-put s (done (enter k fr)) n = (calls k fr, leaves, n, le_refl 0, refl, refl)
+  slot-put s (done (asked q)) n = (asks q, leaves, n, le_refl 0, refl, refl)
+  slot-put s (stop y) n = (throws y, leaves, n, le_refl 0, refl, refl)
+
+  to-value : (bs : List Code) (i : ℕ) (xs : List Operand) (m : Machine) → easy_call xs ≡ true → AllRead w c v F X m xs → Stepped bs i (call xs) m
+  to-value bs i [] m ok h = absurd (cc (ok))
+  to-value bs i (f ∷ args) m ok h =
+    let p = call-both w c v F X bs f args m ok h in let q = value-put i p.0 p.1 in
+    (q.0, q.1, q.2, q.3, ap (λ r. bind_step r (on_called (to_ssa i))) p.2 ∙ q.4, ap (λ r. bind_step r (on_called (to_ssa (Places.place_of w i)))) p.3 ∙ q.5)
+
+  its-slot : (i s : ℕ) (x : Rhs) (u : Wr) → InSlot s u → Own i (assign (to_slot s) x) u
+  its-slot i s x leaves h = h
+  its-slot i s x (to_slot_ t y) h = h
+  its-slot i s x (to_value j y) h = absurd h
+
+  to-its-slot : (bs : List Code) (i s : ℕ) (xs : List Operand) (m : Machine) → easy_call xs ≡ true → AllRead w c v F X m xs → Stepped bs i (assign (to_slot s) (rhs_call xs)) m
+  to-its-slot bs i s [] m ok h = absurd (cc (ok))
+  to-its-slot bs i s (f ∷ args) m ok h =
+    let p = call-both w c v F X bs f args m ok h in let q = slot-put s p.0 p.1 in
+    (q.0, q.1, q.2, its-slot i s (rhs_call (f ∷ args)) q.1 q.3, ap (λ r. bind_step r (on_called (to_place (to_slot s)))) p.2 ∙ q.4,
+      ap (λ r. bind_step r (on_called (to_place (to_slot (Places.slot_of w s))))) p.3 ∙ q.5)
+
+  -- **The two steps do the same**, once their operands read the same.
+  pub step-renamed : (bs : List Code) (i : ℕ) (st : Stmt) (m : Machine) → easy st ≡ true → AllRead w c v F X m (operands st) → Stepped bs i st m
+  step-renamed bs i (call xs) m ok h = to-value bs i xs m ok h
+  step-renamed bs i (assign (to_slot s) (rhs_call xs)) m ok h = to-its-slot bs i s xs m ok h
+  step-renamed bs i (assign (to_slot s) (rhs_atom x)) m ok h = rw (h.0) (elim (read c x (elsewhere F m)) as (λ o.
+      (a : What) × (u : Wr) × (m2 : Machine) × Own i (assign (to_slot s) (rhs_atom x)) u ×
+        (bind_step (map_step ready o, elsewhere F m) (on_called (to_place (to_slot s))) ≡ (as_step a (to_place (to_slot s)), elsewhere (wrote_in u F) m2)) ×
+        (bind_step (map_step ready o, elsewhere X m) (on_called (to_place (to_slot (Places.slot_of w s))))
+          ≡ (as_step (ren_what w a) (to_place (to_slot (Places.slot_of w s))), elsewhere (wrote_in (ren_wr w u) X) m2))) [
+    | done y ↦ (goes next, to_slot_ s (some y), m, refl, refl, refl)
+    | stop y ↦ (throws y, leaves, m, le_refl 0, refl, refl)
+  ])
+  step-renamed bs i (atom x) m ok h = rw (h.0) (elim (read c x (elsewhere F m)) as (λ o.
+      (a : What) × (u : Wr) × (m2 : Machine) × Own i (atom x) u ×
+        (plain_m (bind (λ s. (o, s)) (stored i)) (elsewhere F m) ≡ (as_step a (to_ssa i), elsewhere (wrote_in u F) m2)) ×
+        (plain_m (bind (λ s. (o, s)) (stored (Places.place_of w i))) (elsewhere X m)
+          ≡ (as_step (ren_what w a) (to_ssa (Places.place_of w i)), elsewhere (wrote_in (ren_wr w u) X) m2))) [
+    | done y ↦ (goes next, to_value i y, m, refl, refl, refl)
+    | stop y ↦ (throws y, leaves, m, le_refl 0, refl, refl)
+  ])
+  step-renamed bs i (goto l) m ok h = (goes (jump l), leaves, m, le_refl 0, refl, refl)
+  step-renamed bs i (gotoifnot x l) m ok h = rw (h.0) (elim (read c x (elsewhere F m)) as (λ o.
+      (a : What) × (u : Wr) × (m2 : Machine) × Own i (gotoifnot x l) u ×
+        (plain_m (bind (λ s. (o, s)) (λ y. branch y l)) (elsewhere F m) ≡ (as_step a (to_ssa i), elsewhere (wrote_in u F) m2)) ×
+        (plain_m (bind (λ s. (o, s)) (λ y. branch y (Places.place_of w l))) (elsewhere X m)
+          ≡ (as_step (ren_what w a) (to_ssa (Places.place_of w i)), elsewhere (wrote_in (ren_wr w u) X) m2))) [
+    | done y ↦ let d = decided w l (to_ssa i) (to_ssa (Places.place_of w i)) y in (d.0, leaves, m, le_refl 0, ap (λ q. (q, elsewhere F m)) d.1, ap (λ q. (q, elsewhere X m)) d.2)
+    | stop y ↦ (throws y, leaves, m, le_refl 0, refl, refl)
+  ])
+  step-renamed bs i (ret x) m ok h = rw (h.0) (elim (read c x (elsewhere F m)) as (λ o.
+      (a : What) × (u : Wr) × (m2 : Machine) × Own i (ret x) u ×
+        (plain_m (bind (λ s. (o, s)) (λ y. λ s. (done (returned y), s))) (elsewhere F m) ≡ (as_step a (to_ssa i), elsewhere (wrote_in u F) m2)) ×
+        (plain_m (bind (λ s. (o, s)) (λ y. λ s. (done (returned y), s))) (elsewhere X m)
+          ≡ (as_step (ren_what w a) (to_ssa (Places.place_of w i)), elsewhere (wrote_in (ren_wr w u) X) m2))) [
+    | done y ↦ (goes (returned y), leaves, m, le_refl 0, refl, refl)
+    | stop y ↦ (throws y, leaves, m, le_refl 0, refl, refl)
+  ])
+  step-renamed bs i (newvar s) m ok h = (goes next, to_slot_ s none, m, refl, refl, refl)
+  step-renamed bs i other m ok h = absurd (cc (ok))

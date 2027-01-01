@@ -1,0 +1,227 @@
+-- The pass finds a call of the class by itself: which statement, and the shapes of the caller and the callee.
+--
+-- `settle` runs over a body as many times as it is told and gathers what each statement is reached with: two ways to one statement
+-- keep the types on which they agree. Nothing is claimed of it. `find_at` looks at one statement, asks `who` for the body that a call
+-- with these types enters, and gives a site only with its `Checked`, so what it finds is in the class.
+--
+-- `D` lists the callees that the caller may go on calling, and `filled` finds their shapes. So the pass can be run again on what it wrote:
+-- the other calls of the same callee are kept in one round and written out in the next.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use set, length, get_or, replicate
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, none, some
+from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
+from Rattle.ir.specs use Operand, main, global, base, Stmt, call, assign, to_slot, rhs_call
+from Rattle.xir.specs use XStmt, julia, stmt_at
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+from Rattle.passes.specs.Lemmas.WriteOut use Site, n_, slots_, write_out
+from Rattle.passes.specs.Lemmas.Typed use alike, Names, name_ty, fn, arg_tys, Ty, Shape, eq_ty, out, nexts, returns_, ty_of, less_shape, shape_at, all_ok, sized, lands
+from Rattle.passes.specs.Lemmas.TypedCall use Checked, call_stmt, given_shape
+from Rattle.passes.specs.Lemmas.KeptCalls use Named, callee_at, entry_shape, Mate, kept_out, all_either, mates_ok
+
+-- ---- Shapes, gathered
+
+abbrev pub agree : Option Ty → Option Ty → Option Ty
+agree (some a) (some b) = cond (eq_ty a b) (some a) none
+agree a b = none
+
+abbrev pub agree_all : List (Option Ty) → List (Option Ty) → List (Option Ty)
+agree_all (a ∷ as_) (b ∷ bs) = agree a b ∷ agree_all as_ bs
+agree_all as_ bs = []
+
+abbrev pub meet : Shape → Shape → Shape
+meet a b = record { slots = agree_all (Shape.slots a) (Shape.slots b); values = agree_all (Shape.values a) (Shape.values b) }
+
+-- What each statement has been reached with so far.
+abbrev pub Reached : Type 0
+Reached = List (Option Shape)
+
+abbrev pub reach : Shape → ℕ → Reached → Reached
+reach sh zero r = r
+reach sh (suc j) r = set r j (elim (get_or r j none) [ | none ↦ some sh | some old ↦ some (meet old sh) ])
+
+abbrev pub reach_all : Shape → List ℕ → Reached → Reached
+reach_all sh [] r = r
+reach_all sh (j ∷ js) r = reach_all sh js (reach sh j r)
+
+-- `N`: the names of `Main` that the code reads, with their functions. `call_out`: what a statement that `out` doesn't know leaves, a call of the program's.
+mod _ (N : Names) (call_out : Shape → ℕ → Stmt → Option Shape) where
+  abbrev pub after : Shape → ℕ → Stmt → Option Shape
+  after sh i st = elim (out N sh i st) [ | some r ↦ some r | none ↦ call_out sh i st ]
+
+  abbrev pub one_pass : ℕ → List XStmt → Reached → Reached
+  one_pass i [] r = r
+  one_pass i (julia st ∷ xs) r = one_pass (suc i) xs (elim (get_or r (i - 1) none) [
+    | none ↦ r
+    | some sh ↦ elim (after sh i st) [ | none ↦ r | some sh2 ↦ reach_all sh2 (nexts i st) r ]
+  ])
+
+  abbrev pub settle : ℕ → List XStmt → Reached → Reached
+  settle zero xs r = r
+  settle (suc k) xs r = settle k xs (one_pass 1 xs r)
+
+abbrev pub shapes_of : Shape → Reached → List Shape
+shapes_of empty [] = []
+shapes_of empty (none ∷ r) = empty ∷ shapes_of empty r
+shapes_of empty (some sh ∷ r) = sh ∷ shapes_of empty r
+
+abbrev pub gather : Names → ℕ → (Shape → ℕ → Stmt → Option Shape) → Code → Shape → List Shape
+gather N k call_out c start = shapes_of (record { slots = replicate (length (co.slotnames c)) none; values = replicate (length (co.statements c)) none })
+  (settle N call_out k (co.statements c) (some start ∷ replicate (length (co.statements c) - 1) none))
+
+-- The type that the first return with a type has.
+abbrev pub ret_ty : List Shape → ℕ → List XStmt → Option Ty
+ret_ty shapes i [] = none
+ret_ty shapes i (julia st ∷ xs) = elim (returns_ st) [
+    | none ↦ ret_ty shapes (suc i) xs
+    | some x ↦ elim (ty_of (shape_at shapes i) x) [ | none ↦ ret_ty shapes (suc i) xs | some t ↦ some t ]
+  ]
+
+-- ---- One statement
+
+abbrev pub sure : (b : Bool) → Option (b ≡ true)
+sure true = some refl
+sure false = none
+
+pub no-zero : (s : ℕ) → eqb (suc s) 0 ≡ false
+no-zero s = grind
+
+pub below : (a b : ℕ) → ltb a b ≡ true → a < b
+below a b h = grind (h)
+
+pub to_le : (a b : ℕ) → a < suc b → a ≤ b
+to_le a b h = omega (h)
+
+pub to_lt : (a b : ℕ) → a < b → suc a ≤ b
+to_lt a b h = omega (h)
+
+-- The function that an operand is known to be: one that `Main` has to hold, by its name or as a value read before, or a name of Base's.
+abbrev pub fn_named : Names → Option Ty → Option Named
+fn_named [] t = none
+fn_named (a ∷ N) (some (fn d n)) = cond (cond (eqb a.0 d) (alike a.2 n) false) (some (true, a.1, record { num = d; own = n })) (fn_named N (some (fn d n)))
+fn_named N t = none
+
+abbrev pub named_of : Names → Shape → Operand → Option Named
+named_of N sh (global main n) = fn_named N (name_ty N n)
+named_of N sh (global base n) = some (false, n, record { num = 0; own = n })
+named_of N sh x = fn_named N (ty_of sh x)
+
+-- A call: what it names as the function, the arguments and where the value goes.
+abbrev pub calls_ : Stmt → Option (Operand × List Operand × ℕ)
+calls_ (call (g ∷ xs)) = some (g, xs, 0)
+calls_ (assign (to_slot (suc s)) (rhs_call (g ∷ xs))) = some (g, xs, suc s)
+calls_ other = none
+
+-- A place in the class: the callee's body number, and all that `TypedCall.antt` asks of the code.
+pub record Found (N : Names) (D : List Mate) (who : Named → List Ty → Option (ℕ × Code)) (c : Code) : Type 0 where
+  pub ke : ℕ
+  pub at_ : ℕ
+  pub args : List Operand
+  pub op : Operand
+  pub target : ℕ
+  pub callee : Code
+  pub f : Named
+  pub rt : Ty
+  pub cs : List Shape
+  pub es : List Shape
+  pub checked : Checked N D (record { caller = c; at_ = at_; args = args; op = op; target = target; callee = callee }) f rt cs es
+  -- `who` names this body for the call.
+  pub known : who f (Checked.tys checked) ≡ some (ke, callee)
+
+abbrev pub found_code : {N : Names} {D : List Mate} {who : Named → List Ty → Option (ℕ × Code)} {c : Code} → Found N D who c → Code
+found_code {N} {D} {who} {c} w = write_out (record { caller = c; at_ = Found.at_ w; args = Found.args w; op = Found.op w; target = Found.target w; callee = Found.callee w })
+
+-- What a kept call leaves.
+abbrev pub keeps_out : List Mate → Shape → ℕ → Stmt → Option Shape
+keeps_out D sh i st = elim (kept_out D sh i st) [ | none ↦ none | some r ↦ some r.1 ]
+
+-- The list with each callee's shapes found. Types of arguments and values have to be right in it already; `mates_ok` is the check.
+abbrev pub filled : Names → ℕ → List Mate → List Mate → List Mate
+filled N rounds D [] = []
+filled N rounds D (d ∷ ds) = record { home = Mate.home d; name = Mate.name d; decl = Mate.decl d; tys = Mate.tys d; rt = Mate.rt d; ke = Mate.ke d; code = Mate.code d;
+  shapes = gather N rounds (keeps_out D) (Mate.code d) (entry_shape (Mate.code d) (Mate.tys d)) } ∷ filled N rounds D ds
+
+-- `who f tys`: the body that a call of `f` with these types enters, its number and code. `rounds`: how often a body is run over.
+mod _ (N : Names) (D : List Mate) (rounds : ℕ) (who : Named → List Ty → Option (ℕ × Code)) where
+  -- What a call of the program's gives, if its callee is in the class by itself.
+  abbrev pub gives_ty : Named → List Ty → Option Ty
+  gives_ty f tys = elim (who f tys) [ | none ↦ none | some k ↦ ret_ty (gather N rounds (λ sh i st. none) k.1 (entry_shape k.1 tys)) 1 (co.statements k.1) ]
+
+  abbrev pub gives_of : Option Named → List Ty → Option Ty
+  gives_of none tys = none
+  gives_of (some f) tys = gives_ty f tys
+
+  abbrev pub put : Shape → ℕ → ℕ → Ty → Shape
+  put sh i zero t = record { slots = Shape.slots sh; values = set (Shape.values sh) (i - 1) (some t) }
+  put sh i (suc s) t = record { slots = set (Shape.slots sh) s (some t); values = Shape.values sh }
+
+  abbrev pub call_gives : Shape → ℕ → Stmt → Option Shape
+  call_gives sh i st = elim (keeps_out D sh i st) [ | some r ↦ some r | none ↦ elim (calls_ st) [
+    | none ↦ none
+    | some k ↦ elim (arg_tys sh k.1) [ | none ↦ none | some tys ↦ elim (gives_of (named_of N sh k.0) tys) [ | none ↦ none | some t ↦ some (put sh i k.2 t) ] ]
+  ] ]
+
+  -- The caller's shapes, from what its frame holds at the start.
+  abbrev pub caller_shapes : Code → Shape → List Shape
+  caller_shapes c start = gather N rounds call_gives c start
+
+  mod _ (c : Code) (cs : List Shape) where
+    -- The site, if each part of the check says yes.
+    abbrev pub check_site : (at_ : ℕ) (f : Named) (g : Operand) (args : List Operand) (target : ℕ) (ke : ℕ) (e : Code) (tys : List Ty) (rt : Ty) (es : List Shape) →
+      stmt_at c at_ ≡ some (julia (call_stmt N D (record { caller = c; at_ = at_; args = args; op = g; target = target; callee = e }) f rt cs es)) → arg_tys (shape_at cs at_) args ≡ some tys → who f tys ≡ some (ke, e) → Option (Found N D who c)
+    check_site at_ f g args target ke e tys rt es is_call args_ty known =
+      let p : Site = record { caller = c; at_ = at_; args = args; op = g; target = target; callee = e } in
+      elim (sure (all_either N D false none cs (slots_ p) (n_ p) at_ 1 (co.statements c))) [ | none ↦ none | some h1 ↦
+      elim (sure (all_ok N true (some rt) es (length (co.slotnames e)) (length (co.statements e)) 0 1 (co.statements e))) [ | none ↦ none | some h2 ↦
+      elim (sure (sized N false none cs (slots_ p) (n_ p) (shape_at cs at_))) [ | none ↦ none | some h3 ↦
+      elim (sure (less_shape (shape_at es 1) (entry_shape e tys))) [ | none ↦ none | some h4 ↦
+      elim (sure (lands N false none cs (slots_ p) (n_ p) at_ (given_shape N D p f rt cs es (shape_at cs at_)) (suc at_))) [ | none ↦ none | some h5 ↦
+      elim (sure (mates_ok N D D)) [ | none ↦ none | some h0 ↦
+      elim (sure (callee_at (shape_at cs at_) f.0 f.1 f.2 g)) [ | none ↦ none | some h10 ↦
+      elim (sure (ltb 0 at_)) [ | none ↦ none | some h6 ↦
+      elim (sure (ltb target (suc (slots_ p)))) [ | none ↦ none | some h7 ↦
+      elim (sure (ltb (length args) (length (co.slotnames e)))) [ | none ↦ none | some h8 ↦
+      elim (sure (ltb 0 (length (co.statements e)))) [ | none ↦ none | some h9 ↦
+        some (record { ke = ke; at_ = at_; args = args; op = g; target = target; callee = e; f = f; rt = rt; cs = cs; es = es; checked = record { who = h10;
+          caller_ok = h1; mates = h0; callee_ok = h2; is_call = is_call; size_at = h3; tys = tys; args_ty = args_ty; starts = h4; goes_on = h5;
+          lo = below 0 at_ h6; target_in = to_le target (slots_ p) (below target (suc (slots_ p)) h7); names = to_lt (length args) (length (co.slotnames e)) (below (length args) (length (co.slotnames e)) h8);
+          some_e = below 0 (length (co.statements e)) h9 }; known = known })
+      ] ] ] ] ] ] ] ] ] ] ]
+
+    -- With the callee that `who` names, and its shapes.
+    abbrev pub site_of_body : (i : ℕ) (f : Named) (g : Operand) (args : List Operand) (target : ℕ) → ((e : Code) (rt : Ty) (es : List Shape) → stmt_at c i ≡ some (julia (call_stmt N D (record { caller = c; at_ = i; args = args; op = g; target = target; callee = e }) f rt cs es))) →
+      (tys : List Ty) → arg_tys (shape_at cs i) args ≡ some tys → (o : Option (ℕ × Code)) → who f tys ≡ o → Option (Found N D who c)
+    site_of_body i f g args target is_call tys h none a = none
+    site_of_body i f g args target is_call tys h (some k) a =
+      let es : List Shape = gather N rounds (λ sh i st. none) k.1 (entry_shape k.1 tys) in
+      elim (ret_ty es 1 (co.statements k.1)) [ | none ↦ none | some rt ↦ check_site i f g args target k.0 k.1 tys rt es (is_call k.1 rt es) h a ]
+
+    abbrev pub site_typed : (i : ℕ) (f : Named) (g : Operand) (args : List Operand) (target : ℕ) → ((e : Code) (rt : Ty) (es : List Shape) → stmt_at c i ≡ some (julia (call_stmt N D (record { caller = c; at_ = i; args = args; op = g; target = target; callee = e }) f rt cs es))) →
+      (o : Option (List Ty)) → arg_tys (shape_at cs i) args ≡ o → Option (Found N D who c)
+    site_typed i f g args target is_call none h = none
+    site_typed i f g args target is_call (some tys) h = site_of_body i f g args target is_call tys h (who f tys) refl
+
+    abbrev pub site_named : (i : ℕ) (g : Operand) (args : List Operand) (target : ℕ) → ((e : Code) (rt : Ty) (es : List Shape) (f : Named) → stmt_at c i ≡ some (julia (call_stmt N D (record { caller = c; at_ = i; args = args; op = g; target = target; callee = e }) f rt cs es))) → Option Named → Option (Found N D who c)
+    site_named i g args target is_call none = none
+    site_named i g args target is_call (some f) = site_typed i f g args target (λ e rt es. is_call e rt es f) (arg_tys (shape_at cs i) args) refl
+
+    abbrev pub find_in : (i : ℕ) (o : Option XStmt) → stmt_at c i ≡ o → Option (Found N D who c)
+    find_in i (some (julia (call (g ∷ args)))) h = site_named i g args 0 (λ e rt es f. h) (named_of N (shape_at cs i) g)
+    find_in i (some (julia (assign (to_slot (suc s)) (rhs_call (g ∷ args))))) h =
+      site_named i g args (suc s) (λ e rt es f. h ∙ sym (ap (λ b. some (julia (cond b (call (g ∷ args)) (assign (to_slot (suc s)) (rhs_call (g ∷ args)))))) (no-zero s))) (named_of N (shape_at cs i) g)
+    find_in i other h = none
+
+    abbrev pub find_at : ℕ → Option (Found N D who c)
+    find_at i = find_in i (stmt_at c i) refl
+
+    -- The first place, of the statements from `i` on.
+    abbrev pub find_from : ℕ → ℕ → Option (Found N D who c)
+    find_from zero i = none
+    find_from (suc k) i = elim (find_at i) [ | some w ↦ some w | none ↦ find_from k (suc i) ]
+
+  -- **The pass, once:** the first call of the class in `c`, of a frame that starts as `start` says.
+  abbrev pub find : (c : Code) → Shape → Option (Found N D who c)
+  find c start = find_from c (caller_shapes c start) (length (co.statements c)) 1
