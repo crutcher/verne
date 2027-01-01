@@ -19,6 +19,7 @@ import { crates, read } from "../lib/repo.ts";
 /** Crates whose tests live in a package of another name. */
 export const HOMES: Record<string, string> = {
   "crates/rattle/bench/tests/host": "crates/rattle/bench/tests/host", // a test program: its sh_test runs it
+  "crates/verne/cli/batch": "crates/verne/cli/batch", // its sh_test runs it beside `verne`
   "crates/verne/syntax": "crates/verne/syntax/matchers", // the parser's unit tests (and the lexer's)
 };
 
