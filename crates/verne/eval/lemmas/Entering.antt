@@ -1,20 +1,27 @@
 -- The body a call enters is the one its lookup found (E4 layer 1, #3914, option C of
 -- docs/design/effects-interprocedural.md). A statement's step that enters a body (`s_call k fr dst`) got
 -- there through `s_apply` alone: dispatch, at the caller's world, on the call type, chose entry `j` of the
--- method table, and `k` is that entry's body (`suc (Entry.method e)`). So a mark that relies on a callee's
+-- method table, and `k` is that entry's body (`suc (Entry.method e)`). A call with an open type (`P(1)` of a
+-- struct with parameters, #1503) is dispatched by `dispatch_open`, on the call type with the open type's kind
+-- and the open type itself: a lookup of the call type alone doesn't say what it finds. So a mark that relies on a callee's
 -- summary needs only the entry its reading names: a `looked_up ct ks` reading that holds names that entry
 -- (`entered-reading`).
 --
 -- - `EnteredAt k fr m`: the witness, read in the machine after the step: the entry `j` (`e`, in the table),
 --   `k` its body, and `found`, on the store the call type was interned in, giving exactly `j` at the callee
 --   frame's world (`Frame.at fr`, the caller's).
+-- - `EnteredOpen k fr m`: the same for a call with an open type `q` at position `p`, found by `dispatch_open`.
+--   `EnteredBy` is either. No reading names such an entry, so a mark that relies on readings covers no call
+--   with an open type.
+-- - `entered_type`, `entered_ct`, `entered_j`: the type and the entry of a call that enters, either way;
+--   `entered-below`: where that entry's signature is a closed type, the call's type is below it.
 -- - `Post Q r`, `Gives Q k`: a result accepted by `Q` in the machine after; a stop always is. `Gives` holds
 --   of a sequence when it holds of what comes last (`gives-bind`), so reads and interning need nothing.
 -- - `gives-s_step`: every statement's step gives `SEntered`; `gives-s_call` every call's result `Entered`.
 --
 -- Not here: which call type a call has (a typed column, E4 layer 4), and that the interned store is a
 -- prefix of the machine's after the step.
-from Prim.Native.Nat use ℕ, suc, ◌^◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌^◌
 from native.Bool use leb, ltb, eqb
 from native.List use get_elem?, length, drop
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -32,7 +39,17 @@ use Rattle.ir.specs as i
 from Rattle.eval.specs.Code use Code
 from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step
 from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind, pure
-from Rattle.eval.specs.Marks use found, same_found, reads_alike
+from Rattle.eval.specs.Marks use found, found_of, same_found, reads_alike
+from Rattle.types.types use Decl, gstore-GNode
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.Typeof use lookup_tuple
+from Rattle.base.specs use ty_a, of_list
+from Rattle.dispatch.specs.Lemmas.Chosen use runs-below, open-below, open-formed
+use Rattle.eval.specs.Code as co
+from Rattle.facts.specs.Lemmas.Cases use dec_opt
+from Rattle.eval.specs.Construct use call_type
+from std.Path use sym, ap, subst, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
 from Rattle.eval.specs.Store use defs_of, seals_of, base_globals_of, heap_of, with_defs
 from Rattle.eval.specs.Foreign use Request, call_request
 use Rattle.eval.specs.PointerCells as ptrs
@@ -52,7 +69,7 @@ from Rattle.eval.specs.EvalIr use
     s_call_with, s_rhs_with, on_called, deliver, own_or_ask, s_foreign, new_m, s_step, local_step, read_m, callee_m, kwcall_m,
     is_kwcall, is_rethrow, is_apply_iterate, by_name, has_bodies, own_op, bare_m, decl_of, is_apply_type, apply_type_m,
     is_where_op, where_m, is_declare_op, decl_op_m, splats, Dest, to_ssa, to_place, may_take, meets_base, prelude_fits, base_entry,
-    Control, dispatch_type, with_process, partial_m, val_m, open_refusal, fn_name, prog_bodies, args_for, statics_at, with_statics, entry_frame,
+    open_at, open_apply, open_on, open_found, open_runs, open_unheld, Control, dispatch_type, with_process, partial_m, val_m, open_refusal, fn_name, prog_bodies, args_for, statics_at, with_statics, entry_frame,
     replied, own_missing, stored, new_cell, owned_entry, eq_inside, closed, all_owned, any_base, made_reach
 from Rattle.eval.specs.Modules use bare_into
 from Rattle.eval.specs.Lemmas.AgedRun use ptr_shaped, ptr_called-shaped
@@ -69,14 +86,28 @@ EnteredAt k fr m = (j : ℕ) × (st : List Node) × (ct : ℕ)
   × (entry_body (pr.Defs.table (defs_of (Machine.process m))) j k ≡ true)
   × (same_found (found (d.with_store st (defs_of (Machine.process m))) (Frame.at fr) ct) (j ∷ []) ≡ true)
 
+-- What `dispatch_open` finds, as `found` has it.
+abbrev pub open_looked : pr.Defs → ℕ → ℕ → ℕ → ℕ → Option (List ℕ)
+open_looked ds w q p ct = elim (dp.dispatch_open (pr.Defs.store ds) (pr.Defs.decls ds) (pr.Defs.g ds) (pr.Defs.table ds) w q p ct) [
+  | some x ↦ found_of x | none ↦ none ]
+
+-- The same of a call with the open type `q` at position `p` of its type.
+abbrev pub EnteredOpen : ℕ → Frame → Machine → Type 0
+EnteredOpen k fr m = (j : ℕ) × (st : List Node) × (ct : ℕ) × (q : ℕ) × (p : ℕ)
+  × (entry_body (pr.Defs.table (defs_of (Machine.process m))) j k ≡ true)
+  × (same_found (open_looked (d.with_store st (defs_of (Machine.process m))) (Frame.at fr) q p ct) (j ∷ []) ≡ true)
+
+abbrev pub EnteredBy : ℕ → Frame → Machine → Type 0
+EnteredBy k fr m = EnteredAt k fr m ⊎ EnteredOpen k fr m
+
 abbrev pub Entered : Called → Machine → Type 0
 Entered (ready v) m = Unit {0}
-Entered (enter k fr) m = EnteredAt k fr m
+Entered (enter k fr) m = EnteredBy k fr m
 Entered (asked q) m = Unit {0}
 
 abbrev pub SEntered : SControl → Machine → Type 0
 SEntered (plain c) m = Unit {0}
-SEntered (s_call k fr dst) m = EnteredAt k fr m
+SEntered (s_call k fr dst) m = EnteredBy k fr m
 SEntered (s_ask q dst) m = Unit {0}
 
 -- The entry: body `k` is its method's.
@@ -142,7 +173,7 @@ pub gives-ready : (k : MS Machine Value) → Gives Entered (ready_m k)
 gives-ready k m = post-ready (k m).0 (k m).1
 
 -- A result that enters only as `h` says.
-pub post-enter : (r : Step Called × Machine) → ((k : ℕ) (fr : Frame) (m : Machine) → r ≡ (done (enter k fr), m) → EnteredAt k fr m) → Post Entered r
+pub post-enter : (r : Step Called × Machine) → ((k : ℕ) (fr : Frame) (m : Machine) → r ≡ (done (enter k fr), m) → EnteredBy k fr m) → Post Entered r
 post-enter (done (enter k fr), m) h = h k fr m refl
 post-enter (done (ready v), m) h = tt
 post-enter (done (asked q), m) h = tt
@@ -169,18 +200,202 @@ apply_j fv vs m =
   elim (dp.dispatch (apply_type_of fv vs m).0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) (apply_ct fv vs m)) [
     | Runs j ↦ j | NoMethod ↦ 0 | Ambiguous a ↦ 0 | GaveUp ↦ 0 ]
 
-apply-entry : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
-    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2) → entry_body (pr.Defs.table (defs_of (Machine.process m2))) (apply_j fv vs m) k ≡ true
-apply-entry bs dl fv vs m k fr m2 h = grind (h) steps 12800000
+-- The machine after the call's type is interned, where `s_apply` goes on.
+abbrev pub apply_m : Value → List Value → Machine → Machine
+apply_m fv vs m = with_process (with_defs (d.with_store (apply_type_of fv vs m).0 (defs_of (Machine.process m))) (Machine.process m)) m
 
-apply-found : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
-    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2)
-    → same_found (found (d.with_store (apply_type_of fv vs m).0 (defs_of (Machine.process m2))) (Frame.at fr) (apply_ct fv vs m)) (apply_j fv vs m ∷ []) ≡ true
-apply-found bs dl fv vs m k fr m2 h = grind (h) steps 12800000
+-- ---- A call whose type is closed
+
+-- What such a call that enters had.
+abbrev pub ClosedCall : Option (List Code) → Value → List Value → Machine → ℕ → Frame → Machine → Type 0
+ClosedCall bs fv vs m k fr m2 =
+  (wf : ss.wf_from (apply_type_of fv vs m).0 zero ≡ true)
+  × (dp.dispatch (apply_type_of fv vs m).0 (pr.Defs.decls (defs_of (Machine.process m))) (pr.Defs.g (defs_of (Machine.process m)))
+      (pr.Defs.table (defs_of (Machine.process m))) (frame_at m) (apply_ct fv vs m) ≡ Runs (apply_j fv vs m))
+  × (entry_body (pr.Defs.table (defs_of (Machine.process m2))) (apply_j fv vs m) k ≡ true)
+  × (same_found (found (d.with_store (apply_type_of fv vs m).0 (defs_of (Machine.process m2))) (Frame.at fr) (apply_ct fv vs m)) (apply_j fv vs m ∷ []) ≡ true)
+
+closed-call : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine) (ct : ℕ)
+    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2) → (apply_type_of fv vs m).1 ≡ some ct → ClosedCall bs fv vs m k fr m2
+closed-call bs dl fv vs m k fr m2 ct h t = (grind (h, t), grind (h, t), grind (h, t) steps 12800000, grind (h, t) steps 12800000)
+
+-- ---- A call with an open type
+
+-- The type of a call with an open type, which has the open type's kind, in the machine `apply_m`.
+abbrev pub open_type_of : Value → List Value → Machine → List Node × Option ℕ
+open_type_of fv vs m = call_type (pr.Defs.store (defs_of (Machine.process m))) fv vs
+
+-- What such a call that enters had: the open type and its position, the call's type, the entry and its body.
+abbrev pub OpenCall : Option (List Code) → Value → List Value → Machine → ℕ → Frame → Machine → Type 0
+OpenCall bs fv vs m k fr m2 =
+  (r : ℕ × ℕ) × (ct : ℕ) × (j : ℕ) × (e : Entry) × (body : Code) × (xs : List Value)
+  × (open_at fv vs ≡ some r)
+  × ((open_type_of fv vs m).1 ≡ some ct)
+  × (dp.dispatch_open (open_type_of fv vs m).0 (pr.Defs.decls (defs_of (Machine.process m))) (pr.Defs.g (defs_of (Machine.process m)))
+      (pr.Defs.table (defs_of (Machine.process m))) (frame_at m) r.0 r.1 ct ≡ some (Runs j))
+  × (get_elem? (pr.Defs.table (defs_of (Machine.process m))) j ≡ some e)
+  × (k ≡ suc (Entry.method e))
+  × (get_elem? (prog_bodies bs) (Entry.method e) ≡ some body)
+  × (args_for body vs ≡ some xs)
+  × (Frame.slots fr ≡ Frame.slots (entry_frame k body (fv ∷ xs) (frame_at m)))
+  × (Frame.at fr ≡ frame_at m)
+  × (pr.Defs.decls (defs_of (Machine.process m2)) ≡ pr.Defs.decls (defs_of (Machine.process m)))
+  × (pr.Defs.g (defs_of (Machine.process m2)) ≡ pr.Defs.g (defs_of (Machine.process m)))
+  × (pr.Defs.table (defs_of (Machine.process m2)) ≡ pr.Defs.table (defs_of (Machine.process m)))
+
+-- One that enters passed each test.
+open-runs : (bs : Option (List Code)) (fv : Value) (vs : List Value) (q p ct j : ℕ) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → open_runs bs fv vs q p ct j m ≡ (done (enter k fr), m2)
+    → (e : Entry) × (body : Code) × (xs : List Value) × (get_elem? (pr.Defs.table (defs_of (Machine.process m))) j ≡ some e) × (k ≡ suc (Entry.method e))
+      × (get_elem? (prog_bodies bs) (Entry.method e) ≡ some body) × (args_for body vs ≡ some xs)
+      × (Frame.slots fr ≡ Frame.slots (entry_frame k body (fv ∷ xs) (frame_at m))) × (Frame.at fr ≡ frame_at m)
+      × (pr.Defs.decls (defs_of (Machine.process m2)) ≡ pr.Defs.decls (defs_of (Machine.process m)))
+      × (pr.Defs.g (defs_of (Machine.process m2)) ≡ pr.Defs.g (defs_of (Machine.process m)))
+      × (pr.Defs.table (defs_of (Machine.process m2)) ≡ pr.Defs.table (defs_of (Machine.process m)))
+open-runs bs fv vs q p ct j m k fr m2 h = elim (dec_opt (get_elem? (pr.Defs.table (defs_of (Machine.process m))) j)) [
+  | inr n ↦ absurd (grind (h, n))
+  | inl x ↦ elim (dec_opt (get_elem? (prog_bodies bs) (Entry.method x.0))) [
+      | inr n ↦ absurd (grind (h, x.1, n))
+      | inl b ↦ elim (dec_opt (args_for b.0 vs)) [
+          | inr n ↦ absurd (grind (h, x.1, b.1, n))
+          | inl a ↦ (x.0, b.0, a.0, x.1, grind (h, x.1, b.1, a.1), b.1, a.1, grind (h, x.1, b.1, a.1), grind (h, x.1, b.1, a.1),
+              grind (h, x.1, b.1, a.1), grind (h, x.1, b.1, a.1), grind (h, x.1, b.1, a.1))
+        ]
+    ]
+]
+
+open-found : (bs : Option (List Code)) (fv : Value) (vs : List Value) (q p ct : ℕ) (o : Option Dispatched) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → open_found bs fv vs q p ct o m ≡ (done (enter k fr), m2) → (j : ℕ) × (o ≡ some (Runs j)) × (open_runs bs fv vs q p ct j m ≡ (done (enter k fr), m2))
+open-found bs fv vs q p ct (some (Runs j)) m k fr m2 h = (j, refl, go (open_unheld fv ct j m) h)
+  where
+    go : (c : Bool) → cond c (stop (refused 1584), m) (open_runs bs fv vs q p ct j m) ≡ (done (enter k fr), m2) → open_runs bs fv vs q p ct j m ≡ (done (enter k fr), m2)
+    go true e = absurd (cc e)
+    go false e = e
+open-found bs fv vs q p ct (some NoMethod) m k fr m2 h = absurd (cc h)
+open-found bs fv vs q p ct (some (Ambiguous a)) m k fr m2 h = absurd (cc h)
+open-found bs fv vs q p ct (some GaveUp) m k fr m2 h = absurd (cc h)
+open-found bs fv vs q p ct none m k fr m2 h = absurd (cc h)
+
+-- The machine after the open call's type is interned.
+abbrev pub open_m : Value → List Value → Machine → Machine
+open_m fv vs m = with_process (with_defs (d.with_store (open_type_of fv vs m).0 (defs_of (Machine.process m))) (Machine.process m)) m
+
+open-on : (bs : Option (List Code)) (fv : Value) (vs : List Value) (q p : ℕ) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → open_on bs fv vs q p m ≡ (done (enter k fr), m2)
+    → (ct : ℕ) × ((open_type_of fv vs m).1 ≡ some ct)
+      × (open_found bs fv vs q p ct (dp.dispatch_open (open_type_of fv vs m).0 (pr.Defs.decls (defs_of (Machine.process m))) (pr.Defs.g (defs_of (Machine.process m)))
+          (pr.Defs.table (defs_of (Machine.process m))) (frame_at m) q p ct) (open_m fv vs m) ≡ (done (enter k fr), m2))
+open-on bs fv vs q p m k fr m2 h = elim (dec_opt (open_type_of fv vs m).1) [
+  | inr n ↦ absurd (grind (h, n))
+  | inl x ↦ (x.0, x.1, grind (h, x.1))
+]
+
+open-apply : (bs : Option (List Code)) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → open_apply bs fv vs m ≡ (done (enter k fr), m2) → (r : ℕ × ℕ) × (open_at fv vs ≡ some r) × (open_on bs fv vs r.0 r.1 m ≡ (done (enter k fr), m2))
+open-apply bs fv vs m k fr m2 h = elim (dec_opt (open_at fv vs)) [
+  | inr n ↦ absurd (grind (h, n))
+  | inl x ↦ (x.0, x.1, grind (h, x.1))
+]
+
+pub open-call : (bs : Option (List Code)) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → open_apply bs fv vs m ≡ (done (enter k fr), m2) → OpenCall bs fv vs m k fr m2
+open-call bs fv vs m k fr m2 h =
+  let a = open-apply bs fv vs m k fr m2 h in
+  let o = open-on bs fv vs a.0.0 a.0.1 m k fr m2 a.2 in
+  let f = open-found bs fv vs a.0.0 a.0.1 o.0 _ (open_m fv vs m) k fr m2 o.2 in
+  let r = open-runs bs fv vs a.0.0 a.0.1 o.0 f.0 (open_m fv vs m) k fr m2 f.2 in
+  (a.0, o.0, f.0, r.0, r.1, r.2, a.1, o.1, f.1, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11)
+
+-- A call that enters and has no closed type is one with an open type.
+pub apply-open : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2) → (apply_type_of fv vs m).1 ≡ none → OpenCall bs fv vs (apply_m fv vs m) k fr m2
+apply-open bs dl fv vs m k fr m2 h t = open-call bs fv vs (apply_m fv vs m) k fr m2 (grind (h, t))
+
+open-looked : (bs : Option (List Code)) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine) → OpenCall bs fv vs m k fr m2 → EnteredOpen k fr m2
+open-looked bs fv vs m k fr m2 (r, ct, j, e, body, xs, oa, ty, ru, at, ek, eb, ea, sl, wa, dd, dg, dt) =
+  (j, (open_type_of fv vs m).0, ct, r.0, r.1, grind (at, ek, dt), grind (ru, wa, dd, dg, dt))
 
 pub gives-s_apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Gives Entered (s_apply bs dl fv vs)
-gives-s_apply bs dl fv vs m = post-enter (s_apply bs dl fv vs m) (λ k fr m2 h.
-  (apply_j fv vs m, (apply_type_of fv vs m).0, apply_ct fv vs m, apply-entry bs dl fv vs m k fr m2 h, apply-found bs dl fv vs m k fr m2 h))
+gives-s_apply bs dl fv vs m = post-enter (s_apply bs dl fv vs m) (λ k fr m2 h. elim (dec_opt (apply_type_of fv vs m).1) [
+  | inl t ↦ let c = closed-call bs dl fv vs m k fr m2 t.0 h t.1 in inl (apply_j fv vs m, (apply_type_of fv vs m).0, apply_ct fv vs m, c.2, c.3)
+  | inr n ↦ inr (open-looked bs fv vs (apply_m fv vs m) k fr m2 (apply-open bs dl fv vs m k fr m2 h n))
+])
+
+-- ---- Either way: the call's type and its entry
+
+-- The store that the call's type is looked up in, which is the one it leaves, and the type.
+abbrev pub entered_from : Value → List Value → Machine → List Node
+entered_from fv vs m = elim (apply_type_of fv vs m).1 [ | some ct ↦ pr.Defs.store (defs_of (Machine.process m)) | none ↦ (apply_type_of fv vs m).0 ]
+
+abbrev pub entered_type : Value → List Value → Machine → List Node × Option ℕ
+entered_type fv vs m = lookup_tuple (entered_from fv vs m) (of_list (fv ∷ vs))
+
+abbrev pub open_j : Value → List Value → Machine → ℕ
+open_j fv vs m = elim (open_at fv vs) [
+  | none ↦ 0
+  | some r ↦ elim (open_type_of fv vs m).1 [
+      | none ↦ 0
+      | some ct ↦ elim (dp.dispatch_open (open_type_of fv vs m).0 (pr.Defs.decls (defs_of (Machine.process m))) (pr.Defs.g (defs_of (Machine.process m)))
+          (pr.Defs.table (defs_of (Machine.process m))) (frame_at m) r.0 r.1 ct) [ | some x ↦ elim x [ | Runs j ↦ j | NoMethod ↦ 0 | Ambiguous a ↦ 0 | GaveUp ↦ 0 ] | none ↦ 0 ]
+    ]
+]
+
+abbrev pub entered_j : Value → List Value → Machine → ℕ
+entered_j fv vs m = elim (apply_type_of fv vs m).1 [ | some ct ↦ apply_j fv vs m | none ↦ open_j fv vs (apply_m fv vs m) ]
+
+-- A call that has a type was not refused as an open one, so the type is that of the callee and the arguments.
+pub call-typed : (ds : List Decl) (g : List gstore-GNode) (tb : List Entry) (s : List Node) (fv : Value) (vs : List Value) (ct : ℕ)
+    → (dispatch_type ds g tb s fv vs).1 ≡ some ct → dispatch_type ds g tb s fv vs ≡ lookup_tuple s (of_list (fv ∷ vs))
+unfolding Rattle.eval.specs.Construct.dispatch_type Rattle.eval.specs.Construct.call_type
+call-typed ds g tb s fv vs ct h = grind (h)
+
+open-typed : (s : List Node) (fv : Value) (vs : List Value) → call_type s fv vs ≡ lookup_tuple s (of_list (fv ∷ vs))
+unfolding Rattle.eval.specs.Construct.call_type
+open-typed s fv vs = refl
+
+-- What a call that enters had, either way: its type `ct`; a well-formed store; an entry `e`, whose body it is; and
+-- where that entry's signature is a closed type, the call's type is below it; the first slots of a body that isn't a
+-- vararg's.
+abbrev pub EnterFacts : Option (List Code) → Value → List Value → Machine → ℕ → Frame → Type 0
+EnterFacts bs fv vs m k fr = (ct : ℕ) × (e : Entry) × ((entered_type fv vs m).1 ≡ some ct) × (ss.wf_from (entered_type fv vs m).0 zero ≡ true)
+  × (get_elem? (pr.Defs.table (defs_of (Machine.process m))) (entered_j fv vs m) ≡ some e) × (k ≡ suc (Entry.method e))
+  × ((h : ℕ) → Entry.sig e ≡ ty_a h → is_sub (entered_type fv vs m).0 (pr.Defs.decls (defs_of (Machine.process m))) ct h ≡ true)
+  × ((body : Code) → get_elem? (prog_bodies bs) (Entry.method e) ≡ some body → co.isva body ≡ false → Frame.slots fr ≡ Frame.slots (entry_frame k body (fv ∷ vs) (frame_at m)))
+
+-- **Every call that enters has them.**
+pub entered-call : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (k : ℕ) (fr : Frame) (m2 : Machine)
+    → s_apply bs dl fv vs m ≡ (done (enter k fr), m2)
+    → EnterFacts bs fv vs m k fr
+entered-call bs dl fv vs m k fr m2 run = elim (dec_opt (apply_type_of fv vs m).1) [
+  | inl t ↦ closed t.0 t.1 (closed-call bs dl fv vs m k fr m2 t.0 run t.1)
+  | inr n ↦ opened n (apply-open bs dl fv vs m k fr m2 run n)
+]
+  where
+    D : pr.Defs
+    D = defs_of (Machine.process m)
+    closed : (ct : ℕ) → (apply_type_of fv vs m).1 ≡ some ct → ClosedCall bs fv vs m k fr m2 → EnterFacts bs fv vs m k fr
+    closed ct t (wf, ru, eb, fo) = elim (dec_opt (get_elem? (pr.Defs.table D) (apply_j fv vs m))) [
+      | inr n ↦ absurd (grind (run, t, ru, n))
+      | inl x ↦ (ct, x.0, grind (ty, t), grind (ty, wf), grind (t, x.1), grind (run, t, ru, x.1),
+          λ h sg. rw (sym ty) (subst (λ c. is_sub (apply_type_of fv vs m).0 (pr.Defs.decls D) c h ≡ true) cc1
+            (runs-below (apply_type_of fv vs m).0 (pr.Defs.decls D) (pr.Defs.g D) (pr.Defs.table D) (frame_at m) (apply_ct fv vs m) (apply_j fv vs m) h x.0 ru x.1 sg)),
+          λ body b nv. grind (run, t, ru, x.1, b, nv))
+    ]
+      where
+        cc1 : apply_ct fv vs m ≡ ct
+        cc1 = grind (t)
+        ty : apply_type_of fv vs m ≡ entered_type fv vs m
+        ty = call-typed (pr.Defs.decls D) (pr.Defs.g D) (pr.Defs.table D) (pr.Defs.store D) fv vs ct t
+          ∙ ap (λ o. lookup_tuple (elim o [ | some c ↦ pr.Defs.store D | none ↦ (apply_type_of fv vs m).0 ]) (of_list (fv ∷ vs))) (sym t)
+    opened : (apply_type_of fv vs m).1 ≡ none → OpenCall bs fv vs (apply_m fv vs m) k fr m2 → EnterFacts bs fv vs m k fr
+    opened n (r, ct, j, e, body, xs, oa, ty, ru, at, ek, eb, ea, sl, wa, dd, dg, dt) =
+      (ct, e, grind (same, ty), grind (same, open-formed (open_type_of fv vs (apply_m fv vs m)).0 (pr.Defs.decls D) (pr.Defs.g D) (pr.Defs.table D) (frame_at m) r.0 r.1 ct j ru), grind (n, oa, ty, ru, at), ek,
+        λ h sg. rw (sym same) (open-below (open_type_of fv vs (apply_m fv vs m)).0 (pr.Defs.decls D) (pr.Defs.g D) (pr.Defs.table D) (frame_at m) r.0 r.1 ct j h e ru at sg),
+        λ bd b nv. grind (sl, eb, b, ea, nv))
+      where
+        same : open_type_of fv vs (apply_m fv vs m) ≡ entered_type fv vs m
+        same = open-typed (apply_type_of fv vs m).0 fv vs
+          ∙ ap (λ o. lookup_tuple (elim o [ | some c ↦ pr.Defs.store D | none ↦ (apply_type_of fv vs m).0 ]) (of_list (fv ∷ vs))) (sym n)
 
 -- ---- Every call that may reach it
 
