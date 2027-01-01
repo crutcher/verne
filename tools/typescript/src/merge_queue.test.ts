@@ -113,6 +113,24 @@ test("a removed Rattle name that a contract names as spec.NAME is not used (B112
   expect(removedButUsed(run, work, "origin/main").map(f => f.detail)).toEqual(["`s_run_with`: t.rt:1:fn t() -> u64 { s_run_with(1) }"]);
 });
 
+test("a removed Rattle name that a contract names through a ghost alias is not used (#4510's tell_all)", () => {
+  const { work, commit } = fixture();
+  const use = "ghost { use M.specs.Binding as bd };\nfn run(n: u64) -> u64\n    ensures { result ≡ bd.tell_all n }\n{ n }\n";
+  commit("r.rt", "fn tell_all(n: u64) -> u64 { n }\n", "define");
+  commit("e.rt", use, "a contract with the AnTT name");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("r.rt", "fn other(n: u64) -> u64 { n }\n", "a layer removes the Rattle one");
+  expect(removedButUsed(run, work, "origin/main")).toEqual([]);
+  // the same spelling where the file has no such alias, and a bare call, still count
+  commit("n.rt", "fn n(bd: B) -> u64 { bd.tell_all(1) }\n", "no alias");
+  commit("t.rt", "fn t() -> u64 { tell_all(1) }\n", "a real use");
+  expect(removedButUsed(run, work, "origin/main").map(f => f.detail)).toEqual([
+    "`tell_all`: n.rt:1:fn n(bd: B) -> u64 { bd.tell_all(1) }",
+    "`tell_all`: t.rt:1:fn t() -> u64 { tell_all(1) }",
+  ]);
+});
+
 test("a removed name that is another module's constructor is not used (B57's foreign)", () => {
   const { work, commit } = fixture();
   commit("e.antt", "pub foreign : ℕ → Bool\nforeign n = true\n", "define");
