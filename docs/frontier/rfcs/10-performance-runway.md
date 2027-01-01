@@ -1,231 +1,216 @@
-# RFC 10: A performance runway that keeps the contracts
+# RFC 10: When fast code may replace a stretch of a run
 
-> **Verdict: pending review.** Brief: [../reviews/10-performance-runway.md](../reviews/10-performance-runway.md).
+> **Adopted by the maintainer on 2026-12-27.** From now on fast code may replace a stretch of a run only by its proved
+> result, and host code comes back only as a proved row behind `Base`'s source. Third version, against `main` at
+> `e287c9f27`, revised after the maintainer's answer of 2026-12-30: the contract, where fast code enters, what a row
+> can't skip and the second route are as of `4d69d33fc`, the lemma, the binary's evaluator and the state of the passes
+> as of `4e9264474`. It replaces [the second][v2] and [the first][v1]. Tracking issue: #2907.
 
-*Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
-`crates/verne/`; line numbers at `7f00e9a`. Rattle paths are in the pinned Rattle checkout
-(`rattle/` in the Rattle checkout, commit `3237c14`). Research behind it: the perf report (all of
-it) and the base report's load measurements (§2.4), in `docs/frontier/research/`.*
+*Julia in the trials means 1.14.0-rc1. The reference today is rc2. **Proved**: accepted by AnTT (the proof checker) or
+Rattle (the language that Verne is written in), without holes. **Ran**: compared or measured. The **machine** is the
+evaluator that keeps waiting calls as data. A **turn** of it runs one statement of the intermediate code or serves one
+request to the host. The **trace** lists the events since the last pause, such as a write. A **binding** is the host's
+code that hears them and answers what the run asks. An **exchange** is a question with its reply, or an event with the
+answer to it.*
 
-## Context
+## What this decides
 
-Verne is Julia 1.14's core, written in Rattle (a verified language that looks like Rust), with specs and
-proofs in AnTT (a type theory that looks like Agda). Today it runs a tree-walking evaluator over a
-`CodeInfo`-like IR (`eval/src/eval_ir.rt`), proved equal to its spec (`eval/specs/EvalIr.antt`). SPEC lists
-"speed that competes with Julia's compiled code" as a non-goal and "room for a JIT" as a horizon goal (#101).
-The performance milestone is **T4** (#243), with benchmarks against Julia (#121), a leaf dispatch cache
-(#352) and an `invoke` seam for a later backend (#353).
+Where fast code may enter, what it must prove, and when it comes: [four decisions](#decisions).
 
-Milestones involved (`docs/SPEC.md:244-256`): **M7** functions and dispatch (landing now, #740), **M8**
-heap and arrays (#27), **M9** parametric types (#28), **M10** exceptions (#29), **M11** the prelude in
-Julia (#30), and the horizon goal of loading upstream Base.
+Speed work waits until the language features are complete, a working rule that [ADR 0011][adr] records. So this RFC
+doesn't argue from speed. It says what a fast version owes the machine, so that one can be added or removed later
+without changing any answer.
 
-Code touched: `eval/src/eval.rt` (`base_name`, `read_global`), `types/src/type_of.rt` and
-`types/src/lib.rt` (builtin type lookup, `well_formed`), `dispatch/src/lib.rt`, `cli/src/lib.rt` (the
-fuel budget), and `cli/verne/BUILD.bazel` (how the binary is compiled).
+## The contract
 
-## Problem
+**A run with fast code makes the same exchanges with the binding, in the same order, and ends the same way.** That is
+what [an `Interaction`][relation] on `main` holds, and it is all that the outside sees (ADR 0010, case 0005). Where a
+run pauses belongs to the host, and isn't part of the contract. Fast code enters **after** ordinary dispatch has chosen
+a method and pushed its frame.
 
-Speed isn't the far-out problem. Three design choices are, because every later speedup depends on them:
+A fast version is a *row* in a table. Asked in a state, it does one of two things:
 
-1. **What the contracts observe.** If a spec fixes internals (how the store grows, how fuel is counted
-   per statement), a cache hit or a fused statement can't meet it, and every faster engine needs a new spec.
-2. **Where control state lives.** Calls recurse on Rattle's native stack, so no later engine can suspend,
-   inspect or resume a run (see RFC 02 below).
-3. **Whether Rattle can ever run generated code.** Rattle has no `asm!`, no `mmap` and one target, so a
-   native JIT isn't available to design around.
+- **Decline.** Nothing has changed. The interpreter takes one ordinary turn.
+- **Hit.** It gives a count `k` and a new state. Take it only if `k` fits the turns left. `k` is positive.
+  The state is the whole `State` after `k` ordinary turns, fuel, handlers and world included. Every turn
+  goes on, has no pending request before or after and leaves the trace empty.
 
-Meanwhile a cheap factor of several sits in plain sight, per-call costs grow with the size of the program
-(so a loaded Base would make each call about 100 µs), and ordinary programs already hit the fuel limit:
-any single loop of about 100,000 iterations stops with "out of fuel".
+[The lemma for #2917][lemma] is about [`s_listen_with`][listen], the *listener*. It takes up to `n` turns, and stops
+early when the run ends or after the first turn that leaves an event in the trace. With such rows it gives the same
+pause or result, the same state of the binding and the same backtrace as without. That is proved for every starting
+state, every number of turns and every binding, also when a write fails (row `eval.shortcut-listener`).
 
-## Evidence
+**This gives the contract for each stretch that the listener runs.** The binding may be any, so take one that
+[writes down every exchange][recorded]. The lemma says that its state is the same at the end, and so are the exchanges
+and their order. It says more than the contract asks, namely that the pauses are the same too.
 
-**Speed today.** Measured by the perf report on `bazel-bin/crates/verne/cli/verne/verne`, under
-`nice -n 19 taskset -c 16-31` on a loaded machine (load 6–12), mostly single runs, so ±20% or worse. Not
-re-measured for this draft.
+**For a whole run, which is what the binary makes, the contract itself is proved:** [`same-interaction`][whole] (row
+`eval.shortcut-run`), under any binding. What is still open is the code that asks for a row, step 2.
 
-| Program | Verne | Julia `--compile=min` | Compiled Julia, per unit |
-|---|---|---|---|
-| nested loops, 400 × 1000 | 2.42 s | 0.18 s | 0.75 ns per iteration (Verne 6.0 µs) |
-| collatz summed to 30,000 | 18.6 s | 1.96 s | 0.71 ns per step (Verne 6.6 µs) |
-| fib(25) | 0.95 s | 0.08 s | 1.7 ns per call (Verne 3.9 µs) |
+One trap: the [listener in Rattle][pause] also counts events that were already waiting when it was entered. A single one
+makes it pause after the first turn.
 
-- Verne is about 10–20× behind Julia's own interpreter mode and 2,400–9,000× behind compiled Julia. It
-  runs about 2–3 million IR statements per second (estimated from Julia's `code_lowered` statement
-  counts, not Verne's IR). Loops scale linearly: collatz from 10,000 to 30,000 is 3.37× the steps and 3.33×
-  the time. *Perf report.*
-- The base report measured a 50,000-iteration `while` loop over two globals at 0.23 s (about 4.6 µs per
-  iteration). *Base report.*
+### What a fast version owes to the call that it replaces
 
-**Where the time goes.** `perf` is blocked on this machine (`perf_event_paranoid = 4`), so the perf report
-sampled with `gdb` (`research/probes/perf/samp.sh`, `agg.py`; samples kept in `research/probes/perf/out/`).
-The collatz run gave 94 samples, so shares are approximate.
+A row is made for one method and some kinds of argument (*specialization*). It takes for granted what the interpreter
+would look up. So it has a *guard*, a test at run time:
 
-- **About 77% of samples are in builtin-name lookup** (`eval::eval::base_name`, inclusive; `types::builtin`
-  46% self, `types::type_of::named` 14% self). *Perf report.*
-- The path for `n % 2`: `read_global` scans Main's globals linearly, finds nothing, and calls `base_name`
-  (`eval/src/eval.rt:134`). `base_name` asks `type_value` (`eval.rt:143`) *before* `op_of` (`eval.rt:146`).
-  *Rechecked.* `type_value` reaches `named` (`types/src/type_of.rt:140`), which loops over the 35 builtin
-  declarations (`types/src/builtins.rt:11`, `COUNT = 35`), and `builtin(i)` (`types/src/lib.rt:150`) builds
-  each one's `Decl`, allocating its name. *Rechecked.* Then `run_builtin` calls `op_of`, a chain of byte
-  comparisons, up to three times (`eval/src/reflect.rt:105`, `eval/src/builtins.rt:1724-1738`). *Perf
-  report; the call sites are where it says.*
-- **The workaround measured 4×.** Binding `P = +; L = <; R = %; T = *` as Main globals in the Julia program,
-  so `read_global` finds them first, took the nested benchmark from 2.41–2.52 s to 0.59–0.62 s (three runs
-  each). *Perf report.*
-
-**Per-call cost grows with program size.** *Perf report.*
-
-| Probe | Result | Reading |
-|---|---|---|
-| 20,000 calls with 2 / 200 / 1,000 / 2,000 unrelated `struct` declarations | 0.11 / 0.32 / 1.12 / 2.17 s | about 50 ns per declared type per call |
-| 10,000 calls to a function with 1 / 9 / 27 methods | 0.05 / 0.08 / 0.12 s | about 270 ns per method per call |
-| 10,000 reads of the last of 100 / 1,600 / 6,400 globals | 0.05 / 0.18 / 0.90 s | linear scan |
-
-- The per-type cost: `apply` (`eval/src/eval_ir.rt:519`) interns the call's tuple type by linear search
-  and reruns `well_formed` over the whole store (`types/src/lib.rt:227`) on every call. The spec's `apply`
-  tests `wf_from` too (`eval/specs/EvalIr.antt:215`). *Rechecked (definitions); the per-call link is from
-  the perf report.*
-- The per-method cost: `dispatch` (`dispatch/src/lib.rt:142`) scans one table shared by all functions,
-  running `is_subtype_fast` on each entry. *Perf report.*
-- A loaded Base has thousands of types and hundreds of methods per generic function (`Core.kwcall` has
-  1,206, `iterate` 288, `show` 258; base report), so a call would cost on the order of 100 µs
-  (extrapolated, perf report).
-
-**The fuel limit.**
-
-- `FUEL = 1000000` per top-level statement (`cli/src/lib.rt:35`; the spec's `fuel`, `cli/specs/Lib.antt:74-75`).
-  *Rechecked.* A callee starts with the caller's remainder, so total work is unbounded (`fib` runs) but any
-  single loop is capped.
-- `while i < 100000` in one function, and `for i in 1:200000` at top level, end with "verne ran out of
-  fuel". *Perf and base reports.*
-- #664's text says each call runs with `spec.call_fuel = 2³²`. *Rechecked (issue text).* The code no
-  longer does that: `runner` gives a method body "the caller's left (#664)" (`eval/specs/EvalIr.antt:496-497`).
-  #664 also asks for one budget shared by the whole run; with today's 1,000,000, that would stop *any*
-  program after about half a second of work.
-
-**The binary and the platform.**
-
-- `cli/verne/BUILD.bazel` declares `rattle_binary(name = "verne", ...)` with no `o3`. *Rechecked.* Rattle's
-  rules say "a binary gets a dev build, or with `o3 = True` the fastest code" (`rattle/bazel/rules.bzl:12`).
-  *Rechecked.* So the proved binary is probably compiled at dev level; no build log was read.
-- Rattle supports one target, `x86_64-linux` (`rattle/docs/REFERENCE.md:44`), has no `asm!` or `core::arch`
-  (`REFERENCE.md:520`), and no `mmap` or `mprotect` in `os::linux` (`REFERENCE.md:521`). *Rechecked.* No
-  Wasm target is mentioned (perf report, grep).
-- `Value` is a tree with no sharing: every slot or SSA read clones it, and reading an 800-tuple costs about
-  11 ns per element. *Perf report.*
-
-## Proposal
-
-A staged roadmap, where each stage keeps the contracts and has a measurement that justifies it.
-
-### The roadmap
-
-| Stage | Work | Gate | Proof burden |
-|---|---|---|---|
-| 0 | `o3 = True`; recognise builtins before type names, without building `Decl`s; `op_of` once per call; raise the CLI budget; commit a benchmark set | Done: 77% of samples, 4× by workaround | Very small: disjoint-names lemma |
-| 1 | No per-call cost that grows with program size: `well_formed` carried as an invariant, indexed globals and interning, per-function method tables | The per-type and per-method probes go flat | Index invariants under the list model |
-| 2 | Observation relation (RFC 03), explicit frame stack (RFC 02), shared value payloads | M8 starts; allocation and cloning dominate the profile | Real work, no behaviour change |
-| 3 | A resolved ("linked") IR and a tight evaluator; call-site and leaf caches (#352, #353) | Dispatch and name resolution still above about 25% after stages 0–1 | A new form and a simulation proof |
-| 4 | Inference for the scalar subset; per-signature unboxed register code, run by a second proved evaluator | Tag checks and boxing dominate the scalar kernels | Inference soundness and refinement; research-sized |
-| 5 | Machine code or Wasm | Stage 4 measured and not enough, **and** Rattle can execute or target it | SafeJIT / CoreJIT scale |
-
-Which fixes keep the contract (perf report):
-
-| Fix | Contract change? |
+| Taken for granted | The guard compares |
 |---|---|
-| `o3 = True` | None: Rattle's backends share one theorem |
-| Builtins before type names, or a byte scan over the name table without building `Decl`s | Same contract; a lemma that the names are disjoint, or that the new scan equals `named_from` |
-| `op_of` once per call | None |
-| `WellFormed store` as an invariant instead of a recheck | Prove the spec's `wf_from` test always true and keep it, or drop it |
-| Index globals and interning by hash | Same contracts over the list model, plus an index invariant (whether Rattle's `HashMap` has usable contracts is unverified) |
-| Per-function method tables, leaf cache (#352) | A cache proved equal to search, but see the first rule below |
-| Resolved IR | A new spec for the form and a simulation proof against `CodeInfo` |
-| Unboxed or typed code | New specs: slot types, and a refinement theorem |
+| the code | the running body and its statement |
+| the kinds of the arguments | the values in the frame |
+| what a name in `Main` means | the outcome of [`read_global`][read] in the right world, including a throw |
+| the method that an inner call gets | what dispatch chooses now, in the frame's world, and that the call isn't refused because `Base` may have a better method that Verne lacks (R1584, RFC 04) |
+| that nothing interrupts | turns and fuel left, no request, an empty trace including saved events |
 
-### Rules to keep the later stages possible
+The row also owes what the skipped turns leave behind. [Dispatch installs the store it gets from forming the call
+type][store], so a row that skips an inner call must leave that store too. The state after a hit is exactly the
+interpreter's, with the same numbers for worlds and objects. That is stricter than [what `main` asks of two different
+runs][alike], whose worlds may have other numbers if their order is the same (#3540).
 
-- **Contracts observe behaviour, not internals.** Today `spec.apply` interns the call tuple into the
-  returned store, and fuel counts statements. A cache hit that skips interning, or code that fuses
-  statements, isn't equal to the spec. Use RFC 03's observation relation for engines below the spec, or
-  dispatch on a list of argument types. Charge fuel at back-edges and calls only.
-- **Split the budgets.** The CLI passes a practically unbounded one (2^62); conformance and fuzzing pass
-  small ones. Prove fuel monotonicity (#346) so theorems read "for all sufficient fuel".
-- **The IR stays `CodeInfo`-shaped.** Derived forms are produced from it and never replace it. One
-  `invoke` point for calls (#353).
-- **Don't design around a native JIT.** Keep the seam as "another evaluator of a lower form", and ask the
-  Rattle project whether a Wasm target or an "execute code meeting this x86 spec" primitive is planned.
-  Stages 4–5 can also be *ahead of time*: emit specialised code, compile it with Rattle's verified
-  backend, and link the interpreter in for `eval` and uncovered methods.
-- **Julia's world age helps.** A frame runs in a fixed world, so compiled code valid for that world stays
-  valid while the frame runs, even across redefinition. A Julia compiler in this style needs invalidation
-  *between* entries, not deoptimization *inside* a frame, so CoreJIT's hardest machinery isn't needed
-  unless Verne speculates. Check this against binding partitions (`docs/design/world-age.md`) before
-  relying on it.
+**A guard compares the numbers of worlds by their order only:** which is older, or that two are the same. [The numbers
+themselves mean nothing][rename] (ADR 0010, case 0008). So no row holds a number or uses the distance between two.
 
-### Frontier notes
+**Names are a trap.** The [hand rows][guard] check that `Main` has no binding of its own for `+`, and for `<` and `-`
+in the loop. The [table][nine] checks all nine operators, even unused ones. Since #2846 `Main` also [sees names
+through `using`][seen]. Such a guard would hit even where reading `+` throws. Step 3 needs the guard on the value, as
+in the table above.
 
-- **No mechanized proof of a first-Futamura-projection compiler** (specialising a verified interpreter
-  into a verified compiler) turned up in a few searches. weval (PLDI 2025, arXiv 2411.10559) does it
-  unverified: 2.17× on SpiderMonkey, 1.84× on Lua. The practical form is a specialiser proved once to
-  refine the interpreter, or translation validation per output.
-- **SafeJIT** (arXiv 2611.28436, November 2026, abstract only): a JavaScript engine with a baseline JIT,
-  inline caches and mark-and-sweep GC, proved in Lean 4 to *never crash*. That is evidence that
-  machine-level JIT proofs are now affordable, short of functional correctness.
-- **What to compile first** (stage 4): method bodies whose slots and SSA values can all be typed `Int64`,
-  `Float64` or `Bool` from the dispatch signature, calling builtins only, or callees that dispatch on
-  inferred types resolves to one method. It needs a result-type table for builtins, a small forward
-  dataflow with a soundness lemma, and a typed register form refined against `run_from`.
+What a row leaves to the interpreter:
+
+- **Output, requests, the end of the program.** The row stops before them.
+- **Allocations and a pointer's integer.** Both [ask the binding][asks]: every new mutable object (#2881, [case
+  0004][alloc]), and every cast between a pointer and an integer that isn't zero (#3380, [case 0007][pointer]). So no
+  row can skip a stretch that allocates such an object or makes such a cast. A loop that does so on every trip is cut
+  into pieces between its requests. That rules out most of `Base`'s real loops in the maintainer's judgement. We haven't
+  counted them.
+- **New definitions.** At first, any new method or type switches off a row that skips an inner call. Keeping it needs a
+  proof that old answers still hold (#1553). For one call we have [such a proof][redefine], in our research definition.
+- **`try`** (#2091). The first rows leave it to the interpreter. The [lemma][caught] already allows a throw that is
+  caught inside a stretch without an event. The state then has the handler's world, the handler closed and the
+  exception kept. A throw that nobody catches, or a refusal, ends the run, so a row can't skip it.
+
+## What is proved, tried and planned
+
+| Piece | Status | Limits |
+|---|---|---|
+| The lemma for #2917, including a catch | proved on `main`, for [the listener][lemma] and for [a whole run][whole] | it doesn't say that a row ever hits, and no code asks for one yet |
+| A hook in the listener and two rows by hand, `x + 1` and a sum loop | [proved][hook], on a branch | guards on `Main` only; one way to write the loop |
+| A table filled at run time. On first use, a method's statements become simple instructions, which one *follower* runs | [proved][table], on a branch | [the decoder][decoder] accepts operator reads, binary calls, slot operations, branches and jumps up to the first `return`. The follower handles `Int64` arithmetic |
+| Rows from the definition itself (*melting*): a script runs `move` on a method ahead of time and leaves a graph of blocks; a proved checker accepts or refuses it | [proved][main] for `EvalIr` at `df4811234`: with an accepted graph, the listener's answer is the same | three small graphs fit states of real runs (ran). The guard is a definition in AnTT, not a program. That the checker saw the theorem's graph is trusted |
+| The same for our research definition, which doesn't ship (#2239) | the proved checker accepts [25 of 30][proved] methods drawn by lot; [eight others][rattlefn] are proved Rattle functions. Ran: [programs with the eight][run], the same at 25,382 stops | how far a graph gets is counted, not proved. The eight know only numbers |
+| In Verne: the guard on the value in Rattle, rows from the definition, rows that call methods or write to memory | planned | |
+
+**Speed.** All of this ran on a busy machine with the research definition, and none of it is about `verne`:
+
+| Melted code | Time | Julia |
+|---|---|---|
+| [A sum over a million trips][sink], not proved | 262 µs | `-O1` 340 µs, `-O2` some 2 ns |
+| [One short call][base], 13 functions, not proved | 94 to 501 ns | `-O2` 1.8 to 3.2 ns |
+| [A program that calls a sum 24 times][run], proved functions | 2.45 s, without them 3.29 s | `-O2` 0.12 µs |
+
+Declining costs time too. Step 2 must show how much.
+
+## The way into `main`
+
+Each step is its own pull request. Steps 4 and 5 are two ways to fill one table.
+
+| Step | What you'd read | Check |
+|---|---|---|
+| **1. The lemma,** #2917, on `main` | [`Shortcut.antt`][lemma], and [`ShortcutRun.antt`][whole] for a whole run; no executable change | same exchanges, ending and backtrace, also for a run that catches |
+| **2. The hook, with an empty table** | in the trial [some 20 lines][hookrt] in `eval_ir.rt`, and their proof, for the listener; now also for `s_run_to` | the contracts of `s_run_to` and `s_listen_with` stay word for word, and the cost of asking is shown |
+| **3. Two rows by hand,** with the guard on the value | in the trial [211 lines of Rattle][rows], 97 of specs, 296 of proof | they decline after a `using` that changes `+`, and each has a test that fails when the table is empty |
+| **4. The table filled at run time** | in [the trial][table] 1,199 lines across `decode`, `registers`, `rows` and their specs and proofs including `Paths` | a second person has read it, and it passes step 3's tests |
+| **5. Rows from the definition** | size unknown | a new row needs no proof by hand, and fits a state of a real run |
+
+- **Reach.** The machine has two loops that take turns. The binary goes [through][root] [`s_run_to`][run-to], which acts
+  on the reply to each write, runs a top-level statement to its end and counts no turns. A host that wants to stop in
+  between uses the [listener][pause]. Both take each turn by [the same function][turn]. So a row is asked in both loops,
+  before an ordinary turn. The binary runs [the machine by default][session], and the recursion with `--recursion`. The
+  recursion takes no turns, so it has no rows.
+- **The lemma for `s_run_to`.** Its contract speaks of `s_run_with`, the run to the end. [`run_by-agrees`][runby] says
+  that this run ends with the same result, machine and state of the binding if it takes rows (row
+  `eval.shortcut-run-state`), and `run_trace_by-agrees` that the backtrace is the same. For step 2 it is left to show
+  that the loop in Rattle takes rows as these lemmas say.
+- **Upkeep.** Recheck rows when `State` or `move` changes. [`Code` already uses `XCode`][xcode] (#2413). Since #3538
+  `main` declares a global [ahead of its store][place] (RFC 07), and a guard on a global moves with it.
+
+## The other route: rewriting the code
+
+Verne's code itself can be rewritten, in `XCode`, the form that the evaluators run (#1695, #1711). [#3687][eplan] plans
+this in steps: facts about the code are proved, such as "never throws", they travel through calls, and a pass that needs
+a fact may use it. The first passes drop a `try` around code that can't throw (#3916), drop dead statements (#3917) and
+work out constant calls (#3919). `main` has the first facts, such as "never throws" and "writes to nothing old", proved also
+through calls (#3911), and a place in `XCode` that keeps them (#4274). No pass that changes code is built yet.
+
+| | Rows | Rewrites in `XCode` |
+|---|---|---|
+| **What must be proved** | that the state after a hit is exactly the interpreter's. One lemma for each loop serves every row | the facts that a pass uses, and that the pass keeps what the outside sees. The [relation for passes][passrel] is on `main` (#3908) |
+| **An allocation** | stops every row | a dead one can go: that relation allows it, and one such program is proved. `Equivalent` still counts every allocation |
+| **What it saves** | the interpreter's work in a silent stretch | statements, calls and `try`s. The interpreter still runs what is left |
+| **Where it helps** | on the machine | on both evaluators of the IR |
+| **Definitions that change** | the guard looks at run time | a fact names what its proof read, and is dropped when that changes |
+
+They don't exclude each other, since a row can also stand for code that a pass has rewritten. Both take for granted
+which method a call gets. **Which of the two becomes the main route isn't decided.** What will tell is how much of real
+loops is silent, and how many calls get a proved fact.
 
 ## Alternatives
 
-- **Do nothing until T4.** Cheap now, but the contracts keep fixing internals as M8–M10 land, and each
-  later speedup then needs a new spec. The rules above cost nothing to adopt now.
-- **Speed up the code under today's contracts only** (stages 0–1). Gets the factor of several, then stops:
-  caches and fused statements can't meet a spec that fixes store growth and per-statement fuel.
-- **Design for a native JIT now.** Rattle can't execute generated code or target anything but x86-64
-  Linux, so it would be designing against a facility that doesn't exist.
-- **Truffle/Graal-style partial evaluation, or RPython meta-tracing.** The production routes, but neither
-  is verified, and neither fits Rattle.
+- **A faster interpreter,** which [resolves names before a loop runs][speed]. It helps every program, and may leave
+  little for rows to do.
 
-## Experiment
+## Decisions
 
-Under one session, with a build of `verne` (under the common build rules: `nice -n 19 taskset -c 16-31`,
-then `bazel shutdown`).
+1. **#2917's lemma belongs in `eval`, as step 1.** It is the contract that every fast version must meet. It is
+   on `main`, so the hook is next.
+2. **Steps 2 and 3 wait in float until the language features are complete.** That is ADR 0011's working rule, and
+   nothing else waits for them.
+3. **Fast code enters after dispatch, in place of turns of the machine: in `s_run_to`, which the binary runs, and in the
+   listener.** So it never chooses a method itself. If Verne refuses the call, it doesn't run at all. And one lemma for
+   each of the two loops serves every row.
+4. **Where a stand-in gives way to `Base`'s source (#2065, #2944), host code comes back only as a proved row behind
+   it.** Its guard covers what the source calls, such as `==` for `!=` on two `Int64`.
 
-1. Build the binary twice, with and without `o3 = True`, and once with `base_name` reordered (builtins
-   before type names) in an `_unproved` target.
-2. Run the four kernels (nested loops, collatz, fib, the dispatch loop) on each, three runs each.
-3. Read the build actions to confirm what optimisation level the proved binary gets today.
-
-*Supports* stage 0 if `o3` and the reorder together give a factor of several without touching a contract.
-*Refutes* the claim that lookup dominates if the reorder gives much less than the 4× the Julia-side
-workaround showed. Either way the result replaces the forecasts above with measurements.
-
-## Decide by
-
-- **Stage 0: now.** Cost: a short stack of small PRs. It also fixes a user-visible failure (loops over
-  100,000 iterations).
-- **The rules: before M8's first layer**, where RFC 02 and RFC 03 are decided, since the observation
-  relation and the frame stack are stage 2.
-- **#664's restatement: now,** before anyone implements the single budget at 1,000,000.
-- **Stages 3–5: horizon.** The cost of deciding late is small, since the rules matter more than the speed.
-
-## Open questions
-
-- Is there a target? "Within 3× of `julia --compile=min`" is a reasonable first one.
-- Is a longer proof time for an `o3` binary acceptable in presubmit?
-- Should fuel stay visible in behaviour at all, or only in the theorems?
-
-## Related proposals
-
-- **RFC 02, the machine:** frames, roots, handlers and effects as data, before M8. Its explicit frame stack
-  is stage 2 here, and the precondition for any engine that suspends or resumes a run.
-- **RFC 03, a heap that never collects, behind state interfaces:** its observation relation (`agrees`) is
-  what a faster engine below the spec is proved against, instead of equality with the spec's internals.
-
-## Would become
-
-Stage 0 as a short stack under T4 (#243): `o3`, lookup order, the CLI budget, a `tests/bench/` set
-feeding #121. #664 restated. The observation rule folded into #352 and #353.
+[v1]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/frontier/rfcs/10-performance-runway.md
+[v2]: https://github.com/crutcher/verne/blob/e54186491/docs/frontier/rfcs/10-performance-runway.md
+[adr]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0011-plain-tree-evaluators/README.md?plain=1#L46
+[listen]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L2449-L2457
+[pause]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/eval_ir.rt#L4392-L4419
+[read]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L233-L234
+[store]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L495-L516
+[seen]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Modules.antt#L289-L315
+[caught]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Shortcut.antt#L226-L246
+[session]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/cli/src/session.rt#L1108-L1120
+[root]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/src/run.rt#L1892-L1912
+[run-to]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/eval_ir.rt#L4354-L4376
+[turn]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/eval_ir.rt#L4332-L4350
+[recorded]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Interaction.antt#L84-L99
+[alike]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Interaction.antt#L16-L20
+[rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md
+[asks]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1387-L1412
+[alloc]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0004-allocation.md
+[place]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Lower.antt#L1279-L1291
+[eplan]: https://github.com/crutcher/verne/issues/3687
+[passrel]: https://github.com/crutcher/verne/issues/3908
+[xcode]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Code.antt#L9
+[speed]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/design/speed.md?plain=1#L70
+[lemma]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/Shortcut.antt#L81-L196
+[whole]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/ShortcutRun.antt#L112-L120
+[runby]: https://github.com/crutcher/verne/blob/4e9264474/crates/verne/eval/lemmas/ShortcutRun.antt#L100-L110
+[guard]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/specs/Rows.antt#L63-L76
+[hook]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/proofs/Paths.antt#L231
+[hookrt]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/src/eval_ir.rt#L2594
+[rows]: https://github.com/crutcher/verne/blob/79e3ccb6c/crates/verne/eval/src/rows.rt
+[table]: https://github.com/crutcher/verne/blob/092aa2f50/crates/verne/eval/README.md?plain=1#L176
+[main]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-main/README.md
+[proved]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-proved/README.md
+[rattlefn]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-rattle/README.md
+[run]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-run/README.md
+[redefine]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/redefine/README.md
+[sink]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-sink/README.md
+[base]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-base/README.md
+[nine]: https://github.com/crutcher/verne/blob/092aa2f50/crates/verne/eval/src/rows.rt#L193-L201
+[decoder]: https://github.com/crutcher/verne/blob/092aa2f50/crates/verne/eval/src/decode.rt#L85-L118
+[pointer]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0007-pointer-model.md
+[relation]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Interaction.antt#L48-L60
