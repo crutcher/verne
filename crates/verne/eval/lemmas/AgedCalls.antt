@@ -1,0 +1,226 @@
+-- World age's run invariant kept by the evaluator's own runner (#3375, #2813): `AgedRun` has it of the machine, which keeps its
+-- callers in a list, and this has it of the recursion, which lowering's theorem speaks of (`Calls.callee_run`).
+--
+-- - `runner-ages`: a body's run, at every depth and fuel, leaves the store aged, at a version no older, and the frame's handle at most that.
+-- - `perform-ages`: so does a call performed by a caller with no frame, whichever of the three ways it is asked for (`ok-picked`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from native.Bool use leb, ltb, eqb
+from std.Bool use true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, unsupported, ok, thrown, exhausted, ref, refused
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS, bind
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Builtins as b
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use Version, newest, store_of
+from Rattle.eval.specs.Calls use Calls, Pick, by_name, of_value, by_kw, picked, chosen, choose, named, keyed, bare_kw, callee_run, answer_value, run_call, caller, perform, granted_to
+from Rattle.eval.specs.EvalIr use
+    Answers, Machine, Frame, Result, finished, out_of_fuel, Control, SControl, next, jump, returned, plain, s_call, s_ask, Asked, ask_call, ask_new, ask_world,
+    ask_resolve, ask_address, Called, ready, enter, asked, answered, deliver, took, body_at, with_frame, with_flight, returned_from, returning, run_called,
+    run_control, s_step, step_with, step_result, caught, catch_in, flown, told_m, trace_m, quiet_m, after_m, failure, runner, run_from_with, stmt_at, heap_end, alloc_of,
+    on_m, has_bodies, decl_of, s_builtin, s_fn, invoked, bare_m, ready_m, s_kw, kw_m, with_process
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Lemmas.Aged use keeps-throw, and-l, and-r, aged, frame_ok, frame-up, mok, Grow, Kept, Ok, any, kept-trans, kept-grow, kept-grow-of, grow-refl, catch-ok, keeps-cond
+from Rattle.eval.specs.Lemmas.AgedRun use called_ok, sctl_ok, told-ok, ok-s_step, ok-answered, ok-deliver, ok-s_builtin, ok-s_fn, ok-s_kw, ok-invoked, ok-stay, ok-bare, ok-ready
+
+-- From one machine to a third, by the one between.
+pub grow-trans : (m m1 m2 : Machine) → Grow m m1 ≡ true → Grow m1 m2 ≡ true → Grow m m2 ≡ true
+grow-trans m m1 m2 p q = kept-trans {X = Value} any m m1 (stop unsupported, m2) (and-r _ _ p) q
+
+mod _ {S : Type 0} (fa : Answers S) where
+
+  -- A state grown, whatever its binding's.
+  abbrev pub Ages : Machine × S → Machine × S → Type 0
+  Ages s t = mok s.0 ≡ true → Grow s.0 t.0 ≡ true
+
+  ages-refl : (s : Machine × S) → Ages s s
+  ages-refl s mk = grow-refl s.0 mk
+
+  ages-trans : (s t u : Machine × S) → Ages s t → Ages t u → Ages s u
+  ages-trans s t u p q mk = let x = p mk in grow-trans s.0 t.0 u.0 x (q (and-l _ _ x))
+
+  -- A throw caught, or passed on.
+  caught-ages : (i : ℕ) (x : Step Control × (Machine × S)) → Ages x.1 (caught i x).1
+  caught-ages i (done c, t) mk = grow-refl t.0 mk
+  caught-ages i (stop y, t) mk = kept-grow-of any t.0 (catch_in y i t.0).0 (catch_in y i t.0).1 (catch-ok y i t.0 mk)
+
+  mod _ (bs : Option (List Code)) where
+
+    abbrev Runs : Type 0
+    Runs = Code → Machine × S → Result × (Machine × S)
+
+    -- Runs that keep it.
+    abbrev pub Keeping : Runs → Type 0
+    Keeping r = (b : Code) (s : Machine × S) → Ages s (r b s).1
+
+    -- A caller takes its callee's end back: its own frame, which a newer version leaves in order.
+    back-ages : (fr : Frame) (s : Machine × S) (x : Result × (Machine × S)) → mok s.0 ≡ true → Grow (with_frame fr s.0) x.1.0 ≡ true
+        → Grow s.0 (returned_from x s).1.0 ≡ true
+    back-ages fr s (finished o, t) mk g =
+      let u = frame-up (Machine.frame s.0) (newest (Machine.process s.0)) (newest (Machine.process t.0)) (and-r _ _ mk) (and-r _ _ g) in grind (mk, g, u)
+    back-ages fr s (out_of_fuel, t) mk g =
+      let u = frame-up (Machine.frame s.0) (newest (Machine.process s.0)) (newest (Machine.process t.0)) (and-r _ _ mk) (and-r _ _ g) in grind (mk, g, u)
+
+    called-ages : (r : Runs) → Keeping r → (k : ℕ) (fr : Frame) (s : Machine × S) → mok s.0 ≡ true → frame_ok fr (newest (Machine.process s.0)) ≡ true
+        → Grow s.0 (run_called r bs (enter k fr) s).1.0 ≡ true
+    called-ages r R k fr s mk hf =
+      let t : Machine × S = (with_frame fr s.0, s.1) in
+      elim (body_at bs k) as (λ o. body_at bs k ≡ o → Grow s.0 (run_called r bs (enter k fr) s).1.0 ≡ true) [
+        | none ↦ λ e. rw (e) (grow-refl s.0 mk)
+        | some body ↦ λ e. rw (e) (back-ages fr s (r body t) mk (R body t (grind (mk, hf))))
+      ] refl
+
+    control-ages : (r : Runs) → Keeping r → (c : SControl) (s : Machine × S) → mok s.0 ≡ true → sctl_ok c s.0 ≡ true → Grow s.0 (run_control fa r bs c s).1.0 ≡ true
+    control-ages r R (plain c) s mk h = grow-refl s.0 mk
+    control-ages r R (s_ask q d) s mk h = kept-grow-of any s.0 (answered fa q d s).0 (answered fa q d s).1.0 (ok-answered fa q d s.0 s.1 mk)
+    control-ages r R (s_call k fr d) s mk h = given (run_called r bs (enter k fr) s) (called-ages r R k fr s mk h)
+      where
+        given : (x : Step Value × (Machine × S)) → Grow s.0 x.1.0 ≡ true → Grow s.0 (bind_step x (λ v. on_m (deliver d v))).1.0 ≡ true
+        given (done v, t) g = grow-trans s.0 t.0 (deliver d v t.0).1 g (kept-grow-of any t.0 (deliver d v t.0).0 (deliver d v t.0).1 (ok-deliver d v t.0 (and-l _ _ g)))
+        given (stop y, t) g = g
+
+    step-ages : (r : Runs) → Keeping r → (ci : Code) (i : ℕ) (st : XStmt) (s : Machine × S) → Ages s (caught i (step_with fa r bs ci i st s)).1
+    step-ages r R ci i st s =
+      let x = told_m fa (s_step bs ci i st) s in
+      let y = step_with fa r bs ci i st s in
+      let whole : Ages s y.1 = λ mk.
+        let T = told-ok fa (s_step bs ci i st) s.0 s.1 (ok-s_step bs ci i st) mk in
+        elim x.0 as (λ z. x.0 ≡ z → Kept sctl_ok s.0 (z, x.1.0) → Grow s.0 y.1.0 ≡ true) [
+          | done c ↦ λ e h. rw (e) (grow-trans s.0 x.1.0 (run_control fa r bs c x.1).1.0 (and-l _ _ h)
+              (control-ages r R c x.1 (and-l _ _ (and-l _ _ h)) (and-r _ _ h)))
+          | stop z ↦ λ e h. rw (e) h
+        ] refl T in
+      ages-trans s y.1 (caught i y).1 whole (caught-ages i y)
+
+    abbrev run : ℕ → ℕ → Code → ℕ → Machine × S → Result × (Machine × S)
+    run k f ci i s = run_from_with fa (runner fa bs k) bs ci f i s
+
+    abbrev onward : ℕ → ℕ → Code → ℕ → Step Control × (Machine × S) → Result × (Machine × S)
+    onward k f ci i x = bind_split step_result x (λ c t. elim c [
+      | next ↦ run k f ci (suc i) t
+      | jump l ↦ run k f ci l t
+      | returned v ↦ (finished (ok v), t)
+    ])
+
+    mod _ (k : ℕ) (D : (f : ℕ) → Keeping (runner fa bs k f)) where
+      on-ages : (ci : Code) (f : ℕ) → ((i : ℕ) (s : Machine × S) → Ages s (run k f ci i s).1) → (i : ℕ) (x : Step Control × (Machine × S))
+          → Ages x.1 (onward k f ci i x).1
+      on-ages ci f H i (done next, t) = H (suc i) t
+      on-ages ci f H i (done (jump l), t) = H l t
+      on-ages ci f H i (done (returned v), t) = ages-refl t
+      on-ages ci f H i (stop y, t) = ages-refl t
+
+      code-ages : (ci : Code) (f i : ℕ) (s : Machine × S) → Ages s (run k f ci i s).1
+      code-ages ci zero i s = ages-refl s
+      code-ages ci (suc f) i s =
+        elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → Ages s (run k (suc f) ci i s).1) [
+          | none ↦ λ e. rw (e) (λ mk. grind (mk))
+          | some st ↦ λ e.
+              let x = caught i (step_with fa (runner fa bs k f) bs ci i st s) in
+              rw (e) (ages-trans s x.1 (onward k f ci i x).1 (step-ages (runner fa bs k f) (D f) ci i st s) (on-ages ci f (code-ages ci f) i x))
+        ] refl
+
+    -- **A body's run keeps the invariant**, at every depth and fuel.
+    pub runner-ages : (k f : ℕ) → Keeping (runner fa bs k f)
+    unfolding runner
+    runner-ages zero f b s = ages-refl s
+    runner-ages (suc k) f b s = code-ages k (runner-ages k) b f 1 s
+
+-- ---- A call performed
+
+pub ok-choose : (bs : Option (List Code)) (fv : Value) (vs : List Value) → Ok called_ok (choose bs fv vs)
+ok-choose bs fv vs = elim (b.builtin_of fv) as (λ o. Ok called_ok (chosen bs fv vs o)) [
+  | some n ↦ keeps-cond called_ok (has_bodies bs) (s_builtin bs n vs) (invoked n vs) (ok-s_builtin bs n vs) (ok-invoked n vs)
+  | none ↦ keeps-cond called_ok (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)) (ok-s_fn bs (decl_of fv) fv vs)
+      (ok-ready (bare_m fv vs) (ok-bare fv vs))
+]
+
+pub ok-named : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Ok called_ok (named bs n vs)
+ok-named bs n vs = keeps-cond called_ok (has_bodies bs) (s_builtin bs n vs) (invoked n vs) (ok-s_builtin bs n vs) (ok-invoked n vs)
+
+ok-bare_kw : (vs : List Value) → Ok any (bare_kw vs)
+ok-bare_kw (x ∷ fv ∷ vs) = ok-stay (kw_m fv x vs) (λ m. refl)
+ok-bare_kw (x ∷ []) = keeps-throw {X = Value} any unsupported
+ok-bare_kw [] = keeps-throw {X = Value} any unsupported
+
+pub ok-keyed : (bs : Option (List Code)) (vs : List Value) → Ok called_ok (keyed bs vs)
+ok-keyed bs vs = keeps-cond called_ok (has_bodies bs) (s_kw bs vs) (ready_m (bare_kw vs)) (ok-s_kw bs vs) (ok-ready (bare_kw vs) (ok-bare_kw vs))
+
+-- A call as a program asks for one: its choice keeps the invariant, and the frame that it gives is in order.
+pub ok-picked : (bs : Option (List Code)) (x : Pick) → Ok called_ok (picked bs x)
+ok-picked bs (by_name n vs) = ok-named bs n vs
+ok-picked bs (of_value fv vs) = ok-choose bs fv vs
+ok-picked bs (by_kw vs) = ok-keyed bs vs
+
+mod _ {S : Type 0} (ca : Calls S) where
+  -- A choice's events told: as `told-ok` has it of a step's.
+  told-called : (k : MS Machine Called) (s : Machine × S) → Ok called_ok k → mok s.0 ≡ true
+      → Kept called_ok s.0 ((told_m (Calls.answers ca) k s).0, (told_m (Calls.answers ca) k s).1.0)
+  unfolding told_m
+  told-called k s hk h =
+    let fa = Calls.answers ca in
+    let q = quiet_m s.0 in
+    let r = k q in
+    let hq : Kept called_ok q r = hk q (grind (h)) in
+    let F = failure (bd.tell_all fa.1 s.1 (trace_m r.1)).0 in
+    let G = Kept called_ok s.0 ((told_m fa k s).0, (told_m fa k s).1.0) in
+    elim F as (λ x. F ≡ x → G) [
+      | none ↦ λ ef. elim r.0 as (λ z. r.0 ≡ z → G) [
+          | done c ↦ λ e. grind (ef, e, hq)
+          | stop y ↦ λ e. grind (ef, e, hq)
+        ] refl
+      | some y ↦ λ ef. elim r.0 as (λ z. r.0 ≡ z → G) [
+          | done c ↦ λ e. grind (ef, e, hq)
+          | stop y2 ↦ λ e. grind (ef, e, hq)
+        ] refl
+    ] refl
+
+  answer-ages : (q : Asked) (s : Machine × S) → Ages (Calls.answers ca) s (answer_value (Calls.answers ca) q s).1
+  answer-ages (ask_call q) s mk = grind (mk)
+  answer-ages (ask_new c) s mk =
+    let fa = Calls.answers ca in
+    let r = (fa.0 s.1 (fx.alloc (alloc_of c))) in
+    elim (ltb (heap_end s.0) (2 ^ 32)) as (λ o. Grow s.0 (cond {A = Step Value × (Machine × S)} o ((granted_to c r.0 s.0).0, ((granted_to c r.0 s.0).1, r.1)) (stop unsupported, s)).1.0 ≡ true) [
+      | true ↦ granted r.0
+      | false ↦ grow-refl s.0 mk
+    ]
+    where
+      granted : (r : fx.Reply) → Grow s.0 (granted_to c r s.0).1 ≡ true
+      granted (fx.granted h) = elim (eqb h (heap_end s.0)) as (λ o. Grow s.0 (cond {A = Step Value × Machine} o (done (ref (pr.Cell.decl c) h (pr.Cell.name c)), with_process (pr.alloc c (Machine.process s.0)) s.0) (stop (refused 4831), s.0)).1 ≡ true) [
+        | true ↦ grind (mk)
+        | false ↦ grow-refl s.0 mk
+      ]
+      granted fx.out_of_memory = grow-refl s.0 mk
+      granted other = grow-refl s.0 mk
+  answer-ages (ask_world v) s mk = grow-refl s.0 mk
+  answer-ages (ask_resolve k dn) s mk = grow-refl s.0 mk
+  answer-ages (ask_address sg c o) s mk = grow-refl s.0 mk
+
+  run_call-ages : (c : Called) (s : Machine × S) → mok s.0 ≡ true → called_ok c s.0 ≡ true → Grow s.0 (run_call ca c s).1.0 ≡ true
+  run_call-ages (ready v) s mk h = grow-refl s.0 mk
+  run_call-ages (asked q) s mk h = answer-ages q s mk
+  run_call-ages (enter k fr) s mk h =
+    called-ages (Calls.answers ca) (Calls.bodies ca) (callee_run ca)
+      (λ b t m. runner-ages (Calls.answers ca) (Calls.bodies ca) (Calls.levels ca) (Calls.fuel ca) b (with_flight [] t.0, t.1) m) k fr s mk h
+
+  -- **A call keeps the store aged**, at a version no older, whatever method takes it.
+  pub perform-ages : (pick : MS Machine Called) → Ok called_ok pick → (w : Version) (p : Process) (b : S)
+      → aged (store_of p) ≡ true → leb w (newest p) ≡ true
+      → (aged (store_of (Machine.process (perform ca pick w p b).1.0)) && leb (newest p) (newest (Machine.process (perform ca pick w p b).1.0))) ≡ true
+  perform-ages pick hk w p b ha hw =
+    let fa = Calls.answers ca in
+    let s : Machine × S = (caller w p, b) in
+    let mk : mok s.0 ≡ true = grind (ha, hw) in
+    let x = told_m fa pick s in
+    let g : Grow s.0 (perform ca pick w p b).1.0 ≡ true =
+      elim x.0 as (λ z. x.0 ≡ z → Kept called_ok s.0 (z, x.1.0) → Grow s.0 (perform ca pick w p b).1.0 ≡ true) [
+        | done c ↦ λ e h. rw (e) (grow-trans s.0 x.1.0 (run_call ca c x.1).1.0 (and-l _ _ h) (run_call-ages c x.1 (and-l _ _ (and-l _ _ h)) (and-r _ _ h)))
+        | stop y ↦ λ e h. rw (e) h
+      ] refl (told-called pick s hk mk) in
+    grind (g)

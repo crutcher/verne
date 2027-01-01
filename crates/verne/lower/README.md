@@ -419,13 +419,15 @@ literal on the left, `(; 1)`).
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
-A call of a global of Main or of a local (`call_r`, #656, #745) is `eval_ir`'s with no method bodies: the
+A call of a global of Main or of a local (`call_r`, #656, #745) is `eval_ir`'s: the
 callee's value first (`callee_r`: `read_global` at the state's version, `RState.at`, through the partition that covers it, #2877; Base's if Main doesn't bind the name or imports it, or
-`local_r`; its exception, before any argument), then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
-function, or a type that converts, is that builtin called by its name, and any other value isn't
-called (`unsupported`). The refinement proves it by `mcall-sim`, for any callee whose statement simulates
+`local_r`; its exception, before any argument), then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667). Every call, of a value, of a name (`invoke_r`) or with
+keywords (`kw_res`), is the machine's own, chosen and run to its end by one definition (`perform_r`, over eval's `perform`,
+#2813), with a program's method bodies or none. What a call gives with none is a theorem (`lemmas/BareCalls.antt`): a
+builtin's, `invoke-bare`; a value's, `value-bare`, a type's construction or `not_callable`; a keyword call's, `kw-bare`.
+Only the end of a call's fuel differs: with bodies it is `reval`'s own end of fuel (`flow_ran`). The refinement proves it by `mcall-sim`, for any callee whose statement simulates
 `callee_r` (`CalleeSim`: `global-callee`, and for a local `slot-any-node`): that statement and the arguments are one `cons_r` (`mrun-cons`, `cons-sim`), then `main-step`
-calls the value (`call-walks-value`, `call-walks-other`, and `invoke-sim` for a call by name).
+calls the value and `call-step` a name, both by `performed-sim`, which every call goes by.
 
 `reval` runs resolved code (`Res`) as a tree: the semantics that `lower`'s code refines, against which #336's
 refinement theorem is proved one pass at a time. Linearizing is proved against `reval`, and the front
@@ -468,9 +470,9 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 - **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, embedded as `XCode`, and run by `eval_ir` from a fresh frame in process `p`.
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
 - **Under any binding, `lower-hears` (#3710, #3844, #3852):** `fa : Answers S` is a binding, answering the asks of the foreign binding and the writes from a state of its own; `reval` runs over the same (`rv.reval (bodiless fa)`, its state `RState × S`). From one state of the binding both end alike and leave it in one state, a failed write throwing its `IOError` in both. Nothing is asked of the binding. `lower-refines` (`proofs/RefineRun.antt`) is that for the refusing binding, where every write succeeds, which is what `s_eval_ir` runs under.
-- **With a program's method bodies, `lower-hears-in` (`proofs/Hears.antt`, #2813):** the file's parameter is `ca : Calls S`, what a run is given for its calls (eval's `specs/Calls.antt`), and `reval` makes each call as the machine does (`perform`), so a call of a method runs its body, and `eval_ir_in` of the lowered code ends as `reval` does, with one outcome, process and state of the binding. `F` is the fuel of each call: the run needs the walk's steps and `F`, or any more. It says nothing of an end by `exhausted`, which no run reports (`not-exhausted`), nor where `reval` ran out: of `F`, which more of it gets past when the call ends (`perform-more`), or of its own nesting fuel, as before. A call of a program's method inside a `try` isn't covered until `Calm` is proved for it: `SuppCatch` asks that of the called body's run too, and `TryPrint.antt`'s proof is for no bodies. With no bodies (`bodiless fa`) it is `lower-hears`, with no `F` and no premise on the end. `proofs/CalledMethod.antt` meets all its premises for `f(a, b) = a + b; f(2, 3)`. The code of `reval.rt` runs the bodies too: a call goes to eval's `perform_to` with the `Host`'s bodies and limits, and `reval_calls` keeps the spec's contract at `hosted_by` them; `reval_calls_methods` tests it.
-- **From the machine's side, `trees-agree` (`proofs/TreesAgree.antt`, #3844, #3852):** when the machine's run of a covered statement under any binding ends, with any fuel, `reval` under that binding, from the same state of it, ends alike and leaves it in the same state. This is the corollary to cite for a real host. `trees-listed` says it for the replies that a lawful binding gave in that run (eval's `run-listed`), taken as lists: its premises say what lawful means, for writes (`LawfulReplies`) and for asks (`Fits`, `RefusesPointer`).
-- **Renamed, under every binding blind to the renaming, `trees-blind-alike` (`proofs/TreesRenaming.antt`, #3852):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed and the bindings' states related, whenever the machine's runs do (`EquivariantRun.Blind`). `eval-blind-alike` (`proofs/EvalAgrees.antt`) says it for the tree evaluator. The binary's binding isn't such a one: it answers a version ask with the version itself (`fx.counted`). Cite these for a new binding; the order-only one is the case below.
+- **With a program's method bodies, `lower-hears-in` (`proofs/Hears.antt`, #2813):** the file's parameter is `ca : Calls S`, what a run is given for its calls (eval's `specs/Calls.antt`), and `reval` makes each call as the machine does (`perform`), so a call of a method runs its body, and `eval_ir_in` of the lowered code ends as `reval` does, with one outcome, process and state of the binding. `F` is the fuel of each call: the run needs the walk's steps and `F`, or any more. It says nothing of an end by `exhausted`, which no run reports (`not-exhausted`), nor where `reval` ran out: of `F`, which more of it gets past when the call ends (`perform-more`), or of its own nesting fuel, as before. A call of a program's method inside a `try` is covered whatever the method does: where it gave the current module a new binding and then threw, both refuse the catch (R1565, #3140). `says-hears-in` (`proofs/SaysHeard.antt`) says so of `try`s around calls, with no premise on the methods, and `proofs/TryCalled.antt` meets it for a method that binds a name and throws: both end in that refusal (`tree-refuses`, `machine-refuses`), and the name stays bound. With no bodies (`bodiless fa`) it is `lower-hears`, with no `F` and no premise on the end. `proofs/CalledMethod.antt` meets all its premises for `f(a, b) = a + b; f(2, 3)`. The code of `reval.rt` runs the bodies too: a call goes to eval's `perform_to` with the `Host`'s bodies and limits, and `reval_calls` keeps the spec's contract at `hosted_by` them; `reval_calls_methods` tests it.
+- **From the machine's side, `trees-agree` (`proofs/TreesAgree.antt`, #3844, #3852):** when the machine's run of a covered statement under any binding ends, with any fuel, `reval` under that binding, from the same state of it, ends alike and leaves it in the same state. This is the corollary to cite for a real host. `trees-listed` says it for the replies that a lawful binding gave in that run (eval's `run-listed`), taken as lists: its premises say what lawful means, for writes (`LawfulReplies`) and for asks (`Fits`, `RefusesPointer`). **`trees-agree-in`** (#2813) is `trees-agree` with a program's method bodies, from `lower-hears-in`: whatever fuel `F` the tree gives each call, it ends as the machine did unless it ran out.
+- **Renamed, under every binding blind to the renaming, `trees-blind-alike` (`proofs/TreesRenaming.antt`, #3852):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed and the bindings' states related, whenever the machine's runs do (`EquivariantRun.Blind`). `eval-blind-alike` (`proofs/EvalAgrees.antt`) says it for the tree evaluator. The binary's binding isn't such a one: it answers a version ask with the version itself (`fx.counted`). Cite these for a new binding; the order-only one is the case below. **`trees-blind-alike-in`** (#2813) is the same with a program's method bodies, which a renaming of versions leaves as they are.
 - **Renamed, under the order-only binding, `trees-ranked-alike` (`proofs/TreesRenaming.antt`, #3540 B4):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed, under the order-only binding (`fx.ranking` on the asks): each runs under the binding itself (`trees-agree`, with A4c's machine law, `s_eval_ir_under-rn`, `both-ranked-blind`). Hypotheses: `trees-agree`'s, B3's `Unversioned`, A4d's `Hyp`, an aged store, room at the machine's last process. **`trees-ranked-replay`:** when the binding is lawful, both run under the replies the original took (`tree_taken`): the renamed one ends renamed (`tree-replay`, A4d's `reval-rn`) and the original ends as it did (`tree-retake`, the same law at the identity), where the original settled (`Settled`). So one list of replies runs both trees to their machines' ends.
 - **The tree evaluator under every binding, `eval-agrees` (`proofs/EvalAgrees.antt`, #3540 B4, #3852):** `eval`'s run of an M4 statement (`Front`'s `m4-hears`) under the binding ends as the machine's run of its lowered code under it ends, from any state that matches the run's process: the same outcome, in a state that matches its last process, the binding left in the same state; `eval` out of nesting fuel claims nothing. `eval-listed` says it for the replies that a lawful binding gave. Renamed, `eval-ranked-alike` is `trees-ranked-alike` for `eval`, and `eval-ranked-replay` is `trees-ranked-replay`: under the replies the original `eval` took, it ends as before (`eval-retake`), and from its state renamed, which matches the renamed process (`matches-rn`), it ends with the outcome renamed in a state that matches the renamed machine's (`eval-rn`, `matches_gt-rn`; `eval-replay`).
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
@@ -478,7 +480,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 **The induction, `pass-refines`.**
 - **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
 - **What `Supp` leaves out:** only a chain ending in a lone operator; it covers every form `lower` lowers (#436). It asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
-- **`try` (`SuppCatch`, #3710):** covered with a `catch` and no `else` or `finally`, when the body declares nothing (`Mild`), and ends or throws with no new binding (`Calm`), since the machine refuses to catch past one (R1565) where `reval` catches. `proofs/TryPrint.antt` shows both of prints, in sequence, blocks and nested `try`s (`says-hears`); `proofs/TryBroken.antt` runs one under a broken pipe.
+- **`try` (`SuppCatch`, #3710):** covered with a `catch` and no `else` or `finally`, when the body's own code declares nothing (`Mild`), and it ends or throws (`Calm`). `reval` handles a throw as the machine does (`rv.resumed`): in the world where the `try` began, and not at all once the current module has a new binding, where both refuse (R1565, #3140). `proofs/TryPrint.antt` shows both of calls with one literal, in sequence, blocks and nested `try`s, with any method bodies (`proofs/SaysHeard.antt`'s `says-hears` and `says-hears-in`); `proofs/TryBroken.antt` runs one under a broken pipe.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
 **What a node's lemma says.** `Simulates c rc code run` says, for every build `b` (`SimAt`), three things:
@@ -509,7 +511,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | `node-via` | A node whose clauses reduce to code with a lemma. |
 | `room-at`, `in-range-at`, `ctx-later`, `stable-later` | The premises, carried to a later part. |
 | `reval-len` (`proofs/RevalLen.antt`) | `reval` keeps the number of locals. `values-len` by facts' `State` (`keeps-each-view`). |
-| `reval-aged` (`proofs/RevalAged.antt`) | `reval` keeps world age's invariant (#3375): the store aged (eval's `Aged`), the handle `RState.at` at most `newest`, the version growing; facts' `Keeps` at the preorder `R`, builtins by eval's `run_builtin-keeps`. |
+| `reval-aged` (`proofs/RevalAged.antt`) | `reval` keeps world age's invariant (#3375): the store aged (eval's `Aged`), the handle `RState.at` at most `newest`, the version growing; facts' `Keeps` at the preorder `R`, every call by eval's `perform-ages` (#2813). |
 | `then-elim` (`proofs/RevalMonad.antt`) | reval's threading is facts' `State` monad (#838): `then_r` is `bind_view` through `flow_value`, `values_r` is `each_view`, a flow giving an `A` is facts' `Step Stop A` (#864: `FlowP A`, with `value`, `threw`, `broke`, `continued`, `returned` and `starved` pattern abbrevs, so a split on how a node stopped is one `stop` arm unless the cases differ), reval's step is facts' `St RState Stop` (`flow-core` is `st-core`), `Vals` is `FlowP (List Value)` and `Prep` is `FlowP (List RArg × List RArg)`, and `values_r` is `Control`'s `mapM`, builtins and global stores are zooms through `process_lens`, and locals are an `Indexed` instance (`local_ix`). They compute as the hand-written splits did (`Refine`'s loop simulations state their steps in this form); `then-elim` states the old split for lemmas written in that shape. An invariant of reval's state follows from the library's rules (`keeps-view-step`, `keeps-split-step`, `keeps-each-view`, `keeps-zoom`), not a lemma per node. |
 
 **The nodes.**
@@ -523,7 +525,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | sequence, block, `let` | `seq-node`, `seq-list-sim`, `block-node`, `init-plain-node`, `init-block-node` | Parts in order; `newvars-sim` makes a block's locals undefined. |
 | call, tuple | `vcall-sim` (`call-any`, `tuple-any`) | The arguments' values (`values-sim`), then the builtin (`call-step`; `Callable`). |
 | a call's callee | `CalleeSim`, `global-callee`, `slot-any-node` | The callee's statement simulates `callee_r`: a global of Main's read, or a local's (#745). `mcall-sim` and `kw-sim` take it as a premise, so another kind of callee needs only its `CalleeSim`. |
-| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the NamedTuple type called on it, the positional arguments left for later, then `Core.kwcall`'s call (`kwcall-walks`, `kwcall-step`: `Keywords.kw_call`'s outcome, as `reval`'s `kw_res`, #2046). |
+| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the NamedTuple type called on it, the positional arguments left for later, then `Core.kwcall`'s call (`kwcall-step`: the call that the machine chooses, as `reval`'s `kw_res` does, #2046). |
 | `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
 | comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
 | `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`, with the loop's result slot (`merge-held`). The slot is set to `nothing` before the condition's branch out, and read at the exit (`merge-read`), where a `break` leaves its value (`JumpedV`). |
@@ -537,7 +539,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 `values-sim` and `indices-sim` are folds of one step, `cons-sim` (#463): an element's flow, then the
 rest's values, as `reval`'s `cons_r` combines them; `cons-stops` is their `-stops`.
 
-The steps of one statement: `global-walks`, `slot-walks`, `call-walks`, `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
+The steps of one statement: `global-walks`, `slot-walks`, `performed-sim` (a call), `assign-walks`, `gotoifnot-walks`, `goto-walks`, `goto-at`, `newvar-walks`, `unreachable-walks` and `ret-walks`.
 
 ### Against the tree evaluator (`proofs/Front.antt`, `proofs/Programs.antt`, `proofs/EvalFuel.antt`, #336 pass (ii))
 
@@ -566,9 +568,9 @@ Calls with keywords (#2046, option B): `eval` builds and interns the keywords' N
 
 **Supporting results.**
 - **`supp-m4`:** every translation meets `lower-refines`' premise.
-- **`eval-mono` (`EvalFuel.antt`), `reval-mono` (`RevalFuel.antt`):** a run that doesn't run out of fuel is the same with any more, over any binding (`fa : Answers S`, #3852).
-- **`eval-cut`, `reval-cut` (the same files):** a run with more fuel goes on from where a run cut short stopped (RFC 01's limit law, on the trees). The cut run's trace is a beginning of the longer one's, and the longer run leaves the binding in the state that further exchanges, told or asked, lead to from where the cut run left it. Running out leaves every form at once, so both evaluators share one rule for a step on (`Ahead.antt`).
-- **`eval-unread`, `reval-unread` (`Unread.antt`):** where the binding is two lists of replies, a run leaves the replies to writes past its trace, whether it finished or ran out.
+- **`eval-mono` (`EvalFuel.antt`), `reval-mono` (`RevalFuel.antt`):** a run that doesn't run out of fuel is the same with any more, over any binding (`fa : Answers S`, #3852). `reval` has two fuels, its own and the one each call gets (`Calls.fuel`), and its law holds with any method bodies and for more of either (#2813); `reval-one` is the case where one number is given for both.
+- **`eval-cut`, `reval-cut` (the same files):** a run with more fuel goes on from where a run cut short stopped (RFC 01's limit law, on the trees). The cut run's trace is a beginning of the longer one's, and the longer run leaves the binding in the state that further exchanges, told or asked, lead to from where the cut run left it. Running out leaves every form at once, so both evaluators share one rule for a step on (eval's `lemmas/Ahead.antt`). `reval`'s holds with any method bodies, a call's own run by eval's `perform-grown` (`lemmas/AheadRun.antt`); its forms are in `RevalAhead.antt`.
+- **`eval-unread`, `reval-unread` (`Unread.antt`):** where the binding is two lists of replies, a run leaves the replies to writes past its trace, whether it finished or ran out, `reval`'s with any method bodies.
 
 **Found by these proofs:** `eval` required a chain's last comparison to give a `Bool`. Julia returns it as it is (#499).
 
@@ -697,7 +699,7 @@ start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keep
 |---|---|
 | `rn_rstate`, `rflow`, `rn_ctx`, `RO`, `RH` | The state renamed (its process, its version, its asks replaced), a flow's thrown exception, the context's caught exception; the invariant, from an aged store to one, and a part's law. |
 | `rleaf`, `rsame`, `rpure`, `rcond`, `rext`, `rthen`, `rmap`, `rpre`, `rbind`, `rsplit`, `rview`, `rthen_r`, `rvals` | The kit over reval's flows. |
-| `world_r-over`, `cast_r-over`, `rcast-over`, `builtin-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a pointer cast (its reply taken again, #3380 K2), a builtin, a global stored or declared. |
+| `world_r-over`, `cast_r-over`, `rcast-over`, `builtin-over`, `bare_invoke-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a pointer cast (its reply taken again, #3380 K2), a builtin, its call without method bodies, a global stored or declared. |
 | `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
 | `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
 
@@ -908,10 +910,46 @@ means; its clause `means` states it.
 | Name | Says |
 |---|---|
 | `Means`, `means` | **A yes is a theorem about the program's run**, beside any environment binding that is told each event and lets every write succeed (`RunWith.relaying`, as the binary's is): it ends without asking for a file, and leaves `x` in `Main` and each user module as `p` has it. Nothing is said of Base's own binding. Asked is that `p` and the foreign binding's replies are valid. |
-| `never-binds-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
+| `EndsIn`, `ends-in` | The same of `end_of`, which gives the process that the program ends in, its output dropped: the told run ends in exactly that process. So what is computed of it is true of the program's end. |
+| `end-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
 | `told-as-dropped` | The check's answer is the same beside a binding that is told the events as with the events dropped, so one run stands for all of them. |
 
 cli's `never_binds` is this from Base's process, through the binary's foreign binding.
+
+## Whether a call still picks the same method after a program (`keeps_call.rt`, #4386)
+
+That a program never binds `!=` doesn't say that `1 != 1` is still `false` after it:
+`(::typeof(!=))(a::Int64, b::Int64) = true` binds no name. `keeps_call(x, vs, fuel, top, p, env)` asks for both, in one run:
+`end_of` gives the process `q` that the program ends in, and `same_call` looks at the call of Base's `x` with arguments of the
+types of `vs` there. It says `true` only if
+
+- Base's `x` is the same function in `q` as in `p`;
+- the method table of `q` is `p`'s with methods added after it, and each method of `p`'s is live in each world from `p`'s on, or
+  in none;
+- dispatch's verdict on the call and each added method's signature is a plain no (a question that it gives up on is a `false`); and
+- dispatch picks one method for the call in `p`, and the same in `q`. This asks nothing about how the two type stores differ: it
+  is computed in both.
+
+**The same method is picked; what it calls in turn isn't asked.** So a yes doesn't say that the call gives the same.
+`(::typeof(coalesce))(x::Int64) = 5` gets a yes for `coalesce(missing, 1)`, which is 1 before it and 5 after, since Base's method for
+`missing` calls `coalesce(1)`.
+
+A method of `!=` for a struct of the program's own doesn't matter to `1 != 1`. A function that is built in and has no method in
+the prelude, such as `+` of two `Int64`s, is a `false`. An argument that is an open type, such as
+`Vector`, is a `false`. What isn't asked: whether Verne refuses the call in `q` because the prelude lacks a method of Julia's
+(R1584); then there is no answer, and no wrong one. Nor is anything stated about the processes on the way to `q`.
+
+`specs/KeepsCall.antt` is what it computes, and `lemmas/KeepsCall.antt` what a yes means, as the clause `means` states it.
+
+| Name | Says |
+|---|---|
+| `Keeps`, `keeps` | **A yes is a theorem about the program's run**, told as `Means`' is: it ends in a process `q`, with `x` bound in `Main` and each user module as in `p`; the bodies of `p`'s methods are where they were; and the call picks the method that it picked (`Same_call`). |
+| `Same_call`, `same-call` | In `q`, Base's `x` is the function it was, the call has a type to be dispatched on, and dispatch picks for it, in each world from `p`'s on, the method that it picks in `p`. |
+| `only-added`, `chosen-as` | The part about tables: one that grew only by methods that the call misses gives the old answer. |
+| `picked-runs`, `same-pick` | The part about the method: what the check computed in both processes. |
+| `bodies-stay` | The program's statements add their methods' bodies after those that were there. |
+
+cli's `keeps_call` is this from Base's process, through the binary's foreign binding.
 
 ## Exported lemmas (`lemmas/StatementsBy.antt`, #4418)
 

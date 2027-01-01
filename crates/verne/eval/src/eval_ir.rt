@@ -3564,6 +3564,35 @@ fn s_named(ci: &Code, f: &Operand, args: &[Operand], m: &mut Machine, bodies: &O
     s_builtin(&n, &vs, m, bodies)
 }
 
+/// A call of the value `fv` on values (`ca.choose`), as a call statement picks it once it read them (`s_user_call`) and as
+/// `reval` does (`picked`): the builtin that runs it, if one does, or a method of the program's.
+fn choose(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    ensures { result ≡ (ca.choose bodies.now fv.now vs m.old).0 }
+    ensures { m.new ≡ (ca.choose bodies.now fv.now vs m.old).1 }
+{
+    if let Some(n) = crate::builtins::builtin_of(fv) {
+        if bodies.is_some() {
+            // The program's methods of Base's function (#2064).
+            return s_builtin(&n, &vs, m, bodies);
+        }
+        return invoked(&n, &vs, m);
+    }
+    if bodies.is_none() {
+        // No method bodies (#1801, #2435): a type constructed by `bare_ctor`, any other value not callable;
+        // as the tree evaluator.
+        return ready(bare(fv, vs, m));
+    }
+    let dl = match fv {
+        Value::Function(d, _) => *d,
+        Value::Type(TyRef::TyA(h), _) => *h,
+        // An instance, called (#1578): a closure's; `s_apply` dispatches on `Tuple{T, …}`.
+        Value::Instance(d, _, _) => *d,
+        // Any other value (#1801): dispatched as any callee; its declaration isn't asked for.
+        _ => 0,
+    };
+    s_fn(dl, fv, &vs, m, bodies)
+}
+
 /// A call of a callee read as a value (`spec.s_user_call`): a method's body is entered, not run.
 fn s_user_call(ci: &Code, g: &Operand, args: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     ensures { result ≡ (spec.s_user_call bodies.now ci.now g.now args.now m.old).0 }
@@ -3573,35 +3602,10 @@ fn s_user_call(ci: &Code, g: &Operand, args: &[Operand], m: &mut Machine, bodies
         Outcome::Ok(v) => v,
         Outcome::Thrown(e) => return SValued::Fail(e),
     };
-    if let Some(n) = crate::builtins::builtin_of(&fv) {
-        let vs = match reads(ci, args, m) {
-            Values::Done(vs) => vs,
-            Values::Fail(e) => return SValued::Fail(e),
-        };
-        if bodies.is_some() {
-            // The program's methods of Base's function (#2064).
-            return s_builtin(&n, &vs, m, bodies);
-        }
-        return invoked(&n, &vs, m);
+    match reads(ci, args, m) {
+        Values::Done(vs) => choose(&fv, vs, m, bodies),
+        Values::Fail(e) => SValued::Fail(e),
     }
-    let vs = match reads(ci, args, m) {
-        Values::Done(vs) => vs,
-        Values::Fail(e) => return SValued::Fail(e),
-    };
-    if bodies.is_none() {
-        // No method bodies (#1801, #2435): a type constructed by `bare_ctor`, any other value not callable;
-        // as `reval` and the tree evaluator.
-        return ready(bare(&fv, vs, m));
-    }
-    let dl = match &fv {
-        Value::Function(d, _) => *d,
-        Value::Type(TyRef::TyA(h), _) => *h,
-        // An instance, called (#1578): a closure's; `s_apply` dispatches on `Tuple{T, …}`.
-        Value::Instance(d, _, _) => *d,
-        // Any other value (#1801): dispatched as any callee; its declaration isn't asked for.
-        _ => 0,
-    };
-    s_fn(dl, &fv, &vs, m, bodies)
 }
 
 /// Whether a callee is `Core._apply_iterate` (`spec.is_apply_iterate`, #2084).
@@ -4130,75 +4134,15 @@ fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
     }
 }
 
-/// A new cell's reply taken (`spec.grant`, #2881), the heap below 32-bit handles: the handle at the heap's end
-/// granted, the cell pushed there and a `Ref` to it delivered to `dest`; any other handle and a call's reply
-/// refused (R4831); out of memory refused for now (R4832).
-fn grant(c: Cell, dest: Dest, r: Reply, m: &mut Machine) -> Stepped
-    requires { spec.heap_end m.old < 2 ^ 32 }
-    ensures { result ≡ (spec.grant c dest r m.old).0 }
-    ensures { m.new ≡ (spec.grant c dest r m.old).1 }
-{
-    match r {
-        Reply::Granted(h) => {
-            if h != store::heap_of(&m.process).len() {
-                return Stepped::Fail(Exception::Refused(4831));
-            }
-            let d = c.decl;
-            let n = c.name.clone();
-            m.process.store.heap.push(c);
-            deliver(dest, Value::Ref(d, h as u32, Box::new(n)), m)
-        }
-        Reply::OutOfMemory => Stepped::Fail(Exception::Refused(4832)),
-        _ => Stepped::Fail(Exception::Refused(4831)),
-    }
-}
-
-/// What a step asked, answered by the binding `env` (`spec.answered`): a call's reply taken (`foreign::taken`:
-/// what it wrote into the request's buffers written back into the heap) and its value delivered to `dest`, a
-/// refusal halting, naming the entry; a new cell's reply taken by `grant`; a version's number delivered as a
-/// `UInt64`, any other reply refused (`foreign::world_outcome`, R4833); an integer's place delivered as a
-/// pointer (`foreign::resolved`) and a cell's digits plus the offset as an integer (`foreign::addressed`), any
-/// other reply refused (R4834). The binding's state is its own: only its methods change it.
+/// What a step asked, answered by the binding `env` (`spec.answered`): `answer_value`, its value delivered to `dest`.
 fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) -> Stepped
     ensures { result ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).1.1 }
 {
-    match asked {
-        Asked::New(c) => {
-            if store::heap_of(&m.process).len() >= 4294967296 {
-                // Past 32-bit handles, not supported: the binding isn't asked.
-                return Stepped::Fail(Exception::Unsupported);
-            }
-            let r = env.alloc(Alloc { decl: c.decl, size: 0 });
-            grant(c, dest, r, m)
-        }
-        Asked::Call(req) => {
-            let global = req.global;
-            let name = entry_name(&req.entry);
-            let bufs = copy_buffers(&req.buffers);
-            let r = env.call(req);
-            match taken(bufs, global, name, r, &m.process.store.defs, &mut m.process.store.heap) {
-                Outcome::Ok(v) => deliver(dest, v, m),
-                Outcome::Thrown(e) => Stepped::Fail(e),
-            }
-        }
-        Asked::World(v) => match world_outcome(env.world(v)) {
-            Outcome::Ok(x) => deliver(dest, x, m),
-            Outcome::Thrown(e) => Stepped::Fail(e),
-        },
-        Asked::Resolve(k, dn) => {
-            let e = store::heap_of(&m.process).len();
-            let (d, n) = dn;
-            match resolved(e, k, d, n, env.resolve(k)) {
-                Outcome::Ok(x) => deliver(dest, x, m),
-                Outcome::Thrown(y) => Stepped::Fail(y),
-            }
-        }
-        Asked::Address(sg, c, o) => match addressed(sg, o, env.address(c as u64)) {
-            Outcome::Ok(x) => deliver(dest, x, m),
-            Outcome::Thrown(e) => Stepped::Fail(e),
-        },
+    match answer_value(asked, m, env) {
+        Valued::Done(v) => deliver(dest, v, m),
+        Valued::Fail(e) => Stepped::Fail(e),
     }
 }
 
@@ -4219,8 +4163,12 @@ impl Model for Pick {
     ghost Kw = { ca.by_kw };
 }
 
-/// What a call asked, answered by the binding `env` (`ca.answer_value`): `answered`, with the value given and not
-/// delivered.
+/// What a step or a call asked, answered by the binding `env` (`ca.answer_value`): a call's reply taken
+/// (`foreign::taken`: what it wrote into the request's buffers written back into the heap) and its value given, a
+/// refusal naming the entry; a new cell's reply taken by `granted`; a version's number given as a `UInt64`, any other
+/// reply refused (`foreign::world_outcome`, R4833); an integer's place given as a pointer (`foreign::resolved`) and a
+/// cell's digits plus the offset as an integer (`foreign::addressed`), any other reply refused (R4834). The binding's
+/// state is its own: only its methods change it.
 fn answer_value<F: Foreign>(asked: Asked, m: &mut Machine, env: &mut F) -> Valued
     ensures { result ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ (ca.answer_value (spec.calls F-Foreign.answer) asked (m.old, F-Foreign.state env.old)).1.0 }
@@ -4229,6 +4177,7 @@ fn answer_value<F: Foreign>(asked: Asked, m: &mut Machine, env: &mut F) -> Value
     let o = match asked {
         Asked::New(c) => {
             if store::heap_of(&m.process).len() >= 4294967296 {
+                // Past 32-bit handles, not supported: the binding isn't asked.
                 return Valued::Fail(Exception::Unsupported);
             }
             let r = env.alloc(Alloc { decl: c.decl, size: 0 });
@@ -4251,7 +4200,9 @@ fn answer_value<F: Foreign>(asked: Asked, m: &mut Machine, env: &mut F) -> Value
     }
 }
 
-/// A new cell's reply taken (`ca.granted_to`): `grant`, with the reference given and not delivered.
+/// A new cell's reply taken (`ca.granted_to`, #2881), the heap below 32-bit handles: the handle at the heap's end
+/// granted, the cell pushed there and a `Ref` to it given; any other handle and a call's reply refused (R4831); out of
+/// memory refused for now (R4832).
 fn granted(c: Cell, r: Reply, m: &mut Machine) -> Valued
     requires { spec.heap_end m.old < 2 ^ 32 }
     ensures { result ≡ (ca.granted_to c r m.old).0 }
@@ -4278,9 +4229,29 @@ fn picked(k: Pick, m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     ensures { m.new ≡ (ca.picked bodies.now k m.old).1 }
 {
     match k {
-        Pick::Named(n, vs) => s_builtin(&n, &vs, m, bodies),
-        Pick::Of(fv, vs) => s_value_call(&fv, vs, m, bodies),
-        Pick::Kw(vs) => s_kw(&vs, m, bodies),
+        Pick::Named(n, vs) => match bodies {
+            Some(_) => s_builtin(&n, &vs, m, bodies),
+            None => invoked(&n, &vs, m),
+        },
+        Pick::Of(fv, vs) => choose(&fv, vs, m, bodies),
+        Pick::Kw(vs) => match bodies {
+            Some(_) => s_kw(&vs, m, bodies),
+            None => ready(bare_kw(&vs, m)),
+        },
+    }
+}
+
+/// `Core.kwcall` on the keywords' NamedTuple, the callee and the positional values in a run with no method bodies (`ca.bare_kw`).
+fn bare_kw(vs: &[Value], m: &Machine) -> Valued
+    ensures { result ≡ (ca.bare_kw vs.now m.now).0 }
+    ensures { m.now ≡ (ca.bare_kw vs.now m.now).1 }
+{
+    if vs.len() < 2 {
+        return Valued::Fail(Exception::Unsupported);
+    }
+    match crate::keywords::kw_call(&store::defs_of(&m.process).decls, &vs[1], &vs[0], &vs[2..]) {
+        Outcome::Ok(v) => Valued::Done(v),
+        Outcome::Thrown(e) => Valued::Fail(e),
     }
 }
 
