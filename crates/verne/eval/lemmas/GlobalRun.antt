@@ -1,0 +1,1260 @@
+-- A walk over the globals along a run (#4386), as `HeapRun.antt` is one for the heap: what a run does to the
+-- bindings of Main, Base and the user modules, for any relation between processes that is a preorder.
+--
+-- - `Rule R A`: what `R` needs. It is a preorder; it holds where the version and every module's bindings stay
+--   (`still`) and where only the version moves (`moved`); and it holds of the four writers that a statement
+--   uses, for the names that `A` allows in a module (`assigns`, `declares`, `defines`, `kinds`).
+-- - `StmtOk A ci st m`: what a statement can bind from the machine `m`, allowed by `A`: the name in its text, and
+--   for `setglobal!`, `Core.declare_const` and `Core.declare_global` the name among its values (`Names`). A
+--   struct filled may bind any name of the running module: its name is in the declaration, not in the text.
+-- - `rule-s_step`: every statement's step is in `R`. `rule-step`: with its telling, the callee it enters or the
+--   question it asks, and its value's delivery. `rule-run`: the run of a body, at every depth and fuel, through
+--   any binding, a `catch` included (`lift-rel`).
+-- - `BodyOk` asks `StmtOk` at every machine whose running module is the body's, reached or not. So a call whose
+--   callee is an `ssa` value needs an `A` that allows every name.
+from Prim.Native.Nat use ℕ, zero, suc, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use length, get_or, drop, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use [], List, ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Exception, Outcome, thrown, unsupported, ok, not_callable, refused, module_v, symbol, typ, ty_a, function, ref
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step
+use Rattle.facts.specs.Lemmas.State as fs
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Target, Rhs, Foreign
+use Rattle.ir.specs as i
+from Rattle.types.types use Nominal, Node, Decl
+from Rattle.types.specs use intern
+from Rattle.types.specs.Show use decl_name_shown, valid_name
+from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind
+from Rattle.eval.specs.Foreign use call_request, Reply
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Store use defs_of, seals_of, base_globals_of, heap_of, globals_of, modules_of, with_defs, append, newest
+from Rattle.eval.specs.Process use Process, Store, Defs, BindingKind, Global, UserModule, module_assign, module_declare, module_define_const, module_set_kind,
+    cur_define_const, cur_declare_const
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Params as pm
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Asked, ask_new, ask_world, ask_resolve, ask_address, alloc_of, heap_end, grant, runner, run_from_with, stmt_at, flown, next, jump, returned, quiet_m, caught, returned_from, with_frame, body_at, Result, finished, out_of_fuel, Control, next, jump, returned, handlers, read, read_m, callee_m, invoke, Answers, told_m, invoke_settled, declare_args, after_bind, reached, put_defined, define_gvals, open_callee, decl_qual, sees_type, declare_imported, lacking, make_base_fn, fill_at, filled, reserved_of, fresh_main, fresh_user, go_on, with_process,
+    ask_call, asked, world_ask, world_m, own_op, builtin_called, invoked, ptr_called, ptr_or,
+    kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_where_op, where_m, is_declare_op, declare_global_m, declare_const_call, constfields_m, decl_op_m, builtin_call, decl_of, has_bodies, bare_m, isva_at,
+    static_at, declare_m, define_vals, define_wvals, define_where, typed_callee, define_typed, define_wtyped, define_m, define_import, new_type, declared_type, declare_type_v, declare_const_v, declare_global_v,
+    declare_struct_v, declare_param_v, reserve_struct_v, fill_struct_v, new_m, local_step, step_with, runner, depth, stmt_at, step, run_from, catch_in,
+    Called, ready, enter, ready_m, s_apply, s_fn, made_found, builtin_run, made_reach, eq_inside, closed, all_owned, any_base, s_user_call, s_builtin, s_kw_found, s_kw, kw_values, s_kwcall_m, s_base, read_base, frame_at, base_entry, prelude_fits, s_named, s_found, guarded, hidden, settled, deferred, deferred_found, defers, probe, may_take, meets_base,
+    s_call_with, is_rethrow, rethrow_m, excs, top, is_apply_iterate, splats, s_value_call, s_splat_then, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, s_ask, plain_m,
+    store, deliver, on_called, s_step, run_called, run_control, replied, answered, on_m, the_exception_m, pop_to, leave_m, own_or_ask, s_foreign, took, enter_m, type_const
+from Rattle.eval.specs.Lemmas.Effects use Gives, Yields, yields-bind, told_m-gives, catch-process, closed-then, lift-rel
+from Rattle.eval.specs.Lemmas.Lift use Closed, Kept, kept-closed, closed-step, closed-bind, closed-each, closed-cond, run-ok, after-everywhere, After
+
+-- ---- What a relation needs
+
+-- What a run can bind in, or with: the version, and every module's bindings.
+abbrev pub look : Process → ℕ × List Global × List Global × List UserModule × ℕ
+look p = (Store.version (Process.store p), Store.globals (Process.store p), Store.base_globals (Process.store p), Store.modules (Process.store p), Process.current p)
+
+-- A preorder `R` that every change of a run is in, where a writer binds a name `n` in module `k` with `A k n`.
+pub record Rule (R : Process → Process → Type 0) (A : ℕ → List ℕ → Type 0) : Type 0 where
+  pub closed : Closed R
+  pub still : (p q : Process) → look q ≡ look p → R p q
+  pub moved : (p : Process) → R p (append p)
+  pub assigns : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → A k n → R p (module_assign k n v p)
+  pub declares : (k : ℕ) (n : List ℕ) (s : Bool) (p : Process) → A k n → R p (module_declare k n s p)
+  pub defines : (k : ℕ) (n : List ℕ) (v : Value) (p : Process) → A k n → R p (module_define_const k n v p)
+  pub kinds : (k : ℕ) (n : List ℕ) (t : BindingKind) (p : Process) → A k n → R p (module_set_kind k n t p)
+
+printed-look : (ws : List ℕ) (p : Process) → look (pr.printed ws p) ≡ look p
+printed-look [] p = refl
+printed-look (w ∷ ws) p = refl
+
+-- ---- What a statement can bind
+
+-- The name that a call binds, by its values: `setglobal!(M, :n, v)`, `Core.declare_const(M, :n, v)` and
+-- `Core.declare_global(M, :n, s)` take it in the same place.
+abbrev pub named : List Value → Option (ℕ × List ℕ)
+named (module_v k m ∷ symbol n ∷ rest) = some (k, n)
+named vs = none
+
+-- That name is allowed.
+abbrev pub Names : (ℕ → List ℕ → Type 0) → List Value → Type 0
+Names A vs = (k : ℕ) (n : List ℕ) → named vs ≡ some (k, n) → A k n
+
+-- A call of the builtin `f` on `vs` binds a name only if it is `setglobal!`.
+abbrev pub Sets : (ℕ → List ℕ → Type 0) → List ℕ → List Value → Type 0
+Sets A f vs = ops.is_setglobal (b.op_of f) ≡ true → Names A vs
+
+set_args-named : (vs : List Value) (a : ℕ × List ℕ × Value) → md.set_args vs ≡ some a → named vs ≡ some (a.0, a.1)
+set_args-named vs a h = grind (h)
+
+const_args-named : (vs : List Value) (a : ℕ × List ℕ × Value) → md.const_args vs ≡ some a → named vs ≡ some (a.0, a.1)
+const_args-named vs a h = grind (h)
+
+typed_target-named : (k : ℕ) (vs : List Value) (gs : List Global) (a : Bool × List ℕ × ℕ × Value) → md.typed_target k vs gs ≡ some a
+    → a.0 ≡ false → (ops.is_setglobal k ≡ true) × (named vs ≡ some (0, a.1))
+typed_target-named k vs gs a h f =
+  elim (ops.is_setglobal k) as (λ c. ops.is_setglobal k ≡ c → (ops.is_setglobal k ≡ true) × (named vs ≡ some (0, a.1))) [
+    | false ↦ λ s. absurd (grind (h, f, s))
+    | true ↦ λ s. (s, elim (md.set_args vs) as (λ o. md.set_args vs ≡ o → named vs ≡ some (0, a.1)) [
+        | none ↦ λ e. absurd (grind (h, s, e))
+        | some x ↦ λ e. grind (h, s, e, set_args-named vs x e)
+      ] refl)
+  ] refl
+
+module_store-named : (k : ℕ) (vs : List Value) (gs : List Global) (us : List UserModule) (a : ℕ × List ℕ × Value) → md.module_store k vs gs us ≡ some a
+    → (ops.is_setglobal k ≡ true) × (named vs ≡ some (a.0, a.1))
+module_store-named k vs gs us a h =
+  elim (ops.is_setglobal k) as (λ c. ops.is_setglobal k ≡ c → (ops.is_setglobal k ≡ true) × (named vs ≡ some (a.0, a.1))) [
+    | false ↦ λ s. absurd (grind (h, s))
+    | true ↦ λ s. (s, elim (md.set_args vs) as (λ o. md.set_args vs ≡ o → named vs ≡ some (a.0, a.1)) [
+        | none ↦ λ e. absurd (grind (h, s, e))
+        | some x ↦ λ e. grind (h, s, e, set_args-named vs x e)
+      ] refl)
+  ] refl
+
+const_target-named : (vs : List Value) (gs : List Global) (us : List UserModule) (a : ℕ × List ℕ × Value) → md.const_target vs gs us ≡ some a
+    → named vs ≡ some (a.0, a.1)
+const_target-named vs gs us a h = elim (md.const_args vs) as (λ o. md.const_args vs ≡ o → named vs ≡ some (a.0, a.1)) [
+    | none ↦ λ e. absurd (grind (h, e))
+    | some x ↦ λ e. grind (h, e, const_args-named vs x e)
+  ] refl
+
+declare_args-named : (vs : List Value) (a : ℕ × List ℕ × Bool) → declare_args vs ≡ some a → named vs ≡ some (a.0, a.1)
+declare_args-named vs a h = grind (h)
+
+-- ---- The walk
+
+-- What a run can bind in, in a machine.
+abbrev pub seen : Machine → ℕ × List Global × List Global × List UserModule × ℕ
+seen m = look (Machine.process m)
+
+-- ---- What binds nothing
+
+-- An action that leaves what a run can bind in as it was.
+abbrev Still : {X : Type 0} → MS Machine X → Type 0
+Still k = fs.Keeps (Kept seen) k
+
+still-step : {A B : Type 0} (r : Step A × Machine) (k : A → MS Machine B) → ((a : A) → Still (k a)) → seen (bind_step r k).1 ≡ seen r.1
+still-step r k h = closed-step (Kept seen) (kept-closed seen) r k h
+
+still-bind : {A B : Type 0} (k : MS Machine A) (h : A → MS Machine B) → Still k → ((a : A) → Still (h a)) → Still (bind k h)
+still-bind k h sk sh = closed-bind (Kept seen) (kept-closed seen) k h sk sh
+
+still-each : {A B : Type 0} (f : A → MS Machine B) → ((a : A) → Still (f a)) → (xs : List A) → Still (traverse f xs)
+still-each f h xs = closed-each (Kept seen) (kept-closed seen) f h xs
+
+still-cond : {X : Type 0} (c : Bool) (k h : MS Machine X) → Still k → Still h → Still (cond c k h)
+still-cond c k h sk sh = closed-cond (λ a. Still a) c k h sk sh
+
+still-ready : (k : MS Machine Value) → Still k → Still (ready_m k)
+still-ready k h m = h m
+
+still-plain : (k : MS Machine Control) → Still k → Still (plain_m k)
+still-plain k h m = h m
+
+still-read : (ci : Code) (x : Operand) → Still (read_m ci x)
+still-read ci (i.slot s) m = refl
+still-read ci (i.ssa j) m = refl
+still-read ci (i.global i.main n) m = refl
+still-read ci (i.global i.base n) m = refl
+still-read ci (i.global i.core n) m = refl
+still-read ci (i.global (i.user k) n) m = refl
+still-read ci (i.literal v) m = refl
+
+still-reads : (ci : Code) (xs : List Operand) → Still (traverse (read_m ci) xs)
+still-reads ci xs = still-each (read_m ci) (still-read ci) xs
+
+still-callee : (ci : Code) (f : Operand) → Still (callee_m ci f)
+still-callee ci (i.global i.main n) m = refl
+still-callee ci (i.global i.base n) m = refl
+still-callee ci (i.global i.core n) m = refl
+still-callee ci (i.global (i.user k) n) m = refl
+still-callee ci (i.slot s) m = still-bind {B = List ℕ} (read_m ci (i.slot s)) (λ v. throw unsupported) (still-read ci (i.slot s)) (λ v u. refl) m
+still-callee ci (i.ssa j) m = still-bind {B = List ℕ} (read_m ci (i.ssa j)) (λ v. throw unsupported) (still-read ci (i.ssa j)) (λ v u. refl) m
+still-callee ci (i.literal v) m = still-bind {B = List ℕ} (read_m ci (i.literal v)) (λ w. throw unsupported) (still-read ci (i.literal v)) (λ w u. refl) m
+
+still-apply_type : (vs : List Value) → Still (apply_type_m vs)
+still-apply_type vs m = refl
+
+still-where_m : (n : List ℕ) (vs : List Value) → Still (where_m n vs)
+still-where_m n vs m = refl
+
+still-constfields_m : (vs : List Value) → Still (constfields_m vs)
+still-constfields_m vs m = refl
+
+still-kwcall : (ci : Code) (xs : List Operand) → Still (kwcall_m ci xs)
+still-kwcall ci [] m = refl
+still-kwcall ci (x ∷ []) m = refl
+still-kwcall ci (nt ∷ f ∷ args) m =
+  still-bind (read_m ci nt) _ (still-read ci nt) (λ a. still-bind (read_m ci f) _ (still-read ci f) (λ fv.
+    still-bind (traverse (read_m ci) args) _ (still-reads ci args) (λ vs u. refl))) m
+
+still-s_apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Still (s_apply bs dl fv vs)
+still-s_apply bs dl fv vs m = grind
+
+still-probe : (fv : Value) (xs : List Value) (m : Machine) → seen (probe fv xs m).1 ≡ seen m
+still-probe fv xs m = grind
+
+still-made_found : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Still (made_found bs dl fv vs o)
+still-made_found bs dl fv vs (some (Runs k)) = λ m. grind (still-s_apply bs dl fv vs m)
+still-made_found bs dl fv vs (some NoMethod) = λ m. refl
+still-made_found bs dl fv vs (some (Ambiguous a)) = λ m. refl
+still-made_found bs dl fv vs (some GaveUp) = λ m. refl
+still-made_found bs dl fv vs none = λ m. refl
+
+still-s_fn : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Still (s_fn bs dl fv vs)
+still-s_fn bs dl fv vs m =
+  let bp = still-probe fv vs m in
+  let bf = still-made_found bs dl fv vs (probe fv vs m).0 (probe fv vs m).1 in
+  grind (bp, bf, still-s_apply bs dl fv vs m)
+
+-- The world ask (#3540 B1) leaves the machine as it was.
+still-world_m : Still world_m
+still-world_m m = refl
+
+still-bare : (fv : Value) (vs : List Value) → Still (ready_m (bare_m fv vs))
+still-bare fv vs m = grind
+
+still-hidden : (n : List ℕ) (e : Exception) → Still (hidden n e)
+still-hidden n e m = grind (λ (fv : Value) (xs : List Value). still-probe fv xs m)
+
+still-deferred_found : (bs : Option (List Code)) (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched) → Still (deferred_found bs fv vs x o)
+still-deferred_found bs fv vs x (some NoMethod) = λ m. refl
+still-deferred_found bs fv vs x (some (Runs k)) = still-s_apply bs (decl_of fv) fv vs
+still-deferred_found bs fv vs x (some (Ambiguous a)) = still-s_apply bs (decl_of fv) fv vs
+still-deferred_found bs fv vs x (some GaveUp) = λ m. refl
+still-deferred_found bs fv vs x none = λ m. refl
+
+still-deferred : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (x : Exception) → Still (deferred bs n vs x)
+still-deferred bs n vs x m =
+  elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → seen (deferred bs n vs x m).1 ≡ seen m) [
+    | none ↦ λ h2. grind only (h2)
+    | some fv ↦ λ h2.
+        let bp = still-probe fv vs m in
+        let bf = still-deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1 in
+        grind only (h2, bp, bf)
+  ] refl
+
+still-settled : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (r : Step Called × Machine) → seen (settled bs n vs r).1 ≡ seen r.1
+still-settled bs n vs (done c, m) = refl
+still-settled bs n vs (stop x, m) =
+  elim (defers x) as (λ c. defers x ≡ c → seen (settled bs n vs (stop x, m)).1 ≡ seen m) [
+    | false ↦ λ h. grind only (h)
+    | true ↦ λ h. grind only (h, still-deferred bs n vs x m)
+  ] refl
+
+-- `Base.rethrow()` changes nothing (#2091).
+still-rethrow : Still rethrow_m
+still-rethrow m = elim (top (excs m)) as (λ o. top (excs m) ≡ o → seen (rethrow_m m).1 ≡ seen m) [
+    | some y ↦ λ e. grind (e)
+    | none ↦ λ e. grind (e)
+  ] refl
+
+still-static_param : (bs : Option (List Code)) (ci : Code) (j k : ℕ) → Still (local_step bs ci j (i.static_param k))
+still-static_param bs ci j k m = elim (static_at (Frame.statics (Machine.frame m)) k) as
+    (λ z. static_at (Frame.statics (Machine.frame m)) k ≡ z → seen (local_step bs ci j (i.static_param k) m).1 ≡ seen m) [
+  | some v ↦ λ e. grind (e)
+  | none ↦ λ e. grind (e)
+  ] refl
+
+still-enter : (ci : Code) (j l : ℕ) → Still (enter_m ci j l)
+still-enter ci j l m = grind
+
+still-leave : (k : ℕ) → Still (leave_m k)
+still-leave k m = grind
+
+-- A `new`'s step: an immutable instance stored, or a mutable one's cell asked of the binding (`new_cell`).
+still-new_m : (j : ℕ) (vs : List Value) → Still (new_m j vs)
+still-new_m j vs m = grind
+
+still-reserve_struct : (j : ℕ) (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (ninit : ℕ) → Still (reserve_struct_v j n mu fs v ninit)
+still-reserve_struct j n mu fs v ninit m = grind
+
+-- What the operands `xs` give at `m`, if they do, is in `T`.
+abbrev pub Takes : Code → List Operand → Machine → (List Value → Type 0) → Type 0
+Takes ci xs m T = (vs : List Value) → (traverse (read_m ci) xs m).0 ≡ done vs → T vs
+
+-- A call's names allowed, by what its operands give: where it is one of `Core`'s declarations, or a builtin
+-- called by its name, by a value or by `Core._apply_iterate`.
+abbrev pub SplatOk : (ℕ → List ℕ → Type 0) → Code → List Operand → Machine → Type 0
+SplatOk A ci (it ∷ g ∷ args) m = (fv : Value) (f : List ℕ) → (read_m ci g m).0 ≡ done fv → b.builtin_of fv ≡ some f
+  → Takes ci args m (λ cs. (vs : List Value) → splats cs ≡ done vs → Sets A f vs)
+SplatOk A ci xs m = Unit {0}
+
+abbrev pub CallOk : (ℕ → List ℕ → Type 0) → Code → List Operand → Machine → Type 0
+CallOk A ci [] m = Unit {0}
+CallOk A ci (g ∷ args) m =
+  (is_declare_op g ≡ true → Takes ci args m (Names A))
+  × ((f : List ℕ) → by_name g ≡ true → (callee_m ci g m).0 ≡ done f → Takes ci args m (Sets A f))
+  × ((fv : Value) (f : List ℕ) → by_name g ≡ false → (read_m ci g m).0 ≡ done fv → b.builtin_of fv ≡ some f → Takes ci args m (Sets A f))
+  × (is_apply_iterate g ≡ true → SplatOk A ci args m)
+
+abbrev pub RhsOk : (ℕ → List ℕ → Type 0) → Code → Rhs → Machine → Type 0
+RhsOk A ci (i.rhs_call xs) m = CallOk A ci xs m
+RhsOk A ci (i.rhs_atom x) m = Unit {0}
+
+-- An assignment's own name allowed; a slot has none, and Base's and Core's are refused.
+abbrev pub TargetOk : (ℕ → List ℕ → Type 0) → Target → Type 0
+TargetOk A (i.to_global i.main n) = A 0 n
+TargetOk A (i.to_global (i.user k) n) = A k n
+TargetOk A x = Unit {0}
+
+abbrev pub DestOk : (ℕ → List ℕ → Type 0) → Dest → Type 0
+DestOk A (to_ssa j) = Unit {0}
+DestOk A (to_place x) = TargetOk A x
+
+callee-same : (ci : Code) (g : Operand) (m : Machine) → (callee_m ci g m).1 ≡ m
+callee-same ci (i.global i.main n) m = refl
+callee-same ci (i.global i.base n) m = refl
+callee-same ci (i.global i.core n) m = refl
+callee-same ci (i.global (i.user k) n) m = refl
+callee-same ci (i.slot s) m = closed-bind (Kept (λ n. n)) (kept-closed (λ n. n)) (read_m ci (i.slot s)) (λ v. throw {A = List ℕ} unsupported) (λ n. refl) (λ v n. refl) m
+callee-same ci (i.ssa j) m = closed-bind (Kept (λ n. n)) (kept-closed (λ n. n)) (read_m ci (i.ssa j)) (λ v. throw {A = List ℕ} unsupported) (λ n. refl) (λ v n. refl) m
+callee-same ci (i.literal w) m = closed-bind (Kept (λ n. n)) (kept-closed (λ n. n)) (read_m ci (i.literal w)) (λ v. throw {A = List ℕ} unsupported) (λ n. refl) (λ v n. refl) m
+
+-- The name in Base that a method declared for the imported `f` would bind: Base's own function where Verne holds no value for
+-- it (`make_base_fn`), if any.
+abbrev pub made_for : List ℕ → Process → Option (List ℕ)
+made_for f p = elim (pr.cur_find f p) [
+  | some k ↦ elim (md.extend_error k (pr.module_shown (Process.current p) p) (modules_of p) (base_globals_of p)) [
+      | some e ↦ lacking k e
+      | none ↦ none
+    ]
+  | none ↦ none
+]
+
+abbrev pub FunctionOk : (ℕ → List ℕ → Type 0) → List ℕ → Process → Type 0
+FunctionOk A f p = A (Process.current p) f × ((g : List ℕ) → made_for f p ≡ some g → A 1 g)
+
+-- Every name of the running module allowed.
+abbrev pub AnyHere : (ℕ → List ℕ → Type 0) → Process → Type 0
+AnyHere A p = (n : List ℕ) → A (Process.current p) n
+
+-- What a statement can bind, allowed.
+abbrev pub StmtOk : (ℕ → List ℕ → Type 0) → Code → XStmt → Machine → Type 0
+StmtOk A ci (julia (i.call xs)) m = CallOk A ci xs m
+StmtOk A ci (julia (i.assign x r)) m = TargetOk A x × RhsOk A ci r m
+StmtOk A ci (julia (i.declare_function f)) m = FunctionOk A f (Machine.process m)
+StmtOk A ci (julia (i.declare_type n x)) m = A (Process.current (Machine.process m)) n
+StmtOk A ci (julia (i.declare_struct n x mu fs ts ps ninit)) m = A (Process.current (Machine.process m)) n
+StmtOk A ci (julia (i.declare_const n x)) m = A (Process.current (Machine.process m)) n
+StmtOk A ci (julia (i.declare_global n x)) m = A 0 n
+StmtOk A ci (julia (i.fill_struct x ts)) m = AnyHere A (Machine.process m)
+StmtOk A ci (julia other) m = Unit {0}
+
+pop_to-same : (v : Value) (m : Machine) → seen (pop_to v m).1 ≡ seen m
+pop_to-same v m = grind
+
+the_exception-same : (j : ℕ) (m : Machine) → seen (the_exception_m j m).1 ≡ seen m
+the_exception-same j m = grind
+
+-- Where a statement stores what a call or a question gives, allowed.
+abbrev pub StoresOk : (ℕ → List ℕ → Type 0) → XStmt → Type 0
+StoresOk A (julia (i.assign x r)) = TargetOk A x
+StoresOk A (julia other) = Unit {0}
+
+abbrev pub ControlOk : (ℕ → List ℕ → Type 0) → SControl → Type 0
+ControlOk A (plain c) = Unit {0}
+ControlOk A (s_call k fr dst) = DestOk A dst
+ControlOk A (s_ask q dst) = DestOk A dst
+
+plain-control : (A : ℕ → List ℕ → Type 0) (x : Step Control) → Gives (ControlOk A) (map_step plain x)
+plain-control A (done c) = tt
+plain-control A (stop y) = tt
+
+on_called-control : (A : ℕ → List ℕ → Type 0) (dst : Dest) (c : Called) → DestOk A dst → Yields (ControlOk A) (on_called dst c)
+on_called-control A dst (ready v) al m = plain-control A (deliver dst v m).0
+on_called-control A dst (enter k fr) al m = al
+on_called-control A dst (asked q) al m = al
+
+s_foreign-control : (A : ℕ → List ℕ → Type 0) (f : Foreign) (dst : Dest) (vs : List Value) → DestOk A dst → Yields (ControlOk A) (s_foreign f dst vs)
+s_foreign-control A f dst vs al m =
+  elim (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) as (λ o. Gives (ControlOk A) (own_or_ask dst o (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m).0) [
+    | some o ↦ plain-control A (replied dst o m).0
+    | none ↦ al
+  ]
+
+new-control : (A : ℕ → List ℕ → Type 0) (j : ℕ) (vs : List Value) → Yields (ControlOk A) (new_m j vs)
+new-control A j vs m = grind
+
+-- A statement's controls go where it stores.
+s_step-control : (A : ℕ → List ℕ → Type 0) (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) → StoresOk A st → Yields (ControlOk A) (s_step bs ci j st)
+s_step-control A bs ci j (julia (i.call xs)) al = yields-bind (ControlOk A) (s_call_with bs ci xs) _ (λ c. on_called-control A (to_ssa j) c tt)
+s_step-control A bs ci j (julia (i.assign x r)) al = yields-bind (ControlOk A) (s_rhs_with bs ci r) _ (λ c. on_called-control A (to_place x) c al)
+s_step-control A bs ci j (julia (i.foreign_call f xs)) al = yields-bind (ControlOk A) (traverse (read_m ci) xs) _ (λ vs. s_foreign-control A f (to_ssa j) vs tt)
+s_step-control A bs ci j (julia (i.foreign_global e x)) al = yields-bind (ControlOk A) (read_m ci x) _ (λ v m. tt)
+s_step-control A bs ci j (julia (i.new_struct xs)) al = yields-bind (ControlOk A) (traverse (read_m ci) xs) _ (λ vs. new-control A j vs)
+s_step-control A bs ci j (julia other) al = λ m. plain-control A (local_step bs ci j other m).0
+
+told-control : {S : Type 0} {A : ℕ → List ℕ → Type 0} (fa : Answers S) (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) (ms : Machine × S) (c : SControl)
+    → StoresOk A st → (told_m fa (s_step bs ci j st) ms).0 ≡ done c → ControlOk A c
+told-control {A = A} fa bs ci j st ms c al e = subst (Gives (ControlOk A)) e (told_m-gives (ControlOk A) fa (s_step bs ci j st) ms (s_step-control A bs ci j st al))
+
+-- A throw caught, or not, moves the frame alone.
+caught-seen : {S : Type 0} (j : ℕ) (x : Step Control × (Machine × S)) → seen (caught j x).1.0 ≡ seen x.1.0
+caught-seen j (done c, ms) = refl
+caught-seen j (stop y, ms) = ap look (catch-process y j ms.0)
+
+-- A branch has a property that both its arms have.
+arm : {X : Type 0} (E : X → Type 0) (c : Bool) (x y : X) → E x → E y → E (cond c x y)
+arm E true x y hx hy = hx
+arm E false x y hx hy = hy
+
+-- A declaration leaves the running module as it was.
+declare-current : (k : ℕ) (n : List ℕ) (s : Bool) (p : Process) → Process.current (module_declare k n s p) ≡ Process.current p
+declare-current k n s p = grind
+
+-- A builtin called by what dispatch finds for the function of its name, or as the builtin.
+abbrev by_op : Option (List Code) → List ℕ → List Value → Machine → Step Called × Machine
+by_op bs f vs m = elim (b.fn_of_op (b.op_of f)) [
+    | some fv ↦ s_found bs f fv vs (probe fv vs m).0 (probe fv vs m).1
+    | none ↦ guarded bs f vs m
+  ]
+
+-- Operands are read with no change to the machine.
+reads-same : (ci : Code) (xs : List Operand) (m : Machine) → (traverse (read_m ci) xs m).1 ≡ m
+reads-same ci xs m = closed-each (Kept (λ n. n)) (kept-closed (λ n. n)) (read_m ci) (λ x n. refl) xs m
+
+mod _ {R : Process → Process → Type 0} {A : ℕ → List ℕ → Type 0} (ru : Rule R A) where
+  -- The relation between two machines: between their processes.
+  abbrev Run : Machine → Machine → Type 0
+  Run m n = R (Machine.process m) (Machine.process n)
+
+  run-closed : Closed Run
+  run-closed = (λ m. ru.closed.0 (Machine.process m), λ a b c. ru.closed.1 (Machine.process a) (Machine.process b) (Machine.process c))
+
+  abbrev Keeps : {X : Type 0} → MS Machine X → Type 0
+  Keeps k = fs.Keeps Run k
+
+  same-run : (m n : Machine) → seen n ≡ seen m → Run m n
+  same-run m n e = ru.still (Machine.process m) (Machine.process n) e
+
+  -- ---- A builtin
+
+  -- A binding written after a change of the definitions alone.
+  after-defs : (p : Process) (ds : Defs) (q : Process) → R (with_defs ds p) q → R p q
+  after-defs p ds q h = ru.closed.1 p (with_defs ds p) q (ru.still p (with_defs ds p) refl) h
+
+  typed_store_p-rule : (a : Bool × List ℕ × ℕ × Value) (p : Process) → (a.0 ≡ false → A 0 a.1) → R p (rf.typed_store_p a p).1
+  typed_store_p-rule a p h = elim a.0 as (λ c. a.0 ≡ c → R p (rf.typed_store_p a p).1) [
+      | true ↦ λ e. rw (e) (ru.closed.0 p)
+      | false ↦ λ e. elim (rf.isa_h a.1 a.2 a.3 (defs_of p)).0 as (λ o. (rf.isa_h a.1 a.2 a.3 (defs_of p)).0 ≡ o → R p (rf.typed_store_p a p).1) [
+          | ok w ↦ λ e2. rw (e, e2) (after-defs p (rf.isa_h a.1 a.2 a.3 (defs_of p)).1 _ (ru.kinds 0 a.1 (pr.typed a.2 (some w)) (with_defs (rf.isa_h a.1 a.2 a.3 (defs_of p)).1 p) (h e)))
+          | thrown y ↦ λ e2. rw (e, e2) (ru.still p (with_defs (rf.isa_h a.1 a.2 a.3 (defs_of p)).1 p) refl)
+        ] refl
+    ] refl
+
+  run_builtin-rule : (a : ℕ) (n : List ℕ) (vs : List Value) (p : Process) → Sets A n vs → R p (rf.run_builtin a n vs p).1
+  run_builtin-rule a n vs p sets =
+    let G = R p (rf.run_builtin a n vs p).1 in
+    elim (b.proc_op (b.op_of n)) as (λ c. b.proc_op (b.op_of n) ≡ c → G) [
+      | true ↦ λ e. elim (ops.is_get_world_counter (b.op_of n)) as (λ c. ops.is_get_world_counter (b.op_of n) ≡ c → G) [
+       | true ↦ λ wc. rw (e, wc) (ru.closed.0 p)
+       | false ↦ λ wc. elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c → G) [
+          | true ↦ λ mc. elim (md.typed_target (b.op_of n) vs (globals_of p)) as (λ o. md.typed_target (b.op_of n) vs (globals_of p) ≡ o → G) [
+              | some x ↦ λ et. rw (e, wc, mc, et) (typed_store_p-rule x p (λ f.
+                  let t = typed_target-named (b.op_of n) vs (globals_of p) x et f in sets t.0 0 x.1 t.1))
+              | none ↦ λ et. elim (md.module_store (b.op_of n) vs (globals_of p) (modules_of p))
+                  as (λ o. md.module_store (b.op_of n) vs (globals_of p) (modules_of p) ≡ o → G) [
+                  | some x ↦ λ ms. rw (e, wc, mc, et, ms)
+                      (let t = module_store-named (b.op_of n) vs (globals_of p) (modules_of p) x ms in ru.assigns x.0 x.1 x.2 p (sets t.0 x.0 x.1 t.1))
+                  | none ↦ λ ms. rw (e, wc, mc, et, ms) (ru.closed.0 p)
+                ] refl
+            ] refl
+          | false ↦ λ mc. rw (e, wc, mc) (ru.still p _ refl)
+        ] refl
+       ] refl
+      | false ↦ λ e. elim (rf.heap_args (Defs.decls (defs_of p)) (heap_of p) n vs)
+          as (λ o. rf.heap_args (Defs.decls (defs_of p)) (heap_of p) n vs ≡ o → G) [
+            | some ws ↦ λ hh. rw (e, hh) (ru.still p _ (printed-look _ p))
+            | none ↦ λ hh. rw (e, hh) (ru.closed.0 p)
+          ] refl
+    ] refl
+
+  -- ---- A call
+
+  of-still : {X : Type 0} (k : MS Machine X) → Still k → Keeps k
+  of-still k h m = same-run m (k m).1 (h m)
+
+  -- A branch, by each arm.
+  either : {X : Type 0} (m : Machine) (c : Bool) (x y : X × Machine) → Run m x.1 → Run m y.1 → Run m (cond c x y).1
+  either m true x y hx hy = hx
+  either m false x y hx hy = hy
+
+  either-m : {X : Type 0} (m : Machine) (c : Bool) (k h : MS Machine X) → (c ≡ true → Run m (k m).1) → (c ≡ false → Run m (h m).1) → Run m (cond c k h m).1
+  either-m m true k h hx hy = hx refl
+  either-m m false k h hx hy = hy refl
+
+  -- A sequence whose first part leaves the machine as it was, by what that part gives.
+  then-step : {X Y : Type 0} (x : Step X × Machine) (h : X → MS Machine Y) (m : Machine) → x.1 ≡ m
+      → ((a : X) → x.0 ≡ done a → Run m (h a m).1) → Run m (bind_step x h).1
+  then-step (done a, t) h m e hh = subst (λ z. Run m (h a z).1) (sym e) (hh a refl)
+  then-step (stop y, t) h m e hh = subst (λ z. Run m z) (sym e) (run-closed.0 m)
+
+  reads-then : {Y : Type 0} (ci : Code) (xs : List Operand) (h : List Value → MS Machine Y) (m : Machine)
+      → Takes ci xs m (λ vs. Run m (h vs m).1) → Run m (bind (traverse (read_m ci) xs) h m).1
+  reads-then ci xs h m hh = then-step (traverse (read_m ci) xs m) h m (reads-same ci xs m) hh
+
+  invoke-rule : (f : List ℕ) (vs : List Value) → Sets A f vs → Keeps (invoke f vs)
+  invoke-rule f vs h m = run_builtin-rule (frame_at m) f vs (Machine.process m) h
+
+  ready-rule : (k : MS Machine Value) → Keeps k → Keeps (ready_m k)
+  ready-rule k h m = h m
+
+  plain-rule : (k : MS Machine Control) → Keeps k → Keeps (plain_m k)
+  plain-rule k h m = h m
+
+  declare_global_m-rule : (vs : List Value) → Names A vs → Keeps (declare_global_m vs)
+  declare_global_m-rule vs h m = elim (declare_args vs) as (λ o. declare_args vs ≡ o → Run m (declare_global_m vs m).1) [
+      | some a ↦ λ e. rw (e) (ru.declares a.0 a.1 a.2 (Machine.process m) (h a.0 a.1 (declare_args-named vs a e)))
+      | none ↦ λ e. same-run m (declare_global_m vs m).1 (grind (e))
+    ] refl
+
+  declare_const_call-rule : (vs : List Value) → Names A vs → Keeps (declare_const_call vs)
+  declare_const_call-rule vs h m =
+    elim (md.const_target vs (globals_of (Machine.process m)) (modules_of (Machine.process m)))
+      as (λ o. md.const_target vs (globals_of (Machine.process m)) (modules_of (Machine.process m)) ≡ o → Run m (declare_const_call vs m).1) [
+      | some a ↦ λ e. rw (e) (ru.defines a.0 a.1 a.2 (Machine.process m)
+          (h a.0 a.1 (const_target-named vs (globals_of (Machine.process m)) (modules_of (Machine.process m)) a e)))
+      | none ↦ λ e. rw (e) (invoke-rule (bytes "declare_const") vs (λ s. h) m)
+    ] refl
+
+  decl_op_m-rule : (f : List ℕ) (vs : List Value) → Names A vs → Keeps (decl_op_m f vs)
+  decl_op_m-rule f vs h =
+    closed-cond (λ a. Keeps a) (same f (bytes "#constfields")) (constfields_m vs) (cond (same f (bytes "declare_const")) (declare_const_call vs) (declare_global_m vs))
+      (of-still (constfields_m vs) (still-constfields_m vs))
+      (closed-cond (λ a. Keeps a) (same f (bytes "declare_const")) (declare_const_call vs) (declare_global_m vs) (declare_const_call-rule vs h) (declare_global_m-rule vs h))
+
+  ptr_or-rule : (f : List ℕ) (vs : List Value) (k : MS Machine Called) → Keeps k → Keeps (ptr_or f vs k)
+  ptr_or-rule f vs k hk m =
+    elim (ptr_called (defs_of (Machine.process m)) f vs) as (λ o. ptr_called (defs_of (Machine.process m)) f vs ≡ o → Run m (ptr_or f vs k m).1) [
+      | some c ↦ λ p. rw (p) (run-closed.0 m)
+      | none ↦ λ p. rw (p) (hk m)
+    ] refl
+
+  invoked-rule : (f : List ℕ) (vs : List Value) → Sets A f vs → Keeps (invoked f vs)
+  invoked-rule f vs h = closed-cond (λ a. Keeps a) (world_ask f vs) world_m (ptr_or f vs (ready_m (invoke f vs))) (of-still world_m still-world_m)
+    (ptr_or-rule f vs (ready_m (invoke f vs)) (ready-rule (invoke f vs) (invoke-rule f vs h)))
+
+  settled-rule : (bs : Option (List Code)) (f : List ℕ) (vs : List Value) (e : Exception) (m : Machine) → Run m (settled bs f vs (hidden f e m)).1
+  settled-rule bs f vs e m = same-run m (settled bs f vs (hidden f e m)).1 (still-settled bs f vs (hidden f e m) ∙ still-hidden f e m)
+
+  invoke_settled-rule : (bs : Option (List Code)) (f : List ℕ) (vs : List Value) → Sets A f vs → Keeps (invoke_settled bs f vs)
+  invoke_settled-rule bs f vs h m =
+    elim (invoke f vs m).0 as (λ o. (invoke f vs m).0 ≡ o → Run m (invoke_settled bs f vs m).1) [
+      | done v ↦ λ e. rw (e) (invoke-rule f vs h m)
+      | stop y ↦ λ e. rw (e) (run-closed.1 m (invoke f vs m).1 (settled bs f vs (hidden f y (invoke f vs m).1)).1 (invoke-rule f vs h m)
+          (settled-rule bs f vs y (invoke f vs m).1))
+    ] refl
+
+  builtin_run-rule : (bs : Option (List Code)) (f : List ℕ) (vs : List Value) → Sets A f vs → Keeps (builtin_run bs f vs)
+  builtin_run-rule bs f vs h m =
+    elim (world_ask f vs) as (λ c. world_ask f vs ≡ c → Run m (builtin_run bs f vs m).1) [
+      | true ↦ λ e. rw (e) (run-closed.0 m)
+      | false ↦ λ e. rw (e) (ptr_or-rule f vs (invoke_settled bs f vs) (invoke_settled-rule bs f vs h) m)
+    ] refl
+
+  guarded-rule : (bs : Option (List Code)) (f : List ℕ) (vs : List Value) → Sets A f vs → Keeps (guarded bs f vs)
+  guarded-rule bs f vs h m =
+    let G = Run m (guarded bs f vs m).1 in
+    let c1 = eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) f vs in
+    let c2 = closed f && all_owned (pr.Defs.decls (defs_of (Machine.process m))) vs && not (any_base (seals_of (Machine.process m)) vs) in
+    let c3 = made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) f vs in
+    elim c1 as (λ c. c1 ≡ c → G) [
+      | true ↦ λ e1. rw (e1) (run-closed.0 m)
+      | false ↦ λ e1. elim c2 as (λ c. c2 ≡ c → G) [
+          | true ↦ λ e2. rw (e1, e2) (run-closed.0 m)
+          | false ↦ λ e2. elim c3 as (λ c. c3 ≡ c → G) [
+              | true ↦ λ e3. rw (e1, e2, e3) (run-closed.0 m)
+              | false ↦ λ e3. rw (e1, e2, e3) (builtin_run-rule bs f vs h m)
+            ] refl
+        ] refl
+    ] refl
+
+  s_found-rule : (bs : Option (List Code)) (f : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Sets A f vs → Keeps (s_found bs f fv vs o)
+  s_found-rule bs f fv vs (some NoMethod) h = guarded-rule bs f vs h
+  s_found-rule bs f fv vs (some (Runs k)) h = λ m.
+    let c1 = base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits f vs m) in
+    elim c1 as (λ c. c1 ≡ c → Run m (s_found bs f fv vs (some (Runs k)) m).1) [
+      | true ↦ λ e. rw (e) (guarded-rule bs f vs h m)
+      | false ↦ λ e. rw (e) (of-still (s_apply bs (decl_of fv) fv vs) (still-s_apply bs (decl_of fv) fv vs) m)
+    ] refl
+  s_found-rule bs f fv vs (some (Ambiguous a)) h = of-still (s_apply bs (decl_of fv) fv vs) (still-s_apply bs (decl_of fv) fv vs)
+  s_found-rule bs f fv vs (some GaveUp) h = λ m. run-closed.0 m
+  s_found-rule bs f fv vs none h = guarded-rule bs f vs h
+
+  s_fn-rule : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Keeps (s_fn bs dl fv vs)
+  s_fn-rule bs dl fv vs = of-still (s_fn bs dl fv vs) (still-s_fn bs dl fv vs)
+
+  s_base-rule : (bs : Option (List Code)) (f : List ℕ) (vs : List Value) → Sets A f vs → Keeps (s_base bs f vs)
+  s_base-rule bs f vs h m =
+    elim (read_base (frame_at m) f (Machine.process m)) as (λ r. read_base (frame_at m) f (Machine.process m) ≡ r → Run m (s_base bs f vs m).1) [
+      | ok fv ↦ λ e. rw (e) (s_fn-rule bs (decl_of fv) fv vs m)
+      | thrown y ↦ λ e. rw (e) (guarded-rule bs f vs h m)
+    ] refl
+
+  s_builtin_op-rule : (bs : Option (List Code)) (f : List ℕ) (vs : List Value) (m : Machine) → Sets A f vs → Run m (by_op bs f vs m).1
+  s_builtin_op-rule bs f vs m h =
+    elim (b.fn_of_op (b.op_of f)) as (λ o. b.fn_of_op (b.op_of f) ≡ o → Run m (by_op bs f vs m).1) [
+      | none ↦ λ e. rw (e) (guarded-rule bs f vs h m)
+      | some fv ↦ λ e. rw (e) (run-closed.1 m (probe fv vs m).1 (s_found bs f fv vs (probe fv vs m).0 (probe fv vs m).1).1 (same-run m (probe fv vs m).1 (still-probe fv vs m))
+          (s_found-rule bs f fv vs (probe fv vs m).0 h (probe fv vs m).1))
+    ] refl
+
+  -- A keyword call binds nothing: `kwcall` is not `setglobal!`, and a call of it with no function has no name to bind.
+  kw_values-rule : (vs : List Value) → Keeps (kw_values vs)
+  kw_values-rule (a ∷ fv ∷ vs) m = run-closed.0 m
+  kw_values-rule (a ∷ []) m = invoke-rule (bytes "kwcall") (a ∷ []) (λ s k x e. absurd (grind (e))) m
+  kw_values-rule [] m = invoke-rule (bytes "kwcall") [] (λ s k x e. absurd (cc (e))) m
+
+  s_kw_found-rule : (bs : Option (List Code)) (kf : Value) (vs : List Value) (o : Option Dispatched) → Keeps (s_kw_found bs kf vs o)
+  s_kw_found-rule bs kf vs (some NoMethod) = ready-rule (kw_values vs) (kw_values-rule vs)
+  s_kw_found-rule bs kf vs (some (Runs k)) = of-still (s_apply bs (decl_of kf) kf vs) (still-s_apply bs (decl_of kf) kf vs)
+  s_kw_found-rule bs kf vs (some (Ambiguous a)) = of-still (s_apply bs (decl_of kf) kf vs) (still-s_apply bs (decl_of kf) kf vs)
+  s_kw_found-rule bs kf vs (some GaveUp) = ready-rule (kw_values vs) (kw_values-rule vs)
+  s_kw_found-rule bs kf vs none = ready-rule (kw_values vs) (kw_values-rule vs)
+
+  s_kw-rule : (bs : Option (List Code)) (vs : List Value) → Keeps (s_kw bs vs)
+  s_kw-rule bs vs m =
+    elim (b.fn_of_op (b.op_of (bytes "kwcall"))) as (λ o. b.fn_of_op (b.op_of (bytes "kwcall")) ≡ o → Run m (s_kw bs vs m).1) [
+      | none ↦ λ e. rw (e) (kw_values-rule vs m)
+      | some kf ↦ λ e. rw (e) (run-closed.1 m (probe kf vs m).1 (s_kw_found bs kf vs (probe kf vs m).0 (probe kf vs m).1).1 (same-run m (probe kf vs m).1 (still-probe kf vs m))
+          (s_kw_found-rule bs kf vs (probe kf vs m).0 (probe kf vs m).1))
+    ] refl
+
+  s_builtin-rule : (bs : Option (List Code)) (f : List ℕ) (vs : List Value) → Sets A f vs → Keeps (s_builtin bs f vs)
+  s_builtin-rule bs f vs h m =
+    let D = cond (may_take f vs || meets_base f vs m) (by_op bs f vs m) (guarded bs f vs m) in
+    let B = cond (eqb (b.op_of f) 0) (s_base bs f vs m) D in
+    either m (same f (bytes "kwcall")) (s_kw bs vs m) B (s_kw-rule bs vs m)
+      (either m (eqb (b.op_of f) 0) (s_base bs f vs m) D (s_base-rule bs f vs h m)
+        (either m (may_take f vs || meets_base f vs m) (by_op bs f vs m) (guarded bs f vs m) (s_builtin_op-rule bs f vs m h) (guarded-rule bs f vs h m)))
+
+  -- One of the calls that are no builtin's: `Core.apply_type`, a `where`, or a declaration; or else `k`.
+  decl_or-rule : (ci : Code) (g : Operand) (f : List ℕ) (vs : List Value) {X : Type 0} (w : MS Machine Value → MS Machine X) (k : MS Machine X)
+      → ((a : MS Machine Value) (m : Machine) → Run m (a m).1 → Run m (w a m).1) → (is_declare_op g ≡ true → Names A vs)
+      → (m : Machine) → Run m (k m).1 → Run m (cond (is_apply_type g) (w (apply_type_m vs)) (cond (is_where_op g) (w (where_m f vs))
+          (cond (is_declare_op g) (w (decl_op_m f vs)) k)) m).1
+  decl_or-rule ci g f vs w k hw hd m hk =
+    let D = cond (is_declare_op g) (w (decl_op_m f vs)) k in
+    let W = cond (is_where_op g) (w (where_m f vs)) D in
+    either-m m (is_apply_type g) (w (apply_type_m vs)) W (λ e. hw (apply_type_m vs) m (of-still (apply_type_m vs) (still-apply_type vs) m)) (λ e.
+      either-m m (is_where_op g) (w (where_m f vs)) D (λ e2. hw (where_m f vs) m (of-still (where_m f vs) (still-where_m f vs) m)) (λ e2.
+        either-m m (is_declare_op g) (w (decl_op_m f vs)) k (λ e3. hw (decl_op_m f vs) m (decl_op_m-rule f vs (hd e3) m)) (λ e3. hk)))
+
+  s_named-rule : (bs : Option (List Code)) (ci : Code) (g : Operand) (args : List Operand) (m : Machine) → by_name g ≡ true → CallOk A ci (g ∷ args) m
+      → Run m (s_named bs ci g args m).1
+  s_named-rule bs ci g args m nm al =
+    then-step (callee_m ci g m) _ m (callee-same ci g m) (λ f ef.
+      reads-then ci args _ m (λ vs ev. decl_or-rule ci g f vs ready_m (s_builtin bs f vs) (λ a n h. h) (λ e. al.0 e vs ev) m (s_builtin-rule bs f vs (al.1 f nm ef vs ev) m)))
+
+  builtin_called-rule : (ci : Code) (g : Operand) (args : List Operand) (m : Machine) → by_name g ≡ true → CallOk A ci (g ∷ args) m
+      → Run m (builtin_called ci g args m).1
+  builtin_called-rule ci g args m nm al =
+    either-m m (own_op g) (ready_m (builtin_call ci g args)) (bind (callee_m ci g) (λ f. bind (traverse (read_m ci) args) (λ vs. invoked f vs)))
+      (λ e. then-step (callee_m ci g m) _ m (callee-same ci g m) (λ f ef. reads-then ci args _ m (λ vs ev.
+        decl_or-rule ci g f vs (λ a. a) (invoke f vs) (λ a n h. h) (λ e2. al.0 e2 vs ev) m (invoke-rule f vs (al.1 f nm ef vs ev) m))))
+      (λ e. then-step (callee_m ci g m) _ m (callee-same ci g m) (λ f ef. reads-then ci args _ m (λ vs ev. invoked-rule f vs (al.1 f nm ef vs ev) m)))
+
+  s_value_call-rule : (bs : Option (List Code)) (fv : Value) (vs : List Value) → ((f : List ℕ) → b.builtin_of fv ≡ some f → Sets A f vs)
+      → Keeps (s_value_call bs fv vs)
+  s_value_call-rule bs fv vs h m =
+    elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → Run m (s_value_call bs fv vs m).1) [
+      | some f ↦ λ e. rw (e) (closed-cond (λ a. Keeps a) (has_bodies bs) (s_builtin bs f vs) (invoked f vs)
+          (s_builtin-rule bs f vs (h f e)) (invoked-rule f vs (h f e)) m)
+      | none ↦ λ e. rw (e) (closed-cond (λ a. Keeps a) (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (throw (not_callable fv vs))
+          (s_fn-rule bs (decl_of fv) fv vs) (λ n. run-closed.0 n) m)
+    ] refl
+
+  s_user_call-rule : (bs : Option (List Code)) (ci : Code) (g : Operand) (args : List Operand) (m : Machine) → by_name g ≡ false → CallOk A ci (g ∷ args) m
+      → Run m (s_user_call bs ci g args m).1
+  s_user_call-rule bs ci g args m nm al = then-step (read_m ci g m) _ m refl (λ fv ef.
+    elim (b.builtin_of fv) as (λ o. b.builtin_of fv ≡ o → Run m (elim o as (λ x. MS Machine Called) [
+        | some f ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs f vs))
+            (bind (traverse (read_m ci) args) (λ vs. invoked f vs))
+        | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+      ] m).1) [
+      | some f ↦ λ e. either-m m (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs f vs)) (bind (traverse (read_m ci) args) (λ vs. invoked f vs))
+          (λ hb. reads-then ci args _ m (λ vs ev. s_builtin-rule bs f vs (al.2 fv f nm ef e vs ev) m))
+          (λ hb. reads-then ci args _ m (λ vs ev. invoked-rule f vs (al.2 fv f nm ef e vs ev) m))
+      | none ↦ λ e. reads-then ci args _ m (λ vs ev. either-m m (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs))
+          (λ hb. s_fn-rule bs (decl_of fv) fv vs m) (λ hb. of-still (bare_m fv vs) (still-bare fv vs) m))
+    ] refl)
+
+  s_splat-rule : (bs : Option (List Code)) (ci : Code) (xs : List Operand) (m : Machine) → SplatOk A ci xs m → Run m (s_splat_m bs ci xs m).1
+  s_splat-rule bs ci [] m al = run-closed.0 m
+  s_splat-rule bs ci (x ∷ []) m al = run-closed.0 m
+  s_splat-rule bs ci (it ∷ g ∷ args) m al =
+    then-step (read_m ci it m) _ m refl (λ iv ei. then-step (read_m ci g m) _ m refl (λ fv ef. reads-then ci args _ m (λ cs ec.
+      elim (splats cs) as (λ r. splats cs ≡ r → Run m (s_splat_then bs fv r m).1) [
+        | done vs ↦ λ es. s_value_call-rule bs fv vs (λ f eb. al fv f ef eb cs ec vs es) m
+        | stop y ↦ λ es. run-closed.0 m
+      ] refl)))
+
+  s_call-rule : (bs : Option (List Code)) (ci : Code) (xs : List Operand) (m : Machine) → CallOk A ci xs m → Run m (s_call_with bs ci xs m).1
+  s_call-rule bs ci [] m al = run-closed.0 m
+  s_call-rule bs ci (g ∷ args) m al =
+    let N = cond (has_bodies bs) (s_named bs ci g args) (builtin_called ci g args) in
+    let B = cond (by_name g) N (s_user_call bs ci g args) in
+    let S = cond (is_apply_iterate g) (s_splat_m bs ci args) B in
+    either-m m (is_kwcall g) (cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args))) (cond (is_rethrow g args) rethrow_m S)
+      (λ e. either-m m (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args))
+        (λ hb. reads-then ci args _ m (λ vs ev. s_kw-rule bs vs m)) (λ hb. of-still (kwcall_m ci args) (still-kwcall ci args) m))
+      (λ e. either-m m (is_rethrow g args) rethrow_m S (λ e2. of-still rethrow_m still-rethrow m)
+        (λ e2. either-m m (is_apply_iterate g) (s_splat_m bs ci args) B (λ e3. s_splat-rule bs ci args m (al.3 e3))
+          (λ e3. either-m m (by_name g) N (s_user_call bs ci g args)
+            (λ nm. either-m m (has_bodies bs) (s_named bs ci g args) (builtin_called ci g args) (λ hb. s_named-rule bs ci g args m nm al) (λ hb. builtin_called-rule ci g args m nm al))
+            (λ nm. s_user_call-rule bs ci g args m nm al))))
+
+  s_rhs-rule : (bs : Option (List Code)) (ci : Code) (x : Rhs) (m : Machine) → RhsOk A ci x m → Run m (s_rhs_with bs ci x m).1
+  s_rhs-rule bs ci (i.rhs_call xs) m al = s_call-rule bs ci xs m al
+  s_rhs-rule bs ci (i.rhs_atom x) m al = run-closed.0 m
+
+  -- ---- A value stored
+
+  after_bind-rule : (c : Bool) (m : Machine) (r : Step Control × Machine) → Run m r.1 → Run m (after_bind c r).1
+  after_bind-rule true m r h = h
+  after_bind-rule false m r h = h
+
+  store_typed-rule : (n : List ℕ) (v : Value) (p : Process) → A 0 n → R p (rf.store_typed n v p).1
+  store_typed-rule n v p h =
+    elim (pr.checked_type (pr.find n (globals_of p))) as (λ o. pr.checked_type (pr.find n (globals_of p)) ≡ o → R p (rf.store_typed n v p).1) [
+      | none ↦ λ e. rw (e) (ru.closed.0 p)
+      | some t ↦ λ e. elim (rf.convert_h t v (defs_of p)).0 as (λ o. (rf.convert_h t v (defs_of p)).0 ≡ o → R p (rf.store_typed n v p).1) [
+          | ok w ↦ λ e2. rw (e, e2) (after-defs p (rf.convert_h t v (defs_of p)).1 _ (ru.kinds 0 n (pr.typed t (some w)) (with_defs (rf.convert_h t v (defs_of p)).1 p) h))
+          | thrown y ↦ λ e2. rw (e, e2) (ru.still p (with_defs (rf.convert_h t v (defs_of p)).1 p) refl)
+        ] refl
+    ] refl
+
+  store-rule : (x : Target) (v : Value) → TargetOk A x → Keeps (store x v)
+  store-rule (i.to_slot s) v h m = run-closed.0 m
+  store-rule (i.to_global i.main n) v h m =
+    let c = pr.assignable (pr.find_at (frame_at m) n (globals_of (Machine.process m))) in
+    let P : Step Control × Process → Step Control × Machine = λ r. (r.0, with_process r.1 m) in
+    let x = cond c (done next, module_assign 0 n v (Machine.process m)) (go_on (rf.store_typed n v (Machine.process m)).0, (rf.store_typed n v (Machine.process m)).1) in
+    after_bind-rule (fresh_main (frame_at m) n v (Machine.process m)) m (P x)
+      (elim c as (λ c2. Run m (P (cond c2 (done next, module_assign 0 n v (Machine.process m)) (go_on (rf.store_typed n v (Machine.process m)).0, (rf.store_typed n v (Machine.process m)).1))).1) [
+        | true ↦ ru.assigns 0 n v (Machine.process m) h
+        | false ↦ store_typed-rule n v (Machine.process m) h
+      ])
+  store-rule (i.to_global (i.user k) n) v h m =
+    let P = λ (o : Option Exception). elim o as (λ x. Step Control × Process) [
+        | some e ↦ (stop e, Machine.process m)
+        | none ↦ (done next, module_assign k n v (Machine.process m))
+      ] in
+    after_bind-rule (fresh_user k n v (Machine.process m)) m ((P (md.user_store_blocks k n (modules_of (Machine.process m)))).0, with_process (P (md.user_store_blocks k n (modules_of (Machine.process m)))).1 m)
+      (elim (md.user_store_blocks k n (modules_of (Machine.process m))) as (λ o. R (Machine.process m) (P o).1) [
+        | some e ↦ run-closed.0 m
+        | none ↦ ru.assigns k n v (Machine.process m) h
+      ])
+  store-rule (i.to_global i.base n) v h m = run-closed.0 m
+  store-rule (i.to_global i.core n) v h m = run-closed.0 m
+
+  deliver-rule : (d : Dest) (v : Value) → DestOk A d → Keeps (deliver d v)
+  deliver-rule (to_ssa j) v h m = run-closed.0 m
+  deliver-rule (to_place x) v h m = store-rule x v h m
+
+  on_called-rule : (d : Dest) (c : Called) → DestOk A d → Keeps (on_called d c)
+  on_called-rule d (ready v) h m = deliver-rule d v h m
+  on_called-rule d (enter k fr) h m = run-closed.0 m
+  on_called-rule d (asked q) h m = run-closed.0 m
+
+  replied-rule : (d : Dest) (o : Outcome) → DestOk A d → Keeps (replied d o)
+  replied-rule d (ok v) h m = deliver-rule d v h m
+  replied-rule d (thrown y) h m = run-closed.0 m
+
+  s_foreign-rule : (f : Foreign) (d : Dest) (vs : List Value) → DestOk A d → Keeps (s_foreign f d vs)
+  s_foreign-rule f d vs h m =
+    elim (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) as (λ o. Run m (own_or_ask d o (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m).1) [
+      | some o ↦ replied-rule d o h m
+      | none ↦ run-closed.0 m
+    ]
+
+  -- ---- A definition, and a declaration
+
+  put_defined-rule : (x : Defs × Bool) (p : Process) → R p (put_defined x p)
+  put_defined-rule (ds, true) p = after-defs p ds (append (with_defs ds p)) (ru.moved (with_defs ds p))
+  put_defined-rule (ds, false) p = ru.still p (with_defs ds p) refl
+
+  define_vals-rule : (e : Exception) (dl : Node) (vs : List Value) (k : ℕ) (va : Bool) → Keeps (define_vals e dl vs k va)
+  define_vals-rule e dl vs k va m =
+    let c = reached dl vs va (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) in
+    elim c as (λ x. c ≡ x → Run m (define_vals e dl vs k va m).1) [
+      | true ↦ λ e1. elim (d.type_handles vs []) as (λ o. d.type_handles vs [] ≡ o → Run m (define_vals e dl vs k va m).1) [
+          | some hs ↦ λ e2. rw (e1, e2) (put_defined-rule (d.define_defs (defs_of (Machine.process m)) dl hs k va (newest (Machine.process m))) (Machine.process m))
+          | none ↦ λ e2. rw (e1, e2) (put_defined-rule (pm.define_open (defs_of (Machine.process m)) dl vs [] k va (newest (Machine.process m))) (Machine.process m))
+        ] refl
+      | false ↦ λ e1. rw (e1) (run-closed.0 m)
+    ] refl
+
+  define_gvals-rule : (e : Exception) (h : ℕ) (vs ws : List Value) (k : ℕ) (va : Bool) → Keeps (define_gvals e h vs ws k va)
+  define_gvals-rule e h [] ws k va m = run-closed.0 m
+  define_gvals-rule e h (v ∷ vs) ws k va m =
+    put_defined-rule (pm.define_gopen (defs_of (Machine.process m)) h vs ws k va (newest (Machine.process m))) (Machine.process m)
+
+  define_typed-rule : (vs : List Value) (k : ℕ) (va : Bool) → Keeps (define_typed vs k va)
+  define_typed-rule vs k va m =
+    elim (typed_callee vs (defs_of (Machine.process m))) as (λ o. typed_callee vs (defs_of (Machine.process m)) ≡ o → Run m (define_typed vs k va m).1) [
+      | some c ↦ λ e. rw (e) (define_vals-rule unsupported c (drop 1 vs) k va m)
+      | none ↦ λ e. elim (open_callee vs (defs_of (Machine.process m))) as (λ o. open_callee vs (defs_of (Machine.process m)) ≡ o → Run m (define_typed vs k va m).1) [
+          | some h ↦ λ e2. rw (e, e2) (define_gvals-rule (refused 1521) h vs [] k va m)
+          | none ↦ λ e2. rw (e, e2) (run-closed.0 m)
+        ] refl
+    ] refl
+
+  reads-each : {Y : Type 0} (ci : Code) (xs : List Operand) (h : List Value → MS Machine Y) → ((vs : List Value) → Keeps (h vs)) → Keeps (bind (traverse (read_m ci) xs) h)
+  reads-each ci xs h hh m = reads-then ci xs h m (λ vs e. hh vs m)
+
+  define_import-rule : (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Keeps (define_import ci f ts k va)
+  define_import-rule ci f ts k va m =
+    let G = Run m (define_import ci f ts k va m).1 in
+    elim (pr.cur_find f (Machine.process m)) as (λ o. pr.cur_find f (Machine.process m) ≡ o → G) [
+      | none ↦ λ e. rw (e) (run-closed.0 m)
+      | some b ↦ λ e.
+          let o = md.fn_of (md.imp_value none b (modules_of (Machine.process m)) (base_globals_of (Machine.process m))) in
+          elim o as (λ x. o ≡ x → G) [
+            | none ↦ λ e2. rw (e, e2) (run-closed.0 m)
+            | some dl ↦ λ e2. rw (e, e2) (reads-each ci ts (λ vs. define_vals (refused 1570) (Nominal dl) vs k va) (λ vs. define_vals-rule (refused 1570) (Nominal dl) vs k va) m)
+          ] refl
+    ] refl
+
+  define_m-rule : (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) → Keeps (define_m ci f ts k va)
+  define_m-rule ci f ts k va m =
+    let G = Run m (define_m ci f ts k va m).1 in
+    let o = d.callee_node (pr.Defs.store (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m)) in
+    elim (eqb (length f) 0) as (λ c. eqb (length f) 0 ≡ c → G) [
+      | true ↦ λ e. rw (e) (reads-each ci ts (λ vs. define_typed vs k va) (λ vs. define_typed-rule vs k va) m)
+      | false ↦ λ e. elim o as (λ x. o ≡ x → G) [
+          | some c ↦ λ e2. rw (e, e2) (reads-each ci ts (λ vs. define_vals unsupported c vs k va) (λ vs. define_vals-rule unsupported c vs k va) m)
+          | none ↦ λ e2. rw (e, e2) (define_import-rule ci f ts k va m)
+        ] refl
+    ] refl
+
+  define_wvals-rule : (dl : Node) (vs ws : List Value) (k : ℕ) (va : Bool) → Keeps (define_wvals dl vs ws k va)
+  define_wvals-rule dl vs ws k va m =
+    let c = reached dl vs va (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) in
+    elim c as (λ x. c ≡ x → Run m (define_wvals dl vs ws k va m).1) [
+      | true ↦ λ e. rw (e) (put_defined-rule (pm.define_open (defs_of (Machine.process m)) dl vs ws k va (newest (Machine.process m))) (Machine.process m))
+      | false ↦ λ e. rw (e) (run-closed.0 m)
+    ] refl
+
+  define_wtyped-rule : (vs ws : List Value) (k : ℕ) (va : Bool) → Keeps (define_wtyped vs ws k va)
+  define_wtyped-rule vs ws k va m =
+    elim (typed_callee vs (defs_of (Machine.process m))) as (λ o. typed_callee vs (defs_of (Machine.process m)) ≡ o → Run m (define_wtyped vs ws k va m).1) [
+      | some c ↦ λ e. rw (e) (define_wvals-rule c (drop 1 vs) ws k va m)
+      | none ↦ λ e. elim (open_callee vs (defs_of (Machine.process m))) as (λ o. open_callee vs (defs_of (Machine.process m)) ≡ o → Run m (define_wtyped vs ws k va m).1) [
+          | some h ↦ λ e2. rw (e, e2) (define_gvals-rule (refused 1505) h vs ws k va m)
+          | none ↦ λ e2. rw (e, e2) (run-closed.0 m)
+        ] refl
+    ] refl
+
+  define_where-rule : (ci : Code) (f : List ℕ) (ts vs : List Operand) (k : ℕ) (va : Bool) → Keeps (define_where ci f ts vs k va)
+  define_where-rule ci f ts vs k va m =
+    let G = Run m (define_where ci f ts vs k va m).1 in
+    let o = d.callee_node (pr.Defs.store (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m)) in
+    elim (eqb (length f) 0) as (λ c. eqb (length f) 0 ≡ c → G) [
+      | true ↦ λ e. rw (e) (reads-each ci ts (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws k va)) (λ xs.
+          reads-each ci vs (λ ws. define_wtyped xs ws k va) (λ ws. define_wtyped-rule xs ws k va)) m)
+      | false ↦ λ e. elim o as (λ x. o ≡ x → G) [
+          | some c ↦ λ e2. rw (e, e2) (reads-each ci ts (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws k va)) (λ xs.
+              reads-each ci vs (λ ws. define_wvals c xs ws k va) (λ ws. define_wvals-rule c xs ws k va)) m)
+          | none ↦ λ e2. rw (e, e2) (run-closed.0 m)
+        ] refl
+    ] refl
+
+  cur_declare_const-rule : (t : List ℕ) (v : Value) (p : Process) → A (Process.current p) t → R p (cur_declare_const t v p)
+  cur_declare_const-rule t v p h =
+    ru.closed.1 p (module_declare (Process.current p) t false p) (cur_declare_const t v p) (ru.declares (Process.current p) t false p h)
+      (ru.defines (Process.current (module_declare (Process.current p) t false p)) t v (module_declare (Process.current p) t false p)
+        (subst (λ k. A k t) (sym (declare-current (Process.current p) t false p)) h))
+
+  type_const-rule : (t : List ℕ) (v : Value) (p : Process) → A (Process.current p) t → R p (type_const t v p)
+  type_const-rule t v p h = arm (λ q. R p q) (eqb (get_or t 0 0) 35) (cur_define_const t v p) (cur_declare_const t v p)
+    (ru.defines (Process.current p) t v p h) (cur_declare_const-rule t v p h)
+
+  new_type-rule : (t : List ℕ) (dc : Decl) (m : Machine) → A (Process.current (Machine.process m)) t → Run m (new_type t dc m).1
+  new_type-rule t dc m h =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let dn = length (pr.Defs.decls defs) in
+    let st = intern (pr.Defs.store defs) (Nominal dn) in
+    let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (dc ∷ []);
+         table = pr.Defs.table defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
+         names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs;
+         consts = pr.Defs.consts defs } in
+    let x = typ (ty_a st.1) (Decl.qual dc ++ decl_name_shown t) in
+    arm (λ (r : Step Control × Machine). Run m r.1) (valid_name t || eqb (get_or t 0 0) 35) _ _
+      (arm (λ (r : Step Control × Process). R p r.1) (ltb dn (2 ^ 32)) _ _
+        (arm (λ (r : Step Control × Process). R p r.1) (ltb st.1 (2 ^ 32)) _ _ (after-defs p defs2 (type_const t x (with_defs defs2 p)) (type_const-rule t x (with_defs defs2 p) h))
+          (ru.still p (with_defs defs2 p) refl))
+        (run-closed.0 m))
+      (run-closed.0 m)
+
+  declared_type-rule : (t : List ℕ) (dc : Decl) (m : Machine) → A (Process.current (Machine.process m)) t → Run m (declared_type t dc m).1
+  declared_type-rule t dc0 m h =
+    let p = Machine.process m in
+    let dc = d.homed (Process.current p) dc0 in
+    let c1 = d.bound_to (pr.Defs.store (defs_of p)) (pr.Defs.decls (defs_of p)) dc (pr.cur_find t p) in
+    let c2 = d.type_bindable (pr.cur_find t p) in
+    either m c1 (done next, m) (cond c2 (new_type t dc m) (stop unsupported, m)) (run-closed.0 m)
+      (either m c2 (new_type t dc m) (stop unsupported, m) (new_type-rule t dc m h) (run-closed.0 m))
+
+  declare_type-rule : (t : List ℕ) (v : Value) (m : Machine) → A (Process.current (Machine.process m)) t → Run m (declare_type_v t v m).1
+  declare_type-rule t v m h =
+    let ds = defs_of (Machine.process m) in
+    let o = d.super_of (pr.Defs.store ds) (pr.Defs.decls ds) v in
+    elim o as (λ x. o ≡ x → Run m (declare_type_v t v m).1) [
+      | none ↦ λ e. rw (e) (run-closed.0 m)
+      | some sup ↦ λ e. rw (e) (declared_type-rule t (d.abstract_decl t sup (decl_qual t (Machine.process m))) m h)
+    ] refl
+
+  declare_struct-rule : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value) (ninit : ℕ) (m : Machine) → A (Process.current (Machine.process m)) t
+      → Run m (declare_struct_v t mu fs v vs ninit m).1
+  declare_struct-rule t mu fs v vs ninit m h =
+    let ds = defs_of (Machine.process m) in
+    let o = d.super_of (pr.Defs.store ds) (pr.Defs.decls ds) v in
+    let G = Run m (declare_struct_v t mu fs v vs ninit m).1 in
+    elim o as (λ x. o ≡ x → G) [
+      | none ↦ λ e. rw (e) (run-closed.0 m)
+      | some sup ↦ λ e. elim (d.type_handles vs []) as (λ x. d.type_handles vs [] ≡ x → G) [
+          | some hs ↦ λ e2. rw (e, e2) (declared_type-rule t _ m h)
+          | none ↦ λ e2. elim (d.non_type vs) as (λ x. d.non_type vs ≡ x → G) [
+              | some y ↦ λ e3. rw (e, e2, e3) (run-closed.0 m)
+              | none ↦ λ e3. rw (e, e2, e3) (run-closed.0 m)
+            ] refl
+        ] refl
+    ] refl
+
+  declare_param-rule : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs ps : List Value) (m : Machine) → A (Process.current (Machine.process m)) t
+      → Run m (declare_param_v t mu fs v vs ps m).1
+  declare_param-rule t mu fs v vs ps m h =
+    let p = Machine.process m in
+    let G = Run m (declare_param_v t mu fs v vs ps m).1 in
+    let c1 = not (eqb (length (pr.cur_qual p)) 0) in
+    let c2 = pm.name_free (pr.cur_find t p) in
+    let w = pm.declare_params t mu fs v vs ps (defs_of p) in
+    elim c1 as (λ c. c1 ≡ c → G) [
+      | true ↦ λ e. rw (e) (run-closed.0 m)
+      | false ↦ λ e. elim c2 as (λ c. c2 ≡ c → G) [
+          | false ↦ λ e2. rw (e, e2) (run-closed.0 m)
+          | true ↦ λ e2. elim w.0 as (λ o. w.0 ≡ o → G) [
+              | ok x ↦ λ e3. rw (e, e2, e3) (after-defs p w.1 (cur_declare_const t x (with_defs w.1 p)) (cur_declare_const-rule t x (with_defs w.1 p) h))
+              | thrown y ↦ λ e3. rw (e, e2, e3) (ru.still p (with_defs w.1 p) refl)
+            ] refl
+        ] refl
+    ] refl
+
+  declare_const-rule : (t : List ℕ) (v : Value) (m : Machine) → A (Process.current (Machine.process m)) t → Run m (declare_const_v t v m).1
+  declare_const-rule t v m h =
+    arm (λ (r : Step Control × Process). R (Machine.process m) r.1) (pr.constable (pr.cur_find t (Machine.process m))) _ _
+      (ru.defines (Process.current (Machine.process m)) t v (Machine.process m) h) (run-closed.0 m)
+
+  declare_global_t-rule : (t : List ℕ) (v : Value) (p : Process) → A 0 t → R p (rf.declare_global_t t v p).1
+  declare_global_t-rule t (typ (ty_a g) tn) p h =
+    let c = pr.type_case (rf.has_type (defs_of p) g (pr.type_held (pr.find t (globals_of p)))) (pr.find t (globals_of p)) in
+    arm (λ (r : Outcome × Process). R p r.1) (eqb c 0) _ _ (ru.kinds 0 t (pr.typed g none) p h)
+      (arm (λ (r : Outcome × Process). R p r.1) (eqb c 1) _ _ (ru.closed.0 p) (ru.closed.0 p))
+  declare_global_t-rule t v p h = ru.closed.0 p
+
+  declare_global-rule : (t : List ℕ) (v : Value) (m : Machine) → A 0 t → Run m (declare_global_v t v m).1
+  declare_global-rule t v m h =
+    arm (λ (r : Step Control × Process). R (Machine.process m) r.1) (eqb (Process.current (Machine.process m)) 0) _ _
+      (declare_global_t-rule t v (Machine.process m) h) (run-closed.0 m)
+
+  -- A function declared: its own name in the running module, or, for an imported function of Base's that Verne holds
+  -- no value for, that function's name in Base.
+  declare_imported-rule : (f : List ℕ) (p : Process) → ((g : List ℕ) → made_for f p ≡ some g → A 1 g) → R p (declare_imported f p).1
+  declare_imported-rule f p h =
+    elim (pr.cur_find f p) as (λ o. pr.cur_find f p ≡ o → R p (declare_imported f p).1) [
+      | none ↦ λ e. rw (e) (ru.closed.0 p)
+      | some k ↦ λ e.
+          let x = md.extend_error k (pr.module_shown (Process.current p) p) (modules_of p) (base_globals_of p) in
+          elim x as (λ o. x ≡ o → R p (declare_imported f p).1) [
+            | none ↦ λ e2. rw (e, e2) (ru.closed.0 p)
+            | some y ↦ λ e2. elim (lacking k y) as (λ o. lacking k y ≡ o → R p (declare_imported f p).1) [
+                | none ↦ λ e3. rw (e, e2, e3) (ru.closed.0 p)
+                | some g ↦ λ e3. rw (e, e2, e3) (after-defs p (d.declare_defs (defs_of p) g []) (make_base_fn g p)
+                    (ru.defines 1 g _ (with_defs (d.declare_defs (defs_of p) g []) p) (h g (rw (e, e2, e3) refl))))
+              ] refl
+          ] refl
+    ] refl
+
+  declare_function-rule : (f : List ℕ) (m : Machine) → FunctionOk A f (Machine.process m) → Run m (declare_m f m).1
+  declare_function-rule f m h =
+    let p = Machine.process m in
+    let G = Run m (declare_m f m).1 in
+    let c0 = ltb (length (pr.Defs.decls (defs_of p))) (2 ^ 32) && ltb (suc (newest p)) (2 ^ 64) in
+    let c2 = not (eqb (length (decl_qual f p)) 0) && not (valid_name f || eqb (get_or f 0 0) 35) in
+    elim c0 as (λ c. c0 ≡ c → G) [
+      | false ↦ λ e. rw (e) (run-closed.0 m)
+      | true ↦ λ e. elim (d.binding_case (pr.cur_find f p)) as (λ n. d.binding_case (pr.cur_find f p) ≡ n → G) [
+          | zero ↦ λ e1. elim (sees_type f p) as (λ c. sees_type f p ≡ c → G) [
+              | true ↦ λ e2. rw (e, e1, e2) (run-closed.0 m)
+              | false ↦ λ e2. elim c2 as (λ c. c2 ≡ c → G) [
+                  | true ↦ λ e3. rw (e, e1, e2, e3) (run-closed.0 m)
+                  | false ↦ λ e3. rw (e, e1, e2, e3)
+                      (let q = cur_define_const f (function (length (pr.Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p in
+                       ru.closed.1 p q (with_defs (d.declare_defs (defs_of p) f (decl_qual f p)) q)
+                         (ru.defines (Process.current p) f (function (length (pr.Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p h.0) (ru.still q (with_defs (d.declare_defs (defs_of p) f (decl_qual f p)) q) refl))
+                ] refl
+            ] refl
+          | suc k ↦ λ e1. elim (eqb k 0) as (λ c. eqb k 0 ≡ c → G) [
+              | true ↦ λ e2. rw (e, e1, e2) (run-closed.0 m)
+              | false ↦ λ e2. elim (eqb k 1) as (λ c. eqb k 1 ≡ c → G) [
+                  | true ↦ λ e3. rw (e, e1, e2, e3) (run-closed.0 m)
+                  | false ↦ λ e3. rw (e, e1, e2, e3) (declare_imported-rule f p h.1)
+                ] refl
+            ] refl
+        ] refl
+    ] refl
+
+  filled-rule : (x : Value) (k : ℕ) (hs : List ℕ) (m : Machine) → AnyHere A (Machine.process m) → Run m (filled x k hs m).1
+  filled-rule x k hs m h =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let G = Run m (filled x k hs m).1 in
+    let o = get_elem? (pr.Defs.decls defs) k in
+    elim o as (λ y. o ≡ y → G) [
+      | none ↦ λ e. rw (e) (run-closed.0 m)
+      | some dc ↦ λ e.
+          let c1 = d.type_bindable (pr.cur_find (Decl.name dc) p) in
+          let c2 = d.redefined_as (pr.Defs.store defs) (pr.Defs.decls defs) k dc hs (pr.cur_find (Decl.name dc) p) in
+          let q = cond c2 p (cur_define_const (Decl.name dc) x p) in
+          elim c1 as (λ c. c1 ≡ c → G) [
+            | false ↦ λ e2. rw (e, e2) (run-closed.0 m)
+            | true ↦ λ e2. rw (e, e2) (ru.closed.1 p q _ (arm (λ z. R p z) c2 p (cur_define_const (Decl.name dc) x p) (ru.closed.0 p) (ru.defines (Process.current p) (Decl.name dc) x p (h (Decl.name dc))))
+                (ru.still q _ refl))
+          ] refl
+    ] refl
+
+  fill_struct-rule : (x : Value) (vs : List Value) (m : Machine) → AnyHere A (Machine.process m) → Run m (fill_struct_v x vs m).1
+  fill_struct-rule x vs m h =
+    let defs = defs_of (Machine.process m) in
+    let G = Run m (fill_struct_v x vs m).1 in
+    let o = reserved_of (pr.Defs.store defs) (pr.Defs.decls defs) x in
+    elim o as (λ y. o ≡ y → G) [
+      | none ↦ λ e. rw (e) (run-closed.0 m)
+      | some k ↦ λ e. elim (get_elem? (pr.Defs.decls defs) k) as (λ y. get_elem? (pr.Defs.decls defs) k ≡ y → G) [
+          | none ↦ λ e2. rw (e, e2) (run-closed.0 m)
+          | some dc ↦ λ e2. elim (d.type_handles vs []) as (λ y. d.type_handles vs [] ≡ y → G) [
+              | some hs ↦ λ e3. elim (eqb (length hs) (length (Decl.fields dc))) as (λ c. eqb (length hs) (length (Decl.fields dc)) ≡ c → G) [
+                  | true ↦ λ e4. rw (e, e2, e3, e4) (rw (e2) at (filled-rule x k hs m h))
+                  | false ↦ λ e4. rw (e, e2, e3, e4) (run-closed.0 m)
+                ] refl
+              | none ↦ λ e3. elim (d.non_type vs) as (λ y. d.non_type vs ≡ y → G) [
+                  | some y ↦ λ e4. rw (e, e2, e3, e4) (run-closed.0 m)
+                  | none ↦ λ e4. rw (e, e2, e3, e4) (run-closed.0 m)
+                ] refl
+            ] refl
+        ] refl
+    ] refl
+
+  -- ---- A statement
+
+  -- An action, then what each of its values gives.
+  after-rule : {X Y : Type 0} (k : MS Machine X) (h : X → MS Machine Y) (m : Machine) → Run m (k m).1 → ((a : X) → Keeps (h a)) → Run m (bind k h m).1
+  after-rule k h m hk hh = run-closed.1 m (k m).1 (bind_step (k m) h).1 hk (closed-step Run run-closed (k m) h hh)
+
+  -- A value read, then an action from the same machine.
+  read-then : {Y : Type 0} (ci : Code) (x : Operand) (h : Value → MS Machine Y) (m : Machine) → ((v : Value) → Run m (h v m).1) → Run m (bind (read_m ci x) h m).1
+  read-then ci x h m hh = then-step (read_m ci x m) h m refl (λ v e. hh v)
+
+  -- **A statement's step** is in the relation, where the names that it can bind are allowed.
+  pub rule-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt) (m : Machine) → StmtOk A ci st m → Run m (s_step bs ci j st m).1
+  rule-s_step bs ci j (julia (i.call xs)) m al = after-rule (s_call_with bs ci xs) (on_called (to_ssa j)) m (s_call-rule bs ci xs m al) (λ c. on_called-rule (to_ssa j) c tt)
+  rule-s_step bs ci j (julia (i.assign x r)) m al = after-rule (s_rhs_with bs ci r) (on_called (to_place x)) m (s_rhs-rule bs ci r m al.1) (λ c. on_called-rule (to_place x) c al.0)
+  rule-s_step bs ci j (julia (i.atom x)) m al = read-then ci x _ m (λ v. run-closed.0 m)
+  rule-s_step bs ci j (julia (i.goto l)) m al = run-closed.0 m
+  rule-s_step bs ci j (julia (i.gotoifnot c l)) m al = same-run m (s_step bs ci j (julia (i.gotoifnot c l)) m).1 (closed-bind (Kept seen) (kept-closed seen) (read_m ci c) _ (still-read ci c) (λ v u. refl) m)
+  rule-s_step bs ci j (julia (i.ret x)) m al = read-then ci x _ m (λ v. run-closed.0 m)
+  rule-s_step bs ci j (julia i.unreachable) m al = run-closed.0 m
+  rule-s_step bs ci j (julia (i.foreign_call f xs)) m al = reads-each ci xs (s_foreign f (to_ssa j)) (λ vs. s_foreign-rule f (to_ssa j) vs tt) m
+  rule-s_step bs ci j (julia (i.foreign_global e x)) m al = read-then ci x _ m (λ v. run-closed.0 m)
+  rule-s_step bs ci j (julia (i.newvar s)) m al = run-closed.0 m
+  rule-s_step bs ci j (julia (i.isdefined s)) m al = run-closed.0 m
+  rule-s_step bs ci j (julia (i.declare_function f)) m al = declare_function-rule f m al
+  rule-s_step bs ci j (julia (i.define_method f ts [] k)) m al = define_m-rule ci f ts k (isva_at bs k) m
+  rule-s_step bs ci j (julia (i.define_method f ts (v ∷ vs) k)) m al = define_where-rule ci f ts (v ∷ vs) k (isva_at bs k) m
+  rule-s_step bs ci j (julia (i.static_param k)) m al = of-still (local_step bs ci j (i.static_param k)) (still-static_param bs ci j k) m
+  rule-s_step bs ci j (julia (i.enter l)) m al = of-still (enter_m ci j l) (still-enter ci j l) m
+  rule-s_step bs ci j (julia (i.leave hs)) m al = of-still (leave_m (length hs)) (still-leave (length hs)) m
+  rule-s_step bs ci j (julia (i.pop_exception h)) m al = read-then ci h pop_to m (λ v. same-run m (pop_to v m).1 (pop_to-same v m))
+  rule-s_step bs ci j (julia i.the_exception) m al = same-run m (the_exception_m j m).1 (the_exception-same j m)
+  rule-s_step bs ci j (julia (i.declare_type n x)) m al = read-then ci x (λ v. declare_type_v n v) m (λ v. declare_type-rule n v m al)
+  rule-s_step bs ci j (julia (i.new_struct xs)) m al = reads-each ci xs (new_m j) (λ vs. of-still (new_m j vs) (still-new_m j vs)) m
+  rule-s_step bs ci j (julia (i.declare_struct n x mu fs ts ps ninit)) m al =
+    read-then ci x _ m (λ v. reads-then ci ts _ m (λ vs e. reads-then ci ps _ m (λ pvs e2.
+      either-m m (eqb (length pvs) 0) (declare_struct_v n mu fs v vs ninit) (declare_param_v n mu fs v vs pvs)
+        (λ c. declare_struct-rule n mu fs v vs ninit m al) (λ c. declare_param-rule n mu fs v vs pvs m al))))
+  rule-s_step bs ci j (julia (i.declare_const n x)) m al = read-then ci x (λ v. declare_const_v n v) m (λ v. declare_const-rule n v m al)
+  rule-s_step bs ci j (julia (i.reserve_struct n x mu fs ninit)) m al =
+    read-then ci x (λ v. reserve_struct_v j n mu fs v ninit) m (λ v. of-still (reserve_struct_v j n mu fs v ninit) (still-reserve_struct j n mu fs v ninit) m)
+  rule-s_step bs ci j (julia (i.fill_struct x ts)) m al =
+    read-then ci x (λ v. bind (traverse (read_m ci) ts) (λ vs. fill_struct_v v vs)) m (λ v. reads-then ci ts (λ vs. fill_struct_v v vs) m (λ vs e. fill_struct-rule v vs m al))
+  rule-s_step bs ci j (julia (i.declare_global n x)) m al = read-then ci x (λ v. declare_global_v n v) m (λ v. declare_global-rule n v m al)
+  rule-s_step bs ci j (julia i.latestworld) m al = run-closed.0 m
+
+  -- ---- A run
+
+  -- A step's telling works from the machine with no event written yet, which binds what `m` does.
+  told-rule : {S X : Type 0} (fa : Answers S) (k : MS Machine X) (ms : Machine × S) → Run (quiet_m ms.0) (k (quiet_m ms.0)).1 → Run ms.0 (told_m fa k ms).1.0
+  unfolding told_m
+  told-rule fa k ms h =
+    run-closed.1 ms.0 (quiet_m ms.0) (told_m fa k ms).1.0 (same-run ms.0 (quiet_m ms.0) refl)
+      (run-closed.1 (quiet_m ms.0) (k (quiet_m ms.0)).1 (told_m fa k ms).1.0 h (same-run (k (quiet_m ms.0)).1 (told_m fa k ms).1.0 refl))
+
+  -- Two states of a run, with the binding's: between their processes.
+  abbrev pub Along : {S : Type 0} → Machine × S → Machine × S → Type 0
+  Along s t = R (Machine.process s.0) (Machine.process t.0)
+
+  pub along-closed : {S : Type 0} → Closed (Along {S = S})
+  along-closed = (λ s. run-closed.0 s.0, λ a b c. run-closed.1 a.0 b.0 c.0)
+
+  -- Every run of a body in `B` is in the relation.
+  abbrev AllRuns : {S : Type 0} → (Code → Machine × S → Type 0) → (Code → Machine × S → Result × (Machine × S)) → Type 0
+  AllRuns {S = S} B r = (body : Code) (s : Machine × S) → B body s → Along s (r body s).1
+
+  run_called-rule : {S : Type 0} (B : Code → Machine × S → Type 0) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (k : ℕ) (fr : Frame) (ms : Machine × S)
+      → ((body : Code) → body_at bs k ≡ some body → B body (with_frame fr ms.0, ms.1)) → AllRuns B r → Along ms (run_called r bs (enter k fr) ms).1
+  run_called-rule B r bs k fr ms hb hr =
+    elim (body_at bs k) as (λ o. body_at bs k ≡ o → Along ms (run_called r bs (enter k fr) ms).1) [
+      | none ↦ λ e. rw (e) (run-closed.0 ms.0)
+      | some body ↦ λ e. rw (e) (back (r body (with_frame fr ms.0, ms.1)) ms (hr body (with_frame fr ms.0, ms.1) (hb body e)))
+    ] refl
+    where
+      back : {S : Type 0} (x : Result × (Machine × S)) (ms : Machine × S) → Along ms x.1 → Along ms (returned_from x ms).1
+      back (finished o, y) ms h = h
+      back (out_of_fuel, y) ms h = h
+
+  -- A new cell's reply: the cell pushed, and a reference delivered.
+  grant-rule : (c : pr.Cell) (dst : Dest) (w : Reply) (m : Machine) → DestOk A dst → Run m (grant c dst w m).1
+  grant-rule c dst (fx.granted h) m al =
+    let m1 : Machine = with_process (pr.alloc c (Machine.process m)) m in
+    let v : Value = ref (pr.Cell.decl c) h (pr.Cell.name c) in
+    either m (eqb h (heap_end m)) (deliver dst v m1) (stop (refused 4831), m)
+      (run-closed.1 m m1 (deliver dst v m1).1 (same-run m m1 refl) (deliver-rule dst v al m1)) (run-closed.0 m)
+  grant-rule c dst (fx.returned v ws) m al = run-closed.0 m
+  grant-rule c dst (fx.threw y) m al = run-closed.0 m
+  grant-rule c dst (fx.refused z) m al = run-closed.0 m
+  grant-rule c dst fx.out_of_memory m al = run-closed.0 m
+  grant-rule c dst (fx.number n) m al = run-closed.0 m
+  grant-rule c dst (fx.pointed p q) m al = run-closed.0 m
+  grant-rule c dst fx.unmapped m al = run-closed.0 m
+
+  -- **A question answered**, whatever the binding and its reply: the heap changed at most, then the value delivered.
+  answered-rule : {S : Type 0} (fa : Answers S) (q : Asked) (dst : Dest) (ms : Machine × S) → DestOk A dst → Along ms (answered fa q dst ms).1
+  answered-rule fa (ask_call q) dst ms al =
+    let t = took q (fa.0 ms.1 (fx.call q)).0 ms.0 in
+    run-closed.1 ms.0 t.1 (replied dst t.0 t.1).1 (same-run ms.0 t.1 refl) (replied-rule dst t.0 al t.1)
+  answered-rule {S = S} fa (ask_new c) dst ms al =
+    arm (λ (x : Step Control × (Machine × S)). Along ms x.1) (ltb (heap_end ms.0) (2 ^ 32)) _ _ (grant-rule c dst (fa.0 ms.1 (fx.alloc (alloc_of c))).0 ms.0 al) (run-closed.0 ms.0)
+  answered-rule fa (ask_world v) dst ms al = replied-rule dst (fx.world_outcome (fa.0 ms.1 (fx.world v)).0) al ms.0
+  answered-rule fa (ask_resolve k dn) dst ms al = replied-rule dst (fx.resolved (heap_end ms.0) k dn (fa.0 ms.1 (fx.resolve k)).0) al ms.0
+  answered-rule fa (ask_address sg c o) dst ms al = replied-rule dst (fx.addressed sg o (fa.0 ms.1 (fx.address c)).0) al ms.0
+
+  -- **A step's control**: a callee's run, then its value delivered; or a question.
+  run_control-rule : {S : Type 0} (B : Code → Machine × S → Type 0) (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : SControl)
+      (ms : Machine × S) → ((k : ℕ) (fr : Frame) (dst : Dest) (body : Code) → c ≡ s_call k fr dst → body_at bs k ≡ some body → B body (with_frame fr ms.0, ms.1)) → AllRuns B r → ControlOk A c
+      → Along ms (run_control fa r bs c ms).1
+  run_control-rule B fa r bs (plain c) ms hb hr al = run-closed.0 ms.0
+  run_control-rule B fa r bs (s_call k fr dst) ms hb hr al =
+    run-closed.1 ms.0 (run_called r bs (enter k fr) ms).1.0 (bind_step (run_called r bs (enter k fr) ms) (λ v. on_m (deliver dst v))).1.0
+      (run_called-rule B r bs k fr ms (λ body e. hb k fr dst body refl e) hr)
+      (closed-step Along along-closed (run_called r bs (enter k fr) ms) (λ v. on_m (deliver dst v)) (λ v s. deliver-rule dst v al s.0))
+  run_control-rule B fa r bs (s_ask q dst) ms hb hr al = answered-rule fa q dst ms al
+
+  -- **A statement's step in a run**, a throw caught included.
+  pub rule-step : {S : Type 0} (B : Code → Machine × S → Type 0) (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+      (ci : Code) (j : ℕ) (st : XStmt) (ms : Machine × S) → StmtOk A ci st (quiet_m ms.0)
+      → ((k : ℕ) (fr : Frame) (dst : Dest) (body : Code) → (told_m fa (s_step bs ci j st) ms).0 ≡ done (s_call k fr dst) → body_at bs k ≡ some body → B body (with_frame fr (told_m fa (s_step bs ci j st) ms).1.0, (told_m fa (s_step bs ci j st) ms).1.1))
+      → AllRuns B r → Along ms (caught j (step_with fa r bs ci j st ms)).1
+  rule-step B fa r bs ci j st ms al hb hr =
+    let t = told_m fa (s_step bs ci j st) ms in
+    let x = step_with fa r bs ci j st ms in
+    run-closed.1 ms.0 x.1.0 (caught j x).1.0
+      (run-closed.1 ms.0 t.1.0 x.1.0 (told-rule fa (s_step bs ci j st) ms (rule-s_step bs ci j st (quiet_m ms.0) al))
+        (closed-then Along along-closed t (run_control fa r bs) (λ c e. run_control-rule B fa r bs c t.1 (λ k fr dst body u. hb k fr dst body (e ∙ ap done u)) hr (told-control fa bs ci j st ms c (dest-of ci st (quiet_m ms.0) al) e))))
+      (same-run x.1.0 (caught j x).1.0 (caught-seen j x))
+    where
+      -- Where a statement stores what a call or a question gives.
+      dest-of : (ci : Code) (st : XStmt) (m : Machine) → StmtOk A ci st m → StoresOk A st
+      dest-of ci (julia (i.assign x r)) m al = al.0
+      dest-of ci (julia other) m al = tt
+
+-- ---- Every depth and fuel
+
+-- The running module too, which no step of a run changes.
+rule-current : {R : Process → Process → Type 0} {A : ℕ → List ℕ → Type 0} → Rule R A → Rule (λ p q. R p q × (Process.current q ≡ Process.current p)) A
+rule-current {R = R} ru = record {
+  closed = (λ p. (ru.closed.0 p, refl), λ a b c ab bc. (ru.closed.1 a b c ab.0 bc.0, bc.1 ∙ ab.1));
+  still = λ p q e. (ru.still p q e, ap (λ l. l.4) e);
+  moved = λ p. (ru.moved p, refl);
+  assigns = λ k n v p h. (ru.assigns k n v p h, grind);
+  declares = λ k n s p h. (ru.declares k n s p h, declare-current k n s p);
+  defines = λ k n v p h. (ru.defines k n v p h, grind);
+  kinds = λ k n t p h. (ru.kinds k n t p h, grind)
+}
+
+-- A body all of whose statements bind only what `A` allows, run in module `c`.
+abbrev pub BodyOk : (ℕ → List ℕ → Type 0) → ℕ → Code → Type 0
+BodyOk A c ci = (i : ℕ) (st : XStmt) (m : Machine) → stmt_at ci i ≡ some st → Process.current (Machine.process m) ≡ c → StmtOk A ci st m
+
+abbrev pub BodiesOk : (ℕ → List ℕ → Type 0) → ℕ → Option (List Code) → Type 0
+BodiesOk A c bs = (k : ℕ) (body : Code) → body_at bs k ≡ some body → BodyOk A c body
+
+-- Between two states of a run: `R`, and the running module as it was.
+abbrev pub Kin : {S : Type 0} → (Process → Process → Type 0) → Machine × S → Machine × S → Type 0
+Kin R s t = R (Machine.process s.0) (Machine.process t.0) × (Process.current (Machine.process t.0) ≡ Process.current (Machine.process s.0))
+
+-- What holds before a body: it binds only what is allowed in the running module.
+abbrev pub Before : {S : Type 0} → (ℕ → List ℕ → Type 0) → ℕ → Code → Machine × S → Type 0
+Before A c ci s = BodyOk A c ci × (Process.current (Machine.process s.0) ≡ c)
+
+-- A statement of a body, given callees that keep to `R`.
+rule-place : {S : Type 0} {R : Process → Process → Type 0} {A : ℕ → List ℕ → Type 0} → Rule R A → (fa : Answers S) (bs : Option (List Code)) (c : ℕ)
+    → BodiesOk A c bs → (r : Code → Machine × S → Result × (Machine × S))
+    → ((b : Code) (s : Machine × S) → Before A c b s → Kin R s (r b s).1)
+    → (b : Code) (s : Machine × S) (i : ℕ) (st : XStmt) (t : Machine × S) → stmt_at b i ≡ some st → Before A c b s → Kin R s t
+    → Kin R s (caught i (step_with fa r bs b i st t)).1
+rule-place {S = S} {R = R} {A = A} ru fa bs c hb r hr b s i st t e p k =
+  let ru2 = rule-current ru in
+  let ct : Process.current (Machine.process t.0) ≡ c = k.1 ∙ p.1 in
+  let ok_here = p.0 i st (quiet_m t.0) e ct in
+  let told = told-rule ru2 fa (s_step bs b i st) t (rule-s_step ru2 bs b i st (quiet_m t.0) ok_here) in
+  ru2.closed.1 (Machine.process s.0) (Machine.process t.0) (Machine.process (caught i (step_with fa r bs b i st t)).1.0) k
+    (rule-step ru2 (Before A c) fa r bs b i st t ok_here (λ j fr dst body u h. (hb j body h, told.1 ∙ ct)) hr)
+
+-- **A run keeps to `R`**: through any binding `fa`, at every depth `d` and fuel `f`, from any statement `i`, at every
+-- end (a value, a throw that nothing caught, no fuel, no depth), with throws caught on the way.
+pub rule-run : {S : Type 0} {R : Process → Process → Type 0} {A : ℕ → List ℕ → Type 0} → Rule R A → (fa : Answers S) (bs : Option (List Code))
+    (ci : Code) (d f i : ℕ) (m : Machine) (s : S) → BodyOk A (Process.current (Machine.process m)) ci → BodiesOk A (Process.current (Machine.process m)) bs
+    → R (Machine.process m) (Machine.process (run_from_with fa (runner fa bs d) bs ci f i (m, s)).1.0)
+rule-run {S = S} {R = R} {A = A} ru fa bs ci d f i m s h hb =
+  let c = Process.current (Machine.process m) in
+  let ru2 = rule-current ru in
+  let cl : Closed (Kin {S = S} R) = along-closed ru2 in
+  let blind : (a t : Machine × S) (j : ℕ) → Kin R a t → Kin R a (flown j t.0, t.1) =
+      λ a t j k. cl.1 a t (flown j t.0, t.1) k (ru2.still (Machine.process t.0) (Machine.process (flown j t.0)) refl) in
+  let all : (g : ℕ) (b : Code) (a : Machine × S) → Before A c b a → Kin R a (runner fa bs d g b a).1 =
+      λ g. lift-rel fa bs (Kin R) cl blind (Before A c) (λ b a j t. Before A c b a × Kin R a t) (λ b a j t k. k.1) (λ b a p. (p, cl.0 a))
+        (λ r hr b a j st t e k. in-body b a k.0 j (caught j (step_with fa r bs b j st t)) (rule-place ru fa bs c hb r hr b a j st t e k.0 k.1)) d g in
+  (run-ok fa bs (runner fa bs d) (λ j t. Kin R (m, s) t) (λ r t. Kin R (m, s) t) ci (λ j t k. k) (λ j t e k. blind (m, s) t j k)
+    (λ g j st t e k. after-everywhere fa bs (Kin R (m, s)) j (caught j (step_with fa (runner fa bs d g) bs ci j st t))
+      (rule-place ru fa bs c hb (runner fa bs d g) (all g) ci (m, s) j st t e (h, refl) k)) f i (m, s) (cl.0 (m, s))).0
+  where
+    in-body : (b : Code) (a : Machine × S) → Before A (Process.current (Machine.process m)) b a → (j : ℕ) (x : Step Control × (Machine × S)) → Kin R a x.1
+        → After fa bs (λ j t. Before A (Process.current (Machine.process m)) b a × Kin R a t) (λ x t. Kin R a t) j x
+    in-body b a p j (done next, t) k = (p, k)
+    in-body b a p j (done (jump l), t) k = (p, k)
+    in-body b a p j (done (returned v), t) k = k
+    in-body b a p j (stop y, t) k = k
