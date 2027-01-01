@@ -1,8 +1,8 @@
 # Ask Julia at -O1 for sum(A) and reduce(+, A), and write each answer, bit by bit, as an equation with the answer that the theorem gives
-# for the definition. The definition has one NaN, so all of Julia's count as that one. At length 0 there is no vector to give.
+# for the definition. At length 0 there is no vector to give.
 include("../trials.jl")
 const S = 0x9e3779b97f4a7c15
-bits(x) = isnan(x) ? 0x7ff8000000000000 : reinterpret(UInt64, x)
+bits(x) = reinterpret(UInt64, x)
 spread(i) = (S * UInt64(i)) >> 7 + UInt64(1000) << 52
 signed(i) = spread(i) + (iseven(i) ? UInt64(0) : UInt64(1) << 63)
 const TOP, TINY = floatmax(), nextfloat(0.0)

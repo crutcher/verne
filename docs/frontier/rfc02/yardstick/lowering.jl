@@ -135,14 +135,22 @@ end
 
 const EFFECTS = "a macro changes the program while it is expanded or its effects are unknown"
 
+# A name that no macro has: Julia looks it up before anything of the statement runs. So the statement is the throw of that error.
+function no_such_macro(@nospecialize(e))
+    e isa LoadError && e.error isa UndefVarError && e.error.scope isa Module && startswith(String(e.error.var), '@') || return nothing
+    Meta.lower(Main, :($throw($LoadError($(e.file), $(e.line), $UndefVarError($(QuoteNode(e.error.var)), $(e.error.scope)))))).args[1]
+end
+
 function statements!(steps, @nospecialize(x), loc = nothing)
     x isa LineNumberNode && return
     x isa Expr && x.head === :toplevel && return statement_list!(steps, x.args, loc)
     x isa Expr && x.head in (:error, :incomplete) && (push!(steps, (:cant, "it has a syntax error")); throw(x))
     y, effects = try
         has_effects(() -> expand_step!(steps, x, loc), x)
-    catch
-        push!(steps, (:cant, REFUSED[] ? EFFECTS : "a macro throws")); rethrow()
+    catch e
+        y = REFUSED[] ? nothing : no_such_macro(e)
+        y === nothing ? push!(steps, (:cant, REFUSED[] ? EFFECTS : "a macro throws")) : (GIVEN[] += 1; save_step!(steps, :thunk, y))
+        rethrow()
     end
     if effects
         push!(steps, (:cant, EFFECTS))

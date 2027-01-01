@@ -584,7 +584,7 @@ function foreign_call!(st, fr, s::Expr)
         return store!(fr, found)
     end
     c === :jl_rethrow && (isempty(st.exceptions) ? error("rethrow() not allowed outside a catch block") : throw(pop!(st.exceptions)))
-    c === :jl_rethrow_other && (pop!(st.exceptions); throw(args[1]))
+    c === :jl_rethrow_other && (isempty(st.exceptions) ? error("rethrow(exc) not allowed outside a catch block") : (pop!(st.exceptions); throw(args[1])))
     c === :verne_aliases && return store!(fr, copy(ALIAS_NAMES))
     c === :verne_note && return (args[2] == 4 && (IN_GENERATOR[] = args[3] === true); store!(fr, nothing))
     if IN_GENERATOR[]

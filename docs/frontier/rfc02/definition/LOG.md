@@ -155,7 +155,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 
 - *An immutable struct is inline if `new` always fills it* was wrong: rc1 keeps one inline with fields left out, if it has no references. Found by printing rc1's flags for 60 types.
 - *A struct without references is `isbits`* was wrong too: one with a small union inside isn't.
-- *Floats and a `NaN`'s sign*: `0.0/0.0` has the sign bit set on x86. We have one NaN.
+- *Floats and a `NaN`'s sign*: `0.0/0.0` has the sign bit set on x86. We had one NaN. Since January 2027 a NaN has the bits of x86-64.
 - *A task's stretch of addresses halves with every child:* 37 levels, and it's gone.
 - A commit went out unchecked (8d0c6218, a reserved word). Since then everything is checked before a commit.
 - A comparison with rc1 ran on files that were being edited, and said nothing. It runs on a copy of a commit now.

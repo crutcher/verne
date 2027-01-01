@@ -55,7 +55,7 @@ For the height taken from the length it depends on the length:
 
 The definition keeps [its decision](../../../definition/DECISIONS.md) to add in order.
 
-339 answers of the theorem are compared with those of `sum(A)` and `reduce(+, A)` in Julia at `-O1`, bit by bit, at lengths from 0 to 2,049: 0, 1 and 2 among them, `-0.0` alone and mixed with `0.0`, infinities, `NaN`, overflow and subnormals. All agree. The definition has one `NaN`, so all of Julia's count as that one.
+339 answers of the theorem are compared with those of `sum(A)` and `reduce(+, A)` in Julia at `-O1`, bit by bit, at lengths from 0 to 2,049: 0, 1 and 2 among them, `-0.0` alone and mixed with `0.0`, infinities, `NaN`, overflow and subnormals. All agree, also in the bits of a `NaN`.
 
 ## What native Julia does
 

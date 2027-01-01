@@ -22,6 +22,7 @@ const { positionals, values: opt } = parseArgs({ allowPositionals: true, options
   count: text, only: text, cores: { ...text, default: "12" }, limit: { ...text, default: "20" }, julia: { ...text, default: join(homedir(), ".local/opt/julia-1.14.0-rc2/bin/julia") } } });
 if (positionals.length !== 3) { console.error(readFileSync(import.meta.path, "utf8").match(/^\/\*\*([\s\S]*?)\*\//)![1]!.trim()); process.exit(2); }
 const [work, verne, out] = positionals.map(p => resolve(p)) as [string, string, string];
+if (!existsSync(verne)) { console.error(`There is no ${verne}`); process.exit(2); }
 for (const d of ["scripts", "julia", "verne", "room"]) mkdirSync(join(out, d), { recursive: true });
 const names = JSON.parse(readFileSync(join(work, "names.json"), "utf8")) as Record<string, string>;
 const ids = readdirSync(join(work, "in")).map(f => f.replace(/\.in$/, "")).filter(i => !opt.only || new RegExp(`^(?:${opt.only})$`).test(i)).sort();

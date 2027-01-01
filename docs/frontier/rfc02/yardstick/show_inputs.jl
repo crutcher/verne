@@ -13,7 +13,8 @@ Base.invokelatest(Base.Core.eval(Base.Module(:Shown), quote
                 Base.invokelatest(show, IOContext(stdout, :limit => true, :module => Main), MIME("text/plain"), value)
                 Base.invokelatest(println)
             catch e
-                while e isa LoadError; e = e.error; end
+                # include_string adds one. A macro of the example that throws has one of its own, and the prompt shows that.
+                e isa LoadError && (e = e.error)
                 Base.invokelatest(print, "ERROR: "); Base.invokelatest(showerror, stdout, e); Base.invokelatest(println)
             end
         end
