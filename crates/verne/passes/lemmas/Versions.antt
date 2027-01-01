@@ -1,0 +1,537 @@
+-- **The versions that the dropped `Int64` sums give change no answer** (#4418, #4036): `versions-right`. For every program,
+-- every state and every pick, where the check of `specs/Versions.antt` enters a version, the machine ends as it does
+-- without: the same result, process and binding state. It spends no more fuel either, so no limit is a way out.
+--
+-- - With `eval`'s `versions-same`, a run that asks before each turn ends as the machine's own run (`versions-kept`).
+-- - The premise of the sum's pass is met where the version is entered and nowhere before: `asked` reads it off the check,
+--   and `ints-step` and `calm-step_with` keep it from there on. So a program that binds `+`, or passes a `Float64`, is
+--   covered too. There the check says no.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.base.specs use Value, int, str
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Answers, Control, Suspended, jump, next, returned, Frame, Handler, Machine, Pending, Result, State, caught, prog_bodies, trace_m, weight, quiet_m, s_run_with, start_at, s_step, step_with, stmt_at
+from Rattle.eval.specs.Lemmas.Versions use Ends, Left, Right, Within
+from Rattle.eval.specs.Lemmas.VersionsRun use entered-falls, on-same
+from Rattle.eval.specs.Modules use Offers, Search, follow, offer_step, offers, offers_go, shows
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.Process use Event, Process, UserModule, find, start
+from Rattle.eval.specs.Store use globals_of, modules_of
+from Rattle.eval.specs.Versions use AlwaysFalls, AlwaysSame, entered, seen, Blind, Check, before_s, frame_code, sized_run
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.passes.specs.Ints use Given, Known, before, drop_unused_ints, known_ints, silent_in, silent_with
+from Rattle.passes.specs.Lemmas.Entered use at, entered-same
+from Rattle.passes.specs.Lemmas.InPlace use After, Along, always, unchanged-alone
+from Rattle.passes.specs.Lemmas.Ints use Here, Reads, Reads_plus, all-ints-are, ints-enter, ints-step, known-checked, silent-here
+use Rattle.passes.specs.Lemmas.Ints as li
+from Rattle.passes.specs.Lemmas.Unused use handlers, place
+from Rattle.passes.specs.Lemmas.UnusedInts use Calm, Unbound, calm-step_with, plus_given, silent-binds, unbound-reads
+from Rattle.passes.specs.Unused use blank, dropped_by, nop
+from Rattle.passes.specs.Versions use Fit, Made, Pick, all_calm, all_ints, ask, body_begun, codes, got, says, drops, fits, in_version, is_empty, is_int, made_of, meets, none_shows, idle_sums, longest, pick_ints, pick_with, plus_free, version_with
+from Rattle.ir.specs use atom, call, global, main, ret, slot, ssa
+from Rattle.xir.specs use Facts, XCode, XStmt, julia, no_facts
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- The table
+
+at-front : {A : Type 0} (xs ys : List A) (j : ℕ) (x : A) → get_elem? xs j ≡ some x → get_elem? (xs ++ ys) j ≡ some x
+at-front [] ys j x h = absurd cc
+at-front (y ∷ xs) ys zero x h = h
+at-front (y ∷ xs) ys (suc j) x h = at-front xs ys j x h
+
+past-front : {A : Type 0} (xs ys : List A) (n : ℕ) → get_elem? (xs ++ ys) (length xs + n) ≡ get_elem? ys n
+past-front [] ys n = ap (get_elem? ys) omega
+past-front (x ∷ xs) ys n =
+    let e : length (x ∷ xs) + n ≡ suc (length xs + n) = omega in
+    ap (get_elem? (x ∷ (xs ++ ys))) e ∙ past-front xs ys n
+
+at-map : {A B : Type 0} (f : A → B) (xs : List A) (j : ℕ) (x : A) → get_elem? xs j ≡ some x → get_elem? (map f xs) j ≡ some (f x)
+at-map f [] j x h = absurd cc
+at-map f (y ∷ xs) zero x h = cc h
+at-map f (y ∷ xs) (suc j) x h = at-map f xs j x h
+
+-- ---- The check
+
+first : {a b : Bool} → (a && b) ≡ true → a ≡ true
+first {a = true} h = refl
+first {a = false} h = h
+
+-- What a yes says.
+abbrev Asked : Pick → List Code → State → State → Type 0
+Asked pick cs st v =
+    (j : ℕ) × (c : Code) × (g : Given) × (get_elem? cs j ≡ some c) × (pick c ≡ some g) × (meets g c (State.m st) ≡ true)
+    × (st ≡ at (suc j) 1 (State.fuel st) (State.m st) (State.callers st) none)
+    × (v ≡ at (length cs + suc j) 1 (State.fuel st) (State.m st) (State.callers st) none)
+
+asked : (pick : Pick) (cs : List Code) (st v : State) → ask pick cs st ≡ some v → Asked pick cs st v
+asked pick cs st v h = go (State.code st) (State.pc st) (State.pending st) h
+  where
+    here : ℕ → ℕ → Option Pending → State
+    here k i p = at k i (State.fuel st) (State.m st) (State.callers st) p
+
+    go : (k i : ℕ) (p : Option Pending) → ask pick cs (here k i p) ≡ some v → Asked pick cs (here k i p) v
+    go k i (some p) h = absurd cc
+    go zero i none h = absurd (grind_qf h)
+    go (suc j) i none h =
+        elim (eqb i 1) as (λ b. eqb i 1 ≡ b → Asked pick cs (here (suc j) i none) v) [
+          | false ↦ λ e. absurd (grind_qf (h, e))
+          | true ↦ λ e. at-one j i (grind (e)) h
+        ] refl
+      where
+        yes : (j : ℕ) (c : Code) (g : Given) → get_elem? cs j ≡ some c → pick c ≡ some g
+            → cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) (here (suc j) 1 none))) none ≡ some v
+            → Asked pick cs (here (suc j) 1 none) v
+        yes j c g e o h =
+            elim (meets g c (State.m st) && fits (length cs)) as (λ b. (meets g c (State.m st) && fits (length cs)) ≡ b
+              → cond b (some (in_version (length cs) (here (suc j) 1 none))) none ≡ some v
+              → Asked pick cs (here (suc j) 1 none) v) [
+              | false ↦ λ q h. absurd cc
+              | true ↦ λ q h. (j, c, g, e, o, first q, refl, sym (cc h))
+            ] refl h
+
+        found : (j : ℕ) (o : Option Code)
+            → get_elem? cs j ≡ o
+            → elim o as (λ x. Option State) [
+                | none ↦ none
+                | some c ↦ elim (pick c) as (λ x. Option State) [
+                    | none ↦ none
+                    | some g ↦ cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) (here (suc j) 1 none))) none
+                  ]
+              ] ≡ some v
+            → Asked pick cs (here (suc j) 1 none) v
+        found j none e h = absurd cc
+        found j (some c) e h =
+            elim (pick c) as (λ o. pick c ≡ o
+              → elim o as (λ x. Option State) [
+                  | none ↦ none
+                  | some g ↦ cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) (here (suc j) 1 none))) none
+                ] ≡ some v
+              → Asked pick cs (here (suc j) 1 none) v) [
+              | none ↦ λ q h. absurd cc
+              | some g ↦ λ q h. yes j c g e q h
+            ] refl h
+
+        at-one : (j i : ℕ) → i ≡ 1 → ask pick cs (here (suc j) i none) ≡ some v → Asked pick cs (here (suc j) i none) v
+        at-one j i e = subst (λ i. ask pick cs (here (suc j) i none) ≡ some v → Asked pick cs (here (suc j) i none) v) (sym e)
+          (found j (get_elem? cs j) refl)
+
+-- ---- What a body takes for granted, where the check says yes
+
+-- A pick grants Main's `+` only to a body whose statements call nothing.
+abbrev pub Careful : Pick → Type 0
+Careful pick = (c : Code) (g : Given) → pick c ≡ some g → Given.plus g ≡ true → all_calm (known_ints g c) 1 (XCode.code c) ≡ true
+
+-- The parts of a yes.
+met : (g : Given) (c : Code) (m : Machine) → meets g c m ≡ true
+    → (all_ints (Given.entry g) (Frame.slots (Machine.frame m)) ≡ true)
+    × (leb (length (XCode.slotnames c)) (length (Frame.slots (Machine.frame m))) ≡ true)
+    × (leb (length (XCode.code c)) (length (Frame.values (Machine.frame m))) ≡ true)
+    × (Frame.handlers (Machine.frame m) ≡ [])
+    × (Given.plus g ≡ true → plus_free (Machine.process m) ≡ true)
+met g c m h = (grind_qf h, grind_qf h, grind_qf h, none-open (Frame.handlers (Machine.frame m)) (grind_qf h), λ p. grind_qf (h, p))
+  where
+    none-open : (hs : List Handler) → is_empty hs ≡ true → hs ≡ []
+    none-open [] h = refl
+    none-open (x ∷ xs) h = absurd cc
+
+-- A module that doesn't export `+` to Main offers it nothing, at any version.
+offers-go : (l : Option (ℕ × ℕ)) (all us : List UserModule) (a : Search) (j : ℕ) → none_shows us ≡ true → offers_go l (bytes "+") 0 all a j us ≡ a
+offers-go l all [] a j h = refl
+offers-go l all (m ∷ us) a j h =
+    let s : shows (bytes "+") 0 m ≡ false = grind_qf h in
+    let o : offer_step l (bytes "+") 0 all a j m ≡ a = rw s refl in
+    ap (λ x. offers_go l (bytes "+") 0 all x (suc j) us) o ∙ offers-go l all us a (suc j) (grind_qf h)
+
+follow-nothing : (l : Option (ℕ × ℕ)) (us : List UserModule) (i : ℕ) (o : Offers) (ms : List UserModule) → follow l (bytes "+") us i (o, []) ms ≡ o
+follow-nothing l us i o [] = refl
+follow-nothing l us zero o (m ∷ ms) = refl
+follow-nothing l us (suc i) o (m ∷ ms) = refl
+
+offers-nothing : (l : Option (ℕ × ℕ)) (us : List UserModule) → none_shows us ≡ true → offers l (bytes "+") 0 us ≡ (0, 0, false)
+offers-nothing l us h = ap (λ x. follow l (bytes "+") us 0 x us) (offers-go l us us ((0, 0, false), []) 0 h) ∙ follow-nothing l us 0 (0, 0, false) us
+
+free-unbound : (bs : List Code) (c : Code) (m : Machine) → plus_free (Machine.process m) ≡ true → Unbound bs c 1 m
+free-unbound bs c m h =
+    let p = Machine.process m in
+    let none-there : find (bytes "+") (globals_of p) ≡ none = grind_qf h in
+    let us : none_shows (modules_of p) ≡ true = grind_qf h in
+    (none-there, λ l. let o = offers-nothing l (modules_of p) us in (ap (λ x. x.1) o, ap (λ x. x.2) o))
+
+-- ---- One version
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs vs : List Code) (k w : ℕ) (c : Code) where
+  abbrev M : Type 0
+  M = Machine × S
+
+  -- What the version of `c` made with `g` owes where it is entered.
+  abbrev Owes : Given → Type 0
+  Owes g =
+      (f : ℕ) (m : Machine) (cs : List Suspended) (s : S) (l : Left S)
+      → frame_code ci (some bs) vs w ≡ some (drop_unused_ints g c)
+      → all_ints (Given.entry g) (Frame.slots (Machine.frame m)) ≡ true
+      → leb (length (XCode.slotnames c)) (length (Frame.slots (Machine.frame m))) ≡ true
+      → leb (length (XCode.code c)) (length (Frame.values (Machine.frame m))) ≡ true
+      → Frame.handlers (Machine.frame m) ≡ []
+      → (Given.plus g ≡ true → all_calm (known_ints g c) 1 (XCode.code c) ≡ true)
+      → (Given.plus g ≡ true → plus_free (Machine.process m) ≡ true)
+      → Ends fa lim ci (some bs) vs (at k 1 f m cs none) s l
+      → (l2 : Left S) × Ends fa lim ci (some bs) vs (at w 1 f m cs none) s l2 × (seen l2 ≡ seen l)
+
+  -- With a property `J` that a step of `c` keeps, whatever runs its calls.
+  by-property : (g : Given) (J : Along)
+      → frame_code ci (some bs) vs k ≡ some c
+      → Reads (λ c. g) (λ c. known_ints g c) J
+      → ((i : ℕ) (m : Machine) → J bs c i m → J bs c i (quiet_m m))
+      → ((r : Code → M → Result × M) (i : ℕ) (st : XStmt) (ms : M)
+        → stmt_at c i ≡ some st
+        → Here (λ c. g) (λ c. known_ints g c) J bs c i ms.0
+        → After fa (J bs c) i (caught i (step_with fa r (some bs) c i st ms)))
+      → ((m : Machine)
+        → (Given.plus g ≡ true → all_calm (known_ints g c) 1 (XCode.code c) ≡ true)
+        → (Given.plus g ≡ true → plus_free (Machine.process m) ≡ true)
+        → J bs c 1 m)
+      → Owes g
+  by-property g J at-c reads hush step begin f m cs s l at-z e n v h calm free =
+      let G : Code → Given = λ c. g in
+      let table : Code → List Known = λ c. known_ints g c in
+      let checked = λ (c : Code). known-checked g c in
+      let I = Here G table J in
+      let quiet : Code → ℕ → XStmt → Bool = λ c. silent_in g c in
+      let hushed = λ (bs : List Code) (c : Code) (k : ℕ) (s : XStmt) (h : quiet c k s ≡ true) (m : Machine) (a : I bs c (suc k) m).
+        silent-here bs (Given.plus g) (before (table c) (suc k)) c (suc k) s m h (reads bs c (suc k) m a.0) a.1.0 in
+      let binds = λ (c : Code) (k : ℕ) (s : XStmt). silent-binds (Given.plus g) (before (table c) (suc k)) s in
+      let left : Code → List XStmt = λ c. blank (dropped_by (quiet c) (XCode.code c)) (XCode.code c) in
+      entered-same (dropped_by (quiet c) (XCode.code c)) k w fa (I bs c) lim ci bs vs c (drop_unused_ints g c) at-c at-z
+        (unchanged-alone left XCode.facts bs c (handlers I quiet hushed binds c))
+        I (place I quiet hushed binds XCode.facts c)
+        (λ i m a. (hush i m a.0, a.1))
+        (λ r i st ms a h. ints-step G table J checked reads bs fa r c i st ms a h (hush i ms.0 h.0) (step r i st ms a h))
+        1 f m cs s l
+        (ints-enter G table J checked bs c m (begin m calm free) (all-ints-are (Given.entry g) (Frame.slots (Machine.frame m)) e) n v h)
+
+  owed : (g : Given) → frame_code ci (some bs) vs k ≡ some c → Owes g
+  owed g at-c = go (Given.plus g) refl
+    where
+      anywhere : (i : ℕ) (x : Step Control × M) → After fa (always bs c) i x
+      anywhere i (done next, m) = tt
+      anywhere i (done (jump l), m) = tt
+      anywhere i (done (returned v), m) = tt
+      anywhere i (stop y, m) = tt
+
+      go : (b : Bool) → Given.plus g ≡ b → Owes g
+      go false e =
+          by-property g always at-c (λ bs c i m a p. absurd (cc (e, p))) (λ i m a. tt)
+            (λ r i st ms a h. anywhere i (caught i (step_with fa r (some bs) c i st ms))) (λ m a p. tt)
+      go true e =
+          subst Owes (ap (λ (b : Bool). record { entry = Given.entry g; plus = b }) (sym e))
+            (by-property (plus_given (Given.entry g) c) (Calm (Given.entry g)) at-c
+              (λ bs c i m a p. unbound-reads c m a.1) (λ i m a. a)
+              (λ r i st ms a h. calm-step_with (Given.entry g) fa r bs c i st ms a h)
+              (λ m a p. (a refl, free-unbound bs c m (p refl))))
+
+-- ---- Every version
+
+-- **No version of the table changes an answer:** for every program, state and careful pick. The machine ends in the
+-- version as in the body, whatever limit there is.
+pub versions-right : (pick : Pick) → Careful pick → {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : List Code) (Limit : Result → Type 0)
+    → Right fa lim ci (some bs) (codes pick bs) Limit (ask pick bs)
+versions-right pick careful fa lim ci bs Limit st v s l h e =
+    let (j, c, g, b, o, y, p, q) = asked pick bs st v h in
+    let t = met g c (State.m st) y in
+    let w : length bs + suc j ≡ suc (length bs + j) = omega in
+    let z : get_elem? (codes pick bs) j ≡ some (drop_unused_ints g c) =
+      at-map (λ c. version_with c (pick c)) bs j c b ∙ ap (λ o. some (version_with c o)) o in
+    let got = owed fa lim ci bs (codes pick bs) (suc j) (length bs + suc j) c g
+      (at-front bs (codes pick bs) j c b)
+      (State.fuel st) (State.m st) (State.callers st) s l
+      (ap (frame_code ci (some bs) (codes pick bs)) w ∙ past-front bs (codes pick bs) j ∙ z)
+      t.0 t.1 t.2 t.3 (careful c g o) t.4
+      (subst (λ st. Ends fa lim ci (some bs) (codes pick bs) st s l) p e) in
+    inl (subst (λ v. (l2 : Left _) × Ends fa lim ci (some bs) (codes pick bs) v s l2 × (seen l2 ≡ seen l)) (sym q) got)
+
+-- ---- What the run asks of the table
+
+-- A version is entered with the body's fuel, callers and frame, so the machine's own measure falls (`entered-falls`).
+pub ask-weight : (pick : Pick) (cs : List Code) (lim : ℕ) (st v : State) → ask pick cs st ≡ some v → weight lim v ≡ weight lim st
+unfolding weight
+ask-weight pick cs lim st v h =
+    let (j, c, g, b, o, y, p, q) = asked pick cs st v h in
+    ap (weight lim) q ∙ sym (ap (weight lim) p)
+
+-- The check reads no event.
+pub ask-blind : (pick : Pick) (cs : List Code) → Blind (ask pick cs)
+ask-blind pick cs = (unread, λ st v h. let w = asked pick cs st v h in ap (λ st. trace_m (State.m st)) w.7)
+  where
+    unread : (t : List Event) (st : State) → ask pick cs (before_s t st) ≡ elim (ask pick cs st) [ | none ↦ none | some v ↦ some (before_s t v) ]
+    unread t st = elim (body_begun cs st) as (λ o.
+        elim o as (λ x. Option State) [
+          | none ↦ none
+          | some c ↦ elim (pick c) as (λ x. Option State) [
+              | none ↦ none
+              | some g ↦ cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) (before_s t st))) none
+            ]
+        ] ≡ elim (elim o as (λ x. Option State) [
+            | none ↦ none
+            | some c ↦ elim (pick c) as (λ x. Option State) [
+                | none ↦ none
+                | some g ↦ cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) st)) none
+              ]
+          ]) as (λ x. Option State) [ | none ↦ none | some v ↦ some (before_s t v) ]) [
+      | none ↦ refl
+      | some c ↦ elim (pick c) as (λ o.
+          elim o as (λ x. Option State) [
+            | none ↦ none
+            | some g ↦ cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) (before_s t st))) none
+          ] ≡ elim (elim o as (λ x. Option State) [
+              | none ↦ none
+              | some g ↦ cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) st)) none
+            ]) as (λ x. Option State) [ | none ↦ none | some v ↦ some (before_s t v) ]) [
+        | none ↦ refl
+        | some g ↦ elim (meets g c (State.m st) && fits (length cs)) as (λ b.
+            cond b (some (in_version (length cs) (before_s t st))) none
+            ≡ elim (cond b (some (in_version (length cs) st)) none) as (λ x. Option State) [ | none ↦ none | some v ↦ some (before_s t v) ]) [
+          | true ↦ refl
+          | false ↦ refl
+        ]
+      ]
+    ]
+
+-- ---- What the table keeps (`src/versions.rt`)
+
+fits-now : (t : List (Option Made)) (cs : List Code) (j : ℕ) (d : Made) → Fit t cs → get_or t j none ≡ some d → get_elem? (map made_of cs) j ≡ some d
+fits-now t cs j d f h = f j d (inside t j h)
+  where
+    inside : (t : List (Option Made)) (j : ℕ) → get_or t j none ≡ some d → get_elem? t j ≡ some (some d)
+    inside [] j h = absurd cc
+    inside (o ∷ t) zero h = ap some h
+    inside (o ∷ t) (suc j) h = inside t j h
+
+-- One more place, with nothing in it.
+pub fit-longer : (t : List (Option Made)) (cs : List Code) → Fit t cs → Fit (t ++ (none ∷ [])) cs
+fit-longer t cs f j d h = f j d (shorter t j h)
+  where
+    shorter : (t : List (Option Made)) (j : ℕ) → get_elem? (t ++ (none ∷ [])) j ≡ some (some d) → get_elem? t j ≡ some (some d)
+    shorter [] zero h = absurd cc
+    shorter [] (suc j) h = absurd cc
+    shorter (o ∷ t) zero h = h
+    shorter (o ∷ t) (suc j) h = shorter t j h
+
+-- A body looked at.
+pub fit-set : (t : List (Option Made)) (cs : List Code) (j : ℕ) (c : Code) → Fit t cs → get_elem? cs j ≡ some c → Fit (set t j (some (made_of c))) cs
+fit-set t cs j c f e i d h = elim (at-set t j i h) [
+    | inl w ↦ subst (λ k. get_elem? (map made_of cs) k ≡ some d) (sym w.0) (at-map made_of cs j c e ∙ w.1)
+    | inr w ↦ f i d w
+  ]
+  where
+    at-set : (t : List (Option Made)) (j i : ℕ) → get_elem? (set t j (some (made_of c))) i ≡ some (some d)
+        → ((i ≡ j) × (some (made_of c) ≡ some d)) ⊎ (get_elem? t i ≡ some (some d))
+    at-set [] j i h = inr h
+    at-set (o ∷ t) zero zero h = inl (refl, cc h)
+    at-set (o ∷ t) zero (suc i) h = inr h
+    at-set (o ∷ t) (suc j) zero h = inr h
+    at-set (o ∷ t) (suc j) (suc i) h = elim (at-set t j i h) [ | inl w ↦ inl (ap suc w.0, w.1) | inr w ↦ inr w ]
+
+-- A body that was looked at gives what it gives, and one that is not there nothing.
+pub looked : (t : List (Option Made)) (cs : List Code) (j : ℕ) (c : Code) (d : Made) → Fit t cs → get_or t j none ≡ some d → get_elem? cs j ≡ some c
+    → get_or t j none ≡ get_elem? (map made_of cs) j
+looked t cs j c d f h e = h ∙ sym (fits-now t cs j d f h)
+
+pub got-past : (t : List (Option Made)) (cs : List Code) (j : ℕ) → Fit t cs → get_elem? cs j ≡ none → get_or t j none ≡ get_elem? (map made_of cs) j
+got-past t cs j f e = go (get_or t j none) refl
+  where
+    empty-map : (cs : List Code) (j : ℕ) → get_elem? cs j ≡ none → get_elem? (map made_of cs) j ≡ none
+    empty-map [] j e = refl
+    empty-map (c ∷ cs) zero e = absurd cc
+    empty-map (c ∷ cs) (suc j) e = empty-map cs j e
+
+    go : (o : Option Made) → get_or t j none ≡ o → o ≡ get_elem? (map made_of cs) j
+    go none q = sym (empty-map cs j e)
+    go (some d) q = sym (fits-now t cs j d f q)
+
+-- Asked at body `j`'s first statement, in a program whose versions' numbers fit, with the body looked at.
+pub enter-gives : (t : List (Option Made)) (cs : List Code) (st : State) (j : ℕ) (c : Code) → fits (length cs) ≡ true
+    → body_begun cs st ≡ some c → get_elem? cs j ≡ some c → get_or t j none ≡ get_elem? (map made_of cs) j
+    → entered (ask pick_ints cs) st ≡ cond (says t j c (State.m st)) (in_version (length cs) st) st
+enter-gives t cs st j c f b e h =
+    rw (b, h, at-map made_of cs j c e, f) (go (pick_ints c))
+  where
+    go : (o : Option Given)
+        → elim (elim o as (λ x. Option State) [
+              | none ↦ none
+              | some g ↦ cond (meets g c (State.m st) && true) (some (in_version (length cs) st)) none
+            ]) as (λ x. State) [ | none ↦ st | some v ↦ v ]
+          ≡ cond (elim o as (λ x. Bool) [ | none ↦ false | some g ↦ meets g c (State.m st) ]) (in_version (length cs) st) st
+    go none = refl
+    go (some g) = elim (meets g c (State.m st)) as (λ b.
+        elim (cond (b && true) (some (in_version (length cs) st)) none) as (λ x. State) [ | none ↦ st | some v ↦ v ] ≡ cond b (in_version (length cs) st) st) [
+      | true ↦ refl
+      | false ↦ refl
+    ]
+
+-- Asked where no body begins, or where the numbers may not fit, nothing is entered.
+pub enter-none : (cs : List Code) (st : State) → body_begun cs st ≡ none → entered (ask pick_ints cs) st ≡ st
+enter-none cs st b = rw b refl
+
+pub enter-full : (cs : List Code) (st : State) → fits (length cs) ≡ false → entered (ask pick_ints cs) st ≡ st
+enter-full cs st f = rw f (go (body_begun cs st))
+  where
+    no : (b : Bool) → (b && false) ≡ false
+    no true = refl
+    no false = refl
+
+    go : (o : Option Code)
+        → elim (elim o as (λ x. Option State) [
+              | none ↦ none
+              | some c ↦ elim (pick_ints c) as (λ x. Option State) [
+                  | none ↦ none
+                  | some g ↦ cond (meets g c (State.m st) && false) (some (in_version (length cs) st)) none
+                ]
+            ]) as (λ x. State) [ | none ↦ st | some v ↦ v ] ≡ st
+    go none = refl
+    go (some c) = elim (pick_ints c) as (λ o. elim (elim o as (λ x. Option State) [
+        | none ↦ none
+        | some g ↦ cond (meets g c (State.m st) && false) (some (in_version (length cs) st)) none
+      ]) as (λ x. State) [ | none ↦ st | some v ↦ v ] ≡ st) [
+      | none ↦ refl
+      | some g ↦ rw (no (meets g c (State.m st))) refl
+    ]
+
+pub there : (t : List (Option Made)) (cs : List Code) (j : ℕ) (d : Made) → Fit t cs → get_elem? t j ≡ some (some d)
+    → get_or t j none ≡ get_elem? (map made_of cs) j
+there t cs j d f h = go t j h ∙ sym (f j d h)
+  where
+    go : (t : List (Option Made)) (j : ℕ) → get_elem? t j ≡ some (some d) → get_or t j none ≡ some d
+    go [] j h = absurd cc
+    go (o ∷ t) zero h = cc h
+    go (o ∷ t) (suc j) h = go t j h
+
+pub set-there : (t : List (Option Made)) (j : ℕ) (d : Made) → j < length t → get_elem? (set t j (some d)) j ≡ some (some d)
+set-there [] j d h = absurd omega
+set-there (o ∷ t) zero d h = refl
+set-there (o ∷ t) (suc j) d h = set-there t j d omega
+
+-- A place read, as `get_or` reads it.
+pub read-at : (t : List (Option Made)) (j : ℕ) (o : Option Made) → get_elem? t j ≡ some o → get_or t j none ≡ o
+read-at [] j o h = absurd cc
+read-at (x ∷ t) zero o h = cc h
+read-at (x ∷ t) (suc j) o h = read-at t j o h
+
+pub read-past : (t : List (Option Made)) (j : ℕ) → length t ≤ j → get_or t j none ≡ none
+read-past [] j h = refl
+read-past (x ∷ t) zero h = absurd omega
+read-past (x ∷ t) (suc j) h = read-past t j omega
+
+pub got-code : (cs : List Code) (j : ℕ)
+    → elim (get_elem? (map made_of cs) j) as (λ x. Option Code) [ | none ↦ none | some d ↦ some (Made.code d) ] ≡ get_elem? (codes pick_ints cs) j
+got-code [] j = refl
+got-code (c ∷ cs) zero = refl
+got-code (c ∷ cs) (suc j) = got-code cs j
+
+-- What `make` leaves is what `codes` gives.
+pub made-code : (t : List (Option Made)) (cs : List Code) (j : ℕ) → get_or t j none ≡ get_elem? (map made_of cs) j
+    → got t j ≡ get_elem? (codes pick_ints cs) j
+made-code t cs j h = rw h (got-code cs j)
+
+-- Past the bodies the table holds nothing.
+pub past-bodies : (cs : List Code) (j : ℕ) → length cs ≤ j → get_elem? cs j ≡ none
+past-bodies [] j h = refl
+past-bodies (c ∷ cs) zero h = absurd omega
+past-bodies (c ∷ cs) (suc j) h = past-bodies cs j omega
+
+-- ---- The program's pick
+
+pub pick_ints-careful : Careful pick_ints
+pick_ints-careful c g h p = go (idle_sums (XCode.code c) (XCode.nargs c) 0 (XCode.code c)) h
+  where
+    go : (w : List ℕ × List ℕ) → pick_with c w ≡ some g → all_calm (known_ints g c) 1 (XCode.code c) ≡ true
+    go (ks, xs) h = elim (is_empty ks || ltb longest (length (XCode.code c))) as (λ b. cond b none rest ≡ some g → all_calm (known_ints g c) 1 (XCode.code c) ≡ true) [
+        | true ↦ λ h. absurd cc
+        | false ↦ λ h. elim (all_calm (known_ints (with_plus true) c) 1 (XCode.code c)) as (λ b.
+              all_calm (known_ints (with_plus true) c) 1 (XCode.code c) ≡ b
+              → cond (b && drops (with_plus true) c ks) (some (with_plus true)) last ≡ some g
+              → all_calm (known_ints g c) 1 (XCode.code c) ≡ true) [
+            | false ↦ λ e h. absurd (plain h)
+            | true ↦ λ e h. elim (drops (with_plus true) c ks) as (λ b.
+                cond b (some (with_plus true)) last ≡ some g → all_calm (known_ints g c) 1 (XCode.code c) ≡ true) [
+              | true ↦ λ h. subst (λ g. all_calm (known_ints g c) 1 (XCode.code c) ≡ true) (cc h) e
+              | false ↦ λ h. absurd (plain h)
+            ] h
+          ] refl h
+      ] h
+      where
+        with_plus : Bool → Given
+        with_plus b = record { entry = xs; plus = b }
+
+        last : Option Given
+        last = cond (drops (with_plus false) c ks) (some (with_plus false)) none
+
+        rest : Option Given
+        rest = cond (all_calm (known_ints (with_plus true) c) 1 (XCode.code c) && drops (with_plus true) c ks) (some (with_plus true)) last
+
+        plain : last ≡ some g → ⊥
+        plain h = grind_qf (h, p)
+
+-- **A run that asks before each turn ends as the machine's own run,** for every program, binding and limits: with the same
+-- result, process and binding state.
+pub versions-kept : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : List Code) (st : State) (s : S) → Within (length bs) st
+    → seen (sized_run fa lim ci (some bs) (codes pick_ints bs) (ask pick_ints bs) (weight lim) st s)
+      ≡ seen (s_run_with fa lim ci (some bs) st s)
+versions-kept fa lim ci bs st s h =
+    let vs = codes pick_ints bs in
+    let k = ask pick_ints bs in
+    let falls = entered-falls fa lim ci (some bs) vs k (ask-weight pick_ints bs lim) in
+    elim (on-same fa lim ci (some bs) vs k (weight lim) (λ r. ⊥) (versions-right pick_ints pick_ints-careful fa lim ci bs (λ r. ⊥)) falls st s h) [
+      | inl same ↦ same
+      | inr cut ↦ absurd cut
+    ]
+
+-- What eval's `Versions` asks of the table: the machine's measure falls, and every run ends as without it.
+pub ints-fall : AlwaysFalls (λ bs. codes pick_ints (prog_bodies bs)) (λ bs. ask pick_ints (prog_bodies bs)) (λ bs. weight)
+ints-fall S fa lim ci bs =
+    entered-falls fa lim ci bs (codes pick_ints (prog_bodies bs)) (ask pick_ints (prog_bodies bs)) (ask-weight pick_ints (prog_bodies bs) lim)
+
+pub ints-same : AlwaysSame (λ bs. codes pick_ints (prog_bodies bs)) (λ bs. ask pick_ints (prog_bodies bs)) (λ bs. weight)
+ints-same S fa lim ci (some bs) fuel m s = versions-kept fa lim ci bs (start_at 1 fuel m) s (omega, tt)
+ints-same S fa lim ci none fuel m s =
+    let falls = ints-fall S fa lim ci none in
+    elim (on-same fa lim ci none [] (ask pick_ints []) (weight lim) (λ r. ⊥) (λ st v s l h e. absurd (no-body st v h)) falls (start_at 1 fuel m) s (omega, tt)) [
+      | inl same ↦ same
+      | inr cut ↦ absurd cut
+    ]
+  where
+    no-body : (st v : State) → ask pick_ints [] st ≡ some v → ⊥
+    no-body st v h = let w = asked pick_ints [] st v h in cc (w.3)
+
+-- **An example with every premise met:** `f(a, b) = (a + b; a)`, called with two `Int64`, in a program that doesn't bind `+`.
+-- Its version drops the sum, and the check enters it.
+abbrev example : XStmt → Code
+example s = record { code = [
+    julia (atom (global main (bytes "+"))), julia (atom (slot 2)), julia (atom (slot 3)), s, julia (atom (slot 2)), julia (ret (ssa 5))
+  ]; slotnames = [ bytes "f", bytes "a", bytes "b" ]; nargs = 3; isva = false; site = none; facts = no_facts }
+
+abbrev summing : Code
+summing = example (julia (call [ ssa 1, ssa 2, ssa 3 ]))
+
+pub example-version : codes pick_ints [ summing ] ≡ [ example nop ]
+example-version = refl
+
+-- The state in which a call of `f` begins, its two arguments' values `a` and `b`.
+abbrev begun : Value → Value → State
+begun a b = record {
+  code = 1; pc = 1; fuel = 100; callers = []; pending = none;
+  m = record { process = start; flight = []; frame = record {
+    slots = [ some a, some a, some b ]; values = [ none, none, none, none, none, none ]; statics = []; handlers = []; excs = [];
+    at = 0; code = 1 } } }
+
+pub example-enters : ask pick_ints [ summing ] (begun (int 3) (int 4)) ≡ some (in_version 1 (begun (int 3) (int 4)))
+example-enters = refl
+
+-- With a `String` the check says no, and the body runs.
+pub example-stays : ask pick_ints [ summing ] (begun (int 3) (str (bytes "a"))) ≡ none
+example-stays = refl

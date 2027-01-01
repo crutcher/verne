@@ -1,0 +1,627 @@
+//! Places known to hold an `Int64` before each statement of a body, and the rewrite that this allows (#4036;
+//! `specs/Ints.antt`, `specs/Unused.antt`): a statement that only gives a value, which no statement of the body reads,
+//! becomes `nothing`. Every function here is its spec's. That the program then does the same is
+//! `lemmas/UnusedInts.antt`'s, and where the body is entered by a check, `lemmas/Versions.antt`'s.
+
+use core::marker::Model;
+use base::values::{same_bytes, Value};
+use crate::defined::{copy, drop_slot, index, inter, mem, sub, upto};
+use crate::link::copy_marks;
+use ir::{copy_names, Module, Operand, Rhs, Stmt, Target};
+use xir::{Facts, XCode, XStmt};
+
+ghost { use Rattle.passes.specs.Ints as ii };
+ghost { use Rattle.passes.specs.Unused as un };
+ghost { use Rattle.xir.specs as xs };
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use suc };
+
+/// What a body may take for granted (`ii.Given`): the places that hold an `Int64` when it is entered, and whether Main's
+/// `+` is Base's while it runs.
+#[derive(Clone, Drop)]
+pub struct Given {
+    pub entry: Vec<usize>,
+    pub plus: bool,
+}
+
+impl Model for Given {
+    ghost Value = { ii.Given };
+    ghost Given = { λ entry plus. record { entry = entry; plus = plus } };
+}
+
+/// What is known before a statement (`ii.Known`): the slots and the values that hold an `Int64`, and the values that are
+/// Base's `+`.
+#[derive(Clone, Drop)]
+pub struct Known {
+    pub slots: Vec<usize>,
+    pub values: Vec<usize>,
+    pub adders: Vec<usize>,
+}
+
+impl Model for Known {
+    ghost Value = { ii.Known };
+    ghost Known = { λ slots values adders. record { slots = slots; values = values; adders = adders } };
+}
+
+/// `ii.nothing_known`.
+fn nothing_known() -> Known
+    ensures { result ≡ ii.nothing_known }
+{
+    Known { slots: Vec::new(), values: Vec::new(), adders: Vec::new() }
+}
+
+/// A copy of `d`.
+fn copy_known(d: &Known) -> Known
+    ensures { result ≡ d.now }
+{
+    Known { slots: copy(&d.slots), values: copy(&d.values), adders: copy(&d.adders) }
+}
+
+/// Whether all that `a` knows, `b` knows (`ii.within`).
+fn within(a: &Known, b: &Known) -> bool
+    ensures { result ≡ ii.within a.now b.now }
+{
+    sub(&a.slots, &b.slots) && (sub(&a.values, &b.values) && sub(&a.adders, &b.adders))
+}
+
+/// What both know (`ii.both`).
+fn both(a: &Known, b: &Known) -> Known
+    ensures { result ≡ ii.both a.now b.now }
+{
+    Known { slots: inter(&a.slots, &b.slots), values: inter(&a.values, &b.values), adders: inter(&a.adders, &b.adders) }
+}
+
+/// Whether operand `x` is an `Int64` (`ii.int_operand`).
+fn int_operand(d: &Known, x: &Operand) -> bool
+    ensures { result ≡ ii.int_operand d.now x.now }
+{
+    match x {
+        Operand::Slot(s) => mem(index(*s), &d.slots),
+        Operand::Ssa(j) => mem(index(*j), &d.values),
+        Operand::Literal(Value::Int(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether operand `x` is Base's `+` (`ii.adds`).
+fn adds(main_is: bool, d: &Known, x: &Operand) -> bool
+    ensures { result ≡ ii.adds main_is d.now x.now }
+{
+    match x {
+        Operand::Global(Module::Base, n) => same_bytes(n, b"+"),
+        Operand::Global(Module::Main, n) => main_is && same_bytes(n, b"+"),
+        Operand::Ssa(j) => mem(index(*j), &d.adders),
+        _ => false,
+    }
+}
+
+/// Whether a call is `+` of two `Int64` (`ii.int_sum`).
+fn int_sum(main_is: bool, d: &Known, xs: &[Operand]) -> bool
+    ensures { result ≡ ii.int_sum main_is d.now xs.now }
+{
+    match xs.split_first() {
+        Some((f, r1)) => match r1.split_first() {
+            Some((x, r2)) => match r2.split_first() {
+                Some((y, r3)) => match r3.split_first() {
+                    Some(_) => false,
+                    None => adds(main_is, d, f) && (int_operand(d, x) && int_operand(d, y)),
+                },
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether a right side gives an `Int64` (`ii.int_rhs`).
+pub(crate) fn int_rhs(main_is: bool, d: &Known, r: &Rhs) -> bool
+    ensures { result ≡ ii.int_rhs main_is d.now r.now }
+{
+    match r {
+        Rhs::Call(xs) => int_sum(main_is, d, xs),
+        Rhs::Atom(x) => int_operand(d, x),
+    }
+}
+
+/// `d` when slot place `k` is set to anything (`ii.lose_slot`).
+fn lose_slot(k: usize, d: Known) -> Known
+    ensures { result ≡ ii.lose_slot k d }
+{
+    let Known { slots, values, adders } = d;
+    Known { slots: drop_slot(k, &slots), values, adders }
+}
+
+/// `d` when value `k` is set to anything (`ii.lose_value`).
+fn lose_value(k: usize, d: Known) -> Known
+    ensures { result ≡ ii.lose_value k d }
+{
+    let Known { slots, values, adders } = d;
+    Known { slots, values: drop_slot(k, &values), adders: drop_slot(k, &adders) }
+}
+
+/// `k` before the places of `d`.
+fn cons(k: usize, d: &[usize]) -> Vec<usize>
+    ensures { result ≡ k ∷ d.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    out.push(k);
+    out.extend_from_slice(d);
+    out
+}
+
+/// `ii.add_slot`.
+fn add_slot(k: usize, d: Known) -> Known
+    ensures { result ≡ ii.add_slot k d }
+{
+    let Known { slots, values, adders } = d;
+    Known { slots: cons(k, &slots), values, adders }
+}
+
+/// `ii.add_value`.
+fn add_value(k: usize, d: Known) -> Known
+    ensures { result ≡ ii.add_value k d }
+{
+    let Known { slots, values, adders } = d;
+    Known { slots, values: cons(k, &values), adders: drop_slot(k, &adders) }
+}
+
+/// `ii.add_adder`.
+fn add_adder(k: usize, d: Known) -> Known
+    ensures { result ≡ ii.add_adder k d }
+{
+    let Known { slots, values, adders } = d;
+    Known { slots, values: drop_slot(k, &values), adders: cons(k, &adders) }
+}
+
+/// What statement `i`, `st`, leaves known of `d`, in a body with `n` slots and `k` statements (`ii.transfer`).
+fn transfer(main_is: bool, n: usize, k: usize, i: usize, st: &XStmt, d: Known) -> Known
+    ensures { result ≡ ii.transfer main_is n k i st.now d }
+{
+    let v = index(i);
+    match st {
+        XStmt::Julia(Stmt::Assign(Target::ToSlot(s), r)) => {
+            let p = index(*s);
+            if int_rhs(main_is, &d, r) && p < n {
+                add_slot(p, lose_value(v, d))
+            } else {
+                lose_slot(p, lose_value(v, d))
+            }
+        }
+        XStmt::Julia(Stmt::Newvar(s)) => lose_slot(index(*s), lose_value(v, d)),
+        XStmt::Julia(Stmt::Call(xs)) => {
+            if int_sum(main_is, &d, xs) && v < k {
+                add_value(v, d)
+            } else {
+                lose_value(v, d)
+            }
+        }
+        XStmt::Julia(Stmt::Atom(x)) => {
+            if int_operand(&d, x) && v < k {
+                add_value(v, d)
+            } else if adds(main_is, &d, x) && v < k {
+                add_adder(v, d)
+            } else {
+                lose_value(v, d)
+            }
+        }
+        _ => lose_value(v, d),
+    }
+}
+
+/// What is known at index `k` (`ii.at`).
+fn at(r: &[Known], k: usize) -> Known
+    ensures { result ≡ ii.at r.now k }
+{
+    if k < r.len() {
+        copy_known(&r[k])
+    } else {
+        nothing_known()
+    }
+}
+
+/// What is known before statement `i` (`ii.before`).
+pub(crate) fn before(r: &[Known], i: usize) -> Known
+    ensures { result ≡ ii.before r.now i }
+{
+    if i == 0 {
+        nothing_known()
+    } else {
+        at(r, i - 1)
+    }
+}
+
+/// Whether statement `i`'s edges are kept (`ii.stmt_ok`).
+fn stmt_ok(main_is: bool, n: usize, k: usize, r: &[Known], i: usize, st: &XStmt) -> bool
+    requires { i < 2 ^ 64 - 1 }
+    ensures { result ≡ ii.stmt_ok main_is n k r.now i st.now }
+{
+    let d = before(r, i);
+    match st {
+        XStmt::Julia(Stmt::Goto(l)) => within(&before(r, *l), &d),
+        XStmt::Julia(Stmt::GotoIfNot(_, l)) => within(&before(r, i + 1), &d) && within(&before(r, *l), &d),
+        XStmt::Julia(Stmt::Ret(_)) => true,
+        XStmt::Julia(Stmt::Enter(l)) => {
+            let e = lose_value(index(i), d);
+            within(&before(r, i + 1), &e) && within(&before(r, *l), &nothing_known())
+        }
+        _ => {
+            let t = transfer(main_is, n, k, i, st, d);
+            within(&before(r, i + 1), &t)
+        }
+    }
+}
+
+/// Whether `r` is a table of `x`, given `g` (`ii.check`).
+fn check(g: &Given, x: &XCode, r: &[Known]) -> bool
+    ensures { result ≡ ii.check g.now x.now r.now }
+{
+    let e = Known { slots: copy(&g.entry), values: Vec::new(), adders: Vec::new() };
+    if !within(&before(r, 1), &e) {
+        return false;
+    }
+    let n = x.slotnames.len();
+    let m = x.code.len();
+    let mut k: usize = 0;
+    while k < x.code.len() {
+        if !stmt_ok(g.plus, n, m, r, k + 1, &x.code[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// `ii.meet_at`.
+fn meet_at(r: &mut Vec<Known>, k: usize, t: &Known)
+    ensures { r.new ≡ ii.meet_at r.old k t.now }
+{
+    if k < r.len() {
+        let d = both(&r[k], t);
+        r[k] = d;
+    }
+}
+
+/// `ii.meet`.
+fn meet(r: &mut Vec<Known>, l: usize, t: &Known)
+    ensures { r.new ≡ ii.meet r.old l t.now }
+{
+    if l != 0 {
+        meet_at(r, l - 1, t);
+    }
+}
+
+/// Statement `i`'s edges (`ii.flow`).
+fn flow(main_is: bool, n: usize, k: usize, i: usize, st: &XStmt, r: &mut Vec<Known>)
+    ensures { r.new ≡ ii.flow main_is n k i st.now r.old }
+{
+    let d = before(r, i);
+    match st {
+        XStmt::Julia(Stmt::Goto(l)) => meet(r, *l, &d),
+        XStmt::Julia(Stmt::GotoIfNot(_, l)) => {
+            meet_at(r, i, &d);
+            meet(r, *l, &d)
+        }
+        XStmt::Julia(Stmt::Ret(_)) => {}
+        XStmt::Julia(Stmt::Enter(l)) => {
+            let e = lose_value(index(i), d);
+            meet_at(r, i, &e);
+            meet(r, *l, &nothing_known())
+        }
+        _ => {
+            let t = transfer(main_is, n, k, i, st, d);
+            meet_at(r, i, &t)
+        }
+    }
+}
+
+/// One sweep over every statement's edges (`ii.sweep`, from statement 1).
+fn sweep(main_is: bool, n: usize, code: &[XStmt], r: Vec<Known>) -> Vec<Known>
+    ensures { result ≡ ii.sweep main_is n (length code.now) 1 code.now r }
+{
+    let mut r = r;
+    let m = code.len();
+    let mut k: usize = 0;
+    while k < code.len() {
+        flow(main_is, n, m, k + 1, &code[k], &mut r);
+        k += 1;
+    }
+    r
+}
+
+/// Sweeps until the check accepts, `j` at most (`ii.settle`).
+fn settle(j: usize, g: &Given, x: &XCode, r: Vec<Known>) -> Vec<Known>
+    ensures { result ≡ ii.settle j g.now x.now r }
+{
+    let mut r = r;
+    let mut j = j;
+    while j > 0 {
+        if check(g, x, &r) {
+            return r;
+        }
+        r = sweep(g.plus, x.slotnames.len(), &x.code, r);
+        j -= 1;
+    }
+    if check(g, x, &r) {
+        r
+    } else {
+        Vec::new()
+    }
+}
+
+/// The search's start: what is given before statement 1, every place before each other.
+fn start(g: &Given, x: &XCode) -> Vec<Known>
+    ensures { result ≡ ii.entering_with g.now ∷ ii.tops (length (xs.XCode.code x.now) - 1) (ii.all_known x.now) }
+{
+    let mut r: Vec<Known> = Vec::new();
+    r.push(Known { slots: copy(&g.entry), values: Vec::new(), adders: Vec::new() });
+    let n = x.code.len();
+    let mut k: usize = 0;
+    while k + 1 < n {
+        r.push(Known { slots: upto(x.slotnames.len()), values: upto(n), adders: upto(n) });
+        k += 1;
+    }
+    r
+}
+
+/// The places known to hold an `Int64` before each statement of `x`, given `g` (`ii.known_ints`).
+pub fn known_ints(g: &Given, x: &XCode) -> Vec<Known>
+    ensures { result ≡ ii.known_ints g.now x.now }
+{
+    settle(x.code.len() + 1, g, x, start(g, x))
+}
+
+// ---- The rewrite
+
+/// Whether operand `x` reads the place `k` (`un.reads_place`).
+fn reads_place(k: usize, x: &Operand) -> bool
+    ensures { result ≡ un.reads_place k x.now }
+{
+    match x {
+        Operand::Ssa(j) => index(*j) == k,
+        _ => false,
+    }
+}
+
+/// Whether one of `xs` does (`un.any_reads`).
+fn any_reads(k: usize, xs: &[Operand]) -> bool
+    ensures { result ≡ un.any_reads k xs.now }
+{
+    for x in xs {
+        if reads_place(k, x) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether statement `st` reads the place `k` (`un.any_reads` of its `un.operands`).
+fn reads(k: usize, st: &XStmt) -> bool
+    ensures { result ≡ un.any_reads k (un.operands st.now) }
+{
+    let XStmt::Julia(s) = st;
+    match s {
+        Stmt::Call(xs) => any_reads(k, xs),
+        Stmt::Atom(x) => reads_place(k, x),
+        Stmt::Assign(_, r) => match r {
+            Rhs::Call(xs) => any_reads(k, xs),
+            Rhs::Atom(x) => reads_place(k, x),
+        },
+        Stmt::GotoIfNot(x, _) => reads_place(k, x),
+        Stmt::Ret(x) => reads_place(k, x),
+        Stmt::DefineMethod(_, ts, vs, _) => any_reads(k, ts) || any_reads(k, vs),
+        Stmt::DeclareType(_, s) => reads_place(k, s),
+        Stmt::DeclareStruct(_, s, _, _, ts, ps, _) => reads_place(k, s) || (any_reads(k, ts) || any_reads(k, ps)),
+        Stmt::NewStruct(xs) => any_reads(k, xs),
+        Stmt::DeclareConst(_, x) => reads_place(k, x),
+        Stmt::ReserveStruct(_, s, _, _, _) => reads_place(k, s),
+        Stmt::FillStruct(x, ts) => reads_place(k, x) || any_reads(k, ts),
+        Stmt::DeclareGlobal(_, x) => reads_place(k, x),
+        Stmt::ForeignCall(_, xs) => any_reads(k, xs),
+        Stmt::ForeignGlobal(_, x) => reads_place(k, x),
+        Stmt::PopException(x) => reads_place(k, x),
+        Stmt::Goto(_) => false,
+        Stmt::Unreachable => false,
+        Stmt::Newvar(_) => false,
+        Stmt::Isdefined(_) => false,
+        Stmt::DeclareFunction(_) => false,
+        Stmt::LatestWorld => false,
+        Stmt::StaticParam(_) => false,
+        Stmt::Enter(_) => false,
+        Stmt::Leave(_) => false,
+        Stmt::TheException => false,
+    }
+}
+
+/// Whether a statement of `code` reads the place `k` (`un.read_in`).
+pub(crate) fn read_in(k: usize, code: &[XStmt]) -> bool
+    ensures { result ≡ un.read_in k code.now }
+{
+    for st in code {
+        if reads(k, st) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a call is `Base.+` on two literal `Int64` (`un.sum_of_ints`).
+fn sum_of_ints(xs: &[Operand]) -> bool
+    ensures { result ≡ un.sum_of_ints xs.now }
+{
+    match xs.split_first() {
+        Some((Operand::Global(Module::Base, n), r1)) => match r1.split_first() {
+            Some((Operand::Literal(Value::Int(_)), r2)) => match r2.split_first() {
+                Some((Operand::Literal(Value::Int(_)), r3)) => match r3.split_first() {
+                    Some(_) => false,
+                    None => same_bytes(n, b"+"),
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a statement gives a value and does nothing else, from every machine (`un.silent`).
+fn silent(st: &XStmt) -> bool
+    ensures { result ≡ un.silent st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => sum_of_ints(xs),
+        XStmt::Julia(Stmt::Atom(Operand::Literal(_))) => true,
+        XStmt::Julia(Stmt::Isdefined(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether a statement only gives a value, where `d` is known (`ii.silent_with`).
+pub(crate) fn silent_with(main_is: bool, d: &Known, st: &XStmt) -> bool
+    ensures { result ≡ ii.silent_with main_is d.now st.now }
+{
+    match st {
+        XStmt::Julia(Stmt::Call(xs)) => int_sum(main_is, d, xs),
+        XStmt::Julia(Stmt::Atom(x)) => int_operand(d, x) || (adds(main_is, d, x) || silent(st)),
+        _ => silent(st),
+    }
+}
+
+/// Whether the statement at place `k` of `code` goes, where `t` is what is known (`un.dropped_by` of `ii.silent_with`).
+pub(crate) fn dropped(main_is: bool, t: &[Known], code: &[XStmt], k: usize) -> bool
+    ensures { result ≡ un.dropped_by (λ k s. ii.silent_with main_is (ii.before t.now (suc k)) s) code.now k }
+{
+    if k < code.len() {
+        silent_with(main_is, &before(t, k + 1), &code[k]) && !read_in(k, code)
+    } else {
+        false
+    }
+}
+
+/// A copy of operands.
+fn copy_ops(xs: &[Operand]) -> Vec<Operand>
+    ensures { result ≡ xs.now }
+{
+    let mut out: Vec<Operand> = Vec::new();
+    for x in xs {
+        out.push(x.clone());
+    }
+    out
+}
+
+/// A copy of an assignment's value.
+fn copy_rhs(r: &Rhs) -> Rhs
+    ensures { result ≡ r.now }
+{
+    match r {
+        Rhs::Call(xs) => Rhs::Call(copy_ops(xs)),
+        Rhs::Atom(x) => Rhs::Atom(x.clone()),
+    }
+}
+
+/// A copy of a statement.
+fn copy_stmt(st: &XStmt) -> XStmt
+    ensures { result ≡ st.now }
+{
+    let XStmt::Julia(s) = st;
+    XStmt::Julia(match s {
+        Stmt::Call(xs) => Stmt::Call(copy_ops(xs)),
+        Stmt::Atom(x) => Stmt::Atom(x.clone()),
+        Stmt::Assign(t, r) => Stmt::Assign(t.clone(), copy_rhs(r)),
+        Stmt::GotoIfNot(x, l) => Stmt::GotoIfNot(x.clone(), *l),
+        Stmt::Ret(x) => Stmt::Ret(x.clone()),
+        Stmt::DefineMethod(f, ts, vs, b) => Stmt::DefineMethod(f.clone(), copy_ops(ts), copy_ops(vs), *b),
+        Stmt::DeclareType(t, x) => Stmt::DeclareType(t.clone(), x.clone()),
+        Stmt::DeclareStruct(t, x, mu, fs, ts, ps, ninit) =>
+            Stmt::DeclareStruct(t.clone(), x.clone(), *mu, copy_names(fs), copy_ops(ts), copy_ops(ps), *ninit),
+        Stmt::NewStruct(xs) => Stmt::NewStruct(copy_ops(xs)),
+        Stmt::DeclareConst(x, y) => Stmt::DeclareConst(x.clone(), y.clone()),
+        Stmt::ReserveStruct(t, x, mu, fs, ninit) => Stmt::ReserveStruct(t.clone(), x.clone(), *mu, copy_names(fs), *ninit),
+        Stmt::FillStruct(x, ts) => Stmt::FillStruct(x.clone(), copy_ops(ts)),
+        Stmt::DeclareGlobal(x, t) => Stmt::DeclareGlobal(x.clone(), t.clone()),
+        Stmt::ForeignCall(f, xs) => Stmt::ForeignCall(f.clone(), copy_ops(xs)),
+        Stmt::ForeignGlobal(e, x) => Stmt::ForeignGlobal(e.clone(), x.clone()),
+        Stmt::Goto(l) => Stmt::Goto(*l),
+        Stmt::Unreachable => Stmt::Unreachable,
+        Stmt::Newvar(k) => Stmt::Newvar(*k),
+        Stmt::Isdefined(k) => Stmt::Isdefined(*k),
+        Stmt::DeclareFunction(f) => Stmt::DeclareFunction(f.clone()),
+        Stmt::LatestWorld => Stmt::LatestWorld,
+        Stmt::StaticParam(k) => Stmt::StaticParam(*k),
+        Stmt::Enter(l) => Stmt::Enter(*l),
+        Stmt::Leave(hs) => Stmt::Leave(copy_ops(hs)),
+        Stmt::PopException(h) => Stmt::PopException(h.clone()),
+        Stmt::TheException => Stmt::TheException,
+    })
+}
+
+/// `x`'s code without the unused statements that only give a value, where `t` is what is known: `ii.without_unused_ints`,
+/// if `t` is `known_ints`'s table.
+fn without_unused(main_is: bool, t: &[Known], code: &[XStmt]) -> Vec<XStmt>
+    ensures { result ≡ un.blank (un.dropped_by (λ k s. ii.silent_with main_is (ii.before t.now (suc k)) s) code.now) code.now }
+{
+    let mut out: Vec<XStmt> = Vec::new();
+    let mut k: usize = 0;
+    while k < code.len() {
+        if dropped(main_is, t, code, k) {
+            out.push(XStmt::Julia(Stmt::Atom(Operand::Literal(Value::Nothing))));
+        } else {
+            out.push(copy_stmt(&code[k]));
+        }
+        k += 1;
+    }
+    out
+}
+
+/// A copy of lists of slots.
+fn copy_sets(ds: &[Vec<usize>]) -> Vec<Vec<usize>>
+    ensures { result ≡ ds.now }
+{
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for d in ds {
+        out.push(copy(d));
+    }
+    out
+}
+
+/// A copy of a code's facts.
+fn copy_facts(f: &Facts) -> Facts
+    ensures { result ≡ f.now }
+{
+    let effects = match &f.effects {
+        Some(ms) => Some(copy_marks(ms)),
+        None => None,
+    };
+    let tail_position = match &f.tail_position {
+        Some(d) => Some(copy(d)),
+        None => None,
+    };
+    let defined_slots = match &f.defined_slots {
+        Some(ds) => Some(copy_sets(ds)),
+        None => None,
+    };
+    Facts { effects, tail_position, defined_slots }
+}
+
+/// `x` without the unused statements that only give a value, given `g` (`ii.drop_unused_ints`), where `t` is `x`'s table.
+/// Its facts stay.
+pub(crate) fn drop_with(g: &Given, t: &[Known], x: &XCode) -> XCode
+    requires { t.now ≡ ii.known_ints g.now x.now }
+    ensures { result ≡ ii.drop_unused_ints g.now x.now }
+{
+    XCode {
+        code: without_unused(g.plus, t, &x.code),
+        slotnames: copy_names(&x.slotnames),
+        nargs: x.nargs,
+        isva: x.isva,
+        site: x.site,
+        facts: copy_facts(&x.facts),
+    }
+}
+
+/// `ii.drop_unused_ints`.
+pub fn drop_unused_ints(g: &Given, x: &XCode) -> XCode
+    ensures { result ≡ ii.drop_unused_ints g.now x.now }
+{
+    drop_with(g, &known_ints(g, x), x)
+}

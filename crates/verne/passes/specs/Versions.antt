@@ -1,0 +1,212 @@
+-- **The table of versions that the dropped `Int64` sums give** (#4418, #4036), and the check that enters one. `eval`'s
+-- `Versions` runs any table; `lemmas/Versions.antt` proves that this one changes no answer.
+--
+-- - `pick_ints` is the pick that the program makes: a body with a `+` that nobody reads, if the pass drops one of them
+--   when the arguments that such a `+` reads hold an `Int64`.
+-- - A `Pick` says which bodies get a version, and what it takes for granted (`Given`): any function will do, as long as it
+--   grants Main's `+` only to a body whose statements call nothing (`all_calm`).
+-- - `codes` has one code for each body, in order: its version, or an empty code where it has none. So a version's place is its
+--   body's, and each can be made by itself, the first time that its body is entered.
+-- - `ask` is the check. It reads the running activation alone: at statement 1 of a body with a version, with no reply awaited,
+--   it looks whether each slot in `Given.entry` holds an `Int64`, whether every place is there and no handler is open,
+--   and, where Main's `+` is granted, whether nothing binds it now. Anything else is a no: it never guesses from a
+--   method's signature.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.base.specs use Value, int
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Frame, Machine, Pending, State
+from Rattle.eval.specs.Modules use shows
+from Rattle.eval.specs.Process use Process, UserModule, find
+from Rattle.eval.specs.Store use globals_of, modules_of
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.ir.specs use Operand, assign, atom, call, global, slot, ssa, to_slot
+from Rattle.passes.specs.Effects use pure_frame
+from Rattle.passes.specs.Ints use Given, Known, before, drop_unused_ints, int_rhs, known_ints, silent_in, silent_with
+from Rattle.passes.specs.Unused use dropped_by, read_in
+from Rattle.xir.specs use XCode, XStmt, julia, no_facts
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- A body that calls nothing
+
+-- A code whose every statement acts on its frame alone, but for `+` of known `Int64`s: a block such as
+-- `let; y = 3; y + 1; y; end`. None of them binds a name or enters a body.
+abbrev pub calm : Known → XStmt → Bool
+calm d (julia (assign (to_slot s) x)) = int_rhs true d x || pure_frame (julia (assign (to_slot s) x))
+calm d st = silent_with true d st || pure_frame st
+
+abbrev pub all_calm : List Known → ℕ → List XStmt → Bool
+all_calm r i [] = true
+all_calm r i (st ∷ ss) = calm (before r i) st && all_calm r (suc i) ss
+
+-- ---- The table
+
+abbrev pub Pick : Type 0
+Pick = Code → Option Given
+
+abbrev pub no_code : Code
+no_code = record { code = []; slotnames = []; nargs = 0; isva = false; site = none; facts = no_facts }
+
+-- A body's version, made with what it takes for granted.
+abbrev pub version_with : Code → Option Given → Code
+version_with c none = no_code
+version_with c (some g) = drop_unused_ints g c
+
+abbrev pub codes : Pick → List Code → List Code
+codes pick cs = map (λ c. version_with c (pick c)) cs
+
+-- ---- The check
+
+abbrev pub is_int : Option Value → Bool
+is_int (some (int n)) = true
+is_int other = false
+
+-- Whether each place of `d` holds an `Int64`.
+abbrev pub all_ints : List ℕ → List (Option Value) → Bool
+all_ints [] xs = true
+all_ints (k ∷ d) xs = is_int (get_or xs k none) && all_ints d xs
+
+abbrev pub is_empty {ℓ} : {A : Type ℓ} → List A → Bool
+is_empty [] = true
+is_empty (x ∷ xs) = false
+
+-- Whether no module that Main uses exports `+`. Then none offers it, at any version.
+abbrev pub none_shows : List UserModule → Bool
+none_shows [] = true
+none_shows (m ∷ us) = not (shows (bytes "+") 0 m) && none_shows us
+
+-- Whether nothing binds Main's `+`: Main has none of its own, and no module that a `using` brings exports one.
+abbrev pub plus_free : Process → Bool
+plus_free p = elim (find (bytes "+") (globals_of p)) [
+  | some k ↦ false
+  | none ↦ none_shows (modules_of p)
+]
+
+-- Whether the version of `c` that takes `g` for granted may run from here.
+abbrev pub meets : Given → Code → Machine → Bool
+meets g c m =
+    all_ints (Given.entry g) (Frame.slots (Machine.frame m))
+    && (leb (length (XCode.slotnames c)) (length (Frame.slots (Machine.frame m)))
+      && (leb (length (XCode.code c)) (length (Frame.values (Machine.frame m)))
+        && (is_empty (Frame.handlers (Machine.frame m))
+          && (not (Given.plus g) || plus_free (Machine.process m)))))
+
+-- The body whose first statement is next, if there is one.
+abbrev pub body_begun : List Code → State → Option Code
+body_begun cs st = elim (State.pending st) [
+  | some p ↦ none
+  | none ↦ cond (eqb (State.pc st) 1) (elim (State.code st) [ | zero ↦ none | suc j ↦ get_elem? cs j ]) none
+]
+
+-- The state, in the version of its body, in a program with `size` bodies.
+abbrev pub in_version : ℕ → State → State
+in_version size st = record {
+  code = size + State.code st; pc = State.pc st; fuel = State.fuel st; m = State.m st; callers = State.callers st; pending = State.pending st
+}
+
+-- Whether the versions' numbers surely fit a machine word: a program with more bodies than this enters none.
+abbrev pub fits : ℕ → Bool
+fits size = ltb size 4294967296
+
+abbrev pub ask : Pick → List Code → State → Option State
+ask pick cs st = elim (body_begun cs st) [
+  | none ↦ none
+  | some c ↦ elim (pick c) [
+      | none ↦ none
+      | some g ↦ cond (meets g c (State.m st) && fits (length cs)) (some (in_version (length cs) st)) none
+    ]
+]
+
+-- ---- Which bodies
+
+-- Whether an operand names `+`: a global of that name, or the value of a statement that read one.
+abbrev pub plus_global : Operand → Bool
+plus_global (global m n) = same_bytes n (bytes "+")
+plus_global other = false
+
+abbrev pub atom_of : XStmt → Option Operand
+atom_of (julia (atom x)) = some x
+atom_of other = none
+
+abbrev pub read_at : List XStmt → Operand → Option Operand
+read_at ss (ssa j) = elim (get_elem? ss (j - 1)) [ | none ↦ none | some s ↦ atom_of s ]
+read_at ss other = some other
+
+abbrev pub names_plus : List XStmt → Operand → Bool
+names_plus ss f = elim (read_at ss f) [ | none ↦ false | some g ↦ plus_global g ]
+
+-- The argument that an operand reads, if any, in a body of `nargs`.
+abbrev pub slot_arg : ℕ → Operand → List ℕ
+slot_arg nargs (slot s) = cond (ltb (s - 1) nargs) [ s - 1 ] []
+slot_arg nargs other = []
+
+abbrev pub args_of : List XStmt → ℕ → List Operand → List ℕ
+args_of ss nargs [] = []
+args_of ss nargs (x ∷ xs) = elim (read_at ss x) [ | none ↦ [] | some y ↦ slot_arg nargs y ] ++ args_of ss nargs xs
+
+-- The operands of `+` where a statement calls it.
+abbrev pub summands : List XStmt → XStmt → Option (List Operand)
+summands ss (julia (call (f ∷ xs))) = cond (names_plus ss f) (some xs) none
+summands ss other = none
+
+-- The places from `k` on whose statement calls `+` for nobody, and the arguments that these read.
+abbrev pub idle_sums : List XStmt → ℕ → ℕ → List XStmt → List ℕ × List ℕ
+idle_sums all nargs k [] = ([], [])
+idle_sums all nargs k (s ∷ ss) = elim (summands all s) [
+  | none ↦ idle_sums all nargs (suc k) ss
+  | some xs ↦ cond (read_in k all) (idle_sums all nargs (suc k) ss)
+      (k ∷ (idle_sums all nargs (suc k) ss).0, args_of all nargs xs ++ (idle_sums all nargs (suc k) ss).1)
+]
+
+abbrev pub any_gone : (ℕ → Bool) → List ℕ → Bool
+any_gone d [] = false
+any_gone d (k ∷ ks) = d k || any_gone d ks
+
+-- Whether the pass drops one of the places `ks`, given `g`.
+abbrev pub drops : Given → Code → List ℕ → Bool
+drops g c ks = any_gone (dropped_by (silent_in g c) (XCode.code c)) ks
+
+-- A body with more statements than this gets none: the table of places grows with the square of the body.
+abbrev pub longest : ℕ
+longest = 256
+
+-- What the version of a body takes for granted, if it is to have one, where `w` are its idle sums.
+abbrev pub pick_with : Code → List ℕ × List ℕ → Option Given
+pick_with c w =
+    let g : Bool → Given = λ p. record { entry = w.1; plus = p } in
+    cond (is_empty w.0 || ltb longest (length (XCode.code c))) none
+      (cond (all_calm (known_ints (g true) c) 1 (XCode.code c) && drops (g true) c w.0) (some (g true))
+        (cond (drops (g false) c w.0) (some (g false)) none))
+
+abbrev pub pick_ints : Pick
+pick_ints c = pick_with c (idle_sums (XCode.code c) (XCode.nargs c) 0 (XCode.code c))
+
+-- ---- What `src/versions.rt` keeps
+
+-- What was made of a body: its pick, and its version.
+pub record Made : Type 0 where
+  pub given : Option Given
+  pub code : Code
+
+abbrev pub made_of : Code → Made
+made_of c = record { given = pick_ints c; code = version_with c (pick_ints c) }
+
+-- Every entry is what its body gives. A place without one says nothing, so the empty table fits every program, and a table
+-- goes on to fit when a program gets more bodies.
+abbrev pub Fit : List (Option Made) → List Code → Type 0
+Fit t cs = (j : ℕ) (d : Made) → get_elem? t j ≡ some (some d) → get_elem? (map made_of cs) j ≡ some d
+
+abbrev pub got : List (Option Made) → ℕ → Option Code
+got t j = elim (get_or t j none) [ | none ↦ none | some d ↦ some (Made.code d) ]
+
+-- Whether what was made of body `j` has a version that may run from here.
+abbrev pub says : List (Option Made) → ℕ → Code → Machine → Bool
+says t j c m = elim (get_or t j none) [
+  | none ↦ false
+  | some d ↦ elim (Made.given d) [ | none ↦ false | some g ↦ meets g c m ]
+]

@@ -268,6 +268,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.order-value_decl` | `order::value_decl` is `Order.value_decl`: a value parameter's type's declaration (#2058) | proved: `value_decl` | |
 | `types.order-value_by` | `order::value_by` is `Order.value_by`: two values of declared types by their types' names first, then by `value_cmp` (#2058) | proved: `value_by` | `types.order-value_decl`, `types.order-name_by`, `types.order-value_cmp` |
 | `types.typename_module` | `typename_module` is `specs.typename_module`, a builtin type name's module from the generated tables | proved: `typename_module` | `types.module_name` |
+| `types.field_count` | `field_count` is `specs.field_count`, how many fields Julia gives a declaration, from the generated tables (#4508) | proved: `field_count` | |
 | `types.module_name` | `module_name` is `specs.module_name`, module `m`'s name in the generated tables | proved: `module_name` | |
 | `types.decl_module` | `decl_module` is `specs.decl_module`, a builtin declaration's module (`GMP` for `BigInt`, #1450), `Core` past them | proved: `decl_module` | `types.module_name` |
 | `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp`, `types.normal-isort` |

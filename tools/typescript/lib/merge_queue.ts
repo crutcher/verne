@@ -562,9 +562,22 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
     const bound = new Map<string, boolean>();
     // In Rattle, `spec.NAME` in a contract is the AnTT spec's name, not the removed Rattle one (B112: #3535
     // removed eval's Rattle `s_run_with`; eval_ir.rt's contracts still name `spec.s_run_with`).
-    const specPath = new RegExp(`\\bspec\\.${esc}(?![\\w'\\-])`, "g");
+    // So is `bd.NAME` in a file with `ghost { use M as bd }` (#4510 removed lower's Rattle `tell_all`;
+    // eval_ir.rt's contracts name `tell_all` of eval's `specs.Binding`).
+    const specPaths = new Map<string, RegExp>();
+    const specPath = (f: string): RegExp => {
+      let re = specPaths.get(f);
+      if (re === undefined) {
+        const text = existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "";
+        const ghosts = [...text.matchAll(/^\s*ghost\s*\{([^{}]*)\}/gm)].map(m => m[1]!);
+        const names = ghosts.flatMap(g => [...g.matchAll(/\buse\s+[\w.]+\s+as\s+(\w+)/g)].map(m => m[1]!));
+        re = new RegExp(`\\b(?:${["spec", ...names].join("|")})\\.${esc}(?![\\w'\\-])`, "g");
+        specPaths.set(f, re);
+      }
+      return re;
+    };
     const uses = parsed.filter(p => {
-      const code = p.f.endsWith(".rt") ? codeOf(p.text, p.f).replace(specPath, "") : codeOf(p.text, p.f);
+      const code = p.f.endsWith(".rt") ? codeOf(p.text, p.f).replace(specPath(p.f), "") : codeOf(p.text, p.f);
       if (!word.test(code)) return false;
       if (!bound.has(p.f)) bound.set(p.f, binds(p.f));
       return !bound.get(p.f);
