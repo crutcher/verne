@@ -78,7 +78,7 @@ Next is a gap that is already open:
 
 | RFC | Title | Decide by | Cost now | Cost if late |
 |---|---|---|---|---|
-| [01](rfcs/01-honest-outcomes.md) | Honest outcomes: aborts aren't exceptions, type queries can give up, exceptions are values | before M10's first layer; `Verdict` before M9 | a mechanical sweep | every handler and its proof, plus a silent class of wrong behaviour |
+| [01](rfcs/01-honest-outcomes.md) | A limit ends the run, and no program sees it (second version) | the law for whole runs and for the trees is on `main`; the rest as it comes | one law for foreign replies | a finished answer that depends on a limit |
 | [02](rfcs/02-the-machine.md) | The machine: frames, roots, handlers and effects as data | **before M8** | `EvalIr`, `eval_ir.rt`, `Calls.antt`, `Walk.antt`, part of `Refine` | the same after roots, handlers, the REPL and macros thread through recursion, plus calls proved twice |
 | [03](rfcs/03-heap-and-state-interfaces.md) | A heap that never collects in the spec, behind state interfaces | **before M8** | one spec file, a `Process` field, laws modules | the collector in every evaluator theorem; per-field ripples at 5× the size |
 | [04](rfcs/04-reference-semantics-and-coverage.md) | One call semantics, so that the lowering theorem is about real runs (second version) | with #2813 | a lemma on fuel, then `reval`'s call step | a theorem about runs that nobody makes |
