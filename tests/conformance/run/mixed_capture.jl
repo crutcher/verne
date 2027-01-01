@@ -5,6 +5,7 @@ function outer(n)
     (h(2), h(true))
 end
 println(7)
+println(outer(5))
 
 # An unused function with captures leaves its neighbour's methods alone.
 function other(n)

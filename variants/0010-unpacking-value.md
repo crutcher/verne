@@ -35,3 +35,11 @@ It prints `(1, 2)`. The program is `tests/conformance/run/rule_unpacking_value.j
 rulebook's [entry](../docs/rules/assignment.md), and `tests/conformance/run/known_differences.txt` says that
 it differs from Julia. #3035 has three more forms: Verne is right on the nested one too
 (`((x, y), z) = x`), and refuses the two with a splat.
+
+## A setter can change the name too
+
+In #3668, `x = b[1] = y` passes 6 to a setter that changes `y` to 99.
+Julia 1.14.0-rc2 reads the name again and gives `x` the value 99. The
+same assignment rule applies to every link, including a field, a typed
+variable or a declaration. Verne saves 6 before the first store and returns
+it after the last. See `tests/conformance/run/setindex_name_chain_reread.jl`.
