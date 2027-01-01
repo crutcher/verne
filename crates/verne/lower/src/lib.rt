@@ -2689,9 +2689,119 @@ fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<TNode>>
         },
         other => {
             let (h, rev) = spine(other);
+            if let Expr::Head(hd, _) = &h {
+                if same_head(*hd, Head::Token(TokenKind::KwWhere)) {
+                    return where_nodes(depth - 1, in_order(rev));
+                }
+                if same_head(*hd, Head::Token(TokenKind::Dot)) {
+                    return path_nodes(&in_order(rev));
+                }
+            }
             curly_shape(depth - 1, h, rev)
         }
     }
+}
+
+/// The nodes of `M.x`, its parts `es` (`ds.path_nodes`, #2061).
+fn path_nodes(es: &[Expr]) -> Option<Vec<TNode>>
+{
+    if es.len() != 2 {
+        return None;
+    }
+    let Expr::Sym(m, _) = &es[0] else { return None };
+    let Expr::Quoted(q) = &es[1] else { return None };
+    let Expr::Sym(x, _) = &**q else { return None };
+    let mut ns: Vec<TNode> = Vec::new();
+    ns.push(TNode::TopRef(b"getproperty".to_vec()));
+    ns.push(TNode::Name(m.clone()));
+    ns.push(TNode::Sym(x.clone()));
+    ns.push(TNode::Call(2));
+    Some(ns)
+}
+
+/// The nodes of `T where {xs…}`, `es` its parts in order (`ds.where_nodes`, #2061): each variable, the first outermost,
+/// then `T`'s with each variable's name a copy of it, then a `Core.UnionAll` for each.
+fn where_nodes(depth: usize, es: Vec<Expr>) -> Option<Vec<TNode>>
+{
+    let mut rest = es;
+    if rest.len() < 2 {
+        return None;
+    }
+    let body = curly_nodes(depth, rest.remove(0))?;
+    let mut acc = body;
+    while rest.len() > 0 {
+        let b = rest.pop()?;
+        let (x, mut ns) = where_bound(depth, b)?;
+        let mut inner = picked(&x, &acc)?;
+        ns.append(&mut inner);
+        ns.push(TNode::UnionAll);
+        acc = ns;
+    }
+    Some(acc)
+}
+
+/// A `where`'s variable: its name, and its nodes, its bound's first (`ds.where_bound`, #2061).
+fn where_bound(depth: usize, b: Expr) -> Option<(Vec<u8>, Vec<TNode>)>
+{
+    if let Expr::Sym(x, _) = &b {
+        let mut ns: Vec<TNode> = Vec::new();
+        ns.push(TNode::CoreRef(b"Any".to_vec()));
+        ns.push(TNode::TVar(x.clone(), false));
+        return Some((x.clone(), ns));
+    }
+    let (h, rev) = spine(b);
+    let Expr::Head(hd, _) = h else { return None };
+    let low = same_head(hd, Head::Token(TokenKind::Supertype));
+    if !(low | same_head(hd, Head::Token(TokenKind::Subtype))) {
+        return None;
+    }
+    let mut es = in_order(rev);
+    if es.len() != 2 {
+        return None;
+    }
+    let u = es.pop()?;
+    let Some(Expr::Sym(x, _)) = es.pop() else { return None };
+    let mut ns = curly_nodes(depth, u)?;
+    ns.push(TNode::TVar(x.clone(), low));
+    Some((x, ns))
+}
+
+/// The nodes `ns`, run on top of the variable `x`, with each `x` a copy of it (`ds.picked`, #2061).
+fn picked(x: &[u8], ns: &[TNode]) -> Option<Vec<TNode>>
+{
+    let mut out: Vec<TNode> = Vec::new();
+    // How many values are above the variable.
+    let mut h: usize = 0;
+    for n in ns {
+        let m = match n {
+            TNode::Name(y) => if same(x, y) { TNode::Pick(h) } else { copy_node(n) },
+            _ => copy_node(n),
+        };
+        match n {
+            TNode::Apply(k) => {
+                if h < *k + 1 {
+                    return None;
+                }
+                h -= *k;
+            }
+            TNode::Call(k) => {
+                if h < *k + 1 {
+                    return None;
+                }
+                h -= *k;
+            }
+            TNode::TVar(_, _) => {}
+            TNode::UnionAll => {
+                if h < 2 {
+                    return None;
+                }
+                h -= 1;
+            }
+            _ => h += 1,
+        }
+        out.push(m);
+    }
+    Some(out)
 }
 
 /// A curly's parameter that is an anonymous bound (`ds.bound_of`, #2088): `<:X`'s `X`, upper, or `>:X`'s,
@@ -2832,8 +2942,24 @@ fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<TNode>>
 {
     let mut rest = rev;
     let Expr::Head(hd, _) = h else { return None };
-    let Some(Expr::Sym(c, _)) = rest.pop() else { return None };
+    let Some(first) = rest.pop() else { return None };
     let n = rest.len();
+    let (c, mut head) = match first {
+        Expr::Sym(c, _) => {
+            let mut ns: Vec<TNode> = Vec::new();
+            ns.push(TNode::Name(c.clone()));
+            (c, ns)
+        }
+        // `M.x{…}` (#2061).
+        other => {
+            let (h2, rev2) = spine(other);
+            let Expr::Head(hd2, _) = h2 else { return None };
+            if !same_head(hd2, Head::Token(TokenKind::Dot)) | any_splat(&rest) {
+                return None;
+            }
+            (Vec::new(), path_nodes(&in_order(rev2))?)
+        }
+    };
     if same_head(hd, Head::Curly) & any_splat(&rest) {
         // A Vararg parameter has its own calling convention. Keep it out of the ordinary path.
         if same(&c, b"Vararg") {
@@ -2871,7 +2997,7 @@ fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<TNode>>
         }
     }
     let mut out = bs;
-    out.push(TNode::Name(c));
+    out.append(&mut head);
     out.append(&mut ps);
     out.push(k);
     let mut us = unionalls(m);
@@ -2981,7 +3107,10 @@ fn vtype_of(e: Expr) -> Option<PType>
             ns.push(TNode::Name(u));
             Some(PType::Va(true, ns))
         }
-        None => ptype_of(e),
+        None => match curly_nodes(type_depth(), ast::copy_expr(&e)) {
+            Some(ns) => if va_curly(&ns) { Some(PType::Va(true, ns)) } else { ptype_of(e) },
+            None => ptype_of(e),
+        },
     }
 }
 
@@ -4382,9 +4511,9 @@ fn self_param(e: Expr) -> Core
                 self_typed(sp, rev)
             } else if same_head(hd, Head::Token(TokenKind::Dot)) {
                 base_self(rev)
-            } else if same_head(hd, Head::Curly) {
+            } else if same_head(hd, Head::Curly) | same_head(hd, Head::Token(TokenKind::KwWhere)) {
                 let mut ty: Vec<Expr> = Vec::new();
-                ty.push(ast::fold(Expr::Head(Head::Curly, sp), rev));
+                ty.push(ast::fold(Expr::Head(hd, sp), rev));
                 ty.push(Expr::Sym(b"Type".to_vec(), sp));
                 let mut one: Vec<Expr> = Vec::new();
                 one.push(ast::fold(Expr::Head(Head::Curly, sp), ty));
