@@ -14,7 +14,7 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
   that compare the two (`tree_run_on` and `reval_run_on` run it and `reval` under a binding that gives listed
   replies, #3844; `reval::reval_under` runs `reval` under a host's own bindings, which hear the process's events first, as the
-  machine's do, #3852). These entries take a source of any length (#1209): past 2^60 bytes it
+  machine's do, #3852, and `reval::reval_calls` does so with a program's method bodies, #2813). These entries take a source of any length (#1209): past 2^60 bytes it
   doesn't parse, as `ast::from_source` says;
 - `run::run_program_by(root, fuel, top)` and `run_program_at_by` run it by either evaluator (`eval`'s
   `Root`, #921): `Recursion`, which `run_program` and `run_program_at` use, or `Machine`, the callers as
@@ -375,6 +375,22 @@ signature can read `Core.Builtin` that way too. A shortened path needs its origi
 Local declarations remember which module a path starts at, so hiding `Base` leaves
 `Core.Builtin` alone.
 
+A type expression with splats (#2787) calls `Core._apply_iterate` with `Base.iterate` and
+`Core.apply_type`. For `Union{Int, xs..., Bool}`, the remaining arguments are
+`Core.tuple(Union, Int)`, `xs` and `Core.tuple(Bool)`. `cparams` marks the splats and keeps anonymous
+bounds in their usual scope. `curly_of` starts the first run with the type head, then `splat_cores`
+groups the rest. `splat_args` keeps a Core callee as a global operand.
+
+For an argument or field type, `curly_nodes` builds the same call on the computed type stack
+(`sig_groups`). The implicit operands keep their modules (`tn_core`, `tn_top`). The names in
+`f(x::Tuple{T, xs...}) where T` still go through `picks`, so `T` sees the static parameter.
+A splatted group can be a literal tuple or a form the type reader already knows. A default
+constructor reads a computed field type with `Core.fieldtype` so that calls in it run once
+(`ctor_type`). A local method's signature reads a splatted local in the scope of its definition, as
+any other name (`sig_type`). A splat with an anonymous bound in the same declared curly, a splat
+in `Vararg{…}`, a splat in a local's declared type (`texpr_of`) and a splat of a splat are
+still unsupported.
+
 A method with static parameters (#1519), `f(x::S, y::Vector{T}) where {T, S<:Vector{T}}`, lowers as 1.14
 lowers it (`where_method`): the function declared, then each static parameter's `Core.TypeVar` call in
 `where` order (`tvars`), its callee in the call itself (`tvar_node`, `tv_call`; such a call isn't a builtin's
@@ -452,7 +468,8 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 **The theorem, `lower-refines`.**
 - **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, embedded as `XCode`, and run by `eval_ir` from a fresh frame in process `p`.
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
-- **Under any binding, `lower-hears` (#3710, #3844, #3852):** the file's parameter `fa : Answers S` is a binding, answering the asks of the foreign binding and the writes from a state of its own; `reval` runs over the same (`rv.reval fa`, its state `RState × S`). From one state of the binding both end alike and leave it in one state, a failed write throwing its `IOError` in both. Nothing is asked of the binding. `lower-refines` (`proofs/RefineRun.antt`) is that for the refusing binding, where every write succeeds, which is what `s_eval_ir` runs under.
+- **Under any binding, `lower-hears` (#3710, #3844, #3852):** `fa : Answers S` is a binding, answering the asks of the foreign binding and the writes from a state of its own; `reval` runs over the same (`rv.reval (bodiless fa)`, its state `RState × S`). From one state of the binding both end alike and leave it in one state, a failed write throwing its `IOError` in both. Nothing is asked of the binding. `lower-refines` (`proofs/RefineRun.antt`) is that for the refusing binding, where every write succeeds, which is what `s_eval_ir` runs under.
+- **With a program's method bodies, `lower-hears-in` (`proofs/Hears.antt`, #2813):** the file's parameter is `ca : Calls S`, what a run is given for its calls (eval's `specs/Calls.antt`), and `reval` makes each call as the machine does (`perform`), so a call of a method runs its body, and `eval_ir_in` of the lowered code ends as `reval` does, with one outcome, process and state of the binding. `F` is the fuel of each call: the run needs the walk's steps and `F`, or any more. It says nothing of an end by `exhausted`, which no run reports (`not-exhausted`), nor where `reval` ran out: of `F`, which more of it gets past when the call ends (`perform-more`), or of its own nesting fuel, as before. A call of a program's method inside a `try` isn't covered until `Calm` is proved for it: `SuppCatch` asks that of the called body's run too, and `TryPrint.antt`'s proof is for no bodies. With no bodies (`bodiless fa`) it is `lower-hears`, with no `F` and no premise on the end. `proofs/CalledMethod.antt` meets all its premises for `f(a, b) = a + b; f(2, 3)`. The code of `reval.rt` runs the bodies too: a call goes to eval's `perform_to` with the `Host`'s bodies and limits, and `reval_calls` keeps the spec's contract at `hosted_by` them; `reval_calls_methods` tests it.
 - **From the machine's side, `trees-agree` (`proofs/TreesAgree.antt`, #3844, #3852):** when the machine's run of a covered statement under any binding ends, with any fuel, `reval` under that binding, from the same state of it, ends alike and leaves it in the same state. This is the corollary to cite for a real host. `trees-listed` says it for the replies that a lawful binding gave in that run (eval's `run-listed`), taken as lists: its premises say what lawful means, for writes (`LawfulReplies`) and for asks (`Fits`, `RefusesPointer`).
 - **Renamed, under every binding blind to the renaming, `trees-blind-alike` (`proofs/TreesRenaming.antt`, #3852):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed and the bindings' states related, whenever the machine's runs do (`EquivariantRun.Blind`). `eval-blind-alike` (`proofs/EvalAgrees.antt`) says it for the tree evaluator. The binary's binding isn't such a one: it answers a version ask with the version itself (`fx.counted`). Cite these for a new binding; the order-only one is the case below.
 - **Renamed, under the order-only binding, `trees-ranked-alike` (`proofs/TreesRenaming.antt`, #3540 B4):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed, under the order-only binding (`fx.ranking` on the asks): each runs under the binding itself (`trees-agree`, with A4c's machine law, `s_eval_ir_under-rn`, `both-ranked-blind`). Hypotheses: `trees-agree`'s, B3's `Unversioned`, A4d's `Hyp`, an aged store, room at the machine's last process. **`trees-ranked-replay`:** when the binding is lawful, both run under the replies the original took (`tree_taken`): the renamed one ends renamed (`tree-replay`, A4d's `reval-rn`) and the original ends as it did (`tree-retake`, the same law at the identity), where the original settled (`Settled`). So one list of replies runs both trees to their machines' ends.
@@ -697,6 +714,7 @@ runs as Base's, and a call starts in the process that leaves, so a law speaks of
 | `Exact`, `returns` | One run at the limits `d` and `e` with an empty trace, which the checker computes with the words as variables, gives `Returns` (by eval's `larger`, #3931, and `run_from_with-quiet`). |
 | `shr-word`, `xor-word`, `mul-word`, `sub-word` | The number that the evaluator's `>>`, `⊻`, `*%` and `-%` give on two `UInt64`s. |
 | `through`, `either` | For a callee whose branches depend on its arguments: its end, shown apart, brought back to the caller; and an end for each value of a branch's Bool. |
+| `Drive.drives` | A run told by a script (#4423): `finish` computes to the end, `pick b s` to the next branch, whose condition is `b`, and `into s1 s` enters a call. What is left to prove are the branches' conditions, and that the call's arguments and state are what the script says. |
 | `HashSource.hash-from-source` | `hash(x::UInt64, h::UInt)` from rc2's `hashing.jl:55` to 75 returns `base`'s `hash_uint64 x h`, for every `x` and `h`; `hash_mix_linear-from-source` and `hash_finalizer-from-source` are the same for its two parts. |
 | `MidpointSource.midpoint-from-source` | `midpoint` of two `Int64`s (rc2's `array.jl:2309`) returns the word of `lo + (hi - lo) ÷ 2`, the difference taken as an unsigned word. |
 | `DecimallengthSource.decimallength-from-source` | Ryu's `decimallength` of a `UInt32` (`ryu/utils.jl:113`) returns the number of decimal digits, `digits v`: eight branches, by `through`. |
@@ -873,6 +891,22 @@ What a program computes is valid (eval's `ValidP`): no value in it carries a pri
 | `HostFits`, `kept-fits`, `bound-fits` | The premise on the host; one of a foreign binding alone, and one beside an environment binding, meet it if the foreign binding does. |
 | `Lowers` | Every literal of lowered code is valid. `proofs/ValidRun.antt` proves it (`lowers`) and gives `base-sound` and `program-valid` without it. |
 | `marked-keeps` (`ValidMarks`) | `module`, `end`, `export`, `using` and `import` keep the process valid, and the bodies as they are. |
+
+## Whether a program never binds a name (`never_binds.rt`, #4386)
+
+`never_binds(x, fuel, top, p, env)` runs the program `top` once from process `p`, its output dropped, and says `true` only if
+no module lies about in `p` (eval's `process_free`), each statement's code passes `top_clean`, and no statement ends in
+`unsupported` with the bodies shut that eval's `clean` refuses. It says `false` of a program with `module`, `using`, `import` or
+`export`, and of one that loads a file. `specs/NeverBinds.antt` is what it computes, `lemmas/NeverBinds.antt` what a yes
+means; its clause `means` states it.
+
+| Name | Says |
+|---|---|
+| `Means`, `means` | **A yes is a theorem about the program's run**, beside any environment binding that is told each event and lets every write succeed (`RunWith.relaying`, as the binary's is): it ends without asking for a file, and leaves `x` in `Main` and each user module as `p` has it. Nothing is said of Base's own binding. Asked is that `p` and the foreign binding's replies are valid. |
+| `never-binds-stays`, `one-stays` | The same through any host whose own run the check looked at: the program, and one statement, whether it ends with a value or an exception. |
+| `told-as-dropped` | The check's answer is the same beside a binding that is told the events as with the events dropped, so one run stands for all of them. |
+
+cli's `never_binds` is this from Base's process, through the binary's foreign binding.
 
 ## Lowering's own names (`specs/Mangle.antt`, #1545)
 
