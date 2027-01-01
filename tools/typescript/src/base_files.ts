@@ -35,10 +35,11 @@ export const FILES = [
 /** Statements that define nothing a program could call: names made public, modules made known, docstrings. */
 const QUIET = new Set(["using", "import", "export", "public", "@doc", "Identifier", ".", "kw", "tuple", "quote", "call"]);
 
-/** Statements left out though they go in: dispatch can't decide their signature yet, so they would stop the calls
- * that another method or a builtin answers now. */
+/** Statements left out though they go in. Of some, dispatch can't decide the signature yet, so they would stop the calls
+ * that another method or a builtin answers now. One goes in here, but stops the prelude where it is run as a whole. */
 const STOPS: [RegExp, string][] = [
   [/::NamedTuple\s*[,);]/, "dispatch can't decide `::NamedTuple` (R1581)"],
+  [/^const hash_0_imag = /, "the whole prelude refuses its call (R1584)"],
 ];
 
 export type Statement = { file: string; from: number; to: number; module: string; kind: string; names: string; methods: number; not: string; needs: string; at: number; made: string };

@@ -42,8 +42,7 @@ bump, most rows are already there.
 
    Commit first, so that the diffs are against a known state. Tried both ways between rc1 and rc2 on 2027-01-01: no
    block was gone, three pins of the small prelude moved by a line, and every table was made again; 19 minutes
-   one way and 16 the other, and back at rc2 everything was as it had been, but for one statement of Base more
-   (`--grow` takes it too).
+   one way and 16 the other, and back at rc2 every file was as it had been.
 
    The tables among them that most often change:
    - the builtins table (`tools/julia/builtin_types.jl`);

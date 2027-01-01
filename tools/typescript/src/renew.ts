@@ -69,6 +69,13 @@ function settle(): string[] {
   return left;
 }
 
+/** Whether the prelude runs, which the process that Verne starts from is made of (`//crates/verne/stored:bytes`): asked when
+ * `files.jl` changed, since a statement can go in by itself and still stop the whole. Null, or what the printer says. */
+function stops(): string | null {
+  const r = spawnSync("bazel", ["build", "--norun_validations", `//${cratePath("stored")}:bytes`], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
+  return r.status === 0 ? null : (/^prelude_print: .*$/m.exec(r.stderr ?? "")?.[0] ?? `bazel build //${cratePath("stored")}:bytes fails`);
+}
+
 /** How many commits changed the crates since `files.jl` was written. */
 function grown(): void {
   const at = spawnSync("git", ["log", "-1", "--format=%H", "--", FILES], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
@@ -222,8 +229,15 @@ export function main(argv: string[]): number {
     console.log(`still in conflict, and written by hand; settle these first, then run this again:\n${left.map((l) => `  ${l}`).join("\n")}`);
     return 1;
   }
+  const wholeFiles = () => (existsSync(join(ROOT, FILES)) ? readFileSync(join(ROOT, FILES), "utf8") : "");
+  const before = wholeFiles();
   const failed = fix([], true, false, mode === "--grow" ? generators().filter((g) => g.grows).map((g) => g.gen) : []);
   if (mode !== "--grow") grown();
+  if (!failed && wholeFiles() !== before) {
+    const why = stops();
+    console.log(why === null ? "the prelude runs as a whole, and Verne starts from it" : `the prelude doesn't run: ${why}`);
+    if (why !== null) return 1;
+  }
   return failed || (haveReferenceJulia() ? preludeCheck() : 0);
 }
 
