@@ -31,6 +31,7 @@ from issues and the project, and can be rebuilt from them at any time.
 | `repair:ready` | With either one: the repair is written and waits for our build's next release | At that release |
 | `repair:released` | With `upstream-julia`: our build repairs it. A line in the issue says since which release | It stays |
 | `repair:parked` | With either one: looked at, and not repaired for now. The issue says why | When somebody repairs it |
+| `repair:needs-full` | With `upstream-julia`: small repairs kept losing right answers, so it stays out of our build until a full repair holds. The issue says why | When a full repair holds |
 
 No `repair:*` label means that nobody has repaired it, or not all of it. The `repair:*` labels and the
 line between the `repair state` markers are written by a tool from the repairs themselves, for the issues of

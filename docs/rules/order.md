@@ -75,3 +75,31 @@ println(v)
 The right-hand side comes first, and then the target from left to right. Every version since 1.10 does it.
 A test of 1.14's lowering fixes it, for a chain of assignments
 ([order](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/JuliaLowering/test/assignments.jl#L187)).
+
+**`a < m() < b` calls `m` once.**
+*promised* · Exact · Verne agrees
+
+```julia
+n = 0
+m() = (global n += 1; 2)
+println((1 < m() < 3, n))
+# (true, 1)
+```
+
+The chain means two comparisons joined by `&&`, but written out that way it would call `m` twice. The manual
+says that the middle expression is evaluated only once
+([chains](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/mathematical-operations.md#L385)).
+
+**A dotted chain joins its comparisons with `Base`'s `&`, whatever `&` means around it.**
+*promised* · Exact · Verne agrees
+
+```julia
+let (&) = (x, y) -> false
+    println((1 .< 2 .< 3, true & true))
+end
+# (true, false)
+```
+
+The manual says that elementwise chains use the `&` operator
+([chains](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/mathematical-operations.md#L363)). 1.14 takes `Base`'s, while an `&` that is
+written out is the local one. 1.10 to 1.13 use the local one in both places, and print (false, false).

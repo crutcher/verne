@@ -590,7 +590,7 @@ export interface Coverage {
   julia: string;
   julia_commit: string;
   roots: Record<string, { module: string | null; packages: Record<string, string> | null; not_measured: Record<string, string>;
-    sets?: Record<string, string[]>; pins?: Record<string, PackagePin> }>;
+    sets?: Record<string, string[]>; pins?: Record<string, PackagePin>; grounded: { lower: number } }>;
   gaps: CoverageGap[];
   files: CoverageFile[];
 }
@@ -606,6 +606,9 @@ const uniqueSorted = (xs: string[]) => [...new Set(xs)].sort(byCodePoint);
  * measured, by which Verne and Julia, and when. A gap is [name, issue], or [name, issue, refusal code]
  * when `codes` has one. A file that doesn't parse clean also has its parse errors (the console's
  * ladder, parsed > lowered > tests agree, counts it as not parsed); a clean file's row is unchanged.
+ * Each root's `grounded.lower` is the statements that lower in files that parse clean: the lower rung
+ * counted only where the rung below it holds (#4010's D2). The dependencies' part of D2 (a unit is
+ * grounded only when what it requires is) waits for the lock's edges (#4020).
  */
 export function coverage(roots: readonly string[], build = BUILD, codes: Record<string, string> = CODES): Coverage {
   const index = new Map<string, number>();
@@ -618,6 +621,7 @@ export function coverage(roots: readonly string[], build = BUILD, codes: Record<
     metas.push(meta);
     const { rows, parse } = load(d);
     const a = new Analysis(rows, parse);
+    let grounded = 0;
     for (const f of a.files) {
       const rs = a.rowsOf(f);
       const stops = new Counter(rs.filter((r) => !r.ok).flatMap((r) => r.gaps));
@@ -628,11 +632,12 @@ export function coverage(roots: readonly string[], build = BUILD, codes: Record<
           return [index.get(g) ?? 0, n];
         });
       const errs = a.parse.get(f)[0];
+      if (errs === 0) grounded += a.lower(rs);
       files.push(errs === 0 ? [root, packageOf(f), f, rs.length, a.lower(rs), gaps] : [root, packageOf(f), f, rs.length, a.lower(rs), gaps, errs]);
     }
     const src = meta.sources ?? {};
     outRoots[root] = { module: meta.module ?? null, packages: src.packages ?? null, not_measured: nonEmpty(src.not_measured) ?? {},
-      ...(src.sets ? { sets: src.sets } : {}), ...(src.pins ? { pins: src.pins } : {}) };
+      ...(src.sets ? { sets: src.sets } : {}), ...(src.pins ? { pins: src.pins } : {}), grounded: { lower: grounded } };
   }
   const one = (k: "verne" | "julia") => uniqueSorted(metas.map((m) => pyStr(m[k]))).join(" / ");
   const measured = metas.map((m) => m.measured ?? "").reduce((x, y) => (byCodePoint(y, x) > 0 ? y : x));

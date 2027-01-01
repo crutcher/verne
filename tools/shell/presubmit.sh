@@ -198,6 +198,9 @@ bun tools/typescript/src/limits.ts || fail "a proved crate doesn't limit what it
 bun tools/typescript/src/version_tags.ts > /dev/null || fail "a spec's version tag is malformed, tags nothing, or is newer than the reference: docs/julia-bump.md (tools/typescript/src/version_tags.ts)"
 echo "all of them"
 
+step "No file defines a name twice (#4454)"
+bun tools/typescript/src/defined_twice.ts || fail "a file defines one top-level name twice, which a merge can do without a conflict: tools/typescript/src/defined_twice.ts"
+
 step "The proof ledgers check (#369)"
 bun tools/typescript/src/proof_ledger.ts > $TMP/proof_ledger.$$ 2>&1 || { cat $TMP/proof_ledger.$$; rm -f $TMP/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
 head -1 $TMP/proof_ledger.$$

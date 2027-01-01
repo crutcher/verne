@@ -147,6 +147,67 @@ The method for one argument forwards it to the method for three
 ([optional arguments](julia:doc/src/manual/methods.md#L885)). In \`f(x, (x=2), 0)\` the first argument
 is already 1 when the assignment runs. Both release candidates read \`x\` again. 1.10 and 1.13 print 1.`,
       },
+      {
+        slug: "index_calls_base",
+        rule: "`a[i]` calls `Base.getindex`, whatever `getindex` means around it.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+getindex(x::Int, i) = 0
+println((1[1], getindex(1, 1)))`,
+        answer: "(1, 0)",
+        text: `
+The manual says that bracket indexing is equivalent to a call of \`getindex\`
+([indexing](julia:doc/src/manual/arrays.md#L628)). It's \`Base\`'s function that is meant. The \`getindex\`
+defined here is a new one, of this module, and only a call that is written out reaches it.`,
+      },
+      {
+        slug: "fixed_beats_variadic",
+        rule: "A method that names two arguments wins over one that takes any number.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+f(x, y) = "two"
+f(x...) = "any number"
+println((f(1, 2), f(1)))`,
+        answer: "(\"two\", \"any number\")",
+        text: `
+Both methods take two values of any type, and there is no ambiguity. The one with a fixed number of arguments
+is the more specific one. The manual says so of a catch-all
+([methods](julia:doc/src/manual/methods.md#L241)).`,
+      },
+      {
+        slug: "call_on_the_left",
+        rule: "`f(x) = v` defines a method. It never stores `v` in what `f(x)` gives.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+mutable struct Box
+    x::Int
+end
+b = Box(0)
+content(a) = a.x
+content(b) = 7
+println((b.x, content(b)))`,
+        answer: "(0, 7)",
+        text: `
+The last line but one looks like a write into \`b.x\`. It defines \`content\` again, with an argument that happens
+to be named \`b\`, and \`b.x\` keeps its 0. The manual says that a call can't be assigned to
+([differences from R](julia:doc/src/manual/noteworthy-differences.md#L150)).`,
+      },
+      {
+        slug: "stack_depth",
+        rule: "How deep a recursion can go isn't promised.",
+        verdict: "free",
+        class: "Profile",
+        program: `
+f(n) = n == 0 ? 0 : 1 + f(n - 1)
+println(f(8192))`,
+        answer: "8192",
+        text: `
+The same Julia with \`--compile=min\` throws a \`StackOverflowError\` here, with a warning. The limit is the size
+of the stack, and each way of running the code uses its own amount of it for a call.`,
+      },
     ],
   },
   {
@@ -231,6 +292,36 @@ The right-hand side comes first, and then the target from left to right. Every v
 A test of 1.14's lowering fixes it, for a chain of assignments
 ([order](julia:JuliaLowering/test/assignments.jl#L187)).`,
         refused: { code: "R1017", liftedBy: [2061] },
+      },
+      {
+        slug: "chain_middle_once",
+        rule: "`a < m() < b` calls `m` once.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+n = 0
+m() = (global n += 1; 2)
+println((1 < m() < 3, n))`,
+        answer: "(true, 1)",
+        text: `
+The chain means two comparisons joined by \`&&\`, but written out that way it would call \`m\` twice. The manual
+says that the middle expression is evaluated only once
+([chains](julia:doc/src/manual/mathematical-operations.md#L385)).`,
+      },
+      {
+        slug: "dotted_chain_base_and",
+        rule: "A dotted chain joins its comparisons with `Base`'s `&`, whatever `&` means around it.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+let (&) = (x, y) -> false
+    println((1 .< 2 .< 3, true & true))
+end`,
+        answer: "(true, false)",
+        text: `
+The manual says that elementwise chains use the \`&\` operator
+([chains](julia:doc/src/manual/mathematical-operations.md#L363)). 1.14 takes \`Base\`'s, while an \`&\` that is
+written out is the local one. 1.10 to 1.13 use the local one in both places, and print (false, false).`,
       },
     ],
   },
@@ -417,6 +508,19 @@ Storing an element calls \`convert\` for the array's element type
 promises the compiler it has no side effects. The counter shows why that promise is too strong.`,
         refused: { code: "R1591", liftedBy: [3206] },
       },
+      {
+        slug: "repeated_target",
+        rule: "`x, x = 1, 2` leaves 2 in `x`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+x, x = 1, 2
+println(x)`,
+        answer: "2",
+        text: `
+A name may stand twice on the left. The values are assigned to the variables one after another
+([destructuring](julia:doc/src/manual/functions.md#L396)), so the last one stays.`,
+      },
     ],
   },
   {
@@ -529,6 +633,98 @@ println(f(-1))`,
 nothing uses it. Without that step (\`--compile=min\`), Julia prints \`caught\`. It's wrong in every version since
 1.10.`,
         refused: { code: "R2500", liftedBy: [1637, 2091] },
+      },
+      {
+        slug: "finally_return_wins",
+        rule: "A `return` in `finally` replaces the value that `try` was returning.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+function f()
+    try
+        return 1
+    finally
+        return 2
+    end
+end
+println(f())`,
+        answer: "2",
+        text: `
+\`finally\` runs however the block is left, a \`return\` included
+([finally](julia:doc/src/manual/control-flow.md#L903)). Its own \`return\` happens then, and the first one never
+finishes.`,
+      },
+      {
+        slug: "if_without_else",
+        rule: "An `if` that takes no branch gives `nothing`, but a failed `&&` gives `false`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println(if false
+    1
+end)
+println(false && 1)`,
+        answer: "nothing\nfalse",
+        text: `
+The manual offers \`cond && statement\` in place of a short \`if\`
+([short-circuit evaluation](julia:doc/src/manual/control-flow.md#L333)). The two do the same, but their values
+differ: \`&&\` gives the value of the last part that it evaluated.`,
+      },
+      {
+        slug: "break_leaves_nest",
+        rule: "`break` in a loop over two ranges leaves both.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+for i in 1:2, j in 1:2
+    println((i, j))
+    break
+end`,
+        answer: "(1, 1)",
+        text: `
+\`for i in 1:2, j in 1:2\` reads like two nested loops, where \`break\` would end the inner one and print
+(2, 1) next. The manual says that it ends the whole nest
+([loops](julia:doc/src/manual/control-flow.md#L563)).`,
+      },
+      {
+        slug: "else_skipped_on_return",
+        rule: "The `else` of a `try` doesn't run when the `try` block returns.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+function f()
+    try
+        return 1
+    catch
+        return 2
+    else
+        print("else ran ")
+    end
+end
+println(f())`,
+        answer: "1",
+        text: `
+\`else\` is for a block that reaches its end without an error
+([else](julia:doc/src/manual/control-flow.md#L866)). A \`return\` leaves before that, although nothing was
+thrown.`,
+      },
+      {
+        slug: "for_iterates_once",
+        rule: "`for` keeps the value that it started to iterate, also when the loop gives its name a new one.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+let iter = (1, 2)
+    for x in iter
+        println(x)
+        iter = ()
+    end
+end`,
+        answer: "1\n2",
+        text: `
+The manual writes the loop out as calls of \`iterate(iter)\` and \`iterate(iter, state)\`
+([iteration](julia:doc/src/manual/interfaces.md#L45)). Read with a name for \`iter\`, the second call would get the
+empty tuple. It gets the value from the start of the loop.`,
       },
     ],
   },
@@ -658,6 +854,106 @@ On a 64-bit machine, \`8^20\` fits and \`8^21\` is one too large. The next power
 negative integer. That number passes the upper bound but fails the other half of the
 [definition](julia:base/intfuncs.jl#L672).`,
         refused: { code: "R2500", liftedBy: [101] },
+      },
+      {
+        slug: "div_typemin_promotes",
+        rule: "`div` of the lowest `Int8` by -1 throws only when both are `Int8`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println(div(typemin(Int8), -1))
+try
+    div(typemin(Int8), Int8(-1))
+catch e
+    println(typeof(e))
+end`,
+        answer: "128\nDivideError",
+        text: `
+The manual says that dividing the lowest number by -1 throws
+([division errors](julia:doc/src/manual/integers-and-floating-point-numbers.md#L263)). It's the type of the
+result that counts. \`-1\` is an \`Int\`, so the \`Int8\` is widened first, and 128 fits.`,
+      },
+      {
+        slug: "e_is_exponent",
+        rule: "`2E3` is a number although `E3` is a variable, and `2e` is twice `e`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+e = 4
+E3 = 5
+println((2e, 2E3))`,
+        answer: "(8, 2000.0)",
+        text: `
+A digit after the \`e\` or \`E\` makes a floating-point literal
+([literal ambiguities](julia:doc/src/manual/integers-and-floating-point-numbers.md#L750)), whatever variables
+there are. Without a digit there is no exponent, and the number multiplies the variable.`,
+      },
+      {
+        slug: "unary_plus_bool",
+        rule: "`+true` is the number 1, not `true`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println((+true === true, +true == true, +true))`,
+        answer: "(false, true, 1)",
+        text: `
+The manual lists unary plus as the identity
+([operators](julia:doc/src/manual/mathematical-operations.md#L14)). It also says that arithmetic on \`Bool\`s
+alone works on \`Int\`s ([Bool](julia:doc/src/manual/mathematical-operations.md#L62)), and that rule wins.`,
+      },
+      {
+        slug: "signed_unsigned_compare",
+        rule: "Integers of different signedness are compared by value, not by their bits.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println((Int8(-1) == 0xff, Int8(-1) < 0xff))`,
+        answer: "(false, true)",
+        text: `
+\`Int8(-1)\` and \`0xff\` have the same eight bits, but one is -1 and the other 255. The manual says that integers
+are compared by their bits ([comparisons](julia:doc/src/manual/mathematical-operations.md#L279)), which describes
+two integers of one type.`,
+      },
+      {
+        slug: "unsigned_div_wraps",
+        rule: "`div` of an unsigned number by a negative one wraps around.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println(div(0x05, Int8(-2)))`,
+        answer: "254",
+        text: `
+The result is unsigned, as the first argument is ([the method](julia:base/int.jl#L281)). The exact quotient is
+-2.5, cut towards zero to -2 ([\`div\`](julia:doc/src/manual/mathematical-operations.md#L615)), and -2 as a
+\`UInt8\` is 254. Nothing is thrown.`,
+      },
+      {
+        slug: "fptosi_out_of_range",
+        rule: "`fptosi` of a number that doesn't fit may give any `Int`.",
+        verdict: "free",
+        class: "Profile",
+        program: `
+f(x) = Core.Intrinsics.fptosi(Int, x)
+println(f(1e300))`,
+        answer: "-9223372036854775808",
+        text: `
+\`unsafe_trunc\` is this intrinsic, and its docstring says that it returns an arbitrary value where the number
+doesn't fit ([\`unsafe_trunc\`](julia:base/float.jl#L394)). The same Julia with \`--compile=min\` prints 0.`,
+      },
+      {
+        slug: "nan_payload",
+        rule: "Arithmetic may change the bits of a NaN.",
+        verdict: "free",
+        class: "Profile",
+        program: `
+f(x) = Core.Intrinsics.bitcast(Int, Core.Intrinsics.ceil_llvm(x))
+x = Core.Intrinsics.bitcast(Float64, 9218868437227405313)
+println(f(x))`,
+        answer: "9221120237041090561",
+        text: `
+The input is a signalling NaN, and rounding it up gives a quiet one with other bits. The same Julia with
+\`--compile=min\` gives the bits back unchanged, 9218868437227405313. We found no promise in Julia about
+them.`,
       },
     ],
   },
@@ -789,6 +1085,57 @@ Choose \`Int\` for both parameters. The second element uses that choice and the 
 ([even an approximate intersection must contain it](julia:base/runtime_internals.jl#L1225)).`,
         refused: { code: "R2500", liftedBy: [2611] },
       },
+      {
+        slug: "subtype_transitive",
+        rule: "If `A <: B` and `B <: C`, then `A <: C`.",
+        verdict: "a bug",
+        issue: 598,
+        variant: "0006",
+        class: "Exact",
+        program: `
+A = Tuple{Type{Int}}
+B = Tuple{Union{DataType,UnionAll}}
+C = Union{Tuple{DataType},Tuple{UnionAll}}
+println((A <: B, B <: C, A <: C))`,
+        answer: "(true, true, true)",
+        rc1: "(true, true, false)",
+        rc2: "(true, true, false)",
+        text: `
+Julia calls \`<:\` a partial order, so it's transitive ([\`<:\`](julia:base/operators.jl#L14)). 1.14 loses this
+for a tuple that holds \`Type{Int}\`, against a union of tuples. 1.10 to 1.13 print three times true.`,
+      },
+      {
+        slug: "type_of_a_type",
+        rule: "The type of a type is `DataType`, `UnionAll`, `Union` or `Core.TypeofBottom`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println((typeof(Int), typeof(Vector), typeof(Union{Int,String}), typeof(Union{})))`,
+        answer: "(DataType, UnionAll, Union, Core.TypeofBottom)",
+        text: `
+\`Vector\` and \`Union{}\` are types too, but not of the kind that \`Int\` is. The manual's section on the types of
+types shows them ([types](julia:doc/src/manual/types.md#L1434)). A method for \`::DataType\` doesn't take
+\`Vector\`.`,
+      },
+      {
+        slug: "same_struct_again",
+        rule: "Declaring a `struct` again, unchanged, keeps the type, also one that holds itself.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+struct Node
+    next::Union{Node,Nothing}
+end
+first_node = Node
+struct Node
+    next::Union{Node,Nothing}
+end
+println(first_node === Node)`,
+        answer: "true",
+        text: `
+So a file can be run twice in one session. A test of Julia asks for it with a type that refers to itself
+([test](julia:test/core.jl#L8452)). 1.12.6 made a second type here, and prints false.`,
+      },
     ],
   },
   {
@@ -881,6 +1228,133 @@ The [interpolation](julia:doc/src/manual/running-external-programs.md#L154) make
 \`echo\`, \`preone\` and \`pretwo\`. The program reads the third one without running the command.
 Even a space inside an element stays in its word.`,
         refused: { code: "R1017", liftedBy: [2060] },
+      },
+      {
+        slug: "blank_lines_indentation",
+        rule: "A line of only spaces doesn't change the indentation of a triple-quoted string.",
+        verdict: "a bug",
+        issue: 3040,
+        variant: "0014",
+        class: "Exact",
+        program: `
+s = """
+    x
+ 
+    y"""
+println(repr(s))`,
+        answer: "\"x\\n \\ny\"",
+        rc1: "\"   x\\n\\n   y\"",
+        rc2: "\"   x\\n\\n   y\"",
+        text: `
+The line between has one space. The manual leaves such lines out when it takes the common indentation
+([strings](julia:doc/src/manual/strings.md#L626)), so four spaces go, and that line, which doesn't start with
+them, stays. Every version since 1.10 takes one.`,
+      },
+      {
+        slug: "byte_inside_character",
+        rule: "A string is indexed by bytes, and not every byte starts a character.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+s = "αx"
+println(codeunit(s, 2))
+try
+    println(s[2])
+catch
+    println("s[2] throws")
+end`,
+        answer: "177\ns[2] throws",
+        text: `
+\`α\` takes two bytes. \`codeunit\` reads any byte. \`s[2]\` asks for the character that starts at byte 2, and
+none does, so it throws a \`StringIndexError\` rather than give a part of \`α\`
+([strings](julia:doc/src/manual/strings.md#L18)).`,
+      },
+      {
+        slug: "char_without_code_point",
+        rule: "A `Char` converts to a number exactly when it has a code point.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println(Int('\\ud800'))
+try
+    println(Int('\\xff'))
+catch
+    println("Int('\\\\xff') throws")
+end`,
+        answer: "55296\nInt('\\xff') throws",
+        text: `
+\`'\\ud800'\` is a surrogate, which stands for no character, but it has a code point. \`'\\xff'\` holds a byte
+that no UTF-8 text has. It's still a \`Char\`, and it has no number
+([characters](julia:doc/src/manual/strings.md#L48)).`,
+      },
+      {
+        slug: "interpolation_uses_base",
+        rule: "Interpolation calls `Base.string`, whatever `string` means around it.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+let string = x -> "local", x = 2
+    println(("$x", string(x)))
+end`,
+        answer: "(\"2\", \"local\")",
+        text: `
+The manual says that a literal with \`$\` is rewritten to a call of \`string\`
+([interpolation](julia:doc/src/manual/strings.md#L548)). It's \`Base\`'s function: only the call that is written
+out reaches the local one.`,
+      },
+      {
+        slug: "string_of_string",
+        rule: "`string(x)` has the text of `x`, but needn't be `x`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+s = SubString("abc", 2)
+println((string('α') === 'α', string(s) == s, string(s) === s))`,
+        answer: "(false, true, false)",
+        text: `
+The manual calls \`string\` the identity for strings and characters
+([interpolation](julia:doc/src/manual/strings.md#L589)). It means the text. A \`Char\` or a \`SubString\` comes
+back as a new \`String\`.`,
+      },
+      {
+        slug: "empty_string_index",
+        rule: "`firstindex` of an empty string is 1, an index that the string doesn't have.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+println((firstindex(""), isvalid("", 1), lastindex("")))`,
+        answer: "(1, false, 0)",
+        text: `
+The manual says that \`firstindex\` is always 1 for strings
+([functions](julia:doc/src/manual/strings.md#L767)). An empty string has nothing there, and \`lastindex\` gives
+0.`,
+      },
+      {
+        slug: "iterate_inside_character",
+        rule: "`iterate` from a byte inside a character may give a piece of it.",
+        verdict: "free",
+        class: "Profile",
+        program: `
+println(iterate("αβ", 2))`,
+        answer: "('\\xb1', 3)",
+        text: `
+Byte 2 is the second byte of \`α\`. Indexing there throws, but \`iterate\` returns a \`Char\` made of that byte.
+Its docstring lets it assume that the index starts a character
+([\`iterate\`](julia:base/strings/basic.jl#L152)).`,
+      },
+      {
+        slug: "var_keyword_name",
+        rule: "A keyword can be a variable's name when it's written `var\"else\"`.",
+        verdict: "promised",
+        class: "Exact",
+        program: `
+var"else" = 1
+println(var"else" + 1)`,
+        answer: "2",
+        text: `
+The manual says that the keywords are the only names that are disallowed
+([variable names](julia:doc/src/manual/variables.md#L139)). \`var"…"\` makes a name of any text, a keyword
+too.`,
       },
     ],
   },
