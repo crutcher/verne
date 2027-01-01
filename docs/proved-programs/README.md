@@ -226,6 +226,46 @@ end
 
 `totient(12)` is 4 and `totient(97)` is 96. The largest `Int64` is left out because `k <= n` is then true for every `k`.
 
+## Adding fractions
+
+A fraction is a pair here, its numerator and its denominator.
+
+```julia
+function reduced(n, d)
+    g = mygcd(n, d)
+    return n ÷ g, d ÷ g
+end
+
+function addfrac(a, b, c, d)
+    return reduced(a * d + b * c, b * d)
+end
+
+function mulfrac(a, b, c, d)
+    return reduced(a * c, b * d)
+end
+```
+
+> **Proved:** for `a`, `b`, `c` and `d` from 0 on, with `b` and `d` not 0, `addfrac(a, b, c, d)` is `a/b + c/d` in lowest terms, if
+> `a * d + b * c` and `b * d` are `Int64`s. 2622 steps are always enough.
+>
+> **Proved:** in the same way `mulfrac(a, b, c, d)` is `a/b * c/d` in lowest terms, if `a * c` and `b * d` are `Int64`s.
+>
+> **Proved:** `addfrac(1, 4294967296, 1, 4294967296)` is `(1, 0)`.
+
+"In lowest terms" says three things: the pair is the same fraction, no number but 1 divides both parts, and the denominator is above 0.
+So `addfrac(1, 6, 1, 3)` is `(1, 2)`.
+
+The third sentence is a wrong answer without any error: 1/4294967296 twice is 1/2147483648, which Base's `1//4294967296 + 1//4294967296`
+gives. But `b * d` is 2^64 here, which wraps to 0, and `reduced` makes `(1, 0)` of it. It's the same for a product:
+`mulfrac(3, 4294967296, 1, 4294967296)` is proved to be `(1, 0)` too, and there Base's `*` throws an `OverflowError`. Nothing is
+proved for other products that don't fit, for a denominator of 0, or for negative numbers: in Julia, `addfrac(1, 2, -1, 3)` is `(1, 6)`,
+but `addfrac(1, 2, -5, 6)` is `(1, -3)`, with the sign below.
+
+These proofs are put together from parts. The theorem about the body of `mygcd` doesn't name a file. Another program with the same
+function can use it, for `Int64`s from 0 on, once it is shown that the call reaches this body and that `!=` and `%` are the usual
+ones there. So far that is shown for the file above. `reduced` takes the theorem as one step, and `addfrac` and `mulfrac` take the
+one about `reduced` as one step.
+
 ## Two programs without a loop
 
 ```julia
@@ -264,7 +304,8 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 ## What is not covered
 
 - Any other definition in the same file or session. The proof is about the program's text run alone, in a fresh Verne. For
-  `mygcd`, `mylcm` and `totient` that is one text with the four functions: these three and `mylcm2`, the repaired `mylcm`.
+  `mygcd`, `mylcm` and `totient` that is one text with the four functions: these three and `mylcm2`, the repaired `mylcm`. For `addfrac`
+  and `mulfrac` it is one with `mygcd`, `reduced` and these two.
 - Other types of argument: `Float64`, `BigInt`, or, except for the one call above, `Int32`.
 - How long a call takes in seconds. The proofs count steps.
 
@@ -279,11 +320,13 @@ With `lo <= hi` the result lies between the two. With the bounds the wrong way r
 | `luhn` | [`Luhn`](../../crates/verne/prelude_laws/lemmas/Luhn.antt) | 333 | `>`, `%`, `*`, `-`, `+`, `!`, `÷`, `==` |
 | `reversenumber` | [`Reverse`](../../crates/verne/prelude_laws/lemmas/Reverse.antt) | 228 | `>`, `*`, `%`, `+`, `÷` |
 | `introot` | [`Root`](../../crates/verne/prelude_laws/lemmas/Root.antt) | 263 | `<`, `-`, `>`, `+`, `÷`, `*`, `<=` |
-| `mygcd`, `mylcm`, `totient` | [`Gcds`](../../crates/verne/prelude_laws/lemmas/Gcds.antt) | 579 | `!=`, `==`, `!`, `%`, `*`, `÷`, `<=`, `+` |
+| `mygcd`, `mylcm`, `totient` | [`Gcds`](../../crates/verne/prelude_laws/lemmas/Gcds.antt) | 541 | `!=`, `==`, `!`, `%`, `*`, `÷`, `<=`, `+` |
+| `addfrac`, `mulfrac` | [`Fractions`](../../crates/verne/prelude_laws/lemmas/Fractions.antt) | 375 | `!=`, `==`, `!`, `%`, `÷`, `*`, `+` |
 | `myclamp` | [`Clamp`](../../crates/verne/prelude_laws/lemmas/Clamp.antt) | 121 | `<`, `>` |
 | `sort3` | [`Sort3`](../../crates/verne/prelude_laws/lemmas/Sort3.antt) | 141 | `>` |
 
 `>` and `!=` are run from Base's own source, where they are `y < x` and `!(x == y)`. The other operators on whole numbers, and `!`, are Verne's own
 built-in ones. The three prime programs share 203 lines about divisors ([`Trial`](../../crates/verne/prelude_laws/lemmas/Trial.antt)), and
-`luhn` and `reversenumber` share 196 about digits ([`Digits`](../../crates/verne/prelude_laws/lemmas/Digits.antt)). Each file is checked in
-one to five seconds, once the files that it builds on have been.
+`luhn` and `reversenumber` share 196 about digits ([`Digits`](../../crates/verne/prelude_laws/lemmas/Digits.antt)). The theorem about the
+body of `mygcd` is in [`Euclid`](../../crates/verne/prelude_laws/lemmas/Euclid.antt), 201 lines. Each file is checked in one to five
+seconds, once the files that it builds on have been.
