@@ -7,7 +7,7 @@ import { vA } from "./terms";
 /** What a law needs of a program: the calls whose types are made, and the names that it relies on. */
 export interface Placed { law: Law; relies: string[]; family: boolean }
 
-const sample = (k: string) => (k === "T" ? "num T (pos 1)" : k === "int64" ? "num int64 (pos 1)" : k === "bool" ? "bool true" : k === "chr" ? "chr 0" : k === "missing" ? "op.missing_v" : k === "core" ? "op.core_v" : '(symbol (bytes "ifelse"))');
+const sample = (k: string): string => (k === "T" ? "num T (pos 1)" : k === "int64" ? "num int64 (pos 1)" : k === "bool" ? "bool true" : k === "chr" ? "chr 0" : k === "missing" ? "op.missing_v" : k === "core" ? "op.core_v" : '(symbol (bytes "ifelse"))');
 const binderType = (k: string) => (k === "T" || k === "int64" ? "ℤ" : k === "bool" ? "Bool" : "ℕ");
 const isBytes = (f: string) => `(bytes "${f}")`;
 const value = (f: string) => valueOf(f) ?? `nm.${idOf(f)}_v`;
