@@ -971,6 +971,25 @@ and where the method stands. Nothing is assumed of the bodies: they may loop, th
 | `mends-silent` | Two intervals with one end, one for each body, show that a call comes out alike. |
 | `join`, `split`, `same-road`, `rounds` (`Intervals`) | Intervals of the machine's moves: joined, split at any count, compared, and repeated by a loop. |
 
+## Exported lemmas (`lemmas/FileUpdates.antt`, `lemmas/PlacesApart.antt`, `lemmas/PlacesBodies.antt`, `lemmas/PlacesRun.antt`, #4566)
+
+**An update of a real file.** An edit moves the methods below it to other lines, and may call a parameter otherwise. A run
+looks at a method's place only when no method fits a call, or several fit equally well: then the error lists the candidates with
+their places, and after an ambiguous call with their parameters' names too. `apart` takes just that out of an error, and "the
+same but for places" below means: the same once `apart` has been applied to the final error and to the errors being handled.
+
+| Name | Says |
+|---|---|
+| `alike-s_step` (`PlacesApart`) | From two machines that are the same but for places, each statement goes the same way. |
+| `near-s_step` (`PlacesBodies`) | A statement does the same but for places with any other bodies of the same faces: as many arguments, slots and statements. |
+| `turn-apart`, `placed-run` (`PlacesRun`) | One turn of the machine, and a whole run, don't depend on the places of the methods, but for places in errors. |
+| `file-unmet` (`FileUpdates`) | **A run that enters no changed body ends the same but for places**, wherever the unchanged methods stand now. |
+| `file-replaced`, `file-silent` | **Where a run enters changed bodies, it is enough that each such call comes out alike** but for places; two intervals, one for each body, show it. |
+| `same-value`, `same-error` | What that means for a person: a value is the same value, and an error that lists no methods (`lists_places`) is the same error. |
+
+A changed body has to take as many arguments as before, each with a name (`shape`); the names may be others. The code
+names a parameter without a name by its byte offset, so an unchanged method that has one counts as changed once it moves.
+
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
 The order-only binding can't tell a run's versions from the run's versions renamed:

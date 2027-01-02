@@ -951,6 +951,20 @@ the prelude, such as `+` of two `Int64`s, is a `false`. An argument that is an o
 
 cli's `keeps_call` is this from Base's process, through the binary's foreign binding.
 
+## Exported lemmas (`lemmas/ProgramUpdate.antt`, `lemmas/MarksBodies.antt`, #4566)
+
+**Will a new version of Base's methods change what my program does?** The same program, of any number of statements, runs in two
+processes that differ in the bodies of Base's methods alone. `changed` says which methods may differ; the others are the same but
+for their place in the file (`kept`). A changed method takes as many arguments as before (`shapes`), and there are as many methods.
+
+| Name | Says |
+|---|---|
+| `program-unmet` | **A program that never enters a changed method does the same under both**: it prints the same and ends after the same statement with the same value or error, in the same process but for Base's bodies (`Ends`). Nothing is asked of the new methods. |
+| `program-updated` | **One that does enter them does the same if each such call comes out alike** (`Mends`, asked along the walk of the old program, `Walk`). Changed methods may call each other, loop and throw. |
+| `rest-unmet`, `rest-updated` | The same from the middle of a statement, as a program goes on after a file that it asked for. |
+| `same-ending` | "The same" is exact unless the old program ends with an error that lists methods: then their places may differ, and after an ambiguous call their parameters' names. |
+| `marked-moves`, `load-moves` (`MarksBodies`) | Lowering a statement and the driver's marks read Base's bodies only by their number. |
+
 ## Exported lemmas (`lemmas/StatementsBy.antt`, #4418)
 
 `RunWith`'s chain with each statement at top level run by a given function `one` in the place of `run_one_h`. cli's
