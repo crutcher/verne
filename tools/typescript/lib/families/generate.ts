@@ -82,9 +82,9 @@ export function make(m: Method, codes: Code[], laws: Law[], file: string): Made 
   const F = m.named ? `(global base (bytes "${m.f}"))` : `(literal ${own})`;
   const two = (x: string) => x.replaceAll("TWO", m.only === "unsigned" ? "num (sized u8k) (pos 1)" : "num int64 (pos 1)");
   const at = `bs0 w0 wm.warm ${F} (${two(m.args.map(k => sample[k]).concat("[]").join(" ∷ "))})`;
-  t.push(`${id}_n : ℕ`, `unfolding running${open}`, `${id}_n = cl.number ${at}`);
-  t.push(`${id}_site : Option ℕ`, `unfolding running${open}`, `${id}_site = let c : Code = cl.body ${at} in c.site`);
-  if (unused) t.push(`${id}_un : ℕ → List ℕ`, `unfolding running${open}`, `${id}_un = let c : Code = cl.body ${at} in fm.slot_name c.slotnames`);
+  t.push(`unfoldable pub ${id}_n : ℕ`, `unfolding running${open}`, `${id}_n = cl.number ${at}`);
+  t.push(`unfoldable pub ${id}_site : Option ℕ`, `unfolding running${open}`, `${id}_site = let c : Code = cl.body ${at} in c.site`);
+  if (unused) t.push(`unfoldable pub ${id}_un : ℕ → List ℕ`, `unfolding running${open}`, `${id}_un = let c : Code = cl.body ${at} in fm.slot_name c.slotnames`);
   const spelt = `(${id}_code${unused ? ` ${id}_un` : ""} ${id}_site)`, un = unused ? ` ${id}_un fm.slot_name` : "";
   const enters = `cl.Enters_with ${sp} bs0 w0 wm.warm wm.warm ${F} ${args} ${id}_n ${spelt} ${own}`;
   const binds = names.length ? `(${kinds.map((k, i) => `(${names[i]} : ${binderType[k]})`).join(" → ")} → ` : "(";

@@ -7,7 +7,9 @@ export type Kind = "T" | "int64" | "bool" | "chr" | Constant;
 type Constant = "type" | "missing" | "core" | "ifelse";
 const constants: Record<Constant, V> = { type: { t: "type", ty: "T" }, missing: { t: "missing" }, core: { t: "module", n: "core" }, ifelse: { t: "symbol", n: "ifelse" } };
 export const constant = (k: Kind): k is Constant => k in constants;
-export interface Code { f: string; args: string; sp: string[]; nargs: number; va: boolean; slots: string[]; code: string[] }
+export interface Code { f: string; args: string; sp: string[]; nargs: number; va: boolean; slots: string[]; code: string[];
+  /** Whether every other method of Base misses a call of these types by its signature alone, so that types made later change nothing. */
+  settled: boolean; builtin: boolean }
 export interface Method {
   /** The function as Julia names it, and the law's name. */
   f: string; id: string; args: Kind[];
@@ -32,7 +34,7 @@ export const symbol = (k: Kind, n: string): V =>
 /** One step of a proof's script, with its fact. */
 export type Step = { s: "go"; n: number } | { s: "reads"; v: string; fact: string } | { s: "says"; v: V; p: string; fact: string } | { s: "pick"; b: boolean; fact: string };
 /** What the law assumes of a process: the value of a name, or the law of a call. `at` proves it in the prelude; `of` is the name or the function called, for the table. */
-export interface Need { field: string; type: string; at: string; of: { name: string } | { call: string } }
+export interface Need { field: string; type: string; at: string; of: { name: string } | { call: string; law?: Law; ty?: Ty; rest?: string } }
 export interface Run { steps: Step[]; raw: V; needs: Need[]; values: string[]; d: number; e: number; N: number; procs: number; fits: string[]; tests: { b: B; is: boolean }[] }
 
 const ids: Record<string, string> = { "<": "less", "<=": "most", "==": "equal", "!": "turn", "-": "minus", "+": "plus", "*": "times", "~": "flip", "%": "rest", "&": "both", "|": "either", "!=": "unequal", ">": "greater", ">=": "at_least", "∈": "among", "∉": "outside", "∋": "holding", "∌": "lacking", "⊻": "odd", "+%": "plus_wrapped", "-%": "minus_wrapped", "*%": "times_wrapped", "/": "over", "^": "power", in: "within" };
@@ -173,7 +175,7 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
       const fits = l!.fits.map(n => { const v = vs[params.indexOf(n)]!; return v.t === "num" ? fit(v.ty, v.z) : ""; }).join(" ");
       const where = l!.file === file ? "" : l!.file + ".";
       const q = need(`${id}_law`, `cl.Calls bs w ${before} ${P()} ${callee} (${vs.map(vA).concat("[]").join(" ∷ ")}) ${vA(res)} ${d} ${e}`,
-        [`${where}${l!.m.id}`, ty ?? "", l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" "), { call: f });
+        [`${where}${l!.m.id}`, ty ?? "", l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" "), { call: f, law: l!, ty, rest: [l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" ") });
       said = { law: `(N.${q})`, res };
     }
     r.d = Math.max(r.d, d); r.e = Math.max(r.e, e);

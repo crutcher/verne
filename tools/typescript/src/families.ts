@@ -7,19 +7,24 @@ import { files } from "../lib/families/table";
 import { warmText } from "../lib/families/warm";
 import { juliaText } from "../lib/families/julia";
 import { type Failed, tableText } from "../lib/families/rows";
+import { type Placed, inFile, inProgram, joinedInProgram, programHead } from "../lib/families/programs";
 import { castsText } from "../lib/families/casts";
 
 const lemmas = new URL("../../../crates/verne/prelude_laws/lemmas/", import.meta.url).pathname;
 const filter = process.argv[2] ? new RegExp(process.argv[2]) : undefined;
-const laws: Law[] = [], joined: Law[] = [], made: Made[] = [], failed: Failed[] = [];
-const texts: { name: string; text: string }[] = [];
+const laws: Law[] = [], joined: Law[] = [], made: Made[] = [], failed: Failed[] = [], placed: Placed[] = [], unplaced: Failed[] = [];
+const texts: { name: string; text: string }[] = [], programs: { name: string; text: string }[] = [];
+const inPrograms = (m: { f: string; args: Kind[] }, parts: string[], make: () => { text: string; placed: Placed }) => {
+  try { const r = make(); placed.push(r.placed); parts.push(r.text); }
+  catch (e) { if (!(e instanceof Cannot)) throw e; unplaced.push({ f: m.f, args: m.args, kind: e.kind, what: e.what }); }
+};
 for (const file of files) {
-  const parts: string[] = [], from = new Set<string>();
+  const parts: string[] = [], running: string[] = [], from = new Set<string>();
   for (const m of file.methods) {
     try {
-      if (m.join) { const j = join(m, laws, file.name); laws.push(j.law); joined.push(j.law); parts.push(j.text); continue; }
+      if (m.join) { const j = join(m, laws, file.name); laws.push(j.law); joined.push(j.law); parts.push(j.text); inPrograms(m, running, () => joinedInProgram(j.law, placed)); continue; }
       const r = make(m, codes as Code[], laws, file.name);
-      laws.push(r.law); made.push(r); parts.push(r.text);
+      laws.push(r.law); made.push(r); parts.push(r.text); inPrograms(m, running, () => inProgram(r, placed, file.name));
       for (const o of ["FamilyCasts", ...texts.map(t => t.name)]) if (r.text.includes(o + ".")) from.add(o);
     } catch (e) {
       if (!(e instanceof Cannot)) throw e;
@@ -27,6 +32,8 @@ for (const file of files) {
     }
   }
   texts.push({ name: file.name, text: `${head(file.words, [...from])}\n${parts.join("\n\n")}\n` });
+  const body = running.join("\n\n");
+  if (running.length) programs.push({ name: inFile(file.name), text: `${programHead(file.name, file.words, programs.map(t => t.name).filter(n => body.includes(n + ".")))}\n${body}\n` });
 }
 
 // The names that the laws read in the prelude, and what each stands for there.
@@ -76,8 +83,9 @@ if (!filter) {
   await Bun.write(lemmas + "Operators.antt", operatorsText);
   await Bun.write(lemmas + "FamilyCasts.antt", castsText);
   await Bun.write(lemmas + "Warm.antt", warmText(made.map(r => r.law.m)));
-  for (const t of texts) await Bun.write(`${lemmas}${t.name}.antt`, t.text);
+  for (const t of [...texts, ...programs]) await Bun.write(`${lemmas}${t.name}.antt`, t.text);
 }
-console.log(`${table.laws} laws, ${new Set(made.map(r => r.law.m.f)).add("%").size} functions, ${failed.length} not done`);
+console.log(`${table.laws} laws, ${new Set(made.map(r => r.law.m.f)).add("%").size} functions, ${failed.length} not done; ${placed.length} in programs`);
+for (const f of unplaced) console.log(`  not in programs: ${f.f}(${f.args.join(", ")}): ${f.kind}: ${f.what}`);
 for (const f of failed) console.log(`  ${f.f}(${f.args.join(", ")}): ${f.kind}: ${f.what}`);
 export type { Kind };
