@@ -1,0 +1,446 @@
+-- **What an update of Base changes for a whole program** (`specs/RunWith.antt`, #4566). A program's statements run one after the
+-- other (`go_rest_h`), each of them lowered on what the ones before it left. Here the same program runs in two processes that
+-- differ in Base's method bodies alone: `xs` in the old one, `ys` in the new one, both with the program's own methods after them.
+--
+-- - `changed j` says that method `j` of Base may have another body. Every other method is the same but for the place it's
+--   written at (`kept`), since a longer method moves those below it. Changed methods may call each other.
+-- - `Meets` is what is asked of one statement, and `Walk` of each statement that the old program comes to: whenever its run
+--   enters a changed method, the two versions meet again later, or end the same.
+-- - `program-updated`: then the new program does what the old one does. It prints the same, ends after the same statement, in the
+--   same process but for Base's bodies, with the same value or error. One thing may differ: an error that lists methods with their
+--   places ("Closest candidates are", an ambiguity) lists them at the places of the new file (`Alike`, `Ends`).
+-- - `program-unmet`: the same for a program that never enters a changed method. This asks nothing of the new methods.
+-- - `same-ending`: a program that ends with a value, or with an error that lists no methods, ends with just that.
+--
+-- A statement that asks for a file (`include`, `using` of a package) gives the walk back (`asks`), in both alike. The theorem
+-- speaks again of what comes after it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+use Rattle.ast.specs as a
+from Rattle.base.specs use Exception, Value, exhausted, ok, thrown
+use Rattle.base.specs as b
+from Rattle.eval.specs.EvalIr use Answers, Machine, Result as RunResult, State as MState, depth, entry, finished, going, out_of_calls, out_of_fuel, prog_bodies, s_run_with, start_at, turn
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_with-agrees
+use Rattle.eval.specs.Lemmas.FileUpdates as fu
+from Rattle.eval.specs.Lemmas.PlacesApart use apart, blot, placeless
+from Rattle.eval.specs.Lemmas.PlacesBodies use unplaced
+from Rattle.eval.specs.Lemmas.PlacesRun use end_apart, result_apart
+from Rattle.eval.specs.Lemmas.Replaced use Outside
+from Rattle.eval.specs.Lemmas.Stands use turns-more
+from Rattle.eval.specs.Lemmas.Updates use runs_changed
+from Rattle.eval.specs.Process use Event, Process, emit, emit_all, quiet_p, uncaught
+use Rattle.eval.specs.Seen as sn
+from Rattle.eval.specs.Store use bodies_of, naming_of, with_bodies, with_naming
+from Rattle.facts.specs.Lemmas.State use Step, done, stop as halt
+from Rattle.ir.specs use CodeInfo
+from Rattle.lower.specs.Desugar use desugar, has_def
+from Rattle.lower.specs.Lemmas.MarksBodies use load-moves, marked-moves
+from Rattle.lower.specs.Lemmas.PauseWith use begun_of-end
+use Rattle.lower.specs.NeverBinds as nb
+use Rattle.lower.specs.Run as rn
+use Rattle.lower.specs.RunWith as rw
+from Rattle.lower.specs.Scopes use Error
+from Rattle.xir.specs use XCode, embed, embed_all
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use drop, drop_left, get_elem?, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, map as opt_map, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- An error's places, as Main sees the names in it
+
+cands-apart : (ps : sn.Pairs) (cs : List (List ℕ × ℕ)) → placeless (sn.seen_cands ps cs) ≡ placeless (sn.seen_cands ps (placeless cs))
+cands-apart ps [] = refl
+cands-apart ps (c ∷ cs) = ap (λ r. (sn.rewrite ps c.0, 0) ∷ r) (cands-apart ps cs)
+
+exc-apart : (ps : sn.Pairs) (x : Exception) → apart (sn.seen_exc ps x) ≡ apart (sn.seen_exc ps (apart x))
+exc-apart ps (b.method_candidates n vs cs t) = ap (λ r. b.method_candidates n (map (sn.seen ps) vs) r t) (cands-apart ps cs)
+exc-apart ps (b.method_ambiguity n vs cs t) = ap (λ r. b.method_ambiguity n (map (sn.seen ps) vs) r (sn.rewrite ps t)) (cands-apart ps cs)
+exc-apart ps (b.method_instance t vs cs i h) = ap (λ r. b.method_instance (sn.rewrite ps t) (map (sn.seen ps) vs) r (sn.rewrite ps i) h) (cands-apart ps cs)
+exc-apart ps other = refl
+
+view-apart : (ps : sn.Pairs) (x y : Exception) → apart x ≡ apart y → apart (sn.report_view ps x) ≡ apart (sn.report_view ps y)
+view-apart [] x y h = h
+view-apart (p ∷ ps) x y h = exc-apart (p ∷ ps) x ∙ ap (λ z. apart (sn.seen_exc (p ∷ ps) z)) h ∙ sym (exc-apart (p ∷ ps) y)
+
+-- ---- Two lists of Base's bodies, with the same bodies after each
+
+-- What is the same at each place of two lists is so with the same list after both.
+joined : {A B : Type 0} (f : Option A → B) (xs ys zs : List A) → length xs ≡ length ys
+    → ((j : ℕ) → f (get_elem? xs j) ≡ f (get_elem? ys j)) → (j : ℕ) → f (get_elem? (xs ++ zs) j) ≡ f (get_elem? (ys ++ zs) j)
+joined f [] [] zs n h j = refl
+joined f [] (y ∷ ys) zs n h j = absurd (omega n)
+joined f (x ∷ xs) [] zs n h j = absurd (omega n)
+joined f (x ∷ xs) (y ∷ ys) zs n h zero = h zero
+joined f (x ∷ xs) (y ∷ ys) zs n h (suc j) = joined f xs ys zs (omega n) (λ i. h (suc i)) j
+
+-- The same where a test says so.
+joined_if : {A B : Type 0} (c : ℕ → Bool) (f : Option A → B) (xs ys zs : List A) → length xs ≡ length ys
+    → ((j : ℕ) → c j ≡ false → f (get_elem? xs j) ≡ f (get_elem? ys j))
+    → (j : ℕ) → c j ≡ false → f (get_elem? (xs ++ zs) j) ≡ f (get_elem? (ys ++ zs) j)
+joined_if c f [] [] zs n h j hc = refl
+joined_if c f [] (y ∷ ys) zs n h j hc = absurd (omega n)
+joined_if c f (x ∷ xs) [] zs n h j hc = absurd (omega n)
+joined_if c f (x ∷ xs) (y ∷ ys) zs n h zero hc = h zero hc
+joined_if c f (x ∷ xs) (y ∷ ys) zs n h (suc j) hc = joined_if (λ i. c (suc i)) f xs ys zs (omega n) (λ i. h (suc i)) j hc
+
+-- How two runs of one statement end: alike, or each with an error, the same but for places.
+Told : RunResult → RunResult → Type 0
+Told r r' = (r' ≡ r) ⊎ ((x : Exception) × (x' : Exception) × (r ≡ finished (thrown x)) × (r' ≡ finished (thrown x')) × (apart x ≡ apart x'))
+
+-- The error of a result.
+error_or : Exception → RunResult → Exception
+error_or d (finished (thrown x)) = x
+error_or d other = d
+
+-- An error that says the calls went too deep, or one that `out_of_calls` leaves.
+spent : (x : Exception) → (x ≡ exhausted) ⊎ (out_of_calls (finished (thrown x)) ≡ finished (thrown x))
+spent exhausted = inl refl
+spent other = inr refl
+
+told : (r r' : RunResult) → result_apart r ≡ result_apart r' → Told (out_of_calls r) (out_of_calls r')
+unfolding Told error_or
+told out_of_fuel out_of_fuel h = inl refl
+told out_of_fuel (finished (ok v)) h = absurd (cc h)
+told out_of_fuel (finished (thrown x)) h = absurd (cc h)
+told (finished (ok v)) r' h = inl (ap (λ z. out_of_calls z) (fu.same-value (finished (ok v)) r' v h refl))
+told (finished (thrown x)) out_of_fuel h = absurd (cc h)
+told (finished (thrown x)) (finished (ok v)) h = absurd (cc h)
+told (finished (thrown x)) (finished (thrown x')) h = by (spent x) (spent x')
+  where
+    by : ((x ≡ exhausted) ⊎ (out_of_calls (finished (thrown x)) ≡ finished (thrown x)))
+        → ((x' ≡ exhausted) ⊎ (out_of_calls (finished (thrown x')) ≡ finished (thrown x')))
+        → Told (out_of_calls (finished (thrown x))) (out_of_calls (finished (thrown x')))
+    by (inl e) w = inl (ap (λ z. out_of_calls z)
+      (fu.same-error (finished (thrown x)) (finished (thrown x')) exhausted refl h (ap (λ z. finished (thrown z)) e) ∙ ap (λ z. finished (thrown z)) (sym e)))
+    by (inr e) (inl e') = inl (ap (λ z. out_of_calls z) (ap (λ z. finished (thrown z)) e'
+      ∙ sym (fu.same-error (finished (thrown x')) (finished (thrown x)) exhausted refl (sym h) (ap (λ z. finished (thrown z)) e'))))
+    by (inr e) (inr e') = inr (x, x', e, e', ap (λ z. error_or x z) h)
+
+mod _ {S : Type 0} (fa : Answers S) (hear : S → List Event → S) (fuel : ℕ) (changed : ℕ → Bool) (xs ys : List XCode) where
+  -- The host: what is written is told after each statement.
+  abbrev pub hs : rw.Host S
+  hs = nb.quieting fa hear
+
+  -- The new bodies in the place of Base's old ones, and the program's own after them.
+  abbrev pub swap : List XCode → List XCode
+  swap bs = ys ++ drop (length xs) bs
+
+  abbrev pub swapped : Process → Process
+  swapped p = with_bodies (opt_map swap (bodies_of p)) p
+
+  -- A process that holds Base's old bodies first.
+  abbrev pub Holds : Process → Type 0
+  Holds p = (zs : List XCode) × (bodies_of p ≡ some (xs ++ zs))
+
+  -- **What is asked of one statement** that runs code `ci` with the bodies `bs`: where it enters a changed method, the two versions
+  -- meet again, or end the same (`FileUpdates.MendedApart`).
+  abbrev pub Mends : List XCode → CodeInfo → Process → S → Type 0
+  Mends bs ci q s = fu.MendedApart fa depth (embed ci) changed bs (swap bs) (start_at 1 fuel (entry (embed ci) (with_bodies none (quiet_p q)))) (hear s (Process.trace q))
+
+  -- The stronger: it enters none.
+  abbrev pub Unmet : List XCode → CodeInfo → Process → S → Type 0
+  Unmet bs ci q s = (k : ℕ) (v : MState) (t : S)
+    → fu.Turns fa depth (embed ci) changed bs (swap bs) bs k (start_at 1 fuel (entry (embed ci) (with_bodies none (quiet_p q)))) (hear s (Process.trace q)) v t
+    → runs_changed changed (MState.code v) ≡ false
+
+  abbrev pub Asked : Type 1
+  Asked = List XCode → CodeInfo → Process → S → Type 0
+
+  abbrev pub Begun_ok : Asked → rn.Begun → S → Type 0
+  Begun_ok P (rn.runs ci (some bs) q) s = P bs ci q s
+  Begun_ok P (rn.runs ci none q) s = Unit {0}
+  Begun_ok P (rn.stops x q) s = Unit {0}
+
+  -- `P` of each statement that the old program comes to, up to its end or the next file that it asks for.
+  abbrev pub Kids : Asked → (Value → Process → S → Type 0) → Value → List a.Expr → Process → S → Type 0
+  Kids P then v [] p s = then v p s
+  Kids P then v (e ∷ es) p s = elim (rn.load_here true e p) [
+    | some l ↦ Unit {0}
+    | none ↦ Begun_ok P (rw.begun_of e p) s
+        × elim (rw.run_one_h hs fuel e p s).0 [
+            | done w ↦ Kids P then w es (rw.run_one_h hs fuel e p s).1 (rw.run_one_h hs fuel e p s).2
+            | halt x ↦ Unit {0}
+          ]
+  ]
+
+  abbrev pub Walk : Asked → Value → List a.Expr → Process → S → Type 0
+  Walk P v [] p s = Unit {0}
+  Walk P v (c ∷ cs) p s = Kids P (λ w q t. Walk P w cs q t) v (rn.parts c) p s
+
+  -- **Two steps of the walk are alike**: the same answer, in the same process but for Base's bodies; or both throw, and the errors
+  -- are the same but for the places of the methods they list.
+  abbrev pub Alike : rw.StepW S → rw.StepW S → Type 0
+  Alike y y' = Holds y.1 × (y'.1 ≡ swapped y.1)
+    × (((y'.0 ≡ y.0) × (y'.2 ≡ y.2))
+      ⊎ ((x : Exception) × (x' : Exception) × (t : S) × (y.0 ≡ halt (rn.ran (thrown x))) × (y'.0 ≡ halt (rn.ran (thrown x')))
+          × (y.2 ≡ hear t (uncaught x ∷ [])) × (y'.2 ≡ hear t (uncaught x' ∷ [])) × (apart x ≡ apart x')))
+
+  abbrev pub until_swapped : rn.Until → rn.Until
+  until_swapped (rn.ran_to e p k) = rn.ran_to e (swapped p) k
+  until_swapped (rn.asks l v k es rest p) = rn.asks l v k es rest (swapped p)
+
+  abbrev pub until_holds : rn.Until → Type 0
+  until_holds (rn.ran_to e p k) = Holds p
+  until_holds (rn.asks l v k es rest p) = Holds p
+
+  -- The same of a whole walk.
+  abbrev pub Ends : rw.UntilW S → rw.UntilW S → Type 0
+  Ends u u' = until_holds u.0
+    × (((u'.0 ≡ until_swapped u.0) × (u'.1 ≡ u.1))
+      ⊎ ((x : Exception) × (x' : Exception) × (q : Process) × (k : ℕ) × (t : S)
+          × (u.0 ≡ rn.ran_to (rn.ran (thrown x)) q k) × (u'.0 ≡ rn.ran_to (rn.ran (thrown x')) (swapped q) k)
+          × (u.1 ≡ hear t (uncaught x ∷ [])) × (u'.1 ≡ hear t (uncaught x' ∷ [])) × (apart x ≡ apart x')))
+
+  abbrev begun_swapped : rn.Begun → rn.Begun
+  begun_swapped (rn.runs ci bs q) = rn.runs ci (opt_map swap bs) q
+  begun_swapped (rn.stops x q) = rn.stops x (swapped q)
+
+  abbrev begun_holds : rn.Begun → Type 0
+  begun_holds (rn.runs ci bs q) = (zs : List XCode) × (bs ≡ some (xs ++ zs))
+  begun_holds (rn.stops x q) = Holds q
+
+  swap-append : (zs : List XCode) → swap (xs ++ zs) ≡ ys ++ zs
+  swap-append zs = ap (λ r. ys ++ r) (drop_left xs zs)
+
+  swap-more : (zs ws : List XCode) → swap ((xs ++ zs) ++ ws) ≡ (ys ++ zs) ++ ws
+  swap-more zs ws = ap (λ r. swap r) (append_assoc xs zs ws) ∙ swap-append (zs ++ ws) ∙ sym (append_assoc ys zs ws)
+
+  -- A marker in the new process.
+  marked-swapped : (mk : rn.Marker) (p : Process) → Holds p
+      → (Holds (rn.marked mk p).1) × (rn.marked mk (swapped p) ≡ ((rn.marked mk p).0, swapped (rn.marked mk p).1))
+  marked-swapped mk p (zs, h) =
+    let same : with_bodies (some (xs ++ zs)) p ≡ p = ap (λ b. with_bodies b p) (sym h) in
+    let old : rn.marked mk p ≡ ((rn.marked mk p).0, with_bodies (some (xs ++ zs)) (rn.marked mk p).1) =
+      ap (λ q. rn.marked mk q) (sym same) ∙ marked-moves (some (xs ++ zs)) mk p in
+    let held : bodies_of (rn.marked mk p).1 ≡ some (xs ++ zs) = ap (λ r. bodies_of r.1) old in
+    ((zs, held),
+      marked-moves (opt_map swap (bodies_of p)) mk p
+        ∙ ap (λ b. ((rn.marked mk p).0, with_bodies (opt_map swap b) (rn.marked mk p).1)) (h ∙ sym held))
+
+  -- **Lowering reads Base's bodies only through their number.**
+  plain-swapped : length xs ≡ length ys → (e : a.Expr) (p : Process) → Holds p
+      → begun_holds (rw.plain_begun e p) × (rw.plain_begun e (swapped p) ≡ begun_swapped (rw.plain_begun e p))
+  plain-swapped n e p (zs, h) = (holds (low (length (prog_bodies (bodies_of p)))), ap (λ m. lowered m (low m)) count ∙ joins (low (length (prog_bodies (bodies_of p)))))
+    where
+      low : ℕ → Result CodeInfo Error
+      low m = rn.lower_stmt (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) m e
+      count : length (prog_bodies (bodies_of (swapped p))) ≡ length (prog_bodies (bodies_of p))
+      count = ap (λ o. length (prog_bodies (opt_map swap o))) h ∙ ap (λ r. length r) (swap-append zs)
+        ∙ length-append ys zs ∙ ap (λ m. m + length zs) (sym n) ∙ sym (length-append xs zs) ∙ ap (λ o. length (prog_bodies o)) (sym h)
+      own : ℕ → List CodeInfo
+      own m = map (rn.home p) (rn.stmt_bodies (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) m e)
+      after : Process
+      after = with_bodies none (emit_all (rn.logs_of (rn.stmt_warns (rn.names (rn.here p)) e))
+        (with_naming (rn.stmt_gen (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) e) p))
+      lowered : ℕ → Result CodeInfo Error → rn.Begun
+      lowered m lo = elim lo [
+        | Err x ↦ rn.stops (rn.lowering_error x) (swapped p)
+        | Ok ci ↦ rn.runs (rn.home p ci) (rn.next_bodies (bodies_of (swapped p)) (has_def (desugar e)) (own m)) after
+      ]
+      holds : (lo : Result CodeInfo Error) → begun_holds (rw.lowered_begun e p lo)
+      holds (Err x) = (zs, h)
+      holds (Ok ci) = (zs ++ embed_all (own (length (prog_bodies (bodies_of p)))),
+        ap (λ o. rn.next_bodies o (has_def (desugar e)) (own (length (prog_bodies (bodies_of p))))) h ∙ ap (λ r. some r) (append_assoc xs zs _))
+      joins : (lo : Result CodeInfo Error) → lowered (length (prog_bodies (bodies_of p))) lo ≡ begun_swapped (rw.lowered_begun e p lo)
+      joins (Err x) = refl
+      joins (Ok ci) =
+        let m = length (prog_bodies (bodies_of p)) in
+        let d = has_def (desugar e) in
+        ap (λ b. rn.runs (rn.home p ci) b after)
+          (ap (λ o. rn.next_bodies (opt_map swap o) d (own m)) h
+            ∙ ap (λ r. some (r ++ embed_all (own m))) (swap-append zs)
+            ∙ ap (λ r. some r) (sym (swap-more zs (embed_all (own m))))
+            ∙ ap (λ o. opt_map swap (rn.next_bodies o d (own m))) (sym h))
+
+  begun-swapped : length xs ≡ length ys → (e : a.Expr) (p : Process) → Holds p
+      → begun_holds (rw.begun_of e p) × (rw.begun_of e (swapped p) ≡ begun_swapped (rw.begun_of e p))
+  begun-swapped n e p h = by (rn.marker_of e)
+    where
+      met : (r : Option Exception × Process) → Holds r.1 → begun_holds (rw.marked_begun r) × (rw.marked_begun (r.0, swapped r.1) ≡ begun_swapped (rw.marked_begun r))
+      met (none, q) hq = plain-swapped n rn.nothing_stmt q hq
+      met (some y, q) hq = (hq, refl)
+      by : (o : Option rn.Marker) → begun_holds (rw.by_begun e o p) × (rw.by_begun e o (swapped p) ≡ begun_swapped (rw.by_begun e o p))
+      by none = plain-swapped n e p h
+      by (some mk) =
+        let m = marked-swapped mk p h in
+        let t = met (rn.marked mk p) m.0 in
+        (t.0, ap (λ r. rw.marked_begun r) m.1 ∙ t.1)
+
+  -- A statement's code run to its end, as the turns run it.
+  ran : CodeInfo → List XCode → Process → S → RunResult × Process × S
+  ran ci bs q s =
+    let r = s_run_with fa depth (embed ci) (some bs) (start_at 1 fuel (entry (embed ci) (with_bodies none (quiet_p q)))) (hear s (Process.trace q)) in
+    (out_of_calls r.0, with_bodies (some bs) (Machine.process r.1.0), r.1.1)
+
+  ran-runs : (ci : CodeInfo) (bs : List XCode) (q : Process) (s : S) → ran ci bs q s ≡ rw.run_code_h hs fuel ci (some bs) q s
+  unfolding ran
+  ran-runs ci bs q s = s_eval_ir_in_with-agrees fa fuel (embed ci) (quiet_p (with_bodies (some bs) q)) (hear s (Process.trace q))
+
+  -- Two runs told alike end their statement alike.
+  ended-alike : (r r' : RunResult) (m : Process) (t : S) (zs : List XCode) → Told r r'
+      → Alike (rw.ended_of_h hs (r, with_bodies (some (xs ++ zs)) m, t)) (rw.ended_of_h hs (r', with_bodies (some (ys ++ zs)) m, t))
+  unfolding Told
+  ended-alike r r' m t zs (inl e) =
+    subst (λ z. Alike (rw.ended_of_h hs (r, with_bodies (some (xs ++ zs)) m, t)) (rw.ended_of_h hs (z, with_bodies (some (ys ++ zs)) m, t))) (sym e) (one r)
+    where
+      one : (o : RunResult) → Alike (rw.ended_of_h hs (o, with_bodies (some (xs ++ zs)) m, t)) (rw.ended_of_h hs (o, with_bodies (some (ys ++ zs)) m, t))
+      one out_of_fuel = ((zs, refl), ap (λ b. quiet_p (with_bodies (some b) m)) (sym (swap-append zs)), inl (refl, refl))
+      one (finished (ok v)) = ((zs, refl), ap (λ b. quiet_p (with_bodies (some b) m)) (sym (swap-append zs)), inl (refl, refl))
+      one (finished (thrown y)) = ((zs, refl), ap (λ b. quiet_p (with_bodies (some b) m)) (sym (swap-append zs)), inl (refl, refl))
+  ended-alike r r' m t zs (inr (x, x', hr, hr', e)) =
+    subst (λ z. Alike (rw.ended_of_h hs (z, with_bodies (some (xs ++ zs)) m, t)) (rw.ended_of_h hs (r', with_bodies (some (ys ++ zs)) m, t))) (sym hr)
+      (subst (λ z'. Alike (rw.ended_of_h hs (finished (thrown x), with_bodies (some (xs ++ zs)) m, t)) (rw.ended_of_h hs (z', with_bodies (some (ys ++ zs)) m, t))) (sym hr')
+        ((zs, refl), ap (λ b. quiet_p (with_bodies (some b) m)) (sym (swap-append zs)),
+          inr (sn.report_view (sn.main_pairs m) x, sn.report_view (sn.main_pairs m) x', t, refl, refl, refl, refl, view-apart (sn.main_pairs m) x x' e)))
+
+  -- ---- The stronger demand gives the weaker
+
+  unmet-mends : (bs : List XCode) (ci : CodeInfo) (q : Process) (s : S) → Unmet bs ci q s → Mends bs ci q s
+  unmet-mends bs ci q s never k v v' u u' b p ov sv e e' ht =
+    let r = turns-more depth (embed ci) (some bs) fa k 1 _ v u _ b _ p (u, e, (refl, refl)) in
+    absurd (cc (never r.0 u _ r.1, ht))
+
+  begun-more : {P Q : Asked} → ((bs : List XCode) (ci : CodeInfo) (q : Process) (s : S) → P bs ci q s → Q bs ci q s)
+      → (x : rn.Begun) (s : S) → Begun_ok P x s → Begun_ok Q x s
+  begun-more g (rn.runs ci (some bs) q) s f = g bs ci q s f
+  begun-more g (rn.runs ci none q) s f = tt
+  begun-more g (rn.stops x q) s f = tt
+
+  kid-more : {A L C C' : Type 0} {D D' : Value → Type 0} (o : Option L) (r : Step A Value)
+      → (C → C') → ((w : Value) → D w → D' w)
+      → elim o [ | some l ↦ Unit {0} | none ↦ C × elim r [ | done w ↦ D w | halt x ↦ Unit {0} ] ]
+      → elim o [ | some l ↦ Unit {0} | none ↦ C' × elim r [ | done w ↦ D' w | halt x ↦ Unit {0} ] ]
+  kid-more (some l) r g h f = tt
+  kid-more none (done w) g h f = (g f.0, h w f.1)
+  kid-more none (halt x) g h f = (g f.0, tt)
+
+  kids-more : {P Q : Asked} → ((bs : List XCode) (ci : CodeInfo) (q : Process) (s : S) → P bs ci q s → Q bs ci q s)
+      → (then then' : Value → Process → S → Type 0) → ((w : Value) (q : Process) (t : S) → then w q t → then' w q t)
+      → (v : Value) (es : List a.Expr) (p : Process) (s : S) → Kids P then v es p s → Kids Q then' v es p s
+  kids-more g then then' h v [] p s f = h v p s f
+  kids-more g then then' h v (e ∷ es) p s f = kid-more (rn.load_here true e p) (rw.run_one_h hs fuel e p s).0 (begun-more g (rw.begun_of e p) s)
+    (λ w. kids-more g then then' h w es (rw.run_one_h hs fuel e p s).1 (rw.run_one_h hs fuel e p s).2) f
+
+  walk-more : {P Q : Asked} → ((bs : List XCode) (ci : CodeInfo) (q : Process) (s : S) → P bs ci q s → Q bs ci q s)
+      → (v : Value) (cs : List a.Expr) (p : Process) (s : S) → Walk P v cs p s → Walk Q v cs p s
+  walk-more g v [] p s f = tt
+  walk-more {P} {Q} g v (c ∷ cs) p s f = kids-more g (λ w q t. Walk P w cs q t) (λ w q t. Walk Q w cs q t) (λ w q t h. walk-more g w cs q t h) v (rn.parts c) p s f
+
+  mod _ (n : length xs ≡ length ys)
+      (shapes : (j : ℕ) → fu.shape (get_elem? xs j) ≡ fu.shape (get_elem? ys j))
+      (kept : (j : ℕ) → changed j ≡ false → opt_map unplaced (get_elem? xs j) ≡ opt_map unplaced (get_elem? ys j)) where
+    code-at : (ci : CodeInfo) (zs : List XCode) (q : Process) (s : S) → Mends (xs ++ zs) ci q s
+        → Alike (rw.ended_of_h hs (ran ci (xs ++ zs) q s)) (rw.ended_of_h hs (ran ci (ys ++ zs) q s))
+    unfolding ran
+    code-at ci zs q s f =
+      let st = start_at 1 fuel (entry (embed ci) (with_bodies none (quiet_p q))) in
+      let b = hear s (Process.trace q) in
+      let r = s_run_with fa depth (embed ci) (some (xs ++ zs)) st b in
+      let r' = s_run_with fa depth (embed ci) (some (ys ++ zs)) st b in
+      let e : end_apart r ≡ end_apart r' =
+        fu.file-replaced fa depth (embed ci) changed (xs ++ zs) (ys ++ zs) (joined fu.shape xs ys zs n shapes)
+          (joined_if changed (λ o. opt_map unplaced o) xs ys zs n kept) st st b refl (refl, tt)
+          (subst (λ l. fu.MendedApart fa depth (embed ci) changed (xs ++ zs) l st b) (swap-append zs) f) in
+      subst (λ (w : Process × S). Alike (rw.ended_of_h hs (out_of_calls r.0, with_bodies (some (xs ++ zs)) (Machine.process r.1.0), r.1.1))
+          (rw.ended_of_h hs (out_of_calls r'.0, with_bodies (some (ys ++ zs)) w.0, w.1)))
+        (ap (λ (z : RunResult × (Machine × S)). (Machine.process z.1.0, z.1.1)) e)
+        (ended-alike (out_of_calls r.0) (out_of_calls r'.0) (Machine.process r.1.0) r.1.1 zs (told r.0 r'.0 (ap (λ z. z.0) e)))
+
+    code-alike : (ci : CodeInfo) (bs : List XCode) (q : Process) (s : S) → ((zs : List XCode) × (bs ≡ xs ++ zs)) → Mends bs ci q s
+        → Alike (rw.ended_of_h hs (rw.run_code_h hs fuel ci (some bs) q s)) (rw.ended_of_h hs (rw.run_code_h hs fuel ci (some (swap bs)) q s))
+    code-alike ci bs q s (zs, h) =
+      subst (λ l. Mends l ci q s → Alike (rw.ended_of_h hs (rw.run_code_h hs fuel ci (some l) q s)) (rw.ended_of_h hs (rw.run_code_h hs fuel ci (some (swap l)) q s)))
+        (sym h)
+        (λ f. subst (λ y. Alike (rw.ended_of_h hs (rw.run_code_h hs fuel ci (some (xs ++ zs)) q s)) (rw.ended_of_h hs y))
+          (ran-runs ci (ys ++ zs) q s ∙ ap (λ l. rw.run_code_h hs fuel ci (some l) q s) (sym (swap-append zs)))
+          (subst (λ y. Alike (rw.ended_of_h hs y) (rw.ended_of_h hs (ran ci (ys ++ zs) q s))) (ran-runs ci (xs ++ zs) q s) (code-at ci zs q s f)))
+
+    begun-alike : (x : rn.Begun) (s : S) → begun_holds x → Begun_ok Mends x s → Alike (rw.begun_end_h hs fuel x s) (rw.begun_end_h hs fuel (begun_swapped x) s)
+    begun-alike (rn.runs ci (some bs) q) s (zs, h) f = code-alike ci bs q s (zs, cc h) f
+    begun-alike (rn.runs ci none q) s (zs, h) f = absurd (cc h)
+    begun-alike (rn.stops x q) s h f = (h, refl, inl (refl, refl))
+
+    one-alike : (e : a.Expr) (p : Process) (s : S) → Holds p → Begun_ok Mends (rw.begun_of e p) s
+        → Alike (rw.run_one_h hs fuel e p s) (rw.run_one_h hs fuel e (swapped p) s)
+    one-alike e p s h f =
+      let b = begun-swapped n e p h in
+      subst (λ y. Alike y (rw.run_one_h hs fuel e (swapped p) s)) (begun_of-end hs fuel e p s)
+        (subst (λ y'. Alike (rw.begun_end_h hs fuel (rw.begun_of e p) s) y')
+          (ap (λ x. rw.begun_end_h hs fuel x s) (sym b.1) ∙ begun_of-end hs fuel e (swapped p) s)
+          (begun-alike (rw.begun_of e p) s b.0 f))
+
+    -- One child that a statement has left, and then the others.
+    kid-alike : (k : ℕ) (rest : List a.Expr) (kont : Value → Process → S → rw.UntilW S) (then : Value → Process → S → Type 0)
+        (v : Value) (e : a.Expr) (es : List a.Expr) (p : Process) (s : S) → Holds p
+        → ((w : Value) (q : Process) (t : S) → Holds q → Kids Mends then w es q t
+            → Ends (rw.kids_then_h hs true fuel k rest kont w es q t) (rw.kids_then_h hs true fuel k rest kont w es (swapped q) t))
+        → Kids Mends then v (e ∷ es) p s
+        → Ends (rw.kids_then_h hs true fuel k rest kont v (e ∷ es) p s) (rw.kids_then_h hs true fuel k rest kont v (e ∷ es) (swapped p) s)
+    kid-alike k rest kont then v e es p s h ih f =
+      at (rn.load_here true e p) (rn.load_here true e (swapped p)) (load-moves (opt_map swap (bodies_of p)) true e p) f
+      where
+        Ran : rw.StepW S → rw.UntilW S
+        Ran y = elim y.0 [ | done w ↦ rw.kids_then_h hs true fuel k rest kont w es y.1 y.2 | halt x ↦ (rn.ran_to x y.1 k, y.2) ]
+        Rest : rw.StepW S → Type 0
+        Rest y = elim y.0 [ | done w ↦ Kids Mends then w es y.1 y.2 | halt x ↦ Unit {0} ]
+        to : {y y' z z' : rw.StepW S} → y ≡ z → y' ≡ z' → Ends (Ran z) (Ran z') → Ends (Ran y) (Ran y')
+        to {y} {y'} {z} {z'} p q = subst (λ r. Ends (Ran z) (Ran z') → Ends (Ran r) (Ran y')) (sym p) (subst (λ r. Ends (Ran z) (Ran z') → Ends (Ran z) (Ran r)) (sym q) (λ g. g))
+        three : {z z' : Step rn.Ended Value} {q q' : Process} {t t' : S} → z ≡ z' → q ≡ q' → t ≡ t' → ◌≡◌ {A = rw.StepW S} (z, q, t) (z', q', t')
+        three a b c = rw (a, b, c) refl
+        by : (y y' : rw.StepW S) → Alike y y' → Rest y → Ends (Ran y) (Ran y')
+        by (done w, q, t) (z', q', t') (hq, eq, inl (ez, et)) g = to {y = (done w, q, t)} refl (three ez eq et) (ih w q t hq g)
+        by (halt x, q, t) (z', q', t') (hq, eq, inl (ez, et)) g = to {y = (halt x, q, t)} refl (three ez eq et) (hq, inl (refl, refl))
+        by (z, q, t) (z', q', t') (hq, eq, inr (x, x', u, ez, ez', et, et', ea)) g =
+          to (three ez refl et) (three ez' eq et') (hq, inr (x, x', q, k, u, refl, refl, refl, refl, ea))
+        at : (o o' : Option rn.Load) → o' ≡ o
+            → elim o [ | some l ↦ Unit {0} | none ↦ Begun_ok Mends (rw.begun_of e p) s × Rest (rw.run_one_h hs fuel e p s) ]
+            → Ends (elim o [ | some l ↦ (rn.asks l v k (rn.again l e es) rest p, s) | none ↦ Ran (rw.run_one_h hs fuel e p s) ])
+                (elim o' [ | some l ↦ (rn.asks l v k (rn.again l e es) rest (swapped p), s) | none ↦ Ran (rw.run_one_h hs fuel e (swapped p) s) ])
+        at (some l) o' q g = subst (λ o'. Ends (rn.asks l v k (rn.again l e es) rest p, s)
+          (elim o' [ | some l ↦ (rn.asks l v k (rn.again l e es) rest (swapped p), s) | none ↦ Ran (rw.run_one_h hs fuel e (swapped p) s) ])) (sym q) (h, inl (refl, refl))
+        at none o' q g = subst (λ o'. Ends (Ran (rw.run_one_h hs fuel e p s))
+          (elim o' [ | some l ↦ (rn.asks l v k (rn.again l e es) rest (swapped p), s) | none ↦ Ran (rw.run_one_h hs fuel e (swapped p) s) ])) (sym q)
+          (by (rw.run_one_h hs fuel e p s) (rw.run_one_h hs fuel e (swapped p) s) (one-alike e p s h g.0) g.1)
+
+    kids-alike : (k : ℕ) (rest : List a.Expr) (kont : Value → Process → S → rw.UntilW S) (then : Value → Process → S → Type 0)
+        → ((w : Value) (q : Process) (t : S) → Holds q → then w q t → Ends (kont w q t) (kont w (swapped q) t))
+        → (v : Value) (es : List a.Expr) (p : Process) (s : S) → Holds p → Kids Mends then v es p s
+        → Ends (rw.kids_then_h hs true fuel k rest kont v es p s) (rw.kids_then_h hs true fuel k rest kont v es (swapped p) s)
+    kids-alike k rest kont then hk v [] p s h f = hk v p s h f
+    kids-alike k rest kont then hk v (e ∷ es) p s h f = kid-alike k rest kont then v e es p s h (λ w q t. kids-alike k rest kont then hk w es q t) f
+
+    -- **A program that meets what changed**, and each time comes back to where the old one is: the whole program ends alike.
+    pub program-updated : (v : Value) (k : ℕ) (cs : List a.Expr) (p : Process) (s : S) → Holds p → Walk Mends v cs p s
+        → Ends (rw.go_rest_h hs true fuel v k cs p s) (rw.go_rest_h hs true fuel v k cs (swapped p) s)
+    program-updated v k [] p s h f = (h, inl (refl, refl))
+    program-updated v k (c ∷ cs) p s h f =
+      kids-alike (k + 1) cs (λ w q t. rw.go_rest_h hs true fuel w (k + 1) cs q t) (λ w q t. Walk Mends w cs q t)
+        (λ w q t hq g. program-updated w (k + 1) cs q t hq g) v (rn.parts c) p s h f
+
+    -- The same from the middle of a statement, as a program goes on after a file that it asked for.
+    pub rest-updated : (v : Value) (k : ℕ) (es rest : List a.Expr) (p : Process) (s : S) → Holds p → Kids Mends (λ w q t. Walk Mends w rest q t) v es p s
+        → Ends (rw.go_h hs true fuel v k es rest p s) (rw.go_h hs true fuel v k es rest (swapped p) s)
+    rest-updated v k es rest p s h f =
+      kids-alike k rest (λ w q t. rw.go_rest_h hs true fuel w k rest q t) (λ w q t. Walk Mends w rest q t) (λ w q t hq g. program-updated w k rest q t hq g) v es p s h f
+
+    -- **A program that never enters a changed method.**
+    pub program-unmet : (v : Value) (k : ℕ) (cs : List a.Expr) (p : Process) (s : S) → Holds p → Walk Unmet v cs p s
+        → Ends (rw.go_rest_h hs true fuel v k cs p s) (rw.go_rest_h hs true fuel v k cs (swapped p) s)
+    program-unmet v k cs p s h f = program-updated v k cs p s h (walk-more unmet-mends v cs p s f)
+
+    pub rest-unmet : (v : Value) (k : ℕ) (es rest : List a.Expr) (p : Process) (s : S) → Holds p → Kids Unmet (λ w q t. Walk Unmet w rest q t) v es p s
+        → Ends (rw.go_h hs true fuel v k es rest p s) (rw.go_h hs true fuel v k es rest (swapped p) s)
+    rest-unmet v k es rest p s h f = rest-updated v k es rest p s h (kids-more unmet-mends _ _ (λ w q t g. walk-more unmet-mends w rest q t g) v es p s f)
+
+  -- **What the same but for places means**: unless the old program ends with an error that lists methods, the new one ends with the
+  -- same value or the same error, after the same output.
+  pub same-ending : (u u' : rw.UntilW S) → Ends u u'
+      → ((x : Exception) (q : Process) (k : ℕ) → u.0 ≡ rn.ran_to (rn.ran (thrown x)) q k → fu.lists_places x ≡ false)
+      → (u'.0 ≡ until_swapped u.0) × (u'.1 ≡ u.1)
+  same-ending u u' (h, inl e) never = e
+  same-ending u u' (h, inr (x, x', q, k, t, e0, e0', e1, e1', ea)) never =
+    let same : x' ≡ x = fu.apart-same x x' (never x q k e0) ea in
+    (e0' ∙ ap (λ z. rn.ran_to (rn.ran (thrown z)) (swapped q) k) same ∙ ap (λ z. until_swapped z) (sym e0),
+      e1' ∙ ap (λ z. hear t (uncaught z ∷ [])) same ∙ sym e1)
