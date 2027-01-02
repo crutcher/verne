@@ -1,11 +1,11 @@
 // The laws' statements as a Julia program: each law's function is called on the edge values of every type, and its
 // answer compared with the law's result, computed in `BigInt`. So a law can't say something that Julia doesn't do.
-import { type Kind, type Law, operator, params, symbol } from "./evaluate";
+import { type Kind, type Law, type Only, operator, params, symbol } from "./evaluate";
 import { type V, vJ } from "./terms";
 
-const kindJ: Record<Kind, string> = { T: ":T", type: ":Type", int64: ":Int64", bool: ":Bool", chr: ":Char", missing: "missing", core: "Core", ifelse: "QuoteNode(:ifelse)" };
-const row = (name: string, f: string, args: Kind[], only: string | undefined, result: V) =>
-  `law(${JSON.stringify(name)}, ${f}, (${args.map(k => kindJ[k]).join(", ")},), ${only ? ":" + only : ":all"}, (T, ${args.map((_, i) => params[i]).join(", ")}) -> ${vJ(result)})`;
+const kindJ: Record<Kind, string> = { T: ":T", type: ":Type", int64: ":Int64", bool: ":Bool", chr: ":Char", missing: "missing", core: "Core", ifelse: "QuoteNode(:ifelse)", sizeof: "QuoteNode(:sizeof)" };
+const row = (name: string, f: string, args: Kind[], only: Only | undefined, result: V, fits: string[] = []) =>
+  `law(${JSON.stringify(name)}, ${f}, (${args.map(k => kindJ[k]).join(", ")},), ${only ? ":" + only : ":all"}, (T, ${args.map((_, i) => params[i]).join(", ")}) -> ${vJ(result)}${fits.filter(n => n.endsWith("'")).map(n => `, ${params.indexOf(n[0]!) + 1}`).join("")})`;
 
 /** The built-in functions that have a law for every process (Operators.antt, Builtins.antt), by the shapes of arguments that the generator knows. */
 function builtinRows(): string[] {
@@ -47,22 +47,40 @@ function ask(name, f, vs, want)
     asked[] += 1
     (got === want)::Bool || ((wrong[] += 1) <= 40 && println("WRONG ", name, " at ", repr(vs), ": Julia ", repr(got), ", the law ", repr(want)))
 end
-function law(name, f, kinds, only, result)
+# \`within\`: the places of the arguments that have to be in \`T\`'s range too.
+function law(name, f, kinds, only, result, within...)
     family = any(k -> k === :T || k === :Type, kinds)
     for T in (family ? types : (Int64,))
         only === :signed && !(T <: Signed) && continue
         only === :unsigned && !(T <: Unsigned) && continue
+        (only === :int64 && T !== Int64 || only === :sized && T === Int64) && continue
         for vs in Iterators.product((samples(k, T) for k in kinds)...)
+            all(i -> typemin(T) <= vs[i] <= typemax(T), within) || continue
             ask(name, f, vs, result(T, map(math, vs)...))
         end
     end
 end
-${laws.map(l => row(`${l.m.f}(${l.m.args.join(", ")})`, `getglobal(Base, Symbol("${l.m.f}"))`, l.m.args, l.m.only, l.result)).join("\n")}
+${laws.map(l => row(`${l.m.f}(${l.m.args.join(", ")})`, `getglobal(Base, Symbol("${l.m.f}"))`, l.m.args, l.m.only, l.result, l.fits)).join("\n")}
 const base = ${laws.length}
 ${builtinRows().join("\n")}
 for F in types, T in types, x in edges(F)
     ask("%(::$F, $T)", %, (x, T), wrap(T, x))
 end
-println(base, " laws of Base's methods, ", ${builtinRows().length}, " of built-in functions and one of \`%\`: ", asked[], " calls, ", wrong[], " wrong")
+# The laws of FamilyTypes: what a type and a conversion between two types give.
+for F in types, x in edges(F)
+    ask("typeof(::$F)", typeof, (x,), F)
+    ask("typeassert(::$F)", Core.typeassert, (x, F), x)
+    ask("Integer(::$F)", Integer, (x,), x)
+    ask("Core.sizeof(::$F)", Core.sizeof, (x,), bitwidth(F) ÷ 8)
+    with_int = bitwidth(F) >= 64 ? F : F <: Signed ? Int64 : UInt64
+    ask("rem(::$F, 2)", rem, (x, 2), wrap(with_int, x < 0 ? -mod(-big(x), 2) : mod(big(x), 2)))
+    for T in types
+        ask("isa(::$F, $T)", isa, (x, T), F === T)
+        typemin(T) <= x <= typemax(T) || continue
+        ask("convert($T, ::$F)", convert, (T, x), wrap(T, x))
+        ask("$T(::$F)", T, (x,), wrap(T, x))
+    end
+end
+println(base, " laws of Base's methods, ", ${builtinRows().length}, " of built-in functions, one of \`%\` and eight of types and conversions: ", asked[], " calls, ", wrong[], " wrong")
 exit(wrong[] == 0 ? 0 : 1)
 `;

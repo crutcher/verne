@@ -1,0 +1,261 @@
+-- The turns of a run told by a script (#4578): beside `Drive`'s `drive`, which says where a script leaves a run, how many turns that takes.
+--
+-- - `tally s ns d c f i t`: `.1` is the number of turns that the script `s` covers from there: one for each statement, and for each of its calls
+--   (`says`) what the call itself takes, which the list `ns` names. `.0` is what it takes for granted: that each call takes what the list says.
+-- - `tallies`: if that holds, and what `drive` took for granted, then `turns` is that number and the turns from where the script leaves the run.
+-- - `Costs`, `Takes`: a counted law beside `Calls`' `Calls` and `Body`. A call that has its law with no level of calls left takes no turn of its
+--   own (`costs-none`), so a builtin's law is enough. A method's body takes its own number (`enters-costs`).
+--
+-- The scripts `known`, `into` and `calc` aren't counted yet: they ask for `⊥`.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, bool, unsupported
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Monad use Step, bind, traverse
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Answers, Called, Control, Dest, Frame, Machine, Result, SControl, TraceEntry, asked, body_at, branch, caught, deliver, enter, failure, frame_at, jump, next, on_called, on_m,
+    plain_m, quiet_m, read, read_m, ready, returned, run_called, runner, s_call_with, s_step, step_with, stmt_at, stored, to_place, to_ssa, told_m, trace_m, with_frame
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use Version
+from Rattle.eval.specs.Lemmas.Turns use ahead, callee_turns, turns, turns-step, within
+use Rattle.eval.specs.Binding as bd
+from Rattle.ir.specs use Operand, assign, atom, call, gotoifnot, literal, rhs_call, to_global, to_slot
+from Rattle.xir.specs use XStmt, julia
+use Rattle.lower.specs.Lemmas.Calls as cl
+use Rattle.lower.specs.Lemmas.Drive as dr
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
+  abbrev T : Type 0
+  T = Machine × S
+
+  -- ---- A script's number
+
+  -- What is taken for granted, and the number of turns, from a statement.
+  abbrev pub Tally : Type 1
+  Tally = ℕ → ℕ → T → Type 0 × ℕ
+  abbrev pub unknown : Type 0 × ℕ
+  unknown = (⊥, 0)
+
+  -- A statement's turn, and `n` more within it, before the rest `x`.
+  abbrev pub took : ℕ → Type 0 × ℕ → Type 0 × ℕ
+  took n x = (x.0, suc (n + x.1))
+
+  abbrev pub goes : Tally → ℕ → ℕ → Step Control × T → Type 0 × ℕ
+  goes q f i (done next, t) = q f (suc i) t
+  goes q f i (done (jump l), t) = q f l t
+  goes q f i (done (returned v), t) = (Unit {0}, 0)
+  goes q f i (stop y, t) = unknown
+
+  -- What a statement's own call takes, and a call's, read from what its first half gives.
+  abbrev pub inner : ℕ → Code → ℕ → ℕ → T → XStmt → ℕ
+  inner d c f i t st = within fa bs (callee_turns fa bs d) f (told_m fa (s_step bs c i st) t)
+  abbrev pub call_within : ℕ → ℕ → Step Called × T → ℕ
+  call_within d f (stop y, t) = 0
+  call_within d f (done (ready v), t) = 0
+  call_within d f (done (asked a), t) = 1
+  call_within d f (done (enter n fr), t) = elim (body_at bs n) [ | none ↦ 0 | some b ↦ callee_turns fa bs d f b (with_frame fr t.0, t.1) ]
+  abbrev pub call_turns : ℕ → ℕ → Code → List Operand → T → ℕ
+  call_turns d f c xs t = call_within d f (told_m fa (s_call_with bs c xs) t)
+
+  abbrev pub walk_at : ℕ → Tally → Code → ℕ → ℕ → T → Option XStmt → Type 0 × ℕ
+  walk_at d q c f i t none = unknown
+  walk_at d q c f i t (some st) = took (inner d c f i t st) (goes q f i (caught i (step_with fa (runner fa bs d f) bs c i st t)))
+
+  abbrev pub walk : ℕ → ℕ → Tally → Code → ℕ → ℕ → T → Type 0 × ℕ
+  walk zero d q c f i t = q f i t
+  walk (suc n) d q c zero i t = unknown
+  walk (suc n) d q c (suc f) i t = walk_at d (walk n d q c) c f i t (stmt_at c i)
+
+  abbrev pub pick_at : Bool → Tally → Tally → ℕ → Code → ℕ → ℕ → T → Option XStmt → Type 0 × ℕ
+  pick_at b q more d c f i t (some (julia (gotoifnot x l))) = took 0 (goes q f i (dr.branched fa bs d f i l t (done (bool b))))
+  pick_at b q more d c f i t other = walk_at d more c f i t other
+
+  abbrev pub pick_from : ℕ → Bool → Tally → ℕ → Code → ℕ → ℕ → T → Type 0 × ℕ
+  pick_from zero b q d c f i t = unknown
+  pick_from (suc n) b q d c zero i t = unknown
+  pick_from (suc n) b q d c (suc f) i t = pick_at b q (pick_from n b q d c) d c f i t (stmt_at c i)
+
+  abbrev pub reads_at : Value → Tally → ℕ → Code → ℕ → ℕ → T → Option XStmt → Type 0 × ℕ
+  reads_at v q d c f i t (some (julia (atom x))) = took 0 (goes q f i (dr.loaded fa bs d f i t (done v)))
+  reads_at v q d c f i t other = unknown
+
+  abbrev pub reads_from : Value → Tally → ℕ → Code → ℕ → ℕ → T → Type 0 × ℕ
+  reads_from v q d c zero i t = unknown
+  reads_from v q d c (suc f) i t = reads_at v q d c f i t (stmt_at c i)
+
+  abbrev pub says_on : Value → Process → ℕ → Tally → ℕ → Code → ℕ → ℕ → T → Option (List Operand × Dest) → Type 0 × ℕ
+  says_on v p n q d c f i t none = unknown
+  says_on v p n q d c f i t (some y) =
+    let x = took n (goes q f i (caught i (on_m (deliver y.1 v) (record t.0 { process = p }, t.1)))) in ((call_turns d f c y.0 t ≡ n) × x.0, x.1)
+
+  abbrev pub says_at : Value → Process → ℕ → Tally → ℕ → Code → ℕ → ℕ → T → Option XStmt → Type 0 × ℕ
+  says_at v p n q d c f i t none = unknown
+  says_at v p n q d c f i t (some st) = says_on v p n q d c f i t (dr.called fa bs i st)
+
+  abbrev pub says_from : Value → Process → ℕ → Tally → ℕ → Code → ℕ → ℕ → T → Type 0 × ℕ
+  says_from v p n q d c zero i t = unknown
+  says_from v p n q d c (suc f) i t = says_at v p n q d c f i t (stmt_at c i)
+
+  abbrev pub tally : dr.Script → List ℕ → ℕ → Code → ℕ → ℕ → T → Type 0 × ℕ
+  tally dr.here ns d c = λ f i t. (Unit {0}, 0)
+  tally dr.finish ns d c = λ f. walk f d (λ g j u. unknown) c f
+  tally (dr.go n s) ns d c = walk n d (tally s ns d c) c
+  tally (dr.pick b s) ns d c = λ f. pick_from f b (tally s ns d c) d c f
+  tally (dr.reads v s) ns d c = reads_from v (tally s ns d c) d c
+  tally (dr.says v p s) [] d c = λ f i t. unknown
+  tally (dr.says v p s) (n ∷ ns) d c = says_from v p n (tally s ns d c) d c
+  tally other ns d c = λ f i t. unknown
+
+  -- ---- It is the run's
+
+  -- A run that takes `n` turns is at `o` after `N` of them.
+  abbrev pub Spent : ℕ → Code → dr.Out T → ℕ → ℕ → Type 0
+  Spent d c dr.lost N n = ⊥
+  Spent d c (dr.place f i t) N n = n ≡ N + turns fa bs d c f i t
+  Spent d c (dr.over v t) N n = n ≡ N
+
+  abbrev pub Fair : ℕ → Code → dr.Rest fa bs → Tally → Type 0
+  Fair d c k q = (f i : ℕ) (t : T) → (k f i t).0 → (q f i t).0 → Spent d c (k f i t).1 (q f i t).1 (turns fa bs d c f i t)
+
+  spent-more : (d : ℕ) (c : Code) (o : dr.Out T) (N n w n2 : ℕ) → n2 ≡ suc (w + n) → Spent d c o N n → Spent d c o (suc (w + N)) n2
+  spent-more d c dr.lost N n w n2 e h = absurd h
+  spent-more d c (dr.place f i t) N n w n2 e h = omega only (e, h)
+  spent-more d c (dr.over v t) N n w n2 e h = omega only (e, h)
+
+  goes-fair : (d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → (f i : ℕ) (x : Step Control × T)
+    → (dr.on fa bs k f i x).0 → (goes q f i x).0 → Spent d c (dr.on fa bs k f i x).1 (goes q f i x).1 (ahead fa bs (turns fa bs d c f) i x)
+  goes-fair d c k q h f i (done next, t) a b = h f (suc i) t a b
+  goes-fair d c k q h f i (done (jump l), t) a b = h f l t a b
+  goes-fair d c k q h f i (done (returned v), t) a b = refl
+  goes-fair d c k q h f i (stop y, t) a b = absurd a
+
+  -- A statement whose step ends as `X`, and takes `w` turns within.
+  step-fair : (d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
+    → (X : Step Control × T) → caught i (step_with fa (runner fa bs d f) bs c i st t) ≡ X → (w : ℕ) → inner d c f i t st ≡ w
+    → (dr.on fa bs k f i X).0 → (goes q f i X).0 → Spent d c (dr.on fa bs k f i X).1 (suc (w + (goes q f i X).1)) (turns fa bs d c (suc f) i t)
+  step-fair d c k q h f i t st e X sx w sw a b =
+    spent-more d c (dr.on fa bs k f i X).1 (goes q f i X).1 (ahead fa bs (turns fa bs d c f) i X) w (turns fa bs d c (suc f) i t)
+      (turns-step fa bs d c f i t st (step_with fa (runner fa bs d f) bs c i st t) (told_m fa (s_step bs c i st) t) e refl refl
+        ∙ ap (λ z. suc (inner d c f i t st + ahead fa bs (turns fa bs d c f) i z)) sx ∙ ap (λ z. suc (z + ahead fa bs (turns fa bs d c f) i X)) sw)
+      (goes-fair d c k q h f i X a b)
+
+  walk_at-fair : (d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → (f i : ℕ) (t : T) (o : Option XStmt) → stmt_at c i ≡ o
+    → (dr.walk_at fa bs d k c f i t o).0 → (walk_at d q c f i t o).0 → Spent d c (dr.walk_at fa bs d k c f i t o).1 (walk_at d q c f i t o).1 (turns fa bs d c (suc f) i t)
+  walk_at-fair d c k q h f i t none e a b = absurd a
+  walk_at-fair d c k q h f i t (some st) e a b =
+    step-fair d c k q h f i t st e (caught i (step_with fa (runner fa bs d f) bs c i st t)) refl (inner d c f i t st) refl a b
+
+  walk-fair : (n d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → Fair d c (dr.walk fa bs n d k c) (walk n d q c)
+  walk-fair zero d c k q h f i t a b = h f i t a b
+  walk-fair (suc n) d c k q h zero i t a b = absurd a
+  walk-fair (suc n) d c k q h (suc f) i t a b = walk_at-fair d c (dr.walk fa bs n d k c) (walk n d q c) (walk-fair n d c k q h) f i t (stmt_at c i) refl a b
+
+  -- A branch calls nothing, and a name that is read either.
+  branch-in : (d f l : ℕ) (t : T) (b : Bool) → within fa bs (callee_turns fa bs d) f (told_m fa (plain_m (bind (λ m. (done (bool b), m)) (λ v. branch v l))) t) ≡ 0
+  unfolding told_m failure bd.tell_all
+  branch-in d f l t true = refl
+  branch-in d f l t false = refl
+  load-in : (d f i : ℕ) (t : T) (v : Value) → within fa bs (callee_turns fa bs d) f (told_m fa (plain_m (bind (λ m. (done v, m)) (stored i))) t) ≡ 0
+  unfolding told_m failure bd.tell_all
+  load-in d f i t v = refl
+
+  pick_on-fair : (d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → (f i l : ℕ) (x : Operand) (t : T) → stmt_at c i ≡ some (julia (gotoifnot x l))
+    → (b : Bool) (o : Step Value) → read c x (quiet_m t.0) ≡ o → (dr.pick_on fa bs b k d f i l t o).0 → (goes q f i (dr.branched fa bs d f i l t (done (bool b)))).0
+    → Spent d c (dr.pick_on fa bs b k d f i l t o).1 (suc (0 + (goes q f i (dr.branched fa bs d f i l t (done (bool b)))).1)) (turns fa bs d c (suc f) i t)
+  unfolding told_m
+  pick_on-fair d c k q h f i l x t e b (stop y) m a r = absurd a
+  pick_on-fair d c k q h f i l x t e b (done v) m a r =
+    let s = m ∙ ap done a.0 in
+    step-fair d c k q h f i t (julia (gotoifnot x l)) e (dr.branched fa bs d f i l t (done (bool b))) (ap (dr.branched fa bs d f i l t) s) 0
+      (ap (λ o. within fa bs (callee_turns fa bs d) f (told_m fa (plain_m (bind (λ n. (o, n)) (λ v. branch v l))) t)) s ∙ branch-in d f l t b) a.1 r
+
+  pick_at-fair : (d : ℕ) (c : Code) (k more : dr.Rest fa bs) (q rest : Tally) → Fair d c k q → Fair d c more rest → (f i : ℕ) (t : T) (b : Bool) (o : Option XStmt) → stmt_at c i ≡ o
+    → (dr.pick_at fa bs b k more d c f i t o).0 → (pick_at b q rest d c f i t o).0 → Spent d c (dr.pick_at fa bs b k more d c f i t o).1 (pick_at b q rest d c f i t o).1 (turns fa bs d c (suc f) i t)
+  pick_at-fair d c k more q rest h g f i t b (some (julia (gotoifnot x l))) e a r = pick_on-fair d c k q h f i l x t e b (read c x (quiet_m t.0)) refl a r
+  pick_at-fair d c k more q rest h g f i t b other e a r = walk_at-fair d c more rest g f i t other e a r
+
+  pick-fair : (n d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) (b : Bool) → Fair d c k q → Fair d c (dr.pick_from fa bs n b k d c) (pick_from n b q d c)
+  pick-fair zero d c k q b h f i t a r = absurd a
+  pick-fair (suc n) d c k q b h zero i t a r = absurd a
+  pick-fair (suc n) d c k q b h (suc f) i t a r =
+    pick_at-fair d c k (dr.pick_from fa bs n b k d c) q (pick_from n b q d c) h (pick-fair n d c k q b h) f i t b (stmt_at c i) refl a r
+
+  reads_at-fair : (v : Value) (d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → (f i : ℕ) (t : T) (o : Option XStmt) → stmt_at c i ≡ o
+    → (dr.reads_at fa bs v k d c f i t o).0 → (reads_at v q d c f i t o).0 → Spent d c (dr.reads_at fa bs v k d c f i t o).1 (reads_at v q d c f i t o).1 (turns fa bs d c (suc f) i t)
+  unfolding told_m
+  reads_at-fair v d c k q h f i t (some (julia (atom x))) e a r =
+    step-fair d c k q h f i t (julia (atom x)) e (dr.loaded fa bs d f i t (done v)) (ap (dr.loaded fa bs d f i t) a.0) 0
+      (ap (λ o. within fa bs (callee_turns fa bs d) f (told_m fa (plain_m (bind (λ n. (o, n)) (stored i))) t)) a.0 ∙ load-in d f i t v) a.1 r
+  reads_at-fair v d c k q h f i t other e a r = absurd a
+
+  reads-fair : (v : Value) (d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → Fair d c (dr.reads_from fa bs v k d c) (reads_from v q d c)
+  reads-fair v d c k q h zero i t a r = absurd a
+  reads-fair v d c k q h (suc f) i t a r = reads_at-fair v d c k q h f i t (stmt_at c i) refl a r
+
+  -- A statement that calls takes what its call does.
+  call-in : (d f : ℕ) (t : T) (dst : Dest) (x : Step Called) (m : Machine) → dr.stays fa bs dst ≡ true → failure (bd.tell_all fa.1 t.1 (trace_m m)).0 ≡ none
+    → within fa bs (callee_turns fa bs d) f (told_m fa (bind (λ n. (x, m)) (on_called dst)) t) ≡ call_within d f (told_m fa (λ n. (x, m)) t)
+  unfolding told_m
+  call-in d f t (to_place (to_global g n)) x m l e = absurd (grind only (l))
+  call-in d f t dst (stop y) m l e = rw e refl
+  call-in d f t dst (done (asked a)) m l e = rw e refl
+  call-in d f t dst (done (enter n fr)) m l e = rw e refl
+  call-in d f t (to_ssa i) (done (ready v)) m l e = rw e refl
+  call-in d f t (to_place (to_slot s)) (done (ready v)) m l e = rw e refl
+
+  statement-in : (d : ℕ) (c : Code) (f i : ℕ) (t : T) (st : XStmt) (y : List Operand × Dest) → dr.called fa bs i st ≡ some y
+    → inner d c f i t st ≡ within fa bs (callee_turns fa bs d) f (told_m fa (bind (λ m. s_call_with bs c y.0 (quiet_m t.0)) (on_called y.1)) t)
+  unfolding told_m
+  statement-in d c f i t (julia (call xs)) y e = ap (λ o. elim o [ | none ↦ X | some z ↦ within fa bs (callee_turns fa bs d) f (told_m fa (bind (λ m. s_call_with bs c z.0 (quiet_m t.0)) (on_called z.1)) t) ]) e
+    where
+      X : ℕ
+      X = inner d c f i t (julia (call xs))
+  statement-in d c f i t (julia (assign p (rhs_call xs))) y e = ap (λ o. elim o [ | none ↦ X | some z ↦ within fa bs (callee_turns fa bs d) f (told_m fa (bind (λ m. s_call_with bs c z.0 (quiet_m t.0)) (on_called z.1)) t) ]) e
+    where
+      X : ℕ
+      X = inner d c f i t (julia (call xs))
+  statement-in d c f i t other y e = absurd (grind (e))
+
+  says_on-fair : (v : Value) (p : Process) (n d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → (f i : ℕ) (t : T) (st : XStmt) → stmt_at c i ≡ some st
+    → (o : Option (List Operand × Dest)) → dr.called fa bs i st ≡ o → (dr.says_on fa bs v p k d c f i t o).0 → (says_on v p n q d c f i t o).0
+    → Spent d c (dr.says_on fa bs v p k d c f i t o).1 (says_on v p n q d c f i t o).1 (turns fa bs d c (suc f) i t)
+  unfolding told_m
+  says_on-fair v p n d c k q h f i t st e none m a r = absurd a
+  says_on-fair v p n d c k q h f i t st e (some y) m a r = by (dr.stays fa bs y.1) refl a
+    where
+      u : T
+      u = (record t.0 { process = p }, t.1)
+      X : Step Control × T
+      X = caught i (on_m (deliver y.1 v) u)
+      W : Bool → dr.Told fa bs
+      W b = cond b (dr.also fa bs (dr.heard fa bs d f c y.0 t ≡ (done v, u)) (dr.on fa bs k f i X)) (dr.astray fa bs)
+      by : (b : Bool) → dr.stays fa bs y.1 ≡ b → (W b).0 → Spent d c (W b).1 (suc (n + (goes q f i X).1)) (turns fa bs d c (suc f) i t)
+      by false l a = absurd a
+      by true l a =
+        let x = s_call_with bs c y.0 (quiet_m t.0) in
+        step-fair d c k q h f i t st e X (dr.step-stores fa bs d c f i t st y v u m l a.0) n
+          (statement-in d c f i t st y m ∙ call-in d f t y.1 x.0 x.1 l (dr.no-write-fails fa bs (runner fa bs d f) v u t x.0 x.1 a.0) ∙ r.0) a.1 r.1
+
+  says-fair : (v : Value) (p : Process) (n d : ℕ) (c : Code) (k : dr.Rest fa bs) (q : Tally) → Fair d c k q → Fair d c (dr.says_from fa bs v p k d c) (says_from v p n q d c)
+  says-fair v p n d c k q h zero i t a r = absurd a
+  says-fair v p n d c k q h (suc f) i t a r = at (stmt_at c i) refl a r
+    where
+      at : (o : Option XStmt) → stmt_at c i ≡ o → (dr.says_at fa bs v p k d c f i t o).0 → (says_at v p n q d c f i t o).0
+        → Spent d c (dr.says_at fa bs v p k d c f i t o).1 (says_at v p n q d c f i t o).1 (turns fa bs d c (suc f) i t)
+      at none e a r = absurd a
+      at (some st) e a r = says_on-fair v p n d c k q h f i t st e (dr.called fa bs i st) refl a r
+
+  -- **The number of turns from a statement is the tally's and the turns from where the script leaves the run.**
+  pub tallies : (s : dr.Script) (ns : List ℕ) (d : ℕ) (c : Code) → Fair d c (dr.drive fa bs s d c) (tally s ns d c)
+  tallies dr.here ns d c f i t a r = omega
+  tallies dr.finish ns d c f i t a r = walk-fair f d c (λ g j u. dr.astray fa bs) (λ g j u. unknown) (λ g j u a r. absurd a) f i t a r
+  tallies (dr.go n s) ns d c f i t a r = walk-fair n d c (dr.drive fa bs s d c) (tally s ns d c) (tallies s ns d c) f i t a r
+  tallies (dr.pick b s) ns d c f i t a r = pick-fair f d c (dr.drive fa bs s d c) (tally s ns d c) b (tallies s ns d c) f i t a r
+  tallies (dr.reads v s) ns d c f i t a r = reads-fair v d c (dr.drive fa bs s d c) (tally s ns d c) (tallies s ns d c) f i t a r
+  tallies (dr.says v p s) [] d c f i t a r = absurd r
+  tallies (dr.says v p s) (n ∷ ns) d c f i t a r = says-fair v p n d c (dr.drive fa bs s d c) (tally s ns d c) (tallies s ns d c) f i t a r
+  tallies other ns d c f i t a r = absurd r

@@ -2,20 +2,31 @@
 import { type B, type Env, type Ty, type V, type Z, bA, bits, bool, choose, eq, is, le, lit, lt, neg, not, num, pick, vA, vS, zA } from "./terms";
 import * as t from "./terms";
 
-/** A parameter's kind: an integer of the family's type, an `Int64`, a `Bool`, a `Char`, or one value: `missing`, `Core`, `:ifelse`. */
+/** A parameter's kind: an integer of the family's type, an `Int64`, a `Bool`, a `Char`, or one value: `missing`, `Core`, `:ifelse`, `:sizeof`. */
 export type Kind = "T" | "int64" | "bool" | "chr" | Constant;
-type Constant = "type" | "missing" | "core" | "ifelse";
-const constants: Record<Constant, V> = { type: { t: "type", ty: "T" }, missing: { t: "missing" }, core: { t: "module", n: "core" }, ifelse: { t: "symbol", n: "ifelse" } };
+type Constant = "type" | "missing" | "core" | "ifelse" | "sizeof";
+const constants: Record<Constant, V> = { type: { t: "type", ty: "T" }, missing: { t: "missing" }, core: { t: "module", n: "core" }, ifelse: { t: "symbol", n: "ifelse" }, sizeof: { t: "symbol", n: "sizeof" } };
 export const constant = (k: Kind): k is Constant => k in constants;
-export interface Code { f: string; args: string; sp: string[]; nargs: number; va: boolean; slots: string[]; code: string[] }
+export interface Code { f: string; args: string; sp: string[]; nargs: number; va: boolean; slots: string[]; code: string[];
+  /** Whether every other method of Base misses a call of these types by its signature alone, so that types made later change nothing. */
+  settled: boolean; builtin: boolean }
+/** Half of the ten types: the signed ones or the unsigned ones, `Int64` or the nine others. */
+export type Only = "signed" | "unsigned" | "int64" | "sized";
+export const halves: [Only, Only][] = [["signed", "unsigned"], ["int64", "sized"]];
+/** The half as a condition on `T`. */
+export const onlyA = (o: Only) => (o === "signed" || o === "unsigned" ? `signed T ≡ ${o === "signed"}` : `cv.same_type int64 T ≡ ${o === "int64"}`);
+/** Whether the `i`th type, in the order of `by_type`, is in the half. */
+export const inHalf = (o: Only, i: number) => (o === "signed" ? i % 2 === 0 : o === "unsigned" ? i % 2 === 1 : (o === "int64") === (i === 0));
+/** A law's conditions of range: a parameter in the range of its own type, or, as `y'`, in that of `T`. */
+export const fitting = (n: string, m: Method) => (n.endsWith("'") ? { of: n[0]!, n: "t", t: `In T ${n[0]}` } : { of: n, n: "abc"[params.indexOf(n)]!, t: `In ${m.args[params.indexOf(n)]} ${n}` });
 export interface Method {
   /** The function as Julia names it, and the law's name. */
   f: string; id: string; args: Kind[];
-  /** For the signed types alone, or the unsigned ones. */
-  only?: "signed" | "unsigned";
+  /** For some of the types alone. */
+  only?: Only;
   /** What a reader wants to know of the result; the code's own if left out. `bridge` proves them equal. */
   result?: V; bridge?: string;
-  /** The common law of the two methods before it, one for the signed types and one for the unsigned ones. */
+  /** The common law of the two halves before it. */
   join?: boolean;
   /** Its callers name it in the call itself, so the law is about the name. */
   named?: boolean;
@@ -32,7 +43,7 @@ export const symbol = (k: Kind, n: string): V =>
 /** One step of a proof's script, with its fact. */
 export type Step = { s: "go"; n: number } | { s: "reads"; v: string; fact: string } | { s: "says"; v: V; p: string; fact: string } | { s: "pick"; b: boolean; fact: string };
 /** What the law assumes of a process: the value of a name, or the law of a call. `at` proves it in the prelude; `of` is the name or the function called, for the table. */
-export interface Need { field: string; type: string; at: string; of: { name: string } | { call: string } }
+export interface Need { field: string; type: string; at: string; of: { name: string } | { call: string; law?: Law; ty?: Ty; rest?: string } }
 export interface Run { steps: Step[]; raw: V; needs: Need[]; values: string[]; d: number; e: number; N: number; procs: number; fits: string[]; tests: { b: B; is: boolean }[] }
 
 const ids: Record<string, string> = { "<": "less", "<=": "most", "==": "equal", "!": "turn", "-": "minus", "+": "plus", "*": "times", "~": "flip", "%": "rest", "&": "both", "|": "either", "!=": "unequal", ">": "greater", ">=": "at_least", "∈": "among", "∉": "outside", "∋": "holding", "∌": "lacking", "⊻": "odd", "+%": "plus_wrapped", "-%": "minus_wrapped", "*%": "times_wrapped", "/": "over", "^": "power", in: "within" };
@@ -42,7 +53,7 @@ export const idOf = (f: string) => ids[f] ?? f.replace(/^_+/, "").replace(/\W/g,
 const builtins: Record<string, string> = {
   "<": "bu.less", "<=": "bu.at_most", "==": "bu.equal", "!": "bu.negate", "-": "bu.minus", "+": "bu.plus", "*": "bu.times",
   "~": "op.flip_f", "%": "bu.remainder", rem: "bu.remainder", "&": "op.both_f", typeof: "op.typeof_f", isa: "op.isa_f", convert: "op.convert_f",
-  getglobal: "op.getglobal_f", Int: "op.ty int64", Bool: "op.bool_t", missing: "op.missing_v", Core: "op.core_v",
+  getglobal: "op.getglobal_f", Int: "op.ty int64", Bool: "op.bool_t", missing: "op.missing_v", Core: "op.core_v", Integer: "op.integer_t",
 };
 for (const i of ["add", "sub", "mul", "neg", "flipsign", "ctpop", "ctlz", "cttz", "bswap"]) builtins[i + "_int"] = `op.intrinsic (bytes "${i}_int")`;
 export const valueOf = (f: string): string | undefined => builtins[f] && (builtins[f]!.includes(" ") ? `(${builtins[f]})` : builtins[f]);
@@ -55,7 +66,7 @@ const Z_ = (v: V): Z => { if (v.t !== "num") throw new Cannot("an argument that 
 const B_ = (v: V): B => { if (v.t !== "bool") throw new Cannot("an argument that isn't a Bool", v.t); return v.b; };
 
 /** The law of a built-in operator at these arguments, in the process `p`. */
-export function operator(f: string, vs: V[], p: string, fit: Fit): Said | undefined {
+export function operator(f: string, vs: V[], p: string, fit: Fit, only?: Only): Said | undefined {
   const at = `bs w ${p}`, s = shape(vs), [x, y] = vs as [V, V];
   const order = (one: string, r: (a: Z, b: Z) => B): Said | undefined => {
     if (x?.t !== "num" || y?.t !== "num" || vs.length !== 2) return undefined;
@@ -89,7 +100,24 @@ export function operator(f: string, vs: V[], p: string, fit: Fit): Said | undefi
     case "ctlz_int": return one("op.ctlz", z => bits("leading", (x as { ty: Ty }).ty, z));
     case "cttz_int": return one("op.cttz", z => bits("trailing", (x as { ty: Ty }).ty, z));
     case "flipsign_int": return s === "T T" ? { law: `op.cflip ${at} T s ${zA(Z_(x))} ${zA(Z_(y))} ${fit("T", Z_(x))} ${fit("T", Z_(y))}`, res: num("T", pick(lt(Z_(y), lit(0)), neg(Z_(x)), Z_(x))) } : undefined;
+    case "Integer": return s === "T" ? { law: "", res: x, need: { field: "integer_law", type: `cl.Calls ${at} ${p} (literal op.integer_t) (${vA(x)} ∷ []) ${vA(x)} 0 0`, at: `FamilyTypes.integer T ${zA(Z_(x))}` } } : undefined;
+    case "rem": return s === "T int64" && y.t === "num" && y.z.k === "lit" && y.z.n === 2 ? { law: `FamilyTypes.rem-two ${at} T ${zA(Z_(x))} ${fit("T", Z_(x))}`, res: num(t.withInt, t.rest(Z_(x))) } : undefined;
+    case "isa": {
+      if (s !== "int64 type:T" || !only || (only !== "int64" && only !== "sized")) return undefined;
+      const call = (b: string, q: string) => `cl.Calls ${q} (literal op.isa_f) (${vA(x)} ∷ ${vA(y)} ∷ []) (bool ${b}) 0 0`, yes = only === "int64";
+      return { law: "", res: bool(is(yes)), need: { field: "isa_law", type: call(String(yes), `${at} ${p}`), at: `subst (λ q. ${call("q", "bs0 w0 wm.warm wm.warm")}) s (FamilyTypes.isa-is int64 T ${zA(Z_(x))})` } };
+    }
+    case "convert": {
+      if (s !== "type:T int64") return undefined;
+      const z = Z_(y), res = num("T", z);
+      return { law: "", res, need: { field: "convert_law", type: `cl.Calls ${at} ${p} (literal op.convert_f) (${vA(x)} ∷ ${vA(y)} ∷ []) ${vA(res)} 0 0`, at: `FamilyTypes.convert-is int64 T ${zA(z)} ${fit("int64", z)} ${fit("T", z)}` } };
+    }
+    case "Core.sizeof": {
+      const res = num("int64", { k: "bytes" });
+      return s === "T" ? { law: "", res, need: { field: "sizeof_law", type: `cl.Calls ${at} ${p} (literal op.sizeof_f) (${vA(x)} ∷ []) ${vA(res)} 0 0`, at: `FamilyTypes.bytes-of T ${zA(Z_(x))}` } } : undefined;
+    }
     case "core.typeassert": {
+      if (s === "T type:T") return { law: "", res: x, need: { field: "is_T", type: `cl.Calls ${at} ${p} (global core (bytes "typeassert")) (${vA(x)} ∷ ${vA(y)} ∷ []) ${vA(x)} 0 0`, at: `FamilyTypes.asserted T ${zA(Z_(x))}` } };
       const kind = s === "int64 type:Int" ? "int" : s === "bool type:Bool" ? "bool" : undefined;
       return kind && { law: "", res: x, need: { field: `is_${kind}`, type: `cl.Calls ${at} ${p} (global core (bytes "typeassert")) (${vA(x)} ∷ ${vA(y)} ∷ []) ${vA(x)} 0 0` } };
     }
@@ -108,7 +136,10 @@ export function operator(f: string, vs: V[], p: string, fit: Fit): Said | undefi
       if (a.t === "bool" && b.t === "missing") return { law: "", res, need: { field: "core_or_missing", type: `cl.Calls ${at} ${p} (literal op.choice) (bool ${c} ∷ bool ${bA(a.b)} ∷ op.missing_v ∷ []) ${vA(res)} 0 0`, at: `nm.core_or_missing ${c} ${bA(a.b)}` } };
       return a.t === "bool" && b.t === "bool" ? { law: `op.choose_bool ${at} ${c} ${bA(a.b)} ${bA(b.b)}`, res } : undefined;
     }
-    case "getglobal": return s === "module symbol" && vA(x) === "op.core_v" && vA(y) === '(symbol (bytes "ifelse"))' ? { law: "", res: { t: "fn", n: "Core.ifelse" }, need: { field: "core_ifelse", type: `cl.Calls ${at} ${p} (literal op.getglobal_f) (op.core_v ∷ symbol (bytes "ifelse") ∷ []) op.choice 0 0` } } : undefined;
+    case "getglobal": {
+      const n = y?.t === "symbol" ? y.n : "", v = t.cores["Core." + n];
+      return s === "module symbol" && v && vA(x) === "op.core_v" ? { law: "", res: { t: "fn", n: "Core." + n }, need: { field: "core_" + n, type: `cl.Calls ${at} ${p} (literal op.getglobal_f) (op.core_v ∷ ${vA(y)} ∷ []) ${v} 0 0` } } : undefined;
+    }
     default: return undefined;
   }
 }
@@ -124,8 +155,9 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
   const r: Run = { steps: [], raw: bool(is(false)), needs: [], values: [], d: 0, e: 0, N: 0, procs: 0, fits: [], tests: [] };
   const P = () => (r.procs ? "p" + r.procs : "p");
   const fit: Fit = (ty, z) => {
-    if (z.k === "name") { const i = params.indexOf(z.n); if (!r.fits.includes(z.n)) r.fits.push(z.n); return "abc"[i]!; }
+    if (z.k === "name") { const i = params.indexOf(z.n); if (ty === "T" && m.args[i] === "int64") { if (!r.fits.includes(z.n + "'")) r.fits.push(z.n + "'"); return "t"; } if (!r.fits.includes(z.n)) r.fits.push(z.n); return "abc"[i]!; }
     if (z.k === "lit") return ty === "int64" ? "omega" : z.n === 0 ? `(ig.zero-in ${ty})` : z.n === 1 ? `(ig.one-in ${ty})` : raise("a range to prove", `${z.n} in the type`);
+    if (z.k === "rest" && ty === t.withInt && z.a.k === "name") return `(cv.rest-in T ${z.a.n} ${fit("T", z.a)})`;
     if (z.k === "bits" && z.f !== "swap" && (ty === z.ty || ty === "int64")) return ty === z.ty ? `(ct.${z.f}-in ${ty} ${zA(z.a)})` : `(ct.${z.f}-in64 ${z.ty} ${zA(z.a)})`;
     return raise("a range to prove", t.zW(z));
   };
@@ -156,24 +188,24 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
       const q = need("cast_law", `cl.Calls bs w ${before} ${before} (literal bu.remainder) (${vA(vs[0]!)} ∷ op.ty ${to} ∷ []) ${vA(res)} 1 8`, `FamilyCasts.cast T ${to} ${zA(z)} ${fit("T", z)}`, { call: f });
       said = { law: `(N.${q})`, res }; d = 1; e = 8;
     } else if (f === "typeof" && vs.length === 1 && vs[0]!.t === "num" && vs[0]!.ty === "T") {
-      const q = need("typeof_law", `cl.Calls bs w ${before} ${before} (literal op.typeof_f) (${vA(vs[0]!)} ∷ []) (op.ty T) 0 0`, `nm.typeof-is T ${zA(vs[0]!.z)}`, { call: f });
+      const q = need("typeof_law", `cl.Calls bs w ${before} ${before} (literal op.typeof_f) (${vA(vs[0]!)} ∷ []) (op.ty T) 0 0`, `FamilyTypes.typeof-is T ${zA(vs[0]!.z)}`, { call: f });
       said = { law: `(N.${q})`, res: { t: "type", ty: "T" } };
-    } else said = operator(f, vs, before, fit);
+    } else said = operator(f, vs, before, fit, m.only);
     if (said?.need) said = { law: `N.${need(said.need.field, said.need.type, said.need.at ?? `nm.${said.need.field}${said.res.t === "num" ? " " + zA(said.res.z) : said.res.t === "bool" ? " " + bA(said.res.b) : ""}`, { call: f })}`, res: said.res };
     if (!said) {
       const l = laws.find(l => same(l.m, f, vs, m));
       if (!l) raise(builtins[f] || named ? "a built-in function without a law" : "a method without a law", `${f}(${shape(vs).replaceAll("num ", "")})`);
       const env: Env = {}; vs.forEach((v, i) => { env[params[i]!] = v; });
       const at_ty = l!.m.args.findIndex(k => k === "T" || k === "type"), ty = at_ty < 0 ? undefined : (vs[at_ty] as { ty: Ty }).ty;
-      let res = vS(l!.result, env); if (ty === "int64") res = JSON.parse(JSON.stringify(vS(at64(l!.result), env))) as V;
+      let res = vS(l!.result, env); if (ty && ty !== "T") res = JSON.parse(JSON.stringify(vS(at_type(l!.result, ty), env))) as V;
       r.procs++; d = l!.d; e = l!.e;
       const id = idOf(f);
       const callee = named ? `(global base (bytes "${f.slice(1)}"))` : `(literal ${valueOf(f) ?? used(id)})`;
       const args = vs.map((v, i) => (constant(l!.m.args[i]!) ? "" : raw(v))).filter(Boolean).join(" ");
-      const fits = l!.fits.map(n => { const v = vs[params.indexOf(n)]!; return v.t === "num" ? fit(v.ty, v.z) : ""; }).join(" ");
+      const fits = l!.fits.map(n => { const v = vs[params.indexOf(n[0]!)]!; return v.t === "num" ? fit(n.endsWith("'") ? ty! : v.ty, v.z) : ""; }).join(" ");
       const where = l!.file === file ? "" : l!.file + ".";
       const q = need(`${id}_law`, `cl.Calls bs w ${before} ${P()} ${callee} (${vs.map(vA).concat("[]").join(" ∷ ")}) ${vA(res)} ${d} ${e}`,
-        [`${where}${l!.m.id}`, ty ?? "", l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" "), { call: f });
+        [`${where}${l!.m.id}`, ty ?? "", l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" "), { call: f, law: l!, ty, rest: [l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" ") });
       said = { law: `(N.${q})`, res };
     }
     r.d = Math.max(r.d, d); r.e = Math.max(r.e, e);
@@ -219,7 +251,7 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
   r.fits.sort();
   return r;
 }
-const at64 = (v: V): V => JSON.parse(JSON.stringify(v).replaceAll('"ty":"T"', '"ty":"int64"')) as V;
+const at_type = (v: V, ty: Ty): V => JSON.parse(JSON.stringify(v).replaceAll('"ty":"T"', () => `"ty":"${ty}"`)) as V;
 const raw = (v: V): string => (v.t === "num" ? zA(v.z) : v.t === "bool" ? bA(v.b) : v.t === "chr" ? v.w : vA(v));
 function same(l: Method, f: string, vs: V[], m: Method): boolean {
   if ((l.named ? "." : "") + l.f !== f || l.args.length !== vs.length) return false;
@@ -228,7 +260,7 @@ function same(l: Method, f: string, vs: V[], m: Method): boolean {
     const k = l.args[i]!, v = vs[i]!;
     if (k === "T") { if (v.t !== "num" || (ty && ty !== v.ty)) return false; ty = v.ty; }
     else if (k === "int64") { if (v.t !== "num" || v.ty !== "int64") return false; }
-    else if (k === "core" || k === "ifelse") { if (v.t !== (k === "core" ? "module" : "symbol") || v.n !== k) return false; }
+    else if (k === "core" || k === "ifelse" || k === "sizeof") { if (v.t !== (k === "core" ? "module" : "symbol") || v.n !== k) return false; }
     else if (k === "type") { if (v.t !== "type" || v.ty !== "T") return false; }
     else if (k !== v.t) return false;
   }
