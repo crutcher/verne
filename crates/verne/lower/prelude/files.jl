@@ -3916,36 +3916,6 @@ _stable_typeof(x) = typeof(x)
 #@ base/operators.jl:989-989
 _stable_typeof(::Type{T}) where {T} = @isdefined(T) && !Core.has_free_typevars(T) ? Type{T} : DataType
 
-#@ base/operators.jl:1070-1070
-function ∘ end
-
-#@ base/operators.jl:1112-1112
-unwrap_composed(c) = (maybeconstructor(c),)
-
-#@ base/operators.jl:1113-1113
-call_composed(fs, x, kw) = (@inline; fs[1](call_composed(tail(fs), x, kw)))
-
-#@ base/operators.jl:1114-1114
-call_composed(fs::Tuple{Any}, x, kw) = fs[1](x...; kw...)
-
-#@ base/operators.jl:1118-1118
-maybeconstructor(::Type{F}) where {F} = Constructor{F}()
-
-#@ base/operators.jl:1119-1119
-maybeconstructor(f) = f
-
-#@ base/operators.jl:1121-1121
-∘(f) = f
-
-#@ base/operators.jl:1122-1122
-∘(f, g) = ComposedFunction(f, g)
-
-#@ base/operators.jl:1123-1123
-∘(f, g, h...) = ∘(f ∘ g, h...)
-
-#@ base/operators.jl:1167-1167
-!(f::Function) = (!) ∘ f
-
 #@ base/operators.jl:1245-1245
 isequal(x) = Fix2(isequal, x)
 
@@ -3963,6 +3933,9 @@ splat(f) = Splat(f)
 
 #@ base/operators.jl:1401-1401
 unsplat(f) = f ∘ tuple
+
+#@ base/operators.jl:1403-1403
+splat(f::ComposedFunction{<:Any,typeof(tuple)}) = f.outer
 
 #@ base/operators.jl:1439-1439
 in(x) = Fix2(in, x)
@@ -6524,6 +6497,9 @@ string() = ""
 #@ base/strings/basic.jl:218-218
 string(s::AbstractString) = s
 
+#@ base/strings/basic.jl:220-220
+Vector{UInt8}(s::AbstractString) = unsafe_wrap(Vector{UInt8}, String(s))
+
 #@ base/strings/basic.jl:227-227
 convert(::Type{T}, s::T) where {T<:AbstractString} = s
 
@@ -6591,6 +6567,9 @@ end
 
 #@ base/strings/basic.jl:445-445
 thisind(s::AbstractString, i::Integer) = thisind(s, Int(i)::Int)
+#@@ 051_strings_basic.jl
+# Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
+# Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
 #@ base/strings/basic.jl:447-455
 function thisind(s::AbstractString, i::Int)
@@ -6602,9 +6581,6 @@ function thisind(s::AbstractString, i::Int)
     end
     return i
 end
-#@@ 051_strings_basic.jl
-# Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
-# Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
 #@ base/strings/basic.jl:501-501
 prevind(s::AbstractString, i::Integer, n::Integer) = prevind(s, Int(i)::Int, Int(n)::Int)
@@ -6734,6 +6710,9 @@ repeat(s::AbstractString, r::Integer) = repeat(String(s)::String, r)
 
 #@ base/strings/basic.jl:829-829
 codeunits(s::AbstractString) = CodeUnits(s)
+#@@ 052_strings_basic.jl
+# Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
+# Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
 #@ base/strings/basic.jl:831-842
 function _split_rest(s::AbstractString, n::Int)
@@ -6748,7 +6727,7 @@ function _split_rest(s::AbstractString, n::Int)
     front = s[begin:i]
     return front, last_n
 end
-#@@ 052_hashing.jl
+#@@ 053_hashing.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -6863,7 +6842,7 @@ function hash(x::Float16, h::UInt)
     end
     return hash(bitcast(UInt64, Float64(x)), h)
 end
-#@@ 053_hashing.jl
+#@@ 054_hashing.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -6946,6 +6925,10 @@ const hashgr_seed = 0xe19bede84d316c06 % UInt
 #@ base/hashing.jl:299-299
 const hashps_seed = 0xee5c84c1439961a8 % UInt
 
+#@ base/hashing.jl:310-311
+load_le(::Type{T}, ptr::Ptr{UInt8}, i, align::Int=1) where {T <: Union{UInt32, UInt64}} =
+    pointerref(convert(Ptr{T}, ptr + i - 1), 1, align)
+
 #@ base/hashing.jl:493-496
 @inline function concat_shift(low::UInt64, high::UInt64, shift_bytes::UInt8)
     shift_bits = (shift_bytes * 0x8) & 0x3f
@@ -6960,7 +6943,7 @@ hash(data::AbstractString, h::UInt) =
 @assume_effects :total hash(data::String, h::UInt) =
     GC.@preserve data hash_bytes(
         pointer(data), sizeof(data), UInt64(h), HASH_SECRET, Val(sizeof(Int))) % UInt
-#@@ 054_div.jl
+#@@ 055_div.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7015,7 +6998,7 @@ cld(x::T, y::T) where {T<:Real} = throw(MethodError(div, (x, y, RoundUp)))
 #@ base/div.jl:494-495
 _sdiv_nocheck(x::T, y::T) where {T<:BitSigned} =
     Core.sizeof(Int) == 4 && T === Int128 ? div(x, y) : sdiv_int(x, y)
-#@@ 055_twiceprecision.jl
+#@@ 056_twiceprecision.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7152,7 +7135,7 @@ function floatrange(::Type{T}, start_n::Integer, step_n::Integer, len::Integer, 
     nb = nbitslen(T, len, imin)
     steprangelen_hp(T, (ref_n, den), (step_n, den), nb, len, imin)
 end
-#@@ 056_twiceprecision.jl
+#@@ 057_twiceprecision.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7272,7 +7255,7 @@ function range_start_stop_length(start::T, stop::T, len::Integer) where {T<:IEEE
     end
     _linspace(start, stop, len)
 end
-#@@ 057_twiceprecision.jl
+#@@ 058_twiceprecision.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7395,7 +7378,7 @@ narrow(::Type{Float16}) = Float16
 
 #@ base/twiceprecision.jl:790-790
 isbetween(a, x, b) = a <= x <= b || b <= x <= a
-#@@ 058_twiceprecision.jl
+#@@ 059_twiceprecision.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7412,7 +7395,7 @@ function _log_twice64_unchecked(x::Float64)
     end
     TwicePrecision(Math._log_ext(xu)...)
 end
-#@@ 059_complex.jl
+#@@ 060_complex.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7572,7 +7555,7 @@ function cispi end
 
 #@ base/complex.jl:620-620
 cispi(theta::Real) = Complex(reverse(sincospi(theta))...)
-#@@ 060_rational.jl
+#@@ 061_rational.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7683,7 +7666,7 @@ end
 
 #@ base/rational.jl:406-406
 @noinline __throw_rational_numerator_typemin(T) = throw(OverflowError(LazyString("rational numerator is typemin(", T, ")")))
-#@@ 061_reduce.jl
+#@@ 062_reduce.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7852,7 +7835,7 @@ mapreduce_empty(f::typeof(abs),  ::typeof(max), T) = abs(zero(T))
 
 #@ base/reduce.jl:376-376
 mapreduce_empty(f::typeof(abs2), ::typeof(max), T) = abs2(zero(T))
-#@@ 062_reduce.jl
+#@@ 063_reduce.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7945,7 +7928,7 @@ argmin(itr) = findmin(itr)[2]
 
 #@ base/reduce.jl:1098-1098
 _simple_count(pred, itr, init) = sum(_bool(pred), itr; init)
-#@@ 063_some.jl
+#@@ 064_some.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -7998,7 +7981,7 @@ something(x::Any, y...) = x
 
 #@ base/some.jl:171-171
 const hash_some_seed = UInt == UInt64 ? 0xde5c997007a4ca3a : 0x78c29c09
-#@@ 064_intfuncs.jl
+#@@ 065_intfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -8166,7 +8149,7 @@ function gcdx(a::Real, b::Real, cs::Real...)
     d′, x, ys... = gcdx(d, cs...)
     return d′, i*x, j*x, ys...
 end
-#@@ 065_intfuncs.jl
+#@@ 066_intfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -8294,7 +8277,7 @@ const HWReal = Union{Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Float16,F
         f(x, p)
     end
 end
-#@@ 066_intfuncs.jl
+#@@ 067_intfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -8429,7 +8412,7 @@ function prevpow(a::T, x::Real) where T <: Real
     p <= x && return p
     return a^(n-1)
 end
-#@@ 067_intfuncs.jl
+#@@ 068_intfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -8597,7 +8580,7 @@ function append_nine_digits(digits::Unsigned, buf, pos::Int)
     end
     return @inline append_c_digits(9, digits, buf, pos) # force loop-unrolling on the length
 end
-#@@ 068_intfuncs.jl
+#@@ 069_intfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -8716,7 +8699,7 @@ split_sign(n::Unsigned) = (n, false)
 
 #@ base/intfuncs.jl:1121-1121
 string(b::Bool) = b ? "true" : "false"
-#@@ 069_intfuncs.jl
+#@@ 070_intfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -8852,7 +8835,7 @@ end
 
 #@ base/intfuncs.jl:1541-1541
 clamp(x::Integer, r::AbstractUnitRange{<:Integer}) = clamp(x, first(r), last(r))
-#@@ 070_missing.jl
+#@@ 071_missing.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9045,7 +9028,7 @@ float(::Type{Any}) = throw(MethodError(float, (Any,)))
 
 #@ base/missing.jl:110-113 made 111
 real(::Type{Any}) = throw(MethodError(real, (Any,)))
-#@@ 071_missing.jl
+#@@ 072_missing.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9223,7 +9206,7 @@ skipmissing(itr) = SkipMissing(itr)
 
 #@ base/missing.jl:418-418
 function coalesce end
-#@@ 072_floatfuncs.jl
+#@@ 073_floatfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9373,7 +9356,7 @@ rtoldefault(::Type{T}) where {T<:AbstractFloat} = sqrt(eps(T))
 
 #@ base/floatfuncs.jl:327-327
 rtoldefault(::Type{<:Real}) = 0
-#@@ 073_floatfuncs.jl
+#@@ 074_floatfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9455,7 +9438,7 @@ end
     end
     return s
 end
-#@@ 074_floatfuncs.jl
+#@@ 075_floatfuncs.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9513,7 +9496,7 @@ end
 @assume_effects :consistent function fma(x::T, y::T, z::T) where {T<:IEEEFloat}
     Core.Intrinsics.have_fma(T) ? fma_float(x,y,z) : fma_emulated(x,y,z)
 end
-#@@ 075_math.jl
+#@@ 076_math.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9651,7 +9634,7 @@ hypot(x::Number, y::Number) = _hypot(float.(promote(x, y))...)
 
 #@ base/math.jl:751-751
 hypot(x::Number, y::Number, xs::Number...) = _hypot(float.(promote(x, y, xs...)))
-#@@ 076_math.jl
+#@@ 077_math.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9802,7 +9785,7 @@ end
 
 #@ base/math.jl:918-918
 ldexp(x::Float16, q::Integer) = Float16(ldexp(Float32(x), q))
-#@@ 077_math.jl
+#@@ 078_math.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -9953,7 +9936,7 @@ muladd(x,y,z) = x*y+z
 
 #@ base/math.jl:1310-1310
 @inline poshighword(x::Float32) = highword(x) & 0x7fffffff
-#@@ 078_special_exp.jl
+#@@ 079_special_exp.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10111,7 +10094,7 @@ function expb_kernel(::Val{:ℯ}, x::Float32)
                         0.041666217f0, 0.008333249f0,
                         0.001394858f0, 0.00019924171f0))
 end
-#@@ 079_special_exp.jl
+#@@ 080_special_exp.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10133,7 +10116,7 @@ const JU_CONST = 0x3FF0000000000000
 
 #@ base/special/exp.jl:109-109
 const JL_CONST = 0x3C00000000000000
-#@@ 080_special_exp.jl
+#@@ 081_special_exp.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10189,7 +10172,7 @@ const J_TABLE = (0x0000000000000000, 0xaac00b1afa5abcbe, 0x9b60163da9fb3335, 0xa
                  0xa0bea4afa2a490d9, 0x948eb9f4867cca6e, 0xa1becf482d8e67f0, 0x91cee4aaa2188510, 0x9dcefa1bee615a27,
                  0xa66f0f9c1cb64129, 0x93af252b376bba97, 0xacdf3ac948dd7273, 0x99df50765b6e4540, 0x9faf6632798844f8,
                  0xa12f7bfdad9cbe13, 0xaeef91d802243c88, 0x874fa7c1819e90d8, 0xacdfbdba3692d513, 0x62efd3c22b8f71f1, 0x74afe9d96b2a23d9)
-#@@ 081_special_exp.jl
+#@@ 082_special_exp.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10310,7 +10293,7 @@ end
     twopk = reinterpret(T, (N+Int32(127)) << Int32(23))
     return twopk*small_part
 end
-#@@ 082_special_exp.jl
+#@@ 083_special_exp.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10439,7 +10422,7 @@ function expm1(x::Float32)
     twopk = reinterpret(Float64, (N+1023) << 52)
     return Float32(muladd(twopk, small_part, twopk-1.0))
 end
-#@@ 083_special_exp.jl
+#@@ 084_special_exp.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10459,7 +10442,7 @@ function expm1(x::Float16)
     twopk = reinterpret(Float32, (N+Int32(127)) << Int32(23))
     return Float16(muladd(twopk, small_part, twopk-1f0))
 end
-#@@ 084_special_hyperbolic.jl
+#@@ 085_special_hyperbolic.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10596,7 +10579,7 @@ function sech(x::T) where T<:Union{Float32,Float64}
     E = exp(T(-.5)*absx)
     return (2*E)*E
 end
-#@@ 085_special_hyperbolic.jl
+#@@ 086_special_hyperbolic.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10744,7 +10727,7 @@ function acosh(x::T) where T <: Union{Float32, Float64}
         return log(x) + AH_LN2(T)
     end
 end
-#@@ 086_special_hyperbolic.jl
+#@@ 087_special_hyperbolic.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10778,7 +10761,7 @@ function atanh(x::T) where T <: Union{Float32, Float64}
     end
     return T(0.5)*copysign(t, x)
 end
-#@@ 087_special_trig.jl
+#@@ 088_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -10926,7 +10909,7 @@ end
 
 #@ base/special/trig.jl:425-425
 @noinline asin_domain_error(x) = throw(DomainError(x, "asin(x) is not defined for |x| > 1."))
-#@@ 088_special_trig.jl
+#@@ 089_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11024,7 +11007,7 @@ ATAN_SMALL_X(::Type{Float32}) = 2.0f0^-12
     # break sum from i=0 to 10 aT[i]z**(i+1) into odd and even poly
     atan_p(x², x⁴), atan_q(x⁴)
 end
-#@@ 089_special_trig.jl
+#@@ 090_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11102,7 +11085,7 @@ ATAN2_RATIO_BIT_SHIFT(::Type{Float64}) = 20
 
 #@ base/special/trig.jl:562-562
 ATAN2_RATIO_THRESHOLD(::Type{Float64}) = 60
-#@@ 090_special_trig.jl
+#@@ 091_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11232,7 +11215,7 @@ ACOS_PI(::Type{Float64}) = 3.14159265358979311600e+00
 
 #@ base/special/trig.jl:668-668
 @noinline acos_domain_error(x) = throw(DomainError(x, "acos(x) not defined for |x| > 1"))
-#@@ 091_special_trig.jl
+#@@ 092_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11385,7 +11368,7 @@ function _sinpi_kernel(x::AbstractFloat, sch)
     end
     muladd(c₁, x, x * muladd(c₃, x², muladd(x² * x², r, c₁_lo)))
 end
-#@@ 092_special_trig.jl
+#@@ 093_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11566,7 +11549,7 @@ sinc(x::Number) = _sinc(float(x))
 
 #@ base/special/trig.jl:1235-1235
 sinc(x::Integer) = iszero(x) ? one(x) : zero(x)
-#@@ 093_special_trig.jl
+#@@ 094_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11727,7 +11710,7 @@ function sind(x::Real)
         return sin_kernel(y)
     end
 end
-#@@ 094_special_trig.jl
+#@@ 095_special_trig.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11838,7 +11821,7 @@ atand(x::Float16) = Float16(atand(Float32(x)))
 
 #@ base/special/trig.jl:1610-1610
 atand(y::Float16, x::Float16) = Float16(atand(Float32(y), Float32(x)))
-#@@ 095_special_rem_pio2.jl
+#@@ 096_special_rem_pio2.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -11940,7 +11923,7 @@ function fromfraction(f::Int128)
     z2 = reinterpret(Float64,  s | (d2 + m2))
     return (z1,z2)
 end
-#@@ 096_special_rem_pio2.jl
+#@@ 097_special_rem_pio2.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12027,7 +12010,7 @@ function paynehanek(x::Float64)
     y_lo = (((z_hi*pio2_hi - y_hi) + z_hi*pio2_lo) + z_lo*pio2_hi) + z_lo*pio2_lo
     return q, DoubleFloat64(y_hi, y_lo)
 end
-#@@ 097_special_rem_pio2.jl
+#@@ 098_special_rem_pio2.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12107,7 +12090,7 @@ end
     n, y = @noinline paynehanek(xd)
     return n, DoubleFloat32(y.hi)
 end
-#@@ 098_special_log.jl
+#@@ 099_special_log.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12177,7 +12160,7 @@ const t_log_Float64 = ((0.0,0.0),(0.007782140442941454,-8.865052917267247e-13),
     (0.6773988235909201,8.860668981349492e-13),(0.6813592248072382,6.64862680714687e-13),
     (0.6853040030982811,6.383161517064652e-13),(0.6892332812385575,2.5144230728376075e-13),
     (0.6931471805601177,-1.7239444525614835e-13))
-#@@ 099_special_log.jl
+#@@ 100_special_log.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12283,7 +12266,7 @@ end
 
 #@ base/special/log.jl:256-256
 @noinline log10(x::Float64) = _log(x, Val(10), :log10)
-#@@ 100_special_log.jl
+#@@ 101_special_log.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12427,7 +12410,7 @@ function log1p(x::Float32)
         throw_complex_domainerror_neg1(:log1p, x)
     end
 end
-#@@ 101_special_log.jl
+#@@ 102_special_log.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12561,7 +12544,7 @@ const t_log_table_compact = (
     (0x3fd522ae0738a038, 5.4612144489920215e-14),
     (0x3fd57bf753c8d037, 2.8136969901227338e-14),
     (0x3fd5d5bddf596036, -1.156568624616423e-14))
-#@@ 102_special_log.jl
+#@@ 103_special_log.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12602,7 +12585,7 @@ function _log_ext(xu::UInt64)
     lo = lo1 + lo2 + lo3 + muladd(r*ar2, p, lo4)
     return hi, lo
 end
-#@@ 103_math.jl
+#@@ 104_math.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12793,7 +12776,7 @@ function exp2(x::Real)
     xf isa typeof(x) && throw(MethodError(exp2, (x,)))
     return exp2(xf)
 end
-#@@ 104_math.jl
+#@@ 105_math.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -12965,7 +12948,7 @@ exp10(x::AbstractFloat) = 10^x
 
 #@ base/math.jl:1362-1362
 fourthroot(::Missing) = missing
-#@@ 105_fastmath.jl
+#@@ 106_fastmath.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -13123,7 +13106,7 @@ lt_fast(x::Number, y::Number, zs::Number...) = lt_fast(promote(x, y, zs...)...)
 
 #@ base/fastmath.jl:254-265 made 263 in FastMath
 (lt_fast(x::T, ys::T...) where T <: Number) = <(x, ys...)
-#@@ 106_fastmath.jl
+#@@ 107_fastmath.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -13264,7 +13247,7 @@ max_fast(a, b, c, xs...) = begin
 
 #@ base/fastmath.jl:267-291 made 286 in FastMath
 max_fast(a::Number, b::Number, c::Number, xs::Number...) = max_fast(promote(a, b, c, xs...)...)
-#@@ 107_fastmath.jl
+#@@ 108_fastmath.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -13421,7 +13404,7 @@ Base.reducedim_init(f, ::typeof(max_fast), A::AbstractArray, region) =
 #@ base/fastmath.jl:407-408
 Base.reducedim_init(f, ::typeof(min_fast), A::AbstractArray, region) =
     Base.reducedim_init(f, min, A::AbstractArray, region)
-#@@ 108_combinatorics.jl
+#@@ 109_combinatorics.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -13596,7 +13579,7 @@ function invperm(p::Union{Tuple{},Tuple{Int},Tuple{Int,Int}})
     isperm(p) || throw(ArgumentError("argument is not a permutation"))
     p  # in dimensions 0-2, every permutation is its own inverse
 end
-#@@ 109_irrationals.jl
+#@@ 110_irrationals.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -13753,7 +13736,7 @@ isone(::AbstractIrrational) = false
 
 #@ base/irrationals.jl:207-207
 zero(::AbstractIrrational) = false
-#@@ 110_irrationals.jl
+#@@ 111_irrationals.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -13801,7 +13784,7 @@ big(::Type{<:AbstractIrrational}) = BigFloat
 
 #@ base/irrationals.jl:311-311
 inv(x::AbstractIrrational) = 1/x
-#@@ 111_deprecated.jl
+#@@ 112_deprecated.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 
@@ -13946,7 +13929,7 @@ function explicit_manifest_entry_path(args...)
     spec === nothing && return nothing
     return spec.path
 end
-#@@ 112_deprecated.jl
+#@@ 113_deprecated.jl
 # Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.
 # Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.
 

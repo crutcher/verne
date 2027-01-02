@@ -39,6 +39,7 @@ const QUIET = new Set(["using", "import", "export", "public", "@doc", "Identifie
  * another method or a builtin answers now. */
 const STOPS: [RegExp, string][] = [
   [/::NamedTuple\s*[,);]/, "dispatch can't decide `::NamedTuple` (R1581)"],
+  [/^(@kwdef )?(mutable )?struct \w+\{/, "a struct with parameters goes in by hand, with its printing and its errors looked at (#4641)"],
 ];
 
 /** Statements said by equations, under an `equal` pin (`prelude.ts`): the machine holds what they define as a value of

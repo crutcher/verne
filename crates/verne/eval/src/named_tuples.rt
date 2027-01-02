@@ -12,6 +12,7 @@ use crate::default_text;
 use crate::ops;
 use crate::process::Defs;
 use crate::reflect::{convert_h, fields_in, find_field};
+use lexer::scan::same;
 use types::builtins::TYPENAME_NAMEDTUPLE;
 use types::show::brace_at;
 use types::{Decl, Node, Param};
@@ -573,6 +574,179 @@ fn views(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Vec<Value>>
     Some(out)
 }
 
+// ---- A composed function's text (#4641), rc2's `show(io, c::ComposedFunction)` (base/operators.jl:1125-1143), which
+// calls a function that prints part of a text; `show` of one value is a builtin here, so it's written by hand.
+
+/// Whether declaration `d` is an instance of Base's `ComposedFunction` (`nt.is_composed`).
+fn is_composed(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ nt.is_composed ds.now d }
+{
+    let i = d as usize;
+    if i < ds.len() {
+        default_text::base_decl(&ds[i]) & same(&crate::unheld::head_of(&ds[i].name), b"ComposedFunction")
+    } else {
+        false
+    }
+}
+
+/// Whether a value holds a composed function, itself or inside a tuple or an instance (`nt.has_composed`).
+fn has_composed(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ nt.has_composed ds.now v.now }
+{
+    match v {
+        Value::Tuple(xs) => composed_in(ds, xs),
+        Value::Instance(d, _, t) => is_composed(ds, *d) | has_composed(ds, t),
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`nt.composed_in`).
+fn composed_in(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ nt.composed_in ds.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if has_composed(ds, &vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a value is Base's `!` (`nt.is_bang`).
+fn is_bang(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ nt.is_bang ds.now v.now }
+{
+    if let Value::Function(d, _) = v {
+        let i = *d as usize;
+        if i < ds.len() {
+            let mut n: Vec<u8> = Vec::new();
+            crate::builtins::print_value(&mut n, v);
+            return default_text::base_decl(&ds[i]) & same(&n, b"!");
+        }
+    }
+    false
+}
+
+/// Whether `_showcomposed` writes the value in parentheses (`nt.in_parens`): a function named by an operator,
+/// and a composed function whose outer one isn't `!`.
+fn in_parens(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ nt.in_parens ds.now v.now }
+{
+    match v {
+        Value::Function(_, _) => {
+            let mut n: Vec<u8> = Vec::new();
+            crate::builtins::print_value(&mut n, v);
+            types::show::is_operator_name(&n)
+        }
+        Value::Instance(d, _, t) => {
+            if is_composed(ds, *d) {
+                let xs = fields_in(t);
+                if xs.len() != 0 { !is_bang(ds, &xs[0]) } else { true }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// What `_showcomposed` writes of `v`, whose view is `w` (`nt.part_text`).
+fn part_text(out: &mut Vec<u8>, ds: &[Decl], v: &Value, w: &Value)
+    ensures { out.new ≡ out.old ++ nt.part_text ds.now v.now w.now }
+{
+    if in_parens(ds, v) {
+        out.push(40);
+        crate::builtins::show_value(out, w);
+        out.push(41);
+    } else {
+        crate::builtins::show_value(out, w);
+    }
+}
+
+/// The text of a composed function of `f` and `g`, whose views are `v` and `w` (`nt.pair_text`): `!g` for `!`, else
+/// `f ∘ g`, a composed `f` without parentheses.
+fn pair_text(ds: &[Decl], f: &Value, g: &Value, v: &Value, w: &Value) -> Vec<u8>
+    ensures { result ≡ nt.pair_text ds.now f.now g.now v.now w.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if is_bang(ds, f) {
+        out.push(33);
+    } else {
+        if has_outer(ds, f) {
+            crate::builtins::show_value(&mut out, v);
+        } else {
+            part_text(&mut out, ds, f, v);
+        }
+        out.extend_from_slice(b" \xe2\x88\x98 ");
+    }
+    part_text(&mut out, ds, g, w);
+    out
+}
+
+/// Whether a value is a composed function itself (`nt.has_outer`).
+fn has_outer(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ nt.has_outer ds.now v.now }
+{
+    if let Value::Instance(d, _, _) = v { is_composed(ds, *d) } else { false }
+}
+
+/// The text of a composed function whose fields are `x`, and `u` with the composed functions inside them as texts
+/// (`nt.composed_text`); none if Base has a text of its own for one of them, or a name is refused.
+fn composed_text(store: &[Node], ds: &[Decl], x: &Value, u: &Value) -> Option<Vec<u8>>
+    ensures { result ≡ nt.composed_text store.now ds.now x.now u.now }
+{
+    if default_text::own_value(ds, 1, u) {
+        return None;
+    }
+    match view(store, ds, u) {
+        Some(w) => {
+            let xs = fields_in(x);
+            let ys = fields_in(&w);
+            if (xs.len() == 2) & (ys.len() == 2) {
+                Some(pair_text(ds, &xs[0], &xs[1], &ys[0], &ys[1]))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// A value with each composed function inside it as a value that prints as its text (`nt.told`), as `view` makes one
+/// of a NamedTuple; one that has none stays, for `unheld_text` to refuse.
+fn told(store: &[Node], ds: &[Decl], v: &Value) -> Value
+    ensures { result ≡ nt.told store.now ds.now v.now }
+{
+    match v {
+        Value::Tuple(xs) => Value::Tuple(told_all(store, ds, xs)),
+        Value::Instance(d, n, t) => {
+            let u = told(store, ds, t);
+            if is_composed(ds, *d) {
+                if let Some(x) = composed_text(store, ds, t, &u) {
+                    return base::values::stage_type(0, x);
+                }
+            }
+            Value::Instance(*d, Box::new(n.to_vec()), Box::new(u))
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Each value by `told` (`nt.told_l`).
+fn told_all(store: &[Node], ds: &[Decl], vs: &[Value]) -> Vec<Value>
+    ensures { result ≡ nt.told_l store.now ds.now vs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < vs.len() {
+        out.push(told(store, ds, &vs[i]));
+        i += 1;
+    }
+    out
+}
+
 /// Whether builtin operation `o` writes its arguments as `show` does (`nt.printing`).
 pub fn printing(o: u64, ws: &[Value]) -> bool
     ensures { result ≡ nt.printing o ws.now }
@@ -585,6 +759,13 @@ fn shown_call(ds: &[Decl], o: u64, ws: &[Value]) -> bool
     ensures { result ≡ nt.shown_call ds.now o ws.now }
 {
     printing(o, ws) & named_in(ds, ws) & !crate::builtins::refs_in(ws)
+}
+
+/// Whether it does, on arguments that hold a composed function and no mutable instance (`nt.told_call`).
+fn told_call(ds: &[Decl], o: u64, ws: &[Value]) -> bool
+    ensures { result ≡ nt.told_call ds.now o ws.now }
+{
+    printing(o, ws) & composed_in(ds, ws) & !crate::builtins::refs_in(ws)
 }
 
 // ---- A program's own number (#1070, layer 1)
@@ -759,7 +940,8 @@ fn align_all(store: &[Node], ds: &[Decl], xs: &[Value], ys: &[Value]) -> Vec<Val
 }
 
 /// Builtin `n` called on `ws` in store `store` and declarations `ds` (`nt.call_full`), appending what it
-/// prints (`nt.printed`) to `out`: `plain_call`, given `==`'s arguments aligned (#4069).
+/// prints (`nt.printed`) to `out`: `plain_call`, given `==`'s arguments aligned (#4069), and a print's with
+/// composed functions as their texts (#4641).
 pub fn call(store: &[Node], ds: &[Decl], n: &[u8], ws: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ nt.call_full store.now ds.now n.now ws.now }
     ensures printed { out.new ≡ out.old ++ nt.printed store.now ds.now n.now ws.now }
@@ -771,6 +953,9 @@ pub fn call(store: &[Node], ds: &[Decl], n: &[u8], ws: &[Value], out: &mut Vec<u
             vs.push(align(store, ds, &ws[0], &ws[1]));
             return plain_call(store, ds, n, &vs, out);
         }
+    }
+    if told_call(ds, crate::builtins::op_of(n), ws) {
+        return plain_call(store, ds, n, &told_all(store, ds, ws), out);
     }
     plain_call(store, ds, n, ws, out)
 }
