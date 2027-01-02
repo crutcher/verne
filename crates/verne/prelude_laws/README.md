@@ -52,6 +52,7 @@ needs a step for each branch: `CheckedAddBase`.
 | [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
 | [`Shortcuts`](lemmas/Shortcuts.antt) | The laws of `!=`, `>`, `mygcd` and `fib` as exact shortcuts of the machine (#4578), one line each: from the call's first statement to where the caller goes on, loops and calls included. |
 | [`CountedCalls`](lemmas/CountedCalls.antt) | The same with the number of turns: 7 for `!=`, 5 for `>`, and `15 + 21 * r` for `mygcd`, where `r` is how often its loop goes round (`rounds-of`). |
+| [`BlockCalls`](lemmas/BlockCalls.antt) | The laws of `!=` and `mygcd` as operations of a block (#4630), and a loop that calls both: `pillai-runs`, in any machine where the names read so, with the exact number of turns. |
 | [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
 | [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
 
