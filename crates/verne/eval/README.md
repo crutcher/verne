@@ -956,6 +956,21 @@ ends in `unsupported`.
 | `Leaves`, `leaves-rule`, `frame-rule`, `record-rule` (`BindingRules`) | The relations: one name in one place, the bindings where nothing is declared, and the record of a module. |
 | `Allowed`, `anything`, `no_modules` (`ValidNames`) | What the walk of `ValidRun` allows of modules: any, or none but under the names given. |
 
+## Exported lemmas (`lemmas/Updates.antt`, `lemmas/Replaced.antt`, `lemmas/Intervals.antt`, #4566)
+
+**What can an update of some method bodies change in a program's run?** The program runs once with the bodies `xs` and once
+with the bodies `ys`, which differ where `changed` says so and keep each body's head: its number of arguments, their names,
+and where the method stands. Nothing is assumed of the bodies: they may loop, throw, print and call each other.
+
+| Name | Says |
+|---|---|
+| `updated-s_step` (`Updates`) | A statement does the same under both versions, or it enters a changed body, and then it enters that body under both, with the same arguments and the same process. |
+| `updated-move`, `unmet-moves`, `first-met` | The same of a move of the machine, of any number of them, and of the first time that a changed body is entered. |
+| `unmet` (`Replaced`) | **A run that enters no changed body ends the same under both**: the answer or error, the machine and the binding's state, through any binding. |
+| `replaced` | **Where a run enters changed bodies, it is enough that each such call comes out alike** (`Mends`): then the whole runs end the same. |
+| `mends-silent` | Two intervals with one end, one for each body, show that a call comes out alike. |
+| `join`, `split`, `same-road`, `rounds` (`Intervals`) | Intervals of the machine's moves: joined, split at any count, compared, and repeated by a loop. |
+
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
 The order-only binding can't tell a run's versions from the run's versions renamed:
