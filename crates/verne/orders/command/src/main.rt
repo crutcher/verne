@@ -4,12 +4,13 @@
 mod ends;
 mod lines;
 mod setup;
+mod state;
 mod story;
 mod table;
 #[cfg(test)]
 mod tests;
 
-use ends::{add, end_of, put_order, replay, said, switches, End};
+use ends::{add, end_of, put_more, put_order, replay, said, same_end, switches, End};
 use orders::search::search;
 use setup::{num, prepare, text, Job};
 use std::ffi::RefOsStr;
@@ -89,11 +90,10 @@ fn outcome(src: &[u8], most: usize) -> Result<(Vec<u8>, u8), Vec<u8>> {
 }
 
 fn put_ends(out: &mut Vec<u8>, job: &Job, ends: &[End]) {
-    let mut i: u64 = 0;
-    for e in ends {
-        i += 1;
+    for i in 0..ends.len() {
+        let e = &ends[i];
         text(out, b"  ");
-        num(out, i);
+        num(out, i as u64 + 1);
         text(out, if e.bad { b". WRONG: " } else { b". " });
         text(out, &e.says);
         text(out, b"\n     by ");
@@ -101,6 +101,7 @@ fn put_ends(out: &mut Vec<u8>, job: &Job, ends: &[End]) {
         text(out, if e.orders == 1 { b" of them: " } else { b" of them, such as " });
         put_order(out, job, &e.order);
         text(out, b"\n");
+        put_more(out, ends, i);
     }
 }
 
@@ -115,7 +116,7 @@ fn any_bad(ends: &[End]) -> bool {
 
 /// The search of the proved crate.
 fn proved(out: &mut Vec<u8>, job: &Job, most: usize) -> Option<Vec<End>> {
-    text(out, b"Search (proved: if it finishes, it misses no end)\n");
+    text(out, b"Search (proved from the start state on: if it finishes, it misses no end)\n");
     let Some(found) = search(&job.tasks(), most) else {
         text(out, b"  gave up after ");
         num(out, most as u64);
@@ -124,8 +125,8 @@ fn proved(out: &mut Vec<u8>, job: &Job, most: usize) -> Option<Vec<End>> {
     };
     let mut ends: Vec<End> = Vec::new();
     for order in &found.orders {
-        let (says, bad) = said(job, &replay(job, order, false));
-        add(&mut ends, says, bad, order);
+        let end = said(job, &replay(job, order, false));
+        let _ = add(&mut ends, end, order);
     }
     text(out, b"  ");
     num(out, found.orders.len() as u64);
@@ -134,7 +135,7 @@ fn proved(out: &mut Vec<u8>, job: &Job, most: usize) -> Option<Vec<End>> {
     text(out, b" turns, ");
     num(out, ends.len() as u64);
     text(out, if ends.len() == 1 { b" end" } else { b" ends" });
-    text(out, if found.calm { b"\n" } else { b"; a definition changes on the way\n" });
+    text(out, if found.calm { b"\n" } else { b"; a turn came that isn't known to leave definitions alone\n" });
     put_ends(out, job, &ends);
     Some(ends)
 }
@@ -146,7 +147,7 @@ fn same_ends(a: &[End], b: &[End]) -> bool {
     for x in a {
         let mut there = false;
         for y in b {
-            there = there || x.says == y.says;
+            there = there || same_end(x, y) && x.states.len() == y.states.len();
         }
         if !there {
             return false;
@@ -184,7 +185,11 @@ fn report(job: &Job, src: &[u8], lines: &lines::Lines, most: usize) -> (Vec<u8>,
     match &table.cut {
         Cut::No => {}
         Cut::Full => text(&mut out, b", and more that weren't tried"),
-        Cut::Defines => text(&mut out, b", and then a turn made a type or a definition, which this part can't follow"),
+        Cut::Unkept(what) => {
+            text(&mut out, b", and then a turn changed ");
+            text(&mut out, what);
+            text(&mut out, b", which this part doesn't keep");
+        }
     }
     let mut ends: Vec<End> = Vec::new();
     let mut goals: Vec<Vec<usize>> = Vec::new();
@@ -192,12 +197,9 @@ fn report(job: &Job, src: &[u8], lines: &lines::Lines, most: usize) -> (Vec<u8>,
         if !table.over(i) {
             continue;
         }
-        let (says, bad) = end_of(job, &table.standing(i), &table.process(job, i));
-        let mut at = 0;
-        while at < ends.len() && ends[at].says != says {
-            at += 1;
-        }
-        if add(&mut ends, says, bad, &Vec::new()) {
+        let end = end_of(job, &table.standing(i), &table.process(job, i));
+        let at = add(&mut ends, end, &Vec::new());
+        if at == goals.len() {
             goals.push(Vec::new());
         }
         goals[at].push(i);
@@ -212,10 +214,13 @@ fn report(job: &Job, src: &[u8], lines: &lines::Lines, most: usize) -> (Vec<u8>,
         text(&mut out, b" positions from which no order comes to an end");
     }
     text(&mut out, b"\n");
-    for e in &ends {
-        text(&mut out, if e.bad { b"  WRONG: " } else { b"  " });
-        text(&mut out, &e.says);
+    for i in 0..ends.len() {
+        text(&mut out, b"  ");
+        num(&mut out, i as u64 + 1);
+        text(&mut out, if ends[i].bad { b". WRONG: " } else { b". " });
+        text(&mut out, &ends[i].says);
         text(&mut out, b"\n");
+        put_more(&mut out, &ends, i);
     }
     if let Some(known) = &first {
         if table.whole() && !same_ends(known, &ends) {
@@ -230,9 +235,9 @@ fn report(job: &Job, src: &[u8], lines: &lines::Lines, most: usize) -> (Vec<u8>,
         }
         bad = true;
         if let Some((n, order)) = table.order_to(&dist, &goals[at]) {
-            let (says, _) = said(job, &replay(job, &order, true));
-            if says == ends[at].says && switches(&order) == n {
-                put_story(&mut out, job, src, lines, &says, &order, n, if table.whole() { FEWEST } else { SHORT });
+            let end = said(job, &replay(job, &order, true));
+            if same_end(&end, &ends[at]) && switches(&order) == n {
+                put_story(&mut out, job, src, lines, &end.says, &order, n, if table.whole() { FEWEST } else { SHORT });
             } else {
                 text(&mut out, b"  Run again, this order ends in another way; that is a mistake of this program.\n");
             }
@@ -252,7 +257,7 @@ fn report(job: &Job, src: &[u8], lines: &lines::Lines, most: usize) -> (Vec<u8>,
                 bad = true;
                 let mut there = false;
                 for x in &ends {
-                    there = there || x.says == e.says;
+                    there = there || same_end(x, e);
                 }
                 if !there {
                     put_story(&mut out, job, src, lines, &e.says, &e.order, switches(&e.order), SHORT);

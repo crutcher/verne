@@ -1,17 +1,32 @@
 //! How an order ends, as text, and the ends of the proved search.
 
 use crate::setup::{num, put_run, text, Job};
+use crate::state::{copy_run, same_final, same_run, Shared};
 use crate::table::refuel;
-use eval::process::{Event, Process};
+use eval::eval_ir::Run;
+use eval::process::{Cell, Event, Process, Stream};
 use orders::search::Place;
 use orders::tasks::Tasks;
 use orders::turns::Standing;
 
-/// An end: what it says, whether it's a mistake, and how many orders end so.
-#[derive(Clone, Drop)]
+/// How each task ended, and what they left.
+#[derive(Drop)]
+pub struct Final {
+    gave: Vec<Option<Run>>,
+    shared: Shared,
+}
+
+/// An end: what it says, whether it's a mistake, and how many orders end so. Two orders end the same if each task gives or
+/// throws the same, if the same was printed on the same streams, and if `check()` gives the same. What else the globals
+/// hold then is no other end, but it's counted, in `states`.
+#[derive(Drop)]
 pub struct End {
     pub says: Vec<u8>,
     pub bad: bool,
+    check: Option<Run>,
+    /// The heap after `check()`.
+    after: Vec<Cell>,
+    pub states: Vec<Final>,
     pub orders: usize,
     pub order: Vec<usize>,
 }
@@ -38,14 +53,50 @@ fn put_quoted(out: &mut Vec<u8>, t: &[u8]) {
     for &b in t {
         if b == 10 {
             text(out, b"\\n");
+        } else if b == 92 || b == 96 {
+            out.push(92);
+            out.push(b);
         } else {
             out.push(b);
         }
     }
 }
 
-/// What a position says where every task is over.
-pub fn end_of(job: &Job, now: &[&Standing], p: &Process) -> (Vec<u8>, bool) {
+/// What was printed, and on which stream.
+fn put_events(out: &mut Vec<u8>, events: &[Event]) {
+    // The stream whose text is being written.
+    let mut on: Option<Stream> = None;
+    for e in events {
+        let now = match e {
+            Event::Write(s, _) => Some(*s),
+            _ => None,
+        };
+        if on != now || now.is_none() {
+            if on.is_some() {
+                text(out, b"`");
+            }
+            match e {
+                Event::Write(Stream::Stdout, _) => text(out, b"; printed `"),
+                Event::Write(Stream::Stderr, _) => text(out, b"; printed to stderr `"),
+                Event::Uncaught(e) => {
+                    text(out, b"; reported ");
+                    cli::render_uncaught(e, out);
+                }
+                Event::Log(_) => text(out, b"; warned"),
+            }
+        }
+        if let Event::Write(_, t) = e {
+            put_quoted(out, t);
+        }
+        on = now;
+    }
+    if on.is_some() {
+        text(out, b"`");
+    }
+}
+
+/// The end where every task is over.
+pub fn end_of(job: &Job, now: &[&Standing], p: &Process) -> End {
     let mut out: Vec<u8> = Vec::new();
     let mut bad = false;
     for k in 0..now.len() {
@@ -68,26 +119,41 @@ pub fn end_of(job: &Job, now: &[&Standing], p: &Process) -> (Vec<u8>, bool) {
             }
         }
     }
-    let mut first = true;
-    for e in &p.trace {
-        if let Event::Write(_, t) = e {
-            if first {
-                text(&mut out, b"; printed `");
-                first = false;
-            }
-            put_quoted(&mut out, t);
-        }
-    }
-    if !first {
-        text(&mut out, b"`");
-    }
-    if job.checked {
-        let (t, wrong) = job.check(p);
+    put_events(&mut out, &p.trace);
+    let mut check: Option<Run> = None;
+    let mut after: Vec<Cell> = Vec::new();
+    if let Some(c) = &job.check {
+        let (t, wrong, r, heap) = job.check(c, p);
         text(&mut out, b"; check() ");
         out.extend_from_slice(&t);
         bad = bad || wrong;
+        check = r;
+        after = heap;
     }
-    (out, bad)
+    let mut gave: Vec<Option<Run>> = Vec::new();
+    for s in now {
+        gave.push(match s {
+            Standing::Over(r, _, _) => Some(copy_run(r)),
+            Standing::Waits(_) => None,
+        });
+    }
+    let mut states: Vec<Final> = Vec::new();
+    states.push(Final { gave, shared: Shared::of(p, 0) });
+    End { says: out, bad, check, after, states, orders: 1, order: Vec::new() }
+}
+
+/// Whether two ends are the same one.
+pub fn same_end(a: &End, b: &End) -> bool {
+    if a.says != b.says {
+        return false;
+    }
+    let checks = match (&a.check, &b.check) {
+        (Some(x), Some(y)) => same_run(x, &a.after, y, &b.after),
+        (None, None) => true,
+        _ => false,
+    };
+    let (x, y) = (&a.states[0], &b.states[0]);
+    checks && same_final(&x.gave, &x.shared, &y.gave, &y.shared, false)
 }
 
 /// Lets the tasks take their turns as `order` says; with `full`, fuel is set back after each.
@@ -102,7 +168,7 @@ pub fn replay<'a>(job: &'a Job, order: &[usize], full: bool) -> Tasks<'a> {
     t
 }
 
-pub fn said(job: &Job, t: &Tasks<'_>) -> (Vec<u8>, bool) {
+pub fn said(job: &Job, t: &Tasks<'_>) -> End {
     let mut now: Vec<&Standing> = Vec::new();
     for s in &t.now {
         now.push(s);
@@ -110,19 +176,49 @@ pub fn said(job: &Job, t: &Tasks<'_>) -> (Vec<u8>, bool) {
     end_of(job, &now, &t.process)
 }
 
-/// Adds an end to those that there are, with the order of the fewest switches; true if it's a new one.
-pub fn add(ends: &mut Vec<End>, says: Vec<u8>, bad: bool, order: &[usize]) -> bool {
+/// Adds an end to those that there are, with the order of the fewest switches, and gives its place.
+pub fn add(ends: &mut Vec<End>, new: End, order: &[usize]) -> usize {
+    let mut new = new;
+    let mut at = 0;
     for e in ends.iter_mut() {
-        if e.says == says {
+        if same_end(e, &new) {
             e.orders += 1;
             if switches(order) < switches(&e.order) {
                 e.order = order.to_vec();
             }
-            return false;
+            while let Some(s) = new.states.pop() {
+                let mut there = false;
+                for t in &e.states {
+                    there = there || same_final(&t.gave, &t.shared, &s.gave, &s.shared, true);
+                }
+                if !there {
+                    e.states.push(s);
+                }
+            }
+            return at;
+        }
+        at += 1;
+    }
+    new.order = order.to_vec();
+    ends.push(new);
+    at
+}
+
+/// Says which earlier end reads like this one, and in how many states it leaves the globals, if more than one.
+pub fn put_more(out: &mut Vec<u8>, ends: &[End], at: usize) {
+    for i in 0..at {
+        if ends[i].says == ends[at].says {
+            text(out, b"     (it reads like end ");
+            num(out, i as u64 + 1);
+            text(out, b", but a value in it is another one)\n");
+            break;
         }
     }
-    ends.push(End { says, bad, orders: 1, order: order.to_vec() });
-    true
+    if ends[at].states.len() > 1 {
+        text(out, b"     (one end, but ");
+        num(out, ends[at].states.len() as u64);
+        text(out, b" states: what the globals hold then isn't always the same)\n");
+    }
 }
 
 /// `add#1 33, add#2 33`.

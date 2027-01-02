@@ -1,0 +1,278 @@
+//! What tasks share, and which part of it a turn may change: each field of a `Process` is kept here, or a turn that
+//! changes it is refused (`unkept`). `README.md` has the table.
+
+use base::values::{Outcome, Value};
+use eval::eval_ir::Run;
+use eval::process::{kind_of, BindingKind, Cell, Event, Global, Process, Space, UserModule};
+
+/// What the tasks share and a turn may change.
+#[derive(Clone, Drop)]
+pub struct Shared {
+    pub heap: Vec<Cell>,
+    pub globals: Vec<Global>,
+    pub modules: Vec<UserModule>,
+    pub trace: Vec<Event>,
+    pub next: usize,
+}
+
+impl Shared {
+    pub fn of(p: &Process, next: usize) -> Shared {
+        Shared { heap: p.store.heap.clone(), globals: p.store.globals.clone(), modules: p.store.modules.clone(), trace: p.trace.clone(), next }
+    }
+
+    /// Puts it into `p`, and gives the next object's number.
+    pub fn put(self, p: &mut Process) -> usize {
+        let Shared { heap, globals, modules, trace, next } = self;
+        p.store.heap = heap;
+        p.store.globals = globals;
+        p.store.modules = modules;
+        p.trace = trace;
+        next
+    }
+}
+
+/// Whether the definitions are the same, but for types made.
+pub fn same_definitions(a: &Process, b: &Process) -> bool {
+    let (x, y) = (&a.store.defs, &b.store.defs);
+    a.store.version == b.store.version && x.table.len() == y.table.len() && x.names.len() == y.names.len() && x.wrappers.len() == y.wrappers.len()
+        && x.consts.len() == y.consts.len() && a.store.base_globals.len() == b.store.base_globals.len() && same_modules(&a.store.modules, &b.store.modules)
+}
+
+fn same_types(a: &Process, b: &Process) -> bool {
+    let (x, y) = (&a.store.defs, &b.store.defs);
+    x.store.len() == y.store.len() && x.decls.len() == y.decls.len() && x.g.len() == y.g.len() && x.tvars.len() == y.tvars.len()
+}
+
+fn same_space(a: &Space, b: &Space) -> bool {
+    if a.users != b.users || a.publics.len() != b.publics.len() {
+        return false;
+    }
+    for i in 0..a.publics.len() {
+        if a.publics[i].0 != b.publics[i].0 || a.publics[i].1 != b.publics[i].1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the modules are the same, but for what their globals hold.
+fn same_modules(a: &[UserModule], b: &[UserModule]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let (x, y) = (&a[i], &b[i]);
+        if x.parent != y.parent || x.bare != y.bare || x.full != y.full || x.globals.len() != y.globals.len() || !same_space(&x.space, &y.space) {
+            return false;
+        }
+    }
+    true
+}
+
+/// What differs between two processes that `Shared` doesn't keep, if anything. A change inside a definition comes with a
+/// new version or a longer list.
+pub fn unkept(a: &Process, b: &Process) -> Option<&'static [u8]> {
+    if !same_definitions(a, b) {
+        return Some(b"a definition");
+    }
+    if !same_types(a, b) {
+        return Some(b"the types that there are");
+    }
+    let (x, y) = (&a.store, &b.store);
+    let kept = x.seals.len() == y.seals.len() && x.naming.counter == y.naming.counter && x.naming.reserved.len() == y.naming.reserved.len()
+        && same_space(&x.space, &y.space) && x.bodies.is_some() == y.bodies.is_some() && a.current == b.current;
+    if kept { None } else { Some(b"the names or the module that the file's top level works in") }
+}
+
+fn same_cells(a: &[Global], b: &[Global]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].cell != b[i].cell {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether two shared parts are the same, each object's number too.
+pub fn same_shared(a: &Shared, b: &Shared) -> bool {
+    if a.next != b.next || a.trace != b.trace || a.heap.len() != b.heap.len() || a.modules.len() != b.modules.len() || !same_cells(&a.globals, &b.globals) {
+        return false;
+    }
+    for i in 0..a.heap.len() {
+        if a.heap[i].decl != b.heap[i].decl || a.heap[i].name != b.heap[i].name || a.heap[i].fields != b.heap[i].fields {
+            return false;
+        }
+    }
+    for i in 0..a.modules.len() {
+        if !same_cells(&a.modules[i].globals, &b.modules[i].globals) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Two heaps side by side: which object of one stands for which of the other. Two runs that make the same objects in
+/// another order number them differently, and that is no difference.
+#[derive(Drop)]
+struct Pairs<'a> {
+    a: &'a [Cell],
+    b: &'a [Cell],
+    to: Vec<Option<usize>>,
+    from: Vec<Option<usize>>,
+    todo: Vec<(usize, usize)>,
+}
+
+/// What a global holds, if it has a value of its own.
+fn held(g: &Global) -> Option<Value> {
+    match kind_of(g) {
+        BindingKind::Constant(v) => Some(v),
+        BindingKind::Typed(_, v) => v,
+        _ => None,
+    }
+}
+
+fn nones(n: usize) -> Vec<Option<usize>> {
+    let mut out: Vec<Option<usize>> = Vec::new();
+    for _ in 0..n {
+        out.push(None);
+    }
+    out
+}
+
+impl<'a> Pairs<'a> {
+    fn of(a: &'a [Cell], b: &'a [Cell]) -> Pairs<'a> {
+        Pairs { a, b, to: nones(a.len()), from: nones(b.len()), todo: Vec::new() }
+    }
+
+    fn objects(&mut self, i: usize, j: usize) -> bool {
+        if i >= self.to.len() || j >= self.from.len() {
+            return false;
+        }
+        match (self.to[i], self.from[j]) {
+            (None, None) => {
+                self.to[i] = Some(j);
+                self.from[j] = Some(i);
+                self.todo.push((i, j));
+                true
+            }
+            (Some(k), _) => k == j,
+            _ => false,
+        }
+    }
+
+    fn values(&mut self, xs: &[Value], ys: &[Value]) -> bool {
+        if xs.len() != ys.len() {
+            return false;
+        }
+        for i in 0..xs.len() {
+            if !self.value(&xs[i], &ys[i]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn value(&mut self, x: &Value, y: &Value) -> bool {
+        match (x, y) {
+            (Value::Ref(d, i, _), Value::Ref(e, j, _)) => *d == *e && self.objects(*i as usize, *j as usize),
+            (Value::Tuple(xs), Value::Tuple(ys)) => self.values(xs, ys),
+            (Value::Instance(d, _, v), Value::Instance(e, _, w)) => *d == *e && self.value(v, w),
+            (Value::Ptr(d, m, p), Value::Ptr(e, n, q)) => match (p.0, q.0) {
+                (Some(i), Some(j)) => *d == *e && *m == *n && self.objects(i as usize, j as usize),
+                _ => x == y,
+            },
+            (Value::Undef, Value::Undef) => true,
+            _ => x == y,
+        }
+    }
+
+    /// Whether these globals, constants too, hold the same.
+    fn globals(&mut self, a: &[Global], b: &[Global]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            let same = match (held(&a[i]), held(&b[i])) {
+                (Some(v), Some(w)) => self.value(&v, &w),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same || a[i].name != b[i].name {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run(&mut self, x: &Run, y: &Run) -> bool {
+        match (x, y) {
+            (Run::Finished(Outcome::Ok(v)), Run::Finished(Outcome::Ok(w))) => self.value(v, w),
+            _ => x == y,
+        }
+    }
+
+    fn runs(&mut self, a: &[Option<Run>], b: &[Option<Run>]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for k in 0..a.len() {
+            let same = match (&a[k], &b[k]) {
+                (Some(x), Some(y)) => self.run(x, y),
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the objects paired so far hold the same, and those that they lead to.
+    fn finish(&mut self) -> bool {
+        let (a, b) = (self.a, self.b);
+        while let Some((i, j)) = self.todo.pop() {
+            if a[i].decl != b[j].decl || !self.values(&a[i].fields, &b[j].fields) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A copy of how a run ended.
+pub fn copy_run(r: &Run) -> Run {
+    match r {
+        Run::Finished(Outcome::Ok(v)) => Run::returned(v.clone()),
+        Run::Finished(Outcome::Thrown(e)) => Run::threw(e.clone()),
+        Run::OutOfFuel => Run::OutOfFuel,
+    }
+}
+
+/// Whether two runs that left these heaps gave the same.
+pub fn same_run(x: &Run, a: &[Cell], y: &Run, b: &[Cell]) -> bool {
+    let mut p = Pairs::of(a, b);
+    p.run(x, y) && p.finish()
+}
+
+/// Whether the tasks gave the same in two ends; with `all`, whether the globals, in Main and in each module, hold the same
+/// too.
+pub fn same_final(a: &[Option<Run>], s: &Shared, b: &[Option<Run>], t: &Shared, all: bool) -> bool {
+    let mut p = Pairs::of(&s.heap, &t.heap);
+    if !p.runs(a, b) {
+        return false;
+    }
+    if all {
+        if s.modules.len() != t.modules.len() || !p.globals(&s.globals, &t.globals) {
+            return false;
+        }
+        for i in 0..s.modules.len() {
+            if !p.globals(&s.modules[i].globals, &t.modules[i].globals) {
+                return false;
+            }
+        }
+    }
+    p.finish()
+}

@@ -7,7 +7,7 @@ shows the order that brings out a mistake (#4600).
 
 **These aren't Julia's `Task`s.** Verne has none yet. A task here is a run of the evaluator's machine, several of them share
 one process (its heap, definitions and output), and one turn is one turn of that machine. When a task may go is a gate in the
-theorem; here every gate is open.
+theorem; here every gate is open. A call to the outside is refused, so a task that makes one ends with an error.
 
 **Use it when** you have small tasks over Verne's machine, or another system with a `search::Place`, and want each way that
 they can end.

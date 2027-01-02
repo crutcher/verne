@@ -2,9 +2,10 @@
 
 use base::values::{Exception, Outcome, Value};
 use eval::code::Code;
-use eval::eval_ir::{entry, room, s_listen, start_state, Machine, Root, Run, State};
-use eval::process::{kind_of, BindingKind, Process};
-use ir::{Module, Operand, Stmt};
+use crate::state::same_definitions;
+use eval::eval_ir::{entry, room, s_listen, start_state, take_events, Machine, Root, Run, State};
+use eval::process::{kind_of, BindingKind, Cell, Process};
+use ir::{Operand, Stmt};
 use lower::parse_top;
 use lower::run::{run_program_from_by, Ended};
 use orders::tasks::Tasks;
@@ -25,7 +26,8 @@ pub struct Job {
     pub bodies: Option<Vec<Code>>,
     pub process: Process,
     pub first: Vec<Parked>,
-    pub checked: bool,
+    /// `check()`'s code, if there is one.
+    pub check: Option<Code>,
 }
 
 pub fn text(out: &mut Vec<u8>, t: &[u8]) {
@@ -69,10 +71,10 @@ pub fn defined(base: &Process, src: &[u8]) -> Result<Process, Vec<u8>> {
     }
 }
 
-/// `f()` as code of its own.
-fn call_of(f: &[u8]) -> Code {
+/// `f()` as code of its own, for the function's value: its name needn't be one of Main's.
+fn call_of(f: &Value) -> Code {
     let mut ops = Vec::new();
-    ops.push(Operand::Global(Module::Main, f.to_vec()));
+    ops.push(Operand::Literal(f.clone()));
     let mut out = Vec::new();
     out.push(XStmt::Julia(Stmt::Call(ops)));
     out.push(XStmt::Julia(Stmt::Ret(Operand::Ssa(1))));
@@ -99,8 +101,8 @@ fn global(p: &Process, name: &[u8]) -> Option<Value> {
     None
 }
 
-/// The names of the functions in `tasks`.
-fn named(p: &Process) -> Option<Vec<Vec<u8>>> {
+/// The functions in `tasks`, and their names.
+fn named(p: &Process) -> Option<(Vec<Value>, Vec<Vec<u8>>)> {
     let Some(Value::Tuple(vs)) = global(p, b"tasks") else {
         return None
     };
@@ -114,13 +116,22 @@ fn named(p: &Process) -> Option<Vec<Vec<u8>>> {
     if names.len() == 0 {
         return None;
     }
-    Some(names)
+    Some((vs, names))
 }
 
-/// Runs `c` alone on `q`, and gives the process back.
+/// Runs `c` alone on `q`, and gives the process back. What it prints is dropped, and it goes on after it.
 fn alone(c: &Code, bodies: &Option<Vec<Code>>, q: Process) -> (Option<Run>, Process) {
+    let mut q = q;
+    q.trace = Vec::new();
     let mut s = start_state(FUEL, entry(c, q));
-    let r = s_listen(ALONE, room(), c, bodies, &mut s);
+    let mut r: Option<Run> = None;
+    loop {
+        // It stops at an end, at an event, or when the turns are used up; each turn takes some fuel, so this comes to an end.
+        r = s_listen(ALONE, room(), c, bodies, &mut s);
+        if r.is_some() || take_events(&mut s).len() == 0 {
+            break;
+        }
+    }
     let State { m, .. } = s;
     let Machine { process, .. } = m;
     (r, process)
@@ -128,38 +139,36 @@ fn alone(c: &Code, bodies: &Option<Vec<Code>>, q: Process) -> (Option<Run>, Proc
 
 pub fn prepare(base: &Process, src: &[u8]) -> Result<Job, Vec<u8>> {
     let p = defined(base, src)?;
-    let Some(names) = named(&p) else {
+    let Some((functions, names)) = named(&p) else {
         let mut why: Vec<u8> = Vec::new();
         text(&mut why, b"`tasks` isn't a tuple of functions: write, say, `const tasks = (f, g)`");
         return Err(why);
     };
-    let checked = match global(&p, b"check") {
-        Some(Value::Function(_, _)) => true,
-        _ => false,
+    let check = match global(&p, b"check") {
+        Some(Value::Function(d, n)) => Some(call_of(&Value::Function(d, n))),
+        _ => None,
     };
     let mut own: Vec<Code> = Vec::new();
-    for n in &names {
-        own.push(call_of(n));
+    for f in &functions {
+        own.push(call_of(f));
     }
     let (bodies, mut q) = taken(&p);
-    let heap = q.store.heap.clone();
-    let globals = q.store.globals.clone();
-    // Each task runs once alone, so that the types it makes and the methods it finds are there before the search. What it
-    // wrote is undone.
-    for c in &own {
-        let (_, after) = alone(c, &bodies, q);
-        q = after;
-        q.store.heap = heap.clone();
-        q.store.globals = globals.clone();
-    }
     q.trace = Vec::new();
+    // Each task runs once alone, on a copy, and only the types that it made are taken from that run: then making them isn't
+    // a turn that could matter. Of a run that defined something nothing is taken.
+    for c in &own {
+        let (_, after) = alone(c, &bodies, q.clone());
+        if same_definitions(&q, &after) {
+            q.store.defs = after.store.defs;
+        }
+    }
     let mut first: Vec<Parked> = Vec::new();
     for c in &own {
         let State { code, pc, fuel, m, callers, pending } = start_state(FUEL, entry(c, q.clone()));
         let Machine { frame, flight, .. } = m;
         first.push(Parked { code, pc, fuel, frame, flight, callers, pending });
     }
-    Ok(Job { names, own, bodies, process: q, first, checked })
+    Ok(Job { names, own, bodies, process: q, first, check })
 }
 
 impl Job {
@@ -172,10 +181,10 @@ impl Job {
         Tasks { own: &self.own, bodies: &self.bodies, now, process: self.process.clone(), next: self.process.store.heap.len() }
     }
 
-    /// What `check()` gives over a process, and whether it's a mistake: `false` or an error.
-    pub fn check(&self, p: &Process) -> (Vec<u8>, bool) {
+    /// What `check()` gives over a process, whether it's a mistake, which is `false` or an error, how it ended, and its heap.
+    pub fn check(&self, c: &Code, p: &Process) -> (Vec<u8>, bool, Option<Run>, Vec<Cell>) {
         let mut out: Vec<u8> = Vec::new();
-        let (r, _) = alone(&call_of(b"check"), &self.bodies, p.clone());
+        let (r, after) = alone(c, &self.bodies, p.clone());
         let bad = match &r {
             Some(Run::Finished(Outcome::Ok(Value::Bool(false)))) => true,
             Some(Run::Finished(Outcome::Ok(_))) => false,
@@ -185,7 +194,7 @@ impl Job {
             Some(r) => put_run(&mut out, r),
             None => text(&mut out, b"goes on"),
         }
-        (out, bad)
+        (out, bad, r, after.store.heap)
     }
 }
 

@@ -4,21 +4,13 @@
 //! was there, and the tasks are taken to have enough.
 
 use crate::setup::{Job, FUEL};
+use crate::state::{same_shared, unkept, Shared};
 use base::values::Value;
 use eval::eval_ir::{Dest, Frame};
-use eval::process::{Cell, Event, Global, Process};
+use eval::process::{Global, Process};
 use orders::turns::{turn, Parked, Standing};
 
 const ROWS: usize = 262144;
-
-/// What the tasks share and a turn may change; a turn that changes more ends the search.
-#[derive(Clone, Drop)]
-struct Shared {
-    heap: Vec<Cell>,
-    globals: Vec<Global>,
-    trace: Vec<Event>,
-    next: usize,
-}
 
 #[derive(Drop)]
 struct At {
@@ -34,8 +26,8 @@ pub enum Cut {
     No,
     /// More than the limit.
     Full,
-    /// A turn made a type or a definition, which the positions don't keep.
-    Defines,
+    /// A turn changed this, which the positions don't keep.
+    Unkept(&'static [u8]),
 }
 
 #[derive(Drop)]
@@ -97,6 +89,16 @@ fn mix_standing(s: &Standing) -> u64 {
     }
 }
 
+fn mix_cells(h: u64, gs: &[Global]) -> u64 {
+    let mut h = h;
+    for g in gs {
+        if let Some(v) = &g.cell {
+            h = mix_value(h, v);
+        }
+    }
+    h
+}
+
 fn mix_shared(s: &Shared) -> u64 {
     let mut h: u64 = mix(0xcbf29ce484222325, s.trace.len() as u64);
     for c in &s.heap {
@@ -104,10 +106,9 @@ fn mix_shared(s: &Shared) -> u64 {
             h = mix_value(h, v);
         }
     }
-    for g in &s.globals {
-        if let Some(v) = &g.cell {
-            h = mix_value(h, v);
-        }
+    h = mix_cells(h, &s.globals);
+    for m in &s.modules {
+        h = mix_cells(h, &m.globals);
     }
     h
 }
@@ -144,32 +145,9 @@ fn same_standing(a: &Standing, b: &Standing) -> bool {
             }
             same_frame(&a.frame, &b.frame)
         }
-        (Standing::Over(r, _, _), Standing::Over(q, _, _)) => {
-            let mut x: Vec<u8> = Vec::new();
-            let mut y: Vec<u8> = Vec::new();
-            crate::setup::put_run(&mut x, r);
-            crate::setup::put_run(&mut y, q);
-            x == y
-        }
+        (Standing::Over(r, _, _), Standing::Over(q, _, _)) => r == q,
         _ => false,
     }
-}
-
-fn same_shared(a: &Shared, b: &Shared) -> bool {
-    if a.next != b.next || a.trace != b.trace || a.heap.len() != b.heap.len() || a.globals.len() != b.globals.len() {
-        return false;
-    }
-    for i in 0..a.heap.len() {
-        if a.heap[i].decl != b.heap[i].decl || a.heap[i].name != b.heap[i].name || a.heap[i].fields != b.heap[i].fields {
-            return false;
-        }
-    }
-    for i in 0..a.globals.len() {
-        if a.globals[i].name != b.globals[i].name || a.globals[i].cell != b.globals[i].cell {
-            return false;
-        }
-    }
-    true
 }
 
 fn rows() -> Vec<Vec<usize>> {
@@ -244,15 +222,12 @@ impl Table {
             standing: Vec::new(), standing_rows: rows(), shared: Vec::new(), shared_rows: rows(), at: Vec::new(), at_rows: rows(), done: Vec::new(), cut: Cut::No,
         };
         let mut work = job.process.clone();
-        let version = work.store.version;
-        let types = work.store.defs.store.len();
-        let open = work.store.defs.g.len();
         let mut tasks: Vec<usize> = Vec::new();
         for t in &job.first {
             tasks.push(all.keep_standing(Standing::Waits(t.clone())));
             all.done.push(Vec::new());
         }
-        let shared = all.keep_shared(Shared { heap: work.store.heap.clone(), globals: work.store.globals.clone(), trace: Vec::new(), next: work.store.heap.len() });
+        let shared = all.keep_shared(Shared::of(&work, work.store.heap.len()));
         all.keep(tasks, shared);
         let mut i: usize = 0;
         while i < all.at.len() {
@@ -279,20 +254,17 @@ impl Table {
                 let (a, b) = match known {
                     Some(x) => x,
                     None => {
-                        let was = all.shared[sh].clone();
-                        work.store.heap = was.heap;
-                        work.store.globals = was.globals;
-                        work.trace = was.trace;
-                        let r = turn(&job.own[k], &job.bodies, t, work, was.next);
+                        let object = all.shared[sh].clone().put(&mut work);
+                        let r = turn(&job.own[k], &job.bodies, t, work, object);
                         work = r.process;
-                        if work.store.version != version || work.store.defs.store.len() != types || work.store.defs.g.len() != open || work.store.modules.len() != job.process.store.modules.len() {
-                            all.cut = Cut::Defines;
+                        if let Some(what) = unkept(&job.process, &work) {
+                            all.cut = Cut::Unkept(what);
                             return all;
                         }
                         let mut left = r.left;
                         refuel(&mut left);
                         let a = all.keep_standing(left);
-                        let b = all.keep_shared(Shared { heap: work.store.heap.clone(), globals: work.store.globals.clone(), trace: work.trace.clone(), next: r.next });
+                        let b = all.keep_shared(Shared::of(&work, r.next));
                         all.done[k][st].push((sh, a, b));
                         (a, b)
                     }
@@ -329,11 +301,8 @@ impl Table {
 
     /// The process at a position.
     pub fn process(&self, job: &Job, i: usize) -> Process {
-        let was = self.shared[self.at[i].shared].clone();
         let mut p = job.process.clone();
-        p.store.heap = was.heap;
-        p.store.globals = was.globals;
-        p.trace = was.trace;
+        let _ = self.shared[self.at[i].shared].clone().put(&mut p);
         p
     }
 
