@@ -3419,6 +3419,16 @@ fn bases_in(ss: &[Seal], ds: &[Decl], vs: &[Value]) -> bool
     false
 }
 
+/// Whether two tuples are compared by `isequal` alone, not by the order (`spec.same_only`, #4638).
+fn same_only(vs: &[Value]) -> bool
+    ensures { result ≡ spec.same_only vs.now }
+{
+    match vs {
+        [Value::Tuple(xs), Value::Tuple(ys)] => !(builtins::simple_order(&vs[0]) & builtins::simple_order(&vs[1])),
+        _ => false,
+    }
+}
+
 /// `==` or `isequal` on such an argument where its element comparisons may reach a program's method
 /// (`spec.eq_inside`, #2992), or Base's source's on its own types (#3194): the builtin compares the
 /// elements by its own. Refused.
@@ -3428,7 +3438,10 @@ pub(crate) fn eq_inside(ss: &[Seal], d: &Defs, n: &[u8], vs: &[Value]) -> bool
     if !(same(n, b"==") | same(n, b"isequal") | same(n, b"<") | same(n, b"<=") | same(n, b"isless")) {
         return false;
     }
-    prog_inside(&d.decls, vs) && (eq_reach(ss, d, n) || bases_in(ss, &d.decls, vs))
+    if prog_inside(&d.decls, vs) && (eq_reach(ss, d, n) || bases_in(ss, &d.decls, vs)) {
+        return true;
+    }
+    same(n, b"isequal") && same_only(vs) && eq_reach(ss, d, n)
 }
 
 /// A builtin's call with the program's methods in mind (`spec.guarded`, #2064), and Base's source's
@@ -3537,6 +3550,41 @@ fn s_kw(vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     s_kw_found(&kf, vs, d, m, bodies)
 }
 
+/// The Tuples in place of two NamedTuples that `n` compares (`spec.pair_for`, #4424).
+fn pair_for(n: &[u8], vs: &[Value], m: &Machine) -> Option<Vec<Value>>
+    ensures { result ≡ spec.pair_for n.now vs.now m.now }
+{
+    if vs.len() != 2 {
+        return None;
+    }
+    let e = same(n, b"==") | same(n, b"isequal");
+    if !(e | same(n, b"<") | same(n, b"isless")) {
+        return None;
+    }
+    if !meets_base(n, vs, m) {
+        return None;
+    }
+    crate::named_tuples::paired(&store::defs_of(&m.process).decls, e, &vs[0], &vs[1])
+}
+
+/// A call of `n` that no method takes (`spec.missed`, #4424): `isless`'s `MethodError` where no unheld method may take
+/// the arguments, else the builtin's answer.
+fn missed(n: &[u8], dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    requires { dl ≡ spec.decl_of fv.now }
+    ensures { result ≡ (spec.missed bodies.now n.now fv.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.missed bodies.now n.now fv.now vs.now m.old).1 }
+{
+    if same(n, b"isless") && meets_base(n, vs, m) {
+        match s_apply(dl, fv, vs, m, bodies) {
+            SValued::Fail(Exception::MethodCandidates(_, _, _)) | SValued::Fail(Exception::Refused(1582)) => {
+                return SValued::Fail(Exception::MethodError(n.to_vec(), vs.to_vec()));
+            }
+            _ => {}
+        }
+    }
+    guarded(n, vs, m, bodies)
+}
+
 /// A call of Base's function `n` on values, with the program's methods (`spec.s_builtin`, #2064):
 /// `Core.kwcall`'s by `s_kw` (#1851), one no builtin holds by `s_base`, else the program's method where one
 /// applies, else the builtin.
@@ -3560,8 +3608,13 @@ fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>
         Value::Function(d, _) => *d,
         _ => 0,
     };
+    let pair = pair_for(n, vs, m);
+    let vs: &[Value] = match &pair {
+        Some(us) => us,
+        None => vs,
+    };
     match probe(&fv, vs, m) {
-        Some(Dispatched::NoMethod) => guarded(n, vs, m, bodies),
+        Some(Dispatched::NoMethod) => missed(n, dl, &fv, vs, m, bodies),
         Some(Dispatched::Runs(k)) => {
             // Base's own source's method only where it is rc1's choice (#2082).
             if base_entry(store::seals_of(&m.process), store::defs_of(&m.process), k) && !prelude_fits(n, vs, m) {
