@@ -4054,3 +4054,116 @@ fn refuses_broadcast_operators() -> u8
         Ok(())
     }).finish()
 }
+
+/// How many answers dispatch's leaf cache (#352) holds after the program `src`.
+fn held(base: &Process, src: &[u8]) -> Option<usize> {
+    match run(base, src)? {
+        (Run::Finished(Outcome::Ok(_)), p, _) => {
+            let mut n: usize = 0;
+            for s in &defs_of(&p).cache.slots {
+                if s.is_some() {
+                    n = n.saturating_add(1);
+                }
+            }
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
+/// How many of the calls that dispatch's cache holds after `src` have their static parameters beside them.
+fn solved(base: &Process, src: &[u8]) -> Option<usize> {
+    match run(base, src)? {
+        (Run::Finished(Outcome::Ok(_)), p, _) => {
+            let mut n: usize = 0;
+            for s in &defs_of(&p).cache.slots {
+                if let Some(h) = s {
+                    if h.params.is_some() {
+                        n = n.saturating_add(1);
+                    }
+                }
+            }
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
+/// A loop solves for the static parameters of its calls once: dispatch's cache holds them beside the methods
+/// (#4643), for each method with `where` that a round enters. `max(i, 0)` makes three such calls, one of them
+/// twice. Parameters that add a type are solved for twice, since adding it empties the cache.
+#[test]
+#[partial]
+fn a_loop_holds_its_calls_static_parameters() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = lower::base_source::base_process();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let calls: &[(&[u8], usize)] = &[
+            (b"max(i, 0)", 3), (b"promote(i, 2.0)", 4), (b"abs(i)", 1), (b"p(i, 2.0)", 1), (b"v(Vector{Int})", 1),
+            (b"u()", 1), (b"(p(i, 2), p(2.0, i))", 2), (b"h(i)", 0),
+        ];
+        for &(call, want) in calls {
+            let mut src = Vec::new();
+            src.extend_from_slice(b"h(x) = x\np(x::T, y::S) where {T, S} = S\nv(::Type{Vector{T}}) where T = T\nu(xs::T...) where T = 1\n");
+            src.extend_from_slice(b"function f(n)\n i = 0\n while i < n\n  ");
+            src.extend_from_slice(call);
+            src.extend_from_slice(b"\n  i = i + 1\n end\n nothing\nend\nf(3)\n");
+            if !expect_that_pure!(log, solved(&base, &src), eq(Some(want))) {
+                log.note(b"call", &quoted(call));
+            }
+        }
+        // A parameter that the call doesn't determine is held as such: reading it is still refused.
+        runs_as(&base, log, b"t(b, xs::T...) where T = b ? T : 0\nt(false)\nt(false)\nt(false)", Run::returned(Value::Int(0)), b"");
+        runs_as(&base, log, b"t(b, xs::T...) where T = b ? T : 0\nt(false)\nt(false)\nt(true)", Run::threw(Exception::Refused(1506)), b"");
+        Ok(())
+    }).finish()
+}
+
+/// A function that runs `step`, then four calls twice (the first time makes their types), then `again`.
+fn around(step: &[u8], again: &[u8]) -> Vec<u8> {
+    let mut src = Vec::new();
+    src.extend_from_slice(b"mutable struct C\n x::Int\nend\nstruct P{T}\n x::T\nend\nh(x) = x\nk(x; z = 1) = x + z\nconst S = Tuple{T, T} where T\n");
+    src.extend_from_slice(b"function f(c)\n ");
+    src.extend_from_slice(step);
+    src.extend_from_slice(b"\n h(1)\n h(1.0)\n h(true)\n h(\"s\")\n h(1)\n h(1.0)\n h(true)\n h(\"s\")\n ");
+    src.extend_from_slice(again);
+    src.extend_from_slice(b"\n nothing\nend\nf(C(1))\n");
+    src
+}
+
+/// A step that makes a type which is there already keeps what dispatch's cache holds (#1175). Were it
+/// emptied, every call in a loop around the step would search the methods again in each round. Each step
+/// runs, then four calls twice, and then the step again or not: again, the cache holds no fewer answers.
+#[test]
+#[partial]
+fn a_type_made_again_keeps_the_dispatch_cache() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = lower::base_source::base_process();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let steps: &[&[u8]] = &[
+            b"c.x = 2", b"c.x += 1", b"fieldtype(C, :x)", b"Type{Int}", b"Union{Int, Bool}", b"Tuple{Int, Bool}",
+            b"(a = 1, b = 2)", b"k(1; z = 2)", b"replacefield!(c, :x, 1, 2)", b"1 isa S", b"Tuple{Int, Int} <: S",
+            b"Vector{Int}", b"P{Int}",
+        ];
+        for &step in steps {
+            let once = held(&base, &around(step, b""));
+            let twice = held(&base, &around(step, step));
+            let kept = match (once, twice) {
+                (Some(a), Some(b)) => (4 <= a) & (a <= b),
+                _ => false,
+            };
+            if !expect_that_pure!(log, kept, eq(true)) {
+                log.note(b"step", &quoted(step));
+            }
+        }
+        Ok(())
+    }).finish()
+}
