@@ -1,6 +1,6 @@
 // A law in a running program: from `NAME-body`, which holds wherever the functions that it calls are Base's, to the call itself in every
 // process that has grown from Base (`lemmas/InPrograms.antt`).
-import { type Law, type Method, Cannot, constant, idOf, params, symbol, valueOf } from "./evaluate";
+import { type Law, type Method, Cannot, constant, fitting, idOf, inHalf, onlyA, params, symbol, valueOf } from "./evaluate";
 import type { Made } from "./generate";
 import { vA } from "./terms";
 
@@ -24,8 +24,8 @@ const places = (rs: string[], xs: string[]) => `${listed(xs.map(x => String(rs.i
 
 function binders(m: Method, fits: string[]) {
   const names = m.args.map((_, i) => params[i]!).filter((_, i) => !constant(m.args[i]!)), kinds = m.args.filter(k => !constant(k));
-  const hyp = fits.map(n => "abc"[params.indexOf(n)]!);
-  return { names, kinds, hyp, dom: [family(m) ? "(T : IntType)" : "", m.only ? `(s : signed T ≡ ${m.only === "signed"})` : "", ...kinds.map((k, i) => `(${names[i]} : ${binderType(k)})`), ...fits.map((n, i) => `(${hyp[i]} : In ${m.args[params.indexOf(n)]} ${n})`)].filter(Boolean).join(" "),
+  const hyp = fits.map(n => fitting(n, m).n);
+  return { names, kinds, hyp, dom: [family(m) ? "(T : IntType)" : "", m.only ? `(s : ${onlyA(m.only)})` : "", ...kinds.map((k, i) => `(${names[i]} : ${binderType(k)})`), ...fits.map(n => `(${fitting(n, m).n} : ${fitting(n, m).t})`)].filter(Boolean).join(" "),
     uses: [family(m) ? "T" : "", m.only ? "s" : "", ...names, ...hyp].filter(Boolean).join(" ") };
 }
 
@@ -62,10 +62,10 @@ export function inProgram(made: Made, all: Placed[], file: string): { text: stri
   o.push(`abbrev pub ${id}-types : ${fam ? "IntType → " : ""}List (List Value)`, `${id}-types${t} = (${own}) ∷ ${rest(0)}`);
   o.push(`abbrev pub ${id}-relies : List il.Relies`, `${id}-relies = ${relies.join(" ∷ ")} ∷ []`);
   if (fam) {
-    o.push(`abbrev ${id}-Known : IntType → Type 0`, `${id}-Known T = ${m.only ? `signed T ≡ ${m.only === "signed"} → ` : ""}${kb ? kb + " → " : ""}${known}`);
+    o.push(`abbrev ${id}-Known : IntType → Type 0`, `${id}-Known T = ${m.only ? onlyA(m.only) + " → " : ""}${kb ? kb + " → " : ""}${known}`);
     o.push(`${id}-known : (T : IntType) → ${id}-Known T`, unfold, `${id}-known = by_type ${id}-Known`);
     const types = ["int64", ...["u8k", "i8k", "u16k", "i16k", "u32k", "i32k", "u64k", "i128k", "u128k"].map(k => `(sized ${k})`)];
-    o.push(...types.map((T, i) => `  (${!m.only ? lam("") + record(T) : (m.only === "signed") === (i % 2 === 1) ? (i % 2 ? "λ e. op.cc_no e" : "λ e. op.cc_yes e") : lam("e") + record(T)})`));
+    o.push(...types.map((T, i) => `  (${!m.only ? lam("") + record(T) : inHalf(m.only, i) ? lam("e") + record(T) : m.only === "signed" || m.only === "int64" ? "λ e. op.cc_no e" : "λ e. op.cc_yes e"})`));
   } else o.push(`${id}-known : ${kb ? kb + " → " : ""}${known}`, unfold, `${id}-known${b.names.map(n => " " + n).join("")} = ${record("int64")}`);
   const d = law.d, e = law.e;
   o.push(`pub ${id}-method : ${b.dom ? b.dom + " " : ""}{ms : List Entry} {bs : List Code} {w : Version} {p : Process} → ip.Here ms bs w p (${id}-types${t}) ${id}-relies`);
@@ -131,6 +131,7 @@ use Rattle.lower.specs.Lemmas.Returns as rt
 use Rattle.lower.specs.Lemmas.InProgram as il
 from Rattle.lower.specs.Lemmas.Opened use parsing, running
 use Rattle.prelude_laws.specs.Lemmas.Builtins as bu
+use Rattle.prelude_laws.specs.Lemmas.Conversions as cv
 use Rattle.prelude_laws.specs.Lemmas.Counts as ct
 use Rattle.prelude_laws.specs.Lemmas.Families as fm
 use Rattle.prelude_laws.specs.Lemmas.FamilyNames as nm

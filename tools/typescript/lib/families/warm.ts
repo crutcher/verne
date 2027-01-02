@@ -2,7 +2,7 @@
 import type { Kind, Method } from "./evaluate";
 
 const places = [10, 12, 7, 13, 8, 14, 9, 15, 11, 16]; // Int64, UInt8, Int8, ... in the prelude's type store
-const sample: Record<Kind, string> = { T: "", type: "", int64: "int 0", bool: "bool true", chr: "chr 0", missing: 'instance 229 (bytes "Missing") (tuple vnil)', core: 'module_v 2 (bytes "Core")', ifelse: 'symbol (bytes "ifelse")' };
+const sample: Record<Kind, string> = { T: "", type: "", int64: "int 0", bool: "bool true", chr: "chr 0", missing: 'instance 229 (bytes "Missing") (tuple vnil)', core: 'module_v 2 (bytes "Core")', ifelse: 'symbol (bytes "ifelse")', sizeof: 'symbol (bytes "sizeof")' };
 /** `calls`: a function and its arguments' kinds. */
 export function warmText(methods: Method[]): string {
   const rows = new Map<string, Set<string>>(), kinds = new Set<Kind>();
@@ -15,6 +15,8 @@ export function warmText(methods: Method[]): string {
     const list = `(${[...fs].map(f => `bytes "${f}"`).concat("[]").join(" ∷ ")})`;
     return / t /.test(` ${shape} `) ? places.map(t => `calls (λ t. ${shape} ∷ []) ${t} ${list}`).join(" ++ ") : `calls (λ t. ${shape} ∷ []) 0 ${list}`;
   });
+  // `Integer(x)` is asked for by `Integer`'s own type, `TypeEgal{Integer}`.
+  const integers = places.map(t => `Tuple (egal 2 0 known ∷ ${t} ∷ [])`).concat("[]").join(" ∷ ");
   const casts = places.flatMap(t => [...places.map(f => `calls (λ t. t ∷ egal ${t} 0 known ∷ []) ${f} (bytes "%" ∷ [])`), `calls (λ t. t ∷ own ${t} 0 known ∷ []) ${t} (bytes "%" ∷ [])`]).join(" ++ ");
   return `-- Written by \`families.ts\`: the prelude's process, with the types of the families' calls in its type store, as such calls leave it.
 from Prim.Native.Nat use ℕ, suc
@@ -36,9 +38,9 @@ place v = elim (tf.typeof_v (Defs.store (Store.defs (Process.store pp.P))) v).1 
 abbrev pub handle : List ℕ → ℕ
 handle f = place (cl.named_in (Store.version (Process.store pp.P)) pp.P base f)
 ${[...kinds].map(k => `abbrev pub at_${k} : ℕ\nat_${k} = place (${sample[k]})`).join("\n")}
--- The types of the integer types themselves as arguments, where the prelude has none yet, and the places of such types: \`TypeEgal{T}\`, and \`Type{T}\`, which a method whose argument is \`::Type{T}\` for every \`T\` asks for next.
+-- The types of the integer types themselves, and of \`Integer\`, as arguments, where the prelude has none yet, and the places of such types: \`TypeEgal{T}\`, and \`Type{T}\`, which a method whose argument is \`::Type{T}\` for every \`T\` asks for next.
 abbrev pub own_types : List Node
-own_types = ${places.filter(t => t !== 15).map(t => `TypeEgal 22 ${t}`).join(" ∷ ")} ∷ []
+own_types = ${places.filter(t => t !== 15).map(t => `TypeEgal 22 ${t}`).join(" ∷ ")} ∷ TypeEgal 22 2 ∷ []
 abbrev pub known : List Node
 known = Defs.store (Store.defs (Process.store pp.P)) ++ own_types
 abbrev pub egal : ℕ → ℕ → List Node → ℕ
@@ -55,6 +57,7 @@ calls args t (f ∷ fs) = Tuple (handle f ∷ args t) ∷ calls args t fs
 abbrev pub call_types : List Node
 call_types = own_types ++
   ${casts} ++
+  (${integers}) ++
   ${shapes.join(" ++\n  ")}
 abbrev pub warm : Process
 warm = record pp.P { store = record (Process.store pp.P) { defs = record (Store.defs (Process.store pp.P)) { store = Defs.store (Store.defs (Process.store pp.P)) ++ call_types } } }
