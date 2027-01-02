@@ -10,13 +10,15 @@ use crate::at;
 use crate::nodes::{is_any, is_any_node};
 use lexer::ops::suffix_at;
 use syntax::messages::repr_invalid;
-use crate::{typename_name, Decl, Node, Param};
+use crate::{typename_name, Decl, Node, Param, NO_WRAPPER};
 use base::print::{print_char, print_float, print_int, push_decimal, push_decimal_wide, push_escape_raw};
 use crate::builtins::{ANYTYPE, CHAR, FLOAT64, INT128, INT8, NOTHING, UINT128, UINT8};
-use lexer::scan::{is_identifier, same};
+use lexer::scan::{identifier_start_at, is_identifier, same};
+use base::values::type_named;
 
 ghost { use Rattle.types.specs.Nodes as nd };
 ghost { use Rattle.types.specs.Show as ss };
+ghost { use Rattle.lexer.specs.Lex as lx };
 ghost { use Rattle.types.specs.Kinds as sk };
 ghost { use Rattle.base.specs.Print as p };
 ghost { from native.Bool use eqb };
@@ -140,36 +142,57 @@ pub fn push_name(out: &mut Vec<u8>, n: &[u8])
     }
 }
 
-/// Where name `n`'s first `{` is, else its length (`ss.brace_at`): an instance's parameters start there.
-pub fn brace_at(n: &[u8]) -> usize
-    ensures { result ≡ ss.brace_at n.now }
-    ensures within { result ≤ length n.now }
+/// Whether `n` is one of `ss.dotted_syntax`: the operators of syntax that assign or join.
+fn is_dotted_syntax(n: &[u8]) -> bool
+    ensures { result ≡ ss.among n.now ss.dotted_syntax }
 {
-    let mut i: usize = 0;
-    while i < n.len() {
-        if n[i] == 123 {
-            return i;
-        }
-        i += 1;
-    }
-    n.len()
+    same(n, b"=") || same(n, b"&&") || same(n, b"||") || same(n, b"+=") || same(n, b"-=") || same(n, b"*=")
+        || same(n, b"/=") || same(n, b"//=") || same(n, b"\\=") || same(n, b"^=") || same(n, b"\xc3\xb7=")
+        || same(n, b"%=") || same(n, b"<<=") || same(n, b">>=") || same(n, b">>>=") || same(n, b"|=")
+        || same(n, b"&=") || same(n, b"\xe2\x8a\xbb=")
 }
 
-/// Whether one name prints as it is (`ss.bare_name`).
+/// Whether `n` begins as an identifier does.
+fn begins_identifier(n: &[u8]) -> bool
+    ensures { result ≡ lx.begins_char lx.is_identifier_start_point n.now }
+{
+    if n.len() == 0 { false } else { identifier_start_at(n[0], &n[1..]) }
+}
+
+/// Whether `n` is one of `ss.plain_syntax`.
+fn is_plain_syntax(n: &[u8]) -> bool
+    ensures { result ≡ ss.among n.now ss.plain_syntax }
+{
+    same(n, b":=") || same(n, b"$=") || same(n, b".") || same(n, b"...") || same(n, b"->") || same(n, b"'")
+        || same(n, b"::") || same(n, b"?")
+}
+
+/// Whether an operator's name is one of syntax (`ss.syntax_name`, #4640): `::`, `=`, `&&`, `.+=`.
+fn syntax_name(n: &[u8]) -> bool
+    ensures { result ≡ ss.syntax_name n.now }
+{
+    if is_plain_syntax(n) || is_dotted_syntax(n) {
+        return true;
+    }
+    (n.len() > 0) && (n[0] == 46) && is_dotted_syntax(&n[1..])
+}
+
+/// Whether an operator prints as it is (`ss.bare_operator`).
+fn bare_operator(n: &[u8]) -> bool
+    ensures { result ≡ ss.bare_operator n.now }
+{
+    is_operator_name(n) && !syntax_name(n)
+}
+
+/// Whether a name prints as it is (`ss.bare_name`), Julia's `Meta.is_valid_identifier`.
 fn bare_name(h: &[u8]) -> bool
     ensures { result ≡ ss.bare_name h.now }
 {
-    if valid_name(h) {
-        return true;
-    }
-    if (h.len() > 0) && (h[0] == 64) {
-        return true;
-    }
-    is_operator_name(h)
+    valid_name(h) || bare_operator(h)
 }
 
 /// One name as `show_sym` prints it (`ss.one_name`, #4640): `var"…"` around one that needs it.
-fn push_one_name(out: &mut Vec<u8>, h: &[u8])
+pub fn push_one_name(out: &mut Vec<u8>, h: &[u8])
     ensures { out.new ≡ out.old ++ ss.one_name h.now }
 {
     if bare_name(h) {
@@ -179,63 +202,60 @@ fn push_one_name(out: &mut Vec<u8>, h: &[u8])
     }
 }
 
-/// Whether a callee's name is more than one name: an instance's, `P{Int64}`, a callable's, `(::T)`, a name with
-/// its module, or one that has its quotes (`ss.composed`).
-fn composed(n: &[u8]) -> bool
-    ensures { result ≡ ss.composed n.now }
+/// Whether a byte of `n` is one that its print could be cut at (`ss.torn_bytes`).
+fn torn_bytes(n: &[u8], dot: bool) -> bool
+    ensures { result ≡ ss.torn_bytes n.now dot }
 {
     for &c in n {
-        if (c == b'{') | (c == b'(') | (c == b'.') | (c == b'"') {
+        if (c == 123) | (c == 34) | (dot & (c == 46)) {
             return true;
         }
     }
     false
 }
 
-/// A callee's name as Julia prints it in a `MethodError` and in its candidates (`ss.callee_name`):
-/// `var"k l"` for a name that needs the quotes (#4640).
-pub fn push_callee_name(out: &mut Vec<u8>, n: &[u8])
-    ensures { out.new ≡ out.old ++ ss.callee_name n.now }
+/// Whether a printed name that holds operator `n` bare, after the module's `q`, could be cut in the wrong place
+/// (`ss.torn`, #4640).
+fn torn(q: &[u8], n: &[u8]) -> bool
+    ensures { result ≡ ss.torn q.now n.now }
 {
-    if composed(n) {
-        out.extend_from_slice(n);
-    } else {
-        push_one_name(out, n);
-    }
+    torn_bytes(n, q.len() != 0) && bare_operator(n)
+}
+
+/// Whether a program may declare a type named `n` in the module that `q` names (`ss.type_name_held`).
+pub fn type_name_held(q: &[u8], n: &[u8]) -> bool
+    ensures { result ≡ ss.type_name_held q.now n.now }
+{
+    (n.len() != 0) && !typeof_name(n) && !torn(q, n)
+}
+
+/// Whether a function named `n` may be made in the module that `q` names (`ss.fn_name_held`).
+pub fn fn_name_held(q: &[u8], n: &[u8]) -> bool
+    ensures { result ≡ ss.fn_name_held q.now n.now }
+{
+    (q.len() == 0) || type_named(n) || begins_identifier(n)
 }
 
 /// Whether a name is a function's type's, `typeof(f)` (`ss.typeof_name`).
-fn typeof_name(h: &[u8]) -> bool
+pub fn typeof_name(h: &[u8]) -> bool
     ensures { result ≡ ss.typeof_name h.now }
 {
     let t = b"typeof(";
     (h.len() >= 8) && same(&h[..7], t)
 }
 
-/// A name of a type as Julia prints it (`ss.quoted_name`, #4640): `var"…"` around one that needs it, in a
-/// function's type around the function's, `typeof(var"k l")`.
+/// A name of a type as Julia prints it (`ss.quoted_name`, #4640): `var"…"` around one that needs it; a function's
+/// type's holds the function's printed name, `typeof(var"k l")`.
 pub fn push_quoted_name(out: &mut Vec<u8>, h: &[u8])
     ensures { out.new ≡ out.old ++ ss.quoted_name h.now }
 {
     if typeof_name(h) {
-        out.extend_from_slice(b"typeof(");
-        push_callee_name(out, &h[7..h.len() - 1]);
-        out.extend_from_slice(b")");
+        out.extend_from_slice(h);
     } else {
         push_one_name(out, h);
     }
 }
 
-/// A declared name as Julia prints it (`ss.decl_name_shown`): `var"…"` around a closure's type
-/// (`var"#1#2"`, #1578) and any other that isn't a valid name (#4640), and of an instance only around the
-/// name before its parameters (`var"#h#h##0"{var"#h#kw_body#1#2"}`, #1851).
-pub fn push_decl_name(out: &mut Vec<u8>, n: &[u8])
-    ensures { out.new ≡ out.old ++ ss.decl_name_shown n.now }
-{
-    let (head, rest) = n.split_at(brace_at(n));
-    push_quoted_name(out, head);
-    out.extend_from_slice(rest);
-}
 
 /// A declaration's name as Julia prints it, `Type` for `AnyType`'s, `Core.` first for one not visible from Main
 /// (`ss.decl_shown`).
@@ -254,7 +274,12 @@ pub(crate) fn decl_shown(ds: &[Decl], d: u32, out: &mut Vec<u8>)
         out.extend_from_slice(b"Core.");
     }
     out.extend_from_slice(&ds[k].qual);
-    push_decl_name(out, &ds[k].name);
+    // An instance's name is its printed text (`ss.own_shown`).
+    if ds[k].wrapper == NO_WRAPPER {
+        push_quoted_name(out, &ds[k].name);
+    } else {
+        out.extend_from_slice(&ds[k].name);
+    }
 }
 
 /// Each shown in `g` steps, with `, ` between (`ss.join_from … 0`).
