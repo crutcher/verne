@@ -1,0 +1,479 @@
+-- Two tasks take turns (`OwnTurn.antt`): a turn that only asks the program's definitions goes first too.
+--
+-- Most turns of a program in Core are calls, and the start of a call is no turn of the task's own: it reads the methods, and it
+-- may make a type. But it writes to none of the things that tasks share. So it changes places with every turn of the other task
+-- that leaves the definitions, the bindings and the types as they are (`definitions`), whatever that turn does to the objects,
+-- prints or asks of the binding.
+--   `onward`            Whether a task's next turn only asks, and how it leaves the task: it reads a global, or a call starts
+--                       (`calm-call`) whose types are all made; the value or the call may go to a slot. Decided by running it.
+--   `ask-turn`          Such a turn does the same to the task in every process with these definitions, and nothing to the process.
+--   `ask-swap`          So it may be done before or after the other's turn: the same two tasks, one process, one binding's state.
+--   `ask-unseen`        The other task and all that they share are as they were.
+--   `ask-locks-nothing` It doesn't decide whether the other may go, and the other doesn't decide whether it may.
+--   `ask-first`         `own-first`, with these turns beside the task's own: what an order reaches that defines nothing, an order that
+--                       takes them first reaches too, in as many turns.
+--   `ask-enough`        To know that no order defines anything, it's enough to see it of the orders that are tried.
+--
+-- What `ask-enough` asks for is seen by running: before and after each turn of each order that is tried, compare `definitions`.
+-- Nothing has to be known of the other orders. A program meets it if its tasks define nothing, assign no global, and make no type,
+-- which the first call of a method with arguments of given types does: it makes the type of the call. `AskExample.antt` shows that
+-- on `f(2)`. So run each call once before the tasks start, or count its first time among the turns that are tried in every place.
+--
+-- With `ends`, a task's last turn goes first too, if no gate asks whether the other task has ended: no `wait(t)`.
+--
+-- Two tasks only, and orders that end where neither task has such a turn left (`Still`), as for `own-first`.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.List use get_elem?, length
+from native.Bool use ltb
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, subst, refl, sym, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.facts.specs.Lemmas.Cases use dec
+from Rattle.base.specs use Value, Outcome, thrown, ok
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.ir.specs use Operand, Stmt
+from Rattle.types.types use Node
+from Rattle.types.specs use same_node
+from Rattle.types.specs.Lemmas.Store use same_node-eq
+from Rattle.xir.specs use XStmt, julia
+use Rattle.ir.specs as i
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Process use Process, Cell, Event, Store, quiet_p
+from Rattle.eval.specs.Store use heap_of
+from Rattle.eval.specs.Effects use definitions, types_of
+from Rattle.eval.specs.EvalIr use
+    Answers, Machine, Frame, TraceEntry, Suspended, Pending, Result, Moved, moved, finished, Dest, to_ssa, to_place, told_m, SControl, plain, next, returned, s_call, s_ask, s_step,
+    s_call_with, Called, ready, enter, asked, read, body_at, code_at, stmt_at, turn
+from Rattle.eval.specs.Lemmas.OwnTurn use Task, Left, running, ended, left, mach, one, Into, here, slot, given, told-own, turn-told, wake, over, own, own-turn, Gate, Two, Kind, Goes, go, may, frees, First, Still, Sorted, run, free-swap, free-unseen, free-locks-nothing, free-first, Steady, watched, task_of
+from Rattle.eval.specs.Lemmas.CalmCall use seen, Agree, Only, fixed, call_asks, calm-call, blind-read
+
+-- ---- What a turn looks up
+
+-- A process with definitions alone: no object, no event.
+abbrev pub defining : Store × ℕ → Process
+defining d = record { store = d.0; trace = []; current = d.1 }
+
+abbrev pub bare : Process → Process
+bare p = defining (definitions p)
+
+-- A process that has `p`'s definitions is, without its events, `p`'s definitions and its own objects.
+same-machine : (fr : Frame) (fl : List TraceEntry) (p q : Process) → definitions p ≡ definitions q
+    → seen (heap_of q) (mach fr fl (bare p)) ≡ mach fr fl (quiet_p q)
+same-machine fr fl p q e = ap (λ d. seen (heap_of q) (mach fr fl (defining d))) e
+
+-- A statement that looks something up: an operand's value, or what a call starts.
+pub data Look : Type 0 where
+  reads : Operand → Look
+  calls : List Operand → Look
+
+abbrev pub looks : Stmt → Option (Into × Look)
+looks (i.atom x) = some (here, reads x)
+looks (i.call xs) = some (here, calls xs)
+looks (i.assign (i.to_slot s) (i.rhs_atom x)) = some (slot s, reads x)
+looks (i.assign (i.to_slot s) (i.rhs_call xs)) = some (slot s, calls xs)
+looks other = none
+
+abbrev does : Into → Look → Stmt
+does here (reads x) = i.atom x
+does here (calls xs) = i.call xs
+does (slot s) (reads x) = i.assign (i.to_slot s) (i.rhs_atom x)
+does (slot s) (calls xs) = i.assign (i.to_slot s) (i.rhs_call xs)
+
+abbrev does_or : Stmt → Option (Into × Look) → Stmt
+does_or st o = elim o [ | none ↦ st | some y ↦ does y.0 y.1 ]
+
+looks-does : (st : Stmt) (y : Into × Look) → looks st ≡ some y → st ≡ does y.0 y.1
+looks-does (i.atom x) y e = ap (λ o. does_or (i.atom x) o) e
+looks-does (i.call xs) y e = ap (λ o. does_or (i.call xs) o) e
+looks-does (i.assign (i.to_slot s) (i.rhs_atom x)) y e = ap (λ o. does_or (i.assign (i.to_slot s) (i.rhs_atom x)) o) e
+looks-does (i.assign (i.to_slot s) (i.rhs_call xs)) y e = ap (λ o. does_or (i.assign (i.to_slot s) (i.rhs_call xs)) o) e
+looks-does other y e = absurd (cc e)
+
+-- ---- What it finds
+
+abbrev pub same_nodes : List Node → List Node → Bool
+same_nodes [] [] = true
+same_nodes (x ∷ xs) (y ∷ ys) = same_node x y && same_nodes xs ys
+same_nodes xs ys = false
+
+and-both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-both true b e = (refl, e)
+and-both false b e = absurd (cc e)
+
+same-nodes : (xs ys : List Node) → same_nodes xs ys ≡ true → xs ≡ ys
+same-nodes [] [] e = refl
+same-nodes (x ∷ xs) (y ∷ ys) e =
+  let h = and-both (same_node x y) (same_nodes xs ys) e in cc (same_node-eq x y h.0, same-nodes xs ys h.1)
+same-nodes [] (y ∷ ys) e = absurd (cc e)
+same-nodes (x ∷ xs) [] e = absurd (cc e)
+
+abbrev pub no_events : List Event → Bool
+no_events [] = true
+no_events (e ∷ es) = false
+
+no-events : (es : List Event) → no_events es ≡ true → es ≡ []
+no-events [] e = refl
+no-events (x ∷ es) e = absurd (cc e)
+
+-- The machine `n` that the start of a call leaves has the types that it found, and no event.
+abbrev pub as_it_was : Machine → Machine → Bool
+as_it_was m n = same_nodes (types_of (Machine.process n)) (types_of (Machine.process m)) && no_events (Process.trace (Machine.process n))
+
+abbrev pub settled_at : Machine → Step Called × Machine → Option Called
+settled_at m r = elim r.0 [ | stop e ↦ none | done c ↦ cond (as_it_was m r.1) (some c) none ]
+
+-- What a look finds: a value, or the method that the call enters, when the start of the call asks the definitions alone and
+-- needs no type that isn't made already.
+abbrev pub found : Option (List Code) → Code → Look → Machine → Option Called
+found bo ci (reads x) m = elim (read ci x m) [ | ok v ↦ some (ready v) | thrown e ↦ none ]
+found bo ci (calls xs) m = elim bo [ | none ↦ none | some bs ↦ cond (call_asks ci xs m) (settled_at m (s_call_with (some bs) ci xs m)) none ]
+
+left-so : (m n : Machine) → Process.trace (Machine.process m) ≡ [] → Only m n → as_it_was m n ≡ true → n ≡ m
+left-so m n e o h =
+  let g = and-both (same_nodes (types_of (Machine.process n)) (types_of (Machine.process m))) (no_events (Process.trace (Machine.process n))) h in
+  o ∙ ap (λ ts. fixed ts (Process.trace (Machine.process n)) m) (same-nodes _ _ g.0)
+    ∙ ap (λ es. fixed (types_of (Machine.process m)) es m) (no-events _ g.1 ∙ sym e)
+
+settled-so : (h : List Cell) (m n : Machine) (o : Step Called) (r : Step Called × Machine) (c : Called) (b : Bool) → Process.trace (Machine.process m) ≡ []
+    → Agree h (o, n) r → Only m n → as_it_was m n ≡ b → settled_at m (o, n) ≡ some c → r ≡ (done c, seen h m)
+settled-so h m n (stop y) r c b e a w j k = absurd (cc k)
+settled-so h m n (done d) r c true e a w j k = a ∙ cc (left-so m n e w j, subst (λ b. cond {A = Option Called} b (some d) none ≡ some c) j k)
+settled-so h m n (done d) r c false e a w j k = absurd (cc (subst (λ b. cond {A = Option Called} b (some d) none ≡ some c) j k))
+
+call-so : (bs : List Code) (ci : Code) (xs : List Operand) (m : Machine) (c : Called) (h : List Cell) (b : Bool) → Process.trace (Machine.process m) ≡ []
+    → call_asks ci xs m ≡ b → found (some bs) ci (calls xs) m ≡ some c → s_call_with (some bs) ci xs (seen h m) ≡ (done c, seen h m)
+call-so bs ci xs m c h true e j k =
+  let l = calm-call bs ci xs m j in
+  settled-so h m (s_call_with (some bs) ci xs m).1 (s_call_with (some bs) ci xs m).0 (s_call_with (some bs) ci xs (seen h m)) c _ e (l.0 h) l.1 refl
+    (subst (λ b. cond {A = Option Called} b (settled_at m (s_call_with (some bs) ci xs m)) none ≡ some c) j k)
+call-so bs ci xs m c h false e j k = absurd (cc (subst (λ b. cond {A = Option Called} b (settled_at m (s_call_with (some bs) ci xs m)) none ≡ some c) j k))
+
+-- ---- Where it leaves the task
+
+abbrev pub dest_of : Into → ℕ → Dest
+dest_of here j = to_ssa j
+dest_of (slot s) j = to_place (i.to_slot s)
+
+-- The step's control and the frame, once the look found `c`.
+abbrev control : Into → ℕ → Called → Frame → SControl × Frame
+control to j (ready v) fr = (plain next, given to j v fr)
+control to j (enter k g) fr = (s_call k g (dest_of to j), fr)
+control to j (asked q) fr = (s_ask q (dest_of to j), fr)
+
+step-calls : (bo : Option (List Code)) (ci : Code) (j : ℕ) (to : Into) (xs : List Operand) (fr : Frame) (fl : List TraceEntry) (q : Process) (c : Called)
+    → s_call_with bo ci xs (mach fr fl q) ≡ (done c, mach fr fl q)
+    → s_step bo ci j (julia (does to (calls xs))) (mach fr fl q) ≡ (done (control to j c fr).0, mach (control to j c fr).1 fl q)
+step-calls bo ci j here xs fr fl q (ready v) e = rw e refl
+step-calls bo ci j (slot s) xs fr fl q (ready v) e = rw e refl
+step-calls bo ci j here xs fr fl q (enter k g) e = rw e refl
+step-calls bo ci j (slot s) xs fr fl q (enter k g) e = rw e refl
+step-calls bo ci j here xs fr fl q (asked a) e = rw e refl
+step-calls bo ci j (slot s) xs fr fl q (asked a) e = rw e refl
+
+step-reads : (bo : Option (List Code)) (ci : Code) (j : ℕ) (to : Into) (x : Operand) (fr : Frame) (fl : List TraceEntry) (q : Process) (v : Value)
+    → read ci x (mach fr fl q) ≡ ok v
+    → s_step bo ci j (julia (does to (reads x))) (mach fr fl q) ≡ (done (plain next), mach (given to j v fr) fl q)
+step-reads bo ci j here x fr fl q v e = rw e refl
+step-reads bo ci j (slot s) x fr fl q v e = rw e refl
+
+-- The task after the look: on past the statement with the value, or in the method, with the statement waiting below it. None
+-- if there is no room for the call, or the method's code isn't the program's.
+abbrev pub after : ℕ → Task → ℕ → Into → Called → Option Left
+after lim t f to (ready v) = some (running (record t { pc = suc (Task.pc t); fuel = f; frame = given to (Task.pc t) v (Task.frame t); pending = none }))
+after lim t f to (enter k g) = elim (body_at (Task.bodies t) k) [
+  | none ↦ none
+  | some body ↦ cond (ltb (length (Task.callers t)) lim)
+      (some (running (record t { code = k; pc = 1; fuel = f; frame = g; pending = none;
+        callers = Task.callers t ++ (record { code = Task.code t; pc = suc (Task.pc t); fuel = f; frame = Task.frame t; dest = dest_of to (Task.pc t) } ∷ []) })))
+      none
+]
+after lim t f to (asked q) = none
+
+Lands : ℕ → Task → ℕ → SControl → Frame → Left → Type 0
+Lands lim t f sc fr u = (q : Process) → left t (moved lim (Task.own t) (Task.bodies t) (Task.code t) (Task.pc t) f (Task.callers t) sc (mach fr (Task.flight t) q)) ≡ (u, q)
+
+lands : (lim : ℕ) (t : Task) (f : ℕ) (to : Into) (c : Called) (u : Left) → after lim t f to c ≡ some u
+    → Lands lim t f (control to (Task.pc t) c (Task.frame t)).0 (control to (Task.pc t) c (Task.frame t)).1 u
+unfolding Lands
+lands lim t f to (ready v) u e q = ap (λ o. elim o [ | some w ↦ (w, q) | none ↦ (u, q) ]) e
+lands lim t f to (enter k g) u e q = room (body_at (Task.bodies t) k) (ltb (length (Task.callers t)) lim) refl refl e
+  where
+    room : (b : Option Code) (r : Bool) → body_at (Task.bodies t) k ≡ b → ltb (length (Task.callers t)) lim ≡ r
+        → elim b [
+            | none ↦ none
+            | some body ↦ cond r
+                (some (running (record t { code = k; pc = 1; fuel = f; frame = g; pending = none;
+                  callers = Task.callers t ++ (record { code = Task.code t; pc = suc (Task.pc t); fuel = f; frame = Task.frame t; dest = dest_of to (Task.pc t) } ∷ []) })))
+                none
+          ] ≡ some u
+        → left t (moved lim (Task.own t) (Task.bodies t) (Task.code t) (Task.pc t) f (Task.callers t) (s_call k g (dest_of to (Task.pc t))) (mach (Task.frame t) (Task.flight t) q)) ≡ (u, q)
+    room none r eb er h = absurd (cc h)
+    room (some b) false eb er h = absurd (cc h)
+    room (some b) true eb er h = rw (eb, er) (ap (λ o. elim o [ | some w ↦ (w, q) | none ↦ (u, q) ]) h)
+lands lim t f to (asked a) u e q = absurd (cc e)
+
+-- ---- A turn that only asks
+
+-- The task's last statement: it gives a value back, and no caller waits.
+abbrev pub last : Bool → Task → Code → Stmt → Machine → Option Left
+last true t ci (i.ret x) m = elim (Task.callers t) [
+  | [] ↦ elim (read ci x m) [ | ok v ↦ some (ended (finished (ok v)) (Task.frame t) (Task.flight t)) | thrown e ↦ none ]
+  | c ∷ cs ↦ none
+]
+last ends t ci st m = none
+
+abbrev pub onward_at : Bool → ℕ → Task → ℕ → Code → XStmt → Machine → Option Left
+onward_at ends lim t f ci (julia st) m = elim (looks st) [
+  | none ↦ last ends t ci st m
+  | some y ↦ elim (found (Task.bodies t) ci y.1 m) [ | none ↦ none | some c ↦ after lim t f y.0 c ]
+]
+
+-- How task `t`'s next turn leaves it, if the turn only asks the definitions of `p`: it reads a constant, or a call starts whose
+-- types are all made, or, where `ends` holds, the task ends. None for any other turn.
+abbrev pub onward : Bool → ℕ → Task → Process → Option Left
+onward ends lim t p = elim (Task.pending t) [
+  | some r ↦ none
+  | none ↦ elim (Task.fuel t) [
+      | zero ↦ none
+      | suc f ↦ elim (code_at (Task.own t) (Task.bodies t) (Task.code t)) [
+          | none ↦ none
+          | some c ↦ elim (stmt_at c (Task.pc t)) [
+              | none ↦ none
+              | some st ↦ onward_at ends lim t f c st (mach (Task.frame t) (Task.flight t) (bare p))
+            ]
+        ]
+    ]
+]
+
+read-so : (ci : Code) (x : Operand) (fr : Frame) (fl : List TraceEntry) (p q : Process) (v : Value) → definitions p ≡ definitions q
+    → read ci x (mach fr fl (bare p)) ≡ ok v → read ci x (mach fr fl (quiet_p q)) ≡ ok v
+read-so ci x fr fl p q v e h =
+  subst (λ m. read ci x m ≡ ok v) (same-machine fr fl p q e) (read-blind ci x (mach fr fl (bare p)) (heap_of q) ∙ h)
+  where
+    read-blind : (ci : Code) (x : Operand) (m : Machine) (h : List Cell) → read ci x (seen h m) ≡ read ci x m
+    read-blind ci x m h = grind
+
+look-so : (bo : Option (List Code)) (ci : Code) (j : ℕ) (to : Into) (l : Look) (fr : Frame) (fl : List TraceEntry) (p q : Process) (c : Called) → definitions p ≡ definitions q
+    → found bo ci l (mach fr fl (bare p)) ≡ some c
+    → s_step bo ci j (julia (does to l)) (mach fr fl (quiet_p q)) ≡ (done (control to j c fr).0, mach (control to j c fr).1 fl (quiet_p q))
+look-so bo ci j to (reads x) fr fl p q c e h = value (read ci x (mach fr fl (bare p))) refl h
+  where
+    value : (o : Outcome) → read ci x (mach fr fl (bare p)) ≡ o → elim o [ | ok v ↦ some (ready v) | thrown e ↦ none ] ≡ some c
+        → s_step bo ci j (julia (does to (reads x))) (mach fr fl (quiet_p q)) ≡ (done (control to j c fr).0, mach (control to j c fr).1 fl (quiet_p q))
+    value (ok v) er k =
+      step-reads bo ci j to x fr fl (quiet_p q) v (read-so ci x fr fl p q v e er)
+        ∙ ap (λ o. elim o [ | some d ↦ (done (control to j d fr).0, mach (control to j d fr).1 fl (quiet_p q)) | none ↦ (done (plain next), mach fr fl (quiet_p q)) ]) k
+    value (thrown x) er k = absurd (cc k)
+look-so none ci j to (calls xs) fr fl p q c e h = absurd (cc h)
+look-so (some bs) ci j to (calls xs) fr fl p q c e h =
+  step-calls (some bs) ci j to xs fr fl (quiet_p q) c
+    (subst (λ m. s_call_with (some bs) ci xs m ≡ (done c, m)) (same-machine fr fl p q e) (call-so bs ci xs (mach fr fl (bare p)) c (heap_of q) _ refl refl h))
+
+-- What the turn does from every process with the definitions of `p`: it leaves the task as `u`, and the process and the
+-- binding's state as they were.
+abbrev pub Asks : ℕ → Task → Process → Left → Type 1
+Asks lim t p u = (S : Type 0) (fa : Answers S) (q : Process) (s : S) → definitions p ≡ definitions q → one fa lim t (q, s) ≡ (u, (q, s))
+
+-- The same, and that the task goes on, unless the ends of tasks are asked for.
+abbrev pub Turned : Bool → ℕ → Task → Process → Left → Type 1
+Turned ends lim t p u = Asks lim t p u × ((over u ≡ none) ⊎ (ends ≡ true))
+
+after-on : (lim : ℕ) (t : Task) (f : ℕ) (to : Into) (c : Called) (u : Left) → after lim t f to c ≡ some u → over u ≡ none
+after-on lim t f to (ready v) u e = ap (λ o. elim o [ | some w ↦ over w | none ↦ none ]) (sym e)
+after-on lim t f to (enter k g) u e = room (body_at (Task.bodies t) k) (ltb (length (Task.callers t)) lim) _ e
+  where
+    room : (b : Option Code) (r : Bool) (v : Task) → elim b [ | none ↦ none | some body ↦ cond r (some (running v)) none ] ≡ some u → over u ≡ none
+    room none r v h = absurd (cc h)
+    room (some b) false v h = absurd (cc h)
+    room (some b) true v h = ap (λ o. elim o [ | some w ↦ over w | none ↦ none ]) (sym h)
+after-on lim t f to (asked a) u e = absurd (cc e)
+
+step-asks : (lim : ℕ) (t : Task) (f : ℕ) (ci : Code) (st : XStmt) (sc : SControl) (to : Frame) (u : Left) (p : Process)
+    → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some ci → stmt_at ci (Task.pc t) ≡ some st
+    → ((q : Process) → definitions p ≡ definitions q → s_step (Task.bodies t) ci (Task.pc t) st (mach (Task.frame t) (Task.flight t) (quiet_p q)) ≡ (done sc, mach to (Task.flight t) (quiet_p q)))
+    → Lands lim t f sc to u → Asks lim t p u
+unfolding Lands
+step-asks lim t f ci st sc to u p ep ef ec es h l S fa q s e =
+  let k = turn-told fa lim t f ci st sc to (Task.flight t) q q s ep ef ec es
+    (told-own fa (s_step (Task.bodies t) ci (Task.pc t) st) sc (Task.frame t) to (Task.flight t) (Task.flight t) q s (h q e)) in
+  rw (k, l q) refl
+
+ends-so : (lim : ℕ) (t : Task) (f : ℕ) (v : Value) (u : Left) → Task.callers t ≡ [] → ended (finished (ok v)) (Task.frame t) (Task.flight t) ≡ u
+    → Lands lim t f (plain (returned v)) (Task.frame t) u
+unfolding Lands
+ends-so lim t f v u e k q = rw e (cc k)
+
+statement : (ends : Bool) (lim : ℕ) (t : Task) (f : ℕ) (ci : Code) (st : Stmt) (u : Left) (p : Process)
+    → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some ci → stmt_at ci (Task.pc t) ≡ some (julia st)
+    → onward_at ends lim t f ci (julia st) (mach (Task.frame t) (Task.flight t) (bare p)) ≡ some u → Turned ends lim t p u
+statement ends lim t f ci st u p ep ef ec es h = looked (looks st) refl h
+  where
+    look : (y : Into × Look) (o : Option Called) → looks st ≡ some y → found (Task.bodies t) ci y.1 (mach (Task.frame t) (Task.flight t) (bare p)) ≡ o
+        → elim o [ | none ↦ none | some c ↦ after lim t f y.0 c ] ≡ some u → Turned ends lim t p u
+    look y none es2 eo k = absurd (cc k)
+    look y (some c) es2 eo k =
+      (step-asks lim t f ci (julia st) _ _ u p ep ef ec es
+        (λ q e. subst (λ w. s_step (Task.bodies t) ci (Task.pc t) (julia w) (mach (Task.frame t) (Task.flight t) (quiet_p q))
+              ≡ (done (control y.0 (Task.pc t) c (Task.frame t)).0, mach (control y.0 (Task.pc t) c (Task.frame t)).1 (Task.flight t) (quiet_p q)))
+            (sym (looks-does st y es2)) (look-so (Task.bodies t) ci (Task.pc t) y.0 y.1 (Task.frame t) (Task.flight t) p q c e eo))
+        (lands lim t f y.0 c u k), inl (after-on lim t f y.0 c u k))
+
+    looked : (o : Option (Into × Look)) → looks st ≡ o
+        → elim o [
+            | none ↦ last ends t ci st (mach (Task.frame t) (Task.flight t) (bare p))
+            | some y ↦ elim (found (Task.bodies t) ci y.1 (mach (Task.frame t) (Task.flight t) (bare p))) [ | none ↦ none | some c ↦ after lim t f y.0 c ]
+          ] ≡ some u → Turned ends lim t p u
+    looked none eo k = lasts ends st es k
+      where
+        lasts : (ends : Bool) (st : Stmt) → stmt_at ci (Task.pc t) ≡ some (julia st) → last ends t ci st (mach (Task.frame t) (Task.flight t) (bare p)) ≡ some u → Turned ends lim t p u
+        lasts true (i.ret x) es k = gives (Task.callers t) (read ci x (mach (Task.frame t) (Task.flight t) (bare p))) refl refl k
+          where
+            gives : (cs : List Suspended) (o : Outcome) → Task.callers t ≡ cs → read ci x (mach (Task.frame t) (Task.flight t) (bare p)) ≡ o
+                → elim cs [
+                    | [] ↦ elim o [ | ok v ↦ some (ended (finished (ok v)) (Task.frame t) (Task.flight t)) | thrown e ↦ none ]
+                    | c ∷ cs ↦ none
+                  ] ≡ some u → Turned true lim t p u
+            gives [] (ok v) ec2 eo k =
+              (step-asks lim t f ci (julia (i.ret x)) (plain (returned v)) (Task.frame t) u p ep ef ec es
+                (λ q e. rw (read-so ci x (Task.frame t) (Task.flight t) p q v e eo) refl)
+                (ends-so lim t f v u ec2 (ap (λ o. elim o [ | some w ↦ w | none ↦ u ]) k)), inr refl)
+            gives [] (thrown y) ec2 eo k = absurd (cc k)
+            gives (c ∷ cs) o ec2 eo k = absurd (cc k)
+        lasts true other es k = absurd (cc k)
+        lasts false st es k = absurd (cc k)
+    looked (some y) eo k = look y (found (Task.bodies t) ci y.1 (mach (Task.frame t) (Task.flight t) (bare p))) eo refl k
+
+pub ask-turn : (ends : Bool) (lim : ℕ) (t : Task) (p : Process) (u : Left) → onward ends lim t p ≡ some u → Turned ends lim t p u
+ask-turn ends lim t p u e = pend (Task.pending t) refl e
+  where
+    at_stmt : (f : ℕ) (c : Code) (o : Option XStmt) → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some c → stmt_at c (Task.pc t) ≡ o
+        → elim o [ | none ↦ none | some st ↦ onward_at ends lim t f c st (mach (Task.frame t) (Task.flight t) (bare p)) ] ≡ some u → Turned ends lim t p u
+    at_stmt f c none ep ef ec es h = absurd (cc h)
+    at_stmt f c (some (julia st)) ep ef ec es h = statement ends lim t f c st u p ep ef ec es h
+    at_code : (f : ℕ) (o : Option Code) → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ o
+        → elim o [ | none ↦ none | some c ↦ elim (stmt_at c (Task.pc t)) [ | none ↦ none | some st ↦ onward_at ends lim t f c st (mach (Task.frame t) (Task.flight t) (bare p)) ] ] ≡ some u → Turned ends lim t p u
+    at_code f none ep ef ec h = absurd (cc h)
+    at_code f (some c) ep ef ec h = at_stmt f c (stmt_at c (Task.pc t)) ep ef ec refl h
+    fuel : (n : ℕ) → Task.pending t ≡ none → Task.fuel t ≡ n
+        → elim n [ | zero ↦ none | suc f ↦ elim (code_at (Task.own t) (Task.bodies t) (Task.code t)) [
+             | none ↦ none | some c ↦ elim (stmt_at c (Task.pc t)) [ | none ↦ none | some st ↦ onward_at ends lim t f c st (mach (Task.frame t) (Task.flight t) (bare p)) ] ] ] ≡ some u → Turned ends lim t p u
+    fuel zero ep ef h = absurd (cc h)
+    fuel (suc f) ep ef h = at_code f (code_at (Task.own t) (Task.bodies t) (Task.code t)) ep ef refl h
+    pend : (o : Option Pending) → Task.pending t ≡ o
+        → elim o [ | some r ↦ none | none ↦ elim (Task.fuel t) [ | zero ↦ none | suc f ↦ elim (code_at (Task.own t) (Task.bodies t) (Task.code t)) [
+             | none ↦ none | some c ↦ elim (stmt_at c (Task.pc t)) [ | none ↦ none | some st ↦ onward_at ends lim t f c st (mach (Task.frame t) (Task.flight t) (bare p)) ] ] ] ] ≡ some u → Turned ends lim t p u
+    pend (some r) ep h = absurd (cc h)
+    pend none ep h = fuel (Task.fuel t) ep refl h
+
+-- ---- Own turns and turns that only ask go first
+
+abbrev pub is_some : {A : Type 0} → Option A → Bool
+is_some none = false
+is_some (some a) = true
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (gate : Gate S) (ends : Bool) where
+
+  -- The task's next turn is its own, or only asks the definitions.
+  abbrev pub free : Left → Process → Bool
+  free (running t) p = own t || is_some (onward ends lim t p)
+  free (ended r fr fl) p = false
+
+  -- What is asked of the gate: it holds no such turn back; and if the ends of tasks are to be among these turns, it doesn't
+  -- look whether the other task has ended.
+  abbrev pub Opens : Type 0
+  Opens = ((t : Task) (o : Option Result) (w : Process × S) → free (running t) w.0 ≡ true → gate t o w ≡ true)
+    × (ends ≡ true → (t : Task) (o r : Option Result) (w : Process × S) → gate t o w ≡ gate t r w)
+
+  abbrev Lets : Left → Process → Type 0
+  Lets a p = Goes fa lim gate (λ p q. definitions p ≡ definitions q) a p
+
+  free-same : (a : Left) (p q : Process) → definitions p ≡ definitions q → free a p ≡ free a q
+  free-same (running t) p q e = ap (λ d. own t || is_some (defined_by d)) e
+    where
+      defined_by : Store × ℕ → Option Left
+      defined_by d = onward ends lim t (defining d)
+  free-same (ended r fr fl) p q e = refl
+
+  taken : Opens → (t : Task) (p : Process) (u : Left)
+      → ((q : Process) (s : S) → definitions p ≡ definitions q → one fa lim t (q, s) ≡ (u, (q, s))) → ((over u ≡ none) ⊎ (ends ≡ true)) → free (running t) p ≡ true → Lets (running t) p
+  taken g t p u k o e =
+    (u, λ b q s m.
+        let lets_on : gate t (over b) (q, s) ≡ true = g.0 t (over b) (q, s) (sym (free-same (running t) p q m) ∙ e) in
+        (lets_on, ap (λ c. cond {A = Two S} c ((one fa lim t (q, s)).0, b, (one fa lim t (q, s)).1) (running t, b, (q, s))) lets_on
+          ∙ ap {A = Left × (Process × S)} {B = Two S} (λ r. (r.0, b, r.1)) (k q s m)),
+      unseen o)
+    where
+      unseen : ((over u ≡ none) ⊎ (ends ≡ true)) → (r : Task) (w : Process × S) → gate r (over u) w ≡ gate r none w
+      unseen (inl n) r w = ap (λ o. gate r o w) n
+      unseen (inr n) r w = g.1 n r (over u) none w
+
+  lets : Opens → (a : Left) (p : Process) → free a p ≡ true → Lets a p
+  lets g (ended r fr fl) p e = absurd (cc e)
+  lets g (running t) p e = which (own t) (onward ends lim t p) refl refl e
+    where
+      which : (b : Bool) (o : Option Left) → own t ≡ b → onward ends lim t p ≡ o → (b || is_some o) ≡ true → Lets (running t) p
+      which true o eb eo h = let k = own-turn t eb in taken g t p (running k.0) (λ q s m. k.1 S fa lim (q, s)) (inl refl) e
+      which false (some u) eb eo h = let k = ask-turn ends lim t p u eo in taken g t p u (k.0 S fa) k.1 e
+      which false none eb eo h = absurd (cc h)
+
+  pub asking : Opens → Kind fa lim gate free
+  asking g = record {
+    Same = λ p q. definitions p ≡ definitions q;
+    same = λ p. refl;
+    kept = λ a p q m e. sym (free-same a p q m) ∙ e;
+    goes = λ a p e. lets g a p e
+  }
+
+  -- Such a turn changes places with every turn of the other task that leaves the definitions, the bindings and the types as
+  -- they are, whatever that turn does to the objects, prints or asks of the binding.
+  pub ask-swap : Opens → (c : Bool) (x : Two S) → frees fa lim gate free c x ≡ true → definitions x.2.0 ≡ definitions (go fa lim gate (not c) x).2.0
+      → go fa lim gate c (go fa lim gate (not c) x) ≡ go fa lim gate (not c) (go fa lim gate c x)
+  unfolding asking
+  ask-swap g c x e m = free-swap fa lim gate free (asking g) c x e m
+
+  -- Nobody sees it, and neither locks the other out.
+  pub ask-unseen : Opens → (c : Bool) (x : Two S) → frees fa lim gate free c x ≡ true
+      → ((go fa lim gate c x).2 ≡ x.2) × (task_of fa lim gate (not c) (go fa lim gate c x) ≡ task_of fa lim gate (not c) x)
+  ask-unseen g c x e = let h = free-unseen fa lim gate free (asking g) c x e in (h.1, h.2)
+
+  pub ask-locks-nothing : Opens → (c : Bool) (x : Two S) → frees fa lim gate free c x ≡ true → definitions x.2.0 ≡ definitions (go fa lim gate (not c) x).2.0
+      → (may fa lim gate c x ≡ true) × (may fa lim gate c (go fa lim gate (not c) x) ≡ true) × (frees fa lim gate free c (go fa lim gate (not c) x) ≡ true)
+        × (may fa lim gate (not c) (go fa lim gate c x) ≡ may fa lim gate (not c) x)
+  unfolding asking
+  ask-locks-nothing g c x e m =
+    let h = free-unseen fa lim gate free (asking g) c x e in let k = free-locks-nothing fa lim gate free (asking g) c x e m in (h.0, k.0, k.1, h.3)
+
+  -- No turn of the order defines anything: no binding, no method, no type.
+  abbrev pub DefinesNothing : Two S → List Bool → Type 0
+  DefinesNothing x [] = Unit {0}
+  DefinesNothing x (c ∷ s) = (definitions x.2.0 ≡ definitions (go fa lim gate c x).2.0) × DefinesNothing (go fa lim gate c x) s
+
+  nothing-steady : (g : Opens) (x : Two S) (s : List Bool) → DefinesNothing x s → Steady fa lim gate free (asking g) x s
+  unfolding asking
+  nothing-steady g x [] d = tt
+  nothing-steady g x (c ∷ s) d = (d.0, nothing-steady g (go fa lim gate c x) s d.1)
+
+  steady-nothing : (g : Opens) (x : Two S) (s : List Bool) → Steady fa lim gate free (asking g) x s → DefinesNothing x s
+  unfolding asking
+  steady-nothing g x [] d = tt
+  steady-nothing g x (c ∷ s) d = (d.0, steady-nothing g (go fa lim gate c x) s d.1)
+
+  -- Whatever an order reaches that defines nothing, an order that takes own turns and turns that only ask first reaches too, in
+  -- as many turns.
+  pub ask-first : Opens → (x : Two S) (s : List Bool) → DefinesNothing x s → Still fa lim gate free (run fa lim gate s x) → Sorted fa lim gate free x s
+  unfolding asking
+  ask-first g x s d q = free-first fa lim gate free (asking g) x s (nothing-steady g x s d) q
+
+  -- To see that no order of two tasks defines anything, it is enough to see it of the orders that take own turns and turns that
+  -- only ask first: of those that are tried.
+  pub ask-watched : Opens → (x : Two S) → ((s : List Bool) → First fa lim gate free x s → DefinesNothing x s) → (s : List Bool) → DefinesNothing x s
+  ask-watched g x w s = steady-nothing g x s (watched fa lim gate free (asking g) x (λ r f. nothing-steady g x r (w r f)) s)
+
+  -- So if none of these orders defines anything, they reach all that any order reaches.
+  pub ask-enough : Opens → (x : Two S) → ((s : List Bool) → First fa lim gate free x s → DefinesNothing x s)
+      → (s : List Bool) → Still fa lim gate free (run fa lim gate s x) → Sorted fa lim gate free x s
+  ask-enough g x w s q = ask-first g x s (ask-watched g x w s) q
