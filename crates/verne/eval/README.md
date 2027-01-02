@@ -1125,10 +1125,10 @@ The same run as a driver makes it, one turn at a time, its events told as they h
 | `versions_run-after`, `entered-after`, `entered-quiet` | Events before the state's own stay before what the run leaves, for a check that is `Blind`. |
 | `frame-in`, `frame-past`, `code-past` | A frame's code is the program's where the program has it, and past the end of its bodies a version's. |
 
-## Exported lemmas (`lemmas/OwnTurn.antt`, #4600)
+## Exported lemmas (`lemmas/OwnTurn.antt`, `lemmas/AskTurn.antt`, #4600)
 
 Two tasks take turns on main's machine, over one process: which turns may change places, so that not every order of them has to
-be tried. A turn is one statement. The file's header lists the turns that don't change places, with an example each.
+be tried. A turn is one statement. The header of `OwnTurn.antt` lists the turns that don't change places, with an example each.
 
 | Name | Says |
 |---|---|
@@ -1136,8 +1136,18 @@ be tried. A turn is one statement. The file's header lists the turns that don't 
 | `own-swap`, `own-unseen` | So it may be done before or after any turn of the other task, which doesn't see whether it was done. |
 | `own-locks-nothing` | Neither decides whether the other may go. |
 | `own-first` | What some order reaches, if no own turn is left there, an order that takes own turns first reaches in as many turns. Nothing may hold an own turn back. |
+| `Kind`, `free-first` | The same for any kind of turns, given what they look at, a test for them, and that a turn that the test accepts does the same wherever that is equal and changes nothing. The order's other turns have to leave it as it was (`Steady`). |
+| `watched` | If the orders that take such turns first leave it as it was, every order does. |
+| `onward`, `ask-turn`, `ask-swap` | **A turn that only asks the definitions (the read of a global, the start of a call whose types are all made) changes places with every turn of the other task that leaves definitions, bindings and types as they are**, whatever that turn does to objects, prints or asks of the binding. |
+| `ask-unseen`, `ask-locks-nothing` | The other task doesn't see it, and neither decides whether the other may go. |
+| `ask-first`, `ask-enough` | `own-first` with these turns beside the task's own, for programs that define nothing while the tasks run. It's enough to see that in the orders that are tried: compare `definitions` before and after each of their turns. |
+| `calm-call` (`lemmas/CalmCall.antt`) | The start of a call that passes the test `call_asks` gives the same whatever objects there are, and changes only types and told events. |
 | `OnCell`, `cells-swap`, `cells-lock-nothing` | Two turns that each look at and change at most one cell change places if the cells are two or neither turn writes, and neither decides whether the other may go. |
 | `FieldTurn`, `fields-swap` | The same for Core's `getfield` and `setfield!` where they give a value and make no type. |
+
+The first call of a method with arguments of given types makes the type of that call, so it doesn't only ask; the next such call
+does (`lemmas/AskExample.antt`, on `f(2)`). Constructors, calls with keywords, `rethrow` and `isa` with a type that has type
+variables don't pass the test either.
 
 The two tasks are two machines' states side by side. Main has no scheduler yet: when a task may go is a parameter (`Gate`).
 
