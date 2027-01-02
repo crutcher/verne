@@ -87,9 +87,13 @@ would run (`own.rt`):
 - **The changed method itself:** "not known", with the call.
 - **A method whose text may come to a changed one:** also "not known". This goes by the names that the text calls, without their types,
   and so says "may" too often: `mod(5, 3)` may come to any changed `<=`. A note says what holds in Verne itself.
-- **Neither:** the answer stands.
-- **Printing and errors** (`println`, `string`, `error`, …): nearly all of Base can be reached from there. They are named in a note and
-  not followed, and neither are functions whose method Verne's Base doesn't have.
+- **A method that Verne's Base doesn't have,** as for `isspace('a')`: also "not known".
+- **None of these:** the answer stands.
+
+Two things aren't followed, and there the answer says nothing about Julia:
+
+- **Printing and errors** (`println`, `string`, `error`, …): nearly all of Base can be reached from there. A note names them.
+- **Julia's own reading of the program:** Verne expands macros and carries out `import A: f` by itself, and Julia uses Base for both.
 
 It is tested, not proved, and a difference that Verne's two runs do show is always reported. The way out is to let such calls run
 Base's text in both versions.
