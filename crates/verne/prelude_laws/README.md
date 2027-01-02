@@ -50,6 +50,8 @@ needs a step for each branch: `CheckedAddBase`.
 | [`BaseCalls`](lemmas/BaseCalls.antt) | The bodies of Base's `x != y` and `x > y`, wherever `==`, `!` and `<` are Verne's. |
 | [`Straight`](lemmas/Straight.antt) | `straight`: a function's law from one script, if its body has no loop. `gives-call`: from a function's law to `Program.Gives`. |
 | [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
+| [`Shortcuts`](lemmas/Shortcuts.antt) | The laws of `!=`, `>`, `mygcd` and `fib` as exact shortcuts of the machine (#4578), one line each: from the call's first statement to where the caller goes on, loops and calls included. |
+| [`CountedCalls`](lemmas/CountedCalls.antt) | The same with the number of turns: 7 for `!=`, 5 for `>`, and `15 + 21 * r` for `mygcd`, where `r` is how often its loop goes round (`rounds-of`). |
 | [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
 | [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
 
