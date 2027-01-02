@@ -20,7 +20,7 @@ use syntax::parser::same_head;
 use syntax::tree::Head;
 
 use crate::linearize::{any_flag, any_names, names_it, any_types, conv_flags, ctor_types, last_va, self_and, strip, va_ok, Def};
-use crate::linearize::{distinct, is_call, part_names, picks, where_parts};
+use crate::linearize::{distinct, is_call, nth_static, part_names, picks, where_parts};
 use crate::linearize::{any_kw, block_app_l, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
 use ir::linear::LTarget;
 use crate::scopes::Res;
@@ -123,13 +123,15 @@ pub struct RCtx {
     pub ssa: Vec<(Vec<u8>, Value)>,
     /// The exception the innermost catch block around the node handles (#1637), if any.
     pub caught: Option<Box<Exception>>,
+    /// The static parameters of the enclosing `where` (#975), the first outermost.
+    pub statics: Vec<Vec<u8>>,
 }
 
 impl Model for RCtx {
     ghost Value = { rv.RCtx };
     ghost RCtx = {
-        λ names in_loop target pos count elem ssa caught.
-            record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa; caught = caught }
+        λ names in_loop target pos count elem ssa caught statics.
+            record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa; caught = caught; statics = statics }
     };
 }
 
@@ -165,7 +167,16 @@ fn with_ssa_r(c: &RCtx, x: Vec<u8>, w: Value) -> RCtx
     for p in &c.ssa {
         ssa.push((copy(&p.0), p.1.clone()));
     }
-    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa, caught: c.caught.clone() }
+    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa, caught: c.caught.clone(), statics: copy_names(&c.statics) }
+}
+
+/// The context with the static parameter `x` bound to `w` too (`rv.with_static_r`, #975).
+fn with_static_r(c: &RCtx, x: &[u8], w: Value) -> RCtx
+    ensures { result ≡ rv.with_static_r c.now x.now w }
+{
+    let mut inner = with_ssa_r(c, copy(x), w);
+    inner.statics.push(copy(x));
+    inner
 }
 
 
@@ -903,7 +914,7 @@ fn indices_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, t: &Value, k: u
         Some(i) => {
             let at = RCtx {
                 names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
-                caught: c.caught.clone(),
+                caught: c.caught.clone(), statics: copy_names(&c.statics),
             };
             match reval(host, f, &at, i, s) {
                 Flow::Val(v) => {
@@ -1406,7 +1417,7 @@ fn tvars_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, env: Vec<(Vec<u8>
         None => wmethod_types_r(host, name, d, &env, ts, Vec::new(), s),
         Some((p, rest)) => match tvar_r(host, f, c, dup_res(&p.1), s) {
             Flow::Val(w) => {
-                let inner = with_ssa_r(c, copy(&p.0), w.clone());
+                let inner = with_static_r(c, &p.0, w.clone());
                 let mut all = env;
                 all.push((copy(&p.0), w));
                 tvars_r(host, f, &inner, all, rest, name, d, ts, s)
@@ -1490,7 +1501,7 @@ fn struct_tvars_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, env: Vec<(
         None => wstruct_r(host, t, mu, ns, sup, ts, &env, s),
         Some((p, rest)) => match tvar_r(host, f, c, dup_res(&p.1), s) {
             Flow::Val(w) => {
-                let inner = with_ssa_r(c, copy(&p.0), w.clone());
+                let inner = with_static_r(c, &p.0, w.clone());
                 let mut all = env;
                 all.push((copy(&p.0), w));
                 struct_tvars_r(host, f, &inner, all, rest, t, mu, ns, sup, ts, s)
@@ -1913,7 +1924,7 @@ fn while_r<O: Told, F: Foreign>(host: &Host, fuel: u64, f: u64, c: &RCtx, k: &Re
         Flow::Val(Value::Bool(true)) => {
             let inner = RCtx {
                 names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
-                caught: c.caught.clone(),
+                caught: c.caught.clone(), statics: copy_names(&c.statics),
             };
             match reval(host, f, &inner, dup_res(body), s) {
                 Flow::Val(_) => while_r(host, fuel - 1, f, c, k, body, s),
@@ -2130,7 +2141,7 @@ fn iter_r<O: Told, F: Foreign>(host: &Host, fuel: u64, f: u64, c: &RCtx, later: 
                                     Flow::Val(sv) => {
                                         let inner = RCtx {
                                             names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: ev, ssa: copy_ssa_r(&c.ssa),
-                                            caught: c.caught.clone(),
+                                            caught: c.caught.clone(), statics: copy_names(&c.statics),
                                         };
                                         match reval(host, f, &inner, dup_res(body), s) {
                                             Flow::Val(_) => next_r(host, fuel - 1, f, c, later, iv, body, sv, s),
@@ -2184,7 +2195,7 @@ fn caught_r(c: &RCtx, y: Exception) -> RCtx
 {
     RCtx {
         names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
-        caught: Some(Box::new(y)),
+        caught: Some(Box::new(y)), statics: copy_names(&c.statics),
     }
 }
 
@@ -2597,6 +2608,13 @@ pub fn reval<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, r: Res, s: &mut
             let (ps, m) = where_parts(Res::Where(x, p));
             where_r(host, g, c, &ps, m, s)
         }
+        Res::Static(k) => match nth_static(&c.statics, k) {
+            Some(x) => match ssa_val(&x, &c.ssa) {
+                Some(w) => Flow::Val(w),
+                None => Flow::Stop(Stop::Threw(Exception::Unsupported)),
+            },
+            None => Flow::Stop(Stop::Threw(Exception::Unsupported)),
+        },
         _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }
@@ -2618,7 +2636,7 @@ pub fn reval_calls<O: Told, F: Foreign>(host: &Host, f: u64, names: Vec<Vec<u8>>
         locals.push(None);
         k += 1;
     }
-    let c = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
+    let c = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None, statics: Vec::new() };
     let at = store::newest(&p);
     let mut binding = binding;
     binding.hear(events_past(&p.trace, 0));
