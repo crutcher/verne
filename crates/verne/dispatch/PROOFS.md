@@ -6,6 +6,7 @@ What `dispatch` claims, and how each claim stands (#369; the format is `tools/ty
 |---|---|---|---|
 | `dispatch.code` | `dispatch`, `live`, `verdict`, `applicable`, `static_params`, `static_slots`, `beats3` and `beats`, the open-type call's `dispatch_open` and `static_slots_o`, and the cache's `new_cache`, `probe`, `remember` and `dispatch_cached`, are their specs (`specs/Lib.antt`), in a well-formed store of at most `2^32` nodes | proved: `dispatch` | `types.fast-sub`, `types.specific` |
 | `dispatch.runs` | the entry `dispatch` runs is applicable, and beats every other applicable entry | proved: `dispatch-runs` | `dispatch.code` |
+| `dispatch.near` | an entry that a search passes over by its first slot alone (`slot_misses`) has the verdict `No`, for every store, table, world and type (#1175) | proved: `slot-missed` | `dispatch.code` |
 | `dispatch.none` | when `dispatch` finds no method, no entry is applicable | proved: `dispatch-none` | `dispatch.code` |
 | `dispatch.ambiguous` | when `dispatch` reports an ambiguity, the entries it gives are the applicable ones, there is one at least, and none of them beats every other | proved: `dispatch-ambiguous` | `dispatch.code` |
 | `dispatch.gave-up` | when `dispatch` gives up, an entry's verdict gave up, or the comparison of two applicable entries did (#1234) | proved: `dispatch-gave-up` | `dispatch.code`, `types.sub_closed-ok` |

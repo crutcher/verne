@@ -1,11 +1,14 @@
 //! Turns made ahead of the machine's loop (`ahead::Ahead`): a stretch of them, over the same states, without what a turn of the loop
-//! goes through for the binding, and with a memory. Within a stretch the process doesn't change, nor the world that the code runs
-//! in; so a global reads as it read before, and a call of the same function on arguments of the same types enters the same body.
-//! Both are remembered while the stretch lasts, and forgotten after.
+//! goes through for the binding, and with a memory. Within a stretch the heap may change and types may be added to the store; nothing
+//! else of the process does, nor the world that the code runs in. So a global reads as it read before, and a call of the same function
+//! or type on arguments of the same types enters the same body. Both are remembered while the stretch lasts, and forgotten after; the bodies
+//! also once the store has grown, as a new type may change what dispatch answers from it.
 //!
-//! A stretch goes on over the statements that change nothing but the frames: operands, slots, jumps, returns to a caller, a call of
-//! one of the program's own methods, and a call of a builtin that neither changes the process nor prints, where its answer is a
-//! value. It stops before anything else, and the loop's own turn makes it.
+//! A stretch goes on over operands, slots, jumps, returns to a caller, a call of one of the program's own methods or constructors, the
+//! making of an immutable struct from all its fields, `Core.apply_type` where the type is in the store or only closed types are put together
+//! (`reflect::type_there`), and a call of a builtin that doesn't print and changes at most the heap and the store's end, where its answer
+//! is a value. Three builtins that write the heap are left out: `swapfield!`, `replacefield!` and `pointerset`. It stops before those and
+//! anything else, and the loop's own turn makes it.
 
 use crate::ahead::Ahead;
 use crate::builtins::{binary, builtin_of, unary, value_op};
@@ -16,13 +19,14 @@ use crate::ops::{canon, op_of};
 use crate::store;
 use crate::unheld::{unheld, own_call, win_ids};
 use base::int64;
-use base::values::{same_bytes, Outcome, Value};
+use base::values::{same_bytes, Outcome, TyRef, Value};
 use core::marker::Model;
-use dispatch::Dispatched;
+use dispatch::{new_cache, Dispatched};
 use ir::{Module, Operand, Rhs, Stmt, Target};
 use lexer::scan::same;
-use types::builtins::{BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, STRING, SUBSTRING_STRING, SYMBOL, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
+use types::builtins::{ANYTYPE, BIGFLOAT, BIGINT, BOOL, CHAR, FLOAT64, INT128, INT16, INT32, INT64, INT8, MODULE, NOTHING, STRING, SUBSTRING_STRING, SYMBOL, TYPEOFBOTTOM, UINT128, UINT16, UINT32, UINT64, UINT8, UNITRANGE_INT64};
 use types::nodes::is_bottom;
+use types::type_of::type_kind;
 use types::{find, Node};
 use xir::XStmt;
 
@@ -32,11 +36,12 @@ ghost { use Rattle.eval.specs.Lemmas.Stretch as lem };
 ghost { use Rattle.eval.specs.Lemmas.Pinned as pin };
 ghost { use Rattle.eval.specs.Lemmas.Operating as opr };
 ghost { use Rattle.eval.specs.Lemmas.Quiet as qt };
+ghost { use Rattle.eval.specs.Lemmas.Appending as app };
 ghost { use Rattle.eval.specs.Ops as ops };
 ghost { use Rattle.eval.specs.Process as prs };
 ghost { from Prim.Native.Nat use ℕ };
 ghost { use Rattle.base.specs as bs };
-ghost { from std.List use ◌∷◌ };
+ghost { from std.List use List, [], ◌∷◌, ◌++◌ };
 
 /// What global `name` of module `of` read (`sp.Held`).
 #[derive(Drop)]
@@ -51,18 +56,205 @@ impl Model for Held {
     ghost Held = { λ of name val. record { of = of; name = name; val = val } };
 }
 
-/// The body, from 0, that a call of function `num`, named `own`, on values of types `tags` enters (`sp.Pin`).
+/// By what a call looks a value up: the declaration that its type is, or, for a closed type, the type's own handle (`sp.Key`).
+#[derive(Clone, Copy, Drop)]
+pub enum Key {
+    Decl(u32),
+    Type(u32),
+}
+
+impl Model for Key {
+    ghost Value = { sp.Key };
+    ghost Decl = { sp.by_decl };
+    ghost Type = { sp.by_type };
+}
+
+/// Whether two keys are the same (`sp.key_is`).
+fn key_is(a: Key, b: Key) -> bool
+    ensures { result ≡ sp.key_is a b }
+{
+    match (a, b) {
+        (Key::Decl(x), Key::Decl(y)) => x == y,
+        (Key::Type(x), Key::Type(y)) => x == y,
+        (Key::Decl(_), Key::Type(_)) => false,
+        (Key::Type(_), Key::Decl(_)) => false,
+    }
+}
+
+/// The body, from 0, that a call of the callee of key `key`, named `own`, on values of keys `tags` enters (`sp.Pin`).
 #[derive(Drop)]
 pub struct Pin {
-    num: u32,
+    key: Key,
     own: Vec<u8>,
-    tags: Vec<u32>,
+    tags: Vec<Key>,
     body: usize,
 }
 
 impl Model for Pin {
     ghost Value = { sp.Pin };
-    ghost Pin = { λ num own tags body. record { num = num; own = own; tags = tags; body = body } };
+    ghost Pin = { λ key own tags body. record { key = key; own = own; tags = tags; body = body } };
+}
+
+/// Where what is remembered stands, by a hash: of each entry its hash, and, where there are more than 16, a table of `slots`, each the
+/// place of an entry, from 1, or 0. It is a hint: what a look-up finds is compared with what was asked, and no proof rests on it.
+#[derive(Drop)]
+struct Index {
+    hashes: Vec<u64>,
+    slots: Vec<u32>,
+}
+
+/// One more number in a hash.
+fn mixed(h: u64, x: u64) -> u64 {
+    let y = (h ^ x).wrapping_mul(1099511628211);
+    y ^ (y >> 29)
+}
+
+/// The slot that hash `h` tries after `i` others, of `n`, a power of two.
+fn slot(h: u64, i: usize, n: usize) -> usize {
+    (((h & 4294967295) as u32) as usize).wrapping_add(i) & n.wrapping_sub(1)
+}
+
+/// Puts entry `e`, counted from 1, of hash `h`, in the first free slot from its own on.
+fn place(slots: &mut Vec<u32>, h: u64, e: u32) {
+    let n = slots.len();
+    for i in 0..n {
+        let j = slot(h, i, n);
+        if j >= slots.len() {
+            return;
+        }
+        if slots[j] == 0 {
+            slots[j] = e;
+            return;
+        }
+    }
+}
+
+impl Index {
+    fn new() -> Index {
+        Index { hashes: Vec::new(), slots: Vec::new() }
+    }
+
+    /// One more entry, of hash `h`. The table stays at most half full.
+    fn note(&mut self, h: u64) {
+        self.hashes.push(h);
+        let n = self.hashes.len();
+        if (n <= 16) | (n >= 4294967296) {
+            return;
+        }
+        if n <= self.slots.len() / 2 {
+            place(&mut self.slots, h, n as u32);
+            return;
+        }
+        let size = if self.slots.len() < 64 { 64 } else { self.slots.len().wrapping_mul(4) };
+        let mut slots: Vec<u32> = Vec::new();
+        for _ in 0..size {
+            slots.push(0);
+        }
+        let mut k: u32 = 0;
+        for &g in &self.hashes {
+            k = k.wrapping_add(1);
+            place(&mut slots, g, k);
+        }
+        self.slots = slots;
+    }
+
+    /// Whether there are so few entries that there is no table: then they are looked through one after the other, and no hash is made.
+    fn few(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// The next entry that may have hash `h`, after `from` steps of the search, and the steps before it.
+    fn seek(&self, h: u64, from: usize) -> Option<(usize, usize)> {
+        let n = self.slots.len();
+        for i in from..n {
+            let e = *self.slots.get(slot(h, i, n))?;
+            if e == 0 {
+                return None;
+            }
+            let e = e.wrapping_sub(1) as usize;
+            if *self.hashes.get(e)? == h {
+                return Some((e, i));
+            }
+        }
+        None
+    }
+}
+
+/// The globals' values that a stretch remembers, the oldest first.
+#[derive(Drop)]
+pub struct Names {
+    all: Vec<Held>,
+    at: Index,
+}
+
+impl Model for Names {
+    ghost Value = { List sp.Held };
+    ghost Names = { λ all at. all };
+}
+
+/// A name's hash.
+fn hash_of(n: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for &b in n {
+        h = mixed(h, b as u64);
+    }
+    h
+}
+
+impl Names {
+    fn new() -> Names
+        ensures { result ≡ [] }
+    {
+        Names { all: Vec::new(), at: Index::new() }
+    }
+
+    /// Remembers one more.
+    fn push(&mut self, h: Held)
+        ensures { self.new ≡ self.old ++ (h ∷ []) }
+    {
+        self.at.note(hash_of(&h.name));
+        self.all.push(h);
+    }
+}
+
+/// The bodies that a stretch remembers, the oldest first.
+#[derive(Drop)]
+pub struct Pins {
+    all: Vec<Pin>,
+    at: Index,
+}
+
+impl Model for Pins {
+    ghost Value = { List sp.Pin };
+    ghost Pins = { λ all at. all };
+}
+
+/// A hash with key `k` in it.
+fn with_key(h: u64, k: Key) -> u64 {
+    match k {
+        Key::Decl(d) => mixed(h, d as u64),
+        Key::Type(t) => mixed(mixed(h, 4294967296), t as u64),
+    }
+}
+
+impl Pins {
+    fn new() -> Pins
+        ensures { result ≡ [] }
+    {
+        Pins { all: Vec::new(), at: Index::new() }
+    }
+
+    /// Remembers one more.
+    fn push(&mut self, k: Pin)
+        ensures { self.new ≡ self.old ++ (k ∷ []) }
+    {
+        let mut h = with_key(14695981039346656037, k.key);
+        for &g in &k.tags {
+            h = with_key(h, g);
+        }
+        self.at.note(h);
+        self.all.push(k);
+    }
 }
 
 /// Whether two modules are the same.
@@ -78,8 +270,8 @@ fn same_of(a: Module, b: Module) -> bool
     }
 }
 
-/// What global `n` of module `g` read, where that is remembered.
-fn held(names: &[Held], g: Module, n: &[u8]) -> Option<Value>
+/// The value that one of these few names has.
+fn among(names: &[Held], g: Module, n: &[u8]) -> Option<Value>
     ensures { (p : prs.Process) (w : ℕ) (v : _) → lem.Helds p w names.now → result ≡ Some v → spec.read_in g w n.now p ≡ bs.ok v }
 {
     for h in names {
@@ -92,8 +284,30 @@ fn held(names: &[Held], g: Module, n: &[u8]) -> Option<Value>
     None
 }
 
+/// What global `n` of module `g` read, where that is remembered.
+fn held(names: &Names, g: Module, n: &[u8]) -> Option<Value>
+    ensures { (p : prs.Process) (w : ℕ) (v : _) → lem.Helds p w names.now → result ≡ Some v → spec.read_in g w n.now p ≡ bs.ok v }
+{
+    if names.at.few() {
+        return among(&names.all, g, n);
+    }
+    let k = hash_of(n);
+    let mut from: usize = 0;
+    for _ in 0..names.all.len() {
+        let (i, step) = names.at.seek(k, from)?;
+        let h = names.all.get(i)?;
+        if same_bytes(&h.name, n) {
+            if same_of(h.of, g) {
+                return Some(h.val.clone());
+            }
+        }
+        from = step.wrapping_add(1);
+    }
+    None
+}
+
 /// An operand's value, if it has one; a global's is remembered.
-fn value_of(c: &Code, x: &Operand, m: &Machine, names: &mut Vec<Held>) -> Option<Value>
+fn value_of(c: &Code, x: &Operand, m: &Machine, names: &mut Names) -> Option<Value>
     requires { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.old }
     ensures kept { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.new }
     ensures { (v : _) → result ≡ Some v → spec.read c.now x.now m.now ≡ bs.ok v }
@@ -116,44 +330,45 @@ fn value_of(c: &Code, x: &Operand, m: &Machine, names: &mut Vec<Held>) -> Option
     }
 }
 
-/// The declaration that a value's type is (`sp.tag`).
-fn tag(v: &Value) -> Option<u32>
+/// A value's key (`sp.tag`); none for a tuple, whose type is made of its elements', and for an open type.
+fn tag(v: &Value) -> Option<Key>
     ensures { result ≡ sp.tag v.now }
 {
     match v {
-        Value::Int(_) => Some(INT64),
-        Value::Float(_) => Some(FLOAT64),
-        Value::Bool(_) => Some(BOOL),
-        Value::Nothing => Some(NOTHING),
-        Value::Range(_, _) => Some(UNITRANGE_INT64),
-        Value::Function(d, _) => Some(*d),
-        Value::Instance(d, _, _) => Some(*d),
-        Value::Symbol(_) => Some(SYMBOL),
-        Value::Ref(d, _, _) => Some(*d),
-        Value::Str(_) => Some(STRING),
-        Value::Char(_) => Some(CHAR),
-        Value::UInt8(_) => Some(UINT8),
-        Value::Int8(_) => Some(INT8),
-        Value::UInt16(_) => Some(UINT16),
-        Value::Int16(_) => Some(INT16),
-        Value::UInt32(_) => Some(UINT32),
-        Value::Int32(_) => Some(INT32),
-        Value::UInt64(_) => Some(UINT64),
-        Value::Int128(_, _) => Some(INT128),
-        Value::UInt128(_, _) => Some(UINT128),
-        Value::Sub(_, _, _) => Some(SUBSTRING_STRING),
-        Value::Module(_, _) => Some(MODULE),
-        Value::BigInt(_) => Some(BIGINT),
-        Value::BigFloat(_) => Some(BIGFLOAT),
-        Value::Ptr(d, _, _) => Some(*d),
+        Value::Int(_) => Some(Key::Decl(INT64)),
+        Value::Float(_) => Some(Key::Decl(FLOAT64)),
+        Value::Bool(_) => Some(Key::Decl(BOOL)),
+        Value::Nothing => Some(Key::Decl(NOTHING)),
+        Value::Range(_, _) => Some(Key::Decl(UNITRANGE_INT64)),
+        Value::Function(d, _) => Some(Key::Decl(*d)),
+        Value::Instance(d, _, _) => Some(Key::Decl(*d)),
+        Value::Symbol(_) => Some(Key::Decl(SYMBOL)),
+        Value::Ref(d, _, _) => Some(Key::Decl(*d)),
+        Value::Str(_) => Some(Key::Decl(STRING)),
+        Value::Char(_) => Some(Key::Decl(CHAR)),
+        Value::UInt8(_) => Some(Key::Decl(UINT8)),
+        Value::Int8(_) => Some(Key::Decl(INT8)),
+        Value::UInt16(_) => Some(Key::Decl(UINT16)),
+        Value::Int16(_) => Some(Key::Decl(INT16)),
+        Value::UInt32(_) => Some(Key::Decl(UINT32)),
+        Value::Int32(_) => Some(Key::Decl(INT32)),
+        Value::UInt64(_) => Some(Key::Decl(UINT64)),
+        Value::Int128(_, _) => Some(Key::Decl(INT128)),
+        Value::UInt128(_, _) => Some(Key::Decl(UINT128)),
+        Value::Sub(_, _, _) => Some(Key::Decl(SUBSTRING_STRING)),
+        Value::Module(_, _) => Some(Key::Decl(MODULE)),
+        Value::BigInt(_) => Some(Key::Decl(BIGINT)),
+        Value::BigFloat(_) => Some(Key::Decl(BIGFLOAT)),
+        Value::Ptr(d, _, _) => Some(Key::Decl(*d)),
         Value::Tuple(_) => None,
+        Value::Type(TyRef::TyA(h), _) => Some(Key::Type(*h)),
         Value::Type(_, _) => None,
         Value::Undef => None,
     }
 }
 
-/// Whether the values' types are the declarations `ks`, one for one (`sp.tagged`).
-fn tagged(ks: &[u32], vs: &[Value]) -> bool
+/// Whether the values' keys are `ks`, one for one (`sp.tagged`).
+fn tagged(ks: &[Key], vs: &[Value]) -> bool
     ensures { result ≡ sp.tagged ks.now vs.now }
 {
     if ks.len() != vs.len() {
@@ -163,7 +378,7 @@ fn tagged(ks: &[u32], vs: &[Value]) -> bool
     while i < ks.len() {
         match tag(&vs[i]) {
             Some(j) => {
-                if j != ks[i] {
+                if !key_is(j, ks[i]) {
                     return false;
                 }
             }
@@ -174,9 +389,9 @@ fn tagged(ks: &[u32], vs: &[Value]) -> bool
     true
 }
 
-/// The values' types, where each is a declaration.
-fn tags_of(vs: &[Value]) -> Option<Vec<u32>> {
-    let mut ks: Vec<u32> = Vec::new();
+/// The values' keys, where each has one.
+fn tags_of(vs: &[Value]) -> Option<Vec<Key>> {
+    let mut ks: Vec<Key> = Vec::new();
     for v in vs {
         match tag(v) {
             Some(k) => ks.push(k),
@@ -186,14 +401,37 @@ fn tags_of(vs: &[Value]) -> Option<Vec<u32>> {
     Some(ks)
 }
 
-/// The handle of the type a call is dispatched on, whose callee's and arguments' types are the declarations `ks` (`sp.tagged_type`),
+/// The node of the type by which values of key `k` are looked up (`sp.key_node`).
+fn key_node(st: &[Node], k: Key) -> Option<Node>
+    ensures { result ≡ sp.key_node st.now k }
+{
+    match k {
+        Key::Decl(d) => Some(Node::Nominal(d)),
+        Key::Type(h) => {
+            if h == ANYTYPE {
+                return None;
+            }
+            let i = h as usize;
+            if i >= st.len() {
+                return None;
+            }
+            match &st[i] {
+                Node::Bottom => Some(Node::Nominal(TYPEOFBOTTOM)),
+                n => Some(Node::TypeEgal(type_kind(n), h)),
+            }
+        }
+    }
+}
+
+/// The handle of the type a call is dispatched on, whose callee's and arguments' keys are `ks` (`sp.tagged_type`),
 /// where the store has it and all its parts already.
-fn type_found(st: &[Node], ks: &[u32]) -> Option<u32>
+fn type_found(st: &[Node], ks: &[Key]) -> Option<u32>
     ensures { (ct : ℕ) → result ≡ Some ct → sp.tagged_type st.now ks.now ≡ (st.now, Some ct) }
 {
     let mut hs: Vec<u32> = Vec::new();
     for &k in ks {
-        match find(st, &Node::Nominal(k)) {
+        let n = key_node(st, k)?;
+        match find(st, &n) {
             Some(h) => {
                 if h >= 4294967296 {
                     return None;
@@ -219,14 +457,14 @@ fn type_found(st: &[Node], ks: &[u32]) -> Option<u32>
     }
 }
 
-/// The body that function `num`, named `own` (the value `fv`), enters on the values `vs`, as the machine's call finds it: where
+/// The body that the callee `fv`, of key `key` and named `own`, enters on the values `vs`, as the machine's call finds it: where
 /// dispatch runs one method, and none of the machine's checks on the way refuses it.
-fn pin(fv: &Value, num: u32, own: &[u8], vs: &[Value], m: &mut Machine) -> Option<Pin>
-    requires { fv.now ≡ bs.function num own.now }
+fn pin(fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine) -> Option<Pin>
+    requires { fv.now ≡ sp.callee key own.now }
     ensures same { m.new ≡ m.old }
     ensures {
-        (k : sp.Pin) → result ≡ Some k → (sp.Pin.num k ≡ num) × (sp.Pin.own k ≡ own.now) × (sp.tagged (sp.Pin.tags k) vs.now ≡ true)
-          × pin.Pins (spec.Machine.process m.old) (spec.frame_at m.old) (sp.Pin.num k) (sp.Pin.own k) (sp.Pin.tags k) (sp.Pin.body k)
+        (k : sp.Pin) → result ≡ Some k → (sp.Pin.key k ≡ key) × (sp.Pin.own k ≡ own.now) × (sp.tagged (sp.Pin.tags k) vs.now ≡ true)
+          × pin.Pins (spec.Machine.process m.old) (spec.frame_at m.old) (sp.Pin.key k) (sp.Pin.own k) (sp.Pin.tags k) (sp.Pin.body k)
     }
 {
     if made_value(store::seals_of(&m.process), fv) {
@@ -236,8 +474,8 @@ fn pin(fv: &Value, num: u32, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
     if !tagged(&tags, vs) {
         return None;
     }
-    let mut ks: Vec<u32> = Vec::new();
-    ks.push(num);
+    let mut ks: Vec<Key> = Vec::new();
+    ks.push(key);
     for &k in &tags {
         ks.push(k);
     }
@@ -262,24 +500,54 @@ fn pin(fv: &Value, num: u32, own: &[u8], vs: &[Value], m: &mut Machine) -> Optio
         return None;
     }
     let body = d.table[j].method as usize;
-    Some(Pin { num, own: own.to_vec(), tags, body })
+    Some(Pin { key, own: own.to_vec(), tags, body })
 }
 
-/// The body remembered for function `num`, named `own`, on the values `vs`.
-fn known(calls: &[Pin], num: u32, own: &[u8], vs: &[Value]) -> Option<usize>
+/// The body that one of these few calls goes to.
+fn pinned(calls: &[Pin], key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
     ensures {
         (p : prs.Process) (w b : ℕ) → lem.Knowns p w calls.now → result ≡ Some b
-          → (ks : _) × pin.Pins p w num own.now ks b × (sp.tagged ks vs.now ≡ true)
+          → (ks : _) × pin.Pins p w key own.now ks b × (sp.tagged ks vs.now ≡ true)
     }
 {
     for k in calls {
-        if k.num == num {
+        if key_is(k.key, key) {
             if tagged(&k.tags, vs) {
                 if same_bytes(&k.own, own) {
                     return Some(k.body);
                 }
             }
         }
+    }
+    None
+}
+
+/// The body remembered for the callee of key `key`, named `own`, on the values `vs`.
+fn known(calls: &Pins, key: Key, own: &[u8], vs: &[Value]) -> Option<usize>
+    ensures {
+        (p : prs.Process) (w b : ℕ) → lem.Knowns p w calls.now → result ≡ Some b
+          → (ks : _) × pin.Pins p w key own.now ks b × (sp.tagged ks vs.now ≡ true)
+    }
+{
+    if calls.at.few() {
+        return pinned(&calls.all, key, own, vs);
+    }
+    let mut h = with_key(14695981039346656037, key);
+    for v in vs {
+        h = with_key(h, tag(v)?);
+    }
+    let mut from: usize = 0;
+    for _ in 0..calls.all.len() {
+        let (i, step) = calls.at.seek(h, from)?;
+        let k = calls.all.get(i)?;
+        if key_is(k.key, key) {
+            if tagged(&k.tags, vs) {
+                if same_bytes(&k.own, own) {
+                    return Some(k.body);
+                }
+            }
+        }
+        from = step.wrapping_add(1);
     }
     None
 }
@@ -348,23 +616,34 @@ fn operated(k: u64, vs: &[Value]) -> Option<Value>
     None
 }
 
-/// What operation `k`, one that changes nothing and prints nothing (`qt.quiet_op`), answers for `vs`, where no method of the
-/// program's and no test of the machine's comes before it and the answer is a value: `s_builtin`'s, the machine as it was.
-fn quiet_called(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
-    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.now v }
+/// Whether nothing comes before the builtin `n` on `vs`: no method of the program's, none of the machine's own tests, and no pointer
+/// to make of a number or a number of a pointer (`qt.Clear`).
+fn clear(n: &[u8], vs: &[Value], m: &Machine) -> bool
+    ensures { result ≡ true → qt.Clear n.now vs.now m.now }
 {
-    if !quiet_op(k) {
-        return None;
-    }
-    let n = crate::ops::canon(k);
-    if crate::named_tuples::printing(k, vs) || may_take(n, vs) || meets_base(n, vs, m) {
-        return None;
+    if may_take(n, vs) || meets_base(n, vs, m) {
+        return false;
     }
     let ss = store::seals_of(&m.process);
     let d = store::defs_of(&m.process);
     if eq_inside(ss, d, n, vs) || (closed(n) && all_owned(&d.decls, vs)) || made_reach(ss, d, store::base_globals_of(&m.process), n, vs) {
+        return false;
+    }
+    crate::reflect::cast_asked(d, n, vs).is_none()
+}
+
+/// What operation `k`, one that changes nothing and prints nothing (`qt.quiet_op`), answers by its name `n` for `vs`, where nothing comes before it
+/// and the answer is a value: `s_builtin`'s, the machine as it was.
+fn quiet_called(k: u64, n: &[u8], vs: &[Value], m: &Machine) -> Option<Value>
+    requires quiet { qt.quiet_op k ≡ true }
+    requires name { ops.op_of n.now ≡ k }
+    ensures { (v : _) → result ≡ Some v → qt.Answered k n.now vs.now m.now v m.now }
+{
+    if crate::named_tuples::printing(k, vs) || !clear(n, vs, m) {
         return None;
     }
+    let ss = store::seals_of(&m.process);
+    let d = store::defs_of(&m.process);
     let r = if k == 31 {
         crate::reflect::getfield_p(ss, n, vs, d, store::heap_of(&m.process))
     } else {
@@ -377,25 +656,93 @@ fn quiet_called(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
     }
 }
 
+/// Whether no value is an open type (`app.asks_closed`).
+fn asks_closed(vs: &[Value]) -> bool
+    ensures { result ≡ app.asks_closed vs.now }
+{
+    vs.is_empty() || !crate::builtins::open_type(&vs[0])
+}
+
+/// What operation `k`, one that may write the heap and add types to the store (`qt.heap_op`), answers for `vs`, where nothing comes
+/// before it and the answer is a value: `s_builtin`'s, and the machine as that leaves it. Else the machine is as it was: an exception
+/// leaves the heap alone, and the types that were added go again.
+fn heap_called(k: u64, n: &[u8], vs: &[Value], m: &mut Machine) -> Option<Value>
+    requires heap { qt.heap_op k ≡ true }
+    requires name { ops.op_of n.now ≡ k }
+    ensures { (v : _) → result ≡ Some v → qt.Answered k n.now vs.now m.old v m.new }
+    ensures none { result ≡ None → m.new ≡ m.old }
+{
+    if crate::modules::is_module_call(k, vs) || !asks_closed(vs) || !clear(n, vs, m) {
+        return None;
+    }
+    let len = m.process.store.defs.store.len();
+    let p = &mut m.process;
+    match crate::reflect::call_process(&p.store.seals, n, vs, &mut p.store.defs, &mut p.store.heap) {
+        Outcome::Ok(v) => Some(v),
+        Outcome::Thrown(_) => {
+            if p.store.defs.store.len() != len {
+                p.store.defs.cache = new_cache();
+                p.store.defs.store.truncate(len);
+            }
+            None
+        }
+    }
+}
+
+/// What `Core.apply_type` gives for `vs` (`spec.apply_type_m`), where the type is there or only the store of types grows
+/// (`lem.Applies`). If none, the machine is as it was.
+fn applied(vs: &[Value], m: &mut Machine) -> Option<Value>
+    ensures { (v : _) → result ≡ Some v → lem.Applies vs.now m.old v m.new }
+    ensures none { result ≡ None → m.new ≡ m.old }
+{
+    crate::reflect::type_there(vs, &mut m.process.store.defs)
+}
+
 /// Whether operation `k` changes nothing and prints nothing (`qt.quiet_op`).
 fn quiet_op(k: u64) -> bool
     ensures { result ≡ qt.quiet_op k }
 {
-    (k == 31) | ((1 <= k) & (k <= 138) & !crate::ops::proc_op(k) & (k != 22) & (k != 23) & (k != 127))
+    (k == 31) | ((1 <= k) & (k <= 138) & !crate::ops::proc_op(k) & (k != 22) & (k != 23) & (k != 127)) | (crate::ops::is_intrinsic_op(k) & !crate::ops::proc_op(k))
 }
 
-/// What operation `k` answers for the values, the machine as it was: of scalars by its operator, else as the machine calls it.
-fn answered(k: u64, vs: &[Value], m: &Machine) -> Option<Value>
-    ensures { (v : _) → result ≡ Some v → qt.Answered k vs.now m.now v }
+/// Whether operation `k` may write the heap and add types to the store, and no more (`qt.heap_op`).
+fn heap_op(k: u64) -> bool
+    ensures { result ≡ qt.heap_op k }
 {
-    match operated(k, vs) {
-        Some(v) => Some(v),
-        None => quiet_called(k, vs, m),
+    crate::ops::proc_op(k) & ((k <= 138) | crate::ops::is_ifelse(k) | crate::ops::is_pointerref(k)) & !(crate::ops::is_swapfield(k) | crate::ops::is_replacefield(k) | crate::ops::is_pointerset(k) | crate::ops::is_typevar(k) | crate::ops::is_unionall(k))
+}
+
+/// Whether a stretch goes on over operation `k` (`qt.goes_op`).
+fn goes_op(k: u64) -> bool
+    ensures { result ≡ qt.goes_op k }
+{
+    if (1 <= k) & (k <= 21) {
+        return true;
     }
+    quiet_op(k) || heap_op(k)
+}
+
+/// What operation `k` answers by its name `n` for the values, and the machine that it leaves: of scalars by its operator, where `n` is its
+/// own name, else as the machine calls it.
+fn answered(k: u64, n: &[u8], vs: &[Value], m: &mut Machine) -> Option<Value>
+    requires goes { qt.goes_op k ≡ true }
+    requires name { ops.op_of n.now ≡ k }
+    ensures { (v : _) → result ≡ Some v → qt.Answered k n.now vs.now m.old v m.new }
+    ensures none { result ≡ None → m.new ≡ m.old }
+{
+    if same_bytes(n, canon(k)) {
+        if let Some(v) = operated(k, vs) {
+            return Some(v);
+        }
+    }
+    if quiet_op(k) {
+        return quiet_called(k, n, vs, m);
+    }
+    heap_called(k, n, vs, m)
 }
 
 /// The operands' values, if each has one.
-fn values_of(c: &Code, xs: &[Operand], m: &Machine, names: &mut Vec<Held>) -> Option<Vec<Value>>
+fn values_of(c: &Code, xs: &[Operand], m: &Machine, names: &mut Names) -> Option<Vec<Value>>
     requires { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.old }
     ensures kept { lem.Helds (spec.Machine.process m.now) (spec.frame_at m.now) names.new }
     ensures { (vs : _) → result ≡ Some vs → lem.Reads c.now m.now xs.now vs }
@@ -410,21 +757,32 @@ fn values_of(c: &Code, xs: &[Operand], m: &Machine, names: &mut Vec<Held>) -> Op
     Some(vs)
 }
 
-/// The entry to the method that the function value `fv` runs on `vs`, where it is one of the program's bodies `bs`.
-fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut Vec<Pin>) -> Option<Called>
+/// The entry to the method that `fv`, a function or a type with constructors, runs on `vs`, where it is one of the program's bodies `bs`.
+fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut Pins) -> Option<Called>
     requires { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
     ensures same { m.new ≡ m.old }
     ensures kept { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
     ensures { (r : _) → result ≡ Some r → lem.Enters bs.now fv.now vs.now m.old r }
 {
-    let Value::Function(num, own) = fv else {
-        return None;
-    };
-    let num = *num;
-    let b = match known(calls, num, own, vs) {
+    match fv {
+        Value::Function(d, own) => entered_by(bs, fv, Key::Decl(*d), own, vs, m, calls),
+        Value::Type(TyRef::TyA(h), own) => entered_by(bs, fv, Key::Type(*h), own, vs, m, calls),
+        _ => None,
+    }
+}
+
+/// The same, for the callee `fv` of key `key`, named `own`.
+fn entered_by(bs: &[Code], fv: &Value, key: Key, own: &[u8], vs: &[Value], m: &mut Machine, calls: &mut Pins) -> Option<Called>
+    requires is { fv.now ≡ sp.callee key own.now }
+    requires held { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
+    ensures same { m.new ≡ m.old }
+    ensures kept { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
+    ensures { (r : _) → result ≡ Some r → lem.Enters bs.now fv.now vs.now m.old r }
+{
+    let b = match known(calls, key, own, vs) {
         Some(b) => b,
         None => {
-            let k = pin(fv, num, own, vs, m)?;
+            let k = pin(fv, key, own, vs, m)?;
             let b = k.body;
             calls.push(k);
             b
@@ -438,14 +796,15 @@ fn entered(bs: &[Code], fv: &Value, vs: &[Value], m: &mut Machine, calls: &mut V
     Some(Called::Enter(b + 1, entry_frame(b + 1, body, fv, &ys, m.frame.at)))
 }
 
-/// What the call `xs` gives (`spec.s_call_with`), where a stretch makes it: an operator's answer, or a method's entry.
-fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> Option<Called>
+/// What the call `xs` gives (`spec.s_call_with`), where a stretch makes it: a builtin's answer, or a method's entry. If none, the machine is
+/// as it was.
+fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>, names: &mut Names, calls: &mut Pins) -> Option<Called>
     requires names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.old }
     requires calls { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
-    ensures same { m.new ≡ m.old }
+    ensures none { result ≡ None → m.new ≡ m.old }
     ensures names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.new }
     ensures calls { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.new }
-    ensures { (r : _) → result ≡ Some r → lem.Calls bodies.now c.now xs.now m.old r × lem.Fits bodies.now r }
+    ensures { (r : _) → result ≡ Some r → lem.Calls bodies.now c.now xs.now m.old m.new r × lem.Fits bodies.now m.old m.new r }
 {
     let Some(bs) = bodies else {
         return None;
@@ -457,11 +816,11 @@ fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>,
         Operand::Global(Module::Base, n) => {
             let k = op_of(n);
             if k != 0 {
-                if !quiet_op(k) || !same_bytes(n, canon(k)) {
+                if !goes_op(k) {
                     return None;
                 }
                 let vs = values_of(c, args, m, names)?;
-                let v = answered(k, &vs, m)?;
+                let v = answered(k, n, &vs, m)?;
                 return Some(Called::Ready(v));
             }
             if same(n, b"rethrow") | same(n, b"kwcall") {
@@ -472,26 +831,28 @@ fn called(c: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>,
             return entered(bs, &fv, &vs, m, calls);
         }
         Operand::Global(Module::Core, n) => {
-            let k = op_of(n);
-            if !quiet_op(k) {
-                return None;
+            if same(n, b"apply_type") {
+                let vs = values_of(c, args, m, names)?;
+                let v = applied(&vs, m)?;
+                return Some(Called::Ready(v));
             }
-            if !same_bytes(n, canon(k)) {
+            let k = op_of(n);
+            if !goes_op(k) {
                 return None;
             }
             let vs = values_of(c, args, m, names)?;
-            let v = answered(k, &vs, m)?;
+            let v = answered(k, n, &vs, m)?;
             return Some(Called::Ready(v));
         }
         _ => {
             let fv = value_of(c, f, m, names)?;
             let k = value_op(&fv);
-            if (k != 0) & !quiet_op(k) {
+            if (k != 0) & !goes_op(k) {
                 return None;
             }
             let vs = values_of(c, args, m, names)?;
             if k != 0 {
-                let v = answered(k, &vs, m)?;
+                let v = answered(k, canon(k), &vs, m)?;
                 return Some(Called::Ready(v));
             }
             return entered(bs, &fv, &vs, m, calls);
@@ -510,8 +871,24 @@ fn is_local(d: &Dest) -> bool
     }
 }
 
+/// The value that `new` of a type and its fields' values makes, where it is an immutable struct's that the machine doesn't refuse:
+/// a mutable one's asks for a cell.
+fn made(vs: &[Value], m: &Machine) -> Option<Value>
+    ensures { (v : _) → result ≡ Some v → lem.Makes m.now vs.now v }
+{
+    let d = store::defs_of(&m.process);
+    let v = crate::define::new_of(&d.store, &d.decls, vs)?;
+    if crate::modules::bare_into(&m.process, &v) {
+        return None;
+    }
+    if crate::eval_ir::own_missing(store::seals_of(&m.process), &v) {
+        return None;
+    }
+    Some(v)
+}
+
 /// Statement `st` at `i`, made on the machine where a stretch makes it: its control; or none, and the machine as it was.
-fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, callers: &[Suspended], bodies: &Option<Vec<Code>>, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> Option<SControl>
+fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, callers: &[Suspended], bodies: &Option<Vec<Code>>, names: &mut Names, calls: &mut Pins) -> Option<SControl>
     requires names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.old }
     requires calls { lem.Knowns (spec.Machine.process m.old) (spec.frame_at m.old) calls.old }
     ensures names { lem.Helds (spec.Machine.process m.old) (spec.frame_at m.old) names.new }
@@ -556,6 +933,12 @@ fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, caller
             put_value(i, v, m);
             return Some(SControl::Plain(Control::Next));
         }
+        Stmt::NewStruct(xs) => {
+            let vs = values_of(c, xs, m, names)?;
+            let v = made(&vs, m)?;
+            put_value(i, v, m);
+            return Some(SControl::Plain(Control::Next));
+        }
         Stmt::Goto(l) => return Some(SControl::Plain(Control::Jump(*l))),
         Stmt::GotoIfNot(x, l) => match value_of(c, x, m, names)? {
             Value::Bool(true) => return Some(SControl::Plain(Control::Next)),
@@ -581,7 +964,7 @@ fn step_quiet(lim: usize, c: &Code, i: usize, st: &Stmt, m: &mut Machine, caller
 }
 
 /// One turn, where a stretch makes it: whether it did. Else the state is as it was.
-fn turn_quiet(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, names: &mut Vec<Held>, calls: &mut Vec<Pin>) -> bool
+fn turn_quiet(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, names: &mut Names, calls: &mut Pins) -> bool
     requires names { lem.Helds (spec.Machine.process (spec.State.m s.old)) (spec.frame_at (spec.State.m s.old)) names.old }
     requires calls { lem.Knowns (spec.Machine.process (spec.State.m s.old)) (spec.frame_at (spec.State.m s.old)) calls.old }
     ensures names { lem.Helds (spec.Machine.process (spec.State.m s.old)) (spec.frame_at (spec.State.m s.old)) names.new }
@@ -622,14 +1005,19 @@ pub struct Stretch {}
 impl Ahead for Stretch {
     fn go(&mut self, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) {
         let w = s.m.frame.at;
-        let mut names: Vec<Held> = Vec::new();
-        let mut calls: Vec<Pin> = Vec::new();
+        let mut names = Names::new();
+        let mut calls = Pins::new();
         'on: loop {
             if s.m.frame.at != w {
                 return;
             }
+            let len = s.m.process.store.defs.store.len();
             if !turn_quiet(lim, ci, bodies, s, &mut names, &mut calls) {
                 return;
+            }
+            // A turn that added types may have made a call's type that a lookup was made without.
+            if s.m.process.store.defs.store.len() != len {
+                calls = Pins::new();
             }
         }
     }

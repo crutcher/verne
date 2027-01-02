@@ -17,11 +17,14 @@
 include(joinpath(@__DIR__, "gen_common.jl"))
 include(joinpath(@__DIR__, "base_loops.jl"))
 
-const PRELUDE = [joinpath(ROOT, crate_path("lower"), "prelude", d) for d in ("base", "files")]
+# The small prelude's files, and the one that holds Base's whole files (#4424).
+const PRELUDE = let d = joinpath(ROOT, crate_path("lower"), "prelude")
+    [readdir(joinpath(d, "base"); join = true); joinpath(d, "files.jl")]
+end
 
 # Each pin: the file under base/, and its first and last lines.
 pins = Tuple{String, Int, Int}[]
-for d in filter(isdir, PRELUDE), f in sort(readdir(d)), l in eachline(joinpath(d, f))
+for f in PRELUDE, l in eachline(f)
     m = match(r"^#@ base/(\S+):(\d+)-(\d+)(?: equal)?$", l)
     m === nothing || push!(pins, (m[1], parse(Int, m[2]), parse(Int, m[3])))
 end
@@ -30,7 +33,7 @@ end
 looped = Set{Method}()
 let want = Dict{Tuple{String, Int, Int, String}, Set{String}}(), at = nothing, text = String[]
     close() = at === nothing || push!(get!(Set{String}, want, at), rstrip(join(text, "\n")))
-    for d in filter(isdir, PRELUDE), f in sort(readdir(d)), l in [readlines(joinpath(d, f)); "#@"]
+    for f in PRELUDE, l in [readlines(f); "#@"]
         if startswith(l, "#@")
             close()
             m = match(r"^#@ base/(\S+):(\d+)-(\d+) made \d+(?: in (\S+))?$", l)
@@ -52,7 +55,7 @@ end
 # The functions that the prelude declares without a method there (`function precision end`): one that none of its
 # methods follows has all of them unheld (#4424).
 declared = Set{String}()
-for d in filter(isdir, PRELUDE), f in sort(readdir(d)), l in eachline(joinpath(d, f))
+for f in PRELUDE, l in eachline(f)
     m = match(r"^function (\S+) end\b", l)
     m === nothing || push!(declared, m[1])
 end
@@ -221,7 +224,7 @@ const VERNE_TYPES = let names = Set(["Any", "Type", "Tuple", "Union", "Vararg"])
             push!(names, m[1])
         end
     end
-    for d in PRELUDE, f in (isdir(d) ? readdir(d) : String[]), l in eachline(joinpath(d, f))
+    for f in PRELUDE, l in eachline(f)
         m = match(r"\b(?:struct|abstract type|primitive type)\s+(\w+)", l)
         m === nothing || push!(names, m[1])
     end
