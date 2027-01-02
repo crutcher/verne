@@ -17,8 +17,8 @@ const hex = (s: bigint[]) => s.map((v) => v.toString(16)).join(" ");
 
 // Driver operations that difftest doesn't run.
 // `unicode`'s `runs` is tools/shell/unicode_check.sh's, which compares every code point (#1452); lower's
-// `ir` is ir_parity.ts's (#368), and `premises` checks the store premises a run leaves (#1313), with no oracle.
-const NOT_DIFFTESTED: Record<string, string[]> = { unicode: ["runs"], lower: ["premises", "ir", "notes"] };
+// `ir` is ir_parity.ts's (#368), `base` is base_files.ts's, which asks what a file of Base's does to the prelude (#4424), and `premises` checks the store premises a run leaves (#1313), with no oracle.
+const NOT_DIFFTESTED: Record<string, string[]> = { unicode: ["runs"], lower: ["premises", "ir", "notes", "base"] };
 
 describe("tables", () => {
   test("each ported crate's operations are its oracle's and its driver's", () => {

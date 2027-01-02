@@ -1,0 +1,194 @@
+-- Tasks that give up their turn themselves, and how long any order of turns can be (#3022, on #3024's `TwoTasks`).
+--
+-- - Julia's `yield()` and `wait()` end in one C call, `jl_switch`. Here it's a foreign call like every other: the
+--   machine makes its request and leaves it open in the state. `by_switch` picks turns as a queue does: a task keeps
+--   its turn until its open request is `jl_switch`, or until it ends, and then the next that waits has it. Taken up, it
+--   has the binding's answer to the call, `nothing`, and nothing else of it has changed (`switched-back`). So a switch is
+--   neither a field of `State` nor a case of the evaluator: the driver looks at the open request (`handed-over`, `kept`).
+--   `yielded` and `unyielded` run it.
+-- - `falls`: a turn of a task that waits makes `total`, the sum of the tasks' `weight`s, smaller, whatever the others
+--   do in between. So every order without idle turns has at most `total` turns (`bounded`), and there are finitely many.
+-- - `catch-kept`, `catch-refused`: what two tasks can't do yet. A `catch` is refused (R1565) after the module gained a
+--   name since its `try`; another task's new name counts as well, since the handler holds the number of the names that
+--   all tasks share (`Handler.bindings`). It goes when that guard does (#3140).
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, set, length
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, int, bool, symbol, module_v, nothing, ok, refused
+from Rattle.facts.specs.Lemmas.State use stop
+from Rattle.lexer.specs.Lex use same
+from RattleGenerated.Prelude use ⊤
+from Rattle.ir.specs use literal, global, main, core, call, ret, atom, foreign_call, enter
+from Rattle.xir.specs use julia
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use start as empty
+from Rattle.eval.specs.BaseNames use is_base_export, is_base_public
+from Rattle.eval.specs.Ops use op_of
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.EvalIr use
+    Answers, calls, Result, finished, State, Moved, going, stopped, turn, weight, told_m, failure, stale, serve, to_ssa, Pending, ask_call, Machine
+from Rattle.eval.specs.Binding use tell_all
+from Rattle.eval.specs.Lemmas.Machine use turn-weight, weight-pos
+from Rattle.eval.specs.Lemmas.TwoTasks use Task, Place, shared, parked, ended, Tasks, park, wake, back, turn_at, turn_in, listen, chosen, body, sets, spawned, begun, outcome, reads, in_order
+
+-- ---- Who's next
+
+-- Whether the task at a place has the call `jl_switch` open.
+abbrev pub switching : Option Pending → Bool
+switching none = false
+switching (some q) = elim (Pending.request q) [
+  | ask_call r ↦ elim (fx.Request.entry r) [ | none ↦ false | some n ↦ same n (bytes "jl_switch") ]
+  | other ↦ false
+]
+
+-- Whose turn it is, from the queue of those who wait, the running task first: it stays first, unless it has just
+-- asked to be switched (then it goes to the end) or has ended (then it leaves).
+abbrev pub queue : List ℕ → Option Place → List ℕ
+queue [] o = []
+queue (i ∷ q) none = q
+queue (i ∷ q) (some (ended r f l)) = q
+queue (i ∷ q) (some (parked t)) = cond (switching (Task.pending t)) (q ++ (i ∷ [])) (i ∷ q)
+
+abbrev pub first : List ℕ → ℕ
+first [] = 0
+first (i ∷ q) = i
+
+abbrev pub lined : List ℕ → Tasks → List ℕ
+lined q w = queue q (get_elem? (Tasks.places w) (first q))
+
+abbrev pub by_switch : {S : Type 0} → List ℕ → Tasks → S → ℕ × List ℕ
+by_switch q w s = (first (lined q w), lined q w)
+
+-- A task that has just asked for the switch gives the turn to the next in line,
+pub handed-over : {S : Type 0} (i j : ℕ) (q : List ℕ) (w : Tasks) (t : Task) (s : S) → get_elem? (Tasks.places w) i ≡ some (parked t)
+    → switching (Task.pending t) ≡ true → by_switch (i ∷ j ∷ q) w s ≡ (j, j ∷ (q ++ (i ∷ [])))
+handed-over i j q w t s h g =
+  ap (λ o. (first (queue (i ∷ j ∷ q) o), queue (i ∷ j ∷ q) o)) h
+    ∙ ap (λ c. (first (cond c (j ∷ (q ++ (i ∷ []))) (i ∷ j ∷ q)), cond c (j ∷ (q ++ (i ∷ []))) (i ∷ j ∷ q))) g
+
+-- and every other that waits keeps it.
+pub kept : {S : Type 0} (i : ℕ) (q : List ℕ) (w : Tasks) (t : Task) (s : S) → get_elem? (Tasks.places w) i ≡ some (parked t)
+    → switching (Task.pending t) ≡ false → by_switch (i ∷ q) w s ≡ (i, i ∷ q)
+kept i q w t s h g =
+  ap (λ o. (first (queue (i ∷ q) o), queue (i ∷ q) o)) h ∙ ap (λ c. (first (cond c (q ++ (i ∷ [])) (i ∷ q)), cond c (q ++ (i ∷ [])) (i ∷ q))) g
+
+-- What an answer leaves of a state whose request waits to be stored in statement `i`'s value.
+abbrev pub Quiet : State → Moved → Type 0
+Quiet st (going st2) =
+  (shared st2 ≡ shared st) × (State.callers st2 ≡ State.callers st) × (State.pc st2 ≡ State.pc st) × (State.fuel st2 ≡ State.fuel st) × (State.pending st2 ≡ none)
+Quiet st (stopped r m) = ⊥
+
+-- **Taken up, a task has the answer to its switch and nothing else has changed**: the process that the others left is
+-- as they left it, and its callers, its place and its fuel are its own. For each binding whose reply writes nothing.
+pub switched-back : {S : Type 0} (fa : Answers S) (r : fx.Request) (i : ℕ) (v : Value) (st : State) (s : S)
+    → (fa.0 s (fx.call r)).0 ≡ fx.returned v [] → Quiet st (serve fa (record { request = ask_call r; dest = to_ssa i }) st s).0
+switched-back {S} fa r i v st s h =
+  subst (λ y. Quiet st (serve {S = S} ((λ z q. (y, (fa.0 s (fx.call r)).1)), fa.1) (record { request = ask_call r; dest = to_ssa i }) st s).0) (sym h) (refl, refl, refl, refl, refl)
+
+-- ---- No order is longer than the tasks' weights together
+
+-- A bound on the turns that a task at a place still has.
+abbrev pub weighs : ℕ → Place → ℕ
+weighs lim (parked t) = weight lim (wake empty t)
+weighs lim (ended r f l) = 0
+
+pub total : ℕ → List Place → ℕ
+total lim [] = 0
+total lim (x ∷ xs) = weighs lim x + total lim xs
+
+-- A lighter place makes the sum smaller.
+lighter : (lim : ℕ) (ps : List Place) (i : ℕ) (x y : Place) → get_elem? ps i ≡ some x → weighs lim y < weighs lim x → total lim (set ps i y) < total lim ps
+unfolding total
+lighter lim [] i x y h l = absurd cc
+lighter lim (p ∷ ps) zero x y h l =
+  let e : weighs lim p ≡ weighs lim x = ap (λ o. elim o [ | none ↦ 0 | some q ↦ weighs lim q ]) h in
+  omega (e, l)
+lighter lim (p ∷ ps) (suc i) x y h l = omega (lighter lim ps i x y h l)
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (bs : Option (List Code)) where
+
+  moved-lighter : (i : ℕ) (w : Tasks) (t : Task) (y : Moved) → get_elem? (Tasks.places w) i ≡ some (parked t)
+      → ((st2 : State) → y ≡ going st2 → weight lim st2 < weight lim (wake (Tasks.process w) t))
+      → total lim (Tasks.places (back i w (Task.own t) y)) < total lim (Tasks.places w)
+  unfolding weight
+  moved-lighter i w t (going st2) h l = lighter lim (Tasks.places w) i (parked t) (parked (park (Task.own t) st2)) h (l st2 refl)
+  moved-lighter i w t (stopped r m) h l =
+    lighter lim (Tasks.places w) i (parked t) (ended r (Machine.frame m) (Machine.flight m)) h (weight-pos lim (wake empty t))
+
+  -- **A turn of a task that waits makes the sum smaller**, whatever the others did to the process before.
+  pub falls : (i : ℕ) (w : Tasks) (t : Task) (s : S) → get_elem? (Tasks.places w) i ≡ some (parked t)
+      → total lim (Tasks.places (turn_at fa lim bs i w s).0) < total lim (Tasks.places w)
+  falls i w t s h =
+    rw (ap (λ o. total lim (Tasks.places (turn_in fa lim bs i o w s).0)) h)
+      (moved-lighter i w t (turn fa lim (Task.own t) bs (wake (Tasks.process w) t) s).0 h
+        (λ st2 g. turn-weight fa lim (Task.own t) bs (wake (Tasks.process w) t) st2 s g))
+
+  -- An order in which every pick meets a task that waits.
+  abbrev pub Busy : List ℕ → Tasks → S → Type 0
+  Busy [] w s = ⊤
+  Busy (i ∷ is) w s = ((t : Task) × (get_elem? (Tasks.places w) i ≡ some (parked t))) × Busy is (turn_at fa lim bs i w s).0 (turn_at fa lim bs i w s).1
+
+  -- **So each such order is at most that long**, and there are finitely many, whoever picks.
+  pub bounded : (is : List ℕ) (w : Tasks) (s : S) → Busy is w s → length is ≤ total lim (Tasks.places w)
+  bounded [] w s b = omega
+  bounded (i ∷ is) w s b =
+    omega (falls i w b.0.0 s b.0.1, bounded is (turn_at fa lim bs i w s).0 (turn_at fa lim bs i w s).1 b.1)
+
+-- ---- The two programs again, the reader with a switch in it
+
+-- A binding that knows one entry: it answers `jl_switch` with `nothing`. It writes every event.
+abbrev pub switches : Answers ℕ
+switches = calls (λ s q. elim q [
+  | fx.call r ↦ (cond (elim (fx.Request.entry r) [ | none ↦ false | some n ↦ same n (bytes "jl_switch") ]) (fx.returned nothing []) (fx.refused fx.pointer), s)
+  | other ↦ (fx.refused fx.pointer, s)
+])
+
+-- `0; yield(); x`, and the same without `yield()`.
+abbrev pub yields : Code
+yields = body (julia (atom (literal (int 0)))
+  ∷ julia (foreign_call (record { entry = some (bytes "jl_switch"); conv = bytes "ccall"; effects = 0; gc_safe = false; nreq = 0; nargs = 0 }) [])
+  ∷ julia (ret (global main (bytes "x"))) ∷ [])
+
+-- Up to `n` turns, the reader first: how it ended, and who had which turn.
+abbrev pub in_line : ℕ → Code → Option Result × List ℕ
+in_line n ci =
+  let r = chosen switches 0 none by_switch n (1 ∷ 0 ∷ []) (record { process = begun; places = spawned (body (sets 2)) begun ∷ spawned ci begun ∷ [] }) 0 in
+  (outcome 1 r.0, r.1)
+
+-- The reader runs up to its `yield()`, the writer to its end, then the reader has its answer and reads 2.
+pub yielded : in_line 6 yields ≡ (some (finished (ok (int 2))), 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ [])
+unfolding chosen listen told_m failure tell_all
+yielded = refl
+
+-- Without `yield()` it reads 1, and only then the writer runs.
+pub unyielded : in_line 4 reads ≡ (some (finished (ok (int 1))), 1 ∷ 1 ∷ 0 ∷ 0 ∷ [])
+unfolding chosen listen told_m failure tell_all
+unyielded = refl
+
+-- ---- What the handler's count stands in the way of
+
+-- `try; return y; catch; return 7; end`, where `y` doesn't exist.
+abbrev pub tries : Code
+tries = body (julia (enter 3) ∷ julia (ret (global main (bytes "y"))) ∷ julia (ret (literal (int 7))) ∷ [])
+
+-- `global z`
+abbrev pub names_z : Code
+names_z = body (julia (call (global core (bytes "declare_global") ∷ literal (module_v 0 (bytes "Main")) ∷ literal (symbol (bytes "z")) ∷ literal (bool true) ∷ []))
+  ∷ julia (ret (literal nothing)) ∷ [])
+
+abbrev pub trying : Tasks
+trying = record { process = begun; places = spawned names_z begun ∷ spawned tries begun ∷ [] }
+
+-- Alone, the first task catches its error, and the other may name `z` afterwards.
+pub catch-kept : outcome 1 (in_order (1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ []) trying) ≡ some (finished (ok (int 7)))
+unfolding listen told_m failure tell_all stale is_base_export is_base_public op_of
+catch-kept = refl
+
+-- With the other's `global z` between `try` and the error, the catch is refused. In Julia both orders give 7.
+pub catch-refused : outcome 1 (in_order (1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ []) trying) ≡ some (finished (stop (refused 1565)))
+unfolding listen told_m failure tell_all stale is_base_export is_base_public op_of
+catch-refused = refl

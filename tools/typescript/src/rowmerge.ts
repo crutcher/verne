@@ -42,7 +42,7 @@
 //
 // `--install` also sets `merge.generated.driver` (#3390): the files `.gitattributes` marks `merge=generated`,
 // every generator's outputs, are never merged by lines. The driver (`generated.ts --driver`) keeps one side,
-// and `generated.ts --fix` reruns the generators on the merged inputs.
+// and `renew.ts` reruns the generators on the merged inputs.
 //
 // Exit status: `--driver` and `--resolve` exit 0 when no conflict is left, 1 when some are, as git
 // expects of a driver; 2 for a usage or git error.
@@ -770,7 +770,7 @@ function main(argv: string[]): number {
         const a = gitConfig(["merge.rows.name", "merge added and one-sided rows (rowmerge.ts)"]);
         const b = gitConfig(["merge.rows.driver", DRIVER]);
         const c = gitConfig(["merge.conflictstyle", "diff3"]);
-        const d = gitConfig(["merge.generated.name", "keep one side of a generated file; generated.ts --fix reruns it"]);
+        const d = gitConfig(["merge.generated.name", "keep one side of a generated file; renew.ts reruns it"]);
         const e = gitConfig(["merge.generated.driver", GENERATED_DRIVER]);
         if (a.status !== 0 || b.status !== 0 || c.status !== 0 || d.status !== 0 || e.status !== 0) {
             console.error("rowmerge: git config failed");

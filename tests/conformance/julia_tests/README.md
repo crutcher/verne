@@ -82,6 +82,10 @@ each program's id, verdict, hash and detail). Julia's runs are remembered in the
     bun tools/typescript/src/julia_tests.ts run             the files' programs, tallied
     bun tools/typescript/src/julia_tests.ts run --update    the same, and what agrees joins the set
     bun tools/typescript/src/julia_tests.ts check           the set, which must still agree
+
+Each result is kept as it comes, in `report.rows` beside the report: the same command after a stop goes on with the rest.
+Exit 3 says that results are still missing. With `--part K/N` a run does one of N fair parts, and
+`julia_tests.ts join ROWS...` makes the report of them all.
     bun tools/typescript/src/julia_tests.ts check --all     the same, and no other program may newly differ
     bun tools/typescript/src/julia_tests.ts survey          what every test of test/ and stdlib/ needs
     bun tools/typescript/src/julia_tests.ts survey --files  the same, per file: which to add next

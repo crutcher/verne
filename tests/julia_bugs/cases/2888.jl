@@ -1,0 +1,5 @@
+@noinline call(f) = f()
+direct() = (n = 0; call(() -> n = 5); n)
+paired() = (n = 0; call(() -> n = 5); t = (n, n); t[1])
+println(direct())
+println(paired())
