@@ -9,6 +9,21 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.same_node-eq` | `specs.same_node a b ≡ true` gives `a ≡ b` | proved: `same_node-eq` | |
 | `types.find` | `find` is `specs.find`: the first node of the store that is the same | proved: `find` | `types.same_node` |
 | `types.intern` | `intern` is `specs.intern`, and keeps a distinct store distinct | proved: `intern` | `types.find`, `types.distinct-snoc` |
+| `types.find_held` | `find_held` is `specs.find` of the store's nodes, for every store and node (#1175): the place of the first node that is the same, and `None` only where `find` finds none, so a miss by the index is final | proved: `find_held` | `types.same_node`, `types.chains-newest`, `types.chains-older`, `types.walk-start`, `types.walk-step` |
+| `types.hash-differs` | nodes whose hashes differ aren't the same node (#1175): where `node_hash m ≢ node_hash n`, asking `m` for `n` (`here m n k`) gives `none` | proved: `here-not` | `types.same_node-eq` |
+| `types.find-newest` | for `k` at most the store's length, `find` among the first `k` nodes is `find` among those up to the newest of these `k` places whose hash is the node's (#1175); so where no place has that hash, `find` gives `none` | proved: `find-newest` | `types.hash-differs` |
+| `types.walk-start` | `find` of a whole store is `find` among its nodes up to the newest place of the node's hash, with no better answer kept (#1175) | proved: `walk-start` | `types.find-newest` |
+| `types.walk-step` | where place `k` (counted from 1, so `0 < k`) holds node `m`, and `find` of the store is `find` among the first `k` nodes or else the answer kept, it is also `find` among the nodes up to the newest place before `k` with the node's hash, or else `k - 1` if `m` is the same node, or else the answer kept (#1175) | proved: `walk-step` | `types.find-newest` |
+| `types.empty_store` | `empty_store` is the store of no nodes | proved: `empty_store` | |
+| `types.store_of` | `store_of` of a list of nodes is the store of exactly these, in their order, whether or not they are distinct (#1175) | proved: `store_of` | `types.chains-push` |
+| `types.store-nodes` | `TypeStore::nodes` is the store's list of nodes | proved: `TypeStore::nodes` | |
+| `types.store-push` | `TypeStore::push` puts the node at the store's end, whether or not the store holds it, so it alone doesn't keep a store distinct (#1175) | proved: `TypeStore::push` | `types.chains-push` |
+| `types.store-truncate` | `TypeStore::truncate` keeps the store's first `len` nodes (`take len`), all of them where it has no more (#1175) | proved: `TypeStore::truncate` | `types.chains-truncate` |
+| `types.chains-empty` | `chains::empty` is the empty list of hashes | proved: `chains::empty` | |
+| `types.chains-push` | `Chains::push` puts one hash at the list's end | proved: `Chains::push` | |
+| `types.chains-truncate` | `Chains::truncate` keeps the list's first `len` hashes | proved: `Chains::truncate` | |
+| `types.chains-newest` | `Chains::newest` is `Chains.newest` of the whole list: the newest place of a hash, counted from 1, and 0 where it has none | proved: `Chains::newest` | |
+| `types.chains-older` | for a place `k` of the list (`0 < k`, at most its length) that holds hash `h`, `Chains::older` is the newest place of `h` before `k`, and 0 where there is none | proved: `Chains::older` | |
 | `types.distinct-snoc` | a node the store doesn't hold, added, leaves it distinct | proved: `distinct-snoc` | `types.same_node-eq` |
 | `types.builtins` | `builtins` is `specs.builtins`, the generated declarations | proved: `builtins` | |
 | `types.builtins-julia` | the builtin declarations are Julia 1.14's (names, supertypes, flags, sizes; the fields of the three that have them, #1446) | checked: `builtin_declarations`, and by `tools/julia/builtin_types.jl`, which reads them from Julia | |
@@ -26,6 +41,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.cover` | `subtype::cover` is `specs/Atoms.antt`'s `cover` | proved: `cover` | |
 | `types.atoms` | `subtype::atoms` is `specs/Atoms.antt`'s `atoms` | proved: `atoms` | |
 | `types.is_subtype` | the Rattle `is_subtype` is `is_sub` (so sound for `<:` as set inclusion, and complete for a declared store) | proved: `is_subtype` | `types.is_sub-sound`, `types.is_sub-complete`, `types.cover`, `types.atoms` |
+| `types.plain_sub` | where `plain_sub` gives an answer, it is `is_sub`'s (#4644), for every store and declarations, well formed or not; it claims nothing where it gives `None` | proved: `plain_sub` | `types.nominal_le` |
 | `types.sub_env-complete` | SPEC claim 4, stage 1: on the dispatch fragment without type names (a run of binders with closed bounds over a plain body), for a concrete left side whose recorded parts hold plain values (`PlainCovs`, #1336), when every value of `a` is a value of `b`, `sub_env` says yes in any good store it leaves; so a give-up there means no (#1230) | proved: `sub_env-complete-plain` | `types.is_sub-complete` |
 | `types.sub_env-complete-app` | SPEC claim 4, stage 2: the stage-1 claim with type names applied to flat parameters in the body (plain `Vararg` tails, #1322), given also `ClosedDecide` (#1313), `ParamCanon` and fewer than 2^32 declarations; the parts must still hold plain values (`PlainCovs`, #1314) (#1230) | proved: `sub_env-complete-app` | `types.sub_env-complete`, `types.is_sub-complete` |
 | `types.premises-checks` | The load checks of the store premises decide their specs (`specs/Premises.antt`, #1313): `premises_ok`, and its parts `decls_ok`, `sup_abstract`, `one_inst`, `params_ok`, `unions_canon`, `declared` (with `kinds_of`'s kinds), `bottom_alone` and `unique_insts` (#1302) | proved: `premises_ok` | |

@@ -1,6 +1,7 @@
 //! Builds types from small programs and prints them, for tools/typescript/src/difftest.ts `types`. See README.md.
 
 use driver::{hex_bytes, lines, put_hex_bytes, read_all, words, write_all};
+use types::store::{empty_store, TypeStore};
 use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPENAME_ABSTRACTARRAY, TYPEOFBOTTOM, UNION, UNIONALL, UNITRANGE_INT64};
 use types::grefute::refute_closed;
 use types::gsearch::search_open;
@@ -58,8 +59,8 @@ fn leaf(b: u8) -> Node {
 /// of the top `n` (32 + n, n up to 4), or a tuple of the top `n` and a `Vararg` of the one above
 /// them (48 + n, n up to 3). An operation without enough operands is skipped. Gives the store and the
 /// stack of handles; `Err` where Julia throws.
-fn build(prog: &[u8], ds: &[types::Decl]) -> Result<(Vec<Node>, Vec<u32>), ()> {
-    let mut store: Vec<Node> = Vec::new();
+fn build(prog: &[u8], ds: &[types::Decl]) -> Result<(TypeStore, Vec<u32>), ()> {
+    let mut store: TypeStore = empty_store();
     let mut stack: Vec<u32> = Vec::new();
     for &b in prog {
         let (kind, n) = (b / 16, (b % 16) as usize);
@@ -339,7 +340,7 @@ fn dispatch_op(prog: &[u8], out: &mut Vec<u8>) {
 }
 
 /// A type as a value, its node interned.
-fn push_type(stack: &mut Vec<Value>, store: &mut Vec<Node>, node: Node) {
+fn push_type(stack: &mut Vec<Value>, store: &mut TypeStore, node: Node) {
     let h = intern(store, node);
     stack.push(base::values::stage_type(h as u32, Vec::new()));
 }
@@ -351,7 +352,7 @@ fn push_type(stack: &mut Vec<Value>, store: &mut Vec<Node>, node: Node) {
 fn typeof_op(prog: &[u8], out: &mut Vec<u8>) {
     let ds = builtins();
     // Each builtin is at its own index there, so a declaration is its type's handle.
-    let mut store: Vec<Node> = seeded();
+    let mut store: TypeStore = seeded();
     let mut stack: Vec<Value> = Vec::new();
     for &b in prog {
         match b {
@@ -427,7 +428,7 @@ fn push_hash(out: &mut Vec<u8>, h: Option<u64>) {
 fn vhash_op(prog: &[u8], out: &mut Vec<u8>) {
     let mut ds = builtins();
     let plus = declare_function(&mut ds, b"+", false, MODULE_BASE) as u32;
-    let mut store: Vec<Node> = seeded();
+    let mut store: TypeStore = seeded();
     let ti = intern(&mut store, Node::Nominal(INT64)) as u32;
     let tb = intern(&mut store, Node::Nominal(BOOL)) as u32;
     let tf = intern(&mut store, Node::Nominal(FLOAT64)) as u32;
@@ -513,7 +514,7 @@ fn all_closed(g: &[GNode], hs: &[u32]) -> Option<Vec<u32>> {
 
 /// An open node, or the closed one it stands for when its parts are closed (a tuple, a `Vararg` tuple,
 /// `Type{…}`), as the open store's normal form keeps closed types in Stage A.
-fn put_g(store: &mut Vec<Node>, g: &mut Vec<GNode>, node: GNode) -> Option<u32> {
+fn put_g(store: &mut TypeStore, g: &mut Vec<GNode>, node: GNode) -> Option<u32> {
     let closed = match &node {
         GNode::GTuple(xs) => all_closed(g, xs).map(Node::Tuple),
         GNode::GVararg(xs, t) => match (all_closed(g, xs), closed_of(g, *t)) {
@@ -547,7 +548,7 @@ fn gthash_op(prog: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(b"error");
         return
     }
-    let mut store: Vec<Node> = Vec::new();
+    let mut store: TypeStore = empty_store();
     let mut g: Vec<GNode> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
     for &b in &prog[1 + n..] {
@@ -625,7 +626,7 @@ fn idem(prog: &[u8], out: &mut Vec<u8>) {
 }
 
 /// The union of the declarations `ds`' types, canonical as `union_of` leaves it; `Any` where it fails.
-fn arms(store: &mut Vec<Node>, ds: &[u32]) -> u32 {
+fn arms(store: &mut TypeStore, ds: &[u32]) -> u32 {
     let mut hs: Vec<u32> = Vec::new();
     for &d in ds {
         hs.push(intern(store, Node::Nominal(d)) as u32);
@@ -639,7 +640,7 @@ fn arms(store: &mut Vec<Node>, ds: &[u32]) -> u32 {
 /// A binder's bounds by its code: 0 none, 1 `<:Integer`, 2 `>:Integer`, 3 `Int64<:T<:Int64` (#1385);
 /// unions of arms (#1518): 4 `<:Union{Int64,Float64}`, 5 `<:Union{DataType,UnionAll}` (kinds), 6
 /// `<:Union{Int64,Bool,Float64}`.
-fn bounds(store: &mut Vec<Node>, code: u8) -> (u32, u32) {
+fn bounds(store: &mut TypeStore, code: u8) -> (u32, u32) {
     let any = intern(store, Node::Any) as u32;
     let bottom = intern(store, Node::Bottom) as u32;
     let integer = intern(store, Node::Nominal(INTEGER)) as u32;
@@ -656,7 +657,7 @@ fn bounds(store: &mut Vec<Node>, code: u8) -> (u32, u32) {
 }
 
 /// `body` wrapped in a run of binders with the bound codes `codes`, outermost first (`T1`, `T2`, …).
-fn wrap_binders(store: &mut Vec<Node>, g: &mut Vec<GNode>, codes: &[u8], body: u32) -> u32 {
+fn wrap_binders(store: &mut TypeStore, g: &mut Vec<GNode>, codes: &[u8], body: u32) -> u32 {
     let mut body = body;
     let mut k = codes.len();
     while k > 0 {
@@ -691,7 +692,7 @@ fn open_union(store: &[Node], ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32]) -> Op
 /// `AbstractVector{top}` (96). Inner binders (#1518): 112 + c opens one with bound code `c` (`bounds`),
 /// 79 is the innermost open one, and 127 closes it over the top (`top where U`); a program that leaves
 /// one open doesn't read. Gives the body's handle in `g`.
-fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
+fn build_open(prog: &[u8], n: usize, store: &mut TypeStore, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
     let mut stack: Vec<u32> = Vec::new();
     // The inner binders open (#1518), innermost last, by their bound codes.
     let mut inner: Vec<u8> = Vec::new();
@@ -935,7 +936,7 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
 /// The declarations `subopen` reads with (#1518): the builtins, and `AbstractVector{L}` and
 /// `AbstractVector{AbstractVector{L}}` made (`instantiate`) for `L` among `Int64`, `Integer`, `Bool` and
 /// `Float64`, so a closing of either finds its instance.
-fn subopen_decls(store: &mut Vec<Node>) -> Vec<Decl> {
+fn subopen_decls(store: &mut TypeStore) -> Vec<Decl> {
     let mut ds = builtins();
     let mut tg: Vec<GNode> = Vec::new();
     let supers = builtin_supers(&mut tg);
@@ -954,7 +955,7 @@ fn subopen_decls(store: &mut Vec<Node>) -> Vec<Decl> {
 
 /// One side of `subopen`: `n` (from `min` to 2), each binder's bound code, outermost first, and an open
 /// program for the body (`build_open`); the body wrapped in its binders.
-fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
+fn open_side(p: &[u8], min: usize, store: &mut TypeStore, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
     let &n0 = p.first()?;
     let n = n0 as usize;
     if n < min || n > 2 || p.len() < 1 + n {
@@ -972,7 +973,7 @@ fn subopen_op(prog: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(b"error");
         return
     };
-    let mut store: Vec<Node> = Vec::new();
+    let mut store: TypeStore = empty_store();
     let ds = subopen_decls(&mut store);
     let mut g: Vec<GNode> = Vec::new();
     let Some(a) = open_side(&prog[..sep], 1, &mut store, &ds, &mut g) else {
@@ -993,7 +994,7 @@ fn subopen_op(prog: &[u8], out: &mut Vec<u8>) {
 /// A `gnorm` variable's bounds by its code, as open store handles: 0 none, 1 `<:Integer`, 2 `>:Integer`,
 /// 3 `Int64<:T<:Int64`, 4 `<:Int64`, 5 `<:Union{}`, 6 `<:` the variable before it (`prev`, none for the
 /// first).
-fn gnorm_bounds(store: &mut Vec<Node>, g: &mut Vec<GNode>, code: u8, prev: Option<u32>) -> (u32, u32) {
+fn gnorm_bounds(store: &mut TypeStore, g: &mut Vec<GNode>, code: u8, prev: Option<u32>) -> (u32, u32) {
     let any = intern(store, Node::Any) as u32;
     let bottom = intern(store, Node::Bottom) as u32;
     let integer = intern(store, Node::Nominal(INTEGER)) as u32;
@@ -1024,7 +1025,7 @@ fn gnorm_bounds(store: &mut Vec<Node>, g: &mut Vec<GNode>, code: u8, prev: Optio
 /// `refused` where a step declines.
 fn gnorm_op(prog: &[u8], out: &mut Vec<u8>) {
     let mut ds = builtins();
-    let mut store: Vec<Node> = Vec::new();
+    let mut store: TypeStore = empty_store();
     let mut g: Vec<GNode> = Vec::new();
     let supers = builtin_supers(&mut g);
     let Some(&n0) = prog.first() else {
