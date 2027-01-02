@@ -1007,7 +1007,7 @@ same but for places" below means: the same once `apart` has been applied to the 
 | `same-value`, `same-error` | What that means for a person: a value is the same value, and an error that lists no methods (`lists_places`) is the same error. |
 
 A changed body has to take as many arguments as before, each with a name (`shape`); the names may be others. The code
-names a parameter without a name by its byte offset, so an unchanged method that has one counts as changed once it moves.
+names a parameter without a name, and a destructured one as in `f((a, b))`, by its byte offset, so an unchanged method that has one counts as changed once it moves.
 
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
