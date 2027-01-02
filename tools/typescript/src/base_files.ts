@@ -35,12 +35,16 @@ export const FILES = [
 /** Statements that define nothing a program could call: names made public, modules made known, docstrings. */
 const QUIET = new Set(["using", "import", "export", "public", "@doc", "Identifier", ".", "kw", "tuple", "quote", "call"]);
 
-/** Statements left out though they go in. Of some, dispatch can't decide the signature yet, so they would stop the calls
- * that another method or a builtin answers now. One went in alone and stopped
- * the whole prelude in a trial merge; on #4561's own tree the whole runs with it. It stays out until #4562 says why. */
+/** Statements left out though they go in: dispatch can't decide the signature yet, so they would stop the calls that
+ * another method or a builtin answers now. */
 const STOPS: [RegExp, string][] = [
   [/::NamedTuple\s*[,);]/, "dispatch can't decide `::NamedTuple` (R1581)"],
-  [/^const hash_0_imag = /, "the whole prelude refused its call in a trial merge (R1584, #4562)"],
+];
+
+/** Statements said by equations, under an `equal` pin (`prelude.ts`): the machine holds what they define as a value of
+ * its own, so running them would make a second one. Base's `:` is the machine's, and `Colon` the name of its type. */
+export const EQUAL: { file: string; from: number; to: number; text: string }[] = [
+  { file: "essentials.jl", from: 1169, to: 1172, text: "const Colon = typeof(:)\nColon() = (:)\n" },
 ];
 
 export type Statement = { file: string; from: number; to: number; module: string; kind: string; names: string; methods: number; not: string; needs: string; at: number; made: string };
@@ -105,9 +109,11 @@ function main(argv: string[]): number {
   for (const s of all) {
     if (files !== null && !files.has(s.file)) continue;
     if (QUIET.has(s.kind)) continue;
-    const a: Answer = { ...s, text: s.kind === "made" ? s.made + "\n" : text(s), answer: "" };
+    const e = EQUAL.find((x) => x.file === s.file && x.from <= s.from && s.to <= x.to);
+    const a: Answer = e !== undefined && s.from === e.from ? { ...s, to: e.to, kind: "equal", text: e.text, answer: "" }
+      : { ...s, text: s.kind === "made" ? s.made + "\n" : text(s), answer: "" };
     out.push(a);
-    if (held(s, pins)) a.answer = "held";
+    if (held(s, pins) || (e !== undefined && s.from !== e.from)) a.answer = "held";
     else if (s.not !== "") a.answer = s.not;
     else if (STOPS.some(([r]) => r.test(a.text))) a.answer = STOPS.find(([r]) => r.test(a.text))![1];
     else todo.push(a);
@@ -158,7 +164,7 @@ function blocksOut(out: Answer[]): void {
     text = "";
   };
   for (const a of out.filter((x) => x.answer === "ok")) {
-    const made = a.kind === "made" ? ` made ${a.at}${a.module === "" ? "" : ` in ${a.module}`}` : "";
+    const made = a.kind === "made" ? ` made ${a.at}${a.module === "" ? "" : ` in ${a.module}`}` : a.kind === "equal" ? " equal" : "";
     const block = `\n#@ base/${a.file}:${a.from}-${a.to}${made}\n${a.text}`;
     if (a.file !== cur || Buffer.byteLength(head + text + block) > MAX_FILE_BYTES) { close(); cur = a.file; }
     text += block;
