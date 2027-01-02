@@ -159,12 +159,25 @@ for m in mods, n in names(m; all = true)
     Base.isexported(Base, nameof(f)) && push!(aliases, string(nameof(f)))
     push!(unheld, (aliases, filter(m -> !pinned(m) && !agrees_held(m), ms)))
 end
+# A type isn't listed as partial: the command line asks that of the function of a `MethodError` with candidates, and no
+# failed call of one of these types gets there (evaluation refuses it, or reports it without candidates), while the
+# name alone may be the program's own type's (`struct Float32 end`).
 for (f, ms) in ctors
-    push!(partial, string(f))
     push!(unheld, (unique([string(f), string(nameof(f))]), ms))
 end
 for (file, line, _, _) in agrees
     (file, line) in agreed || error("agrees: no unheld method at $file:$line")
+end
+# `long_same` (eval/specs/Unheld.antt) says of `_eq` and `<` that the held methods answer as those the prelude lacks, for
+# two tuples of 32 or more: so the one for two `Any32` may be the only one lacking that takes such a call.
+for (aliases, ms) in unheld, f in ("Base._eq", "<")
+    f in aliases || continue
+    for m in ms
+        ps = Base.unwrap_unionall(m.sig).parameters[2:end]
+        typeintersect(Base.tuple_type_tail(m.sig), Tuple{Base.Any32, Base.Any32}) === Union{} && continue
+        collect(ps) == [Base.Any32, Base.Any32] ||
+            error("$f: the prelude lacks a method other than the one for two Any32: $m")
+    end
 end
 sort!(unique!(partial); by = codeunits)
 
@@ -176,6 +189,8 @@ sort!(unique!(partial); by = codeunits)
 # `Type{X}` is `Type{?}` and `Type{H}` for each of `X`'s names `H` (#3455): Verne gives a type object `Y` the
 # names `Type{H}` of `Y`'s own names and its supertypes', and `Type{?}` where it can't tell what `Y` is under (a
 # kind's value, a union, an open type). `Type{T}` with `T` free is `Type`, which Verne gives every type object.
+# A tuple type is `Tuple{k}` for each length `k` its tuples may have, in two digits, `Tuple{32}` for 32 and more (`Any32`),
+# and `Tuple` if that is every length: Verne gives a tuple `Tuple` and its length's name (`tuple_name`).
 function heads(@nospecialize(t))
     t isa TypeVar && return heads(t.ub)
     t isa UnionAll && return heads(Base.unwrap_unionall(t))
@@ -200,6 +215,7 @@ function heads(@nospecialize(t))
         f = string(nameof(t.instance))
         return ["typeof($f)", "$f)"]
     end
+    t.name === Tuple.name && return tuple_heads(t)
     string(t.name.name) in VERNE_TYPES || return String[]
     return [string(t.name.name)]
 end
@@ -231,11 +247,21 @@ const VERNE_TYPES = let names = Set(["Any", "Type", "Tuple", "Union", "Vararg"])
     names
 end
 
-# A `Type{X}` position's names (`heads`).
+# A tuple type's names (`heads`).
+function tuple_heads(@nospecialize(t))
+    ps = collect(Any, t.parameters)
+    open = !isempty(ps) && ps[end] isa Core.TypeofVararg
+    open && isdefined(ps[end], :N) && ps[end].N isa Int && error("$t: a counted Vararg")
+    from = min(length(ps) - open, 32)
+    open && from == 0 && return ["Tuple"]
+    return ["Tuple{" * lpad(k, 2, '0') * "}" for k in from:(open ? 32 : from)]
+end
+
+# A `Type{X}` position's names (`heads`): a tuple type's lengths aren't told apart.
 function type_heads(@nospecialize(x))
     h = heads(x)
     h === nothing && return ["Type"]
-    return unique(["Type{?}"; ["Type{$n}" for n in h]])
+    return unique(["Type{?}"; [startswith(n, "Tuple{") ? "Type{Tuple}" : "Type{$n}" for n in h]])
 end
 
 # Whether a position's type is exactly what its cell names (#3031): `Any`; a type written bare, with every
