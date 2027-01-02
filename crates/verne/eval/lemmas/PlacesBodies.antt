@@ -12,7 +12,7 @@
 --   `BodiesSeen`'s, one line for each form of call.
 from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌^◌
 from Rattle.base.specs use
-    Exception, Outcome, Value, fn_qualified, method_ambiguity, method_candidates, method_instance, of_list, ok, thrown, tuple, unsupported
+    Exception, Outcome, Value, fn_qualified, method_error, method_ambiguity, method_candidates, method_instance, of_list, ok, thrown, tuple, unsupported
 use Rattle.dispatch.specs as dp
 from Rattle.dispatch.types use Ambiguous, Dispatched, Entry, GaveUp, NoMethod, Runs
 use Rattle.eval.specs.Ambiguity as am
@@ -20,6 +20,8 @@ use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Closest as cl
 use Rattle.eval.specs.Code as co
 from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Construct as cs
+use Rattle.eval.specs.Crossed as cr
 use Rattle.eval.specs.Define as dn
 use Rattle.eval.specs.EvalIr as ev
 use Rattle.eval.specs.Reflect as rf
@@ -91,17 +93,17 @@ dispatch NoMethod r n a g = n refl
 dispatch (Ambiguous xs) r n a g = a xs refl
 dispatch GaveUp r n a g = g refl
 
--- A body entered, or arguments that it doesn't take (`m'`): its face decides which, and the frame that it starts in.
-entered : (k : ℕ) (c c' : Code) (fv : Value) (vs : List Value) (w : ℕ) (sp : List (Option Value)) (m m' : Machine)
+-- A body entered, or arguments that it doesn't take (`z`): its face decides which, and the frame that it starts in.
+entered : (k : ℕ) (c c' : Code) (fv : Value) (vs : List Value) (w : ℕ) (sp : List (Option Value)) (m : Machine) (z : Step Called × Machine)
   → face (some c) ≡ face (some c')
   → ◌≡◌ {A = Step Called × Machine}
       (elim (ev.args_for c vs) [
         | some xs ↦ (done (ev.enter k (ev.with_statics sp (ev.entry_frame k c (fv ∷ xs) w))), m)
-        | none ↦ (stop unsupported, m') ])
+        | none ↦ z ])
       (elim (ev.args_for c' vs) [
         | some xs ↦ (done (ev.enter k (ev.with_statics sp (ev.entry_frame k c' (fv ∷ xs) w))), m)
-        | none ↦ (stop unsupported, m') ])
-entered k c c' fv vs w sp m m' e = ap (λ o. elim o [ | none ↦ (stop unsupported, m') | some t ↦ by t ]) e
+        | none ↦ z ])
+entered k c c' fv vs w sp m z e = ap (λ o. elim o [ | none ↦ z | some t ↦ by t ]) e
   where
     given : ℕ × Bool × ℕ × ℕ → Option (List Value)
     given t = cond t.1
@@ -112,7 +114,7 @@ entered k c c' fv vs w sp m m' e = ap (λ o. elim o [ | none ↦ (stop unsupport
       | some xs ↦ (done (ev.enter k (record {
           slots = map some (fv ∷ xs) ++ replicate (t.2 - length (fv ∷ xs)) none; values = replicate t.3 none;
           statics = sp; handlers = []; excs = []; at = w; code = k })), m)
-      | none ↦ (stop unsupported, m') ]
+      | none ↦ z ]
 
 -- ---- The same step but for places in an error
 
@@ -362,6 +364,45 @@ mod _ (ns bs : List Code) (looks : (k : ℕ) → face (get_elem? ns k) ≡ face 
 
   -- ---- A call into the program
 
+  -- A call with an open type (#1503): the method that dispatch chose, entered under both tables.
+  open-runs : (fv : Value) (vs : List Value) (q p ct k : ℕ) → Near (ev.open_runs A fv vs q p ct k) (ev.open_runs B fv vs q p ct k)
+  open-runs fv vs q p ct k m =
+      split (get_elem? (Defs.table (defs_of (Machine.process m))) k) (λ e. rw e refl)
+        λ a e.
+          let j = Entry.method a in
+          rw e
+            (faces (get_elem? ns j) (get_elem? bs j) (looks j) (λ u v. rw (u, v) refl)
+              λ c c' u v h. rw (u, v) (ap (λ z. pale z) (entered (suc j) c c' fv vs (frame_at m) _ _ _ h)))
+
+  open-found : (fv : Value) (vs : List Value) (q p ct : ℕ) (o : Option Dispatched)
+      → Near (ev.open_found A fv vs q p ct o) (ev.open_found B fv vs q p ct o)
+  open-found fv vs q p ct (some (Runs k)) m = cond-at (ev.open_unheld fv ct k m) _ _ _ _ refl (open-runs fv vs q p ct k m)
+  open-found fv vs q p ct (some NoMethod) m = refl
+  open-found fv vs q p ct (some (Ambiguous a)) m = refl
+  open-found fv vs q p ct (some GaveUp) m = refl
+  open-found fv vs q p ct none m = refl
+
+  open-on : (fv : Value) (vs : List Value) (q p : ℕ) → Near (ev.open_on A fv vs q p) (ev.open_on B fv vs q p)
+  open-on fv vs q p m =
+      let d = defs_of (Machine.process m) in
+      let ty = ev.call_type (Defs.store d) fv vs in
+      let m2 = with_process (with_defs (dn.with_store ty.0 d) (Machine.process m)) m in
+      split ty.1 (λ e. rw e refl)
+        λ ct e. rw e (cond-at (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32)) _ _ _ _
+          (open-found fv vs q p ct (dp.dispatch_open ty.0 (Defs.decls d) (Defs.g d) (Defs.table d) (frame_at m) q p ct) m2) refl)
+
+  open-apply : (fv : Value) (vs : List Value) → Near (ev.open_apply A fv vs) (ev.open_apply B fv vs)
+  open-apply fv vs m =
+      cond-at (ev.ref_callee fv) _ _ _ _ refl
+        (split (ev.open_at fv vs) (λ e. rw e refl) λ r e. rw e (open-on fv vs r.0 r.1 m))
+
+  -- The result of a call whose type isn't closed.
+  open-call : (fv : Value) (vs : List Value) (m : Machine) (o : Option (List (List ℕ)))
+      → pale (elim o [ | some ks ↦ ev.partial_m ks vs m | none ↦ cond (cs.val_callee fv) (ev.val_m vs m) (ev.open_apply A fv vs m) ])
+        ≡ pale (elim o [ | some ks ↦ ev.partial_m ks vs m | none ↦ cond (cs.val_callee fv) (ev.val_m vs m) (ev.open_apply B fv vs m) ])
+  open-call fv vs m (some ks) = refl
+  open-call fv vs m none = cond-at (cs.val_callee fv) _ _ _ _ refl (open-apply fv vs m)
+
   apply : (dl : ℕ) (fv : Value) (vs : List Value) → Near (ev.s_apply A dl fv vs) (ev.s_apply B dl fv vs)
   apply dl fv vs m =
       let d = defs_of (Machine.process m) in
@@ -370,9 +411,9 @@ mod _ (ns bs : List Code) (looks : (k : ℕ) → face (get_elem? ns k) ≡ face 
       let ty = dispatch_type ds (Defs.g d) tb (Defs.store d) fv vs in
       let unheld = λ (ct : ℕ) (o : Dispatched).
         uh.unheld ty.0 ds (ev.fn_name fv) ct (uh.win_ids ty.0 ds tb o)
-          (uh.own_call (seals_of (Machine.process m)) (dn.with_store ty.0 d) ct o) in
+          (cr.whose (seals_of (Machine.process m)) (dn.with_store ty.0 d) ct o) in
       let reached = λ (ct : ℕ). cl.open_reached ty.0 ds (Defs.g d) tb ct in
-      split ty.1 (λ q. rw q refl)
+      split ty.1 (λ q. rw q (open-call fv vs (with_process (with_defs (dn.with_store ty.0 d) (Machine.process m)) m) (cs.partial_of (Defs.g d) fv)))
         λ ct q. rw q (
           cond-at (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0) _ _ _ _
             (dispatch (dp.dispatch ty.0 ds (Defs.g d) tb (frame_at m) ct)
@@ -462,9 +503,33 @@ mod _ (ns bs : List Code) (looks : (k : ℕ) → face (get_elem? ns k) ≡ face 
       cond-at (ev.made_value (seals_of (Machine.process m)) fv) _ _ _ _ (made dl fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1)
         (apply dl fv vs m)
 
+  -- After `isless`'s call that no method takes: whether a list of candidates ended it shows without their places.
+  unmet-apart : (r : Step Called) → ev.unmet (step_apart r) ≡ ev.unmet r
+  unmet-apart (done c) = refl
+  unmet-apart (stop (method_candidates g us cs t)) = refl
+  unmet-apart (stop (method_ambiguity g us cs fix)) = refl
+  unmet-apart (stop (method_instance ty us cs name hint)) = refl
+  unmet-apart (stop other) = refl
+
+  no-match : (n : List ℕ) (vs : List Value) (r s : Step Called × Machine) → pale r ≡ pale s
+      → pale (ev.no_match A n vs r.0 r.1) ≡ pale (ev.no_match B n vs s.0 s.1)
+  unfolding pale
+  no-match n vs r s e =
+      let u : ev.unmet r.0 ≡ ev.unmet s.0 = sym (unmet-apart r.0) ∙ ap (λ q. ev.unmet q.0) e ∙ unmet-apart s.0 in
+      cond-at (ev.unmet r.0) (stop (method_error n vs), r.1) (stop (method_error n vs), r.1) (ev.guarded A n vs r.1) (ev.guarded B n vs r.1)
+          refl (guarded n vs r.1)
+        ∙ ap (λ c. pale (cond c (stop (method_error n vs), r.1) (ev.guarded B n vs r.1))) u
+        ∙ ap (λ q. pale (cond (ev.unmet s.0) (stop (method_error n vs), q.1) (ev.guarded B n vs q.1))) e
+
+  missed : (n : List ℕ) (fv : Value) (vs : List Value) → Near (ev.missed A n fv vs) (ev.missed B n fv vs)
+  missed n fv vs m =
+      cond-at (ev.less_met n vs m) _ _ _ _
+        (no-match n vs (ev.s_apply A (ev.decl_of fv) fv vs m) (ev.s_apply B (ev.decl_of fv) fv vs m) (apply (ev.decl_of fv) fv vs m))
+        (guarded n vs m)
+
   found : (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched)
       → Near (ev.s_found A n fv vs o) (ev.s_found B n fv vs o)
-  found n fv vs (some NoMethod) m = guarded n vs m
+  found n fv vs (some NoMethod) m = missed n fv vs m
   found n fv vs (some (Runs k)) m =
       cond-at
         (ev.base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (ev.prelude_fits n vs m))
@@ -493,16 +558,17 @@ mod _ (ns bs : List Code) (looks : (k : ℕ) → face (get_elem? ns k) ≡ face 
 
   taken : (n : List ℕ) (vs : List Value) (m : Machine)
       → pale (elim (b.fn_of_op (b.op_of n)) [
-            | some fv ↦ ev.s_found A n fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1
+            | some fv ↦ ev.s_found A n fv (ev.paired_for n vs m) (ev.probe fv (ev.paired_for n vs m) m).0 (ev.probe fv (ev.paired_for n vs m) m).1
             | none ↦ ev.guarded A n vs m
           ])
         ≡ pale (elim (b.fn_of_op (b.op_of n)) [
-            | some fv ↦ ev.s_found B n fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1
+            | some fv ↦ ev.s_found B n fv (ev.paired_for n vs m) (ev.probe fv (ev.paired_for n vs m) m).0 (ev.probe fv (ev.paired_for n vs m) m).1
             | none ↦ ev.guarded B n vs m
           ])
   taken n vs m =
+      let us = ev.paired_for n vs m in
       split (b.fn_of_op (b.op_of n)) (λ q. rw q (guarded n vs m))
-        λ fv q. rw q (found n fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1)
+        λ fv q. rw q (found n fv us (ev.probe fv us m).0 (ev.probe fv us m).1)
 
   builtin : (n : List ℕ) (vs : List Value) → Near (ev.s_builtin A n vs) (ev.s_builtin B n vs)
   builtin n vs m =

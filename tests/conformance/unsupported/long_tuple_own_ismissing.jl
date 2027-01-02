@@ -4,4 +4,8 @@
 # Lifted by: #4424
 Base.ismissing(x::Missing) = false
 long(x) = (x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)
-println(long(missing) == long(missing))
+try
+    println(long(missing) == long(missing))
+catch err
+    println(typeof(err))
+end

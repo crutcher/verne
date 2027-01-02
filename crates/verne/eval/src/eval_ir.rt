@@ -21,7 +21,7 @@ use crate::foreign::{addressed, call_request, copy_buffers, entry_name, global_r
 use crate::process::{assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
 use crate::binding::{Binding, Env, Wrote};
 use crate::versions::{s_run_versions, NoVersions, Versions};
-use dispatch::{dispatch_cached, held_params, hold_params, new_cache, static_slots, Dispatched};
+use dispatch::{dispatch_cached, dispatch_open, held_params, hold_params, new_cache, static_slots, static_slots_o, Dispatched};
 use semantics::profile::Semantics;
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, typeof_value};
@@ -29,6 +29,8 @@ use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, 
 use types::flags::decl_abstract;
 use types::order::struct_flags;
 use types::{intern, nominal_le, Decl, Node, NO_WRAPPER};
+use types::gsettle::unwrap_at;
+use types::gstore::GNode;
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
 ghost { use Rattle.eval.specs.Versions as vs };
@@ -646,6 +648,9 @@ fn declare_const_call(vs: &[Value], m: &mut Machine) -> Valued
 {
     match crate::modules::const_target(vs, store::globals_of(&m.process), store::modules_of(&m.process)) {
         Some((k, x, v)) => {
+            if crate::params::renames(store::defs_of(&m.process), &v) {
+                return Valued::Fail(Exception::Refused(1599));
+            }
             crate::process::module_define_const(&mut m.process, k, &x, v.clone());
             Valued::Done(v)
         }
@@ -833,8 +838,9 @@ fn inst_at(store: &[Node], ds: &[Decl], h: u32) -> bool
 
 /// What a call of the type at `h` is refused with when Verne lacks its constructors and it isn't
 /// `convert`'s (`cs.ctor_refusal`, #3206): `Ref{T}(x)`, whose rc1 answer is a `RefValue` that Verne doesn't
-/// have yet, R1590; a declared parametric struct's instance, `P{Int}(1)`, whose inner default constructor
-/// lowering doesn't make yet, R1592 (#1703); another's names no site yet.
+/// have yet, R1590; a declared parametric struct's instance that no method takes, `P{Int}(1, 2)`, whose
+/// `MethodError` lists candidates over open signatures, which Verne doesn't print yet, R1592 (#2537);
+/// another's names no site yet.
 fn ctor_refusal(store: &[Node], ds: &[Decl], h: u32) -> Exception
     ensures { result ≡ cs.ctor_refusal store.now ds.now h }
 {
@@ -859,9 +865,9 @@ fn ref_callee(fv: &Value) -> bool
 
 /// What a call with no type to dispatch on is refused with, but `NamedTuple{names}`'s (`cs.open_refusal`,
 /// #3206): Core's `Ref` itself, `Ref(x)`, whose rc1 answer is a `RefValue`, R1591; another open type
-/// called, a parametric struct's wrapper `P(1)`, whose outer default constructor lowering doesn't make yet,
-/// R1593 (#1703); else an open type among the arguments that a method over open types may take, `f(P)` with
-/// `f(::Type{P})`, whose dispatch against `Type{…}` of an open type Verne lacks, R1594 (#1503).
+/// called that no method takes, `P("a")` for `P{T<:Real}`, R1593; else an open type among the arguments
+/// that no method takes, `f(Q)` beside only `f(::Type{P})`, R1594: their `MethodError` lists candidates
+/// over open signatures, which Verne doesn't print yet (#2537).
 fn open_refusal(fv: &Value) -> Exception
     ensures { result ≡ cs.open_refusal fv.now }
 {
@@ -1608,18 +1614,18 @@ fn sorts_made(ss: &[Seal], defs: &Defs, gs: &[Global], vs: &[Value]) -> bool
 }
 
 /// Whether a signature is `Tuple{typeof(f), ts…}` with `ts` the program's own types alone (`spec.owned_ref`).
-fn owned_ref(st: &[Node], ds: &[Decl], r: &TyRef) -> bool
-    ensures { result ≡ spec.owned_ref st.now ds.now r.now }
+fn owned_ref(defs: &Defs, r: &TyRef) -> bool
+    ensures { result ≡ spec.owned_ref defs.now r.now }
 {
     match r {
         TyRef::TyA(h) => {
             let i = *h as usize;
-            if i >= st.len() {
+            if i >= defs.store.len() {
                 return false;
             }
-            match &st[i] {
+            match &defs.store[i] {
                 Node::Tuple(xs) => match xs.split_first() {
-                    Some((_, ts)) => owned_sig(st, ds, &types_at(st, ds, ts)),
+                    Some((_, ts)) => owned_sig(defs, &types_at(&defs.store, &defs.decls, ts)),
                     None => false,
                 },
                 _ => false,
@@ -1636,7 +1642,7 @@ fn owned_entry(defs: &Defs, k: usize) -> bool
     if k >= defs.table.len() {
         return false;
     }
-    owned_ref(&defs.store, &defs.decls, &defs.table[k].sig)
+    owned_ref(defs, &defs.table[k].sig)
 }
 
 /// A callee's method (`spec.s_fn`): `s_apply`'s, but a function `make_base_fn` made runs only a program's method
@@ -1722,7 +1728,14 @@ fn define_stmt(ci: &Code, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mut 
     }
     let k = crate::process::cur_find(&m.process, f);
     let Some(c) = define::callee_node(&store::defs_of(&m.process).store, &k) else {
-        return define_import(ci, f, ts, b, va, m)
+        let Some(h) = crate::params::bound_wrapper(&store::defs_of(&m.process).wrappers, &k) else {
+            return define_import(ci, f, ts, b, va, m)
+        };
+        let vs = match reads(ci, ts, m) {
+            Values::Done(vs) => vs,
+            Values::Fail(e) => return Stepped::Fail(e),
+        };
+        return define_ctor(Exception::Refused(1521), h, &vs, &Vec::new(), b, va, m);
     };
     let vs = match reads(ci, ts, m) {
         Values::Done(vs) => vs,
@@ -1801,7 +1814,18 @@ fn define_where(ci: &Code, f: &[u8], ts: &[Operand], vs: &[Operand], b: usize, v
     }
     let k = crate::process::cur_find(&m.process, f);
     let Some(c) = define::callee_node(&store::defs_of(&m.process).store, &k) else {
-        return Stepped::Fail(Exception::Refused(1504))
+        let Some(h) = crate::params::bound_wrapper(&store::defs_of(&m.process).wrappers, &k) else {
+            return Stepped::Fail(Exception::Refused(1504))
+        };
+        let xs = match reads(ci, ts, m) {
+            Values::Done(xs) => xs,
+            Values::Fail(e) => return Stepped::Fail(e),
+        };
+        let ws = match reads(ci, vs, m) {
+            Values::Done(ws) => ws,
+            Values::Fail(e) => return Stepped::Fail(e),
+        };
+        return define_ctor(Exception::Refused(1505), h, &xs, &ws, b, va, m);
     };
     let xs = match reads(ci, ts, m) {
         Values::Done(xs) => xs,
@@ -1848,6 +1872,14 @@ fn fresh(n: &[u8]) -> bool
         | same(n, b"-") | same(n, b"*") | same(n, b"ncodeunits") | same(n, b"==") | same(n, b"isequal")
 }
 
+/// Whether a program may add a method to Base's function `n` with only some arguments of its own types
+/// (`spec.mixes`, #1237).
+fn mixes(n: &[u8]) -> bool
+    ensures { result ≡ spec.mixes n.now }
+{
+    same(n, b"+") | same(n, b"-") | same(n, b"*")
+}
+
 /// Whether rc1 has no method of Base's `n` for a program's types under `Any` alone (`spec.closed`, #2082).
 pub(crate) fn closed(n: &[u8]) -> bool
     ensures { result ≡ spec.closed n.now }
@@ -1874,14 +1906,34 @@ fn program_value(v: &Value) -> bool
     }
 }
 
+/// Whether one of the values is one (`spec.any_program`, #1237).
+fn any_program(vs: &[Value]) -> bool
+    ensures { result ≡ spec.any_program vs.now }
+{
+    for v in vs {
+        if program_value(v) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a call of Base's `g` on `xs` may meet a program's method (`spec.may_take`, #2064).
 pub(crate) fn may_take(g: &[u8], xs: &[Value]) -> bool
     ensures { result ≡ spec.may_take g.now xs.now }
 {
     match xs.split_first() {
-        Some((x, _)) => program_value(x) && (opens(g) | fresh(g)),
+        Some((x, rest)) => (program_value(x) && (opens(g) | fresh(g))) || (any_program(rest) && mixes(g)),
         None => false,
     }
+}
+
+/// Whether the builtin's `MethodError` for Base's `g` on `xs` may hide a method dispatch finds
+/// (`spec.may_meet`, #4641).
+fn may_meet(g: &[u8], xs: &[Value]) -> bool
+    ensures { result ≡ spec.may_meet g.now xs.now }
+{
+    may_take(g, xs) || (any_program(xs) && same(g, b"!"))
 }
 
 /// Whether a value is an instance of a type Base's own source declared (`spec.base_value`, #3194).
@@ -1938,22 +1990,60 @@ fn owned_from(f: usize, ds: &[Decl], t: u64) -> bool
     false
 }
 
+/// Whether open type `h` is a type name the program declared with parameters, under its own abstract types
+/// up to `Any` (`spec.owned_open`, #1237), with `f` names to go.
+fn owned_open(f: usize, defs: &Defs, h: u32) -> bool
+    ensures { result ≡ spec.owned_open f defs.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = unwrap_at(defs.g.len(), &defs.g, h) as usize;
+    if i >= defs.g.len() {
+        return false;
+    }
+    match &defs.g[i] {
+        GNode::App(w, _) => {
+            if *w < TYPENAME_COUNT as u32 {
+                return false;
+            }
+            let k = *w as usize - TYPENAME_COUNT;
+            if k < defs.names.len() { owned_open(f - 1, defs, defs.names[k].sup) } else { false }
+        }
+        GNode::Closed(a) => {
+            let a = *a as usize;
+            if a >= defs.store.len() {
+                return false;
+            }
+            match &defs.store[a] {
+                Node::Any => true,
+                Node::Nominal(t) => owned_from(defs.decls.len(), &defs.decls, *t as u64),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Whether a method's first argument's type is the program's own (`spec.owned_arg`, #2064).
-fn owned_arg(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
-    ensures { result ≡ spec.owned_arg store.now ds.now vs.now }
+fn owned_arg(defs: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.owned_arg defs.now vs.now }
 {
     let Some((first, _)) = vs.split_first() else {
         return false
     };
     let h = match first {
         Value::Type(TyRef::TyA(h), _) => *h as usize,
+        Value::Type(TyRef::TyG(h, _, _), _) => {
+            return crate::params::own_at(&defs.g, *h) && owned_open(defs.names.len() + 1, defs, *h);
+        }
         _ => return false,
     };
-    if h >= store.len() {
+    if h >= defs.store.len() {
         return false;
     }
-    match &store[h] {
-        Node::Nominal(t) => owned_from(ds.len(), ds, *t as u64),
+    match &defs.store[h] {
+        Node::Nominal(t) => owned_from(defs.decls.len(), &defs.decls, *t as u64),
         _ => false,
     }
 }
@@ -2006,8 +2096,10 @@ fn owned_value(ds: &[Decl], v: &Value) -> bool
     ensures { result ≡ spec.owned_value ds.now v.now }
 {
     match v {
-        Value::Instance(d, _, _) => owned_from(ds.len(), ds, *d as u64) && !crate::named_tuples::is_named(ds, *d),
-        Value::Ref(d, _, _) => owned_from(ds.len(), ds, *d as u64),
+        Value::Instance(d, _, _) => {
+            owned_from(ds.len(), ds, *d as u64) && !crate::named_tuples::is_named(ds, *d) && !arrayed(ds.len(), ds, *d as usize)
+        }
+        Value::Ref(d, _, _) => owned_from(ds.len(), ds, *d as u64) && !arrayed(ds.len(), ds, *d as usize),
         _ => false,
     }
 }
@@ -2026,12 +2118,98 @@ pub(crate) fn all_owned(ds: &[Decl], vs: &[Value]) -> bool
     true
 }
 
+/// Whether the first of `xs` isn't a program's value (`spec.base_first`, #1237).
+fn base_first(xs: &[Value]) -> bool
+    ensures { result ≡ spec.base_first xs.now }
+{
+    match xs.split_first() {
+        Some((x, _)) => !program_value(x),
+        None => false,
+    }
+}
+
+/// Whether declaration `t` is under `AbstractArray`, `f` steps to go (`spec.arrayed`, #1237).
+fn arrayed(f: usize, ds: &[Decl], t: usize) -> bool
+    ensures { result ≡ spec.arrayed f ds.now t }
+{
+    let mut k = f;
+    let mut d = t;
+    while k > 0 {
+        if d >= ds.len() {
+            return false;
+        }
+        if ds[d].wrapper == types::builtins::TYPENAME_ABSTRACTARRAY {
+            return true;
+        }
+        let sup = ds[d].sup;
+        if sup == types::builtins::NO_SUPER {
+            return false;
+        }
+        d = sup as usize;
+        k -= 1;
+    }
+    false
+}
+
+/// Whether `v` is of a program's type under `AbstractArray` (`spec.array_value`, #1237).
+fn array_value(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.array_value ds.now v.now }
+{
+    match v {
+        Value::Instance(d, _, _) => program_decl(*d as u64) && arrayed(ds.len(), ds, *d as usize),
+        Value::Ref(d, _, _) => program_decl(*d as u64) && arrayed(ds.len(), ds, *d as usize),
+        _ => false,
+    }
+}
+
+/// Whether one of `vs` is (`spec.any_array`).
+fn any_array(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.any_array ds.now vs.now }
+{
+    for v in vs {
+        if array_value(ds, v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether two values are instances of one declaration (`spec.same_decl`).
+fn same_decl(x: &Value, y: &Value) -> bool
+    ensures { result ≡ spec.same_decl x.now y.now }
+{
+    match (x, y) {
+        (Value::Instance(d, _, _), Value::Instance(e, _, _)) => *d == *e,
+        (Value::Ref(d, _, _), Value::Ref(e, _, _)) => *d == *e,
+        _ => false,
+    }
+}
+
+/// Whether Base has a method of `n` for any two values that calls another function (`spec.passes_on`, #1237).
+fn passes_on(n: &[u8], xs: &[Value]) -> bool
+    ensures { result ≡ spec.passes_on n.now xs.now }
+{
+    match xs {
+        [x, y] => {
+            same(n, b"div") || same(n, b"fld") || same(n, b"cld") || same(n, b"fld1") || (same(n, b":") && same_decl(x, y))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the builtin's `MethodError` for `g` on `xs` isn't Julia's (`spec.elsewhere`, #1237).
+fn elsewhere(ds: &[Decl], g: &[u8], xs: &[Value]) -> bool
+    ensures { result ≡ spec.elsewhere ds.now g.now xs.now }
+{
+    any_array(ds, xs) || (any_program(xs) && passes_on(g, xs))
+}
+
 /// A builtin's `MethodError` for `g` on `xs`, from its call of `n`, that no program's method matched
 /// (`spec.unmatched`, #2082): refused where rc1's generic methods may have met one.
 fn unmatched(n: &[u8], g: Vec<u8>, xs: Vec<Value>, ds: &[Decl]) -> Exception
     ensures { result ≡ spec.unmatched n.now g xs ds.now }
 {
-    if fresh(&g) && !(same(n, &g) && closed(&g) && all_owned(ds, &xs)) {
+    if fresh(&g) && !(same(n, &g) && ((closed(&g) && all_owned(ds, &xs)) || (mixes(&g) && base_first(&xs)))) {
         Exception::Refused(1512)
     } else {
         Exception::MethodError(g, xs)
@@ -2052,29 +2230,30 @@ fn met(ds: &[Decl], xs: &[Value]) -> Exception
 }
 
 /// Whether a value read as an argument type is the program's own type (`spec.program_type`, #2082).
-fn program_type(store: &[Node], ds: &[Decl], v: &Value) -> bool
-    ensures { result ≡ spec.program_type store.now ds.now v.now }
+fn program_type(defs: &Defs, v: &Value) -> bool
+    ensures { result ≡ spec.program_type defs.now v.now }
 {
     let h = match v {
         Value::Type(TyRef::TyA(h), _) => *h as usize,
+        Value::Type(TyRef::TyG(h, _, _), _) => return crate::params::own_at(&defs.g, *h),
         _ => return false,
     };
-    if h >= store.len() {
+    if h >= defs.store.len() {
         return false;
     }
-    match &store[h] {
-        Node::Nominal(t) => program_decl(*t as u64) & !crate::named_tuples::is_named(ds, *t),
+    match &defs.store[h] {
+        Node::Nominal(t) => program_decl(*t as u64) & !crate::named_tuples::is_named(&defs.decls, *t),
         _ => false,
     }
 }
 
 /// Whether each value is one (`spec.all_typed`, #2082).
-fn all_typed(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
-    ensures { result ≡ spec.all_typed store.now ds.now vs.now }
+fn all_typed(defs: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.all_typed defs.now vs.now }
 {
     let mut i = 0;
     while i < vs.len() {
-        if !program_type(store, ds, &vs[i]) {
+        if !program_type(defs, &vs[i]) {
             return false;
         }
         i += 1;
@@ -2083,11 +2262,11 @@ fn all_typed(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
 }
 
 /// Whether a method's argument types are at least one, each the program's (`spec.owned_sig`, #2082).
-fn owned_sig(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
-    ensures { result ≡ spec.owned_sig store.now ds.now vs.now }
+fn owned_sig(defs: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.owned_sig defs.now vs.now }
 {
     match vs.split_first() {
-        Some((v, rest)) => program_type(store, ds, v) && all_typed(store, ds, rest),
+        Some((v, rest)) => program_type(defs, v) && all_typed(defs, rest),
         None => false,
     }
 }
@@ -2102,11 +2281,34 @@ fn fresh_decl(dl: u32) -> bool
     }
 }
 
-/// Whether a program may add this method to the builtin's function `dl` (`spec.may_extend`, #2082).
-fn may_extend(store: &[Node], ds: &[Decl], dl: u32, vs: &[Value], va: bool) -> bool
-    ensures { result ≡ spec.may_extend store.now ds.now dl vs.now va }
+/// Whether a builtin's function, by its declaration, is one `mixes` names (`spec.mixes_decl`, #1237).
+fn mixes_decl(dl: u32) -> bool
+    ensures { result ≡ spec.mixes_decl dl }
 {
-    (opens_decl(dl) && owned_arg(store, ds, vs)) || ((opens_decl(dl) || fresh_decl(dl)) && !va && owned_sig(store, ds, vs))
+    match crate::builtins::builtin_of(&Value::Function(dl, Vec::new())) {
+        Some(n) => mixes(&n),
+        None => false,
+    }
+}
+
+/// Whether one of a method's argument types is the program's own under `Any` alone (`spec.any_owned`, #1237).
+fn any_owned(defs: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.any_owned defs.now vs.now }
+{
+    for v in vs {
+        if program_type(defs, v) && owned_arg(defs, &[v.clone()]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a program may add this method to the builtin's function `dl` (`spec.may_extend`, #2082).
+fn may_extend(defs: &Defs, dl: u32, vs: &[Value], va: bool) -> bool
+    ensures { result ≡ spec.may_extend defs.now dl vs.now va }
+{
+    (opens_decl(dl) && owned_arg(defs, vs)) || ((opens_decl(dl) || fresh_decl(dl)) && !va && owned_sig(defs, vs))
+        || (mixes_decl(dl) && !va && any_owned(defs, vs))
 }
 
 
@@ -2134,7 +2336,7 @@ fn owned_first(vs: &[Value], va: bool, defs: &Defs) -> bool
     if va & (vs.len() == 1) {
         return false;
     }
-    owned_arg(&defs.store, &defs.decls, vs)
+    owned_arg(defs, vs)
 }
 
 /// Whether a method of `dl` on `vs` is one a function `make_base_fn` made, held in `gs`, may take
@@ -2142,7 +2344,7 @@ fn owned_first(vs: &[Value], va: bool, defs: &Defs) -> bool
 fn made_ok(dl: u32, vs: &[Value], va: bool, ss: &[Seal], defs: &Defs, gs: &[Global]) -> bool
     ensures { result ≡ spec.made_ok dl vs.now va ss.now defs.now gs.now }
 {
-    !made_decl(ss, dl, gs) || (!va && owned_sig(&defs.store, &defs.decls, vs))
+    !made_decl(ss, dl, gs) || (!va && owned_sig(defs, vs))
 }
 
 /// Whether calls would find a program's method of the callee `c` (`spec.reached`, #2915): a builtin answers
@@ -2160,7 +2362,7 @@ fn reached(c: &Node, vs: &[Value], va: bool, ss: &[Seal], defs: &Defs, gs: &[Glo
             if !shut_decl(*dl) {
                 return made_ok(*dl, vs, va, ss, defs, gs);
             }
-            if may_extend(&defs.store, &defs.decls, *dl, vs, va) {
+            if may_extend(defs, *dl, vs, va) {
                 return true;
             }
             if sorter_decl(*dl) && sorts_own(&defs.store, &defs.g, vs) && !sorts_made(ss, defs, gs, vs) {
@@ -2255,6 +2457,21 @@ fn define_gvals(e: Exception, h: u32, vs: &[Value], ws: &[Value], b: usize, va: 
     }
 }
 
+/// A method of the wrapper `h` of a type name the program declares, one of its constructors, its argument
+/// types the values `vs` and static parameters the `TypeVar`s `ws` (`spec.define_ctor`, #1236): `P(x::T)
+/// where T = …`. Stops with `e` where the signature declines.
+fn define_ctor(e: Exception, h: u32, vs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_ctor e h vs.now ws.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_ctor e h vs.now ws.now b va m.old).1 }
+{
+    let v = store::newest(&m.process);
+    if crate::params::define_wrapper(&mut m.process.store.defs, h, vs, ws, b, va, v) {
+        store::append(&mut m.process);
+        Stepped::Done(Control::Next)
+    } else {
+        Stepped::Fail(e)
+    }
+}
 
 /// The same with static parameters `ws` (`spec.define_wtyped`, #2915): `(a::A)(x::T) where {T} = …`.
 fn define_wtyped(vs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
@@ -2359,6 +2576,9 @@ fn declare_const_v(x: &[u8], v: Value, m: &mut Machine) -> Stepped
 {
     let k = crate::process::cur_find(&m.process, x);
     if constable(&k) {
+        if crate::params::renames(store::defs_of(&m.process), &v) {
+            return Stepped::Fail(Exception::Refused(1599));
+        }
         crate::process::cur_define_const(&mut m.process, x, v);
         Stepped::Done(Control::Next)
     } else {
@@ -3050,6 +3270,136 @@ fn statics_d(defs: &mut Defs, w: u64, ct: u32, k: usize) -> Vec<Option<Value>>
     vs
 }
 
+/// The method a call of an open type runs, entry `k` of the table (`spec.open_runs`, #1503): its body
+/// entered with its first frame and the static parameters its signature, rekeyed, gives
+/// (`dispatch::static_slots_o`).
+fn open_runs(fv: &Value, vs: &[Value], q: u32, p: usize, ct: u32, k: usize, m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    ensures { result ≡ (spec.open_runs bodies.now fv.now vs.now q p ct k m.old).0 }
+    ensures { m.new ≡ (spec.open_runs bodies.now fv.now vs.now q p ct k m.old).1 }
+{
+    if k >= m.process.store.defs.table.len() {
+        return SValued::Fail(Exception::Refused(1579));
+    }
+    let b = m.process.store.defs.table[k].method as usize;
+    let bs = match bodies {
+        Some(bs) => bs,
+        None => return SValued::Fail(Exception::Refused(1579)),
+    };
+    if b >= bs.len() {
+        return SValued::Fail(Exception::Refused(1579));
+    }
+    let body = &bs[b];
+    let Some(xs) = args_for(body, vs) else {
+        return SValued::Fail(Exception::Refused(1579))
+    };
+    let env = static_slots_o(&mut m.process.store.defs.store, &m.process.store.defs.decls, &m.process.store.defs.g, m.frame.at, q, p, ct, &m.process.store.defs.table[k]);
+    // The search may have interned a union: the cache holds for the store no more.
+    m.process.store.defs.cache = new_cache();
+    let svs = type_values(&m.process.store.defs.store, &m.process.store.defs.decls, &env);
+    let mut fr = entry_frame(b + 1, body, fv, &xs, m.frame.at);
+    fr.statics = svs;
+    SValued::Done(Called::Enter(b + 1, fr))
+}
+
+/// The open type among a call's arguments, when it is the only one, and its position in the call's type,
+/// counted from the callee's 0 at `i - 1` (`spec.only_open`).
+fn only_open(vs: &[Value], i: usize) -> Option<(u32, usize)>
+    ensures { result ≡ spec.only_open vs.now i }
+{
+    match vs.split_first() {
+        Some((v, rest)) => match v {
+            Value::Type(TyRef::TyG(q, _, _), _) => {
+                if any_open(rest) {
+                    None
+                } else {
+                    Some((*q, i))
+                }
+            }
+            _ => only_open(rest, i.saturating_add(1)),
+        },
+        None => None,
+    }
+}
+
+/// The open type a call is dispatched with by hand, and its position in the call's type (`spec.open_at`,
+/// #1503): an open callee at 0, with no open argument; else the only open argument, at its position.
+fn open_at(fv: &Value, vs: &[Value]) -> Option<(u32, usize)>
+    ensures { result ≡ spec.open_at fv.now vs.now }
+{
+    match fv {
+        Value::Type(TyRef::TyG(q, _, _), _) => {
+            if any_open(vs) {
+                None
+            } else {
+                Some((*q, 0))
+            }
+        }
+        _ => only_open(vs, 1),
+    }
+}
+
+/// A call with an open type for its callee or one argument, not `NamedTuple{names}`'s (`spec.open_apply`,
+/// #1503): `Q(1, 2)` for a parametric struct's wrapper `Q`, or `f(Q)` beside `f(::Type{Q})`. Core's `Ref`
+/// called is refused as before (`open_refusal`); more than one open type in the call, R1587. Else its type,
+/// with `Q` looked up as its kind `UnionAll`, is dispatched by `dispatch::dispatch_open`, which reads each
+/// signature's element at `Q`'s position against `Type{Q}` by hand: the method found runs (`open_runs`);
+/// none found is refused as before, R1593 or R1594 (a `MethodError` over such methods isn't printed yet);
+/// an ambiguity is refused, R1588; a give-up too, R1580.
+fn open_apply(fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    ensures { result ≡ (spec.open_apply bodies.now fv.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.open_apply bodies.now fv.now vs.now m.old).1 }
+{
+    if ref_callee(fv) {
+        return SValued::Fail(open_refusal(fv));
+    }
+    let Some((q, p)) = open_at(fv, vs) else {
+        return SValued::Fail(Exception::Refused(1587))
+    };
+    let found = call_type(&mut m.process.store.defs.store, fv, vs);
+    // The store may have grown, and such a call isn't cached: the cache is emptied.
+    m.process.store.defs.cache = new_cache();
+    let Some(ct) = found else {
+        return SValued::Fail(Exception::Refused(1585))
+    };
+    if (ct >= 4294967296) | (m.process.store.defs.store.len() > 4294967296) {
+        return SValued::Fail(Exception::Refused(1585));
+    }
+    let d = dispatch_open(&m.process.store.defs.store, &m.process.store.defs.decls, &m.process.store.defs.g, &m.process.store.defs.table, m.frame.at, q, p, ct as u32);
+    open_found(fv, vs, q, p, ct as u32, d, m, bodies)
+}
+
+/// Whether entry `k`, chosen for a call with an open type, may stand where the reference runs a method that
+/// the prelude lacks (`spec.open_unheld`).
+fn open_unheld(fv: &Value, ct: u32, k: usize, m: &Machine) -> bool
+    ensures { result ≡ spec.open_unheld fv.now ct k m.now }
+{
+    let d = Dispatched::Runs(k);
+    let w = crate::unheld::win_ids(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).table, &d);
+    let own = crate::crossed::whose(store::seals_of(&m.process), store::defs_of(&m.process), ct as usize, &d);
+    crate::unheld::unheld(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &fn_name(fv), ct as usize, &w, own)
+}
+
+/// What dispatch found for a call with an open type (`spec.open_found`, #1503): the method runs
+/// (`open_runs`), or R1584 where one that the prelude lacks might (`open_unheld`); none found, R1593 or R1594 as before (`open_refusal`); an ambiguity, R1588; a give-up,
+/// R1580.
+fn open_found(fv: &Value, vs: &[Value], q: u32, p: usize, ct: u32, d: Option<Dispatched>, m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    ensures { result ≡ (spec.open_found bodies.now fv.now vs.now q p ct d m.old).0 }
+    ensures { m.new ≡ (spec.open_found bodies.now fv.now vs.now q p ct d m.old).1 }
+{
+    match d {
+        Some(Dispatched::Runs(k)) => {
+            if open_unheld(fv, ct, k, m) {
+                return SValued::Fail(Exception::Refused(1584));
+            }
+            open_runs(fv, vs, q, p, ct, k, m, bodies)
+        }
+        Some(Dispatched::NoMethod) => SValued::Fail(open_refusal(fv)),
+        Some(Dispatched::Ambiguous(_)) => SValued::Fail(Exception::Refused(1588)),
+        Some(Dispatched::GaveUp) => SValued::Fail(Exception::Refused(1580)),
+        None => SValued::Fail(Exception::Refused(1589)),
+    }
+}
+
 /// A method's call, the body not run (`spec.s_apply`): the method by dispatch, and its body to enter with its
 /// first frame; `MethodError` if none applies, or the call is ambiguous.
 fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
@@ -3065,7 +3415,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
                 if val_callee(fv) {
                     val_m(vs, m)
                 } else {
-                    SValued::Fail(open_refusal(fv))
+                    open_apply(fv, vs, m, bodies)
                 }
             }
         };
@@ -3081,7 +3431,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
     // isn't surely more specific (#3031): refused, never another method, nor a `MethodError` where the
     // reference answers.
     let w = crate::unheld::win_ids(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).table, &d);
-    let own = crate::unheld::own_call(store::seals_of(&m.process), store::defs_of(&m.process), ct as usize, &d);
+    let own = crate::crossed::whose(store::seals_of(&m.process), store::defs_of(&m.process), ct as usize, &d);
     if crate::unheld::unheld(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &fn_name(fv), ct as usize, &w, own) {
         return SValued::Fail(Exception::Refused(1584));
     }
@@ -3255,7 +3605,10 @@ fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
     if any_base(store::seals_of(&m.process), &xs) {
         return SValued::Fail(Exception::Refused(1518));
     }
-    if !may_take(&g, &xs) {
+    if elsewhere(&store::defs_of(&m.process).decls, &g, &xs) {
+        return SValued::Fail(Exception::Refused(1512));
+    }
+    if !may_meet(&g, &xs) {
         return SValued::Fail(Exception::MethodError(g, xs));
     }
     let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(&g)) else {
@@ -3400,7 +3753,7 @@ fn eq_reach(ss: &[Seal], d: &Defs, n: &[u8]) -> bool
 fn base_decl(ss: &[Seal], ds: &[Decl], k: usize) -> bool
     ensures { result ≡ spec.base_decl ss.now ds.now k }
 {
-    program_decl(k as u64) && (crate::process::bases_decl(ss, k) || !owned_from(ds.len(), ds, k as u64))
+    program_decl(k as u64) && (crate::process::bases_decl(ss, k) || !owned_from(ds.len(), ds, k as u64) || arrayed(ds.len(), ds, k))
 }
 
 /// Whether a value holds an instance of such a type (`spec.has_base`, #3194).
@@ -4004,12 +4357,7 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
                         SStepped::Done(SControl::Ask(Box::new(Asked::New(Cell { decl: d, name: n, fields: fs })), Dest::ToSsa(i)))
                     }
                     None => {
-                        if define::short_new(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &vs) {
-                            // A field left unset that isn't boxed: rc1 fills it with garbage (#3214).
-                            SStepped::Fail(Exception::Refused(1595))
-                        } else {
-                            SStepped::Fail(Exception::Unsupported)
-                        }
+                        SStepped::Fail(define::new_refusal(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &vs))
                     }
                 },
             },

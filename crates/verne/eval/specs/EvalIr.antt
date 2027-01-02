@@ -7,7 +7,7 @@
 -- What it covers is what M5's lowering makes: calls of Base's builtins by name (`Builtins.antt`, as
 -- the tree evaluator calls them), Main's globals, slots, branches, and `print`'s writes as events.
 -- A function as a value, and a callee other than a builtin's name, aren't supported yet.
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌/◌, ◌%◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌/◌, ◌%◌, min
 from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
@@ -66,8 +66,9 @@ use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 use Rattle.eval.specs.NamedTuples as nt
 from Rattle.dispatch.types use Entry, Range, Runs, NoMethod, Ambiguous, GaveUp, Dispatched
-from Rattle.types.types use Node, Any, TypeOf, TypeEgal, Nominal, Tuple, Decl, gstore-GNode, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-BUILTIN, builtins-DATATYPE, builtins-NUMBER, builtins-NO_SUPER, builtins-ABSTRACTARRAY_INT64_1
+from Rattle.types.types use Node, Any, TypeOf, TypeEgal, Nominal, Tuple, Decl, gstore-GNode, App, Closed, structs-TypeName, builtins-TYPENAME_COUNT, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-BUILTIN, builtins-DATATYPE, builtins-NUMBER, builtins-NO_SUPER, builtins-TYPENAME_ABSTRACTARRAY, builtins-ABSTRACTARRAY_INT64_1
 use Rattle.types.specs.Flags as fl
+use Rattle.types.specs.GSettle as sgs
 use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
 from Rattle.types.specs use intern, nominal_le
@@ -81,9 +82,10 @@ from Rattle.base.specs use io_error
 -- A type's constructor outside dispatch, shared with the tree evaluator and `reval` (#2435).
 -- `Base.get_world_counter()`'s ask, which every evaluator catches first (#3844).
 pub from Rattle.eval.specs.Reflect use world_ask
-pub from Rattle.eval.specs.Construct use lacks_node, lacks_ctors, ctor_refusal, open_refusal, tuple_node, num_ctor, call_type, dispatch_type, open_call, open_v, any_open, is_typ, convert_one
+pub from Rattle.eval.specs.Construct use lacks_node, lacks_ctors, ctor_refusal, open_refusal, ref_callee, tuple_node, num_ctor, call_type, dispatch_type, open_call, open_v, any_open, is_typ, convert_one
 use Rattle.eval.specs.Construct as cs
 use Rattle.eval.specs.Unheld as uh
+use Rattle.eval.specs.Crossed as cr
 
 -- ---- The machine
 
@@ -586,6 +588,80 @@ abbrev pub val_m : List Value → MS Machine Called
 val_m vs m = ready_m (zoom machine_process
   (λ p. ((cs.val_call vs (defs_of p)).0, with_defs (cs.val_call vs (defs_of p)).1 p))) m
 
+-- The method a call of an open type runs, entry `k` (#1503): its body entered with its first frame and
+-- the static parameters of its signature, rekeyed (`dp.static_slots_o`).
+abbrev pub open_runs : Option (List Code) → Value → List Value → ℕ → ℕ → ℕ → ℕ → MS Machine Called
+open_runs bs fv vs q p ct k m =
+  let pp = Machine.process m in
+  let defs = defs_of pp in
+  elim (get_elem? (pr.Defs.table defs) k) [
+    | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
+        | some body ↦ elim (args_for body vs) [
+            | some xs ↦
+                let r = dp.static_slots_o (pr.Defs.store defs) (pr.Defs.decls defs) (pr.Defs.g defs) (frame_at m) q p ct e in
+                (done (enter (suc (Entry.method e)) (with_statics (map (slot_value r.0 (pr.Defs.decls defs)) r.1) (entry_frame (suc (Entry.method e)) body (fv ∷ xs) (frame_at m)))),
+                  with_process (with_defs (d.with_store r.0 defs) pp) m)
+            | none ↦ (stop (refused 1579), m)
+          ]
+        | none ↦ (stop (refused 1579), m)
+      ]
+    | none ↦ (stop (refused 1579), m)
+  ]
+
+-- Whether entry `k`, which dispatch chose for a call with an open type whose type is `ct`, may stand where
+-- the reference runs a method that the prelude lacks (`uh.unheld`, as `s_apply` asks it). The open type is
+-- its kind in `ct`, which each of the lacking methods' `Type` cells takes.
+abbrev pub open_unheld : Value → ℕ → ℕ → Machine → Bool
+open_unheld fv ct k m =
+  let p = Machine.process m in
+  let defs = defs_of p in
+  uh.unheld (pr.Defs.store defs) (pr.Defs.decls defs) (fn_name fv) ct (uh.win_ids (pr.Defs.store defs) (pr.Defs.decls defs) (pr.Defs.table defs) (Runs k))
+    (cr.whose (seals_of p) defs ct (Runs k))
+
+-- What dispatch found for a call of an open type (#1503): a method runs, unless one that the prelude lacks
+-- might in the reference (R1584).
+abbrev pub open_found : Option (List Code) → Value → List Value → ℕ → ℕ → ℕ → Option Dispatched → MS Machine Called
+open_found bs fv vs q p ct (some (Runs k)) m = cond (open_unheld fv ct k m) (stop (refused 1584), m) (open_runs bs fv vs q p ct k m)
+open_found bs fv vs q p ct (some NoMethod) m = (stop (open_refusal fv), m)
+open_found bs fv vs q p ct (some (Ambiguous a)) m = (stop (refused 1588), m)
+open_found bs fv vs q p ct (some GaveUp) m = (stop (refused 1580), m)
+open_found bs fv vs q p ct none m = (stop (refused 1589), m)
+
+-- A call with an open type `q` at position `p` of its type, its callee (0) or one argument, not
+-- `NamedTuple{names}`'s (#1503): dispatched on its type with `q` looked up as its kind, each signature's
+-- element at `p` read against `Type{Q}` (`dp.dispatch_open`).
+abbrev pub open_on : Option (List Code) → Value → List Value → ℕ → ℕ → MS Machine Called
+open_on bs fv vs q p m =
+  let pp = Machine.process m in
+  let defs = defs_of pp in
+  let ty = call_type (pr.Defs.store defs) fv vs in
+  let m2 = with_process (with_defs (d.with_store ty.0 defs) pp) m in
+  elim ty.1 [
+    | none ↦ (stop (refused 1585), m2)
+    | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32))
+        (open_found bs fv vs q p ct (dp.dispatch_open ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) q p ct) m2)
+        (stop (refused 1585), m2)
+  ]
+
+-- The only open type among the arguments, and its position in the call's type, the first argument's `i`.
+abbrev pub only_open : List Value → ℕ → Option (ℕ × ℕ)
+only_open [] i = none
+only_open (typ (ty_g q k f) n ∷ rest) i = cond (any_open rest) none (some (q, i))
+only_open (v ∷ rest) i = only_open rest (min (i + 1) 18446744073709551615)
+
+-- The open type a call is dispatched with by hand, and its position: an open callee at 0, with no open
+-- argument; else the only open argument.
+abbrev pub open_at : Value → List Value → Option (ℕ × ℕ)
+open_at (typ (ty_g q k f) n) vs = cond (any_open vs) none (some (q, 0))
+open_at fv vs = only_open vs 1
+
+-- A call with an open type (`open_at`), but Core's `Ref` called, which is refused as before
+-- (`open_refusal`), and a call with more than one open type, R1587.
+abbrev pub open_apply : Option (List Code) → Value → List Value → MS Machine Called
+open_apply bs fv vs m = cond (ref_callee fv) (stop (open_refusal fv), m) (elim (open_at fv vs) [
+  | some r ↦ open_on bs fv vs r.0 r.1 m
+  | none ↦ (stop (refused 1587), m) ])
+
 -- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body to
 -- enter, with its first frame; `MethodError` if no method applies, with the closest candidates, or the
 -- call is ambiguous (#642). A type that Julia may have constructors for and Verne lacks is refused there
@@ -602,7 +678,7 @@ val_m vs m = ready_m (zoom machine_process
 -- specific (`uh.unheld`, `uh.win_ids`), nor one that the program's own types settle, or two long tuples that the held
 -- methods compare as the reference's do (`uh.own_call`): dispatch among
 -- the held ones and the program's could choose another method than the reference's, or none where it has
--- one.
+-- one. So is a constructor's call that one of Base's for any number or character crosses (`cr.crossed`, #1066).
 abbrev pub s_apply : Option (List Code) → ℕ → Value → List Value → MS Machine Called
 s_apply bs dl fv vs m =
   let p = Machine.process m in
@@ -612,11 +688,11 @@ s_apply bs dl fv vs m =
   elim ty.1 [
     | none ↦ elim (cs.partial_of (pr.Defs.g defs) fv) [
         | some ns ↦ partial_m ns vs m2
-        | none ↦ cond (cs.val_callee fv) (val_m vs m2) (stop (open_refusal fv), m2) ]
+        | none ↦ cond (cs.val_callee fv) (val_m vs m2) (open_apply bs fv vs m2) ]
     | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
         (cond (uh.unheld ty.0 (pr.Defs.decls defs) (fn_name fv) ct (uh.win_ids ty.0 (pr.Defs.decls defs) (pr.Defs.table defs)
             (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct))
-            (uh.own_call (seals_of p) (d.with_store ty.0 defs) ct (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct)))
+            (cr.whose (seals_of p) (d.with_store ty.0 defs) ct (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct)))
           (stop (refused 1584), m2)
         (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct) [
           | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
@@ -736,7 +812,8 @@ constfields_m vs m = zoom machine_process
 -- builtin's, with rc2's errors (`Modules.declare_const_m`).
 abbrev pub declare_const_call : List Value → MS Machine Value
 declare_const_call vs m = elim (md.const_target vs (globals_of (Machine.process m)) (modules_of (Machine.process m))) [
-  | some a ↦ zoom machine_process (λ p. (done a.2, pr.module_define_const a.0 a.1 a.2 p)) m
+  | some a ↦ cond (pm.renames (defs_of (Machine.process m)) a.2) (stop (refused 1599), m)
+      (zoom machine_process (λ p. (done a.2, pr.module_define_const a.0 a.1 a.2 p)) m)
   | none ↦ invoke (bytes "declare_const") vs m
 ]
 
@@ -809,6 +886,13 @@ fresh n = same n (bytes "<") || same n (bytes "<=") || same n (bytes ">") || sam
   || same n (bytes "isless") || same n (bytes "+") || same n (bytes "-") || same n (bytes "*")
   || same n (bytes "ncodeunits") || same n (bytes "==") || same n (bytes "isequal")
 
+-- Of `fresh`'s functions, those a program may add a method to with only some of the arguments of its own types,
+-- one of them under `Any` alone (`any_owned`, #1237): `Base.:*(k::Number, p::P)`. Base has no method of these that
+-- such a value meets but `+(a, b, c, xs…)` and `*(a, b, c, xs…)` (asked on rc2 with `typeintersect` over each
+-- method), which are less specific than any signature of fixed length.
+abbrev pub mixes : List ℕ → Bool
+mixes n = same n (bytes "+") || same n (bytes "-") || same n (bytes "*")
+
 -- Of `fresh`'s functions, those of which rc1 has no method that applies to values of types a program
 -- declares under its own abstract types up to `Any` (probed on rc1 with `methods(f, Tuple{P…})` for 1 to
 -- 3 arguments): `<` and its kin have `<(x, y)`, `+` and `*` have `+(a, b, c, xs…)`; these have none.
@@ -826,10 +910,21 @@ program_value (instance d n x) = program_decl d
 program_value (ref d c n) = program_decl d
 program_value other = false
 
--- Whether a call of Base's `g` on `xs` may meet a program's method.
+abbrev pub any_program : List Value → Bool
+any_program [] = false
+any_program (v ∷ vs) = program_value v || any_program vs
+
+-- Whether a call of Base's `g` on `xs` may meet a program's method: on a first argument of a program's type, or,
+-- of `mixes`' functions, any.
 abbrev pub may_take : List ℕ → List Value → Bool
 may_take g [] = false
-may_take g (x ∷ xs) = program_value x && (opens g || fresh g)
+may_take g (x ∷ xs) = (program_value x && (opens g || fresh g)) || (any_program xs && mixes g)
+
+-- Whether the builtin's `MethodError` for Base's `g` on `xs` may hide a method dispatch finds: a program's
+-- (`may_take`), or `!(f::Function)`, which Base's source holds and which takes a value of a program's type
+-- under `Function` and a closure (#4641), where the builtin of `!` knows a `Bool` alone.
+abbrev pub may_meet : List ℕ → List Value → Bool
+may_meet g xs = may_take g xs || (any_program xs && same g (bytes "!"))
 
 -- Whether a value is an instance of a type Base's own source declared (#3194): `missing`, an exception
 -- of `boot.jl`'s. rc1's Base gives such types methods of its functions that the prelude may not hold
@@ -866,11 +961,38 @@ owned_from (suc f) ds t = cond (program_decl t) (elim (get_elem? ds t) [
     | none ↦ false
   ]) false
 
+-- Whether open type `h` is a type name the program declared with parameters, under its own abstract types up
+-- to `Any` (#1237), with `f` names to go: each name's supertype, its template's head (`structs-TypeName.sup`).
+abbrev pub owned_open : ℕ → pr.Defs → ℕ → Bool
+owned_open zero defs h = false
+owned_open (suc f) defs h = elim (get_elem? (pr.Defs.g defs) (sgs.unwrap_at (length (pr.Defs.g defs)) (pr.Defs.g defs) h)) [
+    | some (App w xs) ↦ cond (ltb w builtins-TYPENAME_COUNT) false (elim (get_elem? (pr.Defs.names defs) (w - builtins-TYPENAME_COUNT)) [
+        | some tn ↦ owned_open f defs (structs-TypeName.sup tn)
+        | none ↦ false
+      ])
+    | some (Closed a) ↦ elim (get_elem? (pr.Defs.store defs) a) [
+        | some Any ↦ true
+        | some (Nominal t) ↦ owned_from (length (pr.Defs.decls defs)) (pr.Defs.decls defs) t
+        | some other ↦ false
+        | none ↦ false
+      ]
+    | some other ↦ false
+    | none ↦ false
+  ]
+
+-- Whether declaration `d` or one of its supertypes, `f` of them, is `AbstractArray` (#1237).
+abbrev pub arrayed : ℕ → List Decl → ℕ → Bool
+arrayed zero ds d = false
+arrayed (suc f) ds d = elim (get_elem? ds d) [
+  | some dc ↦ eqb (Decl.wrapper dc) builtins-TYPENAME_ABSTRACTARRAY || cond (eqb (Decl.sup dc) builtins-NO_SUPER) false (arrayed f ds (Decl.sup dc))
+  | none ↦ false
+]
+
 -- Whether declaration `k` is one that methods of Base's own source take by more than `Any`: a type that source
 -- declared (#3194), or a program's under an abstract type of Base's (#4424: `R <: AbstractIrrational`,
 -- `S <: AbstractString`). The builtin knows neither: of two such values it knows only whether they are identical.
 abbrev pub base_decl : List pr.Seal → List Decl → ℕ → Bool
-base_decl ss ds k = program_decl k && (pr.bases_decl ss k || not (owned_from (length ds) ds k))
+base_decl ss ds k = program_decl k && (pr.bases_decl ss k || not (owned_from (length ds) ds k) || arrayed (length ds) ds k)
 
 -- Whether a value holds an instance of such a type, itself or inside a tuple or a field.
 abbrev mutual
@@ -895,20 +1017,23 @@ abbrev pub meets_base : List ℕ → List Value → Machine → Bool
 meets_base g xs m = (fresh g || same g (bytes "!="))
   && bases_in (seals_of (Machine.process m)) (pr.Defs.decls (defs_of (Machine.process m))) xs
 
--- Whether a method's first argument's type, after its callee's, is such a declaration's (#2064).
-abbrev pub owned_arg : List Node → List Decl → List Value → Bool
-owned_arg st ds (typ (ty_a h) n ∷ rest) = elim (get_elem? st h) [
-    | some (Nominal t) ↦ owned_from (length ds) ds t
+-- Whether a method's first argument's type, after its callee's, is such a declaration's (#2064), or such a
+-- type name's: `P`, `P{T}`, `P{<:Real}` (#1237).
+abbrev pub owned_arg : pr.Defs → List Value → Bool
+owned_arg defs (typ (ty_a h) n ∷ rest) = elim (get_elem? (pr.Defs.store defs) h) [
+    | some (Nominal t) ↦ owned_from (length (pr.Defs.decls defs)) (pr.Defs.decls defs) t
     | some other ↦ false
     | none ↦ false
   ]
-owned_arg st ds other = false
+owned_arg defs (typ (ty_g h o b) n ∷ rest) = pm.own_at (pr.Defs.g defs) h && owned_open (suc (length (pr.Defs.names defs))) defs h
+owned_arg defs other = false
 
 -- Whether a value is an instance of a type the program declared under its own abstract types up to `Any`
 -- (#2082): `owned_from`'s.
+-- An instantiation of Base's `AbstractArray` a program made counts as the program's by its number, but isn't.
 abbrev pub owned_value : List Decl → Value → Bool
-owned_value ds (instance d n x) = owned_from (length ds) ds d && not (nt.is_named ds d)
-owned_value ds (ref d c n) = owned_from (length ds) ds d
+owned_value ds (instance d n x) = owned_from (length ds) ds d && not (nt.is_named ds d) && not (arrayed (length ds) ds d)
+owned_value ds (ref d c n) = owned_from (length ds) ds d && not (arrayed (length ds) ds d)
 owned_value ds other = false
 
 abbrev pub all_owned : List Decl → List Value → Bool
@@ -920,8 +1045,42 @@ all_owned ds (v ∷ vs) = owned_value ds v && all_owned ds vs
 -- rc1's own: the builtin's inner calls stand for rc1's generic methods, which may meet a method of the
 -- program's on the way (rc1's `>` calls `<`, which calls `isless`; its `+(a, b, c)` calls `+(a, b)`).
 -- It is rc1's where the call was of `g` itself, `closed`, on values of the program's types under `Any`.
+-- So it is where the call was of `g` itself, one of `mixes`', on a value of Base's first (`1 + p`): a type of
+-- the program's under a numeric type of Base's is refused before, and rc1's `+(a, b, c...)` takes three or more.
+abbrev pub base_first : List Value → Bool
+base_first [] = false
+base_first (x ∷ xs) = not (program_value x)
+
 abbrev pub unmatched : List ℕ → List ℕ → List Value → List Decl → Exception
-unmatched n g xs ds = cond (fresh g && not (same n g && closed g && all_owned ds xs)) (refused 1512) (method_error g xs)
+unmatched n g xs ds = cond (fresh g && not (same n g && ((closed g && all_owned ds xs) || (mixes g && base_first xs)))) (refused 1512) (method_error g xs)
+
+abbrev pub array_value : List Decl → Value → Bool
+array_value ds (instance d n x) = program_decl d && arrayed (length ds) ds d
+array_value ds (ref d c n) = program_decl d && arrayed (length ds) ds d
+array_value ds other = false
+
+abbrev pub any_array : List Decl → List Value → Bool
+any_array ds [] = false
+any_array ds (v ∷ vs) = array_value ds v || any_array ds vs
+
+-- Whether two values are instances of one declaration.
+abbrev pub same_decl : Value → Value → Bool
+same_decl (instance d n x) (instance e o y) = eqb d e
+same_decl (ref d c n) (ref e b o) = eqb d e
+same_decl x y = false
+
+-- Whether Base has a method of `n` for any two values that calls another function: `div(a, b)` calls
+-- `div(a, b, RoundToZero)`, and `a:b`, of two of one type, compares them.
+abbrev pub passes_on : List ℕ → List Value → Bool
+passes_on n (x ∷ y ∷ []) = same n (bytes "div") || same n (bytes "fld") || same n (bytes "cld") || same n (bytes "fld1")
+  || (same n (bytes ":") && same_decl x y)
+passes_on n other = false
+
+-- Whether Julia's error for a call of Base's `g` on `xs` comes from further inside than the builtin's
+-- `MethodError` (#1237): on a value of a program's type under `AbstractArray`, whose methods in Base reach the
+-- `size` or `getindex` the program didn't write, or from a method of `passes_on`'s functions.
+abbrev pub elsewhere : List Decl → List ℕ → List Value → Bool
+elsewhere ds g xs = any_array ds xs || (any_program xs && passes_on g xs)
 
 -- Where a builtin's inner call met a method of the program's (#2064): rc1's generic method, which calls
 -- it, runs from Base's source if the prelude has it (R1507, `deferred`). Only for a value of the
@@ -935,16 +1094,16 @@ met ds [] = refused 1512
 -- method of the program's applies (but `unmatched`); where one does, the builtin went past a method that
 -- Julia's own `first`, `last` or destructuring would call (`met`). One with a value of a type Base's
 -- source declared among the arguments is refused (R1518, #3194): rc1 may have a method of that type the
--- prelude doesn't hold (`-(::Missing) = missing`).
+-- prelude doesn't hold (`-(::Missing) = missing`). One that Julia raises `elsewhere` is refused (R1512).
 abbrev pub hidden : List ℕ → Exception → MS Machine Called
-hidden n (method_error g xs) m = cond (any_base (seals_of (Machine.process m)) xs) (stop (refused 1518), m) (cond (may_take g xs) (elim (b.fn_of_op (b.op_of g)) [
+hidden n (method_error g xs) m = cond (any_base (seals_of (Machine.process m)) xs) (stop (refused 1518), m) (cond (elsewhere (pr.Defs.decls (defs_of (Machine.process m))) g xs) (stop (refused 1512), m) (cond (may_meet g xs) (elim (b.fn_of_op (b.op_of g)) [
     | some fv ↦ elim (probe fv xs m).0 [
         | some NoMethod ↦ (stop (unmatched n g xs (pr.Defs.decls (defs_of (Machine.process m)))), (probe fv xs m).1)
         | some other ↦ (stop (met (pr.Defs.decls (defs_of (Machine.process m))) xs), (probe fv xs m).1)
         | none ↦ (stop (unmatched n g xs (pr.Defs.decls (defs_of (Machine.process m)))), (probe fv xs m).1)
       ]
     | none ↦ (stop (method_error g xs), m)
-  ]) (stop (method_error g xs), m))
+  ]) (stop (method_error g xs), m)))
 hidden n other m = (stop other, m)
 
 -- Whether a builtin's refusal defers its call to Base's own source (#2065, #4424): any refusal, since Base's
@@ -1055,23 +1214,24 @@ eq_inside ss d n vs = (same n (bytes "==") || same n (bytes "isequal") || same n
   || same n (bytes "isequal") && same_only vs && eq_reach ss d n
 
 -- Whether a value read as a method's argument type is a type the program declared, other than a
--- NamedTuple's (#2082).
-abbrev pub program_type : List Node → List Decl → Value → Bool
-program_type st ds (typ (ty_a h) n) = elim (get_elem? st h) [
-    | some (Nominal t) ↦ program_decl t && not (nt.is_named ds t)
+-- NamedTuple's (#2082), or a type name it declared with parameters, applied or not (#1237).
+abbrev pub program_type : pr.Defs → Value → Bool
+program_type defs (typ (ty_a h) n) = elim (get_elem? (pr.Defs.store defs) h) [
+    | some (Nominal t) ↦ program_decl t && not (nt.is_named (pr.Defs.decls defs) t)
     | some other ↦ false
     | none ↦ false
   ]
-program_type st ds other = false
+program_type defs (typ (ty_g h o b) n) = pm.own_at (pr.Defs.g defs) h
+program_type defs other = false
 
-abbrev pub all_typed : List Node → List Decl → List Value → Bool
-all_typed st ds [] = true
-all_typed st ds (v ∷ vs) = program_type st ds v && all_typed st ds vs
+abbrev pub all_typed : pr.Defs → List Value → Bool
+all_typed defs [] = true
+all_typed defs (v ∷ vs) = program_type defs v && all_typed defs vs
 
 -- Whether a method's argument types, after its callee's, are at least one and each `program_type` (#2082).
-abbrev pub owned_sig : List Node → List Decl → List Value → Bool
-owned_sig st ds [] = false
-owned_sig st ds (v ∷ vs) = program_type st ds v && all_typed st ds vs
+abbrev pub owned_sig : pr.Defs → List Value → Bool
+owned_sig defs [] = false
+owned_sig defs (v ∷ vs) = program_type defs v && all_typed defs vs
 
 -- ---- A program's methods of Base's functions that Verne holds no value for (#3247)
 
@@ -1120,18 +1280,18 @@ made_decl ss t (g ∷ gs) = made_holds ss t g || made_decl ss t gs
 
 -- Whether a signature's node is `Tuple{typeof(f), ts…}` with `ts` the program's own types alone, at least one
 -- (`owned_sig`); not a rest's (`Vararg`) nor an open signature's.
-abbrev pub owned_node : List Node → List Decl → Option Node → Bool
-owned_node st ds (some (Tuple (c ∷ ts))) = owned_sig st ds (map (rf.type_at st ds) ts)
-owned_node st ds other = false
+abbrev pub owned_node : pr.Defs → Option Node → Bool
+owned_node defs (some (Tuple (c ∷ ts))) = owned_sig defs (map (rf.type_at (pr.Defs.store defs) (pr.Defs.decls defs)) ts)
+owned_node defs other = false
 
-abbrev pub owned_ref : List Node → List Decl → TyRef → Bool
-owned_ref st ds (ty_a h) = owned_node st ds (get_elem? st h)
-owned_ref st ds other = false
+abbrev pub owned_ref : pr.Defs → TyRef → Bool
+owned_ref defs (ty_a h) = owned_node defs (get_elem? (pr.Defs.store defs) h)
+owned_ref defs other = false
 
 -- Whether the method at entry `k` of the table takes the program's own types alone (`owned_node`).
 abbrev pub owned_entry : pr.Defs → ℕ → Bool
 owned_entry defs k = elim (get_elem? (pr.Defs.table defs) k) [
-    | some e ↦ owned_ref (pr.Defs.store defs) (pr.Defs.decls defs) (Entry.sig e)
+    | some e ↦ owned_ref defs (Entry.sig e)
     | none ↦ false
   ]
 
@@ -1313,12 +1473,22 @@ sorts_made ss defs gs other = false
 abbrev pub fresh_decl : ℕ → Bool
 fresh_decl dl = elim (b.builtin_of (function dl [])) [ | some n ↦ fresh n | none ↦ false ]
 
+-- Whether a builtin's function, by its declaration, is one `mixes` names (#1237).
+abbrev pub mixes_decl : ℕ → Bool
+mixes_decl dl = elim (b.builtin_of (function dl [])) [ | some n ↦ mixes n | none ↦ false ]
+
+-- Whether one of a method's argument types is the program's own, under its own abstract types up to `Any`.
+abbrev pub any_owned : pr.Defs → List Value → Bool
+any_owned defs [] = false
+any_owned defs (v ∷ vs) = (program_type defs v && owned_arg defs (v ∷ [])) || any_owned defs vs
+
 -- Whether a program may add a method of these argument types, its last the rest's if `va`, to the
 -- builtin's function of declaration `dl` (#2064, #2082): one `opens` names on the program's own type
 -- first (`owned_arg`), or one `opens` or `fresh` names on the program's types alone (`owned_sig`), never
--- as a rest.
-abbrev pub may_extend : List Node → List Decl → ℕ → List Value → Bool → Bool
-may_extend st ds dl vs va = (opens_decl dl && owned_arg st ds vs) || ((opens_decl dl || fresh_decl dl) && not va && owned_sig st ds vs)
+-- as a rest; or one `mixes` names, with one of the program's types under `Any` alone (`any_owned`).
+abbrev pub may_extend : pr.Defs → ℕ → List Value → Bool → Bool
+may_extend defs dl vs va = (opens_decl dl && owned_arg defs vs) || ((opens_decl dl || fresh_decl dl) && not va && owned_sig defs vs)
+  || (mixes_decl dl && not va && any_owned defs vs)
 
 -- ---- Splatting (#2084)
 --
@@ -1662,7 +1832,7 @@ meta_decl dl = eqb dl builtins-ANYTYPE || eqb dl builtins-DATATYPE
 -- Whether every call of a method on the argument types `vs` has the program's own type first (`owned_arg`):
 -- not if the first is the rest's (`va`), which a call without arguments fits too.
 abbrev pub owned_first : List Value → Bool → pr.Defs → Bool
-owned_first vs va defs = owned_arg (pr.Defs.store defs) (pr.Defs.decls defs) vs && not (va && eqb (length vs) 1)
+owned_first vs va defs = owned_arg defs vs && not (va && eqb (length vs) 1)
 
 -- Whether calls would find a program's method of the callee `c` (#2915). A builtin answers its calls without
 -- a look at the method (`(::Type{Int})(x::String)`, `Base.length(x::Tuple)`), but for the program's own type
@@ -1674,11 +1844,11 @@ owned_first vs va defs = owned_arg (pr.Defs.store defs) (pr.Defs.decls defs) vs 
 -- types alone, no rest (`made_ok`, #3247): rc1's Base code may call one with one of Base's types, such as
 -- `show(io::IO, x::P)`, where Verne's builtins and reports don't.
 abbrev pub made_ok : ℕ → List Value → Bool → List pr.Seal → pr.Defs → List Global → Bool
-made_ok dl vs va ss defs gs = not (made_decl ss dl gs) || (not va && owned_sig (pr.Defs.store defs) (pr.Defs.decls defs) vs)
+made_ok dl vs va ss defs gs = not (made_decl ss dl gs) || (not va && owned_sig defs vs)
 
 abbrev pub reached : Node → List Value → Bool → List pr.Seal → pr.Defs → List Global → Bool
 reached (Nominal dl) vs va ss defs gs = not (pr.sealed ss) || cond (shut_decl dl)
-  (may_extend (pr.Defs.store defs) (pr.Defs.decls defs) dl vs va
+  (may_extend defs dl vs va
     || (sorter_decl dl && sorts_own (pr.Defs.store defs) (pr.Defs.g defs) vs && not (sorts_made ss defs gs vs)) || (meta_decl dl && owned_first vs va defs))
   (made_ok dl vs va ss defs gs)
 reached (TypeEgal k t) vs va ss defs gs = not (pr.sealed ss) || eqb (b.value_op (typ (ty_a t) [])) 0 || owned_first vs va defs
@@ -1741,6 +1911,12 @@ define_gvals e h (v ∷ vs) ws b va m = zoom machine_process (λ p.
   (cond (pm.define_gopen (defs_of p) h vs ws b va (newest p)).1 (done next) (stop e),
     put_defined (pm.define_gopen (defs_of p) h vs ws b va (newest p)) p)) m
 
+-- A method of the wrapper `h` of a declared type name, a constructor (#1236): `P(x::T) where T = …`.
+abbrev pub define_ctor : Exception → ℕ → List Value → List Value → ℕ → Bool → MS Machine Control
+define_ctor e h vs ws b va m = zoom machine_process (λ p.
+  (cond (pm.define_wrapper (defs_of p) h vs ws b va (newest p)).1 (done next) (stop e),
+    put_defined (pm.define_wrapper (defs_of p) h vs ws b va (newest p)) p)) m
+
 -- A method whose callee's type is the first of the values (`typed_callee`), the rest its arguments' types;
 -- or a program's own open type (`open_callee`).
 abbrev pub define_typed : List Value → ℕ → Bool → MS Machine Control
@@ -1779,7 +1955,9 @@ abbrev pub define_m : Code → List ℕ → List Operand → ℕ → Bool → MS
 define_m ci f ts b va m = cond (eqb (length f) 0) (bind (traverse (read_m ci) ts) (λ vs. define_typed vs b va) m)
   (elim (d.callee_node (pr.Defs.store (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m))) [
     | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals unsupported c vs b va) m
-    | none ↦ define_import ci f ts b va m
+    | none ↦ elim (pm.bound_wrapper (pr.Defs.wrappers (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m))) [
+        | some h ↦ bind (traverse (read_m ci) ts) (λ vs. define_ctor (refused 1521) h vs [] b va) m
+        | none ↦ define_import ci f ts b va m ]
   ])
 
 -- `define_method f ts vs b` with static parameters, the `TypeVar`s `vs` (#1236, layer 4): the types read,
@@ -1790,7 +1968,9 @@ define_where ci f ts vs b va m = cond (eqb (length f) 0)
   (bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws b va)) m)
   (elim (d.callee_node (pr.Defs.store (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m))) [
     | some c ↦ bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws b va)) m
-    | none ↦ (stop (refused 1504), m)
+    | none ↦ elim (pm.bound_wrapper (pr.Defs.wrappers (defs_of (Machine.process m))) (pr.cur_find f (Machine.process m))) [
+        | some h ↦ bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_ctor (refused 1505) h xs ws b va)) m
+        | none ↦ (stop (refused 1504), m) ]
   ])
 
 -- A type's name `t` bound to it, `x` (#2876): a closure's (`#…`) at once, as JuliaLowering's
@@ -1799,12 +1979,9 @@ define_where ci f ts vs b va m = cond (eqb (length f) 0)
 abbrev pub type_const : List ℕ → Value → Process → Process
 type_const t x p = cond (eqb (get_or t 0 0) 35) (pr.cur_define_const t x p) (pr.cur_declare_const t x p)
 
--- A new type `t` (#740), declared by `dc`: its declaration added, its node interned, and the name bound
--- to it as a constant in the current module (#2353), the type shown as Julia shows its name (`var"#1#2"` for a closure's, #1578). Past
--- a 32-bit declaration index nothing changes; past a 32-bit handle the name isn't bound. Either isn't
--- supported, nor a name that isn't valid but a closure's (`var"a b"`, which types would print bare).
-abbrev pub new_type : List ℕ → Decl → MS Machine Control
-new_type t dc m = cond (valid_name t || eqb (get_or t 0 0) 35) (zoom machine_process (λ p.
+-- That step for a name that is allowed, `shown` its text.
+abbrev pub made_type : (t shown : List ℕ) → Decl → MS Machine Control
+made_type t shown dc = zoom machine_process (λ p.
   let defs = defs_of p in
   let dn = length (pr.Defs.decls defs) in
   cond (ltb dn (2 ^ 32))
@@ -1813,9 +1990,16 @@ new_type t dc m = cond (valid_name t || eqb (get_or t 0 0) 35) (zoom machine_pro
        table = pr.Defs.table defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
        names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; consts = pr.Defs.consts defs } in
      cond (ltb st.1 (2 ^ 32))
-       (done next, type_const t (typ (ty_a st.1) (Decl.qual dc ++ decl_name_shown t)) (with_defs defs2 p))
+       (done next, type_const t (typ (ty_a st.1) (Decl.qual dc ++ shown)) (with_defs defs2 p))
        (stop unsupported, with_defs defs2 p))
-    (stop unsupported, p)) m) (stop unsupported, m)
+    (stop unsupported, p))
+
+-- A new type `t` (#740), declared by `dc`: its declaration added, its node interned, and the name bound
+-- to it as a constant in the current module (#2353), the type shown as Julia shows its name (`var"#1#2"` for a closure's, #1578). Past
+-- a 32-bit declaration index nothing changes; past a 32-bit handle the name isn't bound. Either isn't
+-- supported, nor a name that isn't valid but a closure's (`var"a b"`, which types would print bare).
+abbrev pub new_type : List ℕ → Decl → MS Machine Control
+new_type t dc m = cond (valid_name t || eqb (get_or t 0 0) 35) (made_type t (decl_name_shown t) dc m) (stop unsupported, m)
 
 -- A type declared by `dc` (#740), its type name's module the declaring module's (`d.homed`, #3265): the
 -- same declaration again keeps the old type; any other makes a new one and rebinds `t`, as 1.14 does. A name holding another kind of value isn't supported yet.
@@ -1831,12 +2015,15 @@ declared_type t dc0 m =
 -- `declare_const x v` (#1867), given the value of `v`: `x` bound in the current module (#2353) as a
 -- constant to it, in place if it was bound, as 1.14's `declare_const` binds it; a global assigned before is
 -- Julia's error (`pr.cur_const_error`), and an import isn't supported yet. A constant in Main that names a
--- user module's type or function by its own name makes it print bare (`Seen.main_pairs`, #2844).
+-- user module's type or function by its own name makes it print bare (`Seen.main_pairs`, #2844); one that renames a type of
+-- the program's own isn't supported yet (R1599, `Params.renames`).
 abbrev pub declare_const_v : List ℕ → Value → MS Machine Control
-declare_const_v x v m = zoom machine_process (λ p.
-  cond (pr.constable (pr.cur_find x p))
-    (done next, pr.cur_define_const x v p)
-    (stop (pr.cur_const_error x (pr.cur_find x p) p), p)) m
+declare_const_v x v m = cond (pr.constable (pr.cur_find x (Machine.process m)) && pm.renames (defs_of (Machine.process m)) v)
+  (stop (refused 1599), m)
+  (zoom machine_process (λ p.
+    cond (pr.constable (pr.cur_find x p))
+      (done next, pr.cur_define_const x v p)
+      (stop (pr.cur_const_error x (pr.cur_find x p) p), p)) m)
 
 -- `declare_global x t` (#2351), given the value of `t`: `rf.declare_global_t`. In a user module (#2353),
 -- refused (R1508): its typed globals aren't stored yet (R4025).
@@ -2017,7 +2204,7 @@ plain_m k m = (map_step plain (k m).0, (k m).1)
 
 -- `new(T, args…)`'s value (#740), kept as statement `i`'s: an immutable struct's instance, or a mutable
 -- one's cell, with fewer values than fields the rest unset (#3214), refused where one left unset isn't
--- boxed (`d.short_new`, R1595). `Base.IncludeInto(m)` of a `baremodule` is refused (`bare_into`, #2355), and an instance of
+-- boxed (R1595), nor one with a value of another type than its field's (R1598, `d.new_refusal`). `Base.IncludeInto(m)` of a `baremodule` is refused (`bare_into`, #2355), and an instance of
 -- a program's own type named `Missing` (`own_missing`, R1519, #3194).
 abbrev pub new_m : ℕ → List Value → MS Machine SControl
 new_m i vs m =
@@ -2027,7 +2214,7 @@ new_m i vs m =
         (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored i v) m))
     | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
         | some dn ↦ new_cell i dn (d.cell_fields (pr.Defs.decls defs) dn.0 (drop 1 vs)) m
-        | none ↦ (stop (cond (d.short_new (pr.Defs.store defs) (pr.Defs.decls defs) vs) (refused 1595) unsupported), m)
+        | none ↦ (stop (d.new_refusal (pr.Defs.store defs) (pr.Defs.decls defs) vs), m)
       ]
   ]
 
