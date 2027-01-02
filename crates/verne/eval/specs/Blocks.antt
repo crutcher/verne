@@ -1,0 +1,791 @@
+-- **Blocks: a loop's turns as a few instructions on machine words** (RFC 10). `lemmas/Blocks.antt` proves that running them is running the
+-- machine; this file only says what they are, as functions that compute.
+--
+-- - `Ty`, `value`: a register holds a word, and its type says which Julia value that is.
+-- - `Src`, `Deed`: an operation on words, whose operands are registers at the block's entry, earlier answers of the block, or constants.
+-- - `Cell`, `Place`: what each slot and each statement's value of the frame is, told by words. This is how a frame is written back.
+-- - `Line`: a statement with its names looked up. `walk` goes through lines and tells the deeds, the place after them, and the price.
+-- - `Block`, `run`: blocks in a graph, and running some of them within a budget of turns and fuel.
+-- - `blocks_of`: the checker, from sketches that nobody has to trust. `draw` draws sketches; `make` and `make_from` are both together: what the
+--   evaluator needs to do before a loop may run as blocks.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, max
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?, get_or, set, take, drop
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, none, some
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.base.specs use Value, int, bool, nothing, Outcome, ok, thrown
+from Rattle.ir.specs use Stmt, Operand, atom, global, base, core, main, slot, ssa, literal, call, ret, goto, gotoifnot, assign, to_slot, rhs_atom, rhs_call
+from Rattle.xir.specs use XStmt, julia
+from Rattle.eval.specs.Ops use canon
+from Rattle.eval.specs.EvalIr use by_name, read_in
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Builtins as b
+use Rattle.base.specs.Int64 as i64
+from Rattle.eval.specs.Lemmas.Price use Price, free, one, after, around
+
+-- ---- Words
+
+pub data Ty : Type 0 where
+  whole : Ty
+  truth : Ty
+
+abbrev pub bit : Bool → ℕ
+bit true = 1
+bit false = 0
+
+-- The value that a word is: an `Int64` by its 64 bits, or a `Bool`, where 0 is false.
+abbrev pub value : Ty → ℕ → Value
+value whole w = int w
+value truth w = bool (not (eqb w 0))
+
+abbrev pub same_ty : Ty → Ty → Bool
+same_ty whole whole = true
+same_ty truth truth = true
+same_ty t u = false
+
+-- The operations of two operands, and those of one. Each is one of the machine's operators (`number`, `number_one`) at one type.
+pub data Op : Type 0 where
+  op_add : Op
+  op_sub : Op
+  op_mul : Op
+  op_and : Op
+  op_or : Op
+  op_xor : Op
+  op_less : Op
+  op_upto : Op
+  op_equal : Op
+  op_same : Op
+  op_differ : Op
+  op_both : Op
+  op_either : Op
+
+pub data One : Type 0 where
+  op_neg : One
+  op_flip : One
+  op_not : One
+
+abbrev pub number : Op → ℕ
+number op_add = 1
+number op_sub = 2
+number op_mul = 3
+number op_and = 9
+number op_or = 10
+number op_xor = 11
+number op_less = 16
+number op_upto = 17
+number op_equal = 15
+number op_same = 18
+number op_differ = 19
+number op_both = 9
+number op_either = 10
+
+abbrev pub number_one : One → ℕ
+number_one op_neg = 2
+number_one op_flip = 21
+number_one op_not = 20
+
+-- The type of its operands, and that of its answer.
+abbrev pub takes : Op → Ty
+takes op_both = truth
+takes op_either = truth
+takes o = whole
+
+abbrev pub makes : Op → Ty
+makes op_add = whole
+makes op_sub = whole
+makes op_mul = whole
+makes op_and = whole
+makes op_or = whole
+makes op_xor = whole
+makes o = truth
+
+abbrev pub takes_one : One → Ty
+takes_one op_not = truth
+takes_one o = whole
+
+abbrev pub makes_one : One → Ty
+makes_one op_not = truth
+makes_one o = whole
+
+-- Its answer as a word. The sums and products wrap as Julia's do.
+abbrev pub apply : Op → ℕ → ℕ → ℕ
+apply op_add a b = i64.add a b
+apply op_sub a b = i64.sub a b
+apply op_mul a b = i64.mul a b
+apply op_and a b = i64.band a b
+apply op_or a b = i64.bor a b
+apply op_xor a b = i64.bxor a b
+apply op_less a b = bit (i64.less a b)
+apply op_upto a b = bit (not (i64.less b a))
+apply op_equal a b = bit (eqb a b)
+apply op_same a b = bit (eqb a b)
+apply op_differ a b = bit (not (eqb a b))
+apply op_both a b = bit (not (eqb a 0) && not (eqb b 0))
+apply op_either a b = bit (not (eqb a 0) || not (eqb b 0))
+
+abbrev pub apply_one : One → ℕ → ℕ
+apply_one op_neg a = i64.neg a
+apply_one op_flip a = i64.bnot a
+apply_one op_not a = bit (eqb a 0)
+
+-- Where a word comes from: a register at the block's entry, an answer of the block, or a constant.
+pub data Src : Type 0 where
+  was : ℕ → Src
+  ans : ℕ → Src
+  con : ℕ → Src
+
+abbrev pub word : List ℕ → List ℕ → Src → ℕ
+word rs ts (was i) = get_or rs i 0
+word rs ts (ans j) = get_or ts j 0
+word rs ts (con w) = w
+
+pub data Deed : Type 0 where
+  pair : Op → Src → Src → Deed
+  solo : One → Src → Deed
+
+abbrev pub deed_word : List ℕ → List ℕ → Deed → ℕ
+deed_word rs ts (pair o x y) = apply o (word rs ts x) (word rs ts y)
+deed_word rs ts (solo o x) = apply_one o (word rs ts x)
+
+-- The answers of the deeds on registers `rs`, after the answers `ts`.
+abbrev pub answers : List ℕ → List ℕ → List Deed → List ℕ
+answers rs ts [] = ts
+answers rs ts (d ∷ ds) = answers rs (ts ++ (deed_word rs ts d ∷ [])) ds
+
+-- No deed asks for an answer that comes later.
+abbrev pub ready_src : ℕ → Src → Bool
+ready_src k (ans j) = ltb j k
+ready_src k s = true
+
+abbrev pub ready_deed : ℕ → Deed → Bool
+ready_deed k (pair o x y) = ready_src k x && ready_src k y
+ready_deed k (solo o x) = ready_src k x
+
+abbrev pub ordered : ℕ → List Deed → Bool
+ordered k [] = true
+ordered k (d ∷ ds) = ready_deed k d && ordered (suc k) ds
+
+-- The same told from outside, where `gs` are the registers and `k` answers came before.
+abbrev pub sub : List Src → ℕ → Src → Src
+sub gs k (was i) = get_or gs i (con 0)
+sub gs k (ans j) = ans (k + j)
+sub gs k (con w) = con w
+
+abbrev pub sub_deed : List Src → ℕ → Deed → Deed
+sub_deed gs k (pair o x y) = pair o (sub gs k x) (sub gs k y)
+sub_deed gs k (solo o x) = solo o (sub gs k x)
+
+-- ---- A frame told by words
+
+-- What a slot or a statement's value is: as it was when the blocks began, a constant of the pool, or a word.
+pub data Cell : Type 0 where
+  untouched : Cell
+  pooled : ℕ → Cell
+  worded : Ty → Src → Cell
+
+abbrev pub known : Cell → Bool
+known untouched = false
+known c = true
+
+abbrev pub cell_value : List Value → List ℕ → List ℕ → Cell → Value
+cell_value vs rs ts untouched = nothing
+cell_value vs rs ts (pooled n) = get_or vs n nothing
+cell_value vs rs ts (worded t s) = value t (word rs ts s)
+
+-- **Writing back:** the list that the cells tell, over the old one.
+abbrev pub hold : List Value → List ℕ → List ℕ → Cell → Option Value → Option Value
+hold vs rs ts untouched o = o
+hold vs rs ts (pooled n) o = some (get_or vs n nothing)
+hold vs rs ts (worded t s) o = some (value t (word rs ts s))
+
+abbrev pub write : List Value → List ℕ → List ℕ → List Cell → List (Option Value) → List (Option Value)
+write vs rs ts [] os = os
+write vs rs ts (c ∷ cs) [] = []
+write vs rs ts (c ∷ cs) (o ∷ os) = hold vs rs ts c o ∷ write vs rs ts cs os
+
+abbrev pub sub_cell : List Src → ℕ → Cell → Cell
+sub_cell gs k untouched = untouched
+sub_cell gs k (pooled n) = pooled n
+sub_cell gs k (worded t s) = worded t (sub gs k s)
+
+pub record Place : Type 0 where
+  pub slots : List Cell
+  pub vals : List Cell
+
+abbrev pub sub_place : List Src → ℕ → Place → Place
+sub_place gs k P = record { slots = map (sub_cell gs k) (Place.slots P); vals = map (sub_cell gs k) (Place.vals P) }
+
+-- ---- Statements with their names looked up
+
+-- What is known of a method: the types of its arguments, its deeds on them, its value, and its price from entry to return.
+pub record Method : Type 0 where
+  pub args : List Ty
+  pub deeds : List Deed
+  pub out : Cell
+  pub price : Price
+
+-- What calling a constant of the pool does.
+pub data Act : Type 0 where
+  no_act : Act
+  does_op : Op → Act
+  does_one : One → Act
+  does_method : Method → Act
+
+pub data From : Type 0 where
+  at_slot : ℕ → From
+  at_value : ℕ → From
+  at_pool : ℕ → From
+  at_word : Ty → ℕ → From
+
+-- What is called: an operator by its own name, a value, or a function by its name in Base.
+pub data Head : Type 0 where
+  means : Op → Head
+  means_one : One → Head
+  found : From → Head
+  named : From → Head
+
+pub data Job : Type 0 where
+  copies : From → Job
+  calls : Head → List From → Job
+
+-- Where the job's value goes: to the statement's own, or to a slot.
+pub data Aim : Type 0 where
+  aim_value : Aim
+  aim_slot : ℕ → Aim
+
+pub data Line : Type 0 where
+  fills : Aim → Job → Line
+  goes : ℕ → Line
+  tests : From → ℕ → Line
+  backs : From → Line
+
+abbrev pub line_at : List (Option Line) → ℕ → Option Line
+line_at ls i = cond (eqb i 0) none (get_or ls (i - 1) none)
+
+-- ---- Walking through lines
+
+abbrev pub bind : {A B : Type 0} → Option A → (A → Option B) → Option B
+bind none f = none
+bind (some a) f = f a
+
+abbrev pub when : {A : Type 0} → Bool → Option A → Option A
+when true o = o
+when false o = none
+
+abbrev pub look : Place → From → Cell
+look P (at_slot s) = get_or (Place.slots P) (s - 1) untouched
+look P (at_value j) = get_or (Place.vals P) (j - 1) untouched
+look P (at_pool n) = pooled n
+look P (at_word t w) = worded t (con w)
+
+abbrev pub act_of : List Act → Cell → Act
+act_of acts (pooled n) = get_or acts n no_act
+act_of acts c = no_act
+
+abbrev pub only_method : Act → Act
+only_method (does_method M) = does_method M
+only_method a = no_act
+
+abbrev pub head_act : List Act → Place → Head → Act
+head_act acts P (means o) = does_op o
+head_act acts P (means_one o) = does_one o
+head_act acts P (found y) = act_of acts (look P y)
+head_act acts P (named y) = only_method (act_of acts (look P y))
+
+-- One builtin does several operations: `&` and `|` of two truths, and `-` of one number.
+abbrev pub settle : List Cell → Act → Act
+settle (worded truth s ∷ cs) (does_op op_and) = does_op op_both
+settle (worded truth s ∷ cs) (does_op op_or) = does_op op_either
+settle (c ∷ []) (does_op op_sub) = does_one op_neg
+settle cs a = a
+
+-- What a job comes to: its deeds, its value, and its price.
+pub record Made : Type 0 where
+  pub deeds : List Deed
+  pub cell : Cell
+  pub price : Price
+
+-- The words of arguments of these types.
+abbrev pub gather : List Ty → List Cell → Option (List Src)
+gather [] [] = some []
+gather (t ∷ ts) (worded u s ∷ cs) = when (same_ty t u) (bind (gather ts cs) (λ ss. some (s ∷ ss)))
+gather ts cs = none
+
+-- The answer of a call after `k` answers.
+abbrev pub act_makes : ℕ → Act → List Cell → Option Made
+act_makes k (does_op o) cs = bind (gather (takes o ∷ takes o ∷ []) cs) (λ ss.
+  some (record { deeds = pair o (get_or ss 0 (con 0)) (get_or ss 1 (con 0)) ∷ []; cell = worded (makes o) (ans k); price = one }))
+act_makes k (does_one o) cs = bind (gather (takes_one o ∷ []) cs) (λ ss.
+  some (record { deeds = solo o (get_or ss 0 (con 0)) ∷ []; cell = worded (makes_one o) (ans k); price = one }))
+act_makes k (does_method M) cs = bind (gather (Method.args M) cs) (λ ss. when (known (Method.out M))
+  (some (record { deeds = map (sub_deed ss k) (Method.deeds M); cell = sub_cell ss k (Method.out M); price = around (Method.price M) })))
+act_makes k no_act cs = none
+
+abbrev pub job_makes : List Act → Place → ℕ → Job → Option Made
+job_makes acts P k (copies y) = when (known (look P y)) (some (record { deeds = []; cell = look P y; price = one }))
+job_makes acts P k (calls h ys) = act_makes k (settle (map (look P) ys) (head_act acts P h)) (map (look P) ys)
+
+abbrev pub has_room : Aim → ℕ → Place → Bool
+has_room aim_value i P = ltb (i - 1) (length (Place.vals P))
+has_room (aim_slot s) i P = ltb (s - 1) (length (Place.slots P))
+
+abbrev pub lay : Aim → ℕ → Cell → Place → Place
+lay aim_value i c P = record { slots = Place.slots P; vals = set (Place.vals P) (i - 1) c }
+lay (aim_slot s) i c P = record { slots = set (Place.slots P) (s - 1) c; vals = Place.vals P }
+
+-- Some lines' deeds, the place and the statement they lead to, and their price.
+pub record Walked : Type 0 where
+  pub deeds : List Deed
+  pub place : Place
+  pub next : ℕ
+  pub price : Price
+
+-- A test of a constant has one way only.
+abbrev pub decided : Cell → Option ℕ
+decided (worded truth (con w)) = some w
+decided c = none
+
+abbrev pub step : List Act → ℕ → Place → ℕ → Line → Option Walked
+step acts i P k (fills aim job) = bind (job_makes acts P k job) (λ r. when (has_room aim i P)
+  (some (record { deeds = Made.deeds r; place = lay aim i (Made.cell r) P; next = suc i; price = Made.price r })))
+step acts i P k (goes l) = some (record { deeds = []; place = P; next = l; price = one })
+step acts i P k (tests x l) = bind (decided (look P x)) (λ w. some (record { deeds = []; place = P; next = cond (eqb w 0) l (suc i); price = one }))
+step acts i P k (backs x) = none
+
+abbrev pub walk : List Act → List (Option Line) → ℕ → ℕ → Place → ℕ → Option Walked
+walk acts ls zero i P k = some (record { deeds = []; place = P; next = i; price = free })
+walk acts ls (suc n) i P k = bind (line_at ls i) (λ x. bind (step acts i P k x) (λ s.
+  bind (walk acts ls n (Walked.next s) (Walked.place s) (k + length (Walked.deeds s))) (λ r.
+    some (record { deeds = Walked.deeds s ++ Walked.deeds r; place = Walked.place r; next = Walked.next r; price = after (Walked.price s) (Walked.price r) }))))
+
+-- ---- A method's lines
+
+abbrev pub blanks : ℕ → List Cell
+blanks zero = []
+blanks (suc n) = untouched ∷ blanks n
+
+abbrev pub arg_cells : ℕ → List Ty → List Cell
+arg_cells i [] = []
+arg_cells i (t ∷ ts) = worded t (was i) ∷ arg_cells (suc i) ts
+
+-- The entry of a body: the function itself, its arguments, `extra` other slots, and `n` statements without values.
+abbrev pub entry_place : List Ty → ℕ → ℕ → Place
+entry_place tys extra n = record { slots = untouched ∷ arg_cells 0 tys ++ blanks extra; vals = blanks n }
+
+abbrev pub closes : List Ty → Walked → Line → Option Method
+closes tys r (backs y) = when (known (look (Walked.place r) y))
+  (some (record { args = tys; deeds = Walked.deeds r; out = look (Walked.place r) y; price = after (Walked.price r) one }))
+closes tys r x = none
+
+-- **The method whose body's lines are `ls`**, where `n` lines without a choice lead to its return.
+abbrev pub method_of : List Act → List (Option Line) → ℕ → List Ty → ℕ → ℕ → Option Method
+method_of acts ls n tys extra size = bind (walk acts ls n 1 (entry_place tys extra size) 0) (λ r. bind (line_at ls (Walked.next r)) (closes tys r))
+
+-- ---- Blocks
+
+-- The way to a block: its number, and what its registers are, told in this block's words.
+pub record Edge : Type 0 where
+  pub to : ℕ
+  pub regs : List Src
+
+-- After its deeds a block stops, goes to another, or goes one of two ways: the first where the word isn't 0.
+pub data End : Type 0 where
+  stops : End
+  leads : Edge → End
+  forks : Src → Edge → Edge → End
+
+-- A block begins at statement `pc`, in the frame that `place` tells by its registers. It stands for `count` lines and its end.
+pub record Block : Type 0 where
+  pub pc : ℕ
+  pub place : Place
+  pub count : ℕ
+  pub deeds : List Deed
+  pub end : End
+  pub price : Price
+
+abbrev pub taken : List ℕ → List ℕ → End → Option Edge
+taken rs ts stops = none
+taken rs ts (leads e) = some e
+taken rs ts (forks s e1 e2) = some (cond (eqb (word rs ts s) 0) e2 e1)
+
+-- Where a run is: at the entry of block `at` with registers `regs`, and what is left of its turns and its fuel.
+pub record Run : Type 0 where
+  pub at : ℕ
+  pub regs : List ℕ
+  pub turns : ℕ
+  pub fuel : ℕ
+
+-- One block, where the budget has room for it.
+abbrev pub advance : Block → Run → Option Run
+advance b r = when (leb (Price.turns (Block.price b)) (Run.turns r) && leb (Price.need (Block.price b)) (Run.fuel r))
+  (bind (taken (Run.regs r) (answers (Run.regs r) [] (Block.deeds b)) (Block.end b)) (λ e.
+    some (record { at = Edge.to e; regs = map (word (Run.regs r) (answers (Run.regs r) [] (Block.deeds b))) (Edge.regs e);
+      turns = Run.turns r - Price.turns (Block.price b); fuel = Run.fuel r - Price.used (Block.price b) })))
+
+abbrev pub or_stay : Option Run → Run → (Run → Run) → Run
+or_stay none r go = r
+or_stay (some r2) r go = go r2
+
+-- **At most `n` blocks**, as many as the budget has room for.
+abbrev pub run : List Block → ℕ → Run → Run
+run bs zero r = r
+run bs (suc n) r = or_stay (bind (get_elem? bs (Run.at r)) (λ b. advance b r)) r (run bs n)
+
+-- The room that the blocks' calls need over the callers.
+abbrev pub deepest : List Block → ℕ
+deepest [] = 0
+deepest (b ∷ bs) = max (Price.deep (Block.price b)) (deepest bs)
+
+-- ---- The maker
+
+abbrev pub same_src : Src → Src → Bool
+same_src (was i) (was j) = eqb i j
+same_src (ans i) (ans j) = eqb i j
+same_src (con i) (con j) = eqb i j
+same_src s r = false
+
+abbrev pub same_cell : Cell → Cell → Bool
+same_cell untouched untouched = true
+same_cell (pooled n) (pooled j) = eqb n j
+same_cell (worded t s) (worded u r) = same_ty t u && same_src s r
+same_cell c d = false
+
+abbrev pub same_cells : List Cell → List Cell → Bool
+same_cells [] [] = true
+same_cells (c ∷ cs) (d ∷ ds) = same_cell c d && same_cells cs ds
+same_cells cs ds = false
+
+-- No cell tells of an answer: a place where no deed is done yet.
+abbrev pub early : List Cell → Bool
+early [] = true
+early (worded t s ∷ cs) = ready_src 0 s && early cs
+early (c ∷ cs) = early cs
+
+-- What is proposed for a block: where it begins, in which place, how many lines it walks, and how it ends.
+pub data Shut : Type 0 where
+  halts : Shut
+  jumps : Edge → Shut
+  splits : Edge → Edge → Shut
+
+pub record Sketch : Type 0 where
+  pub pc : ℕ
+  pub place : Place
+  pub count : ℕ
+  pub shut : Shut
+
+-- Statement `i` in place `P` after `n` answers is where the edge goes, and its registers say what the block there has.
+abbrev pub lands : Option Sketch → ℕ → List Src → ℕ → Place → Bool
+lands none n gs i P = false
+lands (some b) n gs i P = eqb (Sketch.pc b) i && same_cells (map (sub_cell gs n) (Place.slots (Sketch.place b))) (Place.slots P) && same_cells (map (sub_cell gs n) (Place.vals (Sketch.place b))) (Place.vals P)
+
+abbrev pub truth_of : Cell → Option Src
+truth_of (worded truth s) = some s
+truth_of c = none
+
+abbrev pub forked : List Sketch → Sketch → Walked → Edge → Edge → Line → Option Block
+forked sks b r e1 e2 (tests y t) = bind (truth_of (look (Walked.place r) y)) (λ s.
+  when (lands (get_elem? sks (Edge.to e1)) (length (Walked.deeds r)) (Edge.regs e1) (suc (Walked.next r)) (Walked.place r)
+      && lands (get_elem? sks (Edge.to e2)) (length (Walked.deeds r)) (Edge.regs e2) t (Walked.place r))
+    (some (record { pc = Sketch.pc b; place = Sketch.place b; count = Sketch.count b; deeds = Walked.deeds r; end = forks s e1 e2; price = after (Walked.price r) one })))
+forked sks b r e1 e2 x = none
+
+abbrev pub shut_as : List (Option Line) → List Sketch → Sketch → Walked → Shut → Option Block
+shut_as ls sks b r halts = none
+shut_as ls sks b r (jumps e) = when (lands (get_elem? sks (Edge.to e)) (length (Walked.deeds r)) (Edge.regs e) (Walked.next r) (Walked.place r))
+  (some (record { pc = Sketch.pc b; place = Sketch.place b; count = Sketch.count b; deeds = Walked.deeds r; end = leads e; price = Walked.price r }))
+shut_as ls sks b r (splits e1 e2) = bind (line_at ls (Walked.next r)) (forked sks b r e1 e2)
+
+abbrev pub walked_block : List Act → List (Option Line) → List Sketch → Sketch → Option Block
+walked_block acts ls sks b = when (early (Place.slots (Sketch.place b)) && early (Place.vals (Sketch.place b)))
+  (bind (walk acts ls (Sketch.count b) (Sketch.pc b) (Sketch.place b) 0) (λ r. when (ordered 0 (Walked.deeds r)) (shut_as ls sks b r (Sketch.shut b))))
+
+abbrev pub block_as : List Act → List (Option Line) → List Sketch → Sketch → Shut → Option Block
+block_as acts ls sks b halts = some (record { pc = Sketch.pc b; place = Sketch.place b; count = 0; deeds = []; end = stops; price = free })
+block_as acts ls sks b (jumps e) = walked_block acts ls sks b
+block_as acts ls sks b (splits e1 e2) = walked_block acts ls sks b
+
+abbrev pub block_of : List Act → List (Option Line) → List Sketch → Sketch → Option Block
+block_of acts ls sks b = block_as acts ls sks b (Sketch.shut b)
+
+abbrev pub all_of : {A B : Type 0} → (A → Option B) → List A → Option (List B)
+all_of f [] = some []
+all_of f (x ∷ xs) = bind (f x) (λ y. bind (all_of f xs) (λ ys. some (y ∷ ys)))
+
+-- **The blocks that the sketches propose, if they are right.** Whoever draws the sketches needn't be trusted.
+abbrev pub blocks_of : List Act → List (Option Line) → List Sketch → Option (List Block)
+blocks_of acts ls sks = all_of (block_of acts ls sks) sks
+
+-- ---- Entering
+
+-- The word that a slot's value is, where it is of type `t`.
+abbrev pub word_of : Ty → Option Value → Option ℕ
+word_of whole (some (int w)) = some w
+word_of truth (some (bool b)) = some (bit b)
+word_of t o = none
+
+abbrev pub same_word : Option ℕ → ℕ → Bool
+same_word none w = false
+same_word (some a) w = eqb a w
+
+-- The cells tell this frame by the registers `rs`, which are its own words.
+abbrev pub is_cell : List ℕ → Cell → Option Value → Bool
+is_cell rs untouched o = true
+is_cell rs (worded t (was i)) o = same_word (word_of t o) (get_or rs i 0)
+is_cell rs c o = false
+
+abbrev pub tells : List ℕ → List Cell → List (Option Value) → Bool
+tells rs [] os = true
+tells rs (c ∷ cs) [] = false
+tells rs (c ∷ cs) (o ∷ os) = is_cell rs c o && tells rs cs os
+
+-- ---- Reading the lines
+
+abbrev pub is_nothing : Value → Bool
+is_nothing nothing = true
+is_nothing v = false
+
+-- Two operands that are the same constant: a global's name, or Julia's `nothing`. A "no" only loses a loop.
+abbrev pub same_constant : Operand → Operand → Bool
+same_constant (global main n) (global main j) = same_bytes n j
+same_constant (global base n) (global base j) = same_bytes n j
+same_constant (global core n) (global core j) = same_bytes n j
+same_constant (literal v) (literal u) = is_nothing v && is_nothing u
+same_constant x y = false
+
+abbrev pub find : Operand → List Operand → ℕ → Option ℕ
+find x [] i = none
+find x (y ∷ ys) i = cond (same_constant x y) (some i) (find x ys (suc i))
+
+-- Where an operand's value comes from, where `ops` are the pool's operands.
+abbrev pub from_of : List Operand → Operand → Option From
+from_of ops (slot s) = some (at_slot s)
+from_of ops (ssa j) = some (at_value j)
+from_of ops (literal (int w)) = some (at_word whole w)
+from_of ops (literal (bool q)) = some (at_word truth (bit q))
+from_of ops x = bind (find x ops 0) (λ n. some (at_pool n))
+
+-- A builtin that Julia's own modules name.
+abbrev pub op_named : List Op → List ℕ → Option Head
+op_named [] n = none
+op_named (o ∷ os) n = cond (same_bytes n (canon (number o))) (some (means o)) (op_named os n)
+
+abbrev pub every_op : List Op
+every_op = op_add ∷ op_sub ∷ op_mul ∷ op_and ∷ op_or ∷ op_xor ∷ op_less ∷ op_upto ∷ op_equal ∷ op_same ∷ op_differ ∷ []
+
+abbrev pub one_named : List One → List ℕ → Option Head
+one_named [] n = none
+one_named (o ∷ os) n = cond (same_bytes n (canon (number_one o))) (some (means_one o)) (one_named os n)
+
+abbrev pub every_one : List One
+every_one = op_not ∷ op_flip ∷ []
+
+abbrev pub or_else : {A : Type 0} → Option A → Option A → Option A
+or_else none o = o
+or_else (some a) o = some a
+
+abbrev pub head_of : List Operand → Operand → Option Head
+head_of ops (global base n) = or_else (op_named every_op n) (one_named every_one n)
+head_of ops (global core n) = or_else (op_named every_op n) (one_named every_one n)
+head_of ops x = bind (from_of ops x) (λ y. some (found y))
+
+abbrev pub job_of : List Operand → List Operand → Option Job
+job_of ops [] = none
+job_of ops (x ∷ xs) = bind (head_of ops x) (λ h. bind (all_of (from_of ops) xs) (λ ys. some (calls h ys)))
+
+-- **A statement as a line**, or none where a block can't have it.
+abbrev pub line_of : List Operand → Stmt → Option Line
+line_of ops (atom x) = bind (from_of ops x) (λ y. some (fills aim_value (copies y)))
+line_of ops (call xs) = bind (job_of ops xs) (λ j. some (fills aim_value j))
+line_of ops (assign (to_slot s) (rhs_atom x)) = bind (from_of ops x) (λ y. some (fills (aim_slot s) (copies y)))
+line_of ops (assign (to_slot s) (rhs_call xs)) = bind (job_of ops xs) (λ j. some (fills (aim_slot s) j))
+line_of ops (goto t) = some (goes t)
+line_of ops (gotoifnot x t) = bind (from_of ops x) (λ y. some (tests y t))
+line_of ops (ret x) = bind (from_of ops x) (λ y. some (backs y))
+line_of ops st = none
+
+abbrev pub line_in : List Operand → XStmt → Option Line
+line_in ops (julia st) = line_of ops st
+
+abbrev pub lines_of : List Operand → List XStmt → List (Option Line)
+lines_of ops [] = []
+lines_of ops (x ∷ xs) = line_in ops x ∷ lines_of ops xs
+
+-- ---- The pool
+
+-- An operand whose value is the same as long as the process and the version are.
+abbrev pub held : Outcome → Option Value
+held (ok v) = some v
+held (thrown e) = none
+
+abbrev pub fixed : Process → ℕ → Operand → Option Value
+fixed p w (global g n) = held (read_in g w n p)
+fixed p w (literal v) = some v
+fixed p w x = none
+
+abbrev pub with_value : Operand → Option Value → List (Operand × Value) → List (Operand × Value)
+with_value x none ps = ps
+with_value x (some v) ps = (x, v) ∷ ps
+
+-- **The pool**: the operands that have such a value, with it. Names that can't be read are left out.
+abbrev pub pool_of : Process → ℕ → List Operand → List (Operand × Value)
+pool_of p w [] = []
+pool_of p w (x ∷ xs) = with_value x (fixed p w x) (pool_of p w xs)
+
+-- What a value does when it is called: a builtin's operation, or else what is known of it (a method's deeds, by `method_of`).
+abbrev pub first_op : List Op → ℕ → Act → Act
+first_op [] n a = a
+first_op (o ∷ os) n a = cond (eqb n (number o)) (does_op o) (first_op os n a)
+
+abbrev pub first_one : List One → ℕ → Act → Act
+first_one [] n a = a
+first_one (o ∷ os) n a = cond (eqb n (number_one o)) (does_one o) (first_one os n a)
+
+abbrev pub act_at : (Value → Act) → Value → Act
+act_at known_ v = first_op every_op (b.value_op v) (first_one every_one (b.value_op v) (known_ v))
+
+-- The operands of a statement that a pool is for, without those that it already has.
+abbrev pub wanted : Operand → Bool
+wanted (global g n) = true
+wanted (literal v) = is_nothing v
+wanted x = false
+
+abbrev pub has_it : Option ℕ → Bool
+has_it none = false
+has_it (some n) = true
+
+abbrev pub add_all : List Operand → List Operand → List Operand
+add_all [] ops = ops
+add_all (x ∷ xs) ops = add_all xs (cond (wanted x && not (has_it (find x ops 0))) (ops ++ (x ∷ [])) ops)
+
+abbrev pub operands : XStmt → List Operand
+operands (julia (atom x)) = x ∷ []
+operands (julia (call xs)) = xs
+operands (julia (assign t (rhs_atom x))) = x ∷ []
+operands (julia (assign t (rhs_call xs))) = xs
+operands (julia (gotoifnot x t)) = x ∷ []
+operands st = []
+
+abbrev pub constants : List XStmt → List Operand → List Operand
+constants [] ops = ops
+constants (x ∷ xs) ops = constants xs (add_all (operands x) ops)
+
+-- ---- Drawing
+--
+-- Nothing below is trusted: `blocks_of` checks every sketch, whoever drew it.
+
+-- An entry of a block: its statement and its place.
+pub record Entry : Type 0 where
+  pub pc : ℕ
+  pub place : Place
+
+-- The register of a source, in the order in which the cells name them. A constant needs none.
+abbrev pub seat : Src → List Src → ℕ → Option ℕ
+seat s [] i = none
+seat s (r ∷ rs) i = cond (same_src s r) (some i) (seat s rs (suc i))
+
+abbrev pub seated : Src → List Src → Option ℕ → Src × List Src
+seated s gs none = (was (length gs), gs ++ (s ∷ []))
+seated s gs (some i) = (was i, gs)
+
+abbrev pub allot_src : Src → List Src → Src × List Src
+allot_src (con w) gs = (con w, gs)
+allot_src s gs = seated s gs (seat s gs 0)
+
+abbrev pub allot : List Cell → List Src → List Cell × List Src
+allot [] gs = ([], gs)
+allot (worded t s ∷ cs) gs = (worded t ((allot_src s gs).0) ∷ (allot cs ((allot_src s gs).1)).0, (allot cs ((allot_src s gs).1)).1)
+allot (c ∷ cs) gs = (c ∷ (allot cs gs).0, (allot cs gs).1)
+
+-- A place as the next block has it, and what its registers are given.
+abbrev pub settled : Place → Place × List Src
+settled P = (record { slots = (allot (Place.slots P) []).0; vals = (allot (Place.vals P) ((allot (Place.slots P) []).1)).0 }, (allot (Place.vals P) ((allot (Place.slots P) []).1)).1)
+
+abbrev pub entry_at : List Entry → ℕ → Place → ℕ → Option ℕ
+entry_at [] i P n = none
+entry_at (e ∷ es) i P n = cond (eqb (Entry.pc e) i && same_cells (Place.slots (Entry.place e)) (Place.slots P) && same_cells (Place.vals (Entry.place e)) (Place.vals P)) (some n) (entry_at es i P (suc n))
+
+abbrev pub joined : List Entry → ℕ → Place → List Src → Option ℕ → Edge × List Entry
+joined es i P gs none = (record { to = length es; regs = gs }, es ++ (record { pc = i; place = P } ∷ []))
+joined es i P gs (some n) = (record { to = n; regs = gs }, es)
+
+abbrev pub edge_to : List Entry → ℕ → Place → Edge × List Entry
+edge_to es i P = joined es i ((settled P).0) ((settled P).1) (entry_at es i ((settled P).0) 0)
+
+-- How many lines go one after the other from statement `i`, inside the loop's statements `lo` to `hi`.
+abbrev pub counted : Option ℕ → ℕ
+counted none = 0
+counted (some n) = n
+
+abbrev pub reach : List Act → List (Option Line) → ℕ → ℕ → ℕ → ℕ → Place → ℕ → ℕ
+reach acts ls lo hi zero i P k = 0
+reach acts ls lo hi (suc n) i P k = counted (when (leb lo i && leb i hi) (bind (line_at ls i) (λ x. bind (step acts i P k x) (λ s.
+  some (suc (reach acts ls lo hi n (Walked.next s) (Walked.place s) (k + length (Walked.deeds s))))))))
+
+abbrev pub drawn_jump : Entry → ℕ → List Entry → Edge × List Entry → Sketch × List Entry
+drawn_jump e zero es q = (record { pc = Entry.pc e; place = Entry.place e; count = 0; shut = halts }, es)
+drawn_jump e (suc n) es q = (record { pc = Entry.pc e; place = Entry.place e; count = suc n; shut = jumps (q.0) }, q.1)
+
+abbrev pub drawn_split : Entry → ℕ → Edge × List Entry → ℕ → Place → Sketch × List Entry
+drawn_split e n q t P = (record { pc = Entry.pc e; place = Entry.place e; count = n; shut = splits (q.0) ((edge_to (q.1) t P).0) }, (edge_to (q.1) t P).1)
+
+-- A test inside the loop, of a truth.
+abbrev pub forks_at : Place → Option Line → Option ℕ
+forks_at P (some (tests y t)) = bind (truth_of (look P y)) (λ s. some t)
+forks_at P x = none
+
+abbrev pub drawn_end : Entry → ℕ → List Entry → Walked → Option ℕ → Sketch × List Entry
+drawn_end e n es r none = drawn_jump e n es (edge_to es (Walked.next r) (Walked.place r))
+drawn_end e n es r (some t) = drawn_split e n (edge_to es (suc (Walked.next r)) (Walked.place r)) t (Walked.place r)
+
+abbrev pub drawn_walk : List (Option Line) → ℕ → ℕ → Entry → ℕ → List Entry → Option Walked → Sketch × List Entry
+drawn_walk ls lo hi e n es none = (record { pc = Entry.pc e; place = Entry.place e; count = 0; shut = halts }, es)
+drawn_walk ls lo hi e n es (some r) = drawn_end e n es r (when (leb lo (Walked.next r) && leb (Walked.next r) hi) (forks_at (Walked.place r) (line_at ls (Walked.next r))))
+
+abbrev pub drawn : List Act → List (Option Line) → ℕ → ℕ → List Entry → Entry → Sketch × List Entry
+drawn acts ls lo hi es e = drawn_walk ls lo hi e (reach acts ls lo hi (suc (hi - lo)) (Entry.pc e) (Entry.place e) 0) es
+  (walk acts ls (reach acts ls lo hi (suc (hi - lo)) (Entry.pc e) (Entry.place e) 0) (Entry.pc e) (Entry.place e) 0)
+
+abbrev pub left_over : Entry → Sketch
+left_over e = record { pc = Entry.pc e; place = Entry.place e; count = 0; shut = halts }
+
+-- At most `n` blocks from the entries that wait, which begin at the `i`th. What still waits after that stops there.
+abbrev pub draw_from : (ℕ → List Entry → List Sketch) → Option Entry → (Entry → Sketch × List Entry) → ℕ → List Sketch
+draw_from go none f i = []
+draw_from go (some e) f i = (f e).0 ∷ go (suc i) ((f e).1)
+
+abbrev pub draw : List Act → List (Option Line) → ℕ → ℕ → ℕ → ℕ → List Entry → List Sketch
+draw acts ls lo hi zero i es = map left_over (drop i es)
+draw acts ls lo hi (suc n) i es = draw_from (draw acts ls lo hi n) (get_elem? es i) (drawn acts ls lo hi es) i
+
+-- ---- The whole maker
+
+-- What a slot holds that a register can: the types at the entry.
+abbrev pub kind : Option Value → Option Ty
+kind (some (int w)) = some whole
+kind (some (bool q)) = some truth
+kind o = none
+
+abbrev pub cells_from : ℕ → List (Option Ty) → List Cell
+cells_from i [] = []
+cells_from i (none ∷ ts) = untouched ∷ cells_from i ts
+cells_from i (some t ∷ ts) = worded t (was i) ∷ cells_from (suc i) ts
+
+-- The registers at the entry.
+abbrev pub words_in : List (Option Value) → List ℕ
+words_in [] = []
+words_in (some (int w) ∷ os) = w ∷ words_in os
+words_in (some (bool q) ∷ os) = bit q ∷ words_in os
+words_in (o ∷ os) = words_in os
+
+abbrev pub entry_of : ℕ → List (Option Ty) → ℕ → Entry
+entry_of lo tys n = record { pc = lo; place = record { slots = cells_from 0 tys; vals = blanks n } }
+
+-- **The maker**: the blocks of the loop from statement `lo` to `hi` of a body, entered at `lo` with slots of the types `tys`, or none.
+abbrev pub make : List Act → List (Option Line) → ℕ → ℕ → List (Option Ty) → ℕ → Option (List Block)
+make acts ls lo hi tys most = blocks_of acts ls (draw acts ls lo hi most 0 (entry_of lo tys (length ls) ∷ []))
+
+-- From a body's statements in a process, where `ops` is where to look for constants and `known_` is what is known of methods.
+abbrev pub make_from : Process → ℕ → (Value → Act) → List Operand → List XStmt → ℕ → ℕ → List (Option Ty) → ℕ → Option (List Block)
+make_from p w known_ ops xs lo hi tys most = make (map (λ q. act_at known_ (q.1)) (pool_of p w ops)) (lines_of (map (λ q. q.0) (pool_of p w ops)) xs) lo hi tys most
