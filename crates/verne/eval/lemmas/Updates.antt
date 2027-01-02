@@ -1,0 +1,735 @@
+-- **What an update can't change.** Two versions of a program's bodies, `xs` and `ys`, which differ in some bodies (`changed`) but keep each
+-- body's head: how many arguments it takes, whether the last one collects the rest, their names, and where it was defined.
+--
+-- - `updated-s_step`: a statement does the same under both, whatever it is and from every machine, except that a call may enter a changed
+--   body. Then it enters that body under both, with the same arguments, in the same world, and with the same process.
+-- - So whatever one program does before it enters a changed body, the other does too (`Lemmas.Replaced`).
+--
+-- Nothing is assumed of the bodies themselves: they may loop, fail, print or call anything.
+from Rattle.eval.specs.EvalIr use Result
+from Rattle.eval.specs.EvalIr use returned
+from Rattle.base.specs use method_error
+from Rattle.eval.specs.EvalIr use next, jump
+from Prim.Native.Nat use ◌≤◌
+from Rattle.eval.specs.EvalIr use Moved, Suspended, going, with_frame, State, code_at, moved, raise, suspend, stmt_at, move_plain, stopped, out_of_fuel
+from Rattle.base.specs use stack_overflow
+from Rattle.eval.specs.EvalIr use owned_entry
+from Rattle.eval.specs.EvalIr use with_process, sys_own, is_inst, is_typ, lacks_ctors, num_ctor, ctor_convert, ctor_refusal, fn_name
+from Rattle.eval.specs.Store use with_defs
+from Rattle.base.specs use method_candidates, fn_qualified, method_ambiguity
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb, leb
+from native.List use length, get_elem?, take, drop
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, Outcome, thrown, ok, not_callable, unsupported, refused, method_instance, tuple, of_list
+use Rattle.base.specs as ba
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop, bind_step, map_step
+use Rattle.eval.specs.Code as co
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt, julia
+from Rattle.ir.specs use Operand, Rhs, Foreign, Stmt
+use Rattle.ir.specs as i
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp, Entry
+from Rattle.types.types use Node, Nominal, Decl, builtins-FUNCTION
+from Rattle.types.specs.Show use show_type
+from Rattle.types.specs use nominal_le
+from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind
+from Rattle.eval.specs.Foreign use Request, call_request
+from Rattle.eval.specs.Store use defs_of, seals_of, base_globals_of, heap_of
+use Rattle.eval.specs.Closest as cl
+use Rattle.eval.specs.Ambiguity as am
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, read_m, callee_m, invoke, world_ask, world_m, own_op, builtin_called, invoked, entry_frame, with_statics,
+    kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_where_op, where_m, is_declare_op, decl_op_m, builtin_call, decl_of,
+    has_bodies, bare_m, local_step, define_m, define_where, new_m, prog_bodies, isva_at, inst_error, args_for, nominal_at, hint_of, dispatch_type, statics_at, fn_shown,
+    Called, ready, enter, asked, ready_m, s_apply, s_fn, made_found, builtin_run, made_reach, eq_inside, closed, all_owned, any_base, s_user_call,
+    s_builtin, s_kw_found, s_kw, kw_values, s_kwcall_m, s_base, read_base, frame_at, base_entry, prelude_fits, s_found, guarded, s_named,
+    may_take, meets_base, probe, deferred, deferred_found, settled, hidden, defers, owns, whole, s_call_with, is_rethrow, rethrow_m, excs, top,
+    is_apply_iterate, s_value_call, s_splat_args, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, s_ask,
+    plain_m, deliver, on_called, s_step, replied, own_or_ask, s_foreign, ptr_called, ptr_or, invoke_settled, Control
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Define as d
+use Rattle.types.specs.Sets as ss
+use Rattle.eval.specs.Unheld as uh
+use Rattle.eval.specs.Construct as cs
+use Rattle.dispatch.specs as dp
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+use Rattle.eval.specs.Process as pr
+
+-- What an update keeps of a body: what a call and an error message read of it from outside.
+abbrev pub heading : Option Code → Option (ℕ × Bool × Option ℕ × List (List ℕ))
+heading none = none
+heading (some c) = some (co.nargs c, co.isva c, co.site c, am.param_names c)
+
+-- Two results of a call, under the two versions: the same one, or a changed body entered with the same arguments (`vals`), the same type
+-- parameters (`sp`) and the same machine left behind.
+pub data Alike (changed : ℕ → Bool) (x y : Step Called × Machine) : Type 0 where
+  same-one : x ≡ y → Alike changed x y
+  entered : (k : ℕ) (c c' : Code) (vals : List Value) (w : ℕ) (sp : List (Option Value)) (m : Machine) → changed k ≡ true
+    → x ≡ (done (enter (suc k) (with_statics sp (entry_frame (suc k) c vals w))), m)
+    → y ≡ (done (enter (suc k) (with_statics sp (entry_frame (suc k) c' vals w))), m)
+    → Alike changed x y
+
+mod _ {changed : ℕ → Bool} where
+  alike-cond : (c : Bool) {x x' y y' : Step Called × Machine} → Alike changed x x' → Alike changed y y' → Alike changed (cond c x y) (cond c x' y')
+  alike-cond true a b = a
+  alike-cond false a b = b
+
+  alike-option : {A : Type 0} (o : Option A) {x x' : Step Called × Machine} {f f' : A → Step Called × Machine}
+    → Alike changed x x' → ((a : A) → Alike changed (f a) (f' a))
+    → Alike changed (elim o [ | none ↦ x | some a ↦ f a ]) (elim o [ | none ↦ x' | some a ↦ f' a ])
+  alike-option none p q = p
+  alike-option (some a) p q = q a
+
+  alike-outcome : (o : Outcome) {f f' : Value → Step Called × Machine} {g g' : Exception → Step Called × Machine}
+    → ((v : Value) → Alike changed (f v) (f' v)) → ((e : Exception) → Alike changed (g e) (g' e))
+    → Alike changed (elim o [ | ok v ↦ f v | thrown e ↦ g e ]) (elim o [ | ok v ↦ f' v | thrown e ↦ g' e ])
+  alike-outcome (ok v) p q = p v
+  alike-outcome (thrown e) p q = q e
+
+mod _ {changed : ℕ → Bool} where
+  alike-dispatched : (o : Dispatched) {f f' : ℕ → Step Called × Machine} {x x' y y' : Step Called × Machine} {g g' : List ℕ → Step Called × Machine}
+    → ((k : ℕ) → Alike changed (f k) (f' k)) → Alike changed x x' → ((a : List ℕ) → Alike changed (g a) (g' a)) → Alike changed y y'
+    → Alike changed (elim o [ | Runs k ↦ f k | NoMethod ↦ x | Ambiguous a ↦ g a | GaveUp ↦ y ])
+        (elim o [ | Runs k ↦ f' k | NoMethod ↦ x' | Ambiguous a ↦ g' a | GaveUp ↦ y' ])
+  alike-dispatched (Runs k) r n a u = r k
+  alike-dispatched NoMethod r n a u = n
+  alike-dispatched (Ambiguous c) r n a u = a c
+  alike-dispatched GaveUp r n a u = u
+
+mod _ (xs ys : List Code) (heads : (j : ℕ) → heading (get_elem? xs j) ≡ heading (get_elem? ys j)) where
+  site-two : (o o' : Option Code) → heading o ≡ heading o'
+    → elim o [ | some ci ↦ am.site_of (co.site ci) | none ↦ 0 ] ≡ elim o' [ | some ci ↦ am.site_of (co.site ci) | none ↦ 0 ]
+  site-two none none h = refl
+  site-two none (some c) h = absurd (cc h)
+  site-two (some c) none h = absurd (cc h)
+  site-two (some c) (some c') h = ap (λ o. elim o [ | none ↦ 0 | some t ↦ am.site_of t.2 ]) h
+
+  site-same : (e : Entry) → cl.site_at xs e ≡ cl.site_at ys e
+  site-same e = site-two (get_elem? xs (Entry.method e)) (get_elem? ys (Entry.method e)) (heads (Entry.method e))
+
+  entry-same : (st : List Node) (ds : List Decl) (f : List ℕ) (w c0 : ℕ) (ts : List ℕ) (e : Entry)
+    → cl.scored_entry st ds xs f w c0 ts e ≡ cl.scored_entry st ds ys f w c0 ts e
+  entry-same st ds f w c0 ts e = rw (site-same e) refl
+
+  scored-same : (st : List Node) (ds : List Decl) (f : List ℕ) (w c0 : ℕ) (ts : List ℕ) (es : List Entry)
+    → cl.scored st ds xs f w c0 ts es ≡ cl.scored st ds ys f w c0 ts es
+  scored-same st ds f w c0 ts [] = refl
+  scored-same st ds f w c0 ts (e ∷ es) = rw (entry-same st ds f w c0 ts e, scored-same st ds f w c0 ts es) refl
+
+  pub closest-same : (st : List Node) (ds : List Decl) (table : List Entry) (f : List ℕ) (w ct : ℕ)
+    → cl.closest st ds table xs f w ct ≡ cl.closest st ds table ys f w ct
+  closest-same st ds table f w ct = elim (cl.split_tuple (get_elem? st ct)) as (λ o.
+      elim o [ | some cp ↦ cl.ranked (length cp.1) (cl.scored st ds xs f w cp.0 cp.1 table) | none ↦ [] ]
+        ≡ elim o [ | some cp ↦ cl.ranked (length cp.1) (cl.scored st ds ys f w cp.0 cp.1 table) | none ↦ [] ]) [
+      | some cp ↦ ap (cl.ranked (length cp.1)) (scored-same st ds f w cp.0 cp.1 table)
+      | none ↦ refl
+    ]
+
+  entries-two : (o o' : Option Code) (g : List (List ℕ) → List ℕ) (z : List ℕ × ℕ) → heading o ≡ heading o'
+    → elim o [ | some ci ↦ (g (am.param_names ci), am.site_of (co.site ci)) | none ↦ z ]
+      ≡ elim o' [ | some ci ↦ (g (am.param_names ci), am.site_of (co.site ci)) | none ↦ z ]
+  entries-two none none g z h = refl
+  entries-two none (some c) g z h = absurd (cc h)
+  entries-two (some c) none g z h = absurd (cc h)
+  entries-two (some c) (some c') g z h = ap (λ o. elim o [ | none ↦ z | some t ↦ (g t.3, am.site_of t.2) ]) h
+
+  candidate-same : (st : List Node) (ds : List Decl) (table : List Entry) (f : List ℕ) (j : ℕ)
+    → am.candidate st ds table xs f j ≡ am.candidate st ds table ys f j
+  candidate-same st ds table f j = elim (get_elem? table j) as (λ o. ◌≡◌ {A = List ℕ × ℕ}
+      (elim o [ | some e ↦ elim (get_elem? xs (Entry.method e)) [
+            | some ci ↦ (f ++ bytes "(" ++ am.params_text st ds (am.param_names ci) (am.tuple_args (dp.sig_node st (Entry.sig e))) ++ bytes ")", am.site_of (co.site ci))
+            | none ↦ (f ++ bytes "()", 0) ]
+        | none ↦ (f ++ bytes "()", 0) ])
+      (elim o [ | some e ↦ elim (get_elem? ys (Entry.method e)) [
+            | some ci ↦ (f ++ bytes "(" ++ am.params_text st ds (am.param_names ci) (am.tuple_args (dp.sig_node st (Entry.sig e))) ++ bytes ")", am.site_of (co.site ci))
+            | none ↦ (f ++ bytes "()", 0) ]
+        | none ↦ (f ++ bytes "()", 0) ])) [
+      | some e ↦ entries-two (get_elem? xs (Entry.method e)) (get_elem? ys (Entry.method e))
+          (λ ns. f ++ bytes "(" ++ am.params_text st ds ns (am.tuple_args (dp.sig_node st (Entry.sig e))) ++ bytes ")") (f ++ bytes "()", 0) (heads (Entry.method e))
+      | none ↦ refl
+    ]
+
+  candidates-same : (st : List Node) (ds : List Decl) (table : List Entry) (f js : List ℕ)
+    → am.candidates st ds table xs f js ≡ am.candidates st ds table ys f js
+  candidates-same st ds table f [] = refl
+  candidates-same st ds table f (j ∷ js) = rw (candidate-same st ds table f j, candidates-same st ds table f js) refl
+
+  ambiguity-same : (st : List Node) (ds : List Decl) (table : List Entry) (f app : List ℕ)
+    → am.ambiguity st ds table xs f app ≡ am.ambiguity st ds table ys f app
+  ambiguity-same st ds table f app = rw (candidates-same st ds table f (am.unbeaten st ds table app app)) refl
+
+  inst-same : (st : List Node) (ds : List Decl) (table : List Entry) (w ct : ℕ) (fv : Value) (vs : List Value)
+    → inst_error st ds table xs w ct fv vs ≡ inst_error st ds table ys w ct fv vs
+  inst-same st ds table w ct fv vs = elim (cl.split_tuple (get_elem? st ct)) as (λ o.
+      elim o [ | some cp ↦ told cp.0 (cl.closest st ds table xs (bytes "(::" ++ show_type st ds cp.0 ++ bytes ")") w ct) | none ↦ unsupported ]
+        ≡ elim o [ | some cp ↦ told cp.0 (cl.closest st ds table ys (bytes "(::" ++ show_type st ds cp.0 ++ bytes ")") w ct) | none ↦ unsupported ]) [
+      | some cp ↦ ap (told cp.0) (closest-same st ds table (bytes "(::" ++ show_type st ds cp.0 ++ bytes ")") w ct)
+      | none ↦ refl
+    ]
+    where
+      told : ℕ → List (List ℕ × ℕ) → Exception
+      told c cs = elim (nominal_at st c) [
+        | some d ↦ cond (nominal_le ds d builtins-FUNCTION) (elim (get_elem? ds d) [
+              | some x ↦ cond (same (rf.demangle (Decl.name x)) (Decl.name x)) (not_callable fv vs)
+                  (method_instance (show_type st ds c) vs cs (rf.demangle (Decl.name x)) 0)
+              | none ↦ unsupported
+            ])
+            (method_instance (show_type st ds c) vs cs [] (hint_of ds d))
+        | none ↦ method_instance (show_type st ds c) vs cs [] 0
+      ]
+
+  isva-two : (o o' : Option Code) → heading o ≡ heading o' → elim o [ | some ci ↦ co.isva ci | none ↦ false ] ≡ elim o' [ | some ci ↦ co.isva ci | none ↦ false ]
+  isva-two none none h = refl
+  isva-two none (some c) h = absurd (cc h)
+  isva-two (some c) none h = absurd (cc h)
+  isva-two (some c) (some c') h = ap (λ o. elim o [ | none ↦ false | some t ↦ t.1 ]) h
+
+  isva-same : (j : ℕ) → isva_at (some xs) j ≡ isva_at (some ys) j
+  isva-same j = isva-two (get_elem? xs j) (get_elem? ys j) (heads j)
+
+args-two : (c c' : Code) (vs : List Value) → heading (some c) ≡ heading (some c') → args_for c vs ≡ args_for c' vs
+args-two c c' vs h = ap (λ o. elim o [
+    | none ↦ none
+    | some t ↦ cond t.1
+        (cond (leb 2 t.0 && leb (t.0 - 2) (length vs)) (some (take (t.0 - 2) vs ++ (tuple (of_list (drop (t.0 - 2) vs)) ∷ []))) none)
+        (cond (eqb t.0 (suc (length vs))) (some vs) none)
+  ]) h
+
+mod _ (changed : ℕ → Bool) (xs ys : List Code) (heads : (j : ℕ) → heading (get_elem? xs j) ≡ heading (get_elem? ys j))
+    (kept : (j : ℕ) → changed j ≡ false → get_elem? xs j ≡ get_elem? ys j) where
+
+  -- The body that dispatch chose, entered: in the machine `m`, or refused in `m2`.
+  abbrev entering : List Code → ℕ → Value → List Value → ℕ → List (Option Value) → Machine → Machine → Step Called × Machine
+  entering bs j fv vs w sp m m2 = elim (get_elem? bs j) [
+    | some body ↦ elim (args_for body vs) [
+        | some args ↦ (done (enter (suc j) (with_statics sp (entry_frame (suc j) body (fv ∷ args) w))), m)
+        | none ↦ (stop unsupported, m2) ]
+    | none ↦ (stop unsupported, m2) ]
+
+  -- The same one entered under both versions.
+  body-two : (j : ℕ) (fv : Value) (vs : List Value) (w : ℕ) (sp : List (Option Value)) (m m2 : Machine)
+    → Alike changed
+        (elim (get_elem? xs j) [
+          | some body ↦ elim (args_for body vs) [
+              | some args ↦ (done (enter (suc j) (with_statics sp (entry_frame (suc j) body (fv ∷ args) w))), m)
+              | none ↦ (stop unsupported, m2) ]
+          | none ↦ (stop unsupported, m2) ])
+        (elim (get_elem? ys j) [
+          | some body ↦ elim (args_for body vs) [
+              | some args ↦ (done (enter (suc j) (with_statics sp (entry_frame (suc j) body (fv ∷ args) w))), m)
+              | none ↦ (stop unsupported, m2) ]
+          | none ↦ (stop unsupported, m2) ])
+  body-two j fv vs w sp m m2 = elim (changed j) as (λ b. changed j ≡ b → Alike changed (go (get_elem? xs j)) (go (get_elem? ys j))) [
+      | false ↦ λ h. same-one (ap go (kept j h))
+      | true ↦ λ h. both h (get_elem? xs j) (get_elem? ys j) (heads j)
+    ] refl
+    where
+      into : Code → Option (List Value) → Step Called × Machine
+      into body o = elim o [
+        | some args ↦ (done (enter (suc j) (with_statics sp (entry_frame (suc j) body (fv ∷ args) w))), m)
+        | none ↦ (stop unsupported, m2) ]
+      go : Option Code → Step Called × Machine
+      go o = elim o [ | some body ↦ into body (args_for body vs) | none ↦ (stop unsupported, m2) ]
+      opened : changed j ≡ true → (c c' : Code) (o : Option (List Value)) → Alike changed (into c o) (into c' o)
+      opened h c c' none = same-one refl
+      opened h c c' (some args) = entered j c c' (fv ∷ args) w sp m h refl refl
+      both : changed j ≡ true → (o o' : Option Code) → heading o ≡ heading o' → Alike changed (go o) (go o')
+      both h none none e = same-one refl
+      both h none (some c) e = absurd (cc e)
+      both h (some c) none e = absurd (cc e)
+      both h (some c) (some c') e = subst (λ o. Alike changed (into c (args_for c vs)) (into c' o)) (args-two c c' vs e) (opened h c c' (args_for c vs))
+
+  -- What a call answers when no method takes its arguments, and when two do and neither is the better one.
+  abbrev lacking : ℕ → Value → List Value → Machine → ℕ → Exception → List (List ℕ × ℕ) → Step Called × Machine
+  lacking dl fv vs m ct x cs =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    cond (cl.open_reached ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) ct) (stop (refused 1582), m2) (cond (sys_own fv) (stop (refused 1583), m2) (cond (is_inst fv)
+      (stop x, m2)
+      (cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0))
+         (cond (num_ctor ty.0 (pr.Defs.decls defs) dl) (ctor_convert fv vs m2) (stop (ctor_refusal ty.0 (pr.Defs.decls defs) dl), m2))
+         (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2))))
+
+  abbrev torn : ℕ → Value → List Value → Machine → ℕ → List Node × List (List ℕ × ℕ) × List ℕ → Step Called × Machine
+  torn dl fv vs m ct r =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    cond (is_inst fv || cl.open_reached ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) ct) (stop unsupported, m2)
+      (cond (is_typ fv && fn_qualified (fn_name fv)) (stop (refused 1511), m2)
+        (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (with_defs (d.with_store r.0 defs) p) m))
+
+  -- What a call does once dispatch has answered, in the program with the bodies `bs`.
+  abbrev chosen : List Code → ℕ → Value → List Value → Machine → ℕ → Dispatched → Step Called × Machine
+  chosen bs dl fv vs m ct o =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    elim o [
+      | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
+          | some e ↦
+              let sp = statics_at (d.with_store ty.0 defs) (frame_at m) ct k in
+              entering bs (Entry.method e) fv vs (frame_at m) sp.1 (with_process (with_defs (d.with_store sp.0 defs) p) m) m2
+          | none ↦ (stop unsupported, m2) ]
+      | NoMethod ↦ lacking dl fv vs m ct (inst_error ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) bs (frame_at m) ct fv vs)
+          (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) bs (fn_shown fv) (frame_at m) ct)
+      | Ambiguous a ↦ torn dl fv vs m ct (am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) bs (fn_shown fv) a)
+      | GaveUp ↦ (stop (refused 1580), m2)
+    ]
+
+  chosen-two : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (ct : ℕ) (o : Dispatched) → Alike changed (chosen xs dl fv vs m ct o) (chosen ys dl fv vs m ct o)
+  chosen-two dl fv vs m ct (Runs k) =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    let sp = statics_at (d.with_store ty.0 defs) (frame_at m) ct k in
+    elim (get_elem? (pr.Defs.table defs) k) as (λ o. Alike changed
+        (elim o [ | some e ↦ entering xs (Entry.method e) fv vs (frame_at m) sp.1 (with_process (with_defs (d.with_store sp.0 defs) p) m) m2 | none ↦ (stop unsupported, m2) ])
+        (elim o [ | some e ↦ entering ys (Entry.method e) fv vs (frame_at m) sp.1 (with_process (with_defs (d.with_store sp.0 defs) p) m) m2 | none ↦ (stop unsupported, m2) ])) [
+      | some e ↦ body-two (Entry.method e) fv vs (frame_at m) sp.1 (with_process (with_defs (d.with_store sp.0 defs) p) m) m2
+      | none ↦ same-one refl
+    ]
+  chosen-two dl fv vs m ct NoMethod =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    let ds = pr.Defs.decls defs in
+    let table = pr.Defs.table defs in
+    let w = frame_at m in
+    same-one (ap (λ x. lacking dl fv vs m ct x (cl.closest ty.0 ds table xs (fn_shown fv) w ct)) (inst-same xs ys heads ty.0 ds table w ct fv vs)
+      ∙ ap (lacking dl fv vs m ct (inst_error ty.0 ds table ys w ct fv vs)) (closest-same xs ys heads ty.0 ds table (fn_shown fv) w ct))
+  chosen-two dl fv vs m ct (Ambiguous a) =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    same-one (ap (torn dl fv vs m ct) (ambiguity-same xs ys heads ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (fn_shown fv) a))
+  chosen-two dl fv vs m ct GaveUp = same-one refl
+
+  -- The two guards before dispatch's answer is used: the type is one that the store holds, and no method that
+  -- the program lacks could win.
+  abbrev sound_type : Value → List Value → Machine → ℕ → Bool
+  sound_type fv vs m ct =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0
+
+  abbrev lacked : Value → List Value → Machine → ℕ → Bool
+  lacked fv vs m ct =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    uh.unheld ty.0 (pr.Defs.decls defs) (fn_name fv) ct (uh.win_ids ty.0 (pr.Defs.decls defs) (pr.Defs.table defs)
+      (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct))
+      (uh.win_own (seals_of p) (d.with_store ty.0 defs) (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct))
+
+  abbrev held_type : List Code → ℕ → Value → List Value → Machine → ℕ → Step Called × Machine
+  held_type bs dl fv vs m ct =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    cond (lacked fv vs m ct) (stop (refused 1584), m2)
+      (chosen bs dl fv vs m ct (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct))
+
+  held-two : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (ct : ℕ) → Alike changed (held_type xs dl fv vs m ct) (held_type ys dl fv vs m ct)
+  held-two dl fv vs m ct =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    let o = dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct in
+    alike-cond (lacked fv vs m ct) {x = (stop (refused 1584), m2)} {x' = (stop (refused 1584), m2)} {y = chosen xs dl fv vs m ct o} {y' = chosen ys dl fv vs m ct o}
+      (same-one refl) (chosen-two dl fv vs m ct o)
+
+  abbrev found_type : List Code → ℕ → Value → List Value → Machine → ℕ → Step Called × Machine
+  found_type bs dl fv vs m ct =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    cond (sound_type fv vs m ct) (held_type bs dl fv vs m ct) (stop unsupported, m2)
+
+  found-two : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) (ct : ℕ) → Alike changed (found_type xs dl fv vs m ct) (found_type ys dl fv vs m ct)
+  found-two dl fv vs m ct =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    let m2 = with_process (with_defs (d.with_store ty.0 defs) p) m in
+    alike-cond (sound_type fv vs m ct) {x = held_type xs dl fv vs m ct} {x' = held_type ys dl fv vs m ct} {y = (stop unsupported, m2)} {y' = (stop unsupported, m2)}
+      (held-two dl fv vs m ct) (same-one refl)
+
+  -- **A call, dispatched under both versions.**
+  made : (dl : ℕ) (fv : Value) (vs : List Value) (m : Machine) → Alike changed (s_apply (some xs) dl fv vs m) (s_apply (some ys) dl fv vs m)
+  made dl fv vs m =
+    let p = Machine.process m in
+    let defs = defs_of p in
+    let ty = dispatch_type (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (pr.Defs.store defs) fv vs in
+    alike-option ty.1 {f = λ ct. found_type xs dl fv vs m ct} {f' = λ ct. found_type ys dl fv vs m ct} (same-one refl) (found-two dl fv vs m)
+
+  abbrev refuses : Step Called → Machine → Step Called × Machine
+  refuses s m = (s, m)
+
+  Two : MS Machine Called → MS Machine Called → Type 0
+  Two k k' = (m : Machine) → Alike changed (k m) (k' m)
+
+  two-bind : {A : Type 0} (k : MS Machine A) (h h' : A → MS Machine Called) → ((a : A) → Two (h a) (h' a)) → Two (bind k h) (bind k h')
+  unfolding Two
+  two-bind k h h' hh m = elim (k m).0 as (λ r. Alike changed (bind_step (r, (k m).1) h) (bind_step (r, (k m).1) h')) [
+      | done a ↦ hh a (k m).1
+      | stop y ↦ same-one refl
+    ]
+
+  two-cond : (c : Bool) (k h k' h' : MS Machine Called) → Two k k' → Two h h' → Two (cond c k h) (cond c k' h')
+  two-cond true k h k' h' a b = a
+  two-cond false k h k' h' a b = b
+
+  two-one : (k : MS Machine Called) → Two k k
+  unfolding Two
+  two-one k m = same-one refl
+
+  two-made_found : (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Two (made_found (some xs) dl fv vs o) (made_found (some ys) dl fv vs o)
+  unfolding Two
+  two-made_found dl fv vs (some (Runs k)) m = alike-cond (owned_entry (defs_of (Machine.process m)) k)
+    {x = s_apply (some xs) dl fv vs m} {x' = s_apply (some ys) dl fv vs m} {y = (stop (refused 1573), m)} {y' = (stop (refused 1573), m)} (made dl fv vs m) (same-one refl)
+  two-made_found dl fv vs (some NoMethod) m = same-one refl
+  two-made_found dl fv vs (some (Ambiguous a)) m = same-one refl
+  two-made_found dl fv vs (some GaveUp) m = same-one refl
+  two-made_found dl fv vs none m = same-one refl
+
+  two-s_fn : (dl : ℕ) (fv : Value) (vs : List Value) → Two (s_fn (some xs) dl fv vs) (s_fn (some ys) dl fv vs)
+  unfolding Two
+  two-s_fn dl fv vs m = alike-cond _ (two-made_found dl fv vs (probe fv vs m).0 (probe fv vs m).1) (made dl fv vs m)
+
+  two-ptr_or : (n : List ℕ) (vs : List Value) (k k' : MS Machine Called) → Two k k' → Two (ptr_or n vs k) (ptr_or n vs k')
+  unfolding Two
+  two-ptr_or n vs k k' h m = alike-option (ptr_called (defs_of (Machine.process m)) n vs) (h m) (λ c. same-one refl)
+
+  two-deferred_found : (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched)
+    → Two (deferred_found (some xs) fv vs x o) (deferred_found (some ys) fv vs x o)
+  unfolding Two
+  two-deferred_found fv vs x (some NoMethod) m = same-one refl
+  two-deferred_found fv vs x (some (Runs k)) m = made (decl_of fv) fv vs m
+  two-deferred_found fv vs x (some (Ambiguous a)) m = alike-cond (owns x)
+    {x = s_apply (some xs) (decl_of fv) fv vs m} {x' = s_apply (some ys) (decl_of fv) fv vs m} {y = (stop x, m)} {y' = (stop x, m)} (made (decl_of fv) fv vs m) (same-one refl)
+  two-deferred_found fv vs x (some GaveUp) m = same-one refl
+  two-deferred_found fv vs x none m = same-one refl
+
+  two-deferred : (n : List ℕ) (vs : List Value) (x : Exception) → Two (deferred (some xs) n vs x) (deferred (some ys) n vs x)
+  unfolding Two
+  two-deferred n vs x m = alike-cond (whole n && not (owns x)) {x = (stop x, m)} {x' = (stop x, m)} (same-one refl)
+    (alike-option (b.fn_of_op (b.op_of n))
+      {f = λ fv. cond (not (owns x) || prelude_fits n vs m) (deferred_found (some xs) fv vs x (probe fv vs m).0 (probe fv vs m).1) (stop x, m)}
+      {f' = λ fv. cond (not (owns x) || prelude_fits n vs m) (deferred_found (some ys) fv vs x (probe fv vs m).0 (probe fv vs m).1) (stop x, m)}
+      (same-one refl) (λ fv. alike-cond (not (owns x) || prelude_fits n vs m)
+        {x = deferred_found (some xs) fv vs x (probe fv vs m).0 (probe fv vs m).1} {x' = deferred_found (some ys) fv vs x (probe fv vs m).0 (probe fv vs m).1}
+        {y = (stop x, m)} {y' = (stop x, m)}
+        (two-deferred_found fv vs x (probe fv vs m).0 (probe fv vs m).1) (same-one refl)))
+
+  two-settled : (n : List ℕ) (vs : List Value) (r : Step Called × Machine) → Alike changed (settled (some xs) n vs r) (settled (some ys) n vs r)
+  unfolding Two
+  two-settled n vs (done c, m) = same-one refl
+  two-settled n vs (stop x, m) = alike-cond (defers x) {x = deferred (some xs) n vs x m} {x' = deferred (some ys) n vs x m} {y = (stop x, m)} {y' = (stop x, m)}
+    (two-deferred n vs x m) (same-one refl)
+
+  two-invoke_settled : (n : List ℕ) (vs : List Value) → Two (invoke_settled (some xs) n vs) (invoke_settled (some ys) n vs)
+  unfolding Two
+  two-invoke_settled n vs m = elim (invoke n vs m).0 as (λ r. Alike changed
+      (elim r [ | done v ↦ (done (ready v), (invoke n vs m).1) | stop e ↦ settled (some xs) n vs (hidden n e (invoke n vs m).1) ])
+      (elim r [ | done v ↦ (done (ready v), (invoke n vs m).1) | stop e ↦ settled (some ys) n vs (hidden n e (invoke n vs m).1) ])) [
+      | done v ↦ same-one refl
+      | stop e ↦ two-settled n vs (hidden n e (invoke n vs m).1)
+    ]
+
+  two-builtin_run : (n : List ℕ) (vs : List Value) → Two (builtin_run (some xs) n vs) (builtin_run (some ys) n vs)
+  unfolding Two
+  two-builtin_run n vs m = alike-cond (world_ask n vs) {x = world_m m} {x' = world_m m}
+    {y = ptr_or n vs (invoke_settled (some xs) n vs) m} {y' = ptr_or n vs (invoke_settled (some ys) n vs) m} (same-one refl)
+    (two-ptr_or n vs (invoke_settled (some xs) n vs) (invoke_settled (some ys) n vs) (two-invoke_settled n vs) m)
+
+  two-guarded : (n : List ℕ) (vs : List Value) → Two (guarded (some xs) n vs) (guarded (some ys) n vs)
+  unfolding Two
+  two-guarded n vs m =
+    let g1 = eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs in
+    let g2 = closed n && all_owned (pr.Defs.decls (defs_of (Machine.process m))) vs && not (any_base (seals_of (Machine.process m)) vs) in
+    let g3 = made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) n vs in
+    let a1 = refuses (stop (refused 1517)) m in
+    let a2 = refuses (stop (method_error n vs)) m in
+    let a3 = refuses (stop (refused 1574)) m in
+    let p = builtin_run (some xs) n vs m in
+    let q = builtin_run (some ys) n vs m in
+    alike-cond g1 {x = a1} {x' = a1} {y = cond g2 a2 (cond g3 a3 p)} {y' = cond g2 a2 (cond g3 a3 q)} (same-one refl)
+      (alike-cond g2 {x = a2} {x' = a2} {y = cond g3 a3 p} {y' = cond g3 a3 q} (same-one refl)
+        (alike-cond g3 {x = a3} {x' = a3} {y = p} {y' = q} (same-one refl) (two-builtin_run n vs m)))
+
+  two-s_found : (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched) → Two (s_found (some xs) n fv vs o) (s_found (some ys) n fv vs o)
+  unfolding Two
+  two-s_found n fv vs (some NoMethod) m = two-guarded n vs m
+  two-s_found n fv vs (some (Runs k)) m = alike-cond (base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits n vs m))
+    {x = guarded (some xs) n vs m} {x' = guarded (some ys) n vs m} {y = s_apply (some xs) (decl_of fv) fv vs m} {y' = s_apply (some ys) (decl_of fv) fv vs m}
+    (two-guarded n vs m) (made (decl_of fv) fv vs m)
+  two-s_found n fv vs (some (Ambiguous a)) m = made (decl_of fv) fv vs m
+  two-s_found n fv vs (some GaveUp) m = same-one refl
+  two-s_found n fv vs none m = two-guarded n vs m
+
+  two-s_base : (n : List ℕ) (vs : List Value) → Two (s_base (some xs) n vs) (s_base (some ys) n vs)
+  unfolding Two
+  two-s_base n vs m = alike-outcome (read_base (frame_at m) n (Machine.process m)) (λ fv. two-s_fn (decl_of fv) fv vs m) (λ e. two-guarded n vs m)
+
+  two-s_kw_found : (kf : Value) (vs : List Value) (o : Option Dispatched) → Two (s_kw_found (some xs) kf vs o) (s_kw_found (some ys) kf vs o)
+  unfolding Two
+  two-s_kw_found kf vs (some NoMethod) m = same-one refl
+  two-s_kw_found kf vs (some (Runs k)) m = made (decl_of kf) kf vs m
+  two-s_kw_found kf vs (some (Ambiguous a)) m = made (decl_of kf) kf vs m
+  two-s_kw_found kf vs (some GaveUp) m = same-one refl
+  two-s_kw_found kf vs none m = same-one refl
+
+  two-s_kw : (vs : List Value) → Two (s_kw (some xs) vs) (s_kw (some ys) vs)
+  unfolding Two
+  two-s_kw vs m = alike-option (b.fn_of_op (b.op_of (bytes "kwcall")))
+    {f = λ kf. s_kw_found (some xs) kf vs (probe kf vs m).0 (probe kf vs m).1} {f' = λ kf. s_kw_found (some ys) kf vs (probe kf vs m).0 (probe kf vs m).1} (same-one refl) (λ kf. two-s_kw_found kf vs (probe kf vs m).0 (probe kf vs m).1)
+
+  two-s_builtin : (n : List ℕ) (vs : List Value) → Two (s_builtin (some xs) n vs) (s_builtin (some ys) n vs)
+  unfolding Two
+  two-s_builtin n vs m = alike-cond _ (two-s_kw vs m) (alike-cond _ (two-s_base n vs m) (alike-cond _
+    (alike-option (b.fn_of_op (b.op_of n)) (two-guarded n vs m) (λ fv. two-s_found n fv vs (probe fv vs m).0 (probe fv vs m).1)) (two-guarded n vs m)))
+
+  two-s_named : (ci : Code) (f : Operand) (args : List Operand) → Two (s_named (some xs) ci f args) (s_named (some ys) ci f args)
+  two-s_named ci f args = two-bind (callee_m ci f) _ _ (λ n. two-bind (traverse (read_m ci) args) _ _ (λ vs.
+    two-cond (is_apply_type f) _ _ _ _ (two-one _) (two-cond (is_where_op f) _ _ _ _ (two-one _) (two-cond (is_declare_op f) _ _ _ _ (two-one _) (two-s_builtin n vs)))))
+
+  two-s_user_call : (ci : Code) (f : Operand) (args : List Operand) → Two (s_user_call (some xs) ci f args) (s_user_call (some ys) ci f args)
+  two-s_user_call ci f args = two-bind (read_m ci f) _ _ (λ fv. elim (b.builtin_of fv) as (λ o. Two
+      (elim o [ | some n ↦ bind (traverse (read_m ci) args) (λ vs. s_builtin (some xs) n vs)
+        | none ↦ bind (traverse (read_m ci) args) (λ vs. s_fn (some xs) (decl_of fv) fv vs) ])
+      (elim o [ | some n ↦ bind (traverse (read_m ci) args) (λ vs. s_builtin (some ys) n vs)
+        | none ↦ bind (traverse (read_m ci) args) (λ vs. s_fn (some ys) (decl_of fv) fv vs) ])) [
+      | some n ↦ two-bind (traverse (read_m ci) args) _ _ (λ vs. two-s_builtin n vs)
+      | none ↦ two-bind (traverse (read_m ci) args) _ _ (λ vs. two-s_fn (decl_of fv) fv vs)
+    ])
+
+  two-s_value_call : (fv : Value) (vs : List Value) → Two (s_value_call (some xs) fv vs) (s_value_call (some ys) fv vs)
+  two-s_value_call fv vs = elim (b.builtin_of fv) as (λ o. Two
+      (elim o [ | some n ↦ s_builtin (some xs) n vs | none ↦ s_fn (some xs) (decl_of fv) fv vs ])
+      (elim o [ | some n ↦ s_builtin (some ys) n vs | none ↦ s_fn (some ys) (decl_of fv) fv vs ])) [
+      | some n ↦ two-s_builtin n vs
+      | none ↦ two-s_fn (decl_of fv) fv vs
+    ]
+
+  two-s_splat : (ci : Code) (os : List Operand) → Two (s_splat_m (some xs) ci os) (s_splat_m (some ys) ci os)
+  two-s_splat ci [] = two-one _
+  two-s_splat ci (x ∷ []) = two-one _
+  two-s_splat ci (it ∷ f ∷ args) = two-bind (read_m ci it) _ _ (λ iv. two-cond (is_apply_type f) _ _ _ _ (two-one _)
+    (two-bind (read_m ci f) _ _ (λ fv. two-bind (s_splat_args ci args) _ _ (two-s_value_call fv))))
+
+  two-s_call : (ci : Code) (os : List Operand) → Two (s_call_with (some xs) ci os) (s_call_with (some ys) ci os)
+  two-s_call ci [] = two-one _
+  two-s_call ci (f ∷ args) = two-cond (is_kwcall f) _ _ _ _ (two-bind (traverse (read_m ci) args) _ _ (λ vs. two-s_kw vs))
+    (two-cond (is_rethrow f args) _ _ _ _ (two-one _)
+    (two-cond (is_apply_iterate f) _ _ _ _ (two-s_splat ci args)
+    (two-cond (by_name f) _ _ _ _ (two-s_named ci f args) (two-s_user_call ci f args))))
+
+  two-s_rhs : (ci : Code) (x : Rhs) → Two (s_rhs_with (some xs) ci x) (s_rhs_with (some ys) ci x)
+  two-s_rhs ci (i.rhs_call os) = two-s_call ci os
+  two-s_rhs ci (i.rhs_atom x) = two-one _
+
+-- Two results of a statement: the same one, or a call of a changed body, made alike.
+pub data AlikeStep (changed : ℕ → Bool) (x y : Step SControl × Machine) : Type 0 where
+  same-step : x ≡ y → AlikeStep changed x y
+  called : (k : ℕ) (c c' : Code) (vals : List Value) (w : ℕ) (sp : List (Option Value)) (dst : Dest) (m : Machine) → changed k ≡ true
+    → x ≡ (done (s_call (suc k) (with_statics sp (entry_frame (suc k) c vals w)) dst), m)
+    → y ≡ (done (s_call (suc k) (with_statics sp (entry_frame (suc k) c' vals w)) dst), m)
+    → AlikeStep changed x y
+
+alike-called : {changed : ℕ → Bool} (d : Dest) (x y : Step Called × Machine) → Alike changed x y
+  → AlikeStep changed (bind_step x (on_called d)) (bind_step y (on_called d))
+alike-called d x y (same-one e) = same-step (ap (λ r. bind_step r (on_called d)) e)
+alike-called d x y (entered k c c' vals w sp m h e e') = called k c c' vals w sp d m h (ap (λ r. bind_step r (on_called d)) e) (ap (λ r. bind_step r (on_called d)) e')
+
+mod _ (changed : ℕ → Bool) (xs ys : List Code) (heads : (j : ℕ) → heading (get_elem? xs j) ≡ heading (get_elem? ys j))
+    (kept : (j : ℕ) → changed j ≡ false → get_elem? xs j ≡ get_elem? ys j) where
+
+  local-same : (ci : Code) (j : ℕ) (st : Stmt) → local_step (some xs) ci j st ≡ local_step (some ys) ci j st
+  local-same ci j (i.call os) = refl
+  local-same ci j (i.atom x) = refl
+  local-same ci j (i.assign t x) = refl
+  local-same ci j (i.goto l) = refl
+  local-same ci j (i.gotoifnot c l) = refl
+  local-same ci j (i.ret x) = refl
+  local-same ci j i.unreachable = refl
+  local-same ci j (i.newvar s) = refl
+  local-same ci j (i.isdefined s) = refl
+  local-same ci j (i.declare_function f) = refl
+  local-same ci j (i.define_method f ts [] k) = ap (define_m ci f ts k) (isva-same xs ys heads k)
+  local-same ci j (i.define_method f ts (v ∷ vs) k) = ap (define_where ci f ts (v ∷ vs) k) (isva-same xs ys heads k)
+  local-same ci j other = refl
+
+  -- **A statement does the same under both versions, unless it calls a changed body; then it calls it alike under both.**
+  pub updated-s_step : (ci : Code) (j : ℕ) (st : XStmt) (m : Machine) → AlikeStep changed (s_step (some xs) ci j st m) (s_step (some ys) ci j st m)
+  unfolding Two
+  updated-s_step ci j (julia (i.call os)) m = alike-called (to_ssa j) _ _ (two-s_call changed xs ys heads kept ci os m)
+  updated-s_step ci j (julia (i.assign x r)) m = alike-called (to_place x) _ _ (two-s_rhs changed xs ys heads kept ci r m)
+  updated-s_step ci j (julia (i.foreign_call f os)) m = same-step refl
+  updated-s_step ci j (julia (i.foreign_global e x)) m = same-step refl
+  updated-s_step ci j (julia (i.new_struct os)) m = same-step refl
+  updated-s_step ci j (julia other) m = same-step (ap (λ k. plain_m k m) (local-same ci j other))
+
+-- Two results of a move: the same one, or a changed body opened, made alike: at its first statement, with the
+-- same fuel, callers and process, its frame made from the same arguments.
+pub data Parted (changed : ℕ → Bool) (x y : Moved) : Type 0 where
+  same-move : x ≡ y → Parted changed x y
+  opened : (k : ℕ) (c c' : Code) (vals : List Value) (w : ℕ) (sp : List (Option Value)) (f : ℕ) (cs : List Suspended) (m : Machine) → changed k ≡ true
+    → x ≡ going (record { code = suc k; pc = 1; fuel = f; m = with_frame (with_statics sp (entry_frame (suc k) c vals w)) m; callers = cs; pending = none })
+    → y ≡ going (record { code = suc k; pc = 1; fuel = f; m = with_frame (with_statics sp (entry_frame (suc k) c' vals w)) m; callers = cs; pending = none })
+    → Parted changed x y
+
+-- Whether the code numbered `n` is a changed body. The run's own code, 0, is none.
+abbrev pub runs_changed : (ℕ → Bool) → ℕ → Bool
+runs_changed changed zero = false
+runs_changed changed (suc j) = changed j
+
+known-two : {A : Type 0} (o o' : Option Code) (a b : A) → heading o ≡ heading o' → elim o [ | none ↦ a | some c ↦ b ] ≡ elim o' [ | none ↦ a | some c ↦ b ]
+known-two none none a b h = refl
+known-two none (some c) a b h = absurd (cc h)
+known-two (some c) none a b h = absurd (cc h)
+known-two (some c) (some c') a b h = refl
+
+pub going-one : {u v : State} → going u ≡ going v → u ≡ v
+going-one h = cc h
+
+mod _ (lim : ℕ) (ci : Code) (changed : ℕ → Bool) (xs ys : List Code) (heads : (j : ℕ) → heading (get_elem? xs j) ≡ heading (get_elem? ys j))
+    (kept : (j : ℕ) → changed j ≡ false → get_elem? xs j ≡ get_elem? ys j) where
+
+  code-same : (n : ℕ) → runs_changed changed n ≡ false → code_at ci (some xs) n ≡ code_at ci (some ys) n
+  code-same zero h = refl
+  code-same (suc j) h = kept j h
+
+  moved-same : (k i f : ℕ) (cs : List Suspended) (sc : SControl) (m : Machine) → moved lim ci (some xs) k i f cs sc m ≡ moved lim ci (some ys) k i f cs sc m
+  moved-same k i f cs (plain next) m = refl
+  moved-same k i f cs (plain (jump l)) m = refl
+  moved-same k i f cs (plain (returned v)) m = refl
+  moved-same k i f cs (s_call zero fr dst) m = refl
+  moved-same k i f cs (s_call (suc b) fr dst) m = known-two (get_elem? xs b) (get_elem? ys b) (raise k i f cs unsupported m)
+    (cond (ltb (length cs) lim)
+      (going (record { code = suc b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
+      (raise k i f cs stack_overflow m)) (heads b)
+  moved-same k i f cs (s_ask q dst) m = refl
+
+  -- What a move makes of its statement's result.
+  abbrev pub landed : List Code → ℕ → ℕ → ℕ → List Suspended → Step SControl × Machine → Moved
+  landed bs k i f cs r = elim r.0 [
+      | done sc ↦ moved lim ci (some bs) k i f cs sc r.1
+      | stop y ↦ raise k i f cs y r.1
+    ]
+
+  landed-same : (k i f : ℕ) (cs : List Suspended) (r : Step SControl × Machine) → landed xs k i f cs r ≡ landed ys k i f cs r
+  landed-same k i f cs (done sc, m) = moved-same k i f cs sc m
+  landed-same k i f cs (stop y, m) = refl
+
+  entering-two : (k i f : ℕ) (cs : List Suspended) (j : ℕ) (c c' : Code) (vals : List Value) (w : ℕ) (sp : List (Option Value)) (dst : Dest) (m : Machine)
+    (o o' : Option Code) (fits : Bool) → changed j ≡ true → heading o ≡ heading o'
+    → Parted changed
+        (elim o [ | none ↦ raise k i f cs unsupported m | some c2 ↦ cond fits
+            (going (record { code = suc j; pc = 1; fuel = f; m = with_frame (with_statics sp (entry_frame (suc j) c vals w)) m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
+            (raise k i f cs stack_overflow m) ])
+        (elim o' [ | none ↦ raise k i f cs unsupported m | some c2 ↦ cond fits
+            (going (record { code = suc j; pc = 1; fuel = f; m = with_frame (with_statics sp (entry_frame (suc j) c' vals w)) m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
+            (raise k i f cs stack_overflow m) ])
+  entering-two k i f cs j c c' vals w sp dst m none none fits h e = same-move refl
+  entering-two k i f cs j c c' vals w sp dst m none (some d) fits h e = absurd (cc e)
+  entering-two k i f cs j c c' vals w sp dst m (some d) none fits h e = absurd (cc e)
+  entering-two k i f cs j c c' vals w sp dst m (some d) (some d') true h e = opened j c c' vals w sp f (cs ++ (suspend k i f m dst ∷ [])) m h refl refl
+  entering-two k i f cs j c c' vals w sp dst m (some d) (some d') false h e = same-move refl
+
+  pub landed-two : (k i f : ℕ) (cs : List Suspended) (x y : Step SControl × Machine) → AlikeStep changed x y → Parted changed (landed xs k i f cs x) (landed ys k i f cs y)
+  landed-two k i f cs x y (same-step e) = same-move (landed-same k i f cs x ∙ ap (landed ys k i f cs) e)
+  landed-two k i f cs x y (called j c c' vals w sp dst m h e e') =
+    subst (λ a. Parted changed (landed xs k i f cs a) (landed ys k i f cs y)) (sym e)
+      (subst (λ b. Parted changed (landed xs k i f cs (done (s_call (suc j) (with_statics sp (entry_frame (suc j) c vals w)) dst), m)) (landed ys k i f cs b)) (sym e')
+        (entering-two k i f cs j c c' vals w sp dst m (get_elem? xs j) (get_elem? ys j) (ltb (length cs) lim) h (heads j)))
+
+  -- A move of the code `o` under the bodies `bs`, with `f` fuel left after it.
+  abbrev of_code : List Code → State → ℕ → Option Code → Moved
+  of_code bs s f o = elim o [
+      | none ↦ raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s)
+      | some c ↦ elim (stmt_at c (State.pc s)) [
+          | none ↦ raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s)
+          | some st ↦ landed bs (State.code s) (State.pc s) f (State.callers s) (s_step (some bs) c (State.pc s) st (State.m s))
+        ]
+    ]
+
+  stmt-two : (s : State) (f : ℕ) (c : Code) (o : Option XStmt)
+    → Parted changed
+        (elim o [ | none ↦ raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s)
+          | some st ↦ landed xs (State.code s) (State.pc s) f (State.callers s) (s_step (some xs) c (State.pc s) st (State.m s)) ])
+        (elim o [ | none ↦ raise (State.code s) (State.pc s) f (State.callers s) unsupported (State.m s)
+          | some st ↦ landed ys (State.code s) (State.pc s) f (State.callers s) (s_step (some ys) c (State.pc s) st (State.m s)) ])
+  stmt-two s f c none = same-move refl
+  stmt-two s f c (some st) = landed-two (State.code s) (State.pc s) f (State.callers s) _ _ (updated-s_step changed xs ys heads kept c (State.pc s) st (State.m s))
+
+  code-two : (s : State) (f : ℕ) (o : Option Code) → Parted changed (of_code xs s f o) (of_code ys s f o)
+  code-two s f none = same-move refl
+  code-two s f (some c) = stmt-two s f c (stmt_at c (State.pc s))
+
+  -- **One move.** From a state that runs no changed body, the two versions make the same move, or both open the
+  -- same changed body with the same arguments, in the same process, with the same fuel and callers.
+  pub updated-move : (s : State) → runs_changed changed (State.code s) ≡ false → Parted changed (move_plain lim ci (some xs) s) (move_plain lim ci (some ys) s)
+  updated-move s h = elim (State.fuel s) as (λ g. Parted changed
+      (elim g [ | zero ↦ stopped out_of_fuel (State.m s) | suc f ↦ of_code xs s f (code_at ci (some xs) (State.code s)) ])
+      (elim g [ | zero ↦ stopped out_of_fuel (State.m s) | suc f ↦ of_code ys s f (code_at ci (some ys) (State.code s)) ])) [
+      | zero ↦ same-move refl
+      | suc f ↦ subst (λ o. Parted changed (of_code xs s f (code_at ci (some xs) (State.code s))) (of_code ys s f o)) (code-same (State.code s) h)
+          (code-two s f (code_at ci (some xs) (State.code s)))
+    ]
+
+  -- `k` moves from `s` to `t` in the program with the bodies `bs`, events and all.
+  abbrev pub Moves : List Code → ℕ → State → State → Type 0
+  Moves bs zero s t = s ≡ t
+  Moves bs (suc k) s t = (u : State) × (move_plain lim ci (some bs) s ≡ going u) × Moves bs k u t
+
+  -- The old program runs no changed body at any of the first `k` states after `s`, nor at `s`.
+  abbrev pub Unmet : ℕ → State → Type 0
+  Unmet k s = (j : ℕ) (u : State) → j ≤ k → Moves xs j s u → runs_changed changed (State.code u) ≡ false
+
+  one-move : (s u : State) → runs_changed changed (State.code s) ≡ false → move_plain lim ci (some xs) s ≡ going u
+    → runs_changed changed (State.code u) ≡ false → move_plain lim ci (some ys) s ≡ going u
+  one-move s u h e clear = elim (updated-move s h) [
+      | same-move q ↦ sym q ∙ e
+      | opened j c c' vals w sp f cs m hj q q' ↦ absurd (cc (ap (λ v. runs_changed changed (State.code v)) (going-one (sym e ∙ q)), clear, hj))
+    ]
+
+  -- **An update that the run doesn't meet changes none of its states.**
+  pub unmet-moves : (k : ℕ) (s t : State) → Unmet k s → Moves xs k s t → Moves ys k s t
+  unmet-moves zero s t clear p = p
+  unmet-moves (suc k) s t clear (u, e, rest) =
+    (u, one-move s u (clear 0 s omega refl) e (clear 1 u omega (u, e, refl)),
+      unmet-moves k u t (λ j v le q. clear (suc j) v (omega le) (u, e, q)) rest)
+
+  -- **Nor its end**, be it an answer, an error that nothing catches, or the end of the fuel.
+  pub unmet-end : (k : ℕ) (s t : State) (r : Result) (m : Machine) → Unmet k s → Moves xs k s t → move_plain lim ci (some xs) t ≡ stopped r m
+    → Moves ys k s t × (move_plain lim ci (some ys) t ≡ stopped r m)
+  unmet-end k s t r m clear p e = (unmet-moves k s t clear p, elim (updated-move t (clear k t omega p)) [
+      | same-move q ↦ sym q ∙ e
+      | opened j c c' vals w sp f cs m' hj q q' ↦ absurd (cc (e, q))
+    ])
+
+  -- **The first meeting.** Where the old program first opens a changed body, `k` moves in, the new one has made the
+  -- same `k` moves and opens the same body alike.
+  pub first-met : (k : ℕ) (s t u : State) → Unmet k s → Moves xs k s t → move_plain lim ci (some xs) t ≡ going u
+    → Moves ys k s t × Parted changed (going u) (move_plain lim ci (some ys) t)
+  first-met k s t u clear p e = (unmet-moves k s t clear p,
+    subst (λ x. Parted changed x (move_plain lim ci (some ys) t)) e (updated-move t (clear k t omega p)))
