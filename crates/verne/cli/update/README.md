@@ -86,14 +86,17 @@ would run (`own.rt`):
 
 - **The changed method itself:** "not known", with the call.
 - **A method whose text may come to a changed one:** also "not known". This goes by the names that the text calls, without their types,
-  and so says "may" too often: `mod(5, 3)` may come to any changed `<=`. A note says what holds in Verne itself.
+  and so says "may" too often: `mod(5, 3)` may come to any changed `<=`. A note says what holds in Verne itself. Where the text calls
+  something that Verne's Base leaves out, such as the constructor of `UnitRange` behind `1:3`, `hidden.rt` has the names that it comes
+  to. That table is from Julia 1.14.0-rc2, and has to be written anew when Base's files here change much.
 - **A method that Verne's Base doesn't have,** as for `isspace('a')`: also "not known".
 - **None of these:** the answer stands.
 
-Two things aren't followed, and there the answer says nothing about Julia:
+Three things aren't followed, and there the answer says nothing about Julia:
 
 - **Printing and errors** (`println`, `string`, `error`, …): nearly all of Base can be reached from there. A note names them.
 - **Julia's own reading of the program:** Verne expands macros and carries out `import A: f` by itself, and Julia uses Base for both.
+- **Constructors of numbers, strings and arrays** inside Base's text, such as `T(x)` in a method of `convert`.
 
 It is tested, not proved, and a difference that Verne's two runs do show is always reported. The way out is to let such calls run
 Base's text in both versions.

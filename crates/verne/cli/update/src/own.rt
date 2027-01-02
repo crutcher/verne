@@ -3,6 +3,7 @@
 //! calls is never entered. A changed method behind such a call changes Julia, but not Verne. So for each such call this asks which method
 //! Base would run, and whether the changed methods can be reached from its text, by the names that it calls.
 
+use crate::hidden::{ALIASES, CALLS, FAR, WIDE};
 use base::values::{Outcome, TyRef, Value};
 use dispatch::{dispatch, Dispatched};
 use eval::builtins::{builtin_of, fn_of_op};
@@ -12,7 +13,8 @@ use eval::process::{Defs, Process};
 use ir::{Operand, Rhs, Stmt};
 use lexer::scan::same;
 use types::gstore::GNode;
-use types::Node;
+use types::builtins::TYPENAME_COUNT;
+use types::{typename_name, Node};
 use xir::{XCode, XStmt};
 
 /// What is asked of a run.
@@ -40,45 +42,97 @@ pub struct Asked {
     pub args: Option<Vec<Value>>,
 }
 
-/// The function that a method's signature is of, if it has just one name: its type's declaration.
-fn function_of(defs: &Defs, sig: &TyRef) -> Option<u32> {
-    let first = match sig {
-        TyRef::TyA(h) => match defs.store.get(*h as usize)? {
-            Node::Tuple(hs) | Node::Vararg(hs, _) => *hs.first()?,
-            _ => return None,
+/// Whose method a signature is: the name that a call of it writes.
+#[derive(Drop)]
+enum Whose {
+    Of(Vec<u8>),
+    /// A type that the signature leaves open, as in `(::Type{T})(x) where {T <: Real}`.
+    Open,
+}
+
+/// The name of a type or a function before its parameters: `UnitRange` from `UnitRange{Int64}`.
+fn head(n: &[u8]) -> Vec<u8> {
+    let n = plain(n);
+    for i in 0..n.len() {
+        if i > 0 && n[i] == b'{' {
+            return n[..i].to_vec();
+        }
+    }
+    n.to_vec()
+}
+
+fn closed(defs: &Defs, h: u32, fuel: usize) -> Whose {
+    if fuel == 0 {
+        return Whose::Open;
+    }
+    match defs.store.get(h as usize) {
+        Some(Node::Nominal(d)) => match defs.decls.get(*d as usize) {
+            Some(x) => Whose::Of(head(&x.name)),
+            None => Whose::Open,
         },
-        TyRef::TyG(g, _, _) => {
-            let mut at = *g as usize;
-            let mut left = 64;
-            loop {
-                if left == 0 {
-                    return None;
-                }
-                left -= 1;
-                match defs.g.get(at)? {
-                    GNode::All(_, _, _, body) => at = *body as usize,
-                    GNode::GTuple(hs) | GNode::GVararg(hs, _) => match defs.g.get(*hs.first()? as usize)? {
-                        GNode::Closed(h) => break *h,
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
+        Some(Node::Tuple(_) | Node::Vararg(_, _)) => Whose::Of(b"Tuple".to_vec()),
+        Some(Node::TypeOf(t) | Node::TypeEgal(t, _)) => closed(defs, *t, fuel - 1),
+        _ => Whose::Open,
+    }
+}
+
+fn open(defs: &Defs, h: u32, fuel: usize) -> Whose {
+    if fuel == 0 {
+        return Whose::Open;
+    }
+    match defs.g.get(h as usize) {
+        Some(GNode::Closed(x)) => closed(defs, *x, fuel - 1),
+        Some(GNode::App(w, _)) => {
+            let w = *w as usize;
+            if w < TYPENAME_COUNT {
+                return Whose::Of(head(&typename_name(w)));
+            }
+            match defs.names.get(w - TYPENAME_COUNT) {
+                Some(x) => Whose::Of(head(&x.name)),
+                None => Whose::Open,
             }
         }
-    };
-    match defs.store.get(first as usize)? {
-        Node::Nominal(d) => Some(*d),
-        _ => None,
+        Some(GNode::All(_, _, _, b)) => open(defs, *b, fuel - 1),
+        Some(GNode::GTypeOf(x)) => open(defs, *x, fuel - 1),
+        Some(GNode::GTuple(_) | GNode::GVararg(_, _)) => Whose::Of(b"Tuple".to_vec()),
+        _ => Whose::Open,
+    }
+}
+
+/// Whose method the signature `sig` is, from its first place.
+fn whose(defs: &Defs, sig: &TyRef) -> Whose {
+    match sig {
+        TyRef::TyA(h) => match defs.store.get(*h as usize) {
+            Some(Node::Tuple(hs) | Node::Vararg(hs, _)) => match hs.first() {
+                Some(x) => closed(defs, *x, 64),
+                None => Whose::Open,
+            },
+            _ => Whose::Open,
+        },
+        TyRef::TyG(g, _, _) => {
+            let mut at = *g;
+            for _ in 0..64 {
+                match defs.g.get(at as usize) {
+                    Some(GNode::All(_, _, _, body)) => at = *body,
+                    Some(GNode::GTuple(hs) | GNode::GVararg(hs, _)) => return match hs.first() {
+                        Some(x) => open(defs, *x, 64),
+                        None => Whose::Open,
+                    },
+                    _ => return Whose::Open,
+                }
+            }
+            Whose::Open
+        }
     }
 }
 
 /// Whether Julia has the function in C, and no text in Base.
 fn in_c(n: &[u8]) -> bool {
-    let names: [&[u8]; 33] = [
+    let names: [&[u8]; 29] = [
         b"===", b"\xe2\x89\xa1", b"typeof", b"isa", b"<:", b"getfield", b"setfield!", b"swapfield!", b"replacefield!", b"fieldtype", b"tuple",
         b"throw", b"typeassert", b"isdefined", b"isdefinedglobal", b"getglobal", b"setglobal!", b"ifelse", b"sizeof", b"kwcall", b"TypeVar",
         b"UnionAll", b"QuoteNode", b"LineNumberNode", b"declare_const", b"get_binding_type", b"_eval_using", b"_eval_import",
-        b"get_world_counter", b"vect", b"nameof", b"parentmodule", b"fullname",
+        b"get_world_counter",
     ];
     for m in &names {
         if same(m, n) {
@@ -103,8 +157,8 @@ fn handed(vs: &[Value], names: &[(Vec<u8>, usize)]) -> Option<usize> {
 
 /// Whether a function prints or makes an error. From there nearly all of Base can be reached, so these are named and not followed.
 fn speaks(n: &[u8]) -> bool {
-    let names: [&[u8]; 12] = [
-        b"print", b"println", b"string", b"show", b"repr", b"error", b"throw", b"print_to_string", b"showerror", b"print_within_stacktrace",
+    let names: [&[u8]; 13] = [
+        b"print", b"println", b"string", b"show", b"repr", b"error", b"throw", b"write", b"print_to_string", b"showerror", b"print_within_stacktrace",
         b"throw_boundserror", b"throw_inexacterror",
     ];
     for m in &names {
@@ -132,7 +186,24 @@ fn plain(n: &[u8]) -> &[u8] {
     n
 }
 
+fn add(names: &mut Vec<(Vec<u8>, usize)>, n: Vec<u8>, b: usize) {
+    if find(names, &n).is_none() {
+        names.push((n, b));
+    }
+}
+
+/// The name that `n` stands for: `<=` for `≤`.
+fn meant(n: &[u8]) -> &[u8] {
+    for (a, m) in &ALIASES {
+        if same(a, n) {
+            return m;
+        }
+    }
+    n
+}
+
 fn find(names: &[(Vec<u8>, usize)], n: &[u8]) -> Option<usize> {
+    let n = meant(n);
     for (m, b) in names {
         if same(m, n) {
             return Some(*b);
@@ -181,6 +252,65 @@ fn given(v: &Value, names: &[(Vec<u8>, usize)], fuel: usize) -> Option<usize> {
     }
 }
 
+/// Marks each body that mentions a name of `names`, and the names of these bodies' methods, until nothing is new.
+fn spread(defs: &Defs, bodies: &[XCode], owner: &[Option<Whose>], reach: &mut Vec<Option<usize>>, names: &mut Vec<(Vec<u8>, usize)>) {
+    let mut all = false;
+    let mut wide = false;
+    loop {
+        let mut more = false;
+        for (n, to) in &CALLS {
+            if find(names, n).is_none() {
+                for m in *to {
+                    if let Some(c) = find(names, m) {
+                        add(names, n.to_vec(), c);
+                        more = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for m in &FAR {
+            if !wide {
+                if let Some(c) = find(names, m) {
+                    wide = true;
+                    more = true;
+                    for n in &WIDE {
+                        add(names, n.to_vec(), c);
+                    }
+                }
+            }
+        }
+        for b in 0..bodies.len() {
+            if reach[b].is_none() {
+                reach[b] = mentions(&bodies[b], names);
+            }
+            match (reach[b], &owner[b]) {
+                (Some(c), Some(Whose::Of(n))) => if !speaks(n) && find(names, n).is_none() {
+                    names.push((n.clone(), c));
+                    more = true;
+                },
+                // Any type may be the one that it makes.
+                (Some(c), Some(Whose::Open)) => if !all {
+                    all = true;
+                    more = true;
+                    for x in &defs.decls {
+                        if !x.name.starts_with(b"typeof(") {
+                            add(names, head(&x.name), c);
+                        }
+                    }
+                    for x in &defs.names {
+                        add(names, head(&x.name), c);
+                    }
+                },
+                _ => {}
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+}
+
 /// Looks through Base as `p` has it. `watched` are the changed bodies.
 pub fn start(p: &Process, watched: &[usize]) -> Own {
     let defs = &p.store.defs;
@@ -189,7 +319,7 @@ pub fn start(p: &Process, watched: &[usize]) -> Own {
     let Some(bodies) = &p.store.bodies else {
         return Own { reach, names, defs: None, sizes: (0, 0, 0), seen: Vec::new(), sure: false, shut: Vec::new() };
     };
-    let mut owner: Vec<Option<u32>> = Vec::new();
+    let mut owner: Vec<Option<Whose>> = Vec::new();
     for _ in bodies {
         reach.push(None);
         owner.push(None);
@@ -197,30 +327,13 @@ pub fn start(p: &Process, watched: &[usize]) -> Own {
     for e in &defs.table {
         let b = e.method as usize;
         if b < owner.len() {
-            owner[b] = function_of(defs, &e.sig);
+            owner[b] = Some(whose(defs, &e.sig));
         }
     }
     for &b in watched {
         reach[b] = Some(b);
     }
-    loop {
-        let mut more = false;
-        for b in 0..bodies.len() {
-            if reach[b].is_none() {
-                reach[b] = mentions(&bodies[b], &names);
-            }
-            if let (Some(c), Some(d)) = (reach[b], owner[b]) {
-                let n = plain(&defs.decls[d as usize].name);
-                if !speaks(n) && find(&names, n).is_none() {
-                    names.push((n.to_vec(), c));
-                    more = true;
-                }
-            }
-        }
-        if !more {
-            break;
-        }
-    }
+    spread(defs, bodies, &owner, &mut reach, &mut names);
     Own { reach, names, defs: None, sizes: (0, 0, 0), seen: Vec::new(), sure: false, shut: Vec::new() }
 }
 
