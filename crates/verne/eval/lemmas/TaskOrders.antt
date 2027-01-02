@@ -1,0 +1,418 @@
+-- Any number of tasks take turns on main's machine, over one process. Which orders of their turns have to be tried so that no end
+-- is missed? The three rules of `OwnTurn.antt` and `AskTurn.antt` are in one theorem here: a task's own turns go first, turns that
+-- only ask the definitions go first, and turns on two fields, or two reads, change places.
+--   `many`              The tasks, by their names, each with how it stands (`Left`), and the process and the binding's state that
+--                       they share. A gate says when a task may go: it may look at how the others ended and at all that is shared.
+--   `no-end-missed`     Each end that any order reaches is an end of an order that was tried, for every tree of orders that is a `Walk`.
+--   `no-result-missed`  However a task ended in any order, by a value, a throw, a refusal or with its fuel gone, it ended so at an end
+--                       that the tree finds. That holds for a program too that would have stopped there.
+--   `last-apart`        A free turn, a task's last one too, changes places with a turn that defines nothing and whose gate says the
+--                       same before and after.
+--   `fields-apart`      Two turns that each read or write a field change places if the objects are two or both turns read. Two fields of
+--                       one object, one of them written, aren't covered: only comparing the states finds that they change places.
+--   `orders`            There is such a tree from every state.
+--
+-- What a program has to do so that its tree is a `Walk`. At each place it knows the state, which tasks are asleep (none at first),
+-- and whether this part of the tree is calm: that no turn tried in it changes `definitions`.
+--   1. If some task's next turn is free (`free_left`), it takes that turn and tries nothing else here. Who is asleep stays asleep.
+--      A turn of the task's own (`own`) is always free, one that only asks (`onward`) in a calm part.
+--   2. Otherwise it tries each task that may go and isn't asleep, one after another. A task that it has tried falls asleep here.
+--   3. After a turn that it tries, a sleeping task stays asleep only if its turn changes places with that one. To see it, any of
+--      these will do: the test of `last-apart`, that of `fields-apart`, or running both orders and comparing the two states. For
+--      `fields-apart` each of the two gates may look at no other cell than its own task's turn does (`Asks_cell`).
+--   4. In a calm part it compares `definitions` before and after each turn of 2. If they differ, the part isn't calm, and it is
+--      walked once more as one that isn't. What was remembered in it is dropped then, see below.
+--   5. A calm part may begin anywhere, with nobody asleep.
+--   6. Where no task may go is an end. Where some may go and all those are asleep is none: that order is covered elsewhere.
+-- It may leave out the other tasks' turns at 1, tasks asleep or behind a shut gate at 2, and any state that it has walked from
+-- before in a part of the same kind, if nobody was asleep then who isn't now (`again`). In a calm part a state counts as walked from
+-- only once its walk is finished and nothing in it changed `definitions`. A test at 3 that says no too often costs time and misses
+-- nothing. A state, at 3 and for remembering, is all of it: every task whole, with its fuel, callers and open request, the process with
+-- its events, and the binding's state. The order with the fewest switches between tasks may be one that was left out.
+--
+-- What is asked of the gates (`Opens`, `Open`): none holds a free turn back. Where a gate is shut, the task's turn does nothing. With
+-- `ends`, a task's last turn is free as well in a calm part, and then no gate may look at whether a task has ended. Without it
+-- `last-apart` does the same, place by place: there a gate may look at that, but none may hold a last turn back.
+--
+-- The answers to what the tasks ask of the world are given (`fa`), a turn is done whole before the next begins, and the tasks are
+-- there from the start. One that another task starts later, or one that waits, has to stand behind a gate at a turn that isn't free.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, cond, true, false, not, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, subst, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from Rattle.eval.specs.Process use Process, Cell, Store
+from Rattle.eval.specs.Effects use definitions
+from Rattle.eval.specs.Store use heap_of, with_heap
+from native.List use get_elem?
+from Rattle.eval.specs.EvalIr use Answers, Result
+from Rattle.eval.specs.Lemmas.OwnTurn use Task, Left, running, ended, one, over, own, own-turn, turns_left, one-less, Apart, put_cell,
+    turned, apart-kept, apart-swap, FieldTurn, writes?, OnCell, on-field, on-field-writes
+from Rattle.eval.specs.Lemmas.AskTurn use onward, is_some, ask-turn, defining
+from Rattle.eval.specs.Lemmas.AllOrders use In, Turns, Laws, Walk, EndOf, Stops, Ending, run, no-order-missed, seen-at-an-end, a-tree, rests
+
+-- Tasks with names in `C`. A task's gate looks at its name, the task, how each task ended, and all that they share.
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) {C : Type 0} (alike : (c d : C) → (c ≡ d) ⊎ (c ≢ d)) (gate : C → Task → (C → Option Result) → Process × S → Bool) (ends : Bool) where
+
+  abbrev pub Many : Type 0
+  Many = (C → Left) × (Process × S)
+
+  abbrev pub put : {A : Type 0} → C → A → (C → A) → C → A
+  put c u f d = elim (alike c d) [ | inl e ↦ u | inr n ↦ f d ]
+
+  put-off : {A : Type 0} (c d : C) (u : A) (f : C → A) → c ≢ d → put c u f d ≡ f d
+  put-off c d u f n = by_name (alike c d)
+    where
+      by_name : (o : (c ≡ d) ⊎ (c ≢ d)) → elim o [ | inl e ↦ u | inr n ↦ f d ] ≡ f d
+      by_name (inl e) = absurd (n e)
+      by_name (inr m) = refl
+
+  put-swap : {A : Type 0} (c d : C) (u v : A) (f : C → A) → c ≢ d → put c u (put d v f) ≡ put d v (put c u f)
+  put-swap c d u v f n = fun_ext (λ e. by_name e (alike c e) (alike d e))
+    where
+      by_name : (e : C) (o : (c ≡ e) ⊎ (c ≢ e)) (q : (d ≡ e) ⊎ (d ≢ e))
+          → elim o [ | inl i ↦ u | inr i ↦ elim q [ | inl j ↦ v | inr j ↦ f e ] ] ≡ elim q [ | inl j ↦ v | inr j ↦ elim o [ | inl i ↦ u | inr i ↦ f e ] ]
+      by_name e (inl i) (inl j) = absurd (n (i ∙ sym j))
+      by_name e (inl i) (inr j) = refl
+      by_name e (inr i) (inl j) = refl
+      by_name e (inr i) (inr j) = refl
+
+  abbrev pub results : (C → Left) → C → Option Result
+  results f c = over (f c)
+
+  abbrev pub may_as : C → Left → Many → Bool
+  may_as c (running t) x = gate c t (results x.0) x.1
+  may_as c (ended r fr fl) x = false
+
+  abbrev pub go_as : C → Left → Many → Many
+  go_as c (running t) x = cond (gate c t (results x.0) x.1) (put c (one fa lim t x.1).0 x.0, (one fa lim t x.1).1) x
+  go_as c (ended r fr fl) x = x
+
+  abbrev pub may_go : C → Many → Bool
+  may_go c x = may_as c (x.0 c) x
+
+  abbrev pub goes_on : C → Many → Many
+  goes_on c x = go_as c (x.0 c) x
+
+  on : (c : C) (t : Task) (u : Left) (x : Many) (w : Process × S) → x.0 c ≡ running t → gate c t (results x.0) x.1 ≡ true → one fa lim t x.1 ≡ (u, w) → goes_on c x ≡ (put c u x.0, w)
+  on c t u x w e g k = ap (λ a. go_as c a x) e ∙ ap (λ b. cond {A = Many} b (put c (one fa lim t x.1).0 x.0, (one fa lim t x.1).1) x) g
+    ∙ ap {A = Left × (Process × S)} {B = Many} (λ r. (put c r.0 x.0, r.1)) k
+
+  off : (c : C) (x : Many) → may_go c x ≡ false → goes_on c x ≡ x
+  off c x = by_left (x.0 c)
+    where
+      by_left : (a : Left) → may_as c a x ≡ false → go_as c a x ≡ x
+      by_left (running t) e = ap (λ b. cond {A = Many} b (put c (one fa lim t x.1).0 x.0, (one fa lim t x.1).1) x) e
+      by_left (ended r fr fl) e = refl
+
+  -- Task `c` goes on as `u` and leaves what is shared alone, before `d`'s turn and after it; and `d` may go after `c`'s turn if
+  -- and only if it may go before it. Then the two turns change places.
+  passes : (c d : C) (t : Task) (u : Left) (x : Many) → c ≢ d → x.0 c ≡ running t → gate c t (results x.0) x.1 ≡ true → one fa lim t x.1 ≡ (u, x.1)
+      → gate c t (results (goes_on d x).0) (goes_on d x).1 ≡ true → one fa lim t (goes_on d x).1 ≡ (u, (goes_on d x).1) → may_go d (goes_on c x) ≡ may_go d x
+      → goes_on c (goes_on d x) ≡ goes_on d (goes_on c x)
+  passes c d t u x n e g k g' k' h = by_may (may_go d x) refl
+    where
+      y : Many
+      y = (put c u x.0, x.1)
+      i : goes_on c x ≡ y
+      i = on c t u x x.1 e g k
+      later : may_go d y ≡ may_go d x
+      later = sym (ap (λ z. may_go d z) i) ∙ h
+      by_left : (a : Left) → x.0 d ≡ a → may_go d x ≡ true → goes_on c (goes_on d x) ≡ goes_on d (goes_on c x)
+      by_left (ended r fr fl) ed m = absurd (cc (sym (ap (λ a. may_as d a x) ed) ∙ m))
+      by_left (running v) ed m =
+        let v' : Left = (one fa lim v x.1).0 in
+        let w' : Process × S = (one fa lim v x.1).1 in
+        let j : goes_on d x ≡ (put d v' x.0, w') = on d v v' x w' ed (sym (ap (λ a. may_as d a x) ed) ∙ m) refl in
+        let o : y.0 d ≡ running v = put-off c d u x.0 n ∙ ed in
+        let l : goes_on d y ≡ (put d v' (put c u x.0), w') = on d v v' y w' o (sym (ap (λ a. may_as d a y) o) ∙ later ∙ m) refl in
+        on c t u (goes_on d x) (goes_on d x).1 (ap (λ z. z.0 c) j ∙ put-off d c v' x.0 (λ q. n (sym q)) ∙ e) g' k'
+          ∙ ap {A = Many} {B = Many} (λ z. (put c u z.0, z.1)) j ∙ ap {B = Many} (λ f. (f, w')) (put-swap c d u v' x.0 n) ∙ sym l ∙ sym (ap (λ z. goes_on d z) i)
+      by_may : (b : Bool) → may_go d x ≡ b → goes_on c (goes_on d x) ≡ goes_on d (goes_on c x)
+      by_may true m = by_left (x.0 d) refl m
+      by_may false m = ap (λ z. goes_on c z) (off d x m) ∙ i ∙ sym (off d y (later ∙ m)) ∙ sym (ap (λ z. goes_on d z) i)
+
+  -- ---- The turns that go first
+
+  abbrev pub free_left : Bool → Left → Process → Bool
+  free_left e (running t) p = own t || is_some (onward e lim t p)
+  free_left e (ended r fr fl) p = false
+
+  abbrev pub own_left : Left → Bool
+  own_left (running t) = own t
+  own_left (ended r fr fl) = false
+
+  abbrev pub Opens : Type 0
+  Opens = ((c : C) (t : Task) (o : C → Option Result) (w : Process × S) → free_left ends (running t) w.0 ≡ true → gate c t o w ≡ true)
+    × (ends ≡ true → (c : C) (t : Task) (o r : C → Option Result) (w : Process × S) → gate c t o w ≡ gate c t r w)
+
+  abbrev pub many : Turns C Many (Store × ℕ)
+  many = record { may = may_go; go = goes_on; shared = λ x. definitions x.1.0; free = λ c x. free_left ends (x.0 c) x.1.0; owns = λ c x. own_left (x.0 c) }
+
+  abbrev Lets : Bool → Task → Process → Type 0
+  Lets e t p = (u : Left) × ((q : Process) (s : S) → (own t ≡ true) ⊎ (definitions p ≡ definitions q) → one fa lim t (q, s) ≡ (u, (q, s))) × ((over u ≡ none) ⊎ (e ≡ true))
+
+  leaves : (e : Bool) (t : Task) (p : Process) → free_left e (running t) p ≡ true → Lets e t p
+  leaves e t p f = which (own t) (onward e lim t p) refl refl f
+    where
+      which : (b : Bool) (o : Option Left) → own t ≡ b → onward e lim t p ≡ o → (b || is_some o) ≡ true → Lets e t p
+      which true o eb eo h = let k = own-turn t eb in (running k.0, (λ q s m. k.1 S fa lim (q, s)), inl refl)
+      which false (some u) eb eo h = let k = ask-turn e lim t p u eo in
+        (u, (λ q s m. elim m [ | inl i ↦ absurd (cc (sym i ∙ eb)) | inr i ↦ k.0 S fa q s i ]), k.1)
+      which false none eb eo h = absurd (cc h)
+
+  free-after : (e : Bool) (t : Task) (p q : Process) → (own t ≡ true) ⊎ (definitions p ≡ definitions q) → free_left e (running t) p ≡ true → free_left e (running t) q ≡ true
+  free-after e t p q (inl o) f = ap (λ b. b || is_some (onward e lim t q)) o
+  free-after e t p q (inr m) f = sym (ap (λ d. own t || is_some (onward e lim t (defining d))) m) ∙ f
+
+  same-results : (c : C) (t : Task) (u : Left) (f : C → Left) → f c ≡ running t → over u ≡ none → results (put c u f) ≡ results f
+  same-results c t u f e h = fun_ext (λ d. by_name d (alike c d))
+    where
+      by_name : (d : C) (o : (c ≡ d) ⊎ (c ≢ d)) → over (elim o [ | inl i ↦ u | inr n ↦ f d ]) ≡ over (f d)
+      by_name d (inl i) = h ∙ sym (ap over e) ∙ ap (λ a. over (f a)) i
+      by_name d (inr n) = refl
+
+  same-gate : Opens → (c d : C) (t v : Task) (u : Left) (f : C → Left) (w : Process × S) → f c ≡ running t → (over u ≡ none) ⊎ (ends ≡ true)
+      → gate d v (results (put c u f)) w ≡ gate d v (results f) w
+  same-gate g c d t v u f w e (inl h) = ap (λ r. gate d v r w) (same-results c t u f e h)
+  same-gate g c d t v u f w e (inr h) = g.1 h d v (results (put c u f)) (results f) w
+
+  -- What `d` finds after `c`'s free turn: its own task as it was, and its gate.
+  same-may : Opens → (c d : C) (t : Task) (u : Left) (f : C → Left) (w : Process × S) → c ≢ d → f c ≡ running t → (over u ≡ none) ⊎ (ends ≡ true)
+      → may_go d (put c u f, w) ≡ may_go d (f, w)
+  same-may g c d t u f w n e h = ap (λ a. may_as d a (put c u f, w)) (put-off c d u f n) ∙ by_left (f d)
+    where
+      by_left : (a : Left) → may_as d a (put c u f, w) ≡ may_as d a (f, w)
+      by_left (running v) = same-gate g c d t v u f w e h
+      by_left (ended r fr fl) = refl
+
+  same-turn : Opens → (c d : C) (t : Task) (u : Left) (f : C → Left) (w : Process × S) → c ≢ d → f c ≡ running t → (over u ≡ none) ⊎ (ends ≡ true)
+      → (goes_on d (put c u f, w)).1 ≡ (goes_on d (f, w)).1
+  same-turn g c d t u f w n e h = ap (λ a. (go_as d a (put c u f, w)).1) (put-off c d u f n) ∙ by_left (f d)
+    where
+      inside : (v : Task) (b : Bool) → (cond {A = Many} b (put d (one fa lim v w).0 (put c u f), (one fa lim v w).1) (put c u f, w)).1
+          ≡ (cond {A = Many} b (put d (one fa lim v w).0 f, (one fa lim v w).1) (f, w)).1
+      inside v true = refl
+      inside v false = refl
+      by_left : (a : Left) → (go_as d a (put c u f, w)).1 ≡ (go_as d a (f, w)).1
+      by_left (running v) = ap (λ b. (cond {A = Many} b (put d (one fa lim v w).0 (put c u f), (one fa lim v w).1) (put c u f, w)).1) (same-gate g c d t v u f w e h)
+        ∙ inside v (gate d v (results f) w)
+      by_left (ended r fr fl) = refl
+
+  -- No turn but its own changes a task.
+  others-kept : (c d : C) (x : Many) → c ≢ d → (goes_on d x).0 c ≡ x.0 c
+  others-kept c d x n = by_left (x.0 d)
+    where
+      inside : (v : Task) (b : Bool) → (cond {A = Many} b (put d (one fa lim v x.1).0 x.0, (one fa lim v x.1).1) x).0 c ≡ x.0 c
+      inside v true = put-off d c (one fa lim v x.1).0 x.0 (λ i. n (sym i))
+      inside v false = refl
+      by_left : (a : Left) → (go_as d a x).0 c ≡ x.0 c
+      by_left (running v) = inside v (gate d v (results x.0) x.1)
+      by_left (ended r fr fl) = refl
+
+  -- A task whose turn is free, and what the turn leaves.
+  abbrev Freed : C → Many → Type 0
+  Freed c x = (t : Task) × (x.0 c ≡ running t) × (free_left ends (running t) x.1.0 ≡ true) × (k : Lets ends t x.1.0) × (goes_on c x ≡ (put c k.0 x.0, x.1))
+
+  freed : Opens → (c : C) (x : Many) → free_left ends (x.0 c) x.1.0 ≡ true → Freed c x
+  freed g c x = by_left (x.0 c) refl
+    where
+      by_left : (a : Left) → x.0 c ≡ a → free_left ends a x.1.0 ≡ true → Freed c x
+      by_left (running t) ec e = let k = leaves ends t x.1.0 e in (t, ec, e, k, on c t k.0 x x.1 ec (g.0 c t (results x.0) x.1 e) (k.1 x.1.0 x.1.1 (inr refl)))
+      by_left (ended r fr fl) ec e = absurd (cc e)
+
+  -- Of `c` and `d`, each may take the first of the two turns: both orders leave the same state.
+  abbrev pub Changes : Many → C → C → Type 0
+  Changes x c d = goes_on c (goes_on d x) ≡ goes_on d (goes_on c x)
+
+  pub many-laws : Opens → Laws many
+  many-laws g = record {
+      alike = alike;
+      shut = off;
+      opens = λ c x e. let k = freed g c x e in ap (λ a. may_as c a x) k.1 ∙ g.0 c k.0 (results x.0) x.1 k.2;
+      silent = λ c x e. sym (ap (λ y. definitions y.1.0) (freed g c x e).4);
+      unseen = λ c d x n e. let k = freed g c x e in
+        ap (λ y. definitions (goes_on d y).1.0) k.4 ∙ ap (λ w. definitions w.0) (same-turn g c d k.0 k.3.0 x.0 x.1 n k.1 k.3.2);
+      past = λ c d x n e o.
+        let k = freed g c x e in
+        let y : Many = goes_on d x in
+        let o' : (own k.0 ≡ true) ⊎ (definitions x.1.0 ≡ definitions y.1.0) = elim o [ | inl w ↦ inl (sym (ap own_left k.1) ∙ w) | inr m ↦ inr m ] in
+        let f = free-after ends k.0 x.1.0 y.1.0 o' k.2 in
+        let ec : y.0 c ≡ running k.0 = others-kept c d x n ∙ k.1 in
+        (passes c d k.0 k.3.0 x n k.1 (g.0 c k.0 (results x.0) x.1 k.2) (k.3.1 x.1.0 x.1.1 (inr refl)) (g.0 c k.0 (results y.0) y.1 f) (k.3.1 y.1.0 y.1.1 o')
+            (ap (may_go d) k.4 ∙ same-may g c d k.0 k.3.0 x.0 x.1 n k.1 k.3.2),
+          ap (λ a. free_left ends a y.1.0) ec ∙ f,
+          λ w. ap own_left ec ∙ sym (ap own_left k.1) ∙ w)
+    }
+
+  -- ---- Which turns change places, as the tree's `tries` asks
+
+  -- No gate holds a free turn back, a task's last turn among them.
+  abbrev pub Open : Type 0
+  Open = (c : C) (t : Task) (o : C → Option Result) (w : Process × S) → free_left true (running t) w.0 ≡ true → gate c t o w ≡ true
+
+  -- Task `c`'s turn is free, and may be its last. It changes places with `d`'s if that one defines nothing and `d`'s gate says the
+  -- same before `c`'s turn and after it. That the gate does is seen where the two turns are tried; nothing is asked of turns that
+  -- come later.
+  pub last-apart : Open → (c d : C) (x : Many) → c ≢ d → free_left true (x.0 c) x.1.0 ≡ true → definitions x.1.0 ≡ definitions (goes_on d x).1.0
+      → may_go d (goes_on c x) ≡ may_go d x → Changes x c d
+  last-apart g c d x n e m h = by_left (x.0 c) refl e
+    where
+      by_left : (a : Left) → x.0 c ≡ a → free_left true a x.1.0 ≡ true → Changes x c d
+      by_left (ended r fr fl) ec f = absurd (cc f)
+      by_left (running t) ec f =
+        let y : Many = goes_on d x in
+        let k = leaves true t x.1.0 f in
+        passes c d t k.0 x n ec (g c t (results x.0) x.1 f) (k.1 x.1.0 x.1.1 (inr refl)) (g c t (results y.0) y.1 (free-after true t x.1.0 y.1.0 (inr m) f)) (k.1 y.1.0 y.1.1 (inr m)) h
+
+  -- `c`'s gate looks at no other cell than `i`.
+  abbrev pub Asks_cell : C → Task → Process → ℕ → Type 0
+  Asks_cell c t p i = (h l : List Cell) (o : C → Option Result) (s : S) → get_elem? h i ≡ get_elem? l i → gate c t o (with_heap h p, s) ≡ gate c t o (with_heap l p, s)
+
+  put-same : (c : C) (u : Left) (f : C → Left) → f c ≡ u → put c u f ≡ f
+  put-same c u f e = fun_ext (λ d. by_name d (alike c d))
+    where
+      by_name : (d : C) (o : (c ≡ d) ⊎ (c ≢ d)) → elim o [ | inl i ↦ u | inr n ↦ f d ] ≡ f d
+      by_name d (inl i) = sym e ∙ ap f i
+      by_name d (inr n) = refl
+
+  abbrev after_cell : C → (t u : Task) → (C → Left) → Process → ℕ → Option Cell → Bool → List Cell → S → Many
+  after_cell c t u f p i w g h s = (put c (running (cond g u t)) f, (with_heap (put_cell i (cond g w none) h) p, s))
+
+  on-cell : (c : C) (t : Task) (f : C → Left) (p : Process) (i : ℕ) (o : Option Cell) (k : OnCell fa lim p i o t) (h : List Cell) (s : S) → f c ≡ running t → get_elem? h i ≡ o
+      → goes_on c (f, (with_heap h p, s)) ≡ after_cell c t k.0 f p i k.1 (gate c t (results f) (with_heap h p, s)) h s
+  on-cell c t f p i o k h s ec e =
+    ap (λ a. go_as c a (f, (with_heap h p, s))) ec
+      ∙ ap {A = Left × (Process × S)} {B = Many} (λ r. cond (gate c t (results f) (with_heap h p, s)) (put c r.0 f, r.1) (f, (with_heap h p, s))) (k.2 h s e)
+      ∙ inside (gate c t (results f) (with_heap h p, s))
+    where
+      inside : (g : Bool) → ◌≡◌ {A = Many} (cond g (put c (running k.0) f, (with_heap (put_cell i k.1 h) p, s)) (f, (with_heap h p, s))) (after_cell c t k.0 f p i k.1 g h s)
+      inside true = refl
+      inside false = ap {B = Many} (λ f. (f, (with_heap h p, s))) (sym (put-same c (running t) f ec))
+
+  -- The second turn of two, after `d`'s has written `v` or nothing.
+  then-cell : (c d : C) (a b b' : Task) (f : C → Left) (p : Process) (i r : ℕ) (o : Option Cell) (k : OnCell fa lim p i o a) (v : Option Cell) → c ≢ d → Asks_cell c a p i
+      → (h : List Cell) (s : S) → f c ≡ running a → f d ≡ running b → get_elem? (put_cell r v h) i ≡ get_elem? h i → get_elem? h i ≡ o
+      → goes_on c (put d (running b') f, (with_heap (put_cell r v h) p, s)) ≡ after_cell c a k.0 (put d (running b') f) p i k.1 (gate c a (results f) (with_heap h p, s)) (put_cell r v h) s
+  then-cell c d a b b' f p i r o k v n ga h s ec ed same e =
+    on-cell c a (put d (running b') f) p i o k (put_cell r v h) s (put-off d c (running b') f (λ j. n (sym j)) ∙ ec) (same ∙ e)
+      ∙ ap (λ g. after_cell c a k.0 (put d (running b') f) p i k.1 g (put_cell r v h) s)
+          (ap (λ q. gate c a q (with_heap (put_cell r v h) p, s)) (same-results d b (running b') f ed refl) ∙ ga (put_cell r v h) h (results f) s same)
+
+  cells-apart : (c d : C) (a b : Task) (f : C → Left) (p : Process) (i r : ℕ) (o q : Option Cell) (ka : OnCell fa lim p i o a) (kb : OnCell fa lim p r q b) → c ≢ d → Apart i r ka.1 kb.1
+      → Asks_cell c a p i → Asks_cell d b p r → (h : List Cell) (s : S) → f c ≡ running a → f d ≡ running b → get_elem? h i ≡ o → get_elem? h r ≡ q
+      → Changes (f, (with_heap h p, s)) c d
+  cells-apart c d a b f p i r o q ka kb n z ga gb h s ec ed ei er =
+    let ma : Bool = gate c a (results f) (with_heap h p, s) in
+    let mb : Bool = gate d b (results f) (with_heap h p, s) in
+    let a' : Task = cond ma ka.0 a in
+    let b' : Task = cond mb kb.0 b in
+    ap (λ y. goes_on c y) (on-cell d b f p r q kb h s ed er)
+      ∙ then-cell c d a b b' f p i r o ka (cond mb kb.1 none) n ga h s ec ed (apart-kept i r ka.1 kb.1 mb h z) ei
+      ∙ ap {B = Many} (λ f. (f, (with_heap (put_cell i (cond ma ka.1 none) (put_cell r (cond mb kb.1 none) h)) p, s))) (put-swap c d (running a') (running b') f n)
+      ∙ ap {B = Many} (λ l. (put d (running b') (put c (running a') f), (with_heap l p, s))) (apart-swap i r ka.1 kb.1 ma mb h z)
+      ∙ sym (ap (λ y. goes_on d y) (on-cell c a f p i o ka h s ec ei)
+          ∙ then-cell d c b a a' f p r i q kb (cond ma ka.1 none) (λ j. n (sym j)) gb h s ed ec (apart-kept r i kb.1 ka.1 ma h (turned i r ka.1 kb.1 z)) er)
+
+  -- Two turns that each read or write one field change places if the objects are two or both turns read.
+  pub fields-apart : (c d : C) (a b : Task) (f : C → Left) (p : Process) (s : S) (i r : ℕ) (y z : Cell) (ta : FieldTurn a p i y) (tb : FieldTurn b p r z) → c ≢ d
+      → Apart i r (writes? ta) (writes? tb) → Asks_cell c a p i → Asks_cell d b p r → f c ≡ running a → f d ≡ running b
+      → get_elem? (heap_of p) i ≡ some y → get_elem? (heap_of p) r ≡ some z → Changes (f, (p, s)) c d
+  fields-apart c d a b f p s i r y z ta tb n e ga gb ec ed ey ez =
+    let ka = on-field fa lim a p i y ta in
+    let kb = on-field fa lim b p r z tb in
+    cells-apart c d a b f p i r (some y) (some z) ka kb n (rw (on-field-writes fa lim a p i y ta, on-field-writes fa lim b p r z tb) e) ga gb (heap_of p) s ec ed ey ez
+
+  -- Such a turn defines nothing.
+  pub field-quiet : (c : C) (a : Task) (f : C → Left) (p : Process) (s : S) (i : ℕ) (y : Cell) → FieldTurn a p i y → f c ≡ running a → get_elem? (heap_of p) i ≡ some y
+      → definitions p ≡ definitions (goes_on c (f, (p, s))).1.0
+  field-quiet c a f p s i y ta ec ey = sym (ap (λ y. definitions y.1.0) (on-cell c a f p i (some y) (on-field fa lim a p i y ta) (heap_of p) s ec ey))
+
+  -- ---- No order is missed
+
+  pub no-end-missed : Opens → {k : Bool} {x : Many} (w : Walk many [] k x) (s : List C) → Stops many (run many s x) → EndOf many w (run many s x)
+  no-end-missed g w s q = no-order-missed many (many-laws g) w s q
+
+  -- With the names in a list there are finitely many tasks, and every order comes to an end.
+  mod _ (names : List C) (named : (c : C) → In c names) where
+
+    abbrev all_left : List C → (C → Left) → ℕ
+    all_left [] f = zero
+    all_left (c ∷ l) f = turns_left lim (f c) + all_left l f
+
+    fewer : (c : C) (u : Left) (f : C → Left) → turns_left lim u < turns_left lim (f c) → (l : List C)
+        → (all_left l (put c u f) ≤ all_left l f) × (In c l → all_left l (put c u f) < all_left l f)
+    fewer c u f h [] = (omega, λ i. absurd i)
+    fewer c u f h (d ∷ l) = by_name (alike c d) (fewer c u f h l)
+      where
+        by_name : (o : (c ≡ d) ⊎ (c ≢ d)) → (all_left l (put c u f) ≤ all_left l f) × (In c l → all_left l (put c u f) < all_left l f)
+            → (turns_left lim (elim o [ | inl e ↦ u | inr n ↦ f d ]) + all_left l (put c u f) ≤ turns_left lim (f d) + all_left l f)
+              × (In c (d ∷ l) → turns_left lim (elim o [ | inl e ↦ u | inr n ↦ f d ]) + all_left l (put c u f) < turns_left lim (f d) + all_left l f)
+        by_name (inl e) r = let m : turns_left lim u < turns_left lim (f d) = subst (λ a. turns_left lim u < turns_left lim (f a)) e h in let k = r.0 in
+          (omega (m, k), λ i. omega (m, k))
+        by_name (inr n) r = let k = r.0 in
+          (omega (k), λ i. elim i [ | inl e ↦ absurd (n e) | inr j ↦ let m = r.1 j in omega (m) ])
+
+    many-end : Ending many
+    many-end = record {
+        size = λ x. all_left names x.0;
+        less = less;
+        any = λ x. elim (some-may x names) [ | inl h ↦ inl (λ c. h c (named c)) | inr h ↦ inr h ]
+      }
+      where
+        less : (c : C) (x : Many) → may_go c x ≡ true → all_left names (goes_on c x).0 < all_left names x.0
+        less c x = by_left (x.0 c) refl
+          where
+            by_left : (a : Left) → x.0 c ≡ a → may_as c a x ≡ true → all_left names (go_as c a x).0 < all_left names x.0
+            by_left (ended r fr fl) ec e = absurd (cc e)
+            by_left (running t) ec e =
+              let l : turns_left lim (one fa lim t x.1).0 < turns_left lim (x.0 c) = subst (λ a. turns_left lim (one fa lim t x.1).0 < turns_left lim a) (sym ec) (one-less fa lim t x.1) in
+              subst (λ b. all_left names (cond {A = Many} b (put c (one fa lim t x.1).0 x.0, (one fa lim t x.1).1) x).0 < all_left names x.0) (sym e)
+                ((fewer c (one fa lim t x.1).0 x.0 l names).1 (named c))
+        some-may : (x : Many) (l : List C) → ((c : C) → In c l → may_go c x ≡ false) ⊎ ((c : C) × (may_go c x ≡ true))
+        some-may x [] = inl (λ c i. absurd i)
+        some-may x (d ∷ l) = by_may (may_go d x) refl (some-may x l)
+          where
+            by_may : (b : Bool) → may_go d x ≡ b → ((c : C) → In c l → may_go c x ≡ false) ⊎ ((c : C) × (may_go c x ≡ true))
+                → ((c : C) → In c (d ∷ l) → may_go c x ≡ false) ⊎ ((c : C) × (may_go c x ≡ true))
+            by_may true e r = inr (d, e)
+            by_may false e (inr h) = inr h
+            by_may false e (inl h) = inl (λ c i. elim i [ | inl j ↦ ap (λ a. may_go a x) j ∙ e | inr j ↦ h c j ])
+
+    stays-ended : (r : Result) (fr : _) (fl : _) (c d : C) (x : Many) → x.0 c ≡ ended r fr fl → (goes_on d x).0 c ≡ ended r fr fl
+    stays-ended r fr fl c d x e = elim (alike c d) [
+      | inl i ↦ subst (λ a. (goes_on a x).0 c ≡ ended r fr fl) i (ap (λ a. (go_as c a x).0 c) e ∙ e)
+      | inr n ↦ others-kept c d x n ∙ e ]
+
+    pub no-result-missed : Opens → {k : Bool} {x : Many} (w : Walk many [] k x) (s : List C) (c : C) (r : Result) (fr : _) (fl : _)
+        → (run many s x).0 c ≡ ended r fr fl → (y : Many) × EndOf many w y × (y.0 c ≡ ended r fr fl)
+    no-result-missed g w s c r fr fl e = seen-at-an-end many many-end (many-laws g) (λ y. y.0 c ≡ ended r fr fl) (λ d y h. stays-ended r fr fl c d y h) w s e
+
+    -- From every state there is a tree to walk.
+    pub orders : (x : Many) → Walk many [] false x
+    orders x = a-tree many many-end names named x
+
+-- ---- An example: two tasks that each wait until the other has ended
+
+ex_alike : (c d : Bool) → (c ≡ d) ⊎ (c ≢ d)
+ex_alike true true = inl refl
+ex_alike true false = inr (λ e. absurd (cc e))
+ex_alike false true = inr (λ e. absurd (cc e))
+ex_alike false false = inl refl
+
+abbrev ex_gate : {S : Type 0} → Bool → Task → (Bool → Option Result) → Process × S → Bool
+ex_gate c t o w = is_some (o (not c))
+
+-- Neither ever goes on. The state where they wait is an end, and the tree that is this one place finds it. That's all it shows: this
+-- gate holds back every turn, free ones too, so it isn't one that `no-end-missed` speaks of (`Opens`).
+ex_waiting : {S : Type 0} (fa : Answers S) (lim : ℕ) (a b : Task) (w : Process × S)
+    → let t = many fa lim ex_alike ex_gate false in
+      let x : Many fa lim ex_alike ex_gate false = (λ c. cond c (running a) (running b), w) in
+      (v : Walk t [] false x) × EndOf t v x
+ex_waiting fa lim a b w = (rests [] false _ (λ c e. absurd (cc (sym e ∙ shut c))), (refl, shut))
+  where
+    shut : (c : Bool) → Turns.may (many fa lim ex_alike ex_gate false) c (λ c. cond c (running a) (running b), w) ≡ false
+    shut true = refl
+    shut false = refl
