@@ -4,8 +4,8 @@ import * as t from "./terms";
 
 /** A parameter's kind: an integer of the family's type, an `Int64`, a `Bool`, a `Char`, or one value: `missing`, `Core`, `:ifelse`. */
 export type Kind = "T" | "int64" | "bool" | "chr" | Constant;
-type Constant = "missing" | "core" | "ifelse";
-const constants: Record<Constant, V> = { missing: { t: "missing" }, core: { t: "module", n: "core" }, ifelse: { t: "symbol", n: "ifelse" } };
+type Constant = "type" | "missing" | "core" | "ifelse";
+const constants: Record<Constant, V> = { type: { t: "type", ty: "T" }, missing: { t: "missing" }, core: { t: "module", n: "core" }, ifelse: { t: "symbol", n: "ifelse" } };
 export const constant = (k: Kind): k is Constant => k in constants;
 export interface Code { f: string; args: string; sp: string[]; nargs: number; va: boolean; slots: string[]; code: string[] }
 export interface Method {
@@ -48,18 +48,18 @@ for (const i of ["add", "sub", "mul", "neg", "flipsign", "ctpop", "ctlz", "cttz"
 export const valueOf = (f: string): string | undefined => builtins[f] && (builtins[f]!.includes(" ") ? `(${builtins[f]})` : builtins[f]);
 
 /** A call's law and result. One that needs the process's own store is assumed, as `field`, and proved in the prelude. */
-interface Said { law: string; res: V; need?: { field: string; type: string } }
+interface Said { law: string; res: V; need?: { field: string; type: string; at?: string } }
 type Fit = (ty: Ty, z: Z) => string;
 const shape = (vs: V[]) => vs.map(v => (v.t === "num" ? v.ty : v.t === "type" ? "type:" + v.ty : v.t)).join(" ");
 const Z_ = (v: V): Z => { if (v.t !== "num") throw new Cannot("an argument that isn't a number", v.t); return v.z; };
 const B_ = (v: V): B => { if (v.t !== "bool") throw new Cannot("an argument that isn't a Bool", v.t); return v.b; };
 
 /** The law of a built-in operator at these arguments, in the process `p`. */
-function operator(f: string, vs: V[], p: string, fit: Fit): Said | undefined {
+export function operator(f: string, vs: V[], p: string, fit: Fit): Said | undefined {
   const at = `bs w ${p}`, s = shape(vs), [x, y] = vs as [V, V];
   const order = (one: string, r: (a: Z, b: Z) => B): Said | undefined => {
     if (x?.t !== "num" || y?.t !== "num" || vs.length !== 2) return undefined;
-    const law = x.ty === y.ty ? `${one} ${at} ${x.ty}` : x.ty === "T" ? `${one}0 ${at} T` : one === "op.less" ? `op.more0 ${at} T` : undefined;
+    const law = x.ty === y.ty ? `${one} ${at} ${x.ty}` : x.ty === "T" ? `${one}0 ${at} T` : `${one === "op.less" ? "op.more0" : one + "1"} ${at} T`;
     return law ? { law: `${law} ${zA(x.z)} ${zA(y.z)} ${fit(x.ty, x.z)} ${fit(y.ty, y.z)}`, res: bool(r(x.z, y.z)) } : undefined;
   };
   const two = (law: string, r: (a: Z, b: Z) => Z): Said | undefined =>
@@ -104,6 +104,8 @@ function operator(f: string, vs: V[], p: string, fit: Fit): Said | undefined {
       const [, a, b] = vs as [V, V, V], res = choose(x.b, a, b), c = bA(x.b);
       if (a.t === "num" && b.t === "num" && a.ty === b.ty) return { law: `op.choose ${at} ${a.ty} ${c} ${zA(a.z)} ${zA(b.z)}`, res };
       if (a.t === "chr" && b.t === "chr") return { law: `op.choose_chr ${at} ${c} ${a.w} ${b.w}`, res };
+      if (a.t === "missing" && b.t === "bool") return { law: "", res, need: { field: "core_missing_or", type: `cl.Calls ${at} ${p} (literal op.choice) (bool ${c} ∷ op.missing_v ∷ bool ${bA(b.b)} ∷ []) ${vA(res)} 0 0`, at: `nm.core_missing_or ${c} ${bA(b.b)}` } };
+      if (a.t === "bool" && b.t === "missing") return { law: "", res, need: { field: "core_or_missing", type: `cl.Calls ${at} ${p} (literal op.choice) (bool ${c} ∷ bool ${bA(a.b)} ∷ op.missing_v ∷ []) ${vA(res)} 0 0`, at: `nm.core_or_missing ${c} ${bA(a.b)}` } };
       return a.t === "bool" && b.t === "bool" ? { law: `op.choose_bool ${at} ${c} ${bA(a.b)} ${bA(b.b)}`, res } : undefined;
     }
     case "getglobal": return s === "module symbol" && vA(x) === "op.core_v" && vA(y) === '(symbol (bytes "ifelse"))' ? { law: "", res: { t: "fn", n: "Core.ifelse" }, need: { field: "core_ifelse", type: `cl.Calls ${at} ${p} (literal op.getglobal_f) (op.core_v ∷ symbol (bytes "ifelse") ∷ []) op.choice 0 0` } } : undefined;
@@ -136,7 +138,7 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
   const got = (o: string): V => {
     if (o.startsWith("%")) return ssa.get(Number(o.slice(1))) ?? raise("an undefined value", o);
     if (/^_\d+$/.test(o)) return slots.get(Number(o.slice(1))) ?? raise("an undefined value", o);
-    if (o.startsWith("$")) return { t: "type", ty: /^(Int8|UInt8|Int64)$/.test(c.sp[Number(o.slice(1)) - 1] ?? "") && m.args[0] === "T" ? "T" : c.sp[Number(o.slice(1)) - 1]! };
+    if (o.startsWith("$")) return { t: "type", ty: /^(Int8|UInt8|Int64)$/.test(c.sp[Number(o.slice(1)) - 1] ?? "") && (m.args[0] === "T" || m.args[0] === "type") ? "T" : c.sp[Number(o.slice(1)) - 1]! };
     return literal(o) ?? raise("an operand", o);
   };
   const plain = () => { const l = r.steps.at(-1); if (l?.s === "go") l.n++; else r.steps.push({ s: "go", n: 1 }); };
@@ -149,20 +151,20 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
     if (f === "core._apply_iterate") raise("a splat", "f(xs...)");
     const before = P();
     let said: Said | undefined; let d = 0, e = 0;
-    if (f === "%" && shape(vs) === "T type:Int" && vs[0]!.t === "num") {
-      const z = vs[0]!.z, res = num("int64", z);
-      const q = need("cast_law", `cl.Calls bs w ${before} ${before} (literal bu.remainder) (${vA(vs[0]!)} ∷ op.ty int64 ∷ []) ${vA(res)} 1 8`, `FamilyCasts.cast T int64 ${zA(z)} ${fit("T", z)}`);
+    if (f === "%" && /^T type:(Int|T)$/.test(shape(vs)) && vs[0]!.t === "num") {
+      const z = vs[0]!.z, to: Ty = shape(vs) === "T type:T" ? "T" : "int64", res = num(to, z);
+      const q = need("cast_law", `cl.Calls bs w ${before} ${before} (literal bu.remainder) (${vA(vs[0]!)} ∷ op.ty ${to} ∷ []) ${vA(res)} 1 8`, `FamilyCasts.cast T ${to} ${zA(z)} ${fit("T", z)}`);
       said = { law: `(N.${q})`, res }; d = 1; e = 8;
     } else if (f === "typeof" && vs.length === 1 && vs[0]!.t === "num" && vs[0]!.ty === "T") {
       const q = need("typeof_law", `cl.Calls bs w ${before} ${before} (literal op.typeof_f) (${vA(vs[0]!)} ∷ []) (op.ty T) 0 0`, `nm.typeof-is T ${zA(vs[0]!.z)}`);
       said = { law: `(N.${q})`, res: { t: "type", ty: "T" } };
     } else said = operator(f, vs, before, fit);
-    if (said?.need) said = { law: `N.${need(said.need.field, said.need.type, `nm.${said.need.field}${said.res.t === "num" ? " " + zA(said.res.z) : said.res.t === "bool" ? " " + bA(said.res.b) : ""}`)}`, res: said.res };
+    if (said?.need) said = { law: `N.${need(said.need.field, said.need.type, said.need.at ?? `nm.${said.need.field}${said.res.t === "num" ? " " + zA(said.res.z) : said.res.t === "bool" ? " " + bA(said.res.b) : ""}`)}`, res: said.res };
     if (!said) {
       const l = laws.find(l => same(l.m, f, vs, m));
       if (!l) raise(builtins[f] || named ? "a built-in function without a law" : "a method without a law", `${f}(${shape(vs).replaceAll("num ", "")})`);
       const env: Env = {}; vs.forEach((v, i) => { env[params[i]!] = v; });
-      const ty = l!.m.args.includes("T") ? ((vs[l!.m.args.indexOf("T")] as { ty: Ty }).ty) : undefined;
+      const at_ty = l!.m.args.findIndex(k => k === "T" || k === "type"), ty = at_ty < 0 ? undefined : (vs[at_ty] as { ty: Ty }).ty;
       let res = vS(l!.result, env); if (ty === "int64") res = JSON.parse(JSON.stringify(vS(at64(l!.result), env))) as V;
       r.procs++; d = l!.d; e = l!.e;
       const id = idOf(f);
@@ -227,6 +229,7 @@ function same(l: Method, f: string, vs: V[], m: Method): boolean {
     if (k === "T") { if (v.t !== "num" || (ty && ty !== v.ty)) return false; ty = v.ty; }
     else if (k === "int64") { if (v.t !== "num" || v.ty !== "int64") return false; }
     else if (k === "core" || k === "ifelse") { if (v.t !== (k === "core" ? "module" : "symbol") || v.n !== k) return false; }
+    else if (k === "type") { if (v.t !== "type" || v.ty !== "T") return false; }
     else if (k !== v.t) return false;
   }
   return !l.only || (ty === "int64" ? l.only === "signed" : l.only === m.only);

@@ -190,6 +190,12 @@ export function generators(): Generator[] {
       needs: null,
     },
     {
+      gen: "tools/typescript/src/families.ts",
+      command: ["bun", "tools/typescript/src/families.ts"],
+      outputs: ["LAWS.md", "lemmas/FamilyBits.antt", "lemmas/FamilyBools.antt", "lemmas/FamilyCasts.antt", "lemmas/FamilyChars.antt", "lemmas/FamilyMissing.antt", "lemmas/FamilyNames.antt", "lemmas/FamilyOrders.antt", "lemmas/Operators.antt", "lemmas/Warm.antt"].map(f => `crates/verne/prelude_laws/${f}`),
+      needs: null,
+    },
+    {
       gen: "tools/typescript/src/rules.ts",
       command: ["bun", "tools/typescript/src/rules.ts"],
       outputs: [...ruleFiles().keys()],

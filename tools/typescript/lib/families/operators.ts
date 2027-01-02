@@ -13,8 +13,11 @@ const ops:Op[]=[
  {name:"less0",val:"bu.less",bytes:"<",args:[["x","T"],["y","int64"]],fits:true,res:"bool (ltb_ℤ x y)",wrap:"bool",proof:both("n.less64-is x y a b","n.lt-is $T int64 x y a b")},
  {name:"more0",val:"bu.less",bytes:"<",args:[["x","int64"],["y","T"]],fits:true,res:"bool (ltb_ℤ x y)",wrap:"bool",proof:both("n.less64-is x y a b","n.lt-is int64 $T x y a b")},
  {name:"most",val:"bu.at_most",bytes:"<=",args:[["x","T"],["y","T"]],fits:true,res:"bool (leb_ℤ x y)",wrap:"bool",proof:both("n.most64-is x y a b","n.le-is $T $T x y a b")},
+ {name:"most0",val:"bu.at_most",bytes:"<=",args:[["x","T"],["y","int64"]],fits:true,res:"bool (leb_ℤ x y)",wrap:"bool",proof:both("n.most64-is x y a b","n.le-is $T int64 x y a b")},
+ {name:"most1",val:"bu.at_most",bytes:"<=",args:[["x","int64"],["y","T"]],fits:true,res:"bool (leb_ℤ x y)",wrap:"bool",proof:both("n.most64-is x y a b","n.le-is int64 $T x y a b")},
  {name:"equal",val:"bu.equal",bytes:"==",args:[["x","T"],["y","T"]],fits:true,res:"bool (eqb_ℤ x y)",wrap:"bool",answers:true,proof:both("n.equal64-is x y a b","n.eq-is $T $T x y a b")},
  {name:"equal0",val:"bu.equal",bytes:"==",args:[["x","T"],["y","int64"]],fits:true,res:"bool (eqb_ℤ x y)",wrap:"bool",answers:true,proof:both("n.equal64-is x y a b","n.eq-is $T int64 x y a b")},
+ {name:"equal1",val:"bu.equal",bytes:"==",args:[["x","int64"],["y","T"]],fits:true,res:"bool (eqb_ℤ x y)",wrap:"bool",answers:true,proof:both("n.equal64-is x y a b","n.eq-is int64 $T x y a b")},
  {name:"cadd",val:`(intr "add_int")`,bytes:"Core.Intrinsics.add_int",args:[["x","T"],["y","T"]],res:"num T (x +ℤ y)",wrap:"T",proof:both("n.word-sum-is int64 x y","n.word-sum-is $T x y")},
  {name:"csub",val:`(intr "sub_int")`,bytes:"Core.Intrinsics.sub_int",args:[["x","T"],["y","T"]],res:"num T (x -ℤ y)",wrap:"T",proof:both("n.word-difference-is int64 x y","n.word-difference-is $T x y")},
  {name:"cmul",val:`(intr "mul_int")`,bytes:"Core.Intrinsics.mul_int",args:[["x","T"],["y","T"]],res:"num T (x *ℤ y)",wrap:"T",proof:both("n.word-product-is int64 x y","n.word-product-is $T x y")},
@@ -31,10 +34,10 @@ const lit=(v:string)=>v.replace(/\(intr "(\w+)"\)/,(_,n)=>`(intrinsic (bytes "${
 const by=(f:string,args:string,bytes:string,res:string,out:string)=> bytes==="ifelse" ? `bu.answered bs w p (${f}) (${args}) (bytes "${bytes}") (${res}) (λ m. dr.same) (dr.same-path dr.same)` : `bu.operator bs w p (${f}) (${args}) (bytes "${bytes}") (${res}) (λ m. dr.same) dr.same refl ${out}`;
 const val=(t:string)=>(x:[string,Ty])=>`num ${x[1]==="T"?t:"int64"} ${x[0]}`;
 export function op(o:Op):string{
-  const N=o.name[0].toUpperCase()+o.name.slice(1)+"_is"; const bs=o.args.map(a=>a[0]).join(" ");
+  const N=o.name[0]!.toUpperCase()+o.name.slice(1)+"_is"; const bs=o.args.map(a=>a[0]).join(" ");
   const fits=o.fits?o.args.map((a,i)=>["a","b","c"][i]).join(" "):""; const fitT=o.fits?o.args.map(a=>`In ${a[1]} ${a[0]} → `).join(""):"";
   const list=(t:string)=>o.args.map(val(t)).join(" ∷ ")+" ∷ []";
-  const line=(t:string,i:number)=>{const k=i?KINDS[i-1]:""; if(o.signed&&/u/.test(k)) return `    (λ e ${bs}${fits&&" "+fits}. cc_no e)`; const pf=o.proof(t,k); const res=o.res.replace(/\bT\b/g,t);
+  const line=(t:string,i:number)=>{const k=i?KINDS[i-1]!:""; if(o.signed&&/u/.test(k)) return `    (λ e ${bs}${fits&&" "+fits}. cc_no e)`; const pf=o.proof(t,k); const res=o.res.replace(/\bT\b/g,t);
     const w=o.wrap==="T"?(i?`fixed ${k} z`:"int z"):o.wrap==="bool"?"bool z":"";
     const ans=`(ap (λ z. (filled (bytes "${o.bytes}") (${list(t)}) (eq_answer (verdict z)), cl.hush p)) (${pf}) ∙ ap (λ z. (z, cl.hush p)) (answers (${list(t)}) (eqb_ℤ x y)))`;
     return `    (λ ${o.signed?"e ":""}${bs}${fits&&" "+fits}. bu.operator bs w p (literal ${lit(o.val)}) (${list(t)}) (bytes "${o.bytes}") (${res}) (λ m. dr.same) dr.same refl ${o.answers?ans:w?`(ap (λ z. (done (${w}), cl.hush p)) (${pf}))`:pf})`};

@@ -111,7 +111,7 @@ export function vA(v: V): string {
   }
 }
 
-// ---- Julia: integers as `BigInt`, `n` the type's width; the value is `z % T`
+// ---- Julia: integers as `BigInt`, `n` the type's width; the value is `wrap(T, z)`
 
 export function zJ(z: Z): string {
   switch (z.k) {
@@ -145,13 +145,15 @@ export function bJ(b: B): string {
 }
 export function vJ(v: V): string {
   switch (v.t) {
-    case "num": return `(${zJ(v.z)} % ${v.ty === "T" ? "T" : "Int64"})`;
+    case "num": return `wrap(${v.ty === "T" ? "T" : "Int64"}, ${zJ(v.z)})`;
     case "bool": return bJ(v.b);
     case "chr": return v.w;
     case "missing": return "missing";
     case "type": return v.ty;
+    case "fn": return v.n === "Core.ifelse" ? "Core's own `ifelse`" : `the function \`${v.n}\``;
     case "pick": return `(${bJ(v.c)} ? ${vJ(v.a)} : ${vJ(v.b)})`;
-    case "tuple": return `(${v.vs.map(vJ).join(", ")},)`;
+    case "tuple": return v.vs.length ? `(${v.vs.map(vJ).join(", ")},)` : "()";
+    case "fn": return v.n;
     default: throw new Error("no Julia for " + v.t);
   }
 }

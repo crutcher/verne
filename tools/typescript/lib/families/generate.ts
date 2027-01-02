@@ -4,14 +4,16 @@ import { type V, vA, vW } from "./terms";
 
 const bytesOf = (s: string) => (/^[ -~]*$/.test(s) ? `bytes "${s}"` : `(${[...s].map(c => c.charCodeAt(0)).join(" ∷ ")} ∷ [])`);
 const list = (xs: string[]) => `(${xs.concat("[]").join(" ∷ ")})`;
-const binderType: Record<Kind, string> = { T: "ℤ", int64: "ℤ", bool: "Bool", chr: "ℕ", missing: "", core: "", ifelse: "" };
-const sample: Record<Kind, string> = { T: "TWO", int64: "num int64 (pos 1)", bool: "bool true", chr: "chr 0", missing: "op.missing_v", core: "op.core_v", ifelse: '(symbol (bytes "ifelse"))' };
+const binderType: Record<Kind, string> = { T: "ℤ", int64: "ℤ", bool: "Bool", chr: "ℕ", type: "", missing: "", core: "", ifelse: "" };
+const sample: Record<Kind, string> = { T: "TWO", int64: "num int64 (pos 1)", bool: "bool true", chr: "chr 0", type: "op.ty int64", missing: "op.missing_v", core: "op.core_v", ifelse: '(symbol (bytes "ifelse"))' };
 
 /** The codes' letters for a kind: `i`, `s` and `u` are all of the family. */
 export function codeFor(codes: Code[], m: Method): Code {
-  const letters: Record<Kind, string[]> = { T: m.only === "unsigned" ? ["u"] : ["s", "i", "u"], int64: ["i"], bool: ["b"], chr: ["c"], missing: ["m"], core: ["core"], ifelse: ["sym"] };
-  for (const l of letters.T) {
-    const want = m.args.map(k => (k === "T" ? l : letters[k][0]!)).join(" ");
+  const fam = m.only === "unsigned" ? ["u"] : ["s", "i", "u"];
+  const letters: Record<Kind, string[]> = { type: ["ti"], T: m.only === "unsigned" ? ["u"] : ["s", "i", "u"], int64: ["i"], bool: ["b"], chr: ["c"], missing: ["m"], core: ["core"], ifelse: ["sym"] };
+  // A method of two numbers of any types has one code: where the mixed pair isn't in the file, that of an equal pair is tried, and the proof decides.
+  for (const l of [...fam, "same"]) {
+    const want = m.args.map(k => (l === "same" && (k === "T" || k === "int64") ? "s" : k === "T" ? l : k === "type" ? "t" + l : letters[k][0]!)).join(" ");
     const c = codes.find(c => c.f === m.f && c.args === want); if (c) return c;
   }
   throw new Cannot("no lowered code", `${m.f}(${m.args.join(", ")})`);
@@ -37,7 +39,7 @@ export function make(m: Method, codes: Code[], laws: Law[], file: string): Made 
   const c = codeFor(codes, m), r = run(m, c, laws, file);
   const nice = m.result ?? r.raw, same = JSON.stringify(nice) === JSON.stringify(r.raw);
   if (!same && !m.bridge) throw new Cannot("a nicer result without a proof", `${vW(r.raw)} for ${vW(nice)}`);
-  const family = m.args.includes("T"), names = m.args.map((_, i) => params[i]!).filter((_, i) => !constant(m.args[i]!));
+  const family = m.args.includes("T") || m.args.includes("type"), names = m.args.map((_, i) => params[i]!).filter((_, i) => !constant(m.args[i]!));
   const kinds = m.args.filter(k => !constant(k));
   for (const [i, n] of names.entries()) if (m.bridge && new RegExp(`\\b${"abc"[i]}\\b`).test(m.bridge) && !r.fits.includes(n)) r.fits.push(n);
   r.fits.sort();
@@ -49,7 +51,7 @@ export function make(m: Method, codes: Code[], laws: Law[], file: string): Made 
   };
   const uses = [family ? "T" : "", only ? "s" : "", ...names, ...hyp.map(h => h.n)].filter(Boolean).join(" ");
   const id = m.id, procs = Array.from({ length: r.procs + 1 }, (_, i) => (i ? "p" + i : "p")), q = procs.at(-1)!;
-  const sp = `(${c.sp.map(t => (family ? "some (op.ty T)" : "some op.bool_t")).concat("[]").join(" ∷ ")})`;
+  const sp = `(${c.sp.map((): string => (family ? "some (op.ty T)" : "some op.bool_t")).concat("[]").join(" ∷ ")})`;
   const args = `(${m.args.map((k, i) => vA(symbol(k, params[i]!))).concat("[]").join(" ∷ ")})`;
   const values = r.values.length ? ` (${r.values.join(" ")} : Value)` : "";
   const unused = c.slots.some(s => s.startsWith("\u00ff")); // a parameter without a name: its number in the file is read from the parsed prelude

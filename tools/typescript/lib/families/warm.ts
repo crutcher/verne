@@ -2,17 +2,18 @@
 import type { Kind, Method } from "./evaluate";
 
 const places = [10, 12, 7, 13, 8, 14, 9, 15, 11, 16]; // Int64, UInt8, Int8, ... in the prelude's type store
-const sample: Record<Kind, string> = { T: "", int64: "int 0", bool: "bool true", chr: "chr 0", missing: 'instance 229 (bytes "Missing") (tuple vnil)', core: 'module_v 2 (bytes "Core")', ifelse: 'symbol (bytes "ifelse")' };
+const sample: Record<Kind, string> = { T: "", type: "", int64: "int 0", bool: "bool true", chr: "chr 0", missing: 'instance 229 (bytes "Missing") (tuple vnil)', core: 'module_v 2 (bytes "Core")', ifelse: 'symbol (bytes "ifelse")' };
 /** `calls`: a function and its arguments' kinds. */
 export function warmText(methods: Method[]): string {
   const rows = new Map<string, Set<string>>(), kinds = new Set<Kind>();
   for (const m of methods) {
-    const shape = m.args.map(k => (k === "T" ? "t" : (kinds.add(k), `at_${k}`))).join(" ∷ ");
-    const set = rows.get(shape) ?? new Set<string>(); set.add(m.f); rows.set(shape, set);
+    const shape = m.args.map(k => (k === "T" ? "t" : k === "type" ? "own t 0 known" : (kinds.add(k), `at_${k}`))).join(" ∷ ");
+    // A method for `::Type{T}` is asked for by the type's own type first, and then by `Type{T}`.
+    for (const s of m.args.includes("type") ? [shape.replaceAll("own t", "egal t"), shape] : [shape]) { const set = rows.get(s) ?? new Set<string>(); set.add(m.f); rows.set(s, set); }
   }
   const shapes = [...rows].map(([shape, fs]) => {
     const list = `(${[...fs].map(f => `bytes "${f}"`).concat("[]").join(" ∷ ")})`;
-    return / t |^t$|^t | t$/.test(` ${shape} `) ? places.map(t => `calls (λ t. ${shape} ∷ []) ${t} ${list}`).join(" ++ ") : `calls (λ t. ${shape} ∷ []) 0 ${list}`;
+    return / t /.test(` ${shape} `) ? places.map(t => `calls (λ t. ${shape} ∷ []) ${t} ${list}`).join(" ++ ") : `calls (λ t. ${shape} ∷ []) 0 ${list}`;
   });
   const casts = places.flatMap(t => [...places.map(f => `calls (λ t. t ∷ egal ${t} 0 known ∷ []) ${f} (bytes "%" ∷ [])`), `calls (λ t. t ∷ own ${t} 0 known ∷ []) ${t} (bytes "%" ∷ [])`]).join(" ++ ");
   return `-- Written by \`families.ts\`: the prelude's process, with the types of the families' calls in its type store, as such calls leave it.
