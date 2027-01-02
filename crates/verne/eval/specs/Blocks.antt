@@ -3,6 +3,8 @@
 --
 -- - `Ty`, `value`: a register holds a word, and its type says which Julia value that is.
 -- - `Src`, `Deed`: an operation on words, whose operands are registers at the block's entry, earlier answers of the block, or constants.
+-- - `deed_ok`, `sound`: the guard. Where a deed's condition fails the block isn't run at all, and the evaluator does the statement itself.
+-- - `Law`, `Cost`: a call whose answer and turns are a theorem's, as one operation, and a price that depends on words.
 -- - `Cell`, `Place`: what each slot and each statement's value of the frame is, told by words. This is how a frame is written back.
 -- - `Line`: a statement with its names looked up. `walk` goes through lines and tells the deeds, the place after them, and the price.
 -- - `Block`, `run`: blocks in a graph, and running some of them within a budget of turns and fuel.
@@ -60,6 +62,8 @@ pub data Op : Type 0 where
   op_differ : Op
   op_both : Op
   op_either : Op
+  op_quot : Op
+  op_rem : Op
 
 pub data One : Type 0 where
   op_neg : One
@@ -80,6 +84,8 @@ number op_same = 18
 number op_differ = 19
 number op_both = 9
 number op_either = 10
+number op_quot = 4
+number op_rem = 5
 
 abbrev pub number_one : One → ℕ
 number_one op_neg = 2
@@ -99,6 +105,8 @@ makes op_mul = whole
 makes op_and = whole
 makes op_or = whole
 makes op_xor = whole
+makes op_quot = whole
+makes op_rem = whole
 makes o = truth
 
 abbrev pub takes_one : One → Ty
@@ -124,6 +132,14 @@ apply op_same a b = bit (eqb a b)
 apply op_differ a b = bit (not (eqb a b))
 apply op_both a b = bit (not (eqb a 0) && not (eqb b 0))
 apply op_either a b = bit (not (eqb a 0) || not (eqb b 0))
+apply op_quot a b = i64.quot a b
+apply op_rem a b = i64.rem a b
+
+-- Where the operator has an answer. Elsewhere it throws.
+abbrev pub allows : Op → ℕ → ℕ → Bool
+allows op_quot a b = not (i64.no_quotient a b)
+allows op_rem a b = not (eqb b 0)
+allows o a b = true
 
 abbrev pub apply_one : One → ℕ → ℕ
 apply_one op_neg a = i64.neg a
@@ -141,27 +157,59 @@ word rs ts (was i) = get_or rs i 0
 word rs ts (ans j) = get_or ts j 0
 word rs ts (con w) = w
 
+-- **What a theorem says of a method**, on the words of its arguments: where it holds, the answer, and what the body costs from its entry to
+-- its return. `deep` holds for all words that the guard lets through.
+pub record Law : Type 0 where
+  pub args : List Ty
+  pub gives : Ty
+  pub guard : List ℕ → Bool
+  pub answer : List ℕ → ℕ
+  pub turns : List ℕ → ℕ
+  pub need : List ℕ → ℕ
+  pub deep : ℕ
+
+abbrev pub law_price : Law → List ℕ → Price
+law_price L us = record { turns = Law.turns L us; used = 0; need = Law.need L us; deep = Law.deep L }
+
 pub data Deed : Type 0 where
   pair : Op → Src → Src → Deed
   solo : One → Src → Deed
+  by_law : Law → List Src → Deed
 
 abbrev pub deed_word : List ℕ → List ℕ → Deed → ℕ
 deed_word rs ts (pair o x y) = apply o (word rs ts x) (word rs ts y)
 deed_word rs ts (solo o x) = apply_one o (word rs ts x)
+deed_word rs ts (by_law L xs) = Law.answer L (map (word rs ts) xs)
+
+-- **The guard of a deed.**
+abbrev pub deed_ok : List ℕ → List ℕ → Deed → Bool
+deed_ok rs ts (pair o x y) = allows o (word rs ts x) (word rs ts y)
+deed_ok rs ts (solo o x) = true
+deed_ok rs ts (by_law L xs) = Law.guard L (map (word rs ts) xs)
 
 -- The answers of the deeds on registers `rs`, after the answers `ts`.
 abbrev pub answers : List ℕ → List ℕ → List Deed → List ℕ
 answers rs ts [] = ts
 answers rs ts (d ∷ ds) = answers rs (ts ++ (deed_word rs ts d ∷ [])) ds
 
+-- Each deed's guard holds, on the answers before it.
+abbrev pub sound : List ℕ → List ℕ → List Deed → Bool
+sound rs ts [] = true
+sound rs ts (d ∷ ds) = deed_ok rs ts d && sound rs (ts ++ (deed_word rs ts d ∷ [])) ds
+
 -- No deed asks for an answer that comes later.
 abbrev pub ready_src : ℕ → Src → Bool
 ready_src k (ans j) = ltb j k
 ready_src k s = true
 
+abbrev pub ready_srcs : ℕ → List Src → Bool
+ready_srcs k [] = true
+ready_srcs k (x ∷ xs) = ready_src k x && ready_srcs k xs
+
 abbrev pub ready_deed : ℕ → Deed → Bool
 ready_deed k (pair o x y) = ready_src k x && ready_src k y
 ready_deed k (solo o x) = ready_src k x
+ready_deed k (by_law L xs) = ready_srcs k xs
 
 abbrev pub ordered : ℕ → List Deed → Bool
 ordered k [] = true
@@ -176,6 +224,45 @@ sub gs k (con w) = con w
 abbrev pub sub_deed : List Src → ℕ → Deed → Deed
 sub_deed gs k (pair o x y) = pair o (sub gs k x) (sub gs k y)
 sub_deed gs k (solo o x) = solo o (sub gs k x)
+sub_deed gs k (by_law L xs) = by_law L (map (sub gs k) xs)
+
+-- ---- What a block costs
+
+-- A price: known beforehand, a law's on some words, one after the other, or a call with the callee's inside.
+pub data Cost : Type 0 where
+  flat : Price → Cost
+  asks : Law → List Src → Cost
+  chains : Cost → Cost → Cost
+  nests : Cost → Cost
+
+-- The price on registers `rs` and the block's answers `ts`.
+abbrev pub price_at : List ℕ → List ℕ → Cost → Price
+price_at rs ts (flat p) = p
+price_at rs ts (asks L xs) = law_price L (map (word rs ts) xs)
+price_at rs ts (chains a c) = after (price_at rs ts a) (price_at rs ts c)
+price_at rs ts (nests a) = around (price_at rs ts a)
+
+-- The same two, where what is known beforehand is added up beforehand: without laws a block's price is one number.
+abbrev pub chain : Cost → Cost → Cost
+chain (flat p) (flat q) = flat (after p q)
+chain a c = chains a c
+
+abbrev pub nest : Cost → Cost
+nest (flat p) = flat (around p)
+nest a = nests a
+
+abbrev pub sub_cost : List Src → ℕ → Cost → Cost
+sub_cost gs k (flat p) = flat p
+sub_cost gs k (asks L xs) = asks L (map (sub gs k) xs)
+sub_cost gs k (chains a c) = chains (sub_cost gs k a) (sub_cost gs k c)
+sub_cost gs k (nests a) = nests (sub_cost gs k a)
+
+-- The room over the callers. It doesn't depend on words.
+abbrev pub depth : Cost → ℕ
+depth (flat p) = Price.deep p
+depth (asks L xs) = Law.deep L
+depth (chains a c) = max (depth a) (depth c)
+depth (nests a) = 1 + depth a
 
 -- ---- A frame told by words
 
@@ -224,7 +311,7 @@ pub record Method : Type 0 where
   pub args : List Ty
   pub deeds : List Deed
   pub out : Cell
-  pub price : Price
+  pub cost : Cost
 
 -- What calling a constant of the pool does.
 pub data Act : Type 0 where
@@ -232,6 +319,7 @@ pub data Act : Type 0 where
   does_op : Op → Act
   does_one : One → Act
   does_method : Method → Act
+  does_law : Law → Act
 
 pub data From : Type 0 where
   at_slot : ℕ → From
@@ -286,6 +374,7 @@ act_of acts c = no_act
 
 abbrev pub only_method : Act → Act
 only_method (does_method M) = does_method M
+only_method (does_law L) = does_law L
 only_method a = no_act
 
 abbrev pub head_act : List Act → Place → Head → Act
@@ -305,7 +394,7 @@ settle cs a = a
 pub record Made : Type 0 where
   pub deeds : List Deed
   pub cell : Cell
-  pub price : Price
+  pub cost : Cost
 
 -- The words of arguments of these types.
 abbrev pub gather : List Ty → List Cell → Option (List Src)
@@ -316,15 +405,17 @@ gather ts cs = none
 -- The answer of a call after `k` answers.
 abbrev pub act_makes : ℕ → Act → List Cell → Option Made
 act_makes k (does_op o) cs = bind (gather (takes o ∷ takes o ∷ []) cs) (λ ss.
-  some (record { deeds = pair o (get_or ss 0 (con 0)) (get_or ss 1 (con 0)) ∷ []; cell = worded (makes o) (ans k); price = one }))
+  some (record { deeds = pair o (get_or ss 0 (con 0)) (get_or ss 1 (con 0)) ∷ []; cell = worded (makes o) (ans k); cost = flat one }))
 act_makes k (does_one o) cs = bind (gather (takes_one o ∷ []) cs) (λ ss.
-  some (record { deeds = solo o (get_or ss 0 (con 0)) ∷ []; cell = worded (makes_one o) (ans k); price = one }))
+  some (record { deeds = solo o (get_or ss 0 (con 0)) ∷ []; cell = worded (makes_one o) (ans k); cost = flat one }))
 act_makes k (does_method M) cs = bind (gather (Method.args M) cs) (λ ss. when (known (Method.out M))
-  (some (record { deeds = map (sub_deed ss k) (Method.deeds M); cell = sub_cell ss k (Method.out M); price = around (Method.price M) })))
+  (some (record { deeds = map (sub_deed ss k) (Method.deeds M); cell = sub_cell ss k (Method.out M); cost = nest (sub_cost ss k (Method.cost M)) })))
+act_makes k (does_law L) cs = bind (gather (Law.args L) cs) (λ ss.
+  some (record { deeds = by_law L ss ∷ []; cell = worded (Law.gives L) (ans k); cost = nests (asks L ss) }))
 act_makes k no_act cs = none
 
 abbrev pub job_makes : List Act → Place → ℕ → Job → Option Made
-job_makes acts P k (copies y) = when (known (look P y)) (some (record { deeds = []; cell = look P y; price = one }))
+job_makes acts P k (copies y) = when (known (look P y)) (some (record { deeds = []; cell = look P y; cost = flat one }))
 job_makes acts P k (calls h ys) = act_makes k (settle (map (look P) ys) (head_act acts P h)) (map (look P) ys)
 
 abbrev pub has_room : Aim → ℕ → Place → Bool
@@ -340,7 +431,7 @@ pub record Walked : Type 0 where
   pub deeds : List Deed
   pub place : Place
   pub next : ℕ
-  pub price : Price
+  pub cost : Cost
 
 -- A test of a constant has one way only.
 abbrev pub decided : Cell → Option ℕ
@@ -349,16 +440,16 @@ decided c = none
 
 abbrev pub step : List Act → ℕ → Place → ℕ → Line → Option Walked
 step acts i P k (fills aim job) = bind (job_makes acts P k job) (λ r. when (has_room aim i P)
-  (some (record { deeds = Made.deeds r; place = lay aim i (Made.cell r) P; next = suc i; price = Made.price r })))
-step acts i P k (goes l) = some (record { deeds = []; place = P; next = l; price = one })
-step acts i P k (tests x l) = bind (decided (look P x)) (λ w. some (record { deeds = []; place = P; next = cond (eqb w 0) l (suc i); price = one }))
+  (some (record { deeds = Made.deeds r; place = lay aim i (Made.cell r) P; next = suc i; cost = Made.cost r })))
+step acts i P k (goes l) = some (record { deeds = []; place = P; next = l; cost = flat one })
+step acts i P k (tests x l) = bind (decided (look P x)) (λ w. some (record { deeds = []; place = P; next = cond (eqb w 0) l (suc i); cost = flat one }))
 step acts i P k (backs x) = none
 
 abbrev pub walk : List Act → List (Option Line) → ℕ → ℕ → Place → ℕ → Option Walked
-walk acts ls zero i P k = some (record { deeds = []; place = P; next = i; price = free })
+walk acts ls zero i P k = some (record { deeds = []; place = P; next = i; cost = flat free })
 walk acts ls (suc n) i P k = bind (line_at ls i) (λ x. bind (step acts i P k x) (λ s.
   bind (walk acts ls n (Walked.next s) (Walked.place s) (k + length (Walked.deeds s))) (λ r.
-    some (record { deeds = Walked.deeds s ++ Walked.deeds r; place = Walked.place r; next = Walked.next r; price = after (Walked.price s) (Walked.price r) }))))
+    some (record { deeds = Walked.deeds s ++ Walked.deeds r; place = Walked.place r; next = Walked.next r; cost = chain (Walked.cost s) (Walked.cost r) }))))
 
 -- ---- A method's lines
 
@@ -376,7 +467,7 @@ entry_place tys extra n = record { slots = untouched ∷ arg_cells 0 tys ++ blan
 
 abbrev pub closes : List Ty → Walked → Line → Option Method
 closes tys r (backs y) = when (known (look (Walked.place r) y))
-  (some (record { args = tys; deeds = Walked.deeds r; out = look (Walked.place r) y; price = after (Walked.price r) one }))
+  (some (record { args = tys; deeds = Walked.deeds r; out = look (Walked.place r) y; cost = chain (Walked.cost r) (flat one) }))
 closes tys r x = none
 
 -- **The method whose body's lines are `ls`**, where `n` lines without a choice lead to its return.
@@ -403,7 +494,7 @@ pub record Block : Type 0 where
   pub count : ℕ
   pub deeds : List Deed
   pub end : End
-  pub price : Price
+  pub cost : Cost
 
 abbrev pub taken : List ℕ → List ℕ → End → Option Edge
 taken rs ts stops = none
@@ -417,12 +508,15 @@ pub record Run : Type 0 where
   pub turns : ℕ
   pub fuel : ℕ
 
--- One block, where the budget has room for it.
+-- After a block that answered `ts`, where the budget has room for its price.
+abbrev pub paid : Price → List ℕ → List ℕ → End → Run → Option Run
+paid p rs ts end r = when (leb (Price.turns p) (Run.turns r) && leb (Price.need p) (Run.fuel r))
+  (bind (taken rs ts end) (λ e. some (record { at = Edge.to e; regs = map (word rs ts) (Edge.regs e); turns = Run.turns r - Price.turns p; fuel = Run.fuel r - Price.used p })))
+
+-- **One block**, where every guard holds and the budget has room for it. Otherwise the run stays at the block's entry.
 abbrev pub advance : Block → Run → Option Run
-advance b r = when (leb (Price.turns (Block.price b)) (Run.turns r) && leb (Price.need (Block.price b)) (Run.fuel r))
-  (bind (taken (Run.regs r) (answers (Run.regs r) [] (Block.deeds b)) (Block.end b)) (λ e.
-    some (record { at = Edge.to e; regs = map (word (Run.regs r) (answers (Run.regs r) [] (Block.deeds b))) (Edge.regs e);
-      turns = Run.turns r - Price.turns (Block.price b); fuel = Run.fuel r - Price.used (Block.price b) })))
+advance b r = when (sound (Run.regs r) [] (Block.deeds b))
+  (paid (price_at (Run.regs r) (answers (Run.regs r) [] (Block.deeds b)) (Block.cost b)) (Run.regs r) (answers (Run.regs r) [] (Block.deeds b)) (Block.end b) r)
 
 abbrev pub or_stay : Option Run → Run → (Run → Run) → Run
 or_stay none r go = r
@@ -436,7 +530,7 @@ run bs (suc n) r = or_stay (bind (get_elem? bs (Run.at r)) (λ b. advance b r)) 
 -- The room that the blocks' calls need over the callers.
 abbrev pub deepest : List Block → ℕ
 deepest [] = 0
-deepest (b ∷ bs) = max (Price.deep (Block.price b)) (deepest bs)
+deepest (b ∷ bs) = max (depth (Block.cost b)) (deepest bs)
 
 -- ---- The maker
 
@@ -488,13 +582,13 @@ abbrev pub forked : List Sketch → Sketch → Walked → Edge → Edge → Line
 forked sks b r e1 e2 (tests y t) = bind (truth_of (look (Walked.place r) y)) (λ s.
   when (lands (get_elem? sks (Edge.to e1)) (length (Walked.deeds r)) (Edge.regs e1) (suc (Walked.next r)) (Walked.place r)
       && lands (get_elem? sks (Edge.to e2)) (length (Walked.deeds r)) (Edge.regs e2) t (Walked.place r))
-    (some (record { pc = Sketch.pc b; place = Sketch.place b; count = Sketch.count b; deeds = Walked.deeds r; end = forks s e1 e2; price = after (Walked.price r) one })))
+    (some (record { pc = Sketch.pc b; place = Sketch.place b; count = Sketch.count b; deeds = Walked.deeds r; end = forks s e1 e2; cost = chain (Walked.cost r) (flat one) })))
 forked sks b r e1 e2 x = none
 
 abbrev pub shut_as : List (Option Line) → List Sketch → Sketch → Walked → Shut → Option Block
 shut_as ls sks b r halts = none
 shut_as ls sks b r (jumps e) = when (lands (get_elem? sks (Edge.to e)) (length (Walked.deeds r)) (Edge.regs e) (Walked.next r) (Walked.place r))
-  (some (record { pc = Sketch.pc b; place = Sketch.place b; count = Sketch.count b; deeds = Walked.deeds r; end = leads e; price = Walked.price r }))
+  (some (record { pc = Sketch.pc b; place = Sketch.place b; count = Sketch.count b; deeds = Walked.deeds r; end = leads e; cost = Walked.cost r }))
 shut_as ls sks b r (splits e1 e2) = bind (line_at ls (Walked.next r)) (forked sks b r e1 e2)
 
 abbrev pub walked_block : List Act → List (Option Line) → List Sketch → Sketch → Option Block
@@ -502,7 +596,7 @@ walked_block acts ls sks b = when (early (Place.slots (Sketch.place b)) && early
   (bind (walk acts ls (Sketch.count b) (Sketch.pc b) (Sketch.place b) 0) (λ r. when (ordered 0 (Walked.deeds r)) (shut_as ls sks b r (Sketch.shut b))))
 
 abbrev pub block_as : List Act → List (Option Line) → List Sketch → Sketch → Shut → Option Block
-block_as acts ls sks b halts = some (record { pc = Sketch.pc b; place = Sketch.place b; count = 0; deeds = []; end = stops; price = free })
+block_as acts ls sks b halts = some (record { pc = Sketch.pc b; place = Sketch.place b; count = 0; deeds = []; end = stops; cost = flat free })
 block_as acts ls sks b (jumps e) = walked_block acts ls sks b
 block_as acts ls sks b (splits e1 e2) = walked_block acts ls sks b
 
@@ -572,7 +666,7 @@ op_named [] n = none
 op_named (o ∷ os) n = cond (same_bytes n (canon (number o))) (some (means o)) (op_named os n)
 
 abbrev pub every_op : List Op
-every_op = op_add ∷ op_sub ∷ op_mul ∷ op_and ∷ op_or ∷ op_xor ∷ op_less ∷ op_upto ∷ op_equal ∷ op_same ∷ op_differ ∷ []
+every_op = op_add ∷ op_sub ∷ op_mul ∷ op_and ∷ op_or ∷ op_xor ∷ op_less ∷ op_upto ∷ op_equal ∷ op_same ∷ op_differ ∷ op_quot ∷ op_rem ∷ []
 
 abbrev pub one_named : List One → List ℕ → Option Head
 one_named [] n = none
@@ -713,15 +807,30 @@ joined es i P gs (some n) = (record { to = n; regs = gs }, es)
 abbrev pub edge_to : List Entry → ℕ → Place → Edge × List Entry
 edge_to es i P = joined es i ((settled P).0) ((settled P).1) (entry_at es i ((settled P).0) 0)
 
--- How many lines go one after the other from statement `i`, inside the loop's statements `lo` to `hi`.
+-- A deed whose guard may fail. A constant divisor other than 0 and -1 never throws.
+abbrev pub calm : Op → Src → Bool
+calm op_quot (con w) = not (eqb w 0) && not (eqb w (i64.W - 1))
+calm op_quot y = false
+calm op_rem (con w) = not (eqb w 0)
+calm op_rem y = false
+calm o y = true
+
+abbrev pub risky : List Deed → Bool
+risky [] = false
+risky (pair o x y ∷ ds) = not (calm o y) || risky ds
+risky (solo o x ∷ ds) = risky ds
+risky (by_law L xs ∷ ds) = true
+
+-- How many lines go one after the other from statement `i`, inside the loop's statements `lo` to `hi`. A statement whose guard may fail comes
+-- first in its block (`fresh`), so that a run that stops at a guard stops right before the statement.
 abbrev pub counted : Option ℕ → ℕ
 counted none = 0
 counted (some n) = n
 
-abbrev pub reach : List Act → List (Option Line) → ℕ → ℕ → ℕ → ℕ → Place → ℕ → ℕ
-reach acts ls lo hi zero i P k = 0
-reach acts ls lo hi (suc n) i P k = counted (when (leb lo i && leb i hi) (bind (line_at ls i) (λ x. bind (step acts i P k x) (λ s.
-  some (suc (reach acts ls lo hi n (Walked.next s) (Walked.place s) (k + length (Walked.deeds s))))))))
+abbrev pub reach : List Act → List (Option Line) → ℕ → ℕ → Bool → ℕ → ℕ → Place → ℕ → ℕ
+reach acts ls lo hi fresh zero i P k = 0
+reach acts ls lo hi fresh (suc n) i P k = counted (when (leb lo i && leb i hi) (bind (line_at ls i) (λ x. bind (step acts i P k x) (λ s.
+  when (fresh || not (risky (Walked.deeds s))) (some (suc (reach acts ls lo hi false n (Walked.next s) (Walked.place s) (k + length (Walked.deeds s)))))))))
 
 abbrev pub drawn_jump : Entry → ℕ → List Entry → Edge × List Entry → Sketch × List Entry
 drawn_jump e zero es q = (record { pc = Entry.pc e; place = Entry.place e; count = 0; shut = halts }, es)
@@ -744,8 +853,8 @@ drawn_walk ls lo hi e n es none = (record { pc = Entry.pc e; place = Entry.place
 drawn_walk ls lo hi e n es (some r) = drawn_end e n es r (when (leb lo (Walked.next r) && leb (Walked.next r) hi) (forks_at (Walked.place r) (line_at ls (Walked.next r))))
 
 abbrev pub drawn : List Act → List (Option Line) → ℕ → ℕ → List Entry → Entry → Sketch × List Entry
-drawn acts ls lo hi es e = drawn_walk ls lo hi e (reach acts ls lo hi (suc (hi - lo)) (Entry.pc e) (Entry.place e) 0) es
-  (walk acts ls (reach acts ls lo hi (suc (hi - lo)) (Entry.pc e) (Entry.place e) 0) (Entry.pc e) (Entry.place e) 0)
+drawn acts ls lo hi es e = drawn_walk ls lo hi e (reach acts ls lo hi true (suc (hi - lo)) (Entry.pc e) (Entry.place e) 0) es
+  (walk acts ls (reach acts ls lo hi true (suc (hi - lo)) (Entry.pc e) (Entry.place e) 0) (Entry.pc e) (Entry.place e) 0)
 
 abbrev pub left_over : Entry → Sketch
 left_over e = record { pc = Entry.pc e; place = Entry.place e; count = 0; shut = halts }
