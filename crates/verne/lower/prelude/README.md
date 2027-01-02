@@ -31,17 +31,24 @@ computed at build time (`isunix() = true`). `prelude.ts --check` asks the refere
 is the reference's, recorded, not written by hand. Such a block goes away when Verne runs rc1's loop.
 `osinfo.jl`'s ten predicates of no arguments are the only ones (#3152's decision comment).
 
-**Whole files (#4424).** `files/*.jl` hold what goes in of whole files of Base, in the order in which Base loads
-them (`tools/typescript/src/base_files.ts`, whose `FILES` names them). The tool gives each top-level statement to
+**Whole files (#4424).** `files.jl` holds what goes in of whole files of Base, in the order in which Base loads
+them: a line `#@@ 001_essentials.jl` opens each piece of at most 10,000 bytes, and nothing else tells them apart
+(`tools/typescript/src/base_files.ts`, whose `FILES` names them). The tool gives each top-level statement to
 Verne after the small prelude and the statements before it. What runs goes in, its text unchanged; what Verne
-refuses is left out, that statement alone, and `--list FILE` writes its reason. Don't edit these files: change
-`FILES` or what Verne takes, then run `base_files.ts --write`, this generator, `tools/julia/prelude_methods.jl` and
-`tools/julia/apart_names.jl`.
+refuses is left out, that statement alone, and `--list FILE` writes its reason. Don't edit `files.jl`, and don't merge
+it by hand: change `FILES` or what Verne takes, then run `bun tools/typescript/src/renew.ts --grow`, which writes it
+again and then everything that is made from it.
 
 **Blocks that a loop makes (#4424).** Verne has no `@eval` yet. So a definition that one of Base's `@eval`
 statements makes stands under a pin `#@ base/FILE.jl:A-B made L` (`made L in Math` for one of `Base.Math`): A to B are
 the statement's lines, L the line where Julia puts the method. The text is what the reference makes of the
 statement (`tools/julia/base_loops.jl`), and `--check` asks the reference again.
+
+**Equal blocks (#4424).** The machine holds some of what Base's lines define as a value of its own. Running those
+lines would make a second one that isn't the first: `struct Colon` and `const (:) = Colon()` gave a `Colon()` that
+wasn't the program's `:`. Such lines stand under an `equal` pin, `#@ base/essentials.jl:1169-1172 equal`, as equations:
+`const Colon = typeof(:)` and `Colon() = (:)`. `--check` asks the reference Julia that the two sides of each are `===` in
+Base. `EQUAL` in `base_files.ts` lists them.
 
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
@@ -54,7 +61,7 @@ statement (`tools/julia/base_loops.jl`), and `--check` asks the reference again.
   A constant that a spec names may not exceed 10,000 bytes (#2988), so the generator refuses a file past
   that: split it into pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one
   file's pins must name one rc1 file;
-  `generated.ts --check` fails while it is stale.
+  `renew.ts --check` fails while it is stale.
 
 **How it runs.** `lower::base_source::base_process` (#2748) parses the files one by one, with positions
 relative to the joined source. It assembles the statements and runs them with `lower::base_source::run_prelude`
@@ -106,7 +113,7 @@ below also checks its kernel inputs against their pins (#1541).
 | `<(x, y)`, `<=(x, y)` | `base/operators.jl:402`, `:452` | a comparison on the program's own values (#2082): Base's generic chain, `<` is `isless`, `<=` is `(x < y) \| (x == y)`, and `>`, `>=` (the row above) call them, so a comparison reaches the methods the program gives `<` or `isless` (`run/base_methods_chain.jl`). `<` and `<=` are still builtins, so these run only where rc1 picks them, every argument of the program's types under `Any` (`EvalIr`'s `prelude_fits`); for others (`R <: Real`, tuples) the builtin answers or refuses, and a deferral to them stands refused |
 | `==(x, y)`, `isequal(x, y)` | `base/Base_compiler.jl:321`, `base/operators.jl:181` | `==` and `isequal` on the program's own values (#2992): rc1's generic `x === y` and `(x == y)::Bool`, so `isequal` and `!=` reach a method the program gives `==`. Both are still builtins, so these run only where `prelude_fits` (every argument of the program's types under `Any`); a tuple or named tuple that holds a program's value is refused (R1517, `eq_inside`): rc1's methods of those compare the elements by `==` again. Conformance `run/base_eq_methods.jl`, `unsupported/base_eq_inside.jl` |
 | `struct Missing end`, `const missing = Missing()`, `ismissing(x) = x === missing` | `base/essentials.jl:1531`, `:1540`, `:1549` | `missing` and its type (#3194), Base's exports, so Main sees them. `print` writes it as `missing` (eval's `print_value`, by its type's name, as rc1's `show(io::IO, x::Missing)` at `base/missing.jl:5` writes it; that line isn't here, since a `show` binding of Base's would need all of rc1's methods); `new` of a program's own type named `Missing` is refused (R1519). Its methods of `+`, `-`, `!` and the rest, which `missing.jl` makes by `@eval` loops, are in `files` (#4424). Conformance `run/base_missing.jl`, `unsupported/base_missing_own.jl`, `run/base_missing_ops.jl` |
-| `==`, `isequal`, `<` and `isless` of `Missing` (three-valued `==`), but the `WeakRef` ambiguity fixes | `base/missing.jl:74-76`, `:80-88` | `missing == 1` and the rest (#3194): with a value of a type Base's source declared among the arguments, the method dispatch finds among the prelude's is rc1's (`prelude_fits`, `meets_base`), so `1 == missing` reaches `==(::Any, ::Missing)`; `<=`, `>`, `>=` and `!=` are rc1's generic ones over these. A tuple holding `missing` compared by `==` is refused (R1517, `bases_in`) until rc1's tuple `==` runs (#2992). Conformance `run/base_missing_compare.jl`, `unsupported/base_missing_inside.jl` |
+| `==`, `isequal`, `<` and `isless` of `Missing` (three-valued `==`), but the `WeakRef` ambiguity fixes | `base/missing.jl:74-76`, `:80-88` | `missing == 1` and the rest (#3194): with a value of a type Base's source declared among the arguments, the method dispatch finds among the prelude's is rc1's (`prelude_fits`, `meets_base`), so `1 == missing` reaches `==(::Any, ::Missing)`; `<=`, `>`, `>=` and `!=` are rc1's generic ones over these. A tuple holding `missing` compared by `==` goes to Base's methods too (`bases_in`), and is refused (R1584) until the prelude holds rc1's tuple `==` (#4424). Conformance `run/base_missing_compare.jl`, `unsupported/base_missing_inside.jl` |
 | `coalesce()`, `coalesce(x::Missing, y...)`, `coalesce(x::Any, y...)` | `base/missing.jl:420-422` | every `coalesce` (#3194), Base's export, all of rc1's methods. Conformance `run/base_missing_compare.jl` |
 | `isnothing(x)` | `base/some.jl:67` | an export Verne didn't hold (R2500), now Base's own binding, which Main sees: rc1's only method |
 | `module Checked`'s body: `checked_add`, `checked_sub`, `checked_mul` (with their promotion and multi-argument methods), `checked_neg`, `checked_abs`, `checked_div`, `checked_rem`, `checked_fld`, `checked_mod`, `checked_cld`, `checked_pow`, `checked_length`, `add_with_overflow`, `sub_with_overflow`, `mul_with_overflow`, the helpers `SignedInt`, `UnsignedInt`, `throw_overflowerr_negation`, `throw_overflowerr_binaryop`, `checked_power_by_squaring` | `base/checked.jl:26-33`, `:37`, `:39-40`, `:75-79`, `:92-101`, `:108-114`, `:123-149`, `:156-159`, `:168-173`, `:180-183`, `:200-215`, `:218-222`, `:232-252`, `:261`, `:270`, `:279`, `:288`, `:297`, `:306-310`, `:318` | `Base.checked_add` and kin, and `import Base: checked_add` (#2354), on the overflow-checking intrinsics `Core.Intrinsics.checked_sadd_int` and kin, eval's primitives (#2065). Conformance `run/base_checked.jl`. Bound in Base itself, not in a module `Base.Checked` (Verne holds no module of Base's): `Base.Checked` is refused. Left out: the `module`, `export` and `import` lines; `brokenSignedIntMul` and its `if` (`:54-61`), and the two `if` blocks that are false on a 64-bit machine (`:185-198`); of the two `if Int128 <: …` blocks, true there, their methods alone. Still refused where they need what Verne lacks: an overflow's `OverflowError` (`LazyString`), `checked_abs` of a signed integer (`ifelse`), `Int128`/`UInt128` products (`*%`), `checked_pow` (keywords), and a call that dispatch must choose between `checked_add(x::T, y::T) where T<:Integer` and `checked_add(x::Integer, y::Integer)` |

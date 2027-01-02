@@ -44,7 +44,7 @@ import { cratePath } from "../lib/crate_dirs.ts";
 import { ROOT } from "../lib/toolkit.ts";
 import { AUDIT, parseAudit, SCRIPT } from "./builtins_audit.ts";
 import { parse as parseTable, TABLE } from "./builtins_table.ts";
-import { blocks, sourceFiles } from "./prelude.ts";
+import { blocksIn, sources } from "./prelude.ts";
 
 export const INVENTORY = "build/inventory/base";
 export const FUNCTIONS = "build/julia_tests/functions.tsv";
@@ -102,8 +102,8 @@ export function lowers(inv: Map<string, { line: number; lowers: boolean }[]>, at
 /** The rc1 lines the prelude holds, as `file` → ranges. */
 export function preludeRanges(root: string = ROOT): Map<string, [number, number][]> {
   const out = new Map<string, [number, number][]>();
-  for (const f of sourceFiles(root)) {
-    for (const b of blocks(f, readFileSync(join(root, f), "utf8")).blocks) {
+  for (const s of sources(root)) {
+    for (const b of blocksIn(s).blocks) {
       out.set(b.rc1, [...(out.get(b.rc1) ?? []), [b.from, b.to]]);
     }
   }
