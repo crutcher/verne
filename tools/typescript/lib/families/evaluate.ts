@@ -31,8 +31,8 @@ export const symbol = (k: Kind, n: string): V =>
 
 /** One step of a proof's script, with its fact. */
 export type Step = { s: "go"; n: number } | { s: "reads"; v: string; fact: string } | { s: "says"; v: V; p: string; fact: string } | { s: "pick"; b: boolean; fact: string };
-/** What the law assumes of a process: the value of a name, or the law of a call. `at` proves it in the prelude. */
-export interface Need { field: string; type: string; at: string }
+/** What the law assumes of a process: the value of a name, or the law of a call. `at` proves it in the prelude; `of` is the name or the function called, for the table. */
+export interface Need { field: string; type: string; at: string; of: { name: string } | { call: string } }
 export interface Run { steps: Step[]; raw: V; needs: Need[]; values: string[]; d: number; e: number; N: number; procs: number; fits: string[]; tests: { b: B; is: boolean }[] }
 
 const ids: Record<string, string> = { "<": "less", "<=": "most", "==": "equal", "!": "turn", "-": "minus", "+": "plus", "*": "times", "~": "flip", "%": "rest", "&": "both", "|": "either", "!=": "unequal", ">": "greater", ">=": "at_least", "∈": "among", "∉": "outside", "∋": "holding", "∌": "lacking", "⊻": "odd", "+%": "plus_wrapped", "-%": "minus_wrapped", "*%": "times_wrapped", "/": "over", "^": "power", in: "within" };
@@ -130,10 +130,10 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
     return raise("a range to prove", t.zW(z));
   };
   const raise = (k: string, w: string): never => { throw new Cannot(k, w); };
-  const need = (field: string, type: string, at: string): string => {
+  const need = (field: string, type: string, at: string, of: Need["of"]): string => {
     const old = r.needs.find(x => x.type === type); if (old) return old.field;
     let f = field, i = 1; while (r.needs.some(x => x.field === f)) f = field + ++i;
-    r.needs.push({ field: f, type, at }); return f;
+    r.needs.push({ field: f, type, at, of }); return f;
   };
   const got = (o: string): V => {
     if (o.startsWith("%")) return ssa.get(Number(o.slice(1))) ?? raise("an undefined value", o);
@@ -153,13 +153,13 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
     let said: Said | undefined; let d = 0, e = 0;
     if (f === "%" && /^T type:(Int|T)$/.test(shape(vs)) && vs[0]!.t === "num") {
       const z = vs[0]!.z, to: Ty = shape(vs) === "T type:T" ? "T" : "int64", res = num(to, z);
-      const q = need("cast_law", `cl.Calls bs w ${before} ${before} (literal bu.remainder) (${vA(vs[0]!)} ∷ op.ty ${to} ∷ []) ${vA(res)} 1 8`, `FamilyCasts.cast T ${to} ${zA(z)} ${fit("T", z)}`);
+      const q = need("cast_law", `cl.Calls bs w ${before} ${before} (literal bu.remainder) (${vA(vs[0]!)} ∷ op.ty ${to} ∷ []) ${vA(res)} 1 8`, `FamilyCasts.cast T ${to} ${zA(z)} ${fit("T", z)}`, { call: f });
       said = { law: `(N.${q})`, res }; d = 1; e = 8;
     } else if (f === "typeof" && vs.length === 1 && vs[0]!.t === "num" && vs[0]!.ty === "T") {
-      const q = need("typeof_law", `cl.Calls bs w ${before} ${before} (literal op.typeof_f) (${vA(vs[0]!)} ∷ []) (op.ty T) 0 0`, `nm.typeof-is T ${zA(vs[0]!.z)}`);
+      const q = need("typeof_law", `cl.Calls bs w ${before} ${before} (literal op.typeof_f) (${vA(vs[0]!)} ∷ []) (op.ty T) 0 0`, `nm.typeof-is T ${zA(vs[0]!.z)}`, { call: f });
       said = { law: `(N.${q})`, res: { t: "type", ty: "T" } };
     } else said = operator(f, vs, before, fit);
-    if (said?.need) said = { law: `N.${need(said.need.field, said.need.type, said.need.at ?? `nm.${said.need.field}${said.res.t === "num" ? " " + zA(said.res.z) : said.res.t === "bool" ? " " + bA(said.res.b) : ""}`)}`, res: said.res };
+    if (said?.need) said = { law: `N.${need(said.need.field, said.need.type, said.need.at ?? `nm.${said.need.field}${said.res.t === "num" ? " " + zA(said.res.z) : said.res.t === "bool" ? " " + bA(said.res.b) : ""}`, { call: f })}`, res: said.res };
     if (!said) {
       const l = laws.find(l => same(l.m, f, vs, m));
       if (!l) raise(builtins[f] || named ? "a built-in function without a law" : "a method without a law", `${f}(${shape(vs).replaceAll("num ", "")})`);
@@ -173,7 +173,7 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
       const fits = l!.fits.map(n => { const v = vs[params.indexOf(n)]!; return v.t === "num" ? fit(v.ty, v.z) : ""; }).join(" ");
       const where = l!.file === file ? "" : l!.file + ".";
       const q = need(`${id}_law`, `cl.Calls bs w ${before} ${P()} ${callee} (${vs.map(vA).concat("[]").join(" ∷ ")}) ${vA(res)} ${d} ${e}`,
-        [`${where}${l!.m.id}`, ty ?? "", l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" "));
+        [`${where}${l!.m.id}`, ty ?? "", l!.m.only ? (ty === "int64" ? "refl" : "s") : "", args, fits].filter(Boolean).join(" "), { call: f });
       said = { law: `(N.${q})`, res };
     }
     r.d = Math.max(r.d, d); r.e = Math.max(r.e, e);
@@ -207,7 +207,7 @@ export function run(m: Method, c: Code, laws: Law[], file: string, path: boolean
     }
     if (/^\.[^ ]+$/.test(w) && rest.length === 0) {
       const f = w.slice(1), b = valueOf(f), id = idOf(f); const v = b ?? used(id);
-      const q = need(`${id}_is`, `read_in base w (bytes "${f}") (cl.hush ${P()}) ≡ ok ${v}`, `nm.${id}_at`);
+      const q = need(`${id}_is`, `read_in base w (bytes "${f}") (cl.hush ${P()}) ≡ ok ${v}`, `nm.${id}_at`, { name: f });
       r.steps.push({ s: "reads", v, fact: `N.${q}` });
       ssa.set(pc, f === "Int" || f === "Bool" ? { t: "type", ty: f } : f === "missing" ? { t: "missing" } : f === "Core" ? { t: "module", n: "core" } : { t: "fn", n: f }); pc++; continue;
     }

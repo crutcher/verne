@@ -70,12 +70,13 @@ pub greater : (T : IntType) → (x : ℤ) → (y : ℤ) → In T x → In T y �
 ```
 
 Beside it stands `greater-body`, which holds in every process that keeps the record `greater_needs`: here, that `<` is still
-Base's. [LAWS.md](LAWS.md) has a row for each law, with these conditions, and a list of the methods that the script was asked for
-and couldn't do, with the reason.
+Base's. If the body calls other methods, as `cmp` calls `isless`, the record also has their laws at these arguments. `NAME-body` is
+about the method's body once it is entered, not about the call getting to this method. [LAWS.md](LAWS.md) has a row for each law, with all that its record asks for, and a list of the methods that the script was
+asked for and couldn't do, with the reason.
 
 To add a method, add a line to `tools/typescript/lib/families/table.ts`, with the result in a form that a reader wants if the code's
 own form isn't one. Its lowered code has to be in `codes.json`, which was read from the parsed prelude once, by hand; a wrong entry
-can't give a wrong law, since `NAME-is_body` compares it with the prelude. Then ask Julia: `bun tools/typescript/src/families.ts julia > check.jl`.
+can't give a wrong law, since the field `is_body` of `NAME-enters` compares it with the prelude. Then ask Julia: `bun tools/typescript/src/families.ts julia > check.jl`.
 
 Two limits. `Warm` is written out, and that a running program gets to this process is not proved. And the script has no laws
 yet for conversions (`T(x)`, `convert`), on which `zero`, `iszero`, `iseven` and `sign` rest, for loops and floats, or for calls that
