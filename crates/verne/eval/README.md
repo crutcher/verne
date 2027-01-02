@@ -422,6 +422,7 @@ write can be caught. The event trace records the attempted write even then.
 
 | Name | Says |
 |---|---|
+| `Running.Running`, `Running.enters`; `Grown.grown-apply` | A process that has grown from Base's: what it adds to the type store, the declarations, the methods and the world. A call that Base's own tables settle enters the same body there, whatever was added, and leaves such a process again; the same for one call in any program grown from another. |
 | `machine-until`, `machine-limits` | Give the machine more room for callers and each activation up to `d` more steps. The whole answer stays equal, or the small run ends at a raised limit. Then the larger run reaches its process and binding state, so the small trace is a prefix. Requests may be pending. |
 | `recursion-limits`, `eval_ir_in_under-limits` | The same equality or prefix for the recursive evaluator with bodies. Compare the result after `out_of_calls`, the process and the binding state, not the flight. |
 | `eval_ir_in-mono`, `run_program-mono` | More fuel at the built-in depth keeps every answer except `out_of_fuel`, including an overflow. |

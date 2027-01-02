@@ -1,6 +1,7 @@
 // Tests of tools/typescript/src/families.ts: what a law says, and why a method gets none.
 import { expect, test } from "bun:test";
 import codes from "../lib/families/codes.json";
+import { cautious, changes, split } from "../lib/families/codes";
 import { type Code, type Law, Cannot } from "../lib/families/evaluate";
 import { make } from "../lib/families/generate";
 import { argumentsW, needsW } from "../lib/families/rows";
@@ -57,4 +58,14 @@ test("arguments in words", () => {
   expect(argumentsW(["T", "int64"])).toBe("an integer of any type, an `Int64`");
   expect(argumentsW(["missing", "T"])).toBe("`missing`, an integer of any type");
   expect(argumentsW(["T", "T"], "unsigned")).toBe("two unsigned integers of one type");
+});
+
+test("the printer's answer becomes entries, and what changed is named", () => {
+  const entry = (f: string, settled: boolean, code: string[]) => ({ f, args: "i i", sp: [], nargs: 3, va: false, slots: [], code, settled, builtin: false });
+  const before = [entry("cmp", true, ["ret _2"]), entry("max", false, ["ret _2"]), entry("min", true, ["ret _2"])] as Code[];
+  const answer = [entry("cmp", true, ["ret _3"]), entry("max", true, ["ret _2"]), { f: "copy", args: "c", none: "Unsupported(1582)" }].map(e => JSON.stringify(e)).join("\n") + "\n";
+  const { codes, none } = split(answer), now = cautious(before, codes);
+  expect(none).toEqual([{ call: "copy c", why: "Unsupported(1582)" }]);
+  expect(now.map(c => c.settled)).toEqual([true, false]);
+  expect(changes(before, now)).toEqual(["changed: cmp i i", "gone: min i i"]);
 });

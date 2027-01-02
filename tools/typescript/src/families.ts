@@ -1,11 +1,11 @@
 // families.ts: laws of Base's methods over all of Julia's integer types, each stated and proved by this script (#4423).
-import codes from "../lib/families/codes.json";
 import { type Code, type Kind, type Law, Cannot, idOf, valueOf } from "../lib/families/evaluate";
 import { type Made, head, join, make } from "../lib/families/generate";
 import { operatorsText } from "../lib/families/operators";
 import { files } from "../lib/families/table";
 import { warmText } from "../lib/families/warm";
 import { juliaText } from "../lib/families/julia";
+import { readCodes, stored } from "../lib/families/codes";
 import { type Failed, tableText } from "../lib/families/rows";
 import { type Placed, inFile, inProgram, joinedInProgram, programHead } from "../lib/families/programs";
 import { castsText } from "../lib/families/casts";
@@ -13,6 +13,8 @@ import { cores } from "../lib/families/terms";
 import { typesText } from "../lib/families/types";
 
 const lemmas = new URL("../../../crates/verne/prelude_laws/lemmas/", import.meta.url).pathname;
+if (process.argv[2] === "codes") { await readCodes(); process.argv.splice(2, 1); }
+const codes = await stored();
 const filter = process.argv[2] ? new RegExp(process.argv[2]) : undefined;
 const laws: Law[] = [], joined: Law[] = [], made: Made[] = [], failed: Failed[] = [], placed: Placed[] = [], unplaced: Failed[] = [];
 const texts: { name: string; text: string }[] = [], programs: { name: string; text: string }[] = [];
@@ -25,7 +27,7 @@ for (const file of files) {
   for (const m of file.methods) {
     try {
       if (m.join) { const j = join(m, laws, file.name); laws.push(j.law); joined.push(j.law); parts.push(j.text); inPrograms(m, running, () => joinedInProgram(j.law, placed)); continue; }
-      const r = make(m, codes as Code[], laws, file.name);
+      const r = make(m, codes, laws, file.name);
       laws.push(r.law); made.push(r); parts.push(r.text); inPrograms(m, running, () => inProgram(r, placed, file.name));
       for (const o of ["FamilyCasts", "FamilyTypes", ...texts.map(t => t.name)]) if (r.text.includes(o + ".")) from.add(o);
     } catch (e) {

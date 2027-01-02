@@ -57,7 +57,10 @@ needs a step for each branch: `CheckedAddBase`.
 | [`Integers`](lemmas/Integers.antt), [`Counts`](lemmas/Counts.antt) | Julia's ten integer types as one type, `IntType`: `num T x`, the value of the whole number `x` in `T`, wrapped; `In T x`, that it fits; what the machine's operations do to such values; `by_type`, a law for all ten from one for each. Counting bits. |
 | [`Operators`](lemmas/Operators.antt) | The built-in operators as laws of calls over `num T x`, `Bool` and `Char`. Written by `families.ts`, as are the next two. |
 | [`Warm`](lemmas/Warm.antt), [`FamilyNames`](lemmas/FamilyNames.antt) | The process that the families' laws are about: the prelude's, with the types of the calls' arguments in its type store; and what Base's names stand for in it. |
-| `FamilyOrders`, `FamilyBits`, `FamilyBools`, `FamilyChars`, `FamilyMissing`, `FamilyCasts`, with [`Families`](lemmas/Families.antt) | The families' laws. [LAWS.md](LAWS.md) lists them in words. |
+| `FamilyOrders`, `FamilyBits`, `FamilyBools`, `FamilyChars`, `FamilyMissing`, `FamilyZeros`, `FamilyCasts`, `FamilyTypes`, with [`Families`](lemmas/Families.antt) and [`Conversions`](lemmas/Conversions.antt) | The families' laws. [LAWS.md](LAWS.md) lists them in words. |
+| [`InPrograms`](lemmas/InPrograms.antt) | `Here`, what a law asks of a running program: it has grown from Base, the names in one list `Relies` are still Base's, its methods aren't methods of the called function, and the type store has room. Each `NAME_needs` is a projection of it. |
+| `ProgramOrders`, `ProgramBools`, `ProgramChars`, `ProgramMissing` | The families' laws again, for the calls of every program in which `Here` holds: `NAME`, and `NAME-method`, which body the call enters. |
+| [`ParsedCalls`](lemmas/ParsedCalls.antt) | A program from its text on, in which `Here` is proved and laws of the families are used: `cmp` called inside a function and at the top level, `isless` in a loop; and the machine's way from the call of `cmp` to the place after it. |
 
 ## Families of laws, written by a script
 
@@ -75,12 +78,23 @@ about the method's body once it is entered, not about the call getting to this m
 asked for and couldn't do, with the reason.
 
 To add a method, add a line to `tools/typescript/lib/families/table.ts`, with the result in a form that a reader wants if the code's
-own form isn't one. Its lowered code has to be in `codes.json`, which was read from the parsed prelude once, by hand; a wrong entry
-can't give a wrong law, since the field `is_body` of `NAME-enters` compares it with the prelude. Then ask Julia: `bun tools/typescript/src/families.ts julia > check.jl`.
+own form isn't one, and the call to `calls.txt` beside it if it isn't there. `families.ts codes` then reads from the prelude what
+every call of that list enters, writes `codes.json`, says what changed, and writes the laws: also the one thing to run after a change of
+Base's text. A wrong entry can't give a wrong law, since the field `is_body` of `NAME-enters` compares it with the prelude. Then ask Julia: `bun tools/typescript/src/families.ts julia > check.jl`.
 
-Two limits. `Warm` is written out, and that a running program gets to this process is not proved. And the script has no laws
-yet for conversions (`T(x)`, `convert`), on which `zero`, `iszero`, `iseven` and `sign` rest, for loops and floats, or for calls that
-throw: `cl.Calls` only says what a call returns.
+### In a running program
+
+`Warm` is one written-out process, and no run is proved to reach it. So the laws that a program uses are those of the files
+`Program*`. They speak of every process that `Here` describes, whatever types and methods the program has made, and the call makes the
+types that it needs. `ParsedCalls` is the example to copy: a program's text, `starts` (it has grown from Base, computed from the
+text), a `Here` where the call stands, and then the law.
+
+Four limits, each named in LAWS.md's column "In every program":
+
+- A program with a method of its own for the same function gets no law about that function.
+- A method with `where`, or one beside which another method with `where` could apply, has its law at `Warm` only.
+- So has a method that reads a type (`typeof`, `convert`, a cast to `T`): `zero`, `iszero`, `iseven` and the others of `FamilyZeros`.
+- The script has no laws for loops and floats, or for calls that throw: `cl.Calls` only says what a call returns.
 
 ## The files that the build writes
 

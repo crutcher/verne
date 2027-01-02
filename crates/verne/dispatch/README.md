@@ -155,6 +155,9 @@ pick. Each entry of the table owes one fact, and `Pick` makes a dispatch of them
 - `Overloads.kept` and `Overloads.open-kept` do it for one function: `f((q,))` keeps its method, the first of
   `f(x::Tuple{Q})` and `f(x)`, after `f(x::T) where {T <: Q}` and `f(x::T) where {T <: P}`, `P` a type name; and
   `f(x::T) where T` does after the first of them.
+- `Moved.steady` is for a call whose own type isn't in the old store yet: it gets another handle in every larger program, and the
+  pick stays. `Apart.apart-no` says from an entry alone that it is a method of another function, before any call is made. `eval`'s
+  `Running.enters` uses both for Base's functions in any program that has grown from Base.
 
 **Open:** a new method that misses the call only by the parameters of a type, as `Vector{T}` where both are vectors;
 two applicable methods of which neither is below the other, or one is open; and an old open method that applies and
