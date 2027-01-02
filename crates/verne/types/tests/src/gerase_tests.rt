@@ -1,0 +1,179 @@
+//! `GVarlen` (#2611): `varlen_g`, its substitution and printing, and `erase`, against Julia 1.14.0-rc2,
+//! each case probed by `tools/shell/julia_probe.sh`.
+
+use types::gerase::erase;
+use types::builtins::{ABSTRACTARRAY_INT64_1, INT64, UINT8};
+use types::gsettle::{normalize_g, subst_g, varlen_g, Settle};
+use types::gunion::union_g;
+use types::gstore::GNode;
+use types::templates::builtin_supers;
+use types_testing::{closed, gput, put, shown_g, wh};
+use types::{builtins, Node};
+use expect::{eq, expect_that_pure};
+use testkit::{Env, Failure, Log, Rng};
+
+/// An outcome as a pair: `(0, h)` for a handle, `(1, 0)` where Julia throws, `(2, 0)` where this stage
+/// declines.
+fn code(r: Result<u32, Settle>) -> (u32, u32) {
+    match r {
+        Ok(h) => (0, h),
+        Err(Settle::Throws) => (1, 0),
+        Err(Settle::Declined) => (2, 0),
+    }
+}
+
+fn got(r: Result<u32, Settle>) -> Result<u32, Failure> {
+    match r {
+        Ok(h) => Ok(h),
+        Err(Settle::Throws) => Err(Failure::message(b"throws")),
+        Err(Settle::Declined) => Err(Failure::message(b"declined")),
+    }
+}
+
+/// `Tuple{xs…, Vararg{t, N}}` with `N` a variable: built (`varlen_g`), printed as rc2 prints it, and
+/// erased where `N` is unbounded and the length only: a closed type where no other variable is left, else
+/// the same `where`, which then binds nothing. rc2: `(NTuple{N, Int64} where N) ==
+/// Tuple{Vararg{Int64}}`, `Tuple{Int64, Vararg{Int64, N}} where N` prints so, and `Tuple{Union{}, …}`
+/// throws.
+#[test]
+#[partial]
+fn varlen_as_julia() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let any_s = put(&mut s, Node::Any)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let u8_s = put(&mut s, Node::Nominal(UINT8))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let bottom = closed(&mut g, bottom_s)?;
+        let any = closed(&mut g, any_s)?;
+        let int = closed(&mut g, int_s)?;
+        let u8 = closed(&mut g, u8_s)?;
+        let n = gput(&mut g, GNode::Free(0))?;
+        let tv: Vec<(Vec<u8>, u32, u32)> = vec![(b"N".to_vec(), bottom, any)];
+        // NTuple{N, UInt8}, and where N.
+        let nt = got(varlen_g(&mut s, &mut g, &[], u8, n))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, nt), eq(b"NTuple{N, UInt8}".to_vec()));
+        let nt_w = wh(&mut g, b"N", bottom, any, 0, nt)?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, nt_w), eq(b"NTuple{N, UInt8} where N".to_vec()));
+        // Tuple{Int64, Vararg{Int64, N}} where N.
+        let ti = got(varlen_g(&mut s, &mut g, &[int], int, n))?;
+        let ti_w = wh(&mut g, b"N", bottom, any, 0, ti)?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, ti_w), eq(b"Tuple{Int64, Vararg{Int64, N}} where N".to_vec()));
+        // A `Union{}` element throws; a `Union{}` rest, or a length that isn't a variable, is declined.
+        expect_that_pure!(log, code(varlen_g(&mut s, &mut g, &[bottom], int, n)), eq((1u32, 0u32)));
+        expect_that_pure!(log, code(varlen_g(&mut s, &mut g, &[], bottom, n)), eq((2u32, 0u32)));
+        expect_that_pure!(log, code(varlen_g(&mut s, &mut g, &[], int, int)), eq((2u32, 0u32)));
+        // Erased: Tuple{Vararg{UInt8}} and Tuple{Int64, Vararg{Int64}}, the closed types themselves.
+        let nt_e = got(erase(&mut s, &mut g, nt_w))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, nt_e), eq(b"Tuple{Vararg{UInt8}}".to_vec()));
+        let vu_s = put(&mut s, Node::Vararg(vec![], u8_s))?;
+        let vu = closed(&mut g, vu_s)?;
+        expect_that_pure!(log, nt_e, eq(vu));
+        let ti_e = got(erase(&mut s, &mut g, ti_w))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, ti_e), eq(b"Tuple{Int64, Vararg{Int64}}".to_vec()));
+        // A type without a variable length is itself; a free one, not under its `where`, is declined.
+        expect_that_pure!(log, code(erase(&mut s, &mut g, int)), eq((0u32, int)));
+        expect_that_pure!(log, code(erase(&mut s, &mut g, nt)), eq((2u32, 0u32)));
+        // A bounded length is declined: rc2's `Tuple{Int, Int} <: (Tuple{Vararg{Int, N}} where N<:Integer)`
+        // is false, where the length-ignored model holds it.
+        let nt_b = wh(&mut g, b"N", bottom, int, 0, nt)?;
+        expect_that_pure!(log, code(erase(&mut s, &mut g, nt_b)), eq((2u32, 0u32)));
+        // N twice: `Tuple{NTuple{N, Int64}, NTuple{N, Int64}} where N` is declined.
+        let ni = got(varlen_g(&mut s, &mut g, &[], int, n))?;
+        let pair = gput(&mut g, GNode::GTuple(vec![ni, ni]))?;
+        let pair_w = wh(&mut g, b"N", bottom, any, 0, pair)?;
+        expect_that_pure!(log, code(erase(&mut s, &mut g, pair_w)), eq((2u32, 0u32)));
+        // Through a tuple: Tuple{Int64, NTuple{N, UInt8} where N}.
+        let t2 = gput(&mut g, GNode::GTuple(vec![int, nt_w]))?;
+        let t2_e = got(erase(&mut s, &mut g, t2))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, t2_e), eq(b"Tuple{Int64, Tuple{Vararg{UInt8}}}".to_vec()));
+        let t3_s = put(&mut s, Node::Tuple(vec![int_s, vu_s]))?;
+        let t3 = closed(&mut g, t3_s)?;
+        expect_that_pure!(log, t2_e, eq(t3));
+        // Through a union: Union{NTuple{N, Int64} where N, AbstractVector{Int64}}, closed again.
+        let ni_w = wh(&mut g, b"N", bottom, any, 0, ni)?;
+        let av_s = put(&mut s, Node::Nominal(ABSTRACTARRAY_INT64_1))?;
+        let av = closed(&mut g, av_s)?;
+        let u = gput(&mut g, GNode::GUnion(vec![ni_w, av]))?;
+        let u_e = got(erase(&mut s, &mut g, u))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, u_e), eq(b"Union{Tuple{Vararg{Int64}}, AbstractVector{Int64}}".to_vec()));
+        // Under another variable: (Tuple{T, Vararg{T, N}} where N) where T keeps what T says.
+        let b0 = gput(&mut g, GNode::BVar(0))?;
+        let b1 = gput(&mut g, GNode::BVar(1))?;
+        let vt = gput(&mut g, GNode::GVarlen(vec![b1], b1, b0))?;
+        let vt_n = gput(&mut g, GNode::All(b"N".to_vec(), bottom, any, vt))?;
+        let vt_t = gput(&mut g, GNode::All(b"T".to_vec(), bottom, any, vt_n))?;
+        let vt_e = got(erase(&mut s, &mut g, vt_t))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, vt_e), eq(b"Tuple{T, Vararg{T}} where {T, N}".to_vec()));
+        // N twice, once in an element: declined, since the length then says something of the values.
+        let vn = gput(&mut g, GNode::GVarlen(vec![b0], int, b0))?;
+        let vn_w = gput(&mut g, GNode::All(b"N".to_vec(), bottom, any, vn))?;
+        expect_that_pure!(log, code(erase(&mut s, &mut g, vn_w)), eq((2u32, 0u32)));
+        // As a parameter, the wrapper rule keeps `NTuple{N, UInt8} where N` (rc2: `Vector{NTuple{N, UInt8}
+        // where N}`), and `Tuple{Int64, Vararg{Int64, N}} where N`; `Tuple{Vararg{Any, N}} where N` is
+        // `Tuple`'s other spelling (rc2: `Vector{Tuple}`), declined here.
+        let mut dm = builtins();
+        let supers = builtin_supers(&mut g);
+        expect_that_pure!(log, code(normalize_g(8, &mut s, &mut dm, &mut g, &supers, &[], nt_w)), eq((0u32, nt_w)));
+        expect_that_pure!(log, code(normalize_g(8, &mut s, &mut dm, &mut g, &supers, &[], ti_w)), eq((0u32, ti_w)));
+        let na = got(varlen_g(&mut s, &mut g, &[], any, n))?;
+        let na_w = wh(&mut g, b"N", bottom, any, 0, na)?;
+        expect_that_pure!(log, code(normalize_g(8, &mut s, &mut dm, &mut g, &supers, &[], na_w)), eq((2u32, 0u32)));
+        // In a union, the drop pass compares the member as `Tuple{Vararg{Int64}}` (rc2: `Union{Tuple{Int64,
+        // Int64}, NTuple{N, Int64} where N}` is `NTuple{N, Int64} where N`), and keeps `Int64` beside it.
+        let ii_s = put(&mut s, Node::Tuple(vec![int_s, int_s]))?;
+        let ii = closed(&mut g, ii_s)?;
+        expect_that_pure!(log, union_g(&mut s, &ds, &mut g, &[], &[ii, ni_w]), eq(Some(ni_w)));
+        let ui = match union_g(&mut s, &ds, &mut g, &[], &[int, ni_w]) {
+            Some(h) => h,
+            None => return Err(Failure::message(b"union gave up")),
+        };
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, ui), eq(b"Union{Int64, NTuple{N, Int64} where N}".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+/// `NTuple`'s wrapper, `Tuple{Vararg{T, N}} where {N, T}`, applied as `jl_instantiate_unionall` applies
+/// it (`subst_g`): `NTuple{N, UInt8}` with `N` a variable is a variable length again.
+#[test]
+#[partial]
+fn ntuple_applies() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let any_s = put(&mut s, Node::Any)?;
+        let u8_s = put(&mut s, Node::Nominal(UINT8))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let supers = builtin_supers(&mut g);
+        let bottom = closed(&mut g, bottom_s)?;
+        let any = closed(&mut g, any_s)?;
+        let u8 = closed(&mut g, u8_s)?;
+        let b0 = gput(&mut g, GNode::BVar(0))?;
+        let b1 = gput(&mut g, GNode::BVar(1))?;
+        let body = gput(&mut g, GNode::GVarlen(vec![], b0, b1))?;
+        let inner = gput(&mut g, GNode::All(b"T".to_vec(), bottom, any, body))?;
+        let n = gput(&mut g, GNode::Free(0))?;
+        let tv: Vec<(Vec<u8>, u32, u32)> = vec![(b"N".to_vec(), bottom, any)];
+        // NTuple{N}: `Tuple{Vararg{T, N}} where T`; then {UInt8}: NTuple{N, UInt8}.
+        let r = got(subst_g(8, &mut s, &mut ds, &mut g, &supers, &tv, n, inner))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, r), eq(b"NTuple{N, T} where T".to_vec()));
+        let rb = match g.get(r as usize) {
+            Some(GNode::All(_, _, _, b)) => *b,
+            _ => return Err(Failure::message(b"not a UnionAll")),
+        };
+        let r2 = got(subst_g(8, &mut s, &mut ds, &mut g, &supers, &tv, u8, rb))?;
+        expect_that_pure!(log, shown_g(&s, &ds, &g, &tv, r2), eq(b"NTuple{N, UInt8}".to_vec()));
+        Ok(())
+    }).finish()
+}

@@ -79,7 +79,7 @@ println(f())
 ([exceptions](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/JuliaLowering/test/exceptions.jl#L481)).
 
 **`try` catches the error of a negative tuple length, also when the type isn't used.**
-*a bug* · [#2926](https://github.com/crutcher/verne/issues/2926) · Exact · Verne refuses it so far ([#1637](https://github.com/crutcher/verne/issues/1637), [#2091](https://github.com/crutcher/verne/issues/2091))
+*a bug* · [#2926](https://github.com/crutcher/verne/issues/2926) · Exact · Verne refuses it so far ([#2926](https://github.com/crutcher/verne/issues/2926))
 
 ```julia
 function f(n)

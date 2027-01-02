@@ -24,7 +24,7 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use refl
-from Rattle.types.types use Node, Nominal, TypeOf, Bottom, Union, Tuple, Vararg, TypeEgal, Decl, Param, Ty, IntValue, BoolValue, SymValue, Syms, gstore-GNode, gstore-GArg,
+from Rattle.types.types use Node, Nominal, TypeOf, Bottom, Union, Tuple, Vararg, TypeEgal, Decl, Param, Ty, IntValue, BoolValue, SymValue, Syms, gstore-GNode, gstore-GArg, GVarlen,
     Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, GSyms, templates-Instance, Found, Misfit, Unmade, gsettle-Settle, Throws,
     Declined, Intern, builtins-TYPENAME_PARAM_COUNTS, builtins-TYPENAME_COUNT
 from Rattle.types.specs.Nodes use is_bottom, is_any
@@ -99,6 +99,24 @@ tuple_g xs va s =
           | some vc ↦ close_tuple ys vc s
           | none ↦ zoom open_lens (open_tuple s.0 xs va) s ]
       | none ↦ zoom open_lens (open_tuple s.0 xs va) s ])
+
+-- A node that can be a `Vararg`'s length variable: a `BVar` or a `Free` (#2611).
+abbrev pub lenvar_node : gstore-GNode → Bool
+lenvar_node (BVar k) = true
+lenvar_node (Free i) = true
+lenvar_node n = false
+
+abbrev pub is_lenvar : List gstore-GNode → ℕ → Bool
+is_lenvar g n = elim (get_elem? g n) [ | some m ↦ lenvar_node m | none ↦ false ]
+
+-- `Tuple{xs…, Vararg{r, N}}` for a length variable `n` (#2611, `jl_apply_tuple_type`): `Throws` for a
+-- `Union{}` element; declined for a `Union{}` rest or a length that isn't a variable (an integer has
+-- no node; a type is Julia's `TypeError`); else a `GVarlen`.
+abbrev pub open_varlen : List Node → List ℕ → ℕ → ℕ → St (List gstore-GNode) gsettle-Settle ℕ
+open_varlen st xs r n g = cond (g_bottom st g r || not (is_lenvar g n)) (stop Declined, g) (put_s (GVarlen xs r n) g)
+
+abbrev pub varlen_g : List ℕ → ℕ → ℕ → St USt gsettle-Settle ℕ
+varlen_g xs r n s = cond (sn.any_of (g_bottom s.0 s.1) xs) (stop Throws, s) (zoom open_lens (open_varlen s.0 xs r n) s)
 
 -- ---- Applications (`jl_apply_type`, `inst_datatype_inner`, `check_datatype_parameters`, J:2165)
 
@@ -249,6 +267,14 @@ tuple_n nr tv xs va s =
     (bind (each (nr tv) xs) (λ ys. bind (norm_rest nr tv va) (λ vb s2.
       cond (sn.any_of (g_bottom s2.0 s2.2) ys) (stop Declined, s2) (zoom two_lens (tuple_g ys vb) s2))) s)
 
+-- `Tuple{xs…, Vararg{r, N}}` with its elements and rest normalized by `nr`, then `varlen_g`.
+abbrev pub varlen_n : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → List (List ℕ × ℕ × ℕ) → List ℕ → ℕ → ℕ
+    → St TSt gsettle-Settle ℕ
+varlen_n nr tv xs r n s =
+  cond (sn.any_of (g_bottom s.0 s.2) xs) (stop Throws, s)
+    (bind (each (nr tv) xs) (λ ys. bind (nr tv r) (λ r2 s2.
+      cond (sn.any_of (g_bottom s2.0 s2.2) ys) (stop Declined, s2) (zoom two_lens (varlen_g ys r2 n) s2))) s)
+
 -- Builtin type name `w` applied to `xs` with each type argument normalized by `nr`, then `app_g`. Julia
 -- checks the bounds before normalizing; the check is `<:`, which normalizing keeps, so the verdicts
 -- agree (a normalization that declines declines the whole).
@@ -279,6 +305,9 @@ subst_node nr r fi supers tv u h (GVararg xs t) e =
   bind (each (λ k. r k e) xs) (λ ys. bind (r t e) (λ t2.
     cond (same_handles ys xs && eqb t2 t) (ret h) (tuple_n nr tv ys (some t2))))
 subst_node nr r fi supers tv u h (GTypeOf a) e = bind (r a e) (λ a2. cond (eqb a2 a) (ret h) (zoom two_lens (typeof_g a2)))
+subst_node nr r fi supers tv u h (GVarlen xs t n) e =
+  bind (each (λ k. r k e) xs) (λ ys. bind (r t e) (λ t2. bind (r n e) (λ n2.
+    cond (same_handles ys xs && (eqb t2 t && eqb n2 n)) (ret h) (varlen_n nr tv ys t2 n2))))
 
 -- With fuel `f`; running out, or a handle past the store, is declined.
 abbrev pub subst_at : (List (List ℕ × ℕ × ℕ) → ℕ → St TSt gsettle-Settle ℕ) → ℕ → ℕ → List (Option ℕ) → List (List ℕ × ℕ × ℕ)
@@ -491,10 +520,16 @@ kept_app st g h w = sgh.is_wrapper st g h w || sgh.narrower st g h w || own_wrap
 
 -- A body under the binders of parameter `h` that can't be another spelling of the wrapper: a fixed argument,
 -- `h` the wrapper itself (#2981), or a binder narrower than its parameter.
+-- A `Vararg`'s element type at `t` that keeps a tuple of it from being `Tuple`, its wrapper (#2611): a
+-- closed type other than `Any`.
+abbrev pub strict_rest : List Node → List gstore-GNode → ℕ → Bool
+strict_rest st g t = elim (closed_id g t) [ | some a ↦ not (is_any st a) | none ↦ false ]
+
 abbrev pub wrap_body : List Node → List Decl → List gstore-GNode → ℕ → gstore-GNode → Bool
 wrap_body st ds g h (App w xs) = any_fixed g xs || kept_app st g h w
 wrap_body st ds g h (GUnion xs) = union_safe st ds g xs
 wrap_body st ds g h (GTypeOf a) = true
+wrap_body st ds g h (GVarlen xs t n) = not (eqb (length xs) 0) || strict_rest st g t
 wrap_body st ds g h n = tuple_node st n
 
 -- Whether the wrapper rule leaves handle `h` as it is: a datatype, a type with a variable, or a form

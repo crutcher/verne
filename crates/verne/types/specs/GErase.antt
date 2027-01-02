@@ -1,0 +1,212 @@
+-- A variable length erased (#2611): the form of a type that holds a `GVarlen` which the decisions take.
+--
+-- `GVarlen xs t n`, Julia's `Tuple{xs…, Vararg{t, N}}` with `N` a variable, has the members of
+-- `Tuple{xs…, t, …, t}`, with as many `t` as `N` says (`GSets.memG_node`, `in_varlen`). Where `N`'s binder
+-- has bounds `Union{}` and `Any` and `N` occurs once, as this length, any number will do: then, as in rc2,
+-- `(Tuple{xs…, Vararg{t, N}} where N) == Tuple{xs…, Vararg{t}}`. Where `N` occurs twice, or has a bound,
+-- the lengths matter.
+--
+-- No decision is asked of a type with a `GVarlen` yet. `erase` gives the decision form, a type with the same
+-- members and no `GVarlen` (`Lemmas.GErase.erase-means`), one length after the other. `step` goes from the
+-- top to a `where N` and on to the one `GVarlen` that reads `N`, through unions, tuples and other binders'
+-- bodies, and puts a `GVararg` there; `N`'s binder stays and binds nothing, so that no variable changes its
+-- index. `steps` then reads the two types side by side and says whether that is what happened. Any other
+-- type is declined: a length that is shared, has a bound, or stands under a type name's parameters.
+--
+-- Last, `close`: `NTuple{N, Int} where N` is now `Tuple{Vararg{Int}}` under a binder that binds nothing, which
+-- is a type of the store of closed types, and has to be that type's node for methods to be put in order.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.types.types use Node, Union, Tuple, Vararg, Decl, gstore-GNode, gsettle-Settle, Declined, Closed, App, BVar, Free, All, GUnion, GTuple,
+    GVararg, GTypeOf, GVarlen
+from Rattle.types.specs.GSets use occurs, diagonal
+from Rattle.types.specs.GStore use arg_scoped, find_g, intern_g, put_g
+from Rattle.types.specs.GShow use g_bottom, g_any
+from Rattle.types.specs.GUnion use USt, open_lens
+from Rattle.types.specs use find, intern
+from Rattle.types.specs.Nodes use is_bottom
+from Rattle.types.specs.Normal use any_of
+from RattleGenerated.Prelude use ⊤, Result, Ok, Err
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, bind, ret
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.facts.specs.Lemmas.Lists use every
+
+-- ---- No `GVarlen` within a term
+
+-- A node passes when every part does, `r` reading a part; a `GVarlen` doesn't.
+abbrev pub plain_node : (ℕ → Bool) → gstore-GNode → Bool
+plain_node r (Closed a) = true
+plain_node r (App w xs) = every (arg_scoped r) xs
+plain_node r (BVar k) = true
+plain_node r (Free i) = true
+plain_node r (All x l u b) = r l && (r u && r b)
+plain_node r (GUnion xs) = every r xs
+plain_node r (GTuple xs) = every r xs
+plain_node r (GVararg xs t) = every r xs && r t
+plain_node r (GTypeOf a) = r a
+plain_node r (GVarlen xs t n) = false
+
+-- With fuel `f`; running out, or a handle past the store, fails.
+abbrev pub plain_at : ℕ → List gstore-GNode → ℕ → Bool
+plain_at zero g h = false
+plain_at (suc f) g h = elim (get_elem? g h) [ | some n ↦ plain_node (λ k. plain_at f g k) n | none ↦ false ]
+
+abbrev pub plain : List gstore-GNode → ℕ → Bool
+plain g h = plain_at (length g) g h
+
+-- ---- One length: where it goes, and the check
+
+-- The binder whose length goes: none until it is found, then its index from the node read.
+
+-- Whether handle `n` is that binder's variable.
+abbrev pub bvar_is : ℕ → gstore-GNode → Bool
+bvar_is j (BVar k) = eqb k j
+bvar_is j n = false
+
+abbrev pub reads : List gstore-GNode → Option ℕ → ℕ → Bool
+reads g none n = false
+reads g (some j) n = elim (get_elem? g n) [ | some m ↦ bvar_is j m | none ↦ false ]
+
+-- Whether that binder occurs nowhere in the part `x`.
+abbrev pub apart : List gstore-GNode → Option ℕ → ℕ → Bool
+apart g none x = true
+apart g (some j) x = ltb (length g) (2 ^ 32) && (ltb j (2 ^ 32) && eqb (occurs (length g) g x j true).1 0)
+
+-- Whether `step` passes the part `x` by: it holds no length, or not this one.
+abbrev pub passes : List gstore-GNode → Option ℕ → ℕ → Bool
+passes g none x = plain g x
+passes g (some j) x = apart g (some j) x
+
+-- The binder to look for in the body `b` of a binder with bounds `l` and `u`: the same, or this one if none
+-- is yet, any number is one of its values, and it isn't diagonal.
+abbrev pub inside : List Node → List gstore-GNode → Option ℕ → ℕ → ℕ → ℕ → Option ℕ
+inside st g (some j) l u b = some (suc j)
+inside st g none l u b = cond (g_bottom st g l && (g_any st g u && not (diagonal g b))) (some 0) none
+
+-- Whether a `u32` holds the index from a body.
+abbrev pub fits : Option ℕ → Bool
+fits none = true
+fits (some j) = ltb j (2 ^ 32 - 1)
+
+-- Where the last part not passed by is, `i` the first part's place.
+abbrev pub pick : (ℕ → Bool) → Option ℕ → ℕ → List ℕ → Option ℕ
+pick p found i [] = found
+pick p found i (x ∷ xs) = pick p (cond (p x) found (some i)) (suc i) xs
+
+-- `xs` with the part at `i` replaced by `r`.
+abbrev pub put_at : (ℕ → St (List gstore-GNode) ⊤ ℕ) → List ℕ → Option ℕ → St (List gstore-GNode) ⊤ (List ℕ)
+put_at r xs none g = (stop tt, g)
+put_at r xs (some i) g = elim (get_elem? xs i) [ | some x ↦ bind (r x) (λ y. ret (set xs i y)) g | none ↦ (stop tt, g) ]
+
+abbrev pub step_list : (ℕ → St (List gstore-GNode) ⊤ ℕ) → Option ℕ → List ℕ → St (List gstore-GNode) ⊤ (List ℕ)
+step_list r m xs g = put_at r xs (pick (passes g m) none 0 xs) g
+
+-- A node with one length less, `r` giving a part's: a store may grow by the nodes on the way.
+abbrev pub step_node : (Option ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ) → List Node → Option ℕ → gstore-GNode → St (List gstore-GNode) ⊤ ℕ
+step_node r st m (GVarlen xs t n) g =
+  cond (reads g m n) (put_g (GVararg xs t) g) (bind (step_list (r m) m xs) (λ ys. put_g (GVarlen ys t n)) g)
+step_node r st m (GVararg xs t) g = bind (step_list (r m) m xs) (λ ys. put_g (GVararg ys t)) g
+step_node r st m (GTuple xs) g = bind (step_list (r m) m xs) (λ ys. put_g (GTuple ys)) g
+step_node r st m (GUnion xs) g = bind (step_list (r m) m xs) (λ ys. put_g (GUnion ys)) g
+step_node r st m (All x l u b) g = cond (fits m) (bind (r (inside st g m l u b) b) (λ c. put_g (All x l u c)) g) (stop tt, g)
+step_node r st m n g = (stop tt, g)
+
+abbrev pub step : ℕ → List Node → Option ℕ → ℕ → St (List gstore-GNode) ⊤ ℕ
+step zero st m h g = (stop tt, g)
+step (suc f) st m h g = elim (get_elem? g h) [ | some n ↦ step_node (step f st) st m n g | none ↦ (stop tt, g) ]
+
+-- The parts are the same, the binder in none of them, but for one, which `w` passes; `seen`: it was before.
+abbrev pub one_steps : (ℕ → Bool) → (ℕ → ℕ → Bool) → Bool → List ℕ → List ℕ → Bool
+one_steps p w seen [] [] = seen
+one_steps p w seen [] (y ∷ ys) = false
+one_steps p w seen (x ∷ xs) [] = false
+one_steps p w seen (x ∷ xs) (y ∷ ys) =
+  cond (eqb x y) (p x && one_steps p w seen xs ys) (not seen && (w x y && one_steps p w true xs ys))
+
+-- Whether both binders are diagonal, or none is.
+abbrev pub both_diagonal : List gstore-GNode → ℕ → ℕ → Bool
+both_diagonal g b c = cond (diagonal g b) (diagonal g c) (not (diagonal g c))
+
+-- Whether the second node is the first with one length less, `w` saying so of a part.
+abbrev pub steps_node : (Option ℕ → ℕ → ℕ → Bool) → List Node → List gstore-GNode → Option ℕ → gstore-GNode → gstore-GNode → Bool
+steps_node w st g m (GVarlen xs t n) (GVararg ys r) =
+  reads g m n && (eqb t r && (apart g m t && one_steps (apart g m) (w m) true xs ys))
+steps_node w st g m (GVarlen xs t n) (GVarlen ys r k) =
+  eqb n k && (apart g m n && (eqb t r && (apart g m t && one_steps (apart g m) (w m) false xs ys)))
+steps_node w st g m (GVararg xs t) (GVararg ys r) = eqb t r && (apart g m t && one_steps (apart g m) (w m) false xs ys)
+steps_node w st g m (GTuple xs) (GTuple ys) = one_steps (apart g m) (w m) false xs ys
+steps_node w st g m (GUnion xs) (GUnion ys) = one_steps (apart g m) (w m) false xs ys
+steps_node w st g m (All x l u b) (All y k v c) =
+  eqb l k && (eqb u v && (apart g m l && (apart g m u && (both_diagonal g b c && (fits m && w (inside st g m l u b) b c)))))
+steps_node w st g m n k = false
+
+abbrev pub steps : ℕ → List Node → List gstore-GNode → Option ℕ → ℕ → ℕ → Bool
+steps zero st g m h k = false
+steps (suc f) st g m h k = elim (get_elem? g h) [
+  | some a ↦ elim (get_elem? g k) [ | some b ↦ steps_node (steps f st g) st g m a b | none ↦ false ]
+  | none ↦ false ]
+
+-- ---- A closed type at last
+
+-- The node `n` of closed types: its handle, or that it is missing.
+abbrev pub held : List Node → Node → Result ℕ (Option Node)
+held st n = elim (find st n) [ | some c ↦ cond (ltb c (2 ^ 32)) (Ok c) (Err none) | none ↦ Err (some n) ]
+
+-- The closed types of the parts, `r` giving a part's, behind those in `acc`.
+abbrev pub shut_from : (ℕ → Result ℕ (Option Node)) → List ℕ → List ℕ → Result (List ℕ) (Option Node)
+shut_from r acc [] = Ok acc
+shut_from r acc (x ∷ xs) = elim (r x) [ | Ok c ↦ shut_from r (acc ++ (c ∷ [])) xs | Err e ↦ Err e ]
+
+-- Whether the binder of `b` is a type's only in name: with these bounds each number is a value of its variable.
+abbrev pub any_number : List Node → List gstore-GNode → ℕ → ℕ → ℕ → Bool
+any_number st g l u b = g_bottom st g l && (g_any st g u && not (diagonal g b))
+
+-- The closed type with a node's values: of a tuple or a union of such types, and under a binder that binds nothing.
+-- `Err` gives the closed type that the store lacks for it, or none if the node has no such form.
+abbrev pub shut_node : (ℕ → Result ℕ (Option Node)) → List Node → List gstore-GNode → gstore-GNode → Result ℕ (Option Node)
+shut_node r st g (Closed a) = cond (ltb a (length st)) (Ok a) (Err none)
+shut_node r st g (GTuple xs) = elim (shut_from r [] xs) [
+  | Ok cs ↦ cond (any_of (is_bottom st) cs) (Err none) (held st (Tuple cs))
+  | Err e ↦ Err e ]
+shut_node r st g (GVararg xs t) = elim (shut_from r [] xs) [
+  | Ok cs ↦ cond (any_of (is_bottom st) cs) (Err none)
+      (elim (r t) [ | Ok c ↦ cond (is_bottom st c) (Err none) (held st (Vararg cs c)) | Err e ↦ Err e ])
+  | Err e ↦ Err e ]
+shut_node r st g (GUnion xs) = elim (shut_from r [] xs) [ | Ok cs ↦ held st (Union cs) | Err e ↦ Err e ]
+shut_node r st g (All x l u b) = cond (any_number st g l u b) (r b) (Err none)
+shut_node r st g n = Err none
+
+abbrev pub shut_at : ℕ → List Node → List gstore-GNode → ℕ → Result ℕ (Option Node)
+shut_at zero st g h = Err none
+shut_at (suc f) st g h = elim (get_elem? g h) [ | some n ↦ shut_node (λ k. shut_at f st g k) st g n | none ↦ Err none ]
+
+-- The closed type with `h`'s values, at a `Closed` node, if there is one; else `h`. Each round puts one missing
+-- node into a store, at most `k`, and the last one finds them all.
+abbrev pub close : ℕ → ℕ → St USt ⊤ ℕ
+close zero h s = (stop tt, s)
+close (suc k) h s = elim (shut_at (length s.1) s.0 s.1 h) [
+  | Ok c ↦ elim (find_g s.1 (Closed c)) [
+    | some r ↦ cond (ltb r (2 ^ 32)) (done r, s) (stop tt, s)
+    | none ↦ close k h (s.0, (intern_g (Closed c) s.1).1) ]
+  | Err e ↦ elim e [ | some n ↦ close k h ((intern s.0 n).0, s.1) | none ↦ cond (plain s.1 h) (done h, s) (stop tt, s) ] ]
+
+-- ---- All of them
+
+-- At most `k` lengths, one after the other, and then closed; each step is checked in the last stores.
+abbrev pub relax : ℕ → ℕ → St USt ⊤ ℕ
+relax zero h s = (stop tt, s)
+relax (suc k) h s = cond (plain s.1 h) (close (length s.1) h s)
+  (bind (zoom open_lens (step (length s.1) s.0 none h))
+    (λ h2. bind (relax k h2) (λ r s2. cond (steps (length s2.1) s2.0 s2.1 none h h2) (done r, s2) (stop tt, s2))) s)
+
+abbrev pub or_declined : Step ⊤ ℕ → Step gsettle-Settle ℕ
+or_declined (done h) = done h
+or_declined (stop e) = stop Declined
+
+-- The decision form of the type at `h`: itself without a `GVarlen`.
+abbrev pub erase : ℕ → St USt gsettle-Settle ℕ
+erase h s = cond (plain s.1 h) (done h, s) (or_declined (relax (length s.1) h s).0, (relax (length s.1) h s).1)
