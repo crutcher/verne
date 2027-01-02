@@ -235,7 +235,7 @@ From a run that ends to the machine's turns: `Rattle.eval.specs.Lemmas.Counted`,
 
 | Name | Says |
 |---|---|
-| `count`, `Asks`, `counted-turn` | Bindings whose state counts the questions; a turn that asks nothing leaves the count alone and is a silent one. |
+| `count`, `Asks`, `counted-turn` | Bindings whose state counts the questions; a turn that serves a question adds one to the count or ends the run. |
 | `walk-silent` | If a walk of the machine ends with the count that it started with, all its turns were silent. |
 | `turns fa bs d c f i t` | How many turns the machine makes for a run of the body `c`, its calls included. |
 | `counted-sim`, `in-above` | The machine's walk of that many turns ends where the run does, above any callers. |
