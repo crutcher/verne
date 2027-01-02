@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { blocks, constantOf, differs, expansions, expansionScript, fileLayout, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sourceFiles, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
+import { equationScript, equations, blocks, blocksIn, constantOf, differs, expansions, expansionScript, fileLayout, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sources, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -15,7 +15,7 @@ test("a pin claims the lines below it, to the next pin or the end, its trailing 
     ["base/x.jl", 2, 4, 2, ["function f(x)", "    x", "end"]],
     ["base/y.jl", 1, 1, 7, ["a"]],
   ]);
-  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B` or `#@ base/FILE.jl:A-B expanded`, not `#@ base/x.jl:4`"]);
+  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B`, or that and `expanded`, `equal` or `made L`, not `#@ base/x.jl:4`"]);
   expect(blocks("p.jl", "#@ base/x.jl:4-2\n").problems).toEqual(["p.jl:1: the lines 4-2 are no range"]);
 });
 
@@ -90,7 +90,7 @@ test("a file over the limit, or whose pins name two rc1 files, is refused", () =
 });
 
 test("the prelude's own pins are its blocks', and each file is under the limit", () => {
-  const all = sourceFiles().flatMap((f) => blocks(f, readFileSync(join(ROOT, f), "utf8")).blocks);
+  const all = sources().flatMap((s) => blocksIn(s).blocks);
   const { parts, problems } = partsOf();
   expect(problems).toEqual([]);
   const bytes = Buffer.from(preludeBytes());
@@ -102,11 +102,11 @@ test("the prelude's own pins are its blocks', and each file is under the limit",
     p.line,
     bytes.subarray(p.start, bytes.indexOf(10, p.start)).toString(),
   ]);
-  expect(got).toEqual(all.map((b) => [b.rc1, b.from, b.lines[0]!]));
+  expect(got).toEqual(all.map((b) => [b.rc1, b.made?.line ?? b.from, b.lines[0]!]));
 });
 
 test("Base.Sys's files run after Base's, from SYS_FROM on, their constants SYS_'s (#3152)", () => {
-  const all = sourceFiles();
+  const all = sources().map((s) => s.path);
   const sys = all.filter((f) => f.startsWith(`${SYS_DIR}/`));
   expect(sys.length).toBeGreaterThan(0);
   expect(all.slice(all.length - sys.length)).toEqual(sys);
@@ -114,6 +114,15 @@ test("Base.Sys's files run after Base's, from SYS_FROM on, their constants SYS_'
   const parts = [part(`${SOURCE_DIR}/a.jl`, "a.jl", "abc\n"), part(`${SYS_DIR}/b.jl`, "b.jl", "de\n")];
   expect(sysFrom(parts)).toBe(4);
   expect(rattleFile(parts)).toContain("pub const SYS_FROM: usize = 4;");
+});
+
+test("an equal block is equations, each asked of the reference Julia in Base (#4424)", () => {
+  const [b] = blocks("p.jl", "#@ base/x.jl:3-6 equal\nconst C = typeof(:)\nC() = (:)\n").blocks;
+  expect([b!.equal, b!.expanded, b!.from, b!.to]).toEqual([true, false, 3, 6]);
+  expect(equations(b!).lines).toEqual([{ at: "p.jl:2", left: "C", right: "typeof(:)" }, { at: "p.jl:3", left: "C()", right: "(:)" }]);
+  expect(equationScript(equations(b!).lines)).toContain('("C()", "(:)", "p.jl:3")');
+  const [c] = blocks("p.jl", "#@ base/x.jl:1-1 equal\nf(x) = 1\n").blocks;
+  expect(equations(c!).problems).toEqual(["p.jl:2: a line of an equal block is `const LEFT = RIGHT` or `LEFT = RIGHT`, not `f(x) = 1`"]);
 });
 
 test("an expanded block is lines NAME() = VALUE, each checked by the reference Julia in its module (#3152)", () => {
