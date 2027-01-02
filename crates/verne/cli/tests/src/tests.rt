@@ -3,6 +3,7 @@
 use cli::{report_body, base_process, exit_code, interpret_line, interpret_line_by, interpret_trace_by, interpret_trace_from, render_logs, render_uncaught, report, stderr_report, Ending, Root, ScopeError};
 use cli::session::{asked_file, file_reply, open, stage_heap, step, step_heeded, step_to, wanted_file, world_shown, Effect, Hosted, Stage, Supplied, Teller};
 use platform::Reference;
+use eval::foreign::Reply;
 use base::values::{Exception, Outcome, VarScope};
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 use eval::store::{bodies_of, defs_of, seals_of};
@@ -94,6 +95,72 @@ fn rendered(e: Exception) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     render_uncaught(&e, &mut out);
     out
+}
+
+/// What the host's reply for a file `full` that couldn't be read, with error number `errno`, is when it is reported.
+fn unread_text(full: &[u8], errno: u32) -> Vec<u8> {
+    match file_reply(full, None, errno) {
+        Reply::Threw(x) => rendered(x),
+        _ => b"no exception".to_vec(),
+    }
+}
+
+/// A file `include` can't open (#4658): the path as Julia 1.14.0-rc2's `repr` writes it, and its exception by
+/// the error number. Each expected path is what rc2 prints for `include` of such a missing file.
+#[test]
+#[partial]
+fn an_unopened_files_error() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let paths: [(&[u8], &[u8]); 14] = [
+            (b"/q\"u", b"\"/q\\\"u\""),
+            (b"/b\\s", b"\"/b\\\\s\""),
+            (b"/d$x", b"\"/d\\$x\""),
+            (b"/p%c a", b"\"/p%c a\""),
+            (b"/n\nl\tt\rr", b"\"/n\\nl\\tt\\rr\""),
+            (b"/\x07\x08\x0c\x0b\x1b", b"\"/\\a\\b\\f\\v\\e\""),
+            (b"/a\x01\x7f", b"\"/a\\x01\\x7f\""),
+            (b"/\xc3\xa9\xf0\x9f\x98\x80", b"\"/\xc3\xa9\xf0\x9f\x98\x80\""),
+            (b"/i\xffv", b"\"/i\\xffv\""),
+            (b"/x\x801", b"\"/x\\x801\""),
+            (b"/\xc0\xaf", b"\"/\\xc0\\xaf\""),
+            (b"/\xed\xa0\x80", b"\"/\\ud800\""),
+            (b"/x\xe2\x80\x8b1", b"\"/x\\u200b1\""),
+            (b"/\xf4\x8f\xbf\xbf", b"\"/\\U10ffff\""),
+        ];
+        for (path, shown) in paths {
+            let mut want = b"SystemError: opening file ".to_vec();
+            want.extend_from_slice(shown);
+            want.extend_from_slice(b": No such file or directory");
+            expect_that_pure!(log, unread_text(path, 2), eq(want));
+        }
+        // What is no file: no entry, a path through a file, a directory.
+        let none = b"SystemError: opening file \"/a\": No such file or directory".to_vec();
+        expect_that_pure!(log, unread_text(b"/a", 20), eq(none.clone()));
+        expect_that_pure!(log, unread_text(b"/a", 21), eq(none));
+        expect_that_pure!(log, unread_text(b"/a", 13), eq(b"SystemError: opening file \"/a\": Permission denied".to_vec()));
+        // Any other number: a link loop, a name too long, none.
+        expect_that_pure!(log, unread_text(b"/a", 40), eq(b"not supported by verne yet [R104]".to_vec()));
+        expect_that_pure!(log, unread_text(b"/a", 36), eq(b"not supported by verne yet [R104]".to_vec()));
+        expect_that_pure!(log, unread_text(b"/a", 0), eq(b"not supported by verne yet [R104]".to_vec()));
+        // A zero byte, whatever the number.
+        let nul = b"ArgumentError: embedded NULs are not allowed in C strings: \"/n\\0z\\x001\"".to_vec();
+        expect_that_pure!(log, unread_text(b"/n\x00z\x001", 0), eq(nul.clone()));
+        expect_that_pure!(log, unread_text(b"/n\x00z\x001", 2), eq(nul));
+        // A file that was read is its bytes.
+        let read = match file_reply(b"/a", Some(b"x = 1".to_vec()), 0) {
+            Reply::Returned(v, _) => match base::values::str_bytes(&v) {
+                Some(b) => b.to_vec(),
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        expect_that_pure!(log, read, eq(b"x = 1".to_vec()));
+        Ok(())
+    });
+    0
 }
 
 #[test]
@@ -647,7 +714,7 @@ fn include_runs_a_file_in_place() -> u8
             (b"/w/sub/d.jl", b"println(\"d\")\nf()\n"),
             (b"/w/sub/p.jl", b"println(\"p1\")\nx = (1 +\n"),
         ];
-        let cases: [(&[u8], &[u8]); 6] = [
+        let cases: [(&[u8], &[u8]); 7] = [
             (b"println(\"main 1\")\nx = 1\ninclude(\"sub/a.jl\")\nprintln(\"main after \", y)\n",
                 b"write 1 main 1\n\nwrite 1 in a\n\nwrite 1 in b 2\n\nwrite 1 main after 2\n\nwrite 2 \nexit 0\n"),
             (b"module M\ninclude(\"sub/m.jl\")\nend\nprintln(M.z)\n", b"write 1 42\n\nwrite 2 \nexit 0\n"),
@@ -658,6 +725,8 @@ fn include_runs_a_file_in_place() -> u8
             (b"include(\"sub/c.jl\")\n",
                 b"write 1 d\n\nwrite 2 ERROR: LoadError: DivideError: integer division error\nin expression starting at /w/sub/d.jl:2\nin expression starting at /w/sub/c.jl:2\nin expression starting at /w/a.jl:1\n\nexit 1\n"),
             (b"x = 1\ninclude(x)\n", b""),
+            (b"include(\"d\\$x\\n\")\n",
+                b"write 2 ERROR: LoadError: SystemError: opening file \"/w/d\\$x\\n\": No such file or directory\nin expression starting at /w/a.jl:1\n\nexit 1\n"),
         ];
         for (src, want) in cases {
             let plain = included_text_in(65536, false, src, &files);
