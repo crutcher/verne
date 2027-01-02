@@ -1,0 +1,149 @@
+-- **The steps of a definition act on the process alone** (#975): a step that declares a type, a constant
+-- or a global reads neither the frame nor its version, tells nothing, and goes on to the next statement or
+-- throws. So `reval` runs the machine's own step (`rv.own_r`), from a machine that holds only the process,
+-- and no second definition of it is needed.
+from RattleGenerated.Prelude use not, eqb, length, ThisTarget
+mod OwnStep ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false, cond
+from std.List use List, []
+from std.Path use refl, ◌≡◌
+from std.Option use Option, some, none
+from Rattle.base.specs use Value, Exception, unsupported, refused, ok, thrown
+from Rattle.types.types use Decl, Node
+from native.List use drop
+use Rattle.lower.specs.Reval as rv
+use Rattle.eval.specs.EvalIr as ei
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Store use newest
+from Rattle.eval.specs.Calls use caller
+from Rattle.eval.specs.EvalIr use Machine, Control, next, with_process, machine_process, new_type, declared_type, declare_type_v, declare_const_v, declare_global_v, declare_struct_v, declare_param_v, declare_m, define_vals, define_typed, put_defined, reached
+from Rattle.eval.specs.Store use defs_of, with_defs, seals_of, base_globals_of
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Params as pm
+
+-- The step from a machine that holds only the process: its control, and the process it leaves.
+abbrev pub own : MS Machine Control → Process → Step Control × Process
+own a p = let r = a (caller (newest p) p) in (r.0, Machine.process r.1)
+
+-- It goes on to the next statement, or throws.
+abbrev pub goes_on : Step Control → Bool
+goes_on (done next) = true
+goes_on (done other) = false
+goes_on (stop y) = true
+
+abbrev Own1 : MS Machine Control → Machine → Type 0
+Own1 a m = let o = own a (Machine.process m) in
+  (a m ≡ (o.0, with_process o.1 m)) × (Process.trace o.1 ≡ Process.trace (Machine.process m)) × (goes_on o.0 ≡ true)
+
+abbrev pub Own : MS Machine Control → Type 0
+Own a = (m : Machine) → Own1 a m
+
+-- A step on the process, or a refusal.
+own-refused : (c : Machine → Bool) (e : Exception) (g : Process → Step Control × Process)
+    → ((p : Process) → (Process.trace (g p).1 ≡ Process.trace p) × (goes_on (g p).0 ≡ true))
+    → ((m : Machine) → c (caller (newest (Machine.process m)) (Machine.process m)) ≡ c m) → Own (λ m. cond (c m) (zoom machine_process g m) (stop e, m))
+own-refused c e g h same m = elim (c m) as (λ q. c m ≡ q → Own1 (λ m. cond (c m) (zoom machine_process g m) (stop e, m)) m) [
+    | true ↦ λ q. (grind (q, same m), grind (q, same m, (h (Machine.process m)).0), grind (q, same m, (h (Machine.process m)).1))
+    | false ↦ λ q. (grind (q, same m), grind (q, same m), grind (q, same m))
+  ] refl
+
+own-zoom : (c : Bool) (g : Process → Step Control × Process)
+    → ((p : Process) → (Process.trace (g p).1 ≡ Process.trace p) × (goes_on (g p).0 ≡ true))
+    → Own (λ m. cond c (zoom machine_process g m) (stop unsupported, m))
+own-zoom true g h m = (refl, (h (Machine.process m)).0, (h (Machine.process m)).1)
+own-zoom false g h m = (refl, refl, refl)
+
+own-process : (g : Process → Step Control × Process)
+    → ((p : Process) → (Process.trace (g p).1 ≡ Process.trace p) × (goes_on (g p).0 ≡ true)) → Own (zoom machine_process g)
+own-process g h = own-zoom true g h
+
+own-new_type : (n : List ℕ) (dc : Decl) → Own (new_type n dc)
+own-new_type n dc = own-zoom _ _ (λ p. (grind, grind))
+
+own-declared_type : (n : List ℕ) (dc : Decl) → Own (declared_type n dc)
+own-declared_type n dc m = let h = own-new_type n dc m in (grind (h.0), grind (h.1), grind (h.2))
+
+pub own-declare_type : (n : List ℕ) (v : Value) → Own (declare_type_v n v)
+own-declare_type n v m = let h = λ (dc : Decl). own-declared_type n dc m in
+  (grind (λ (dc : Decl). (h dc).0), grind (λ (dc : Decl). (h dc).1), grind (λ (dc : Decl). (h dc).2))
+
+pub own-declare_struct : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value) (ninit : ℕ) → Own (declare_struct_v t mu fs v vs ninit)
+own-declare_struct t mu fs v vs ninit m = let h = λ (dc : Decl). own-declared_type t dc m in
+  (grind (λ (dc : Decl). (h dc).0), grind (λ (dc : Decl). (h dc).1), grind (λ (dc : Decl). (h dc).2))
+
+abbrev const-step : List ℕ → Value → Process → Step Control × Process
+const-step x v p = cond (pr.constable (pr.cur_find x p)) (done next, pr.cur_define_const x v p) (stop (pr.cur_const_error x (pr.cur_find x p) p), p)
+
+pub own-declare_const : (x : List ℕ) (v : Value) → Own (declare_const_v x v)
+own-declare_const x v m = let h = own-process (const-step x v) (λ p. (grind, grind)) m in (grind (h.0), grind (h.1), grind (h.2))
+
+-- A struct with parameters declared: refused, its wrapper bound, or the error that making it throws.
+abbrev param-step : List ℕ → Bool → List (List ℕ) → Value → List Value → List Value → Process → Step Control × Process
+param-step t mu fs v vs ps p =
+  cond (not (eqb (length (pr.cur_qual p)) 0)) (stop (refused 1596), p)
+  (cond (pm.name_free (pr.cur_find t p))
+    (elim (pm.declare_params t mu fs v vs ps (defs_of p)).0 [
+      | ok w ↦ (done next, pr.cur_declare_const t w (with_defs (pm.declare_params t mu fs v vs ps (defs_of p)).1 p))
+      | thrown e ↦ (stop e, with_defs (pm.declare_params t mu fs v vs ps (defs_of p)).1 p) ])
+    (stop unsupported, p))
+
+pub own-declare_param : (t : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs ps : List Value) → Own (declare_param_v t mu fs v vs ps)
+own-declare_param t mu fs v vs ps m = let h = own-process (param-step t mu fs v vs ps) (λ p. (grind, grind)) m in (grind (h.0), grind (h.1), grind (h.2))
+
+pub own-declare_global : (x : List ℕ) (v : Value) → Own (declare_global_v x v)
+own-declare_global x v = own-process _ (λ p. (grind, grind))
+
+pub own-declare_m : (f : List ℕ) → Own (declare_m f)
+own-declare_m f = own-process _ (λ p. (grind, grind))
+
+-- A method defined (`define_mv`): the definitions and the version change, or nothing does.
+abbrev vals-step : Node → List Value → ℕ → Bool → Option (List ℕ) → Process → Step Control × Process
+vals-step dl vs b va (some hs) p = (cond (d.define_defs (defs_of p) dl hs b va (newest p)).1 (done next) (stop unsupported), put_defined (d.define_defs (defs_of p) dl hs b va (newest p)) p)
+vals-step dl vs b va none p = (cond (pm.define_open (defs_of p) dl vs [] b va (newest p)).1 (done next) (stop (refused 1516)), put_defined (pm.define_open (defs_of p) dl vs [] b va (newest p)) p)
+
+vals-quiet : (dl : Node) (vs : List Value) (b : ℕ) (va : Bool) (q : Option (List ℕ)) (p : Process)
+    → (Process.trace (vals-step dl vs b va q p).1 ≡ Process.trace p) × (goes_on (vals-step dl vs b va q p).0 ≡ true)
+vals-quiet dl vs b va (some hs) p = (grind, grind)
+vals-quiet dl vs b va none p = (grind, grind)
+
+own-define_vals : (e : Exception) (dl : Node) (vs : List Value) (b : ℕ) (va : Bool) → Own (define_vals e dl vs b va)
+own-define_vals e dl vs b va m =
+  let h = own-refused (λ m. reached dl vs va (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m))) e
+    (vals-step dl vs b va (d.type_handles vs [])) (vals-quiet dl vs b va (d.type_handles vs [])) (λ m. refl) m in
+  (grind (h.0), grind (h.1), grind (h.2))
+
+own-define_typed : (vs : List Value) (b : ℕ) (va : Bool) → Own (define_typed vs b va)
+own-define_typed vs b va m = let h = λ (c : Node). own-define_vals unsupported c (drop 1 vs) b va m in
+  (grind (λ (c : Node). (h c).0), grind (λ (c : Node). (h c).1), grind (λ (c : Node). (h c).2))
+
+pub own-define_mv : (f : List ℕ) (vs : List Value) (b : ℕ) (va : Bool) → Own (ei.define_mv f vs b va)
+own-define_mv f vs b va m =
+  let h = λ (e : Exception) (c : Node). own-define_vals e c vs b va m in
+  let t = own-define_typed vs b va m in
+  (grind (t.0, λ (e : Exception) (c : Node). (h e c).0), grind (t.1, λ (e : Exception) (c : Node). (h e c).1), grind (t.2, λ (e : Exception) (c : Node). (h e c).2))
+
+-- A method with static parameters defined (`define_wmv`, #975).
+abbrev wvals-step : Node → List Value → List Value → ℕ → Bool → Process → Step Control × Process
+wvals-step dl vs ws b va p = (cond (pm.define_open (defs_of p) dl vs ws b va (newest p)).1 (done next) (stop (refused 1505)), put_defined (pm.define_open (defs_of p) dl vs ws b va (newest p)) p)
+
+own-define_wvals : (dl : Node) (vs ws : List Value) (b : ℕ) (va : Bool) → Own (ei.define_wvals dl vs ws b va)
+own-define_wvals dl vs ws b va m =
+  let h = own-refused (λ m. reached dl vs va (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m))) (refused 1514)
+    (wvals-step dl vs ws b va) (λ p. (grind, grind)) (λ m. refl) m in
+  (grind (h.0), grind (h.1), grind (h.2))
+
+own-define_wtyped : (vs ws : List Value) (b : ℕ) (va : Bool) → Own (ei.define_wtyped vs ws b va)
+own-define_wtyped vs ws b va m = let h = λ (c : Node). own-define_wvals c (drop 1 vs) ws b va m in
+  (grind (λ (c : Node). (h c).0), grind (λ (c : Node). (h c).1), grind (λ (c : Node). (h c).2))
+
+pub own-define_wmv : (f : List ℕ) (vs ws : List Value) (b : ℕ) (va : Bool) → Own (ei.define_wmv f vs ws b va)
+own-define_wmv f vs ws b va m =
+  let h = λ (c : Node). own-define_wvals c vs ws b va m in
+  let t = own-define_wtyped vs ws b va m in
+  (grind (t.0, λ (c : Node). (h c).0), grind (t.1, λ (c : Node). (h c).1), grind (t.2, λ (c : Node). (h c).2))

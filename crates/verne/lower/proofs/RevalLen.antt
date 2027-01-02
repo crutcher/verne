@@ -1,12 +1,13 @@
 -- `reval` keeps the number of locals (#336): no node adds or drops one, as `set_local`, `undefine` and
 -- the rest only replace entries. The refinement theorem's merge slots, past every local's slot, need it.
+from Rattle.lexer.specs.Lex use same
 from RattleGenerated.Prelude use ThisTarget, inl, inr, true, false
-from Rattle.eval.specs.EvalIr use Answers
+from Rattle.eval.specs.EvalIr use Answers, Machine
 from Rattle.eval.specs.Calls use Calls
 mod RevalLen ⦃this_target : ThisTarget⦄ {S : Type 0} (ca : Calls S) where
 
 from Prim.Native.Nat use ℕ, suc, zero
-from native.List use length, lengths, set
+from native.List use length, lengths, set, replicate, drop
 from std.List use List, [], ◌∷◌, ◌++◌
 from text.TextBytes use bytes
 from std.Path use ap, sym, subst
@@ -19,22 +20,27 @@ from std.Bool use cond, not, ◌&&◌
 from native.Bool use eqb
 from std.Option use none, some, Option
 from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
-from Prim.Native.Nat use ◌-◌
+from Prim.Native.Nat use ◌-◌, ◌+◌
 from std.Path use refl, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, bool, symbol, nothing, int, unsupported, Outcome, ok, thrown
 from std.Bool use Bool
 use Rattle.lower.specs.Reval as rv
+use Rattle.eval.specs.EvalIr as ei
 use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.PointerCells as ptrs
 from Rattle.eval.specs.Process use Process, cur_count, find_at, assignable, module_assign, assign_error
 from Rattle.eval.specs.Store use Version, globals_of, with_globals
-from Rattle.eval.specs.EvalIr use fresh_main
+from Rattle.eval.specs.EvalIr use fresh_main, Control, declare_type_v, declare_const_v, declare_global_v, declare_struct_v, declare_param_v, declare_m, core_name
+from Rattle.eval.specs.Monad use MS
 from Rattle.facts.specs.Lemmas.Cases use dec
 use Rattle.lower.specs.Scopes as sc
 use Rattle.lower.specs.Lower as lw
 from Rattle.lower.crate.proofs.Reval use init-other
 from Rattle.lower.crate.proofs.Place use place-ind
-from Rattle.lower.specs.Scopes use Res
+from Rattle.lower.specs.Scopes use Res, r_type_decl, r_latest, r_const, r_gtype, r_fn_decl, r_struct_decl, r_method, r_new
+from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa, PType, tname, tcurly, tva_any, tva, tcore, tfn, tcorefn, TNode, tn_name, tn_slot, tn_lit, tn_sym, tn_core, tn_top, tn_apply, tn_tvar, tn_pick, tn_unionall, tn_call
+from RattleLanguage.Options use is_some
+from Rattle.lower.specs.Lower use any_flag
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Curly, StringLit, Vect
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, KwFinally, Dot
 from Rattle.base.specs use Exception, refused
@@ -57,6 +63,22 @@ Keeps go = (c : rv.RCtx) (r : Res) → KeepsSt (Same N) (go c r)
 pub then-len2 : (r : rv.Flow × (rv.RState × S)) (k : Value → rv.RState × S → rv.Flow × (rv.RState × S)) (t : rv.RState × S)
     → N r.1 ≡ N t → ((v : Value) (t' : rv.RState × S) → N (k v t').1 ≡ N t') → N (rv.then_r r k).1 ≡ N t
 then-len2 r k t hr hk = keeps-view-step (Same N) (same-trans N) (rv.flow_value r.0) r t k hr hk
+
+-- A declaration and its `latestworld`, which keep the locals.
+pub define-len : (a : MS Machine Control) (t : rv.RState × S) → N (rv.define_r a t).1 ≡ N t
+define-len a t = then-len2 (rv.own_r a t) _ t refl (λ u s1. refl)
+
+pub ssa-len : (x : List ℕ) (c : rv.RCtx) (t : rv.RState × S) → N (rv.ssa_r x c t).1 ≡ N t
+ssa-len x c t = elim (rv.ssa_val x (rv.RCtx.ssa c)) as (λ o. rv.ssa_val x (rv.RCtx.ssa c) ≡ o → N (rv.ssa_r x c t).1 ≡ N t) [
+    | some w ↦ λ e. grind (e)
+    | none ↦ λ e. grind (e)
+  ] refl
+
+pub static-len : (k : ℕ) (c : rv.RCtx) (t : rv.RState × S) → N (rv.static_r k c t).1 ≡ N t
+static-len k c t = elim (lw.nth_static (rv.RCtx.statics c) k) as (λ o. lw.nth_static (rv.RCtx.statics c) k ≡ o → N (rv.static_r k c t).1 ≡ N t) [
+    | some x ↦ λ e. grind (e, ssa-len x c t)
+    | none ↦ λ e. grind (e)
+  ] refl
 
 pub decide-len : (v : Value) (a o : rv.RState × S → rv.Flow × (rv.RState × S)) (t : rv.RState × S)
     → ((t' : rv.RState × S) → N (a t').1 ≡ N t') → ((t' : rv.RState × S) → N (o t').1 ≡ N t') → N (rv.decide_r v a o t).1 ≡ N t
@@ -203,12 +225,22 @@ read-call-len go hg c f args t =
     | false ↦ called (rv.callee_r c f t)
   ]
 
+pub declare_vals-len : (vs : List Value) (t : rv.RState × S) → N (rv.declare_vals vs t).1 ≡ N t
+declare_vals-len vs t = grind
+
+pub decl_vals-len : (g : List ℕ) (vv : rv.Vals) (t : rv.RState × S) → N (rv.decl_vals g (vv, t)).1 ≡ N t
+decl_vals-len g vv t = keeps-split-step (Same N) (same-refl N) (rv.vals_split vv) t
+  (λ vs u. cond (same g (bytes "#constfields")) (rv.mark_vals vs u) (rv.declare_vals vs u)) (λ vs u. grind (declare_vals-len vs u))
+
 pub call-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go
     → (c : rv.RCtx) (args : List Res) (t : rv.RState × S) → N (rv.call_r ca go c args t).1 ≡ N t
 call-len go hg c (sc.global f ∷ args) t = read-call-len go hg c (sc.global f) args t
 call-len go hg c (sc.slot k ∷ args) t = read-call-len go hg c (sc.slot k) args t
 call-len go hg c (sc.r_core g ∷ args) t =
-  grind (values-len go hg c args t, call_vals-len (lw.core_callee true g) (rv.values_r go c args t).0 (rv.values_r go c args t).1)
+  grind (values-len go hg c args t, call_vals-len (lw.core_callee true g) (rv.values_r go c args t).0 (rv.values_r go c args t).1,
+    decl_vals-len g (rv.values_r go c args t).0 (rv.values_r go c args t).1)
+call-len go hg c (sc.r_top g ∷ args) t =
+  grind (values-len go hg c args t, call_vals-len g (rv.values_r go c args t).0 (rv.values_r go c args t).1)
 call-len go hg c (sc.r_ssa_ref x ∷ args) t = elim (rv.ssa_val x (rv.RCtx.ssa c)) as (λ o. rv.ssa_val x (rv.RCtx.ssa c) ≡ o → N (rv.call_r ca go c (sc.r_ssa_ref x ∷ args) t).1 ≡ N t) [
     | some w ↦ λ e. grind (e, read-call-len go hg c (sc.r_ssa_ref x) args t)
     | none ↦ λ e. grind (e)
@@ -246,9 +278,6 @@ global-len x c t = elim (rv.RCtx.target c) as (λ o. rv.RCtx.target c ≡ o → 
 ] refl
 
 -- A top-level assignment's declaration (#3538) acts on the process and the version alone.
-pub declare_vals-len : (vs : List Value) (t : rv.RState × S) → N (rv.declare_vals vs t).1 ≡ N t
-declare_vals-len vs t = grind
-
 pub declare-call-len : (vv : rv.Vals) (t : rv.RState × S) → N (rv.then_vals (vv, t) (λ vs u. rv.declare_vals vs u)).1 ≡ N t
 declare-call-len vv t = keeps-split-step (Same N) (same-refl N) (rv.vals_split vv) t (λ vs u. rv.declare_vals vs u)
   (λ vs u. declare_vals-len vs u)
@@ -573,6 +602,138 @@ place-len go d hg hd r t =
   ]
 
 
+-- ---- A definition's computed types, and what it defines (#975)
+
+abbrev Kept : (rv.RState × S → rv.Flow × (rv.RState × S)) → Type 0
+Kept run = (t : rv.RState × S) → N (run t).1 ≡ N t
+
+call_top-len : (vs : List Value) → Kept (rv.call_top_r ca vs)
+call_top-len [] s = refl
+call_top-len (v ∷ vs) s = value-call-len v vs s
+
+pub tnode-len : (nd : TNode) (vs : List Value) → Kept (rv.tnode_r ca nd vs)
+tnode-len (tn_name x) vs s = refl
+tnode-len (tn_slot k) vs s = refl
+tnode-len (tn_lit l) vs s = refl
+tnode-len (tn_sym x) vs s = refl
+tnode-len (tn_core x) vs s = refl
+tnode-len (tn_top x) vs s = refl
+tnode-len (tn_apply n) vs s = refl
+tnode-len (tn_call n) vs s = call_top-len (rv.over (n + 1) vs) s
+tnode-len (tn_tvar x lo) vs s = refl
+tnode-len (tn_pick d) vs s = refl
+tnode-len tn_unionall vs s = refl
+
+pub tnodes-len : (ns : List TNode) (vs : List Value) (R : List Value → rv.RState × S → rv.Flow × (rv.RState × S)) → ((ws : List Value) → Kept (R ws)) → Kept (rv.tnodes_r ca ns vs R)
+tnodes-len [] vs R k s = k vs s
+tnodes-len (nd ∷ rest) vs R k s = then-len2 (rv.tnode_r ca nd vs s) _ s (tnode-len nd vs s) (λ v s1. tnodes-len rest _ R k s1)
+
+pub type-len : (t : Option PType) → Kept (rv.type_r ca t)
+type-len (some (tname t)) s = refl
+type-len (some (tcurly ns)) s = tnodes-len ns [] rv.top_r (λ ws s1. refl) s
+type-len (some tva_any) s = refl
+type-len (some (tva explicit ns)) s = tnodes-len ns [] rv.top_r (λ ws s1. refl) s
+type-len (some (tcore t)) s = refl
+type-len (some (tfn f)) s = then-len2 (rv.flow_of (rv.base_named f), s) _ s refl (λ v s1. invoke-len (bytes "typeof") (v ∷ []) s1)
+type-len (some (tcorefn f)) s = then-len2 (rv.flow_of (core_name f), s) _ s refl (λ v s1. invoke-len (bytes "typeof") (v ∷ []) s1)
+type-len none s = refl
+
+pub types-len : (ts : List (Option PType)) (vs : List Value) (R : List Value → rv.RState × S → rv.Flow × (rv.RState × S)) → ((ws : List Value) → Kept (R ws)) → Kept (rv.types_r ca ts vs R)
+types-len [] vs R k s = k vs s
+types-len (t ∷ ts) vs R k s = then-len2 (rv.type_r ca t s) _ s (type-len t s) (λ v s1. types-len ts _ R k s1)
+
+numbered-len : (o : Option ℕ) (go : ℕ → rv.Flow × (rv.RState × S)) (s : rv.RState × S) → ((k : ℕ) → N (go k).1 ≡ N s) → N (rv.numbered_r o go s).1 ≡ N s
+numbered-len (some k) go s h = h k
+numbered-len none go s h = refl
+
+pub method-len : (f : List ℕ) (d : lw.Def) (ts : List (Option PType)) → Kept (rv.method_r ca f d ts)
+method-len f d ts = types-len ts [] _ (λ vs s. numbered-len (rv.body_number (Calls.bodies ca) d) _ s (λ k. define-len (ei.define_mv f vs k (lw.Def.isva d)) s))
+
+-- Static parameters (#975).
+where_vals-len : (g : List ℕ) (r : rv.Vals × (rv.RState × S)) → N (rv.where_vals g r).1 ≡ N r.1
+where_vals-len g (rv.value vs, s) = refl
+where_vals-len g (rv.threw x, s) = refl
+where_vals-len g (rv.broke v, s) = refl
+where_vals-len g (rv.continued, s) = refl
+where_vals-len g (rv.returned v, s) = refl
+where_vals-len g (rv.starved, s) = refl
+
+tv_call-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go → (c : rv.RCtx) (q : Bool) (args : List Res) → Kept (rv.tv_call_r go c q args)
+tv_call-len go hg c true (sc.r_core f ∷ args) s = cond-len s (same f (bytes "TypeVar")) _ _
+  (where_vals-len f (rv.values_r go c args s) ∙ values-len go hg c args s) refl
+tv_call-len go hg c q other s = refl
+
+pub tvar-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go → (c : rv.RCtx) (tv : Res) → Kept (rv.tvar_r go c tv)
+tvar-len go hg c tv = tv_call-len go hg c (lw.is_call (lw.rspine tv).0) (lw.rspine tv).1
+
+pub tvars-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go → (c : rv.RCtx) (env : List (List ℕ × Value)) (ps : List (List ℕ × Res))
+    (k : List (List ℕ × Value) → rv.RState × S → rv.Flow × (rv.RState × S)) → ((e : List (List ℕ × Value)) → Kept (k e)) → Kept (rv.tvars_r go c env ps k)
+tvars-len go hg c env [] k h s = h env s
+tvars-len go hg c env (p ∷ ps) k h s = then-len2 (rv.tvar_r go c p.1 s) _ s (tvar-len go hg c p.1 s)
+  (λ v s1. tvars-len go hg (rv.with_static_r c p.0 v) (env ++ ((p.0, v) ∷ [])) ps k h s1)
+
+pub sig-len : (env : List (List ℕ × Value)) (t : Option PType) → Kept (rv.sig_r ca env t)
+sig-len env (some (tname t)) s = elim (rv.ssa_val t env) as (λ q. N (elim q as (λ _. rv.Flow × (rv.RState × S)) [ | some w ↦ (rv.value w, s) | none ↦ rv.name_r t s ]).1 ≡ N s) [ | some w ↦ refl | none ↦ refl ]
+sig-len env (some (tcurly ns)) s = tnodes-len (lw.picks (rv.env_names_r env) (length env) ns) (rv.env_vals env) rv.top_r (λ ws s1. refl) s
+sig-len env (some (tva explicit ns)) s = tnodes-len (lw.picks (rv.env_names_r env) (length env) ns) (rv.env_vals env) rv.top_r (λ ws s1. refl) s
+sig-len env (some tva_any) s = refl
+sig-len env (some (tcore t)) s = refl
+sig-len env (some (tfn f)) s = type-len (some (tfn f)) s
+sig-len env (some (tcorefn f)) s = type-len (some (tcorefn f)) s
+sig-len env none s = refl
+
+pub sigs-len : (env : List (List ℕ × Value)) (ts : List (Option PType)) (vs : List Value) (R : List Value → rv.RState × S → rv.Flow × (rv.RState × S)) → ((ws : List Value) → Kept (R ws)) → Kept (rv.sigs_r ca env ts vs R)
+sigs-len env [] vs R k s = k vs s
+sigs-len env (t ∷ ts) vs R k s = then-len2 (rv.sig_r ca env t s) _ s (sig-len env t s) (λ v s1. sigs-len env ts _ R k s1)
+
+pub wmethod-len : (f : List ℕ) (d : lw.Def) (ts : List (Option PType)) (env : List (List ℕ × Value)) → Kept (rv.wmethod_r ca f d ts env)
+wmethod-len f d ts env = sigs-len env ts [] _ (λ vs s. numbered-len (rv.body_number (Calls.bodies ca) d) _ s (λ k. define-len (ei.define_wmv f vs (rv.env_vals env) k (lw.Def.isva d)) s))
+
+where-method-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go → (c : rv.RCtx) (ps : List (List ℕ × Res)) (f : List ℕ) (d : lw.Def) (ts : List (Option PType)) → Kept (rv.where_method_r ca go c ps f d ts)
+where-method-len go hg c ps f d ts s =
+  let tl = tvars-len go hg c [] ps (rv.wmethod_r ca f d ts) (wmethod-len f d ts) in
+  cond-len s (eqb (length f) 0) _ _ (then-len2 (rv.tvars_r go c [] ps (rv.wmethod_r ca f d ts) s) _ s (tl s) (λ u s1. refl))
+    (then-len2 (rv.then_r (rv.define_r (declare_m f) s) (λ u s1. rv.tvars_r go c [] ps (rv.wmethod_r ca f d ts) s1)) _ s
+      (then-len2 (rv.define_r (declare_m f) s) _ s (define-len (declare_m f) s) (λ u s1. tl s1)) (λ u s1. refl))
+
+wstruct-len : (t : List ℕ) (mu : Bool) (ns : List (List ℕ)) (sup : Option PType) (ts : List (Option PType)) (env : List (List ℕ × Value)) → Kept (rv.wstruct_r ca t mu ns sup ts env)
+wstruct-len t mu ns sup ts env = sigs-len env (sup ∷ ts) [] _ (λ vs s. define-len (declare_param_v t mu ns (rv.value_at vs 0) (drop 1 vs) (rv.env_vals env)) s)
+
+where-len : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go → (c : rv.RCtx) (ps : List (List ℕ × Res)) (m : Res) → Kept (rv.where_r ca go c ps m)
+where-len go hg c ps (r_method f at ns ts body) s =
+  cond-len s (is_some (Calls.bodies ca) && ((lw.va_ok ts && rv.plain body) && lw.distinct (lw.part_names ps))) _ _
+    (where-method-len go hg c ps f (rv.def_of f at ns ts (lw.strip body)) ts s) refl
+where-len go hg c ps (r_struct_decl at t sup mu ns ts dc ninit) s =
+  cond-len s (is_some (Calls.bodies ca) && (not (lw.any_names t (sup ∷ ts)) && lw.distinct (lw.part_names ps))) _ _
+    (tvars-len go hg c [] ps (rv.wstruct_r ca t mu ns sup ts) (wstruct-len t mu ns sup ts) s) refl
+where-len go hg c ps other s = refl
+
+pub struct-len : (t : List ℕ) (sup : Option PType) (mu : Bool) (ns : List (List ℕ)) (ts : List (Option PType)) (ninit : ℕ) → Kept (rv.struct_r ca t sup mu ns ts ninit)
+struct-len t sup mu ns ts ninit = types-len (sup ∷ ts) [] _ (λ vs s. define-len (declare_struct_v t mu ns (rv.value_at vs 0) (drop 1 vs) ninit) s)
+
+method-node-len : (f : List ℕ) (site : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res) → Kept (rv.method_node_r ca f site ns ts body)
+method-node-len f site ns ts body s =
+  let d = rv.def_of f site ns ts (lw.strip body) in
+  cond-len s (is_some (Calls.bodies ca) && (lw.va_ok ts && rv.plain body)) _ _
+    (cond-len s (eqb (length f) 0) _ _ (then-len2 (rv.method_r ca f d ts s) _ s (method-len f d ts s) (λ u s1. refl))
+      (then-len2 (rv.then_r (rv.define_r (declare_m f) s) (λ u s1. rv.method_r ca f d ts s1)) _ s
+        (then-len2 (rv.define_r (declare_m f) s) _ s (define-len (declare_m f) s) (λ u s1. method-len f d ts s1)) (λ u s1. refl))) refl
+
+ctors-len : (site : ℕ) (t : List ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) → Kept (rv.ctors_r ca site t ns ts)
+ctors-len site t ns ts s =
+  let d1 = rv.def_of t site (bytes "#self#" ∷ ns) (lw.ctor_types t 1 ts) (r_new t ns []) in
+  let t2 = replicate (length ts) none in
+  let d2 = rv.def_of t site (bytes "#self#" ∷ ns) t2 (r_new t ns (lw.conv_flags ts)) in
+  cond-len s (any_flag (lw.conv_flags ts)) _ _
+    (then-len2 (rv.method_r ca t d1 (lw.ctor_types t 1 ts) s) _ s (method-len t d1 (lw.ctor_types t 1 ts) s) (λ u s1. method-len t d2 t2 s1))
+    (method-len t d1 (lw.ctor_types t 1 ts) s)
+
+struct-node-len : (site : ℕ) (t : List ℕ) (sup : Option PType) (mu : Bool) (ns : List (List ℕ)) (ts : List (Option PType)) (dc : Bool) (ninit : ℕ)
+    → Kept (rv.struct_node_r ca site t sup mu ns ts dc ninit)
+struct-node-len site t sup mu ns ts dc ninit s = cond-len s (not (lw.any_names t ts)) _ _
+  (cond-len s dc _ _ (then-len2 (rv.struct_r ca t sup mu ns ts ninit s) _ s (struct-len t sup mu ns ts ninit s) (λ u s1. ctors-len site t ns ts s1))
+    (struct-len t sup mu ns ts ninit s)) refl
+
 -- So `reval` keeps it, at every fuel.
 pub reval-len : (f : ℕ) → Keeps (rv.reval ca f)
 reval-len zero c r t = refl
@@ -593,11 +754,8 @@ reval-len (suc f) c (sc.init k v body) t =
 reval-len (suc f) c (sc.r_seq x y) t = then-len2 (rv.reval ca f c x t) _ t (reval-len f c x t) (λ w s1. reval-len f c y s1)
 reval-len (suc f) c (sc.r_ssa_let x v body) t =
   then-len2 (rv.reval ca f c v t) _ t (reval-len f c v t) (λ w s1. reval-len f (rv.with_ssa_r c x w) body s1)
-reval-len (suc f) c (sc.r_ssa_ref x) t =
-  elim (rv.ssa_val x (rv.RCtx.ssa c)) as (λ o. rv.ssa_val x (rv.RCtx.ssa c) ≡ o → N (rv.reval ca (suc f) c (sc.r_ssa_ref x) t).1 ≡ N t) [
-    | some w ↦ λ e. grind (e)
-    | none ↦ λ e. grind (e)
-  ] refl
+reval-len (suc f) c (sc.r_ssa_ref x) t = ssa-len x c t
+reval-len (suc f) c (sc.r_static k) t = static-len k c t
 reval-len (suc f) c sc.void t = refl
 reval-len (suc f) c (sc.r_head h) t = node-len f (rv.reval ca f) (reval-len f) c h [] t
 reval-len (suc f) c (sc.r_app g a) t =
@@ -612,4 +770,13 @@ reval-len (suc f) c (sc.loop later it body) t =
 reval-len (suc f) c (sc.take_slot k) t = set_local-len k (rv.RCtx.elem c) t
 reval-len (suc f) c (sc.take_global x) t = then-len2 (rv.store_global x (rv.RCtx.elem c) t) _ t (store-len x (rv.RCtx.elem c) t) (λ w s1. refl)
 reval-len (suc f) c sc.r_elem t = refl
+reval-len (suc f) c (r_type_decl n none) t = then-len2 (rv.super_r none t) (λ w s1. rv.define_r (declare_type_v n w) s1) t refl (λ w s1. define-len (declare_type_v n w) s1)
+reval-len (suc f) c (r_type_decl n (some x)) t = then-len2 (rv.super_r (some x) t) _ t refl (λ w s1. define-len (declare_type_v n w) s1)
+reval-len (suc f) c r_latest t = refl
+reval-len (suc f) c (r_const x) t = then-len2 (rv.ssa_r const_ssa c t) _ t (ssa-len const_ssa c t) (λ w s1. then-len2 (rv.define_r (declare_const_v x w) s1) _ s1 (define-len (declare_const_v x w) s1) (λ u s2. refl))
+reval-len (suc f) c (r_gtype x) t = then-len2 (rv.ssa_r gtype_ssa c t) _ t (ssa-len gtype_ssa c t) (λ w s1. define-len (declare_global_v x w) s1)
+reval-len (suc f) c (r_fn_decl x) t = then-len2 (rv.define_r (declare_m x) t) _ t (define-len (declare_m x) t) (λ u s1. refl)
+reval-len (suc f) c (r_struct_decl site w sup mu ns ts dc ninit) t = struct-node-len site w sup mu ns ts dc ninit t
+reval-len (suc f) c (r_method x site ns ts body) t = method-node-len x site ns ts body t
+reval-len (suc f) c (sc.r_where x tv m) t = where-len (rv.reval ca f) (reval-len f) c ((x, tv) ∷ (lw.where_parts m).0) (lw.where_parts m).1 t
 reval-len (suc f) c other t = grind

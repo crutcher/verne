@@ -6,10 +6,10 @@
 //! `Base.get_world_counter()` asks the foreign one. `reval_calls` is the entry, and `reval_under` is it with no method bodies.
 
 use base::values::{Exception, Outcome, Value, VarScope};
-use crate::{copy_ptype, PType};
+use crate::{copy_ptype, PType, TNode};
 use core::marker::Model;
 use eval::binding::{Binding as Told, Noting, Wrote};
-use eval::eval_ir::{Pick, Valued};
+use eval::eval_ir::{Control, Pick, Stepped, Valued};
 use eval::code::Code;
 use eval::foreign::Foreign;
 use eval::process::{self, Event, Process};
@@ -19,12 +19,14 @@ use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
+use crate::linearize::{any_flag, any_names, names_it, any_types, conv_flags, ctor_types, last_va, self_and, strip, va_ok, Def};
+use crate::linearize::{distinct, is_call, nth_static, part_names, picks, where_parts};
 use crate::linearize::{any_kw, block_app_l, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
 use ir::linear::LTarget;
 use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌, ◌++◌ };
-ghost { from native.List use length, drop };
+ghost { from native.List use length, drop, take };
 ghost { from std.Option use Option };
 ghost { use Rattle.lower.specs.Reval as rv };
 ghost { use Rattle.eval.specs.Eval as e };
@@ -35,7 +37,7 @@ ghost { use Rattle.eval.specs.Binding as bd };
 ghost { from Rattle.eval.types use binding-Noting as Noting };
 ghost { use Rattle.eval.specs.EvalIr as ei };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
-ghost { from Rattle.base.specs use int, unsupported };
+ghost { from Rattle.base.specs use int, nothing, unsupported };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.lower.specs.Lower as lw };
 ghost { from Rattle.eval.specs.EvalIr use core_name };
@@ -121,13 +123,15 @@ pub struct RCtx {
     pub ssa: Vec<(Vec<u8>, Value)>,
     /// The exception the innermost catch block around the node handles (#1637), if any.
     pub caught: Option<Box<Exception>>,
+    /// The static parameters of the enclosing `where` (#975), the first outermost.
+    pub statics: Vec<Vec<u8>>,
 }
 
 impl Model for RCtx {
     ghost Value = { rv.RCtx };
     ghost RCtx = {
-        λ names in_loop target pos count elem ssa caught.
-            record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa; caught = caught }
+        λ names in_loop target pos count elem ssa caught statics.
+            record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa; caught = caught; statics = statics }
     };
 }
 
@@ -163,7 +167,16 @@ fn with_ssa_r(c: &RCtx, x: Vec<u8>, w: Value) -> RCtx
     for p in &c.ssa {
         ssa.push((copy(&p.0), p.1.clone()));
     }
-    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa, caught: c.caught.clone() }
+    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa, caught: c.caught.clone(), statics: copy_names(&c.statics) }
+}
+
+/// The context with the static parameter `x` bound to `w` too (`rv.with_static_r`, #975).
+fn with_static_r(c: &RCtx, x: &[u8], w: Value) -> RCtx
+    ensures { result ≡ rv.with_static_r c.now x.now w }
+{
+    let mut inner = with_ssa_r(c, copy(x), w);
+    inner.statics.push(copy(x));
+    inner
 }
 
 
@@ -458,6 +471,11 @@ fn call_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, s: 
         Some(Res::Global(g)) => read_call_r(host, f, c, &Res::Global(g), rest, s),
         Some(Res::Slot(k)) => read_call_r(host, f, c, &Res::Slot(k), rest, s),
         Some(Res::CoreRef(g)) => core_call_r(host, f, c, g, rest, s),
+        // A global of Base (#2351): `convert`, for a typed `const`.
+        Some(Res::Top(g)) => {
+            let vals = values_r(host, f, c, rest, s);
+            call_vals(host, &g, vals, s)
+        }
         // A callee that `desugar` bound to a name (#1659).
         Some(Res::SsaRef(x)) => match ssa_val(&x, &c.ssa) {
             Some(_) => read_call_r(host, f, c, &Res::SsaRef(x), rest, s),
@@ -479,6 +497,9 @@ fn core_call_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, g: Vec<u8>, r
     if where_name(&g) {
         return where_vals(&g, vals, s);
     }
+    if lowered_decl(&g) {
+        return decl_vals(&g, vals, s);
+    }
     call_vals(host, &core_callee(true, g), vals, s)
 }
 
@@ -488,6 +509,19 @@ fn core_r(x: &[u8]) -> Flow<Value>
     ensures { result ≡ rv.flow_of (core_name x.now) }
 {
     flow_of(eval::eval_ir::core_name(x))
+}
+
+/// A global of Base as a value (`rv.base_named`, #2064): what the static table names, or an intrinsic.
+fn top_r(x: &[u8]) -> Flow<Value>
+    ensures { result ≡ rv.flow_of (rv.base_named x.now) }
+{
+    match eval::eval::base_name(x) {
+        Outcome::Ok(v) => match eval::builtins::intrinsic_of(x) {
+            Some(w) => Flow::Val(w),
+            None => Flow::Val(v),
+        },
+        Outcome::Thrown(_) => Flow::Stop(Stop::Threw(Exception::Refused(6008))),
+    }
 }
 
 /// An argument after Julia's first pass (`rv.RArg`): its value, or a simple one to read later.
@@ -789,6 +823,29 @@ fn where_vals<O: Told, F: Foreign>(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RSt
     }
 }
 
+/// Whether a global of Core is a declaration that lowering calls beside a definition (`rv.lowered_decl`, #975).
+fn lowered_decl(g: &[u8]) -> bool
+    ensures { result ≡ rv.lowered_decl g.now }
+{
+    lexer::scan::same(g, b"#constfields") | lexer::scan::same(g, b"declare_global")
+}
+
+/// That declaration `g` on the values (`rv.decl_vals`, #975), as `eval_ir` runs it.
+fn decl_vals<O: Told, F: Foreign>(g: &[u8], vals: Flow<Vec<Value>>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.decl_vals g.now (vals, s.old)).0 }
+    ensures state { s.new ≡ (rv.decl_vals g.now (vals, s.old)).1 }
+{
+    match vals {
+        Flow::Val(vs) => {
+            if lexer::scan::same(g, b"#constfields") {
+                return flow_of(eval::define::const_fields(&vs, &mut s.process.store.defs));
+            }
+            declare_vals(&vs, s)
+        }
+        Flow::Stop(sx) => Flow::Stop(sx),
+    }
+}
+
 /// The third value, if there is one (`rv.third_v`).
 fn third_v(vs: &[Value]) -> Value
     ensures { result ≡ rv.third_v vs.now }
@@ -857,7 +914,7 @@ fn indices_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, t: &Value, k: u
         Some(i) => {
             let at = RCtx {
                 names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
-                caught: c.caught.clone(),
+                caught: c.caught.clone(), statics: copy_names(&c.statics),
             };
             match reval(host, f, &at, i, s) {
                 Flow::Val(v) => {
@@ -924,6 +981,685 @@ fn global_r<O: Told, F: Foreign>(host: &Host, x: &[u8], c: &RCtx, s: &mut RState
         }
     }
     flow_of(eval::eval_ir::read_global(s.at, x, &s.process))
+}
+
+/// A type definition's supertype: its name's global, or `Any` (`rv.super_r`).
+fn super_r<O: Told, F: Foreign>(sup: Option<Vec<u8>>, s: &RState<O, F>) -> Flow<Value>
+    ensures { ◌≡◌ {A = rv.Flow × rv.Held O F} (result, s.now) (rv.super_r sup s.now) }
+{
+    match sup {
+        Some(x) => flow_of(eval::eval_ir::read_global(s.at, &x, &s.process)),
+        None => core_r(b"Any"),
+    }
+}
+
+/// A step's outcome as a flow (`rv.control_flow`, #975).
+fn flow_done(r: Stepped) -> Flow<Value>
+    ensures { result ≡ rv.control_flow r }
+{
+    match r {
+        Stepped::Done(Control::Next) => Flow::Val(Value::Nothing),
+        Stepped::Done(_) => Flow::Stop(Stop::Threw(Exception::Refused(6000))),
+        Stepped::Fail(y) => Flow::Stop(Stop::Threw(y)),
+    }
+}
+
+/// A declaration's outcome `r`, then `latestworld` (the rest of `rv.define_r`, #975).
+fn defined_r<O: Told, F: Foreign>(r: Stepped, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.then_r (rv.control_flow r, s.old) (λ u s1. (rv.value nothing, rv.at_newest s1))).0 }
+    ensures state { s.new ≡ (rv.then_r (rv.control_flow r, s.old) (λ u s1. (rv.value nothing, rv.at_newest s1))).1 }
+{
+    match flow_done(r) {
+        Flow::Val(_) => {
+            s.at = eval::store::newest(&s.process);
+            Flow::Val(Value::Nothing)
+        }
+        other => other,
+    }
+}
+
+/// The type `t` declared under the supertype `v` (#975, #4646).
+fn declare_type_r<O: Told, F: Foreign>(t: &[u8], v: &Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_type_v t.now v.now) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_type_v t.now v.now) s.old).1 }
+{
+    let r = eval::eval_ir::declare_type_to(t, v, &mut s.process);
+    defined_r(r, s)
+}
+
+/// `x` declared a constant of the value `v` (#975).
+fn declare_const_r<O: Told, F: Foreign>(x: &[u8], v: Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_const_v x.now v) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_const_v x.now v) s.old).1 }
+{
+    let r = eval::eval_ir::declare_const_to(x, v, &mut s.process);
+    defined_r(r, s)
+}
+
+/// The global `x` given the type `t` (#975).
+fn declare_gtype_r<O: Told, F: Foreign>(x: &[u8], t: &Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_global_v x.now t.now) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_global_v x.now t.now) s.old).1 }
+{
+    let r = eval::eval_ir::declare_global_to(x, t, &mut s.process);
+    defined_r(r, s)
+}
+
+/// `f` declared a function (#975).
+fn declare_function_r<O: Told, F: Foreign>(f: &[u8], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_m f.now) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_m f.now) s.old).1 }
+{
+    let r = eval::eval_ir::declare_function_to(f, &mut s.process);
+    defined_r(r, s)
+}
+
+/// Whether the body `ci` is of the kind of `r` (`rv.same_kind`, #975): of a struct's two default constructors, only the
+/// converting one is longer than `new`.
+fn same_kind(r: &Res, ci: &Code) -> bool
+    ensures { result ≡ rv.same_kind r.now ci.now }
+{
+    match r {
+        Res::New(_, _, cs) => {
+            if any_flag(cs) { ci.code.len() > 3 } else { !(ci.code.len() > 3) }
+        }
+        _ => true,
+    }
+}
+
+/// Whether the program's body `ci` is the definition `d`'s (`rv.is_body`, #975).
+fn is_body(d: &Def, ci: &Code) -> bool
+    ensures { result ≡ rv.is_body d.now ci.now }
+{
+    let here = match ci.site { Some(w) => w == d.site, None => false };
+    let va = if ci.isva { d.isva } else { !d.isva };
+    here & (ci.nargs == d.nargs) & va & same_kind(&d.body, ci)
+}
+
+/// The number of `d`'s body among `bs`, which start at `k` (`rv.find_body`, #975): the last that is its.
+fn find_body(d: &Def, bs: &[Code], k: usize) -> Option<usize>
+    requires { k + length bs.now < 2 ^ 64 }
+    ensures { result ≡ rv.find_body d.now bs.now k }
+{
+    match bs.split_first() {
+        None => None,
+        Some((ci, rest)) => match find_body(d, rest, k + 1) {
+            Some(j) => Some(j),
+            None => if is_body(d, ci) { Some(k) } else { None },
+        },
+    }
+}
+
+/// The same among a program's bodies (`rv.body_number`, #975); with none, no number.
+fn body_number(bodies: &Option<Vec<Code>>, d: &Def) -> Option<usize>
+    ensures { result ≡ rv.body_number bodies.now d.now }
+{
+    match bodies {
+        Some(bs) => find_body(d, bs, 0),
+        None => None,
+    }
+}
+
+/// A method's definition as lowering records it (`rv.def_of`, #975).
+fn def_of(f: &[u8], at: usize, ns: Vec<Vec<u8>>, ts: &[Option<PType>], body: Res) -> Def
+    ensures { result ≡ rv.def_of f.now at ns ts.now body }
+{
+    let nargs = if f.len() == 0 { ts.len().saturating_add(0) } else { ts.len().saturating_add(1) };
+    Def { names: ns, nargs, isva: last_va(ts), body, site: at }
+}
+
+/// `Any`, as an operand of it reads (`rv.any_core`).
+fn any_core() -> Value
+    ensures { result ≡ rv.any_core }
+{
+    match eval::eval_ir::core_value(b"Any") {
+        Some(v) => v,
+        None => Value::Nothing,
+    }
+}
+
+/// The value at a place, or `Any` (`rv.value_at`).
+fn value_at(vs: &[Value], i: usize) -> Value
+    ensures { result ≡ rv.value_at vs.now i }
+{
+    if i < vs.len() { vs[i].clone() } else { any_core() }
+}
+
+/// The values from place `n` on, copied.
+fn values_from(vs: &[Value], n: usize) -> Vec<Value>
+    ensures { result ≡ drop n vs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = n;
+    while i < vs.len() {
+        out.push(vs[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The values before place `n`, copied.
+fn values_to(vs: &[Value], n: usize) -> Vec<Value>
+    ensures { result ≡ take n vs.now }
+{
+    match vs.split_first() {
+        None => Vec::new(),
+        Some((v, rest)) => {
+            if n == 0 { return Vec::new(); }
+            let mut out: Vec<Value> = Vec::new();
+            out.push(v.clone());
+            let mut more = values_to(rest, n - 1);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// How many of `len` values are left when the node `nd` has taken its own (`rv.takes`).
+fn left_by(nd: &TNode, len: usize) -> usize
+    ensures { result ≡ len - rv.takes nd.now }
+{
+    match nd {
+        TNode::Apply(n) => len.saturating_sub(*n).saturating_sub(1),
+        TNode::Call(n) => len.saturating_sub(*n).saturating_sub(1),
+        TNode::TVar(_, _) => len.saturating_sub(1),
+        TNode::UnionAll => len.saturating_sub(2),
+        _ => len,
+    }
+}
+
+/// A call of the first value with the rest (`rv.call_top_r`, #975).
+fn call_top_r<O: Told, F: Foreign>(host: &Host, vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.call_top_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) vs) s.old result s.new }
+{
+    match vs.split_first() {
+        None => Flow::Stop(Stop::Threw(Exception::Refused(6001))),
+        Some((v, rest)) => value_call_r(host, v.clone(), values_from(rest, 0), s),
+    }
+}
+
+/// One node of a computed type on the values before it (`rv.tnode_r`, #975).
+fn tnode_r<O: Told, F: Foreign>(host: &Host, nd: &TNode, vs: &[Value], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.tnode_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) nd.now vs.now) s.old result s.new }
+{
+    let m = left_by(nd, vs.len());
+    match nd {
+        TNode::Name(x) => flow_of(eval::eval_ir::read_global(s.at, x, &s.process)),
+        TNode::Lit(l) => match eval::eval::lit_value(l) {
+            Outcome::Ok(v) => Flow::Val(v),
+            Outcome::Thrown(_) => unreachable_r(),
+        },
+        TNode::Sym(x) => Flow::Val(Value::Symbol(Box::new(copy(x)))),
+        TNode::CoreRef(x) => core_r(x),
+        TNode::TopRef(x) => top_r(x),
+        TNode::Apply(_) => apply_vals(Flow::Val(values_from(vs, m)), s),
+        TNode::TVar(x, lo) => {
+            let mut ws: Vec<Value> = Vec::new();
+            ws.push(Value::Symbol(Box::new(copy(x))));
+            let mut top = values_from(vs, m);
+            ws.append(&mut top);
+            if *lo {
+                ws.push(any_core());
+            }
+            where_vals(b"TypeVar", Flow::Val(ws), s)
+        }
+        TNode::Pick(d) => Flow::Val(value_at(vs, vs.len().saturating_sub(d.saturating_add(1)))),
+        TNode::UnionAll => where_vals(b"UnionAll", Flow::Val(values_from(vs, m)), s),
+        TNode::Call(_) => call_top_r(host, values_from(vs, m), s),
+        TNode::Slot(_) => unreachable_r(),
+    }
+}
+
+/// A computed type: its nodes in order, and the value on top (`rv.tnodes_r` to `rv.top_r`, #975).
+fn tnodes_r<O: Told, F: Foreign>(host: &Host, ns: &[TNode], vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.tnodes_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) ns.now vs rv.top_r) s.old result s.new }
+{
+    match ns.split_first() {
+        None => Flow::Val(value_at(&vs, vs.len().saturating_sub(1))),
+        Some((nd, rest)) => match tnode_r(host, nd, &vs, s) {
+            Flow::Val(v) => {
+                let mut left = values_to(&vs, left_by(nd, vs.len()));
+                left.push(v);
+                tnodes_r(host, rest, left, s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// `typeof` of the function `f` read (`rv.type_r`'s last two cases, #975).
+fn typeof_r<O: Told, F: Foreign>(host: &Host, f: Flow<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.then_r (f, z) (λ v s1. rv.invoke_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) (bytes "typeof") (v ∷ []) s1)) s.old result s.new }
+{
+    match f {
+        Flow::Val(v) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.push(v);
+            invoke_r(host, b"typeof", vs, s)
+        }
+        other => other,
+    }
+}
+
+/// A type as a definition takes it (`rv.type_r`, #975).
+fn type_r<O: Told, F: Foreign>(host: &Host, t: &Option<PType>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.type_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) t.now) s.old result s.new }
+{
+    match t {
+        Some(PType::Name(x)) => flow_of(eval::eval_ir::read_global(s.at, x, &s.process)),
+        Some(PType::Curly(ns)) => tnodes_r(host, ns, Vec::new(), s),
+        Some(PType::Va(_, ns)) => tnodes_r(host, ns, Vec::new(), s),
+        Some(PType::CoreType(x)) => core_r(x),
+        Some(PType::Fn(f)) => typeof_r(host, top_r(f), s),
+        Some(PType::CoreFn(f)) => typeof_r(host, core_r(f), s),
+        _ => Flow::Val(any_core()),
+    }
+}
+
+/// The method `d` of `f` on the types that `vs` are, if its body is the program's (the end of `rv.method_r`, #975).
+fn define_method_r<O: Told, F: Foreign>(host: &Host, f: &[u8], d: &Def, vs: &[Value], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.numbered_r (rv.body_number host.now.bodies d.now) (λ k. rv.define_r (ei.define_mv f.now vs.now k (lw.Def.isva d.now)) s.old) s.old).0 }
+    ensures state { s.new ≡ (rv.numbered_r (rv.body_number host.now.bodies d.now) (λ k. rv.define_r (ei.define_mv f.now vs.now k (lw.Def.isva d.now)) s.old) s.old).1 }
+{
+    match body_number(&host.bodies, d) {
+        Some(k) => {
+            let r = eval::eval_ir::define_method_to(f, vs, k, d.isva, &mut s.process);
+            defined_r(r, s)
+        }
+        None => Flow::Stop(Stop::Threw(Exception::Refused(6002))),
+    }
+}
+
+/// The types `ts` in order, put after `vs`, then the method defined on them all (`rv.method_r`, #975).
+fn method_types_r<O: Told, F: Foreign>(host: &Host, f: &[u8], d: &Def, ts: &[Option<PType>], vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.types_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) ts.now vs (λ ws s1. rv.numbered_r (rv.body_number (rv.Host.bodies host.now) d.now) (λ k. rv.define_r (ei.define_mv f.now ws k (lw.Def.isva d.now)) s1) s1)) s.old result s.new }
+{
+    match ts.split_first() {
+        None => define_method_r(host, f, d, &vs, s),
+        Some((t, rest)) => match type_r(host, t, s) {
+            Flow::Val(v) => {
+                let mut all = vs;
+                all.push(v);
+                method_types_r(host, f, d, rest, all, s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// A method defined (`rv.method_r`, #975).
+fn method_r<O: Told, F: Foreign>(host: &Host, f: &[u8], d: &Def, ts: &[Option<PType>], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.method_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f.now d.now ts.now) s.old result s.new }
+{
+    method_types_r(host, f, d, ts, Vec::new(), s)
+}
+
+/// The names bound in an environment (`rv.env_names_r`, #975).
+fn bound_names(env: &[(Vec<u8>, Value)]) -> Vec<Vec<u8>>
+    ensures { result ≡ rv.env_names_r env.now }
+{
+    match env.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            out.push(copy(&p.0));
+            let mut more = bound_names(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// The values bound in it (`rv.env_vals`, #975).
+fn bound_vals(env: &[(Vec<u8>, Value)]) -> Vec<Value>
+    ensures { result ≡ rv.env_vals env.now }
+{
+    match env.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => {
+            let mut out: Vec<Value> = Vec::new();
+            out.push(p.1.clone());
+            let mut more = bound_vals(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// A computed type under static parameters (`rv.sig_nodes_r`, #975).
+fn sig_nodes_r<O: Told, F: Foreign>(host: &Host, env: &[(Vec<u8>, Value)], ns: &[TNode], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.sig_nodes_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) env.now ns.now) s.old result s.new }
+{
+    let names = bound_names(env);
+    let ps = picks(&names, env.len(), ns);
+    tnodes_r(host, &ps, bound_vals(env), s)
+}
+
+/// A signature's type under static parameters (`rv.sig_r`, #975).
+fn sig_r<O: Told, F: Foreign>(host: &Host, env: &[(Vec<u8>, Value)], t: &Option<PType>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.sig_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) env.now t.now) s.old result s.new }
+{
+    match t {
+        Some(PType::Name(x)) => match ssa_val(x, env) {
+            Some(w) => Flow::Val(w),
+            None => flow_of(eval::eval_ir::read_global(s.at, x, &s.process)),
+        },
+        Some(PType::Curly(ns)) => sig_nodes_r(host, env, ns, s),
+        Some(PType::Va(_, ns)) => sig_nodes_r(host, env, ns, s),
+        _ => type_r(host, t, s),
+    }
+}
+
+/// The method `d` of `f` on the types that `vs` are and the static parameters `ws` (the end of `rv.wmethod_r`, #975).
+fn define_wmethod_r<O: Told, F: Foreign>(host: &Host, f: &[u8], d: &Def, vs: &[Value], ws: &[Value], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.numbered_r (rv.body_number host.now.bodies d.now) (λ k. rv.define_r (ei.define_wmv f.now vs.now ws.now k (lw.Def.isva d.now)) s.old) s.old).0 }
+    ensures state { s.new ≡ (rv.numbered_r (rv.body_number host.now.bodies d.now) (λ k. rv.define_r (ei.define_wmv f.now vs.now ws.now k (lw.Def.isva d.now)) s.old) s.old).1 }
+{
+    match body_number(&host.bodies, d) {
+        Some(k) => {
+            let r = eval::eval_ir::define_wmethod_to(f, vs, ws, k, d.isva, &mut s.process);
+            defined_r(r, s)
+        }
+        None => Flow::Stop(Stop::Threw(Exception::Refused(6002))),
+    }
+}
+
+/// The types `ts` in order, put after `vs`, then the method defined on them all and on the static parameters (`rv.sigs_r`, #975).
+fn wmethod_types_r<O: Told, F: Foreign>(host: &Host, f: &[u8], d: &Def, env: &[(Vec<u8>, Value)], ts: &[Option<PType>], vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.sigs_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) env.now ts.now vs (λ ws s1. rv.numbered_r (rv.body_number (rv.Host.bodies host.now) d.now) (λ k. rv.define_r (ei.define_wmv f.now ws (rv.env_vals env.now) k (lw.Def.isva d.now)) s1) s1)) s.old result s.new }
+{
+    match ts.split_first() {
+        None => define_wmethod_r(host, f, d, &vs, &bound_vals(env), s),
+        Some((t, rest)) => match sig_r(host, env, t, s) {
+            Flow::Val(v) => {
+                let mut all = vs;
+                all.push(v);
+                wmethod_types_r(host, f, d, env, rest, all, s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// A static parameter's bound, a call of Core's `TypeVar` (`rv.tv_call_r`, #975), the arguments the latest first.
+fn tv_call_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.tv_call_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now true (reverse rev)) s.old result s.new }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Res::CoreRef(g)) => {
+            if !lexer::scan::same(&g, b"TypeVar") {
+                return unreachable_r();
+            }
+            let vals = values_r(host, f, c, rest, s);
+            where_vals(&g, vals, s)
+        }
+        _ => unreachable_r(),
+    }
+}
+
+/// A static parameter's `TypeVar` (`rv.tvar_r`, #975).
+fn tvar_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, tv: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.tvar_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now tv) s.old result s.new }
+{
+    let (bot, rev) = rspine_go(tv, Vec::new());
+    if is_call(&bot) {
+        tv_call_r(host, f, c, rev, s)
+    } else {
+        unreachable_r()
+    }
+}
+
+/// The static parameters `ps` in order, put after `env`, then the method `d` of `name` defined under them (`rv.tvars_r`, #975).
+fn tvars_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, env: Vec<(Vec<u8>, Value)>, ps: &[(Vec<u8>, Res)], name: &[u8], d: &Def, ts: &[Option<PType>], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.tvars_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now env ps.now (rv.wmethod_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) name.now d.now ts.now)) s.old result s.new }
+{
+    match ps.split_first() {
+        None => wmethod_types_r(host, name, d, &env, ts, Vec::new(), s),
+        Some((p, rest)) => match tvar_r(host, f, c, dup_res(&p.1), s) {
+            Flow::Val(w) => {
+                let inner = with_static_r(c, &p.0, w.clone());
+                let mut all = env;
+                all.push((copy(&p.0), w));
+                tvars_r(host, f, &inner, all, rest, name, d, ts, s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// The method `d` of `name` defined under its static parameters, then `name` read (the end of `rv.where_method_r`, #975).
+fn where_read_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, ps: &[(Vec<u8>, Res)], name: &[u8], d: &Def, ts: &[Option<PType>], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.then_r (rv.tvars_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now [] ps.now (rv.wmethod_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) name.now d.now ts.now) z) (λ u s1. rv.name_r name.now s1)) s.old result s.new }
+{
+    match tvars_r(host, f, c, Vec::new(), ps, name, d, ts, s) {
+        Flow::Val(_) => flow_of(eval::eval_ir::read_global(s.at, name, &s.process)),
+        other => other,
+    }
+}
+
+/// A method's definition with static parameters (`rv.where_method_r`, #975).
+fn where_method_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, ps: &[(Vec<u8>, Res)], name: &[u8], d: &Def, ts: &[Option<PType>], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.where_method_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now ps.now name.now d.now ts.now) s.old result s.new }
+{
+    if name.len() == 0 {
+        return match tvars_r(host, f, c, Vec::new(), ps, name, d, ts, s) {
+            Flow::Val(_) => Flow::Val(Value::Nothing),
+            other => other,
+        };
+    }
+    match declare_function_r(name, s) {
+        Flow::Val(_) => where_read_r(host, f, c, ps, name, d, ts, s),
+        other => other,
+    }
+}
+
+/// The struct `t` with the parameters `ws` declared on the values of its supertype and its fields' types (the end of `rv.wstruct_r`, #975).
+fn declare_param_r<O: Told, F: Foreign>(t: &[u8], mu: bool, ns: &[Vec<u8>], vs: &[Value], ws: &[Value], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_param_v t.now mu ns.now (rv.value_at vs.now 0) (drop 1 vs.now) ws.now) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_param_v t.now mu ns.now (rv.value_at vs.now 0) (drop 1 vs.now) ws.now) s.old).1 }
+{
+    let r = eval::eval_ir::declare_param_to(t, mu, ns, &value_at(vs, 0), &values_from(vs, 1), ws, &mut s.process);
+    defined_r(r, s)
+}
+
+/// The types `ts` in order, put after `vs`, then the struct declared on them all and on its parameters (`rv.sigs_r`, #975).
+fn wstruct_types_r<O: Told, F: Foreign>(host: &Host, t: &[u8], mu: bool, ns: &[Vec<u8>], env: &[(Vec<u8>, Value)], ts: &[Option<PType>], vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.sigs_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) env.now ts.now vs (λ ws s1. rv.define_r (ei.declare_param_v t.now mu ns.now (rv.value_at ws 0) (drop 1 ws) (rv.env_vals env.now)) s1)) s.old result s.new }
+{
+    match ts.split_first() {
+        None => declare_param_r(t, mu, ns, &vs, &bound_vals(env), s),
+        Some((p, rest)) => match sig_r(host, env, p, s) {
+            Flow::Val(v) => {
+                let mut all = vs;
+                all.push(v);
+                wstruct_types_r(host, t, mu, ns, env, rest, all, s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// A struct declared over its parameters, its supertype's type first (`rv.wstruct_r`, #975).
+fn wstruct_r<O: Told, F: Foreign>(host: &Host, t: &[u8], mu: bool, ns: &[Vec<u8>], sup: &Option<PType>, ts: &[Option<PType>], env: &[(Vec<u8>, Value)], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.wstruct_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) t.now mu ns.now sup.now ts.now env.now) s.old result s.new }
+{
+    match sig_r(host, env, sup, s) {
+        Flow::Val(v) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.push(v);
+            wstruct_types_r(host, t, mu, ns, env, ts, vs, s)
+        }
+        other => other,
+    }
+}
+
+/// The parameters `ps` in order, put after `env`, then the struct `t` declared over them (`rv.tvars_r`, #975).
+fn struct_tvars_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, env: Vec<(Vec<u8>, Value)>, ps: &[(Vec<u8>, Res)], t: &[u8], mu: bool, ns: &[Vec<u8>], sup: &Option<PType>, ts: &[Option<PType>], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.tvars_r (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now env ps.now (rv.wstruct_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) t.now mu ns.now sup.now ts.now)) s.old result s.new }
+{
+    match ps.split_first() {
+        None => wstruct_r(host, t, mu, ns, sup, ts, &env, s),
+        Some((p, rest)) => match tvar_r(host, f, c, dup_res(&p.1), s) {
+            Flow::Val(w) => {
+                let inner = with_static_r(c, &p.0, w.clone());
+                let mut all = env;
+                all.push((copy(&p.0), w));
+                struct_tvars_r(host, f, &inner, all, rest, t, mu, ns, sup, ts, s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// A definition with the static parameters `ps` (`rv.where_r`, #975): a method's, or a struct's.
+fn where_r<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, ps: &[(Vec<u8>, Res)], m: Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.where_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) (rv.reval (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f) c.now ps.now m) s.old result s.new }
+{
+    match m {
+        Res::Method(name, at, ns, ts, body) => {
+            if !host.bodies.is_some() | !va_ok(&ts) | !plain(&body) | !distinct(&part_names(ps)) {
+                return Flow::Stop(Stop::Threw(Exception::Refused(6005)));
+            }
+            let d = def_of(&name, at, ns, &ts, strip(&body));
+            where_method_r(host, f, c, ps, &name, &d, &ts, s)
+        }
+        Res::StructDecl(_, t, sup, mu, ns, ts, _, _) => {
+            if !host.bodies.is_some() | names_it(&t, &sup) | any_names(&t, &ts) | !distinct(&part_names(ps)) {
+                return Flow::Stop(Stop::Threw(Exception::Refused(6006)));
+            }
+            struct_tvars_r(host, f, c, Vec::new(), ps, &t, mu, &ns, &sup, &ts, s)
+        }
+        _ => Flow::Stop(Stop::Threw(Exception::Refused(6007))),
+    }
+}
+
+/// The struct `t` declared on the values of its supertype and its fields' types (the end of `rv.struct_r`, #975).
+fn declare_struct_r<O: Told, F: Foreign>(t: &[u8], mu: bool, ns: &[Vec<u8>], vs: &[Value], ninit: usize, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_struct_v t.now mu ns.now (rv.value_at vs.now 0) (drop 1 vs.now) ninit) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_struct_v t.now mu ns.now (rv.value_at vs.now 0) (drop 1 vs.now) ninit) s.old).1 }
+{
+    let r = eval::eval_ir::declare_struct_to(t, mu, ns, &value_at(vs, 0), &values_from(vs, 1), ninit, &mut s.process);
+    defined_r(r, s)
+}
+
+/// The types `ts` in order, put after `vs`, then the struct declared on them all (`rv.struct_r`, #975).
+fn struct_types_r<O: Told, F: Foreign>(host: &Host, t: &[u8], mu: bool, ns: &[Vec<u8>], ts: &[Option<PType>], ninit: usize, vs: Vec<Value>, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.types_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) ts.now vs (λ ws s1. rv.define_r (ei.declare_struct_v t.now mu ns.now (rv.value_at ws 0) (drop 1 ws) ninit) s1)) s.old result s.new }
+{
+    match ts.split_first() {
+        None => declare_struct_r(t, mu, ns, &vs, ninit, s),
+        Some((p, rest)) => match type_r(host, p, s) {
+            Flow::Val(v) => {
+                let mut all = vs;
+                all.push(v);
+                struct_types_r(host, t, mu, ns, rest, ninit, all, s)
+            }
+            other => other,
+        },
+    }
+}
+
+/// A struct declared, its supertype's type first (`rv.struct_r`, #975).
+fn struct_r<O: Told, F: Foreign>(host: &Host, t: &[u8], sup: &Option<PType>, mu: bool, ns: &[Vec<u8>], ts: &[Option<PType>], ninit: usize, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.struct_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) t.now sup.now mu ns.now ts.now ninit) s.old result s.new }
+{
+    match type_r(host, sup, s) {
+        Flow::Val(v) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.push(v);
+            struct_types_r(host, t, mu, ns, ts, ninit, vs, s)
+        }
+        other => other,
+    }
+}
+
+/// Whether a tree has no closure within (`rv.plain`, #975).
+fn plain(r: &Res) -> bool
+    ensures { result ≡ rv.plain r.now }
+{
+    match r {
+        Res::Closure(_, _, _, _, _, _) => false,
+        Res::More(_, _, _, _, _, _) => false,
+        Res::App(p) => plain(&p.0) & plain(&p.1),
+        Res::SetSlot(_, v) => plain(v),
+        Res::SetGlobal(_, v) => plain(v),
+        Res::Block(_, b) => plain(b),
+        Res::Init(_, p) => plain(&p.0) & plain(&p.1),
+        Res::Loop(_, p) => plain(&p.0) & plain(&p.1),
+        Res::Seq(p) => plain(&p.0) & plain(&p.1),
+        Res::SsaLet(_, p) => plain(&p.0) & plain(&p.1),
+        Res::Destructure(p) => plain(&p.0) & plain(&p.1),
+        _ => true,
+    }
+}
+
+/// The method `d` of `f` defined, then `f` read (the end of `rv.method_node_r`, #975).
+fn method_read_r<O: Told, F: Foreign>(host: &Host, f: &[u8], d: &Def, ts: &[Option<PType>], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (λ z. rv.then_r (rv.method_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f.now d.now ts.now z) (λ u s1. rv.name_r f.now s1)) s.old result s.new }
+{
+    match method_r(host, f, d, ts, s) {
+        Flow::Val(_) => flow_of(eval::eval_ir::read_global(s.at, f, &s.process)),
+        other => other,
+    }
+}
+
+/// A method's definition (`rv.method_node_r`, #975).
+fn method_node_r<O: Told, F: Foreign>(host: &Host, f: &[u8], at: usize, ns: Vec<Vec<u8>>, ts: &[Option<PType>], body: &Res, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.method_node_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) f.now at ns ts.now body.now) s.old result s.new }
+{
+    if !host.bodies.is_some() | !va_ok(ts) | !plain(body) {
+        return Flow::Stop(Stop::Threw(Exception::Refused(6003)));
+    }
+    let d = def_of(f, at, ns, ts, strip(body));
+    if f.len() == 0 {
+        return match method_r(host, f, &d, ts, s) {
+            Flow::Val(_) => Flow::Val(Value::Nothing),
+            other => other,
+        };
+    }
+    match declare_function_r(f, s) {
+        Flow::Val(_) => method_read_r(host, f, &d, ts, s),
+        other => other,
+    }
+}
+
+/// A struct's default constructors (`rv.ctors_r`, #975).
+fn ctors_r<O: Told, F: Foreign>(host: &Host, site: usize, t: &[u8], ns: &[Vec<u8>], ts: &[Option<PType>], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.ctors_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) site t.now ns.now ts.now) s.old result s.new }
+{
+    let cs = conv_flags(ts);
+    let own = ctor_types(t, 1, ts);
+    let d = def_of(t, site, self_and(ns), &own, Res::New(copy(t), copy_names(ns), Vec::new()));
+    let first = method_r(host, t, &d, &own, s);
+    if !any_flag(&cs) {
+        return first;
+    }
+    match first {
+        Flow::Val(_) => {
+            let anys = any_types(ts.len());
+            let d2 = def_of(t, site, self_and(ns), &anys, Res::New(copy(t), copy_names(ns), cs));
+            method_r(host, t, &d2, &anys, s)
+        }
+        other => other,
+    }
+}
+
+/// A struct's definition (`rv.struct_node_r`, #975).
+fn struct_node_r<O: Told, F: Foreign>(host: &Host, site: usize, t: &[u8], sup: &Option<PType>, mu: bool, ns: &[Vec<u8>], ts: &[Option<PType>], dc: bool, ninit: usize, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { e.Runs O-Binding.state F-Foreign.state (rv.struct_node_r (rv.hosted_by host.now O-Binding.keep F-Foreign.answer) site t.now sup.now mu ns.now ts.now dc ninit) s.old result s.new }
+{
+    if any_names(t, ts) {
+        return Flow::Stop(Stop::Threw(Exception::Refused(6004)));
+    }
+    let o = struct_r(host, t, sup, mu, ns, ts, ninit, s);
+    if !dc {
+        return o;
+    }
+    match o {
+        Flow::Val(_) => ctors_r(host, site, t, ns, ts, s),
+        other => other,
+    }
 }
 
 /// Locals made undefined (`rv.undefine`).
@@ -1189,7 +1925,7 @@ fn while_r<O: Told, F: Foreign>(host: &Host, fuel: u64, f: u64, c: &RCtx, k: &Re
         Flow::Val(Value::Bool(true)) => {
             let inner = RCtx {
                 names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
-                caught: c.caught.clone(),
+                caught: c.caught.clone(), statics: copy_names(&c.statics),
             };
             match reval(host, f, &inner, dup_res(body), s) {
                 Flow::Val(_) => while_r(host, fuel - 1, f, c, k, body, s),
@@ -1406,7 +2142,7 @@ fn iter_r<O: Told, F: Foreign>(host: &Host, fuel: u64, f: u64, c: &RCtx, later: 
                                     Flow::Val(sv) => {
                                         let inner = RCtx {
                                             names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: ev, ssa: copy_ssa_r(&c.ssa),
-                                            caught: c.caught.clone(),
+                                            caught: c.caught.clone(), statics: copy_names(&c.statics),
                                         };
                                         match reval(host, f, &inner, dup_res(body), s) {
                                             Flow::Val(_) => next_r(host, fuel - 1, f, c, later, iv, body, sv, s),
@@ -1460,7 +2196,7 @@ fn caught_r(c: &RCtx, y: Exception) -> RCtx
 {
     RCtx {
         names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
-        caught: Some(Box::new(y)),
+        caught: Some(Box::new(y)), statics: copy_names(&c.statics),
     }
 }
 
@@ -1843,6 +2579,43 @@ pub fn reval<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, r: Res, s: &mut
             let (pp, vv) = *p;
             destructure_r(host, g, c, pp, vv, s)
         }
+        Res::TypeDecl(t, sup) => match super_r(sup, s) {
+            Flow::Val(v) => declare_type_r(&t, &v, s),
+            other => other,
+        },
+        Res::Latest => {
+            s.at = eval::store::newest(&s.process);
+            Flow::Val(Value::Nothing)
+        }
+        Res::Const(x) => match ssa_val(b"#const", &c.ssa) {
+            Some(w) => match declare_const_r(&x, w.clone(), s) {
+                Flow::Val(_) => Flow::Val(w),
+                other => other,
+            },
+            None => unreachable_r(),
+        },
+        Res::Gtype(x) => match ssa_val(b"#gtype", &c.ssa) {
+            Some(w) => declare_gtype_r(&x, &w, s),
+            None => unreachable_r(),
+        },
+        Res::FnDecl(f) => match declare_function_r(&f, s) {
+            Flow::Val(_) => flow_of(eval::eval_ir::read_global(s.at, &f, &s.process)),
+            other => other,
+        },
+        Res::Top(x) => top_r(&x),
+        Res::StructDecl(site, t, sup, mu, ns, ts, dc, ninit) => struct_node_r(host, site, &t, &sup, mu, &ns, &ts, dc, ninit, s),
+        Res::Method(f, at, ns, ts, body) => method_node_r(host, &f, at, ns, &ts, &body, s),
+        Res::Where(x, p) => {
+            let (ps, m) = where_parts(Res::Where(x, p));
+            where_r(host, g, c, &ps, m, s)
+        }
+        Res::Static(k) => match nth_static(&c.statics, k) {
+            Some(x) => match ssa_val(&x, &c.ssa) {
+                Some(w) => Flow::Val(w),
+                None => unreachable_r(),
+            },
+            None => unreachable_r(),
+        },
         _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
     }
 }
@@ -1864,7 +2637,7 @@ pub fn reval_calls<O: Told, F: Foreign>(host: &Host, f: u64, names: Vec<Vec<u8>>
         locals.push(None);
         k += 1;
     }
-    let c = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
+    let c = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None, statics: Vec::new() };
     let at = store::newest(&p);
     let mut binding = binding;
     binding.hear(events_past(&p.trace, 0));

@@ -478,8 +478,12 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
 
 **The induction, `pass-refines`.**
-- **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
-- **What `Supp` leaves out:** only a chain ending in a lone operator; it covers every form `lower` lowers (#436). It asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
+- **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop and on the static parameters' names (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
+- **What `Supp` leaves out:** a chain ending in a lone operator, and 6 forms of definitions (`new`, a static parameter read in a body, and four of closures), a struct whose field types name it, and a global of Base as a value that Verne's static table doesn't name (`Supp … = ⊥`, #975); it covers every other form `lower` lowers (#436).
+- **`abstract type T <: S end`, `const x = v`, a global's type, `function f end` and `latestworld` are covered (#975):** `reval` runs the machine's own step on its process (`rv.own_r`, and `rv.define_r` with the `latestworld` after it), so nothing is defined twice. `proofs/OwnStep.antt` shows that such a step reads the process alone, tells nothing, and goes on or throws; `define-sim` and `define-latest-sim` are the cases for any statement with such a step.
+- **`struct` and methods are covered (#975):** a field's or an argument's type is computed by nodes (`TNode`) on the values before it, so `reval` runs the same nodes (`rv.tnodes_r`) and `Refine`'s stack tools follow the operands that the code keeps. A method's code carries its body's number, which the tree hasn't: `rv.body_number` finds the body among the program's by its place, its arguments and its kind, and `Numbered` says that lowering gave the same number; it is `refl` for a given program. A method's static parameters (`where`) and a struct's are covered too: `rv.tvars_r` makes each `TypeVar` in order, under the names before it (a bound may read one, `S<:T`: `rv.static_r`), and `EnvIn` says that the code's operands hold their values. Left out: a struct whose field types name it, and a closure in a method's body (`rv.plain`).
+- **A global of Base (`r_top`, #2351) is covered:** called, as `convert` is for `const x::T = v` and `setindex!` for `a[i] = v`, or as a value (`Base.sin`, `rv.base_named`).
+- **`Supp` on destructuring:** it asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
 - **`try` (`SuppCatch`, #3710):** covered with a `catch` and no `else` or `finally`, when the body's own code declares nothing (`Mild`), and it ends or throws (`Calm`). `reval` handles a throw as the machine does (`rv.resumed`): in the world where the `try` began, and not at all once the current module has a new binding, where both refuse (R1565, #3140). `proofs/TryPrint.antt` shows both of calls with one literal, in sequence, blocks and nested `try`s, with any method bodies (`proofs/SaysHeard.antt`'s `says-hears` and `says-hears-in`); `proofs/TryBroken.antt` runs one under a broken pipe.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
@@ -839,8 +843,7 @@ elements taken by `Base.indexed_iterate` and `Core.getfield` into SSA names of t
 statement's value is `v`'s (`const_tuple`, `const_iter`, `const_decls`). From a tuple literal short of the
 names it is a `destructure`, so scope resolution gives Julia's short-tuple syntax error (`short`, which
 moved here from `Scopes`). A curly's alias, a nested pattern and `const local` aren't supported yet
-(#2474). Like the other declarations it is outside the
-refinement theorem (`Supp … = ⊥`).
+(#2474). The refinement theorem covers `r_const x` (`const-node`, #975).
 
 **Typed globals (#2351).** `x::T = v`, `global x::T` and `local x::T`, each with or without `= v`, desugar to
 `typed_decl x T` (`T` unevaluated) before any assignment. A global's, inside a method (`in_method` finds the
@@ -850,10 +853,10 @@ private slot name), is 1.14's `type declarations for global variables must be at
 (`gtype_node`). For a local, see typed locals above (#2080). Eval converts each later assignment to the global's
 type (`store_typed`), and `reval`'s `store_global` does the same, so the refinement theorem covers an
 assignment to a typed global. Both check the binding's kind at their version (`find_at`, the frame's and
-`RState.at`, #3373), which Refine's `Agree` makes the same; the declaration itself is outside it (`Supp … = ⊥`, #975).
+`RState.at`, #3373), which Refine's `Agree` makes the same; it covers the declaration itself too (`gtype-node`, #975).
 
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
-without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
+without `s`, `sup_operand`) and `latestworld` (#4646), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
 as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
 `T(x::FT…) = new(T, x…)` (`method_def` without `declared`, its body `r_new` with no flags), and when a
 field's type isn't `Any` (`conv_flags`, `any_flag`) the converting `T(x…)`, its parameters `Any`
@@ -884,7 +887,7 @@ the process's bodies only if the statement defines a method (`base_of`, `has_def
 `stmt_bodies` gives the statement's bodies. `run_one` runs a statement with the program's bodies so far
 (`run_code`): before the program defines anything (`bodies` none), by `eval_ir`, as before; from its
 first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`'s `eval_ir_in`, which
-dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
+dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem covers structs and methods, their static parameters included, and leaves closures, a struct that names itself and `new` out (`Supp` is `⊥` for them, #975), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
 ## Exported lemmas (`lemmas/ValidRun.antt`, `ValidBase.antt`, #4391)
