@@ -1,0 +1,174 @@
+//! An order as the lines of the file, one stretch of turns after the other.
+
+use crate::ends::put_name;
+use crate::lines::Lines;
+use crate::setup::{num, put_run, text, Job};
+use crate::table::refuel;
+use base::values::Value;
+use orders::search::Place;
+use orders::turns::{field_turn, Parked, Standing};
+
+/// The source line on which a task stands: that of the innermost call that has one.
+fn line_of(lines: &Lines, t: &Parked) -> Option<usize> {
+    if t.pc > 0 {
+        if let Some(l) = lines.at(t.code, t.pc - 1) {
+            return Some(l);
+        }
+    }
+    let mut i = t.callers.len();
+    while i > 0 {
+        i -= 1;
+        if t.callers[i].pc > 1 {
+            if let Some(l) = lines.at(t.callers[i].code, t.callers[i].pc - 2) {
+                return Some(l);
+            }
+        }
+    }
+    None
+}
+
+fn put_line(out: &mut Vec<u8>, src: &[u8], line: usize) {
+    let mut at = 1;
+    let mut inside = false;
+    for &b in src {
+        if b == 10 {
+            at += 1;
+        } else if at == line {
+            if b != 32 || inside {
+                inside = true;
+                out.push(b);
+            }
+        }
+    }
+}
+
+fn pad(out: &mut Vec<u8>, from: usize, to: usize) {
+    while out.len() < from + to {
+        out.push(32);
+    }
+}
+
+/// What one line of a story is so far.
+#[derive(Drop)]
+struct Row {
+    line: usize,
+    does: Vec<u8>,
+    times: usize,
+}
+
+fn put_row(out: &mut Vec<u8>, src: &[u8], row: &Row, goes_on: bool) {
+    let from = out.len();
+    text(out, b"      line ");
+    num(out, row.line as u64);
+    pad(out, from, 15);
+    put_line(out, src, row.line);
+    if row.does.len() > 0 || goes_on || row.times > 1 {
+        pad(out, from, 48);
+        text(out, b"  # ");
+    }
+    if goes_on {
+        text(out, if row.does.len() > 0 || row.times > 1 { b"goes on: " } else { b"goes on" });
+    }
+    if row.times > 1 {
+        num(out, row.times as u64);
+        text(out, b" times: ");
+    }
+    out.extend_from_slice(&row.does);
+    out.push(10);
+}
+
+fn flush(out: &mut Vec<u8>, src: &[u8], row: Option<Row>, was: Option<usize>) {
+    if let Some(row) = row {
+        let goes_on = match was {
+            Some(l) => l == row.line,
+            None => false,
+        };
+        put_row(out, src, &row, goes_on);
+    }
+}
+
+/// The story of `order`, run again from the start; and where each task is at its end.
+pub fn story(out: &mut Vec<u8>, job: &Job, src: &[u8], lines: &Lines, order: &[usize]) {
+    let mut x = job.tasks();
+    let mut last: Option<usize> = None;
+    let mut row: Option<Row> = None;
+    // On which line each task was when it last stopped.
+    let mut left: Vec<Option<usize>> = Vec::new();
+    for _ in &job.names {
+        left.push(None);
+    }
+    let mut was: Option<usize> = None;
+    for &k in order {
+        let (line, touch, at) = match &x.now[k] {
+            Standing::Over(..) => (None, None, 0),
+            Standing::Waits(t) => (line_of(lines, t), field_turn(&job.own[k], &job.bodies, t, &x.process), t.pc),
+        };
+        let changed = match last {
+            Some(l) => l != k,
+            None => true,
+        };
+        if changed {
+            let old = core::mem::replace(&mut row, None);
+            if let Some(l) = last {
+                left[l] = match &old {
+                    Some(r) => Some(r.line),
+                    None => None,
+                };
+            }
+            flush(out, src, old, was);
+            text(out, b"    ");
+            put_name(out, job, k);
+            out.push(10);
+            last = Some(k);
+            was = left[k];
+        }
+        x.go(k);
+        refuel(&mut x.now[k]);
+        let Some(line) = line else { continue };
+        let new = match &row {
+            Some(r) => r.line != line,
+            None => true,
+        };
+        if new {
+            let had = row.is_some();
+            let old = core::mem::replace(&mut row, Some(Row { line, does: Vec::new(), times: 1 }));
+            flush(out, src, old, was);
+            if had {
+                was = None;
+            }
+        }
+        if let (Some(c), Some(r)) = (touch, &mut row) {
+            if r.does.len() > 0 {
+                text(&mut r.does, b", ");
+            }
+            text(&mut r.does, if c.writes { b"writes " } else { b"reads " });
+            if let Standing::Waits(t) = &x.now[k] {
+                if at > 0 && at <= t.frame.values.len() {
+                    match &t.frame.values[at - 1] {
+                        Some(v) => eval::builtins::show_value(&mut r.does, v),
+                        None => text(&mut r.does, b"?"),
+                    }
+                }
+            }
+        }
+    }
+    flush(out, src, row, was);
+    for k in 0..x.now.len() {
+        text(out, b"    ");
+        put_name(out, job, k);
+        match &x.now[k] {
+            Standing::Over(r, _, _) => {
+                text(out, b" ");
+                put_run(out, r);
+            }
+            Standing::Waits(t) => {
+                text(out, b" waits");
+                if let Some(l) = line_of(lines, t) {
+                    text(out, b" on line ");
+                    num(out, l as u64);
+                }
+            }
+        }
+        out.push(10);
+    }
+}

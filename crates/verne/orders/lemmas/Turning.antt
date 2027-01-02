@@ -1,0 +1,209 @@
+-- What a program that runs several tasks by turns has to decide before each turn (`src/turns.rt`), said with the theorems'
+-- own words (`OwnTurn`, `AskTurn`, `TaskOrders`). These are a program's tasks here, each a run of the machine; Julia's `Task`s
+-- aren't claimed.
+--
+-- - `Parked` is a task between two turns without the code it runs, which several tasks share: `task` puts them together.
+-- - `Touches t p c w`: `t`'s next turn reads or writes one field of cell `c`, and only reads it where `w` is false.
+--   `apart-touches` gives what `fields-apart` asks of two such turns.
+-- - `quick` says when a turn that asks the definitions leaves the task with something to do (`quick-after`).
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌
+from native.List use get_elem?, length
+from native.Bool use ltb, eqb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, Cell
+from Rattle.eval.specs.Store use heap_of, defs_of, seals_of
+from Rattle.eval.specs.Process use Defs
+from Rattle.base.specs use Value, Outcome, ok, ref, symbol
+from Rattle.types.specs.Lemmas.Store use same_node-eq
+from Rattle.lexer.specs.Lex use same
+from text.TextBytes use bytes
+use Rattle.ir.specs as i
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Define as de
+from Rattle.eval.specs.EvalIr use Answers, Called, Frame, Moved, Pending, Result, State, Suspended, TraceEntry, Machine, asked, body_at, code_at, s_call_with, enter, going, heard,
+    ready, s_listen_with, stopped, turn
+from Rattle.eval.specs.Lemmas.AskTurn use after, calls, found, is_some, same_nodes
+from Rattle.eval.specs.Lemmas.CalmCall use call_asks
+from Rattle.types.types use Node
+from Rattle.types.specs use same_node
+from Rattle.facts.specs.Lemmas.State use done
+from Rattle.ir.specs use Operand, Stmt
+from Rattle.xir.specs use julia, stmt_at
+from Rattle.eval.specs.Effects use types_of
+from Rattle.eval.specs.Lemmas.OwnTurn use Apart, Callee, FieldTurn, StandsAt, held, loaded, named, place, reads, writes, Into, Left, Task, ended, own, own_stmt, running, writes?
+
+-- A task between two turns, without its code.
+pub record Parked : Type 0 where
+  pub code : ℕ
+  pub pc : ℕ
+  pub fuel : ℕ
+  pub frame : Frame
+  pub flight : List TraceEntry
+  pub callers : List Suspended
+  pub pending : Option Pending
+
+-- The task that runs `own`, in a program with the bodies `bs`.
+abbrev pub task : Code → Option (List Code) → Parked → Task
+task own bs t = record { own = own; bodies = bs; code = Parked.code t; pc = Parked.pc t; fuel = Parked.fuel t; frame = Parked.frame t; flight = Parked.flight t;
+  callers = Parked.callers t; pending = Parked.pending t }
+
+-- How a turn leaves the task: with something to do, or ended.
+pub data Standing : Type 0 where
+  waits : Parked → Standing
+  over_with : Result → Frame → List TraceEntry → Standing
+
+abbrev pub as_left : Code → Option (List Code) → Standing → Left
+as_left own bs (waits t) = running (task own bs t)
+as_left own bs (over_with r fr fl) = ended r fr fl
+
+-- ---- One turn is the run of one turn
+
+same_arms : {A : Type 0} (b : Bool) (x : A) → cond b x x ≡ x
+same_arms true x = refl
+same_arms false x = refl
+
+pub one-turn : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+    → s_listen_with fa (suc zero) lim ci bs st s ≡ turn fa lim ci bs st s
+one-turn fa lim ci bs st s = by (turn fa lim ci bs st s)
+  where
+    by : {S : Type 0} (r : Moved × S) → ◌≡◌ {A = Moved × S} (elim r.0 [
+      | going st2 ↦ cond (heard st2) (going st2, r.1) (going st2, r.1)
+      | stopped o m ↦ (stopped o m, r.1)
+      ]) r
+    by (going u, s) = same_arms (heard u) (going u, s)
+    by (stopped o m, s) = refl
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true b e = (refl, e)
+both false b e = absurd (cc e)
+
+pub pair-so : {A B : Type 0} (a : A) (b : B) (p : A × B) → a ≡ p.0 → b ≡ p.1 → p ≡ (a, b)
+pair-so a b p ea eb = sym (ap (λ u. (u, b)) ea ∙ ap (λ v. (p.0, v)) eb)
+
+pub there : {A : Type 0} (o : Option A) → elim o [ | some a ↦ false | none ↦ true ] ≡ false → (a : A) × (o ≡ some a)
+there (some a) e = (a, refl)
+there none e = absurd (cc e)
+
+-- `same_nodes` says what it seems to.
+pub same-nodes-eq : (xs ys : List Node) → same_nodes xs ys ≡ true → xs ≡ ys
+same-nodes-eq [] [] e = refl
+same-nodes-eq [] (y ∷ ys) e = absurd (cc e)
+same-nodes-eq (x ∷ xs) [] e = absurd (cc e)
+same-nodes-eq (x ∷ xs) (y ∷ ys) e = let p = both (same_node x y) (same_nodes xs ys) e in rw (same_node-eq x y p.0, same-nodes-eq xs ys p.1) refl
+
+-- ---- An own turn
+
+pub own-at : (t : Task) (f : ℕ) (ci : Code) (st : Stmt) → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some ci
+    → stmt_at ci (Task.pc t) ≡ some (julia st) → own t ≡ own_stmt ci (Task.frame t) (Task.callers t) st
+own-at t f ci st ep ef ec es = rw (ep, ef, ec, es) refl
+
+-- ---- A turn that asks the definitions
+
+-- Two lists of types as long as each other, and the same at each place.
+pub same-nodes-at : (xs ys : List Node) → length xs ≡ length ys
+    → ((j : ℕ) → j < length xs → (x y : Node) → get_elem? xs j ≡ some x → get_elem? ys j ≡ some y → same_node x y ≡ true) → same_nodes xs ys ≡ true
+same-nodes-at [] [] e h = refl
+same-nodes-at [] (y ∷ ys) e h = absurd omega
+same-nodes-at (x ∷ xs) [] e h = absurd omega
+same-nodes-at (x ∷ xs) (y ∷ ys) e h =
+  rw (h zero omega x y refl refl) (same-nodes-at xs ys omega (λ j lt a b ea eb. h (suc j) omega a b ea eb))
+
+pub found-so : (bo : Option (List Code)) (ci : Code) (xs : List Operand) (m n : Machine) (c : Called) → is_some bo ≡ true → call_asks ci xs m ≡ true
+    → s_call_with bo ci xs m ≡ (done c, n) → Process.trace (Machine.process n) ≡ []
+    → same_nodes (types_of (Machine.process n)) (types_of (Machine.process m)) ≡ true → found bo ci (calls xs) m ≡ some c
+found-so none ci xs m n c eb ea es et en = absurd (cc eb)
+found-so (some bs) ci xs m n c eb ea es et en = rw (ea, es, en, et) refl
+
+-- With `n` callers and room for `lim`, a call that `c` stands for goes on.
+abbrev pub quick : ℕ → Option (List Code) → ℕ → Called → Bool
+quick lim bs n (ready v) = true
+quick lim bs n (enter k g) = is_some (body_at bs k) && ltb n lim
+quick lim bs n (asked q) = false
+
+pub quick-after : (lim : ℕ) (t : Task) (f : ℕ) (to : Into) (c : Called) → quick lim (Task.bodies t) (length (Task.callers t)) c ≡ true → is_some (after lim t f to c) ≡ true
+quick-after lim t f to (ready v) e = refl
+quick-after lim t f to (enter k g) e = on (body_at (Task.bodies t) k) (ltb (length (Task.callers t)) lim) e
+  where
+    on : {A : Type 0} {f : Code → A} (b : Option Code) (r : Bool) → (is_some b && r) ≡ true → is_some (elim b [ | none ↦ none | some y ↦ cond r (some (f y)) none ]) ≡ true
+    on none r h = absurd (cc h)
+    on (some y) false h = absurd (cc h)
+    on (some y) true h = refl
+quick-after lim t f to (asked q) e = absurd (cc e)
+
+-- ---- A turn on one field
+
+abbrev pub Touches : Task → Process → ℕ → Bool → Type 0
+Touches t p c w = (y : Cell) × (get_elem? (heap_of p) c ≡ some y) × ((ta : FieldTurn t p c y) × (w ≡ false → writes? ta ≡ none))
+
+same-so : (xs ys : List ℕ) → same xs ys ≡ true → xs ≡ ys
+same-so [] [] e = refl
+same-so [] (y ∷ ys) e = absurd (cc e)
+same-so (x ∷ xs) [] e = absurd (cc e)
+same-so (x ∷ xs) (y ∷ ys) e = let p = both (eqb x y) (same xs ys) e in let h : x ≡ y = grind (p.0) in rw (h, same-so xs ys p.1) refl
+
+-- What is called "name": a global of Core's, or a value that stands for it.
+pub core-callee : (ci : Code) (fr : Frame) (name n : List ℕ) (g : Operand) → g ≡ i.global i.core n → same n name ≡ true → Callee ci fr name g
+core-callee ci fr name n g eg es = subst (Callee ci fr name) (ap (i.global i.core) (sym (same-so n name es)) ∙ sym eg) named
+
+pub loaded-callee : (ci : Code) (fr : Frame) (name n : List ℕ) (g : Operand) (j : ℕ) (fv : Value) → g ≡ i.ssa j → held ci fr g ≡ some fv → b.builtin_of fv ≡ some n
+    → same n name ≡ true → Callee ci fr name g
+loaded-callee ci fr name n g j fv eg eh eb es =
+  subst (Callee ci fr name) (sym eg) (loaded j fv (ap (held ci fr) (sym eg) ∙ eh) (eb ∙ ap some (same-so n name es)))
+
+three : {A : Type 0} (xs : List A) (a b c : A) → length xs ≡ 3 → get_elem? xs 0 ≡ some a → get_elem? xs 1 ≡ some b → get_elem? xs 2 ≡ some c → xs ≡ a ∷ b ∷ c ∷ []
+three [] a b c e ea eb ec = absurd omega
+three (x ∷ []) a b c e ea eb ec = absurd omega
+three (x ∷ y ∷ []) a b c e ea eb ec = absurd omega
+three (x ∷ y ∷ z ∷ []) a b c e ea eb ec = cc
+three (x ∷ y ∷ z ∷ w ∷ xs) a b c e ea eb ec = absurd omega
+
+four : {A : Type 0} (xs : List A) (a b c d : A) → length xs ≡ 4 → get_elem? xs 0 ≡ some a → get_elem? xs 1 ≡ some b → get_elem? xs 2 ≡ some c → get_elem? xs 3 ≡ some d
+    → xs ≡ a ∷ b ∷ c ∷ d ∷ []
+four [] a b c d e ea eb ec ed = absurd omega
+four (x ∷ []) a b c d e ea eb ec ed = absurd omega
+four (x ∷ y ∷ []) a b c d e ea eb ec ed = absurd omega
+four (x ∷ y ∷ z ∷ []) a b c d e ea eb ec ed = absurd omega
+four (x ∷ y ∷ z ∷ w ∷ []) a b c d e ea eb ec ed = cc
+four (x ∷ y ∷ z ∷ w ∷ v ∷ xs) a b c d e ea eb ec ed = absurd omega
+
+-- A field's value changes the definitions by types alone, so where no type is new they are as they were.
+value-types : (nm : List ℕ) (ds : Defs) (d k : ℕ) (v : Value) → (rf.field_value nm ds d k v).1 ≡ de.with_store (Defs.store (rf.field_value nm ds d k v).1) ds
+value-types nm ds d k v = grind
+
+pub value-same : (nm : List ℕ) (ds es : Defs) (d k : ℕ) (v : Value) (o : Outcome) → o ≡ (rf.field_value nm ds d k v).0 → es ≡ (rf.field_value nm ds d k v).1
+    → same_nodes (Defs.store es) (Defs.store ds) ≡ true → rf.field_value nm ds d k v ≡ (o, ds)
+value-same nm ds es d k v o eo ee en =
+  let es' : Defs.store (rf.field_value nm ds d k v).1 ≡ Defs.store ds = ap Defs.store (sym ee) ∙ same-nodes-eq _ _ en in
+  ap (λ u. (u, (rf.field_value nm ds d k v).1)) (sym eo) ∙ ap (λ u. (o, u)) (value-types nm ds d k v ∙ ap (λ s. de.with_store s ds) es')
+
+-- The task stands at a call of `xs`.
+abbrev pub AtCall : Task → List Operand → Type 0
+AtCall t xs = (f : ℕ) × (bs : List Code) × (ci : Code) × (to : Into) × StandsAt t f bs ci to xs
+
+pub reads-touch : (t : Task) (p : Process) (c d k : ℕ) (n l : List ℕ) (y : Cell) (xs : List Operand) (g a x : Operand) (v w : Value) → AtCall t xs
+    → length xs ≡ 3 → get_elem? xs 0 ≡ some g → get_elem? xs 1 ≡ some a → get_elem? xs 2 ≡ some x
+    → ((ci : Code) → Callee ci (Task.frame t) (bytes "getfield") g) → ((ci : Code) → held ci (Task.frame t) a ≡ some (ref d c n)) → ((ci : Code) → held ci (Task.frame t) x ≡ some (symbol l))
+    → place p d l ≡ some k → get_elem? (heap_of p) c ≡ some y → get_elem? (Cell.fields y) k ≡ some v → rf.read_slot v ≡ ok w → Touches t p c false
+reads-touch t p c d k n l y xs g a x v w (f, bs, ci, to, at) el e0 e1 e2 eg ea ex ek ey ev ew =
+  (y, ey, (reads f bs ci to g a x d k n l v w (subst (StandsAt t f bs ci to) (three xs g a x el e0 e1 e2) at) (eg ci) (ea ci) (ex ci) ek ev ew, λ h. refl))
+
+pub writes-touch : (t : Task) (p : Process) (c d k : ℕ) (n l : List ℕ) (y : Cell) (xs : List Operand) (g a x b : Operand) (v w : Value) → AtCall t xs
+    → length xs ≡ 4 → get_elem? xs 0 ≡ some g → get_elem? xs 1 ≡ some a → get_elem? xs 2 ≡ some x → get_elem? xs 3 ≡ some b
+    → ((ci : Code) → Callee ci (Task.frame t) (bytes "setfield!") g) → ((ci : Code) → held ci (Task.frame t) a ≡ some (ref d c n)) → ((ci : Code) → held ci (Task.frame t) x ≡ some (symbol l))
+    → ((ci : Code) → held ci (Task.frame t) b ≡ some v) → place p d l ≡ some k → get_elem? (heap_of p) c ≡ some y
+    → rf.write_misfit (seals_of p) (bytes "setfield!") d n (rf.fields_of (Defs.decls (defs_of p)) d) k 0 (defs_of p) ≡ none
+    → rf.field_value (bytes "setfield!") (defs_of p) d k v ≡ (ok w, defs_of p) → Touches t p c true
+writes-touch t p c d k n l y xs g a x b v w (f, bs, ci, to, at) el e0 e1 e2 e3 eg ea ex eb ek ey em ef =
+  (y, ey, (writes f bs ci to g a x b d k n l v w (subst (StandsAt t f bs ci to) (four xs g a x b el e0 e1 e2 e3) at) (eg ci) (ea ci) (ex ci) (eb ci) ek em ef, λ h. absurd (cc h)))
+
+-- Two turns on fields that may change places: on different cells, or neither writes.
+pub apart-touches : {t u : Task} {p q : Process} (c r : ℕ) (w v : Bool) (a : Touches t p c w) (b : Touches u q r v) → (c ≢ r) ⊎ ((w ≡ false) × (v ≡ false))
+    → Apart c r (writes? a.2.0) (writes? b.2.0)
+apart-touches c r w v a b (inl n) = inl n
+apart-touches c r w v a b (inr e) = inr (a.2.1 e.0, b.2.1 e.1)

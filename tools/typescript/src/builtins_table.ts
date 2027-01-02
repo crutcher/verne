@@ -37,6 +37,8 @@ import { ROOT } from "../lib/toolkit.ts";
 const EVAL = cratePath("eval");
 export const TABLE = `${EVAL}/builtins.tsv`;
 export const OUT_CODE = `${EVAL}/src/ops.rt`;
+/** The keys whose test another crate calls too (crates/verne/orders/src/turns.rt, #4600). */
+const OUTSIDE = new Set(["println", "print", "typeof", "isa", "fieldtype"]);
 export const OUT_SPEC = `${EVAL}/specs/Ops.antt`;
 export const OUT_SOUND = `${EVAL}/proofs/TableSound.antt`;
 export const OUT_DRIVER = `${EVAL}/driver/src/names.rt`;
@@ -312,7 +314,7 @@ export function code(rows: Row[]): string {
   for (const r of [...ops, ...intr])
     o.push(
       `/// Whether operation \`k\` is \`${r.name}\`'s (\`spec.is_${r.key}\`).`,
-      `pub(crate) fn is_${r.key}(k: u64) -> bool`,
+      `pub${OUTSIDE.has(r.key) ? "" : "(crate)"} fn is_${r.key}(k: u64) -> bool`,
       `    ensures { result ≡ spec.is_${r.key} k }`,
       `{`,
       `    k == ${r.op}`,

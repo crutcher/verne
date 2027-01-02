@@ -1,0 +1,483 @@
+//! All positions that any order of turns reaches, each once, and the orders with the fewest switches among them. Nothing
+//! here is proved: what it finds is tried. A position is where each task stands and what they share; both are kept once
+//! and named by a number. Fuel is set back after every turn, so a task that waits in a loop comes back to a position that
+//! was there, and the tasks are taken to have enough.
+
+use crate::setup::{Job, FUEL};
+use base::values::Value;
+use eval::eval_ir::{Dest, Frame};
+use eval::process::{Cell, Event, Global, Process};
+use orders::turns::{turn, Parked, Standing};
+
+const ROWS: usize = 262144;
+
+/// What the tasks share and a turn may change; a turn that changes more ends the search.
+#[derive(Clone, Drop)]
+struct Shared {
+    heap: Vec<Cell>,
+    globals: Vec<Global>,
+    trace: Vec<Event>,
+    next: usize,
+}
+
+#[derive(Drop)]
+struct At {
+    tasks: Vec<usize>,
+    shared: usize,
+    /// The position after each task's next turn.
+    next: Vec<Option<usize>>,
+}
+
+#[derive(Drop)]
+pub enum Cut {
+    /// All positions are there.
+    No,
+    /// More than the limit.
+    Full,
+    /// A turn made a type or a definition, which the positions don't keep.
+    Defines,
+}
+
+#[derive(Drop)]
+pub struct Table {
+    standing: Vec<Standing>,
+    standing_rows: Vec<Vec<usize>>,
+    shared: Vec<Shared>,
+    shared_rows: Vec<Vec<usize>>,
+    at: Vec<At>,
+    at_rows: Vec<Vec<usize>>,
+    /// For a task's number and how it stands, each shared part it was run on, and what came of it.
+    done: Vec<Vec<Vec<(usize, usize, usize)>>>,
+    pub cut: Cut,
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x100000001b3).rotate_left(23)
+}
+
+fn row(h: u64) -> usize {
+    ((h ^ (h >> 31)) & (ROWS as u64 - 1)) as usize
+}
+
+fn mix_value(h: u64, v: &Value) -> u64 {
+    match v {
+        Value::Int(n) => mix(h, *n),
+        Value::Bool(b) => mix(h, if *b { 3 } else { 5 }),
+        Value::Ref(_, c, _) => mix(h, 17 + *c as u64),
+        _ => mix(h, 7),
+    }
+}
+
+fn mix_all(h: u64, vs: &[Option<Value>]) -> u64 {
+    let mut h = h;
+    for v in vs {
+        h = match v {
+            Some(v) => mix_value(h, v),
+            None => mix(h, 11),
+        };
+    }
+    h
+}
+
+fn mix_frame(h: u64, f: &Frame) -> u64 {
+    mix_all(mix_all(h, &f.slots), &f.values)
+}
+
+fn mix_standing(s: &Standing) -> u64 {
+    let h: u64 = 0xcbf29ce484222325;
+    match s {
+        Standing::Over(_, f, _) => mix_frame(mix(h, 13), f),
+        Standing::Waits(t) => {
+            let mut h = mix_frame(mix(mix(h, t.code as u64), t.pc as u64), &t.frame);
+            for c in &t.callers {
+                h = mix_frame(mix(mix(h, c.code as u64), c.pc as u64), &c.frame);
+            }
+            h
+        }
+    }
+}
+
+fn mix_shared(s: &Shared) -> u64 {
+    let mut h: u64 = mix(0xcbf29ce484222325, s.trace.len() as u64);
+    for c in &s.heap {
+        for v in &c.fields {
+            h = mix_value(h, v);
+        }
+    }
+    for g in &s.globals {
+        if let Some(v) = &g.cell {
+            h = mix_value(h, v);
+        }
+    }
+    h
+}
+
+fn same_dest(a: &Dest, b: &Dest) -> bool {
+    match (a, b) {
+        (Dest::ToSsa(i), Dest::ToSsa(j)) => i == j,
+        (Dest::ToPlace(x), Dest::ToPlace(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether two frames are the same. Frames that are handling an exception never count as the same.
+fn same_frame(a: &Frame, b: &Frame) -> bool {
+    if a.handlers.len() > 0 || b.handlers.len() > 0 || a.excs.len() > 0 || b.excs.len() > 0 {
+        return false;
+    }
+    a.slots == b.slots && a.values == b.values && a.statics == b.statics && a.at == b.at && a.code == b.code
+}
+
+/// Whether two tasks stand the same. Two that wait for an answer from outside never do.
+fn same_standing(a: &Standing, b: &Standing) -> bool {
+    match (a, b) {
+        (Standing::Waits(a), Standing::Waits(b)) => {
+            if a.code != b.code || a.pc != b.pc || a.callers.len() != b.callers.len() || a.flight != b.flight || a.pending.is_some() || b.pending.is_some() {
+                return false;
+            }
+            for i in 0..a.callers.len() {
+                let x = &a.callers[i];
+                let y = &b.callers[i];
+                if x.code != y.code || x.pc != y.pc || !same_frame(&x.frame, &y.frame) || !same_dest(&x.dest, &y.dest) {
+                    return false;
+                }
+            }
+            same_frame(&a.frame, &b.frame)
+        }
+        (Standing::Over(r, _, _), Standing::Over(q, _, _)) => {
+            let mut x: Vec<u8> = Vec::new();
+            let mut y: Vec<u8> = Vec::new();
+            crate::setup::put_run(&mut x, r);
+            crate::setup::put_run(&mut y, q);
+            x == y
+        }
+        _ => false,
+    }
+}
+
+fn same_shared(a: &Shared, b: &Shared) -> bool {
+    if a.next != b.next || a.trace != b.trace || a.heap.len() != b.heap.len() || a.globals.len() != b.globals.len() {
+        return false;
+    }
+    for i in 0..a.heap.len() {
+        if a.heap[i].decl != b.heap[i].decl || a.heap[i].name != b.heap[i].name || a.heap[i].fields != b.heap[i].fields {
+            return false;
+        }
+    }
+    for i in 0..a.globals.len() {
+        if a.globals[i].name != b.globals[i].name || a.globals[i].cell != b.globals[i].cell {
+            return false;
+        }
+    }
+    true
+}
+
+fn rows() -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for _ in 0..ROWS {
+        out.push(Vec::new());
+    }
+    out
+}
+
+/// Sets a task's fuel back.
+pub fn refuel(s: &mut Standing) {
+    if let Standing::Waits(t) = s {
+        t.fuel = FUEL;
+        for c in &mut t.callers {
+            c.fuel = FUEL;
+        }
+    }
+}
+
+impl Table {
+    fn keep_standing(&mut self, s: Standing) -> usize {
+        let h = row(mix_standing(&s));
+        for &i in &self.standing_rows[h] {
+            if same_standing(&self.standing[i], &s) {
+                return i;
+            }
+        }
+        let i = self.standing.len();
+        self.standing.push(s);
+        self.standing_rows[h].push(i);
+        i
+    }
+
+    fn keep_shared(&mut self, s: Shared) -> usize {
+        let h = row(mix_shared(&s));
+        for &i in &self.shared_rows[h] {
+            if same_shared(&self.shared[i], &s) {
+                return i;
+            }
+        }
+        let i = self.shared.len();
+        self.shared.push(s);
+        self.shared_rows[h].push(i);
+        i
+    }
+
+    fn keep(&mut self, tasks: Vec<usize>, shared: usize) -> usize {
+        let mut h = mix(0xcbf29ce484222325, shared as u64);
+        for &t in &tasks {
+            h = mix(h, t as u64);
+        }
+        let h = row(h);
+        for &i in &self.at_rows[h] {
+            if self.at[i].shared == shared && self.at[i].tasks == tasks {
+                return i;
+            }
+        }
+        let i = self.at.len();
+        let mut next: Vec<Option<usize>> = Vec::new();
+        for _ in &tasks {
+            next.push(None);
+        }
+        self.at.push(At { tasks, shared, next });
+        self.at_rows[h].push(i);
+        i
+    }
+
+    /// Tries everything from the job's start, up to `most` positions.
+    pub fn of(job: &Job, most: usize) -> Table {
+        let mut all = Table {
+            standing: Vec::new(), standing_rows: rows(), shared: Vec::new(), shared_rows: rows(), at: Vec::new(), at_rows: rows(), done: Vec::new(), cut: Cut::No,
+        };
+        let mut work = job.process.clone();
+        let version = work.store.version;
+        let types = work.store.defs.store.len();
+        let open = work.store.defs.g.len();
+        let mut tasks: Vec<usize> = Vec::new();
+        for t in &job.first {
+            tasks.push(all.keep_standing(Standing::Waits(t.clone())));
+            all.done.push(Vec::new());
+        }
+        let shared = all.keep_shared(Shared { heap: work.store.heap.clone(), globals: work.store.globals.clone(), trace: Vec::new(), next: work.store.heap.len() });
+        all.keep(tasks, shared);
+        let mut i: usize = 0;
+        while i < all.at.len() {
+            if all.at.len() > most {
+                all.cut = Cut::Full;
+                return all;
+            }
+            for k in 0..job.own.len() {
+                let st = all.at[i].tasks[k];
+                let sh = all.at[i].shared;
+                let t: Parked = match &all.standing[st] {
+                    Standing::Waits(t) => t.clone(),
+                    Standing::Over(..) => continue,
+                };
+                while all.done[k].len() <= st {
+                    all.done[k].push(Vec::new());
+                }
+                let mut known: Option<(usize, usize)> = None;
+                for &(on, a, b) in &all.done[k][st] {
+                    if on == sh {
+                        known = Some((a, b));
+                    }
+                }
+                let (a, b) = match known {
+                    Some(x) => x,
+                    None => {
+                        let was = all.shared[sh].clone();
+                        work.store.heap = was.heap;
+                        work.store.globals = was.globals;
+                        work.trace = was.trace;
+                        let r = turn(&job.own[k], &job.bodies, t, work, was.next);
+                        work = r.process;
+                        if work.store.version != version || work.store.defs.store.len() != types || work.store.defs.g.len() != open || work.store.modules.len() != job.process.store.modules.len() {
+                            all.cut = Cut::Defines;
+                            return all;
+                        }
+                        let mut left = r.left;
+                        refuel(&mut left);
+                        let a = all.keep_standing(left);
+                        let b = all.keep_shared(Shared { heap: work.store.heap.clone(), globals: work.store.globals.clone(), trace: work.trace.clone(), next: r.next });
+                        all.done[k][st].push((sh, a, b));
+                        (a, b)
+                    }
+                };
+                let mut tasks = all.at[i].tasks.clone();
+                tasks[k] = a;
+                let to = all.keep(tasks, b);
+                all.at[i].next[k] = Some(to);
+            }
+            i += 1;
+        }
+        all
+    }
+
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+
+    pub fn whole(&self) -> bool {
+        match &self.cut {
+            Cut::No => true,
+            _ => false,
+        }
+    }
+
+    pub fn over(&self, i: usize) -> bool {
+        for &t in &self.at[i].tasks {
+            if let Standing::Waits(_) = &self.standing[t] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The process at a position.
+    pub fn process(&self, job: &Job, i: usize) -> Process {
+        let was = self.shared[self.at[i].shared].clone();
+        let mut p = job.process.clone();
+        p.store.heap = was.heap;
+        p.store.globals = was.globals;
+        p.trace = was.trace;
+        p
+    }
+
+    pub fn standing(&self, i: usize) -> Vec<&Standing> {
+        let mut out: Vec<&Standing> = Vec::new();
+        for &t in &self.at[i].tasks {
+            out.push(&self.standing[t]);
+        }
+        out
+    }
+
+    /// The positions from which no order comes to an end.
+    pub fn stuck(&self) -> Vec<usize> {
+        let n = self.at.len();
+        let mut good: Vec<bool> = Vec::new();
+        for i in 0..n {
+            good.push(self.over(i));
+        }
+        loop {
+            let mut more = false;
+            let mut i = n;
+            while i > 0 {
+                i -= 1;
+                if good[i] {
+                    continue;
+                }
+                for x in &self.at[i].next {
+                    if let Some(j) = x {
+                        if good[*j] {
+                            good[i] = true;
+                            more = true;
+                        }
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let mut out: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if !good[i] {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// `order`, and then each task alone, twice, until it's over or back where it was.
+    pub fn go_round(&self, order: &[usize]) -> Vec<usize> {
+        let mut out = order.to_vec();
+        let mut at: usize = 0;
+        for &k in order {
+            if let Some(j) = self.at[at].next[k] {
+                at = j;
+            }
+        }
+        let tasks = self.at[0].tasks.len();
+        for k in 0..tasks {
+            let mut seen: Vec<usize> = Vec::new();
+            while !seen.contains(&at) {
+                seen.push(at);
+                match self.at[at].next[k] {
+                    Some(j) => {
+                        at = j;
+                        out.push(k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        out
+    }
+
+    /// For each position and the task that moved last (`i * tasks + last`), the least number of switches, and the node before.
+    pub fn fewest(&self) -> Vec<Option<(u64, usize)>> {
+        let tasks = self.at[0].tasks.len();
+        let mut dist: Vec<Option<(u64, usize)>> = Vec::new();
+        for _ in 0..self.at.len() * tasks {
+            dist.push(None);
+        }
+        let mut now: Vec<(usize, usize)> = Vec::new();
+        for k in 0..tasks {
+            now.push((k, k));
+        }
+        let mut cost: u64 = 0;
+        while now.len() > 0 {
+            let mut after: Vec<(usize, usize)> = Vec::new();
+            let mut same = now;
+            // Breadth first among the orders with as many switches, so that the order is also a short one.
+            while same.len() > 0 {
+                let mut deeper: Vec<(usize, usize)> = Vec::new();
+                for &(node, from) in &same {
+                    if dist[node].is_some() {
+                        continue;
+                    }
+                    dist[node] = Some((cost, from));
+                    let i = node / tasks;
+                    let last = node % tasks;
+                    for k in 0..tasks {
+                        if let Some(j) = self.at[i].next[k] {
+                            if k == last {
+                                deeper.push((j * tasks + k, node));
+                            } else {
+                                after.push((j * tasks + k, node));
+                            }
+                        }
+                    }
+                }
+                same = deeper;
+            }
+            now = after;
+            cost += 1;
+        }
+        dist
+    }
+
+    /// The fewest switches to one of the positions, and the picks that lead there.
+    pub fn order_to(&self, dist: &[Option<(u64, usize)>], goals: &[usize]) -> Option<(u64, Vec<usize>)> {
+        let tasks = self.at[0].tasks.len();
+        let mut best: Option<(u64, usize)> = None;
+        for &i in goals {
+            for k in 0..tasks {
+                if let Some((d, _)) = dist[i * tasks + k] {
+                    let better = match best {
+                        Some((b, _)) => d < b,
+                        None => true,
+                    };
+                    if better {
+                        best = Some((d, i * tasks + k));
+                    }
+                }
+            }
+        }
+        let (d, mut at) = best?;
+        let mut back: Vec<usize> = Vec::new();
+        while at >= tasks {
+            back.push(at % tasks);
+            at = dist[at]?.1;
+        }
+        let mut picks: Vec<usize> = Vec::new();
+        while let Some(k) = back.pop() {
+            picks.push(k);
+        }
+        Some((d, picks))
+    }
+}
