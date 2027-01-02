@@ -20,9 +20,6 @@ cconvert(::Type{Union{}}, x...) = convert(Union{}, x...)
 #@ base/essentials.jl:742-742
 unsafe_convert(::Type{T}, x::T) where {T} = x # unsafe_convert (like convert) defaults to assuming the convert occurred
 
-#@ base/essentials.jl:894-894
-ifelse(condition::Bool, x, y) = Core.ifelse(condition, x, y)
-
 #@ base/essentials.jl:1531-1531
 struct Missing end
 
