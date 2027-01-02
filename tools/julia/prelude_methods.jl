@@ -76,9 +76,6 @@ agrees = [
     ("ntuple.jl", 89, "tuple.jl:676",
      "`reverse(t::NTuple{N})` is `ntuple(i -> t[end+1-i], Val(N))::typeof(t)`: t's items in reverse order, " *
      "as `revargs(t...)` builds them; every index is in bounds and the assertion holds, so neither throws"),
-    ("tuple.jl", 630, "tuple.jl:620",
-     "`<(::Any32, ::Any32)` is the held method's recursion as a loop: the same `==` of each pair in turn, `missing` " *
-     "where it is, `a < b` at the first that isn't equal (`!eq` of no `Bool` throws in both), then the lengths"),
 ]
 agreed = Set{Tuple{String, Int}}()
 function agrees_held(m::Method)
@@ -171,12 +168,16 @@ end
 for (file, line, _, _) in agrees
     (file, line) in agreed || error("agrees: no unheld method at $file:$line")
 end
-# `long_same` (eval/specs/Unheld.antt) says of `_eq` that the held methods answer as those the prelude lacks, for two
-# tuples of 32 or more: so it may lack that one method alone.
-for (aliases, ms) in unheld
-    "Base._eq" in aliases || continue
-    all(m -> collect(Base.unwrap_unionall(m.sig).parameters)[2:end] == [Base.Any32, Base.Any32], ms) ||
-        error("_eq: the prelude lacks a method other than the one for two Any32")
+# `long_same` (eval/specs/Unheld.antt) says of `_eq` and `<` that the held methods answer as those the prelude lacks, for
+# two tuples of 32 or more: so the one for two `Any32` may be the only one lacking that takes such a call.
+for (aliases, ms) in unheld, f in ("Base._eq", "<")
+    f in aliases || continue
+    for m in ms
+        ps = Base.unwrap_unionall(m.sig).parameters[2:end]
+        typeintersect(Base.tuple_type_tail(m.sig), Tuple{Base.Any32, Base.Any32}) === Union{} && continue
+        collect(ps) == [Base.Any32, Base.Any32] ||
+            error("$f: the prelude lacks a method other than the one for two Any32: $m")
+    end
 end
 sort!(unique!(partial); by = codeunits)
 
