@@ -1,0 +1,317 @@
+-- **A run with some bodies shut that isn't cut enters none of them, and the run with the real bodies doesn't either** (#4565). Shut the
+-- bodies marked in a list (`Shut.shut_at`), run the machine, and look at how it ends. If it ends neither in `unsupported` nor out of fuel,
+-- then no state of the real run stands in a marked body, and the two runs are the same. So one run is enough to check what `Replaced.unmet`
+-- asks of a run: that it enters no changed body.
+--
+-- - `asks`: after a turn, a request waits only if the turn stayed in its code.
+-- - `shut-run`: a run that stands in a shut body is cut.
+-- - **`never-met`**: a run with the marked bodies shut that isn't cut; `never-met-at`: the same with `shut_at`.
+-- - `unshut-at`: the bodies come back whole.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from native.Bool use ltb
+from native.List use get_elem?, take, length
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.xir.specs use XStmt, XCode, julia
+from Rattle.ir.specs use unreachable
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use
+    Result, finished, out_of_fuel, returned, next, jump, Moved, Suspended, going, stopped, with_frame, State, code_at, moved, raise, unwind, under, resumed,
+    returned_to, suspend, stmt_at, Machine, SControl, plain, s_call, s_ask, s_step, catch_in, before, deliver, body_at, Answers, turn, serve, Pending,
+    answered, told_m, s_run_with
+use Rattle.eval.specs.EvalIr as ev
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Shut use shut_all, shut_at, held_at, held, unshut, marked, cut_end, kept_or_shut, first_mark, more_marks
+from Rattle.eval.specs.Lemmas.Machine use s_run_with-going, s_run_with-stopped
+from Rattle.eval.specs.Lemmas.NeverEntered use unshut-held
+from Rattle.eval.specs.Lemmas.Updates use Parted, same-move, opened, runs_changed, heading, going-one
+use Rattle.eval.specs.Lemmas.Stands as Stands
+use Rattle.eval.specs.Lemmas.Replaced as rp
+
+-- ---- After a turn, a request waits only in the code that asked
+
+-- The state `u` has no request waiting, or stands in code `k`.
+abbrev Asks : ℕ → State → Type 0
+Asks k u = (State.pending u ≡ none) ⊎ (State.code u ≡ k)
+
+clear : (k : ℕ) (s u : State) → State.pending s ≡ none → going s ≡ going u → Asks k u
+clear k s u h e = inl (subst (λ v. State.pending v ≡ none) (going-one e) h)
+
+abbrev Clear : State → Type 0
+Clear u = State.pending u ≡ none
+
+clear-under : (c : Suspended) (x : Moved) (u : State) → ((s : State) → x ≡ going s → Clear s) → under c x ≡ going u → Clear u
+clear-under c (going s) u h e = subst Clear (going-one e) (h s refl)
+clear-under c (stopped (finished (thrown y)) m) u h e = go (catch_in y (before (Suspended.pc c)) (resumed c m)) e
+  where
+    go : (r : Step ℕ × Machine) → elim r.0 [ | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = r.1; callers = []; pending = none })
+               | stop z ↦ stopped (finished (thrown z)) r.1 ] ≡ going u → Clear u
+    go (done l, m2) q = subst Clear (going-one q) refl
+    go (stop z, m2) q = absurd (cc q)
+clear-under c (stopped (finished (ok v)) m) u h e = absurd (cc e)
+clear-under c (stopped out_of_fuel m) u h e = absurd (cc e)
+
+clear-unwind : (y : Exception) (cs : List Suspended) (m : Machine) (u : State) → unwind y cs m ≡ going u → Clear u
+clear-unwind y [] m u e = absurd (cc e)
+clear-unwind y (c ∷ cs) m u e = clear-under c (unwind y cs m) u (λ s q. clear-unwind y cs m s q) e
+
+clear-raise : (k j f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) (u : State) → raise k j f cs y m ≡ going u → Clear u
+clear-raise k j f cs y m u e = go (catch_in y j m) e
+  where
+    go : (r : Step ℕ × Machine) → elim r.0 [ | done l ↦ going (record { code = k; pc = l; fuel = f; m = r.1; callers = cs; pending = none }) | stop z ↦ unwind z cs r.1 ] ≡ going u
+      → Clear u
+    go (done l, m2) q = subst Clear (going-one q) refl
+    go (stop z, m2) q = clear-unwind z cs m2 u q
+
+clear-returned : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) (u : State) → returned_to c cs v m ≡ going u → Clear u
+clear-returned c cs v m u e = go (deliver (Suspended.dest c) v (resumed c m)) e
+  where
+    go : {A : Type 0} (r : Step A × Machine) → elim r.0 [
+          | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c; m = r.1; callers = cs; pending = none })
+          | stop y ↦ raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) cs y r.1 ] ≡ going u
+      → Clear u
+    go (done k, m2) q = subst Clear (going-one q) refl
+    go (stop y, m2) q = clear-raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) cs y m2 u q
+
+asks-moved : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (sc : SControl) (m : Machine) (u : State)
+  → moved lim ci bs k i f cs sc m ≡ going u → Asks k u
+asks-moved lim ci bs k i f cs (plain next) m u e = clear k _ u refl e
+asks-moved lim ci bs k i f cs (plain (jump l)) m u e = clear k _ u refl e
+asks-moved lim ci bs k i f cs (plain (returned v)) m u e = inl (go (get_elem? cs (length cs - 1)) e)
+  where
+    go : (o : Option Suspended) → elim o [ | none ↦ stopped (finished (ok v)) m | some c ↦ returned_to c (take (length cs - 1) cs) v m ] ≡ going u → Clear u
+    go none q = absurd (cc q)
+    go (some c) q = clear-returned c (take (length cs - 1) cs) v m u q
+asks-moved lim ci bs k i f cs (s_call b fr dst) m u e = inl (go (body_at bs b) (ltb (length cs) lim) e)
+  where
+    go : (o : Option Code) (fits : Bool) → elim o [ | none ↦ raise k i f cs unsupported m | some c2 ↦ cond fits
+          (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
+          (raise k i f cs stack_overflow m) ] ≡ going u → Clear u
+    go none fits q = clear-raise k i f cs unsupported m u q
+    go (some c2) true q = subst Clear (going-one q) refl
+    go (some c2) false q = clear-raise k i f cs stack_overflow m u q
+asks-moved lim ci bs k i f cs (s_ask q dst) m u e = inr (sym (ap State.code (going-one e)))
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) where
+  abbrev ended_as : Option (List Code) → State → ℕ → Step SControl × (Machine × S) → Moved
+  ended_as bs st f r = elim r.0 [
+      | done sc ↦ moved lim ci bs (State.code st) (State.pc st) f (State.callers st) sc r.1.0
+      | stop y ↦ raise (State.code st) (State.pc st) f (State.callers st) y r.1.0
+    ]
+
+  abbrev stmt_as : Option (List Code) → State → S → ℕ → Code → Option XStmt → Moved × S
+  stmt_as bs st s f c o = elim o [
+      | none ↦ (raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st), s)
+      | some x ↦ (let r = told_m fa (s_step bs c (State.pc st) x) (State.m st, s) in (ended_as bs st f r, r.1.1))
+    ]
+
+  abbrev code_as : Option (List Code) → State → S → ℕ → Option Code → Moved × S
+  code_as bs st s f o = elim o [
+      | none ↦ (raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st), s)
+      | some c ↦ stmt_as bs st s f c (stmt_at c (State.pc st))
+    ]
+
+  abbrev fuel_as : Option (List Code) → State → S → ℕ → Moved × S
+  fuel_as bs st s g = elim g [ | zero ↦ (stopped out_of_fuel (State.m st), s) | suc f ↦ code_as bs st s f (code_at ci bs (State.code st)) ]
+
+  abbrev turn_as : Option (List Code) → State → S → Option Pending → Moved × S
+  turn_as bs st s p = elim p [ | some q ↦ serve fa q st s | none ↦ fuel_as bs st s (State.fuel st) ]
+
+  abbrev served_as : {A : Type 0} → State → Step A × (Machine × S) → Moved × S
+  served_as st r = elim r.0 [
+      | done c ↦ (going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st; m = r.1.0; callers = State.callers st; pending = none }), r.1.1)
+      | stop y ↦ (raise (State.code st) (before (State.pc st)) (State.fuel st) (State.callers st) y r.1.0, r.1.1)
+    ]
+
+  asks-ended : (bs : Option (List Code)) (st u : State) (f : ℕ) (r : Step SControl × (Machine × S)) → ended_as bs st f r ≡ going u → Asks (State.code st) u
+  asks-ended bs st u f (done sc, (m, b)) e = asks-moved lim ci bs (State.code st) (State.pc st) f (State.callers st) sc m u e
+  asks-ended bs st u f (stop y, (m, b)) e = inl (clear-raise (State.code st) (State.pc st) f (State.callers st) y m u e)
+
+  asks-stmt : (bs : Option (List Code)) (st u : State) (s : S) (f : ℕ) (c : Code) (o : Option XStmt) → (stmt_as bs st s f c o).0 ≡ going u → Asks (State.code st) u
+  asks-stmt bs st u s f c none e = inl (clear-raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st) u e)
+  asks-stmt bs st u s f c (some x) e = asks-ended bs st u f (told_m fa (s_step bs c (State.pc st) x) (State.m st, s)) e
+
+  asks-code : (bs : Option (List Code)) (st u : State) (s : S) (f : ℕ) (o : Option Code) → (code_as bs st s f o).0 ≡ going u → Asks (State.code st) u
+  asks-code bs st u s f none e = inl (clear-raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st) u e)
+  asks-code bs st u s f (some c) e = asks-stmt bs st u s f c (stmt_at c (State.pc st)) e
+
+  asks-fuel : (bs : Option (List Code)) (st u : State) (s : S) (g : ℕ) → (fuel_as bs st s g).0 ≡ going u → Asks (State.code st) u
+  asks-fuel bs st u s zero e = absurd (cc e)
+  asks-fuel bs st u s (suc f) e = asks-code bs st u s f (code_at ci bs (State.code st)) e
+
+  asks-served : {A : Type 0} (st u : State) (r : Step A × (Machine × S)) → (served_as st r).0 ≡ going u → Clear u
+  asks-served st u (done c, (m, b)) e = subst Clear (going-one e) refl
+  asks-served st u (stop y, (m, b)) e = clear-raise (State.code st) (before (State.pc st)) (State.fuel st) (State.callers st) y m u e
+
+  -- **After a turn, a request waits only if the turn stayed in its code.**
+  pub asks : (bs : Option (List Code)) (st u : State) (s : S) → (turn fa lim ci bs st s).0 ≡ going u → (State.pending u ≡ none) ⊎ (State.code u ≡ State.code st)
+  asks bs st u s e = elim (State.pending st) as (λ p. (turn_as bs st s p).0 ≡ going u → Asks (State.code st) u) [
+      | some p ↦ λ q. inl (asks-served st u (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)) q)
+      | none ↦ λ q. asks-fuel bs st u s (State.fuel st) q
+    ] e
+
+  -- ---- A run that stands in a shut body is cut
+
+  -- Nothing catches `unsupported`.
+  uncaught : (cs : List Suspended) (m : Machine) → (m2 : Machine) × (unwind unsupported cs m ≡ stopped (finished (thrown unsupported)) m2)
+  uncaught [] m = (m, refl)
+  uncaught (c ∷ cs) m = let r = uncaught cs m in (_, ap (under c) r.1)
+
+  -- A turn that ends the run, cut.
+  abbrev Cuts : Moved → Type 0
+  Cuts x = (r : Result) × (m : Machine) × (x ≡ stopped r m) × (cut_end r ≡ true)
+
+  refuses : (st : State) (f : ℕ) (m : Machine) → Cuts (raise (State.code st) (State.pc st) f (State.callers st) unsupported m)
+  refuses st f m = let r = uncaught (State.callers st) _ in (finished (thrown unsupported), r.0, r.1, refl)
+
+  cuts-stmt : (bs : Option (List Code)) (st : State) (s : S) (f : ℕ) (c : Code) (o : Option XStmt) → (o ≡ none) ⊎ (o ≡ some (julia unreachable)) → Cuts (stmt_as bs st s f c o).0
+  unfolding told_m ev.failure bd.tell_all
+  cuts-stmt bs st s f c o (inl e) = rw e (refuses st f (State.m st))
+  cuts-stmt bs st s f c o (inr e) = rw e (refuses st f _)
+
+  shut-at-all : (ss : List XStmt) (i : ℕ) → (get_elem? (shut_all ss) i ≡ none) ⊎ (get_elem? (shut_all ss) i ≡ some (julia unreachable))
+  shut-at-all [] i = inl refl
+  shut-at-all (s ∷ ss) zero = inr refl
+  shut-at-all (s ∷ ss) (suc i) = shut-at-all ss i
+
+  stmt-suc : (c : Code) (i : ℕ) → stmt_at c (suc i) ≡ get_elem? (XCode.code c) i
+  stmt-suc c i = grind
+
+  shut-stmt : (c : Code) (i : ℕ) → XCode.code c ≡ shut_all (XCode.code c) → (stmt_at c i ≡ none) ⊎ (stmt_at c i ≡ some (julia unreachable))
+  shut-stmt c zero h = inl refl
+  shut-stmt c (suc i) h = subst (λ o. (o ≡ none) ⊎ (o ≡ some (julia unreachable))) (sym (stmt-suc c i ∙ ap (λ ss. get_elem? ss i) h)) (shut-at-all (XCode.code c) i)
+
+  -- A body that is shut, or isn't there.
+  abbrev pub IsShut : Option Code → Type 0
+  IsShut o = (c : Code) → o ≡ some c → XCode.code c ≡ shut_all (XCode.code c)
+
+  cuts-code : (bs : Option (List Code)) (st : State) (s : S) (f : ℕ) (o : Option Code) → IsShut o → Cuts (code_as bs st s f o).0
+  cuts-code bs st s f none h = refuses st f (State.m st)
+  cuts-code bs st s f (some c) h = cuts-stmt bs st s f c (stmt_at c (State.pc st)) (shut-stmt c (State.pc st) (h c refl))
+
+  cuts-fuel : (bs : Option (List Code)) (st : State) (s : S) (g : ℕ) → IsShut (code_at ci bs (State.code st)) → Cuts (fuel_as bs st s g).0
+  cuts-fuel bs st s zero h = (out_of_fuel, State.m st, refl, refl)
+  cuts-fuel bs st s (suc f) h = cuts-code bs st s f (code_at ci bs (State.code st)) h
+
+  cuts-turn : (bs : Option (List Code)) (st : State) (s : S) → State.pending st ≡ none → IsShut (code_at ci bs (State.code st)) → Cuts (turn fa lim ci bs st s).0
+  cuts-turn bs st s p h = subst (λ p. Cuts (turn_as bs st s p).0) (sym p) (cuts-fuel bs st s (State.fuel st) h)
+
+  pub shut-run : (bs : Option (List Code)) (st : State) (s : S) → State.pending st ≡ none → IsShut (code_at ci bs (State.code st))
+    → cut_end (s_run_with fa lim ci bs st s).0 ≡ true
+  shut-run bs st s p h = let t = cuts-turn bs st s p h in
+    subst (λ r. cut_end r.0 ≡ true) (sym (s_run_with-stopped fa lim ci bs st s t.0 t.1 t.2)) t.3
+
+  -- ---- The whole run
+
+  mod _ (changed : ℕ → Bool) (hs bs : List Code) (heads : (j : ℕ) → heading (get_elem? hs j) ≡ heading (get_elem? bs j))
+      (kept : (j : ℕ) → changed j ≡ false → get_elem? hs j ≡ get_elem? bs j) (shut : (j : ℕ) → changed j ≡ true → IsShut (get_elem? hs j)) where
+    -- No state that the run with the bodies `xs` comes to, from `st`, stands in a changed body.
+    abbrev pub Never : List Code → State → S → Type 0
+    Never xs st s = (k : ℕ) (v : State) (t : S) → Stands.Turns lim ci (some xs) fa k st s v t → runs_changed changed (State.code v) ≡ false
+
+    abbrev one : List Code → State → S → Moved × S
+    one xs st s = turn fa lim ci (some xs) st s
+
+    shut-code : (n : ℕ) → runs_changed changed n ≡ true → IsShut (code_at ci (some hs) n)
+    shut-code zero h = absurd (cc h)
+    shut-code (suc j) h = shut j h
+
+    -- With the changed bodies shut: a run that isn't cut stands in none.
+    never-shut : (k : ℕ) (st : State) (s : S) → runs_changed changed (State.code st) ≡ false → cut_end (s_run_with fa lim ci (some hs) st s).0 ≡ false
+      → (v : State) (t : S) → Stands.Turns lim ci (some hs) fa k st s v t → runs_changed changed (State.code v) ≡ false
+    never-shut zero st s h c v t p = subst (λ x. runs_changed changed (State.code x) ≡ false) p.0 h
+    never-shut (suc k) st s h c v t (u, e, p) =
+      let c2 : cut_end (s_run_with fa lim ci (some hs) u (one hs st s).1).0 ≡ false = subst (λ r. cut_end r.0 ≡ false) (s_run_with-going fa lim ci (some hs) st u s e) c in
+      elim (runs_changed changed (State.code u)) as (λ b. runs_changed changed (State.code u) ≡ b → runs_changed changed (State.code v) ≡ false) [
+        | false ↦ λ hu. never-shut k u (one hs st s).1 hu c2 v t p
+        | true ↦ λ hu. elim (asks (some hs) st u s e) [
+            | inl q ↦ absurd (cc (shut-run (some hs) u (one hs st s).1 q (shut-code (State.code u) hu), c2))
+            | inr q ↦ absurd (cc (ap (runs_changed changed) q, hu, h))
+          ]
+      ] refl
+
+    -- The run with the real bodies takes the same turns.
+    same-turn : (st u : State) (s : S) → runs_changed changed (State.code st) ≡ false → Never hs st s → (one bs st s).0 ≡ going u → (one hs st s).0 ≡ going u
+    same-turn st u s h never e = by (one hs st s).0 (one bs st s).0 (rp.updated-turn fa lim ci changed hs bs heads kept st s h).0 refl e
+      where
+        by : (x y : Moved) → Parted changed x y → (one hs st s).0 ≡ x → y ≡ going u → x ≡ going u
+        by x y (same-move q) i e = q ∙ e
+        by x y (opened k c c' vals w sp f cs m hk q q') i e = absurd (cc (never 1 _ (one hs st s).1 (_, i ∙ q, (refl, refl)), hk))
+
+    back : (k : ℕ) (st : State) (s : S) → Never hs st s → (v : State) (t : S) → Stands.Turns lim ci (some bs) fa k st s v t → Stands.Turns lim ci (some hs) fa k st s v t
+    back zero st s never v t p = p
+    back (suc k) st s never v t (u, e, p) =
+      let h = never 0 st s (refl, refl) in
+      let e2 = same-turn st u s h never e in
+      let two = (rp.updated-turn fa lim ci changed hs bs heads kept st s h).1 in
+      (u, e2, back k u (one hs st s).1 (λ j w b q. never (suc j) w b (u, e2, q)) v t (subst (λ z. Stands.Turns lim ci (some bs) fa k u z v t) (sym two) p))
+
+    -- **A run with the changed bodies shut that isn't cut**, from a state outside of them: it is the run with the real ones, and no state
+    -- of that run stands in a changed body.
+    pub never-met : (st : State) (s : S) → rp.Outside changed st → cut_end (s_run_with fa lim ci (some hs) st s).0 ≡ false
+      → (s_run_with fa lim ci (some hs) st s ≡ s_run_with fa lim ci (some bs) st s) × Never bs st s
+    never-met st s out c =
+      let never : Never hs st s = λ k v t p. never-shut k st s out.0 c v t p in
+      (rp.unmet fa lim ci changed hs bs heads kept st s out never, λ k v t p. never k v t (back k st s never v t p))
+
+-- ---- The bodies shut by their place
+
+heads-at : (cs : List Bool) (bs : List Code) (j : ℕ) → heading (get_elem? (shut_at cs bs) j) ≡ heading (get_elem? bs j)
+heads-at cs [] j = refl
+heads-at [] (b ∷ bs) j = refl
+heads-at (c ∷ cs) (b ∷ bs) zero = refl
+heads-at (c ∷ cs) (b ∷ bs) (suc j) = heads-at cs bs j
+
+kept-at : (cs : List Bool) (bs : List Code) (j : ℕ) → marked cs j ≡ false → get_elem? (shut_at cs bs) j ≡ get_elem? bs j
+kept-at cs [] j h = refl
+kept-at [] (b ∷ bs) j h = refl
+kept-at (false ∷ cs) (b ∷ bs) zero h = refl
+kept-at (true ∷ cs) (b ∷ bs) zero h = absurd (cc h)
+kept-at (c ∷ cs) (b ∷ bs) (suc j) h = kept-at cs bs j h
+
+shut-twice : (ss : List XStmt) → shut_all ss ≡ shut_all (shut_all ss)
+shut-twice [] = refl
+shut-twice (s ∷ ss) = ap (λ r. julia unreachable ∷ r) (shut-twice ss)
+
+shut-is : (cs : List Bool) (bs : List Code) (j : ℕ) → marked cs j ≡ true → (c : Code) → get_elem? (shut_at cs bs) j ≡ some c → XCode.code c ≡ shut_all (XCode.code c)
+shut-is cs [] j h c e = absurd (cc e)
+shut-is [] (b ∷ bs) j h c e = absurd (cc h)
+shut-is (false ∷ cs) (b ∷ bs) zero h c e = absurd (cc h)
+shut-is (true ∷ cs) (b ∷ bs) zero h c e = subst (λ x. XCode.code x ≡ shut_all (XCode.code x)) (some-one e) (shut-twice (XCode.code b))
+  where
+    some-one : {x y : Code} → some x ≡ some y → x ≡ y
+    some-one q = cc q
+shut-is (d ∷ cs) (b ∷ bs) (suc j) h c e = shut-is cs bs j h c e
+
+pub never-met-at : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (cs : List Bool) (bs : List Code) (st : State) (s : S) → rp.Outside (marked cs) st
+  → cut_end (s_run_with fa lim ci (some (shut_at cs bs)) st s).0 ≡ false
+  → (s_run_with fa lim ci (some (shut_at cs bs)) st s ≡ s_run_with fa lim ci (some bs) st s)
+    × ((k : ℕ) (v : State) (t : S) → Stands.Turns lim ci (some bs) fa k st s v t → runs_changed (marked cs) (State.code v) ≡ false)
+never-met-at fa lim ci cs bs st s out c = never-met fa lim ci (marked cs) (shut_at cs bs) bs (heads-at cs bs) (kept-at cs bs) (shut-is cs bs) st s out c
+
+-- One body at a time.
+pub shut-next : (cs : List Bool) (b : XCode) (bs : List XCode) → shut_at cs (b ∷ bs) ≡ kept_or_shut (λ x. cond (first_mark cs) false true) b ∷ shut_at (more_marks cs) bs
+shut-next [] b [] = refl
+shut-next [] b (d ∷ bs) = refl
+shut-next (c ∷ cs) b bs = refl
+
+pub held-next : (cs : List Bool) (b : XCode) (bs : List XCode) → held_at cs (b ∷ bs) ≡ held (λ x. cond (first_mark cs) false true) b ∷ held_at (more_marks cs) bs
+held-next [] b bs = refl
+held-next (c ∷ cs) b bs = refl
+
+-- The bodies come back whole.
+pub unshut-at : (cs : List Bool) (bs : List XCode) → unshut (shut_at cs bs) (held_at cs bs) ≡ bs
+unshut-at cs [] = refl
+unshut-at [] (b ∷ bs) = ap (λ r. b ∷ r) (rest bs)
+  where
+    rest : (bs : List XCode) → unshut bs (held_at [] bs) ≡ bs
+    rest [] = refl
+    rest (b ∷ bs) = ap (λ r. b ∷ r) (rest bs)
+unshut-at (false ∷ cs) (b ∷ bs) = ap (λ r. b ∷ r) (unshut-at cs bs)
+unshut-at (true ∷ cs) (b ∷ bs) = ap (λ r. b ∷ r) (unshut-at cs bs)

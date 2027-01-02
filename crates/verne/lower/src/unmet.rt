@@ -1,0 +1,160 @@
+//! Whether a program enters none of the bodies that an update of Base changes (#4565, `specs/Unmet.antt`): one run with these bodies
+//! shut. A yes is a theorem about the program's run (`lemmas/Unmet.antt`'s `Means`): the program does with the new bodies what it
+//! does with the old. A no means that the check doesn't know.
+
+use ast::{spine, Expr};
+use crate::never_binds::{quiet, unshut_in};
+use crate::run::{begin_one, end_run, load_here, opened, Begun, Step};
+use eval::ambiguity::param_names;
+use eval::eval_ir::s_eval_ir_in_with;
+use eval::foreign::Foreign;
+use eval::process::Process;
+use eval::store;
+use eval::updates::{cut_end, next_mark, shut_at};
+use ir::CodeInfo;
+use xir::{embed, XCode};
+
+ghost { from std.List use reverse };
+ghost { from std.Option use some };
+ghost { from std.Path use ◌≡◌ };
+ghost { use Rattle.ast.specs as a };
+ghost { use Rattle.eval.specs.Lemmas.FileUpdates as fu };
+ghost { use Rattle.eval.specs.Process as pr };
+ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.lower.specs.NeverBinds as nb };
+ghost { use Rattle.lower.specs.Unmet as um };
+ghost { use Rattle.lower.specs.Lemmas.Unmet as lu };
+
+/// A statement's code run with the marked bodies shut (`um.code_on`): its step as with the real bodies, or none if the run was cut.
+fn code_on<F: Foreign>(changed: &[bool], fuel: u64, ci: CodeInfo, bs: Vec<XCode>, p: Process, env: &mut F) -> Option<Step>
+    ensures { nb.Gives result (F-Foreign.state env.new) (um.code_on (nb.dropping F-Foreign.answer) changed.now fuel ci bs p (F-Foreign.state env.old)) }
+{
+    let code = embed(ci);
+    let (shut, held) = shut_at(changed, bs);
+    let mut q = p;
+    q.trace = Vec::new();
+    store::with_bodies(&mut q, Some(shut));
+    let (r, mut after) = s_eval_ir_in_with(fuel, &code, q, env);
+    if cut_end(&r) {
+        return None;
+    }
+    unshut_in(&mut after, held);
+    Some(quiet(end_run(r, after)))
+}
+
+/// One statement's step through `env`, if the check knows that it enters no marked body (`um.one_on`).
+fn one_on<F: Foreign>(changed: &[bool], fuel: u64, e: Expr, p: Process, env: &mut F) -> Option<Step>
+    ensures { nb.Gives result (F-Foreign.state env.new) (um.one_on (nb.dropping F-Foreign.answer) changed.now fuel e p (F-Foreign.state env.old)) }
+{
+    match begin_one(e, p, env) {
+        Begun::Stops(y, q) => Some(quiet(Step::Stop(y, q))),
+        Begun::Runs(_, None, _) => None,
+        Begun::Runs(ci, Some(bs), q) => code_on(changed, fuel, ci, bs, q, env),
+    }
+}
+
+/// The process that the statements of `rev`, given the latest first, end in, run in turn from process `p`, if the check
+/// knows that they enter no marked body and load no file (`um.end_on`).
+fn end_on<F: Foreign>(changed: &[bool], fuel: u64, rev: Vec<Expr>, p: Process, env: &mut F) -> Option<Process>
+    ensures { result ≡ um.end_on (nb.dropping F-Foreign.answer) changed.now fuel (rn.flat (reverse rev)) p (F-Foreign.state env.old) }
+{
+    let mut rest = rev;
+    let mut now = p;
+    while rest.len() > 0 {
+        let Some(e) = rest.pop() else {
+            return Some(now)
+        };
+        let mut k = opened(e);
+        while k.len() > 0 {
+            let Some(c) = k.pop() else {
+                return Some(now)
+            };
+            if let Some(_) = load_here(true, &c, &now) {
+                return None;
+            }
+            match one_on(changed, fuel, c, now, env) {
+                None => return None,
+                Some(Step::Stop(_, q)) => return Some(q),
+                Some(Step::GoOn(_, q)) => {
+                    now = q;
+                }
+            }
+        }
+    }
+    Some(now)
+}
+
+/// **The process that the program `top` ends in**, run from process `p` with `fuel` steps for each statement, if the check
+/// knows that it enters no body of `p` marked in `changed`, nor loads a file (`um.end_on`). It runs the program through
+/// `env`, every write succeeding and its output dropped, so the process has no trace.
+///
+/// `means` is what a yes says of two lists of Base's bodies that differ where `changed` marks it: the program does in the process
+/// with the new ones just what it does in `p` (`lu.Means`).
+pub fn unmet<level l, F: Foreign>(changed: &[bool], fuel: u64, top: Expr, p: Process, env: &mut F) -> Option<Process>
+where
+    l >= 1,
+    logic l
+    ensures { result ≡ um.end_on (nb.dropping F-Foreign.answer) changed.now fuel (rn.flat (a.spine top).1) p (F-Foreign.state env.old) }
+    ensures means { (q : pr.Process) → result ≡ some q → lu.Means F-Foreign.answer fuel changed.now (a.spine top).1 p (F-Foreign.state env.old) }
+{
+    let (_, rest) = spine(top);
+    end_on(changed, fuel, rest, p, env)
+}
+
+/// Whether two bodies take as many arguments and name as many parameters.
+fn alike(c: &XCode, n: &XCode) -> bool
+    ensures { result ≡ true → fu.shape (some c.now) ≡ fu.shape (some n.now) }
+{
+    if c.nargs != n.nargs || param_names(c).len() != param_names(n).len() {
+        return false;
+    }
+    if c.isva { n.isva } else { !n.isva }
+}
+
+/// Whether the bodies `news` fit in the place of `olds`: as many, and each one marked in `changed` alike (`lu.Fits`).
+fn fits(changed: &[bool], olds: &[XCode], news: &[XCode]) -> bool
+    ensures { result ≡ true → lu.Fits changed.now olds.now news.now }
+{
+    let mut marks = changed;
+    let mut xs = olds;
+    let mut ns = news;
+    while xs.len() > 0 {
+        let Some((x, xr)) = xs.split_first() else {
+            return false
+        };
+        let Some((n, nr)) = ns.split_first() else {
+            return false
+        };
+        let (c, more) = next_mark(marks);
+        if c {
+            if !alike(x, n) {
+                return false;
+            }
+        }
+        marks = more;
+        xs = xr;
+        ns = nr;
+    }
+    ns.len() == 0
+}
+
+/// **Whether an update of Base changes nothing for the program `top`**: `news` has Base's bodies anew, and `changed` marks the ones to
+/// take from it. If so, this gives the process that the program ends in, run from `p` through `env` as `unmet` runs it.
+///
+/// `means` is the theorem that a yes stands for (`lu.Updated`): in the process with the marked bodies taken from `news`, the
+/// program does just what it does in `p`. An error that lists methods may give other lines and other names of their arguments.
+pub fn updated<level l, F: Foreign>(changed: &[bool], news: &[XCode], fuel: u64, top: Expr, p: Process, env: &mut F) -> Option<Process>
+where
+    l >= 1,
+    logic l
+    ensures means { (q : pr.Process) → result ≡ some q → lu.Updated F-Foreign.answer fuel changed.now news.now (a.spine top).1 p (F-Foreign.state env.old) }
+{
+    let fit = match store::bodies_of(&p) {
+        Some(olds) => fits(changed, olds, news),
+        None => false,
+    };
+    if !fit {
+        return None;
+    }
+    unmet(changed, fuel, top, p, env)
+}

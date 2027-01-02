@@ -7,8 +7,9 @@ difference, and, where it can be written in Julia, a `@test` line that passes be
 Every answer has three fields, kept apart:
 
 - **what:** the same, different, or not known. "Not known" names the condition that failed.
-- **grounds:** what the answer stands on. Both runs, to their ends; or both runs, up to a turn, if one of them is still going after
-  three million turns of Verne's machine.
+- **grounds:** what the answer stands on. *Proved*: the run with the old version calls no changed method, and a theorem says that the
+  run with the new one is then the same. *Both runs, to their ends*: each was made, and what they show was compared. *Both runs, up to a
+  turn*: one of them is still going after three million turns of Verne's machine.
 - **reach:** this run, or every program and every input.
 
 ## Running it
@@ -41,7 +42,34 @@ tests/conformance/run/base_eq_methods.jl
   test     @test isequal(M3(1), M3(7)) === true
 ```
 
+Another program calls `isequal` nowhere, so it needs no second run:
+
+```text
+tests/conformance/run/abstract_types.jl
+  what     the same
+  grounds  proved: this run calls no changed method, and so the new version gives the same
+  reach    this run
+```
+
 Of several changed methods it says which one makes the difference: it tries each alone, then pairs (`cause`).
+
+## What "proved" rests on
+
+The command asks `updated` (`lower/src/unmet.rt`) before it says "proved", and its contract is the theorem
+([`lower/lemmas/Unmet.antt`](../../lower/lemmas/Unmet.antt), `Updated`): if it gives a process, the program does the same in Verne with
+the old bodies of Base's methods and with the changed ones taken from the new version. It shows the same output, and ends with the same
+value or error. The theorem itself is `program-unmet` (#4566), about every program and every pair of bodies.
+
+- **Checked by proved code:** that there are as many bodies, that a changed one takes as many arguments and names as many, and that the
+  run enters none of them, up to its end.
+- **Not proved:** that the new Base is the old one with just these bodies replaced. `same.rt` compares the two, body by body and the
+  rest of the process, and leaves out only places in Base's text. That Verne's Base is Julia's is tested, not proved.
+- **Proved elsewhere:** that `verne` runs a program as the theorem says it (`go_rest_h`) is the contract of its session
+  (`cli/specs/Session.antt`).
+- **Errors that list methods** (a `MethodError`) may show other lines and other names of their arguments; the answer says so.
+- **Files that a program loads:** the theorem covers each stretch of a program between two files loaded by `include` or `using`, and not
+  the whole across them. The command refuses such a program.
+- **Whoever listens** may only take out what the program writes, and every write has to succeed.
 
 ## What it can't say yet
 
@@ -57,8 +85,8 @@ Of several changed methods it says which one makes the difference: it tries each
 
 ## How it is checked
 
-It is unproved: it compares two runs of the machine that `lower` proves, and prints what it saw. What would let it be proved is a
-spec of the comparison (`watch.rt`) and of the pairing of statements (`change.rt`), #4565.
+The command itself is unproved: it prints what `lower`'s proved `updated` says, or compares two runs of the machine that `lower` proves.
+What would let it be proved is a spec of the comparison (`same.rt`, `watch.rt`) and of the pairing of statements (`change.rt`), #4565.
 
 `updates` asks it about the 14 updates of #4565 (eight from Julia's history and six made up) and about some that ask for a cause or for "not
 known", each against programs of `tests/conformance/run`, and compares the answers, without the numbers of turns

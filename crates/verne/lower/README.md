@@ -918,6 +918,23 @@ means; its clause `means` states it.
 
 cli's `never_binds` is this from Base's process, through the binary's foreign binding.
 
+## Whether an update of Base changes nothing for a program (`unmet.rt`, #4565)
+
+`updated(changed, news, fuel, top, p, env)` takes Base's bodies anew, `news`, and a mark for each one to take from them. It runs the
+program `top` once from process `p` with the marked bodies shut, its output dropped. It gives the process that the program ends in if
+`news` has as many bodies, each marked one takes as many arguments and names as many as before, the program loads no file, and no
+statement is cut: out of fuel, or in a shut body. Otherwise it gives nothing, which means that it doesn't know. `specs/Unmet.antt` is
+what it computes, `lemmas/Unmet.antt` what a yes means; its clause `means` states it.
+
+| Name | Says |
+|---|---|
+| `Updated`, `updated` | **A yes is a theorem about the program's two runs**, beside any environment binding that is told each event and lets every write succeed: from `p`, and from `p` with the marked bodies taken from `news`, it ends alike (`ProgramUpdate`'s `Ends`). It shows the same and ends with the same value or error, but that an error which lists methods may give other lines and other names of their arguments. |
+| `Means`, `means` | The same for any two lists of bodies that differ where `changed` marks it (`Differ`: the premises `shapes` and `kept` of `program-unmet`). `unmet`, without `news`, gives this. |
+| `walk-met`, `all-told` | From the check to the theorem's premise: a program that it passes enters no marked body, also beside a binding that is told the events. |
+| `Fits`, `differ` | New bodies that fit, and that `patch`, which takes the marked ones from them, then differs as the theorem asks. |
+
+`//crates/verne/cli/update` is the command that uses it.
+
 ## Whether a call still picks the same method after a program (`keeps_call.rt`, #4386)
 
 That a program never binds `!=` doesn't say that `1 != 1` is still `false` after it:
