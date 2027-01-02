@@ -1,0 +1,5 @@
+k(a; b) = (a, b)
+control(x) = k(identity(x); b=(x = 2))
+f(x) = k(x; b=(x = 2))
+println(control(5))
+println(f(5))

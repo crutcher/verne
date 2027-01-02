@@ -41,7 +41,7 @@ needs a step for each branch: `CheckedAddBase`.
 | [`Joined`](lemmas/Joined.antt) | The steps that join those proofs, for any files and any statements; `with_text tree s`, how Base's source ends with the text `s` as one more file. |
 | [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
 | [`CheckedAddBase`](lemmas/CheckedAddBase.antt) | `checked_add-base`: `checked_add` of two `Int64`s whose sum fits. |
-| [`HashPrelude`](lemmas/HashPrelude.antt), [`GcdPrelude`](lemmas/GcdPrelude.antt) | `hash-after-prelude` and `gcd-after-prelude`: `hash` of two words and `gcd` of two `UInt64`s, whose texts run as one more file after all the prelude's. |
+| [`HashPrelude`](lemmas/HashPrelude.antt), [`GcdPrelude`](lemmas/GcdPrelude.antt) | `hash-after-prelude` and `gcd-after-prelude`: the prelude's `hash` of two words, with one line of text for `*%` of an `Int64` and a `UInt64`, and the generic `gcd` of two `UInt64`s under the name `euclid`; the texts run as one more file after all the prelude's. |
 | [`Program`](lemmas/Program.antt) | `Gives p f d e vs v`: a function of a program, called on `vs` in the process `p`, returns `v`, prints nothing and leaves the heap and the globals alone, at any larger depth and fuel. `by_script` proves it from a script of `lower`'s `Drive`, and `from-base` brings it from `P` to the process that the binary starts from. `Throws`, `throws` and `throws-base` are the same for a call that ends with an exception. |
 | [`Clamp`](lemmas/Clamp.antt), [`Sort3`](lemmas/Sort3.antt) | `clamp-program` and `clamp-is` of `myclamp`; `sort3-program` and `sort3-is` of `sort3`: two small programs, with what they return for every three `Int64`s (#4423). |
 | [`Trial`](lemmas/Trial.antt) | Trial division as numbers and as `Int64`s' words: `prime-is` says what `prime` is, `free-all` that divisors up to the square root are enough, `stop` where `d * d <= n` stops although `d * d` wraps. |
@@ -50,6 +50,8 @@ needs a step for each branch: `CheckedAddBase`.
 | [`BaseCalls`](lemmas/BaseCalls.antt) | The bodies of Base's `x != y` and `x > y`, wherever `==`, `!` and `<` are Verne's. |
 | [`Straight`](lemmas/Straight.antt) | `straight`: a function's law from one script, if its body has no loop. `gives-call`: from a function's law to `Program.Gives`. |
 | [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
+| [`Shortcuts`](lemmas/Shortcuts.antt) | The laws of `!=`, `>`, `mygcd` and `fib` as exact shortcuts of the machine (#4578), one line each: from the call's first statement to where the caller goes on, loops and calls included. |
+| [`CountedCalls`](lemmas/CountedCalls.antt) | The same with the number of turns: 7 for `!=`, 5 for `>`, and `15 + 21 * r` for `mygcd`, where `r` is how often its loop goes round (`rounds-of`). |
 | [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
 | [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
 

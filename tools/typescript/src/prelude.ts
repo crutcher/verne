@@ -26,6 +26,11 @@
  * report shows a method of Base's source at rc1's file and line (#2911, `cli::places`), each naming its
  * file by that index. `generated.ts --check` keeps them current.
  *
+ * Base's whole files (#4424) are the pieces of one generated file, `lower/prelude/files.jl`
+ * (`base_files.ts --write`): a line `#@@ 001_essentials.jl` opens each, and the piece is the text from the next
+ * line to the next such line. A piece counts as a file of its own, `prelude/files/001_essentials.jl`. They stand in
+ * one file so that two branches that both renew it never conflict in which pieces there are (#3390).
+ *
  * Base's submodules (#3152): the files of `lower/prelude/Sys/` run in `Base.Sys`, after Base's, as rc1's
  * `Base.jl:149` runs `osinfo.jl` there (`Core.eval(Sys, :(include("osinfo.jl")))`). They come after Base's
  * files in the text, from `SYS_FROM` on, and their constants are `SYS_`'s (`SYS_OSINFO_JL`).
@@ -34,15 +39,29 @@
  * reference platform, where Verne can't run their text yet (an `@eval` loop, M12): each line of the block is
  * `NAME() = VALUE`, and `--check` asks the reference Julia that the module's `NAME()` is `VALUE` and that its
  * method of no arguments is defined in FILE at a line from A to B.
+ *
+ * A `made` pin, `#@ base/FILE.jl:A-B made L` (`made L in Math` in `Base.Math`), is one definition that the `@eval`
+ * statement of those lines makes, whose methods are at line L (#4424): `--check` asks `tools/julia/base_loops.jl`, which
+ * runs the statement under the reference, that it makes a definition of just this text there.
+ *
+ * An `equal` pin, `#@ base/FILE.jl:A-B equal`, is rc2's lines A to B said by equations, where the machine holds
+ * what they define as a value of its own (Base's `:`, #4424): each line of the block is `const LEFT = RIGHT` or
+ * `LEFT = RIGHT`, and `--check` asks the reference Julia that `LEFT === RIGHT` in Base.
  */
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { ROOT } from "../lib/toolkit.ts";
+import { referenceJulia, ROOT } from "../lib/toolkit.ts";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { specializeTrig, TRIG_KERNELS } from "./prelude_trig.ts";
 
 export const SOURCE_DIR = `${cratePath("lower")}/prelude/base`;
+/** Base's files, as much of each as Verne takes (#4424), after `base/`'s: `base_files.ts --write` writes them, as the
+ * pieces of this one file. */
+export const FILES = `${cratePath("lower")}/prelude/files.jl`;
+/** Where its pieces would stand as files of their own, which their names say. */
+export const FILES_DIR = `${cratePath("lower")}/prelude/files`;
 /** The files run in `Base.Sys` (#3152), after Base's. */
 export const SYS_DIR = `${cratePath("lower")}/prelude/Sys`;
 export const OUTPUT = `${cratePath("lower")}/src/prelude_text.rt`;
@@ -51,9 +70,9 @@ export const SPEC_OUTPUT = `${cratePath("lower")}/specs/PreludeText.antt`;
 export const PROOF_OUTPUT = `${cratePath("lower")}/proofs/PreludeText.antt`;
 
 /** A pinned block: where it stands in the prelude, the rc1 file and lines it claims, and its text. */
-export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[]; expanded: boolean };
+export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[]; expanded: boolean; equal: boolean; made?: { line: number; module: string } };
 
-const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)( expanded)?$/;
+const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)(?: (expanded|equal)| made (\d+)(?: in ([A-Za-z.]+))?)?$/;
 
 /** The `.jl` files of one directory of the prelude, in path order; none if it doesn't exist. */
 function filesIn(root: string, dir: string): string[] {
@@ -66,18 +85,54 @@ function filesIn(root: string, dir: string): string[] {
   return names.filter((f) => f.endsWith(".jl")).sort().map((f) => `${dir}/${f}`);
 }
 
-/** The prelude's files, in the order they are run: Base's, then `Base.Sys`'s. */
-export function sourceFiles(root: string = ROOT): string[] {
-  return [...filesIn(root, SOURCE_DIR), ...filesIn(root, SYS_DIR)];
+/** A source of the prelude: the path that names it, its text, and where the text stands: in `file`, after `skipped` lines. */
+export type Source = { path: string; text: string; file: string; skipped: number };
+
+const PIECE = /^#@@ ([A-Za-z0-9_]+\.jl)$/;
+
+/** The pieces of `files.jl`: each one's name, its text, and how many lines stand before it. */
+export function piecesOf(text: string): { name: string; text: string; skipped: number }[] {
+  const out: { name: string; text: string; skipped: number }[] = [];
+  const lines = text.split("\n");
+  const starts = lines.flatMap((l, i) => (l.startsWith("#@@") ? [i] : []));
+  starts.forEach((at, k) => {
+    const name = PIECE.exec(lines[at]!)?.[1];
+    if (name === undefined) throw new Error(`${FILES}:${at + 1}: a piece opens with \`#@@ NAME.jl\`, not \`${lines[at]}\``);
+    const next = starts[k + 1];
+    out.push({ name, text: lines.slice(at + 1, next).join("\n") + (next === undefined ? "" : "\n"), skipped: at + 1 });
+  });
+  return out;
 }
+
+/** `files.jl` made of its pieces: `piecesOf` gives them back. */
+export function joinPieces(pieces: { name: string; text: string }[]): string {
+  return `# Base's files (#4424), one piece after another, each after the line that names it. Generated: don't edit it, and don't
+# merge it by hand. \`bun tools/typescript/src/renew.ts\` writes it again; see README.md.
+${pieces.map((p) => `#@@ ${p.name}\n${p.text}`).join("")}`;
+}
+
+/** The prelude's sources, in the order they are run: Base's, then `Base.Sys`'s. */
+export function sources(root: string = ROOT): Source[] {
+  const own = (path: string): Source => ({ path, text: readFileSync(join(root, path), "utf8"), file: path, skipped: 0 });
+  const whole = existsSync(join(root, FILES)) ? piecesOf(readFileSync(join(root, FILES), "utf8")) : [];
+  return [
+    ...filesIn(root, SOURCE_DIR).map(own),
+    ...whole.map((p) => ({ path: `${FILES_DIR}/${p.name}`, text: p.text, file: FILES, skipped: p.skipped })),
+    ...filesIn(root, SYS_DIR).map(own),
+  ];
+}
+
+/** The pinned blocks of a source, placed where its text stands. */
+export const blocksIn = (s: Source) => blocks(s.file, s.text, s.skipped);
 
 /** Whether a source file runs in `Base.Sys`. */
 export function inSys(path: string): boolean {
   return path.startsWith(`${SYS_DIR}/`);
 }
 
-/** The pinned blocks of one file's text, and any line that looks like a pin but isn't one. */
-export function blocks(file: string, text: string): { blocks: Block[]; problems: string[] } {
+/** The pinned blocks of one file's text, which starts after `skipped` lines of it, and any line that looks like a pin but
+ * isn't one. */
+export function blocks(file: string, text: string, skipped = 0): { blocks: Block[]; problems: string[] } {
   const out: Block[] = [];
   const problems: string[] = [];
   const lines = text.split("\n");
@@ -89,18 +144,19 @@ export function blocks(file: string, text: string): { blocks: Block[]; problems:
     out.push(cur);
     cur = null;
   };
-  lines.forEach((l, i) => {
+  lines.forEach((l, k) => {
+    const i = skipped + k;
     if (l.startsWith("#@")) {
       close();
       const m = PIN.exec(l);
       if (m === null) {
-        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\` or \`#@ base/FILE.jl:A-B expanded\`, not \`${l}\``);
+        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\`, or that and \`expanded\`, \`equal\` or \`made L\`, not \`${l}\``);
         return;
       }
       const from = Number(m[2]);
       const to = Number(m[3]);
       if (from < 1 || to < from) problems.push(`${file}:${i + 1}: the lines ${from}-${to} are no range`);
-      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [], expanded: m[4] !== undefined };
+      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [], expanded: m[4] === "expanded", equal: m[4] === "equal", ...(m[5] === undefined ? {} : { made: { line: Number(m[5]), module: m[6] ?? "" } }) };
     } else if (cur !== null) {
       cur.lines.push(l);
     }
@@ -161,6 +217,50 @@ export function expansionScript(es: Expansion[]): string {
   ].join("\n");
 }
 
+/** One line of an `equal` block: an equation that holds in Base, `const` or not. */
+export type Equation = { at: string; left: string; right: string };
+
+/** An `equal` block's lines, each `const LEFT = RIGHT` or `LEFT = RIGHT`, and any line that isn't one. */
+export function equations(b: Block): { lines: Equation[]; problems: string[] } {
+  const lines: Equation[] = [];
+  const problems: string[] = [];
+  b.lines.forEach((l, i) => {
+    const m = /^(?:const )?([A-Za-z_][A-Za-z0-9_!]*(?:\(\))?) = (.+)$/.exec(l);
+    if (m === null) problems.push(`${b.file}:${b.line + 1 + i}: a line of an equal block is \`const LEFT = RIGHT\` or \`LEFT = RIGHT\`, not \`${l}\``);
+    else lines.push({ at: `${b.file}:${b.line + 1 + i}`, left: m[1]!, right: m[2]! });
+  });
+  if (b.lines.length === 0) problems.push(`${b.file}:${b.line}: an equal block with no lines`);
+  return { lines, problems };
+}
+
+/** The Julia program that checks equations against the reference Julia: a line for each that doesn't hold. */
+export function equationScript(es: Equation[]): string {
+  return [
+    `for (l, r, at) in Any[${es.map((e) => `(${[e.left, e.right, e.at].map((s) => JSON.stringify(s)).join(", ")})`).join(", ")}]`,
+    "    if Core.eval(Base, Meta.parse(l)) !== Core.eval(Base, Meta.parse(r))",
+    "        println(at, \": rc2's \", l, \" isn't \", r)",
+    "    end",
+    "end",
+  ].join("\n");
+}
+
+/** The `made` blocks that the reference's statements don't make (#4424), one line for each. */
+function notMade(bs: Block[]): string[] {
+  if (bs.length === 0) return [];
+  const where = (b: Block) => [b.rc1.slice("base/".length), b.from, b.to].join("\t");
+  const dir = mkdtempSync(join(tmpdir(), "prelude-"));
+  try {
+    writeFileSync(join(dir, "loops"), [...new Set(bs.map((b) => `${where(b)}\t${b.made!.module}`))].join("\n") + "\n");
+    const r = spawnSync(join(ROOT, "tools/shell/julia_probe.sh"), [join(ROOT, "tools/julia/base_loops.jl"), join(dir, "loops")], { encoding: "utf8", maxBuffer: 1 << 28 });
+    if (r.status !== 0) return [`base_loops.jl failed:\n${r.stderr}`];
+    const made = new Set(r.stdout.trimEnd().split("\n").map((l) => { const c = l.split("\t"); return [...c.slice(0, 4), c[6]].join("\t"); }));
+    return bs.filter((b) => !made.has([where(b), b.made!.line, Buffer.from(b.lines.join("\n")).toString("hex")].join("\t")))
+      .map((b) => `${b.file}:${b.line}: the statement at ${b.rc1}:${b.from}-${b.to} makes no such definition at line ${b.made!.line}`);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+}
+
 /** The most bytes one file's constant may hold: a constant that a spec names may not exceed 10,000 bytes. */
 export const MAX_FILE_BYTES = 10_000;
 
@@ -171,7 +271,7 @@ export type Part = { path: string; constant: string; rc1: string; bytes: Uint8Ar
 /** The constant that holds a source file's bytes: `some.jl` → `SOME_JL`, `Sys/osinfo.jl` → `SYS_OSINFO_JL`. */
 export function constantOf(path: string): string {
   const base = path.slice(path.lastIndexOf("/") + 1);
-  return (inSys(path) ? "SYS_" : "") + base.replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
+  return (inSys(path) ? "SYS_" : path.startsWith(`${FILES_DIR}/`) ? "F" : "") + base.replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
 }
 
 /** Where `Base.Sys`'s files start in the prelude's text: the bytes of Base's files. */
@@ -196,9 +296,9 @@ export function fileLayout(parts: readonly { bytes: Uint8Array }[]): { starts: n
 export function partsOf(root: string = ROOT): { parts: Part[]; problems: string[] } {
   const parts: Part[] = [];
   const problems: string[] = [];
-  for (const path of sourceFiles(root)) {
-    const raw = readFileSync(join(root, path));
-    const bytes = path === `${SOURCE_DIR}/trig.jl` ? new TextEncoder().encode(specializeTrig(raw.toString("utf8"), root)) : new Uint8Array(raw);
+  if (filesIn(root, FILES_DIR).length > 0) problems.push(`${FILES_DIR}/: its files are pieces of ${FILES} now, which renew.ts settles`);
+  for (const { path, text } of sources(root)) {
+    const bytes = new TextEncoder().encode(path === `${SOURCE_DIR}/trig.jl` ? specializeTrig(text, root) : text);
     const names = new Set(blocks(path, Buffer.from(bytes).toString("utf8")).blocks.map((b) => b.rc1.slice("base/".length)));
     if (names.size > 1) problems.push(`${path}: its pins name more than one rc1 file (${[...names].join(", ")}); give each its own file`);
     if (bytes.length > MAX_FILE_BYTES) {
@@ -227,7 +327,7 @@ export function pinsOf(parts: { bytes: Uint8Array }[]): Pin[] {
     // One character a byte, so that a place in the text is one in the bytes.
     for (const l of Buffer.from(part.bytes).toString("latin1").split("\n")) {
       const m = PIN.exec(l);
-      if (m !== null) out.push({ start: at + l.length + 1, file, line: Number(m[2]) });
+      if (m !== null) out.push({ start: at + l.length + 1, file, line: Number(m[5] ?? m[2]) });
       at += l.length + 1;
     }
     // `split` counts a newline after the last line that isn't there.
@@ -482,9 +582,10 @@ function main(args: string[]): number {
   }
   const { parts, problems } = partsOf();
   const expanded: Expansion[] = [];
+  const equal: Equation[] = [];
+  const made: Block[] = [];
   let count = 0;
-  for (const f of [...sourceFiles(), TRIG_KERNELS]) {
-    const got = blocks(f, readFileSync(join(ROOT, f), "utf8"));
+  for (const got of [...sources().map(blocksIn), blocks(TRIG_KERNELS, readFileSync(join(ROOT, TRIG_KERNELS), "utf8"))]) {
     problems.push(...got.problems);
     for (const b of got.blocks) {
       count++;
@@ -492,6 +593,16 @@ function main(args: string[]): number {
         const e = expansions(b);
         problems.push(...e.problems);
         expanded.push(...e.lines);
+        continue;
+      }
+      if (b.equal) {
+        const e = equations(b);
+        problems.push(...e.problems);
+        equal.push(...e.lines);
+        continue;
+      }
+      if (b.made !== undefined) {
+        made.push(b);
         continue;
       }
       let text: string;
@@ -505,20 +616,30 @@ function main(args: string[]): number {
       if (d !== null) problems.push(d);
     }
   }
+  problems.push(...notMade(made));
   if (problems.length === 0) {
-    const checks = `include(popfirst!(ARGS))\n${expansionScript(expanded)}`;
+    const checks = `include(popfirst!(ARGS))\n${expansionScript(expanded)}\n${equationScript(equal)}`;
+    // A piece of `files.jl` is no file of its own, so each source's text goes to Julia as one, under its path.
+    const dir = mkdtempSync(join(tmpdir(), "prelude-"));
+    const given = sources().map((s) => {
+      const at = join(dir, s.path);
+      mkdirSync(dirname(at), { recursive: true });
+      writeFileSync(at, s.text);
+      return at;
+    });
     const cmd = [
       join(ROOT, "tools/shell/probe.sh"), "--mem", "1G",
       join(ROOT, "tools/shell/julia_probe.sh"), "--threads=1", "-e", checks,
-      join(ROOT, "tools/julia/prelude_boundaries.jl"), ...parts.map((p) => join(ROOT, p.path)),
+      join(ROOT, "tools/julia/prelude_boundaries.jl"), ...given,
     ];
     const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
+    rmSync(dir, { recursive: true });
     if (r.status !== 0) problems.push(`the reference Julia failed checking prelude syntax or expansions:\n${r.stderr}`);
     else problems.push(...r.stdout.split("\n").filter((l) => l.length > 0));
   }
   for (const p of problems) console.error(p);
   if (problems.length > 0) return 1;
-  console.log(`prelude.ts: ${count} block${count === 1 ? "" : "s"}, ${count === 1 ? "rc1's text" : "each rc1's text"}; ${parts.length} files parse independently`);
+  console.log(`prelude.ts: ${count} block${count === 1 ? "" : "s"}, ${count === 1 ? "" : "each "}Julia ${referenceJulia()}'s text; ${parts.length} files parse independently`);
   return 0;
 }
 
