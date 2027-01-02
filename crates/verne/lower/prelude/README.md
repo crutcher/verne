@@ -32,12 +32,12 @@ is the reference's, recorded, not written by hand. Such a block goes away when V
 `osinfo.jl`'s ten predicates of no arguments are the only ones (#3152's decision comment).
 
 **Whole files (#4424).** `files.jl` holds what goes in of whole files of Base, in the order in which Base loads
-them: a line `#@@ 001_essentials.jl` opens each piece of at most 10,000 bytes, and nothing else tells them apart
-(`tools/typescript/src/base_files.ts`, whose `FILES` names them). The tool gives each top-level statement to
-Verne after the small prelude and the statements before it. What runs goes in, its text unchanged; what Verne
-refuses is left out, that statement alone, and `--list FILE` writes its reason. Don't edit `files.jl`, and don't merge
-it by hand: change `FILES` or what Verne takes, then run `bun tools/typescript/src/renew.ts --grow`, which writes it
-again and then everything that is made from it.
+them: a line `#@@ 001_essentials.jl` opens each piece, and nothing else tells them apart. A piece ends
+before the block that would bring it over 5,000 bytes (`tools/typescript/src/base_files.ts`, whose `FILES` names
+them). The tool gives each top-level statement to Verne after the small prelude and the statements before it. What
+runs goes in, its text unchanged; what Verne refuses is left out, that statement alone, and `--list FILE` writes its
+reason. Don't edit `files.jl`, and don't merge it by hand: change `FILES` or what Verne takes, then run
+`bun tools/typescript/src/renew.ts --grow`, which writes it again and then everything that is made from it.
 
 **Blocks that a loop makes (#4424).** Verne has no `@eval` yet. So a definition that one of Base's `@eval`
 statements makes stands under a pin `#@ base/FILE.jl:A-B made L` (`made L in Math` for one of `Base.Math`): A to B are
@@ -58,10 +58,11 @@ Base. `EQUAL` in `base_files.ts` lists them.
   its offset in `prelude()`, their concatenation. It writes the spec in `../specs/PreludeText.antt`
   and the proof in `../proofs/PreludeText.antt`. The table in `cli/src/prelude_pins.rt` records each
   pin's file by index (`file_name` gives the rc1 file).
-  A constant that a spec names may not exceed 10,000 bytes (#2988), so the generator refuses a file past
-  that: split it into pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one
-  file's pins must name one rc1 file;
-  `renew.ts --check` fails while it is stale.
+  The proof that a file parses costs more than twice as much for twice the bytes, so the generator refuses a
+  file of more than 5,000 bytes (#4608). Only a file of a single block may be longer, up to the 10,000 bytes that a
+  constant may have if a spec names it (#2988). Split a longer file into
+  pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one file's pins must name one
+  rc1 file; `renew.ts --check` fails while it is stale.
 
 **How it runs.** `lower::base_source::base_process` (#2748) parses the files one by one, with positions
 relative to the joined source. It assembles the statements and runs them with `lower::base_source::run_prelude`
