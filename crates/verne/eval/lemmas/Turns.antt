@@ -1,0 +1,359 @@
+-- How many turns a run takes (#4578): a count beside the recursion, and the simulation of `Agree` with that count.
+--
+-- `turns d c f i t` counts what the machine does where the recursion runs the code `c` from statement `i` and the state `t`, with `f` fuel and `d`
+-- calls left: a turn for each statement, one more for a question that is asked, and the callee's turns for a call, the last one among them: it
+-- stores the callee's value in its caller. The turn that ends the run counts too.
+--
+-- `counted-sim`: the machine's run ends in exactly that many turns, whatever ends it, for every binding. Its proof goes case by case as
+-- `Agree.sim` does, and says the same of the end, so `sim` follows from it.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from native.List use length, lengths
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow, exhausted
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.EvalIr use
+    Answers, Asked, Control, Dest, Frame, Machine, Moved, Result, SControl, State, Suspended, TraceEntry, answered, body_at, catch_in, caught, code_at, deliver, finished, flown, going, jump, next,
+    out_of_calls, out_of_fuel, plain, raise, resumed, returned, returned_to, returning, run_from_with, runner, s_ask, s_call, s_step, step_with, stmt_at, stopped, suspend, told_m, turn, unwind, with_frame,
+    with_process
+from Rattle.eval.specs.Monad use Step
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Lemmas.Agree use Agrees, Flies, at_code, caught-done, caught-stop, code_at-body, go_on, machine-eq, occ-ok, occ-same, unwind-one
+from Rattle.eval.specs.Lemmas.Machine use above, answered-next, deliver-next, lifted, raise-done, raise-stop, returned_to-stop, s_walk, s_walk-above, step-factor, turn-above
+use Rattle.eval.specs.Process as pr
+
+-- ---- The count
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
+  -- What a step's own call adds: a question's answer is a turn, and a body has its turns, `q f body t` with `f` fuel.
+  abbrev pub within : (ℕ → Code → Machine × S → ℕ) → ℕ → Step SControl × (Machine × S) → ℕ
+  within q f (stop y, t) = 0
+  within q f (done (plain c), t) = 0
+  within q f (done (s_ask a dst), t) = 1
+  within q f (done (s_call n fr dst), t) = elim (body_at bs n) [ | none ↦ 0 | some b ↦ q f b (with_frame fr t.0, t.1) ]
+
+  -- The turns from the statement that a step leads to.
+  abbrev pub ahead : (ℕ → Machine × S → ℕ) → ℕ → Step Control × (Machine × S) → ℕ
+  ahead k i (stop y, t) = 0
+  ahead k i (done next, t) = k (suc i) t
+  ahead k i (done (jump l), t) = k l t
+  ahead k i (done (returned v), t) = 0
+
+  abbrev pub turns_from : (ℕ → Code → Machine × S → Result × (Machine × S)) → (ℕ → Code → Machine × S → ℕ) → Code → ℕ → ℕ → Machine × S → ℕ
+  turns_from r q c zero i t = 1
+  turns_from r q c (suc f) i t = elim (stmt_at c i) [
+    | none ↦ 1
+    | some st ↦ suc (within q f (told_m fa (s_step bs c i st) t) + ahead (turns_from r q c f) i (caught i (step_with fa (r f) bs c i st t)))
+  ]
+
+  -- A callee's turns, `d` calls deep at most. With none left the call itself throws.
+  unfoldable pub callee_turns : ℕ → ℕ → Code → Machine × S → ℕ
+  callee_turns zero f b t = 0
+  callee_turns (suc d) f b t = turns_from (runner fa bs d) (callee_turns d) b f 1 t
+
+  abbrev pub turns : ℕ → Code → ℕ → ℕ → Machine × S → ℕ
+  turns d c f i t = turns_from (runner fa bs d) (callee_turns d) c f i t
+
+  -- What is left after a step that ended as `x`.
+  abbrev pub rests : ℕ → Code → ℕ → ℕ → Step Control × (Machine × S) → ℕ
+  rests d c f i x = ahead (turns d c f) i (caught i x)
+
+  pub turns-step : (d : ℕ) (c : Code) (f i : ℕ) (t : Machine × S) (st : XStmt) (x : Step Control × (Machine × S)) (y : Step SControl × (Machine × S))
+      → stmt_at c i ≡ some st → step_with fa (runner fa bs d f) bs c i st t ≡ x → told_m fa (s_step bs c i st) t ≡ y
+      → turns d c (suc f) i t ≡ suc (within (callee_turns d) f y + rests d c f i x)
+  turns-step d c f i t st x y e sx sy = rw (e, sx, sy) refl
+
+  rests-done : (d : ℕ) (c : Code) (f i : ℕ) (y : Exception) (t : Machine × S) (l : ℕ) → (catch_in y i t.0).0 ≡ done l
+      → rests d c f i (stop y, t) ≡ turns d c f l ((catch_in y i t.0).1, t.1)
+  rests-done d c f i y t l e = rw (e) refl
+  rests-stop : (d : ℕ) (c : Code) (f i : ℕ) (y : Exception) (t : Machine × S) (z : Exception) → (catch_in y i t.0).0 ≡ stop z → rests d c f i (stop y, t) ≡ 0
+  rests-stop d c f i y t z e = rw (e) refl
+
+-- ---- Runs to an end in `N` turns
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) where
+  -- `st`, with the binding in `s`, runs to `r`, `m`, the binding left in `s2`, and the `N`th turn is the last.
+  abbrev pub EndsIn : ℕ → State → S → Result → Machine → S → Type 0
+  EndsIn N st s r m s2 =
+    (n : ℕ) × (st2 : State) × (s3 : S) × (N ≡ suc n) × (s_walk fa n lim ci bs st s ≡ (going st2, s3)) × (turn fa lim ci bs st2 s3 ≡ (stopped r m, s2))
+
+  in-now : (st : State) (s : S) (r : Result) (m : Machine) (s2 : S) → turn fa lim ci bs st s ≡ (stopped r m, s2) → EndsIn 1 st s r m s2
+  in-now st s r m s2 e = (0, st, s, refl, refl, e)
+
+  in-step : (N : ℕ) (st : State) (s : S) (st2 : State) (s1 : S) (r : Result) (m : Machine) (s2 : S)
+      → turn fa lim ci bs st s ≡ (going st2, s1) → EndsIn N st2 s1 r m s2 → EndsIn (suc N) st s r m s2
+  in-step N st s st2 s1 r m s2 e h = (suc h.0, h.1, h.2, ap (λ x. suc x) h.3, grind (ap (λ x. x.0) e, ap (λ x. x.1) e, h.4), h.5)
+
+  in-walk : (n N : ℕ) (st : State) (s : S) (st2 : State) (s1 : S) (r : Result) (m : Machine) (s2 : S)
+      → s_walk fa n lim ci bs st s ≡ (going st2, s1) → EndsIn N st2 s1 r m s2 → EndsIn (n + N) st s r m s2
+  in-walk zero N st s st2 s1 r m s2 w h =
+    let e0 : st ≡ st2 = cc (ap (λ x. x.0) w) in
+    let e1 : s ≡ s1 = ap (λ x. x.1) w in
+    let h0 : EndsIn (zero + N) st2 s1 r m s2 = subst (λ j. EndsIn j st2 s1 r m s2) omega h in
+    subst (λ y. EndsIn (zero + N) st y r m s2) (sym e1) (subst (λ x. EndsIn (zero + N) x s1 r m s2) (sym e0) h0)
+  in-walk (suc n) N st s st2 s1 r m s2 w h =
+    let T = turn fa lim ci bs st s in
+    elim T.0 as (λ x. T.0 ≡ x → EndsIn (suc n + N) st s r m s2) [
+      | going st3 ↦ λ e.
+          let w3 : s_walk fa n lim ci bs st3 T.1 ≡ (going st2, s1) = rw (e) at w in
+          subst (λ j. EndsIn j st s r m s2) omega (in-step (n + N) st s st3 T.1 r m s2 (ap (λ x. (x, T.1)) e) (in-walk n N st3 T.1 st2 s1 r m s2 w3 h))
+      | stopped r2 m2 ↦ λ e. absurd (cc (ap (λ x. x.0) (rw (e) at w)))
+    ] refl
+
+  -- `x`, with the binding in `s`, run on by the machine, ends as `R` does, `N` turns later.
+  abbrev pub Reach : ℕ → Moved → S → Result × (Machine × S) → Type 0
+  Reach N (going st) s R = (r : Result) × (m2 : Machine) × (s2 : S) × EndsIn N st s r m2 s2 × Agrees R r m2 s2
+  Reach N (stopped r m) s R = Agrees R r m s × (N ≡ 0)
+
+  reach-out : (N : ℕ) (st : State) (s : S) (x : Moved) (s1 : S) (R : Result × (Machine × S)) → turn fa lim ci bs st s ≡ (x, s1) → Reach N x s1 R → Reach (suc N) (going st) s R
+  reach-out N st s (going st2) s1 R mv h = (h.0, h.1, h.2, in-step N st s st2 s1 h.0 h.1 h.2 mv h.3, h.4)
+  reach-out N st s (stopped r m) s1 R mv h = (r, m, s1, subst (λ j. EndsIn (suc j) st s r m s1) (sym h.1) (in-now st s r m s1 mv), h.0)
+
+  reach-walk : (n N : ℕ) (st : State) (s : S) (st2 : State) (s1 : S) (R : Result × (Machine × S))
+      → s_walk fa n lim ci bs st s ≡ (going st2, s1) → Reach N (going st2) s1 R → Reach (n + N) (going st) s R
+  reach-walk n N st s st2 s1 R w h = (h.0, h.1, h.2, in-walk n N st s st2 s1 h.0 h.1 h.2 w h.3, h.4)
+
+-- A run to an end above any stack `k`: the same walk, and a last turn that ends as `lifted` says.
+pub in-above : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k : List Suspended) (N : ℕ) (st : State) (s : S) (r : Result) (m : Machine) (s2 : S)
+    → EndsIn fa lim ci bs N st s r m s2
+    → (n : ℕ) × (st2 : State) × (s3 : S) × (N ≡ suc n) × (s_walk fa n (lim + length k) ci bs (above k st) s ≡ (going st2, s3))
+        × (turn fa (lim + length k) ci bs st2 s3 ≡ (lifted k (stopped r m), s2))
+in-above fa lim ci bs k N st s r m s2 h =
+  (h.0, above k h.1, h.2, h.3, s_walk-above fa h.0 lim ci bs k st h.1 s h.2 h.4, turn-above fa lim ci bs k h.1 h.2 ∙ ap (λ x. (lifted k x.0, x.1)) h.5)
+
+-- ---- The simulation, counted
+
+mod _ {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) where
+  -- As `Agree.SimOut`, with the number of turns.
+  abbrev pub SimOut : ℕ → ℕ → ℕ → Code → ℕ → Machine → S → Type 0
+  SimOut k f kc c i m s = Reach fa k ci bs (turns fa bs k c f i (m, s)) (going (at_code kc i f m)) s (run_from_with fa (runner fa bs k) bs c f i (m, s))
+
+  abbrev pub SimAt : ℕ → ℕ → Type 0
+  SimAt k f = (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) → code_at ci bs kc ≡ some c → SimOut k f kc c i m s
+
+  -- The recursion's step and the count's: `a` turns within it, and what it comes to.
+  one-step : (k f kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (x : Step Control × (Machine × S)) (y : Step SControl × (Machine × S))
+      → stmt_at c i ≡ some st → step_with fa (runner fa bs k f) bs c i st (m, s) ≡ x → told_m fa (s_step bs c i st) (m, s) ≡ y
+      → Reach fa k ci bs (suc (within fa bs (callee_turns fa bs k) f y + rests fa bs k c f i x)) (going (at_code kc i (suc f) m)) s (go_on fa (runner fa bs k) bs c f i x)
+      → SimOut k (suc f) kc c i m s
+  one-step k f kc c i m s st x y e sx sy h =
+    let st0 = going (at_code kc i (suc f) m) in
+    let n0 = suc (within fa bs (callee_turns fa bs k) f y + rests fa bs k c f i x) in
+    let run : run_from_with fa (runner fa bs k) bs c (suc f) i (m, s) ≡ go_on fa (runner fa bs k) bs c f i x = rw (e, sx) refl in
+    subst (λ n. Reach fa k ci bs n st0 s (run_from_with fa (runner fa bs k) bs c (suc f) i (m, s))) (sym (turns-step fa bs k c f i (m, s) st x y e sx sy))
+      (subst (λ R. Reach fa k ci bs n0 st0 s R) (sym run) h)
+
+  raise-reach : (k f : ℕ) (rest : SimAt k f) (kc : ℕ) (c : Code) (i : ℕ) (y : Exception) (m : Machine) (s : S) → code_at ci bs kc ≡ some c
+      → Reach fa k ci bs (rests fa bs k c f i (stop y, (m, s))) (raise kc i f [] y m) s (go_on fa (runner fa bs k) bs c f i (stop y, (m, s)))
+  raise-reach k f rest kc c i y m s hc =
+    elim (catch_in y i m).0 as (λ x. (catch_in y i m).0 ≡ x
+        → Reach fa k ci bs (rests fa bs k c f i (stop y, (m, s))) (raise kc i f [] y m) s (go_on fa (runner fa bs k) bs c f i (stop y, (m, s)))) [
+      | done l ↦ λ d. rw (raise-done kc i f [] y m l d, caught-done fa (runner fa bs k) bs c f i y (m, s) l d, rests-done fa bs k c f i y (m, s) l d) (rest kc c l (catch_in y i m).1 s hc)
+      | stop z ↦ λ d. rw (raise-stop kc i f [] y m z d, caught-stop fa (runner fa bs k) bs c f i y (m, s) z d, rests-stop fa bs k c f i y (m, s) z d) ((refl, refl, refl, inr refl), refl)
+    ] refl
+
+  -- A callee that threw (or ran out of fuel, `exhausted` in its caller), `y` in the recursion: its caller, on both.
+  throw-deep : (k f : ℕ) (rest : SimAt k f) (kc : ℕ) (c : Code) (i : ℕ) (m1 m2 mret : Machine) (dst : Dest) (s2 : S) (r : Result) (y : Exception)
+      → code_at ci bs kc ≡ some c → out_of_calls r ≡ out_of_calls (finished (thrown y)) → Machine.process m2 ≡ Machine.process mret
+      → (r ≢ out_of_fuel → resumed (suspend kc i f m1 dst) m2 ≡ mret)
+      → Reach fa k ci bs (rests fa bs k c f i (stop y, (mret, s2))) (lifted (suspend kc i f m1 dst ∷ []) (stopped r m2)) s2 (go_on fa (runner fa bs k) bs c f i (stop y, (mret, s2)))
+  throw-deep k f rest kc c i m1 m2 mret dst s2 r y hc a backp back = elim (occ-same r y a) [
+    | inl q ↦ rw (q, unwind-one kc i f m1 m2 mret dst y (back (λ z. absurd (cc (sym q ∙ z))))) (raise-reach k f rest kc c i y mret s2 hc)
+    | inr q ↦ rw (q.0, q.1) ((refl, backp, refl, inl refl), refl)
+  ]
+
+  -- A callee's value, delivered in its caller: it goes on, or the store throws there.
+  value-deep : (k f : ℕ) (rest : SimAt k f) (kc : ℕ) (c : Code) (i : ℕ) (m1 m2 mret : Machine) (dst : Dest) (s2 : S) (v : Value)
+      → code_at ci bs kc ≡ some c → resumed (suspend kc i f m1 dst) m2 ≡ mret
+      → (let x : Step Control × (Machine × S) = ((deliver dst v mret).0, ((deliver dst v mret).1, s2)) in
+          Reach fa k ci bs (rests fa bs k c f i x) (returned_to (suspend kc i f m1 dst) [] v m2) s2 (go_on fa (runner fa bs k) bs c f i x))
+  value-deep k f rest kc c i m1 m2 mret dst s2 v hc back =
+    let sus = suspend kc i f m1 dst in
+    let X : Machine → Step Control × (Machine × S) = λ x. ((deliver dst v x).0, ((deliver dst v x).1, s2)) in
+    let G : Machine → Type 0 = λ x. Reach fa k ci bs (rests fa bs k c f i (X x)) (returned_to sus [] v m2) s2 (go_on fa (runner fa bs k) bs c f i (X x)) in
+    let mr = resumed sus m2 in
+    let md = (deliver dst v mr).1 in
+    subst G back
+      (elim (deliver dst v mr).0 as (λ z. (deliver dst v mr).0 ≡ z → G mr) [
+        | done c0 ↦ λ ed.
+            let nx : (deliver dst v mr).0 ≡ done next = ed ∙ ap (λ x. done x) (deliver-next dst v mr c0 ed) in
+            rw (nx) (rest kc c (suc i) md s2 hc)
+        | stop y ↦ λ ed.
+            let xs : X mr ≡ (stop y, (md, s2)) = ap (λ x. (x, (md, s2))) ed in
+            subst (λ x. Reach fa k ci bs (rests fa bs k c f i x) (returned_to sus [] v m2) s2 (go_on fa (runner fa bs k) bs c f i x)) (sym xs)
+              (rw (returned_to-stop sus [] v m2 y ed) (raise-reach k f rest kc c i y md s2 hc))
+      ] refl)
+
+  -- A step that throws, on both.
+  throw-step : (k f : ℕ) (rest : SimAt k f) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (y : Exception) (m1 : Machine) (s1 : S) (o : Step SControl × (Machine × S))
+      → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → turn fa k ci bs (at_code kc i (suc f) m) s ≡ (raise kc i f [] y m1, s1)
+      → step_with fa (runner fa bs k f) bs c i st (m, s) ≡ (stop y, (m1, s1)) → told_m fa (s_step bs c i st) (m, s) ≡ o → within fa bs (callee_turns fa bs k) f o ≡ 0
+      → SimOut k (suc f) kc c i m s
+  throw-step k f rest kc c i m s st y m1 s1 o hc e mv sx so w =
+    let x : Step Control × (Machine × S) = (stop y, (m1, s1)) in
+    one-step k f kc c i m s st x o e sx so
+      (subst (λ n. Reach fa k ci bs (suc (n + rests fa bs k c f i x)) (going (at_code kc i (suc f) m)) s (go_on fa (runner fa bs k) bs c f i x)) (sym w)
+        (subst (λ n. Reach fa k ci bs (suc n) (going (at_code kc i (suc f) m)) s (go_on fa (runner fa bs k) bs c f i x)) omega
+          (reach-out fa k ci bs (rests fa bs k c f i x) (at_code kc i (suc f) m) s (raise kc i f [] y m1) s1 (go_on fa (runner fa bs k) bs c f i x) mv
+            (raise-reach k f rest kc c i y m1 s1 hc))))
+
+  -- A call, `k2 + 1` levels left: the callee walked above its caller, then the caller again.
+  call-deep : (k2 f : ℕ) (ih : SimAt k2 f) (rest : SimAt (suc k2) f) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
+      → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
+      → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+      → SimOut (suc k2) (suc f) kc c i m s
+  unfolding runner callee_turns
+  call-deep k2 f ih rest kc c i m s st b fr dst body hc e dd eb =
+    let K = suc k2 in
+    let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+    let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+    let cm = with_frame fr m1 in
+    let sus = suspend kc i f m1 dst in
+    let rc = run_from_with fa (runner fa bs k2) bs body f 1 (cm, sb) in
+    let N : ℕ = turns fa bs k2 body f 1 (cm, sb) in
+    let mret = returning rc.1.0 m1 in
+    let sret = rc.1.1 in
+    let sf = step-factor fa (runner fa bs K f) bs c i st (m, s) in
+    let s0 = at_code kc i (suc f) m in
+    let s1 = above (sus ∷ []) (at_code b 1 f cm) in
+    let mv1 : turn fa K ci bs s0 s ≡ (going s1, sb) = grind (hc, e, dd, eb) in
+    let callee = ih b body 1 cm sb (code_at-body ci bs b body eb) in
+    let up = in-above fa k2 ci bs (sus ∷ []) N (at_code b 1 f cm) sb callee.0 callee.1 callee.2 callee.3 in
+    let lk : k2 + length (sus ∷ []) ≡ K = grind (lengths) in
+    let walk : s_walk fa up.0 K ci bs s1 sb ≡ (going up.1, up.2) =
+      subst (λ l. s_walk fa up.0 l ci bs s1 sb ≡ (going up.1, up.2)) lk up.4 in
+    let backp : Machine.process callee.1 ≡ Machine.process mret = callee.4.1 in
+    let back : callee.0 ≢ out_of_fuel → resumed sus callee.1 ≡ mret = λ nf. elim callee.4.3 [
+        | inl z ↦ absurd (nf z)
+        | inr fe ↦ machine-eq (Machine.frame m1) (Machine.process callee.1) (Machine.process rc.1.0) (Machine.flight callee.1) (Machine.flight rc.1.0) callee.4.1 fe
+      ] in
+    let last : turn fa K ci bs up.1 up.2 ≡ (lifted (sus ∷ []) (stopped callee.0 callee.1), sret) =
+      subst (λ l. turn fa l ci bs up.1 up.2 ≡ (lifted (sus ∷ []) (stopped callee.0 callee.1), callee.2)) lk up.5
+        ∙ ap (λ x. (lifted (sus ∷ []) (stopped callee.0 callee.1), x)) callee.4.2 in
+    let told : told_m fa (s_step bs c i st) (m, s) ≡ (done (s_call b fr dst), (m1, sb)) = ap (λ x. (x, (m1, sb))) dd in
+    let inside : within fa bs (callee_turns fa bs K) f (done (s_call b fr dst), (m1, sb)) ≡ N = rw (eb) refl in
+    let whole : (x : Step Control × (Machine × S)) → step_with fa (runner fa bs K f) bs c i st (m, s) ≡ x
+        → Reach fa K ci bs (rests fa bs K c f i x) (lifted (sus ∷ []) (stopped callee.0 callee.1)) sret (go_on fa (runner fa bs K) bs c f i x) → SimOut K (suc f) kc c i m s =
+      λ x sx h.
+        let R = go_on fa (runner fa bs K) bs c f i x in
+        let n = rests fa bs K c f i x in
+        let count : suc (up.0 + suc n) ≡ suc (within fa bs (callee_turns fa bs K) f (done (s_call b fr dst), (m1, sb)) + n) = omega (inside, up.3) in
+        one-step K f kc c i m s st x (done (s_call b fr dst), (m1, sb)) e sx told
+          (subst (λ j. Reach fa K ci bs j (going s0) s R) count
+            (reach-out fa K ci bs (up.0 + suc n) s0 s (going s1) sb R mv1
+              (reach-walk fa K ci bs up.0 (suc n) s1 sb up.1 up.2 R walk
+                (reach-out fa K ci bs n up.1 up.2 (lifted (sus ∷ []) (stopped callee.0 callee.1)) sret R last h)))) in
+    elim rc.0 as (λ x. rc.0 ≡ x → SimOut K (suc f) kc c i m s) [
+      | finished o ↦ λ er. elim o as (λ y. o ≡ y → SimOut K (suc f) kc c i m s) [
+          | ok v ↦ λ eo.
+              let rok : callee.0 ≡ finished (ok v) = occ-ok callee.0 v (callee.4.0 ∙ grind (er, eo)) in
+              let lv : lifted (sus ∷ []) (stopped callee.0 callee.1) ≡ returned_to sus [] v callee.1 = grind (rok) in
+              whole ((deliver dst v mret).0, ((deliver dst v mret).1, sret)) (sf ∙ grind (dd, eb, er, eo))
+                (rw (lv) (value-deep K f rest kc c i m1 callee.1 mret dst sret v hc (back (λ z. absurd (cc (sym rok ∙ z))))))
+          | thrown y ↦ λ eo.
+              whole (stop y, (mret, sret)) (sf ∙ grind (dd, eb, er, eo))
+                (throw-deep K f rest kc c i m1 callee.1 mret dst sret callee.0 y hc (callee.4.0 ∙ grind (er, eo)) backp back)
+        ] refl
+      | out_of_fuel ↦ λ er.
+          whole (stop exhausted, (mret, sret)) (sf ∙ grind (dd, eb, er))
+            (throw-deep K f rest kc c i m1 callee.1 mret dst sret callee.0 exhausted hc (callee.4.0 ∙ grind (er)) backp back)
+    ] refl
+
+  -- A call with a body: at no level left, both overflow, which the caller never catches; else `call-deep`.
+  call-case : (K f : ℕ) (ih : (k2 : ℕ) → K ≡ suc k2 → SimAt k2 f) (rest : SimAt K f) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
+      → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
+      → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+      → SimOut K (suc f) kc c i m s
+  unfolding runner callee_turns
+  call-case zero f ih rest kc c i m s st b fr dst body hc e dd eb =
+    let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+    let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+    let sf = step-factor fa (runner fa bs zero f) bs c i st (m, s) in
+    throw-step zero f rest kc c i m s st stack_overflow (with_process (Machine.process m1) m1) sb (done (s_call b fr dst), (m1, sb)) hc e (grind (hc, e, dd, eb)) (sf ∙ grind (dd, eb))
+      (ap (λ x. (x, (m1, sb))) dd) (rw (eb) refl)
+  call-case (suc k2) f ih rest kc c i m s st b fr dst body hc e dd eb =
+    call-deep k2 f (ih k2 refl) rest kc c i m s st b fr dst body hc e dd eb
+
+  -- A question: the machine pushes its request, and the next turn serves it with the recursion's answer.
+  ask-case : (K f : ℕ) (rest : SimAt K f) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (q : Asked) (dst : Dest)
+      → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_ask q dst)
+      → SimOut K (suc f) kc c i m s
+  ask-case K f rest kc c i m s st q dst hc e dd =
+    let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+    let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+    let sf = step-factor fa (runner fa bs K f) bs c i st (m, s) in
+    let s1 : State = record { code = kc; pc = suc i; fuel = f; m = m1; callers = []; pending = some (record { request = q; dest = dst }) } in
+    let s0 = at_code kc i (suc f) m in
+    let mv1 : turn fa K ci bs s0 s ≡ (going s1, sb) = grind (hc, e, dd) in
+    let A = answered fa q dst (m1, sb) in
+    let whole : (x : Step Control × (Machine × S)) (to : Moved) → step_with fa (runner fa bs K f) bs c i st (m, s) ≡ x → turn fa K ci bs s1 sb ≡ (to, A.1.1)
+        → Reach fa K ci bs (rests fa bs K c f i x) to A.1.1 (go_on fa (runner fa bs K) bs c f i x) → SimOut K (suc f) kc c i m s =
+      λ x to sx mv2 h.
+        let R = go_on fa (runner fa bs K) bs c f i x in
+        let n = rests fa bs K c f i x in
+        one-step K f kc c i m s st x (done (s_ask q dst), (m1, sb)) e sx (ap (λ z. (z, (m1, sb))) dd)
+          (subst (λ j. Reach fa K ci bs j (going s0) s R) omega
+            (reach-out fa K ci bs (suc n) s0 s (going s1) sb R mv1 (reach-out fa K ci bs n s1 sb to A.1.1 R mv2 h))) in
+    elim A.0 as (λ z. A.0 ≡ z → SimOut K (suc f) kc c i m s) [
+      | done c0 ↦ λ ea.
+          let nx : c0 ≡ next = answered-next fa q dst (m1, sb) c0 ea in
+          whole (done next, (A.1.0, A.1.1)) (going (at_code kc (suc i) f A.1.0)) (sf ∙ grind (dd, ea, nx)) (grind (ea)) (rest kc c (suc i) A.1.0 A.1.1 hc)
+      | stop y ↦ λ ea. whole (stop y, (A.1.0, A.1.1)) (raise kc i f [] y A.1.0) (sf ∙ grind (dd, ea)) (grind (ea)) (raise-reach K f rest kc c i y A.1.0 A.1.1 hc)
+    ] refl
+
+  -- One statement, `f + 1` fuel: the step, then the same turn on both.
+  sim-step : (K f : ℕ) (ih : (k2 : ℕ) → K ≡ suc k2 → SimAt k2 f) (rest : SimAt K f) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt)
+      → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → SimOut K (suc f) kc c i m s
+  sim-step K f ih rest kc c i m s st hc e =
+    let sf = step-factor fa (runner fa bs K f) bs c i st (m, s) in
+    let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
+    let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
+    let s0 = at_code kc i (suc f) m in
+    let whole : (c0 : Control) (to : Moved) → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (plain c0) → turn fa K ci bs s0 s ≡ (to, sb)
+        → Reach fa K ci bs (rests fa bs K c f i (done c0, (m1, sb))) to sb (go_on fa (runner fa bs K) bs c f i (done c0, (m1, sb))) → SimOut K (suc f) kc c i m s =
+      λ c0 to dd mv h.
+        let x : Step Control × (Machine × S) = (done c0, (m1, sb)) in
+        let R = go_on fa (runner fa bs K) bs c f i x in
+        let n = rests fa bs K c f i x in
+        one-step K f kc c i m s st x (done (plain c0), (m1, sb)) e (sf ∙ grind (dd)) (ap (λ z. (z, (m1, sb))) dd)
+          (subst (λ j. Reach fa K ci bs j (going s0) s R) omega (reach-out fa K ci bs n s0 s to sb R mv h)) in
+    elim (told_m fa (s_step bs c i st) (m, s)).0 as (λ x. (told_m fa (s_step bs c i st) (m, s)).0 ≡ x → SimOut K (suc f) kc c i m s) [
+      | done sc ↦ λ dd. elim sc as (λ y. sc ≡ y → SimOut K (suc f) kc c i m s) [
+          | plain c0 ↦ λ q. elim c0 as (λ z. c0 ≡ z → SimOut K (suc f) kc c i m s) [
+              | next ↦ λ q2. whole next (going (at_code kc (suc i) f m1)) (grind (dd, q, q2)) (grind (hc, e, dd, q, q2)) (rest kc c (suc i) m1 sb hc)
+              | jump l ↦ λ q2. whole (jump l) (going (at_code kc l f m1)) (grind (dd, q, q2)) (grind (hc, e, dd, q, q2)) (rest kc c l m1 sb hc)
+              | returned v ↦ λ q2. whole (returned v) (stopped (finished (ok v)) m1) (grind (dd, q, q2)) (grind (hc, e, dd, q, q2)) ((refl, refl, refl, inr refl), refl)
+            ] refl
+          | s_call b fr dst ↦ λ q.
+              elim (body_at bs b) as (λ o. body_at bs b ≡ o → SimOut K (suc f) kc c i m s) [
+                | none ↦ λ eb. throw-step K f rest kc c i m s st unsupported m1 sb (done (s_call b fr dst), (m1, sb)) hc e (grind (hc, e, dd, q, eb)) (sf ∙ grind (dd, q, eb))
+                    (ap (λ x. (x, (m1, sb))) (dd ∙ ap (λ w. done w) q)) (rw (eb) refl)
+                | some body ↦ λ eb. call-case K f ih rest kc c i m s st b fr dst body hc e (dd ∙ ap (λ w. done w) q) eb
+              ] refl
+          | s_ask rq dst ↦ λ q. ask-case K f rest kc c i m s st rq dst hc e (dd ∙ ap (λ w. done w) q)
+        ] refl
+      | stop y ↦ λ dd. throw-step K f rest kc c i m s st y m1 sb (stop y, (m1, sb)) hc e (grind (hc, e, dd)) (sf ∙ grind (dd)) (ap (λ x. (x, (m1, sb))) dd) refl
+    ] refl
+
+  -- `K` levels left, by induction on the fuel (`ih`: the callees, one level down).
+  sim-fuel : (K : ℕ) (ih : (k2 : ℕ) → K ≡ suc k2 → (f : ℕ) → SimAt k2 f) (f : ℕ) → SimAt K f
+  sim-fuel K ih zero kc c i m s hc = (out_of_fuel, m, s, in-now fa K ci bs (at_code kc i zero m) s out_of_fuel m s refl, (refl, refl, refl, inl refl))
+  sim-fuel K ih (suc f) kc c i m s hc =
+    elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → SimOut K (suc f) kc c i m s) [
+      | none ↦ λ e.
+          let run : run_from_with fa (runner fa bs K) bs c (suc f) i (m, s) ≡ (finished (thrown unsupported), (flown i m, s)) = grind (e) in
+          let n : 1 ≡ turns fa bs K c (suc f) i (m, s) = rw (e) refl in
+          subst (λ j. Reach fa K ci bs j (going (at_code kc i (suc f) m)) s (run_from_with fa (runner fa bs K) bs c (suc f) i (m, s))) n
+            (finished (thrown unsupported), flown i m, s, in-now fa K ci bs (at_code kc i (suc f) m) s (finished (thrown unsupported)) (flown i m) s (grind (hc, e)),
+              (ap (λ x. out_of_calls x.0) (sym run), ap (λ x. Machine.process x.1.0) (sym run), ap (λ x. x.1.1) (sym run), inr (ap (λ x. Machine.flight x.1.0) (sym run))))
+      | some st ↦ λ e. sim-step K f (λ k2 ek. ih k2 ek f) (sim-fuel K ih f) kc c i m s st hc e
+    ] refl
+
+  -- **The simulation, counted:** at every level and fuel, through any binding, the machine's run ends in `turns` turns.
+  pub counted-sim : (k f : ℕ) → SimAt k f
+  counted-sim zero f = sim-fuel zero (λ k2 e. absurd (omega (e))) f
+  counted-sim (suc k) f = sim-fuel (suc k) (λ k2 e f2. subst (λ x. SimAt x f2) (omega (e)) (counted-sim k f2)) f

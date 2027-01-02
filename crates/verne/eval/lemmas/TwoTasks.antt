@@ -1,0 +1,371 @@
+-- Tasks on the machine as it is (#3024): a task that waits is a `State` without its process, and a driver gives
+-- the one process to the task whose turn it is.
+--
+-- - `Task`: what a task owns, and which code its number 0 names. `park` takes the process out of a state, `wake`
+--   puts it in. Both ways around nothing is lost (`woken`, `parked-again`).
+-- - `listen`: turns in an order given as data. `picks` names for each turn the place of the task that takes it, so a
+--   switch is a change of pick and nothing else, and every order of turns is such a list. Like `s_listen_with` it
+--   pauses after a turn that leaves an event in the trace.
+-- - `alone`: a task that has all the turns runs as `s_listen_with` runs it, for each state, budget, program and
+--   binding, whatever else is parked. With nothing else parked, started from a state, that is `one-task`.
+-- - `away`, `taken-up`: turns of the others leave a task as it was, its frames, callers and open request with it. What
+--   changed when it's taken up is the process alone.
+-- - `split`: a list of turns cut in two is the first part and then the second, with a switch or an event anywhere.
+--   `listen-split` is the same for `s_listen_with`. Both need something that `s_listen_with` doesn't say: with an event
+--   still unheard at the start, no turns at all and one turn differ (`unheard-first`).
+-- - `replayed`: whoever picks, from whatever it keeps, the list of its picks gives the same run again.
+-- - `switched`, `unswitched`: a program that writes a global and one that reads it, in two orders with two results.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.List use get_elem?, set, replicate
+from native.Nat use suc-add, zero-add
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use int, bool, symbol, module_v, nothing, ok
+from Rattle.facts.specs.Lemmas.Sequence use ix-set-preview, ix-set-set, ix-preview-set, ix-other-list
+from Rattle.facts.specs.Lemmas.Lens use replace
+from Rattle.ir.specs use literal, global, main, core, ret, assign, atom, to_global, rhs_atom, call, latestworld
+from Rattle.xir.specs use XStmt, julia, no_facts
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, Event, start as empty
+from Rattle.eval.specs.EvalIr use
+    Answers, refusing, Machine, Frame, TraceEntry, Result, finished, Suspended, Pending, State, Moved, going, stopped, turn, heard,
+    s_listen_with, start_at, entry, told_m, failure, out_of_fuel
+from Rattle.eval.specs.Binding use tell_all
+
+-- ---- A task, without the process
+
+pub record Task : Type 0 where
+  -- What number 0 names while this task runs: the code of the program that started it.
+  pub own : Code
+  pub code : ℕ
+  pub pc : ℕ
+  pub fuel : ℕ
+  pub frame : Frame
+  pub flight : List TraceEntry
+  pub callers : List Suspended
+  pub pending : Option Pending
+
+abbrev pub shared : State → Process
+shared st = Machine.process (State.m st)
+
+abbrev pub park : Code → State → Task
+park ci st = record { own = ci; code = State.code st; pc = State.pc st; fuel = State.fuel st; frame = Machine.frame (State.m st);
+                      flight = Machine.flight (State.m st); callers = State.callers st; pending = State.pending st }
+
+abbrev pub wake : Process → Task → State
+wake p t = record { code = Task.code t; pc = Task.pc t; fuel = Task.fuel t;
+                    m = record { frame = Task.frame t; process = p; flight = Task.flight t };
+                    callers = Task.callers t; pending = Task.pending t }
+
+pub woken : (ci : Code) (st : State) → wake (shared st) (park ci st) ≡ st
+woken ci st = refl
+
+pub parked-again : (p : Process) (t : Task) → park (Task.own t) (wake p t) ≡ t
+parked-again p t = refl
+
+-- ---- The driver
+
+-- A task in its place, or how it ended: its result, with the frame and the flight it ended in.
+pub data Place : Type 0 where
+  parked : Task → Place
+  ended : Result → Frame → List TraceEntry → Place
+
+pub record Tasks : Type 0 where
+  pub process : Process
+  pub places : List Place
+
+-- What a move of a task with the code `ci` leaves at place `i`, and the process it leaves to all.
+abbrev pub back : ℕ → Tasks → Code → Moved → Tasks
+back i w ci (going st) = record { process = shared st; places = set (Tasks.places w) i (parked (park ci st)) }
+back i w ci (stopped r m) = record { process = Machine.process m; places = set (Tasks.places w) i (ended r (Machine.frame m) (Machine.flight m)) }
+
+abbrev pub told : Process → Bool
+told p = elim (Process.trace p) [ | [] ↦ false | e ∷ es ↦ true ]
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (bs : Option (List Code)) where
+
+  abbrev pub turn_in : ℕ → Option Place → Tasks → S → Tasks × S
+  turn_in i (some (parked t)) w s =
+    (back i w (Task.own t) (turn fa lim (Task.own t) bs (wake (Tasks.process w) t) s).0, (turn fa lim (Task.own t) bs (wake (Tasks.process w) t) s).1)
+  turn_in i (some (ended r f l)) w s = (w, s)
+  turn_in i none w s = (w, s)
+
+  -- One turn of the task at place `i`. Where no task waits, nothing happens.
+  abbrev pub turn_at : ℕ → Tasks → S → Tasks × S
+  turn_at i w s = turn_in i (get_elem? (Tasks.places w) i) w s
+
+  -- A turn for each of `picks`, up to the first that leaves an event in the trace; with it, the picks not taken.
+  unfoldable pub listen : List ℕ → Tasks → S → Tasks × List ℕ × S
+  listen [] w s = (w, [], s)
+  listen (i ∷ is) w s =
+    cond (told (Tasks.process (turn_at i w s).0)) ((turn_at i w s).0, is, (turn_at i w s).1) (listen is (turn_at i w s).0 (turn_at i w s).1)
+
+  -- What the other picks do after a turn.
+  abbrev pub on : List ℕ → Tasks × S → Tasks × List ℕ × S
+  on is x = cond (told (Tasks.process x.0)) (x.0, is, x.1) (listen is x.0 x.1)
+
+  on-told : (is : List ℕ) (x : Tasks × S) → told (Tasks.process x.0) ≡ true → on is x ≡ (x.0, is, x.1)
+  on-told is x h = ap (λ c. cond c (x.0, is, x.1) (listen is x.0 x.1)) h
+
+  on-untold : (is : List ℕ) (x : Tasks × S) → told (Tasks.process x.0) ≡ false → on is x ≡ listen is x.0 x.1
+  on-untold is x h = ap (λ c. cond c (x.0, is, x.1) (listen is x.0 x.1)) h
+
+  pub listen-next : (i : ℕ) (is : List ℕ) (w : Tasks) (s : S) → listen (i ∷ is) w s ≡ on is (turn_at i w s)
+  unfolding listen
+  listen-next i is w s = refl
+
+  -- ---- One task with all the turns
+
+  -- Turns for a place where no task waits do nothing.
+  idle : (n i : ℕ) (w : Tasks) (s : S) (r : Result) (f : Frame) (l : List TraceEntry) → get_elem? (Tasks.places w) i ≡ some (ended r f l)
+      → ((listen (replicate n i) w s).0 ≡ w) × ((listen (replicate n i) w s).2 ≡ s)
+  unfolding listen replicate
+  idle zero i w s r f l h = (refl, refl)
+  idle (suc n) i w s r f l h =
+    rw (ap (λ o. turn_in i o w s) h) (elim (told (Tasks.process w)) as (λ c.
+        ((cond c (w, replicate n i, s) (listen (replicate n i) w s)).0 ≡ w) × ((cond c (w, replicate n i, s) (listen (replicate n i) w s)).2 ≡ s)) [
+      | true ↦ (refl, refl)
+      | false ↦ idle n i w s r f l h
+    ])
+
+  -- The place just set holds what was put there.
+  put-there : (ps : List Place) (i : ℕ) (x y : Place) → get_elem? ps i ≡ some x → get_elem? (set ps i y) i ≡ some y
+  put-there ps i x y h = ix-preview-set ps i y ∙ ap (replace y) h
+
+  -- Put back twice is put back once.
+  back-again : (i : ℕ) (w w2 : Tasks) (ci : Code) (x : Place) (y : Moved) → Tasks.places w2 ≡ set (Tasks.places w) i x → back i w2 ci y ≡ back i w ci y
+  back-again i w w2 ci x (going st) h =
+    ap (λ ps. record { process = shared st; places = ps }) (ap (λ q. set q i (parked (park ci st))) h ∙ ix-set-set (Tasks.places w) i x (parked (park ci st)))
+  back-again i w w2 ci x (stopped r m) h =
+    ap (λ ps. record { process = Machine.process m; places = ps })
+      (ap (λ q. set q i (ended r (Machine.frame m) (Machine.flight m))) h ∙ ix-set-set (Tasks.places w) i x (ended r (Machine.frame m) (Machine.flight m)))
+
+  -- What `s_listen_with` does after a turn.
+  abbrev pub heeded : ℕ → Code → Moved × S → Moved × S
+  heeded n ci x = elim x.0 [
+    | going st2 ↦ cond (heard st2) (going st2, x.1) (s_listen_with fa n lim ci bs st2 x.1)
+    | stopped r m ↦ (stopped r m, x.1)
+  ]
+
+  abbrev pub Alone : ℕ → ℕ → Tasks → Task → S → Type 0
+  Alone n i w t s = ((listen (replicate n i) w s).0 ≡ back i w (Task.own t) (s_listen_with fa n lim (Task.own t) bs (wake (Tasks.process w) t) s).0)
+    × ((listen (replicate n i) w s).2 ≡ (s_listen_with fa n lim (Task.own t) bs (wake (Tasks.process w) t) s).1)
+
+  alone-turn : (n i : ℕ) (w : Tasks) (t : Task) (x : Moved) (u : S) → get_elem? (Tasks.places w) i ≡ some (parked t)
+      → ((w2 : Tasks) (t2 : Task) (s2 : S) → get_elem? (Tasks.places w2) i ≡ some (parked t2) → Alone n i w2 t2 s2)
+      → ((on (replicate n i) (back i w (Task.own t) x, u)).0 ≡ back i w (Task.own t) (heeded n (Task.own t) (x, u)).0)
+        × ((on (replicate n i) (back i w (Task.own t) x, u)).2 ≡ (heeded n (Task.own t) (x, u)).1)
+  alone-turn n i w t (stopped r m) u h ih =
+    let w1 = back i w (Task.own t) (stopped r m) in
+    let p = idle n i w1 u r (Machine.frame m) (Machine.flight m) (put-there (Tasks.places w) i (parked t) (ended r (Machine.frame m) (Machine.flight m)) h) in
+    elim (told (Machine.process m)) as (λ c. ((cond c (w1, replicate n i, u) (listen (replicate n i) w1 u)).0 ≡ w1) × ((cond c (w1, replicate n i, u) (listen (replicate n i) w1 u)).2 ≡ u)) [
+      | true ↦ (refl, refl)
+      | false ↦ p
+    ]
+  alone-turn n i w t (going st2) u h ih =
+    let ci = Task.own t in
+    let w1 = back i w ci (going st2) in
+    let p = ih w1 (park ci st2) u (put-there (Tasks.places w) i (parked t) (parked (park ci st2)) h) in
+    elim (heard st2) as (λ c. ((cond c (w1, replicate n i, u) (listen (replicate n i) w1 u)).0 ≡ back i w ci (cond c (going st2, u) (s_listen_with fa n lim ci bs st2 u)).0)
+        × ((cond c (w1, replicate n i, u) (listen (replicate n i) w1 u)).2 ≡ (cond c (going st2, u) (s_listen_with fa n lim ci bs st2 u)).1)) [
+      | true ↦ (refl, refl)
+      | false ↦ (p.0 ∙ back-again i w w1 ci (parked (park ci st2)) (s_listen_with fa n lim ci bs st2 u).0 refl, p.1)
+    ]
+
+  -- **A task that has all the turns runs as it does alone.** In the world `w`, with the task `t` at place `i` and
+  -- anything at the others, `n` turns of it are `s_listen_with`'s `n` from the same state, to the same state of the
+  -- binding, and the other places are as they were.
+  pub alone : (n i : ℕ) (w : Tasks) (t : Task) (s : S) → get_elem? (Tasks.places w) i ≡ some (parked t) → Alone n i w t s
+  unfolding listen replicate
+  alone zero i w t s h = (ap (λ ps. record { process = Tasks.process w; places = ps }) (sym (ix-set-preview (Tasks.places w) i (parked t) h)), refl)
+  alone (suc n) i w t s h =
+    let x = turn fa lim (Task.own t) bs (wake (Tasks.process w) t) s in
+    let e : turn_at i w s ≡ (back i w (Task.own t) x.0, x.1) = ap (λ o. turn_in i o w s) h in
+    let p = alone-turn n i w t x.0 x.1 h (λ w2 t2 s2 h2. alone n i w2 t2 s2 h2) in
+    (ap (λ y. (on (replicate n i) y).0) e ∙ p.0, ap (λ y. (on (replicate n i) y).2) e ∙ p.1)
+
+  -- With nothing else parked, what the driver gives is `s_listen_with`'s.
+  pub one-task : (n : ℕ) (ci : Code) (st : State) (s : S)
+      → let r = listen (replicate n 0) (record { process = shared st; places = parked (park ci st) ∷ [] }) s in
+        let o = s_listen_with fa n lim ci bs st s in
+        (r.0 ≡ back 0 (record { process = shared st; places = parked (park ci st) ∷ [] }) ci o.0) × (r.2 ≡ o.1)
+  one-task n ci st s = alone n 0 (record { process = shared st; places = parked (park ci st) ∷ [] }) (park ci st) s refl
+
+  -- ---- A task that waits
+
+  -- No turn for place `i` among the picks.
+  abbrev pub avoids : ℕ → List ℕ → Type 0
+  avoids i [] = Unit {0}
+  avoids i (j ∷ js) = ¬ (j ≡ i) × avoids i js
+
+  back-other : (i j : ℕ) (w : Tasks) (ci : Code) (x : Moved) → ¬ (j ≡ i) → get_elem? (Tasks.places (back j w ci x)) i ≡ get_elem? (Tasks.places w) i
+  back-other i j w ci (going st) ne = ix-other-list (Tasks.places w) j i (parked (park ci st)) ne
+  back-other i j w ci (stopped r m) ne = ix-other-list (Tasks.places w) j i (ended r (Machine.frame m) (Machine.flight m)) ne
+
+  turn-other : (i j : ℕ) (o : Option Place) (w : Tasks) (s : S) → ¬ (j ≡ i) → get_elem? (Tasks.places (turn_in j o w s).0) i ≡ get_elem? (Tasks.places w) i
+  turn-other i j none w s ne = refl
+  turn-other i j (some (ended r f l)) w s ne = refl
+  turn-other i j (some (parked t)) w s ne = back-other i j w (Task.own t) (turn fa lim (Task.own t) bs (wake (Tasks.process w) t) s).0 ne
+
+  -- **Turns of the others leave a place as it was.**
+  pub away : (is : List ℕ) (i : ℕ) (w : Tasks) (s : S) → avoids i is → get_elem? (Tasks.places (listen is w s).0) i ≡ get_elem? (Tasks.places w) i
+  unfolding listen
+  away [] i w s a = refl
+  away (j ∷ js) i w s a =
+    let x = turn_at j w s in
+    let p = turn-other i j (get_elem? (Tasks.places w) j) w s a.0 in
+    elim (told (Tasks.process x.0)) as (λ c. get_elem? (Tasks.places (cond c (x.0, js, x.1) (listen js x.0 x.1)).0) i ≡ get_elem? (Tasks.places w) i) [
+      | true ↦ p
+      | false ↦ away js i x.0 x.1 a.1 ∙ p
+    ]
+
+  -- **A task parked and taken up goes on from its own state.** It was parked as `st`; the others took the turns `is`.
+  -- Its next turn is the machine's from `st` with the process that they left: the same code and place in it, fuel,
+  -- frame, flight, callers and open request.
+  pub taken-up : (is : List ℕ) (i : ℕ) (w : Tasks) (ci : Code) (st : State) (s : S) → get_elem? (Tasks.places w) i ≡ some (parked (park ci st)) → avoids i is
+      → turn_at i (listen is w s).0 (listen is w s).2
+        ≡ (let w2 = (listen is w s).0 in
+           let x = turn fa lim ci bs (record st { m = record (State.m st) { process = Tasks.process w2 } }) (listen is w s).2 in
+           (back i w2 ci x.0, x.1))
+  taken-up is i w ci st s h a = ap (λ o. turn_in i o (listen is w s).0 (listen is w s).2) (away is i w s a ∙ h)
+
+  -- ---- Turns in two parts
+
+  -- What is left of `xs` and then `ys`, after `listen xs`: an event ends the turns, and the picks not taken stay.
+  abbrev pub then_listen : List ℕ → Tasks × List ℕ × S → Tasks × List ℕ × S
+  then_listen ys r = cond (told (Tasks.process r.0)) (r.0, r.1 ++ ys, r.2) (listen ys r.0 r.2)
+
+  split-on : (xs ys : List ℕ) (x : Tasks × S) → (told (Tasks.process x.0) ≡ false → listen (xs ++ ys) x.0 x.1 ≡ then_listen ys (listen xs x.0 x.1))
+      → on (xs ++ ys) x ≡ then_listen ys (on xs x)
+  split-on xs ys x ih = elim (told (Tasks.process x.0)) as (λ c. told (Tasks.process x.0) ≡ c → on (xs ++ ys) x ≡ then_listen ys (on xs x)) [
+      | true ↦ λ h. on-told (xs ++ ys) x h ∙ sym (ap (then_listen ys) (on-told xs x h) ∙ ap (λ c. cond c (x.0, xs ++ ys, x.1) (listen ys x.0 x.1)) h)
+      | false ↦ λ h. on-untold (xs ++ ys) x h ∙ ih h ∙ sym (ap (then_listen ys) (on-untold xs x h))
+    ] refl
+
+  -- **Turns `xs ++ ys` are `xs` and then `ys`**, from a world with no event unheard, with any task's turn after any
+  -- other's.
+  pub split : (xs ys : List ℕ) (w : Tasks) (s : S) → told (Tasks.process w) ≡ false → listen (xs ++ ys) w s ≡ then_listen ys (listen xs w s)
+  unfolding listen
+  split [] ys w s h = sym (ap (λ c. cond c (w, ys, s) (listen ys w s)) h)
+  split (i ∷ xs) ys w s h = split-on xs ys (turn_at i w s) (split xs ys (turn_at i w s).0 (turn_at i w s).1)
+
+  -- From any world, if the first part has a turn.
+  pub split-next : (i : ℕ) (xs ys : List ℕ) (w : Tasks) (s : S) → listen ((i ∷ xs) ++ ys) w s ≡ then_listen ys (listen (i ∷ xs) w s)
+  unfolding listen
+  split-next i xs ys w s = split-on xs ys (turn_at i w s) (split xs ys (turn_at i w s).0 (turn_at i w s).1)
+
+  -- The same of `s_listen_with`, one task's own turns.
+
+  listen-split-step : (a b : ℕ) (ci : Code) (x : Moved × S)
+      → ((st2 : State) → heard st2 ≡ false → s_listen_with fa (a + b) lim ci bs st2 x.1 ≡ heeded b ci (s_listen_with fa a lim ci bs st2 x.1))
+      → heeded (a + b) ci x ≡ heeded b ci (heeded a ci x)
+  listen-split-step a b ci (stopped r m, u) ih = refl
+  listen-split-step a b ci (going st2, u) ih =
+    let L : Bool → Moved × S = λ c. cond c (going st2, u) (s_listen_with fa (a + b) lim ci bs st2 u) in
+    let R : Bool → Moved × S = λ c. heeded b ci (cond c (going st2, u) (s_listen_with fa a lim ci bs st2 u)) in
+    elim (heard st2) as (λ c. heard st2 ≡ c → L c ≡ R c) [
+      | true ↦ λ h. sym (ap (λ c. cond c (going st2, u) (s_listen_with fa b lim ci bs st2 u)) h)
+      | false ↦ λ h. ih st2 h
+    ] refl
+
+  -- **`a + b` turns of a task are `a` and then `b`**, from a state with no event unheard.
+  pub listen-split : (a b : ℕ) (ci : Code) (st : State) (s : S) → heard st ≡ false
+      → s_listen_with fa (a + b) lim ci bs st s ≡ heeded b ci (s_listen_with fa a lim ci bs st s)
+  listen-split zero b ci st s h =
+    ap (λ n. s_listen_with fa n lim ci bs st s) (zero-add b) ∙ sym (ap (λ c. cond c (going st, s) (s_listen_with fa b lim ci bs st s)) h)
+  listen-split (suc a) b ci st s h =
+    ap (λ n. s_listen_with fa n lim ci bs st s) (suc-add a b) ∙ listen-split-step a b ci (turn fa lim ci bs st s) (λ st2 h2. listen-split a b ci st2 (turn fa lim ci bs st s).1 h2)
+
+  -- Or from any state, if the first part has a turn.
+  pub listen-split-next : (a b : ℕ) (ci : Code) (st : State) (s : S)
+      → s_listen_with fa (suc a + b) lim ci bs st s ≡ heeded b ci (s_listen_with fa (suc a) lim ci bs st s)
+  listen-split-next a b ci st s =
+    ap (λ n. s_listen_with fa n lim ci bs st s) (suc-add a b) ∙ listen-split-step a b ci (turn fa lim ci bs st s) (λ st2 h2. listen-split a b ci st2 (turn fa lim ci bs st s).1 h2)
+
+  -- ---- Whoever picks
+
+  mod _ {Q : Type 0} (who : Q → Tasks → S → ℕ × Q) where
+
+    -- Up to `n` turns of the tasks that `who` picks, from what it keeps and sees: a queue, a clock, chance, the
+    -- binding. With it the list of its picks.
+    unfoldable pub chosen : ℕ → Q → Tasks → S → Tasks × List ℕ × S × Q
+    chosen zero q w s = (w, [], s, q)
+    chosen (suc n) q w s =
+      let p = who q w s in
+      let x = turn_at p.0 w s in
+      let r = chosen n p.1 x.0 x.1 in
+      cond (told (Tasks.process x.0)) (x.0, p.0 ∷ [], x.1, p.1) (r.0, p.0 ∷ r.1, r.2, r.3)
+
+    -- **The picks are all that a run needs to be run again.**
+    pub replayed : (n : ℕ) (q : Q) (w : Tasks) (s : S) → listen (chosen n q w s).1 w s ≡ ((chosen n q w s).0, [], (chosen n q w s).2)
+    unfolding listen chosen
+    replayed zero q w s = refl
+    replayed (suc n) q w s =
+      let p = who q w s in
+      let x = turn_at p.0 w s in
+      let r = chosen n p.1 x.0 x.1 in
+      let R : Bool → Tasks × List ℕ × S × Q = λ c. cond c (x.0, p.0 ∷ [], x.1, p.1) (r.0, p.0 ∷ r.1, r.2, r.3) in
+      elim (told (Tasks.process x.0)) as (λ c. told (Tasks.process x.0) ≡ c → listen (R c).1 w s ≡ ((R c).0, [], (R c).2)) [
+        | true ↦ λ h. on-told [] x h
+        | false ↦ λ h. on-untold r.1 x h ∙ replayed n p.1 x.0 x.1
+      ] refl
+
+-- ---- Two programs
+
+abbrev pub body : List XStmt → Code
+body xs = record { code = xs; slotnames = []; nargs = 0; isva = false; site = none; facts = no_facts }
+
+-- `ci` started by the process `p`, with 9 fuel, as a task that waits.
+abbrev pub spawned : Code → Process → Place
+spawned ci p = parked (park ci (start_at 1 9 (entry ci p)))
+
+-- `x = n`
+abbrev pub sets : ℕ → List XStmt
+sets n = julia (assign (to_global main (bytes "x")) (rhs_atom (literal (int n)))) ∷ julia (ret (literal nothing)) ∷ []
+
+-- `global x; x = 1`
+abbrev pub declares : Code
+declares = body (julia (call (global core (bytes "declare_global") ∷ literal (module_v 0 (bytes "Main")) ∷ literal (symbol (bytes "x")) ∷ literal (bool true) ∷ []))
+  ∷ julia latestworld ∷ sets 1)
+
+-- `0; x`
+abbrev pub reads : Code
+reads = body (julia (atom (literal (int 0))) ∷ julia (ret (global main (bytes "x"))) ∷ [])
+
+-- How the task at place `i` ended.
+abbrev pub outcome : ℕ → Tasks → Option Result
+outcome i w = elim (get_elem? (Tasks.places w) i) [ | none ↦ none | some q ↦ elim q [ | parked t ↦ none | ended r f l ↦ some r ] ]
+
+-- Turns in the order `is`, with room for no call, no method bodies and a binding that refuses.
+abbrev pub in_order : List ℕ → Tasks → Tasks
+in_order is w = (listen refusing 0 none is w 0).0
+
+-- The process after `global x; x = 1`, and in it a task that writes 2 and one that reads.
+abbrev pub begun : Process
+begun = Tasks.process (in_order (0 ∷ 0 ∷ 0 ∷ 0 ∷ []) (record { process = empty; places = spawned declares empty ∷ [] }))
+
+abbrev pub both : Tasks
+both = record { process = begun; places = spawned (body (sets 2)) begun ∷ spawned reads begun ∷ [] }
+
+-- The reader, the writer to its end, the reader again: it reads what was written while it waited.
+pub switched : outcome 1 (in_order (1 ∷ 0 ∷ 0 ∷ 1 ∷ []) both) ≡ some (finished (ok (int 2)))
+unfolding listen told_m failure tell_all
+switched = refl
+
+-- The same two without the switch: the reader to its end, then the writer.
+pub unswitched : outcome 1 (in_order (1 ∷ 1 ∷ 0 ∷ 0 ∷ []) both) ≡ some (finished (ok (int 1)))
+unfolding listen told_m failure tell_all
+unswitched = refl
+
+-- ---- An event still unheard
+
+-- Why `listen-split` asks for a state with no event unheard: here one turn ends the run, and none and then one doesn't.
+pub unheard-first : (e : Event) →
+    let st = start_at 1 0 (entry declares (record empty { trace = e ∷ [] })) in
+    ((s_listen_with refusing (0 + 1) 0 declares none st 0).0 ≡ stopped out_of_fuel (State.m st))
+      × ((heeded refusing 0 none 1 declares (s_listen_with refusing 0 0 declares none st 0)).0 ≡ going st)
+unheard-first e = (refl, refl)
