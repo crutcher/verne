@@ -175,6 +175,7 @@ import { inPart, joinRows, openRows, parsePart, progressLine, type Row } from ".
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { preludeTexts, staleProcess } from "../lib/stored_process.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
+import { requireFresh } from "../lib/stored_fresh.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
 import { AUDIT, parseAudit } from "./builtins_audit.ts";
 import { agree, normalize } from "./compare.ts";
@@ -778,6 +779,7 @@ const verdictsOf = (rows: Row[], known: Map<string, string>): Verdict[] =>
 async function runAll(all: Extracted[], known: Map<string, string>, c: Counting): Promise<Verdict[]> {
   requireReferenceJulia();
   if (!existsSync(verneBinary())) throw new Exit(`error: no ${verneBinary()}: bazel build //crates/verne/cli/verne`, 2);
+  requireFresh(verneBinary());
   const programs = join(BUILD, "programs");
   mkdirSync(programs, { recursive: true });
   const julia = juliaCommand();
