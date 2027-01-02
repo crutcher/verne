@@ -8,6 +8,18 @@ import { blocks, blocksIn, constantOf, differs, equations, equationScript, expan
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
+test("a positional block is rc2's lines for calls without keywords (#4641)", () => {
+  const rc2 = "(c::C)(x...; kw...) = call(parts(c), x, kw)\ncall(fs, x, kw) = (@inline; fs[1](call(tail(fs), x, kw)))\ncall(fs::Tuple{Any}, x, kw) = fs[1](x...; kw...)\n";
+  const own = "(c::C)(x...) = call(parts(c), x, ())\ncall(fs, x, kw) = (@inline; fs[1](call(tail(fs), x, kw)))\ncall(fs::Tuple{Any}, x, kw) = kw === () ? fs[1](x...) : fs[1](x...; kw...)\n";
+  const [b] = blocks("p.jl", `#@ base/x.jl:1-3 positional\n${own}`).blocks;
+  expect([b!.positional, b!.equal]).toEqual([true, false]);
+  expect(differs(b!, rc2)).toBeNull();
+  const [c] = blocks("p.jl", `#@ base/x.jl:1-3\n${own}`).blocks;
+  expect(differs(c!, rc2)).toContain("p.jl:2: differs from base/x.jl:1");
+  const [d] = blocks("p.jl", `#@ base/x.jl:1-3 positional\n${rc2}`).blocks;
+  expect(differs(d!, rc2)).toContain("p.jl:2: differs from base/x.jl:1");
+});
+
 test("a pin claims the lines below it, to the next pin or the end, its trailing blank lines left out", () => {
   const got = blocks("p.jl", "# a comment\n#@ base/x.jl:2-4\nfunction f(x)\n    x\nend\n\n#@ base/y.jl:1-1\na\n");
   expect(got.problems).toEqual([]);
@@ -15,7 +27,7 @@ test("a pin claims the lines below it, to the next pin or the end, its trailing 
     ["base/x.jl", 2, 4, 2, ["function f(x)", "    x", "end"]],
     ["base/y.jl", 1, 1, 7, ["a"]],
   ]);
-  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B`, or that and `expanded`, `equal` or `made L`, not `#@ base/x.jl:4`"]);
+  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B`, or that and `expanded`, `equal`, `positional` or `made L`, not `#@ base/x.jl:4`"]);
   expect(blocks("p.jl", "#@ base/x.jl:4-2\n").problems).toEqual(["p.jl:1: the lines 4-2 are no range"]);
 });
 

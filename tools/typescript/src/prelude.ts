@@ -47,6 +47,10 @@
  * An `equal` pin, `#@ base/FILE.jl:A-B equal`, is rc2's lines A to B said by equations, where the machine holds
  * what they define as a value of its own (Base's `:`, #4424): each line of the block is `const LEFT = RIGHT` or
  * `LEFT = RIGHT`, and `--check` asks the reference Julia that `LEFT === RIGHT` in Base.
+ *
+ * A `positional` pin, `#@ base/FILE.jl:A-B positional`, is rc2's lines A to B for calls without keywords (`positional`,
+ * #4641), where a slurp of keywords `kw...` can't be defined yet (#2045): the block's methods answer a call without
+ * keywords as rc2's do, and a call with them is refused. `prelude_methods.jl` counts them as unheld.
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -70,9 +74,9 @@ export const SPEC_OUTPUT = `${cratePath("lower")}/specs/PreludeText.antt`;
 export const PROOF_OUTPUT = `${cratePath("lower")}/proofs/PreludeText.antt`;
 
 /** A pinned block: where it stands in the prelude, the rc1 file and lines it claims, and its text. */
-export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[]; expanded: boolean; equal: boolean; made?: { line: number; module: string } };
+export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[]; expanded: boolean; equal: boolean; positional: boolean; made?: { line: number; module: string } };
 
-const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)(?: (expanded|equal)| made (\d+)(?: in ([A-Za-z.]+))?)?$/;
+const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)(?: (expanded|equal|positional)| made (\d+)(?: in ([A-Za-z.]+))?)?$/;
 
 /** The `.jl` files of one directory of the prelude, in path order; none if it doesn't exist. */
 function filesIn(root: string, dir: string): string[] {
@@ -150,13 +154,13 @@ export function blocks(file: string, text: string, skipped = 0): { blocks: Block
       close();
       const m = PIN.exec(l);
       if (m === null) {
-        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\`, or that and \`expanded\`, \`equal\` or \`made L\`, not \`${l}\``);
+        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\`, or that and \`expanded\`, \`equal\`, \`positional\` or \`made L\`, not \`${l}\``);
         return;
       }
       const from = Number(m[2]);
       const to = Number(m[3]);
       if (from < 1 || to < from) problems.push(`${file}:${i + 1}: the lines ${from}-${to} are no range`);
-      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [], expanded: m[4] === "expanded", equal: m[4] === "equal", ...(m[5] === undefined ? {} : { made: { line: Number(m[5]), module: m[6] ?? "" } }) };
+      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [], expanded: m[4] === "expanded", equal: m[4] === "equal", positional: m[4] === "positional", ...(m[5] === undefined ? {} : { made: { line: Number(m[5]), module: m[6] ?? "" } }) };
     } else if (cur !== null) {
       cur.lines.push(l);
     }
@@ -165,9 +169,22 @@ export function blocks(file: string, text: string, skipped = 0): { blocks: Block
   return { blocks: out, problems };
 }
 
-/** How a block differs from rc1's lines, or null where it is theirs byte for byte. */
+/**
+ * A line for calls without keywords. A method that collects `; kw...` takes none, and hands on `()` for the empty
+ * `kw`: splatting either gives no keyword. A method that gets `kw` from its caller calls without keywords where it is `()`.
+ */
+export function positional(l: string): string {
+  const at = l.indexOf(" = ");
+  const head = l.slice(0, at);
+  const body = l.slice(at + 3);
+  const plain = body.replaceAll("; kw...)", ")");
+  if (head.includes("; kw...)")) return `${head.replace("; kw...)", ")")} = ${plain.replaceAll(", kw)", ", ())")}`;
+  return plain === body ? l : `${head} = kw === () ? ${plain} : ${body}`;
+}
+
+/** How a block differs from rc1's lines (a `positional` one from those without their keywords), or null where it is theirs byte for byte. */
 export function differs(b: Block, rc1Text: string): string | null {
-  const want = rc1Text.split("\n").slice(b.from - 1, b.to);
+  const want = rc1Text.split("\n").slice(b.from - 1, b.to).map((l) => (b.positional ? positional(l) : l));
   if (want.length !== b.to - b.from + 1) return `${b.file}:${b.line}: ${b.rc1} has no lines ${b.from}-${b.to}`;
   for (let i = 0; i < Math.max(want.length, b.lines.length); i++) {
     if (want[i] !== b.lines[i]) {
