@@ -975,6 +975,40 @@ ends in `unsupported`.
 | `Leaves`, `leaves-rule`, `frame-rule`, `record-rule` (`BindingRules`) | The relations: one name in one place, the bindings where nothing is declared, and the record of a module. |
 | `Allowed`, `anything`, `no_modules` (`ValidNames`) | What the walk of `ValidRun` allows of modules: any, or none but under the names given. |
 
+## Exported lemmas (`lemmas/Updates.antt`, `lemmas/Replaced.antt`, `lemmas/Intervals.antt`, #4566)
+
+**What can an update of some method bodies change in a program's run?** The program runs once with the bodies `xs` and once
+with the bodies `ys`, which differ where `changed` says so and keep each body's head: its number of arguments, their names,
+and where the method stands. Nothing is assumed of the bodies: they may loop, throw, print and call each other.
+
+| Name | Says |
+|---|---|
+| `updated-s_step` (`Updates`) | A statement does the same under both versions, or it enters a changed body, and then it enters that body under both, with the same arguments and the same process. |
+| `updated-move`, `unmet-moves`, `first-met` | The same of a move of the machine, of any number of them, and of the first time that a changed body is entered. |
+| `unmet` (`Replaced`) | **A run that enters no changed body ends the same under both**: the answer or error, the machine and the binding's state, through any binding. |
+| `replaced` | **Where a run enters changed bodies, it is enough that each such call comes out alike** (`Mends`): then the whole runs end the same. |
+| `mends-silent` | Two intervals with one end, one for each body, show that a call comes out alike. |
+| `join`, `split`, `same-road`, `rounds` (`Intervals`) | Intervals of the machine's moves: joined, split at any count, compared, and repeated by a loop. |
+
+## Exported lemmas (`lemmas/FileUpdates.antt`, `lemmas/PlacesApart.antt`, `lemmas/PlacesBodies.antt`, `lemmas/PlacesRun.antt`, #4566)
+
+**An update of a real file.** An edit moves the methods below it to other lines, and may call a parameter otherwise. A run
+looks at a method's place only when no method fits a call, or several fit equally well: then the error lists the candidates with
+their places, and after an ambiguous call with their parameters' names too. `apart` takes just that out of an error, and "the
+same but for places" below means: the same once `apart` has been applied to the final error and to the errors being handled.
+
+| Name | Says |
+|---|---|
+| `alike-s_step` (`PlacesApart`) | From two machines that are the same but for places, each statement goes the same way. |
+| `near-s_step` (`PlacesBodies`) | A statement does the same but for places with any other bodies of the same faces: as many arguments, slots and statements. |
+| `turn-apart`, `placed-run` (`PlacesRun`) | One turn of the machine, and a whole run, don't depend on the places of the methods, but for places in errors. |
+| `file-unmet` (`FileUpdates`) | **A run that enters no changed body ends the same but for places**, wherever the unchanged methods stand now. |
+| `file-replaced`, `file-silent` | **Where a run enters changed bodies, it is enough that each such call comes out alike** but for places; two intervals, one for each body, show it. |
+| `same-value`, `same-error` | What that means for a person: a value is the same value, and an error that lists no methods (`lists_places`) is the same error. |
+
+A changed body has to take as many arguments as before, each with a name (`shape`); the names may be others. The code
+names a parameter without a name, and a destructured one as in `f((a, b))`, by its byte offset, so an unchanged method that has one counts as changed once it moves.
+
 ## Exported lemmas (`lemmas/Worlds.antt`, #3540, layer B3)
 
 The order-only binding can't tell a run's versions from the run's versions renamed:
@@ -1143,6 +1177,38 @@ The same run as a driver makes it, one turn at a time, its events told as they h
 | `on-going`, `on-stopped`, `on-start`, `on-hushed`, `over-hushed` | The loop's steps: a turn that goes on leaves the run from its state, the events told so far before it, and one that stops ends it. |
 | `versions_run-after`, `entered-after`, `entered-quiet` | Events before the state's own stay before what the run leaves, for a check that is `Blind`. |
 | `frame-in`, `frame-past`, `code-past` | A frame's code is the program's where the program has it, and past the end of its bodies a version's. |
+
+## Exported lemmas (`lemmas/OwnTurn.antt`, `lemmas/AskTurn.antt`, `lemmas/TaskOrders.antt`, #4600)
+
+Two tasks take turns on main's machine, over one process: which turns may change places, so that not every order of them has to
+be tried. A turn is one statement. The header of `OwnTurn.antt` lists the turns that don't change places, with an example each.
+
+| Name | Says |
+|---|---|
+| `own`, `own-turn` | **A task's own turn (a literal, a slot, a jump, a branch, a `return` into its own caller) does the same to the task in every process, and nothing to the process or the binding.** No call is one. |
+| `own-swap`, `own-unseen` | So it may be done before or after any turn of the other task, which doesn't see whether it was done. |
+| `own-locks-nothing` | Neither decides whether the other may go. |
+| `own-first` | What some order reaches, if no own turn is left there, an order that takes own turns first reaches in as many turns. Nothing may hold an own turn back. |
+| `Kind`, `free-first` | The same for any kind of turns, given what they look at, a test for them, and that a turn that the test accepts does the same wherever that is equal and changes nothing. The order's other turns have to leave it as it was (`Steady`). |
+| `watched` | If the orders that take such turns first leave it as it was, every order does. |
+| `onward`, `ask-turn`, `ask-swap` | **A turn that only asks the definitions (the read of a global, the start of a call whose types are all made) changes places with every turn of the other task that leaves definitions, bindings and types as they are**, whatever that turn does to objects, prints or asks of the binding. |
+| `ask-unseen`, `ask-locks-nothing` | The other task doesn't see it, and neither decides whether the other may go. |
+| `ask-first`, `ask-enough` | `own-first` with these turns beside the task's own, for programs that define nothing while the tasks run. It's enough to see that in the orders that are tried: compare `definitions` before and after each of their turns. |
+| `calm-call` (`lemmas/CalmCall.antt`) | The start of a call that passes the test `call_asks` gives the same whatever objects there are, and changes only types and told events. |
+| `OnCell`, `cells-swap`, `cells-lock-nothing` | Two turns that each look at and change at most one cell change places if the cells are two or neither turn writes, and neither decides whether the other may go. |
+| `FieldTurn`, `fields-swap` | The same for Core's `getfield` and `setfield!` where they give a value and make no type. |
+| `no-end-missed` (`lemmas/TaskOrders.antt`) | **Any number of tasks: each end that any order of their turns reaches is an end of an order that was tried, for every tree of tried orders that is a `Walk`.** An end is a state in which no task may go, so a deadlock is one. |
+| `no-result-missed` | However a task ended in any order (a value, a throw, a refusal, no fuel), it ended so at an end that the tree finds. |
+| `last-apart`, `fields-apart` | Two tests by which a program that walks the tree sees that two turns change places. |
+| `Walk`, `no-order-missed`, `again` (`lemmas/AllOrders.antt`) | The same for tasks of any kind, given which turns are free to go first. A state that was walked from before needn't be walked from again. |
+
+The first call of a method with arguments of given types makes the type of that call, so it doesn't only ask; the next such call
+does (`lemmas/AskExample.antt`, on `f(2)`). Constructors, calls with keywords, `rethrow` and `isa` with a type that has type
+variables don't pass the test either.
+
+The header of `TaskOrders.antt` lists what a program that tries the orders has to check at each place, and what it may leave out.
+
+The two tasks are two machines' states side by side. Main has no scheduler yet: when a task may go is a parameter (`Gate`).
 
 ## Exported lemmas (`lemmas/PassRelation.antt`, #3908)
 
