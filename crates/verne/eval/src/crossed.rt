@@ -1,0 +1,342 @@
+//! A call that constructs a type the program declared where one of Base's constructors for numbers and characters,
+//! which Verne can't hold, also applies (#1066, `specs/Crossed.antt`): in the reference the call is ambiguous,
+//! or runs Base's method, so it is refused.
+
+use types::{Decl, Node};
+use types::builtins::{ABSTRACTCHAR, NO_SUPER, NUMBER, TYPENAME_COUNT};
+use types::gsettle::unwrap_at;
+use types::gstore::GNode;
+use types::subtype::is_subtype;
+use base::values::TyRef;
+use dispatch::Dispatched;
+use crate::process::{Defs, Seal};
+use crate::unheld::{own_call, own_name, Whose};
+
+ghost { use Rattle.eval.specs.Crossed as spec };
+ghost { use Rattle.eval.specs.Process as pr };
+ghost { from native.List use get_elem?, length };
+
+/// Where the open store holds the node at `h`, its binders taken off.
+fn bare_at(defs: &Defs, h: u32) -> Option<&GNode>
+    ensures absent { result ≡ None → spec.bare defs.now h ≡ None }
+    ensures there { (n : _) → result ≡ Some n → spec.bare defs.now h ≡ Some n.now }
+{
+    let i = unwrap_at(defs.g.len(), &defs.g, h) as usize;
+    if i >= defs.g.len() {
+        return None;
+    }
+    Some(&defs.g[i])
+}
+
+/// Whether the closed type at `h` is under `t` (`spec.under`).
+fn under(defs: &Defs, t: u32, h: u32) -> bool
+    ensures { result ≡ spec.under defs.now t h }
+{
+    is_subtype(&defs.store, &defs.decls, h, t)
+}
+
+/// Whether one of the closed types at `hs` is under `t` (`spec.any_under`).
+fn any_under(defs: &Defs, t: u32, hs: &[u32]) -> bool
+    ensures { result ≡ spec.any_under defs.now t hs.now }
+{
+    for &h in hs {
+        if under(defs, t, h) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an argument of the closed type at `h` is at least as specific as one of `t` (`spec.beats`).
+fn beats(defs: &Defs, t: u32, h: u32) -> bool
+    ensures { result ≡ spec.beats defs.now t h }
+{
+    if under(defs, t, h) {
+        return true;
+    }
+    if h as usize >= defs.store.len() {
+        return false;
+    }
+    match &defs.store[h as usize] {
+        Node::Union(hs) => if under(defs, h, t) { false } else { any_under(defs, t, hs) },
+        _ => false,
+    }
+}
+
+/// Whether each instance of type name `w0` is surely under `t` (`spec.name_under`).
+fn name_under(defs: &Defs, t: u32, w0: u32) -> bool
+    ensures { result ≡ spec.name_under (length (pr.Defs.names defs.now)) defs.now t w0 }
+{
+    let mut f = defs.names.len();
+    let mut w = w0;
+    while f > 0 {
+        let c = TYPENAME_COUNT as u32;
+        if w < c {
+            return false;
+        }
+        let i = (w - c) as usize;
+        if i >= defs.names.len() {
+            return false;
+        }
+        match bare_at(defs, defs.names[i].sup) {
+            Some(GNode::Closed(a)) => return under(defs, t, *a),
+            Some(GNode::App(v, _)) => w = *v,
+            _ => return false,
+        }
+        f -= 1;
+    }
+    false
+}
+
+/// Whether a node, its binders taken off, is surely as specific as `t` (`spec.node_under`).
+fn node_under(defs: &Defs, t: u32, n: &GNode) -> bool
+    ensures { result ≡ spec.node_under defs.now t (Some n.now) }
+{
+    match n {
+        GNode::Closed(a) => beats(defs, t, *a),
+        GNode::App(w, _) => name_under(defs, t, *w),
+        _ => false,
+    }
+}
+
+/// The upper bounds of the binders around `h0`, the outermost first (`spec.uppers`).
+fn uppers(g: &[GNode], h0: u32) -> Vec<u32>
+    ensures { result ≡ spec.uppers (length g.now) g.now h0 [] }
+{
+    let mut us: Vec<u32> = Vec::new();
+    let mut f = g.len();
+    let mut h = h0;
+    while f > 0 {
+        if h as usize >= g.len() {
+            return us;
+        }
+        let GNode::All(_, _, up, body) = &g[h as usize] else {
+            return us
+        };
+        us.push(*up);
+        h = *body;
+        f -= 1;
+    }
+    us
+}
+
+/// Whether variable `i` under binders with the upper bounds `us` is surely under `t` (`spec.var_under`).
+fn var_under(defs: &Defs, t: u32, us: &[u32], i: u32) -> bool
+    ensures { result ≡ spec.var_under defs.now t us.now i }
+{
+    let i = i as usize;
+    if i >= us.len() {
+        return false;
+    }
+    match bare_at(defs, us[us.len() - 1 - i]) {
+        Some(n) => node_under(defs, t, n),
+        None => false,
+    }
+}
+
+/// Whether the argument type at `h` of a signature under those binders is surely under `t` (`spec.arg_under`).
+fn arg_under(defs: &Defs, t: u32, us: &[u32], h: u32) -> bool
+    ensures { result ≡ spec.arg_under defs.now t us.now h }
+{
+    match bare_at(defs, h) {
+        Some(GNode::BVar(i)) => var_under(defs, t, us, *i),
+        Some(n) => node_under(defs, t, n),
+        None => false,
+    }
+}
+
+/// Whether the one argument a method's signature takes is surely under `t` (`spec.sig_under`).
+fn sig_under(defs: &Defs, t: u32, s: &TyRef) -> bool
+    ensures { result ≡ spec.sig_under defs.now t s.now }
+{
+    match s {
+        TyRef::TyA(h) => {
+            let h = *h as usize;
+            if h >= defs.store.len() {
+                return false;
+            }
+            match &defs.store[h] {
+                Node::Tuple(hs) => if hs.len() == 2 { beats(defs, t, hs[1]) } else { false },
+                _ => false,
+            }
+        }
+        TyRef::TyG(g, _, _) => match bare_at(defs, *g) {
+            Some(GNode::GTuple(hs)) => if hs.len() == 2 { arg_under(defs, t, &uppers(&defs.g, *g), hs[1]) } else { false },
+            _ => false,
+        },
+    }
+}
+
+/// Whether dispatch's answer isn't surely the reference's (`spec.loose`).
+fn loose(defs: &Defs, t: u32, c: bool, d: &Dispatched) -> bool
+    ensures { result ≡ spec.loose defs.now t c d.now }
+{
+    match d {
+        Dispatched::Runs(k) => if *k < defs.table.len() { !sig_under(defs, t, &defs.table[*k].sig) } else { false },
+        Dispatched::NoMethod => c,
+        _ => false,
+    }
+}
+
+/// Whether one of Base's four methods applies and dispatch's answer isn't surely the reference's (`spec.meets`).
+fn meets(defs: &Defs, s: bool, n: bool, c: bool, a: u32, d: &Dispatched) -> bool
+    ensures { result ≡ spec.meets defs.now s n c a d.now }
+{
+    let num = if s | c { if under(defs, NUMBER, a) { loose(defs, NUMBER, c, d) } else { false } } else { false };
+    let chr = if n | c { if under(defs, ABSTRACTCHAR, a) { loose(defs, ABSTRACTCHAR, c, d) } else { false } } else { false };
+    num | chr
+}
+
+/// Whether the type at `t` is one the program declared, or an instance of its own type name (`spec.own_made`).
+fn own_made(ss: &[Seal], defs: &Defs, t: u32) -> bool
+    ensures { result ≡ spec.own_made ss.now defs.now t }
+{
+    let t = t as usize;
+    if t >= defs.store.len() {
+        return false;
+    }
+    let Node::Nominal(d) = &defs.store[t] else {
+        return false
+    };
+    let d = *d as usize;
+    if (d as u64) <= crate::builtins::INTRINSIC_DECL {
+        return false;
+    }
+    if crate::process::bases_decl(ss, d) {
+        return false;
+    }
+    if d >= defs.decls.len() {
+        return false;
+    }
+    let w = defs.decls[d].wrapper;
+    if w == types::NO_WRAPPER { true } else { own_name(ss, w) }
+}
+
+/// The call of the closed type `t` (`spec.shut_meets`).
+fn shut_meets(ss: &[Seal], defs: &Defs, t: u32, a: u32, d: &Dispatched) -> bool
+    ensures { result ≡ spec.shut_meets ss.now defs.now t a d.now }
+{
+    if !own_made(ss, defs, t) {
+        return false;
+    }
+    let s = under(defs, t, a);
+    let n = under(defs, NUMBER, t);
+    let c = under(defs, ABSTRACTCHAR, t);
+    meets(defs, s, n, c, a, d)
+}
+
+/// Whether declaration `d0` or one of its supertypes is an instance of type name `w` (`spec.made_of`).
+fn made_of(ds: &[Decl], w: u32, d0: u32) -> bool
+    ensures { result ≡ spec.made_of (length ds.now) ds.now w d0 }
+{
+    let mut f = ds.len();
+    let mut d = d0;
+    while f > 0 {
+        if d as usize >= ds.len() {
+            return false;
+        }
+        let dc = &ds[d as usize];
+        if dc.wrapper == w {
+            return true;
+        }
+        if dc.sup == NO_SUPER {
+            return false;
+        }
+        d = dc.sup;
+        f -= 1;
+    }
+    false
+}
+
+/// The call of type name `w` itself, for an argument of declaration `n` (`spec.name_meets`).
+fn name_meets(ss: &[Seal], defs: &Defs, w: u32, a: u32, n: u32, d: &Dispatched) -> bool
+    ensures { result ≡ spec.name_meets ss.now defs.now w a n d.now }
+{
+    if !own_name(ss, w) {
+        return false;
+    }
+    let s = made_of(&defs.decls, w, n);
+    let u = name_under(defs, NUMBER, w);
+    let c = name_under(defs, ABSTRACTCHAR, w);
+    meets(defs, s, u, c, a, d)
+}
+
+/// The type name that the callee of an open signature is (`spec.callee_name`).
+fn callee_name(defs: &Defs, s: &TyRef) -> Option<u32>
+    ensures { result ≡ spec.callee_name defs.now s.now }
+{
+    let TyRef::TyG(g, _, _) = s else {
+        return None
+    };
+    let Some(GNode::GTuple(hs)) = bare_at(defs, *g) else {
+        return None
+    };
+    let Some((c, _)) = hs.split_first() else {
+        return None
+    };
+    let Some(GNode::GTypeOf(p)) = bare_at(defs, *c) else {
+        return None
+    };
+    let Some(GNode::App(w, _)) = bare_at(defs, *p) else {
+        return None
+    };
+    Some(*w)
+}
+
+/// The call of an open type (`spec.open_meets`).
+fn open_meets(ss: &[Seal], defs: &Defs, a: u32, d: &Dispatched) -> bool
+    ensures { result ≡ spec.open_meets ss.now defs.now a d.now }
+{
+    let Dispatched::Runs(k) = d else {
+        return false
+    };
+    if *k >= defs.table.len() {
+        return false;
+    }
+    let Some(w) = callee_name(defs, &defs.table[*k].sig) else {
+        return false
+    };
+    if a as usize >= defs.store.len() {
+        return false;
+    }
+    match &defs.store[a as usize] {
+        Node::Nominal(n) => name_meets(ss, defs, w, a, *n, d),
+        _ => false,
+    }
+}
+
+/// Whether the reference would find the call ambiguous, or run a method of Base's that Verne lacks
+/// (`spec.crossed`).
+fn crossed(ss: &[Seal], defs: &Defs, ct: usize, d: &Dispatched) -> bool
+    ensures { result ≡ spec.crossed ss.now defs.now ct d.now }
+{
+    if ct >= defs.store.len() {
+        return false;
+    }
+    let Node::Tuple(hs) = &defs.store[ct] else {
+        return false
+    };
+    if hs.len() != 2 {
+        return false;
+    }
+    let c = hs[0] as usize;
+    let a = hs[1];
+    if c >= defs.store.len() {
+        return false;
+    }
+    match &defs.store[c] {
+        Node::TypeOf(t) => shut_meets(ss, defs, *t, a, d),
+        Node::TypeEgal(_, t) => shut_meets(ss, defs, *t, a, d),
+        _ => open_meets(ss, defs, a, d),
+    }
+}
+
+/// What settles whether a call may reach a method Verne lacks (`spec.whose`).
+pub fn whose(ss: &[Seal], defs: &Defs, ct: usize, d: &Dispatched) -> Whose
+    ensures { result ≡ spec.whose ss.now defs.now ct d.now }
+{
+    if crossed(ss, defs, ct, d) {
+        return Whose::Crossed;
+    }
+    if own_call(ss, defs, ct, d) { Whose::Ours } else { Whose::Tables }
+}

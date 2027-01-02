@@ -18,7 +18,7 @@ use Rattle.lexer.specs.Unicode as uni
 from Rattle.syntax.specs.Validate use repr_invalid
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue, Syms, Bits,
-    builtins-INT8, builtins-INT128, builtins-UINT8, builtins-UINT128, builtins-FLOAT64, builtins-CHAR, builtins-NOTHING, builtins-NO_SUPER, builtins-ALIAS_NAMES, builtins-ALIAS_STARTS, builtins-ALIAS_LENS, builtins-ALIAS_WRAPPERS,
+    builtins-INT8, builtins-INT128, builtins-UINT8, builtins-UINT128, builtins-FLOAT64, builtins-CHAR, builtins-NOTHING, builtins-NO_SUPER, builtins-ANYTYPE, builtins-ALIAS_NAMES, builtins-ALIAS_STARTS, builtins-ALIAS_LENS, builtins-ALIAS_WRAPPERS,
     builtins-ALIAS_FIX_STARTS, builtins-ALIAS_FIX_COUNTS, builtins-ALIAS_FIX_POSITIONS, builtins-ALIAS_FIX_KINDS, builtins-ALIAS_FIX_VALUES,
     builtins-ALIAS_FIX_BYTE_STARTS, builtins-ALIAS_FIX_LENS, builtins-ALIAS_FIX_BYTES,
     builtins-OPERATOR_COUNT, builtins-OPERATOR_NAMES, builtins-OPERATOR_STARTS, builtins-OPERATOR_LENS, builtins-OPERATOR_SUFFIXED
@@ -56,10 +56,35 @@ valid_name n = is_identifier n && not (among n keyword_syms)
 abbrev pub name_shown : List ℕ → List ℕ
 name_shown n = cond (valid_name n) n (bytes "var\"" ++ (escape_raw n ++ bytes "\""))
 
--- A declared name as Julia prints it (`show_type_name`'s `show_sym`): one with a leading `#`, a closure's
--- type (`var"#1#2"`, #1578), in `var"…"`. Other names are valid ones (a program's, which `eval` refuses
--- otherwise) or Verne's own for a function's or a builtin's type (`typeof(f)`, `UnitRange{Int64}`), as
--- they are.
+-- Entry `k` of a generated table of names: `lens[k]` bytes of `names` from `starts[k]`.
+abbrev pub table_entry : List ℕ → List ℕ → List ℕ → ℕ → List ℕ
+table_entry names starts lens k = map (λ b. b % 256) (take (get_or lens k 0) (drop (get_or starts k 0) names))
+
+-- Operator `k` of Julia's (`builtins-OPERATOR_NAMES`, generated from `Base.Meta._isoperator`), and
+-- whether it takes a suffix. Opaque to the tactics: the tables are large.
+unfoldable pub op_name : ℕ → List ℕ
+op_name k = table_entry builtins-OPERATOR_NAMES builtins-OPERATOR_STARTS builtins-OPERATOR_LENS k
+
+unfoldable pub op_suffixed : ℕ → Bool
+op_suffixed k = eqb (get_or builtins-OPERATOR_SUFFIXED k 0) 1
+
+-- Whether a name is operator `k`, or, if `k` takes a suffix, operator `k` and then a suffix character
+-- (a prime, a sub- or superscript; `jl_op_suffix_char`) and anything. No operator holds a suffix
+-- character, so this is the parser's `operator?`, which cuts the name at its first one.
+abbrev pub op_at : List ℕ → ℕ → Bool
+op_at n k = same_bytes n (op_name k)
+  || (op_suffixed k && same_bytes (take (length (op_name k)) n) (op_name k)
+      && begins_char uni.is_operator_suffix (drop (length (op_name k)) n))
+
+-- Whether a name is one of the first `k` operators, by `op_at`.
+abbrev pub op_any : List ℕ → ℕ → Bool
+op_any n zero = false
+op_any n (suc k) = op_at n k || op_any n k
+
+-- Julia's `Base.Meta._isoperator`.
+unfoldable pub is_operator_name : List ℕ → Bool
+is_operator_name n = op_any n builtins-OPERATOR_COUNT
+
 abbrev pub brace_from : ℕ → List ℕ → ℕ → ℕ
 brace_from zero n i = length n
 brace_from (suc f) n i = cond (ltb i (length n)) (cond (eqb (get_or n i 0) 123) i (brace_from f n (suc i))) (length n)
@@ -68,16 +93,55 @@ brace_from (suc f) n i = cond (ltb i (length n)) (cond (eqb (get_or n i 0) 123) 
 abbrev pub brace_at : List ℕ → ℕ
 brace_at n = brace_from (length n) n 0
 
--- A parametric closure type's instance (#1851) shows its name before its parameters that way, and they
--- follow as they are: `var"#h#h##0"{var"#h#kw_body#1#2"}`.
+-- Whether one name prints as it is: a valid name, an operator (Julia's `show_sym` writes `+` bare, but
+-- `var"::"`, `var"="`, `var"&&"` and `var"->"`, which here are bare as well, #4640), or `@NamedTuple{…}`, Verne's
+-- own form.
+abbrev pub bare_name : List ℕ → Bool
+bare_name h = valid_name h || (eqb (get_or h 0 0) 64 || is_operator_name h)
+
+-- One name as Julia prints it (`show_sym`, #4640): `var"…"` around one that needs it.
+abbrev pub one_name : List ℕ → List ℕ
+one_name h = cond (bare_name h) h (name_shown h)
+
+-- Whether a callee's name is more than one name, and so stays as it was written: an instance's, `P{Int64}`, a
+-- callable's, `(::T)`, a name with its module, or one that has its quotes. A name with a dot in it
+-- (`var"c.d"`) is taken for one with its module (#4640).
+abbrev pub composed : List ℕ → Bool
+composed [] = false
+composed (c ∷ cs) = (eqb c 123 || eqb c 40 || eqb c 46 || eqb c 34) || composed cs
+
+-- A callee's name in a `MethodError` and in its candidates, as Julia prints it: a name that needs the quotes has
+-- them, `var"k l"` (#4640).
+unfoldable pub callee_name : List ℕ → List ℕ
+callee_name n = cond (composed n) n (one_name n)
+
+-- Whether a name is a function's type's, `typeof(f)`.
+abbrev pub typeof_name : List ℕ → Bool
+typeof_name h = leb 8 (length h) && same_bytes (take 7 h) (bytes "typeof(")
+
+-- A type's name as Julia prints it: a function's type has the quotes around the function's name,
+-- `typeof(var"k l")`, any other around its own (#4640).
+abbrev pub quoted_name : List ℕ → List ℕ
+quoted_name h = cond (typeof_name h)
+  (bytes "typeof(" ++ (callee_name (drop 7 (take (length h - 1) h)) ++ bytes ")")) (one_name h)
+
+-- A declared name as Julia prints it (`show_type_name`'s `show_sym`): `var"…"` around a closure's type
+-- (`var"#1#2"`, #1578) and any other that isn't a valid name (`var"a b"`, #4640). An instance's parameters
+-- (#1851) follow as they are: `var"#h#h##0"{var"#h#kw_body#1#2"}`.
 abbrev pub decl_name_shown : List ℕ → List ℕ
-decl_name_shown n = cond (eqb (get_or n 0 0) 35) (name_shown (take (brace_at n) n) ++ drop (brace_at n) n) n
+decl_name_shown n = quoted_name (take (brace_at n) n) ++ drop (brace_at n) n
+
+-- A declaration's own name, printed: `Type` for `AnyType`'s, whose handle stands for `Type` in every
+-- program Verne runs (`Tuple{Type}`, `P{Type}`, #1006). Julia's `Core.AnyType` itself is refused.
+abbrev pub decl_self : ℕ → Decl → List ℕ
+decl_self d x = cond (eqb d builtins-ANYTYPE) (bytes "Type")
+  (cond (eqb ((Decl.flags x / 16) % 2) 1) (bytes "Core." ++ (Decl.qual x ++ decl_name_shown (Decl.name x))) (Decl.qual x ++ decl_name_shown (Decl.name x)))
 
 -- A declaration's name as Julia prints it: after `Core.` (flag 16), or after its qualifier (`Main.M.` for a
 -- user module's type, #2353).
 abbrev pub decl_shown : List Decl → ℕ → List ℕ
 decl_shown ds d = elim (get_elem? ds d) [
-  | some x ↦ cond (eqb ((Decl.flags x / 16) % 2) 1) (bytes "Core." ++ (Decl.qual x ++ decl_name_shown (Decl.name x))) (Decl.qual x ++ decl_name_shown (Decl.name x))
+  | some x ↦ decl_self d x
   | none ↦ []
 ]
 
@@ -281,35 +345,6 @@ show_type store ds h = show (length store) store ds h
 -- symbol after `:` (a symbol that isn't an identifier, which Julia prints `Symbol("…")`, isn't
 -- distinguished yet).
 -- ---- A symbol, as Julia's `show_quoted_sym` writes it (#1225)
-
--- Entry `k` of a generated table of names: `lens[k]` bytes of `names` from `starts[k]`.
-abbrev pub table_entry : List ℕ → List ℕ → List ℕ → ℕ → List ℕ
-table_entry names starts lens k = map (λ b. b % 256) (take (get_or lens k 0) (drop (get_or starts k 0) names))
-
--- Operator `k` of Julia's (`builtins-OPERATOR_NAMES`, generated from `Base.Meta._isoperator`), and
--- whether it takes a suffix. Opaque to the tactics: the tables are large.
-unfoldable pub op_name : ℕ → List ℕ
-op_name k = table_entry builtins-OPERATOR_NAMES builtins-OPERATOR_STARTS builtins-OPERATOR_LENS k
-
-unfoldable pub op_suffixed : ℕ → Bool
-op_suffixed k = eqb (get_or builtins-OPERATOR_SUFFIXED k 0) 1
-
--- Whether a name is operator `k`, or, if `k` takes a suffix, operator `k` and then a suffix character
--- (a prime, a sub- or superscript; `jl_op_suffix_char`) and anything. No operator holds a suffix
--- character, so this is the parser's `operator?`, which cuts the name at its first one.
-abbrev pub op_at : List ℕ → ℕ → Bool
-op_at n k = same_bytes n (op_name k)
-  || (op_suffixed k && same_bytes (take (length (op_name k)) n) (op_name k)
-      && begins_char uni.is_operator_suffix (drop (length (op_name k)) n))
-
--- Whether a name is one of the first `k` operators, by `op_at`.
-abbrev pub op_any : List ℕ → ℕ → Bool
-op_any n zero = false
-op_any n (suc k) = op_at n k || op_any n k
-
--- Julia's `Base.Meta._isoperator`.
-unfoldable pub is_operator_name : List ℕ → Bool
-is_operator_name n = op_any n builtins-OPERATOR_COUNT
 
 -- The symbols `show_quoted_sym` writes in `:(…)`: Julia's `quoted_syms`.
 abbrev pub quoted_sym : List ℕ → Bool

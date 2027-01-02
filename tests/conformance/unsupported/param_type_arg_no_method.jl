@@ -9,4 +9,8 @@ struct Q{T}
 end
 f(::Type{P}) = 7
 println(f(P))
-f(Q)
+try
+    f(Q)
+catch e
+    println(e isa MethodError)
+end

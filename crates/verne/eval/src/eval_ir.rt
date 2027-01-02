@@ -1924,6 +1924,14 @@ pub(crate) fn may_take(g: &[u8], xs: &[Value]) -> bool
     }
 }
 
+/// Whether the builtin's `MethodError` for Base's `g` on `xs` may hide a method dispatch finds
+/// (`spec.may_meet`, #4641).
+fn may_meet(g: &[u8], xs: &[Value]) -> bool
+    ensures { result ≡ spec.may_meet g.now xs.now }
+{
+    may_take(g, xs) || (any_program(xs) && same(g, b"!"))
+}
+
 /// Whether a value is an instance of a type Base's own source declared (`spec.base_value`, #3194).
 fn base_value(ss: &[Seal], v: &Value) -> bool
     ensures { result ≡ spec.base_value ss.now v.now }
@@ -2084,8 +2092,10 @@ fn owned_value(ds: &[Decl], v: &Value) -> bool
     ensures { result ≡ spec.owned_value ds.now v.now }
 {
     match v {
-        Value::Instance(d, _, _) => owned_from(ds.len(), ds, *d as u64) && !crate::named_tuples::is_named(ds, *d),
-        Value::Ref(d, _, _) => owned_from(ds.len(), ds, *d as u64),
+        Value::Instance(d, _, _) => {
+            owned_from(ds.len(), ds, *d as u64) && !crate::named_tuples::is_named(ds, *d) && !arrayed(ds.len(), ds, *d as usize)
+        }
+        Value::Ref(d, _, _) => owned_from(ds.len(), ds, *d as u64) && !arrayed(ds.len(), ds, *d as usize),
         _ => false,
     }
 }
@@ -2104,12 +2114,98 @@ pub(crate) fn all_owned(ds: &[Decl], vs: &[Value]) -> bool
     true
 }
 
+/// Whether the first of `xs` isn't a program's value (`spec.base_first`, #1237).
+fn base_first(xs: &[Value]) -> bool
+    ensures { result ≡ spec.base_first xs.now }
+{
+    match xs.split_first() {
+        Some((x, _)) => !program_value(x),
+        None => false,
+    }
+}
+
+/// Whether declaration `t` is under `AbstractArray`, `f` steps to go (`spec.arrayed`, #1237).
+fn arrayed(f: usize, ds: &[Decl], t: usize) -> bool
+    ensures { result ≡ spec.arrayed f ds.now t }
+{
+    let mut k = f;
+    let mut d = t;
+    while k > 0 {
+        if d >= ds.len() {
+            return false;
+        }
+        if ds[d].wrapper == types::builtins::TYPENAME_ABSTRACTARRAY {
+            return true;
+        }
+        let sup = ds[d].sup;
+        if sup == types::builtins::NO_SUPER {
+            return false;
+        }
+        d = sup as usize;
+        k -= 1;
+    }
+    false
+}
+
+/// Whether `v` is of a program's type under `AbstractArray` (`spec.array_value`, #1237).
+fn array_value(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.array_value ds.now v.now }
+{
+    match v {
+        Value::Instance(d, _, _) => program_decl(*d as u64) && arrayed(ds.len(), ds, *d as usize),
+        Value::Ref(d, _, _) => program_decl(*d as u64) && arrayed(ds.len(), ds, *d as usize),
+        _ => false,
+    }
+}
+
+/// Whether one of `vs` is (`spec.any_array`).
+fn any_array(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.any_array ds.now vs.now }
+{
+    for v in vs {
+        if array_value(ds, v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether two values are instances of one declaration (`spec.same_decl`).
+fn same_decl(x: &Value, y: &Value) -> bool
+    ensures { result ≡ spec.same_decl x.now y.now }
+{
+    match (x, y) {
+        (Value::Instance(d, _, _), Value::Instance(e, _, _)) => *d == *e,
+        (Value::Ref(d, _, _), Value::Ref(e, _, _)) => *d == *e,
+        _ => false,
+    }
+}
+
+/// Whether Base has a method of `n` for any two values that calls another function (`spec.passes_on`, #1237).
+fn passes_on(n: &[u8], xs: &[Value]) -> bool
+    ensures { result ≡ spec.passes_on n.now xs.now }
+{
+    match xs {
+        [x, y] => {
+            same(n, b"div") || same(n, b"fld") || same(n, b"cld") || same(n, b"fld1") || (same(n, b":") && same_decl(x, y))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the builtin's `MethodError` for `g` on `xs` isn't Julia's (`spec.elsewhere`, #1237).
+fn elsewhere(ds: &[Decl], g: &[u8], xs: &[Value]) -> bool
+    ensures { result ≡ spec.elsewhere ds.now g.now xs.now }
+{
+    any_array(ds, xs) || (any_program(xs) && passes_on(g, xs))
+}
+
 /// A builtin's `MethodError` for `g` on `xs`, from its call of `n`, that no program's method matched
 /// (`spec.unmatched`, #2082): refused where rc1's generic methods may have met one.
 fn unmatched(n: &[u8], g: Vec<u8>, xs: Vec<Value>, ds: &[Decl]) -> Exception
     ensures { result ≡ spec.unmatched n.now g xs ds.now }
 {
-    if fresh(&g) && !(same(n, &g) && closed(&g) && all_owned(ds, &xs)) {
+    if fresh(&g) && !(same(n, &g) && ((closed(&g) && all_owned(ds, &xs)) || (mixes(&g) && base_first(&xs)))) {
         Exception::Refused(1512)
     } else {
         Exception::MethodError(g, xs)
@@ -3269,7 +3365,7 @@ fn open_unheld(fv: &Value, ct: u32, k: usize, m: &Machine) -> bool
 {
     let d = Dispatched::Runs(k);
     let w = crate::unheld::win_ids(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).table, &d);
-    let own = crate::unheld::win_own(store::seals_of(&m.process), store::defs_of(&m.process), &d);
+    let own = crate::crossed::whose(store::seals_of(&m.process), store::defs_of(&m.process), ct as usize, &d);
     crate::unheld::unheld(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &fn_name(fv), ct as usize, &w, own)
 }
 
@@ -3325,7 +3421,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
     // isn't surely more specific (#3031): refused, never another method, nor a `MethodError` where the
     // reference answers.
     let w = crate::unheld::win_ids(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).table, &d);
-    let own = crate::unheld::own_call(store::seals_of(&m.process), store::defs_of(&m.process), ct as usize, &d);
+    let own = crate::crossed::whose(store::seals_of(&m.process), store::defs_of(&m.process), ct as usize, &d);
     if crate::unheld::unheld(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &fn_name(fv), ct as usize, &w, own) {
         return SValued::Fail(Exception::Refused(1584));
     }
@@ -3499,7 +3595,10 @@ fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
     if any_base(store::seals_of(&m.process), &xs) {
         return SValued::Fail(Exception::Refused(1518));
     }
-    if !may_take(&g, &xs) {
+    if elsewhere(&store::defs_of(&m.process).decls, &g, &xs) {
+        return SValued::Fail(Exception::Refused(1512));
+    }
+    if !may_meet(&g, &xs) {
         return SValued::Fail(Exception::MethodError(g, xs));
     }
     let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(&g)) else {
@@ -3644,7 +3743,7 @@ fn eq_reach(ss: &[Seal], d: &Defs, n: &[u8]) -> bool
 fn base_decl(ss: &[Seal], ds: &[Decl], k: usize) -> bool
     ensures { result ≡ spec.base_decl ss.now ds.now k }
 {
-    program_decl(k as u64) && (crate::process::bases_decl(ss, k) || !owned_from(ds.len(), ds, k as u64))
+    program_decl(k as u64) && (crate::process::bases_decl(ss, k) || !owned_from(ds.len(), ds, k as u64) || arrayed(ds.len(), ds, k))
 }
 
 /// Whether a value holds an instance of such a type (`spec.has_base`, #3194).

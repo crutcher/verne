@@ -6,4 +6,8 @@ struct Bd{T<:Real}
     x::T
 end
 println(Bd(1))
-Bd("a")
+try
+    Bd("a")
+catch e
+    println(e isa MethodError)
+end

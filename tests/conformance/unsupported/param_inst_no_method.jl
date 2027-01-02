@@ -6,4 +6,8 @@ struct P{T}
     x::T
 end
 println(P{Int}(1))
-P{Int}(1, 2)
+try
+    P{Int}(1, 2)
+catch e
+    println(e isa MethodError)
+end
