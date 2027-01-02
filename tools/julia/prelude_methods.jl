@@ -15,19 +15,55 @@
 # --startup-file=no`), so a standard library's methods count too.
 
 include(joinpath(@__DIR__, "gen_common.jl"))
+include(joinpath(@__DIR__, "base_loops.jl"))
 
-const PRELUDE = joinpath(ROOT, crate_path("lower"), "prelude", "base")
+# The small prelude's files, and the one that holds Base's whole files (#4424).
+const PRELUDE = let d = joinpath(ROOT, crate_path("lower"), "prelude")
+    [readdir(joinpath(d, "base"); join = true); joinpath(d, "files.jl")]
+end
 
 # Each pin: the file under base/, and its first and last lines.
 pins = Tuple{String, Int, Int}[]
-for f in sort(readdir(PRELUDE)), l in eachline(joinpath(PRELUDE, f))
-    m = match(r"^#@ base/(\S+):(\d+)-(\d+)$", l)
+for f in PRELUDE, l in eachline(f)
+    m = match(r"^#@ base/(\S+):(\d+)-(\d+)(?: equal)?$", l)
     m === nothing || push!(pins, (m[1], parse(Int, m[2]), parse(Int, m[3])))
 end
-isempty(pins) && error("no pins under $PRELUDE")
+# The methods of the definitions that the prelude holds of a loop's (`#@ base/FILE.jl:A-B made L in MODULE`, `base_loops.jl`): those
+# whose text a block holds.
+looped = Set{Method}()
+let want = Dict{Tuple{String, Int, Int, String}, Set{String}}(), at = nothing, text = String[]
+    close() = at === nothing || push!(get!(Set{String}, want, at), rstrip(join(text, "\n")))
+    for f in PRELUDE, l in [readlines(f); "#@"]
+        if startswith(l, "#@")
+            close()
+            m = match(r"^#@ base/(\S+):(\d+)-(\d+) made \d+(?: in (\S+))?$", l)
+            at = m === nothing ? nothing : (String(m[1]), parse(Int, m[2]), parse(Int, m[3]), String(something(m[4], "")))
+            empty!(text)
+        else
+            push!(text, l)
+        end
+    end
+    close()
+    for ((file, a, b, path), ts) in want
+        k = 0
+        for x in made(file, a, b, base_module(path))
+            x.text in ts && (k += 1; union!(looped, x.methods))
+        end
+        k >= length(ts) || error("base/$file:$a-$b: $(length(ts) - k) blocks that the reference's loop doesn't make")
+    end
+end
+# The functions that the prelude declares without a method there (`function precision end`): one that none of its
+# methods follows has all of them unheld (#4424).
+declared = Set{String}()
+for f in PRELUDE, l in eachline(f)
+    m = match(r"^function (\S+) end\b", l)
+    m === nothing || push!(declared, m[1])
+end
+isempty(pins) && error("no pins under $(join(PRELUDE, ", "))")
 
 # Whether a method's text is in a pinned block: its file, relative to base/, and its line.
 function pinned(m::Method)
+    m in looped && return true
     f = string(m.file)
     any(p -> (f == p[1] || endswith(f, "/base/" * p[1])) && p[2] <= m.line <= p[3], pins)
 end
@@ -66,6 +102,19 @@ function walk(m::Module)
 end
 walk(Base)
 
+# Each type without parameters of which the prelude defines some constructors, and the others (#4424): a type's
+# value is named as it prints, and a program's own type of that name is its own callee (`own_callee`).
+ctors = Dict{DataType, Vector{Method}}()
+# Whether `m` is a constructor of `f` itself, not one of every type of a kind (`(::Type{T})(x) where {T<:Real}`).
+function own_ctor(m, f)
+    c = Base.unwrap_unionall(m.sig).parameters[1]
+    c isa TypeVar && return false
+    nameof(typeof(c)) === :TypeEq || return false
+    t = c.T
+    t isa TypeVar && return false
+    Base.unwrap_unionall(t).name === Base.unwrap_unionall(f).name
+end
+
 partial = String[]
 counts = Tuple{String, Int, Int}[]
 # Each partial function's names (as `partial` lists them, and bare where Base exports it, as Verne names an
@@ -82,7 +131,13 @@ for m in mods, n in names(m; all = true)
         push!(seen, f)
         tms = try collect(methods(f)) catch; Method[] end
         k = count(pinned, tms)
-        0 < k < length(tms) && error("$f: the prelude holds $k of its $(length(tms)) constructors, which the table can't name")
+        0 < k < length(tms) || continue
+        if f isa DataType && isempty(f.parameters)
+            ctors[f] = filter(m -> !pinned(m), tms)
+        elseif any(m -> pinned(m) && Base.unwrap_unionall(Base.unwrap_unionall(m.sig).parameters[1]) isa Type &&
+                        own_ctor(m, f), tms)
+            error("$f: the prelude holds $k of its $(length(tms)) constructors, which the table can't name")
+        end
         continue
     end
     f isa Function || continue
@@ -93,7 +148,7 @@ for m in mods, n in names(m; all = true)
     name = join([string.(fullname(home))..., string(nameof(f))], ".")
     ms = collect(methods(f))
     k = count(pinned, ms)
-    k == 0 && continue
+    k == 0 && (isempty(ms) || !(string(nameof(f)) in declared)) && continue
     push!(counts, (name, k, length(ms)))
     k < length(ms) || continue
     push!(partial, name)
@@ -103,6 +158,10 @@ for m in mods, n in names(m; all = true)
     aliases = unique([name, "Base." * string(nameof(f))])
     Base.isexported(Base, nameof(f)) && push!(aliases, string(nameof(f)))
     push!(unheld, (aliases, filter(m -> !pinned(m) && !agrees_held(m), ms)))
+end
+for (f, ms) in ctors
+    push!(partial, string(f))
+    push!(unheld, (unique([string(f), string(nameof(f))]), ms))
 end
 for (file, line, _, _) in agrees
     (file, line) in agreed || error("agrees: no unheld method at $file:$line")
@@ -135,7 +194,41 @@ function heads(@nospecialize(t))
     nameof(typeof(t)) === :TypeEq && return type_heads(t.T)
     t isa DataType || error("$t ($(typeof(t))): no type name")
     t.name === Type.body.name && return type_heads(t.parameters[1])
+    # A function's own type: Verne names it `typeof(max)`, or `typeof(Base.tail)`, of which a head is what stands after the
+    # last dot (`Unheld.head_of`).
+    if t <: Function && Base.issingletontype(t)
+        f = string(nameof(t.instance))
+        return ["typeof($f)", "$f)"]
+    end
+    string(t.name.name) in VERNE_TYPES || return String[]
     return [string(t.name.name)]
+end
+
+# The names of the types that Verne has (#4424): `types`' tables of declarations and type names, the names written in its
+# sources as bytes (the types of the values that `eval` makes itself), and the prelude's `struct`s and abstract types. No
+# value of Verne's has any other type of Base's, so a method that asks for one takes no call: without this, a program's
+# own `struct Count` would be taken for `Base.Iterators.Count`.
+const VERNE_TYPES = let names = Set(["Any", "Type", "Tuple", "Union", "Vararg"])
+    src = crate_path("types")
+    text = read(joinpath(ROOT, src, "src", "builtins.rt"), String)
+    table(n) = [parse(Int, x) for x in split(match(Regex("pub const $n: \\[u(?:8|32); [0-9A-Z_]+\\] = \\[([0-9, \n]*)\\]"), text)[1], ','; keepempty = false) if !isempty(strip(x))]
+    for (p, q) in (("NAMES", "NAME"), ("TYPENAME_NAMES", "TYPENAME"))
+        bytes = table(p)
+        for (a, k) in zip(table(q * "_STARTS"), table(q * "_LENS"))
+            push!(names, String(split(split(String(UInt8.(bytes[a+1:a+k])), '{')[1], '.')[end]))
+        end
+    end
+    for c in ("base", "types", "dispatch", "eval", "lower"), (d, _, fs) in walkdir(joinpath(ROOT, crate_path(c), "src")), f in fs
+        endswith(f, ".rt") || continue
+        for m in eachmatch(r"b\"(?:[A-Za-z]+\.)*([A-Za-z_]\w*)(?:\{[^\"]*)?\"", read(joinpath(d, f), String))
+            push!(names, m[1])
+        end
+    end
+    for f in PRELUDE, l in eachline(f)
+        m = match(r"\b(?:struct|abstract type|primitive type)\s+(\w+)", l)
+        m === nothing || push!(names, m[1])
+    end
+    names
 end
 
 # A `Type{X}` position's names (`heads`).
@@ -164,23 +257,38 @@ end
 # Each partial function's unheld methods: the cells of their positions after the callee's, a cell `nothing`
 # for `Any`. A method one of whose positions takes nothing is left out, since no call reaches it, and a
 # `Vararg` at the end of a signature stops the generator: the table holds a fixed number of arguments.
+const VARARG = 256
 fn_names = String[]
 fn_spans = Tuple{Int, Int}[]
 m_arity = Int[]
 m_cell = Int[]
 cells = Union{Nothing, Vector{String}}[]
 c_exact = Int[]
+rows = Dict{Any, Int}()
 for (aliases, ms) in sort(unheld; by = u -> codeunits(u[1][1]))
     first_m = length(m_arity)
+    seen_here = Set{Any}()
     for m in ms
-        ps = Base.unwrap_unionall(m.sig).parameters[2:end]
-        any(p -> p isa Core.TypeofVararg, ps) && error("$m: a Vararg signature, which the table can't hold")
+        ps = Any[Base.unwrap_unionall(m.sig).parameters[2:end]...]
+        # A `Vararg` at the end is no cell: its method's arity is VARARG and how many positions stand before it
+        # (#4424). One that takes none of a type is left out as the others are, but for the call without any.
+        va = !isempty(ps) && ps[end] isa Core.TypeofVararg
+        va && pop!(ps)
         hs = [heads(p) for p in ps]
         any(h -> h !== nothing && isempty(h), hs) && continue
-        push!(m_arity, length(hs))
-        push!(m_cell, length(cells))
-        append!(cells, hs)
-        append!(c_exact, [exact(p) ? 1 : 0 for p in ps])
+        length(hs) < VARARG || error("$m: too many arguments")
+        # Two methods whose cells are the same are one here, and rows of the same cells stand once.
+        row = Any[(h === nothing ? nothing : sort(h), exact(p) ? 1 : 0) for (h, p) in zip(hs, ps)]
+        arity = va ? VARARG + length(hs) : length(hs)
+        (arity, row) in seen_here && continue
+        push!(seen_here, (arity, row))
+        push!(m_arity, arity)
+        push!(m_cell, get!(rows, row) do
+            at = length(cells)
+            append!(cells, first.(row))
+            append!(c_exact, last.(row))
+            at
+        end)
     end
     for a in aliases
         push!(fn_names, a)
