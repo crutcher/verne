@@ -557,6 +557,11 @@ throw, but for types added. `Applying`: where `Applied` finds a type, `Core.appl
 `Tuple` of closed types at most add types to the store. `Changing`: what a stretch remembers holds on in a process with another heap and with more types. `Stretch`: each
 kind of statement that a stretch goes over, as one silent turn.
 
+## Exported lemmas (`lemmas/TypeOnce.antt`, #1006)
+
+`start-once`: the open store a process starts with is well formed and holds `Type` in one form, so types' `union_all-gwf` and
+`strip-gwf` apply from the first `where` on. `once_from-at` reads it off one pass over the store's nodes.
+
 ## Exported lemmas (`lemmas/Stands.antt`, `lemmas/Written.antt`, #2907)
 
 What it takes for a changed body to be right (RFC 10, RFC 15), and one call written in place that is. Nothing in the

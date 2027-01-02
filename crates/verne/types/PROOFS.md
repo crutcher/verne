@@ -210,6 +210,14 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gspecific-gwf-rebuild` | Every rebuild (opening, abstracting) keeps the open store well formed and gives a handle of it, at any fuel, where the handle it opens with is in the store (#646) | proved: `rebuild-gwf` | |
 | `types.gspecific-gwf-open_body` | Opening a body with a handle of a well-formed open store keeps it well formed (#646) | proved: `open_body-gwf` | |
 | `types.gspecific-gwf-union_all` | `union_all` of handles of a well-formed open store keeps it well formed and gives a handle of it (#646) | proved: `union_all-gwf` | |
+| `types.gstore-type-once` | `Type` and `Type{T} where T` are one type (#1006): where no node of a well-formed open store spells `Type` out as a binder (`TypeOnce`), none does after a `where` (`union_all`), since `gstore::binder` gives such a binder `Type`'s closed handle. `gsettle`'s two makers use `binder` as well; no theorem carries the fact through a whole `norm_g` or `subst_g` | proved: `union_all-gwf` | `types.gspecific-gwf-rebuild` |
+| `types.gstore-type-once-rebuild` | the same after a rebuild, such as putting a type in for a binder's variable (#1006) | proved: `rebuild-gwf` | |
+| `types.gstore-type-once-strip` | the same after `gunion`'s `strip`, a type taken out from under a binder (#1006) | proved: `strip-gwf` | |
+| `types.gstore-type-once-checked` | `union_all` gives `Type`'s handle for `Type{T} where T`, and another one with another name or a bound (#1006) | checked: `a_where_that_spells_type_is_type` | |
+| `types.gstore-bvar0_at` | `bvar0_at` says whether a handle is the innermost binder's variable, as `sg.bvar0_at` | proved: `bvar0_at` | |
+| `types.gstore-type_body` | `type_body` says whether a body is `Type{T}` of the innermost binder's variable, as `sg.type_body` | proved: `type_body` | |
+| `types.gstore-binder` | `binder` is the node of a `where`, `Type`'s closed handle for `Type{T} where T`, as `sg.binder` (#1006) | proved: `binder` | |
+| `types.order-param_ua` | `param_ua` says whether a parameter is `Type`, the one `UnionAll` among the closed types, as `so.param_ua` (#1006) | proved: `param_ua` | |
 | `types.gspecific-base-find` | In a distinct store that extends `st0`, a node of `st0` is found where `st0` holds it (#646, option (a) layer 3l) | proved: `find-ext` | |
 | `types.gspecific-base-params` | Two distinct extensions of a store that holds every declared parameter's `Nominal` node (`NominalsIn`) and is above every `Ty` parameter (`TysBelow`) read each declaration's parameters alike (`ParamsRel`), through a correspondence that is the identity on it (#646) | proved: `params-rel-of` | |
 | `types.gspecific-into-intern` | Interning matching nodes in both closed copies keeps a correspondence into a bigger store (`Into`: interned copies, every handle of the smaller related), extended by the two handles (#646, option (a) item 3, layer 3m) | proved: `into-intern` | |
