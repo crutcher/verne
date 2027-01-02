@@ -1,0 +1,455 @@
+-- **Where a program's functions stand changes nothing in what it does**, a whole run of the machine (#4566). `Lemmas.PlacesApart` and
+-- `Lemmas.PlacesBodies` have it for one statement; here it is for one turn of the drivers and for the run to its end, through any binding.
+--
+-- `state_apart` takes the places out of a state: those in the errors that its activations are handling. `placed-run`: the program whose
+-- functions have no place (`blank`) ends as the program itself does: the same value, the same error but for the places of its
+-- candidates, the same machine but for those of the errors being handled, and the binding told the same.
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, suc, zero, ℕ
+from Rattle.base.specs use Exception, Value, ok, refused, stack_overflow, thrown, unsupported
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.EvalIr as ev
+from Rattle.eval.specs.EvalIr use
+  Answers, Asked, Dest, Handler, Machine, Moved, Pending, Raised, Result, SControl, State, Suspended, after_m, answered, before, body_at, catch_in, catchable, code_at,
+  cost, deliver, failure, finished, flown, going, handlers, handling, heap_end, moved, out_of_fuel, plain, quiet_m, raise, resumed, returned_to, s_ask, s_call, s_go,
+  s_run_with, s_step, serve, stale, stmt_at, stopped, suspend, told_m, top, trace_m, turn, under, unwind, waiting, weight, with_frame
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Lemmas.PlacesApart use
+  alike-s_step, apart, apart-twice, blind-deliver, blind-replied, blot, blot-twice, catchable-apart, excs-twice, faded, frame-twice, frame_apart, raised_apart,
+  step_apart
+from Rattle.eval.specs.Lemmas.PlacesBodies use blank, near-s_step, pale, unplaced
+from Rattle.eval.specs.Lemmas.Trace use Blind
+from Rattle.eval.specs.Monad use MS, Step
+from Rattle.eval.specs.Process use Cell, Event
+from Rattle.facts.specs.Lemmas.Lists use get_elem?-map
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.xir.specs use XStmt
+from native.Bool use ltb
+from native.List use get_elem?, length, length-map, map-take, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, map as opt_map
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Places taken out of a state, a turn's end and a run's end
+
+abbrev pub susp_apart : Suspended → Suspended
+susp_apart c = record {
+  code = Suspended.code c;
+  pc = Suspended.pc c;
+  fuel = Suspended.fuel c;
+  frame = frame_apart (Suspended.frame c);
+  dest = Suspended.dest c;
+}
+
+abbrev pub state_apart : State → State
+state_apart s = record {
+  code = State.code s;
+  pc = State.pc s;
+  fuel = State.fuel s;
+  m = blot (State.m s);
+  callers = map susp_apart (State.callers s);
+  pending = State.pending s;
+}
+
+abbrev pub result_apart : Result → Result
+result_apart (finished (thrown y)) = finished (thrown (apart y))
+result_apart (finished (ok v)) = finished (ok v)
+result_apart out_of_fuel = out_of_fuel
+
+abbrev pub moved_apart : Moved → Moved
+moved_apart (going s) = going (state_apart s)
+moved_apart (stopped r m) = stopped (result_apart r) (blot m)
+
+-- A run's end: the result, the machine, and the binding's state.
+abbrev pub end_apart : {S : Type 0} → Result × (Machine × S) → Result × (Machine × S)
+end_apart r = (result_apart r.0, (blot r.1.0, r.1.1))
+
+abbrev pub turn_apart : {S : Type 0} → Moved × S → Moved × S
+turn_apart r = (moved_apart r.0, r.1)
+
+both_same : {A B : Type 0} {a a' : A} {b b' : B} → a ≡ a' → b ≡ b' → ◌≡◌ {A = A × B} (a, b) (a', b')
+both_same p q = rw (p, q) refl
+
+susp-twice : (c : Suspended) → susp_apart (susp_apart c) ≡ susp_apart c
+susp-twice c = ap (λ f. record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c; frame = f; dest = Suspended.dest c })
+  (frame-twice (Suspended.frame c))
+
+susps-twice : (cs : List Suspended) → map susp_apart (map susp_apart cs) ≡ map susp_apart cs
+susps-twice [] = refl
+susps-twice (c ∷ cs) = ap (λ p. p.0 ∷ p.1) (both_same (susp-twice c) (susps-twice cs))
+
+-- ---- An exception on its way: who catches it, and what is left when nobody does
+
+excs-added : (rs : List Raised) (r : Raised) → map raised_apart (map raised_apart rs ++ (raised_apart r ∷ [])) ≡ map raised_apart (rs ++ (r ∷ []))
+excs-added [] r = excs-twice (r ∷ [])
+excs-added (q ∷ rs) r = ap (λ p. p.0 ∷ p.1) (both_same (ap (λ y. record { exc = y; site = Raised.site q; callees = Raised.callees q }) (apart-twice (Raised.exc q))) (excs-added rs r))
+
+handled : (h : Handler) (y : Exception) (j : ℕ) (m : Machine) → blot (handling h (apart y) j (blot m)) ≡ blot (handling h y j m)
+handled h y j m = rw (excs-added (ev.excs m) (record { exc = y; site = j; callees = Machine.flight m })) refl
+
+abbrev caught : Exception → ℕ → Machine → Bool → Option Handler → Step ℕ × Machine
+caught y j m c o = cond c
+  (elim o [
+    | none ↦ (stop y, flown j m)
+    | some h ↦ cond (stale h m) (stop (refused 1565), flown j m) (done (Handler.target h), handling h y j m)
+  ])
+  (stop y, flown j m)
+
+flown-apart : (j : ℕ) (m : Machine) → blot (flown j (blot m)) ≡ blot (flown j m)
+flown-apart j m = blot-twice (flown j m)
+
+kept-apart : (y : Exception) (j : ℕ) (m : Machine) (s : Bool) (h : Handler)
+  → faded (cond s (stop (refused 1565), flown j (blot m)) (done (Handler.target h), handling h (apart y) j (blot m)))
+    ≡ faded (cond s (stop (refused 1565), flown j m) (done (Handler.target h), handling h y j m))
+kept-apart y j m true h = ap (λ u. (stop (refused 1565), u)) (flown-apart j m)
+kept-apart y j m false h = ap (λ u. (done (Handler.target h), u)) (handled h y j m)
+
+caught-apart : (y : Exception) (j : ℕ) (m : Machine) (c : Bool) (o : Option Handler) → faded (caught (apart y) j (blot m) c o) ≡ faded (caught y j m c o)
+unfolding stale
+caught-apart y j m false o = ap (λ p. (stop p.0, p.1)) (both_same (apart-twice y) (flown-apart j m))
+caught-apart y j m true none = ap (λ p. (stop p.0, p.1)) (both_same (apart-twice y) (flown-apart j m))
+caught-apart y j m true (some h) = kept-apart y j m (stale h m) h
+
+catch-apart : (y : Exception) (j : ℕ) (m : Machine) → faded (catch_in (apart y) j (blot m)) ≡ faded (catch_in y j m)
+catch-apart y j m = ap (λ c. faded (caught (apart y) j (blot m) c (top (handlers m)))) (catchable-apart y) ∙ caught-apart y j m (catchable y) (top (handlers m))
+
+-- What a caller makes of an exception that reached it, by what its handlers did.
+abbrev asked : Suspended → Step ℕ × Machine → Moved
+asked c r = elim r.0 [
+  | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = r.1; callers = []; pending = none })
+  | stop z ↦ stopped (finished (thrown z)) r.1
+]
+
+asked-apart : (c : Suspended) (r : Step ℕ × Machine) → moved_apart (asked c (faded r)) ≡ moved_apart (asked c r)
+asked-apart c (done l, m) = ap (λ u. going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = u; callers = []; pending = none })) (blot-twice m)
+asked-apart c (stop z, m) = ap (λ p. stopped (finished (thrown p.0)) p.1) (both_same (apart-twice z) (blot-twice m))
+
+under-apart : (c : Suspended) (x : Moved) → moved_apart (under (susp_apart c) (moved_apart x)) ≡ moved_apart (under c x)
+under-apart c (going s) =
+  ap (λ p. going (record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = p.0; callers = p.1; pending = State.pending s }))
+    (both_same (blot-twice (State.m s)) (susps-twice (c ∷ State.callers s)))
+under-apart c (stopped (finished (thrown y)) m) =
+  let j = before (Suspended.pc c) in
+  sym (asked-apart c (catch_in (apart y) j (blot (resumed c m)))) ∙ ap (λ r. moved_apart (asked c r)) (catch-apart y j (resumed c m))
+    ∙ asked-apart c (catch_in y j (resumed c m))
+under-apart c (stopped (finished (ok v)) m) = ap (λ u. stopped (finished (ok v)) u) (blot-twice m)
+under-apart c (stopped out_of_fuel m) = ap (λ u. stopped out_of_fuel u) (blot-twice m)
+
+unwind-apart : (y : Exception) (cs : List Suspended) (m : Machine) → moved_apart (unwind (apart y) (map susp_apart cs) (blot m)) ≡ moved_apart (unwind y cs m)
+unwind-apart y [] m = ap (λ p. stopped (finished (thrown p.0)) p.1) (both_same (apart-twice y) (blot-twice m))
+unwind-apart y (c ∷ cs) m =
+  sym (under-apart (susp_apart c) (unwind (apart y) (map susp_apart cs) (blot m)))
+    ∙ ap (λ p. moved_apart (under p.0 p.1)) (both_same (susp-twice c) (unwind-apart y cs m))
+    ∙ under-apart c (unwind y cs m)
+
+abbrev raised : ℕ → ℕ → List Suspended → Step ℕ × Machine → Moved
+raised k f cs r = elim r.0 [
+  | done l ↦ going (record { code = k; pc = l; fuel = f; m = r.1; callers = cs; pending = none })
+  | stop z ↦ unwind z cs r.1
+]
+
+raised-apart : (k f : ℕ) (cs : List Suspended) (r : Step ℕ × Machine) → moved_apart (raised k f (map susp_apart cs) (faded r)) ≡ moved_apart (raised k f cs r)
+raised-apart k f cs (done l, m) =
+  ap (λ p. going (record { code = k; pc = l; fuel = f; m = p.0; callers = p.1; pending = none })) (both_same (blot-twice m) (susps-twice cs))
+raised-apart k f cs (stop z, m) = unwind-apart z cs m
+
+raise-apart : (k j f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine)
+  → moved_apart (raise k j f (map susp_apart cs) (apart y) (blot m)) ≡ moved_apart (raise k j f cs y m)
+raise-apart k j f cs y m =
+  sym (raised-apart k f (map susp_apart cs) (catch_in (apart y) j (blot m)))
+    ∙ ap (λ p. moved_apart (raised k f p.0 p.1)) (both_same (susps-twice cs) (catch-apart y j m))
+    ∙ raised-apart k f cs (catch_in y j m)
+
+-- The same with the exception as it is.
+raise-blot : (k j f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine)
+  → moved_apart (raise k j f (map susp_apart cs) y (blot m)) ≡ moved_apart (raise k j f cs y m)
+raise-blot k j f cs y m =
+  sym (raise-apart k j f (map susp_apart cs) y (blot m))
+    ∙ ap (λ p. moved_apart (raise k j f p.0 (apart y) p.1)) (both_same (susps-twice cs) (blot-twice m))
+    ∙ raise-apart k j f cs y m
+
+-- ---- A statement's end: on, a call, a return
+
+abbrev landed : Suspended → List Suspended → Step ev.Control × Machine → Moved
+landed c cs r = elim r.0 [
+  | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c; m = r.1; callers = cs; pending = none })
+  | stop y ↦ raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) cs y r.1
+]
+
+landed-apart : (c : Suspended) (cs : List Suspended) (r : Step ev.Control × Machine)
+  → moved_apart (landed c (map susp_apart cs) (r.0, blot r.1)) ≡ moved_apart (landed c cs r)
+landed-apart c cs (done k, m) =
+  ap (λ p. going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c; m = p.0; callers = p.1; pending = none }))
+    (both_same (blot-twice m) (susps-twice cs))
+landed-apart c cs (stop y, m) = raise-blot (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) cs y m
+
+returned-apart : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine)
+  → moved_apart (returned_to (susp_apart c) (map susp_apart cs) v (blot m)) ≡ moved_apart (returned_to c cs v m)
+returned-apart c cs v m =
+  ap (λ r. moved_apart (landed c (map susp_apart cs) r)) (blind-deliver (Suspended.dest c) v (resumed c m)) ∙ landed-apart c cs (deliver (Suspended.dest c) v (resumed c m))
+
+susps-added : (cs : List Suspended) (c : Suspended) → map susp_apart (map susp_apart cs ++ (susp_apart c ∷ [])) ≡ map susp_apart (cs ++ (c ∷ []))
+susps-added [] c = susps-twice (c ∷ [])
+susps-added (d ∷ cs) c = ap (λ p. p.0 ∷ p.1) (both_same (susp-twice d) (susps-added cs c))
+
+abbrev back_to : List Suspended → Value → Machine → ℕ → Option Suspended → Moved
+back_to cs v m n o = elim o [ | none ↦ stopped (finished (ok v)) m | some c ↦ returned_to c (take (n - 1) cs) v m ]
+
+back-apart : (cs : List Suspended) (v : Value) (m : Machine) (n : ℕ) (o : Option Suspended)
+  → moved_apart (back_to (map susp_apart cs) v (blot m) n (opt_map susp_apart o)) ≡ moved_apart (back_to cs v m n o)
+back-apart cs v m n none = ap (λ u. stopped (finished (ok v)) u) (blot-twice m)
+back-apart cs v m n (some c) =
+  ap (λ l. moved_apart (returned_to (susp_apart c) l v (blot m))) (sym (map-take susp_apart (n - 1) cs)) ∙ returned-apart c (take (n - 1) cs) v m
+
+abbrev into : ℕ → ℕ → ℕ → List Suspended → ℕ → ev.Frame → Dest → Machine → Option Code → Bool → Moved
+into k i f cs b fr dst m o fits = elim o [
+  | none ↦ raise k i f cs unsupported m
+  | some c2 ↦ cond fits
+      (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
+      (raise k i f cs stack_overflow m)
+]
+
+into-apart : (k i f : ℕ) (cs : List Suspended) (b : ℕ) (fr : ev.Frame) (dst : Dest) (m : Machine) (o : Option Code) (fits : Bool)
+  → moved_apart (into k i f (map susp_apart cs) b fr dst (blot m) o fits) ≡ moved_apart (into k i f cs b fr dst m o fits)
+into-apart k i f cs b fr dst m none fits = raise-blot k i f cs unsupported m
+into-apart k i f cs b fr dst m (some c2) true =
+  ap (λ l. going (record { code = b; pc = 1; fuel = f; m = blot (with_frame fr m); callers = l; pending = none })) (susps-added cs (suspend k i f m dst))
+into-apart k i f cs b fr dst m (some c2) false = raise-blot k i f cs stack_overflow m
+
+on-apart : (k i f : ℕ) (cs : List Suspended) (m : Machine) (p : Option Pending)
+  → moved_apart (going (record { code = k; pc = i; fuel = f; m = blot m; callers = map susp_apart cs; pending = p }))
+    ≡ moved_apart (going (record { code = k; pc = i; fuel = f; m = m; callers = cs; pending = p }))
+on-apart k i f cs m p = ap (λ q. going (record { code = k; pc = i; fuel = f; m = q.0; callers = q.1; pending = p })) (both_same (blot-twice m) (susps-twice cs))
+
+moved-apart : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (sc : SControl) (m : Machine)
+  → moved_apart (moved lim ci bs k i f (map susp_apart cs) sc (blot m)) ≡ moved_apart (moved lim ci bs k i f cs sc m)
+moved-apart lim ci bs k i f cs (plain ev.next) m = on-apart k (suc i) f cs m none
+moved-apart lim ci bs k i f cs (plain (ev.jump l)) m = on-apart k l f cs m none
+moved-apart lim ci bs k i f cs (plain (ev.returned v)) m =
+  ap (λ n. moved_apart (back_to (map susp_apart cs) v (blot m) n (get_elem? (map susp_apart cs) (n - 1)))) (length-map cs susp_apart)
+    ∙ ap (λ o. moved_apart (back_to (map susp_apart cs) v (blot m) (length cs) o)) (get_elem?-map susp_apart cs (length cs - 1))
+    ∙ back-apart cs v m (length cs) (get_elem? cs (length cs - 1))
+moved-apart lim ci bs k i f cs (s_call b fr dst) m =
+  ap (λ n. moved_apart (into k i f (map susp_apart cs) b fr dst (blot m) (body_at bs b) (ltb n lim))) (length-map cs susp_apart)
+    ∙ into-apart k i f cs b fr dst m (body_at bs b) (ltb (length cs) lim)
+moved-apart lim ci bs k i f cs (s_ask q dst) m = on-apart k (suc i) f cs m (some (record { request = q; dest = dst }))
+
+-- Of the bodies, a statement's end asks only whether there is one.
+into-blank : (k i f : ℕ) (cs : List Suspended) (b : ℕ) (fr : ev.Frame) (dst : Dest) (m : Machine) (o : Option Code) (fits : Bool)
+  → into k i f cs b fr dst m (opt_map unplaced o) fits ≡ into k i f cs b fr dst m o fits
+into-blank k i f cs b fr dst m none fits = refl
+into-blank k i f cs b fr dst m (some c) fits = refl
+
+moved-blank : (lim : ℕ) (ci ci' : Code) (bs : List Code) (k i f : ℕ) (cs : List Suspended) (sc : SControl) (m : Machine)
+  → moved lim ci' (some (blank bs)) k i f cs sc m ≡ moved lim ci (some bs) k i f cs sc m
+moved-blank lim ci ci' bs k i f cs (plain ev.next) m = refl
+moved-blank lim ci ci' bs k i f cs (plain (ev.jump l)) m = refl
+moved-blank lim ci ci' bs k i f cs (plain (ev.returned v)) m = refl
+moved-blank lim ci ci' bs k i f cs (s_call zero fr dst) m = refl
+moved-blank lim ci ci' bs k i f cs (s_call (suc b) fr dst) m =
+  ap (λ o. into k i f cs (suc b) fr dst m o (ltb (length cs) lim)) (get_elem?-map unplaced bs b) ∙ into-blank k i f cs (suc b) fr dst m (get_elem? bs b) (ltb (length cs) lim)
+moved-blank lim ci ci' bs k i f cs (s_ask q dst) m = refl
+
+-- ---- One turn of the drivers, through a binding
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) where
+  abbrev faint : {A : Type 0} → Step A × (Machine × S) → Step A × (Machine × S)
+  faint r = (step_apart r.0, (blot r.1.0, r.1.1))
+
+  -- What `told_m` makes of an action's end, from the events `t` before it and the binding's state `s`.
+  abbrev told_of : {A : Type 0} → List Event → S → Step A × Machine → Step A × (Machine × S)
+  told_of t s r = (elim (failure (bd.tell_all fa.1 s (trace_m r.1)).0) [ | none ↦ r.0 | some y ↦ stop y ],
+    (after_m t r.1, (bd.tell_all fa.1 s (trace_m r.1)).1))
+
+  failed-apart : {A : Type 0} (o : Option Exception) (a : Step A)
+    → step_apart (elim o [ | none ↦ step_apart a | some y ↦ stop y ]) ≡ step_apart (elim o [ | none ↦ a | some y ↦ stop y ])
+  failed-apart none (done a) = refl
+  failed-apart none (stop y) = ap (λ z. stop z) (apart-twice y)
+  failed-apart (some y) a = refl
+
+  told-apart : {A : Type 0} (t : List Event) (s : S) (r : Step A × Machine) → faint (told_of t s (faded r)) ≡ faint (told_of t s r)
+  told-apart t s r =
+    ap (λ p. (p.0, (p.1, (bd.tell_all fa.1 s (trace_m r.1)).1)))
+      (both_same (failed-apart (failure (bd.tell_all fa.1 s (trace_m r.1)).0) r.0) (blot-twice (after_m t r.1)))
+
+  told-two : {A : Type 0} (m m' : Machine) (s : S) (k k' : MS Machine A) → blot m' ≡ blot m → faded (k' (quiet_m m')) ≡ faded (k (quiet_m m))
+    → faint (told_m fa k' (m', s)) ≡ faint (told_m fa k (m, s))
+  unfolding told_m
+  told-two m m' s k k' e h =
+    sym (told-apart (trace_m m') s (k' (quiet_m m')))
+      ∙ ap (λ p. faint (told_of (trace_m p.0) s p.1)) (both_same e h)
+      ∙ told-apart (trace_m m) s (k (quiet_m m))
+
+  -- What a turn makes of what its statement did.
+  abbrev ended : Code → Option (List Code) → ℕ → ℕ → ℕ → List Suspended → Step SControl × (Machine × S) → Moved × S
+  ended ci bs k i f cs r = (elim r.0 [ | done sc ↦ moved lim ci bs k i f cs sc r.1.0 | stop y ↦ raise k i f cs y r.1.0 ], r.1.1)
+
+  ended-apart : (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (r : Step SControl × (Machine × S))
+    → turn_apart (ended ci bs k i f (map susp_apart cs) (faint r)) ≡ turn_apart (ended ci bs k i f cs r)
+  ended-apart ci bs k i f cs (done sc, r) = ap (λ x. (x, r.1)) (moved-apart lim ci bs k i f cs sc r.0)
+  ended-apart ci bs k i f cs (stop y, r) = ap (λ x. (x, r.1)) (raise-apart k i f cs y r.0)
+
+  ended-blank : (ci ci' : Code) (bs : List Code) (k i f : ℕ) (cs : List Suspended) (r : Step SControl × (Machine × S))
+    → ended ci' (some (blank bs)) k i f cs r ≡ ended ci (some bs) k i f cs r
+  ended-blank ci ci' bs k i f cs (done sc, r) = ap (λ x. (x, r.1)) (moved-blank lim ci ci' bs k i f cs sc r.0)
+  ended-blank ci ci' bs k i f cs (stop y, r) = refl
+
+  abbrev stmt_turn : Code → Option (List Code) → ℕ → ℕ → ℕ → List Suspended → Machine → S → Code → Option XStmt → Moved × S
+  stmt_turn ci bs k i f cs m s c o = elim o [
+    | none ↦ (raise k i f cs unsupported m, s)
+    | some x ↦ ended ci bs k i f cs (told_m fa (s_step bs c i x) (m, s))
+  ]
+
+  abbrev code_turn : Code → Option (List Code) → ℕ → ℕ → ℕ → List Suspended → Machine → S → Option Code → Moved × S
+  code_turn ci bs k i f cs m s o = elim o [
+    | none ↦ (raise k i f cs unsupported m, s)
+    | some c ↦ stmt_turn ci bs k i f cs m s c (stmt_at c i)
+  ]
+
+  stmt-apart : (ci : Code) (bs : List Code) (k i f : ℕ) (cs : List Suspended) (m : Machine) (s : S) (c : Code) (o : Option XStmt)
+    → turn_apart (stmt_turn (unplaced ci) (some (blank bs)) k i f (map susp_apart cs) (blot m) s (unplaced c) o) ≡ turn_apart (stmt_turn ci (some bs) k i f cs m s c o)
+  unfolding pale
+  stmt-apart ci bs k i f cs m s c none = ap (λ x. (x, s)) (raise-blot k i f cs unsupported m)
+  stmt-apart ci bs k i f cs m s c (some x) =
+    let new = told_m fa (s_step (some (blank bs)) (unplaced c) i x) (blot m, s) in
+    let old = told_m fa (s_step (some bs) c i x) (m, s) in
+    let one : faded (s_step (some (blank bs)) (unplaced c) i x (quiet_m (blot m))) ≡ faded (s_step (some bs) c i x (quiet_m m)) =
+      ap (λ r. (r.0, blot r.1)) (near-s_step bs c i x (quiet_m (blot m))) ∙ alike-s_step (some bs) c i x (quiet_m (blot m)) (quiet_m m) (blot-twice (quiet_m m)) in
+    ap (λ z. turn_apart z) (ended-blank ci (unplaced ci) bs k i f (map susp_apart cs) new)
+      ∙ sym (ended-apart ci (some bs) k i f (map susp_apart cs) new)
+      ∙ ap (λ p. turn_apart (ended ci (some bs) k i f p.0 p.1))
+          (both_same (susps-twice cs) (told-two m (blot m) s (s_step (some bs) c i x) (s_step (some (blank bs)) (unplaced c) i x) (blot-twice m) one))
+      ∙ ended-apart ci (some bs) k i f cs old
+
+  code-apart : (ci : Code) (bs : List Code) (k i f : ℕ) (cs : List Suspended) (m : Machine) (s : S) (o : Option Code)
+    → turn_apart (code_turn (unplaced ci) (some (blank bs)) k i f (map susp_apart cs) (blot m) s (opt_map unplaced o)) ≡ turn_apart (code_turn ci (some bs) k i f cs m s o)
+  code-apart ci bs k i f cs m s none = ap (λ x. (x, s)) (raise-blot k i f cs unsupported m)
+  code-apart ci bs k i f cs m s (some c) = stmt-apart ci bs k i f cs m s c (stmt_at c i)
+
+  code_at-blank : (ci : Code) (bs : List Code) (k : ℕ) → code_at (unplaced ci) (some (blank bs)) k ≡ opt_map unplaced (code_at ci (some bs) k)
+  code_at-blank ci bs zero = refl
+  code_at-blank ci bs (suc j) = get_elem?-map unplaced bs j
+
+  -- A request served: the reply is the binding's, which sees no place.
+  abbrev spots : Machine × S → Machine × S
+  spots ms = (blot ms.0, ms.1)
+
+  blind-answered : (q : Asked) (dst : Dest) → Blind spots (answered fa q dst)
+  blind-answered (ev.ask_new c) dst ms =
+    elim (ltb (heap_end ms.0) (2 ^ 32))
+        as (λ o. ltb (heap_end ms.0) (2 ^ 32) ≡ o → answered fa (ev.ask_new c) dst (spots ms) ≡ ((answered fa (ev.ask_new c) dst ms).0, spots (answered fa (ev.ask_new c) dst ms).1)) [
+      | true ↦ λ e. rw e (ap (λ x. (x.0, (x.1, (fa.0 ms.1 (fx.alloc (ev.alloc_of c))).1))) (blind-grant c dst (fa.0 ms.1 (fx.alloc (ev.alloc_of c))).0 ms.0))
+      | false ↦ λ e. rw e refl
+    ] refl
+    where
+      blind-grant : (c : Cell) (dst : Dest) (r : fx.Reply) → Blind blot (ev.grant c dst r)
+      blind-grant c dst r m = grind λ (v : Value) (u : Machine). blind-deliver dst v u
+  blind-answered (ev.ask_call q) dst ms =
+    ap (λ r. (r.0, (r.1, (fa.0 ms.1 (fx.call q)).1)))
+      (blind-replied dst (ev.took q (fa.0 ms.1 (fx.call q)).0 ms.0).0 (ev.took q (fa.0 ms.1 (fx.call q)).0 ms.0).1)
+  blind-answered (ev.ask_world v) dst ms = ap (λ r. (r.0, (r.1, (fa.0 ms.1 (fx.world v)).1))) (blind-replied dst (fx.world_outcome (fa.0 ms.1 (fx.world v)).0) ms.0)
+  blind-answered (ev.ask_resolve l dn) dst ms =
+    ap (λ r. (r.0, (r.1, (fa.0 ms.1 (fx.resolve l)).1))) (blind-replied dst (fx.resolved (heap_end ms.0) l dn (fa.0 ms.1 (fx.resolve l)).0) ms.0)
+  blind-answered (ev.ask_address sg c o) dst ms =
+    ap (λ r. (r.0, (r.1, (fa.0 ms.1 (fx.address c)).1))) (blind-replied dst (fx.addressed sg o (fa.0 ms.1 (fx.address c)).0) ms.0)
+
+  abbrev served : ℕ → ℕ → ℕ → List Suspended → Step ev.Control × (Machine × S) → Moved × S
+  served k i f cs r = elim r.0 [
+    | done c ↦ (going (record { code = k; pc = i; fuel = f; m = r.1.0; callers = cs; pending = none }), r.1.1)
+    | stop y ↦ (raise k (before i) f cs y r.1.0, r.1.1)
+  ]
+
+  served-apart : (k i f : ℕ) (cs : List Suspended) (r : Step ev.Control × (Machine × S))
+    → turn_apart (served k i f (map susp_apart cs) (r.0, spots r.1)) ≡ turn_apart (served k i f cs r)
+  served-apart k i f cs (done c, r) = ap (λ x. (x, r.1)) (on-apart k i f cs r.0 none)
+  served-apart k i f cs (stop y, r) = ap (λ x. (x, r.1)) (raise-blot k (before i) f cs y r.0)
+
+  abbrev fuel_turn : Code → Option (List Code) → State → S → ℕ → Moved × S
+  fuel_turn ci bs st s n = elim n [
+    | zero ↦ (stopped out_of_fuel (State.m st), s)
+    | suc f ↦ code_turn ci bs (State.code st) (State.pc st) f (State.callers st) (State.m st) s (code_at ci bs (State.code st))
+  ]
+
+  fuel-apart : (ci : Code) (bs : List Code) (st : State) (s : S) (n : ℕ)
+    → turn_apart (fuel_turn (unplaced ci) (some (blank bs)) (state_apart st) s n) ≡ turn_apart (fuel_turn ci (some bs) st s n)
+  fuel-apart ci bs st s zero = ap (λ u. (stopped out_of_fuel u, s)) (blot-twice (State.m st))
+  fuel-apart ci bs st s (suc f) =
+    ap (λ o. turn_apart (code_turn (unplaced ci) (some (blank bs)) (State.code st) (State.pc st) f (map susp_apart (State.callers st)) (blot (State.m st)) s o))
+      (code_at-blank ci bs (State.code st))
+      ∙ code-apart ci bs (State.code st) (State.pc st) f (State.callers st) (State.m st) s (code_at ci (some bs) (State.code st))
+
+  abbrev pending_turn : Code → Option (List Code) → State → S → Option Pending → Moved × S
+  pending_turn ci bs st s o = elim o [ | some p ↦ serve fa p st s | none ↦ fuel_turn ci bs st s (State.fuel st) ]
+
+  pending-apart : (ci : Code) (bs : List Code) (st : State) (s : S) (o : Option Pending)
+    → turn_apart (pending_turn (unplaced ci) (some (blank bs)) (state_apart st) s o) ≡ turn_apart (pending_turn ci (some bs) st s o)
+  pending-apart ci bs st s none = fuel-apart ci bs st s (State.fuel st)
+  pending-apart ci bs st s (some p) =
+    ap (λ r. turn_apart (served (State.code st) (State.pc st) (State.fuel st) (map susp_apart (State.callers st)) r))
+      (blind-answered (Pending.request p) (Pending.dest p) (State.m st, s))
+      ∙ served-apart (State.code st) (State.pc st) (State.fuel st) (State.callers st) (answered fa (Pending.request p) (Pending.dest p) (State.m st, s))
+
+  -- **One turn keeps it**: from states that are the same but for places, the program without places does what the program does.
+  pub turn-apart : (ci : Code) (bs : List Code) (st : State) (s : S)
+    → turn_apart (turn fa lim (unplaced ci) (some (blank bs)) (state_apart st) s) ≡ turn_apart (turn fa lim ci (some bs) st s)
+  turn-apart ci bs st s = pending-apart ci bs st s (State.pending st)
+
+  -- ---- The run to its end
+
+  unplaced-twice : (bs : List Code) → blank (blank bs) ≡ blank bs
+  unplaced-twice [] = refl
+  unplaced-twice (c ∷ bs) = ap (λ l. unplaced c ∷ l) (unplaced-twice bs)
+
+  -- A turn from two states that are the same but for places.
+  pub turn-two : (ci : Code) (bs : List Code) (st st' : State) (s : S) → state_apart st' ≡ state_apart st
+    → turn_apart (turn fa lim (unplaced ci) (some (blank bs)) st' s) ≡ turn_apart (turn fa lim ci (some bs) st s)
+  turn-two ci bs st st' s e =
+    sym (turn-apart (unplaced ci) (blank bs) st' s)
+      ∙ ap (λ p. turn_apart (turn fa lim (unplaced ci) (some p.0) p.1 s)) (both_same (unplaced-twice bs) e)
+      ∙ turn-apart ci bs st s
+
+  waiting-apart : (j : ℕ) (cs : List Suspended) → waiting lim j (map susp_apart cs) ≡ waiting lim j cs
+  unfolding waiting
+  waiting-apart j [] = refl
+  waiting-apart j (c ∷ cs) = ap (λ n. cost (Suspended.fuel c) (lim - j) + n) (waiting-apart (suc j) cs)
+
+  weight-apart : (st : State) → weight lim (state_apart st) ≡ weight lim st
+  unfolding weight
+  weight-apart st =
+    ap (λ p. cost (State.fuel st) (lim - p.0) + p.1 + ev.pend (State.pending st))
+      (both_same (length-map (State.callers st) susp_apart) (waiting-apart 0 (State.callers st)))
+
+  abbrev on_from : ℕ → Code → Option (List Code) → Moved × S → Result × (Machine × S)
+  on_from n ci bs x = elim x.0 [ | going u ↦ s_go fa n lim ci bs u x.1 | stopped r m ↦ (r, (m, x.1)) ]
+
+  state_or : State → Moved → State
+  state_or d (going u) = u
+  state_or d (stopped r m) = d
+
+  end_or : Result × Machine → Moved → Result × Machine
+  end_or d (going u) = d
+  end_or d (stopped r m) = (r, m)
+
+  on-two : (n : ℕ) (ci : Code) (bs : List Code) (x x' : Moved × S) → turn_apart x' ≡ turn_apart x
+    → ((st st' : State) (s : S) → state_apart st' ≡ state_apart st → end_apart (s_go fa n lim (unplaced ci) (some (blank bs)) st' s) ≡ end_apart (s_go fa n lim ci (some bs) st s))
+    → end_apart (on_from n (unplaced ci) (some (blank bs)) x') ≡ end_apart (on_from n ci (some bs) x)
+  unfolding state_or end_or
+  on-two n ci bs (going u, b) (going u', b') e h =
+    h u u' b' (ap (λ z. state_or u z.0) e) ∙ ap (λ z. end_apart (s_go fa n lim ci (some bs) u z)) (ap (λ z. z.1) e)
+  on-two n ci bs (going u, b) (stopped r m, b') e h = absurd (cc (ap (λ z. z.0) e))
+  on-two n ci bs (stopped r m, b) (going u', b') e h = absurd (cc (ap (λ z. z.0) e))
+  on-two n ci bs (stopped r m, b) (stopped r' m', b') e h = ap (λ p. (p.0.0, (p.0.1, p.1))) (both_same (ap (λ z. end_or (r, m) z.0) e) (ap (λ z. z.1) e))
+
+  go-two : (n : ℕ) (ci : Code) (bs : List Code) (st st' : State) (s : S) → state_apart st' ≡ state_apart st
+    → end_apart (s_go fa n lim (unplaced ci) (some (blank bs)) st' s) ≡ end_apart (s_go fa n lim ci (some bs) st s)
+  go-two zero ci bs st st' s e = ap (λ z. (out_of_fuel, (State.m z, s))) e
+  go-two (suc n) ci bs st st' s e =
+    on-two n ci bs (turn fa lim ci (some bs) st s) (turn fa lim (unplaced ci) (some (blank bs)) st' s) (turn-two ci bs st st' s e) (λ u u' b. go-two n ci bs u u' b)
+
+  -- **The run keeps it**: the program without places ends as the program does, but for places.
+  pub placed-run : (ci : Code) (bs : List Code) (st st' : State) (s : S) → state_apart st' ≡ state_apart st
+    → end_apart (s_run_with fa lim (unplaced ci) (some (blank bs)) st' s) ≡ end_apart (s_run_with fa lim ci (some bs) st s)
+  placed-run ci bs st st' s e =
+    ap (λ n. end_apart (s_go fa n lim (unplaced ci) (some (blank bs)) st' s)) (sym (weight-apart st') ∙ ap (λ z. weight lim z) e ∙ weight-apart st)
+      ∙ go-two (weight lim st) ci bs st st' s e
