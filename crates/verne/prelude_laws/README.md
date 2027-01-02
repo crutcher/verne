@@ -75,8 +75,9 @@ To add a method, add a line to `tools/typescript/lib/families/table.ts`, with th
 own form isn't one. Its lowered code has to be in `codes.json`, which was read from the parsed prelude once, by hand; a wrong entry
 can't give a wrong law, since `NAME-is_body` compares it with the prelude. Then ask Julia: `bun tools/typescript/src/families.ts julia > check.jl`.
 
-Two limits. `Warm` is written out, and that a running program gets to this process is not proved. And a method with a loop, a
-branch, floats or a keyword gets no law from the script yet.
+Two limits. `Warm` is written out, and that a running program gets to this process is not proved. And the script has no laws
+yet for conversions (`T(x)`, `convert`), on which `zero`, `iszero`, `iseven` and `sign` rest, for loops and floats, or for calls that
+throw: `cl.Calls` only says what a call returns.
 
 ## The files that the build writes
 
