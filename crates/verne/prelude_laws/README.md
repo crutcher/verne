@@ -36,7 +36,7 @@ needs a step for each branch: `CheckedAddBase`.
 |---|---|
 | `ParsedPrelude`, written by the build | `P`, the process every program starts from, and `base-is : base_process ≡ P`; `tree`, what Base's files parse to together, and `parsed`, that they do; `with_text-is`, for one more text. |
 | `ParsedFiles`, written by the build | `fileI` and `parsesI`: what each file parses to, and that it does. |
-| `PreludeRuns`, written by the build | `processJ`, the process after each group of files, and `runsJ`, that the group's statements run to it from the one before. A group ends with the first file that brings it to a hundred statements. |
+| `PreludeRuns`, written by the build | `processJ`, the process after each group of files, and `runsJ`, that the group's statements run to it from the one before. Each file is a group; one without a statement is in the group of the next (#4608). |
 | [`Start`](lemmas/Start.antt) | The same facts, stated in a checked-in file: `tree-is`, `tree` is what Base's files parse to; `base-ran`, their run comes to its end, so `P` isn't the empty process that `base_process` falls back to; `base-is`. |
 | [`Joined`](lemmas/Joined.antt) | The steps that join those proofs, for any files and any statements; `with_text tree s`, how Base's source ends with the text `s` as one more file. |
 | [`BaseMethods`](lemmas/BaseMethods.antt) | `isnothing-base`, `greater-base`: `isnothing` and `>` for all `Int64`s. `base-names-no-main`: no body of Base's names a global of Main's. |
@@ -50,6 +50,8 @@ needs a step for each branch: `CheckedAddBase`.
 | [`BaseCalls`](lemmas/BaseCalls.antt) | The bodies of Base's `x != y` and `x > y`, wherever `==`, `!` and `<` are Verne's. |
 | [`Straight`](lemmas/Straight.antt) | `straight`: a function's law from one script, if its body has no loop. `gives-call`: from a function's law to `Program.Gives`. |
 | [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
+| [`Shortcuts`](lemmas/Shortcuts.antt) | The laws of `!=`, `>`, `mygcd` and `fib` as exact shortcuts of the machine (#4578), one line each: from the call's first statement to where the caller goes on, loops and calls included. |
+| [`CountedCalls`](lemmas/CountedCalls.antt) | The same with the number of turns: 7 for `!=`, 5 for `>`, and `15 + 21 * r` for `mygcd`, where `r` is how often its loop goes round (`rounds-of`). |
 | [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
 | [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
 

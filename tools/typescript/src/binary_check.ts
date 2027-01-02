@@ -48,6 +48,7 @@ import { join, relative } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { pyBytesRepr } from "../lib/pyrepr.ts";
 import { byCodePoint, Exit, pyStrip, ROOT, splitLines } from "../lib/toolkit.ts";
+import { requireFresh } from "../lib/stored_fresh.ts";
 import { agree, BadModes, type Mode, modesOf, normalize, profileDifferences, shown } from "./compare.ts";
 
 const BINARY = join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne");
@@ -489,6 +490,7 @@ function checkDev(work: string, bad: string[]): number {
 export async function main(): Promise<number> {
   try {
     if (!existsSync(BINARY)) throw new Exit(`error: no ${rel(BINARY)}: build //${cratePath("cli")}/verne first`);
+    requireFresh(BINARY);
     readModes([...programs(SYNTAX), ...programs(REPORTS), ...programs(BROKEN_PIPE), ...programs(RUN), ...multiPrograms()]);
     const bad: string[] = [];
     let checked = 0;

@@ -9,18 +9,18 @@
  *
  *     --list FILE     write one line for each statement: where, its names, its methods, and the answer
  *     --reasons       the reasons of the refusals too, the most frequent first
- *     --write         write what went in to `crates/verne/lower/prelude/files/`, each block pinned to its lines
+ *     --write         write what went in to `crates/verne/lower/prelude/files.jl`, each block pinned to its lines
  *     --driver PATH   the driver to ask (default: the one that Bazel built)
  *
  * With no files: all that `FILES` names. `all` is every file that Base loads. Build the driver first:
- * `bazel build //crates/verne/lower/driver:lower_driver_unproved`.
+ * `bazel build //crates/verne/lower/driver:lower_driver_unproved` (`renew.ts` does, and then runs this).
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
 import { cratePath } from "../lib/crate_dirs.ts";
-import { blocks, MAX_FILE_BYTES, partsOf, preludeBytes, sysFrom } from "./prelude.ts";
+import { blocks, FILES as WHOLE, FILES_DIR, joinPieces, MAX_FILE_BYTES, partsOf, preludeBytes, sysFrom } from "./prelude.ts";
 
 /** The files that need no feature of the language that Verne lacks, by and large. */
 export const FILES = [
@@ -35,10 +35,16 @@ export const FILES = [
 /** Statements that define nothing a program could call: names made public, modules made known, docstrings. */
 const QUIET = new Set(["using", "import", "export", "public", "@doc", "Identifier", ".", "kw", "tuple", "quote", "call"]);
 
-/** Statements left out though they go in: dispatch can't decide their signature yet, so they would stop the calls
- * that another method or a builtin answers now. */
+/** Statements left out though they go in: dispatch can't decide the signature yet, so they would stop the calls that
+ * another method or a builtin answers now. */
 const STOPS: [RegExp, string][] = [
   [/::NamedTuple\s*[,);]/, "dispatch can't decide `::NamedTuple` (R1581)"],
+];
+
+/** Statements said by equations, under an `equal` pin (`prelude.ts`): the machine holds what they define as a value of
+ * its own, so running them would make a second one. Base's `:` is the machine's, and `Colon` the name of its type. */
+export const EQUAL: { file: string; from: number; to: number; text: string }[] = [
+  { file: "essentials.jl", from: 1169, to: 1172, text: "const Colon = typeof(:)\nColon() = (:)\n" },
 ];
 
 export type Statement = { file: string; from: number; to: number; module: string; kind: string; names: string; methods: number; not: string; needs: string; at: number; made: string };
@@ -89,8 +95,7 @@ function main(argv: string[]): number {
     else names.push(argv[i]!);
   }
   const files = names.length === 0 ? new Set(FILES) : names.includes("all") ? null : new Set(names);
-  const dir = `${cratePath("lower")}/prelude/files`;
-  const own = partsOf().parts.filter((p) => !p.path.startsWith(`${dir}/`));
+  const own = partsOf().parts.filter((p) => !p.path.startsWith(`${FILES_DIR}/`));
   const pins = own.flatMap((p) => blocks(p.path, Buffer.from(p.bytes).toString("utf8")).blocks);
   const all = julia("tools/julia/base_statements.jl").trimEnd().split("\n").map(statement);
   const base = BASE_DIR();
@@ -104,9 +109,11 @@ function main(argv: string[]): number {
   for (const s of all) {
     if (files !== null && !files.has(s.file)) continue;
     if (QUIET.has(s.kind)) continue;
-    const a: Answer = { ...s, text: s.kind === "made" ? s.made + "\n" : text(s), answer: "" };
+    const e = EQUAL.find((x) => x.file === s.file && x.from <= s.from && s.to <= x.to);
+    const a: Answer = e !== undefined && s.from === e.from ? { ...s, to: e.to, kind: "equal", text: e.text, answer: "" }
+      : { ...s, text: s.kind === "made" ? s.made + "\n" : text(s), answer: "" };
     out.push(a);
-    if (held(s, pins)) a.answer = "held";
+    if (held(s, pins) || (e !== undefined && s.from !== e.from)) a.answer = "held";
     else if (s.not !== "") a.answer = s.not;
     else if (STOPS.some(([r]) => r.test(a.text))) a.answer = STOPS.find(([r]) => r.test(a.text))![1];
     else todo.push(a);
@@ -118,7 +125,7 @@ function main(argv: string[]): number {
   table(out);
   if (reasons) ranking(out);
   if (list !== "") writeFileSync(list, out.map((a) => [`${a.file}:${a.from}-${a.to}`, a.module, a.kind, a.names, a.methods, a.answer].join("\t")).join("\n") + "\n");
-  if (write) blocksOut(dir, out);
+  if (write) blocksOut(out);
   return 0;
 }
 
@@ -147,25 +154,26 @@ function ranking(out: Answer[]): void {
   }
 }
 
-/** What went in, as the prelude's files: a number for the order, the file's name, and pieces under the limit. */
-function blocksOut(dir: string, out: Answer[]): void {
-  rmSync(join(ROOT, dir), { recursive: true, force: true });
-  mkdirSync(join(ROOT, dir), { recursive: true });
+/** What went in, as the pieces of `files.jl`: a number for the order, the file's name, and each under the limit, but for one
+ * long block by itself. */
+function blocksOut(out: Answer[]): void {
   const head = "# Base's files (#4424): the reference Julia's own text, as much of each file as goes in, each block pinned to its lines.\n# Written by tools/typescript/src/base_files.ts --write, checked by prelude.ts --check; see ../README.md.\n";
-  let k = 0, cur = "", text = "", end = 0;
+  const pieces: { name: string; text: string }[] = [];
+  let cur = "", text = "", end = 0;
   const close = () => {
-    if (text !== "") writeFileSync(join(ROOT, dir, `${String(++k).padStart(3, "0")}_${cur.replace(/\.jl$/, "").replace(/\W/g, "_")}.jl`), head + text);
+    if (text !== "") pieces.push({ name: `${String(pieces.length + 1).padStart(3, "0")}_${cur.replace(/\.jl$/, "").replace(/\W/g, "_")}.jl`, text: head + text });
     text = "";
   };
   for (const a of out.filter((x) => x.answer === "ok")) {
-    const made = a.kind === "made" ? ` made ${a.at}${a.module === "" ? "" : ` in ${a.module}`}` : "";
+    const made = a.kind === "made" ? ` made ${a.at}${a.module === "" ? "" : ` in ${a.module}`}` : a.kind === "equal" ? " equal" : "";
     const block = `\n#@ base/${a.file}:${a.from}-${a.to}${made}\n${a.text}`;
     if (a.file !== cur || Buffer.byteLength(head + text + block) > MAX_FILE_BYTES) { close(); cur = a.file; }
     text += block;
     end++;
   }
   close();
-  console.log(`\n${end} blocks in ${k} files under ${dir}`);
+  writeFileSync(join(ROOT, WHOLE), joinPieces(pieces));
+  console.log(`\n${end} blocks in ${pieces.length} pieces of ${WHOLE}`);
 }
 
 if (import.meta.main) process.exit(main(Bun.argv.slice(2)));
