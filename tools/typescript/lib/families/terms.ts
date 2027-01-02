@@ -150,7 +150,6 @@ export function vJ(v: V): string {
     case "chr": return v.w;
     case "missing": return "missing";
     case "type": return v.ty;
-    case "fn": return v.n === "Core.ifelse" ? "Core's own `ifelse`" : `the function \`${v.n}\``;
     case "pick": return `(${bJ(v.c)} ? ${vJ(v.a)} : ${vJ(v.b)})`;
     case "tuple": return v.vs.length ? `(${v.vs.map(vJ).join(", ")},)` : "()";
     case "fn": return v.n;
@@ -194,6 +193,7 @@ export function vW(v: V): string {
     case "type": return v.ty;
     case "pick": return `${vW(v.a)} if ${bW(v.c)}, else ${vW(v.b)}`;
     case "tuple": return `(${v.vs.map(vW).join("; ")})`;
+    case "fn": return v.n === "Core.ifelse" ? "Core's own `ifelse`" : `the function \`${v.n}\``;
     default: return v.t;
   }
 }

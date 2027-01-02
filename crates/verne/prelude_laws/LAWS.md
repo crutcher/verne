@@ -17,7 +17,7 @@ The 182 laws are in `lemmas/Family*.antt`, under the names that the lists after 
 | `signbit` | an integer of any type | `<` is Base's | x < 0, within 7 turns | nothing |
 | `flipsign` | two integers of one type | `+`, `-`, `flipsign_int`, `ifelse`, `signbit` are Base's | −x if y < 0, else x, wrapped, within 34 turns | nothing |
 | `abs` | an integer of any type | `flipsign` is Base's | \|x\|, wrapped, within 16 turns | nothing |
-| `getproperty` | the module `Core`, `:ifelse` | `getglobal` is Base's | fn, within 8 turns | nothing |
+| `getproperty` | the module `Core`, `:ifelse` | `getglobal` is Base's | Core's own `ifelse`, within 8 turns | nothing |
 | `ifelse` | a `Bool`, an integer of any type, an integer of any type | `Core`, `getproperty` are Base's | y if x, else z, within 19 turns | nothing |
 | `ifelse` | three `Bool`s | `Core`, `getproperty` are Base's | y if x, else z, within 19 turns | nothing |
 | `ifelse` | a `Bool`, a `Char`, a `Char` | `Core`, `getproperty` are Base's | y if x, else z, within 19 turns | nothing |

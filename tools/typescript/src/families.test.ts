@@ -5,10 +5,10 @@ import { type Code, type Law, Cannot } from "../lib/families/evaluate";
 import { make } from "../lib/families/generate";
 import { argumentsW } from "../lib/families/rows";
 import { files } from "../lib/families/table";
-import { vW } from "../lib/families/terms";
+import { vJ, vW } from "../lib/families/terms";
 
 /** The laws of all methods in the table that come before `f`, and that of `f`. */
-function law(f: string, args: string): { said: string; text: string } {
+function law(f: string, args: string): { said: string; asked: string; text: string } {
   const laws: Law[] = [];
   for (const file of files)
     for (const m of file.methods) {
@@ -16,7 +16,7 @@ function law(f: string, args: string): { said: string; text: string } {
       try {
         const made = make(m, codes as Code[], laws, file.name);
         laws.push(made.law);
-        if (m.f === f && m.args.join() === args) return { said: vW(made.law.result), text: made.text };
+        if (m.f === f && m.args.join() === args) return { said: vW(made.law.result), asked: vJ(made.law.result), text: made.text };
       } catch (e) { if (!(e instanceof Cannot) || (m.f === f && m.args.join() === args)) throw e; }
     }
   throw new Error("not in the table");
@@ -25,6 +25,12 @@ function law(f: string, args: string): { said: string; text: string } {
 test("a law gives the result as arithmetic over whole numbers", () => {
   expect(law(">", "T,T").said).toBe("y < x");
   expect(law("min", "T,T").said).toBe("y if y < x, else x");
+});
+
+test("the same result in words, and as the Julia program that asks for it", () => {
+  const own = law("getproperty", "core,ifelse");
+  expect(own.said).toBe("Core's own `ifelse`");
+  expect(own.asked).toBe("Core.ifelse");
 });
 
 test("the final theorem has no condition of its own, and one proof serves ten types", () => {

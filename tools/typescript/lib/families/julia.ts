@@ -1,6 +1,6 @@
 // The laws' statements as a Julia program: each law's function is called on the edge values of every type, and its
 // answer compared with the law's result, computed in `BigInt`. So a law can't say something that Julia doesn't do.
-import { type Kind, type Law, constant, operator, params, symbol } from "./evaluate";
+import { type Kind, type Law, operator, params, symbol } from "./evaluate";
 import { type V, vJ } from "./terms";
 
 const kindJ: Record<Kind, string> = { T: ":T", type: ":Type", int64: ":Int64", bool: ":Bool", chr: ":Char", missing: "missing", core: "Core", ifelse: "QuoteNode(:ifelse)" };
@@ -66,4 +66,3 @@ end
 println(base, " laws of Base's methods, ", ${builtinRows().length}, " of built-in functions and one of \`%\`: ", asked[], " calls, ", wrong[], " wrong")
 exit(wrong[] == 0 ? 0 : 1)
 `;
-void constant;
