@@ -1,0 +1,270 @@
+//! Tries every order in which small tasks can take turns on one process, and shows the mistakes that only some orders
+//! bring out. `README.md` beside this has what a file looks like, what is proved and what is only tried.
+
+mod ends;
+mod lines;
+mod setup;
+mod state;
+mod story;
+mod table;
+#[cfg(test)]
+mod tests;
+
+use ends::{add, end_of, put_more, put_order, replay, said, same_end, switches, End};
+use orders::search::search;
+use setup::{num, prepare, text, Job};
+use std::ffi::RefOsStr;
+use std::path::RefPath;
+use table::{Cut, Table};
+
+const TURNS: usize = 50000;
+const FEWEST: &[u8] = b", the fewest that any order needs:";
+const SHORT: &[u8] = b", a short order but perhaps not the shortest:";
+const DEAD: &[u8] = b", the fewest that any order needs, and no order comes to an end any more. Then each goes on to where it waits:";
+const POSITIONS: usize = 1000000;
+
+fn main() -> u8 {
+    let (r, _) = std::thread::join_with_stack(1 << 30, move || run(), || ());
+    r
+}
+
+fn fail(why: &[u8]) -> u8 {
+    let mut out: Vec<u8> = Vec::new();
+    text(&mut out, b"orders: ");
+    text(&mut out, why);
+    say(out);
+    2
+}
+
+fn say(out: Vec<u8>) {
+    println!("{}", std::string::String::from_utf8(out).unwrap());
+}
+
+fn number(t: &[u8]) -> Option<usize> {
+    let mut n: usize = 0;
+    if t.len() == 0 || t.len() > 9 {
+        return None;
+    }
+    for &b in t {
+        if b < 48 || b > 57 {
+            return None;
+        }
+        n = n * 10 + (b - 48) as usize;
+    }
+    Some(n)
+}
+
+fn run() -> u8 {
+    let args = show::arguments();
+    if args.len() < 2 || args.len() > 3 {
+        return fail(b"give a Julia file, and if you like the most turns to try");
+    }
+    let mut most = TURNS;
+    if args.len() == 3 {
+        match number(&args[2]) {
+            Some(n) => most = n,
+            None => return fail(b"the most turns to try is a number"),
+        }
+    }
+    let Ok(src) = std::fs::read(RefPath::new(RefOsStr::from_bytes(&args[1]))) else {
+        return fail(b"can't read the file");
+    };
+    match outcome(&src, most) {
+        Ok((out, code)) => {
+            say(out);
+            code
+        }
+        Err(why) => fail(&why),
+    }
+}
+
+/// What to write for the file `src`, and the exit code; or why its tasks can't be run.
+fn outcome(src: &[u8], most: usize) -> Result<(Vec<u8>, u8), Vec<u8>> {
+    let base = cli::base_process();
+    let job = match prepare(&base, src) {
+        Ok(j) => j,
+        Err(why) => return Err(why),
+    };
+    let lines = lines::lines(&base, src, &job.bodies);
+    Ok(report(&job, src, &lines, most))
+}
+
+fn put_ends(out: &mut Vec<u8>, job: &Job, ends: &[End]) {
+    for i in 0..ends.len() {
+        let e = &ends[i];
+        text(out, b"  ");
+        num(out, i as u64 + 1);
+        text(out, if e.bad { b". WRONG: " } else { b". " });
+        text(out, &e.says);
+        text(out, b"\n     by ");
+        num(out, e.orders as u64);
+        text(out, if e.orders == 1 { b" of them: " } else { b" of them, such as " });
+        put_order(out, job, &e.order);
+        text(out, b"\n");
+        put_more(out, ends, i);
+    }
+}
+
+fn any_bad(ends: &[End]) -> bool {
+    for e in ends {
+        if e.bad {
+            return true;
+        }
+    }
+    false
+}
+
+/// The search of the proved crate.
+fn proved(out: &mut Vec<u8>, job: &Job, most: usize) -> Option<Vec<End>> {
+    text(out, b"Search (proved from the start state on: if it finishes, it misses no end)\n");
+    let Some(found) = search(&job.tasks(), most) else {
+        text(out, b"  gave up after ");
+        num(out, most as u64);
+        text(out, b" turns. Nothing is claimed.\n");
+        return None;
+    };
+    let mut ends: Vec<End> = Vec::new();
+    for order in &found.orders {
+        let end = said(job, &replay(job, order, false));
+        let _ = add(&mut ends, end, order);
+    }
+    text(out, b"  ");
+    num(out, found.orders.len() as u64);
+    text(out, if found.orders.len() == 1 { b" order, " } else { b" orders, " });
+    num(out, found.turns as u64);
+    text(out, b" turns, ");
+    num(out, ends.len() as u64);
+    text(out, if ends.len() == 1 { b" end" } else { b" ends" });
+    text(out, if found.calm { b"\n" } else { b"; a turn came that isn't known to leave definitions alone\n" });
+    put_ends(out, job, &ends);
+    Some(ends)
+}
+
+fn same_ends(a: &[End], b: &[End]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for x in a {
+        let mut there = false;
+        for y in b {
+            there = there || same_end(x, y) && x.states.len() == y.states.len();
+        }
+        if !there {
+            return false;
+        }
+    }
+    true
+}
+
+fn put_story(out: &mut Vec<u8>, job: &Job, src: &[u8], lines: &lines::Lines, says: &[u8], order: &[usize], n: u64, kind: &[u8]) {
+    text(out, b"\n  ");
+    text(out, says);
+    text(out, b"\n  ");
+    num(out, n);
+    text(out, if n == 1 { b" switch" } else { b" switches" });
+    text(out, kind);
+    text(out, b"\n");
+    story::story(out, job, src, lines, order);
+}
+
+fn report(job: &Job, src: &[u8], lines: &lines::Lines, most: usize) -> (Vec<u8>, u8) {
+    let mut out: Vec<u8> = Vec::new();
+    let first = proved(&mut out, job, most);
+    let wrong = match &first {
+        Some(ends) => any_bad(ends),
+        None => true,
+    };
+    if !wrong {
+        return (out, 0);
+    }
+    text(&mut out, b"\nAll positions (tried, not proved; fuel is set back after each turn, so a task may wait in a loop)\n");
+    let table = Table::of(job, POSITIONS);
+    text(&mut out, b"  ");
+    num(&mut out, table.len() as u64);
+    text(&mut out, b" positions");
+    match &table.cut {
+        Cut::No => {}
+        Cut::Full => text(&mut out, b", and more that weren't tried"),
+        Cut::Unkept(what) => {
+            text(&mut out, b", and then a turn changed ");
+            text(&mut out, what);
+            text(&mut out, b", which this part doesn't keep");
+        }
+    }
+    let mut ends: Vec<End> = Vec::new();
+    let mut goals: Vec<Vec<usize>> = Vec::new();
+    for i in 0..table.len() {
+        if !table.over(i) {
+            continue;
+        }
+        let end = end_of(job, &table.standing(i), &table.process(job, i));
+        let at = add(&mut ends, end, &Vec::new());
+        if at == goals.len() {
+            goals.push(Vec::new());
+        }
+        goals[at].push(i);
+    }
+    text(&mut out, b", ");
+    num(&mut out, ends.len() as u64);
+    text(&mut out, if ends.len() == 1 { b" end" } else { b" ends" });
+    let stuck = if table.whole() { table.stuck() } else { Vec::new() };
+    if stuck.len() > 0 {
+        text(&mut out, b", ");
+        num(&mut out, stuck.len() as u64);
+        text(&mut out, b" positions from which no order comes to an end");
+    }
+    text(&mut out, b"\n");
+    for i in 0..ends.len() {
+        text(&mut out, b"  ");
+        num(&mut out, i as u64 + 1);
+        text(&mut out, if ends[i].bad { b". WRONG: " } else { b". " });
+        text(&mut out, &ends[i].says);
+        text(&mut out, b"\n");
+        put_more(&mut out, &ends, i);
+    }
+    if let Some(known) = &first {
+        if table.whole() && !same_ends(known, &ends) {
+            text(&mut out, b"  These aren't the ends above: one of the two parts is wrong, or a task ran out of fuel.\n");
+        }
+    }
+    let dist = table.fewest();
+    let mut bad = false;
+    for at in 0..ends.len() {
+        if !ends[at].bad {
+            continue;
+        }
+        bad = true;
+        if let Some((n, order)) = table.order_to(&dist, &goals[at]) {
+            let end = said(job, &replay(job, &order, true));
+            if same_end(&end, &ends[at]) && switches(&order) == n {
+                put_story(&mut out, job, src, lines, &end.says, &order, n, if table.whole() { FEWEST } else { SHORT });
+            } else {
+                text(&mut out, b"  Run again, this order ends in another way; that is a mistake of this program.\n");
+            }
+        }
+    }
+    if stuck.len() > 0 {
+        bad = true;
+        if let Some((n, order)) = table.order_to(&dist, &stuck) {
+            // The last turns only show where the tasks wait.
+            let on = table.go_round(&order);
+            put_story(&mut out, job, src, lines, b"Some tasks wait for ever", &on, n, DEAD);
+        }
+    }
+    if let (Some(known), false) = (&first, table.whole()) {
+        for e in known {
+            if e.bad {
+                bad = true;
+                let mut there = false;
+                for x in &ends {
+                    there = there || same_end(x, e);
+                }
+                if !there {
+                    put_story(&mut out, job, src, lines, &e.says, &e.order, switches(&e.order), SHORT);
+                }
+            }
+        }
+    }
+    let code = if bad { 1 } else if first.is_none() && !table.whole() { 2 } else { 0 };
+    (out, code)
+}

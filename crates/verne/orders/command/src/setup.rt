@@ -1,0 +1,215 @@
+//! From a Julia file to tasks: the file's top level runs, `tasks` is read, and each task gets the code of a call.
+
+use base::values::{Exception, Outcome, Value};
+use eval::code::Code;
+use crate::state::same_definitions;
+use eval::eval_ir::{entry, room, s_listen, start_state, take_events, Machine, Root, Run, State};
+use eval::process::{kind_of, BindingKind, Cell, Process};
+use ir::{Operand, Stmt};
+use lower::parse_top;
+use lower::run::{run_program_from_by, Ended};
+use orders::tasks::Tasks;
+use orders::turns::{Parked, Standing};
+use syntax::validate::{has_error, parse_validated};
+use xir::{Facts, XCode, XStmt};
+
+/// The fuel of a task, which every turn takes one of.
+pub const FUEL: u64 = 1000000;
+/// How many turns the run may take that fills the caches, and `check()`.
+const ALONE: u64 = 1000000;
+
+/// What the searches start from.
+#[derive(Drop)]
+pub struct Job {
+    pub names: Vec<Vec<u8>>,
+    pub own: Vec<Code>,
+    pub bodies: Option<Vec<Code>>,
+    pub process: Process,
+    pub first: Vec<Parked>,
+    /// `check()`'s code, if there is one.
+    pub check: Option<Code>,
+}
+
+pub fn text(out: &mut Vec<u8>, t: &[u8]) {
+    out.extend_from_slice(t);
+}
+
+pub fn num(out: &mut Vec<u8>, n: u64) {
+    if n >= 10 {
+        num(out, n / 10);
+    }
+    out.push(48 + (n % 10) as u8);
+}
+
+/// The process after the file's top level, from Base's.
+pub fn defined(base: &Process, src: &[u8]) -> Result<Process, Vec<u8>> {
+    let mut why: Vec<u8> = Vec::new();
+    let (_, found) = parse_validated(semantics::profile::cli().limits.parse_depth, src);
+    if has_error(&found) {
+        text(&mut why, b"the file has a syntax error");
+        return Err(why);
+    }
+    let Some(top) = parse_top(src) else {
+        text(&mut why, b"the file's top level doesn't lower");
+        return Err(why);
+    };
+    match run_program_from_by(Root::Machine, FUEL, top, base.clone()) {
+        (Ended::Ran(Outcome::Ok(_)), p, _) => Ok(p),
+        (Ended::Ran(Outcome::Thrown(e)), _, _) => {
+            text(&mut why, b"the file's top level throws ");
+            cli::render_uncaught(&e, &mut why);
+            Err(why)
+        }
+        (Ended::RanOut, _, _) => {
+            text(&mut why, b"the file's top level runs out of fuel");
+            Err(why)
+        }
+        _ => {
+            text(&mut why, b"a statement of the file's top level doesn't lower");
+            Err(why)
+        }
+    }
+}
+
+/// `f()` as code of its own, for the function's value: its name needn't be one of Main's.
+fn call_of(f: &Value) -> Code {
+    let mut ops = Vec::new();
+    ops.push(Operand::Literal(f.clone()));
+    let mut out = Vec::new();
+    out.push(XStmt::Julia(Stmt::Call(ops)));
+    out.push(XStmt::Julia(Stmt::Ret(Operand::Ssa(1))));
+    XCode { code: out, slotnames: Vec::new(), nargs: 0, isva: false, site: None, facts: Facts::none() }
+}
+
+fn taken(p: &Process) -> (Option<Vec<Code>>, Process) {
+    let mut q = p.clone();
+    let mut bodies: Option<Vec<Code>> = None;
+    core::mem::swap(&mut bodies, &mut q.store.bodies);
+    (bodies, q)
+}
+
+fn global(p: &Process, name: &[u8]) -> Option<Value> {
+    for g in &p.store.globals {
+        if g.name == *name {
+            return match kind_of(g) {
+                BindingKind::Constant(v) => Some(v),
+                BindingKind::Typed(_, v) => v,
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// The functions in `tasks`, and their names.
+fn named(p: &Process) -> Option<(Vec<Value>, Vec<Vec<u8>>)> {
+    let Some(Value::Tuple(vs)) = global(p, b"tasks") else {
+        return None
+    };
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for v in &vs {
+        match v {
+            Value::Function(_, n) => names.push(n.clone()),
+            _ => return None,
+        }
+    }
+    if names.len() == 0 {
+        return None;
+    }
+    Some((vs, names))
+}
+
+/// Runs `c` alone on `q`, and gives the process back. What it prints is dropped, and it goes on after it.
+fn alone(c: &Code, bodies: &Option<Vec<Code>>, q: Process) -> (Option<Run>, Process) {
+    let mut q = q;
+    q.trace = Vec::new();
+    let mut s = start_state(FUEL, entry(c, q));
+    let mut r: Option<Run> = None;
+    loop {
+        // It stops at an end, at an event, or when the turns are used up; each turn takes some fuel, so this comes to an end.
+        r = s_listen(ALONE, room(), c, bodies, &mut s);
+        if r.is_some() || take_events(&mut s).len() == 0 {
+            break;
+        }
+    }
+    let State { m, .. } = s;
+    let Machine { process, .. } = m;
+    (r, process)
+}
+
+pub fn prepare(base: &Process, src: &[u8]) -> Result<Job, Vec<u8>> {
+    let p = defined(base, src)?;
+    let Some((functions, names)) = named(&p) else {
+        let mut why: Vec<u8> = Vec::new();
+        text(&mut why, b"`tasks` isn't a tuple of functions: write, say, `const tasks = (f, g)`");
+        return Err(why);
+    };
+    let check = match global(&p, b"check") {
+        Some(Value::Function(d, n)) => Some(call_of(&Value::Function(d, n))),
+        _ => None,
+    };
+    let mut own: Vec<Code> = Vec::new();
+    for f in &functions {
+        own.push(call_of(f));
+    }
+    let (bodies, mut q) = taken(&p);
+    q.trace = Vec::new();
+    // Each task runs once alone, on a copy, and only the types that it made are taken from that run: then making them isn't
+    // a turn that could matter. Of a run that defined something nothing is taken.
+    for c in &own {
+        let (_, after) = alone(c, &bodies, q.clone());
+        if same_definitions(&q, &after) {
+            q.store.defs = after.store.defs;
+        }
+    }
+    let mut first: Vec<Parked> = Vec::new();
+    for c in &own {
+        let State { code, pc, fuel, m, callers, pending } = start_state(FUEL, entry(c, q.clone()));
+        let Machine { frame, flight, .. } = m;
+        first.push(Parked { code, pc, fuel, frame, flight, callers, pending });
+    }
+    Ok(Job { names, own, bodies, process: q, first, check })
+}
+
+impl Job {
+    /// The tasks before any turn.
+    pub fn tasks(&self) -> Tasks<'_> {
+        let mut now: Vec<Standing> = Vec::new();
+        for t in &self.first {
+            now.push(Standing::Waits(t.clone()));
+        }
+        Tasks { own: &self.own, bodies: &self.bodies, now, process: self.process.clone(), next: self.process.store.heap.len() }
+    }
+
+    /// What `check()` gives over a process, whether it's a mistake, which is `false` or an error, how it ended, and its heap.
+    pub fn check(&self, c: &Code, p: &Process) -> (Vec<u8>, bool, Option<Run>, Vec<Cell>) {
+        let mut out: Vec<u8> = Vec::new();
+        let (r, after) = alone(c, &self.bodies, p.clone());
+        let bad = match &r {
+            Some(Run::Finished(Outcome::Ok(Value::Bool(false)))) => true,
+            Some(Run::Finished(Outcome::Ok(_))) => false,
+            _ => true,
+        };
+        match &r {
+            Some(r) => put_run(&mut out, r),
+            None => text(&mut out, b"goes on"),
+        }
+        (out, bad, r, after.store.heap)
+    }
+}
+
+/// How a task ended.
+pub fn put_run(out: &mut Vec<u8>, r: &Run) {
+    match r {
+        Run::Finished(Outcome::Ok(v)) => {
+            text(out, b"gives ");
+            eval::builtins::show_value(out, v);
+        }
+        Run::Finished(Outcome::Thrown(Exception::Exhausted)) => text(out, b"runs out of fuel"),
+        Run::Finished(Outcome::Thrown(e)) => {
+            text(out, b"throws ");
+            cli::render_uncaught(e, out);
+        }
+        Run::OutOfFuel => text(out, b"runs out of fuel"),
+    }
+}

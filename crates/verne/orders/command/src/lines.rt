@@ -1,0 +1,180 @@
+//! Which line of the file a statement of lowered code comes from. Lowered code has no lines, so the file is lowered a
+//! second time with a marker before each statement that stands in a function, `===(7788000000012, 0);` on line 12. What
+//! follows a marker in the code is from its line. Without the markers that code has to have as many statements as the
+//! code that runs, or there are no lines for it.
+
+use crate::setup::{num, text};
+use base::values::Value;
+use eval::code::Code;
+use eval::process::Process;
+use ir::{Operand, Rhs, Stmt};
+use lexer::token::Kind;
+use syntax::parser::same_head;
+use syntax::tree::{Head, Node, TRIVIA};
+use syntax::validate::parse_validated;
+use xir::XStmt;
+
+const MARK: u64 = 7788000000000;
+
+/// For each body, the line of each of its statements; none where it isn't known.
+#[derive(Drop)]
+pub struct Lines {
+    of: Vec<Vec<usize>>,
+}
+
+/// The children of node `j`, the last first, but trivia.
+fn children(nodes: &[Node], j: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let low = j - nodes[j].descendants;
+    let mut at = j;
+    while at > low {
+        let c = at - 1;
+        if nodes[c].flags & TRIVIA == 0 && !same_head(nodes[c].head, Head::Tombstone) {
+            out.push(c);
+        }
+        if nodes[c].descendants + low > c {
+            break;
+        }
+        at = c - nodes[c].descendants;
+    }
+    out
+}
+
+/// The file with its markers.
+fn marked(src: &[u8]) -> Vec<u8> {
+    let (nodes, _) = parse_validated(1000, src);
+    let mut end: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for n in &nodes {
+        if n.leaf {
+            at += n.span;
+        }
+        end.push(at);
+    }
+    let mut inside: Vec<bool> = Vec::new();
+    for _ in &nodes {
+        inside.push(false);
+    }
+    let mut before: Vec<(usize, bool)> = Vec::new();
+    let mut after: Vec<usize> = Vec::new();
+    let mut j = nodes.len();
+    while j > 0 {
+        j -= 1;
+        let function = same_head(nodes[j].head, Head::Token(Kind::KwFunction));
+        let within = inside[j] || function;
+        let cs = children(&nodes, j);
+        if within {
+            for i in j - nodes[j].descendants..j {
+                inside[i] = true;
+            }
+        }
+        if inside[j] && same_head(nodes[j].head, Head::Block) {
+            for &c in &cs {
+                before.push((end[c] - nodes[c].span, false));
+            }
+        }
+        if function && cs.len() > 1 && !same_head(nodes[cs[0]].head, Head::Block) {
+            before.push((end[cs[0]] - nodes[cs[0]].span, true));
+            after.push(end[cs[0]]);
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut line: u64 = 1;
+    for i in 0..src.len() + 1 {
+        for &a in &after {
+            if a == i {
+                out.push(41);
+            }
+        }
+        for &(b, open) in &before {
+            if b == i {
+                if open {
+                    out.push(40);
+                }
+                text(&mut out, b"===(");
+                num(&mut out, MARK + line);
+                text(&mut out, b", 0); ");
+            }
+        }
+        if i < src.len() {
+            out.push(src[i]);
+            if src[i] == 10 {
+                line += 1;
+            }
+        }
+    }
+    out
+}
+
+fn mark(x: &XStmt) -> Option<usize> {
+    let XStmt::Julia(s) = x;
+    let ops = match s {
+        Stmt::Call(ops) => ops,
+        Stmt::Assign(_, Rhs::Call(ops)) => ops,
+        _ => return None,
+    };
+    for o in ops {
+        if let Operand::Literal(Value::Int(n)) = o {
+            if *n > MARK && *n < MARK + 1000000000 {
+                return Some((*n - MARK) as usize);
+            }
+        }
+    }
+    None
+}
+
+pub fn lines(base: &Process, src: &[u8], bodies: &Option<Vec<Code>>) -> Lines {
+    let mut of: Vec<Vec<usize>> = Vec::new();
+    let Some(real) = bodies else {
+        return Lines { of }
+    };
+    let Ok(p) = crate::setup::defined(base, &marked(src)) else {
+        return Lines { of }
+    };
+    let Some(with) = &p.store.bodies else {
+        return Lines { of }
+    };
+    if with.len() != real.len() {
+        return Lines { of };
+    }
+    for k in 0..real.len() {
+        let mut here: Vec<usize> = Vec::new();
+        let mut line = 0;
+        for x in &with[k].code {
+            match mark(x) {
+                Some(l) => {
+                    // The statement before is the marker's too: it loads `===`.
+                    here.pop();
+                    line = l;
+                }
+                None => here.push(line),
+            }
+        }
+        if here.len() != real[k].code.len() {
+            here = Vec::new();
+        }
+        of.push(here);
+    }
+    Lines { of }
+}
+
+impl Lines {
+    /// The line of statement `i`, from 0, of code `c`, from 1.
+    pub fn at(&self, c: usize, i: usize) -> Option<usize> {
+        if c == 0 || c > self.of.len() || i >= self.of[c - 1].len() || self.of[c - 1][i] == 0 {
+            return None;
+        }
+        Some(self.of[c - 1][i])
+    }
+
+    pub fn known(&self) -> bool {
+        for x in &self.of {
+            for &l in x {
+                if l > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}

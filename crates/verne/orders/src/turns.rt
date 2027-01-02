@@ -1,0 +1,500 @@
+//! What a program that runs several tasks by turns needs of each: the task between two turns (`Parked`), one turn
+//! (`turn`), and what its next turn is, before it goes (`own_turn`, `onward_turn`, `field_turn`), as the theorems on the
+//! orders of turns ask it (`lemmas/TaskOrders.antt`). The three answers are one-sided: true is proved, false says nothing.
+//! A task here is a run of the machine; Julia's `Task`s aren't claimed.
+
+use core::marker::Model;
+use base::values::{Outcome, Value};
+use ir::{Module, Operand, Rhs, Stmt, Target};
+use types::{same_node, Node};
+use xir::XStmt;
+use lexer::scan::same;
+use eval::builtins;
+use eval::code::{self, Code};
+use eval::eval_ir::{
+    at, by_name, callee, code_at, core_name, is_apply_iterate, is_apply_type, is_declare_op, is_kwcall, is_rethrow, is_where_op, read, read_base, reads, room,
+    s_call, s_listen_with, static_at, Called, Dest, Frame, Machine, Named, Pending, Run, State, Suspended, SValued, TraceEntry, Values,
+};
+use eval::foreign::Refusing;
+use eval::ops;
+use eval::process::{Cell, Process};
+use eval::reflect::{field_value, fields_of, find_field, open_handle, read_slot, write_misfit};
+
+ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { use Rattle.eval.specs.Lemmas.OwnTurn as ot };
+ghost { use Rattle.eval.specs.Lemmas.AskTurn as ask };
+ghost { use Rattle.eval.specs.Lemmas.CalmCall as calm };
+ghost { use Rattle.orders.specs.Lemmas.Turning as tu };
+ghost { use Rattle.eval.specs.Process as prs };
+ghost { use Rattle.eval.specs.Store as sto };
+ghost { use Rattle.eval.specs.Reflect as rf };
+ghost { use Rattle.xir.specs as xs };
+ghost { use Rattle.base.specs as bas };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from std.Option use some, none };
+ghost { from std.Bool use true, false };
+ghost { from std.List use [] };
+
+/// A task between two turns (`tu.Parked`), without the code it runs, which tasks share.
+#[derive(Clone, Drop)]
+pub struct Parked {
+    pub code: usize,
+    pub pc: usize,
+    pub fuel: u64,
+    pub frame: Frame,
+    pub flight: Vec<TraceEntry>,
+    pub callers: Vec<Suspended>,
+    pub pending: Option<Box<Pending>>,
+}
+
+impl Model for Parked {
+    ghost Value = { tu.Parked };
+    ghost Parked = { λ code pc fuel frame flight callers pending. record { code = code; pc = pc; fuel = fuel; frame = frame; flight = flight; callers = callers; pending = pending } };
+}
+
+/// How a turn leaves a task (`tu.Standing`).
+#[derive(Drop)]
+pub enum Standing {
+    Waits(Parked),
+    Over(Run, Frame, Vec<TraceEntry>),
+}
+
+impl Model for Standing {
+    ghost Value = { tu.Standing };
+    ghost Waits = { tu.waits };
+    ghost Over = { tu.over_with };
+}
+
+fn copy_run(r: &Run) -> Run
+    ensures { result ≡ r.now }
+{
+    match r {
+        Run::Finished(Outcome::Ok(v)) => Run::Finished(Outcome::Ok(v.clone())),
+        Run::Finished(Outcome::Thrown(e)) => Run::Finished(Outcome::Thrown(e.clone())),
+        Run::OutOfFuel => Run::OutOfFuel,
+    }
+}
+
+/// A copy, which is the same.
+pub fn copy_parked(t: &Parked) -> Parked
+    ensures { result ≡ t.now }
+{
+    t.clone()
+}
+
+/// A copy, which is the same.
+pub fn copy_standing(t: &Standing) -> Standing
+    ensures { result ≡ t.now }
+{
+    match t {
+        Standing::Waits(p) => Standing::Waits(copy_parked(p)),
+        Standing::Over(r, fr, fl) => Standing::Over(copy_run(r), fr.clone(), fl.clone()),
+    }
+}
+
+/// A copy, which is the same: all but the cache of dispatch, which a copy starts anew and no spec sees.
+pub fn copy_process(p: &Process) -> Process
+    ensures { result ≡ p.now }
+{
+    p.clone()
+}
+
+/// A task after a turn, and what the tasks share: the process, and the number of the next cell.
+pub struct Turned {
+    pub left: Standing,
+    pub process: Process,
+    pub next: usize,
+}
+
+/// One turn of a task (`ot.one`), its binding the refusing one.
+pub fn turn(own: &Code, bodies: &Option<Vec<Code>>, t: Parked, p: Process, next: usize) -> Turned
+    ensures { (tu.as_left own.now bodies.now result.left, (result.process, result.next)) ≡ ot.one spec.refusing spec.depth (tu.task own.now bodies.now t) (p, next) }
+{
+    let mut s = State { code: t.code, pc: t.pc, fuel: t.fuel, m: Machine { frame: t.frame, process: p, flight: t.flight }, callers: t.callers, pending: t.pending };
+    let mut env = Refusing { next: next };
+    let r = s_listen_with(1, room(), own, bodies, &mut s, &mut env);
+    match r {
+        Some(how) => Turned { left: Standing::Over(how, s.m.frame, s.m.flight), process: s.m.process, next: env.next },
+        None => Turned {
+            left: Standing::Waits(Parked { code: s.code, pc: s.pc, fuel: s.fuel, frame: s.m.frame, flight: s.m.flight, callers: s.callers, pending: s.pending }),
+            process: s.m.process,
+            next: env.next,
+        },
+    }
+}
+
+/// An operand's value that stands in the code or in the task's own frame (`ot.held`).
+fn held(fr: &Frame, x: &Operand) -> Option<Value>
+    ensures { (ci : _) → result ≡ ot.held ci fr.now x.now }
+{
+    match x {
+        Operand::Slot(s) => at(&fr.slots, s.saturating_sub(1)),
+        Operand::Ssa(j) => at(&fr.values, j.saturating_sub(1)),
+        Operand::Literal(v) => Some(v.clone()),
+        Operand::Global(Module::Core, n) => match core_name(n) {
+            Outcome::Ok(v) => Some(v),
+            Outcome::Thrown(_) => None,
+        },
+        Operand::Global(_, _) => None,
+    }
+}
+
+/// Whether a branch can test it (`ot.truth`): a Bool, either one.
+fn truth(o: Option<Value>) -> bool
+    ensures { result ≡ ot.truth o }
+{
+    match o {
+        Some(Value::Bool(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether the innermost caller takes the value into its own frame (`ot.local_caller`).
+fn local_caller(cs: &[Suspended]) -> bool
+    ensures { result ≡ ot.local_caller cs.now }
+{
+    if cs.len() == 0 {
+        return false;
+    }
+    match &cs[cs.len() - 1].dest {
+        Dest::ToSsa(_) => true,
+        Dest::ToPlace(Target::ToSlot(_)) => true,
+        Dest::ToPlace(Target::ToGlobal(_, _)) => false,
+    }
+}
+
+/// Statement `i` of a code, from 1 (`xs.stmt_at`).
+fn stmt_at(c: &Code, i: usize) -> Option<&XStmt>
+    ensures { xs.stmt_at c.now i ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
+{
+    if i == 0 {
+        return None;
+    }
+    code::statements(c).get(i - 1)
+}
+
+/// The statement that the task's next turn runs: none if an answer from outside is awaited, or there is no fuel or no such
+/// statement.
+fn next_stmt<'a>(own: &'a Code, bodies: &'a Option<Vec<Code>>, t: &Parked) -> Option<(&'a Code, &'a Stmt)>
+    ensures {
+        (c : _) → result ≡ Some c → (f : ℕ) × (tu.Parked.pending t.now ≡ none) × (tu.Parked.fuel t.now ≡ f + 1)
+          × (spec.code_at own.now bodies.now (tu.Parked.code t.now) ≡ some c.0.now) × (spec.stmt_at c.0.now (tu.Parked.pc t.now) ≡ some (xs.julia c.1.now))
+    }
+{
+    if t.pending.is_some() {
+        return None;
+    }
+    if t.fuel == 0 {
+        return None;
+    }
+    let Some(ci) = code_at(own, bodies, t.code) else {
+        return None
+    };
+    match stmt_at(ci, t.pc) {
+        Some(XStmt::Julia(st)) => Some((ci, st)),
+        _ => None,
+    }
+}
+
+/// Whether the task's next turn is its own business (`ot.own`): it reads and writes its frame only.
+pub fn own_turn(own: &Code, bodies: &Option<Vec<Code>>, t: &Parked) -> bool
+    ensures { result ≡ true → ot.own (tu.task own.now bodies.now t.now) ≡ true }
+{
+    let Some((_, st)) = next_stmt(own, bodies, t) else {
+        return false
+    };
+    match st {
+        Stmt::Atom(x) => held(&t.frame, x).is_some(),
+        Stmt::Assign(Target::ToSlot(_), Rhs::Atom(x)) => held(&t.frame, x).is_some(),
+        Stmt::Goto(_) => true,
+        Stmt::GotoIfNot(x, _) => truth(held(&t.frame, x)),
+        Stmt::Newvar(_) => true,
+        Stmt::Isdefined(_) => true,
+        Stmt::StaticParam(k) => static_at(&t.frame.statics, *k).is_some(),
+        Stmt::Leave(_) => true,
+        Stmt::Ret(x) => held(&t.frame, x).is_some() && local_caller(&t.callers),
+        _ => false,
+    }
+}
+
+/// Whether a value has no free variable of a type in it (`calm.closed_isa`).
+fn closed_isa(vs: &[Value]) -> bool
+    ensures { result ≡ true → calm.closed_isa vs.now ≡ true }
+{
+    if vs.len() != 2 {
+        return false;
+    }
+    match &vs[1] {
+        Value::Type(base::values::TyRef::TyA(_), _) => open_handle(&vs[0]).is_none(),
+        _ => false,
+    }
+}
+
+/// Whether the builtin `n` only asks (`calm.base_asks`).
+fn base_asks(n: &[u8], vs: &[Value], m: &Machine) -> bool
+    ensures { result ≡ true → calm.base_asks n.now vs.now m.now ≡ true }
+{
+    let k = ops::op_of(n);
+    if same(n, b"kwcall") {
+        return false;
+    }
+    let plain = !ops::proc_op(k) && !ops::is_println(k) && !ops::is_print(k);
+    if !plain && !ops::is_typeof(k) && !ops::is_fieldtype(k) && !(ops::is_isa(k) && closed_isa(vs)) {
+        return false;
+    }
+    if k != 0 {
+        return true;
+    }
+    match read_base(m.frame.at, n, &m.process) {
+        Outcome::Ok(Value::Function(_, _)) => true,
+        Outcome::Ok(_) => false,
+        Outcome::Thrown(_) => true,
+    }
+}
+
+/// Whether a call only asks the definitions (`calm.call_asks`): it starts a body, or a builtin that neither looks at the heap
+/// nor tells anything.
+fn call_asks(ci: &Code, xs: &[Operand], m: &Machine) -> bool
+    ensures { result ≡ true → calm.call_asks ci.now xs.now m.now ≡ true }
+{
+    if xs.len() == 0 {
+        return false;
+    }
+    let (f, args) = xs.split_at(1);
+    if is_kwcall(&f[0]) | is_rethrow(&f[0], args) | is_apply_iterate(&f[0]) {
+        return false;
+    }
+    let Values::Done(vs) = reads(ci, args, m) else {
+        return false
+    };
+    if by_name(&f[0]) {
+        if is_apply_type(&f[0]) | is_where_op(&f[0]) | is_declare_op(&f[0]) {
+            return false;
+        }
+        return match callee(ci, &f[0], m) {
+            Named::Done(n) => base_asks(&n, &vs, m),
+            Named::Fail(_) => false,
+        };
+    }
+    match read(ci, &f[0], m) {
+        Outcome::Ok(fv) => match builtins::builtin_of(&fv) {
+            Some(n) => base_asks(&n, &vs, m),
+            None => match fv {
+                Value::Function(_, _) => true,
+                _ => false,
+            },
+        },
+        Outcome::Thrown(_) => false,
+    }
+}
+
+/// Whether two lists of types are the same (`ask.same_nodes`).
+fn same_nodes(a: &[Node], b: &[Node]) -> bool
+    ensures { result ≡ true → ask.same_nodes a.now b.now ≡ true }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !same_node(&a[i], &b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The machine on which a turn that only asks is tried: the task's frame, and the process without its cells and events.
+fn bare_machine(t: &Parked, p: &Process) -> Machine
+    ensures { result ≡ ot.mach (tu.Parked.frame t.now) (tu.Parked.flight t.now) (ask.bare p.now) }
+{
+    let mut q = copy_process(p);
+    q.trace = Vec::new();
+    q.store.heap = Vec::new();
+    Machine { frame: t.frame.clone(), process: q, flight: t.flight.clone() }
+}
+
+fn reads_well(ci: &Code, x: &Operand, m: &Machine) -> bool
+    ensures { result ≡ true → ask.is_some (ask.found none ci.now (ask.reads x.now) m.now) ≡ true }
+{
+    match read(ci, x, m) {
+        Outcome::Ok(_) => true,
+        Outcome::Thrown(_) => false,
+    }
+}
+
+/// Whether the call that `c` stands for goes on, where `n` callers wait already (`tu.quick`).
+fn quick(ci: &Code, bodies: &Option<Vec<Code>>, c: Called, n: usize) -> bool
+    ensures { result ≡ true → tu.quick spec.depth bodies.now n c ≡ true }
+{
+    match c {
+        Called::Ready(_) => true,
+        Called::Enter(k, _) => {
+            if k == 0 {
+                return false;
+            }
+            code_at(ci, bodies, k).is_some() & (n < room())
+        }
+        Called::Asked(_) => false,
+    }
+}
+
+/// Whether the call `xs` only asks, and goes on: `n` callers wait already.
+fn calls_well(ci: &Code, bodies: &Option<Vec<Code>>, xs: &[Operand], m: Machine, n: usize) -> bool
+    ensures { result ≡ true → (c : spec.Called) × (ask.found bodies.now ci.now (ask.calls xs.now) m ≡ some c) × (tu.quick spec.depth bodies.now n c ≡ true) }
+{
+    let mut m = m;
+    if bodies.is_none() {
+        return false;
+    }
+    if !call_asks(ci, xs, &m) {
+        return false;
+    }
+    let had = m.process.store.defs.store.clone();
+    let r = s_call(ci, xs, &mut m, bodies);
+    let SValued::Done(c) = r else {
+        return false
+    };
+    if m.process.trace.len() != 0 {
+        return false;
+    }
+    if !same_nodes(&m.process.store.defs.store, &had) {
+        return false;
+    }
+    quick(ci, bodies, c, n)
+}
+
+/// Whether the task's next turn only asks the definitions of `p` (`ask.onward`): it reads a constant, starts a call whose
+/// types are all made, or is the task's last.
+pub fn onward_turn(own: &Code, bodies: &Option<Vec<Code>>, t: &Parked, p: &Process) -> bool
+    ensures { result ≡ true → ask.is_some (ask.onward true spec.depth (tu.task own.now bodies.now t.now) p.now) ≡ true }
+{
+    let Some((ci, st)) = next_stmt(own, bodies, t) else {
+        return false
+    };
+    match st {
+        Stmt::Atom(x) => reads_well(ci, x, &bare_machine(t, p)),
+        Stmt::Assign(Target::ToSlot(_), Rhs::Atom(x)) => reads_well(ci, x, &bare_machine(t, p)),
+        Stmt::Call(xs) => calls_well(ci, bodies, xs, bare_machine(t, p), t.callers.len()),
+        Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs)) => calls_well(ci, bodies, xs, bare_machine(t, p), t.callers.len()),
+        Stmt::Ret(x) => {
+            if t.callers.len() != 0 {
+                return false;
+            }
+            reads_well(ci, x, &bare_machine(t, p))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the task's next turn is free, for an order of turns (`TaskOrders`' `free_left`).
+pub fn free_turn(own: &Code, bodies: &Option<Vec<Code>>, t: &Parked, p: &Process) -> bool
+    ensures { result ≡ true → (ot.own (tu.task own.now bodies.now t.now) || ask.is_some (ask.onward true spec.depth (tu.task own.now bodies.now t.now) p.now)) ≡ true }
+{
+    if own_turn(own, bodies, t) {
+        return true;
+    }
+    onward_turn(own, bodies, t, p)
+}
+
+/// The cell whose field a turn reads or writes.
+#[derive(Clone, Copy, Drop)]
+pub struct Touch {
+    pub cell: usize,
+    pub writes: bool,
+}
+
+/// Whether `g` is the builtin `name` of Core, called by its name or as a value in the frame (`ot.Callee`).
+fn is_callee(fr: &Frame, g: &Operand, name: &[u8]) -> bool
+    ensures { result ≡ true → (ci : _) → ot.Callee ci fr.now name.now g.now }
+{
+    match g {
+        Operand::Global(Module::Core, n) => same(n, name),
+        Operand::Ssa(_) => match held(fr, g) {
+            Some(fv) => match builtins::builtin_of(&fv) {
+                Some(n) => same(&n, name),
+                None => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// The object and the field that two operands name: its declaration, its cell, its type's name and the field's.
+fn object_field(fr: &Frame, a: &Operand, x: &Operand) -> Option<(u32, u32, Vec<u8>, Vec<u8>)>
+    ensures { (r : _) → result ≡ Some r → (ci : _) → (ot.held ci fr.now a.now ≡ some (bas.ref r.0 r.1 r.2)) × (ot.held ci fr.now x.now ≡ some (bas.symbol r.3)) }
+{
+    let Some(Value::Ref(d, c, n)) = held(fr, a) else {
+        return None
+    };
+    let Some(Value::Symbol(l)) = held(fr, x) else {
+        return None
+    };
+    Some((d, c, *n, *l))
+}
+
+/// The cell whose field the task's next turn reads or writes, if that is what it does (`tu.Touches`).
+pub fn field_turn(own: &Code, bodies: &Option<Vec<Code>>, t: &Parked, p: &Process) -> Option<Touch>
+    ensures { (r : types.turns-Touch) → result ≡ Some r → tu.Touches (tu.task own.now bodies.now t.now) p.now r.cell r.writes }
+{
+    let Some((_, st)) = next_stmt(own, bodies, t) else {
+        return None
+    };
+    if bodies.is_none() {
+        return None;
+    }
+    let xs = match st {
+        Stmt::Call(xs) => xs,
+        Stmt::Assign(Target::ToSlot(_), Rhs::Call(xs)) => xs,
+        _ => return None,
+    };
+    if (xs.len() != 3) & (xs.len() != 4) {
+        return None;
+    }
+    let Some((d, c, n, l)) = object_field(&t.frame, &xs[1], &xs[2]) else {
+        return None
+    };
+    let c = c as usize;
+    if c >= p.store.heap.len() {
+        return None;
+    }
+    let y = &p.store.heap[c];
+    let fs = fields_of(&p.store.defs.decls, d);
+    let Some(k) = find_field(&fs, &l) else {
+        return None
+    };
+    if xs.len() == 3 {
+        if !is_callee(&t.frame, &xs[0], b"getfield") {
+            return None;
+        }
+        if k >= y.fields.len() {
+            return None;
+        }
+        return match read_slot(&y.fields[k]) {
+            Outcome::Ok(_) => Some(Touch { cell: c, writes: false }),
+            Outcome::Thrown(_) => None,
+        };
+    }
+    if !is_callee(&t.frame, &xs[0], b"setfield!") {
+        return None;
+    }
+    let Some(v) = held(&t.frame, &xs[3]) else {
+        return None
+    };
+    if write_misfit(&p.store.seals, b"setfield!", d, &n, &fs, k, 0, &p.store.defs).is_some() {
+        return None;
+    }
+    let mut ds = p.store.defs.clone();
+    match field_value(b"setfield!", &mut ds, d, k, &v) {
+        Outcome::Ok(_) => {
+            if same_nodes(&ds.store, &p.store.defs.store) {
+                Some(Touch { cell: c, writes: true })
+            } else {
+                None
+            }
+        }
+        Outcome::Thrown(_) => None,
+    }
+}
