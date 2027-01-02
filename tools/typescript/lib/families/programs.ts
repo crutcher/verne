@@ -68,12 +68,12 @@ export function inProgram(made: Made, all: Placed[], file: string): { text: stri
     o.push(...types.map((T, i) => `  (${!m.only ? lam("") + record(T) : (m.only === "signed") === (i % 2 === 1) ? (i % 2 ? "λ e. op.cc_no e" : "λ e. op.cc_yes e") : lam("e") + record(T)})`));
   } else o.push(`${id}-known : ${kb ? kb + " → " : ""}${known}`, unfold, `${id}-known${b.names.map(n => " " + n).join("")} = ${record("int64")}`);
   const d = law.d, e = law.e;
-  o.push(`pub ${id} : ${b.dom ? b.dom + " " : ""}{ms : List Entry} {bs : List Code} {w : Version} {p : Process} → ip.Here ms bs w p (${id}-types${t}) ${id}-relies`);
-  o.push(`  → cl.Calls bs w p (ip.after (${id}-types${t}) p) ${head} ${args} ${vA(law.result)} ${d} ${e}`);
+  o.push(`pub ${id}-method : ${b.dom ? b.dom + " " : ""}{ms : List Entry} {bs : List Code} {w : Version} {p : Process} → ip.Here ms bs w p (${id}-types${t}) ${id}-relies`);
+  o.push(`  → rt.Method bs w p (ip.after (${id}-types${t}) p) ${head} ${args} ${vA(law.result)} ${d - 1} ${e}`);
   // The processes between the calls, and what holds in each.
   const P = [`(ip.after ((${own}) ∷ []) p)`]; for (const k of calls) P.push(`(ip.after (${k}) ${P.at(-1)})`);
   if (m.named) o.push("unfolding running");
-  o.push(`${id} ${b.uses}${b.uses ? " " : ""}{ms} {bs} {w} {p} h =`, `  let h0 : ip.Here ms bs w ${P[0]} ${rest(0)} ${id}-relies = ip.next ((${own}) ∷ []) ${rest(0)} h in`);
+  o.push(`${id}-method ${b.uses}${b.uses ? " " : ""}{ms} {bs} {w} {p} h =`, `  let h0 : ip.Here ms bs w ${P[0]} ${rest(0)} ${id}-relies = ip.next ((${own}) ∷ []) ${rest(0)} h in`);
   calls.forEach((k, i) => {
     const u = used[i]!.p!;
     o.push(`  let k${i} : ip.Here ms bs w ${P[i]} (${k}) ${where(u, file)}${u.law.m.id}-relies = ip.part (${k}) ${rest(i + 1)} ${places(relies, u.relies).replace(" H ", ` h${i} `)} in`);
@@ -91,7 +91,9 @@ export function inProgram(made: Made, all: Placed[], file: string): { text: stri
     throw new Cannot("a builtin that reads the program's types", n.field);
   });
   const body = `${F}${id}-body bs w ${P.join(" ")}${r.values.map(v => ` nm.${v}_v`).join("")}${b.uses ? " " + b.uses : ""}${fields.length ? ` (record { ${fields.join("; ")} })` : ""}${un ? ` ${F}${id}_un` : ""} ${F}${id}_site ${F}${id}_n ${value(m.f)}`;
-  o.push(`  cl.enters-calls (ip.${m.named ? "enters_named" : "enters"} ${value(m.f)} (${m.args.map(sample).concat("[]").join(" ∷ ")}) ${args} ${F}${id}_n ${code}${m.named ? " " + isBytes(m.f) : ""} (${id}-known${t}${m.only ? " s" : ""}${b.names.map(n => " " + n).join("")}) ${m.named ? "" : isBytes(m.f) + " "}h refl) (${body})`);
+  o.push(`  record { p1 = _; n = _; c = _; fv = _; entering = ip.${m.named ? "enters_named" : "enters"} ${value(m.f)} (${m.args.map(sample).concat("[]").join(" ∷ ")}) ${args} ${F}${id}_n ${code}${m.named ? " " + isBytes(m.f) : ""} (${id}-known${t}${m.only ? " s" : ""}${b.names.map(n => " " + n).join("")}) ${m.named ? "" : isBytes(m.f) + " "}h refl; body = ${body} }`);
+  o.push(`pub ${id} : ${b.dom ? b.dom + " " : ""}{ms : List Entry} {bs : List Code} {w : Version} {p : Process} → ip.Here ms bs w p (${id}-types${t}) ${id}-relies`);
+  o.push(`  → cl.Calls bs w p (ip.after (${id}-types${t}) p) ${head} ${args} ${vA(law.result)} ${d} ${e}`, `${id} ${b.uses}${b.uses ? " " : ""}h = rt.method-calls (${id}-method ${b.uses}${b.uses ? " " : ""}h)`);
   return { text: o.join("\n"), placed: { law, relies, family: fam } };
 }
 
@@ -125,6 +127,7 @@ from Rattle.eval.specs.Process use Process
 from Rattle.eval.specs.Store use Version
 use Rattle.lower.specs.Lemmas.Calls as cl
 use Rattle.lower.specs.Lemmas.Drive as dr
+use Rattle.lower.specs.Lemmas.Returns as rt
 use Rattle.lower.specs.Lemmas.InProgram as il
 from Rattle.lower.specs.Lemmas.Opened use parsing, running
 use Rattle.prelude_laws.specs.Lemmas.Builtins as bu
