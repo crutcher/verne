@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { equationScript, equations, blocks, blocksIn, constantOf, differs, expansions, expansionScript, fileLayout, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sources, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
+import { blocks, blocksIn, constantOf, differs, equations, equationScript, expansions, expansionScript, fileLayout, MAX_BLOCK_BYTES, MAX_FILE_BYTES, packed, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sources, specFile, SYS_DIR, sysFrom, TABLE_SIZE } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -39,17 +39,15 @@ test("the generated files hold a constant for each file, their concatenation and
   expect(out).toContain("//! - `p/a.jl` (`A_JL`)");
   expect(out).toContain("pub const A_JL: [u8; 2] = [97, 10];\n");
   expect(out).toContain("pub const B_2_JL: [u8; 1] = [98];\n");
-  expect(out).toContain('    } else if i == 1 {\n        b"b.jl"\n    } else {\n        b""\n    }');
-  expect(out).toContain("    base::print::append(&mut out, &A_JL);\n    base::print::append(&mut out, &B_2_JL);\n    out\n}");
+  expect(out).toContain('    } else if j == 1 {\n        b"b.jl"\n    } else {\n        b""\n    }');
+  expect(out).toContain("    while i < FILE_COUNT {\n        base::print::append(&mut out, file_text(i));\n        i += 1;\n    }\n    out\n}");
   const spec = specFile(parts);
-  expect(spec).toContain("prelude = (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL)");
-  expect(spec).toContain('file_name i = cond (eqb i 0) (bytes "a.jl") (cond (eqb i 1) (bytes "b.jl") ([]))');
+  expect(spec).toContain("texts_0 = prelude_text-A_JL ∷ prelude_text-B_2_JL ∷ []");
+  expect(spec).toContain("prelude = flatten texts");
+  expect(spec).toContain('names_0 = bytes "a.jl" ∷ bytes "b.jl" ∷ []');
   const proof = proofFile(parts);
-  expect(proof).toContain("  let s0 : known.borrow-append.new ≡ ([] ++ prelude_text-A_JL) = known.append.ensures.value ∙ ap (λ o. o ++ prelude_text-A_JL) known.new-out.ensures.value in");
-  expect(proof).toContain("  let s1 : known.borrow-append-2.new ≡ (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL) = known.append-2.ensures.value ∙ ap (λ o. o ++ prelude_text-B_2_JL) s0 in");
-  expect(proof).toContain("  unfold prelude in s1");
-  expect(proof).toContain("elim known.if-i-eq0.branch [");
-  expect(proof).toContain("elim way0.if-i-eq1.branch [");
+  expect(proof).toContain("elim known.if-j-eq0.branch [");
+  expect(proof).toContain("elim way0.if-j-eq1.branch [");
   expect(pinsFile([]).endsWith("pub const PINS: [u64; 0] = [];\n")).toBe(true);
 });
 
@@ -59,7 +57,27 @@ test("a pin's places are those of its bytes, its file named by index (#2911, #29
   const all = Buffer.concat([a, b]);
   const pins = pinsOf([{ bytes: a }, { bytes: b }]);
   expect(pins.map((p) => [String.fromCharCode(all[p.start]!), p.file, p.line])).toEqual([["f", 0, 2], ["a", 1, 10]]);
-  expect(pinsFile([{ bytes: a }, { bytes: b }])).toContain(`pub const PINS: [u64; 2] = [${22n * 2n ** 24n + 2n}, ${(24n + 23n) * 2n ** 24n + 65536n + 10n}];`);
+  expect(pinsFile([{ bytes: a }, { bytes: b }])).toContain(`pub const PINS: [u64; 2] = [${22n * 2n ** 32n + 2n}, ${(24n + 23n) * 2n ** 32n + 65536n + 10n}];`);
+});
+
+test("a pin holds the text of all of Base: 4 MB in 1,000 files (#4608)", () => {
+  const p = { start: 4 * 2 ** 20, file: 1_000, line: 65_535 };
+  const n = packed(p);
+  // as `cli/specs/Places.antt` takes it apart, in 64 bits
+  expect([n / 4294967296n, (n / 65536n) % 65536n, n % 65536n]).toEqual([BigInt(p.start), BigInt(p.file), BigInt(p.line)]);
+  expect(packed({ start: 2 ** 24 - 1, file: 2 ** 16 - 1, line: 2 ** 16 - 1 })).toBeLessThan(2n ** 64n);
+  for (const q of [{ ...p, start: 2 ** 24 }, { ...p, file: 2 ** 16 }, { ...p, line: 2 ** 16 }]) expect(() => packed(q)).toThrow("doesn't fit its bits");
+});
+
+test(`the proof grows in a line with the files, which stand in tables of ${TABLE_SIZE} (#4608)`, () => {
+  const made = (n: number) => Array.from({ length: n }, (_, i) => part(`p/f${i}.jl`, `f${i}.jl`, "x\n"));
+  const sizes = [1, 2, 3].map((k) => proofFile(made(k * 10 * TABLE_SIZE)).length);
+  // twice and three times the files, less than a tenth over twice and three times the proof
+  expect(sizes[1]! / sizes[0]!).toBeLessThan(2.2);
+  expect(sizes[2]! / sizes[0]!).toBeLessThan(3.3);
+  const out = rattleFile(made(TABLE_SIZE + 1));
+  expect(out).toContain(`    let table = i / ${TABLE_SIZE};\n    let j = i % ${TABLE_SIZE};\n    if table == 0 {\n        file_text_0(j)\n    } else if table == 1 {\n        file_text_1(j)\n`);
+  expect(specFile(made(TABLE_SIZE + 1))).toContain(`texts_1 = prelude_text-F${TABLE_SIZE}_JL ∷ []`);
 });
 
 test("each generated file's start counts bytes in the joined text (#4030)", () => {
@@ -68,11 +86,11 @@ test("each generated file's start counts bytes in the joined text (#4030)", () =
   const out = rattleFile(parts);
   expect(out).toContain("pub const FILE_COUNT: u64 = 2;");
   expect(out).toContain("pub const PRELUDE_LEN: usize = 5;");
-  expect(out).toContain('    } else if i == 1 {\n        &SYS_B_JL\n    } else {\n        b""\n    }');
-  expect(out).toContain("    } else if i == 1 {\n        3\n    } else {\n        0\n    }");
+  expect(out).toContain('    } else if j == 1 {\n        &SYS_B_JL\n    } else {\n        b""\n    }');
+  expect(out).toContain("const STARTS: [usize; 2] = [0, 3];");
   const spec = specFile(parts);
-  expect(spec).toContain("file_text i = cond (eqb i 0) (prelude_text-A_JL) (cond (eqb i 1) (prelude_text-SYS_B_JL) ([]))");
-  expect(spec).toContain("file_start i = cond (eqb i 0) (0) (cond (eqb i 1) (3) (0))");
+  expect(spec).toContain("texts_0 = prelude_text-A_JL ∷ prelude_text-SYS_B_JL ∷ []");
+  expect(spec).toContain("starts = 0 ∷ 3 ∷ []");
 });
 
 test("a file over the limit, or whose pins name two rc1 files, is refused", () => {
@@ -82,11 +100,16 @@ test("a file over the limit, or whose pins name two rc1 files, is refused", () =
   writeFileSync(join(src, "a.jl"), "#@ base/a.jl:1-1\nx\n#@ base/b.jl:1-1\ny\n");
   writeFileSync(join(src, "big.jl"), "#".repeat(MAX_FILE_BYTES + 1));
   writeFileSync(join(src, "c.jl"), "# no pin\n");
+  // one block may be longer, up to what a constant may hold
+  const block = (n: number) => "#@ base/d.jl:1-1\n" + "x".repeat(n - 18) + "\n";
+  writeFileSync(join(src, "d.jl"), block(MAX_BLOCK_BYTES));
+  writeFileSync(join(src, "e.jl"), block(MAX_BLOCK_BYTES + 1));
   const got = partsOf(dir);
-  expect(got.parts.map((p) => [p.constant, p.rc1])).toEqual([["A_JL", "a.jl"], ["BIG_JL", "big.jl"], ["C_JL", "c.jl"]]);
-  expect(got.problems.length).toBe(2);
+  expect(got.parts.map((p) => [p.constant, p.rc1])).toEqual([["A_JL", "a.jl"], ["BIG_JL", "big.jl"], ["C_JL", "c.jl"], ["D_JL", "d.jl"], ["E_JL", "d.jl"]]);
+  expect(got.problems.length).toBe(3);
   expect(got.problems[0]).toContain("more than one rc1 file");
-  expect(got.problems[1]).toContain(`${MAX_FILE_BYTES + 1} bytes`);
+  expect(got.problems[1]).toContain(`${MAX_FILE_BYTES + 1} bytes, over the ${MAX_FILE_BYTES}`);
+  expect(got.problems[2]).toContain(`${MAX_BLOCK_BYTES + 1} bytes, over the ${MAX_BLOCK_BYTES}`);
 });
 
 test("the prelude's own pins are its blocks', and each file is under the limit", () => {
