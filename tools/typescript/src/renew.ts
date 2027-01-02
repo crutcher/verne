@@ -69,13 +69,6 @@ function settle(): string[] {
   return left;
 }
 
-/** Whether the prelude runs, which the process that Verne starts from is made of (`//crates/verne/stored:bytes`): asked when
- * `files.jl` changed, since a statement can go in by itself and still stop the whole. Null, or what the printer says. */
-function stops(): string | null {
-  const r = spawnSync("bazel", ["build", "--norun_validations", `//${cratePath("stored")}:bytes`], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
-  return r.status === 0 ? null : (/^prelude_print: .*$/m.exec(r.stderr ?? "")?.[0] ?? `bazel build //${cratePath("stored")}:bytes fails`);
-}
-
 /** How many commits changed the crates since `files.jl` was written. */
 function grown(): void {
   const at = spawnSync("git", ["log", "-1", "--format=%H", "--", FILES], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
@@ -94,7 +87,7 @@ function list(): number {
     const reads = [...(g.inputs ?? [])];
     console.log(`${String(++n).padStart(2)}  ${g.gen}${g.keyed ? " (slow: by its key)" : ""}${g.builds ? ` (after ${g.builds})` : ""}`);
     if (reads.length > 0) console.log(`      reads ${reads.length > 4 ? `${reads.slice(0, 3).join(", ")} and ${reads.length - 3} more` : reads.join(", ")}`);
-    console.log(`      writes ${g.outputs.length > 4 ? `${g.outputs.slice(0, 3).join(", ")} and ${g.outputs.length - 3} more` : g.outputs.join(", ")}`);
+    console.log(`      writes ${g.outputs.length === 0 ? "nothing but its key" : g.outputs.length > 4 ? `${g.outputs.slice(0, 3).join(", ")} and ${g.outputs.length - 3} more` : g.outputs.join(", ")}`);
   }
   return 0;
 }
@@ -193,16 +186,30 @@ function toJulia(path: string): number {
 /** The prelude's pinned text against the reference Julia's own (`prelude.ts --check`). */
 const preludeCheck = () => (spawnSync(process.execPath, [join(ROOT, "tools/typescript/src/prelude.ts"), "--check"], { cwd: ROOT, stdio: "inherit" }).status === 0 ? 0 : 1);
 
+/** The reference Julia's binary where `$JULIA` names another one: the tools take `$JULIA` as it is, so they would leave out
+ * every comparison with Julia. Null where `$JULIA` isn't set or is the reference, or where no reference is installed. */
+function otherThanJulia(): string | null {
+  if (process.env.JULIA === undefined || haveReferenceJulia()) return null;
+  const r = spawnSync(join(ROOT, "tools/shell/julia_probe.sh"), ["--bindir"], { cwd: ROOT, encoding: "utf8" });
+  return r.status === 0 ? join(r.stdout.trim(), "julia") : null;
+}
+
 function check(more: string[]): number {
+  const julia = otherThanJulia();
+  if (julia !== null) {
+    console.log(`$JULIA isn't Julia ${referenceJulia()}, so this runs with ${julia}`);
+    return spawnSync(process.execPath, [import.meta.path, "--check", ...more], { cwd: ROOT, stdio: "inherit", env: { ...process.env, JULIA: julia } }).status ?? 1;
+  }
+  const have = haveReferenceJulia();
   let bad = generated(["--check", ...more]) === 0 ? 0 : 1;
-  if (haveReferenceJulia()) bad ||= preludeCheck();
-  else console.log("the prelude's text isn't compared with Julia's: the reference isn't installed");
+  if (have && preludeCheck() !== 0) bad = 1;
   const { keep, drop } = settling(lines(git("ls-files", "-u")), new Set(mergedAsGenerated()));
   if (keep.size + drop.length > 0) {
     console.log(`${keep.size + drop.length} generated file(s) are in conflict`);
     bad = 1;
   }
   grown();
+  if (!have) console.log(`\nNOT CHECKED, since Julia ${referenceJulia()} isn't installed: the prelude's text against Julia's, and every generator that says "skipped" above`);
   if (bad) console.log("\nSomething is stale: bun tools/typescript/src/renew.ts");
   return bad;
 }
@@ -229,15 +236,8 @@ export function main(argv: string[]): number {
     console.log(`still in conflict, and written by hand; settle these first, then run this again:\n${left.map((l) => `  ${l}`).join("\n")}`);
     return 1;
   }
-  const wholeFiles = () => (existsSync(join(ROOT, FILES)) ? readFileSync(join(ROOT, FILES), "utf8") : "");
-  const before = wholeFiles();
   const failed = fix([], true, false, mode === "--grow" ? generators().filter((g) => g.grows).map((g) => g.gen) : []);
   if (mode !== "--grow") grown();
-  if (!failed && wholeFiles() !== before) {
-    const why = stops();
-    console.log(why === null ? "the prelude runs as a whole, and Verne starts from it" : `the prelude doesn't run: ${why}`);
-    if (why !== null) return 1;
-  }
   return failed || (haveReferenceJulia() ? preludeCheck() : 0);
 }
 

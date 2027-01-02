@@ -35,7 +35,8 @@ bump, most rows are already there.
    person's. Read these, in this order:
    - each line `gone`: a block of the prelude whose text the new Base doesn't have. Read the new definition, and
      take it or keep the block out; `prelude.ts --check`, which the command runs last, fails until each is settled.
-     The blocks that Verne writes differently from Base (`differs`) cite the same lines and need the same look;
+     No block may differ from the lines it cites, but for the two kinds whose pin says so: `expanded` and `made L`
+     hold what those lines make, and the check runs them in Julia instead;
    - the diff of `crates/verne/lower/prelude/files.jl`: what now goes in of Base's whole files, and what no longer
      does. A statement that left took its methods with it;
    - the diffs of the tables, where a name or method that went away may be one that a spec names.

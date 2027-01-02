@@ -5,7 +5,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { capped, checkOne, generators, KEYS, keyOf, main, mergedAsGenerated, mergeKeys, owning, readKeys, regenCommand, writeKeys } from "./generated.ts";
+import { capped, checkOne, generators, KEYS, keyOf, main, mergedAsGenerated, mergeKeys, owning, PRELUDE_RUNS, readKeys, regenCommand, writeKeys } from "./generated.ts";
+import { reason } from "./prelude_runs.ts";
 
 let root = "";
 const gen = [process.execPath, "gen.ts"];
@@ -73,6 +74,23 @@ test("a keyed generator's key follows its outputs, Base's source and the Julia, 
   expect([...readKeys(path)]).toEqual([["tools/julia/a.jl", "1"], ["tools/julia/z.jl", "2"]]);
 });
 
+test("that the prelude runs is recorded for its text, without Julia, after all that the build reads (#4561)", () => {
+  const gens = generators();
+  const at = (gen: string) => gens.findIndex((g) => g.gen === gen);
+  const g = gens[at(PRELUDE_RUNS)]!;
+  for (const before of ["tools/typescript/src/prelude.ts", "tools/julia/prelude_methods.jl", "tools/julia/apart_names.jl"]) expect(at(before)).toBeLessThan(at(PRELUDE_RUNS));
+  expect(g.inputs).toEqual(["crates/verne/lower/src/prelude_text.rt"]);
+  const text = join(root, "prelude_text.rt");
+  writeFileSync(text, "one\n");
+  const key = keyOf({ ...g, inputs: [text] }, null);
+  expect(keyOf({ ...g, inputs: [text] }, { id: "1.15.0", base: "/nowhere" })).toBe(key);
+  writeFileSync(text, "two\n");
+  expect(keyOf({ ...g, inputs: [text] }, null)).not.toBe(key);
+  expect(() => keyOf(gens[at("tools/julia/apart_names.jl")]!, null)).toThrow("no key without the reference Julia");
+  expect(reason("ERROR: x\nprelude_print: complex.jl threw Unsupported(1584)\nINFO: y", "//a:b")).toBe("prelude_print: complex.jl threw Unsupported(1584)");
+  expect(reason("ERROR: x", "//a:b")).toBe("bazel build //a:b fails");
+});
+
 test("a keyed generator's inputs are in its key, and naming none leaves the key as it was", () => {
   const out = join(root, "out2.txt");
   const input = join(root, "table.tsv");
@@ -90,10 +108,10 @@ test("a keyed generator's inputs are in its key, and naming none leaves the key 
   expect(keyOf({ ...g, inputs: [input] }, julia)).not.toBe(key);
 });
 
-test("the slow Julia generators are keyed, and only Julia ones", () => {
+test("the slow Julia generators are keyed, and besides them only the check that the prelude runs", () => {
   const keyed = generators().filter((g) => g.keyed).map((g) => g.gen);
   expect(keyed).toContain("tools/julia/base_methods.jl");
-  for (const g of generators().filter((g) => g.keyed)) expect(g.needs).toBe("julia");
+  expect(generators().filter((g) => g.keyed && g.needs !== "julia").map((g) => g.gen)).toEqual([PRELUDE_RUNS]);
 });
 
 test("a generator that needs Julia runs under the 1 GB cap, and no other (#2774)", () => {
