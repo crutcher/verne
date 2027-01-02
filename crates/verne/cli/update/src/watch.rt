@@ -1,0 +1,438 @@
+//! A program run from a Base, one turn of the machine at a time: what anybody can see of it, and the calls that enter given bodies.
+
+use ast::Expr;
+use base::values::{Exception, ExceptionKind, Outcome, Value};
+use cli::Ending;
+use eval::eval_ir::{Root, State};
+use eval::foreign::Region;
+use eval::process::{Event, Process};
+use crate::own;
+use lower::run::{advance_with, begin_program_from, code_inside, inside, Ended, Going};
+use lower::unmet::updated;
+use platform::Reference;
+
+/// A run is cut after this many turns.
+pub const MOST: u64 = 3000000;
+/// No more different calls than this are kept of a run.
+const CALLS: usize = 300;
+
+/// A call that entered a body: the turn, the body, and the call as Julia would write it, if that can be written.
+#[derive(Clone, Drop)]
+pub struct Call {
+    pub turn: u64,
+    pub body: usize,
+    pub text: Vec<u8>,
+    pub written: bool,
+}
+
+/// How a run ended.
+#[derive(Clone, Drop, PartialEq)]
+pub enum How {
+    /// By itself, well or with an error that the program didn't catch.
+    Ended,
+    /// Cut by `MOST`, or out of `verne`'s own fuel.
+    Cut,
+    /// It asked for something outside of the program that has no fixed answer, by this name.
+    Asked(Vec<u8>),
+    /// Verne can't run it yet.
+    Refused(Vec<u8>),
+    /// It loads another file, with `include` or `using`.
+    Loads,
+}
+
+/// What a run showed: a stretch of output to stdout (1) or stderr (2), and the turn that wrote it.
+#[derive(Clone, Drop)]
+pub struct Piece {
+    pub to: u8,
+    pub text: Vec<u8>,
+    pub turn: u64,
+}
+
+#[derive(Drop)]
+pub struct Ran {
+    pub how: How,
+    pub shown: Vec<Piece>,
+    pub turns: u64,
+    pub calls: Vec<Call>,
+    /// The first call that Verne answered with code of its own where Base would run a body in `watched`.
+    pub own: Option<Call>,
+    /// Whether Base would run that very body for the call, and not only may come to it.
+    pub sure: bool,
+    /// The functions that print or raise an error, which Verne answered with code of its own. What Base would call there isn't followed.
+    pub shut: Vec<Vec<u8>>,
+    /// The error that it ended with lists methods, with their lines.
+    pub lists: bool,
+}
+
+fn lists_places(e: &Exception) -> bool {
+    match e {
+        Exception::MethodCandidates(_, _, _) => true,
+        Exception::MethodAmbiguity(_, _, _) => true,
+        Exception::MethodInstance(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// The text of what is heard, by where it goes.
+fn heard(out: &mut Vec<Piece>, events: Vec<Event>, src: &[u8], turn: u64) {
+    for e in events {
+        let (to, text) = match e {
+            Event::Write(eval::process::Stream::Stdout, b) => (1, b),
+            Event::Write(eval::process::Stream::Stderr, b) => (2, b),
+            Event::Uncaught(x) => {
+                let mut b: Vec<u8> = Vec::new();
+                cli::render_uncaught(&x, &mut b);
+                (2, b)
+            }
+            Event::Log(l) => {
+                let mut b: Vec<u8> = Vec::new();
+                cli::render_log(b"program", src, &l, &mut b);
+                (2, b)
+            }
+        };
+        out.push(Piece { to, text, turn });
+    }
+}
+
+/// A value as Julia would write it; false if it can only be described.
+pub fn write(out: &mut Vec<u8>, v: &Value, p: &Process, deep: u32) -> bool {
+    match v {
+        Value::Tuple(xs) => {
+            out.push(b'(');
+            let all = listed(out, xs, p, deep);
+            out.extend_from_slice(if xs.len() == 1 { b",)" } else { b")" });
+            all
+        }
+        Value::Int8(_) => typed(out, b"Int8", v),
+        Value::Int16(_) => typed(out, b"Int16", v),
+        Value::Int32(_) => typed(out, b"Int32", v),
+        Value::Int128(_, _) => typed(out, b"Int128", v),
+        Value::BigInt(_) => typed(out, b"big", v),
+        Value::Ref(i, _, name) => {
+            out.extend_from_slice(name);
+            let at = *i as usize;
+            if deep == 0 || at >= p.store.heap.len() {
+                out.extend_from_slice(b"(...)");
+                return false;
+            }
+            out.push(b'(');
+            let all = listed(out, &p.store.heap[at].fields, p, deep - 1);
+            out.push(b')');
+            all
+        }
+        Value::Instance(_, name, fields) => match &**fields {
+            Value::Tuple(xs) if xs.len() > 0 && !starts(name, b"NamedTuple") => {
+                out.extend_from_slice(name);
+                out.push(b'(');
+                let all = listed(out, xs, p, deep);
+                out.push(b')');
+                all
+            }
+            _ => {
+                eval::builtins::show_value(out, v);
+                true
+            }
+        },
+        Value::BigFloat(_) => {
+            let mut text: Vec<u8> = Vec::new();
+            eval::builtins::show_value(&mut text, v);
+            let exact = short_float(&text);
+            if exact {
+                out.extend_from_slice(b"big(");
+            }
+            out.extend_from_slice(&text);
+            if exact {
+                out.push(b')');
+            }
+            exact
+        }
+        Value::Sub(text, off, len) => {
+            let text: &Vec<u8> = text;
+            let start = *off as usize;
+            let mut last = start + *len as usize;
+            if *len == 0 || last > text.len() {
+                eval::builtins::show_value(out, v);
+                return false;
+            }
+            last -= 1;
+            while last > start && text[last] & 0xc0 == 0x80 {
+                last -= 1;
+            }
+            out.extend_from_slice(b"SubString(");
+            eval::builtins::show_value(out, &Value::Str(Box::new(text.clone())));
+            out.extend_from_slice(b", ");
+            eval::builtins::show_value(out, &Value::Int(start as u64 + 1));
+            out.extend_from_slice(b", ");
+            eval::builtins::show_value(out, &Value::Int(last as u64 + 1));
+            out.push(b')');
+            true
+        }
+        Value::Undef | Value::Ptr(_, _, _) => {
+            eval::builtins::show_value(out, v);
+            false
+        }
+        _ => {
+            eval::builtins::show_value(out, v);
+            true
+        }
+    }
+}
+
+pub fn starts(t: &[u8], s: &[u8]) -> bool {
+    t.len() >= s.len() && &t[..s.len()] == s
+}
+
+/// Whether `big` of the `Float64` of this text is the number that the text says: it has at most 15 digits, and the digits behind the
+/// point are a sum of halves, quarters and so on.
+fn short_float(t: &[u8]) -> bool {
+    if t == b"NaN" || t == b"Inf" || t == b"-Inf" {
+        return true;
+    }
+    let mut digits = 0;
+    let mut behind = false;
+    let mut part: u64 = 0;
+    let mut fives: u64 = 1;
+    for &c in t {
+        if c == b'.' {
+            behind = true;
+        } else if c >= b'0' && c <= b'9' {
+            digits += 1;
+            if digits > 15 {
+                return false;
+            }
+            if behind {
+                part = part * 10 + (c - 48) as u64;
+                fives *= 5;
+            }
+        } else if c != b'-' {
+            return false;
+        }
+    }
+    part % fives == 0
+}
+
+/// Values with commas between them.
+fn listed(out: &mut Vec<u8>, xs: &[Value], p: &Process, deep: u32) -> bool {
+    let mut all = true;
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        all &= write(out, &xs[i], p, deep);
+    }
+    all
+}
+
+fn typed(out: &mut Vec<u8>, name: &[u8], v: &Value) -> bool {
+    out.extend_from_slice(name);
+    out.push(b'(');
+    eval::builtins::show_value(out, v);
+    out.push(b')');
+    true
+}
+
+/// The call that has just entered its body: the function is the first argument, and a body that takes any number of arguments has the
+/// last ones in a tuple.
+fn call(s: &State, turn: u64, isva: bool, nargs: usize) -> Call {
+    let p = &s.m.process;
+    let slots = &s.m.frame.slots;
+    let mut text: Vec<u8> = Vec::new();
+    let mut written = true;
+    let mut first = true;
+    for i in 0..nargs {
+        if i >= slots.len() {
+            break;
+        }
+        let Some(v) = &slots[i] else {
+            written = false;
+            continue;
+        };
+        if i == 0 {
+            let mut f: Vec<u8> = Vec::new();
+            written &= write(&mut f, v, p, 3);
+            if starts(&f, b"Main.") {
+                text.extend_from_slice(&f[5..]);
+            } else {
+                text.extend_from_slice(&f);
+            }
+            text.push(b'(');
+            continue;
+        }
+        let mut all: Vec<Value> = Vec::new();
+        match v {
+            Value::Tuple(xs) if isva && i + 1 == nargs => all = xs.clone(),
+            _ => all.push(v.clone()),
+        }
+        for x in &all {
+            if !first {
+                text.extend_from_slice(b", ");
+            }
+            first = false;
+            written &= write(&mut text, x, p, 3);
+        }
+    }
+    text.push(b')');
+    Call { turn, body: s.code - 1, text, written }
+}
+
+/// A call that Verne is about to answer with code of its own.
+fn own_call(a: &own::Asked, s: &State, turn: u64, body: usize) -> Call {
+    let p = &s.m.process;
+    let mut text: Vec<u8> = Vec::new();
+    let mut written = write(&mut text, &a.f, p, 3);
+    text.push(b'(');
+    match &a.args {
+        None => {
+            written = false;
+            text.extend_from_slice(b"...");
+        }
+        Some(vs) => for i in 0..vs.len() {
+            if i > 0 {
+                text.extend_from_slice(b", ");
+            }
+            written &= write(&mut text, &vs[i], p, 3);
+        },
+    }
+    text.push(b')');
+    Call { turn, body, text, written }
+}
+
+/// Runs `top` from `base`, and keeps the first calls that enter a body in `watched`.
+pub fn run(base: &Process, top: Expr, src: &[u8], watched: &[usize]) -> Ran {
+    let mut shapes: Vec<Option<(bool, usize)>> = Vec::new();
+    if let Some(b) = &base.store.bodies {
+        for _ in b {
+            shapes.push(None);
+        }
+        for &i in watched {
+            shapes[i] = Some((b[i].isva, b[i].nargs));
+        }
+    }
+    let mut obs: Vec<Event> = Vec::new();
+    let mut env = Reference { next: base.store.heap.len(), regions: Vec::<Region>::new() };
+    let mut out = Ran { how: How::Cut, shown: Vec::new(), turns: 0, calls: Vec::new(), own: None, sure: false, shut: Vec::new(), lists: false };
+    let mut asks = own::start(base, watched);
+    let mut now = begin_program_from(Root::Machine, semantics::profile::cli().limits.fuel, top, base.clone());
+    let mut deep = 0;
+    let mut sure = false;
+    loop {
+        if out.turns >= MOST {
+            return out;
+        }
+        let mut mine: Option<Call> = None;
+        if watched.len() > 0 && !sure {
+            if let (Some(c), Some(s)) = (code_inside(&now), inside(&now)) {
+                if let Some(a) = asks.next(c, s) {
+                    if let Some(body) = asks.method(&a, s) {
+                        if asks.sure || out.own.is_none() {
+                            mine = Some(own_call(&a, s, out.turns + 1, body));
+                        }
+                    }
+                }
+            }
+        }
+        let g = advance_with(1, now, &mut obs, &mut env);
+        out.turns += 1;
+        if obs.len() > 0 {
+            let mut events: Vec<Event> = Vec::new();
+            core::mem::swap(&mut events, &mut obs);
+            heard(&mut out.shown, events, src, out.turns);
+        }
+        match g {
+            Going::More(r) => {
+                match inside(&r) {
+                    None => deep = 0,
+                    Some(s) => {
+                        let d = s.callers.len();
+                        if d > deep {
+                            mine = None;
+                        }
+                        if d > deep && s.code > 0 && s.code <= shapes.len() && out.calls.len() < CALLS {
+                            if let Some((isva, nargs)) = shapes[s.code - 1] {
+                                let c = call(s, out.turns, isva, nargs);
+                                let mut new = true;
+                                for o in &out.calls {
+                                    if o.body == c.body && o.text == c.text {
+                                        new = false;
+                                        break;
+                                    }
+                                }
+                                if new {
+                                    out.calls.push(c);
+                                }
+                            }
+                        }
+                        deep = d;
+                    }
+                }
+                if mine.is_some() {
+                    out.own = mine;
+                    sure = asks.sure;
+                    out.sure = sure;
+                }
+                now = r;
+            }
+            Going::Needs(_, _, _, _) => {
+                out.how = How::Loads;
+                return out;
+            }
+            Going::Over(e, _, _) => {
+                if mine.is_some() {
+                    out.own = mine;
+                    sure = asks.sure;
+                    out.sure = sure;
+                }
+                out.shut = asks.shut;
+                end(&mut out, e);
+                return out;
+            }
+        }
+    }
+}
+
+/// Whether `lower`'s checker knows that the program `src`, run from `old`, enters none of the bodies `changed`, which `new` has
+/// otherwise. A yes stands for the theorem `lu.Updated` (`lower/lemmas/Unmet.antt`).
+pub fn proved(old: &Process, new: &Process, src: &[u8], changed: &[usize]) -> bool {
+    let (Some(top), Some(news)) = (lower::parse_top(src), &new.store.bodies) else {
+        return false;
+    };
+    let mut marks: Vec<bool> = Vec::new();
+    for _ in news {
+        marks.push(false);
+    }
+    for &i in changed {
+        marks[i] = true;
+    }
+    let mut env = Reference { next: old.store.heap.len(), regions: Vec::<Region>::new() };
+    updated(&marks, news, semantics::profile::cli().limits.fuel, top, old.clone(), &mut env).is_some()
+}
+
+fn end(out: &mut Ran, e: Ended) {
+    let ending = cli::ending_at(false, e);
+    let mut text: Vec<u8> = Vec::new();
+    match &ending {
+        Ending::Ran(Outcome::Ok(_)) => {
+            out.how = How::Ended;
+            return;
+        }
+        Ending::RanOut | Ending::TooLarge | Ending::Ran(Outcome::Thrown(Exception::Exhausted)) => return,
+        Ending::Ran(Outcome::Thrown(Exception::ForeignUnbound(_, n))) => {
+            out.how = How::Asked(n.clone());
+            return;
+        }
+        _ => {}
+    }
+    cli::report(&ending, &mut text);
+    if let Ending::Ran(Outcome::Thrown(x)) = &ending {
+        if x.kind() == ExceptionKind::Unsupported {
+            out.how = How::Refused(text);
+            return;
+        }
+        out.lists = lists_places(x);
+    }
+    out.how = How::Ended;
+    let mut all: Vec<u8> = b"ERROR: ".to_vec();
+    all.extend_from_slice(&text);
+    let turn = out.turns;
+    out.shown.push(Piece { to: 2, text: all, turn });
+}

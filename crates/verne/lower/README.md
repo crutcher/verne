@@ -918,6 +918,23 @@ means; its clause `means` states it.
 
 cli's `never_binds` is this from Base's process, through the binary's foreign binding.
 
+## Whether an update of Base changes nothing for a program (`unmet.rt`, #4565)
+
+`updated(changed, news, fuel, top, p, env)` takes Base's bodies anew, `news`, and a mark for each one to take from them. It runs the
+program `top` once from process `p` with the marked bodies shut, its output dropped. It gives the process that the program ends in if
+`news` has as many bodies, each marked one takes as many arguments and names as many as before, the program loads no file, and no
+statement is cut: out of fuel, or in a shut body. Otherwise it gives nothing, which means that it doesn't know. `specs/Unmet.antt` is
+what it computes, `lemmas/Unmet.antt` what a yes means; its clause `means` states it.
+
+| Name | Says |
+|---|---|
+| `Updated`, `updated` | **A yes is a theorem about the program's two runs**, beside any environment binding that is told each event and lets every write succeed: from `p`, and from `p` with the marked bodies taken from `news`, it ends alike (`ProgramUpdate`'s `Ends`). It shows the same and ends with the same value or error, but that an error which lists methods may give other lines and other names of their arguments. |
+| `Means`, `means` | The same for any two lists of bodies that differ where `changed` marks it (`Differ`: the premises `shapes` and `kept` of `program-unmet`). `unmet`, without `news`, gives this. |
+| `walk-met`, `all-told` | From the check to the theorem's premise: a program that it passes enters no marked body, also beside a binding that is told the events. |
+| `Fits`, `differ` | New bodies that fit, and that `patch`, which takes the marked ones from them, then differs as the theorem asks. |
+
+`//crates/verne/cli/update` is the command that uses it.
+
 ## Whether a call still picks the same method after a program (`keeps_call.rt`, #4386)
 
 That a program never binds `!=` doesn't say that `1 != 1` is still `false` after it:
@@ -952,6 +969,20 @@ the prelude, such as `+` of two `Int64`s, is a `false`. An argument that is an o
 | `bodies-stay` | The program's statements add their methods' bodies after those that were there. |
 
 cli's `keeps_call` is this from Base's process, through the binary's foreign binding.
+
+## Exported lemmas (`lemmas/ProgramUpdate.antt`, `lemmas/MarksBodies.antt`, #4566)
+
+**Will a new version of Base's methods change what my program does?** The same program, of any number of statements, runs in two
+processes that differ in the bodies of Base's methods alone. `changed` says which methods may differ; the others are the same but
+for their place in the file (`kept`). A changed method takes as many arguments as before (`shapes`), and there are as many methods.
+
+| Name | Says |
+|---|---|
+| `program-unmet` | **A program that never enters a changed method does the same under both**: it prints the same and ends after the same statement with the same value or error, in the same process but for Base's bodies (`Ends`). Nothing is asked of the new methods. |
+| `program-updated` | **One that does enter them does the same if each such call comes out alike** (`Mends`, asked along the walk of the old program, `Walk`). Changed methods may call each other, loop and throw. |
+| `rest-unmet`, `rest-updated` | The same from the middle of a statement, as a program goes on after a file that it asked for. |
+| `same-ending` | "The same" is exact unless the old program ends with an error that lists methods: then their places may differ, and after an ambiguous call their parameters' names. |
+| `marked-moves`, `load-moves` (`MarksBodies`) | Lowering a statement and the driver's marks read Base's bodies only by their number. |
 
 ## Exported lemmas (`lemmas/StatementsBy.antt`, #4418)
 

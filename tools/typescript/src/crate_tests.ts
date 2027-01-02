@@ -20,6 +20,7 @@ import { crates, read } from "../lib/repo.ts";
 export const HOMES: Record<string, string> = {
   "crates/rattle/bench/tests/host": "crates/rattle/bench/tests/host", // a test program: its sh_test runs it
   "crates/verne/cli/batch": "crates/verne/cli/batch", // its sh_test runs it beside `verne`
+  "crates/verne/cli/update": "crates/verne/cli/update", // its sh_test compares its answers
   "crates/verne/syntax": "crates/verne/syntax/matchers", // the parser's unit tests (and the lexer's)
 };
 
