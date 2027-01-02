@@ -479,7 +479,9 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 
 **The induction, `pass-refines`.**
 - **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
-- **What `Supp` leaves out:** only a chain ending in a lone operator; it covers every form `lower` lowers (#436). It asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
+- **What `Supp` leaves out:** a chain ending in a lone operator, and 14 forms of definitions (`Supp … = ⊥`, #975); it covers every other form `lower` lowers (#436).
+- **`abstract type T <: S end` is covered (#975):** `reval` runs the machine's own step on its process (`rv.own_r (declare_type_v t v)`), so nothing is defined twice. `proofs/OwnStep.antt` shows that such a step reads the process alone, tells nothing, and goes on or throws; `define-sim` is the case for any statement with such a step.
+- **`Supp` on destructuring:** it asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
 - **`try` (`SuppCatch`, #3710):** covered with a `catch` and no `else` or `finally`, when the body's own code declares nothing (`Mild`), and it ends or throws (`Calm`). `reval` handles a throw as the machine does (`rv.resumed`): in the world where the `try` began, and not at all once the current module has a new binding, where both refuse (R1565, #3140). `proofs/TryPrint.antt` shows both of calls with one literal, in sequence, blocks and nested `try`s, with any method bodies (`proofs/SaysHeard.antt`'s `says-hears` and `says-hears-in`); `proofs/TryBroken.antt` runs one under a broken pipe.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
@@ -882,7 +884,7 @@ the process's bodies only if the statement defines a method (`base_of`, `has_def
 `stmt_bodies` gives the statement's bodies. `run_one` runs a statement with the program's bodies so far
 (`run_code`): before the program defines anything (`bodies` none), by `eval_ir`, as before; from its
 first definition on, a method's or `function g end`'s (`next_bodies`), by `eval`'s `eval_ir_in`, which
-dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out (`Supp` is `⊥` for them), and the M4 theorem
+dispatches a call even with no bodies (`g(1)` is a `MethodError`). The refinement theorem leaves definitions out, but for an abstract type (`Supp` is `⊥` for them, #975), and the M4 theorem
 keeps its statements, which define nothing (`flat-no-def`), on the old path: its `MatchesP` now says
 the program has defined nothing (`bodies` none). The test `runs_definitions` runs nine programs.
 ## Exported lemmas (`lemmas/ValidRun.antt`, `ValidBase.antt`, #4391)
