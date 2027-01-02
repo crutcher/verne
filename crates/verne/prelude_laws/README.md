@@ -68,8 +68,8 @@ pub greater : (T : IntType) → (x : ℤ) → (y : ℤ) → In T x → In T y �
 ```
 
 Beside it stands `greater-body`, which holds in every process that keeps the record `greater_needs`: here, that `<` is still
-Base's, and the law of `<` at these arguments. It is about the method's body once it is entered, not about the call getting to this
-method. [LAWS.md](LAWS.md) has a row for each law, with all that its record asks for, and a list of the methods that the script was
+Base's. If the body calls other methods, as `cmp` calls `isless`, the record also has their laws at these arguments. `NAME-body` is
+about the method's body once it is entered, not about the call getting to this method. [LAWS.md](LAWS.md) has a row for each law, with all that its record asks for, and a list of the methods that the script was
 asked for and couldn't do, with the reason.
 
 To add a method, add a line to `tools/typescript/lib/families/table.ts`, with the result in a form that a reader wants if the code's
