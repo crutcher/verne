@@ -6,7 +6,8 @@ use cli::Ending;
 use eval::eval_ir::{Root, State};
 use eval::foreign::Region;
 use eval::process::{Event, Process};
-use lower::run::{advance_with, begin_program_from, inside, Ended, Going};
+use crate::own;
+use lower::run::{advance_with, begin_program_from, code_inside, inside, Ended, Going};
 use lower::unmet::updated;
 use platform::Reference;
 
@@ -53,6 +54,12 @@ pub struct Ran {
     pub shown: Vec<Piece>,
     pub turns: u64,
     pub calls: Vec<Call>,
+    /// The first call that Verne answered with code of its own where Base would run a body in `watched`.
+    pub own: Option<Call>,
+    /// Whether Base would run that very body for the call, and not only may come to it.
+    pub sure: bool,
+    /// The functions that Verne answered with code of its own, and where it can't be told what Base would call.
+    pub shut: Vec<Vec<u8>>,
     /// The error that it ended with lists methods, with their lines.
     pub lists: bool,
 }
@@ -268,6 +275,28 @@ fn call(s: &State, turn: u64, isva: bool, nargs: usize) -> Call {
     Call { turn, body: s.code - 1, text, written }
 }
 
+/// A call that Verne is about to answer with code of its own.
+fn own_call(a: &own::Asked, s: &State, turn: u64, body: usize) -> Call {
+    let p = &s.m.process;
+    let mut text: Vec<u8> = Vec::new();
+    let mut written = write(&mut text, &a.f, p, 3);
+    text.push(b'(');
+    match &a.args {
+        None => {
+            written = false;
+            text.extend_from_slice(b"...");
+        }
+        Some(vs) => for i in 0..vs.len() {
+            if i > 0 {
+                text.extend_from_slice(b", ");
+            }
+            written &= write(&mut text, &vs[i], p, 3);
+        },
+    }
+    text.push(b')');
+    Call { turn, body, text, written }
+}
+
 /// Runs `top` from `base`, and keeps the first calls that enter a body in `watched`.
 pub fn run(base: &Process, top: Expr, src: &[u8], watched: &[usize]) -> Ran {
     let mut shapes: Vec<Option<(bool, usize)>> = Vec::new();
@@ -281,12 +310,26 @@ pub fn run(base: &Process, top: Expr, src: &[u8], watched: &[usize]) -> Ran {
     }
     let mut obs: Vec<Event> = Vec::new();
     let mut env = Reference { next: base.store.heap.len(), regions: Vec::<Region>::new() };
-    let mut out = Ran { how: How::Cut, shown: Vec::new(), turns: 0, calls: Vec::new(), lists: false };
+    let mut out = Ran { how: How::Cut, shown: Vec::new(), turns: 0, calls: Vec::new(), own: None, sure: false, shut: Vec::new(), lists: false };
+    let mut asks = own::start(base, watched);
     let mut now = begin_program_from(Root::Machine, semantics::profile::cli().limits.fuel, top, base.clone());
     let mut deep = 0;
+    let mut sure = false;
     loop {
         if out.turns >= MOST {
             return out;
+        }
+        let mut mine: Option<Call> = None;
+        if watched.len() > 0 && !sure {
+            if let (Some(c), Some(s)) = (code_inside(&now), inside(&now)) {
+                if let Some(a) = asks.next(c, s) {
+                    if let Some(body) = asks.method(&a, s) {
+                        if asks.sure || out.own.is_none() {
+                            mine = Some(own_call(&a, s, out.turns + 1, body));
+                        }
+                    }
+                }
+            }
         }
         let g = advance_with(1, now, &mut obs, &mut env);
         out.turns += 1;
@@ -301,6 +344,9 @@ pub fn run(base: &Process, top: Expr, src: &[u8], watched: &[usize]) -> Ran {
                     None => deep = 0,
                     Some(s) => {
                         let d = s.callers.len();
+                        if d > deep {
+                            mine = None;
+                        }
                         if d > deep && s.code > 0 && s.code <= shapes.len() && out.calls.len() < CALLS {
                             if let Some((isva, nargs)) = shapes[s.code - 1] {
                                 let c = call(s, out.turns, isva, nargs);
@@ -319,6 +365,11 @@ pub fn run(base: &Process, top: Expr, src: &[u8], watched: &[usize]) -> Ran {
                         deep = d;
                     }
                 }
+                if mine.is_some() {
+                    out.own = mine;
+                    sure = asks.sure;
+                    out.sure = sure;
+                }
                 now = r;
             }
             Going::Needs(_, _, _, _) => {
@@ -326,6 +377,12 @@ pub fn run(base: &Process, top: Expr, src: &[u8], watched: &[usize]) -> Ran {
                 return out;
             }
             Going::Over(e, _, _) => {
+                if mine.is_some() {
+                    out.own = mine;
+                    sure = asks.sure;
+                    out.sure = sure;
+                }
+                out.shut = asks.shut;
                 end(&mut out, e);
                 return out;
             }

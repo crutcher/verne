@@ -1,0 +1,347 @@
+//! The calls that Verne answers with code of its own where Base has a method. `5 <= 0x0a` runs Verne's own comparison, and the text of
+//! `<=(x::BitSigned, y::BitUnsigned)` is never read; `findfirst(f, (1, 2))` runs Verne's own search, and the helper that Base's method
+//! calls is never entered. A changed method behind such a call changes Julia, but not Verne. So for each such call this asks which method
+//! Base would run, and whether the changed methods can be reached from its text, by the names that it calls.
+
+use base::values::{Outcome, TyRef, Value};
+use dispatch::{dispatch, Dispatched};
+use eval::builtins::{builtin_of, fn_of_op};
+use eval::eval_ir::{call_type_d, read, State};
+use eval::ops::op_of;
+use eval::process::{Defs, Process};
+use ir::{Operand, Rhs, Stmt};
+use lexer::scan::same;
+use types::gstore::GNode;
+use types::Node;
+use xir::{XCode, XStmt};
+
+/// What is asked of a run.
+#[derive(Drop)]
+pub struct Own {
+    /// For each body of Base, the changed body that it is or may reach.
+    reach: Vec<Option<usize>>,
+    /// The functions that are or may reach a changed method, each with that method's body.
+    names: Vec<(Vec<u8>, usize)>,
+    /// A copy of the definitions to look calls up in, as of these numbers of types, declarations and methods in the run.
+    defs: Option<Defs>,
+    sizes: (usize, usize, usize),
+    seen: Vec<(u64, usize, Option<usize>, bool)>,
+    /// Whether the last answer of `method` is the very method that Base would run.
+    pub sure: bool,
+    /// The functions that Verne answered by itself, and that this can't look into.
+    pub shut: Vec<Vec<u8>>,
+}
+
+/// A call of an operation of Verne's: the operation, its function, and its arguments (none if they can't be told).
+#[derive(Drop)]
+pub struct Asked {
+    pub op: u64,
+    pub f: Value,
+    pub args: Option<Vec<Value>>,
+}
+
+/// The function that a method's signature is of, if it has just one name: its type's declaration.
+fn function_of(defs: &Defs, sig: &TyRef) -> Option<u32> {
+    let first = match sig {
+        TyRef::TyA(h) => match defs.store.get(*h as usize)? {
+            Node::Tuple(hs) | Node::Vararg(hs, _) => *hs.first()?,
+            _ => return None,
+        },
+        TyRef::TyG(g, _, _) => {
+            let mut at = *g as usize;
+            let mut left = 64;
+            loop {
+                if left == 0 {
+                    return None;
+                }
+                left -= 1;
+                match defs.g.get(at)? {
+                    GNode::All(_, _, _, body) => at = *body as usize,
+                    GNode::GTuple(hs) | GNode::GVararg(hs, _) => match defs.g.get(*hs.first()? as usize)? {
+                        GNode::Closed(h) => break *h,
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+        }
+    };
+    match defs.store.get(first as usize)? {
+        Node::Nominal(d) => Some(*d),
+        _ => None,
+    }
+}
+
+/// Whether Julia has the function in C, and no text in Base.
+fn in_c(n: &[u8]) -> bool {
+    let names: [&[u8]; 33] = [
+        b"===", b"\xe2\x89\xa1", b"typeof", b"isa", b"<:", b"getfield", b"setfield!", b"swapfield!", b"replacefield!", b"fieldtype", b"tuple",
+        b"throw", b"typeassert", b"isdefined", b"isdefinedglobal", b"getglobal", b"setglobal!", b"ifelse", b"sizeof", b"kwcall", b"TypeVar",
+        b"UnionAll", b"QuoteNode", b"LineNumberNode", b"declare_const", b"get_binding_type", b"_eval_using", b"_eval_import",
+        b"get_world_counter", b"vect", b"nameof", b"parentmodule", b"fullname",
+    ];
+    for m in &names {
+        if same(m, n) {
+            return true;
+        }
+    }
+    op_of(n) > op_of(b"ifelse")
+}
+
+/// Whether a function prints or makes an error. From there nearly all of Base can be reached, so these are named and not followed.
+fn speaks(n: &[u8]) -> bool {
+    let names: [&[u8]; 12] = [
+        b"print", b"println", b"string", b"show", b"repr", b"error", b"throw", b"print_to_string", b"showerror", b"print_within_stacktrace",
+        b"throw_boundserror", b"throw_inexacterror",
+    ];
+    for m in &names {
+        if same(m, n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A function's name as code calls it, from its type's: `mul_hi` from `typeof(Base.mul_hi)`.
+fn plain(n: &[u8]) -> &[u8] {
+    let n = match n.strip_prefix(b"typeof(") {
+        Some(r) => match r.strip_suffix(b")") {
+            Some(m) => m,
+            None => r,
+        },
+        None => n,
+    };
+    for q in [b"Base.".as_slice(), b"Core."] {
+        if let Some(r) = n.strip_prefix(q) {
+            return r;
+        }
+    }
+    n
+}
+
+fn find(names: &[(Vec<u8>, usize)], n: &[u8]) -> Option<usize> {
+    for (m, b) in names {
+        if same(m, n) {
+            return Some(*b);
+        }
+    }
+    None
+}
+
+/// The first of `names` that code mentions.
+fn mentions(c: &XCode, names: &[(Vec<u8>, usize)]) -> Option<usize> {
+    for s in &c.code {
+        let XStmt::Julia(st) = s;
+        let one: &[Operand] = match st {
+            Stmt::Call(xs) | Stmt::NewStruct(xs) | Stmt::Assign(_, Rhs::Call(xs)) => xs,
+            Stmt::Atom(x) | Stmt::Ret(x) | Stmt::Assign(_, Rhs::Atom(x)) => std::slice::from_ref(x),
+            _ => &[],
+        };
+        for x in one {
+            if let Operand::Global(_, n) = x {
+                if let Some(b) = find(names, n) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A function among the values that a call is given, also inside a tuple or an object, that is or may reach a changed method.
+fn given(v: &Value, names: &[(Vec<u8>, usize)], fuel: usize) -> Option<usize> {
+    if fuel == 0 {
+        return None;
+    }
+    match v {
+        Value::Function(_, n) => find(names, n),
+        Value::Instance(_, _, x) => given(x, names, fuel - 1),
+        Value::Tuple(xs) => {
+            for x in xs {
+                if let Some(b) = given(x, names, fuel - 1) {
+                    return Some(b);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Looks through Base as `p` has it. `watched` are the changed bodies.
+pub fn start(p: &Process, watched: &[usize]) -> Own {
+    let defs = &p.store.defs;
+    let mut reach: Vec<Option<usize>> = Vec::new();
+    let mut names: Vec<(Vec<u8>, usize)> = Vec::new();
+    let Some(bodies) = &p.store.bodies else {
+        return Own { reach, names, defs: None, sizes: (0, 0, 0), seen: Vec::new(), sure: false, shut: Vec::new() };
+    };
+    let mut owner: Vec<Option<u32>> = Vec::new();
+    for _ in bodies {
+        reach.push(None);
+        owner.push(None);
+    }
+    for e in &defs.table {
+        let b = e.method as usize;
+        if b < owner.len() {
+            owner[b] = function_of(defs, &e.sig);
+        }
+    }
+    for &b in watched {
+        reach[b] = Some(b);
+    }
+    loop {
+        let mut more = false;
+        for b in 0..bodies.len() {
+            if reach[b].is_none() {
+                reach[b] = mentions(&bodies[b], &names);
+            }
+            if let (Some(c), Some(d)) = (reach[b], owner[b]) {
+                let n = plain(&defs.decls[d as usize].name);
+                if !speaks(n) && find(&names, n).is_none() {
+                    names.push((n.to_vec(), c));
+                    more = true;
+                }
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    Own { reach, names, defs: None, sizes: (0, 0, 0), seen: Vec::new(), sure: false, shut: Vec::new() }
+}
+
+impl Own {
+    /// The call that the next move makes, if Verne may answer it by itself.
+    pub fn next(&self, ci: &XCode, s: &State) -> Option<Asked> {
+        if s.pending.is_some() {
+            return None;
+        }
+        let XStmt::Julia(st) = ci.code.get(s.pc.checked_sub(1)?)?;
+        let xs = match st {
+            Stmt::Call(xs) => xs,
+            Stmt::Assign(_, Rhs::Call(xs)) => xs,
+            _ => return None,
+        };
+        let (f, args) = xs.split_first()?;
+        if let Operand::Global(ir::Module::Core, n) = f {
+            if same(n, b"_apply_iterate") {
+                let (k, g) = self.op(ci, args.get(1)?, s)?;
+                let mut all: Vec<Value> = Vec::new();
+                for x in &args[2..] {
+                    match read(ci, x, &s.m) {
+                        Outcome::Ok(Value::Tuple(vs)) => all.extend_from_slice(&vs),
+                        _ => return Some(Asked { op: k, f: g, args: None }),
+                    }
+                }
+                return Some(Asked { op: k, f: g, args: Some(all) });
+            }
+            if same(n, b"kwcall") {
+                let (k, g) = self.op(ci, args.get(1)?, s)?;
+                return Some(Asked { op: k, f: g, args: None });
+            }
+        }
+        let (k, g) = self.op(ci, f, s)?;
+        let mut all: Vec<Value> = Vec::new();
+        for x in args {
+            match read(ci, x, &s.m) {
+                Outcome::Ok(v) => all.push(v),
+                Outcome::Thrown(_) => return None,
+            }
+        }
+        Some(Asked { op: k, f: g, args: Some(all) })
+    }
+
+    fn op(&self, ci: &XCode, f: &Operand, s: &State) -> Option<(u64, Value)> {
+        let (n, v) = match f {
+            Operand::Global(ir::Module::Base | ir::Module::Core, n) => {
+                let v = match fn_of_op(op_of(n)) {
+                    Some(v) => v,
+                    None => match read(ci, f, &s.m) {
+                        Outcome::Ok(v) => v,
+                        Outcome::Thrown(_) => return None,
+                    },
+                };
+                (n.clone(), v)
+            }
+            _ => match read(ci, f, &s.m) {
+                Outcome::Ok(v) => (builtin_of(&v)?, v),
+                Outcome::Thrown(_) => return None,
+            },
+        };
+        let k = op_of(&n);
+        if k == 0 || in_c(&n) { None } else { Some((k, v)) }
+    }
+
+    /// The changed method that Base would run for a call, or may come to.
+    pub fn method(&mut self, a: &Asked, s: &State) -> Option<usize> {
+        self.sure = false;
+        let name = builtin_of(&a.f).unwrap_or_default();
+        if speaks(&name) {
+            self.note(name);
+            return None;
+        }
+        let Some(vs) = &a.args else {
+            return find(&self.names, &name);
+        };
+        let now = &s.m.process.store.defs;
+        let sizes = (now.store.len(), now.decls.len(), now.table.len());
+        if self.defs.is_none() || self.sizes != sizes {
+            self.defs = Some(now.clone());
+            self.sizes = sizes;
+            self.seen.clear();
+        }
+        let defs = self.defs.as_mut()?;
+        let Some(ct) = call_type_d(defs, &a.f, vs) else {
+            return find(&self.names, &name);
+        };
+        for (k, c, r, sure) in &self.seen {
+            if *k == a.op && *c == ct {
+                self.sure = *sure;
+                return *r;
+            }
+        }
+        let mut told = true;
+        let r = match dispatch(&defs.store, &defs.decls, &defs.g, &defs.table, s.m.frame.at, ct as u32) {
+            Dispatched::Runs(k) => {
+                let b = defs.table[k].method as usize;
+                let r = match self.reach.get(b) {
+                    Some(r) => *r,
+                    None => None,
+                };
+                self.sure = r == Some(b);
+                r
+            }
+            _ => {
+                told = false;
+                find(&self.names, &name)
+            }
+        };
+        self.seen.push((a.op, ct, r, self.sure));
+        let r = match r {
+            Some(b) => Some(b),
+            None => {
+                let mut r = None;
+                for v in vs {
+                    if r.is_none() {
+                        r = given(v, &self.names, 8);
+                    }
+                }
+                r
+            }
+        };
+        if !told && r.is_none() {
+            self.note(name);
+        }
+        r
+    }
+
+    fn note(&mut self, n: Vec<u8>) {
+        for m in &self.shut {
+            if same(m, &n) {
+                return;
+            }
+        }
+        self.shut.push(n);
+    }
+}

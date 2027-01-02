@@ -4,11 +4,14 @@ You have a program, and a file of Julia's Base in two versions. `update_unproved
 says what the update changes for it (#4565): the first call that enters something changed, the first place where anybody could see a
 difference, and, where it can be written in Julia, a `@test` line that passes before the update and fails after it.
 
+The answers are about the program's run in Verne. Where Verne answers a call with code of its own, and Julia would run a changed method
+there or may come to one, the answer is "not known".
+
 Every answer has three fields, kept apart:
 
 - **what:** the same, different, or not known. "Not known" names the condition that failed.
-- **grounds:** what the answer stands on. *Proved*: the run with the old version calls no changed method, and a theorem says that the
-  run with the new one is then the same. *Both runs, to their ends*: each was made, and what they show was compared. *Both runs, up to a
+- **grounds:** what the answer stands on. *Proved*: Verne's run with the old version calls no changed method, and a theorem says that
+  its run with the new one is then the same. *Both runs, to their ends*: each was made, and what they show was compared. *Both runs, up to a
   turn*: one of them is still going after three million turns of Verne's machine.
 - **reach:** this run, or every program and every input.
 
@@ -47,8 +50,9 @@ Another program calls `isequal` nowhere, so it needs no second run:
 ```text
 tests/conformance/run/abstract_types.jl
   what     the same
-  grounds  proved: this run calls no changed method, and so the new version gives the same
+  grounds  proved: Verne's run calls no changed method, and so gives the same with the new version
   reach    this run
+  note     Verne has code of its own for `println`, and what Base's text calls there isn't looked at
 ```
 
 Of several changed methods it says which one makes the difference: it tries each alone, then pairs (`cause`).
@@ -71,6 +75,25 @@ value or error. The theorem itself is `program-unmet` (#4566), about every progr
   the whole across them. The command refuses such a program.
 - **Whoever listens** may only take out what the program writes, and every write has to succeed.
 
+- **Verne's run, not Julia's.** See the next section.
+
+## Calls that Verne answers by itself
+
+Verne has code of its own for some 80 functions that Julia has in Base, such as `<=`, `mod`, `length` and `println`, and then it doesn't
+read Base's text. `5 <= 0x0a` runs Verne's comparison, whatever an update makes of `<=(x::BitSigned, y::BitUnsigned)`. So the theorem's
+"calls no changed method" is right for Verne there, and says nothing about Julia. For each such call the command asks which method Base
+would run (`own.rt`):
+
+- **The changed method itself:** "not known", with the call.
+- **A method whose text may come to a changed one:** also "not known". This goes by the names that the text calls, without their types,
+  and so says "may" too often: `mod(5, 3)` may come to any changed `<=`. A note says what holds in Verne itself.
+- **Neither:** the answer stands.
+- **Printing and errors** (`println`, `string`, `error`, …): nearly all of Base can be reached from there. They are named in a note and
+  not followed, and neither are functions whose method Verne's Base doesn't have.
+
+It is tested, not proved, and a difference that Verne's two runs do show is always reported. The way out is to let such calls run
+Base's text in both versions.
+
 ## What it can't say yet
 
 - **Only bodies of methods.** A method that is added or removed, another signature, a constant or a type: "not known", with the name of
@@ -88,6 +111,6 @@ value or error. The theorem itself is `program-unmet` (#4566), about every progr
 The command itself is unproved: it prints what `lower`'s proved `updated` says, or compares two runs of the machine that `lower` proves.
 What would let it be proved is a spec of the comparison (`same.rt`, `watch.rt`) and of the pairing of statements (`change.rt`), #4565.
 
-`updates` asks it about the 14 updates of #4565 (eight from Julia's history and six made up) and about some that ask for a cause or for "not
-known", each against programs of `tests/conformance/run`, and compares the answers, without the numbers of turns
+The test `updates_test` asks it about the 14 updates of #4565 (eight from Julia's history and six made up) and about some that ask for
+a cause or for "not known", each against programs of `tests/conformance/run`, and compares the answers, without the numbers of turns
 (`updates.sh`, which also writes them anew). Every `@test` line was run with both Bases before it was printed.
