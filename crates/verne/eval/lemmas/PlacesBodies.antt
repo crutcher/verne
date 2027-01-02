@@ -3,18 +3,22 @@
 -- two situations alone, both errors: no method fits a call, or several fit equally well.
 --
 -- - `unplaced c`: the body `c` without its place; `blank bs`, a program's bodies without theirs.
+-- - `face c`: what a call from another body reads of `c`. Its parameters' names aren't there: they stand in
+--   the text of an ambiguous call's candidates alone.
 -- - `Near k h`: from every machine, `k` and `h` leave the same machine, and the same step but for the places
 --   in an error.
--- - **`near-s_step`**: a statement's step with the bodies `bs` is near its step with `blank bs`. The chain is
+-- - **`near-s_step`**: a statement's step with the bodies `bs` is near its step with any bodies `ns` of the
+--   same faces, and its own code without its place. The chain is
 --   `BodiesSeen`'s, one line for each form of call.
-from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌^◌
 from Rattle.base.specs use
-    Exception, Outcome, Value, fn_qualified, method_ambiguity, method_candidates, method_instance, ok, thrown
+    Exception, Outcome, Value, fn_qualified, method_ambiguity, method_candidates, method_instance, of_list, ok, thrown, tuple, unsupported
 use Rattle.dispatch.specs as dp
 from Rattle.dispatch.types use Ambiguous, Dispatched, Entry, GaveUp, NoMethod, Runs
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Closest as cl
+use Rattle.eval.specs.Code as co
 from Rattle.eval.specs.Code use Code
 use Rattle.eval.specs.Define as dn
 use Rattle.eval.specs.EvalIr as ev
@@ -22,7 +26,7 @@ use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.Unheld as uh
 from Rattle.eval.specs.EvalIr use Called, Machine, dispatch_type, frame_at, with_process
 from Rattle.eval.specs.Store use with_defs
-from Rattle.eval.specs.Lemmas.PlacesApart use apart, apart-twice, placeless, step_apart
+from Rattle.eval.specs.Lemmas.PlacesApart use apart, apart-twice, placeless, step_apart, uncalled
 from Rattle.eval.specs.Monad use MS, Step, bind, traverse
 from Rattle.eval.specs.Process use Defs, Process
 from Rattle.eval.specs.Store use base_globals_of, defs_of, seals_of
@@ -40,7 +44,7 @@ from Rattle.dispatch.types use Range
 from text.TextBytes use bytes
 from Rattle.xir.specs use XStmt, julia
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length
+from native.List use drop, get_elem?, length, replicate, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some, map as opt_map
@@ -51,6 +55,26 @@ unplaced c = record c { site = none }
 
 abbrev pub blank : List Code → List Code
 blank bs = map unplaced bs
+
+-- What a call reads of the body that it enters: how many arguments it takes, and the sizes of its frame.
+abbrev pub face : Option Code → Option (ℕ × Bool × ℕ × ℕ)
+face none = none
+face (some c) = some (co.nargs c, co.isva c, length (co.slotnames c), length (co.statements c))
+
+pub face-blank : (bs : List Code) (k : ℕ) → face (get_elem? (blank bs) k) ≡ face (get_elem? bs k)
+face-blank bs k = ap (λ o. face o) (get_elem?-map unplaced bs k) ∙ unplaced-face (get_elem? bs k)
+  where
+    unplaced-face : (o : Option Code) → face (opt_map unplaced o) ≡ face o
+    unplaced-face none = refl
+    unplaced-face (some c) = refl
+
+-- Two options of the same face: both none, or two bodies of the same numbers.
+faces : {B : Type 0} (o o' : Option Code) → face o ≡ face o' → (o ≡ none → o' ≡ none → B)
+  → ((c c' : Code) → o ≡ some c → o' ≡ some c' → face (some c) ≡ face (some c') → B) → B
+faces none none e n s = n refl refl
+faces none (some c) e n s = absurd (cc e)
+faces (some c) none e n s = absurd (cc e)
+faces (some c) (some c') e n s = s c c' refl refl e
 
 split : {A B : Type 0} (o : Option A) → (o ≡ none → B) → ((x : A) → o ≡ some x → B) → B
 split none n s = n refl
@@ -66,6 +90,29 @@ dispatch (Runs k) r n a g = r k refl
 dispatch NoMethod r n a g = n refl
 dispatch (Ambiguous xs) r n a g = a xs refl
 dispatch GaveUp r n a g = g refl
+
+-- A body entered, or arguments that it doesn't take (`m'`): its face decides which, and the frame that it starts in.
+entered : (k : ℕ) (c c' : Code) (fv : Value) (vs : List Value) (w : ℕ) (sp : List (Option Value)) (m m' : Machine)
+  → face (some c) ≡ face (some c')
+  → ◌≡◌ {A = Step Called × Machine}
+      (elim (ev.args_for c vs) [
+        | some xs ↦ (done (ev.enter k (ev.with_statics sp (ev.entry_frame k c (fv ∷ xs) w))), m)
+        | none ↦ (stop unsupported, m') ])
+      (elim (ev.args_for c' vs) [
+        | some xs ↦ (done (ev.enter k (ev.with_statics sp (ev.entry_frame k c' (fv ∷ xs) w))), m)
+        | none ↦ (stop unsupported, m') ])
+entered k c c' fv vs w sp m m' e = ap (λ o. elim o [ | none ↦ (stop unsupported, m') | some t ↦ by t ]) e
+  where
+    given : ℕ × Bool × ℕ × ℕ → Option (List Value)
+    given t = cond t.1
+      (cond (leb 2 t.0 && leb (t.0 - 2) (length vs)) (some (take (t.0 - 2) vs ++ (tuple (of_list (drop (t.0 - 2) vs)) ∷ []))) none)
+      (cond (eqb t.0 (suc (length vs))) (some vs) none)
+    by : ℕ × Bool × ℕ × ℕ → Step Called × Machine
+    by t = elim (given t) [
+      | some xs ↦ (done (ev.enter k (record {
+          slots = map some (fv ∷ xs) ++ replicate (t.2 - length (fv ∷ xs)) none; values = replicate t.3 none;
+          statics = sp; handlers = []; excs = []; at = w; code = k })), m)
+      | none ↦ (stop unsupported, m') ]
 
 -- ---- The same step but for places in an error
 
@@ -207,12 +254,9 @@ listed [] n c = n refl
 listed (x ∷ xs) n c = c x xs refl
 
 abbrev unsited : List Node × List (List ℕ × ℕ) × List ℕ → List Node × List (List ℕ × ℕ) × List ℕ
-unsited r = (r.0, placeless r.1, r.2)
+unsited r = (r.0, uncalled r.1, r.2)
 
-mod _ (bs : List Code) where
-  abbrev ns : List Code
-  ns = blank bs
-
+mod _ (ns bs : List Code) (looks : (k : ℕ) → face (get_elem? ns k) ≡ face (get_elem? bs k)) where
   abbrev A : Option (List Code)
   A = some ns
 
@@ -220,7 +264,8 @@ mod _ (bs : List Code) where
   B = some bs
 
   va : (k : ℕ) → ev.isva_at A k ≡ ev.isva_at B k
-  va k = rw (get_elem?-map unplaced bs k) (split (get_elem? bs k) (λ q. rw q refl) λ c q. rw q refl)
+  va k = faces (get_elem? ns k) (get_elem? bs k) (looks k) (λ p q. rw (p, q) refl)
+    λ c c' p q e. rw (p, q) (ap (λ o. elim o [ | none ↦ false | some t ↦ t.1 ]) e)
 
   mod _ (st : List Node) (ds : List Decl) (tb : List Entry) where
     score : (f : List ℕ) (w c : ℕ) (ts : List ℕ) (e : Entry)
@@ -282,19 +327,10 @@ mod _ (bs : List Code) where
                         (same (rf.demangle (Decl.name x)) 0))
                       (same [] (ev.hint_of ds d)))))
 
-    candidate : (f : List ℕ) (i : ℕ)
-        → (am.candidate st ds tb ns f i).0 ≡ (am.candidate st ds tb bs f i).0
-    candidate f i =
-        split (get_elem? tb i) (λ q. rw q refl)
-          λ e q.
-            let k = Entry.method e in
-            rw (q, get_elem?-map unplaced bs k)
-              (split (get_elem? bs k) (λ p. rw p refl) λ c p. rw p refl)
-
     candidates : (f is : List ℕ)
-        → placeless (am.candidates st ds tb ns f is) ≡ placeless (am.candidates st ds tb bs f is)
+        → uncalled (am.candidates st ds tb ns f is) ≡ uncalled (am.candidates st ds tb bs f is)
     candidates f [] = refl
-    candidates f (i ∷ is) = rw (candidate f i, candidates f is) refl
+    candidates f (i ∷ is) = ap (λ l. ([], 0) ∷ l) (candidates f is)
 
     ambiguity : (f app : List ℕ)
         → unsited (am.ambiguity st ds tb ns f app) ≡ unsited (am.ambiguity st ds tb bs f app)
@@ -345,8 +381,9 @@ mod _ (bs : List Code) where
                   (split (get_elem? tb k) (λ e. rw e refl)
                     λ a e.
                       let j = Entry.method a in
-                      rw (e, get_elem?-map unplaced bs j)
-                        (split (get_elem? bs j) (λ u. rw u refl) λ c u. rw u refl))))
+                      rw e
+                        (faces (get_elem? ns j) (get_elem? bs j) (looks j) (λ u v. rw (u, v) refl)
+                          λ c c' u v h. rw (u, v) (ap (λ z. pale z) (entered (suc j) c c' fv vs (frame_at m) _ _ _ h))))))
               (λ r. rw (r, closest-length ty.0 ds tb (ev.fn_shown fv) (frame_at m) ct) (
                 cond-at (unheld ct NoMethod) _ _ _ _ refl
                   (cond-at (reached ct) _ _ _ _ refl
@@ -545,17 +582,22 @@ mod _ (bs : List Code) where
     rhs (ir.rhs_call xs) = call xs
     rhs (ir.rhs_atom x) = near-same _ _ (ap (λ k. ev.ready_m (k x)) read)
 
-    local : ev.local_step A z ≡ ev.local_step B c
+    -- The bodies matter to one statement: a definition asks whether the body takes any number of arguments.
+    defined : (i : ℕ) (s : ir.Stmt) → ev.local_step A c i s ≡ ev.local_step B c i s
+    defined i (ir.define_method f ts [] b) = ap (λ h. ev.define_m c f ts b h) (va b)
+    defined i (ir.define_method f ts (v ∷ vs) b) = ap (λ h. ev.define_where c f ts (v ∷ vs) b h) (va b)
+    defined i s = refl
+
+    local : ev.local_step A z ≡ ev.local_step A c
     local =
-        let v : ev.isva_at A ≡ ev.isva_at B = fun_ext va in
         let imported : ev.define_import z ≡ ev.define_import c = rw (read, ev.define_import) refl in
         let define : ev.define_m z ≡ ev.define_m c = rw (imported, read, ev.define_m) refl in
         let define-w : ev.define_where z ≡ ev.define_where c = rw (read, ev.define_where) refl in
-        rw (define, define-w, v, read, ev.local_step) refl
+        rw (define, define-w, read, ev.local_step) refl
 
     via : (i : ℕ) (s : ir.Stmt)
         → Near (ev.plain_m (ev.local_step A z i s)) (ev.plain_m (ev.local_step B c i s))
-    via i s = near-same _ _ (ap (λ k. ev.plain_m (k i s)) local)
+    via i s = near-same _ _ (ap (λ k. ev.plain_m (k i s)) local ∙ ap (λ k. ev.plain_m k) (defined i s))
 
     -- **A statement** with the bodies as they stand, and with them and its own code without their places.
     pub near-s_step : (i : ℕ) (s : XStmt) → Near (ev.s_step A z i s) (ev.s_step B c i s)
