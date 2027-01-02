@@ -13,6 +13,7 @@ from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
 from std.Option use Option, some, none
+use Rattle.eval.specs.Heap as hp
 from Rattle.base.specs use fn_bare, fn_qualified, fn_in_base, TyRef
 from Rattle.eval.specs.BaseNames use is_base_export, is_func_export
 from Rattle.base.specs use Value, Values, vnil, vcons, ref, bool, symbol, module_v, function, typ, ty_a, ty_g, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, bigfloat, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
@@ -674,7 +675,8 @@ open_apply bs fv vs m = cond (ref_callee fv) (stop (open_refusal fv), m) (elim (
 -- (`ctor_refusal`, #3206).
 -- A call of a Base function the prelude holds only some of the reference's methods of is refused (R1584,
 -- #3031) where one of those it lacks may take the arguments and the method dispatch chose isn't surely more
--- specific (`uh.unheld`, `uh.win_ids`), nor one the program's own types settle (`uh.own_call`): dispatch among
+-- specific (`uh.unheld`, `uh.win_ids`), nor one that the program's own types settle, or two long tuples that the held
+-- methods compare as the reference's do (`uh.own_call`): dispatch among
 -- the held ones and the program's could choose another method than the reference's, or none where it has
 -- one. So is a constructor's call that one of Base's for any number or character crosses (`cr.crossed`, #1066).
 abbrev pub s_apply : Option (List Code) → ℕ → Value → List Value → MS Machine Called
@@ -1200,10 +1202,16 @@ eq_reach ss d n = (same n (bytes "==") && own_fn ss d (b.fn_of_op (b.op_of (byte
 -- builtin compares the elements by its own, so the call is refused (R1517). With no such
 -- method, the builtin's comparison of the program's values is rc1's generic `x === y` and
 -- `(x == y)::Bool` (the prelude's), and it answers. A program's value as the argument itself is
--- dispatch's: its method, or those generic ones.
+-- dispatch's: its method, or those generic ones. `isequal` of two tuples that the builtin compares only since #4638
+-- is refused wherever it may reach a program's method, which a function in them may have too.
+abbrev pub same_only : List Value → Bool
+same_only (tuple xs ∷ tuple ys ∷ []) = not (b.simple_order (tuple xs) && b.simple_order (tuple ys))
+same_only other = false
+
 abbrev pub eq_inside : List pr.Seal → pr.Defs → List ℕ → List Value → Bool
 eq_inside ss d n vs = (same n (bytes "==") || same n (bytes "isequal") || same n (bytes "<") || same n (bytes "<=")
   || same n (bytes "isless")) && prog_inside (pr.Defs.decls d) vs && (eq_reach ss d n || bases_in ss (pr.Defs.decls d) vs)
+  || same n (bytes "isequal") && same_only vs && eq_reach ss d n
 
 -- Whether a value read as a method's argument type is a type the program declared, other than a
 -- NamedTuple's (#2082), or a type name it declared with parameters, applied or not (#1237).
@@ -1341,12 +1349,46 @@ guarded bs n vs m = cond (eq_inside (seals_of (Machine.process m)) (defs_of (Mac
   (cond (made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m)) (base_globals_of (Machine.process m)) n vs) (stop (refused 1574), m)
     (builtin_run bs n vs m)))
 
+-- The Tuples in place of the two NamedTuples `n` compares where a method of Base's source may compare their
+-- elements (`nt.paired`, #4424): the prelude can't hold rc2's methods of `NamedTuple{n}`, which only do this.
+abbrev pub pair_for : List ℕ → List Value → Machine → Option (List Value)
+pair_for n (x ∷ y ∷ []) m = cond ((same n (bytes "==") || same n (bytes "isequal") || same n (bytes "<") || same n (bytes "isless"))
+    && meets_base n (x ∷ y ∷ []) m)
+  (nt.paired (pr.Defs.decls (defs_of (Machine.process m))) (same n (bytes "==") || same n (bytes "isequal")) x y) none
+pair_for n other m = none
+
+abbrev pub paired_for : List ℕ → List Value → Machine → List Value
+paired_for n vs m = elim (pair_for n vs m) [ | some us ↦ us | none ↦ vs ]
+
+-- Where `s_apply` ends because no method it holds takes the call: with the candidates' list, or refused for the sake of that
+-- list alone (R1582). Where it refuses otherwise, an unheld method may take the arguments.
+abbrev pub unmet : Step Called → Bool
+unmet (stop (method_candidates g xs c k)) = true
+unmet (stop (refused k)) = eqb k 1582
+unmet other = false
+
+-- `s_apply`'s answer to a call that no method takes, for `n`, by its outcome: `MethodError`, without the candidates, which
+-- are only those the prelude holds, or else `guarded`'s.
+abbrev pub no_match : Option (List Code) → List ℕ → List Value → Step Called → MS Machine Called
+no_match bs n vs r m = cond (unmet r) (stop (method_error n vs), m) (guarded bs n vs m)
+
+-- Whether `n` is `isless` on values where a method of Base's may be lacked.
+abbrev pub less_met : List ℕ → List Value → Machine → Bool
+less_met n vs m = same n (bytes "isless") && meets_base n vs m
+
+-- A call of `n` that no method takes. Of `isless`, where a value of a type under one of Base's is compared, all of
+-- rc2's methods are held or looked at by `s_apply` (#4424): the builtin, which has no such value's order, would refuse
+-- `isless(nothing, x)`, where rc2 throws.
+abbrev pub missed : Option (List Code) → List ℕ → Value → List Value → MS Machine Called
+missed bs n fv vs m = cond (less_met n vs m)
+  (no_match bs n vs (s_apply bs (decl_of fv) fv vs m).0 (s_apply bs (decl_of fv) fv vs m).1) (guarded bs n vs m)
+
 -- A call of Base's function `n` on values in a run with the program's methods (#2064): the program's
 -- method where one applies (or `MethodError` if several do, as `s_apply`), else the builtin (`guarded`).
 -- A method of Base's own source runs where it is rc1's choice (`prelude_fits`, #2082), else the builtin.
 -- Where dispatch gives up on a `where` signature (#1234), the call is refused, never the builtin's.
 abbrev pub s_found : Option (List Code) → List ℕ → Value → List Value → Option Dispatched → MS Machine Called
-s_found bs n fv vs (some NoMethod) m = guarded bs n vs m
+s_found bs n fv vs (some NoMethod) m = missed bs n fv vs m
 s_found bs n fv vs (some (Runs k)) m = cond (base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (prelude_fits n vs m))
   (guarded bs n vs m) (s_apply bs (decl_of fv) fv vs m)
 s_found bs n fv vs (some (Ambiguous a)) m = s_apply bs (decl_of fv) fv vs m
@@ -1384,10 +1426,10 @@ s_kw bs vs m = elim (b.fn_of_op (b.op_of (bytes "kwcall"))) [
 
 -- A call of Base's function `n` on values in a run with the program's methods: `Core.kwcall`'s by `s_kw`
 -- (#1851; a shorter sorter's call of `#kwcall_self#`), one no builtin holds by `s_base`, any other's the
--- program's method where one applies (`s_found`), else the builtin (`guarded`).
+-- program's method where one applies (`s_found`), two NamedTuples as their Tuples (`paired_for`), else the builtin (`guarded`).
 abbrev pub s_builtin : Option (List Code) → List ℕ → List Value → MS Machine Called
 s_builtin bs n vs m = cond (same n (bytes "kwcall")) (s_kw bs vs m) (cond (eqb (b.op_of n) 0) (s_base bs n vs m) (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [
-    | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+    | some fv ↦ s_found bs n fv (paired_for n vs m) (probe fv (paired_for n vs m) m).0 (probe fv (paired_for n vs m) m).1
     | none ↦ guarded bs n vs m
   ]) (guarded bs n vs m)))
 
@@ -1613,15 +1655,15 @@ alloc_of c = record { decl = pr.Cell.decl c; size = 0 }
 
 -- The heap's end: the handle a counting binding grants next, as `grant` checks (#2881).
 abbrev pub heap_end : Machine → ℕ
-heap_end m = length (heap_of (Machine.process m))
+heap_end m = hp.count (heap_of (Machine.process m))
 
 -- A new cell's reply taken (#2881): the handle at the heap's end granted, the cell pushed there and a `Ref` to
 -- it delivered to `dst`; any other handle, until handles map to slots, and a call's reply refused (R4831); out
 -- of memory refused for now (R4832; Julia's `OutOfMemoryError` is a follow-up). So eval checks the handle
 -- rather than relies on the binding's laws.
 abbrev pub grant : pr.Cell → Dest → Reply → MS Machine Control
-grant c dst (fx.granted h) m = cond (eqb h (heap_end m))
-  (deliver dst (ref (pr.Cell.decl c) h (pr.Cell.name c)) (with_process (pr.alloc c (Machine.process m)) m))
+grant c dst (fx.granted h) m = cond (hp.takes (heap_of (Machine.process m)) h)
+  (deliver dst (ref (pr.Cell.decl c) h (pr.Cell.name c)) (with_process (pr.alloc_at h c (Machine.process m)) m))
   (stop (refused 4831), m)
 grant c dst fx.out_of_memory m = (stop (refused 4832), m)
 grant c dst other m = (stop (refused 4831), m)

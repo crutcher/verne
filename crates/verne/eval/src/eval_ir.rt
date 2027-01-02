@@ -15,12 +15,13 @@ use crate::ambiguity::ambiguity;
 use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
+use crate::heap;
 use crate::store;
 use crate::foreign::{addressed, call_request, copy_buffers, entry_name, global_request, resolved, taken, world_outcome, Alloc, Foreign, Refusing, Reply, Request};
 use crate::process::{assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
 use crate::binding::{Binding, Env, Wrote};
 use crate::versions::{s_run_versions, NoVersions, Versions};
-use dispatch::{dispatch_cached, dispatch_open, new_cache, static_slots, static_slots_o, Dispatched};
+use dispatch::{dispatch_cached, dispatch_open, held_params, hold_params, new_cache, static_slots, static_slots_o, Dispatched};
 use semantics::profile::Semantics;
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, typeof_value};
@@ -975,8 +976,11 @@ pub fn partial_new(ns: &[Vec<u8>], vs: &[Value], ds: &mut Defs) -> Outcome
     let Value::Tuple(_) = &vs[0] else {
         return Outcome::Thrown(Exception::Refused(1540));
     };
+    let before = ds.store.len();
     let found = typeof_value(&mut ds.store, &vs[0]);
-    ds.cache = new_cache();
+    if ds.store.len() != before {
+        ds.cache = new_cache();
+    }
     let Some(k) = found else {
         return Outcome::Thrown(Exception::Refused(1541));
     };
@@ -2788,7 +2792,7 @@ pub fn run_from(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u
     ensures { m.new ≡ (spec.run_alone bodies.now depth ci.now fuel start_at m.old).1 }
 {
     let mut heard: Vec<Event> = Vec::new();
-    let mut env = Refusing { next: store::heap_of(&m.process).len() };
+    let mut env = Refusing { next: heap::count(store::heap_of(&m.process)) };
     let r = run_from_to(ci, fuel, start_at, m, depth, bodies, &mut heard, &mut env, false);
     m.process.trace = heard;
     r
@@ -3240,7 +3244,7 @@ fn type_values(st: &[Node], ds: &[Decl], hs: &[Option<u32>]) -> Vec<Option<Value
 /// The static parameters table entry `k` runs with, for a call of type `ct` in world `w`
 /// (`spec.statics_at`, #1236, layer 4b): dispatch's values, each a type as a value, in the store the
 /// search left. Only a method over an open signature has them: another's store stays as it was, with
-/// dispatch's cache.
+/// dispatch's cache. That cache holds them from the first time that solving for them adds no type (#4643).
 fn statics_d(defs: &mut Defs, w: u64, ct: u32, k: usize) -> Vec<Option<Value>>
     ensures { result ≡ (spec.statics_at defs.old w ct k).1 }
     ensures defs { defs.new ≡ dd.with_store (spec.statics_at defs.old w ct k).0 defs.old }
@@ -3251,13 +3255,19 @@ fn statics_d(defs: &mut Defs, w: u64, ct: u32, k: usize) -> Vec<Option<Value>>
     if let TyRef::TyA(_) = defs.table[k].sig {
         return Vec::new();
     }
+    if let Some(ps) = held_params(&defs.cache, w, ct, k) {
+        return type_values(&defs.store, &defs.decls, ps);
+    }
     let before = defs.store.len();
     let env = static_slots(&mut defs.store, &defs.decls, &defs.g, w, ct, &defs.table[k]);
+    let vs = type_values(&defs.store, &defs.decls, &env);
     // The search may have interned a union: then the cache holds for the store no more.
     if defs.store.len() != before {
         defs.cache = new_cache();
+    } else {
+        hold_params(&mut defs.cache, w, ct, k, env);
     }
-    type_values(&defs.store, &defs.decls, &env)
+    vs
 }
 
 /// The method a call of an open type runs, entry `k` of the table (`spec.open_runs`, #1503): its body
@@ -3772,6 +3782,16 @@ fn bases_in(ss: &[Seal], ds: &[Decl], vs: &[Value]) -> bool
     false
 }
 
+/// Whether two tuples are compared by `isequal` alone, not by the order (`spec.same_only`, #4638).
+fn same_only(vs: &[Value]) -> bool
+    ensures { result ≡ spec.same_only vs.now }
+{
+    match vs {
+        [Value::Tuple(xs), Value::Tuple(ys)] => !(builtins::simple_order(&vs[0]) & builtins::simple_order(&vs[1])),
+        _ => false,
+    }
+}
+
 /// `==` or `isequal` on such an argument where its element comparisons may reach a program's method
 /// (`spec.eq_inside`, #2992), or Base's source's on its own types (#3194): the builtin compares the
 /// elements by its own. Refused.
@@ -3781,7 +3801,10 @@ pub(crate) fn eq_inside(ss: &[Seal], d: &Defs, n: &[u8], vs: &[Value]) -> bool
     if !(same(n, b"==") | same(n, b"isequal") | same(n, b"<") | same(n, b"<=") | same(n, b"isless")) {
         return false;
     }
-    prog_inside(&d.decls, vs) && (eq_reach(ss, d, n) || bases_in(ss, &d.decls, vs))
+    if prog_inside(&d.decls, vs) && (eq_reach(ss, d, n) || bases_in(ss, &d.decls, vs)) {
+        return true;
+    }
+    same(n, b"isequal") && same_only(vs) && eq_reach(ss, d, n)
 }
 
 /// A builtin's call with the program's methods in mind (`spec.guarded`, #2064), and Base's source's
@@ -3890,6 +3913,41 @@ fn s_kw(vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     s_kw_found(&kf, vs, d, m, bodies)
 }
 
+/// The Tuples in place of two NamedTuples that `n` compares (`spec.pair_for`, #4424).
+fn pair_for(n: &[u8], vs: &[Value], m: &Machine) -> Option<Vec<Value>>
+    ensures { result ≡ spec.pair_for n.now vs.now m.now }
+{
+    if vs.len() != 2 {
+        return None;
+    }
+    let e = same(n, b"==") | same(n, b"isequal");
+    if !(e | same(n, b"<") | same(n, b"isless")) {
+        return None;
+    }
+    if !meets_base(n, vs, m) {
+        return None;
+    }
+    crate::named_tuples::paired(&store::defs_of(&m.process).decls, e, &vs[0], &vs[1])
+}
+
+/// A call of `n` that no method takes (`spec.missed`, #4424): `isless`'s `MethodError` where no unheld method may take
+/// the arguments, else the builtin's answer.
+fn missed(n: &[u8], dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    requires { dl ≡ spec.decl_of fv.now }
+    ensures { result ≡ (spec.missed bodies.now n.now fv.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.missed bodies.now n.now fv.now vs.now m.old).1 }
+{
+    if same(n, b"isless") && meets_base(n, vs, m) {
+        match s_apply(dl, fv, vs, m, bodies) {
+            SValued::Fail(Exception::MethodCandidates(_, _, _)) | SValued::Fail(Exception::Refused(1582)) => {
+                return SValued::Fail(Exception::MethodError(n.to_vec(), vs.to_vec()));
+            }
+            _ => {}
+        }
+    }
+    guarded(n, vs, m, bodies)
+}
+
 /// A call of Base's function `n` on values, with the program's methods (`spec.s_builtin`, #2064):
 /// `Core.kwcall`'s by `s_kw` (#1851), one no builtin holds by `s_base`, else the program's method where one
 /// applies, else the builtin.
@@ -3913,8 +3971,13 @@ fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>
         Value::Function(d, _) => *d,
         _ => 0,
     };
+    let pair = pair_for(n, vs, m);
+    let vs: &[Value] = match &pair {
+        Some(us) => us,
+        None => vs,
+    };
     match probe(&fv, vs, m) {
-        Some(Dispatched::NoMethod) => guarded(n, vs, m, bodies),
+        Some(Dispatched::NoMethod) => missed(n, dl, &fv, vs, m, bodies),
         Some(Dispatched::Runs(k)) => {
             // Base's own source's method only where it is rc1's choice (#2082).
             if base_entry(store::seals_of(&m.process), store::defs_of(&m.process), k) && !prelude_fits(n, vs, m) {
@@ -4562,7 +4625,7 @@ fn answer_value<F: Foreign>(asked: Asked, m: &mut Machine, env: &mut F) -> Value
 {
     let o = match asked {
         Asked::New(c) => {
-            if store::heap_of(&m.process).len() >= 4294967296 {
+            if heap::count(store::heap_of(&m.process)) >= 4294967296 {
                 // Past 32-bit handles, not supported: the binding isn't asked.
                 return Valued::Fail(Exception::Unsupported);
             }
@@ -4577,7 +4640,7 @@ fn answer_value<F: Foreign>(asked: Asked, m: &mut Machine, env: &mut F) -> Value
             taken(bufs, global, name, r, &m.process.store.defs, &mut m.process.store.heap)
         }
         Asked::World(v) => world_outcome(env.world(v)),
-        Asked::Resolve(k, (d, n)) => resolved(store::heap_of(&m.process).len(), k, d, n, env.resolve(k)),
+        Asked::Resolve(k, (d, n)) => resolved(heap::count(store::heap_of(&m.process)), k, d, n, env.resolve(k)),
         Asked::Address(sg, c, o) => addressed(sg, o, env.address(c as u64)),
     };
     match o {
@@ -4596,12 +4659,12 @@ fn granted(c: Cell, r: Reply, m: &mut Machine) -> Valued
 {
     match r {
         Reply::Granted(h) => {
-            if h != store::heap_of(&m.process).len() {
+            if !heap::takes(store::heap_of(&m.process), h) {
                 return Valued::Fail(Exception::Refused(4831));
             }
             let d = c.decl;
             let n = c.name.clone();
-            m.process.store.heap.push(c);
+            heap::add(&mut m.process.store.heap, h, c);
             Valued::Done(Value::Ref(d, h as u32, Box::new(n)))
         }
         Reply::OutOfMemory => Valued::Fail(Exception::Refused(4832)),
@@ -4954,7 +5017,7 @@ pub fn s_run(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) -
     ensures trace { spec.backtrace s.new ≡ spec.s_trace lim ci.now bodies.now s.old }
 {
     let mut heard: Vec<Event> = Vec::new();
-    let mut env = Refusing { next: store::heap_of(&s.m.process).len() };
+    let mut env = Refusing { next: heap::count(store::heap_of(&s.m.process)) };
     let r = s_run_to(lim, ci, bodies, s, &mut heard, &mut env, false);
     s.m.process.trace = heard;
     r
@@ -4994,7 +5057,7 @@ pub fn s_listen(n: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &m
     ensures { spec.as_moved result s.new ≡ spec.s_listen n lim ci.now bodies.now s.old }
     ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.s_listen_trace n lim ci.now bodies.now s.old) }
 {
-    let mut env = Refusing { next: store::heap_of(&s.m.process).len() };
+    let mut env = Refusing { next: heap::count(store::heap_of(&s.m.process)) };
     s_listen_with(n, lim, ci, bodies, s, &mut env)
 }
 
@@ -5298,7 +5361,7 @@ pub fn eval_ir_to<O: Binding>(fuel: u64, ci: &Code, p: Process, obs: &mut O) -> 
         O-Binding.state obs.new ≡ prs.hear_all (bd.taken O-Binding.keep) (O-Binding.state obs.old) (prs.Process.trace (spec.eval_ir fuel ci.now p).1)
     }
 {
-    let mut env = Refusing { next: store::heap_of(&p).len() };
+    let mut env = Refusing { next: heap::count(store::heap_of(&p)) };
     eval_ir_with(fuel, ci, p, obs, &mut env)
 }
 
@@ -5405,7 +5468,7 @@ pub fn eval_ir_in_to<O: Binding>(fuel: u64, ci: &Code, p: Process, obs: &mut O) 
         O-Binding.state obs.new ≡ prs.hear_all (bd.taken O-Binding.keep) (O-Binding.state obs.old) (prs.Process.trace (spec.eval_ir_in fuel ci.now p).1)
     }
 {
-    let mut env = Refusing { next: store::heap_of(&p).len() };
+    let mut env = Refusing { next: heap::count(store::heap_of(&p)) };
     eval_ir_in_with(fuel, ci, p, obs, &mut env)
 }
 

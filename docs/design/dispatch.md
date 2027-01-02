@@ -310,15 +310,20 @@ Errors aren't cached: a `MethodError` is thrown from the search, and its message
 
 Verne's cache, in `crates/verne/dispatch`:
 - **One tier, the leafcache's key in `call_cache`'s shape.** The key is the call's type, whose handle
-  identifies it because the store is interned, and the call's world. A cache is `SLOTS` (64) slots,
-  and the type's handle modulo `SLOTS` picks one, so a lookup is one comparison. A slot holds only an
-  answer that runs a method.
+  identifies it because the store is interned, and the call's world. A cache is `SLOTS` (1024) slots,
+  and the type's handle modulo `SLOTS` picks one, so a lookup is one comparison. A slot holds an
+  answer that runs a method, or that no method applies (#1175). An ambiguity and a search that gave up
+  aren't held.
+- **The static parameters, beside the method** (#4643). An entry of Julia's caches names a
+  `MethodInstance`, whose `sparam_vals` are solved for once. A slot holds a `where` method's from the first
+  time that solving for them adds no type to the store; a parameter the call doesn't determine is held as such.
 - **The world is exact.** An answer found in world `w` holds for `w`. Julia's entries carry a range,
   which a later layer could compute from the table's `min` and `max`, if worlds that change without a
   new method (a new global) make it worth it.
 - **The claim** (`lemmas/Cache.antt`): while the cache holds for the store, the declarations and the
   table (`CacheOk`), a call through it (`through`, a `PSt` of facts' `PlainState`) gets exactly the
-  search's answer after the store's check, and the cache holds after (facts' `Keeps`).
+  search's answer after the store's check, and the cache holds after (facts' `Keeps`). Static parameters
+  it holds are what solving for them gives, which leaves the store as it is (`held-solved`, `hold-ok`).
 - **Invalidation.** The cache's owner (`eval`'s `Defs`) empties it when the store, the declarations
   or the table change, as `invalidate_leafcache` empties its own. It can't yet keep answers across a
   grown store: the store's length sets `is_sub`'s fuel in the model, so that old handles' answers

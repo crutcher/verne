@@ -1,0 +1,1001 @@
+-- Two tasks take turns on main's machine, over one process: which turns may change places.
+--
+-- A turn is one `turn` of the machine, one statement. A task's turn is its own (`own`) if it touches nothing but the
+-- task's frame: a literal, a read or a write of a slot, a jump, a branch, a `return` into the task's own caller. No call is one.
+--   `own-turn`           Such a turn does the same to the task in every process, and nothing to the process or the binding.
+--   `own-swap`          So it may be done before or after any turn of the other task: the same two tasks, one process.
+--   `own-locks-nothing` It doesn't decide whether the other may go, and the other doesn't decide whether it may.
+--   `own-unseen`        The other task and all that they share are as they were.
+--   `own-first`         Whatever some order reaches, an order that takes own turns first reaches too, in as many turns.
+--   `free-first`        The same for any kind of turns that do the same wherever what they look at is equal, and change nothing that is
+--                        shared (`Kind`), if the other turns leave what they look at as it was. `own-first` is the kind that looks at nothing.
+--   `watched`           Whether the other turns do leave it, in every order, is seen in the orders that take the kind first.
+--   `fields-swap`       Two turns that read or write a field (Core's `getfield`, `setfield!`) change places if the objects are
+--                        two or both read, and neither decides whether the other may go.
+-- A `Gate` says whether a task may take its next turn: a lock, a channel, a wait for the other's end. `own-first` asks that no
+-- gate holds an own turn back (`Unlocked`), `fields-swap` that a turn's gate looks at no other cell than the turn does (`AsksCell`).
+--
+-- Who can tell two such orders apart ("Who can tell two runs apart?" in the README)? Process, tasks and the binding's state are
+-- equal after both, for every binding, so also for one that writes down all it is told. Only a host that counts the turns
+-- themselves is left, or one that gives an input at a turn's number ("Inputs recorded by turn").
+--
+-- `own-first` speaks of orders that end with no own turn left. A task that only jumps in a circle, `while true end`, has one
+-- for ever: taken first, it would keep the other's `print(1)` from being seen at all.
+--
+-- Turns that don't change places, or not by these lemmas (left the one task, right the other):
+--   Making an object          `a = C(1)`            `b = C(2)`            each takes the heap's next number: equal only after renaming
+--   One cell, one a write     `c.x = 1`             `c.x`                 the read gives the old value or the new one
+--   Printing                  `print(1)`            `print(2)`            12 or 21
+--   A global                  `g = 1`               `y = g`               as with a cell; the first assignment also makes the binding
+--   Opening a `try`           `try`                 `h = 1`, `h` new      `enter` keeps how many bindings there are
+--   A definition              `f() = 2`             `invokelatest(f)`     the old method or the new one
+--   The newest definitions    `latestworld`         `f() = 2`             the frame moves to the version that it finds
+--   Making a type             `typeof((1, 2.0))`    `typeof((2.0, 1))`    each takes the next number of a type, as an object does; so does
+--                                                                      a write to a typed field that is the first to ask for its value's type
+--   A call of a method        `a + b`, `o.x`        `f() = 2`             it reads the definitions. `o.x` calls `getproperty`; the
+--                                                                      `getfield` in that method's body is the cell's turn
+--   A task's last turn        `return`              `wait(t)`             the other may go only after it; main's ends the program
+--   Running out of fuel       any statement         `print(1)`            the program stops, before the other's turn or after it
+-- The start of a call whose types are made writes nothing, and the read of a global neither: `AskTurn.antt` lets them go first too.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use eqb
+from native.List use get_or, get_elem?, length, set, take
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Option use Option, some, none
+from std.Path use ap, subst, fun_ext, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use function, Value, Outcome, thrown, ok, bool, int, ref, symbol, unsupported, field_error
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.ir.specs use Operand, Stmt, Module, core
+from Rattle.types.types use Decl, builtins-COUNT
+from Rattle.xir.specs use XStmt, julia
+use Rattle.xir.specs as xir
+use Rattle.ir.specs as i
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Monad use MS, Step
+from Rattle.eval.specs.Modules use core_name
+from Rattle.eval.specs.Process use Process, Cell, quiet_p
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Reflect as rf
+from Rattle.eval.specs.Store use with_heap, heap_of, defs_of, seals_of, with_defs
+from Rattle.eval.specs.Binding use tell_all
+from Rattle.eval.specs.EvalIr use
+    cost, waiting, pend, weight, Answers, Machine, Frame, TraceEntry, Suspended, Pending, State, Result, Moved, going, stopped,
+    move, turn, moved, finished, returned_to, Dest, to_ssa, to_place, told_m, failure, SControl, plain, next, jump, returned, s_step, s_call_with, s_builtin, frame_at, program_decl, program_value, invoke_settled, with_process, ready, code_at, stmt_at, read, static_at
+from Rattle.eval.specs.Lemmas.FrameRun use local_dest
+from Rattle.eval.specs.Lemmas.Machine use turn-weight, weight-pos
+
+-- ---- Two tasks, one process
+
+-- A task: a state without its process, and the code that its numbers name.
+pub record Task : Type 0 where
+  pub own : Code
+  pub bodies : Option (List Code)
+  pub code : ℕ
+  pub pc : ℕ
+  pub fuel : ℕ
+  pub frame : Frame
+  pub flight : List TraceEntry
+  pub callers : List Suspended
+  pub pending : Option Pending
+
+abbrev pub mach : Frame → List TraceEntry → Process → Machine
+mach fr fl p = record { frame = fr; process = p; flight = fl }
+
+abbrev pub wake : Task → Process → State
+wake t p = record { code = Task.code t; pc = Task.pc t; fuel = Task.fuel t; m = mach (Task.frame t) (Task.flight t) p;
+                    callers = Task.callers t; pending = Task.pending t }
+
+-- How a turn leaves its task: going on, or ended.
+pub data Left : Type 0 where
+  running : Task → Left
+  ended : Result → Frame → List TraceEntry → Left
+
+abbrev pub left : Task → Moved → Left × Process
+left t (going u) = (running (record { own = Task.own t; bodies = Task.bodies t; code = State.code u; pc = State.pc u; fuel = State.fuel u;
+  frame = Machine.frame (State.m u); flight = Machine.flight (State.m u); callers = State.callers u; pending = State.pending u }), Machine.process (State.m u))
+left t (stopped r m) = (ended r (Machine.frame m) (Machine.flight m), Machine.process m)
+
+-- ---- Own turns
+
+-- The value of an operand that stands in the code or in the task's own frame.
+abbrev pub held : Code → Frame → Operand → Option Value
+held ci fr (i.slot s) = get_or (Frame.slots fr) (s - 1) none
+held ci fr (i.ssa j) = get_or (Frame.values fr) (j - 1) none
+held ci fr (i.literal v) = some v
+held ci fr (i.global core n) = elim (core_name n) [ | ok v ↦ some v | thrown e ↦ none ]
+held ci fr (i.global g n) = none
+
+abbrev pub has : Option Value → Bool
+has none = false
+has (some v) = true
+
+abbrev pub truth : Option Value → Bool
+truth (some (bool b)) = true
+truth other = false
+
+abbrev pub local_caller : List Suspended → Bool
+local_caller cs = elim (get_elem? cs (length cs - 1)) [ | some c ↦ local_dest (Suspended.dest c) | none ↦ false ]
+
+abbrev pub own_stmt : Code → Frame → List Suspended → Stmt → Bool
+own_stmt ci fr cs (i.atom x) = has (held ci fr x)
+own_stmt ci fr cs (i.assign (i.to_slot s) (i.rhs_atom x)) = has (held ci fr x)
+own_stmt ci fr cs (i.goto l) = true
+own_stmt ci fr cs (i.gotoifnot x l) = truth (held ci fr x)
+own_stmt ci fr cs (i.newvar s) = true
+own_stmt ci fr cs (i.isdefined s) = true
+own_stmt ci fr cs (i.static_param k) = has (static_at (Frame.statics fr) k)
+own_stmt ci fr cs (i.leave hs) = true
+own_stmt ci fr cs (i.ret x) = has (held ci fr x) && local_caller cs
+own_stmt ci fr cs other = false
+
+held-read : (ci : Code) (fr : Frame) (fl : List TraceEntry) (q : Process) (x : Operand) (v : Value)
+    → held ci fr x ≡ some v → read ci x (mach fr fl q) ≡ ok v
+held-read ci fr fl q (i.slot s) v e = rw e refl
+held-read ci fr fl q (i.ssa j) v e = rw e refl
+held-read ci fr fl q (i.literal w) v e = ap (λ o. elim o [ | some x ↦ ok x | none ↦ ok v ]) e
+held-read ci fr fl q (i.global core n) v e = grind_qf e
+held-read ci fr fl q (i.global i.main n) v e = absurd (cc e)
+held-read ci fr fl q (i.global i.base n) v e = absurd (cc e)
+held-read ci fr fl q (i.global (i.user k) n) v e = absurd (cc e)
+
+-- An action that leaves the process, whatever it is, tells no binding anything.
+pub told-own : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (a : A) (fr to : Frame) (fl gl : List TraceEntry) (p : Process) (s : S)
+    → k (mach fr fl (quiet_p p)) ≡ (done a, mach to gl (quiet_p p)) → told_m fa k (mach fr fl p, s) ≡ (done a, (mach to gl p, s))
+unfolding told_m failure tell_all
+told-own fa k a fr to fl gl p s h = rw h (rw (append-nil (Process.trace p)) refl)
+
+-- A control that goes on in the task: to a statement of the same code, or into a caller that takes the value in its frame.
+abbrev pub stays : List Suspended → SControl → Bool
+stays cs (plain next) = true
+stays cs (plain (jump l)) = true
+stays cs (plain (returned v)) = local_caller cs
+stays cs other = false
+
+-- A step of an own statement: the same control and the same frame, whatever the process is, and the process as it was.
+abbrev pub Alone : Option (List Code) → Code → ℕ → XStmt → Frame → List TraceEntry → List Suspended → Type 0
+Alone bs ci i st fr fl cs = (c : SControl) × (to : Frame) × (gl : List TraceEntry) × (stays cs c ≡ true)
+  × ((q : Process) → s_step bs ci i st (mach fr fl q) ≡ (done c, mach to gl q))
+
+some-of : (o : Option Value) → has o ≡ true → (v : Value) × (o ≡ some v)
+some-of none e = absurd (cc e)
+some-of (some v) e = (v, refl)
+
+truth-of : (o : Option Value) → truth o ≡ true → (b : Bool) × (o ≡ some (bool b))
+truth-of (some (bool b)) e = (b, refl)
+truth-of other e = absurd (cc e)
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b e = (refl, e)
+both false b e = absurd (cc e)
+
+abbrev valued : ℕ → Value → Frame → Frame
+valued j v fr = record fr { values = set (Frame.values fr) (j - 1) (some v) }
+
+abbrev slotted : ℕ → Option Value → Frame → Frame
+slotted s o fr = record fr { slots = set (Frame.slots fr) (s - 1) o }
+
+own-step : (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : Stmt) (fr : Frame) (fl : List TraceEntry) (cs : List Suspended)
+    → own_stmt ci fr cs st ≡ true → Alone bs ci i (julia st) fr fl cs
+own-step bs ci j (i.atom x) fr fl cs e = let w = some-of (held ci fr x) e in (plain next, valued j w.0 fr, fl, refl, λ q. rw (held-read ci fr fl q x w.0 w.1) refl)
+own-step bs ci j (i.assign (i.to_slot s) (i.rhs_atom x)) fr fl cs e =
+  let w = some-of (held ci fr x) e in (plain next, slotted s (some w.0) fr, fl, refl, λ q. rw (held-read ci fr fl q x w.0 w.1) refl)
+own-step bs ci j (i.goto l) fr fl cs e = (plain (jump l), fr, fl, refl, λ q. refl)
+own-step bs ci j (i.gotoifnot x l) fr fl cs e =
+  let w = truth-of (held ci fr x) e in (plain (cond w.0 next (jump l)), fr, fl, on w.0, λ q. rw (held-read ci fr fl q x (bool w.0) w.1) (goes w.0 q))
+  where
+    on : (c : Bool) → stays cs (plain (cond c next (jump l))) ≡ true
+    on true = refl
+    on false = refl
+    goes : (c : Bool) (q : Process) → ◌≡◌ {A = Step SControl × Machine}
+        (elim (cond c (done next) (done (jump l))) [ | done k ↦ done (plain k) | stop y ↦ stop y ], mach fr fl q) (done (plain (cond c next (jump l))), mach fr fl q)
+    goes true q = refl
+    goes false q = refl
+own-step bs ci j (i.newvar s) fr fl cs e = (plain next, slotted s none fr, fl, refl, λ q. refl)
+own-step bs ci j (i.isdefined s) fr fl cs e = (plain next, _, fl, refl, λ q. refl)
+own-step bs ci j (i.static_param k) fr fl cs e = let w = some-of (static_at (Frame.statics fr) k) e in (plain next, valued j w.0 fr, fl, refl, λ q. rw w.1 refl)
+own-step bs ci j (i.leave hs) fr fl cs e = (plain next, _, fl, refl, λ q. refl)
+own-step bs ci j (i.ret x) fr fl cs e =
+  let w = some-of (held ci fr x) (both (has (held ci fr x)) (local_caller cs) e).0 in (plain (returned w.0), fr, fl, (both (has (held ci fr x)) (local_caller cs) e).1, λ q. rw (held-read ci fr fl q x w.0 w.1) refl)
+own-step bs ci j other fr fl cs e = absurd (cc e)
+
+-- What becomes of the task then, for every process and every limit of calls.
+abbrev pub Stays : Task → (ℕ → Process → Moved) → Type 0
+Stays t r = (u : Task) × ((lim : ℕ) (q : Process) → left t (r lim q) ≡ (running u, q))
+
+own-into : (t : Task) (k j f : ℕ) (to : Frame) (d : Dest) (cs : List Suspended) (v : Value) (fr : Frame) (fl : List TraceEntry)
+    → local_dest d ≡ true → Stays t (λ lim q. returned_to (record { code = k; pc = j; fuel = f; frame = to; dest = d }) cs v (mach fr fl q))
+own-into t k j f to (to_ssa n) cs v fr fl e = (_, λ lim q. refl)
+own-into t k j f to (to_place (i.to_slot s)) cs v fr fl e = (_, λ lim q. refl)
+own-into t k j f to other cs v fr fl e = absurd (cc e)
+
+own-moved : (t : Task) (ci : Code) (bs : Option (List Code)) (k j f : ℕ) (cs : List Suspended) (c : SControl) (fr : Frame) (fl : List TraceEntry)
+    → stays cs c ≡ true → Stays t (λ lim q. moved lim ci bs k j f cs c (mach fr fl q))
+own-moved t ci bs k j f cs (plain next) fr fl e = (_, λ lim q. refl)
+own-moved t ci bs k j f cs (plain (jump l)) fr fl e = (_, λ lim q. refl)
+own-moved t ci bs k j f cs (plain (returned v)) fr fl e =
+  elim (get_elem? cs (length cs - 1)) as (λ o. elim o [ | some c ↦ local_dest (Suspended.dest c) | none ↦ false ] ≡ true
+      → Stays t (λ lim q. elim o [ | none ↦ stopped (finished (ok v)) (mach fr fl q) | some c ↦ returned_to c (take (length cs - 1) cs) v (mach fr fl q) ])) [
+    | none ↦ λ h. absurd (cc h)
+    | some c ↦ λ h. own-into t (Suspended.code c) (Suspended.pc c) (Suspended.fuel c) (Suspended.frame c) (Suspended.dest c) (take (length cs - 1) cs) v fr fl h
+  ] e
+own-moved t ci bs k j f cs other fr fl e = absurd (cc e)
+
+-- One turn of a task: the task after it, and what the tasks share, the process and the binding's state.
+abbrev pub one : {S : Type 0} → Answers S → ℕ → Task → Process × S → Left × (Process × S)
+one fa lim t w = ((left t (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0).0,
+  ((left t (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0).1, (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).1))
+
+-- A bound on the turns that a task takes still, which every turn makes smaller: the `weight` of its state.
+pub turns_left : ℕ → Left → ℕ
+turns_left lim (running t) = cost (Task.fuel t) (lim - length (Task.callers t)) + waiting lim 0 (Task.callers t) + pend (Task.pending t)
+turns_left lim (ended r fr fl) = 0
+
+pub one-less : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (w : Process × S) → turns_left lim (one fa lim t w).0 < turns_left lim (running t)
+unfolding turns_left weight
+one-less fa lim t w = by_end (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0 refl
+  where
+    by_end : (m : Moved) → (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0 ≡ m → turns_left lim (left t m).0 < turns_left lim (running t)
+    by_end (going st) e = turn-weight fa lim (Task.own t) (Task.bodies t) (wake t w.0) st w.1 e
+    by_end (stopped r m) e = weight-pos lim (wake t w.0)
+
+abbrev pub own_x : Code → Frame → List Suspended → XStmt → Bool
+own_x ci fr cs (julia st) = own_stmt ci fr cs st
+
+-- The task's next turn is its own: it answers no request, has fuel, and stands at an own statement.
+abbrev pub own : Task → Bool
+own t = elim (Task.pending t) [
+  | some p ↦ false
+  | none ↦ elim (Task.fuel t) [
+      | zero ↦ false
+      | suc f ↦ elim (code_at (Task.own t) (Task.bodies t) (Task.code t)) [
+          | none ↦ false
+          | some c ↦ elim (stmt_at c (Task.pc t)) [ | none ↦ false | some st ↦ own_x c (Task.frame t) (Task.callers t) st ]
+        ]
+    ]
+]
+
+-- What an own turn does, for every process, binding and limit: the same to the task, and nothing to the rest.
+abbrev pub Alike : Task → Type 1
+Alike t = (u : Task) × ((S : Type 0) (fa : Answers S) (lim : ℕ) (w : Process × S) → one fa lim t w ≡ (running u, w))
+
+pub turn-told : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (f : ℕ) (c : Code) (st : XStmt) (sc : SControl) (to : Frame) (gl : List TraceEntry) (p q : Process) (s : S)
+    → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some c → stmt_at c (Task.pc t) ≡ some st
+    → told_m fa (s_step (Task.bodies t) c (Task.pc t) st) (mach (Task.frame t) (Task.flight t) p, s) ≡ (done sc, (mach to gl q, s))
+    → turn fa lim (Task.own t) (Task.bodies t) (wake t p) s ≡ (moved lim (Task.own t) (Task.bodies t) (Task.code t) (Task.pc t) f (Task.callers t) sc (mach to gl q), s)
+turn-told fa lim t f c st sc to gl p q s ep ef ec es h = rw (ep, ef, ec, es, h) refl
+
+own-at : (t : Task) (f : ℕ) (c : Code) (st : XStmt) → Task.pending t ≡ none → Task.fuel t ≡ suc f
+    → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some c → stmt_at c (Task.pc t) ≡ some st
+    → own_x c (Task.frame t) (Task.callers t) st ≡ true → Alike t
+own-at t f c (julia st) ep ef ec es e =
+  let a = own-step (Task.bodies t) c (Task.pc t) st (Task.frame t) (Task.flight t) (Task.callers t) e in
+  let u = own-moved t (Task.own t) (Task.bodies t) (Task.code t) (Task.pc t) f (Task.callers t) a.0 a.1 a.2 a.3 in
+  (u.0, λ S fa lim w. rw (turn-told fa lim t f c (julia st) a.0 a.1 a.2 w.0 w.0 w.1 ep ef ec es
+      (told-own fa (s_step (Task.bodies t) c (Task.pc t) (julia st)) a.0 (Task.frame t) a.1 (Task.flight t) a.2 w.0 w.1 (a.4 (quiet_p w.0))), u.1 lim w.0) refl)
+
+pub own-turn : (t : Task) → own t ≡ true → Alike t
+own-turn t e = pend (Task.pending t) refl e
+  where
+    at_stmt : (f : ℕ) (c : Code) (o : Option XStmt) → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some c
+        → stmt_at c (Task.pc t) ≡ o → elim o [ | none ↦ false | some st ↦ own_x c (Task.frame t) (Task.callers t) st ] ≡ true → Alike t
+    at_stmt f c none ep ef ec es h = absurd (cc h)
+    at_stmt f c (some st) ep ef ec es h = own-at t f c st ep ef ec es h
+    at_code : (f : ℕ) (o : Option Code) → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ o
+        → elim o [ | none ↦ false | some c ↦ elim (stmt_at c (Task.pc t)) [ | none ↦ false | some st ↦ own_x c (Task.frame t) (Task.callers t) st ] ] ≡ true → Alike t
+    at_code f none ep ef ec h = absurd (cc h)
+    at_code f (some c) ep ef ec h = at_stmt f c (stmt_at c (Task.pc t)) ep ef ec refl h
+    fuel : (n : ℕ) → Task.pending t ≡ none → Task.fuel t ≡ n
+        → elim n [ | zero ↦ false | suc f ↦ elim (code_at (Task.own t) (Task.bodies t) (Task.code t)) [
+             | none ↦ false | some c ↦ elim (stmt_at c (Task.pc t)) [ | none ↦ false | some st ↦ own_x c (Task.frame t) (Task.callers t) st ] ] ] ≡ true → Alike t
+    fuel zero ep ef h = absurd (cc h)
+    fuel (suc f) ep ef h = at_code f (code_at (Task.own t) (Task.bodies t) (Task.code t)) ep ef refl h
+    pend : (o : Option Pending) → Task.pending t ≡ o
+        → elim o [ | some p ↦ false | none ↦ elim (Task.fuel t) [ | zero ↦ false | suc f ↦ elim (code_at (Task.own t) (Task.bodies t) (Task.code t)) [
+             | none ↦ false | some c ↦ elim (stmt_at c (Task.pc t)) [ | none ↦ false | some st ↦ own_x c (Task.frame t) (Task.callers t) st ] ] ] ] ≡ true → Alike t
+    pend (some p) ep h = absurd (cc h)
+    pend none ep h = fuel (Task.fuel t) ep refl h
+
+-- ---- Two tasks take turns
+
+-- How a task ended, if it has: all that the other can wait for.
+abbrev pub over : Left → Option Result
+over (running t) = none
+over (ended r fr fl) = some r
+
+-- Two tasks and what they share.
+abbrev pub Two : Type 0 → Type 0
+Two S = Left × Left × (Process × S)
+
+abbrev pub flip : {S : Type 0} → Two S → Two S
+flip x = (x.1, x.0, x.2)
+
+-- Whether a task may take its next turn: a lock, a channel or a wait for the other's end. It may look at the task, at
+-- how the other ended, and at all that they share.
+abbrev pub Gate : Type 0 → Type 0
+Gate S = Task → Option Result → Process × S → Bool
+
+abbrev pub Unlocked : {S : Type 0} → Gate S → Type 0
+Unlocked {S} gate = (t : Task) (o : Option Result) (w : Process × S) → own t ≡ true → gate t o w ≡ true
+
+-- ---- Turns on different cells
+
+-- The heap with cell `c` written, or as it was.
+abbrev pub put_cell : ℕ → Option Cell → List Cell → List Cell
+put_cell c none h = h
+put_cell c (some y) h = set h c y
+
+set-other : {A : Type 0} (c r : ℕ) (y : A) (h : List A) → c ≢ r → get_elem? (set h c y) r ≡ get_elem? h r
+set-other c r y [] n = refl
+set-other zero zero y (x ∷ h) n = absurd (n refl)
+set-other zero (suc r) y (x ∷ h) n = refl
+set-other (suc c) zero y (x ∷ h) n = refl
+set-other (suc c) (suc r) y (x ∷ h) n = set-other c r y h (λ e. n (ap (λ k. suc k) e))
+
+set-swap : {A : Type 0} (c r : ℕ) (y z : A) (h : List A) → c ≢ r → set (set h c y) r z ≡ set (set h r z) c y
+set-swap c r y z [] n = refl
+set-swap zero zero y z (x ∷ h) n = absurd (n refl)
+set-swap zero (suc r) y z (x ∷ h) n = refl
+set-swap (suc c) zero y z (x ∷ h) n = refl
+set-swap (suc c) (suc r) y z (x ∷ h) n = ap (λ l. x ∷ l) (set-swap c r y z h (λ e. n (ap (λ k. suc k) e)))
+
+put-other : (c r : ℕ) (w : Option Cell) (h : List Cell) → c ≢ r → get_elem? (put_cell c w h) r ≡ get_elem? h r
+put-other c r none h n = refl
+put-other c r (some y) h n = set-other c r y h n
+
+put-swap : (c r : ℕ) (w v : Option Cell) (h : List Cell) → c ≢ r → put_cell r v (put_cell c w h) ≡ put_cell c w (put_cell r v h)
+put-swap c r none v h n = refl
+put-swap c r (some y) none h n = refl
+put-swap c r (some y) (some z) h n = set-swap c r y z h n
+
+-- Two cells' turns keep apart: the cells are two, or neither turn writes.
+abbrev pub Apart : ℕ → ℕ → Option Cell → Option Cell → Type 0
+Apart c r w v = (c ≢ r) ⊎ ((w ≡ none) × (v ≡ none))
+
+pub turned : (c r : ℕ) (w v : Option Cell) → Apart c r w v → Apart r c v w
+turned c r w v (inl n) = inl (λ i. n (sym i))
+turned c r w v (inr e) = inr (e.1, e.0)
+
+pub apart-kept : (c r : ℕ) (w v : Option Cell) (g : Bool) (h : List Cell) → Apart c r w v → get_elem? (put_cell r (cond g v none) h) c ≡ get_elem? h c
+apart-kept c r w v false h x = refl
+apart-kept c r w v true h (inl n) = put-other r c v h (λ i. n (sym i))
+apart-kept c r w v true h (inr e) = rw e.1 refl
+
+pub apart-swap : (c r : ℕ) (w v : Option Cell) (g k : Bool) (h : List Cell) → Apart c r w v
+    → put_cell c (cond g w none) (put_cell r (cond k v none) h) ≡ put_cell r (cond k v none) (put_cell c (cond g w none) h)
+apart-swap c r w v g k h (inl n) = put-swap r c (cond k v none) (cond g w none) h (λ i. n (sym i))
+apart-swap c r w v false k h (inr e) = refl
+apart-swap c r w v true false h (inr e) = refl
+apart-swap c r w v true true h (inr e) = rw (e.0, e.1) refl
+
+-- A turn on one cell: in a process whose heap holds `o` at `c`, the task goes on as `u`, cell `c` is written or nothing is,
+-- and neither depends on any other cell.
+abbrev pub OnCell : {S : Type 0} → Answers S → ℕ → Process → ℕ → Option Cell → Task → Type 0
+OnCell {S} fa lim p c o t = (u : Task) × (w : Option Cell)
+  × ((h : List Cell) (s : S) → get_elem? h c ≡ o → one fa lim t (with_heap h p, s) ≡ (running u, (with_heap (put_cell c w h) p, s)))
+
+-- A task's gate that looks at no other cell than `c`: a lock that is free, or one that stands in `c`.
+abbrev pub AsksCell : {S : Type 0} → Gate S → Process → ℕ → Task → Type 0
+AsksCell {S} gate p c t = (h l : List Cell) (o : Option Result) (s : S) → get_elem? h c ≡ get_elem? l c → gate t o (with_heap h p, s) ≡ gate t o (with_heap l p, s)
+
+-- ---- A field read and a field write
+
+no-take : {X : Type 0} (g h : Bool) (a b : X) → cond ((g && false || h && false) || false) a b ≡ b
+no-take true true a b = refl
+no-take true false a b = refl
+no-take false true a b = refl
+no-take false false a b = refl
+
+no-made : {X : Type 0} (g h : Bool) (a b : X) → cond (g && false && h) a b ≡ b
+no-made true h a b = refl
+no-made false h a b = refl
+
+runs : (bs : List Code) (n : List ℕ) (vs : List Value) (m : Machine) (w : Value) (q : Process)
+    → rf.run_builtin (frame_at m) n vs (Machine.process m) ≡ (ok w, q) → invoke_settled (some bs) n vs m ≡ (done (ready w), with_process q m)
+runs bs n vs m w q e = rw e refl
+
+abbrev pub to_read : ℕ → ℕ → List ℕ → List ℕ → List Value
+to_read d c n x = ref d c n ∷ symbol x ∷ []
+
+abbrev pub to_write : ℕ → ℕ → List ℕ → List ℕ → Value → List Value
+to_write d c n x v = ref d c n ∷ symbol x ∷ v ∷ []
+
+run-getfield : (r d c : ℕ) (n x : List ℕ) (q : Process)
+    → rf.run_builtin r (bytes "getfield") (to_read d c n x) q ≡ (rf.getprop (ref d c n) (symbol x) (defs_of q) (heap_of q), q)
+unfolding ops.op_of
+run-getfield r d c n x q = refl
+
+run-setfield : (r d c : ℕ) (n x : List ℕ) (v : Value) (q : Process) → (w : Value) (l : List Cell)
+    → rf.setfield_at (seals_of q) (ref d c n) (symbol x) v 0 (defs_of q) (heap_of q) ≡ (ok w, (defs_of q, l))
+    → rf.run_builtin r (bytes "setfield!") (to_write d c n x v) q ≡ (ok w, with_heap l q)
+unfolding ops.op_of
+run-setfield r d c n x v q w l e = rw e refl
+
+ready-getfield : (bs : List Code) (d c : ℕ) (n x : List ℕ) (m : Machine) (w : Value)
+    → rf.getprop (ref d c n) (symbol x) (defs_of (Machine.process m)) (heap_of (Machine.process m)) ≡ ok w
+    → s_builtin (some bs) (bytes "getfield") (to_read d c n x) m ≡ (done (ready w), m)
+unfolding ops.op_of
+ready-getfield bs d c n x m w e = no-take (program_decl d) false _ _ ∙ no-made (program_decl d || false || true) _ _ _
+  ∙ runs bs (bytes "getfield") (to_read d c n x) m w (Machine.process m) (run-getfield (frame_at m) d c n x (Machine.process m) ∙ ap (λ o. (o, Machine.process m)) e)
+
+ready-setfield : (bs : List Code) (d c : ℕ) (n x : List ℕ) (v : Value) (fr : Frame) (fl : List TraceEntry) (q : Process) (w : Value) (l : List Cell)
+    → rf.setfield_at (seals_of q) (ref d c n) (symbol x) v 0 (defs_of q) (heap_of q) ≡ (ok w, (defs_of q, l))
+    → s_builtin (some bs) (bytes "setfield!") (to_write d c n x v) (mach fr fl q) ≡ (done (ready w), mach fr fl (with_heap l q))
+unfolding ops.op_of
+ready-setfield bs d c n x v fr fl q w l e = no-take (program_decl d) (program_value v || false) _ _ ∙ no-made _ _ _ _
+  ∙ runs bs (bytes "setfield!") (to_write d c n x v) (mach fr fl q) w (with_heap l q) (run-setfield (Frame.at fr) d c n x v q w l e)
+
+-- A call's first operand that stands for the builtin `name`: Core's own name, or a register with the builtin's function in it, which
+-- is how a method's body calls it.
+pub data Callee (ci : Code) (fr : Frame) (name : List ℕ) : Operand → Type 0 where
+  named : Callee ci fr name (i.global core name)
+  loaded : (j : ℕ) (fv : Value) → held ci fr (i.ssa j) ≡ some fv → b.builtin_of fv ≡ some name → Callee ci fr name (i.ssa j)
+
+call-getfield : (bs : List Code) (ci : Code) (fr : Frame) (fl : List TraceEntry) (q : Process) (g a y : Operand) (u v : Value)
+    → Callee ci fr (bytes "getfield") g → read ci a (mach fr fl q) ≡ ok u → read ci y (mach fr fl q) ≡ ok v
+    → s_call_with (some bs) ci (g ∷ a ∷ y ∷ []) (mach fr fl q) ≡ s_builtin (some bs) (bytes "getfield") (u ∷ v ∷ []) (mach fr fl q)
+call-getfield bs ci fr fl q _ a y u v named ea ey = rw (ea, ey) refl
+call-getfield bs ci fr fl q _ a y u v (loaded j fv eh eb) ea ey = rw (held-read ci fr fl q (i.ssa j) fv eh, eb, ea, ey) refl
+
+call-setfield : (bs : List Code) (ci : Code) (fr : Frame) (fl : List TraceEntry) (q : Process) (g a y z : Operand) (u v w : Value)
+    → Callee ci fr (bytes "setfield!") g → read ci a (mach fr fl q) ≡ ok u → read ci y (mach fr fl q) ≡ ok v → read ci z (mach fr fl q) ≡ ok w
+    → s_call_with (some bs) ci (g ∷ a ∷ y ∷ z ∷ []) (mach fr fl q) ≡ s_builtin (some bs) (bytes "setfield!") (u ∷ v ∷ w ∷ []) (mach fr fl q)
+call-setfield bs ci fr fl q _ a y z u v w named ea ey ez = rw (ea, ey, ez) refl
+call-setfield bs ci fr fl q _ a y z u v w (loaded j fv eh eb) ea ey ez = rw (held-read ci fr fl q (i.ssa j) fv eh, eb, ea, ey, ez) refl
+
+-- An action on a heap, in a process that tells nothing else.
+told-cell : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (a : A) (fr to : Frame) (fl gl : List TraceEntry) (p : Process) (h l : List Cell) (s : S)
+    → k (mach fr fl (with_heap h (quiet_p p))) ≡ (done a, mach to gl (with_heap l (quiet_p p))) → told_m fa k (mach fr fl (with_heap h p), s) ≡ (done a, (mach to gl (with_heap l p), s))
+unfolding told_m failure tell_all
+told-cell fa k a fr to fl gl p h l s e = rw e (rw (append-nil (Process.trace p)) refl)
+
+-- Where a statement leaves its call's value: at the statement, or in a slot.
+pub data Into : Type 0 where
+  here : Into
+  slot : ℕ → Into
+
+abbrev pub called : Into → List Operand → Stmt
+called here xs = i.call xs
+called (slot s) xs = i.assign (i.to_slot s) (i.rhs_call xs)
+
+abbrev pub given : Into → ℕ → Value → Frame → Frame
+given here j v fr = valued j v fr
+given (slot s) j v fr = slotted s (some v) fr
+
+step-called : (bs : List Code) (ci : Code) (j : ℕ) (to : Into) (xs : List Operand) (fr : Frame) (fl : List TraceEntry) (q r : Process) (v : Value)
+    → s_call_with (some bs) ci xs (mach fr fl q) ≡ (done (ready v), mach fr fl r)
+    → s_step (some bs) ci j (julia (called to xs)) (mach fr fl q) ≡ (done (plain next), mach (given to j v fr) fl r)
+step-called bs ci j here xs fr fl q r v e = rw e refl
+step-called bs ci j (slot s) xs fr fl q r v e = rw e refl
+
+-- The task stands at a call of `xs`, with fuel and no request open.
+abbrev pub StandsAt : Task → ℕ → List Code → Code → Into → List Operand → Type 0
+StandsAt t f bs ci to xs = (Task.bodies t ≡ some bs) × (Task.pending t ≡ none) × (Task.fuel t ≡ suc f)
+  × (code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some ci) × (stmt_at ci (Task.pc t) ≡ some (julia (called to xs)))
+
+on-called : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (f : ℕ) (bs : List Code) (ci : Code) (to : Into) (xs : List Operand) (p : Process) (c : ℕ) (o w : Option Cell) (v : Value)
+    → StandsAt t f bs ci to xs
+    → ((h : List Cell) → get_elem? h c ≡ o → s_call_with (some bs) ci xs (mach (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)))
+        ≡ (done (ready v), mach (Task.frame t) (Task.flight t) (with_heap (put_cell c w h) (quiet_p p))))
+    → OnCell fa lim p c o t
+on-called fa lim t f bs ci to xs p c o w v at k =
+  let fr : Frame = Task.frame t in
+  let fl : List TraceEntry = Task.flight t in
+  (record t { pc = suc (Task.pc t); fuel = f; frame = given to (Task.pc t) v fr; pending = none }, w, λ h s e. rw (turn-told fa lim t f ci (julia (called to xs)) (plain next) (given to (Task.pc t) v fr) fl (with_heap h p) (with_heap (put_cell c w h) p) s at.1 at.2 at.3 at.4
+      (ap (λ bo. told_m fa (s_step bo ci (Task.pc t) (julia (called to xs))) (mach fr fl (with_heap h p), s)) at.0
+        ∙ told-cell fa (s_step (some bs) ci (Task.pc t) (julia (called to xs))) (plain next) fr (given to (Task.pc t) v fr) fl fl p h (put_cell c w h) s
+            (step-called bs ci (Task.pc t) to xs fr fl (with_heap h (quiet_p p)) (with_heap (put_cell c w h) (quiet_p p)) v (k h e)))) refl)
+
+-- A field's place in a declaration.
+abbrev pub place : Process → ℕ → List ℕ → Option ℕ
+place p d x = rf.find_field (rf.fields_of (pr.Defs.decls (defs_of p)) d) x 0
+
+-- Cell `y` with field `k` set.
+abbrev pub cell_with : Cell → ℕ → Value → Cell
+cell_with y k w = record { decl = Cell.decl y; name = Cell.name y; fields = set (Cell.fields y) k w }
+
+-- The task's next turn reads or writes one field of the object in cell `c`, whose content is `y`: a call of Core's
+-- `getfield(o, :x)` or `setfield!(o, :x, v)`, its operands in the task's own frame, that gives a value. A write also leaves
+-- the definitions alone: the field takes any value, or the value's type is made already.
+pub data FieldTurn (t : Task) (p : Process) (c : ℕ) (y : Cell) : Type 0 where
+  reads : (f : ℕ) (bs : List Code) (ci : Code) (to : Into) (g a x : Operand) (d k : ℕ) (n l : List ℕ) (v w : Value)
+      → StandsAt t f bs ci to (g ∷ a ∷ x ∷ []) → Callee ci (Task.frame t) (bytes "getfield") g
+      → held ci (Task.frame t) a ≡ some (ref d c n) → held ci (Task.frame t) x ≡ some (symbol l)
+      → place p d l ≡ some k → get_elem? (Cell.fields y) k ≡ some v → rf.read_slot v ≡ ok w → FieldTurn t p c y
+  writes : (f : ℕ) (bs : List Code) (ci : Code) (to : Into) (g a x b : Operand) (d k : ℕ) (n l : List ℕ) (v w : Value)
+      → StandsAt t f bs ci to (g ∷ a ∷ x ∷ b ∷ []) → Callee ci (Task.frame t) (bytes "setfield!") g
+      → held ci (Task.frame t) a ≡ some (ref d c n) → held ci (Task.frame t) x ≡ some (symbol l) → held ci (Task.frame t) b ≡ some v
+      → place p d l ≡ some k → rf.write_misfit (seals_of p) (bytes "setfield!") d n (rf.fields_of (pr.Defs.decls (defs_of p)) d) k 0 (defs_of p) ≡ none
+      → rf.field_value (bytes "setfield!") (defs_of p) d k v ≡ (ok w, defs_of p) → FieldTurn t p c y
+
+-- The cell after the turn, if the turn writes it.
+abbrev pub writes? : {t : Task} {p : Process} {c : ℕ} {y : Cell} → FieldTurn t p c y → Option Cell
+writes? (reads f bs ci to g a x d k n l v w at eg ea ex ek ev ew) = none
+writes? {y = y} (writes f bs ci to g a x b d k n l v w at eg ea ex eb ek em ef) = some (cell_with y k w)
+
+pub on-field : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (p : Process) (c : ℕ) (y : Cell) → FieldTurn t p c y → OnCell fa lim p c (some y) t
+on-field fa lim t p c y (reads f bs ci to g a x d k n l v w at eg ea ex ek ev ew) =
+  on-called fa lim t f bs ci to _ p c (some y) none w at (λ h e.
+    call-getfield bs ci (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) g a x (ref d c n) (symbol l) eg
+        (held-read ci (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) a (ref d c n) ea) (held-read ci (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) x (symbol l) ex)
+      ∙ ready-getfield bs d c n l (mach (Task.frame t) (Task.flight t) (with_heap h (quiet_p p))) w (rw (ek, e, ev, ew) refl))
+on-field fa lim t p c y (writes f bs ci to g a x b d k n l v w at eg ea ex eb ek em ef) =
+  on-called fa lim t f bs ci to _ p c (some y) (some (cell_with y k w)) w at (λ h e.
+    call-setfield bs ci (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) g a x b (ref d c n) (symbol l) v eg
+        (held-read ci (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) a (ref d c n) ea) (held-read ci (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) x (symbol l) ex)
+        (held-read ci (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) b v eb)
+      ∙ ready-setfield bs d c n l v (Task.frame t) (Task.flight t) (with_heap h (quiet_p p)) w (set h c (cell_with y k w)) (rw (ek, em, ef, e) refl))
+
+pub on-field-writes : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (p : Process) (c : ℕ) (y : Cell) (k : FieldTurn t p c y) → (on-field fa lim t p c y k).1 ≡ writes? k
+unfolding on-field on-called
+on-field-writes fa lim t p c y (reads f bs ci to g a x d k n l v w at eg ea ex ek ev ew) = refl
+on-field-writes fa lim t p c y (writes f bs ci to g a x b d k n l v w at eg ea ex eb ek em ef) = refl
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (gate : Gate S) where
+
+  abbrev pub may_left : Left → Option Result → Process × S → Bool
+  may_left (running t) o w = gate t o w
+  may_left (ended r fr fl) o w = false
+
+  abbrev pub take_left : Left → Left → Process × S → Two S
+  take_left (running t) b w = cond (gate t (over b) w) ((one fa lim t w).0, b, (one fa lim t w).1) (running t, b, w)
+  take_left (ended r fr fl) b w = (ended r fr fl, b, w)
+
+  -- Task `c` (`true` is the first) may go on; its turn, which does nothing while it may not; its turn is its own.
+  abbrev pub may : Bool → Two S → Bool
+  may true x = may_left x.0 (over x.1) x.2
+  may false x = may_left x.1 (over x.0) x.2
+
+  abbrev pub go : Bool → Two S → Two S
+  go true x = take_left x.0 x.1 x.2
+  go false x = flip (take_left x.1 x.0 x.2)
+
+  abbrev pub task_of : Bool → Two S → Left
+  task_of true x = x.0
+  task_of false x = x.1
+
+  -- ---- Kinds of turns that go first
+
+  -- What is asked of a task's turn at the process `p`, if it is to change places with any turn that leaves the process the
+  -- `Same` in what it looks at: it may be taken, it leaves the task `u` and nothing else, from every process that is the same
+  -- to it; and no gate of the other task sees the task differ.
+  abbrev pub Goes : (Process → Process → Type 0) → Left → Process → Type 0
+  Goes Same a p = (u : Left)
+    × ((b : Left) (q : Process) (s : S) → Same p q → (may true (a, b, (q, s)) ≡ true) × (go true (a, b, (q, s)) ≡ (u, b, (q, s))))
+    × ((r : Task) (w : Process × S) → gate r (over u) w ≡ gate r (over a) w)
+
+  -- A kind of turns: what they look at, and a test for them that says the same of processes that are the same.
+  pub record Kind (free : Left → Process → Bool) : Type 1 where
+    pub Same : Process → Process → Type 0
+    pub same : (p : Process) → Same p p
+    pub kept : (a : Left) (p q : Process) → Same p q → free a p ≡ true → free a q ≡ true
+    pub goes : (a : Left) (p : Process) → free a p ≡ true → Goes Same a p
+
+  mod _ (free : Left → Process → Bool) where
+
+    -- Task `c`'s next turn is of the kind.
+    abbrev pub frees : Bool → Two S → Bool
+    frees c x = free (task_of c x) x.2.0
+
+    -- Whose turn an order that puts such turns first takes: the first task with one, and if neither has one, any.
+    abbrev pub lead : Bool → Two S → Bool
+    lead true x = frees true x || not (frees false x)
+    lead false x = not (frees true x)
+
+    abbrev pub First : Two S → List Bool → Type 0
+    First x [] = Unit {0}
+    First x (c ∷ s) = (lead c x ≡ true) × First (go c x) s
+
+    -- No task has such a turn left: both have ended, or wait, or the next turns are of another kind.
+    abbrev pub Still : Two S → Type 0
+    Still x = (frees true x ≡ false) × (frees false x ≡ false)
+
+  abbrev pub run : List Bool → Two S → Two S
+  run [] x = x
+  run (c ∷ s) x = run s (go c x)
+
+  mod _ (free : Left → Process → Bool) where
+
+    -- An order with such turns first reaches the same end as `s`, in as many turns.
+    abbrev pub Sorted : Two S → List Bool → Type 0
+    Sorted x s = (s1 : List Bool) × First free x s1 × (run s1 x ≡ run s x) × (length s1 ≡ length s)
+
+  -- A turn beside a task that changes without a gate's seeing it does what it did, and leaves the task alone.
+  beside : (b a u : Left) (w : Process × S) → ((r : Task) (v : Process × S) → gate r (over u) v ≡ gate r (over a) v)
+      → (take_left b u w ≡ ((take_left b a w).0, u, (take_left b a w).2)) × (may_left b (over u) w ≡ may_left b (over a) w)
+  beside (running r) a u w g = (ap (λ c. cond {A = Two S} c ((one fa lim r w).0, u, (one fa lim r w).1) (running r, u, w)) (g r w) ∙ pick (gate r (over a) w), g r w)
+    where
+      pick : (c : Bool) → ◌≡◌ {A = Two S} (cond c ((one fa lim r w).0, u, (one fa lim r w).1) (running r, u, w))
+        ((cond {A = Two S} c ((one fa lim r w).0, a, (one fa lim r w).1) (running r, a, w)).0, u,
+          (cond {A = Two S} c ((one fa lim r w).0, a, (one fa lim r w).1) (running r, a, w)).2)
+      pick true = refl
+      pick false = refl
+  beside (ended r fr fl) a u w g = (refl, refl)
+
+  mod _ (free : Left → Process → Bool) (k : Kind free) where
+
+    abbrev pub Same : Process → Process → Type 0
+    Same p q = Kind.Same k p q
+
+    -- All that the lemmas below say of task `c`'s turn at `x`, after a turn of the other that leaves the process the same.
+    abbrev Places : Bool → Two S → Type 0
+    Places c x = (go c (go (not c) x) ≡ go (not c) (go c x)) × (may c (go (not c) x) ≡ true) × (frees free c (go (not c) x) ≡ true)
+      × ((go (not c) (go c x)).2 ≡ (go (not c) x).2)
+
+    abbrev Lone : Bool → Two S → Type 0
+    Lone c x = (may c x ≡ true) × ((go c x).2 ≡ x.2) × (task_of (not c) (go c x) ≡ task_of (not c) x) × (may (not c) (go c x) ≡ may (not c) x)
+      × ((go (not c) (go c x)).2 ≡ (go (not c) x).2)
+
+    alone : (a b : Left) (w : Process × S) → free a w.0 ≡ true → Lone true (a, b, w)
+    alone a b w e =
+      let g = Kind.goes k a w.0 e in
+      let h = g.1 b w.0 w.1 (Kind.same k w.0) in
+      (h.0, ap (λ y. y.2) h.1, ap (λ y. y.1) h.1, ap (λ y. may false y) h.1 ∙ (beside b a g.0 w g.2).1,
+        ap (λ y. (go false y).2) h.1 ∙ ap (λ y. y.2) (beside b a g.0 w g.2).0)
+
+    other-kept : (a b : Left) (w : Process × S) → (take_left b a w).1 ≡ a
+    other-kept a b w = ap (λ y. y.1) (beside b a a w (λ r v. refl)).0
+
+    places : (a b : Left) (w : Process × S) → free a w.0 ≡ true → Same w.0 (take_left b a w).2.0 → Places true (a, b, w)
+    places a b w e m =
+      let g = Kind.goes k a w.0 e in
+      let h = g.1 b w.0 w.1 (Kind.same k w.0) in
+      let r : Two S = take_left b a w in
+      let j = g.1 r.0 r.2.0 r.2.1 m in
+      let o = other-kept a b w in
+      let n = (beside b a g.0 w g.2).0 in
+      (rw o j.1 ∙ sym (ap (λ y. go false y) h.1 ∙ ap (λ y. flip y) n), rw o j.0, rw o (Kind.kept k a w.0 r.2.0 m e), ap (λ y. (go false y).2) h.1 ∙ ap (λ y. y.2) n)
+
+    -- A turn of the kind and any turn of the other task that leaves the process the same to it change places.
+    pub free-swap : (c : Bool) (x : Two S) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0 → go c (go (not c) x) ≡ go (not c) (go c x)
+    free-swap true x e m = (places x.0 x.1 x.2 e m).0
+    free-swap false x e m = ap (λ y. flip y) (places x.1 x.0 x.2 e m).0
+
+    pass-by : (c : Bool) (x : Two S) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0 → Places c x × Lone c x
+    pass-by true x e m = (places x.0 x.1 x.2 e m, alone x.0 x.1 x.2 e)
+    pass-by false x e m =
+      let h = places x.1 x.0 x.2 e m in
+      ((ap (λ y. flip y) h.0, h.1, h.2, h.3), alone x.1 x.0 x.2 e)
+
+    -- It is seen by nobody, and neither locks the other out: the turn leaves what the tasks share and the other task as they
+    -- were; it may be taken, before the other's turn and after it, and is of its kind still; and the other's turn may be taken
+    -- after it if and only if it may be taken before it.
+    pub free-unseen : (c : Bool) (x : Two S) → frees free c x ≡ true → Lone c x
+    free-unseen true x e = alone x.0 x.1 x.2 e
+    free-unseen false x e = alone x.1 x.0 x.2 e
+
+    pub free-locks-nothing : (c : Bool) (x : Two S) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0
+        → (may c (go (not c) x) ≡ true) × (frees free c (go (not c) x) ≡ true)
+    free-locks-nothing c x e m = let h = (pass-by c x e m).0 in (h.1, h.2)
+
+    -- Every turn of the order leaves the process the same.
+    abbrev pub Steady : Two S → List Bool → Type 0
+    Steady x [] = Unit {0}
+    Steady x (c ∷ s) = Same x.2.0 (go c x).2.0 × Steady (go c x) s
+
+    -- An order in which task `c` has such a turn now and goes at some time reaches the same end when it goes now. One in which
+    -- it never goes leaves it that turn.
+    Moves : Bool → Two S → List Bool → Type 0
+    Moves c x s = ((s1 : List Bool) × (run (c ∷ s1) x ≡ run s x) × (length s ≡ suc (length s1)) × Steady (go c x) s1) ⊎ (frees free c (run s x) ≡ true)
+
+    pass : (c : Bool) (x : Two S) (s : List Bool) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0
+        → Moves c (go (not c) x) s → Moves c x (not c ∷ s)
+    unfolding Moves
+    pass c x s e k (inl m) =
+      let h = pass-by c x e k in
+      inl (not c ∷ m.0, ap (λ y. run m.0 y) (sym h.0.0) ∙ m.1, ap (λ n. suc n) m.2,
+        (rw (h.0.3, h.1.1) k, subst (λ y. Steady y m.0) h.0.0 m.3))
+    pass c x s e k (inr o) = inr o
+
+    move-up : (c : Bool) (x : Two S) (s : List Bool) → frees free c x ≡ true → Steady x s → Moves c x s
+    unfolding Moves
+    move-up c x [] e k = inr e
+    move-up true x (true ∷ s) e k = inl (s, refl, refl, k.1)
+    move-up false x (false ∷ s) e k = inl (s, refl, refl, k.1)
+    move-up true x (false ∷ s) e k = pass true x s e k.0 (move-up true (go false x) s (pass-by true x e k.0).0.2 k.1)
+    move-up false x (true ∷ s) e k = pass false x s e k.0 (move-up false (go true x) s (pass-by false x e k.0).0.2 k.1)
+
+    leads-true : (x : Two S) → frees free true x ≡ true → lead free true x ≡ true
+    leads-true x e = rw e refl
+
+    leads-false : (x : Two S) → frees free true x ≡ false → lead free false x ≡ true
+    leads-false x e = rw e refl
+
+    leads-any : (c : Bool) (x : Two S) → frees free true x ≡ false → frees free false x ≡ false → lead free c x ≡ true
+    leads-any true x e h = rw (e, h) refl
+    leads-any false x e h = rw e refl
+
+    Shorter : ℕ → Type 0
+    Shorter n = (y : Two S) (r : List Bool) → length r ≡ n → Steady y r → Still free (run r y) → Sorted free y r
+
+    raised : (c : Bool) (n : ℕ) (x : Two S) (s : List Bool) → Shorter n → length s ≡ suc n → Still free (run s x) → lead free c x ≡ true → Moves c x s
+        → (frees free c (run s x) ≡ false) → Sorted free x s
+    unfolding Moves Shorter
+    raised c n x s ih l q le (inl m) nt =
+      let r = ih (go c x) m.0 (omega (l, m.2)) m.3 (subst (Still free) (sym m.1) q) in
+      (c ∷ r.0, (le, r.1), r.2 ∙ m.1, ap (λ k. suc k) r.3 ∙ sym m.2)
+    raised c n x s ih l q le (inr o) nt = absurd (cc (o, nt))
+
+    sort-step : (n : ℕ) (x : Two S) (s : List Bool) (g h : Bool) → Shorter n → length s ≡ suc n → Steady x s → Still free (run s x)
+        → frees free true x ≡ g → frees free false x ≡ h → Sorted free x s
+    unfolding Shorter
+    sort-step n x s true h ih l f q eg eh = raised true n x s ih l q (leads-true x eg) (move-up true x s eg f) q.0
+    sort-step n x s false true ih l f q eg eh = raised false n x s ih l q (leads-false x eg) (move-up false x s eh f) q.1
+    sort-step n x [] false false ih l f q eg eh = absurd (omega l)
+    sort-step n x (c ∷ s) false false ih l f q eg eh =
+      let r = ih (go c x) s (omega l) f.1 q in (c ∷ r.0, (leads-any c x eg eh, r.1), r.2, ap (λ k. suc k) r.3)
+
+    sorted : (n : ℕ) → Shorter n
+    unfolding Shorter
+    sorted zero x [] l f q = ([], tt, refl, refl)
+    sorted zero x (c ∷ s) l f q = absurd (omega l)
+    sorted (suc n) x s l f q = sort-step n x s (frees free true x) (frees free false x) (sorted n) l f q refl refl
+
+    -- Whatever some order of steady turns reaches, an order that puts the turns of the kind first reaches too, in as many
+    -- turns: the same tasks, the same process, the same state of the binding. So to try every order it is enough to try these.
+    pub free-first : (x : Two S) (s : List Bool) → Steady x s → Still free (run s x) → Sorted free x s
+    unfolding sorted Shorter
+    free-first x s f q = sorted (length s) x s refl f q
+
+    -- ---- How to see that the turns of every order are steady: watch those that are tried
+
+    -- Turns of the kind, one after the other.
+    abbrev pub All : Two S → List Bool → Type 0
+    All x [] = Unit {0}
+    All x (c ∷ s) = (frees free c x ≡ true) × All (go c x) s
+
+    -- The turns of the kind come to an end: after some of them neither task has one.
+    abbrev pub Rests : Two S → Type 0
+    Rests x = (s : List Bool) × All x s × Still free (run s x)
+
+    abbrev load : Two S → ℕ
+    load x = turns_left lim x.0 + turns_left lim x.1
+
+    lighter-by : (a b : Left) (w : Process × S) → may_left a (over b) w ≡ true → load (take_left a b w) < load (a, b, w)
+    lighter-by (ended r fr fl) b w e = absurd (cc e)
+    lighter-by (running t) b w e =
+      let l = one-less fa lim t w in
+      subst (λ g. load (cond g ((one fa lim t w).0, b, (one fa lim t w).1) (running t, b, w)) < load (running t, b, w)) (sym e) (omega (l))
+
+    lighter : (c : Bool) (x : Two S) → frees free c x ≡ true → load (go c x) < load x
+    lighter true x e = lighter-by x.0 x.1 x.2 (free-unseen true x e).0
+    lighter false x e = let l = lighter-by x.1 x.0 x.2 (free-unseen false x e).0 in omega (l)
+
+    rests-in : (n : ℕ) (x : Two S) → load x < n → Rests x
+    rests-in zero x l = absurd (omega (l))
+    rests-in (suc n) x l = pick (rests-in n) (frees free true x) (frees free false x) refl refl
+      where
+        pick : ((y : Two S) → load y < n → Rests y) → (a b : Bool) → frees free true x ≡ a → frees free false x ≡ b → Rests x
+        pick more true b ea eb = let h = lighter true x ea in let r = more (go true x) (omega (l, h)) in (true ∷ r.0, (ea, r.1), r.2)
+        pick more false true ea eb = let h = lighter false x eb in let r = more (go false x) (omega (l, h)) in (false ∷ r.0, (eb, r.1), r.2)
+        pick more false false ea eb = ([], tt, (ea, eb))
+
+    pub rests : (x : Two S) → Rests x
+    rests x = rests-in (suc (load x)) x omega
+
+    -- The other task's turns of the kind leave a turn that isn't of the kind as it was, in what it does to the process.
+    abbrev Waits : Bool → Two S → List Bool → Type 0
+    Waits c x s = ((run s x).2 ≡ x.2) × Steady x s × ((go c (run s x)).2 ≡ (go c x).2)
+
+    waits-step : (c : Bool) (x : Two S) (s : List Bool) → frees free (not c) x ≡ true → Waits c (go (not c) x) s → Lone (not c) x → Waits c x (not c ∷ s)
+    waits-step true x s e w l = (w.0 ∙ l.1, (subst (λ p. Same x.2.0 p) (sym (ap (λ y. y.0) l.1)) (Kind.same k x.2.0), w.1), w.2 ∙ l.4)
+    waits-step false x s e w l = (w.0 ∙ l.1, (subst (λ p. Same x.2.0 p) (sym (ap (λ y. y.0) l.1)) (Kind.same k x.2.0), w.1), w.2 ∙ l.4)
+
+    not-yet : (c : Bool) (x : Two S) → Lone (not c) x → frees free c x ≡ false → frees free c (go (not c) x) ≡ false
+    not-yet true x l e = rw (l.2, l.1) e
+    not-yet false x l e = rw (l.2, l.1) e
+
+    waits : (c : Bool) (x : Two S) (s : List Bool) → frees free c x ≡ false → All x s → Waits c x s
+    waits c x [] e a = (refl, tt, refl)
+    waits true x (true ∷ s) e a = absurd (cc (e, a.0))
+    waits false x (false ∷ s) e a = absurd (cc (e, a.0))
+    waits true x (false ∷ s) e a = let l = free-unseen false x a.0 in waits-step true x s a.0 (waits true (go false x) s (not-yet true x l e) a.1) l
+    waits false x (true ∷ s) e a = let l = free-unseen true x a.0 in waits-step false x s a.0 (waits false (go true x) s (not-yet false x l e) a.1) l
+
+    run-both : (s r : List Bool) (x : Two S) → run (s ++ r) x ≡ run r (run s x)
+    run-both [] r x = refl
+    run-both (c ∷ s) r x = run-both s r (go c x)
+
+    first-both : (s r : List Bool) (x : Two S) → First free x s → First free (run s x) r → First free x (s ++ r)
+    first-both [] r x f g = g
+    first-both (c ∷ s) r x f g = (f.0, first-both s r (go c x) f.1 g)
+
+    steady-both : (s r : List Bool) (x : Two S) → Steady x s → Steady (run s x) r → Steady x (s ++ r)
+    steady-both [] r x f g = g
+    steady-both (c ∷ s) r x f g = (f.0, steady-both s r (go c x) f.1 g)
+
+    steady-rest : (s r : List Bool) (x : Two S) → Steady x (s ++ r) → Steady (run s x) r
+    steady-rest [] r x f = f
+    steady-rest (c ∷ s) r x f = steady-rest s r (go c x) f.1
+
+    next-steady : (x : Two S) → ((s : List Bool) → First free x s → Steady x s) → (s : List Bool) → Steady x s
+        → (c : Bool) (b : Bool) → frees free c (run s x) ≡ b → Same (run s x).2.0 (go c (run s x)).2.0
+    next-steady x w s f c true e =
+      let l = free-unseen c (run s x) e in subst (λ p. Same (run s x).2.0 p) (sym (ap (λ y. y.0) l.1)) (Kind.same k (run s x).2.0)
+    next-steady x w s f c false e =
+      let r = rests (run s x) in
+      let h = waits c (run s x) r.0 e r.1 in
+      let j = free-first x (s ++ r.0) (steady-both s r.0 x f h.1) (subst (Still free) (sym (run-both s r.0 x)) r.2) in
+      let z = j.2 ∙ run-both s r.0 x in
+      let q : Still free (run j.0 x) = subst (Still free) (sym z) r.2 in
+      let g = steady-rest j.0 (c ∷ []) x (w (j.0 ++ (c ∷ [])) (first-both j.0 (c ∷ []) x j.1 (leads-any c (run j.0 x) q.0 q.1, tt))) in
+      subst (λ p. Same p (go c (run s x)).2.0) (ap (λ y. y.0) h.0)
+        (subst (λ p. Same (run r.0 (run s x)).2.0 p) (ap (λ y. y.0) h.2) (subst (λ y. Same y.2.0 (go c y).2.0) z g.0))
+
+    watch : (x : Two S) → ((s : List Bool) → First free x s → Steady x s)
+        → (s r : List Bool) → Steady x s → Steady (run s x) r
+    watch x w s [] f = tt
+    watch x w s (c ∷ r) f =
+      let n = next-steady x w s f c _ refl in
+      (n, subst (λ y. Steady y r) (run-both s (c ∷ []) x) (watch x w (s ++ (c ∷ [])) r (steady-both s (c ∷ []) x f (n, tt))))
+
+    -- If the turns of every order that puts the kind's turns first are steady, then so are the turns of every order. So that
+    -- premise of `free-first` is seen while those orders are tried, and no other order has to be.
+    pub watched : (x : Two S) → ((s : List Bool) → First free x s → Steady x s) → (s : List Bool) → Steady x s
+    watched x w s = watch x w [] s tt
+
+  -- ---- Own turns are such a kind: they look at nothing that the tasks share
+
+  abbrev pub own_left : Left → Process → Bool
+  own_left (running t) p = own t
+  own_left (ended r fr fl) p = false
+
+  abbrev pub owns : Bool → Two S → Bool
+  owns = frees own_left
+
+  pub own-kind : Unlocked gate → Kind own_left
+  own-kind un = record { Same = λ p q. Unit {0}; same = λ p. tt; kept = λ a p q m e. still a e; goes = λ a p e. turn a e }
+    where
+      still : {p q : Process} (a : Left) → own_left a p ≡ true → own_left a q ≡ true
+      still (running t) e = e
+      still (ended r fr fl) e = absurd (cc e)
+
+      turn : {p : Process} (a : Left) → own_left a p ≡ true → Goes (λ p q. Unit {0}) a p
+      turn (running t) e =
+        let h = own-turn t e in
+        (running h.0, λ b q s m. (un t (over b) (q, s) e,
+            ap (λ g. cond g ((one fa lim t (q, s)).0, b, (one fa lim t (q, s)).1) (running t, b, (q, s))) (un t (over b) (q, s) e)
+              ∙ ap {A = Left × (Process × S)} {B = Two S} (λ r. (r.0, b, r.1)) (h.1 S fa lim (q, s))),
+          λ r w. refl)
+      turn (ended r fr fl) e = absurd (cc e)
+
+  -- An own turn and any turn of the other task change places.
+  pub own-swap : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true → go c (go (not c) x) ≡ go (not c) (go c x)
+  unfolding own-kind
+  own-swap un c x e = free-swap own_left (own-kind un) c x e tt
+
+  -- It is seen by nobody: what the tasks share and the other task are as they were.
+  pub own-unseen : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true → ((go c x).2 ≡ x.2) × (task_of (not c) (go c x) ≡ task_of (not c) x)
+  own-unseen un c x e = let h = free-unseen own_left (own-kind un) c x e in (h.1, h.2)
+
+  -- Neither locks the other out. The own turn may be taken, before the other's turn and after it, and it is still an own
+  -- turn then. The other's turn may be taken after the own turn if and only if it may be taken before it.
+  pub own-locks-nothing : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true
+      → (may c x ≡ true) × (may c (go (not c) x) ≡ true) × (owns c (go (not c) x) ≡ true) × (may (not c) (go c x) ≡ may (not c) x)
+  unfolding own-kind
+  own-locks-nothing un c x e =
+    let h = free-unseen own_left (own-kind un) c x e in let g = free-locks-nothing own_left (own-kind un) c x e tt in (h.0, g.0, g.1, h.3)
+
+  -- Every order, with own turns first: whatever some order reaches, such an order reaches too, in as many turns.
+  pub own-first : Unlocked gate → (x : Two S) (s : List Bool) → Still own_left (run s x) → Sorted own_left x s
+  unfolding own-kind
+  own-first un x s q = free-first own_left (own-kind un) x s (steady x s) q
+    where
+      steady : (x : Two S) (s : List Bool) → Steady own_left (own-kind un) x s
+      steady x [] = tt
+      steady x (c ∷ s) = (tt, steady (go c x) s)
+
+  -- ---- Turns on different cells
+
+  -- What a turn on a cell leaves of two tasks, whether its gate is open (`g`) or not.
+  abbrev pub after_cell : (t u : Task) → Process → ℕ → Option Cell → Bool → Left → List Cell → S → Two S
+  after_cell t u p c w g b h s = (running (cond g u t), b, (with_heap (put_cell c (cond g w none) h) p, s))
+
+  on-cell : (t : Task) (p : Process) (c : ℕ) (o : Option Cell) (k : OnCell fa lim p c o t) (b : Left) (h : List Cell) (s : S)
+      → get_elem? h c ≡ o → go true (running t, b, (with_heap h p, s)) ≡ after_cell t k.0 p c k.1 (gate t (over b) (with_heap h p, s)) b h s
+  on-cell t p c o k b h s e =
+    ap {A = Left × (Process × S)} {B = Two S} (λ r. cond (gate t (over b) (with_heap h p, s)) (r.0, b, r.1) (running t, b, (with_heap h p, s))) (k.2 h s e)
+      ∙ inside (gate t (over b) (with_heap h p, s))
+    where
+      inside : (g : Bool) → ◌≡◌ {A = Two S} (cond g (running k.0, b, (with_heap (put_cell c k.1 h) p, s)) (running t, b, (with_heap h p, s))) (after_cell t k.0 p c k.1 g b h s)
+      inside true = refl
+      inside false = refl
+
+  -- The second turn of two, after the first has written `v` or nothing.
+  then-cell : (a : Task) (p : Process) (c r : ℕ) (o : Option Cell) (k : OnCell fa lim p c o a) (b : Task) (v : Option Cell) → AsksCell gate p c a
+      → (h : List Cell) (s : S) → get_elem? (put_cell r v h) c ≡ get_elem? h c → get_elem? h c ≡ o
+      → go true (running a, running b, (with_heap (put_cell r v h) p, s)) ≡ after_cell a k.0 p c k.1 (gate a none (with_heap h p, s)) (running b) (put_cell r v h) s
+  then-cell a p c r o k b v ga h s same e =
+    on-cell a p c o k (running b) (put_cell r v h) s (same ∙ e)
+      ∙ ap (λ g. after_cell a k.0 p c k.1 g (running b) (put_cell r v h) s) (ga (put_cell r v h) h none s same)
+
+  -- Two turns that keep apart change places: the same two tasks and the same heap, whether the gates are open or shut.
+  pub cells-swap : (a b : Task) (p : Process) (c r : ℕ) (o q : Option Cell) (ka : OnCell fa lim p c o a) (kb : OnCell fa lim p r q b) → Apart c r ka.1 kb.1
+      → AsksCell gate p c a → AsksCell gate p r b → (h : List Cell) (s : S) → get_elem? h c ≡ o → get_elem? h r ≡ q
+      → go true (go false (running a, running b, (with_heap h p, s))) ≡ go false (go true (running a, running b, (with_heap h p, s)))
+  cells-swap a b p c r o q ka kb x ga gb h s ec er =
+    let ma : Bool = gate a none (with_heap h p, s) in
+    let mb : Bool = gate b none (with_heap h p, s) in
+    ap (λ y. go true (flip y)) (on-cell b p r q kb (running a) h s er)
+      ∙ then-cell a p c r o ka (cond mb kb.0 b) (cond mb kb.1 none) ga h s (apart-kept c r ka.1 kb.1 mb h x) ec
+      ∙ ap (λ l. (running (cond ma ka.0 a), running (cond mb kb.0 b), (with_heap l p, s))) (apart-swap c r ka.1 kb.1 ma mb h x)
+      ∙ sym (ap (λ y. go false y) (on-cell a p c o ka (running b) h s ec)
+          ∙ ap (λ y. flip y) (then-cell b p r c q kb (cond ma ka.0 a) (cond ma ka.1 none) gb h s (apart-kept r c kb.1 ka.1 ma h (turned c r ka.1 kb.1 x)) er))
+
+  -- And neither decides whether the other can happen.
+  pub cells-lock-nothing : (a b : Task) (p : Process) (c r : ℕ) (w : Option Cell) (q : Option Cell) (kb : OnCell fa lim p r q b) → Apart c r w kb.1 → AsksCell gate p c a
+      → (h : List Cell) (s : S) → get_elem? h r ≡ q
+      → may true (go false (running a, running b, (with_heap h p, s))) ≡ may true (running a, running b, (with_heap h p, s))
+  cells-lock-nothing a b p c r w q kb x ga h s er =
+    let mb : Bool = gate b none (with_heap h p, s) in
+    ap (λ y. may true (flip y)) (on-cell b p r q kb (running a) h s er)
+      ∙ ga (put_cell r (cond mb kb.1 none) h) h none s (apart-kept c r w kb.1 mb h x)
+
+  -- So two turns that each read or write a field may change places, if the objects are two or both turns read: the same two
+  -- tasks and the same process after both orders, and each could be taken exactly if it could be taken without the other.
+  pub fields-swap : (a b : Task) (p : Process) (c r : ℕ) (y z : Cell) (ta : FieldTurn a p c y) (tb : FieldTurn b p r z) → Apart c r (writes? ta) (writes? tb)
+      → AsksCell gate p c a → AsksCell gate p r b → (h : List Cell) (s : S) → get_elem? h c ≡ some y → get_elem? h r ≡ some z
+      → let x : Two S = (running a, running b, (with_heap h p, s)) in
+        (go true (go false x) ≡ go false (go true x)) × (may true (go false x) ≡ may true x) × (may false (go true x) ≡ may false x)
+  fields-swap a b p c r y z ta tb x ga gb h s ey ez =
+    let ka = on-field fa lim a p c y ta in
+    let kb = on-field fa lim b p r z tb in
+    let far : Apart c r ka.1 kb.1 = rw (on-field-writes fa lim a p c y ta, on-field-writes fa lim b p r z tb) x in
+    (cells-swap a b p c r (some y) (some z) ka kb far ga gb h s ey ez, cells-lock-nothing a b p c r ka.1 (some z) kb far ga h s ez,
+      cells-lock-nothing b a p r c kb.1 (some y) ka (turned c r ka.1 kb.1 far) gb h s ey)
+
+-- ---- An example: one task writes `a.x = 7`, another reads `b.x`
+
+ex_decl : Decl
+ex_decl = record (b.fn_decl_of 0) { fields = bytes "x" ∷ []; ftypes = 0 ∷ [] }
+
+ex_at : ℕ
+ex_at = length (pr.Defs.decls pr.start_defs)
+
+ex_process : Process
+ex_process = with_defs (pr.add_decl pr.start_defs ex_decl) pr.start
+
+-- `getfield` as a value: its function.
+abbrev ex_getfield : Value
+ex_getfield = function (builtins-COUNT + 30) []
+
+ex_task : ℕ → Stmt → Task
+ex_task c st =
+  let code : Code = record { code = julia st ∷ []; slotnames = bytes "o" ∷ bytes "y" ∷ []; nargs = 1; isva = false; site = none; facts = xir.no_facts } in
+  record { own = code; bodies = some []; code = 0; pc = 1; fuel = 1; flight = []; callers = []; pending = none;
+           frame = record { slots = some (ref ex_at c (bytes "C")) ∷ none ∷ []; values = some ex_getfield ∷ []; statics = []; handlers = []; excs = []; at = 1; code = 0 } }
+
+abbrev ex_set : Stmt
+ex_set = i.call (i.global core (bytes "setfield!") ∷ i.slot 1 ∷ i.literal (symbol (bytes "x")) ∷ i.literal (int 7) ∷ [])
+
+abbrev ex_get : Stmt
+ex_get = i.assign (i.to_slot 2) (i.rhs_call (i.ssa 1 ∷ i.slot 1 ∷ i.literal (symbol (bytes "x")) ∷ []))
+
+ex_cell : Cell
+ex_cell = record { decl = ex_at; name = bytes "C"; fields = int 1 ∷ [] }
+
+ex_write : FieldTurn (ex_task 0 ex_set) ex_process 0 ex_cell
+unfolding ex_decl ex_at ex_process ex_task ex_cell
+ex_write = writes 0 [] _ here (i.global core (bytes "setfield!")) (i.slot 1) (i.literal (symbol (bytes "x"))) (i.literal (int 7)) ex_at 0 (bytes "C") (bytes "x") (int 7) (int 7)
+  (refl, refl, refl, refl, refl) named refl refl refl refl refl refl
+
+ex_read : FieldTurn (ex_task 1 ex_get) ex_process 1 ex_cell
+unfolding ex_decl ex_at ex_process ex_task ex_cell
+ex_read = reads 0 [] _ (slot 2) (i.ssa 1) (i.slot 1) (i.literal (symbol (bytes "x"))) ex_at 0 (bytes "C") (bytes "x") (int 1) (int 1)
+  (refl, refl, refl, refl, refl) (loaded 1 ex_getfield refl refl) refl refl refl refl refl
+
+-- Both orders end with the same two tasks and the same process.
+ex_swap : {S : Type 0} (fa : Answers S) (lim : ℕ) (s : S)
+    → let x : Two S = (running (ex_task 0 ex_set), running (ex_task 1 ex_get), (with_heap (ex_cell ∷ ex_cell ∷ []) ex_process, s)) in
+      go fa lim (λ t o w. true) true (go fa lim (λ t o w. true) false x) ≡ go fa lim (λ t o w. true) false (go fa lim (λ t o w. true) true x)
+ex_swap fa lim s = (fields-swap fa lim (λ t o w. true) (ex_task 0 ex_set) (ex_task 1 ex_get) ex_process 0 1 ex_cell ex_cell ex_write ex_read (inl (λ e. absurd (cc e)))
+  (λ h l o r e. refl) (λ h l o r e. refl) (ex_cell ∷ ex_cell ∷ []) s refl refl).0
+
+-- `y = 1` in a slot is the task's own turn, and a call isn't.
+ex_own : (own (ex_task 0 (i.assign (i.to_slot 2) (i.rhs_atom (i.literal (int 1))))) ≡ true) × (own (ex_task 0 ex_get) ≡ false)
+unfolding ex_task
+ex_own = (refl, refl)
