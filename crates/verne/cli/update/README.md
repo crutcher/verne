@@ -98,7 +98,10 @@ Three things aren't followed, and there the answer says nothing about Julia:
 - **Julia's own reading of the program:** Verne expands macros and carries out `import A: f` by itself, and Julia uses Base for both.
 - **Constructors of numbers, strings and arrays** inside Base's text, such as `T(x)` in a method of `convert`.
 
-It is tested, not proved, and a difference that Verne's two runs do show is always reported. The way out is to let such calls run
+There are gaps besides these. A counter in the changed method, in Julia, found that `false^-1` comes to `clamp` and a broadcast to `>=`, and
+the command doesn't notice either. So "proved" is a word about Verne's run only.
+
+This search is tested, not proved, and a difference that Verne's two runs do show is always reported. The way out is to let such calls run
 Base's text in both versions.
 
 ## What it can't say yet
