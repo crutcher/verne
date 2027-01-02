@@ -49,6 +49,7 @@ ghost { from native.List use get_or, replicate };
 ghost { from Prim.Native.Nat use ℕ, ◌^◌ };
 ghost { from std.Option use some };
 ghost { from std.Bool use cond };
+ghost { use Rattle.eval.specs.Closest as cl };
 ghost { from Rattle.types.specs.Sets use wf_from };
 ghost { use Rattle.dispatch.specs as dps };
 ghost { use Rattle.eval.specs.Process as prs };
@@ -942,7 +943,11 @@ fn num_ctor(store: &[Node], ds: &[Decl], h: u32) -> bool
             tuple = true;
         }
     }
-    types::subtype::is_subtype(store, ds, h, NUMBER) | tuple | crate::named_tuples::named_at(store, ds, h) | val_at(store, ds, h)
+    let number = match types::plain::plain_sub(store, ds, h, NUMBER) {
+        Some(r) => r,
+        None => types::subtype::is_subtype(store, ds, h, NUMBER),
+    };
+    number | tuple | crate::named_tuples::named_at(store, ds, h) | val_at(store, ds, h)
 }
 
 /// A type called as a constructor that `num_ctor` allows (`cs.convert_one`): a `Val`'s (#2607, `val_new`),
@@ -1166,6 +1171,27 @@ pub(crate) fn dispatch_through(defs: &mut Defs, w: u64, ct: u32) -> Option<Dispa
     ensures kept { defs.new ≡ defs.old }
 {
     dispatch_cached(&defs.store, &defs.decls, &defs.g, &defs.table, w, ct, &mut defs.cache)
+}
+
+/// Whether a call of type `ct` may reach a method over open types (`cl.open_reached`). The dispatch cache notes the
+/// last type that may not, which is `false` for as long as the cache's answers hold (`cl.Fresh`, #4644): a call
+/// that no method takes and that does go on, such as `Integer(i)`, doesn't look at the whole table each time.
+fn open_may_take(defs: &mut Defs, ct: u32) -> bool
+    requires { wf_from (prs.Defs.store defs.old) 0 ≡ true }
+    ensures {
+        result ≡ cl.open_reached (prs.Defs.store defs.old) (prs.Defs.decls defs.old) (prs.Defs.g defs.old)
+          (prs.Defs.table defs.old) ct
+    }
+    ensures kept { defs.new ≡ defs.old }
+{
+    if defs.cache.noted == Some(ct) {
+        return false;
+    }
+    let r = crate::closest::open_reached(&defs.store, &defs.decls, &defs.g, &defs.table, ct);
+    if !r {
+        defs.cache.noted = Some(ct);
+    }
+    r
 }
 
 /// A call's arguments as `body` takes them (`spec.args_for`, #739): those past its fixed ones packed
@@ -3462,12 +3488,12 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             }
         }
         Dispatched::NoMethod => {
-            let dfs = store::defs_of(&m.process);
             // The candidates leave a method over open types out (#1236): refused, not a shorter list, where
             // the call may reach one (#2065).
-            if crate::closest::open_reached(&dfs.store, &dfs.decls, &dfs.g, &dfs.table, ct as u32) {
+            if open_may_take(&mut m.process.store.defs, ct as u32) {
                 return SValued::Fail(Exception::Refused(1582));
             }
+            let dfs = store::defs_of(&m.process);
             // A function of one of Base's submodules (`Base.Sys.iswindows`, #3152): rc1's has methods that Verne's
             // doesn't (BinaryPlatforms' `iswindows(::AbstractPlatform)`), so its candidates would be a shorter list.
             if sys_own(fv) {
@@ -3481,6 +3507,10 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             // An instance's (#1661): `(::T)(…)`, or not callable.
             if is_inst(fv) {
                 return SValued::Fail(inst_error(&dfs.store, &dfs.decls, &dfs.table, bs, m.frame.at, ct as u32, fv, vs));
+            }
+            // A number type's constructor is a conversion whatever the candidates are, so they aren't collected (#4644).
+            if is_typ(fv) && lacks_ctors(&dfs.store, &dfs.decls, dl, false) && num_ctor(&dfs.store, &dfs.decls, dl) {
+                return ctor_convert(fv, vs, m);
             }
             let name = fn_name(fv);
             let cs = closest(&dfs.store, &dfs.decls, &dfs.table, bs, &fn_shown(fv), m.frame.at, ct as u32);
@@ -3544,8 +3574,11 @@ pub fn bare_ctor(fv: &Value, vs: &[Value], w: u64, defs: &mut Defs) -> Outcome
     };
     match d {
         Dispatched::NoMethod => {
-            if crate::closest::open_reached(&defs.store, &defs.decls, &defs.g, &defs.table, ct as u32) {
+            if open_may_take(defs, ct as u32) {
                 return Outcome::Thrown(Exception::Unsupported);
+            }
+            if lacks_ctors(&defs.store, &defs.decls, h, false) && num_ctor(&defs.store, &defs.decls, h) {
+                return construct(fv, vs, defs);
             }
             let none: Vec<Code> = Vec::new();
             let cs = closest(&defs.store, &defs.decls, &defs.table, &none, &name, w, ct as u32);
