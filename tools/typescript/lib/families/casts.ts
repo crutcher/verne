@@ -1,5 +1,4 @@
 // Writes lemmas/FamilyCasts.antt: `x % T` for every pair of integer types, one theorem over a hundred methods of int.jl.
-import codes from "./codes.json";
 import type { Code } from "./evaluate";
 
 export const types = [["int64", 64, true, "Int64"], ["sized u8k", 8, false, "UInt8"], ["sized i8k", 8, true, "Int8"], ["sized u16k", 16, false, "UInt16"], ["sized i16k", 16, true, "Int16"], ["sized u32k", 32, false, "UInt32"], ["sized i32k", 32, true, "Int32"], ["sized u64k", 64, false, "UInt64"], ["sized i128k", 128, true, "Int128"], ["sized u128k", 128, false, "UInt128"]] as const;
@@ -45,6 +44,8 @@ const enters = (f: T, t: T) => {
       : `rem_${n} x a = cl.enters-calls (enters_${n} x) (cast-body bs0 w0 wm.warm ${F} ${G} x (bytes "${how(f, t)}") (bytes "${t[3]}") ${how(f, t) === "convert" ? "op.convert_f" : `(op.intrinsic (bytes "${how(f, t)}"))`} (record { how_is = ${how(f, t)}_at; type_is = ${t[3]}_at; does = cast_${n} x a }) (un_${n} fm.slot_name) site_${n} n_${n} bu.remainder)`,
   ];
 };
+/** The functions that the method can call, one for each pair of types: the record `cast_needs` has one of them, by its name and its law, and the name of `T`. */
+export const castCalls = [...new Set(pairs.map(([f, t]) => how(f, t)))];
 
 export const castsText = `-- Written by \`families.ts\`: \`x % T\`, which takes an integer to another integer type.
 from Prim.Native.Nat use ℕ, suc, ◌/◌, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
