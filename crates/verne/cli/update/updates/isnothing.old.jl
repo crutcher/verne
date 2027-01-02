@@ -1,0 +1,1 @@
+isnothing(x) = x === nothing

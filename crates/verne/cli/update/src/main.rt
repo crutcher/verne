@@ -1,0 +1,640 @@
+//! `update OLD NEW PROGRAM...`: what does an update of a file of Base change for a program? `OLD` and `NEW` are two versions of the file,
+//! or of a part of it. Each answer has three fields that are kept apart: what (the same, different, not known), on what grounds, and how
+//! far it reaches.
+
+mod change;
+mod same;
+mod watch;
+
+use ast::Expr;
+use change::{base_trees, built, changed, mixed, one_line, pairs, places, same_signature, same_statements, statements, Place, Statement};
+use eval::process::Process;
+use lower::homes::BASE_TEXT;
+use std::ffi::RefOsStr;
+use std::fs;
+use std::io;
+use std::path::RefPath;
+use std::thread;
+use watch::{How, Ran};
+
+fn say(t: &[u8]) {
+    let _ = io::write_all(1, t);
+}
+
+fn num(out: &mut Vec<u8>, n: u64) {
+    if n >= 1000 {
+        num(out, n / 1000);
+        out.push(b',');
+        let r = n % 1000;
+        out.push(48 + (r / 100) as u8);
+        out.push(48 + (r / 10 % 10) as u8);
+        out.push(48 + (r % 10) as u8);
+        return;
+    }
+    if n >= 10 {
+        num(out, n / 10);
+    }
+    out.push(48 + (n % 10) as u8);
+}
+
+/// Parts of a line put together.
+fn join(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+fn read(path: &[u8]) -> Option<Vec<u8>> {
+    match fs::read(RefPath::new(RefOsStr::from_bytes(path))) {
+        Ok(b) => Some(b),
+        Err(_) => None,
+    }
+}
+
+/// A line of an answer: a field's name and its text.
+fn field(name: &[u8], text: &[u8]) {
+    let mut out = b"  ".to_vec();
+    out.extend_from_slice(name);
+    while out.len() < 11 {
+        out.push(b' ');
+    }
+    out.extend_from_slice(text);
+    out.push(b'\n');
+    say(&out);
+}
+
+/// A changed statement that stands in Base: how it is called, its place, and its text before and after.
+#[derive(Drop)]
+struct Placed {
+    label: Vec<u8>,
+    place: Place,
+    old: Vec<u8>,
+    new: Vec<u8>,
+}
+
+/// The two Bases, the bodies that differ, and which statement each of them comes from.
+#[derive(Drop)]
+struct Update {
+    old: Process,
+    new: Process,
+    bodies: Vec<usize>,
+    groups: Vec<(Vec<u8>, Vec<usize>)>,
+    /// Why an answer for the whole file can't be given, though one for the rest of it can.
+    missing: Vec<Vec<u8>>,
+}
+
+fn quoted(t: &[u8]) -> Vec<u8> {
+    join(&[b"`", t, b"`"])
+}
+
+fn prepare(a: &[u8], b: &[u8]) -> Result<Option<Update>, Vec<u8>> {
+    let Some(old) = statements(a) else {
+        return Err(b"the old file doesn't parse".to_vec());
+    };
+    let Some(new) = statements(b) else {
+        return Err(b"the new file doesn't parse".to_vec());
+    };
+    let found = pairs(&old, &new);
+    if found.is_empty() {
+        if !same_statements(&old, &new) {
+            return Err(b"the statements stand in another order, and only changes of a method's body are followed yet".to_vec());
+        }
+        return Ok(None);
+    }
+    let Some(base) = base_trees() else {
+        return Err(b"Verne's own Base doesn't parse".to_vec());
+    };
+    let mut placed: Vec<Placed> = Vec::new();
+    let mut missing: Vec<Vec<u8>> = Vec::new();
+    let mut stored_old = true;
+    let mut stored_new = true;
+    for &(i, j) in &found {
+        let (s, t) = match (i, j) {
+            (Some(i), Some(j)) => (&old[i], &new[j]),
+            (Some(i), None) => {
+                missing.push(join(&[&quoted(&old[i].label), b" is removed, and removals aren't followed yet"]));
+                continue;
+            }
+            (None, Some(j)) => {
+                missing.push(join(&[&quoted(&new[j].label), b" is added, and additions aren't followed yet"]));
+                continue;
+            }
+            (None, None) => continue,
+        };
+        if s.method.is_none() || t.method.is_none() {
+            missing.push(join(&[&quoted(&s.label), b" isn't a method, and only changes of a method's body are followed yet"]));
+            continue;
+        }
+        let at = places(&base, &s.tree);
+        let (at, is_old) = if at.is_empty() { (places(&base, &t.tree), false) } else { (at, true) };
+        if at.len() != 1 {
+            let why: &[u8] = if at.is_empty() { b" isn't in Verne's Base, in neither version" } else { b" stands more than once in Verne's Base" };
+            missing.push(join(&[&quoted(&s.label), why]));
+            continue;
+        }
+        if is_old {
+            stored_new = false;
+        } else {
+            stored_old = false;
+        }
+        placed.push(Placed { label: s.label.clone(), place: at[0], old: a[s.start..s.stop].to_vec(), new: b[t.start..t.stop].to_vec() });
+    }
+    if placed.is_empty() {
+        return Err(reasons(&missing));
+    }
+    let mut olds: Vec<(Place, &[u8])> = Vec::new();
+    let mut news: Vec<(Place, &[u8])> = Vec::new();
+    for p in &placed {
+        olds.push((p.place, &p.old));
+        news.push((p.place, &p.new));
+    }
+    let p = if stored_old { Some(stored::base_process()) } else { built(&base, &olds) };
+    let q = if stored_new { Some(stored::base_process()) } else { built(&base, &news) };
+    let Some(p) = p else {
+        return Err(b"Verne can't build Base with the old version".to_vec());
+    };
+    let Some(q) = q else {
+        return Err(b"Verne can't build Base with the new version".to_vec());
+    };
+    let Some(bodies) = changed(&p, &q) else {
+        return Err(more(&old, &new, &found));
+    };
+    let mut groups: Vec<(Vec<u8>, Vec<usize>)> = Vec::new();
+    for s in &placed {
+        groups.push((s.label.clone(), Vec::new()));
+    }
+    let mut other: Vec<usize> = Vec::new();
+    if let Some(b) = &p.store.bodies {
+        for &i in &bodies {
+            let mut home: Option<usize> = None;
+            if let Some(at) = b[i].site {
+                // A body of Base's is marked as one by where its site is counted from.
+                let at = if at >= BASE_TEXT { at - BASE_TEXT } else { at };
+                for k in 0..placed.len() {
+                    if placed[k].place.start <= at && at < placed[k].place.stop {
+                        home = Some(k);
+                    }
+                }
+            }
+            match home {
+                Some(k) => groups[k].1.push(i),
+                None => if groups.len() == 1 { groups[0].1.push(i) } else { other.push(i) },
+            }
+        }
+    }
+    if other.len() > 0 {
+        groups.push((b"a function inside of them".to_vec(), other));
+    }
+    Ok(Some(Update { old: p, new: q, bodies, groups, missing }))
+}
+
+/// Which changed statements can have changed more than bodies.
+fn more(old: &[Statement], new: &[Statement], found: &[change::Pair]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &(i, j) in found {
+        if let (Some(i), Some(j)) = (i, j) {
+            if !same_signature(&old[i], &new[j]) {
+                if out.len() > 0 {
+                    out.extend_from_slice(b"; ");
+                }
+                out.extend_from_slice(&join(&[&quoted(&old[i].label), b" has another signature, ", &quoted(&new[j].label)]));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.extend_from_slice(b"the update changes more of Base than the bodies of methods");
+    }
+    out
+}
+
+fn reasons(all: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for i in 0..all.len() {
+        if i == 3 && all.len() > 4 {
+            out.extend_from_slice(b"; and ");
+            num(&mut out, (all.len() - 3) as u64);
+            out.extend_from_slice(b" more");
+            break;
+        }
+        if i > 0 {
+            out.extend_from_slice(b"; ");
+        }
+        out.extend_from_slice(&all[i]);
+    }
+    out
+}
+
+/// What a run showed, as one stretch of bytes, each with the stream that it went to.
+fn flat(r: &Ran) -> Vec<(u8, u8)> {
+    let mut out: Vec<(u8, u8)> = Vec::new();
+    for p in &r.shown {
+        for &c in &p.text {
+            out.push((p.to, c));
+        }
+    }
+    out
+}
+
+/// The line around byte `k` of what a run showed, its number in its stream, and the turn that wrote it.
+fn line_at(r: &Ran, all: &[(u8, u8)], k: usize) -> Option<(u64, Vec<u8>, u64)> {
+    if k >= all.len() {
+        return None;
+    }
+    let to = all[k].0;
+    let mut n: u64 = 1;
+    let mut text: Vec<u8> = Vec::new();
+    for i in 0..all.len() {
+        if all[i].0 != to {
+            continue;
+        }
+        if all[i].1 == b'\n' {
+            if i >= k {
+                break;
+            }
+            n += 1;
+            text = Vec::new();
+        } else {
+            text.push(all[i].1);
+        }
+    }
+    let mut left = k;
+    for p in &r.shown {
+        if left < p.text.len() {
+            return Some((n, one_line(&text, 160), p.turn));
+        }
+        left -= p.text.len();
+    }
+    None
+}
+
+/// The first byte that two runs show differently.
+fn first_difference(a: &[(u8, u8)], b: &[(u8, u8)]) -> Option<usize> {
+    let mut k = 0;
+    while k < a.len() && k < b.len() {
+        if a[k].0 != b[k].0 || a[k].1 != b[k].1 {
+            return Some(k);
+        }
+        k += 1;
+    }
+    if a.len() == b.len() { None } else { Some(k) }
+}
+
+fn run_text(base: &Process, src: &[u8]) -> Option<Ran> {
+    Some(watch::run(base, lower::parse_top(src)?, src, &[]))
+}
+
+fn shown_all(r: &Ran) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for p in &r.shown {
+        out.extend_from_slice(&p.text);
+    }
+    out
+}
+
+/// Whether `src` prints `want` from this Base, and nothing else.
+fn prints(base: &Process, src: &[u8], want: &[u8]) -> bool {
+    match run_text(base, src) {
+        Some(r) => r.how == How::Ended && shown_all(&r) == want,
+        None => false,
+    }
+}
+
+/// The definitions of a program, without what it does: its types, methods, constants and imports.
+fn definitions(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let Some(all) = statements(src) else {
+        return out;
+    };
+    for s in &all {
+        let (f, _) = change::parts(&s.tree);
+        let keep = s.method.is_some() || defines(f);
+        if keep {
+            out.extend_from_slice(&src[s.start..s.stop]);
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+fn defines(f: &Expr) -> bool {
+    change::is_token(f, lexer::token::Kind::KwStruct) || change::is_token(f, lexer::token::Kind::KwConst) || change::is_token(f, lexer::token::Kind::KwAbstract) || change::is_token(f, lexer::token::Kind::KwPrimitive) || change::is_token(f, lexer::token::Kind::KwMutable)
+}
+
+/// What a call alone gives from each Base, if the two differ.
+fn alone(u: &Update, defs: &[u8], call: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    // `repr` tells more values apart, and `print` has more methods.
+    let ways: [&[u8]; 2] = [b"print(repr(", b"print(("];
+    for &way in &ways {
+        let src = join(&[defs, way, call, b"))\n"]);
+        let a = run_text(&u.old, &src)?;
+        let b = run_text(&u.new, &src)?;
+        if a.how == How::Ended && b.how == How::Ended {
+            if first_difference(&flat(&a), &flat(&b)).is_none() {
+                return None;
+            }
+            return Some((shown_all(&a), shown_all(&b)));
+        }
+    }
+    None
+}
+
+/// A line that passes with the old Base and fails with the new one, tried with both.
+fn test_line(u: &Update, defs: &[u8], call: &[u8], old: &[u8]) -> Option<Vec<u8>> {
+    if old.len() >= 7 && &old[..7] == b"ERROR: " {
+        let mut name: Vec<u8> = Vec::new();
+        for &c in &old[7..] {
+            if !(c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z') {
+                break;
+            }
+            name.push(c);
+        }
+        let src = join(&[defs, b"print(try\n    ", call, b"\n    false\ncatch e\n    e isa ", &name, b"\nend)\n"]);
+        if prints(&u.old, &src, b"true") && !prints(&u.new, &src, b"true") {
+            return Some(join(&[b"@test_throws ", &name, b" ", call]));
+        }
+        return None;
+    }
+    let ways: [(&[u8], &[u8], &[u8]); 2] = [(b"", b" === ", b""), (b"isequal(", b", ", b")")];
+    for &(x, y, z) in &ways {
+        let line = join(&[x, call, y, old, z]);
+        let src = join(&[defs, b"print(", &line, b")\n"]);
+        if prints(&u.old, &src, b"true") && !prints(&u.new, &src, b"true") {
+            return Some(join(&[b"@test ", &line]));
+        }
+    }
+    None
+}
+
+fn label_of(u: &Update, body: usize) -> Vec<u8> {
+    for g in &u.groups {
+        for &i in &g.1 {
+            if i == body {
+                return g.0.clone();
+            }
+        }
+    }
+    b"a changed body".to_vec()
+}
+
+/// Which of several changed statements make the difference: each alone, then pairs of them.
+fn causes(u: &Update, src: &[u8], old: &Ran) {
+    let mut real: Vec<usize> = Vec::new();
+    for k in 0..u.groups.len() {
+        if u.groups[k].1.len() > 0 {
+            real.push(k);
+        }
+    }
+    if real.len() < 2 {
+        return;
+    }
+    let mut alone: Vec<usize> = Vec::new();
+    for &k in &real {
+        if differs(u, src, old, &u.groups[k].1) {
+            alone.push(k);
+        }
+    }
+    if alone.len() > 0 {
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..alone.len() {
+            if i > 0 {
+                out.extend_from_slice(b" or ");
+            }
+            out.extend_from_slice(&quoted(&u.groups[alone[i]].0));
+        }
+        out.extend_from_slice(b" alone");
+        let others = real.len() - alone.len();
+        if others > 0 {
+            out.extend_from_slice(b"; the other ");
+            if others > 1 {
+                num(&mut out, others as u64);
+                out.extend_from_slice(b" changed methods make no difference here");
+            } else {
+                out.extend_from_slice(b"changed method makes no difference here");
+            }
+        }
+        field(b"cause", &out);
+        return;
+    }
+    for i in 0..real.len() {
+        for j in i + 1..real.len() {
+            let mut two = u.groups[real[i]].1.clone();
+            two.extend_from_slice(&u.groups[real[j]].1);
+            if differs(u, src, old, &two) {
+                field(b"cause", &join(&[&quoted(&u.groups[real[i]].0), b" and ", &quoted(&u.groups[real[j]].0), b" together; none alone"]));
+                return;
+            }
+        }
+    }
+    field(b"cause", b"no one of the changed methods alone, and no two of them");
+}
+
+fn differs(u: &Update, src: &[u8], old: &Ran, which: &[usize]) -> bool {
+    match run_text(&mixed(&u.old, &u.new, which), src) {
+        Some(r) => r.how != old.how || first_difference(&flat(old), &flat(&r)).is_some(),
+        None => false,
+    }
+}
+
+fn unknown(why: &[u8]) {
+    field(b"what", b"not known");
+    field(b"why", why);
+}
+
+/// What a run that gave no whole answer stopped at.
+fn stopped(which: &[u8], r: &Ran) -> Vec<u8> {
+    match &r.how {
+        How::Ended => Vec::new(),
+        How::Cut => {
+            let mut out = join(&[which, b" run is still going after "]);
+            num(&mut out, r.turns);
+            out.extend_from_slice(b" turns, and shows the same as the other until then");
+            out
+        }
+        How::Asked(n) => join(&[b"the program asks something that isn't in it, `", n, b"`, and two runs may get two answers"]),
+        How::Refused(t) => join(&[b"Verne can't run the program yet (", &one_line(t, 120), b")"]),
+        How::Loads => b"the program loads another file, and only programs in one file are followed yet".to_vec(),
+    }
+}
+
+fn answer(u: &Update, src: &[u8]) {
+    let Some(top) = lower::parse_top(src) else {
+        unknown(b"the program doesn't parse");
+        return;
+    };
+    let old = watch::run(&u.old, top, src, &u.bodies);
+    match &old.how {
+        How::Asked(_) | How::Refused(_) | How::Loads => {
+            unknown(&stopped(b"the old", &old));
+            return;
+        }
+        _ => {}
+    }
+    let Some(new) = run_text(&u.new, src) else {
+        return;
+    };
+    let a = flat(&old);
+    let b = flat(&new);
+    let k = first_difference(&a, &b);
+    // A difference counts as far as both runs got: one that was cut may still show what the other has.
+    let real = match k {
+        None => false,
+        Some(k) => (k < a.len() || old.how == How::Ended) && (k < b.len() || new.how == How::Ended),
+    };
+    let ended = old.how == How::Ended && new.how == How::Ended;
+    if !real && !ended {
+        if old.how != How::Ended {
+            unknown(&stopped(b"the old", &old));
+        } else {
+            unknown(&stopped(b"the new", &new));
+        }
+        return;
+    }
+    field(b"what", if real { b"different" } else { b"the same" });
+    let mut grounds: Vec<u8> = b"both runs, ".to_vec();
+    if ended {
+        grounds.extend_from_slice(b"to their ends");
+    } else {
+        grounds.extend_from_slice(b"up to turn ");
+        num(&mut grounds, if old.turns < new.turns { old.turns } else { new.turns });
+    }
+    field(b"grounds", &grounds);
+    field(b"reach", b"this run");
+    if old.calls.is_empty() {
+        field(b"note", b"no changed method is ever called");
+    } else {
+        let c = &old.calls[0];
+        let mut out = b"turn ".to_vec();
+        num(&mut out, c.turn);
+        out.extend_from_slice(&join(&[b", `", &one_line(&c.text, 120), b"`, the first call of a changed method, `", &label_of(u, c.body), b"`"]));
+        field(b"enters", &out);
+    }
+    let Some(k) = k else {
+        if old.lists {
+            field(b"note", b"the error lists methods: their lines, and the names of their arguments, may differ");
+        }
+        return;
+    };
+    seen(&old, &new, &a, &b, k);
+    let defs = definitions(src);
+    let mut blamed = false;
+    for c in &old.calls {
+        if !c.written {
+            continue;
+        }
+        if let Some((x, y)) = alone(u, &defs, &c.text) {
+            let mut out = b"turn ".to_vec();
+            num(&mut out, c.turn);
+            out.extend_from_slice(&join(&[b", `", &one_line(&c.text, 120), b"`, the first call that alone gives something else"]));
+            field(b"call", &out);
+            field(b"", &join(&[b"old  ", &one_line(&x, 160)]));
+            field(b"", &join(&[b"new  ", &one_line(&y, 160)]));
+            if let Some(t) = test_line(u, &defs, &c.text, &x) {
+                field(b"test", &t);
+            }
+            blamed = true;
+            break;
+        }
+    }
+    if !blamed {
+        field(b"call", b"none of the calls seen gives something else alone, or its arguments can't be written in Julia");
+    }
+    causes(u, src, &old);
+}
+
+/// The first place where anybody could see the difference.
+fn seen(old: &Ran, new: &Ran, a: &[(u8, u8)], b: &[(u8, u8)], k: usize) {
+    let x = line_at(old, a, k);
+    let y = line_at(new, b, k);
+    let mut out: Vec<u8> = Vec::new();
+    let (to, n) = match (&x, &y) {
+        (Some(p), _) => (a[k].0, p.0),
+        (None, Some(q)) => (b[k].0, q.0),
+        (None, None) => (1, 0),
+    };
+    out.extend_from_slice(b"turn ");
+    num(&mut out, match &x {
+        Some(p) => p.2,
+        None => old.turns,
+    });
+    out.extend_from_slice(b" of the old run, ");
+    num(&mut out, match &y {
+        Some(q) => q.2,
+        None => new.turns,
+    });
+    out.extend_from_slice(b" of the new, at line ");
+    num(&mut out, n);
+    out.extend_from_slice(if to == 1 { b" of the output" } else { b" of the errors" });
+    field(b"seen", &out);
+    field(b"", &join(&[b"old  ", &match x {
+        Some(p) => p.1,
+        None => b"(nothing more)".to_vec(),
+    }]));
+    field(b"", &join(&[b"new  ", &match y {
+        Some(q) => q.1,
+        None => b"(nothing more)".to_vec(),
+    }]));
+}
+
+fn whole(args: &[Vec<u8>]) -> u8 {
+    if args.len() < 4 {
+        say(b"usage: update OLD NEW PROGRAM...\nOLD and NEW are two versions of a file of Julia's Base, or of a part of it.\n");
+        return 2;
+    }
+    let (Some(a), Some(b)) = (read(&args[1]), read(&args[2])) else {
+        say(b"can't read the two versions\n");
+        return 2;
+    };
+    let u = match prepare(&a, &b) {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            say(b"every program\n");
+            field(b"what", b"the same");
+            field(b"grounds", b"the two versions have the same statements: only comments, docstrings or spaces differ");
+            field(b"reach", b"every program and every input");
+            field(b"note", b"an error that lists methods may list them with other lines");
+            return 0;
+        }
+        Err(why) => {
+            say(b"every program\n");
+            unknown(&why);
+            return 0;
+        }
+    };
+    let mut head = b"changed    ".to_vec();
+    let mut some = false;
+    for g in &u.groups {
+        if g.1.is_empty() {
+            continue;
+        }
+        if some {
+            head.extend_from_slice(b", ");
+        }
+        some = true;
+        head.extend_from_slice(&quoted(&g.0));
+    }
+    if !some {
+        head.extend_from_slice(b"no method's body");
+    }
+    head.push(b'\n');
+    say(&head);
+    if u.missing.len() > 0 {
+        say(&join(&[b"not known  ", &reasons(&u.missing), b"\n           (the answers below are for the changes above, without these)\n"]));
+    }
+    for path in &args[3..] {
+        say(path);
+        say(b"\n");
+        match read(path) {
+            Some(src) => answer(&u, &src),
+            None => unknown(b"the program can't be read"),
+        }
+    }
+    0
+}
+
+fn main() -> u8 {
+    let args = show::arguments();
+    let (status, _) = thread::join_with_stack(1 << 30, || whole(&args), || ());
+    status
+}

@@ -1,0 +1,339 @@
+//! What an update changes: two versions of a file of Base, read into their top-level statements and paired; each changed statement found
+//! in Verne's own Base; and Base built with one version and with the other, the two processes compared but for their bodies.
+//!
+//! The new statement takes the old one's place in the tree, so nothing behind it moves: a method with an unnamed parameter is named by
+//! the place of its text, and would count as changed if the text before it grew.
+
+use crate::same::{same_body, same_tree, Same};
+use ast::{copy_expr, Expr, Span};
+use base::values::Outcome;
+use eval::code::Code;
+use eval::process::Process;
+use lower::base_source::{parse_file, run_prelude};
+use lower::prelude_text::{file_start, file_text, FILE_COUNT, PRELUDE_LEN, SYS_FROM};
+use lower::run::Ended;
+use syntax::tree::Head;
+use lexer::token::Kind;
+
+/// A top-level statement: its tree, its text's place, and its name as a reader knows it (`isequal(x, y)`, `struct Fix`).
+pub struct Statement {
+    pub tree: Expr,
+    pub start: usize,
+    pub stop: usize,
+    pub label: Vec<u8>,
+    /// The name that it defines, if it is a method.
+    pub method: Option<Vec<u8>>,
+}
+
+impl Drop for Statement {
+    fn drop(&mut self) {}
+}
+
+pub fn is_token(e: &Expr, k: Kind) -> bool {
+    match e {
+        Expr::Head(h, _) => syntax::parser::same_head(*h, Head::Token(k)),
+        _ => false,
+    }
+}
+
+fn is_head(e: &Expr, k: Head) -> bool {
+    match e {
+        Expr::Head(h, _) => syntax::parser::same_head(*h, k),
+        _ => false,
+    }
+}
+
+/// An expression's head, and its arguments in order.
+pub fn parts(e: &Expr) -> (&Expr, Vec<&Expr>) {
+    let mut rev: Vec<&Expr> = Vec::new();
+    let mut f = e;
+    while let Expr::App(p) = f {
+        rev.push(&p.1);
+        f = &p.0;
+    }
+    rev.reverse();
+    (f, rev)
+}
+
+/// From the first byte of an expression's leaves to the last.
+fn span(e: &Expr) -> Option<Span> {
+    match e {
+        Expr::Lit(_, s) | Expr::Sym(_, s) | Expr::Head(_, s) | Expr::Named(_, s) | Expr::GlobalRef(_, _, s) => Some(*s),
+        Expr::Kw => None,
+        Expr::Quoted(x) => span(x),
+        Expr::App(p) => match (span(&p.0), span(&p.1)) {
+            (Some(a), Some(b)) => Some(Span { start: if a.start < b.start { a.start } else { b.start }, stop: if a.stop > b.stop { a.stop } else { b.stop } }),
+            (None, b) => b,
+            (a, None) => a,
+        },
+    }
+}
+
+/// What a docstring documents, or the statement itself.
+fn documented(e: &Expr) -> &Expr {
+    let (f, args) = parts(e);
+    if is_head(f, Head::Macrocall) && args.len() >= 3 {
+        if let Expr::GlobalRef(_, n, _) = args[0] {
+            if n == b"@doc" {
+                return args[args.len() - 1];
+            }
+        }
+    }
+    e
+}
+
+/// The same with `new` in place of what is documented.
+fn redocumented(e: Expr, new: Expr) -> Expr {
+    let (f, mut rev) = ast::spine(e);
+    let doc = is_head(&f, Head::Macrocall) && rev.len() >= 3 && match &rev[rev.len() - 1] {
+        Expr::GlobalRef(_, n, _) => n == b"@doc",
+        _ => false,
+    };
+    if doc {
+        rev[0] = new;
+        return ast::fold(f, rev);
+    }
+    new
+}
+
+/// The signature of a method's definition, `f(x) where T = …` or `function f(x) … end`, also behind a macro such as `@inline`.
+fn signature(e: &Expr) -> Option<&Expr> {
+    let (f, args) = parts(e);
+    if args.len() == 0 {
+        return None;
+    }
+    if is_token(f, Kind::KwFunction) {
+        return Some(args[0]);
+    }
+    if is_token(f, Kind::Eq) {
+        return if called(args[0]).is_some() { Some(args[0]) } else { None };
+    }
+    if is_head(f, Head::Macrocall) {
+        return signature(args[args.len() - 1]);
+    }
+    None
+}
+
+/// The function that a signature is for.
+fn called(e: &Expr) -> Option<&Expr> {
+    let (f, args) = parts(e);
+    if args.len() == 0 {
+        return None;
+    }
+    if is_token(f, Kind::KwWhere) || is_token(f, Kind::ColonColon) {
+        return called(args[0]);
+    }
+    if is_head(f, Head::Call) {
+        return Some(args[0]);
+    }
+    None
+}
+
+/// A text on one line, with one space for each stretch of white space, and cut after `most` bytes.
+pub fn one_line(t: &[u8], most: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in t {
+        let white = c == b' ' || c == b'\n' || c == b'\t' || c == b'\r';
+        if white && (out.is_empty() || out[out.len() - 1] == b' ') {
+            continue;
+        }
+        if out.len() >= most && c & 0xc0 != 0x80 {
+            out.extend_from_slice(b"...");
+            return out;
+        }
+        out.push(if white { b' ' } else { c });
+    }
+    out
+}
+
+/// A file's top-level statements, with docstrings taken off; none if it doesn't parse.
+pub fn statements(src: &[u8]) -> Option<Vec<Statement>> {
+    let (_, rev) = ast::spine(parse_file(0, src)?);
+    let mut out: Vec<Statement> = Vec::new();
+    for e in rev.iter().rev() {
+        let d = documented(e);
+        let Some(at) = span(d) else {
+            continue;
+        };
+        let (label, method) = match signature(d) {
+            Some(s) => match (span(s), called(s)) {
+                (Some(a), Some(f)) => (one_line(&src[a.start..a.stop], 100), match span(f) {
+                    Some(b) => Some(one_line(&src[b.start..b.stop], 100)),
+                    None => None,
+                }),
+                _ => (one_line(&src[at.start..at.stop], 60), None),
+            },
+            None => (one_line(&src[at.start..at.stop], 60), None),
+        };
+        out.push(Statement { tree: copy_expr(d), start: at.start, stop: at.stop, label, method });
+    }
+    Some(out)
+}
+
+/// Whether two files have the same statements in the same order.
+pub fn same_statements(old: &[Statement], new: &[Statement]) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    for i in 0..old.len() {
+        if !same_tree(&old[i].tree, &new[i].tree) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A changed statement: the old one's number in its file and the new one's, if there is one.
+pub type Pair = (Option<usize>, Option<usize>);
+
+/// The statements that differ: each statement that stands in both files, anywhere, is put aside; what is left is paired by signature, then
+/// by the name of what it defines, in order.
+pub fn pairs(old: &[Statement], new: &[Statement]) -> Vec<Pair> {
+    let mut left: Vec<usize> = Vec::new();
+    let mut free: Vec<bool> = vec![true; new.len()];
+    for i in 0..old.len() {
+        let mut found = false;
+        for j in 0..new.len() {
+            if free[j] && same_tree(&old[i].tree, &new[j].tree) {
+                free[j] = false;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            left.push(i);
+        }
+    }
+    let mut out: Vec<Pair> = Vec::new();
+    let mut done: Vec<bool> = vec![false; old.len()];
+    for round in 0..2 {
+        for &i in &left {
+            if done[i] {
+                continue;
+            }
+            for j in 0..new.len() {
+                if free[j] && (if round == 0 { same_signature(&old[i], &new[j]) } else { old[i].method.is_some() && old[i].method == new[j].method }) {
+                    free[j] = false;
+                    done[i] = true;
+                    out.push((Some(i), Some(j)));
+                    break;
+                }
+            }
+        }
+    }
+    for &i in &left {
+        if !done[i] {
+            out.push((Some(i), None));
+        }
+    }
+    for j in 0..new.len() {
+        if free[j] {
+            out.push((None, Some(j)));
+        }
+    }
+    out
+}
+
+pub fn same_signature(a: &Statement, b: &Statement) -> bool {
+    match (signature(&a.tree), signature(&b.tree)) {
+        (Some(x), Some(y)) => same_tree(x, y),
+        _ => false,
+    }
+}
+
+/// Verne's Base as trees, file by file, each file's statements in order.
+pub fn base_trees() -> Option<Vec<Vec<Expr>>> {
+    let mut out: Vec<Vec<Expr>> = Vec::new();
+    for i in 0..FILE_COUNT {
+        let (_, mut rev) = ast::spine(parse_file(file_start(i), file_text(i))?);
+        rev.reverse();
+        out.push(rev);
+    }
+    Some(out)
+}
+
+/// Where a changed statement stands in Base: the file, the statement in it, and the bytes that it takes of Base's text.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub file: usize,
+    pub at: usize,
+    pub start: usize,
+    pub stop: usize,
+}
+
+/// The places where a statement stands in Base.
+pub fn places(base: &[Vec<Expr>], s: &Expr) -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    for i in 0..base.len() {
+        for j in 0..base[i].len() {
+            let d = documented(&base[i][j]);
+            if same_tree(d, s) {
+                if let Some(a) = span(d) {
+                    out.push(Place { file: i, at: j, start: a.start, stop: a.stop });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Base with other statements at some places; none if it doesn't build.
+pub fn built(base: &[Vec<Expr>], put: &[(Place, &[u8])]) -> Option<Process> {
+    let mut rev: Vec<Expr> = Vec::new();
+    for i in 0..base.len() {
+        for j in 0..base[i].len() {
+            let mut e = copy_expr(&base[i][j]);
+            for (p, text) in put {
+                if p.file == i && p.at == j {
+                    let (_, mut one) = ast::spine(parse_file(p.start, text)?);
+                    e = redocumented(e, one.pop()?);
+                }
+            }
+            rev.push(e);
+        }
+    }
+    rev.reverse();
+    let top = ast::fold(Expr::Head(Head::Toplevel, Span { start: 0, stop: PRELUDE_LEN }), rev);
+    match run_prelude(semantics::profile::cli().limits.fuel, SYS_FROM, top) {
+        (Ended::Ran(Outcome::Ok(_)), p) => Some(p),
+        _ => None,
+    }
+}
+
+/// The process's bodies, and the process without them.
+pub fn taken(p: &Process) -> (Vec<Code>, Process) {
+    let mut q = p.clone();
+    let mut bodies: Option<Vec<Code>> = None;
+    core::mem::swap(&mut bodies, &mut q.store.bodies);
+    match bodies {
+        Some(b) => (b, q),
+        None => (Vec::new(), q),
+    }
+}
+
+/// The bodies that two Bases have different, if nothing else of them differs.
+pub fn changed(p: &Process, q: &Process) -> Option<Vec<usize>> {
+    let (a, x) = taken(p);
+    let (b, y) = taken(q);
+    if a.len() != b.len() || !x.same(&y) {
+        return None;
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for i in 0..a.len() {
+        if !same_body(&a[i], &b[i]) {
+            out.push(i);
+        }
+    }
+    Some(out)
+}
+
+/// The old Base with some of its bodies as the new one has them.
+pub fn mixed(p: &Process, q: &Process, which: &[usize]) -> Process {
+    let mut out = p.clone();
+    if let (Some(a), Some(b)) = (&mut out.store.bodies, &q.store.bodies) {
+        for &i in which {
+            a[i] = b[i].clone();
+        }
+    }
+    out
+}

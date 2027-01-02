@@ -1,0 +1,1 @@
+argtail(_, rest...) = rest

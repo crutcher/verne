@@ -1,0 +1,190 @@
+//! Whether two values are the same, field by field: of two trees of source (where a node stands doesn't count), and of two processes but
+//! for their bodies. `==` of a `Value` is Julia's `===`.
+
+use ast::{Expr, Lit};
+use base::values::{OpenKind, TyRef, Value};
+use dispatch::{Entry, Range};
+use eval::process::{Cell, Defs, Event, Gen, Global, Image, PartKind, Partition, Process, Seal, Space, Store, UserModule};
+use types::gstore::{GArg, GNode};
+use types::structs::TypeName;
+use types::{Decl, Node, Param};
+use xir::XCode;
+
+pub trait Same {
+    fn same(&self, other: &Self) -> bool;
+}
+
+macro_rules! plain {
+    ($($ty:ty),*) => {$(
+        impl Same for $ty {
+            fn same(&self, other: &Self) -> bool {
+                *self == *other
+            }
+        }
+    )*};
+}
+
+plain! { u8, u32, u64, usize, bool, OpenKind, TyRef, Value, Event }
+
+impl<T: Same> Same for Vec<T> {
+    fn same(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        for i in 0..self.len() {
+            if !self[i].same(&other[i]) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl<T: Same> Same for Option<T> {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.same(y),
+            _ => false,
+        }
+    }
+}
+
+impl<A: Same, B: Same> Same for (A, B) {
+    fn same(&self, other: &Self) -> bool {
+        self.0.same(&other.0) && self.1.same(&other.1)
+    }
+}
+
+impl<A: Same, B: Same, C: Same> Same for (A, B, C) {
+    fn same(&self, other: &Self) -> bool {
+        self.0.same(&other.0) && self.1.same(&other.1) && self.2.same(&other.2)
+    }
+}
+
+macro_rules! fields {
+    ($($ty:ident { $($field:ident),* })*) => {$(
+        impl Same for $ty {
+            fn same(&self, other: &Self) -> bool {
+                $( if !self.$field.same(&other.$field) { return false; } )*
+                true
+            }
+        }
+    )*};
+}
+
+fields! {
+    Range { first, last }
+    Entry { sig, method, live }
+    Decl { name, sup, flags, size, fields, ftypes, wrapper, params, name_module, name_init, ninit, qual }
+    TypeName { name, vars, bounds, sup, mutable, fields, ftypes }
+    Partition { live, kind }
+    Global { name, part, older, cell }
+    Cell { decl, name, fields }
+    Gen { counter, reserved }
+    Seal { name, version, decls }
+    Space { publics, users }
+    UserModule { name, parent, full, shown, globals, bare, space }
+    Defs { store, decls, table, g, tvars, names, wrappers, consts }
+    Store { globals, base_globals, modules, defs, version, seals, heap, naming, space }
+    Process { store, trace, current }
+}
+
+impl Same for Image {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Image::Base, Image::Base) => true,
+        }
+    }
+}
+
+macro_rules! cases {
+    ($ty:ident { $($case:ident ( $($a:ident $b:ident),* ))* }) => {
+        impl Same for $ty {
+            fn same(&self, other: &Self) -> bool {
+                match (self, other) {
+                    $( ($ty::$case($($a),*), $ty::$case($($b),*)) => {
+                        $( if !$a.same($b) { return false; } )*
+                        true
+                    } )*
+                    _ => self.bare(other),
+                }
+            }
+        }
+    };
+}
+
+/// The cases of an enum that have no fields.
+trait Bare {
+    fn bare(&self, other: &Self) -> bool;
+}
+
+macro_rules! never {
+    ($($ty:ident)*) => {$(
+        impl Bare for $ty {
+            fn bare(&self, other: &Self) -> bool {
+                false
+            }
+        }
+    )*};
+}
+
+never! { Param GArg GNode }
+
+impl Bare for Node {
+    fn bare(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Node::Any, Node::Any) => true,
+            (Node::Bottom, Node::Bottom) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Bare for PartKind {
+    fn bare(&self, other: &Self) -> bool {
+        match (self, other) {
+            (PartKind::Declared, PartKind::Declared) => true,
+            _ => false,
+        }
+    }
+}
+
+cases! { Node { Nominal(a b) Union(a b) Tuple(a b) Vararg(a b, c d) TypeOf(a b) TypeEgal(a b, c d) } }
+cases! { Param { Declared(a b) Ty(a b) IntValue(a b) BoolValue(a b) SymValue(a b) Syms(a b) Bits(a b, c d) ModuleValue(a b, c d) } }
+cases! { GArg { GTy(a b) GInt(a b) GBool(a b) GSym(a b) GSyms(a b) GBits(a b, c d) GModule(a b, c d) } }
+cases! { GNode { Closed(a b) App(a b, c d) BVar(a b) Free(a b) All(a b, c d, e f, g h) GUnion(a b) GTuple(a b) GVararg(a b, c d) GTypeOf(a b) } }
+cases! { PartKind { Constant(a b) Imported(a b, c d, e f, g h) Typed(a b) } }
+
+/// Whether two bodies are the same, but for the place of their text and a file's place for lines.
+pub fn same_body(a: &XCode, b: &XCode) -> bool {
+    a.code == b.code && a.slotnames == b.slotnames && a.nargs == b.nargs && a.isva == b.isva
+}
+
+/// Whether two literals are: an integer's width goes by its digits, so they count.
+fn same_lit(a: &Lit, b: &Lit) -> bool {
+    match (a, b) {
+        (Lit::Int(n, x), Lit::Int(m, y)) => n == m && x.value == y.value && x.base == y.base && x.digits == y.digits,
+        (Lit::Float(s, n, x), Lit::Float(t, m, y)) => s == t && n == m && x.m == y.m && x.base == y.base && x.negative == y.negative && x.e == y.e && x.digits == y.digits,
+        (Lit::Bool(x), Lit::Bool(y)) => x == y,
+        (Lit::Str(x), Lit::Str(y)) => x == y,
+        (Lit::Char(x), Lit::Char(y)) => x == y,
+        (Lit::Nothing, Lit::Nothing) => true,
+        _ => false,
+    }
+}
+
+/// Whether two trees are, wherever they stand.
+pub fn same_tree(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Lit(x, _), Expr::Lit(y, _)) => same_lit(x, y),
+        (Expr::Sym(x, _), Expr::Sym(y, _)) => x == y,
+        (Expr::Head(x, _), Expr::Head(y, _)) => syntax::parser::same_head(*x, *y),
+        (Expr::Kw, Expr::Kw) => true,
+        (Expr::App(x), Expr::App(y)) => same_tree(&x.1, &y.1) && same_tree(&x.0, &y.0),
+        (Expr::Named(x, _), Expr::Named(y, _)) => x == y,
+        (Expr::Quoted(x), Expr::Quoted(y)) => same_tree(x, y),
+        (Expr::GlobalRef(x, m, _), Expr::GlobalRef(y, n, _)) => x == y && m == n,
+        _ => false,
+    }
+}

@@ -1,0 +1,1 @@
+isnothing(::Any) = false
