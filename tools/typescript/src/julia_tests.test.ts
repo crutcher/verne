@@ -1,7 +1,8 @@
 // Tests of tools/typescript/src/julia_tests.ts and lib/julia_tests.ts (#2551).
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, retirements, uses } from "../lib/julia_calls.ts";
 import {
@@ -19,6 +20,7 @@ import {
 } from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
+  type Answer,
   asIssues,
   capped,
   bare,
@@ -38,6 +40,8 @@ import {
   parseFiles,
   parseKnown,
   pruneKnown,
+  runBatch,
+  rowsBeside,
   parseArgs,
   parsePassing,
   programHash,
@@ -1097,4 +1101,35 @@ test("check --all is a flag, so presubmit's replay of every program takes no val
   expect(flags.has("--all")).toBe(true);
   expect(values.size).toBe(0);
   expect(paths).toEqual(["test/int.jl"]);
+});
+
+/** A batch binary's stand-in: it answers each ask with its path's last letter, ends at `die`, and is silent at `hang`. */
+function fakeBatch(): string {
+  const path = join(mkdtempSync(join(tmpdir(), "batch-")), "batch");
+  writeFileSync(path, '#!/bin/sh\nwhile read -r way p; do\n  case $p in die) exit 7;; hang) exec sleep 60;; esac\n  printf "0 2 0\\n%s\\n" "$way"\ndone\n');
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("each answer of a batch comes by itself; one program that ends or blocks the process costs the others nothing", async () => {
+  const got: string[] = [];
+  const answered: Answer = (ask, o) => void got.push(`${ask}: ${o.status} ${o.stdout.trim()}`);
+  let asked = 0;
+  const alive = async () => ++asked > 0;
+  await runBatch([fakeBatch()], ["r a", "r die", "m b", "r hang", "r c"], 1, alive, answered);
+  expect(got).toEqual(["r a: ok r", "r die: exit 7 ", "m b: ok m", "r hang: timeout ", "r c: ok r"]);
+  expect(asked).toBe(2);
+});
+
+test("a batch binary that answers nothing any more stops the count, and blames no program", async () => {
+  const got: string[] = [];
+  const run = runBatch([fakeBatch()], ["r a", "r die", "r c"], 5, async () => false, (ask) => void got.push(ask));
+  await expect(run).rejects.toMatchObject({ status: 3 });
+  expect(got).toEqual(["r a"]);
+});
+
+test("a count's options, and the rows beside its report", () => {
+  const { values, paths } = parseArgs(["--part", "2/8", "--jobs", "6", "--limit", "30", "test/int.jl"]);
+  expect([...["--part", "--jobs", "--limit"].map((f) => values.get(f)), ...paths]).toEqual(["2/8", "6", "30", "test/int.jl"]);
+  expect(rowsBeside("x/report.tsv")).toBe("x/report.rows");
 });
