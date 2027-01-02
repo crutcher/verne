@@ -1,0 +1,592 @@
+-- **Bodies that stand elsewhere** (#4566). A body of a program knows the place in the source that its method
+-- is defined at. An edit further up moves it, and nothing else of the body. A statement reads the place in
+-- two situations alone, both errors: no method fits a call, or several fit equally well.
+--
+-- - `unplaced c`: the body `c` without its place; `blank bs`, a program's bodies without theirs.
+-- - `Near k h`: from every machine, `k` and `h` leave the same machine, and the same step but for the places
+--   in an error.
+-- - **`near-s_step`**: a statement's step with the bodies `bs` is near its step with `blank bs`. The chain is
+--   `BodiesSeen`'s, one line for each form of call.
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Rattle.base.specs use
+    Exception, Outcome, Value, fn_qualified, method_ambiguity, method_candidates, method_instance, ok, thrown
+use Rattle.dispatch.specs as dp
+from Rattle.dispatch.types use Ambiguous, Dispatched, Entry, GaveUp, NoMethod, Runs
+use Rattle.eval.specs.Ambiguity as am
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Closest as cl
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Define as dn
+use Rattle.eval.specs.EvalIr as ev
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Unheld as uh
+from Rattle.eval.specs.EvalIr use Called, Machine, dispatch_type, frame_at, with_process
+from Rattle.eval.specs.Store use with_defs
+from Rattle.eval.specs.Lemmas.PlacesApart use apart, apart-twice, placeless, step_apart
+from Rattle.eval.specs.Monad use MS, Step, bind, traverse
+from Rattle.eval.specs.Process use Defs, Process
+from Rattle.eval.specs.Store use base_globals_of, defs_of, seals_of
+from Rattle.facts.specs.Lemmas.Lists use get_elem?-map
+from Rattle.facts.specs.Lemmas.State use bind_step, done, stop
+use Rattle.ir.specs as ir
+from Rattle.ir.specs use Operand, base, core, global, literal, main, slot, ssa, user
+from Rattle.lexer.specs.Lex use same as sameb
+from Rattle.types.specs use nominal_le
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs.Show use show_type
+use Rattle.types.specs.Sets as ss
+from Rattle.types.types use Decl, Node, builtins-FUNCTION
+from Rattle.dispatch.types use Range
+from text.TextBytes use bytes
+from Rattle.xir.specs use XStmt, julia
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, map as opt_map
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub unplaced : Code → Code
+unplaced c = record c { site = none }
+
+abbrev pub blank : List Code → List Code
+blank bs = map unplaced bs
+
+split : {A B : Type 0} (o : Option A) → (o ≡ none → B) → ((x : A) → o ≡ some x → B) → B
+split none n s = n refl
+split (some x) n s = s x refl
+
+dispatch : {B : Type 0} (o : Dispatched)
+    → ((k : ℕ) → o ≡ Runs k → B)
+    → (o ≡ NoMethod → B)
+    → ((a : List ℕ) → o ≡ Ambiguous a → B)
+    → (o ≡ GaveUp → B)
+    → B
+dispatch (Runs k) r n a g = r k refl
+dispatch NoMethod r n a g = n refl
+dispatch (Ambiguous xs) r n a g = a xs refl
+dispatch GaveUp r n a g = g refl
+
+-- ---- The same step but for places in an error
+
+unfoldable pub pale : {A : Type 0} → Step A × Machine → Step A × Machine
+pale r = (step_apart r.0, r.1)
+
+abbrev pub Near : {A : Type 0} → MS Machine A → MS Machine A → Type 0
+Near k h = (m : Machine) → pale (k m) ≡ pale (h m)
+
+near-same : {A : Type 0} (k h : MS Machine A) → k ≡ h → Near k h
+near-same k h e m = ap (λ f. pale (f m)) e
+
+near-bind_step : {A B : Type 0} (r : Step A × Machine) (k h : A → MS Machine B)
+    → ((a : A) → Near (k a) (h a))
+    → pale (bind_step r k) ≡ pale (bind_step r h)
+near-bind_step (done a, m) k h e = e a m
+near-bind_step (stop y, m) k h e = refl
+
+near-bind-same : {A B : Type 0} (x y : MS Machine A) (k : A → MS Machine B)
+    → x ≡ y
+    → Near (bind x k) (bind y k)
+near-bind-same x y k e m = ap (λ f. pale (bind f k m)) e
+
+-- The first step doesn't look at the bodies: every call reads its operands first.
+near-bind : {A B : Type 0} (x : MS Machine A) (k h : A → MS Machine B)
+    → ((a : A) → Near (k a) (h a))
+    → Near (bind x k) (bind x h)
+near-bind x k h e m = near-bind_step (x m) k h e
+
+pale-first : {A B : Type 0} (x : Step A × Machine) (k : A → MS Machine B)
+    → pale (bind_step (pale x) k) ≡ pale (bind_step x k)
+unfolding pale
+pale-first (done a, m) k = refl
+pale-first (stop y, m) k = ap (λ z. (stop z, m)) (apart-twice y)
+
+stops : {A : Type 0} (x y : Exception) (m : Machine)
+    → apart x ≡ apart y
+    → pale {A = A} (stop x, m) ≡ pale (stop y, m)
+unfolding pale
+stops x y m e = ap (λ z. (stop z, m)) e
+
+-- A call that differs, and the same to do with its value.
+near-then_step : {A B : Type 0} (r s : Step A × Machine) (k : A → MS Machine B)
+    → pale r ≡ pale s
+    → pale (bind_step r k) ≡ pale (bind_step s k)
+near-then_step r s k e = sym (pale-first r k) ∙ ap (λ x. pale (bind_step x k)) e ∙ pale-first s k
+
+cond-at : {A : Type 0} (c : Bool) (x x2 y y2 : Step A × Machine)
+    → pale x ≡ pale x2
+    → pale y ≡ pale y2
+    → pale (cond c x y) ≡ pale (cond c x2 y2)
+cond-at true x x2 y y2 p q = p
+cond-at false x x2 y y2 p q = q
+
+near-cond : {A : Type 0} (c : Bool) (x x2 y y2 : MS Machine A)
+    → Near x x2
+    → Near y y2
+    → Near (cond c x y) (cond c x2 y2)
+near-cond true x x2 y y2 p q = p
+near-cond false x x2 y y2 p q = q
+
+apart-cond : (c : Bool) (x x2 y y2 : Exception)
+    → apart x ≡ apart x2
+    → apart y ≡ apart y2
+    → apart (cond c x y) ≡ apart (cond c x2 y2)
+apart-cond true x x2 y y2 p q = p
+apart-cond false x x2 y y2 p q = q
+
+-- A scored candidate without its place.
+abbrev flat : List ℕ × ℕ × ℕ → List ℕ × ℕ × ℕ
+flat c = (c.0, 0, c.2)
+
+option-cond : (c : Bool) (x y : Option (List ℕ × ℕ × ℕ))
+    → opt_map flat x ≡ opt_map flat y
+    → opt_map flat (cond c x none) ≡ opt_map flat (cond c y none)
+option-cond true x y e = e
+option-cond false x y e = refl
+
+-- ---- The candidates, listed from bodies with and without their places
+
+flat-score : (k : ℕ) (cs : List (List ℕ × ℕ × ℕ))
+    → cl.with_score k (map flat cs) ≡ placeless (cl.with_score k cs)
+flat-score k [] = refl
+flat-score k (c ∷ cs) =
+    elim (eqb c.2 k)
+        as (λ o.
+          cond o ((c.0, 0) ∷ cl.with_score k (map flat cs)) (cl.with_score k (map flat cs))
+            ≡ placeless (cond o ((c.0, c.1) ∷ cl.with_score k cs) (cl.with_score k cs))) [
+      | true ↦ ap (λ l. (c.0, 0) ∷ l) (flat-score k cs)
+      | false ↦ flat-score k cs
+    ]
+
+placeless-append : (xs ys : List (List ℕ × ℕ))
+    → placeless (xs ++ ys) ≡ placeless xs ++ placeless ys
+placeless-append [] ys = refl
+placeless-append (x ∷ xs) ys = ap (λ l. (x.0, 0) ∷ l) (placeless-append xs ys)
+
+flat-ranked : (k : ℕ) (cs : List (List ℕ × ℕ × ℕ))
+    → cl.ranked k (map flat cs) ≡ placeless (cl.ranked k cs)
+flat-ranked zero cs = flat-score 0 cs
+flat-ranked (suc k) cs =
+    rw (flat-score (suc k) cs, flat-ranked k cs,
+        placeless-append (cl.with_score (suc k) cs) (cl.ranked k cs))
+      refl
+
+placeless-length : (cs : List (List ℕ × ℕ)) → length (placeless cs) ≡ length cs
+placeless-length [] = refl
+placeless-length (c ∷ cs) = ap (λ n. suc n) (placeless-length cs)
+
+scores-add : (x y : Option (List ℕ × ℕ × ℕ)) (xs ys : List (List ℕ × ℕ × ℕ))
+    → opt_map flat x ≡ opt_map flat y
+    → map flat xs ≡ map flat ys
+    → map flat (elim x [ some c ↦ c ∷ xs | none ↦ xs ])
+      ≡ map flat (elim y [ some c ↦ c ∷ ys | none ↦ ys ])
+scores-add x y xs ys e es = sym (through x xs) ∙ (rw (e, es) refl) ∙ through y ys
+  where
+    through : (o : Option (List ℕ × ℕ × ℕ)) (l : List (List ℕ × ℕ × ℕ))
+        → elim (opt_map flat o) as (λ _. List (List ℕ × ℕ × ℕ)) [ some c ↦ c ∷ map flat l | none ↦ map flat l ]
+          ≡ map flat (elim o [ some c ↦ c ∷ l | none ↦ l ])
+    through (some c) l = refl
+    through none l = refl
+
+stepped : {A B : Type 0} (r : Step A)
+    → ((a : A) → r ≡ done a → B)
+    → ((y : Exception) → r ≡ stop y → B)
+    → B
+stepped (done a) d s = d a refl
+stepped (stop y) d s = s y refl
+
+answer : {B : Type 0} (o : Outcome)
+    → ((v : Value) → o ≡ ok v → B)
+    → ((y : Exception) → o ≡ thrown y → B)
+    → B
+answer (ok v) d s = d v refl
+answer (thrown y) d s = s y refl
+
+listed : {A B : Type 0} (l : List A) → (l ≡ [] → B) → ((x : A) (xs : List A) → l ≡ x ∷ xs → B) → B
+listed [] n c = n refl
+listed (x ∷ xs) n c = c x xs refl
+
+abbrev unsited : List Node × List (List ℕ × ℕ) × List ℕ → List Node × List (List ℕ × ℕ) × List ℕ
+unsited r = (r.0, placeless r.1, r.2)
+
+mod _ (bs : List Code) where
+  abbrev ns : List Code
+  ns = blank bs
+
+  abbrev A : Option (List Code)
+  A = some ns
+
+  abbrev B : Option (List Code)
+  B = some bs
+
+  va : (k : ℕ) → ev.isva_at A k ≡ ev.isva_at B k
+  va k = rw (get_elem?-map unplaced bs k) (split (get_elem? bs k) (λ q. rw q refl) λ c q. rw q refl)
+
+  mod _ (st : List Node) (ds : List Decl) (tb : List Entry) where
+    score : (f : List ℕ) (w c : ℕ) (ts : List ℕ) (e : Entry)
+        → opt_map flat (cl.scored_entry st ds ns f w c ts e)
+          ≡ opt_map flat (cl.scored_entry st ds bs f w c ts e)
+    score f w c ts e =
+        split (Range.last (Entry.live e))
+          (λ q. rw q (
+            split (cl.sig_parts (dp.sig_node st (Entry.sig e))) (λ p. rw p refl)
+              λ sp p. rw p (
+                option-cond (is_sub st ds c sp.0) _ _ refl)))
+          λ l q. rw q refl
+
+    scores : (f : List ℕ) (w c : ℕ) (ts : List ℕ) (es : List Entry)
+        → map flat (cl.scored st ds ns f w c ts es) ≡ map flat (cl.scored st ds bs f w c ts es)
+    scores f w c ts [] = refl
+    scores f w c ts (e ∷ es) =
+        scores-add (cl.scored_entry st ds ns f w c ts e) (cl.scored_entry st ds bs f w c ts e) _ _
+          (score f w c ts e) (scores f w c ts es)
+
+    ranks : (f : List ℕ) (w c : ℕ) (ts : List ℕ)
+        → placeless (cl.ranked (length ts) (cl.scored st ds ns f w c ts tb))
+          ≡ placeless (cl.ranked (length ts) (cl.scored st ds bs f w c ts tb))
+    ranks f w c ts =
+        sym (flat-ranked (length ts) (cl.scored st ds ns f w c ts tb))
+          ∙ ap (cl.ranked (length ts)) (scores f w c ts tb)
+          ∙ flat-ranked (length ts) (cl.scored st ds bs f w c ts tb)
+
+    closest : (f : List ℕ) (w ct : ℕ)
+        → placeless (cl.closest st ds tb ns f w ct) ≡ placeless (cl.closest st ds tb bs f w ct)
+    closest f w ct =
+        split (cl.split_tuple (get_elem? st ct)) (λ q. rw q refl)
+          λ cp q. rw q (ranks f w cp.0 cp.1)
+
+    closest-length : (f : List ℕ) (w ct : ℕ)
+        → length (cl.closest st ds tb ns f w ct) ≡ length (cl.closest st ds tb bs f w ct)
+    closest-length f w ct =
+        sym (placeless-length (cl.closest st ds tb ns f w ct))
+          ∙ ap (λ l. length l) (closest f w ct)
+          ∙ placeless-length (cl.closest st ds tb bs f w ct)
+
+    inst : (w ct : ℕ) (fv : Value) (vs : List Value)
+        → apart (ev.inst_error st ds tb ns w ct fv vs) ≡ apart (ev.inst_error st ds tb bs w ct fv vs)
+    inst w ct fv vs =
+        split (cl.split_tuple (get_elem? st ct)) (λ q. rw q refl)
+          λ cp q. rw q (
+            let ty = show_type st ds cp.0 in
+            let same = λ (n : List ℕ) (h : ℕ).
+              ap (λ cs. method_instance ty vs cs n h) (ranks (bytes "(::" ++ ty ++ bytes ")") w cp.0 cp.1) in
+            split (ev.nominal_at st cp.0) (λ p. rw p (same [] 0))
+              λ d p. rw p (
+                split (get_elem? ds d)
+                  (λ r. rw r (
+                    apart-cond (nominal_le ds d builtins-FUNCTION) _ _ _ _ refl
+                      (same [] (ev.hint_of ds d))))
+                  λ x r. rw r (
+                    apart-cond (nominal_le ds d builtins-FUNCTION) _ _ _ _
+                      (apart-cond (sameb (rf.demangle (Decl.name x)) (Decl.name x)) _ _ _ _ refl
+                        (same (rf.demangle (Decl.name x)) 0))
+                      (same [] (ev.hint_of ds d)))))
+
+    candidate : (f : List ℕ) (i : ℕ)
+        → (am.candidate st ds tb ns f i).0 ≡ (am.candidate st ds tb bs f i).0
+    candidate f i =
+        split (get_elem? tb i) (λ q. rw q refl)
+          λ e q.
+            let k = Entry.method e in
+            rw (q, get_elem?-map unplaced bs k)
+              (split (get_elem? bs k) (λ p. rw p refl) λ c p. rw p refl)
+
+    candidates : (f is : List ℕ)
+        → placeless (am.candidates st ds tb ns f is) ≡ placeless (am.candidates st ds tb bs f is)
+    candidates f [] = refl
+    candidates f (i ∷ is) = rw (candidate f i, candidates f is) refl
+
+    ambiguity : (f app : List ℕ)
+        → unsited (am.ambiguity st ds tb ns f app) ≡ unsited (am.ambiguity st ds tb bs f app)
+    ambiguity f app =
+        let cs = am.unbeaten st ds tb app app in
+        let c = candidates f cs in
+        listed (am.sigs_of tb cs) (λ q. rw q (ap (λ l. (st, l, [])) c))
+          λ h hs q. rw q (
+            let s2 = (am.meet_all st ds h hs).0 in
+            split (am.meet_all st ds h hs).1 (λ p. rw p (ap (λ l. (s2, l, [])) c))
+              λ k p. rw p (ap (λ l. (s2, l, am.fix_tail s2 ds f (h ∷ hs) k)) c))
+
+    listed-apart : (m : Machine) (fv : Value) (vs : List Value) (f : List ℕ) (w ct : ℕ)
+        → pale {A = Called} (stop (method_candidates (ev.fn_name fv) vs (cl.closest st ds tb ns f w ct) (ev.is_typ fv)), m)
+          ≡ pale (stop (method_candidates (ev.fn_name fv) vs (cl.closest st ds tb bs f w ct) (ev.is_typ fv)), m)
+    unfolding pale
+    listed-apart m fv vs f w ct =
+        ap (λ cs. (stop (method_candidates (ev.fn_name fv) vs cs (ev.is_typ fv)), m)) (closest f w ct)
+
+    ambiguous : (d : Defs) (p : Process) (m : Machine) (fv : Value) (vs : List Value) (f a : List ℕ)
+        → (let r = am.ambiguity st ds tb ns f a in
+            let q = am.ambiguity st ds tb bs f a in
+            pale {A = Called} (stop (method_ambiguity (ev.fn_name fv) vs r.1 r.2), with_process (with_defs (dn.with_store r.0 d) p) m)
+              ≡ pale (stop (method_ambiguity (ev.fn_name fv) vs q.1 q.2), with_process (with_defs (dn.with_store q.0 d) p) m))
+    unfolding pale
+    ambiguous d p m fv vs f a =
+        ap (λ x. (stop (method_ambiguity (ev.fn_name fv) vs x.1 x.2), with_process (with_defs (dn.with_store x.0 d) p) m))
+          (ambiguity f a)
+
+  -- ---- A call into the program
+
+  apply : (dl : ℕ) (fv : Value) (vs : List Value) → Near (ev.s_apply A dl fv vs) (ev.s_apply B dl fv vs)
+  apply dl fv vs m =
+      let d = defs_of (Machine.process m) in
+      let ds = Defs.decls d in
+      let tb = Defs.table d in
+      let ty = dispatch_type ds (Defs.g d) tb (Defs.store d) fv vs in
+      let unheld = λ (ct : ℕ) (o : Dispatched).
+        uh.unheld ty.0 ds (ev.fn_name fv) ct (uh.win_ids ty.0 ds tb o)
+          (uh.win_own (seals_of (Machine.process m)) (dn.with_store ty.0 d) o) in
+      let reached = λ (ct : ℕ). cl.open_reached ty.0 ds (Defs.g d) tb ct in
+      split ty.1 (λ q. rw q refl)
+        λ ct q. rw q (
+          cond-at (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0) _ _ _ _
+            (dispatch (dp.dispatch ty.0 ds (Defs.g d) tb (frame_at m) ct)
+              (λ k r. rw r (
+                cond-at (unheld ct (Runs k)) _ _ _ _ refl
+                  (split (get_elem? tb k) (λ e. rw e refl)
+                    λ a e.
+                      let j = Entry.method a in
+                      rw (e, get_elem?-map unplaced bs j)
+                        (split (get_elem? bs j) (λ u. rw u refl) λ c u. rw u refl))))
+              (λ r. rw (r, closest-length ty.0 ds tb (ev.fn_shown fv) (frame_at m) ct) (
+                cond-at (unheld ct NoMethod) _ _ _ _ refl
+                  (cond-at (reached ct) _ _ _ _ refl
+                    (cond-at (ev.sys_own fv) _ _ _ _ refl
+                      (cond-at (ev.is_inst fv) _ _ _ _
+                        (stops _ _ _ (inst ty.0 ds tb (frame_at m) ct fv vs))
+                        (cond-at
+                          (ev.is_typ fv
+                            && ev.lacks_ctors ty.0 ds dl
+                              (eqb (length (cl.closest ty.0 ds tb bs (ev.fn_shown fv) (frame_at m) ct)) 0))
+                          _ _ _ _ refl
+                          (listed-apart ty.0 ds tb _ fv vs (ev.fn_shown fv) (frame_at m) ct)))))))
+              (λ a r. rw r (
+                cond-at (unheld ct (Ambiguous a)) _ _ _ _ refl
+                  (cond-at (ev.is_inst fv || reached ct) _ _ _ _ refl
+                    (cond-at (ev.is_typ fv && fn_qualified (ev.fn_name fv)) _ _ _ _ refl
+                      (ambiguous ty.0 ds tb d (Machine.process m) m fv vs (ev.fn_shown fv) a)))))
+              λ r. rw r refl)
+            refl)
+
+  -- ---- The forms of call: each gives the call's own result
+
+  deferred-found : (fv : Value) (vs : List Value) (x : Exception) (o : Option Dispatched)
+      → Near (ev.deferred_found A fv vs x o) (ev.deferred_found B fv vs x o)
+  deferred-found fv vs x (some NoMethod) m = refl
+  deferred-found fv vs x (some (Runs k)) m = apply (ev.decl_of fv) fv vs m
+  deferred-found fv vs x (some (Ambiguous a)) m =
+      cond-at (ev.owns x) _ _ _ _ (apply (ev.decl_of fv) fv vs m) refl
+  deferred-found fv vs x (some GaveUp) m = refl
+  deferred-found fv vs x none m = refl
+
+  deferred : (n : List ℕ) (vs : List Value) (x : Exception)
+      → Near (ev.deferred A n vs x) (ev.deferred B n vs x)
+  deferred n vs x m =
+      split (b.fn_of_op (b.op_of n)) (λ q. rw q refl)
+        λ fv q. rw q (
+          cond-at (ev.whole n && not (ev.owns x)) _ _ _ _ refl
+            (cond-at (not (ev.owns x) || ev.prelude_fits n vs m) _ _ _ _
+              (deferred-found fv vs x (ev.probe fv vs m).0 (ev.probe fv vs m).1) refl))
+
+  settled : (n : List ℕ) (vs : List Value) (r : Step Called × Machine)
+      → pale (ev.settled A n vs r) ≡ pale (ev.settled B n vs r)
+  settled n vs (done c, m) = refl
+  settled n vs (stop x, m) = cond-at (ev.defers x) _ _ _ _ (deferred n vs x m) refl
+
+  invoke : (n : List ℕ) (vs : List Value) → Near (ev.invoke_settled A n vs) (ev.invoke_settled B n vs)
+  invoke n vs m =
+      stepped (ev.invoke n vs m).0 (λ v q. rw q refl)
+        λ y q. rw q (settled n vs (ev.hidden n y (ev.invoke n vs m).1))
+
+  run : (n : List ℕ) (vs : List Value) → Near (ev.builtin_run A n vs) (ev.builtin_run B n vs)
+  run n vs m =
+      split (ev.ptr_called (defs_of (Machine.process m)) n vs)
+        (λ q. rw q (cond-at (ev.world_ask n vs) _ _ _ _ refl (invoke n vs m))) λ c q. rw q refl
+
+  guarded : (n : List ℕ) (vs : List Value) → Near (ev.guarded A n vs) (ev.guarded B n vs)
+  guarded n vs m =
+      let p = Machine.process m in
+      let d = defs_of p in
+      cond-at (ev.eq_inside (seals_of p) d n vs) _ _ _ _ refl
+        (cond-at (ev.closed n && ev.all_owned (Defs.decls d) vs && not (ev.any_base (seals_of p) vs)) _ _ _ _ refl
+          (cond-at (ev.made_reach (seals_of p) d (base_globals_of p) n vs) _ _ _ _ refl
+            (run n vs m)))
+
+  made : (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched)
+      → Near (ev.made_found A dl fv vs o) (ev.made_found B dl fv vs o)
+  made dl fv vs (some (Runs k)) m =
+      cond-at (ev.owned_entry (defs_of (Machine.process m)) k) _ _ _ _ (apply dl fv vs m) refl
+  made dl fv vs (some NoMethod) m = refl
+  made dl fv vs (some (Ambiguous a)) m = refl
+  made dl fv vs (some GaveUp) m = refl
+  made dl fv vs none m = refl
+
+  fn : (dl : ℕ) (fv : Value) (vs : List Value) → Near (ev.s_fn A dl fv vs) (ev.s_fn B dl fv vs)
+  fn dl fv vs m =
+      cond-at (ev.made_value (seals_of (Machine.process m)) fv) _ _ _ _ (made dl fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1)
+        (apply dl fv vs m)
+
+  found : (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched)
+      → Near (ev.s_found A n fv vs o) (ev.s_found B n fv vs o)
+  found n fv vs (some NoMethod) m = guarded n vs m
+  found n fv vs (some (Runs k)) m =
+      cond-at
+        (ev.base_entry (seals_of (Machine.process m)) (defs_of (Machine.process m)) k && not (ev.prelude_fits n vs m))
+        _ _ _ _ (guarded n vs m) (apply (ev.decl_of fv) fv vs m)
+  found n fv vs (some (Ambiguous a)) m = apply (ev.decl_of fv) fv vs m
+  found n fv vs (some GaveUp) m = refl
+  found n fv vs none m = guarded n vs m
+
+  base-call : (n : List ℕ) (vs : List Value) → Near (ev.s_base A n vs) (ev.s_base B n vs)
+  base-call n vs m =
+      answer (ev.read_base (frame_at m) n (Machine.process m))
+        (λ fv q. rw q (fn (ev.decl_of fv) fv vs m)) λ y q. rw q (guarded n vs m)
+
+  kw-found : (kf : Value) (vs : List Value) (o : Option Dispatched)
+      → Near (ev.s_kw_found A kf vs o) (ev.s_kw_found B kf vs o)
+  kw-found kf vs (some (Runs k)) m = apply (ev.decl_of kf) kf vs m
+  kw-found kf vs (some (Ambiguous a)) m = apply (ev.decl_of kf) kf vs m
+  kw-found kf vs (some NoMethod) m = refl
+  kw-found kf vs (some GaveUp) m = refl
+  kw-found kf vs none m = refl
+
+  kw : (vs : List Value) → Near (ev.s_kw A vs) (ev.s_kw B vs)
+  kw vs m =
+      split (b.fn_of_op (b.op_of (bytes "kwcall"))) (λ q. rw q refl)
+        λ kf q. rw q (kw-found kf vs (ev.probe kf vs m).0 (ev.probe kf vs m).1)
+
+  taken : (n : List ℕ) (vs : List Value) (m : Machine)
+      → pale (elim (b.fn_of_op (b.op_of n)) [
+            | some fv ↦ ev.s_found A n fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1
+            | none ↦ ev.guarded A n vs m
+          ])
+        ≡ pale (elim (b.fn_of_op (b.op_of n)) [
+            | some fv ↦ ev.s_found B n fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1
+            | none ↦ ev.guarded B n vs m
+          ])
+  taken n vs m =
+      split (b.fn_of_op (b.op_of n)) (λ q. rw q (guarded n vs m))
+        λ fv q. rw q (found n fv vs (ev.probe fv vs m).0 (ev.probe fv vs m).1)
+
+  builtin : (n : List ℕ) (vs : List Value) → Near (ev.s_builtin A n vs) (ev.s_builtin B n vs)
+  builtin n vs m =
+      cond-at (sameb n (bytes "kwcall")) _ _ _ _ (kw vs m)
+        (cond-at (eqb (b.op_of n) 0) _ _ _ _ (base-call n vs m)
+          (cond-at (ev.may_take n vs || ev.meets_base n vs m) _ _ _ _ (taken n vs m) (guarded n vs m)))
+
+  value : (fv : Value) (vs : List Value) → Near (ev.s_value_call A fv vs) (ev.s_value_call B fv vs)
+  value fv vs m =
+      split (b.builtin_of fv) (λ q. rw q (fn (ev.decl_of fv) fv vs m)) λ n q. rw q (builtin n vs m)
+
+  -- ---- The running code, without its place too
+
+  mod _ (c : Code) where
+    abbrev z : Code
+    z = unplaced c
+
+    read-at : (o : Operand) → ev.read_m z o ≡ ev.read_m c o
+    read-at (slot s) = refl
+    read-at (ssa k) = refl
+    read-at (literal v) = refl
+    read-at (global main n) = refl
+    read-at (global core n) = refl
+    read-at (global base n) = refl
+    read-at (global (user k) n) = refl
+
+    read : ev.read_m z ≡ ev.read_m c
+    read = fun_ext read-at
+
+    callee : ev.callee_m z ≡ ev.callee_m c
+    callee = rw (read, ev.callee_m) refl
+
+    named : (f : Operand) (args : List Operand) → Near (ev.s_named A z f args) (ev.s_named B c f args)
+    named f args = rw (callee, read) (
+        near-bind (ev.callee_m c f) _ _ λ n.
+          near-bind (traverse (ev.read_m c) args) _ _ λ vs.
+            let s1 = ev.ready_m (ev.apply_type_m vs) in
+            let s2 = ev.ready_m (ev.where_m n vs) in
+            let s3 = ev.ready_m (ev.decl_op_m n vs) in
+            near-cond (ev.is_apply_type f) s1 s1 _ _ (λ m. refl)
+              (near-cond (ev.is_where_op f) s2 s2 _ _ (λ m. refl)
+                (near-cond (ev.is_declare_op f) s3 s3 _ _ (λ m. refl) (builtin n vs))))
+
+    user-call : (g : Operand) (args : List Operand)
+        → Near (ev.s_user_call A z g args) (ev.s_user_call B c g args)
+    user-call g args = rw read (
+        near-bind (ev.read_m c g) _ _ λ fv.
+          split (b.builtin_of fv)
+            (λ q. rw q (
+              near-bind (traverse (ev.read_m c) args) _ _ λ vs. fn (ev.decl_of fv) fv vs))
+            λ n q. rw q (near-bind (traverse (ev.read_m c) args) _ _ λ vs. builtin n vs))
+
+    splat : (xs : List Operand) → Near (ev.s_splat_m A z xs) (ev.s_splat_m B c xs)
+    splat [] m = refl
+    splat (it ∷ []) m = refl
+    splat (it ∷ f ∷ args) m = rw (read, ev.s_splat_args) (
+        near-bind (ev.read_m c it) _ _
+          (λ iv.
+            let same = bind (ev.s_splat_args c args) (λ vs. ev.ready_m (ev.apply_type_m vs)) in
+            near-cond (ev.is_apply_type f) same same _ _ (λ x. refl)
+              (near-bind (ev.read_m c f) _ _ λ fv.
+                near-bind (ev.s_splat_args c args) _ _ λ vs. value fv vs))
+          m)
+
+    kw-call : (xs : List Operand) → Near (ev.s_kwcall_m A z xs) (ev.s_kwcall_m B c xs)
+    kw-call xs = rw read (near-bind (traverse (ev.read_m c) xs) _ _ kw)
+
+    call : (xs : List Operand) → Near (ev.s_call_with A z xs) (ev.s_call_with B c xs)
+    call [] m = refl
+    call (f ∷ args) m =
+        near-cond (ev.is_kwcall f) _ _ _ _ (kw-call args)
+          (near-cond (ev.is_rethrow f args) _ _ _ _ (λ m. refl)
+            (near-cond (ev.is_apply_iterate f) _ _ _ _ (splat args)
+              (near-cond (ev.by_name f) _ _ _ _ (named f args) (user-call f args)))) m
+
+    rhs : (x : ir.Rhs) → Near (ev.s_rhs_with A z x) (ev.s_rhs_with B c x)
+    rhs (ir.rhs_call xs) = call xs
+    rhs (ir.rhs_atom x) = near-same _ _ (ap (λ k. ev.ready_m (k x)) read)
+
+    local : ev.local_step A z ≡ ev.local_step B c
+    local =
+        let v : ev.isva_at A ≡ ev.isva_at B = fun_ext va in
+        let imported : ev.define_import z ≡ ev.define_import c = rw (read, ev.define_import) refl in
+        let define : ev.define_m z ≡ ev.define_m c = rw (imported, read, ev.define_m) refl in
+        let define-w : ev.define_where z ≡ ev.define_where c = rw (read, ev.define_where) refl in
+        rw (define, define-w, v, read, ev.local_step) refl
+
+    via : (i : ℕ) (s : ir.Stmt)
+        → Near (ev.plain_m (ev.local_step A z i s)) (ev.plain_m (ev.local_step B c i s))
+    via i s = near-same _ _ (ap (λ k. ev.plain_m (k i s)) local)
+
+    -- **A statement** with the bodies as they stand, and with them and its own code without their places.
+    pub near-s_step : (i : ℕ) (s : XStmt) → Near (ev.s_step A z i s) (ev.s_step B c i s)
+    near-s_step i (julia (ir.call xs)) m =
+        near-then_step (ev.s_call_with A z xs m) (ev.s_call_with B c xs m) (ev.on_called (ev.to_ssa i))
+          (call xs m)
+    near-s_step i (julia (ir.assign t x)) m =
+        near-then_step (ev.s_rhs_with A z x m) (ev.s_rhs_with B c x m) (ev.on_called (ev.to_place t))
+          (rhs x m)
+    near-s_step i (julia (ir.foreign_call f xs)) m = rw read refl
+    near-s_step i (julia (ir.foreign_global e x)) m =
+        near-bind-same (ev.read_m z x) (ev.read_m c x) _ (ap (λ k. k x) read) m
+    near-s_step i (julia (ir.new_struct xs)) m = rw read refl
+    near-s_step i (julia (ir.atom x)) m = via i (ir.atom x) m
+    near-s_step i (julia (ir.goto j)) m = refl
+    near-s_step i (julia (ir.gotoifnot x j)) m = via i (ir.gotoifnot x j) m
+    near-s_step i (julia (ir.ret x)) m = via i (ir.ret x) m
+    near-s_step i (julia ir.unreachable) m = refl
+    near-s_step i (julia (ir.newvar s)) m = refl
+    near-s_step i (julia (ir.isdefined s)) m = refl
+    near-s_step i (julia (ir.declare_function n)) m = refl
+    near-s_step i (julia (ir.define_method n ts vs b)) m = via i (ir.define_method n ts vs b) m
+    near-s_step i (julia ir.latestworld) m = refl
+    near-s_step i (julia (ir.declare_type n x)) m = via i (ir.declare_type n x) m
+    near-s_step i (julia (ir.declare_struct n x mu ks ts ps ninit)) m = via i (ir.declare_struct n x mu ks ts ps ninit) m
+    near-s_step i (julia (ir.declare_const n v)) m = via i (ir.declare_const n v) m
+    near-s_step i (julia (ir.reserve_struct n x mu ks ninit)) m = via i (ir.reserve_struct n x mu ks ninit) m
+    near-s_step i (julia (ir.fill_struct x ts)) m = via i (ir.fill_struct x ts) m
+    near-s_step i (julia (ir.declare_global n v)) m = via i (ir.declare_global n v) m
+    near-s_step i (julia (ir.static_param k)) m = refl
+    near-s_step i (julia (ir.enter l)) m = via i (ir.enter l) m
+    near-s_step i (julia (ir.leave hs)) m = refl
+    near-s_step i (julia (ir.pop_exception x)) m = via i (ir.pop_exception x) m
+    near-s_step i (julia ir.the_exception) m = refl
