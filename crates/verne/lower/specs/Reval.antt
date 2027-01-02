@@ -22,7 +22,7 @@ from Rattle.facts.specs.Lemmas.StateControl use st-core
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from native.Bool use eqb
-from native.List use length, get_or, set, replicate
+from native.List use length, get_or, get_elem?, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
@@ -35,8 +35,15 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.eval.specs.Process use Process, find_at, assignable, printed, assign_error
 from Rattle.eval.specs.Store use defs_of, seals_of, with_defs, globals_of, with_globals, Version, newest
 from Rattle.eval.specs.Monad use Step, MS
-from Rattle.eval.specs.EvalIr use Control, next, declare_type_v, declare_const_v, declare_global_v, declare_m
+from Rattle.eval.specs.EvalIr use Control, next, declare_type_v, declare_const_v, declare_global_v, declare_struct_v, declare_m
+from Rattle.lower.specs.Scopes use r_new
+from Rattle.lower.specs.Lower use any_flag
 from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+from Rattle.xir.specs use XCode
+use Rattle.lower.specs.Lower as lw
+from Rattle.eval.specs.EvalIr use prog_bodies, define_mv
+from native.Bool use ltb
 from Rattle.eval.specs.Calls use Calls, bodiless, perform, choose, named, keyed, caller
 from Rattle.eval.specs.EvalIr use Machine, Called, has_bodies, read_global, core_name, core_value, catchable, fresh_main, declare_args, base_declare
 use Rattle.eval.specs.Process as pr
@@ -47,8 +54,9 @@ from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void, loop, take_slot, take_global, r_elem, r_destructure
 from Rattle.lower.specs.Lower use chained, block_head, rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, kw_names, i_kw, i_pos, i_blk,
     tuple_lit, is_empty, target_of, core_callable, core_callee, where_name
-from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_top, r_type_decl, r_latest, r_const, r_gtype, r_fn_decl
-from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa
+from RattleLanguage.Options use is_some
+from Rattle.lower.specs.Scopes use r_closure, r_more, r_method, r_struct_decl, r_core, r_ssa_let, r_ssa_ref, r_top, r_type_decl, r_latest, r_const, r_gtype, r_fn_decl
+from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa, PType, tname, tcurly, tva_any, tva, tcore, tfn, tcorefn, TNode, tn_name, tn_lit, tn_sym, tn_core, tn_top, tn_apply, tn_tvar, tn_pick, tn_unionall, tn_call
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.Reflect as rf
@@ -884,6 +892,142 @@ super_r none s = (flow_of (core_name (bytes "Any")), s)
 abbrev pub base_named : List ℕ → Outcome
 base_named x = elim (md.base_name x) [ | ok v ↦ elim (bt.intrinsic_of x) [ | some w ↦ ok w | none ↦ ok v ] | thrown e ↦ thrown unsupported ]
 
+-- ---- A definition's body (#975)
+--
+-- A method's body is one of the program's, and the machine's method table names it by its index there. The
+-- tree names it by what it is: the last body with the definition's place, number of arguments and kind (a
+-- struct's two default constructors share their place, and only the converting one is longer than `new`).
+
+abbrev pub same_kind : Res → Code → Bool
+same_kind (r_new t ns cs) ci = cond (any_flag cs) (ltb 3 (length (XCode.code ci))) (not (ltb 3 (length (XCode.code ci))))
+same_kind other ci = true
+
+abbrev pub is_body : lw.Def → Code → Bool
+is_body d ci = elim (co.site ci) [ | some w ↦ eqb w (lw.Def.site d) | none ↦ false ] && eqb (XCode.nargs ci) (lw.Def.nargs d)
+  && cond (co.isva ci) (lw.Def.isva d) (not (lw.Def.isva d)) && same_kind (lw.Def.body d) ci
+
+abbrev pub find_body : lw.Def → List Code → ℕ → Option ℕ
+find_body d [] k = none
+find_body d (ci ∷ cs) k = elim (find_body d cs (k + 1)) [ | some j ↦ some j | none ↦ cond (is_body d ci) (some k) none ]
+
+abbrev pub body_number : Option (List Code) → lw.Def → Option ℕ
+body_number bs d = find_body d (prog_bodies bs) 0
+
+-- A method's definition, as `method_def` records it.
+abbrev pub def_of : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → lw.Def
+def_of f at ns ts body = record { names = ns; nargs = cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1); isva = lw.last_va ts; body = body; site = at }
+
+-- ---- Computed types (#975)
+
+-- `Any`, as an operand of it reads.
+abbrev pub any_core : Value
+any_core = elim (core_value (bytes "Any")) [ | some v ↦ v | none ↦ nothing ]
+
+-- The value at a place, or `Any`; and the last one (`top_op`).
+abbrev pub value_at : List Value → ℕ → Value
+value_at vs i = elim (get_elem? vs i) [ | some v ↦ v | none ↦ any_core ]
+
+-- The values below the last `n`, and the last `n`.
+abbrev pub under : ℕ → List Value → List Value
+under n vs = take (length vs - n) vs
+
+abbrev pub over : ℕ → List Value → List Value
+over n vs = drop (length vs - n) vs
+
+-- One node of a computed type, on the values that the nodes before it left (`curly_ops`): its own value. A local's
+-- read (`tn_slot`) has none here, and a call by a name (`tn_call`) isn't covered.
+abbrev pub tnode_r : {S : Type 0} → TNode → List Value → RState × S → Flow × (RState × S)
+tnode_r (tn_name x) vs s = name_r x s
+tnode_r (tn_lit l) vs s = (elim (e.lit_value l) [ | ok v ↦ value v | thrown y ↦ threw unsupported ], s)
+tnode_r (tn_sym x) vs s = (value (symbol x), s)
+tnode_r (tn_core x) vs s = (flow_of (core_name x), s)
+tnode_r (tn_top x) vs s = (flow_of (base_named x), s)
+tnode_r (tn_apply n) vs s = apply_vals (value (over (n + 1) vs), s)
+tnode_r (tn_tvar x lo) vs s = where_vals (bytes "TypeVar") (value (symbol x ∷ (over 1 vs ++ cond lo (any_core ∷ []) [])), s)
+tnode_r (tn_pick d) vs s = (value (value_at vs (length vs - sat_add d 1)), s)
+tnode_r tn_unionall vs s = where_vals (bytes "UnionAll") (value (over 2 vs), s)
+tnode_r other vs s = (threw unsupported, s)
+
+-- How many of them it takes away.
+abbrev pub takes : TNode → ℕ
+takes (tn_apply n) = n + 1
+takes (tn_call n) = n + 1
+takes (tn_tvar x lo) = 1
+takes tn_unionall = 2
+takes other = 0
+
+-- The nodes in order, each one's value put over those it leaves; then `k` on what stands at the end.
+abbrev pub tnodes_r : {S : Type 0} → List TNode → List Value → (List Value → RState × S → Flow × (RState × S)) → RState × S → Flow × (RState × S)
+tnodes_r [] vs k s = k vs s
+tnodes_r (nd ∷ rest) vs k s = then_r (tnode_r nd vs s) (λ v s1. tnodes_r rest (under (takes nd) vs ++ (v ∷ [])) k s1)
+
+abbrev pub top_r : {S : Type 0} → List Value → RState × S → Flow × (RState × S)
+top_r vs s = (value (value_at vs (length vs - 1)), s)
+
+-- A type as a definition takes it (`type_op`), and a list of them, in order, put after `vs`; then `k`.
+abbrev pub type_r : {S : Type 0} → Calls S → Option PType → RState × S → Flow × (RState × S)
+type_r fa (some (tname t)) s = name_r t s
+type_r fa (some (tcurly ns)) s = tnodes_r ns [] top_r s
+type_r fa (some tva_any) s = (value any_core, s)
+type_r fa (some (tva explicit ns)) s = tnodes_r ns [] top_r s
+type_r fa (some (tcore t)) s = (flow_of (core_name t), s)
+type_r fa (some (tfn f)) s = then_r (flow_of (base_named f), s) (λ v s1. invoke_r fa (bytes "typeof") (v ∷ []) s1)
+type_r fa (some (tcorefn f)) s = then_r (flow_of (core_name f), s) (λ v s1. invoke_r fa (bytes "typeof") (v ∷ []) s1)
+type_r fa none s = (value any_core, s)
+
+abbrev pub types_r : {S : Type 0} → Calls S → List (Option PType) → List Value → (List Value → RState × S → Flow × (RState × S)) → RState × S → Flow × (RState × S)
+types_r fa [] vs k s = k vs s
+types_r fa (t ∷ ts) vs k s = then_r (type_r fa t s) (λ v s1. types_r fa ts (vs ++ (v ∷ [])) k s1)
+
+abbrev pub numbered_r : {S : Type 0} → Option ℕ → (ℕ → Flow × (RState × S)) → RState × S → Flow × (RState × S)
+numbered_r (some k) go s = go k
+numbered_r none go s = (threw unsupported, s)
+
+-- A method defined: its types, then `define_method`'s own step on them and its body's number.
+abbrev pub method_r : {S : Type 0} → Calls S → List ℕ → lw.Def → List (Option PType) → RState × S → Flow × (RState × S)
+method_r fa f d ts s = types_r fa ts [] (λ vs s1. numbered_r (body_number (Calls.bodies fa) d) (λ k. define_r (define_mv f vs k (lw.Def.isva d)) s1) s1) s
+
+-- A struct declared: its supertype's and its fields' types, then `declare_struct`'s own step on them.
+abbrev pub struct_r : {S : Type 0} → Calls S → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → ℕ → RState × S → Flow × (RState × S)
+struct_r fa t sup mu ns ts ninit s =
+  types_r fa (sup ∷ ts) [] (λ vs s1. define_r (declare_struct_v t mu ns (value_at vs 0) (drop 1 vs) ninit) s1) s
+
+-- Whether a tree has no closure within (`hoist` has nothing to do).
+abbrev pub plain : Res → Bool
+plain (r_closure t at ns ts cs body) = false
+plain (r_more t a at ns ts cs body) = false
+plain (r_app f a) = plain f && plain a
+plain (set_slot k v) = plain v
+plain (set_global x v) = plain v
+plain (block ids body) = plain body
+plain (init k v body) = plain v && plain body
+plain (loop l it body) = plain it && plain body
+plain (r_seq x y) = plain x && plain y
+plain (r_ssa_let x v body) = plain v && plain body
+plain (r_destructure pt v) = plain pt && plain v
+plain other = true
+
+-- A method (#975): its function declared, its types, `define_method`, and the function the value. Only with the program's
+-- bodies, and none with a closure inside yet; no name, a call method (#1850), its value `nothing`.
+abbrev pub method_node_r : {S : Type 0} → Calls S → List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → RState × S → Flow × (RState × S)
+method_node_r fa f at ns ts body s = cond (is_some (Calls.bodies fa) && (lw.va_ok ts && plain body))
+  (cond (eqb (length f) 0) (then_r (method_r fa f (def_of f at ns ts (lw.strip body)) ts s) (λ u s1. (value nothing, s1)))
+     (then_r (then_r (define_r (declare_m f) s) (λ u s1. method_r fa f (def_of f at ns ts (lw.strip body)) ts s1)) (λ u s1. name_r f s1)))
+  (threw unsupported, s)
+
+-- A struct's default constructors (`default_ctors`), each a method of the struct's name; the second where a field's
+-- value is converted.
+abbrev pub ctors_r : {S : Type 0} → Calls S → ℕ → List ℕ → List (List ℕ) → List (Option PType) → RState × S → Flow × (RState × S)
+ctors_r fa site t ns ts s =
+  let a = method_r fa t (def_of t site (bytes "#self#" ∷ ns) (lw.ctor_types t 1 ts) (r_new t ns [])) (lw.ctor_types t 1 ts) s in
+  cond (any_flag (lw.conv_flags ts)) (then_r a (λ u s1. method_r fa t
+    (def_of t site (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (lw.conv_flags ts))) (replicate (length ts) none) s1)) a
+
+-- A struct's definition (#975); one whose field types name it isn't covered.
+abbrev pub struct_node_r : {S : Type 0} → Calls S → ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → ℕ → RState × S → Flow × (RState × S)
+struct_node_r fa site t sup mu ns ts dc ninit s = cond (not (lw.any_names t ts))
+  (cond dc (then_r (struct_r fa t sup mu ns ts ninit s) (λ u s1. ctors_r fa site t ns ts s1)) (struct_r fa t sup mu ns ts ninit s)) (threw unsupported, s)
+
 abbrev pub reval : {S : Type 0} → Calls S → ℕ → RCtx → Res → RState × S → Flow × (RState × S)
 reval fa zero c r s = (starved, s)
 reval fa (suc f) c (r_lit l) s = (elim (e.lit_value l) [ | ok v ↦ value v | thrown y ↦ threw unsupported ], s)
@@ -917,6 +1061,9 @@ reval fa (suc f) c r_latest s = (value nothing, at_newest s)
 reval fa (suc f) c (r_const x) s = then_r (ssa_r const_ssa c s) (λ w s1. then_r (define_r (declare_const_v x w) s1) (λ u s2. (value w, s2)))
 reval fa (suc f) c (r_gtype x) s = then_r (ssa_r gtype_ssa c s) (λ w s1. define_r (declare_global_v x w) s1)
 reval fa (suc f) c (r_fn_decl x) s = then_r (define_r (declare_m x) s) (λ u s1. name_r x s1)
+-- A struct (#740) and a method (#656), by the program's bodies.
+reval fa (suc f) c (r_struct_decl site t sup mu ns ts dc ninit) s = struct_node_r fa site t sup mu ns ts dc ninit s
+reval fa (suc f) c (r_method x site ns ts body) s = method_node_r fa x site ns ts body s
 reval fa (suc f) c other s = (threw unsupported, s)
 
 -- A resolved statement run from the process `p` under bindings, from their states `s` (#3852): its locals unset, at the
