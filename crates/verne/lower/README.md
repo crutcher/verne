@@ -856,7 +856,7 @@ assignment to a typed global. Both check the binding's kind at their version (`f
 `RState.at`, #3373), which Refine's `Agree` makes the same; it covers the declaration itself too (`gtype-node`, #975).
 
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
-without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
+without `s`, `sup_operand`) and `latestworld` (#4646), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
 as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
 `T(x::FT…) = new(T, x…)` (`method_def` without `declared`, its body `r_new` with no flags), and when a
 field's type isn't `Any` (`conv_flags`, `any_flag`) the converting `T(x…)`, its parameters `Any`
