@@ -52,6 +52,33 @@ needs a step for each branch: `CheckedAddBase`.
 | [`Euclid`](lemmas/Euclid.antt) | `gcd-body`: what `mygcd`'s body does, wherever `!=` and `%` are Base's. |
 | [`Digits`](lemmas/Digits.antt) | Numbers and their decimal digits: `digits-of`, Luhn's rule (`valid`, and `one-wrong`, that it notices one wrong digit), and digits in the other order (`turned-is`). |
 | [`Luhn`](lemmas/Luhn.antt), [`Reverse`](lemmas/Reverse.antt), [`Root`](lemmas/Root.antt), [`Power`](lemmas/Power.antt) | Four more programs with a loop (#4423), for every `Int64` of their range; `Power.wrong` shows that its range is sharp. |
+| [`Integers`](lemmas/Integers.antt), [`Counts`](lemmas/Counts.antt) | Julia's ten integer types as one type, `IntType`: `num T x`, the value of the whole number `x` in `T`, wrapped; `In T x`, that it fits; what the machine's operations do to such values; `by_type`, a law for all ten from one for each. Counting bits. |
+| [`Operators`](lemmas/Operators.antt) | The built-in operators as laws of calls over `num T x`, `Bool` and `Char`. Written by `families.ts`, as are the next two. |
+| [`Warm`](lemmas/Warm.antt), [`FamilyNames`](lemmas/FamilyNames.antt) | The process that the families' laws are about: the prelude's, with the types of the calls' arguments in its type store; and what Base's names stand for in it. |
+| `FamilyOrders`, `FamilyBits`, `FamilyBools`, `FamilyChars`, `FamilyMissing`, `FamilyCasts`, with [`Families`](lemmas/Families.antt) | The families' laws. [LAWS.md](LAWS.md) lists them in words. |
+
+## Families of laws, written by a script
+
+About 1,400 of Base's methods take only numbers, `Bool` and `Char` and are straight code. `bun tools/typescript/src/families.ts`
+states and proves their laws, one for all ten integer types (#4423). A law is over whole numbers:
+
+```antt
+pub greater : (T : IntType) → (x : ℤ) → (y : ℤ) → In T x → In T y →
+  cl.Calls bs0 w0 wm.warm wm.warm (literal nm.greater_v) ((num T x) ∷ (num T y) ∷ []) (bool (ltb_ℤ y x)) 1 8
+```
+
+Beside it stands `greater-body`, which holds in every process that keeps the record `greater_needs`: here, that `<` is still
+Base's. If the body calls other methods, as `cmp` calls `isless`, the record also has their laws at these arguments. `NAME-body` is
+about the method's body once it is entered, not about the call getting to this method. [LAWS.md](LAWS.md) has a row for each law, with all that its record asks for, and a list of the methods that the script was
+asked for and couldn't do, with the reason.
+
+To add a method, add a line to `tools/typescript/lib/families/table.ts`, with the result in a form that a reader wants if the code's
+own form isn't one. Its lowered code has to be in `codes.json`, which was read from the parsed prelude once, by hand; a wrong entry
+can't give a wrong law, since the field `is_body` of `NAME-enters` compares it with the prelude. Then ask Julia: `bun tools/typescript/src/families.ts julia > check.jl`.
+
+Two limits. `Warm` is written out, and that a running program gets to this process is not proved. And the script has no laws
+yet for conversions (`T(x)`, `convert`), on which `zero`, `iszero`, `iseven` and `sign` rest, for loops and floats, or for calls that
+throw: `cl.Calls` only says what a call returns.
 
 ## The files that the build writes
 
