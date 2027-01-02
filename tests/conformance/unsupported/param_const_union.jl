@@ -1,6 +1,6 @@
-# A constant that holds a union with a program's own type: Julia prints `U` here, and wherever else it
-# writes that union.
+# A constant that holds a union with an instance of a program's type: Julia prints `U` here, and wherever
+# else it writes that union.
 # Lifted by: #1237
-struct P end
-const U = Union{P,Nothing}
-println(Union{Nothing,P})
+struct P{T} end
+const U = Union{P{Int},Nothing}
+println(Union{Nothing,P{Int}})
