@@ -232,6 +232,18 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
 | `run_from-mono` | A run with no method bodies that ended (its result isn't `out_of_fuel`) ends the same, in the same machine, with more fuel (#346). |
 | `eval_ir-mono` | So `eval_ir g` is `eval_ir f`, result and process, for any `g ≥ f`, wherever `eval_ir f` didn't run out. |
 
+## Exported lemmas (`lemmas/Counted.antt`, `Turns.antt`, `Returning.antt`, #4578)
+
+From a run that ends to the machine's turns: `Rattle.eval.specs.Lemmas.Counted`, `.Turns` and `.Returning`.
+
+| Name | Says |
+|---|---|
+| `count`, `Asks`, `counted-turn` | Bindings whose state counts the questions; a turn that serves a question adds one to the count or ends the run. |
+| `walk-silent` | If a walk of the machine ends with the count that it started with, all its turns were silent. |
+| `turns fa bs d c f i t` | How many turns the machine makes for a run of the body `c`, its calls included. |
+| `counted-sim`, `in-above` | The machine's walk of that many turns ends where the run does, above any callers. |
+| `run-returns` | A call's run that returns, with the caller waiting: `turns` silent turns lead exactly to the caller's next place. |
+
 ## Exported lemmas (`lemmas/Effects.antt`, `specs/Effects.antt`, #3911)
 
 E2's effects, each a condition on how a call ends from how it started (`Post`, the after-condition of Lift's
