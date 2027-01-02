@@ -276,7 +276,7 @@ case $code in
 esac
 
 step "Every builtin is classed a primitive or a stand-in, each stand-in with its reason (#2725)"
-# eval's builtins_audit.tsv against its builtins.tsv, with no Julia; generated.ts --check below reruns its
+# eval's builtins_audit.tsv against its builtins.tsv, with no Julia; renew.ts --check below reruns its
 # writer against the reference Julia when an input changes.
 bun tools/typescript/src/builtins_audit.ts --check || fail "a builtin has no class, or a stand-in no reason: see eval's README, \"Primitives and stand-ins\""
 
@@ -307,19 +307,12 @@ step "The conformance profiles, and each profile's own expectations (#1536)"
 bun tools/typescript/src/profiles.ts check || fail "a conformance profile or an X@PROFILE expectation is out of step: tests/conformance/profiles/README.md"
 bun tools/typescript/src/profiles.ts list
 
-step "The small prelude's source pins and file boundaries agree with Julia (#2065, #4030)"
-if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
-  bun tools/typescript/src/prelude.ts --check || fail "a small prelude source pin or file boundary differs from the reference"
-else
-  echo "skipped: the reference Julia isn't installed"
-fi
-
-step "Each generated file matches its generator (#141)"
+step "Each generated file matches its generator, and the prelude's text is Julia's (#141, #2065, #4424)"
 # A keyed (slow Julia) generator is never rerun here, only its key compared (#2774); a full run with
 # PRESUBMIT_FRESH=1 reruns those too, under probe.sh's memory cap like every Julia generator.
 rerun_keyed=()
 [ $static = no ] && [ $smoke = no ] && [ "${PRESUBMIT_FRESH:-}" = 1 ] && rerun_keyed=(--rerun-keyed)
-bun tools/typescript/src/generated.ts --check "${rerun_keyed[@]}" || fail "a generated file differs from what its generator writes, or a keyed generator's key is stale: do what the lines above say (tools/typescript/src/generated.ts)"
+bun tools/typescript/src/renew.ts --check "${rerun_keyed[@]}" || fail "a generated file is stale, or a block of the prelude isn't Julia's text: see the lines above, and run bun tools/typescript/src/renew.ts"
 
 if [ $static = yes ]; then
   echo
