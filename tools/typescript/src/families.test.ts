@@ -61,11 +61,12 @@ test("arguments in words", () => {
 });
 
 test("the printer's answer becomes entries, and what changed is named", () => {
-  const entry = (f: string, settled: boolean, code: string[]) => ({ f, args: "i i", sp: [], nargs: 3, va: false, slots: [], code, settled, builtin: false });
+  const entry = (f: string, settled: boolean, code: string[]) => ({ f, args: "i i", sp: [], nargs: 3, va: false, slots: ["x", "#unused#"], code, settled, builtin: false });
   const before = [entry("cmp", true, ["ret _2"]), entry("max", false, ["ret _2"]), entry("min", true, ["ret _2"])] as Code[];
-  const answer = [entry("cmp", true, ["ret _3"]), entry("max", true, ["ret _2"]), { f: "copy", args: "c", none: "Unsupported(1582)" }].map(e => JSON.stringify(e)).join("\n") + "\n";
+  const answer = [{ ...entry("cmp", true, ["ret _3"]), slots: ["x", "#unused#15540"] }, entry("max", true, ["ret _2"]), { f: "copy", args: "c", none: "Unsupported(1582)" }].map(e => JSON.stringify(e)).join("\n") + "\n";
   const { codes, none } = split(answer), now = cautious(before, codes);
   expect(none).toEqual([{ call: "copy c", why: "Unsupported(1582)" }]);
   expect(now.map(c => c.settled)).toEqual([true, false]);
+  expect(now[0]!.slots).toEqual(["x", "#unused#"]);
   expect(changes(before, now)).toEqual(["changed: cmp i i", "gone: min i i"]);
 });

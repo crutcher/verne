@@ -11,10 +11,13 @@ export const stored = async (): Promise<Code[]> => await Bun.file(file).json();
 type Answer = Code | { f: string; args: string; none: string };
 const key = (c: { f: string; args: string }) => `${c.f} ${c.args}`;
 
+/** An argument without a name gets one with a number that counts all of them, so another file of Base changes it. */
+const unnumbered = (slot: string): string => slot.replace(/#unused#\d+$/, "#unused#");
+
 /** The entries of the printer's answer, one a line, and the calls that enter no body, each with the reason. */
 export const split = (answer: string): { codes: Code[]; none: { call: string; why: string }[] } => {
   const all = answer.split("\n").filter(Boolean).map(l => JSON.parse(l) as Answer);
-  return { codes: all.filter((a): a is Code => !("none" in a)), none: all.flatMap(a => "none" in a ? [{ call: key(a), why: a.none }] : []) };
+  return { codes: all.filter((a): a is Code => !("none" in a)).map(c => ({ ...c, slots: c.slots.map(unnumbered) })), none: all.flatMap(a => "none" in a ? [{ call: key(a), why: a.none }] : []) };
 };
 
 /** `settled` is only the printer's guess: it can't tell that a method with `where` misses the call by more than one argument's
