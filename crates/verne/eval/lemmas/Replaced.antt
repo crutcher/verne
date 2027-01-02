@@ -1,0 +1,366 @@
+-- **A body may be replaced by one that does the same where it is called.** Two versions of a program's bodies, `xs` and `ys`, as in
+-- `Lemmas.Updates`, on the drivers' own run (`s_run_with`), through any binding.
+--
+-- - `updated-turn`: one turn of the drivers, as `updated-move` for a move.
+-- - `replaced`: if, each time the old program opens a changed body from its surroundings, the two bodies come to the same state outside
+--   (`Mends`), then the two programs' runs end alike: the same answer, the same machine, and the same state of the binding, so what the
+--   world was told and what it replied.
+-- - `mends-silent`: two intervals with one end, one for each body, are enough for that.
+-- - `unmet`: a program whose run opens no changed body ends the same under both.
+--
+-- What has to be shown is about the bodies alone, from the states where this run calls them; that it carries to the whole program is shown
+-- here once. The bodies may take any number of turns, other calls, prints and allocations on the way.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.Bool use ltb
+from native.List use length, get_elem?, take, drop
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from RattleGenerated.Prelude use ⊤
+from std.Logic use ◌⊎◌, inl, inr
+from Rattle.base.specs use Value, Exception, ok, thrown, stack_overflow, unsupported
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.EvalIr use
+    Result, finished, out_of_fuel, returned, next, jump, Moved, Suspended, going, stopped, with_frame, State, code_at, moved, raise, unwind, under, resumed,
+    returned_to, suspend, stmt_at, Machine, SControl, plain, s_call, s_ask, Dest, s_step, catch_in, before, deliver, body_at, Answers, turn, serve, Pending,
+    answered, told_m, trace_m, quiet_m, after_m, failure, s_run_with, weight, with_statics, entry_frame
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Lemmas.Updates use Parted, same-move, opened, AlikeStep, same-step, called, runs_changed, heading, updated-s_step, landed, landed-two, going-one
+use Rattle.eval.specs.Lemmas.Stands as Stands
+from Rattle.eval.specs.Lemmas.Shortcut use Silent
+from Rattle.eval.specs.Lemmas.Stands use turns-run, turns-weight, turns-more, silent-turns
+from Rattle.eval.specs.Lemmas.Machine use weight-pos, turn-weight, s_run_with-going, s_run_with-stopped
+
+-- ---- The callers of a state: who waits
+
+mod _ (changed : ℕ → Bool) where
+  -- No caller that waits runs a changed body.
+  abbrev pub Closed : List Suspended → Type 0
+  Closed [] = ⊤
+  Closed (c ∷ cs) = (runs_changed changed (Suspended.code c) ≡ false) × Closed cs
+
+  -- A state outside the changed bodies: neither the running activation nor one that waits is theirs.
+  abbrev pub Outside : State → Type 0
+  Outside s = (runs_changed changed (State.code s) ≡ false) × Closed (State.callers s)
+
+  closed-push : (cs : List Suspended) (c : Suspended) → Closed cs → runs_changed changed (Suspended.code c) ≡ false → Closed (cs ++ (c ∷ []))
+  closed-push [] c h hc = (hc, tt)
+  closed-push (d ∷ cs) c (hd, h) hc = (hd, closed-push cs c h hc)
+
+  closed-take : (n : ℕ) (cs : List Suspended) → Closed cs → Closed (take n cs)
+  closed-take zero cs h = tt
+  closed-take (suc n) [] h = tt
+  closed-take (suc n) (c ∷ cs) (hc, h) = (hc, closed-take n cs h)
+
+  closed-at : (n : ℕ) (cs : List Suspended) (c : Suspended) → Closed cs → get_elem? cs n ≡ some c → runs_changed changed (Suspended.code c) ≡ false
+  closed-at n [] c h e = absurd (cc e)
+  closed-at zero (d ∷ cs) c (hd, h) e = subst (λ x. runs_changed changed (Suspended.code x) ≡ false) (some-one e) hd
+    where
+      some-one : {a b : Suspended} → some a ≡ some b → a ≡ b
+      some-one q = cc q
+  closed-at (suc n) (d ∷ cs) c (hd, h) e = closed-at n cs c h e
+
+  closed-going : (s u : State) → Closed (State.callers s) → going s ≡ going u → Closed (State.callers u)
+  closed-going s u h e = subst (λ v. Closed (State.callers v)) (going-one e) h
+
+  closed-caught : (c : Suspended) (y : Exception) (m : Machine) (r : Step ℕ × Machine) (u : State)
+    → elim r.0 [ | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = r.1; callers = []; pending = none })
+               | stop z ↦ stopped (finished (thrown z)) r.1 ] ≡ going u
+    → Closed (State.callers u)
+  closed-caught c y m (done l, m2) u e = closed-going _ u tt e
+  closed-caught c y m (stop z, m2) u e = absurd (cc e)
+
+  closed-under : (c : Suspended) (r : Result) (m : Machine) (u : State) → under c (stopped r m) ≡ going u → Closed (State.callers u)
+  closed-under c (finished (thrown y)) m u e = closed-caught c y m (catch_in y (before (Suspended.pc c)) (resumed c m)) u e
+  closed-under c (finished (ok v)) m u e = absurd (cc e)
+  closed-under c out_of_fuel m u e = absurd (cc e)
+
+  closed-unwind : (y : Exception) (cs : List Suspended) (m : Machine) (u : State) → Closed cs → unwind y cs m ≡ going u → Closed (State.callers u)
+  closed-unwind y [] m u h e = absurd (cc e)
+  closed-unwind y (c ∷ cs) m u (hc, h) e = elim (unwind y cs m) as (λ x. unwind y cs m ≡ x → under c x ≡ going u → Closed (State.callers u)) [
+      | going s ↦ λ q e2. closed-going _ u (hc, closed-unwind y cs m s h q) e2
+      | stopped r m2 ↦ λ q e2. closed-under c r m2 u e2
+    ] refl e
+
+  closed-raise : (k j f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) (u : State) → Closed cs → raise k j f cs y m ≡ going u → Closed (State.callers u)
+  closed-raise k j f cs y m u h e = go (catch_in y j m) e
+    where
+      go : (r : Step ℕ × Machine) → elim r.0 [ | done l ↦ going (record { code = k; pc = l; fuel = f; m = r.1; callers = cs; pending = none }) | stop z ↦ unwind z cs r.1 ] ≡ going u
+        → Closed (State.callers u)
+      go (done l, m2) q = closed-going _ u h q
+      go (stop z, m2) q = closed-unwind z cs m2 u h q
+
+  closed-returned : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) (u : State) → Closed cs → returned_to c cs v m ≡ going u → Closed (State.callers u)
+  closed-returned c cs v m u h e = go (deliver (Suspended.dest c) v (resumed c m)) e
+    where
+      go : {A : Type 0} (r : Step A × Machine) → elim r.0 [
+            | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c; m = r.1; callers = cs; pending = none })
+            | stop y ↦ raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) cs y r.1 ] ≡ going u
+        → Closed (State.callers u)
+      go (done k, m2) q = closed-going _ u h q
+      go (stop y, m2) q = closed-raise (Suspended.code c) (before (Suspended.pc c)) (Suspended.fuel c) cs y m2 u h q
+
+  closed-moved : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (sc : SControl) (m : Machine) (u : State)
+    → runs_changed changed k ≡ false → Closed cs → moved lim ci bs k i f cs sc m ≡ going u → Closed (State.callers u)
+  closed-moved lim ci bs k i f cs (plain next) m u hk h e = closed-going _ u h e
+  closed-moved lim ci bs k i f cs (plain (jump l)) m u hk h e = closed-going _ u h e
+  closed-moved lim ci bs k i f cs (plain (returned v)) m u hk h e = go (get_elem? cs (length cs - 1)) e
+    where
+      go : (o : Option Suspended) → elim o [ | none ↦ stopped (finished (ok v)) m | some c ↦ returned_to c (take (length cs - 1) cs) v m ] ≡ going u → Closed (State.callers u)
+      go none q = absurd (cc q)
+      go (some c) q = closed-returned c (take (length cs - 1) cs) v m u (closed-take (length cs - 1) cs h) q
+  closed-moved lim ci bs k i f cs (s_call b fr dst) m u hk h e = go (body_at bs b) (ltb (length cs) lim) e
+    where
+      go : (o : Option Code) (fits : Bool) → elim o [ | none ↦ raise k i f cs unsupported m | some c2 ↦ cond fits
+            (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
+            (raise k i f cs stack_overflow m) ] ≡ going u → Closed (State.callers u)
+      go none fits q = closed-raise k i f cs unsupported m u h q
+      go (some c2) true q = closed-going _ u (closed-push cs (suspend k i f m dst) h hk) q
+      go (some c2) false q = closed-raise k i f cs stack_overflow m u h q
+  closed-moved lim ci bs k i f cs (s_ask q dst) m u hk h e = closed-going _ u h e
+
+-- ---- One turn of the drivers
+
+-- What `told_m` makes of an action's end, from the machine `m` and the binding's state `s` before it.
+abbrev told_of : {S A : Type 0} → Answers S → Machine → S → Step A × Machine → Step A × (Machine × S)
+told_of fa m s r = (elim (failure (bd.tell_all fa.1 s (trace_m r.1)).0) [ | none ↦ r.0 | some y ↦ stop y ],
+  (after_m (trace_m m) r.1, (bd.tell_all fa.1 s (trace_m r.1)).1))
+
+abbrev flat : {S A : Type 0} → Step A × (Machine × S) → Step A × Machine
+flat r = (r.0, r.1.0)
+
+mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (changed : ℕ → Bool) (xs ys : List Code)
+    (heads : (j : ℕ) → heading (get_elem? xs j) ≡ heading (get_elem? ys j)) (kept : (j : ℕ) → changed j ≡ false → get_elem? xs j ≡ get_elem? ys j) where
+
+  abbrev AlikeTold : Machine → S → Step SControl × Machine → Step SControl × Machine → Type 0
+  AlikeTold m s x y = AlikeStep changed (flat (told_of fa m s x)) (flat (told_of fa m s y)) × ((told_of fa m s x).1.1 ≡ (told_of fa m s y).1.1)
+
+  called-told : (k : ℕ) (c c' : Code) (vals : List Value) (w : ℕ) (sp : List (Option Value)) (dst : Dest) (m : Machine) (o : Option Exception) → changed k ≡ true
+    → AlikeStep changed
+        (elim o [ | none ↦ done (s_call (suc k) (with_statics sp (entry_frame (suc k) c vals w)) dst) | some y ↦ stop y ], m)
+        (elim o [ | none ↦ done (s_call (suc k) (with_statics sp (entry_frame (suc k) c' vals w)) dst) | some y ↦ stop y ], m)
+  called-told k c c' vals w sp dst m none h = called k c c' vals w sp dst m h refl refl
+  called-told k c c' vals w sp dst m (some y) h = same-step refl
+
+  alike-told : (m : Machine) (s : S) (x y : Step SControl × Machine) → AlikeStep changed x y → AlikeTold m s x y
+  alike-told m s x y (same-step e) = (same-step (ap (λ r. flat (told_of fa m s r)) e), ap (λ r. (told_of fa m s r).1.1) e)
+  alike-told m s x y (called k c c' vals w sp dst m1 h e e') =
+    subst (λ a. AlikeTold m s a y) (sym e)
+      (subst (λ b. AlikeTold m s (done (s_call (suc k) (with_statics sp (entry_frame (suc k) c vals w)) dst), m1) b) (sym e')
+        (called-told k c c' vals w sp dst (after_m (trace_m m) m1) (failure (bd.tell_all fa.1 s (trace_m m1)).0) h, refl))
+
+  -- Two turns of the drivers, the binding left in the same state.
+  abbrev pub AlikeTurn : Moved × S → Moved × S → Type 0
+  AlikeTurn a b = Parted changed a.0 b.0 × (a.1 ≡ b.1)
+
+  -- What a turn makes of what its statement did.
+  abbrev ended : List Code → State → ℕ → Step SControl × (Machine × S) → Moved × S
+  ended bs st f r = (elim r.0 [
+      | done sc ↦ moved lim ci (some bs) (State.code st) (State.pc st) f (State.callers st) sc r.1.0
+      | stop y ↦ raise (State.code st) (State.pc st) f (State.callers st) y r.1.0
+    ], r.1.1)
+
+  -- A turn of the code `o` under the bodies `bs`, with `f` fuel left after it.
+  abbrev turn_of : List Code → State → S → ℕ → Option Code → Moved × S
+  turn_of bs st s f o = elim o [
+      | none ↦ (raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st), s)
+      | some c ↦ elim (stmt_at c (State.pc st)) [
+          | none ↦ (raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st), s)
+          | some x ↦ ended bs st f (told_m fa (s_step (some bs) c (State.pc st) x) (State.m st, s))
+        ]
+    ]
+
+  stmt-told : (st : State) (s : S) (f : ℕ) (c : Code) (x : XStmt)
+    → AlikeTurn (ended xs st f (told_m fa (s_step (some xs) c (State.pc st) x) (State.m st, s))) (ended ys st f (told_m fa (s_step (some ys) c (State.pc st) x) (State.m st, s)))
+  unfolding told_m
+  stmt-told st s f c x =
+    let a = alike-told (State.m st) s _ _ (updated-s_step changed xs ys heads kept c (State.pc st) x (quiet_m (State.m st))) in
+    (landed-two lim ci changed xs ys heads kept (State.code st) (State.pc st) f (State.callers st) _ _ a.0, a.1)
+
+  stmt-turn : (st : State) (s : S) (f : ℕ) (c : Code) (o : Option XStmt)
+    → AlikeTurn
+        (elim o [ | none ↦ (raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st), s)
+          | some x ↦ ended xs st f (told_m fa (s_step (some xs) c (State.pc st) x) (State.m st, s)) ])
+        (elim o [ | none ↦ (raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st), s)
+          | some x ↦ ended ys st f (told_m fa (s_step (some ys) c (State.pc st) x) (State.m st, s)) ])
+  stmt-turn st s f c none = (same-move refl, refl)
+  stmt-turn st s f c (some x) = stmt-told st s f c x
+
+  code-turn : (st : State) (s : S) (f : ℕ) (o : Option Code) → AlikeTurn (turn_of xs st s f o) (turn_of ys st s f o)
+  code-turn st s f none = (same-move refl, refl)
+  code-turn st s f (some c) = stmt-turn st s f c (stmt_at c (State.pc st))
+
+  code-kept : (n : ℕ) → runs_changed changed n ≡ false → code_at ci (some xs) n ≡ code_at ci (some ys) n
+  code-kept zero h = refl
+  code-kept (suc j) h = kept j h
+
+  fuel-turn : (st : State) (s : S) (g : ℕ) → runs_changed changed (State.code st) ≡ false
+    → AlikeTurn
+        (elim g [ | zero ↦ (stopped out_of_fuel (State.m st), s) | suc f ↦ turn_of xs st s f (code_at ci (some xs) (State.code st)) ])
+        (elim g [ | zero ↦ (stopped out_of_fuel (State.m st), s) | suc f ↦ turn_of ys st s f (code_at ci (some ys) (State.code st)) ])
+  fuel-turn st s zero h = (same-move refl, refl)
+  fuel-turn st s (suc f) h = subst (λ o. AlikeTurn (turn_of xs st s f (code_at ci (some xs) (State.code st))) (turn_of ys st s f o)) (code-kept (State.code st) h)
+    (code-turn st s f (code_at ci (some xs) (State.code st)))
+
+  -- One turn of the drivers in the program with the bodies `bs`, and its whole run.
+  abbrev pub one : List Code → State → S → Moved × S
+  one bs st s = turn fa lim ci (some bs) st s
+
+  abbrev pub run : List Code → State → S → Result × (Machine × S)
+  run bs st s = s_run_with fa lim ci (some bs) st s
+
+  -- **One turn.** From a state that runs no changed body, the drivers' turn is the same under both versions, a request served
+  -- included, or both open the same changed body alike; and the binding has been told the same.
+  pub updated-turn : (st : State) (s : S) → runs_changed changed (State.code st) ≡ false → AlikeTurn (one xs st s) (one ys st s)
+  updated-turn st s h = elim (State.pending st) as (λ p. AlikeTurn
+      (elim p [ | some p ↦ serve fa p st s | none ↦ elim (State.fuel st) [ | zero ↦ (stopped out_of_fuel (State.m st), s) | suc f ↦ turn_of xs st s f (code_at ci (some xs) (State.code st)) ] ])
+      (elim p [ | some p ↦ serve fa p st s | none ↦ elim (State.fuel st) [ | zero ↦ (stopped out_of_fuel (State.m st), s) | suc f ↦ turn_of ys st s f (code_at ci (some ys) (State.code st)) ] ])) [
+      | some p ↦ (same-move refl, refl)
+      | none ↦ fuel-turn st s (State.fuel st) h
+    ]
+
+  -- ---- The callers after a turn
+
+  closed-ended : (bs : List Code) (st u : State) (f : ℕ) (r : Step SControl × (Machine × S)) → Outside changed st → (ended bs st f r).0 ≡ going u → Closed changed (State.callers u)
+  closed-ended bs st u f (done sc, (m, b)) (hk, h) e = closed-moved changed lim ci (some bs) (State.code st) (State.pc st) f (State.callers st) sc m u hk h e
+  closed-ended bs st u f (stop y, (m, b)) (hk, h) e = closed-raise changed (State.code st) (State.pc st) f (State.callers st) y m u h e
+
+  abbrev stmt_of : List Code → State → S → ℕ → Code → Option XStmt → Moved × S
+  stmt_of bs st s f c o = elim o [
+      | none ↦ (raise (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st), s)
+      | some x ↦ ended bs st f (told_m fa (s_step (some bs) c (State.pc st) x) (State.m st, s))
+    ]
+
+  abbrev fuel_of : List Code → State → S → ℕ → Moved × S
+  fuel_of bs st s g = elim g [ | zero ↦ (stopped out_of_fuel (State.m st), s) | suc f ↦ turn_of bs st s f (code_at ci (some bs) (State.code st)) ]
+
+  abbrev served_of : {A : Type 0} → State → Step A × (Machine × S) → Moved × S
+  served_of st r = elim r.0 [
+      | done c ↦ (going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st; m = r.1.0; callers = State.callers st; pending = none }), r.1.1)
+      | stop y ↦ (raise (State.code st) (before (State.pc st)) (State.fuel st) (State.callers st) y r.1.0, r.1.1)
+    ]
+
+  abbrev pending_of : List Code → State → S → Option Pending → Moved × S
+  pending_of bs st s p = elim p [ | some q ↦ serve fa q st s | none ↦ fuel_of bs st s (State.fuel st) ]
+
+  closed-stmt : (bs : List Code) (st u : State) (s : S) (f : ℕ) (c : Code) (o : Option XStmt) → Outside changed st
+    → (stmt_of bs st s f c o).0 ≡ going u
+    → Closed changed (State.callers u)
+  closed-stmt bs st u s f c none out e = closed-raise changed (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st) u out.1 e
+  closed-stmt bs st u s f c (some x) out e = closed-ended bs st u f (told_m fa (s_step (some bs) c (State.pc st) x) (State.m st, s)) out e
+
+  closed-code : (bs : List Code) (st u : State) (s : S) (f : ℕ) (o : Option Code) → Outside changed st → (turn_of bs st s f o).0 ≡ going u → Closed changed (State.callers u)
+  closed-code bs st u s f none out e = closed-raise changed (State.code st) (State.pc st) f (State.callers st) unsupported (State.m st) u out.1 e
+  closed-code bs st u s f (some c) out e = closed-stmt bs st u s f c (stmt_at c (State.pc st)) out e
+
+  closed-fuel : (bs : List Code) (st u : State) (s : S) (g : ℕ) → Outside changed st
+    → (fuel_of bs st s g).0 ≡ going u
+    → Closed changed (State.callers u)
+  closed-fuel bs st u s zero out e = absurd (cc e)
+  closed-fuel bs st u s (suc f) out e = closed-code bs st u s f (code_at ci (some bs) (State.code st)) out e
+
+  closed-served : {A : Type 0} (st u : State) (r : Step A × (Machine × S)) → Outside changed st
+    → (served_of st r).0 ≡ going u
+    → Closed changed (State.callers u)
+  closed-served st u (done c, (m, b)) out e = closed-going changed _ u out.1 e
+  closed-served st u (stop y, (m, b)) out e = closed-raise changed (State.code st) (before (State.pc st)) (State.fuel st) (State.callers st) y m u out.1 e
+
+  pub closed-turn : (bs : List Code) (st u : State) (s : S) → Outside changed st → (one bs st s).0 ≡ going u → Closed changed (State.callers u)
+  closed-turn bs st u s out e = elim (State.pending st) as (λ p.
+      (pending_of bs st s p).0 ≡ going u
+      → Closed changed (State.callers u)) [
+      | some p ↦ λ q. closed-served st u (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)) out q
+      | none ↦ λ q. closed-fuel bs st u s (State.fuel st) out q
+    ] e
+
+  -- ---- Many turns
+
+  -- `k` turns of the drivers in the program with the bodies `bs`, from the state `st` and the binding's state `s` to `t` and `b`.
+  abbrev pub Turns : List Code → ℕ → State → S → State → S → Type 0
+  Turns bs k st s t b = Stands.Turns lim ci (some bs) fa k st s t b
+
+  joined : (i k : ℕ) (st w v : State) (s b d : S) → Turns xs i st s w b → Turns xs k w b v d → (n : ℕ) × Turns xs n st s v d
+  joined i k st w v s b d p q = turns-more lim ci (some xs) fa i k st w v s b d p q
+
+  run-turns : (bs : List Code) (i : ℕ) (st t : State) (s b : S) → Turns bs i st s t b → run bs st s ≡ run bs t b
+  run-turns bs i st t s b p = turns-run lim ci (some bs) fa i st t s b p
+
+  lighter : (i : ℕ) (st t : State) (s b : S) → Turns xs i st s t b → weight lim t ≤ weight lim st
+  lighter i st t s b p = omega (turns-weight lim ci (some xs) fa i st t s b p)
+
+  -- From `u` in the old program and `u'` in the new one, both with the binding's state `b`, the two bodies mend: they come to the same
+  -- state outside, the binding told the same; or the run ends within them, alike.
+  abbrev pub Mends : State → State → S → Type 0
+  Mends u u' b = ((i : ℕ) × (j : ℕ) × (w : State) × (b' : S) × Turns xs i u b w b' × Turns ys j u' b w b' × Outside changed w)
+    ⊎ (run xs u b ≡ run ys u' b)
+
+  -- Wherever the old program, run from `st`, opens a changed body from outside, the two bodies mend.
+  abbrev pub Mended : State → S → Type 0
+  Mended st s = (k : ℕ) (v u u' : State) (b : S) → Turns xs k st s v b → Outside changed v → (one xs v b).0 ≡ going u → (one ys v b).0 ≡ going u'
+    → runs_changed changed (State.code u) ≡ true → Mends u u' (one xs v b).1
+
+  parted-stopped : (x y : Moved) (r : Result) (m : Machine) → Parted changed x y → x ≡ stopped r m → y ≡ stopped r m
+  parted-stopped x y r m (same-move q) e = sym q ∙ e
+  parted-stopped x y r m (opened k c c' vals w sp f cs m2 h q q') e = absurd (cc (q, e))
+
+  parted-clear : (x y : Moved) (u : State) → Parted changed x y → x ≡ going u → runs_changed changed (State.code u) ≡ false → y ≡ going u
+  parted-clear x y u (same-move q) e h = sym q ∙ e
+  parted-clear x y u (opened k c c' vals w sp f cs m hk q q') e h =
+    absurd (cc (ap (λ v. runs_changed changed (State.code v)) (going-one (sym e ∙ q)), h, hk))
+
+  parted-going : (x y : Moved) (u : State) → Parted changed x y → x ≡ going u → (v : State) × (y ≡ going v)
+  parted-going x y u (same-move q) e = (u, sym q ∙ e)
+  parted-going x y u (opened k c c' vals w sp f cs m hk q q') e = (_, q')
+
+  go : (g : ℕ) (st : State) (s : S) → weight lim st ≤ g → Outside changed st → Mended st s → run xs st s ≡ run ys st s
+  go zero st s le out h = absurd (omega (le, weight-pos lim st))
+  go (suc g) st s le out h =
+    let two = updated-turn st s out.0 in
+    elim (one xs st s).0 as (λ x. (one xs st s).0 ≡ x → run xs st s ≡ run ys st s) [
+      | stopped r m ↦ λ e.
+          s_run_with-stopped fa lim ci (some xs) st s r m e ∙ ap (λ z. (r, (m, z))) two.1
+            ∙ sym (s_run_with-stopped fa lim ci (some ys) st s r m (parted-stopped _ _ r m two.0 e))
+      | going u ↦ λ e.
+          let less = turn-weight fa lim ci (some xs) st u s e in
+          elim (runs_changed changed (State.code u)) as (λ c. runs_changed changed (State.code u) ≡ c → run xs st s ≡ run ys st s) [
+            | false ↦ λ hf.
+                s_run_with-going fa lim ci (some xs) st u s e
+                  ∙ go g u (one xs st s).1 (omega (le, less)) (hf, closed-turn xs st u s out e) (λ k v x x' b p. h (suc k) v x x' b (u, e, p))
+                  ∙ ap (λ z. run ys u z) two.1 ∙ sym (s_run_with-going fa lim ci (some ys) st u s (parted-clear _ _ u two.0 e hf))
+            | true ↦ λ ht.
+                let u' = parted-going _ _ u two.0 e in
+                let back : run ys u'.0 (one xs st s).1 ≡ run ys st s =
+                  ap (λ z. run ys u'.0 z) two.1 ∙ sym (s_run_with-going fa lim ci (some ys) st u'.0 s u'.1) in
+                s_run_with-going fa lim ci (some xs) st u s e ∙ elim (h 0 st u u'.0 s (refl, refl) out e u'.1 ht) [
+                  | inl (i, j, w, b', px, py, ow) ↦
+                      run-turns xs i u w (one xs st s).1 b' px
+                        ∙ go g w b' (omega (le, less, lighter i u w (one xs st s).1 b' px)) ow
+                            (λ k v x x' b p. let q = joined (suc i) k st w v s b' b (u, e, px) p in h q.0 v x x' b q.1)
+                        ∙ sym (run-turns ys j u'.0 w (one xs st s).1 b' py) ∙ back
+                  | inr q ↦ q ∙ back
+                ]
+          ] refl
+    ] refl
+
+  -- **The whole run.** If the two bodies mend wherever this run opens a changed one, the two programs end alike: the same answer or
+  -- error, the same machine, and the same state of the binding.
+  pub replaced : (st : State) (s : S) → Outside changed st → Mended st s → run xs st s ≡ run ys st s
+  replaced st s out h = go (weight lim st) st s omega out h
+
+  -- **An update that this run doesn't meet**, on the drivers' own run.
+  pub unmet : (st : State) (s : S) → Outside changed st
+    → ((k : ℕ) (v : State) (b : S) → Turns xs k st s v b → runs_changed changed (State.code v) ≡ false) → run xs st s ≡ run ys st s
+  unmet st s out never = replaced st s out (λ k v u u' b p ov e e' ht.
+    let q = joined k 1 st v u s b (one xs v b).1 p (u, e, (refl, refl)) in
+    absurd (cc (never q.0 u (one xs v b).1 q.1, ht)))
+
+  -- **Two intervals are enough.** If the old body comes to `w` in `i` silent turns and the new one in `j`, they mend. So a theorem about each
+  -- body alone is all that `replaced` asks for; that one takes fewer turns than the other doesn't matter.
+  pub mends-silent : (i j : ℕ) (u u' w : State) (b : S) → Silent lim ci (some xs) i u w → Silent lim ci (some ys) j u' w → Outside changed w
+    → Mends u u' b
+  mends-silent i j u u' w b p q out =
+    inl (i, j, w, b, silent-turns lim ci (some xs) fa i u w b p, silent-turns lim ci (some ys) fa j u' w b q, out)
