@@ -211,13 +211,9 @@ setindex!(A::MemoryRef{T}, x) where {T} = (memoryrefset!(A, convert(T, x), :not_
 #@ base/essentials.jl:1149-1149
 function isassigned end
 
-#@ base/essentials.jl:1169-1171
-struct Colon <: Function
-    Colon() = new()
-end
-
-#@ base/essentials.jl:1172-1172
-const (:) = Colon()
+#@ base/essentials.jl:1169-1172 equal
+const Colon = typeof(:)
+Colon() = (:)
 
 #@ base/essentials.jl:1211-1211
 inferencebarrier(@nospecialize(x)) = compilerbarrier(:type, x)
@@ -7461,6 +7457,9 @@ complex(::Type{Union{}}, slurp...) = throw(MethodError(complex, (Union{}, slurp.
 
 #@ base/complex.jl:256-256
 const h_imag = 0x32a7a07f3e7cd1f9 % UInt
+
+#@ base/complex.jl:257-257
+const hash_0_imag = hash(0, h_imag)
 
 #@ base/complex.jl:303-303
 _mulsub(a, b, c) = _mulsub(promote(a, b, c)...)
