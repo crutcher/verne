@@ -310,9 +310,10 @@ Errors aren't cached: a `MethodError` is thrown from the search, and its message
 
 Verne's cache, in `crates/verne/dispatch`:
 - **One tier, the leafcache's key in `call_cache`'s shape.** The key is the call's type, whose handle
-  identifies it because the store is interned, and the call's world. A cache is `SLOTS` (64) slots,
-  and the type's handle modulo `SLOTS` picks one, so a lookup is one comparison. A slot holds only an
-  answer that runs a method.
+  identifies it because the store is interned, and the call's world. A cache is `SLOTS` (1024) slots,
+  and the type's handle modulo `SLOTS` picks one, so a lookup is one comparison. A slot holds an
+  answer that runs a method, or that no method applies (#1175). An ambiguity and a search that gave up
+  aren't held.
 - **The world is exact.** An answer found in world `w` holds for `w`. Julia's entries carry a range,
   which a later layer could compute from the table's `min` and `max`, if worlds that change without a
   new method (a new global) make it worth it.
