@@ -35,7 +35,7 @@ ghost { use Rattle.eval.specs.Binding as bd };
 ghost { from Rattle.eval.types use binding-Noting as Noting };
 ghost { use Rattle.eval.specs.EvalIr as ei };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
-ghost { from Rattle.base.specs use int, unsupported };
+ghost { from Rattle.base.specs use int, nothing, unsupported };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.lower.specs.Lower as lw };
 ghost { from Rattle.eval.specs.EvalIr use core_name };
@@ -936,16 +936,64 @@ fn super_r<O: Told, F: Foreign>(sup: Option<Vec<u8>>, s: &RState<O, F>) -> Flow<
     }
 }
 
+/// A step's outcome as a flow (`rv.control_flow`, #975).
+fn flow_done(r: Stepped) -> Flow<Value>
+    ensures { result ≡ rv.control_flow r }
+{
+    match r {
+        Stepped::Done(Control::Next) => Flow::Val(Value::Nothing),
+        Stepped::Done(_) => Flow::Stop(Stop::Threw(Exception::Unsupported)),
+        Stepped::Fail(y) => Flow::Stop(Stop::Threw(y)),
+    }
+}
+
 /// The type `t` declared under the supertype `v`, by the machine's own step (`rv.own_r`, #975).
 fn declare_type_r<O: Told, F: Foreign>(t: &[u8], v: &Value, s: &mut RState<O, F>) -> Flow<Value>
     ensures { result ≡ (rv.own_r (ei.declare_type_v t.now v.now) s.old).0 }
     ensures state { s.new ≡ (rv.own_r (ei.declare_type_v t.now v.now) s.old).1 }
 {
-    match eval::eval_ir::declare_type_to(t, v, &mut s.process) {
-        Stepped::Done(Control::Next) => Flow::Val(Value::Nothing),
-        Stepped::Done(_) => Flow::Stop(Stop::Threw(Exception::Unsupported)),
-        Stepped::Fail(y) => Flow::Stop(Stop::Threw(y)),
+    flow_done(eval::eval_ir::declare_type_to(t, v, &mut s.process))
+}
+
+/// A declaration's outcome `r`, then `latestworld` (the rest of `rv.define_r`, #975).
+fn defined_r<O: Told, F: Foreign>(r: Stepped, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.then_r (rv.control_flow r, s.old) (λ u s1. (rv.value nothing, rv.at_newest s1))).0 }
+    ensures state { s.new ≡ (rv.then_r (rv.control_flow r, s.old) (λ u s1. (rv.value nothing, rv.at_newest s1))).1 }
+{
+    match flow_done(r) {
+        Flow::Val(_) => {
+            s.at = eval::store::newest(&s.process);
+            Flow::Val(Value::Nothing)
+        }
+        other => other,
     }
+}
+
+/// `x` declared a constant of the value `v` (#975).
+fn declare_const_r<O: Told, F: Foreign>(x: &[u8], v: Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_const_v x.now v) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_const_v x.now v) s.old).1 }
+{
+    let r = eval::eval_ir::declare_const_to(x, v, &mut s.process);
+    defined_r(r, s)
+}
+
+/// The global `x` given the type `t` (#975).
+fn declare_gtype_r<O: Told, F: Foreign>(x: &[u8], t: &Value, s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_global_v x.now t.now) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_global_v x.now t.now) s.old).1 }
+{
+    let r = eval::eval_ir::declare_global_to(x, t, &mut s.process);
+    defined_r(r, s)
+}
+
+/// `f` declared a function (#975).
+fn declare_function_r<O: Told, F: Foreign>(f: &[u8], s: &mut RState<O, F>) -> Flow<Value>
+    ensures { result ≡ (rv.define_r (ei.declare_m f.now) s.old).0 }
+    ensures state { s.new ≡ (rv.define_r (ei.declare_m f.now) s.old).1 }
+{
+    let r = eval::eval_ir::declare_function_to(f, &mut s.process);
+    defined_r(r, s)
 }
 
 /// Locals made undefined (`rv.undefine`).
@@ -1867,6 +1915,25 @@ pub fn reval<O: Told, F: Foreign>(host: &Host, f: u64, c: &RCtx, r: Res, s: &mut
         }
         Res::TypeDecl(t, sup) => match super_r(sup, s) {
             Flow::Val(v) => declare_type_r(&t, &v, s),
+            other => other,
+        },
+        Res::Latest => {
+            s.at = eval::store::newest(&s.process);
+            Flow::Val(Value::Nothing)
+        }
+        Res::Const(x) => match ssa_val(b"#const", &c.ssa) {
+            Some(w) => match declare_const_r(&x, w.clone(), s) {
+                Flow::Val(_) => Flow::Val(w),
+                other => other,
+            },
+            None => Flow::Stop(Stop::Threw(Exception::Unsupported)),
+        },
+        Res::Gtype(x) => match ssa_val(b"#gtype", &c.ssa) {
+            Some(w) => declare_gtype_r(&x, &w, s),
+            None => Flow::Stop(Stop::Threw(Exception::Unsupported)),
+        },
+        Res::FnDecl(f) => match declare_function_r(&f, s) {
+            Flow::Val(_) => flow_of(eval::eval_ir::read_global(s.at, &f, &s.process)),
             other => other,
         },
         _ => Flow::Stop(Stop::Threw(Exception::Unsupported)),
