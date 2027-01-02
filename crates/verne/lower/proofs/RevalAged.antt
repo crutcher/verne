@@ -33,6 +33,7 @@ use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.PointerCells as ptrs
 use Rattle.eval.specs.Construct as cs
 use Rattle.eval.specs.Params as pm
+use Rattle.eval.specs.Define as df
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.Process use Process, Defs, cur_count, find_at, assignable, module_assign, module_declare
 from Rattle.lexer.specs.Lex use same
@@ -48,7 +49,7 @@ from Rattle.eval.specs.Monad use MS
 from Rattle.eval.specs.Lemmas.Aged use aged, Ok
 from Rattle.eval.specs.Lemmas.AgedCalls use perform-ages, ok-choose, ok-named, ok-keyed
 from Rattle.eval.specs.Lemmas.AgedRun use module_assign-up, module_declare-up, store_typed-up, called_ok, aged-defs, apply_type_d-table,
-    where_op-table
+    where_op-table, const_fields-table
 use Rattle.lower.specs.Scopes as sc
 use Rattle.lower.specs.Lower as lw
 from Rattle.lower.crate.proofs.Reval use init-other
@@ -134,6 +135,10 @@ pub where-aged : (n : List ℕ) (vs : List Value) (t : rv.RState × S) → R t (
     (λ p. (rv.flow_of (pm.where_op n vs (defs_of p)).0, with_defs (pm.where_op n vs (defs_of p)).1 p)) t).1
 where-aged n vs t = defs-aged (λ p. rv.flow_of (pm.where_op n vs (defs_of p)).0) (λ p. (pm.where_op n vs (defs_of p)).1)
   (λ p. where_op-table n vs (defs_of p)) t
+
+pub mark-aged : (vs : List Value) (t : rv.RState × S) → R t (rv.mark_vals vs t).1
+mark-aged vs t = defs-aged (λ p. rv.flow_of (df.const_fields vs (defs_of p)).0) (λ p. (df.const_fields vs (defs_of p)).1)
+  (λ p. const_fields-table vs (defs_of p)) t
 
 -- Either way of a test.
 pub cond-aged : (t : rv.RState × S) (c : Bool) (x y : rv.Flow × (rv.RState × S)) → R t x.1 → R t y.1 → R t (cond c x y).1
@@ -330,15 +335,31 @@ read-call-aged go hg c f args t =
   cond-aged t (lw.has_kw (lw.classify args)) (rv.kw_r ca go c f (lw.classify args) (lw.kw_names args) t) (E (rv.callee_r c f t))
     (kw-aged go hg c f (lw.classify args) (lw.kw_names args) t) (HE (rv.callee_r c f t))
 
+-- A top-level assignment's declaration (#3538): Main's binding declared (`module_declare`), then the state at
+-- the newest version.
+pub declare_vals-aged : (vs : List Value) (t : rv.RState × S) → R t (rv.declare_vals vs t).1
+declare_vals-aged vs t =
+  elim (declare_args vs) as (λ o. declare_args vs ≡ o → R t (rv.declare_vals vs t).1) [
+    | some a ↦ λ e. r-path t (zoom rv.process_lens (λ p. (rv.value nothing, module_declare a.0 a.1 a.2 p)) t).1 (rv.declare_vals vs t).1 (grind (e))
+        (zoom-aged (λ p. (rv.value nothing, module_declare a.0 a.1 a.2 p)) (module_declare-up a.0 a.1 a.2) t)
+    | none ↦ λ e. r-eq t (rv.declare_vals vs t).1 (grind (e))
+  ] refl
+
+pub decl_vals-aged : (g : List ℕ) (vv : rv.Vals) (t : rv.RState × S) → R t (rv.decl_vals g (vv, t)).1
+decl_vals-aged g vv t = then-vals-aged (vv, t) _ (λ vs u.
+  cond-aged u (same g (bytes "#constfields")) (rv.mark_vals vs u) (rv.declare_vals vs u) (mark-aged vs u) (declare_vals-aged vs u))
+
 pub core-call-aged : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go
     → (c : rv.RCtx) (g : List ℕ) (args : List Res) (t : rv.RState × S) → R t (rv.core_call_r ca go c g args t).1
 core-call-aged go hg c g args t =
   let V = rv.values_r go c args t in
   let hv = values-aged go hg c args t in
   cond-aged t (lw.core_callable g)
-    (cond (lw.where_name g) (rv.where_vals g V) (rv.call_vals ca (lw.core_callee true g) V)) (rv.threw unsupported, t)
-    (cond-aged t (lw.where_name g) (rv.where_vals g V) (rv.call_vals ca (lw.core_callee true g) V)
-      (r-trans t V.1 _ hv (where_vals-aged g V.0 V.1)) (r-trans t V.1 _ hv (call_vals-aged (lw.core_callee true g) V.0 V.1)))
+    (cond (lw.where_name g) (rv.where_vals g V) (cond (rv.lowered_decl g) (rv.decl_vals g V) (rv.call_vals ca (lw.core_callee true g) V))) (rv.threw unsupported, t)
+    (cond-aged t (lw.where_name g) (rv.where_vals g V) (cond (rv.lowered_decl g) (rv.decl_vals g V) (rv.call_vals ca (lw.core_callee true g) V))
+      (r-trans t V.1 _ hv (where_vals-aged g V.0 V.1))
+      (cond-aged t (rv.lowered_decl g) (rv.decl_vals g V) (rv.call_vals ca (lw.core_callee true g) V)
+        (r-trans t V.1 _ hv (decl_vals-aged g V.0 V.1)) (r-trans t V.1 _ hv (call_vals-aged (lw.core_callee true g) V.0 V.1))))
     (r-refl t)
 
 pub vals-call-aged : (go : rv.RCtx → Res → rv.RState × S → rv.Flow × (rv.RState × S)) → Keeps go
@@ -397,16 +418,6 @@ global-aged x c t =
             (cond-aged t (same x (bytes "begin")) (rv.index_end_r ca (bytes "firstindex") tv c t) (rv.flow_of (read_global (rv.RState.at t.0) x (rv.RState.process t.0)), t)
               (index-end-aged (bytes "firstindex") tv c t) (r-refl t)))
     | none ↦ λ e. r-eq t (rv.global_r ca x c t).1 (grind (e))
-  ] refl
-
--- A top-level assignment's declaration (#3538): Main's binding declared (`module_declare`), then the state at
--- the newest version.
-pub declare_vals-aged : (vs : List Value) (t : rv.RState × S) → R t (rv.declare_vals vs t).1
-declare_vals-aged vs t =
-  elim (declare_args vs) as (λ o. declare_args vs ≡ o → R t (rv.declare_vals vs t).1) [
-    | some a ↦ λ e. r-path t (zoom rv.process_lens (λ p. (rv.value nothing, module_declare a.0 a.1 a.2 p)) t).1 (rv.declare_vals vs t).1 (grind (e))
-        (zoom-aged (λ p. (rv.value nothing, module_declare a.0 a.1 a.2 p)) (module_declare-up a.0 a.1 a.2) t)
-    | none ↦ λ e. r-eq t (rv.declare_vals vs t).1 (grind (e))
   ] refl
 
 pub declare-aged : (x : List ℕ) (c : rv.RCtx) (t : rv.RState × S) → R t (rv.declare_r ca x c t).1

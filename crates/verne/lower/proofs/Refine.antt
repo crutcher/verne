@@ -54,6 +54,7 @@ use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.PointerCells as ptrs
 use Rattle.eval.specs.Params as pm
+use Rattle.eval.specs.Define as df
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes-same
 use Rattle.eval.specs.Construct as ctor
 from Rattle.ir.specs.Linear use l_unreachable, l_literal
@@ -6166,9 +6167,9 @@ abbrev pub SuppCall : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Ty
 SuppCall P c (sc.global fname ∷ args) = SuppArgs P c args
 SuppCall P c (sc.slot k ∷ args) = (k < lw.Ctx.slots c) × (k < lw.top) × SuppArgs P c args
 -- `new` (#1700): `reval` has no instances of a program's types. A global's declaration (#2525) or a struct's
--- marks (#3211): `reval` has no declared globals or structs, and eval runs them by their callee.
+-- marks (#3211), which lowering calls, run by their callee in both (#975); `declare_const`, which a program calls (#2877), isn't covered.
 SuppCall P c (sc.r_core g ∷ args) = cond (same g (bytes "#new")) ⊥ (cond (same g (bytes "_apply_iterate")) ⊥
-  (cond (is_decl_name g) ⊥ (Each (P c) args)))
+  (cond (same g (bytes "declare_const")) ⊥ (Each (P c) args)))
 -- A call of a global of Base (#2351, `top_call`), but for `rethrow`, which the machine runs itself and no program is lowered to.
 SuppCall P c (sc.r_top g ∷ args) = cond (same g (bytes "rethrow")) ⊥ (Each (P c) args)
 -- A foreign call (#2083) is the environment's (#2473): `reval` has none, and eval refuses it by its name.
@@ -6465,6 +6466,101 @@ read-any n c rc o callee args reads il ih sup =
           (mcall-sim n n c rc o callee (lw.pos_of (lw.classify args)) reads (each-map (Supp n c) NS up (lw.pos_of (lw.classify args)) s1))
   ] refl
 
+-- `Core.declare_global` on `vs`, run on a process (#3538), as the machine's `declare_global_m`.
+abbrev pub decl_p : List Value → Process → Outcome × Process
+decl_p vs p = elim (declare_args vs) [
+  | some a ↦ (ok nothing, pr.module_declare a.0 a.1 a.2 p)
+  | none ↦ cond (base_declare vs p) (ok nothing, p) (thrown (refused 1503), p)
+]
+
+pub decl-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Heard)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "declare_global") ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (process_in m))
+decl-walks lin xs ys t ops vs i m is st =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (global core (bytes "declare_global") ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global core (bytes "declare_global") ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let g = bytes "declare_global" in
+  let cc : (callee_m (embed (renumber lin)) (global core g) ≡ pure g)
+      × (is_kwcall (global core g) ≡ false) × (is_apply_type (global core g) ≡ false) × (is_where_op (global core g) ≡ false)
+      × (is_declare_op (global core g) ≡ true) = (refl, refl, refl, refl, refl) in
+  elim (declare_args vs) as (λ o. declare_args vs ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (process_in m))) [
+    | some a ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
+    | none ↦ λ e.
+        elim (base_declare vs (process_in m)) as (λ q. base_declare vs (process_in m) ≡ q
+            → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (process_in m))) [
+          | true ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
+          | false ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
+        ] refl
+  ] refl
+
+pub decl-vals-p : (vs : List Value) (s : RS)
+    → rv.declare_vals vs s ≡ (rv.flow_of (decl_p vs (rv.RState.process s.0)).0, rv.with_process (decl_p vs (rv.RState.process s.0)).1 s)
+decl-vals-p vs s =
+  elim (declare_args vs) as (λ o. declare_args vs ≡ o
+      → rv.declare_vals vs s ≡ (rv.flow_of (decl_p vs (rv.RState.process s.0)).0, rv.with_process (decl_p vs (rv.RState.process s.0)).1 s)) [
+    | some a ↦ λ e. grind (e)
+    | none ↦ λ e.
+        elim (base_declare vs (rv.RState.process s.0)) as (λ q. base_declare vs (rv.RState.process s.0) ≡ q
+            → rv.declare_vals vs s ≡ (rv.flow_of (decl_p vs (rv.RState.process s.0)).0, rv.with_process (decl_p vs (rv.RState.process s.0)).1 s)) [
+          | true ↦ λ e2. grind (e, e2)
+          | false ↦ λ e2. grind (e, e2)
+        ] refl
+  ] refl
+
+-- The call statement, simulated: `declare_vals`' flow and state.
+pub decl-step : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value)
+    (m : Heard) (s : RS)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "declare_global") ∷ ops)) ∷ ys) → ordered lin ≡ true
+    → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (frame_in m))
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.then_vals (rv.value vs, s) (λ vs1 s1. rv.declare_vals vs1 s1)).0
+        (rv.then_vals (rv.value vs, s) (λ vs1 s1. rv.declare_vals vs1 s1)).1
+decl-step lin lp xs ys t ops vs m s is h st agree room =
+  let ps = proc-sim lin lp xs ys t (l_call (l_global core (bytes "declare_global") ∷ ops)) (decl_p vs) m s is h agree room
+    (decl-walks lin xs ys t ops vs (count xs + 1 - 1) m is st) in
+  let dv = decl-vals-p vs s in
+  subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym dv) ps
+
+-- `Core.#constfields(T, k…)` on `vs`, run on a process (#3211), as `eval_ir`'s `constfields_m`.
+abbrev pub mark_p : List Value → Process → Outcome × Process
+mark_p vs p = ((df.const_fields vs (sto.defs_of p)).0, sto.with_defs (df.const_fields vs (sto.defs_of p)).1 p)
+
+mark-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Heard)
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "#constfields") ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (mark_p vs (process_in m))
+mark-walks lin xs ys t ops vs i m is st =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (global core (bytes "#constfields") ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global core (bytes "#constfields") ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let g = bytes "#constfields" in
+  let cc : (callee_m (embed (renumber lin)) (global core g) ≡ pure g)
+      × (is_kwcall (global core g) ≡ false) × (is_apply_type (global core g) ≡ false) × (is_where_op (global core g) ≡ false)
+      × (is_declare_op (global core g) ≡ true) = (refl, refl, refl, refl, refl) in
+  elim (mark_p vs (process_in m)).0 as (λ o. (mark_p vs (process_in m)).0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m
+      ≡ elim o [
+          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (mark_p vs (process_in m)).1 m))
+          | thrown y ↦ ended (finished (thrown y)) (with_process (mark_p vs (process_in m)).1 m)
+        ]) [
+    | ok v ↦ λ o. grind (found, quiet m, args, o, cc.0, cc.1, cc.2, cc.3, cc.4)
+    | thrown y ↦ λ o. grind (found, quiet m, args, o, cc.0, cc.1, cc.2, cc.3, cc.4)
+  ] refl
+
+-- A declaration that lowering calls beside a definition (#975), by its name: its code does what `decl_vals` of
+-- `values_r` does.
+pub vdecl-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g : List ℕ) (args : List Res) → rv.lowered_decl g ≡ true → Each (NodeSim n f c rc) args
+    → Simulates c rc (vcall (lw.cmp n) c core g args) (λ s. rv.decl_vals g (rv.values_r (rv.reval ca f) rc args s))
+vdecl-sim n f c rc g args e each =
+  let P = λ (h : List ℕ). Simulates c rc (vcall (lw.cmp n) c core h args) (λ s. rv.decl_vals h (rv.values_r (rv.reval ca f) rc args s)) in
+  let marks : P (bytes "#constfields") = vcall-by n f c rc core (bytes "#constfields") args (rv.decl_vals (bytes "#constfields")) (λ x s nv. RM.then-vals-stop x s _ nv)
+    (λ lin lp xs ys t ops vs m s is h st agree room. proc-sim lin lp xs ys t (l_call (l_global core (bytes "#constfields") ∷ ops)) (mark_p vs) m s is h agree room
+      (mark-walks lin xs ys t ops vs (count xs + 1 - 1) m is st)) each in
+  let declares : P (bytes "declare_global") = vcall-by n f c rc core (bytes "declare_global") args (rv.decl_vals (bytes "declare_global")) (λ x s nv. RM.then-vals-stop x s _ nv)
+    (λ lin lp xs ys t ops vs m s is h st agree room. decl-step lin lp xs ys t ops vs m s is h st agree room) each in
+  elim (same g (bytes "#constfields")) as (λ q. same g (bytes "#constfields") ≡ q → P g) [
+    | true ↦ λ q. subst P (sym (same_bytes-same g (bytes "#constfields") q)) marks
+    | false ↦ λ q. subst P (sym (same_bytes-same g (bytes "declare_global") (grind (e, q)))) declares
+  ] refl
+
 -- A callable global of Core's name at top level, its intrinsic's path or itself (#1648), is callable: the path
 -- starts `C`, neither `kwcall` nor `apply_type`, and the name is neither `TypeVar` nor `UnionAll`.
 pub core-callee-callable : (g : List ℕ) → lw.core_callable g ≡ true → lw.where_name g ≡ false → same g (bytes "_apply_iterate") ≡ false
@@ -6483,10 +6579,18 @@ where-callee g ew =
     | false ↦ λ et. grind (same_bytes-same g (bytes "UnionAll") (grind (ew, et)))
   ] refl
 
+-- Nor is a declaration that lowering calls (#975).
+pub decl-callee : (g : List ℕ) → rv.lowered_decl g ≡ true → lw.core_callee true g ≡ g
+decl-callee g el =
+  elim (same g (bytes "#constfields")) as (λ q. same g (bytes "#constfields") ≡ q → lw.core_callee true g ≡ g) [
+    | true ↦ λ et. grind (same_bytes-same g (bytes "#constfields") et)
+    | false ↦ λ et. grind (same_bytes-same g (bytes "declare_global") (grind (el, et)))
+  ] refl
+
 -- `Core.g(args…)` (#1235): a builtin's call on the values, when `g` is callable, at top level an intrinsic by
 -- its path (#1648); else `Unsupported` on both sides.
 pub core-call-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g : List ℕ) (args : List Res) → InLoop c rc → IH n
-    → cond (same g (bytes "#new")) ⊥ (cond (same g (bytes "_apply_iterate")) ⊥ (cond (is_decl_name g) ⊥ (Each (Supp n c) args)))
+    → cond (same g (bytes "#new")) ⊥ (cond (same g (bytes "_apply_iterate")) ⊥ (cond (same g (bytes "declare_const")) ⊥ (Each (Supp n c) args)))
     → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r ca (rv.reval ca n) rc g args)
 core-call-any n c rc g args il ih sup0 =
   elim (same g (bytes "#new")) as (λ w. same g (bytes "#new") ≡ w → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r ca (rv.reval ca n) rc g args)) [
@@ -6497,10 +6601,10 @@ core-call-any n c rc g args il ih sup0 =
     | true ↦ λ ea. absurd (cond-true (same g (bytes "_apply_iterate")) ea sup1)
     | false ↦ λ ea.
       let sup2 = cond-false (same g (bytes "_apply_iterate")) ea sup1 in
-      elim (is_decl_name g) as (λ w. is_decl_name g ≡ w → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r ca (rv.reval ca n) rc g args)) [
-    | true ↦ λ ed. absurd (cond-true (is_decl_name g) ed sup2)
+      elim (same g (bytes "declare_const")) as (λ w. same g (bytes "declare_const") ≡ w → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r ca (rv.reval ca n) rc g args)) [
+    | true ↦ λ ed. absurd (cond-true (same g (bytes "declare_const")) ed sup2)
     | false ↦ λ ed.
-      let sup : Each (Supp n c) args = cond-false (is_decl_name g) ed sup2 in
+      let sup : Each (Supp n c) args = cond-false (same g (bytes "declare_const")) ed sup2 in
       elim (lw.core_callable g) as (λ q. lw.core_callable g ≡ q → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r ca (rv.reval ca n) rc g args)) [
         | false ↦ λ e. unsup-eq c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r ca (rv.reval ca n) rc g args) (λ b. grind (en0, ea, e)) (λ s. grind (e))
         | true ↦ λ e.
@@ -6511,11 +6615,19 @@ core-call-any n c rc g args il ih sup0 =
                 (λ b. grind (en0, ea, e, il.1, where-callee g ew)) (λ s. grind (e, ew))
                 (vwhere-sim n n c rc g args e ew (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
             | false ↦ λ ew.
-              sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core (lw.core_callee true g) args)
-                (rv.core_call_r ca (rv.reval ca n) rc g args) (λ s. rv.call_vals ca (lw.core_callee true g) (rv.values_r (rv.reval ca n) rc args s))
-                (λ b. grind (en0, ea, e, il.1)) (λ s. grind (e, ew))
-                (vcall-sim n n c rc core (lw.core_callee true g) args (core-callee-callable g e ew ea ed) (λ os. refl)
-                  (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
+              elim (rv.lowered_decl g) as (λ q. rv.lowered_decl g ≡ q → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r ca (rv.reval ca n) rc g args)) [
+                | true ↦ λ el.
+                  sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core g args)
+                    (rv.core_call_r ca (rv.reval ca n) rc g args) (λ s. rv.decl_vals g (rv.values_r (rv.reval ca n) rc args s))
+                    (λ b. grind (en0, ea, e, il.1, decl-callee g el)) (λ s. grind (e, ew, el))
+                    (vdecl-sim n n c rc g args el (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
+                | false ↦ λ el.
+                  sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core (lw.core_callee true g) args)
+                    (rv.core_call_r ca (rv.reval ca n) rc g args) (λ s. rv.call_vals ca (lw.core_callee true g) (rv.values_r (rv.reval ca n) rc args s))
+                    (λ b. grind (en0, ea, e, il.1)) (λ s. grind (e, ew, el))
+                    (vcall-sim n n c rc core (lw.core_callee true g) args (core-callee-callable g e ew ea (grind (ed, el))) (λ os. refl)
+                      (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
+              ] refl
           ] refl
       ] refl
     ] refl
@@ -6889,61 +7001,6 @@ latest-sim c rc = λ b.
     let core : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.at_newest s) =
       (1, m2, wk, λ m3 kept. refl, agree2, λ i lt. grind, grind, grind) in
     grind (core, j2))
-
--- `Core.declare_global` on `vs`, run on a process (#3538), as the machine's `declare_global_m`.
-abbrev pub decl_p : List Value → Process → Outcome × Process
-decl_p vs p = elim (declare_args vs) [
-  | some a ↦ (ok nothing, pr.module_declare a.0 a.1 a.2 p)
-  | none ↦ cond (base_declare vs p) (ok nothing, p) (thrown (refused 1503), p)
-]
-
-pub decl-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Heard)
-    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "declare_global") ∷ ops)) ∷ ys) → AllStable lin ops vs i m
-    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (process_in m))
-decl-walks lin xs ys t ops vs i m is st =
-  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (global core (bytes "declare_global") ∷ operands (tables lin).0 ops))) =
-    grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global core (bytes "declare_global") ∷ ops))) in
-  let args = reads-all lin ops vs i m st in
-  let g = bytes "declare_global" in
-  let cc : (callee_m (embed (renumber lin)) (global core g) ≡ pure g)
-      × (is_kwcall (global core g) ≡ false) × (is_apply_type (global core g) ≡ false) × (is_where_op (global core g) ≡ false)
-      × (is_declare_op (global core g) ≡ true) = (refl, refl, refl, refl, refl) in
-  elim (declare_args vs) as (λ o. declare_args vs ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (process_in m))) [
-    | some a ↦ λ e. grind (found, args, e, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
-    | none ↦ λ e.
-        elim (base_declare vs (process_in m)) as (λ q. base_declare vs (process_in m) ≡ q
-            → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (decl_p vs (process_in m))) [
-          | true ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
-          | false ↦ λ e2. grind (found, args, e, e2, cc.0, cc.1, cc.2, cc.3, cc.4, quiet m)
-        ] refl
-  ] refl
-
-pub decl-vals-p : (vs : List Value) (s : RS)
-    → rv.declare_vals vs s ≡ (rv.flow_of (decl_p vs (rv.RState.process s.0)).0, rv.with_process (decl_p vs (rv.RState.process s.0)).1 s)
-decl-vals-p vs s =
-  elim (declare_args vs) as (λ o. declare_args vs ≡ o
-      → rv.declare_vals vs s ≡ (rv.flow_of (decl_p vs (rv.RState.process s.0)).0, rv.with_process (decl_p vs (rv.RState.process s.0)).1 s)) [
-    | some a ↦ λ e. grind (e)
-    | none ↦ λ e.
-        elim (base_declare vs (rv.RState.process s.0)) as (λ q. base_declare vs (rv.RState.process s.0) ≡ q
-            → rv.declare_vals vs s ≡ (rv.flow_of (decl_p vs (rv.RState.process s.0)).0, rv.with_process (decl_p vs (rv.RState.process s.0)).1 s)) [
-          | true ↦ λ e2. grind (e, e2)
-          | false ↦ λ e2. grind (e, e2)
-        ] refl
-  ] refl
-
--- The call statement, simulated: `declare_vals`' flow and state.
-pub decl-step : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (ops : List LOperand) (vs : List Value)
-    (m : Heard) (s : RS)
-    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core (bytes "declare_global") ∷ ops)) ∷ ys) → ordered lin ≡ true
-    → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (frame_in m))
-    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.then_vals (rv.value vs, s) (λ vs1 s1. rv.declare_vals vs1 s1)).0
-        (rv.then_vals (rv.value vs, s) (λ vs1 s1. rv.declare_vals vs1 s1)).1
-decl-step lin lp xs ys t ops vs m s is h st agree room =
-  let ps = proc-sim lin lp xs ys t (l_call (l_global core (bytes "declare_global") ∷ ops)) (decl_p vs) m s is h agree room
-    (decl-walks lin xs ys t ops vs (count xs + 1 - 1) m is st) in
-  let dv = decl-vals-p vs s in
-  subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym dv) ps
 
 abbrev pub decl_res : List ℕ → List Res
 decl_res x = sc.global (bytes "Main") ∷ sc.r_quoted x ∷ sc.r_lit (l_bool true) ∷ []
