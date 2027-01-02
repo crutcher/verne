@@ -7,6 +7,9 @@
 --   `own-locks-nothing` It doesn't decide whether the other may go, and the other doesn't decide whether it may.
 --   `own-unseen`        The other task and all that they share are as they were.
 --   `own-first`         Whatever some order reaches, an order that takes own turns first reaches too, in as many turns.
+--   `free-first`        The same for any kind of turns that do the same wherever what they look at is equal, and change nothing that is
+--                        shared (`Kind`), if the other turns leave what they look at as it was. `own-first` is the kind that looks at nothing.
+--   `watched`           Whether the other turns do leave it, in every order, is seen in the orders that take the kind first.
 --   `fields-swap`       Two turns that read or write a field (Core's `getfield`, `setfield!`) change places if the objects are
 --                        two or both read, and neither decides whether the other may go.
 -- A `Gate` says whether a task may take its next turn: a lock, a channel, a wait for the other's end. `own-first` asks that no
@@ -33,8 +36,8 @@
 --                                                                      `getfield` in that method's body is the cell's turn
 --   A task's last turn        `return`              `wait(t)`             the other may go only after it; main's ends the program
 --   Running out of fuel       any statement         `print(1)`            the program stops, before the other's turn or after it
--- A call of a method whose types are made writes nothing, so it should change places with all but a definition. That isn't proved here.
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
+-- The start of a call whose types are made writes nothing, and the read of a global neither: `AskTurn.antt` lets them go first too.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from native.Bool use eqb
 from native.List use get_or, get_elem?, length, set, take
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -61,9 +64,10 @@ use Rattle.eval.specs.Reflect as rf
 from Rattle.eval.specs.Store use with_heap, heap_of, defs_of, seals_of, with_defs
 from Rattle.eval.specs.Binding use tell_all
 from Rattle.eval.specs.EvalIr use
-    Answers, Machine, Frame, TraceEntry, Suspended, Pending, State, Result, Moved, going, stopped,
+    cost, waiting, pend, weight, Answers, Machine, Frame, TraceEntry, Suspended, Pending, State, Result, Moved, going, stopped,
     move, turn, moved, finished, returned_to, Dest, to_ssa, to_place, told_m, failure, SControl, plain, next, jump, returned, s_step, s_call_with, s_builtin, frame_at, program_decl, invoke_settled, with_process, ready, code_at, stmt_at, read, static_at
 from Rattle.eval.specs.Lemmas.FrameRun use local_dest
+from Rattle.eval.specs.Lemmas.Machine use turn-weight, weight-pos
 
 -- ---- Two tasks, one process
 
@@ -140,11 +144,10 @@ held-read ci fr fl q (i.global i.base n) v e = absurd (cc e)
 held-read ci fr fl q (i.global (i.user k) n) v e = absurd (cc e)
 
 -- An action that leaves the process, whatever it is, tells no binding anything.
-told-own : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (a : A) (fr to : Frame) (fl gl : List TraceEntry)
-    → ((q : Process) → k (mach fr fl q) ≡ (done a, mach to gl q))
-    → (p : Process) (s : S) → told_m fa k (mach fr fl p, s) ≡ (done a, (mach to gl p, s))
+pub told-own : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (a : A) (fr to : Frame) (fl gl : List TraceEntry) (p : Process) (s : S)
+    → k (mach fr fl (quiet_p p)) ≡ (done a, mach to gl (quiet_p p)) → told_m fa k (mach fr fl p, s) ≡ (done a, (mach to gl p, s))
 unfolding told_m failure tell_all
-told-own fa k a fr to fl gl h p s = rw (h (quiet_p p)) (rw (append-nil (Process.trace p)) refl)
+told-own fa k a fr to fl gl p s h = rw h (rw (append-nil (Process.trace p)) refl)
 
 -- A control that goes on in the task: to a statement of the same code, or into a caller that takes the value in its frame.
 abbrev pub stays : List Suspended → SControl → Bool
@@ -227,6 +230,19 @@ abbrev pub one : {S : Type 0} → Answers S → ℕ → Task → Process × S �
 one fa lim t w = ((left t (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0).0,
   ((left t (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0).1, (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).1))
 
+-- A bound on the turns that a task takes still, which every turn makes smaller: the `weight` of its state.
+pub turns_left : ℕ → Left → ℕ
+turns_left lim (running t) = cost (Task.fuel t) (lim - length (Task.callers t)) + waiting lim 0 (Task.callers t) + pend (Task.pending t)
+turns_left lim (ended r fr fl) = 0
+
+pub one-less : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (w : Process × S) → turns_left lim (one fa lim t w).0 < turns_left lim (running t)
+unfolding turns_left weight
+one-less fa lim t w = by_end (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0 refl
+  where
+    by_end : (m : Moved) → (turn fa lim (Task.own t) (Task.bodies t) (wake t w.0) w.1).0 ≡ m → turns_left lim (left t m).0 < turns_left lim (running t)
+    by_end (going st) e = turn-weight fa lim (Task.own t) (Task.bodies t) (wake t w.0) st w.1 e
+    by_end (stopped r m) e = weight-pos lim (wake t w.0)
+
 abbrev pub own_x : Code → Frame → List Suspended → XStmt → Bool
 own_x ci fr cs (julia st) = own_stmt ci fr cs st
 
@@ -247,7 +263,7 @@ own t = elim (Task.pending t) [
 abbrev pub Alike : Task → Type 1
 Alike t = (u : Task) × ((S : Type 0) (fa : Answers S) (lim : ℕ) (w : Process × S) → one fa lim t w ≡ (running u, w))
 
-turn-told : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (f : ℕ) (c : Code) (st : XStmt) (sc : SControl) (to : Frame) (gl : List TraceEntry) (p q : Process) (s : S)
+pub turn-told : {S : Type 0} (fa : Answers S) (lim : ℕ) (t : Task) (f : ℕ) (c : Code) (st : XStmt) (sc : SControl) (to : Frame) (gl : List TraceEntry) (p q : Process) (s : S)
     → Task.pending t ≡ none → Task.fuel t ≡ suc f → code_at (Task.own t) (Task.bodies t) (Task.code t) ≡ some c → stmt_at c (Task.pc t) ≡ some st
     → told_m fa (s_step (Task.bodies t) c (Task.pc t) st) (mach (Task.frame t) (Task.flight t) p, s) ≡ (done sc, (mach to gl q, s))
     → turn fa lim (Task.own t) (Task.bodies t) (wake t p) s ≡ (moved lim (Task.own t) (Task.bodies t) (Task.code t) (Task.pc t) f (Task.callers t) sc (mach to gl q), s)
@@ -260,7 +276,7 @@ own-at t f c (julia st) ep ef ec es e =
   let a = own-step (Task.bodies t) c (Task.pc t) st (Task.frame t) (Task.flight t) (Task.callers t) e in
   let u = own-moved t (Task.own t) (Task.bodies t) (Task.code t) (Task.pc t) f (Task.callers t) a.0 a.1 a.2 a.3 in
   (u.0, λ S fa lim w. rw (turn-told fa lim t f c (julia st) a.0 a.1 a.2 w.0 w.0 w.1 ep ef ec es
-      (told-own fa (s_step (Task.bodies t) c (Task.pc t) (julia st)) a.0 (Task.frame t) a.1 (Task.flight t) a.2 a.4 w.0 w.1), u.1 lim w.0) refl)
+      (told-own fa (s_step (Task.bodies t) c (Task.pc t) (julia st)) a.0 (Task.frame t) a.1 (Task.flight t) a.2 w.0 w.1 (a.4 (quiet_p w.0))), u.1 lim w.0) refl)
 
 pub own-turn : (t : Task) → own t ≡ true → Alike t
 own-turn t e = pend (Task.pending t) refl e
@@ -536,151 +552,340 @@ mod _ {S : Type 0} (fa : Answers S) (lim : ℕ) (gate : Gate S) where
   go true x = take_left x.0 x.1 x.2
   go false x = flip (take_left x.1 x.0 x.2)
 
-  abbrev pub own_left : Left → Bool
-  own_left (running t) = own t
-  own_left (ended r fr fl) = false
-
-  abbrev pub owns : Bool → Two S → Bool
-  owns true x = own_left x.0
-  owns false x = own_left x.1
-
-  -- An own turn among the two: the task goes on, and the rest is as it was.
-  own-go : Unlocked gate → (t : Task) → own t ≡ true → (u : Task) × ((b : Left) (w : Process × S) → go true (running t, b, w) ≡ (running u, b, w))
-  own-go un t e =
-    let h = own-turn t e in
-    (h.0, λ b w. ap (λ g. cond g ((one fa lim t w).0, b, (one fa lim t w).1) (running t, b, w)) (un t (over b) w e)
-      ∙ ap {A = Left × (Process × S)} {B = Two S} (λ r. (r.0, b, r.1)) (h.1 S fa lim w))
-
-  -- A turn beside a running task looks at no more than that it runs, and leaves it alone.
-  beside : (b : Left) (t u : Task) (w : Process × S) → take_left b (running u) w ≡ ((take_left b (running t) w).0, running u, (take_left b (running t) w).2)
-  beside (running r) t u w = pick (gate r none w)
-    where
-      pick : (g : Bool) → ◌≡◌ {A = Two S} (cond g ((one fa lim r w).0, running u, (one fa lim r w).1) (running r, running u, w))
-        ((cond {A = Two S} g ((one fa lim r w).0, running t, (one fa lim r w).1) (running r, running t, w)).0, running u,
-          (cond {A = Two S} g ((one fa lim r w).0, running t, (one fa lim r w).1) (running r, running t, w)).2)
-      pick true = refl
-      pick false = refl
-  beside (ended r fr fl) t u w = refl
-
-  swap-true : Unlocked gate → (a b : Left) (w : Process × S) → own_left a ≡ true → go true (go false (a, b, w)) ≡ go false (go true (a, b, w))
-  swap-true un (running t) b w e =
-    let h = own-go un t e in
-    let r : Two S = take_left b (running t) w in
-    ap (λ y. go true (flip y)) (beside b t t w) ∙ h.1 r.0 r.2 ∙ sym (ap (λ y. go false y) (h.1 b w) ∙ ap (λ y. flip y) (beside b t h.0 w))
-  swap-true un (ended r fr fl) b w e = absurd (cc e)
-
-  -- An own turn and any turn of the other task change places.
-  pub own-swap : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true → go c (go (not c) x) ≡ go (not c) (go c x)
-  own-swap un true x e = swap-true un x.0 x.1 x.2 e
-  own-swap un false x e = ap (λ y. flip y) (swap-true un x.1 x.0 x.2 e)
-
   abbrev pub task_of : Bool → Two S → Left
   task_of true x = x.0
   task_of false x = x.1
 
-  -- It is seen by nobody: what the tasks share and the other task are as they were.
-  pub own-unseen : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true → ((go c x).2 ≡ x.2) × (task_of (not c) (go c x) ≡ task_of (not c) x)
-  own-unseen un true (running t, b, w) e = let h = (own-go un t e).1 b w in (ap (λ y. y.2) h, ap (λ y. y.1) h)
-  own-unseen un false (b, running t, w) e = let h = (own-go un t e).1 b w in (ap (λ y. y.2) h, ap (λ y. y.1) h)
-  own-unseen un true (ended r fr fl, b, w) e = absurd (cc e)
-  own-unseen un false (b, ended r fr fl, w) e = absurd (cc e)
+  -- ---- Kinds of turns that go first
 
-  other-kept : (a b : Left) (w : Process × S) → own_left a ≡ true → (take_left b a w).1 ≡ a
-  other-kept (running t) b w e = ap (λ y. y.1) (beside b t t w)
-  other-kept (ended r fr fl) b w e = absurd (cc e)
+  -- What is asked of a task's turn at the process `p`, if it is to change places with any turn that leaves the process the
+  -- `Same` in what it looks at: it may be taken, it leaves the task `u` and nothing else, from every process that is the same
+  -- to it; and no gate of the other task sees the task differ.
+  abbrev pub Goes : (Process → Process → Type 0) → Left → Process → Type 0
+  Goes Same a p = (u : Left)
+    × ((b : Left) (q : Process) (s : S) → Same p q → (may true (a, b, (q, s)) ≡ true) × (go true (a, b, (q, s)) ≡ (u, b, (q, s))))
+    × ((r : Task) (w : Process × S) → gate r (over u) w ≡ gate r (over a) w)
 
-  locks : Unlocked gate → (a b : Left) (w : Process × S) → own_left a ≡ true
-      → (may true (a, b, w) ≡ true) × (may true (go false (a, b, w)) ≡ true) × (owns true (go false (a, b, w)) ≡ true) × (may false (go true (a, b, w)) ≡ may false (a, b, w))
-  locks un (running t) b w e =
-    let k = other-kept (running t) b w e in
-    (un t (over b) w e, rw k (un t (over (take_left b (running t) w).0) (take_left b (running t) w).2 e), rw k e, ap (λ y. may false y) ((own-go un t e).1 b w))
-  locks un (ended r fr fl) b w e = absurd (cc e)
+  -- A kind of turns: what they look at, and a test for them that says the same of processes that are the same.
+  pub record Kind (free : Left → Process → Bool) : Type 1 where
+    pub Same : Process → Process → Type 0
+    pub same : (p : Process) → Same p p
+    pub kept : (a : Left) (p q : Process) → Same p q → free a p ≡ true → free a q ≡ true
+    pub goes : (a : Left) (p : Process) → free a p ≡ true → Goes Same a p
 
-  -- Neither locks the other out. The own turn may be taken, before the other's turn and after it, and it is still an own
-  -- turn then. The other's turn may be taken after the own turn if and only if it may be taken before it.
-  pub own-locks-nothing : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true
-      → (may c x ≡ true) × (may c (go (not c) x) ≡ true) × (owns c (go (not c) x) ≡ true) × (may (not c) (go c x) ≡ may (not c) x)
-  own-locks-nothing un true x e = locks un x.0 x.1 x.2 e
-  own-locks-nothing un false x e = locks un x.1 x.0 x.2 e
+  mod _ (free : Left → Process → Bool) where
 
-  -- ---- Every order, with own turns first
+    -- Task `c`'s next turn is of the kind.
+    abbrev pub frees : Bool → Two S → Bool
+    frees c x = free (task_of c x) x.2.0
+
+    -- Whose turn an order that puts such turns first takes: the first task with one, and if neither has one, any.
+    abbrev pub lead : Bool → Two S → Bool
+    lead true x = frees true x || not (frees false x)
+    lead false x = not (frees true x)
+
+    abbrev pub First : Two S → List Bool → Type 0
+    First x [] = Unit {0}
+    First x (c ∷ s) = (lead c x ≡ true) × First (go c x) s
+
+    -- No task has such a turn left: both have ended, or wait, or the next turns are of another kind.
+    abbrev pub Still : Two S → Type 0
+    Still x = (frees true x ≡ false) × (frees false x ≡ false)
 
   abbrev pub run : List Bool → Two S → Two S
   run [] x = x
   run (c ∷ s) x = run s (go c x)
 
-  -- Whose turn an order that puts own turns first takes: the first task with an own turn, and if neither has one, any.
-  abbrev pub lead : Bool → Two S → Bool
-  lead true x = own_left x.0 || not (own_left x.1)
-  lead false x = not (own_left x.0)
+  mod _ (free : Left → Process → Bool) where
 
-  abbrev pub OwnFirst : Two S → List Bool → Type 0
-  OwnFirst x [] = Unit {0}
-  OwnFirst x (c ∷ s) = (lead c x ≡ true) × OwnFirst (go c x) s
+    -- An order with such turns first reaches the same end as `s`, in as many turns.
+    abbrev pub Sorted : Two S → List Bool → Type 0
+    Sorted x s = (s1 : List Bool) × First free x s1 × (run s1 x ≡ run s x) × (length s1 ≡ length s)
 
-  -- An order in which task `c` has an own turn now and goes at some time reaches the same end when it goes now. One in which it never goes leaves it that turn.
-  Moves : Bool → Two S → List Bool → Type 0
-  Moves c x s = ((s1 : List Bool) × (run (c ∷ s1) x ≡ run s x) × (length s ≡ suc (length s1))) ⊎ (owns c (run s x) ≡ true)
+  -- A turn beside a task that changes without a gate's seeing it does what it did, and leaves the task alone.
+  beside : (b a u : Left) (w : Process × S) → ((r : Task) (v : Process × S) → gate r (over u) v ≡ gate r (over a) v)
+      → (take_left b u w ≡ ((take_left b a w).0, u, (take_left b a w).2)) × (may_left b (over u) w ≡ may_left b (over a) w)
+  beside (running r) a u w g = (ap (λ c. cond {A = Two S} c ((one fa lim r w).0, u, (one fa lim r w).1) (running r, u, w)) (g r w) ∙ pick (gate r (over a) w), g r w)
+    where
+      pick : (c : Bool) → ◌≡◌ {A = Two S} (cond c ((one fa lim r w).0, u, (one fa lim r w).1) (running r, u, w))
+        ((cond {A = Two S} c ((one fa lim r w).0, a, (one fa lim r w).1) (running r, a, w)).0, u,
+          (cond {A = Two S} c ((one fa lim r w).0, a, (one fa lim r w).1) (running r, a, w)).2)
+      pick true = refl
+      pick false = refl
+  beside (ended r fr fl) a u w g = (refl, refl)
 
-  pass : Unlocked gate → (c : Bool) (x : Two S) (s : List Bool) → owns c x ≡ true → Moves c (go (not c) x) s → Moves c x (not c ∷ s)
-  unfolding Moves
-  pass un c x s e (inl m) = inl (not c ∷ m.0, ap (λ y. run m.0 y) (sym (own-swap un c x e)) ∙ m.1, ap (λ n. suc n) m.2)
-  pass un c x s e (inr o) = inr o
+  mod _ (free : Left → Process → Bool) (k : Kind free) where
 
-  move-up : Unlocked gate → (c : Bool) (x : Two S) (s : List Bool) → owns c x ≡ true → Moves c x s
-  unfolding Moves
-  move-up un c x [] e = inr e
-  move-up un true x (true ∷ s) e = inl (s, refl, refl)
-  move-up un false x (false ∷ s) e = inl (s, refl, refl)
-  move-up un true x (false ∷ s) e = pass un true x s e (move-up un true (go false x) s (own-locks-nothing un true x e).2)
-  move-up un false x (true ∷ s) e = pass un false x s e (move-up un false (go true x) s (own-locks-nothing un false x e).2)
+    abbrev pub Same : Process → Process → Type 0
+    Same p q = Kind.Same k p q
 
-  -- At the end no task has an own turn left: both have ended, or the program stands.
-  abbrev pub Still : Two S → Type 0
-  Still x = (owns true x ≡ false) × (owns false x ≡ false)
+    -- All that the lemmas below say of task `c`'s turn at `x`, after a turn of the other that leaves the process the same.
+    abbrev Places : Bool → Two S → Type 0
+    Places c x = (go c (go (not c) x) ≡ go (not c) (go c x)) × (may c (go (not c) x) ≡ true) × (frees free c (go (not c) x) ≡ true)
+      × ((go (not c) (go c x)).2 ≡ (go (not c) x).2)
 
-  abbrev pub Sorted : Two S → List Bool → Type 0
-  Sorted x s = (s1 : List Bool) × OwnFirst x s1 × (run s1 x ≡ run s x) × (length s1 ≡ length s)
+    abbrev Lone : Bool → Two S → Type 0
+    Lone c x = (may c x ≡ true) × ((go c x).2 ≡ x.2) × (task_of (not c) (go c x) ≡ task_of (not c) x) × (may (not c) (go c x) ≡ may (not c) x)
+      × ((go (not c) (go c x)).2 ≡ (go (not c) x).2)
 
-  leads-true : (x : Two S) → owns true x ≡ true → lead true x ≡ true
-  leads-true x e = rw e refl
+    alone : (a b : Left) (w : Process × S) → free a w.0 ≡ true → Lone true (a, b, w)
+    alone a b w e =
+      let g = Kind.goes k a w.0 e in
+      let h = g.1 b w.0 w.1 (Kind.same k w.0) in
+      (h.0, ap (λ y. y.2) h.1, ap (λ y. y.1) h.1, ap (λ y. may false y) h.1 ∙ (beside b a g.0 w g.2).1,
+        ap (λ y. (go false y).2) h.1 ∙ ap (λ y. y.2) (beside b a g.0 w g.2).0)
 
-  leads-false : (x : Two S) → owns true x ≡ false → lead false x ≡ true
-  leads-false x e = rw e refl
+    other-kept : (a b : Left) (w : Process × S) → (take_left b a w).1 ≡ a
+    other-kept a b w = ap (λ y. y.1) (beside b a a w (λ r v. refl)).0
 
-  leads-any : (c : Bool) (x : Two S) → owns true x ≡ false → owns false x ≡ false → lead c x ≡ true
-  leads-any true x e h = rw (e, h) refl
-  leads-any false x e h = rw e refl
+    places : (a b : Left) (w : Process × S) → free a w.0 ≡ true → Same w.0 (take_left b a w).2.0 → Places true (a, b, w)
+    places a b w e m =
+      let g = Kind.goes k a w.0 e in
+      let h = g.1 b w.0 w.1 (Kind.same k w.0) in
+      let r : Two S = take_left b a w in
+      let j = g.1 r.0 r.2.0 r.2.1 m in
+      let o = other-kept a b w in
+      let n = (beside b a g.0 w g.2).0 in
+      (rw o j.1 ∙ sym (ap (λ y. go false y) h.1 ∙ ap (λ y. flip y) n), rw o j.0, rw o (Kind.kept k a w.0 r.2.0 m e), ap (λ y. (go false y).2) h.1 ∙ ap (λ y. y.2) n)
 
-  Shorter : ℕ → Type 0
-  Shorter n = (y : Two S) (r : List Bool) → length r ≡ n → Still (run r y) → Sorted y r
+    -- A turn of the kind and any turn of the other task that leaves the process the same to it change places.
+    pub free-swap : (c : Bool) (x : Two S) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0 → go c (go (not c) x) ≡ go (not c) (go c x)
+    free-swap true x e m = (places x.0 x.1 x.2 e m).0
+    free-swap false x e m = ap (λ y. flip y) (places x.1 x.0 x.2 e m).0
 
-  raised : (c : Bool) (n : ℕ) (x : Two S) (s : List Bool) → Shorter n → length s ≡ suc n → Still (run s x) → lead c x ≡ true → Moves c x s → (owns c (run s x) ≡ false) → Sorted x s
-  unfolding Moves Shorter
-  raised c n x s ih l q le (inl m) nt =
-    let r = ih (go c x) m.0 (omega (l, m.2)) (subst Still (sym m.1) q) in
-    (c ∷ r.0, (le, r.1), r.2 ∙ m.1, ap (λ k. suc k) r.3 ∙ sym m.2)
-  raised c n x s ih l q le (inr o) nt = absurd (cc (o, nt))
+    pass-by : (c : Bool) (x : Two S) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0 → Places c x × Lone c x
+    pass-by true x e m = (places x.0 x.1 x.2 e m, alone x.0 x.1 x.2 e)
+    pass-by false x e m =
+      let h = places x.1 x.0 x.2 e m in
+      ((ap (λ y. flip y) h.0, h.1, h.2, h.3), alone x.1 x.0 x.2 e)
 
-  sort-step : Unlocked gate → (n : ℕ) (x : Two S) (s : List Bool) (g h : Bool) → Shorter n → length s ≡ suc n → Still (run s x) → owns true x ≡ g → owns false x ≡ h → Sorted x s
-  unfolding Shorter
-  sort-step un n x s true h ih l q eg eh = raised true n x s ih l q (leads-true x eg) (move-up un true x s eg) q.0
-  sort-step un n x s false true ih l q eg eh = raised false n x s ih l q (leads-false x eg) (move-up un false x s eh) q.1
-  sort-step un n x [] false false ih l q eg eh = absurd (omega l)
-  sort-step un n x (c ∷ s) false false ih l q eg eh =
-    let r = ih (go c x) s (omega l) q in (c ∷ r.0, (leads-any c x eg eh, r.1), r.2, ap (λ k. suc k) r.3)
+    -- It is seen by nobody, and neither locks the other out: the turn leaves what the tasks share and the other task as they
+    -- were; it may be taken, before the other's turn and after it, and is of its kind still; and the other's turn may be taken
+    -- after it if and only if it may be taken before it.
+    pub free-unseen : (c : Bool) (x : Two S) → frees free c x ≡ true → Lone c x
+    free-unseen true x e = alone x.0 x.1 x.2 e
+    free-unseen false x e = alone x.1 x.0 x.2 e
 
-  sorted : Unlocked gate → (n : ℕ) → Shorter n
-  unfolding Shorter
-  sorted un zero x [] l q = ([], tt, refl, refl)
-  sorted un zero x (c ∷ s) l q = absurd (omega l)
-  sorted un (suc n) x s l q = sort-step un n x s (owns true x) (owns false x) (sorted un n) l q refl refl
+    pub free-locks-nothing : (c : Bool) (x : Two S) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0
+        → (may c (go (not c) x) ≡ true) × (frees free c (go (not c) x) ≡ true)
+    free-locks-nothing c x e m = let h = (pass-by c x e m).0 in (h.1, h.2)
 
-  -- Whatever some order reaches, an order that puts own turns first reaches too, in as many turns: the same tasks, the same
-  -- process, the same state of the binding. So to try every order it is enough to try these.
-  pub own-first : Unlocked gate → (x : Two S) (s : List Bool) → Still (run s x) → Sorted x s
-  unfolding sorted Shorter
-  own-first un x s q = sorted un (length s) x s refl q
+    -- Every turn of the order leaves the process the same.
+    abbrev pub Steady : Two S → List Bool → Type 0
+    Steady x [] = Unit {0}
+    Steady x (c ∷ s) = Same x.2.0 (go c x).2.0 × Steady (go c x) s
+
+    -- An order in which task `c` has such a turn now and goes at some time reaches the same end when it goes now. One in which
+    -- it never goes leaves it that turn.
+    Moves : Bool → Two S → List Bool → Type 0
+    Moves c x s = ((s1 : List Bool) × (run (c ∷ s1) x ≡ run s x) × (length s ≡ suc (length s1)) × Steady (go c x) s1) ⊎ (frees free c (run s x) ≡ true)
+
+    pass : (c : Bool) (x : Two S) (s : List Bool) → frees free c x ≡ true → Same x.2.0 (go (not c) x).2.0
+        → Moves c (go (not c) x) s → Moves c x (not c ∷ s)
+    unfolding Moves
+    pass c x s e k (inl m) =
+      let h = pass-by c x e k in
+      inl (not c ∷ m.0, ap (λ y. run m.0 y) (sym h.0.0) ∙ m.1, ap (λ n. suc n) m.2,
+        (rw (h.0.3, h.1.1) k, subst (λ y. Steady y m.0) h.0.0 m.3))
+    pass c x s e k (inr o) = inr o
+
+    move-up : (c : Bool) (x : Two S) (s : List Bool) → frees free c x ≡ true → Steady x s → Moves c x s
+    unfolding Moves
+    move-up c x [] e k = inr e
+    move-up true x (true ∷ s) e k = inl (s, refl, refl, k.1)
+    move-up false x (false ∷ s) e k = inl (s, refl, refl, k.1)
+    move-up true x (false ∷ s) e k = pass true x s e k.0 (move-up true (go false x) s (pass-by true x e k.0).0.2 k.1)
+    move-up false x (true ∷ s) e k = pass false x s e k.0 (move-up false (go true x) s (pass-by false x e k.0).0.2 k.1)
+
+    leads-true : (x : Two S) → frees free true x ≡ true → lead free true x ≡ true
+    leads-true x e = rw e refl
+
+    leads-false : (x : Two S) → frees free true x ≡ false → lead free false x ≡ true
+    leads-false x e = rw e refl
+
+    leads-any : (c : Bool) (x : Two S) → frees free true x ≡ false → frees free false x ≡ false → lead free c x ≡ true
+    leads-any true x e h = rw (e, h) refl
+    leads-any false x e h = rw e refl
+
+    Shorter : ℕ → Type 0
+    Shorter n = (y : Two S) (r : List Bool) → length r ≡ n → Steady y r → Still free (run r y) → Sorted free y r
+
+    raised : (c : Bool) (n : ℕ) (x : Two S) (s : List Bool) → Shorter n → length s ≡ suc n → Still free (run s x) → lead free c x ≡ true → Moves c x s
+        → (frees free c (run s x) ≡ false) → Sorted free x s
+    unfolding Moves Shorter
+    raised c n x s ih l q le (inl m) nt =
+      let r = ih (go c x) m.0 (omega (l, m.2)) m.3 (subst (Still free) (sym m.1) q) in
+      (c ∷ r.0, (le, r.1), r.2 ∙ m.1, ap (λ k. suc k) r.3 ∙ sym m.2)
+    raised c n x s ih l q le (inr o) nt = absurd (cc (o, nt))
+
+    sort-step : (n : ℕ) (x : Two S) (s : List Bool) (g h : Bool) → Shorter n → length s ≡ suc n → Steady x s → Still free (run s x)
+        → frees free true x ≡ g → frees free false x ≡ h → Sorted free x s
+    unfolding Shorter
+    sort-step n x s true h ih l f q eg eh = raised true n x s ih l q (leads-true x eg) (move-up true x s eg f) q.0
+    sort-step n x s false true ih l f q eg eh = raised false n x s ih l q (leads-false x eg) (move-up false x s eh f) q.1
+    sort-step n x [] false false ih l f q eg eh = absurd (omega l)
+    sort-step n x (c ∷ s) false false ih l f q eg eh =
+      let r = ih (go c x) s (omega l) f.1 q in (c ∷ r.0, (leads-any c x eg eh, r.1), r.2, ap (λ k. suc k) r.3)
+
+    sorted : (n : ℕ) → Shorter n
+    unfolding Shorter
+    sorted zero x [] l f q = ([], tt, refl, refl)
+    sorted zero x (c ∷ s) l f q = absurd (omega l)
+    sorted (suc n) x s l f q = sort-step n x s (frees free true x) (frees free false x) (sorted n) l f q refl refl
+
+    -- Whatever some order of steady turns reaches, an order that puts the turns of the kind first reaches too, in as many
+    -- turns: the same tasks, the same process, the same state of the binding. So to try every order it is enough to try these.
+    pub free-first : (x : Two S) (s : List Bool) → Steady x s → Still free (run s x) → Sorted free x s
+    unfolding sorted Shorter
+    free-first x s f q = sorted (length s) x s refl f q
+
+    -- ---- How to see that the turns of every order are steady: watch those that are tried
+
+    -- Turns of the kind, one after the other.
+    abbrev pub All : Two S → List Bool → Type 0
+    All x [] = Unit {0}
+    All x (c ∷ s) = (frees free c x ≡ true) × All (go c x) s
+
+    -- The turns of the kind come to an end: after some of them neither task has one.
+    abbrev pub Rests : Two S → Type 0
+    Rests x = (s : List Bool) × All x s × Still free (run s x)
+
+    abbrev load : Two S → ℕ
+    load x = turns_left lim x.0 + turns_left lim x.1
+
+    lighter-by : (a b : Left) (w : Process × S) → may_left a (over b) w ≡ true → load (take_left a b w) < load (a, b, w)
+    lighter-by (ended r fr fl) b w e = absurd (cc e)
+    lighter-by (running t) b w e =
+      let l = one-less fa lim t w in
+      subst (λ g. load (cond g ((one fa lim t w).0, b, (one fa lim t w).1) (running t, b, w)) < load (running t, b, w)) (sym e) (omega (l))
+
+    lighter : (c : Bool) (x : Two S) → frees free c x ≡ true → load (go c x) < load x
+    lighter true x e = lighter-by x.0 x.1 x.2 (free-unseen true x e).0
+    lighter false x e = let l = lighter-by x.1 x.0 x.2 (free-unseen false x e).0 in omega (l)
+
+    rests-in : (n : ℕ) (x : Two S) → load x < n → Rests x
+    rests-in zero x l = absurd (omega (l))
+    rests-in (suc n) x l = pick (rests-in n) (frees free true x) (frees free false x) refl refl
+      where
+        pick : ((y : Two S) → load y < n → Rests y) → (a b : Bool) → frees free true x ≡ a → frees free false x ≡ b → Rests x
+        pick more true b ea eb = let h = lighter true x ea in let r = more (go true x) (omega (l, h)) in (true ∷ r.0, (ea, r.1), r.2)
+        pick more false true ea eb = let h = lighter false x eb in let r = more (go false x) (omega (l, h)) in (false ∷ r.0, (eb, r.1), r.2)
+        pick more false false ea eb = ([], tt, (ea, eb))
+
+    pub rests : (x : Two S) → Rests x
+    rests x = rests-in (suc (load x)) x omega
+
+    -- The other task's turns of the kind leave a turn that isn't of the kind as it was, in what it does to the process.
+    abbrev Waits : Bool → Two S → List Bool → Type 0
+    Waits c x s = ((run s x).2 ≡ x.2) × Steady x s × ((go c (run s x)).2 ≡ (go c x).2)
+
+    waits-step : (c : Bool) (x : Two S) (s : List Bool) → frees free (not c) x ≡ true → Waits c (go (not c) x) s → Lone (not c) x → Waits c x (not c ∷ s)
+    waits-step true x s e w l = (w.0 ∙ l.1, (subst (λ p. Same x.2.0 p) (sym (ap (λ y. y.0) l.1)) (Kind.same k x.2.0), w.1), w.2 ∙ l.4)
+    waits-step false x s e w l = (w.0 ∙ l.1, (subst (λ p. Same x.2.0 p) (sym (ap (λ y. y.0) l.1)) (Kind.same k x.2.0), w.1), w.2 ∙ l.4)
+
+    not-yet : (c : Bool) (x : Two S) → Lone (not c) x → frees free c x ≡ false → frees free c (go (not c) x) ≡ false
+    not-yet true x l e = rw (l.2, l.1) e
+    not-yet false x l e = rw (l.2, l.1) e
+
+    waits : (c : Bool) (x : Two S) (s : List Bool) → frees free c x ≡ false → All x s → Waits c x s
+    waits c x [] e a = (refl, tt, refl)
+    waits true x (true ∷ s) e a = absurd (cc (e, a.0))
+    waits false x (false ∷ s) e a = absurd (cc (e, a.0))
+    waits true x (false ∷ s) e a = let l = free-unseen false x a.0 in waits-step true x s a.0 (waits true (go false x) s (not-yet true x l e) a.1) l
+    waits false x (true ∷ s) e a = let l = free-unseen true x a.0 in waits-step false x s a.0 (waits false (go true x) s (not-yet false x l e) a.1) l
+
+    run-both : (s r : List Bool) (x : Two S) → run (s ++ r) x ≡ run r (run s x)
+    run-both [] r x = refl
+    run-both (c ∷ s) r x = run-both s r (go c x)
+
+    first-both : (s r : List Bool) (x : Two S) → First free x s → First free (run s x) r → First free x (s ++ r)
+    first-both [] r x f g = g
+    first-both (c ∷ s) r x f g = (f.0, first-both s r (go c x) f.1 g)
+
+    steady-both : (s r : List Bool) (x : Two S) → Steady x s → Steady (run s x) r → Steady x (s ++ r)
+    steady-both [] r x f g = g
+    steady-both (c ∷ s) r x f g = (f.0, steady-both s r (go c x) f.1 g)
+
+    steady-rest : (s r : List Bool) (x : Two S) → Steady x (s ++ r) → Steady (run s x) r
+    steady-rest [] r x f = f
+    steady-rest (c ∷ s) r x f = steady-rest s r (go c x) f.1
+
+    next-steady : (x : Two S) → ((s : List Bool) → First free x s → Steady x s) → (s : List Bool) → Steady x s
+        → (c : Bool) (b : Bool) → frees free c (run s x) ≡ b → Same (run s x).2.0 (go c (run s x)).2.0
+    next-steady x w s f c true e =
+      let l = free-unseen c (run s x) e in subst (λ p. Same (run s x).2.0 p) (sym (ap (λ y. y.0) l.1)) (Kind.same k (run s x).2.0)
+    next-steady x w s f c false e =
+      let r = rests (run s x) in
+      let h = waits c (run s x) r.0 e r.1 in
+      let j = free-first x (s ++ r.0) (steady-both s r.0 x f h.1) (subst (Still free) (sym (run-both s r.0 x)) r.2) in
+      let z = j.2 ∙ run-both s r.0 x in
+      let q : Still free (run j.0 x) = subst (Still free) (sym z) r.2 in
+      let g = steady-rest j.0 (c ∷ []) x (w (j.0 ++ (c ∷ [])) (first-both j.0 (c ∷ []) x j.1 (leads-any c (run j.0 x) q.0 q.1, tt))) in
+      subst (λ p. Same p (go c (run s x)).2.0) (ap (λ y. y.0) h.0)
+        (subst (λ p. Same (run r.0 (run s x)).2.0 p) (ap (λ y. y.0) h.2) (subst (λ y. Same y.2.0 (go c y).2.0) z g.0))
+
+    watch : (x : Two S) → ((s : List Bool) → First free x s → Steady x s)
+        → (s r : List Bool) → Steady x s → Steady (run s x) r
+    watch x w s [] f = tt
+    watch x w s (c ∷ r) f =
+      let n = next-steady x w s f c _ refl in
+      (n, subst (λ y. Steady y r) (run-both s (c ∷ []) x) (watch x w (s ++ (c ∷ [])) r (steady-both s (c ∷ []) x f (n, tt))))
+
+    -- If the turns of every order that puts the kind's turns first are steady, then so are the turns of every order. So that
+    -- premise of `free-first` is seen while those orders are tried, and no other order has to be.
+    pub watched : (x : Two S) → ((s : List Bool) → First free x s → Steady x s) → (s : List Bool) → Steady x s
+    watched x w s = watch x w [] s tt
+
+  -- ---- Own turns are such a kind: they look at nothing that the tasks share
+
+  abbrev pub own_left : Left → Process → Bool
+  own_left (running t) p = own t
+  own_left (ended r fr fl) p = false
+
+  abbrev pub owns : Bool → Two S → Bool
+  owns = frees own_left
+
+  pub own-kind : Unlocked gate → Kind own_left
+  own-kind un = record { Same = λ p q. Unit {0}; same = λ p. tt; kept = λ a p q m e. still a e; goes = λ a p e. turn a e }
+    where
+      still : {p q : Process} (a : Left) → own_left a p ≡ true → own_left a q ≡ true
+      still (running t) e = e
+      still (ended r fr fl) e = absurd (cc e)
+
+      turn : {p : Process} (a : Left) → own_left a p ≡ true → Goes (λ p q. Unit {0}) a p
+      turn (running t) e =
+        let h = own-turn t e in
+        (running h.0, λ b q s m. (un t (over b) (q, s) e,
+            ap (λ g. cond g ((one fa lim t (q, s)).0, b, (one fa lim t (q, s)).1) (running t, b, (q, s))) (un t (over b) (q, s) e)
+              ∙ ap {A = Left × (Process × S)} {B = Two S} (λ r. (r.0, b, r.1)) (h.1 S fa lim (q, s))),
+          λ r w. refl)
+      turn (ended r fr fl) e = absurd (cc e)
+
+  -- An own turn and any turn of the other task change places.
+  pub own-swap : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true → go c (go (not c) x) ≡ go (not c) (go c x)
+  unfolding own-kind
+  own-swap un c x e = free-swap own_left (own-kind un) c x e tt
+
+  -- It is seen by nobody: what the tasks share and the other task are as they were.
+  pub own-unseen : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true → ((go c x).2 ≡ x.2) × (task_of (not c) (go c x) ≡ task_of (not c) x)
+  own-unseen un c x e = let h = free-unseen own_left (own-kind un) c x e in (h.1, h.2)
+
+  -- Neither locks the other out. The own turn may be taken, before the other's turn and after it, and it is still an own
+  -- turn then. The other's turn may be taken after the own turn if and only if it may be taken before it.
+  pub own-locks-nothing : Unlocked gate → (c : Bool) (x : Two S) → owns c x ≡ true
+      → (may c x ≡ true) × (may c (go (not c) x) ≡ true) × (owns c (go (not c) x) ≡ true) × (may (not c) (go c x) ≡ may (not c) x)
+  unfolding own-kind
+  own-locks-nothing un c x e =
+    let h = free-unseen own_left (own-kind un) c x e in let g = free-locks-nothing own_left (own-kind un) c x e tt in (h.0, g.0, g.1, h.3)
+
+  -- Every order, with own turns first: whatever some order reaches, such an order reaches too, in as many turns.
+  pub own-first : Unlocked gate → (x : Two S) (s : List Bool) → Still own_left (run s x) → Sorted own_left x s
+  unfolding own-kind
+  own-first un x s q = free-first own_left (own-kind un) x s (steady x s) q
+    where
+      steady : (x : Two S) (s : List Bool) → Steady own_left (own-kind un) x s
+      steady x [] = tt
+      steady x (c ∷ s) = (tt, steady (go c x) s)
 
   -- ---- Turns on different cells
 
