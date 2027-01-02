@@ -1,0 +1,164 @@
+-- The handles that the host was given (RFC 03; #1638): under a binding that names only those, every cell that a reply
+-- names can already be reached, so a collector that counts `given` among its roots never frees a cell that comes back.
+-- The binding of today's runs (`Foreign.counted`) is such a one, if the answer to a foreign call names only objects that
+-- this same call was given (`counted-given`). The laws follow the binding through what it is asked; they hold for a run
+-- whose binding doesn't answer differently after it is told an event. The four laws of `AddressLaws.antt` don't say so:
+-- `layout` keeps them all, and turns an integer that nobody was given into a pointer to cell 4.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use refl, sym, subst, ◌≡◌
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Foreign use Reply, Request, REGION, digits, counted, placed, count, refusal_for
+from Rattle.eval.specs.Regions use Region, taken, cell_at, place_of, free_place, give_new, give, keep
+from Rattle.eval.specs.AddressLaws use later, SameNumber, RoundTrip, ResolveStays, AddressBack
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use State, Machine, Suspended, Pending
+from Rattle.eval.specs.Interaction use Exchange, asked, told
+from Rattle.eval.specs.Reach use In, each, ask_refs, request_refs, reply_refs, event_refs, given, code_refs,
+    bodies_refs, frame_refs, asked_refs, process_refs, maybe, state_refs, Live, root, Marked, NamesGiven
+from Rattle.eval.specs.Lemmas.Reach use in-left, in-right, in-split
+
+-- ---- What comes back is live
+
+-- The asks of a log.
+abbrev pub asks : List Exchange → List fx.Ask
+asks [] = []
+asks (asked q r ∷ xs) = q ∷ asks xs
+asks (told e w ∷ xs) = asks xs
+
+asks-given : (log : List Exchange) → Marked (λ d. In d (given log)) (each ask_refs (asks log))
+asks-given [] d i = elim i [ ]
+asks-given (asked q r ∷ xs) d i = elim (in-split d (ask_refs q) (each ask_refs (asks xs)) i) [
+  | inl a ↦ in-left d (ask_refs q) (given xs) a
+  | inr b ↦ in-right d (ask_refs q) (given xs) (asks-given xs d b) ]
+asks-given (told e w ∷ xs) d i = in-right d (event_refs e) (given xs) (asks-given xs d i)
+
+-- What the host was given is live, whatever the state holds.
+pub given-live : (ci : Code) (bs : Option (List Code)) (log : List Exchange) (s : State) → Marked (Live ci bs log s) (given log)
+given-live ci bs log s d i = root (in-left d (code_refs ci ++ bodies_refs bs ++ given log) (state_refs s)
+  (in-right d (code_refs ci ++ bodies_refs bs) (given log) i))
+
+-- And what the current frame holds, so `read-held` says that an operand's value names live cells only.
+pub frame-live : (ci : Code) (bs : Option (List Code)) (log : List Exchange) (s : State) → Marked (Live ci bs log s) (frame_refs (Machine.frame (State.m s)))
+frame-live ci bs log s d i = let frame = frame_refs (Machine.frame (State.m s)) in
+  let calls = each (λ c. frame_refs (Suspended.frame c)) (State.callers s) in
+  let waits = maybe (λ p. asked_refs (Pending.request p)) (State.pending s) in
+  let procs = process_refs (Machine.process (State.m s)) in
+  root (in-right d (code_refs ci ++ bodies_refs bs ++ given log) (state_refs s)
+    (in-left d (frame ++ calls ++ waits) procs (in-left d (frame ++ calls) waits (in-left d frame calls i))))
+
+-- So is every cell that a reply names, before the reply is delivered, if the ask's own cells are. What the binding was
+-- told is left out (`asks`), so this speaks of a run only if telling an event leaves its later answers as they are.
+pub reply-live : {S : Type 0} (a : fx.Answer S) (s0 : S) → NamesGiven a s0 → (ci : Code) (bs : Option (List Code)) (log : List Exchange) (s : State)
+  (q : fx.Ask) → Marked (Live ci bs log s) (ask_refs q) → Marked (Live ci bs log s) (reply_refs (a (later a s0 (asks log)) q).0)
+reply-live a s0 law ci bs log s q m d i = elim (law (asks log) q d i) [
+  | inl g ↦ given-live ci bs log s d (asks-given log d g)
+  | inr g ↦ m d g ]
+
+-- ---- The binding of today's runs names only what it was given
+
+-- Every region with a cell has one of `Q`'s.
+abbrev Only : (ℕ → Type 0) → List Region → Type 0
+Only Q es = (i d : ℕ) → cell_at i es ≡ some d → Q d
+
+at-append : (i d : ℕ) (es : List Region) (j : ℕ) (x : Option ℕ) → cell_at i (es ++ ((j, x) ∷ [])) ≡ some d
+  → (cell_at i es ≡ some d) ⊎ (x ≡ some d)
+at-append i d [] j x = elim (eqb j i) as (λ b. cond b x none ≡ some d → (cell_at i [] ≡ some d) ⊎ (x ≡ some d)) [ | true ↦ λ e. inr e | false ↦ λ e. inl e ]
+at-append i d (r ∷ es) j x = elim (eqb r.0 i) as (λ b. cond b r.1 (cell_at i (es ++ ((j, x) ∷ []))) ≡ some d
+    → (cond b r.1 (cell_at i es) ≡ some d) ⊎ (x ≡ some d)) [
+  | true ↦ λ e. inl e
+  | false ↦ λ e. at-append i d es j x e ]
+
+-- Asking for a cell's address adds that cell at most, and an integer that is looked up adds none.
+give-only : (Q : ℕ → Type 0) (h : ℕ) (es : List Region) → Q h → Only Q es → Only Q (give h es).1
+give-only Q h es q o = go (place_of h es) where
+  go : (p : Option ℕ) → Only Q (give_new h es p).1
+  go (some i) j d e = o j d e
+  go none i d e = elim (at-append i d es (free_place es) (some h) e) [
+    | inl a ↦ o i d a
+    | inr b ↦ let s : h ≡ d = grind (b) in subst Q s q ]
+
+keep-only : (Q : ℕ → Type 0) (j : ℕ) (es : List Region) → Only Q es → Only Q (keep j es)
+keep-only Q j es o = elim (taken j es) as (λ b. Only Q (cond b es (es ++ ((j, none) ∷ [])))) [
+  | true ↦ o
+  | false ↦ λ i d e. elim (at-append i d es j none e) [ | inl a ↦ o i d a | inr b ↦ absurd (grind (b)) ] ]
+
+mod _ {S : Type 0} (c : S → Request → Reply × S) where
+  ask-only : (Q : ℕ → Type 0) (s : S × ℕ × List Region) (q : fx.Ask) → Marked Q (ask_refs q) → Only Q s.2 → Only Q (counted c s q).1.2
+  ask-only Q s (fx.call q) m o = o
+  ask-only Q s (fx.alloc x) m o = o
+  ask-only Q s (fx.world v) m o = o
+  ask-only Q s (fx.resolve k) m o = elim (leb 1 (k / REGION) && ltb (k / REGION) REGION)
+      as (λ b. Only Q (cond {A = Reply × List Region} b (placed (cell_at (k / REGION - 1) s.2) k, keep (k / REGION - 1) s.2) (fx.unmapped, s.2)).1) [
+    | true ↦ keep-only Q (k / REGION - 1) s.2 o
+    | false ↦ o ]
+  ask-only Q s (fx.address h) m o = give-only Q h s.2 (m h (inl refl)) o
+
+  later-only : (Q : ℕ → Type 0) (qs : List fx.Ask) (s : S × ℕ × List Region) → Marked Q (each ask_refs qs) → Only Q s.2 → Only Q (later (counted c) s qs).2
+  later-only Q [] s m o = o
+  later-only Q (q ∷ qs) s m o = later-only Q qs (counted c s q).1 (λ d i. m d (in-right d (ask_refs q) (each ask_refs qs) i))
+    (ask-only Q s q (λ d i. m d (in-left d (ask_refs q) (each ask_refs qs) i)) o)
+
+  placed-only : (Q : ℕ → Type 0) (k : ℕ) (x : Option ℕ) → ((d : ℕ) → x ≡ some d → Q d) → Marked Q (reply_refs (placed x k))
+  placed-only Q k (some h) f d (inl e) = subst Q (sym e) (f h refl)
+  placed-only Q k (some h) f d (inr i) = elim i [ ]
+  placed-only Q k none f d i = elim i [ ]
+
+  -- From a run's start, if the answers to calls name only the call's own cells.
+  pub counted-given : ((s : S) (q : Request) → Marked (λ d. In d (request_refs q)) (reply_refs (c s q).0))
+    → (t : S) (n : ℕ) → NamesGiven (counted c) (t, n, [])
+  counted-given law t n qs (fx.call q) d i = inr (law (later (counted c) (t, n, []) qs).0 q d i)
+  counted-given law t n qs (fx.alloc x) d i = absurd (go (ltb (later (counted c) (t, n, []) qs).1 fx.LAST_HANDLE) i) where
+    go : (b : Bool) → In d (reply_refs (cond {A = Reply × ℕ} b (fx.granted (later (counted c) (t, n, []) qs).1, (later (counted c) (t, n, []) qs).1 + 1)
+      (fx.out_of_memory, (later (counted c) (t, n, []) qs).1)).0) → ⊥
+    go true j = j
+    go false j = j
+  counted-given law t n qs (fx.world v) d i = elim i [ ]
+  counted-given law t n qs (fx.address h) d i = elim i [ ]
+  counted-given law t n qs (fx.resolve k) d i = inl (go (leb 1 (k / REGION) && ltb (k / REGION) REGION) i) where
+    es : List Region
+    es = (later (counted c) (t, n, []) qs).2
+    only : Only (λ x. In x (each ask_refs qs)) es
+    only = later-only (λ x. In x (each ask_refs qs)) qs (t, n, []) (λ x j. j) (λ j x e. absurd (grind (e)))
+    go : (b : Bool) → In d (reply_refs (cond {A = Reply × List Region} b (placed (cell_at (k / REGION - 1) es) k, keep (k / REGION - 1) es) (fx.unmapped, es)).0)
+      → In d (each ask_refs qs)
+    go true j = placed-only (λ x. In x (each ask_refs qs)) k (cell_at (k / REGION - 1) es) (only (k / REGION - 1)) d j
+    go false j = elim j [ ]
+
+-- ---- Why it is a law of its own
+
+-- A host whose cells lie in memory in order: cell `h` is at `digits h` from the start, as with a real allocator.
+abbrev pub layout : fx.Answer ℕ
+layout n (fx.call q) = (fx.refused (refusal_for (Request.entry q)), n)
+layout n (fx.alloc x) = count n
+layout n (fx.world v) = (fx.number v, n)
+layout n (fx.resolve k) = (cond (leb 1 (k / REGION) && ltb (k / REGION) REGION) (fx.pointed (k / REGION - 1) (k % REGION)) fx.unmapped, n)
+layout n (fx.address h) = (fx.number (digits h), n)
+
+-- It keeps all four laws on addresses,
+pub layout-keeps : (n : ℕ) → SameNumber layout n × RoundTrip REGION layout n × ResolveStays layout n × AddressBack layout n
+unfolding digits REGION
+layout-keeps n = (λ ps qs h. refl, trip, λ ps qs k. refl, back) where
+  trip : RoundTrip REGION layout n
+  trip ps qs h x o e p b =
+    let d : digits h ≡ x = grind (e) in
+    let l : ltb h 4294967295 ≡ true = grind (d, p) in
+    let y : x ≡ (h + 1) * 4294967296 = grind (d, l) in
+    let q : (x + o) / 4294967296 ≡ h + 1 = grind (y, b) in
+    let r : (x + o) % 4294967296 ≡ o = grind (y, b) in
+    grind (q, r, l)
+  back : AddressBack layout n
+  back ps qs k h o e =
+    let b : (leb 1 (k / 4294967296) && ltb (k / 4294967296) 4294967296) ≡ true = grind (e) in
+    let i : k / 4294967296 - 1 ≡ h = grind (e, b) in
+    let m : k % 4294967296 ≡ o = grind (e, b) in
+    (digits h, refl, grind (b, i), grind (b, i, m))
+
+-- and names cell 4 to a program that made up an integer, with nothing asked before.
+pub layout-fails : (n : ℕ) → NamesGiven layout n → ⊥
+unfolding digits REGION
+layout-fails n law = elim (law [] (fx.resolve 21474836480) 4 (inl refl)) [ | inl i ↦ i | inr i ↦ i ]
