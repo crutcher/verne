@@ -1,0 +1,1047 @@
+-- **A run doesn't look at where a method is defined** (#4566). Where no method fits a call, or several fit
+-- equally well, the error holds the candidates, each with the place in the source that it was defined at:
+-- that is the only place of a method that a run keeps, and it keeps it in errors being handled alone. So two
+-- machines that differ only there do the same from then on.
+--
+-- - `apart y`: the exception `y` with every candidate's place taken out (0), and of an ambiguous call's
+--   candidates also the text, which names their parameters. `blot m`: the machine `m`, each
+--   exception being handled taken so. `faded r`: a step's result and machine, both taken so.
+-- - `Alike k h`: from any two machines that are the same but for such places, `k` and `h` end the same but for
+--   such places. `alike-s_step`: each statement is `Alike` itself.
+-- - The walk is `Wiped`'s, a line for each statement, over another part of the state: a new statement needs
+--   one line here too. Every statement but a call doesn't see the places at all (`Blind`); a call may
+--   rethrow an exception with its places.
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.base.specs use method_ambiguity, method_candidates, method_instance, Exception, Outcome, Value, not_callable, ok, refused, thrown, unsupported
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use
+    Raised, catchable, pop_to, Called, Control, Dest, Frame, Machine, all_owned, any_base, apply_type_m,
+    asked, bare_m, builtin_call, builtin_called, builtin_run, by_name, callee_m, closed, constfields_m,
+    decl_of, decl_op_m, declare_const_call, declare_const_v, declare_global_m, declare_global_v, declare_m,
+    declare_param_v, declare_struct_v, declare_type_v, declared_type, deferred, deferred_found, defers,
+    define_import, define_m, define_typed, define_vals, define_where, define_wtyped, define_wvals, deliver,
+    enter, enter_m, eq_inside, excs, fill_struct_v, frame_at, guarded, has_bodies, hidden, invoke, invoked,
+    is_apply_iterate, is_apply_type, is_declare_op, is_kwcall, is_rethrow, is_where_op, isva_at, kw_values,
+    kwcall_m, local_step, made_found, made_reach, may_take, meets_base, new_m, new_type, next, on_called,
+    own_op, own_or_ask, plain, plain_m, probe, put_value, read_base, read_m, ready, ready_m, replied,
+    reserve_struct_v, rethrow_m, s_apply, s_base, s_builtin, s_call_with, s_fn, s_foreign, s_found, s_kw,
+    s_kw_found, s_kwcall_m, s_named, s_rhs_with, s_splat_args, s_splat_m, s_step, s_user_call, s_value_call,
+    settled, static_at, store, stored, the_exception_m, to_place, to_ssa, top, where_m, world_ask, world_m
+from Rattle.eval.specs.Foreign use Request, call_request
+from Rattle.eval.specs.Monad use MS, Step, bind, throw, traverse
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.Store use base_globals_of, defs_of, globals_of, heap_of, modules_of, seals_of
+from Rattle.facts.specs.Lemmas.State use bind_step, done, map_step, stop
+use Rattle.ir.specs as i
+from Rattle.base.specs use int
+from Rattle.eval.specs.Process use Seal
+from Rattle.eval.specs.Lemmas.Equivariant use top-map
+from Rattle.ir.specs use Foreign, Operand, Rhs, Target
+from Rattle.xir.specs use XStmt, julia
+from native.Bool use eqb
+from native.List use length, length-map, map-take
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some, map as opt_map
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.eval.specs.Process use
+from Rattle.dispatch.types use Ambiguous, Dispatched, GaveUp, NoMethod, Runs
+use Rattle.eval.specs.Builtins as b
+from Rattle.eval.specs.EvalIr use invoke_settled, ptr_called, ptr_or
+from Rattle.eval.specs.Lemmas.Trace use Blind, blind-bind, blind-cond, left_after
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Reflect as rf
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes
+from Rattle.types.types use Decl, Node, Nominal
+from text.TextBytes use bytes
+
+-- ---- Places taken out
+
+abbrev pub placeless : List (List ℕ × ℕ) → List (List ℕ × ℕ)
+placeless [] = []
+placeless (c ∷ cs) = (c.0, 0) ∷ placeless cs
+
+-- The candidates of an ambiguous call: how many they are. Their texts name the parameters of their methods,
+-- which an update may call otherwise, and nothing else of a run prints those names.
+abbrev pub uncalled : List (List ℕ × ℕ) → List (List ℕ × ℕ)
+uncalled [] = []
+uncalled (c ∷ cs) = ([], 0) ∷ uncalled cs
+
+abbrev pub apart : Exception → Exception
+apart (method_candidates f vs cs t) = method_candidates f vs (placeless cs) t
+apart (method_ambiguity f vs cs fix) = method_ambiguity f vs (uncalled cs) fix
+apart (method_instance ty vs cs name hint) = method_instance ty vs (placeless cs) name hint
+apart other = other
+
+abbrev pub raised_apart : Raised → Raised
+raised_apart r = record { exc = apart (Raised.exc r); site = Raised.site r; callees = Raised.callees r }
+
+abbrev pub frame_apart : Frame → Frame
+frame_apart f = record {
+  slots = Frame.slots f;
+  values = Frame.values f;
+  statics = Frame.statics f;
+  handlers = Frame.handlers f;
+  excs = map raised_apart (Frame.excs f);
+  at = Frame.at f;
+  code = Frame.code f;
+}
+
+abbrev pub blot : Machine → Machine
+blot m = record {
+  frame = frame_apart (Machine.frame m);
+  process = Machine.process m;
+  flight = Machine.flight m;
+}
+
+pub placeless-twice : (cs : List (List ℕ × ℕ)) → placeless (placeless cs) ≡ placeless cs
+placeless-twice [] = refl
+placeless-twice (c ∷ cs) = ap (λ l. (c.0, 0) ∷ l) (placeless-twice cs)
+
+pub uncalled-twice : (cs : List (List ℕ × ℕ)) → uncalled (uncalled cs) ≡ uncalled cs
+uncalled-twice [] = refl
+uncalled-twice (c ∷ cs) = ap (λ l. ([], 0) ∷ l) (uncalled-twice cs)
+
+pub apart-twice : (y : Exception) → apart (apart y) ≡ apart y
+apart-twice (method_candidates f vs cs t) = rw (placeless-twice cs) refl
+apart-twice (method_ambiguity f vs cs fix) = rw (uncalled-twice cs) refl
+apart-twice (method_instance ty vs cs name hint) = rw (placeless-twice cs) refl
+apart-twice other = refl
+
+pub excs-twice : (rs : List Raised) → map raised_apart (map raised_apart rs) ≡ map raised_apart rs
+excs-twice [] = refl
+excs-twice (r ∷ rs) = rw (apart-twice (Raised.exc r), excs-twice rs) refl
+
+pub frame-twice : (f : Frame) → frame_apart (frame_apart f) ≡ frame_apart f
+frame-twice f = rw (excs-twice (Frame.excs f)) refl
+
+pub blot-twice : (m : Machine) → blot (blot m) ≡ blot m
+blot-twice m = rw (excs-twice (Frame.excs (Machine.frame m))) refl
+
+-- Neither the decision to catch nor the value that a catch block sees depends on them.
+pub catchable-apart : (y : Exception) → catchable (apart y) ≡ catchable y
+catchable-apart (method_candidates f vs cs t) = refl
+catchable-apart (method_ambiguity f vs cs fix) = refl
+catchable-apart (method_instance ty vs cs name hint) = refl
+catchable-apart other = refl
+
+value-apart : (ss : List Seal) (y : Exception) (ds : pr.Defs)
+    → rf.exception_value ss (apart y) ds ≡ rf.exception_value ss y ds
+value-apart ss (method_candidates f vs cs t) ds = refl
+value-apart ss (method_ambiguity f vs cs fix) ds = refl
+value-apart ss (method_instance ty vs cs name hint) ds = refl
+value-apart ss other ds = refl
+
+-- ---- The same but for places
+
+abbrev pub step_apart : {A : Type 0} → Step A → Step A
+step_apart (done a) = done a
+step_apart (stop y) = stop (apart y)
+
+abbrev pub faded : {A : Type 0} → Step A × Machine → Step A × Machine
+faded r = (step_apart r.0, blot r.1)
+
+abbrev pub Alike : {A : Type 0} → MS Machine A → MS Machine A → Type 0
+Alike k h = (m n : Machine) → blot m ≡ blot n → faded (k m) ≡ faded (h n)
+
+value_or : {A : Type 0} → A → Step A → A
+value_or a (done b) = b
+value_or a (stop y) = a
+
+is_done : {A : Type 0} → Step A → Bool
+is_done (done a) = true
+is_done (stop y) = false
+
+-- A stop is the same stop whatever the step would have given.
+stop_of : {A B : Type 0} → Exception → Step A × Machine → Step B × Machine
+stop_of d (done a, m) = (stop d, m)
+stop_of d (stop y, m) = (stop y, m)
+
+pub alike-bind_step :
+    {A B : Type 0} (x y : Step A × Machine) (k h : A → MS Machine B)
+    → faded x ≡ faded y
+    → ((a : A) → Alike (k a) (h a))
+    → faded (bind_step x k) ≡ faded (bind_step y h)
+unfolding value_or is_done stop_of
+alike-bind_step (done a, m) (done b, n) k h e f =
+    f a m n (ap (λ r. r.1) e) ∙ ap (λ c. faded (h c n)) (ap (λ r. value_or a r.0) e)
+alike-bind_step (stop y, m) (stop z, n) k h e f = ap (stop_of y) e
+alike-bind_step (done a, m) (stop z, n) k h e f = absurd (true≢false (ap (λ r. is_done r.0) e))
+alike-bind_step (stop y, m) (done b, n) k h e f =
+    absurd (true≢false (sym (ap (λ r. is_done r.0) e)))
+
+pub alike-bind :
+    {A B : Type 0} (x y : MS Machine A) (k h : A → MS Machine B)
+    → Alike x y
+    → ((a : A) → Alike (k a) (h a))
+    → Alike (bind x k) (bind y h)
+alike-bind x y k h e f m n o = alike-bind_step (x m) (y n) k h (e m n o) f
+
+-- What doesn't see the places is alike; so is what does from a machine with and without them.
+pub alike-from : {A : Type 0} (k : MS Machine A)
+    → ((m : Machine) → faded (k (blot m)) ≡ faded (k m))
+    → Alike k k
+alike-from k h m n o = sym (h m) ∙ ap (λ u. faded (k u)) o ∙ h n
+
+pub alike-blind : {A : Type 0} (k : MS Machine A) → Blind blot k → Alike k k
+alike-blind k h = alike-from k λ m. ap faded (h m) ∙ ap (λ u. (step_apart (k m).0, u)) (blot-twice (k m).1)
+
+alike-cond : {A : Type 0} (c : Bool) (k h : MS Machine A) → Alike k k → Alike h h → Alike (cond c k h) (cond c k h)
+alike-cond true k h a b = a
+alike-cond false k h a b = b
+
+-- ---- The list of exceptions being handled
+
+top-apart : (rs : List Raised) → top (map raised_apart rs) ≡ opt_map raised_apart (top rs)
+top-apart rs = top-map raised_apart rs
+
+-- ---- Reading and writing
+
+put_value-blot : (j : ℕ) (v : Value) (m : Machine) → put_value j v (blot m) ≡ blot (put_value j v m)
+put_value-blot j v m = refl
+
+pub blind-stored : (j : ℕ) → (v : Value) → Blind blot (stored j v)
+blind-stored j v m = ap (λ u. (done next, u)) (put_value-blot j v m)
+
+blind-read : (ci : Code) (x : Operand) → Blind blot (read_m ci x)
+blind-read ci (i.slot s) m = refl
+blind-read ci (i.ssa j) m = refl
+blind-read ci (i.global i.main n) m = refl
+blind-read ci (i.global i.base n) m = refl
+blind-read ci (i.global i.core n) m = refl
+blind-read ci (i.global (i.user k) n) m = refl
+blind-read ci (i.literal v) m = refl
+
+blind-reads : (ci : Code) (xs : List Operand) → Blind blot (traverse (read_m ci) xs)
+blind-reads ci [] m = refl
+blind-reads ci (x ∷ xs) m =
+    blind-bind blot (read_m ci x) _ (blind-read ci x)
+      (λ v. blind-bind blot (traverse (read_m ci) xs) _ (blind-reads ci xs) λ vs u. refl) m
+
+-- A builtin acts on the process alone.
+blind-invoke : (n : List ℕ) (vs : List Value) → Blind blot (invoke n vs)
+blind-invoke n vs m = refl
+
+blind-callee : (ci : Code) (f : Operand)  → Blind blot (callee_m ci f)
+blind-callee ci (i.global i.main n) m = refl
+blind-callee ci (i.global i.base n) m = refl
+blind-callee ci (i.global i.core n) m = refl
+blind-callee ci (i.global (i.user k) n) m = refl
+blind-callee ci (i.slot s) m =
+    blind-bind blot (read_m ci (i.slot s)) (λ v. throw unsupported) (blind-read ci (i.slot s))
+      (λ v u. refl) m
+blind-callee ci (i.ssa j) m =
+    blind-bind blot (read_m ci (i.ssa j)) (λ v. throw unsupported) (blind-read ci (i.ssa j))
+      (λ v u. refl) m
+blind-callee ci (i.literal v) m =
+    blind-bind blot (read_m ci (i.literal v)) (λ w. throw unsupported)
+      (blind-read ci (i.literal v)) (λ w u. refl) m
+
+blind-apply_type : (vs : List Value) → Blind blot (apply_type_m vs)
+blind-apply_type vs m = refl
+
+blind-where_m : (n : List ℕ) (vs : List Value) → Blind blot (where_m n vs)
+blind-where_m n vs m = refl
+
+-- A declaration (#2525) changes the globals alone.
+pub blind-declare_global_m : (vs : List Value) → Blind blot (declare_global_m vs)
+blind-declare_global_m vs m = grind
+
+-- Marking a struct's `const` fields (#3211) changes the definitions alone.
+blind-constfields_m : (vs : List Value) → Blind blot (constfields_m vs)
+blind-constfields_m vs m = refl
+
+-- A constant `Core.declare_const` binds (#2877) doesn't see the trace; nor does the builtin's call.
+blind-declare_const_call : (vs : List Value) → Blind blot (declare_const_call vs)
+blind-declare_const_call vs m =
+    elim (md.const_target vs (globals_of (Machine.process m)) (modules_of (Machine.process m)))
+        as (λ o.
+          md.const_target vs (globals_of (Machine.process m)) (modules_of (Machine.process m)) ≡ o
+          → declare_const_call vs (blot m)
+            ≡ ((declare_const_call vs m).0, blot (declare_const_call vs m).1)) [
+              | some a ↦ λ e. grind e
+              | none ↦ λ e. grind (e, blind-invoke (bytes "declare_const") vs m)
+            ]
+      refl
+
+blind-decl_op_m : (n : List ℕ) (vs : List Value) → Blind blot (decl_op_m n vs)
+blind-decl_op_m n vs =
+    blind-cond blot (same_bytes n (bytes "#constfields")) (constfields_m vs)
+      (cond (same_bytes n (bytes "declare_const")) (declare_const_call vs) (declare_global_m vs))
+      (blind-constfields_m vs)
+      (blind-cond blot (same_bytes n (bytes "declare_const")) (declare_const_call vs) (declare_global_m vs)
+        (blind-declare_const_call vs) (blind-declare_global_m vs))
+
+blind-builtin_call :
+    (ci : Code) (f : Operand) (args : List Operand)  
+    → Blind blot (builtin_call ci f args)
+blind-builtin_call ci f args = blind-bind blot (callee_m ci f) _ (blind-callee ci f) λ n.
+    blind-bind blot (traverse (read_m ci) args) _ (blind-reads ci args) λ vs.
+      blind-cond blot (is_apply_type f) (apply_type_m vs)
+        (cond (is_where_op f) (where_m n vs)
+          (cond (is_declare_op f) (decl_op_m n vs) (invoke n vs)))
+        (blind-apply_type vs)
+        (blind-cond blot (is_where_op f) (where_m n vs)
+          (cond (is_declare_op f) (decl_op_m n vs) (invoke n vs)) (blind-where_m n vs)
+          (blind-cond blot (is_declare_op f) (decl_op_m n vs) (invoke n vs) (blind-decl_op_m n vs)
+            (blind-invoke n vs)))
+
+-- ---- Calls
+
+blind-kwcall : (ci : Code) (xs : List Operand)  → Blind blot (kwcall_m ci xs)
+blind-kwcall ci [] m = refl
+blind-kwcall ci [ x ] m = refl
+blind-kwcall ci (nt ∷ f ∷ args) m =
+    blind-bind blot (read_m ci nt) _ (blind-read ci nt)
+      (λ a. blind-bind blot (read_m ci f) _ (blind-read ci f) λ fv.
+        blind-bind blot (traverse (read_m ci) args) _ (blind-reads ci args) λ vs u. refl)
+      m
+
+blind-ready : (k : MS Machine Value) → Blind blot k → Blind blot (ready_m k)
+blind-ready k h m = ap (λ r. (map_step ready r.0, r.1)) (h m)
+
+pub blind-plain : (k : MS Machine Control) → Blind blot k → Blind blot (plain_m k)
+blind-plain k h m = ap (λ r. (map_step plain r.0, r.1)) (h m)
+
+blind-s_apply : (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value)
+    → Blind blot (s_apply bs dl fv vs)
+blind-s_apply bs dl fv vs m = grind
+
+blind-probe : (fv : Value) (xs : List Value) (m : Machine)
+    → probe fv xs (blot m) ≡ ((probe fv xs m).0, blot (probe fv xs m).1)
+blind-probe fv xs m = grind
+
+-- A function a program's method made Base's (#3247): its call is `s_apply`'s or refused.
+blind-made_found :
+    (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched)
+    → Blind blot (made_found bs dl fv vs o)
+blind-made_found bs dl fv vs (some (Runs k)) = λ m. grind (blind-s_apply bs dl fv vs m)
+blind-made_found bs dl fv vs (some NoMethod) = λ m. refl
+blind-made_found bs dl fv vs (some (Ambiguous a)) = λ m. refl
+blind-made_found bs dl fv vs (some GaveUp) = λ m. refl
+blind-made_found bs dl fv vs none = λ m. refl
+
+blind-s_fn :
+    (bs : Option (List Code)) (dl : ℕ) (fv : Value) (vs : List Value) → Blind blot (s_fn bs dl fv vs)
+blind-s_fn bs dl fv vs m =
+    let bp = blind-probe fv vs m in
+    let bf = blind-made_found bs dl fv vs (probe fv vs m).0 (probe fv vs m).1 in
+    grind (bp, bf, blind-s_apply bs dl fv vs m)
+
+-- The world ask (#3540 B1) reads the store's newest version, not the trace.
+blind-world_m : Blind blot world_m
+blind-world_m m = grind
+
+-- A builtin with no method bodies: the world ask, or `invoke`.
+-- A pointer cast's value or ask, the machine as it was; any other call `k`'s (#3380 K2a).
+blind-ptr_or :
+    (n : List ℕ) (vs : List Value) (k : MS Machine Called) → Blind blot k → Blind blot (ptr_or n vs k)
+blind-ptr_or n vs k hk m =
+    elim (ptr_called (defs_of (Machine.process m)) n vs)
+        as (λ o.
+          ptr_called (defs_of (Machine.process m)) n vs ≡ o
+          → ptr_or n vs k (blot m) ≡ ((ptr_or n vs k m).0, blot (ptr_or n vs k m).1)) [
+            | some c ↦ λ p. grind only p
+            | none ↦ λ p. grind only (p, hk m)
+          ]
+      refl
+
+blind-invoked : (n : List ℕ) (vs : List Value) → Blind blot (invoked n vs)
+blind-invoked n vs =
+    blind-cond blot (world_ask n vs) world_m (ptr_or n vs (ready_m (invoke n vs))) blind-world_m
+      (blind-ptr_or n vs (ready_m (invoke n vs)) (blind-ready _ (blind-invoke n vs)))
+
+-- The arguments read, then a builtin or a method called; with no method bodies, `bare_m` (#1801, #2435).
+blind-builtin : (ci : Code) (n : List ℕ) (args : List Operand) 
+    → Blind blot (bind (traverse (read_m ci) args) λ vs. invoked n vs)
+blind-builtin ci n args =
+    blind-bind blot (traverse (read_m ci) args) (λ vs. invoked n vs) (blind-reads ci args)
+      λ vs. blind-invoked n vs
+
+blind-builtin_called :
+    (ci : Code) (f : Operand) (args : List Operand)  
+    → Blind blot (builtin_called ci f args)
+blind-builtin_called ci f args =
+    blind-cond blot (own_op f) (ready_m (builtin_call ci f args))
+      (bind (callee_m ci f) λ n. bind (traverse (read_m ci) args) λ vs. invoked n vs)
+      (blind-ready _ (blind-builtin_call ci f args))
+      (blind-bind blot (callee_m ci f) _ (blind-callee ci f) λ n. blind-builtin ci n args)
+
+-- A value called with no method bodies (#2435): its definitions may change, its trace doesn't.
+blind-bare : (fv : Value) (vs : List Value) → Blind blot (ready_m (bare_m fv vs))
+blind-bare fv vs m = grind
+
+blind-method :
+    (bs : Option (List Code)) (ci : Code) (fv : Value) (args : List Operand) 
+    → Blind blot (
+        bind
+          (traverse (read_m ci) args)
+          λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+blind-method bs ci fv args =
+    blind-bind blot (traverse (read_m ci) args)
+      (λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+      (blind-reads ci args)
+      λ vs.
+        blind-cond blot (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs))
+          (blind-s_fn bs (decl_of fv) fv vs) (blind-bare fv vs)
+
+-- ---- The program's methods of Base's functions (#2064): dispatch reads and grows only the store.
+
+blind-hidden : (n : List ℕ) (e : Exception) → Blind blot (hidden n e)
+blind-hidden n e m = grind λ (fv : Value) (xs : List Value). blind-probe fv xs m
+
+blind-deferred_found :
+    (bs : Option (List Code)) (fv : Value) (vs : List Value) (x : Exception)
+    (o : Option Dispatched)
+    → Blind blot (deferred_found bs fv vs x o)
+blind-deferred_found bs fv vs x (some NoMethod) = λ m. refl
+blind-deferred_found bs fv vs x (some (Runs k)) = blind-s_apply bs (decl_of fv) fv vs
+blind-deferred_found bs fv vs x (some (Ambiguous a)) = λ m. grind (blind-s_apply bs (decl_of fv) fv vs m)
+blind-deferred_found bs fv vs x (some GaveUp) = λ m. refl
+blind-deferred_found bs fv vs x none = λ m. refl
+
+blind-deferred : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (x : Exception)
+    → Blind blot (deferred bs n vs x)
+blind-deferred bs n vs x m =
+    elim (b.fn_of_op (b.op_of n))
+        as (λ o.
+          b.fn_of_op (b.op_of n) ≡ o
+          → deferred bs n vs x (blot m) ≡ left_after blot (deferred bs n vs x m)) [
+            | none ↦ λ h2. grind only h2
+            | some fv ↦ λ h2.
+                let bp = blind-probe fv vs m in
+                let bf = blind-deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1 in
+                grind (h2, bp, bf)
+          ]
+      refl
+
+blind-settled :
+    (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (r : Step Called × Machine)
+    → settled bs n vs (r.0, blot r.1) ≡ left_after blot (settled bs n vs r)
+blind-settled bs n vs (done c, m) = refl
+blind-settled bs n vs (stop x, m) =
+    elim (defers x)
+        as (λ c.
+          defers x ≡ c
+          → settled bs n vs (stop x, blot m) ≡ left_after blot (settled bs n vs (stop x, m))) [
+            | false ↦ λ h. grind only h
+            | true ↦ λ h. grind only (h, blind-deferred bs n vs x m)
+          ]
+      refl
+
+-- `builtin_run`'s answer once the builtin ran, `r`, is blind to `after t` (#3307): a lemma of its own, so that
+-- `blind-builtin_run` needn't unfold the builtins' process calls (`call_process`), which outgrew `grind`.
+blind-builtin_run-ran :
+    (bs : Option (List Code)) (n : List ℕ) (vs : List Value) (r : Step Value × Machine)
+    → elim r.0 as (λ x. Step Called × Machine) [
+      | done v ↦ (done (ready v), blot r.1)
+      | stop e ↦ settled bs n vs (hidden n e (blot r.1))
+    ]
+      ≡ ((elim r.0 as (λ x. Step Called × Machine) [
+        | done v ↦ (done (ready v), r.1)
+        | stop e ↦ settled bs n vs (hidden n e r.1)
+      ]).0,
+          blot
+            (elim r.0 as (λ x. Step Called × Machine) [
+              | done v ↦ (done (ready v), r.1)
+              | stop e ↦ settled bs n vs (hidden n e r.1)
+            ]).1)
+blind-builtin_run-ran bs n vs (done v, m) = refl
+blind-builtin_run-ran bs n vs (stop e, m) =
+    grind only (blind-hidden n e m, blind-settled bs n vs (hidden n e m))
+
+blind-invoke_settled :
+    (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind blot (invoke_settled bs n vs)
+blind-invoke_settled bs n vs m =
+    grind only (blind-invoke n vs m, blind-builtin_run-ran bs n vs (invoke n vs m))
+
+blind-builtin_run :
+    (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind blot (builtin_run bs n vs)
+blind-builtin_run bs n vs m =
+    elim (world_ask n vs)
+        as (λ c.
+          world_ask n vs ≡ c → builtin_run bs n vs (blot m) ≡ left_after blot (builtin_run bs n vs m)) [
+            | true ↦ λ w. grind only (w, blind-world_m m)
+            | false ↦ λ w.
+                grind only
+                  (w, blind-ptr_or n vs (invoke_settled bs n vs) (blind-invoke_settled bs n vs) m)
+          ]
+      refl
+
+blind-guarded :
+    (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind blot (guarded bs n vs)
+blind-guarded bs n vs m =
+    let ds = pr.Defs.decls (defs_of (Machine.process m)) in
+    let R =
+      made_reach (seals_of (Machine.process m)) (defs_of (Machine.process m))
+        (base_globals_of (Machine.process m)) n vs in
+    elim (eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs)
+        as (λ c.
+          eq_inside (seals_of (Machine.process m)) (defs_of (Machine.process m)) n vs ≡ c
+          → guarded bs n vs (blot m) ≡ left_after blot (guarded bs n vs m)) [
+            | true ↦ λ h. grind only h
+            | false ↦ λ h.
+                elim (closed n
+                      && all_owned ds vs
+                      && not (any_base (seals_of (Machine.process m)) vs))
+                    as (λ c.
+                      closed n
+                          && all_owned ds vs
+                          && not (any_base (seals_of (Machine.process m)) vs)
+                        ≡ c
+                      → guarded bs n vs (blot m) ≡ left_after blot (guarded bs n vs m)) [
+                        | true ↦ λ h2. grind only (h, h2)
+                        | false ↦ λ h2.
+                            elim R
+                                as (λ c.
+                                  R ≡ c
+                                  → guarded bs n vs (blot m) ≡ left_after blot (guarded bs n vs m)) [
+                                    | true ↦ λ h3. grind only (h, h2, h3)
+                                    | false ↦
+                                        λ h3. grind only (h, h2, h3, blind-builtin_run bs n vs m)
+                                  ]
+                              refl
+                      ]
+                  refl
+          ]
+      refl
+
+blind-s_found :
+    (bs : Option (List Code)) (n : List ℕ) (fv : Value) (vs : List Value) (o : Option Dispatched)
+    → Blind blot (s_found bs n fv vs o)
+blind-s_found bs n fv vs (some NoMethod) = blind-guarded bs n vs
+blind-s_found bs n fv vs (some (Runs k)) =
+    λ m. grind (blind-guarded bs n vs m, blind-s_apply bs (decl_of fv) fv vs m)
+blind-s_found bs n fv vs (some (Ambiguous a)) = blind-s_apply bs (decl_of fv) fv vs
+blind-s_found bs n fv vs (some GaveUp) = λ m. refl
+blind-s_found bs n fv vs none = blind-guarded bs n vs
+
+-- A keyword call (#1851): the sorter's entry, or `kw_values` (`kw_m`, which changes nothing, or the builtin's call).
+blind-kw_values : (vs : List Value) → Blind blot (kw_values vs)
+blind-kw_values (a ∷ fv ∷ vs) m = refl
+blind-kw_values [ a ] m = blind-invoke (bytes "kwcall") [ a ] m
+blind-kw_values [] m = blind-invoke (bytes "kwcall") [] m
+
+blind-s_kw_found :
+    (bs : Option (List Code)) (kf : Value) (vs : List Value) (o : Option Dispatched)
+    → Blind blot (s_kw_found bs kf vs o)
+blind-s_kw_found bs kf vs (some NoMethod) = blind-ready _ (blind-kw_values vs)
+blind-s_kw_found bs kf vs (some (Runs k)) = blind-s_apply bs (decl_of kf) kf vs
+blind-s_kw_found bs kf vs (some (Ambiguous x)) = blind-s_apply bs (decl_of kf) kf vs
+blind-s_kw_found bs kf vs (some GaveUp) = blind-ready _ (blind-kw_values vs)
+blind-s_kw_found bs kf vs none = blind-ready _ (blind-kw_values vs)
+
+blind-s_kw : (bs : Option (List Code)) (vs : List Value) → Blind blot (s_kw bs vs)
+blind-s_kw bs vs m =
+    elim (b.fn_of_op (b.op_of (bytes "kwcall")))
+        as (λ o.
+          b.fn_of_op (b.op_of (bytes "kwcall")) ≡ o
+          → s_kw bs vs (blot m) ≡ left_after blot (s_kw bs vs m)) [
+            | none ↦ λ h. grind only (h, blind-ready _ (blind-kw_values vs) m)
+            | some kf ↦ λ h.
+                let bp = blind-probe kf vs m in
+                let bf = blind-s_kw_found bs kf vs (probe kf vs m).0 (probe kf vs m).1 in
+                grind only (h, bp, bf)
+          ]
+      refl
+
+-- Base's binding by a name no builtin holds (#2730), or the builtin's refusal: `read_base` reads Base's
+-- globals, which `after t` leaves as they are.
+blind-s_base : (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind blot (s_base bs n vs)
+blind-s_base bs n vs m =
+    elim (read_base (frame_at m) n (Machine.process m))
+        as (λ r.
+          read_base (frame_at m) n (Machine.process m) ≡ r
+          → s_base bs n vs (blot m) ≡ left_after blot (s_base bs n vs m)) [
+            | ok fv ↦ λ h. grind only (h, blind-s_fn bs (decl_of fv) fv vs m)
+            | thrown e ↦ λ h. grind only (h, blind-guarded bs n vs m)
+          ]
+      refl
+
+blind-s_builtin :
+    (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind blot (s_builtin bs n vs)
+blind-s_builtin bs n vs m =
+    elim (same_bytes n (bytes "kwcall"))
+        as (λ c.
+          same_bytes n (bytes "kwcall") ≡ c
+          → s_builtin bs n vs (blot m) ≡ left_after blot (s_builtin bs n vs m)) [
+            | true ↦ λ hk. grind only (hk, blind-s_kw bs vs m)
+            | false ↦ λ hk.
+                elim (eqb (b.op_of n) 0)
+                    as (λ c.
+                      eqb (b.op_of n) 0 ≡ c
+                      → s_builtin bs n vs (blot m) ≡ left_after blot (s_builtin bs n vs m)) [
+                        | true ↦ λ h0. grind only (hk, h0, blind-s_base bs n vs m)
+                        | false ↦ λ h0.
+                            elim (may_take n vs || meets_base n vs m)
+                                as (λ c.
+                                  (may_take n vs || meets_base n vs m) ≡ c
+                                  → s_builtin bs n vs (blot m)
+                                    ≡ left_after blot (s_builtin bs n vs m)) [
+                                      | false ↦
+                                          λ h. grind only (hk, h0, h, blind-guarded bs n vs m)
+                                      | true ↦ λ h.
+                                          elim (b.fn_of_op (b.op_of n))
+                                              as (λ o.
+                                                b.fn_of_op (b.op_of n) ≡ o
+                                                → s_builtin bs n vs (blot m)
+                                                  ≡ left_after blot (s_builtin bs n vs m)) [
+                                                    | none ↦ λ h2.
+                                                        grind only
+                                                          (hk, h0, h, h2, blind-guarded bs n vs m)
+                                                    | some fv ↦ λ h2.
+                                                        let bp = blind-probe fv vs m in
+                                                        let bf =
+                                                          blind-s_found bs n fv vs
+                                                          (probe fv vs m).0 (probe fv vs m).1 in
+                                                        grind only (hk, h0, h, h2, bp, bf)
+                                                  ]
+                                            refl
+                                    ]
+                              refl
+                      ]
+                  refl
+          ]
+      refl
+
+blind-s_named :
+    (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) 
+    → Blind blot (s_named bs ci f args)
+blind-s_named bs ci f args = blind-bind blot (callee_m ci f) _ (blind-callee ci f) λ n.
+    blind-bind blot (traverse (read_m ci) args) _ (blind-reads ci args) λ vs.
+      blind-cond blot (is_apply_type f) (ready_m (apply_type_m vs))
+        (cond (is_where_op f) (ready_m (where_m n vs))
+          (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)))
+        (blind-ready _ (blind-apply_type vs))
+        (blind-cond blot (is_where_op f) (ready_m (where_m n vs))
+          (cond (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs))
+          (blind-ready _ (blind-where_m n vs))
+          (blind-cond blot (is_declare_op f) (ready_m (decl_op_m n vs)) (s_builtin bs n vs)
+            (blind-ready _ (blind-decl_op_m n vs)) (blind-s_builtin bs n vs)))
+
+blind-opened :
+    (bs : Option (List Code)) (ci : Code) (n : List ℕ) (args : List Operand) 
+    → Blind blot (
+        cond
+          (has_bodies bs)
+          (bind (traverse (read_m ci) args) λ vs. s_builtin bs n vs)
+          (bind (traverse (read_m ci) args) λ vs. invoked n vs))
+blind-opened bs ci n args =
+    blind-cond blot (has_bodies bs) _ _
+      (blind-bind blot (traverse (read_m ci) args) (λ vs. s_builtin bs n vs) (blind-reads ci args)
+        λ vs. blind-s_builtin bs n vs)
+      (blind-builtin ci n args)
+
+blind-s_user_call :
+    (bs : Option (List Code)) (ci : Code) (f : Operand) (args : List Operand) 
+    → Blind blot (s_user_call bs ci f args)
+blind-s_user_call bs ci f args = blind-bind blot (read_m ci f) _ (blind-read ci f) λ fv.
+    elim (b.builtin_of fv)
+      as (λ o. Blind blot (elim o [
+        | some n ↦
+            cond (has_bodies bs) (bind (traverse (read_m ci) args) λ vs. s_builtin bs n vs)
+              (bind (traverse (read_m ci) args) λ vs. invoked n vs)
+        | none ↦
+            bind (traverse (read_m ci) args)
+              λ vs. cond (has_bodies bs) (s_fn bs (decl_of fv) fv vs) (ready_m (bare_m fv vs))
+      ])) [ some n ↦ blind-opened bs ci n args | none ↦ blind-method bs ci fv args ]
+
+-- A value called on values (#2084): a builtin's, or a method's.
+blind-s_value_call :
+    (bs : Option (List Code)) (fv : Value) (vs : List Value) → Blind blot (s_value_call bs fv vs)
+blind-s_value_call bs fv vs m =
+    elim (b.builtin_of fv)
+        as (λ o.
+          b.builtin_of fv ≡ o
+          → s_value_call bs fv vs (blot m) ≡ left_after blot (s_value_call bs fv vs m)) [
+            | some n ↦ λ h. grind (h,
+                blind-cond blot (has_bodies bs) (s_builtin bs n vs) (invoked n vs)
+                  (blind-s_builtin bs n vs) (blind-invoked n vs) m)
+            | none ↦ λ h. grind (h,
+                blind-cond blot (has_bodies bs) (s_fn bs (decl_of fv) fv vs)
+                  (throw (not_callable fv vs)) (blind-s_fn bs (decl_of fv) fv vs) (λ m2. refl) m)
+          ]
+      refl
+
+blind-s_splat_args : (ci : Code) (args : List Operand) 
+    → Blind blot (s_splat_args ci args)
+blind-s_splat_args ci args =
+    blind-bind blot (traverse (read_m ci) args) _ (blind-reads ci args) λ cs m. refl
+
+blind-s_splat : (bs : Option (List Code)) (ci : Code) (xs : List Operand) 
+    → Blind blot (s_splat_m bs ci xs)
+blind-s_splat bs ci [] m = refl
+blind-s_splat bs ci [ x ] m = refl
+blind-s_splat bs ci (it ∷ f ∷ args) m =
+    blind-bind blot (read_m ci it) _ (blind-read ci it)
+      (λ iv. blind-cond blot (is_apply_type f) _ _
+        (blind-bind blot (s_splat_args ci args) _ (blind-s_splat_args ci args)
+          λ vs. blind-ready _ (blind-apply_type vs))
+        (blind-bind blot (read_m ci f) _ (blind-read ci f) λ fv.
+          blind-bind blot (s_splat_args ci args) _ (blind-s_splat_args ci args)
+            λ vs. blind-s_value_call bs fv vs))
+      m
+
+blind-s_kwcall : (bs : Option (List Code)) (ci : Code) (xs : List Operand) 
+    → Blind blot (s_kwcall_m bs ci xs)
+blind-s_kwcall bs ci xs =
+    blind-bind blot (traverse (read_m ci) xs) _ (blind-reads ci xs) λ vs. blind-s_kw bs vs
+
+-- ---- Statements
+
+blind-store : (x : Target) (v : Value) → Blind blot (store x v)
+blind-store x v m = grind
+
+pub blind-deliver : (d : Dest)  (v : Value) → Blind blot (deliver d v)
+blind-deliver (to_ssa j) v m = blind-stored j v m
+blind-deliver (to_place x) v m = blind-store x v m
+
+blind-on_called : (d : Dest)  (c : Called) → Blind blot (on_called d c)
+blind-on_called d (ready v) m = blind-plain (deliver d v) (blind-deliver d v) m
+blind-on_called d (enter k fr) m = refl
+blind-on_called d (asked q) m = refl
+
+-- A foreign call's reply, delivered: the binding sees only the request, and the delivery is blind.
+pub blind-replied : (d : Dest)  (o : Outcome) → Blind blot (replied d o)
+blind-replied d (ok v) m = blind-deliver d v m
+blind-replied d (thrown y) m = refl
+
+-- A foreign call taken (#3380): an entry eval answers itself is delivered blind; any other is asked.
+blind-own_or_ask :
+    (d : Dest)  (o : Option Outcome) (q : Request) → Blind blot (own_or_ask d o q)
+blind-own_or_ask d (some o) q m = blind-plain (replied d o) (blind-replied d o) m
+blind-own_or_ask d none q m = refl
+
+blind-s_foreign :
+    (f : Foreign) (d : Dest)  (vs : List Value) → Blind blot (s_foreign f d vs)
+blind-s_foreign f d vs m =
+    blind-own_or_ask d
+      (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
+      (call_request (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs) m
+
+-- The drivers' state with the events `t` before its machine's own.
+blind-declare : (f : List ℕ) → Blind blot (declare_m f)
+blind-declare f m = grind
+
+blind-define_vals : (e : Exception) (dl : Node) (vs : List Value) (k : ℕ) (va : Bool)
+    → Blind blot (define_vals e dl vs k va)
+blind-define_vals e dl vs k va m = grind
+
+-- A method of an imported function (#2354): the import is read from the modules and Base's bindings, which
+-- the trace isn't.
+blind-define_import :
+    (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) 
+    → Blind blot (define_import ci f ts k va)
+blind-define_import ci f ts k va m = grind λ (dl : ℕ).
+    blind-bind blot (traverse (read_m ci) ts) (λ vs. define_vals (refused 1570) (Nominal dl) vs k va)
+      (blind-reads ci ts) (λ vs. blind-define_vals (refused 1570) (Nominal dl) vs k va) m
+
+blind-define_typed : (vs : List Value) (k : ℕ) (va : Bool) → Blind blot (define_typed vs k va)
+blind-define_typed vs k va m = grind
+
+blind-define : (ci : Code) (f : List ℕ) (ts : List Operand) (k : ℕ) (va : Bool) 
+    → Blind blot (define_m ci f ts k va)
+blind-define ci f ts k va m =
+    elim (eqb (length f) 0)
+        as (λ c.
+          eqb (length f) 0 ≡ c
+          → define_m ci f ts k va (blot m)
+            ≡ ((define_m ci f ts k va m).0, blot (define_m ci f ts k va m).1)) [
+              | true ↦ λ e. grind (e,
+                  blind-bind blot (traverse (read_m ci) ts) (λ vs. define_typed vs k va)
+                    (blind-reads ci ts) (λ vs. blind-define_typed vs k va) m)
+              | false ↦ λ e. grind only (e,
+                  λ (c : Node).
+                    blind-bind blot (traverse (read_m ci) ts)
+                      (λ vs. define_vals unsupported c vs k va) (blind-reads ci ts)
+                      (λ vs. blind-define_vals unsupported c vs k va) m,
+                  blind-define_import ci f ts k va m)
+            ]
+      refl
+
+blind-define_wvals :
+    (dl : Node) (vs ws : List Value) (k : ℕ) (va : Bool) → Blind blot (define_wvals dl vs ws k va)
+blind-define_wvals dl vs ws k va m = grind
+
+blind-define_wtyped :
+    (vs ws : List Value) (k : ℕ) (va : Bool) → Blind blot (define_wtyped vs ws k va)
+blind-define_wtyped vs ws k va m = grind
+
+blind-define_where :
+    (ci : Code) (f : List ℕ) (ts vs : List Operand) (k : ℕ) (va : Bool) 
+    → Blind blot (define_where ci f ts vs k va)
+blind-define_where ci f ts vs k va m =
+    elim (eqb (length f) 0)
+        as (λ c.
+          eqb (length f) 0 ≡ c
+          → define_where ci f ts vs k va (blot m)
+            ≡ ((define_where ci f ts vs k va m).0, blot (define_where ci f ts vs k va m).1)) [
+              | true ↦ λ e. grind (e,
+                  blind-bind blot (traverse (read_m ci) ts)
+                    (λ xs. bind (traverse (read_m ci) vs) λ ws. define_wtyped xs ws k va)
+                    (blind-reads ci ts)
+                    (λ xs.
+                      blind-bind blot (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws k va)
+                        (blind-reads ci vs) λ ws. blind-define_wtyped xs ws k va)
+                    m)
+              | false ↦ λ e. grind (e,
+                  λ (c : Node).
+                    blind-bind blot (traverse (read_m ci) ts)
+                      (λ xs. bind (traverse (read_m ci) vs) λ ws. define_wvals c xs ws k va)
+                      (blind-reads ci ts)
+                      (λ xs.
+                        blind-bind blot (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws k va)
+                          (blind-reads ci vs) λ ws. blind-define_wvals c xs ws k va)
+                      m)
+            ]
+      refl
+
+blind-new_type : (n : List ℕ) (dc : Decl) → Blind blot (new_type n dc)
+blind-new_type n dc m = grind
+
+blind-declared_type : (n : List ℕ) (dc : Decl) → Blind blot (declared_type n dc)
+blind-declared_type n dc m = grind (blind-new_type n dc m)
+
+blind-declare_const : (n : List ℕ) (v : Value) → Blind blot (declare_const_v n v)
+blind-declare_const n v m = grind
+
+blind-declare_global : (n : List ℕ) (v : Value) → Blind blot (declare_global_v n v)
+blind-declare_global n v m = grind
+
+blind-declare_type : (n : List ℕ) (v : Value) → Blind blot (declare_type_v n v)
+blind-declare_type n v m = grind λ (dc : Decl). blind-declared_type n dc m
+
+blind-declare_struct : (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs : List Value)
+    (ninit : ℕ)
+    → Blind blot (declare_struct_v n mu fs v vs ninit)
+blind-declare_struct n mu fs v vs ninit m = grind λ (dc : Decl). blind-declared_type n dc m
+
+blind-declare_param :
+    (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value) (vs ps : List Value)
+    → Blind blot (declare_param_v n mu fs v vs ps)
+blind-declare_param n mu fs v vs ps m = grind
+
+blind-reserve_struct :
+    (j : ℕ)  (n : List ℕ) (mu : Bool) (fs : List (List ℕ)) (v : Value)
+    (ninit : ℕ)
+    → Blind blot (reserve_struct_v j n mu fs v ninit)
+blind-reserve_struct j n mu fs v ninit m = grind λ (w : Value) (u : Machine). put_value-blot j w u
+
+blind-fill_struct : (x : Value) (vs : List Value) → Blind blot (fill_struct_v x vs)
+blind-fill_struct x vs m = grind
+
+blind-new : (j : ℕ)  (vs : List Value) → Blind blot (new_m j vs)
+blind-new j vs m = grind λ (w : Value) (u : Machine). put_value-blot j w u
+
+-- A static parameter's read: the frame's, which the events before the process's own don't touch.
+blind-static_param : (bs : Option (List Code)) (ci : Code) (j k : ℕ) 
+    → Blind blot (local_step bs ci j (i.static_param k))
+blind-static_param bs ci j k m =
+    elim (static_at (Frame.statics (Machine.frame m)) k)
+        as (λ z.
+          static_at (Frame.statics (Machine.frame m)) k ≡ z
+          → local_step bs ci j (i.static_param k) (blot m)
+            ≡ ((local_step bs ci j (i.static_param k) m).0,
+                blot (local_step bs ci j (i.static_param k) m).1)) [
+                  | some v ↦ λ e. grind (e, put_value-blot j v m)
+                  | none ↦ λ e. grind e
+                ]
+      refl
+
+
+
+blind-the_exception : (i : ℕ) → Blind blot (the_exception_m i)
+blind-the_exception i m =
+    let t = top-map raised_apart (excs m) in
+    elim (top (excs m))
+        as (λ o.
+          top (excs m) ≡ o → the_exception_m i (blot m) ≡ left_after blot (the_exception_m i m)) [
+      | none ↦ λ e. rw (t, e) refl
+      | some r ↦ λ e. rw (t, e, value-apart (seals_of (Machine.process m)) (Raised.exc r) (
+          defs_of (Machine.process m))) (
+          let x = rf.exception_value (seals_of (Machine.process m)) (Raised.exc r)
+              (defs_of (Machine.process m)) in
+          elim x as (λ o.
+              elim o as (λ _. Step Control × Machine)
+                  [ some v ↦ stored i v (blot m) | none ↦ (stop (refused 1563), blot m) ]
+                ≡ left_after blot (elim o as (λ _. Step Control × Machine)
+                  [ some v ↦ stored i v m | none ↦ (stop (refused 1563), m) ])) [
+            | some v ↦ refl
+            | none ↦ refl
+          ])
+    ]
+      refl
+
+blind-enter : (ci : Code) (j l : ℕ) → Blind blot (enter_m ci j l)
+blind-enter ci j l m = rw (length-map (excs m) raised_apart) refl
+
+blind-pop : (v : Value) → Blind blot (pop_to v)
+blind-pop (int n) m = rw (map-take raised_apart n (excs m)) refl
+blind-pop other m = refl
+
+-- ---- A call: it may rethrow an exception with its places
+
+pub alike-rethrow : Alike rethrow_m rethrow_m
+alike-rethrow = alike-from rethrow_m λ m.
+    let t = top-map raised_apart (excs m) in
+    elim (top (excs m))
+        as (λ o. top (excs m) ≡ o → faded (rethrow_m (blot m)) ≡ faded (rethrow_m m)) [
+      | some r ↦ λ e. rw (t, e, blot-twice m, apart-twice (Raised.exc r)) refl
+      | none ↦ λ e. rw (t, e, blot-twice m) refl
+    ]
+      refl
+
+pub alike-s_call :
+    (bs : Option (List Code)) (ci : Code) (xs : List Operand)
+    → Alike (s_call_with bs ci xs) (s_call_with bs ci xs)
+alike-s_call bs ci [] = alike-blind (throw unsupported) λ m. refl
+alike-s_call bs ci (f ∷ args) =
+    let U = s_user_call bs ci f args in
+    let N = cond (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args) in
+    let B = cond (by_name f) N U in
+    let A = cond (is_apply_iterate f) (s_splat_m bs ci args) B in
+    let R = cond (is_rethrow f args) rethrow_m A in
+    let K = cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) in
+    alike-cond (is_kwcall f) K R
+      (alike-blind K
+        (blind-cond blot (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args))
+          (blind-s_kwcall bs ci args) (blind-ready (kwcall_m ci args) (blind-kwcall ci args))))
+      (alike-cond (is_rethrow f args) rethrow_m A alike-rethrow
+        (alike-blind A
+          (blind-cond blot (is_apply_iterate f) (s_splat_m bs ci args) B (blind-s_splat bs ci args)
+            (blind-cond blot (by_name f) N U
+              (blind-cond blot (has_bodies bs) (s_named bs ci f args) (builtin_called ci f args)
+                (blind-s_named bs ci f args) (blind-builtin_called ci f args))
+              (blind-s_user_call bs ci f args)))))
+
+pub alike-s_rhs :
+    (bs : Option (List Code)) (ci : Code) (x : Rhs) → Alike (s_rhs_with bs ci x) (s_rhs_with bs ci x)
+alike-s_rhs bs ci (i.rhs_call xs) = alike-s_call bs ci xs
+alike-s_rhs bs ci (i.rhs_atom x) = alike-blind (ready_m (read_m ci x)) (blind-ready _ (blind-read ci x))
+
+-- **A statement** from two machines that are the same but for places ends the same but for places. Its
+-- calls and assignments may rethrow; the others don't see the places, one line each.
+pub alike-s_step : (bs : Option (List Code)) (ci : Code) (j : ℕ) (st : XStmt)
+    → Alike (s_step bs ci j st) (s_step bs ci j st)
+alike-s_step bs ci j (julia (i.call xs)) =
+    alike-bind _ _ (on_called (to_ssa j)) (on_called (to_ssa j)) (alike-s_call bs ci xs)
+      λ c. alike-blind _ (blind-on_called (to_ssa j) c)
+alike-s_step bs ci j (julia (i.assign x r)) =
+    alike-bind _ _ (on_called (to_place x)) (on_called (to_place x)) (alike-s_rhs bs ci r)
+      λ c. alike-blind _ (blind-on_called (to_place x) c)
+alike-s_step bs ci j (julia (i.atom x)) =
+    alike-blind (s_step bs ci j (julia (i.atom x))) λ m.
+     
+    blind-plain _ (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v. blind-stored j v) m
+alike-s_step bs ci j (julia (i.goto l)) =
+    alike-blind (s_step bs ci j (julia (i.goto l))) λ m.
+      refl
+alike-s_step bs ci j (julia (i.gotoifnot c l)) =
+    alike-blind (s_step bs ci j (julia (i.gotoifnot c l))) λ m.
+     
+    blind-plain _ (blind-bind blot (read_m ci c) _ (blind-read ci c) λ v u. refl) m
+alike-s_step bs ci j (julia (i.ret x)) =
+    alike-blind (s_step bs ci j (julia (i.ret x))) λ m.
+     
+    blind-plain _ (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v u. refl) m
+alike-s_step bs ci j (julia i.unreachable) =
+    alike-blind (s_step bs ci j (julia i.unreachable)) λ m.
+      refl
+alike-s_step bs ci j (julia (i.foreign_call f xs)) =
+    alike-blind (s_step bs ci j (julia (i.foreign_call f xs))) λ m.
+     
+    blind-bind blot (traverse (read_m ci) xs) _ (blind-reads ci xs)
+      (blind-s_foreign f (to_ssa j)) m
+alike-s_step bs ci j (julia (i.foreign_global e x)) =
+    alike-blind (s_step bs ci j (julia (i.foreign_global e x))) λ m.
+     
+    blind-bind blot (read_m ci x) _ (blind-read ci x) (λ v u. refl) m
+alike-s_step bs ci j (julia (i.newvar s)) =
+    alike-blind (s_step bs ci j (julia (i.newvar s))) λ m.
+      refl
+alike-s_step bs ci j (julia (i.isdefined s)) =
+    alike-blind (s_step bs ci j (julia (i.isdefined s))) λ m.
+      blind-plain _ (blind-stored j _) m
+alike-s_step bs ci j (julia (i.declare_function f)) =
+    alike-blind (s_step bs ci j (julia (i.declare_function f))) λ m.
+      blind-plain _ (blind-declare f) m
+alike-s_step bs ci j (julia (i.define_method f ts [] b)) =
+    alike-blind (s_step bs ci j (julia (i.define_method f ts [] b))) λ m.
+     
+    blind-plain _ (blind-define ci f ts b (isva_at bs b)) m
+alike-s_step bs ci j (julia (i.define_method f ts (v ∷ vs) b)) =
+    alike-blind (s_step bs ci j (julia (i.define_method f ts (v ∷ vs) b))) λ m.
+     
+    blind-plain _
+      (blind-define_where ci f ts (v ∷ vs) b (isva_at bs b))
+      m
+alike-s_step bs ci j (julia (i.static_param n)) =
+    alike-blind (s_step bs ci j (julia (i.static_param n))) λ m.
+     
+    blind-plain _ (blind-static_param bs ci j n) m
+alike-s_step bs ci j (julia (i.enter l)) =
+    alike-blind (s_step bs ci j (julia (i.enter l))) λ m.
+     
+    blind-plain (enter_m ci j l) (blind-enter ci j l) m
+alike-s_step bs ci j (julia (i.leave n)) =
+    alike-blind (s_step bs ci j (julia (i.leave n))) λ m.
+      refl
+alike-s_step bs ci j (julia (i.pop_exception x)) =
+    alike-blind (s_step bs ci j (julia (i.pop_exception x))) λ m.
+     
+    blind-plain _ (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v. blind-pop v) m
+alike-s_step bs ci j (julia i.the_exception) =
+    alike-blind (s_step bs ci j (julia i.the_exception)) λ m.
+     
+    blind-plain (the_exception_m j) (blind-the_exception j) m
+alike-s_step bs ci j (julia (i.declare_type n x)) =
+    alike-blind (s_step bs ci j (julia (i.declare_type n x))) λ m.
+     
+    blind-plain _ (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v. blind-declare_type n v)
+      m
+alike-s_step bs ci j (julia (i.new_struct xs)) =
+    alike-blind (s_step bs ci j (julia (i.new_struct xs))) λ m.
+     
+    blind-bind blot (traverse (read_m ci) xs) _ (blind-reads ci xs) (λ vs. blind-new j vs) m
+alike-s_step bs ci j (julia (i.declare_struct n x mu fs ts ps ninit)) =
+    alike-blind (s_step bs ci j (julia (i.declare_struct n x mu fs ts ps ninit))) λ m.
+     
+    blind-plain _
+      (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v.
+        blind-bind blot (traverse (read_m ci) ts) _ (blind-reads ci ts)
+          λ vs.
+            blind-bind blot (traverse (read_m ci) ps) _
+              (blind-reads ci ps)
+              λ pvs.
+                blind-cond blot (eqb (length pvs) 0) (declare_struct_v n mu fs v vs ninit)
+                  (declare_param_v n mu fs v vs pvs) (blind-declare_struct n mu fs v vs ninit)
+                  (blind-declare_param n mu fs v vs pvs))
+      m
+alike-s_step bs ci j (julia (i.declare_const n x)) =
+    alike-blind (s_step bs ci j (julia (i.declare_const n x))) λ m.
+     
+    blind-plain _
+      (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v. blind-declare_const n v) m
+alike-s_step bs ci j (julia (i.reserve_struct n x mu fs ninit)) =
+    alike-blind (s_step bs ci j (julia (i.reserve_struct n x mu fs ninit))) λ m.
+     
+    blind-plain _
+      (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v. blind-reserve_struct j n mu fs v ninit)
+      m
+alike-s_step bs ci j (julia (i.fill_struct x ts)) =
+    alike-blind (s_step bs ci j (julia (i.fill_struct x ts))) λ m.
+     
+    blind-plain _
+      (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v.
+        blind-bind blot (traverse (read_m ci) ts) _ (blind-reads ci ts)
+          λ vs. blind-fill_struct v vs)
+      m
+alike-s_step bs ci j (julia (i.declare_global n x)) =
+    alike-blind (s_step bs ci j (julia (i.declare_global n x))) λ m.
+     
+    blind-plain _
+      (blind-bind blot (read_m ci x) _ (blind-read ci x) λ v. blind-declare_global n v) m
+alike-s_step bs ci j (julia i.latestworld) =
+    alike-blind (s_step bs ci j (julia i.latestworld)) λ m.
+      refl
